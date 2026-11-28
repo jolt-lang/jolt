@@ -3656,7 +3656,7 @@
 ;; The probe is a guard on the reference, as fibers.ss's are: top-level-bound?
 ;; is blocklisted outside the target-owned files (portability-check.sh).
 (define (bld-cache-home)
-  (guard (e (#t (let ((h (getenv "HOME"))) (if (and h (fx>? (string-length h) 0)) h ".")))))
+  (guard (e (#t (let ((h (getenv "HOME"))) (if (and h (fx>? (string-length h) 0)) h "."))))
     (jolt-cache-home)))
 (define (bld-runtime-cache-enabled?)
   (let ((e (getenv "JOLT_RUNTIME_CACHE")))
