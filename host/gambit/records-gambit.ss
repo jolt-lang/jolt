@@ -1859,7 +1859,13 @@
   (let ((mi (hashtable-ref type-method-index type-tag #f)))
     (if mi (hashtable-ref mi method '()) '())))
 
+(define retire-class-token-hook (lambda (tag old-desc) #f))
+
+(define (retire-class-token! tag old-desc)
+  (retire-class-token-hook tag old-desc))
+
 (define (retire-type-desc! tag old-desc)
+  (retire-class-token! tag old-desc)
   (jolt-with-mutex rec-tbl-mu (set! jolt-proto-epoch (fx+ jolt-proto-epoch 1))
     (let ((rtag (retire-desc! old-desc))
           (ti (hashtable-ref type-registry tag #f))

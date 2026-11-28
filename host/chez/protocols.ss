@@ -124,7 +124,12 @@
 ;; registry tag (records.ss retire-desc!), whose own dispatch vector stays as it
 ;; is. The epoch bump is what retires the per-site inline caches that resolved
 ;; an impl under the tag.
+;; The class token half of a retirement, set by class-model.ss (loaded later):
+;; the token the tag's name interned to now stands for the OLD class.
+(define retire-class-token-hook (lambda (tag old-desc) #f))
+(define (retire-class-token! tag old-desc) (retire-class-token-hook tag old-desc))
 (define (retire-type-desc! tag old-desc)
+  (retire-class-token! tag old-desc)
   (jolt-with-mutex rec-tbl-mu
     (set! jolt-proto-epoch (fx+ jolt-proto-epoch 1))
     (let ((rtag (retire-desc! old-desc))
