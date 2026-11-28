@@ -55,7 +55,7 @@
                                          with-ret-nhint fi-tag-class fi-adapt-form
                                          parse-params strip-arglist-meta arglist-ret-nkind arglist-type-method? arglist-meta
                                          str-target-type kw-target-type sb-target-type
-                                         double-hinted?]]
+                                         binding-unbox-kind]]
             [jolt.analyzer.tree :refer [check-recur-tails! fn-free-names check-fn-arities]]
             [jolt.analyzer.ffi :refer [analyze-ffi-layout analyze-ffi-fn analyze-ffi-pointer-fn
                                        analyze-ffi-signature-type]]
@@ -144,19 +144,19 @@
     (name (gensym ""))))
 ;; The class name a path spells: its root -- a namespace, munged, or a type's
 ;; class -- then each class's simple name, munged with . as _DOT_.
+(defn- objx-seg-name [seg]
+  (let [k (nth seg 0) n (nth seg 1) id (objx-pos-id (nth seg 2))
+        simple (case k
+                 :fn (str "fn__" id)
+                 :named (str n "__" id)
+                 :def n
+                 :def-id (str n "__" id)
+                 :eval (str "eval" id))]
+    (str "$" (apply str (map (fn [c] (if (= c \.) "_DOT_" c)) (munge simple))))))
 (defn objx-path-name [path]
   (let [root (first path)]
     (apply str (if (map? root) (:class root) (munge (str root)))
-           (map (fn [seg]
-                  (let [k (nth seg 0) n (nth seg 1) id (objx-pos-id (nth seg 2))
-                        simple (case k
-                                 :fn (str "fn__" id)
-                                 :named (str n "__" id)
-                                 :def n
-                                 :def-id (str n "__" id)
-                                 :eval (str "eval" id))]
-                    (str "$" (apply str (map (fn [c] (if (= c \.) "_DOT_" c)) (munge simple))))))
-                (rest path)))))
+           (map objx-seg-name (rest path)))))
 ;; A top-level form whose head names a def* is evaluated directly; anything else
 ;; is compiled as a fn (Compiler.eval's startsWith("def") test, after expansion).
 ;; jolt's defmulti and defmethod expand to calls of its own -setup fns where the
@@ -218,7 +218,7 @@
   (-> env
       (update :locals #(reduce conj % names))
       (update :hints #(reduce dissoc % names))
-      (update :dcasts #(reduce disj (or % #{}) names))
+      (update :dcasts #(reduce dissoc % names))
       (update :jclasses #(reduce dissoc % names))
       (update :jlocals #(reduce dissoc % names))
       (update :jprims #(reduce dissoc % names))))
@@ -290,11 +290,12 @@
               init (if ak (coerce-node ak init0) init0)
               ;; a let nested in an argument types its locals from their inits,
               ;; not seeing the tag that types this one (hints.clj jvm-type)
-              init (if (get (form-sym-meta bsym) :tag) (assoc init :jtag true) init)]
+              init (if (get (form-sym-meta bsym) :tag) (assoc init :jtag true) init)
+              uk (binding-unbox-kind ctx bsym init)]
           ;; an explicit hint wins; init-proves-hint only fills in where the
           ;; programmer wrote nothing.
           (recur (+ i 2) (let [e (-> (add-locals env [nm])
-                                     (cond-> (double-hinted? ctx bsym) (update :dcasts (fnil conj #{}) nm))
+                                     (cond-> uk (assoc-in [:dcasts nm] uk))
                                      (add-hint nm (or (hint-of ctx bsym) (init-proves-hint init)))
                                      (add-jclass nm (or (sym-tag-class ctx bsym) (init-jclass ctx init env)))
                                      (add-jlocal nm (binding-jlocal ctx bsym init env)))]
@@ -479,9 +480,16 @@
                       dn (if (:objx env) [:def-id dn pos] [:def dn pos])
                       defn-self? [:def fn-name pos]
                       :else [:fn nil pos])
-            path (objx-in ctx env seg)]
+            path (objx-in ctx env seg)
+            ;; the enclosing fn's spelling, when the env still holds the path it
+            ;; spelled: a fn nested N deep then spells one segment, not N, and
+            ;; its prefix is the very name its parent reports
+            sp (:objx-spelled env)
+            nm (if (and sp (identical? (nth sp 0) (:objx env)))
+                 (str (nth sp 1) (objx-seg-name seg))
+                 (objx-path-name path))]
         ;; the fn's own class name, which (class f) reports (:class on the node)
-        (assoc env :objx path :fn-class (objx-path-name path))))))
+        (assoc env :objx path :objx-spelled [path nm] :fn-class nm)))))
 
 ;; Is the form's own head already the bare, meta-free symbol fn*? Then the form IS
 ;; what :src-form rebuilds and the rebuild can be skipped — see analyze-fn.
@@ -1373,7 +1381,7 @@
       (and (nil? ns) (local? env nm))
         (let [h (get (:hints env) nm)
               n (if h (assoc (local nm) :hint h) (local nm))]
-          (if (contains? (:dcasts env) nm) (assoc n :dcast true) n))
+          (if-let [k (get (:dcasts env) nm)] (assoc n :dcast k) n))
       ns (analyze-qualified-symbol ctx form nm ns env)
       :else (analyze-global-symbol ctx form nm env))))
 
