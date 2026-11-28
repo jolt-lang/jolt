@@ -2222,11 +2222,10 @@
   ;; A ThreadPoolExecutor's core, max and keepAlive all reach the pool: it grows to
   ;; max on demand and retires the grown workers after keepAlive, keeping core.
   {:suite "cached-pool" :expr "(let [ex (java.util.concurrent.ThreadPoolExecutor. 1 6 100 java.util.concurrent.TimeUnit/MILLISECONDS) latch (java.util.concurrent.CountDownLatch. 6) go (promise)] (dotimes [_ 6] (.execute ex (fn [] (.countDown latch) (deref go 20000 :timeout)))) (let [started (.await latch 20 java.util.concurrent.TimeUnit/SECONDS) grown (.getPoolSize ex)] (deliver go true) (Thread/sleep 1000) [started grown (.getPoolSize ex) (.getActiveCount ex)]))" :expected "[true 6 1 0]"}
-  ;; A fixed pool is still fixed: every worker eager, none retired, max = core.
-  ;; Eager is jolt's, and unchanged by the growth work: the JVM creates even core
-  ;; threads on demand, so getPoolSize there is 0 until the first task. Which is
-  ;; why this is a host unit case and not a corpus row.
-  {:suite "cached-pool" :expr "(let [ex (java.util.concurrent.Executors/newFixedThreadPool 3)] (Thread/sleep 300) [(.getPoolSize ex) (.getCorePoolSize ex) (.getMaximumPoolSize ex)])" :expected "[3 3 3]"}
+  ;; A fixed pool is still fixed: none retired, max = core. Its core threads
+  ;; start on demand, as the JVM's do, so getPoolSize is 0 until the first task
+  ;; (the corpus has the JVM-certified row).
+  {:suite "cached-pool" :expr "(let [ex (java.util.concurrent.Executors/newFixedThreadPool 3)] (Thread/sleep 300) [(.getPoolSize ex) (.getCorePoolSize ex) (.getMaximumPoolSize ex)])" :expected "[0 3 3]"}
   ;; SHUTDOWN, the three spellings, each of which was quietly not doing what its
   ;; name says. All four expected values are reference JVM Clojure's, read off the
   ;; same expressions on Java 21.
