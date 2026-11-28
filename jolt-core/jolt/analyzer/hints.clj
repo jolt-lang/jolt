@@ -595,6 +595,24 @@
 (defn- nhint-of [ctx sym]
   (let [m (form-sym-meta sym)] (when m (tag->pnkind (get m :tag)))))
 
+;; A let/loop binding with a primitive numeric :tag whose init the JVM compiles
+;; to a primitive -- a long or double literal, a primitive local, an inline or a
+;; method with a primitive result -- answers the kind it is cast to at the
+;; binding: :long for long/int/short/byte, :double for double/float. The JVM
+;; refuses every such binding ("Can't type hint a local with a primitive
+;; initializer"); jolt does what the hint says, once, so every use of the local
+;; sees the cast value (known-divergences.edn). Only what jvm-type types as the
+;; reference does counts; an init it cannot type is an Object there, whose hint
+;; casts at each arithmetic use instead (binding-unbox-kind).
+(def ^:private prim-tag-kinds
+  {"long" :long "int" :long "short" :long "byte" :long "double" :double "float" :double})
+(defn prim-init-cast-kind [ctx bsym init env]
+  (when (form-sym? bsym)
+    (let [t (get (form-sym-meta bsym) :tag)
+          k (get prim-tag-kinds (cond (form-sym? t) (form-sym-name t) (string? t) t :else nil))]
+      (when (and k (contains? jvm-prims (jvm-type ctx init env)))
+        k))))
+
 ;; The primitive a let/loop binding's reads unbox to, :double or :long, or nil.
 ;; On the JVM a ^double or ^long hint on such a local does not convert the value
 ;; it holds -- (str x), (identity x) and (class x) see what the init answered --

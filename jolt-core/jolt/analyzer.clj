@@ -55,7 +55,7 @@
                                          with-ret-nhint fi-tag-class fi-adapt-form
                                          parse-params strip-arglist-meta arglist-ret-nkind arglist-type-method? arglist-meta
                                          str-target-type kw-target-type sb-target-type
-                                         binding-unbox-kind]]
+                                         binding-unbox-kind prim-init-cast-kind]]
             [jolt.analyzer.tree :refer [check-recur-tails! fn-free-names check-fn-arities]]
             [jolt.analyzer.ffi :refer [analyze-ffi-layout analyze-ffi-fn analyze-ffi-pointer-fn
                                        analyze-ffi-signature-type]]
@@ -219,6 +219,7 @@
       (update :locals #(reduce conj % names))
       (update :hints #(reduce dissoc % names))
       (update :dcasts #(reduce dissoc % names))
+      (update :pcasts #(reduce dissoc % names))
       (update :jclasses #(reduce dissoc % names))
       (update :jlocals #(reduce dissoc % names))
       (update :jprims #(reduce dissoc % names))))
@@ -247,7 +248,17 @@
 (defn- with-recur
   ([env name arity] (with-recur env name arity nil))
   ([env name arity prims]
-   (-> env (assoc :recur name :recur-arity arity :recur-prims prims) (dissoc :recur-blocked))))
+   (-> env (assoc :recur name :recur-arity arity :recur-prims prims) (dissoc :recur-blocked :recur-casts))))
+
+;; (long v) / (double v) of a primitive init: the cast's own value when the init
+;; is a literal it accepts, else the cast, to run (and raise) as (long v) does.
+(defn- prim-cast-node [kind init]
+  (let [v (when (= :const (:op init)) (:val init))
+        folded (when (number? v)
+                 (try (if (= kind :long) (long v) (double v)) (catch Throwable _ nil)))]
+    (if (some? folded)
+      (const folded)
+      (coerce-node kind init (if (= kind :long) "jolt-long-cast" "jolt-double")))))
 
 
 (defn- binding-vector
@@ -286,6 +297,11 @@
               ;; the inline fixpoint rebuilds inits (flatten hoists a let-valued
               ;; one, a splice replaces an invoke), and a key on the old node was
               ;; lost with it. The back end emits an array-kind coerce as its expr.
+              ;; ^long/^double over a primitive init: cast once, here (hints.clj
+              ;; prim-init-cast-kind); a recur into a loop local cast this way
+              ;; is cast the same (analyze-recur)
+              pk (prim-init-cast-kind ctx bsym init0 env)
+              init0 (if pk (prim-cast-node pk init0) init0)
               ak (ahint-of ctx bsym)
               init (if ak (coerce-node ak init0) init0)
               ;; a let nested in an argument types its locals from their inits,
@@ -296,6 +312,7 @@
           ;; programmer wrote nothing.
           (recur (+ i 2) (let [e (-> (add-locals env [nm])
                                      (cond-> uk (assoc-in [:dcasts nm] uk))
+                                     (cond-> pk (assoc-in [:pcasts nm] pk))
                                      (add-hint nm (or (hint-of ctx bsym) (init-proves-hint init)))
                                      (add-jclass nm (or (sym-tag-class ctx bsym) (init-jclass ctx init env)))
                                      (add-jlocal nm (binding-jlocal ctx bsym init env)))]
@@ -905,9 +922,11 @@
         bvec (binding-vector items)
         rname (gen-name "loop")
         [pairs env*] (analyze-bindings ctx bvec env)
-        body-env (assoc (with-recur env* rname (quot (count bvec) 2)
-                                    (mapv (fn [[nm _]] (get (:jprims env*) nm)) pairs))
-                        :recur-locals (mapv first pairs))
+        casts (mapv (fn [[nm _]] (get (:pcasts env*) nm)) pairs)
+        body-env (cond-> (assoc (with-recur env* rname (quot (count bvec) 2)
+                                            (mapv (fn [[nm _]] (get (:jprims env*) nm)) pairs))
+                                :recur-locals (mapv first pairs))
+                   (some some? casts) (assoc :recur-casts casts))
         ;; The other recur-target root (see analyze-arity): a recur
         ;; against THIS loop may only sit in tail position of its body.
         body-node (loop-body ctx (mapv first pairs) body-env #(analyze-body ctx (drop 2 items) % :return))]
@@ -953,6 +972,10 @@
     ;; this recur was written. nil for a macro-built recur with no
     ;; reader metadata, which falls back to the enclosing form.
     (let [args (mapv #(analyze ctx % env) (rest items))
+          ;; a loop local cast at its binding takes each recur value cast too
+          args (if-let [cs (:recur-casts env)]
+                 (mapv (fn [a k] (if k (prim-cast-node k a) a)) args cs)
+                 args)
           _ (do (check-recur-prims! env args) (note-recur! ctx env args))
           node {:op :recur :args args}
           p (form-position form)]

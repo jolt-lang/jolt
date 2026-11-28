@@ -133,6 +133,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   past `Long/MAX_VALUE` throws instead of promoting. `=`, `zero?`, `pos?`,
   `neg?` and the bit ops cast too; `str`, `class` and a one-argument `+` see
   the value itself.
+- **A `^long` or `^double` let or loop local over a primitive init holds the
+  cast value.** `(let [^long x 2.7] ...)` binds `2` and `(let [^double x 2]
+  ...)` binds `2.0`, a Double, for every use; a recur into such a loop local is
+  cast the same way. `^int`, `^short` and `^byte` take the long cast and
+  `^float` the double one, and a failing cast raises what `(long x)` raises.
+  The hint used to be honored at some uses and ignored at others. The JVM
+  refuses these bindings at compile time ("Can't type hint a local with a
+  primitive initializer"); this is recorded as a divergence.
 - **A deftype or defrecord redefinition is a new class, and a class held from
   before stays the old one.** After `(def c1 (class d1))` and a redefinition of
   `D`, `(= c1 (class d1))` is true and `(= D c1)` false, as on the JVM; it was
