@@ -375,21 +375,50 @@
     (async-chan-alt-takers-set! ch (append (async-chan-alt-takers ch) (list h)))
     (ac-notify! ch)
     h))
+;; The dispatch pool a completed op's callback runs on: core.async's
+;; async-dispatch pool, a cached pool of daemon threads, so a callback that blocks
+;; (in a native call, say, which a fiber cannot park) holds a thread of its own
+;; and not a fiber carrier, and a thread is reused rather than forked per
+;; callback. It grows on demand and retires a thread idle for 60s. A pool thread
+;; takes the JDK's async-dispatch-N name when it first runs a callback. Built
+;; outside the lock (making a pool can park) and installed under it if no other
+;; thread got there first.
+(define ac-dispatch-pool-cell #f)
+(define ac-dispatch-mu (make-mutex))
+(define ac-dispatch-seq 0)
+(define (ac-dispatch-pool)
+  (or (jolt-with-mutex ac-dispatch-mu ac-dispatch-pool-cell)
+      (let ((p (make-cached-executor #t #f)))
+        (jolt-with-mutex ac-dispatch-mu
+          (unless ac-dispatch-pool-cell (set! ac-dispatch-pool-cell p))
+          ac-dispatch-pool-cell))))
+(define (ac-dispatch-name!)
+  (let* ((t (current-thread-handle)) (nm (record-method-dispatch t "getName" jolt-nil)))
+    (unless (and (string? nm) (fx>? (string-length nm) 15)
+                 (string=? (substring nm 0 15) "async-dispatch-"))
+      (let ((n (jolt-with-mutex ac-dispatch-mu (set! ac-dispatch-seq (fx+ ac-dispatch-seq 1)) ac-dispatch-seq)))
+        (record-method-dispatch t "setName" (jolt-list (string-append "async-dispatch-" (number->string n))))))))
+(define (ac-dispatch! thunk)
+  ((host-method-ref "executor-service" "execute") (ac-dispatch-pool)
+   (lambda ()
+     (ac-dispatch-name!)
+     (guard (e (#t (async-report-uncaught! "core.async callback" e)))
+       (thunk))
+     jolt-nil)))
 ;; Run K on the value delivered to the pending handler H, once it is delivered,
 ;; with no thread held in the meantime: a fiber parks on H the way a go block's
-;; <! does, and its carrier runs K when a take or put completes the op. The
-;; fiber makes itself H's wake under H's wmu, the lock alt-deliver! writes the
-;; mailbox and wakes under, so a delivery before that is seen by the wait's
-;; mailbox check and one after it resumes the fiber. A throw from K is reported
-;; and swallowed, as an executor's task's is.
+;; <! does, and when a take, put or close completes the op it hands K to the
+;; dispatch pool. The fiber makes itself H's wake under H's wmu, the lock
+;; alt-deliver! writes the mailbox and wakes under, so a delivery before that is
+;; seen by the wait's mailbox check and one after it resumes the fiber.
 (define (ac-on-delivered! h k)
   (sa-fiber-spawn
    (lambda ()
      (*txn* #f)
      (jolt-with-mutex (alt-handler-wmu h) (alt-handler-wake-set! h (jolt-current-fiber)))
      (jolt-fiber-waiter-wait!/ibox h #f)
-     (guard (e (#t (async-report-uncaught! "core.async callback" e)))
-       (k (vector-ref (alt-handler-mailbox h) 1)))))
+     (let ((v (vector-ref (alt-handler-mailbox h) 1)))
+       (ac-dispatch! (lambda () (k v))))))
   (jolt-fiber-ensure-carrier!))
 (define (ac-drop-putter! ch h)
   (jolt-with-mutex (async-chan-mu ch)
