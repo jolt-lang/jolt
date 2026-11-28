@@ -208,12 +208,27 @@
 (defn- tail-transparent? [node]
   (contains? tail-transparent-ops (:op node)))
 (declare emit-plain)
+;; True while emit-top-form-sited emits a form a load runs (#1937).
+(def ^:dynamic *eval-sites?* false)
+;; A node the analyzer stamped :eval-site (a call, or a let/loop/letfn/try/throw,
+;; in a top-level def's evaluated value) records its line:col as the current
+;; site while it runs and puts the enclosing one back when it returns, so a throw
+;; leaves the innermost unfinished one for the load's CompilerException
+;; (compile-eval.ss jolt-eval-site-push!/-pop!). A site is set before the node's
+;; operands run, so an operand that throws first names itself, as an argument
+;; does in Compiler.eval.
+(defn- eval-site-wrap [p s]
+  (let [t (fresh-label "_es$")]
+    (str "(let ((" t " (jolt-eval-site-push! " (:line p) " " (:column p) ")))"
+         " (jolt-eval-site-pop! " t " " s "))")))
 (defn emit [node]
-  (if (and *dbg-scope* *tail?* (not (contains? dbg-structural-ops (:op node))))
-    (let [r (fresh-label "_dr$")]
-      (str "(let ((" r " " (binding [*tail?* false] (emit-plain node)) ")) (keep-live "
-           *dbg-scope* ") " r ")"))
-    (emit-plain node)))
+  (let [s (if (and *dbg-scope* *tail?* (not (contains? dbg-structural-ops (:op node))))
+            (let [r (fresh-label "_dr$")]
+              (str "(let ((" r " " (binding [*tail?* false] (emit-plain node)) ")) (keep-live "
+                   *dbg-scope* ") " r ")"))
+            (emit-plain node))
+        p (when *eval-sites?* (:eval-site node))]
+    (if p (eval-site-wrap p s) s)))
 (defn- emit-plain [node]
   (let [s (if (and *tail?* (not (tail-transparent? node)))
             (binding [*tail?* false] (emit* node))
@@ -1918,3 +1933,10 @@
           ;; closure it just created — the registration must already be there.
           ;; begin keeps the form's value as the result.
         :else (str "(begin" freg " " scm ")"))))))
+
+;; emit-top-form for a form a load runs and wraps (compile-eval.ss
+;; jolt-load-run-form): a top-level def's value records which of its calls is
+;; running, so a throw from it is reported there, not at the def (#1937). The
+;; seed mint and `jolt build` emit through emit-top-form and never see it.
+(defn emit-top-form-sited [node]
+  (binding [*eval-sites?* true] (emit-top-form node)))

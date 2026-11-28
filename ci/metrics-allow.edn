@@ -58,6 +58,8 @@
    :why "var-deref from host/chez/ns.ss"}
   {:path "jolt-core/jolt/backend_scheme.clj" :name "current-unit"
    :why "var-deref from host/chez (build.ss, emit-image.ss)"}
+  {:path "jolt-core/jolt/backend_scheme.clj" :name "emit-top-form-sited"
+   :why "var-deref from host/chez/compile-eval.ss"}
   {:path "jolt-core/jolt/backend_scheme.clj" :name "set-prelude-mode!"
    :why "var-deref from host/chez and the gate harnesses"}
   {:path "jolt-core/jolt/backend_scheme.clj" :name "set-seed-mint!"

@@ -1616,6 +1616,23 @@
       (analyze-qualified-interop ctx head form items env)
     :else nil))
 
+;; A top-level def's value is EVALUATED, not compiled (Compiler.eval, C.EVAL):
+;; each call in it that throws wraps the throw in a CompilerException at its own
+;; line:col, so the innermost one names the failing call, and a let, loop,
+;; letfn, try or throw there compiles as a fn of its own, so a throw inside one
+;; names that form. A list form analyzed in :eval is one of those; stamp where
+;; it was written. The back end turns the stamp into the position a load's
+;; CompilerException reports, and only for a form a load runs
+;; (emit-top-form-sited, compile-eval.ss jolt-load-run-form); everywhere else
+;; it is never read (#1937).
+(def ^:private eval-site-forms #{"let*" "loop*" "letfn*" "try" "throw"})
+(defn- stamp-eval-site [node form env]
+  (let [p (when (= :eval (:here env))
+            (or (form-position form) (current-form-position)))]
+    (if (and p (:line p) (:column p))
+      (assoc node :eval-site {:line (:line p) :column (:column p)})
+      node)))
+
 (defn- analyze-list* [ctx form env]
   (let [items (vec (form-elements form))]
     (if (zero? (count items))
@@ -1651,13 +1668,20 @@
           ;; `if` does not change the meaning of (if …) in operator position, per
           ;; spec §3 and the reference. No (not shadowed) guard here.
           (and sf-name (contains? handled sf-name))
-            (stamp-def ctx env form (analyze-special ctx sf-name form items (child-env ctx form env sf-name)))
+            (let [cenv (child-env ctx form env sf-name)
+                  node (analyze-special ctx sf-name form items cenv)]
+              (stamp-def ctx env form
+                         (if (contains? eval-site-forms sf-name)
+                           (stamp-eval-site node form cenv)
+                           node)))
           :else
             (let [env (child-env ctx form env nil)]
-              (or (when-not shadowed (analyze-interop ctx head hname form items env))
-                  (if cast
-                    (analyze-cast ctx cast form items env)
-                    (analyze-invoke ctx head form items env shadowed)))))))))
+              (stamp-eval-site
+                (or (when-not shadowed (analyze-interop ctx head hname form items env))
+                    (if cast
+                      (analyze-cast ctx cast form items env)
+                      (analyze-invoke ctx head form items env shadowed)))
+                form env)))))))
 
 ;; Record `form` as the innermost positioned form while its children are analyzed,
 ;; then put back whatever was there, so a completed sibling subtree cannot leave a
