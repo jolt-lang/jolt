@@ -18,7 +18,8 @@
 ;; transduce, mult, mix, pub/sub, map, merge, and the deprecated map</map>/… —
 ;; ported from clojure.core.async over those primitives. Because go blocks are real
 ;; threads, parking ops are ordinary blocking ops and work anywhere; this is a
-;; superset of the JVM model (no fixed thread pool, no pending-op limit).
+;; superset of the JVM model (no fixed thread pool). A channel does keep the JVM's
+;; limit of 1024 pending puts and 1024 pending takes (async.ss ac-check-pending!).
 
 (ns clojure.core.async
   (:refer-clojure :exclude [reduce transduce into merge map take partition partition-by bounded-count])

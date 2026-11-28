@@ -118,6 +118,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A pending core.async `put!` or `take!` holds no thread.** A `put!` on a full
+  channel or a `take!` on an empty one forked an OS thread to wait for the
+  other side, so 100000 `put!`s onto `(a/chan 1024)` failed after about 9200
+  with `fork-thread: failed: Resource temporarily unavailable`. Now it waits on
+  the channel as a registration, as on the JVM: nothing runs for it unless it
+  has a callback, and a callback runs on a fiber once the op completes. The
+  1025th pending put or take on one channel throws the JVM's `AssertionError`
+  ("No more than 1024 pending puts are allowed on a single channel. ..."). A
+  callback for a pending op runs on a fiber, so its `Thread/currentThread` is a
+  virtual thread with an empty name, where the JVM's is an `async-dispatch-N`
+  pool thread.
 - **A `ThreadPoolExecutor` honors its work queue's capacity and rejects what
   it cannot take.** Over a `SynchronousQueue` a task is accepted only when a
   worker is free or the pool can grow, and over an `ArrayBlockingQueue` or a
