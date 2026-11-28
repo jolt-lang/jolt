@@ -1001,7 +1001,7 @@
 ;; protocol's "<ns>/<Name>" key, which outlives the var, so a protocol defined
 ;; again after remove-ns kept every extension of the one before it (a reload kept
 ;; extensions its source no longer has). Called by defprotocol before its def:
-;; when PNAME is not a defined var of the current namespace and PKEY was defined
+;; when PNAME names no var with a value in the current namespace and PKEY was defined
 ;; before, the extend impls go now; the declared ones go with the redefinition
 ;; register-protocol-methods! does next, which keeps them for the call sites
 ;; compiled against the old generation. A protocol jolt.reload keeps is re-def'd
@@ -1009,7 +1009,9 @@
 (define (protocol-fresh-def! pkey pname)
   (let ((c (var-cell-lookup (chez-current-ns) (if (symbol-t? pname) (symbol-t-name pname) pname)))
         (gen (protocol-gen pkey)))
-    (when (and gen (not (and c (var-cell-defined? c))))
+    ;; "has a value", not var-cell-defined?: the compiler interns (and marks
+    ;; defined) a var as it classifies the def, before this call runs
+    (when (and gen (not (and c (not (jolt-var-unbound? (var-cell-root c))))))
       (forget-protocol-tables! pkey gen (lambda (pi) (not (hashtable-ref pi inline-mark #f))))))
   jolt-nil)
 
