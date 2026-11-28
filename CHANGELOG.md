@@ -171,14 +171,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   buffer passed to `chan` shares the channel's queue, so a caller that kept
   the `buffer`, `dropping-buffer` or `sliding-buffer` can watch it fill and
   drain (#1914).
-- **core.async `put!`, `take!`, `<!!`, `>!!`, `<!` and `>!` work on a port
-  you implement.** They call the `WritePort`/`ReadPort` protocol methods with a
-  `fn-handler`, as upstream does, and a forwarding port can hand that handler
-  on to a native channel; `put!` hands such a port `nil` too, since only a
-  channel refuses it. `clojure.core.async.impl.protocols` now has `Handler`,
-  `WritePort` and `FnHandler`. `alts!`/`alts!!` still do not take one, and now
-  say so with an `IllegalArgumentException` naming the port instead of a raw
-  type error (#1913).
+- **core.async works on a port you implement.** `put!`, `take!`, `<!!`,
+  `>!!`, `<!`, `>!`, `alts!` and `alts!!` call the `WritePort`/`ReadPort`
+  protocol methods with a Handler, as upstream does: a `fn-handler` for the
+  single ops, and for alts one flag shared by a Handler per op, with
+  `:priority` and `:default` honored and native channels mixed in freely. A
+  forwarding port can hand any of them on to a native channel, which claims an
+  alts Handler under its own lock and drops it once another op has won. `put!`
+  hands such a port `nil` too, since only a channel refuses it.
+  `clojure.core.async.impl.protocols` now has `Handler`, `WritePort` and
+  `FnHandler` (#1913).
 
 - **`Class/forName` finds a class a stdlib provider declares** before anything
   has loaded it: `(Class/forName "java.net.ServerSocket")` threw

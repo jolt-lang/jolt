@@ -238,7 +238,32 @@
 (define (alt-claim! h)
   (jolt-with-mutex (alt-handler-fmu h)
     (and (alt-handler-active? h)
-         (begin (alt-handler-active?-set! h #f) #t))))
+         (begin (alt-handler-active?-set! h #f)
+                (let ((w (alt-handler-wake h)))
+                  (if (foreign-wake? w) (foreign-commit! w) #t))))))
+
+;; --- a Handler from outside the runtime --------------------------------------
+;; upstream core.async hands a port a Handler: a Lock with active?/commit, whose
+;; commit answers the callback. A port that forwards one to a native channel
+;; (an alts over your own port, or a port wrapping a channel) registers it here
+;; as an alt-handler whose wake is a foreign-wake: claiming it locks the Handler,
+;; asks active?, and commits, so a handler another port already won is dropped
+;; like any dead registration. Delivery runs the committed callback on a daemon
+;; thread, as upstream dispatches it. The Handler's calls are Clojure fns in
+;; clojure.core.async.impl.protocols, looked up when first needed.
+(define-record-type foreign-wake
+  (fields fh (mutable cb))
+  (nongenerative foreign-wake-v1))
+(define (fh-call name . args)
+  (apply jolt-invoke (var-deref "clojure.core.async.impl.protocols" name) args))
+;; under the handler's fmu, the native flag already cleared: #t when the foreign
+;; Handler was still active and is now committed, its callback kept
+(define (foreign-commit! w)
+  (let ((cb (fh-call "__claim-handler" (foreign-wake-fh w))))
+    (and (not (jolt-nil? cb))
+         (begin (foreign-wake-cb-set! w cb) #t))))
+(define (alt-handler-foreign fh)
+  (alt-handler-alloc (make-foreign-wake fh #f)))
 
 ;; (alt-claim-pair! putter taker) -> 'ok when BOTH were claimed together, else
 ;; which one was already dead ('putter / 'taker), with neither claimed. Pairing a
@@ -250,6 +275,40 @@
 ;; could take the same two in opposite orders: the second is TRIED, and on failure
 ;; the first is let go and the pair retried, which cannot deadlock.
 (define (alt-claim-pair! p t)
+  (if (or (foreign-wake? (alt-handler-wake p)) (foreign-wake? (alt-handler-wake t)))
+      (alt-claim-pair/foreign! p t)
+      (alt-claim-pair/native! p t)))
+;; One or both handlers foreign: both native flags are held as below, and the
+;; foreign Handlers are locked, checked and committed together (upstream's
+;; lock-id order, one lock when both share it) by __claim-handler-pair.
+(define (alt-claim-pair/foreign! p t)
+  (let ((pm (alt-handler-fmu p)) (tm (alt-handler-fmu t)))
+    (let retry ()
+      (jolt-lock! pm)
+      (if (jolt-lock! tm #f)
+          (let ((r (cond ((not (alt-handler-active? p)) 'putter)
+                         ((not (alt-handler-active? t)) 'taker)
+                         (else
+                          (let* ((pw (alt-handler-wake p)) (tw (alt-handler-wake t))
+                                 (res (fh-call "__claim-handler-pair"
+                                               (if (foreign-wake? pw) (foreign-wake-fh pw) jolt-nil)
+                                               (if (foreign-wake? tw) (foreign-wake-fh tw) jolt-nil))))
+                            ;; res: [putter-cb taker-cb], or :putter / :taker for
+                            ;; the side that was no longer active
+                            (cond
+                              ((pvec? res)
+                               (when (foreign-wake? pw) (foreign-wake-cb-set! pw (pvec-nth-d res 0 jolt-nil)))
+                               (when (foreign-wake? tw) (foreign-wake-cb-set! tw (pvec-nth-d res 1 jolt-nil)))
+                               (alt-handler-active?-set! p #f)
+                               (alt-handler-active?-set! t #f)
+                               'ok)
+                              ((eq? res (keyword #f "putter")) (alt-handler-active?-set! p #f) 'putter)
+                              (else (alt-handler-active?-set! t #f) 'taker)))))))
+            (jolt-unlock! tm)
+            (jolt-unlock! pm)
+            r)
+          (begin (jolt-unlock! pm) (sleep (make-time 'time-duration 1000 0)) (retry))))))
+(define (alt-claim-pair/native! p t)
   (let ((pm (alt-handler-fmu p)) (tm (alt-handler-fmu t)))
     (let retry ()
       (jolt-lock! pm)
@@ -312,9 +371,13 @@
       (vector-set! mb 1 val) (vector-set! mb 2 port) (vector-set! mb 0 #t))
     (let ((w (alt-handler-wake h)))
       (if w
+          (if (foreign-wake? w)
+              (let ((cb (foreign-wake-cb w)))
+                (unless (jolt-nil? cb)
+                  (fork-thread/daemon #t (lambda () (*txn* #f) (jolt-invoke1 cb val)))))
           (if jolt-fiber-wake-fn
               (jolt-fiber-wake-fn w)
-              (jolt-cv-wake! (alt-handler-wcv h)))
+              (jolt-cv-wake! (alt-handler-wcv h))))
           (jolt-cv-wake! (alt-handler-wcv h))))))
 
 ;; (ac-handler-await h intr?) -- a THREAD waiter's wait on handler H's mailbox,
@@ -426,7 +489,8 @@
             (let scan ((ps (async-chan-alt-putters ch)))
               (when (pair? ps)
                 (let* ((hp (car ps)) (h (car hp)) (v (cdr hp))
-                       (t (find (lambda (x) (not (eq? x h))) (async-chan-alt-takers ch))))
+                       (t (find (lambda (x) (not (or (eq? x h) (same-foreign-op? x h))))
+                                (async-chan-alt-takers ch))))
                   (if (not t)
                       (scan (cdr ps))
                       (begin
@@ -1004,6 +1068,51 @@
             x)))
     cb))
 
+;; two registrations of one foreign alts (its put and its take on one channel):
+;; like a native handler, it is never its own partner
+(define (same-foreign-op? a b)
+  (let ((wa (alt-handler-wake a)) (wb (alt-handler-wake b)))
+    (and (foreign-wake? wa) (foreign-wake? wb)
+         (jolt-truthy? (fh-call "__same-handler-lock?" (foreign-wake-fh wa) (foreign-wake-fh wb))))))
+;; take! / put! with a foreign Handler (upstream's ManyToManyChannel contract):
+;; an op that can complete now commits the Handler first and answers a box, or
+;; nil when the Handler was no longer active (nothing consumed); one that cannot
+;; registers it and answers nil, its callback run when a later op completes it.
+(define (ac-take-ready?/locked ch)
+  (or (not (ac-qempty? ch))
+      (and (async-chan-closed? ch) (null? (async-chan-alt-putters ch)))))
+(define (ac-port-take/handler! ch fh)
+  (jolt-with-mutex (async-chan-mu ch)
+    (if (ac-take-ready?/locked ch)
+        (let ((cb (fh-call "__claim-handler" fh)))
+          (if (jolt-nil? cb) jolt-nil (make-jolt-reduced (ac-poll!/locked ch))))
+        (let ((h (alt-handler-foreign fh)))
+          (async-chan-alt-takers-set! ch (append (async-chan-alt-takers ch) (list h)))
+          (ac-notify! ch)
+          jolt-nil))))
+;; would a put go in now without waiting (ac-try-give!/locked's 'ok arms, minus
+;; handing to an alt-taker, which a registration + notify pairs instead)
+(define (ac-put-room?/locked ch)
+  (cond ((async-chan-xrf ch)
+         (not (and (ac-bounded? ch) (>= (ac-qlen ch) (async-chan-cap ch)))))
+        ((memq (async-chan-kind ch) '(dropping sliding promise)) #t)
+        ((> (async-chan-cap ch) 0) (< (ac-qlen ch) (async-chan-cap ch)))
+        (else (ac-thread-taker-free? ch))))
+(define (ac-port-put/handler! ch v fh)
+  (async-check-put! v)
+  (jolt-with-mutex (async-chan-mu ch)
+    (cond
+      ((or (async-chan-closed? ch) (ac-put-room?/locked ch))
+       (let ((cb (fh-call "__claim-handler" fh)))
+         (cond ((jolt-nil? cb) jolt-nil)
+               ((async-chan-closed? ch) (make-jolt-reduced #f))
+               (else (ac-try-give!/locked ch v) (make-jolt-reduced #t)))))
+      (else
+       (let ((h (alt-handler-foreign fh)))
+         (async-chan-alt-putters-set! ch (append (async-chan-alt-putters ch) (list (cons h v))))
+         (ac-notify! ch)
+         jolt-nil)))))
+
 (define (jolt-async-put! ch v . rest)
   (let* ((cb (if (pair? rest) (car rest) jolt-nil))
          (on-caller? (if (and (pair? rest) (pair? (cdr rest))) (jolt-truthy? (cadr rest)) #t))
@@ -1412,6 +1521,8 @@
 (cca-def! "timeout" jolt-async-timeout)
 (cca-def! "__port-put!" ac-port-put!)
 (cca-def! "__port-take!" ac-port-take!)
+(cca-def! "__port-take-handler!" ac-port-take/handler!)
+(cca-def! "__port-put-handler!" ac-port-put/handler!)
 ;; nil is refused by a native channel only: upstream's put! hands any value to a
 ;; port of your own, which decides for itself.
 (cca-def! "put!" (lambda (ch v . args)
