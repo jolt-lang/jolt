@@ -93,7 +93,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   its class name from the root of its path, a dynamic var read walked every
   binding frame the emitter had pushed per nesting level, and each literal's
   registered source was checked by rendering both sides to construction text.
-  160 nested immediately-invoked fns took 3.8 s to compile and take 0.2 s.
+  160 nested immediately-invoked fns took 1.1 s to compile and take 0.24 s;
+  320 took 7.4 s and take 0.7 s.
   What is left is the registered source text itself, which holds each
   literal's whole body.
 - **Keyword lookups on mixed record types no longer re-cache on every call.**
