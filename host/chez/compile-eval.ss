@@ -908,6 +908,35 @@
                      (loop (fx+ i 2) (fx+ line 1) 1)
                      (loop (fx+ i 1) (fx+ line 1) 1)))
                 (else (loop (fx+ i 1) line (fx+ col 1))))))))
+;; A top-level form with no position of its own -- a bare symbol, keyword or
+;; number, which carry no metadata -- left the current source at the form before
+;; it, so `zzz` alone on line 5 was reported at line 3's def. The load loops call
+;; this with a locator over their source text, and it records where the form
+;; starts: past whitespace, commas and ; comments, as the reader skips them.
+(define (ce-skip-ws+comments s i end)
+  (let ((k (ce-skip-ws s i end)))
+    (if (and (fx<? k end) (char=? (string-ref s k) #\;))
+        (let eol ((k k))
+          (cond ((fx>=? k end) k)
+                ((memv (string-ref s k) '(#\newline #\return)) (ce-skip-ws+comments s k end))
+                (else (eol (fx+ k 1)))))
+        k)))
+;; (line . col) at an index of S, advancing from the last index asked for, so a
+;; load that asks once per unpositioned form scans its text at most once.
+(define (make-ce-locator s)
+  (let ((at 0) (pos '(1 . 1)))
+    (lambda (k)
+      (when (fx<? k at) (set! at 0) (set! pos '(1 . 1)))
+      (set! pos (ce-advance s at k (car pos) (cdr pos)))
+      (set! at k)
+      pos)))
+(define (ce-enter-unpositioned! form locate s i end path)
+  (unless (pmap? (hc-form-position form))
+    (let ((p (locate (ce-skip-ws+comments s i end))))
+      (jolt-current-source
+        (if (string? path)
+            (jolt-hash-map hc-kw-line (car p) hc-kw-column (cdr p) hc-kw-file path)
+            (jolt-hash-map hc-kw-line (car p) hc-kw-column (cdr p)))))))
 (define (ce-wraps? raw)
   (and (or (jolt-throw-condition? raw) (serious-condition? raw))
        (let ((v (jolt-unwrap-throw raw)))
@@ -993,6 +1022,7 @@
                               (else ls-file-cells))
           (lambda ()
             (parameterize ((rdr-source-file path) (jolt-load-wrap #f))
+             (let ((locate (make-ce-locator s)))
               ;; rdr-read-top, not rdr-read-form: a stray close delimiter is
               ;; "Unmatched delimiter", raised when the read reaches it, after the
               ;; forms before it have run (Compiler.load). rdr-read-form hands it
@@ -1012,9 +1042,10 @@
                                       (let ((form (if drl (ldr-apply-readers form) form)))
                                         (jolt-load-run-form w pos
                                           (lambda ()
+                                            (ce-enter-unpositioned! form locate s k end path)
                                             (jolt-compile-eval-form form (chez-current-ns))))))
                                   (if w (ce-advance s k j (car pos) (cdr pos)) pos))
-                            result))))))))))))
+                            result)))))))))))))
 
 ;; eval / load-string are FUNCTIONS on the spine (the compiler image is resident
 ;; at runtime). eval takes an already-read FORM (e.g. from quote / list); it and

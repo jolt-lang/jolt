@@ -124,7 +124,10 @@
   (let [files-now        (->> (:dirs *config*)
                            (mapcat #(file-seq (io/file %)))
                            (filter util/file?)
-                           (filter #(re-matches (:files *config*) (util/file-name %))))
+                           (filter #(re-matches (:files *config*) (util/file-name %)))
+                           ;; jolt: a file require never picks (foo.clj beside
+                           ;; foo.jolt) is not that namespace's source
+                           (remove util/shadowed-source?))
 
         [files-modified
          files-broken]   (reduce
