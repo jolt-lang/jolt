@@ -89,6 +89,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- **Nested fn literals compile in close to linear time.** Each fn spelled
+  its class name from the root of its path, a dynamic var read walked every
+  binding frame the emitter had pushed per nesting level, and each literal's
+  registered source was checked by rendering both sides to construction text.
+  160 nested immediately-invoked fns took 3.8 s to compile and take 0.2 s.
+  What is left is the registered source text itself, which holds each
+  literal's whole body.
 - **Keyword lookups on mixed record types no longer re-cache on every call.**
   A `(:k r)` or `(get r :k)` site remembered one record type and replaced it
   on each miss, so a site that saw two types in turn ran about 5 times slower
@@ -118,6 +125,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A `^long` let or loop local is longCast at each arithmetic use, as on the
+  JVM.** `(let [^long x (first [2.5])] (* x x))` is `4` (it was `6.25`), a
+  ratio truncates, a double or BigInt past the long range throws "Value out of
+  range for long", a char or a string throws `ClassCastException`, and an add
+  past `Long/MAX_VALUE` throws instead of promoting. `=`, `zero?`, `pos?`,
+  `neg?` and the bit ops cast too; `str`, `class` and a one-argument `+` see
+  the value itself.
+- **A deftype or defrecord redefinition is a new class, and a class held from
+  before stays the old one.** After `(def c1 (class d1))` and a redefinition of
+  `D`, `(= c1 (class d1))` is true and `(= D c1)` false, as on the JVM; it was
+  the other way round.
 - A `jolt.native` region, `defnative` or `defextern` the region compiler
   rejects reports as `error[native/invalid-region]`, with
   `:jolt.error/kind :native/invalid-region` in its ex-data. It read as
@@ -145,8 +163,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `(+ a)`, `(+)` and `(*)` stay the ordinary fns.
 - **A `^double` let or loop local unboxes at each arithmetic use, as on the JVM.**
   `(let [^double x (first [2])] (* x x))` is `4.0` (it was `4`), over `1/3` it
-  is `1.0`, and over a string it throws `ClassCastException`; `str`, `class`
-  and a one-argument `+` still see the value itself. Those uses now take the
+  is `1.0`, and over a string or a char it throws `ClassCastException`; `str`,
+  `class` and a one-argument `+` still see the value itself, and a plain alias
+  `(let [y x] ...)` unboxes like `x`. Those uses now take the
   flonum ops: two hinted locals into `Math/sqrt` ran in 102 ms where they took
   330 (5M calls).
 - **A one-argument `+`, `*`, `min` or `max` is no longer typed as a number.**
