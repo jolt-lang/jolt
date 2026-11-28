@@ -3650,7 +3650,13 @@
 ;; leave each pruning around the other's files.
 (define (bld-runtime-cache-dir)
   (or (getenv "JOLT_RUNTIME_CACHE_DIR")
-      (string-append (or (getenv "HOME") ".") "/.jolt/runtime-cache")))
+      (string-append (bld-cache-home) "/.jolt/runtime-cache")))
+;; loader.ss's jolt-cache-home, which every jolt that builds has loaded. A gate
+;; that loads build.ss on its own has no runtime to ask, and reads HOME or ".".
+(define (bld-cache-home)
+  (if (top-level-bound? 'jolt-cache-home)
+      ((top-level-value 'jolt-cache-home))
+      (or (getenv "HOME") ".")))
 (define (bld-runtime-cache-enabled?)
   (let ((e (getenv "JOLT_RUNTIME_CACHE")))
     (if (and (string? e) (fx>? (string-length e) 0))
@@ -4040,7 +4046,7 @@
 ;; moves it; JOLT_BUILD_JOBS caps the children (1 = compile in process).
 (define (bld-build-cache-dir)
   (or (getenv "JOLT_BUILD_CACHE_DIR")
-      (string-append (or (getenv "HOME") ".") "/.jolt/build-cache")))
+      (string-append (bld-cache-home) "/.jolt/build-cache")))
 (define (bld-env-off? name)
   (let ((e (getenv name)))
     (and (string? e)
