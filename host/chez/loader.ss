@@ -3605,6 +3605,13 @@
 (def-var! "jolt.host" "set-source-roots!"
   (lambda (roots) (set-source-roots! (seq->list roots)) jolt-nil))
 (def-var! "jolt.host" "source-roots" (lambda () (list->cseq source-roots)))
+;; True for a root spelled as one of jolt's own install roots. source-roots
+;; carries them as relative paths the loader resolves against jolt's home, so a
+;; tool that walks the roots as directories (jolt.reload's classpath-dirs) would
+;; resolve them against the working directory instead. A project's own root is
+;; never spelled this way: deps.edn :paths come in as "./dir" or absolute.
+(def-var! "jolt.host" "install-root?"
+  (lambda (r) (and (string? r) (member r ldr-install-roots) #t)))
 ;; The file a namespace would load from, or nil: the same search a require
 ;; does, without loading. jolt.main asks before requiring an entry namespace
 ;; so it can say "no project here" instead of "could not locate" -- a catch
