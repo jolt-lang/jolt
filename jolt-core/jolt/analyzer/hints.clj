@@ -11,7 +11,7 @@
                                method-param-classes method-overload-entry
                                method-sig-registered?]]
             [jolt.analyzer.diagnostics :refer [analysis-error]]
-            [jolt.ir :refer [invoke]]))
+            [jolt.ir :refer [invoke const coerce-node]]))
 
 ;; --- the JVM's primitive boolean loop locals --------------------------------
 ;; The reference compiler gives a loop local the JVM type of its init, and a local
@@ -612,6 +612,16 @@
           k (get prim-tag-kinds (cond (form-sym? t) (form-sym-name t) (string? t) t :else nil))]
       (when (and k (contains? jvm-prims (jvm-type ctx init env)))
         k))))
+
+;; (long v) / (double v) of a primitive init: the cast's own value when the init
+;; is a literal it accepts, else the cast, to run (and raise) as (long v) does.
+(defn prim-cast-node [kind init]
+  (let [v (when (= :const (:op init)) (:val init))
+        folded (when (number? v)
+                 (try (if (= kind :long) (long v) (double v)) (catch Throwable _ nil)))]
+    (if (some? folded)
+      (const folded)
+      (coerce-node kind init (if (= kind :long) "jolt-long-cast" "jolt-double")))))
 
 ;; The primitive a let/loop binding's reads unbox to, :double or :long, or nil.
 ;; On the JVM a ^double or ^long hint on such a local does not convert the value

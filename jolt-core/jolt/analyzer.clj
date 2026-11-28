@@ -55,8 +55,8 @@
                                          with-ret-nhint fi-tag-class fi-adapt-form
                                          parse-params strip-arglist-meta arglist-ret-nkind arglist-type-method? arglist-meta
                                          str-target-type kw-target-type sb-target-type
-                                         binding-unbox-kind prim-init-cast-kind]]
-            [jolt.analyzer.tree :refer [check-recur-tails! fn-free-names check-fn-arities]]
+                                         binding-unbox-kind prim-init-cast-kind prim-cast-node]]
+            [jolt.analyzer.tree :refer [check-recur-tails! fn-free-names check-fn-arities uniquify-params]]
             [jolt.analyzer.ffi :refer [analyze-ffi-layout analyze-ffi-fn analyze-ffi-pointer-fn
                                        analyze-ffi-signature-type]]
             [jolt.analyzer.native :refer [native-form? analyze-native-region]]
@@ -250,15 +250,6 @@
   ([env name arity prims]
    (-> env (assoc :recur name :recur-arity arity :recur-prims prims) (dissoc :recur-blocked :recur-casts))))
 
-;; (long v) / (double v) of a primitive init: the cast's own value when the init
-;; is a literal it accepts, else the cast, to run (and raise) as (long v) does.
-(defn- prim-cast-node [kind init]
-  (let [v (when (= :const (:op init)) (:val init))
-        folded (when (number? v)
-                 (try (if (= kind :long) (long v) (double v)) (catch Throwable _ nil)))]
-    (if (some? folded)
-      (const folded)
-      (coerce-node kind init (if (= kind :long) "jolt-long-cast" "jolt-double")))))
 
 
 (defn- binding-vector
@@ -321,22 +312,6 @@
                              e))
                  (conj pairs [nm init]))))
       [pairs env])))
-
-;; Clojure lets a later param shadow an earlier same-named one (a macro expander
-;; uses _ for both its &form and &env slots, so its param list is (_ _ …)); the
-;; body binds the LAST occurrence. Chez rejects duplicate formals, so rename every
-;; earlier duplicate to a fresh name — it is shadowed and unreferenceable.
-(defn- uniquify-params [names]
-  (let [n (count names)]
-    (loop [i 0 out []]
-      (if (< i n)
-        (let [nm (nth names i)
-              dup? (loop [j (inc i)]
-                     (cond (>= j n) false
-                           (= nm (nth names j)) true
-                           :else (recur (inc j))))]
-          (recur (inc i) (conj out (if dup? (gen-name (str nm "_")) nm))))
-        out))))
 
 ;; The JVM's macro calling convention: an expander fn's parameters are
 ;; [&form &env & declared], so (apply macro-fn form env args) is a legal call.
@@ -422,7 +397,7 @@
         ;; Scheme formal list ((lambda (a b . r))), so a positional duplicating
         ;; it ([_ x & _]) must rename too. The rest is the last occurrence and
         ;; always keeps its name, so only fixed slots ever change.
-        fixed (let [u (uniquify-params (cond-> (vec (:fixed pp)) rst (conj rst)))]
+        fixed (let [u (uniquify-params (cond-> (vec (:fixed pp)) rst (conj rst)) gen-name)]
                 (if rst (subvec u 0 (dec (count u))) u))
         ;; Always a recur target, variadic included: the back end gives the rest
         ;; param an ordinary positional slot (holding the collected seq), so recur
