@@ -595,14 +595,21 @@
 (defn- nhint-of [ctx sym]
   (let [m (form-sym-meta sym)] (when m (tag->pnkind (get m :tag)))))
 
-;; Is this let/loop binding symbol ^double-hinted? On the JVM such a hint does
-;; not convert the value the local holds, but each primitive arithmetic use
-;; unboxes it (RT.doubleCast). The analyzer marks every reference that resolves
-;; to THIS binding (:dcast on the :local node), so a later unhinted rebinding of
-;; the name is not cast and a later binding's init that reads it is;
-;; jolt.passes.numeric casts the marked uses (dcast-args).
-(defn double-hinted? [ctx bsym]
-  (and (form-sym? bsym) (= :double (nhint-of ctx bsym))))
+;; The primitive a let/loop binding's reads unbox to, :double or :long, or nil.
+;; On the JVM a ^double or ^long hint on such a local does not convert the value
+;; it holds -- (str x), (identity x) and (class x) see what the init answered --
+;; but each primitive arithmetic use unboxes it (RT.doubleCast / RT.longCast of
+;; an Object). A binding with no tag whose init is exactly such a local takes
+;; that local's class (LocalBinding.getJavaClass falls back to the init's), so
+;; (let [y x] (* y y)) unboxes too. The analyzer marks every reference that
+;; resolves to THIS binding (:dcast <kind> on the :local node), so a later
+;; unhinted rebinding of the name is not cast and a later binding's init that
+;; reads it is; jolt.passes.numeric casts the marked uses (dcast-args).
+(defn binding-unbox-kind [ctx bsym init]
+  (when (form-sym? bsym)
+    (if (some? (get (form-sym-meta bsym) :tag))
+      (let [k (nhint-of ctx bsym)] (when (or (= k :double) (= k :long)) k))
+      (when (= :local (get init :op)) (get init :dcast)))))
 
 ;; A primitive ARRAY hint on a param. Drives the aget/aset fast paths
 ;; (jolt.passes.numeric):
