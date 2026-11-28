@@ -871,10 +871,11 @@
       (string-append (jolt-cache-home) "/.jolt/aot-cache")))
 ;; Where the ~/.jolt caches hang from: HOME, else on Windows, where a desktop
 ;; shell sets none, the profile folder user.home reports (host-static-methods.ss),
-;; else ".". jolt.deps.io/home-dir draws the same line for ~/.m2 and the
+;; else ".". An empty HOME counts as unset, as jolt.deps.io/getenv reads it.
+;; jolt.deps.io/home-dir draws the same line for ~/.m2 and the
 ;; gitlibs, and build.ss's runtime and build caches come here too.
 (define (jolt-cache-home)
-  (or (getenv "HOME")
+  (or (let ((h (getenv "HOME"))) (and h (fx>? (string-length h) 0) h))
       (and (eq? (sa-os-family) 'windows)
            (let ((h (sys-user-home))) (and (fx>? (string-length h) 0) h)))
       "."))
