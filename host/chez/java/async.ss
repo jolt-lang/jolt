@@ -542,8 +542,16 @@
 ;; >! / >!! — put, blocking. false if closed; nil may not be put. With a
 ;; transducer the value is run through it (one put -> zero or more channel values);
 ;; a `reduced` result closes the channel.
-(define (jolt-async-give ch v) (ac-give ch v #f))
-(define (jolt-async-give!! ch v) (ac-give ch v #t))
+;; A port that is not a native channel (a WritePort of your own) goes through
+;; its put! with a promise, as upstream's >!! does (the overlay's __custom-put!!).
+(define (jolt-async-give ch v)
+  (if (async-chan? ch) (ac-give ch v #f) (async-custom-put!! ch v)))
+(define (jolt-async-give!! ch v)
+  (if (async-chan? ch) (ac-give ch v #t) (async-custom-put!! ch v)))
+(define (async-custom-put!! port v)
+  (jolt-invoke (var-deref "clojure.core.async" "__custom-put!!") port v))
+(define (async-custom-take!! port)
+  (jolt-invoke (var-deref "clojure.core.async" "__custom-take!!") port))
 (define (ac-give ch v intr?)
   (async-check-put! v)
   (let ((r (ac-give/locked ch v intr?)))
@@ -621,8 +629,10 @@
 ;; <! / <!! — take, blocking. Drains buffered values, then nil once closed + empty.
 ;; A promise channel PEEKS — its one value stays for every taker.
 ;; When the queue is empty, drains pending alt-putters before parking.
-(define (jolt-async-take ch) (ac-take ch #f))
-(define (jolt-async-take!! ch) (ac-take ch #t))
+(define (jolt-async-take ch)
+  (if (async-chan? ch) (ac-take ch #f) (async-custom-take!! ch)))
+(define (jolt-async-take!! ch)
+  (if (async-chan? ch) (ac-take ch #t) (async-custom-take!! ch)))
 (define (ac-take ch intr?)
   (jolt-with-mutex (async-chan-mu ch)
     (let loop ((reg #f))
@@ -1402,10 +1412,11 @@
 (cca-def! "timeout" jolt-async-timeout)
 (cca-def! "__port-put!" ac-port-put!)
 (cca-def! "__port-take!" ac-port-take!)
+;; nil is refused by a native channel only: upstream's put! hands any value to a
+;; port of your own, which decides for itself.
 (cca-def! "put!" (lambda (ch v . args)
   (if (async-chan? ch) (apply jolt-async-put! ch v args)
-      (begin (async-check-put! v)
-             (apply jolt-invoke (var-deref "clojure.core.async" "__custom-put!") ch v args)))))
+      (apply jolt-invoke (var-deref "clojure.core.async" "__custom-put!") ch v args))))
 (cca-def! "take!" (lambda (ch cb . args)
   (if (async-chan? ch) (apply jolt-async-take! ch cb args)
       (apply jolt-invoke (var-deref "clojure.core.async" "__custom-take!") ch cb args))))

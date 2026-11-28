@@ -476,7 +476,16 @@
         has-default (contains? opts :default)]
     ;; Validate every put before the readiness scan can mutate any channel.
     (dotimes [i n]
-      (let [port (nth ports i)]
+      (let [port (nth ports i)
+            ch (if (vector? port) (nth port 0) port)]
+        ;; the registration below is native: a port of your own would need a
+        ;; Handler that can withdraw its claim, which the native channels a
+        ;; forwarding port reaches cannot take
+        (when-not (clojure.core.async/chan? ch)
+          (throw (IllegalArgumentException.
+                   (str (if blocking? "alts!!" "alts!")
+                        " does not support a port that is not a channel: "
+                        (pr-str ch)))))
         (when (vector? port)
           (assert (some? (nth port 1)) "Can't put nil on channel"))))
     ;; one fast non-blocking scan for :default support
@@ -669,6 +678,19 @@
    (when-let [box (impl/take! port (fn-handler cb))]
      (port-callback! cb @box on-caller?))
    nil))
+
+;; <!! and >!! on a port that is not a native channel, as upstream writes both:
+;; the port's own take!/put! with a handler that delivers a promise, read
+;; straight from the box the port answers when it completes at once.
+(defn ^:no-doc __custom-take!! [port]
+  (let [p (promise)
+        box (impl/take! port (fn-handler (fn [v] (deliver p v))))]
+    (if box @box (deref p))))
+
+(defn ^:no-doc __custom-put!! [port v]
+  (let [p (promise)
+        box (impl/put! port v (fn-handler (fn [open?] (deliver p open?))))]
+    (if box @box (deref p))))
 
 (defmacro io-thread
   "Executes body on a FIBER, returning a channel that receives the result then

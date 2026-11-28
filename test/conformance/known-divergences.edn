@@ -1303,6 +1303,19 @@
    :check :prose
    :why "the JVM answer loses a value, and the jolt answer depends on a timeout firing"
    :note "Probed on core.async 1.9.865. Pinned by the \"core.async / rendezvous\" rows in test/chez/unit.edn; the pairing is alt-claim-pair! in host/chez/java/async.ss."}
+  ;; alts over a port you implement. The JVM's channels accept any Handler, so a
+  ;; ReadPort/WritePort that forwards to a channel takes part in alts!! like the
+  ;; channel itself. jolt's channels are native and take only a blockable
+  ;; fn-handler from a foreign port, which cannot withdraw a claim the way an alts
+  ;; registration must, so alts refuses such a port up front, before any op runs.
+  ;; put!, take!, <!!, >!!, <! and >! all work on one.
+  {:category :restrictive
+   :behavior "(alts!! [port]) where port is a reify of ReadPort forwarding to a channel holding 1"
+   :jvm "[1 port]"
+   :jolt "throws IllegalArgumentException: alts!! does not support a port that is not a channel"
+   :check :prose
+   :why "needs core.async on the JVM side, which certify's reference classpath does not carry"
+   :note "Probed on core.async 1.8.741. Pinned by the \"core.async / custom ports\" rows in test/chez/unit.edn; the refusal is do-alts* in stdlib/clojure/core/async.clj."}
   ;; The blocking channel ops: <!!, >!! and alts!! throw InterruptedException and
   ;; clear the flag, as on the JVM, and a flag already set makes an op that would
   ;; wait throw at once while one that can complete completes. What differs is what

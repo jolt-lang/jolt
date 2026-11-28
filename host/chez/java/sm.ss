@@ -334,13 +334,15 @@
 ;; Each op is (op args... k). Off a fiber it is today's blocking op with k applied
 ;; to the result in tail position — so a CPS'd body costs a thread backend nothing
 ;; and grows no stack per park. On a fiber a ready channel completes inline and an
-;; empty/full one parks cheaply.
+;; empty/full one parks cheaply. A port that is not a native channel (a ReadPort
+;; or WritePort of your own) takes the blocking op's custom-port path on a fiber
+;; too, whose promise deref parks by capturing.
 
 ;; The fiber branch checks the driver invariant BEFORE the channel mutex, so a
 ;; misuse throws with the channel and the waiter lists exactly as it found them.
 (define (jolt-sm-take ch k)
   (let ((f (jolt-current-fiber)))
-    (if f
+    (if (and f (async-chan? ch))
         (begin (jolt-sm-check-driver! 'clojure.core.async/__sm-take f)
                (jolt-sm-fiber-take f ch k #f))
         (jolt-invoke k (jolt-async-take ch)))))
@@ -349,7 +351,7 @@
 ;; the interruptible blocking take.
 (define (jolt-sm-take!! ch k)
   (let ((f (jolt-current-fiber)))
-    (if f
+    (if (and f (async-chan? ch))
         (begin (jolt-sm-check-driver! 'clojure.core.async/__sm-take!! f)
                (jolt-sm-fiber-take f ch k #t))
         (jolt-invoke k (jolt-async-take!! ch)))))
@@ -382,14 +384,14 @@
 
 (define (jolt-sm-put ch v k)
   (let ((f (jolt-current-fiber)))
-    (if f
+    (if (and f (async-chan? ch))
         (begin (jolt-sm-check-driver! 'clojure.core.async/__sm-put f)
                (jolt-sm-fiber-put f ch v k #f))
         (jolt-invoke k (jolt-async-give ch v)))))
 
 (define (jolt-sm-put!! ch v k)
   (let ((f (jolt-current-fiber)))
-    (if f
+    (if (and f (async-chan? ch))
         (begin (jolt-sm-check-driver! 'clojure.core.async/__sm-put!! f)
                (jolt-sm-fiber-put f ch v k #t))
         (jolt-invoke k (jolt-async-give!! ch v)))))
