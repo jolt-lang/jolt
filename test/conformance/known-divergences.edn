@@ -425,6 +425,16 @@
            :jvm "throws IllegalArgumentException"
            :jolt "[\\b 1]"}
    :note "jolt-aenwy. Kept: libraries ported to jolt read vectors through aget, and making it strict would break them for no gain on portable code."}
+  ;; The same indexed read answers nil for a nil receiver, as (nth nil 0) and
+  ;; (get nil 0) do on the JVM. RT/aget is the same read.
+  {:category :permissive
+   :behavior "(aget nil 0), (clojure.lang.RT/aget nil 0)"
+   :jvm "throws NullPointerException"
+   :jolt "nil"
+   :check {:expr "(aget (identity nil) 0)"
+           :jvm "throws NullPointerException"
+           :jolt "nil"}
+   :note "jolt-gcce6. Kept with the entry above: nil-punning like nth and get, and no portable program depends on the raise."}
   {:category :permissive
    :behavior "(ex-data (ex-info \"m\" 5))"
    :jvm "throws ClassCastException"
