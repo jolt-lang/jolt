@@ -328,7 +328,8 @@
       (lambda ()
        (jolt-with-ns-load-vars
         (lambda ()
-    (let ((result (let loop ((i 0) (result jolt-nil))
+    (let ((result (let ((locate (make-ce-locator expr)))
+                  (let loop ((i 0) (result jolt-nil))
                     (if (>= i end)
                         result
                         ;; rdr-read-top: a stray close delimiter is an
@@ -344,10 +345,12 @@
                                           ;; use land in the same namespace. Hardcoding
                                           ;; "user" lost mappings a runtime refer added to
                                           ;; the switched-to ns (jolt#… stdin ns-switch bug).
-                                          (jolt-compile-eval-form
-                                            (maybe-quote-require-args form)
-                                            (chez-current-ns))))
-                              result))))))
+                                          (begin
+                                            (ce-enter-unpositioned! form locate expr i end #f)
+                                            (jolt-compile-eval-form
+                                              (maybe-quote-require-args form)
+                                              (chez-current-ns)))))
+                              result)))))))
       (let ((s (jolt-repl-str result)))
         (when (and print? (not (string=? s "")))
           (display s) (newline))))))))))
