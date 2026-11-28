@@ -1788,11 +1788,14 @@
                        r (builder-literal (fn [k] (if (= k :b) odd k)) (array-map :a 1 :b 2 :c 3 :d 4))
                        [x & more] (vals r)]
                    (and (= 4 (count r)) (every? #(identical? x %) more)))")))
+;; a value whose toString raises: replace coerces through it (a nil would pun)
+(ev "(def builder-bad (reify Object (toString [_] (throw (IllegalStateException. \"bad header\")))))")
 (ok "a thrown value expression propagates as the ordinary call's throwable"
-    (equal? (ev "(try (builder-headers (array-map :a \"a\\n1\" :b nil :c \"unused\"))
-                  (catch Throwable t (str (class t) \" \" (ex-message t))))")
-            (ev "(try (clojure.string/replace nil \"\\n\" \",\")
+    (let ((got (ev "(try (builder-headers (array-map :a \"a\\n1\" :b builder-bad :c \"unused\"))
                   (catch Throwable t (str (class t) \" \" (ex-message t))))")))
+      (and (equal? got (ev "(try (clojure.string/replace builder-bad \"\\n\" \",\")
+                  (catch Throwable t (str (class t) \" \" (ex-message t))))"))
+           (has? got "bad header"))))
 
 ;; A root change mid-fold, then a continuation captured inside a step and
 ;; re-entered: each resumption carries the entries collected before it, and

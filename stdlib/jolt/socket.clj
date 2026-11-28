@@ -1002,8 +1002,13 @@
 
 ;; Objects.checkFromIndexSize, before anything else, as the JDK's socket streams
 ;; do: a negative len must not reach recv, where it is a huge size_t.
+;; A nil buffer is the JDK's NullPointerException; the unhinted alength would
+;; pun it to 0 (jolt-gcce6) and let a read or write of nothing succeed.
+(defn- need-buffer [b]
+  (if (nil? b) (throw (NullPointerException.)) b))
+
 (defn- check-from-index-size! [b off len]
-  (let [n (alength b)]
+  (let [n (alength (need-buffer b))]
     (when (or (neg? off) (neg? len) (> off (- n len)))
       (throw (IndexOutOfBoundsException.
               (str "Range [" off ", " off " + " len ") out of bounds for length " n))))))
@@ -1033,7 +1038,7 @@
             (if (pos? n) (bit-and (ffi/read buf :uint8 0) 0xff) -1))
           (finally (return-recv-buf! owner buf size)))))
      ([self b]
-      (let [len (alength b)]
+      (let [len (alength (need-buffer b))]
         (if (zero? len) 0 (recv-into! self b 0 len))))
      ([self b off len]
       (check-from-index-size! b off len)

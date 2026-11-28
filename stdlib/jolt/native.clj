@@ -257,7 +257,12 @@
       (let [cargs (vec (mapcat (fn [k a]
                                  (if-not k
                                    [a]
-                                   (let [_ (when (and (some? a) (not= (class a) (extern-array-class k)))
+                                   ;; a declared array parameter is a contract: nil
+                                   ;; is the NPE, not the 0 an unhinted alength puns
+                                   (let [_ (when (nil? a)
+                                             (throw (NullPointerException.
+                                                     (str "defextern: a ^" (name k) " argument got nil"))))
+                                         _ (when (not= (class a) (extern-array-class k))
                                              (throw (ClassCastException.
                                                      (str "defextern: a ^" (name k) " argument got "
                                                           (.getName (class a))))))

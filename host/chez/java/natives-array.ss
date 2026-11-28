@@ -954,7 +954,11 @@
 (define na-aset-boolean (na-typed-aset jolt-boolean))
 
 ;; --- coercions (identity on arrays; byte/short are masked scalar casts) ------
-(define (na-bytes x) (if (and (jolt-array? x) (eq? (jolt-array-kind x) 'byte)) x (na-byte-array x)))
+;; (bytes nil) is nil, as the other array casts and the JVM's cast are
+(define (na-bytes x)
+  (cond ((and (jolt-array? x) (eq? (jolt-array-kind x) 'byte)) x)
+        ((jolt-nil? x) jolt-nil)
+        (else (na-byte-array x))))
 (define (na-bytes? x) (and (jolt-array? x) (eq? (jolt-array-kind x) 'byte)))
 (define (na-identity x) x)
 (define (na-byte x) (jolt-byte-cast x))
