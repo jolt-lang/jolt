@@ -3653,10 +3653,11 @@
       (string-append (bld-cache-home) "/.jolt/runtime-cache")))
 ;; loader.ss's jolt-cache-home, which every jolt that builds has loaded. A gate
 ;; that loads build.ss on its own has no runtime to ask, and reads HOME or ".".
+;; The probe is a guard on the reference, as fibers.ss's are: top-level-bound?
+;; is blocklisted outside the target-owned files (portability-check.sh).
 (define (bld-cache-home)
-  (if (top-level-bound? 'jolt-cache-home)
-      ((top-level-value 'jolt-cache-home))
-      (or (getenv "HOME") ".")))
+  (guard (e (#t (or (getenv "HOME") ".")))
+    (jolt-cache-home)))
 (define (bld-runtime-cache-enabled?)
   (let ((e (getenv "JOLT_RUNTIME_CACHE")))
     (if (and (string? e) (fx>? (string-length e) 0))
