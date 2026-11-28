@@ -972,6 +972,10 @@
        (:v-aset node) (order-args (fn [as] (emit-call tail? "jolt-vaset" as tl ich)))
        ;; (alength a) on a hinted array: the backing's own length, a fixnum.
        (:v-alength node) (order-args (fn [as] (emit-call tail? "jolt-valength" as tl ich)))
+       ;; (aclone a) on a hinted array: nil throws instead of punning. Chez
+       ;; only: Gambit has no arrays and keeps the core call.
+       (and (:v-aclone node) (not= :gambit (session/target)))
+       (order-args (fn [as] (emit-call tail? "jolt-vaclone" as tl ich)))
        ;; (aset ^bytes a i v): the store's own helper, because the byte kind narrows
        ;; to signed 8 bits and must answer what it stored — jolt-vaset answers its
        ;; argument. No inline form: there is nothing to unbox on the way out.

@@ -3173,7 +3173,7 @@
                                   '() #f 0
                                   (and (pair? spec) (car spec) #t)
                                   (and (pair? spec) (pair? (cdr spec)) (cadr spec))
-                                  '() #f #f 0 #f))))
+                                  '() #f #f 0 #f #f))))
     (let ((st (jhost-state self)))
       ;; The core workers, eagerly. Above core, a worker appears when a task
       ;; arrives with nobody idle to take it, and not before: a cached pool that
@@ -3602,6 +3602,102 @@
   (jolt-throw (jolt-host-throwable
                "java.util.concurrent.RejectedExecutionException"
                "task rejected from executor: it is shut down")))
+;; A BOUNDED work queue (slot 5: a ThreadPoolExecutor built over an
+;; ArrayBlockingQueue or a bounded LinkedBlockingQueue, its capacity, or over a
+;; SynchronousQueue, 0) admits a task the way the JVM's execute does: into the
+;; queue while it has room, else onto a new thread while the pool is below its
+;; maximum, else to the rejection handler. Called under the queue mutex, before
+;; the task is queued. Answers queue, spawn (the slot is already claimed), full,
+;; or default for an unbounded queue, which keeps the growth rule below.
+;;
+;; "Room" counts only the tasks no taker is on its way to: a queued task an idle
+;; or starting worker will take is the JVM's handoff, not an occupied slot. So a
+;; SynchronousQueue, capacity 0, accepts a task exactly when a worker is free to
+;; take it. A pool whose workers have all gone (core 0) still gets one for a task
+;; it queues, as the JVM's recheck after the offer starts one.
+(define (executor-admit st)
+  (let ((cap (vector-ref st 5)))
+    (if (or (not cap) (>= cap executor-unbounded-workers))
+        'default
+        (let ((waiting (fx- (fx+ (vector-ref st 10) 1) (fx+ (vector-ref st 9) (vector-ref st 12)))))
+          (cond ((fx<=? waiting cap)
+                 (if (and (fx=? 0 (vector-ref st 4)) (executor-claim-worker! st)) 'spawn 'queue))
+                ((executor-claim-worker! st) 'spawn)
+                (else 'full))))))
+;; A task the pool cannot take goes to its RejectedExecutionHandler (slot 23),
+;; or, with none set, to the JVM's default AbortPolicy. Called with the mutex
+;; released. JOB is handed over as the Runnable.
+(define (executor-rejected-throw ex)
+  (jolt-throw (jolt-host-throwable
+               "java.util.concurrent.RejectedExecutionException"
+               (string-append "Task rejected from " (executor-to-string ex)))))
+(define (executor-reject-to-handler! self job)
+  (let ((h (vector-ref (jhost-state self) 23)))
+    (if h
+        (record-method-dispatch h "rejectedExecution" (list->cseq (list job self)))
+        (executor-rejected-throw self))))
+;; Queue JOB, under the queue mutex, and answer spawn when a worker has to be
+;; forked for it (outside the mutex) or #f. ADMIT is executor-admit's answer.
+(define (executor-queue-job! st job admit)
+  (let ((q (unbox (vector-ref st 1))))
+    (set-cdr! q (cons job (cdr q))))
+  (vector-set! st 10 (fx+ (vector-ref st 10) 1))
+  ;; One task, one taker: signal a single parked worker, and
+  ;; none at all when none is parked — a worker that is running
+  ;; or waiting on this mutex re-reads the queue before it
+  ;; parks, under this same hold, so there is no wake for it to
+  ;; miss.
+  (when (fx>? (vector-ref st 9) 0)
+    (jolt-cv-signal-one! (vector-ref st 3)))
+  ;; Grow if this task has no worker to take it — one parked in
+  ;; idle-wait, or one already forked and on its way to the queue.
+  ;;
+  ;; STARTING (st 12) belongs in that count for the reason the herd
+  ;; did (see the two conditions, above): a worker slow to ARRIVE
+  ;; also looks like a worker that is not coming. Counting only the
+  ;; parked ones, a fork that has not landed yet is invisible, so on
+  ;; a contended machine every submit inside that window forked
+  ;; another worker — and each one lengthened the window by
+  ;; contending for this mutex, which forked more still. A
+  ;; SEQUENTIAL submit/get loop, concurrency one throughout, took
+  ;; ~20 threads that way (one per task, all the work on the first
+  ;; of them) where it needs one; jolt-jml has the measurements.
+  ;; A starting worker is a taker, so counting it costs no
+  ;; legitimate growth: a burst that really does need n workers
+  ;; keeps depth ahead of idle+starting and still grows to n.
+  ;;
+  ;; This is Go's rule. Its scheduler counts the threads that are
+  ;; on their way to look for work (sched.nmspinning) and wakep()
+  ;; declines to start another while one exists — added there for
+  ;; the same symptom, "lots of unnecessary thread wake ups". The
+  ;; JVM does NOT do this: a SynchronousQueue offer succeeds only
+  ;; against a worker already parked in take, so a cached pool
+  ;; there counts parked workers exactly as this rule used to, and
+  ;; ThreadPoolExecutor's own javadoc grants that direct handoffs
+  ;; "admit the possibility of unbounded thread growth". So this
+  ;; is jolt being tighter than the JVM, not catching up to it.
+  ;;
+  ;; Go carries one more rule that this does not need: the last
+  ;; spinner to find work must wake a replacement. Go compares
+  ;; against "is there ANY spinner", because a spinner scans every
+  ;; queue and can absorb arbitrary work, so the invariant needs
+  ;; re-establishing by hand. The comparison here is against the
+  ;; COUNT of takers and each queued task needs its own, so it
+  ;; maintains itself: idle+starting >= depth already means one
+  ;; taker per queued task, and a worker cannot park while work is
+  ;; queued (executor-take-job! re-reads the depth under this same
+  ;; mutex before it waits).
+  ;;
+  ;; A bounded queue has already decided (executor-admit).
+  (case admit
+    ((spawn) 'spawn)
+    ((queue) #f)
+    (else
+     (if (and (fx>? (vector-ref st 10)
+                    (fx+ (vector-ref st 9) (vector-ref st 12)))
+              (executor-claim-worker! st))
+         'spawn
+         #f))))
 (define (executor-enqueue! self job)
   (let* ((st (jhost-state self))
          (vt (and (vector-ref st 22) (unstarted-virtual-thread job "")))
@@ -3613,66 +3709,16 @@
                       (vector-set! st 18 (cons (vector-ref (jhost-state vt) 4) (vector-ref st 18)))
                       'thread)
                      (else
-                      (let ((q (unbox (vector-ref st 1))))
-                        (set-cdr! q (cons job (cdr q))))
-                      (vector-set! st 10 (fx+ (vector-ref st 10) 1))
-                      ;; One task, one taker: signal a single parked worker, and
-                      ;; none at all when none is parked — a worker that is running
-                      ;; or waiting on this mutex re-reads the queue before it
-                      ;; parks, under this same hold, so there is no wake for it to
-                      ;; miss.
-                      (when (fx>? (vector-ref st 9) 0)
-                        (jolt-cv-signal-one! (vector-ref st 3)))
-                      ;; Grow if this task has no worker to take it — one parked in
-                      ;; idle-wait, or one already forked and on its way to the queue.
-                      ;;
-                      ;; STARTING (st 12) belongs in that count for the reason the herd
-                      ;; did (see the two conditions, above): a worker slow to ARRIVE
-                      ;; also looks like a worker that is not coming. Counting only the
-                      ;; parked ones, a fork that has not landed yet is invisible, so on
-                      ;; a contended machine every submit inside that window forked
-                      ;; another worker — and each one lengthened the window by
-                      ;; contending for this mutex, which forked more still. A
-                      ;; SEQUENTIAL submit/get loop, concurrency one throughout, took
-                      ;; ~20 threads that way (one per task, all the work on the first
-                      ;; of them) where it needs one; jolt-jml has the measurements.
-                      ;; A starting worker is a taker, so counting it costs no
-                      ;; legitimate growth: a burst that really does need n workers
-                      ;; keeps depth ahead of idle+starting and still grows to n.
-                      ;;
-                      ;; This is Go's rule. Its scheduler counts the threads that are
-                      ;; on their way to look for work (sched.nmspinning) and wakep()
-                      ;; declines to start another while one exists — added there for
-                      ;; the same symptom, "lots of unnecessary thread wake ups". The
-                      ;; JVM does NOT do this: a SynchronousQueue offer succeeds only
-                      ;; against a worker already parked in take, so a cached pool
-                      ;; there counts parked workers exactly as this rule used to, and
-                      ;; ThreadPoolExecutor's own javadoc grants that direct handoffs
-                      ;; "admit the possibility of unbounded thread growth". So this
-                      ;; is jolt being tighter than the JVM, not catching up to it.
-                      ;;
-                      ;; Go carries one more rule that this does not need: the last
-                      ;; spinner to find work must wake a replacement. Go compares
-                      ;; against "is there ANY spinner", because a spinner scans every
-                      ;; queue and can absorb arbitrary work, so the invariant needs
-                      ;; re-establishing by hand. The comparison here is against the
-                      ;; COUNT of takers and each queued task needs its own, so it
-                      ;; maintains itself: idle+starting >= depth already means one
-                      ;; taker per queued task, and a worker cannot park while work is
-                      ;; queued (executor-take-job! re-reads the depth under this same
-                      ;; mutex before it waits).
-                      (if (and (fx>? (vector-ref st 10)
-                                     (fx+ (vector-ref st 9) (vector-ref st 12)))
-                               (executor-claim-worker! st))
-                          'spawn
-                          #f))))))
+                      (let ((admit (executor-admit st)))
+                        (if (eq? admit 'full) 'full (executor-queue-job! st job admit))))))))
     ;; Both of these happen with the mutex RELEASED: a fork takes ~80us and the
     ;; queue cannot be shut for that long, and a throw has no business unwinding
     ;; through a lock region it does not need to hold.
     (case action
       ((spawn) (executor-spawn-worker! st))
       ((thread) (executor-start-task-thread! st vt))
-      ((reject) (executor-reject-task! st))
+      ((reject) (if (vector-ref st 23) (executor-reject-to-handler! self job) (executor-reject-task! st)))
+      ((full) (executor-reject-to-handler! self job))
       (else (void)))))
 (let ((single (lambda args (make-executor* "executor-service" 1 1 #f #f #f (thread-factory-in args))))
       (fixed  (lambda (n . args)
@@ -4070,64 +4116,90 @@
 ;; --- SynchronousQueue ---------------------------------------------------------
 ;; A queue with no capacity: each insert waits for a remove and each remove for
 ;; an insert, so an element is handed from one thread straight to another.
-;; promesa's cached-executor builds its ThreadPoolExecutor over one. That pool
-;; only reads a queue argument for an ArrayBlockingQueue's capacity, so here the
-;; class mostly has to exist and behave as the JDK's does when used directly.
+;; promesa's cached-executor builds its ThreadPoolExecutor over one, and that
+;; pool honours its handoff rule (executor-enqueue!: a task no idle worker can
+;; take starts a thread up to the maximum, and is rejected past it).
 ;;
-;; state #(mutex cond items takers): ITEMS are the offers waiting to be taken,
-;; oldest first, each #(value taken?); TAKERS counts removers waiting with no
-;; item yet. An untimed offer succeeds only when a taker is waiting for it, as
-;; the JDK's does; put and a timed offer wait until their item is taken, and
-;; withdraw it on a timeout or an interrupt. As a Collection it is always empty.
-(define (make-sync-queue) (make-jhost "sync-queue" (vector (make-mutex) (jolt-make-cv) '() 0)))
-(define (sq-take-item! st)               ; under the mutex, ITEMS non-empty
+;; state #(mutex cond putters takers). PUTTERS are the put/timed-offer elements
+;; waiting to be taken, oldest first, each #(value taken?). TAKERS are the
+;; take/timed-poll waits with no element yet, oldest first, each a SLOT
+;; #(value filled?). At most one of the two lists is non-empty: an insert that
+;; finds a taker fills that taker's slot and is done, and a remove that finds a
+;; putter takes its element.
+;;
+;; The slot is what makes a handoff final. Once an insert has filled a slot it
+;; has answered true, so the element belongs to that taker: a taker that is then
+;; interrupted, or whose timeout runs out before it wakes, still takes the
+;; element (keeping the interrupt status set, as the JDK does), and no other
+;; remover can reach it. An element dropped into a shared list instead would be
+;; orphaned by exactly that interrupt, after its offer had already succeeded.
+;; As a Collection the queue is always empty.
+(define (make-sync-queue) (make-jhost "sync-queue" (vector (make-mutex) (jolt-make-cv) '() '())))
+(define-jhost-tag-pred (sync-queue? t) (string=? t "sync-queue"))
+(define (sq-take-item! st)               ; under the mutex, PUTTERS non-empty
   (let ((e (car (vector-ref st 2))))
     (vector-set! st 2 (cdr (vector-ref st 2)))
     (vector-set! e 1 #t)
     (jolt-cv-wake! (vector-ref st 1))
     (vector-ref e 0)))
+;; Under the mutex: hand V to the oldest waiting taker, or answer #f with none.
+(define (sq-fill-taker! st v)
+  (let ((ts (vector-ref st 3)))
+    (and (pair? ts)
+         (let ((slot (car ts)))
+           (vector-set! st 3 (cdr ts))
+           (vector-set! slot 0 v)
+           (vector-set! slot 1 #t)
+           (jolt-cv-wake! (vector-ref st 1))
+           #t))))
 (define (sq-withdraw! st e) (vector-set! st 2 (remq e (vector-ref st 2))))
 ;; Hand V over, waiting until a taker has it. TIMEOUT is the (n unit) argument
 ;; list, or #f to wait for as long as it takes. Answers #t once taken, #f when
 ;; the timeout runs out first.
 (define (sq-put-wait self v timeout)
   (let* ((st (jhost-state self)) (mu (vector-ref st 0)) (e (vector v #f)))
-    (jolt-with-mutex mu
-      (vector-set! st 2 (append (vector-ref st 2) (list e)))
-      (jolt-cv-wake! (vector-ref st 1)))
-    (guard (x (#t (jolt-with-mutex mu (unless (vector-ref e 1) (sq-withdraw! st e))) (raise x)))
-      (jolt-cv-wait-interruptibly "SynchronousQueue.put" mu (vector-ref st 1)
-                                  (and timeout (ms->timeout (tu-args->ms timeout)))
-        (lambda (timed-out?)
-          (cond ((vector-ref e 1) #t)
-                (timed-out? (sq-withdraw! st e) #f)
-                (else jolt-cv-again)))))))
+    (or (jolt-with-mutex mu
+          (or (sq-fill-taker! st v)
+              (begin (vector-set! st 2 (append (vector-ref st 2) (list e))) #f)))
+        (guard (x (#t (jolt-with-mutex mu (unless (vector-ref e 1) (sq-withdraw! st e))) (raise x)))
+          (jolt-cv-wait-interruptibly "SynchronousQueue.put" mu (vector-ref st 1)
+                                      (and timeout (ms->timeout (tu-args->ms timeout)))
+            (lambda (timed-out?)
+              (cond ((vector-ref e 1) #t)
+                    (timed-out? (sq-withdraw! st e) #f)
+                    (else jolt-cv-again))))))))
+(define (sq-interrupted-exception? x)
+  (let ((v (jolt-unwrap-throw x)))
+    (and (jolt-ex-info-record? v)
+         (equal? (jolt-ex-info-record-class-name v) "java.lang.InterruptedException"))))
 ;; Take an item, waiting for one. Answers (v . #t), or #f on a timeout.
 (define (sq-take-wait self timeout)
-  (let* ((st (jhost-state self)) (mu (vector-ref st 0)))
+  (let* ((st (jhost-state self)) (mu (vector-ref st 0)) (slot (vector jolt-nil #f)))
     (or (jolt-with-mutex mu
           (if (pair? (vector-ref st 2))
               (cons (sq-take-item! st) #t)
-              (begin (vector-set! st 3 (fx+ (vector-ref st 3) 1))
-                     (jolt-cv-wake! (vector-ref st 1))
-                     #f)))
-        (guard (x (#t (jolt-with-mutex mu (vector-set! st 3 (fx- (vector-ref st 3) 1))) (raise x)))
+              (begin (vector-set! st 3 (append (vector-ref st 3) (list slot))) #f)))
+        ;; An interrupt (or any throw) out of the wait: a slot an insert already
+        ;; filled is still taken, with the interrupt status set again — the
+        ;; insert has answered true and nobody else can take the element. Only
+        ;; an unfilled slot is withdrawn.
+        (guard (x (#t (let ((filled? (jolt-with-mutex mu
+                                       (or (vector-ref slot 1)
+                                           (begin (vector-set! st 3 (remq slot (vector-ref st 3))) #f)))))
+                        (cond ((not filled?) (raise x))
+                              (else (when (sq-interrupted-exception? x)
+                                      (set-box! (current-interrupt-box) #t))
+                                    (cons (vector-ref slot 0) #t))))))
           (jolt-cv-wait-interruptibly "SynchronousQueue.take" mu (vector-ref st 1)
                                       (and timeout (ms->timeout (tu-args->ms timeout)))
             (lambda (timed-out?)
-              (cond ((pair? (vector-ref st 2))
-                     (vector-set! st 3 (fx- (vector-ref st 3) 1))
-                     (cons (sq-take-item! st) #t))
-                    (timed-out? (vector-set! st 3 (fx- (vector-ref st 3) 1)) #f)
+              (cond ((vector-ref slot 1) (cons (vector-ref slot 0) #t))
+                    (timed-out? (vector-set! st 3 (remq slot (vector-ref st 3))) #f)
                     (else jolt-cv-again))))))))
 ;; An untimed offer: only into the hands of a taker already waiting.
 (define (sq-offer-now self v)
   (let ((st (jhost-state self)))
-    (jolt-with-mutex (vector-ref st 0)
-      (and (fx>? (vector-ref st 3) (length (vector-ref st 2)))
-           (begin (vector-set! st 2 (append (vector-ref st 2) (list (vector v #f))))
-                  (jolt-cv-wake! (vector-ref st 1))
-                  #t)))))
+    (jolt-with-mutex (vector-ref st 0) (sq-fill-taker! st v))))
 (define (sq-null-check v) (when (jolt-nil? v) (throw-jvm (quote NullPointerException) jolt-nil)))
 (register-host-methods! "sync-queue"
   (list (cons "offer" (lambda (self v . args)
@@ -4159,10 +4231,13 @@
 ;; elements (jutil-colls.ss)
 (register-jutil-coll! "abq" 'coll abq-snapshot)
 (register-jutil-coll! "lbq" 'coll abq-snapshot)
+(register-jutil-coll! "sync-queue" 'coll (lambda (q) '()))
 ;; (seq q), (vec q) over a queue: the same snapshot, head first; (count q) is
-;; the size, without one.
+;; the size, without one. A SynchronousQueue holds nothing: nil and 0.
 (register-seq-arm! abq? (lambda (q) (list->cseq (abq-snapshot q))))
 (register-count-arm! abq? (lambda (q) (vector-ref (jhost-state q) 4)))
+(register-seq-arm! sync-queue? (lambda (q) jolt-nil))
+(register-count-arm! sync-queue? (lambda (q) 0))
 
 ;; FutureTask — a run-once task with a blocking get. State:
 ;; #(status override-flag override value error mutex cond thunk); status is one
@@ -4269,29 +4344,93 @@
 ;; ThreadPoolExecutor ctor: (core max keepAlive unit [queue] [factory]
 ;; [handler]) — core, max and keepAlive all reach the pool now that the pool can
 ;; grow and retire; a factory decides each worker's daemon flag and name
-;; (executor-spawn-worker!), and a handler is accepted and ignored. The workers up
-;; to core are eager, the rest appear as tasks arrive with nobody idle, and an
-;; above-core worker retires after keepAlive.
+;; (executor-spawn-worker!), and a handler is where a rejected task goes
+;; (executor-reject-to-handler!). The workers up to core are eager, the rest
+;; appear as tasks arrive, and an above-core worker retires after keepAlive.
 ;;
-;; WHEN a thread past core appears is the one place this still diverges, and it
-;; diverges in the direction of the caller's stated maximum: the JVM grows only
-;; once the work queue is FULL, so a TPE with an unbounded queue never passes
-;; core at all, and jolt has one unbounded queue for every pool. Growing on the
-;; handoff test instead means max means what it says. The pool is at least 1 for
-;; the same reason as newFixedThreadPool: a pool with no worker runs nothing.
+;; The work queue's CAPACITY is honoured: over an ArrayBlockingQueue, a bounded
+;; LinkedBlockingQueue or a SynchronousQueue (capacity 0, a direct handoff) the
+;; pool grows only once the queue is full and rejects past its maximum, as the
+;; JVM's does (executor-admit). The caller's queue object itself is not the one
+;; the pool uses; .getQueue answers a view of the pool's own.
+;;
+;; WHEN a thread past core appears over an UNBOUNDED queue is the one place this
+;; still diverges, and it diverges in the direction of the caller's stated
+;; maximum: the JVM grows only once the work queue is FULL, so a TPE with an
+;; unbounded queue never passes core at all. Growing on the handoff test instead
+;; means max means what it says. The pool is at least 1 for the same reason as
+;; newFixedThreadPool: a pool with no worker runs nothing.
+(define (rejection-handler-arg x)
+  (and (not (jolt-nil? x)) (not (procedure? x))
+       (or (iface-method x "rejectedExecution" 3)
+           (and (jhost? x) (host-method-ref (jhost-tag x) "rejectedExecution")))
+       x))
 (for-each (lambda (nm) (register-class-ctor! nm
             (lambda (core-n max-n . rest)
-              (let* ((q (and (>= (length rest) 3) (abq? (list-ref rest 2)) (list-ref rest 2)))
+              (let* ((q (and (>= (length rest) 3) (list-ref rest 2)))
+                     (cap (cond ((not q) #f)
+                                ((abq? q) (vector-ref (jhost-state q) 0))
+                                ((sync-queue? q) 0)
+                                (else #f)))
+                     (opts (if (>= (length rest) 3) (cdddr rest) '()))
+                     (handler (let loop ((as opts))
+                                (cond ((null? as) #f)
+                                      ((rejection-handler-arg (car as)) => values)
+                                      (else (loop (cdr as))))))
                      (max-n (max 1 (jnum->exact max-n)))
                      (core-n (min max-n (max 0 (jnum->exact core-n))))
                      ;; #f only when the ctor was called without them at all; a
                      ;; keepAlive of 0 is the JVM's "retire the moment you are
                      ;; idle" and stays 0.
-                     (keep (and (>= (length rest) 2) (tu->ms (car rest) (cadr rest)))))
-                (make-executor* "executor-service" core-n max-n keep
-                                (and q (vector-ref (jhost-state q) 0))
-                                #f (thread-factory-in (if (>= (length rest) 3) (cddr rest) '())))))))
+                     (keep (and (>= (length rest) 2) (tu->ms (car rest) (cadr rest))))
+                     (ex (make-executor* "executor-service" core-n max-n keep cap
+                                         #f (thread-factory-in opts))))
+                (vector-set! (jhost-state ex) 23 handler)
+                ex))))
           '("ThreadPoolExecutor" "java.util.concurrent.ThreadPoolExecutor"))
+;; The four RejectedExecutionHandlers ThreadPoolExecutor nests. AbortPolicy is
+;; what a pool with no handler of its own does (executor-rejected-throw);
+;; getRejectedExecutionHandler answers one shared instance of it for such a pool.
+(define (executor-shut-down? ex)
+  (and (jhost? ex) (vector? (jhost-state ex)) (vector-ref (jhost-state ex) 0)))
+(define (tpe-policy-reject kind r ex)
+  (case kind
+    ((abort) (executor-rejected-throw ex))
+    ;; runs the task on the thread that submitted it, unless the pool is shut down
+    ((caller-runs) (unless (executor-shut-down? ex) (jolt-invoke (runnable->thunk r))) jolt-nil)
+    ((discard) jolt-nil)
+    ;; drops the oldest waiting task and submits this one again
+    ((discard-oldest)
+     (unless (executor-shut-down? ex)
+       (executor-drop-oldest-waiting! (jhost-state ex))
+       (executor-enqueue! ex (runnable->thunk r)))
+     jolt-nil)))
+;; The oldest task in the queue that no worker is on its way to take. The first
+;; idle+starting tasks are the ones those workers will dequeue next (the JVM
+;; hands them over directly and they are not in its queue), so the one to drop
+;; is the next after them, if any.
+(define (executor-drop-oldest-waiting! st)
+  (jolt-with-mutex (vector-ref st 2)
+    (let ((k (fx+ (vector-ref st 9) (vector-ref st 12))))
+      (when (fx>? (vector-ref st 10) k)
+        (let* ((q (unbox (vector-ref st 1)))
+               (all (append (car q) (reverse (cdr q)))))
+          (set-car! q (let drop ((xs all) (i 0))
+                        (if (fx=? i k) (cdr xs) (cons (car xs) (drop (cdr xs) (fx+ i 1))))))
+          (set-cdr! q '())
+          (vector-set! st 10 (fx- (vector-ref st 10) 1)))))))
+(for-each
+  (lambda (p)
+    (let ((tag (car p)) (kind (cadr p)))
+      (register-host-methods! tag
+        (list (cons "rejectedExecution" (lambda (self r ex) (tpe-policy-reject kind r ex)))))
+      (for-each (lambda (nm) (register-class-ctor! nm (lambda () (make-jhost tag kind))))
+                (cddr p))))
+  '(("tpe-abort-policy" abort "ThreadPoolExecutor$AbortPolicy" "java.util.concurrent.ThreadPoolExecutor$AbortPolicy")
+    ("tpe-caller-runs-policy" caller-runs "ThreadPoolExecutor$CallerRunsPolicy" "java.util.concurrent.ThreadPoolExecutor$CallerRunsPolicy")
+    ("tpe-discard-policy" discard "ThreadPoolExecutor$DiscardPolicy" "java.util.concurrent.ThreadPoolExecutor$DiscardPolicy")
+    ("tpe-discard-oldest-policy" discard-oldest "ThreadPoolExecutor$DiscardOldestPolicy" "java.util.concurrent.ThreadPoolExecutor$DiscardOldestPolicy")))
+(define tpe-default-handler (make-jhost "tpe-abort-policy" 'abort))
 ;; .getQueue answers a live VIEW of the executor's internal queue — size reads
 ;; the real depth, remainingCapacity subtracts it from the advisory capacity
 ;; (Integer/MAX_VALUE without one). Honest for monitoring; not the caller's
@@ -4330,6 +4469,11 @@
         (cons "getCorePoolSize" (lambda (self) (vector-ref (jhost-state self) 6)))
         (cons "getMaximumPoolSize" (lambda (self) (vector-ref (jhost-state self) 7)))
         (cons "getCompletedTaskCount" (lambda (self) (vector-ref (jhost-state self) 21)))
+        (cons "getRejectedExecutionHandler" (lambda (self) (or (vector-ref (jhost-state self) 23) tpe-default-handler)))
+        (cons "setRejectedExecutionHandler" (lambda (self h)
+          (when (jolt-nil? h) (throw-jvm (quote NullPointerException) jolt-nil))
+          (vector-set! (jhost-state self) 23 h)
+          jolt-nil))
         (cons "toString" (lambda (self) (executor-to-string self)))))
 ;; ThreadPoolExecutor.toString: Object's, then the run state and the four counts
 (define (executor-to-string self)

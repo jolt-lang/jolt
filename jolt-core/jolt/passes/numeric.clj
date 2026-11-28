@@ -468,6 +468,11 @@
       ;; unboxed. A lying hint still gets jolt-alength's answer.
       (and (= nm "alength") (= n 1) (contains? length-akinds akind))
       [:long (assoc node1 :v-alength true)]
+      ;; (aclone a) -> jolt-vaclone: a read through the hint, so nil is the
+      ;; JVM's NullPointerException as it is for alength and aget, where the
+      ;; unhinted aclone puns nil.
+      (and (= nm "aclone") (= n 1) (contains? length-akinds akind))
+      [nil (assoc node1 :v-aclone true)]
       ;; (aset ^longs/^ints/^objects a i v) -> the direct backing write, returning
       ;; the stored value (JVM contract). ^bytes has its own clause below rather
       ;; than joining this one: it is the one kind that NARROWS at the store, and
