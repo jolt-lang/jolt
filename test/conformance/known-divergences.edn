@@ -425,6 +425,18 @@
            :jvm "throws IllegalArgumentException"
            :jolt "[\\b 1]"}
    :note "jolt-aenwy. Kept: libraries ported to jolt read vectors through aget, and making it strict would break them for no gain on portable code."}
+  ;; Where a throwing top-level def points. The JVM evaluates a top-level def's
+  ;; value by interpretation, so the first nested call to throw reports its own
+  ;; line and column; every other top-level form is compiled and reports its own
+  ;; start, as jolt does for all of them. jolt's source markers carry a line, not
+  ;; a column, so it names the def form. Fix planned after 0.8.32.
+  {:category :host-model
+   :behavior "a file whose line 2 is (def v (/ 1 0)), loaded with require"
+   :jvm "CompilerException at (b.clj:2:8), the (/ 1 0) call"
+   :jolt "CompilerException at (b.clj:2:1), the def form"
+   :check :prose
+   :why "the difference is in the error's source position when a FILE is loaded, which one expression evaluated by the gate cannot reproduce"
+   :note "A bare call and a let at top level already report the same position on both."}
   ;; A call the form itself proves can never succeed is refused at compile
   ;; time (:analyze/type-error), even in a branch that never runs. The JVM
   ;; compiles it and throws only if the call executes. Kept by decision for
