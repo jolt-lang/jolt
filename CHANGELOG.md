@@ -42,9 +42,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `defonce` and `^:jolt.reload/keep` vars survive a reload (deftype, defrecord
   and defprotocol included), `^:jolt.reload/no-reload` and `no-unload` opt a
   namespace out, and the upstream `:clj-reload/...` spellings work too. With no
-  `init`, it watches every source dir on the class path, `.jolt` files included
-  (`JOLT_RELOAD_AUTO_INIT=false` turns that off). clj-reload's own parse, core
-  and keep suites run as a smoke gate: 48 tests, all passing.
+  `init`, it watches every source dir on the class path except jolt's own,
+  `.jolt` files included, and reloads the same file `require` would pick when
+  `foo.jolt`, `foo.clj` and `foo.cljc` sit side by side
+  (`JOLT_RELOAD_AUTO_INIT=false` turns auto-init off). clj-reload's own parse,
+  core and keep suites run as a smoke gate, with jolt's additions: 51 tests,
+  all passing.
 - **A call that can never succeed is a compile error.** `(+ "s" 1)`,
   `(count :a)`, `("s" 1)`, or `(inc x)` where a `(string? x)` test just proved
   `x` a string, now fails to compile with `:analyze/type-error`, located at the
@@ -118,6 +121,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A protocol defined again after `remove-ns` starts with no extensions.**
+  Extensions were filed under the protocol's name and outlived its namespace,
+  so a namespace removed and loaded back (a reload) kept every `extend` its
+  source no longer had: `satisfies?` said true and the old method still ran.
+  Re-evaluating `defprotocol` in place still keeps them, as on the JVM.
+- **An unresolved bare symbol at the top level is reported on its own line.**
+  `zzz` alone on line 5 of a file was reported at the form before it, since a
+  symbol carries no position; the loader now records where the form starts.
+  The same holds for `load-string` and a multi-line `-e`.
+
 - A `jolt.native` region, `defnative` or `defextern` the region compiler
   rejects reports as `error[native/invalid-region]`, with
   `:jolt.error/kind :native/invalid-region` in its ex-data. It read as
@@ -158,12 +171,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   buffer passed to `chan` shares the channel's queue, so a caller that kept
   the `buffer`, `dropping-buffer` or `sliding-buffer` can watch it fill and
   drain (#1914).
-- **core.async `put!` and `take!` work on a port you implement.** They call
-  the `WritePort`/`ReadPort` protocol methods with a `fn-handler`, as
-  upstream does, and a forwarding port can hand that handler on to a native
-  channel. `clojure.core.async.impl.protocols` now has `Handler`, `WritePort`
-  and `FnHandler`. Custom ports in parking ops and `alts!` are still not
-  supported (#1913).
+- **core.async `put!`, `take!`, `<!!`, `>!!`, `<!` and `>!` work on a port
+  you implement.** They call the `WritePort`/`ReadPort` protocol methods with a
+  `fn-handler`, as upstream does, and a forwarding port can hand that handler
+  on to a native channel; `put!` hands such a port `nil` too, since only a
+  channel refuses it. `clojure.core.async.impl.protocols` now has `Handler`,
+  `WritePort` and `FnHandler`. `alts!`/`alts!!` still do not take one, and now
+  say so with an `IllegalArgumentException` naming the port instead of a raw
+  type error (#1913).
 
 - **`Class/forName` finds a class a stdlib provider declares** before anything
   has loaded it: `(Class/forName "java.net.ServerSocket")` threw
