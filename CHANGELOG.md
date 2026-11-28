@@ -51,8 +51,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   call and saying why it always throws; every such call in the form is listed.
   Only what the form itself proves feeds it (literals, what core ops return,
   locals a type test narrowed), never a type hint, a var's value or a caller,
-  so nothing that could run is rejected, and `make rettype` checks that every
-  rejected call throws at runtime. A likely mistake that could still be meant is
+  so no call that could succeed is rejected, and `make rettype` checks that
+  every rejected call throws at runtime. The JVM compiles such a call and
+  throws only if it runs, so a call in a branch that never runs is refused
+  here; that is recorded as a divergence. A likely mistake that could still be meant is
   a warning instead (`file:line:col: warning: …`): a mismatch only a `^String`
   hint claims, `min`/`max` beside an operand that may be NaN, or a call inside a
   `try` that catches what it throws, as `thrown?` assertions do. `jolt build`
@@ -76,6 +78,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`clojure.string` functions, `subs`, the regex searches, `alength` and
+  `aclone` pun a nil subject**, as `get` and `nth` already do: the transforms,
+  `subs`, `re-find`/`re-matches`/`re-seq` answer nil, `includes?`,
+  `starts-with?` and `ends-with?` answer false, `(alength nil)` is 0 and
+  `(aclone nil)` is nil. The JVM throws `NullPointerException` in all of
+  these; they are recorded as permissive divergences. Only the subject puns:
+  a nil needle, replacement or pattern beside a real string still throws, as
+  do method calls on nil and reads through an array type hint. `aset` on nil
+  now raises `NullPointerException` (it was a `RuntimeException`), and
+  `Arrays/asList` of nil raises instead of answering a one-element list.
+
 - **The heap ceiling leaves out the boot image, as `-Xmx` leaves out code and
   metaspace.** `JOLT_MAX_HEAP` (and the 25%-of-RAM default) now bounds the
   program's heap only. It counted Chez's static generation, the compiled
@@ -88,6 +101,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   same setting. As with `-Xmx`, a ceiling under 2MB is refused at startup.
 
 ### Performance
+
+- **Array and shift primitives that persistent-sorted-set leans on are
+  cheaper.** `System/arraycopy` between two `Object[]` arrays is one block move
+  (100k copies of 32 refs: 32.7 to 5.8 ms), `unsigned-bit-shift-right` skips
+  the 64-bit mask for a nonnegative operand (1M shifts: 30.7 to 6.8 ms),
+  `clojure.lang.RT/aget` and `RT/alength` call the array ops directly instead
+  of going through the variadic core fns, and `ByteArrayOutputStream.size` is
+  O(1) instead of copying the buffered bytes (8192 writes with a size check
+  after each allocated 35 MB, now 0.17 MB).
 
 - **Keyword lookups on mixed record types no longer re-cache on every call.**
   A `(:k r)` or `(get r :k)` site remembered one record type and replaced it
@@ -117,6 +139,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `(long x)` already tests for a fixnum.
 
 ### Fixed
+
+- `user.home` on Windows is the profile folder Windows reports, as the JVM
+  reads it. It answered `HOME`, or `""` when that was unset, so from a desktop
+  shell `fs/expand-home` turned `~/x` into a relative path.
+- `clojure.lang.RT/EMPTY_ARRAY` exists, a shared zero-length `Object[]`;
+  persistent-sorted-set's delete macro reads it.
+- `clojure.lang.RT/aget` and `RT/alength` no longer see a `with-redefs` of
+  `aget` or `alength`; on the JVM they are static methods.
 
 - A `jolt.native` region, `defnative` or `defextern` the region compiler
   rejects reports as `error[native/invalid-region]`, with

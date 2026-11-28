@@ -425,6 +425,19 @@
            :jvm "throws IllegalArgumentException"
            :jolt "[\\b 1]"}
    :note "jolt-aenwy. Kept: libraries ported to jolt read vectors through aget, and making it strict would break them for no gain on portable code."}
+  ;; A call the form itself proves can never succeed is refused at compile
+  ;; time (:analyze/type-error), even in a branch that never runs. The JVM
+  ;; compiles it and throws only if the call executes. Kept by decision for
+  ;; 0.8.32: the analysis uses only literals, core-op return types and
+  ;; type-test narrowing, so nothing that could run is rejected.
+  {:category :strictness
+   :behavior "(defn f [] (+ \"s\" 1)), (when false (inc \"s\"))"
+   :jvm "compiles; throws ClassCastException only if the call runs"
+   :jolt "compile error :analyze/type-error, located at the call"
+   :check {:expr "(do (eval (quote (defn tyerr-f [] (+ \"s\" 1)))) :compiled)"
+           :jvm ":compiled"
+           :jolt "throws ExceptionInfo"}
+   :note "From #1901. JOLT_CHECK=0 turns the check off. make rettype checks every rejected call throws at run time."}
   ;; Nil-punning, carried from collection reads to array reads and string
   ;; functions: a nil array or string answers what (get nil k), (nth nil i) and
   ;; (count nil) answer. The JVM throws NullPointerException in all of these.
