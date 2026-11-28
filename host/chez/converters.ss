@@ -224,14 +224,21 @@
 ;; case-lambda, not `. end`: a rest-arg list allocated on every call is most of
 ;; what a one-character (subs txt i (inc i)) costs, and a parser does that per
 ;; input position.
+;; A nil s answers nil, as clojure.string's fns do (nil-punning; the JVM
+;; throws NullPointerException, a :permissive divergence). The indices are not
+;; looked at then, as (get nil k) does not look at k.
 (define jolt-subs
   (case-lambda
     ((s start)
-     (let ((s (jolt-need-string s)))
-       (jolt-substr s (jolt->idx start) (string-length s))))
+     (if (jolt-nil? s)
+         jolt-nil
+         (let ((s (jolt-need-string s)))
+           (jolt-substr s (jolt->idx start) (string-length s)))))
     ((s start end)
-     (let ((s (jolt-need-string s)))
-       (jolt-substr s (jolt->idx start) (jolt->idx end))))))
+     (if (jolt-nil? s)
+         jolt-nil
+         (let ((s (jolt-need-string s)))
+           (jolt-substr s (jolt->idx start) (jolt->idx end)))))))
 
 ;; vec: a pvec from any seqable. A vector comes back as itself minus its
 ;; metadata — clojure.core/vec's (with-meta coll nil) — so it is a copy only when

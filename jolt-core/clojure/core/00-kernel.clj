@@ -26,6 +26,8 @@
 (defn subvec
   ([v start] (subvec v start (count v)))
   ([v start end]
+   ;; RT.subvec reads v.count(): nil is a NullPointerException there
+   (when (nil? v) (throw (jolt.host/throwable "java.lang.NullPointerException" nil)))
    (when (not (vector? v))
      (throw (jolt.host/throwable "java.lang.ClassCastException"
                                   (str "subvec requires a vector: " v))))

@@ -973,9 +973,9 @@
 ;; plain Object — the same outcomes the guarded call used to reach by raising.
 (define (jolt-class-name x) #f)
 ;; alength in call position (the op registry's native, natives-array.ss on
-;; Chez): the count of any array-like, nil refused — post-prelude names it.
+;; Chez): the count of any array-like, nil 0 as on Chez — post-prelude names it.
 (define (jolt-alength a)
-  (if (jolt-nil? a) (error 'alength "null") (jolt-count a)))
+  (if (jolt-nil? a) 0 (jolt-count a)))
 ;; the hinted alength the numeric pass emits (natives-array.ss)
 (define (jolt-valength a) (jolt-alength a))
 ;; natives-array.ss's typed reference array, for the shared interop files that

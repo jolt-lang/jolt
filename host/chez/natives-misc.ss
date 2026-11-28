@@ -58,7 +58,8 @@
                      ((hex-char? c) (loop (fx+ i 1)))
                      (else #f)))))))
 (define (jolt-parse-uuid s)
-  (cond ((not (string? s)) (throw-jvm (quote ClassCastException) (string-append (jolt-final-str s) " cannot be cast to java.lang.String")))
+  (cond ((jolt-nil? s) (throw-jvm (quote NullPointerException) jolt-nil))   ; parse-uuid's (.length s)
+        ((not (string? s)) (throw-jvm (quote ClassCastException) (string-append (jolt-final-str s) " cannot be cast to java.lang.String")))
         ((uuid-shape? s) (make-juuid (string-downcase s)))
         (else jolt-nil)))
 

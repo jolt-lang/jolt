@@ -229,7 +229,9 @@
 ;; non-string), so a (.m f-expr …) interop target types :str and emits the
 ;; string native directly. Per-namespace: clojure.core/replace is polymorphic,
 ;; clojure.string/replace is always a string.
-(def str-ret-fns #{"str" "name" "subs" "pr-str" "format"})
+;; subs is not here: it answers nil for a nil string (nil-punning, a
+;; :permissive divergence), so its result is not proven a string.
+(def str-ret-fns #{"str" "name" "pr-str" "format"})
 
 ;; --- interop return types ----------------------------------------------------
 ;; The type a `.method` call ANSWERS, keyed by the method name, per proven
@@ -270,6 +272,7 @@
     (= tt :kw) (get kw-method-ret m)
     (= tt :sb) (get sb-method-ret m)
     :else nil))
-(def string-ns-ret-fns
-  #{"upper-case" "lower-case" "capitalize" "trim" "triml" "trimr" "trim-newline"
-    "reverse" "replace" "replace-first" "join" "escape"})
+;; Only join: every other clojure.string transform answers nil for a nil s
+;; (stdlib/clojure/string.clj), so typing it :str would let string? fold to
+;; true and the all-string str path and the string interop natives take a nil.
+(def string-ns-ret-fns #{"join"})

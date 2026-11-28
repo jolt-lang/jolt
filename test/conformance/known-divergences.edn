@@ -425,6 +425,37 @@
            :jvm "throws IllegalArgumentException"
            :jolt "[\\b 1]"}
    :note "jolt-aenwy. Kept: libraries ported to jolt read vectors through aget, and making it strict would break them for no gain on portable code."}
+  ;; Nil-punning, carried from collection reads to array reads and string
+  ;; functions: a nil array or string answers what (get nil k), (nth nil i) and
+  ;; (count nil) answer. The JVM throws NullPointerException in all of these.
+  ;; Only the subject puns; a nil needle, match, replacement or pattern beside a
+  ;; real string still throws, and so does a write (aset nil ...) or a method
+  ;; call on nil (.length nil). Checked against the conformance libraries: none
+  ;; of their suites depends on these raising (jolt-gcce6).
+  {:category :permissive
+   :behavior "array reads of nil: (aget nil 0), (aget nil 0 0), (alength nil), (aclone nil)"
+   :jvm "throws NullPointerException"
+   :jolt "nil, nil, 0, nil"
+   :check {:expr "(let [n (identity nil)] (mapv (fn [f] (try (f) (catch Throwable e (keyword (.getSimpleName (class e)))))) [#(aget n 0) #(aget n 0 0) #(alength n) #(aclone n)]))"
+           :jvm "[:NullPointerException :NullPointerException :NullPointerException :NullPointerException]"
+           :jolt "[nil nil 0 nil]"}
+   :note "RT/aget and RT/alength are the same reads; areduce and amap over nil follow from alength. A read through an array type hint (^longs, ^doubles, ^objects) does not pun: the hint is a contract (:type-hint-model) and nil there is the NPE. alength nil was an NPE until jolt-gcce6 (#1677 kept it)."}
+  {:category :permissive
+   :behavior "clojure.string transforms and subs of a nil string"
+   :jvm "throws NullPointerException"
+   :jolt "nil"
+   :check {:expr "(let [n (identity nil)] (mapv (fn [f] (try (f) (catch Throwable e (keyword (.getSimpleName (class e)))))) [#(clojure.string/upper-case n) #(clojure.string/lower-case n) #(clojure.string/capitalize n) #(clojure.string/trim n) #(clojure.string/triml n) #(clojure.string/trimr n) #(clojure.string/trim-newline n) #(clojure.string/reverse n) #(clojure.string/replace n \"a\" \"b\") #(clojure.string/replace-first n \"a\" \"b\") #(clojure.string/escape n {}) #(clojure.string/re-quote-replacement n) #(clojure.string/split n #\",\") #(clojure.string/split-lines n) #(subs n 0) #(subs n 0 1)]))"
+           :jvm "[:NullPointerException :NullPointerException :NullPointerException :NullPointerException :NullPointerException :NullPointerException :NullPointerException :NullPointerException :NullPointerException :NullPointerException :NullPointerException :NullPointerException :NullPointerException :NullPointerException :NullPointerException :NullPointerException]"
+           :jolt "[nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil]"}
+   :note "jolt-gcce6. The clojure-test-suite asserts the raise for several of these (test/chez/cts-known-failures.txt)."}
+  {:category :permissive
+   :behavior "clojure.string predicates and searches, re-find, re-matches and re-seq over a nil string"
+   :jvm "throws NullPointerException"
+   :jolt "false for includes?, starts-with?, ends-with?; nil for the rest"
+   :check {:expr "(let [n (identity nil)] (mapv (fn [f] (try (f) (catch Throwable e (keyword (.getSimpleName (class e)))))) [#(clojure.string/includes? n \"a\") #(clojure.string/starts-with? n \"a\") #(clojure.string/ends-with? n \"a\") #(clojure.string/index-of n \"a\") #(clojure.string/last-index-of n \"a\") #(re-find #\"a\" n) #(re-matches #\"a\" n) #(re-seq #\"a\" n)]))"
+           :jvm "[:NullPointerException :NullPointerException :NullPointerException :NullPointerException :NullPointerException :NullPointerException :NullPointerException :NullPointerException]"
+           :jolt "[false false false nil nil nil nil nil]"}
+   :note "jolt-gcce6."}
   {:category :permissive
    :behavior "(ex-data (ex-info \"m\" 5))"
    :jvm "throws ClassCastException"

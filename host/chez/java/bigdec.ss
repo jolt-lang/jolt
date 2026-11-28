@@ -92,6 +92,9 @@
     ((and (number? x) (exact? x) (rational? x)) (jbd-rational->bigdec x))
     ((string? x) (jolt-bigdec-from-string x))
     ((number? x) (jolt-bigdec-from-string (jolt-num->string x)))
+    ;; nil passes every instance? test in clojure.core/bigdec and dies in its
+    ;; final Number cast: a NullPointerException
+    ((jolt-nil? x) (throw-jvm 'NullPointerException jolt-nil))
     (else (throw-jvm (if (string? x) (quote NumberFormatException) (quote IllegalArgumentException))
                  (string-append "bigdec: cannot coerce " (jolt-final-str x))))))
 

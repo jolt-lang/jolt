@@ -373,7 +373,12 @@
                   (vector-set! out i (if s s jolt-nil))
                   (loop (fx+ i 1)))))))))
 
+;; re-matches, re-find and re-seq answer nil for a nil string, as the
+;; clojure.string searches do (nil-punning; the JVM throws
+;; NullPointerException, a :permissive divergence). A nil pattern still throws.
 (define (jolt-re-matches re s)
+  (if (jolt-nil? s) (begin (jolt-re-pattern re) jolt-nil) (jolt-re-matches* re s)))
+(define (jolt-re-matches* re s)
   (let* ((s (rx-charseq->string s))
          (m (irregex-match (regex-t-irx (jolt-re-pattern re)) s)))
     (if m (irx-result m) jolt-nil)))
@@ -493,8 +498,10 @@
 (define jolt-re-find
   (case-lambda
     ((re s)
-     (let ((m (irregex-search (regex-t-irx (jolt-re-pattern re)) (rx-charseq->string s))))
-       (if m (irx-result m) jolt-nil)))
+     (if (jolt-nil? s)
+         (begin (jolt-re-pattern re) jolt-nil)
+         (let ((m (irregex-search (regex-t-irx (jolt-re-pattern re)) (rx-charseq->string s))))
+           (if m (irx-result m) jolt-nil))))
     ((m)
      (let* ((end (matcher-t-rend m))
             (start (matcher-t-pos m))
@@ -687,6 +694,8 @@
 ;; one on a zero-width match). nil when there are no matches (Clojure: seq-able as
 ;; nil, so (if-let [m (re-seq ...)] ...) works).
 (define (jolt-re-seq re s)
+  (if (jolt-nil? s) (begin (jolt-re-pattern re) jolt-nil) (jolt-re-seq* re s)))
+(define (jolt-re-seq* re s)
   (let* ((s (rx-charseq->string s))
          (irx (regex-t-irx (jolt-re-pattern re)))
          (len (string-length s)))
