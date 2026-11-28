@@ -11,12 +11,25 @@
 ;; single-proc natives (natives-str.ss) carrying the same semantics. Calls
 ;; already compiled against these vars pick the new values up through the var
 ;; cells, so no remint is needed.
-(def-var! "clojure.string" "starts-with?" str-starts-with?)
-(def-var! "clojure.string" "ends-with?" str-ends-with?)
-(def-var! "clojure.string" "includes?" str-includes?)
-(def-var! "clojure.string" "index-of" str-index-of*)
-(def-var! "clojure.string" "upper-case" str-upper-c)
-(def-var! "clojure.string" "lower-case" str-lower-c)
+;;
+;; A nil s puns here as it does in the overlay (stdlib/clojure/string.clj): a
+;; predicate answers false, a search or a transform nil. The natives themselves
+;; keep the NullPointerException, since .startsWith / .endsWith interop compiles
+;; to them (backend_scheme/interop.clj) and a method call on nil still raises.
+(def-var! "clojure.string" "starts-with?"
+  (lambda (s p) (if (jolt-nil? s) #f (str-starts-with? s p))))
+(def-var! "clojure.string" "ends-with?"
+  (lambda (s p) (if (jolt-nil? s) #f (str-ends-with? s p))))
+(def-var! "clojure.string" "includes?"
+  (lambda (s p) (if (jolt-nil? s) #f (str-includes? s p))))
+(def-var! "clojure.string" "index-of"
+  (case-lambda
+    ((s v) (if (jolt-nil? s) jolt-nil (str-index-of* s v)))
+    ((s v from) (if (jolt-nil? s) jolt-nil (str-index-of* s v from)))))
+(def-var! "clojure.string" "upper-case"
+  (lambda (s) (if (jolt-nil? s) jolt-nil (str-upper-c s))))
+(def-var! "clojure.string" "lower-case"
+  (lambda (s) (if (jolt-nil? s) jolt-nil (str-lower-c s))))
 ;; clojure.string/replace with a STRING pattern and STRING replacement is a
 ;; literal replace-all (JVM semantics) — the common "-" -> "_" / quoting case.
 ;; The overlay replace routes through to-str + str-replace-all's pattern-type
@@ -25,9 +38,11 @@
   (let ((ov-replace (var-deref "clojure.string" "replace")))
     (case-lambda
       ((s match replacement)
-       (if (and (string? match) (string? replacement))
-           (str-replace-literal (str-coerce s) match replacement)
-           (jolt-invoke ov-replace s match replacement))))))
+       (cond
+         ((jolt-nil? s) jolt-nil)
+         ((and (string? match) (string? replacement))
+          (str-replace-literal (str-coerce s) match replacement))
+         (else (jolt-invoke ov-replace s match replacement)))))))
 (def-var! "clojure.string" "replace" jolt-string-replace)
 
 ;; A confined reduce-kv whose callback only hands its accumulator to a final

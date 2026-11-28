@@ -3949,7 +3949,11 @@
 ;;
 ;; asList is varargs: an Object[] is the list's array, and loose elements get a
 ;; fresh one, the looseness String/format already has.
+;; A lone nil is the null array the JVM's asList(T...) is handed, so it raises
+;; NullPointerException (it used to be a one-element list of nil).
 (define (arrays-as-list . args)
+  (when (and (pair? args) (null? (cdr args)) (jolt-nil? (car args)))
+    (throw-jvm 'NullPointerException "Cannot read the array length because \"array\" is null"))
   (let ((arr (if (and (= 1 (length args)) (jolt-array? (car args))
                       (na-ref-kind? (jolt-array-kind (car args))))
                  (car args)
