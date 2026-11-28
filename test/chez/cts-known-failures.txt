@@ -38,5 +38,25 @@ clojure.core-test.rem 16 0
 clojure.core-test.short 1 0
 clojure.core-test.star 11 0
 clojure.core-test.star-squote 9 0
+# nil-punning: a nil string answers nil (false for starts-with?/ends-with?)
+# where the suite's :default branch asserts the JVM's NullPointerException.
+# Its :cljs and :cljr branches already differ there. A :permissive entry in
+# known-divergences.edn (jolt-gcce6). The string-test entries below marked
+# nil-punning are the same case.
+clojure.core-test.subs 1 0
 clojure.core-test.transient 2 0
 clojure.core-test.vec 1 0
+# nil-punning
+clojure.string-test.capitalize 1 0
+# nil-punning
+clojure.string-test.ends-with-qmark 1 0
+# nil-punning
+clojure.string-test.escape 1 0
+# nil-punning
+clojure.string-test.lower-case 1 0
+# nil-punning
+clojure.string-test.reverse 1 0
+# nil-punning
+clojure.string-test.starts-with-qmark 1 0
+# nil-punning
+clojure.string-test.upper-case 1 0
