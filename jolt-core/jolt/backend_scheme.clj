@@ -901,6 +901,39 @@
                      tail?
                      (fn [build] (ordered-call (vec (drop 2 arg-nodes)) (vec (drop 2 (:args c))) build))))))
 
+;; The runtime helper a hinted-array access lowers to, by the flag
+;; jolt.passes.numeric set: [flag helper chez-only?].
+(def ^:private array-helper-calls
+  [;; (aget ^longs/^ints/^bytes/^objects a i) and its aset twin. A boxed backing
+   ;; cannot unbox, so there is no inline form and no hoisted vector — the win is
+   ;; skipping jolt-nth's dispatch walk, which the call already gets.
+   [:v-aget "jolt-vaget" false]
+   [:v-aset "jolt-vaset" false]
+   ;; (alength a) on a hinted array: the backing's own length, a fixnum.
+   [:v-alength "jolt-valength" false]
+   ;; (aclone a) on a hinted array: nil throws instead of punning. Chez only:
+   ;; Gambit has no arrays and keeps the core call.
+   [:v-aclone "jolt-vaclone" true]
+   ;; (aset ^bytes a i v): the store's own helper, because the byte kind narrows
+   ;; to signed 8 bits and must answer what it stored — jolt-vaset answers its
+   ;; argument. No inline form: there is nothing to unbox on the way out.
+   [:b-aset "jolt-baset" false]])
+
+(defn- array-helper-call [node]
+  (some (fn [[flag helper chez-only?]]
+          (when (and (get node flag) (or (not chez-only?) (not= :gambit (session/target))))
+            helper))
+        array-helper-calls))
+
+;; The operator a call applies directly to its operands, or nil: a
+;; java.lang.Math member over flonums (:fl-op) or fixnums (:lng-op, its jolt-l-*
+;; macro, jolt.passes.numeric math-lng-ops), or a clojure.core call the
+;; collection lattice proved reduces to a Chez primitive (:prim-op, (count s) /
+;; (str a b) over proven strings, jolt.passes.types str-prim-op) — no var
+;; deref, no jolt-invoke, no type dispatch.
+(defn- direct-op-name [node]
+  (or (:fl-op node) (:lng-op node) (:prim-op node)))
+
 ;; Calls an earlier pass annotated with how to lower them.
 (defn- emit-annotated-invoke [c]
   (let [node (:node c) arg-nodes (:arg-nodes c) tail? (:tail? c)
@@ -959,31 +992,20 @@
        ;; and answers the Float unless an fl op takes the result (:fl-unbox).
        (:fl-aset node)
        (emit-fl-aset node tail? arg-nodes tl ich order-args)
-       ;; (aget ^longs/^ints/^bytes/^objects a i) and its aset twin. A boxed backing
-       ;; cannot unbox, so there is no inline form and no hoisted vector — the win is
-       ;; skipping jolt-nth's dispatch walk, which the call already gets.
-       (:v-aget node) (order-args (fn [as] (emit-call tail? "jolt-vaget" as tl ich)))
+       ;; a hinted-array read or write lowered to its runtime helper
+       ;; (array-helper-calls)
+       (array-helper-call node)
+       (order-args (fn [as] (emit-call tail? (array-helper-call node) as tl ich)))
        ;; (nth coll i) / (get coll i) over a proven-:long index: a vector's
        ;; in-range element is read inline, anything else makes the call it
        ;; would have made. Chez only: the read is the runtime's
        ;; pvec-nth-in-range macro, which code Gambit evaluates cannot see.
        (and (:vec-idx node) (:nop c) (not= :gambit (session/target)))
        (emit-vec-idx-read (:nop c) tail? tl ich order-args)
-       (:v-aset node) (order-args (fn [as] (emit-call tail? "jolt-vaset" as tl ich)))
-       ;; (alength a) on a hinted array: the backing's own length, a fixnum.
-       (:v-alength node) (order-args (fn [as] (emit-call tail? "jolt-valength" as tl ich)))
-       ;; (aset ^bytes a i v): the store's own helper, because the byte kind narrows
-       ;; to signed 8 bits and must answer what it stored — jolt-vaset answers its
-       ;; argument. No inline form: there is nothing to unbox on the way out.
-       (:b-aset node) (order-args (fn [as] (emit-call tail? "jolt-baset" as tl ich)))
-       (:fl-op node) (order-args (fn [as] (str "(" (:fl-op node) " " (str/join " " as) ")")))
-       ;; the integer twin of :fl-op — a java.lang.Math member over proven fixnum
-       ;; operands, lowered to its jolt-l-* macro (jolt.passes.numeric math-lng-ops).
-       (:lng-op node) (order-args (fn [as] (str "(" (:lng-op node) " " (str/join " " as) ")")))
-       ;; a clojure.core call the collection lattice proved reduces to a Chez
-       ;; primitive — (count s) / (str a b) over proven strings (jolt.passes.types
-       ;; str-prim-op). No var deref, no jolt-invoke, no type dispatch.
-       (:prim-op node) (order-args (fn [as] (str "(" (:prim-op node) " " (str/join " " as) ")")))
+       ;; a call lowered to a Chez primitive or jolt macro applied to its
+       ;; operands (direct-op-name)
+       (direct-op-name node)
+       (order-args (fn [as] (str "(" (direct-op-name node) " " (str/join " " as) ")")))
        ;; hint-directed fast arithmetic: jolt.passes.numeric proved every operand a
        ;; flonum (^double) or fixnum (^long), so emit the Chez fl*/fx* op.
        (:num-kind node) (emit-numeric (:num-kind node) (:name (:fnode c)) (:args c) order-args)

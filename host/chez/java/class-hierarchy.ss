@@ -1410,6 +1410,12 @@
 (jch-register-supers! "java.util.concurrent.ThreadPoolExecutor"
                       '("java.util.concurrent.AbstractExecutorService"
                         "java.util.concurrent.ExecutorService" "java.util.concurrent.Executor"))
+;; ThreadPoolExecutor's four nested rejection policies (concurrency.ss)
+(for-each (lambda (c) (jch-register-supers! c '("java.util.concurrent.RejectedExecutionHandler")))
+          '("java.util.concurrent.ThreadPoolExecutor$AbortPolicy"
+            "java.util.concurrent.ThreadPoolExecutor$CallerRunsPolicy"
+            "java.util.concurrent.ThreadPoolExecutor$DiscardPolicy"
+            "java.util.concurrent.ThreadPoolExecutor$DiscardOldestPolicy"))
 ;; ForkJoinPool (concurrency.ss): an AbstractExecutorService, NOT a
 ;; ThreadPoolExecutor. ForkJoinWorkerThread is registered so that it resolves as
 ;; a class (promesa imports it and hints with it), though a pool's workers are
@@ -1663,6 +1669,10 @@
     ("abq" . "java.util.concurrent.ArrayBlockingQueue")
     ("lbq" . "java.util.concurrent.LinkedBlockingQueue")
     ("sync-queue" . "java.util.concurrent.SynchronousQueue")
+    ("tpe-abort-policy" . "java.util.concurrent.ThreadPoolExecutor$AbortPolicy")
+    ("tpe-caller-runs-policy" . "java.util.concurrent.ThreadPoolExecutor$CallerRunsPolicy")
+    ("tpe-discard-policy" . "java.util.concurrent.ThreadPoolExecutor$DiscardPolicy")
+    ("tpe-discard-oldest-policy" . "java.util.concurrent.ThreadPoolExecutor$DiscardOldestPolicy")
     ("forkjoin-pool" . "java.util.concurrent.ForkJoinPool")
     ("fj-default-factory" . "java.util.concurrent.ForkJoinPool$DefaultForkJoinWorkerThreadFactory")
     ("future-task" . "java.util.concurrent.FutureTask")
