@@ -649,6 +649,8 @@
 ;; descriptor under it takes the bytes themselves — see pw-write-bytes! below.
 (define (writer-piece-range x rest)
   (cond
+    ;; Writer.write(String) / write(char[]) of nil reads its length: an NPE
+    ((jolt-nil? x) (throw-jvm 'NullPointerException jolt-nil))
     ((byte-array-arg? x) (utf8-bytes->string (byte-array-range x rest)))
     ;; a char[] region is (off, len) over the array's own units
     ((and (pair? rest) (pair? (cdr rest)) (char-array-arg? x))
@@ -2175,6 +2177,7 @@
 ;; this is the same defaulting, shared by the readers that did not.
 (define (reader-read-buf-args rest)
   (let ((cbuf (car rest)))
+    (when (jolt-nil? cbuf) (throw-null-array "cbuf"))
     (if (>= (length rest) 3)
         (values cbuf (jnum->exact (cadr rest)) (jnum->exact (caddr rest)))
         (values cbuf 0 (ja-len cbuf)))))
@@ -2238,6 +2241,7 @@
                                 (begin (sr-pos! self (+ p 1)) (->num (char->integer (string-ref s p))))))
                            ;; .read(cbuf, off, len) -> fill cbuf, return count or -1 at EOF
                            (else
+                            (when (jolt-nil? (car rest)) (throw-null-array "cbuf"))
                             (let ((slen (string-length s)))
                               (if (>= p slen) -1
                                   (let-values (((cbuf off len) (reader-read-buf-args rest)))
@@ -3034,6 +3038,7 @@
 (define (b64-self-mime? self) (b64-state-ref self 2 #f))
 (define (->bytevector x)
   (cond ((bytevector? x) x)
+        ((jolt-nil? x) (throw-null-array "src"))
         ((and (jolt-array? x) (eq? (jolt-array-kind x) 'byte)) (na-bytearray->bv x))
         ((string? x) (string->utf8 x))
         (else (string->utf8 (jolt-str-render-one x)))))
@@ -4183,6 +4188,10 @@
          (cons "compareUnsigned" arrays-compare-unsigned)
          (cons "mismatch" arrays-mismatch)
          (cons "deepEquals" (lambda (a b) (objects-deep-equals? a b)))
+         ;; Arrays.hashCode, every overload: 31*h + the element's hash from 1, the
+         ;; element hashed as its primitive's wrapper does (an int[] element is
+         ;; its value, a long[] one Long.hashCode), and 0 for a nil array.
+         (cons "hashCode" (lambda (a) (->num (arrays-hash-code a))))
          ;; Arrays.toString is "[a, b]" — comma-separated element toString, "null"
          ;; for a nil array. It used to print the elements as a jolt VECTOR, which
          ;; renders "[a b]" (no commas) and pr-quotes a string element.
@@ -4223,6 +4232,19 @@
 ;; 32-bit int arithmetic, nil hashing to 0.
 (define (objects-hash-of xs)
   (fold-left (lambda (h x) (i32 (+ (* 31 h) (jolt-java-hashcode x)))) 1 xs))
+(define (arrays-hash-code a)
+  (if (jolt-nil? a)
+      0
+      (let ((kind (jolt-array-kind a)) (n (ja-len a)))
+        (let loop ((i 0) (h 1))
+          (if (fx=? i n)
+              h
+              (let* ((x (ja-ref a i))
+                     (eh (case kind
+                           ((int short byte) (i32 (jnum->exact x)))
+                           ((char) (char->integer x))
+                           (else (jolt-java-hashcode x)))))
+                (loop (fx+ i 1) (i32 (+ (* 31 h) eh)))))))))
 ;; A Supplier argument: a reified Supplier's get, or a plain fn (as withInitial
 ;; takes above).
 (define (objects-supply f)

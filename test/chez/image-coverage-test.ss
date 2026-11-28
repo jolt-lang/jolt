@@ -117,7 +117,8 @@
 
 ;; tag -> a Clojure expression whose value the image refuses, naming its class
 (define refused
-  '(("lhm-keyset" . "(.keySet (doto (java.util.LinkedHashMap.) (.put :a 1)))")
+  '(("sync-queue" . "(java.util.concurrent.SynchronousQueue.)")   ; execution, not state
+    ("lhm-keyset" . "(.keySet (doto (java.util.LinkedHashMap.) (.put :a 1)))")
     ("lhm-values" . "(.values (doto (java.util.LinkedHashMap.) (.put :a 1)))")
     ("lhm-entryset" . "(.entrySet (doto (java.util.LinkedHashMap.) (.put :a 1)))")
     ("lhm-reversed" . "(.reversed (doto (java.util.LinkedHashMap.) (.put :a 1)))")
