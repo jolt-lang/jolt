@@ -145,6 +145,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   before stays the old one.** After `(def c1 (class d1))` and a redefinition of
   `D`, `(= c1 (class d1))` is true and `(= D c1)` false, as on the JVM; it was
   the other way round.
+- **A `ThreadPoolExecutor` honors its work queue's capacity and rejects what
+  it cannot take.** Over a `SynchronousQueue` a task is accepted only when a
+  worker is free or the pool can grow, and over an `ArrayBlockingQueue` or a
+  bounded `LinkedBlockingQueue` the pool grows past core only once the queue
+  is full. Past the maximum the task goes to the pool's
+  `RejectedExecutionHandler`, `AbortPolicy`'s `RejectedExecutionException` by
+  default, as on the JVM; the queue was ignored and every task accepted. The
+  handler argument was ignored too: `CallerRunsPolicy`, `DiscardPolicy`,
+  `DiscardOldestPolicy`, `AbortPolicy` and a reified handler now run, and
+  `get`/`setRejectedExecutionHandler` exist. `getLargestPoolSize`,
+  `getTaskCount`, `setCorePoolSize`, `setMaximumPoolSize`,
+  `get`/`setKeepAliveTime`, `prestartCoreThread`, `prestartAllCoreThreads` and
+  `isTerminating` were missing and are added.
+- **A nil array argument throws `NullPointerException`, as on the JVM.**
+  `Base64` `encode`/`decode` of nil answered an empty array, `StringReader`
+  `read` into a nil buffer answered 0, `Writer.write` of nil wrote nothing,
+  and `ByteArrayInputStream.`, `OutputStream.write` (`ByteArrayOutputStream`,
+  `FileOutputStream`) and `ByteBuffer/wrap` of nil raised
+  `ClassCastException` or `IllegalArgumentException`. `aclone` through an
+  array type hint throws on nil, as hinted `alength` and `aget` do.
+  `java.util.Arrays/hashCode` exists, for every array type, and answers 0 for
+  nil.
+- **`ByteArrayOutputStream` has `writeTo` and `writeBytes`.**
 - A `jolt.native` region, `defnative` or `defextern` the region compiler
   rejects reports as `error[native/invalid-region]`, with
   `:jolt.error/kind :native/invalid-region` in its ex-data. It read as
