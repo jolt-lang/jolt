@@ -557,7 +557,8 @@
       (if hit
         hit
         (if has-default
-          [(:default opts) :default]
+          (do (clojure.core.async/__alts-check-room ports)
+              [(:default opts) :default])
           (clojure.core.async/__do-alts ports (boolean (:priority opts)) blocking?)))))))
 
 (defn do-alts

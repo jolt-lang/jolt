@@ -127,11 +127,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with `fork-thread: failed: Resource temporarily unavailable`. Now it waits on
   the channel as a registration, as on the JVM: nothing runs for it unless it
   has a callback, and a callback runs on a fiber once the op completes. The
-  1025th pending put or take on one channel throws the JVM's `AssertionError`
-  ("No more than 1024 pending puts are allowed on a single channel. ..."). A
-  callback for a pending op runs on a fiber, so its `Thread/currentThread` is a
-  virtual thread with an empty name, where the JVM's is an `async-dispatch-N`
-  pool thread.
+  same goes for a port's own `Handler` registered on a channel, and for an
+  immediate op's callback with `on-caller?` false: each used to fork a thread to
+  run the callback. The 1025th pending put or take on one channel throws the
+  JVM's `AssertionError` ("No more than 1024 pending puts are allowed on a
+  single channel. ..."), counting every op that waits as the JVM does: `alts!`
+  registrations (also under `:default`), a port's `Handler`, parked go blocks
+  and threads blocked in `<!!` or `>!!`. Registrations that can no longer
+  complete do not count and are pruned, so an `alts!` over a port of your own
+  that keeps losing no longer leaves them to pile up. A callback's thread and a
+  go block's thread are named `async-dispatch-N`, as core.async 1.6.681 names
+  them.
 - **A protocol defined again after `remove-ns` starts with no extensions.**
   Extensions were filed under the protocol's name and outlived its namespace,
   so a namespace removed and loaded back (a reload) kept every `extend` its
