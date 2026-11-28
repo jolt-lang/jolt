@@ -3173,7 +3173,7 @@
                                   '() #f 0
                                   (and (pair? spec) (car spec) #t)
                                   (and (pair? spec) (pair? (cdr spec)) (cadr spec))
-                                  '() #f #f 0 #f #f))))
+                                  '() #f #f 0 #f #f 0))))
     (let ((st (jhost-state self)))
       ;; The core workers, eagerly. Above core, a worker appears when a task
       ;; arrives with nobody idle to take it, and not before: a cached pool that
@@ -3254,6 +3254,9 @@
   (and (fx<? (vector-ref st 4) (vector-ref st 7))
        (begin (vector-set! st 4 (fx+ (vector-ref st 4) 1))
               (vector-set! st 12 (fx+ (vector-ref st 12) 1))
+              ;; slot 24: the largest the pool has been (getLargestPoolSize)
+              (when (fx>? (vector-ref st 4) (vector-ref st 24))
+                (vector-set! st 24 (vector-ref st 4)))
               #t)))
 ;; Fork the thread for a slot already claimed, OUTSIDE the mutex. A fork that
 ;; fails gives the slot back; whether that is the caller's problem depends on
@@ -3620,7 +3623,9 @@
     (if (or (not cap) (>= cap executor-unbounded-workers))
         'default
         (let ((waiting (fx- (fx+ (vector-ref st 10) 1) (fx+ (vector-ref st 9) (vector-ref st 12)))))
-          (cond ((fx<=? waiting cap)
+          (cond ((and (fx<? (vector-ref st 4) (vector-ref st 6)) (executor-claim-worker! st))
+                 'spawn)                   ; below core (setCorePoolSize raised it)
+                ((fx<=? waiting cap)
                  (if (and (fx=? 0 (vector-ref st 4)) (executor-claim-worker! st)) 'spawn 'queue))
                 ((executor-claim-worker! st) 'spawn)
                 (else 'full))))))
@@ -4475,6 +4480,62 @@
           (vector-set! (jhost-state self) 23 h)
           jolt-nil))
         (cons "toString" (lambda (self) (executor-to-string self)))))
+;; The rest of ThreadPoolExecutor's sizing surface. setCorePoolSize starts a
+;; worker for each queued task the raise can take while the pool is below the
+;; new core, as the JVM's does, and a
+;; lowered core lets the idle workers above it retire after the keep-alive.
+(define (executor-set-core! self n)
+  (let* ((st (jhost-state self)) (n (jnum->exact n)))
+    (when (or (< n 0) (> n (vector-ref st 7))) (throw-jvm 'IllegalArgumentException jolt-nil))
+    (let ((spawns (jolt-with-mutex (vector-ref st 2)
+                    (let ((old (vector-ref st 6)))
+                      (vector-set! st 6 n)
+                      (jolt-cv-wake! (vector-ref st 3))
+                      (let loop ((k (min (max 0 (- n old)) (max 0 (- n (vector-ref st 4))) (vector-ref st 10))) (got 0))
+                        (if (and (> k 0) (executor-claim-worker! st))
+                            (loop (- k 1) (+ got 1))
+                            got))))))
+      (do ((i 0 (+ i 1))) ((= i spawns)) (executor-spawn-worker! st))
+      jolt-nil)))
+;; prestartCoreThread: one more core worker, if the pool is below core.
+(define (executor-prestart-core! st)
+  (and (jolt-with-mutex (vector-ref st 2)
+         (and (fx<? (vector-ref st 4) (vector-ref st 6)) (executor-claim-worker! st)))
+       (begin (executor-spawn-worker! st) #t)))
+(register-host-methods! "executor-service"
+  (list
+        (cons "getLargestPoolSize" (lambda (self) (vector-ref (jhost-state self) 24)))
+        ;; completed + running + queued, approximate as the JVM's is
+        (cons "getTaskCount" (lambda (self)
+          (let ((st (jhost-state self)))
+            (jolt-with-mutex (vector-ref st 2)
+              (+ (vector-ref st 21)
+                 (max 0 (fx- (vector-ref st 4) (fx+ (vector-ref st 9) (vector-ref st 12))))
+                 (vector-ref st 10) (length (vector-ref st 13)))))))
+        (cons "setCorePoolSize" executor-set-core!)
+        (cons "setMaximumPoolSize" (lambda (self n)
+          (let ((st (jhost-state self)) (n (jnum->exact n)))
+            (when (or (<= n 0) (< n (vector-ref st 6))) (throw-jvm 'IllegalArgumentException jolt-nil))
+            (jolt-with-mutex (vector-ref st 2) (vector-set! st 7 n))
+            jolt-nil)))
+        (cons "getKeepAliveTime" (lambda (self unit)
+          (let ((ms (or (vector-ref (jhost-state self) 8) 0)))
+            (tu-from-nanos unit (* ms 1000000)))))
+        (cons "setKeepAliveTime" (lambda (self n unit)
+          (let ((st (jhost-state self)) (ms (tu->ms n unit)))
+            (when (< ms 0) (throw-jvm 'IllegalArgumentException jolt-nil))
+            (when (and (= ms 0) (vector-ref st 19))
+              (throw-jvm 'IllegalArgumentException "Core threads must have nonzero keep alive times"))
+            (jolt-with-mutex (vector-ref st 2)
+              (vector-set! st 8 ms)
+              (jolt-cv-wake! (vector-ref st 3)))
+            jolt-nil)))
+        (cons "prestartCoreThread" (lambda (self) (executor-prestart-core! (jhost-state self))))
+        (cons "prestartAllCoreThreads" (lambda (self)
+          (let loop ((n 0)) (if (executor-prestart-core! (jhost-state self)) (loop (+ n 1)) n))))
+        (cons "isTerminating" (lambda (self)
+          (and (vector-ref (jhost-state self) 0)
+               (not (jolt-truthy? (record-method-dispatch self "isTerminated" jolt-nil))))))))
 ;; ThreadPoolExecutor.toString: Object's, then the run state and the four counts
 (define (executor-to-string self)
   (let ((st (jhost-state self)))

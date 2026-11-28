@@ -127,7 +127,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   default, as on the JVM; the queue was ignored and every task accepted. The
   handler argument was ignored too: `CallerRunsPolicy`, `DiscardPolicy`,
   `DiscardOldestPolicy`, `AbortPolicy` and a reified handler now run, and
-  `get`/`setRejectedExecutionHandler` exist.
+  `get`/`setRejectedExecutionHandler` exist. `getLargestPoolSize`,
+  `getTaskCount`, `setCorePoolSize`, `setMaximumPoolSize`,
+  `get`/`setKeepAliveTime`, `prestartCoreThread`, `prestartAllCoreThreads` and
+  `isTerminating` were missing and are added.
 - **A nil array argument throws `NullPointerException`, as on the JVM.**
   `Base64` `encode`/`decode` of nil answered an empty array, `StringReader`
   `read` into a nil buffer answered 0, `Writer.write` of nil wrote nothing,
