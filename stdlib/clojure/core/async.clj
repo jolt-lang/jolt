@@ -469,17 +469,84 @@
     (let [r (clojure.core.async/__poll! port)]
       (when (not= r ::none) [r port]))))
 
+;; alts over ports that are not all native channels: upstream's do-alts. One
+;; flag, shared by a Handler per op, is offered to each port's take!/put! in
+;; turn (in order with :priority, else shuffled); the first port to complete
+;; at once answers, else the first to commit the flag later delivers to the
+;; promise. A native channel claims the Handler under its own lock
+;; (impl/__claim-handler), so a port of your own that forwards it to a channel
+;; takes part like the channel itself.
+(def ^:private alt-flag-ids (atom 0))
+
+(defn- alt-flag []
+  (let [lk (java.util.concurrent.locks.ReentrantLock.)
+        flag (atom true)
+        id (swap! alt-flag-ids inc)]
+    (reify
+      java.util.concurrent.locks.Lock
+      (lock [_] (.lock lk))
+      (unlock [_] (.unlock lk))
+      impl/Handler
+      (active? [_] @flag)
+      (blockable? [_] true)
+      (lock-id [_] id)
+      (commit [_] (reset! flag nil) true))))
+
+(defn- alt-handler [flag cb]
+  (reify
+    java.util.concurrent.locks.Lock
+    (lock [_] (.lock ^java.util.concurrent.locks.Lock flag))
+    (unlock [_] (.unlock ^java.util.concurrent.locks.Lock flag))
+    impl/Handler
+    (active? [_] (impl/active? flag))
+    (blockable? [_] true)
+    (lock-id [_] (impl/lock-id flag))
+    (commit [_] (impl/commit flag) cb)))
+
+(defn- do-alts-handlers [fret ports opts]
+  (let [flag (alt-flag)
+        n (count ports)
+        order (if (:priority opts) (range n) (shuffle (range n)))
+        ret (loop [[idx & more] (seq order)]
+              (when idx
+                (let [port (nth ports idx)
+                      wport (when (vector? port) (nth port 0))
+                      vbox (if wport
+                             (impl/put! wport (nth port 1) (alt-handler flag (fn [v] (fret [v wport]))))
+                             (impl/take! port (alt-handler flag (fn [v] (fret [v port])))))]
+                  (if vbox
+                    (delay [@vbox (or wport port)])
+                    (recur more)))))]
+    (or ret
+        (when (contains? opts :default)
+          (.lock ^java.util.concurrent.locks.Lock flag)
+          (let [got (try (and (impl/active? flag) (impl/commit flag))
+                         (finally (.unlock ^java.util.concurrent.locks.Lock flag)))]
+            (when got (delay [(:default opts) :default])))))))
+
+(defn- do-alts-custom [ports opts]
+  (let [p (promise)
+        ret (do-alts-handlers #(deliver p %) ports opts)]
+    (if ret @ret (deref p))))
+
 (defn- do-alts*
   [ports opts blocking?]
   (assert (pos? (count ports)) "alts must have at least one channel operation")
   (let [ports (vec ports)
         n (count ports)
-        has-default (contains? opts :default)]
-    ;; Validate every put before the readiness scan can mutate any channel.
-    (dotimes [i n]
-      (let [port (nth ports i)]
-        (when (vector? port)
-          (assert (some? (nth port 1)) "Can't put nil on channel"))))
+        has-default (contains? opts :default)
+        ;; Validate every put before the readiness scan can mutate any channel.
+        native? (loop [i 0 native? true]
+                  (if (< i n)
+                    (let [port (nth ports i)]
+                      (when (vector? port)
+                        (assert (some? (nth port 1)) "Can't put nil on channel"))
+                      (recur (inc i)
+                             (and native?
+                                  (clojure.core.async/chan? (if (vector? port) (nth port 0) port)))))
+                    native?))]
+    (if-not native?
+      (do-alts-custom ports opts)
     ;; one fast non-blocking scan for :default support
     (let [start (if (:priority opts) 0 (rand-int n))
           hit (loop [k 0]
@@ -491,7 +558,7 @@
         hit
         (if has-default
           [(:default opts) :default]
-          (clojure.core.async/__do-alts ports (boolean (:priority opts)) blocking?))))))
+          (clojure.core.async/__do-alts ports (boolean (:priority opts)) blocking?)))))))
 
 (defn do-alts
   "Returns [val port] for the first ready op among ports. ports is a vector of
@@ -670,6 +737,19 @@
    (when-let [box (impl/take! port (fn-handler cb))]
      (port-callback! cb @box on-caller?))
    nil))
+
+;; <!! and >!! on a port that is not a native channel, as upstream writes both:
+;; the port's own take!/put! with a handler that delivers a promise, read
+;; straight from the box the port answers when it completes at once.
+(defn ^:no-doc __custom-take!! [port]
+  (let [p (promise)
+        box (impl/take! port (fn-handler (fn [v] (deliver p v))))]
+    (if box @box (deref p))))
+
+(defn ^:no-doc __custom-put!! [port v]
+  (let [p (promise)
+        box (impl/put! port v (fn-handler (fn [open?] (deliver p open?))))]
+    (if box @box (deref p))))
 
 (defmacro io-thread
   "Executes body on a FIBER, returning a channel that receives the result then

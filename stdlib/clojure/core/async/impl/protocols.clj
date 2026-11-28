@@ -28,12 +28,42 @@
   (lock-id [_] 0)
   (commit [_] f))
 
-;; A native registration has its own cancellation machinery. Do not consume
-;; a value on behalf of a foreign handler whose claim can be withdrawn.
-(defn- callback [h]
-  (if (and (instance? FnHandler h) (blockable? h))
-    (commit h)
-    (throw (UnsupportedOperationException. "Native port delegation requires a blockable fn-handler"))))
+;; A blockable fn-handler can never be withdrawn, so a native channel takes its
+;; callback as is. Any other Handler (an alts's, or one a port of your own made)
+;; registers on the channel as itself, and the channel claims it the way
+;; upstream's ManyToManyChannel does: lock it, ask active?, commit.
+(defn- fn-callback [h]
+  (when (and (instance? FnHandler h) (blockable? h))
+    (commit h)))
+
+(defn- lock! [h] (when (instance? java.util.concurrent.locks.Lock h) (.lock ^java.util.concurrent.locks.Lock h)))
+(defn- unlock! [h] (when (instance? java.util.concurrent.locks.Lock h) (.unlock ^java.util.concurrent.locks.Lock h)))
+
+;; the committed callback, or nil when h was no longer active
+(defn ^:no-doc __claim-handler [h]
+  (lock! h)
+  (try
+    (when (active? h) (commit h))
+    (finally (unlock! h))))
+
+;; Two handlers committed together, either of them nil for a native side that
+;; needs no commit: [putter-cb taker-cb], or :putter / :taker naming the side
+;; that was no longer active, nothing committed. Locked in lock-id order, once
+;; when the two share a lock.
+(defn ^:no-doc __claim-handler-pair [p t]
+  (let [hs (->> [p t] (remove nil?) (sort-by lock-id))
+        hs (if (and (= 2 (count hs)) (= (lock-id (first hs)) (lock-id (second hs))))
+             [(first hs)] hs)]
+    (doseq [h hs] (lock! h))
+    (try
+      (cond
+        (and p (not (active? p))) :putter
+        (and t (not (active? t))) :taker
+        :else [(when p (commit p)) (when t (commit t))])
+      (finally (doseq [h (reverse hs)] (unlock! h))))))
+
+(defn ^:no-doc __same-handler-lock? [a b]
+  (= (lock-id a) (lock-id b)))
 
 ;; A channel reports the class name upstream's ManyToManyChannel has — that is
 ;; the class-arm in host/chez/java/async.ss — but the class graph carries no row
@@ -75,6 +105,11 @@
     ;; Earlier Jolt releases also accepted a bare callback at this entry point.
     (if (fn? handler)
       (clojure.core.async/take! port handler)
-      (clojure.core.async/__port-take! port (callback handler))))
+      (if-let [cb (fn-callback handler)]
+        (clojure.core.async/__port-take! port cb)
+        (clojure.core.async/__port-take-handler! port handler))))
   WritePort
-  (put! [port val handler] (clojure.core.async/__port-put! port val (callback handler))))
+  (put! [port val handler]
+    (if-let [cb (fn-callback handler)]
+      (clojure.core.async/__port-put! port val cb)
+      (clojure.core.async/__port-put-handler! port val handler))))

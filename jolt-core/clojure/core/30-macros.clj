@@ -992,6 +992,10 @@
         ;; registration all key on one string.
         pkey (str *ns* "/" (name pname))]
     `(do
+       ;; before the def, while a protocol with no var yet (its ns removed, its
+       ;; name unmapped) can still tell itself apart from a re-evaluation: it
+       ;; starts with no extensions (protocols.ss protocol-fresh-def!)
+       (protocol-fresh-def! ~pkey ~(name pname))
        (def ~(if pdoc (with-meta pname (assoc (meta pname) :doc pdoc)) pname)
          ;; :sigs is nil, not {}, for a protocol with no methods — the JVM's
          ;; (when sigs ..) leaves the key present with a nil value.

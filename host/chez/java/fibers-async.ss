@@ -311,10 +311,14 @@
 ;; thread block. The one difference between the pairs is interruption: <!! / >!!
 ;; answer .interrupt with InterruptedException on either kind of waiter, as a
 ;; JVM thread blocked in them does, and <! / >! do not (async.ss ac-intr-wait!).
-(cca-def! "<!" (lambda (ch) (if (jolt-current-fiber) (jolt-fiber-<! ch) (jolt-async-take ch))))
-(cca-def! ">!" (lambda (ch v) (if (jolt-current-fiber) (jolt-fiber->! ch v) (jolt-async-give ch v))))
-(cca-def! "<!!" (lambda (ch) (if (jolt-current-fiber) (jolt-fiber-<!* ch #t) (jolt-async-take!! ch))))
-(cca-def! ">!!" (lambda (ch v) (if (jolt-current-fiber) (jolt-fiber->!* ch v #t) (jolt-async-give!! ch v))))
+;; A port that is not a native channel takes the blocking op on either kind of
+;; waiter: its promise deref parks a fiber by capturing (async.ss
+;; async-custom-take!!).
+(define (fiber-chan? ch) (and (jolt-current-fiber) (async-chan? ch)))
+(cca-def! "<!" (lambda (ch) (if (fiber-chan? ch) (jolt-fiber-<! ch) (jolt-async-take ch))))
+(cca-def! ">!" (lambda (ch v) (if (fiber-chan? ch) (jolt-fiber->! ch v) (jolt-async-give ch v))))
+(cca-def! "<!!" (lambda (ch) (if (fiber-chan? ch) (jolt-fiber-<!* ch #t) (jolt-async-take!! ch))))
+(cca-def! ">!!" (lambda (ch v) (if (fiber-chan? ch) (jolt-fiber->!* ch v #t) (jolt-async-give!! ch v))))
 
 ;; (fiber-execute runnable) -> nil. Run RUNNABLE on a fiber and forget it: no
 ;; result channel, no join. This is the spawn behind the :io Executor that
