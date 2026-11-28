@@ -22,7 +22,14 @@
 ;; (reuses ms->duration). Requires a threaded Chez build.
 
 ;; --- buffers ----------------------------------------------------------------
-(define-record-type async-buffer (fields n kind) (nongenerative async-buffer-v1))
+;; Keep the FIFO on an explicit buffer: the caller may retain it and observe
+;; its occupancy after handing it to chan. The length is one fixnum read,
+;; including when an xform counts its own buffer under the channel mutex.
+(define-record-type (async-buffer %make-async-buffer async-buffer?)
+  (fields n kind items mu) (nongenerative async-buffer-v2))
+(define (make-async-buffer n kind)
+  (%make-async-buffer n kind (ac-qnew) (make-mutex)))
+(register-count-arm! async-buffer? (lambda (b) (vector-ref (async-buffer-items b) 2)))
 (define (jolt-async-buffer n)          (make-async-buffer n 'fixed))
 (define (jolt-async-dropping-buffer n) (make-async-buffer n 'dropping))
 (define (jolt-async-sliding-buffer n)  (make-async-buffer n 'sliding))
@@ -477,7 +484,10 @@
       (apply jolt-invoke xrf ch v))))
 
 (define (ac-make cap kind xrf) (make-async-chan (make-mutex) (jolt-make-cv) (ac-qnew) cap kind #f xrf 0 #f '() '() 0))
-(define (ac-make/exh cap kind exh) (make-async-chan (make-mutex) (jolt-make-cv) (ac-qnew) cap kind #f #f 0 exh '() '() 0))
+(define (ac-make/exh cap kind exh buf)
+  (make-async-chan (if (async-buffer? buf) (async-buffer-mu buf) (make-mutex))
+                   (jolt-make-cv) (if (async-buffer? buf) (async-buffer-items buf) (ac-qnew))
+                   cap kind #f #f 0 exh '() '() 0))
 
 ;; (chan) | (chan n) | (chan buf) | (chan n|buf xform) | (chan n|buf xform exh)
 (define (jolt-async-chan . args)
@@ -488,7 +498,7 @@
                   (cond ((async-buffer? buf) (values (async-buffer-n buf) (async-buffer-kind buf)))
                         ((and (number? buf) (> buf 0)) (values buf 'fixed))
                         (else (values 0 'unbuffered)))))
-      (let ((ch (ac-make/exh cap kind (if (jolt-nil? exh) #f exh))))
+      (let ((ch (ac-make/exh cap kind (if (jolt-nil? exh) #f exh) buf)))
         (unless (jolt-nil? xform)
           (async-chan-xrf-set! ch (jolt-invoke xform (ac-make-add-rf ch))))
         ch))))
@@ -954,17 +964,41 @@
 ;; calling thread; otherwise on another thread. Returns true unless already closed.
 ;; That thread (and take!'s) is a daemon: it stands for core.async's dispatch pool,
 ;; and a put or take nobody ever completes must not hold the process up.
+(define (ac-start-put! ch v)
+  (async-check-put! v)
+  (jolt-with-mutex (async-chan-mu ch)
+    (let ((x (ac-try-give!/locked ch v)))
+      (if (eq? x 'full) (ac-park-putter! ch v) x))))
+
+;; Protocol operations return a derefable for an immediate completion; only
+;; a queued operation invokes its callback. Install the waiter before returning
+;; so close or a subsequent nonblocking offer sees the registration.
+(define (ac-port-result r cb)
+  (if (alt-handler? r)
+      (begin (fork-thread/daemon #t
+               (lambda () (*txn* #f) (ac-handler-await r #f)
+                 (jolt-invoke1 cb (vector-ref (alt-handler-mailbox r) 1))))
+             jolt-nil)
+      (make-jolt-reduced r)))
+(define (ac-port-put! ch v cb)
+  (let ((r (ac-start-put! ch v)))
+    (ac-port-result (case r ((ok) #t) ((closed) #f) (else r)) cb)))
+(define (ac-port-take! ch cb)
+  (ac-port-result
+    (jolt-with-mutex (async-chan-mu ch)
+      (let ((x (ac-poll!/locked ch)))
+        (if (eq? x ac-poll-empty)
+            (let ((h (alt-handler-alloc)))
+              (async-chan-alt-takers-set! ch (append (async-chan-alt-takers ch) (list h)))
+              h)
+            x)))
+    cb))
+
 (define (jolt-async-put! ch v . rest)
   (let* ((cb (if (pair? rest) (car rest) jolt-nil))
          (on-caller? (if (and (pair? rest) (pair? (cdr rest))) (jolt-truthy? (cadr rest)) #t))
          (call-cb (lambda (ok) (unless (jolt-nil? cb) (jolt-invoke cb ok)))))
-    ;; A put that cannot complete now parks HERE, on the caller, under the same
-    ;; mu as the attempt, so a close! after put! returns finds it queued; the
-    ;; forked thread only waits for its outcome to run the callback (jolt-5psco).
-    (async-check-put! v)
-    (let ((r (jolt-with-mutex (async-chan-mu ch)
-               (let ((x (ac-try-give!/locked ch v)))
-                 (if (eq? x 'full) (ac-park-putter! ch v) x)))))
+    (let ((r (ac-start-put! ch v)))
       (case r
         ((ok) (if on-caller? (call-cb #t) (fork-thread/daemon #t (lambda () (*txn* #f) (call-cb #t)))) #t)
         ((closed) (if on-caller? (call-cb #f) (fork-thread/daemon #t (lambda () (*txn* #f) (call-cb #f)))) #f)
@@ -1366,8 +1400,15 @@
 (cca-def! "<!" jolt-async-take)   (cca-def! "<!!" jolt-async-take!!)
 (cca-def! ">!" jolt-async-give)   (cca-def! ">!!" jolt-async-give!!)
 (cca-def! "timeout" jolt-async-timeout)
-(cca-def! "put!" jolt-async-put!)
-(cca-def! "take!" jolt-async-take!)
+(cca-def! "__port-put!" ac-port-put!)
+(cca-def! "__port-take!" ac-port-take!)
+(cca-def! "put!" (lambda (ch v . args)
+  (if (async-chan? ch) (apply jolt-async-put! ch v args)
+      (begin (async-check-put! v)
+             (apply jolt-invoke (var-deref "clojure.core.async" "__custom-put!") ch v args)))))
+(cca-def! "take!" (lambda (ch cb . args)
+  (if (async-chan? ch) (apply jolt-async-take! ch cb args)
+      (apply jolt-invoke (var-deref "clojure.core.async" "__custom-take!") ch cb args))))
 (cca-def! "offer!" jolt-async-offer!)
 (cca-def! "go-spawn" async-go-spawn)
 ;; thread-spawn: always a real OS thread, whatever *go-backend* says (thread
