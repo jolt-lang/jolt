@@ -129,6 +129,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Executor throughput is back to 0.8.31's.** Pools mapped every queued task
+  to the caller's Runnable through a weak hash table, which made the
+  `executors` benchmark 1.2x slower; the queue entry now carries it. A
+  `RejectedExecutionHandler` is handed the caller's task (for `submit`, the
+  Future, whose `.run` runs it) rather than jolt's wrapper, and `seq` and
+  `count` work on `.getQueue`, as on the JVM.
+
 - **A top-level def whose value throws during a load is reported at the call
   that threw (#1937).** `(def v (inc (/ 1 0)))` in a file used to report the
   def's own line and column; it now names the `(/ 1 0)`, as `Compiler.load`

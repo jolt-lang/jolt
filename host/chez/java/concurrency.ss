@@ -3190,13 +3190,16 @@
                                   (and (pair? spec) (car spec) #t)
                                   (and (pair? spec) (pair? (cdr spec)) (cadr spec))
                                   '() #f #f 0 #f #f 0
-                                  ;; slot 25: queued job -> the caller's task
-                                  (make-weak-eq-hashtable)))))
+                                  ;; slot 25: the tag of getQueue's view, which
+                                  ;; names the work queue's JVM class
+                                  "executor-queue-view"))))
     ;; No thread yet: a worker starts when a task arrives (executor-admit).
     self))
 ;; newCachedThreadPool, and the CompletableFuture async pool. SPEC as make-executor*.
 (define (make-cached-executor . spec)
-  (apply make-executor* "executor-service" 0 executor-unbounded-workers cached-pool-keep-alive-ms #f spec))
+  (let ((ex (apply make-executor* "executor-service" 0 executor-unbounded-workers cached-pool-keep-alive-ms #f spec)))
+    (vector-set! (jhost-state ex) 25 "executor-queue-view-sync")   ; a SynchronousQueue on the JVM
+    ex))
 ;; newVirtualThreadPerTaskExecutor: no pool at all, as on the JVM, where it is
 ;; newThreadPerTaskExecutor over Thread.ofVirtual().factory(). Slot 22 set routes
 ;; executor-enqueue! to executor-start-task-thread!, which starts a fresh virtual
@@ -3303,7 +3306,7 @@
 ;; never run is a failure the caller has to see (the JVM's own answer to a thread
 ;; it cannot create is to reject the task, not to queue it silently).
 ;;
-;; FIRST, when given, is a task the new worker runs before it goes to the queue
+;; FIRST, when given, is an entry (executor-entry) the new worker runs before it goes to the queue
 ;; (the JVM's addWorker(firstTask)); such a worker was claimed and then taken out
 ;; of STARTING, since it is not on its way to take a queued task. If its fork
 ;; fails the task goes to the queue for the workers that are left.
@@ -3328,7 +3331,7 @@
                      (dyn-binding-stack '())   ; nor its bindings: a pool thread
                      (chez-current-ns-param thread-root-ns) ; starts at the roots
                      (rdr-default-modes!)      ; nor the reader modes of a read it forked from
-                     (executor-worker-loop st (and (pair? first) (car first)))
+                     (executor-worker-loop st (and (pair? first) (car (car first))))
                      jolt-nil))
            (factory (vector-ref st 17))
            ;; the default factory's thread is a plain pool worker under the
@@ -3346,6 +3349,21 @@
                                                    "Exception in executor task:\n")))
                 (worker))))))))
 
+;; A queue entry is (job . task): the thunk a worker runs, and the task as the
+;; caller handed it over (the Runnable execute took, or the Future submit
+;; answered), which remove, getQueue and shutdownNow match and answer. Carried in
+;; the entry rather than a side table keyed by job: a weak eq-hashtable insert and
+;; delete per task, and the collector's work on its entries, cost the enqueue-bound
+;; benchmark rows a quarter of their time (executors' drain phase, 0.8.32).
+(define (executor-entry job task) (cons job task))
+(define (executor-entry-task e) (cdr e))
+;; The task a RejectedExecutionHandler is handed: the caller's own, as the JVM's
+;; reject(command) passes it (for submit, the FutureTask it answered). A Future
+;; answers .run with the job it stands for, as shutdownNow's do.
+(define (executor-entry-rejected e)
+  (let ((t (executor-entry-task e)))
+    (when (j-future? t) (j-future-runner-set! t (car e)))
+    t))
 ;; Dequeue, with the mutex held. Callers test queue-depth first.
 (define (executor-dequeue! st)
   (let ((q (unbox (vector-ref st 1))))
@@ -3355,8 +3373,7 @@
     (let ((out (car q)))
       (set-car! q (cdr out))
       (vector-set! st 10 (fx- (vector-ref st 10) 1))
-      (hashtable-delete! (vector-ref st 25) (car out))
-      (car out))))
+      (car (car out)))))
 ;; Park until something changes: a task arrives, the pool shuts down, a delayed
 ;; task comes due, or (for a worker above core) the keep-alive deadline DL (mono
 ;; ms, or #f) passes. The idle count is raised before the wait releases the mutex
@@ -3589,19 +3606,17 @@
 ;; executor-shutdown-now! below: each worker registers its interrupt box.
 (define (executor-drain-queue! st callers?)
   (let* ((q (unbox (vector-ref st 1)))
-         (tbl (vector-ref st 25))
-         (jobs (append (car q) (reverse (cdr q))))
+         (entries (append (car q) (reverse (cdr q))))
          (out (if callers?
-                  (map (lambda (j)
-                         (let ((o (hashtable-ref tbl j j)))
-                           (when (j-future? o) (j-future-runner-set! o j))
+                  (map (lambda (e)
+                         (let ((o (executor-entry-task e)))
+                           (when (j-future? o) (j-future-runner-set! o (car e)))
                            o))
-                       jobs)
-                  jobs)))
+                       entries)
+                  (map car entries))))
     (set-car! q '())
     (set-cdr! q '())
     (vector-set! st 10 0)
-    (hashtable-clear! tbl)
     out))
 ;; Slot 20: STOP, which only shutdownNow reaches — the state in which a worker
 ;; keeps its interrupt rather than having it cleared before a task.
@@ -3701,7 +3716,7 @@
                 (else 'full)))))))
 ;; A task the pool cannot take goes to its RejectedExecutionHandler (slot 23),
 ;; or, with none set, to the JVM's default AbortPolicy. Called with the mutex
-;; released. JOB is handed over as the Runnable.
+;; released. JOB is the caller's task (executor-entry-rejected).
 (define (executor-rejected-throw ex)
   (jolt-throw (jolt-host-throwable
                "java.util.concurrent.RejectedExecutionException"
@@ -3711,11 +3726,12 @@
     (if h
         (record-method-dispatch h "rejectedExecution" (list->cseq (list job self)))
         (executor-rejected-throw self))))
-;; Queue JOB, under the queue mutex, and answer spawn when a worker has to be
-;; forked for it (outside the mutex) or #f. ADMIT is executor-admit's answer.
-(define (executor-queue-job! st job admit)
+;; Queue ENTRY (executor-entry), under the queue mutex, and answer spawn when a
+;; worker has to be forked for it (outside the mutex) or #f. ADMIT is
+;; executor-admit's answer.
+(define (executor-queue-job! st entry admit)
   (let ((q (unbox (vector-ref st 1))))
-    (set-cdr! q (cons job (cdr q))))
+    (set-cdr! q (cons entry (cdr q))))
   (vector-set! st 10 (fx+ (vector-ref st 10) 1))
   ;; One task, one taker: signal a single parked worker, and
   ;; none at all when none is parked — a worker that is running
@@ -3778,6 +3794,7 @@
 ;; and getQueue see the caller's object rather than jolt's wrapper.
 (define (executor-enqueue! self job . orig)
   (let* ((st (jhost-state self))
+         (entry (executor-entry job (if (pair? orig) (car orig) job)))
          (vt (and (vector-ref st 22) (unstarted-virtual-thread job "")))
          (action (jolt-with-mutex (vector-ref st 2)
                    (cond
@@ -3794,17 +3811,18 @@
                               ((eq? admit 'direct)
                                (vector-set! st 12 (fx- (vector-ref st 12) 1))
                                'direct)
-                              (else (when (pair? orig) (hashtable-set! (vector-ref st 25) job (car orig)))
-                                    (executor-queue-job! st job admit)))))))))
+                              (else (executor-queue-job! st entry admit)))))))))
     ;; Both of these happen with the mutex RELEASED: a fork takes ~80us and the
     ;; queue cannot be shut for that long, and a throw has no business unwinding
     ;; through a lock region it does not need to hold.
     (case action
       ((spawn) (executor-spawn-worker! st))
-      ((direct) (executor-spawn-worker! st job))
+      ((direct) (executor-spawn-worker! st entry))
       ((thread) (executor-start-task-thread! st vt))
-      ((reject) (if (vector-ref st 23) (executor-reject-to-handler! self job) (executor-reject-task! st)))
-      ((full) (executor-reject-to-handler! self job))
+      ((reject) (if (vector-ref st 23)
+                    (executor-reject-to-handler! self (executor-entry-rejected entry))
+                    (executor-reject-task! st)))
+      ((full) (executor-reject-to-handler! self (executor-entry-rejected entry)))
       (else (void)))))
 (let ((single (lambda args (make-executor* "executor-service" 1 1 #f #f #f (pool-thread-factory args))))
       (fixed  (lambda (n . args)
@@ -4427,6 +4445,7 @@
 ;; else is an invokable thunk.
 (define (runnable->thunk x)
   (cond ((future-task? x) (lambda () (future-task-run! x) jolt-nil))
+        ((j-future? x) (lambda () (j-future-run! x)))
         ((procedure? x) x)
         ((iface-method x "call" 1) (lambda () (record-method-dispatch x "call" jolt-nil)))
         ((iface-method x "run" 1) (lambda () (record-method-dispatch x "run" jolt-nil) jolt-nil))
@@ -4477,6 +4496,12 @@
                      (ex (make-executor* "executor-service" core-n max-n keep cap
                                          #f (pool-thread-factory opts))))
                 (vector-set! (jhost-state ex) 23 handler)
+                ;; getQueue answers as the class of the queue the caller passed
+                (vector-set! (jhost-state ex) 25
+                  (cond ((not q) "executor-queue-view")
+                        ((sync-queue? q) "executor-queue-view-sync")
+                        ((and (jhost? q) (string=? (jhost-tag q) "abq")) "executor-queue-view-abq")
+                        (else "executor-queue-view")))
                 ex))))
           '("ThreadPoolExecutor" "java.util.concurrent.ThreadPoolExecutor"))
 ;; The four RejectedExecutionHandlers ThreadPoolExecutor nests. AbortPolicy is
@@ -4494,7 +4519,7 @@
     ((discard-oldest)
      (unless (executor-shut-down? ex)
        (executor-drop-oldest-waiting! (jhost-state ex))
-       (executor-enqueue! ex (runnable->thunk r)))
+       (executor-enqueue! ex (runnable->thunk r) r))
      jolt-nil)))
 ;; The oldest task in the queue that no worker is on its way to take. The first
 ;; idle+starting tasks are the ones those workers will dequeue next (the JVM
@@ -4506,16 +4531,16 @@
       (when (fx>? (vector-ref st 10) k)
         (let* ((q (unbox (vector-ref st 1)))
                (all (append (car q) (reverse (cdr q)))))
-          (hashtable-delete! (vector-ref st 25) (list-ref all k))
           (set-car! q (let drop ((xs all) (i 0))
                         (if (fx=? i k) (cdr xs) (cons (car xs) (drop (cdr xs) (fx+ i 1))))))
           (set-cdr! q '())
           (vector-set! st 10 (fx- (vector-ref st 10) 1)))))))
 ;; The queued tasks as the caller handed them over, head first: an immediate
-;; task's Runnable or Future (slot 25), then the delayed ones. Under the mutex.
+;; task's Runnable or Future (its entry's task), then the delayed ones. Under
+;; the mutex.
 (define (executor-queued-tasks st)
-  (let ((q (unbox (vector-ref st 1))) (tbl (vector-ref st 25)))
-    (append (map (lambda (j) (hashtable-ref tbl j j)) (append (car q) (reverse (cdr q))))
+  (let ((q (unbox (vector-ref st 1))))
+    (append (map executor-entry-task (append (car q) (reverse (cdr q))))
             (vector-ref st 13))))
 ;; ThreadPoolExecutor.remove: take TASK out of the queue if it is still there,
 ;; matched by identity against what the caller handed over, and answer whether
@@ -4523,11 +4548,9 @@
 (define (executor-remove-task! st task)
   (jolt-with-mutex (vector-ref st 2)
     (let* ((q (unbox (vector-ref st 1)))
-           (tbl (vector-ref st 25))
            (all (append (car q) (reverse (cdr q))))
-           (hit (find (lambda (j) (or (eq? j task) (eq? (hashtable-ref tbl j #f) task))) all))
-           (found (cond (hit (hashtable-delete! tbl hit)
-                             (set-car! q (remq hit all))
+           (hit (find (lambda (e) (or (eq? (car e) task) (eq? (executor-entry-task e) task))) all))
+           (found (cond (hit (set-car! q (remq hit all))
                              (set-cdr! q '())
                              (vector-set! st 10 (fx- (vector-ref st 10) 1))
                              #t)
@@ -4559,12 +4582,14 @@
 (define (executor-queue-depth ex)
   (let ((st (jhost-state ex)))
     (fx+ (vector-ref st 10) (length (vector-ref st 13)))))   ; the delayed tasks are queued too
-(register-host-methods! "executor-queue-view"
+(define executor-queue-view-methods
   (list (cons "size" (lambda (self) (executor-queue-depth (vector-ref (jhost-state self) 0))))
         (cons "isEmpty" (lambda (self) (fx=? 0 (executor-queue-depth (vector-ref (jhost-state self) 0)))))
         (cons "remainingCapacity" (lambda (self)
           (let* ((ex (vector-ref (jhost-state self) 0))
-                 (cap (vector-ref (jhost-state ex) 5)))
+                 (cap (if (string=? (jhost-tag self) "executor-queue-view-sync")
+                          0
+                          (vector-ref (jhost-state ex) 5))))
             (if cap (max 0 (- cap (executor-queue-depth ex))) 2147483647))))
         ;; the work queue's tasks, head first, as the caller handed them over
         ;; (executor-queued-tasks): a snapshot, as the JVM's weakly consistent
@@ -4579,8 +4604,33 @@
 (define (queue-view-tasks view)
   (let ((st (jhost-state (vector-ref (jhost-state view) 0))))
     (jolt-with-mutex (vector-ref st 2) (executor-queued-tasks st))))
+;; One tag per JVM class the work queue can be (class-hierarchy.ss): a fixed pool
+;; runs over a LinkedBlockingQueue, a cached one over a SynchronousQueue, a
+;; scheduled one over its DelayedWorkQueue, and a ThreadPoolExecutor over the
+;; kind of queue it was given. The pool's own queue stands behind every one.
+(define executor-queue-view-tags
+  '("executor-queue-view" "executor-queue-view-sync" "executor-queue-view-abq"
+    "executor-queue-view-delayed"))
+;; A BlockingQueue is a Collection: str and pr see its tasks, and seq and count
+;; walk the snapshot above, as they do the other blocking queues.
+(define (executor-queue-view? x)
+  (and (jhost? x) (member (jhost-tag x) executor-queue-view-tags) #t))
+(for-each (lambda (tag)
+            (register-host-methods! tag executor-queue-view-methods)
+            (register-jutil-coll! tag 'coll queue-view-tasks))
+          executor-queue-view-tags)
+;; At the END of the arm walks: a rare value, whose predicate has no business in
+;; every ArrayList's or HashSet's count (fastpathratio).
+(register-seq-arm-last! executor-queue-view?
+  (lambda (v) (let ((ts (queue-view-tasks v))) (if (null? ts) jolt-nil (list->cseq ts)))))
+(register-count-arm-last! executor-queue-view?
+  (lambda (v) (executor-queue-depth (vector-ref (jhost-state v) 0))))
 (register-host-methods! "executor-service"
-  (list (cons "getQueue" (lambda (self) (make-jhost "executor-queue-view" (vector self))))
+  (list (cons "getQueue" (lambda (self)
+          (make-jhost (if (string=? (jhost-tag self) "scheduled-executor")
+                          "executor-queue-view-delayed"
+                          (vector-ref (jhost-state self) 25))
+                      (vector self))))
         ;; ThreadPoolExecutor's size accessors, which are how a caller (and the
         ;; test suite) can see the pool grow and retire at all. getActiveCount is
         ;; documented as approximate on the JVM and is approximate here for the
