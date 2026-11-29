@@ -189,7 +189,7 @@ fixes, mostly from a review of 0.8.31, and speedups: array and shift primitives,
 - `Integer/toString` and `Long/toString` with a radix outside 2..36 use 10
   instead of failing; `Integer/parseInt` and `Long/parseLong` over a
   `(text, begin, end, radix)` range parse that slice, where they read `begin`
-  as the radix; `Short/valueOf` and `Byte/valueOf` take their radix;
+  as the radix, and name the failing index as the JDK does; `Short/valueOf` and `Byte/valueOf` take their radix;
   `Character/highSurrogate` of a non-astral int answers the JDK's char, and
   `Character/toChars` of a value that is no code point is an
   IllegalArgumentException.

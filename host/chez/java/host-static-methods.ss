@@ -967,7 +967,29 @@
       (throw-jvm 'IndexOutOfBoundsException
                  (string-append "Range [" (number->string b) ", " (number->string e)
                                 ") out of bounds for length " (number->string len))))
-    (parse-int-or-throw (substring str b e) radix type)))
+    (when (or (< radix 2) (> radix 36)) (parse-int-or-throw "0" radix type))
+    (when (= b e) (throw-jvm 'NumberFormatException "For input string: \"\""))
+    ;; Integer.parseInt's loop: accumulate negatively, and name the index (from
+    ;; begin) of the sign or digit that fails or overflows
+    (let* ((bits (if (string=? type "int") 32 64))
+           (c0 (string-ref str b))
+           (neg? (char=? c0 #\-))
+           (signed? (or neg? (char=? c0 #\+)))
+           (limit (if neg? (- (expt 2 (- bits 1))) (- 1 (expt 2 (- bits 1)))))
+           (fail (lambda (i)
+                   (throw-jvm 'NumberFormatException
+                              (string-append "Error at index " (number->string (- i b))
+                                             " in: \"" (substring str b e) "\"")))))
+      (when (and (char<? c0 #\0) (not signed?)) (fail b))
+      (when (and signed? (= (+ b 1) e)) (fail (+ b 1)))
+      (let loop ((i (if signed? (+ b 1) b)) (r 0))
+        (if (= i e)
+            (->num (if neg? r (- r)))
+            (let ((d (char-digit-value (char->integer (string-ref str i)) radix)))
+              (when (< d 0) (fail i))
+              (let ((r2 (- (* r radix) d)))
+                (when (< r2 limit) (fail i))
+                (loop (+ i 1) r2))))))))
 ;; parseX(String) / parseX(String, radix) / valueOf(String, radix): the radix is
 ;; an int parameter
 (define (parse-radix r) (if (null? r) 10 (jolt-unbox-int (car r))))
