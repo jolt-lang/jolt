@@ -2559,7 +2559,8 @@
 (define proc-c-epoll-wait (jolt-foreign-proc-blocking "epoll_wait" '(int void* int int) 'int))
 (define proc-c-eventfd (jolt-foreign-proc-safe "eventfd" '(unsigned-32 int) 'int))
 (define proc-c-pidfd-open (jolt-foreign-proc-safe "pidfd_open" '(int unsigned-32) 'int))
-(define proc-c-syscall (jolt-foreign-proc-safe "syscall" '(iptr iptr iptr) 'iptr))
+;; syscall(2) is variadic past the number
+(define proc-c-syscall (jolt-foreign-proc-safe (__varargs_after 1) "syscall" '(iptr iptr iptr) 'iptr))
 (define proc-c-fd-write (jolt-foreign-proc-safe "write" '(int void* size_t) 'ssize_t))
 (define proc-c-fd-read (jolt-foreign-proc-safe "read" '(int void* size_t) 'ssize_t))
 (define proc-bionic? (and (jolt-foreign-proc-safe "__system_property_get" '(void* void*) 'int) #t))
