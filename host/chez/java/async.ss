@@ -83,15 +83,32 @@
           exh (mutable alt-takers) (mutable alt-putters) (mutable cvw))
   (nongenerative async-chan-v4))
 ;; Run BODY holding CH's mutex, then the callbacks its deliveries owe this
-;; thread (async-dispatch.ss ac-run-deferred!): a pending op's on-caller?
-;; callback runs on the thread completing it, once no channel mutex is held.
+;; thread (async-dispatch.ss): a pending op's on-caller? callback runs on the
+;; thread completing it, once no channel mutex is held. The owed list is taken
+;; off the vreg BEFORE the mutex goes: while a counted lock is held no
+;; preemption can switch fibers, so the list ends up on this fiber's stack and a
+;; sibling fiber on the same carrier can never run it.
 (define jolt-vreg-chan-deferred 12)
+(define-syntax ac-take-owed!            ; with the mutex held: the owed list, or 0
+  (syntax-rules ()
+    ((_) (let ((d (virtual-register 12)))
+           (unless (eqv? d 0) (set-virtual-register! 12 0))
+           d))))
+;; The common case owes nothing and allocates nothing: only an op that did owe
+;; something wraps its result with the list (an ac-owed record, which no op
+;; ever returns otherwise).
+(define-record-type ac-owed (fields result list) (nongenerative ac-owed-v1) (sealed #t))
 (define-syntax ac-locked
   (syntax-rules ()
     ((_ ch body ...)
-     (let ((r (jolt-with-mutex (async-chan-mu ch) body ...)))
-       (unless (eqv? 0 (virtual-register 12)) (ac-run-deferred!))
-       r))))
+     (let ((x (jolt-with-mutex (async-chan-mu ch)
+                (let ((r (begin body ...)))
+                  (if (eqv? 0 (virtual-register 12))
+                      r
+                      (make-ac-owed r (ac-take-owed!)))))))
+       (if (ac-owed? x)
+           (begin (ac-run-owed! (ac-owed-list x)) (ac-owed-result x))
+           x)))))
 (define (ac-cv-wait ch)
   (async-chan-cvw-set! ch (fx+ (async-chan-cvw ch) 1))
   (jolt-condition-wait (async-chan-cv ch) (async-chan-mu ch))
@@ -1316,16 +1333,20 @@
 (define (async-fiber-spawn thunk)
   (jolt-fiber-go-spawn thunk))
 
-;; A go block on the thread backend and a thread body both run on the :mixed
-;; pool, as core.async 1.9.865 runs them (async-dispatch.ss), with the
-;; spawner's bindings and namespace.
-(define (async-go-spawn-thread thunk)
+;; A go block on the thread backend runs on :core-async-dispatch's executor and
+;; a thread body on its workload's (:mixed unless thread-call says otherwise),
+;; as core.async 1.9.865 runs them (async-dispatch.ss), with the spawner's
+;; bindings and namespace.
+(define (async-go-spawn-thread thunk) (async-spawn-on thunk kw-core-async-dispatch))
+(define (async-thread-spawn thunk . workload)
+  (async-spawn-on thunk (if (pair? workload) (car workload) kw-mixed)))
+(define (async-spawn-on thunk kw)
   (let ((w (ac-make 1 'fixed #f)) (snap (dyn-binding-stack)) (ns (chez-current-ns-param)))
     ;; BEFORE the fork: a body that finishes first would otherwise publish into a
     ;; registry with no entry for it, and every later monitor would read the
     ;; missing entry as "nothing to report" — the clean-completion answer.
     (go-chan-register! w)
-    (async-mixed-execute!
+    (async-exec! kw
      (lambda ()
        (dyn-binding-stack snap)
        (chez-current-ns-param ns)
@@ -1623,7 +1644,7 @@
 (cca-def! "go-spawn" async-go-spawn)
 ;; thread-spawn: always a real OS thread, whatever *go-backend* says (thread
 ;; is the documented escape; the go macro dispatches, thread must not).
-(cca-def! "thread-spawn" async-go-spawn-thread)
+(cca-def! "thread-spawn" async-thread-spawn)
 ;; fiber-spawn: always a fiber, whatever *go-backend* says — what the overlay's
 ;; io-thread / (thread-call f :io) spawns through.
 (cca-def! "fiber-spawn" async-fiber-spawn)

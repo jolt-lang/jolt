@@ -27,13 +27,16 @@
              the one go blocks, thread bodies and callbacks run on: cached and
              unbounded like upstream's, so a long-lived flow process holds one
              thread and none is stranded behind a worker count.
-    :compute a cached pool. Unlike the other two this runs one SHORT task per
-             message (flow futurizes a :compute step per call and waits on it), so
-             thread reuse is the whole point: a stream of :compute calls is served
-             by the handful of workers that keep up with it, and a burst grows the
-             pool rather than queueing behind a fixed ceiling."
+    :compute a cached pool of its own (async-compute-N), as upstream's. Unlike
+             the other two this runs one SHORT task per message (flow futurizes a
+             :compute step per call and waits on it), so thread reuse is the
+             whole point.
+
+  The clojure.core.async.executor-factory system property is honored as
+  upstream honors it: the fn it names is asked once per workload, and an
+  Executor it answers replaces the default (host/chez/java/async-dispatch.ss)."
   (:require [clojure.core.async :as async])
-  (:import [java.util.concurrent Executors Executor]))
+  (:import [java.util.concurrent Executor]))
 
 ;; Fire-and-forget onto a fiber. clojure.core.async/fiber-execute is the lean
 ;; spawn behind this: no result channel, because Executor/execute returns void
@@ -42,30 +45,28 @@
   (reify Executor
     (execute [_ r] (async/fiber-execute r))))
 
-(def ^:private mixed-executor
+(defn- pool-executor [workload]
   (reify Executor
-    (execute [_ r] (async/__mixed-execute r))))
+    (execute [_ r] (async/__exec r workload))))
 
-;; Lazy: a flow that never runs a :compute step never builds the pool. (A cached
-;; pool forks no worker until a task arrives, so this no longer costs a thread at
-;; load either way.)
-(def ^:private compute-executor
-  (delay (Executors/newCachedThreadPool
-          (reify java.util.concurrent.ThreadFactory
-            (newThread [_ r] (doto (Thread. ^Runnable r) (.setDaemon true)))))))
+(def ^:private mixed-executor (pool-executor :mixed))
+(def ^:private compute-executor (pool-executor :compute))
 
 (defn executor-for
-  "Given a workload tag, returns the Executor for it. The tags are :io, :compute
-  and :mixed; :core-async-dispatch is accepted as an alias for :mixed, as
-  upstream. Throws on any other tag."
+  "Given a workload tag, returns the Executor for it: the one
+  clojure.core.async.executor-factory names, else the default. The tags are
+  :io, :compute and :mixed; :core-async-dispatch gets what :mixed gets unless
+  the factory answers for it, as upstream. Throws on any other tag."
   ^Executor [workload]
-  (case workload
-    :io io-executor
-    (:mixed :core-async-dispatch) mixed-executor
-    :compute @compute-executor
-    (throw (IllegalArgumentException.
-            (str "Invalid workload " (pr-str workload)
-                 " — expected :io, :compute or :mixed")))))
+  (or (async/__factory-executor workload)
+      (case workload
+        :io io-executor
+        :core-async-dispatch (executor-for :mixed)
+        :mixed mixed-executor
+        :compute compute-executor
+        (throw (IllegalArgumentException.
+                (str "Invalid workload " (pr-str workload)
+                     " — expected :io, :compute or :mixed"))))))
 
 (defn exec
   "Runs Runnable r on the executor for the given workload tag."

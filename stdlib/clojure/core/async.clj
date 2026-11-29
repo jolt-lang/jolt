@@ -693,8 +693,12 @@
   ([f] (thread-call f :mixed))
   ([f workload]
    (case workload
-     :io (clojure.core.async/fiber-spawn f)
-     (:mixed :compute) (clojure.core.async/thread-spawn f)
+     ;; :io is a fiber unless clojure.core.async.executor-factory names an
+     ;; Executor for it, which then runs f as upstream's dispatch/exec would
+     :io (if (clojure.core.async/__factory-executor :io)
+           (clojure.core.async/thread-spawn f :io)
+           (clojure.core.async/fiber-spawn f))
+     (:mixed :compute) (clojure.core.async/thread-spawn f workload)
      (throw (IllegalArgumentException.
               (str "Invalid workload " (pr-str workload)
                    " — expected :io, :compute or :mixed"))))))

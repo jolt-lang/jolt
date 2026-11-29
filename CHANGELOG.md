@@ -127,12 +127,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with `fork-thread: failed: Resource temporarily unavailable`. Now it waits on
   the channel as a registration, as on the JVM, and its callback runs where
   core.async 1.9.865 runs it: with `on-caller?` (the default) on the thread
-  that completes the op, else on the `:mixed` pool. A port's own `Handler`
-  committed by a channel used to fork a thread for its callback too.
+  that completes the op, else on the `:mixed` pool. So a callback that blocks
+  holds up the thread completing its op, as on the JVM; with `on-caller?` false
+  it runs on the pool instead. A port's own `Handler` committed by a channel
+  used to fork a thread for its callback too.
 - **core.async runs go blocks, `thread` bodies and callbacks off the caller on
   its `:mixed` pool**, a cached pool of daemon platform threads named
-  `async-mixed-N`, as 1.9.865 does. Each go block and `thread` forked a fresh
-  thread named `Thread-N`; flow's `:mixed` executor shares the pool.
+  `async-mixed-N`, as 1.9.865 does, and `(thread-call f :compute)` on an
+  `async-compute-N` pool of its own. Each go block and `thread` forked a fresh
+  thread named `Thread-N`; flow's executors share the pools. The
+  `clojure.core.async.executor-factory` system property is honored as
+  upstream honors it: the fn it names is asked once per workload, and an
+  `Executor` it answers runs that workload. A new pool thread's stack no
+  longer counts toward the collect trip, so a burst of callbacks parked in
+  foreign calls not marked `:blocking` grows the pool without waiting on a
+  collection that has to wait for those calls.
 - **A channel keeps the JVM's limit of 1024 pending puts and 1024 pending
   takes**, and the next one throws its `AssertionError` ("No more than 1024
   pending puts are allowed on a single channel. ..."). Every op that waits

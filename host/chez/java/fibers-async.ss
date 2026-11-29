@@ -77,8 +77,9 @@
 (define (jolt-chan-lock! ch) (jolt-lock! (async-chan-mu ch)))
 ;; and runs the on-caller? callbacks the op's deliveries owe (async.ss ac-locked)
 (define (jolt-chan-unlock! ch)
-  (jolt-unlock! (async-chan-mu ch))
-  (unless (eqv? 0 (virtual-register jolt-vreg-chan-deferred)) (ac-run-deferred!)))
+  (let ((d (ac-take-owed!)))
+    (jolt-unlock! (async-chan-mu ch))
+    (unless (eqv? d 0) (ac-run-owed! d))))
 
 (define (jolt-chan-locked-give! ch v)
   (if (async-chan-xrf ch)
