@@ -104,12 +104,24 @@
               (if hit
                   (cdr hit)
                   (begin (set! factory-memo (cons (cons kw e) factory-memo)) e))))))))
+;; requiring-resolve on "ns/name", done with the host's own require and cell
+;; lookup (a clojure.core reference here would have to be a tree-shaking root)
+(define (factory-resolve name)
+  (let ((slash (let loop ((i 0))
+                 (cond ((fx=? i (string-length name)) #f)
+                       ((char=? (string-ref name i) #\/) i)
+                       (else (loop (fx+ i 1)))))))
+    (and slash
+         (let ((ns (substring name 0 slash))
+               (nm (substring name (fx+ slash 1) (string-length name))))
+           (jolt-require (jolt-symbol #f ns))
+           (let ((cell (var-cell-lookup ns nm)))
+             (and cell (var-cell-defined? cell) (var-cell-root cell)))))))
 (define (factory-lookup kw)
   (let ((name (sys-get-property "clojure.core.async.executor-factory")))
     (and (string? name)
-         (let* ((f (jolt-invoke (var-deref "clojure.core" "requiring-resolve")
-                                (jolt-invoke (var-deref "clojure.core" "symbol") name)))
-                (e (if (jolt-nil? f) jolt-nil (jolt-invoke f kw))))
+         (let* ((f (factory-resolve name))
+                (e (if f (jolt-invoke f kw) jolt-nil)))
            (and (not (jolt-nil? e)) e)))))
 ;; The executor for a workload: a factory's, else :core-async-dispatch's falls
 ;; back to :mixed's, else the default (a pool, or 'io for io-thread's fiber).
