@@ -668,8 +668,6 @@
   (or (and (jfloat? x) (nan? (jfloat-fl x))
            (jolt-with-mutex sig-float-mu (hashtable-ref sig-float-bits x #f)))
       (flt->raw-bits (to-flonum x))))
-(define (jolt-float->raw-int-bits x)
-  (unsigned->signed (jolt-float-raw-bits x jolt-float->flonum) 32))
 (define (jolt-int-bits->float n)
   (flt-bits->jfloat (modulo (exact (jolt-need-num n)) (expt 2 32))))
 
@@ -748,26 +746,75 @@
                       (by (unsigned->signed (flt->bits y) 32)))
                   (cond ((= bx by) 0) ((< bx by) -1) (else 1)))))))
 
-;; A float parameter. The JVM narrows a primitive double argument unchecked
-;; (d2f) and range-checks a boxed one (RT.floatCast); the shim cannot tell the
-;; two apart, so it takes the unchecked narrowing, which answers where the
-;; checked one would refuse a boxed double past Float/MAX_VALUE.
-(define (jolt-unbox-float x)
-  (if (jfloat? x) (jfloat-fl x) (flsingle (jolt-unbox-double x))))
+;; A float parameter, the two ways the JVM fills one. An argument the compiler
+;; has as a primitive double narrows unchecked (d2f): 1e39 is Infinity. Any other
+;; argument reaches the call boxed, and RT.floatCast takes a Float as it is and
+;; any other Number's doubleValue range-checked: 1e39, and an infinite double,
+;; are "Value out of range for float", NaN passes, nil fails unboxing and a
+;; non-Number is a ClassCastException. The shims below take the boxed way; a
+;; call whose float arguments are typed primitive doubles is resolved to their
+;; "(d2f...)" entries (records-interop.ss float-d2f-entries), which narrow
+;; unchecked and add nothing to the call.
+(define (jolt-unbox-float-slow x)
+  (if (jfloat? x)
+      (jfloat-fl x)
+      (let ((d (jolt-unbox-double x)))
+        ;; the message names the argument, a BigInt as itself
+        (if (or (fl< d (fl- fl-float-max)) (fl> d fl-float-max))
+            (jolt-cast-range-throw "float" x)
+            (flsingle d)))))
+(define-syntax jolt-unbox-float
+  (syntax-rules ()
+    ((_ e) (let ((x e))
+             (if (and (flonum? x) (fl<= x fl-float-max) (fl>= x (fl- fl-float-max)))
+                 (flsingle x)
+                 (jolt-unbox-float-slow x))))))
+(define-syntax jolt-d2f
+  (syntax-rules ()
+    ((_ e) (let ((x e)) (if (flonum? x) (flsingle x) (jolt-unbox-float-slow x))))))
+;; One member over its float parameters, BODY over them narrowed: the
+;; boxed-path member and, for each nonempty set of parameter positions taken as
+;; primitive doubles, the "(d2f<positions>)" entry. A macro, so BODY is open
+;; code in each.
+(define-syntax float-member
+  (syntax-rules ()
+    ((_ name (x) body)
+     (list (cons name (lambda (a) (let ((x (jolt-unbox-float a))) body)))
+           (cons (string-append name "(d2f0)") (lambda (a) (let ((x (jolt-d2f a))) body)))))
+    ((_ name (x y) body)
+     (list (cons name (lambda (a b) (let* ((x (jolt-unbox-float a)) (y (jolt-unbox-float b))) body)))
+           (cons (string-append name "(d2f0)") (lambda (a b) (let* ((x (jolt-d2f a)) (y (jolt-unbox-float b))) body)))
+           (cons (string-append name "(d2f1)") (lambda (a b) (let* ((x (jolt-unbox-float a)) (y (jolt-d2f b))) body)))
+           (cons (string-append name "(d2f01)") (lambda (a b) (let* ((x (jolt-d2f a)) (y (jolt-d2f b))) body)))))))
+(define (flt-compare x y)
+  (cond ((fl< x y) -1)
+        ((fl> x y) 1)
+        (else (let ((bx (unsigned->signed (flt->bits x) 32))
+                    (by (unsigned->signed (flt->bits y) 32)))
+                (cond ((= bx by) 0) ((< bx by) -1) (else 1))))))
 (register-class-statics! "Float"
-  (list (cons "parseFloat" jolt-parse-float) (cons "valueOf" jolt-parse-float)
-        ;; the Reflector's, for a call no overload fits (records-interop.ss):
-        ;; a Float or a String, never a Double
+  (append
+   (float-member "isNaN" (d) (nan? d))
+   (float-member "isInfinite" (d) (infinite? d))
+   (float-member "isFinite" (d) (not (or (nan? d) (infinite? d))))
+   (float-member "toString" (d) (jolt-str-render-one (flt-shortest d)))
+   (float-member "compare" (x y) (flt-compare x y))
+   (float-member "floatToIntBits" (d) (unsigned->signed (flt->bits d) 32))
+   (float-member "sum" (x y) (make-jfloat (flsingle (fl+ x y))))
+   (float-member "max" (x y) (make-jfloat (jolt-math-max x y)))
+   (float-member "min" (x y) (make-jfloat (jolt-math-min x y)))
+   (float-member "hashCode" (d) (unsigned->signed (flt->bits d) 32))
+   (float-member "valueOf(float)" (d) (make-jfloat d))
+  (list (cons "parseFloat" jolt-parse-float)
+        ;; valueOf(String), and what an argument jolt cannot type reaches: the
+        ;; JVM compiler may have resolved valueOf(float) from a primitive. A
+        ;; resolved valueOf(float) calls its own entry, and a call no overload
+        ;; fits the Reflector's below.
+        (cons "valueOf" jolt-parse-float)
         (cons "valueOf(reflect)" (lambda (x)
                                    (cond ((or (string? x) (jolt-nil? x)) (jolt-parse-float x))
                                          ((jfloat? x) x)
                                          (else (jolt-reflect-no-method "valueOf" 1)))))
-        (cons "toString" (lambda (x) (jolt-str-render-one (flt-shortest x))))
-        (cons "compare" jolt-float-compare)
-        ;; one overload each, over a float: nil fails unboxing
-        (cons "isNaN" (lambda (x) (nan? (jolt-unbox-float x))))
-        (cons "isInfinite" (lambda (x) (infinite? (jolt-unbox-float x))))
-        (cons "isFinite" (lambda (x) (let ((d (jolt-unbox-float x))) (not (or (nan? d) (infinite? d))))))
         ;; Floats, as on the JVM: (str Float/MAX_VALUE) is 3.4028235E38
         (cons "MAX_VALUE" (make-jfloat 3.4028234663852886e38))
         (cons "MIN_VALUE" (make-jfloat 1.401298464324817e-45))
@@ -775,10 +822,9 @@
         (cons "POSITIVE_INFINITY" (make-jfloat +inf.0))
         (cons "NEGATIVE_INFINITY" (make-jfloat -inf.0))
         (cons "NaN" (make-jfloat +nan.0))
-        (cons "floatToIntBits" (lambda (x) (jolt-float->int-bits x)))
-        (cons "floatToRawIntBits" (lambda (x) (jolt-float->raw-int-bits x)))
-        (cons "intBitsToFloat" (lambda (n) (jolt-int-bits->float n)))
-        (cons "sum" (lambda (a b) (make-jfloat (flsingle (fl+ (jolt-unbox-float a) (jolt-unbox-float b))))))
-        (cons "max" (lambda (a b) (make-jfloat (jolt-math-max (jolt-unbox-float a) (jolt-unbox-float b)))))
-        (cons "min" (lambda (a b) (make-jfloat (jolt-math-min (jolt-unbox-float a) (jolt-unbox-float b)))))
-        (cons "hashCode" (lambda (a) (jolt-float->int-bits (make-jfloat (jolt-unbox-float a)))))))
+        ;; the raw bits keep a signaling NaN Float's own pattern
+        (cons "floatToRawIntBits"
+              (lambda (x) (unsigned->signed (jolt-float-raw-bits x (lambda (v) (jolt-unbox-float v))) 32)))
+        (cons "floatToRawIntBits(d2f0)"
+              (lambda (x) (unsigned->signed (jolt-float-raw-bits x (lambda (v) (jolt-d2f v))) 32)))
+        (cons "intBitsToFloat" (lambda (n) (jolt-int-bits->float n))))))

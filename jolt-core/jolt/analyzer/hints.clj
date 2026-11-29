@@ -357,7 +357,13 @@
    (zipmap ["short" "unchecked-short"] (repeat {1 "short"}))
    (zipmap ["boolean" "NaN?" "infinite?" "reduced?" "zero?" "pos?" "neg?" "nil?"] (repeat {1 "boolean"}))
    (zipmap ["=" "==" "<" "<=" ">" ">=" "identical?"] (repeat {2 "boolean"}))
-   {"num" {1 "java.lang.Number"}}))
+   {"num" {1 "java.lang.Number"}}
+   ;; the primitive array constructors inline to Numbers.double_array and its
+   ;; kin, which return the typed array: (aget (double-array xs) i) is a double
+   (into {} (map (fn [[nm c]] [nm {1 c 2 c}])
+                 [["double-array" "[D"] ["float-array" "[F"] ["long-array" "[J"]
+                  ["int-array" "[I"] ["short-array" "[S"] ["byte-array" "[B"]
+                  ["char-array" "[C"] ["boolean-array" "[Z"]]))))
 (def ^:private bit-nary #{"bit-and" "bit-or" "bit-xor" "bit-and-not"})
 (def ^:private array-components
   {"[D" "double" "[F" "float" "[J" "long" "[I" "int" "[S" "short" "[B" "byte"
@@ -472,11 +478,20 @@
                            (or @v (vreset! v (let [t (jvm-type ctx (:init j) (:env j))]
                                               (if (nil? t) :object t))))))]
     (if (= t :object) nil t)))
+(defn- var-ref-jtype [ctx node]
+  (let [v (find-var (symbol (str (:ns node)) (str (:name node))))
+        tag (some-> v meta :tag)]
+    (cond (nil? v) :unknown
+          (nil? tag) nil
+          :else (let [t (tag-jtype ctx tag)] (when-not (jvm-prims t) t)))))
 (defn jvm-type [ctx node env]
   (if (:jtag node)
     :unknown
     (case (:op node)
       :local (or (get (:jclasses env) (:name node)) (local-jtype ctx (:name node) env))
+      ;; VarExpr: an Object, or the var's class :tag. Never a primitive: a var
+      ;; holds a boxed value, so a ^double var still reaches a call boxed.
+      :var (var-ref-jtype ctx node)
       :const (let [v (:val node) c (const-jvm-class v)]
                (cond (= :null c) "null" (string? c) c :else (const-jclass v)))
       :if (if-jtype (jvm-type ctx (:then node) env) (jvm-type ctx (:else node) env))
