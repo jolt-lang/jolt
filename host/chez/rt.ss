@@ -1590,7 +1590,8 @@
 ;; value in fibers.ss so the standalone gate can load it without rt.ss. Slot 1
 ;; was freed by R3 (jolt-230w), which moved the R1 ring/mark vregs onto the
 ;; continuation, and re-claimed by fibers.ss for park-unwinding; slot 12 held
-;; the outer site until the site slot took both roles (#1645), and is free.
+;; the outer site until the site slot took both roles (#1645); java/async.ss
+;; now keeps the callbacks a channel op owes its thread there.
 ;; The surviving slots keep their R2 numbers.
 (define jolt-vreg-site 2)        ; #&('ns/fn' . line) innermost, ('ns/fn' . line) outer, or 0
 (define jolt-vreg-catch-line 3)  ; the site at the throw a catch clause is handling
@@ -1620,6 +1621,8 @@
 ;; slot 11: java/async.ss jolt-vreg-chan-wait — (box . cell): the cell a thread
 ;;   blocked in <!! / >!! / alts!! points at the channel it waits on, so the one
 ;;   interrupt wake registered for its box can find it
+;; slot 12: java/async.ss jolt-vreg-chan-deferred — the on-caller? callbacks
+;;   this thread's channel op completed, run once it lets go of the channel
 ;; slot 13: ticks.ss jolt-vreg-ticks
 ;; slot 14: printing.ss jolt-vreg-deref-printing — the cycle check's state for
 ;;   the IDeref values this thread is printing
@@ -2063,6 +2066,13 @@
       (else (jvm-throwable-fqn-fallback sym)))))
 (define (throw-jvm type msg)
   (jolt-throw (jolt-host-throwable (jvm-throwable-fqn type) msg)))
+;; A nil where a JDK method takes an array buffer (byte[], char[]): the
+;; NullPointerException its first read of the length raises, NAME being the
+;; JDK's parameter name. One seam for every buffer converter, so none of them
+;; renders nil as an empty buffer or reports it as the wrong type.
+(define (throw-null-array name)
+  (throw-jvm 'NullPointerException
+             (string-append "Cannot read the array length because \"" name "\" is null")))
 
 ;; --- host interop ------------------------------------------------------------
 ;; (.method target arg*) with method in backend supported-host-methods
@@ -2365,8 +2375,17 @@
 ;; not splice the old body. #f until then, so a root write pays one test.
 (define var-root-write-hook #f)
 (define (set-var-root-write-hook! f) (set! var-root-write-hook f))
+;; Bumped when what a symbol in already-compiled source would expand or resolve
+;; to changes: a macro's expander is replaced, a name is unmapped, a refer
+;; points a name at another var. The JVM expands and resolves a form once, when
+;; it compiles it, so a later recompile from the stored source (the runtime
+;; specializer, specialize.ss spec-owner-reg) is only faithful while this has
+;; not moved since the source was registered.
+(define jolt-resolve-epoch 0)
+(define (jolt-resolve-epoch-bump!) (set! jolt-resolve-epoch (fx+ jolt-resolve-epoch 1)))
 (define (var-root-set! c v)
   (when var-root-write-hook (var-root-write-hook c))
+  (when (and (var-cell-macro? c) (procedure? (var-cell-root c))) (jolt-resolve-epoch-bump!))
   (let ((l (hashtable-ref var-linked-tbl c #f)))
     (if l
         ;; The cell and the binding are ONE value, so the two writes are one
@@ -3973,6 +3992,9 @@
 ;; thread macros, def-var!'d into clojure.core.async. After concurrency.ss (reuses
 ;; ms->duration) and the collection/seq layer.
 (load "host/chez/java/async.ss")
+;; core.async's dispatch: callbacks, go blocks on the thread backend, thread
+;; bodies (the :mixed pool). async.ss calls into it at run time.
+(load "host/chez/java/async-dispatch.ss")
 
 ;; Fibers (R1, jolt-nvpr.2): the fiber primitive + single-carrier scheduler
 ;; behind the CONTRACT.txt `coroutines` tier. Also loaded by

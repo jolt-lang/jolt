@@ -95,7 +95,8 @@
 ;; a run queue, its registration as a channel waiter.
 (define commit-ops
   '(jolt-fiber-state-set! jolt-fiber-enqueue!
-    async-chan-alt-takers-set! async-chan-alt-putters-set!))
+    async-chan-alt-takers-set! async-chan-alt-putters-set!
+    ac-add-taker! ac-add-putter!))
 ;; ...and, in a definition that calls a switch point directly, the opening of the
 ;; sequence itself: the non-preemptible region, or the mutex a waiter registers
 ;; under (jolt-lock-wait's decide runs inside it).

@@ -914,6 +914,12 @@
   (cond ((jolt-array? arr) (make-jolt-array (ja-copy arr) (jolt-array-kind arr)))
         ((jolt-nil? arr) jolt-nil)
         (else (na-from-seq arr 'object))))
+;; (aclone a) on a hinted array (the numeric pass's :v-aclone): a read through
+;; the hint, so nil is the JVM's NullPointerException, as jolt-valength's is.
+(define (jolt-vaclone arr)
+  (if (jolt-nil? arr)
+      (throw-jvm 'NullPointerException "Cannot invoke \"clone()\" because the array is null")
+      (na-aclone arr)))
 
 ;; --- typed aset (return the stored value) -----------------------------------
 ;; Through na-array-set! (below), so a byte array narrows what it is handed rather

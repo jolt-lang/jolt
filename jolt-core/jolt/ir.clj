@@ -226,8 +226,8 @@
 ;;   :fl-aget :fl-aset       an aget/aset over a ^doubles array, lowered to the
 ;;   :v-aget :v-aset         unboxed flvector path / to the direct backing path for
 ;;   :b-aset :v-alength      the other array kinds / to the byte store, which owns
-;;                           the signed-8-bit narrowing / a hinted alength
-;;                           (jolt.passes.numeric).
+;;   :v-aclone               the signed-8-bit narrowing / a hinted alength / a
+;;                           hinted aclone (jolt.passes.numeric).
 ;;   :prim-op                a clojure.core call lowered to a Chez primitive over
 ;;                           operands the collection lattice proved
 ;;                           (jolt.passes.types str-prim-op).
@@ -278,9 +278,9 @@
 ;;   :meta-expr              a :def's evaluated metadata expression.
 ;;   :pos                    reader source position {:line :column :file}.
 ;;   :letrec                 a :let that must lower to letrec* (mutual recursion).
-;;   :dcast                  a :local that reads a ^double-hinted let/loop
-;;                           binding (analyzer); the numeric pass casts its
-;;                           arithmetic uses.
+;;   :dcast                  :double or :long on a :local that reads a
+;;                           ^double/^long-hinted let/loop binding (analyzer);
+;;                           the numeric pass casts its arithmetic uses.
 (def node-ops
   #{:const :local :var :the-var :host :host-static :host-new :if :do :invoke :def
     :let :let-values :loop :recur :fn :vector :map :set :quote :throw :coerce :try :host-call

@@ -1859,7 +1859,13 @@
   (let ((mi (hashtable-ref type-method-index type-tag #f)))
     (if mi (hashtable-ref mi method '()) '())))
 
+(define retire-class-token-hook (lambda (tag old-desc) #f))
+
+(define (retire-class-token! tag old-desc)
+  (retire-class-token-hook tag old-desc))
+
 (define (retire-type-desc! tag old-desc)
+  (retire-class-token! tag old-desc)
   (jolt-with-mutex rec-tbl-mu (set! jolt-proto-epoch (fx+ jolt-proto-epoch 1))
     (let ((rtag (retire-desc! old-desc))
           (ti (hashtable-ref type-registry tag #f))
@@ -2478,6 +2484,12 @@
             (loop (fx+ i 1)))))))
 
 (define (forget-protocol-declarations! proto gen)
+  (forget-protocol-tables!
+    proto
+    gen
+    (lambda (pi) (hashtable-ref pi inline-mark #f))))
+
+(define (forget-protocol-tables! proto gen drop?)
   (let ((dropped '()))
     (jolt-with-mutex
       rec-tbl-mu
@@ -2486,7 +2498,7 @@
         (lambda (tag)
           (let* ((ti (hashtable-ref type-registry tag #f))
                  (pi (and ti (hashtable-ref ti proto #f))))
-            (when (and pi (hashtable-ref pi inline-mark #f))
+            (when (and pi (drop? pi))
               (let ((methods (let loop ((ks (vector->list
                                               (hashtable-keys pi)))
                                         (acc '()))
@@ -2535,7 +2547,8 @@
                                (else (loop (cdr rs)))))))
                  (ids (map (lambda (m) (intern-pm-key-by-name proto m))
                            methods)))
-            (when desc (save-declared-impls! desc proto gen table))
+            (when (and desc (hashtable-ref table inline-mark #f))
+              (save-declared-impls! desc proto gen table))
             (when desc
               (jolt-with-mutex
                 rec-tbl-mu
@@ -2563,6 +2576,19 @@
         dropped))
     (forget-reify-protocol! proto gen)
     (chez-infer-registry-bump!)))
+
+(define (protocol-fresh-def! pkey pname)
+  (let ((c (var-cell-lookup
+             (chez-current-ns)
+             (if (symbol-t? pname) (symbol-t-name pname) pname)))
+        (gen (protocol-gen pkey)))
+    (when (and gen
+               (not (and c (not (jolt-var-unbound? (var-cell-root c))))))
+      (forget-protocol-tables!
+        pkey
+        gen
+        (lambda (pi) (not (hashtable-ref pi inline-mark #f))))))
+  jolt-nil)
 
 (define declared-impls-by-gen (make-weak-eq-hashtable))
 
@@ -4858,6 +4884,11 @@
   "clojure.core"
   "register-protocol-methods!"
   register-protocol-methods!)
+
+(def-var!
+  "clojure.core"
+  "protocol-fresh-def!"
+  protocol-fresh-def!)
 
 (def-var!
   "clojure.core"

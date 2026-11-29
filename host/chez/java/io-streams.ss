@@ -545,6 +545,7 @@
                       (put-bytevector port bv (jolt-box-int (car rest)) (jolt-box-int (cadr rest)))
                       (put-bytevector port bv))))
                ((bytevector? x) (put-bytevector port x))
+               ((jolt-nil? x) (throw-null-array "b"))
                (else (throw-jvm (quote IllegalArgumentException) "OutputStream/write: unsupported argument")))
              ;; a pipe's whole point is that the reader sees the write; Chez
              ;; buffers a custom output port, so a producer streaming into a
@@ -574,6 +575,16 @@
                    jolt-nil))
    (cons "connect" (lambda (self other) (pipe-connect! self other) jolt-nil))
    (cons "toByteArray" (lambda (self) (na-byte-array (bytevector-copy (baos-bytes self)))))
+   ;; ByteArrayOutputStream.writeTo: the buffered bytes, as one write(b, 0, n)
+   ;; to OUT, and a nil OUT is the JDK's NullPointerException. Its writeBytes is
+   ;; below, after DataOutputStream's writeBytes(String) shares the name.
+   (cons "writeTo" (lambda (self out)
+                     (when (jolt-nil? out) (throw-jvm 'NullPointerException jolt-nil))
+                     (let ((bv (baos-bytes self)))
+                       (record-method-dispatch out "write"
+                         (list->cseq (list (na-byte-array (bytevector-copy bv)) (->num 0)
+                                           (->num (bytevector-length bv))))))
+                     jolt-nil))
    (cons "size" (lambda (self)
                   ;; a DataOutputStream counts what it was given; a
                   ;; ByteArrayOutputStream holds it
@@ -926,7 +937,7 @@
          (lambda (self . rest)
            (if (null? rest)
                (let ((c (char-reader-get-char self))) (if (eof-object? c) -1 (->num (char->integer c))))
-               (let* ((buf (car rest))
+               (let* ((buf (if (jolt-nil? (car rest)) (throw-null-array "cbuf") (car rest)))
                       (off (if (>= (length rest) 3) (jnum->exact (cadr rest)) 0))
                       (len (if (>= (length rest) 3) (jnum->exact (caddr rest)) (ja-len buf))))
                  (char-reader-read-block! self buf off len))))))
@@ -1625,6 +1636,7 @@
 (define (path-of x) (project-relative (file-path-of x)))
 (define (src-bytevector x)   ; a byte[] or Chez bytevector -> bytevector
   (cond ((bytevector? x) x)
+        ((jolt-nil? x) (throw-null-array "buf"))
         ((and (jolt-array? x) (eq? (jolt-array-kind x) 'byte)) (na-bytearray->bv x))
         (else (throw-jvm (quote ClassCastException) "expected a byte array"))))
 
@@ -2202,6 +2214,15 @@
 (reg-ctor! '("DataOutputStream" "java.io.DataOutputStream") make-data-out-stream)
 (register-host-methods! "out-stream"
   (data-output-members data-out-emit! data-out-emit1! data-out-stream?))
+;; writeBytes is DataOutputStream's writeBytes(String) on a data stream and
+;; ByteArrayOutputStream's writeBytes(byte[]) -- write(b, 0, b.length) -- on any
+;; other; a nil array is the JDK's NullPointerException.
+(wrap-host-method! "out-stream" "writeBytes"
+  (lambda (old)
+    (lambda (self x)
+      (cond ((data-out-stream? self) (old self x))
+            ((jolt-nil? x) (throw-null-array "b"))
+            (else (record-method-dispatch self "write" (list->cseq (list x))) jolt-nil)))))
 (wrap-host-method! "out-stream" "write"
   (lambda (old)
     (lambda (self x . rest)
@@ -2249,8 +2270,7 @@
         (else (throw-jvm 'IllegalArgumentException
                          (string-append "Illegal mode \"" (jolt-str-render-one mode)
                                         "\" must be one of \"r\", \"rw\", \"rws\", or \"rwd\"")))))
-(define (raf-null-array!)
-  (throw-jvm 'NullPointerException "Cannot read the array length because \"b\" is null"))
+(define (raf-null-array!) (throw-null-array "b"))
 ;; (buf) or (buf off len) -> buf, off, len; a range outside the array is the
 ;; JDK's IndexOutOfBoundsException, which carries no message
 (define (raf-buffer-args who args)

@@ -42,9 +42,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `defonce` and `^:jolt.reload/keep` vars survive a reload (deftype, defrecord
   and defprotocol included), `^:jolt.reload/no-reload` and `no-unload` opt a
   namespace out, and the upstream `:clj-reload/...` spellings work too. With no
-  `init`, it watches every source dir on the class path, `.jolt` files included
-  (`JOLT_RELOAD_AUTO_INIT=false` turns that off). clj-reload's own parse, core
-  and keep suites run as a smoke gate: 48 tests, all passing.
+  `init`, it watches every source dir on the class path except jolt's own,
+  `.jolt` files included, and reloads the same file `require` would pick when
+  `foo.jolt`, `foo.clj` and `foo.cljc` sit side by side
+  (`JOLT_RELOAD_AUTO_INIT=false` turns auto-init off). clj-reload's own parse,
+  core and keep suites run as a smoke gate, with jolt's additions: 51 tests,
+  all passing.
 - **A call that can never succeed is a compile error.** `(+ "s" 1)`,
   `(count :a)`, `("s" 1)`, or `(inc x)` where a `(string? x)` test just proved
   `x` a string, now fails to compile with `:analyze/type-error`, located at the
@@ -111,6 +114,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   O(1) instead of copying the buffered bytes (8192 writes with a size check
   after each allocated 35 MB, now 0.17 MB).
 
+- **Nested fn literals compile in close to linear time.** Each fn spelled
+  its class name from the root of its path, a dynamic var read walked every
+  binding frame the emitter had pushed per nesting level, and each literal's
+  registered source was checked by rendering both sides to construction text.
+  160 nested immediately-invoked fns took 1.1 s to compile and take 0.24 s;
+  320 took 7.4 s and take 0.7 s.
+  What is left is the registered source text itself, which holds each
+  literal's whole body.
 - **Keyword lookups on mixed record types no longer re-cache on every call.**
   A `(:k r)` or `(get r :k)` site remembered one record type and replaced it
   on each miss, so a site that saw two types in turn ran about 5 times slower
@@ -140,6 +151,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **On Windows, jolt's caches go under the profile folder when `HOME` is
+  unset.** `~/.m2`, the gitlibs and the `~/.jolt` aot, runtime and build caches
+  read `HOME` alone and fell back to the current directory, so from a desktop
+  shell every project grew its own `./.m2` and `./.jolt`. They now hang from
+  `HOME` when it is set and otherwise from the profile folder `user.home`
+  reports. An empty `HOME` counts as unset everywhere (#1932).
 - `user.home` on Windows is the profile folder Windows reports, as the JVM
   reads it. It answered `HOME`, or `""` when that was unset, so from a desktop
   shell `fs/expand-home` turned `~/x` into a relative path.
@@ -148,6 +165,107 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `clojure.lang.RT/aget` and `RT/alength` no longer see a `with-redefs` of
   `aget` or `alength`; on the JVM they are static methods.
 
+- **A pending core.async `put!` or `take!` holds no thread.** A `put!` on a full
+  channel or a `take!` on an empty one forked an OS thread to wait for the
+  other side, so 100000 `put!`s onto `(a/chan 1024)` failed after about 9200
+  with `fork-thread: failed: Resource temporarily unavailable`. Now it waits on
+  the channel as a registration, as on the JVM, and its callback runs where
+  core.async 1.9.865 runs it: with `on-caller?` (the default) on the thread
+  that completes the op, else on the `:mixed` pool. So a callback that blocks
+  holds up the thread completing its op, as on the JVM; with `on-caller?` false
+  it runs on the pool instead. A port's own `Handler` committed by a channel
+  used to fork a thread for its callback too.
+- **core.async runs go blocks, `thread` bodies and callbacks off the caller on
+  its `:mixed` pool**, a cached pool of daemon platform threads named
+  `async-mixed-N`, as 1.9.865 does, and `(thread-call f :compute)` on an
+  `async-compute-N` pool of its own. Each go block and `thread` forked a fresh
+  thread named `Thread-N`; flow's executors share the pools. The
+  `clojure.core.async.executor-factory` system property is honored as
+  upstream honors it: the fn it names is asked once per workload, and an
+  `Executor` it answers runs that workload. A new pool thread's stack no
+  longer counts toward the collect trip, so a burst of callbacks parked in
+  foreign calls not marked `:blocking` grows the pool without waiting on a
+  collection that has to wait for those calls.
+- **A channel keeps the JVM's limit of 1024 pending puts and 1024 pending
+  takes**, and the next one throws its `AssertionError` ("No more than 1024
+  pending puts are allowed on a single channel. ..."). Every op that waits
+  counts, as on the JVM: `put!`/`take!` callbacks, `alts!` registrations (under
+  `:default` too), a port's `Handler`, parked go blocks and threads blocked in
+  `<!!` or `>!!`. Registrations that can no longer complete do not count and
+  are pruned, so an `alts!` over a port of your own that keeps losing leaves
+  nothing to pile up. An `alts!` refused there leaves its earlier registrations
+  in place, as the JVM's does.
+- **`alts!` with `:default` works as upstream's does.** It tries its ports in
+  the order one without it does (a fresh random order unless `:priority`),
+  registering on each as it goes, and answers the default only if no op landed
+  on one of those registrations before the end; a put that arrives on an
+  earlier port while it is still scanning now wins, as on the JVM. That
+  registration makes an `alts!!` with `:default` that finds nothing ready about
+  1.3x slower (two empty ports: 470 to 610 ns), a cost taken on purpose to
+  match 1.9.865.
+- **A `ThreadPoolExecutor` starts its core threads on demand, as on the JVM.**
+  A fresh pool (and a fresh `newFixedThreadPool`) has no threads;
+  each task submitted below the core size starts one even when others are
+  idle, and `prestartCoreThread` has something to start. They were all forked
+  at construction. `remove(Runnable)` takes a queued task out by identity, and
+  `getQueue` holds the caller's `Runnable`s (a submitted task's `Future`) with
+  `toArray`, `iterator`, `contains`, `peek` and `remove`. Pools name their
+  threads `pool-N-thread-M` through `Executors/defaultThreadFactory`, which is
+  added along with `privilegedThreadFactory` and `get`/`setThreadFactory`.
+  `shutdownNow` hands back the queued tasks as the caller gave them, as on the
+  JVM: `execute`'s `Runnable`, and `submit`'s `Future`, whose `run` runs the
+  task.
+- **A `^long` let or loop local is longCast at each arithmetic use, as on the
+  JVM.** `(let [^long x (first [2.5])] (* x x))` is `4` (it was `6.25`), a
+  ratio truncates, a double or BigInt past the long range throws "Value out of
+  range for long", a char or a string throws `ClassCastException`, and an add
+  past `Long/MAX_VALUE` throws instead of promoting. `=`, `zero?`, `pos?`,
+  `neg?` and the bit ops cast too; `str`, `class` and a one-argument `+` see
+  the value itself.
+- **A `^long` or `^double` let or loop local over a primitive init holds the
+  cast value.** `(let [^long x 2.7] ...)` binds `2` and `(let [^double x 2]
+  ...)` binds `2.0`, a Double, for every use; a recur into such a loop local is
+  cast the same way. `^int`, `^short` and `^byte` take the long cast and
+  `^float` the double one, and a failing cast raises what `(long x)` raises.
+  The hint used to be honored at some uses and ignored at others. The JVM
+  refuses these bindings at compile time ("Can't type hint a local with a
+  primitive initializer"); this is recorded as a divergence.
+- **A deftype or defrecord redefinition is a new class, and a class held from
+  before stays the old one.** After `(def c1 (class d1))` and a redefinition of
+  `D`, `(= c1 (class d1))` is true and `(= D c1)` false, as on the JVM; it was
+  the other way round.
+- **A protocol defined again after `remove-ns` starts with no extensions.**
+  Extensions were filed under the protocol's name and outlived its namespace,
+  so a namespace removed and loaded back (a reload) kept every `extend` its
+  source no longer had: `satisfies?` said true and the old method still ran.
+  Re-evaluating `defprotocol` in place still keeps them, as on the JVM.
+- **An unresolved bare symbol at the top level is reported on its own line.**
+  `zzz` alone on line 5 of a file was reported at the form before it, since a
+  symbol carries no position; the loader now records where the form starts.
+  The same holds for `load-string` and a multi-line `-e`.
+- **A `ThreadPoolExecutor` honors its work queue's capacity and rejects what
+  it cannot take.** Over a `SynchronousQueue` a task is accepted only when a
+  worker is free or the pool can grow, and over an `ArrayBlockingQueue` or a
+  bounded `LinkedBlockingQueue` the pool grows past core only once the queue
+  is full. Past the maximum the task goes to the pool's
+  `RejectedExecutionHandler`, `AbortPolicy`'s `RejectedExecutionException` by
+  default, as on the JVM; the queue was ignored and every task accepted. The
+  handler argument was ignored too: `CallerRunsPolicy`, `DiscardPolicy`,
+  `DiscardOldestPolicy`, `AbortPolicy` and a reified handler now run, and
+  `get`/`setRejectedExecutionHandler` exist. `getLargestPoolSize`,
+  `getTaskCount`, `setCorePoolSize`, `setMaximumPoolSize`,
+  `get`/`setKeepAliveTime`, `prestartCoreThread`, `prestartAllCoreThreads` and
+  `isTerminating` were missing and are added.
+- **A nil array argument throws `NullPointerException`, as on the JVM.**
+  `Base64` `encode`/`decode` of nil answered an empty array, `StringReader`
+  `read` into a nil buffer answered 0, `Writer.write` of nil wrote nothing,
+  and `ByteArrayInputStream.`, `OutputStream.write` (`ByteArrayOutputStream`,
+  `FileOutputStream`) and `ByteBuffer/wrap` of nil raised
+  `ClassCastException` or `IllegalArgumentException`. `aclone` through an
+  array type hint throws on nil, as hinted `alength` and `aget` do.
+  `java.util.Arrays/hashCode` exists, for every array type, and answers 0 for
+  nil.
+- **`ByteArrayOutputStream` has `writeTo` and `writeBytes`.**
 - A `jolt.native` region, `defnative` or `defextern` the region compiler
   rejects reports as `error[native/invalid-region]`, with
   `:jolt.error/kind :native/invalid-region` in its ex-data. It read as
@@ -175,8 +293,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `(+ a)`, `(+)` and `(*)` stay the ordinary fns.
 - **A `^double` let or loop local unboxes at each arithmetic use, as on the JVM.**
   `(let [^double x (first [2])] (* x x))` is `4.0` (it was `4`), over `1/3` it
-  is `1.0`, and over a string it throws `ClassCastException`; `str`, `class`
-  and a one-argument `+` still see the value itself. Those uses now take the
+  is `1.0`, and over a string or a char it throws `ClassCastException`; `str`,
+  `class` and a one-argument `+` still see the value itself, and a plain alias
+  `(let [y x] ...)` unboxes like `x`. Those uses now take the
   flonum ops: two hinted locals into `Math/sqrt` ran in 102 ms where they took
   330 (5M calls).
 - **A one-argument `+`, `*`, `min` or `max` is no longer typed as a number.**
@@ -188,12 +307,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   buffer passed to `chan` shares the channel's queue, so a caller that kept
   the `buffer`, `dropping-buffer` or `sliding-buffer` can watch it fill and
   drain (#1914).
-- **core.async `put!` and `take!` work on a port you implement.** They call
-  the `WritePort`/`ReadPort` protocol methods with a `fn-handler`, as
-  upstream does, and a forwarding port can hand that handler on to a native
-  channel. `clojure.core.async.impl.protocols` now has `Handler`, `WritePort`
-  and `FnHandler`. Custom ports in parking ops and `alts!` are still not
-  supported (#1913).
+- **core.async works on a port you implement.** `put!`, `take!`, `<!!`,
+  `>!!`, `<!`, `>!`, `alts!` and `alts!!` call the `WritePort`/`ReadPort`
+  protocol methods with a Handler, as upstream does: a `fn-handler` for the
+  single ops, and for alts one flag shared by a Handler per op, with
+  `:priority` and `:default` honored and native channels mixed in freely. A
+  forwarding port can hand any of them on to a native channel, which claims an
+  alts Handler under its own lock and drops it once another op has won. `put!`
+  hands such a port `nil` too, since only a channel refuses it.
+  `clojure.core.async.impl.protocols` now has `Handler`, `WritePort` and
+  `FnHandler` (#1913).
 
 - **`Class/forName` finds a class a stdlib provider declares** before anything
   has loaded it: `(Class/forName "java.net.ServerSocket")` threw

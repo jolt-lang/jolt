@@ -36,7 +36,7 @@
             [jolt.deps.min-version :as minv]
             [jolt.deps.git :as git]
             [jolt.main.natives :as natives]
-            [jolt.deps.io :refer [getenv file-exists? mkdirs! rm-f mv! tmp-dir warn warn-once
+            [jolt.deps.io :refer [getenv home-dir file-exists? mkdirs! rm-f mv! tmp-dir warn warn-once
                                   sanitize]]
             [jolt.mvn-http :as http]))
 
@@ -243,7 +243,7 @@
   ([] (m2-repo-dir *mvn-local-repo*
                    (getenv "JOLT_MAVEN_REPOSITORY")
                    (getenv "GRENADINE_MAVEN_REPOSITORY")
-                   (getenv "HOME")
+                   (home-dir)
                    (or (getenv "JOLT_PWD") ".")))
   ([cfg jolt-override grenadine-override home base]
    (or cfg
@@ -1015,7 +1015,7 @@
        "|" (or (getenv "JOLT_MVNLIBS") "")
        "|" (or (getenv "JOLT_MAVEN_REPOSITORY") "")
        "|" (or (getenv "GRENADINE_MAVEN_REPOSITORY") "")
-       "|" (or (getenv "HOME") "")
+       "|" (or (home-dir) "")
        "|" (str/join "|" (for [p (sort local-dep-edns)]
                            (let [b (or (slurp-quiet p) "")]
                              (str p "=" (count b) ":" b))))))
@@ -1279,7 +1279,7 @@
   []
   (let [cfg (getenv "CLJ_CONFIG")
         xdg (getenv "XDG_CONFIG_HOME")
-        home (getenv "HOME")]
+        home (home-dir)]
     (cond cfg (str cfg "/deps.edn")
           xdg (str xdg "/clojure/deps.edn")
           :else (str (or home ".") "/.clojure/deps.edn"))))
@@ -1724,7 +1724,7 @@
 
 (defn- required-host
   []
-  {:home-dir #(getenv "HOME")
+  {:home-dir home-dir
    :gitlibs-dir git/gitlibs-dir
    :file-exists? file-exists?
    :mkdirs! #(do (mkdirs! %) nil)
