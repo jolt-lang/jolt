@@ -85,16 +85,11 @@
    ;; exceptions_test the JVM's uncaught-exception handler, and buffers_test the
    ;; upstream buffer implementations rather than jolt's native ones.
    ;;
-   ;; The 8 remaining failures are all in async_test and are SUPERSET
-   ;; divergences — jolt is deliberately less restrictive than the JVM
-   ;; implementation: four assert that put!/take! with on-caller? true run the
-   ;; callback on the calling thread (jolt forks, so it runs there), two assert
-   ;; the 1024 pending-operation cap throws (jolt is unbounded), and one that a
-   ;; parking op outside a go block fails (jolt's work anywhere). Two of those
-   ;; assert thread identity or timing and flap between fail and pass run to run,
-   ;; hence the tolerance.
-   :tolerance 2
-   :expect {:tests 31 :pass 211 :fail 7 :error 0}}
+   ;; The one remaining failure is a SUPERSET divergence in async_test: a
+   ;; parking op in an io-thread is expected to throw, and jolt's parking ops
+   ;; work anywhere. The on-caller? and 1024 pending-op rows pass since #1938
+   ;; (and no longer flap, so the count is pinned exactly).
+   :expect {:tests 31 :pass 217 :fail 1 :error 0}}
 
   {:name "core.cache"
    :paths ["src/main/clojure" "src/test/clojure"]
