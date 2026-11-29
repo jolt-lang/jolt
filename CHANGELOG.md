@@ -129,6 +129,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A `ThreadPoolExecutor` starts its core threads on demand, as on the JVM.**
+  A fresh pool (and a fresh `newFixedThreadPool`) has no threads;
+  each task submitted below the core size starts one even when others are
+  idle, and `prestartCoreThread` has something to start. They were all forked
+  at construction. `remove(Runnable)` takes a queued task out by identity, and
+  `getQueue` holds the caller's `Runnable`s (a submitted task's `Future`) with
+  `toArray`, `iterator`, `contains`, `peek` and `remove`. Pools name their
+  threads `pool-N-thread-M` through `Executors/defaultThreadFactory`, which is
+  added along with `privilegedThreadFactory` and `get`/`setThreadFactory`.
+  `shutdownNow` hands back the queued tasks as the caller gave them, as on the
+  JVM: `execute`'s `Runnable`, and `submit`'s `Future`, whose `run` runs the
+  task.
 - **A `^long` let or loop local is longCast at each arithmetic use, as on the
   JVM.** `(let [^long x (first [2.5])] (* x x))` is `4` (it was `6.25`), a
   ratio truncates, a double or BigInt past the long range throws "Value out of

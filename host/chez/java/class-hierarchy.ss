@@ -1410,6 +1410,8 @@
 (jch-register-supers! "java.util.concurrent.ThreadPoolExecutor"
                       '("java.util.concurrent.AbstractExecutorService"
                         "java.util.concurrent.ExecutorService" "java.util.concurrent.Executor"))
+(jch-register-supers! "java.util.concurrent.Executors$DefaultThreadFactory"
+                      '("java.util.concurrent.ThreadFactory"))
 ;; ThreadPoolExecutor's four nested rejection policies (concurrency.ss)
 (for-each (lambda (c) (jch-register-supers! c '("java.util.concurrent.RejectedExecutionHandler")))
           '("java.util.concurrent.ThreadPoolExecutor$AbortPolicy"
@@ -1669,6 +1671,7 @@
     ("abq" . "java.util.concurrent.ArrayBlockingQueue")
     ("lbq" . "java.util.concurrent.LinkedBlockingQueue")
     ("sync-queue" . "java.util.concurrent.SynchronousQueue")
+    ("default-thread-factory" . "java.util.concurrent.Executors$DefaultThreadFactory")
     ("tpe-abort-policy" . "java.util.concurrent.ThreadPoolExecutor$AbortPolicy")
     ("tpe-caller-runs-policy" . "java.util.concurrent.ThreadPoolExecutor$CallerRunsPolicy")
     ("tpe-discard-policy" . "java.util.concurrent.ThreadPoolExecutor$DiscardPolicy")
