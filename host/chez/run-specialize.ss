@@ -148,6 +148,20 @@
 (gate-check "*unchecked-math* of the original compile holds in the recompile"
             (evals "(sp-wrap-hot)") (- (expt 2 63)))
 
+;; --- the recompile expands what the load expanded --------------------------------
+;; the JVM expands a method's macros once, when it compiles it: a macro
+;; redefined afterwards does not reach the method, so a recompile from the stored
+;; source must not pick up the new expansion -- in the owner or in the inlined
+;; impl
+(evals "(defmacro sp-tw [x] `(* 2 ~x))")
+(evals "(defprotocol SpM (sp-m [r]))")
+(evals "(deftype SpMa [v] SpM (sp-m [_] (sp-tw v)))")
+(evals "(deftype SpMb [inner] SpM (sp-m [_] (sp-tw (sp-m inner))))")
+(evals "(defmacro sp-tw [x] `(* 3 ~x))")
+(evals "(defn sp-m-hot [] (let [b (SpMb. (SpMa. 1))] (dotimes [_ 6000] (sp-m b)) (sp-m b)))")
+(gate-check "a method whose macro was redefined answers its own expansion" (evals "(sp-m-hot)") 4)
+(gate-check "...and still does once its site is hot" (evals "(sp-m-hot)") 4)
+
 ;; --- off ---------------------------------------------------------------------
 (set-specialize-flag! #f)
 (evals "(deftype SpOff [rdr] SpRd (sp-read [_] (sp-read rdr)) (sp-unread [_ c] nil))")

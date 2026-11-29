@@ -145,23 +145,35 @@
 ;; #f): a repeat under the same frame is a few eq?s. The memo is a vector
 ;; replaced whole, never written in place, so a thread sharing the frame (a
 ;; conveyed stack) reads either the old memo or the new one.
+(define (dyn-memo-ref c cell)
+  (cond ((eq? (vector-ref c 0) cell) (vector-ref c 1))
+        ((eq? (vector-ref c 2) cell) (vector-ref c 3))
+        ((eq? (vector-ref c 4) cell) (vector-ref c 5))
+        ((eq? (vector-ref c 6) cell) (vector-ref c 7))
+        (else dyn-cache-none)))
+;; A miss under the top frame walks down, and stops at the first frame that binds
+;; CELL or whose memo already answers for it: a memo is true of its frame and
+;; everything below, which nothing can change. Without that stop each new frame
+;; paid the whole walk again, so code that binds a var per nesting level and reads
+;; another bound below it (the emitter, once per nested fn literal) was quadratic
+;; in the nesting depth.
 (define (dyn-walk-frames cell)
   (let ((frames (dyn-binding-stack)))
     (and (pair? frames)
-         (let* ((top (car frames)) (c (dyn-frame-cache top)))
-           (cond ((eq? (vector-ref c 0) cell) (vector-ref c 1))
-                 ((eq? (vector-ref c 2) cell) (vector-ref c 3))
-                 ((eq? (vector-ref c 4) cell) (vector-ref c 5))
-                 ((eq? (vector-ref c 6) cell) (vector-ref c 7))
-                 (else
-                  (let ((p (let loop ((fs frames))
-                             (and (pair? fs)
-                                  (or (assq cell (dyn-frame-alist (car fs)))
-                                      (loop (cdr fs)))))))
-                    (dyn-frame-cache-set! top
-                      (vector cell p (vector-ref c 0) (vector-ref c 1)
-                              (vector-ref c 2) (vector-ref c 3) (vector-ref c 4) (vector-ref c 5)))
-                    p)))))))
+         (let* ((top (car frames)) (c (dyn-frame-cache top)) (m (dyn-memo-ref c cell)))
+           (if (not (eq? m dyn-cache-none))
+               m
+               (let ((p (or (assq cell (dyn-frame-alist top))
+                            (let loop ((fs (cdr frames)))
+                              (and (pair? fs)
+                                   (let ((f (car fs)))
+                                     (or (assq cell (dyn-frame-alist f))
+                                         (let ((m (dyn-memo-ref (dyn-frame-cache f) cell)))
+                                           (if (eq? m dyn-cache-none) (loop (cdr fs)) m)))))))))
+                 (dyn-frame-cache-set! top
+                   (vector cell p (vector-ref c 0) (vector-ref c 1)
+                           (vector-ref c 2) (vector-ref c 3) (vector-ref c 4) (vector-ref c 5)))
+                 p))))))
 ;; The FRAME holding the innermost binding of CELL, or #f — for the one caller
 ;; that needs the owner as well as the pair (jolt-set-var!).
 (define (dyn-find-binding-frame cell)

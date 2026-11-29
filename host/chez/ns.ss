@@ -111,10 +111,12 @@
 (define ns-refer-table (make-hashtable equal-hash equal?))
 (define (chez-register-refer! cns name target . source-name)
   (jolt-with-mutex ns-map-mu
-    (hashtable-set! ns-refer-table
-                    (cons cns name)
-                    (cons target
-                          (if (pair? source-name) (car source-name) name)))))
+    (let ((k (cons cns name))
+          (new (cons target (if (pair? source-name) (car source-name) name))))
+      ;; a name referred to another var than before (specialize.ss reads this)
+      (let ((old (hashtable-ref ns-refer-table k #f)))
+        (when (and old (not (equal? old new))) (jolt-resolve-epoch-bump!)))
+      (hashtable-set! ns-refer-table k new))))
 ;; refer-all (a bare `use`): cns -> list of fully-referred target ns names. A name
 ;; not found per-name resolves to the first refer-all target that defines it.
 (define ns-refer-all-table (make-hashtable equal-hash equal?))
@@ -745,6 +747,7 @@
          (c   (var-cell-lookup cns nm)))
     (when c (var-cell-defined?-set! c #f)
             (var-root-set! c (make-jolt-var-unbound (var-cell-ns c) (var-cell-name c))))
+    (jolt-resolve-epoch-bump!)
     ;; tombstone: block resolution of this name in this ns via refers/all
     (jolt-with-mutex ns-map-mu (hashtable-set! ns-refer-table (cons cns nm) 'unmapped)))
   jolt-nil)

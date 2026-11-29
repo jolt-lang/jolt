@@ -78,13 +78,21 @@
     (jolt-with-mutex fn-form-tbl-mu
       (fn-name-note! name)
       (fn-flags-note! name)
-      (hashtable-set! fn-form-tbl name
-                      (vector form ns free-names
-                              (if (or (not lv) (jolt-nil? lv)) free-names lv)
-                              mk
-                              #f
-                              cls))))
+      (let ((reg (vector form ns free-names
+                         (if (or (not lv) (jolt-nil? lv)) free-names lv)
+                         mk
+                         #f
+                         cls)))
+        (hashtable-set! fn-form-epoch-tbl reg jolt-resolve-epoch)
+        (hashtable-set! fn-form-tbl name reg))))
   jolt-nil)
+;; registration vector -> jolt-resolve-epoch (rt.ss) when it was registered: a
+;; recompile from the source is the load's own compile only while that epoch
+;; has not moved (specialize.ss spec-owner-reg).
+(define fn-form-epoch-tbl (make-weak-eq-hashtable))
+(define (fn-form-resolves-as-loaded? reg)
+  (let ((e (jolt-with-mutex fn-form-tbl-mu (hashtable-ref fn-form-epoch-tbl reg #f))))
+    (and e (fx= e jolt-resolve-epoch))))
 ;; The reader positions of a top-level literal's list forms, which its
 ;; registered text reads back without: name -> (file . table), the table the
 ;; back end's "line:column ..." (fnsrc.clj fnsrc-pos-table) as UTF-8 bytes until

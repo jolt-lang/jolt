@@ -92,6 +92,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- **Nested fn literals compile in close to linear time.** Each fn spelled
+  its class name from the root of its path, a dynamic var read walked every
+  binding frame the emitter had pushed per nesting level, and each literal's
+  registered source was checked by rendering both sides to construction text.
+  160 nested immediately-invoked fns took 1.1 s to compile and take 0.24 s;
+  320 took 7.4 s and take 0.7 s.
+  What is left is the registered source text itself, which holds each
+  literal's whole body.
 - **Keyword lookups on mixed record types no longer re-cache on every call.**
   A `(:k r)` or `(get r :k)` site remembered one record type and replaced it
   on each miss, so a site that saw two types in turn ran about 5 times slower
@@ -133,6 +141,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   such a def anywhere (the REPL, nREPL, `-e`) raises the same CompilerException
   at the call, as `Compiler.eval` does; an eval of any other form still raises
   the throw itself.
+- **A `^long` let or loop local is longCast at each arithmetic use, as on the
+  JVM.** `(let [^long x (first [2.5])] (* x x))` is `4` (it was `6.25`), a
+  ratio truncates, a double or BigInt past the long range throws "Value out of
+  range for long", a char or a string throws `ClassCastException`, and an add
+  past `Long/MAX_VALUE` throws instead of promoting. `=`, `zero?`, `pos?`,
+  `neg?` and the bit ops cast too; `str`, `class` and a one-argument `+` see
+  the value itself.
+- **A `^long` or `^double` let or loop local over a primitive init holds the
+  cast value.** `(let [^long x 2.7] ...)` binds `2` and `(let [^double x 2]
+  ...)` binds `2.0`, a Double, for every use; a recur into such a loop local is
+  cast the same way. `^int`, `^short` and `^byte` take the long cast and
+  `^float` the double one, and a failing cast raises what `(long x)` raises.
+  The hint used to be honored at some uses and ignored at others. The JVM
+  refuses these bindings at compile time ("Can't type hint a local with a
+  primitive initializer"); this is recorded as a divergence.
+- **A deftype or defrecord redefinition is a new class, and a class held from
+  before stays the old one.** After `(def c1 (class d1))` and a redefinition of
+  `D`, `(= c1 (class d1))` is true and `(= D c1)` false, as on the JVM; it was
+  the other way round.
 - **A protocol defined again after `remove-ns` starts with no extensions.**
   Extensions were filed under the protocol's name and outlived its namespace,
   so a namespace removed and loaded back (a reload) kept every `extend` its
@@ -192,8 +219,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `(+ a)`, `(+)` and `(*)` stay the ordinary fns.
 - **A `^double` let or loop local unboxes at each arithmetic use, as on the JVM.**
   `(let [^double x (first [2])] (* x x))` is `4.0` (it was `4`), over `1/3` it
-  is `1.0`, and over a string it throws `ClassCastException`; `str`, `class`
-  and a one-argument `+` still see the value itself. Those uses now take the
+  is `1.0`, and over a string or a char it throws `ClassCastException`; `str`,
+  `class` and a one-argument `+` still see the value itself, and a plain alias
+  `(let [y x] ...)` unboxes like `x`. Those uses now take the
   flonum ops: two hinted locals into `Math/sqrt` ran in 102 ms where they took
   330 (5M calls).
 - **A one-argument `+`, `*`, `min` or `max` is no longer typed as a number.**

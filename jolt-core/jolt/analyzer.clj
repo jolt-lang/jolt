@@ -55,8 +55,8 @@
                                          with-ret-nhint fi-tag-class fi-adapt-form
                                          parse-params strip-arglist-meta arglist-ret-nkind arglist-type-method? arglist-meta
                                          str-target-type kw-target-type sb-target-type
-                                         double-hinted?]]
-            [jolt.analyzer.tree :refer [check-recur-tails! fn-free-names check-fn-arities]]
+                                         binding-unbox-kind prim-init-cast-kind prim-cast-node]]
+            [jolt.analyzer.tree :refer [check-recur-tails! fn-free-names check-fn-arities uniquify-params]]
             [jolt.analyzer.ffi :refer [analyze-ffi-layout analyze-ffi-fn analyze-ffi-pointer-fn
                                        analyze-ffi-signature-type]]
             [jolt.analyzer.native :refer [native-form? analyze-native-region]]
@@ -144,19 +144,19 @@
     (name (gensym ""))))
 ;; The class name a path spells: its root -- a namespace, munged, or a type's
 ;; class -- then each class's simple name, munged with . as _DOT_.
+(defn- objx-seg-name [seg]
+  (let [k (nth seg 0) n (nth seg 1) id (objx-pos-id (nth seg 2))
+        simple (case k
+                 :fn (str "fn__" id)
+                 :named (str n "__" id)
+                 :def n
+                 :def-id (str n "__" id)
+                 :eval (str "eval" id))]
+    (str "$" (apply str (map (fn [c] (if (= c \.) "_DOT_" c)) (munge simple))))))
 (defn objx-path-name [path]
   (let [root (first path)]
     (apply str (if (map? root) (:class root) (munge (str root)))
-           (map (fn [seg]
-                  (let [k (nth seg 0) n (nth seg 1) id (objx-pos-id (nth seg 2))
-                        simple (case k
-                                 :fn (str "fn__" id)
-                                 :named (str n "__" id)
-                                 :def n
-                                 :def-id (str n "__" id)
-                                 :eval (str "eval" id))]
-                    (str "$" (apply str (map (fn [c] (if (= c \.) "_DOT_" c)) (munge simple))))))
-                (rest path)))))
+           (map objx-seg-name (rest path)))))
 ;; A top-level form whose head names a def* is evaluated directly; anything else
 ;; is compiled as a fn (Compiler.eval's startsWith("def") test, after expansion).
 ;; jolt's defmulti and defmethod expand to calls of its own -setup fns where the
@@ -218,7 +218,8 @@
   (-> env
       (update :locals #(reduce conj % names))
       (update :hints #(reduce dissoc % names))
-      (update :dcasts #(reduce disj (or % #{}) names))
+      (update :dcasts #(reduce dissoc % names))
+      (update :pcasts #(reduce dissoc % names))
       (update :jclasses #(reduce dissoc % names))
       (update :jlocals #(reduce dissoc % names))
       (update :jprims #(reduce dissoc % names))))
@@ -247,7 +248,8 @@
 (defn- with-recur
   ([env name arity] (with-recur env name arity nil))
   ([env name arity prims]
-   (-> env (assoc :recur name :recur-arity arity :recur-prims prims) (dissoc :recur-blocked))))
+   (-> env (assoc :recur name :recur-arity arity :recur-prims prims) (dissoc :recur-blocked :recur-casts))))
+
 
 
 (defn- binding-vector
@@ -286,15 +288,22 @@
               ;; the inline fixpoint rebuilds inits (flatten hoists a let-valued
               ;; one, a splice replaces an invoke), and a key on the old node was
               ;; lost with it. The back end emits an array-kind coerce as its expr.
+              ;; ^long/^double over a primitive init: cast once, here (hints.clj
+              ;; prim-init-cast-kind); a recur into a loop local cast this way
+              ;; is cast the same (analyze-recur)
+              pk (prim-init-cast-kind ctx bsym init0 env)
+              init0 (if pk (prim-cast-node pk init0) init0)
               ak (ahint-of ctx bsym)
               init (if ak (coerce-node ak init0) init0)
               ;; a let nested in an argument types its locals from their inits,
               ;; not seeing the tag that types this one (hints.clj jvm-type)
-              init (if (get (form-sym-meta bsym) :tag) (assoc init :jtag true) init)]
+              init (if (get (form-sym-meta bsym) :tag) (assoc init :jtag true) init)
+              uk (binding-unbox-kind ctx bsym init)]
           ;; an explicit hint wins; init-proves-hint only fills in where the
           ;; programmer wrote nothing.
           (recur (+ i 2) (let [e (-> (add-locals env [nm])
-                                     (cond-> (double-hinted? ctx bsym) (update :dcasts (fnil conj #{}) nm))
+                                     (cond-> uk (assoc-in [:dcasts nm] uk))
+                                     (cond-> pk (assoc-in [:pcasts nm] pk))
                                      (add-hint nm (or (hint-of ctx bsym) (init-proves-hint init)))
                                      (add-jclass nm (or (sym-tag-class ctx bsym) (init-jclass ctx init env)))
                                      (add-jlocal nm (binding-jlocal ctx bsym init env)))]
@@ -303,22 +312,6 @@
                              e))
                  (conj pairs [nm init]))))
       [pairs env])))
-
-;; Clojure lets a later param shadow an earlier same-named one (a macro expander
-;; uses _ for both its &form and &env slots, so its param list is (_ _ …)); the
-;; body binds the LAST occurrence. Chez rejects duplicate formals, so rename every
-;; earlier duplicate to a fresh name — it is shadowed and unreferenceable.
-(defn- uniquify-params [names]
-  (let [n (count names)]
-    (loop [i 0 out []]
-      (if (< i n)
-        (let [nm (nth names i)
-              dup? (loop [j (inc i)]
-                     (cond (>= j n) false
-                           (= nm (nth names j)) true
-                           :else (recur (inc j))))]
-          (recur (inc i) (conj out (if dup? (gen-name (str nm "_")) nm))))
-        out))))
 
 ;; The JVM's macro calling convention: an expander fn's parameters are
 ;; [&form &env & declared], so (apply macro-fn form env args) is a legal call.
@@ -404,7 +397,7 @@
         ;; Scheme formal list ((lambda (a b . r))), so a positional duplicating
         ;; it ([_ x & _]) must rename too. The rest is the last occurrence and
         ;; always keeps its name, so only fixed slots ever change.
-        fixed (let [u (uniquify-params (cond-> (vec (:fixed pp)) rst (conj rst)))]
+        fixed (let [u (uniquify-params (cond-> (vec (:fixed pp)) rst (conj rst)) gen-name)]
                 (if rst (subvec u 0 (dec (count u))) u))
         ;; Always a recur target, variadic included: the back end gives the rest
         ;; param an ordinary positional slot (holding the collected seq), so recur
@@ -479,9 +472,16 @@
                       dn (if (:objx env) [:def-id dn pos] [:def dn pos])
                       defn-self? [:def fn-name pos]
                       :else [:fn nil pos])
-            path (objx-in ctx env seg)]
+            path (objx-in ctx env seg)
+            ;; the enclosing fn's spelling, when the env still holds the path it
+            ;; spelled: a fn nested N deep then spells one segment, not N, and
+            ;; its prefix is the very name its parent reports
+            sp (:objx-spelled env)
+            nm (if (and sp (identical? (nth sp 0) (:objx env)))
+                 (str (nth sp 1) (objx-seg-name seg))
+                 (objx-path-name path))]
         ;; the fn's own class name, which (class f) reports (:class on the node)
-        (assoc env :objx path :fn-class (objx-path-name path))))))
+        (assoc env :objx path :objx-spelled [path nm] :fn-class nm)))))
 
 ;; Is the form's own head already the bare, meta-free symbol fn*? Then the form IS
 ;; what :src-form rebuilds and the rebuild can be skipped — see analyze-fn.
@@ -897,9 +897,11 @@
         bvec (binding-vector items)
         rname (gen-name "loop")
         [pairs env*] (analyze-bindings ctx bvec env)
-        body-env (assoc (with-recur env* rname (quot (count bvec) 2)
-                                    (mapv (fn [[nm _]] (get (:jprims env*) nm)) pairs))
-                        :recur-locals (mapv first pairs))
+        casts (mapv (fn [[nm _]] (get (:pcasts env*) nm)) pairs)
+        body-env (cond-> (assoc (with-recur env* rname (quot (count bvec) 2)
+                                            (mapv (fn [[nm _]] (get (:jprims env*) nm)) pairs))
+                                :recur-locals (mapv first pairs))
+                   (some some? casts) (assoc :recur-casts casts))
         ;; The other recur-target root (see analyze-arity): a recur
         ;; against THIS loop may only sit in tail position of its body.
         body-node (loop-body ctx (mapv first pairs) body-env #(analyze-body ctx (drop 2 items) % :return))]
@@ -945,6 +947,10 @@
     ;; this recur was written. nil for a macro-built recur with no
     ;; reader metadata, which falls back to the enclosing form.
     (let [args (mapv #(analyze ctx % env) (rest items))
+          ;; a loop local cast at its binding takes each recur value cast too
+          args (if-let [cs (:recur-casts env)]
+                 (mapv (fn [a k] (if k (prim-cast-node k a) a)) args cs)
+                 args)
           _ (do (check-recur-prims! env args) (note-recur! ctx env args))
           node {:op :recur :args args}
           p (form-position form)]
@@ -1373,7 +1379,7 @@
       (and (nil? ns) (local? env nm))
         (let [h (get (:hints env) nm)
               n (if h (assoc (local nm) :hint h) (local nm))]
-          (if (contains? (:dcasts env) nm) (assoc n :dcast true) n))
+          (if-let [k (get (:dcasts env) nm)] (assoc n :dcast k) n))
       ns (analyze-qualified-symbol ctx form nm ns env)
       :else (analyze-global-symbol ctx form nm env))))
 
@@ -1625,10 +1631,10 @@
 ;; CompilerException reports, and only for a form a load runs
 ;; (backend_scheme.clj *eval-sites?*, compile-eval.ss jolt-load-run-form);
 ;; everywhere else it is never read (#1937).
-(def ^:private eval-site-forms #{"let*" "loop*" "letfn*" "try" "throw"})
-(defn- stamp-eval-site [node form env]
-  (let [p (when (= :eval (:here env)) (or (form-position form) (current-form-position)))]
-    (if (and (:line p) (:column p)) (assoc node :eval-site (select-keys p [:line :column])) node)))
+(defn- stamp-eval-site [node form env sf]
+  (let [p (when (and (= :eval (:here env)) (or (nil? sf) (#{"let*" "loop*" "letfn*" "try" "throw"} sf)))
+            (or (form-position form) (current-form-position)))]
+    (cond-> node (and (:line p) (:column p)) (assoc :eval-site (select-keys p [:line :column])))))
 
 (defn- analyze-list* [ctx form env]
   (let [items (vec (form-elements form))]
@@ -1665,17 +1671,14 @@
           ;; `if` does not change the meaning of (if …) in operator position, per
           ;; spec §3 and the reference. No (not shadowed) guard here.
           (and sf-name (contains? handled sf-name))
-            (let [cenv (child-env ctx form env sf-name)
-                  node (analyze-special ctx sf-name form items cenv)]
-              (stamp-def ctx env form (cond-> node (eval-site-forms sf-name) (stamp-eval-site form cenv))))
+            (let [cenv (child-env ctx form env sf-name)]
+              (stamp-def ctx env form (stamp-eval-site (analyze-special ctx sf-name form items cenv) form cenv sf-name)))
           :else
             (let [env (child-env ctx form env nil)]
-              (stamp-eval-site
-                (or (when-not shadowed (analyze-interop ctx head hname form items env))
-                    (if cast
-                      (analyze-cast ctx cast form items env)
-                      (analyze-invoke ctx head form items env shadowed)))
-                form env)))))))
+              (stamp-eval-site (or (when-not shadowed (analyze-interop ctx head hname form items env))
+                                   (if cast
+                                     (analyze-cast ctx cast form items env)
+                                     (analyze-invoke ctx head form items env shadowed))) form env nil)))))))
 
 ;; Record `form` as the innermost positioned form while its children are analyzed,
 ;; then put back whatever was there, so a completed sibling subtree cannot leave a
