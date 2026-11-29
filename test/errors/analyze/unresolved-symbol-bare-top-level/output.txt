@@ -1,0 +1,3 @@
+error[analyze/unresolved-symbol]: Unable to resolve symbol: zzz in this context
+  --> ./test/errors/analyze/unresolved-symbol-bare-top-level/input.clj:6:1
+exit: 1

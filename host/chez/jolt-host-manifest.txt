@@ -184,6 +184,7 @@ image-write!
 inference-enabled?
 inline-enabled?
 inline-ir
+install-root?
 instance-of
 interpolate-parts
 interrupt!

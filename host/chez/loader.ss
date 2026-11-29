@@ -819,6 +819,7 @@
               ;; delimiter: )" here (jolt-3amm).
               ;; the value of the last form is the load's, as Compiler.load's is
               ;; pos: the reader's (line . col) at i, kept only for a wrap
+              (let ((locate (make-ce-locator src)))
               (let loop ((i0 0) (ord 0) (last jolt-nil) (pos0 '(1 . 1)))
                 (if (>= i0 end)
                     last
@@ -851,12 +852,13 @@
                             (when (getenv "JOLT_TRACE_LOAD")
                               (display "  [load-form] " (current-error-port))
                               (display (jolt-pr-str form) (current-error-port)) (newline (current-error-port)))
+                            (ce-enter-unpositioned! form locate src i end path)
                             (parameterize ((jolt-load-frames
                                              (cons (make-load-frame path ord (chez-current-ns))
                                                    (jolt-load-frames))))
                               (jolt-compile-eval-form form
                                                       (chez-current-ns)))))))
-                            (loop j (fx+ ord 1) v (if w (ce-advance src i j (car pos) (cdr pos)) pos))))))))))))))))
+                            (loop j (fx+ ord 1) v (if w (ce-advance src i j (car pos) (cdr pos)) pos)))))))))))))))))
 
 ;; --- AOT / compile cache for required namespaces ----------------------------
 ;; A disk-backed namespace is recompiled from source on EVERY run (load-jolt-file
@@ -3605,6 +3607,13 @@
 (def-var! "jolt.host" "set-source-roots!"
   (lambda (roots) (set-source-roots! (seq->list roots)) jolt-nil))
 (def-var! "jolt.host" "source-roots" (lambda () (list->cseq source-roots)))
+;; True for a root spelled as one of jolt's own install roots. source-roots
+;; carries them as relative paths the loader resolves against jolt's home, so a
+;; tool that walks the roots as directories (jolt.reload's classpath-dirs) would
+;; resolve them against the working directory instead. A project's own root is
+;; never spelled this way: deps.edn :paths come in as "./dir" or absolute.
+(def-var! "jolt.host" "install-root?"
+  (lambda (r) (and (string? r) (member r ldr-install-roots) #t)))
 ;; The file a namespace would load from, or nil: the same search a require
 ;; does, without loading. jolt.main asks before requiring an entry namespace
 ;; so it can say "no project here" instead of "could not locate" -- a catch

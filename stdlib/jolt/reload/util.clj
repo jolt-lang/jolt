@@ -122,6 +122,24 @@
 (defn file-name [^File f]
   (some-> f .getName))
 
+;; jolt: the extensions a namespace's source can carry, in the order require
+;; picks among them (loader.ss ldr-source-exts): foo.jolt over foo.clj over
+;; foo.cljc in the same directory.
+(def source-exts
+  [".jolt" ".clj" ".cljc"])
+
+;; jolt: true when a sibling with an earlier extension exists, so require never
+;; loads this file and a reload must not either.
+(defn shadowed-source? [^File f]
+  (let [n (.getName f)]
+    (boolean
+      (some (fn [[i ext]]
+              (when (str/ends-with? n ext)
+                (let [base (subs n 0 (- (count n) (count ext)))]
+                  (some #(.isFile (io/file (.getParentFile f) (str base %)))
+                    (take i source-exts)))))
+        (map-indexed vector source-exts)))))
+
 (defn file-path [^File f]
   (some-> f .getPath))
 
@@ -157,12 +175,16 @@
 
 ;; jolt: there is no class loader chain to walk; the loader's source roots are
 ;; the class path (deps.edn :paths, then each dependency's). jolt's own install
-;; roots are on it too, as relative paths that only exist inside a jolt checkout.
+;; roots are on it too, as relative paths the loader resolves against jolt's
+;; home. They are not the program's sources: resolved against the working
+;; directory they name some other tree (or, run from a jolt checkout, the
+;; compiler itself, which a reload would then unload), so they are left out.
 ;; A built binary has no class path dirs, as an uberjar has none upstream.
 (defn classpath-dirs []
   (if (built-binary?)
     []
     (->> (jolt.host/source-roots)
+      (remove jolt.host/install-root?)
       (map io/as-file)
       (filter directory?)
       (distinct)
