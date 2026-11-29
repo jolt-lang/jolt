@@ -2583,8 +2583,8 @@
 (define proc-O-CLOEXEC #x80000)     ; EPOLL_CLOEXEC = EFD_CLOEXEC = O_CLOEXEC on Linux
 (define proc-EFD-NONBLOCK #x800)
 (define proc-SYS-pidfd-open 434)    ; the same number on every Linux arch (5.3+)
-;; struct epoll_event is packed on the x86 family only (see io_poller.clj).
-(define (proc-epoll-event-size) (if (memq (sa-arch) '(x86-64 i386)) 12 16))
+;; struct epoll_event is packed on the x86 family only (see io_poller.clj): the
+;; data sits at 4 there and at 8 elsewhere. 16 bytes covers either size.
 (define (proc-epoll-data-off) (if (memq (sa-arch) '(x86-64 i386)) 4 8))
 
 (define (proc-kevent-put! buf i ident filt flags fflags)
