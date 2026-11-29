@@ -562,12 +562,12 @@
 ;; the fl ops take. Expected values are what JVM Clojure 1.12 answers.
 (let ((e (emitf "u" "(fn* ([y] (let [^double x (first y)] (* x x))))")))
   (ok "a ^double let local's arithmetic use is cast and takes fl*"
-      (and (has? e "(jolt-double _dc$") (has? e "(#3%fl* ") (not (has? e "(jolt-n* ")))))
+      (and (has? e "(jolt->fl _nc$") (has? e "(#3%fl* ") (not (has? e "(jolt-n* ")))))
 (ok "a (double x) cast tests for a flonum before calling the helper"
     (has? (emitf "u" "(fn* ([x] (double x)))") "(if (flonum? _dc$"))
 (ok "a ^double loop local's arithmetic use is cast"
     (has? (emitf "u" "(fn* ([y] (loop [^double x (first y) i 0] (if (< i 3) (recur (* x 2.0) (inc i)) x))))")
-          "(#3%fl* (let ((_dc$"))
+          "(#3%fl* (let ((_nc$"))
 (ok "a non-arithmetic use is not cast"
     (not (has? (emitf "u" "(fn* ([y] (let [^double x (first y)] (str x))))") "jolt-double")))
 (ok "a 1-arg + is the argument, not a cast"

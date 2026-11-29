@@ -11,7 +11,7 @@
                                method-param-classes method-overload-entry
                                method-sig-registered?]]
             [jolt.analyzer.diagnostics :refer [analysis-error]]
-            [jolt.ir :refer [invoke]]))
+            [jolt.ir :refer [invoke const coerce-node]]))
 
 ;; --- the JVM's primitive boolean loop locals --------------------------------
 ;; The reference compiler gives a loop local the JVM type of its init, and a local
@@ -595,14 +595,49 @@
 (defn- nhint-of [ctx sym]
   (let [m (form-sym-meta sym)] (when m (tag->pnkind (get m :tag)))))
 
-;; Is this let/loop binding symbol ^double-hinted? On the JVM such a hint does
-;; not convert the value the local holds, but each primitive arithmetic use
-;; unboxes it (RT.doubleCast). The analyzer marks every reference that resolves
-;; to THIS binding (:dcast on the :local node), so a later unhinted rebinding of
-;; the name is not cast and a later binding's init that reads it is;
-;; jolt.passes.numeric casts the marked uses (dcast-args).
-(defn double-hinted? [ctx bsym]
-  (and (form-sym? bsym) (= :double (nhint-of ctx bsym))))
+;; A let/loop binding with a primitive numeric :tag whose init the JVM compiles
+;; to a primitive -- a long or double literal, a primitive local, an inline or a
+;; method with a primitive result -- answers the kind it is cast to at the
+;; binding: :long for long/int/short/byte, :double for double/float. The JVM
+;; refuses every such binding ("Can't type hint a local with a primitive
+;; initializer"); jolt does what the hint says, once, so every use of the local
+;; sees the cast value (known-divergences.edn). Only what jvm-type types as the
+;; reference does counts; an init it cannot type is an Object there, whose hint
+;; casts at each arithmetic use instead (binding-unbox-kind).
+(def ^:private prim-tag-kinds
+  {"long" :long "int" :long "short" :long "byte" :long "double" :double "float" :double})
+(defn prim-init-cast-kind [ctx bsym init env]
+  (when (form-sym? bsym)
+    (let [t (get (form-sym-meta bsym) :tag)
+          k (get prim-tag-kinds (cond (form-sym? t) (form-sym-name t) (string? t) t :else nil))]
+      (when (and k (contains? jvm-prims (jvm-type ctx init env)))
+        k))))
+
+;; (long v) / (double v) of a primitive init: the cast's own value when the init
+;; is a literal it accepts, else the cast, to run (and raise) as (long v) does.
+(defn prim-cast-node [kind init]
+  (let [v (when (= :const (:op init)) (:val init))
+        folded (when (number? v)
+                 (try (if (= kind :long) (long v) (double v)) (catch Throwable _ nil)))]
+    (if (some? folded)
+      (const folded)
+      (coerce-node kind init (if (= kind :long) "jolt-long-cast" "jolt-double")))))
+
+;; The primitive a let/loop binding's reads unbox to, :double or :long, or nil.
+;; On the JVM a ^double or ^long hint on such a local does not convert the value
+;; it holds -- (str x), (identity x) and (class x) see what the init answered --
+;; but each primitive arithmetic use unboxes it (RT.doubleCast / RT.longCast of
+;; an Object). A binding with no tag whose init is exactly such a local takes
+;; that local's class (LocalBinding.getJavaClass falls back to the init's), so
+;; (let [y x] (* y y)) unboxes too. The analyzer marks every reference that
+;; resolves to THIS binding (:dcast <kind> on the :local node), so a later
+;; unhinted rebinding of the name is not cast and a later binding's init that
+;; reads it is; jolt.passes.numeric casts the marked uses (dcast-args).
+(defn binding-unbox-kind [ctx bsym init]
+  (when (form-sym? bsym)
+    (if (some? (get (form-sym-meta bsym) :tag))
+      (let [k (nhint-of ctx bsym)] (when (or (= k :double) (= k :long)) k))
+      (when (= :local (get init :op)) (get init :dcast)))))
 
 ;; A primitive ARRAY hint on a param. Drives the aget/aset fast paths
 ;; (jolt.passes.numeric):

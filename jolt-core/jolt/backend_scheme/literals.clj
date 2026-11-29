@@ -43,7 +43,7 @@
 ;; quote is just that literal data. The form is walked via the jolt.host form-*
 ;; contract (the portable seam the analyzer uses), NOT host-native predicates, so
 ;; this stays host-neutral — the contract walks the host's reader forms.
-(declare emit-quoted)
+(declare emit-quoted quoted-same? quoted-same-coll?)
 
 ;; --- sharing the quoted constructions ----------------------------------------
 ;; emit-quoted renders a form as the constructor calls that rebuild it, and it
@@ -277,3 +277,42 @@
     (form-map? form) (with-quoted-meta form (emit-quoted-map (form-map-pairs form)))
     :else (or (emit-quoted-sourced form) (emit-quoted-value form))))
 
+
+;; Whether A and B quote to the same construction: (= (emit-quoted a)
+;; (emit-quoted b)) with no pool and no quote metadata bound, but walked
+;; together and not rendered. Lists, vectors and reader maps compare item by
+;; item, taking emit-quoted's own branch on each side; anything else compares
+;; its emitted text, which for a leaf is short. It can answer false where the
+;; texts agree (a reader list against a seq value, both "(jolt-list ...)"),
+;; never true where they differ. The fn-source registration check
+;; (fnsrc.clj fnsrc-row-src) asks it once per fn literal; rendering both sides
+;; to text made a chain of N nested literals cost O(N^3).
+(defn- quoted-branch [form]
+  (cond
+    (or (form-char? form) (form-literal? form) (form-sym? form) (form-set? form)) :text
+    (form-list? form) :list
+    (form-vec? form) :vec
+    (form-map? form) :map
+    :else :text))
+(defn- quoted-items-same? [xs ys]
+  (and (= (count xs) (count ys))
+       (loop [xs (seq xs) ys (seq ys)]
+         (cond (nil? xs) true
+               (quoted-same? (first xs) (first ys)) (recur (next xs) (next ys))
+               :else false))))
+;; A symbol with no metadata quotes to its namespace and name alone.
+(defn- bare-sym? [x]
+  (and (form-sym? x) (let [m (form-sym-meta x)] (or (nil? m) (zero? (count m))))))
+(defn quoted-same? [a b]
+  (if (and (bare-sym? a) (bare-sym? b))
+    (and (= (form-sym-name a) (form-sym-name b)) (= (form-sym-ns a) (form-sym-ns b)))
+    (quoted-same-coll? a b)))
+(defn- quoted-same-coll? [a b]
+  (let [ka (quoted-branch a)]
+    (and (= ka (quoted-branch b))
+         (case ka
+           :list (quoted-items-same? (form-elements a) (form-elements b))
+           :vec (quoted-items-same? (form-vec-items a) (form-vec-items b))
+           :map (quoted-items-same? (mapcat identity (form-map-pairs a))
+                                    (mapcat identity (form-map-pairs b)))
+           (= (emit-quoted a) (emit-quoted b))))))

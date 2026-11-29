@@ -194,9 +194,9 @@
       (let [r (if (and (= :local (get r :op)) (get node :hint) (not (get r :hint)))
                 (assoc r :hint (get node :hint))
                 r)
-            ;; a renamed read of a ^double let/loop local is still one
-            ;; (jolt.passes.numeric dcast-use?)
-            r (if (and (get node :dcast) (= :local (get r :op))) (assoc r :dcast true) r)]
+            ;; a renamed read of a ^double/^long let/loop local is still
+            ;; one (jolt.passes.numeric dcast-use?)
+            r (if (and (get node :dcast) (= :local (get r :op))) (assoc r :dcast (get node :dcast)) r)]
         ;; a second splice keeps what the first one marked
         (if (and (get node :boxed-param) (or (= :local (get r :op)) (= :const (get r :op))))
           (assoc r :boxed-param true)

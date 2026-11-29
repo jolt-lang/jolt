@@ -2375,8 +2375,17 @@
 ;; not splice the old body. #f until then, so a root write pays one test.
 (define var-root-write-hook #f)
 (define (set-var-root-write-hook! f) (set! var-root-write-hook f))
+;; Bumped when what a symbol in already-compiled source would expand or resolve
+;; to changes: a macro's expander is replaced, a name is unmapped, a refer
+;; points a name at another var. The JVM expands and resolves a form once, when
+;; it compiles it, so a later recompile from the stored source (the runtime
+;; specializer, specialize.ss spec-owner-reg) is only faithful while this has
+;; not moved since the source was registered.
+(define jolt-resolve-epoch 0)
+(define (jolt-resolve-epoch-bump!) (set! jolt-resolve-epoch (fx+ jolt-resolve-epoch 1)))
 (define (var-root-set! c v)
   (when var-root-write-hook (var-root-write-hook c))
+  (when (and (var-cell-macro? c) (procedure? (var-cell-root c))) (jolt-resolve-epoch-bump!))
   (let ((l (hashtable-ref var-linked-tbl c #f)))
     (if l
         ;; The cell and the binding are ONE value, so the two writes are one

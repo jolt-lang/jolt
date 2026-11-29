@@ -3650,7 +3650,14 @@
 ;; leave each pruning around the other's files.
 (define (bld-runtime-cache-dir)
   (or (getenv "JOLT_RUNTIME_CACHE_DIR")
-      (string-append (or (getenv "HOME") ".") "/.jolt/runtime-cache")))
+      (string-append (bld-cache-home) "/.jolt/runtime-cache")))
+;; loader.ss's jolt-cache-home, which every jolt that builds has loaded. A gate
+;; that loads build.ss on its own has no runtime to ask, and reads HOME or ".".
+;; The probe is a guard on the reference, as fibers.ss's are: top-level-bound?
+;; is blocklisted outside the target-owned files (portability-check.sh).
+(define (bld-cache-home)
+  (guard (e (#t (let ((h (getenv "HOME"))) (if (and h (fx>? (string-length h) 0)) h "."))))
+    (jolt-cache-home)))
 (define (bld-runtime-cache-enabled?)
   (let ((e (getenv "JOLT_RUNTIME_CACHE")))
     (if (and (string? e) (fx>? (string-length e) 0))
@@ -4040,7 +4047,7 @@
 ;; moves it; JOLT_BUILD_JOBS caps the children (1 = compile in process).
 (define (bld-build-cache-dir)
   (or (getenv "JOLT_BUILD_CACHE_DIR")
-      (string-append (or (getenv "HOME") ".") "/.jolt/build-cache")))
+      (string-append (bld-cache-home) "/.jolt/build-cache")))
 (define (bld-env-off? name)
   (let ((e (getenv name)))
     (and (string? e)
