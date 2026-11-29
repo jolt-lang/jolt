@@ -339,8 +339,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the library provides was unknown too, and its `:jolt/min-version`,
   `:jolt/tree-shake` `:allow-dynamic` and `:deps/prep-lib` went unchecked. The
   nearest `deps.edn` at or above each given root now contributes all of them
-  when its `:paths` name that root, as it would in a resolved run. Nothing is
-  fetched, so `-Scp` still runs offline.
+  when its `:paths` name that root, as it would in a resolved run. Each
+  library's `:deps` still say which of the other found libraries it depends on
+  (a `:local/root` by directory, a git or Maven coordinate by the lib and
+  version in its checkout path), so a library overrides a `:jolt/provides` class
+  claimed by one it depends on, as in a resolved run, and messages name it by
+  that coordinate. Nothing is fetched, so `-Scp` still runs offline.
 
 ## [0.8.31] - 2026-11-27
 
