@@ -9,10 +9,12 @@
 (require '[clojure.test :as t]
          'jolt.reload.parse-test
          'jolt.reload.core-test
-         'jolt.reload.keep-test)
+         'jolt.reload.keep-test
+         'jolt.reload.jolt-test)
 
 (let [{:keys [test pass fail error]}
-      (t/run-tests 'jolt.reload.parse-test 'jolt.reload.core-test 'jolt.reload.keep-test)]
+      (t/run-tests 'jolt.reload.parse-test 'jolt.reload.core-test 'jolt.reload.keep-test
+                   'jolt.reload.jolt-test)]
   (if (and (pos? test) (zero? fail) (zero? error))
     (println "RELOAD OK" test "tests," pass "assertions")
     (do (println "RELOAD FAIL" fail "failures," error "errors")

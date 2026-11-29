@@ -923,6 +923,10 @@
     (let loop ((i 0))
       (if (fx=? i n) new (begin (vector-set! new i (vector-ref v i)) (loop (fx+ i 1)))))))
 (define (forget-protocol-declarations! proto gen)
+  (forget-protocol-tables! proto gen (lambda (pi) (hashtable-ref pi inline-mark #f))))
+;; drop?: which of PROTO's impl tables go -- the declared ones on a redefinition,
+;; every one on a fresh definition (protocol-fresh-def!)
+(define (forget-protocol-tables! proto gen drop?)
   (let ((dropped '()))                  ; ((tag table method ...) ...)
     (jolt-with-mutex rec-tbl-mu
       (set! jolt-proto-epoch (fx+ jolt-proto-epoch 1))
@@ -930,7 +934,7 @@
         (lambda (tag)
           (let* ((ti (hashtable-ref type-registry tag #f))
                  (pi (and ti (hashtable-ref ti proto #f))))
-            (when (and pi (hashtable-ref pi inline-mark #f))
+            (when (and pi (drop? pi))
               (let ((methods (let loop ((ks (vector->list (hashtable-keys pi))) (acc '()))
                                (cond ((null? ks) acc)
                                      ((or (string=? (car ks) extend-mark) (string=? (car ks) inline-mark))
@@ -966,7 +970,8 @@
                  (ids (map (lambda (m) (intern-pm-key-by-name proto m)) methods)))
             ;; the dropped table stays the impl a call site compiled against
             ;; generation GEN reaches on this class (protocol-direct-impl/site)
-            (when desc (save-declared-impls! desc proto gen table))
+            (when (and desc (hashtable-ref table inline-mark #f))
+              (save-declared-impls! desc proto gen table))
             (when desc
               (jolt-with-mutex rec-tbl-mu
                 (let ((pt (jrdesc-ptable desc)))
@@ -988,6 +993,27 @@
         dropped))
     (forget-reify-protocol! proto gen)
     (chez-infer-registry-bump!)))
+
+;; A defprotocol whose var does not exist yet -- its namespace was removed, or the
+;; name unmapped -- makes a NEW protocol on the JVM: emit-protocol's defonce
+;; creates a fresh var holding {}, and the impls extend filed live in the OLD
+;; protocol map, which nothing reaches any more. jolt files every impl under the
+;; protocol's "<ns>/<Name>" key, which outlives the var, so a protocol defined
+;; again after remove-ns kept every extension of the one before it (a reload kept
+;; extensions its source no longer has). Called by defprotocol before its def:
+;; when PNAME names no var with a value in the current namespace and PKEY was defined
+;; before, the extend impls go now; the declared ones go with the redefinition
+;; register-protocol-methods! does next, which keeps them for the call sites
+;; compiled against the old generation. A protocol jolt.reload keeps is re-def'd
+;; from its stashed value, never through defprotocol, so its impls stay.
+(define (protocol-fresh-def! pkey pname)
+  (let ((c (var-cell-lookup (chez-current-ns) (if (symbol-t? pname) (symbol-t-name pname) pname)))
+        (gen (protocol-gen pkey)))
+    ;; "has a value", not var-cell-defined?: the compiler interns (and marks
+    ;; defined) a var as it classifies the def, before this call runs
+    (when (and gen (not (and c (not (jolt-var-unbound? (var-cell-root c))))))
+      (forget-protocol-tables! pkey gen (lambda (pi) (not (hashtable-ref pi inline-mark #f))))))
+  jolt-nil)
 
 ;; ---- call sites compiled against an older protocol generation -----------------
 ;; A call compiled before a protocol was redefined is, on the JVM, an interface

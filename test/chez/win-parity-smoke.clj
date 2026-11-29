@@ -346,7 +346,16 @@
   (let [want (str/trim (:out (sh/sh "powershell" "-NoProfile" "-Command"
                                     "[Environment]::GetFolderPath('UserProfile')")))]
     (check "user.home is the profile folder" (System/getProperty "user.home") want)
-    (check "fs/home is the profile folder" (str (fs/home)) want)))
+    (check "fs/home is the profile folder" (str (fs/home)) want)
+    ;; jolt's own caches (~/.m2, the gitlibs, ~/.jolt) hang from HOME when it is
+    ;; set and from the profile when it is not, as in a desktop shell. They read
+    ;; HOME alone, so each project grew its own ./.m2 and ./.jolt.
+    (require 'jolt.deps)
+    (let [base (or (not-empty (System/getenv "HOME")) want)]
+      (check "the deps home is HOME, else the profile"
+             ((:home-dir ((resolve 'jolt.deps/required-host)))) base)
+      (check "the gitlibs live under it"
+             (str/starts-with? ((resolve 'jolt.deps.git/gitlibs-dir)) base) true))))
 
 ;; --- the tree the loader and the checks above used deletes cleanly -------------
 (let [src (under "src")]
