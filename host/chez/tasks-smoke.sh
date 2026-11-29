@@ -339,6 +339,16 @@ check "...building it once" "1" "$(builds)"
 # adding the same library twice registers its native once
 out="$(inbb "$tmp/nb/script" -e "(jolt.deps/add-deps '{:deps {jbt/jbt {:local/root \"$tmp/nb/lib\"}}}) (jolt.deps/add-deps '{:deps {jbt/jbt {:local/root \"$tmp/nb/lib\"}}}) (println (count (jolt.host/pending-native-roots)))")"
 check "...and adding it twice registers its native once" "1" "$out"
+
+# -Scp runs a recorded classpath without resolving anything, and it used to skip
+# every dependency's deps.edn with it: the library's :jolt/native never loaded
+# and its first foreign call bound to nothing. The deps.edn beside each given
+# root now contributes its natives, deferred to that library's first require.
+fresh
+cp_path="$(inbb "$tmp/nb/app" -Spath)"
+out="$(inbb "$tmp/nb/app" -Scp "$cp_path" -e "(println \"pending\" (count (jolt.host/pending-native-roots))) (require 'jbt.core) (println \"answer\" (jbt.core/answer))")"
+case "$out" in "pending 1"*"building native library jbt"*"answer 42") r=yes ;; *) r="no: $out" ;; esac
+check "-Scp loads a dependency's :jolt/native from the deps.edn beside its root" "yes" "$r"
 else
   echo "  (skipped :build cases: no C compiler)" >&2
 fi
