@@ -1263,6 +1263,30 @@ else
 fi
 rm -rf "$aj"
 
+# --- (ak) one library checkout, two classpaths supplying the resource ---------
+# The same copy of the library (one location) used by two projects whose
+# classpaths each put a different config.edn ahead of it. The list of files
+# the compile read was shared by location, so the second project folded the
+# first project's files, unchanged, and loaded the first project's build.
+ak="$(mktemp -d)"
+mkdir -p "$ak/lib/src/twin" "$ak/cfg1" "$ak/cfg2"
+echo '{:paths ["src"]}' > "$ak/lib/deps.edn"
+printf '(ns twin.core (:require [clojure.java.io :as io]))\n(defmacro baked [] (slurp (io/resource "twin.edn")))\n(def value (baked))\n' > "$ak/lib/src/twin/core.clj"
+for c in 1 2; do echo '{:paths ["."]}' > "$ak/cfg$c/deps.edn"; printf "c$c" > "$ak/cfg$c/twin.edn"; done
+akrun() {
+  JOLT_AOT_CACHE=1 JOLT_AOT_ASYNC=0 JOLT_CACHE_DIR="$ak/cache" JOLT_QUIET=1 "$jolt" -e "
+    (require 'jolt.deps)
+    (jolt.deps/add-deps {:deps {'twin/cfg {:local/root \"$ak/cfg$1\"} 'twin/twin {:local/root \"$ak/lib\"}}})
+    (require 'twin.core) (println twin.core/value)" 2>>"$errlog" | tail -1
+}
+ak1="$(akrun 1)"; ak2="$(akrun 2)"; ak3="$(akrun 1)"; ak4="$(akrun 2)"
+if [ "$ak1 $ak2 $ak3 $ak4" = "c1 c2 c1 c2" ]; then
+  echo "PASS: (ak) one checkout under two classpaths keeps each one's resource"; pass=$((pass+1)); : > "$errlog"
+else
+  echo "FAIL: (ak) classpaths: got '$ak1 $ak2 $ak3 $ak4' (want 'c1 c2 c1 c2')"; fails=$((fails+1)); show_stderr
+fi
+rm -rf "$ak"
+
 # Phase 4 (cold-vs-warm speedup) lives in aot-cache-perf.sh — a timing
 # measurement doesn't belong in this deterministic correctness gate.
 
