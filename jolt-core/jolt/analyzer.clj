@@ -1627,11 +1627,8 @@
 ;; everywhere else it is never read (#1937).
 (def ^:private eval-site-forms #{"let*" "loop*" "letfn*" "try" "throw"})
 (defn- stamp-eval-site [node form env]
-  (let [p (when (= :eval (:here env))
-            (or (form-position form) (current-form-position)))]
-    (if (and p (:line p) (:column p))
-      (assoc node :eval-site {:line (:line p) :column (:column p)})
-      node)))
+  (let [p (when (= :eval (:here env)) (or (form-position form) (current-form-position)))]
+    (if (and (:line p) (:column p)) (assoc node :eval-site (select-keys p [:line :column])) node)))
 
 (defn- analyze-list* [ctx form env]
   (let [items (vec (form-elements form))]
@@ -1670,10 +1667,7 @@
           (and sf-name (contains? handled sf-name))
             (let [cenv (child-env ctx form env sf-name)
                   node (analyze-special ctx sf-name form items cenv)]
-              (stamp-def ctx env form
-                         (if (contains? eval-site-forms sf-name)
-                           (stamp-eval-site node form cenv)
-                           node)))
+              (stamp-def ctx env form (cond-> node (eval-site-forms sf-name) (stamp-eval-site form cenv))))
           :else
             (let [env (child-env ctx form env nil)]
               (stamp-eval-site

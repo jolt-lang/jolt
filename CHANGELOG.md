@@ -126,8 +126,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   def's own line and column; it now names the `(/ 1 0)`, as `Compiler.load`
   does. As on the JVM, the innermost call that raised wins, and a `let`,
   `loop`, `letfn`, `try` or `throw` in the value is reported at its own start.
-  Other top-level forms still report where they begin. This applies to
-  `require`, `load-file` and `load-string`.
+  Other top-level forms still report where they begin. A def evaluated by
+  `eval` inside the value names its own failing call, and the report names the
+  file (`*source-path*`, `NO_SOURCE_FILE` for `load-string`) as the JVM does.
+  This applies to `require`, `load-file` and `load-string`.
 - **A protocol defined again after `remove-ns` starts with no extensions.**
   Extensions were filed under the protocol's name and outlived its namespace,
   so a namespace removed and loaded back (a reload) kept every `extend` its
