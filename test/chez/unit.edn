@@ -4767,4 +4767,12 @@
   {:suite "cohost-divergences / character" :label "digit reads non-ASCII decimal digits and fullwidth letters" :expr "[(mapv #(Character/digit % 10) [\\u0663 \\uFF15 \\u0967]) (mapv #(Character/digit % 36) [\\uFF21 \\uFF5A \\u00B2])]" :expected "[[3 5 1] [10 35 -1]]"}
   {:suite "cohost-divergences / character" :label "forDigit: lower-case letters past 9, the NUL char when out of range" :expr "(mapv (fn [[d r]] (int (Character/forDigit d r))) [[5 10] [11 16] [35 36] [10 10] [1 37] [1 1] [-1 10]])" :expected "[53 98 122 0 0 0 0]"}
   {:suite "cohost-divergences / character" :label "forDigit answers a char" :expr "(char? (Character/forDigit 3 10))" :expected "true"}
+  ;; ^long/^double over a primitive init: the JVM refuses the binding ("Can't type
+  ;; hint a local with a primitive initializer"); jolt casts it once
+  ;; (known-divergences.edn :type-hint-model)
+  {:suite "prim-init-hint" :label "a ^long/^int/^short/^byte local over a primitive init holds the long cast, everywhere it is used" :expr "[(let [^long x 2.7] [x (class x) (* x 1) (str x)]) (let [^int x 2.9 ^short y 1.5 ^byte z -2.5] [x y z]) (let [a 2.5 ^long x a] [x a])]" :expected "[[2 java.lang.Long 2 \"2\"] [2 1 -2] [2 2.5]]"}
+  {:suite "prim-init-hint" :label "a ^double/^float local over a primitive init holds the double" :expr "[(let [^double x 2] [x (class x) (* x x) (str x)]) (let [^float x 2] [x (class x)])]" :expected "[[2.0 java.lang.Double 4.0 \"2.0\"] [2.0 java.lang.Double]]"}
+  {:suite "prim-init-hint" :label "a cast loop local takes every recur value cast too" :expr "[(loop [^long x 2.7 i 0] (if (< i 2) (recur (* x 1.5) (inc i)) [x (class x)])) (loop [^double x 1 i 0] (if (< i 2) (recur (+ x 1) (inc i)) [x (class x)]))]" :expected "[[4 java.lang.Long] [3.0 java.lang.Double]]"}
+  {:suite "prim-init-hint" :label "the binding cast raises what (long x) raises, at the binding and at a recur" :expr "(let [t (fn [f] (try (f) (catch IllegalArgumentException e (.getMessage e))))] [(t #(let [^long x 1e30] x)) (t #(loop [^long x 1 i 0] (if (< i 1) (recur 1e30 (inc i)) x))) (let [^long x ##NaN] x)])" :expected "[\"Value out of range for long: 1.0E30\" \"Value out of range for long: 1.0E30\" 0]"}
+  {:suite "prim-init-hint" :label "an Object init keeps its value; only its arithmetic uses cast" :expr "(let [^long x (first [2.5])] [x (* x x)])" :expected "[2.5 4]"}
 ]

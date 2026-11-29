@@ -196,3 +196,19 @@
                                  (map vector clauses arities)))]
       (arity-error clause "Can't have fixed arity function with more params than variadic function"))
     arities))
+
+;; Clojure lets a later param shadow an earlier same-named one (a macro expander
+;; uses _ for both its &form and &env slots, so its param list is (_ _ …)); the
+;; body binds the LAST occurrence. Chez rejects duplicate formals, so rename every
+;; earlier duplicate to a fresh name (GEN-NAME, the analyzer's) — it is shadowed and unreferenceable.
+(defn uniquify-params [names gen-name]
+  (let [n (count names)]
+    (loop [i 0 out []]
+      (if (< i n)
+        (let [nm (nth names i)
+              dup? (loop [j (inc i)]
+                     (cond (>= j n) false
+                           (= nm (nth names j)) true
+                           :else (recur (inc j))))]
+          (recur (inc i) (conj out (if dup? (gen-name (str nm "_")) nm))))
+        out))))
