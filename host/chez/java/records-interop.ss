@@ -1284,6 +1284,13 @@
 (for-each (lambda (m) (register-method-params! "java.lang.String" m '() "java.lang.String"))
           '("toUpperCase" "toLowerCase" "trim" "strip" "stripLeading" "stripTrailing" "intern"))
 (register-method-params! "java.lang.String" "concat" '("java.lang.String") "java.lang.String")
+;; the no-argument ones with a primitive result, which the JVM compiles as
+;; primitive: (let [^long n (.length s)] ...) is a primitive initializer
+;; (analyzer hints.clj prim-init-cast-kind)
+(register-method-params! "java.lang.String" "length" '() "int")
+(register-method-params! "java.lang.String" "isEmpty" '() "boolean")
+(register-method-params! "java.lang.String" "isBlank" '() "boolean")
+(register-method-params! "java.lang.Object" "hashCode" '() "int")
 (for-each (lambda (p) (register-static-method! "java.lang.String" "valueOf" (list p) "java.lang.String"))
           '("java.lang.Object" "boolean" "char" "int" "long" "float" "double"))
 (register-static-method! "java.lang.String" "valueOf" '("[C") "java.lang.String" "valueOf([C)")

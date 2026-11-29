@@ -129,6 +129,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A class hint on a let or loop local with a primitive initializer is a
+  compile error, as on the JVM.** `(let [^String x 2] ...)`, `^Object` over
+  `(= a b)`, `^char` over `(char 97)` and any other non-numeric tag over a
+  literal, a primitive local or a call with a primitive result fail with
+  `UnsupportedOperationException` "Can't type hint a local with a primitive
+  initializer", reported at the `let`. A numeric hint still casts the init.
+  `(.length s)`, `(.isEmpty s)`, `(.isBlank s)` and `(.hashCode x)` on a typed
+  receiver now count as primitive initializers too, so `^long n (.length s)`
+  casts and `^String n (.length s)` is refused.
 - **A `^long` let or loop local is longCast at each arithmetic use, as on the
   JVM.** `(let [^long x (first [2.5])] (* x x))` is `4` (it was `6.25`), a
   ratio truncates, a double or BigInt past the long range throws "Value out of

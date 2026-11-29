@@ -606,16 +606,32 @@
 ;; casts at each arithmetic use instead (binding-unbox-kind).
 (def ^:private prim-tag-kinds
   {"long" :long "int" :long "short" :long "byte" :long "double" :double "float" :double})
+;; Any other tag over such an init -- a class, ^char, ^boolean, a name that
+;; resolves to nothing -- answers :refuse: there is no cast it could mean, and
+;; the analyzer refuses the binding as the JVM does.
+;; A let/loop local with a numeric hint over an Object init is not primitive
+;; there, though jvm-type answers its hint (it is the one :dcasts holds and
+;; :pcasts, the binding casts, does not).
+(defn- boxed-hinted-local? [init env]
+  (and (= :local (:op init))
+       (contains? (:dcasts env) (:name init))
+       (not (contains? (:pcasts env) (:name init)))))
 (defn prim-init-cast-kind [ctx bsym init env]
   (when (form-sym? bsym)
-    (let [t (get (form-sym-meta bsym) :tag)
-          k (get prim-tag-kinds (cond (form-sym? t) (form-sym-name t) (string? t) t :else nil))]
-      (when (and k (contains? jvm-prims (jvm-type ctx init env)))
-        k))))
+    (let [t (get (form-sym-meta bsym) :tag)]
+      (when (and (some? t) (not (boxed-hinted-local? init env))
+                 (contains? jvm-prims (jvm-type ctx init env)))
+        (or (get prim-tag-kinds (cond (form-sym? t) (form-sym-name t) (string? t) t :else nil))
+            :refuse)))))
 
 ;; (long v) / (double v) of a primitive init: the cast's own value when the init
 ;; is a literal it accepts, else the cast, to run (and raise) as (long v) does.
+;; :refuse throws the JVM's compile error (prim-init-cast-kind).
 (defn prim-cast-node [kind init]
+  (when (= kind :refuse)
+    (let [msg "Can't type hint a local with a primitive initializer"]
+      (throw (ex-info msg {:jolt.error/kind :analyze/invalid-binding}
+                      (UnsupportedOperationException. msg)))))
   (let [v (when (= :const (:op init)) (:val init))
         folded (when (number? v)
                  (try (if (= kind :long) (long v) (double v)) (catch Throwable _ nil)))]

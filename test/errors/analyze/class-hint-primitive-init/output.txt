@@ -1,0 +1,8 @@
+error[analyze/invalid-binding]: Can't type hint a local with a primitive initializer
+  --> ./test/errors/analyze/class-hint-primitive-init/input.clj:4:3
+   |
+ 2 | 
+ 3 | (defn f [s]
+ 4 |   (let [n 1
+   |   ^
+exit: 1
