@@ -227,6 +227,7 @@ multi-threaded?
 munge-name
 mutex-allocations
 namespace-for
+note-resource-probe!
 ns-shaped-name?
 ns-source
 park-until-interrupt

@@ -1127,6 +1127,8 @@
   '("java.util.AbstractQueue" "java.util.concurrent.BlockingQueue" "java.io.Serializable"))
 (jch-register-supers! "java.util.concurrent.SynchronousQueue"
   '("java.util.AbstractQueue" "java.util.concurrent.BlockingQueue" "java.io.Serializable"))
+(jch-register-supers! "java.util.concurrent.ScheduledThreadPoolExecutor$DelayedWorkQueue"
+  '("java.util.AbstractQueue" "java.util.concurrent.BlockingQueue"))
 (jch-register-supers! "java.util.Deque" '("java.util.Queue" "java.util.SequencedCollection"))
 (jch-register-supers! "java.util.LinkedList" '("java.util.List" "java.util.Deque"))
 (jch-register-supers! "java.util.ArrayDeque" '("java.util.Deque"))
@@ -1410,6 +1412,8 @@
 (jch-register-supers! "java.util.concurrent.ThreadPoolExecutor"
                       '("java.util.concurrent.AbstractExecutorService"
                         "java.util.concurrent.ExecutorService" "java.util.concurrent.Executor"))
+(jch-register-supers! "java.util.concurrent.Executors$DefaultThreadFactory"
+                      '("java.util.concurrent.ThreadFactory"))
 ;; ThreadPoolExecutor's four nested rejection policies (concurrency.ss)
 (for-each (lambda (c) (jch-register-supers! c '("java.util.concurrent.RejectedExecutionHandler")))
           '("java.util.concurrent.ThreadPoolExecutor$AbortPolicy"
@@ -1669,6 +1673,7 @@
     ("abq" . "java.util.concurrent.ArrayBlockingQueue")
     ("lbq" . "java.util.concurrent.LinkedBlockingQueue")
     ("sync-queue" . "java.util.concurrent.SynchronousQueue")
+    ("default-thread-factory" . "java.util.concurrent.Executors$DefaultThreadFactory")
     ("tpe-abort-policy" . "java.util.concurrent.ThreadPoolExecutor$AbortPolicy")
     ("tpe-caller-runs-policy" . "java.util.concurrent.ThreadPoolExecutor$CallerRunsPolicy")
     ("tpe-discard-policy" . "java.util.concurrent.ThreadPoolExecutor$DiscardPolicy")
@@ -1680,6 +1685,12 @@
     ;; submit returns is a FutureTask — the same class the "future-task" tag
     ;; models, which is why two tags share one FQN here (as the writer tags do).
     ("executor-service" . "java.util.concurrent.ThreadPoolExecutor")
+    ;; getQueue's views of a pool's work queue, one per class it can be
+    ;; (concurrency.ss executor-queue-view-tags)
+    ("executor-queue-view" . "java.util.concurrent.LinkedBlockingQueue")
+    ("executor-queue-view-sync" . "java.util.concurrent.SynchronousQueue")
+    ("executor-queue-view-abq" . "java.util.concurrent.ArrayBlockingQueue")
+    ("executor-queue-view-delayed" . "java.util.concurrent.ScheduledThreadPoolExecutor$DelayedWorkQueue")
     ("vthread-executor" . "java.util.concurrent.ThreadPerTaskExecutor")
     ("j-future" . "java.util.concurrent.FutureTask")
     ("scheduled-executor" . "java.util.concurrent.ScheduledThreadPoolExecutor")

@@ -1471,10 +1471,17 @@
                   "(Signal/handle (Signal. \"USR2\") (reify SignalHandler (handle [_ s] nil)))"
                   "(pthread-kill (pthread-self) " (signum "USR2") ")"
                   "(.waitFor (.start (ProcessBuilder. [\"true\"])))"
-                  "(print \"alive\")")
-        r (sh [jolt-bin "-e" prog] {:extra-env env})]
+                  "(print \"alive\")")]
+    ;; The child runs inside the check, so the label names it while it runs, and
+    ;; under a deadline: a child that never exits is a failure of this row, not a
+    ;; silent end of the file when the smoke's cap kills it.
     (check-eq (str "a pending handled signal survives starting a child (" mode ")")
-              [(:exit r) (:out r)] [0 "alive"])))
+              (let [proc (process [jolt-bin "-e" prog] {:out :string :err :string :extra-env env})
+                    r (deref proc 60000 :timed-out)]
+                (if (= r :timed-out)
+                  (do (.destroyForcibly (:proc proc)) :timed-out)
+                  (cond-> [(:exit r) (:out r)] (not= 0 (:exit r)) (conj (:err r)))))
+              [0 "alive"])))
 
 ;; Only the relay can give a handler TTIN, TTOU, PROF or VTALRM (blocked in
 ;; every thread, the first two change what the terminal does to a background

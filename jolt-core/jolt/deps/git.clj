@@ -4,7 +4,7 @@
   checkouts, reuse of an existing tools.gitlibs checkout, the tools.deps
   host-prefix URL inference, and commit ancestry for version comparison."
   (:require [clojure.string :as str]
-            [jolt.deps.io :refer [getenv file-exists? sh mkdirs! rm-rf mv! touch!
+            [jolt.deps.io :refer [getenv home-dir file-exists? sh mkdirs! rm-rf mv! touch!
                                   sh-out* sanitize net-attempts with-net-retries]]))
 
 ;; --- git cache --------------------------------------------------------------
@@ -16,7 +16,7 @@
   ([] (gitlibs-dir (getenv "JOLT_GITLIBS_DIR")
                    (getenv "GRENADINE_GITLIBS_DIR")
                    (getenv "GITLIBS")
-                   (getenv "HOME")))
+                   (home-dir)))
   ([jolt-cache grenadine-cache gitlibs home]
    (or jolt-cache
        (when grenadine-cache (str grenadine-cache "/jolt"))
@@ -33,7 +33,7 @@
   (when (and lib (namespace lib))
     (let [base (or (getenv "GRENADINE_GITLIBS_DIR")
                    (getenv "GITLIBS")
-                   (str (or (getenv "HOME") ".") "/.gitlibs"))
+                   (str (or (home-dir) ".") "/.gitlibs"))
           dir (str base "/libs/" (namespace lib) "/" (name lib) "/" sha)]
       (when (file-exists? dir) dir))))
 

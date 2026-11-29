@@ -376,12 +376,14 @@
 ;; the form that failed in the loaded text: with no frame of the
 ;; user's to say more, that is the place, as the JVM's eval frame
 ;; there names it (its file's base name)
+(def ^:private no-source? #{"NO_SOURCE_FILE" "NO_SOURCE_PATH"})
 (defn- at-loaded-form [t m]
   (let [wd (when (= 'clojure.lang.Compiler$CompilerException (:type (first (:via m))))
              (:data (first (:via m))))]
     (if (and (nil? (:clojure.error/symbol t)) (:clojure.error/line wd))
+      ;; an eval's names no file (NO_SOURCE_FILE), which ex-triage reads as REPL
       (cond-> (assoc t :clojure.error/line (:clojure.error/line wd))
-        (:clojure.error/source wd)
+        (and (:clojure.error/source wd) (not (no-source? (:clojure.error/source wd))))
         (assoc :clojure.error/source (last (str/split (:clojure.error/source wd) #"/"))))
       t)))
 

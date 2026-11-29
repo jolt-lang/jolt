@@ -51,6 +51,30 @@
     (seq? form)    (mapcat #(operand-locals env %) (rest form))
     :else          nil))
 
+(declare infix-plain)
+
+(defn- infix-call?
+  "Whether the form calls `infix` or `$=`, however the head is spelled."
+  [env form]
+  (and (seq? form)
+       (symbol? (first form))
+       (not (contains? env (first form)))
+       (let [v (resolve (first form))]
+         (and v (or (= v (resolve 'jolt.infix/infix)) (= v (resolve 'jolt.infix/$=)))))))
+
+(defn- unguard-nested
+  "The form with each infix nested in it turned into infix-plain: a guarded
+   expansion holds its form twice, so a nested infix that guarded itself too
+   would double again at every level, 2^depth copies of the innermost."
+  [env form]
+  (cond
+    (infix-call? env form) (cons `infix-plain (map #(unguard-nested env %) (rest form)))
+    (seq? form) (with-meta (apply list (map #(unguard-nested env %) form)) (meta form))
+    (vector? form) (with-meta (mapv #(unguard-nested env %) form) (meta form))
+    (map? form) (with-meta (into {} (map (fn [[k v]] [(unguard-nested env k) (unguard-nested env v)]) form)) (meta form))
+    (set? form) (with-meta (into #{} (map #(unguard-nested env %) form)) (meta form))
+    :else form))
+
 (defn- specialize
   "Guards the prefix form with a branch for the case where every local it reads
    is a double. Both branches are the same form, so no answer changes: in the
@@ -62,9 +86,10 @@
   [env form]
   (let [locals (distinct (operand-locals env form))]
     (if (and (seq locals) (costly-arithmetic? form))
-      `(if (and ~@(map (fn [l] `(double? ~l)) locals))
-         (let [~@(mapcat (fn [l] [l `(double ~l)]) locals)] ~form)
-         ~form)
+      (let [form (unguard-nested env form)]
+        `(if (and ~@(map (fn [l] `(double? ~l)) locals))
+           (let [~@(mapcat (fn [l] [l `(double ~l)]) locals)] ~form)
+           ~form))
       form)))
 
 (defmacro infix
@@ -78,6 +103,12 @@
    (map resolve-alias)
    rewrite
    (specialize &env)))
+
+(defmacro infix-plain
+  "infix without the double fast path: what an infix nested in a guarded one
+   expands to (see unguard-nested)."
+  [& expr]
+  (->> expr (map resolve-alias) rewrite))
 
 ;; Short alias for infix
 (defmacro $=

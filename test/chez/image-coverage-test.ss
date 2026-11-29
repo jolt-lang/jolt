@@ -118,6 +118,10 @@
 ;; tag -> a Clojure expression whose value the image refuses, naming its class
 (define refused
   '(("sync-queue" . "(java.util.concurrent.SynchronousQueue.)")   ; execution, not state
+    ("executor-queue-view" . "(.getQueue (java.util.concurrent.Executors/newSingleThreadExecutor))")
+    ("executor-queue-view-sync" . "(.getQueue (java.util.concurrent.Executors/newCachedThreadPool))")
+    ("executor-queue-view-abq" . "(.getQueue (java.util.concurrent.ThreadPoolExecutor. 1 1 0 java.util.concurrent.TimeUnit/SECONDS (java.util.concurrent.ArrayBlockingQueue. 2)))")
+    ("executor-queue-view-delayed" . "(.getQueue (java.util.concurrent.ScheduledThreadPoolExecutor. 1))")
     ("lhm-keyset" . "(.keySet (doto (java.util.LinkedHashMap.) (.put :a 1)))")
     ("lhm-values" . "(.values (doto (java.util.LinkedHashMap.) (.put :a 1)))")
     ("lhm-entryset" . "(.entrySet (doto (java.util.LinkedHashMap.) (.put :a 1)))")

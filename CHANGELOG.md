@@ -92,6 +92,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- **Nested fn literals compile in close to linear time.** Each fn spelled
+  its class name from the root of its path, a dynamic var read walked every
+  binding frame the emitter had pushed per nesting level, and each literal's
+  registered source was checked by rendering both sides to construction text.
+  160 nested immediately-invoked fns took 1.1 s to compile and take 0.24 s;
+  320 took 7.4 s and take 0.7 s.
+  What is left is the registered source text itself, which holds each
+  literal's whole body.
 - **Keyword lookups on mixed record types no longer re-cache on every call.**
   A `(:k r)` or `(get r :k)` site remembered one record type and replaced it
   on each miss, so a site that saw two types in turn ran about 5 times slower
@@ -128,11 +136,126 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   IllegalArgumentException. A static with a single overload at that count still
   unboxes and raises the NullPointerException, as on the JVM (#1928).
 
+- **Executor throughput is back to 0.8.31's.** Pools mapped every queued task
+  to the caller's Runnable through a weak hash table, which made the
+  `executors` benchmark 1.2x slower; the queue entry now carries it. A
+  `RejectedExecutionHandler` is handed the caller's task (for `submit`, the
+  Future, whose `.run` runs it) rather than jolt's wrapper, and `seq` and
+  `count` work on `.getQueue`, as on the JVM.
+
+- **A top-level def whose value throws during a load is reported at the call
+  that threw (#1937).** `(def v (inc (/ 1 0)))` in a file used to report the
+  def's own line and column; it now names the `(/ 1 0)`, as `Compiler.load`
+  does. As on the JVM, the innermost call that raised wins, and a `let`,
+  `loop`, `letfn`, `try` or `throw` in the value is reported at its own start.
+  Other top-level forms still report where they begin. A def evaluated by
+  `eval` inside the value names its own failing call, and the report names the
+  file (`*source-path*`, `NO_SOURCE_FILE` for `load-string`) as the JVM does.
+  This applies to `require`, `load-file` and `load-string`, and an `eval` of
+  such a def anywhere (the REPL, nREPL, `-e`) raises the same CompilerException
+  at the call, as `Compiler.eval` does; an eval of any other form still raises
+  the throw itself. A throw in the value that no call raised (a `set!` after a
+  call returned) is reported at the def and names `def`, as `DefExpr` does, and
+  the uncaught report's `at` line gives the call's line and column.
+- **A class hint on a let or loop local with a primitive initializer is a
+  compile error, as on the JVM.** `(let [^String x 2] ...)`, `^Object` over
+  `(= a b)`, `^char` over `(char 97)` and any other non-numeric tag over a
+  literal, a primitive local or a call with a primitive result fail with
+  `UnsupportedOperationException` "Can't type hint a local with a primitive
+  initializer", reported at the `let`. A numeric hint still casts the init.
+  `(.length s)`, `(.isEmpty s)`, `(.isBlank s)` and `(.hashCode x)` on a typed
+  receiver now count as primitive initializers too, so `^long n (.length s)`
+  casts and `^String n (.length s)` is refused.
+- **A pending core.async `put!` or `take!` holds no thread.** A `put!` on a full
+  channel or a `take!` on an empty one forked an OS thread to wait for the
+  other side, so 100000 `put!`s onto `(a/chan 1024)` failed after about 9200
+  with `fork-thread: failed: Resource temporarily unavailable`. Now it waits on
+  the channel as a registration, as on the JVM, and its callback runs where
+  core.async 1.9.865 runs it: with `on-caller?` (the default) on the thread
+  that completes the op, else on the `:mixed` pool. So a callback that blocks
+  holds up the thread completing its op, as on the JVM; with `on-caller?` false
+  it runs on the pool instead. A port's own `Handler` committed by a channel
+  used to fork a thread for its callback too.
+- **core.async runs go blocks, `thread` bodies and callbacks off the caller on
+  its `:mixed` pool**, a cached pool of daemon platform threads named
+  `async-mixed-N`, as 1.9.865 does, and `(thread-call f :compute)` on an
+  `async-compute-N` pool of its own. Each go block and `thread` forked a fresh
+  thread named `Thread-N`; flow's executors share the pools. The
+  `clojure.core.async.executor-factory` system property is honored as
+  upstream honors it: the fn it names is asked once per workload, and an
+  `Executor` it answers runs that workload. A new pool thread's stack no
+  longer counts toward the collect trip, so a burst of callbacks parked in
+  foreign calls not marked `:blocking` grows the pool without waiting on a
+  collection that has to wait for those calls.
+- **A channel keeps the JVM's limit of 1024 pending puts and 1024 pending
+  takes**, and the next one throws its `AssertionError` ("No more than 1024
+  pending puts are allowed on a single channel. ..."). Every op that waits
+  counts, as on the JVM: `put!`/`take!` callbacks, `alts!` registrations (under
+  `:default` too), a port's `Handler`, parked go blocks and threads blocked in
+  `<!!` or `>!!`. Registrations that can no longer complete do not count and
+  are pruned, so an `alts!` over a port of your own that keeps losing leaves
+  nothing to pile up. An `alts!` refused there leaves its earlier registrations
+  in place, as the JVM's does.
+- **`alts!` with `:default` works as upstream's does.** It tries its ports in
+  the order one without it does (a fresh random order unless `:priority`),
+  registering on each as it goes, and answers the default only if no op landed
+  on one of those registrations before the end; a put that arrives on an
+  earlier port while it is still scanning now wins, as on the JVM. That
+  registration makes an `alts!!` with `:default` that finds nothing ready about
+  1.3x slower (two empty ports: 470 to 610 ns), a cost taken on purpose to
+  match 1.9.865.
+- **A `ThreadPoolExecutor` starts its core threads on demand, as on the JVM.**
+  A fresh pool (and a fresh `newFixedThreadPool`) has no threads;
+  each task submitted below the core size starts one even when others are
+  idle, and `prestartCoreThread` has something to start. They were all forked
+  at construction. `remove(Runnable)` takes a queued task out by identity, and
+  `getQueue` holds the caller's `Runnable`s (a submitted task's `Future`) with
+  `toArray`, `iterator`, `contains`, `peek` and `remove`. Pools name their
+  threads `pool-N-thread-M` through `Executors/defaultThreadFactory`, which is
+  added along with `privilegedThreadFactory` and `get`/`setThreadFactory`.
+  `shutdownNow` hands back the queued tasks as the caller gave them, as on the
+  JVM: `execute`'s `Runnable`, and `submit`'s `Future`, whose `run` runs the
+  task.
+- **A `^long` let or loop local is longCast at each arithmetic use, as on the
+  JVM.** `(let [^long x (first [2.5])] (* x x))` is `4` (it was `6.25`), a
+  ratio truncates, a double or BigInt past the long range throws "Value out of
+  range for long", a char or a string throws `ClassCastException`, and an add
+  past `Long/MAX_VALUE` throws instead of promoting. `=`, `zero?`, `pos?`,
+  `neg?` and the bit ops cast too; `str`, `class` and a one-argument `+` see
+  the value itself.
+- **A `^long` or `^double` let or loop local over a primitive init holds the
+  cast value.** `(let [^long x 2.7] ...)` binds `2` and `(let [^double x 2]
+  ...)` binds `2.0`, a Double, for every use; a recur into such a loop local is
+  cast the same way. `^int`, `^short` and `^byte` take the long cast and
+  `^float` the double one, and a failing cast raises what `(long x)` raises.
+  The hint used to be honored at some uses and ignored at others. The JVM
+  refuses these bindings at compile time ("Can't type hint a local with a
+  primitive initializer"); this is recorded as a divergence.
+- **A deftype or defrecord redefinition is a new class, and a class held from
+  before stays the old one.** After `(def c1 (class d1))` and a redefinition of
+  `D`, `(= c1 (class d1))` is true and `(= D c1)` false, as on the JVM; it was
+  the other way round.
 - **A protocol defined again after `remove-ns` starts with no extensions.**
   Extensions were filed under the protocol's name and outlived its namespace,
   so a namespace removed and loaded back (a reload) kept every `extend` its
   source no longer had: `satisfies?` said true and the old method still ran.
   Re-evaluating `defprotocol` in place still keeps them, as on the JVM.
+- **Two copies of a library no longer share one AOT build when a resource they
+  read differs.** A namespace whose macro reads a file at compile time records
+  those reads, and the record was named by the source hash alone. So a second
+  checkout or another git pin with the same source loaded the first copy's
+  build, compiled from the first copy's resource, and an edit to its own
+  resource changed nothing. The record is now kept per source location and
+  source roots, so one checkout used by two projects whose classpaths supply
+  different copies of the resource keeps them apart too. A namespace that reads
+  nothing still shares its build from any directory.
+- **jolt.loader's artifact cache had the same hole for one source loaded in two
+  contexts.** The list of files a context-private namespace read was named by
+  its source alone, so a second context whose roots held a different copy of a
+  resource loaded the first context's build. It is now named by the ambient
+  loader's roots as well. A resource that appeared at an earlier root of the
+  context didn't invalidate either: misses on the context's own roots were
+  never recorded.
 - **An unresolved bare symbol at the top level is reported on its own line.**
   `zzz` alone on line 5 of a file was reported at the form before it, since a
   symbol carries no position; the loader now records where the form starts.
@@ -187,8 +310,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `(+ a)`, `(+)` and `(*)` stay the ordinary fns.
 - **A `^double` let or loop local unboxes at each arithmetic use, as on the JVM.**
   `(let [^double x (first [2])] (* x x))` is `4.0` (it was `4`), over `1/3` it
-  is `1.0`, and over a string it throws `ClassCastException`; `str`, `class`
-  and a one-argument `+` still see the value itself. Those uses now take the
+  is `1.0`, and over a string or a char it throws `ClassCastException`; `str`,
+  `class` and a one-argument `+` still see the value itself, and a plain alias
+  `(let [y x] ...)` unboxes like `x`. Those uses now take the
   flonum ops: two hinted locals into `Math/sqrt` ran in 102 ms where they took
   330 (5M calls).
 - **A one-argument `+`, `*`, `min` or `max` is no longer typed as a number.**
@@ -215,6 +339,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   has loaded it: `(Class/forName "java.net.ServerSocket")` threw
   `ClassNotFoundException` until `jolt.socket` was required, so a capability
   probe reported the class missing.
+- **`-Scp` reads each library's `deps.edn` declarations.** A recorded
+  classpath skipped every dependency's `deps.edn`, so a library that binds a
+  native library ran with it never loaded: its first foreign call found no
+  entry, or on macOS bound to another copy in the process and aborted. A class
+  the library provides was unknown too, and its `:jolt/min-version`,
+  `:jolt/tree-shake` `:allow-dynamic` and `:deps/prep-lib` went unchecked. The
+  nearest `deps.edn` at or above each given root now contributes all of them
+  when its `:paths` name that root, as it would in a resolved run. Each
+  library's `:deps` still say which of the other found libraries it depends on
+  (a `:local/root` by directory, a git or Maven coordinate by the lib and
+  version in its checkout path), so a library overrides a `:jolt/provides` class
+  claimed by one it depends on, as in a resolved run, and messages name it by
+  that coordinate. Nothing is fetched, so `-Scp` still runs offline.
 
 ## [0.8.31] - 2026-11-27
 

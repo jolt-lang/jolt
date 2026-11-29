@@ -208,12 +208,55 @@
 (defn- tail-transparent? [node]
   (contains? tail-transparent-ops (:op node)))
 (declare emit-plain)
-(defn emit [node]
+;; True while the back end emits a form a load runs (#1937): compile-eval.ss
+;; jolt-analyze-emit-form binds it for a form jolt-load-run-form wraps. The seed
+;; mint, `jolt build` and the AOT capture of anything else never see it.
+(def ^:dynamic *eval-sites?* false)
+;; A node the analyzer stamped :eval-site (a call, or a let/loop/letfn/try/throw,
+;; in a top-level def's evaluated value) records its line:col as the current
+;; site before its operands run, so an operand that throws first names itself,
+;; as an argument does in Compiler.eval, and puts the enclosing node's back when
+;; it returns: a throw leaves the innermost unfinished one for the load's
+;; CompilerException (compile-eval.ss jolt-eval-site-in/-out). A site is one
+;; fixnum, line*65536+col, and *eval-site-at* the enclosing one (0: none); a node
+;; at its enclosing node's position records nothing, which a macro's expansion
+;; and a form eval'd with no position of its own mostly are. Each record costs
+;; the Chez compile of an eval, so there are as few as the answer allows. A def
+;; is a site too (DefExpr.eval wraps what no call in it did, at the def, naming
+;; def: its key is negated), except when nothing in it can throw: (def x 1), a defn.
+(def ^:dynamic ^:private *eval-site-at* 0)
+(def ^:dynamic ^:private *eval-site-used* nil)
+(def ^:dynamic ^:private *eval-site-init* nil)
+(defn- emit-unsited [node]
   (if (and *dbg-scope* *tail?* (not (contains? dbg-structural-ops (:op node))))
     (let [r (fresh-label "_dr$")]
       (str "(let ((" r " " (binding [*tail?* false] (emit-plain node)) ")) (keep-live "
            *dbg-scope* ") " r ")"))
     (emit-plain node)))
+(defn- eval-site-key [node def?]
+  (when-let [p (when-let [p (:eval-site node)] (when *eval-sites?* p))]
+    (cond-> (+ (* 65536 (:line p)) (min 65535 (:column p))) def? -)))
+;; A direct-linked top-level def emits without passing through emit: its value
+;; still records against the def's site, which its run's box starts at.
+(defn- with-def-site [node f]
+  (if-let [k (eval-site-key node true)] (binding [*eval-site-at* k *eval-site-init* (:init node)] (f)) (f)))
+(defn emit [node]
+  (let [def? (= :def (:op node))
+        k (eval-site-key node def?)]
+    (when (and k *eval-site-used*) (reset! *eval-site-used* true))
+    (if (and k (not= k *eval-site-at*))
+      (let [used (when def? (atom (not (#{:const :fn :var :quote nil} (:op (:init node))))))
+            s (binding [*eval-site-at* k *eval-site-used* (or used *eval-site-used*)
+                        *eval-site-init* (if def? (:init node) *eval-site-init*)] (emit-unsited node))]
+        (cond (and used (not @used)) s
+              ;; a top-level def: its run's box starts at its site (compile-eval.ss
+              ;; ce-form-site)
+              (and def? (zero? *eval-site-at*)) s
+              ;; the outermost, and a def's value: what follows is the def's own
+              (or (zero? *eval-site-at*) (identical? node *eval-site-init*))
+              (str "(begin (jolt-eval-site-in " k ") " s ")")
+              :else (str "(jolt-eval-site-out " *eval-site-at* " (begin (jolt-eval-site-in " k ") " s "))")))
+      (emit-unsited node))))
 (defn- emit-plain [node]
   (let [s (if (and *tail?* (not (tail-transparent? node)))
             (binding [*tail?* false] (emit* node))
@@ -1908,7 +1951,7 @@
                 (str "(begin " (str/join " " (map emit-top-form (:statements node)))
                      (if (empty? (:statements node)) "" " ") (emit-top-form (:ret node)) ")")
                 (and (= :def (:op node)) (not (:no-init node)) (not (dl-opt-out? (:meta node))))
-                (emit-def-cached node)
+                (with-def-site node #(emit-def-cached node))
                 :else (with-load-time-scope (fn [] (emit-top-cells node #(emit node)))))
           freg (fnsrc-flush)]
       (cond
@@ -1918,3 +1961,4 @@
           ;; closure it just created — the registration must already be there.
           ;; begin keeps the form's value as the result.
         :else (str "(begin" freg " " scm ")"))))))
+
