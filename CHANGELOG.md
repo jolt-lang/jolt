@@ -226,6 +226,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   so a namespace removed and loaded back (a reload) kept every `extend` its
   source no longer had: `satisfies?` said true and the old method still ran.
   Re-evaluating `defprotocol` in place still keeps them, as on the JVM.
+- **Two copies of a library no longer share one AOT build when a resource they
+  read differs.** A namespace whose macro reads a file at compile time records
+  those reads, and the record was named by the source hash alone. So a second
+  checkout or another git pin with the same source loaded the first copy's
+  build, compiled from the first copy's resource, and an edit to its own
+  resource changed nothing. The record is now kept per source location and
+  source roots, so one checkout used by two projects whose classpaths supply
+  different copies of the resource keeps them apart too. A namespace that reads
+  nothing still shares its build from any directory.
+- **jolt.loader's artifact cache had the same hole for one source loaded in two
+  contexts.** The list of files a context-private namespace read was named by
+  its source alone, so a second context whose roots held a different copy of a
+  resource loaded the first context's build. It is now named by the ambient
+  loader's roots as well. A resource that appeared at an earlier root of the
+  context didn't invalidate either: misses on the context's own roots were
+  never recorded.
 - **An unresolved bare symbol at the top level is reported on its own line.**
   `zzz` alone on line 5 of a file was reported at the form before it, since a
   symbol carries no position; the loader now records where the form starts.
