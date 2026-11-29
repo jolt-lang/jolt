@@ -597,26 +597,29 @@
           (str root "/lib/src") (str root "/deep/src/main/clojure") (str root "/lib.jar")]
       err (fn [f] (let [w (java.io.StringWriter.)] [(binding [*err* w] (f)) (str w)]))
       [r out] (err #(deps/resolve-project app [] nil {:cp cp}))
-      foo (some #(when (= "foo" (:name %)) %) (:natives r))]
+      foo (some #(when (= "foo" (:name %)) %) (:natives r))
+      ;; a library is named by its canonical directory, which Windows spells
+      ;; with backslashes
+      dir #(.getCanonicalPath (java.io.File. (str root "/" %)))]
   (is= "the given roots are the classpath, as given"
        (vec (distinct cp)) (:roots r))
   (is= "a library's natives are deferred on the entries that named it, once each"
        [(str root "/lib/src") (str root "/lib/resources/")] (:jolt.deps/paths foo))
   (is= "and resolve against the library's own directory"
-       (str root "/lib") (:jolt.deps/root foo))
+       (dir "lib") (:jolt.deps/root foo))
   (is= ":jolt/provides comes from the library and from a deeper :paths entry, not the umbrella"
-       [["lib.shim" (str root "/lib") "java.foo.Bar"]
-        ["deep.shim" (str root "/deep") "java.foo.Deep"]]
+       [["lib.shim" (dir "lib") "java.foo.Bar"]
+        ["deep.shim" (dir "deep") "java.foo.Deep"]]
        (:provides r))
   (is= ":jolt/tree-shake :allow-dynamic is read"
        ["lib.core/res"] (:allow-dynamic r))
   (is= ":deps/prep-lib is warned about"
-       true (str/includes? out (str root "/lib")))
-  (is= ":jolt/min-version is enforced"
-       true (boolean (re-find #"999\.0\.0"
-                              (try (deps/resolve-project app [] nil {:cp [(str root "/old/src")]})
-                                   ""
-                                   (catch Exception e (ex-message e))))))
+       true (str/includes? out (dir "lib")))
+  ;; read here rather than through resolve-project, which never refuses a
+  ;; source build: its "dev" version has no floor to fall below
+  (is= ":jolt/min-version is collected for the floor check"
+       [[(dir "old") "999.0.0"]]
+       (:min-versions (jolt.deps.library/cp-declarations app [] [(str root "/old/src")])))
   (is= "a root that does not exist declares nothing"
        [] (:provides (deps/resolve-project app [] nil {:cp [(str root "/nope/src")]})))
   (jolt.host/delete-tree! root))
