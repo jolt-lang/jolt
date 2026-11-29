@@ -1683,6 +1683,9 @@
     ;; submit returns is a FutureTask — the same class the "future-task" tag
     ;; models, which is why two tags share one FQN here (as the writer tags do).
     ("executor-service" . "java.util.concurrent.ThreadPoolExecutor")
+    ;; getQueue's view of a pool's work queue: Executors' fixed and single pools
+    ;; run over a LinkedBlockingQueue, and it answers as one rather than :object
+    ("executor-queue-view" . "java.util.concurrent.LinkedBlockingQueue")
     ("vthread-executor" . "java.util.concurrent.ThreadPerTaskExecutor")
     ("j-future" . "java.util.concurrent.FutureTask")
     ("scheduled-executor" . "java.util.concurrent.ScheduledThreadPoolExecutor")

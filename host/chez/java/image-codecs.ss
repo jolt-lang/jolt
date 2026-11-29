@@ -244,6 +244,7 @@
 (register-image-refusal!
   '("user-thread" "thread-group" "executor-service" "vthread-executor" "scheduled-executor" "cf-delayed-executor"
     "forkjoin-pool" "fj-default-factory" "default-thread-factory" "sync-queue"
+    "executor-queue-view"
     "future-task" "j-future" "scheduled-future" "completable-future" "process" "process-handle")
   "it is execution, not state: a thread, a pool or a task belongs to this process")
 (register-image-refusal!
