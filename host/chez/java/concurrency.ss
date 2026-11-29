@@ -4595,9 +4595,11 @@
 ;; walk the snapshot above, as they do the other blocking queues.
 (define (executor-queue-view? x) (and (jhost? x) (string=? (jhost-tag x) "executor-queue-view")))
 (register-jutil-coll! "executor-queue-view" 'coll queue-view-tasks)
-(register-seq-arm! executor-queue-view?
+;; At the END of the arm walks: a rare value, whose predicate has no business in
+;; every ArrayList's or HashSet's count (fastpathratio).
+(register-seq-arm-last! executor-queue-view?
   (lambda (v) (let ((ts (queue-view-tasks v))) (if (null? ts) jolt-nil (list->cseq ts)))))
-(register-count-arm! executor-queue-view?
+(register-count-arm-last! executor-queue-view?
   (lambda (v) (executor-queue-depth (vector-ref (jhost-state v) 0))))
 (register-host-methods! "executor-service"
   (list (cons "getQueue" (lambda (self) (make-jhost "executor-queue-view" (vector self))))
