@@ -1258,6 +1258,40 @@
             [(reaped? (.pid killed)) (reaped? (.pid exited)) (.waitFor killed) (.exitValue exited)])
           [true true 143 3])
 
+;; The issue's own check (#1955), in a jolt of its own so it runs under both signal
+;; modes: `ps -o stat=` reads Z for a zombie and nothing once the child is reaped.
+;; Three children nobody waits for: one destroyed, one that exits by itself, and
+;; one destroyed with destroy-tree (a sh whose sleep is a grandchild). Each is
+;; given until a deadline to leave the process table, and its exit status is read
+;; afterwards, from the status the reaper kept. A bounded poll, not a fixed sleep:
+;; under load a reap can land late, and the row reports what it last saw.
+(let [progf (str (fs/create-temp-file {:prefix "jp-reap-" :suffix ".clj"}))]
+  (spit progf "(require '[babashka.process :as p] '[clojure.string :as str])
+(defn stat [pid] (str/trim (:out (p/sh \"ps\" \"-o\" \"stat=\" \"-p\" (str pid)))))
+(defn gone [pid]
+  (let [deadline (+ (System/currentTimeMillis) 10000)]
+    (loop [] (let [s (stat pid)]
+               (if (or (= s \"\") (> (System/currentTimeMillis) deadline)) s
+                   (do (Thread/sleep 20) (recur)))))))
+(let [killed (:proc (p/process [\"sleep\" \"100\"]))
+      exited (:proc (p/process [\"sh\" \"-c\" \"exit 3\"]))
+      tree   (p/process [\"sh\" \"-c\" \"sleep 100 & wait\"])]
+  (.destroy killed)
+  (p/destroy-tree tree)
+  (prn [(gone (.pid killed)) (gone (.pid exited)) (gone (.pid (:proc tree)))
+        (.isAlive (.toHandle killed)) (.isAlive killed)
+        (.waitFor killed) (.exitValue exited) (.waitFor (:proc tree))]))
+(shutdown-agents)")
+  (doseq [[mode env] [["relay" {}] ["no relay" {"JOLT_NO_SIGNAL_RELAY" "1"}]]]
+    (check-eq (str "a destroyed, exited or destroy-tree'd child is reaped without waitFor (" mode ")")
+              (let [proc (process [jolt-bin progf] {:out :string :err :string :extra-env env})
+                    r (deref proc 60000 :timed-out)]
+                (if (= r :timed-out)
+                  (do (.destroyForcibly (:proc proc)) :timed-out)
+                  (cond-> [(:exit r) (str/trim (:out r))] (not= 0 (:exit r)) (conj (:err r)))))
+              [0 "[\"\" \"\" \"\" false false 143 3 143]"]))
+  (fs/delete-if-exists progf))
+
 ;; Closing a child's stdout under a thread blocked reading it ends the read with
 ;; EOF, as the JVM's does (it prints -1). With the readiness poller loaded, the
 ;; thread waits on it, and close never woke that wait, so the read hung.

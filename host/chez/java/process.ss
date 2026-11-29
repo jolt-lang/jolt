@@ -2528,17 +2528,178 @@
 ;; (under the process mutex) and parks the status in proc-reaped, which
 ;; proc-status-once hands to the next caller, so it runs no jolt code and is forked
 ;; dormant: spawning a child does not make the process multi-threaded.
+;;
+;; It waits on the kernel's word that a child exited, not on a clock: a kqueue
+;; EVFILT_PROC/NOTE_EXIT per child on macOS, a pidfd in an epoll set on Linux. Each
+;; is registered for one pid jolt started, so nothing here can see, let alone
+;; reap, a child the program started some other way, and no signal disposition
+;; changes (a SIGCHLD handler would cut short every sleep and poll in the process).
+;; A server holding long-lived children then costs nothing while they run; a
+;; WNOHANG poll on a clock costs 10 wakeups a second, each a waitpid per child.
+;;
+;; The clock is the fallback, for a child the kernel would not register (it had
+;; already exited, or no fds were left) and a host with neither interface: Linux
+;; before 5.3, an Android whose libc has no pidfd_open (its seccomp filter kills a
+;; process for a syscall it does not list, so the raw syscall is not tried there).
+;; It backs off from 1 ms to 100 ms and only runs while such a child is alive.
 (define proc-reaper-mu (make-mutex))
 (define proc-reaper-cv (make-condition))
-(define proc-reaper-live '())                    ; unreaped Process jhosts
+(define proc-reaper-live '())                    ; (Process jhost . exit-queue token)
 (define proc-reaped (make-weak-eq-hashtable))    ; Process jhost -> decoded status
 (define proc-reaper-kicked? #f)
 (define proc-reaper-thread #f)
 (define proc-reaper-step-max 100)                ; ms
+
+;; -- the exit queue: kqueue (macOS), pidfd + epoll (Linux) --
+(define proc-c-kqueue (jolt-foreign-proc-safe "kqueue" '() 'int))
+(define proc-c-kevent (jolt-foreign-proc-safe "kevent" '(int void* int void* int void*) 'int))
+(define proc-c-kevent-wait (jolt-foreign-proc-blocking "kevent" '(int void* int void* int void*) 'int))
+(define proc-c-epoll-create1 (jolt-foreign-proc-safe "epoll_create1" '(int) 'int))
+(define proc-c-epoll-ctl (jolt-foreign-proc-safe "epoll_ctl" '(int int int void*) 'int))
+(define proc-c-epoll-wait (jolt-foreign-proc-blocking "epoll_wait" '(int void* int int) 'int))
+(define proc-c-eventfd (jolt-foreign-proc-safe "eventfd" '(unsigned-32 int) 'int))
+(define proc-c-pidfd-open (jolt-foreign-proc-safe "pidfd_open" '(int unsigned-32) 'int))
+(define proc-c-syscall (jolt-foreign-proc-safe "syscall" '(iptr iptr iptr) 'iptr))
+(define proc-c-fd-write (jolt-foreign-proc-safe "write" '(int void* size_t) 'ssize_t))
+(define proc-c-fd-read (jolt-foreign-proc-safe "read" '(int void* size_t) 'ssize_t))
+(define proc-bionic? (and (jolt-foreign-proc-safe "__system_property_get" '(void* void*) 'int) #t))
+(define proc-xq-kind #f)            ; 'kqueue | 'epoll | 'none once decided
+(define proc-xq-fd -1)              ; the kqueue, or the epoll set
+(define proc-xq-wake -1)            ; Linux: the eventfd a kick writes
+(define proc-xq-buf #f)             ; the waiting thread's event buffer
+(define proc-xq-nev 16)
+(define proc-EVFILT-PROC -5)
+(define proc-EVFILT-USER -10)
+(define proc-EV-ADD #x1)
+(define proc-EV-ONESHOT #x10)
+(define proc-EV-CLEAR #x20)
+(define proc-NOTE-EXIT #x80000000)
+(define proc-NOTE-TRIGGER #x01000000)
+(define proc-KEVENT-SIZE 32)        ; uptr ident @0, i16 filter @8, u16 flags @10, u32 fflags @12, iptr data @16, ptr udata @24
+(define proc-EPOLL-CTL-ADD 1)
+(define proc-EPOLL-CTL-DEL 2)
+(define proc-EPOLLIN 1)
+(define proc-O-CLOEXEC #x80000)     ; EPOLL_CLOEXEC = EFD_CLOEXEC = O_CLOEXEC on Linux
+(define proc-EFD-NONBLOCK #x800)
+(define proc-SYS-pidfd-open 434)    ; the same number on every Linux arch (5.3+)
+;; struct epoll_event is packed on the x86 family only (see io_poller.clj).
+(define (proc-epoll-event-size) (if (memq (sa-arch) '(x86-64 i386)) 12 16))
+(define (proc-epoll-data-off) (if (memq (sa-arch) '(x86-64 i386)) 4 8))
+
+(define (proc-kevent-put! buf i ident filt flags fflags)
+  (let ((o (* i proc-KEVENT-SIZE)))
+    (sa-foreign-set! 'uptr buf o ident)
+    (sa-foreign-set! 'integer-16 buf (+ o 8) filt)
+    (sa-foreign-set! 'unsigned-16 buf (+ o 10) flags)
+    (sa-foreign-set! 'unsigned-32 buf (+ o 12) fflags)
+    (sa-foreign-set! 'iptr buf (+ o 16) 0)
+    (sa-foreign-set! 'uptr buf (+ o 24) 0)))
+;; One change to the kqueue. -> #t when the kernel took it.
+(define (proc-kevent-change! ident filt flags fflags)
+  (let ((ch (sa-foreign-alloc proc-KEVENT-SIZE)))
+    (proc-kevent-put! ch 0 ident filt flags fflags)
+    (let ((r (proc-c-kevent proc-xq-fd ch 1 0 0 0)))
+      (sa-foreign-free ch)
+      (>= r 0))))
+(define (proc-epoll-change! op fd)
+  (let ((ev (sa-foreign-alloc 16)))
+    (sa-foreign-set! 'unsigned-32 ev 0 proc-EPOLLIN)
+    (sa-foreign-set! 'unsigned-32 ev (proc-epoll-data-off) fd)
+    (let ((r (proc-c-epoll-ctl proc-xq-fd op fd ev)))
+      (sa-foreign-free ev)
+      (>= r 0))))
+(define (proc-pidfd-open pid)
+  (cond (proc-c-pidfd-open (proc-c-pidfd-open pid 0))
+        ((and proc-c-syscall (not proc-bionic?)) (proc-c-syscall proc-SYS-pidfd-open pid 0))
+        (else -1)))
+
+;; Decide the queue, once, under proc-reaper-mu. Linux has to prove pidfd works on
+;; this kernel before it is relied on, so it opens one for its own pid.
+(define (proc-xq-init!)
+  (unless proc-xq-kind
+    (set! proc-xq-kind
+      (guard (e (#t 'none))
+        (cond
+          ((and (eq? (sa-os-family) 'macos) proc-c-kqueue proc-c-kevent proc-c-kevent-wait)
+           (let ((kq (proc-c-kqueue)))
+             (cond ((< kq 0) 'none)
+                   (else
+                    (set! proc-xq-fd kq)
+                    (if (proc-kevent-change! 0 proc-EVFILT-USER (bitwise-ior proc-EV-ADD proc-EV-CLEAR) 0)
+                        'kqueue
+                        (begin (proc-c-close kq) (set! proc-xq-fd -1) 'none))))))
+          ((and (eq? (sa-os-family) 'linux) proc-c-epoll-create1 proc-c-epoll-ctl
+                proc-c-epoll-wait proc-c-eventfd proc-c-fd-read proc-c-fd-write proc-c-getpid
+                (let ((fd (proc-pidfd-open (proc-c-getpid))))
+                  (and (>= fd 0) (begin (proc-c-close fd) #t))))
+           (let ((ep (proc-c-epoll-create1 proc-O-CLOEXEC)))
+             (if (< ep 0)
+                 'none
+                 (let ((efd (proc-c-eventfd 0 (bitwise-ior proc-O-CLOEXEC proc-EFD-NONBLOCK))))
+                   (set! proc-xq-fd ep)
+                   (cond ((and (>= efd 0) (proc-epoll-change! proc-EPOLL-CTL-ADD efd))
+                          (set! proc-xq-wake efd)
+                          'epoll)
+                         (else
+                          (when (>= efd 0) (proc-c-close efd))
+                          (proc-c-close ep) (set! proc-xq-fd -1)
+                          'none))))))
+          (else 'none))))
+    (when (memq proc-xq-kind '(kqueue epoll))
+      (set! proc-xq-buf (sa-foreign-alloc (* proc-xq-nev 16 2))))))
+(define (proc-xq?) (memq proc-xq-kind '(kqueue epoll)))
+
+;; Watch PID's exit. -> a token for proc-xq-forget!, or #f when the kernel would
+;; not take it (the child is already gone, or no fd was free): the clock covers it.
+(define (proc-xq-watch! pid)
+  (guard (e (#t #f))
+    (case proc-xq-kind
+      ((kqueue)
+       (and (proc-kevent-change! pid proc-EVFILT-PROC
+                                 (bitwise-ior proc-EV-ADD proc-EV-ONESHOT) proc-NOTE-EXIT)
+            #t))
+      ((epoll)
+       (let ((fd (proc-pidfd-open pid)))
+         (cond ((< fd 0) #f)
+               ((proc-epoll-change! proc-EPOLL-CTL-ADD fd) fd)
+               (else (proc-c-close fd) #f))))
+      (else #f))))
+;; A NOTE_EXIT knote is one-shot and goes when the child does; a pidfd stays
+;; readable after the reap, so it leaves the set, or the wait would spin.
+(define (proc-xq-forget! token)
+  (when (and (eq? proc-xq-kind 'epoll) (fixnum? token))
+    (guard (e (#t #f))
+      (proc-epoll-change! proc-EPOLL-CTL-DEL token)
+      (proc-c-close token))))
+(define (proc-xq-kick!)
+  (guard (e (#t #f))
+    (case proc-xq-kind
+      ((kqueue) (proc-kevent-change! 0 proc-EVFILT-USER 0 proc-NOTE-TRIGGER))
+      ((epoll)
+       (let ((b (sa-foreign-alloc 8)))
+         (sa-foreign-set! 'unsigned-64 b 0 1)
+         (proc-c-fd-write proc-xq-wake b 8)
+         (sa-foreign-free b))))))
+;; Block until a watched child exits, a kick, or MS milliseconds (#f: no limit).
+;; A kick drains here, so it wakes exactly one wait.
+(define (proc-xq-wait! ms)
+  (case proc-xq-kind
+    ((kqueue)
+     (if ms
+         (let ((ts (sa-foreign-alloc 16)))
+           (sa-foreign-set! 'iptr ts 0 (quotient ms 1000))
+           (sa-foreign-set! 'iptr ts 8 (* 1000000 (remainder ms 1000)))
+           (proc-c-kevent-wait proc-xq-fd 0 0 proc-xq-buf proc-xq-nev ts)
+           (sa-foreign-free ts))
+         (proc-c-kevent-wait proc-xq-fd 0 0 proc-xq-buf proc-xq-nev 0)))
+    ((epoll)
+     (proc-c-epoll-wait proc-xq-fd proc-xq-buf proc-xq-nev (or ms -1))
+     (proc-c-fd-read proc-xq-wake proc-xq-buf 8))))
+
 (define (proc-reaper-kick!)
   (jolt-with-mutex proc-reaper-mu
     (set! proc-reaper-kicked? #t)
-    (condition-signal proc-reaper-cv)))
+    (if (proc-xq?) (proc-xq-kick!) (condition-signal proc-reaper-cv))))
 ;; The status the reaper took for ST, once: the caller records it and never asks
 ;; again. Called under ST's process mutex.
 (define (proc-reaped-take! st)
@@ -2551,9 +2712,13 @@
 (define (proc-reaper-add! p)
   (when (and proc-waitpid (not (proc-p-win-handle p)))
     (let ((start? (jolt-with-mutex proc-reaper-mu
-                    (set! proc-reaper-live (cons p proc-reaper-live))
-                    (set! proc-reaper-kicked? #t)
-                    (condition-signal proc-reaper-cv)
+                    (proc-xq-init!)
+                    (let ((token (proc-xq-watch! (proc-p-pid p))))
+                      (set! proc-reaper-live (cons (cons p token) proc-reaper-live))
+                      ;; a child the queue did not take is polled from now on
+                      (unless token
+                        (set! proc-reaper-kicked? #t)
+                        (if (proc-xq?) (proc-xq-kick!) (condition-signal proc-reaper-cv))))
                     (and (not proc-reaper-thread) (set! proc-reaper-thread #t) #t))))
       (when start? (fork-thread-dormant proc-reaper-loop))))
   p)
@@ -2570,23 +2735,40 @@
                   ((or (= rc 0) (and (< rc 0) (= err proc-EINTR))) #f)
                   ;; unwaitable: the next caller finds that out for itself
                   (else #t)))))))
+;; How long the next wait may last: not at all after a kick, without limit when
+;; every live child is on the exit queue (or there are none), else the clock's step.
+(define (proc-reaper-timeout step)
+  (cond (proc-reaper-kicked? 0)
+        ((null? proc-reaper-live) #f)
+        ((and (proc-xq?) (for-all cdr proc-reaper-live)) #f)
+        (else step)))
 (define (proc-reaper-loop)
+  ;; The signals every jolt thread blocks (see the fork guard in concurrency.ss).
+  ;; A dormant fork skips that guard, and a SIGTERM landing here would take its
+  ;; default action rather than reach the shutdown watcher.
+  (guard (e (#t #f))
+    (when jolt-sigmask-ok?
+      (let ((old (sa-foreign-alloc 128)))
+        (c-pthread-sigmask jolt-sig-block-how (jolt-signal-sigset) old)
+        (sa-foreign-free old))))
   (let loop ((step 1))
-    (let* ((live (jolt-with-mutex proc-reaper-mu
-                   (let wait ()
-                     (when (null? proc-reaper-live)
-                       (set! proc-reaper-kicked? #f)
-                       (jolt-condition-wait proc-reaper-cv proc-reaper-mu)
-                       (wait)))
-                   (unless proc-reaper-kicked?
-                     (jolt-condition-wait proc-reaper-cv proc-reaper-mu
-                       (make-time 'time-duration (* step 1000000) 0)))
-                   proc-reaper-live))
-           (done (filter (lambda (p) (guard (e (#t #t)) (proc-reaper-poll! p))) live))
+    (if (proc-xq?)
+        ;; a wait that fails is retried on the clock's longest step, never spun
+        (guard (e (#t (sleep (make-time 'time-duration (* proc-reaper-step-max 1000000) 0))))
+          (proc-xq-wait! (jolt-with-mutex proc-reaper-mu (proc-reaper-timeout step))))
+        (jolt-with-mutex proc-reaper-mu
+          (let ((ms (proc-reaper-timeout step)))
+            (cond ((eqv? ms 0))
+                  (ms (jolt-condition-wait proc-reaper-cv proc-reaper-mu
+                        (make-time 'time-duration (* ms 1000000) 0)))
+                  (else (jolt-condition-wait proc-reaper-cv proc-reaper-mu))))))
+    (let* ((live (jolt-with-mutex proc-reaper-mu proc-reaper-live))
+           (done (filter (lambda (e) (guard (x (#t #t)) (proc-reaper-poll! (car e)))) live))
            (kicked? (jolt-with-mutex proc-reaper-mu
                       (unless (null? done)
+                        (for-each (lambda (e) (proc-xq-forget! (cdr e))) done)
                         (set! proc-reaper-live
-                          (filter (lambda (p) (not (memq p done))) proc-reaper-live)))
+                          (filter (lambda (e) (not (memq e done))) proc-reaper-live)))
                       (let ((k proc-reaper-kicked?)) (set! proc-reaper-kicked? #f) k))))
       (loop (if (or kicked? (pair? done)) 1 (min proc-reaper-step-max (* step 2)))))))
 

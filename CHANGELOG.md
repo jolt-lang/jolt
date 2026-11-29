@@ -5,17 +5,6 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
-
-### Fixed
-
-- **A child process is reaped when it exits, even if nothing waits for it.**
-  A child that exited, or that `destroy` or `destroyForcibly` killed, stayed a
-  zombie until the program called `waitFor`, so a server that kills one child
-  per closed connection kept one zombie per connection. One daemon thread now
-  reaps every child on Unix, as the JDK's reaper does, and `waitFor`,
-  `exitValue` and `isAlive` still answer with the status it took.
-
 ## [0.8.32] - 2026-11-29
 
 `jolt.reload` brings clj-reload in, hot protocol calls are specialized at
@@ -177,6 +166,7 @@ fixes, mostly from a review of 0.8.31, and speedups: array and shift primitives,
 
 ### Fixed
 
+- A child process that exits or is destroyed is reaped right away, as the JDK does, instead of staying a zombie until `waitFor` (#1955).
 - **An untyped nil passed to a static whose overloads all take a primitive is
   "No matching method".** `(Character/isDigit (identity nil))`, `Math/max`,
   `Math/abs` and their kin raised a NullPointerException from the shim; the
