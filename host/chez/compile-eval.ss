@@ -1051,14 +1051,14 @@
             (ce-load-exception raw (let ((s (vector-ref w 0))) (and (string? s) s))
                                (car pos) (cdr pos)))))))
 
-;; eval of a def while a load runs a form (an eval in a def's value): Compiler.eval
-;; is re-entered, and a call in the evaluated def's value that throws names
-;; itself, ahead of the enclosing form's call. A throw that is not from one (a
-;; non-def form, which Compiler.eval runs as a fn) goes on as it is.
+;; Compiler.eval: a call in an evaluated def's value that throws raises a
+;; CompilerException at its own position, whether the eval is a REPL's, -e's,
+;; or one inside a def's value while a load runs (where it names itself ahead of
+;; the enclosing form's call). A throw that is not from one (a non-def form,
+;; which Compiler.eval runs as a fn) goes on as it is.
+(define (ce-run-eval-sited thunk) (ce-run-sited thunk raise-continuable))
 (define (ce-eval-sited form ns)
-  (if (jolt-eval-site-cell)
-      (ce-run-sited (lambda () (jolt-compile-eval-form form ns)) raise-continuable)
-      (jolt-compile-eval-form form ns)))
+  (ce-run-eval-sited (lambda () (jolt-compile-eval-form form ns))))
 
 (define ls-file-cells #f)
 (define (ls-file-name path)
@@ -1118,10 +1118,11 @@
                                       result
                                       ;; data readers run at the read, outside the wrap
                                       (let ((form (if drl (ldr-apply-readers form) form)))
-                                        (jolt-load-run-form w pos
-                                          (lambda ()
-                                            (ce-enter-unpositioned! form locate s k end path)
-                                            (jolt-compile-eval-form form (chez-current-ns))))))
+                                        (let ((run (lambda ()
+                                                     (ce-enter-unpositioned! form locate s k end path)
+                                                     (jolt-compile-eval-form form (chez-current-ns)))))
+                                          ;; no wrap: eval-string (a REPL entry) evaluates
+                                          (if w (jolt-load-run-form w pos run) (ce-run-eval-sited run)))))
                                   (if w (ce-advance s k j (car pos) (cdr pos)) pos))
                             result)))))))))))))
 

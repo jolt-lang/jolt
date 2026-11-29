@@ -129,7 +129,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Other top-level forms still report where they begin. A def evaluated by
   `eval` inside the value names its own failing call, and the report names the
   file (`*source-path*`, `NO_SOURCE_FILE` for `load-string`) as the JVM does.
-  This applies to `require`, `load-file` and `load-string`.
+  This applies to `require`, `load-file` and `load-string`, and an `eval` of
+  such a def anywhere (the REPL, nREPL, `-e`) raises the same CompilerException
+  at the call, as `Compiler.eval` does; an eval of any other form still raises
+  the throw itself.
 - **A protocol defined again after `remove-ns` starts with no extensions.**
   Extensions were filed under the protocol's name and outlived its namespace,
   so a namespace removed and loaded back (a reload) kept every `extend` its

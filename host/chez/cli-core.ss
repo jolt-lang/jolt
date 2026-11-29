@@ -347,7 +347,8 @@
                                           ;; the switched-to ns (jolt#… stdin ns-switch bug).
                                           (begin
                                             (ce-enter-unpositioned! form locate expr i end #f)
-                                            (jolt-compile-eval-form
+                                            ;; evaluated, as clojure.main -e does
+                                            (ce-eval-sited
                                               (maybe-quote-require-args form)
                                               (chez-current-ns)))))
                               result)))))))
