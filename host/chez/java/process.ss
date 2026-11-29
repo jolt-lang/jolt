@@ -1508,7 +1508,10 @@
               ((proc-win-close-handle) h)
               (vector-set! (jhost-state st) 11 #f))
             (values rc decoded err)))
-        (proc-waitpid-once (proc-p-pid st) #t))))
+        (let ((c (proc-reaped-take! st)))
+          (if c
+              (values (proc-p-pid st) c 0)
+              (proc-waitpid-once (proc-p-pid st) #t))))))
 
 ;; ProcessBuilder.start resolves the program before spawning and throws
 ;; IOException("…No such file or directory") when it can't be found; our shell
@@ -2396,7 +2399,7 @@
                                  hproc)))
                ;; No inherit latches: INHERIT here is real handle inheritance, so
                ;; there is no pump whose output waitFor has to join.
-               (make-jhost "process" pst)))))
+               (proc-reaper-add! (make-jhost "process" pst))))))
         (proc-spawn-fd-ok?
           ;; An INHERITED stream means the child writes jolt's real descriptors,
           ;; so anything jolt has buffered must land first to keep its order.
@@ -2416,7 +2419,7 @@
                                     (proc-in-stream child-stderr cerr proc-pipe-in-class)
                                     pid (box #f) (proc-pb-cmd self) (make-mutex)
                                     child-stdout child-stdin (box '()) (box #f))))
-                  (make-jhost "process" pst))))))
+                  (proc-reaper-add! (make-jhost "process" pst)))))))
         (else
           (call-with-values
             ;; Chez forks for this one, so the child inherits this thread's
@@ -2440,7 +2443,7 @@
                 (when (inherit? rin)  (proc-pump (current-input-port) child-stdin #t))
                 (when (inherit? rout) (set-box! latches (cons (proc-pump child-stdout (current-output-port) #f) (unbox latches))))
                 (when (inherit? rerr) (set-box! latches (cons (proc-pump child-stderr (current-error-port) #f) (unbox latches))))
-                (make-jhost "process" pst)))))))))
+                (proc-reaper-add! (make-jhost "process" pst))))))))))
 
 ;; Block until the process exits, caching and returning the decoded status. Any
 ;; INHERIT output pumps are joined first, so all forwarded output has landed by
@@ -2519,6 +2522,74 @@
     (for-each proc-latch-wait (unbox (proc-p-inherit-latches st)))
     code))
 
+;; --- the reaper ----------------------------------------------------------------
+;; The JDK reaps every child whether or not anyone waits; without this a child that
+;; exited or was destroyed stayed a zombie until waitFor. The thread only waitpids
+;; (under the process mutex) and parks the status in proc-reaped, which
+;; proc-status-once hands to the next caller, so it runs no jolt code and is forked
+;; dormant: spawning a child does not make the process multi-threaded.
+(define proc-reaper-mu (make-mutex))
+(define proc-reaper-cv (make-condition))
+(define proc-reaper-live '())                    ; unreaped Process jhosts
+(define proc-reaped (make-weak-eq-hashtable))    ; Process jhost -> decoded status
+(define proc-reaper-kicked? #f)
+(define proc-reaper-thread #f)
+(define proc-reaper-step-max 100)                ; ms
+(define (proc-reaper-kick!)
+  (jolt-with-mutex proc-reaper-mu
+    (set! proc-reaper-kicked? #t)
+    (condition-signal proc-reaper-cv)))
+;; The status the reaper took for ST, once: the caller records it and never asks
+;; again. Called under ST's process mutex.
+(define (proc-reaped-take! st)
+  (jolt-with-mutex proc-reaper-mu
+    (let ((c (hashtable-ref proc-reaped st #f)))
+      (when c (hashtable-delete! proc-reaped st))
+      c)))
+;; POSIX children only. A Windows child leaves no zombie, and its handle is
+;; closed by whoever reads its status (proc-status-once).
+(define (proc-reaper-add! p)
+  (when (and proc-waitpid (not (proc-p-win-handle p)))
+    (let ((start? (jolt-with-mutex proc-reaper-mu
+                    (set! proc-reaper-live (cons p proc-reaper-live))
+                    (set! proc-reaper-kicked? #t)
+                    (condition-signal proc-reaper-cv)
+                    (and (not proc-reaper-thread) (set! proc-reaper-thread #t) #t))))
+      (when start? (fork-thread-dormant proc-reaper-loop))))
+  p)
+;; #t once P needs no more polling: its exit is recorded, or reaped here now.
+(define (proc-reaper-poll! p)
+  (jolt-with-mutex (proc-p-mutex p)
+    (or (and (unbox (proc-p-exit-box p)) #t)
+        (call-with-values (lambda () (proc-waitpid-once (proc-p-pid p) #t))
+          (lambda (rc decoded err)
+            (cond ((and decoded (= rc (proc-p-pid p)))
+                   (jolt-with-mutex proc-reaper-mu (hashtable-set! proc-reaped p decoded))
+                   #t)
+                  ;; running, or interrupted: poll again
+                  ((or (= rc 0) (and (< rc 0) (= err proc-EINTR))) #f)
+                  ;; unwaitable: the next caller finds that out for itself
+                  (else #t)))))))
+(define (proc-reaper-loop)
+  (let loop ((step 1))
+    (let* ((live (jolt-with-mutex proc-reaper-mu
+                   (let wait ()
+                     (when (null? proc-reaper-live)
+                       (set! proc-reaper-kicked? #f)
+                       (jolt-condition-wait proc-reaper-cv proc-reaper-mu)
+                       (wait)))
+                   (unless proc-reaper-kicked?
+                     (jolt-condition-wait proc-reaper-cv proc-reaper-mu
+                       (make-time 'time-duration (* step 1000000) 0)))
+                   proc-reaper-live))
+           (done (filter (lambda (p) (guard (e (#t #t)) (proc-reaper-poll! p))) live))
+           (kicked? (jolt-with-mutex proc-reaper-mu
+                      (unless (null? done)
+                        (set! proc-reaper-live
+                          (filter (lambda (p) (not (memq p done))) proc-reaper-live)))
+                      (let ((k proc-reaper-kicked?)) (set! proc-reaper-kicked? #f) k))))
+      (loop (if (or kicked? (pair? done)) 1 (min proc-reaper-step-max (* step 2)))))))
+
 ;; Non-blocking liveness poll (reaps and caches on exit). An unwaitable child is
 ;; reported dead AND has its status cached, so a waitFor after it cannot go looking
 ;; for a child that will never be there.
@@ -2551,7 +2622,8 @@
       (proc-kill
        (proc-kill (proc-p-pid st) sig)
        (when (or (= sig proc-SIGTERM) (= sig proc-SIGKILL))
-         (set-box! (proc-p-signalled st) (+ 128 sig))))
+         (set-box! (proc-p-signalled st) (+ 128 sig)))
+       (proc-reaper-kick!))
       (else #f)))
   st)
 

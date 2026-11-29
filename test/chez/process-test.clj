@@ -1243,6 +1243,21 @@
                   (catch Exception _ :threw))])
           [3 "x\n" :threw])
 
+;; A child nobody waits for is reaped anyway, as the JDK does, and its status is
+;; still there for a later waitFor. A zombie answers kill -0, so a reaped child is
+;; one that kill -0 stops finding.
+(defn- reaped? [pid]
+  (loop [n 0]
+    (cond (not (pid-alive? pid)) true
+          (< n 40) (do (Thread/sleep 50) (recur (inc n)))
+          :else false)))
+(check-eq "a child is reaped without waitFor, killed or exited by itself"
+          (let [killed (.start (java.lang.ProcessBuilder. ["sleep" "100"]))
+                exited (.start (java.lang.ProcessBuilder. ["sh" "-c" "exit 3"]))]
+            (.destroy killed)
+            [(reaped? (.pid killed)) (reaped? (.pid exited)) (.waitFor killed) (.exitValue exited)])
+          [true true 143 3])
+
 ;; Closing a child's stdout under a thread blocked reading it ends the read with
 ;; EOF, as the JVM's does (it prints -1). With the readiness poller loaded, the
 ;; thread waits on it, and close never woke that wait, so the read hung.
