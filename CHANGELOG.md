@@ -121,6 +121,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **An untyped nil passed to a static whose overloads all take a primitive is
+  "No matching method".** `(Character/isDigit (identity nil))`, `Math/max`,
+  `Math/abs` and their kin raised a NullPointerException from the shim; the
+  JVM's Reflector never matches nil to a primitive parameter and raises an
+  IllegalArgumentException. A static with a single overload at that count still
+  unboxes and raises the NullPointerException, as on the JVM (#1928).
+
 - **A protocol defined again after `remove-ns` starts with no extensions.**
   Extensions were filed under the protocol's name and outlived its namespace,
   so a namespace removed and loaded back (a reload) kept every `extend` its

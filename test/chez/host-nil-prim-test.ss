@@ -1,0 +1,77 @@
+;; A nil where every overload of a static takes a primitive fits none of them,
+;; so the Reflector refuses the call: (Character/isDigit (identity nil)) is
+;; "No matching method isDigit found taking 1 args", an IllegalArgumentException,
+;; where the shims answered a NullPointerException (jolt#1928).
+;;
+;; What this pins, over the registries as the runtime leaves them:
+;;
+;;   - every row of host-static-nil-prim-rows (host-static.ss) names a member
+;;     registered at that argument count, so the table cannot rot into rows for
+;;     members that moved or were renamed
+;;   - each row's member, called from compiled code with an untyped nil at each
+;;     of its positions, raises the Reflector's exception and message
+;;   - a member with one overload at the count keeps the JVM's NullPointerException
+;;
+;; Loads the runtime through compile-eval.ss (gate-boot.ss).
+;;   chez --script test/chez/host-nil-prim-test.ss
+(import (chezscheme))
+(load "host/chez/gate-boot.ss")
+(lazy-shims-load-all!)
+
+(define total 0) (define fails 0)
+(define (ok name pred)
+  (set! total (+ total 1))
+  (unless pred (set! fails (+ fails 1)) (printf "FAIL: ~a\n" name)))
+(define (ev source) (jolt-compile-eval source "user"))
+
+;; vars, so the compiler types neither argument and the call is the Reflector's
+(ev "(def n nil)")
+(ev "(def z 0)")
+;; what a call answers or raises, as a string
+(define (outcome form)
+  (ev (string-append "(try (pr-str " form ") (catch Throwable t (str (.getName (class t)) \": \" (ex-message t))))")))
+(define (refusal member n)
+  (string-append "java.lang.IllegalArgumentException: No matching method " member
+                 " found taking " (number->string n) " args"))
+(define (npe? s) (and (string? s) (> (string-length s) 30)
+                      (string=? (substring s 0 30) "java.lang.NullPointerException")))
+
+(for-each
+  (lambda (r)
+    (let* ((key (car r)) (m (cadr r)) (n (caddr r)) (ps (cdddr r))
+           (h (hashtable-ref class-statics-tbl key #f))
+           (f (and h (hashtable-ref h m #f))))
+      (ok (format "row ~a/~a names nothing registered at ~a args" key m n)
+          (and (procedure? f) (host-arity-ok? f n #f)))
+      (when (procedure? f)
+        (for-each
+          (lambda (i)
+            (let* ((args (let loop ((j 0) (acc '()))
+                           (if (= j n) (reverse acc) (loop (+ j 1) (cons (if (= j i) " n" " z") acc)))))
+                   (form (apply string-append "(" key "/" m args))
+                   (got (outcome (string-append form ")"))))
+              (ok (format "~a) refuses nil at position ~a: ~a" form i got)
+                  (equal? got (refusal m n)))))
+          ps))))
+  host-static-nil-prim-rows)
+
+;; the report's cases, through the FQN as well as the simple name
+(ok "java.lang.Character/isDigit nil"
+    (equal? (outcome "(java.lang.Character/isDigit n)") (refusal "isDigit" 1)))
+(ok "Character/toString nil" (equal? (outcome "(Character/toString n)") (refusal "toString" 1)))
+(ok "Math/max nil second" (equal? (outcome "(Math/max 1 n)") (refusal "max" 2)))
+(ok "a local bound to nil" (equal? (outcome "(let [f (fn [x] (Character/isLetter x))] (f n))")
+                                   (refusal "isLetter" 1)))
+;; one overload at the count: the JVM compiler resolves it, and the unbox fails
+(ok "Character/valueOf nil stays an NPE" (npe? (outcome "(Character/valueOf n)")))
+(ok "Character/isAlphabetic nil stays an NPE" (npe? (outcome "(Character/isAlphabetic n)")))
+(ok "Long/numberOfLeadingZeros nil stays an NPE" (npe? (outcome "(Long/numberOfLeadingZeros n)")))
+;; and a guarded member still answers, at its own arities only
+(ok "Character/isDigit \\7" (equal? (outcome "(Character/isDigit \\7)") "true"))
+(ok "Character/isDigit through a var" (equal? (outcome "(let [c \\x] (Character/isDigit (identity c)))") "false"))
+(ok "Character/digit \\7 10" (equal? (outcome "(Character/digit \\7 10)") "7"))
+(ok "Math/max 1 2" (equal? (outcome "(Math/max z 2)") "2"))
+(ok "Math/max keeps its arity" (not (host-arity-ok? (host-static-ref "Math" "max") 3 #f)))
+
+(printf "host nil-primitive gate: ~a/~a passed\n" (- total fails) total)
+(exit (if (zero? fails) 0 1))

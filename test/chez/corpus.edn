@@ -195,6 +195,10 @@
   {:suite "interop / File" :label "a File wraps its path and getName is the last segment" :expected "[\"/tmp/a/b.txt\" \"b.txt\"]" :actual "(let [f (java.io.File. \"/tmp/a/b.txt\")] [(.getPath f) (.getName f)])" :portability :jvm}
   {:suite "interop / Integer statics" :label "the int bounds" :expected "[2147483647 -2147483648]" :actual "[Integer/MAX_VALUE Integer/MIN_VALUE]" :portability :jvm}
   {:suite "interop / Character predicates" :label "isDigit / isLetter / isLetterOrDigit / case" :expected "[[true false] [true false] [true true false] [true false] [true false]]" :actual "[(mapv (fn [c] (Character/isDigit c)) [\\5 \\a]) (mapv (fn [c] (Character/isLetter c)) [\\a \\5]) (mapv (fn [c] (Character/isLetterOrDigit c)) [\\a \\5 \\-]) (mapv (fn [c] (Character/isUpperCase c)) [\\A \\a]) (mapv (fn [c] (Character/isLowerCase c)) [\\a \\A])]" :portability :jvm}
+  ;; nil never fits a primitive parameter, so a static whose overloads at that count
+  ;; all take one refuses an untyped nil as no matching method (#1928); a static
+  ;; with ONE overload there is resolved by the compiler and unboxes the nil.
+  {:suite "interop / Character predicates" :label "an untyped nil fits no primitive overload: IllegalArgumentException, not NullPointerException" :expected "[\"No matching method isDigit found taking 1 args\" \"No matching method toString found taking 1 args\" \"No matching method digit found taking 2 args\" \"No matching method max found taking 2 args\" \"No matching method abs found taking 1 args\" :npe]" :actual "(let [n (identity nil) m (fn [f] (try (f) (catch IllegalArgumentException e (.getMessage e)) (catch NullPointerException e :npe)))] [(m #(Character/isDigit n)) (m #(Character/toString n)) (m #(Character/digit n 10)) (m #(Math/max 1 n)) (m #(Math/abs n)) (m #(Character/valueOf n))])" :portability :jvm}
   ;; Character.getType is the Unicode general category as the JVM's constant. Chez's
   ;; char-general-category is that same property, so every category maps; 17 is
   ;; unused on the JVM too. A surrogate is not a char on this host, so the int
