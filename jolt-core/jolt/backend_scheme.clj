@@ -243,8 +243,10 @@
             s (binding [*eval-site-at* k *eval-site-used* (or used *eval-site-used*)
                         *eval-site-init* (if def? (:init node) *eval-site-init*)] (emit-unsited node))]
         (cond (and used (not @used)) s
-              ;; the outermost (a def): a top-level form's run starts its box at 0;
-              ;; a def's value: what follows it is the def's own, which cannot throw
+              ;; a top-level def: its run's box starts at its site (compile-eval.ss
+              ;; ce-form-site)
+              (and def? (zero? *eval-site-at*)) s
+              ;; the outermost, and a def's value: what follows is the def's own
               (or (zero? *eval-site-at*) (identical? node *eval-site-init*))
               (str "(begin (jolt-eval-site-in " k ") " s ")")
               :else (str "(jolt-eval-site-out " *eval-site-at* " (begin (jolt-eval-site-in " k ") " s "))")))

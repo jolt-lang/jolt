@@ -557,13 +557,31 @@
       (jolt-ce-emit node)
       (dyn-with-frame (list (cons jolt-ce-eval-sites-cell #t))
                       (lambda () (jolt-ce-emit node)))))
+;; A top-level def's own site (its DefExpr wrap), which its run's box starts at
+;; instead of the back end recording it: negated, as a def's site is (backend
+;; emit). 0 for anything else. Set as a sited form compiles, read as it runs.
+(define ce-form-site (make-thread-parameter 0))
+(define ce-kw-op (keyword #f "op"))
+(define ce-kw-def (keyword #f "def"))
+(define ce-kw-eval-site (keyword #f "eval-site"))
+(define ce-kw-line (keyword #f "line"))
+(define ce-kw-column (keyword #f "column"))
+(define (ce-def-site node)
+  (let ((p (and (eq? (jolt-get node ce-kw-op jolt-nil) ce-kw-def)
+                (jolt-get node ce-kw-eval-site jolt-nil))))
+    (if (pmap? p)
+        (let ((l (jolt-get p ce-kw-line jolt-nil)) (c (jolt-get p ce-kw-column jolt-nil)))
+          (if (and (fixnum? l) (fixnum? c)) (fx- 0 (fx+ (fx* l 65536) (fxmin c 65535))) 0))
+        0)))
 (define (jolt-analyze-emit-form form ns)
-  (let ((emit (if (jolt-eval-site-armed) jolt-ce-emit-sited jolt-ce-emit)))
+  (let* ((armed (jolt-eval-site-armed))
+         (emit (if armed jolt-ce-emit-sited jolt-ce-emit)))
    (parameterize ((jolt-eval-site-armed #f))
     (let* ((ctx (make-analyze-ctx ns))
            ;; the form runs as soon as it compiles (hc-late-bound-namespace?)
            (node (parameterize ((hc-compiling-to-run #t)) (jolt-ce-analyze ctx form))))
       (jolt-check-node! node)
+      (when armed (ce-form-site (ce-def-site node)))
       (cond
         ((hc-compiler-direct-linking?) (jolt-direct-link-emit node ctx emit))
         ;; guarded inlining stashes and splices on the back end's unit, the one
@@ -856,10 +874,10 @@
                           (jolt-eval-with-source scm form (or outer form) ns)
                           (eval (read (open-input-string scm)) (interaction-environment)))))
               (run (if (jolt-eval-site-armed)
-                       ;; each sited form's run starts at no site: the outermost
-                       ;; record (a def's) sets it without putting anything back
+                       ;; each sited form's run starts at its def's site (none for
+                       ;; another form), which the back end does not record
                        (lambda () (parameterize ((jolt-eval-site-armed #f))
-                                    (let ((c (jolt-eval-site-cell))) (when c (set-box! c 0)))
+                                    (let ((c (jolt-eval-site-cell))) (when c (set-box! c (ce-form-site))))
                                     (run0)))
                        run0)))
          (if cap
