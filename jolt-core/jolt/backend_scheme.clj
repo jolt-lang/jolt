@@ -217,7 +217,7 @@
 ;; site before its operands run, so an operand that throws first names itself,
 ;; as an argument does in Compiler.eval, and puts the enclosing node's back when
 ;; it returns: a throw leaves the innermost unfinished one for the load's
-;; CompilerException (compile-eval.ss ce-run-sited, register 12). A site is one
+;; CompilerException (compile-eval.ss jolt-eval-site-in/-out). A site is one
 ;; fixnum, line*65536+col, and *eval-site-at* the enclosing one (0: none); a node
 ;; at its enclosing node's position records nothing, which a macro's expansion
 ;; and a form eval'd with no position of its own mostly are. Each record costs
@@ -246,10 +246,8 @@
               ;; the outermost (a def): a top-level form's run starts its box at 0;
               ;; a def's value: what follows it is the def's own, which cannot throw
               (or (zero? *eval-site-at*) (identical? node *eval-site-init*))
-              (str "(begin (set-virtual-register! 12 " k ") " s ")")
-              :else (let [t (fresh-label "_es$")]
-                      (str "(let ((" t " (begin (set-virtual-register! 12 " k ") " s ")))"
-                           " (set-virtual-register! 12 " *eval-site-at* ") " t ")"))))
+              (str "(begin (jolt-eval-site-in " k ") " s ")")
+              :else (str "(jolt-eval-site-out " *eval-site-at* " (begin (jolt-eval-site-in " k ") " s "))")))
       (emit-unsited node))))
 (defn- emit-plain [node]
   (let [s (if (and *tail?* (not (tail-transparent? node)))
