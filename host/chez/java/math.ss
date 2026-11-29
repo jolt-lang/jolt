@@ -668,8 +668,6 @@
   (or (and (jfloat? x) (nan? (jfloat-fl x))
            (jolt-with-mutex sig-float-mu (hashtable-ref sig-float-bits x #f)))
       (flt->raw-bits (to-flonum x))))
-(define (jolt-float->raw-int-bits x)
-  (unsigned->signed (jolt-float-raw-bits x jolt-float->flonum) 32))
 (define (jolt-int-bits->float n)
   (flt-bits->jfloat (modulo (exact (jolt-need-num n)) (expt 2 32))))
 
