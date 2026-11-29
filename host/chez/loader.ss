@@ -1601,7 +1601,27 @@
 ;; ordinary namespace carries no extra file — and it is DELETED when a recompile
 ;; reads nothing, since it is named by the own hash and a stale one would
 ;; otherwise still be found under an unchanged source.
-(define (aot-res-sidecar base) (string-append base ".res"))
+;;
+;; It is named by where the source was found as well as by the own hash. The
+;; paths in it are this copy's reads, in this copy's tree. Another copy of the
+;; same bytes (a second checkout, another git pin of the same library) reads its
+;; own files, but under the own hash alone it was handed the first copy's list:
+;; it folded the digests of files it never read, which hadn't changed, and its
+;; key landed on the first copy's .so, so an edit to its own resource moved
+;; nothing. Only a namespace that reads something has a list, so every other
+;; artifact is still shared from any directory, and a reader's .so was already
+;; specific to its tree through the paths the fold mixes in.
+(define (aot-res-location file)
+  (if (or (not file)
+          (ldr-absolute-path? file)
+          (embedded-resource-ref file)
+          (jar-path-split file))
+      (or file "")
+      (string-append (jolt-user-dir) "/" file)))
+(define (aot-res-sidecar base file)
+  (string-append base "-at"
+                 (number->string (aot-bytes-hash (string->utf8 (aot-res-location file))) 16)
+                 ".res"))
 (define (aot-write-res-list! path paths)
   (if (null? paths)
       (guard (e (else #f)) (delete-file path #f))
@@ -1726,7 +1746,8 @@
 (define (aot-res-digest name own)
   (or (hashtable-ref aot-res-digest-memo name #f)
       (let ((d (aot-res-fold (aot-read-dep-list
-                               (aot-res-sidecar (aot-base-for-own name own))))))
+                               (aot-res-sidecar (aot-base-for-own name own)
+                                                (aot-own-file name))))))
         (jolt-with-mutex ldr-tbl-mu (hashtable-set! aot-res-digest-memo name d))
         d)))
 
@@ -1800,6 +1821,11 @@
       (hashtable-set! aot-own-key-memo name (vector key file stamp))
       (when (and prev (not (string=? (vector-ref prev 0) key)))
         (aot-drop-derived-memos!)))))
+;; The file NAME's own key was read from (where this run finds it), for the
+;; sidecars named by location as well as by key.
+(define (aot-own-file name)
+  (let ((m (hashtable-ref aot-own-key-memo name #f)))
+    (or (and m (vector-ref m 1)) (find-ns-file name))))
 (define (aot-forget-own-key! name)
   (when (hashtable-ref aot-own-key-memo name #f)
     (jolt-with-mutex ldr-tbl-mu
@@ -2136,7 +2162,7 @@
               (let* ((deps (filter aot-cacheable-file (vector-ref sink 0)))
                      (res (vector-ref res-sink 0))
                      (obase (aot-base-for-own name own)))
-                (aot-write-sidecars! name own obase deps res)
+                (aot-write-sidecars! name file own obase deps res)
                 (aot-publish-when-readers-settle!
                   name (lambda () (aot-publish-artifact! name own deps res captured stamps))))
               (aot-info (string-append "nothing captured for " name ", not caching")))
@@ -2145,8 +2171,8 @@
           (aot-settle! name)))
       (jolt-with-mutex ldr-tbl-mu (hashtable-delete! aot-open-compiles name)))))
 ;; Everything a later run reads back BEFORE it can compute the full key: the
-;; sidecars are named by the own hash alone.
-(define (aot-write-sidecars! name own obase deps res)
+;; sidecars are named by the own hash (and the .res by location too).
+(define (aot-write-sidecars! name file own obase deps res)
   ;; the dep list this namespace assumed inert when its key was computed (or when
   ;; its previous artifact was written), which the .cti below records
   (let ((assumed (aot-assumed-inert name own)))
@@ -2154,7 +2180,7 @@
     ;; only means nothing is cached this run
     (guard (e (else #f)) (aot-mkdir-p (path-parent obase)))
     (aot-write-dep-list! (aot-dep-sidecar obase) deps)
-    (aot-write-res-list! (aot-res-sidecar obase) res)
+    (aot-write-res-list! (aot-res-sidecar obase file) res)
     ;; ...and the compile-time-relevance flag that lets a later run skip an
     ;; inert dependency (aot-narrow?). Only computed/kept when narrowing is
     ;; in force; a missing sidecar reads as "unknown" and stays conservative.
@@ -2406,7 +2432,7 @@
       (let* ((obase (aot-base-for-own name own))
             (deps (aot-read-dep-list (aot-dep-sidecar obase)))
             (assumed (aot-assumed-inert name own))
-            (base (aot-base-full name own deps (aot-read-dep-list (aot-res-sidecar obase))))
+            (base (aot-base-full name own deps (aot-read-dep-list (aot-res-sidecar obase file))))
             (so (string-append base ".so"))
             ;; deps the key is folding as a constant only because their current flag
             ;; is missing and the recorded assumption says inert — the ones a HIT

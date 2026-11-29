@@ -1233,6 +1233,36 @@ else
 fi
 rm -rf "$re"
 
+# --- (aj) two copies of one source keep their own resource reads -------------
+# Two checkouts (or two git pins) of a library whose namespace has the same
+# bytes in both but bakes in a resource that differs. The list of files a compile
+# read used to be named by the source hash alone, so the copy that compiled last
+# owned it: the other copy folded digests of files it never read, landed on that
+# copy's .so, and an edit to its own resource changed nothing.
+aj="$(mktemp -d)"
+for p in b c; do
+  mkdir -p "$aj/$p/src/twin" "$aj/$p/resources"
+  echo '{:paths ["src" "resources"]}' > "$aj/$p/deps.edn"
+  printf '(ns twin.core (:require [clojure.java.io :as io]))\n(defmacro baked [] (slurp (io/resource "twin.edn")))\n(def value (baked))\n' > "$aj/$p/src/twin/core.clj"
+done
+printf 'b1' > "$aj/b/resources/twin.edn"
+printf 'c1' > "$aj/c/resources/twin.edn"
+ajrun() {
+  JOLT_AOT_CACHE=1 JOLT_AOT_ASYNC=0 JOLT_CACHE_DIR="$aj/cache" JOLT_QUIET=1 "$jolt" -e "
+    (require 'jolt.deps)
+    (jolt.deps/add-deps {:deps {'twin/twin {:local/root \"$aj/$1\"}}})
+    (require 'twin.core) (println twin.core/value)" 2>>"$errlog" | tail -1
+}
+aj_b1="$(ajrun b)"; aj_c1="$(ajrun c)"
+printf 'b2' > "$aj/b/resources/twin.edn"
+aj_b2="$(ajrun b)"; aj_c2="$(ajrun c)"
+if [ "$aj_b1 $aj_c1 $aj_b2 $aj_c2" = "b1 c1 b2 c1" ]; then
+  echo "PASS: (aj) two copies of one source keep their own resource reads"; pass=$((pass+1)); : > "$errlog"
+else
+  echo "FAIL: (aj) copies: got '$aj_b1 $aj_c1 $aj_b2 $aj_c2' (want 'b1 c1 b2 c1')"; fails=$((fails+1)); show_stderr
+fi
+rm -rf "$aj"
+
 # Phase 4 (cold-vs-warm speedup) lives in aot-cache-perf.sh — a timing
 # measurement doesn't belong in this deterministic correctness gate.
 

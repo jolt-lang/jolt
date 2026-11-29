@@ -165,6 +165,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   so a namespace removed and loaded back (a reload) kept every `extend` its
   source no longer had: `satisfies?` said true and the old method still ran.
   Re-evaluating `defprotocol` in place still keeps them, as on the JVM.
+- **Two copies of a library no longer share one AOT build when a resource they
+  read differs.** A namespace whose macro reads a file at compile time records
+  those reads, and the record was named by the source hash alone. So a second
+  checkout or another git pin with the same source loaded the first copy's
+  build, compiled from the first copy's resource, and an edit to its own
+  resource changed nothing. The record is now kept per source location; a
+  namespace that reads nothing still shares its build from any directory.
 - **An unresolved bare symbol at the top level is reported on its own line.**
   `zzz` alone on line 5 of a file was reported at the form before it, since a
   symbol carries no position; the loader now records where the form starts.
