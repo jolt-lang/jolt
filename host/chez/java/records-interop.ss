@@ -624,12 +624,55 @@
 (define (method-overload-entry cls method arg-classes)
   (let ((m (method-sig-pick cls method #t arg-classes)))
     (cond ((vector? m)
-           (hashtable-ref method-overload-entries (sig-entry-key cls method (vector-ref m 2)) jolt-nil))
+           (let ((key (sig-entry-key cls method (vector-ref m 2)))
+                 (d2f (sig-d2f-suffix (vector-ref m 2) (seq->list (jolt-seq arg-classes)))))
+             (or (and d2f (hashtable-ref method-overload-entries (string-append key d2f) #f))
+                 (hashtable-ref method-overload-entries key jolt-nil))))
           ((and (not m) (sig-all-ref-classes? arg-classes))
            (hashtable-ref method-overload-entries
                           (sig-reflect-key cls method (length (seq->list (jolt-seq arg-classes))))
                           jolt-nil))
           (else jolt-nil))))
+;; A float parameter the compiler hands a primitive double narrows it unchecked
+;; (d2f), where any other argument is boxed and range-checked (RT.floatCast,
+;; math.ss jolt-unbox-float). The suffix names the positions of such parameters,
+;; " d2f01" for both of compare's, and a sig registers an entry under it for each
+;; set it answers (float-d2f-entries); #f when no float parameter gets a double.
+(define (sig-d2f-suffix ps as)
+  (let loop ((ps ps) (as as) (i 0) (acc '()))
+    (cond ((or (null? ps) (null? as))
+           (and (pair? acc)
+                (apply string-append " d2f" (map number->string (reverse acc)))))
+          ((and (string=? (car ps) "float") (equal? (car as) "double"))
+           (loop (cdr ps) (cdr as) (+ i 1) (cons i acc)))
+          (else (loop (cdr ps) (cdr as) (+ i 1) acc)))))
+;; Each float-parameter static of cls: its signature, and the "(d2f<positions>)"
+;; member for each set of float parameters a primitive double can fill
+(define (float-d2f-entries cls short rows)
+  (for-each
+   (lambda (row)
+     (let* ((name (car row)) (member (cadr row)) (ret (caddr row)) (ps (cadddr row))
+            (fpos (let loop ((ps ps) (i 0) (acc '()))
+                    (cond ((null? ps) (reverse acc))
+                          ((string=? (car ps) "float") (loop (cdr ps) (+ i 1) (cons i acc)))
+                          (else (loop (cdr ps) (+ i 1) acc)))))
+            (key (sig-entry-key cls name ps)))
+       (register-static-method! cls name ps ret)
+       (unless (string=? member name) (hashtable-set! method-overload-entries key member))
+       (for-each
+        (lambda (set)
+          (let ((digits (apply string-append (map number->string set))))
+            (hashtable-set! method-overload-entries (string-append key " d2f" digits)
+                            (string-append member "(d2f" digits ")"))))
+        ;; the nonempty subsets of the float positions, in order
+        (let subsets ((xs fpos))
+          (if (null? xs)
+              '()
+              (let ((rest (subsets (cdr xs))))
+                (append (list (list (car xs)))
+                        (map (lambda (r) (cons (car xs) r)) rest)
+                        rest)))))))
+   rows))
 ;; A static call no overload fits goes through the Reflector, which picks by the
 ;; arguments' runtime classes (after widening an Integer to a Long and a Float to
 ;; a Double) and refuses the rest. When every argument has a class the compiler
@@ -1422,6 +1465,17 @@
 (register-static-rows! "java.lang.Long" '(("parseLong" "JS" "JSI")))
 (register-static-rows! "java.lang.Double" '(("parseDouble" "DS")))
 (register-static-rows! "java.lang.Float" '(("parseFloat" "FS")))
+;; Float's statics over float parameters (math.ss float-member): (name member
+;; return params). valueOf(float) has its own member, since the shim named
+;; valueOf is the Reflector's.
+(float-d2f-entries "java.lang.Float" "Float"
+ '(("isNaN" "isNaN" "boolean" ("float")) ("isInfinite" "isInfinite" "boolean" ("float"))
+   ("isFinite" "isFinite" "boolean" ("float")) ("toString" "toString" "java.lang.String" ("float"))
+   ("compare" "compare" "int" ("float" "float")) ("floatToIntBits" "floatToIntBits" "int" ("float"))
+   ("floatToRawIntBits" "floatToRawIntBits" "int" ("float"))
+   ("sum" "sum" "float" ("float" "float")) ("max" "max" "float" ("float" "float"))
+   ("min" "min" "float" ("float" "float")) ("hashCode" "hashCode" "int" ("float"))
+   ("valueOf" "valueOf(float)" "java.lang.Float" ("float"))))
 (for-each (lambda (p) (register-static-method! "java.lang.Integer" "valueOf" p "java.lang.Integer"))
           '(("java.lang.String") ("int") ("java.lang.String" "int")))
 (register-static-method! "java.lang.Character" "valueOf" '("char") "java.lang.Character")
