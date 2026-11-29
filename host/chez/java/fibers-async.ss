@@ -75,7 +75,11 @@
 ;; region is protected by the same mechanism as every other lock in the runtime
 ;; rather than by a second one bolted onto this path.
 (define (jolt-chan-lock! ch) (jolt-lock! (async-chan-mu ch)))
-(define (jolt-chan-unlock! ch) (jolt-unlock! (async-chan-mu ch)))
+;; and runs the on-caller? callbacks the op's deliveries owe (async.ss ac-locked)
+(define (jolt-chan-unlock! ch)
+  (let ((d (ac-take-owed!)))
+    (jolt-unlock! (async-chan-mu ch))
+    (unless (eqv? d 0) (ac-run-owed! d))))
 
 (define (jolt-chan-locked-give! ch v)
   (if (async-chan-xrf ch)
@@ -98,9 +102,8 @@
   (jolt-chan-lock! ch)
   (let ((r (ac-poll!/locked ch)))
     (if (eq? r ac-poll-empty)
-        (let ((h (jolt-fiber-waiter (jolt-current-fiber))))
-          (async-chan-alt-takers-set! ch (append (async-chan-alt-takers ch) (list h)))
-          (ac-notify! ch)
+        (let ((h (begin (ac-check-pending/unlock! ch #f) (jolt-fiber-waiter (jolt-current-fiber)))))
+          (ac-add-taker! ch h)
           (if (vector-ref (alt-handler-mailbox h) 0)
               (let ((v (vector-ref (alt-handler-mailbox h) 1)))
                 (jolt-chan-unlock! ch)
@@ -130,10 +133,8 @@
       ((eq? r 'ok) (jolt-chan-unlock! ch) #t)
       ((eq? r 'closed) (jolt-chan-unlock! ch) #f)
       (else
-       (let ((h (jolt-fiber-waiter (jolt-current-fiber))))
-         (async-chan-alt-putters-set! ch
-           (append (async-chan-alt-putters ch) (list (cons h v))))
-         (ac-notify! ch)
+       (let ((h (begin (ac-check-pending/unlock! ch #t) (jolt-fiber-waiter (jolt-current-fiber)))))
+         (ac-add-putter! ch h v)
            (if (vector-ref (alt-handler-mailbox h) 0)
                (let ((ok (vector-ref (alt-handler-mailbox h) 1)))
                  (jolt-chan-unlock! ch)
@@ -149,12 +150,7 @@
 ;; Take a claimed (dead) handler off CH's waiter list. ac-notify! would drop it
 ;; on its next pass anyway; this keeps an interrupted op from leaving it there
 ;; until then.
-(define (jolt-fiber-drop-waiter! ch h put?)
-  (jolt-with-mutex (async-chan-mu ch)
-    (if put?
-        (async-chan-alt-putters-set! ch
-          (remp (lambda (hp) (eq? (car hp) h)) (async-chan-alt-putters ch)))
-        (async-chan-alt-takers-set! ch (remq h (async-chan-alt-takers ch))))))
+(define (jolt-fiber-drop-waiter! ch h put?) (ac-drop! ch h put?))
 
 ;; The fiber wakeup strategy — alt-deliver! dispatches through this hook so
 ;; async.ss (loaded before fibers.ss) never forward-references a fiber
