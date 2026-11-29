@@ -66,6 +66,14 @@
 (ok "Character/valueOf nil stays an NPE" (npe? (outcome "(Character/valueOf n)")))
 (ok "Character/isAlphabetic nil stays an NPE" (npe? (outcome "(Character/isAlphabetic n)")))
 (ok "Long/numberOfLeadingZeros nil stays an NPE" (npe? (outcome "(Long/numberOfLeadingZeros n)")))
+;; a ^Character hint resolves the char overload, so the nil fails unboxing: the
+;; JVM compiler's NullPointerException, not the Reflector's refusal
+(ok "^Character nil to isDigit is an NPE" (npe? (outcome "(let [^Character c n] (Character/isDigit c))")))
+(ok "^Character nil to toString is an NPE" (npe? (outcome "(let [^Character c n] (Character/toString c))")))
+(ok "^Character nil to digit is an NPE" (npe? (outcome "(let [^Character c n] (Character/digit c 10))")))
+(ok "^Character \\7 to isDigit" (equal? (outcome "(let [^Character c \\7] (Character/isDigit c))") "true"))
+(ok "Character/isHighSurrogate nil is an NPE" (npe? (outcome "(Character/isHighSurrogate n)")))
+(ok "Double/isNaN nil is an NPE" (npe? (outcome "(Double/isNaN n)")))
 ;; and a guarded member still answers, at its own arities only
 (ok "Character/isDigit \\7" (equal? (outcome "(Character/isDigit \\7)") "true"))
 (ok "Character/isDigit through a var" (equal? (outcome "(let [c \\x] (Character/isDigit (identity c)))") "false"))

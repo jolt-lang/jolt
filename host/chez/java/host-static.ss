@@ -823,7 +823,19 @@
               (let* ((at? (lambda (n i) (let ((g (assv n guards))) (and g (memv i (cdr g)) #t))))
                      (g10 (at? 1 0)) (g20 (at? 2 0)) (g21 (at? 2 1))
                      (g30 (at? 3 0)) (g31 (at? 3 1)) (g32 (at? 3 2))
-                     (w (make-arity-wrapper-procedure
+                     (mask (procedure-arity-mask f))
+                     ;; a member of one fixed count is wrapped by a lambda of that
+                     ;; count, which has its mask already: no arity wrapper
+                     ;; between the call and the test
+                     (w (case mask
+                          ((2) (lambda (a)
+                                 (if (and g10 (jolt-nil? a)) (host-nil-prim-refuse member 1) (f a))))
+                          ((4) (lambda (a b)
+                                 (if (or (and g20 (jolt-nil? a)) (and g21 (jolt-nil? b)))
+                                     (host-nil-prim-refuse member 2)
+                                     (f a b))))
+                          (else
+                        (make-arity-wrapper-procedure
                           (case-lambda
                             ((a)
                              (if (and g10 (jolt-nil? a)) (host-nil-prim-refuse member 1) (f a)))
@@ -839,7 +851,7 @@
                              (if (host-nil-prim-hit? guards args)
                                  (host-nil-prim-refuse member (length args))
                                  (apply f args))))
-                          (procedure-arity-mask f) #f)))
+                          mask #f)))))
                 (hashtable-set! host-nil-prim-wrappers f (cons (cons rk w) known))
                 w))))))
 

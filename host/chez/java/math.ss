@@ -687,7 +687,16 @@
   (list (cons "compare" (lambda (a b) (jolt-double-compare a b)))
         (cons "doubleToLongBits" (lambda (x) (jolt-double->long-bits x)))
         (cons "doubleToRawLongBits" (lambda (x) (jolt-double->raw-long-bits x)))
-        (cons "longBitsToDouble" (lambda (n) (jolt-long-bits->double n)))))
+        (cons "longBitsToDouble" (lambda (n) (jolt-long-bits->double n)))
+        ;; sum/max/min(double, double), hashCode(double): one overload each
+        (cons "sum" (lambda (a b) (fl+ (jolt-unbox-double a) (jolt-unbox-double b))))
+        (cons "max" (lambda (a b) (jolt-math-max (jolt-unbox-double a) (jolt-unbox-double b))))
+        (cons "min" (lambda (a b) (jolt-math-min (jolt-unbox-double a) (jolt-unbox-double b))))
+        (cons "hashCode" (lambda (a) (let ((u (bitwise-and (jolt-double->long-bits (jolt-unbox-double a))
+                                                           #xFFFFFFFFFFFFFFFF)))
+                                       (unsigned->signed (bitwise-and (bitwise-xor u (bitwise-arithmetic-shift-right u 32))
+                                                                      #xFFFFFFFF)
+                                                         32))))))
 ;; Float.toString: the shortest decimal that reads back as the float, which is
 ;; not a double's shortest digits now that (float 0.1) holds the float's exact
 ;; value 0.10000000149011612. Float.toString writes at least one digit after
@@ -739,6 +748,12 @@
                       (by (unsigned->signed (flt->bits y) 32)))
                   (cond ((= bx by) 0) ((< bx by) -1) (else 1)))))))
 
+;; A float parameter. The JVM narrows a primitive double argument unchecked
+;; (d2f) and range-checks a boxed one (RT.floatCast); the shim cannot tell the
+;; two apart, so it takes the unchecked narrowing, which answers where the
+;; checked one would refuse a boxed double past Float/MAX_VALUE.
+(define (jolt-unbox-float x)
+  (if (jfloat? x) (jfloat-fl x) (flsingle (jolt-unbox-double x))))
 (register-class-statics! "Float"
   (list (cons "parseFloat" jolt-parse-float) (cons "valueOf" jolt-parse-float)
         ;; the Reflector's, for a call no overload fits (records-interop.ss):
@@ -749,8 +764,10 @@
                                          (else (jolt-reflect-no-method "valueOf" 1)))))
         (cons "toString" (lambda (x) (jolt-str-render-one (flt-shortest x))))
         (cons "compare" jolt-float-compare)
-        (cons "isNaN" (lambda (x) (nan? (jolt-double x))))
-        (cons "isInfinite" (lambda (x) (infinite? (jolt-double x))))
+        ;; one overload each, over a float: nil fails unboxing
+        (cons "isNaN" (lambda (x) (nan? (jolt-unbox-float x))))
+        (cons "isInfinite" (lambda (x) (infinite? (jolt-unbox-float x))))
+        (cons "isFinite" (lambda (x) (let ((d (jolt-unbox-float x))) (not (or (nan? d) (infinite? d))))))
         ;; Floats, as on the JVM: (str Float/MAX_VALUE) is 3.4028235E38
         (cons "MAX_VALUE" (make-jfloat 3.4028234663852886e38))
         (cons "MIN_VALUE" (make-jfloat 1.401298464324817e-45))
@@ -760,4 +777,8 @@
         (cons "NaN" (make-jfloat +nan.0))
         (cons "floatToIntBits" (lambda (x) (jolt-float->int-bits x)))
         (cons "floatToRawIntBits" (lambda (x) (jolt-float->raw-int-bits x)))
-        (cons "intBitsToFloat" (lambda (n) (jolt-int-bits->float n)))))
+        (cons "intBitsToFloat" (lambda (n) (jolt-int-bits->float n)))
+        (cons "sum" (lambda (a b) (make-jfloat (flsingle (fl+ (jolt-unbox-float a) (jolt-unbox-float b))))))
+        (cons "max" (lambda (a b) (make-jfloat (jolt-math-max (jolt-unbox-float a) (jolt-unbox-float b)))))
+        (cons "min" (lambda (a b) (make-jfloat (jolt-math-min (jolt-unbox-float a) (jolt-unbox-float b)))))
+        (cons "hashCode" (lambda (a) (jolt-float->int-bits (make-jfloat (jolt-unbox-float a)))))))
