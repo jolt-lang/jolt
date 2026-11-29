@@ -129,6 +129,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A pending core.async `put!` or `take!` holds no thread.** A `put!` on a full
+  channel or a `take!` on an empty one forked an OS thread to wait for the
+  other side, so 100000 `put!`s onto `(a/chan 1024)` failed after about 9200
+  with `fork-thread: failed: Resource temporarily unavailable`. Now it waits on
+  the channel as a registration, as on the JVM, and its callback runs where
+  core.async 1.9.865 runs it: with `on-caller?` (the default) on the thread
+  that completes the op, else on the `:mixed` pool. So a callback that blocks
+  holds up the thread completing its op, as on the JVM; with `on-caller?` false
+  it runs on the pool instead. A port's own `Handler` committed by a channel
+  used to fork a thread for its callback too.
+- **core.async runs go blocks, `thread` bodies and callbacks off the caller on
+  its `:mixed` pool**, a cached pool of daemon platform threads named
+  `async-mixed-N`, as 1.9.865 does, and `(thread-call f :compute)` on an
+  `async-compute-N` pool of its own. Each go block and `thread` forked a fresh
+  thread named `Thread-N`; flow's executors share the pools. The
+  `clojure.core.async.executor-factory` system property is honored as
+  upstream honors it: the fn it names is asked once per workload, and an
+  `Executor` it answers runs that workload. A new pool thread's stack no
+  longer counts toward the collect trip, so a burst of callbacks parked in
+  foreign calls not marked `:blocking` grows the pool without waiting on a
+  collection that has to wait for those calls.
+- **A channel keeps the JVM's limit of 1024 pending puts and 1024 pending
+  takes**, and the next one throws its `AssertionError` ("No more than 1024
+  pending puts are allowed on a single channel. ..."). Every op that waits
+  counts, as on the JVM: `put!`/`take!` callbacks, `alts!` registrations (under
+  `:default` too), a port's `Handler`, parked go blocks and threads blocked in
+  `<!!` or `>!!`. Registrations that can no longer complete do not count and
+  are pruned, so an `alts!` over a port of your own that keeps losing leaves
+  nothing to pile up. An `alts!` refused there leaves its earlier registrations
+  in place, as the JVM's does.
+- **`alts!` with `:default` works as upstream's does.** It tries its ports in
+  the order one without it does (a fresh random order unless `:priority`),
+  registering on each as it goes, and answers the default only if no op landed
+  on one of those registrations before the end; a put that arrives on an
+  earlier port while it is still scanning now wins, as on the JVM. That
+  registration makes an `alts!!` with `:default` that finds nothing ready about
+  1.3x slower (two empty ports: 470 to 610 ns), a cost taken on purpose to
+  match 1.9.865.
 - **A `ThreadPoolExecutor` starts its core threads on demand, as on the JVM.**
   A fresh pool (and a fresh `newFixedThreadPool`) has no threads;
   each task submitted below the core size starts one even when others are

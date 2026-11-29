@@ -1590,7 +1590,8 @@
 ;; value in fibers.ss so the standalone gate can load it without rt.ss. Slot 1
 ;; was freed by R3 (jolt-230w), which moved the R1 ring/mark vregs onto the
 ;; continuation, and re-claimed by fibers.ss for park-unwinding; slot 12 held
-;; the outer site until the site slot took both roles (#1645), and is free.
+;; the outer site until the site slot took both roles (#1645); java/async.ss
+;; now keeps the callbacks a channel op owes its thread there.
 ;; The surviving slots keep their R2 numbers.
 (define jolt-vreg-site 2)        ; #&('ns/fn' . line) innermost, ('ns/fn' . line) outer, or 0
 (define jolt-vreg-catch-line 3)  ; the site at the throw a catch clause is handling
@@ -1620,6 +1621,8 @@
 ;; slot 11: java/async.ss jolt-vreg-chan-wait — (box . cell): the cell a thread
 ;;   blocked in <!! / >!! / alts!! points at the channel it waits on, so the one
 ;;   interrupt wake registered for its box can find it
+;; slot 12: java/async.ss jolt-vreg-chan-deferred — the on-caller? callbacks
+;;   this thread's channel op completed, run once it lets go of the channel
 ;; slot 13: ticks.ss jolt-vreg-ticks
 ;; slot 14: printing.ss jolt-vreg-deref-printing — the cycle check's state for
 ;;   the IDeref values this thread is printing
@@ -3989,6 +3992,9 @@
 ;; thread macros, def-var!'d into clojure.core.async. After concurrency.ss (reuses
 ;; ms->duration) and the collection/seq layer.
 (load "host/chez/java/async.ss")
+;; core.async's dispatch: callbacks, go blocks on the thread backend, thread
+;; bodies (the :mixed pool). async.ss calls into it at run time.
+(load "host/chez/java/async-dispatch.ss")
 
 ;; Fibers (R1, jolt-nvpr.2): the fiber primitive + single-carrier scheduler
 ;; behind the CONTRACT.txt `coroutines` tier. Also loaded by

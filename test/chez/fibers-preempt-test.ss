@@ -756,6 +756,47 @@
 (define rb-off (jolt-run-interruptible (jolt-make-interrupt) (lambda () (rb-spin 1000) 'off)))
 (ok "14. off a fiber the borrow is unchanged" (eq? 'off rb-off))
 
+;; 15. A pending take!'s on-caller? callback runs on the fiber whose put
+;; completed it, never on a sibling fiber of the same carrier. The callbacks a
+;; channel op owes are taken off the carrier's vreg while the channel's mutex
+;; is still held (async.ss ac-locked), and no preemption lands while a counted
+;; lock is held. Read off the vreg after the unlock instead, a quantum firing
+;; between the two let the next fiber on the carrier run them. Many fibers on
+;; one carrier at the floor quantum, spinning between ops so fires land
+;; everywhere, each recording who ran its callbacks.
+(printf "\n== 15. owed callbacks stay with the fiber that completed the op ==\n")
+(jolt-fiber-preempt-ticks-set! jolt-fiber-preempt-ticks-min)
+(define ow-wrong (box 0))
+(define ow-ran (box 0))
+(define ow-mu (make-mutex))
+(define (ow-spin n) (let loop ((i 0) (acc 0)) (if (fx<? i n) (loop (fx+ i 1) (fx+ acc i)) acc)))
+(define ow-p0 (jolt-fiber-preempts))
+(define OW-FIBERS 40)
+(define OW-ROUNDS 300)
+(define ow-fibs
+  (let loop ((k 0) (acc '()))
+    (if (fx=? k OW-FIBERS)
+        acc
+        (loop (fx+ k 1)
+              (cons (sa-fiber-spawn
+                     (lambda ()
+                       (let ((me (jolt-current-fiber)))
+                         (do ((r 0 (fx+ r 1))) ((fx=? r OW-ROUNDS))
+                           (let ((c (jolt-async-chan)))
+                             (jolt-async-take! c (lambda (v)
+                                                   (with-mutex ow-mu
+                                                     (set-box! ow-ran (fx+ 1 (unbox ow-ran)))
+                                                     (unless (eq? me (jolt-current-fiber))
+                                                       (set-box! ow-wrong (fx+ 1 (unbox ow-wrong)))))))
+                             (ow-spin 200)
+                             (jolt-async-put! c r)
+                             (ow-spin 200))))))
+                    acc)))))
+(sa-fiber-run-all)
+(ok "15. every owed callback ran" (eqv? (unbox ow-ran) (* OW-FIBERS OW-ROUNDS)))
+(ok "15. and each ran on the fiber whose put completed it" (eqv? 0 (unbox ow-wrong)))
+(ok "15. preemption fired during the run" (> (jolt-fiber-preempts) ow-p0))
+
 (jolt-fiber-preempt-ticks-set! #f)
 (jolt-fiber-pool-reset!)
 
