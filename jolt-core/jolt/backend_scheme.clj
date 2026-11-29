@@ -208,7 +208,9 @@
 (defn- tail-transparent? [node]
   (contains? tail-transparent-ops (:op node)))
 (declare emit-plain)
-;; True while emit-top-form-sited emits a form a load runs (#1937).
+;; True while the back end emits a form a load runs (#1937): compile-eval.ss
+;; jolt-analyze-emit-form binds it for a form jolt-load-run-form wraps. The seed
+;; mint, `jolt build` and the AOT capture of anything else never see it.
 (def ^:dynamic *eval-sites?* false)
 ;; A node the analyzer stamped :eval-site (a call, or a let/loop/letfn/try/throw,
 ;; in a top-level def's evaluated value) records its line:col as the current
@@ -227,7 +229,7 @@
               (str "(let ((" r " " (binding [*tail?* false] (emit-plain node)) ")) (keep-live "
                    *dbg-scope* ") " r ")"))
             (emit-plain node))
-        p (when *eval-sites?* (:eval-site node))]
+        p (when-let [p (:eval-site node)] (when *eval-sites?* p))]
     (if p (eval-site-wrap p s) s)))
 (defn- emit-plain [node]
   (let [s (if (and *tail?* (not (tail-transparent? node)))
@@ -1934,9 +1936,3 @@
           ;; begin keeps the form's value as the result.
         :else (str "(begin" freg " " scm ")"))))))
 
-;; emit-top-form for a form a load runs and wraps (compile-eval.ss
-;; jolt-load-run-form): a top-level def's value records which of its calls is
-;; running, so a throw from it is reported there, not at the def (#1937). The
-;; seed mint and `jolt build` emit through emit-top-form and never see it.
-(defn emit-top-form-sited [node]
-  (binding [*eval-sites?* true] (emit-top-form node)))

@@ -2227,9 +2227,14 @@
 ;; namespace's top level read whatever its REQUIRER had bound — a (def here
 ;; *file*) named the requiring script on every warm run, and only the first,
 ;; cold run named the namespace's own source (#1466).
+;; A compiled namespace's def values carry the push/pop of a sited load
+;; (compile-eval.ss jolt-eval-site-push!), and it runs with no site box: one
+;; required from inside a def's value would otherwise record its calls in the
+;; requiring form's box, under that form's file.
 (define (ldr-with-compiled-ns-vars file thunk)
-  (dyn-with-frame (append (ldr-file-name-pairs file) (jolt-ns-load-var-pairs))
-                  thunk))
+  (parameterize ((jolt-eval-site-cell #f))
+    (dyn-with-frame (append (ldr-file-name-pairs file) (jolt-ns-load-var-pairs))
+                    thunk)))
 
 ;; " (msg)" for a diagnostic line, or "" when the message can't be read — the
 ;; jolt.host seam is absent in a bootstrap image, and a diagnostic may not throw.

@@ -1623,8 +1623,8 @@
 ;; names that form. A list form analyzed in :eval is one of those; stamp where
 ;; it was written. The back end turns the stamp into the position a load's
 ;; CompilerException reports, and only for a form a load runs
-;; (emit-top-form-sited, compile-eval.ss jolt-load-run-form); everywhere else
-;; it is never read (#1937).
+;; (backend_scheme.clj *eval-sites?*, compile-eval.ss jolt-load-run-form);
+;; everywhere else it is never read (#1937).
 (def ^:private eval-site-forms #{"let*" "loop*" "letfn*" "try" "throw"})
 (defn- stamp-eval-site [node form env]
   (let [p (when (= :eval (:here env))
