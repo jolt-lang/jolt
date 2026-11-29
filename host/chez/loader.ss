@@ -2228,7 +2228,7 @@
 ;; *file*) named the requiring script on every warm run, and only the first,
 ;; cold run named the namespace's own source (#1466).
 ;; A compiled namespace's def values carry the push/pop of a sited load
-;; (compile-eval.ss jolt-eval-site-push!), and it runs with no site box: one
+;; (compile-eval.ss jolt-eval-site-in), and it runs with no site box: one
 ;; required from inside a def's value would otherwise record its calls in the
 ;; requiring form's box, under that form's file.
 (define (ldr-with-compiled-ns-vars file thunk)

@@ -214,23 +214,28 @@
 (def ^:dynamic *eval-sites?* false)
 ;; A node the analyzer stamped :eval-site (a call, or a let/loop/letfn/try/throw,
 ;; in a top-level def's evaluated value) records its line:col as the current
-;; site while it runs and puts the enclosing one back when it returns, so a throw
-;; leaves the innermost unfinished one for the load's CompilerException
-;; (compile-eval.ss jolt-eval-site-push!/-pop!). A site is set before the node's
-;; operands run, so an operand that throws first names itself, as an argument
-;; does in Compiler.eval.
-(defn- eval-site-wrap [p s]
-  (let [t (fresh-label "_es$")]
-    (str "(let ((" t " (jolt-eval-site-push! " (:line p) " " (:column p) ")))"
-         " (jolt-eval-site-pop! " t " " s "))")))
+;; site before its operands run, so an operand that throws first names itself,
+;; as an argument does in Compiler.eval, and puts the enclosing node's back when
+;; it returns: a throw leaves the innermost unfinished one for the load's
+;; CompilerException (compile-eval.ss jolt-eval-site-in/-out). A site is one
+;; fixnum, line*65536+col, and *eval-site-at* the enclosing one (0: none); a node
+;; at its enclosing node's position records nothing, which a macro's expansion
+;; and a form eval'd with no position of its own mostly are. Each record costs
+;; the Chez compile of an eval, so there are as few as the answer allows.
+(def ^:dynamic ^:private *eval-site-at* 0)
+(defn- emit-unsited [node]
+  (if (and *dbg-scope* *tail?* (not (contains? dbg-structural-ops (:op node))))
+    (let [r (fresh-label "_dr$")]
+      (str "(let ((" r " " (binding [*tail?* false] (emit-plain node)) ")) (keep-live "
+           *dbg-scope* ") " r ")"))
+    (emit-plain node)))
 (defn emit [node]
-  (let [s (if (and *dbg-scope* *tail?* (not (contains? dbg-structural-ops (:op node))))
-            (let [r (fresh-label "_dr$")]
-              (str "(let ((" r " " (binding [*tail?* false] (emit-plain node)) ")) (keep-live "
-                   *dbg-scope* ") " r ")"))
-            (emit-plain node))
-        p (when-let [p (:eval-site node)] (when *eval-sites?* p))]
-    (if p (eval-site-wrap p s) s)))
+  (let [p (when-let [p (:eval-site node)] (when *eval-sites?* p))
+        k (when p (+ (* 65536 (:line p)) (min 65535 (:column p))))]
+    (if (and k (not= k *eval-site-at*))
+      (str "(jolt-eval-site-out " *eval-site-at* " (begin (jolt-eval-site-in " k ") "
+           (binding [*eval-site-at* k] (emit-unsited node)) "))")
+      (emit-unsited node))))
 (defn- emit-plain [node]
   (let [s (if (and *tail?* (not (tail-transparent? node)))
             (binding [*tail?* false] (emit* node))

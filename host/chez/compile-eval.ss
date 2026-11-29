@@ -994,16 +994,13 @@
 ;; (ce-eval-sited), with a box of its own, as Compiler.eval is re-entered.
 (define jolt-eval-site-armed (make-thread-parameter #f))
 (define jolt-eval-site-cell (make-thread-parameter #f))
-(define (jolt-eval-site-push! line col)
-  (let ((c (jolt-eval-site-cell)))
-    (and c (let ((old (unbox c))) (set-box! c (cons line col)) old))))
-(define (jolt-eval-site-pop! saved v)
-  (let ((c (jolt-eval-site-cell)))
-    (when c (set-box! c saved))
-    v))
+(define (jolt-eval-site-in k)
+  (let ((c (jolt-eval-site-cell))) (when c (set-box! c k))))
+(define (jolt-eval-site-out k v)
+  (let ((c (jolt-eval-site-cell))) (when c (set-box! c k)) v))
 ;; The source a sited throw names: Compiler.SOURCE (*source-path*, the file's
-;; name, "NO_SOURCE_FILE" for a load-string) as the form compiles, which the
-;; CompilerException an InvokeExpr raises carries. Compiler.load's own wrap of a
+;; name, "NO_SOURCE_FILE" for a load-string), which the CompilerException an
+;; InvokeExpr raises carries. Read at the raise, where it is still the form's. Compiler.load's own wrap of a
 ;; form names the load's path instead.
 (define jolt-eval-site-spath #f)
 (define (jolt-eval-site-source)
@@ -1015,8 +1012,7 @@
 ;; the box is raised as the CompilerException that call raises; anything else is
 ;; handed to FALLBACK (raw), whose result is raised.
 (define (ce-run-sited thunk fallback)
-  (let ((site (box #f))
-        (source (jolt-eval-site-source)))
+  (let ((site (box 0)))
     ;; A handler, not a guard: it decides at the raise, before anything
     ;; unwinds. A guard whose clause declines re-raises by re-entering the
     ;; body's continuation, and a namespace load refuses to be re-entered (a
@@ -1030,8 +1026,10 @@
       (lambda (raw)
         (let ((at (unbox site)))
           (cond ((not (ce-wraps? raw)) (raise-continuable raw))
-                (at (jolt-note-throw-source! raw)
-                    (jolt-raise-thrown (ce-load-exception raw source (car at) (cdr at))))
+                ((and (fixnum? at) (fx>? at 0))
+                 (jolt-note-throw-source! raw)
+                 (jolt-raise-thrown
+                   (ce-load-exception raw (jolt-eval-site-source) (fxsrl at 16) (fxand at 65535))))
                 (else (fallback raw)))))
       (lambda ()
         (parameterize ((jolt-eval-site-armed #t) (jolt-eval-site-cell site))
@@ -1039,7 +1037,7 @@
 
 ;; Run one top-level form of a load W (#f, or the #(source) jolt-load-wrap held
 ;; when the load started) read at POS (line . col). A throw from a top-level
-;; def's value is reported at the call that raised it (jolt-eval-site-push!),
+;; def's value is reported at the call that raised it (jolt-eval-site-in),
 ;; anything else at POS.
 (define (jolt-load-run-form w pos thunk)
   (if (not w)
