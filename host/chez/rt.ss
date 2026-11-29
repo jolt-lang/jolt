@@ -1590,7 +1590,8 @@
 ;; value in fibers.ss so the standalone gate can load it without rt.ss. Slot 1
 ;; was freed by R3 (jolt-230w), which moved the R1 ring/mark vregs onto the
 ;; continuation, and re-claimed by fibers.ss for park-unwinding; slot 12 held
-;; the outer site until the site slot took both roles (#1645), and is free.
+;; the outer site until the site slot took both roles (#1645), and now holds the
+;; call a top-level def's value is in (compile-eval.ss jolt-vreg-eval-site, #1937).
 ;; The surviving slots keep their R2 numbers.
 (define jolt-vreg-site 2)        ; #&('ns/fn' . line) innermost, ('ns/fn' . line) outer, or 0
 (define jolt-vreg-catch-line 3)  ; the site at the throw a catch clause is handling

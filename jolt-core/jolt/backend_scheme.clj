@@ -217,7 +217,7 @@
 ;; site before its operands run, so an operand that throws first names itself,
 ;; as an argument does in Compiler.eval, and puts the enclosing node's back when
 ;; it returns: a throw leaves the innermost unfinished one for the load's
-;; CompilerException (compile-eval.ss jolt-eval-site-in/-out). A site is one
+;; CompilerException (compile-eval.ss ce-run-sited, register 12). A site is one
 ;; fixnum, line*65536+col, and *eval-site-at* the enclosing one (0: none); a node
 ;; at its enclosing node's position records nothing, which a macro's expansion
 ;; and a form eval'd with no position of its own mostly are. Each record costs
@@ -226,6 +226,7 @@
 ;; def: its key is negated), except when nothing in it can throw: (def x 1), a defn.
 (def ^:dynamic ^:private *eval-site-at* 0)
 (def ^:dynamic ^:private *eval-site-used* nil)
+(def ^:dynamic ^:private *eval-site-init* nil)
 (defn- emit-unsited [node]
   (if (and *dbg-scope* *tail?* (not (contains? dbg-structural-ops (:op node))))
     (let [r (fresh-label "_dr$")]
@@ -239,8 +240,16 @@
     (when (and k *eval-site-used*) (reset! *eval-site-used* true))
     (if (and k (not= k *eval-site-at*))
       (let [used (when def? (atom (not (#{:const :fn :var :quote nil} (:op (:init node))))))
-            s (binding [*eval-site-at* k *eval-site-used* (or used *eval-site-used*)] (emit-unsited node))]
-        (if (and used (not @used)) s (str "(jolt-eval-site-out " *eval-site-at* " (begin (jolt-eval-site-in " k ") " s "))")))
+            s (binding [*eval-site-at* k *eval-site-used* (or used *eval-site-used*)
+                        *eval-site-init* (if def? (:init node) *eval-site-init*)] (emit-unsited node))]
+        (cond (and used (not @used)) s
+              ;; the outermost (a def): a top-level form's run starts its box at 0;
+              ;; a def's value: what follows it is the def's own, which cannot throw
+              (or (zero? *eval-site-at*) (identical? node *eval-site-init*))
+              (str "(begin (set-virtual-register! 12 " k ") " s ")")
+              :else (let [t (fresh-label "_es$")]
+                      (str "(let ((" t " (begin (set-virtual-register! 12 " k ") " s ")))"
+                           " (set-virtual-register! 12 " *eval-site-at* ") " t ")"))))
       (emit-unsited node))))
 (defn- emit-plain [node]
   (let [s (if (and *tail?* (not (tail-transparent? node)))

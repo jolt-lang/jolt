@@ -856,7 +856,11 @@
                           (jolt-eval-with-source scm form (or outer form) ns)
                           (eval (read (open-input-string scm)) (interaction-environment)))))
               (run (if (jolt-eval-site-armed)
-                       (lambda () (parameterize ((jolt-eval-site-armed #f)) (run0)))
+                       ;; each sited form's run starts at no site: the outermost
+                       ;; record (a def's) sets it without putting anything back
+                       (lambda () (parameterize ((jolt-eval-site-armed #f))
+                                    (set-virtual-register! 12 0)
+                                    (run0)))
                        run0)))
          (if cap
              (parameterize ((jolt-aot-capture #f)) (run))
@@ -984,23 +988,30 @@
 ;; Compiler.eval evaluates a top-level def's value, and each call in it that
 ;; throws wraps the throw at its own line:col, so the innermost names the
 ;; failing call. The analyzer stamps those calls (:eval-site) and, for a form a
-;; load runs, the back end brackets each with a push and a pop of the current
-;; site (backend_scheme.clj emit, under *eval-sites?*). The site lives in a box
-;; the form's jolt-load-run-form owns: a throw leaves the innermost unfinished
-;; call there, a call that returns puts its caller's back. With no box (the same
-;; text run from the AOT cache, which binds none: loader.ss
-;; ldr-with-compiled-ns-vars) the pair does nothing.
+;; load runs, the back end brackets each with a record of the current site
+;; (backend_scheme.clj emit, under *eval-sites?*): a write of virtual register 12
+;; (rt.ss's slot map), a primitive the Chez compile of an eval prices at a third
+;; of a procedure call's. A throw leaves the innermost unfinished call there, a
+;; call that returns puts its caller's back. The register belongs to the
+;; ce-run-sited around the form's run, which starts it at none and puts the
+;; enclosing run's back when it exits, a fiber's park included (a dynamic-wind,
+;; as parameterize is): the slot is per thread, not per fiber. Text run from the
+;; AOT cache records too, under a save of its own (loader.ss
+;; ldr-with-compiled-ns-vars), so it cannot leave a site in a requiring form's.
 ;;
 ;; armed: the next form compiled under this load-run is sited. It is the FORM's
 ;; and not what that form runs: analysis and the run see it off, so a macro's
 ;; eval compiles as it would anywhere. An eval the run makes is sited on its own
-;; (ce-eval-sited), with a box of its own, as Compiler.eval is re-entered.
+;; (ce-eval-sited), with a site of its own, as Compiler.eval is re-entered.
 (define jolt-eval-site-armed (make-thread-parameter #f))
-(define jolt-eval-site-cell (make-thread-parameter #f))
-(define (jolt-eval-site-in k)
-  (let ((c (jolt-eval-site-cell))) (when c (set-box! c k))))
-(define (jolt-eval-site-out k v)
-  (let ((c (jolt-eval-site-cell))) (when c (set-box! c k)) v))
+(define jolt-vreg-eval-site 12)
+;; Run THUNK with the site register its own: OUTER's value back when it exits.
+(define (ce-with-own-site thunk)
+  (let ((mine 0) (outer 0))
+    (dynamic-wind
+      (lambda () (set! outer (virtual-register 12)) (set-virtual-register! 12 mine))
+      thunk
+      (lambda () (set! mine (virtual-register 12)) (set-virtual-register! 12 outer)))))
 ;; The source a sited throw names: Compiler.SOURCE (*source-path*, the file's
 ;; name, "NO_SOURCE_FILE" for a load-string), which the CompilerException an
 ;; InvokeExpr raises carries. Read at the raise, where it is still the form's. Compiler.load's own wrap of a
@@ -1011,11 +1022,14 @@
     (set! jolt-eval-site-spath (or (var-cell-lookup "clojure.core" "*source-path*") 'none)))
   (let ((v (if (eq? jolt-eval-site-spath 'none) #f (var-cell-deref jolt-eval-site-spath))))
     (if (string? v) v "NO_SOURCE_FILE")))
-;; Run THUNK with a site box of its own, armed. A throw a stamped call left in
-;; the box is raised as the CompilerException that call raises; anything else is
+;; Run THUNK with a site of its own, armed. A throw a stamped call left in the
+;; site register is raised as the CompilerException that call raises; anything else is
 ;; handed to FALLBACK (raw), whose result is raised.
 (define (ce-run-sited thunk fallback)
-  (let ((site (box 0)))
+  (let ((mine 0) (outer 0))
+   (dynamic-wind
+    (lambda () (set! outer (virtual-register 12)) (set-virtual-register! 12 mine))
+    (lambda ()
     ;; A handler, not a guard: it decides at the raise, before anything
     ;; unwinds. A guard whose clause declines re-raises by re-entering the
     ;; body's continuation, and a namespace load refuses to be re-entered (a
@@ -1027,8 +1041,13 @@
     ;; loader's skips the wrapper.
     (with-exception-handler
       (lambda (raw)
-        (let ((at (unbox site)))
-          (cond ((not (ce-wraps? raw)) (raise-continuable raw))
+        (let ((at (virtual-register 12)))
+          ;; a throw this run does not wrap goes on with the enclosing run's
+          ;; site in the register, which that run's handler reads next
+          ;; (a warning's handler returns: this run's site is back for the rest)
+          (cond ((not (ce-wraps? raw))
+                 (set-virtual-register! 12 outer)
+                 (let ((r (raise-continuable raw))) (set-virtual-register! 12 at) r))
                 ((and (fixnum? at) (not (fx=? at 0)))
                  ;; a negative site is a def's own: DefExpr's wrap, which names def
                  (let ((k (fxabs at)))
@@ -1036,14 +1055,15 @@
                    (jolt-raise-thrown
                      (apply ce-load-exception raw (jolt-eval-site-source) (fxsrl k 16) (fxand k 65535)
                             (if (fx<? at 0) '("def") '())))))
-                (else (fallback raw)))))
+                (else (set-virtual-register! 12 outer) (fallback raw)))))
       (lambda ()
-        (parameterize ((jolt-eval-site-armed #t) (jolt-eval-site-cell site))
-          (thunk))))))
+        (parameterize ((jolt-eval-site-armed #t))
+          (thunk)))))
+    (lambda () (set! mine (virtual-register 12)) (set-virtual-register! 12 outer)))))
 
 ;; Run one top-level form of a load W (#f, or the #(source) jolt-load-wrap held
 ;; when the load started) read at POS (line . col). A throw from a top-level
-;; def's value is reported at the call that raised it (jolt-eval-site-in),
+;; def's value is reported at the call that raised it (ce-run-sited),
 ;; anything else at POS.
 (define (jolt-load-run-form w pos thunk)
   (if (not w)
