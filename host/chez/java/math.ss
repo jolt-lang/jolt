@@ -808,13 +808,11 @@
    (float-member "hashCode" (d) (unsigned->signed (flt->bits d) 32))
    (float-member "valueOf(float)" (d) (make-jfloat d))
   (list (cons "parseFloat" jolt-parse-float)
-        ;; valueOf(String) and valueOf(float): a call no overload fits is the
-        ;; Reflector's, which takes a Float or a String, never a Double
-        ;; (records-interop.ss); a resolved valueOf(float) calls its own entry
-        (cons "valueOf" (lambda (x)
-                          (cond ((or (string? x) (jolt-nil? x)) (jolt-parse-float x))
-                                ((jfloat? x) x)
-                                (else (jolt-reflect-no-method "valueOf" 1)))))
+        ;; valueOf(String), and what an argument jolt cannot type reaches: the
+        ;; JVM compiler may have resolved valueOf(float) from a primitive. A
+        ;; resolved valueOf(float) calls its own entry, and a call no overload
+        ;; fits the Reflector's below.
+        (cons "valueOf" jolt-parse-float)
         (cons "valueOf(reflect)" (lambda (x)
                                    (cond ((or (string? x) (jolt-nil? x)) (jolt-parse-float x))
                                          ((jfloat? x) x)
