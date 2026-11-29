@@ -619,9 +619,57 @@
   ;; source build: its "dev" version has no floor to fall below
   (is= ":jolt/min-version is collected for the floor check"
        [[(dir "old") "999.0.0"]]
-       (:min-versions (jolt.deps.library/cp-declarations app [] [(str root "/old/src")])))
+       (:min-versions (jolt.deps.cp/cp-declarations app [] {} [(str root "/old/src")])))
   (is= "a root that does not exist declares nothing"
        [] (:provides (deps/resolve-project app [] nil {:cp [(str root "/nope/src")]})))
+  (jolt.host/delete-tree! root))
+
+;;;; -Scp precedence: a library over the libraries it depends on
+;; Nothing is resolved under -Scp, but each found library's own :deps still say
+;; which found libraries it depends on: a :local/root by directory, a git or
+;; Maven coordinate by the lib name and version its checkout path carries. A
+;; closer :jolt/provides claim then wins as it does in a resolved run, and the
+;; rows name each library by the coordinate its dependent wrote.
+(let [root (.getCanonicalPath (java.io.File. (str (System/getProperty "java.io.tmpdir")
+                                                  "/scp-prec-" (System/currentTimeMillis))))
+      sha "0123456789abcdef0123456789abcdef01234567"
+      mod (fn [m edn]
+            (jolt.host/mkdirs! (str root "/" m "/src"))
+            (spit (str root "/" m "/deps.edn") (pr-str edn)))
+      src #(str root "/" % "/src")
+      _ (do (mod "b" {:jolt/provides {'b.shim ['java.foo.Baz 'java.foo.Quux]}})
+            (mod "a" {:deps {'p/b {:local/root "../b"}}
+                      :jolt/provides {'a.shim ['java.foo.Baz]}})
+            ;; a tools.gitlibs checkout, jolt's own clone cache, a Maven layout
+            (mod (str "gitlibs/libs/io.github.x/gshim/" sha) {:jolt/provides {'g.shim ['java.foo.G]}})
+            (mod (str "jgit/https___github.com_x_jshim.git/" sha) {:jolt/provides {'j.shim ['java.foo.J]}})
+            (mod "m2/org/example/mshim/1.2.0" {:jolt/provides {'m.shim ['java.foo.M]}})
+            (mod "c" {:deps {'io.github.x/gshim {:git/sha sha}
+                             'x/jshim {:git/url "https://github.com/x/jshim.git" :git/sha sha}
+                             'org.example/mshim {:mvn/version "1.2.0"}}
+                      :jolt/provides {'c.shim ['java.foo.G 'java.foo.J 'java.foo.M]}})
+            (mod "u1" {:jolt/provides {'u1.shim ['java.foo.U]}})
+            (mod "u2" {:jolt/provides {'u2.shim ['java.foo.U]}})
+            (mod "app" {:deps {'p/a {:local/root "../a"} 'p/c {:local/root "../c"}}})
+            (mod "app2" {:deps {'p/u1 {:local/root "../u1"} 'p/u2 {:local/root "../u2"}}}))
+      scp (fn [app cp] (deps/resolve-project (str root "/" app) [] nil {:cp (mapv src cp)}))]
+  (is= "-Scp: a library's claim takes the class from the :local/root it depends on"
+       [["a.shim" "p/a" "java.foo.Baz"] ["b.shim" "p/b" "java.foo.Quux"]]
+       (:provides (scp "app" ["b" "a"])))
+  (is= "-Scp: and from git and Maven dependencies found by their checkout paths"
+       [["c.shim" "p/c" "java.foo.G" "java.foo.J" "java.foo.M"]]
+       (:provides (scp "app" [(str "gitlibs/libs/io.github.x/gshim/" sha)
+                              (str "jgit/https___github.com_x_jshim.git/" sha)
+                              "m2/org/example/mshim/1.2.0" "c"])))
+  (is= "-Scp: a path whose version is not the one depended on is no edge"
+       "java.foo.M"
+       (try (mod "m2/org/example/mshim/9.9.9" {:jolt/provides {'m.shim ['java.foo.M]}})
+            (scp "app" ["m2/org/example/mshim/9.9.9" "c"]) nil
+            (catch Exception e (:jolt/class (ex-data e)))))
+  (is= "-Scp: two unrelated libraries claiming one class are still refused"
+       "java.foo.U"
+       (try (scp "app2" ["u1" "u2"]) nil
+            (catch Exception e (:jolt/class (ex-data e)))))
   (jolt.host/delete-tree! root))
 
 ;;;; jolt.configure: discovery without a pkg-config, ldconfig or brew process

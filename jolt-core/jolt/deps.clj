@@ -35,6 +35,7 @@
             [jolt.deps.ext :as ext]
             [jolt.deps.min-version :as minv]
             [jolt.deps.git :as git]
+            [jolt.deps.cp :as scp]
             [jolt.deps.library :as library :refer [info-roots manifest-info read-edn]]
             [jolt.deps.path :refer [abspath canonical-path]]
             [jolt.main.natives :as natives]
@@ -1414,9 +1415,9 @@
          ;; from there. tools.deps' --skip-cp draws the line in the same place:
          ;; the merged edn and argmap, without calc-basis. What the libraries
          ;; declare in their own deps.edn is still read, from the one above
-         ;; each given root (jolt.deps.library/cp-declarations).
+         ;; each given root (jolt.deps.cp/cp-declarations).
          deps (if cp
-                (library/cp-declarations project-dir project-roots cp)
+                (scp/cp-declarations project-dir project-roots all-deps cp)
                 (binding [*mvn-local-repo* (when-let [r (:mvn/local-repo edn)]
                                              (abspath project-dir r))
                           *mvn-repos* (mvn-repo-urls edn)]
