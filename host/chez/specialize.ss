@@ -399,10 +399,14 @@
 ;; The owner's registration and IR, or #f: it must close over nothing, since
 ;; the source is all the recompile has, and its name must have been registered
 ;; once, or the source may not be the one the procedure was compiled from
-;; (fn-form-registry.ss fn-name-reused).
+;; (fn-form-registry.ss fn-name-reused). Nor may a macro it could expand or a
+;; name it could resolve have changed since it was registered: the JVM expands
+;; a method once, and a recompile would pick up the new expansion (rt.ss
+;; jolt-resolve-epoch).
 (define (spec-owner-reg name)
   (let ((reg (and (not (fn-name-reused? name)) (image-fn-form-lookup name))))
     (and reg
+         (fn-form-resolves-as-loaded? reg)
          (let ((fr (vector-ref reg 2)))
            (or (null? fr) (jolt-nil? fr) (fx= 0 (jolt-count fr))))
          reg)))

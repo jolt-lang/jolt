@@ -368,6 +368,16 @@
 (def fp-v 2.0)
 (chk= "fp-var-operand" ((fn [x] (infix x * fp-v)) 3.0) 6.0)
 (chk= "fp-local-fn-head" ((fn [f x] (infix f(x) + x)) inc 1.5) 4.0)
+;; an infix nested in a guarded one does not guard again: the guard holds its
+;; form twice, so nested guards grew 2^depth
+(defn fp-nest [d] (reduce (fn [acc _] (list 'jolt.infix/infix 'a '/ (list 'count [acc]))) 'b (range d)))
+(chk "fp-nested-unguarded"
+     (let [out (specialize '{a nil b nil} (list '/ 'a (list 'count [(fp-nest 2)])))
+           heads (filter #(and (seq? %) (symbol? (first %))) (tree-seq coll? seq out))]
+       (and (seq? out) (= 'if (first out))
+            (not-any? #(= 'jolt.infix/infix (first %)) heads)
+            (= 4 (count (filter #(= 'jolt.infix/infix-plain (first %)) heads))))))
+(chk= "fp-nested-answer" [((eval (list 'fn '[a b] (fp-nest 3))) 2.0 3.0) ((eval (list 'fn '[a b] (fp-nest 3))) 2 3)] [2.0 2])
 
 ;; ---------------------------------------------------------------------- report
 (if (empty? @failures)

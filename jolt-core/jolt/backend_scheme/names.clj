@@ -19,8 +19,21 @@
     (and (>= cp 32) (< cp 127)) (str (char cp))
     :else (str "\\x" (format "%x" cp) ";")))
 
+;; A string with nothing to escape, the common case, is quoted as is rather
+;; than rebuilt a char at a time.
+(defn- str-lit-plain? [s]
+  (let [n (count s)]
+    (loop [i 0]
+      (if (= i n)
+        true
+        (let [cp (int (nth s i))]
+          (if (and (>= cp 32) (< cp 127) (not= cp 34) (not= cp 92))
+            (recur (inc i))
+            false))))))
 (defn chez-str-lit [s]
-  (str "\"" (apply str (map (fn [c] (char-escape (int c))) s)) "\""))
+  (if (str-lit-plain? s)
+    (str "\"" s "\"")
+    (str "\"" (apply str (map (fn [c] (char-escape (int c))) s)) "\"")))
 ;; --- identifier munging ------------------------------------------------------
 ;; Every Clojure name the emitter writes as a Scheme IDENTIFIER — a local, a
 ;; param, a fn's letrec self-name, a direct-link binding — goes through

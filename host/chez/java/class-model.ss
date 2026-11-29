@@ -180,6 +180,26 @@
 (define (jclass-retired? x)
   (let ((st (jhost-state x)))
     (and (fx>? (vector-length st) 1) (eq? (vector-ref st 1) 'retired))))
+;; A redefinition makes the token the name interned to so far the OLD class's,
+;; as on the JVM, where a Class held before -- (def c (class x)), a defmethod
+;; key -- keeps naming the class it was, and the type's name now names a new
+;; one: the token is marked retired in place and filed as the old descriptor's,
+;; and every name it was interned under (the tag and its JVM spelling) is dropped
+;; so the next lookup mints the new class's token. The drop epoch retires the
+;; per-site and (class x) caches that held it.
+(set! retire-class-token-hook
+  (lambda (tag old-desc)
+    (jolt-with-mutex hsc-mu
+      (let ((tok (hashtable-ref jolt-class-for-tbl tag #f)))
+        (when (and tok (not (jclass-retired? tok))
+                   (not (hashtable-ref retired-class-tokens old-desc #f)))
+          (jhost-state-set! tok (vector (jrdesc-tag old-desc) 'retired))
+          (hashtable-set! retired-class-tokens old-desc tok)
+          (vector-for-each
+            (lambda (k) (when (eq? tok (hashtable-ref jolt-class-for-tbl k #f))
+                          (hashtable-delete! jolt-class-for-tbl k)))
+            (hashtable-keys jolt-class-for-tbl))
+          (set! jolt-class-for-drop-epoch (fx+ jolt-class-for-drop-epoch 1)))))))
 ;; extends? asks it of its type argument: such a class is matched by identity
 ;; alone, its name being the new class's
 (def-var! "jolt.host" "retired-class?" (lambda (x) (and (jclass? x) (jclass-retired? x))))

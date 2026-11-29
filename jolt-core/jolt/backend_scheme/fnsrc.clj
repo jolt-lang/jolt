@@ -11,7 +11,7 @@
             [jolt.backend-scheme.session :refer [fresh-label]]
             [jolt.backend-scheme.hoist :refer [*cache-cells*]]
             [jolt.backend-scheme.literals
-             :refer [*quote-pool* *quote-shared* emit-quoted]]))
+             :refer [*quote-pool* *quote-shared* emit-quoted quoted-same?]]))
 
 ;; R1 (bead jolt-hqpn): unique letrec names + source-form registration for
 ;; anonymous fn literals in NON-SYSTEM namespaces, so a live closure reports its
@@ -174,13 +174,31 @@
     (seq? form) (str "(" (fnsrc-src-items form) ")")
     :else (throw (ex-info (str "fnsrc-src: no source rendering for " (pr-str form)) {}))))
 
+;; The rendering of each list and vector a flush has already rendered, keyed by
+;; the OBJECT (jolt.host/identity-hash plus identical?, as hoist-const-for keys
+;; its pool). A nested literal's body is the same object inside every enclosing
+;; literal's form, so without it a chain of N nested literals rendered the
+;; innermost body N times.
+(def ^:dynamic *src-memo* nil)
+(defn- memo-src [form render]
+  (let [memo *src-memo*]
+    (if (nil? memo)
+      (render)
+      (let [k (jolt.host/identity-hash form)
+            hit (some (fn [r] (when (identical? (nth r 0) form) r)) (get @memo k))]
+        (if hit
+          (nth hit 1)
+          (let [t (render)]
+            (swap! memo update k conj [form t])
+            t))))))
+
 (defn fnsrc-src [form]
   (cond
     (or (form-char? form) (form-literal? form)) (pr-str form)
     (form-sym? form) (fnsrc-src-sym form)
     (form-set? form) (str "#{" (str/join " " (sort (map fnsrc-src (form-set-items form)))) "}")
-    (form-list? form) (str "(" (fnsrc-src-items (form-elements form)) ")")
-    (form-vec? form) (str "[" (fnsrc-src-items (form-vec-items form)) "]")
+    (form-list? form) (memo-src form #(str "(" (fnsrc-src-items (form-elements form)) ")"))
+    (form-vec? form) (memo-src form #(str "[" (fnsrc-src-items (form-vec-items form)) "]"))
     (form-map? form)
     (str "{" (str/join " " (map (fn [p] (str (fnsrc-src (nth p 0)) " " (fnsrc-src (nth p 1))))
                                 (form-map-pairs form))) "}")
@@ -194,7 +212,7 @@
   (try
     (let [s (fnsrc-src form)
           same? (binding [*quote-pool* nil *quote-shared* nil]
-                  (= (emit-quoted (jolt.host/fn-form-parse s)) (emit-quoted form)))]
+                  (quoted-same? (jolt.host/fn-form-parse s) form))]
       (when same? (str "(image-fn-form-src " (chez-str-lit s) ")")))
     (catch Exception _ nil)))
 
@@ -303,7 +321,7 @@
           ;; the rows in order, innermost first, so a nested literal is already
           ;; there by the time its parent is emitted. reduce and not map: each
           ;; row's emission depends on the ones before it.
-          out (binding [*quote-pool* pool]
+          out (binding [*quote-pool* pool *src-memo* (atom {})]
                 (reduce fnsrc-add-row {:calls [] :shared []} @*fnsrc-regs*))]
       (fnsrc-wrap (:calls out) (:order @pool)))))
 
