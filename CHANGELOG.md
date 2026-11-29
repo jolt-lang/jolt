@@ -17,8 +17,10 @@ port. A def whose value throws is reported at the call that threw, and a class
 hint on a primitive local is refused, both as on the JVM. `-Scp` reads each
 library's `deps.edn` declarations, the AOT cache keeps a separate build for
 each checkout and classpath, and on Windows the caches go under the profile
-folder. The rest is fixes, mostly from a review of 0.8.31, and faster string,
-array, `class` and keyword-lookup paths.
+folder. `clojure.string` functions, `subs`, the regex searches, `alength` and
+`aclone` now treat a nil subject as an empty one, as `get` does. The rest is
+fixes, mostly from a review of 0.8.31, and speedups: array and shift primitives,
+`class`, keyword lookups on mixed records, and compiling nested fns.
 
 ### Added
 
