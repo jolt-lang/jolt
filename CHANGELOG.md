@@ -125,19 +125,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   channel or a `take!` on an empty one forked an OS thread to wait for the
   other side, so 100000 `put!`s onto `(a/chan 1024)` failed after about 9200
   with `fork-thread: failed: Resource temporarily unavailable`. Now it waits on
-  the channel as a registration, as on the JVM: nothing runs for it unless it
-  has a callback, and a callback runs on a fiber once the op completes. The
-  same goes for a port's own `Handler` registered on a channel, and for an
-  immediate op's callback with `on-caller?` false: each used to fork a thread to
-  run the callback. The 1025th pending put or take on one channel throws the
-  JVM's `AssertionError` ("No more than 1024 pending puts are allowed on a
-  single channel. ..."), counting every op that waits as the JVM does: `alts!`
-  registrations (also under `:default`), a port's `Handler`, parked go blocks
-  and threads blocked in `<!!` or `>!!`. Registrations that can no longer
-  complete do not count and are pruned, so an `alts!` over a port of your own
-  that keeps losing no longer leaves them to pile up. A callback's thread and a
-  go block's thread are named `async-dispatch-N`, as core.async 1.6.681 names
-  them.
+  the channel as a registration, as on the JVM, and its callback runs where
+  core.async 1.9.865 runs it: with `on-caller?` (the default) on the thread
+  that completes the op, else on the `:mixed` pool. A port's own `Handler`
+  committed by a channel used to fork a thread for its callback too.
+- **core.async runs go blocks, `thread` bodies and callbacks off the caller on
+  its `:mixed` pool**, a cached pool of daemon platform threads named
+  `async-mixed-N`, as 1.9.865 does. Each go block and `thread` forked a fresh
+  thread named `Thread-N`; flow's `:mixed` executor shares the pool.
+- **A channel keeps the JVM's limit of 1024 pending puts and 1024 pending
+  takes**, and the next one throws its `AssertionError` ("No more than 1024
+  pending puts are allowed on a single channel. ..."). Every op that waits
+  counts, as on the JVM: `put!`/`take!` callbacks, `alts!` registrations (under
+  `:default` too), a port's `Handler`, parked go blocks and threads blocked in
+  `<!!` or `>!!`. Registrations that can no longer complete do not count and
+  are pruned, so an `alts!` over a port of your own that keeps losing leaves
+  nothing to pile up. An `alts!` refused there leaves its earlier registrations
+  in place, as the JVM's does.
+- **`alts!` with `:default` tries its ports in the order one without it does**:
+  a fresh random order unless `:priority`, as upstream shuffles. Both started
+  at a random port and went round in declared order.
 - **A protocol defined again after `remove-ns` starts with no extensions.**
   Extensions were filed under the protocol's name and outlived its namespace,
   so a namespace removed and loaded back (a reload) kept every `extend` its

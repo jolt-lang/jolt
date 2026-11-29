@@ -82,6 +82,16 @@
   (fields mu cv (mutable items) cap kind (mutable closed?) (mutable xrf) (mutable takew)
           exh (mutable alt-takers) (mutable alt-putters) (mutable cvw))
   (nongenerative async-chan-v4))
+;; Run BODY holding CH's mutex, then the callbacks its deliveries owe this
+;; thread (async-dispatch.ss ac-run-deferred!): a pending op's on-caller?
+;; callback runs on the thread completing it, once no channel mutex is held.
+(define jolt-vreg-chan-deferred 12)
+(define-syntax ac-locked
+  (syntax-rules ()
+    ((_ ch body ...)
+     (let ((r (jolt-with-mutex (async-chan-mu ch) body ...)))
+       (unless (eqv? 0 (virtual-register 12)) (ac-run-deferred!))
+       r))))
 (define (ac-cv-wait ch)
   (async-chan-cvw-set! ch (fx+ (async-chan-cvw ch) 1))
   (jolt-condition-wait (async-chan-cv ch) (async-chan-mu ch))
@@ -248,8 +258,8 @@
 ;; (an alts over your own port, or a port wrapping a channel) registers it here
 ;; as an alt-handler whose wake is a foreign-wake: claiming it locks the Handler,
 ;; asks active?, and commits, so a handler another port already won is dropped
-;; like any dead registration. Delivery runs the committed callback on a
-;; dispatch fiber (ac-dispatch-spawn!), as upstream dispatches it. The Handler's calls are Clojure fns in
+;; like any dead registration. Delivery hands the committed callback to
+;; dispatch as upstream's dispatch/run does (async-dispatch.ss ac-callback!). The Handler's calls are Clojure fns in
 ;; clojure.core.async.impl.protocols, looked up when first needed.
 (define-record-type foreign-wake
   (fields fh (mutable cb))
@@ -370,15 +380,16 @@
     (let ((mb (alt-handler-mailbox h)))
       (vector-set! mb 1 val) (vector-set! mb 2 port) (vector-set! mb 0 #t))
     (let ((w (alt-handler-wake h)))
-      (if w
-          (if (foreign-wake? w)
-              (let ((cb (foreign-wake-cb w)))
-                (unless (jolt-nil? cb)
-                  (ac-dispatch-spawn! (lambda () (jolt-invoke1 cb val)))))
-          (if jolt-fiber-wake-fn
-              (jolt-fiber-wake-fn w)
-              (jolt-cv-wake! (alt-handler-wcv h))))
-          (jolt-cv-wake! (alt-handler-wcv h))))))
+      (cond
+        ((not w) (jolt-cv-wake! (alt-handler-wcv h)))
+        ;; a pending put!/take!'s callback (async-dispatch.ss)
+        ((cb-wake? w) (ac-deliver-cb! w val))
+        ((foreign-wake? w)
+         (let ((cb (foreign-wake-cb w)))
+           (unless (jolt-nil? cb)
+             (ac-callback! (lambda (v) (jolt-invoke1 cb v)) val (on-caller-fn? cb)))))
+        (jolt-fiber-wake-fn (jolt-fiber-wake-fn w))
+        (else (jolt-cv-wake! (alt-handler-wcv h)))))))
 
 ;; (ac-handler-await h intr?) -- a THREAD waiter's wait on handler H's mailbox,
 ;; with no channel mutex held. #t once a deliverer filled the mailbox; #f when
@@ -455,18 +466,17 @@
               (if puts? (ac-blocked-puts ch) (ac-blocked-takes ch)))
          ac-max-pending))
 ;; alts with :default and nothing ready: the JVM registers on every port before
-;; it answers the default, so a port past the limit throws there too. Declared
-;; order (the JVM's is its scan order, random without :priority).
-(define (jolt-async-alts-check-room ports)
-  (let ((n (pvec-count ports)))
-    (let loop ((i 0))
+;; it answers the default, so a port past the limit throws there too, the first
+;; in the alts's own order (IDX-OF).
+(define (jolt-async-alts-check-room ports n idx-of)
+  (let loop ((i 0))
       (when (fx<? i n)
-        (let* ((port (pvec-nth-d ports i jolt-nil))
+        (let* ((port (pvec-nth-d ports (idx-of i) jolt-nil))
                (puts? (pvec? port))
                (ch (if puts? (pvec-nth-d port 0 jolt-nil) port)))
           (when (and (async-chan? ch) (ac-pending-near? ch puts?))
-            (jolt-with-mutex (async-chan-mu ch) (ac-check-pending! ch puts?)))
-          (loop (fx+ i 1)))))))
+            (ac-locked ch (ac-check-pending! ch puts?)))
+          (loop (fx+ i 1))))))
 (define (ac-throw-pending! puts?)
   (jolt-throw (jolt-host-throwable "java.lang.AssertionError"
     (if puts?
@@ -485,56 +495,22 @@
 (define (ac-add-putter! ch h v)
   (async-chan-alt-putters-set! ch (append (async-chan-alt-putters ch) (list (cons h v))))
   (ac-notify! ch))
-(define (ac-park-putter! ch v)
+(define (ac-park-putter! ch v . wake)
   (ac-check-pending! ch #t)
-  (let ((h (alt-handler-alloc)))
+  (let ((h (apply alt-handler-alloc wake)))
     (ac-add-putter! ch h v)
     h))
-;; The take side of the same (mu held): register a taker handler with no waiter.
-(define (ac-park-taker! ch)
+;; The take side of the same (mu held). WAKE, if given, is a cb-wake: the
+;; callback a pending take!/put! runs when completed (async-dispatch.ss).
+(define (ac-park-taker! ch . wake)
   (ac-check-pending! ch #f)
-  (let ((h (alt-handler-alloc)))
+  (let ((h (apply alt-handler-alloc wake)))
     (ac-add-taker! ch h)
     h))
-;; --- core.async's dispatch: callbacks run on fibers --------------------------
-;; The JVM hands a callback to its dispatch pool. Here it runs on a fiber, so
-;; neither a callback waiting for its op nor one waiting to run holds an OS
-;; thread. The fiber's Thread reports the pool's name, async-dispatch-N
-;; (io.ss fiber-thread-object), numbered from the counter go threads share
-;; (async-dispatch-name!). A throw from THUNK is reported and swallowed, as a
-;; pool task's is.
-(define ac-dispatch-mark 'async-dispatch)
-(define (ac-mark-dispatch! f) (jolt-fiber-thread-set! f ac-dispatch-mark))
-(define async-dispatch-n 0)
-(define async-dispatch-mu (make-mutex))
-(define (async-dispatch-name!)
-  (let ((n (jolt-with-mutex async-dispatch-mu
-             (set! async-dispatch-n (fx+ async-dispatch-n 1))
-             async-dispatch-n)))
-    (string-append "async-dispatch-" (number->string n))))
-(define (ac-dispatch-spawn! thunk)
-  (jolt-fiber-spawn* (lambda ()
-                       (*txn* #f)
-                       (guard (e (#t (async-report-uncaught! "core.async callback" e)))
-                         (thunk)))
-                     #f ac-mark-dispatch!)
-  (jolt-fiber-ensure-carrier!))
-;; Run K on the value delivered to the pending handler H, once it is delivered,
-;; with no thread held in the meantime: the dispatch fiber parks on H the way a
-;; go block's <! does, and runs K when a take, put or close completes the op.
-;; It makes itself H's wake under H's wmu, the lock alt-deliver! writes the
-;; mailbox and wakes under, so a delivery before that is seen by the wait's
-;; mailbox check and one after it resumes the fiber.
-(define (ac-on-delivered! h k)
-  (ac-dispatch-spawn!
-   (lambda ()
-     (jolt-with-mutex (alt-handler-wmu h) (alt-handler-wake-set! h (jolt-current-fiber)))
-     (jolt-fiber-waiter-wait!/ibox h #f)
-     (k (vector-ref (alt-handler-mailbox h) 1)))))
 ;; Take handler H's registration off CH (a putter when PUT?): a claimed op's on
 ;; the ports it did not win, or an interrupted one's.
 (define (ac-drop! ch h put?)
-  (jolt-with-mutex (async-chan-mu ch)
+  (ac-locked ch
     (if put?
         (async-chan-alt-putters-set! ch
           (remp (lambda (hp) (eq? (car hp) h)) (async-chan-alt-putters ch)))
@@ -723,7 +699,7 @@
            (guard (e (#t (async-report-uncaught! "transducer completion on close!" e)))
              (ac-xrf-apply* ch xrf))
            #t))))
-(define (jolt-async-close! ch) (jolt-with-mutex (async-chan-mu ch) (ac-close! ch)))
+(define (jolt-async-close! ch) (ac-locked ch (ac-close! ch)))
 
 ;; >! / >!! — put, blocking. false if closed; nil may not be put. With a
 ;; transducer the value is run through it (one put -> zero or more channel values);
@@ -748,7 +724,7 @@
             (begin (ac-drop! ch r #t) (jolt-interrupted-throw! ">!!")))
         r)))
 (define (ac-give/locked ch v intr?)
-  (jolt-with-mutex (async-chan-mu ch)
+  (ac-locked ch
     (cond
       ((async-chan-closed? ch) #f)
       ((async-chan-xrf ch)
@@ -821,7 +797,7 @@
 (define (jolt-async-take!! ch)
   (if (async-chan? ch) (ac-take ch #t) (async-custom-take!! ch)))
 (define (ac-take ch intr?)
-  (jolt-with-mutex (async-chan-mu ch)
+  (ac-locked ch
     (let loop ((reg #f))
       (cond ((eq? (async-chan-kind ch) 'promise)
              (cond ((not (ac-qempty? ch)) (ac-done reg (ac-peek ch)))
@@ -887,7 +863,7 @@
         ((async-chan-closed? ch) jolt-nil)
         (else ac-poll-empty)))
 (define (ac-poll! ch)
-  (jolt-with-mutex (async-chan-mu ch) (ac-poll!/locked ch)))
+  (ac-locked ch (ac-poll!/locked ch)))
 
 ;; non-blocking give: 'ok (accepted), 'full (would block), or 'closed.
 ;; ac-try-give!/locked: mutex must already be held.
@@ -926,7 +902,7 @@
           (else 'full)))))))
 (define (ac-try-give! ch v)
   (async-check-put! v)
-  (jolt-with-mutex (async-chan-mu ch) (ac-try-give!/locked ch v)))
+  (ac-locked ch (ac-try-give!/locked ch v)))
 
 ;; offer! / poll! — never block. offer! returns #t/#f(closed) on completion, nil if
 ;; it would block; poll! returns a value, nil (closed+empty), or the ::none sentinel.
@@ -1158,34 +1134,31 @@
                     (lambda () (jolt-async-close! w)))
     w))
 
-;; (put! ch v [cb [on-caller?]]) — async put, optional completion callback. If the
-;; put completes immediately and on-caller? (default #t), the callback runs on the
-;; calling thread; otherwise on a dispatch fiber (ac-dispatch-spawn!), which
-;; stands for core.async's dispatch pool and holds the process up no more than
-;; a pending op does. Returns true unless already closed.
-(define (ac-start-put! ch v)
+;; (put! ch v [cb [on-caller?]]) — async put, optional completion callback. With
+;; on-caller? (default #t) the callback runs on the calling thread when the put
+;; completes at once, else on the thread that completes it; without, on the
+;; :mixed pool (async-dispatch.ss). Returns true unless already closed.
+(define (ac-start-put! ch v wake)
   (async-check-put! v)
-  (jolt-with-mutex (async-chan-mu ch)
+  (ac-locked ch
     (let ((x (ac-try-give!/locked ch v)))
-      (if (eq? x 'full) (ac-park-putter! ch v) x))))
+      (if (eq? x 'full) (ac-park-putter! ch v wake) x))))
 
 ;; Protocol operations return a derefable for an immediate completion; only
 ;; a queued operation invokes its callback. Install the waiter before returning
 ;; so close or a subsequent nonblocking offer sees the registration.
-(define (ac-port-result r cb)
-  (if (alt-handler? r)
-      (begin (ac-on-delivered! r (lambda (v) (jolt-invoke1 cb v)))
-             jolt-nil)
-      (make-jolt-reduced r)))
+(define (ac-port-result r)
+  (if (alt-handler? r) jolt-nil (make-jolt-reduced r)))
 (define (ac-port-put! ch v cb)
-  (let ((r (ac-start-put! ch v)))
-    (ac-port-result (case r ((ok) #t) ((closed) #f) (else r)) cb)))
+  (let ((r (ac-start-put! ch v (ac-cb-wake cb (on-caller-fn? cb)))))
+    (ac-port-result (case r ((ok) #t) ((closed) #f) (else r)))))
 (define (ac-port-take! ch cb)
-  (ac-port-result
-    (jolt-with-mutex (async-chan-mu ch)
-      (let ((x (ac-poll!/locked ch)))
-        (if (eq? x ac-poll-empty) (ac-park-taker! ch) x)))
-    cb))
+  (ac-port-result (ac-start-take! ch (ac-cb-wake cb (on-caller-fn? cb)))))
+;; a value, or the pending taker's handler carrying WAKE
+(define (ac-start-take! ch wake)
+  (ac-locked ch
+    (let ((x (ac-poll!/locked ch)))
+      (if (eq? x ac-poll-empty) (ac-park-taker! ch wake) x))))
 
 ;; two registrations of one foreign alts (its put and its take on one channel):
 ;; like a native handler, it is never its own partner
@@ -1201,7 +1174,7 @@
   (or (not (ac-qempty? ch))
       (and (async-chan-closed? ch) (null? (async-chan-alt-putters ch)))))
 (define (ac-port-take/handler! ch fh)
-  (jolt-with-mutex (async-chan-mu ch)
+  (ac-locked ch
     (if (ac-take-ready?/locked ch)
         (let ((cb (fh-call "__claim-handler" fh)))
           (if (jolt-nil? cb) jolt-nil (make-jolt-reduced (ac-poll!/locked ch))))
@@ -1219,7 +1192,7 @@
         (else (ac-thread-taker-free? ch))))
 (define (ac-port-put/handler! ch v fh)
   (async-check-put! v)
-  (jolt-with-mutex (async-chan-mu ch)
+  (ac-locked ch
     (cond
       ((or (async-chan-closed? ch) (ac-put-room?/locked ch))
        (let ((cb (fh-call "__claim-handler" fh)))
@@ -1231,34 +1204,27 @@
        (ac-add-putter! ch (alt-handler-foreign fh) v)
        jolt-nil))))
 
-;; an immediate op's callback, run off the caller
-(define (ac-dispatch-cb! cb v)
-  (unless (jolt-nil? cb) (ac-dispatch-spawn! (lambda () (jolt-invoke cb v)))))
 (define (jolt-async-put! ch v . rest)
   (let* ((cb (if (pair? rest) (car rest) jolt-nil))
          (on-caller? (if (and (pair? rest) (pair? (cdr rest))) (jolt-truthy? (cadr rest)) #t))
          (call-cb (lambda (ok) (unless (jolt-nil? cb) (jolt-invoke cb ok)))))
-    (let ((r (ac-start-put! ch v)))
+    ;; pending, the put waits on the channel as a registration and holds no
+    ;; thread; its callback rides on the handler (async-dispatch.ss)
+    (let ((r (ac-start-put! ch v (and (not (jolt-nil? cb)) (ac-cb-wake cb on-caller?)))))
       (case r
         ((ok) (if on-caller? (call-cb #t) (ac-dispatch-cb! cb #t)) #t)
         ((closed) (if on-caller? (call-cb #f) (ac-dispatch-cb! cb #f)) #f)
-        ;; pending: the put waits on the channel as a registration and holds no
-        ;; thread. Only a callback needs anything run when it completes.
-        (else (unless (jolt-nil? cb) (ac-on-delivered! r call-cb))
-              #t)))))
+        (else #t)))))
 
 ;; (take! ch cb [on-caller?]) — async take. Same on-caller? rule as put!.
 (define (jolt-async-take! ch cb . rest)
   (let* ((on-caller? (if (pair? rest) (jolt-truthy? (car rest)) #t))
-         (call-cb (lambda (v) (unless (jolt-nil? cb) (jolt-invoke cb v))))
-         (r (jolt-with-mutex (async-chan-mu ch)
-              (let ((x (ac-poll!/locked ch)))
-                (if (eq? x ac-poll-empty) (ac-park-taker! ch) x)))))
+         ;; pending: a taker registration, no thread; the callback runs when a
+         ;; put or a close completes it (a close delivers nil)
+         (r (ac-start-take! ch (and (not (jolt-nil? cb)) (ac-cb-wake cb on-caller?)))))
     (cond
-      ;; pending: a taker registration, no thread; the callback runs when a put
-      ;; or a close completes it (a close delivers nil)
-      ((alt-handler? r) (ac-on-delivered! r call-cb))
-      (on-caller? (call-cb r))
+      ((alt-handler? r) (void))
+      (on-caller? (unless (jolt-nil? cb) (jolt-invoke cb r)))
       (else (ac-dispatch-cb! cb r)))
     jolt-nil))
 
@@ -1350,22 +1316,19 @@
 (define (async-fiber-spawn thunk)
   (jolt-fiber-go-spawn thunk))
 
-;; A go block on the thread backend: its thread is named as the JVM's dispatch
-;; pool names the threads go blocks run on. thread's keeps the default name.
-(define (async-go-spawn-thread thunk) (async-spawn-thread* thunk #t))
-(define (async-thread-spawn thunk) (async-spawn-thread* thunk #f))
-(define (async-spawn-thread* thunk dispatch?)
-  (let ((w (ac-make 1 'fixed #f)) (snap (dyn-binding-stack)))
+;; A go block on the thread backend and a thread body both run on the :mixed
+;; pool, as core.async 1.9.865 runs them (async-dispatch.ss), with the
+;; spawner's bindings and namespace.
+(define (async-go-spawn-thread thunk)
+  (let ((w (ac-make 1 'fixed #f)) (snap (dyn-binding-stack)) (ns (chez-current-ns-param)))
     ;; BEFORE the fork: a body that finishes first would otherwise publish into a
     ;; registry with no entry for it, and every later monitor would read the
     ;; missing entry as "nothing to report" — the clean-completion answer.
     (go-chan-register! w)
-    ;; a daemon, as core.async's thread and go pools' threads are on the JVM
-    (fork-thread/daemon #t
+    (async-mixed-execute!
      (lambda ()
-       (*txn* #f)                          ; go/thread body must not inherit parent's txn
-       (when dispatch? (jolt-thread-name-set! (get-thread-id) (async-dispatch-name!)))
        (dyn-binding-stack snap)
+       (chez-current-ns-param ns)
        (let ((r (guard (e (#t (cons #f e))) (cons #t (jolt-invoke thunk)))))
          (if (car r)
              (when (not (jolt-nil? (cdr r))) (jolt-async-give w (cdr r)))
@@ -1475,17 +1438,40 @@
           (else #f)))
       (let ((r (ac-poll! port)))
         (and (not (eq? r ac-poll-empty)) (jolt-vector r port)))))
-(define (jolt-async-do-alts ports priority? . blocking?)
-  (let* ((intr? (and (pair? blocking?) (jolt-truthy? (car blocking?))))
+;; A random order of 0..N-1 (upstream's random-array), the order an alts without
+;; :priority tries its ports in.
+(define (ac-shuffle n)
+  (let ((v (make-vector n 0)))
+    (do ((i 1 (fx+ i 1))) ((fx>=? i n) v)
+      (let ((j (jolt-random (fx+ i 1))))
+        (vector-set! v i (vector-ref v j))
+        (vector-set! v j i)))))
+;; OPTS: blocking? (alts!!), then default? — with :default, nothing ready answers
+;; #f, once the ports a registration would overfill have thrown as upstream's do.
+;; k -> the index of the alts's k-th try
+(define (ac-alts-order n priority?)
+  (if (jolt-truthy? priority?)
+      (lambda (k) k)
+      (let ((perm (ac-shuffle n))) (lambda (k) (vector-ref perm k)))))
+;; the I-th optional argument, as a boolean
+(define (ac-opt opts i)
+  (let ((t (list-tail-or-null opts i))) (and (pair? t) (jolt-truthy? (car t)))))
+(define (list-tail-or-null l i)
+  (if (or (fx=? i 0) (null? l)) l (list-tail-or-null (cdr l) (fx- i 1))))
+(define (jolt-async-do-alts ports priority? . opts)
+  (let* ((intr? (ac-opt opts 0))
+         (default? (ac-opt opts 1))
          (n (pvec-count ports))
-         (start (if (jolt-truthy? priority?) 0 (jolt-random n)))
-         (idx-of (lambda (k) (let ((m (fx+ start k))) (if (fx<? m n) m (fx- m n))))))
+         (idx-of (ac-alts-order n priority?)))
     ;; FAST PASS: one non-blocking attempt per op, no handler. Consumption here IS
     ;; the alts result, so consuming directly is correct on this pass only.
     (let fast-loop ((k 0))
-      (if (fx<? k n)
-          (or (ac-alts-now (pvec-nth-d ports (idx-of k) jolt-nil))
-              (fast-loop (fx+ k 1)))
+      (cond
+        ((fx<? k n)
+         (or (ac-alts-now (pvec-nth-d ports (idx-of k) jolt-nil))
+             (fast-loop (fx+ k 1))))
+        (default? (jolt-async-alts-check-room ports n idx-of) #f)
+        (else
           ;; No fast hit — one shared handler across all ports. Per op, under the
           ;; channel mutex: compute readiness with NO side effects; if ready, CLAIM
           ;; FIRST, then consume (a failed claim means a deliverer on an earlier
@@ -1541,10 +1527,13 @@
                    ;; of the alts. Its registrations so far are withdrawn first
                    ;; (the JVM leaves them live); one that already completed
                    ;; wins, and the alts answers it instead.
+                   ;; a port past MAX-QUEUE-SIZE: upstream's assert throws out
+                   ;; of the alts and leaves what it registered on earlier
+                   ;; ports live, so a later op there still commits to it. A
+                   ;; fiber's wake is let go first: nothing may resume it then.
                    (refuse (lambda (puts?)
-                             (if (alt-claim! h)
-                                 (begin (unregister!) (ac-throw-pending! puts?))
-                                 (await)))))
+                             (jolt-with-mutex (alt-handler-wmu h) (alt-handler-wake-set! h #f))
+                             (ac-throw-pending! puts?))))
               (let reg-loop ((j 0))
                 (if (fx=? j n)
                     (await)
@@ -1557,7 +1546,7 @@
                                       (reg-loop (fx+ j 1)))
                         ((lost) (await))
                         ((full) (refuse put?))
-                        (else (finish (car res) (cdr res)))))))))))))
+                        (else (finish (car res) (cdr res))))))))))))))
 
 ;; One op of an alts on CH for its handler H, under CH's mutex: (val . ch) when
 ;; it completed now, 'registered, 'lost when an earlier registration of H
@@ -1565,7 +1554,7 @@
 ;; effect; a ready op CLAIMS H FIRST and only then consumes. A registration
 ;; notifies under the same lock, so a fresh taker pairs with parked putters.
 (define (ac-alts-step! h ch put? v)
-  (jolt-with-mutex (async-chan-mu ch)
+  (ac-locked ch
     (cond
       ((not (if put?
                 (or (async-chan-closed? ch) (ac-put-room?/locked ch))
@@ -1634,8 +1623,7 @@
 (cca-def! "go-spawn" async-go-spawn)
 ;; thread-spawn: always a real OS thread, whatever *go-backend* says (thread
 ;; is the documented escape; the go macro dispatches, thread must not).
-(cca-def! "thread-spawn" async-thread-spawn)
-(cca-def! "__alts-check-room" jolt-async-alts-check-room)
+(cca-def! "thread-spawn" async-go-spawn-thread)
 ;; fiber-spawn: always a fiber, whatever *go-backend* says — what the overlay's
 ;; io-thread / (thread-call f :io) spawns through.
 (cca-def! "fiber-spawn" async-fiber-spawn)

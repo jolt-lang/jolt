@@ -460,15 +460,6 @@
 ;; The __do-alts host primitive handles the fast pass, registration, wait, and
 ;; unregistration atomically under per-channel locks.
 
-(defn- alt-attempt [port]
-  (if (vector? port)
-    (let [ch (nth port 0) v (nth port 1)]
-      (assert (some? v) "Can't put nil on channel")
-      (let [r (clojure.core.async/__offer! ch v)]
-        (when (some? r) [r ch])))
-    (let [r (clojure.core.async/__poll! port)]
-      (when (not= r ::none) [r port]))))
-
 ;; alts over ports that are not all native channels: upstream's do-alts. One
 ;; flag, shared by a Handler per op, is offered to each port's take!/put! in
 ;; turn (in order with :priority, else shuffled); the first port to complete
@@ -547,19 +538,10 @@
                     native?))]
     (if-not native?
       (do-alts-custom ports opts)
-    ;; one fast non-blocking scan for :default support
-    (let [start (if (:priority opts) 0 (rand-int n))
-          hit (loop [k 0]
-                (when (< k n)
-                  (let [j (+ start k) i (if (< j n) j (- j n))]
-                    (or (alt-attempt (nth ports i))
-                        (recur (inc k))))))]
-      (if hit
-        hit
-        (if has-default
-          (do (clojure.core.async/__alts-check-room ports)
-              [(:default opts) :default])
-          (clojure.core.async/__do-alts ports (boolean (:priority opts)) blocking?)))))))
+    ;; :default rides on the same scan, in the same order: nothing ready
+    ;; answers nil there instead of registering
+    (or (clojure.core.async/__do-alts ports (boolean (:priority opts)) blocking? has-default)
+        [(:default opts) :default]))))
 
 (defn do-alts
   "Returns [val port] for the first ready op among ports. ports is a vector of
@@ -721,21 +703,28 @@
   ([f] (fn-handler f true))
   ([f blockable?] (impl/->FnHandler f blockable?)))
 
+;; upstream's put!/take!: the callback runs on the caller when the op completes
+;; at once and on-caller? holds, else on the :mixed pool; a pending one carries
+;; :on-caller? meta, so a native channel the port forwards to runs it on the
+;; thread completing the op (host/chez/java/async-dispatch.ss).
 (defn- port-callback! [cb value on-caller?]
-  (if on-caller? (cb value) (thread-call #(cb value))))
+  (if on-caller? (cb value) (clojure.core.async/__mixed-execute #(cb value))))
+
+(defn- on-caller [cb on-caller?]
+  (if on-caller? (with-meta cb {:on-caller? true}) cb))
 
 (defn ^:no-doc __custom-put!
   ([port v] (__custom-put! port v (fn [_]) true))
   ([port v cb] (__custom-put! port v cb true))
   ([port v cb on-caller?]
-   (if-let [box (impl/put! port v (fn-handler cb))]
+   (if-let [box (impl/put! port v (fn-handler (on-caller cb on-caller?)))]
      (let [ok @box] (port-callback! cb ok on-caller?) ok)
      true)))
 
 (defn ^:no-doc __custom-take!
   ([port cb] (__custom-take! port cb true))
   ([port cb on-caller?]
-   (when-let [box (impl/take! port (fn-handler cb))]
+   (when-let [box (impl/take! port (fn-handler (on-caller cb on-caller?)))]
      (port-callback! cb @box on-caller?))
    nil))
 

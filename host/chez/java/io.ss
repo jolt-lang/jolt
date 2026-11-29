@@ -3755,8 +3755,8 @@
 (define jthread-fiber-slot 13)
 (define (jthread-fiber st) (vector-ref st jthread-fiber-slot))
 (define (jthread-fiber-set! st f) (vector-set! st jthread-fiber-slot f))
-(define (virtual-thread-object f name)
-  (let ((obj (make-thread-object #f name #t #f #t 5 (jolt-fiber-ibox! f))))
+(define (virtual-thread-object f)
+  (let ((obj (make-thread-object #f "" #t #f #t 5 (jolt-fiber-ibox! f))))
     (bind-virtual-thread! obj f)
     obj))
 ;; Make OBJ fiber F's Thread: the fiber slot, the fiber's field, and done when it ends.
@@ -3772,14 +3772,9 @@
           (jolt-cv-wake! (vector-ref st 3)))))))
 ;; The fiber's object, made once. Only the fiber's own code and whoever it hands
 ;; the object to can ask, and the fiber runs on one thread at a time, so the
-;; field needs no lock when the fiber asks for itself. Until then the field may
-;; hold async.ss's dispatch mark: a callback's fiber, whose Thread is named as
-;; the JVM's dispatch pool names its threads, the number taken when first asked.
+;; field needs no lock when the fiber asks for itself.
 (define (fiber-thread-object f)
-  (let ((t (jolt-fiber-thread f)))
-    (cond ((not t) (virtual-thread-object f ""))
-          ((eq? t ac-dispatch-mark) (virtual-thread-object f (async-dispatch-name!)))
-          (else t))))
+  (or (jolt-fiber-thread f) (virtual-thread-object f)))
 ;; Names live in an id-keyed table for the same reason, under the handle mutex:
 ;; a thread parameter is only readable by its own thread. A thread nobody named
 ;; answers the JVM's default shape — the boot thread is "main", anything else

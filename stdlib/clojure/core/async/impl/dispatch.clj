@@ -21,12 +21,12 @@
              a flow can hold far more :io processes than there are threads, and
              each costs a stack rather than an OS thread. A flow process's loop is
              mostly channel ops, which is exactly this shape.
-    :mixed   a real thread, one per task. A :mixed step may block somewhere the
-             runtime cannot see (a raw fd, a blocking FFI call), and
-             that pins a fiber's carrier; a thread is the escape. One per task and
-             not a pool because a flow process's task is its whole lifetime —
-             pooling buys no reuse, while a bounded pool silently strands every
-             process past the worker count.
+    :mixed   a real thread. A :mixed step may block somewhere the runtime
+             cannot see (a raw fd, a blocking FFI call), and that pins a fiber's
+             carrier; a thread is the escape. It is core.async's own :mixed pool,
+             the one go blocks, thread bodies and callbacks run on: cached and
+             unbounded like upstream's, so a long-lived flow process holds one
+             thread and none is stranded behind a worker count.
     :compute a cached pool. Unlike the other two this runs one SHORT task per
              message (flow futurizes a :compute step per call and waits on it), so
              thread reuse is the whole point: a stream of :compute calls is served
@@ -42,16 +42,9 @@
   (reify Executor
     (execute [_ r] (async/fiber-execute r))))
 
-(def ^:private thread-counter (atom 0))
-
 (def ^:private mixed-executor
   (reify Executor
-    (execute [_ r]
-      ;; a daemon, as core.async's own threads are: it must not hold the
-      ;; process up once the program is done
-      (doto (Thread. r (str "async-mixed-" (swap! thread-counter inc)))
-        (.setDaemon true)
-        (.start)))))
+    (execute [_ r] (async/__mixed-execute r))))
 
 ;; Lazy: a flow that never runs a :compute step never builds the pool. (A cached
 ;; pool forks no worker until a task arrives, so this no longer costs a thread at
