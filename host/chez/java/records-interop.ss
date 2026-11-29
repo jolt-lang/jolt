@@ -1315,12 +1315,14 @@
 (register-static-method! "java.lang.Long" "decode" '("java.lang.String") "java.lang.Long")
 ;; Statics registered a row at a time: a method and its overloads, each a
 ;; string of class letters, return class first: D double, F float, J long,
-;; I int, O Object, N Number, B BigInteger, S String. A return class may be a
-;; primitive, which the analyzer types an argument by (hints.clj jvm-type).
+;; I int, C char, Z boolean, O Object, N Number, B BigInteger, S String, A char[].
+;; A return class may be a primitive, which the analyzer types an argument by
+;; (hints.clj jvm-type).
 (define (register-static-rows! cls rows)
   (let ((letter (lambda (ch)
                   (case ch
                     ((#\D) "double") ((#\F) "float") ((#\J) "long") ((#\I) "int")
+                    ((#\C) "char") ((#\Z) "boolean") ((#\A) "[C")
                     ((#\O) "java.lang.Object") ((#\N) "java.lang.Number")
                     ((#\S) "java.lang.String") (else "java.math.BigInteger")))))
     (for-each
@@ -1423,6 +1425,23 @@
 (for-each (lambda (p) (register-static-method! "java.lang.Integer" "valueOf" p "java.lang.Integer"))
           '(("java.lang.String") ("int") ("java.lang.String" "int")))
 (register-static-method! "java.lang.Character" "valueOf" '("char") "java.lang.Character")
+;; Character's statics over chars and ints, every overload JDK 21 has of the
+;; members jolt registers, in Class.getMethods order. A call the compiler resolves
+;; from its arguments' classes unboxes them as the JVM's does: a ^Character nil
+;; to isDigit is isDigit(char) and fails unboxing, a NullPointerException, where
+;; an untyped one is the Reflector's "No matching method" (host-static.ss
+;; nil-prim rows). A member with one overload is left out: the JVM compiler
+;; resolves it whatever the argument, and its shim unboxes the way that call
+;; does ((Character/isAlphabetic \a) is a ClassCastException), at no cost to a
+;; call that passes the right kind.
+(register-static-rows! "java.lang.Character"
+ '(("isJavaIdentifierStart" "ZI" "ZC") ("isJavaIdentifierPart" "ZI" "ZC") ("toString" "SI" "SC")
+   ("isDigit" "ZC" "ZI") ("isLowerCase" "ZC" "ZI") ("isUpperCase" "ZI" "ZC")
+   ("isWhitespace" "ZC" "ZI") ("toLowerCase" "II" "CC") ("toUpperCase" "II" "CC")
+   ("getType" "IC" "II") ("isLetter" "ZC" "ZI") ("isLetterOrDigit" "ZI" "ZC")
+   ("isTitleCase" "ZI" "ZC") ("isDefined" "ZC" "ZI") ("toTitleCase" "CC" "II")
+   ("digit" "ICI" "III") ("getNumericValue" "II" "IC") ("isSpaceChar" "ZC" "ZI")
+   ("isISOControl" "ZI" "ZC")))
 ;; UUID, URI, File
 (register-static-method! "java.util.UUID" "randomUUID" '() "java.util.UUID")
 (register-static-method! "java.util.UUID" "fromString" '("java.lang.String") "java.util.UUID")

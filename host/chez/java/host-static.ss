@@ -678,6 +678,183 @@
             f))
       f))
 
+;; ---- nil where every overload takes a primitive ------------------------------
+;; The Reflector never matches nil to a primitive parameter (paramArgTypeMatch).
+;; So a call to a static with SEVERAL overloads at that argument count, made
+;; with nil at a position every one of them declares primitive, fits none and is
+;; "No matching method isDigit found taking 1 args", an IllegalArgumentException.
+;; The shims answered a NullPointerException from whatever unboxed the nil first
+;; (jolt#1928).
+;;
+;; Only a call the compiler could not resolve reaches the shim with a nil this
+;; way: an argument jolt types as a primitive is never nil, and an untyped one is
+;; exactly the call the JVM compiler leaves to the Reflector. A member with ONE
+;; overload at that count has no row: the JVM compiler resolves to it directly,
+;; and the nil fails while unboxing, a NullPointerException there as well
+;; (Character/isAlphabetic, Long/numberOfLeadingZeros).
+;;
+;; Each row is (key member count position ...): the positions, counted from 0,
+;; where every public static overload of that count takes a primitive, read by
+;; reflection from the JDK. A member may have one row per count. Registration
+;; wraps the member so it refuses a nil at one of those positions before the
+;; shim runs; every other call reaches the shim as it did. `make hostnilprim`
+;; fails on a row that names nothing registered at that count, and on a row
+;; whose member does not refuse.
+(define host-static-nil-prim-rows
+  '(
+    ("Arrays" "compare" 6 1 2 4 5)
+    ("Arrays" "compareUnsigned" 6 1 2 4 5)
+    ("Arrays" "copyOf" 2 1)
+    ("Arrays" "copyOfRange" 3 1 2)
+    ("Arrays" "fill" 4 1 2)
+    ("Arrays" "mismatch" 6 1 2 4 5)
+    ("Arrays" "sort" 3 1 2)
+    ("Arrays" "stream" 3 1 2)
+    ("BigDecimal" "valueOf" 1 0)
+    ("Character" "codePointAt" 2 1)
+    ("Character" "digit" 2 0 1)
+    ("Character" "getNumericValue" 1 0)
+    ("Character" "getType" 1 0)
+    ("Character" "isDefined" 1 0)
+    ("Character" "isDigit" 1 0)
+    ("Character" "isISOControl" 1 0)
+    ("Character" "isJavaIdentifierPart" 1 0)
+    ("Character" "isJavaIdentifierStart" 1 0)
+    ("Character" "isLetter" 1 0)
+    ("Character" "isLetterOrDigit" 1 0)
+    ("Character" "isLowerCase" 1 0)
+    ("Character" "isSpaceChar" 1 0)
+    ("Character" "isTitleCase" 1 0)
+    ("Character" "isUpperCase" 1 0)
+    ("Character" "isWhitespace" 1 0)
+    ("Character" "toLowerCase" 1 0)
+    ("Character" "toString" 1 0)
+    ("Character" "toTitleCase" 1 0)
+    ("Character" "toUpperCase" 1 0)
+    ("Math" "abs" 1 0)
+    ("Math" "absExact" 1 0)
+    ("Math" "addExact" 2 0 1)
+    ("Math" "ceilDiv" 2 0 1)
+    ("Math" "ceilDivExact" 2 0 1)
+    ("Math" "ceilMod" 2 0 1)
+    ("Math" "clamp" 3 0 1 2)
+    ("Math" "copySign" 2 0 1)
+    ("Math" "decrementExact" 1 0)
+    ("Math" "divideExact" 2 0 1)
+    ("Math" "floorDiv" 2 0 1)
+    ("Math" "floorDivExact" 2 0 1)
+    ("Math" "floorMod" 2 0 1)
+    ("Math" "fma" 3 0 1 2)
+    ("Math" "getExponent" 1 0)
+    ("Math" "incrementExact" 1 0)
+    ("Math" "max" 2 0 1)
+    ("Math" "min" 2 0 1)
+    ("Math" "multiplyExact" 2 0 1)
+    ("Math" "negateExact" 1 0)
+    ("Math" "nextAfter" 2 0 1)
+    ("Math" "nextDown" 1 0)
+    ("Math" "nextUp" 1 0)
+    ("Math" "round" 1 0)
+    ("Math" "scalb" 2 0 1)
+    ("Math" "signum" 1 0)
+    ("Math" "subtractExact" 2 0 1)
+    ("Math" "ulp" 1 0)
+    ("Objects" "checkIndex" 2 0 1)
+    ("StrictMath" "abs" 1 0)
+    ("StrictMath" "absExact" 1 0)
+    ("StrictMath" "addExact" 2 0 1)
+    ("StrictMath" "ceilDiv" 2 0 1)
+    ("StrictMath" "ceilDivExact" 2 0 1)
+    ("StrictMath" "ceilMod" 2 0 1)
+    ("StrictMath" "clamp" 3 0 1 2)
+    ("StrictMath" "copySign" 2 0 1)
+    ("StrictMath" "decrementExact" 1 0)
+    ("StrictMath" "divideExact" 2 0 1)
+    ("StrictMath" "floorDiv" 2 0 1)
+    ("StrictMath" "floorDivExact" 2 0 1)
+    ("StrictMath" "floorMod" 2 0 1)
+    ("StrictMath" "fma" 3 0 1 2)
+    ("StrictMath" "getExponent" 1 0)
+    ("StrictMath" "incrementExact" 1 0)
+    ("StrictMath" "max" 2 0 1)
+    ("StrictMath" "min" 2 0 1)
+    ("StrictMath" "multiplyExact" 2 0 1)
+    ("StrictMath" "negateExact" 1 0)
+    ("StrictMath" "nextAfter" 2 0 1)
+    ("StrictMath" "nextDown" 1 0)
+    ("StrictMath" "nextUp" 1 0)
+    ("StrictMath" "round" 1 0)
+    ("StrictMath" "scalb" 2 0 1)
+    ("StrictMath" "signum" 1 0)
+    ("StrictMath" "subtractExact" 2 0 1)
+    ("StrictMath" "ulp" 1 0)))
+;; "Key/member" -> ((count position ...) ...), one entry per row
+(define host-static-nil-prims
+  (let ((t (make-hashtable string-hash string=?)))
+    (for-each (lambda (r)
+                (let ((k (string-append (car r) "/" (cadr r))))
+                  (hashtable-set! t k (cons (cddr r) (hashtable-ref t k '())))))
+              host-static-nil-prim-rows)
+    t))
+(define (host-nil-prim-refuse member n)
+  (throw-jvm 'IllegalArgumentException
+             (string-append "No matching method " member " found taking "
+                            (number->string n) " args")))
+;; Does a call of these arguments put nil at one of GUARDS' positions for its count?
+(define (host-nil-prim-hit? guards args)
+  (let ((g (assv (length args) guards)))
+    (and g (exists (lambda (i) (jolt-nil? (list-ref args i))) (cdr g)))))
+;; The member as registration stores it, keeping its arity mask. The one- to
+;; three-argument calls test their positions without consing an argument list:
+;; Math/max and Character/isDigit are hot on an untyped argument. One wrapper per
+;; procedure and member, as for host-arity-declared: the FQN and the simple name
+;; hand the same procedure over twice, and must store the same value.
+(define host-nil-prim-wrappers (make-weak-eq-hashtable))   ; f -> ((key . wrapper) ...)
+(define (host-nil-prim-declared key member f)
+  (let ((guards (and (procedure? f)
+                     (hashtable-ref host-static-nil-prims (string-append key "/" member) #f))))
+    (if (not guards)
+        f
+        (let* ((rk (string-append key "/" member))
+               (known (hashtable-ref host-nil-prim-wrappers f '()))
+               (hit (assoc rk known)))
+          (if hit
+              (cdr hit)
+              (let* ((at? (lambda (n i) (let ((g (assv n guards))) (and g (memv i (cdr g)) #t))))
+                     (g10 (at? 1 0)) (g20 (at? 2 0)) (g21 (at? 2 1))
+                     (g30 (at? 3 0)) (g31 (at? 3 1)) (g32 (at? 3 2))
+                     (mask (procedure-arity-mask f))
+                     ;; a member of one fixed count is wrapped by a lambda of that
+                     ;; count, which has its mask already: no arity wrapper
+                     ;; between the call and the test
+                     (w (case mask
+                          ((2) (lambda (a)
+                                 (if (and g10 (jolt-nil? a)) (host-nil-prim-refuse member 1) (f a))))
+                          ((4) (lambda (a b)
+                                 (if (or (and g20 (jolt-nil? a)) (and g21 (jolt-nil? b)))
+                                     (host-nil-prim-refuse member 2)
+                                     (f a b))))
+                          (else
+                        (make-arity-wrapper-procedure
+                          (case-lambda
+                            ((a)
+                             (if (and g10 (jolt-nil? a)) (host-nil-prim-refuse member 1) (f a)))
+                            ((a b)
+                             (if (or (and g20 (jolt-nil? a)) (and g21 (jolt-nil? b)))
+                                 (host-nil-prim-refuse member 2)
+                                 (f a b)))
+                            ((a b c)
+                             (if (or (and g30 (jolt-nil? a)) (and g31 (jolt-nil? b)) (and g32 (jolt-nil? c)))
+                                 (host-nil-prim-refuse member 3)
+                                 (f a b c)))
+                            (args
+                             (if (host-nil-prim-hit? guards args)
+                                 (host-nil-prim-refuse member (length args))
+                                 (apply f args))))
+                          mask #f)))))
+                (hashtable-set! host-nil-prim-wrappers f (cons (cons rk w) known))
+                w))))))
+
 ;; ---- what a static site may cache ------------------------------------------
 ;; A `Class/member` site caches what the name resolved to (host-static-site
 ;; below). That answer holds until the registry changes, and the registry changes
@@ -739,7 +916,9 @@
       (unless (string=? name short)
         (hashtable-set! class-statics-tbl short h))
       (for-each (lambda (p)
-                  (let ((v (host-arity-declared host-static-arities short (car p) (cdr p) #f))
+                  (let ((v (host-nil-prim-declared
+                             short (car p)
+                             (host-arity-declared host-static-arities short (car p) (cdr p) #f)))
                         (old (hashtable-ref h (car p) #f)))
                     (when (and old report?) (registry-collision! "static" name (car p) old v))
                     (hashtable-set! h (car p) v)))

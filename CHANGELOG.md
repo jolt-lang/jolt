@@ -166,6 +166,33 @@ fixes, mostly from a review of 0.8.31, and speedups: array and shift primitives,
 
 ### Fixed
 
+- **An untyped nil passed to a static whose overloads all take a primitive is
+  "No matching method".** `(Character/isDigit (identity nil))`, `Math/max`,
+  `Math/abs` and their kin raised a NullPointerException from the shim; the
+  JVM's Reflector never matches nil to a primitive parameter and raises an
+  IllegalArgumentException. A static with a single overload at that count still
+  unboxes and raises the NullPointerException, as on the JVM (#1928).
+- A `^Character`-hinted nil passed to `Character/isDigit` and its kin is a
+  NullPointerException: the call resolves to the `char` overload and fails
+  unboxing, as the JVM compiler's does. Statics with one overload unbox their
+  argument the same way, so `(Double/isNaN nil)` and
+  `(Character/isHighSurrogate nil)` throw where they answered false, and
+  `(Character/isAlphabetic \a)` is a ClassCastException.
+- `Integer/bitCount` exists, with the rest of `Integer`'s and `Long`'s bit
+  statics (`highestOneBit`, `lowestOneBit`, `numberOfTrailingZeros`,
+  `reverseBytes`, `rotateLeft`, `rotateRight`, `compress`, `expand`,
+  `Long/signum`), `Short/reverseBytes`, the unsigned arithmetic
+  (`compareUnsigned`, `divideUnsigned`, `remainderUnsigned`,
+  `toUnsignedString`, `toUnsignedLong`), `sum`/`max`/`min`/`hashCode` on the
+  boxed numbers, `Double/isFinite` and `Float/isFinite`, and `Boolean`'s
+  `compare`, `hashCode` and `logicalAnd`/`Or`/`Xor`.
+- `Integer/toString` and `Long/toString` with a radix outside 2..36 use 10
+  instead of failing; `Integer/parseInt` and `Long/parseLong` over a
+  `(text, begin, end, radix)` range parse that slice, where they read `begin`
+  as the radix, and name the failing index as the JDK does; `Short/valueOf` and `Byte/valueOf` take their radix;
+  `Character/highSurrogate` of a non-astral int answers the JDK's char, and
+  `Character/toChars` of a value that is no code point is an
+  IllegalArgumentException.
 - **On Windows, jolt's caches go under the profile folder when `HOME` is
   unset.** `~/.m2`, the gitlibs and the `~/.jolt` aot, runtime and build caches
   read `HOME` alone and fell back to the current directory, so from a desktop
