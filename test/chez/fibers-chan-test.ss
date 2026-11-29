@@ -330,7 +330,7 @@
 ;; in this same process — no absolute ceilings.
 ;;
 ;; Timed the way test/chez/rrb-scaling-test.ss times its arms: each arm is one
-;; batch of a few ms (2M calls, 200000 immediate takes, 2000 parked takes), the
+;; batch of a few ms (2M calls, 200000 immediate takes, 1000 parked takes), the
 ;; three run in a rotating order over 5 rounds from a full collection each, and
 ;; each arm keeps its fastest batch. One reading per arm, in a fixed order, let
 ;; a burst of load land on one arm and decide both comparisons. A miss is
@@ -360,7 +360,8 @@
       (/ (exact->inexact (- (mono-nanos) t0)) IMM-N))))
 
 ;; parked: fibers each take one value from an empty channel, woken by a pump
-(define PARK-N 2000)
+;; under core.async's 1024 pending takes per channel (async.ss ac-pending-full?)
+(define PARK-N 1000)
 (define (park-batch-ns)
   (let* ((ch (jolt-async-chan))
          (fibs (spawn-n PARK-N (lambda (_) (sa-fiber-spawn (lambda () (jolt-fiber-<! ch)))))))
