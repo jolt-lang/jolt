@@ -1291,6 +1291,19 @@
    :check :prose
    :why "*go-backend* :fiber has no JVM counterpart; the default :thread backend runs a go block on a platform thread, as the JVM does"
    :note "Pinned by the \"virtual threads / fibers\" rows in test/chez/unit.edn. The fiber's Thread object is virtual-thread-object in host/chez/java/io.ss and its flag is read by current-interrupt-box in host/chez/java/host-static-methods.ss."}
+  ;; A go block on the default :thread backend runs on the :mixed pool, as
+  ;; core.async 1.9.865 runs one, but its body is a plain function: a park (<!,
+  ;; >!, alts!) blocks the pool thread until the op completes. The JVM's go is a
+  ;; state machine that gives its dispatch thread back at every park and resumes on
+  ;; whichever pool thread is free. So 1000 go blocks parked at once hold 1000 jolt
+  ;; pool threads and none of the JVM's. The :fiber backend (opt-in) parks for real.
+  {:category :concurrency-model
+   :behavior "(dotimes [_ 1000] (go (<! c))) on the default backend"
+   :jvm "the parked go blocks hold no thread; the :mixed pool stays at its working size"
+   :jolt "each parked go block holds a :mixed pool thread until its op completes"
+   :check :prose
+   :why "the difference is how many threads the pool holds while blocks are parked, which no single expression renders the same on two machines; the thread backend is a deliberate default (blocking inside go stays legal and parallel), and *go-backend* :fiber is the parking alternative"
+   :note "async.ss async-go-spawn-thread; the :fiber backend is fibers-async.ss jolt-fiber-go-spawn."}
   ;; An alts that both takes from and puts to the same unbuffered channel. On the
   ;; JVM the put finds the alts's own take registered and commits against it: the
   ;; alts answers [true ch] and the value goes to a callback nobody reads. jolt

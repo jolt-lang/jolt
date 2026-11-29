@@ -151,9 +151,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   are pruned, so an `alts!` over a port of your own that keeps losing leaves
   nothing to pile up. An `alts!` refused there leaves its earlier registrations
   in place, as the JVM's does.
-- **`alts!` with `:default` tries its ports in the order one without it does**:
-  a fresh random order unless `:priority`, as upstream shuffles. Both started
-  at a random port and went round in declared order.
+- **`alts!` with `:default` works as upstream's does.** It tries its ports in
+  the order one without it does (a fresh random order unless `:priority`),
+  registering on each as it goes, and answers the default only if no op landed
+  on one of those registrations before the end; a put that arrives on an
+  earlier port while it is still scanning now wins, as on the JVM. That
+  registration makes an `alts!!` with `:default` that finds nothing ready about
+  1.3x slower (two empty ports: 470 to 610 ns), a cost taken on purpose to
+  match 1.9.865.
 - **A protocol defined again after `remove-ns` starts with no extensions.**
   Extensions were filed under the protocol's name and outlived its namespace,
   so a namespace removed and loaded back (a reload) kept every `extend` its

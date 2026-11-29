@@ -475,25 +475,6 @@
                          (filter ac-reg-live? es))))
            (if puts? (async-chan-alt-putters-set! ch live) (async-chan-alt-takers-set! ch live))
            (fx>=? (length live) room)))))
-;; The same, read without the mutex: a filter for a caller that would otherwise
-;; take it only to find room, which is nearly always.
-(define (ac-pending-near? ch puts?)
-  (fx>=? (fx+ (ac-length-upto (if puts? (async-chan-alt-putters ch) (async-chan-alt-takers ch))
-                              ac-max-pending)
-              (if puts? (ac-blocked-puts ch) (ac-blocked-takes ch)))
-         ac-max-pending))
-;; alts with :default and nothing ready: the JVM registers on every port before
-;; it answers the default, so a port past the limit throws there too, the first
-;; in the alts's own order (IDX-OF).
-(define (jolt-async-alts-check-room ports n idx-of)
-  (let loop ((i 0))
-      (when (fx<? i n)
-        (let* ((port (pvec-nth-d ports (idx-of i) jolt-nil))
-               (puts? (pvec? port))
-               (ch (if puts? (pvec-nth-d port 0 jolt-nil) port)))
-          (when (and (async-chan? ch) (ac-pending-near? ch puts?))
-            (ac-locked ch (ac-check-pending! ch puts?)))
-          (loop (fx+ i 1))))))
 (define (ac-throw-pending! puts?)
   (jolt-throw (jolt-host-throwable "java.lang.AssertionError"
     (if puts?
@@ -1459,6 +1440,20 @@
           (else #f)))
       (let ((r (ac-poll! port)))
         (and (not (eq? r ac-poll-empty)) (jolt-vector r port)))))
+;; A thread's handler for alts with :default, kept between calls: such an alts
+;; leaves no registration behind (it unregisters before it answers), so the
+;; next one on the thread can reuse it rather than pay for a fresh handler's
+;; mutexes and condition. Threads only: a fiber can park in the await, and its
+;; carrier's other fibers would share it. A refused alts leaves its handler
+;; registered, so it drops it from the cache.
+(define ac-default-cache (make-thread-parameter #f))
+(define (ac-default-handler!)
+  (let ((h (ac-default-cache)))
+    (if h
+        (begin (alt-handler-active?-set! h #t)
+               (vector-set! (alt-handler-mailbox h) 0 #f)
+               h)
+        (let ((h (alt-handler-alloc))) (ac-default-cache h) h))))
 ;; A random order of 0..N-1 (upstream's random-array), the order an alts without
 ;; :priority tries its ports in.
 (define (ac-shuffle n)
@@ -1468,7 +1463,7 @@
         (vector-set! v i (vector-ref v j))
         (vector-set! v j i)))))
 ;; OPTS: blocking? (alts!!), then default? — with :default, nothing ready answers
-;; #f, once the ports a registration would overfill have thrown as upstream's do.
+;; #f.
 ;; k -> the index of the alts's k-th try
 (define (ac-alts-order n priority?)
   (if (jolt-truthy? priority?)
@@ -1488,10 +1483,10 @@
     ;; the alts result, so consuming directly is correct on this pass only.
     (let fast-loop ((k 0))
       (cond
-        ((fx<? k n)
+        ;; with :default, the one pass is the registering one, as upstream's
+        ((and (fx<? k n) (not default?))
          (or (ac-alts-now (pvec-nth-d ports (idx-of k) jolt-nil))
              (fast-loop (fx+ k 1))))
-        (default? (jolt-async-alts-check-room ports n idx-of) #f)
         (else
           ;; No fast hit — one shared handler across all ports. Per op, under the
           ;; channel mutex: compute readiness with NO side effects; if ready, CLAIM
@@ -1516,9 +1511,9 @@
           ;; A fiber registers on every port below and then parks, so the lock
           ;; check comes first (locks.ss jolt-fiber-may-park!). The gate cannot
           ;; see this one: the await is reached through jolt-fiber-alt-await-fn.
-          (let* ((_ (jolt-fiber-may-park! 'clojure.core.async/alts!))
+          (let* ((_ (unless default? (jolt-fiber-may-park! 'clojure.core.async/alts!)))
                  (f (jolt-current-fiber))
-                 (h (alt-handler-alloc f))
+                 (h (if (and default? (not f)) (ac-default-handler!) (alt-handler-alloc f)))
                  (registered '()))
             (let* ((unregister!
                     (lambda ()
@@ -1553,11 +1548,17 @@
                    ;; ports live, so a later op there still commits to it. A
                    ;; fiber's wake is let go first: nothing may resume it then.
                    (refuse (lambda (puts?)
+                             (when (eq? h (ac-default-cache)) (ac-default-cache #f))
                              (jolt-with-mutex (alt-handler-wmu h) (alt-handler-wake-set! h #f))
                              (ac-throw-pending! puts?))))
               (let reg-loop ((j 0))
                 (if (fx=? j n)
-                    (await)
+                    ;; with :default, upstream registers on every port and then
+                    ;; commits the flag itself: an op that landed on one of the
+                    ;; registrations meanwhile wins, else the default does
+                    (cond ((not default?) (await))
+                          ((alt-claim! h) (unregister!) #f)
+                          (else (await)))
                     (let* ((port (pvec-nth-d ports (idx-of j) jolt-nil))
                            (put? (pvec? port))
                            (ch (if put? (pvec-nth-d port 0 jolt-nil) port))
