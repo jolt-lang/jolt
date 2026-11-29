@@ -254,6 +254,19 @@
            :jvm "throws UnsupportedOperationException"
            :jolt "[2 java.lang.Long]"}
    :note "(let [^double x 2] x) is 2.0, a Double. A cast that fails raises what the cast raises: (let [^long x 1e30] x) is IllegalArgumentException, at run time."}
+;; A class (or any non-numeric) tag over a primitive init is refused as on the
+;; JVM. A BigInt literal is not primitive there, but jolt reads 2N as the same
+;; fixnum as 2 (the one exact integer, :integer-box-model), so the analyzer
+;; cannot tell (let [^Object x 2N] x) from (let [^Object x 2] x) and refuses
+;; both. A BigInt literal past the long range is its own value and is accepted.
+  {:category :integer-box-model
+   :behavior "(let [^Object x 2N] x)"
+   :jvm "2N — a BigInt literal is a constant, not a primitive initializer"
+   :jolt "refused at compile time — 2N reads as the fixnum 2, a primitive initializer"
+   :check {:expr "(let [^Object x 2N] x)"
+           :jvm "2N"
+           :jolt "throws ExceptionInfo"}
+   :note "Only a BigInt literal inside the long range under a non-numeric tag; (let [^Object x 100000000000000000000N] x) compiles on both. The refusal is the positioned compile error, an ExceptionInfo whose cause is the UnsupportedOperationException."}
   ;; (NumberFormat/getCurrencyInstance) with no argument resolves the JVM's DEFAULT
   ;; locale, which is a property of the machine — en_CA gives "$123.45", en_US
   ;; "$123.45", de_DE "123,45 €". jolt core has no notion of a default locale (it does
@@ -284,6 +297,20 @@
    :check :prose
    :why "the JVM's answer is the machine's default locale, so there is no fixed value to record"
    :note "Core has no default locale. Explicit locale ids resolve through the :date-names extension point (:fallback :default): an unregistered id falls back to ROOT rather than throwing."}
+  ;; A def whose value throws at the REPL raises the same CompilerException on
+  ;; both (:clojure.error/line and :column name the call that threw, #1937), but
+  ;; the message line differs. clojure.main's ex-triage names the top stack frame
+  ;; of the cause for an :execution error, and for a def the JVM's top frame is the
+  ;; reflective call Compiler.eval makes into the evaluated fn, so the REPL prints a
+  ;; JDK internal class. jolt has no such frame and reports the position from the
+  ;; exception's data, the call the user wrote.
+  {:category :host-model
+   :behavior "(def x (inc (/ 1 0))) typed at the REPL"
+   :jvm "Execution error (ArithmeticException) at jdk.internal.reflect.DirectMethodHandleAccessor/null (DirectMethodHandleAccessor.java:104).\nDivide by zero"
+   :jolt "error: Execution error (ArithmeticException) at (REPL:1:13).\nDivide by zero"
+   :check :prose
+   :why "the JVM's text names a JDK-internal reflection frame whose class and line depend on the JDK version, and it is a REPL transcript, not the value of an expression"
+   :note "The exception, its class and its ex-data match; only the rendered location differs."}
   ;; jolt's Unicode data is the Chez it runs on and the JVM's is the JDK's: two
   ;; independent UCD versions on their own release schedules. Chez 10.4.1 answers
   ;; from Unicode 17.0 and JDK 25 from 16.0, so a code point whose properties

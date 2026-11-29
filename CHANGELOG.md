@@ -5,7 +5,20 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.8.32] - 2026-11-29
+
+`jolt.reload` brings clj-reload in, hot protocol calls are specialized at
+runtime under `jolt run`, and a call that can never succeed, such as
+`(+ "s" 1)`, is now a compile error. jolt gains Unix-domain sockets and NIO
+socket channels, plus `ForkJoinPool` and `SynchronousQueue`. core.async no
+longer holds an OS thread for a pending `put!` or `take!`: callbacks run on the
+pools core.async 1.9.865 uses, and `alts!` with `:default` registers on every
+port. A def whose value throws is reported at the call that threw, and a class
+hint on a primitive local is refused, both as on the JVM. `-Scp` reads each
+library's `deps.edn` declarations, the AOT cache keeps a separate build for
+each checkout and classpath, and on Windows the caches go under the profile
+folder. The rest is fixes, mostly from a review of 0.8.31, and faster string,
+array, `class` and keyword-lookup paths.
 
 ### Added
 
@@ -164,7 +177,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   persistent-sorted-set's delete macro reads it.
 - `clojure.lang.RT/aget` and `RT/alength` no longer see a `with-redefs` of
   `aget` or `alength`; on the JVM they are static methods.
-
+- **A top-level def whose value throws during a load is reported at the call
+  that threw (#1937).** `(def v (inc (/ 1 0)))` in a file used to report the
+  def's own line and column; it now names the `(/ 1 0)`, as `Compiler.load`
+  does. As on the JVM, the innermost call that raised wins, and a `let`,
+  `loop`, `letfn`, `try` or `throw` in the value is reported at its own start.
+  Other top-level forms still report where they begin. A def evaluated by
+  `eval` inside the value names its own failing call, and the report names the
+  file (`*source-path*`, `NO_SOURCE_FILE` for `load-string`) as the JVM does.
+  This applies to `require`, `load-file` and `load-string`, and an `eval` of
+  such a def anywhere (the REPL, nREPL, `-e`) raises the same CompilerException
+  at the call, as `Compiler.eval` does; an eval of any other form still raises
+  the throw itself. A throw in the value that no call raised (a `set!` after a
+  call returned) is reported at the def and names `def`, as `DefExpr` does, and
+  the uncaught report's `at` line gives the call's line and column.
+- **A class hint on a let or loop local with a primitive initializer is a
+  compile error, as on the JVM.** `(let [^String x 2] ...)`, `^Object` over
+  `(= a b)`, `^char` over `(char 97)` and any other non-numeric tag over a
+  literal, a primitive local or a call with a primitive result fail with
+  `UnsupportedOperationException` "Can't type hint a local with a primitive
+  initializer", reported at the `let`. A numeric hint still casts the init.
+  `(.length s)`, `(.isEmpty s)`, `(.isBlank s)` and `(.hashCode x)` on a typed
+  receiver now count as primitive initializers too, so `^long n (.length s)`
+  casts and `^String n (.length s)` is refused.
 - **A pending core.async `put!` or `take!` holds no thread.** A `put!` on a full
   channel or a `take!` on an empty one forked an OS thread to wait for the
   other side, so 100000 `put!`s onto `(a/chan 1024)` failed after about 9200
@@ -239,6 +274,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   so a namespace removed and loaded back (a reload) kept every `extend` its
   source no longer had: `satisfies?` said true and the old method still ran.
   Re-evaluating `defprotocol` in place still keeps them, as on the JVM.
+- **Two copies of a library no longer share one AOT build when a resource they
+  read differs.** A namespace whose macro reads a file at compile time records
+  those reads, and the record was named by the source hash alone. So a second
+  checkout or another git pin with the same source loaded the first copy's
+  build, compiled from the first copy's resource, and an edit to its own
+  resource changed nothing. The record is now kept per source location and
+  source roots, so one checkout used by two projects whose classpaths supply
+  different copies of the resource keeps them apart too. A namespace that reads
+  nothing still shares its build from any directory.
+- **jolt.loader's artifact cache had the same hole for one source loaded in two
+  contexts.** The list of files a context-private namespace read was named by
+  its source alone, so a second context whose roots held a different copy of a
+  resource loaded the first context's build. It is now named by the ambient
+  loader's roots as well. A resource that appeared at an earlier root of the
+  context didn't invalidate either: misses on the context's own roots were
+  never recorded.
 - **An unresolved bare symbol at the top level is reported on its own line.**
   `zzz` alone on line 5 of a file was reported at the form before it, since a
   symbol carries no position; the loader now records where the form starts.
@@ -322,6 +373,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   has loaded it: `(Class/forName "java.net.ServerSocket")` threw
   `ClassNotFoundException` until `jolt.socket` was required, so a capability
   probe reported the class missing.
+- **`-Scp` reads each library's `deps.edn` declarations.** A recorded
+  classpath skipped every dependency's `deps.edn`, so a library that binds a
+  native library ran with it never loaded: its first foreign call found no
+  entry, or on macOS bound to another copy in the process and aborted. A class
+  the library provides was unknown too, and its `:jolt/min-version`,
+  `:jolt/tree-shake` `:allow-dynamic` and `:deps/prep-lib` went unchecked. The
+  nearest `deps.edn` at or above each given root now contributes all of them
+  when its `:paths` name that root, as it would in a resolved run. Nothing is
+  fetched, so `-Scp` still runs offline.
 
 ## [0.8.31] - 2026-11-27
 

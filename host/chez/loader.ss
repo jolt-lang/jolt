@@ -1573,11 +1573,12 @@
       (vector-set! sink 0 (cons name (vector-ref sink 0))))))
 
 (define (aot-dep-sidecar base) (string-append base ".deps"))
+;; Through a temp file and a rename, like every other sidecar: written in place,
+;; a run reading it while another process rewrote it saw a truncated list and
+;; keyed on part of it.
 (define (aot-write-dep-list! path names)
-  (guard (e (else #f))
-    (let ((out (open-output-file path 'replace)))
-      (for-each (lambda (n) (put-string out n) (put-string out "\n")) names)
-      (close-port out))))
+  (aot-write-sidecar! path
+    (lambda (out) (for-each (lambda (n) (put-string out n) (put-string out "\n")) names))))
 (define (aot-read-dep-list path)
   (if (file-exists? path)
       (guard (e (else '()))
@@ -1601,7 +1602,48 @@
 ;; ordinary namespace carries no extra file — and it is DELETED when a recompile
 ;; reads nothing, since it is named by the own hash and a stale one would
 ;; otherwise still be found under an unchanged source.
-(define (aot-res-sidecar base) (string-append base ".res"))
+;;
+;; It is named by where the source was found as well as by the own hash. The
+;; paths in it are this copy's reads, in this copy's tree. Another copy of the
+;; same bytes (a second checkout, another git pin of the same library) reads its
+;; own files, but under the own hash alone it was handed the first copy's list:
+;; it folded the digests of files it never read, which hadn't changed, and its
+;; key landed on the first copy's .so, so an edit to its own resource moved
+;; nothing. Only a namespace that reads something has a list, so every other
+;; artifact is still shared from any directory, and a reader's .so was already
+;; specific to its tree through the paths the fold mixes in.
+;;
+;; The source roots are in the name too. They decide which file a read lands on
+;; (io/resource probes them in order and stops at the first hit), so one library
+;; checkout used by two projects whose classpaths supply different copies of a
+;; resource has two lists: under one, the second project folded the first
+;; project's (unchanged) files and loaded its build.
+;;
+;; The context is taken once, when the namespace's own key is remembered
+;; (aot-remember-own-key!), and kept in the memo: the list written after the
+;; compile and the one a consumer's key walk reads must be the same file even
+;; when the roots change later in the process (add-deps).
+(define (aot-res-location file)
+  (if (or (not file)
+          (ldr-absolute-path? file)
+          (embedded-resource-ref file)
+          (jar-path-split file))
+      (or file "")
+      (string-append (jolt-user-dir) "/" file)))
+;; The roots' hash, recomputed only when the list itself is replaced.
+(define aot-roots-hash-memo (cons #f 0))
+(define (aot-roots-hash)
+  (let ((roots (get-source-roots))
+        (m aot-roots-hash-memo))
+    (if (eq? (car m) roots)
+        (cdr m)
+        (let ((h (fold-left (lambda (h r) (aot-hash-mix h (aot-content-hash r))) 17 roots)))
+          (set! aot-roots-hash-memo (cons roots h))
+          h))))
+(define (aot-res-context file)
+  (aot-hash-mix (aot-content-hash (aot-res-location file)) (aot-roots-hash)))
+(define (aot-res-sidecar base ctx)
+  (string-append base "-at" (number->string ctx 16) ".res"))
 (define (aot-write-res-list! path paths)
   (if (null? paths)
       (guard (e (else #f)) (delete-file path #f))
@@ -1726,7 +1768,8 @@
 (define (aot-res-digest name own)
   (or (hashtable-ref aot-res-digest-memo name #f)
       (let ((d (aot-res-fold (aot-read-dep-list
-                               (aot-res-sidecar (aot-base-for-own name own))))))
+                               (aot-res-sidecar (aot-base-for-own name own)
+                                                (aot-res-ctx name))))))
         (jolt-with-mutex ldr-tbl-mu (hashtable-set! aot-res-digest-memo name d))
         d)))
 
@@ -1795,11 +1838,19 @@
 ;; and reloaded) leaves every digest folded from the old one stale, so those memos
 ;; go with it and the next consult recomputes them.
 (define (aot-remember-own-key! name key file stamp)
-  (jolt-with-mutex ldr-tbl-mu
-    (let ((prev (hashtable-ref aot-own-key-memo name #f)))
-      (hashtable-set! aot-own-key-memo name (vector key file stamp))
-      (when (and prev (not (string=? (vector-ref prev 0) key)))
-        (aot-drop-derived-memos!)))))
+  (let ((ctx (aot-res-context file)))
+    (jolt-with-mutex ldr-tbl-mu
+      (let ((prev (hashtable-ref aot-own-key-memo name #f)))
+        (hashtable-set! aot-own-key-memo name (vector key file stamp ctx))
+        ;; a new read context names another .res list, so it moves digests too
+        (when (and prev (or (not (string=? (vector-ref prev 0) key))
+                            (not (eqv? (vector-ref prev 3) ctx))))
+          (aot-drop-derived-memos!))))))
+;; The read context NAME's own key was remembered under (aot-res-context of the
+;; file it was read from, and the roots then), which names its .res list.
+(define (aot-res-ctx name)
+  (let ((m (hashtable-ref aot-own-key-memo name #f)))
+    (if m (vector-ref m 3) (aot-res-context (find-ns-file name)))))
 (define (aot-forget-own-key! name)
   (when (hashtable-ref aot-own-key-memo name #f)
     (jolt-with-mutex ldr-tbl-mu
@@ -2145,7 +2196,7 @@
           (aot-settle! name)))
       (jolt-with-mutex ldr-tbl-mu (hashtable-delete! aot-open-compiles name)))))
 ;; Everything a later run reads back BEFORE it can compute the full key: the
-;; sidecars are named by the own hash alone.
+;; sidecars are named by the own hash (and the .res by read context too).
 (define (aot-write-sidecars! name own obase deps res)
   ;; the dep list this namespace assumed inert when its key was computed (or when
   ;; its previous artifact was written), which the .cti below records
@@ -2154,7 +2205,7 @@
     ;; only means nothing is cached this run
     (guard (e (else #f)) (aot-mkdir-p (path-parent obase)))
     (aot-write-dep-list! (aot-dep-sidecar obase) deps)
-    (aot-write-res-list! (aot-res-sidecar obase) res)
+    (aot-write-res-list! (aot-res-sidecar obase (aot-res-ctx name)) res)
     ;; ...and the compile-time-relevance flag that lets a later run skip an
     ;; inert dependency (aot-narrow?). Only computed/kept when narrowing is
     ;; in force; a missing sidecar reads as "unknown" and stays conservative.
@@ -2237,9 +2288,14 @@
 ;; namespace's top level read whatever its REQUIRER had bound — a (def here
 ;; *file*) named the requiring script on every warm run, and only the first,
 ;; cold run named the namespace's own source (#1466).
+;; A compiled namespace's def values carry the push/pop of a sited load
+;; (compile-eval.ss jolt-eval-site-in), and it runs with no site box: one
+;; required from inside a def's value would otherwise record its calls in the
+;; requiring form's box, under that form's file.
 (define (ldr-with-compiled-ns-vars file thunk)
-  (dyn-with-frame (append (ldr-file-name-pairs file) (jolt-ns-load-var-pairs))
-                  thunk))
+  (parameterize ((jolt-eval-site-cell #f))
+    (dyn-with-frame (append (ldr-file-name-pairs file) (jolt-ns-load-var-pairs))
+                    thunk)))
 
 ;; " (msg)" for a diagnostic line, or "" when the message can't be read — the
 ;; jolt.host seam is absent in a bootstrap image, and a diagnostic may not throw.
@@ -2406,7 +2462,7 @@
       (let* ((obase (aot-base-for-own name own))
             (deps (aot-read-dep-list (aot-dep-sidecar obase)))
             (assumed (aot-assumed-inert name own))
-            (base (aot-base-full name own deps (aot-read-dep-list (aot-res-sidecar obase))))
+            (base (aot-base-full name own deps (aot-read-dep-list (aot-res-sidecar obase (aot-res-ctx name)))))
             (so (string-append base ".so"))
             ;; deps the key is folding as a constant only because their current flag
             ;; is missing and the recorded assumption says inert — the ones a HIT
@@ -3890,6 +3946,17 @@
 (def-var! "jolt.host" "root-file"
   (lambda (root name)
     (or (ldr-root-file (host-fs-path root) name) jolt-nil)))
+;; Announce the file a resource lookup of NAME on ROOT probes, there or not, to
+;; the AOT read sink, the way the host resolver announces each root it tries
+;; (io.ss resolve-resource): a jolt.loader context that later finds the resource
+;; at an earlier root has to miss. An embedded root is baked into the binary and
+;; covered by the runtime fingerprint, so it announces nothing.
+(def-var! "jolt.host" "note-resource-probe!"
+  (lambda (root name)
+    (let ((root (host-fs-path root)))
+      (unless (ldr-embedded-root? root)
+        (io-note-file-read! (car (resource-candidate root name)))))
+    jolt-nil))
 
 ;; True when NAME is a key in the runtime's embedded-resource table — what
 ;; deps.edn :jolt/build {:embed [dirs]} bakes into a binary, and what a

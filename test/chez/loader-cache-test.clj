@@ -56,7 +56,15 @@
   (write! "probe/cfg.txt" "first")
   (write! "probe/rd.clj"
           (str "(ns probe.rd)\n(defmacro cfg [] (slurp \"" root "/probe/cfg.txt\"))\n"))
-  (write! "probe/rduse.clj" "(ns probe.rduse (:require [probe.rd :as rd]))\n(defn f [] (rd/cfg))\n"))
+  (write! "probe/rduse.clj" "(ns probe.rduse (:require [probe.rd :as rd]))\n(defn f [] (rd/cfg))\n")
+  (write! "probe/res.clj"
+          (str "(ns probe.res (:require [clojure.java.io :as io]))\n"
+               "(defmacro cfg [] (slurp (io/resource \"probe-res.txt\")))\n"
+               "(defn f [] (cfg))\n"))
+  (doseq [side ["a" "b"]]
+    (let [f (java.io.File. (str root "-" side "/probe-res.txt"))]
+      (.mkdirs (.getParentFile f))
+      (spit f side))))
 
 (if (= "1" phase)
   (do
@@ -126,6 +134,31 @@
       (check "(e) an edited file reaches the consumer"
              (= "second" ((deref (var-of l "probe.rduse/f"))))
              ((deref (var-of l "probe.rduse/f"))))
+      (jl/unload! l))
+
+    ;; (g) one source in two contexts whose roots supply different copies of a
+    ;; resource its macro reads: each context gets its own copy, and its own
+    ;; artifact on the next load
+    (let [res-in (fn [side]
+                   (let [l (jl/classpath [root (str root "-" side)] {:parent (jl/root)})
+                         [v d] (delta #(jl/with-loader l
+                                         (load-ns! l "probe.res")
+                                         ((deref (var-of l "probe.res/f")))))]
+                     (jl/unload! l)
+                     [v d]))
+          [va da] (res-in "a")
+          [vb db] (res-in "b")
+          [va2 da2] (res-in "a")]
+      (check "(g) each context reads its own copy" (= ["a" "b" "a"] [va vb va2]) va vb va2)
+      (check "(g) and loads its own artifact" (= [1 1 0] (map :misses [da db da2])) da db da2))
+
+    ;; (h) the resource then appears at an earlier root of the context
+    (write! "probe-res.txt" "early")
+    (let [l (jl/classpath [root (str root "-a")] {:parent (jl/root)})
+          v (jl/with-loader l
+              (load-ns! l "probe.res")
+              ((deref (var-of l "probe.res/f"))))]
+      (check "(h) a resource added at an earlier root reaches the namespace" (= "early" v) v)
       (jl/unload! l)))
 
   ;; phase 2: a new process over the unchanged tree compiles nothing

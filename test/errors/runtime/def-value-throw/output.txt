@@ -1,0 +1,5 @@
+Unhandled exception (ArithmeticException): Divide by zero
+  at ./test/errors/runtime/def-value-throw/input.clj:6:12
+  trace:
+    input/f (./test/errors/runtime/def-value-throw/input.clj:3)
+exit: 1

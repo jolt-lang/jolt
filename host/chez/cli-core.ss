@@ -125,6 +125,31 @@
                  diag-kw-file diag-kw-err-file))
          m))))
 
+;; The line:col a load's or eval's CompilerException names (RAW0, wrapping RAW)
+;; in place of the one LOC, the throw's own source position, ends with: the call
+;; in a def's value that threw, as clojure.main's report takes it from the
+;; exception's data, where the position the throw recorded is its top-level form.
+(define (cli-strip-position loc)
+  ;; drop up to two trailing ":<digits>" groups
+  (let loop ((s loc) (n 2))
+    (let ((i (let d ((i (string-length s)))
+               (if (and (fx>? i 0) (char-numeric? (string-ref s (fx- i 1)))) (d (fx- i 1)) i))))
+      (cond ((or (fx=? n 0) (fx=? i (string-length s))) s)
+            ((fx=? i 0) "")
+            ((char=? (string-ref s (fx- i 1)) #\:) (loop (substring s 0 (fx- i 1)) (fx- n 1)))
+            (else s)))))
+(define (cli-wrap-location raw0 raw loc)
+  (let* ((d (and (not (eq? raw0 raw))
+                 (let ((v (jolt-unwrap-throw raw0)))
+                   (and (jolt-ex-info-record? v) (jolt-ex-info-record-data v)))))
+         (l (and (pmap? d) (jolt-get d ce-kw-ref-line jolt-nil)))
+         (c (and (pmap? d) (jolt-get d ce-kw-ref-column jolt-nil))))
+    (if (and (fixnum? l) (fixnum? c))
+        (let ((pos (string-append (number->string l) ":" (number->string c)))
+              (file (if loc (cli-strip-position loc) "")))
+          (if (string=? file "") pos (string-append file ":" pos)))
+        loc)))
+
 ;; Render an uncaught jolt throw (any value, not just a Chez condition) to stderr
 ;; and exit non-zero, instead of Chez's opaque "non-condition value" dump. The
 ;; message/ex-data/cause + a mapped Clojure backtrace come from the shared
@@ -148,7 +173,7 @@
                (darg (and diag (jolt-get diag diag-kw-err-arg jolt-nil)))
                (dnote (if diag (jolt-get diag diag-kw-err-note jolt-nil) jolt-nil))
                (dmacro (if diag (jolt-get diag diag-kw-err-macro jolt-nil) jolt-nil))
-               (loc (jolt-throwable-source-string raw))
+               (loc (cli-wrap-location raw0 raw (jolt-throwable-source-string raw)))
                ;; A snippet is shown only when there is a real file position to
                ;; frame. Everything else — a -e form, an unreadable path, a
                ;; runtime throw with no diagnostic — keeps the plain report.
@@ -347,7 +372,8 @@
                                           ;; the switched-to ns (jolt#… stdin ns-switch bug).
                                           (begin
                                             (ce-enter-unpositioned! form locate expr i end #f)
-                                            (jolt-compile-eval-form
+                                            ;; evaluated, as clojure.main -e does
+                                            (ce-eval-sited
                                               (maybe-quote-require-args form)
                                               (chez-current-ns)))))
                               result)))))))
