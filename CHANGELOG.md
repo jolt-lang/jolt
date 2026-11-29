@@ -143,6 +143,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the throw itself. A throw in the value that no call raised (a `set!` after a
   call returned) is reported at the def and names `def`, as `DefExpr` does, and
   the uncaught report's `at` line gives the call's line and column.
+- **A class hint on a let or loop local with a primitive initializer is a
+  compile error, as on the JVM.** `(let [^String x 2] ...)`, `^Object` over
+  `(= a b)`, `^char` over `(char 97)` and any other non-numeric tag over a
+  literal, a primitive local or a call with a primitive result fail with
+  `UnsupportedOperationException` "Can't type hint a local with a primitive
+  initializer", reported at the `let`. A numeric hint still casts the init.
+  `(.length s)`, `(.isEmpty s)`, `(.isBlank s)` and `(.hashCode x)` on a typed
+  receiver now count as primitive initializers too, so `^long n (.length s)`
+  casts and `^String n (.length s)` is refused.
 - **A pending core.async `put!` or `take!` holds no thread.** A `put!` on a full
   channel or a `take!` on an empty one forked an OS thread to wait for the
   other side, so 100000 `put!`s onto `(a/chan 1024)` failed after about 9200
