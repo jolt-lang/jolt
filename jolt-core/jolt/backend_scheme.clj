@@ -233,10 +233,16 @@
       (str "(let ((" r " " (binding [*tail?* false] (emit-plain node)) ")) (keep-live "
            *dbg-scope* ") " r ")"))
     (emit-plain node)))
+(defn- eval-site-key [node def?]
+  (when-let [p (when-let [p (:eval-site node)] (when *eval-sites?* p))]
+    (cond-> (+ (* 65536 (:line p)) (min 65535 (:column p))) def? -)))
+;; A direct-linked top-level def emits without passing through emit: its value
+;; still records against the def's site, which its run's box starts at.
+(defn- with-def-site [node f]
+  (if-let [k (eval-site-key node true)] (binding [*eval-site-at* k *eval-site-init* (:init node)] (f)) (f)))
 (defn emit [node]
-  (let [p (when-let [p (:eval-site node)] (when *eval-sites?* p))
-        def? (= :def (:op node))
-        k (when p (cond-> (+ (* 65536 (:line p)) (min 65535 (:column p))) def? -))]
+  (let [def? (= :def (:op node))
+        k (eval-site-key node def?)]
     (when (and k *eval-site-used*) (reset! *eval-site-used* true))
     (if (and k (not= k *eval-site-at*))
       (let [used (when def? (atom (not (#{:const :fn :var :quote nil} (:op (:init node))))))
@@ -1945,7 +1951,7 @@
                 (str "(begin " (str/join " " (map emit-top-form (:statements node)))
                      (if (empty? (:statements node)) "" " ") (emit-top-form (:ret node)) ")")
                 (and (= :def (:op node)) (not (:no-init node)) (not (dl-opt-out? (:meta node))))
-                (emit-def-cached node)
+                (with-def-site node #(emit-def-cached node))
                 :else (with-load-time-scope (fn [] (emit-top-cells node #(emit node)))))
           freg (fnsrc-flush)]
       (cond
