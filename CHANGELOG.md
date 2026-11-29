@@ -295,6 +295,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   has loaded it: `(Class/forName "java.net.ServerSocket")` threw
   `ClassNotFoundException` until `jolt.socket` was required, so a capability
   probe reported the class missing.
+- **`-Scp` reads each library's `:jolt/native` and `:jolt/provides`.** A
+  recorded classpath skipped every dependency's `deps.edn`, so a library that
+  binds a native library ran with it never loaded: its first foreign call found
+  no entry, or on macOS bound to another copy in the process and aborted. A
+  class the library provides was unknown too. The `deps.edn` at a given root,
+  or one level up, now contributes both when its `:paths` name that root.
 
 ## [0.8.31] - 2026-11-27
 

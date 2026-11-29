@@ -1442,9 +1442,45 @@
           "(their compiled/generated assets will be missing): "
           (str/join ", " prep-libs))))
 
+(defn- cp-resolution
+  "The :jolt/native and :jolt/provides of the libraries behind the roots CP
+  gives (the CLI's -Scp), in resolve-deps' shape. Nothing is resolved under
+  :cp, so each library is found on disk: the root's own directory or its
+  parent, when it holds a deps.edn whose :paths (else src) name that root.
+  The project's deps.edn is read already and is left out, and a root with no
+  such deps.edn (a jar, a bare source tree) declares nothing. Without this a
+  library that binds a native library ran with it never loaded, and one that
+  provides a host class left the class unknown."
+  [project-dir cp]
+  (let [canon #(try (canonical-path %) (catch :default _ %))
+        project (canon project-dir)
+        owner (fn [entry]
+                (let [root (canon (abspath project-dir entry))]
+                  (some (fn [dir]
+                          (when (and dir (not= (canon dir) project)
+                                     (file-exists? (str dir "/deps.edn")))
+                            (let [{:keys [edn] :as info} (manifest-info dir)]
+                              (when (some #(= root (canon %)) (deps-edn-roots dir edn))
+                                (assoc info :lib dir :entry entry)))))
+                        [root (.getParent (java.io.File. root))])))
+        found (keep owner cp)
+        ;; one info per library, in classpath order, carrying the -Scp entries
+        ;; that named it as given: the loader defers a library's natives on
+        ;; those exact root strings
+        infos (map (fn [info]
+                     (assoc info :entries (vec (keep #(when (= (:root info) (:root %)) (:entry %))
+                                                     found))))
+                   (dedup-by :root found))]
+    {:natives (vec (mapcat (fn [{:keys [edn root lib entries]}]
+                             (map #(assoc % :jolt.deps/root root :jolt.deps/lib lib
+                                          :jolt.deps/paths entries)
+                                  (:jolt/native edn)))
+                           infos))
+     :provides (vec (mapcat (fn [{:keys [lib edn]}] (decl/provides-entries edn lib)) infos))}))
+
 (defn- project-resolution
   "resolve-project's answer, from the project's own config (PROJECT) and its
-  dependency resolution (DEPS, resolve-deps' answer; nil under :cp)."
+  dependency resolution (DEPS, resolve-deps' answer, or cp-resolution's under :cp)."
   [project-dir cp
    {:keys [edn bb-edn argmap project-paths project-roots local-natives]}
    {dep-roots :roots dep-natives :natives dep-provides :provides
@@ -1570,8 +1606,11 @@
          ;; still read and the aliases still combine — that is only file reads,
          ;; and an alias's :main-opts / :exec-fn and the project's :tasks come
          ;; from there. tools.deps' --skip-cp draws the line in the same place:
-         ;; the merged edn and argmap, without calc-basis.
-         deps (when-not cp
+         ;; the merged edn and argmap, without calc-basis. The libraries'
+         ;; :jolt/native and :jolt/provides are still read, from the deps.edn
+         ;; beside each given root (cp-resolution).
+         deps (if cp
+                (cp-resolution project-dir cp)
                 (binding [*mvn-local-repo* (when-let [r (:mvn/local-repo edn)]
                                              (abspath project-dir r))
                           *mvn-repos* (mvn-repo-urls edn)]
