@@ -129,6 +129,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A top-level def whose value throws during a load is reported at the call
+  that threw (#1937).** `(def v (inc (/ 1 0)))` in a file used to report the
+  def's own line and column; it now names the `(/ 1 0)`, as `Compiler.load`
+  does. As on the JVM, the innermost call that raised wins, and a `let`,
+  `loop`, `letfn`, `try` or `throw` in the value is reported at its own start.
+  Other top-level forms still report where they begin. A def evaluated by
+  `eval` inside the value names its own failing call, and the report names the
+  file (`*source-path*`, `NO_SOURCE_FILE` for `load-string`) as the JVM does.
+  This applies to `require`, `load-file` and `load-string`, and an `eval` of
+  such a def anywhere (the REPL, nREPL, `-e`) raises the same CompilerException
+  at the call, as `Compiler.eval` does; an eval of any other form still raises
+  the throw itself. A throw in the value that no call raised (a `set!` after a
+  call returned) is reported at the def and names `def`, as `DefExpr` does, and
+  the uncaught report's `at` line gives the call's line and column.
 - **A class hint on a let or loop local with a primitive initializer is a
   compile error, as on the JVM.** `(let [^String x 2] ...)`, `^Object` over
   `(= a b)`, `^char` over `(char 97)` and any other non-numeric tag over a

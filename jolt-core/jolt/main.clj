@@ -645,7 +645,9 @@
            (let [n (.getSimpleName (class c))]
              (when-not (#{"Exception" "RuntimeException"} n) (str " (" n ")")))
            " at ("
-           (when-let [s (:clojure.error/source d)] (str s ":"))
+           ;; an eval's names no file, which clojure.main reads as REPL
+           (when-let [s (:clojure.error/source d)]
+             (str (if (#{"NO_SOURCE_FILE" "NO_SOURCE_PATH"} s) "REPL" s) ":"))
            (:clojure.error/line d) ":" (:clojure.error/column d) ").\n"
            (or (ex-message c) (pr-str c))))))
 

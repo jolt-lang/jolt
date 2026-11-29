@@ -106,7 +106,7 @@
 ;; recurse into it. The JVM's second arity takes a fresh-loader flag that has no
 ;; counterpart here.
 (define (compiler-eval form . _)
-  (jolt-compile-eval-form form (chez-current-ns)))
+  (ce-eval-sited form (chez-current-ns)))
 (let ((members (list (cons "LINE" compiler-line-cell) (cons "COLUMN" compiler-column-cell)
                      (cons "specials" compiler-specials)
                      (cons "CHAR_MAP" compiler-char-map)
@@ -544,20 +544,53 @@
 ;; `ns` is the compile namespace unqualified symbols resolve against. No require
 ;; pre-scan here (ce-scan-requires! is for the walks that never run the form):
 ;; the aliases in force are the ones earlier forms registered by RUNNING.
+;; A form a load runs (jolt-eval-site-armed) emits with its def value's call
+;; sites recorded: the back end's *eval-sites?* is bound true around its emit.
+;; The var is looked up on first use, and a seed that predates it (a remint's
+;; first pass) emits unsited.
+(define jolt-ce-eval-sites-cell #f)
+(define (jolt-ce-emit-sited node)
+  (unless jolt-ce-eval-sites-cell
+    (set! jolt-ce-eval-sites-cell
+      (or (var-cell-lookup "jolt.backend-scheme" "*eval-sites?*") 'none)))
+  (if (eq? jolt-ce-eval-sites-cell 'none)
+      (jolt-ce-emit node)
+      (dyn-with-frame (list (cons jolt-ce-eval-sites-cell #t))
+                      (lambda () (jolt-ce-emit node)))))
+;; A top-level def's own site (its DefExpr wrap), which its run's box starts at
+;; instead of the back end recording it: negated, as a def's site is (backend
+;; emit). 0 for anything else. Set as a sited form compiles, read as it runs.
+(define ce-form-site (make-thread-parameter 0))
+(define ce-kw-op (keyword #f "op"))
+(define ce-kw-def (keyword #f "def"))
+(define ce-kw-eval-site (keyword #f "eval-site"))
+(define ce-kw-line (keyword #f "line"))
+(define ce-kw-column (keyword #f "column"))
+(define (ce-def-site node)
+  (let ((p (and (eq? (jolt-get node ce-kw-op jolt-nil) ce-kw-def)
+                (jolt-get node ce-kw-eval-site jolt-nil))))
+    (if (pmap? p)
+        (let ((l (jolt-get p ce-kw-line jolt-nil)) (c (jolt-get p ce-kw-column jolt-nil)))
+          (if (and (fixnum? l) (fixnum? c)) (fx- 0 (fx+ (fx* l 65536) (fxmin c 65535))) 0))
+        0)))
 (define (jolt-analyze-emit-form form ns)
-  (let* ((ctx (make-analyze-ctx ns))
-         ;; the form runs as soon as it compiles (hc-late-bound-namespace?)
-         (node (parameterize ((hc-compiling-to-run #t)) (jolt-ce-analyze ctx form))))
-    (jolt-check-node! node)
-    (cond
-      ((hc-compiler-direct-linking?) (jolt-direct-link-emit node ctx))
-      ;; guarded inlining stashes and splices on the back end's unit, the one
-      ;; the inline pass reads (run-passes' invariant), as direct-linking does.
-      ;; Only untraced: a traced report names each fn from its own frame.
-      ((and hc-guarded-inline-on (not (jolt-ce-trace-frames?)))
-       (parameterize ((hc-form-guarded #t))
-         (jolt-ce-emit (jolt-ce-run-passes node ctx (jolt-ce-current-unit)))))
-      (else (jolt-ce-emit (jolt-ce-run-passes node ctx))))))
+  (let* ((armed (jolt-eval-site-armed))
+         (emit (if armed jolt-ce-emit-sited jolt-ce-emit)))
+   (parameterize ((jolt-eval-site-armed #f))
+    (let* ((ctx (make-analyze-ctx ns))
+           ;; the form runs as soon as it compiles (hc-late-bound-namespace?)
+           (node (parameterize ((hc-compiling-to-run #t)) (jolt-ce-analyze ctx form))))
+      (jolt-check-node! node)
+      (when armed (ce-form-site (ce-def-site node)))
+      (cond
+        ((hc-compiler-direct-linking?) (jolt-direct-link-emit node ctx emit))
+        ;; guarded inlining stashes and splices on the back end's unit, the one
+        ;; the inline pass reads (run-passes' invariant), as direct-linking does.
+        ;; Only untraced: a traced report names each fn from its own frame.
+        ((and hc-guarded-inline-on (not (jolt-ce-trace-frames?)))
+         (parameterize ((hc-form-guarded #t))
+           (emit (jolt-ce-run-passes node ctx (jolt-ce-current-unit)))))
+        (else (emit (jolt-ce-run-passes node ctx))))))))
 
 ;; A form compiled under (binding [*compiler-options* {:direct-linking true}] ...)
 ;; gets what `jolt build` gives every app form: calls to the vars defined this
@@ -573,9 +606,9 @@
 ;; direct-linked defs accumulates across forms the way a build's does across
 ;; namespaces.
 (define jolt-ce-current-unit (var-deref "jolt.backend-scheme" "current-unit"))
-(define (jolt-direct-link-emit node ctx)
+(define (jolt-direct-link-emit node ctx emit)
   (parameterize ((hc-form-direct-link #t))
-    (jolt-ce-emit (jolt-ce-run-passes node ctx (jolt-ce-current-unit)))))
+    (emit (jolt-ce-run-passes node ctx (jolt-ce-current-unit)))))
 
 ;; --- runtime defmacro -------------------------------------------------------
 ;; Shared with emit-image.ss (loaded after this). A defmacro lowers to a def of
@@ -834,10 +867,19 @@
        ;; load: the def ran twice and a refer-replacement warning printed
        ;; twice). An eval a macro does while this form is ANALYZED stays
        ;; captured: SCM does not repeat it.
-       (let ((run (lambda ()
-                    (if (jolt-ce-trace-frames?)
-                        (jolt-eval-with-source scm form (or outer form) ns)
-                        (eval (read (open-input-string scm)) (interaction-environment))))))
+       ;; Only the form a load compiles is sited, not what its run compiles (an
+       ;; eval in a def's value): jolt-eval-site-armed is off for the run.
+       (let* ((run0 (lambda ()
+                      (if (jolt-ce-trace-frames?)
+                          (jolt-eval-with-source scm form (or outer form) ns)
+                          (eval (read (open-input-string scm)) (interaction-environment)))))
+              (run (if (jolt-eval-site-armed)
+                       ;; each sited form's run starts at its def's site (none for
+                       ;; another form), which the back end does not record
+                       (lambda () (parameterize ((jolt-eval-site-armed #f))
+                                    (let ((c (jolt-eval-site-cell))) (when c (set-box! c (ce-form-site))))
+                                    (run0)))
+                       run0)))
          (if cap
              (parameterize ((jolt-aot-capture #f)) (run))
              (run)))))))
@@ -887,6 +929,7 @@
 (define ce-kw-ref-line (keyword "clojure.error" "line"))
 (define ce-kw-ref-column (keyword "clojure.error" "column"))
 (define ce-kw-ref-source (keyword "clojure.error" "source"))
+(define ce-kw-ref-symbol (keyword "clojure.error" "symbol"))
 (define ce-kw-execution (keyword #f "execution"))
 (define ce-compiler-exception "clojure.lang.Compiler$CompilerException")
 ;; Reader position bookkeeping, incremental so a load stays linear: the
@@ -945,42 +988,103 @@
                        (let ((d (jolt-ex-info-record-data v)))
                          (and (pmap? d)
                               (not (jolt-nil? (jolt-get d ce-kw-ref-phase jolt-nil)))))))))))
-(define (ce-load-exception raw source line col)
+(define (ce-load-exception raw source line col . sym)
   (let* ((v (jolt-unwrap-throw raw))
-         (msg (string-append "Syntax error macroexpanding at ("
+         (sym (and (pair? sym) (car sym)))
+         (msg (string-append "Syntax error macroexpanding " (if sym (string-append sym " ") "") "at ("
                              (if source (string-append source ":") "")
                              (number->string line) ":" (number->string col) ")."))
          (data (let ((m (jolt-hash-map ce-kw-ref-phase ce-kw-execution
                                        ce-kw-ref-line line ce-kw-ref-column col)))
-                 (if source (jolt-assoc m ce-kw-ref-source source) m)))
+                 (let ((m (if source (jolt-assoc m ce-kw-ref-source source) m)))
+                   (if sym (jolt-assoc m ce-kw-ref-symbol (jolt-symbol #f sym)) m))))
          (t (jolt-capture-throwable! (make-jolt-ex-info-record ce-compiler-exception msg v data 0))))
     (jolt-with-mutex jolt-load-wrap-mutex
       (hashtable-set! jolt-load-wrap-origins t raw))
     t))
+;; --- where in a top-level def's value the throw happened (#1937) -----------
+;; Compiler.eval evaluates a top-level def's value, and each call in it that
+;; throws wraps the throw at its own line:col, so the innermost names the
+;; failing call. The analyzer stamps those calls (:eval-site) and, for a form a
+;; load runs, the back end brackets each with a push and a pop of the current
+;; site (backend_scheme.clj emit, under *eval-sites?*). The site lives in a box
+;; the form's jolt-load-run-form owns: a throw leaves the innermost unfinished
+;; call there, a call that returns puts its caller's back. With no box (the same
+;; text run from the AOT cache, which binds none: loader.ss
+;; ldr-with-compiled-ns-vars) the pair does nothing.
+;;
+;; armed: the next form compiled under this load-run is sited. It is the FORM's
+;; and not what that form runs: analysis and the run see it off, so a macro's
+;; eval compiles as it would anywhere. An eval the run makes is sited on its own
+;; (ce-eval-sited), with a box of its own, as Compiler.eval is re-entered.
+(define jolt-eval-site-armed (make-thread-parameter #f))
+(define jolt-eval-site-cell (make-thread-parameter #f))
+(define (jolt-eval-site-in k)
+  (let ((c (jolt-eval-site-cell))) (when c (set-box! c k))))
+(define (jolt-eval-site-out k v)
+  (let ((c (jolt-eval-site-cell))) (when c (set-box! c k)) v))
+;; The source a sited throw names: Compiler.SOURCE (*source-path*, the file's
+;; name, "NO_SOURCE_FILE" for a load-string), which the CompilerException an
+;; InvokeExpr raises carries. Read at the raise, where it is still the form's. Compiler.load's own wrap of a
+;; form names the load's path instead.
+(define jolt-eval-site-spath #f)
+(define (jolt-eval-site-source)
+  (unless jolt-eval-site-spath
+    (set! jolt-eval-site-spath (or (var-cell-lookup "clojure.core" "*source-path*") 'none)))
+  (let ((v (if (eq? jolt-eval-site-spath 'none) #f (var-cell-deref jolt-eval-site-spath))))
+    (if (string? v) v "NO_SOURCE_FILE")))
+;; Run THUNK with a site box of its own, armed. A throw a stamped call left in
+;; the box is raised as the CompilerException that call raises; anything else is
+;; handed to FALLBACK (raw), whose result is raised.
+(define (ce-run-sited thunk fallback)
+  (let ((site (box 0)))
+    ;; A handler, not a guard: it decides at the raise, before anything
+    ;; unwinds. A guard whose clause declines re-raises by re-entering the
+    ;; body's continuation, and a namespace load refuses to be re-entered (a
+    ;; nested require's CompilerException came back as "Re-entered the load").
+    ;; The wrapper is raised from the handler, so the stack unwinds once, past
+    ;; the whole load, to whoever catches it. This handler is nearer than the
+    ;; loader's, which records where a throw happened, so it records the
+    ;; original here, where jolt-current-source is still this form's; the
+    ;; loader's skips the wrapper.
+    (with-exception-handler
+      (lambda (raw)
+        (let ((at (unbox site)))
+          (cond ((not (ce-wraps? raw)) (raise-continuable raw))
+                ((and (fixnum? at) (not (fx=? at 0)))
+                 ;; a negative site is a def's own: DefExpr's wrap, which names def
+                 (let ((k (fxabs at)))
+                   (jolt-note-throw-source! raw)
+                   (jolt-raise-thrown
+                     (apply ce-load-exception raw (jolt-eval-site-source) (fxsrl k 16) (fxand k 65535)
+                            (if (fx<? at 0) '("def") '())))))
+                (else (fallback raw)))))
+      (lambda ()
+        (parameterize ((jolt-eval-site-armed #t) (jolt-eval-site-cell site))
+          (thunk))))))
+
 ;; Run one top-level form of a load W (#f, or the #(source) jolt-load-wrap held
-;; when the load started) read at POS (line . col).
+;; when the load started) read at POS (line . col). A throw from a top-level
+;; def's value is reported at the call that raised it (jolt-eval-site-in),
+;; anything else at POS.
 (define (jolt-load-run-form w pos thunk)
   (if (not w)
       (thunk)
-      ;; A handler, not a guard: it decides at the raise, before anything
-      ;; unwinds. A guard whose clause declines re-raises by re-entering the
-      ;; body's continuation, and a namespace load refuses to be re-entered (a
-      ;; nested require's CompilerException came back as "Re-entered the load").
-      ;; The wrapper is raised from the handler, so the stack unwinds once, past
-      ;; the whole load, to whoever catches it. This handler is nearer than the
-      ;; loader's, which records where a throw happened, so it records the
-      ;; original here, where jolt-current-source is still this form's; the
-      ;; loader's skips the wrapper.
-      (with-exception-handler
+      (ce-run-sited thunk
         (lambda (raw)
-          (if (ce-wraps? raw)
-              (begin
-                (jolt-note-throw-source! raw)
-                (jolt-raise-thrown
-                  (ce-load-exception raw (let ((s (vector-ref w 0))) (and (string? s) s))
-                                     (car pos) (cdr pos))))
-              (raise-continuable raw)))
-        thunk)))
+          (jolt-note-throw-source! raw)
+          (jolt-raise-thrown
+            (ce-load-exception raw (let ((s (vector-ref w 0))) (and (string? s) s))
+                               (car pos) (cdr pos)))))))
+
+;; Compiler.eval: a call in an evaluated def's value that throws raises a
+;; CompilerException at its own position, whether the eval is a REPL's, -e's,
+;; or one inside a def's value while a load runs (where it names itself ahead of
+;; the enclosing form's call). A throw that is not from one (a non-def form,
+;; which Compiler.eval runs as a fn) goes on as it is.
+(define (ce-run-eval-sited thunk) (ce-run-sited thunk raise-continuable))
+(define (ce-eval-sited form ns)
+  (ce-run-eval-sited (lambda () (jolt-compile-eval-form form ns))))
 
 (define ls-file-cells #f)
 (define (ls-file-name path)
@@ -1040,10 +1144,11 @@
                                       result
                                       ;; data readers run at the read, outside the wrap
                                       (let ((form (if drl (ldr-apply-readers form) form)))
-                                        (jolt-load-run-form w pos
-                                          (lambda ()
-                                            (ce-enter-unpositioned! form locate s k end path)
-                                            (jolt-compile-eval-form form (chez-current-ns))))))
+                                        (let ((run (lambda ()
+                                                     (ce-enter-unpositioned! form locate s k end path)
+                                                     (jolt-compile-eval-form form (chez-current-ns)))))
+                                          ;; no wrap: eval-string (a REPL entry) evaluates
+                                          (if w (jolt-load-run-form w pos run) (ce-run-eval-sited run)))))
                                   (if w (ce-advance s k j (car pos) (cdr pos)) pos))
                             result)))))))))))))
 
@@ -1075,7 +1180,7 @@
           (col (jolt-atom-val compiler-column-cell)))
       (dynamic-wind
         void
-        (lambda () (jolt-compile-eval-form (ce-eval-at-enclosing form) (chez-current-ns)))
+        (lambda () (ce-eval-sited (ce-eval-at-enclosing form) (chez-current-ns)))
         (lambda ()
           (jolt-atom-val-set! compiler-line-cell line)
           (jolt-atom-val-set! compiler-column-cell col))))))
