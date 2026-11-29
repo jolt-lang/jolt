@@ -1,13 +1,13 @@
 (ns jolt.deps.library
   "What a library's deps.edn declares: its source roots and the jolt keys read
   from it (:jolt/native, :jolt/provides, :jolt/tree-shake, :jolt/min-version,
-  :deps/prep-lib). A resolved run reaches each library through the expansion;
-  -Scp resolves nothing, so cp-declarations finds each one on disk, above the
-  roots it was given, and reads the same keys from the same file."
+  :deps/prep-lib). A resolved run reaches each library through the expansion,
+  -Scp finds each one on disk (jolt.deps.cp), and both read the same keys from
+  the same file through declarations."
   (:require [jolt.deps.declarations :as decl]
             [jolt.deps.edn :as dedn]
             [jolt.deps.io :refer [file-exists? warn]]
-            [jolt.deps.path :refer [abspath canonical-path]]))
+            [jolt.deps.path :refer [abspath]]))
 
 ;; A project file is edn that also carries CODE: a :tasks body is a form jolt
 ;; evaluates, and the ones people write are full of reader macros —
@@ -42,7 +42,7 @@
       {:root root :manifest :deps-edn :edn edn})
     {:root root :manifest :deps-edn :edn nil}))
 
-(defn- deps-edn-roots
+(defn deps-edn-roots
   "The absolute source roots a deps.edn at ROOT declares (:paths, else src)."
   [root edn]
   (map #(abspath root %) (or (:paths edn) ["src"])))
@@ -105,55 +105,3 @@
    ;; steps, so their compiled/generated assets will be missing; the
    ;; caller warns with the lib names.
    :prep (vec (keep (fn [{:keys [lib edn]}] (when (:deps/prep-lib edn) lib)) infos))})
-
-;; --- -Scp ---------------------------------------------------------------------
-;; Under -Scp nothing is resolved, but each library's deps.edn still sits above
-;; the roots it contributes: a gitlib checkout or a :local/root directory holds
-;; it beside src/. The library that owns a root is the NEAREST deps.edn at or
-;; above it, and only when that file's :paths (else src) name the root, so a
-;; farther deps.edn that happens to list it (a workspace above the project) is
-;; never reached. The walk stops at the project, whose deps.edn is read already,
-;; and the project's own :paths are its own however far up they point. A jar, a
-;; bare source tree, or a root nothing names declares nothing, as it would when
-;; resolved. Each library is identified by its canonical directory, which also
-;; stands in for its coordinate in messages: there is no coordinate under :cp.
-
-(defn- canonical [p] (try (canonical-path p) (catch :default _ p)))
-
-(defn- parent-dir [dir] (.getParent (java.io.File. dir)))
-
-(defn- owning-library
-  "The library whose deps.edn declares ROOT (canonical): the nearest directory
-  at or above it with a deps.edn, below STOP, if that deps.edn names ROOT."
-  [read-manifest stop root]
-  (loop [dir root]
-    (when (and dir (not= dir stop))
-      (if (file-exists? (str dir "/deps.edn"))
-        (let [{:keys [edn] :as info} (read-manifest dir)]
-          (when (some #(= root (canonical %)) (deps-edn-roots dir edn))
-            (assoc info :lib dir)))
-        (recur (parent-dir dir))))))
-
-(defn- archive? [root]
-  (and (file-exists? root) (not (jolt.host/directory? root))))
-
-(defn cp-declarations
-  "What the libraries behind CP (the CLI's -Scp roots, as given) declare, in
-  resolve-deps' shape. PROJECT-ROOTS are the project's own absolute roots. A
-  library's natives defer on the CP entries that named it, spelled as given,
-  because the loader matches a namespace's file against those root strings."
-  [project-dir project-roots cp]
-  (let [stop (canonical project-dir)
-        own (set (map canonical project-roots))
-        read-manifest (memoize manifest-info)
-        found (keep (fn [entry]
-                      (let [root (canonical (abspath project-dir entry))]
-                        (when-not (or (own root) (archive? root))
-                          (some-> (owning-library read-manifest stop root)
-                                  (assoc :entry entry)))))
-                    cp)
-        by-lib (group-by :lib found)
-        infos (for [lib (distinct (map :lib found))
-                    :let [mine (by-lib lib)]]
-                (assoc (first mine) :source-roots (vec (distinct (map :entry mine)))))]
-    (declarations infos infos)))

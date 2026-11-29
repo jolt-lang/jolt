@@ -40,16 +40,18 @@ tmp="${TMPDIR:-/tmp}"
 smoke_timeout="${JOLT_SMOKE_TIMEOUT:-120}"
 if [ "$smoke_timeout" = "0" ]; then
   jolt_timeout=""
+  cap_cmd=""
 else
   for t in timeout gtimeout; do
     if command -v "$t" >/dev/null 2>&1 && "$t" --foreground 1 true >/dev/null 2>&1; then
-      jolt_timeout="$t --foreground $smoke_timeout"
+      cap_cmd="$t --foreground"
       break
     fi
   done
-  if [ -z "${jolt_timeout:-}" ]; then
-    jolt_timeout="sh $root/host/chez/cap.sh $smoke_timeout"
+  if [ -z "${cap_cmd:-}" ]; then
+    cap_cmd="sh $root/host/chez/cap.sh"
   fi
+  jolt_timeout="$cap_cmd $smoke_timeout"
 fi
 jolt="$jolt_timeout $jolt"
 
@@ -2152,8 +2154,22 @@ fi
 process_log="$(mktemp)"
 # JOLT_EXE names the jolt under test for the cases that spawn a child jolt, so a
 # built binary tests itself rather than whatever `jolt` is on PATH.
+#
+# The 120s cap above is sized for a sub-second invocation. This one is a file of
+# two hundred checks, most of them spawning a child jolt and many sleeping for a
+# signal to land: 31s on an idle Mac, ~50s on the Android runner inside its
+# shard. When the cap or anything else ended it mid-check, `|| true` threw the
+# exit status away and all the gate could say was "no verdict". It gets a cap of
+# its own, and the status of a run that ends without a verdict is reported.
+process_cap="${JOLT_SMOKE_PROCESS_TIMEOUT:-600}"
+if [ -n "$cap_cmd" ]; then
+  process_jolt="$cap_cmd $process_cap $jolt_bin"
+else
+  process_jolt="$jolt_bin"
+fi
 JOLT_EXE="$(cd "$(dirname "$jolt_bin")" && pwd)/$(basename "$jolt_bin")" \
-  $jolt run test/chez/process-test.clj >"$process_log" 2>&1 || true
+  $process_jolt run test/chez/process-test.clj >"$process_log" 2>&1
+process_rc=$?
 process_out="$(cat "$process_log")"
 if printf '%s' "$process_out" | grep -q 'PROCESS-TEST OK'; then
   pass=$((pass + 1))
@@ -2164,11 +2180,14 @@ else
   # line then names the check that blocked. Never nothing.
   if printf '%s\n' "$process_out" | grep -q '^FAIL'; then
     printf '%s\n' "$process_out" | grep '^FAIL' | head -5 | sed 's/^/    /'
+  elif [ "$process_rc" = 124 ]; then
+    echo "    (timed out after ${process_cap}s; the check running then was the last below)"
+    printf '%s\n' "$process_out" | tail -6 | sed 's/^/    /'
   elif [ -n "$process_out" ]; then
-    echo "    (no verdict; last check reached was:)"
+    echo "    (no verdict, exit $process_rc; last check reached was:)"
     printf '%s\n' "$process_out" | tail -6 | sed 's/^/    /'
   else
-    echo "    (no output at all — died or was killed before its first check)"
+    echo "    (no output at all, exit $process_rc — died or was killed before its first check)"
   fi
   fails=$((fails + 1))
 fi
