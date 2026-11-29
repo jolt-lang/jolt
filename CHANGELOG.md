@@ -166,6 +166,12 @@ fixes, mostly from a review of 0.8.31, and speedups: array and shift primitives,
 
 ### Fixed
 
+- A `float` parameter of a Float static (`isNaN`, `isInfinite`, `toString`,
+  `compare`, `floatToIntBits` and the rest) narrows a primitive double
+  unchecked and range-checks a boxed one, as the JVM does:
+  `(Float/isInfinite (double x))` is true for 1e39 where an untyped `x` is
+  "Value out of range for float". A var's value types as an Object and a
+  primitive array constructor as its array, as the JVM compiler has them.
 - **An untyped nil passed to a static whose overloads all take a primitive is
   "No matching method".** `(Character/isDigit (identity nil))`, `Math/max`,
   `Math/abs` and their kin raised a NullPointerException from the shim; the
