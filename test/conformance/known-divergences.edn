@@ -185,6 +185,13 @@
    :check {:expr "(let [ex (java.util.concurrent.Executors/newScheduledThreadPool 1)] (try (.getName (class (.submit ex ^java.util.concurrent.Callable (fn [] 1)))) (finally (.shutdown ex))))"
            :jvm "\"java.util.concurrent.ScheduledThreadPoolExecutor$ScheduledFutureTask\""
            :jolt "\"java.util.concurrent.FutureTask\""}}
+  {:category :host-model
+   :behavior "(identical? q (.getQueue (ThreadPoolExecutor. ... q)))"
+   :jvm "true — the pool works out of the queue it was given, so getQueue answers that object"
+   :jolt "false — the pool keeps its own queue (one mutex for queue and pool state) and getQueue answers a live view of it with the given queue's class, capacity, contents, size, remove and iteration; the queue passed in is read only for its kind and capacity"
+   :check {:expr "(let [q (java.util.concurrent.LinkedBlockingQueue.) ex (java.util.concurrent.ThreadPoolExecutor. 1 1 0 java.util.concurrent.TimeUnit/SECONDS q)] (try (identical? q (.getQueue ex)) (finally (.shutdown ex))))"
+           :jvm "true"
+           :jolt "false"}}
   ;; CompletableFuture. The stage graph, its exception wrapping and its waits are
   ;; certified by the corpus rows under "interop / completable future"; these are
   ;; the detail of it jolt does not reproduce.

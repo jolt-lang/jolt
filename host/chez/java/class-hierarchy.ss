@@ -1127,6 +1127,8 @@
   '("java.util.AbstractQueue" "java.util.concurrent.BlockingQueue" "java.io.Serializable"))
 (jch-register-supers! "java.util.concurrent.SynchronousQueue"
   '("java.util.AbstractQueue" "java.util.concurrent.BlockingQueue" "java.io.Serializable"))
+(jch-register-supers! "java.util.concurrent.ScheduledThreadPoolExecutor$DelayedWorkQueue"
+  '("java.util.AbstractQueue" "java.util.concurrent.BlockingQueue"))
 (jch-register-supers! "java.util.Deque" '("java.util.Queue" "java.util.SequencedCollection"))
 (jch-register-supers! "java.util.LinkedList" '("java.util.List" "java.util.Deque"))
 (jch-register-supers! "java.util.ArrayDeque" '("java.util.Deque"))
@@ -1683,9 +1685,12 @@
     ;; submit returns is a FutureTask — the same class the "future-task" tag
     ;; models, which is why two tags share one FQN here (as the writer tags do).
     ("executor-service" . "java.util.concurrent.ThreadPoolExecutor")
-    ;; getQueue's view of a pool's work queue: Executors' fixed and single pools
-    ;; run over a LinkedBlockingQueue, and it answers as one rather than :object
+    ;; getQueue's views of a pool's work queue, one per class it can be
+    ;; (concurrency.ss executor-queue-view-tags)
     ("executor-queue-view" . "java.util.concurrent.LinkedBlockingQueue")
+    ("executor-queue-view-sync" . "java.util.concurrent.SynchronousQueue")
+    ("executor-queue-view-abq" . "java.util.concurrent.ArrayBlockingQueue")
+    ("executor-queue-view-delayed" . "java.util.concurrent.ScheduledThreadPoolExecutor$DelayedWorkQueue")
     ("vthread-executor" . "java.util.concurrent.ThreadPerTaskExecutor")
     ("j-future" . "java.util.concurrent.FutureTask")
     ("scheduled-executor" . "java.util.concurrent.ScheduledThreadPoolExecutor")

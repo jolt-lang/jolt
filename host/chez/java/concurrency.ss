@@ -3189,12 +3189,17 @@
                                   '() #f 0
                                   (and (pair? spec) (car spec) #t)
                                   (and (pair? spec) (pair? (cdr spec)) (cadr spec))
-                                  '() #f #f 0 #f #f 0))))
+                                  '() #f #f 0 #f #f 0
+                                  ;; slot 25: the tag of getQueue's view, which
+                                  ;; names the work queue's JVM class
+                                  "executor-queue-view"))))
     ;; No thread yet: a worker starts when a task arrives (executor-admit).
     self))
 ;; newCachedThreadPool, and the CompletableFuture async pool. SPEC as make-executor*.
 (define (make-cached-executor . spec)
-  (apply make-executor* "executor-service" 0 executor-unbounded-workers cached-pool-keep-alive-ms #f spec))
+  (let ((ex (apply make-executor* "executor-service" 0 executor-unbounded-workers cached-pool-keep-alive-ms #f spec)))
+    (vector-set! (jhost-state ex) 25 "executor-queue-view-sync")   ; a SynchronousQueue on the JVM
+    ex))
 ;; newVirtualThreadPerTaskExecutor: no pool at all, as on the JVM, where it is
 ;; newThreadPerTaskExecutor over Thread.ofVirtual().factory(). Slot 22 set routes
 ;; executor-enqueue! to executor-start-task-thread!, which starts a fresh virtual
@@ -4491,6 +4496,12 @@
                      (ex (make-executor* "executor-service" core-n max-n keep cap
                                          #f (pool-thread-factory opts))))
                 (vector-set! (jhost-state ex) 23 handler)
+                ;; getQueue answers as the class of the queue the caller passed
+                (vector-set! (jhost-state ex) 25
+                  (cond ((not q) "executor-queue-view")
+                        ((sync-queue? q) "executor-queue-view-sync")
+                        ((and (jhost? q) (string=? (jhost-tag q) "abq")) "executor-queue-view-abq")
+                        (else "executor-queue-view")))
                 ex))))
           '("ThreadPoolExecutor" "java.util.concurrent.ThreadPoolExecutor"))
 ;; The four RejectedExecutionHandlers ThreadPoolExecutor nests. AbortPolicy is
@@ -4571,12 +4582,14 @@
 (define (executor-queue-depth ex)
   (let ((st (jhost-state ex)))
     (fx+ (vector-ref st 10) (length (vector-ref st 13)))))   ; the delayed tasks are queued too
-(register-host-methods! "executor-queue-view"
+(define executor-queue-view-methods
   (list (cons "size" (lambda (self) (executor-queue-depth (vector-ref (jhost-state self) 0))))
         (cons "isEmpty" (lambda (self) (fx=? 0 (executor-queue-depth (vector-ref (jhost-state self) 0)))))
         (cons "remainingCapacity" (lambda (self)
           (let* ((ex (vector-ref (jhost-state self) 0))
-                 (cap (vector-ref (jhost-state ex) 5)))
+                 (cap (if (string=? (jhost-tag self) "executor-queue-view-sync")
+                          0
+                          (vector-ref (jhost-state ex) 5))))
             (if cap (max 0 (- cap (executor-queue-depth ex))) 2147483647))))
         ;; the work queue's tasks, head first, as the caller handed them over
         ;; (executor-queued-tasks): a snapshot, as the JVM's weakly consistent
@@ -4591,10 +4604,21 @@
 (define (queue-view-tasks view)
   (let ((st (jhost-state (vector-ref (jhost-state view) 0))))
     (jolt-with-mutex (vector-ref st 2) (executor-queued-tasks st))))
+;; One tag per JVM class the work queue can be (class-hierarchy.ss): a fixed pool
+;; runs over a LinkedBlockingQueue, a cached one over a SynchronousQueue, a
+;; scheduled one over its DelayedWorkQueue, and a ThreadPoolExecutor over the
+;; kind of queue it was given. The pool's own queue stands behind every one.
+(define executor-queue-view-tags
+  '("executor-queue-view" "executor-queue-view-sync" "executor-queue-view-abq"
+    "executor-queue-view-delayed"))
 ;; A BlockingQueue is a Collection: str and pr see its tasks, and seq and count
 ;; walk the snapshot above, as they do the other blocking queues.
-(define (executor-queue-view? x) (and (jhost? x) (string=? (jhost-tag x) "executor-queue-view")))
-(register-jutil-coll! "executor-queue-view" 'coll queue-view-tasks)
+(define (executor-queue-view? x)
+  (and (jhost? x) (member (jhost-tag x) executor-queue-view-tags) #t))
+(for-each (lambda (tag)
+            (register-host-methods! tag executor-queue-view-methods)
+            (register-jutil-coll! tag 'coll queue-view-tasks))
+          executor-queue-view-tags)
 ;; At the END of the arm walks: a rare value, whose predicate has no business in
 ;; every ArrayList's or HashSet's count (fastpathratio).
 (register-seq-arm-last! executor-queue-view?
@@ -4602,7 +4626,11 @@
 (register-count-arm-last! executor-queue-view?
   (lambda (v) (executor-queue-depth (vector-ref (jhost-state v) 0))))
 (register-host-methods! "executor-service"
-  (list (cons "getQueue" (lambda (self) (make-jhost "executor-queue-view" (vector self))))
+  (list (cons "getQueue" (lambda (self)
+          (make-jhost (if (string=? (jhost-tag self) "scheduled-executor")
+                          "executor-queue-view-delayed"
+                          (vector-ref (jhost-state self) 25))
+                      (vector self))))
         ;; ThreadPoolExecutor's size accessors, which are how a caller (and the
         ;; test suite) can see the pool grow and retire at all. getActiveCount is
         ;; documented as approximate on the JVM and is approximate here for the
