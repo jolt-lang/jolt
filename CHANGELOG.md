@@ -127,6 +127,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `toArray`, `iterator`, `contains`, `peek` and `remove`. Pools name their
   threads `pool-N-thread-M` through `Executors/defaultThreadFactory`, which is
   added along with `privilegedThreadFactory` and `get`/`setThreadFactory`.
+  `shutdownNow` hands back the queued tasks as the caller gave them, as on the
+  JVM: `execute`'s `Runnable`, and `submit`'s `Future`, whose `run` runs the
+  task.
 - **A `ThreadPoolExecutor` honors its work queue's capacity and rejects what
   it cannot take.** Over a `SynchronousQueue` a task is accepted only when a
   worker is free or the pool can grow, and over an `ArrayBlockingQueue` or a

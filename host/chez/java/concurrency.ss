@@ -3095,8 +3095,25 @@
   (jolt-throw (jolt-host-throwable "java.util.concurrent.TimeoutException" jolt-nil)))
 (define (j-future-get self . args)
   (j-future-get* self (tu-args->ms args) future-timeout-throw))
+;; A submitted task's Future that shutdownNow handed back still runs its task on
+;; .run, as the JVM's FutureTask does: the drain records the queued job for it
+;; here, and .run takes it out, so the task runs once. A future with no recorded
+;; job (it ran, or was never dropped) does nothing, as a settled FutureTask does.
+(define j-future-runners (make-weak-eq-hashtable))
+(define j-future-runners-mu (make-mutex))
+(define (j-future? x) (and (jhost? x) (string=? (jhost-tag x) "j-future")))
+(define (j-future-runner-set! f job)
+  (jolt-with-mutex j-future-runners-mu (hashtable-set! j-future-runners f job)))
+(define (j-future-run! f)
+  (let ((job (jolt-with-mutex j-future-runners-mu
+               (let ((j (hashtable-ref j-future-runners f #f)))
+                 (when j (hashtable-delete! j-future-runners f))
+                 j))))
+    (when job (job))
+    jolt-nil))
 (register-host-methods! "j-future"
   (list (cons "get" j-future-get)
+        (cons "run" j-future-run!)
         (cons "isDone" (lambda (self) (j-future-settled? (vector-ref (jhost-state self) 0))))
         (cons "isCancelled" (lambda (self) (eq? (vector-ref (jhost-state self) 0) 'cancelled)))
         (cons "cancel" (lambda (self may) (j-future-cancel! self (jolt-truthy? may))))))
@@ -3562,19 +3579,30 @@
 ;; A dropped task's Future never completes, so a .get on it waits forever. That is
 ;; the JVM's behaviour too — the tasks it hands back are the pending FutureTasks
 ;; themselves, and nothing runs them unless the caller does — which is why they are
-;; returned rather than discarded: the returned procedures are callable, and calling
-;; one runs that task on the caller's thread, the same recovery .run gives there.
+;; returned rather than discarded. They come back as the caller handed them over,
+;; as the JVM's do: the Runnable execute took, and for submit the Future it
+;; answered, whose .run runs the task on the caller's thread (j-future-runners).
+;; A scheduled pool hands back what its own queue holds, its wrappers, as the
+;; JVM's ScheduledThreadPoolExecutor does.
 ;;
 ;; The other half of shutdownNow, interrupting the tasks already running, is in
 ;; executor-shutdown-now! below: each worker registers its interrupt box.
-(define (executor-drain-queue! st)
+(define (executor-drain-queue! st callers?)
   (let* ((q (unbox (vector-ref st 1)))
-         (jobs (append (car q) (reverse (cdr q)))))
+         (tbl (vector-ref st 25))
+         (jobs (append (car q) (reverse (cdr q))))
+         (out (if callers?
+                  (map (lambda (j)
+                         (let ((o (hashtable-ref tbl j j)))
+                           (when (j-future? o) (j-future-runner-set! o j))
+                           o))
+                       jobs)
+                  jobs)))
     (set-car! q '())
     (set-cdr! q '())
     (vector-set! st 10 0)
-    (hashtable-clear! (vector-ref st 25))
-    jobs))
+    (hashtable-clear! tbl)
+    out))
 ;; Slot 20: STOP, which only shutdownNow reaches — the state in which a worker
 ;; keeps its interrupt rather than having it cleared before a task.
 (define (executor-stopping? st) (vector-ref st 20))
@@ -3585,7 +3613,7 @@
   (let loop ()
     (let ((n (vector-ref st 21)))
       (unless (vector-cas! st 21 n (fx+ n 1)) (loop)))))
-(define (executor-shutdown-now! st)
+(define (executor-shutdown-now! st . opt)
   ;; STOP, and the queue drained, under ONE hold of the queue mutex, and the
   ;; workers interrupted only after it. A worker takes its next task under that
   ;; same mutex and takes none once it reads STOP (executor-take-job!), which is
@@ -3601,7 +3629,8 @@
                     ;; immediate ones, and come back AS THEY ARE — the JVM hands the
                     ;; ScheduledFutureTasks over neither cancelled nor done, and each
                     ;; still answers .run.
-                    (let ((jobs (append (executor-drain-queue! st) (vector-ref st 13))))
+                    (let ((jobs (append (executor-drain-queue! st (or (null? opt) (car opt)))
+                                        (vector-ref st 13))))
                       (vector-set! st 13 '())
                       (set! boxes (vector-ref st 18))
                       (jolt-cv-wake! (vector-ref st 3))
@@ -4822,7 +4851,8 @@
             (vector-set! pool-st 14 #f)
             (jolt-cv-wake! (vector-ref pool-st 3))))))))
 (derive-host-methods! "scheduled-executor" "executor-service"
-  (list (cons "setRemoveOnCancelPolicy" (lambda (self v)
+  (list (cons "shutdownNow" (lambda (self) (executor-shutdown-now! (jhost-state self) #f)))
+        (cons "setRemoveOnCancelPolicy" (lambda (self v)
           (stpe-remove-on-cancel-set! (jhost-state self) (jolt-truthy? v))
           jolt-nil))
         (cons "getRemoveOnCancelPolicy" (lambda (self)
