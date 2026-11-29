@@ -221,8 +221,11 @@
 ;; fixnum, line*65536+col, and *eval-site-at* the enclosing one (0: none); a node
 ;; at its enclosing node's position records nothing, which a macro's expansion
 ;; and a form eval'd with no position of its own mostly are. Each record costs
-;; the Chez compile of an eval, so there are as few as the answer allows.
+;; the Chez compile of an eval, so there are as few as the answer allows. A def
+;; is a site too (DefExpr.eval wraps what no call in it did, at the def, naming
+;; def: its key is negated), except when nothing in it can throw: (def x 1), a defn.
 (def ^:dynamic ^:private *eval-site-at* 0)
+(def ^:dynamic ^:private *eval-site-used* nil)
 (defn- emit-unsited [node]
   (if (and *dbg-scope* *tail?* (not (contains? dbg-structural-ops (:op node))))
     (let [r (fresh-label "_dr$")]
@@ -231,10 +234,13 @@
     (emit-plain node)))
 (defn emit [node]
   (let [p (when-let [p (:eval-site node)] (when *eval-sites?* p))
-        k (when p (+ (* 65536 (:line p)) (min 65535 (:column p))))]
+        def? (= :def (:op node))
+        k (when p (cond-> (+ (* 65536 (:line p)) (min 65535 (:column p))) def? -))]
+    (when (and k *eval-site-used*) (reset! *eval-site-used* true))
     (if (and k (not= k *eval-site-at*))
-      (str "(jolt-eval-site-out " *eval-site-at* " (begin (jolt-eval-site-in " k ") "
-           (binding [*eval-site-at* k] (emit-unsited node)) "))")
+      (let [used (when def? (atom (not (#{:const :fn :var :quote nil} (:op (:init node))))))
+            s (binding [*eval-site-at* k *eval-site-used* (or used *eval-site-used*)] (emit-unsited node))]
+        (if (and used (not @used)) s (str "(jolt-eval-site-out " *eval-site-at* " (begin (jolt-eval-site-in " k ") " s "))")))
       (emit-unsited node))))
 (defn- emit-plain [node]
   (let [s (if (and *tail?* (not (tail-transparent? node)))

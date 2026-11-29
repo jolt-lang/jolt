@@ -1632,7 +1632,7 @@
 ;; (backend_scheme.clj *eval-sites?*, compile-eval.ss jolt-load-run-form);
 ;; everywhere else it is never read (#1937).
 (defn- stamp-eval-site [node form env sf]
-  (let [p (when (and (= :eval (:here env)) (or (nil? sf) (#{"let*" "loop*" "letfn*" "try" "throw"} sf)))
+  (let [p (when (and (= :eval (:here env)) (or (nil? sf) (#{"def" "let*" "loop*" "letfn*" "try" "throw"} sf)))
             (or (form-position form) (current-form-position)))]
     (cond-> node (and (:line p) (:column p)) (assoc :eval-site (select-keys p [:line :column])))))
 

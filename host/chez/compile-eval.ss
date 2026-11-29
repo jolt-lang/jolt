@@ -907,6 +907,7 @@
 (define ce-kw-ref-line (keyword "clojure.error" "line"))
 (define ce-kw-ref-column (keyword "clojure.error" "column"))
 (define ce-kw-ref-source (keyword "clojure.error" "source"))
+(define ce-kw-ref-symbol (keyword "clojure.error" "symbol"))
 (define ce-kw-execution (keyword #f "execution"))
 (define ce-compiler-exception "clojure.lang.Compiler$CompilerException")
 ;; Reader position bookkeeping, incremental so a load stays linear: the
@@ -965,14 +966,16 @@
                        (let ((d (jolt-ex-info-record-data v)))
                          (and (pmap? d)
                               (not (jolt-nil? (jolt-get d ce-kw-ref-phase jolt-nil)))))))))))
-(define (ce-load-exception raw source line col)
+(define (ce-load-exception raw source line col . sym)
   (let* ((v (jolt-unwrap-throw raw))
-         (msg (string-append "Syntax error macroexpanding at ("
+         (sym (and (pair? sym) (car sym)))
+         (msg (string-append "Syntax error macroexpanding " (if sym (string-append sym " ") "") "at ("
                              (if source (string-append source ":") "")
                              (number->string line) ":" (number->string col) ")."))
          (data (let ((m (jolt-hash-map ce-kw-ref-phase ce-kw-execution
                                        ce-kw-ref-line line ce-kw-ref-column col)))
-                 (if source (jolt-assoc m ce-kw-ref-source source) m)))
+                 (let ((m (if source (jolt-assoc m ce-kw-ref-source source) m)))
+                   (if sym (jolt-assoc m ce-kw-ref-symbol (jolt-symbol #f sym)) m))))
          (t (jolt-capture-throwable! (make-jolt-ex-info-record ce-compiler-exception msg v data 0))))
     (jolt-with-mutex jolt-load-wrap-mutex
       (hashtable-set! jolt-load-wrap-origins t raw))
@@ -1026,10 +1029,13 @@
       (lambda (raw)
         (let ((at (unbox site)))
           (cond ((not (ce-wraps? raw)) (raise-continuable raw))
-                ((and (fixnum? at) (fx>? at 0))
-                 (jolt-note-throw-source! raw)
-                 (jolt-raise-thrown
-                   (ce-load-exception raw (jolt-eval-site-source) (fxsrl at 16) (fxand at 65535))))
+                ((and (fixnum? at) (not (fx=? at 0)))
+                 ;; a negative site is a def's own: DefExpr's wrap, which names def
+                 (let ((k (fxabs at)))
+                   (jolt-note-throw-source! raw)
+                   (jolt-raise-thrown
+                     (apply ce-load-exception raw (jolt-eval-site-source) (fxsrl k 16) (fxand k 65535)
+                            (if (fx<? at 0) '("def") '())))))
                 (else (fallback raw)))))
       (lambda ()
         (parameterize ((jolt-eval-site-armed #t) (jolt-eval-site-cell site))
