@@ -870,7 +870,17 @@
 ;; (embedded in the binary) and bypassed on :reload / :reload-all (live editing).
 (define (aot-cache-dir)
   (or (getenv "JOLT_CACHE_DIR")
-      (string-append (or (getenv "HOME") ".") "/.jolt/aot-cache")))
+      (string-append (jolt-cache-home) "/.jolt/aot-cache")))
+;; Where the ~/.jolt caches hang from: HOME, else on Windows, where a desktop
+;; shell sets none, the profile folder user.home reports (host-static-methods.ss),
+;; else ".". An empty HOME counts as unset, as jolt.deps.io/getenv reads it.
+;; jolt.deps.io/home-dir draws the same line for ~/.m2 and the
+;; gitlibs, and build.ss's runtime and build caches come here too.
+(define (jolt-cache-home)
+  (or (let ((h (getenv "HOME"))) (and h (fx>? (string-length h) 0) h))
+      (and (eq? (sa-os-family) 'windows)
+           (let ((h (sys-user-home))) (and (fx>? (string-length h) 0) h)))
+      "."))
 ;; Default ON — a built jolt benefits every run (ys-style startup pulling many
 ;; library namespaces). JOLT_AOT_CACHE=0/false/no/off opts out. The dev bin/jolt
 ;; script exports JOLT_AOT_CACHE=0, so source-mode dev (a volatile compiler whose
