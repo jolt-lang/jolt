@@ -1985,18 +1985,18 @@
                                     proc-win-FILE-SHARE-DELETE))
                 (h (case kind
                      ((write)
-                      (win32-with-wstr file
+                      (win32-with-path-wstr file
                         (lambda (w) (open w proc-win-GENERIC-WRITE share 0
                                           proc-win-CREATE-ALWAYS proc-win-FILE-ATTRIBUTE-NORMAL 0))))
                      ((append)
                       ;; FILE_APPEND_DATA without FILE_WRITE_DATA is what makes every
                       ;; write land at the end atomically, which is what ">>" means.
-                      (win32-with-wstr file
+                      (win32-with-path-wstr file
                         (lambda (w) (open w (bitwise-ior proc-win-FILE-APPEND-DATA proc-win-SYNCHRONIZE)
                                           share 0 proc-win-OPEN-ALWAYS
                                           proc-win-FILE-ATTRIBUTE-NORMAL 0))))
                      ((read)
-                      (win32-with-wstr file
+                      (win32-with-path-wstr file
                         (lambda (w) (open w proc-win-GENERIC-READ share 0
                                           proc-win-OPEN-EXISTING proc-win-FILE-ATTRIBUTE-NORMAL 0))))
                      ;; NUL is the Windows /dev/null, and it is a device name
@@ -2728,7 +2728,7 @@
       (lambda (path)
         (let ((open (proc-win-create-file)))
           (and open
-               (let ((h (win32-with-wstr path
+               (let ((h (win32-with-path-wstr path
                           (lambda (w) (open w proc-win-GENERIC-WRITE 0 0 proc-win-OPEN-ALWAYS
                                             proc-win-FILE-ATTRIBUTE-NORMAL 0)))))
                  (and (proc-win-handle-ok? h) h)))))
@@ -2751,7 +2751,7 @@
         (let ((open (proc-win-create-file)) (err (proc-win-last-error)))
           (if (not (and open err))
               'unknown
-              (let ((h (win32-with-wstr path
+              (let ((h (win32-with-path-wstr path
                          (lambda (w)
                            (open w proc-win-GENERIC-READ
                                  (bitwise-ior proc-win-FILE-SHARE-READ proc-win-FILE-SHARE-WRITE
