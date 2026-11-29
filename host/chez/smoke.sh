@@ -2157,10 +2157,10 @@ process_log="$(mktemp)"
 #
 # The 120s cap above is sized for a sub-second invocation. This one is a file of
 # two hundred checks, most of them spawning a child jolt and many sleeping for a
-# signal to land: 31s on an idle Mac, 44s on the Android runner by itself, and
-# past 120s there while its shard's other gates compiled alongside it, where the
-# cap killed it mid-check and all it could say was "no verdict". It gets a cap of
-# its own, and a run the cap ends says so.
+# signal to land: 31s on an idle Mac, ~50s on the Android runner inside its
+# shard. When the cap or anything else ended it mid-check, `|| true` threw the
+# exit status away and all the gate could say was "no verdict". It gets a cap of
+# its own, and the status of a run that ends without a verdict is reported.
 process_cap="${JOLT_SMOKE_PROCESS_TIMEOUT:-600}"
 if [ -n "$cap_cmd" ]; then
   process_jolt="$cap_cmd $process_cap $jolt_bin"
