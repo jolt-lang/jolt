@@ -1136,6 +1136,110 @@
         (cons "logicalXor" (lambda (a b) (not (eq? (jolt-unbox-boolean a) (jolt-unbox-boolean b)))))
         (cons "TRUE" #t) (cons "FALSE" #f)))
 
+;; Integer.parseUnsignedInt and Long.parseUnsignedLong, along JDK 21's own paths
+;; so each failure is the one it raises: a string short enough to fit is
+;; parseInt's / parseLong's, a longer one parses wider and is range-checked.
+(define (unsigned-minus-throw s)
+  (throw-jvm 'NumberFormatException
+             (string-append "Illegal leading minus sign on unsigned string " s ".")))
+(define (unsigned-range-throw s type)
+  (throw-jvm 'NumberFormatException
+             (string-append "String value " s " exceeds range of unsigned " type ".")))
+(define (unsigned-text s)
+  (when (jolt-nil? s) (throw-jvm 'NumberFormatException "Cannot parse null string"))
+  (string-param s))
+;; a String parameter of an overload the compiler resolves: the checkcast's
+;; failure, in its words
+(define (string-param x) (if (string? x) x (jolt-checkcast-fail x "java.lang.String")))
+(define (parse-unsigned-int s radix)
+  (let* ((str (unsigned-text s)) (len (string-length str)))
+    (cond ((fx=? len 0) (throw-jvm 'NumberFormatException (java-int-input-msg str radix)))
+          ((char=? (string-ref str 0) #\-) (unsigned-minus-throw str))
+          ((or (fx<=? len 5) (and (eqv? radix 10) (fx<=? len 9))) (parse-int-or-throw str radix "int"))
+          (else (let ((ell (parse-int-or-throw str radix "long")))
+                  (if (<= 0 ell #xFFFFFFFF) (bits-s ell 32) (unsigned-range-throw str "int")))))))
+;; the JDK's last-digit step for a string too long for parseLong: parse all but
+;; the last digit, then add it in, past 2^64 - 1 an overflow
+(define (parse-unsigned-long-tail str b e radix shown)
+  (let* ((first (parse-int-range str b (fx- e 1) radix "long"))
+         (second (char-digit-value (char->integer (string-ref str (fx- e 1))) radix)))
+    (when (< second 0) (throw-jvm 'NumberFormatException (string-append "Bad digit at end of " shown)))
+    (let ((r (+ (* first radix) second)))
+      (if (> r #xFFFFFFFFFFFFFFFF) (unsigned-range-throw shown "long") (bits-s r 64)))))
+(define (parse-unsigned-long s radix)
+  (let* ((str (unsigned-text s)) (len (string-length str)))
+    (cond ((fx=? len 0) (throw-jvm 'NumberFormatException (java-int-input-msg str radix)))
+          ((char=? (string-ref str 0) #\-) (unsigned-minus-throw str))
+          ((or (fx<=? len 12) (and (eqv? radix 10) (fx<=? len 18))) (parse-int-or-throw str radix "long"))
+          (else (parse-unsigned-long-tail str 0 len radix str)))))
+;; the (CharSequence, begin, end, radix) overloads: the range is checked against
+;; the text first, as parseInt's is (parse-int-range)
+(define (parse-unsigned-range s b e radix type)
+  (unless (jolt-nil? s) (char-seq-cast s ""))
+  (let ((b (unbox-int-fast b)) (e (unbox-int-fast e)) (radix (unbox-int-fast radix)))
+    (when (jolt-nil? s) (throw-jvm 'NullPointerException jolt-nil))
+    (let* ((str (char-seq-cast s "")) (len (fx- e b)))
+      (jvm-range-check 'IndexOutOfBoundsException (string-length str) b e)
+      (cond ((fx=? len 0)
+             (throw-jvm 'NumberFormatException
+                        (if (string=? type "int") "" (java-int-input-msg "" radix))))
+            ((char=? (string-ref str b) #\-)
+             (unsigned-minus-throw (if (string=? type "int") str (substring str b e))))
+            ((string=? type "int")
+             (if (or (fx<=? len 5) (and (fx=? radix 10) (fx<=? len 9)))
+                 (parse-int-range str b e radix "int")
+                 (let ((ell (parse-int-range str b e radix "long")))
+                   (if (<= 0 ell #xFFFFFFFF) (bits-s ell 32) (unsigned-range-throw str "int")))))
+            ((or (fx<=? len 12) (and (fx=? radix 10) (fx<=? len 18)))
+             (parse-int-range str b e radix "long"))
+            (else (parse-unsigned-long-tail str b e radix (substring str b e)))))))
+;; Integer.getInteger, Long.getLong and Boolean.getBoolean: a system property
+;; read through decode (parseBoolean), where a missing, empty or nil key, and a
+;; value that does not decode, answer the default.
+(define (sys-prop-value k)
+  (cond ((jolt-nil? k) #f)
+        ((string=? (string-param k) "") #f)
+        (else (let ((v (sys-get-property k))) (and (string? v) v)))))
+(define (sys-prop-decode k type dflt)
+  (let ((v (sys-prop-value k)))
+    (if v (guard (e (#t dflt)) (decode-or-throw v type)) dflt)))
+;; getInteger(String, int) and (String, Integer) at two arguments: a nil default
+;; is the Integer one's, a Long the int one's (its intValue)
+(define (sys-prop-default d type name)
+  (cond ((jolt-nil? d) d)
+        ((string=? type "int") (or (reflect-int d) (jolt-reflect-no-method name 2)))
+        ((and (number? d) (exact? d) (integer? d) (<= -9223372036854775808 d 9223372036854775807)) d)
+        (else (jolt-reflect-no-method name 2))))
+(register-class-statics! "Integer"
+  (list (cons "parseUnsignedInt"
+              (case-lambda
+                ((s) (parse-unsigned-int s 10))
+                ((s r) (let ((r (begin (unless (jolt-nil? s) (string-param s)) (unbox-int-fast r))))
+                         (parse-unsigned-int s r)))
+                ((s b e r) (parse-unsigned-range s b e r "int"))))
+        (cons "getInteger"
+              (case-lambda
+                ((k) (sys-prop-decode k "int" jolt-nil))
+                ((k d) (let ((d (sys-prop-default d "int" "getInteger")))
+                         (unless (or (jolt-nil? k) (string? k)) (jolt-reflect-no-method "getInteger" 2))
+                         (sys-prop-decode k "int" d)))))))
+(register-class-statics! "Long"
+  (list (cons "parseUnsignedLong"
+              (case-lambda
+                ((s) (parse-unsigned-long s 10))
+                ((s r) (let ((r (begin (unless (jolt-nil? s) (string-param s)) (unbox-int-fast r))))
+                         (parse-unsigned-long s r)))
+                ((s b e r) (parse-unsigned-range s b e r "long"))))
+        (cons "getLong"
+              (case-lambda
+                ((k) (sys-prop-decode k "long" jolt-nil))
+                ((k d) (let ((d (sys-prop-default d "long" "getLong")))
+                         (unless (or (jolt-nil? k) (string? k)) (jolt-reflect-no-method "getLong" 2))
+                         (sys-prop-decode k "long" d)))))))
+(register-class-statics! "Boolean"
+  (list (cons "getBoolean"
+              (lambda (k) (let ((v (sys-prop-value k))) (and v (jvm-string-ci=? v "true") #t))))))
+
 (register-class-ctor! "Double" ->double)
 (register-class-ctor! "Float" (lambda (x) (jolt-parse-float x)))
 (register-class-statics! "Double"
@@ -1184,6 +1288,16 @@
 (define (char-category-in? x cats)
   (let ((c (scalar-char x)))
     (and c (memq (char-jdk-category c) cats) #t)))
+;; the identifier rules the JVM's javadoc states: a start is a letter, a letter
+;; number, a currency symbol or a connector; a part adds digits, the two
+;; combining marks and the ignorable controls and formats. isJavaLetter and
+;; isJavaLetterOrDigit are the same questions under their old names.
+(define (char-java-ident-start? c) (char-category-in? c '(Lu Ll Lt Lm Lo Nl Sc Pc)))
+(define (char-java-ident-part? c)
+  (or (char-category-in? c '(Lu Ll Lt Lm Lo Nl Sc Pc Nd Mn Mc Cf))
+      (let ((cp (char->cp c)))
+        (or (and (>= cp 0) (<= cp 8)) (and (>= cp #xE) (<= cp #x1B))
+            (and (>= cp #x7F) (<= cp #x9F))))))
 ;; general-category symbol -> java.lang.Character.getType constant. 17 is unused
 ;; on the JVM as well; Cs is listed for the record, though no char here carries it.
 (define char-category-types
@@ -1254,10 +1368,9 @@
                              (char->integer (surrogates->char (jsurr-unit c) (jsurr-unit (ja-ref s (+ idx 1)))))
                              (char->cp c))))
                       (jolt-str-code-point-at (jolt-str-render-one s) idx)))))
-        ;; Character.codePointOf(name) is deliberately absent: it is a lookup in the
-        ;; Unicode character-name database, which this host does not carry, and a
-        ;; partial ASCII-only table would answer wrongly rather than not at all.
-        ;; So is reverseBytes (it can answer a surrogate, which is no char here).
+        ;; codePointOf, getName and the Unicode properties Chez has no data for
+        ;; (directionality, mirroring, emoji, the Unicode identifier rules) are
+        ;; char-props.ss and char-names.ss, which load on first reference.
         ;; getNumericValue is above, over a table generated from the JDK.
         ;;
         ;; The case maps are the simple (one-to-one) Unicode mappings, which is
@@ -1274,15 +1387,8 @@
         (cons "isSpaceChar" (lambda (c) (char-category-in? c '(Zs Zl Zp))))
         (cons "isISOControl" (lambda (c) (let ((cp (char->cp c)))
                                            (or (and (>= cp 0) (<= cp #x1F)) (and (>= cp #x7F) (<= cp #x9F))))))
-        ;; the identifier rules the JVM's javadoc states: a start is a letter, a
-        ;; letter number, a currency symbol or a connector; a part adds digits, the
-        ;; two combining marks and the ignorable controls and formats
-        (cons "isJavaIdentifierStart" (lambda (c) (char-category-in? c '(Lu Ll Lt Lm Lo Nl Sc Pc))))
-        (cons "isJavaIdentifierPart"
-              (lambda (c) (or (char-category-in? c '(Lu Ll Lt Lm Lo Nl Sc Pc Nd Mn Mc Cf))
-                              (let ((cp (char->cp c)))
-                                (or (and (>= cp 0) (<= cp 8)) (and (>= cp #xE) (<= cp #x1B))
-                                    (and (>= cp #x7F) (<= cp #x9F)))))))
+        (cons "isJavaIdentifierStart" (lambda (c) (char-java-ident-start? c)))
+        (cons "isJavaIdentifierPart" (lambda (c) (char-java-ident-part? c)))
         (cons "isSurrogate" (lambda (c) (jsurr? (jolt-need-char c))))
         (cons "compare" (lambda (a b) (->num (- (char-or-unit->integer (jolt-need-char a))
                                                 (char-or-unit->integer (jolt-need-char b))))))
@@ -1300,6 +1406,161 @@
                             (string-append "Not a valid Unicode code point: 0x"
                                            (string-upcase (number->string (jnum->exact c) 16))))))))))
         ))
+
+;; ---- Character's code point walks, and its one-overload char statics ---------
+;; A char[] holds UTF-16 units, so these walk one as the JDK does, pairing a high
+;; unit with the low one after it. A CharSequence is text, which jolt indexes by
+;; code point (known-divergences.edn, the string model): an index counts code
+;; points and each one is whole, as String's own codePointBefore,
+;; codePointCount and offsetByCodePoints answer (natives-str.ss).
+;;
+;; The Reflector's int parameter, for a member with several overloads at the
+;; count (only an untyped call reaches the shim unconverted): an Integer, Long,
+;; Short or Byte, its intValue (a long wraps); #f for anything else, which fits
+;; no overload.
+(define (reflect-int x)
+  (cond ((and (fixnum? x) (fx>=? x -2147483648) (fx<=? x 2147483647)) x)
+        ((and (number? x) (exact? x) (integer? x)
+              (<= -9223372036854775808 x 9223372036854775807))
+         (jvm-wrap x 32))
+        (else #f)))
+(define (unit-high? u) (and (fx>=? u #xD800) (fx<=? u #xDBFF)))
+(define (unit-low? u) (and (fx>=? u #xDC00) (fx<=? u #xDFFF)))
+(define (units->cp h l) (fx+ (fx* (fx- h #xD800) #x400) (fx+ (fx- l #xDC00) #x10000)))
+;; element I of char[] A as its unit, the JDK's fault past either end
+(define (char-array-unit a i)
+  (let ((n (ja-len a)))
+    (unless (and (fx>=? i 0) (fx<? i n))
+      (throw-jvm 'ArrayIndexOutOfBoundsException
+                 (string-append "Index " (number->string i) " out of bounds for length "
+                                (number->string n))))
+    (char-or-unit->integer (ja-ref a i))))
+;; A char[] parameter of an overload the compiler resolves: the checkcast first
+;; (a nil passes it), and a nil fails where the JDK first reads the array.
+(define (char-array-cast a)
+  (unless (or (jolt-nil? a) (char-array-arg? a)) (jolt-checkcast-fail a "[C"))
+  a)
+(define (char-array-length a)
+  (when (jolt-nil? a)
+    (throw-jvm 'NullPointerException "Cannot read the array length because \"a\" is null"))
+  (ja-len a))
+;; A CharSequence argument as its text; NPE, the JDK's message for the first
+;; read of a nil; #f for a value that is no CharSequence.
+(define (char-seq-text x npe)
+  (cond ((string? x) x)
+        ((jolt-nil? x) (throw-jvm 'NullPointerException npe))
+        ((jch-isa? (jolt-cast-class-name x) "java.lang.CharSequence") (jolt-str-render-one x))
+        (else #f)))
+;; ...and of an overload the compiler resolves, where anything else fails the cast
+(define (char-seq-cast x npe)
+  (or (char-seq-text x npe) (jolt-checkcast-fail x "java.lang.CharSequence")))
+(define (code-point-before-units a index start)
+  (let* ((i (fx- index 1)) (c2 (char-array-unit a i)))
+    (if (and (unit-low? c2) (fx>? i start))
+        (let ((c1 (char-array-unit a (fx- i 1))))
+          (if (unit-high? c1) (units->cp c1 c2) c2))
+        c2)))
+(define (code-point-count-units a off end)
+  (let loop ((i off) (n (fx- end off)))
+    (if (fx>=? i end)
+        n
+        (if (and (unit-high? (char-array-unit a i)) (fx<? (fx+ i 1) end)
+                 (unit-low? (char-array-unit a (fx+ i 1))))
+            (loop (fx+ i 2) (fx- n 1))
+            (loop (fx+ i 1) n)))))
+(define (offset-by-code-points-units a start count index offset)
+  (if (fx>=? offset 0)
+      (let ((limit (fx+ start count)))
+        (let loop ((x index) (i 0))
+          (if (and (fx<? x limit) (fx<? i offset))
+              (let ((x2 (fx+ x 1)))
+                (loop (if (and (unit-high? (char-array-unit a x)) (fx<? x2 limit)
+                               (unit-low? (char-array-unit a x2)))
+                          (fx+ x2 1)
+                          x2)
+                      (fx+ i 1)))
+              (if (fx<? i offset) (throw-jvm 'IndexOutOfBoundsException jolt-nil) x))))
+      (let loop ((x index) (i offset))
+        (if (and (fx>? x start) (fx<? i 0))
+            (let ((x2 (fx- x 1)))
+              (loop (if (and (unit-low? (char-array-unit a x2)) (fx>? x2 start)
+                             (unit-high? (char-array-unit a (fx- x2 1))))
+                        (fx- x2 1)
+                        x2)
+                    (fx+ i 1)))
+            (if (fx<? i 0) (throw-jvm 'IndexOutOfBoundsException jolt-nil) x)))))
+(define char-seq-length-npe
+  "Cannot invoke \"java.lang.CharSequence.length()\" because \"seq\" is null")
+(register-class-statics! "java.lang.Character"
+  (list
+   ;; codePointBefore(char[], int) and (CharSequence, int): a nil sequence is the
+   ;; CharSequence one's, as the Reflector picks it
+   (cons "codePointBefore"
+         (case-lambda
+           ((seq index)
+            (let ((i (reflect-int index)))
+              (cond ((not i) (jolt-reflect-no-method "codePointBefore" 2))
+                    ((char-array-arg? seq) (code-point-before-units seq i 0))
+                    ((char-seq-text seq "Cannot invoke \"java.lang.CharSequence.charAt(int)\" because \"seq\" is null")
+                     => (lambda (s)
+                          (let ((j (fx- i 1)) (n (string-length s)))
+                            (unless (and (fx>=? j 0) (fx<? j n)) (char-index-oob j n))
+                            (char->integer (string-ref s j)))))
+                    (else (jolt-reflect-no-method "codePointBefore" 2)))))
+           ;; codePointBefore(char[], int, int), the only overload at three
+           ((a index start)
+            (let* ((a (char-array-cast a)) (index (unbox-int-fast index)) (start (unbox-int-fast start))
+                   (n (char-array-length a)))
+              (when (or (fx<=? index start) (fx<? start 0) (fx>=? start n))
+                (throw-jvm 'IndexOutOfBoundsException jolt-nil))
+              (code-point-before-units a index start)))))
+   ;; codePointCount(char[], offset, count) and (CharSequence, begin, end)
+   (cons "codePointCount"
+         (lambda (seq b e)
+           (let ((b (reflect-int b)) (e (reflect-int e)))
+             (cond ((not (and b e)) (jolt-reflect-no-method "codePointCount" 3))
+                   ((char-array-arg? seq)
+                    (let ((n (ja-len seq)))
+                      (when (or (fx<? b 0) (fx<? e 0) (fx>? e (fx- n b)))
+                        (throw-jvm 'IndexOutOfBoundsException
+                                   (string-append "Range [" (number->string b) ", " (number->string b)
+                                                  " + " (number->string e) ") out of bounds for length "
+                                                  (number->string n))))
+                      (code-point-count-units seq b (fx+ b e))))
+                   ((char-seq-text seq char-seq-length-npe)
+                    => (lambda (s)
+                         (jvm-range-check 'IndexOutOfBoundsException (string-length s) b e)
+                         (fx- e b)))
+                   (else (jolt-reflect-no-method "codePointCount" 3))))))
+   ;; offsetByCodePoints(CharSequence, index, offset) and (char[], start, count,
+   ;; index, offset): one overload at each count, so the compiler resolves it
+   (cons "offsetByCodePoints"
+         (case-lambda
+           ((seq index offset)
+            ;; the cast, the ints, then the first read of the sequence
+            (unless (jolt-nil? seq) (char-seq-cast seq char-seq-length-npe))
+            (let* ((i (unbox-int-fast index)) (d (unbox-int-fast offset))
+                   (n (string-length (char-seq-text seq char-seq-length-npe))) (r (+ i d)))
+              (when (or (< i 0) (> i n) (< r 0) (> r n)) (throw-jvm 'IndexOutOfBoundsException jolt-nil))
+              r))
+           ((a start count index offset)
+            (let* ((a (char-array-cast a)) (start (unbox-int-fast start)) (count (unbox-int-fast count))
+                   (index (unbox-int-fast index)) (offset (unbox-int-fast offset))
+                   (n (char-array-length a)))
+              (when (or (fx>? count (fx- n start)) (fx<? start 0) (fx<? count 0)
+                        (fx<? index start) (fx>? index (fx+ start count)))
+                (throw-jvm 'IndexOutOfBoundsException jolt-nil))
+              (offset-by-code-points-units a start count index offset)))))
+   ;; each takes only a char, so a nil fails unboxing and an int is no char
+   (cons "isJavaLetter" (lambda (c) (char-java-ident-start? (unbox-char-fast c))))
+   (cons "isJavaLetterOrDigit" (lambda (c) (char-java-ident-part? (unbox-char-fast c))))
+   ;; ISO-LATIN-1 white space: space, tab, newline, form feed, return
+   (cons "isSpace" (lambda (c) (and (memv (char-or-unit->integer (unbox-char-fast c)) '(9 10 12 13 32)) #t)))
+   ;; the swapped unit can be a surrogate, which is a unit value here (values.ss)
+   (cons "reverseBytes"
+         (lambda (c)
+           (let ((u (fxand (char-or-unit->integer (unbox-char-fast c)) #xFFFF)))
+             (unit->jolt-char (fxior (fxsll (fxand u #xFF) 8) (fxsrl u 8))))))))
 
 ;; A char argument of an overload that takes only a char.
 (define (jolt-need-char x) (if (or (char? x) (jsurr? x)) x (jolt-cast-throw x "java.lang.Character")))

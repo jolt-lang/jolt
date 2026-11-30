@@ -828,3 +828,83 @@
         (cons "floatToRawIntBits(d2f0)"
               (lambda (x) (unsigned->signed (jolt-float-raw-bits x (lambda (v) (jolt-d2f v))) 32)))
         (cons "intBitsToFloat" (lambda (n) (jolt-int-bits->float n))))))
+
+;; Double.toHexString and Float.toHexString: the JDK's spelling of the bits, a
+;; normal value 1.<hex>p<exponent> and a subnormal 0.<hex>p-1022, the fraction's
+;; trailing zeros dropped down to one digit. A Float subnormal is the double
+;; spelling of its value scaled into the double's subnormal range, as the JDK
+;; writes it, with p-126 for p-1022.
+(define (double-hex-string d)
+  (cond
+    ((nan? d) "NaN")
+    ((infinite? d) (if (> d 0.0) "Infinity" "-Infinity"))
+    (else
+     (let* ((bits (dbl->raw-bits d))
+            (e (bitwise-and (bitwise-arithmetic-shift-right bits 52) #x7FF))
+            (m (bitwise-and bits #xFFFFFFFFFFFFF))
+            (sign (if (>= bits dbl-sign-bit) "-0x" "0x")))
+       (if (and (= e 0) (= m 0))
+           (string-append sign "0.0p0")
+           (let* ((h (number->string (+ m (expt 2 52)) 16))   ; 1, then the 13 digits
+                  (digits (string-downcase (substring h 1 14)))
+                  (end (let loop ((i 13))
+                         (if (and (> i 1) (char=? (string-ref digits (- i 1)) #\0)) (loop (- i 1)) i))))
+             (string-append sign (if (= e 0) "0." "1.") (substring digits 0 end)
+                            "p" (number->string (if (= e 0) -1022 (- e 1023))))))))))
+(define (float-hex-string f)
+  (if (and (< (abs f) 1.1754943508222875e-38) (not (= f 0.0)))
+      (let ((s (double-hex-string (* f (expt 2.0 -896)))))
+        (string-append (substring s 0 (- (string-length s) 5)) "-126"))
+      (double-hex-string f)))
+;; Float.float16ToFloat(short) and floatToFloat16(float), IEEE 754 binary16 to
+;; and from binary32 as the JDK converts them: round to nearest even. A NaN is
+;; what HotSpot's intrinsic (the hardware conversion, which JDK 21 uses in the
+;; interpreter as well) answers, not the Java fallback's: it comes out quiet,
+;; with its sign and the payload bits that fit, and the rest dropped.
+(define (float16->jfloat h)
+  (let* ((sign (bitwise-and h #x8000)) (e (bitwise-arithmetic-shift-right (bitwise-and h #x7C00) 10)) (m (bitwise-and h #x3FF)))
+    (cond
+      ((= e 0) (make-jfloat (let ((v (* (exact->inexact m) (expt 2.0 -24)))) (if (= sign 0) v (- v)))))
+      ((= e 31) (if (= m 0)
+                       (make-jfloat (if (= sign 0) +inf.0 -inf.0))
+                       (jolt-int-bits->float (bitwise-ior (bitwise-arithmetic-shift-left sign 16) #x7FC00000 (bitwise-arithmetic-shift-left m 13)))))
+      (else (jolt-int-bits->float (bitwise-ior (bitwise-arithmetic-shift-left sign 16) (bitwise-arithmetic-shift-left (+ (- e 15) 127) 23) (bitwise-arithmetic-shift-left m 13)))))))
+(define (float-bits->float16 b)
+  (let* ((sign (bitwise-and (bitwise-arithmetic-shift-right b 16) #x8000)) (a (bitwise-and b #x7FFFFFFF)))
+    (unsigned->signed
+     (cond
+       ((> a #x7F800000)                      ; NaN: sign, then the payload's high bits
+        (bitwise-ior sign #x7E00 (bitwise-and (bitwise-arithmetic-shift-right b 13) #x3FF)))
+       ((>= a #x477FF000) (bitwise-ior sign #x7C00)) ; at or past MAX_VALUE + 1/2 ulp: infinity
+       ((<= a #x33000000) sign)                ; at or below half the least subnormal: zero
+       (else
+        (let* ((exp (- (bitwise-arithmetic-shift-right a 23) 127))
+               (delta (if (< exp -14) (- -14 exp) 0))
+               (exp (if (< exp -14) -15 exp))
+               (signif (bitwise-ior (bitwise-and b #x7FFFFF) (if (> delta 0) #x800000 0)))
+               (bits (bitwise-arithmetic-shift-right signif (+ 13 delta)))
+               (lsb (bitwise-and signif (bitwise-arithmetic-shift-left 1 (+ 13 delta))))
+               (round (bitwise-and signif (bitwise-arithmetic-shift-left 1 (+ 12 delta))))
+               (sticky (bitwise-and signif (- (bitwise-arithmetic-shift-left 1 (+ 12 delta)) 1)))
+               (bits (if (and (not (= round 0)) (not (= (bitwise-ior lsb sticky) 0))) (+ bits 1) bits)))
+          (bitwise-ior sign (+ (bitwise-arithmetic-shift-left (+ exp 15) 10) bits)))))
+     16)))
+;; a short parameter the compiler resolves: RT.shortCast
+(define (jolt-unbox-short x)
+  (cond ((and (fixnum? x) (>= x -32768) (<= x 32767)) x)
+        ((jolt-nil? x)
+         (throw-jvm 'NullPointerException
+                    "Cannot invoke \"java.lang.Number.doubleValue()\" because \"x\" is null"))
+        ((or (number? x) (jfloat? x) (jbigdec? x)) (jolt-short-cast x))
+        (else (jolt-checkcast-fail x "java.lang.Number"))))
+(register-class-statics! "Double"
+  (list (cons "toHexString" (lambda (x) (double-hex-string (jolt-unbox-double x))))))
+(register-class-statics! "Float"
+  (append
+   (float-member "toHexString" (d) (float-hex-string d))
+   (list (cons "float16ToFloat" (lambda (h) (float16->jfloat (bitwise-and (jolt-unbox-short h) #xFFFF))))
+         ;; the raw bits, so a NaN Float keeps its payload
+         (cons "floatToFloat16"
+               (lambda (x) (float-bits->float16 (jolt-float-raw-bits x (lambda (v) (jolt-unbox-float v))))))
+         (cons "floatToFloat16(d2f0)"
+               (lambda (x) (float-bits->float16 (jolt-float-raw-bits x (lambda (v) (jolt-d2f v)))))))))

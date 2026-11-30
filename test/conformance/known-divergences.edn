@@ -261,6 +261,33 @@
            :jvm "throws UnsupportedOperationException"
            :jolt "[2 java.lang.Long]"}
    :note "(let [^double x 2] x) is 2.0, a Double. A cast that fails raises what the cast raises: (let [^long x 1e30] x) is IllegalArgumentException, at run time."}
+;; The same cast at the binding, seen through a float parameter. The JVM
+;; resolves (Float/isNaN x) against the hint, isNaN(float) by way of double, but
+;; a local bound to an Object init is still emitted boxed, so RT.floatCast
+;; range-checks it on the way in. jolt's local IS a primitive double after the
+;; cast, and a primitive double narrows to a float unchecked (d2f), as it does on
+;; the JVM for one that really is primitive. Without the hint both raise.
+  {:category :type-hint-model
+   :behavior "(let [^double x (identity 1e39)] (Float/isNaN x))"
+   :jvm "throws IllegalArgumentException — the boxed local is range-checked by RT.floatCast"
+   :jolt "false — the local is the primitive double the hint cast, which narrows unchecked to Infinity"
+   :check {:expr "(let [^double x (identity 1e39)] (Float/isNaN x))"
+           :jvm "throws IllegalArgumentException"
+           :jolt "false"}
+   :note "Any float parameter of a Float static (toString, toHexString, floatToFloat16, compare, ...) shows it. Telling the two apart would need the analyzer to carry 'hinted but emitted boxed' separately from the type it resolves with (jolt-0l81i)."}
+;; A nil a static's one char overload unboxes is the JVM's helpful
+;; NullPointerException, which names the EXPRESSION that was null: a local by its
+;; name, a var as "the return value of clojure.lang.Var.getRawRoot()". jolt's
+;; unboxing runs in the shim, which sees the value and not the expression, and
+;; names it as a literal nil would read. Same class, same call, other words.
+  {:category :host-model
+   :behavior "(let [c (identity nil)] (Character/isSpace c))"
+   :jvm "NullPointerException: Cannot invoke \"java.lang.Character.charValue()\" because \"c\" is null"
+   :jolt "NullPointerException: Cannot invoke \"java.lang.Character.charValue()\" because \"null\" is null"
+   :check {:expr "(let [c (identity nil)] (try (Character/isSpace c) (catch NullPointerException e (ex-message e))))"
+           :jvm "\"Cannot invoke \\\"java.lang.Character.charValue()\\\" because \\\"c\\\" is null\""
+           :jolt "\"Cannot invoke \\\"java.lang.Character.charValue()\\\" because \\\"null\\\" is null\""}
+   :note "Every char-only static (isHighSurrogate, isSpace, isJavaLetter, reverseBytes, ...) and a ^Character-hinted nil to a char/int overloaded one. The exception class and the method named match."}
 ;; A class (or any non-numeric) tag over a primitive init is refused as on the
 ;; JVM. A BigInt literal is not primitive there, but jolt reads 2N as the same
 ;; fixnum as 2 (the one exact integer, :integer-box-model), so the analyzer
