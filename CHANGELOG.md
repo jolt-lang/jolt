@@ -31,6 +31,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **An untyped argument that no primitive overload takes is "No matching
+  method", and a long given an int parameter is its intValue.** Character's
+  char/int statics, Math's, Arrays' index arguments, `Objects/checkIndex` and
+  `BigDecimal/valueOf` refused only a nil the way the JVM's Reflector does:
+  `(Character/getType (identity 1.5))` answered 15, `(Character/isDigit
+  (identity "7"))` was a ClassCastException, and `(Character/isLetter (identity
+  4294967393))` answered false where the JVM asks about 97. A correct argument
+  still reaches the member untouched.
+- `Arrays/sort` and `Arrays/stream` over a range check it as the JDK does;
+  `Character/codePointAt` and `String.codePointAt` past the end, and
+  `Character/toString` of a negative int, raise the JDK's messages;
+  `BigDecimal/valueOf` and `bigdec` of NaN or an infinity raise
+  NumberFormatException with its message; an untyped `Objects/checkIndex` takes
+  the int overload, as the Reflector does.
+
 - **`Runtime/totalMemory` stays at or under `maxMemory`, and `freeMemory` under
   `totalMemory`.** Under a small `JOLT_MAX_HEAP`, `totalMemory` read about 21MB
   at startup whatever the ceiling (4MB under `JOLT_MAX_HEAP=4m`), because it

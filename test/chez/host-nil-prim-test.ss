@@ -27,6 +27,8 @@
 ;; vars, so the compiler types neither argument and the call is the Reflector's
 (ev "(def n nil)")
 (ev "(def z 0)")
+;; and a value no primitive overload takes, whatever the kinds (jolt-0gxit)
+(ev "(def s \"a\")")
 ;; what a call answers or raises, as a string
 (define (outcome form)
   (ev (string-append "(try (pr-str " form ") (catch Throwable t (str (.getName (class t)) \": \" (ex-message t))))")))
@@ -38,7 +40,7 @@
 
 (for-each
   (lambda (r)
-    (let* ((key (car r)) (m (cadr r)) (n (caddr r)) (ps (cdddr r))
+    (let* ((key (car r)) (m (cadr r)) (n (caddr r)) (ps (map car (cdddr r)))
            (h (hashtable-ref class-statics-tbl key #f))
            (f (and h (hashtable-ref h m #f))))
       (ok (format "row ~a/~a names nothing registered at ~a args" key m n)
@@ -51,7 +53,12 @@
                    (form (apply string-append "(" key "/" m args))
                    (got (outcome (string-append form ")"))))
               (ok (format "~a) refuses nil at position ~a: ~a" form i got)
-                  (equal? got (refusal m n)))))
+                  (equal? got (refusal m n)))
+              (let* ((form (apply string-append "(" key "/" m
+                                  (map (lambda (a) (if (string=? a " n") " s" a)) args)))
+                     (got (outcome (string-append form ")"))))
+                (ok (format "~a) refuses a String at position ~a: ~a" form i got)
+                    (equal? got (refusal m n))))))
           ps))))
   host-static-nil-prim-rows)
 
@@ -74,6 +81,15 @@
 (ok "^Character \\7 to isDigit" (equal? (outcome "(let [^Character c \\7] (Character/isDigit c))") "true"))
 (ok "Character/isHighSurrogate nil is an NPE" (npe? (outcome "(Character/isHighSurrogate n)")))
 (ok "Double/isNaN nil is an NPE" (npe? (outcome "(Double/isNaN n)")))
+;; the Reflector's other refusals and its intValue (jolt-0gxit): a double or a
+;; Ratio fits no char or int overload, a char no numeric one, and a long given
+;; an int parameter wraps
+(ok "Character/getType 1.5 refuses" (equal? (outcome "(Character/getType (identity 1.5))") (refusal "getType" 1)))
+(ok "Character/isDigit 1/2 refuses" (equal? (outcome "(Character/isDigit (identity 1/2))") (refusal "isDigit" 1)))
+(ok "Math/abs \\a refuses" (equal? (outcome "(Math/abs (identity \\a))") (refusal "abs" 1)))
+(ok "Character/isLetter wraps a long to 97" (equal? (outcome "(Character/isLetter (identity 4294967393))") "true"))
+(ok "Character/digit wraps the radix" (equal? (outcome "(Character/digit \\7 (identity 4294967306))") "7"))
+(ok "Math/abs keeps a long a long" (equal? (outcome "(Math/abs (identity -4294967393))") "4294967393"))
 ;; and a guarded member still answers, at its own arities only
 (ok "Character/isDigit \\7" (equal? (outcome "(Character/isDigit \\7)") "true"))
 (ok "Character/isDigit through a var" (equal? (outcome "(let [c \\x] (Character/isDigit (identity c)))") "false"))
