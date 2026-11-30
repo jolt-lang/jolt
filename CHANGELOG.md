@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.8.32] - 2026-11-29
 
 `jolt.reload` brings clj-reload in, hot protocol calls are specialized at
-runtime under `jolt run`, and a call that can never succeed, such as
+runtime under an untraced `jolt run`, and a call that can never succeed, such as
 `(+ "s" 1)`, is now a compile error. jolt gains Unix-domain sockets and NIO
 socket channels, plus `ForkJoinPool` and `SynchronousQueue`. core.async no
 longer holds an OS thread for a pending `put!` or `take!`: callbacks run on the
@@ -39,17 +39,20 @@ fixes, mostly from a review of 0.8.31, and speedups: array and shift primitives,
   `jolt.socket.native` gains `af-unix`, `make-sockaddr-un`, `sockaddr-un-path`
   and `local-path`.
 
-- **Runtime specialization of hot protocol calls (#1861).** Under `jolt run`,
-  a protocol call on a record counts its calls and samples which method it
-  reaches. Once a call site in a deftype or `extend` method has seen one type
+- **Runtime specialization of hot protocol calls (#1861).** Under an untraced
+  `jolt run` (`--no-trace` or `JOLT_TRACE=0`), the mode guarded inlining
+  (#1713) runs in, a protocol call on a record counts its calls and samples
+  which method it reaches. Once a call site in a deftype or `extend` method has seen one type
   for a while, the method is recompiled from its source with the callee's body
   inlined behind a guard, and the inlined body reads and writes the callee's
   fields with no type check. The guard falls back to the ordinary call when
   the type, the method or the protocol var is redefined. tools.reader's
   indexing reader reads a char in about two thirds of the time, and the #1713
   benchmarks (tools.reader `read-string`, rewrite-clj `parse-string`) run
-  10-15% faster. `JOLT_SPECIALIZE=0` turns it off; `JOLT_SPEC_DEBUG=1` reports
-  each recompile.
+  10-15% faster. A traced run, the default, never specializes, since the trace
+  reporter does not rebuild an inlined method's frame; `JOLT_SPECIALIZE=0` or
+  `JOLT_GUARDED_INLINE=0` turns it off; `JOLT_SPEC_DEBUG=1` reports each
+  recompile.
 - **`jolt.reload`: clj-reload, built in.** A port of Nikita Prokopov's
   [clj-reload](https://github.com/tonsky/clj-reload) 1.0.0 (MIT). `init` names
   the source dirs; `reload` unloads every namespace whose file changed, and

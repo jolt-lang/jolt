@@ -73,7 +73,9 @@
  "A `let*`/`loop*`/`letfn*` whose bindings are not a vector of pairs, or a
   binding whose left-hand side is not a symbol. Destructuring is a macro over
   these, so a pattern that reaches the special form directly is one the desugarer
-  did not rewrite."
+  did not rewrite. Also a class hint on a local whose initializer is a primitive,
+  as in `(let [n 1 ^String t (inc n)] ...)`: \"Can't type hint a local with a
+  primitive initializer\", as on the JVM."
 
  :analyze/invalid-ns-form
  "An `ns` form with something other than a symbol as its name, or, after the
