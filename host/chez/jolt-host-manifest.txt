@@ -212,9 +212,11 @@ make-proxy-in
 make-sorted
 make-thread-local
 map-entry
+map-for-each
 mark-loaded!
 mark-spliced!
 maximum-memory-bytes
+method-instance-overload-entry
 method-overload-entry
 method-param-classes
 method-return-class

@@ -51,7 +51,7 @@
                                          init-proves-hint add-hint tag->nkind ahint-of
                                          sym-tag-class init-jclass add-jclass
                                          binding-jlocal add-jlocal loop-body note-recur! *jmemo* jmemo
-                                         host-call-arg-casts static-invoke host-call-target-class
+                                         host-call-arg-casts host-call-entry static-invoke host-call-target-class
                                          with-ret-nhint fi-tag-class fi-adapt-form
                                          parse-params strip-arglist-meta arglist-ret-nkind arglist-type-method? arglist-meta
                                          str-target-type kw-target-type sb-target-type
@@ -1104,7 +1104,12 @@
         target (analyze ctx raw env)
         cls (host-call-target-class ctx raw target env)
         args (mapv #(analyze ctx % env) (drop 2 items))
-        casts (host-call-arg-casts ctx cls (subs hname 1) args env)]
+        casts (host-call-arg-casts ctx cls (subs hname 1) args env)
+        entry (when casts (host-call-entry ctx cls (subs hname 1) args env))]
+    (if entry
+      ;; an overload that answers differently from the method of that name on
+      ;; some receiver (Map.forEach on a jolt map, an Iterable too)
+      (invoke (var-ref "jolt.host" entry) (into [target] args))
     (cond-> {:op :host-call
              :method (subs hname 1)
              :target target
@@ -1113,7 +1118,7 @@
       (kw-target-type raw target) (assoc :target-type :kw)
       (sb-target-type raw target) (assoc :target-type (sb-target-type raw target))
       cls (assoc :target-class cls)
-      casts (assoc :arg-casts casts))))
+      casts (assoc :arg-casts casts)))))
 
 ;; `(Class. args*)` and `(new Class args*)` -> a :host-new node carrying the class
 ;; token and the analyzed args. The Chez back end lowers it to a runtime
@@ -1201,11 +1206,11 @@
       (and class-target (form-sym? member))
         (static-invoke ctx (host-static class-target (form-sym-name member))
                        (mapv #(analyze ctx % env) (drop 3 items)) env ".")
+      ;; (. obj method args*) is (.method obj args*): one analysis, so a receiver
+      ;; whose class is known resolves the same overload either way
       (form-sym? member)
-        {:op :host-call
-         :method (form-sym-name member)
-         :target (analyze ctx target env)
-         :args (mapv #(analyze ctx % env) (drop 3 items))}
+        (analyze-host-call ctx (str "." (form-sym-name member))
+                           (into [(nth items 0) target] (drop 3 items)) env)
       ;; (. obj :kw) is a keyword lookup — invoke the keyword on the target.
       (form-keyword? member)
         (invoke (analyze ctx member env) [(analyze ctx (nth items 1) env)])

@@ -3911,6 +3911,70 @@
   (and (not (procedure? x))
        (jolt-truthy? (instance-check cname x))))
 
+(define (rd-ifn? f)
+  (or (procedure? f)
+      (keyword? f)
+      (jolt-map? f)
+      (jolt-set? f)
+      (jolt-vector? f)
+      (and (not (jolt-nil? f))
+           (jch-isa? (jolt-cast-class-name f) "clojure.lang.IFn"))))
+
+(define (rd-consumer-arg? f)
+  (or (procedure? f)
+      (rd-instance-of? "java.util.function.Consumer" f)
+      (rd-ifn? f)))
+
+(define (rd-for-each-elements obj f)
+  (let loop ((s (jolt-seq obj)))
+    (if (jolt-nil? s)
+        (list jolt-nil)
+        (begin
+          (jolt-fi-call f "accept" (seq-first s))
+          (loop (jolt-seq (seq-more s)))))))
+
+(define (rd-for-each-entries obj f)
+  (let loop ((s (jolt-seq obj)))
+    (if (jolt-nil? s)
+        (list jolt-nil)
+        (let ((e (seq-first s)))
+          (jolt-fi-call f "accept" (jolt-nth e 0) (jolt-nth e 1))
+          (loop (jolt-seq (seq-more s)))))))
+
+(define (jolt-map-for-each m f)
+  (unless (or (jolt-nil? f)
+              (rd-ifn? f)
+              (rd-instance-of? "java.util.function.BiConsumer" f))
+    (jolt-checkcast-fail f "java.util.function.BiConsumer"))
+  (cond
+    ((and (jolt-map? m) (not (jolt-nil? m)))
+     (when (jolt-nil? f)
+       (throw-jvm 'NullPointerException jolt-nil))
+     (car (rd-for-each-entries m f)))
+    (else
+     (record-method-dispatch
+       m
+       "forEach"
+       (list->cseq (list f))))))
+
+(define rd-map-mutators
+  '(("put" 2) ("putAll" 1) ("clear" 0) ("remove" 1)))
+
+(define rd-map-default-names
+  '(("getOrDefault" 2) ("containsValue" 1) ("remove" 2) ("putIfAbsent" 2)
+     ("replace" 2) ("replace" 3) ("replaceAll" 1) ("compute" 2)
+     ("computeIfAbsent" 2) ("computeIfPresent" 2) ("merge" 3)))
+
+(define rd-to-array-into-hook #f)
+
+(define rd-map-default-hook #f)
+
+(define (set-rd-coll-hooks! to-array map-default)
+  (set! rd-to-array-into-hook to-array)
+  (set! rd-map-default-hook map-default))
+
+(def-var! "jolt.host" "map-for-each" jolt-map-for-each)
+
 (define dot-coll-kind-arms '())
 
 (define (register-dot-coll-kind! pred kind)
@@ -4009,30 +4073,14 @@
     ((string=? name "forEach")
      (let ((f (car args)))
        (cond
+         ((jolt-nil? f) (throw-jvm 'NullPointerException jolt-nil))
+         ((rd-consumer-arg? f) (rd-for-each-elements obj f))
          ((and (jolt-map? obj)
-               (rd-instance-of? "java.util.function.BiConsumer" f)
-               (not (rd-instance-of? "java.util.function.Consumer" f)))
-          (let loop ((s (jolt-seq obj)))
-            (if (jolt-nil? s)
-                (list jolt-nil)
-                (let ((e (seq-first s)))
-                  (jolt-fi-call f "accept" (jolt-nth e 0) (jolt-nth e 1))
-                  (loop (jolt-seq (seq-more s)))))))
-         ((and (jolt-map? obj)
-               (not (and (rd-instance-of? "java.util.function.Consumer" f)
-                         (not (rd-instance-of?
-                                "java.util.function.BiConsumer"
-                                f)))))
-          (throw-jvm
-            'IllegalArgumentException
-            "More than one matching method found: forEach"))
+               (rd-instance-of? "java.util.function.BiConsumer" f))
+          (rd-for-each-entries obj f))
+         ((jolt-map? obj) (no-method-throw name obj 1))
          (else
-          (let loop ((s (jolt-seq obj)))
-            (if (jolt-nil? s)
-                (list jolt-nil)
-                (begin
-                  (jolt-fi-call f "accept" (seq-first s))
-                  (loop (jolt-seq (seq-more s))))))))))
+          (jolt-reflect-cast-fail f "java.util.function.Consumer")))))
     ((string=? name "hashCode") (list (jolt-java-hashcode obj)))
     ((string=? name "cons") (list (jolt-conj obj (car args))))
     ((or (string=? name "assoc") (string=? name "assocN"))
@@ -4108,7 +4156,18 @@
                 -1))))
     ((string=? name "toArray")
      (and (dot-coll-builtin! obj name args dck-coll)
-          (list (dot-coll-core "to-array" obj))))
+          (list
+            (if (or (null? args) (not rd-to-array-into-hook))
+                (dot-coll-core "to-array" obj)
+                (rd-to-array-into-hook obj (car args))))))
+    ((and (jolt-map? obj)
+          (rd-mutator-in? rd-map-mutators name (length args)))
+     (throw-jvm 'UnsupportedOperationException jolt-nil))
+    ((and rd-map-default-hook
+          (jolt-map? obj)
+          (rd-mutator-in? rd-map-default-names name (length args)))
+     (list
+       (apply (rd-map-default-hook name (length args)) obj args)))
     ((string=? name "empty")
      (and (dot-coll-builtin! obj name args dck-all)
           (list (dot-coll-core "empty" obj))))

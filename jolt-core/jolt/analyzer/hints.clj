@@ -9,7 +9,7 @@
                                record-type? record-ctor-key resolve-global
                                resolve-class-hint method-return-class
                                method-param-classes method-overload-entry
-                               method-sig-registered?]]
+                               method-instance-overload-entry method-sig-registered?]]
             [jolt.analyzer.diagnostics :refer [analysis-error analysis-error-iae]]
             [jolt.ir :refer [invoke const coerce-node]]))
 
@@ -241,6 +241,13 @@
       (let [rcs (when cls (reflect-arg-classes ctx args env))
             entry (when rcs (method-overload-entry cls (:member f) rcs))]
         (invoke (if (string? entry) (assoc f :entry entry) f) args)))))
+;; The jolt.host procedure a resolved instance call goes through instead of the
+;; method by name, receiver first (records-interop.ss
+;; method-instance-overload-entry), or nil.
+(defn host-call-entry [ctx cls method args env]
+  (when cls
+    (let [e (method-instance-overload-entry cls method (mapv #(arg-jclass ctx % env) args))]
+      (when (string? e) e))))
 (defn host-call-arg-casts [ctx cls method args env]
   (when cls
     (let [ps (method-param-classes cls method (mapv #(arg-jclass ctx % env) args))]
@@ -299,7 +306,14 @@
               "clojure.lang.PersistentVector" "clojure.lang.IPersistentVector")
     :set (if (every? #(= :const (:op %)) (:items node))
            "clojure.lang.PersistentHashSet" "clojure.lang.IPersistentSet")
-    :map "clojure.lang.IPersistentMap"
+    ;; a map of constants is the reader's own value, an array map up to eight
+    ;; entries (the JVM's ConstantExpr); one with an expression a MapExpr
+    :map (if (every? (fn [[k v]] (and (= :const (:op k)) (= :const (:op v)))) (:pairs node))
+           (if (<= (count (:pairs node)) 8)
+             "clojure.lang.PersistentArrayMap" "clojure.lang.PersistentHashMap")
+           "clojure.lang.IPersistentMap")
+    ;; a fn is its AFunction, which 1.12 adapts to a functional interface
+    :fn "clojure.lang.AFunction"
     :quote (when (form-list? (:form node)) "clojure.lang.PersistentList")
     :bigdec "java.math.BigDecimal"
     :do (node-jclass ctx (:ret node) env)
