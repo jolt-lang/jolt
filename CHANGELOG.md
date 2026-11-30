@@ -31,6 +31,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`System/console` answers a Console on Windows.** It was always nil there,
+  as the check asked `isatty`, which jolt does not bind on Windows. It now
+  asks `GetConsoleMode` of the standard input and output handles, so a console
+  gets a `java.io.Console` and a redirected stdin or stdout (including `NUL`)
+  still gets nil, whatever stderr is, as on the JVM (#1967).
+- **File operations on Windows work past MAX_PATH.** A path longer than about
+  250 characters failed everywhere (mkdir, open, stat, listing, and
+  `delete-tree`, which left the tree behind). A path whose full form is longer
+  than 247 characters now goes to Win32 as `\\?\...` (`\\?\UNC\...` for a
+  share), as the JDK passes it: Chez's file primitives through a kernel patch
+  (`chez-patches/0013`), and jolt's own Win32 calls through
+  `win32-with-path-wstr`. `File.canRead`/`canWrite` ask `_waccess`, which also
+  fixes them for non-ASCII file names (#1958).
+- **Vendored babashka.process bumped to v0.6.26**: `pid`, and `{:force true}`
+  for `destroy` and `destroy-tree` (#1966).
 - **A collection call reaches the overload the JVM picks by the receiver's
   static class.** A persistent map is both an Iterable and a java.util.Map:
   `.forEach` on any map receiver was "More than one matching method", where the

@@ -189,6 +189,23 @@
             ;; FILE_TYPE_CHAR: a console, or a device such as NUL
             (= 2 (file-type (get-std (if (= fd 1) -11 -12))))))
         (if jolt-c-isatty (= 1 (jolt-c-isatty fd)) #t))))
+;; Is descriptor FD (0, 1 or 2) attached to a console? Unlike
+;; jolt-std-fd-terminal? this answers #f when it cannot tell, as System/console
+;; must not hand out a Console it is unsure of. Windows asks GetConsoleMode on
+;; the standard handle: it succeeds only for a console, where GetFileType's
+;; FILE_TYPE_CHAR also takes in a device such as NUL (#1967).
+(define (jolt-std-fd-console? fd)
+  (guard (e (#t #f))
+    (if (eq? (sa-os-family) 'windows)
+        (begin
+          (sa-load-shared-object "kernel32.dll")
+          (let ((get-std (sa-foreign-procedure-runtime "GetStdHandle" '(int) 'void* #f))
+                (get-mode (sa-foreign-procedure-runtime "GetConsoleMode" '(void* u8*) 'int #f))
+                (mode (make-bytevector 4 0)))
+            ;; no handle or INVALID_HANDLE_VALUE: GetConsoleMode fails, so #f
+            (not (= 0 (get-mode (get-std (case fd ((0) -10) ((1) -11) (else -12)))
+                                mode)))))
+        (and jolt-c-isatty (= 1 (jolt-c-isatty fd))))))
 ;; (jolt-swallow-io on-fail body ...): BODY's value, or (ON-FAIL) when BODY
 ;; raises an i/o error; anything else propagates. The light form of R6RS guard —
 ;; a one-shot escape rather than a full continuation — since a line written to a

@@ -134,6 +134,17 @@
   (check-eq "sigterm exit" (:exit @proc) 143)
   (check-eq "dead after destroy" (p/alive? proc) false))
 
+;; babashka.process v0.6.26 (#1966): pid, and {:force true} on destroy /
+;; destroy-tree, which sends SIGKILL where destroy sends SIGTERM
+(let [proc (process ["sleep" "10"])]
+  (check-eq "pid is the Process's" (p/pid proc) (.pid ^java.lang.Process (:proc proc)))
+  (check-eq "pid is positive" (pos? (p/pid proc)) true)
+  (p/destroy proc {:force true})
+  (check-eq "sigkill exit" (:exit @proc) 137))
+(let [proc (process ["sleep" "10"])]
+  (p/destroy-tree proc {:force true})
+  (check-eq "destroy-tree :force sigkill exit" (:exit @proc) 137))
+
 ;; a spawned child inherits the user's cwd (user.dir / JOLT_PWD), not jolt's OS cwd
 ;; (the launcher cd's to the repo root but preserves the user's cwd in JOLT_PWD)
 (check-eq "child cwd = user.dir"
