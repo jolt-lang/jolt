@@ -973,11 +973,24 @@
                "). Raise or disable it with JOLT_MAX_HEAP=<n>[k|m|g] or "
                "JOLT_MAX_HEAP=off."))))
   (gc-fit-reserve! hard)
-  (let ((pressure (+ (gc-total-bytes) (sa-bytes-allocated))))
+  (let ((pressure (gc-copy-peak-bytes)))
     (cond ((and (not gc-tight?) (> pressure hard))
            (set! gc-tight? #t) (sa-gc-tight! hard))
           ((and gc-tight? (< pressure (quotient (* 3 hard) 4)))
            (set! gc-tight? #f) (sa-gc-tight! #f)))))
+;; The most a copying collection can carry the heap to: the total held now plus
+;; a copy of everything the program has allocated, since no source is freed
+;; until the collection ends and survivors are at most the heap in use. The boot
+;; image is in both terms' raw readings but is never copied, so it is counted
+;; once, as in the limit. A copying collection only where this is under the
+;; limit keeps it under by construction; the bound once used the live set the
+;; last full collection measured instead of the heap in use, so a full
+;; collection for heap growth -- which comes when the heap is twice that live
+;; set -- copied ~70MB of survivors beside a 247MB total under a 287MB limit
+;; and peaked 45MB over (jolt-ldlum). Counting the image twice had hidden it:
+;; the ~96MB extra kept every collection near a ceiling in place.
+(define (gc-copy-peak-bytes) (+ (gc-total-bytes) (gc-heap-bytes (sa-bytes-allocated))))
+(define (gc-copy-may-pass? limit) (> (gc-copy-peak-bytes) limit))
 ;; --- the GC overhead limit ----------------------------------------------------
 ;; The JVM's answer to a heap that fits but only just (UseGCOverheadLimit, on by
 ;; default; G1CollectedHeap::update_gc_overhead_counter in the JDK): after each
@@ -1253,10 +1266,10 @@
   (let ((live gc-live-after-full))
     (when (> (sa-bytes-allocated) (gc-old-growth-limit live))
       (let ((t0 (sa-real-time-ms)))
-        ;; tight (in place) when a second copy of the live data would not fit
-        ;; under a heap ceiling, as for the ceiling's own collections
+        ;; tight (in place) when copying might not fit under a heap ceiling,
+        ;; as for the ceiling's own collections
         (let ((c gc-heap-limit))
-          (collect-full! (and c (> (+ (gc-total-bytes) live) c)
+          (collect-full! (and c (gc-copy-may-pass? c)
                               (max 0 (- c (sa-bytes-allocated))))))
         (let* ((t1 (sa-real-time-ms))
                (since (max 1 (- t1 gc-last-full-end-ms))))
