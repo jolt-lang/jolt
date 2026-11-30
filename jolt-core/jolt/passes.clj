@@ -20,6 +20,7 @@
                                         begin-growth-budget! end-growth-budget! guarded-candidate?
                                         number-psites]]
             [jolt.passes.loop-maps :refer [lower-fixed-map-loops]]
+            [jolt.passes.edit-chains :refer [fuse-edit-chains]]
             [jolt.passes.types :refer [run-inference reinfer-def
                                        set-record-shapes! set-protocol-methods!
                                        param-seeds-for param-num-seeds-for
@@ -219,7 +220,8 @@
     ;; a final const-fold after inference propagates any predicate folded to a
     ;; constant, collapsing the `if` it gates to the taken branch; then inject
     ;; any whole-program :double param hints for the numeric pass.
-    (pt :nhints (fn [] (inject-wp-nhints unit (const-fold ir2))))))
+    ;; Edit chains are fused last: an inferred struct base needs no guard.
+    (pt :edit-chains (fn [] (fuse-edit-chains (inject-wp-nhints unit (const-fold ir2)))))))
 
 ;; Full inline + inference (optimize + direct-link).
 (defn- optimize-inline [node ctx unit]

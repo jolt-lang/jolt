@@ -2538,6 +2538,15 @@
                ((null? (cdr kvs)) (throw-jvm (quote IllegalArgumentException) "assoc expects an even number of key/vals"))
                (else (loop (jolt-assoc1 coll (car kvs) (cadr kvs)) (cddr kvs)))))))))
 (define jolt-assoc3 (lambda (coll k v) (meta-carry coll (jolt-assoc1 coll k v))))
+;; The entry test of a fused assoc chain (jolt.passes.edit-chains). The chain
+;; runs all of its operands before its edits, which is unobservable only when
+;; the edits run no user code: the receiver is nil, or an array-mode map that
+;; N new stable keys can't push past the array limit. Lookups there compare
+;; stable keys by eq?, and promotion would hash every stored key.
+(define (jolt-edit-chain-safe? m n kw?)
+  (or (jolt-nil? m)
+      (and (pmap? m) (not (hnode? (pmap-root m)))
+           (fx<=? (fx+ (pmap-cnt m) n) (if kw? array-map-limit-kw array-map-limit)))))
 
 (define (jolt-dissoc-throw coll)
   (jolt-throw (jolt-host-throwable "java.lang.ClassCastException"

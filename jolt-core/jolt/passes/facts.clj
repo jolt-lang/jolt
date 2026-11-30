@@ -330,7 +330,7 @@
   (let [{:keys [call fixed]} (get ops/op-registry name)]
     (core-native-call? node name n (get fixed n call))))
 
-(defn- map-edit-op
+(defn map-edit-op
   "assoc and dissoc reach their intrinsics. update reads clojure.core's root,
   so a consumer has to guard that root before relying on the model."
   [node]

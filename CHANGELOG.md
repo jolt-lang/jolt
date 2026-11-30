@@ -106,6 +106,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a fresh object on the second exit. That loop rewrite no longer allocates a
   memo box on every write that changes a field.
 
+### Performance
+
+- **A straight-line `assoc` chain copies its map once.** `(-> m (assoc :a x)
+  (assoc :b y))` compiles to one multi-pair `assoc` when every key is a
+  distinct keyword, fixnum or char literal: 2.1x to 3.2x faster on a small
+  map, 6.7x when the map starts as `nil`. A map the compiler can see is built
+  from literal keys needs no check. Any other receiver is tested once on entry,
+  and a hash map, record, sorted map or custom type takes the original steps,
+  each at its original place. Operands still run once, in source order.
+
 ## [0.8.32] - 2026-11-29
 
 `jolt.reload` brings clj-reload in, hot protocol calls are specialized at

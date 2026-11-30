@@ -1904,6 +1904,80 @@
                      (builder-headers (array-map :a \"a\" :b \"b\" :c \"c\")))
                    (let [[[a b] [c d] [e f]] @args]
                      (and (identical? a c) (identical? c e) (identical? b d) (identical? d f))))")))
+;; --- fused assoc chains (jolt.passes.edit-chains) ---------------------------
+(set-optimize! #t)
+(set-direct-link-flag! #t)
+(define (chain-code src) (code-part (emitf "u" src)))
+(let ((guarded (chain-code "(fn [e x] (-> e (assoc :a x) (assoc :b (:a e))))"))
+      (literal (chain-code "(fn [x] (-> {:z 1} (assoc :a x) (assoc :b 2)))"))
+      (bound (chain-code "(fn [x] (let [m {:z 1}] (-> m (assoc :a x) (assoc :b 2))))")))
+  (ok "a chain on an unknown receiver tests it once and keeps a miss lane"
+      (and (has? guarded "(jolt-edit-chain-safe? ") (has? guarded "(jolt-assoc ")
+           (has? guarded "(jolt-assoc3 ") (not (has? guarded "jolt-truthy?"))))
+  (ok "a chain on a map literal is fused without a test"
+      (and (has? literal "(jolt-assoc ") (not (has? literal "jolt-edit-chain-safe?"))))
+  (ok "a chain on a let-bound literal is proven too"
+      (and (has? bound "(jolt-assoc ") (not (has? bound "jolt-edit-chain-safe?")))))
+(for-each
+  (lambda (case)
+    (ok (car case) (not (has? (chain-code (cadr case)) "jolt-edit-chain-safe?"))))
+  '(("a repeated key keeps the steps apart" "(fn [e] (-> e (assoc :a 1) (assoc :a 2)))")
+    ("a computed key keeps the steps apart" "(fn [e k] (-> e (assoc k 1) (assoc :a 2)))")
+    ("a string key keeps the steps apart" "(fn [e] (-> e (assoc \"a\" 1) (assoc :b 2)))")
+    ("one step is not a chain" "(fn [e] (assoc e :a 1 :b 2))")))
+
+;; Each chain against the unfused original: the same answer, the same operand
+;; effects in the same order, and the same exception.
+(ev "(deftype ChainMut [state]
+       clojure.lang.ILookup
+       (valAt [_ k] (get @state k))
+       (valAt [_ k d] (get @state k d))
+       clojure.lang.Associative
+       (assoc [this k v] (swap! state assoc k v) this)
+       (containsKey [_ k] (contains? @state k))
+       (entryAt [_ k] (find @state k)))")
+(ev "(defrecord ChainRec [a b])")
+(define chain-receivers
+  "[nil {} {:z 0} {:a 1 :b 2} (zipmap (map #(keyword (str \"k\" %)) (range 6)) (range))
+    (zipmap (map #(keyword (str \"k\" %)) (range 7)) (range))
+    (zipmap (range 6) (range)) (zipmap (range 7) (range)) (zipmap (range 8) (range))
+    (zipmap (map #(keyword (str \"k\" %)) (range 62)) (range))
+    (zipmap (map #(keyword (str \"k\" %)) (range 63)) (range))
+    (zipmap (range 20) (range)) (sorted-map :y 1) (->ChainRec 1 2) (with-meta {:m 1} {:tag :x})
+    [1 2] \"s\" 5 (->ChainMut (atom {:z 0}))]")
+(define chain-shapes
+  '("(fn [e events] (-> e (assoc :a (do (swap! events conj :a) 1)) (assoc :b (do (swap! events conj [:b (get e :a)]) 2))))"
+    "(fn [e events] (-> e (assoc :a 1 :b (do (swap! events conj :b) 2)) (assoc :c (count events)) (assoc :d 4 :e 5)))"
+    "(fn [e events] (-> e (assoc 0 (do (swap! events conj 0) :x)) (assoc 1 :y) (assoc 2 (do (swap! events conj 2) :z))))"
+    "(fn [e events] (-> e (assoc :a 1) (assoc :b (if (map? e) (:a e) (throw (ex-info \"op\" {}))))))"
+    "(fn [e events] (assoc (assoc (assoc e :a 1) :b 2) :c (do (swap! events conj (meta e)) 3)))"))
+(define (chain-run shape)
+  (ev (string-append
+        "(let [f " shape "]
+           (mapv (fn [e]
+                   (let [events (atom [])
+                         answer (try (let [r (f e events)]
+                                       [(if (instance? ChainMut r) [:mut @(.-state r)] r)
+                                        (identical? r e) (meta r)])
+                                     (catch Throwable t [:threw (class t) (ex-message t)]))]
+                     [answer @events]))
+                 " chain-receivers "))")))
+(for-each
+  (lambda (shape)
+    (set-optimize! #t) (set-direct-link-flag! #t)
+    (let ((fused (chain-run shape)))
+      (set-optimize! #f) (set-direct-link-flag! #f)
+      (let ((plain (chain-run shape)))
+        (unless (clj= fused plain)
+          (printf "  fused: ~a\n  plain: ~a\n" (jolt-pr-str fused) (jolt-pr-str plain)))
+        (ok (string-append "a fused chain matches the original: " shape) (clj= fused plain)))))
+  chain-shapes)
+(set-optimize! #t) (set-direct-link-flag! #t)
+(ok "an all no-op chain returns its receiver"
+    (eq? #t (ev "(let [f (fn [e] (-> e (assoc :a 1) (assoc :b 2)))
+                       m {:a 1 :b 2}]
+                   (identical? m (f m)))")))
+
 (set-optimize! #f)
 (set-direct-link-flag! #f)
 
