@@ -1398,6 +1398,16 @@
                       (cons name (fixed-arities-of (caddar fs))))
                      (else (lp (cdr fs))))))
            targets)))
+  ;; the fixed arities dissoc-override's case-lambda declares, read from its
+  ;; define-syntax in collections.ss
+  (define dissoc-override-arities
+    (let lp ((fs (read-forms "host/chez/collections.ss")))
+      (cond ((null? fs) #f)
+            ((and (pair? (car fs)) (eq? (caar fs) 'define-syntax)
+                  (eq? (cadar fs) 'dissoc-override))
+             ;; (define-syntax n (syntax-rules () ((_ ...) (case-lambda ...))))
+             (fixed-arities-of (cadr (caddr (caddar fs)))))
+            (else (lp (cdr fs))))))
   (define chez-files
     (append (ss-files-in "host/chez") (ss-files-in "host/chez/java")))
   ;; Check Gambit non-seed .ss files textually so any unexpected set! in a
@@ -1434,7 +1444,13 @@
               (pair? (cddr expr)))
          (let* ((name (cadr expr))
                 (need (cdr (assq name base-arities)))
-                (have (fixed-arities-of (caddr expr))))
+                (rhs (caddr expr))
+                ;; dissoc-override expands to a case-lambda whose arities the
+                ;; macro checks below hold to the base's
+                (have (if (and (eq? name 'jolt-dissoc) (pair? rhs)
+                               (eq? (car rhs) 'dissoc-override))
+                          dissoc-override-arities
+                          (fixed-arities-of rhs))))
            (set! overrides-found (cons (cons path name) overrides-found))
            (unless (and need have (subset? need have))
              (printf "  override arity mismatch in ~a for ~a: need=~a have=~a\n"
@@ -1447,6 +1463,8 @@
     (lambda (path)
       (for-each (lambda (f) (walk-sets path f)) (read-forms path)))
     checked-files)
+  (ok "dissoc-override declares exactly jolt-dissoc's fixed arities"
+      (equal? dissoc-override-arities (cdr (assq 'jolt-dissoc base-arities))))
   (ok "base fixed arities in collections.ss match expected (assoc 3/5/7/9, conj 0..4, dissoc 1..5)"
       (and (equal? (cdr (assq 'jolt-assoc base-arities)) '(3 5 7 9))
            (equal? (cdr (assq 'jolt-conj base-arities)) '(0 1 2 3 4))

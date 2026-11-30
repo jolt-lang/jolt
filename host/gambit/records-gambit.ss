@@ -1527,28 +1527,7 @@
     (else (meta-carry coll (fold-left jrec-dissoc1 coll ks)))))
 
 (set! jolt-dissoc
-  (case-lambda
-    ((coll k1 k2)
-     (if (jrec? coll)
-         (jrec-dissoc-many coll (list k1 k2))
-         (%r-jolt-dissoc coll k1 k2)))
-    ((coll k1 k2 k3)
-     (if (jrec? coll)
-         (jrec-dissoc-many coll (list k1 k2 k3))
-         (%r-jolt-dissoc coll k1 k2 k3)))
-    ((coll k1 k2 k3 k4)
-     (if (jrec? coll)
-         (jrec-dissoc-many coll (list k1 k2 k3 k4))
-         (%r-jolt-dissoc coll k1 k2 k3 k4)))
-    ((coll k)
-     (if (jrec? coll)
-         (jrec-dissoc-many coll (list k))
-         (%r-jolt-dissoc coll k)))
-    ((coll) (if (jrec? coll) coll (%r-jolt-dissoc coll)))
-    ((coll . ks)
-     (if (jrec? coll)
-         (jrec-dissoc-many coll ks)
-         (apply %r-jolt-dissoc coll ks)))))
+  (dissoc-override jrec? jrec-dissoc-many %r-jolt-dissoc))
 
 (set! jolt-dissoc2
   (lambda (coll k)

@@ -2570,6 +2570,26 @@
      (cond ((jolt-nil? coll) jolt-nil)
            ((pmap? coll) (meta-carry coll (fold-left pmap-dissoc coll ks)))
            (else (jolt-dissoc-throw coll))))))
+;; (dissoc-override mine? handle next): the jolt-dissoc an override layer
+;; (host-table.ss, records-coll.ss) installs. A receiver MINE? accepts is
+;; answered by (HANDLE coll keys), keys a list; any other goes to NEXT, the
+;; layer below, at the same fixed arity, so a plain map still reaches the
+;; array-map fast path above with no rest list or apply. This is the one place
+;; outside jolt-dissoc that names its fixed arities: a clause added there is
+;; added here, and every layer follows (arraymap-test checks both).
+(define-syntax dissoc-override
+  (syntax-rules ()
+    ((_ mine? handle next)
+     (case-lambda
+       ((coll k1 k2)
+        (if (mine? coll) (handle coll (list k1 k2)) (next coll k1 k2)))
+       ((coll k1 k2 k3)
+        (if (mine? coll) (handle coll (list k1 k2 k3)) (next coll k1 k2 k3)))
+       ((coll k1 k2 k3 k4)
+        (if (mine? coll) (handle coll (list k1 k2 k3 k4)) (next coll k1 k2 k3 k4)))
+       ((coll k) (if (mine? coll) (handle coll (list k)) (next coll k)))
+       ((coll) (if (mine? coll) coll (next coll)))
+       ((coll . ks) (if (mine? coll) (handle coll ks) (apply next coll ks)))))))
 (define jolt-dissoc2 (lambda (coll k)
   (cond ((jolt-nil? coll) jolt-nil)
         ((pmap? coll) (meta-carry coll (pmap-dissoc coll k)))
