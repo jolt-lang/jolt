@@ -267,15 +267,24 @@
           (reduced nil))))
     nil receiver))
 
+(defn- stable-map-site?
+  "A map built here whose keys are all scalar literals. Editing it with a
+  scalar literal key compares and hashes only those keys, so no user code
+  runs, even when it grows past an array map."
+  [state origin]
+  (let [{:keys [kind slots stable?]} (container state origin)]
+    (and (= :map kind) (or stable? (some? slots)))))
+
 (defn- native-candidate?
-  "Whether origin may be a native persistent map. Maps built here are; edit
+  "Whether origin may be a native persistent map with scalar keys (see
+  stable-map-site?). Maps built here are; edit
   results and loop slots are assumed so while walking and checked against
   their receivers and recurs afterwards (analyze-facts retries without an
   assumption that fails)."
   [state origin]
   (and (not (contains? (:non-native state) origin))
        (case (:kind origin)
-         (:literal :allocation) (= :map (:kind (container state origin)))
+         (:literal :allocation) (stable-map-site? state origin)
          (:edit :loop-slot) true
          :argument (contains? (:native-arguments state) (:binding origin))
          false)))
@@ -576,7 +585,7 @@
     ;; A caller-declared free local holds a native map literal: its contents
     ;; are not modeled, and it may be shared outside this body.
     (doseq [name (keys (:native-locals state))]
-      (swap! (:containers state) assoc [:native-local name] {:kind :map :children unknown}))
+      (swap! (:containers state) assoc [:native-local name] {:kind :map :stable? true :children unknown}))
     (assoc state :result (walk state body [] {} nil))))
 
 (defn- native-origins
@@ -591,7 +600,7 @@
                        :loop-slot (get aliases (:site o) unknown)
                        nil))
         base? (fn [o] (case (:kind o)
-                        (:literal :allocation) (= :map (:kind (container state o)))
+                        (:literal :allocation) (stable-map-site? state o)
                         :argument (contains? (:native-arguments state) (:binding o))
                         false))
         candidates (loop [seen #{}
@@ -655,7 +664,8 @@
     {:root (:root state) :bindings @(:bindings state) :uses @(:uses state)
      :origins @(:origins state) :recurrent @(:recurrent state)
      :edits @(:edits state) :reads @(:reads state) :native native
-     :map-sites (into #{} (keep (fn [[p c]] (when (= :map (:kind c)) p))) @(:containers state))
+     :map-sites (into #{} (keep (fn [[p c]] (when (and (= :map (:kind c)) (or (:stable? c) (:slots c))) p)))
+                      @(:containers state))
      :recurs @(:recurs state) :native-locals (:native-locals state)
      :calls @(:calls state) :aliases aliases :flow-edges flow-edges :escape-edges edges
      :contained contained :closures closures :projections @(:projections state)
@@ -907,9 +917,9 @@
            (contains? (:map-sites facts) (:site origin)))))
 
 (defn native-map-at
-  "Prove that the value at path is always a native persistent map: built
-  in this body, declared by the caller, or an edit or loop slot only ever
-  holding one. Returns {:origins ...}, or nil when a consumer must guard
+  "Prove that the value at path is always a native persistent map whose keys
+  are all scalars: built in this body with literal keys, declared by the
+  caller, or an edit or loop slot only ever holding one. Returns {:origins ...}, or nil when a consumer must guard
   with pmap? at run time instead."
   [facts path]
   (let [origins (get (:origins facts) path)]

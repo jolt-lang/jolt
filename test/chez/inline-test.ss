@@ -1651,6 +1651,8 @@
       (and (jolt-nil? (loop-slot-proof f (in-body) 0))
            (jolt-nil? (native-map-at f (in-body 'body 'then 'args 0)))
            (origin? f '(arities 0 body body then args 0) 'unknown))))
+(ok "a map with a computed key may hold a key whose equality is user code"
+    (jolt-nil? (native-map-at (facts-for "(fn* ([k] (assoc {k 1} :b 2)))") (in-body))))
 (let ((f (facts-for "(fn* ([x] (let* [m {:a x}] (dissoc (assoc m :b 2) :a))))")))
   (ok "an edit of a map built here is a native map"
       (not (jolt-nil? (native-map-at f (in-body 'body)))))
