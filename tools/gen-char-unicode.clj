@@ -22,7 +22,7 @@
 
 ;; ---- run tables ----------------------------------------------------------------
 ;; [start value] for each run of consecutive code points with one value.
-(defn runs [f]
+(defn runs-of [f]
   (reduce (fn [acc cp]
             (let [v (f cp)]
               (if (= v (second (peek acc))) acc (conj acc [cp v]))))
@@ -53,8 +53,8 @@
                   (Character/isUnicodeIdentifierStart c) (Character/isUnicodeIdentifierPart c)
                   (Character/isIdentifierIgnorable c)]))))
 
-(def dir-runs (runs #(Character/getDirectionality (int %))))
-(def flag-runs (runs flags))
+(def dir-runs (runs-of #(Character/getDirectionality (int %))))
+(def flag-runs (runs-of flags))
 (assert (every? #(<= -1 (second %) 254) dir-runs))
 
 ;; ---- names -----------------------------------------------------------------------
