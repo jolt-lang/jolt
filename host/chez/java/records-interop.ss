@@ -488,9 +488,16 @@
   (if (or (jolt-nil? x)
           (if (and (fx>? (string-length to) 0) (char=? (string-ref to 0) #\[))
               (jvm-array-assignable? (jolt-cast-class-name x) to)
-              (instance-check to x)))
+              (instance-check to x))
+          ;; Clojure 1.12 adapts an IFn argument to a functional-interface
+          ;; parameter at a resolved call (records-dispatch.ss rd-ifn?)
+          (and (sig-fi-interface? to) (rd-ifn? x)))
       x
       (jolt-checkcast-fail x to)))
+;; A functional interface a fn argument fits, as Clojure 1.12's compiler and
+;; Reflector adapt one: jolt models the java.util.function family.
+(define (sig-fi-interface? p)
+  (and (fx>? (string-length p) 19) (string=? (substring p 0 19) "java.util.function.")))
 ;; Array covariance, as checkcast has it: a String[] is a CharSequence[] and an
 ;; Object[], a String[][] an Object[][] and an Object[]; a primitive array is
 ;; only its own class. FROM and TO are JVM array class names ("[Ljava.lang.String;").
@@ -621,6 +628,17 @@
 (define method-overload-entries (make-hashtable string-hash string=?))
 (define (sig-entry-key cls method params)
   (apply string-append cls "/" method (map (lambda (p) (string-append " " p)) params)))
+;; ...and of an instance call whose receiver class the compiler knows: the
+;; jolt.host procedure a resolved overload is called through, receiver first,
+;; or nil (Map.forEach on a jolt map, which would otherwise take Iterable's by
+;; name).
+(define (method-instance-overload-entry cls method arg-classes)
+  (let ((m (method-sig-pick cls method #f arg-classes)))
+    (if (vector? m)
+        (hashtable-ref method-overload-entries
+                       (sig-entry-key (vector-ref m 0) method (vector-ref m 2)) jolt-nil)
+        jolt-nil)))
+(def-var! "jolt.host" "method-instance-overload-entry" method-instance-overload-entry)
 (define (method-overload-entry cls method arg-classes)
   (let ((m (method-sig-pick cls method #t arg-classes)))
     (cond ((vector? m)
@@ -858,7 +876,9 @@
           ((string=? p "boolean") (string=? a "java.lang.Boolean"))
           ((string=? a "null") #t)
           ((member a '("long" "int" "double" "float" "short" "byte" "char" "boolean")) #f)
-          (else (or (string=? p "java.lang.Object") (jch-isa? a p))))))
+          (else (or (string=? p "java.lang.Object") (jch-isa? a p)
+                    ;; an IFn fits a functional interface (1.12's adaptation)
+                    (and (sig-fi-interface? p) (jch-isa? a "clojure.lang.IFn")))))))
 ;; The compiler's result-class question: the class (cls).method (or the static
 ;; cls/method) returns, given the compiler's classes for the arguments, or nil.
 ;; One method of that arity is the one the JVM compiles against whatever the
@@ -1528,6 +1548,20 @@
    ("java.lang.Long" "getLong" ("java.lang.String" "java.lang.Long") "java.lang.Long")
    ("java.lang.Long" "getLong" ("java.lang.String" "long") "java.lang.Long")
    ("java.lang.Boolean" "getBoolean" ("java.lang.String") "boolean")))
+;; The overloads that one-argument calls on jolt's collections pick among by
+;; the receiver's static class. A map is an Iterable and a java.util.Map, so a
+;; map literal's (.forEach m f) fits both forEach and is a compile error, while
+;; a ^java.util.Map receiver resolves to Map.forEach, called through
+;; jolt.host/map-for-each (records-dispatch.ss). A Collection's toArray takes an
+;; Object[] or an IntFunction, so a nil to one whose class is known fits both.
+(register-method-sig! "java.lang.Iterable" "forEach" #f '("java.util.function.Consumer") #f)
+(register-method-sig! "java.util.Map" "forEach" #f '("java.util.function.BiConsumer") #f)
+(hashtable-set! method-overload-entries
+                (sig-entry-key "java.util.Map" "forEach" '("java.util.function.BiConsumer"))
+                "map-for-each")
+(register-method-sig! "java.util.Collection" "toArray" #f '() "[Ljava.lang.Object;")
+(register-method-sig! "java.util.Collection" "toArray" #f '("[Ljava.lang.Object;") "[Ljava.lang.Object;")
+(register-method-sig! "java.util.Collection" "toArray" #f '("java.util.function.IntFunction") "[Ljava.lang.Object;")
 ;; Objects.checkIndex: the long overload behaves differently (no wrap), so a
 ;; call resolved to it takes its own member
 (register-static-method! "java.util.Objects" "checkIndex" '("int" "int") "int")

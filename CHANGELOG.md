@@ -31,6 +31,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A collection call reaches the overload the JVM picks by the receiver's
+  static class.** A persistent map is both an Iterable and a java.util.Map:
+  `.forEach` on any map receiver was "More than one matching method", where the
+  JVM refuses only a map literal's. An untyped receiver now takes
+  `Iterable.forEach` (a fn gets each entry), a `^java.util.Map` one
+  `Map.forEach` (a fn gets key and value), and a Consumer or BiConsumer that
+  fits only one overload takes it. `Collection.toArray(T[])` fills the array
+  when it is long enough, with a nil after the last element, or a new one of
+  its component class, and `toArray(IntFunction)` uses what the function makes;
+  a nil there is ambiguous when the receiver's class is known and fails reading
+  the array's length otherwise. `(. obj method args)` resolves the same overload
+  as `(.method obj args)`, and a fn passed to a `java.util.function` parameter
+  of a resolved call is adapted to it.
+- Persistent maps refuse `put`, `putAll`, `clear` and `remove` with
+  UnsupportedOperationException, and answer `getOrDefault`, `containsValue`,
+  `putIfAbsent`, `computeIfAbsent` and the other Map defaults as the JDK does,
+  refusing only when they would mutate. They read the method name as a key
+  and answered nil.
 - **An ambiguous overload is a compile error caused by an
   IllegalArgumentException, as on the JVM.** `(String/join "," nil)`, `(.update
   crc nil)` and `(let [i (int 3)] (Objects/checkIndex i 5))` raised a bare

@@ -9,7 +9,7 @@
                                record-type? record-ctor-key resolve-global
                                resolve-class-hint method-return-class
                                method-param-classes method-overload-entry
-                               method-sig-registered?]]
+                               method-instance-overload-entry method-sig-registered?]]
             [jolt.analyzer.diagnostics :refer [analysis-error analysis-error-iae]]
             [jolt.ir :refer [invoke const coerce-node]]))
 
@@ -241,6 +241,13 @@
       (let [rcs (when cls (reflect-arg-classes ctx args env))
             entry (when rcs (method-overload-entry cls (:member f) rcs))]
         (invoke (if (string? entry) (assoc f :entry entry) f) args)))))
+;; The jolt.host procedure a resolved instance call goes through instead of the
+;; method by name, receiver first (records-interop.ss
+;; method-instance-overload-entry), or nil.
+(defn host-call-entry [ctx cls method args env]
+  (when cls
+    (let [e (method-instance-overload-entry cls method (mapv #(arg-jclass ctx % env) args))]
+      (when (string? e) e))))
 (defn host-call-arg-casts [ctx cls method args env]
   (when cls
     (let [ps (method-param-classes cls method (mapv #(arg-jclass ctx % env) args))]
@@ -283,6 +290,21 @@
       (when-not (jvm-prims c) c))))
 ;; The class the JVM compiler gives an expression, "null" for one it types as
 ;; null (a nil literal, or a let, do or if that ends in one), or nil.
+;; A collection literal's class: one with an element computed at run time is a
+;; VectorExpr/SetExpr/MapExpr, typed by its interface; all-constant elements make
+;; it the reader's own value, a ConstantExpr (a map of up to eight entries an
+;; array map).
+(defn- coll-literal-jclass [node]
+  (let [const? #(= :const (:op %))]
+    (case (:op node)
+      :vector (if (every? const? (:items node))
+                "clojure.lang.PersistentVector" "clojure.lang.IPersistentVector")
+      :set (if (every? const? (:items node))
+             "clojure.lang.PersistentHashSet" "clojure.lang.IPersistentSet")
+      :map (if (every? (fn [[k v]] (and (const? k) (const? v))) (:pairs node))
+             (if (<= (count (:pairs node)) 8)
+               "clojure.lang.PersistentArrayMap" "clojure.lang.PersistentHashMap")
+             "clojure.lang.IPersistentMap"))))
 (defn node-jclass [ctx node env]
   (case (:op node)
     :local (get (:jclasses env) (:name node))
@@ -293,13 +315,9 @@
     :let (node-jclass ctx (:body node)
                       (update env :jclasses #(apply dissoc % (map first (:bindings node)))))
     :if (if-jclass (arg-jclass ctx (:then node) env) (arg-jclass ctx (:else node) env))
-    ;; one with an element computed at run time is a VectorExpr/SetExpr/MapExpr,
-    ;; typed by its interface; all-constant elements make it a constant
-    :vector (if (every? #(= :const (:op %)) (:items node))
-              "clojure.lang.PersistentVector" "clojure.lang.IPersistentVector")
-    :set (if (every? #(= :const (:op %)) (:items node))
-           "clojure.lang.PersistentHashSet" "clojure.lang.IPersistentSet")
-    :map "clojure.lang.IPersistentMap"
+    (:vector :set :map) (coll-literal-jclass node)
+    ;; a fn is its AFunction, which 1.12 adapts to a functional interface
+    :fn "clojure.lang.AFunction"
     :quote (when (form-list? (:form node)) "clojure.lang.PersistentList")
     :bigdec "java.math.BigDecimal"
     :do (node-jclass ctx (:ret node) env)
