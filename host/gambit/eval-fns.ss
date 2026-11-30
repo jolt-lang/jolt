@@ -156,7 +156,6 @@
                      (- q 1))
                     ((eqv? q 9223372036854775808) (- q))
                     (else q)))))
-;; post-prelude.ss's loop-map helpers (the fused loop-map emitter writes both in
+;; post-prelude.ss's loop-map helper (the fused loop-map emitter writes it in
 ;; call position): the standard-update capture is a plain define there.
 (%eval-fn (define (jolt-loop-map-update? f) (eq? f jolt-loop-map-standard-update)))
-(%eval-fn (define (jolt-loop-map-memo) (box #f)))

@@ -1,5 +1,13 @@
 (ns jolt.passes.facts
-  "Lexical bindings, value origins, and reachability for one IR body revision."
+  "Lexical bindings, value origins, and reachability for one IR body revision.
+
+  Continuation policy, for every pass that consumes these facts: control is
+  one-shot. jolt.continuations gives escapes only, and a raw Scheme call/cc
+  reached through jolt.scheme that resumes a continuation more than once is
+  unsupported. A rewrite must give the same values when a continuation is
+  resumed again, but need not give the same object: whether two results are
+  identical? across re-entry is not guaranteed. Ownership and confinement
+  proofs need not treat an opaque call as a point a continuation resumes."
   (:require [jolt.analyzer.tree :refer [arity-params]]
             [jolt.host :as host]
             [jolt.ir :as ir]
@@ -713,9 +721,9 @@
   final executable, that neither old accumulators nor their replacement can
   be obtained through live or captured frames. This covers the driver and
   assoc as well as the callback, including indirect calls during hashing or
-  equality and exceptions that retain a continuation. The builder must also
-  be safe across any continuation re-entry. Debug-local emission is refused
-  even with this assertion.
+  equality and exceptions that retain a continuation. Re-entry follows the
+  namespace's continuation policy. Debug-local emission is refused even
+  with this assertion.
 
   For example, a closed compilation can establish the condition by keeping
   the relevant frames free of visible locals and excluding access through
