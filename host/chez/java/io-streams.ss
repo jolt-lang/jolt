@@ -2744,13 +2744,14 @@
 ;; OpenJDK 25.0.1: `| cat` and `</dev/null` give nil, `2>/dev/null` a Console).
 ;; A CLI asks it "is a person on the other end?", and libraries (pretty) read nil
 ;; as "not a tty, no ANSI", which still holds whenever either stream is
-;; redirected. Windows keeps nil: there is no isatty binding there yet.
+;; redirected. Windows asks GetConsoleMode of the standard handles instead
+;; (jolt-std-fd-console?, rt.ss), so a console there gets a Console too (#1967).
 ;;
 ;; One Console per process, as System.console() answers the same object. It
 ;; reads the terminal through the one port on fd 0 (stdin-line-from-port above),
 ;; so a readLine and a read-line share a cursor rather than buffering apart, and
 ;; writes through the process's stdout, which a (binding [*out* ...]) leaves alone.
-(define (console-fd-tty? fd) (and jolt-c-isatty (= 1 (jolt-c-isatty fd))))
+(define (console-fd-tty? fd) (jolt-std-fd-console? fd))
 (define console-memo #f)
 (define (system-console)
   (if (and (console-fd-tty? 0) (console-fd-tty? 1))
