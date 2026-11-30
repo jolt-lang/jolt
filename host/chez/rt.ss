@@ -606,6 +606,24 @@
 (define jolt-heap-ceiling-bytes #f)      ; #f until installed; #f = unbounded
 (define jolt-gc-policy-installed? #f)
 (define (jolt-heap-max-bytes) jolt-heap-ceiling-bytes)
+;; Runtime.totalMemory and freeMemory (java/process.ss), on maxMemory's footing:
+;; the runtime's own memory -- the boot image and gc-boot-overhead -- left out,
+;; and freeMemory is what of that total the heap does not use. The JVM never
+;; commits past -Xmx, so totalMemory <= maxMemory there by construction. Chez
+;; takes memory from the OS in chunks of 128 segments (2MB) and returns only
+;; chunks left wholly empty, so under a ceiling of a few MB the chunks the live
+;; data straddles can add up past it: 6.4MB held for 3MB live under 4m. That
+;; slack is the allocator's, like gc-boot-overhead, and the total is capped at
+;; the ceiling as the JVM's is. Before the policy installs (source mode) only
+;; the image is known, and there is no ceiling.
+(define (jolt-heap-total-bytes)
+  (let ((t (if jolt-gc-policy-installed?
+               (gc-heap-bytes (gc-total-bytes))
+               (max 0 (- (sa-total-memory-bytes) (sa-static-memory-bytes))))))
+    (if jolt-heap-ceiling-bytes (min t jolt-heap-ceiling-bytes) t)))
+(define (jolt-heap-free-bytes)
+  (max 0 (- (jolt-heap-total-bytes)
+            (max 0 (- (sa-bytes-allocated) (sa-static-memory-bytes))))))
 ;; The ceiling bounds the program's heap, not the boot image: -Xmx leaves out
 ;; the JVM's code cache and metaspace, and the boot image (Chez's static
 ;; generation: the compiled runtime and stdlib) is jolt's equivalent. Counting
@@ -616,6 +634,18 @@
 ;; install; what is reported (maxMemory, totalMemory, the GC log, error
 ;; messages) leaves it out.
 (define gc-boot-bytes 0)
+;; What Chez holds from the OS beyond its objects when the policy installs: the
+;; segment tables, the oblist, the unfilled ends of the chunks the image loaded
+;; into (~16MB with the image at 96MB, and no collection gives it back). It is
+;; the runtime's like the image is, but sa-total-memory-bytes counts it, so a
+;; total compared with the ceiling as it stood read 16MB over a 4m one before
+;; the program allocated a byte: Runtime.totalMemory answered 21MB against a
+;; maxMemory of 4MB, and every collection under a small ceiling was forced full.
+;; gc-total-bytes leaves it out, which puts the total on the same footing as
+;; sa-bytes-allocated and gc-heap-limit.
+(define gc-boot-overhead 0)
+(define (gc-total-bytes) (max 0 (- (sa-total-memory-bytes) gc-boot-overhead)))
+(define (gc-max-total-bytes) (max 0 (- (sa-max-memory-bytes) gc-boot-overhead)))
 (define heap-ceiling-min (* 2 1024 1024))   ; the JVM's: -Xmx1m is refused, 2m starts
 (define gc-heap-limit #f)                ; ceiling + gc-boot-bytes; #f = unbounded
 (define (gc-heap-bytes b) (max 0 (- b gc-boot-bytes)))
@@ -658,6 +688,7 @@
                (number->string ceiling) " bytes, already using "
                (number->string (gc-heap-bytes (sa-bytes-allocated)))
                ". Give it at least twice that, or JOLT_MAX_HEAP=off for no ceiling.")))
+    (set! gc-boot-overhead (max 0 (- (sa-total-memory-bytes) (sa-bytes-allocated))))
     (set! jolt-heap-ceiling-bytes ceiling)
     (set! gc-heap-limit (and ceiling (+ ceiling gc-boot-bytes)))
     (gc-nursery-setup! ceiling)
@@ -872,7 +903,7 @@
 
 ;; The ceiling bounds the heap's TOTAL size, as -Xmx does on the JVM: the live
 ;; data, the nursery and the free memory the collector keeps
-;; (sa-total-memory-bytes, what Runtime.totalMemory answers), so totalMemory stays
+;; (gc-total-bytes, what Runtime.totalMemory answers), so totalMemory stays
 ;; under maxMemory. It bounded only the live data before, and a program near a
 ;; 4GB ceiling held 6.5GB. Three things keep the total under it:
 ;;   - the nursery is at most a quarter of the room left over the heap in use
@@ -916,7 +947,7 @@
             ;; above (at a quarter, writ's prover -- 3.9GB live under 4GB, where
             ;; in-place collection leaves the total over from fragmentation --
             ;; forced a 3.8s full collection every 135MB and ran 764s, not 520s)
-            (and (> (sa-total-memory-bytes) hard)
+            (and (> (gc-total-bytes) hard)
                  (or (not gc-total-stuck?)
                      (> (sa-bytes-allocated)
                         (+ gc-live-after-full (quotient (max 0 (- hard gc-live-after-full)) 2))))))
@@ -931,7 +962,7 @@
       (set! gc-full-ms-this-time (+ gc-full-ms-this-time (- (sa-real-time-ms) t0))))
     (set! gc-full-this-time 'ceiling)
     (set! gc-live-after-full (sa-bytes-allocated))
-    (set! gc-total-stuck? (> (sa-total-memory-bytes) hard))
+    (set! gc-total-stuck? (> (gc-total-bytes) hard))
     (when (> (sa-bytes-allocated) hard)
       (error 'jolt
              (string-append
@@ -942,7 +973,7 @@
                "). Raise or disable it with JOLT_MAX_HEAP=<n>[k|m|g] or "
                "JOLT_MAX_HEAP=off."))))
   (gc-fit-reserve! hard)
-  (let ((pressure (+ (sa-total-memory-bytes) (sa-bytes-allocated))))
+  (let ((pressure (+ (gc-total-bytes) (sa-bytes-allocated))))
     (cond ((and (not gc-tight?) (> pressure hard))
            (set! gc-tight? #t) (sa-gc-tight! hard))
           ((and gc-tight? (< pressure (quotient (* 3 hard) 4)))
@@ -996,11 +1027,13 @@
 (define gc-tight? #f)
 (define gc-total-stuck? #f)                ; the last forced full left the total over
 ;; Keep only the free memory that fits: half the room over the heap in use, as a
-;; ratio of it, never more than Chez's own 1:1.
+;; ratio of it, never more than Chez's own 1:1. Chez applies the ratio to its
+;; nonstatic segments only, so the ratio is of the heap without the boot image:
+;; of the whole, a small ceiling beside a 96MB image kept next to nothing.
 (define (gc-fit-reserve! hard) (gc-fit-reserve-to! hard (sa-bytes-allocated)))
 (define (gc-fit-reserve-to! hard used)
-  (let ((used (max 1 used)))
-    (sa-gc-reserve-ratio! (max 0 (min 1 (/ (max 0 (- hard used)) (* 2 used)))))))
+  (sa-gc-reserve-ratio!
+    (max 0 (min 1 (/ (max 0 (- hard used)) (* 2 (max 1 (gc-heap-bytes used))))))))
 
 ;; --- the nursery ---------------------------------------------------------------
 ;; How much a program allocates between two collections (the trip threshold)
@@ -1072,6 +1105,11 @@
     (when free (set! gc-free-ratio (exact free)))
     (when ceiling (set! gc-trip-cap (min gc-trip-cap (quotient ceiling 8))))
     (set! gc-trip-cap (max gc-trip-floor gc-trip-cap))
+    ;; The first window is the floor whatever the ceiling; the first collection
+    ;; brings it down to the room the ceiling leaves (gc-size-nursery!). Startup
+    ;; itself holds more than 2MB for a moment while -e or a script's code loads,
+    ;; so a first window sized to a 2m ceiling's room collected in the middle of
+    ;; that and raised out of memory on `jolt -e nil`.
     (cond
       (pinned (set! gc-adaptive? #f)
               (sa-gc-trip-bytes! pinned))
@@ -1218,7 +1256,7 @@
         ;; tight (in place) when a second copy of the live data would not fit
         ;; under a heap ceiling, as for the ceiling's own collections
         (let ((c gc-heap-limit))
-          (collect-full! (and c (> (+ (sa-total-memory-bytes) live) c)
+          (collect-full! (and c (> (+ (gc-total-bytes) live) c)
                               (max 0 (- c (sa-bytes-allocated))))))
         (let* ((t1 (sa-real-time-ms))
                (since (max 1 (- t1 gc-last-full-end-ms))))
@@ -1245,7 +1283,7 @@
              (quotient gc-ns 1000000)
              (if (> elapsed-ns 0) (quotient (* 100 gc-ns) elapsed-ns) 0)
              (quotient elapsed-ns 1000000)
-             (mb (gc-heap-bytes (sa-bytes-allocated))) (mb (gc-heap-bytes (sa-total-memory-bytes))) (mb (gc-heap-bytes (sa-max-memory-bytes)))
+             (mb (gc-heap-bytes (sa-bytes-allocated))) (mb (gc-heap-bytes (gc-total-bytes))) (mb (gc-heap-bytes (gc-max-total-bytes)))
              (mb (gc-heap-bytes gc-live-after-full)) (mb (sa-gc-trip-bytes))
              (if gc-full-this-time
                  (format " full:~a ~ams old-x~a" gc-full-this-time gc-full-ms-this-time gc-old-factor)
