@@ -588,6 +588,38 @@
 (defn- fn-variadic-fixed [arities]
   (some (fn [a] (when (:rest a) (count (:params a)))) arities))
 
+;; The Chez arity mask of the procedure a fn literal lowers to: bit n for each
+;; fixed arity of n params, and every bit from n up for a variadic one of n.
+(defn- fn-arity-mask [arities]
+  (reduce (fn [m a]
+            (let [n (count (:params a))]
+              (bit-or m (if (:rest a) (- (bit-shift-left 1 n)) (bit-shift-left 1 n)))))
+          0 arities))
+
+;; "MASK VFIXED": what a caller can ask of the procedure a fn literal lowers to
+;; before it exists — its arity mask, and the fixed count it registers as
+;; variadic (jolt-register-variadic!), or #f.
+(defn emit-arity-shape [arities]
+  (str (fn-arity-mask arities) " " (or (fn-variadic-fixed arities) "#f")))
+
+(defn- self-ref-in? [self found n]
+  (cond
+    found true
+    (and (= :local (:op n)) (= self (:name n))) true
+    (and (= :invoke (:op n)) (= :local (:op (:fn n))) (= self (:name (:fn n))))
+    (reduce (fn [f a] (self-ref-in? self f a)) false (:args n))
+    :else (reduce-ir-children (fn [f c] (self-ref-in? self f c)) false n)))
+
+;; Does a named fn's body use its own name as a VALUE — anything but the callee
+;; of a call? A self-call compiles to a direct application of the letrec-bound
+;; name (emit-local-invoke) and never emits the :local, so any other occurrence
+;; hands out the procedure itself. Conservative under shadowing: a nested binding
+;; of the same name counts too.
+(defn fn-self-ref-escapes? [node]
+  (if-let [self (:name node)]
+    (self-ref-in? self false node)
+    false))
+
 (defn- fn-frame-info [node def-init? self]
   (let [qname (when (and self *qualifying-ns* def-init?)
                 (str (munge-name *qualifying-ns*) "/" self))

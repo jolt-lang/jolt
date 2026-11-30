@@ -27,7 +27,7 @@
                      direct-link-callable? direct-link-fn?
                      direct-link? direct-linkable? fresh-label marker-safe-fqn?
                      node-line note-tail-call! prelude-mode? record-shape-for-class
-                     register-callsite! seed-mint? source-reg? static-callee
+                     register-callsite! seed-mint? source-reg? defer-fns? *top-level-node* static-callee
                      target trace-callsite-reg unsafe-prefix var-cache? with-site]]
             [jolt.backend-scheme.hoist
              :refer [*const-pool* hoist-coll-literal
@@ -50,7 +50,7 @@
             [jolt.backend-scheme.ffi :as ffi :refer [emit-ffi-node]]
             [jolt.backend-scheme.interop :refer [host-call-emit cast-call]]
             [jolt.backend-scheme.lambda
-             :refer [emit-fn emit-nhint-coerce]]
+             :refer [emit-arity-shape emit-fn emit-nhint-coerce fn-self-ref-escapes?]]
             [jolt.backend-scheme.fused :refer [emit-fused-invoke]]
             [jolt.backend-scheme.specialize :as spec :refer [psite-ticked]]
             [jolt.backend-scheme.slots :refer [emit-deftype-slot-read emit-deftype-slot-write]]))
@@ -101,6 +101,7 @@
 (defn set-target! [t] (reset! (:target (cur)) t))
 (defn set-trace-frames! [on] (reset! (:trace-frames? (cur)) (boolean on)))
 (defn set-source-reg! [on] (reset! (:source-reg? (cur)) (boolean on)))
+(defn set-defer-fns! [on] (reset! (:defer-fns? (cur)) (boolean on)))
 (defn set-debug-locals! [on] (reset! (:debug-locals? (cur)) (boolean on)))
 
 ;; Fully-qualified app var names ("ns/name") already emitted with a direct-link
@@ -1332,6 +1333,36 @@
         (str "(begin " c " " base ")")
         base))))
 
+;; A def's init, with the cache cells its sites resolve into (emit-with-cells).
+;;
+;; With defer-fns? on, a fn init the runtime may compile on its first call rather
+;; than as the def loads is wrapped (jolt-deferrable-fn MASK VFIXED INIT): MASK is
+;; the procedure's arity mask and VFIXED its variadic fixed count (or #f), the two
+;; things a caller can ask of it before it runs (rt.ss jolt-make-deferred-fn).
+;; Deferring moves when INIT is EVALUATED, so it is only offered where that is
+;; unobservable:
+;;   - the def is the root of its top-level form, so INIT is closed: everything
+;;     it reads is a global or one of its own hoisted constants, which hoist.clj
+;;     admits only when building them is pure;
+;;   - nothing it emitted went into the form's load-time scope, which is bound
+;;     OUTSIDE the def and runs at load by contract (hoist-load-time);
+;;   - the fn never uses its own name as a value. The var holds the wrapper and
+;;     the body's self-name is the compiled procedure, so (identical? (f) f)
+;;     would tell them apart; calling itself by name is fine.
+(defn- emit-var-def-init [node]
+  (let [init (:init node)
+        pool jolt.backend-scheme.hoist/*load-time-pool*
+        pooled (if pool (count @pool) 0)
+        s (emit-with-cells #(emit init))]
+    (if (and (defer-fns?)
+             (= :chez (target))
+             (identical? node *top-level-node*)
+             (= :fn (:op init))
+             (= pooled (if pool (count @pool) 0))
+             (not (fn-self-ref-escapes? init)))
+      (str "(jolt-deferrable-fn " (emit-arity-shape (:arities init)) " " s ")")
+      s)))
+
 ;; A def: the var, its init, and the linked or cached forms it takes.
 (defn- emit-def-node [node]
   (binding [*qualifying-ns* (when (source-reg?) (:ns node))
@@ -1359,10 +1390,10 @@
                 (str "(declare-var! " (chez-str-lit (:ns node)) " " (chez-str-lit (:name node)) ")"))
               (jmeta-nonempty? (:meta node))
               (str "(def-var-with-meta! " (chez-str-lit (:ns node)) " " (chez-str-lit (:name node)) " "
-                   (emit-with-cells #(emit (:init node))) " " (emit-def-meta node) ")")
+                   (emit-var-def-init node) " " (emit-def-meta node) ")")
               :else
               (str "(def-var-plain! " (chez-str-lit (:ns node)) " " (chez-str-lit (:name node)) " "
-                   (emit-with-cells #(emit (:init node))) ")"))
+                   (emit-var-def-init node) ")"))
             ;; a def a guarded splice may copy (jolt.passes prepare-node)
             ;; stamps its var with the splice's token once the root is set
             ;; (rt.ss jolt-inline-mark!, which answers the var)
@@ -1945,7 +1976,8 @@
                 ;; (define …)/(begin …), which no let may wrap: a spliced do
                 ;; re-enters here per statement, and a direct-linked def opens
                 ;; the scope around its init (emit-def-init).
-                (not (direct-link?)) (with-load-time-scope (fn [] (emit-top-cells node #(emit node))))
+                (not (direct-link?)) (binding [*top-level-node* node]
+                                       (with-load-time-scope (fn [] (emit-top-cells node #(emit node)))))
                 ;; top-level do splices: each statement/ret is itself a top-level form.
                 (= :do (:op node))
                 (str "(begin " (str/join " " (map emit-top-form (:statements node)))

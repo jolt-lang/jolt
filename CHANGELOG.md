@@ -29,6 +29,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reference, so a program that never asks for them pays nothing: the name table
   is about 125KB compressed.
 
+### Performance
+
+- **A cold load compiles only the fns it calls.** Loading a namespace from
+  source compiled every top-level `defn` as it loaded, and most of them are
+  never called in that run. Now a fn def is compiled on its first call
+  instead, and one nothing calls is never compiled (#1820). Cold loads take
+  12-25% less CPU: rewrite-clj 5.5 to 4.6 s, malli 5.8 to 4.8 s, honeysql 2.1
+  to 1.5 s. Warm loads from the AOT cache, `jolt build` binaries and the
+  cache files themselves are unchanged. Arity, `apply`, metadata, printing,
+  exceptions and backtraces behave the same. A fn that hands out its own
+  name as a value (`(defn f [] f)`) still compiles as it loads, so it stays
+  `identical?` to its var's value.
+
 ### Fixed
 
 - **`System/console` answers a Console on Windows.** It was always nil there,

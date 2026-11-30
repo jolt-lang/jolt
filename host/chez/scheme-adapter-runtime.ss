@@ -926,9 +926,13 @@
 ;; one lambda answers the same string, and it survives a build with inspector
 ;; information off (it is what #<procedure name> prints), which is what makes
 ;; it an identity for a wrapper kind (continuations.ss jolt-escape-fn?). #f
-;; for a procedure whose code carries no name.
+;; for a procedure whose code carries no name. A Chez arity wrapper has no code
+;; of its own worth naming (every one answers "arity-wrapper-apply"), so it
+;; answers for the procedure it wraps — a deferred fn (rt.ss) for its compiled
+;; body, once it has one.
 (define (sa-procedure-code-name p)
-  (let ((n (#%$code-name (#%$closure-code p))))
+  (let* ((p (if (wrapper-procedure? p) (wrapper-procedure-procedure p) p))
+         (n (#%$code-name (#%$closure-code p))))
     (and (string? n) n)))
 
 (define (sa-procedure-info x)

@@ -2827,6 +2827,100 @@
 (define (def-dynvar! ns name v)
   (def-var-with-meta! ns name v
     (jolt-hash-map (keyword #f "dynamic") #t)))
+;; --- a top-level fn def compiled on its first call ---------------------------
+;; Most of what a cold load compiles is never called in that run, and the Chez
+;; compile is most of a cold load's time. So with defer-fns? on (session.clj) the
+;; emitter wraps the init of a fn def at the root of a top-level form in
+;; (jolt-deferrable-fn MASK VFIXED INIT), under the conditions emit-var-def-init
+;; (backend_scheme.clj) states. Compiled as a file — the AOT cache's .so,
+;; clojure.core/compile — that is INIT, by the macro below. Evaluated in process,
+;; jolt-defer-fn-inits first swaps in a stand-in made now, which compiles INIT
+;; the first time it is called.
+;;
+;; The stand-in is a Chez arity wrapper, and it is what the var holds for good:
+;; a fresh object like any fn a def makes, whose arity mask is MASK and which is
+;; registered as variadic with VFIXED, so jolt-apply and an arity check see what
+;; the compiled fn will be. Its first call points it at the compiled procedure,
+;; and from then on a call through it costs one jump. The frames are the compiled
+;; procedure's own, so a backtrace reads the same either way.
+(define-syntax jolt-deferrable-fn
+  (syntax-rules () ((_ mask vfixed init) init)))
+
+;; INIT is the form still to compile (#f once compiled). The mutex orders the
+;; install against a reader on another thread; nothing is compiled under it.
+(define-record-type deferred-fn
+  (fields (mutable init) mask vfixed)
+  (nongenerative jolt-deferred-fn-v1))
+(define deferred-fn-mutex (make-mutex))
+
+(define (jolt-make-deferred-fn mask vfixed init)
+  (letrec ((w (make-arity-wrapper-procedure
+               (lambda args (apply (deferred-fn-force! w) args))
+               mask
+               (make-deferred-fn init mask vfixed))))
+    (when vfixed (jolt-register-variadic! vfixed w))
+    w))
+
+;; Compile W's init and point W at the result, unless another thread got there
+;; first; answers the compiled procedure. Two threads making the first call at
+;; once may both compile, and the first to install wins: the other's procedure
+;; is dropped, which the purity of the hoisted constants makes unobservable.
+;; That is what keeps the lock off the compile, which takes locks of its own.
+;; Compiled uninstrumented, as the def would have been when it loaded — nothing
+;; is deferred while jolt.profile instruments (jolt-defer-fn-inits).
+(define (deferred-fn-force! w)
+  (let* ((d (wrapper-procedure-data w))
+         (init (jolt-with-mutex deferred-fn-mutex (deferred-fn-init d))))
+    (when init
+      (let ((p (parameterize ((compile-profile #f))
+                 (eval init (interaction-environment)))))
+        (deferred-fn-check d p)
+        (jolt-with-mutex deferred-fn-mutex
+          (when (deferred-fn-init d)
+            (set-wrapper-procedure-procedure! w p)
+            (deferred-fn-init-set! d #f)))))
+    (jolt-with-mutex deferred-fn-mutex (wrapper-procedure-procedure w))))
+
+;; The stand-in promised MASK and VFIXED before the procedure existed; a compiled
+;; procedure that answers otherwise means the emitter's arity facts
+;; (lambda.clj fn-arity-mask) no longer describe what it emits.
+(define (deferred-fn-check d p)
+  (unless (and (= (procedure-arity-mask p) (deferred-fn-mask d))
+               (eqv? (variadic-fixed-arity-of p) (deferred-fn-vfixed d)))
+    (error 'jolt-deferrable-fn "compiled fn disagrees with its emitted arity"
+           (list (deferred-fn-mask d) (deferred-fn-vfixed d))
+           (list (procedure-arity-mask p) (variadic-fixed-arity-of p)))))
+
+;; FORM, a datum read from emitted text (annotated or not), with each
+;; (jolt-deferrable-fn MASK VFIXED INIT) in it replaced by (quote W), W the
+;; stand-in over INIT. INIT is kept as read, annotations and all, so the code it
+;; compiles to carries the same source objects the eager compile would have.
+;; The emitter marks only the init of a form's root def, so the walk stops at a
+;; lambda or a quote. Rewrites in place, and answers the form to evaluate.
+;; Nothing is deferred while jolt.profile instruments, in either mode: that code
+;; is compiled as it loads, under the instrumentation it loaded under.
+(define (jolt-defer-fn-inits form)
+  (if (or (sa-profile-instrumenting?) (jolt-debug-locals-instrumenting?))
+      form
+      (dfi-walk form)))
+(define (dfi-strip x) (if (annotation? x) (annotation-expression x) x))
+(define (dfi-walk x)
+  (let ((e (dfi-strip x)))
+    (if (pair? e)
+        (let ((h (dfi-strip (car e))))
+          (cond
+            ((memq h '(quote lambda case-lambda)) x)
+            ((and (eq? h 'jolt-deferrable-fn) (list? e) (fx= (length e) 4))
+             (list 'quote (jolt-make-deferred-fn (dfi-strip (cadr e)) (dfi-strip (caddr e))
+                                                 (cadddr e))))
+            (else
+             (let loop ((p e))
+               (when (pair? p)
+                 (set-car! p (dfi-walk (car p)))
+                 (loop (cdr p))))
+             x)))
+        x)))
+
 ;; Attach meta to an already-interned var (the declare/no-init emission path:
 ;; (def ^:dynamic *x*) must be bindable before its root is set).
 (define (set-var-meta! ns name m)
