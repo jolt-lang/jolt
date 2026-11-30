@@ -5,9 +5,15 @@
 ;; lines) or a file jolt-metrics cannot read fails the build. Add a tree here
 ;; once its criticals are cleared; there is no per-finding allowlist for these.
 ;;
-;; The rest is unused code that stays on purpose. Each entry says why: the tool
-;; can't see var-deref from Scheme, #' lookups, or a require kept for what
-;; loading it does.
+;; :unused-requires, :unused-private and :unused-public are unused code that
+;; stays on purpose. Each entry says why: the tool can't see var-deref from
+;; Scheme, #' lookups, or a require kept for what loading it does.
+;;
+;; :lints are :warning and performance-rule lint findings that stay, each as a
+;; path, a rule and how many findings of that rule the file keeps. Prefer fixing
+;; the code; a deliberate shape inside a form can also take a
+;; #_{:jolt-metrics/ignore [:rule]} marker, but not in a fixture whose lines a
+;; golden file pins.
 {:critical-free ["jolt-core/"]
  :unused-requires
  [{:path "stdlib/clojure/core/async/flow/impl.clj" :lib "clojure.core.async.flow.impl.graph"
@@ -15,14 +21,38 @@
   {:path "test/chez/ns-audit/good/host.cljc" :lib "clojure.set"
    :why "ns-audit fixture"}
   {:path "test/chez/ns-audit/good/plain.clj" :lib "clojure.string"
-   :why "ns-audit fixture"}]
+   :why "ns-audit fixture"}
+  {:path "test/chez/reload/fixtures/core_test/a.clj" :lib "b"
+   :why "jolt.reload fixture: the require is the dependency graph under test"}
+  {:path "test/chez/reload/fixtures/core_test/a.clj" :lib "z"
+   :why "jolt.reload fixture: the require is the dependency graph under test"}
+  {:path "test/chez/reload/fixtures/core_test/split.clj" :lib "clojure.string"
+   :why "jolt.reload fixture: the require is the dependency graph under test"}
+  {:path "test/chez/reload/fixtures/core_test/split_part.clj" :lib "clojure.set"
+   :why "jolt.reload fixture: the require is the dependency graph under test"}
+  {:path "test/chez/reload/fixtures/core_test/two_nses.clj" :lib "clojure.string"
+   :why "jolt.reload fixture: the require is the dependency graph under test"}
+  {:path "test/specialize_ratio_test.clj" :lib "clojure.tools.reader.reader-types"
+   :why "loaded for the real arm, whose fns the test resolves by namespace symbol"}]
  :unused-private
  [{:path "jolt-core/clojure/core/22-coll.clj" :name "serialized-require"
    :why "clojure.core's private, kept for code that reaches #'clojure.core/serialized-require"}
   {:path "jolt-core/clojure/core/50-io.clj" :name "lift-ns"
    :why "clojure.pprint calls #'clojure.core/lift-ns"}]
  :unused-public
- [{:path "jolt-core/jolt/analyzer.clj" :name "set-name-counter!"
+ [{:path "jolt-core/jolt/passes/types.clj" :name "raise-check-errors!"
+   :why "var-deref'd from host/chez/compile-eval.ss as the check's raise hook"}
+  {:path "jolt-core/jolt/passes/inline.clj" :name "specialize-sites"
+   :why "var-deref'd from host/chez/specialize.ss by the runtime specializer's recompile"}
+  ;; Named by excluded vendor/ code jolt-metrics doesn't read; to come off once
+  ;; it resolves them.
+  {:path "stdlib/clojure/sci/io_stubs.clj" :name "print-simple"
+   :why "named as sci.impl.io/print-simple by vendor/sci/src/sci/impl/namespaces.cljc"}
+  {:path "stdlib/clojure/sci/io_stubs.clj" :name "with-out-str"
+   :why "named as sci.impl.io/with-out-str by vendor/sci/src/sci/impl/namespaces.cljc"}
+  {:path "stdlib/clojure/sci/io_stubs.clj" :name "with-in-str"
+   :why "named as sci.impl.io/with-in-str by vendor/sci/src/sci/impl/namespaces.cljc"}
+  {:path "jolt-core/jolt/analyzer.clj" :name "set-name-counter!"
    :why "var-deref from host/chez/build.ss"}
   {:path "jolt-core/jolt/analyzer.clj" :name "defmacro-expansion"
    :why "var-deref from host/chez/ns.ss"}
@@ -49,10 +79,21 @@
   {:path "compatibility/bencode/core.clj" :name "read-netstring"
    :why "nrepl/bencode's public API, for scripts that call it; nothing in jolt does"}
   {:path "compatibility/bencode/core.clj" :name "write-netstring"
-   :why "nrepl/bencode's public API, for scripts that call it; nothing in jolt does"}
-  {:path "compatibility/jsonista/core.clj" :name "read-value"
-   :why "jsonista's public API, for libraries that call it (muuntaja); nothing in jolt does"}
-  {:path "compatibility/jsonista/core.clj" :name "write-value-as-bytes"
-   :why "jsonista's public API, for libraries that call it (muuntaja); nothing in jolt does"}
-  {:path "compatibility/jsonista/core.clj" :name "java-collection-module"
-   :why "jsonista's public API, for libraries that call it; nothing in jolt does"}]}
+   :why "nrepl/bencode's public API, for scripts that call it; nothing in jolt does"}]
+ :lints
+ [{:path "jolt-core/clojure/core/20-coll.clj" :rule :str-accumulation :count 1
+   :why "pr-str's variadic loop: a StringBuilder measured 5-9% slower for 2-3 args, the usual call (and collecting the pieces for one apply str 60% slower); it only wins past about 6"}
+  {:path "stdlib/jolt/parinfer.clj" :rule :str-accumulation :count 1
+   :why "vendored upstream code: a port of parinfer.js 3.13.1, kept as it writes it"}
+  {:path "stdlib/jolt/infix/grammar.clj" :rule :refer-all :count 1
+   :why "vendored upstream code: rm-hull/infix's grammar, which names dozens of combinators bare"}
+  {:path "test/chez/loader-test.clj" :rule :use :count 1
+   :why "tests use itself"}
+  {:path "test/chez/loop-shadow-app/src/app/core.clj" :rule :loop-without-recur :count 1
+   :why "fixture: a loop binding that shadows a record local; a recur would feed the loop var's inferred type, which is what the test pins"}
+  {:path "test/chez/scalar-capture-app/src/app/core.clj" :rule :redundant-let :count 1
+   :why "fixture: a let that rebinds a local the scalar-replaced ctor args read"}
+  {:path "test/errors/macro/synthetic-expansion/input.clj" :rule :redundant-let :count 2
+   :why "error-report fixture; its golden output pins these lines"}
+  {:path "test/print_method_overhead_test.clj" :rule :inline-def :count 2
+   :why "install! adds a print-method arm at run time through defmethod (defmethod-setup, not a bare addMethod); that path is what it measures"}]}

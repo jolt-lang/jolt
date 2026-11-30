@@ -116,10 +116,10 @@ JOLT-TARGETS-NEEDING-DEPS := \
   aotcachepathsmoke aotcachesourcepathsmoke aotcachestarfilesmoke compilepathsmoke contagion corpus cts dcerefs depssmoke depsunit devboot \
   readscaling vecscaling pipescaling chunkscaling printscaling pmoverhead complexity ioscaling hotscaling applyscaling zipmemory lazyscaling \
   devbootsmoke devirt directlink linkedrace mintgate ffi fibers fiberspoll fieldjoin fieldnum fieldread flarr fnform poolshape coreproc grenadine \
-  gateboot gatebootsmoke gosm hasheq httpsfetch infer inferscaling inline inline-body guardedinline irvalidate statlayout \
+  gateboot gatebootsmoke gosm hasheq httpsfetch infer inferscaling inline inline-body guardedinline specialize specializeratio irvalidate statlayout \
   jolt jolt-debug jolt-release joltsmoke libconformance libperf mandelbrot-num mathfl mvnhttp defmetacells staticsite gcpolicy stacklimit lazyretain \
   deadhost recordshadow emittedheads mirrordrift mirrordrift-regen regexdfacheck regexdfacheck-regen regexdfa regexanchor regexanchorprims regexanchorcheck regexsyntax regexbacktrack \
-  hostarity enummodel enumregistrymodel cowpublishmodel doseqperf failfastmodel imagecoverage lazyshims narrow narrowhash numeric numwp oparity s64wrap toplevelinline pic protoret printperf remint sbperf sci selfhost shakelocal \
+  hostarity hostnilprim enummodel enumregistrymodel cowpublishmodel doseqperf failfastmodel imagecoverage lazyshims narrow narrowhash numeric numwp oparity rettype s64wrap toplevelinline pic protoret printperf remint sbperf sci selfhost shakelocal \
   traceemit tracecompilecost vfaslceiling \
   shakesmoke smoke sortedcoll staticnativesmoke stateimage test testbin transient unit unitcontext zlibregistersmoke zlibnativesmoke noexecsmoke \
   threadsafety maskedacquire ioerrno values wp ci
@@ -180,10 +180,10 @@ CI-GATES := submodules values flonumprint recordinline corpus nsaudit unit docum
   smoke tracesmoke errorreport errorkinds buildsmoke embeddedresources reprobuildsmoke profilebuildsmoke buildlibsmoke staticnativesmoke zlibregistersmoke sci scifunctional cts loaderconf loadercache ffi ffidupsym ffiloadfail continuations stdlibfasl zlibunit depsnounzip zlibnativesmoke zipmemory noexecsmoke \
   transient sortedcoll rrbprop rrbscaling stateimage infer inferscaling wp devirt fieldread numwp fieldnum fieldjoin contagion \
   hasheq narrowhash \
-  protoret accfix pic narrow directlink linkedrace mintgate directcall defmetacells staticsite arraymap hamt recfast recfold arraybacking largebytesgc largefxgc unitcontext numeric oparity s64wrap toplevelinline mathfl flonumdisp flarr \
+  protoret accfix pic narrow directlink linkedrace mintgate directcall defmetacells staticsite arraymap hamt recfast recfold arraybacking largebytesgc largefxgc unitcontext numeric oparity rettype s64wrap toplevelinline mathfl flonumdisp flarr \
   fnform poolshape coreproc traceemit traceeval tracecompilecost degradedbacktrace \
-  inline inline-body guardedinline dcerefs shakelocal manifestcheck readmecheck portcheck mirrordrift regexdfacheck regexdfa regexanchor regexanchorprims regexanchorcheck regexreplace regexsyntax regexbacktrack deadhost recordshadow emittedheads adaptercheck hostprops normalizecheck hostregistry hostarity enummodel imagecoverage lazyshims foreignhandles dispatchalloc hostsite regexmatcher winpath winplatform winparity statlayout lockcheck mmepochcheck parkcheck shelloutcheck errnocheck irvalidate seeddefs devbootsmoke \
-  gatebootsmoke aotcachesmoke aotworkersmoke aotcachepathsmoke aotcachesourcepathsmoke aotcachestarfilesmoke aotfingerprint vfaslceiling vfaslstrings buildscaling buildnatives buildsegments compilepathsmoke makefilesmoke versionsmoke attributioncheck noticecheck \
+  inline inline-body guardedinline specialize specializeratio dcerefs shakelocal manifestcheck readmecheck portcheck mirrordrift regexdfacheck regexdfa regexanchor regexanchorprims regexanchorcheck regexreplace regexsyntax regexbacktrack deadhost recordshadow emittedheads adaptercheck hostprops normalizecheck hostregistry hostarity hostnilprim enummodel imagecoverage lazyshims foreignhandles dispatchalloc hostsite regexmatcher winpath winplatform winparity statlayout lockcheck mmepochcheck parkcheck shelloutcheck errnocheck irvalidate seeddefs devbootsmoke \
+  gatebootsmoke aotcachesmoke aotworkersmoke aotcachepathsmoke aotcachesourcepathsmoke aotcachestarfilesmoke aotfingerprint vfaslceiling vfaslstrings vfaslbignums buildscaling buildnatives buildsegments compilepathsmoke makefilesmoke versionsmoke attributioncheck noticecheck \
   systemstreams closedstdout stderrsplit filelock deleteonclose userdirpaths mimetypes utf8decode \
   certify gambitcheck gambitkernel gambitgencheck gambitseedcheck gambitboot gambiteval gambitunbound gambitvars gambitstatics gambittwins gambitprofile grenadinecheck fibers fiberspoll gosm asynctimer ticks interruptnest monitorescape windescape threadsafety maskedacquire ioerrno cas flow native nativesan nativebuild
 TEST-GATES := submodules selfhost ci
@@ -278,7 +278,7 @@ bionic-ci:
 # the whole boot peaks at ~14GB on the 16GB runner (main and branches alike,
 # measured 2026-11-24), so a neighbour's binary build landing on that peak ran
 # the runner out of memory and GitHub reported it lost, with no log.
-QUIET-GATES := fastpathratio stdlibratio pmoverhead gambitunbound
+QUIET-GATES := fastpathratio stdlibratio specializeratio pmoverhead gambitunbound
 # Runs the QUIET-GATES of $(1) one at a time. -j1 takes the sub-make off the
 # jobserver, so nothing else this make started is running beside them.
 define run-quiet
@@ -435,6 +435,9 @@ fibers:
 	@out="$$($(CHEZ) --script host/chez/cli.ss test/chez/sync-classes-test.clj 2>&1)"; \
 	  if printf '%s' "$$out" | grep -q 'SYNC-CLASSES-TEST OK'; then echo "fibers: sync-classes-test OK"; \
 	  else printf '%s\n' "$$out" | tail -20; echo "fibers: sync-classes-test FAILED"; exit 1; fi
+	@out="$$($(CHEZ) --script host/chez/cli.ss test/chez/async-executor-factory-test.clj 2>&1)"; \
+	  if printf '%s' "$$out" | grep -q 'EXECUTOR-FACTORY-TEST OK'; then echo "fibers: async-executor-factory-test OK"; \
+	  else printf '%s\n' "$$out" | tail -20; echo "fibers: async-executor-factory-test FAILED"; exit 1; fi
 
 # The one (timeout ms) timer thread (jolt-pe84): a timeout closes on its own
 # deadline however far away the pending ones are, and the thread is forked once.
@@ -736,9 +739,12 @@ footprint: testbin
 # bounds the total heap (not only the live data) within the collector's working
 # room -- 10%: Chez cannot compact in place, so a full collection over live data
 # near the limit either copies (room for a second copy) or marks in place
-# (fragments that cannot go back to the OS) --
+# (fragments that cannot go back to the OS), and leaves out the boot image as
+# -Xmx leaves out code (a 96m ceiling holds data beside a 93MB image) --
 # JOLT_MAX_RAM_PERCENTAGE sets the heap ceiling, and a bad value is refused by
-# name. Each mode is its own process, since the policy is per process.
+# name. Each mode is its own process, since the policy is per process. The
+# ceiling cases run under 196m: the room 256m left beside the 60MB boot image
+# they were sized for, so they stay near the ceiling as the image grows.
 # Recipes run under bash -e (.cache/makes/init.mk), so a capture whose process is
 # meant to fail takes `|| true` and the check after it decides; without it the
 # recipe exits there with no FAIL line (macOS's make 3.81 ignores .SHELLFLAGS,
@@ -762,25 +768,39 @@ gcpolicy: testbin
 	 full=$$(JOLT_NO_USER_DEPS=1 $$j -e '(print (.maxMemory (Runtime/getRuntime)))'); \
 	 tenth=$$(JOLT_NO_USER_DEPS=1 JOLT_MAX_RAM_PERCENTAGE=10 $$j -e '(print (.maxMemory (Runtime/getRuntime)))'); \
 	 [ $$((tenth * 25 / 10)) -le $$((full + 1)) ] && [ $$((tenth * 25 / 10)) -ge $$((full - 4)) ] || { echo "FAIL gcpolicy: JOLT_MAX_RAM_PERCENTAGE=10 gave $$tenth against $$full at the default 25"; exit 1; }; \
-	 out=$$(JOLT_NO_USER_DEPS=1 JOLT_GC_LOG=1 JOLT_MAX_HEAP=256m $$j run $$t ceiling 2>&1); \
+	 errf=$$(mktemp); \
+	 out=$$(JOLT_NO_USER_DEPS=1 JOLT_GC_LOG=1 JOLT_MAX_HEAP=196m $$j run $$t ceiling 2>"$$errf"); \
 	 set -- $$(printf '%s\n' "$$out" | sed -n 's/^peak //p'); pk=$$1; mx=$$3; \
-	 after=$$(printf '%s\n' "$$out" | sed -n 's/^gc: .* total \([0-9]*\)MB .*/\1/p' | sort -n | tail -1); \
-	 echo "gcpolicy: JOLT_MAX_HEAP=256m with ~100MB held -> total after collections $${after}MB, peak $$((pk / 1048576))MB, max $$((mx / 1048576))MB"; \
-	 [ -n "$$after" ] && [ $$((after * 1048576 * 10)) -le $$((mx * 11)) ] || { echo "FAIL gcpolicy: a collection left the total heap at $${after}MB, more than 10% over JOLT_MAX_HEAP=256m: the ceiling bounds the TOTAL heap, as -Xmx does, within the collector's working room"; exit 1; }; \
-	 [ -n "$$pk" ] && [ $$((pk * 10)) -le $$((mx * 11)) ] || { echo "FAIL gcpolicy: the total heap peaked at $$pk during collections, more than 10% over JOLT_MAX_HEAP=256m (v0.8.12 peaked 23% over)"; exit 1; }; \
+	 after=$$(sed -n 's/^gc: .* total \([0-9]*\)MB .*/\1/p' "$$errf" | sort -n | tail -1); rm -f "$$errf"; \
+	 echo "gcpolicy: JOLT_MAX_HEAP=196m with ~100MB held -> total after collections $${after}MB, peak $$((pk / 1048576))MB, max $$((mx / 1048576))MB"; \
+	 [ -n "$$after" ] && [ $$((after * 1048576 * 10)) -le $$((mx * 11)) ] || { echo "FAIL gcpolicy: a collection left the total heap at $${after}MB, more than 10% over JOLT_MAX_HEAP=196m: the ceiling bounds the TOTAL heap, as -Xmx does, within the collector's working room"; exit 1; }; \
+	 [ -n "$$pk" ] && [ $$((pk * 10)) -le $$((mx * 11)) ] || { echo "FAIL gcpolicy: the total heap peaked at $$pk during collections, more than 10% over JOLT_MAX_HEAP=196m (v0.8.12 peaked 23% over)"; exit 1; }; \
 	 fdir=$$(mktemp -d); \
-	 for pad in 0 1024 4096 8192; do \
-	   set -- $$(cd "$$fdir" && JOLT_NO_USER_DEPS=1 JOLT_MAX_HEAP=256m "$(CURDIR)/$$j" run "$(CURDIR)/test/gc_ceiling_forced_test.clj" $$pad 2>&1 | sed -n 's/^peak //p'); pk=$$1; mx=$$3; \
+	 for pad in 0 512 1024 2048 4096 8192; do \
+	   set -- $$(cd "$$fdir" && JOLT_NO_USER_DEPS=1 JOLT_MAX_HEAP=196m "$(CURDIR)/$$j" run "$(CURDIR)/test/gc_ceiling_forced_test.clj" $$pad 2>&1 | sed -n 's/^peak //p'); pk=$$1; mx=$$3; \
 	   echo "gcpolicy: a ceiling-forced full collection with ~140MB spread over the older generations, $${pad}KB more at boot -> peak $$(($${pk:-0} / 1048576))MB"; \
-	   [ -n "$$pk" ] && [ $$((pk * 10)) -le $$((mx * 11)) ] || { rmdir "$$fdir"; echo "FAIL gcpolicy: the heap peaked at $${pk:-?} near the ceiling with $${pad}KB more at boot, more than 10% over JOLT_MAX_HEAP=256m: a collection under the ceiling copied more than the room left (a whole generation beside its sources; sa-collect-young!, sa-collect-tight; jolt-exoj)"; exit 1; }; \
+	   [ -n "$$pk" ] && [ $$((pk * 10)) -le $$((mx * 11)) ] || { rmdir "$$fdir"; echo "FAIL gcpolicy: the heap peaked at $${pk:-?} near the ceiling with $${pad}KB more at boot, more than 10% over JOLT_MAX_HEAP=196m: a collection under the ceiling copied more than the room left (a whole generation beside its sources; sa-collect-young!, sa-collect-tight; jolt-exoj)"; exit 1; }; \
 	 done; rmdir "$$fdir"; \
+	 set -- $$(JOLT_NO_USER_DEPS=1 JOLT_MAX_HEAP=96m $$j run $$t boot 2>&1 | sed -n 's/^boot held //p'); \
+	 echo "gcpolicy: JOLT_MAX_HEAP=96m beside a $$(($${3:-0} / 1048576))MB boot image held $${1:-nothing}, totalMemory $$(($${7:-0} / 1048576))MB of maxMemory $$(($${5:-0} / 1048576))MB"; \
+	 [ "$${1:-}" = 300000 ] && [ "$${5:-}" = 100663296 ] && [ $$(($${7:-0} * 10)) -le $$(($$5 * 11)) ] || { echo "FAIL gcpolicy: the ceiling counted the boot image: under JOLT_MAX_HEAP=96m a program could not hold ~50MB, or totalMemory went past maxMemory (the ceiling leaves the image out, as -Xmx leaves out code and metaspace)"; exit 1; }; \
+	 small=$$(JOLT_NO_USER_DEPS=1 JOLT_MAX_HEAP=2m $$j -e '(dotimes [i 20] (count (mapv inc (range 20000)))) (println :ok)' 2>&1 | tail -1); \
+	 bare=$$(JOLT_NO_USER_DEPS=1 JOLT_MAX_HEAP=2m $$j -e nil 2>&1; echo "exit $$?"); \
+	 echo "gcpolicy: JOLT_MAX_HEAP=2m, the smallest ceiling: jolt -e nil -> $$bare, a modest -e -> $$small"; \
+	 [ "$$bare" = "exit 0" ] && [ "$$small" = ":ok" ] || { echo "FAIL gcpolicy: jolt -e under JOLT_MAX_HEAP=2m, the floor the ceiling accepts, did not run (a collection during startup's own loading, whose live data passes 2MB for a moment, raised out of memory)"; exit 1; }; \
+	 for h in 4 8 16 32 64; do \
+	   set -- $$(JOLT_NO_USER_DEPS=1 JOLT_MAX_HEAP=$${h}m $$j run $$t invariant 2>&1 | sed -n 's/^invariant //p'); \
+	   echo "gcpolicy: JOLT_MAX_HEAP=$${h}m, startup then holding data and churning: $${1:-?} readings broke totalMemory <= maxMemory or freeMemory <= totalMemory, largest total $$(($${5:-0} / 1024))KB"; \
+	   [ "$${1:-}" = 0 ] || { echo "FAIL gcpolicy: under JOLT_MAX_HEAP=$${h}m Runtime reported a totalMemory over maxMemory or a freeMemory over totalMemory: $$*"; exit 1; }; \
+	   [ $$h -lt 32 ] || [ "$${5:-0}" -lt "$${3:-0}" ] || { echo "FAIL gcpolicy: under JOLT_MAX_HEAP=$${h}m the total reached the ceiling ($$5): the total the policy holds counted the runtime's own memory again (gc-boot-overhead, the image in the reserve ratio or the pressure)"; exit 1; }; \
+	 done; \
 	 set -- $$(JOLT_NO_USER_DEPS=1 $$j run $$t refresh 2>&1 | sed -n 's/^growth //p'); \
 	 echo "gcpolicy: older generations' allowance with ~100MB held $$(($${1:-0} / 1048576))MB, after dropping it and System/gc $$(($${2:-0} / 1048576))MB"; \
 	 [ -n "$${2:-}" ] && [ "$$1" -gt 67108864 ] && [ "$$2" -ge 67108864 ] && [ $$(($$2 * 2)) -lt "$$1" ] || { echo "FAIL gcpolicy: System/gc did not re-measure the live set the older generations' allowance is sized from"; exit 1; }; \
 	 st=$$(JOLT_NO_USER_DEPS=1 $$j run $$t startup 2>&1 | sed -n 's/^trip //p'); \
 	 echo "gcpolicy: a sub-millisecond first reading then cheap collections -> nursery $$st"; \
 	 [ "$$st" = "$$floor" ] || { echo "FAIL gcpolicy: one collection right after startup grew the nursery to $${st:-?} (the share must weigh collections by their time, and wait for five)"; exit 1; }; \
-	 set -- $$(JOLT_NO_USER_DEPS=1 JOLT_GC_TRIP_BYTES=16m JOLT_GC_LOG=1 $$j run $$t walk 2>&1 | sed -n 's/^gc: .* heap \([0-9]*\)MB .*/\1/p' | sort -n | sed -n '1p;$$p'); \
+	 set -- $$(JOLT_NO_USER_DEPS=1 JOLT_GC_TRIP_BYTES=16m JOLT_GC_LOG=1 $$j run $$t walk 2>&1 >/dev/null | sed -n 's/^gc: .* heap \([0-9]*\)MB .*/\1/p' | sort -n | sed -n '1p;$$p'); \
 	 echo "gcpolicy: a lazy-seq walk's heap after each collection ranged $${1:-?}MB..$${2:-?}MB"; \
 	 [ -n "$${2:-}" ] && [ $$(($$2 - $$1)) -le 4 ] || { echo "FAIL gcpolicy: the heap after a lazy-seq walk's collections climbed from $${1:-?}MB to $${2:-?}MB: a dead promoted cell is rooting the cells realized after it (nepotism; see sa-collect-young!)"; exit 1; }; \
 	 oh=$$(JOLT_NO_USER_DEPS=1 JOLT_MAX_HEAP=1g JOLT_GC_TIME_LIMIT=0 JOLT_GC_HEAP_FREE_LIMIT=100 $$j run $$t churn 2>&1) || true; \
@@ -906,7 +926,15 @@ fastpathratio: testbin
 # with var-cache off (every var ref looked up by name, 2-7x slower). A
 # QUIET-GATE: CI runs it after the rest of its shard, not beside it.
 stdlibratio: testbin
-	@JOLT_NO_USER_DEPS=1 target/release/jolt run test/stdlib_compile_ratio_test.clj
+	@if JOLT_NO_USER_DEPS=1 target/release/jolt run test/stdlib_compile_ratio_test.clj >target/stdlibratio.out 2>&1; then \
+	  cat target/stdlibratio.out; \
+	else \
+	  cat target/stdlibratio.out; \
+	  only=$$(sed -n 's/^  - \([^:]*\): ratio .*/\1/p' target/stdlibratio.out | paste -sd, -); \
+	  if [ -z "$$only" ]; then exit 1; fi; \
+	  echo; echo "stdlibratio: judging $$only again in a fresh process"; \
+	  STDLIBRATIO_ONLY="$$only" JOLT_NO_USER_DEPS=1 target/release/jolt run test/stdlib_compile_ratio_test.clj; \
+	fi
 
 # The 2026-08 sweep's remaining hot-path shapes in one gate: split-with-limit,
 # core.async timeout arming, ArrayDeque/StringTokenizer draining, ns-publics/
@@ -1169,16 +1197,21 @@ nativesan: mirlib
 # path to another built checkout, e.g. a worktree of main): the same harness
 # (this one's) runs in both with NATIVE_EMIT_DUMP, and tools/native-emit-diff.clj
 # fails on a region whose C differs unless ALLOW (a regex over the region's
-# source) names it. A change that must not touch the emitted C proves it here.
+# source) names it, and on a region only the base compiled. The base's run may
+# fail (the harness is this checkout's, with rows the base cannot pass); the
+# candidate's may not. A change that must not touch the emitted C proves it here.
 nativeemitgate: mirlib
 	@[ -n "$(BASE)" ] || { echo "nativeemitgate: BASE=<path to the other checkout>"; exit 1; }
 	@$(MAKE) --no-print-directory -C "$(BASE)" mirlib >/dev/null
 	@rm -rf target/native-emit && mkdir -p target/native-emit
 	@NATIVE_EMIT_DUMP=$(CURDIR)/target/native-emit/candidate bin/jolt run test/chez/native-test.clj \
-	  > target/native-emit/candidate.log 2>&1 || true
+	  > target/native-emit/candidate.log 2>&1; echo $$? > target/native-emit/candidate.exit
 	@cd "$(BASE)" && NATIVE_EMIT_DUMP=$(CURDIR)/target/native-emit/base bin/jolt run $(CURDIR)/test/chez/native-test.clj \
 	  > $(CURDIR)/target/native-emit/base.log 2>&1 || true
 	@bin/jolt run tools/native-emit-diff.clj target/native-emit/base target/native-emit/candidate '$(ALLOW)'
+	@st=$$(cat target/native-emit/candidate.exit); [ "$$st" = 0 ] || { \
+	  echo "nativeemitgate: the candidate's native gate exited $$st (target/native-emit/candidate.log):"; \
+	  tail -20 target/native-emit/candidate.log; exit 1; }
 
 # A program with native regions: C in a jolt build binary, JIT'd under jolt
 # run, same output, every region linked in the binary and JIT'd under run.
@@ -1282,6 +1315,19 @@ inline-body:
 # callee was redefined all take the call; ^:dynamic and protocol methods stay calls.
 guardedinline:
 	@$(CHEZ) --script host/chez/run-guarded-inline.ss
+
+# Runtime specialization of hot protocol sites (#1861): a monomorphic chain of
+# deftype reads is recompiled with the inner methods inlined behind a guard,
+# answers as before, takes its inlined arm, and takes the call again after a
+# redefined type, a redefined method or a with-redefs of the protocol fn.
+specialize:
+	@$(CHEZ) --script host/chez/run-specialize.ss
+
+# ...and its payoff, as a ratio in one process: tools.reader's indexing reader
+# (vendor/tools.reader) specialized against a verbatim copy run unspecialized.
+# Untraced, as `jolt run` must be to specialize. A QUIET-GATE.
+specializeratio: testbin
+	@JOLT_TRACE=0 JOLT_NO_USER_DEPS=1 target/release/jolt -Sdeps '{:paths ["vendor/tools.reader/src/main/clojure"]}' run test/specialize_ratio_test.clj
 
 # DCE reference collection (dce.ss): an app form's refs must union an IR walk
 # (:var/:the-var nodes) with a text scan of the emitted Scheme, so a macro-spliced
@@ -1510,6 +1556,13 @@ s64wrap:
 numeric:
 	@$(CHEZ) --script test/chez/numeric-test.ss
 
+# The return-type claims the types pass and checker trust (op-registry
+# :num-result?/:bool?/:num-args?/:dbl-contagion?, lattice's vector-/str-ret
+# tables), run against the actual functions on representative values of every
+# lattice class. A wrong entry is a silent miscompile; see rettype-check.clj.
+rettype:
+	@$(CHEZ) --script test/chez/rettype-test.ss
+
 # java.lang.Math over proven flonum operands lowers to the native Chez flonum op
 # (flsqrt/flatan/…), result typed :double so flonum contagion holds; an untyped
 # arg or an all-integer Math/abs stays the generic string-keyed host-static-call.
@@ -1686,6 +1739,12 @@ hostregistry:
 hostarity:
 	@$(CHEZ) --script test/chez/host-arity-test.ss
 
+# A nil where every overload of a static takes a primitive is the Reflector's
+# "No matching method", not a NullPointerException from the shim: each row of
+# host-static-nil-prim-rows names a registered member, and refuses (jolt#1928).
+hostnilprim:
+	@$(CHEZ) --script test/chez/host-nil-prim-test.ss
+
 # Every enum the runtime models is declared through the enum model
 # (java/enums.ss): no class reaches java.lang.Enum, or carries the ENUM modifier,
 # without values/valueOf, Class.isEnum, Enum/valueOf and Enum's methods.
@@ -1820,6 +1879,12 @@ vfaslceiling:
 # kernel (or under JOLT_REQUIRE_LOCKFREE_CHEZ=1); a stock one reports and passes.
 vfaslstrings:
 	@$(CHEZ) --script test/chez/vfasl-shared-strings-test.ss
+
+# Negative bignum constants keep their value in a vfasl image (chez-patches/
+# 0012): stock Chez stored a negative bignum's two's-complement bits as its
+# magnitude, so a built binary printed -2^60-1 as -17293822569102704639.
+vfaslbignums:
+	@$(CHEZ) --script test/chez/vfasl-negative-bignum-test.ss
 
 # The build-side shapes `jolt build`'s back-end cost depends on (#1059): small
 # init procedures, the back end's collect trip, a failed vfasl that says so, and

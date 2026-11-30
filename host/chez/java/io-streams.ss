@@ -74,6 +74,60 @@
   (let ((st (jhost-state x)))
     (and (vector? st) (fx>? (vector-length st) stream-class-slot)
          (vector-ref st stream-class-slot))))
+;; A stream whose bytes a procedure produces, where the JDK's class decodes as it
+;; reads (Base64.Decoder.wrap). State slot 11 holds #(fill available close check)
+;; over the stream's own state:
+;;   fill       (bv start len): the class's read(byte[],off,len) on a bytevector
+;;              range — the count, or -1 at the end. read with a buffer calls it
+;;              directly (after any bytes the port holds), so its count is the
+;;              JDK's, and so is how far it reads into the source.
+;;   available  the class's available(), an exact integer
+;;   close      the class's close()
+;;   check      raises the class's IOException when it has been closed
+;; The port in slot 0 is for everything else (read(), readAllBytes, a Reader over
+;; the stream). It refills through fill CHUNK bytes at most, so a read() never
+;; waits on the source for more than the JDK's would.
+(define in-stream-ops-slot 11)
+(define (in-stream-ops x)
+  (let ((st (and (jhost? x) (jhost-state x))))
+    (and (vector? st) (fx>? (vector-length st) in-stream-ops-slot)
+         (vector-ref st in-stream-ops-slot))))
+(define (make-ops-in-stream fill chunk available close check cls)
+  (let ((v (make-vector (fx+ in-stream-ops-slot 1) #f)))
+    (vector-set! v 0 (make-custom-binary-input-port
+                      "ops-source"
+                      (lambda (bv start n)
+                        (let ((k (fill bv start (fxmin n chunk)))) (if (fx<? k 0) 0 k)))
+                      ;; a Reader that closes the port it reads closes the class
+                      #f #f close))
+    (vector-set! v 2 0)
+    (vector-set! v stream-class-slot cls)
+    (vector-set! v in-stream-ops-slot (vector fill available close check))
+    (make-jhost "in-stream" v)))
+;; read(buf) / read(buf, off, len) on such a stream: the bytes the port already
+;; holds, then fill for the rest of the range. The array's own bytevector is
+;; filled where it has one, so the bytes a read stored before an error raised
+;; stay in the array, as they do on the JDK.
+(define (in-stream-ops-read self ops rest)
+  ((vector-ref ops 3))
+  (let* ((buf (car rest))
+         (_ (when (jolt-nil? buf) (raf-null-array!)))
+         (off (if (pair? (cdr rest)) (jnum->exact (cadr rest)) 0))
+         (len (if (pair? (cdr rest)) (jnum->exact (caddr rest)) (ja-len buf))))
+    (data-array-check! buf off len)
+    (if (fx=? len 0)
+        0
+        (let* ((v (jolt-array-vec buf))
+               (direct? (bytevector? v))
+               (bv (if direct? v (make-bytevector len)))
+               (start (if direct? off 0))
+               (port (in-stream-port self))
+               (k (fxmin len (port-buffered port)))
+               (k (if (fx>? k 0) (get-bytevector-n! port bv start k) 0))
+               (r (if (fx=? k len) 0 ((vector-ref ops 0) bv (fx+ start k) (fx- len k))))
+               (n (if (fx<? r 0) (if (fx=? k 0) -1 k) (fx+ k r))))
+          (when (and (not direct?) (fx>? n 0)) (ja-bv->bytes! bv 0 buf off n))
+          n))))
 ;; Two optional slots follow, each #f or absent on an ordinary stream: slot 3 is
 ;; a piped stream's shared pipe (piped-cell, below), slot 4 a
 ;; PushbackInputStream's pushback state (in-stream-pushback, below). Slot 5 is
@@ -177,6 +231,8 @@
   (let ((port (in-stream-live-port self))
         (p (piped-pipe self)))
     (cond
+      ;; a stream a procedure fills answers its class's own count
+      ((in-stream-ops self) => (lambda (ops) ((vector-ref ops 1))))
       ;; a buffered stream's unread bytes, then the wrapped stream's own count
       ((in-stream-replay self)
        => (lambda (replay) (replay 'available #f)))
@@ -331,9 +387,11 @@
                  ;; not "until the buffer is full": filling it first hung a read
                  ;; over a pipe or a terminal, where the rest of the buffer only
                  ;; arrives after whatever the program does with these bytes.
+                 (if (in-stream-ops self)
+                     (->num (in-stream-ops-read self (in-stream-ops self) rest))
                  (let* ((buf (in-stream-read-buf self rest))
-                        (off (if (>= (length rest) 3) (jnum->exact (cadr rest)) 0))
-                        (len (if (>= (length rest) 3) (jnum->exact (caddr rest)) (ja-len buf)))
+                        (off (if (>= (length rest) 3) (jolt-box-int (cadr rest)) 0))
+                        (len (if (>= (length rest) 3) (jolt-box-int (caddr rest)) (ja-len buf)))
                         (v (and (jolt-array? buf) (jolt-array-vec buf))))
                    (cond
                      ((<= len 0) (->num 0))
@@ -356,11 +414,11 @@
                       (let* ((tmp (make-bytevector (max len 1)))
                              (n (in-stream-read-some! self port tmp 0 len)))
                         (if (eof-object? n) -1
-                            (begin (ja-bv->bytes! tmp 0 buf off n) (->num n)))))))))))
+                            (begin (ja-bv->bytes! tmp 0 buf off n) (->num n))))))))))))
    (cons "readAllBytes" (lambda (self) (let ((bv (get-bytevector-all (in-stream-live-port self))))
                                          (na-byte-array (if (eof-object? bv) (make-bytevector 0) bv)))))
    (cons "skip" (lambda (self n)
-                  (let ((port (in-stream-live-port self)) (n (jnum->exact n)))
+                  (let ((port (in-stream-live-port self)) (n (jolt-box-long n)))
                     (or (in-stream-skip-on-channel! self port n)
                         (in-stream-skip-by-seek! self port n)
                         (->num (in-stream-skip-by-reading! port n))))))
@@ -378,7 +436,13 @@
    ;; a read after close is the end of input on the JVM, not an IOException.
    (cons "close" (lambda (self)
                    (let ((p (piped-pipe self)) (sq (in-stream-sequence-close self)))
-                     (cond (p (pipe-close-read! p))
+                     (cond ((in-stream-ops self)
+                            ;; the class closes; the port stays open and empty, so
+                            ;; every later read reaches fill and its IOException
+                            => (lambda (ops)
+                                 ((vector-ref ops 2))
+                                 (set-port-input-size! (in-stream-port self) 0)))
+                           (p (pipe-close-read! p))
                            (sq (sq))
                            (else (close-port (in-stream-port self)))))
                    jolt-nil))
@@ -389,14 +453,14 @@
    (cons "readNBytes"
          (lambda (self . args)
            (if (= 1 (length args))
-               (let ((len (jnum->exact (car args))))
+               (let ((len (jolt-box-int (car args))))
                  (when (< len 0) (throw-jvm (quote IllegalArgumentException) "len < 0"))
                  (let ((bv (get-bytevector-n (in-stream-live-port self) len)))
                    (na-byte-array (if (eof-object? bv) (make-bytevector 0) bv))))
                ;; (b off len) -> the count actually read, 0 at EOF (never -1)
                (let* ((buf (car args))
-                      (off (jnum->exact (cadr args)))
-                      (len (jnum->exact (caddr args))))
+                      (off (jolt-box-int (cadr args)))
+                      (len (jolt-box-int (caddr args))))
                  (when (or (< off 0) (< len 0) (> (+ off len) (ja-len buf)))
                    (throw-jvm (quote IndexOutOfBoundsException) "readNBytes range"))
                  (if (<= len 0) (->num 0)
@@ -423,7 +487,7 @@
    (cons "mark" (lambda (self . args)
                   (cond ((in-stream-replay self)
                          => (lambda (replay)
-                              (replay 'mark (if (pair? args) (jnum->exact (car args)) 0))))
+                              (replay 'mark (if (pair? args) (jolt-box-int (car args)) 0))))
                         ((in-stream-markable? self)
                          (vector-set! (jhost-state self) 2 (port-position (in-stream-port self)))))
                   jolt-nil))
@@ -474,13 +538,14 @@
          (lambda (self x . rest)
            (let ((port (out-stream-live-port self)))
              (cond
-               ((number? x) (put-u8 port (bitwise-and (jnum->exact x) #xff)))
+               ((number? x) (put-u8 port (bitwise-and (jolt-box-int x) #xff)))
                ((and (jolt-array? x) (eq? (jolt-array-kind x) 'byte))
                 (let ((bv (na-bytearray->bv x)))
                   (if (pair? rest)
-                      (put-bytevector port bv (jnum->exact (car rest)) (jnum->exact (cadr rest)))
+                      (put-bytevector port bv (jolt-box-int (car rest)) (jolt-box-int (cadr rest)))
                       (put-bytevector port bv))))
                ((bytevector? x) (put-bytevector port x))
+               ((jolt-nil? x) (throw-null-array "b"))
                (else (throw-jvm (quote IllegalArgumentException) "OutputStream/write: unsupported argument")))
              ;; a pipe's whole point is that the reader sees the write; Chez
              ;; buffers a custom output port, so a producer streaming into a
@@ -510,11 +575,26 @@
                    jolt-nil))
    (cons "connect" (lambda (self other) (pipe-connect! self other) jolt-nil))
    (cons "toByteArray" (lambda (self) (na-byte-array (bytevector-copy (baos-bytes self)))))
+   ;; ByteArrayOutputStream.writeTo: the buffered bytes, as one write(b, 0, n)
+   ;; to OUT, and a nil OUT is the JDK's NullPointerException. Its writeBytes is
+   ;; below, after DataOutputStream's writeBytes(String) shares the name.
+   (cons "writeTo" (lambda (self out)
+                     (when (jolt-nil? out) (throw-jvm 'NullPointerException jolt-nil))
+                     (let ((bv (baos-bytes self)))
+                       (record-method-dispatch out "write"
+                         (list->cseq (list (na-byte-array (bytevector-copy bv)) (->num 0)
+                                           (->num (bytevector-length bv))))))
+                     jolt-nil))
    (cons "size" (lambda (self)
                   ;; a DataOutputStream counts what it was given; a
                   ;; ByteArrayOutputStream holds it
                   (cond ((out-stream-data-count self) => (lambda (c) (->num (unbox c))))
-                        (else (->num (bytevector-length (baos-bytes self)))))))
+                        (else
+                         ;; Extracting resets the bytevector port position. Its
+                         ;; current position counts writes since that snapshot.
+                         (let ((st (jhost-state self)))
+                           (->num (+ (bytevector-length (vector-ref st 2))
+                                     (port-position (vector-ref st 0)))))))))
    (cons "reset" (lambda (self) (baos-bytes self) (vector-set! (jhost-state self) 2 (make-bytevector 0)) jolt-nil))
    (cons "toString" (lambda (self . cs) (decode-bytevector (baos-bytes self)
                                           (if (pair? cs) (list (jolt-str-render-one (car cs))) '()))))))
@@ -857,7 +937,7 @@
          (lambda (self . rest)
            (if (null? rest)
                (let ((c (char-reader-get-char self))) (if (eof-object? c) -1 (->num (char->integer c))))
-               (let* ((buf (car rest))
+               (let* ((buf (if (jolt-nil? (car rest)) (throw-null-array "cbuf") (car rest)))
                       (off (if (>= (length rest) 3) (jnum->exact (cadr rest)) 0))
                       (len (if (>= (length rest) 3) (jnum->exact (caddr rest)) (ja-len buf))))
                  (char-reader-read-block! self buf off len))))))
@@ -1153,11 +1233,11 @@
                    (let loop ((acc '()))
                      (let ((l (ra-read-line self)))
                        (if l (loop (cons l acc)) (list->cseq (reverse acc)))))))
-   (cons "skip" (lambda (self n) (->num (ra-skip self (jnum->exact n)))))
+   (cons "skip" (lambda (self n) (->num (ra-skip self (jolt-box-long n)))))
    (cons "ready" (lambda (self) (ra-ready? self)))
    (cons "markSupported" (lambda (self) #t))
    (cons "mark" (lambda (self limit)
-                  (let ((limit (jnum->exact limit)) (st (jhost-state self)))
+                  (let ((limit (jolt-box-int limit)) (st (jhost-state self)))
                     (when (< limit 0) (throw-jvm (quote IllegalArgumentException) "Read-ahead limit < 0"))
                     (ra-open! self)
                     (vector-set! st 6 limit)
@@ -1224,7 +1304,7 @@
    (cons "readNBytes"
          (lambda (self . args)
            (if (= 1 (length args))
-               (let ((len (jnum->exact (car args))))
+               (let ((len (jolt-box-int (car args))))
                  (when (< len 0) (throw-jvm (quote IllegalArgumentException) "len < 0"))
                  (let* ((buf (na-byte-array len))
                         (n (user-read-fully! self buf 0 len)))
@@ -1232,13 +1312,13 @@
                        (let ((out (make-bytevector n)))
                          (ja-bytes->bv! buf 0 out 0 n)
                          (na-bv->bytearray out)))))
-               (let ((buf (car args)) (off (jnum->exact (cadr args))) (len (jnum->exact (caddr args))))
+               (let ((buf (car args)) (off (jolt-box-int (cadr args))) (len (jolt-box-int (caddr args))))
                  (when (or (< off 0) (< len 0) (> (+ off len) (ja-len buf)))
                    (throw-jvm (quote IndexOutOfBoundsException) "readNBytes range"))
                  (->num (user-read-fully! self buf off len))))))
    (cons "skip"
          (lambda (self n)
-           (let ((wanted (max 0 (jnum->exact n)))
+           (let ((wanted (max 0 (jolt-box-long n)))
                  (scratch (na-byte-array 2048)))
              (let loop ((done 0))
                (if (fx>=? done wanted) (->num done)
@@ -1556,6 +1636,7 @@
 (define (path-of x) (project-relative (file-path-of x)))
 (define (src-bytevector x)   ; a byte[] or Chez bytevector -> bytevector
   (cond ((bytevector? x) x)
+        ((jolt-nil? x) (throw-null-array "buf"))
         ((and (jolt-array? x) (eq? (jolt-array-kind x) 'byte)) (na-bytearray->bv x))
         (else (throw-jvm (quote ClassCastException) "expected a byte array"))))
 
@@ -2133,6 +2214,15 @@
 (reg-ctor! '("DataOutputStream" "java.io.DataOutputStream") make-data-out-stream)
 (register-host-methods! "out-stream"
   (data-output-members data-out-emit! data-out-emit1! data-out-stream?))
+;; writeBytes is DataOutputStream's writeBytes(String) on a data stream and
+;; ByteArrayOutputStream's writeBytes(byte[]) -- write(b, 0, b.length) -- on any
+;; other; a nil array is the JDK's NullPointerException.
+(wrap-host-method! "out-stream" "writeBytes"
+  (lambda (old)
+    (lambda (self x)
+      (cond ((data-out-stream? self) (old self x))
+            ((jolt-nil? x) (throw-null-array "b"))
+            (else (record-method-dispatch self "write" (list->cseq (list x))) jolt-nil)))))
 (wrap-host-method! "out-stream" "write"
   (lambda (old)
     (lambda (self x . rest)
@@ -2180,8 +2270,7 @@
         (else (throw-jvm 'IllegalArgumentException
                          (string-append "Illegal mode \"" (jolt-str-render-one mode)
                                         "\" must be one of \"r\", \"rw\", \"rws\", or \"rwd\"")))))
-(define (raf-null-array!)
-  (throw-jvm 'NullPointerException "Cannot read the array length because \"b\" is null"))
+(define (raf-null-array!) (throw-null-array "b"))
 ;; (buf) or (buf off len) -> buf, off, len; a range outside the array is the
 ;; JDK's IndexOutOfBoundsException, which carries no message
 (define (raf-buffer-args who args)

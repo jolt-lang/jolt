@@ -10,6 +10,14 @@
 ;; way to clear a variable for one command, and treating "" as a value would
 ;; turn that into "set to nothing".
 (defn getenv [n] (let [v (jolt.host/getenv n)] (when-not (str/blank? v) v)))
+(defn home-dir
+  "The directory jolt's caches and the user's config hang from: $HOME, else on
+  Windows, where a desktop shell sets none, the profile folder user.home reports.
+  nil when neither says; each caller keeps its own \".\" fallback."
+  []
+  (or (getenv "HOME")
+      (when (str/includes? (str/lower-case (or (System/getProperty "os.name") "")) "win")
+        (let [h (System/getProperty "user.home")] (when-not (str/blank? h) h)))))
 (defn file-exists? [p] (jolt.host/file-exists? p))
 (defn sh
   "Run ARGV (a program and its arguments) directly, no shell between: each
@@ -69,6 +77,15 @@
       (finally (rm-f err-f)))))
 
 (defn warn [& xs] (binding [*out* *err*] (println (str "[jolt.deps] " (apply str xs)))))
+
+(defonce ^:private warned (atom #{}))
+(defn warn-once
+  "warn, once per process for a given message: one command can read the same
+  file more than once (its tasks, then the resolution)."
+  [& xs]
+  (let [msg (apply str xs)]
+    (when-not (contains? (first (swap-vals! warned conj msg)) msg)
+      (warn msg))))
 
 ;; --- retrying the network steps ---------------------------------------------
 ;; A git command that talks to a remote fails transiently more often than not — a

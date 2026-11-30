@@ -85,16 +85,11 @@
    ;; exceptions_test the JVM's uncaught-exception handler, and buffers_test the
    ;; upstream buffer implementations rather than jolt's native ones.
    ;;
-   ;; The 8 remaining failures are all in async_test and are SUPERSET
-   ;; divergences — jolt is deliberately less restrictive than the JVM
-   ;; implementation: four assert that put!/take! with on-caller? true run the
-   ;; callback on the calling thread (jolt forks, so it runs there), two assert
-   ;; the 1024 pending-operation cap throws (jolt is unbounded), and one that a
-   ;; parking op outside a go block fails (jolt's work anywhere). Two of those
-   ;; assert thread identity or timing and flap between fail and pass run to run,
-   ;; hence the tolerance.
-   :tolerance 2
-   :expect {:tests 31 :pass 211 :fail 7 :error 0}}
+   ;; The one remaining failure is a SUPERSET divergence in async_test: a
+   ;; parking op in an io-thread is expected to throw, and jolt's parking ops
+   ;; work anywhere. The on-caller? and 1024 pending-op rows pass since #1938
+   ;; (and no longer flap, so the count is pinned exactly).
+   :expect {:tests 31 :pass 217 :fail 1 :error 0}}
 
   {:name "core.cache"
    :paths ["src/main/clojure" "src/test/clojure"]
@@ -239,6 +234,15 @@
    ;; jolt's integers are one fixnum type, the :integer-box-model divergence in
    ;; known-divergences.edn. The JVM runs the same 106 tests with 0 fails.
    :expect {:tests 106 :pass 237 :fail 1 :error 0}}
+
+  {:name "editscript"
+   ;; juji-io/editscript, read on its :clj branches (jolt does not advertise :bb
+   ;; by default). Its :clj string patch builds the result in a
+   ;; java.util.StringJoiner, which was every one of the 11 errors before the
+   ;; host-static-classes.ss shim.
+   :paths ["src" "test"]
+   :deps ["@test.check/src/main/clojure"]
+   :expect {:tests 63 :pass 291 :fail 0 :error 0}}
 
   {:name "instaparse"
    :paths ["src" "test"]

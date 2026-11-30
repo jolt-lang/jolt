@@ -113,6 +113,29 @@
     ;; a doubling that costs more, then 8x that pays: kept at 8x
     (path "big-window" (fn [mb] (cond (<= mb 64) 30 (<= mb 128) 40 :else 15)))))
 
+;; Runtime/totalMemory <= maxMemory and freeMemory <= totalMemory, as on the
+;; JVM, from startup on and while a program holds data and churns under a small
+;; ceiling. Prints the readings that broke either, and the largest total seen.
+(defn- memory-invariant []
+  (let [r (Runtime/getRuntime)
+        mx (.maxMemory r)
+        bad (atom [])
+        top (atom 0)
+        check (fn [where]
+                (let [t (.totalMemory r) f (.freeMemory r)]
+                  (swap! top max t)
+                  (when-not (and (<= t mx) (<= f t))
+                    (swap! bad conj [where t f]))))]
+    (check :startup)
+    (let [held (vec (range (quot mx 64)))]
+      (dotimes [i 200]
+        (count (mapv (fn [j] [j i]) (range 2000)))
+        (check i))
+      (count held))
+    (System/gc)
+    (check :after-gc)
+    (println "invariant" (count @bad) "max" mx "top-total" @top "bad" (pr-str (take 3 @bad)))))
+
 (defn -main [mode]
   (case mode
     "decide" (decide)
@@ -121,16 +144,27 @@
     "light" (reduce + (range 1000))
     "walk" (walk)
     "startup" (startup)
+    "invariant" (memory-invariant)
     "pinned" (churn)
     ;; the heap ceiling bounds the TOTAL heap, as -Xmx does: live data, nursery
     ;; and the free memory kept (the gate reads the high-water mark and the GC log)
-    "ceiling" (hold-and-churn))
+    "ceiling" (hold-and-churn)
+    ;; the ceiling leaves out the boot image, as -Xmx leaves out code and
+    ;; metaspace: run under a ceiling the boot image alone is near, it still
+    ;; holds data up to most of the ceiling
+    "boot" (let [v (vec (map (fn [i] {:i i :s (str "boot-" i)}) (range 300000)))]
+             (println "boot held" (count v) "static" (jolt.host/static-memory-bytes)
+                      "max" (.maxMemory (Runtime/getRuntime))
+                      "total" (.totalMemory (Runtime/getRuntime)))))
   (println "trip" (jolt.host/gc-trip-bytes))
   (when (= mode "churn")
     ;; the live set its bound is sized from, read raw: the bound the policy
     ;; computes would let a broken bound vouch for itself
     (println "live" (jolt.host/scheme-eval-string "gc-live-after-full")))
   (when (= mode "ceiling")
-    (println "peak" (jolt.host/maximum-memory-bytes) "max" (.maxMemory (Runtime/getRuntime)))))
+    ;; the high-water mark is of everything Chez holds; the ceiling leaves out
+    ;; the boot image, so the peak it is judged against does too
+    (println "peak" (- (jolt.host/maximum-memory-bytes) (jolt.host/static-memory-bytes))
+             "max" (.maxMemory (Runtime/getRuntime)))))
 
 (apply -main *command-line-args*)

@@ -256,12 +256,25 @@
     ("Integer" "parseInt" 1 2 4)
     ("Integer" "toString" 1 2)
     ("Integer" "valueOf" 1 2)
+    ("Integer" "valueOf(reflect)" 1 2)
     ("Keyword" "find" 1 2)
     ("Keyword" "intern" 1 2)
     ("Long" "parseLong" 1 2 4)
     ("Long" "toString" 1 2)
     ("Long" "valueOf" 1 2)
     ("Math" "random" 0)
+    ("Math" "abs(reflect)" 1)
+    ("Math" "copySign(reflect)" 2)
+    ("Math" "getExponent(reflect)" 1)
+    ("Math" "max(reflect)" 2)
+    ("Math" "min(reflect)" 2)
+    ("Math" "nextAfter(reflect)" 2)
+    ("Math" "nextDown(reflect)" 1)
+    ("Math" "nextUp(reflect)" 1)
+    ("Math" "round(reflect)" 1)
+    ("Math" "scalb(reflect)" 2)
+    ("Math" "signum(reflect)" 1)
+    ("Math" "ulp(reflect)" 1)
     ("NumberFormat" "getCurrencyInstance" 0 1)
     ("NumberFormat" "getInstance" 0 1)
     ("NumberFormat" "getIntegerInstance" 0 1)
@@ -287,6 +300,7 @@
     ("Short" "parseShort" 1 2)
     ("Short" "toString" 1)
     ("Short" "valueOf" 1 2)
+    ("StrictMath" "random" 0)
     ("String" "format" varargs)
     ("String" "join" varargs)
     ("Symbol" "create" 1 2)
@@ -340,6 +354,23 @@
     ("executor-service" "awaitTermination" 2)
     ("executor-service" "invokeAll" 1 3)
     ("executor-service" "invokeAny" 1 3)
+    ("forkjoin-pool" "submit" 1 2)
+    ("forkjoin-pool" "execute" 1)
+    ("forkjoin-pool" "invokeAll" 1 3)
+    ("forkjoin-pool" "invokeAny" 1 3)
+    ("forkjoin-pool" "awaitTermination" 2)
+    ("forkjoin-pool" "isShutdown" 0)
+    ("forkjoin-pool" "isTerminated" 0)
+    ("forkjoin-pool" "getPoolSize" 0)
+    ("forkjoin-pool" "getActiveCount" 0)
+    ("forkjoin-pool" "toString" 0)
+    ("sync-queue" "offer" 1 3)
+    ("sync-queue" "poll" 0 2)
+    ("sync-queue" "toArray" 0 1)
+    ("executor-queue-view" "toArray" 0 1)
+    ("executor-queue-view-sync" "toArray" 0 1)
+    ("executor-queue-view-abq" "toArray" 0 1)
+    ("executor-queue-view-delayed" "toArray" 0 1)
     ("vthread-executor" "awaitTermination" 2)
     ("vthread-executor" "invokeAll" 1 3)
     ("vthread-executor" "invokeAny" 1 3)
@@ -647,6 +678,248 @@
             f))
       f))
 
+;; ---- an argument no primitive overload fits -----------------------------------
+;; The Reflector matches a primitive parameter only to that primitive's box
+;; (paramArgTypeMatch): an int to an Integer or a Long, a long to a Long, a double
+;; or float to a Double or a Float, a char to a Character, and never to nil. So a
+;; call to a static with SEVERAL overloads at that argument count, made with an
+;; argument at a position every one of them declares primitive, fits none when
+;; no overload's primitive there takes it: (Character/isDigit (identity "a")),
+;; (Character/getType (identity 1.5)) and (Math/abs (identity nil)) are all "No
+;; matching method ... found taking 1 args", an IllegalArgumentException
+;; (jolt#1928, jolt-0gxit). And a Long the Reflector hands an int parameter is
+;; its intValue, which wraps: (Character/isLetter (identity 4294967393)) asks
+;; about 97.
+;;
+;; Only a call the compiler could not resolve reaches the shim this way: an
+;; argument jolt types as a primitive arrives converted, and an untyped one is
+;; exactly the call the JVM compiler leaves to the Reflector. A member with ONE
+;; overload at that count has no row: the JVM compiler resolves to it directly
+;; and unboxes, which its shim does (Character/isAlphabetic,
+;; Long/numberOfLeadingZeros).
+;;
+;; Each row is (key member count (position kind ...) ...): the positions, counted
+;; from 0, where every public static overload of that count takes a primitive,
+;; and the primitives they take there, read by reflection from the JDK. A member
+;; may have one row per count. Registration wraps the member: an argument of the
+;; shape the shim takes as it is (a char where a char overload is, a fixnum in
+;; range where an int or long one is, a flonum where a double or float one is)
+;; reaches it untouched, so a correct call pays a type test or two; anything else
+;; takes the full match, which refuses what no kind takes and wraps a long for a
+;; position no long overload has. `make hostnilprim` fails on a row that names
+;; nothing registered at that count, and on a row whose member does not refuse.
+(define host-static-nil-prim-rows
+  '(
+    ("Arrays" "compare" 6 (1 int) (2 int) (4 int) (5 int))
+    ("Arrays" "compareUnsigned" 6 (1 int) (2 int) (4 int) (5 int))
+    ("Arrays" "copyOf" 2 (1 int))
+    ("Arrays" "copyOfRange" 3 (1 int) (2 int))
+    ("Arrays" "fill" 4 (1 int) (2 int))
+    ("Arrays" "mismatch" 6 (1 int) (2 int) (4 int) (5 int))
+    ("Arrays" "sort" 3 (1 int) (2 int))
+    ("Arrays" "stream" 3 (1 int) (2 int))
+    ("BigDecimal" "valueOf" 1 (0 long double))
+    ("Character" "codePointAt" 2 (1 int))
+    ("Character" "codePointBefore" 2 (1 int))
+    ("Character" "codePointCount" 3 (1 int) (2 int))
+    ("Character" "digit" 2 (0 char int) (1 int))
+    ("Character" "getDirectionality" 1 (0 char int))
+    ("Character" "getNumericValue" 1 (0 char int))
+    ("Character" "getType" 1 (0 char int))
+    ("Character" "isDefined" 1 (0 char int))
+    ("Character" "isDigit" 1 (0 char int))
+    ("Character" "isISOControl" 1 (0 char int))
+    ("Character" "isIdentifierIgnorable" 1 (0 char int))
+    ("Character" "isJavaIdentifierPart" 1 (0 char int))
+    ("Character" "isJavaIdentifierStart" 1 (0 char int))
+    ("Character" "isLetter" 1 (0 char int))
+    ("Character" "isLetterOrDigit" 1 (0 char int))
+    ("Character" "isLowerCase" 1 (0 char int))
+    ("Character" "isMirrored" 1 (0 char int))
+    ("Character" "isSpaceChar" 1 (0 char int))
+    ("Character" "isTitleCase" 1 (0 char int))
+    ("Character" "isUnicodeIdentifierPart" 1 (0 char int))
+    ("Character" "isUnicodeIdentifierStart" 1 (0 char int))
+    ("Character" "isUpperCase" 1 (0 char int))
+    ("Character" "isWhitespace" 1 (0 char int))
+    ("Character" "toLowerCase" 1 (0 char int))
+    ("Character" "toString" 1 (0 char int))
+    ("Character" "toTitleCase" 1 (0 char int))
+    ("Character" "toUpperCase" 1 (0 char int))
+    ("Math" "abs" 1 (0 int long float double))
+    ("Math" "absExact" 1 (0 int long))
+    ("Math" "addExact" 2 (0 int long) (1 int long))
+    ("Math" "ceilDiv" 2 (0 int long) (1 int long))
+    ("Math" "ceilDivExact" 2 (0 int long) (1 int long))
+    ("Math" "ceilMod" 2 (0 int long) (1 int long))
+    ("Math" "clamp" 3 (0 long float double) (1 int long float double) (2 int long float double))
+    ("Math" "copySign" 2 (0 float double) (1 float double))
+    ("Math" "decrementExact" 1 (0 int long))
+    ("Math" "divideExact" 2 (0 int long) (1 int long))
+    ("Math" "floorDiv" 2 (0 int long) (1 int long))
+    ("Math" "floorDivExact" 2 (0 int long) (1 int long))
+    ("Math" "floorMod" 2 (0 int long) (1 int long))
+    ("Math" "fma" 3 (0 float double) (1 float double) (2 float double))
+    ("Math" "getExponent" 1 (0 float double))
+    ("Math" "incrementExact" 1 (0 int long))
+    ("Math" "max" 2 (0 int long float double) (1 int long float double))
+    ("Math" "min" 2 (0 int long float double) (1 int long float double))
+    ("Math" "multiplyExact" 2 (0 int long) (1 int long))
+    ("Math" "negateExact" 1 (0 int long))
+    ("Math" "nextAfter" 2 (0 float double) (1 double))
+    ("Math" "nextDown" 1 (0 float double))
+    ("Math" "nextUp" 1 (0 float double))
+    ("Math" "round" 1 (0 float double))
+    ("Math" "scalb" 2 (0 float double) (1 int))
+    ("Math" "signum" 1 (0 float double))
+    ("Math" "subtractExact" 2 (0 int long) (1 int long))
+    ("Math" "ulp" 1 (0 float double))
+    ("Objects" "checkIndex" 2 (0 int long) (1 int long))
+    ("StrictMath" "abs" 1 (0 int long float double))
+    ("StrictMath" "absExact" 1 (0 int long))
+    ("StrictMath" "addExact" 2 (0 int long) (1 int long))
+    ("StrictMath" "ceilDiv" 2 (0 int long) (1 int long))
+    ("StrictMath" "ceilDivExact" 2 (0 int long) (1 int long))
+    ("StrictMath" "ceilMod" 2 (0 int long) (1 int long))
+    ("StrictMath" "clamp" 3 (0 long float double) (1 int long float double) (2 int long float double))
+    ("StrictMath" "copySign" 2 (0 float double) (1 float double))
+    ("StrictMath" "decrementExact" 1 (0 int long))
+    ("StrictMath" "divideExact" 2 (0 int long) (1 int long))
+    ("StrictMath" "floorDiv" 2 (0 int long) (1 int long))
+    ("StrictMath" "floorDivExact" 2 (0 int long) (1 int long))
+    ("StrictMath" "floorMod" 2 (0 int long) (1 int long))
+    ("StrictMath" "fma" 3 (0 float double) (1 float double) (2 float double))
+    ("StrictMath" "getExponent" 1 (0 float double))
+    ("StrictMath" "incrementExact" 1 (0 int long))
+    ("StrictMath" "max" 2 (0 int long float double) (1 int long float double))
+    ("StrictMath" "min" 2 (0 int long float double) (1 int long float double))
+    ("StrictMath" "multiplyExact" 2 (0 int long) (1 int long))
+    ("StrictMath" "negateExact" 1 (0 int long))
+    ("StrictMath" "nextAfter" 2 (0 float double) (1 double))
+    ("StrictMath" "nextDown" 1 (0 float double))
+    ("StrictMath" "nextUp" 1 (0 float double))
+    ("StrictMath" "round" 1 (0 float double))
+    ("StrictMath" "scalb" 2 (0 float double) (1 int))
+    ("StrictMath" "signum" 1 (0 float double))
+    ("StrictMath" "subtractExact" 2 (0 int long) (1 int long))
+    ("StrictMath" "ulp" 1 (0 float double))
+    ))
+;; A position's kinds as bits: 1 char, 2 int, 4 long, 8 double or float.
+(define (host-prim-kind-mask kinds)
+  (fold-left (lambda (m k) (fxior m (case k ((char) 1) ((int) 2) ((long) 4) ((float double) 8) (else 0))))
+             0 kinds))
+;; "Key/member" -> ((count (position . mask) ...) ...), one entry per row
+(define host-static-nil-prims
+  (let ((t (make-hashtable string-hash string=?)))
+    (for-each (lambda (r)
+                (let ((k (string-append (car r) "/" (cadr r))))
+                  (hashtable-set! t k (cons (cons (caddr r)
+                                                  (map (lambda (p) (cons (car p) (host-prim-kind-mask (cdr p))))
+                                                       (cdddr r)))
+                                            (hashtable-ref t k '())))))
+              host-static-nil-prim-rows)
+    t))
+(define (host-nil-prim-refuse member n)
+  (throw-jvm 'IllegalArgumentException
+             (string-append "No matching method " member " found taking "
+                            (number->string n) " args")))
+;; Whether X has a shape the shim takes as it is at a position of kinds MASK (0:
+;; no guard there). Open code: it sits in front of Character/isDigit and Math/max.
+(define-syntax host-prim-fast?
+  (syntax-rules ()
+    ((_ m x)
+     (let ((v x))
+       (or (fx=? m 0)
+           (cond ((fixnum? v)
+                  (or (not (fx=? 0 (fxand m 4)))
+                      (and (not (fx=? 0 (fxand m 2))) (fx>=? v -2147483648) (fx<=? v 2147483647))))
+                 ((char? v) (not (fx=? 0 (fxand m 1))))
+                 ((flonum? v) (not (fx=? 0 (fxand m 8))))
+                 (else #f)))))))
+;; The Reflector's match of X at a position of kinds MASK: the argument as the
+;; shim should see it, or FAIL when no kind there takes it. jolt has one integer
+;; type, so every integer in the long range reads as a Long; a BigInt, a Ratio,
+;; a BigDecimal, nil and anything that is no number or char fit nothing.
+(define (host-prim-fit x m fail)
+  (cond ((fx=? m 0) x)
+        ((or (char? x) (jsurr? x)) (if (not (fx=? 0 (fxand m 1))) x fail))
+        ((and (number? x) (exact? x) (integer? x)
+              (<= -9223372036854775808 x 9223372036854775807))
+         (cond ((not (fx=? 0 (fxand m 4))) x)
+               ((not (fx=? 0 (fxand m 2))) (jvm-wrap x 32))
+               (else fail)))
+        ((or (flonum? x) (jfloat? x)) (if (not (fx=? 0 (fxand m 8))) x fail))
+        (else fail)))
+;; The call past the fast path: every guarded argument through the match, then
+;; the shim with what the match made of them.
+(define (host-prim-slow member f masks args)
+  (let ((fail (list 'fail)))
+    (let loop ((as args) (ms masks) (acc '()))
+      (if (null? as)
+          (apply f (reverse acc))
+          (let ((v (host-prim-fit (car as) (car ms) fail)))
+            (if (eq? v fail)
+                (host-nil-prim-refuse member (length args))
+                (loop (cdr as) (cdr ms) (cons v acc))))))))
+;; The member as registration stores it, keeping its arity mask. The one- to
+;; three-argument calls test their positions without consing an argument list:
+;; Math/max and Character/isDigit are hot on an untyped argument. One wrapper per
+;; procedure and member, as for host-arity-declared: the FQN and the simple name
+;; hand the same procedure over twice, and must store the same value.
+(define host-nil-prim-wrappers (make-weak-eq-hashtable))   ; f -> ((key . wrapper) ...)
+(define (host-nil-prim-declared key member f)
+  (let ((guards (and (procedure? f)
+                     (hashtable-ref host-static-nil-prims (string-append key "/" member) #f))))
+    (if (not guards)
+        f
+        (let* ((rk (string-append key "/" member))
+               (known (hashtable-ref host-nil-prim-wrappers f '()))
+               (hit (assoc rk known)))
+          (if hit
+              (cdr hit)
+              (let* ((masks (lambda (n)       ; the kinds mask of each position at count n
+                              (let ((g (assv n guards)))
+                                (let loop ((i (fx- n 1)) (acc '()))
+                                  (if (fx<? i 0)
+                                      acc
+                                      (loop (fx- i 1)
+                                            (cons (let ((p (and g (assv i (cdr g))))) (if p (cdr p) 0)) acc)))))))
+                     (m1 (masks 1)) (m2 (masks 2)) (m3 (masks 3))
+                     (k10 (car m1)) (k20 (car m2)) (k21 (cadr m2))
+                     (k30 (car m3)) (k31 (cadr m3)) (k32 (caddr m3))
+                     (mask (procedure-arity-mask f))
+                     ;; a member of one fixed count is wrapped by a lambda of that
+                     ;; count, which has its mask already: no arity wrapper
+                     ;; between the call and the test
+                     (w (case mask
+                          ((2) (lambda (a)
+                                 (if (host-prim-fast? k10 a) (f a) (host-prim-slow member f m1 (list a)))))
+                          ((4) (lambda (a b)
+                                 (if (and (host-prim-fast? k20 a) (host-prim-fast? k21 b))
+                                     (f a b)
+                                     (host-prim-slow member f m2 (list a b)))))
+                          (else
+                        (make-arity-wrapper-procedure
+                          (case-lambda
+                            ((a)
+                             (if (host-prim-fast? k10 a) (f a) (host-prim-slow member f m1 (list a))))
+                            ((a b)
+                             (if (and (host-prim-fast? k20 a) (host-prim-fast? k21 b))
+                                 (f a b)
+                                 (host-prim-slow member f m2 (list a b))))
+                            ((a b c)
+                             (if (and (host-prim-fast? k30 a) (host-prim-fast? k31 b) (host-prim-fast? k32 c))
+                                 (f a b c)
+                                 (host-prim-slow member f m3 (list a b c))))
+                            (args
+                             (let ((n (length args)))
+                               (if (assv n guards)
+                                   (host-prim-slow member f (masks n) args)
+                                   (apply f args)))))
+                          mask #f)))))
+                (hashtable-set! host-nil-prim-wrappers f (cons (cons rk w) known))
+                w))))))
+
 ;; ---- what a static site may cache ------------------------------------------
 ;; A `Class/member` site caches what the name resolved to (host-static-site
 ;; below). That answer holds until the registry changes, and the registry changes
@@ -708,7 +981,9 @@
       (unless (string=? name short)
         (hashtable-set! class-statics-tbl short h))
       (for-each (lambda (p)
-                  (let ((v (host-arity-declared host-static-arities short (car p) (cdr p) #f))
+                  (let ((v (host-nil-prim-declared
+                             short (car p)
+                             (host-arity-declared host-static-arities short (car p) (cdr p) #f)))
                         (old (hashtable-ref h (car p) #f)))
                     (when (and old report?) (registry-collision! "static" name (car p) old v))
                     (hashtable-set! h (car p) v)))
@@ -1460,7 +1735,7 @@
 ;; (host-static-classes.ss), by the same procedures it calls.
 (register-record-method-resolver! (record-type-descriptor matcher-t)
   (lambda (name n)
-    (cond ((string=? name "group") (and (fx<=? n 1) jolt-matcher-group))
+    (cond ((string=? name "group") (case n ((1) jolt-matcher-group-n) ((0) jolt-matcher-group) (else #f)))
           ((string=? name "matches") (and (fx=? n 0) jolt-matcher-matches))
           ((string=? name "lookingAt") (and (fx=? n 0) jolt-matcher-looking-at))
           ((string=? name "groupCount") (and (fx=? n 0) jolt-matcher-group-count))
@@ -1547,32 +1822,8 @@
     ("longValue" (num-integral n 64))
     ("doubleValue" (or (num-flo n) (inexact (jolt-need-num n))))
     ("floatValue" (make-jfloat (flsingle (or (num-flo n) (inexact (jolt-need-num n))))))
-    ;; Comparable.compareTo: -1/0/1, a double by Double.compare (NaN above
-    ;; everything, -0.0 below 0.0). Long, Double and Float compare only to their
-    ;; own class, and the reflector's cast of the argument is what raises; a Ratio
-    ;; takes any number (Numbers.compare). jolt's one integer answers for a Long.
-    ("compareTo"
-     (begin
-     (let ((o (car args)))
-       (unless (or (num-ratio? n)
-                   (cond ((jfloat? n) (jfloat? o))
-                         ((flonum? n) (flonum? o))
-                         (else (num-exact-integer? o))))
-         (throw-jvm 'ClassCastException
-                    (string-append "Cannot cast " (jolt-class-name o) " to "
-                                   (cond ((jfloat? n) "java.lang.Float")
-                                         ((flonum? n) "java.lang.Double")
-                                         (else "java.lang.Long"))))))
-     (let ((a (or (num-flo n) n)) (b (let ((o (car args))) (or (num-flo o) (jolt-need-num o)))))
-       (if (or (flonum? a) (flonum? b))
-           (let ((x (inexact a)) (y (inexact b)))
-             (cond ((nan? x) (if (nan? y) 0 1))
-                   ((nan? y) -1)
-                   ((fl< x y) -1) ((fl> x y) 1)
-                   ;; equal, so only the sign of a zero tells them apart
-                   ((and (fl= x 0.0) (not (eqv? x y))) (if (eqv? x -0.0) -1 1))
-                   (else 0)))
-           (cond ((< a b) -1) ((> a b) 1) (else 0))))))
+    ;; Comparable.compareTo, shared with the Gambit host (records-interop.ss)
+    ("compareTo" (jolt-num-compare-to n (car args)))
     ("numerator" (if (num-ratio? n) (numerator n) (dispatch-miss n "numerator" args)))
     ("denominator" (if (num-ratio? n) (denominator n) (dispatch-miss n "denominator" args)))
     ;; .toString(radix) — BigInteger/Integer render in a base, lowercase like the
@@ -1714,7 +1965,9 @@
               "java.net.Inet6Address" "java.net.InterfaceAddress"
               "java.net.NetworkInterface" "java.net.Socket"
               "java.net.ServerSocket" "java.net.InetSocketAddress"
-              "java.net.StandardSocketOptions"))
+              "java.net.StandardSocketOptions" "java.net.UnixDomainSocketAddress"
+              "java.nio.channels.SocketChannel" "java.nio.channels.ServerSocketChannel"
+              "java.nio.channels.Channels"))
            (box #f))))
 (define lib-class-providers core-class-providers)
 

@@ -64,6 +64,7 @@
 ;; Before everything else that locks: jolt-with-mutex is a MACRO, so it has to be
 ;; defined before any file that uses it is loaded. It depends on nothing but Chez.
 (load "host/chez/locks.ss")
+(load "host/chez/fx-digits.ss")
 (load "host/chez/values.ss")
 (load "host/chez/hasheq.ss")
 ;; Resolve a libc entry point at RUN time; #f when the entry doesn't exist
@@ -605,6 +606,49 @@
 (define jolt-heap-ceiling-bytes #f)      ; #f until installed; #f = unbounded
 (define jolt-gc-policy-installed? #f)
 (define (jolt-heap-max-bytes) jolt-heap-ceiling-bytes)
+;; Runtime.totalMemory and freeMemory (java/process.ss), on maxMemory's footing:
+;; the runtime's own memory -- the boot image and gc-boot-overhead -- left out,
+;; and freeMemory is what of that total the heap does not use. The JVM never
+;; commits past -Xmx, so totalMemory <= maxMemory there by construction. Chez
+;; takes memory from the OS in chunks of 128 segments (2MB) and returns only
+;; chunks left wholly empty, so under a ceiling of a few MB the chunks the live
+;; data straddles can add up past it: 6.4MB held for 3MB live under 4m. That
+;; slack is the allocator's, like gc-boot-overhead, and the total is capped at
+;; the ceiling as the JVM's is. Before the policy installs (source mode) only
+;; the image is known, and there is no ceiling.
+(define (jolt-heap-total-bytes)
+  (let ((t (if jolt-gc-policy-installed?
+               (gc-heap-bytes (gc-total-bytes))
+               (max 0 (- (sa-total-memory-bytes) (sa-static-memory-bytes))))))
+    (if jolt-heap-ceiling-bytes (min t jolt-heap-ceiling-bytes) t)))
+(define (jolt-heap-free-bytes)
+  (max 0 (- (jolt-heap-total-bytes)
+            (max 0 (- (sa-bytes-allocated) (sa-static-memory-bytes))))))
+;; The ceiling bounds the program's heap, not the boot image: -Xmx leaves out
+;; the JVM's code cache and metaspace, and the boot image (Chez's static
+;; generation: the compiled runtime and stdlib) is jolt's equivalent. Counting
+;; it, JOLT_MAX_HEAP=256m gave 0.8.12's programs ~196MB and 0.8.31's ~163MB,
+;; as the image grew from 60MB to 93MB, and a 96m ceiling could not hold the
+;; runtime at all. Chez's own counters include the image, so the policy
+;; compares them against GC-HEAP-LIMIT, the ceiling plus the image measured at
+;; install; what is reported (maxMemory, totalMemory, the GC log, error
+;; messages) leaves it out.
+(define gc-boot-bytes 0)
+;; What Chez holds from the OS beyond its objects when the policy installs: the
+;; segment tables, the oblist, the unfilled ends of the chunks the image loaded
+;; into (~16MB with the image at 96MB, and no collection gives it back). It is
+;; the runtime's like the image is, but sa-total-memory-bytes counts it, so a
+;; total compared with the ceiling as it stood read 16MB over a 4m one before
+;; the program allocated a byte: Runtime.totalMemory answered 21MB against a
+;; maxMemory of 4MB, and every collection under a small ceiling was forced full.
+;; gc-total-bytes leaves it out, which puts the total on the same footing as
+;; sa-bytes-allocated and gc-heap-limit.
+(define gc-boot-overhead 0)
+(define (gc-total-bytes) (max 0 (- (sa-total-memory-bytes) gc-boot-overhead)))
+(define (gc-max-total-bytes) (max 0 (- (sa-max-memory-bytes) gc-boot-overhead)))
+(define heap-ceiling-min (* 2 1024 1024))   ; the JVM's: -Xmx1m is refused, 2m starts
+(define gc-heap-limit #f)                ; ceiling + gc-boot-bytes; #f = unbounded
+(define (gc-heap-bytes b) (max 0 (- b gc-boot-bytes)))
 ;; The ceiling JOLT_MAX_HEAP asks for, else the default; #f for none.
 (define (heap-ceiling-wanted)
   (let ((env (heap-from-env)))
@@ -624,16 +668,29 @@
     ;; No collection has run yet, so the heap still holds the boot's garbage
     ;; (163MB against 62MB live): collect before refusing, or a 150m ceiling --
     ;; and the default one in a 512MB container -- reads as under the runtime.
-    (when (and ceiling (<= ceiling (sa-bytes-allocated)))
+    (set! gc-boot-bytes (sa-static-memory-bytes))
+    ;; With the boot image left out, a built program holds next to nothing at
+    ;; this point, so the live-heap check alone let a 1k ceiling start. Refuse
+    ;; under the JVM's own floor: `java -Xmx1m` is "Too small maximum heap",
+    ;; -Xmx2m starts.
+    (when (and ceiling (< ceiling heap-ceiling-min))
+      (error 'jolt
+             (string-append
+               "JOLT_MAX_HEAP is too small: asked for " (number->string ceiling)
+               " bytes, and the smallest ceiling is " (number->string heap-ceiling-min)
+               " (2m), as for -Xmx. Raise it, or JOLT_MAX_HEAP=off for no ceiling.")))
+    (when (and ceiling (<= ceiling (gc-heap-bytes (sa-bytes-allocated))))
       (sa-gc-collect))
-    (when (and ceiling (<= ceiling (sa-bytes-allocated)))
+    (when (and ceiling (<= ceiling (gc-heap-bytes (sa-bytes-allocated))))
       (error 'jolt
              (string-append
                "JOLT_MAX_HEAP is smaller than the runtime's own live heap: asked for "
                (number->string ceiling) " bytes, already using "
-               (number->string (sa-bytes-allocated))
+               (number->string (gc-heap-bytes (sa-bytes-allocated)))
                ". Give it at least twice that, or JOLT_MAX_HEAP=off for no ceiling.")))
+    (set! gc-boot-overhead (max 0 (- (sa-total-memory-bytes) (sa-bytes-allocated))))
     (set! jolt-heap-ceiling-bytes ceiling)
+    (set! gc-heap-limit (and ceiling (+ ceiling gc-boot-bytes)))
     (gc-nursery-setup! ceiling)
     (gc-overhead-setup!)
     ;; The hook itself is target-specific, so it goes through the adapter
@@ -642,7 +699,8 @@
     ;; cannot hook collection answers #f, and then jolt is unbounded as it was
     ;; before 0.8.5, with a fixed nursery — so the ceiling is forgotten rather
     ;; than reported, keeping Runtime.maxMemory honest.
-    (let ((soft (and ceiling (exact (floor (* ceiling 3/4))))))
+    (let* ((limit gc-heap-limit)
+           (soft (and ceiling (+ gc-boot-bytes (exact (floor (* ceiling 3/4)))))))
       ;; a placeholder until the first collection measures it (below)
       (set! gc-live-after-full (sa-bytes-allocated))
       (set! gc-log? (jolt-env-flag? "JOLT_GC_LOG"))
@@ -660,7 +718,7 @@
                   (set! gc-full-this-time #f)
                   (set! gc-full-ms-this-time 0)
                   (gc-collect-old-when-grown! collect-full!)
-                  (when ceiling (gc-enforce-ceiling! soft ceiling collect-full!)))
+                  (when limit (gc-enforce-ceiling! soft limit collect-full!)))
                 (lambda (gc-ns elapsed-ns)
                   ;; the nursery answers for young collections only: a full one
                   ;; the policy forced in the same hook is the old generations'
@@ -668,8 +726,9 @@
                   ;; to 1GB, where a young collection cost 10x one at 256MB
                   (gc-size-nursery! (max 0 (- gc-ns (* gc-full-ms-this-time 1000000))) elapsed-ns)
                   (when gc-log? (gc-log-line gc-ns elapsed-ns))
-                  (when ceiling (gc-check-overhead! gc-ns elapsed-ns ceiling))))
-        (set! jolt-heap-ceiling-bytes #f))))
+                  (when limit (gc-check-overhead! gc-ns elapsed-ns limit))))
+        (set! jolt-heap-ceiling-bytes #f)
+        (set! gc-heap-limit #f))))
   ;; the stack limit's default is sized from the ceiling in force
   (jolt-stack-limit-heap-ceiling-changed!))
 
@@ -844,7 +903,7 @@
 
 ;; The ceiling bounds the heap's TOTAL size, as -Xmx does on the JVM: the live
 ;; data, the nursery and the free memory the collector keeps
-;; (sa-total-memory-bytes, what Runtime.totalMemory answers), so totalMemory stays
+;; (gc-total-bytes, what Runtime.totalMemory answers), so totalMemory stays
 ;; under maxMemory. It bounded only the live data before, and a program near a
 ;; 4GB ceiling held 6.5GB. Three things keep the total under it:
 ;;   - the nursery is at most a quarter of the room left over the heap in use
@@ -888,7 +947,7 @@
             ;; above (at a quarter, writ's prover -- 3.9GB live under 4GB, where
             ;; in-place collection leaves the total over from fragmentation --
             ;; forced a 3.8s full collection every 135MB and ran 764s, not 520s)
-            (and (> (sa-total-memory-bytes) hard)
+            (and (> (gc-total-bytes) hard)
                  (or (not gc-total-stuck?)
                      (> (sa-bytes-allocated)
                         (+ gc-live-after-full (quotient (max 0 (- hard gc-live-after-full)) 2))))))
@@ -903,22 +962,35 @@
       (set! gc-full-ms-this-time (+ gc-full-ms-this-time (- (sa-real-time-ms) t0))))
     (set! gc-full-this-time 'ceiling)
     (set! gc-live-after-full (sa-bytes-allocated))
-    (set! gc-total-stuck? (> (sa-total-memory-bytes) hard))
+    (set! gc-total-stuck? (> (gc-total-bytes) hard))
     (when (> (sa-bytes-allocated) hard)
       (error 'jolt
              (string-append
                "out of memory: the heap ceiling of "
-               (number->string hard)
+               (number->string (gc-heap-bytes hard))
                " bytes was exceeded (live "
-               (number->string (sa-bytes-allocated))
+               (number->string (gc-heap-bytes (sa-bytes-allocated)))
                "). Raise or disable it with JOLT_MAX_HEAP=<n>[k|m|g] or "
                "JOLT_MAX_HEAP=off."))))
   (gc-fit-reserve! hard)
-  (let ((pressure (+ (sa-total-memory-bytes) (sa-bytes-allocated))))
+  (let ((pressure (gc-copy-peak-bytes)))
     (cond ((and (not gc-tight?) (> pressure hard))
            (set! gc-tight? #t) (sa-gc-tight! hard))
           ((and gc-tight? (< pressure (quotient (* 3 hard) 4)))
            (set! gc-tight? #f) (sa-gc-tight! #f)))))
+;; The most a copying collection can carry the heap to: the total held now plus
+;; a copy of everything the program has allocated, since no source is freed
+;; until the collection ends and survivors are at most the heap in use. The boot
+;; image is in both terms' raw readings but is never copied, so it is counted
+;; once, as in the limit. A copying collection only where this is under the
+;; limit keeps it under by construction; the bound once used the live set the
+;; last full collection measured instead of the heap in use, so a full
+;; collection for heap growth -- which comes when the heap is twice that live
+;; set -- copied ~70MB of survivors beside a 247MB total under a 287MB limit
+;; and peaked 45MB over (jolt-ldlum). Counting the image twice had hidden it:
+;; the ~96MB extra kept every collection near a ceiling in place.
+(define (gc-copy-peak-bytes) (+ (gc-total-bytes) (gc-heap-bytes (sa-bytes-allocated))))
+(define (gc-copy-may-pass? limit) (> (gc-copy-peak-bytes) limit))
 ;; --- the GC overhead limit ----------------------------------------------------
 ;; The JVM's answer to a heap that fits but only just (UseGCOverheadLimit, on by
 ;; default; G1CollectedHeap::update_gc_overhead_counter in the JDK): after each
@@ -950,7 +1022,7 @@
   (set! gc-long-el (+ (* 0.9 gc-long-el) elapsed-ns))
   (when (> gc-long-el 0) (set! gc-share-long (/ gc-long-gc gc-long-el)))
   (when gc-overhead-limit?
-    (let ((free-pct (* 100 (/ (exact->inexact (max 0 (- hard (sa-bytes-allocated)))) hard))))
+    (let ((free-pct (* 100 (/ (exact->inexact (max 0 (- hard (sa-bytes-allocated)))) (max 1 (gc-heap-bytes hard))))))
       (if (and (>= (* 100 gc-share-long) gc-time-limit) (< free-pct gc-heap-free-limit))
           (set! gc-overhead-count (+ gc-overhead-count 1))
           (set! gc-overhead-count 0))
@@ -962,17 +1034,19 @@
                  (number->string (exact (round (* 100 gc-share-long))))
                  "% of the time collecting, with "
                  (number->string (exact (round free-pct)))
-                 "% of the heap ceiling of " (number->string hard)
+                 "% of the heap ceiling of " (number->string (gc-heap-bytes hard))
                  " bytes free. Raise it with JOLT_MAX_HEAP=<n>[k|m|g], or turn the "
                  "limit off with JOLT_GC_OVERHEAD_LIMIT=off."))))))
 (define gc-tight? #f)
 (define gc-total-stuck? #f)                ; the last forced full left the total over
 ;; Keep only the free memory that fits: half the room over the heap in use, as a
-;; ratio of it, never more than Chez's own 1:1.
+;; ratio of it, never more than Chez's own 1:1. Chez applies the ratio to its
+;; nonstatic segments only, so the ratio is of the heap without the boot image:
+;; of the whole, a small ceiling beside a 96MB image kept next to nothing.
 (define (gc-fit-reserve! hard) (gc-fit-reserve-to! hard (sa-bytes-allocated)))
 (define (gc-fit-reserve-to! hard used)
-  (let ((used (max 1 used)))
-    (sa-gc-reserve-ratio! (max 0 (min 1 (/ (max 0 (- hard used)) (* 2 used)))))))
+  (sa-gc-reserve-ratio!
+    (max 0 (min 1 (/ (max 0 (- hard used)) (* 2 (max 1 (gc-heap-bytes used))))))))
 
 ;; --- the nursery ---------------------------------------------------------------
 ;; How much a program allocates between two collections (the trip threshold)
@@ -1044,6 +1118,11 @@
     (when free (set! gc-free-ratio (exact free)))
     (when ceiling (set! gc-trip-cap (min gc-trip-cap (quotient ceiling 8))))
     (set! gc-trip-cap (max gc-trip-floor gc-trip-cap))
+    ;; The first window is the floor whatever the ceiling; the first collection
+    ;; brings it down to the room the ceiling leaves (gc-size-nursery!). Startup
+    ;; itself holds more than 2MB for a moment while -e or a script's code loads,
+    ;; so a first window sized to a 2m ceiling's room collected in the middle of
+    ;; that and raised out of memory on `jolt -e nil`.
     (cond
       (pinned (set! gc-adaptive? #f)
               (sa-gc-trip-bytes! pinned))
@@ -1055,7 +1134,7 @@
 ;; below which collections cost more than they save.
 (define gc-room-min (* 1024 1024))
 (define (gc-room-cap)
-  (let ((c jolt-heap-ceiling-bytes))
+  (let ((c gc-heap-limit))
     (if c
         (max gc-room-min (quotient (max 0 (- c (sa-bytes-allocated))) 4))
         gc-trip-cap)))
@@ -1187,10 +1266,10 @@
   (let ((live gc-live-after-full))
     (when (> (sa-bytes-allocated) (gc-old-growth-limit live))
       (let ((t0 (sa-real-time-ms)))
-        ;; tight (in place) when a second copy of the live data would not fit
-        ;; under a heap ceiling, as for the ceiling's own collections
-        (let ((c jolt-heap-ceiling-bytes))
-          (collect-full! (and c (> (+ (sa-total-memory-bytes) live) c)
+        ;; tight (in place) when copying might not fit under a heap ceiling,
+        ;; as for the ceiling's own collections
+        (let ((c gc-heap-limit))
+          (collect-full! (and c (gc-copy-may-pass? c)
                               (max 0 (- c (sa-bytes-allocated))))))
         (let* ((t1 (sa-real-time-ms))
                (since (max 1 (- t1 gc-last-full-end-ms))))
@@ -1217,8 +1296,8 @@
              (quotient gc-ns 1000000)
              (if (> elapsed-ns 0) (quotient (* 100 gc-ns) elapsed-ns) 0)
              (quotient elapsed-ns 1000000)
-             (mb (sa-bytes-allocated)) (mb (sa-total-memory-bytes)) (mb (sa-max-memory-bytes))
-             (mb gc-live-after-full) (mb (sa-gc-trip-bytes))
+             (mb (gc-heap-bytes (sa-bytes-allocated))) (mb (gc-heap-bytes (gc-total-bytes))) (mb (gc-heap-bytes (gc-max-total-bytes)))
+             (mb (gc-heap-bytes gc-live-after-full)) (mb (sa-gc-trip-bytes))
              (if gc-full-this-time
                  (format " full:~a ~ams old-x~a" gc-full-this-time gc-full-ms-this-time gc-old-factor)
                  ""))))
@@ -1483,14 +1562,28 @@
 ;; #f. A field and not a side table: it costs a store, where a table shared across
 ;; threads needed a lock and an insert (~130ns per ex-info), and it dies with the
 ;; exception -- a weak table kept every entry forever, since the captured frames
-;; hold the throwable they were capturing. The layout is image surface: images
-;; drop the capture (a continuation cannot be written) and read the v1 layout
-;; through a legacy arm (state-image.ss); the v1 uid is retired.
+;; hold the throwable they were capturing. The cause is mutable for
+;; Throwable.initCause, which sets an unset cause once (records-interop.ss), so a
+;; cause is always the field and ex-cause stays a field read. The layout is
+;; image surface: images drop the capture (a continuation cannot be written) and
+;; read the v1 and v2 layouts through a legacy arm (state-image.ss); those uids
+;; are retired.
 (define-record-type (jolt-ex-info-record make-jolt-ex-info-record* jolt-ex-info-record?)
-  (fields class-name message cause data (mutable error-offset) (mutable capture))
-  (nongenerative jolt-ex-info-record-v2))
+  (fields class-name message (mutable cause) data (mutable error-offset) (mutable capture))
+  (nongenerative jolt-ex-info-record-v3))
 (define (make-jolt-ex-info-record class-name message cause data error-offset)
   (make-jolt-ex-info-record* class-name message cause data error-offset #f))
+;; A throwable whose cause is set to nil (a constructor given nil, or
+;; initCause(nil)): the JVM tells it from no cause at all (initCause then
+;; refuses). The cause field stays nil, so every reader of the cause is
+;; unchanged, and this keyword marks the record's error-offset slot instead,
+;; which only a ParseException's int or a detail vector otherwise holds
+;; (records-interop.ss throwable-field-cause). A keyword travels in an image as
+;; itself.
+(define jolt-cause-given-nil (keyword "jolt" "cause-given-nil"))
+;; every ex-info's class name is this one string, so a test for an ExceptionInfo
+;; is an eq? (records-interop.ss throwable-field-cause, ex-cause)
+(define jolt-ex-info-class-name "clojure.lang.ExceptionInfo")
 
 ;; --- exceptions --------------------------------------------------------------
 ;; throw raises a Chez condition WRAPPING the jolt value; catch (emitted as
@@ -1548,7 +1641,8 @@
 ;; value in fibers.ss so the standalone gate can load it without rt.ss. Slot 1
 ;; was freed by R3 (jolt-230w), which moved the R1 ring/mark vregs onto the
 ;; continuation, and re-claimed by fibers.ss for park-unwinding; slot 12 held
-;; the outer site until the site slot took both roles (#1645), and is free.
+;; the outer site until the site slot took both roles (#1645); java/async.ss
+;; now keeps the callbacks a channel op owes its thread there.
 ;; The surviving slots keep their R2 numbers.
 (define jolt-vreg-site 2)        ; #&('ns/fn' . line) innermost, ('ns/fn' . line) outer, or 0
 (define jolt-vreg-catch-line 3)  ; the site at the throw a catch clause is handling
@@ -1578,6 +1672,8 @@
 ;; slot 11: java/async.ss jolt-vreg-chan-wait — (box . cell): the cell a thread
 ;;   blocked in <!! / >!! / alts!! points at the channel it waits on, so the one
 ;;   interrupt wake registered for its box can find it
+;; slot 12: java/async.ss jolt-vreg-chan-deferred — the on-caller? callbacks
+;;   this thread's channel op completed, run once it lets go of the channel
 ;; slot 13: ticks.ss jolt-vreg-ticks
 ;; slot 14: printing.ss jolt-vreg-deref-printing — the cycle check's state for
 ;;   the IDeref values this thread is printing
@@ -1967,7 +2063,7 @@
 ;; ex-data is nil.
 (define (jolt-ex-info msg data . more)
   (jolt-capture-throwable!
-    (make-jolt-ex-info-record "clojure.lang.ExceptionInfo" msg
+    (make-jolt-ex-info-record jolt-ex-info-class-name msg
                               (if (null? more) jolt-nil (car more))
                               (if (jolt-nil? data) empty-pmap data) 0)))
 ;; A host-constructed throwable (RuntimeException. etc.): a jolt-ex-info-record
@@ -1983,6 +2079,11 @@
     (jolt-ex-info-record-error-offset-set! t detail)
     t))
 
+;; ...and one constructed with a nil cause GIVEN, marked as set
+;; (jolt-cause-given-nil) in the one allocation.
+(define (jolt-host-throwable/nil-cause class-name msg)
+  (jolt-capture-throwable!
+    (make-jolt-ex-info-record class-name msg jolt-nil jolt-nil jolt-cause-given-nil)))
 (define (jolt-host-throwable class-name msg . more)
   (jolt-capture-throwable!
     (make-jolt-ex-info-record class-name msg
@@ -2016,6 +2117,13 @@
       (else (jvm-throwable-fqn-fallback sym)))))
 (define (throw-jvm type msg)
   (jolt-throw (jolt-host-throwable (jvm-throwable-fqn type) msg)))
+;; A nil where a JDK method takes an array buffer (byte[], char[]): the
+;; NullPointerException its first read of the length raises, NAME being the
+;; JDK's parameter name. One seam for every buffer converter, so none of them
+;; renders nil as an empty buffer or reports it as the wrong type.
+(define (throw-null-array name)
+  (throw-jvm 'NullPointerException
+             (string-append "Cannot read the array length because \"" name "\" is null")))
 
 ;; --- host interop ------------------------------------------------------------
 ;; (.method target arg*) with method in backend supported-host-methods
@@ -2318,8 +2426,17 @@
 ;; not splice the old body. #f until then, so a root write pays one test.
 (define var-root-write-hook #f)
 (define (set-var-root-write-hook! f) (set! var-root-write-hook f))
+;; Bumped when what a symbol in already-compiled source would expand or resolve
+;; to changes: a macro's expander is replaced, a name is unmapped, a refer
+;; points a name at another var. The JVM expands and resolves a form once, when
+;; it compiles it, so a later recompile from the stored source (the runtime
+;; specializer, specialize.ss spec-owner-reg) is only faithful while this has
+;; not moved since the source was registered.
+(define jolt-resolve-epoch 0)
+(define (jolt-resolve-epoch-bump!) (set! jolt-resolve-epoch (fx+ jolt-resolve-epoch 1)))
 (define (var-root-set! c v)
   (when var-root-write-hook (var-root-write-hook c))
+  (when (and (var-cell-macro? c) (procedure? (var-cell-root c))) (jolt-resolve-epoch-bump!))
   (let ((l (hashtable-ref var-linked-tbl c #f)))
     (if l
         ;; The cell and the binding are ONE value, so the two writes are one
@@ -2620,6 +2737,9 @@
 (def-var! "jolt.host" "bytes-allocated"      (lambda () (sa-bytes-allocated)))
 (def-var! "jolt.host" "current-memory-bytes" (lambda () (sa-total-memory-bytes)))
 (def-var! "jolt.host" "maximum-memory-bytes" (lambda () (sa-max-memory-bytes)))
+;; The boot image's share of all three, which the heap ceiling and
+;; Runtime.totalMemory leave out (gc-heap-limit).
+(def-var! "jolt.host" "static-memory-bytes" (lambda () (sa-static-memory-bytes)))
 ;; Start the peak over from now, so the growth of one stretch of work reads as
 ;; maximum minus the total at the reset; and the collector's trip threshold,
 ;; which bounds how far work that holds nothing can raise the footprint.
@@ -3544,6 +3664,68 @@
      (cond ((and (pvec? c) (fixnum? k) (fx>=? k 0) (fx<? k (pvec-cnt c))) (pvec-nth-in-range c k))
            ((and (string? c) (fixnum? k) (fx>=? k 0) (fx<? k (string-length c))) (string-ref c k))
            (else fallback)))))
+;; (:k rec) on Chez (backend_scheme.clj emit-keyword-call): the hit of
+;; collections.ss's record cache, open-coded. Slot 1 of the site (jolt-kw-site)
+;; holds (desc . field-index) once jolt-kw-rec-get has found K as a defrecord's
+;; field; a receiver with that descriptor has that layout (a redefinition makes a
+;; fresh descriptor), so the field is one slot read. The procedure path was four
+;; calls deep, 19 ns against the JVM's 2.6 (#1713). Anything else -- a map, the
+;; first lookup, another type -- is jolt-kw-get-site as before; a map pays one
+;; pair? test for this. A default is an argument, so it is evaluated (after the
+;; receiver) before the test, hit or not: (:k rec (swap! a inc)) runs the swap!
+;; on every call, as the procedure path and the JVM do.
+(define-syntax jolt-kw-get-site/i
+  (syntax-rules ()
+    ((_ m0 k site0)
+     (let* ((m m0) (site site0)) (jolt-kw-get-site/hit m k site)))
+    ((_ m0 k site0 d0)
+     (let* ((m m0) (site site0) (d d0)) (jolt-kw-get-site/hit m k site d)))))
+(define-syntax jolt-kw-get-site/hit
+  (syntax-rules ()
+    ((_ m k site d ...)
+     (let ((c (vector-ref site 1)))
+       (if (and (pair? c) (eq? (car c) (jrec-pic-desc/i m)))
+           (if (record? m (record-type-descriptor jrec*))
+               (jrec*-slot/u m (cdr c))
+               (jrec-slot/u m (cdr c)))
+           (jolt-kw-get-site m k site d ...))))))
+;; (instance? T x) on Chez (backend_scheme.clj emit-site-cache-invoke): the hit of
+;; records-interop.ss's jolt-instance-site, open-coded. The site's state is
+;; #(t ts tname kind answer epoch); a hit is the same T, a receiver of the cached
+;; kind and the current epoch. The procedure computed the receiver's kind through
+;; instance-kind-key, whose cond reaches a string only after jrec?, jreify? and
+;; class-fast-name's chain (21 ns of a 29 ns check; a deftype's took 16 ns, the
+;; JVM's instanceof ~0). Here the kind of a record and of the scalar types is read
+;; inline: a record's is its descriptor, a scalar's the one class-name string
+;; instance-kind-key answers for every value of the type, captured below. A kind
+;; this cond does not know is #f, never a cached kind, so it takes the procedure.
+(define instance-fast-key
+  (let ((stable (lambda (a b) (let ((ka (instance-kind-key a))) (and ka (eq? ka (instance-kind-key b)) ka)))))
+    (vector (stable "" (string #\a)) (stable 1 -7) (stable 1.5 -2.0) (stable #\a #\b)
+            (stable #t #f) (stable (keyword #f "a") (keyword "x" "b")) (instance-kind-key jolt-nil))))
+(define-syntax instance-fast-kind
+  (syntax-rules ()
+    ((_ x0)
+     (let ((x x0))
+       (cond ((jrec-pic-desc/i x))
+             ((string? x) (vector-ref instance-fast-key 0))
+             ((fixnum? x) (vector-ref instance-fast-key 1))
+             ((flonum? x) (vector-ref instance-fast-key 2))
+             ((char? x) (vector-ref instance-fast-key 3))
+             ((boolean? x) (vector-ref instance-fast-key 4))
+             ((keyword-t? x) (vector-ref instance-fast-key 5))
+             ((eq? x jolt-nil) (vector-ref instance-fast-key 6))
+             (else #f))))))
+(define-syntax jolt-instance-site/i
+  (syntax-rules ()
+    ((_ site0 t0 val0)
+     (let* ((site site0) (t t0) (val val0) (st (vector-ref site 0)))
+       (if (and st (eq? t (vector-ref st 0))
+                (let ((k (instance-fast-kind val))) (and k (eq? k (vector-ref st 3))))
+                (fx=? (vector-ref st 5)
+                      (fx+ instance-arms-epoch (fx+ jch-graph-epoch jolt-proto-epoch))))
+           (vector-ref st 4)
+           (jolt-instance-site site t val))))))
 ;; (.indexOf "literal" x) on Chez (interop.clj string-direct-forms): a literal of
 ;; up to 64 characters becomes a case over them, each to its first index, for a
 ;; char or an ASCII code point -- rewrite-clj tests every character it reads for a
@@ -3701,6 +3883,7 @@
 ;; clojure.math and the IEEE 754 bit patterns (dbl->bits, flt->bits, ...).
 ;; Self-contained; ahead of byte-buffer.ss, which encodes floats with them.
 (load "host/chez/java/math.ss")
+(load "host/chez/java/math-int.ss")          ; the integer statics, fma, clamp, and StrictMath's
 (load "host/chez/java/byte-buffer.ss")          ; java.nio.ByteBuffer over a byte-array
 (load "host/chez/java/charset-coding.ss")       ; CharBuffer + the CharsetDecoder decode loop
 
@@ -3718,6 +3901,8 @@
 ;; After nio-file.ss: it adds PosixFilePermissions/fromString, which answers an
 ;; EnumSet, to the class nio-file.ss registers.
 (lazy-load "host/chez/java/enum-colls.ss")           ; EnumSet / EnumMap over the enum model
+(lazy-load "host/chez/java/char-props.ss")           ; Character's bidi, emoji and identifier tables
+(lazy-load "host/chez/java/char-names.ss")           ; Character/getName and codePointOf
 (load "host/chez/terminal.ss")                  ; the console under the REPL line editor
 
 ;; #inst values + the java.util/java.text date layer: jinst (RFC3339 ms), Date,
@@ -3860,6 +4045,9 @@
 ;; thread macros, def-var!'d into clojure.core.async. After concurrency.ss (reuses
 ;; ms->duration) and the collection/seq layer.
 (load "host/chez/java/async.ss")
+;; core.async's dispatch: callbacks, go blocks on the thread backend, thread
+;; bodies (the :mixed pool). async.ss calls into it at run time.
+(load "host/chez/java/async-dispatch.ss")
 
 ;; Fibers (R1, jolt-nvpr.2): the fiber primitive + single-carrier scheduler
 ;; behind the CONTRACT.txt `coroutines` tier. Also loaded by
@@ -3917,6 +4105,12 @@
 ;; side. Plain defines (no def-var! / manifest lines): only emitted code and the
 ;; image writer call them, never Clojure.
 (load "host/chez/fn-form-registry.ss")
+
+;; Runtime specialization of hot protocol call sites (#1861): the per-site
+;; counters `jolt run` code carries, their samples, and installing a recompiled
+;; owner. The recompile itself is compile-eval.ss's. Plain defines, called only
+;; by emitted code.
+(load "host/chez/specialize.ss")
 
 ;; State images: dump the value graph to a file and read it back. Loads LAST —
 ;; walks jolt collections, var cells and atoms, prints paths through the printers,

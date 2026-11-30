@@ -7,8 +7,11 @@
   (:require [jolt.host :refer [form-sym? form-sym-name form-sym-ns form-sym-meta
                                form-coll-meta form-list? form-vec? form-elements
                                record-type? record-ctor-key resolve-global
-                               resolve-class-hint]]
-            [jolt.analyzer.diagnostics :refer [analysis-error]]))
+                               resolve-class-hint method-return-class
+                               method-param-classes method-overload-entry
+                               method-instance-overload-entry method-sig-registered?]]
+            [jolt.analyzer.diagnostics :refer [analysis-error analysis-error-iae]]
+            [jolt.ir :refer [invoke const coerce-node]]))
 
 ;; --- the JVM's primitive boolean loop locals --------------------------------
 ;; The reference compiler gives a loop local the JVM type of its init, and a local
@@ -150,6 +153,448 @@
 (defn add-hint [env nm h]
   (if h (assoc env :hints (assoc (:hints env) nm h)) env))
 
+;; --- the receiver class a host call is resolved against ----------------------
+;; The JVM compiler resolves (.m x args) to one method when it knows x's class,
+;; and then casts each argument to the parameter's class with a checkcast; when
+;; it does not, the Reflector finds the method at run time and Class.cast does
+;; it. The two raise ClassCastException in different words, so jolt carries the
+;; class the compiler would know onto the :host-call (:target-class), and the
+;; back end emits the cast where the JVM would have one. The sources are the
+;; compiler's: a tag on the target or on the local it reads, the class of a let
+;; or loop init (a constructor, a literal, another such local, a call to a var
+;; tagged with a class), a catch binding's class. A tag naming no class jolt
+;; knows, or a primitive, gives nil.
+(defn tag-class [ctx tag]
+  (let [nm (cond (form-sym? tag) (if (form-sym-ns tag) nil (form-sym-name tag))
+                 (string? tag) tag
+                 :else nil)]
+    (when nm
+      (let [r (resolve-global ctx (symbol nm))]
+        (if (= :class (:kind r)) (:name r) (resolve-class-hint nm))))))
+(defn sym-tag-class [ctx sym]
+  (let [m (form-sym-meta sym)] (when m (tag-class ctx (get m :tag)))))
+(declare node-jclass jvm-type reflect-arg-classes)
+;; A call's types, memoized by the node's identity for one top-level analysis
+;; (analyzer.clj binds it): a call is typed from its arguments' types, asked
+;; once per enclosing call each way (node-jclass, jvm-type, the reflect check),
+;; so nested calls unmemoized cost exponential time in their depth. A node is
+;; only ever typed in the env it was analyzed in.
+(def ^:dynamic *jmemo* nil)
+(defn- memo [k node f]
+  (if-let [m *jmemo*]
+    (let [h (jolt.host/identity-hash node)
+          hit (some #(when (identical? (nth % 0) node) %) (get-in @m [k h]))]
+      (if hit
+        (nth hit 1)
+        (let [v (f)] (vswap! m update-in [k h] (fnil conj []) [node v]) v)))
+    (f)))
+(defn jmemo [] (volatile! {}))
+(def ^:private jvm-prims #{"long" "double" "boolean" "int" "float" "char" "short" "byte"})
+;; An argument's class as the JVM compiler matches it against a method's
+;; parameters: node-jclass's, else the type jvm-type gives it ("long" for 1,
+;; "double" for (* x 2.0), "null" for nil). nil is an untyped argument, which
+;; the compiler takes as an Object.
+(defn- arg-jclass [ctx node env]
+  (or (node-jclass ctx node env)
+      (let [t (jvm-type ctx node env)] (when (string? t) t))))
+;; The class a host method's result has: the runtime's signature table
+;; (jolt.host/method-return-class) decides from the receiver class and the
+;; arguments' classes, as the JVM compiler picks the method it compiles against.
+;; A primitive result is left out: node-jclass types no primitive.
+(defn- call-return-class [ctx cls method static? args env]
+  (when cls
+    (let [r (method-return-class cls method static? (mapv #(arg-jclass ctx % env) args))]
+      (when (and (string? r) (not (jvm-prims r))) r))))
+;; The parameter classes a resolved call (receiver class cls) casts its
+;; arguments to, or nil when the call is not resolved to one method — the
+;; runtime's signature table picks the method as the JVM compiler does, and
+;; refuses as it does when the arguments fit two overloads equally well (a nil
+;; literal where one takes a byte[] and another a ByteBuffer).
+;; A static call the same way: its arguments may fit two overloads equally
+;; well, which the JVM compiler refuses (String/join "," nil). One it resolves
+;; to a single overload casts and unboxes its arguments as a resolved instance
+;; call does (:arg-casts), and calls the overload's own member when the runtime
+;; registers one for it (String.valueOf(char[]) refusing a nil the shim named
+;; valueOf would print).
+;; The head a refusal names, as the reference's CompilerException does: the
+;; call's symbol as written, or "." for the dot form. Built only on the error.
+(defn- refusal-symbol [head]
+  (cond (string? head) (symbol head)
+        (form-sym? head) (if (form-sym-ns head)
+                           (symbol (form-sym-ns head) (form-sym-name head))
+                           (symbol (form-sym-name head)))
+        :else nil))
+;; HEAD is the call's head form (or "."), named by a refusal.
+(defn static-invoke [ctx f args env head]
+  (let [cls (when (= :host-static (:op f)) (tag-class ctx (:class f)))
+        acs (when cls (mapv #(arg-jclass ctx % env) args))
+        ps (when cls (method-param-classes cls (:member f) acs true))]
+    (when (true? ps)
+      (analysis-error-iae :analyze/ambiguous-method
+                          (str "More than one matching method found: " (:member f))
+                          (refusal-symbol head)))
+    (if (some? ps)
+      (let [entry (method-overload-entry cls (:member f) acs)]
+        (assoc (invoke (if (string? entry) (assoc f :entry entry) f) args) :arg-casts (vec ps)))
+      ;; no overload fits: the Reflector's member when the runtime has one
+      ;; (records-interop.ss register-reflect-entry!)
+      (let [rcs (when cls (reflect-arg-classes ctx args env))
+            entry (when rcs (method-overload-entry cls (:member f) rcs))]
+        (invoke (if (string? entry) (assoc f :entry entry) f) args)))))
+;; The jolt.host procedure a resolved instance call goes through instead of the
+;; method by name, receiver first (records-interop.ss
+;; method-instance-overload-entry), or nil.
+(defn host-call-entry [ctx cls method args env]
+  (when cls
+    (let [e (method-instance-overload-entry cls method (mapv #(arg-jclass ctx % env) args))]
+      (when (string? e) e))))
+(defn host-call-arg-casts [ctx cls method args env]
+  (when cls
+    (let [ps (method-param-classes cls method (mapv #(arg-jclass ctx % env) args))]
+      ;; (.m x ...) is (. x m ...) to the reference, which names the dot
+      (cond (true? ps) (analysis-error-iae :analyze/ambiguous-method
+                                           (str "More than one matching method found: " method)
+                                           (symbol "."))
+            (some? ps) (vec ps)))))
+;; The class of a constant: a constant collection is the JVM's ConstantExpr,
+;; typed by its concrete class.
+(defn- const-jclass [v]
+  (cond (string? v) "java.lang.String" (keyword? v) "clojure.lang.Keyword"
+        (vector? v) "clojure.lang.PersistentVector"
+        (set? v) "clojure.lang.PersistentHashSet" :else nil))
+;; (jolt.host/static-member "C" "m") with constant arguments
+(defn- static-member-call? [f args]
+  (and (= :var (:op f)) (= "jolt.host" (str (:ns f))) (= "static-member" (str (:name f)))
+       (every? #(= :const (:op %)) args)))
+(defn- invoke-jclass [ctx node env]
+  (let [f (:fn node)]
+    (cond
+      (= :host-static (:op f))
+      (call-return-class ctx (tag-class ctx (:class f)) (:member f) true (:args node) env)
+      ;; (Class/member) with no arguments: a static field or a no-arg static
+      ;; method, decided at run time (jolt.host/static-member)
+      (static-member-call? f (:args node))
+      (let [[c m] (map :val (:args node))]
+        (when (and (string? c) (string? m)) (call-return-class ctx (tag-class ctx c) m true [] env)))
+      :else
+      (let [c (invoke-jvm-class f)]
+        (when (and (string? c) (not= c "Object")) (tag-class ctx c))))))
+;; IfExpr: both branches typed, and the same class, or one null and the other
+;; not a primitive; the then branch's class unless it is null. A primitive
+;; result is left untyped here, as node-jclass types no primitive.
+(defn- if-jclass [t e]
+  (when (and t e)
+    (let [c (cond (= t e) t
+                  (and (= t "null") (not (jvm-prims e))) e
+                  (and (= e "null") (not (jvm-prims t))) t)]
+      (when-not (jvm-prims c) c))))
+;; The class the JVM compiler gives an expression, "null" for one it types as
+;; null (a nil literal, or a let, do or if that ends in one), or nil.
+;; A collection literal's class: one with an element computed at run time is a
+;; VectorExpr/SetExpr/MapExpr, typed by its interface; all-constant elements make
+;; it the reader's own value, a ConstantExpr (a map of up to eight entries an
+;; array map).
+(defn- coll-literal-jclass [node]
+  (let [const? #(= :const (:op %))]
+    (case (:op node)
+      :vector (if (every? const? (:items node))
+                "clojure.lang.PersistentVector" "clojure.lang.IPersistentVector")
+      :set (if (every? const? (:items node))
+             "clojure.lang.PersistentHashSet" "clojure.lang.IPersistentSet")
+      :map (if (every? (fn [[k v]] (and (const? k) (const? v))) (:pairs node))
+             (if (<= (count (:pairs node)) 8)
+               "clojure.lang.PersistentArrayMap" "clojure.lang.PersistentHashMap")
+             "clojure.lang.IPersistentMap"))))
+(defn node-jclass [ctx node env]
+  (case (:op node)
+    :local (get (:jclasses env) (:name node))
+    :host-new (tag-class ctx (:class node))
+    :const (if (nil? (:val node)) "null" (const-jclass (:val node)))
+    ;; LetExpr is its body's class; the let's own locals are left untyped
+    ;; rather than read from the outer env, where the same names may mean others
+    :let (node-jclass ctx (:body node)
+                      (update env :jclasses #(apply dissoc % (map first (:bindings node)))))
+    :if (if-jclass (arg-jclass ctx (:then node) env) (arg-jclass ctx (:else node) env))
+    (:vector :set :map) (coll-literal-jclass node)
+    ;; a fn is its AFunction, which 1.12 adapts to a functional interface
+    :fn "clojure.lang.AFunction"
+    :quote (when (form-list? (:form node)) "clojure.lang.PersistentList")
+    :bigdec "java.math.BigDecimal"
+    :do (node-jclass ctx (:ret node) env)
+    :host-call (memo :nj node #(call-return-class ctx (:target-class node) (:method node) false
+                                                (:args node) env))
+    :invoke (memo :nj node #(invoke-jclass ctx node env))
+    nil))
+;; The class a (.method target ...) call's target has: its ^Tag, else what the
+;; analyzed target node is known to be.
+(defn host-call-target-class [ctx raw target env]
+  (let [m (cond (form-sym? raw) (form-sym-meta raw)
+                (form-list? raw) (form-coll-meta raw)
+                :else nil)
+        tag (when (map? m) (get m :tag))]
+    (if tag
+      (tag-class ctx tag)
+      (let [c (node-jclass ctx target env)] (when-not (= c "null") c)))))
+;; A let or loop local's class from its init: a nil gives the local the null
+;; type, which picks an overload as the literal would (String/valueOf of such a
+;; local is the char[] one).
+(defn init-jclass [ctx init env] (node-jclass ctx init env))
+(defn add-jclass [env nm c]
+  (if c (assoc env :jclasses (assoc (:jclasses env) nm c)) env))
+
+;; --- the JVM type of an argument ---------------------------------------------
+;; What the JVM compiler types an expression as when it picks a method for it:
+;; a class, a primitive ("double" for (* x 2.0)), "null", nil for an Object, or
+;; :unknown when jolt cannot say what the JVM would. A static call no overload
+;; fits reaches the Reflector on the JVM, which picks by the arguments' runtime
+;; classes; it takes the Reflector's member here (reflect-arg-classes) unless
+;; an argument is :unknown, since the JVM may have typed that one a primitive
+;; and resolved the call statically ((Float/valueOf d) for a double d).
+;; Where the JVM compiler leaves an expression an Object, so does this.
+(def ^:private cast-jtypes
+  {"jolt-double" "double" "jolt-long-cast" "long" "jolt-int-cast" "int"
+   "jolt-float" "float" "jolt-byte-cast" "byte" "jolt-short-cast" "short"
+   "jolt-char" "char" "jolt-unchecked-long" "long" "jolt-unchecked-int" "int"
+   "jolt-unchecked-float" "float"})
+;; clojure.core fns the JVM compiler inlines to a clojure.lang.Numbers static:
+;; at two arguments, folded left past two, and at one
+(def ^:private numbers-nary
+  {"+" "add" "+'" "addP" "-" "minus" "-'" "minusP" "*" "multiply" "*'" "multiplyP"
+   "/" "divide" "max" "max" "min" "min"})
+(def ^:private numbers-binary
+  {"quot" "quotient" "rem" "remainder" "unchecked-add" "unchecked_add"
+   "unchecked-subtract" "unchecked_minus" "unchecked-multiply" "unchecked_multiply"})
+(def ^:private numbers-unary
+  {"-" "minus" "-'" "minusP" "inc" "inc" "inc'" "incP" "dec" "dec" "dec'" "decP"
+   "abs" "abs" "unchecked-inc" "unchecked_inc" "unchecked-dec" "unchecked_dec"
+   "unchecked-negate" "unchecked_minus"})
+;; the other inlines whose result the JVM types the same whatever the arguments:
+;; name -> {arity type}
+(def ^:private core-inline-jtypes
+  (merge
+   (zipmap ["count" "alength"] (repeat {1 "int"}))
+   (zipmap ["compare"] (repeat {2 "int"}))
+   (zipmap ["unchecked-add-int" "unchecked-subtract-int" "unchecked-multiply-int"
+            "unchecked-divide-int" "unchecked-remainder-int"] (repeat {2 "int"}))
+   (zipmap ["unchecked-inc-int" "unchecked-dec-int" "unchecked-negate-int" "int"
+            "unchecked-int"] (repeat {1 "int"}))
+   (zipmap ["double" "unchecked-double"] (repeat {1 "double"}))
+   (zipmap ["float" "unchecked-float"] (repeat {1 "float"}))
+   (zipmap ["long" "unchecked-long" "bit-not"] (repeat {1 "long"}))
+   (zipmap ["bit-shift-left" "bit-shift-right" "unsigned-bit-shift-right"] (repeat {2 "long"}))
+   (zipmap ["char" "unchecked-char"] (repeat {1 "char"}))
+   (zipmap ["byte" "unchecked-byte"] (repeat {1 "byte"}))
+   (zipmap ["short" "unchecked-short"] (repeat {1 "short"}))
+   (zipmap ["boolean" "NaN?" "infinite?" "reduced?" "zero?" "pos?" "neg?" "nil?"] (repeat {1 "boolean"}))
+   (zipmap ["=" "==" "<" "<=" ">" ">=" "identical?"] (repeat {2 "boolean"}))
+   {"num" {1 "java.lang.Number"}}
+   ;; the primitive array constructors inline to Numbers.double_array and its
+   ;; kin, which return the typed array: (aget (double-array xs) i) is a double
+   (into {} (map (fn [[nm c]] [nm {1 c 2 c}])
+                 [["double-array" "[D"] ["float-array" "[F"] ["long-array" "[J"]
+                  ["int-array" "[I"] ["short-array" "[S"] ["byte-array" "[B"]
+                  ["char-array" "[C"] ["boolean-array" "[Z"]]))))
+(def ^:private bit-nary #{"bit-and" "bit-or" "bit-xor" "bit-and-not"})
+(def ^:private array-components
+  {"[D" "double" "[F" "float" "[J" "long" "[I" "int" "[S" "short" "[B" "byte"
+   "[C" "char" "[Z" "boolean"})
+
+;; any keyword: :unknown or a recur
+(defn- some-unknown? [ts] (some keyword? ts))
+;; A ^tag: a primitive's name, a class jolt resolves, or :unknown.
+(defn- tag-jtype [ctx tag]
+  (let [s (cond (form-sym? tag) (form-sym-name tag) (symbol? tag) (name tag) (string? tag) tag)]
+    (cond (jvm-prims s) s
+          :else (or (tag-class ctx tag) :unknown))))
+;; Numbers.<m> at these argument types, as getMatchingParams picks it; no
+;; overload fitting is a reflective call, an Object.
+(defn- numbers-jtype [m ts]
+  (if (some-unknown? ts)
+    :unknown
+    (let [r (method-return-class "clojure.lang.Numbers" m true ts)] (when (string? r) r))))
+;; A method call's result: the one overload the arguments pick and the class it
+;; returns; a reflective call (registered overloads, none fitting) is an Object;
+;; a method the signature table does not have, or whose primitive result it
+;; does not record, is :unknown.
+(defn- method-jtype [cls method static? ts]
+  (if (some-unknown? ts)
+    :unknown
+    (let [ps (method-param-classes cls method ts static?)]
+      (cond (true? ps) :unknown
+            (some? ps) (let [r (method-return-class cls method static? ts)]
+                         (if (string? r) r :unknown))
+            (method-sig-registered? cls method static? (count ts)) nil
+            :else :unknown))))
+(defn- args-jtypes [ctx args env] (mapv #(jvm-type ctx % env) args))
+(defn- core-invoke-jtype [ctx node nm args env]
+  (let [n (count args)
+        ts #(args-jtypes ctx args env)]
+    (cond
+      (and (>= n 2) (numbers-nary nm))
+      (let [[a b & more] (ts) m (numbers-nary nm)]
+        (reduce (fn [t x] (numbers-jtype m [t x])) (numbers-jtype m [a b]) more))
+      (and (= n 2) (numbers-binary nm)) (numbers-jtype (numbers-binary nm) (ts))
+      (and (= n 1) (numbers-unary nm)) (numbers-jtype (numbers-unary nm) (ts))
+      (and (>= n 2) (bit-nary nm)) "long"
+      (get-in core-inline-jtypes [nm n]) (get-in core-inline-jtypes [nm n])
+      (jvm-boolean-prim? node env) "boolean"
+      ;; RT.aget: the component of an array the compiler knows, else reflective
+      (and (= nm "aget") (= n 2))
+      (let [a (jvm-type ctx (first args) env)]
+        (if (keyword? a) :unknown (get array-components a)))
+      ;; a helper jolt's own macros expand to has no JVM expansion to compare
+      (or (= "__" (subs nm 0 (min 2 (count nm))))
+          (:private (meta (find-var (symbol "clojure.core" nm)))))
+      :unknown
+      :else nil)))
+;; InvokeExpr of a var: the arglist's :tag at this arity (a ^double arglist is
+;; a primitive invoke), else the var's :tag (node-jclass has the class ones).
+(defn- var-invoke-jtype [ctx f n]
+  (let [ns (str (:ns f))]
+    (if (= "jolt." (subs ns 0 (min 5 (count ns))))
+      :unknown
+      (let [m (meta (find-var (symbol ns (str (:name f)))))
+            al (some #(when (and (vector? %) (= n (count %)) (not (some #{'&} %))) %)
+                     (:arglists m))
+            st (some-> al meta :tag)
+            vt (invoke-jvm-class f)]
+        (cond st (tag-jtype ctx st)
+              (or (nil? vt) (= vt "Object")) nil
+              :else :unknown)))))
+;; (Class/member) with no arguments: the field's or no-arg method's type, a
+;; primitive included ((System/currentTimeMillis) is a long)
+(defn- static-member-jtype [ctx args]
+  (let [[c m] (map :val args) cls (when (and (string? c) (string? m)) (tag-class ctx c))]
+    (if cls (method-jtype cls m true []) :unknown)))
+(defn- invoke-jtype [ctx node env]
+  (let [f (:fn node) args (:args node)]
+    (case (:op f)
+      :var (cond (static-member-call? f args) (static-member-jtype ctx args)
+                 (= "clojure.core" (str (:ns f))) (core-invoke-jtype ctx node (str (:name f)) args env)
+                 :else (var-invoke-jtype ctx f (count args)))
+      :host-static (let [cls (tag-class ctx (:class f))]
+                     (if cls (method-jtype cls (:member f) true (args-jtypes ctx args env)) :unknown))
+      ;; a local, a keyword, a fn: an InvokeExpr with no tag
+      nil)))
+(defn- host-call-jtype [ctx node env]
+  (let [t (or (:target-class node) (jvm-type ctx (:target node) env))]
+    (cond (keyword? t) :unknown
+          ;; untyped, null or primitive: reflective, an Object
+          (or (nil? t) (= t "null") (jvm-prims t)) nil
+          :else (method-jtype t (:method node) false (args-jtypes ctx (:args node) env)))))
+;; IfExpr: both branches typed, and the same, or one null and the other not a
+;; primitive; a recur branch takes the other's type. Anything else is an Object.
+(defn- if-jtype [t e]
+  (cond (= t :recur) e
+        (= e :recur) t
+        (or (keyword? t) (keyword? e)) :unknown
+        (and (string? t) (string? e))
+        (cond (= t e) t
+              (and (= t "null") (not (jvm-prims e))) e
+              (and (= e "null") (not (jvm-prims t))) t)
+        :else nil))
+;; What a local's binding records in :jlocals (analyzer analyze-bindings): its
+;; tag's type, or its init to type when asked, memoized.
+(defn binding-jlocal [ctx bsym init env]
+  (let [m (form-sym-meta bsym) tag (when m (get m :tag))]
+    (if tag (tag-jtype ctx tag) {:init init :env env :memo (volatile! nil)})))
+(defn add-jlocal [env nm j] (assoc env :jlocals (assoc (:jlocals env) nm j)))
+(defn- local-jtype [ctx nm env]
+  (let [j (get (:jlocals env) nm)
+        t (cond (string? j) j
+                (keyword? j) j
+                (:tag j) (do (when-let [s (:seen j)] (vreset! s true)) (:tag j))
+                (map? j) (let [v (:memo j)]
+                           (or @v (vreset! v (let [t (jvm-type ctx (:init j) (:env j))]
+                                              (if (nil? t) :object t))))))]
+    (if (= t :object) nil t)))
+(defn- var-ref-jtype [ctx node]
+  (let [v (find-var (symbol (str (:ns node)) (str (:name node))))
+        tag (some-> v meta :tag)]
+    (cond (nil? v) :unknown
+          (nil? tag) nil
+          :else (let [t (tag-jtype ctx tag)] (when-not (jvm-prims t) t)))))
+(defn jvm-type [ctx node env]
+  (if (:jtag node)
+    :unknown
+    (case (:op node)
+      :local (or (get (:jclasses env) (:name node)) (local-jtype ctx (:name node) env))
+      ;; VarExpr: an Object, or the var's class :tag. Never a primitive: a var
+      ;; holds a boxed value, so a ^double var still reaches a call boxed.
+      :var (var-ref-jtype ctx node)
+      :const (let [v (:val node) c (const-jvm-class v)]
+               (cond (= :null c) "null" (string? c) c :else (const-jclass v)))
+      :if (if-jtype (jvm-type ctx (:then node) env) (jvm-type ctx (:else node) env))
+      :do (jvm-type ctx (:ret node) env)
+      :let (jvm-type ctx (:body node)
+                     (reduce (fn [e [nm init]]
+                               (add-jlocal (update e :jclasses dissoc nm) nm
+                                           {:init init :env e :memo (volatile! nil)}))
+                             env (:bindings node)))
+      :coerce (if-let [c (:cast-fn node)] (get cast-jtypes c :unknown) (jvm-type ctx (:expr node) env))
+      :invoke (memo :jt node #(or (node-jclass ctx node env) (invoke-jtype ctx node env)))
+      :host-call (memo :jt node #(host-call-jtype ctx node env))
+      :recur :recur
+      ;; a loop or try as an argument compiles as a call to a fn: an Object
+      (:loop :try :fn :throw) nil
+      (:vector :set :map :quote :bigdec :host-new) (node-jclass ctx node env)
+      :unknown)))
+;; The classes a static call no overload fits reflects on, a primitive as its
+;; box and an Object or a null as an Object, or nil when an argument's type is
+;; :unknown.
+(def ^:private jvm-boxes
+  {"long" "java.lang.Long" "double" "java.lang.Double" "int" "java.lang.Integer"
+   "float" "java.lang.Float" "char" "java.lang.Character" "boolean" "java.lang.Boolean"
+   "short" "java.lang.Short" "byte" "java.lang.Byte"})
+(defn- reflect-arg-classes [ctx args env]
+  (let [ts (mapv #(or (node-jclass ctx % env) (jvm-type ctx % env)) args)]
+    (when-not (some #(#{:unknown :recur} %) ts)
+      (mapv #(cond (or (nil? %) (= % "null")) "java.lang.Object" (jvm-prims %) (get jvm-boxes %)
+                   :else %) ts))))
+
+;; --- loop locals the JVM types a primitive ------------------------------------
+;; LetExpr compiles a loop whose local starts as a primitive long or double (an
+;; int or float init widened) with that local primitive, and, when a recur
+;; passes it something that is not (an Object, a double for a long), compiles
+;; the loop again with it boxed, a Number, until no recur mismatches. jolt does
+;; the same for the typing above: ANALYZE (the body under an env) runs with the
+;; locals primitive, and again with the mismatched ones Numbers, only when the
+;; body asked a local's type. note-recur! records each recur's argument types.
+(def ^:private loop-prims {"long" "long" "int" "long" "double" "double" "float" "double"})
+(def ^:private recur-fits
+  {"long" #{"long" "int" "short" "char" "byte"} "double" #{"double" "float"}})
+(defn note-recur! [ctx env args]
+  (let [[target cell] (:jloop env)]
+    (when (and cell (= target (:recur env)))
+      (vswap! cell conj (fn [] (mapv #(jvm-type ctx % env) args))))))
+;; The candidates some recur passes a mismatched type for, added to BOXED: one
+;; it cannot type stays :unknown, any other mismatch boxes it as a Number.
+(defn- recur-mismatches [boxed cands recur-types]
+  (reduce (fn [m ts]
+            (reduce (fn [m [i nm p]]
+                      (let [t (nth ts i)]
+                        (cond (contains? m nm) m
+                              (keyword? t) (assoc m nm :unknown)
+                              (contains? (recur-fits p) t) m
+                              :else (assoc m nm "java.lang.Number"))))
+                    m cands))
+          boxed recur-types))
+(defn loop-body [ctx names env analyze]
+  (let [cands (keep-indexed
+               (fn [i nm]
+                 (when (map? (get (:jlocals env) nm))
+                   (when-let [p (loop-prims (local-jtype ctx nm env))] [i nm p])))
+               names)]
+    (if (empty? cands)
+      (analyze env)
+      (loop [boxed {}]
+        (let [seen (volatile! false) recurs (volatile! [])
+              e (reduce (fn [e [_ nm p]] (add-jlocal e nm (or (get boxed nm) {:tag p :seen seen})))
+                        (assoc env :jloop [(:recur env) recurs]) cands)
+              node (analyze e)
+              m (if @seen (recur-mismatches boxed cands (map #(%) @recurs)) boxed)]
+          (if (= m boxed) node (recur m)))))))
+
 ;; The resolved record ctor-key ("ns/->Name") for a ^Type param hint, or nil.
 ;; Unlike hint-of (which collapses any record hint to the coarse :struct guard-
 ;; skip marker), this carries the SPECIFIC record type — cross-namespace aware —
@@ -194,6 +639,66 @@
     (if (= s "int") :long (tag->nkind t))))
 (defn- nhint-of [ctx sym]
   (let [m (form-sym-meta sym)] (when m (tag->pnkind (get m :tag)))))
+
+;; A let/loop binding with a primitive numeric :tag whose init the JVM compiles
+;; to a primitive -- a long or double literal, a primitive local, an inline or a
+;; method with a primitive result -- answers the kind it is cast to at the
+;; binding: :long for long/int/short/byte, :double for double/float. The JVM
+;; refuses every such binding ("Can't type hint a local with a primitive
+;; initializer"); jolt does what the hint says, once, so every use of the local
+;; sees the cast value (known-divergences.edn). Only what jvm-type types as the
+;; reference does counts; an init it cannot type is an Object there, whose hint
+;; casts at each arithmetic use instead (binding-unbox-kind).
+(def ^:private prim-tag-kinds
+  {"long" :long "int" :long "short" :long "byte" :long "double" :double "float" :double})
+;; Any other tag over such an init -- a class, ^char, ^boolean, a name that
+;; resolves to nothing -- answers :refuse: there is no cast it could mean, and
+;; the analyzer refuses the binding as the JVM does.
+;; A let/loop local with a numeric hint over an Object init is not primitive
+;; there, though jvm-type answers its hint (it is the one :dcasts holds and
+;; :pcasts, the binding casts, does not).
+(defn- boxed-hinted-local? [init env]
+  (and (= :local (:op init))
+       (contains? (:dcasts env) (:name init))
+       (not (contains? (:pcasts env) (:name init)))))
+(defn prim-init-cast-kind [ctx bsym init env]
+  (when (form-sym? bsym)
+    (let [t (get (form-sym-meta bsym) :tag)]
+      (when (and (some? t) (not (boxed-hinted-local? init env))
+                 (contains? jvm-prims (jvm-type ctx init env)))
+        (or (get prim-tag-kinds (cond (form-sym? t) (form-sym-name t) (string? t) t :else nil))
+            :refuse)))))
+
+;; (long v) / (double v) of a primitive init: the cast's own value when the init
+;; is a literal it accepts, else the cast, to run (and raise) as (long v) does.
+;; :refuse throws the JVM's compile error (prim-init-cast-kind).
+(defn prim-cast-node [kind init]
+  (when (= kind :refuse)
+    (let [msg "Can't type hint a local with a primitive initializer"]
+      (throw (ex-info msg {:jolt.error/kind :analyze/invalid-binding}
+                      (UnsupportedOperationException. msg)))))
+  (let [v (when (= :const (:op init)) (:val init))
+        folded (when (number? v)
+                 (try (if (= kind :long) (long v) (double v)) (catch Throwable _ nil)))]
+    (if (some? folded)
+      (const folded)
+      (coerce-node kind init (if (= kind :long) "jolt-long-cast" "jolt-double")))))
+
+;; The primitive a let/loop binding's reads unbox to, :double or :long, or nil.
+;; On the JVM a ^double or ^long hint on such a local does not convert the value
+;; it holds -- (str x), (identity x) and (class x) see what the init answered --
+;; but each primitive arithmetic use unboxes it (RT.doubleCast / RT.longCast of
+;; an Object). A binding with no tag whose init is exactly such a local takes
+;; that local's class (LocalBinding.getJavaClass falls back to the init's), so
+;; (let [y x] (* y y)) unboxes too. The analyzer marks every reference that
+;; resolves to THIS binding (:dcast <kind> on the :local node), so a later
+;; unhinted rebinding of the name is not cast and a later binding's init that
+;; reads it is; jolt.passes.numeric casts the marked uses (dcast-args).
+(defn binding-unbox-kind [ctx bsym init]
+  (when (form-sym? bsym)
+    (if (some? (get (form-sym-meta bsym) :tag))
+      (let [k (nhint-of ctx bsym)] (when (or (= k :double) (= k :long)) k))
+      (when (= :local (get init :op)) (get init :dcast)))))
 
 ;; A primitive ARRAY hint on a param. Drives the aget/aset fast paths
 ;; (jolt.passes.numeric):
@@ -362,7 +867,10 @@
         (conj-hint :uphints nm (when (and ph (not proven?)) ph))
         (conj-hint :nhints nm nh)
         (conj-hint :ahints nm ah)
-        (conj-hint :dhints nm dh))))
+        (conj-hint :dhints nm dh)
+        (conj-hint :jclasses nm (sym-tag-class ctx p))
+        (conj-hint :jlocals nm (let [m (form-sym-meta p) t (when m (get m :tag))]
+                                 (when t (tag-jtype ctx t)))))))
 
 (defn- rest-param-name [r]
   (when-not (form-sym? r)
@@ -378,7 +886,7 @@
   ;; same for the hints a program wrote, which the optimizing passes turn into a
   ;; type test on the param (jolt.passes.types guard-declared-records).
   (loop [i 0 acc {:fixed [] :rest nil :hints [] :phints [] :uphints [] :nhints []
-                  :ahints [] :dhints []}]
+                  :ahints [] :dhints [] :jclasses [] :jlocals []}]
     (if (< i (count pvec))
       (let [p (nth pvec i)]
         (when-not (form-sym? p)

@@ -188,6 +188,7 @@
 ;; Buffer <-> jolt byte-array block moves, by byte index into the buffer — the
 ;; seam zip-base.ss and charset-coding.ss share with get/put below.
 (define (nb-array-octets a)
+  (when (jolt-nil? a) (throw-null-array "array"))
   (or (nb-host-bytes a)
       (jolt-throw (jolt-host-throwable "java.lang.ClassCastException"
                                        "java.nio.ByteBuffer: the argument is not a byte[]"))))

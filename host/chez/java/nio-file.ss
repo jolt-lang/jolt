@@ -1268,7 +1268,7 @@
   (let ((a (win32-file-attributes fp))
         (create (win32-create-file-w)) (close (win32-close-handle)) (ioctl (win32-device-io-control-out)))
     (and a (not (= 0 (bitwise-and a win32-FILE-ATTRIBUTE-REPARSE-POINT))) create close ioctl
-         (let ((h (win32-with-wstr fp
+         (let ((h (win32-with-path-wstr fp
                     (lambda (w) (create w 0 win32-FILE-SHARE-ALL 0 win32-OPEN-EXISTING
                                         (bitwise-ior win32-FILE-FLAG-BACKUP-SEMANTICS
                                                      win32-FILE-FLAG-OPEN-REPARSE-POINT)
@@ -1348,7 +1348,8 @@
 ;; SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE, dropped and retried when the
 ;; system answers ERROR_INVALID_PARAMETER (one too old to know it), as the JDK's
 ;; native CreateSymbolicLink does. A drive-relative target ("C:x") is refused, as
-;; there.
+;; there. Only the link is a path Win32 opens: the target is stored as written,
+;; and read back the same way, so it is passed as it is.
 (define-win32-proc win32-create-symbolic-link-w
   "kernel32.dll" "CreateSymbolicLinkW" (void* void* unsigned-32) unsigned-8)
 (define (nio-win32-create-symlink! l target shown)
@@ -1365,7 +1366,7 @@
            (resolved (if (or drive? rooted? (not (string? parent))) t (string-append parent "\\" t)))
            (flags (if (file-directory? resolved) 1 0))
            (call (lambda (fl)
-                   (win32-with-wstr l
+                   (win32-with-path-wstr l
                      (lambda (wl)
                        (win32-with-wstr t
                          (lambda (wt)
@@ -1434,6 +1435,13 @@
         (cons "SYNC"              (make-oopt 'sync))
         (cons "DSYNC"             (make-oopt 'dsync))))
 (register-enum-class! "java.nio.file.attribute.PosixFilePermission" pfp-constants)
+;; java.net.StandardProtocolFamily, which ServerSocketChannel/open and
+;; SocketChannel/open take (jolt.socket). Declared here rather than in jolt.socket
+;; because an enum is a host model; jolt.socket reads a constant by its name.
+(register-enum-class! "java.net.StandardProtocolFamily"
+  (list (cons "INET"  (make-jhost "protocol-family" 'inet))
+        (cons "INET6" (make-jhost "protocol-family" 'inet6))
+        (cons "UNIX"  (make-jhost "protocol-family" 'unix))))
 
 ;; copy / move honor REPLACE_EXISTING; write honors APPEND. newOutputStream's
 ;; options need a fuller mapping because CREATE_NEW is an atomic filesystem
@@ -2323,7 +2331,7 @@
          (access (bitwise-ior (if (on? 'read) win32-GENERIC-READ 0) (if write? win32-GENERIC-WRITE 0))))
     (unless (and create close)
       (throw-jvm 'UnsupportedOperationException "FileChannel needs CreateFileW"))
-    (let-values (((h err) (win32-with-wstr fp
+    (let-values (((h err) (win32-with-path-wstr fp
                             (lambda (w)
                               (fc-win32-call (lambda (h) (not (= h win32-INVALID-HANDLE-VALUE)))
                                 (lambda () (create w access win32-FILE-SHARE-ALL 0 disposition flags 0)))))))
@@ -2837,6 +2845,29 @@
                                   (fc-native-close! native)))))
                           stuck)))))))
   jolt-nil)
+(define-win32-proc win32-flush-file-buffers "kernel32.dll" "FlushFileBuffers" (iptr) int)
+
+;; force the open descriptor, including when its pathname has been replaced.
+;; fsync also satisfies force(false), which permits writing metadata.
+(define (fc-force self metadata?)
+  (jolt-with-mutex (fc-mutex self)
+    (fc-ensure-open! self)
+    (let ((native (fc-native-of self)))
+      (if (nio-windows?)
+          (when (fc-writable? self)
+            (let ((flush (win32-flush-file-buffers)))
+              (unless flush (throw-jvm 'UnsupportedOperationException "FlushFileBuffers unavailable"))
+              (let-values (((r err) (fc-win32-call win32-ok? (lambda () (flush native)))))
+                (unless (win32-ok? r) (throw-jvm 'IOException (win32-error-message err))))))
+          (begin
+            (unless c-fsync (throw-jvm 'UnsupportedOperationException "fsync unavailable"))
+            (let retry ()
+              (let-values (((r err) (io-call+errno (c-fsync native))))
+                (cond ((>= r 0) (void))
+                      ((= err 4) (retry)) ; EINTR
+                      (else (throw-jvm 'IOException (fc-posix-error-message err))))))))))
+  jolt-nil)
+
 (define (fc-size self)
   (fc-ensure-open! self)
   ((vector-ref (fc-ops) 6) (fc-native-of self) (fc-path self)))
@@ -2849,7 +2880,8 @@
         (cons "lock" (case-lambda
                        ((self) (fc-lock self 0 #x7FFFFFFFFFFFFFFF #f))
                        ((self position size shared?) (fc-lock self position size shared?))))
-        (cons "size" fc-size)))
+        (cons "size" fc-size)
+        (cons "force" fc-force)))
 (hashtable-set! jhost-tag->fqn "file-channel" "sun.nio.ch.FileChannelImpl")
 (let ((prev jolt-close))
   (set! jolt-close (lambda (x)
@@ -3758,7 +3790,7 @@
 ;; GetFileAttributesW, or the error as the JDK raises it
 (define (win32-dos-bits fp shown follow?)
   (let ((path (win32-attr-path fp follow?)) (get (win32-get-file-attributes-w)))
-    (win32-with-wstr path
+    (win32-with-path-wstr path
       (lambda (w)
         (let-values (((a err) (fc-win32-call (lambda (a) (not (= a win32-INVALID-FILE-ATTRIBUTES)))
                                              (lambda () (get w)))))
@@ -3770,7 +3802,7 @@
          (new (if on? (bitwise-ior old flag) (bitwise-and old (bitwise-not flag)))))
     (unless (= new old)
       (let ((set (win32-set-file-attributes-w)))
-        (win32-with-wstr path
+        (win32-with-path-wstr path
           (lambda (w)
             (let-values (((r err) (fc-win32-call win32-ok? (lambda () (set w new)))))
               (unless (win32-ok? r) (fc-win32-throw shown err)))))))))
@@ -3785,7 +3817,7 @@
   (string-append s ":" (npath-string-of name)))
 (define (win32-open-handle path access disposition flags shown)
   (let ((create (win32-create-file-w)))
-    (win32-with-wstr path
+    (win32-with-path-wstr path
       (lambda (w)
         (let-values (((h err) (fc-win32-call (lambda (h) (not (= h win32-INVALID-HANDLE-VALUE)))
                                              (lambda () (create w access win32-FILE-SHARE-READ-WRITE-DELETE 0
@@ -3845,7 +3877,7 @@
                     (loop (+ off (win32-u32 did)))))))))))))
 (define (win32-ads-delete fp shown name)
   (let ((del (win32-delete-file-w)) (s (win32-ads-join shown name)))
-    (win32-with-wstr (win32-ads-join fp name)
+    (win32-with-path-wstr (win32-ads-join fp name)
       (lambda (w)
         (let-values (((r err) (fc-win32-call win32-ok? (lambda () (del w)))))
           (unless (win32-ok? r) (fc-win32-throw s err)))))))
@@ -3867,8 +3899,12 @@
                            ((char=? (car cs) #\:) (loop (cdr cs) '() (cons (list->string (reverse cur)) acc)))
                            (else (loop (cdr cs) (cons (car cs) cur) acc))))))
         (if (> (length parts) 1) (cadr parts) "")))
-    (let-values (((h err) (fc-win32-call (lambda (h) (not (= h win32-INVALID-HANDLE-VALUE)))
-                                         (lambda () (win32-with-wstr fp (lambda (w) (first w 0 data 0)))))))
+    ;; fc-win32-call inside the wide copy's extent, so that nothing (freeing the
+    ;; copies) runs between FindFirstStreamW and the GetLastError that reads it
+    (let-values (((h err) (win32-with-path-wstr fp
+                            (lambda (w)
+                              (fc-win32-call (lambda (h) (not (= h win32-INVALID-HANDLE-VALUE)))
+                                             (lambda () (first w 0 data 0)))))))
       (cond
         ((not (= h win32-INVALID-HANDLE-VALUE))
          (win32-with-handle* h (win32-find-close)
@@ -3971,7 +4007,7 @@
 ;; PROC runs on its address and it is freed after
 (define (win32-with-file-security path shown info proc)
   (let ((get (win32-get-file-security-w)) (needed (make-bytevector 4 0)))
-    (win32-with-wstr path
+    (win32-with-path-wstr path
       (lambda (w)
         (let-values (((r err) (fc-win32-call win32-ok? (lambda () (get w info 0 0 needed)))))
           (when (and (not (win32-ok? r)) (not (= err 122))) (fc-win32-throw shown err))
@@ -4036,7 +4072,7 @@
       (lambda ()
         ((win32-initialize-sd) sd 1)
         (fill! sd)
-        (win32-with-wstr (win32-attr-path fp follow?)
+        (win32-with-path-wstr (win32-attr-path fp follow?)
           (lambda (w)
             (let-values (((r err) (fc-win32-call win32-ok? (lambda () ((win32-set-file-security-w) w info sd)))))
               (unless (win32-ok? r) (fc-win32-throw shown err))))))
@@ -4045,7 +4081,7 @@
 ;; entries are skipped, as the JDK skips them
 (define (win32-set-acl! fp shown follow? entries)
   (let* ((entries (map (lambda (e) (unless (acl-entry? e)
-                                     (zip-class-cast e "java.nio.file.attribute.AclEntry"))
+                                     (jolt-checkcast-fail e "java.nio.file.attribute.AclEntry"))
                          e)
                        (seq->list (jolt-seq entries))))
          (sids (map (lambda (e) (win32-principal-sid-ptr (acl-entry-who e))) entries)))
@@ -4201,7 +4237,7 @@
     (for-each (lambda (x)
                 (cond ((jolt-nil? x) (throw-jvm 'NullPointerException jolt-nil))
                       ((not (and (jhost? x) (string=? (jhost-tag x) tag)))
-                       (zip-class-cast x what))))
+                       (jolt-checkcast-fail x what))))
               xs)
     (acl-ordinal-sort (fold-left (lambda (acc x) (if (memq x acc) acc (cons x acc))) '() xs))))
 (register-host-methods! "acl-entry-builder"
@@ -4256,7 +4292,7 @@
   (if (nio-windows?) (win32-ads-delete (nfp p) (nio-shown p) name) (nio-xattr-delete (nfp p) (nio-shown p) follow? name)))
 ;; read(name, ByteBuffer): into the buffer from its position, answering the count
 (define (nio-user-read-into p follow? name dst)
-  (unless (bb? dst) (zip-class-cast dst "java.nio.ByteBuffer"))
+  (unless (bb? dst) (jolt-checkcast-fail dst "java.nio.ByteBuffer"))
   (when (nb-ro? dst) (throw-jvm 'IllegalArgumentException "Read-only buffer"))
   (let* ((bv (nio-user-bytes p follow? name (max 0 (nb-remaining dst)))) (n (bytevector-length bv)))
     (nb-put dst (na-byte-array bv) 0 n)
@@ -4264,7 +4300,7 @@
 ;; write(name, ByteBuffer): the remaining bytes, the position moved past them
 ;; once written
 (define (nio-user-write-from p follow? name src)
-  (unless (bb? src) (zip-class-cast src "java.nio.ByteBuffer"))
+  (unless (bb? src) (jolt-checkcast-fail src "java.nio.ByteBuffer"))
   (let* ((pos (bb-pos src)) (rem (max 0 (nb-remaining src))) (arr (na-byte-array (make-bytevector rem 0))))
     (nb-get src arr 0 rem)
     (bb-pos! src pos)
@@ -4345,7 +4381,7 @@
 (define (nio-dos-set-bool! p follow? nm value)
   (let ((flag (cond ((string=? nm "readonly") nio-dos-READONLY) ((string=? nm "hidden") nio-dos-HIDDEN)
                     ((string=? nm "system") nio-dos-SYSTEM) (else nio-dos-ARCHIVE))))
-    (unless (boolean? value) (zip-class-cast value "java.lang.Boolean"))
+    (unless (boolean? value) (jolt-checkcast-fail value "java.lang.Boolean"))
     (nio-dos-update! p follow? flag value)))
 (define (nio-dos-view-setter nm)
   (lambda (self v) (nio-dos-set-bool! (nio-xview-path self) (nio-xview-follow? self) nm v) jolt-nil))

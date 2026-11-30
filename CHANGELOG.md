@@ -9,43 +9,585 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **The `Character`, boxed-number and `Float` statics that were still
+  missing.** Each was "No matching field or method":
+  - `Character`: `codePointBefore`, `codePointCount` and `offsetByCodePoints`;
+    `getName` and `codePointOf`; `getDirectionality` and its
+    `DIRECTIONALITY_*` constants, `isMirrored`, `isIdeographic`, the six
+    `isEmoji*` predicates, `isUnicodeIdentifierStart`/`Part` and
+    `isIdentifierIgnorable`; `isJavaLetter`, `isJavaLetterOrDigit`, `isSpace`
+    and `reverseBytes`.
+  - `Double/toHexString`, `Float/toHexString`, `Float/float16ToFloat` and
+    `Float/floatToFloat16`.
+  - `Integer/parseUnsignedInt`, `Long/parseUnsignedLong`, and the
+    system-property reads `Integer/getInteger`, `Long/getLong` and
+    `Boolean/getBoolean`.
+
+  Every overload the JDK has is there, and each unboxes its arguments as the
+  JVM does. The Unicode answers are JDK 21's (Unicode 15.0), checked against it
+  for every code point. The tables live in two shims that load on first
+  reference, so a program that never asks for them pays nothing: the name table
+  is about 125KB compressed.
+
+### Fixed
+
+- **A collection call reaches the overload the JVM picks by the receiver's
+  static class.** A persistent map is both an Iterable and a java.util.Map:
+  `.forEach` on any map receiver was "More than one matching method", where the
+  JVM refuses only a map literal's. An untyped receiver now takes
+  `Iterable.forEach` (a fn gets each entry), a `^java.util.Map` one
+  `Map.forEach` (a fn gets key and value), and a Consumer or BiConsumer that
+  fits only one overload takes it. `Collection.toArray(T[])` fills the array
+  when it is long enough, with a nil after the last element, or a new one of
+  its component class, and `toArray(IntFunction)` uses what the function makes;
+  a nil there is ambiguous when the receiver's class is known and fails reading
+  the array's length otherwise. `(. obj method args)` resolves the same overload
+  as `(.method obj args)`, and a fn passed to a `java.util.function` parameter
+  of a resolved call is adapted to it.
+- Persistent maps refuse `put`, `putAll`, `clear` and `remove` with
+  UnsupportedOperationException, and answer `getOrDefault`, `containsValue`,
+  `putIfAbsent`, `computeIfAbsent` and the other Map defaults as the JDK does,
+  refusing only when they would mutate. They read the method name as a key
+  and answered nil.
+- **An ambiguous overload is a compile error caused by an
+  IllegalArgumentException, as on the JVM.** `(String/join "," nil)`, `(.update
+  crc nil)` and `(let [i (int 3)] (Objects/checkIndex i 5))` raised a bare
+  ExceptionInfo; the diagnostic now carries the IllegalArgumentException the
+  reference's CompilerException wraps, and names the call's head, so
+  `clojure.main/err->msg` reads `Syntax error (IllegalArgumentException)
+  compiling String/join at ...` on both.
+- **An untyped argument that no primitive overload takes is "No matching
+  method", and a long given an int parameter is its intValue.** Character's
+  char/int statics, Math's, Arrays' index arguments, `Objects/checkIndex` and
+  `BigDecimal/valueOf` refused only a nil the way the JVM's Reflector does:
+  `(Character/getType (identity 1.5))` answered 15, `(Character/isDigit
+  (identity "7"))` was a ClassCastException, and `(Character/isLetter (identity
+  4294967393))` answered false where the JVM asks about 97. A correct argument
+  still reaches the member untouched.
+- `Arrays/sort` and `Arrays/stream` over a range check it as the JDK does;
+  `Character/codePointAt` and `String.codePointAt` past the end, and
+  `Character/toString` of a negative int, raise the JDK's messages;
+  `BigDecimal/valueOf` and `bigdec` of NaN or an infinity raise
+  NumberFormatException with its message; an untyped `Objects/checkIndex` takes
+  the int overload, as the Reflector does.
+
+- **`Runtime/totalMemory` stays at or under `maxMemory`, and `freeMemory` under
+  `totalMemory`.** Under a small `JOLT_MAX_HEAP`, `totalMemory` read about 21MB
+  at startup whatever the ceiling (4MB under `JOLT_MAX_HEAP=4m`), because it
+  counted the ~16MB Chez holds beyond its objects at boot (segment tables, the
+  unfilled ends of the image's chunks). Both reports and the heap policy now
+  leave that memory out, and the free memory kept after a collection is sized
+  against the heap without the boot image, which Chez's reserve ratio applies
+  to. Chez takes memory in 2MB chunks, so under a ceiling of a few MB the total
+  is capped at the ceiling, as the JVM's is.
+
+## [0.8.32] - 2026-11-29
+
+`jolt.reload` brings clj-reload in, hot protocol calls are specialized at
+runtime under an untraced `jolt run`, and a call that can never succeed, such as
+`(+ "s" 1)`, is now a compile error. jolt gains Unix-domain sockets and NIO
+socket channels, plus `ForkJoinPool` and `SynchronousQueue`. core.async no
+longer holds an OS thread for a pending `put!` or `take!`: callbacks run on the
+pools core.async 1.9.865 uses, and `alts!` with `:default` registers on every
+port. A def whose value throws is reported at the call that threw, and a class
+hint on a primitive local is refused, both as on the JVM. `-Scp` reads each
+library's `deps.edn` declarations, the AOT cache keeps a separate build for
+each checkout and classpath, and on Windows the caches go under the profile
+folder. `clojure.string` functions, `subs`, the regex searches, `alength` and
+`aclone` answer a nil subject instead of throwing, as `get` does. The rest is
+fixes, mostly from a review of 0.8.31, and speedups: array and shift primitives,
+`class`, keyword lookups on mixed records, and compiling nested fns.
+
+### Added
+
+- **Unix-domain sockets and NIO socket channels** (#1911).
+  `java.net.UnixDomainSocketAddress`, `java.net.StandardProtocolFamily`,
+  `java.nio.channels.ServerSocketChannel` and `SocketChannel` (`open`, `bind`,
+  `accept`, `connect`, `read`/`write` of a `ByteBuffer`, `shutdownInput`/
+  `shutdownOutput`, local and remote addresses), and `Channels/newInputStream`
+  and `newOutputStream` over a socket channel, so `io/reader` and `io/writer`
+  take them. Channels work over `AF_UNIX`, `AF_INET` and `AF_INET6` and park a
+  fiber like a `Socket` does. Semantics follow the JDK: binding a path that
+  exists throws `BindException`, closing a listener leaves its path, a path
+  over `sun_path` (108 bytes on Linux, 104 on macOS) throws "Unix domain path
+  too long", and Linux's abstract namespace is not supported. Channels are
+  blocking only: there is no `Selector`, so `configureBlocking(false)` throws.
+  `jolt.socket.native` gains `af-unix`, `make-sockaddr-un`, `sockaddr-un-path`
+  and `local-path`.
+
+- **Runtime specialization of hot protocol calls (#1861).** Under an untraced
+  `jolt run` (`--no-trace` or `JOLT_TRACE=0`), the mode guarded inlining
+  (#1713) runs in, a protocol call on a record counts its calls and samples
+  which method it reaches. Once a call site in a deftype or `extend` method has seen one type
+  for a while, the method is recompiled from its source with the callee's body
+  inlined behind a guard, and the inlined body reads and writes the callee's
+  fields with no type check. The guard falls back to the ordinary call when
+  the type, the method or the protocol var is redefined. tools.reader's
+  indexing reader reads a char in about two thirds of the time, and the #1713
+  benchmarks (tools.reader `read-string`, rewrite-clj `parse-string`) run
+  10-15% faster. A traced run, the default, never specializes, since the trace
+  reporter does not rebuild an inlined method's frame; `JOLT_SPECIALIZE=0` or
+  `JOLT_GUARDED_INLINE=0` turns it off; `JOLT_SPEC_DEBUG=1` reports each
+  recompile.
+- **`jolt.reload`: clj-reload, built in.** A port of Nikita Prokopov's
+  [clj-reload](https://github.com/tonsky/clj-reload) 1.0.0 (MIT). `init` names
+  the source dirs; `reload` unloads every namespace whose file changed, and
+  everything that depends on it, then loads them back in dependency order.
+  `defonce` and `^:jolt.reload/keep` vars survive a reload (deftype, defrecord
+  and defprotocol included), `^:jolt.reload/no-reload` and `no-unload` opt a
+  namespace out, and the upstream `:clj-reload/...` spellings work too. With no
+  `init`, it watches every source dir on the class path except jolt's own,
+  `.jolt` files included, and reloads the same file `require` would pick when
+  `foo.jolt`, `foo.clj` and `foo.cljc` sit side by side
+  (`JOLT_RELOAD_AUTO_INIT=false` turns auto-init off). clj-reload's own parse,
+  core and keep suites run as a smoke gate, with jolt's additions: 51 tests,
+  all passing.
+- **A call that can never succeed is a compile error.** `(+ "s" 1)`,
+  `(count :a)`, `("s" 1)`, or `(inc x)` where a `(string? x)` test just proved
+  `x` a string, now fails to compile with `:analyze/type-error`, located at the
+  call and saying why it always throws; every such call in the form is listed.
+  Only what the form itself proves feeds it (literals, what core ops return,
+  locals a type test narrowed), never a type hint, a var's value or a caller,
+  so no call that could succeed is rejected, and `make rettype` checks that
+  every rejected call throws at runtime. The JVM compiles such a call and
+  throws only if it runs, so a call in a branch that never runs is refused
+  here; that is recorded as a divergence. A likely mistake that could still be meant is
+  a warning instead (`file:line:col: warning: …`): a mismatch only a `^String`
+  hint claims, `min`/`max` beside an operand that may be NaN, or a call inside a
+  `try` that catches what it throws, as `thrown?` assertions do. `jolt build`
+  prints the warnings, once each, on every build; the REPL, `jolt run` and `-e`
+  keep quiet about them unless `JOLT_CHECK=1`, which also adds the advice-only
+  diagnostics (type hints that do nothing) it used to print on its own. Errors
+  apply everywhere. The check's compile-time cost is within noise on the
+  compile-forms bench, check on vs off; `JOLT_CHECK=0` turns it off.
+- `java.util.concurrent.ForkJoinPool` and `SynchronousQueue`, so promesa's
+  default executor (`ForkJoinPool/commonPool`), `forkjoin-executor` and
+  `cached-executor` start, and `p/future` and `px/submit!` without an explicit
+  executor run. A `ForkJoinPool` is jolt's executor service under that class:
+  `submit`, `execute`, `invokeAll`, `shutdown` and `awaitTermination` work, its
+  daemon workers start as tasks arrive, up to the parallelism, and a
+  `ForkJoinWorkerThreadFactory` names and configures them. The `commonPool` is
+  shared, sized at availableProcessors - 1, and ignores `shutdown`. There is no
+  work stealing and no `ForkJoinTask`, and a worker is a `java.lang.Thread`
+  rather than a `ForkJoinWorkerThread`. `SynchronousQueue` hands each element
+  from a producer to a consumer: `put` waits for a taker, an untimed `offer`
+  succeeds only when one is waiting, and as a collection it is always empty.
+
+### Changed
+
+- **`clojure.string` functions, `subs`, the regex searches, `alength` and
+  `aclone` pun a nil subject**, as `get` and `nth` already do: the transforms,
+  `subs`, `re-find`/`re-matches`/`re-seq` answer nil, `includes?`,
+  `starts-with?` and `ends-with?` answer false, `(alength nil)` is 0 and
+  `(aclone nil)` is nil. The JVM throws `NullPointerException` in all of
+  these; they are recorded as permissive divergences. Only the subject puns:
+  a nil needle, replacement or pattern beside a real string still throws, as
+  do method calls on nil and reads through an array type hint. `aset` on nil
+  now raises `NullPointerException` (it was a `RuntimeException`), and
+  `Arrays/asList` of nil raises instead of answering a one-element list.
+
+- **The heap ceiling leaves out the boot image, as `-Xmx` leaves out code and
+  metaspace.** `JOLT_MAX_HEAP` (and the 25%-of-RAM default) now bounds the
+  program's heap only. It counted Chez's static generation, the compiled
+  runtime and stdlib, which has grown from 60MB in 0.8.12 to 93MB, so
+  `JOLT_MAX_HEAP=256m` left a program ~163MB and a 96m ceiling could not hold
+  the runtime at all. `Runtime/totalMemory`, the `JOLT_GC_LOG` heap figures and
+  the out-of-memory messages leave it out too, so `totalMemory` stays under
+  `maxMemory`. `jolt.host/static-memory-bytes` reports the image's size. A
+  process now uses up to the image's size more memory than it did under the
+  same setting. As with `-Xmx`, a ceiling under 2MB is refused at startup.
+
+### Performance
+
+- **Array and shift primitives that persistent-sorted-set leans on are
+  cheaper.** `System/arraycopy` between two `Object[]` arrays is one block move
+  (100k copies of 32 refs: 32.7 to 5.8 ms), `unsigned-bit-shift-right` skips
+  the 64-bit mask for a nonnegative operand (1M shifts: 30.7 to 6.8 ms),
+  `clojure.lang.RT/aget` and `RT/alength` call the array ops directly instead
+  of going through the variadic core fns, and `ByteArrayOutputStream.size` is
+  O(1) instead of copying the buffered bytes (8192 writes with a size check
+  after each allocated 35 MB, now 0.17 MB).
+
+- **Nested fn literals compile in close to linear time.** Each fn spelled
+  its class name from the root of its path, a dynamic var read walked every
+  binding frame the emitter had pushed per nesting level, and each literal's
+  registered source was checked by rendering both sides to construction text.
+  160 nested immediately-invoked fns took 1.1 s to compile and take 0.24 s;
+  320 took 7.4 s and take 0.7 s.
+  What is left is the registered source text itself, which holds each
+  literal's whole body.
+- **Keyword lookups on mixed record types no longer re-cache on every call.**
+  A `(:k r)` or `(get r :k)` site remembered one record type and replaced it
+  on each miss, so a site that saw two types in turn ran about 5 times slower
+  than a single-type site, and slower than no cache at all. A site now keeps
+  its first type plus up to three more, then stops caching, as Clojure's
+  keyword callsites do: alternating two types went from 68 to 12 ns per
+  lookup.
+- **`(class x)` is about twice as fast.** Each call hashed the class name to
+  find its `Class` object; it is now found by the identity of the name string
+  the type already holds. A `java.io.File`, an `ArrayList` or a `Long` went
+  from ~112 to ~58 ns, and a mix of scalars, collections and host objects
+  from 147 to 63 ns.
+- `jolt.infix`'s `infix`/`$=` give an expression that divides or calls a
+  `Math` function on locals a branch for when every one of those locals is a
+  double: the same prefix form with the locals rebound through `double`, so it
+  compiles to flonum ops instead of generic arithmetic, about 6x faster on a
+  trig-and-power expression. Any other input takes the expansion as before, so
+  longs, ratios and bigints answer as they did.
+- **A type test narrows the local it tests.** In `(if (double? x) (* x x) ...)`
+  the guarded branch now runs Chez flonum ops on `x`, as do `cond` arms and
+  every conjunct of an `and` chain; `string?`, `keyword?` and `number?` type
+  their branch for the optimizing passes too. `double?` is now a native op
+  (the host flonum test), like `nil?`. A dispatch-by-hand kernel ran 40-47%
+  faster (10M calls: 218 to 131 ms; two `double?` tests 320 to 170 ms).
+- **`(double x)` tests for a flonum before calling the cast helper**, as
+  `(long x)` already tests for a fixnum.
+
+### Fixed
+
+- A child process that exits or is destroyed is reaped right away, as the JDK does, instead of staying a zombie until `waitFor` (#1955).
+- A `float` parameter of a Float static (`isNaN`, `isInfinite`, `toString`,
+  `compare`, `floatToIntBits` and the rest) narrows a primitive double
+  unchecked and range-checks a boxed one, as the JVM does:
+  `(Float/isInfinite (double x))` is true for 1e39 where an untyped `x` is
+  "Value out of range for float". A var's value types as an Object and a
+  primitive array constructor as its array, as the JVM compiler has them.
+- **An untyped nil passed to a static whose overloads all take a primitive is
+  "No matching method".** `(Character/isDigit (identity nil))`, `Math/max`,
+  `Math/abs` and their kin raised a NullPointerException from the shim; the
+  JVM's Reflector never matches nil to a primitive parameter and raises an
+  IllegalArgumentException. A static with a single overload at that count still
+  unboxes and raises the NullPointerException, as on the JVM (#1928).
+- A `^Character`-hinted nil passed to `Character/isDigit` and its kin is a
+  NullPointerException: the call resolves to the `char` overload and fails
+  unboxing, as the JVM compiler's does. Statics with one overload unbox their
+  argument the same way, so `(Double/isNaN nil)` and
+  `(Character/isHighSurrogate nil)` throw where they answered false, and
+  `(Character/isAlphabetic \a)` is a ClassCastException.
+- `Integer/bitCount` exists, with the rest of `Integer`'s and `Long`'s bit
+  statics (`highestOneBit`, `lowestOneBit`, `numberOfTrailingZeros`,
+  `reverseBytes`, `rotateLeft`, `rotateRight`, `compress`, `expand`,
+  `Long/signum`), `Short/reverseBytes`, the unsigned arithmetic
+  (`compareUnsigned`, `divideUnsigned`, `remainderUnsigned`,
+  `toUnsignedString`, `toUnsignedLong`), `sum`/`max`/`min`/`hashCode` on the
+  boxed numbers, `Double/isFinite` and `Float/isFinite`, and `Boolean`'s
+  `compare`, `hashCode` and `logicalAnd`/`Or`/`Xor`.
+- `Integer/toString` and `Long/toString` with a radix outside 2..36 use 10
+  instead of failing; `Integer/parseInt` and `Long/parseLong` over a
+  `(text, begin, end, radix)` range parse that slice, where they read `begin`
+  as the radix, and name the failing index as the JDK does; `Short/valueOf` and `Byte/valueOf` take their radix;
+  `Character/highSurrogate` of a non-astral int answers the JDK's char, and
+  `Character/toChars` of a value that is no code point is an
+  IllegalArgumentException.
+- **On Windows, jolt's caches go under the profile folder when `HOME` is
+  unset.** `~/.m2`, the gitlibs and the `~/.jolt` aot, runtime and build caches
+  read `HOME` alone and fell back to the current directory, so from a desktop
+  shell every project grew its own `./.m2` and `./.jolt`. They now hang from
+  `HOME` when it is set and otherwise from the profile folder `user.home`
+  reports. An empty `HOME` counts as unset everywhere (#1932).
+- `user.home` on Windows is the profile folder Windows reports, as the JVM
+  reads it. It answered `HOME`, or `""` when that was unset, so from a desktop
+  shell `fs/expand-home` turned `~/x` into a relative path.
+- `clojure.lang.RT/EMPTY_ARRAY` exists, a shared zero-length `Object[]`;
+  persistent-sorted-set's delete macro reads it.
+- `clojure.lang.RT/aget` and `RT/alength` no longer see a `with-redefs` of
+  `aget` or `alength`; on the JVM they are static methods.
+- A `RejectedExecutionHandler` is handed the caller's task (for `submit`, the
+  Future, whose `.run` runs it) rather than jolt's wrapper. `.getQueue` works
+  with `seq` and `count`, and reports the queue class the JVM gives for each
+  pool kind (`SynchronousQueue` for a cached pool, `LinkedBlockingQueue` for a
+  fixed one, the given queue's class for a `ThreadPoolExecutor`).
+- **A top-level def whose value throws during a load is reported at the call
+  that threw (#1937).** `(def v (inc (/ 1 0)))` in a file used to report the
+  def's own line and column; it now names the `(/ 1 0)`, as `Compiler.load`
+  does. As on the JVM, the innermost call that raised wins, and a `let`,
+  `loop`, `letfn`, `try` or `throw` in the value is reported at its own start.
+  Other top-level forms still report where they begin. A def evaluated by
+  `eval` inside the value names its own failing call, and the report names the
+  file (`*source-path*`, `NO_SOURCE_FILE` for `load-string`) as the JVM does.
+  This applies to `require`, `load-file` and `load-string`, and an `eval` of
+  such a def anywhere (the REPL, nREPL, `-e`) raises the same CompilerException
+  at the call, as `Compiler.eval` does; an eval of any other form still raises
+  the throw itself. A throw in the value that no call raised (a `set!` after a
+  call returned) is reported at the def and names `def`, as `DefExpr` does, and
+  the uncaught report's `at` line gives the call's line and column.
+- **A class hint on a let or loop local with a primitive initializer is a
+  compile error, as on the JVM.** `(let [^String x 2] ...)`, `^Object` over
+  `(= a b)`, `^char` over `(char 97)` and any other non-numeric tag over a
+  literal, a primitive local or a call with a primitive result fail with
+  `UnsupportedOperationException` "Can't type hint a local with a primitive
+  initializer", reported at the `let`. A numeric hint still casts the init.
+  `(.length s)`, `(.isEmpty s)`, `(.isBlank s)` and `(.hashCode x)` on a typed
+  receiver now count as primitive initializers too, so `^long n (.length s)`
+  casts and `^String n (.length s)` is refused.
+- **A pending core.async `put!` or `take!` holds no thread.** A `put!` on a full
+  channel or a `take!` on an empty one forked an OS thread to wait for the
+  other side, so 100000 `put!`s onto `(a/chan 1024)` failed after about 9200
+  with `fork-thread: failed: Resource temporarily unavailable`. Now it waits on
+  the channel as a registration, as on the JVM, and its callback runs where
+  core.async 1.9.865 runs it: with `on-caller?` (the default) on the thread
+  that completes the op, else on the `:mixed` pool. So a callback that blocks
+  holds up the thread completing its op, as on the JVM; with `on-caller?` false
+  it runs on the pool instead. A port's own `Handler` committed by a channel
+  used to fork a thread for its callback too.
+- **core.async runs go blocks, `thread` bodies and callbacks off the caller on
+  its `:mixed` pool**, a cached pool of daemon platform threads named
+  `async-mixed-N`, as 1.9.865 does, and `(thread-call f :compute)` on an
+  `async-compute-N` pool of its own. Each go block and `thread` forked a fresh
+  thread named `Thread-N`; flow's executors share the pools. The
+  `clojure.core.async.executor-factory` system property is honored as
+  upstream honors it: the fn it names is asked once per workload, and an
+  `Executor` it answers runs that workload. A new pool thread's stack no
+  longer counts toward the collect trip, so a burst of callbacks parked in
+  foreign calls not marked `:blocking` grows the pool without waiting on a
+  collection that has to wait for those calls.
+- **A channel keeps the JVM's limit of 1024 pending puts and 1024 pending
+  takes**, and the next one throws its `AssertionError` ("No more than 1024
+  pending puts are allowed on a single channel. ..."). Every op that waits
+  counts, as on the JVM: `put!`/`take!` callbacks, `alts!` registrations (under
+  `:default` too), a port's `Handler`, parked go blocks and threads blocked in
+  `<!!` or `>!!`. Registrations that can no longer complete do not count and
+  are pruned, so an `alts!` over a port of your own that keeps losing leaves
+  nothing to pile up. An `alts!` refused there leaves its earlier registrations
+  in place, as the JVM's does.
+- **`alts!` with `:default` works as upstream's does.** It tries its ports in
+  the order one without it does (a fresh random order unless `:priority`),
+  registering on each as it goes, and answers the default only if no op landed
+  on one of those registrations before the end; a put that arrives on an
+  earlier port while it is still scanning now wins, as on the JVM. That
+  registration makes an `alts!!` with `:default` that finds nothing ready about
+  1.3x slower (two empty ports: 470 to 610 ns), a cost taken on purpose to
+  match 1.9.865.
+- **A `ThreadPoolExecutor` starts its core threads on demand, as on the JVM.**
+  A fresh pool (and a fresh `newFixedThreadPool`) has no threads;
+  each task submitted below the core size starts one even when others are
+  idle, and `prestartCoreThread` has something to start. They were all forked
+  at construction. `remove(Runnable)` takes a queued task out by identity, and
+  `getQueue` holds the caller's `Runnable`s (a submitted task's `Future`) with
+  `toArray`, `iterator`, `contains`, `peek` and `remove`. Pools name their
+  threads `pool-N-thread-M` through `Executors/defaultThreadFactory`, which is
+  added along with `privilegedThreadFactory` and `get`/`setThreadFactory`.
+  `shutdownNow` hands back the queued tasks as the caller gave them, as on the
+  JVM: `execute`'s `Runnable`, and `submit`'s `Future`, whose `run` runs the
+  task.
+- **A `^long` let or loop local is longCast at each arithmetic use, as on the
+  JVM.** `(let [^long x (first [2.5])] (* x x))` is `4` (it was `6.25`), a
+  ratio truncates, a double or BigInt past the long range throws "Value out of
+  range for long", a char or a string throws `ClassCastException`, and an add
+  past `Long/MAX_VALUE` throws instead of promoting. `=`, `zero?`, `pos?`,
+  `neg?` and the bit ops cast too; `str`, `class` and a one-argument `+` see
+  the value itself.
+- **A `^long` or `^double` let or loop local over a primitive init holds the
+  cast value.** `(let [^long x 2.7] ...)` binds `2` and `(let [^double x 2]
+  ...)` binds `2.0`, a Double, for every use; a recur into such a loop local is
+  cast the same way. `^int`, `^short` and `^byte` take the long cast and
+  `^float` the double one, and a failing cast raises what `(long x)` raises.
+  The hint used to be honored at some uses and ignored at others. The JVM
+  refuses these bindings at compile time ("Can't type hint a local with a
+  primitive initializer"); this is recorded as a divergence.
+- **A deftype or defrecord redefinition is a new class, and a class held from
+  before stays the old one.** After `(def c1 (class d1))` and a redefinition of
+  `D`, `(= c1 (class d1))` is true and `(= D c1)` false, as on the JVM; it was
+  the other way round.
+- **A protocol defined again after `remove-ns` starts with no extensions.**
+  Extensions were filed under the protocol's name and outlived its namespace,
+  so a namespace removed and loaded back (a reload) kept every `extend` its
+  source no longer had: `satisfies?` said true and the old method still ran.
+  Re-evaluating `defprotocol` in place still keeps them, as on the JVM.
+- **Two copies of a library no longer share one AOT build when a resource they
+  read differs.** A namespace whose macro reads a file at compile time records
+  those reads, and the record was named by the source hash alone. So a second
+  checkout or another git pin with the same source loaded the first copy's
+  build, compiled from the first copy's resource, and an edit to its own
+  resource changed nothing. The record is now kept per source location and
+  source roots, so one checkout used by two projects whose classpaths supply
+  different copies of the resource keeps them apart too. A namespace that reads
+  nothing still shares its build from any directory.
+- **jolt.loader's artifact cache had the same hole for one source loaded in two
+  contexts.** The list of files a context-private namespace read was named by
+  its source alone, so a second context whose roots held a different copy of a
+  resource loaded the first context's build. It is now named by the ambient
+  loader's roots as well. A resource that appeared at an earlier root of the
+  context didn't invalidate either: misses on the context's own roots were
+  never recorded.
+- **An unresolved bare symbol at the top level is reported on its own line.**
+  `zzz` alone on line 5 of a file was reported at the form before it, since a
+  symbol carries no position; the loader now records where the form starts.
+  The same holds for `load-string` and a multi-line `-e`.
+- **A `ThreadPoolExecutor` honors its work queue's capacity and rejects what
+  it cannot take.** Over a `SynchronousQueue` a task is accepted only when a
+  worker is free or the pool can grow, and over an `ArrayBlockingQueue` or a
+  bounded `LinkedBlockingQueue` the pool grows past core only once the queue
+  is full. Past the maximum the task goes to the pool's
+  `RejectedExecutionHandler`, `AbortPolicy`'s `RejectedExecutionException` by
+  default, as on the JVM; the queue was ignored and every task accepted. The
+  handler argument was ignored too: `CallerRunsPolicy`, `DiscardPolicy`,
+  `DiscardOldestPolicy`, `AbortPolicy` and a reified handler now run, and
+  `get`/`setRejectedExecutionHandler` exist. `getLargestPoolSize`,
+  `getTaskCount`, `setCorePoolSize`, `setMaximumPoolSize`,
+  `get`/`setKeepAliveTime`, `prestartCoreThread`, `prestartAllCoreThreads` and
+  `isTerminating` were missing and are added.
+- **A nil array argument throws `NullPointerException`, as on the JVM.**
+  `Base64` `encode`/`decode` of nil answered an empty array, `StringReader`
+  `read` into a nil buffer answered 0, `Writer.write` of nil wrote nothing,
+  and `ByteArrayInputStream.`, `OutputStream.write` (`ByteArrayOutputStream`,
+  `FileOutputStream`) and `ByteBuffer/wrap` of nil raised
+  `ClassCastException` or `IllegalArgumentException`. `aclone` through an
+  array type hint throws on nil, as hinted `alength` and `aget` do.
+  `java.util.Arrays/hashCode` exists, for every array type, and answers 0 for
+  nil.
+- **`ByteArrayOutputStream` has `writeTo` and `writeBytes`.**
+- A `jolt.native` region, `defnative` or `defextern` the region compiler
+  rejects reports as `error[native/invalid-region]`, with
+  `:jolt.error/kind :native/invalid-region` in its ex-data. It read as
+  `error[analyze/internal-failure]`, which says the compiler failed, for a
+  mistake in the program such as using an array after a helper took it.
+- A native region error names the call it can't compile: `(println "hi")` and
+  `(map inc xs)` reported their arguments (the string, or `inc` as an unknown
+  name) instead of the unsupported head. A literal, which has no line of its
+  own, reports the line of the form around it.
+- **The reader honors `*reader-resolver*` and `*suppress-read*`.** With a
+  `clojure.lang.LispReader$Resolver` bound, `::k`, `::alias/k`, `#::{}` and
+  `#::alias{}` ask it for their namespace, as on the JVM, so a tool can read
+  source whose aliases were never loaded; an alias it answers nil for is an
+  invalid token. Under `*suppress-read*` a record literal reads as a
+  `TaggedLiteral` instead of being refused when `*read-eval*` is false.
+- `Math/pow` (and `clojure.math/pow`) of a double to the power 2 is the
+  multiply `x*x`, as on the JVM. It went through the host's `pow`, which glibc
+  rounds to within an ulp, so `(Math/pow -135965.65000000002 2)` answered
+  `1.848665797992251E10` where the JVM answers `1.8486657979922504E10`.
+- **`unchecked-add`, `unchecked-subtract` and `unchecked-multiply` take exactly
+  two arguments**, as on the JVM, where each is a single `[x y]` arity:
+  `(unchecked-add 1)`, `(unchecked-multiply)` and `(apply unchecked-add [1 2 3])`
+  raise `ArityException` instead of answering. Under `*unchecked-math*`,
+  `(+ a b c)` becomes nested pairs, as clojure.core's inliner expands it, and
+  `(+ a)`, `(+)` and `(*)` stay the ordinary fns.
+- **A `^double` let or loop local unboxes at each arithmetic use, as on the JVM.**
+  `(let [^double x (first [2])] (* x x))` is `4.0` (it was `4`), over `1/3` it
+  is `1.0`, and over a string or a char it throws `ClassCastException`; `str`,
+  `class` and a one-argument `+` still see the value itself, and a plain alias
+  `(let [y x] ...)` unboxes like `x`. Those uses now take the
+  flonum ops: two hinted locals into `Math/sqrt` ran in 102 ms where they took
+  330 (5M calls).
+- **A one-argument `+`, `*`, `min` or `max` is no longer typed as a number.**
+  They answer their argument, so `(+ nil)` is `nil`, and an optimized build
+  folded `(nil? y)` over `y = (+ x)` to `false`. A new gate (`make rettype`)
+  runs every return-type claim the compiler trusts against the runtime on
+  representative values, which is how this was found.
+- **`count` on a core.async buffer answers how many values it holds.** A
+  buffer passed to `chan` shares the channel's queue, so a caller that kept
+  the `buffer`, `dropping-buffer` or `sliding-buffer` can watch it fill and
+  drain (#1914).
+- **core.async works on a port you implement.** `put!`, `take!`, `<!!`,
+  `>!!`, `<!`, `>!`, `alts!` and `alts!!` call the `WritePort`/`ReadPort`
+  protocol methods with a Handler, as upstream does: a `fn-handler` for the
+  single ops, and for alts one flag shared by a Handler per op, with
+  `:priority` and `:default` honored and native channels mixed in freely. A
+  forwarding port can hand any of them on to a native channel, which claims an
+  alts Handler under its own lock and drops it once another op has won. `put!`
+  hands such a port `nil` too, since only a channel refuses it.
+  `clojure.core.async.impl.protocols` now has `Handler`, `WritePort` and
+  `FnHandler` (#1913).
+
+- **`Class/forName` finds a class a stdlib provider declares** before anything
+  has loaded it: `(Class/forName "java.net.ServerSocket")` threw
+  `ClassNotFoundException` until `jolt.socket` was required, so a capability
+  probe reported the class missing.
+- **`-Scp` reads each library's `deps.edn` declarations.** A recorded
+  classpath skipped every dependency's `deps.edn`, so a library that binds a
+  native library ran with it never loaded: its first foreign call found no
+  entry, or on macOS bound to another copy in the process and aborted. A class
+  the library provides was unknown too, and its `:jolt/min-version`,
+  `:jolt/tree-shake` `:allow-dynamic` and `:deps/prep-lib` went unchecked. The
+  nearest `deps.edn` at or above each given root now contributes all of them
+  when its `:paths` name that root, as it would in a resolved run. Each
+  library's `:deps` still say which of the other found libraries it depends on
+  (a `:local/root` by directory, a git or Maven coordinate by the lib and
+  version in its checkout path), so a library overrides a `:jolt/provides` class
+  claimed by one it depends on, as in a resolved run, and messages name it by
+  that coordinate. Nothing is fetched, so `-Scp` still runs offline.
+
+## [0.8.31] - 2026-11-27
+
+`jolt.native` regions now always run as native code: outside a `jolt build`
+binary they are compiled in process by a vendored MIR C compiler, and they can
+specialize on runtime values, pick a body by the running CPU, be built from
+data at runtime (`native-fn`), and read binary record layouts. Projects get
+`deps.local.edn` for per-machine overrides and `jolt.configure` to find native
+libraries on the machine. Common host operations and number printing are
+several times faster. The rest is JVM parity: `Throwable` suppression, the JVM's
+`ClassCastException` wording for resolved and reflective calls, argument types
+and overload choice as the JVM compiler and Reflector work them out, the JDK 21
+`Math` methods jolt lacked, a streaming Base64 decoder, `Arrays/compare` and
+`mismatch`, `java.util.StringJoiner`, `PrintWriter` over a stream or a file,
+`FileChannel.force`, and promesa's scheduler running.
+
+### Added
+
+- **The rest of JDK 21's `java.lang.Math`, and `StrictMath`.** `fma` (one
+  rounding, float and double), `clamp` (all four overloads and their
+  `IllegalArgumentException`s), `ceilDiv`, `ceilMod`, `divideExact`,
+  `floorDivExact`, `ceilDivExact`, `absExact`, `toIntExact`, `multiplyFull`,
+  `multiplyHigh`, `unsignedMultiplyHigh` and `TAU`. `StrictMath` answers the
+  same set with the same digits.
+
+- **`java.util.StringJoiner`.** `add`, `toString`, `length`, `setEmptyValue`
+  and `merge`, with the JDK's answers for nil parts, empty values and merging.
+  `add` and `length` are O(1) and `toString` copies each part once, so a
+  200k-part join runs as fast as on the JVM. editscript's `:clj` string patch
+  builds its result in one; its suite (now in the library conformance
+  manifest) goes from 11 errors to 63 tests, 291 passing, none failing.
+
 - **`deps.local.edn`: per-machine overrides merged over deps.edn.** A project's
   `deps.local.edn` (or the file `$JOLT_DEPS_LOCAL` names, relative to the
   project) merges over its deps.edn the way deps.edn merges over the user's,
-  and is meant to stay out of version control. Its `:jolt/native` specs are the
+  and is meant to stay out of version control. Relative paths in it, `:jolt/native`
+  candidates and `:local/root` alike, resolve against the project wherever the
+  file is. Its `:jolt/native` specs are the
   closest declarations of all: `{:name "sqlite3" :linux ["/opt/sqlite/lib/libsqlite3.so.0"]}`
   overrides just that path for a library the project or any dependency
   declares, and keeps the rest of the spec, including loading on the
-  dependency's first require. `-Srepro` leaves the file out; `-Sdescribe` and
-  `-Sverbose` name it.
+  dependency's first require. A spec there that names no declared library is
+  ignored with a warning rather than becoming a required one. `-Srepro` leaves
+  the file out, its `:tasks` included; `-Sdescribe` and `-Sverbose` name it.
 - **`jolt.configure` finds native libraries on this machine.** A task
   `configure {:exec-fn jolt.configure/configure!}` (`jolt run configure`) looks
   for each `:jolt/native` library the project resolves to whose declared
   candidates do not open, and records the paths it finds in `deps.local.edn`,
-  like `./configure`. It reads pkg-config `.pc` files, Homebrew's `opt/` links,
-  the dynamic linker's `/etc/ld.so.conf`, the library-path variables and the
-  usual system directories itself, without running pkg-config, ldconfig or
-  brew, and takes a file only if it opens. A spec can steer it with
+  like `./configure`. It reads pkg-config `.pc` files (`${pcfiledir}` included),
+  Homebrew's `opt/` links, the library-path variables, `~/.local/lib` and the
+  Homebrew, MacPorts and NixOS lib directories, then the dynamic linker's
+  `/etc/ld.so.conf` and the usual system directories itself, without running
+  pkg-config, ldconfig or brew, and takes a file only if it opens. A spec that
+  declares a versioned file (`libssl.3.dylib`, `libssl.so.3`) gets that file and
+  no other version of the library; an unversioned one matches by name. A path
+  under Homebrew's Cellar is recorded through the formula's `opt/` link, which
+  survives an upgrade. A spec can steer it with
   `:pkg-config`, `:brew` and `:search`. `--all`, `--dry-run`, `--no-verify`,
   `--file` and library names limit or redirect it; `find-library`, `discover`
   and `pkg-config` are callable directly.
 - **A bare `:jolt/native` filename is looked for.** A candidate with no path
   in it, like `"libcrypto.3.dylib"`, is tried beside the deps.edn that declared
   it first, then wherever the platform's loader finds it, and when neither
-  opens it, autodiscovery searches the places `jolt.configure` does (pkg-config
-  libdirs, Homebrew, including every formula's `opt/*/lib`, the linker's
-  configured directories, the library-path variables, the system directories)
-  for that exact file. Discovery runs only after every candidate has failed, so
-  a library that already loads costs nothing more. `JOLT_NATIVE_DISCOVER=0`
-  turns it off. A built binary loads its candidates as before.
+  opens it, autodiscovery looks for that exact file in the spec's `:search`
+  directories, then where `jolt.configure` does (pkg-config libdirs, Homebrew,
+  the library-path variables and `~/.local/lib`, the linker's configured
+  directories, the system directories, and every Homebrew formula's
+  `opt/*/lib`). Discovery runs only after every candidate has failed, and never
+  for an `:optional` library, so a library that loads, or an optional one that
+  is absent, costs nothing more. `JOLT_NATIVE_DISCOVER=0` turns it off. A built
+  binary loads its candidates as before.
 
 - The JIT compiles a native region for the CPU it runs on: it defines the C
   macro of each feature the machine has (`__AVX2__`, `__FMA__`, `__ARM_NEON`
   ...), so a `defnative` with `(on "defined(__AVX2__)" ...)` and
   `(on :default ...)` bodies runs the SIMD one where the CPU has it, and the
-  portable one elsewhere. `jolt build` still compiles for its C compiler's
-  default target, usually the baseline. `jolt.native/cpu-features` lists what
-  the JIT targets; `JOLT_MIR_CPU=baseline` makes it target the baseline.
+  portable one elsewhere, as `cc -march=native` would (SSE3, SSSE3, BMI and
+  BMI2, F16C and LZCNT among them). `jolt build` still compiles for its C
+  compiler's default target, usually the baseline. `jolt.native/cpu-features`
+  lists what the JIT targets; `JOLT_MIR_CPU=baseline` makes it target the
+  baseline, which keeps what every core of the architecture has (`__ARM_NEON`
+  on AArch64, SSE2 on x86-64).
 
 - Native regions specialize on runtime values: `(native ^{:specialize [n]}
   [^long n ^doubles m] ...)` compiles a variant of the region, with the JIT,
@@ -53,31 +595,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   default), with the value as a constant, so the range analysis drops checks it
   could not for an unknown `n`: a 512x512 matrix sum runs about 1.7 times
   faster. Other values, and a `jolt build` binary, run the region as written;
-  the answers are the same. `jolt.native/specializations` lists the variants.
+  the answers are the same. A call that hits a variant costs about twice a
+  direct call, and one past the budget or in a binary takes no lock. Sites
+  that specialize parameters at different positions keep their own variants;
+  a variant the JIT cannot compile is dropped and the site runs the region as
+  written. `jolt.native/specializations` lists the variants.
 
 - `jolt.native/native-fn`: compile a native region at runtime from data (a
   params vector and body forms), with the JIT, and get back a fn that runs it
   as native code. A program can generate a region from what it only learns at
-  runtime; `jolt.native/jit?` says whether this process can.
+  runtime; `jolt.native/jit?` says whether this process can. A region the JIT
+  cannot compile or link raises from `native-fn` itself.
 - `jolt.native.layout`: a binary record layout (`[[:magic :u32] [:pad 1]
   [:count :u16] ...]`, little- or big-endian) lowered into a region:
   `parser` reads one record, `column` scans a field across every record in a
   byte-array, with the offsets, widths and sign extension as constants in C.
+  A read past the end of the array, at any offset, raises
+  `ArrayIndexOutOfBoundsException`.
 - Native regions take `^bytes` parameters (read in place, each element a
   signed byte as a long; a region never writes one) and the bit operations
   `bit-and`, `bit-or`, `bit-xor`, `bit-not`, `bit-shift-left`,
   `bit-shift-right` and `unsigned-bit-shift-right`, with the JVM's masked
   shift counts. A mask by a non-negative constant bounds an index for the
   range analysis, so `(aget xs (bit-and i 3))` drops its bounds check.
+- `Thread/MIN_PRIORITY`, `NORM_PRIORITY` and `MAX_PRIORITY` (1, 5 and 10), and
+  `ScheduledThreadPoolExecutor`'s `setRemoveOnCancelPolicy` and
+  `getRemoveOnCancelPolicy`. With the policy on, a cancelled scheduled task
+  leaves `getQueue` at once instead of staying there until its delay runs out.
+  promesa's scheduler needed both, so `p/timeout` and `p/delay` failed with
+  "No matching field or method: Thread/NORM_PRIORITY".
 - `Throwable.addSuppressed` and `getSuppressed` on every throwable, as in JDK 21.
   `getSuppressed` returns a fresh `Throwable[]` in the order they were added, adding
   `nil` throws `NullPointerException` ("Cannot suppress a null exception.") and adding
   a throwable to itself throws `IllegalArgumentException` ("Self-suppression not
-  permitted") with that throwable as its cause. `printStackTrace` prints each
+  permitted") with that throwable as its cause, a proxy's included; one built
+  with `enableSuppression` false (a proxy's 4-argument constructor) records
+  nothing. `printStackTrace` prints each
   suppressed throwable after the frames, as a `Suppressed:` line one tab in with its
   own frames and suppressed beneath it. `CompletableFuture.whenComplete` now adds a
   throwable from its action to the failure it was handed, so that known divergence
   is gone.
+- `java.util.Arrays/compare`, `compareUnsigned` and `mismatch`, with their range
+  forms (`(Arrays/compareUnsigned a aFrom aTo b bFrom bTo)`), so two byte
+  arrays compare without a hand-written loop. `compare` answers what the
+  element type's own compare does (`Byte.compare` is `x - y`, `Double.compare`
+  puts NaN last and -0.0 before 0.0) and then the length difference, with a
+  null array first. `compareUnsigned` takes byte, short, int and long arrays,
+  and its order is the order UTF-8 keys sort in.
 
 ### Changed
 
@@ -89,9 +653,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (each `:build` still runs only for the files its own deps.edn declares). A
   project's `:jolt/provides` claim on a class takes it from a dependency's, and
   a library's from the libraries it depends on, instead of being refused as a
-  conflict; two unrelated libraries claiming one class are still refused. The
-  resolved libraries are ordered so each precedes the libraries it depends on,
-  which also changes the source-root order when a project names B ahead of A.
+  conflict; two unrelated libraries claiming one class are still refused.
 
 - `jolt.native` regions always run as native code. Outside a `jolt build`
   binary (the REPL, `jolt run`) a region is now compiled in process by MIR's C
@@ -108,13 +670,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `JOLT_NO_MIR=1` builds a jolt without it. The JIT finds a `defextern`
   `:header` in the system include directories and any `JOLT_MIR_INCLUDE`
   lists; a header MIR's C compiler cannot parse (Android's bionic ones) makes
-  that region raise outside a build.
+  that region raise outside a build. It resolves the C functions a region
+  calls in the process's global scope first, where a linked region's calls
+  bind (so an interposed allocator is used consistently), then in each library
+  `ffi/load-library` or `:jolt/native` opened, as a `defcfn` does. A region
+  that names a function nothing defines raises when called, and compiles again
+  once another library has loaded.
 - **A number in a `jolt.ffi` `:bool` position throws `IllegalArgumentException`.**
   `:bool` follows jolt truthiness, and 0 is truthy, so a C-style `0` for false
   or `(if on? 1 0)` used to send true without any error. Pass `true` or `false`,
   or the value itself. This covers call arguments, `write` and layout fields,
   and a foreign-callable whose fn returns a number for a `:bool` result. Code
   that passed `1` for true has to change too.
+- `Writer.write(int)` writes a supplementary code point (U+10000 to U+10FFFF)
+  whole, where the JDK keeps the int's low 16 bits. A jolt char is a code
+  point, so a library that writes text char by char with `(.write w (int c))`
+  hands one over, and every emoji came out as a different BMP character with no
+  error. Other ints keep the JDK's low 16 bits, and a surrogate pair written as
+  two units still joins. This covers `StringWriter`, `PrintWriter` and the
+  charset writers. It is recorded in `known-divergences.edn` next to
+  `(char 128515)`.
 
 ### Performance
 
@@ -138,42 +713,208 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - On x86-64 glibc, `jolt build` compiles each region function that has a loop
   twice, for AVX2 and the baseline, and the loader picks one for the CPU it
   runs on (gcc, or clang 18 and later). `-DJN_NO_CPU_CLONES` turns it off.
+- `clojure.tools.reader` and rewrite-clj parse about 10% faster (#1713).
+  `(symbol s)` no longer pools a run-time string's name, which matches the
+  JVM: `Symbol.intern` interns only a class file's literal strings, so
+  `(identical? (name (symbol s)) (name (symbol s)))` is now false, as it is
+  there. Quoted symbols still share their name. A `StringBuilder` writes a
+  char appended while nothing else is pending straight into its buffer, and
+  `toString` of such a builder is a single copy.
+- Common host operations are 2 to 7 times faster (#1713). On Chez,
+  `(:k rec)` and `(get rec :k)` on a defrecord read the field straight from a
+  per-site cache (19 and 38 ns to 5.5); the inline read is emitted only for a
+  key some defrecord declares, so a map's lookup is not slowed by it. A
+  default, as in `(:k rec (f))`, is still evaluated on every call.
+  `(instance? T x)` answers a repeat inline for a record or a string, number,
+  char, boolean, keyword or nil (16 to 32 ns down to 9 to 15).
+  `Matcher.group` and the group vectors of `re-find`, `re-matches` and
+  `re-seq` slice the matched string directly (94 to 37 ns). A key a plain
+  defrecord does not have no longer searches its type's methods (155 to
+  31 ns), `satisfies?` on a record is keyed by the protocol value (45 to
+  27 ns), char keys take the hash map's fast path, and a map or keyword
+  called as a fn goes straight to the lookup.
+- Printing numbers is 3 to 4 times faster: `(str n)` of a long and the
+  digits of a double divide by 10 and 100 with a multiply and a shift, not a
+  chain of hardware divides, and a double's plain decimal form is written into
+  one string. `clojure.lang.PersistentList/create` builds a vector's list
+  directly (2 to 3 times faster; tools.reader reads every list through it).
+- Printing a double is about twice as fast again, and a short decimal like
+  `1.5` about three times (#1713). Schubfach's three rounded products are
+  computed over 28-bit limbs in fixnums instead of bignums, a double's digits
+  stay a fixnum until they are laid out straight into the printed string, and
+  long digit runs are split seven at a time. Output is unchanged: `str` of 2.5
+  million doubles and longs is identical to the JVM's.
 
 ### Fixed
 
+- `Math/toRadians` and `Math/toDegrees` multiply by one rounded constant, as
+  the JDK does, instead of rounding twice through pi and 180.
+
+- An untyped `Math` call picks its overload as the Reflector does: Floats
+  widen to Doubles when no float overload fits (`(Math/nextAfter x y)` over two
+  Floats is a Double), a tie goes to the overload `getMethods` lists first, and
+  an int pick takes the Long's `intValue`. A call resolved to an int overload
+  wraps or overflows at 32 bits (`(Math/abs (int -2147483648))`,
+  `(Math/addExact (int a) (int b))`), and `Math/abs` and `Math/floorDiv` of
+  `Long/MIN_VALUE` wrap instead of answering a BigInt.
+
+- `(.append sb (byte 97))` is refused as ambiguous between `append(int)` and
+  `append(long)`, as the JVM compiler refuses it, and so is `(.append sb nil)`
+  with a literal nil ("More than one matching method found: append"); an
+  untyped nil still appends "null". `System/currentTimeMillis`
+  and `System/nanoTime` are primitive longs, so `(Math/round (System/currentTimeMillis))`
+  finds no overload, as on the JVM.
+
+- `Long/valueOf`, `Double/valueOf` and `Float/valueOf` of an untyped argument
+  refuse what the JVM's Reflector refuses: `((fn [x] (Double/valueOf x)) 2)`
+  throws `IllegalArgumentException` instead of answering `2.0`. The analyzer
+  now types arguments as the JVM compiler does, so a call the JVM resolves
+  statically still works: clojure.core arithmetic by the `Numbers` overload it
+  inlines to (`(Float/valueOf (* x 2.0))` is a double), primitive casts, a
+  `^double` or `^long` arglist, `^double` parameters and tags, `Math` methods,
+  the boxed numbers' parsers, and let locals, `if` and `case` built from them.
+  A loop local that starts as a primitive long or double stays one unless a
+  recur passes it something else, as the JVM boxes it then.
+- `java.lang.Math` methods with overloads (`abs`, `max`, `min`, `round`,
+  `signum`, `ulp`, `nextUp`, `nextDown`, `nextAfter`, `scalb`, `getExponent`,
+  `copySign`) and `Integer/valueOf` pick by the argument's class as the JVM
+  does: `(Math/round 2)` and `(Math/abs "2")` throw "No matching method"
+  instead of answering, while a call over typed doubles or longs keeps its
+  native path. The single-overload ones (`sqrt`, `sin`, ...) cast their
+  argument as `RT.doubleCast` does, with the JDK's ClassCastException and
+  NullPointerException, and `Integer/parseInt`, `Long/parseLong`,
+  `Double/parseDouble` and `Float/parseFloat` refuse a non-String the same way.
+- Negative integer constants past the fixnum range keep their value in a `jolt
+  build` binary: `-1152921504606846977` printed as `-17293822569102704639N`
+  there (and right under `jolt -M`), as did every negative bignum except
+  `-2^63`. Chez's vfasl writer stored the two's complement of a negative
+  bignum as its magnitude; jolt's Chez carries a patch for it.
+- `unchecked-long` and `unchecked-int` of a float clamp like a double's:
+  `(unchecked-long Float/NEGATIVE_INFINITY)` is `-9223372036854775808` (it
+  printed `-0`), and `unchecked-byte`/`unchecked-short` clamp at the int range
+  first, so `(unchecked-short 1e10)` is `-1` rather than `-7168`.
+- A host method call whose argument is of the wrong class words its
+  `ClassCastException` as the JVM does for that call: the checkcast's message
+  when the compiler knows the receiver's class (a hint, a constructor, a
+  literal, a catch binding), Class.cast's `Cannot cast X to Y` when it does
+  not. This covers `addSuppressed` and `compareTo` on Long, Double, Float,
+  String, Character, File, UUID, URI and BigDecimal. `Keyword` and `Symbol`
+  have `compareTo`, `Character.compareTo` answers the code unit difference, and
+  `cast` and `Class.cast` name both classes.
+- The class a host call's result has now counts too: a static method's or a
+  method's declared return (`(UUID/randomUUID)`, `(Long/valueOf 1)`,
+  `(.getAbsoluteFile f)`) and a BigDecimal literal type the receiver of the
+  next call, the way the JVM picks the method it compiles against. The
+  java.util.zip methods take their arguments both ways too, an int or long
+  parameter included (RT.intCast when resolved, Number.intValue when not),
+  and the Gambit target emits the same casts.
+- `Throwable.initCause` exists, with the JDK's refusals; `(Character. \a)`
+  constructs; BigDecimal `min`/`max` take only a BigDecimal; a TreeMap's
+  natural-order ClassCastException names both classes' modules.
+- `compareTo` of nil throws the JDK's NullPointerException on Long, Double,
+  Float, String, Character, UUID, File, URI and Ratio, not a
+  ClassCastException. An array argument casts covariantly (a `String[]` passes
+  for a `CharSequence[]`). Overload matching follows Clojure's
+  `paramArgTypeMatch`, so `(Float/valueOf (Double/valueOf "1"))` throws "No
+  matching method valueOf found taking 1 args" as on the JVM. A nil reached
+  through `let`, `if` or `do` keeps the null type, so `(String/valueOf (let []
+  nil))` picks `char[]`. On Gambit, `(Exception. "o" nil)` counts as having its
+  cause set, and `str` of a throwable is `java.lang.Exception: msg` rather than
+  `#object[...]`.
+- A float prints with the JDK's shortest digits at a power of two, where the
+  shortest decimal that reads back can lie on the far side of the float:
+  `(str (float (Math/pow 2 -96)))` is `1.2621775E-29`, not `1.26217745E-29`
+  (also 2^87 and 2^90).
+- `Base64$Decoder.wrap(InputStream)` returns a decoding stream (#1872). It
+  decodes as it reads, as the JDK's does, so a source that stays open (a pipe,
+  a socket) gives the bytes decoded so far without waiting for its end.
+  Padding, an unpadded tail, data after `=`, `read(byte[],off,len)` counts,
+  `available`, and reads after an error or after close match JDK 21, and an
+  illegal character's IOException names it (`Illegal base64 character 0x23`).
+  The MIME encoder's bad line separator message prints the character in
+  lowercase hex, as the JDK's does.
 - `Math/log10` and `clojure.math/log10` give the JDK's digits: they are
   fdlibm's, as the JDK's are, so `(Math/log10 1000.0)` is `3.0` rather than
   `2.9999999999999996`.
 - `Matcher.start(g)`/`.end(g)` answer `-1` for a group that took no part in
   the match (they answered `false`), and `group`/`start`/`end` of a group
   number out of range throw `IndexOutOfBoundsException: No group N`.
+  `start` and `end` take a group name, as `group` does; an unknown name throws
+  `IllegalArgumentException: No group with name <n>`.
+- `java.io.PrintWriter` over an `OutputStream` writes to it: it wraps the
+  stream in an `OutputStreamWriter` (with the charset, when one is passed) and
+  a `BufferedWriter`, as the JDK does, where it used to fail on its first write
+  with `OutputStream/write: unsupported argument`. `autoFlush` is honoured, so
+  `println`, `printf` and `format` flush. A `PrintStream` target such as
+  `System/out` is written as before. `(PrintWriter. "out.txt")` and
+  `(PrintWriter. file)` open the file, with an optional charset second; they
+  failed on their first write.
 - `Character/digit` reads non-ASCII decimal digits and fullwidth letters, and
   answers `-1` for a radix outside 2..36. `Character/getNumericValue` and
   `Character/forDigit` exist.
-- Under the JIT on macOS arm64, a small array a native region kept on the stack
-  started out with garbage instead of zeros: the JIT's prelude did not declare
-  `memset`, and an undeclared call there passes its arguments where `memset`
-  does not read them. The native gate now refuses any call the JIT's prelude
-  leaves undeclared.
-- A native region's `:specialize` no longer runs another site's variant: two
-  sites with the same params and body shared their variants even when they
-  specialized different params.
+- `Character`'s classification (`getType`, `isDigit`, `isLetter`,
+  `isLetterOrDigit`, `isUpperCase`, `isAlphabetic` and the rest, `digit`) and
+  regex Unicode classes like `\p{L}` and `\p{Nd}` follow JDK 21's Unicode 15
+  data. They read Chez's newer tables, so the digits and letters Unicode added
+  since counted as digits and letters. `\p{Cn}` and `\p{C}` no longer fail to
+  compile.
+- `Math` double functions and `clojure.math` take a `BigDecimal` as its double
+  value, so `(Math/sqrt 4M)` is `2.0`; they threw `ClassCastException`.
 - A native region's `^doubles`/`^longs` argument is read once, after its
   check, so a store on another thread that widens the array's backing cannot
   reach C. An owned array result is copied out before interrupts come back on.
 - A `defextern` called outside a region frees the buffers it made for earlier
-  array arguments when a later one fails to copy.
+  array arguments when a later one fails to copy, and refuses an array of the
+  wrong kind with `ClassCastException`.
+- `nil` passed to a native region's `^doubles`, `^longs`, `^bytes` or
+  `^boolean` parameter raises `ClassCastException` naming `nil`, instead of a
+  `NullPointerException` from building that message.
+- `aget`, `aset` and `nth` on an array read a `##NaN` index as 0 and truncate a
+  ratio index, as `RT.intCast` does, instead of raising Chez's own error; an
+  index past the long range is the `IllegalArgumentException` naming the
+  double.
 - Inside a native region, a call whose head is a local (`(let [aget 1] (aget
   xs 0))`) is refused rather than compiled as the builtin of that name, and a
   region name registered again with different C raises.
-- The JIT checks a region's imports before linking it, so an undefined symbol
-  no longer abandons the JIT's context and leaks every region compiled in it.
-- The JIT resolves the C functions a region calls (`calloc`, `free`, ...) in
-  the process's global scope first, where a linked region's calls bind. It
-  answered by whichever shared object was loaded last, so with an allocator
-  interposed (an `LD_PRELOAD`ed ASan or jemalloc) regions compiled at
-  different times could pair one allocator's `calloc` with the other's `free`
-  and crash.
+- `clojure.test/*initial-report-counters*` is dynamic, as in Clojure, so
+  `binding` it no longer throws `Can't dynamically bind non-dynamic var`.
+- `jolt.parser.combinators/any-of` carries its docstring; it sat after the
+  argument vector, where it was a body expression.
+- `jolt.deps/add-deps` loads the added libraries' `:jolt/native` libraries,
+  each on the first require of one of its namespaces, as a dependency in
+  `deps.edn` does. It left them out, so a script that added jolt-lang/crypto
+  at run time bound `EVP_*` to nothing ("no entry for EVP_sha256"), or on
+  macOS to a BoringSSL copy already in the process, which aborted the first
+  `MessageDigest` update. A library already on the roots registers nothing
+  twice.
+- The exported clj-kondo hook reads a `jolt.ffi/defcfn` with a
+  `[:by-value [:struct ...]]` result as taking the destination pointer first,
+  as the binding does, so a correct `(c-div dst 7 2)` no longer lints as
+  `:invalid-arity` and `(c-div 7 2)` does. A wrapper's raw binding gets the
+  same extra parameter.
+
+- A local jar's embedded POM keeps each dependency's `<exclusions>`, as the
+  effective-POM path does, so a locally built jar no longer pulls in a
+  transitive dependency its POM excludes (#1903).
+- Protocols extended to `short[]`, `float[]` and `boolean[]` dispatch on those
+  array classes instead of falling through to `Object[]`, so hasch finds its
+  short and float array hash coercions (#1900).
+- `FileChannel.force` exists: it fsyncs the open descriptor (retrying `EINTR`),
+  uses `FlushFileBuffers` on Windows, and throws `ClosedChannelException` on a
+  closed channel. Konserve's durable writes call it (#1902).
+- `deliver` invokes a callable that is not a promise, as Clojure's
+  `(deliver p v)` is `(p v)`, so Datahike's transaction result accepts a
+  delivered report (#1905).
+
+### Internal
+
+- The metrics workflow runs the latest jolt-metrics and gates on its lint
+  findings as well (`ci/metrics-allow.edn` lists the ones that stay), and a
+  pull request's report opens with what changed since main's.
+- Every public `jolt.ffi` var has a docstring, so `doc` and editor hover answer
+  for all of them; a test fails on a new one without.
+- The native gate checks that the JIT prelude declares every C library function
+  a region's C calls, which an undeclared `memset` faulted on Apple arm64.
 
 ## [0.8.30] - 2026-11-24
 

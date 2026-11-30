@@ -40,16 +40,18 @@ tmp="${TMPDIR:-/tmp}"
 smoke_timeout="${JOLT_SMOKE_TIMEOUT:-120}"
 if [ "$smoke_timeout" = "0" ]; then
   jolt_timeout=""
+  cap_cmd=""
 else
   for t in timeout gtimeout; do
     if command -v "$t" >/dev/null 2>&1 && "$t" --foreground 1 true >/dev/null 2>&1; then
-      jolt_timeout="$t --foreground $smoke_timeout"
+      cap_cmd="$t --foreground"
       break
     fi
   done
-  if [ -z "${jolt_timeout:-}" ]; then
-    jolt_timeout="sh $root/host/chez/cap.sh $smoke_timeout"
+  if [ -z "${cap_cmd:-}" ]; then
+    cap_cmd="sh $root/host/chez/cap.sh"
   fi
+  jolt_timeout="$cap_cmd $smoke_timeout"
 fi
 jolt="$jolt_timeout $jolt"
 
@@ -341,22 +343,42 @@ else
 fi
 rm -rf "$diag_dir"
 
-# JOLT_CHECK surfaces the success-type checker as located warnings; off by
-# default it must stay silent.
-chk_on="$(JOLT_CHECK=1 $jolt -e '(first 42)' 2>&1 >/dev/null)"
-if printf '%s' "$chk_on" | grep -q 'warning:' && printf '%s' "$chk_on" | grep -q 'first'; then
+# The success-type check: a call that can never succeed fails the compile with a
+# located :analyze/type-error, and JOLT_CHECK=0 turns the check off.
+chk_err="$($jolt -e '(first 42)' 2>&1 >/dev/null)"; chk_rc=$?
+if [ "$chk_rc" != 0 ] && printf '%s' "$chk_err" | grep -q 'always throws' \
+   && printf '%s' "$chk_err" | grep -q 'first'; then
   pass=$((pass + 1))
 else
-  echo "  FAIL: JOLT_CHECK success-type warning"
-  echo "    got \`$chk_on\`"
+  echo "  FAIL: a provably-wrong call is a compile error"
+  echo "    got rc=$chk_rc \`$chk_err\`"
   fails=$((fails + 1))
 fi
-chk_off="$($jolt -e '(first 42)' 2>&1 >/dev/null)"
-if printf '%s' "$chk_off" | grep -q 'warning:'; then
-  echo "  FAIL: success-type warning leaked with JOLT_CHECK unset"
-  fails=$((fails + 1))
-else
+# A warning (a likely mistake that could still be meant) is jolt build's to
+# print; at -e, the REPL and jolt run it would be noise, so only JOLT_CHECK shows it.
+chk_warn="$($jolt -e '(fn [^String s] (+ s 1))' 2>&1 >/dev/null)"; chk_rc=$?
+if [ "$chk_rc" = 0 ] && ! printf '%s' "$chk_warn" | grep -q 'warning:'; then
   pass=$((pass + 1))
+else
+  echo "  FAIL: a warning stays quiet outside jolt build"
+  echo "    got rc=$chk_rc \`$chk_warn\`"
+  fails=$((fails + 1))
+fi
+chk_warn="$(JOLT_CHECK=1 $jolt -e '(fn [^String s] (+ s 1))' 2>&1 >/dev/null)"; chk_rc=$?
+if [ "$chk_rc" = 0 ] && printf '%s' "$chk_warn" | grep -q 'warning:.*hinted as a string'; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: JOLT_CHECK=1 shows a hinted-only type mismatch as a warning"
+  echo "    got rc=$chk_rc \`$chk_warn\`"
+  fails=$((fails + 1))
+fi
+chk_off="$(JOLT_CHECK=0 $jolt -e '(fn [] (first 42))' 2>&1 >/dev/null)"; chk_rc=$?
+if [ "$chk_rc" = 0 ] && ! printf '%s' "$chk_off" | grep -q 'always throws'; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: JOLT_CHECK=0 skips the success-type check"
+  echo "    got rc=$chk_rc \`$chk_off\`"
+  fails=$((fails + 1))
 fi
 
 # A missing dependency required in an ns form is blamed on the requiring file,
@@ -384,12 +406,15 @@ check_trace "$trace_prog" 'outer'
 trace_src_prog='(do (require (quote [jolt.fs :as fs])) (def r (str (fs/create-temp-dir))) (spit (str r "/tracesrc.clj") "(ns tracesrc)\n(declare mx)\n(defn deepest [x] (+ x mx))\n(defn middle [x] (inc (deepest x)))\n(defn outer [x] (inc (middle x)))\n") (jolt.host/set-source-roots! (vec (distinct (concat [r] (jolt.host/source-roots))))) (require (quote tracesrc)) (tracesrc/outer 1))'
 check_trace_src "$trace_src_prog" 'tracesrc/middle \(.*tracesrc\.clj:4\)' 'tracesrc/outer \(.*tracesrc\.clj:5\)'
 
+# The trace fixtures below throw through (+ x (identity :boom)): a literal
+# operand would be a compile-time :analyze/type-error, and these test the trace
+# a RUNTIME throw leaves.
 # Two namespaces defining the same short fn name used to key the source registry
 # to 'ambiguous, so the colliding frame printed a bare name instead of a location.
 # Every project hit this on -main, since jolt.main has one too. Each def now
 # registers under a per-var key, so collideb/middle resolves to its OWN file:line
 # and never to collidea/middle.
-collide_prog='(do (require (quote [jolt.fs :as fs])) (def r (str (fs/create-temp-dir))) (spit (str r "/collidea.clj") "(ns collidea)\n(defn middle [x] (inc x))\n") (spit (str r "/collideb.clj") "(ns collideb)\n(defn deepest [x] (+ x :boom))\n(defn middle [x] (inc (deepest x)))\n(defn outer [x] (inc (middle x)))\n") (jolt.host/set-source-roots! (vec (distinct (concat [r] (jolt.host/source-roots))))) (require (quote collidea)) (require (quote collideb)) (collideb/outer 1))'
+collide_prog='(do (require (quote [jolt.fs :as fs])) (def r (str (fs/create-temp-dir))) (spit (str r "/collidea.clj") "(ns collidea)\n(defn middle [x] (inc x))\n") (spit (str r "/collideb.clj") "(ns collideb)\n(defn deepest [x] (+ x (identity :boom)))\n(defn middle [x] (inc (deepest x)))\n(defn outer [x] (inc (middle x)))\n") (jolt.host/set-source-roots! (vec (distinct (concat [r] (jolt.host/source-roots))))) (require (quote collidea)) (require (quote collideb)) (collideb/outer 1))'
 check_trace_src "$collide_prog" 'collideb/middle \(.*collideb\.clj:3\)' 'collideb/outer \(.*collideb\.clj:4\)'
 # The same collision with the tail-frame history on. (Whether the TCO-erased
 # `deepest` shows depends on ring-vs-continuation, which the ring tests below
@@ -401,7 +426,7 @@ check_trace_on "$collide_prog" 'collideb/middle'
 # than a guessed location. Both fns wrap their call in (inc ...) so the frames
 # survive TCO. The ns differs by host (user under bin/jolt, jolt.main under a
 # built binary), so match the frame SHAPE: a bare line with no " (file:line)".
-ambig_prog='(do (defn amb [x] (inc (+ x :boom))) (defn wrap [x] (inc (amb x))) (def k (str (ns-name *ns*) "/amb")) (jolt.host/register-source! k "ns1" "amb" "a.clj" 10) (jolt.host/register-source! k "ns2" "amb" "b.clj" 20) (inc (wrap 1)))'
+ambig_prog='(do (defn amb [x] (inc (+ x (identity :boom)))) (defn wrap [x] (inc (amb x))) (def k (str (ns-name *ns*) "/amb")) (jolt.host/register-source! k "ns1" "amb" "a.clj" 10) (jolt.host/register-source! k "ns2" "amb" "b.clj" 20) (inc (wrap 1)))'
 ambig_err="$($jolt -e "$ambig_prog" 2>&1 >/dev/null)"
 if printf '%s' "$ambig_err" | grep -Eq '^    [A-Za-z0-9._-]+/amb$' && ! printf '%s' "$ambig_err" | grep -q 'a[.]clj' && ! printf '%s' "$ambig_err" | grep -q 'b[.]clj'; then
   pass=$((pass + 1))
@@ -418,16 +443,16 @@ check_trace_on '(defn deepest [x] (+ x 1)) (defn middle [x] (deepest x)) (defn o
 # A tail loop (a<->b) under a NON-tail caller: the loop is confined to one rib's
 # bounded inner ring, so the caller context (`driver`, `top`) is NOT flushed out —
 # the point of the ring of rings.
-check_trace_on '(declare b) (defn a [n] (if (zero? n) (+ :x 1) (b (dec n)))) (defn b [n] (a n)) (defn driver [] (inc (a 6))) (defn top [] (inc (driver))) (top)' \
+check_trace_on '(declare b) (defn a [n] (if (zero? n) (+ (identity :x) 1) (b (dec n)))) (defn b [n] (a n)) (defn driver [] (inc (a 6))) (defn top [] (inc (driver))) (top)' \
   'driver' 'top'
 # A ^long/^double return hint wraps the body in a coercion, so the hinted fn's call
 # is NOT a tail call — its own frame is still live and must appear (not be elided).
-check_trace_on '(defn g [n] (+ :x n)) (defn ^long f [n] (g n)) (f 3)' 'f' 'g'
+check_trace_on '(defn g [n] (+ (identity :x) n)) (defn ^long f [n] (g n)) (f 3)' 'f' 'g'
 # History is per top-level form: a later form's error trace shows its own frames
 # (h2/u2), not frames from an earlier, already-returned form (h1/u1).
-check_trace_on '(defn h1 [x] (inc x)) (defn u1 [] (inc (h1 5))) (u1) (defn h2 [x] (+ :x x)) (defn u2 [] (inc (h2 5))) (u2)' \
+check_trace_on '(defn h1 [x] (inc x)) (defn u1 [] (inc (h1 5))) (u1) (defn h2 [x] (+ (identity :x) x)) (defn u2 [] (inc (h2 5))) (u2)' \
   'h2' 'u2'
-err_stale="$(JOLT_TRACE=1 $jolt -e '(defn h1 [x] (inc x)) (defn u1 [] (inc (h1 5))) (u1) (defn h2 [x] (+ :x x)) (defn u2 [] (inc (h2 5))) (u2)' 2>&1 >/dev/null)"
+err_stale="$(JOLT_TRACE=1 $jolt -e '(defn h1 [x] (inc x)) (defn u1 [] (inc (h1 5))) (u1) (defn h2 [x] (+ (identity :x) x)) (defn u2 [] (inc (h2 5))) (u2)' 2>&1 >/dev/null)"
 if printf '%s' "$err_stale" | grep -q 'h1'; then
   echo "  FAIL (trace-on): stale frame h1 from an earlier form leaked into the trace"
   fails=$((fails + 1))
@@ -1223,6 +1248,17 @@ if printf '%s' "$df_out" | grep -q 'DATAFY OK'; then
 else
   echo "  FAIL: clojure.datafy"
   printf '%s' "$df_out" | grep 'datafy FAIL' | sed 's/^/    /'
+  fails=$((fails + 1))
+fi
+
+# jsonista.core (compatibility/): a file rather than corpus rows, so the
+# functions it calls have a caller code readers can see.
+jsn_test_out="$($jolt run test/chez/jsonista-test.clj 2>/dev/null)"
+if printf '%s' "$jsn_test_out" | grep -q 'JSONISTA OK'; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: jsonista.core"
+  printf '%s' "$jsn_test_out" | grep -A2 'jsonista FAIL' | sed 's/^/    /'
   fails=$((fails + 1))
 fi
 
@@ -2118,8 +2154,22 @@ fi
 process_log="$(mktemp)"
 # JOLT_EXE names the jolt under test for the cases that spawn a child jolt, so a
 # built binary tests itself rather than whatever `jolt` is on PATH.
+#
+# The 120s cap above is sized for a sub-second invocation. This one is a file of
+# two hundred checks, most of them spawning a child jolt and many sleeping for a
+# signal to land: 31s on an idle Mac, ~50s on the Android runner inside its
+# shard. When the cap or anything else ended it mid-check, `|| true` threw the
+# exit status away and all the gate could say was "no verdict". It gets a cap of
+# its own, and the status of a run that ends without a verdict is reported.
+process_cap="${JOLT_SMOKE_PROCESS_TIMEOUT:-600}"
+if [ -n "$cap_cmd" ]; then
+  process_jolt="$cap_cmd $process_cap $jolt_bin"
+else
+  process_jolt="$jolt_bin"
+fi
 JOLT_EXE="$(cd "$(dirname "$jolt_bin")" && pwd)/$(basename "$jolt_bin")" \
-  $jolt run test/chez/process-test.clj >"$process_log" 2>&1 || true
+  $process_jolt run test/chez/process-test.clj >"$process_log" 2>&1
+process_rc=$?
 process_out="$(cat "$process_log")"
 if printf '%s' "$process_out" | grep -q 'PROCESS-TEST OK'; then
   pass=$((pass + 1))
@@ -2130,11 +2180,14 @@ else
   # line then names the check that blocked. Never nothing.
   if printf '%s\n' "$process_out" | grep -q '^FAIL'; then
     printf '%s\n' "$process_out" | grep '^FAIL' | head -5 | sed 's/^/    /'
+  elif [ "$process_rc" = 124 ]; then
+    echo "    (timed out after ${process_cap}s; the check running then was the last below)"
+    printf '%s\n' "$process_out" | tail -6 | sed 's/^/    /'
   elif [ -n "$process_out" ]; then
-    echo "    (no verdict; last check reached was:)"
+    echo "    (no verdict, exit $process_rc; last check reached was:)"
     printf '%s\n' "$process_out" | tail -6 | sed 's/^/    /'
   else
-    echo "    (no output at all — died or was killed before its first check)"
+    echo "    (no output at all, exit $process_rc — died or was killed before its first check)"
   fi
   fails=$((fails + 1))
 fi
@@ -2211,6 +2264,22 @@ else
   printf '%s\n' "$parinfer_out" | grep -v OK | head -5 | sed 's/^/    /'
   fails=$((fails + 1))
 fi
+
+# jolt.reload — the clj-reload port, running clj-reload's own parse, core and
+# keep suites. They rewrite fixture files and restore them, so they run from a
+# scratch copy of test/chez/reload with that copy as the working directory.
+reload_dir="$(mktemp -d)"
+cp -R test/chez/reload/. "$reload_dir"
+reload_jolt="$jolt_timeout $(cd "$(dirname "$jolt_bin")" && pwd)/$(basename "$jolt_bin")"
+reload_out="$(cd "$reload_dir" && JOLT_PWD="$reload_dir" JOLT_RELOAD_AUTO_INIT=false $reload_jolt run run.clj 2>&1)"
+if printf '%s' "$reload_out" | grep -q 'RELOAD OK'; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: jolt.reload"
+  printf '%s\n' "$reload_out" | grep -E 'FAIL|ERROR|expected|actual' | head -8 | sed 's/^/    /'
+  fails=$((fails + 1))
+fi
+rm -rf "$reload_dir"
 
 # jolt.line-editor — the interactive REPL's editing model, driven without a
 # terminal: parinfer-balanced typing and deleting, the Enter rule, newline

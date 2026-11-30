@@ -337,6 +337,67 @@
   (java.nio.file.Files/delete dst)
   (java.nio.file.Files/delete d))
 
+;; --- user.home is the profile folder, as the JVM reports it --------------------
+;; The JVM asks Windows for the profile directory and reads neither HOME nor
+;; USERPROFILE. jolt answered HOME, so a desktop shell (no HOME) got "" and
+;; MSYS2's bash got its own C:\msys64\home\<name>. .NET's UserProfile folder is
+;; the same known folder, asked through a different door.
+(when windows?
+  (let [want (str/trim (:out (sh/sh "powershell" "-NoProfile" "-Command"
+                                    "[Environment]::GetFolderPath('UserProfile')")))]
+    (check "user.home is the profile folder" (System/getProperty "user.home") want)
+    (check "fs/home is the profile folder" (str (fs/home)) want)
+    ;; jolt's own caches (~/.m2, the gitlibs, ~/.jolt) hang from HOME when it is
+    ;; set and from the profile when it is not, as in a desktop shell. They read
+    ;; HOME alone, so each project grew its own ./.m2 and ./.jolt.
+    (require 'jolt.deps)
+    (let [base (or (not-empty (System/getenv "HOME")) want)]
+      (check "the deps home is HOME, else the profile"
+             ((:home-dir ((resolve 'jolt.deps/required-host)))) base)
+      (check "the gitlibs live under it"
+             (str/starts-with? ((resolve 'jolt.deps.git/gitlibs-dir)) base) true))))
+
+;; --- a path longer than MAX_PATH ----------------------------------------------
+;; Win32 refuses a path of 260 characters or more unless it is spelled \\?\...,
+;; and the JDK spells it that way for every call it makes. jolt handed paths over
+;; as they were, so past about 250 characters every file operation failed:
+;; mkdir, open, stat, listing, and delete-tree, which left the tree behind. The
+;; path here is over 300 characters on any host.
+(let [deep (apply under "long" (map #(str "segment-of-thirty-characters-" %) (range 9)))
+      f    (str deep "/file.txt")
+      g    (str deep "/moved.txt")]
+  (check "a long path is long" (> (count f) 300) true)
+  (check "create-dirs makes a long path" (do (fs/create-dirs deep) (fs/directory? deep)) true)
+  (check "spit and slurp a long path" (do (spit f "long") (slurp f)) "long")
+  (check "a long file's size" (fs/size f) 4)
+  (check "a long directory lists" (mapv #(str (fs/file-name %)) (fs/list-dir deep)) ["file.txt"])
+  (check "a long file copies" (do (fs/copy f (str f ".copy")) (slurp (str f ".copy"))) "long")
+  (check "a long file moves" (do (fs/move f g) [(fs/exists? f) (slurp g)]) [false "long"])
+  (check "a long file's last-modified time" (pos? (fs/file-time->millis (fs/last-modified-time g))) true)
+  ;; File.setWritable reads the mode back through Chez's stat (_wstat64)
+  (check "a long file's writable bit" (let [jf (io/file g)]
+                                        [(.setWritable jf false) (.canWrite jf)
+                                         (.setWritable jf true) (.canWrite jf)])
+         [true false true true])
+  ;; Asked with no buffer, GetFullPathNameW answers a size near the string's own
+  ;; length, not the full form's: one with "." or ".." or a doubled separator in
+  ;; it, collapsing to a shorter full form, was passed without \\?\ and failed.
+  ;; (x exists for POSIX, which resolves .. on the disk.)
+  (fs/create-dirs (str deep "/x"))
+  (doseq [[label p] [["a long path's .." (str deep "/x/../moved.txt")]
+                     ["a long path's ." (str deep "/././././moved.txt")]
+                     ["a long path's doubled separator" (str/replace g "/segment" "//segment")]]]
+    (check (str label ": slurp") (slurp p) "long")
+    (check (str label ": spit") (do (spit p "long") (slurp g)) "long")
+    (check (str label ": exists") (fs/exists? p) true)
+    (check (str label ": size") (fs/size p) 4))
+  ;; GetFullPathNameW makes //?/C:/x \\?\C:\x, which was then taken for a UNC path
+  (when windows?
+    (let [p (str "//?/" (str/replace (str (fs/absolutize g)) "\\" "/"))]
+      (check "a long //?/ path: slurp" (slurp p) "long")
+      (check "a long //?/ path: size" (fs/size p) 4)))
+  (check "a long tree deletes" (do (fs/delete-tree (under "long")) (gone? (under "long"))) true))
+
 ;; --- the tree the loader and the checks above used deletes cleanly -------------
 (let [src (under "src")]
   (fs/create-dirs src)

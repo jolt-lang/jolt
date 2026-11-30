@@ -7,7 +7,7 @@
   access, fixnum bit ops, static host calls. Each takes its operands already
   emitted, through an order-args fn of the caller's."
   (:require [clojure.string :as str]
-            [jolt.host :refer [seed-callable?]]
+            [jolt.host :refer [seed-callable? record-shapes]]
             [jolt.ir :as ir]
             [jolt.op-registry :as op-registry]
             [jolt.backend-scheme.names :refer [chez-str-lit munge-name]]
@@ -37,7 +37,7 @@
 ;; and a tail call to one leaves only the fn's own site pair behind
 ;; (*self-wrap*).
 (def ^:private no-jolt-call-procs
-  (let [preds #{"nil?" "some?" "identical?" "not" "zero?" "pos?" "neg?" "even?" "odd?"
+  (let [preds #{"nil?" "some?" "double?" "identical?" "not" "zero?" "pos?" "neg?" "even?" "odd?"
                 "chunked-seq?" "identity"}]
     ;; the array access helpers: each coerces a number or throws, and reads or
     ;; writes the backing -- nothing a jolt fn can run under
@@ -251,6 +251,27 @@
   (if-let [unary (get numeric-unary-forms [kind nm])]
     (unary (first args))
     (emit-numeric-op kind nm args order-args)))
+
+;; The keyword-site head for key KW (#1713). Chez open-codes the record-cache hit
+;; (rt.ss jolt-kw-get-site/i), which saves a defrecord field read ~12 ns but costs
+;; every other receiver -- a map, nil, a vector -- ~2 ns for the test, so it is
+;; emitted only for a key some defrecord declares as a field. The host's shapes
+;; map is cached until a type is defined, so the field set is rebuilt only when
+;; the map is a new one. A record defined after this site was compiled leaves the
+;; site on the procedure, whose own record cache still serves it.
+(def ^:private record-field-kws (atom nil))
+(defn- record-field-kw? [kw]
+  (let [m (record-shapes nil) memo @record-field-kws]
+    (contains? (if (and memo (identical? m (nth memo 0)))
+                 (nth memo 1)
+                 (let [s (into #{} (comp (filter :record) (mapcat :fields)) (vals m))]
+                   (reset! record-field-kws [m s])
+                   s))
+               kw)))
+(defn kw-site-head [kw]
+  (if (and (not= :gambit (session/target)) (record-field-kw? kw))
+    "(jolt-kw-get-site/i "
+    "(jolt-kw-get-site "))
 
 ;; slot of a declared field key in a record's field-order shape, or nil.
 (defn struct-field-index [shape kw]
@@ -483,104 +504,102 @@
 
 ;; A protocol call devirtualized to one record type.
 (defn emit-devirt-call [node tail? order-args]
-  (do
-   (note-tail-call! tail?)
-   (order-args (fn [as]
-                 (let [r (fresh-label "_r$")
-                      ;; a site whose impl has a contagion clone resolves the clone
-                      ;; (fl* + exact->inexact on the :num operand) instead of the
-                      ;; shared impl; otherwise the ordinary devirt-resolve. The
-                      ;; non-specialized path is byte-identical (clone-sites empty
-                      ;; outside a whole-program build).
-                      resolver-name (if (clone-site? (:devirt-type node) (:devirt-proto node) (:devirt-method node))
-                                       "devirt-resolve-fl" "devirt-resolve")
-                      dv (str "(" resolver-name " " (chez-str-lit (:devirt-type node)) " "
-                              (chez-str-lit (:devirt-proto node)) " " (chez-str-lit (:devirt-method node))
-                              " " r ")")
-                      cells *cache-cells*
-                      ;; cache the resolved impl in a per-site cell when inside a
-                      ;; def; else resolve per call. The cell carries (epoch . fn):
-                      ;; each call compares its epoch against jolt-proto-epoch and
-                      ;; re-resolves on mismatch, so an extend-type after warmup
-                      ;; (a register-protocol-method epoch bump) invalidates this
-                      ;; site like every other dispatch path, mirroring the PIC.
-                      resolver (if cells
-                                  (let [c (fresh-label "_dvc$")]
-                                    (swap! cells conj c)
-                                    (str "(if (and (pair? " c ") (fx= (car " c ") jolt-proto-epoch))"
-                                         " (cdr " c ")"
-                                         " (let ((_f " dv ")) (set! " c " (cons jolt-proto-epoch _f)) _f))"))
-                                  dv)]
-                  (str "(let* ((" r " " (first as) ")) ("
-                       resolver " " (str/join " " (cons r (rest as))) "))"))))))
+  (note-tail-call! tail?)
+  (order-args (fn [as]
+                (let [r (fresh-label "_r$")
+                     ;; a site whose impl has a contagion clone resolves the clone
+                     ;; (fl* + exact->inexact on the :num operand) instead of the
+                     ;; shared impl; otherwise the ordinary devirt-resolve. The
+                     ;; non-specialized path is byte-identical (clone-sites empty
+                     ;; outside a whole-program build).
+                     resolver-name (if (clone-site? (:devirt-type node) (:devirt-proto node) (:devirt-method node))
+                                      "devirt-resolve-fl" "devirt-resolve")
+                     dv (str "(" resolver-name " " (chez-str-lit (:devirt-type node)) " "
+                             (chez-str-lit (:devirt-proto node)) " " (chez-str-lit (:devirt-method node))
+                             " " r ")")
+                     cells *cache-cells*
+                     ;; cache the resolved impl in a per-site cell when inside a
+                     ;; def; else resolve per call. The cell carries (epoch . fn):
+                     ;; each call compares its epoch against jolt-proto-epoch and
+                     ;; re-resolves on mismatch, so an extend-type after warmup
+                     ;; (a register-protocol-method epoch bump) invalidates this
+                     ;; site like every other dispatch path, mirroring the PIC.
+                     resolver (if cells
+                                 (let [c (fresh-label "_dvc$")]
+                                   (swap! cells conj c)
+                                   (str "(if (and (pair? " c ") (fx= (car " c ") jolt-proto-epoch))"
+                                        " (cdr " c ")"
+                                        " (let ((_f " dv ")) (set! " c " (cons jolt-proto-epoch _f)) _f))"))
+                                 dv)]
+                 (str "(let* ((" r " " (first as) ")) ("
+                      resolver " " (str/join " " (cons r (rest as))) "))")))))
 
 ;; A protocol call through a per-site polymorphic inline cache.
 (defn emit-pic-call [node tail? order-args]
-  (do
-   (note-tail-call! tail?)
-   (order-args (fn [as]
-                (let [r (fresh-label "_r$")
-                      d (fresh-label "_d$")
-                      v (fresh-label "_v$")
-                      cells *cache-cells*
-                      proto (chez-str-lit (:proto node))
-                      method (chez-str-lit (:method node))
-                      apply-args (str/join " " (cons r (rest as)))]
-                  (if cells
-                    (let [c (fresh-label "_picv$")
-                          scan (pic-scan-clauses v d)]
-                      (swap! cells conj c)
-                      ;; hot path inlined: bind the receiver, the site's cache
-                      ;; vector and the receiver's desc; then, if the epoch still
-                      ;; matches, eq?-scan the cached descs and apply the hit impl
-                      ;; directly — no helper call after warmup. A miss (no cached
-                      ;; desc / stale epoch) has jolt-pic-add build the next cache
-                      ;; and the cell is set! to it: a cache vector is shared by
-                      ;; every thread calling here, so none is written in place.
-                      ;; A full cache gets the impl back instead (megamorphic).
-                      ;; A receiver with no desc resolves without caching.
-                      (let [miss (str "(let ((_nv (jolt-pic-add " v " " d " " proto " " method " " r ")))"
-                                      " (if (procedure? _nv) _nv"
-                                      " (begin (set! " c " _nv) (" (unsafe-prefix) "vector-ref _nv 1))))")]
-                        (if (= :gambit (session/target))
-                          (str "(let* ((" r " " (first as) ")"
-                               " (" v " (or " c " jolt-pic-empty))"
-                               " (" d " (jrec-pic-desc " r ")))"
-                               " ((if (and " d " (" (unsafe-prefix) "fx= (" (unsafe-prefix) "vector-ref " v " " pic-epoch-idx ") jolt-proto-epoch))"
-                               " (or " scan " " miss ")"
-                               " (if " d " " miss " (protocol-resolve " proto " " method " " r ")))"
-                               " " apply-args "))")
-                          ;; Chez: a record receiver reads its type's own impl
-                          ;; from the descriptor's dispatch vector, at the
-                          ;; method's interned id (protocols.ss
-                          ;; jrdesc-vtable-ref, #1713); anything else -- an impl
-                          ;; inherited through an interface or Object, a host
-                          ;; value -- takes the per-site cache as before.
-                          ;; A host value whose type alone decides its impl (a
-                          ;; string, a number, a char, nil, a boolean, a keyword:
-                          ;; none carries metadata) keys the same cache by a
-                          ;; per-type symbol (rt.ss jolt-pic-host-key/i), where it
-                          ;; resolved on every call -- tools.reader coerces each
-                          ;; string it reads to a reader through a protocol.
-                          (let [id (hoist-const (str "(intern-pm-key " proto " " method ")"))
-                                f (fresh-label "_pf$")
-                                k (fresh-label "_k$")
-                                kscan (pic-scan-clauses v k)
-                                kmiss (str "(let ((_nv (jolt-pic-add " v " " k " " proto " " method " " r ")))"
-                                           " (if (procedure? _nv) _nv"
-                                           " (begin (set! " c " _nv) (" (unsafe-prefix) "vector-ref _nv 1))))")]
-                            (str "(let* ((" r " " (first as) ")"
-                                 " (" d " (jrec-pic-desc/i " r "))"
-                                 " (" f " (and " d " (jrdesc-vtable-ref " d " " id "))))"
-                                 " (if " f " (" f " " apply-args ")"
-                                 " (let* ((" v " (or " c " jolt-pic-empty))"
-                                 " (" k " (or " d " (jolt-pic-host-key/i " r "))))"
-                                 " ((if (and " k " (" (unsafe-prefix) "fx= (" (unsafe-prefix) "vector-ref " v " " pic-epoch-idx ") jolt-proto-epoch))"
-                                 " (or " kscan " " kmiss ")"
-                                 " (if " k " " kmiss " (protocol-resolve " proto " " method " " r ")))"
-                                 " " apply-args "))))")))))
-                    (str "(let* ((" r " " (first as) "))"
-                         " ((protocol-resolve " proto " " method " " r ") " apply-args "))")))))))
+  (note-tail-call! tail?)
+  (order-args (fn [as]
+               (let [r (fresh-label "_r$")
+                     d (fresh-label "_d$")
+                     v (fresh-label "_v$")
+                     cells *cache-cells*
+                     proto (chez-str-lit (:proto node))
+                     method (chez-str-lit (:method node))
+                     apply-args (str/join " " (cons r (rest as)))]
+                 (if cells
+                   (let [c (fresh-label "_picv$")
+                         scan (pic-scan-clauses v d)]
+                     (swap! cells conj c)
+                     ;; hot path inlined: bind the receiver, the site's cache
+                     ;; vector and the receiver's desc; then, if the epoch still
+                     ;; matches, eq?-scan the cached descs and apply the hit impl
+                     ;; directly — no helper call after warmup. A miss (no cached
+                     ;; desc / stale epoch) has jolt-pic-add build the next cache
+                     ;; and the cell is set! to it: a cache vector is shared by
+                     ;; every thread calling here, so none is written in place.
+                     ;; A full cache gets the impl back instead (megamorphic).
+                     ;; A receiver with no desc resolves without caching.
+                     (let [miss (str "(let ((_nv (jolt-pic-add " v " " d " " proto " " method " " r ")))"
+                                     " (if (procedure? _nv) _nv"
+                                     " (begin (set! " c " _nv) (" (unsafe-prefix) "vector-ref _nv 1))))")]
+                       (if (= :gambit (session/target))
+                         (str "(let* ((" r " " (first as) ")"
+                              " (" v " (or " c " jolt-pic-empty))"
+                              " (" d " (jrec-pic-desc " r ")))"
+                              " ((if (and " d " (" (unsafe-prefix) "fx= (" (unsafe-prefix) "vector-ref " v " " pic-epoch-idx ") jolt-proto-epoch))"
+                              " (or " scan " " miss ")"
+                              " (if " d " " miss " (protocol-resolve " proto " " method " " r ")))"
+                              " " apply-args "))")
+                         ;; Chez: a record receiver reads its type's own impl
+                         ;; from the descriptor's dispatch vector, at the
+                         ;; method's interned id (protocols.ss
+                         ;; jrdesc-vtable-ref, #1713); anything else -- an impl
+                         ;; inherited through an interface or Object, a host
+                         ;; value -- takes the per-site cache as before.
+                         ;; A host value whose type alone decides its impl (a
+                         ;; string, a number, a char, nil, a boolean, a keyword:
+                         ;; none carries metadata) keys the same cache by a
+                         ;; per-type symbol (rt.ss jolt-pic-host-key/i), where it
+                         ;; resolved on every call -- tools.reader coerces each
+                         ;; string it reads to a reader through a protocol.
+                         (let [id (hoist-const (str "(intern-pm-key " proto " " method ")"))
+                               f (fresh-label "_pf$")
+                               k (fresh-label "_k$")
+                               kscan (pic-scan-clauses v k)
+                               kmiss (str "(let ((_nv (jolt-pic-add " v " " k " " proto " " method " " r ")))"
+                                          " (if (procedure? _nv) _nv"
+                                          " (begin (set! " c " _nv) (" (unsafe-prefix) "vector-ref _nv 1))))")]
+                           (str "(let* ((" r " " (first as) ")"
+                                " (" d " (jrec-pic-desc/i " r "))"
+                                " (" f " (and " d " (jrdesc-vtable-ref " d " " id "))))"
+                                " (if " f " (" f " " apply-args ")"
+                                " (let* ((" v " (or " c " jolt-pic-empty))"
+                                " (" k " (or " d " (jolt-pic-host-key/i " r "))))"
+                                " ((if (and " k " (" (unsafe-prefix) "fx= (" (unsafe-prefix) "vector-ref " v " " pic-epoch-idx ") jolt-proto-epoch))"
+                                " (or " kscan " " kmiss ")"
+                                " (if " k " " kmiss " (protocol-resolve " proto " " method " " r ")))"
+                                " " apply-args "))))")))))
+                   (str "(let* ((" r " " (first as) "))"
+                        " ((protocol-resolve " proto " " method " " r ") " apply-args "))"))))))
 
 ;; (aget ^doubles a i), read inline when the index is a proven long.
 (defn emit-fl-aget [node tail? arg-nodes tl ich order-args]
@@ -630,23 +649,29 @@
    "isLowerCase" "lower" "isLetter" "letter" "isLetterOrDigit" "letter-or-digit"})
 
 ;; A host static method call, through a per-site cache inside a pool.
-(defn emit-host-static-call [tail? fnode order-args]
-  (if (do (note-tail-call! tail?) (and *const-pool* (var-cache?)))
-    (let [site (hoist-const-per-site "(host-static-site-make)")
-          proc (fn [n] (str "(" (if (= :gambit (session/target)) "host-static-proc-site" "host-static-proc-site/i")
-                            " " site " " (chez-str-lit (:class fnode)) " "
-                            (chez-str-lit (:member fnode)) " " n ")"))
-          intrinsic (and (not= :gambit (session/target))
-                         (#{"Character" "java.lang.Character"} (:class fnode))
-                         (char-pred-intrinsics (:member fnode)))]
+;; A host static method call, through a per-site cache inside a pool. A call the
+;; analyzer resolved to one overload casts its arguments first (:arg-casts,
+;; interop.clj cast-call, handed in: this namespace loads before that one) and calls the overload's own member when it has one
+;; (:entry on the head).
+(defn emit-host-static-call [tail? fnode order-args node cast-call]
+  (let [member (or (:entry fnode) (:member fnode))
+        order-args (fn [f] (order-args (fn [as] (cast-call node nil as (fn [_ as] (f as))))))]
+    (if (do (note-tail-call! tail?) (and *const-pool* (var-cache?)))
+      (let [site (hoist-const-per-site "(host-static-site-make)")
+            proc (fn [n] (str "(" (if (= :gambit (session/target)) "host-static-proc-site" "host-static-proc-site/i")
+                              " " site " " (chez-str-lit (:class fnode)) " "
+                              (chez-str-lit member) " " n ")"))
+            intrinsic (and (not= :gambit (session/target))
+                           (#{"Character" "java.lang.Character"} (:class fnode))
+                           (char-pred-intrinsics member))]
+        (order-args (fn [as]
+                      (if (and intrinsic (= 1 (count as)))
+                        (str "(jolt-char-pred/i " intrinsic " " (first as) " " (proc 1) ")")
+                        (str "(" (proc (count as))
+                             (if (empty? as) "" (str " " (str/join " " as))) ")")))))
       (order-args (fn [as]
-                    (if (and intrinsic (= 1 (count as)))
-                      (str "(jolt-char-pred/i " intrinsic " " (first as) " " (proc 1) ")")
-                      (str "(" (proc (count as))
-                           (if (empty? as) "" (str " " (str/join " " as))) ")")))))
-    (order-args (fn [as]
-                  (str "(host-static-call " (chez-str-lit (:class fnode)) " " (chez-str-lit (:member fnode))
-                       (if (empty? as) "" (str " " (str/join " " as))) ")")))))
+                    (str "(host-static-call " (chez-str-lit (:class fnode)) " " (chez-str-lit member)
+                         (if (empty? as) "" (str " " (str/join " " as))) ")"))))))
 
 ;; jolt.host/rec-type?, answered from the record type the inference proved.
 (defn emit-rec-type-check [node arg-nodes order-args]
@@ -659,13 +684,13 @@
                                                ;; proven branch reads with that layout's
                                                ;; accessors, and cp0 folds their type tests
                                                ;; into this one
-                                               pred (if (<= 1 nf 8) (str "jrec" nf "?") "jrec?")]
-                                           ;; fresh binders: a fixed name would shadow
-                                           ;; a user local the value expression reads
-                                           (let [d (fresh-label "_rgd$") x (fresh-label "_rgx$")]
-                                             (str " (let ((" d " " (cached-tag-desc (:val (nth arg-nodes (inc (* 2 i))))) ")"
-                                                  " (" x " " (nth as (* 2 i)) "))"
-                                                  " (and " d " (" pred " " x ") (eq? (jrec-desc " x ") " d ")))"))))
+                                               pred (if (<= 1 nf 8) (str "jrec" nf "?") "jrec?")
+                                               ;; fresh binders: a fixed name would shadow
+                                               ;; a user local the value expression reads
+                                               d (fresh-label "_rgd$") x (fresh-label "_rgx$")]
+                                           (str " (let ((" d " " (cached-tag-desc (:val (nth arg-nodes (inc (* 2 i))))) ")"
+                                                " (" x " " (nth as (* 2 i)) "))"
+                                                " (and " d " (" pred " " x ") (eq? (jrec-desc " x ") " d ")))")))
                                        (range (quot (count as) 2))))
                      ")"))))
 

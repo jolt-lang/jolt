@@ -141,7 +141,10 @@
     (jolt-thread-sleep-ms (+ ms (/ ns 1000000)))))
 
 (define thread-statics
-  (list (cons "sleep" (case-lambda
+  (list (cons "MIN_PRIORITY" 1)
+        (cons "NORM_PRIORITY" 5)
+        (cons "MAX_PRIORITY" 10)
+        (cons "sleep" (case-lambda
                         ((ms) (jolt-thread-sleep-ms (thread-sleep-millis-arg ms)))
                         ((ms ns) (jolt-thread-sleep-ms+ns ms ns))))
         ;; a fiber yields to the other fibers on its carrier, as a virtual
@@ -271,8 +274,18 @@
 ;; clojure.tools.reader reads every list through here, and a consumer that asks
 ;; `list?` (clojure.tools.namespace's ns-decl?, say) would reject the result.
 (define (plist-create x)
-  (let ((items (seq->list (jolt-seq x))))
-    (if (null? items) jolt-empty-list (apply jolt-list items))))
+  (if (and (pvec? x) (fx>? (pvec-cnt x) 0))
+      ;; a vector -- tools.reader's read-list hands over every list it reads as
+      ;; one -- becomes the cells jolt-list builds, back to front, without the
+      ;; seq, the Scheme list and the apply in between (#1713)
+      (let loop ((i (fx- (pvec-cnt x) 1)) (t jolt-nil))
+        (if (fx=? i 0)
+            (cseq-list (pvec-nth-in-range x 0) t)
+            (loop (fx- i 1)
+                  (make-cseqn (pvec-nth-in-range x i) t sk-list jolt-nil
+                              (if (jolt-nil? t) 1 (fx+ (cseqn-cnt t) 1))))))
+      (let ((items (seq->list (jolt-seq x))))
+        (if (null? items) jolt-empty-list (apply jolt-list items)))))
 (register-class-statics! "PersistentList" (list (cons "create" plist-create)))
 (register-class-statics! "clojure.lang.PersistentList" (list (cons "create" plist-create)))
 
@@ -339,6 +352,13 @@
 ;; java.lang.Character statics. digit(ch, radix) -> the digit value or -1; ch may
 ;; be a char or an int codepoint (tools.reader passes (int c)), as it may for
 ;; every predicate below; valueOf boxes a char (identity on jolt).
+;; A char or int parameter of a member with one overload, unboxed as the JVM
+;; compiler's resolved call does; the right kind passes with one test.
+(define-syntax unbox-char-fast
+  (syntax-rules () ((_ e) (let ((v e)) (if (char? v) v (jolt-unbox-char v))))))
+(define-syntax unbox-int-fast
+  (syntax-rules ()
+    ((_ e) (let ((v e)) (if (and (fixnum? v) (fx<=? -2147483648 v 2147483647)) v (jolt-unbox-int v))))))
 (define (char->cp x)
   (cond ((char? x) (char->integer x)) ((jsurr? x) (jsurr-unit x)) (else (jnum->exact x))))
 ;; A code unit as the jolt char for it: below the surrogates and above them a
@@ -360,9 +380,9 @@
     ((not (fixnum? cp)) #f)
     ((and (fx>=? cp 48) (fx<=? cp 57)) (fx- cp 48))
     ((or (fx<? cp 128) (fx>? cp #x10FFFF) (and (fx>=? cp #xD800) (fx<=? cp #xDFFF))) #f)
-    ((eq? (char-general-category (integer->char cp)) 'Nd)
+    ((eq? (char-jdk-category (integer->char cp)) 'Nd)
      (let loop ((p (fx- cp 1)) (n 1))
-       (if (eq? (char-general-category (integer->char p)) 'Nd)
+       (if (eq? (char-jdk-category (integer->char p)) 'Nd)
            (loop (fx- p 1) (fx+ n 1))
            (fxmodulo (fx- n 1) 10))))
     (else #f)))
@@ -545,11 +565,15 @@
 ;; codepoint conversion statics.
 (register-class-statics! "java.lang.Character"
   (list (cons "digit" (lambda (ch radix) (->num (char-digit-value (char->cp ch) (jnum->exact radix)))))
-        (cons "forDigit" (lambda (digit radix) (char-for-digit (jnum->exact digit) (jnum->exact radix))))
+        (cons "forDigit" (lambda (digit radix) (char-for-digit (unbox-int-fast digit) (unbox-int-fast radix))))
         (cons "getNumericValue" (lambda (ch) (->num (char-numeric-value (char->cp ch)))))
         ;; an astral code point is two chars on the JVM, its surrogate pair
         (cons "toChars" (lambda (cp)
-                          (let ((c (char->cp cp)))
+                          (let ((c (jolt-unbox-int cp)))
+                            (unless (and (>= c 0) (<= c #x10FFFF))
+                              (throw-jvm 'IllegalArgumentException
+                                         (string-append "Not a valid Unicode code point: 0x"
+                                                        (string-upcase (number->string (int->u32 c) 16)))))
                             (na-char-array
                              (if (>= c #x10000)
                                  (jolt-vector (jolt-surrogate (astral-high-unit c))
@@ -564,18 +588,27 @@
         (cons "MAX_LOW_SURROGATE" (jolt-surrogate #xDFFF))
         (cons "MIN_SURROGATE" (jolt-surrogate #xD800))
         (cons "MAX_SURROGATE" (jolt-surrogate #xDFFF))
-        (cons "isHighSurrogate" high-unit?)
-        (cons "isLowSurrogate" low-unit?)
-        (cons "isSurrogatePair" (lambda (h l) (and (high-unit? h) (low-unit? l))))
-        (cons "highSurrogate" (lambda (cp) (jolt-surrogate (astral-high-unit (char->cp cp)))))
-        (cons "lowSurrogate" (lambda (cp) (jolt-surrogate (astral-low-unit (char->cp cp)))))
+        ;; each takes only a char, so a nil fails unboxing and an int is no char
+        (cons "isHighSurrogate" (lambda (c) (high-unit? (unbox-char-fast c))))
+        (cons "isLowSurrogate" (lambda (c) (low-unit? (unbox-char-fast c))))
+        (cons "isSurrogatePair" (lambda (h l) (let* ((h (unbox-char-fast h)) (l (unbox-char-fast l)))
+                                                (and (high-unit? h) (low-unit? l)))))
+        ;; the JDK's arithmetic on any int, not only an astral code point: the
+        ;; high unit of 0 is U+D7C0, a Hangul syllable
+        (cons "highSurrogate" (lambda (cp)
+                                (unit->jolt-char
+                                 (fxand (+ (bitwise-arithmetic-shift-right (int->u32 (jolt-unbox-int cp)) 10)
+                                           #xD7C0)
+                                        #xFFFF))))
+        (cons "lowSurrogate" (lambda (cp) (jolt-surrogate (fx+ #xDC00 (fxand (jolt-unbox-int cp) #x3FF)))))
         (cons "toCodePoint"
               (lambda (h l)
-                (->num (+ (* (- (char->cp h) #xD800) #x400) (- (char->cp l) #xDC00) #x10000))))
-        (cons "isBmpCodePoint" (lambda (cp) (let ((c (char->cp cp))) (and (>= c 0) (< c #x10000)))))
+                (let ((h (unbox-char-fast h)) (l (unbox-char-fast l)))
+                  (->num (+ (* (- (char->cp h) #xD800) #x400) (- (char->cp l) #xDC00) #x10000)))))
+        (cons "isBmpCodePoint" (lambda (cp) (let ((c (unbox-int-fast cp))) (and (>= c 0) (< c #x10000)))))
         (cons "isSupplementaryCodePoint"
-              (lambda (cp) (let ((c (char->cp cp))) (and (>= c #x10000) (<= c #x10FFFF)))))
-        (cons "isValidCodePoint" (lambda (cp) (let ((c (char->cp cp))) (and (>= c 0) (<= c #x10FFFF)))))))
+              (lambda (cp) (let ((c (unbox-int-fast cp))) (and (>= c #x10000) (<= c #x10FFFF)))))
+        (cons "isValidCodePoint" (lambda (cp) (let ((c (unbox-int-fast cp))) (and (>= c 0) (<= c #x10FFFF)))))))
 
 ;; java.util.regex.Pattern statics (compile/quote/MULTILINE) are registered once
 ;; in host-static-classes.ss — the flags-aware compile there subsumes the plain
@@ -827,12 +860,37 @@
   (list (cons "TYPE" "long")
         (cons "MAX_VALUE" (->num 9223372036854775807))
         (cons "MIN_VALUE" (->num -9223372036854775808))
-        (cons "bitCount" (lambda (n) (->num (bitwise-bit-count (bitwise-and (jnum->exact n) long-mask64)))))
-        (cons "numberOfLeadingZeros" (lambda (n) (->num (long-nlz n))))
-        (cons "reverse" (lambda (n) (->num (long-reverse n))))
-        (cons "parseLong" (lambda (s . r) (parse-int-or-throw s (if (null? r) 10 (jnum->exact (car r))) "long")))
+        (cons "bitCount" (lambda (n) (->num (bits-count (jolt-unbox-long n) 64))))
+        (cons "numberOfLeadingZeros" (lambda (n) (->num (long-nlz (jolt-unbox-long n)))))
+        (cons "numberOfTrailingZeros" (lambda (n) (->num (bits-ntz (jolt-unbox-long n) 64))))
+        (cons "highestOneBit" (lambda (n) (->num (bits-highest (jolt-unbox-long n) 64))))
+        (cons "lowestOneBit" (lambda (n) (->num (bits-lowest (jolt-unbox-long n) 64))))
+        (cons "reverse" (lambda (n) (->num (long-reverse (jolt-unbox-long n)))))
+        (cons "reverseBytes" (lambda (n) (->num (bits-reverse-bytes (jolt-unbox-long n) 64))))
+        (cons "rotateLeft" (lambda (n d) (->num (bits-rotl (jolt-unbox-long n) (jolt-unbox-int d) 64))))
+        (cons "rotateRight" (lambda (n d) (->num (bits-rotl (jolt-unbox-long n) (- (jolt-unbox-int d)) 64))))
+        (cons "compress" (lambda (n m) (->num (bits-compress (jolt-unbox-long n) (jolt-unbox-long m) 64))))
+        (cons "expand" (lambda (n m) (->num (bits-expand (jolt-unbox-long n) (jolt-unbox-long m) 64))))
+        (cons "signum" (lambda (n) (let ((a (jolt-unbox-long n))) (->num (cond ((< a 0) -1) ((> a 0) 1) (else 0))))))
+        (cons "sum" (lambda (a b) (->num (bits-s (bits-u (+ (jolt-unbox-long a) (jolt-unbox-long b)) 64) 64))))
+        (cons "max" (lambda (a b) (->num (max (jolt-unbox-long a) (jolt-unbox-long b)))))
+        (cons "min" (lambda (a b) (->num (min (jolt-unbox-long a) (jolt-unbox-long b)))))
+        (cons "hashCode" (lambda (a) (let ((u (bits-u (jolt-unbox-long a) 64)))
+                                       (->num (bits-s (bitwise-and (bitwise-xor u (bitwise-arithmetic-shift-right u 32))
+                                                                   #xFFFFFFFF)
+                                                      32)))))
+        (cons "compareUnsigned" (lambda (a b) (unsigned-compare (jolt-unbox-long a) (jolt-unbox-long b) 64)))
+        (cons "divideUnsigned" (lambda (a b) (unsigned-divide quotient (jolt-unbox-long a) (jolt-unbox-long b) 64)))
+        (cons "remainderUnsigned" (lambda (a b) (unsigned-divide remainder (jolt-unbox-long a) (jolt-unbox-long b) 64)))
+        (cons "toUnsignedString" (case-lambda ((a) (unsigned-string (jolt-unbox-long a) '() 64)) ((a r) (unsigned-string (jolt-unbox-long a) (list r) 64))))
+        (cons "parseLong" (case-lambda
+                            ((s) (parse-int-or-throw s 10 "long"))
+                            ((s r) (parse-int-or-throw s (jolt-unbox-int r) "long"))
+                            ((s b e r) (parse-int-range s b e r "long"))))
         (cons "decode" (lambda (s) (decode-or-throw s "long")))
-        (cons "valueOf" (lambda (s . r) (parse-int-or-throw s (if (null? r) 10 (jnum->exact (car r))) "long")))
+        (cons "valueOf" (lambda (s . r) (parse-int-or-throw s (parse-radix r) "long")))
+        ;; the Reflector's, for a call no overload fits (records-interop.ss)
+        (cons "valueOf(reflect)" jolt-reflect-long-value-of)
         (cons "compare" (lambda (x y) (let ((a (jnum->exact x)) (b (jnum->exact y)))
                                         (->num (cond ((< a b) -1) ((> a b) 1) (else 0))))))
         ;; toHexString/toOctalString/toBinaryString are UNSIGNED (the value's 64-bit
@@ -848,7 +906,112 @@
                            (let ((n (jnum->exact x)))
                              (if (and (null? r) (fixnum? n))
                                  (jolt-fixnum->string n)
-                                 (string-downcase (number->string n (if (null? r) 10 (jnum->exact (car r)))))))))))
+                                 (string-downcase (number->string n (if (null? r) 10 (java-radix (car r)))))))))))
+
+;; Integer.toString(i, radix) and Long's: a radix outside 2..36 is 10
+(define (java-radix r)
+  (let ((r (jolt-unbox-int r))) (if (and (>= r 2) (<= r 36)) r 10)))
+;; The bit twiddles Integer and Long share, over a W-bit two's-complement value
+;; (the argument already unboxed to that width's range), answering it signed.
+(define (bits-u x w) (bitwise-and x (- (bitwise-arithmetic-shift-left 1 w) 1)))
+(define (bits-s u w) (if (>= u (bitwise-arithmetic-shift-left 1 (- w 1))) (- u (bitwise-arithmetic-shift-left 1 w)) u))
+(define (bits-count x w) (bitwise-bit-count (bits-u x w)))
+(define (bits-ntz x w) (if (= x 0) w (bitwise-first-bit-set x)))
+(define (bits-nlz x w) (- w (integer-length (bits-u x w))))
+(define (bits-highest x w)
+  (if (= x 0) 0 (bits-s (bitwise-arithmetic-shift-left 1 (- (integer-length (bits-u x w)) 1)) w)))
+(define (bits-lowest x w) (bits-s (bitwise-and (bits-u x w) (bits-u (- x) w)) w))
+(define (bits-rotl x d w)
+  (let ((u (bits-u x w)) (d (modulo d w)))
+    (bits-s (bits-u (bitwise-ior (bitwise-arithmetic-shift-left u d)
+                                 (bitwise-arithmetic-shift-right u (- w d)))
+                    w)
+            w)))
+(define (bits-reverse x w)
+  (let ((u (bits-u x w)))
+    (let loop ((i 0) (r 0))
+      (if (= i w) (bits-s r w)
+          (loop (+ i 1) (bitwise-ior (bitwise-arithmetic-shift-left r 1)
+                                     (bitwise-and (bitwise-arithmetic-shift-right u i) 1)))))))
+(define (bits-reverse-bytes x w)
+  (let ((u (bits-u x w)))
+    (let loop ((i 0) (r 0))
+      (if (= i w) (bits-s r w)
+          (loop (+ i 8) (bitwise-ior (bitwise-arithmetic-shift-left r 8)
+                                     (bitwise-and (bitwise-arithmetic-shift-right u i) #xFF)))))))
+;; compress gathers the bits of X under MASK into the low end; expand scatters
+;; the low bits of X out to MASK's positions
+(define (bits-compress x m w)
+  (let ((u (bits-u x w)) (m (bits-u m w)))
+    (let loop ((i 0) (j 0) (r 0))
+      (cond ((= i w) (bits-s r w))
+            ((bitwise-bit-set? m i)
+             (loop (+ i 1) (+ j 1) (if (bitwise-bit-set? u i) (bitwise-ior r (bitwise-arithmetic-shift-left 1 j)) r)))
+            (else (loop (+ i 1) j r))))))
+(define (bits-expand x m w)
+  (let ((u (bits-u x w)) (m (bits-u m w)))
+    (let loop ((i 0) (j 0) (r 0))
+      (cond ((= i w) (bits-s r w))
+            ((bitwise-bit-set? m i)
+             (loop (+ i 1) (+ j 1) (if (bitwise-bit-set? u j) (bitwise-ior r (bitwise-arithmetic-shift-left 1 i)) r)))
+            (else (loop (+ i 1) j r))))))
+;; Integer.parseInt(CharSequence, begin, end, radix) and Long's: the range is
+;; checked against the text first (Objects.checkFromToIndex), then the slice
+;; parses at the radix
+(define (parse-int-range s b e radix type)
+  (when (jolt-nil? s) (throw-jvm 'NullPointerException jolt-nil))
+  (let* ((str (if (string? s) s (jolt-str-render-one s)))
+         (b (jolt-unbox-int b)) (e (jolt-unbox-int e)) (radix (jolt-unbox-int radix))
+         (len (string-length str)))
+    (unless (and (<= 0 b) (<= b e) (<= e len))
+      (throw-jvm 'IndexOutOfBoundsException
+                 (string-append "Range [" (number->string b) ", " (number->string e)
+                                ") out of bounds for length " (number->string len))))
+    (when (or (< radix 2) (> radix 36)) (parse-int-or-throw "0" radix type))
+    (when (= b e) (throw-jvm 'NumberFormatException "For input string: \"\""))
+    ;; Integer.parseInt's loop: accumulate negatively, and name the index (from
+    ;; begin) of the sign or digit that fails or overflows
+    (let* ((bits (if (string=? type "int") 32 64))
+           (c0 (string-ref str b))
+           (neg? (char=? c0 #\-))
+           (signed? (or neg? (char=? c0 #\+)))
+           (limit (if neg? (- (expt 2 (- bits 1))) (- 1 (expt 2 (- bits 1)))))
+           (fail (lambda (i)
+                   (throw-jvm 'NumberFormatException
+                              (string-append "Error at index " (number->string (- i b))
+                                             " in: \"" (substring str b e) "\"")))))
+      (when (and (char<? c0 #\0) (not signed?)) (fail b))
+      (when (and signed? (= (+ b 1) e)) (fail (+ b 1)))
+      (let loop ((i (if signed? (+ b 1) b)) (r 0))
+        (if (= i e)
+            (->num (if neg? r (- r)))
+            (let ((d (char-digit-value (char->integer (string-ref str i)) radix)))
+              (when (< d 0) (fail i))
+              (let ((r2 (- (* r radix) d)))
+                (when (< r2 limit) (fail i))
+                (loop (+ i 1) r2))))))))
+;; parseX(String) / parseX(String, radix) / valueOf(String, radix): the radix is
+;; an int parameter
+(define (parse-radix r) (if (null? r) 10 (jolt-unbox-int (car r))))
+;; Integer's and Long's unsigned arithmetic, the operands read as W-bit unsigned
+(define (unsigned-compare a b w)
+  (let ((x (bits-u a w)) (y (bits-u b w))) (->num (cond ((< x y) -1) ((> x y) 1) (else 0)))))
+(define (unsigned-divide op a b w)
+  (when (= b 0) (throw-jvm 'ArithmeticException "/ by zero"))
+  (->num (bits-s (op (bits-u a w) (bits-u b w)) w)))
+(define (unsigned-string a r w)
+  (string-downcase (number->string (bits-u a w) (if (null? r) 10 (java-radix (car r))))))
+;; Short.compare and Byte's: the difference
+(define (small-compare cast) (lambda (a b) (->num (- (cast a) (cast b)))))
+(define (small-compare-unsigned cast w)
+  (lambda (a b) (->num (- (bits-u (cast a) w) (bits-u (cast b) w)))))
+;; a boolean parameter: nil fails unboxing, anything else that is no Boolean the cast
+(define (jolt-unbox-boolean x)
+  (cond ((boolean? x) x)
+        ((jolt-nil? x)
+         (throw-jvm 'NullPointerException
+                    "Cannot invoke \"java.lang.Boolean.booleanValue()\" because \"x\" is null"))
+        (else (jolt-checkcast-fail x "java.lang.Boolean"))))
 
 ;; JVM Integer.toHexString/etc. treat the int as 32-bit unsigned.
 (define (int->u32 n) (if (< n 0) (+ n 4294967296) n))
@@ -859,7 +1022,28 @@
         (cons "valueOf" (lambda (x . r)
                           (if (number? x) (->num x)
                               (parse-int-or-throw x (if (null? r) 10 (jnum->exact (car r))) "int"))))
-        (cons "parseInt" (lambda (x . r) (parse-int-or-throw x (if (null? r) 10 (jnum->exact (car r))) "int")))
+        (cons "parseInt" (case-lambda
+                           ((x) (parse-int-or-throw x 10 "int"))
+                           ((x r) (parse-int-or-throw x (jolt-unbox-int r) "int"))
+                           ((x b e r) (parse-int-range x b e r "int"))))
+        (cons "bitCount" (lambda (n) (->num (bits-count (jolt-unbox-int n) 32))))
+        (cons "numberOfLeadingZeros" (lambda (n) (->num (bits-nlz (jolt-unbox-int n) 32))))
+        (cons "numberOfTrailingZeros" (lambda (n) (->num (bits-ntz (jolt-unbox-int n) 32))))
+        (cons "highestOneBit" (lambda (n) (->num (bits-highest (jolt-unbox-int n) 32))))
+        (cons "lowestOneBit" (lambda (n) (->num (bits-lowest (jolt-unbox-int n) 32))))
+        (cons "reverse" (lambda (n) (->num (bits-reverse (jolt-unbox-int n) 32))))
+        (cons "reverseBytes" (lambda (n) (->num (bits-reverse-bytes (jolt-unbox-int n) 32))))
+        (cons "rotateLeft" (lambda (n d) (->num (bits-rotl (jolt-unbox-int n) (jolt-unbox-int d) 32))))
+        (cons "rotateRight" (lambda (n d) (->num (bits-rotl (jolt-unbox-int n) (- (jolt-unbox-int d)) 32))))
+        (cons "compress" (lambda (n m) (->num (bits-compress (jolt-unbox-int n) (jolt-unbox-int m) 32))))
+        (cons "expand" (lambda (n m) (->num (bits-expand (jolt-unbox-int n) (jolt-unbox-int m) 32))))
+        (cons "sum" (lambda (a b) (->num (bits-s (bits-u (+ (jolt-unbox-int a) (jolt-unbox-int b)) 32) 32))))
+        (cons "hashCode" (lambda (a) (->num (jolt-unbox-int a))))
+        (cons "toUnsignedLong" (lambda (a) (->num (bits-u (jolt-unbox-int a) 32))))
+        (cons "compareUnsigned" (lambda (a b) (unsigned-compare (jolt-unbox-int a) (jolt-unbox-int b) 32)))
+        (cons "divideUnsigned" (lambda (a b) (unsigned-divide quotient (jolt-unbox-int a) (jolt-unbox-int b) 32)))
+        (cons "remainderUnsigned" (lambda (a b) (unsigned-divide remainder (jolt-unbox-int a) (jolt-unbox-int b) 32)))
+        (cons "toUnsignedString" (case-lambda ((a) (unsigned-string (jolt-unbox-int a) '() 32)) ((a r) (unsigned-string (jolt-unbox-int a) (list r) 32))))
         (cons "decode" (lambda (x) (decode-or-throw x "int")))
         ;; Integer.compare(int, int): -1/0/1 exactly, not an arbitrary sign value.
         (cons "compare" (lambda (x y) (let ((a (jnum->exact x)) (b (jnum->exact y)))
@@ -874,11 +1058,13 @@
         (cons "toBinaryString" (lambda (x) (number->string (int->u32 (jnum->exact x)) 2)))
         ;; radix 10 of a fixnum is the digit loop (values.ss jolt-fixnum->string);
         ;; another radix, or a bignum, is Chez's printer
+        ;; toString(int) and toString(int, radix): the int unboxes, so a long past
+        ;; the int range is an overflow
         (cons "toString" (lambda (x . r)
-                           (let ((n (jnum->exact x)))
-                             (if (and (null? r) (fixnum? n))
+                           (let ((n (jolt-unbox-int x)))
+                             (if (null? r)
                                  (jolt-fixnum->string n)
-                                 (string-downcase (number->string n (if (null? r) 10 (jnum->exact (car r)))))))))
+                                 (string-downcase (number->string n (java-radix (car r))))))))
         ;; Integer.max/min (Java 8): plain two-arg integer max/min, not clojure.core's
         ;; variadic ones — orchard calls them.
         (cons "max" (lambda (x y) (->num (max (jnum->exact x) (jnum->exact y)))))
@@ -889,8 +1075,11 @@
 (register-class-statics! "Byte"
   (list (cons "TYPE" "byte")
         (cons "MAX_VALUE" (->num 127)) (cons "MIN_VALUE" (->num -128))
-        (cons "valueOf" (lambda (x . r) (->num (if (number? x) x (parse-int-or-throw x 10 "byte")))))
-        (cons "parseByte" (lambda (x . r) (parse-int-or-throw x (if (null? r) 10 (jnum->exact (car r))) "byte")))
+        (cons "valueOf" (lambda (x . r) (->num (if (number? x) x (parse-int-or-throw x (parse-radix r) "byte")))))
+        (cons "parseByte" (lambda (x . r) (parse-int-or-throw x (parse-radix r) "byte")))
+        (cons "compare" (small-compare jolt-byte-cast))
+        (cons "compareUnsigned" (small-compare-unsigned jolt-byte-cast 8))
+        (cons "hashCode" (lambda (x) (->num (jolt-byte-cast x))))
         (cons "decode" (lambda (x) (decode-or-throw x "byte")))
         ;; interpret the low 8 bits as unsigned (0..255): a signed byte -1 -> 255.
         (cons "toUnsignedLong" (lambda (x) (->num (bitwise-and (jnum->exact x) #xFF))))
@@ -899,8 +1088,14 @@
 (register-class-statics! "Short"
   (list (cons "TYPE" "short")
         (cons "MAX_VALUE" (->num 32767)) (cons "MIN_VALUE" (->num -32768))
-        (cons "valueOf" (lambda (x . r) (->num (if (number? x) x (parse-int-or-throw x 10 "short")))))
-        (cons "parseShort" (lambda (x . r) (parse-int-or-throw x (if (null? r) 10 (jnum->exact (car r))) "short")))
+        (cons "valueOf" (lambda (x . r) (->num (if (number? x) x (parse-int-or-throw x (parse-radix r) "short")))))
+        (cons "parseShort" (lambda (x . r) (parse-int-or-throw x (parse-radix r) "short")))
+        (cons "reverseBytes" (lambda (x) (->num (bits-reverse-bytes (jolt-short-cast x) 16))))
+        (cons "compare" (small-compare jolt-short-cast))
+        (cons "compareUnsigned" (small-compare-unsigned jolt-short-cast 16))
+        (cons "hashCode" (lambda (x) (->num (jolt-short-cast x))))
+        (cons "toUnsignedInt" (lambda (x) (->num (bits-u (jolt-short-cast x) 16))))
+        (cons "toUnsignedLong" (lambda (x) (->num (bits-u (jolt-short-cast x) 16))))
         (cons "decode" (lambda (x) (decode-or-throw x "short")))
         (cons "toString" (lambda (x . r) (number->string (jnum->exact x))))))
 
@@ -933,7 +1128,117 @@
                                              "Cannot invoke \"java.lang.Boolean.booleanValue()\" because \"null\" is null"))
                                  (else (throw-jvm 'IllegalArgumentException
                                                   "No matching method toString found taking 1 args")))))
+        (cons "compare" (lambda (a b) (let ((x (jolt-unbox-boolean a)) (y (jolt-unbox-boolean b)))
+                                        (->num (cond ((eq? x y) 0) (x 1) (else -1))))))
+        (cons "hashCode" (lambda (a) (->num (if (jolt-unbox-boolean a) 1231 1237))))
+        (cons "logicalAnd" (lambda (a b) (let ((x (jolt-unbox-boolean a))) (and (jolt-unbox-boolean b) x))))
+        (cons "logicalOr" (lambda (a b) (let ((x (jolt-unbox-boolean a))) (or (jolt-unbox-boolean b) x))))
+        (cons "logicalXor" (lambda (a b) (not (eq? (jolt-unbox-boolean a) (jolt-unbox-boolean b)))))
         (cons "TRUE" #t) (cons "FALSE" #f)))
+
+;; Integer.parseUnsignedInt and Long.parseUnsignedLong, along JDK 21's own paths
+;; so each failure is the one it raises: a string short enough to fit is
+;; parseInt's / parseLong's, a longer one parses wider and is range-checked.
+(define (unsigned-minus-throw s)
+  (throw-jvm 'NumberFormatException
+             (string-append "Illegal leading minus sign on unsigned string " s ".")))
+(define (unsigned-range-throw s type)
+  (throw-jvm 'NumberFormatException
+             (string-append "String value " s " exceeds range of unsigned " type ".")))
+(define (unsigned-text s)
+  (when (jolt-nil? s) (throw-jvm 'NumberFormatException "Cannot parse null string"))
+  (string-param s))
+;; a String parameter of an overload the compiler resolves: the checkcast's
+;; failure, in its words
+(define (string-param x) (if (string? x) x (jolt-checkcast-fail x "java.lang.String")))
+(define (parse-unsigned-int s radix)
+  (let* ((str (unsigned-text s)) (len (string-length str)))
+    (cond ((fx=? len 0) (throw-jvm 'NumberFormatException (java-int-input-msg str radix)))
+          ((char=? (string-ref str 0) #\-) (unsigned-minus-throw str))
+          ((or (fx<=? len 5) (and (eqv? radix 10) (fx<=? len 9))) (parse-int-or-throw str radix "int"))
+          (else (let ((ell (parse-int-or-throw str radix "long")))
+                  (if (<= 0 ell #xFFFFFFFF) (bits-s ell 32) (unsigned-range-throw str "int")))))))
+;; the JDK's last-digit step for a string too long for parseLong: parse all but
+;; the last digit, then add it in, past 2^64 - 1 an overflow
+(define (parse-unsigned-long-tail str b e radix shown)
+  (let* ((first (parse-int-range str b (fx- e 1) radix "long"))
+         (second (char-digit-value (char->integer (string-ref str (fx- e 1))) radix)))
+    (when (< second 0) (throw-jvm 'NumberFormatException (string-append "Bad digit at end of " shown)))
+    (let ((r (+ (* first radix) second)))
+      (if (> r #xFFFFFFFFFFFFFFFF) (unsigned-range-throw shown "long") (bits-s r 64)))))
+(define (parse-unsigned-long s radix)
+  (let* ((str (unsigned-text s)) (len (string-length str)))
+    (cond ((fx=? len 0) (throw-jvm 'NumberFormatException (java-int-input-msg str radix)))
+          ((char=? (string-ref str 0) #\-) (unsigned-minus-throw str))
+          ((or (fx<=? len 12) (and (eqv? radix 10) (fx<=? len 18))) (parse-int-or-throw str radix "long"))
+          (else (parse-unsigned-long-tail str 0 len radix str)))))
+;; the (CharSequence, begin, end, radix) overloads: the range is checked against
+;; the text first, as parseInt's is (parse-int-range)
+(define (parse-unsigned-range s b e radix type)
+  (unless (jolt-nil? s) (char-seq-cast s ""))
+  (let ((b (unbox-int-fast b)) (e (unbox-int-fast e)) (radix (unbox-int-fast radix)))
+    (when (jolt-nil? s) (throw-jvm 'NullPointerException jolt-nil))
+    (let* ((str (char-seq-cast s "")) (len (fx- e b)))
+      (jvm-range-check 'IndexOutOfBoundsException (string-length str) b e)
+      (cond ((fx=? len 0)
+             (throw-jvm 'NumberFormatException
+                        (if (string=? type "int") "" (java-int-input-msg "" radix))))
+            ((char=? (string-ref str b) #\-)
+             (unsigned-minus-throw (if (string=? type "int") str (substring str b e))))
+            ((string=? type "int")
+             (if (or (fx<=? len 5) (and (fx=? radix 10) (fx<=? len 9)))
+                 (parse-int-range str b e radix "int")
+                 (let ((ell (parse-int-range str b e radix "long")))
+                   (if (<= 0 ell #xFFFFFFFF) (bits-s ell 32) (unsigned-range-throw str "int")))))
+            ((or (fx<=? len 12) (and (fx=? radix 10) (fx<=? len 18)))
+             (parse-int-range str b e radix "long"))
+            (else (parse-unsigned-long-tail str b e radix (substring str b e)))))))
+;; Integer.getInteger, Long.getLong and Boolean.getBoolean: a system property
+;; read through decode (parseBoolean), where a missing, empty or nil key, and a
+;; value that does not decode, answer the default.
+(define (sys-prop-value k)
+  (cond ((jolt-nil? k) #f)
+        ((string=? (string-param k) "") #f)
+        (else (let ((v (sys-get-property k))) (and (string? v) v)))))
+(define (sys-prop-decode k type dflt)
+  (let ((v (sys-prop-value k)))
+    (if v (guard (e (#t dflt)) (decode-or-throw v type)) dflt)))
+;; getInteger(String, int) and (String, Integer) at two arguments: a nil default
+;; is the Integer one's, a Long the int one's (its intValue)
+(define (sys-prop-default d type name)
+  (cond ((jolt-nil? d) d)
+        ((string=? type "int") (or (reflect-int d) (jolt-reflect-no-method name 2)))
+        ((and (number? d) (exact? d) (integer? d) (<= -9223372036854775808 d 9223372036854775807)) d)
+        (else (jolt-reflect-no-method name 2))))
+(register-class-statics! "Integer"
+  (list (cons "parseUnsignedInt"
+              (case-lambda
+                ((s) (parse-unsigned-int s 10))
+                ((s r) (let ((r (begin (unless (jolt-nil? s) (string-param s)) (unbox-int-fast r))))
+                         (parse-unsigned-int s r)))
+                ((s b e r) (parse-unsigned-range s b e r "int"))))
+        (cons "getInteger"
+              (case-lambda
+                ((k) (sys-prop-decode k "int" jolt-nil))
+                ((k d) (let ((d (sys-prop-default d "int" "getInteger")))
+                         (unless (or (jolt-nil? k) (string? k)) (jolt-reflect-no-method "getInteger" 2))
+                         (sys-prop-decode k "int" d)))))))
+(register-class-statics! "Long"
+  (list (cons "parseUnsignedLong"
+              (case-lambda
+                ((s) (parse-unsigned-long s 10))
+                ((s r) (let ((r (begin (unless (jolt-nil? s) (string-param s)) (unbox-int-fast r))))
+                         (parse-unsigned-long s r)))
+                ((s b e r) (parse-unsigned-range s b e r "long"))))
+        (cons "getLong"
+              (case-lambda
+                ((k) (sys-prop-decode k "long" jolt-nil))
+                ((k d) (let ((d (sys-prop-default d "long" "getLong")))
+                         (unless (or (jolt-nil? k) (string? k)) (jolt-reflect-no-method "getLong" 2))
+                         (sys-prop-decode k "long" d)))))))
+(register-class-statics! "Boolean"
+  (list (cons "getBoolean"
+              (lambda (k) (let ((v (sys-prop-value k))) (and v (jvm-string-ci=? v "true") #t))))))
 
 (register-class-ctor! "Double" ->double)
 (register-class-ctor! "Float" (lambda (x) (jolt-parse-float x)))
@@ -941,10 +1246,15 @@
   (list (cons "TYPE" "double")
         (cons "parseDouble" parse-double-or-throw)
         (cons "valueOf" ->double)
+        (cons "valueOf(reflect)" jolt-reflect-double-value-of)
         (cons "toString" (lambda (x) (jolt-str-render-one (->double x))))
         ;; a Float argument widens, as the double parameter takes it
-        (cons "isNaN" (lambda (x) (let ((d (jfloat-unbox x))) (and (flonum? d) (nan? d)))))
-        (cons "isInfinite" (lambda (x) (let ((d (jfloat-unbox x))) (and (flonum? d) (infinite? d)))))
+        ;; isNaN(double) and its kin have one overload, which the JVM compiler
+        ;; resolves whatever the argument: a Float widens, a long converts, nil
+        ;; fails unboxing and a String is no Number
+        (cons "isNaN" (lambda (x) (nan? (jolt-unbox-double x))))
+        (cons "isInfinite" (lambda (x) (infinite? (jolt-unbox-double x))))
+        (cons "isFinite" (lambda (x) (let ((d (jolt-unbox-double x))) (not (or (nan? d) (infinite? d))))))
         (cons "MAX_VALUE" 1.7976931348623157e308) (cons "MIN_VALUE" 4.9e-324)
         (cons "POSITIVE_INFINITY" +inf.0) (cons "NEGATIVE_INFINITY" -inf.0) (cons "NaN" +nan.0)))
 ;; Float's values, parsing and printing live with the float codecs in math.ss.
@@ -977,7 +1287,17 @@
              (integer->char cp))))))
 (define (char-category-in? x cats)
   (let ((c (scalar-char x)))
-    (and c (memq (char-general-category c) cats) #t)))
+    (and c (memq (char-jdk-category c) cats) #t)))
+;; the identifier rules the JVM's javadoc states: a start is a letter, a letter
+;; number, a currency symbol or a connector; a part adds digits, the two
+;; combining marks and the ignorable controls and formats. isJavaLetter and
+;; isJavaLetterOrDigit are the same questions under their old names.
+(define (char-java-ident-start? c) (char-category-in? c '(Lu Ll Lt Lm Lo Nl Sc Pc)))
+(define (char-java-ident-part? c)
+  (or (char-category-in? c '(Lu Ll Lt Lm Lo Nl Sc Pc Nd Mn Mc Cf))
+      (let ((cp (char->cp c)))
+        (or (and (>= cp 0) (<= cp 8)) (and (>= cp #xE) (<= cp #x1B))
+            (and (>= cp #x7F) (<= cp #x9F))))))
 ;; general-category symbol -> java.lang.Character.getType constant. 17 is unused
 ;; on the JVM as well; Cs is listed for the record, though no char here carries it.
 (define char-category-types
@@ -988,14 +1308,14 @@
 (define (char-type x)
   (let ((c (scalar-char x)))
     (if c
-        (cdr (assq (char-general-category c) char-category-types))
+        (cdr (assq (char-jdk-category c) char-category-types))
         (let ((cp (char->cp x)))   ; a surrogate unit or a non-scalar int
           (if (and (fixnum? cp) (fx>=? cp #xD800) (fx<=? cp #xDFFF)) 19 0)))))
 (register-class-statics! "java.lang.Character"
   (list (cons "TYPE" "char")
         (cons "getType" (lambda (c) (->num (char-type c))))
-        (cons "isUpperCase" (lambda (c) (let ((ch (scalar-char c))) (and ch (char-upper-case? ch)))))
-        (cons "isLowerCase" (lambda (c) (let ((ch (scalar-char c))) (and ch (char-lower-case? ch)))))
+        (cons "isUpperCase" (lambda (c) (let ((ch (scalar-char c))) (and ch (char-jdk-upper-case? ch)))))
+        (cons "isLowerCase" (lambda (c) (let ((ch (scalar-char c))) (and ch (char-jdk-lower-case? ch)))))
         (cons "isDigit" (lambda (c) (char-category-in? c '(Nd))))
         (cons "isLetter" (lambda (c) (char-category-in? c '(Lu Ll Lt Lm Lo))))
         (cons "isLetterOrDigit" (lambda (c) (char-category-in? c '(Lu Ll Lt Lm Lo Nd))))
@@ -1029,7 +1349,7 @@
         (cons "MIN_CODE_POINT" (->num 0))
         (cons "MAX_CODE_POINT" (->num #x10FFFF))
         (cons "MIN_SUPPLEMENTARY_CODE_POINT" (->num #x10000))
-        (cons "charCount" (lambda (cp) (->num (if (>= (jnum->exact cp) #x10000) 2 1))))
+        (cons "charCount" (lambda (cp) (->num (if (>= (unbox-int-fast cp) #x10000) 2 1))))
         ;; codePointAt(seq, index) — the code point at UTF-16 index `index`, which
         ;; is what String.codePointAt answers (natives-str.ss jolt-str-code-point-at):
         ;; a high unit followed by a low one is the pair's code point. The char[]
@@ -1037,6 +1357,9 @@
         ;; classifies each input character through this.
         (cons "codePointAt"
               (lambda (s i)
+                (when (jolt-nil? s)
+                  (throw-jvm 'NullPointerException
+                             "Cannot invoke \"java.lang.CharSequence.charAt(int)\" because \"seq\" is null"))
                 (let ((idx (jnum->exact i)))
                   (if (jolt-array? s)
                       (let ((c (ja-ref s idx)))
@@ -1045,10 +1368,9 @@
                              (char->integer (surrogates->char (jsurr-unit c) (jsurr-unit (ja-ref s (+ idx 1)))))
                              (char->cp c))))
                       (jolt-str-code-point-at (jolt-str-render-one s) idx)))))
-        ;; Character.codePointOf(name) is deliberately absent: it is a lookup in the
-        ;; Unicode character-name database, which this host does not carry, and a
-        ;; partial ASCII-only table would answer wrongly rather than not at all.
-        ;; So is reverseBytes (it can answer a surrogate, which is no char here).
+        ;; codePointOf, getName and the Unicode properties Chez has no data for
+        ;; (directionality, mirroring, emoji, the Unicode identifier rules) are
+        ;; char-props.ss and char-names.ss, which load on first reference.
         ;; getNumericValue is above, over a table generated from the JDK.
         ;;
         ;; The case maps are the simple (one-to-one) Unicode mappings, which is
@@ -1061,19 +1383,12 @@
         (cons "isTitleCase" (lambda (c) (char-category-in? c '(Lt))))
         ;; a surrogate is defined: its category is Cs (SURROGATE), not Cn
         (cons "isDefined" (lambda (c) (not (fx=? (char-type c) 0))))
-        (cons "isAlphabetic" (lambda (c) (let ((ch (scalar-char c))) (and ch (char-alphabetic? ch)))))
+        (cons "isAlphabetic" (lambda (c) (let ((ch (scalar-char (unbox-int-fast c)))) (and ch (char-jdk-alphabetic? ch)))))
         (cons "isSpaceChar" (lambda (c) (char-category-in? c '(Zs Zl Zp))))
         (cons "isISOControl" (lambda (c) (let ((cp (char->cp c)))
                                            (or (and (>= cp 0) (<= cp #x1F)) (and (>= cp #x7F) (<= cp #x9F))))))
-        ;; the identifier rules the JVM's javadoc states: a start is a letter, a
-        ;; letter number, a currency symbol or a connector; a part adds digits, the
-        ;; two combining marks and the ignorable controls and formats
-        (cons "isJavaIdentifierStart" (lambda (c) (char-category-in? c '(Lu Ll Lt Lm Lo Nl Sc Pc))))
-        (cons "isJavaIdentifierPart"
-              (lambda (c) (or (char-category-in? c '(Lu Ll Lt Lm Lo Nl Sc Pc Nd Mn Mc Cf))
-                              (let ((cp (char->cp c)))
-                                (or (and (>= cp 0) (<= cp 8)) (and (>= cp #xE) (<= cp #x1B))
-                                    (and (>= cp #x7F) (<= cp #x9F)))))))
+        (cons "isJavaIdentifierStart" (lambda (c) (char-java-ident-start? c)))
+        (cons "isJavaIdentifierPart" (lambda (c) (char-java-ident-part? c)))
         (cons "isSurrogate" (lambda (c) (jsurr? (jolt-need-char c))))
         (cons "compare" (lambda (a b) (->num (- (char-or-unit->integer (jolt-need-char a))
                                                 (char-or-unit->integer (jolt-need-char b))))))
@@ -1089,8 +1404,163 @@
                           (string ch)
                           (throw-jvm 'IllegalArgumentException
                             (string-append "Not a valid Unicode code point: 0x"
-                                           (string-upcase (number->string (jnum->exact c) 16))))))))))
+                                           (string-upcase (number->string (int->u32 (jnum->exact c)) 16))))))))))
         ))
+
+;; ---- Character's code point walks, and its one-overload char statics ---------
+;; A char[] holds UTF-16 units, so these walk one as the JDK does, pairing a high
+;; unit with the low one after it. A CharSequence is text, which jolt indexes by
+;; code point (known-divergences.edn, the string model): an index counts code
+;; points and each one is whole, as String's own codePointBefore,
+;; codePointCount and offsetByCodePoints answer (natives-str.ss).
+;;
+;; The Reflector's int parameter, for a member with several overloads at the
+;; count (only an untyped call reaches the shim unconverted): an Integer, Long,
+;; Short or Byte, its intValue (a long wraps); #f for anything else, which fits
+;; no overload.
+(define (reflect-int x)
+  (cond ((and (fixnum? x) (fx>=? x -2147483648) (fx<=? x 2147483647)) x)
+        ((and (number? x) (exact? x) (integer? x)
+              (<= -9223372036854775808 x 9223372036854775807))
+         (jvm-wrap x 32))
+        (else #f)))
+(define (unit-high? u) (and (fx>=? u #xD800) (fx<=? u #xDBFF)))
+(define (unit-low? u) (and (fx>=? u #xDC00) (fx<=? u #xDFFF)))
+(define (units->cp h l) (fx+ (fx* (fx- h #xD800) #x400) (fx+ (fx- l #xDC00) #x10000)))
+;; element I of char[] A as its unit, the JDK's fault past either end
+(define (char-array-unit a i)
+  (let ((n (ja-len a)))
+    (unless (and (fx>=? i 0) (fx<? i n))
+      (throw-jvm 'ArrayIndexOutOfBoundsException
+                 (string-append "Index " (number->string i) " out of bounds for length "
+                                (number->string n))))
+    (char-or-unit->integer (ja-ref a i))))
+;; A char[] parameter of an overload the compiler resolves: the checkcast first
+;; (a nil passes it), and a nil fails where the JDK first reads the array.
+(define (char-array-cast a)
+  (unless (or (jolt-nil? a) (char-array-arg? a)) (jolt-checkcast-fail a "[C"))
+  a)
+(define (char-array-length a)
+  (when (jolt-nil? a)
+    (throw-jvm 'NullPointerException "Cannot read the array length because \"a\" is null"))
+  (ja-len a))
+;; A CharSequence argument as its text; NPE, the JDK's message for the first
+;; read of a nil; #f for a value that is no CharSequence.
+(define (char-seq-text x npe)
+  (cond ((string? x) x)
+        ((jolt-nil? x) (throw-jvm 'NullPointerException npe))
+        ((jch-isa? (jolt-cast-class-name x) "java.lang.CharSequence") (jolt-str-render-one x))
+        (else #f)))
+;; ...and of an overload the compiler resolves, where anything else fails the cast
+(define (char-seq-cast x npe)
+  (or (char-seq-text x npe) (jolt-checkcast-fail x "java.lang.CharSequence")))
+(define (code-point-before-units a index start)
+  (let* ((i (fx- index 1)) (c2 (char-array-unit a i)))
+    (if (and (unit-low? c2) (fx>? i start))
+        (let ((c1 (char-array-unit a (fx- i 1))))
+          (if (unit-high? c1) (units->cp c1 c2) c2))
+        c2)))
+(define (code-point-count-units a off end)
+  (let loop ((i off) (n (fx- end off)))
+    (if (fx>=? i end)
+        n
+        (if (and (unit-high? (char-array-unit a i)) (fx<? (fx+ i 1) end)
+                 (unit-low? (char-array-unit a (fx+ i 1))))
+            (loop (fx+ i 2) (fx- n 1))
+            (loop (fx+ i 1) n)))))
+(define (offset-by-code-points-units a start count index offset)
+  (if (fx>=? offset 0)
+      (let ((limit (fx+ start count)))
+        (let loop ((x index) (i 0))
+          (if (and (fx<? x limit) (fx<? i offset))
+              (let ((x2 (fx+ x 1)))
+                (loop (if (and (unit-high? (char-array-unit a x)) (fx<? x2 limit)
+                               (unit-low? (char-array-unit a x2)))
+                          (fx+ x2 1)
+                          x2)
+                      (fx+ i 1)))
+              (if (fx<? i offset) (throw-jvm 'IndexOutOfBoundsException jolt-nil) x))))
+      (let loop ((x index) (i offset))
+        (if (and (fx>? x start) (fx<? i 0))
+            (let ((x2 (fx- x 1)))
+              (loop (if (and (unit-low? (char-array-unit a x2)) (fx>? x2 start)
+                             (unit-high? (char-array-unit a (fx- x2 1))))
+                        (fx- x2 1)
+                        x2)
+                    (fx+ i 1)))
+            (if (fx<? i 0) (throw-jvm 'IndexOutOfBoundsException jolt-nil) x)))))
+(define char-seq-length-npe
+  "Cannot invoke \"java.lang.CharSequence.length()\" because \"seq\" is null")
+(register-class-statics! "java.lang.Character"
+  (list
+   ;; codePointBefore(char[], int) and (CharSequence, int): a nil sequence is the
+   ;; CharSequence one's, as the Reflector picks it
+   (cons "codePointBefore"
+         (case-lambda
+           ((seq index)
+            (let ((i (reflect-int index)))
+              (cond ((not i) (jolt-reflect-no-method "codePointBefore" 2))
+                    ((char-array-arg? seq) (code-point-before-units seq i 0))
+                    ((char-seq-text seq "Cannot invoke \"java.lang.CharSequence.charAt(int)\" because \"seq\" is null")
+                     => (lambda (s)
+                          (let ((j (fx- i 1)) (n (string-length s)))
+                            (unless (and (fx>=? j 0) (fx<? j n)) (char-index-oob j n))
+                            (char->integer (string-ref s j)))))
+                    (else (jolt-reflect-no-method "codePointBefore" 2)))))
+           ;; codePointBefore(char[], int, int), the only overload at three
+           ((a index start)
+            (let* ((a (char-array-cast a)) (index (unbox-int-fast index)) (start (unbox-int-fast start))
+                   (n (char-array-length a)))
+              (when (or (fx<=? index start) (fx<? start 0) (fx>=? start n))
+                (throw-jvm 'IndexOutOfBoundsException jolt-nil))
+              (code-point-before-units a index start)))))
+   ;; codePointCount(char[], offset, count) and (CharSequence, begin, end)
+   (cons "codePointCount"
+         (lambda (seq b e)
+           (let ((b (reflect-int b)) (e (reflect-int e)))
+             (cond ((not (and b e)) (jolt-reflect-no-method "codePointCount" 3))
+                   ((char-array-arg? seq)
+                    (let ((n (ja-len seq)))
+                      (when (or (fx<? b 0) (fx<? e 0) (fx>? e (fx- n b)))
+                        (throw-jvm 'IndexOutOfBoundsException
+                                   (string-append "Range [" (number->string b) ", " (number->string b)
+                                                  " + " (number->string e) ") out of bounds for length "
+                                                  (number->string n))))
+                      (code-point-count-units seq b (fx+ b e))))
+                   ((char-seq-text seq char-seq-length-npe)
+                    => (lambda (s)
+                         (jvm-range-check 'IndexOutOfBoundsException (string-length s) b e)
+                         (fx- e b)))
+                   (else (jolt-reflect-no-method "codePointCount" 3))))))
+   ;; offsetByCodePoints(CharSequence, index, offset) and (char[], start, count,
+   ;; index, offset): one overload at each count, so the compiler resolves it
+   (cons "offsetByCodePoints"
+         (case-lambda
+           ((seq index offset)
+            ;; the cast, the ints, then the first read of the sequence
+            (unless (jolt-nil? seq) (char-seq-cast seq char-seq-length-npe))
+            (let* ((i (unbox-int-fast index)) (d (unbox-int-fast offset))
+                   (n (string-length (char-seq-text seq char-seq-length-npe))) (r (+ i d)))
+              (when (or (< i 0) (> i n) (< r 0) (> r n)) (throw-jvm 'IndexOutOfBoundsException jolt-nil))
+              r))
+           ((a start count index offset)
+            (let* ((a (char-array-cast a)) (start (unbox-int-fast start)) (count (unbox-int-fast count))
+                   (index (unbox-int-fast index)) (offset (unbox-int-fast offset))
+                   (n (char-array-length a)))
+              (when (or (fx>? count (fx- n start)) (fx<? start 0) (fx<? count 0)
+                        (fx<? index start) (fx>? index (fx+ start count)))
+                (throw-jvm 'IndexOutOfBoundsException jolt-nil))
+              (offset-by-code-points-units a start count index offset)))))
+   ;; each takes only a char, so a nil fails unboxing and an int is no char
+   (cons "isJavaLetter" (lambda (c) (char-java-ident-start? (unbox-char-fast c))))
+   (cons "isJavaLetterOrDigit" (lambda (c) (char-java-ident-part? (unbox-char-fast c))))
+   ;; ISO-LATIN-1 white space: space, tab, newline, form feed, return
+   (cons "isSpace" (lambda (c) (and (memv (char-or-unit->integer (unbox-char-fast c)) '(9 10 12 13 32)) #t)))
+   ;; the swapped unit can be a surrogate, which is a unit value here (values.ss)
+   (cons "reverseBytes"
+         (lambda (c)
+           (let ((u (fxand (char-or-unit->integer (unbox-char-fast c)) #xFFFF)))
+             (unit->jolt-char (fxior (fxsll (fxand u #xFF) 8) (fxsrl u 8))))))))
 
 ;; A char argument of an overload that takes only a char.
 (define (jolt-need-char x) (if (or (char? x) (jsurr? x)) x (jolt-cast-throw x "java.lang.Character")))
@@ -1169,18 +1639,32 @@
                ((char-array-arg? x) (char-array->string x))
                (else (jolt-str-render-one x))))
     ((x offset count)
+     (string-chars-null-check x)
      (unless (char-array-arg? x)
        (throw-jvm (quote ClassCastException)
                   (string-append "class " (jolt-class-name x) " cannot be cast to class [C")))
      (char-array-chunk x (jnum->exact offset) (jnum->exact count)
                        (quote StringIndexOutOfBoundsException)))))
+(define (string-chars-null-check x)
+  (when (jolt-nil? x)
+    (throw-jvm (quote NullPointerException) "Cannot read the array length because \"value\" is null")))
+;; String.valueOf(char[]), the overload a nil the compiler types as nil picks
+;; (records-interop.ss, the JDK signatures): the JDK reads the array's length.
+;; copyValueOf has only char[] overloads, so a nil fails there however it came.
+(define (string-value-of-chars x) (string-chars-null-check x) (string-value-of x))
+(define string-copy-value-of
+  (case-lambda
+    ((x) (string-value-of-chars x))
+    ((x offset count) (string-value-of x offset count))))
 (register-class-statics! "String"
   (list (cons "CASE_INSENSITIVE_ORDER" string-ci-comparator)
         (cons "valueOf" string-value-of)
-        (cons "copyValueOf" string-value-of)
+        (cons "valueOf([C)" string-value-of-chars)
+        (cons "copyValueOf" string-copy-value-of)
         ;; String.join(delim, elems) — elems as a collection or spread as varargs,
         ;; the two shapes the JVM overloads on.
         (cons "join" (lambda (delim . parts)
+                       (when (jolt-nil? delim) (throw-jvm (quote NullPointerException) jolt-nil))
                        (let ((items (if (and (fx=? (length parts) 1)
                                              (not (string? (car parts))))
                                         (seq->list (jolt-seq (car parts)))
@@ -1188,7 +1672,12 @@
                          (str-join-strs (map jolt-str-render-one items)
                                         (jolt-str-render-one delim)))))
         ;; String.format([Locale] fmt, Object...): jvm-format-string below
-        (cons "format" (lambda (a . rest) (jvm-format-string a rest)))))
+        ;; a nil first argument is the format, not a Locale, unless a format
+        ;; string follows it
+        (cons "format" (lambda (a . rest)
+                         (when (and (jolt-nil? a) (not (and (pair? rest) (string? (car rest)))))
+                           (throw-jvm (quote NullPointerException) "Cannot invoke \"String.length()\" because \"s\" is null"))
+                         (jvm-format-string a rest)))))
 
 ;; The text of a JVM format(…) call — String.format, and PrintStream's and
 ;; PrintWriter's printf/format, which all take ([Locale] String Object...). A
@@ -1390,6 +1879,13 @@
            ;; (reflection on the Class reads the registries it fills), and one
            ;; this program does not carry is a ClassNotFoundException
            (lazy-shims-class-for-name! nm)
+           ;; a class a stdlib or library provider claims (java.net.Socket is
+           ;; jolt.socket's) loads that provider, as a reference to it does: a
+           ;; capability probe must not answer ClassNotFoundException for a class
+           ;; the program can use (jolt-lang/jolt#1911)
+           (and (lib-try-autoload! nm)
+                (or (hashtable-ref class-statics-tbl nm #f)
+                    (hashtable-ref class-ctors-tbl nm #f)))
            (jch-known-exact? nm))))
 (define (forname-qualified? nm)
   (let loop ((i 0))
@@ -1473,12 +1969,11 @@
         (cons "contains" jolt-contains?) (cons "find" (rt-core-var "find"))
         (cons "keys" jolt-keys) (cons "vals" jolt-vals)
         (cons "peek" jolt-peek) (cons "pop" jolt-pop) (cons "subvec" (rt-core-var "subvec"))
-        ;; one array representation, so the typed aset/aget overloads are one
-        ;; each; aget/alength are the core fns, which know an array (jolt-nth
-        ;; alone does not)
-        (cons "aget" (rt-core-var "aget"))
+        ;; One representation covers the typed overloads. A two-argument aget
+        ;; is a single nth, without the core var's variadic index walk.
+        (cons "aget" (lambda (arr i) (jolt-nth arr i)))
         (cons "aset" (lambda (arr i v) (jolt-ref-put! arr (jnum->exact i) v) v))
-        (cons "alength" (rt-core-var "alength"))
+        (cons "alength" (lambda (arr) (jolt-alength arr)))
         (cons "booleanCast" jolt-boolean) (cons "charCast" jolt-char)
         (cons "byteCast" jolt-byte-cast) (cons "shortCast" jolt-short-cast)
         (cons "intCast" jolt-int-cast) (cons "longCast" jolt-long-cast)
@@ -1518,8 +2013,8 @@
 ;; is in some containers), and "?" answers when HOME is unset or empty too. So
 ;; HOME set to some other directory does not move user.home, as on the JVM, and
 ;; an unset HOME no longer leaves it "" (which made ~/x expand to a relative x).
-;; Windows keeps HOME: the JVM reads the profile folder there, which no passwd
-;; entry describes. Android reads HOME first: bionic has no passwd database, and
+;; Windows has no passwd entry: the JVM reads the profile folder there, and so
+;; does sys-win-profile-dir below. Android reads HOME first: bionic has no passwd database, and
 ;; its getpwuid makes up "/" or "/data" for an app's uid, so under Termux the
 ;; JVM rule would answer /data instead of the app's home. Bionic is told apart
 ;; by __system_property_get, which no other libc exports.
@@ -1575,10 +2070,56 @@
                           (and (not (= 0 np))
                                (let ((n (sys-c-string-at np)))
                                  (and (fx>? (string-length n) 0) n)))))))))))
+;; user.home on Windows: the profile directory, asked of Windows as the JVM asks
+;; it (java_props_md.c, SHGetKnownFolderPath with FOLDERID_Profile), so neither
+;; HOME nor USERPROFILE moves it. HOME is usually unset in a desktop shell, which
+;; made user.home "" and fs/expand-home relative; MSYS2's bash sets it to its own
+;; home, which is not the profile. OpenJDK 21 on Windows 11 answers the profile
+;; with HOME unset, with HOME and with USERPROFILE pointing elsewhere.
+;;
+;; Asked once, at the first user.home, as the passwd entry is: the profile does
+;; not change while the process runs. Two first callers may both ask, which is
+;; harmless -- they get the same answer. #f when Windows cannot say, and then
+;; user.home falls back to HOME, as before.
+(define sys-folderid-profile   ; {5E6C858F-0E22-4760-9AFE-EA3317B67173}
+  (bytevector #x8F #x85 #x6C #x5E #x22 #x0E #x60 #x47
+              #x9A #xFE #xEA #x33 #x17 #xB6 #x71 #x73))
+(define (sys-wide-string-at addr)
+  (let loop ((i 0))
+    (if (fx=? 0 (sa-foreign-ref 'unsigned-16 addr (fx* 2 i)))
+        (let ((bv (make-bytevector (fx* 2 i))))
+          (do ((j 0 (fx+ j 1))) ((fx=? j (fx* 2 i)))
+            (bytevector-u8-set! bv j (sa-foreign-ref 'unsigned-8 addr j)))
+          (utf16->string bv (endianness little)))
+        (loop (fx+ i 1)))))
+(define (sys-win-profile-read)
+  (guard (e (#t #f))
+    (sa-load-shared-object "shell32.dll")
+    (sa-load-shared-object "ole32.dll")
+    (and (sa-foreign-entry? "SHGetKnownFolderPath")
+         (sa-foreign-entry? "CoTaskMemFree")
+         (let ((get  (sa-foreign-procedure-runtime "SHGetKnownFolderPath"
+                                                   '(u8* unsigned-32 uptr u8*) 'int #f))
+               (free (sa-foreign-procedure-runtime "CoTaskMemFree" '(uptr) 'void #f))
+               (word (sa-foreign-sizeof 'void*))
+               (out  (make-bytevector 8 0)))
+           (let* ((hr (get sys-folderid-profile 0 0 out))
+                  (p  (bytevector-uint-ref out 0 (native-endianness) word)))
+             ;; the buffer is the caller's to free whether the call succeeded or not
+             (and (not (= 0 p))
+                  (let ((d (and (= 0 hr) (sys-wide-string-at p))))
+                    (free p)
+                    (and d (fx>? (string-length d) 0) d))))))))
+(define sys-win-profile-cache (box 'unset))
+(define (sys-win-profile-dir)
+  (let ((v (unbox sys-win-profile-cache)))
+    (if (eq? v 'unset)
+        (let ((d (sys-win-profile-read))) (set-box! sys-win-profile-cache d) d)
+        v)))
 (define sys-bionic? (and (jolt-foreign-proc-safe "__system_property_get" '(string u8*) 'int) #t))
 (define (sys-user-home)
   (let ((home (let ((h (getenv "HOME"))) (and h (fx>? (string-length h) 0) h))))
-    (cond ((eq? (sa-os-family) 'windows) (or home ""))
+    (cond ((eq? (sa-os-family) 'windows) (or (sys-win-profile-dir) home ""))
           ((and sys-bionic? home) home)
           (else
            (let ((d (sys-passwd-home)))

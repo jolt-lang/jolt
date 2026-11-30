@@ -224,14 +224,21 @@
 ;; case-lambda, not `. end`: a rest-arg list allocated on every call is most of
 ;; what a one-character (subs txt i (inc i)) costs, and a parser does that per
 ;; input position.
+;; A nil s answers nil, as clojure.string's fns do (nil-punning; the JVM
+;; throws NullPointerException, a :permissive divergence). The indices are not
+;; looked at then, as (get nil k) does not look at k.
 (define jolt-subs
   (case-lambda
     ((s start)
-     (let ((s (jolt-need-string s)))
-       (jolt-substr s (jolt->idx start) (string-length s))))
+     (if (jolt-nil? s)
+         jolt-nil
+         (let ((s (jolt-need-string s)))
+           (jolt-substr s (jolt->idx start) (string-length s)))))
     ((s start end)
-     (let ((s (jolt-need-string s)))
-       (jolt-substr s (jolt->idx start) (jolt->idx end))))))
+     (if (jolt-nil? s)
+         jolt-nil
+         (let ((s (jolt-need-string s)))
+           (jolt-substr s (jolt->idx start) (jolt->idx end)))))))
 
 ;; vec: a pvec from any seqable. A vector comes back as itself minus its
 ;; metadata — clojure.core/vec's (with-meta coll nil) — so it is a copy only when
@@ -294,10 +301,12 @@
      (keyword (if (jolt-nil? ns) #f ns) (jolt-need-string name)))
     (args (throw-jvm (quote ArityException) "Wrong number of args passed to: keyword"))))
 
-(define (jolt-symbol-new . args)
-  (cond
-    ((= (length args) 1)
-     (let ((a (car args)))
+;; A case-lambda, not (. args): symbol is called per token by tools.reader and
+;; rewrite-clj, and the rest list plus two length calls were most of a call.
+;; A string's symbol is built unpooled (values.ss jolt-symbol/unpooled).
+(define jolt-symbol-new
+  (case-lambda
+    ((a)
        (cond
          ((jolt-symbol? a) a)
          ;; (symbol "ns/name") splits the namespace at the FIRST "/" (JVM
@@ -311,27 +320,27 @@
             (if (string=? a "/")
                 (jolt-symbol #f "/")
                 (let loop ((i 1))
-                  (cond ((>= i slen) (jolt-symbol #f a))
+                  (cond ((fx>=? i slen) (jolt-symbol/unpooled #f a))
                         ((char=? (string-ref a i) #\/)
-                         (jolt-symbol (substring a 0 i) (substring a (+ i 1) slen)))
-                        (else (loop (+ i 1))))))))
+                         (jolt-symbol/unpooled (substring a 0 i) (substring a (fx+ i 1) slen)))
+                        (else (loop (fx+ i 1))))))))
          ((keyword? a) (jolt-symbol (keyword-t-ns a) (keyword-t-name a)))
          ;; (symbol a-var) -> the var's qualified symbol (clojure.spec.alpha/->sym).
          ((var-cell? a) (jolt-symbol (var-cell-ns a) (var-cell-name a)))
-         (else (throw-jvm (quote IllegalArgumentException) (string-append "no conversion to symbol: " (jolt-final-str a)))))))
+         (else (throw-jvm (quote IllegalArgumentException) (string-append "no conversion to symbol: " (jolt-final-str a))))))
     ;; (symbol ns name): a nil namespace is the no-ns sentinel #f (NOT jolt-nil),
     ;; so (symbol nil "x") equals (symbol "x") and the reader literal 'x — jolt=
     ;; compares ns with strict equal?, so a jolt-nil ns would differ from #f.
-    ((= (length args) 2)
-     (let ((ns (car args)) (nm (cadr args)))
+    ((ns nm)
+     (begin
        (unless (or (jolt-nil? ns) (string? ns))
          (throw-jvm (quote ClassCastException)
                     (string-append (jolt-final-str ns) " cannot be cast to java.lang.String")))
        (unless (string? nm)
          (throw-jvm (quote ClassCastException)
                     (string-append (jolt-final-str nm) " cannot be cast to java.lang.String")))
-       (jolt-symbol (if (jolt-nil? ns) #f ns) nm)))
-    (else (throw-jvm (quote ArityException) "Wrong number of args passed to: symbol"))))
+       (jolt-symbol/unpooled (if (jolt-nil? ns) #f ns) nm)))
+    (args (throw-jvm (quote ArityException) "Wrong number of args passed to: symbol"))))
 
 ;; gensym: per-process counter. The bump and the read are ONE step — a bare
 ;; (set! c (+ c 1)) followed by a read of c is a read-modify-write, and two
@@ -574,7 +583,12 @@
                  ((jsurr? x) (jsurr-unit x))
                  ((and (number? x) (exact? x)) (truncate x))
                  (else (jolt-cast-truncate-slow x)))))
-    (if (and (>= n lo) (<= n hi)) n (jolt-cast-range-throw name x))))
+    (cond ((and (>= n lo) (<= n hi)) n)
+          ;; RT.longCast takes a Ratio through its BigInteger, so the refusal
+          ;; names the truncation; byte and short name the ratio itself
+          ((and (equal? name "long") (number? x) (exact? x) (not (integer? x)))
+           (jolt-cast-range-throw name n))
+          (else (jolt-cast-range-throw name x)))))
 ;; A fixnum is what these casts are handed almost every time they are called —
 ;; (long (.length s)), (int i) in a loop — and it is already the answer, so each
 ;; cast checks for one before entering the generic path above. That path is not
@@ -700,11 +714,16 @@
         ((and (number? x) (exact? x)) (jolt-wrap64 (truncate x)))
         ;; Flonum bounds, so the clamp is flonum-vs-flonum (the exact bounds are
         ;; bignums on every Chez); an infinity clamps through the same compares.
-        ((flonum? x) (cond ((nan? x) 0)
-                           ((>= x 9223372036854775808.0) 9223372036854775807)
-                           ((<= x -9223372036854775808.0) -9223372036854775808)
-                           (else (jolt-flonum->integer x))))
+        ((flonum? x) (jolt-unchecked-long-of-double x))
+        ;; Float.longValue() is the same clamp on the float's value; the
+        ;; generic truncate below would wrap 2^64 (an infinity) to 0.
+        ((jfloat? x) (jolt-unchecked-long-of-double (jfloat-fl x)))
         (else (jolt-wrap64 (jolt-cast-truncate-slow x)))))
+(define (jolt-unchecked-long-of-double x)
+  (cond ((nan? x) 0)
+        ((>= x 9223372036854775808.0) 9223372036854775807)
+        ((<= x -9223372036854775808.0) -9223372036854775808)
+        (else (jolt-flonum->integer x))))
 (define (jolt-unchecked-int x)
   (cond
     ((fixnum? x)
@@ -717,12 +736,14 @@
     ;; #x10FFFF rather than the JVM's 16 bits.
     ((char? x) (char->integer x))
     ((jsurr? x) (jsurr-unit x))
-    ((flonum? x)
-     ;; double->int clamps like Java; flonum bounds keep the compares cheap
-     (cond ((nan? x) 0)
-           ((>= x 2147483648.0) 2147483647)
-           ((<= x -2147483648.0) -2147483648)
-           (else (jolt-flonum->integer x))))
+    ;; double->int and float->int clamp like Java; flonum bounds keep the
+    ;; compares cheap
+    ((or (flonum? x) (jfloat? x))
+     (let ((x (if (jfloat? x) (jfloat-fl x) x)))
+       (cond ((nan? x) 0)
+             ((>= x 2147483648.0) 2147483647)
+             ((<= x -2147483648.0) -2147483648)
+             (else (jolt-flonum->integer x)))))
     (else
      (let ((i (bitwise-and (jolt-unchecked-long x) #xffffffff)))
        (if (>= i #x80000000) (- i #x100000000) i)))))
@@ -768,3 +789,24 @@
 (def-var! "clojure.core" "numerator" (jolt-ratio-part "numerator" numerator))
 (def-var! "clojure.core" "denominator" (jolt-ratio-part "denominator" denominator))
 (def-var! "clojure.core" "compare" jolt-compare)
+
+;; ---- Java whitespace and String.strip, shared with the Gambit host -----------
+;; U+001C..U+001F (the file/group/record/unit separators) are whitespace to Java but
+;; carry no Unicode White_Space property, so char-whitespace? alone misses them.
+;; U+0085 (NEL) has White_Space but is a control character to Java, so it's out.
+;; Character/isWhitespace uses this too.
+(define (java-whitespace? c)
+  (let ((cp (char->integer c)))
+    (cond ((or (fx=? cp #xA0) (fx=? cp #x2007) (fx=? cp #x202F) (fx=? cp #x85)) #f)
+          ((and (fx>=? cp #x1C) (fx<=? cp #x1F)) #t)
+          (else (char-whitespace? c)))))
+;; String.strip / stripLeading / stripTrailing: Java whitespace off either end.
+(define (str-strip s left? right?)
+  (let ((len (string-length s)))
+    (let scan-l ((i 0))
+      (cond ((fx=? i len) "")
+            ((and left? (java-whitespace? (string-ref s i))) (scan-l (fx+ i 1)))
+            (else (let scan-r ((j (fx- len 1)))
+                    (if (and right? (fx>? j i) (java-whitespace? (string-ref s j)))
+                        (scan-r (fx- j 1))
+                        (substring s i (fx+ j 1)))))))))

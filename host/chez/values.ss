@@ -74,24 +74,20 @@
 ;; general formatter, ~230 ns for a fixnum, and its control-string cache sits
 ;; under one process-wide mutex, so eight threads rendering integers ran 17x
 ;; slower per thread than one. str, the printer and Long/toString render a
-;; fixnum through this; a bignum still goes to number->string. A negative value
-;; is walked as itself (quotient and remainder toward zero, the remainder
-;; negated per digit) rather than negated up front, so the most negative fixnum
-;; needs no special case.
+;; fixnum through this; a bignum still goes to number->string. The most
+;; negative fixnum has no fixnum magnitude, so it is the one value rendered
+;; through number->string.
 (define (jolt-fixnum->string n)
   (if (fx=? n 0)
       "0"
       (let* ((neg? (fx<? n 0))
-             (len (let count ((m n) (k (if neg? 1 0)))
-                    (if (fx=? m 0) k (count (fxquotient m 10) (fx+ k 1)))))
-             (s (make-string len)))
-        (when neg? (string-set! s 0 #\-))
-        (let fill ((m n) (i (fx- len 1)))
-          (if (fx=? m 0)
-              s
-              (let ((d (fxremainder m 10)))
-                (string-set! s i (integer->char (fx+ 48 (if neg? (fx- 0 d) d))))
-                (fill (fxquotient m 10) (fx- i 1))))))))
+             (m (if neg? (- n) n)))           ; generic: the most negative fixnum's
+        (if (not (fixnum? m))                 ; magnitude is not a fixnum
+            (number->string n)
+            (let* ((len (if neg? (fx+ 1 (fx-decimal-length m)) (fx-decimal-length m)))
+                   (s (make-string len #\-)))
+              (fx-fill-digits! s m len)
+              s)))))
 
 (define jolt-nil (make-jolt-nil-t))
 ;; SPLICED, not called. Chez compiles each top-level form on its own -- verified:
@@ -462,6 +458,16 @@
       (make-symbol-t (intern-symbol-string ns) name meta #f #f)))
 (define (jolt-symbol ns name) (make-symbol-t/pooled ns name jolt-nil))
 (define (jolt-symbol/meta ns name meta) (make-symbol-t/pooled ns name meta))
+;; A symbol clojure.core/symbol builds at run time from strings (#1713). Its
+;; strings are NOT pooled. The JVM's Symbol.intern does not .intern() them
+;; either: only a class file's literals are interned, so (identical? (name
+;; (symbol s)) (name (symbol s))) is false there, while two quoted '?a share
+;; a name, which jolt-symbol keeps. Pooling cost tools.reader ~95 ns per
+;; symbol it read: a front-cache miss and insert, then the pool probe, for a
+;; string made a moment before and never seen again. Equality falls back to
+;; string=? (jolt=2-sym), and the hash finds the name's memo cell when the
+;; symbol is first hashed (hasheq.ss symbol-hasheq). NS is #f or a string.
+(define (jolt-symbol/unpooled ns name) (make-symbol-t ns name jolt-nil #f #f))
 
 ;; ns/name identical means the hasheq is identical, so a symbol rebuilt only to
 ;; change its metadata inherits the cache instead of recomputing it. with-meta on

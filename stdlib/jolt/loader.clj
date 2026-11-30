@@ -676,9 +676,10 @@
    - :roots       [string] for `status`
    - :delegates   [Loader] for `status`
    - :members     [Loader] for `status`
+   - :prefixes    [string] the names `self-first` serves from its own roots
    - :context     host object for `(context l)`"
   [{:keys [id parent delegate-fn locate-fn gate-fn open-fn release-fn ns-load-fn
-           ns-vars-fn roots delegates members context]}]
+           ns-vars-fn roots delegates members prefixes context]}]
   (let [l (->LoaderImpl
            (or id (next-id "loader"))
            parent delegate-fn locate-fn gate-fn open-fn release-fn ns-load-fn
@@ -687,6 +688,7 @@
              roots (assoc :roots (vec roots))
              delegates (assoc :delegates (vec delegates))
              members (assoc :members (vec members))
+             prefixes (assoc :prefixes (vec (map str prefixes)))
              (some? context) (assoc :context context))
            {:links (atom {}) :in-flight (atom {}) :unloaded? (atom false)
             :facade (atom nil) :evicted (atom #{})})]
@@ -1010,6 +1012,7 @@
      {:id (next-id "self-first")
       :parent l
       :delegates [l]
+      :prefixes prefixes
       :delegate-fn (fn [req]
                      (if (name-matches? prefixes (:name req))
                        (or (own-hits req) (full-hits req))
@@ -1191,7 +1194,10 @@
                   {:kind :ns :file f}))
       :resource (into []
                       (for [root roots
-                            :let [f (root-file root (:name req))]
+                            ;; there or not: a compile that read the resource
+                            ;; from a later root misses once it appears here
+                            :let [_ (jolt.host/note-resource-probe! (str root) (:name req))
+                                  f (root-file root (:name req))]
                             :when f]
                         (cond-> {:kind :resource
                                  ;; an embedded key is its own location; a
@@ -1249,7 +1255,7 @@
                     (when-let [[lib opts] (first (expand-libspec item))]
                       (if (str/includes? (str lib) ".")
                         [lib opts]
-                        [(symbol (str prefix "." (str lib))) opts]))))
+                        [(symbol (str prefix "." lib)) opts]))))
             (rest spec)))
 
     :else nil))
@@ -1557,6 +1563,38 @@
 
 (declare ^:private dep-digest)
 
+(defn- read-context
+  "What decides the file a resource read under loader L lands on: the roots
+   of L and of every loader it consults, in order, with self-first's prefixes,
+   ending at the host's own source roots. nil when a loader in the chain is a
+   bare function (`->loader`) or not a jolt.loader loader at all, which no
+   description covers."
+  [l]
+  (cond
+    (identical? l (root)) (pr-str [:root (vec (jolt.host/source-roots))])
+    (not (instance? LoaderImpl l)) nil
+    :else
+    (let [{:keys [roots delegates members prefixes]} (:info l)]
+      (when-not (and (:delegate-fn l) (empty? delegates) (empty? members))
+        (let [subs (map read-context (or members delegates (some-> (:parent l) vector)))]
+          (when (every? some? subs)
+            (pr-str [roots prefixes (vec subs)])))))))
+
+(defn- res-path
+  "The sidecar listing the files a compile of the source at OWN read. The
+   reads were resolved through the ambient loader, so the list is named by
+   that loader's `read-context` as well as by the source: one library file
+   loaded in two contexts whose roots supply different copies of a resource
+   keeps two lists, where one list made the second context fold the first
+   one's (unchanged) files and load its artifact. A context nothing describes
+   gets a name no later run finds, so a namespace that reads something there
+   compiles every time instead of risking another context's build."
+  [own]
+  (str own "-at"
+       (jolt.host/content-key (or (read-context (current-loader))
+                                  (str (random-uuid))))
+       ".res"))
+
 (defn- full-key
   "OWN's artifact key over DEPS (names) and RES (files read), or nil when a
    dependency cannot be keyed."
@@ -1580,7 +1618,7 @@
     (binding [*keying* (conj *keying* ns-name)]
       (let [own (own-base dir ns-name file (read-source-text file))]
         (when-let [deps (read-name-list (str own ".deps"))]
-          (full-key home ns-name own deps (read-name-list (str own ".res"))))))))
+          (full-key home ns-name own deps (read-name-list (res-path own))))))))
 
 (defn- dep-digest
   "What dependency DEP contributes to a consumer's key in L, or nil."
@@ -1618,9 +1656,11 @@
   [l ns-name file text form-deps]
   (when-let [dir (jolt.host/loader-cache-dir)]
     (let [own (own-base dir ns-name file text)
-          deps (concat form-deps (read-name-list (str own ".deps")))]
+          deps (concat form-deps (read-name-list (str own ".deps")))
+          res (res-path own)]
       {:own own
-       :key (full-key l ns-name own deps (read-name-list (str own ".res")))})))
+       :res res
+       :key (full-key l ns-name own deps (read-name-list res))})))
 
 (defn- with-source-env
   "Run F with the bindings a private namespace's source evaluates under —
@@ -1710,7 +1750,7 @@
       (let [deps (sort (disj (into @rec (map str host-deps)) ns-name))
             res (sort (map str reads))]
         (jolt.host/write-loader-sidecar! (str (:own plan) ".deps") (str/join "\n" deps))
-        (jolt.host/write-loader-sidecar! (str (:own plan) ".res") (str/join "\n" res))
+        (jolt.host/write-loader-sidecar! (:res plan) (str/join "\n" res))
         (when-let [k (full-key l ns-name (:own plan) deps res)]
           (when captured
             (jolt.host/publish-loader-artifact! k captured k))

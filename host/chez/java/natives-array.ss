@@ -100,7 +100,22 @@
     ((char) #\nul)
     (else jolt-nil)))
 
-(define (na-idx i) (if (and (number? i) (not (exact? i))) (exact (truncate i)) (jolt-need-num i)))
+;; An index that is not a fixnum, as RT.intCast's longCast reads it: a double
+;; truncates, NaN is 0 ((long) NaN), and one past the long range is the
+;; IllegalArgumentException "Value out of range for long: 1.0E19"; a ratio
+;; truncates. What is left past the int range is the caller's to refuse
+;; (index-int-check!, on its out-of-bounds branch). (aget a ##NaN) raised Chez's
+;; exact error and (aget a 1/2) the backing's own range condition.
+(define (na-idx i)
+  (cond ((fixnum? i) i)
+        ((flonum? i)
+         (cond ((not (fl= i i)) 0)
+               ((or (fl> i 9.223372036854775807e18) (fl< i -9.223372036854775808e18))
+                (index-int-check! i))
+               (else (exact (fltruncate i)))))
+        ((and (number? i) (exact? i) (not (integer? i))) (truncate i))
+        ((and (number? i) (not (exact? i))) (exact (truncate i)))
+        (else (jolt-need-num i))))
 ;; A constructor's size, (double-array n) and its siblings: Numbers.T_array
 ;; reads it with Number.intValue, which keeps the low 32 bits of an integer and
 ;; saturates a double, so (double-array 4294967296) is empty and
@@ -189,21 +204,17 @@
                    ((bytevector? v) (bytevector-length v))
                    (else (flvector-length v)))))))
 (define (ja-len a) (ja-backing-len (jolt-array-vec a)))
-;; alength in call position (op registry): an array's length; nil is the
-;; NullPointerException the JVM raises rather than 0.
-;; The message names what was read, as the reference's helpful NPE does
-;; ("Cannot read the array length because \"xs\" is null"). An empty one reported
-;; as "Unhandled exception (NullPointerException): " and stopped. Note that an
-;; empty message is CORRECT for the NoSuchElementException sites elsewhere — the
-;; JVM's is genuinely null there — so this is not a blanket rule.
+;; alength in call position (op registry): an array's length. nil is 0, as
+;; (count nil) is: array reads pun nil like collection reads (aget nil is nil,
+;; aclone nil is nil). The JVM raises NullPointerException; a :permissive
+;; divergence in known-divergences.edn. A write (aset) on nil still raises.
 ;; Anything else that is not an array (a vector, string, map, list) is the
 ;; IllegalArgumentException the JVM's reflective RT.alength call raises. It used
 ;; to answer jolt-count, so code relying on alength to reject a non-array got a
 ;; plausible number instead (#1677). Every jolt array is a jolt-array record.
 (define (jolt-alength a)
   (cond ((jolt-array? a) (ja-len a))
-        ((jolt-nil? a)
-         (throw-jvm 'NullPointerException "Cannot read the array length because the array is null"))
+        ((jolt-nil? a) 0)
         (else (throw-jvm 'IllegalArgumentException
                          "No matching method alength found taking 1 args"))))
 ;; A reference array of component class cls (a JVM name string) over the
@@ -213,10 +224,16 @@
 ;; host/gambit/rt-core.ss has its own, a vector: that host has no arrays.
 (define (jolt-ref-array xs cls)
   (make-jolt-array (list->vector (if (list? xs) xs (seq->list xs))) cls))
-;; (alength a) on a hinted array (the numeric pass's :v-alength). Same answer as
-;; jolt-alength, so a lying hint (nil, a vector) keeps its NPE and its throw.
+;; (alength a) on a hinted array (the numeric pass's :v-alength). A hint is a
+;; contract (the :type-hint-model divergence), so nil here does not pun as the
+;; unhinted jolt-alength does: it is the JVM's NullPointerException, as every
+;; other read through an array hint is (the ^doubles param binding, jolt-vaget).
+;; A lying non-array hint keeps jolt-alength's IllegalArgumentException.
 (define (jolt-valength a)
-  (if (jolt-array? a) (ja-len a) (jolt-alength a)))
+  (cond ((jolt-array? a) (ja-len a))
+        ((jolt-nil? a)
+         (throw-jvm 'NullPointerException "Cannot read the array length because the array is null"))
+        (else (jolt-alength a))))
 ;; An out-of-range index on the generic aget/aset path throws the typed JVM
 ;; exception with the JVM message. The proven ^doubles fast path (jolt-flaget/
 ;; jolt-flaset below) and the unboxed jolt-vaget/jolt-vaset skip this pre-check —
@@ -465,9 +482,8 @@
 ;; Copy n elements from SRC at soff into DST at doff — the region move behind
 ;; System/arraycopy, a ByteBuffer bulk get/put and a heap slice. Two bytevector
 ;; backings are one block move (memmove-shaped, so an overlapping region inside
-;; one byte array is correct without the backwards walk); everything else steps,
-;; descending when the regions overlap forwards in the SAME backing, which is
-;; what gives arraycopy's "as if through a temporary" without the temporary.
+;; one byte array is correct without the backwards walk). The element-wise
+;; fallback walks backwards for a forward overlap in the same backing.
 (define (ja-copy-range! src soff dst doff n)
   (let ((sv (jolt-array-vec src)) (dv (jolt-array-vec dst)))
     (cond
@@ -485,6 +501,9 @@
       ;; overlapping region inside one char array is correct without the
       ;; descending walk below — the same reason the bytevector arm is here.
       ((and (string? sv) (string? dv)) (sa-string-copy-range! dv doff sv soff (+ soff n)))
+      ;; Plain Object[] has a vector backing and accepts every reference.
+      ((and (eq? (jolt-array-kind src) 'object) (eq? (jolt-array-kind dst) 'object))
+       (vector-copy! sv soff dv doff n))
       ((and (eq? sv dv) (< soff doff))
        (let loop ((i (- n 1)))
          (when (>= i 0) (ja-set! dst (+ doff i) (ja-ref src (+ soff i))) (loop (- i 1)))))
@@ -889,10 +908,18 @@
 (define (na-head-checked? h)
   (or (fixnum? h) (string? h) (keyword-t? h) (flonum? h) (symbol-t? h) (char? h) (boolean? h)))
 (define (na-to-array coll)          (na-from-seq coll 'object))
+;; aclone of nil is nil, an array read punning nil like alength and aget (the
+;; JVM raises NullPointerException; :permissive in known-divergences.edn).
 (define (na-aclone arr)
-  (if (jolt-array? arr)
-      (make-jolt-array (ja-copy arr) (jolt-array-kind arr))
-      (na-from-seq arr 'object)))
+  (cond ((jolt-array? arr) (make-jolt-array (ja-copy arr) (jolt-array-kind arr)))
+        ((jolt-nil? arr) jolt-nil)
+        (else (na-from-seq arr 'object))))
+;; (aclone a) on a hinted array (the numeric pass's :v-aclone): a read through
+;; the hint, so nil is the JVM's NullPointerException, as jolt-valength's is.
+(define (jolt-vaclone arr)
+  (if (jolt-nil? arr)
+      (throw-jvm 'NullPointerException "Cannot invoke \"clone()\" because the array is null")
+      (na-aclone arr)))
 
 ;; --- typed aset (return the stored value) -----------------------------------
 ;; Through na-array-set! (below), so a byte array narrows what it is handed rather
@@ -935,7 +962,11 @@
 (define na-aset-boolean (na-typed-aset jolt-boolean))
 
 ;; --- coercions (identity on arrays; byte/short are masked scalar casts) ------
-(define (na-bytes x) (if (and (jolt-array? x) (eq? (jolt-array-kind x) 'byte)) x (na-byte-array x)))
+;; (bytes nil) is nil, as the other array casts and the JVM's cast are
+(define (na-bytes x)
+  (cond ((and (jolt-array? x) (eq? (jolt-array-kind x) 'byte)) x)
+        ((jolt-nil? x) jolt-nil)
+        (else (na-byte-array x))))
 (define (na-bytes? x) (and (jolt-array? x) (eq? (jolt-array-kind x) 'byte)))
 (define (na-identity x) x)
 (define (na-byte x) (jolt-byte-cast x))
@@ -1204,10 +1235,15 @@
   (if (string? kind) kind "java.lang.Object"))
 
 (define %na-ref-put! jolt-ref-put!)
+;; A write has nothing to pun: aset on nil is the JVM's NullPointerException
+;; (it was ref-put!'s "not a host table" RuntimeException). Every aset path —
+;; the 1-dim native op, the core var's multi-dim walk, RT/aset — writes here.
 (set! jolt-ref-put!
   (lambda (t k v)
-    (if (jolt-array? t) (begin (na-array-set-reflective! t k v) t)
-        (%na-ref-put! t k v))))
+    (cond ((jolt-array? t) (na-array-set-reflective! t k v) t)
+          ((jolt-nil? t)
+           (throw-jvm 'NullPointerException "Cannot store to array because the array is null"))
+          (else (%na-ref-put! t k v)))))
 (def-var! "jolt.host" "ref-put!" jolt-ref-put!)
 ;; native-op target for the 1-dim (aset arr i v): write through the array-aware
 ;; seam and return the stored value (JVM aset returns the val, not the array).
@@ -1475,6 +1511,11 @@
         (cons "set" (lambda (arr i v) (na-array-set-reflective! (na-need-array arr) (na-idx i) v) jolt-nil)))))
   (register-class-statics! "Array" statics)
   (register-class-statics! "java.lang.reflect.Array" statics))
+
+;; RT.EMPTY_ARRAY is a single zero-length Object[], including through reflection.
+(let ((fields (list (cons "EMPTY_ARRAY" (na-object-array 0)))))
+  (register-class-statics! "RT" fields)
+  (register-class-statics! "clojure.lang.RT" fields))
 
 ;; java.lang.reflect.Field over the modeled class registry: getDeclaredFields on
 ;; a Class naming a deftype/defrecord returns its declared fields, each
@@ -1873,12 +1914,15 @@
 ;; memory, so that case is refused here rather than read.
 (define (jolt-native-arg-long x) (if (fixnum? x) x (jolt-long-cast x)))
 (define (jolt-native-arg-double x) (if (flonum? x) x (jolt-double x)))
+;; What a refused argument is, for the message: its class, or nil.
+(define (jolt-native-arg-what x)
+  (if (jolt-nil? x) "nil" (jolt-class-name x)))
 (define (jolt-native-arg-bool x)
   (if (boolean? x)
       x
       (throw-jvm 'ClassCastException
                  (string-append "native region: a ^boolean parameter got "
-                                (jolt-class-name x)))))
+                                (jolt-native-arg-what x)))))
 ;; Each array check answers the backing it tested, which the call site hands C:
 ;; read once, since another thread's store can widen the array's backing to a
 ;; plain vector, and a second read after the check would pass that to C.
@@ -1886,7 +1930,7 @@
   (if (not (and (jolt-array? a) (eq? (jolt-array-kind a) 'double)))
       (throw-jvm 'ClassCastException
                  (string-append "native region: a ^doubles parameter got "
-                                (jolt-class-name a)))
+                                (jolt-native-arg-what a)))
       (let ((v (jolt-array-vec a)))
         (if (flvector? v)
             v
@@ -1899,7 +1943,7 @@
   (if (not (and (jolt-array? a) (eq? (jolt-array-kind a) 'long)))
       (throw-jvm 'ClassCastException
                  (string-append "native region: a ^longs parameter got "
-                                (jolt-class-name a)))
+                                (jolt-native-arg-what a)))
       (let ((v (jolt-array-vec a)))
         (if (fxvector? v)
             v
@@ -1913,7 +1957,7 @@
         v
         (throw-jvm 'ClassCastException
                    (string-append "native region: a ^bytes parameter got "
-                                  (jolt-class-name a))))))
+                                  (jolt-native-arg-what a))))))
 ;; An owned array result arrives as the region's malloc'd buffer PTR, which the
 ;; stub copies into a fresh Scheme array and frees. Until the copy has freed
 ;; it, a failure (the Scheme heap out of room for the array) frees it first.
@@ -2006,15 +2050,33 @@
               (sa-foreign-procedure (sa-foreign-entry-address "jolt_mir_feature_name") (integer-64) string))
       'none))
 
-;; base sym -> MIR module address, or a string: why the region has no code here
+;; base sym -> MIR module address, or a string: why the region has no code
+;; here. A failure is kept with the library set it failed against
+;; (jolt-mir-libraries): a region whose C calls a defextern no library defined
+;; yet compiles again once ffi/load-library (or a :jolt/native) has opened
+;; another, rather than failing for the rest of the process.
 (define jolt-mir-modules (make-hashtable string-hash string=?))
+(define jolt-mir-failed-at (make-hashtable string-hash string=?))
+
+;; How many native libraries this process has opened (java/ffi.ss, which loads
+;; after this file): the set only grows, so its size says when it changed.
+(define (jolt-mir-libraries)
+  (length (or (vector-ref ffi-native-handles 0) '())))
 
 (define (jolt-mir-module base)
   (jolt-with-mutex jolt-mir-mutex
-    (or (hashtable-ref jolt-mir-modules base #f)
-        (let ((m (jolt-mir-compile base)))
-          (hashtable-set! jolt-mir-modules base m)
-          m))))
+    (let ((had (hashtable-ref jolt-mir-modules base #f)))
+      (if (and had (not (and (string? had)
+                             (not (eqv? (hashtable-ref jolt-mir-failed-at base #f)
+                                        (jolt-mir-libraries))))))
+          had
+          (let ((libs (jolt-mir-libraries))
+                (m (jolt-mir-compile base)))
+            (hashtable-set! jolt-mir-modules base m)
+            (if (string? m)
+                (hashtable-set! jolt-mir-failed-at base libs)
+                (hashtable-delete! jolt-mir-failed-at base))
+            m)))))
 
 (define (jolt-mir-compile base)
   (let ((src (jolt-native-source base)))
@@ -2100,3 +2162,7 @@
                                                 ((jolt-native-entry sym) "jit")
                                                 (else jolt-nil))))))
                    (jolt-native-registered)))))
+
+;; records-interop.ss jolt-checkcast-kind: an array's element kind, for the
+;; cast a resolved call emits on a primitive array parameter.
+(set! jolt-array-kind-of (lambda (x) (and (jolt-array? x) (jolt-array-kind x))))

@@ -411,3 +411,36 @@
     (lambda (obj method-name argc)
       (or (and prev (prev obj method-name argc))
           (cd-default-find obj method-name argc)))))
+;; The two collection methods records-dispatch.ss's jolt collections answer
+;; through these shims (its set-rd-coll-hooks! note).
+;;
+;; Collection.toArray(T[]), RT.seqToPassedArray: into the array when it is long
+;; enough, with a nil after the last element when it is longer; else into a new
+;; one of its component class. toArray(IntFunction) is toArray of what the
+;; function makes of 0. Nil is the Object[] overload's (the first the Reflector
+;; finds), which fails reading its length; anything else fits neither.
+(define (cd-to-array-into obj a)
+  (cond
+    ((jolt-nil? a)
+     (throw-jvm 'NullPointerException "Cannot read the array length because \"dest\" is null"))
+    ((and (jolt-array? a) (let ((k (jolt-array-kind a))) (or (eq? k 'object) (string? k))))
+     (let* ((kind (jolt-array-kind a))
+            (xs (let ((s (jolt-seq obj))) (if (jolt-nil? s) '() (seq->list s))))
+            (n (length xs)) (alen (ja-len a))
+            (dest (if (> n alen) (make-jolt-array (na-make-backing n kind jolt-nil) kind) a)))
+       (let loop ((xs xs) (i 0))
+         (unless (null? xs)
+           (when (string? kind) (na-ref-store-check! dest i kind (car xs)))
+           (ja-set! dest i (car xs))
+           (loop (cdr xs) (fx+ i 1))))
+       (when (< n alen) (ja-set! dest n jolt-nil))
+       dest))
+    ((or (rd-ifn? a) (rd-instance-of? "java.util.function.IntFunction" a))
+     (cd-to-array-into obj (jolt-checkcast "[Ljava.lang.Object;" (jolt-fi-call a "apply" 0))))
+    (else (no-method-throw "toArray" obj 1))))
+(define (cd-map-default name argc)
+  (let loop ((ds cd-map-defaults))
+    (cond ((null? ds) #f)
+          ((and (string=? (caar ds) name) (fx=? (cadar ds) argc)) (caddar ds))
+          (else (loop (cdr ds))))))
+(set-rd-coll-hooks! cd-to-array-into cd-map-default)

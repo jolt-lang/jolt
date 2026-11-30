@@ -123,6 +123,15 @@
 (define (sa-total-memory-bytes)
   (current-memory-bytes))
 
+;; (sa-static-memory-bytes) -> exact integer
+;; The boot image's share of sa-bytes-allocated: what Chez's static generation
+;; holds, the compiled runtime and stdlib that no collection moves or frees. The
+;; heap ceiling leaves it out, as -Xmx leaves out code and metaspace (rt.ss
+;; jolt-install-gc-policy!). Contract: bytes the program's data can never use.
+;; Degradation: 0 -- the ceiling then counts the image, as it did before.
+(define (sa-static-memory-bytes)
+  (bytes-allocated 'static))
+
 ;; (sa-gc-reserve-ratio! r) -> void
 ;; How much free memory the collector keeps from the OS after a collection, as a
 ;; ratio of the memory in use (a nonnegative real): the rest it returns. Chez's
@@ -2282,9 +2291,14 @@
 (define-syntax sa-ufx=? (syntax-rules () ((_ a b) (#3%fx=? a b))))
 (define-syntax sa-ufxand (syntax-rules () ((_ a b) (#3%fxand a b))))
 (define-syntax sa-ufxxor (syntax-rules () ((_ a b) (#3%fxxor a b))))
+(define-syntax sa-ufx* (syntax-rules () ((_ a b) (#3%fx* a b))))
+(define-syntax sa-ufxior (syntax-rules () ((_ a b) (#3%fxior a b))))
+(define-syntax sa-ufxsra (syntax-rules () ((_ a b) (#3%fxsra a b))))
+(define-syntax sa-ufxsll (syntax-rules () ((_ a b) (#3%fxsll a b))))
 (define-syntax sa-uvector-ref (syntax-rules () ((_ v i) (#3%vector-ref v i))))
 (define-syntax sa-uvector-set! (syntax-rules () ((_ v i x) (#3%vector-set! v i x))))
 (define-syntax sa-ustring-ref (syntax-rules () ((_ s i) (#3%string-ref s i))))
+(define-syntax sa-ustring-set! (syntax-rules () ((_ s i c) (#3%string-set! s i c))))
 (define-syntax sa-uflvector-ref (syntax-rules () ((_ v i) (#3%flvector-ref v i))))
 (define-syntax sa-uflvector-set! (syntax-rules () ((_ v i x) (#3%flvector-set! v i x))))
 (define-syntax sa-ubytevector-ieee-single-native-ref

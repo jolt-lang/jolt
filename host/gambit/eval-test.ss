@@ -410,6 +410,64 @@
 (check "(try (jolt.ffi/__ccallable (fn [d] nil) [:int] [:by-value [:struct [[:a :int]]]]) (catch Throwable t (ex-message t)))"
        "\"jolt.ffi/foreign-callable: ffi is unsupported on the gambit target\"")
 
+;; A host call on a receiver whose class the compiler knows casts its argument
+;; at the call site with the checkcast's wording; one through an untyped local
+;; reaches the method, which refuses with Class.cast's (records-interop.ss).
+(check "(try (let [e (Exception. \"o\")] (.addSuppressed e \"s\")) (catch ClassCastException c (ex-message c)))"
+       "\"class java.lang.String cannot be cast to class java.lang.Throwable (java.lang.String and java.lang.Throwable are in module java.base of loader 'bootstrap')\"")
+(check "(try ((fn [e x] (.addSuppressed e x)) (Exception. \"o\") \"s\") (catch ClassCastException c (ex-message c)))"
+       "\"Cannot cast java.lang.String to java.lang.Throwable\"")
+(check "(try (.compareTo \"a\" 1) (catch ClassCastException c (ex-message c)))"
+       "\"class java.lang.Long cannot be cast to class java.lang.String (java.lang.Long and java.lang.String are in module java.base of loader 'bootstrap')\"")
+
+;; instance? on jolt's own collections answers from the class graph, which a
+;; resolved call's argument cast relies on ((String/join "," [...]) casts the
+;; vector to Iterable)
+(check "[(mapv #(instance? % [1]) [java.util.List clojure.lang.IPersistentVector java.util.Collection Iterable java.util.RandomAccess]) (mapv #(instance? Iterable %) [(list 1) {:a 1} #{1} (seq [1]) (range 3)])]"
+       "[[true true true true true] [true true true true true]]")
+
+;; The JDK signature table's methods (records-interop.ss) dispatch here too:
+;; String.compareTo and the strip family, a number's compareTo, the boxed
+;; numbers' and Character's valueOf, String/valueOf, and java.util.UUID's
+;; statics and compareTo, each answering what the Chez build answers.
+(check "((fn [x y] (.compareTo x y)) \"a\" \"c\")"
+       "-2")
+(check "(try ((fn [x y] (.compareTo x y)) \"a\" 1) (catch ClassCastException c (ex-message c)))"
+       "\"Cannot cast java.lang.Long to java.lang.String\"")
+(check "[((fn [x y] (.compareTo x y)) 1 2) ((fn [x y] (.compareTo x y)) 2.5 1.5) ((fn [x y] (.compareTo x y)) 1/2 1) (.compareTo 3 3)]"
+       "[-1 1 -1 0]")
+(check "(try ((fn [x y] (.compareTo x y)) 1 \"a\") (catch ClassCastException c (ex-message c)))"
+       "\"Cannot cast java.lang.String to java.lang.Long\"")
+(check "(try (let [x (Long/valueOf 1)] (.compareTo x \"a\")) (catch ClassCastException c (ex-message c)))"
+       "\"class java.lang.String cannot be cast to class java.lang.Long (java.lang.String and java.lang.Long are in module java.base of loader 'bootstrap')\"")
+(check "[(Long/valueOf \"12\") (Long/valueOf 7) (Long/decode \"0x10\") (Double/valueOf \"1.5\") (Double/valueOf 2.0) (Character/valueOf \\a) (String/valueOf 12)]"
+       "[12 7 16 1.5 2.0 \\a \"12\"]")
+;; a static call no overload fits takes the Reflector's member: a Double fits
+;; neither Long.valueOf(long) nor (String)
+(check "(try (Long/valueOf (Double/valueOf \"1\")) (catch IllegalArgumentException e (ex-message e)))"
+       "\"No matching method valueOf found taking 1 args\"")
+;; compareTo of nil is the method's NullPointerException, resolved or not
+(check "(try (.compareTo (java.util.UUID/fromString \"1-1-1-1-1\") nil) (catch NullPointerException e (ex-message e)))"
+       "\"Cannot read field \\\"mostSigBits\\\" because \\\"val\\\" is null\"")
+(check "[(try ((fn [x y] (.compareTo x y)) 1 nil) (catch NullPointerException e (ex-message e))) (try ((fn [x y] (.compareTo x y)) \"a\" nil) (catch NullPointerException e (ex-message e)))]"
+       "[\"Cannot read field \\\"value\\\" because \\\"anotherLong\\\" is null\" \"Cannot read field \\\"value\\\" because \\\"anotherString\\\" is null\"]")
+;; a constructor handed a nil cause has set it: initCause refuses after
+(check "(try (.initCause (Exception. \"o\" nil) (Exception. \"b\")) (catch IllegalStateException e (ex-message e)))"
+       "\"Can't overwrite cause with java.lang.Exception: b\"")
+;; a throwable's toString is Throwable's, ExceptionInfo's with its data
+(check "[(str (Exception. \"b\")) (.toString (Exception. \"b\")) (str (ex-info \"x\" {:a 1})) (str (RuntimeException.))]"
+       "[\"java.lang.Exception: b\" \"java.lang.Exception: b\" \"clojure.lang.ExceptionInfo: x {:a 1}\" \"java.lang.RuntimeException\"]")
+(check "(str (java.util.UUID/fromString \"1-1-1-1-1\"))"
+       "\"00000001-0001-0001-0001-000000000001\"")
+(check "(class (java.util.UUID/randomUUID))"
+       "java.util.UUID")
+(check "(.compareTo (java.util.UUID/fromString \"00000000-0000-0000-0000-000000000001\") (java.util.UUID/fromString \"00000000-0000-0000-0000-000000000002\"))"
+       "-1")
+(check "(try ((fn [x y] (.compareTo x y)) (java.util.UUID/randomUUID) \"a\") (catch ClassCastException c (ex-message c)))"
+       "\"Cannot cast java.lang.String to java.util.UUID\"")
+(check "[(.strip \" a \") (.stripLeading \" a \") (.stripTrailing \" a \") (.intern \"a\")]"
+       "[\"a\" \"a \" \" a\" \"a\"]")
+
 (printf "eval-test: ~a failure(s)\n" failures)
 (if (= failures 0)
     (begin (display "eval-test: PASS — jolt compiles and evaluates on native gsi\n") (exit 0))

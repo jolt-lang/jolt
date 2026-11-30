@@ -91,7 +91,16 @@
     ((and (number? x) (exact? x) (integer? x)) (make-jbigdec x 0))
     ((and (number? x) (exact? x) (rational? x)) (jbd-rational->bigdec x))
     ((string? x) (jolt-bigdec-from-string x))
+    ;; BigDecimal.valueOf(double) parses Double.toString, so NaN and the
+    ;; infinities fail on their first letter
+    ((and (flonum? x) (or (nan? x) (infinite? x)))
+     (throw-jvm 'NumberFormatException
+                (string-append "Character " (if (nan? x) "N" "I")
+                               " is neither a decimal digit number, decimal point, nor \"e\" notation exponential mark.")))
     ((number? x) (jolt-bigdec-from-string (jolt-num->string x)))
+    ;; nil passes every instance? test in clojure.core/bigdec and dies in its
+    ;; final Number cast: a NullPointerException
+    ((jolt-nil? x) (throw-jvm 'NullPointerException jolt-nil))
     (else (throw-jvm (if (string? x) (quote NumberFormatException) (quote IllegalArgumentException))
                  (string-append "bigdec: cannot coerce " (jolt-final-str x))))))
 
@@ -499,6 +508,9 @@
   ;; JVM returns 0.050.
   (list (cons "valueOf"
               (lambda (x . rest)
+                ;; nil fits neither valueOf(long) nor valueOf(double)
+                (when (jolt-nil? x)
+                  (throw-jvm (quote IllegalArgumentException) "No matching method valueOf found taking 1 args"))
                 (if (null? rest)
                     (jolt-bigdec x)
                     (make-jbigdec (jnum->exact x) (jnum->exact (car rest))))))
@@ -659,6 +671,12 @@
 (define (jbd-precision bd)
   (if (= 0 (jbigdec-unscaled bd)) 1 (jbd-digits (jbigdec-unscaled bd))))
 
+;; A BigDecimal parameter's argument: Class.cast's refusal for another class,
+;; since only an unresolved call gets here with one; nil is the method's own NPE.
+(define (jbd-own-arg x)
+  (cond ((jbigdec? x) x)
+        ((jolt-nil? x) (throw-jvm 'NullPointerException "Cannot read field \"scale\" because \"val\" is null"))
+        (else (jolt-reflect-cast-fail x "java.math.BigDecimal"))))
 (define jbd-instance-members
   (list
    ;; --- scale and rounding ---------------------------------------------------
@@ -691,10 +709,15 @@
              (when (< k 0)
                (jolt-throw (jolt-host-throwable "java.lang.ArithmeticException" "Invalid operation")))
              (make-jbigdec (expt (jbigdec-unscaled b) k) (* (jbigdec-scale b) k)))))
-   (cons "min" (lambda (b x) (jbd-min2 b (jbd-coerce x))))
-   (cons "max" (lambda (b x) (jbd-max2 b (jbd-coerce x))))
+   ;; min/max(BigDecimal), like compareTo below: another class is the
+   ;; reflector's cast (a resolved call casts first), nil the method's NPE
+   (cons "min" (lambda (b x) (jbd-min2 b (jbd-coerce (jbd-own-arg x)))))
+   (cons "max" (lambda (b x) (jbd-max2 b (jbd-coerce (jbd-own-arg x)))))
    ;; --- comparison, conversion, identity ------------------------------------
-   (cons "compareTo" (lambda (b x) (->num (jbd-compare2 b (jbd-coerce x)))))
+   ;; compareTo(BigDecimal): a resolved call casts first (records-interop.ss
+   ;; jolt-checkcast), so another class here is the reflector's cast; nil is
+   ;; still the method's NullPointerException
+   (cons "compareTo" (lambda (b x) (->num (jbd-compare2 b (jbd-coerce (jbd-own-arg x))))))
    ;; jolt's bigdec equality is by VALUE throughout — (= 1.5M 1.50M) is true, the
    ;; hash strips trailing zeros to match — so .equals answers what = answers
    ;; rather than contradicting it with the JVM's scale-sensitive test.

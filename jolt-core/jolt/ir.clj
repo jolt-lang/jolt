@@ -196,6 +196,12 @@
 ;; :inline-guard :fn :ns :name :token             :fn  (a guarded splice's test:
 ;;                                                     the fn read off the var is
 ;;                                                     the root :token stamped)
+;; :proto-guard  :fn :recv :ns :name :proto :method :desc :k
+;;                                                :fn :recv  (a specialized
+;;                                                     protocol site's test, #1861:
+;;                                                     the var holds the protocol
+;;                                                     fn, :recv's type is :desc and
+;;                                                     its impl is :k)
 ;;
 ;;  * the positions map-ir-children / reduce-ir-children recurse. A `?` marks an
 ;;    optional position recursed only when present.
@@ -220,8 +226,8 @@
 ;;   :fl-aget :fl-aset       an aget/aset over a ^doubles array, lowered to the
 ;;   :v-aget :v-aset         unboxed flvector path / to the direct backing path for
 ;;   :b-aset :v-alength      the other array kinds / to the byte store, which owns
-;;                           the signed-8-bit narrowing / a hinted alength
-;;                           (jolt.passes.numeric).
+;;   :v-aclone               the signed-8-bit narrowing / a hinted alength / a
+;;                           hinted aclone (jolt.passes.numeric).
 ;;   :prim-op                a clojure.core call lowered to a Chez primitive over
 ;;                           operands the collection lattice proved
 ;;                           (jolt.passes.types str-prim-op).
@@ -232,6 +238,13 @@
 ;;                           hint (analyzer) or by inference (jolt.passes.types).
 ;;                           Drives the direct interop emit, and is what the
 ;;                           call's own answer type is read off.
+;;   :target-class           a :host-call receiver's class as the JVM compiler
+;;                           would know it (analyzer, hints.clj node-jclass): the
+;;                           back end casts the arguments of such a resolved call
+;;                           the way the JVM's checkcast does.
+;;   :arg-casts              the parameter classes of the one method such a call
+;;                           resolves to (the runtime's signature table), which
+;;                           the back end casts or unboxes each argument to.
 ;;   :devirt-type :devirt-*  a monomorphic protocol call's resolved impl (backend).
 ;;   :num-ret                a ^double/^long declared return, on a :var node
 ;;   :jvm-long-ret           every arglist tagged ^long, on a :var node: the JVM
@@ -265,11 +278,14 @@
 ;;   :meta-expr              a :def's evaluated metadata expression.
 ;;   :pos                    reader source position {:line :column :file}.
 ;;   :letrec                 a :let that must lower to letrec* (mutual recursion).
+;;   :dcast                  :double or :long on a :local that reads a
+;;                           ^double/^long-hinted let/loop binding (analyzer);
+;;                           the numeric pass casts its arithmetic uses.
 (def node-ops
   #{:const :local :var :the-var :host :host-static :host-new :if :do :invoke :def
     :let :let-values :loop :recur :fn :vector :map :set :quote :throw :coerce :try :host-call
     :set-var :set-field :defmacro :ffi-layout :ffi-fn :ffi-callable :regex :inst :uuid :bigdec
-    :the-ns :load-time-value :inline-guard :native-region})
+    :the-ns :load-time-value :inline-guard :proto-guard :native-region})
 
 ;; op -> the keys a node of that op must carry. Optional keys (:init, annotations)
 ;; are not listed. Kept conservative for the leaf/host ops so a shape change
@@ -288,6 +304,7 @@
    :ffi-fn [:csym :argtypes :rettype] :ffi-callable [:fn :argtypes :rettype]
    :regex [:source] :inst [:source] :uuid [:source] :bigdec [:source]
    :the-ns [:name] :load-time-value [:expr] :inline-guard [:fn :ns :name :token]
+   :proto-guard [:fn :recv :ns :name :proto :method :desc :k]
    :native-region [:sym :src :kinds :result :mode :args :raise]})
 
 ;; Problems with THIS node's shape (not its children): an unknown or missing :op,
@@ -382,6 +399,7 @@
    :ffi-callable [[:fn :node]]
    :native-region [[:args :nodes] [:raise :node]]
    :inline-guard [[:fn :node]]
+   :proto-guard [[:fn :node] [:recv :node]]
    :invoke [[:fn :node] [:args :nodes]]
    :vector [[:items :nodes]]
    :set [[:items :nodes]]

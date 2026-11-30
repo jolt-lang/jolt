@@ -180,6 +180,26 @@
 (define (jclass-retired? x)
   (let ((st (jhost-state x)))
     (and (fx>? (vector-length st) 1) (eq? (vector-ref st 1) 'retired))))
+;; A redefinition makes the token the name interned to so far the OLD class's,
+;; as on the JVM, where a Class held before -- (def c (class x)), a defmethod
+;; key -- keeps naming the class it was, and the type's name now names a new
+;; one: the token is marked retired in place and filed as the old descriptor's,
+;; and every name it was interned under (the tag and its JVM spelling) is dropped
+;; so the next lookup mints the new class's token. The drop epoch retires the
+;; per-site and (class x) caches that held it.
+(set! retire-class-token-hook
+  (lambda (tag old-desc)
+    (jolt-with-mutex hsc-mu
+      (let ((tok (hashtable-ref jolt-class-for-tbl tag #f)))
+        (when (and tok (not (jclass-retired? tok))
+                   (not (hashtable-ref retired-class-tokens old-desc #f)))
+          (jhost-state-set! tok (vector (jrdesc-tag old-desc) 'retired))
+          (hashtable-set! retired-class-tokens old-desc tok)
+          (vector-for-each
+            (lambda (k) (when (eq? tok (hashtable-ref jolt-class-for-tbl k #f))
+                          (hashtable-delete! jolt-class-for-tbl k)))
+            (hashtable-keys jolt-class-for-tbl))
+          (set! jolt-class-for-drop-epoch (fx+ jolt-class-for-drop-epoch 1)))))))
 ;; extends? asks it of its type argument: such a class is matched by identity
 ;; alone, its name being the new class's
 (def-var! "jolt.host" "retired-class?" (lambda (x) (and (jclass? x) (jclass-retired? x))))
@@ -199,6 +219,29 @@
                (tok (jolt-class-for name)))
           (memory-order-release)
           (set-box! site (cons epoch tok))
+          tok))))
+
+;; (class x)'s interner: jolt-class-for keyed by the IDENTITY of the name string,
+;; in front of its string-keyed table. The class-name walk answers each type
+;; with the same string object every time (a literal, or a tag held by the
+;; type's descriptor), so an eq? probe finds it without hashing and comparing
+;; the characters -- that hash was most of what (class x) cost: 100 ns for a
+;; java.io.File or a Long, 40 with this. Only (class x) asks it: the analyzer
+;; and resolve hand jolt-class-for names they just built, which would only
+;; churn this table. An entry carries the drop epoch it was made in, so a token
+;; the hook below drops is never served from here. Ephemeron-keyed: a name's
+;; own token may hold that string as its canonical name. Reads are lock-free
+;; like every runtime table; inserts take their own mutex.
+(define jolt-class-for-eq-tbl (make-ephemeron-eq-hashtable))
+(define jolt-class-for-eq-mu (make-mutex))
+(define (jolt-class-for/eq name)
+  (let ((e (hashtable-ref jolt-class-for-eq-tbl name #f)))
+    (if (and e (fx= (car e) jolt-class-for-drop-epoch))
+        (cdr e)
+        (let* ((epoch jolt-class-for-drop-epoch)
+               (tok (jolt-class-for name)))
+          (jolt-with-mutex jolt-class-for-eq-mu
+            (hashtable-set! jolt-class-for-eq-tbl name (cons epoch tok)))
           tok))))
 
 ;; Long/TYPE and its eight siblings are the primitive CLASSES, not their names.
@@ -384,11 +427,7 @@
         (cons "cast" (lambda (self o)
                        (if (or (jolt-nil? o) (instance-check self o))
                            o
-                           (throw-jvm
-                            'ClassCastException
-                            (string-append "class " (jclass-jvm-name (jolt-class o))
-                                           " cannot be cast to class "
-                                           (jclass-jvm-name self))))))
+                           (jolt-reflect-cast-fail o (jclass-jvm-name self)))))
         ;; getModifiers: the JVM bitmask, derived from the class graph (jolt has
         ;; no bytecode to read one out of). Modifier's predicates read it.
         (cons "getModifiers" (lambda (self) (->num (jch-modifiers (jclass-name self)))))

@@ -883,6 +883,54 @@
       "a/b: Input/output error")
 (same "a bare path" (fs-exception-message-for #t "a/b" #f #f) "a\\b")
 
+;; --- a path too long for Win32 as it is -------------------------------------------
+;; Past 247 characters a path goes to Win32 as \\?\ and its full form, the JDK's
+;; WindowsPath.getPathForWin32Calls; a UNC path's form is \\?\UNC\server\share.
+(same "a drive path's \\\\?\\ form"
+      (win32-verbatim-full-path "C:\\Users\\x\\file") "\\\\?\\C:\\Users\\x\\file")
+(same "a UNC path's \\\\?\\ form"
+      (win32-verbatim-full-path "\\\\srv\\sh\\file") "\\\\?\\UNC\\srv\\sh\\file")
+;; //?/x and //./x come out of GetFullPathNameW as \\?\x and \\.\x: not UNC
+(same "a \\\\?\\ full form stays as it is"
+      (win32-verbatim-full-path "\\\\?\\C:\\Users\\x\\file") "\\\\?\\C:\\Users\\x\\file")
+(same "a \\\\.\\ full form's \\\\?\\ form"
+      (win32-verbatim-full-path "\\\\.\\C:\\Users\\x\\file") "\\\\?\\C:\\Users\\x\\file")
+(ok "a \\\\?\\ path is taken as given" (win32-verbatim-path? "\\\\?\\C:\\x"))
+;; Win32 holds a \\.\ path to MAX_PATH, so a long one is rewritten too
+(ok "a \\\\.\\ path is not" (not (win32-verbatim-path? "\\\\.\\pipe\\x")))
+(ok "a //?/ path is not" (not (win32-verbatim-path? "//?/C:/x")))
+(ok "a UNC path is not" (not (win32-verbatim-path? "\\\\srv\\sh\\x")))
+(ok "a drive path is not" (not (win32-verbatim-path? "C:\\x")))
+;; On Windows the rewrite happens only past the limit; elsewhere never. Asked
+;; with no buffer, GetFullPathNameW answers a size near the string's own length,
+;; not the full form's, so these rows have "." and ".." and doubled separators
+;; that collapse to a shorter full form.
+(let* ((a250 (make-string 250 #\a))
+       (want (string-append "\\\\?\\C:\\" a250 "\\file"))
+       (short "C:\\Users\\x\\file")
+       (long (string-append "C:\\" a250 "\\.\\file"))
+       (wide (lambda (p) (win32-with-path-wstr p (lambda (w) (win32-wstr-at w 0 400))))))
+  (same "a short path is passed as it is" (wide short) short)
+  (if (eq? (sa-os-family) 'windows)
+      (begin
+        (same "a long path is passed in its \\\\?\\ form, . resolved" (wide long) want)
+        (same "a long path's .. resolved"
+              (wide (string-append "C:\\" a250 "\\b\\..\\.\\.\\.\\file")) want)
+        (same "a long path's doubled separators resolved"
+              (wide (string-append "C:\\\\" a250 "\\\\\\file")) want)
+        (same "a long path with forward slashes"
+              (wide (string-append "C:/" a250 "/file")) want)
+        (same "a long //?/ path is \\\\?\\, not \\\\?\\UNC\\?\\"
+              (wide (string-append "//?/C:/" a250 "/file")) want)
+        (same "a long \\\\.\\ path is \\\\?\\"
+              (wide (string-append "\\\\.\\C:\\" a250 "\\file")) want)
+        (same "a long \\\\?\\ path is passed as it is"
+              (wide want) want)
+        (same "a short path that a long string collapses to is passed as it is"
+              (wide (string-append "C:\\x" (apply string-append (make-list 130 "\\.")) "\\file"))
+              (string-append "C:\\x" (apply string-append (make-list 130 "\\.")) "\\file")))
+      (same "off Windows a long path is passed as it is" (wide long) long)))
+
 ;; --- the running executable, asked of Windows -----------------------------------
 ;; A built jolt.exe re-invokes itself (babashka.tasks/jolt, the natives builder)
 ;; through this. It answered #f on Windows, so a task fell back to `jolt` on PATH.

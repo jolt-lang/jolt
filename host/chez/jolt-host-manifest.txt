@@ -184,6 +184,7 @@ image-write!
 inference-enabled?
 inline-enabled?
 inline-ir
+install-root?
 instance-of
 interpolate-parts
 interrupt!
@@ -211,8 +212,15 @@ make-proxy-in
 make-sorted
 make-thread-local
 map-entry
+map-for-each
+mark-loaded!
 mark-spliced!
 maximum-memory-bytes
+method-instance-overload-entry
+method-overload-entry
+method-param-classes
+method-return-class
+method-sig-registered?
 mkdirs!
 monitor-enter
 monitor-exit
@@ -221,6 +229,7 @@ multi-threaded?
 munge-name
 mutex-allocations
 namespace-for
+note-resource-probe!
 ns-shaped-name?
 ns-source
 park-until-interrupt
@@ -317,6 +326,7 @@ source-roots
 stack-limit
 stash-inline!
 static-member
+static-memory-bytes
 stop-main-pump
 symlink?
 table?

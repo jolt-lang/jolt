@@ -1,0 +1,267 @@
+diff --git a/c/externs.h b/c/externs.h
+index c2ce86c..678e8ed 100644
+--- a/c/externs.h
++++ b/c/externs.h
+@@ -474,6 +474,7 @@ extern void *S_ntdlopen(const char *path);
+ extern void *S_ntdlsym(void *h, const char *s);
+ extern ptr S_ntdlerror(void);
+ extern int S_windows_flock(int fd, int operation);
++extern wchar_t *S_malloc_wide_win32_pathname(const char *pathname);
+ extern int S_windows_chdir(const char *pathname);
+ extern int S_windows_chmod(const char *pathname, int mode);
+ extern int S_windows_mkdir(const char *pathname);
+diff --git a/c/io.c b/c/io.c
+index 9267b4d..03e1333 100644
+--- a/c/io.c
++++ b/c/io.c
+@@ -110,7 +110,7 @@ char *S_malloc_pathname(const char *inpath) {
+ #ifdef WIN32
+ wchar_t *S_malloc_wide_pathname(const char *inpath) {
+   char *path = S_malloc_pathname(inpath);
+-  wchar_t *wpath = Sutf8_to_wide(path);
++  wchar_t *wpath = S_malloc_wide_win32_pathname(path);
+   free(path);
+   return wpath;
+ }
+diff --git a/c/windows.c b/c/windows.c
+index 235a609..9a543c9 100644
+--- a/c/windows.c
++++ b/c/windows.c
+@@ -382,6 +382,82 @@ int S_windows_flock(int fd, int operation) {
+   }
+ }
+ 
++/* Win32 refuses a path as long as MAX_PATH unless it comes in the \\?\
++   form, which tells Win32 to take the path as given: no / for \, no . or
++   .., no relative path. So a path whose full form is that long is passed in
++   that form, as the JDK's WindowsPath passes every path to Win32, and with
++   its limit of 247 characters, which leaves CreateDirectoryW the room it
++   wants in MAX_PATH for an 8.3 file name. GetFullPathNameW makes the full
++   form from the string alone, without asking the disk. Any other path is
++   converted as given. Returns a freshly malloc'd wide string, or NULL when
++   pathname is not UTF-8. */
++#define LONG_PATH_LIMIT 247
++
++/* a \\?\ or \\.\ path, separators as GetFullPathNameW leaves them */
++static int s_device_path(const wchar_t *p) {
++  return p[0] == L'\\' && p[1] == L'\\'
++    && (p[2] == L'?' || p[2] == L'.') && p[3] == L'\\';
++}
++
++wchar_t *S_malloc_wide_win32_pathname(const char *pathname) {
++  wchar_t *wpath, *full, *out; const wchar_t *prefix, *rest; DWORD n, m;
++  int tries;
++
++  if ((wpath = Sutf8_to_wide(pathname)) == NULL) return NULL;
++  /* a \\?\ path is already taken as given. Not \\.\: Win32 still holds it
++     to MAX_PATH, so a long one is rewritten below like any other. */
++  if (wpath[0] == L'\\' && wpath[1] == L'\\' && wpath[2] == L'?' && wpath[3] == L'\\')
++    return wpath;
++  /* Asked for with no buffer, GetFullPathNameW answers a size that bounds
++     the full form, counting its NUL, but is not its length: . and .. and
++     doubled separators collapse only once it writes the form out, so m, the
++     length it writes, is what is held to the limit. m at or past n is the
++     size it now wants (the current directory changed in between). */
++  n = GetFullPathNameW(wpath, 0, NULL, NULL);
++  for (tries = 0; ; tries++) {
++    if (n == 0 || n - 1 <= LONG_PATH_LIMIT || tries == 3) return wpath;
++    if ((full = malloc(n * sizeof(wchar_t))) == NULL) {
++      free(wpath);
++      S_error("expand_pathname", "malloc failed");
++    }
++    m = GetFullPathNameW(wpath, n, full, NULL);
++    if (m > 0 && m < n) break;
++    free(full);
++    n = m;
++  }
++  if (m <= LONG_PATH_LIMIT) {
++    free(full);
++    return wpath;
++  }
++  if (s_device_path(full)) {
++    /* //?/x and //./x come out of GetFullPathNameW as \\?\x and \\.\x, and
++       are \\?\x */
++    prefix = L"\\\\?\\"; rest = full + 4;
++  } else if (full[0] == L'\\' && full[1] == L'\\') {
++    /* a UNC path \\server\share\x is \\?\UNC\server\share\x */
++    prefix = L"\\\\?\\UNC\\"; rest = full + 2;
++  } else {
++    prefix = L"\\\\?\\"; rest = full;
++  }
++  if ((out = malloc((wcslen(prefix) + wcslen(rest) + 1) * sizeof(wchar_t))) == NULL) {
++    free(full);
++    free(wpath);
++    S_error("expand_pathname", "malloc failed");
++  }
++  wcscpy(out, prefix);
++  wcscat(out, rest);
++  free(full);
++  free(wpath);
++  return out;
++}
++
++/* free, keeping the errno that the call before it set */
++static void s_free_keep_errno(void *p) {
++  int e = errno;
++  free(p);
++  errno = e;
++}
++
+ int S_windows_chdir(const char *pathname) {
+   wchar_t wpathname[PATH_MAX];
+   if (MultiByteToWideChar(CP_UTF8,0,pathname,-1,wpathname,PATH_MAX) == 0)
+@@ -391,75 +467,83 @@ int S_windows_chdir(const char *pathname) {
+ }
+ 
+ int S_windows_chmod(const char *pathname, int mode) {
+-  wchar_t wpathname[PATH_MAX];
+-  if (MultiByteToWideChar(CP_UTF8,0,pathname,-1,wpathname,PATH_MAX) == 0)
++  wchar_t *wpathname; int rc;
++  if ((wpathname = S_malloc_wide_win32_pathname(pathname)) == NULL)
+     return _chmod(pathname, mode);
+-  else
+-    return _wchmod(wpathname, mode);
++  rc = _wchmod(wpathname, mode);
++  s_free_keep_errno(wpathname);
++  return rc;
+ }
+ 
+ int S_windows_mkdir(const char *pathname) {
+-  wchar_t wpathname[PATH_MAX];
+-  if (MultiByteToWideChar(CP_UTF8,0,pathname,-1,wpathname,PATH_MAX) == 0)
++  wchar_t *wpathname; int rc;
++  if ((wpathname = S_malloc_wide_win32_pathname(pathname)) == NULL)
+     return _mkdir(pathname);
+-  else
+-    return _wmkdir(wpathname);
++  rc = _wmkdir(wpathname);
++  s_free_keep_errno(wpathname);
++  return rc;
+ }
+ 
+ int S_windows_open(const char *pathname, int flags, int mode) {
+-  wchar_t wpathname[PATH_MAX];
+-  if (MultiByteToWideChar(CP_UTF8,0,pathname,-1,wpathname,PATH_MAX) == 0)
++  wchar_t *wpathname; int rc;
++  if ((wpathname = S_malloc_wide_win32_pathname(pathname)) == NULL)
+     return _open(pathname,flags, mode);
+-  else
+-    return _wopen(wpathname,flags,mode);
++  rc = _wopen(wpathname,flags,mode);
++  s_free_keep_errno(wpathname);
++  return rc;
+ }
+ 
+ int S_windows_rename(const char *oldpathname, const char *newpathname) {
+-  wchar_t woldpathname[PATH_MAX], wnewpathname[PATH_MAX];
+-  if (MultiByteToWideChar(CP_UTF8,0,oldpathname,-1,woldpathname,PATH_MAX) == 0 ||
+-        MultiByteToWideChar(CP_UTF8,0,newpathname,-1,wnewpathname,PATH_MAX) == 0)
++  wchar_t *woldpathname, *wnewpathname; int rc;
++  if ((woldpathname = S_malloc_wide_win32_pathname(oldpathname)) == NULL)
+     return rename(oldpathname, newpathname);
+-  else
+-    return _wrename(woldpathname, wnewpathname);
++  if ((wnewpathname = S_malloc_wide_win32_pathname(newpathname)) == NULL) {
++    free(woldpathname);
++    return rename(oldpathname, newpathname);
++  }
++  rc = _wrename(woldpathname, wnewpathname);
++  s_free_keep_errno(woldpathname);
++  s_free_keep_errno(wnewpathname);
++  return rc;
+ }
+ 
+ int S_windows_rmdir(const char *pathname) {
+-  wchar_t wpathname[PATH_MAX];
+-  if (MultiByteToWideChar(CP_UTF8,0,pathname,-1,wpathname,PATH_MAX) == 0)
++  wchar_t *wpathname; int rc;
++  if ((wpathname = S_malloc_wide_win32_pathname(pathname)) == NULL)
+     return _rmdir(pathname);
+-  else {
+-    int rc;
+-    if (!(rc = _wrmdir(wpathname))) {
+-      // Spin loop until Windows deletes the directory.
+-      int n;
+-      for (n = 1000; n > 0; n--) {
+-        if (_wrmdir(wpathname) && (errno == ENOENT)) break;
+-      }
+-      return 0;
++  if (!(rc = _wrmdir(wpathname))) {
++    // Spin loop until Windows deletes the directory.
++    int n;
++    for (n = 1000; n > 0; n--) {
++      if (_wrmdir(wpathname) && (errno == ENOENT)) break;
+     }
+-    return rc;
+   }
++  s_free_keep_errno(wpathname);
++  return rc;
+ }
+ 
+ int S_windows_stat64(const char *pathname, struct STATBUF *buffer) {
+-  wchar_t wpathname[PATH_MAX];
+-  int len = MultiByteToWideChar(CP_UTF8,0,pathname,-1,wpathname,PATH_MAX);
++  wchar_t *wpathname; int rc;
++  if ((wpathname = S_malloc_wide_win32_pathname(pathname)) == NULL)
++    return _stat64(pathname, buffer);
+ 
+ # ifdef __MINGW32__
+   /* MinGW _wstat64 does not want path separators at the end, except for 
+      a drive: */
+-  while ((len > 2)
+-	 && ((wpathname[len-2] == '/')
+-	     || (wpathname[len-2] == '\\'))
+-	 && (wpathname[len-3] != ':')) {
+-    wpathname[(--len)-1] = 0;
++  {
++    size_t len = wcslen(wpathname) + 1;
++    while ((len > 2)
++           && ((wpathname[len-2] == '/')
++               || (wpathname[len-2] == '\\'))
++           && (wpathname[len-3] != ':')) {
++      wpathname[(--len)-1] = 0;
++    }
+   }
+ # endif
+ 
+-  if (len == 0)
+-    return _stat64(pathname, buffer);
+-  else
+-    return _wstat64(wpathname, buffer);
++  rc = _wstat64(wpathname, buffer);
++  s_free_keep_errno(wpathname);
++  return rc;
+ }
+ 
+ int S_windows_system(const char *command) {
+@@ -471,21 +555,18 @@ int S_windows_system(const char *command) {
+ }
+ 
+ int S_windows_unlink(const char *pathname) {
+-  wchar_t wpathname[PATH_MAX];
+-  if (MultiByteToWideChar(CP_UTF8,0,pathname,-1,wpathname,PATH_MAX) == 0)
++  wchar_t *wpathname; int rc;
++  if ((wpathname = S_malloc_wide_win32_pathname(pathname)) == NULL)
+     return _unlink(pathname);
+-  else {
+-    int rc;
+-    if (!(rc = _wunlink(wpathname))) {
+-      // Spin loop until Windows deletes the file.
+-      int n;
+-      for (n = 1000; n > 0; n--) {
+-        if (_wunlink(wpathname) && (errno == ENOENT)) break;
+-      }
+-      return 0;
++  if (!(rc = _wunlink(wpathname))) {
++    // Spin loop until Windows deletes the file.
++    int n;
++    for (n = 1000; n > 0; n--) {
++      if (_wunlink(wpathname) && (errno == ENOENT)) break;
+     }
+-    return rc;
+   }
++  s_free_keep_errno(wpathname);
++  return rc;
+ }
+ 
+ char *S_windows_getcwd(char *buffer, UNUSED int maxlen) {

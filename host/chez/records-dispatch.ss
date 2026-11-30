@@ -474,12 +474,24 @@
          (jolt-s32 (+ (java-symbol-hash (keyword-t-name obj) (keyword-t-ns obj))
                       #x9e3779b9)))
         ((string=? method-name "equals") (and (pair? rest) (eq? obj (car rest))))
+        ;; Keyword.compareTo(Object) casts its argument to Keyword inside the
+        ;; method, so the refusal is the checkcast's however the call was made
+        ((and (string=? method-name "compareTo") (pair? rest) (null? (cdr rest)))
+         (rd-own-kind-compare obj (car rest) keyword-t? "clojure.lang.Keyword"))
         ;; Keyword is an IFn: (.invoke :a m) is (:a m), as the dot-form arm
         ;; answers it for fns and collections; applyTo likewise.
         ((string=? method-name "invoke") (apply jolt-invoke obj rest))
         ((and (string=? method-name "applyTo") (pair? rest) (null? (cdr rest)))
          (apply jolt-invoke obj (seq->list (jolt-seq (car rest)))))
         (else (dispatch-miss obj method-name rest))))
+
+;; compareTo on a class whose method casts its Object argument to its own class
+;; (records-interop.ss jolt-checkcast-fail): nil passes the cast and is the
+;; method's NullPointerException; the order is compare's.
+(define (rd-own-kind-compare obj o own? cls)
+  (cond ((own? o) (jolt-compare obj o))
+        ((jolt-nil? o) (throw-jvm 'NullPointerException jolt-nil))
+        (else (jolt-checkcast-fail o cls))))
 
 ;; clojure.lang.Symbol interop.
 (define (rd-symbol-method obj method-name rest)
@@ -491,6 +503,9 @@
         ((string=? method-name "equals") (and (pair? rest) (jolt=2 obj (car rest))))
         ((string=? method-name "hashCode")
          (java-symbol-hash (symbol-t-name obj) (symbol-t-ns obj)))
+        ;; Symbol.compareTo(Object): the same cast inside the method as Keyword's
+        ((and (string=? method-name "compareTo") (pair? rest) (null? (cdr rest)))
+         (rd-own-kind-compare obj (car rest) symbol-t? "clojure.lang.Symbol"))
         ((string=? method-name "invoke") (apply jolt-invoke obj rest))
         ((and (string=? method-name "applyTo") (pair? rest) (null? (cdr rest)))
          (apply jolt-invoke obj (seq->list (jolt-seq (car rest)))))
@@ -611,8 +626,13 @@
         ((string=? method-name "charValue") obj)
         ((string=? method-name "hashCode") (char->integer obj))
         ((string=? method-name "equals") (and (pair? rest) (char? (car rest)) (char=? obj (car rest))))
-        ((string=? method-name "compareTo")
-         (let ((o (car rest))) (cond ((char<? obj o) -1) ((char>? obj o) 1) (else 0))))
+        ;; Character.compareTo(Character) is the difference of the two code
+        ;; units. A resolved call casts the argument first (records-interop.ss
+        ;; jolt-checkcast), so another class here is the reflector's cast.
+        ((and (string=? method-name "compareTo") (pair? rest) (null? (cdr rest)))
+         (let ((o (car rest)))
+           (cond ((or (char? o) (jsurr? o)) (- (char->integer obj) (char-or-unit->integer o)))
+                 (else (jolt-compare-to-fail o "java.lang.Character")))))
         (else (dispatch-miss obj method-name rest))))
 
 ;; A java.util collection mutator on an immutable collection (see the arm in
@@ -954,6 +974,61 @@
 (define (rd-instance-of? cname x)
   (and (not (procedure? x)) (jolt-truthy? (instance-check cname x))))
 
+;; The two forEach walks, and whether F is what Iterable.forEach's Consumer
+;; parameter takes: a Consumer, or anything that is a clojure.lang.IFn, which
+;; Clojure 1.12 adapts to the interface.
+(define (rd-ifn? f)
+  (or (procedure? f) (keyword? f) (jolt-map? f) (jolt-set? f) (jolt-vector? f)
+      (and (not (jolt-nil? f)) (jch-isa? (jolt-cast-class-name f) "clojure.lang.IFn"))))
+(define (rd-consumer-arg? f)
+  (or (procedure? f) (rd-instance-of? "java.util.function.Consumer" f) (rd-ifn? f)))
+(define (rd-for-each-elements obj f)
+  (let loop ((s (jolt-seq obj)))
+    (if (jolt-nil? s)
+        (list jolt-nil)
+        (begin (jolt-fi-call f "accept" (seq-first s))
+               (loop (jolt-seq (seq-more s)))))))
+(define (rd-for-each-entries obj f)
+  (let loop ((s (jolt-seq obj)))
+    (if (jolt-nil? s)
+        (list jolt-nil)
+        (let ((e (seq-first s)))
+          (jolt-fi-call f "accept" (jolt-nth e 0) (jolt-nth e 1))
+          (loop (jolt-seq (seq-more s)))))))
+;; Map.forEach(BiConsumer), the overload a call whose receiver the compiler types
+;; a java.util.Map resolves to (records-interop.ss registers it as that
+;; signature's entry; the analyzer calls this). The argument is cast first, as
+;; the resolved call's checkcast does, adapting an IFn. A jolt map is also an
+;; Iterable and would take Iterable's overload by name, so it walks here; any
+;; other Map has the one forEach, which its own dispatch answers.
+(define (jolt-map-for-each m f)
+  (unless (or (jolt-nil? f) (rd-ifn? f) (rd-instance-of? "java.util.function.BiConsumer" f))
+    (jolt-checkcast-fail f "java.util.function.BiConsumer"))
+  (cond ((and (jolt-map? m) (not (jolt-nil? m)))
+         (when (jolt-nil? f) (throw-jvm 'NullPointerException jolt-nil))
+         (car (rd-for-each-entries m f)))
+        (else (record-method-dispatch m "forEach" (list->cseq (list f))))))
+;; The java.util.Map mutators an immutable map refuses (APersistentMap), and the
+;; Map methods it inherits (the defaults, containsValue), which refuse only when
+;; they come to call one of them
+;; (coll-defaults.ss cd-map-defaults, over this map's get / containsKey / put /
+;; remove): (.putIfAbsent {:a 1} :a 2) answers 1, (.remove {:a 1} :b 1) false.
+(define rd-map-mutators '(("put" 2) ("putAll" 1) ("clear" 0) ("remove" 1)))
+(define rd-map-default-names
+  '(("getOrDefault" 2) ("containsValue" 1)
+    ("remove" 2) ("putIfAbsent" 2) ("replace" 2) ("replace" 3) ("replaceAll" 1)
+    ("compute" 2) ("computeIfAbsent" 2) ("computeIfPresent" 2) ("merge" 3)))
+;; Collection.toArray(T[]) and toArray(IntFunction), and the Map defaults an
+;; immutable map inherits, need the array and java.util shims, which only the
+;; Chez host loads (coll-defaults.ss sets both). Unset, toArray ignores its
+;; argument and a Map default falls through, as before.
+(define rd-to-array-into-hook #f)
+(define rd-map-default-hook #f)
+(define (set-rd-coll-hooks! to-array map-default)
+  (set! rd-to-array-into-hook to-array)
+  (set! rd-map-default-hook map-default))
+(def-var! "jolt.host" "map-for-each" jolt-map-for-each)
+
 ;; --- the java.util collection surface of a jolt collection --------------------
 ;; count/seq/nth/get/containsKey/contains/size/isEmpty/hashCode, the
 ;; IPersistent* mutators, the java.util.Map views and .iterator/.reduce, as
@@ -1047,32 +1122,25 @@
     ((string=? name "size")    (list (jolt-count obj)))
     ((string=? name "isEmpty") (list (jolt-empty? obj)))
     ;; Iterable.forEach(Consumer): every element in seq order. A map is both an
-    ;; Iterable and a java.util.Map, so it has two one-argument forEach
-    ;; overloads, and the JVM's reflective call picks one only when the argument
-    ;; is an instance of exactly one parameter type: a BiConsumer gets (k v), a
-    ;; Consumer the entries, and a fn — which 1.12 coerces to either — is the
-    ;; ambiguity the JVM reports.
+    ;; Iterable and a java.util.Map, so it has a second one-argument forEach,
+    ;; Map.forEach(BiConsumer). Which one a call reaches is the JVM compiler's
+    ;; choice by the receiver's static class: a map literal fits both and is a
+    ;; compile error, a ^java.util.Map receiver resolves to Map.forEach (the
+    ;; analyzer sends it to jolt-map-for-each below). An untyped call, the one
+    ;; that arrives here, is the Reflector's: it takes the first overload the
+    ;; argument fits, Iterable's, for a fn as for a Consumer, and Map's only for
+    ;; something that is a BiConsumer and nothing else.
     ((string=? name "forEach")
      (let ((f (car args)))
        (cond
-         ((and (jolt-map? obj) (rd-instance-of? "java.util.function.BiConsumer" f)
-               (not (rd-instance-of? "java.util.function.Consumer" f)))
-          (let loop ((s (jolt-seq obj)))
-            (if (jolt-nil? s)
-                (list jolt-nil)
-                (let ((e (seq-first s)))
-                  (jolt-fi-call f "accept" (jolt-nth e 0) (jolt-nth e 1))
-                  (loop (jolt-seq (seq-more s)))))))
-         ((and (jolt-map? obj)
-               (not (and (rd-instance-of? "java.util.function.Consumer" f)
-                         (not (rd-instance-of? "java.util.function.BiConsumer" f)))))
-          (throw-jvm 'IllegalArgumentException "More than one matching method found: forEach"))
-         (else
-          (let loop ((s (jolt-seq obj)))
-            (if (jolt-nil? s)
-                (list jolt-nil)
-                (begin (jolt-fi-call f "accept" (seq-first s))
-                       (loop (jolt-seq (seq-more s))))))))))
+         ((jolt-nil? f) (throw-jvm 'NullPointerException jolt-nil))
+         ((rd-consumer-arg? f) (rd-for-each-elements obj f))
+         ((and (jolt-map? obj) (rd-instance-of? "java.util.function.BiConsumer" f))
+          (rd-for-each-entries obj f))
+         ;; a map has two overloads and this fits neither; anything else has
+         ;; one, which the Reflector casts to
+         ((jolt-map? obj) (no-method-throw name obj 1))
+         (else (jolt-reflect-cast-fail f "java.util.function.Consumer")))))
 
     ;; java.util.{Map,Set,List}.hashCode — the Java collection hashCode, so a
     ;; jolt builtin matches a library's own type computing the same (flatland).
@@ -1138,7 +1206,17 @@
     ((or (string=? name "indexOf") (string=? name "lastIndexOf"))
      (and (dot-coll-builtin! obj name args dck-list)
           (list (or (dot-coll-index-of obj (car args) (string=? name "lastIndexOf")) -1))))
-    ((string=? name "toArray") (and (dot-coll-builtin! obj name args dck-coll) (list (dot-coll-core "to-array" obj))))
+    ((string=? name "toArray")
+     (and (dot-coll-builtin! obj name args dck-coll)
+          (list (if (or (null? args) (not rd-to-array-into-hook))
+                    (dot-coll-core "to-array" obj)
+                    (rd-to-array-into-hook obj (car args))))))
+    ;; an immutable map refuses the Map mutators, and its Map defaults refuse when
+    ;; they would mutate
+    ((and (jolt-map? obj) (rd-mutator-in? rd-map-mutators name (length args)))
+     (throw-jvm 'UnsupportedOperationException jolt-nil))
+    ((and rd-map-default-hook (jolt-map? obj) (rd-mutator-in? rd-map-default-names name (length args)))
+     (list (apply (rd-map-default-hook name (length args)) obj args)))
     ((string=? name "empty")   (and (dot-coll-builtin! obj name args dck-all) (list (dot-coll-core "empty" obj))))
     ((string=? name "hasheq")  (list (jolt-hasheq obj)))
     ;; IKVReduce: maps and vectors, (.kvreduce coll f init)
@@ -1681,9 +1759,22 @@
 ;; code means rather than the error. Any other non-protocol throws, with a
 ;; message naming what was passed.
 (define (jolt-satisfies? proto obj)
-  (if (jclass? proto)
-      (if (instance-check proto obj) #t #f)
-      (jolt-satisfies-protocol? proto obj)))
+  (if (and (jrec? obj) (pmap? proto))
+      ;; a record against a protocol value (#1713): the type's satisfies? table
+      ;; (slot 10, jrec-satisfies? below) also keeps the answer under the
+      ;; protocol MAP itself, eq?, so a repeat skips reading :name out of it.
+      ;; A protocol map is immutable, so its name and the answer stay the ones
+      ;; the name key holds, and the table retires with the rest of the vector.
+      (let* ((t (vector-ref (jrdesc-ifc-of obj) 10))
+             (hit (hashtable-ref t proto 'none)))
+        (if (eq? hit 'none)
+            (let ((ans (jolt-satisfies-protocol? proto obj)))
+              (jolt-with-mutex jrdesc-ifc-mutex (hashtable-set! t proto ans))
+              ans)
+            hit))
+      (if (jclass? proto)
+          (if (instance-check proto obj) #t #f)
+          (jolt-satisfies-protocol? proto obj))))
 (define kw-proto-name (keyword #f "name"))
 (define (jolt-satisfies-protocol? proto obj)
   (let* ((pn (jolt-get proto kw-proto-name jolt-nil))
@@ -1923,6 +2014,7 @@
 (def-var! "clojure.core" "register-record-type!" register-record-type!)
 (def-var! "clojure.core" "make-protocol" make-protocol)
 (def-var! "clojure.core" "register-protocol-methods!" register-protocol-methods!)
+(def-var! "clojure.core" "protocol-fresh-def!" protocol-fresh-def!)
 (def-var! "clojure.core" "register-protocol-fn!" register-protocol-fn!)
 (def-var! "clojure.core" "register-method" register-method)
 (def-var! "clojure.core" "register-inline-method" register-inline-method)

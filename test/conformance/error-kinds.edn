@@ -73,7 +73,9 @@
  "A `let*`/`loop*`/`letfn*` whose bindings are not a vector of pairs, or a
   binding whose left-hand side is not a symbol. Destructuring is a macro over
   these, so a pattern that reaches the special form directly is one the desugarer
-  did not rewrite."
+  did not rewrite. Also a class hint on a local whose initializer is a primitive,
+  as in `(let [n 1 ^String t (inc n)] ...)`: \"Can't type hint a local with a
+  primitive initializer\", as on the JVM."
 
  :analyze/invalid-ns-form
  "An `ns` form with something other than a symbol as its name, or, after the
@@ -126,6 +128,16 @@
  "A symbol that names neither a local, an interned var, nor an imported class.
   Carries :symbol, :suggestions and :ns alongside the position."
 
+ :analyze/type-error
+ "A call that can never succeed: a core op handed an argument PROVEN to be a
+  type it throws on (`(+ \"s\" 1)`, `(count :a)`, a local a `string?` test
+  narrowed passed to `inc`), or a value proven not to be a function called as
+  one. Only literals and what the compiler proves from them feed it, never a
+  type hint, a var's value or a caller, so it rejects nothing that could run.
+  A call inside a `try` that catches is a warning instead (a `thrown?`
+  assertion is a valid reason to write it). Carries :errors, one entry per
+  such call in the form."
+
  :analyze/unknown-namespace
  "A qualified symbol whose namespace half is namespace-shaped — dotted, with a
   lowercase segment after the last dot — and names no loaded namespace at all: a
@@ -151,6 +163,15 @@
  :analyze/invalid-member-access
  "A host interop form that does not parse: (. target member ...), (.method
   target ...) or (.-field target) with a missing or non-symbol member."
+
+ :analyze/ambiguous-method
+ "A host method call on a receiver whose class the compiler knows, or a static
+  call, with arguments that fit two of its overloads and neither more
+  specifically: `More than one matching method found: update` for `(.update crc
+  nil)`, as the JVM's Compiler.getMatchingParams refuses it. Its cause is an
+  `IllegalArgumentException` with the same message, the class the reference's
+  CompilerException wraps, and `:clojure.error/symbol` names the call's head
+  (`String/join`, or `.` for a method call) as the reference's does."
 
  :analyze/invalid-macro-value
  "A macro's var used as a value. Macros exist only at compile time."
@@ -199,6 +220,12 @@
 
  :analyze/invalid-native-region
  "A jolt.native/__region form whose shape does not parse (the native macro emits it)."
+
+ :native/invalid-region
+ "A `jolt.native` region, `defnative` helper or `defextern` the region compiler
+  rejects: a form or call regions do not support, a type it cannot infer, an
+  array used after it was given away or let escape, a bad `:specialize` or
+  `:header`."
 
  :analyze/internal-failure
  "Anything else raised while analyzing a form, carrying the position of the

@@ -864,6 +864,27 @@
 (jch-register-supers! "java.nio.channels.NonWritableChannelException" '("java.lang.IllegalStateException"))
 (jch-register-supers! "java.nio.channels.AsynchronousCloseException" '("java.nio.channels.ClosedChannelException"))
 (jch-register-supers! "java.nio.channels.FileLockInterruptionException" '("java.io.IOException"))
+;; The socket channels jolt.socket provides (SocketChannel, ServerSocketChannel)
+;; and the failures they raise, where java.base puts them.
+(jch-register-supers! "java.nio.channels.NetworkChannel" '("java.nio.channels.Channel"))
+(jch-mark-interface! "java.nio.channels.NetworkChannel")
+(jch-register-supers! "java.nio.channels.SelectableChannel" '("java.nio.channels.spi.AbstractInterruptibleChannel"))
+(jch-register-supers! "java.nio.channels.spi.AbstractSelectableChannel" '("java.nio.channels.SelectableChannel"))
+(jch-register-supers! "java.nio.channels.SocketChannel"
+                      '("java.nio.channels.spi.AbstractSelectableChannel" "java.nio.channels.ByteChannel"
+                        "java.nio.channels.ScatteringByteChannel" "java.nio.channels.GatheringByteChannel"
+                        "java.nio.channels.NetworkChannel"))
+(jch-register-supers! "java.nio.channels.ServerSocketChannel"
+                      '("java.nio.channels.spi.AbstractSelectableChannel" "java.nio.channels.NetworkChannel"))
+(jch-register-supers! "sun.nio.ch.SocketChannelImpl" '("java.nio.channels.SocketChannel"))
+(jch-register-supers! "sun.nio.ch.ServerSocketChannelImpl" '("java.nio.channels.ServerSocketChannel"))
+(jch-register-supers! "java.nio.channels.UnsupportedAddressTypeException" '("java.lang.IllegalArgumentException"))
+(jch-register-supers! "java.nio.channels.UnresolvedAddressException" '("java.lang.IllegalArgumentException"))
+(jch-register-supers! "java.nio.channels.AlreadyBoundException" '("java.lang.IllegalStateException"))
+(jch-register-supers! "java.nio.channels.NotYetBoundException" '("java.lang.IllegalStateException"))
+(jch-register-supers! "java.nio.channels.NotYetConnectedException" '("java.lang.IllegalStateException"))
+(jch-register-supers! "java.nio.channels.AlreadyConnectedException" '("java.lang.IllegalStateException"))
+(jch-register-supers! "java.nio.channels.IllegalBlockingModeException" '("java.lang.IllegalStateException"))
 (jch-register-supers! "java.net.JarURLConnection" '("java.net.URLConnection"))
 (jch-register-supers! "java.net.UnknownHostException" '("java.io.IOException"))
 (jch-register-supers! "java.net.SocketException" '("java.io.IOException"))
@@ -873,6 +894,8 @@
 (jch-register-supers! "java.net.PortUnreachableException" '("java.net.SocketException"))
 (jch-register-supers! "java.net.ProtocolException" '("java.io.IOException"))
 (jch-register-supers! "java.net.SocketTimeoutException" '("java.io.InterruptedIOException"))
+(jch-register-supers! "java.net.UnixDomainSocketAddress" '("java.net.SocketAddress"))
+(jch-register-supers! "java.net.StandardProtocolFamily" '("java.lang.Enum" "java.net.ProtocolFamily"))
 (jch-register-supers! "java.net.MalformedURLException" '("java.io.IOException"))
 (jch-register-supers! "java.net.URISyntaxException" '("java.lang.Exception"))
 (jch-register-supers! "javax.net.ssl.SSLException" '("java.io.IOException"))
@@ -1102,6 +1125,10 @@
   '("java.util.AbstractQueue" "java.util.concurrent.BlockingQueue" "java.io.Serializable"))
 (jch-register-supers! "java.util.concurrent.LinkedBlockingQueue"
   '("java.util.AbstractQueue" "java.util.concurrent.BlockingQueue" "java.io.Serializable"))
+(jch-register-supers! "java.util.concurrent.SynchronousQueue"
+  '("java.util.AbstractQueue" "java.util.concurrent.BlockingQueue" "java.io.Serializable"))
+(jch-register-supers! "java.util.concurrent.ScheduledThreadPoolExecutor$DelayedWorkQueue"
+  '("java.util.AbstractQueue" "java.util.concurrent.BlockingQueue"))
 (jch-register-supers! "java.util.Deque" '("java.util.Queue" "java.util.SequencedCollection"))
 (jch-register-supers! "java.util.LinkedList" '("java.util.List" "java.util.Deque"))
 (jch-register-supers! "java.util.ArrayDeque" '("java.util.Deque"))
@@ -1385,6 +1412,24 @@
 (jch-register-supers! "java.util.concurrent.ThreadPoolExecutor"
                       '("java.util.concurrent.AbstractExecutorService"
                         "java.util.concurrent.ExecutorService" "java.util.concurrent.Executor"))
+(jch-register-supers! "java.util.concurrent.Executors$DefaultThreadFactory"
+                      '("java.util.concurrent.ThreadFactory"))
+;; ThreadPoolExecutor's four nested rejection policies (concurrency.ss)
+(for-each (lambda (c) (jch-register-supers! c '("java.util.concurrent.RejectedExecutionHandler")))
+          '("java.util.concurrent.ThreadPoolExecutor$AbortPolicy"
+            "java.util.concurrent.ThreadPoolExecutor$CallerRunsPolicy"
+            "java.util.concurrent.ThreadPoolExecutor$DiscardPolicy"
+            "java.util.concurrent.ThreadPoolExecutor$DiscardOldestPolicy"))
+;; ForkJoinPool (concurrency.ss): an AbstractExecutorService, NOT a
+;; ThreadPoolExecutor. ForkJoinWorkerThread is registered so that it resolves as
+;; a class (promesa imports it and hints with it), though a pool's workers are
+;; java.lang.Threads here.
+(jch-register-supers! "java.util.concurrent.ForkJoinPool"
+                      '("java.util.concurrent.AbstractExecutorService"
+                        "java.util.concurrent.ExecutorService" "java.util.concurrent.Executor"))
+(jch-register-supers! "java.util.concurrent.ForkJoinWorkerThread" '("java.lang.Thread"))
+(jch-register-supers! "java.util.concurrent.ForkJoinPool$DefaultForkJoinWorkerThreadFactory"
+                      '("java.util.concurrent.ForkJoinPool$ForkJoinWorkerThreadFactory"))
 (jch-register-supers! "java.util.concurrent.Future" '())
 (jch-mark-interface! "java.util.concurrent.Future")
 (jch-register-supers! "java.util.concurrent.RunnableFuture"
@@ -1512,6 +1557,7 @@
 (jch-register-supers! "java.util.Enumeration" '())
 (jch-mark-interface! "java.util.Enumeration")
 (jch-register-supers! "java.util.StringTokenizer" '("java.util.Enumeration"))
+(jch-register-supers! "java.util.StringJoiner" '())
 (jch-register-supers! "java.util.Collections$3" '("java.util.Enumeration"))
 (jch-register-supers! "java.util.Optional" '())
 ;; java.util.stream: each pipeline head is its stream interface, and every
@@ -1626,11 +1672,25 @@
     ("vthread-factory" . "java.lang.ThreadBuilders$VirtualThreadFactory")
     ("abq" . "java.util.concurrent.ArrayBlockingQueue")
     ("lbq" . "java.util.concurrent.LinkedBlockingQueue")
+    ("sync-queue" . "java.util.concurrent.SynchronousQueue")
+    ("default-thread-factory" . "java.util.concurrent.Executors$DefaultThreadFactory")
+    ("tpe-abort-policy" . "java.util.concurrent.ThreadPoolExecutor$AbortPolicy")
+    ("tpe-caller-runs-policy" . "java.util.concurrent.ThreadPoolExecutor$CallerRunsPolicy")
+    ("tpe-discard-policy" . "java.util.concurrent.ThreadPoolExecutor$DiscardPolicy")
+    ("tpe-discard-oldest-policy" . "java.util.concurrent.ThreadPoolExecutor$DiscardOldestPolicy")
+    ("forkjoin-pool" . "java.util.concurrent.ForkJoinPool")
+    ("fj-default-factory" . "java.util.concurrent.ForkJoinPool$DefaultForkJoinWorkerThreadFactory")
     ("future-task" . "java.util.concurrent.FutureTask")
     ;; Executors' pools are ThreadPoolExecutors on the JVM too, and what their
     ;; submit returns is a FutureTask — the same class the "future-task" tag
     ;; models, which is why two tags share one FQN here (as the writer tags do).
     ("executor-service" . "java.util.concurrent.ThreadPoolExecutor")
+    ;; getQueue's views of a pool's work queue, one per class it can be
+    ;; (concurrency.ss executor-queue-view-tags)
+    ("executor-queue-view" . "java.util.concurrent.LinkedBlockingQueue")
+    ("executor-queue-view-sync" . "java.util.concurrent.SynchronousQueue")
+    ("executor-queue-view-abq" . "java.util.concurrent.ArrayBlockingQueue")
+    ("executor-queue-view-delayed" . "java.util.concurrent.ScheduledThreadPoolExecutor$DelayedWorkQueue")
     ("vthread-executor" . "java.util.concurrent.ThreadPerTaskExecutor")
     ("j-future" . "java.util.concurrent.FutureTask")
     ("scheduled-executor" . "java.util.concurrent.ScheduledThreadPoolExecutor")
@@ -1809,6 +1869,7 @@
     ("double-summary-stats" . "java.util.DoubleSummaryStatistics")
     ("stream-sink" . "java.util.stream.SpinedBuffer")
     ("string-tokenizer" . "java.util.StringTokenizer")
+    ("string-joiner" . "java.util.StringJoiner")
     ;; Collections/enumeration's anonymous class, as the JDK names it
     ("seq-enumeration" . "java.util.Collections$3")
     ("b64-encoder" . "java.util.Base64$Encoder")

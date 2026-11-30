@@ -74,8 +74,9 @@
          (cond ((> r jolt-math-long-max) jolt-math-long-max)
                ((< r jolt-math-long-min) jolt-math-long-min)
                (else (exact r))))))))
-(define (jolt-math-to-degrees r) (/ (* r 180.0) jolt-math-pi))
-(define (jolt-math-to-radians d) (/ (* d jolt-math-pi) 180.0))
+;; JDK 21 multiplies by one rounded constant; dividing pi*d by 180 rounds twice
+(define (jolt-math-to-degrees r) (fl* (exact->inexact r) 57.29577951308232))
+(define (jolt-math-to-radians d) (fl* (exact->inexact d) 0.017453292519943295))
 ;; java.lang.Math.hypot — scale by a power of 2 (exact) so a^2+b^2 can't overflow
 ;; before the sqrt; the only rounding is the correctly-rounded sqrt. NaN->NaN,
 ;; either Inf -> +Inf. (Naive sqrt(a^2+b^2) returns Inf for 3e200,4e200.)
@@ -283,11 +284,13 @@
 ;; Math.pow, and clojure.math/pow which is it: Java's special cases, not C's. A
 ;; NaN exponent is NaN even over a base of 1.0, and a base of magnitude 1.0 to an
 ;; infinite power is NaN, where expt (C's pow) answers 1.0 for both. The proven-
-;; double lowering, jolt-fl-pow in seq.ss, makes the same two checks.
+;; double lowering, jolt-fl-pow in seq.ss, makes the same two checks, and the
+;; same squaring: a double to the power 2.0 is a*a, as HotSpot answers, where
+;; the host pow can land an ulp away.
 (define (jolt-math-pow a b)
-  (if (or (nan? b) (and (infinite? b) (= (abs a) 1.0)))
-      +nan.0
-      (real-or-nan (expt a b))))
+  (cond ((and (flonum? a) (flonum? b) (fl= b 2.0)) (fl* a a))
+        ((or (nan? b) (and (infinite? b) (= (abs a) 1.0))) +nan.0)
+        (else (real-or-nan (expt a b)))))
 ;; the clojure.math fns implemented above take their numbers as given; these
 ;; take any jolt number first, as the m1/m2 wrappers do (a Float is the double
 ;; it widens to, which is what clojure.math's ^double parameters receive)
@@ -495,7 +498,9 @@
 
 (define math-float-overloads
   (list
-    (math-float-overload "abs" abs (lambda (d) (make-jfloat (abs d))))
+    ;; abs(long) wraps: Long.MIN_VALUE is its own absolute value
+    (math-float-overload "abs" (lambda (x) (if (and (exact? x) (integer? x)) (jvm-wrap (abs x) 64) (abs x)))
+                         (lambda (d) (make-jfloat (abs d))))
     (math-float-overload "signum" jolt-math-signum (lambda (d) (make-jfloat (jolt-math-signum d))))
     (math-float-overload "ulp" jolt-math-ulp (lambda (d) (make-jfloat (flt-ulp d))))
     (math-float-overload "nextUp" jolt-math-next-up (lambda (d) (make-jfloat (flt-next-up d))))
@@ -520,7 +525,8 @@
     (both-floats "min" jolt-math-min jolt-math-min)
     (both-floats "copySign" jolt-math-copy-sign jolt-math-copy-sign)))
 
-(register-class-statics! "Math"
+;; StrictMath has the same statics (jolt answers both with the host libm)
+(define math-statics
   (append math-float-overloads
   (map math-checked
   (list (cons "sqrt" (lambda (x) (real-or-nan (sqrt x))))
@@ -536,7 +542,6 @@
         (cons "ceil" (lambda (x) (->dbl (ceiling x))))
         (cons "rint" (lambda (x) (->dbl (round x))))            ; round-half-even -> double
         ;; Math.floorDiv/floorMod: integer floor division / modulus (long -> long).
-        (cons "floorDiv" (lambda (a b) (if (zero? b) (jolt-l-div0-throw) (exact (floor (/ a b))))))
         (cons "floorMod" (lambda (a b) (if (zero? b) (jolt-l-div0-throw) (exact (- a (* b (floor (/ a b))))))))
         (cons "sin" (lambda (x) (->dbl (sin x)))) (cons "cos" (lambda (x) (->dbl (cos x))))
         (cons "tan" (lambda (x) (->dbl (tan x)))) (cons "asin" (lambda (x) (real-or-nan (asin x))))
@@ -549,8 +554,8 @@
         (cons "log1p" (lambda (x) (jolt-math-log1p (->dbl x))))
         (cons "exp" (lambda (x) (->dbl (exp x))))
         (cons "expm1" (lambda (x) (jolt-math-expm1 (->dbl x))))
-        (cons "toRadians" (lambda (d) (->dbl (/ (* d jolt-math-pi) 180.0))))
-        (cons "toDegrees" (lambda (r) (->dbl (/ (* r 180.0) jolt-math-pi))))
+        (cons "toRadians" (lambda (d) (jolt-math-to-radians d)))
+        (cons "toDegrees" (lambda (r) (jolt-math-to-degrees r)))
         ;; the IEEE 754 bit-level ops and the exact long arithmetic, shared with
         ;; clojure.math; test.check's double generator uses
         ;; getExponent and scalb
@@ -563,6 +568,11 @@
         (cons "negateExact" (lambda (a) (jolt-math-negate-exact a)))
         (cons "PI" jolt-math-pi) (cons "E" jolt-math-e)
         (cons "random" (lambda args (jolt-random 1.0)))))))
+(register-class-statics! "Math" math-statics)
+(register-class-statics! "StrictMath" math-statics)
+;; Integer/valueOf: a call no overload fits at compile time takes the
+;; Reflector's member (records-interop.ss); Math's are math-int.ss's.
+(register-reflect-member! "java.lang.Integer" "Integer" "valueOf" 1)
 
 ;; ---- Double / Float bit casts -----------------------------------------------
 ;; Over the bit patterns above, as the JVM's signed long/int. doubleToLongBits
@@ -658,8 +668,6 @@
   (or (and (jfloat? x) (nan? (jfloat-fl x))
            (jolt-with-mutex sig-float-mu (hashtable-ref sig-float-bits x #f)))
       (flt->raw-bits (to-flonum x))))
-(define (jolt-float->raw-int-bits x)
-  (unsigned->signed (jolt-float-raw-bits x jolt-float->flonum) 32))
 (define (jolt-int-bits->float n)
   (flt-bits->jfloat (modulo (exact (jolt-need-num n)) (expt 2 32))))
 
@@ -677,7 +685,16 @@
   (list (cons "compare" (lambda (a b) (jolt-double-compare a b)))
         (cons "doubleToLongBits" (lambda (x) (jolt-double->long-bits x)))
         (cons "doubleToRawLongBits" (lambda (x) (jolt-double->raw-long-bits x)))
-        (cons "longBitsToDouble" (lambda (n) (jolt-long-bits->double n)))))
+        (cons "longBitsToDouble" (lambda (n) (jolt-long-bits->double n)))
+        ;; sum/max/min(double, double), hashCode(double): one overload each
+        (cons "sum" (lambda (a b) (fl+ (jolt-unbox-double a) (jolt-unbox-double b))))
+        (cons "max" (lambda (a b) (jolt-math-max (jolt-unbox-double a) (jolt-unbox-double b))))
+        (cons "min" (lambda (a b) (jolt-math-min (jolt-unbox-double a) (jolt-unbox-double b))))
+        (cons "hashCode" (lambda (a) (let ((u (bitwise-and (jolt-double->long-bits (jolt-unbox-double a))
+                                                           #xFFFFFFFFFFFFFFFF)))
+                                       (unsigned->signed (bitwise-and (bitwise-xor u (bitwise-arithmetic-shift-right u 32))
+                                                                      #xFFFFFFFF)
+                                                         32))))))
 ;; Float.toString: the shortest decimal that reads back as the float, which is
 ;; not a double's shortest digits now that (float 0.1) holds the float's exact
 ;; value 0.10000000149011612. Float.toString writes at least one digit after
@@ -697,11 +714,21 @@
                (d (let loop ((n (if (or (< m 1/1000) (>= m 10000000)) 2 1)))
                     (if (> n 9)
                         (inexact m)
+                        ;; the nearest N-digit decimal, else the one on the
+                        ;; float's other side: at a power of two the float
+                        ;; below is half as far as the one above, so the
+                        ;; farther neighbour can read back when the nearer
+                        ;; does not (2^-96 is 1.2621775E-29, as the JDK says)
                         (let* ((s (expt 10 (- e10 (- n 1))))
-                               (cand (* (round (/ m s)) s)))
-                          (if (and (> cand 0) (= (flt-mag->bits cand) bits))
-                              (inexact cand)
-                              (loop (+ n 1))))))))
+                               (q (/ m s))
+                               (near (round q))
+                               (far (if (< near q) (+ near 1) (- near 1))))
+                          (cond ((and (> near 0) (= (flt-mag->bits (* near s)) bits))
+                                 (inexact (* near s)))
+                                ((and (not (integer? q)) (> far 0)
+                                      (= (flt-mag->bits (* far s)) bits))
+                                 (inexact (* far s)))
+                                (else (loop (+ n 1)))))))))
           (if (< x 0.0) (- d) d)))))
 ;; Float.parseFloat/valueOf: the parsed double rounded to single precision, past
 ;; the float range an infinity (a parse does not range-check like the cast).
@@ -719,12 +746,75 @@
                       (by (unsigned->signed (flt->bits y) 32)))
                   (cond ((= bx by) 0) ((< bx by) -1) (else 1)))))))
 
+;; A float parameter, the two ways the JVM fills one. An argument the compiler
+;; has as a primitive double narrows unchecked (d2f): 1e39 is Infinity. Any other
+;; argument reaches the call boxed, and RT.floatCast takes a Float as it is and
+;; any other Number's doubleValue range-checked: 1e39, and an infinite double,
+;; are "Value out of range for float", NaN passes, nil fails unboxing and a
+;; non-Number is a ClassCastException. The shims below take the boxed way; a
+;; call whose float arguments are typed primitive doubles is resolved to their
+;; "(d2f...)" entries (records-interop.ss float-d2f-entries), which narrow
+;; unchecked and add nothing to the call.
+(define (jolt-unbox-float-slow x)
+  (if (jfloat? x)
+      (jfloat-fl x)
+      (let ((d (jolt-unbox-double x)))
+        ;; the message names the argument, a BigInt as itself
+        (if (or (fl< d (fl- fl-float-max)) (fl> d fl-float-max))
+            (jolt-cast-range-throw "float" x)
+            (flsingle d)))))
+(define-syntax jolt-unbox-float
+  (syntax-rules ()
+    ((_ e) (let ((x e))
+             (if (and (flonum? x) (fl<= x fl-float-max) (fl>= x (fl- fl-float-max)))
+                 (flsingle x)
+                 (jolt-unbox-float-slow x))))))
+(define-syntax jolt-d2f
+  (syntax-rules ()
+    ((_ e) (let ((x e)) (if (flonum? x) (flsingle x) (jolt-unbox-float-slow x))))))
+;; One member over its float parameters, BODY over them narrowed: the
+;; boxed-path member and, for each nonempty set of parameter positions taken as
+;; primitive doubles, the "(d2f<positions>)" entry. A macro, so BODY is open
+;; code in each.
+(define-syntax float-member
+  (syntax-rules ()
+    ((_ name (x) body)
+     (list (cons name (lambda (a) (let ((x (jolt-unbox-float a))) body)))
+           (cons (string-append name "(d2f0)") (lambda (a) (let ((x (jolt-d2f a))) body)))))
+    ((_ name (x y) body)
+     (list (cons name (lambda (a b) (let* ((x (jolt-unbox-float a)) (y (jolt-unbox-float b))) body)))
+           (cons (string-append name "(d2f0)") (lambda (a b) (let* ((x (jolt-d2f a)) (y (jolt-unbox-float b))) body)))
+           (cons (string-append name "(d2f1)") (lambda (a b) (let* ((x (jolt-unbox-float a)) (y (jolt-d2f b))) body)))
+           (cons (string-append name "(d2f01)") (lambda (a b) (let* ((x (jolt-d2f a)) (y (jolt-d2f b))) body)))))))
+(define (flt-compare x y)
+  (cond ((fl< x y) -1)
+        ((fl> x y) 1)
+        (else (let ((bx (unsigned->signed (flt->bits x) 32))
+                    (by (unsigned->signed (flt->bits y) 32)))
+                (cond ((= bx by) 0) ((< bx by) -1) (else 1))))))
 (register-class-statics! "Float"
-  (list (cons "parseFloat" jolt-parse-float) (cons "valueOf" jolt-parse-float)
-        (cons "toString" (lambda (x) (jolt-str-render-one (flt-shortest x))))
-        (cons "compare" jolt-float-compare)
-        (cons "isNaN" (lambda (x) (nan? (jolt-double x))))
-        (cons "isInfinite" (lambda (x) (infinite? (jolt-double x))))
+  (append
+   (float-member "isNaN" (d) (nan? d))
+   (float-member "isInfinite" (d) (infinite? d))
+   (float-member "isFinite" (d) (not (or (nan? d) (infinite? d))))
+   (float-member "toString" (d) (jolt-str-render-one (flt-shortest d)))
+   (float-member "compare" (x y) (flt-compare x y))
+   (float-member "floatToIntBits" (d) (unsigned->signed (flt->bits d) 32))
+   (float-member "sum" (x y) (make-jfloat (flsingle (fl+ x y))))
+   (float-member "max" (x y) (make-jfloat (jolt-math-max x y)))
+   (float-member "min" (x y) (make-jfloat (jolt-math-min x y)))
+   (float-member "hashCode" (d) (unsigned->signed (flt->bits d) 32))
+   (float-member "valueOf(float)" (d) (make-jfloat d))
+  (list (cons "parseFloat" jolt-parse-float)
+        ;; valueOf(String), and what an argument jolt cannot type reaches: the
+        ;; JVM compiler may have resolved valueOf(float) from a primitive. A
+        ;; resolved valueOf(float) calls its own entry, and a call no overload
+        ;; fits the Reflector's below.
+        (cons "valueOf" jolt-parse-float)
+        (cons "valueOf(reflect)" (lambda (x)
+                                   (cond ((or (string? x) (jolt-nil? x)) (jolt-parse-float x))
+                                         ((jfloat? x) x)
+                                         (else (jolt-reflect-no-method "valueOf" 1)))))
         ;; Floats, as on the JVM: (str Float/MAX_VALUE) is 3.4028235E38
         (cons "MAX_VALUE" (make-jfloat 3.4028234663852886e38))
         (cons "MIN_VALUE" (make-jfloat 1.401298464324817e-45))
@@ -732,6 +822,89 @@
         (cons "POSITIVE_INFINITY" (make-jfloat +inf.0))
         (cons "NEGATIVE_INFINITY" (make-jfloat -inf.0))
         (cons "NaN" (make-jfloat +nan.0))
-        (cons "floatToIntBits" (lambda (x) (jolt-float->int-bits x)))
-        (cons "floatToRawIntBits" (lambda (x) (jolt-float->raw-int-bits x)))
-        (cons "intBitsToFloat" (lambda (n) (jolt-int-bits->float n)))))
+        ;; the raw bits keep a signaling NaN Float's own pattern
+        (cons "floatToRawIntBits"
+              (lambda (x) (unsigned->signed (jolt-float-raw-bits x (lambda (v) (jolt-unbox-float v))) 32)))
+        (cons "floatToRawIntBits(d2f0)"
+              (lambda (x) (unsigned->signed (jolt-float-raw-bits x (lambda (v) (jolt-d2f v))) 32)))
+        (cons "intBitsToFloat" (lambda (n) (jolt-int-bits->float n))))))
+
+;; Double.toHexString and Float.toHexString: the JDK's spelling of the bits, a
+;; normal value 1.<hex>p<exponent> and a subnormal 0.<hex>p-1022, the fraction's
+;; trailing zeros dropped down to one digit. A Float subnormal is the double
+;; spelling of its value scaled into the double's subnormal range, as the JDK
+;; writes it, with p-126 for p-1022.
+(define (double-hex-string d)
+  (cond
+    ((nan? d) "NaN")
+    ((infinite? d) (if (> d 0.0) "Infinity" "-Infinity"))
+    (else
+     (let* ((bits (dbl->raw-bits d))
+            (e (bitwise-and (bitwise-arithmetic-shift-right bits 52) #x7FF))
+            (m (bitwise-and bits #xFFFFFFFFFFFFF))
+            (sign (if (>= bits dbl-sign-bit) "-0x" "0x")))
+       (if (and (= e 0) (= m 0))
+           (string-append sign "0.0p0")
+           (let* ((h (number->string (+ m (expt 2 52)) 16))   ; 1, then the 13 digits
+                  (digits (string-downcase (substring h 1 14)))
+                  (end (let loop ((i 13))
+                         (if (and (> i 1) (char=? (string-ref digits (- i 1)) #\0)) (loop (- i 1)) i))))
+             (string-append sign (if (= e 0) "0." "1.") (substring digits 0 end)
+                            "p" (number->string (if (= e 0) -1022 (- e 1023))))))))))
+(define (float-hex-string f)
+  (if (and (< (abs f) 1.1754943508222875e-38) (not (= f 0.0)))
+      (let ((s (double-hex-string (* f (expt 2.0 -896)))))
+        (string-append (substring s 0 (- (string-length s) 5)) "-126"))
+      (double-hex-string f)))
+;; Float.float16ToFloat(short) and floatToFloat16(float), IEEE 754 binary16 to
+;; and from binary32 as the JDK converts them: round to nearest even. A NaN is
+;; what HotSpot's intrinsic (the hardware conversion, which JDK 21 uses in the
+;; interpreter as well) answers, not the Java fallback's: it comes out quiet,
+;; with its sign and the payload bits that fit, and the rest dropped.
+(define (float16->jfloat h)
+  (let* ((sign (bitwise-and h #x8000)) (e (bitwise-arithmetic-shift-right (bitwise-and h #x7C00) 10)) (m (bitwise-and h #x3FF)))
+    (cond
+      ((= e 0) (make-jfloat (let ((v (* (exact->inexact m) (expt 2.0 -24)))) (if (= sign 0) v (- v)))))
+      ((= e 31) (if (= m 0)
+                       (make-jfloat (if (= sign 0) +inf.0 -inf.0))
+                       (jolt-int-bits->float (bitwise-ior (bitwise-arithmetic-shift-left sign 16) #x7FC00000 (bitwise-arithmetic-shift-left m 13)))))
+      (else (jolt-int-bits->float (bitwise-ior (bitwise-arithmetic-shift-left sign 16) (bitwise-arithmetic-shift-left (+ (- e 15) 127) 23) (bitwise-arithmetic-shift-left m 13)))))))
+(define (float-bits->float16 b)
+  (let* ((sign (bitwise-and (bitwise-arithmetic-shift-right b 16) #x8000)) (a (bitwise-and b #x7FFFFFFF)))
+    (unsigned->signed
+     (cond
+       ((> a #x7F800000)                      ; NaN: sign, then the payload's high bits
+        (bitwise-ior sign #x7E00 (bitwise-and (bitwise-arithmetic-shift-right b 13) #x3FF)))
+       ((>= a #x477FF000) (bitwise-ior sign #x7C00)) ; at or past MAX_VALUE + 1/2 ulp: infinity
+       ((<= a #x33000000) sign)                ; at or below half the least subnormal: zero
+       (else
+        (let* ((exp (- (bitwise-arithmetic-shift-right a 23) 127))
+               (delta (if (< exp -14) (- -14 exp) 0))
+               (exp (if (< exp -14) -15 exp))
+               (signif (bitwise-ior (bitwise-and b #x7FFFFF) (if (> delta 0) #x800000 0)))
+               (bits (bitwise-arithmetic-shift-right signif (+ 13 delta)))
+               (lsb (bitwise-and signif (bitwise-arithmetic-shift-left 1 (+ 13 delta))))
+               (round (bitwise-and signif (bitwise-arithmetic-shift-left 1 (+ 12 delta))))
+               (sticky (bitwise-and signif (- (bitwise-arithmetic-shift-left 1 (+ 12 delta)) 1)))
+               (bits (if (and (not (= round 0)) (not (= (bitwise-ior lsb sticky) 0))) (+ bits 1) bits)))
+          (bitwise-ior sign (+ (bitwise-arithmetic-shift-left (+ exp 15) 10) bits)))))
+     16)))
+;; a short parameter the compiler resolves: RT.shortCast
+(define (jolt-unbox-short x)
+  (cond ((and (fixnum? x) (>= x -32768) (<= x 32767)) x)
+        ((jolt-nil? x)
+         (throw-jvm 'NullPointerException
+                    "Cannot invoke \"java.lang.Number.doubleValue()\" because \"x\" is null"))
+        ((or (number? x) (jfloat? x) (jbigdec? x)) (jolt-short-cast x))
+        (else (jolt-checkcast-fail x "java.lang.Number"))))
+(register-class-statics! "Double"
+  (list (cons "toHexString" (lambda (x) (double-hex-string (jolt-unbox-double x))))))
+(register-class-statics! "Float"
+  (append
+   (float-member "toHexString" (d) (float-hex-string d))
+   (list (cons "float16ToFloat" (lambda (h) (float16->jfloat (bitwise-and (jolt-unbox-short h) #xFFFF))))
+         ;; the raw bits, so a NaN Float keeps its payload
+         (cons "floatToFloat16"
+               (lambda (x) (float-bits->float16 (jolt-float-raw-bits x (lambda (v) (jolt-unbox-float v))))))
+         (cons "floatToFloat16(d2f0)"
+               (lambda (x) (float-bits->float16 (jolt-float-raw-bits x (lambda (v) (jolt-d2f v)))))))))

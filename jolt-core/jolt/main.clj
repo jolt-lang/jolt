@@ -4,6 +4,7 @@
   which hands it the raw argv; the project directory is JOLT_PWD (the user's cwd
   before the launcher cd'd to the jolt repo)."
   (:require [jolt.deps :as deps]
+            [jolt.deps.path :as dpath]
             [jolt.main.natives :as natives]
             [clojure.string :as str]))
 
@@ -281,7 +282,7 @@
     :else (str dir "/" x)))
 
 (defn- file-arg [x]
-  (file-arg-for (deps/path-kind x) (= :windows (natives/current-platform)) (project-dir) x))
+  (file-arg-for (dpath/path-kind x) (= :windows (natives/current-platform)) (project-dir) x))
 
 ;; main-opts is a vector like ["-m" "app.core"] or ["-e" "(prn :hi)"] (optionally
 ;; with trailing args). The user-supplied extra args are appended, so an alias's
@@ -644,7 +645,9 @@
            (let [n (.getSimpleName (class c))]
              (when-not (#{"Exception" "RuntimeException"} n) (str " (" n ")")))
            " at ("
-           (when-let [s (:clojure.error/source d)] (str s ":"))
+           ;; an eval's names no file, which clojure.main reads as REPL
+           (when-let [s (:clojure.error/source d)]
+             (str (if (#{"NO_SOURCE_FILE" "NO_SOURCE_PATH"} s) "REPL" s) ":"))
            (:clojure.error/line d) ":" (:clojure.error/column d) ").\n"
            (or (ex-message c) (pr-str c))))))
 
@@ -778,7 +781,7 @@
 ;; needs no dependency expansion, and a project whose deps don't resolve should
 ;; still be able to say what it can run.
 (defn- cmd-tasks []
-  ((requiring-resolve 'jolt.tasks/list-tasks!) (deps/project-tasks (project-dir))))
+  ((requiring-resolve 'jolt.tasks/list-tasks!) (deps/project-tasks (project-dir) *cli-repro?*)))
 
 ;; `jolt completions <shell>` prints the function to source; `completions tasks`
 ;; prints the name/doc lines that function asks for when a project's config
@@ -791,7 +794,7 @@
       nil (throw (ex-info "completions needs a shell: zsh, bash, fish, or tasks" {}))
       "tasks" (run! println
                     ((requiring-resolve 'jolt.completions/task-lines)
-                     (deps/project-tasks (project-dir))))
+                     (deps/project-tasks (project-dir) *cli-repro?*)))
       (print ((requiring-resolve 'jolt.completions/snippet) what "jolt")))))
 
 ;; `jolt org.babashka.cli/completions complete --shell zsh -- <task> <token>…`
@@ -814,7 +817,7 @@
       ;; back here, and for which tasks
       "snippet" (print ((requiring-resolve 'jolt.completions/snippet) shell "jolt"))
       "complete"
-      (let [tasks (try (deps/project-tasks (project-dir)) (catch :default _ nil))
+      (let [tasks (try (deps/project-tasks (project-dir) *cli-repro?*) (catch :default _ nil))
             t     (and (seq toks) (get tasks (symbol (first toks))))]
         ;; a handler lives on the project's paths, or on the task's own, so the
         ;; project is applied before the tree is described — tolerantly (a task
@@ -843,7 +846,7 @@
 ;; a small file read rather than loading the task runner on every command.
 ;; A task that does not claim the name is warned about on the way past.
 (defn- builtin-overridden? [cmd]
-  (let [t (get (deps/project-tasks (project-dir)) (symbol cmd))]
+  (let [t (get (deps/project-tasks (project-dir) *cli-repro?*) (symbol cmd))]
     (cond
       (nil? t)                             false
       (and (map? t) (:override-builtin t)) (not (some #{(override-key cmd)} (override-active)))
