@@ -1301,6 +1301,79 @@
   (let ((w (win32-wstr s)))
     (dynamic-wind (lambda () #f) (lambda () (proc w)) (lambda () (sa-foreign-free w)))))
 
+;; Win32 refuses a path as long as MAX_PATH unless it comes in the \\?\ form,
+;; which tells Win32 to take the path as given: no "/" for "\", no "." or "..",
+;; no relative path. The JDK passes every path to Win32 through
+;; WindowsPath.getPathForWin32Calls, which hands over a path whose full form is
+;; longer than 247 characters in that form, 247 leaving CreateDirectoryW the room
+;; it wants in MAX_PATH for an 8.3 file name. Chez's own file primitives do the
+;; same in jolt's kernel (chez-patches/0013); a path jolt hands to Win32 itself
+;; goes through win32-with-path-wstr, which does it here.
+(define win32-long-path-limit 247)
+
+;; P starts \\<C>\, backslashes only, for C one of CS.
+(define (win32-device-prefix? p cs)
+  (and (>= (string-length p) 4)
+       (char=? (string-ref p 0) #\\) (char=? (string-ref p 1) #\\)
+       (memv (string-ref p 2) cs)
+       (char=? (string-ref p 3) #\\)))
+
+;; A \\?\ path, which Win32 already takes as given. Not \\.\: Win32 still holds
+;; that one to MAX_PATH, so a long one is rewritten like any other path.
+(define (win32-verbatim-path? p) (win32-device-prefix? p '(#\?)))
+
+;; FULL, a full path as GetFullPathNameW makes it, in the \\?\ form: a UNC path
+;; \\server\share\x is \\?\UNC\server\share\x, and a \\?\x or \\.\x path (what
+;; //?/x and //./x come out as) is \\?\x. Pure, so it is pinned from any host
+;; (test/chez/win-platform-test.ss).
+(define (win32-verbatim-full-path full)
+  (let ((len (string-length full)))
+    (cond
+      ((win32-device-prefix? full '(#\? #\.))
+       (string-append "\\\\?\\" (substring full 4 len)))
+      ((and (>= len 2) (char=? (string-ref full 0) #\\) (char=? (string-ref full 1) #\\))
+       (string-append "\\\\?\\UNC\\" (substring full 2 len)))
+      (else (string-append "\\\\?\\" full)))))
+
+(define-win32-proc win32-get-full-path-name-w
+  "kernel32.dll" "GetFullPathNameW" (void* unsigned-32 void* void*) unsigned-32)
+
+;; PATH in the \\?\ form when its full form is too long for Win32 as it is, or
+;; #f when it is not. W is PATH's wide copy. GetFullPathNameW makes the full form
+;; from the string alone, without asking the disk. Asked with no buffer, it
+;; answers a size that bounds the full form, counting its NUL, but is not its
+;; length: "." and ".." and doubled separators collapse only once it writes the
+;; form out, so M, the length it writes, is what is held to the limit. M at or
+;; past N is the size it now wants (the current directory changed in between),
+;; and it is asked again.
+(define (win32-long-call-path path w)
+  (let ((full-path (win32-get-full-path-name-w)))
+    (and full-path
+         (not (win32-verbatim-path? path))
+         (let loop ((n (full-path w 0 0 0)) (tries 0))
+           (and (> (- n 1) win32-long-path-limit) (< tries 3)
+                (let* ((buf (sa-foreign-alloc (* 2 n)))
+                       (r (dynamic-wind
+                            (lambda () #f)
+                            (lambda ()
+                              (let ((m (full-path w n buf 0)))
+                                (cond
+                                  ((= m 0) #f)
+                                  ((>= m n) m)
+                                  ((> m win32-long-path-limit)
+                                   (win32-verbatim-full-path (win32-wstr-at buf 0 m)))
+                                  (else #f))))
+                            (lambda () (sa-foreign-free buf)))))
+                  (if (fixnum? r) (loop r (+ tries 1)) r)))))))
+
+;; win32-with-wstr for an argument that names a file: PROC gets the path as a
+;; Win32 call takes it at any length.
+(define (win32-with-path-wstr path proc)
+  (win32-with-wstr path
+    (lambda (w)
+      (let ((long (win32-long-call-path path w)))
+        (if long (win32-with-wstr long proc) (proc w))))))
+
 ;; The executable this process is running, asked of Windows (GetModuleFileNameW),
 ;; or #f off Windows or when it cannot say. argv[0] is no substitute: it is the
 ;; name as typed, or the script under `scheme --script`. The loader's
@@ -1333,7 +1406,7 @@
 (define (win32-file-attributes path)
   (let ((f (win32-get-file-attributes-w)))
     (and f
-         (let ((a (win32-with-wstr path
+         (let ((a (win32-with-path-wstr path
                     (lambda (w) (guard (e (#t win32-INVALID-FILE-ATTRIBUTES)) (f w))))))
            (and (not (= a win32-INVALID-FILE-ATTRIBUTES)) a)))))
 
@@ -1383,7 +1456,7 @@
 (define (win32-with-attr-handle path access follow? proc)
   (let ((create (win32-create-file-w)) (close (win32-close-handle)))
     (and create close
-         (let ((h (win32-with-wstr path
+         (let ((h (win32-with-path-wstr path
                     (lambda (w)
                       (create w access win32-FILE-SHARE-ALL 0
                               win32-OPEN-EXISTING (win32-attr-open-flags follow?) 0)))))
@@ -1414,8 +1487,8 @@
 (define (win32-create-hard-link! link existing)
   (let ((f (win32-create-hard-link-w)))
     (and f
-         (win32-with-wstr link
-           (lambda (l) (win32-with-wstr existing
+         (win32-with-path-wstr link
+           (lambda (l) (win32-with-path-wstr existing
                          (lambda (e) (not (= 0 (f l e 0))))))))))
 
 ;; Files.move with ATOMIC_MOVE on Windows: MoveFileExW replacing the target, in one
@@ -1429,9 +1502,9 @@
   "kernel32.dll" "GetLastError" () unsigned-32)
 (define (win32-move-replacing! from to)
   (let ((move (win32-move-file-ex-w)) (last-error (win32-get-last-error)))
-    (win32-with-wstr from
+    (win32-with-path-wstr from
       (lambda (f)
-        (win32-with-wstr to
+        (win32-with-path-wstr to
           (lambda (t)
             (disable-interrupts)
             (let ((err (if (= 0 (move f t win32-MOVEFILE-REPLACE-EXISTING)) (last-error) 0)))
@@ -1472,7 +1545,7 @@
   (let ((f (win32-get-file-attributes-ex-w)))
     (and f
          (let ((buf (make-bytevector 36 0)))
-           (and (win32-with-wstr path
+           (and (win32-with-path-wstr path
                   (lambda (w) (guard (e (#t #f)) (not (= 0 (f w 0 buf))))))
                 buf)))))
 (define (win32-file-times path follow?)
@@ -1725,7 +1798,7 @@
            (dynamic-wind
              (lambda () #f)
              (lambda ()
-               (let ((h (win32-with-wstr path (lambda (w) (ff w data)))))
+               (let ((h (win32-with-path-wstr path (lambda (w) (ff w data)))))
                  (and (not (= h win32-INVALID-HANDLE-VALUE))
                       (let ((nm (win32-wstr-at data win32-find-data-name-offset 260)))
                         (fc h)
@@ -1790,18 +1863,24 @@
 ;; Resolved through jolt-foreign-proc-safe like utimes above — a literal
 ;; foreign-procedure is a fasl relocation that aborts the boot where the symbol
 ;; is absent. Windows' CRT spells it _access and has no X_OK: mode 1 is EINVAL
-;; there, so an execute test falls back to existence.
+;; there, so an execute test falls back to existence. On Windows it is _waccess
+;; on the path as Win32 takes it at any length (win32-with-path-wstr): the
+;; narrow access reads its string in the ANSI code page, not UTF-8, and is held
+;; to MAX_PATH, so past it canWrite answered #f for every file.
 (define c-access (or (jolt-foreign-proc-safe "access" '(string int) 'int)
                      (jolt-foreign-proc-safe "_access" '(string int) 'int)))
+(define-win32-proc win32-waccess "msvcrt.dll" "_waccess" (void* int) int)
 (define access-r-ok 4)
 (define access-w-ok 2)
 (define access-x-ok 1)
 (define (file-accessible? p mode)
-  (if (and c-access
-           (not (and (fx=? mode access-x-ok) (eq? (sa-os-family) 'windows))))
-      (= (c-access p mode) 0)
+  (let ((waccess (win32-waccess)))
+    (cond
       ;; no access(2) to ask (or X_OK on Windows): the old answer, existence.
-      (if (file-exists? p) #t #f)))
+      ((and (fx=? mode access-x-ok) (eq? (sa-os-family) 'windows)) (if (file-exists? p) #t #f))
+      (waccess (= (win32-with-path-wstr p (lambda (w) (waccess w mode))) 0))
+      (c-access (= (c-access p mode) 0))
+      (else (if (file-exists? p) #t #f)))))
 ;; utimes(2) is the fallback for a host without utimensat: struct timeval is
 ;; sec + usec, 16 bytes each on the 64-bit platforms Chez targets. Resolved via jolt-foreign-proc-safe — a literal foreign-procedure here is a
 ;; fasl relocation that aborts the boot on platforms lacking the symbol.

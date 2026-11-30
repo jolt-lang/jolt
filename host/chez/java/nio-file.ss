@@ -1268,7 +1268,7 @@
   (let ((a (win32-file-attributes fp))
         (create (win32-create-file-w)) (close (win32-close-handle)) (ioctl (win32-device-io-control-out)))
     (and a (not (= 0 (bitwise-and a win32-FILE-ATTRIBUTE-REPARSE-POINT))) create close ioctl
-         (let ((h (win32-with-wstr fp
+         (let ((h (win32-with-path-wstr fp
                     (lambda (w) (create w 0 win32-FILE-SHARE-ALL 0 win32-OPEN-EXISTING
                                         (bitwise-ior win32-FILE-FLAG-BACKUP-SEMANTICS
                                                      win32-FILE-FLAG-OPEN-REPARSE-POINT)
@@ -1348,7 +1348,8 @@
 ;; SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE, dropped and retried when the
 ;; system answers ERROR_INVALID_PARAMETER (one too old to know it), as the JDK's
 ;; native CreateSymbolicLink does. A drive-relative target ("C:x") is refused, as
-;; there.
+;; there. Only the link is a path Win32 opens: the target is stored as written,
+;; and read back the same way, so it is passed as it is.
 (define-win32-proc win32-create-symbolic-link-w
   "kernel32.dll" "CreateSymbolicLinkW" (void* void* unsigned-32) unsigned-8)
 (define (nio-win32-create-symlink! l target shown)
@@ -1365,7 +1366,7 @@
            (resolved (if (or drive? rooted? (not (string? parent))) t (string-append parent "\\" t)))
            (flags (if (file-directory? resolved) 1 0))
            (call (lambda (fl)
-                   (win32-with-wstr l
+                   (win32-with-path-wstr l
                      (lambda (wl)
                        (win32-with-wstr t
                          (lambda (wt)
@@ -2330,7 +2331,7 @@
          (access (bitwise-ior (if (on? 'read) win32-GENERIC-READ 0) (if write? win32-GENERIC-WRITE 0))))
     (unless (and create close)
       (throw-jvm 'UnsupportedOperationException "FileChannel needs CreateFileW"))
-    (let-values (((h err) (win32-with-wstr fp
+    (let-values (((h err) (win32-with-path-wstr fp
                             (lambda (w)
                               (fc-win32-call (lambda (h) (not (= h win32-INVALID-HANDLE-VALUE)))
                                 (lambda () (create w access win32-FILE-SHARE-ALL 0 disposition flags 0)))))))
@@ -3789,7 +3790,7 @@
 ;; GetFileAttributesW, or the error as the JDK raises it
 (define (win32-dos-bits fp shown follow?)
   (let ((path (win32-attr-path fp follow?)) (get (win32-get-file-attributes-w)))
-    (win32-with-wstr path
+    (win32-with-path-wstr path
       (lambda (w)
         (let-values (((a err) (fc-win32-call (lambda (a) (not (= a win32-INVALID-FILE-ATTRIBUTES)))
                                              (lambda () (get w)))))
@@ -3801,7 +3802,7 @@
          (new (if on? (bitwise-ior old flag) (bitwise-and old (bitwise-not flag)))))
     (unless (= new old)
       (let ((set (win32-set-file-attributes-w)))
-        (win32-with-wstr path
+        (win32-with-path-wstr path
           (lambda (w)
             (let-values (((r err) (fc-win32-call win32-ok? (lambda () (set w new)))))
               (unless (win32-ok? r) (fc-win32-throw shown err)))))))))
@@ -3816,7 +3817,7 @@
   (string-append s ":" (npath-string-of name)))
 (define (win32-open-handle path access disposition flags shown)
   (let ((create (win32-create-file-w)))
-    (win32-with-wstr path
+    (win32-with-path-wstr path
       (lambda (w)
         (let-values (((h err) (fc-win32-call (lambda (h) (not (= h win32-INVALID-HANDLE-VALUE)))
                                              (lambda () (create w access win32-FILE-SHARE-READ-WRITE-DELETE 0
@@ -3876,7 +3877,7 @@
                     (loop (+ off (win32-u32 did)))))))))))))
 (define (win32-ads-delete fp shown name)
   (let ((del (win32-delete-file-w)) (s (win32-ads-join shown name)))
-    (win32-with-wstr (win32-ads-join fp name)
+    (win32-with-path-wstr (win32-ads-join fp name)
       (lambda (w)
         (let-values (((r err) (fc-win32-call win32-ok? (lambda () (del w)))))
           (unless (win32-ok? r) (fc-win32-throw s err)))))))
@@ -3898,8 +3899,12 @@
                            ((char=? (car cs) #\:) (loop (cdr cs) '() (cons (list->string (reverse cur)) acc)))
                            (else (loop (cdr cs) (cons (car cs) cur) acc))))))
         (if (> (length parts) 1) (cadr parts) "")))
-    (let-values (((h err) (fc-win32-call (lambda (h) (not (= h win32-INVALID-HANDLE-VALUE)))
-                                         (lambda () (win32-with-wstr fp (lambda (w) (first w 0 data 0)))))))
+    ;; fc-win32-call inside the wide copy's extent, so that nothing (freeing the
+    ;; copies) runs between FindFirstStreamW and the GetLastError that reads it
+    (let-values (((h err) (win32-with-path-wstr fp
+                            (lambda (w)
+                              (fc-win32-call (lambda (h) (not (= h win32-INVALID-HANDLE-VALUE)))
+                                             (lambda () (first w 0 data 0)))))))
       (cond
         ((not (= h win32-INVALID-HANDLE-VALUE))
          (win32-with-handle* h (win32-find-close)
@@ -4002,7 +4007,7 @@
 ;; PROC runs on its address and it is freed after
 (define (win32-with-file-security path shown info proc)
   (let ((get (win32-get-file-security-w)) (needed (make-bytevector 4 0)))
-    (win32-with-wstr path
+    (win32-with-path-wstr path
       (lambda (w)
         (let-values (((r err) (fc-win32-call win32-ok? (lambda () (get w info 0 0 needed)))))
           (when (and (not (win32-ok? r)) (not (= err 122))) (fc-win32-throw shown err))
@@ -4067,7 +4072,7 @@
       (lambda ()
         ((win32-initialize-sd) sd 1)
         (fill! sd)
-        (win32-with-wstr (win32-attr-path fp follow?)
+        (win32-with-path-wstr (win32-attr-path fp follow?)
           (lambda (w)
             (let-values (((r err) (fc-win32-call win32-ok? (lambda () ((win32-set-file-security-w) w info sd)))))
               (unless (win32-ok? r) (fc-win32-throw shown err))))))
