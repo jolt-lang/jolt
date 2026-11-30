@@ -1105,13 +1105,15 @@
     (when free (set! gc-free-ratio (exact free)))
     (when ceiling (set! gc-trip-cap (min gc-trip-cap (quotient ceiling 8))))
     (set! gc-trip-cap (max gc-trip-floor gc-trip-cap))
-    ;; The first window is bounded by the room the ceiling leaves (gc-max-trip),
-    ;; as every later one is: it started at the 16MB floor whatever the ceiling,
-    ;; so a 4m one let the program allocate 16MB before its first collection.
+    ;; The first window is the floor whatever the ceiling; the first collection
+    ;; brings it down to the room the ceiling leaves (gc-size-nursery!). Startup
+    ;; itself holds more than 2MB for a moment while -e or a script's code loads,
+    ;; so a first window sized to a 2m ceiling's room collected in the middle of
+    ;; that and raised out of memory on `jolt -e nil`.
     (cond
       (pinned (set! gc-adaptive? #f)
               (sa-gc-trip-bytes! pinned))
-      (else (sa-gc-trip-bytes! (min gc-trip-floor (gc-max-trip)))))))
+      (else (sa-gc-trip-bytes! gc-trip-floor)))))
 ;; Under a heap ceiling, at most a quarter of the room left over the heap in use,
 ;; so the nursery is never what carries the total past it. That beats the floor:
 ;; a collection needs room to copy the nursery's survivors, and a 16MB nursery

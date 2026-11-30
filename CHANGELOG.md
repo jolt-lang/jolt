@@ -13,12 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `totalMemory`.** Under a small `JOLT_MAX_HEAP`, `totalMemory` read about 21MB
   at startup whatever the ceiling (4MB under `JOLT_MAX_HEAP=4m`), because it
   counted the ~16MB Chez holds beyond its objects at boot (segment tables, the
-  unfilled ends of the image's chunks), and the first nursery was 16MB whatever
-  the ceiling. Both reports and the heap policy now leave that memory out, the
-  first nursery fits the room the ceiling leaves, and the free memory kept
-  after a collection is sized against the heap without the boot image, which
-  Chez's reserve ratio applies to. Chez takes memory in 2MB chunks, so under a
-  ceiling of a few MB the total is capped at the ceiling, as the JVM's is.
+  unfilled ends of the image's chunks). Both reports and the heap policy now
+  leave that memory out, and the free memory kept after a collection is sized
+  against the heap without the boot image, which Chez's reserve ratio applies
+  to. Chez takes memory in 2MB chunks, so under a ceiling of a few MB the total
+  is capped at the ceiling, as the JVM's is.
 
 ## [0.8.32] - 2026-11-29
 
