@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **The `Character`, boxed-number and `Float` statics that were still
+  missing.** Each was "No matching field or method":
+  - `Character`: `codePointBefore`, `codePointCount` and `offsetByCodePoints`;
+    `getName` and `codePointOf`; `getDirectionality` and its
+    `DIRECTIONALITY_*` constants, `isMirrored`, `isIdeographic`, the six
+    `isEmoji*` predicates, `isUnicodeIdentifierStart`/`Part` and
+    `isIdentifierIgnorable`; `isJavaLetter`, `isJavaLetterOrDigit`, `isSpace`
+    and `reverseBytes`.
+  - `Double/toHexString`, `Float/toHexString`, `Float/float16ToFloat` and
+    `Float/floatToFloat16`.
+  - `Integer/parseUnsignedInt`, `Long/parseUnsignedLong`, and the
+    system-property reads `Integer/getInteger`, `Long/getLong` and
+    `Boolean/getBoolean`.
+
+  Every overload the JDK has is there, and each unboxes its arguments as the
+  JVM does. The Unicode answers are JDK 21's (Unicode 15.0), checked against it
+  for every code point. The tables live in two shims that load on first
+  reference, so a program that never asks for them pays nothing: the name table
+  is about 125KB compressed.
+
 ### Fixed
 
 - **`Runtime/totalMemory` stays at or under `maxMemory`, and `freeMemory` under
