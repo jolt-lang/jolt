@@ -91,6 +91,12 @@
     ((and (number? x) (exact? x) (integer? x)) (make-jbigdec x 0))
     ((and (number? x) (exact? x) (rational? x)) (jbd-rational->bigdec x))
     ((string? x) (jolt-bigdec-from-string x))
+    ;; BigDecimal.valueOf(double) parses Double.toString, so NaN and the
+    ;; infinities fail on their first letter
+    ((and (flonum? x) (or (nan? x) (infinite? x)))
+     (throw-jvm 'NumberFormatException
+                (string-append "Character " (if (nan? x) "N" "I")
+                               " is neither a decimal digit number, decimal point, nor \"e\" notation exponential mark.")))
     ((number? x) (jolt-bigdec-from-string (jolt-num->string x)))
     ;; nil passes every instance? test in clojure.core/bigdec and dies in its
     ;; final Number cast: a NullPointerException

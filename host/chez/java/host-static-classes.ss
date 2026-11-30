@@ -4029,8 +4029,11 @@
   (case-lambda
     ((a) (arrays-sort! a 0 #f jolt-compare))
     ((a cmp) (arrays-sort! a 0 #f cmp))
-    ((a from to) (arrays-sort! a from to jolt-compare))
-    ((a from to cmp) (arrays-sort! a from to cmp))))
+    ;; the range checked first, as Arrays.rangeCheck does
+    ((a from to) (arrays-range-check! a (jnum->exact from) (jnum->exact to) "a")
+                 (arrays-sort! a from to jolt-compare))
+    ((a from to cmp) (arrays-range-check! a (jnum->exact from) (jnum->exact to) "a")
+                     (arrays-sort! a from to cmp))))
 
 ;; --- Arrays.compare / compareUnsigned / mismatch ----------------------------
 ;; Each answers what the element type's own compare does at the first index the
@@ -4250,6 +4253,12 @@
 (define (objects-supply f)
   (if (iface-method f "get" 1) (record-method-dispatch f "get" jolt-nil) (jolt-invoke f)))
 (define (objects-npe msg) (throw-jvm 'NullPointerException msg))
+;; Objects.checkIndex's answer, over integers already of the overload's width
+(define (objects-check-index i n)
+  (if (and (>= i 0) (< i n))
+      i
+      (throw-jvm 'IndexOutOfBoundsException
+                 (string-append "Index " (number->string i) " out of bounds for length " (number->string n)))))
 (let ((objects-statics
        (list
          (cons "equals" (lambda (a b) (objects-equals? a b)))
@@ -4290,14 +4299,13 @@
                                (if (jolt-nil? v) (objects-npe "supplier.get()") v))))))
          (cons "compare"
                (lambda (a b c) (if (eq? a b) 0 ((jolt-comparator-fn c) a b))))
-         (cons "checkIndex"
-               (lambda (i n)
-                 (let ((i (jnum->exact i)) (n (jnum->exact n)))
-                   (if (and (>= i 0) (< i n))
-                       (->num i)
-                       (throw-jvm 'IndexOutOfBoundsException
-                         (string-append "Index " (number->string i)
-                                        " out of bounds for length " (number->string n))))))))))
+         ;; checkIndex(int, int) and (long, long): a call the compiler resolves to
+         ;; the long one takes its own member (records-interop.ss); this one is the
+         ;; int overload, which the Reflector also picks for an untyped call (it is
+         ;; first in getMethods order), so a long wraps to its intValue
+         (cons "checkIndex" (lambda (i n) (objects-check-index (jvm-wrap (jnum->exact i) 32)
+                                                               (jvm-wrap (jnum->exact n) 32))))
+         (cons "checkIndex(long)" (lambda (i n) (objects-check-index (jnum->exact i) (jnum->exact n)))))))
   (register-class-statics! "Objects" objects-statics)
   (register-class-statics! "java.util.Objects" objects-statics))
 

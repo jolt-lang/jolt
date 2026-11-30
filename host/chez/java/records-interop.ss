@@ -1528,6 +1528,10 @@
    ("java.lang.Long" "getLong" ("java.lang.String" "java.lang.Long") "java.lang.Long")
    ("java.lang.Long" "getLong" ("java.lang.String" "long") "java.lang.Long")
    ("java.lang.Boolean" "getBoolean" ("java.lang.String") "boolean")))
+;; Objects.checkIndex: the long overload behaves differently (no wrap), so a
+;; call resolved to it takes its own member
+(register-static-method! "java.util.Objects" "checkIndex" '("int" "int") "int")
+(register-static-method! "java.util.Objects" "checkIndex" '("long" "long") "long" "checkIndex(long)")
 ;; UUID, URI, File
 (register-static-method! "java.util.UUID" "randomUUID" '() "java.util.UUID")
 (register-static-method! "java.util.UUID" "fromString" '("java.lang.String") "java.util.UUID")

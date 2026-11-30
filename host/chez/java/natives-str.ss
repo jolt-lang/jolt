@@ -1034,7 +1034,10 @@
     (if (fx<=? n 0) ""
         (apply string-append
                (let rep ((i n) (a (quote ()))) (if (fx=? i 0) a (rep (fx- i 1) (cons s a))))))))
-(define (jolt-str-code-point-at s i) (char->integer (string-ref s (jolt->idx i))))
+(define (jolt-str-code-point-at s i)
+  (let ((i (jolt->idx i)) (n (string-length s)))
+    (unless (and (fixnum? i) (fx>=? i 0) (fx<? i n)) (char-index-oob i n))
+    (char->integer (string-ref s i))))
 (define (jolt-str-last-index-of s needle)
   (if (str-unmatchable-code? needle) -1 (str-last-index-of s (str-needle needle))))
 (define (jolt-str-strip s left? right?) (str-strip s left? right?))

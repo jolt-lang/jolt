@@ -1404,7 +1404,7 @@
                           (string ch)
                           (throw-jvm 'IllegalArgumentException
                             (string-append "Not a valid Unicode code point: 0x"
-                                           (string-upcase (number->string (jnum->exact c) 16))))))))))
+                                           (string-upcase (number->string (int->u32 (jnum->exact c)) 16))))))))))
         ))
 
 ;; ---- Character's code point walks, and its one-overload char statics ---------
