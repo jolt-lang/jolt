@@ -290,6 +290,21 @@
       (when-not (jvm-prims c) c))))
 ;; The class the JVM compiler gives an expression, "null" for one it types as
 ;; null (a nil literal, or a let, do or if that ends in one), or nil.
+;; A collection literal's class: one with an element computed at run time is a
+;; VectorExpr/SetExpr/MapExpr, typed by its interface; all-constant elements make
+;; it the reader's own value, a ConstantExpr (a map of up to eight entries an
+;; array map).
+(defn- coll-literal-jclass [node]
+  (let [const? #(= :const (:op %))]
+    (case (:op node)
+      :vector (if (every? const? (:items node))
+                "clojure.lang.PersistentVector" "clojure.lang.IPersistentVector")
+      :set (if (every? const? (:items node))
+             "clojure.lang.PersistentHashSet" "clojure.lang.IPersistentSet")
+      :map (if (every? (fn [[k v]] (and (const? k) (const? v))) (:pairs node))
+             (if (<= (count (:pairs node)) 8)
+               "clojure.lang.PersistentArrayMap" "clojure.lang.PersistentHashMap")
+             "clojure.lang.IPersistentMap"))))
 (defn node-jclass [ctx node env]
   (case (:op node)
     :local (get (:jclasses env) (:name node))
@@ -300,18 +315,7 @@
     :let (node-jclass ctx (:body node)
                       (update env :jclasses #(apply dissoc % (map first (:bindings node)))))
     :if (if-jclass (arg-jclass ctx (:then node) env) (arg-jclass ctx (:else node) env))
-    ;; one with an element computed at run time is a VectorExpr/SetExpr/MapExpr,
-    ;; typed by its interface; all-constant elements make it a constant
-    :vector (if (every? #(= :const (:op %)) (:items node))
-              "clojure.lang.PersistentVector" "clojure.lang.IPersistentVector")
-    :set (if (every? #(= :const (:op %)) (:items node))
-           "clojure.lang.PersistentHashSet" "clojure.lang.IPersistentSet")
-    ;; a map of constants is the reader's own value, an array map up to eight
-    ;; entries (the JVM's ConstantExpr); one with an expression a MapExpr
-    :map (if (every? (fn [[k v]] (and (= :const (:op k)) (= :const (:op v)))) (:pairs node))
-           (if (<= (count (:pairs node)) 8)
-             "clojure.lang.PersistentArrayMap" "clojure.lang.PersistentHashMap")
-           "clojure.lang.IPersistentMap")
+    (:vector :set :map) (coll-literal-jclass node)
     ;; a fn is its AFunction, which 1.12 adapts to a functional interface
     :fn "clojure.lang.AFunction"
     :quote (when (form-list? (:form node)) "clojure.lang.PersistentList")
