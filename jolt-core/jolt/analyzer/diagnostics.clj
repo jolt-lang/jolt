@@ -167,6 +167,17 @@
   ([kind msg] (analysis-error kind msg nil))
   ([kind msg extra]
    (throw (ex-info msg (diagnostic-data kind (current-form-position) extra)))))
+;; ...whose complaint the reference compiler raises as a host exception of its
+;; own: the CompilerException there wraps it, so a reader of the chain
+;; (clojure.main/ex-triage, (ex-cause e)) finds that class and message at its
+;; end. Here the positioned diagnostic carries it as its cause, the way a
+;; macro's own throw rides (as-analysis-diagnostic).
+;; SYM is the form's head as the reference's CompilerException names it (its
+;; :clojure.error/symbol, "compiling String/join at ..."), or nil.
+(defn analysis-error-iae [kind msg sym]
+  (throw (ex-info msg (diagnostic-data kind (current-form-position)
+                                       (when sym {:clojure.error/symbol sym}))
+                  (IllegalArgumentException. ^String msg))))
 
 ;; --- unresolved-symbol diagnostics ("did you mean?") ------------------------
 ;; A Carp-inspired touch: when a bare symbol doesn't resolve, offer the closest

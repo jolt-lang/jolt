@@ -10,7 +10,7 @@
                                resolve-class-hint method-return-class
                                method-param-classes method-overload-entry
                                method-sig-registered?]]
-            [jolt.analyzer.diagnostics :refer [analysis-error]]
+            [jolt.analyzer.diagnostics :refer [analysis-error analysis-error-iae]]
             [jolt.ir :refer [invoke const coerce-node]]))
 
 ;; --- the JVM's primitive boolean loop locals --------------------------------
@@ -216,13 +216,23 @@
 ;; call does (:arg-casts), and calls the overload's own member when the runtime
 ;; registers one for it (String.valueOf(char[]) refusing a nil the shim named
 ;; valueOf would print).
-(defn static-invoke [ctx f args env]
+;; The head a refusal names, as the reference's CompilerException does: the
+;; call's symbol as written, or "." for the dot form. Built only on the error.
+(defn- refusal-symbol [head]
+  (cond (string? head) (symbol head)
+        (form-sym? head) (if (form-sym-ns head)
+                           (symbol (form-sym-ns head) (form-sym-name head))
+                           (symbol (form-sym-name head)))
+        :else nil))
+;; HEAD is the call's head form (or "."), named by a refusal.
+(defn static-invoke [ctx f args env head]
   (let [cls (when (= :host-static (:op f)) (tag-class ctx (:class f)))
         acs (when cls (mapv #(arg-jclass ctx % env) args))
         ps (when cls (method-param-classes cls (:member f) acs true))]
     (when (true? ps)
-      (analysis-error :analyze/ambiguous-method
-                      (str "More than one matching method found: " (:member f))))
+      (analysis-error-iae :analyze/ambiguous-method
+                          (str "More than one matching method found: " (:member f))
+                          (refusal-symbol head)))
     (if (some? ps)
       (let [entry (method-overload-entry cls (:member f) acs)]
         (assoc (invoke (if (string? entry) (assoc f :entry entry) f) args) :arg-casts (vec ps)))
@@ -234,8 +244,10 @@
 (defn host-call-arg-casts [ctx cls method args env]
   (when cls
     (let [ps (method-param-classes cls method (mapv #(arg-jclass ctx % env) args))]
-      (cond (true? ps) (analysis-error :analyze/ambiguous-method
-                                       (str "More than one matching method found: " method))
+      ;; (.m x ...) is (. x m ...) to the reference, which names the dot
+      (cond (true? ps) (analysis-error-iae :analyze/ambiguous-method
+                                           (str "More than one matching method found: " method)
+                                           (symbol "."))
             (some? ps) (vec ps)))))
 ;; The class of a constant: a constant collection is the JVM's ConstantExpr,
 ;; typed by its concrete class.

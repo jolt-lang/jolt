@@ -1200,7 +1200,7 @@
                 [(const class-target) (const (form-sym-name member))])
       (and class-target (form-sym? member))
         (static-invoke ctx (host-static class-target (form-sym-name member))
-                       (mapv #(analyze ctx % env) (drop 3 items)) env)
+                       (mapv #(analyze ctx % env) (drop 3 items)) env ".")
       (form-sym? member)
         {:op :host-call
          :method (form-sym-name member)
@@ -1609,7 +1609,7 @@
               (deny-private head (resolve-global ctx head) true))
           f (analyze ctx head env)
           args (mapv #(analyze ctx % env) (rest items))
-          n (static-invoke ctx f args env)
+          n (static-invoke ctx f args env head)
           p (or (form-position form) (current-form-position))]
       (if p (assoc n :pos p) n))))
 
