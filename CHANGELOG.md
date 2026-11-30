@@ -31,6 +31,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`System/console` answers a Console on Windows.** It was always nil there,
+  as the check asked `isatty`, which jolt does not bind on Windows. It now
+  asks `GetConsoleMode` of the standard input and output handles, so a console
+  gets a `java.io.Console` and a redirected stdin or stdout (including `NUL`)
+  still gets nil, whatever stderr is, as on the JVM (#1967).
+- **Vendored babashka.process bumped to v0.6.26**: `pid`, and `{:force true}`
+  for `destroy` and `destroy-tree` (#1966).
 - **A collection call reaches the overload the JVM picks by the receiver's
   static class.** A persistent map is both an Iterable and a java.util.Map:
   `.forEach` on any map receiver was "More than one matching method", where the
