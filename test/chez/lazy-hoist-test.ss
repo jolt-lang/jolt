@@ -37,6 +37,8 @@
     ;; foreign entry points and the adapter queries behind them: a lookup in
     ;; the C symbol table, the same answer whenever it is asked
     jolt-foreign-proc-safe jolt-foreign-proc-blocking sa-os-family sa-foreign-sizeof
+    ;; a calling-convention token inside a foreign-procedure form, not a call
+    __varargs_after
     ;; record constructors of host records loaded before any lazy file
     make-jhost
     ;; higher-order calls: what they run is checked as well (calling-ops)
