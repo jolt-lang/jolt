@@ -165,10 +165,13 @@
   target ...) or (.-field target) with a missing or non-symbol member."
 
  :analyze/ambiguous-method
- "A host method call on a receiver whose class the compiler knows, with
-  arguments that fit two of its overloads and neither more specifically: `More
-  than one matching method found: update` for `(.update crc nil)`, as the JVM's
-  Compiler.getMatchingParams refuses it."
+ "A host method call on a receiver whose class the compiler knows, or a static
+  call, with arguments that fit two of its overloads and neither more
+  specifically: `More than one matching method found: update` for `(.update crc
+  nil)`, as the JVM's Compiler.getMatchingParams refuses it. Its cause is an
+  `IllegalArgumentException` with the same message, the class the reference's
+  CompilerException wraps, and `:clojure.error/symbol` names the call's head
+  (`String/join`, or `.` for a method call) as the reference's does."
 
  :analyze/invalid-macro-value
  "A macro's var used as a value. Macros exist only at compile time."

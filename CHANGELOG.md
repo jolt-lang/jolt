@@ -31,6 +31,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **An ambiguous overload is a compile error caused by an
+  IllegalArgumentException, as on the JVM.** `(String/join "," nil)`, `(.update
+  crc nil)` and `(let [i (int 3)] (Objects/checkIndex i 5))` raised a bare
+  ExceptionInfo; the diagnostic now carries the IllegalArgumentException the
+  reference's CompilerException wraps, and names the call's head, so
+  `clojure.main/err->msg` reads `Syntax error (IllegalArgumentException)
+  compiling String/join at ...` on both.
 - **An untyped argument that no primitive overload takes is "No matching
   method", and a long given an int parameter is its intValue.** Character's
   char/int statics, Math's, Arrays' index arguments, `Objects/checkIndex` and

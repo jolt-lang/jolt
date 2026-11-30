@@ -1,0 +1,8 @@
+error[analyze/ambiguous-method]: More than one matching method found: checkIndex
+  --> ./test/errors/analyze/ambiguous-method/input.clj:5:5
+   |
+ 3 | (defn check [i]
+ 4 |   (let [i (int i)]
+ 5 |     (java.util.Objects/checkIndex i 5)))
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+exit: 1
