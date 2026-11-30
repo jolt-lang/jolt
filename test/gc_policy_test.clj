@@ -113,6 +113,29 @@
     ;; a doubling that costs more, then 8x that pays: kept at 8x
     (path "big-window" (fn [mb] (cond (<= mb 64) 30 (<= mb 128) 40 :else 15)))))
 
+;; Runtime/totalMemory <= maxMemory and freeMemory <= totalMemory, as on the
+;; JVM, from startup on and while a program holds data and churns under a small
+;; ceiling. Prints the readings that broke either, and the largest total seen.
+(defn- memory-invariant []
+  (let [r (Runtime/getRuntime)
+        mx (.maxMemory r)
+        bad (atom [])
+        top (atom 0)
+        check (fn [where]
+                (let [t (.totalMemory r) f (.freeMemory r)]
+                  (swap! top max t)
+                  (when-not (and (<= t mx) (<= f t))
+                    (swap! bad conj [where t f]))))]
+    (check :startup)
+    (let [held (vec (range (quot mx 64)))]
+      (dotimes [i 200]
+        (count (mapv (fn [j] [j i]) (range 2000)))
+        (check i))
+      (count held))
+    (System/gc)
+    (check :after-gc)
+    (println "invariant" (count @bad) "max" mx "top-total" @top "bad" (pr-str (take 3 @bad)))))
+
 (defn -main [mode]
   (case mode
     "decide" (decide)
@@ -121,6 +144,7 @@
     "light" (reduce + (range 1000))
     "walk" (walk)
     "startup" (startup)
+    "invariant" (memory-invariant)
     "pinned" (churn)
     ;; the heap ceiling bounds the TOTAL heap, as -Xmx does: live data, nursery
     ;; and the free memory kept (the gate reads the high-water mark and the GC log)

@@ -784,6 +784,12 @@ gcpolicy: testbin
 	 set -- $$(JOLT_NO_USER_DEPS=1 JOLT_MAX_HEAP=96m $$j run $$t boot 2>&1 | sed -n 's/^boot held //p'); \
 	 echo "gcpolicy: JOLT_MAX_HEAP=96m beside a $$(($${3:-0} / 1048576))MB boot image held $${1:-nothing}, totalMemory $$(($${7:-0} / 1048576))MB of maxMemory $$(($${5:-0} / 1048576))MB"; \
 	 [ "$${1:-}" = 300000 ] && [ "$${5:-}" = 100663296 ] && [ $$(($${7:-0} * 10)) -le $$(($$5 * 11)) ] || { echo "FAIL gcpolicy: the ceiling counted the boot image: under JOLT_MAX_HEAP=96m a program could not hold ~50MB, or totalMemory went past maxMemory (the ceiling leaves the image out, as -Xmx leaves out code and metaspace)"; exit 1; }; \
+	 for h in 4 8 16 32 64; do \
+	   set -- $$(JOLT_NO_USER_DEPS=1 JOLT_MAX_HEAP=$${h}m $$j run $$t invariant 2>&1 | sed -n 's/^invariant //p'); \
+	   echo "gcpolicy: JOLT_MAX_HEAP=$${h}m, startup then holding data and churning: $${1:-?} readings broke totalMemory <= maxMemory or freeMemory <= totalMemory, largest total $$(($${5:-0} / 1024))KB"; \
+	   [ "$${1:-}" = 0 ] || { echo "FAIL gcpolicy: under JOLT_MAX_HEAP=$${h}m Runtime reported a totalMemory over maxMemory or a freeMemory over totalMemory: $$*"; exit 1; }; \
+	   [ $$h -lt 32 ] || [ "$${5:-0}" -lt "$${3:-0}" ] || { echo "FAIL gcpolicy: under JOLT_MAX_HEAP=$${h}m the total reached the ceiling ($$5): the total the policy holds counted the runtime's own memory again (gc-boot-overhead, the image in the reserve ratio or the pressure)"; exit 1; }; \
+	 done; \
 	 set -- $$(JOLT_NO_USER_DEPS=1 $$j run $$t refresh 2>&1 | sed -n 's/^growth //p'); \
 	 echo "gcpolicy: older generations' allowance with ~100MB held $$(($${1:-0} / 1048576))MB, after dropping it and System/gc $$(($${2:-0} / 1048576))MB"; \
 	 [ -n "$${2:-}" ] && [ "$$1" -gt 67108864 ] && [ "$$2" -ge 67108864 ] && [ $$(($$2 * 2)) -lt "$$1" ] || { echo "FAIL gcpolicy: System/gc did not re-measure the live set the older generations' allowance is sized from"; exit 1; }; \

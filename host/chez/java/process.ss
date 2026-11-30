@@ -3189,13 +3189,11 @@
         ;; is what the collector has reserved from the OS (the JVM's totalMemory)
         ;; and bytes-allocated is what is live inside it, so free is the
         ;; difference. criterium reads all four for its report, and without them a
-        ;; benchmark namespace crashes rather than running. totalMemory leaves out
-        ;; the boot image, as maxMemory's ceiling does (rt.ss gc-heap-limit) and as
-        ;; the JVM's leaves out code and metaspace; free is the same either way.
-        (cons "totalMemory" (lambda (self) (->num (max 0 (- (sa-total-memory-bytes)
-                                                             (sa-static-memory-bytes))))))
-        (cons "freeMemory"
-          (lambda (self) (->num (max 0 (- (sa-total-memory-bytes) (sa-bytes-allocated))))))
+        ;; benchmark namespace crashes rather than running. Both leave out the
+        ;; runtime's own memory, as maxMemory's ceiling does (rt.ss
+        ;; jolt-heap-total-bytes) and as the JVM's leave out code and metaspace.
+        (cons "totalMemory" (lambda (self) (->num (jolt-heap-total-bytes))))
+        (cons "freeMemory" (lambda (self) (->num (jolt-heap-free-bytes))))
         ;; maxMemory is -Xmx on the JVM. jolt has a ceiling of its own now
         ;; (rt.ss jolt-install-gc-policy!, 25% of RAM by default, the same
         ;; share MaxRAMPercentage uses), so report that. Long/MAX_VALUE is still
