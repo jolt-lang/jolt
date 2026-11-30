@@ -1611,6 +1611,64 @@
       (has? (loop-shape direct-loop) "(jolt-assoc3 "))
   (debug! #f))
 
+;; --- ownership proofs (jolt.passes.facts owned-at / loop-slot-proof) --------
+(define loop-slot-proof (var-deref "jolt.passes.facts" "loop-slot-proof"))
+(define native-map-at (var-deref "jolt.passes.facts" "native-map-at"))
+(define region-facts (var-deref "jolt.passes.facts" "region-facts"))
+(define (slot-proof src i)
+  (loop-slot-proof (facts-for src) (jolt-vector) i))
+(define (proof-layout p) (if (jolt-nil? p) #f (jolt-pr-str (fact-get p 'layout))))
+
+(let ((p (slot-proof "(loop* [i 0 m {:k 0 :j 1}]
+                        (if (< i 3) (recur (inc i) (assoc m :k (inc (:k m)))) m))" 1)))
+  (ok "a loop slot edited and read on its own keys is owned by the loop"
+      (and (equal? (proof-layout p) "[:k :j]")
+           (jolt-nil? (fact-get p 'guard))
+           (clj= (fact-get p 'edits)
+                 (ev "{[:body :then :args 1] {:op :assoc :keys [:k]}}")))))
+(ok "a modeled update makes the proof depend on update's root"
+    (clj= (fact-get (slot-proof "(loop* [m {:k 0} i 0]
+                                   (if (< i 2) (recur (update m :k inc) (inc i)) m))" 0)
+                    'guard)
+          (ev "{:root [\"clojure.core\" \"update\"]}")))
+(for-each
+  (lambda (case)
+    (ok (car case) (jolt-nil? (slot-proof (cadr case) 0))))
+  '(("a version carried in another slot is not owned"
+     "(loop* [m {:k 0} i 0 prev nil] (if (< i 2) (recur (assoc m :k (inc i)) (inc i) m) [m prev]))")
+    ("a version captured by a closure is not owned"
+     "(loop* [m {:k 0} i 0] (if (< i 2) (recur (assoc m :k (inc i)) (inc i)) #(:k m)))")
+    ("an identity test uses the version as an object"
+     "(loop* [m {:k 0} i 0] (if (identical? m i) m (recur (assoc m :k 1) (inc i))))")
+    ("a version stored in a collection is not owned"
+     "(loop* [m {:k 0} acc []] (if (< (count acc) 2) (recur (assoc m :k 1) (conj acc m)) m))")
+    ("an edit of a version merged with another map is not owned"
+     "(loop* [m {:k 0} i 0]
+        (if (< i 1) (recur (assoc (if (zero? i) m {:k 5}) :k 1) (inc i)) m))")))
+(let* ((src "(fn* ([p] (loop* [m p i 0] (if (< i 1) (recur (assoc m :k 1) (inc i)) m))))")
+       (f (facts-for src)))
+  (ok "a slot fed by an argument is not proven native, and its edit stays opaque"
+      (and (jolt-nil? (loop-slot-proof f (in-body) 0))
+           (jolt-nil? (native-map-at f (in-body 'body 'then 'args 0)))
+           (origin? f '(arities 0 body body then args 0) 'unknown))))
+(let ((f (facts-for "(fn* ([x] (let* [m {:a x}] (dissoc (assoc m :b 2) :a))))")))
+  (ok "an edit of a map built here is a native map"
+      (not (jolt-nil? (native-map-at f (in-body 'body)))))
+  (ok "an edit result may be its receiver"
+      (jolt-contains? (origins-at f (in-body 'body))
+                      (jolt-hash-map (fact-kw 'kind) (fact-kw 'allocation)
+                                     (fact-kw 'site) (in-body 'bindings 0 1)))))
+(let ((f (facts-for "(fn* ([g x] (let* [v [x] m {:k v}] (do (update m :k g) nil))))")))
+  (ok "update hands its updater the old field, which publishes it"
+      (and (may-publish? f (in-body 'bindings 0 1))
+           (not (may-publish? f (in-body 'bindings 1 1))))))
+(let* ((ir (ir-at (fact-ir "(fn* ([seed] (loop* [m seed i 0] (if (< i 1) (recur (assoc m :k 1) (inc i)) m))))")
+                 '(arities 0 body)))
+       (declared (region-facts facts-unit ir (ev "{:native-locals {\"seed\" [:k :j]}}"))))
+  (ok "a free local declared as a native map literal seeds a slot"
+      (and (equal? (proof-layout (loop-slot-proof declared (jolt-vector) 0)) "[:k :j]")
+           (jolt-nil? (loop-slot-proof (body-facts facts-unit ir) (jolt-vector) 0)))))
+
 (define guarded-counter
   "(defn guarded-counter [change]
      (loop [i 0 m {:count 0 :items []}]
