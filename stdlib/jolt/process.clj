@@ -25,11 +25,11 @@
 ;;   *defaults* / null-file / Process / ProcessBuilder / ProcessBuilder$Redirect /
 ;;   print-method  — non-fn vars (dynamic var, delay, record/class, multimethod)
 ;;                    that import-vars cannot re-export as delegating fns.
-;;   if-before-jdk8 / if-has-exec — internal implementation macros.
+;;   if-has-exec — internal implementation macro.
 ;;   exec — GraalVM-only; always throws on this host.
 (import-vars babashka.process
   :exclude #{*defaults* null-file Process ProcessBuilder ProcessBuilder$Redirect
-             print-method if-before-jdk8 if-has-exec exec})
+             print-method if-has-exec exec})
 
 ;; babashka.process registers a :shutdown hook after the process has started, so
 ;; a SIGTERM landing between the spawn and the registration ended jolt with no

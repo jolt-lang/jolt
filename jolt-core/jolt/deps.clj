@@ -1042,7 +1042,7 @@
   "Render the SELECTED dependency graph as an indented tree, the shape
   grenadine's --expand prints:
 
-    ├── babashka/process 0.6.25
+    ├── babashka/process 0.6.26
     │   └── babashka/fs 0.5.34 (already shown)
     └── rewrite-clj/rewrite-clj 1.1.49
 
