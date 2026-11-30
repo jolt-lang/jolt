@@ -3888,6 +3888,8 @@
 ;; After nio-file.ss: it adds PosixFilePermissions/fromString, which answers an
 ;; EnumSet, to the class nio-file.ss registers.
 (lazy-load "host/chez/java/enum-colls.ss")           ; EnumSet / EnumMap over the enum model
+(lazy-load "host/chez/java/char-props.ss")           ; Character's bidi, emoji and identifier tables
+(lazy-load "host/chez/java/char-names.ss")           ; Character/getName and codePointOf
 (load "host/chez/terminal.ss")                  ; the console under the REPL line editor
 
 ;; #inst values + the java.util/java.text date layer: jinst (RFC3339 ms), Date,
