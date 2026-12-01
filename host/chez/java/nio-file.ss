@@ -2854,8 +2854,7 @@
 ;; (jolt-offload-start!, java/concurrency.ss). An fsync can take hundreds of
 ;; milliseconds on a slow disk, and a fiber cannot leave its carrier, so made in
 ;; place it stopped every fiber queued on that carrier for the length of the call
-;; (jolt-8dx: datahike's synced commits ran 12% slower on fibers than on threads
-;; for that alone). The op goes on the channel's waits list under its mutex, as a
+;; (jolt-8dx). The op goes on the channel's waits list under its mutex, as a
 ;; lock wait does, so a close that comes meanwhile ends or waits for it before
 ;; it closes the descriptor, and the mutex is not held across the call. A thread
 ;; keeps the inline call: it has its OS thread to block, and a helper would only

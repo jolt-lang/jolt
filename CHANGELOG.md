@@ -35,8 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `fsync` runs on a helper thread while the fiber waits, so the fibers queued on
   the same carrier keep running. Made in place, an `fsync` of a few hundred
   milliseconds stopped all of them for its length, because a fiber can't move
-  to another carrier. On datahike's synced commits that alone made the fiber
-  backend 12% slower than the thread backend. A `close` that arrives during a
+  to another carrier. A `close` that arrives during a
   `force` waits for it before closing the descriptor. Threads, Windows, and a
   stock Chez without the offload helper keep the inline call.
 
