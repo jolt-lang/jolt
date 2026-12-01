@@ -23,6 +23,8 @@
 ;; jolt-identical? is) rather than called.
 (define jolt-loop-map-standard-update
   (capture-optional-guard-procedure "clojure.core" "update"))
+;; jolt.passes.edit-chains' entry test for a chain with an update step.
+(define (jolt-update-root? f) (eq? f jolt-loop-map-standard-update))
 (define-syntax jolt-loop-map-update?
   (syntax-rules ()
     ((_ f) (eq? f jolt-loop-map-standard-update))))

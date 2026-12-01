@@ -127,6 +127,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `host/chez/assoc-in.ss` is gone. String, symbol and UUID keys no longer
   fuse, and a hash map on the path is about 18% slower than the old walk
   (580ns vs 490ns), still 1.6x faster than unfused.
+- **Mixed `assoc`/`dissoc`/`update` chains fuse too.** A chain such as
+  `(-> db (assoc :loading? false) (update :count inc) (dissoc :error))` on
+  distinct literal keys lands as one multi-pair `assoc` and one multi-key
+  `dissoc`. Each updater still runs at its own step, on the original map's
+  value: 1.5x for that shape, 2.3x for a four-step chain with two updates,
+  1.4x with an updater that is a closure. A chain fuses only when that makes
+  fewer copies, so a lone `dissoc`/`assoc` pair stays as written. `update`'s
+  root is read once at entry, the JVM's order; a redefined `update` takes
+  the original calls.
 
 ## [0.8.32] - 2026-11-29
 

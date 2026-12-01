@@ -1897,7 +1897,20 @@
   '(("a repeated key keeps the steps apart" "(fn [e] (-> e (assoc :a 1) (assoc :a 2)))")
     ("a computed key keeps the steps apart" "(fn [e k] (-> e (assoc k 1) (assoc :a 2)))")
     ("a string key keeps the steps apart" "(fn [e] (-> e (assoc \"a\" 1) (assoc :b 2)))")
-    ("one step is not a chain" "(fn [e] (assoc e :a 1 :b 2))")))
+    ("one step is not a chain" "(fn [e] (assoc e :a 1 :b 2))")
+    ("an update and an assoc of one key keep the steps apart" "(fn [e f] (-> e (update :a f) (assoc :a 2)))")
+    ("a shadowed update keeps the steps apart" "(fn [e update f] (-> e (assoc :a 1) (update :b f)))")
+    ("a computed update key keeps the steps apart" "(fn [e k f] (-> e (assoc :a 1) (update k f)))")
+    ("a dissoc beside an assoc saves no copy" "(fn [e x] (-> e (dissoc :a) (assoc :b x)))")))
+(let ((mixed (chain-code "(fn [e x f] (-> e (assoc :a x) (update :b f 1) (dissoc :c) (update :d inc)))"))
+      (dropped (chain-code "(fn [e] (-> e (dissoc :a) (dissoc :b :c)))")))
+  (ok "a mixed chain tests update's root and the receiver once"
+      (and (has? mixed "(jolt-update-root? ") (has? mixed "(jolt-edit-chain-safe? ")
+           (has? mixed "(jolt-assoc ") (has? mixed "(jolt-dissoc2 ")))
+  (ok "a var updater is called as a call head"
+      (has? mixed "(jolt-n-inc "))
+  (ok "a dissoc chain lands as one multi-key dissoc"
+      (and (has? dropped "(jolt-dissoc ") (not (has? dropped "jolt-update-root?")))))
 
 ;; Each chain against the unfused original: the same answer, the same operand
 ;; effects in the same order, and the same exception.
@@ -1923,7 +1936,13 @@
     "(fn [e events] (-> e (assoc :a 1 :b (do (swap! events conj :b) 2)) (assoc :c (count events)) (assoc :d 4 :e 5)))"
     "(fn [e events] (-> e (assoc 0 (do (swap! events conj 0) :x)) (assoc 1 :y) (assoc 2 (do (swap! events conj 2) :z))))"
     "(fn [e events] (-> e (assoc :a 1) (assoc :b (if (map? e) (:a e) (throw (ex-info \"op\" {}))))))"
-    "(fn [e events] (assoc (assoc (assoc e :a 1) :b 2) :c (do (swap! events conj (meta e)) 3)))"))
+    "(fn [e events] (assoc (assoc (assoc e :a 1) :b 2) :c (do (swap! events conj (meta e)) 3)))"
+    "(fn [e events] (-> e (assoc :a 1) (update :b (fn [v] (swap! events conj [:b v]) [v])) (dissoc :c) (assoc :d (do (swap! events conj :d) 4))))"
+    "(fn [e events] (-> e (update :a (fnil inc 0)) (update :z (fnil conj []) (do (swap! events conj :arg) :x))))"
+    "(fn [e events] (-> e (dissoc :a) (dissoc :b :z) (assoc :c (do (swap! events conj :c) 3))))"
+    "(fn [e events] (-> e (assoc :a 1) (update :b (fn [v] (if (number? v) (inc v) (throw (ex-info \"upd\" {}))))) (assoc :c (do (swap! events conj :c) 3))))"
+    "(fn [e events] (-> e (assoc :a 9) (update :b (fn [v] (swap! events conj [(get e :a) v]) 0)) (dissoc :y)))"
+    "(fn [e events] (-> e (dissoc :a) (dissoc :b) (dissoc :m) (update :q (fn [v] (swap! events conj v) v))))"))
 (define (chain-run shape)
   (ev (string-append
         "(let [f " shape "]
@@ -2008,6 +2027,25 @@
     (eq? #t (ev "(let [f (fn [e] (-> e (assoc-in [:p :a] 1) (assoc-in [:p :b] 2)))
                        m {:p {:a 1 :b 2}}]
                    (identical? m (f m)))")))
+
+;; update's root is read once at entry, as the JVM reads each call's function
+;; before its arguments.
+(ok "a mixed chain applies the update it read at entry"
+    (ev "(let [original (var-get #'clojure.core/update)
+               seen (atom [])
+               other (fn [m k f & args] (swap! seen conj k) (apply original m k f args))
+               edit (fn [m] (-> m (update :a (fn [_] (alter-var-root #'clojure.core/update (constantly other)) 1))
+                                  (update :b (constantly 2))))]
+           (try
+             (and (= {:a 1 :b 2} (edit {})) (= [] @seen))
+             (finally (alter-var-root #'clojure.core/update (constantly original)))))"))
+(ok "a redefined update at entry takes the original calls"
+    (ev "(let [edit (fn [m] (-> m (assoc :a 1) (update :b inc) (dissoc :c)))
+               seen (atom [])
+               original (var-get #'clojure.core/update)]
+           (with-redefs [clojure.core/update (fn [m k f & args] (swap! seen conj k) (apply original m k f args))]
+             (and (= {:a 1 :b 3} (edit {:b 2 :c 0}))
+                  (= [:b] @seen))))"))
 
 (set-optimize! #f)
 (set-direct-link-flag! #f)
