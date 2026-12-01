@@ -51,6 +51,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`Console.readPassword` echoed on Windows.** Echo was turned off only
+  through POSIX `tcsetattr`. That was unreachable on Windows until
+  `System/console` started answering a `Console` there, after which the
+  password showed as it was typed. It now clears `ENABLE_ECHO_INPUT` with
+  `SetConsoleMode`, as the JDK does, and puts the mode back afterwards.
+
 - **`eval` from fibers or several threads at once no longer crashes.** An
   expansion interleaved with another, by a fiber preempted partway through
   one or by two threads at once, faulted later with "invalid memory
