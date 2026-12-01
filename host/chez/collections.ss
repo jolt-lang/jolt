@@ -1075,13 +1075,6 @@
         (make-hnode 0 (hamt-sll 1 bi) (vector (nest-bucket (fx+ shift 5) b h k v)))
         (make-hnode (hamt-sll 1 ni) (hamt-sll 1 bi) (vector k v b)))))
 
-(define (hcoll-assoc child entry k v added)
-  (cond ((not entry)
-         (set-box! added #t)
-         (make-hcoll (hcoll-hash child) (append (hcoll-alist child) (list (cons k v)))))
-        ((eq? (cdr entry) v) child)
-        (else (make-hcoll (hcoll-hash child) (alist-replace entry v (hcoll-alist child))))))
-
 ;; Answers the node ITSELF when the key is present with that very value — the
 ;; reference's `if(val == valOrNode) return this` — so pmap-assoc can hand the
 ;; caller's map back untouched (the eq? test at the root), the way both
