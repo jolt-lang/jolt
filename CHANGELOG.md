@@ -51,6 +51,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A quoted record literal is the record.** `'#user.P{:a 1}` was the list
+  `(user/map->P {:a 1})`, so it was not `=` to `(->P 1)`, and the same held for
+  `#user.P[1]`, a literal inside quoted data and one passed to a macro. The
+  reader now builds the record when its type is loaded, as the JVM's reader
+  does, and the compiler keeps it as a constant; a macro may also return a
+  record value now. A literal whose type is not loaded yet still compiles to
+  the constructor call.
+
 - **`Objects/checkIndex` through an imported `Objects` wrapped a long to an
   int.** After `(import 'java.util.Objects)`, `(Objects/checkIndex 5000000000
   6000000000)` returned 705032704, and an index past `Integer/MAX_VALUE` could
