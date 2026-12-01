@@ -249,6 +249,10 @@
           (jolt-truthy? (jolt-var-get pr-readably-cell)))
         (jolt-truthy? o))))
 (define (jolt-trace-enable!) (set! jolt-trace-on? #t))
+;; compile-eval.ss passes every form it evaluates through this. On Chez it puts
+;; off compiling a marked fn def until its first call (rt.ss); the emitter marks
+;; nothing for a :gambit target, so here every form is evaluated as it is.
+(define (jolt-defer-fn-inits form) form)
 
 ;; TAIL call emissions store their static ('ns/fn' . line) pair here right
 ;; before the call (sited-tail-call / the :throw case), and a non-tail call puts

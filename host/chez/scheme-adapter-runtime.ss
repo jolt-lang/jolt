@@ -899,6 +899,11 @@
   (let ((t (current-time 'time-thread)))
     (+ (* 1000000000 (time-second t)) (time-nanosecond t))))
 
+;; The three procedure-introspection entry points below look at the procedure
+;; a fn value RUNS (rt.ss jolt-procedure-body): a top-level fn def compiled on
+;; its first call is a stand-in until then, and looking inside it compiles it,
+;; so what they answer is what the eagerly compiled def would have answered.
+;; Called, not expanded, so rt.ss loading after this file is no matter.
 ;; (sa-procedure-info x) -> (name . ((free-name . value) ...)) | #f
 ;; A procedure's inspector name and live free-variable captures, in
 ;; registration order — what the image graph needs to serialize closures
@@ -912,7 +917,7 @@
 ;; see image-fnsrc-layout, which learns it per site from a probe.
 (define (sa-procedure-free-values x)
   (guard (e (#t #f))
-    (let* ((io (inspect/object x))
+    (let* ((io (inspect/object (jolt-procedure-body x)))
            (n  (io 'length)))
       (and n
            (let loop ((i 0) (acc '()))
@@ -928,13 +933,13 @@
 ;; it an identity for a wrapper kind (continuations.ss jolt-escape-fn?). #f
 ;; for a procedure whose code carries no name.
 (define (sa-procedure-code-name p)
-  (let ((n (#%$code-name (#%$closure-code p))))
+  (let ((n (#%$code-name (#%$closure-code (jolt-procedure-body p)))))
     (and (string? n) n)))
 
 (define (sa-procedure-info x)
   (guard (e (#t #f))
     (if (sa-introspect-enabled?)
-        (let* ((io (inspect/object x))
+        (let* ((io (inspect/object (jolt-procedure-body x)))
                (code (io 'code))
                (nm0 (and code (code 'name)))
                (nm (cond ((string? nm0) nm0)
@@ -1235,6 +1240,22 @@
 (define (sa-baked-global sym)
   (guard (e (#t #f))
     (and (top-level-bound? sym) (top-level-value sym))))
+
+;; (sa-expand-around! around) -> unspecified
+;; Run every expansion in the process as (AROUND THUNK), THUNK doing the
+;; expansion and answering its result. eval, compile, interpret, load and
+;; compile-file all expand through (current-expand), so this wraps that, once.
+;; rt.ss makes AROUND hold a lock, so expansions run one at a time.
+;; rt.ss installs it while it loads, before any other thread exists, and
+;; fork-thread copies the creating thread's parameters, so every thread
+;; expands through it. Contract: AROUND sees every expansion, and what the
+;; expansion answers is unchanged. Degradation: none on Chez.
+(define sa-expand-wrapped? #f)
+(define (sa-expand-around! around)
+  (unless sa-expand-wrapped?
+    (set! sa-expand-wrapped? #t)
+    (let ((expander (current-expand)))
+      (current-expand (lambda args (around (lambda () (apply expander args))))))))
 
 ;; (sa-compile-file src so profile) -> void
 ;; Compile the Scheme source file SRC to the native object SO under PROFILE:

@@ -272,6 +272,13 @@
 ;; whose emitted prelude must not carry this machine's absolute paths.
 (let ((ssr (var-deref "jolt.backend-scheme" "set-source-reg!")))
   (when (procedure? ssr) (ssr #t)))
+;; Compile a top-level fn def on its first call rather than as it loads (rt.ss
+;; jolt-make-deferred-fn): the runtime pays only for the fns a run calls. The
+;; emitter marks such a def only for a :chez target, so on Gambit, which shares
+;; this file, nothing is marked and jolt-defer-fn-inits has nothing to do.
+;; emit-image.ss turns it back off for the seed mint.
+(let ((sdf (var-deref "jolt.backend-scheme" "set-defer-fns!")))
+  (when (procedure? sdf) (sdf #t)))
 ;; JOLT_TRACE is a falsey value (case-insensitive) — the single predicate both the
 ;; dev-mode enable and the whole-run enable consult, so "off" never accidentally
 ;; means "on". An empty / unset value is NOT falsey here — it carries no signal, so
@@ -363,7 +370,8 @@
                   (transcoded-port (open-bytevector-input-port bv) (native-transcoder))
                   sfd 0))
                (lambda (a p) a))))
-    (sa-profile-compile (lambda () (eval ann (interaction-environment))))))
+    (sa-profile-compile
+     (lambda () (eval (jolt-defer-fn-inits ann) (interaction-environment))))))
 
 ;; (with-meta sym m) -> sym, else x — an (ns ^:no-doc name …) yields the name with
 ;; reader metadata as a with-meta form; strip it to read the bare ns symbol.
@@ -872,7 +880,8 @@
        (let* ((run0 (lambda ()
                       (if (jolt-ce-trace-frames?)
                           (jolt-eval-with-source scm form (or outer form) ns)
-                          (eval (read (open-input-string scm)) (interaction-environment)))))
+                          (eval (jolt-defer-fn-inits (read (open-input-string scm)))
+                                (interaction-environment)))))
               (run (if (jolt-eval-site-armed)
                        ;; each sited form's run starts at its def's site (none for
                        ;; another form), which the back end does not record

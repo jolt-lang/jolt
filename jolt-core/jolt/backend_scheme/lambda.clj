@@ -11,8 +11,8 @@
              :refer [*array-vecs* *self-recs* *dbg-scope* *known-procs* *letrec-binders*
                      *psite-owner* *qualifying-ns* *recur-target* *self-wrap* *site-call* *tail?*
                      *trace-frame* *trace-self* *trace-site* *variadic-reg-suppressed?* dbg-record
-                     debug-locals? fresh-label seed-mint? target trace-frames?]]
-            [jolt.backend-scheme.hoist :refer [*cache-cells* *const-pool* hoist-const hoist-const-per-site]]
+                     debug-locals? defer-fns? *top-level-node* fresh-label seed-mint? target trace-frames?]]
+            [jolt.backend-scheme.hoist :refer [*cache-cells* *const-pool* emit-with-cells-wrapping hoist-const hoist-const-per-site]]
             [jolt.backend-scheme.once :refer [*once-clears* once-last-uses]]
             [jolt.backend-scheme.fnsrc
              :refer [*fnsrc-def-init?* *fnsrc-ns* *fnsrc-regs* fnsrc-maker-site
@@ -587,6 +587,78 @@
 
 (defn- fn-variadic-fixed [arities]
   (some (fn [a] (when (:rest a) (count (:params a)))) arities))
+
+;; The Chez arity mask of the procedure a fn literal lowers to: bit n for each
+;; fixed arity of n params, and every bit from n up for a variadic one of n.
+(defn- fn-arity-mask [arities]
+  (reduce (fn [m a]
+            (let [n (count (:params a))]
+              (bit-or m (if (:rest a) (- (bit-shift-left 1 n)) (bit-shift-left 1 n)))))
+          0 arities))
+
+;; "MASK VFIXED": what a caller can ask of the procedure a fn literal lowers to
+;; before it exists — its arity mask, and the fixed count it registers as
+;; variadic (jolt-register-variadic!), or #f.
+(defn- emit-arity-shape [arities]
+  (str (fn-arity-mask arities) " " (or (fn-variadic-fixed arities) "#f")))
+
+(defn- self-ref-in? [self nested? found n]
+  (cond
+    found true
+    (and (= :local (:op n)) (= self (:name n))) true
+    (and (not nested?) (= :invoke (:op n)) (= :local (:op (:fn n))) (= self (:name (:fn n))))
+    (reduce (fn [f a] (self-ref-in? self nested? f a)) false (:args n))
+    :else (reduce-ir-children
+           (fn [f c] (self-ref-in? self (or nested? (= :fn (:op c))) f c))
+           false n)))
+
+;; Does a named fn's body use its own name as a VALUE? The name is bound to the
+;; compiled procedure itself (a letrec), so any occurrence that is not the
+;; callee of a self-call in the fn's OWN body hands that procedure out — and in a
+;; nested fn, a self-call too: the nested closure captures it (a lazy-seq
+;; generator's thunk does). A self-call in the fn's own body is a direct
+;; application (emit-local-invoke) that captures nothing. Conservative under
+;; shadowing: a nested binding of the same name counts too.
+(defn- fn-self-ref-escapes? [node]
+  (if-let [self (:name node)]
+    (self-ref-in? self false false node)
+    false))
+
+;; A def's init, emitted by EMIT-INIT, with the cache cells its sites resolve
+;; into (emit-with-cells).
+;;
+;; With defer-fns? on, a fn init the runtime may compile on its first call rather
+;; than as the def loads is marked INSIDE that scope:
+;;   (let (CONSTANTS…) (jolt-deferrable-fn MASK VFIXED (NAME…) BODY))
+;; NAMEs are what the scope binds, MASK is the procedure's arity mask and VFIXED
+;; its variadic fixed count (or #f), the two things a caller can ask of it before
+;; it runs. The constants are still evaluated as the def loads (a protocol site's
+;; snapshot of its protocol is one of them); what waits for the first call is
+;; compiling (lambda (NAME…) BODY) and applying it to their values (rt.ss
+;; jolt-make-deferred-fn). That is unobservable only where BODY's other free
+;; names are globals, so it is offered only where:
+;;   - the def is the root of its top-level form: nothing lexical encloses it;
+;;   - nothing it emitted went into the form's load-time scope, which is bound
+;;     OUTSIDE the def (hoist-load-time);
+;;   - the fn never hands out its own name. The var holds the stand-in and the
+;;     body's self-name is the compiled procedure, so (identical? (f) f) would
+;;     tell them apart (fn-self-ref-escapes? above).
+(defn emit-def-fn-init [node emit-init]
+  (let [init (:init node)
+        pool jolt.backend-scheme.hoist/*load-time-pool*
+        pooled (if pool (count @pool) 0)
+        deferrable? (and (defer-fns?)
+                         (= :chez (target))
+                         (identical? node *top-level-node*)
+                         (= :fn (:op init))
+                         (not (fn-self-ref-escapes? init)))]
+    (emit-with-cells-wrapping
+     (fn [names body]
+       (if (and deferrable? (= pooled (if pool (count @pool) 0)))
+         (str "(jolt-deferrable-fn " (emit-arity-shape (:arities init))
+              " (" (str/join " " names) ") " body ")")
+         body))
+     emit-init)))
 
 (defn- fn-frame-info [node def-init? self]
   (let [qname (when (and self *qualifying-ns* def-init?)

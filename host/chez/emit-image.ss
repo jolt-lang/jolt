@@ -212,6 +212,10 @@
 ;; through emit-def-cached, which is unaffected by this flag.
 (let ((ssr (var-deref "jolt.backend-scheme" "set-source-reg!")))
   (when (procedure? ssr) (ssr #f)))
+;; And deferred fn compiles (compile-eval.ss): the mint's output is compiled as a
+;; file, where the mark would only be text the seed did not have before.
+(let ((sdf (var-deref "jolt.backend-scheme" "set-defer-fns!")))
+  (when (procedure? sdf) (sdf #f)))
 ;; The per-compilation inference/pass context run-passes threads (jolt.passes.types/
 ;; new-unit) instead of module-global state. Created LAZILY: the first re-mint off an
 ;; older seed has no new-unit var yet, but the mint never optimizes so it never

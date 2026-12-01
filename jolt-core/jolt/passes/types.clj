@@ -105,6 +105,8 @@
    :target (atom :chez)
    :trace-frames? (atom false)
    :source-reg? (atom false)
+   ;; runtime loads: mark a top-level fn def's init deferrable (session defer-fns?)
+   :defer-fns? (atom false)
    ;; jolt.profile/instrument! :debug — the back end keeps each scope's locals
    ;; visible to its frame (backend_scheme *dbg-scope*)
    :debug-locals? (atom false)

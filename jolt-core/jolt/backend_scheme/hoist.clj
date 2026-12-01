@@ -232,7 +232,7 @@
             []
             consts)))
 
-(defn- emit-with-scope [cells? emit-thunk]
+(defn- emit-with-scope [cells? emit-thunk wrap-body]
   (let [cells (when cells? (atom []))
         pool (atom {})
         ids (atom {})
@@ -240,6 +240,9 @@
                       *const-pool* pool
                       *const-ids* ids]
               (emit-thunk))
+        raw (if wrap-body
+              (wrap-body (concat (map first (vals @pool)) (when cells @cells)) raw)
+              raw)
         ;; constants bind eagerly (value first); lazy cache cells start #f. Walked
         ;; in INSERTION order, which is topological: a constant that references an
         ;; earlier one (a hoisted collection literal over its hoisted keywords) was
@@ -255,7 +258,12 @@
               raw
               (rseq layers))
       raw)))
-(defn emit-with-cells [emit-thunk] (emit-with-scope true emit-thunk))
+(defn emit-with-cells [emit-thunk] (emit-with-scope true emit-thunk nil))
+;; emit-with-cells, with the emitted text first passed through
+;; (wrap-body NAMES TEXT): NAMES are the constants and cells the scope binds
+;; around it, so a wrapper can name what the text closes over. Called once the
+;; text is emitted, so it sees everything the emit did.
+(defn emit-with-cells-wrapping [wrap-body emit-thunk] (emit-with-scope true emit-thunk wrap-body))
 
 ;; A cache-cell scope for a top-level EXPRESSION (jolt-g3u). Without it the
 ;; collector exists only inside a def, so every var / protocol / ctor site in a
@@ -352,7 +360,7 @@
     ;; that repeats. A def's remaining pieces run once.
     (or (not (var-cache?)) (= :def (:op node))) (emit-thunk)
     (top-form-repeats? node) (emit-with-cells emit-thunk)
-    (top-form-has-fn? node) (emit-with-scope false emit-thunk)
+    (top-form-has-fn? node) (emit-with-scope false emit-thunk nil)
     :else (emit-thunk)))
 
 ;; Hoist the VAR CELL a late-bound reference reads through, so the name lookup

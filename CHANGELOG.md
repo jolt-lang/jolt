@@ -29,7 +29,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reference, so a program that never asks for them pays nothing: the name table
   is about 125KB compressed.
 
+### Performance
+
+- **A cold load compiles only the fns it calls.** Loading a namespace from
+  source compiled every top-level `defn` as it loaded, and most of them are
+  never called in that run. Now a fn def is compiled on its first call
+  instead, and one nothing calls is never compiled (#1820). Cold loads take
+  7-23% less CPU: rewrite-clj 5.4 to 4.6 s, malli 5.6 to 4.8 s, honeysql 4.7
+  to 3.6 s. Warm loads from the AOT cache, `jolt build` binaries and the
+  cache files themselves are unchanged. Arity, `apply`, metadata, printing,
+  exceptions and backtraces behave the same, and the def's constants (a
+  protocol call site's snapshot of its protocol among them) are still bound as
+  it loads. The compile happens on the first call, which takes that much longer.
+  A fn that uses its own name as a value (`(defn f [] f)`), or calls itself
+  from a nested fn such as a `lazy-seq` body, still compiles as it loads, so
+  what it hands out stays `identical?` to its var's value.
+- **`isa?` skips a lookup that cannot succeed.** With a hierarchy that derives
+  nothing, as the global one usually is, it no longer asks it about each of a
+  class's supers. Printing and `assert` call it on every class they meet: a
+  cold rewrite-clj load spends about 200 ms less there.
+
 ### Fixed
+
+- **`eval` from fibers or several threads at once no longer crashes.** An
+  expansion interleaved with another, by a fiber preempted partway through
+  one or by two threads at once, faulted later with "invalid memory
+  reference": 200 fibers at the tightest quantum each `eval`-ing a fn lost
+  about a tenth of themselves. Expansions now run one at a time, and a fiber
+  is not preempted in one; compiling and running are unaffected.
 
 - **`System/console` answers a Console on Windows.** It was always nil there,
   as the check asked `isatty`, which jolt does not bind on Windows. It now
