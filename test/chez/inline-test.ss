@@ -1912,6 +1912,16 @@
   (ok "a dissoc chain lands as one multi-key dissoc"
       (and (has? dropped "(jolt-dissoc ") (not (has? dropped "jolt-update-root?")))))
 
+;; A proven receiver of unknown size: adding before dropping must not pass the
+;; array limit where the chain stayed under it, or the answer is a hash map in
+;; another order. The room test stays, and the answer matches the chain's.
+(let ((full "(let [m {1 1 2 2 3 3 4 4 5 5 6 6 7 7 8 8}] (-> m (dissoc 1) (dissoc 2) (assoc 9 9)))"))
+  (ok "a proven chain that drops and adds keeps the room test"
+      (has? (chain-code (string-append "(fn [] " full ")")) "(jolt-edit-chain-safe? "))
+  (ok "a proven chain that drops and adds stays an array map"
+      (clj= (ev (string-append "(let [r " full "] [(str (type r)) (vec (keys r))])"))
+            (ev "[\"class clojure.lang.PersistentArrayMap\" [3 4 5 6 7 8 9]]"))))
+
 ;; Each chain against the unfused original: the same answer, the same operand
 ;; effects in the same order, and the same exception.
 (ev "(deftype ChainMut [state]

@@ -197,13 +197,18 @@
 
 (defn- fuse-chain [head base steps proven? rewrite]
   (let [added (mapcat (fn [[_ _ {:keys [op keys]}]] (when (not= op :dissoc) keys)) steps)
-        roots (keep (fn [[node _ {:keys [op]}]] (when (= op :update) (update-root node))) steps)]
+        roots (keep (fn [[node _ {:keys [op]}]] (when (= op :update) (update-root node))) steps)
+        ;; The fused form adds every key before it drops any, so its peak
+        ;; count can pass the array limit where the chain's never did, and
+        ;; the result would be a hash map with another order. A proven map
+        ;; of unknown size still needs the room test then.
+        sized? (and proven? (or (empty? added) (not-any? (fn [[_ _ {:keys [op]}]] (= op :dissoc)) steps)))]
     (lower head base
            (mapv chain-step steps)
-           (when-not (and proven? (empty? roots))
+           (when-not (and sized? (empty? roots))
              (fn [m fresh-name]
                (let [ok (fresh-name)
-                     receiver (if proven?
+                     receiver (if sized?
                                 (ir/const true)
                                 (runtime "edit-chain-safe?"
                                          [m (ir/const (count added))
