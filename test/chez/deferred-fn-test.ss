@@ -1,6 +1,6 @@
 ;; deferred-fn-test.ss — a top-level fn def compiled on its first call (#1820).
 ;; With defer-fns? on, the back end marks the init of a root fn def
-;; (jolt-deferrable-fn MASK VFIXED INIT) (backend_scheme.clj emit-var-def-init),
+;; (jolt-deferrable-fn MASK VFIXED INIT) (lambda.clj emit-def-fn-init),
 ;; and the runtime's in-process eval makes the var's value a stand-in that
 ;; compiles INIT when it is first called (rt.ss jolt-make-deferred-fn). Pins:
 ;;   - which defs are marked, and the arity facts the mark carries;

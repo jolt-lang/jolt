@@ -2846,7 +2846,7 @@
 ;; Most of what a cold load compiles is never called in that run, and the Chez
 ;; compile is most of a cold load's time. So with defer-fns? on (session.clj) the
 ;; emitter marks the init of a fn def at the root of a top-level form, inside the
-;; scope that binds its hoisted constants (backend_scheme.clj emit-var-def-init):
+;; scope that binds its hoisted constants (lambda.clj emit-def-fn-init):
 ;;   (let (CONSTANTS…) (jolt-deferrable-fn MASK VFIXED (NAME…) BODY))
 ;; Compiled as a file — the AOT cache's .so, clojure.core/compile — the mark is
 ;; BODY, by the macro below, and the code is what it always was. Evaluated in

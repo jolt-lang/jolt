@@ -171,7 +171,7 @@
 ;; text is compiled as a file, and to the runtime's in-process eval a mark that
 ;; INIT may be compiled on its first call instead (rt.ss jolt-defer-fn-inits).
 ;; On for runtime eval (compile-eval.ss). Off for the seed mint (emit-image.ss)
-;; and for `jolt build`, whose fresh unit starts with it off. See emit-var-def-init.
+;; and for `jolt build`, whose fresh unit starts with it off. See lambda.clj emit-def-fn-init.
 (defn defer-fns? [] @(:defer-fns? (cur)))
 ;; The node emit-top-form is emitting, so a def can tell it is the ROOT of its
 ;; top-level form — nothing lexical encloses it — rather than one nested in a
