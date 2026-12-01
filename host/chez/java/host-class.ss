@@ -458,6 +458,13 @@
 (define class-hint-table (make-hashtable string-hash string=?))
 (for-each (lambda (p) (hashtable-set! class-hint-table (car p) (cdr p))) class-token-alist)
 (for-each (lambda (p) (hashtable-set! class-hint-table (cdr p) (cdr p))) class-token-alist)
+;; A static-only class the graph does not model but whose JDK signatures the
+;; runtime registers (records-interop.ss): an import of it interns a var, so the
+;; analyzer types a short-name static call through this table (hints.clj
+;; tag-class), and without the entry (Objects/checkIndex 5000000000 n) missed
+;; the long overload and wrapped to an int.
+(hashtable-set! class-hint-table "Objects" "java.util.Objects")
+(hashtable-set! class-hint-table "java.util.Objects" "java.util.Objects")
 (define (resolve-class-hint name) (hashtable-ref class-hint-table name #f))
 (def-var! "jolt.host" "resolve-class-hint" resolve-class-hint)
 
