@@ -1699,7 +1699,15 @@
     (jolt-throw (jolt-host-throwable "java.lang.UnsupportedOperationException"
       (string-append who " is not supported on this host: unverified struct stat layout for "
                      (sa-host-tag))))))
-(define c-stat (jolt-foreign-proc-safe "stat" '(string u8*) 'int))
+;; stat$INODE64 first, as statfs does below. On x86-64 macOS the plain "stat"
+;; symbol is the legacy 32-bit-inode struct (st_mode@8, st_ino a 32-bit field at
+;; 4), which no row above describes, so the root probe verified nothing and every
+;; reader refused (burinc/jolt#64). The $INODE64 entry fills the struct the
+;; darwin row was measured from. arm64 macOS exports no $INODE64 (its plain
+;; symbol already is that struct) and Linux has none, so both fall through.
+;; lstat and fstat below take the same pair.
+(define c-stat (or (jolt-foreign-proc-safe "stat$INODE64" '(string u8*) 'int)
+                   (jolt-foreign-proc-safe "stat" '(string u8*) 'int)))
 (define (nio-stat-mode fp)
   (and c-stat
        (begin
@@ -1944,7 +1952,8 @@
   (set! files-accum-chunks (cons files-create+move files-accum-chunks)))
 
 ;; ---- nofollow timestamps (the link's own mtime, via lstat/lutimes) ----------
-(define c-lstat (jolt-foreign-proc-safe "lstat" '(string u8*) 'int))
+(define c-lstat (or (jolt-foreign-proc-safe "lstat$INODE64" '(string u8*) 'int)
+                    (jolt-foreign-proc-safe "lstat" '(string u8*) 'int)))
 (define (nio-stat-buf fp follow?)                ; struct stat of FP, or #f
   (let ((f (if follow? c-stat c-lstat)))
     (and f (nio-stat-layout)
@@ -2243,7 +2252,9 @@
 ;; change; the path where fstat isn't bound (glibc before 2.33), and the path
 ;; string where stat can't answer either. struct stat is stat's (nio-stat-layout).
 (define c-fc-fstat
-  (and (not (nio-windows?)) (jolt-foreign-proc-safe "fstat" '(int u8*) 'int)))
+  (and (not (nio-windows?))
+       (or (jolt-foreign-proc-safe "fstat$INODE64" '(int u8*) 'int)
+           (jolt-foreign-proc-safe "fstat" '(int u8*) 'int))))
 (define (fc-posix-file-id fd fp)
   (let ((buf (or (and c-fc-fstat (nio-stat-layout)
                       (let ((b (make-bytevector 256 0))) (and (= 0 (c-fc-fstat fd b)) b)))
