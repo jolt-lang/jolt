@@ -99,9 +99,11 @@
 ;; the form, and this refuses what it would, with its messages:
 ;;
 ;;   - a bare name that is no protocol, var or class: "Unable to resolve symbol".
-;;     A bare name reaches a class only through an :import (jolt records any
-;;     import, modelled or not) or the default imports (all of which jolt
-;;     models), so this costs no program the JVM loads.
+;;     A class is what the analyzer takes as one: an :import (jolt records any
+;;     import, modelled or not), the default imports (all of which jolt
+;;     models), and the short name of any class jolt registers or deftype it
+;;     has seen (Map, StringWriter: the implicit imports, which the analyzer
+;;     also lets a bare reference reach). So this costs no program the JVM loads.
 ;;   - ns/name whose namespace half is no alias or loaded namespace: "No such
 ;;     namespace"; one that is, lacking the var: "No such var". Unlike a
 ;;     qualified reference in code, which the analyzer may leave late-bound, a
@@ -129,7 +131,7 @@
                                              :jolt.error/ns (str *ns*)}
                                             extra))))]
       (if (nil? ns-part)
-        (when-not (some #{\.} (name sym))
+        (when-not (or (some #{\.} (name sym)) (jolt.host/host-class-name? (name sym)))
           (fail :analyze/unresolved-symbol
                 (str "Unable to resolve symbol: " (name sym) " in this context")
                 {:jolt.error/suggestions []}))
