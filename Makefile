@@ -115,7 +115,7 @@ JOLT-TARGETS-NEEDING-DEPS := \
   aotcacheperf aotcachesmoke aotfingerprint asynctimer buildlibsmoke buildsmoke reprobuildsmoke profilebuildsmoke embeddedresources \
   aotcachepathsmoke aotcachesourcepathsmoke aotcachestarfilesmoke compilepathsmoke contagion corpus cts dcerefs depssmoke depsunit devboot \
   readscaling vecscaling pipescaling chunkscaling printscaling pmoverhead complexity ioscaling hotscaling applyscaling zipmemory lazyscaling \
-  devbootsmoke devirt directlink linkedrace mintgate ffi fibers fiberspoll fieldjoin fieldnum fieldread flarr fnform deferredfn poolshape coreproc grenadine \
+  devbootsmoke devirt directlink linkedrace mintgate ffi fibers fiberspoll fieldjoin fieldnum fieldread flarr fnform deferredfn expandpreempt poolshape coreproc grenadine \
   gateboot gatebootsmoke gosm hasheq httpsfetch infer inferscaling inline inline-body guardedinline specialize specializeratio irvalidate statlayout \
   jolt jolt-debug jolt-release joltsmoke libconformance libperf mandelbrot-num mathfl mvnhttp defmetacells staticsite gcpolicy stacklimit lazyretain \
   deadhost recordshadow emittedheads mirrordrift mirrordrift-regen regexdfacheck regexdfacheck-regen regexdfa regexanchor regexanchorprims regexanchorcheck regexsyntax regexbacktrack \
@@ -181,7 +181,7 @@ CI-GATES := submodules values flonumprint recordinline corpus nsaudit unit docum
   transient sortedcoll rrbprop rrbscaling stateimage infer inferscaling wp devirt fieldread numwp fieldnum fieldjoin contagion \
   hasheq narrowhash \
   protoret accfix pic narrow directlink linkedrace mintgate directcall defmetacells staticsite arraymap hamt recfast recfold arraybacking largebytesgc largefxgc unitcontext numeric oparity rettype s64wrap toplevelinline mathfl flonumdisp flarr \
-  fnform deferredfn poolshape coreproc traceemit traceeval tracecompilecost degradedbacktrace \
+  fnform deferredfn expandpreempt poolshape coreproc traceemit traceeval tracecompilecost degradedbacktrace \
   inline inline-body guardedinline specialize specializeratio dcerefs shakelocal manifestcheck readmecheck portcheck mirrordrift regexdfacheck regexdfa regexanchor regexanchorprims regexanchorcheck regexreplace regexsyntax regexbacktrack deadhost recordshadow emittedheads adaptercheck hostprops normalizecheck hostregistry hostarity hostnilprim enummodel imagecoverage lazyshims foreignhandles dispatchalloc hostsite regexmatcher winpath winplatform winparity statlayout lockcheck mmepochcheck parkcheck shelloutcheck errnocheck irvalidate seeddefs devbootsmoke \
   gatebootsmoke aotcachesmoke aotworkersmoke aotcachepathsmoke aotcachesourcepathsmoke aotcachestarfilesmoke aotfingerprint vfaslceiling vfaslstrings vfaslbignums buildscaling buildnatives buildsegments compilepathsmoke makefilesmoke versionsmoke attributioncheck noticecheck \
   systemstreams closedstdout stderrsplit filelock deleteonclose userdirpaths mimetypes utf8decode \
@@ -1515,12 +1515,16 @@ fnform:
 # A top-level fn def compiled on its first call (#1820): which defs the back end
 # marks (jolt-deferrable-fn), that a marked def stays uncompiled until it is
 # called, and that nothing a caller can see differs — arity, apply over an
-# infinite seq, throws, identity, concurrent first calls, and first calls from
-# fibers preempted at the tightest quantum. That last one runs in source mode,
-# as CI runs bin/jolt: the dev boot image does not show the failure.
+# infinite seq, throws, identity, concurrent first calls.
 deferredfn:
 	@$(CHEZ) --script test/chez/deferred-fn-test.ss
-	@JOLT_NO_DEVCACHE=1 bin/jolt run test/chez/deferred-fn-fibers-test.clj
+
+# A fiber is not preempted while Chez expands code (rt.ss sa-expand-around!):
+# 200 fibers at the tightest quantum each compile code that uses jolt's macros,
+# by a plain eval and by a deferred fn's first call, each case in its own process.
+expandpreempt:
+	@bin/jolt run test/chez/expand-preempt-test.clj eval
+	@bin/jolt run test/chez/expand-preempt-test.clj deferred
 
 # A constant pool's scope nesting does not grow with the pool (a let* pool is
 # quadratic in Chez's compile; see pool-layers in backend_scheme.clj).

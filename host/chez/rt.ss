@@ -64,6 +64,17 @@
 ;; Before everything else that locks: jolt-with-mutex is a MACRO, so it has to be
 ;; defined before any file that uses it is loaded. It depends on nothing but Chez.
 (load "host/chez/locks.ss")
+;; Every expansion is a counted-lock region, so a fiber is never preempted inside
+;; one (the preempt handler waits it out, as for any lock). A fiber preempted
+;; while Chez's expander was expanding a macro faulted with an invalid memory
+;; reference: 200 fibers at the 100-tick quantum, each eval-ing a lambda that
+;; used jolt's arithmetic macros, lost about half of themselves to it, and none
+;; with the expansion held this way. Compiling and running stay preemptible;
+;; the expansion runs no user code, so nothing in it parks. Installed here,
+;; before rt.ss starts any thread, so every thread inherits it.
+(sa-expand-around!
+ (lambda (expansion)
+   (dynamic-wind (lambda () (jolt-locks-enter!)) expansion (lambda () (jolt-locks-exit!)))))
 (load "host/chez/fx-digits.ss")
 (load "host/chez/values.ss")
 (load "host/chez/hasheq.ss")
@@ -2871,37 +2882,19 @@
       (when vfixed (jolt-register-variadic! vfixed w))
       w)))
 
-;; One deferred compile at a time, under a counted lock (locks.ss). Eagerly, a
-;; def compiled on the thread loading its namespace, one form after another; a
-;; first call can come from any thread or fiber, and several at once. Compiling
-;; emitted code on several threads at once is not safe here: 200 futures each
-;; first-calling its own deferred fn lost one or two to an invalid memory
-;; reference in source mode, and 50 fibers at the 100-tick quantum lost most of
-;; theirs, while a plain Scheme lambda compiled on 200 threads was fine. The
-;; lock serializes the compiles as the loading thread did, and as a counted lock
-;; it also keeps a fiber from being preempted partway through one. Only the
-;; compile is held: evaluating a lambda expression runs no user code, so nothing
-;; under it parks or takes this lock again. It is long for a lock region, but
-;; it happens once per fn.
-(define deferred-compile-mutex (make-mutex))
-(define (deferred-fn-compile form)
-  (jolt-with-mutex deferred-compile-mutex
-    (parameterize ((compile-profile #f))
-      (eval form (interaction-environment)))))
-
 ;; Compile W's code, apply it to W's args, and point W at the procedure that
 ;; makes, unless another thread got there first; answers the procedure. Two
-;; threads making the first call at once may both compile it, one after the
-;; other (deferred-fn-compile), and the first to install wins: the other's
-;; procedure is dropped before anything has called it. deferred-fn-mutex guards
-;; only the read and the install, never the compile.
+;; threads making the first call at once may both compile it, and the first to
+;; install wins: the other's procedure is dropped before anything has called it.
+;; deferred-fn-mutex guards only the read and the install, never the compile.
 ;; Compiled uninstrumented, as the def would have been when it loaded — nothing
 ;; is deferred while jolt.profile instruments (jolt-defer-fn-inits).
 (define (deferred-fn-force! w)
   (let* ((d (wrapper-procedure-data w))
          (code (jolt-with-mutex deferred-fn-mutex (deferred-fn-code d))))
     (when code
-      (let* ((mk (deferred-fn-compile (deferred-code-form code)))
+      (let* ((mk (parameterize ((compile-profile #f))
+                   (eval (deferred-code-form code) (interaction-environment))))
              (p (apply mk (deferred-fn-args d))))
         (deferred-fn-check code p)
         (jolt-with-mutex deferred-fn-mutex

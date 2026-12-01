@@ -493,6 +493,14 @@
 (define (sa-baked-global sym)
   #f)
 
+;; (sa-expand-around! around) -> unspecified
+;; Run every expansion in the process as (AROUND THUNK). Contract: AROUND sees
+;; every expansion. Degradation: a no-op. The Chez target needs it because a
+;; fiber preempted partway through Chez's expansion of a macro faults; jolt's
+;; fibers do not preempt on this target.
+(define (sa-expand-around! around)
+  #f)
+
 ;; (sa-compile-file src so profile) -> void
 ;; Compile the Scheme source file SRC to the native object SO under PROFILE.
 ;; Contract: native compilation of SRC to SO. Degradation: raise a

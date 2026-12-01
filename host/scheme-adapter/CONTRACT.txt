@@ -314,9 +314,13 @@ interaction-environment
 # sa-compile-file and sa-make-boot-file must RAISE on targets that cannot
 # compile to native code — the AOT cache (loader.ss) treats the raise as a
 # cache disable and loads from source, and `jolt build` must surface it as a
-# clean jolt-level error, not a Scheme backtrace.
+# clean jolt-level error, not a Scheme backtrace. sa-expand-around! runs every
+# expansion in the process inside a procedure the host supplies (rt.ss makes
+# it a region a fiber is not preempted in); a target whose fibers never
+# preempt during expansion may make it a no-op.
 sa-baked-global
 sa-compile-file
+sa-expand-around!
 sa-make-boot-file
 #
 # tier: capability-image

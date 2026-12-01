@@ -1241,6 +1241,21 @@
   (guard (e (#t #f))
     (and (top-level-bound? sym) (top-level-value sym))))
 
+;; (sa-expand-around! around) -> unspecified
+;; Run every expansion in the process as (AROUND THUNK), THUNK doing the
+;; expansion and answering its result. eval, compile, interpret, load and
+;; compile-file all expand through (current-expand), so this wraps that, once.
+;; rt.ss installs it while it loads, before any other thread exists, and
+;; fork-thread copies the creating thread's parameters, so every thread
+;; expands through it. Contract: AROUND sees every expansion, and what the
+;; expansion answers is unchanged. Degradation: none on Chez.
+(define sa-expand-wrapped? #f)
+(define (sa-expand-around! around)
+  (unless sa-expand-wrapped?
+    (set! sa-expand-wrapped? #t)
+    (let ((expander (current-expand)))
+      (current-expand (lambda args (around (lambda () (apply expander args))))))))
+
 ;; (sa-compile-file src so profile) -> void
 ;; Compile the Scheme source file SRC to the native object SO under PROFILE:
 ;; #f = target defaults, or an alist with TARGET-NEUTRAL keys
