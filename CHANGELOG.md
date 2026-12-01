@@ -51,6 +51,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`reduce` over an unchunked lazy seq stops realizing where the JVM does.**
+  It realized the next element before checking whether the reducing fn had
+  returned `reduced`, and before the fn ran at all, so a source was realized
+  one element past where the reduction stopped or threw. `transduce`, `into`
+  with a transducer, `some`, `every?` and `run!` reduce through it and had the
+  same off-by-one: `(transduce (take 3) conj (map f (iterate inc 1)))` called
+  `f` four times, and an `into` whose step threw on the 4th row had realized a
+  5th. Each now realizes exactly what the JVM does. Chunked seqs still realize
+  a chunk at a time, as on the JVM.
+
 - **`Objects/checkIndex` through an imported `Objects` wrapped a long to an
   int.** After `(import 'java.util.Objects)`, `(Objects/checkIndex 5000000000
   6000000000)` returned 705032704, and an index past `Integer/MAX_VALUE` could

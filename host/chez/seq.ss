@@ -2319,8 +2319,16 @@
         ;; an array's seq reduces the rest of its array in place (seq-first above)
         ((array-cells-kind? (cseq-kind s))
          (array-cells-reduce f acc (cseq-head s) (cseqn-cnt s)))
-        (else (rec (if direct? (jolt-site-kept (f acc (cseq-head s))) (jolt-invoke2 f acc (cseq-head s)))
-                   (jolt-seq (seq-more s))))))))
+        ;; Step first, and realize the rest only once the step is known not to
+        ;; have stopped the reduction: the JVM's internal-reduce calls f, checks
+        ;; reduced?, and only then calls next, so a lazy source is realized no
+        ;; further than the element f stopped on (or threw on). As rec's argument
+        ;; the rest was realized before f even ran.
+        (else
+         (let ((acc2 (if direct? (jolt-site-kept (f acc (cseq-head s))) (jolt-invoke2 f acc (cseq-head s)))))
+           (if (jolt-reduced? acc2)
+               (jolt-reduced-val acc2)
+               (rec acc2 (jolt-seq (seq-more s))))))))))
 ;; A host collection that hands its elements out as a list (the java.util views,
 ;; jutil-views.ss) reduces over that list directly rather than through a seq of
 ;; it, as a Java Iterable reduces over its iterator. #f until a host sets it.
