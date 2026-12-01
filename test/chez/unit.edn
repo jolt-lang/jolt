@@ -4805,4 +4805,13 @@
   {:suite "prim-init-hint" :label "a cast loop local takes every recur value cast too" :expr "[(loop [^long x 2.7 i 0] (if (< i 2) (recur (* x 1.5) (inc i)) [x (class x)])) (loop [^double x 1 i 0] (if (< i 2) (recur (+ x 1) (inc i)) [x (class x)]))]" :expected "[[4 java.lang.Long] [3.0 java.lang.Double]]"}
   {:suite "prim-init-hint" :label "the binding cast raises what (long x) raises, at the binding and at a recur" :expr "(let [t (fn [f] (try (f) (catch IllegalArgumentException e (.getMessage e))))] [(t #(let [^long x 1e30] x)) (t #(loop [^long x 1 i 0] (if (< i 1) (recur 1e30 (inc i)) x))) (let [^long x ##NaN] x)])" :expected "[\"Value out of range for long: 1.0E30\" \"Value out of range for long: 1.0E30\" 0]"}
   {:suite "prim-init-hint" :label "an Object init keeps its value; only its arithmetic uses cast" :expr "(let [^long x (first [2.5])] [x (* x x)])" :expected "[2.5 4]"}
+  ;; = and hash of a class are answered ahead of the arm walk (values.ss, class-model.ss
+  ;; jclass-compare / jclass-hash); every answer is the arms' own, as before and as on
+  ;; the JVM. A class against a fn is Fressian's hot pair (its handler table scans fns).
+  {:suite "class-fast-path" :label "a class-keyed map" :expr "(let [m {Long 1 String 2 (class []) 3}] [(get m Long) (get m String) (get m (class [1 2])) (get m Double)])" :expected "[1 2 3 nil]"}
+  {:suite "class-fast-path" :label "a class against a class, a string, a fn, a keyword and a number" :expr "[(= Long Double) (= Long Long) (= Long \"java.lang.Long\") (= \"java.lang.Long\" Long) (= Long inc) (= inc Long) (= Long :long) (= Long 1)]" :expected "[false true false false false false false false]"}
+  {:suite "class-fast-path" :label "a record's type token is its class, in = and hash" :expr "(load-string \"(ns ucls.ns) (defrecord Rc [a]) [(= Rc (class (->Rc 1))) (= (class (->Rc 1)) Rc) (= {Rc 1} {(class (->Rc 1)) 1}) (= (hash Rc) (hash (class (->Rc 1))))]\")" :expected "[true true true true]"}
+  {:suite "class-fast-path" :label "a redefined type's old class equals only itself" :expr "(load-string \"(ns ucls2.ns) (defrecord Rr [a]) (def old (class (->Rr 1))) (defrecord Rr [a]) [(= old (class (->Rr 1))) (= old old) (contains? #{old} (class (->Rr 1))) (contains? #{old} old)]\")" :expected "[false true false true]"}
+  {:suite "class-fast-path" :label "an arm may not claim a pair of classes" :expr "(__register-eq! (fn [a b] (and (class? a) (class? b))) (fn [a b] false))" :expected :throws}
+  {:suite "class-fast-path" :label "nor a class's hash" :expr "(__register-hash! (fn [x] (class? x)) (fn [x] 0))" :expected :throws}
 ]
