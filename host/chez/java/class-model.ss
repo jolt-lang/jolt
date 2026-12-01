@@ -331,7 +331,7 @@
 ;; the registrations, because from here on eq-fast-probes and hash-fast-probes
 ;; hold class probes, and they would refuse the very arms that define class
 ;; equality. Every arm registered later is checked against them.
-(jolt-class-value-install! jclass?)
+(jolt-class-value-install! jclass? (make-class-obj "java.lang.Long") (make-class-obj "java.lang.String"))
 ;; The nine primitive classes. jolt names them exactly as the JVM does — the
 ;; class `long` is spelled "long" — and they are in no class graph row, so this
 ;; literal set is what tells them from a reference class.

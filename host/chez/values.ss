@@ -572,11 +572,11 @@
    ;; registered before that are checked by the dispatch-caches unit row.
    (class-value-eq-probes)))
 (define (class-value-eq-probes)
-  (guard (e (#t '()))
-    (let ((a (jolt-class-for "java.lang.Long")) (b (jolt-class-for "java.lang.String")))
-      (if (and (jolt-class-value? a) (jolt-class-value? b))
-          (list (cons a b) (cons a "s") (cons 0 b))
-          '()))))
+  (let ((cs jolt-class-probe-values))
+    (if (null? cs)
+        '()
+        (let ((a (car cs)) (b (cadr cs)))
+          (list (cons a b) (cons a "s") (cons 0 b))))))
 (define (eq-arm-reject-fast-type! who pred)
   (reject-fast-type-claim! who
                            (lambda (probe) (pred (car probe) (cdr probe)))
@@ -593,8 +593,13 @@
 ;; Is x a java.lang.Class value? #f until class-model.ss, which loads after
 ;; this file, installs its jclass? here (jolt-class-value-install!). jolt=2 and
 ;; jolt-hash answer a class ahead of their arm walks through it.
+;; The two classes the fast-path probes use come with the predicate, so this file
+;; never looks a class up itself.
 (define jolt-class-value? (lambda (x) #f))
-(define (jolt-class-value-install! pred) (set! jolt-class-value? pred))
+(define jolt-class-probe-values '())
+(define (jolt-class-value-install! pred a b)
+  (set! jolt-class-probe-values (list a b))
+  (set! jolt-class-value? pred))
 (define (jolt=2-base a b)
   (cond
     ((and (jolt-nil? a) (jolt-nil? b)) #t)
