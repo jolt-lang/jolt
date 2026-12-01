@@ -347,7 +347,7 @@
           pool (mutable live)
           ;; switches: bumped on the way into a fiber and on the way back out, by
           ;; this carrier's thread only, so it is odd exactly while a fiber is on
-          ;; the carrier. The pinned-carrier watchdog reads it racily (below,
+          ;; the carrier. The pinned-carrier sampler reads it racily (below,
           ;; jolt-fiber-watchdog-sample!): unchanged and odd across a sample means
           ;; one fiber has held the carrier for the whole interval.
           (mutable switches))
@@ -1705,7 +1705,7 @@
       (jolt-fiber-watchdog-start!)))
   (jolt-unlock! jolt-fiber-pool-mu))
 
-;; --- the pinned-carrier watchdog ----------------------------------------------
+;; --- tracing pinned carriers (JOLT_TRACE_PINNED_FIBERS) ------------------------
 ;; A fiber cannot move carriers (R0(d), above), so the JVM's answer to a pinned
 ;; carrier — Loom adds a carrier, Go hands the P to a fresh M around a syscall —
 ;; is not open to us: a new carrier would have nothing it is allowed to run. What
@@ -1716,23 +1716,26 @@
 ;; own primitives (channels, promises, futures, locks, monitors, Thread/sleep,
 ;; sockets), which park.
 ;;
-;; So the remedy is the caller's, and the runtime's job is to SAY so instead of
-;; letting every fiber queued behind the pinned one stall in silence. This is the
-;; analogue of the JDK's jdk.tracePinnedThreads: a daemon samples each carrier's
-;; switch counter, and a carrier whose counter has not moved for the threshold,
-;; with a fiber on it and others queued behind it, earns one warning per
-;; incident on stderr.
-;;
-;; The threshold is clojure.core.async/*fiber-block-warn-ms*: a positive fixnum
-;; of milliseconds, 0 to turn the warning off, nil (the default) for 2000. Read
-;; at every sample, so a program can change it while running.
-(define jolt-fiber-block-warn-default-ms 2000)
+;; Finding one is a diagnosis the program asks for, as on the JVM: the JDK's
+;; jdk.tracePinnedThreads and its JFR event jdk.VirtualThreadPinned are both off
+;; unless requested, and the runtime says nothing otherwise. Here the request is
+;; the environment variable JOLT_TRACE_PINNED_FIBERS, read once when the carrier
+;; pool starts:
+;;   unset, empty or 0   off — no sampler thread is started at all
+;;   a positive integer  the threshold, in milliseconds
+;;   anything else       20ms, jdk.VirtualThreadPinned's default threshold
+;; When on, a daemon samples each carrier's switch counter, and a carrier whose
+;; counter has not moved for the threshold, with a fiber on it and others queued
+;; behind it, is reported once per incident on stderr.
+(define jolt-fiber-trace-pinned-default-ms 20)
+(define jolt-fiber-trace-pinned-ms #f)    ; #f = off; set once, at pool start
 (define jolt-fiber-watchdog-started? #f)
-(define (jolt-fiber-block-warn-ms)
-  (let ((v (guard (e (#t #f))
-             (let ((cell (var-cell-lookup "clojure.core.async" "*fiber-block-warn-ms*")))
-               (if (and cell (var-cell-defined? cell)) (var-cell-root cell) #f)))))
-    (if (and (fixnum? v) (fx>=? v 0)) v jolt-fiber-block-warn-default-ms)))
+(define (jolt-fiber-trace-pinned-env)
+  (let ((v (getenv "JOLT_TRACE_PINNED_FIBERS")))
+    (cond ((or (not v) (string=? v "") (string=? v "0")) #f)
+          ((let ((n (string->number v)))
+             (and n (integer? n) (exact? n) (> n 0) (fixnum? n) n)))
+          (else jolt-fiber-trace-pinned-default-ms))))
 (define (jolt-fiber-now-ms)
   (let ((t (current-time 'time-monotonic)))
     (+ (* 1000 (time-second t)) (quotient (time-nanosecond t) 1000000))))
@@ -1742,27 +1745,22 @@
     (if f
         (loop (jolt-fiber-next f) (fx+ n 1))
         (begin (jolt-unlock! (jolt-carrier-mu c)) n))))
-(define (jolt-fiber-pinned-warning! i ms queued)
+(define (jolt-fiber-pinned-trace! i ms queued)
   (guard (_ (#t #f))
     (display
      (string-append
-      "WARNING: fiber carrier " (number->string i) " has been held by one fiber for "
-      (number->string ms) "ms while " (number->string queued)
-      " fiber(s) wait behind it. A call that blocks its OS thread without parking"
-      " (file I/O or fsync, a blocking foreign call, a long section under a lock)"
-      " pins the carrier, and fibers never move to another one. Run the blocking"
-      " call on clojure.core.async/thread and <! its result, or set"
-      " JOLT_GO_BACKEND=thread. clojure.core.async/*fiber-block-warn-ms* sets the"
-      " threshold (0 turns this off).\n")
+      "Fiber carrier " (number->string i) " pinned for " (number->string ms)
+      "ms with " (number->string queued) " fiber(s) waiting behind it"
+      " (a call that blocks the OS thread without parking).\n")
      (current-error-port))
     (flush-output-port (current-error-port))))
-;; Where a report goes: the warning above, unless a gate swaps it for a
+;; Where a report goes: the trace line above, unless a gate swaps it for a
 ;; collector (test/chez/go-backend-default-test.ss). A variable, not a
-;; parameter, because the watchdog thread is the caller.
-(define jolt-fiber-pinned-report jolt-fiber-pinned-warning!)
+;; parameter, because the sampler thread is the caller.
+(define jolt-fiber-pinned-report jolt-fiber-pinned-trace!)
 (define (jolt-fiber-pinned-report-set! p) (set! jolt-fiber-pinned-report p))
 ;; One sample over the default pool. state is a vector of per-carrier
-;; #(switches since-ms warned?) and is rebuilt when the pool is (a reset can
+;; #(switches since-ms reported?) and is rebuilt when the pool is (a reset can
 ;; change the count).
 (define (jolt-fiber-watchdog-sample! state threshold)
   (let ((v jolt-fiber-carriers) (now (jolt-fiber-now-ms)))
@@ -1784,19 +1782,26 @@
                       (when (fx>? q 0)
                         (vector-set! st 2 #t)
                         (jolt-fiber-pinned-report i (- now (vector-ref st 1)) q)))))))))))
-(define (jolt-fiber-watchdog-start!)
+;; (jolt-fiber-trace-pinned! ms) — turn tracing on at threshold ms and start the
+;; sampler if it is not running. What the pool start calls when the environment
+;; asks for it, and the door a gate uses to turn it on in-process.
+(define (jolt-fiber-trace-pinned! ms)
+  (set! jolt-fiber-trace-pinned-ms ms)
   (unless jolt-fiber-watchdog-started?
     (set! jolt-fiber-watchdog-started? #t)
     (fork-thread/daemon #t
       (lambda ()
         (let loop ((state #f))
-          (let* ((threshold (jolt-fiber-block-warn-ms))
+          (let* ((threshold jolt-fiber-trace-pinned-ms)
                  ;; a quarter of the threshold, so an incident is reported within
                  ;; 1.25x of it; floored so a tiny threshold cannot spin the thread
-                 (period (if (fx=? threshold 0) 1000 (fxmax 25 (fxquotient threshold 4)))))
+                 (period (fxmax 10 (fxquotient threshold 4))))
             (sleep (make-time 'time-duration (* (fxremainder period 1000) 1000000)
                               (fxquotient period 1000)))
-            (loop (if (fx=? threshold 0) state (jolt-fiber-watchdog-sample! state threshold)))))))))
+            (loop (jolt-fiber-watchdog-sample! state threshold))))))))
+(define (jolt-fiber-watchdog-start!)
+  (let ((ms (jolt-fiber-trace-pinned-env)))
+    (when ms (jolt-fiber-trace-pinned! ms))))
 
 ;; (jolt-fiber-pool-reset!) -> void. Stop every carrier thread (each finishes
 ;; its queue, then exits on the stop flag), join them, and drop the pool so

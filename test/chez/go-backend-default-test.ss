@@ -8,10 +8,10 @@
 ;;   1. the default *go-backend* is :fiber, and a plain go body runs in a fiber
 ;;   2. thousands of parked go blocks do not cost a thread each (Linux: counted
 ;;      from /proc/self/task), and all of them resume and finish
-;;   3. the :thread backend, still there on request, warns ONCE when more go blocks
-;;      than *go-thread-warn-count* are live, and re-arms after the count falls
-;;   4. the pinned-carrier watchdog reports a fiber that blocks its carrier's OS
-;;      thread while others wait behind it ...
+;;   3. pinned-carrier tracing is OFF unless asked for (JOLT_TRACE_PINNED_FIBERS,
+;;      as the JDK's jdk.tracePinnedThreads is opt-in): no sampler thread runs
+;;   4. turned on, it reports a fiber that blocks its carrier's OS thread while
+;;      others wait behind it, once per incident ...
 ;;   5. ... and stays quiet for a busy fiber, which preemption switches out
 
 (import (chezscheme))
@@ -59,49 +59,20 @@
 (ok "2b. every parked block resumed and finished"
     (eqv? 8000 (ev "(reduce + (map <!! gb-outs))")))
 
-;; --- 3. the :thread backend's warning ----------------------------------------------
-(printf "\n== 3. :thread backend soft limit ==\n")
-(ev "(alter-var-root #'clojure.core.async/*go-thread-warn-count* (constantly 8))")
-(define (spawn-thread-gos n)
-  ;; the warning is printed by the SPAWNING thread, so capturing this thread's
-  ;; error port sees it
-  (let-values (((port get) (open-string-output-port)))
-    (parameterize ((current-error-port port))
-      (ev (format "(def tw-chans (vec (repeatedly ~a chan)))" n))
-      (ev "(def tw-outs (binding [*go-backend* :thread] (mapv (fn [c] (go (<! c))) tw-chans)))"))
-    (get)))
-(define (count-warnings s)
-  (let loop ((i 0) (n 0))
-    (let ((j (let find ((k i))
-               (cond ((> (+ k 8) (string-length s)) #f)
-                     ((string=? (substring s k (+ k 8)) "WARNING:") k)
-                     (else (find (+ k 1)))))))
-      (if j (loop (+ j 8) (+ n 1)) n))))
-(define base-live (go-thread-live-count))
-(define w1 (spawn-thread-gos 12))
-(ok "3a. 12 parked thread-backed go blocks: live count is 12"
-    (= (- (go-thread-live-count) base-live) 12))
-(ok "3b. crossing 8 printed exactly one warning" (= 1 (count-warnings w1)))
-(ok "3c. the warning names the fix"
-    (let ((needle "*go-backend*"))
-      (let find ((k 0))
-        (cond ((> (+ k (string-length needle)) (string-length w1)) #f)
-              ((string=? (substring w1 k (+ k (string-length needle))) needle) #t)
-              (else (find (+ k 1)))))))
-(ev "(doseq [c tw-chans] (>!! c 1)) (doseq [o tw-outs] (<!! o))")
-(pause 100)
-(ok "3d. finished blocks leave the count" (= (go-thread-live-count) base-live))
-(define w2 (spawn-thread-gos 12))
-(ok "3e. the warning re-arms once the count fell under half" (= 1 (count-warnings w2)))
-(ev "(doseq [c tw-chans] (>!! c 1)) (doseq [o tw-outs] (<!! o))")
+;; --- 3. off by default ------------------------------------------------------------
+;; The gate runs without JOLT_TRACE_PINNED_FIBERS, and the pool started in section 1.
+(printf "\n== 3. pinned-carrier tracing is opt-in ==\n")
+(ok "3a. JOLT_TRACE_PINNED_FIBERS is unset for this gate"
+    (not (getenv "JOLT_TRACE_PINNED_FIBERS")))
+(ok "3b. so no sampler thread was started with the pool" (not jolt-fiber-watchdog-started?))
 
-;; --- 4. the pinned-carrier watchdog ------------------------------------------------
+;; --- 4. turned on, a pinned carrier is reported ------------------------------------
 (printf "\n== 4. a carrier pinned by a blocking call is reported ==\n")
 (define reports '())
 (define reports-mu (make-mutex))
 (jolt-fiber-pinned-report-set!
  (lambda (i ms q) (with-mutex reports-mu (set! reports (cons (list i ms q) reports)))))
-(ev "(alter-var-root #'clojure.core.async/*fiber-block-warn-ms* (constantly 150))")
+(jolt-fiber-trace-pinned! 150)
 (define ncarriers (vector-length jolt-fiber-carriers))
 ;; The blocker sleeps the OS thread (Chez's own sleep, which no fiber can park
 ;; on); round-robin placement puts one of the next ncarriers spawns behind it.

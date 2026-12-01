@@ -140,15 +140,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   makes it the default again. A program that names its own go executor through
   `clojure.core.async.executor-factory` keeps running go there, as core.async
   1.9.865 does.
-  - A fiber that blocks its carrier's OS thread without parking (file I/O,
-    `fsync`, a blocking foreign call), while other fibers wait behind it, now
-    prints one warning per incident naming the remedy. Fibers cannot move
-    between carriers, so a pinned carrier can only be reported, not
-    compensated as the JVM does. `clojure.core.async/*fiber-block-warn-ms*` sets
-    the threshold (2000 by default, 0 turns it off).
-  - On the `:thread` backend, more live go blocks than
-    `clojure.core.async/*go-thread-warn-count*` (1024 by default) prints one
-    warning, which re-arms once the count falls below half.
+  - `JOLT_TRACE_PINNED_FIBERS` traces pinned carriers, opt-in as the JDK's
+    `jdk.tracePinnedThreads` is. Set to a number of milliseconds (or to any
+    other value for 20ms), it reports on stderr, once per incident, a fiber
+    that holds its carrier's OS thread in a call that does not park (file
+    I/O, `fsync`, a blocking foreign call) while other fibers wait behind it.
+    Fibers cannot move between carriers, so a pinned carrier can be found but
+    not compensated as the JVM does. Unset, nothing runs and nothing prints.
 
 - **Re-entering a raw Scheme continuation no longer promises `identical?`
   results.** The compiler now states one continuation policy, in

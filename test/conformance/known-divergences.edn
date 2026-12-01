@@ -1393,7 +1393,7 @@
    :jvm "the parked go blocks hold no thread; the :mixed pool stays at its working size"
    :jolt "each parked go block holds a :mixed pool thread until its op completes"
    :check :prose
-   :why "the difference is how many threads the pool holds while blocks are parked, which no single expression renders the same on two machines. The :thread backend is opt-in, for a go body that must own an OS thread; the default :fiber backend parks without one, and crossing *go-thread-warn-count* live go threads prints a warning"
+   :why "the difference is how many threads the pool holds while blocks are parked, which no single expression renders the same on two machines. The :thread backend is opt-in, for a go body that must own an OS thread; the default :fiber backend parks without one"
    :note "async.ss async-go-spawn-thread; the :fiber backend is fibers-async.ss jolt-fiber-go-spawn."}
   ;; An alts that both takes from and puts to the same unbuffered channel. On the
   ;; JVM the put finds the alts's own take registered and commits against it: the

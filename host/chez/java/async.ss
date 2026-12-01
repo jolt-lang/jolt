@@ -1266,8 +1266,8 @@
 ;;
 ;; JOLT_GO_BACKEND=thread in the environment makes :thread the root value
 ;; instead, for a program that relied on a go body owning an OS thread (a
-;; blocking call no fiber can park on, which pins a carrier — see
-;; *fiber-block-warn-ms* below for how that is reported).
+;; blocking call no fiber can park on, which pins a carrier; set
+;; JOLT_TRACE_PINNED_FIBERS to have the runtime report one, fibers.ss).
 (define jolt-go-backend-thread (keyword #f "thread"))
 (define jolt-go-backend-fiber (keyword #f "fiber"))
 (define jolt-go-backend-default
@@ -1297,11 +1297,6 @@
 ;; jolt-fiber-preempt-ticks-set! is immediate and refuses an out-of-range value
 ;; out loud.
 (def-var! "clojure.core.async" "*fiber-preempt-ticks*" jolt-nil)
-;; How long one fiber may hold its carrier, with others queued behind it, before
-;; the pinned-carrier watchdog warns (fibers.ss jolt-fiber-watchdog-start!): a
-;; positive fixnum of milliseconds, 0 for never, jolt-nil for the default 2000.
-;; Read at every sample, so it can be changed while a program runs.
-(def-var! "clojure.core.async" "*fiber-block-warn-ms*" jolt-nil)
 (define (go-backend-current)
   (let ((cell (var-cell-lookup "clojure.core.async" "*go-backend*")))
     (if (and cell (var-cell-defined? cell))
@@ -1352,61 +1347,7 @@
 ;; a thread body on its workload's (:mixed unless thread-call says otherwise),
 ;; as core.async 1.9.865 runs them (async-dispatch.ss), with the spawner's
 ;; bindings and namespace.
-(define (async-go-spawn-thread thunk)
-  (go-thread-enter!)
-  (async-spawn-on (lambda () (dynamic-wind void (lambda () (jolt-invoke thunk)) go-thread-exit!))
-                  kw-core-async-dispatch))
-
-;; --- the :thread backend's soft limit -----------------------------------------
-;; A thread-backed go holds its OS thread for as long as it is parked, and the pool
-;; under it is unbounded, so a program that parks thousands of go blocks gets
-;; thousands of threads. Nothing fails: each costs a stack and a seat at every GC
-;; rendezvous, and past a few thousand the process slows to a crawl and stays there
-;; (jolt-w72: 10 000 parked transact! calls, 10 008 threads, no progress worth the
-;; name). That is the failure worth reporting, because it never reports itself.
-;;
-;; So the live count is kept, and crossing the limit prints ONE warning to stderr
-;; naming the cause and the fix. It warns rather than refuses: a refusal would break
-;; a program that was merely slow, and the JVM has no limit to match. The warning
-;; re-arms once the count falls back under half the limit, so a process that does
-;; this in waves hears about each wave, not every spawn of it.
-;;
-;; The limit is clojure.core.async/*go-thread-warn-count* (a positive fixnum; nil or
-;; anything else means the default). Only go blocks count: `thread` and io-thread
-;; name their carrier at the call site and an OS thread per `thread` is the JVM's
-;; behaviour too.
-(define go-thread-warn-default 1024)
-(def-var! "clojure.core.async" "*go-thread-warn-count*" jolt-nil)
-(define go-thread-live 0)
-(define go-thread-warned? #f)
-(define go-thread-mu (make-mutex))
-(define (go-thread-warn-limit)
-  (let* ((cell (var-cell-lookup "clojure.core.async" "*go-thread-warn-count*"))
-         (v (and cell (var-cell-defined? cell) (var-cell-root cell))))
-    (if (and (fixnum? v) (fx>? v 0)) v go-thread-warn-default)))
-(define (go-thread-live-count) go-thread-live)
-(define (go-thread-enter!)
-  (let ((limit (go-thread-warn-limit)))
-    (when (jolt-with-mutex go-thread-mu
-            (set! go-thread-live (fx+ go-thread-live 1))
-            (and (not go-thread-warned?) (fx>? go-thread-live limit)
-                 (begin (set! go-thread-warned? #t) #t)))
-      (guard (_ (#t #f))
-        (display
-         (string-append
-          "WARNING: " (number->string (fx+ limit 1))
-          " go blocks are running on the :thread backend at once, each holding an OS"
-          " thread while it is parked. Past a few thousand the process slows to a"
-          " crawl. Bind clojure.core.async/*go-backend* to :fiber (the default; unset"
-          " JOLT_GO_BACKEND) so a parked go block holds no thread, or raise"
-          " clojure.core.async/*go-thread-warn-count* if this many is intended.\n")
-         (current-error-port))
-        (flush-output-port (current-error-port))))))
-(define (go-thread-exit!)
-  (jolt-with-mutex go-thread-mu
-    (set! go-thread-live (fx- go-thread-live 1))
-    (when (and go-thread-warned? (fx<? go-thread-live (fxsrl (go-thread-warn-limit) 1)))
-      (set! go-thread-warned? #f))))
+(define (async-go-spawn-thread thunk) (async-spawn-on thunk kw-core-async-dispatch))
 (define (async-thread-spawn thunk . workload)
   (async-spawn-on thunk (if (pair? workload) (car workload) kw-mixed)))
 (define (async-spawn-on thunk kw)
