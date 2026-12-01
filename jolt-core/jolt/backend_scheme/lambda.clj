@@ -602,22 +602,26 @@
 (defn emit-arity-shape [arities]
   (str (fn-arity-mask arities) " " (or (fn-variadic-fixed arities) "#f")))
 
-(defn- self-ref-in? [self found n]
+(defn- self-ref-in? [self nested? found n]
   (cond
     found true
     (and (= :local (:op n)) (= self (:name n))) true
-    (and (= :invoke (:op n)) (= :local (:op (:fn n))) (= self (:name (:fn n))))
-    (reduce (fn [f a] (self-ref-in? self f a)) false (:args n))
-    :else (reduce-ir-children (fn [f c] (self-ref-in? self f c)) false n)))
+    (and (not nested?) (= :invoke (:op n)) (= :local (:op (:fn n))) (= self (:name (:fn n))))
+    (reduce (fn [f a] (self-ref-in? self nested? f a)) false (:args n))
+    :else (reduce-ir-children
+           (fn [f c] (self-ref-in? self (or nested? (= :fn (:op c))) f c))
+           false n)))
 
-;; Does a named fn's body use its own name as a VALUE — anything but the callee
-;; of a call? A self-call compiles to a direct application of the letrec-bound
-;; name (emit-local-invoke) and never emits the :local, so any other occurrence
-;; hands out the procedure itself. Conservative under shadowing: a nested binding
-;; of the same name counts too.
+;; Does a named fn's body use its own name as a VALUE? The name is bound to the
+;; compiled procedure itself (a letrec), so any occurrence that is not the
+;; callee of a self-call in the fn's OWN body hands that procedure out — and in a
+;; nested fn, a self-call too: the nested closure captures it (a lazy-seq
+;; generator's thunk does). A self-call in the fn's own body is a direct
+;; application (emit-local-invoke) that captures nothing. Conservative under
+;; shadowing: a nested binding of the same name counts too.
 (defn fn-self-ref-escapes? [node]
   (if-let [self (:name node)]
-    (self-ref-in? self false node)
+    (self-ref-in? self false false node)
     false))
 
 (defn- fn-frame-info [node def-init? self]

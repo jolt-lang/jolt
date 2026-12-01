@@ -247,7 +247,9 @@
 ;; directly, since that is how an unusual ns name reaches the emitter.
 (define (reg-form-text name)
   (let ((e (image-fn-form-lookup name))) (and e (jolt-pr-str (vector-ref e 0)))))
-(define (closure-of ns nm) (var-deref ns nm))
+;; the procedure a var's fn runs: a def deferred to its first call (rt.ss) is a
+;; stand-in until then, and this compiles it, as any look inside one does
+(define (closure-of ns nm) (jolt-procedure-body (var-deref ns nm)))
 (jolt-eval "(def c (let [f (fn [x] (* x 10))] f))" "a$")
 (jolt-eval "(def $c (let [f (fn [x] (* x 20))] f))" "a")
 (ok "a `$` in a namespace name cannot forge the ns/def separator"

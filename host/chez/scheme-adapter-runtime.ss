@@ -899,6 +899,11 @@
   (let ((t (current-time 'time-thread)))
     (+ (* 1000000000 (time-second t)) (time-nanosecond t))))
 
+;; The three procedure-introspection entry points below look at the procedure
+;; a fn value RUNS (rt.ss jolt-procedure-body): a top-level fn def compiled on
+;; its first call is a stand-in until then, and looking inside it compiles it,
+;; so what they answer is what the eagerly compiled def would have answered.
+;; Called, not expanded, so rt.ss loading after this file is no matter.
 ;; (sa-procedure-info x) -> (name . ((free-name . value) ...)) | #f
 ;; A procedure's inspector name and live free-variable captures, in
 ;; registration order — what the image graph needs to serialize closures
@@ -912,7 +917,7 @@
 ;; see image-fnsrc-layout, which learns it per site from a probe.
 (define (sa-procedure-free-values x)
   (guard (e (#t #f))
-    (let* ((io (inspect/object x))
+    (let* ((io (inspect/object (jolt-procedure-body x)))
            (n  (io 'length)))
       (and n
            (let loop ((i 0) (acc '()))
@@ -926,19 +931,15 @@
 ;; one lambda answers the same string, and it survives a build with inspector
 ;; information off (it is what #<procedure name> prints), which is what makes
 ;; it an identity for a wrapper kind (continuations.ss jolt-escape-fn?). #f
-;; for a procedure whose code carries no name. A Chez arity wrapper has no code
-;; of its own worth naming (every one answers "arity-wrapper-apply"), so it
-;; answers for the procedure it wraps — a deferred fn (rt.ss) for its compiled
-;; body, once it has one.
+;; for a procedure whose code carries no name.
 (define (sa-procedure-code-name p)
-  (let* ((p (if (wrapper-procedure? p) (wrapper-procedure-procedure p) p))
-         (n (#%$code-name (#%$closure-code p))))
+  (let ((n (#%$code-name (#%$closure-code (jolt-procedure-body p)))))
     (and (string? n) n)))
 
 (define (sa-procedure-info x)
   (guard (e (#t #f))
     (if (sa-introspect-enabled?)
-        (let* ((io (inspect/object x))
+        (let* ((io (inspect/object (jolt-procedure-body x)))
                (code (io 'code))
                (nm0 (and code (code 'name)))
                (nm (cond ((string? nm0) nm0)

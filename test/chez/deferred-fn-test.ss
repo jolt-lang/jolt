@@ -32,12 +32,12 @@
 (define (pending? v)
   (and (wrapper-procedure? v)
        (deferred-fn? (wrapper-procedure-data v))
-       (deferred-fn-init (wrapper-procedure-data v))
+       (deferred-fn-code (wrapper-procedure-data v))
        #t))
 (define (compiled? v)
   (and (wrapper-procedure? v)
        (deferred-fn? (wrapper-procedure-data v))
-       (not (deferred-fn-init (wrapper-procedure-data v)))))
+       (not (deferred-fn-code (wrapper-procedure-data v)))))
 (define (root ns name) (var-deref ns name))
 ;; what a thunk throws, as the JVM's Throwable.toString would print it
 (define (throw-text thunk)
@@ -68,6 +68,8 @@
     (not (marked? "dfa" "(defn n5 [] (fn [] n5))")))
 (ok "...and as a call ARGUMENT, not the callee"
     (not (marked? "dfa" "(defn n6 [x] (if x (n6 nil) (map n6 [])))")))
+(ok "...and calling itself from a nested fn, which captures it"
+    (not (marked? "dfa" "(defn n9 [n] (lazy-seq (cons n (n9 (inc n)))))")))
 (ok "calling itself by name is fine" (marked? "dfa" "(defn y1 [n] (if (pos? n) (y1 (dec n)) n))"))
 (ok "a defmacro is not deferred" (not (marked? "dfa" "(defmacro n7 [x] x)")))
 (set-defer! #f)
@@ -89,6 +91,15 @@
 (jolt-eval "(defn never [x] (str \"never\" x))" "dfr")
 (ok "a def nothing calls is never compiled" (pending? (root "dfr" "never")))
 
+;; looking inside a stand-in (the sa-procedure-* seam) compiles it, and sees
+;; the eagerly compiled fn's code
+(jolt-eval "(defn looked [x] (+ x 1))" "dfr")
+(ok "a pending stand-in reports its body's code name"
+    (equal? (sa-procedure-code-name (root "dfr" "looked")) "dfr/looked"))
+(ok "...which compiled it" (compiled? (root "dfr" "looked")))
+(ok "any other procedure is its own body"
+    (let ((p (lambda (x) x))) (eq? (jolt-procedure-body p) p)))
+
 ;; a throw from a deferred fn is the throw the eagerly compiled fn makes: a
 ;; wrong-arity first call, and an error inside the body
 (jolt-eval "(defn two [a b] [a b])" "dfr")
@@ -105,6 +116,23 @@
 (let ((d (throw-text (lambda () (jolt-eval "(boom {})" "dfr"))))
       (e (throw-text (lambda () (jolt-eval "(boom {})" "dfe")))))
   (ok "a throw from a deferred body is the eager fn's throw" (and d (equal? d e))))
+
+;; the def's hoisted constants are bound as it loads, deferred or not: a
+;; protocol call site snapshots its protocol there, so a fn first called after
+;; the protocol is redefined still dispatches through the one it loaded against
+(define (protocol-redef ns)
+  (jolt-eval "(defprotocol P (m [x]))" ns)
+  (jolt-eval "(defrecord R [] P (m [_] :rec))" ns)
+  (jolt-eval "(defn c [x] (m x))" ns)
+  (jolt-eval "(defprotocol P (m [x]))" ns)
+  (guard (e (#t 'threw)) (jolt-eval "(c (->R))" ns)))
+(set-defer! #f)
+(define eager-redef (protocol-redef "dfpe"))
+(set-defer! #t)
+(define deferred-redef (protocol-redef "dfpd"))
+(ok "the protocol site was deferred" (wrapper-procedure? (root "dfpd" "c")))
+(ok "a site's constants are bound when the def loads, not on its first call"
+    (and (not (eq? eager-redef 'threw)) (jolt= deferred-redef eager-redef)))
 
 ;; apply hands a variadic fn its rest as a seq, unrealized: the stand-in is
 ;; registered as variadic before it is ever called

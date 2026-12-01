@@ -31,7 +31,7 @@
                      target trace-callsite-reg unsafe-prefix var-cache? with-site]]
             [jolt.backend-scheme.hoist
              :refer [*const-pool* hoist-coll-literal
-                     emit-top-cells emit-with-cells hoist-const hoist-const-for
+                     emit-top-cells emit-with-cells emit-with-cells-wrapping hoist-const hoist-const-for
                      hoist-const-per-site hoist-inline-guard hoist-load-time hoist-seed-root hoist-var-cell
                      site-const unique-keyword-key-literal? with-load-time-scope]]
             [jolt.backend-scheme.calls
@@ -1336,32 +1336,37 @@
 ;; A def's init, with the cache cells its sites resolve into (emit-with-cells).
 ;;
 ;; With defer-fns? on, a fn init the runtime may compile on its first call rather
-;; than as the def loads is wrapped (jolt-deferrable-fn MASK VFIXED INIT): MASK is
-;; the procedure's arity mask and VFIXED its variadic fixed count (or #f), the two
-;; things a caller can ask of it before it runs (rt.ss jolt-make-deferred-fn).
-;; Deferring moves when INIT is EVALUATED, so it is only offered where that is
-;; unobservable:
-;;   - the def is the root of its top-level form, so INIT is closed: everything
-;;     it reads is a global or one of its own hoisted constants, which hoist.clj
-;;     admits only when building them is pure;
+;; than as the def loads is marked INSIDE that scope:
+;;   (let (CONSTANTS…) (jolt-deferrable-fn MASK VFIXED (NAME…) BODY))
+;; NAMEs are what the scope binds, MASK is the procedure's arity mask and VFIXED
+;; its variadic fixed count (or #f), the two things a caller can ask of it before
+;; it runs. The constants are still evaluated as the def loads (a protocol site's
+;; snapshot of its protocol is one of them); what waits for the first call is
+;; compiling (lambda (NAME…) BODY) and applying it to their values (rt.ss
+;; jolt-make-deferred-fn). That is unobservable only where BODY's other free
+;; names are globals, so it is offered only where:
+;;   - the def is the root of its top-level form: nothing lexical encloses it;
 ;;   - nothing it emitted went into the form's load-time scope, which is bound
-;;     OUTSIDE the def and runs at load by contract (hoist-load-time);
-;;   - the fn never uses its own name as a value. The var holds the wrapper and
-;;     the body's self-name is the compiled procedure, so (identical? (f) f)
-;;     would tell them apart; calling itself by name is fine.
+;;     OUTSIDE the def (hoist-load-time);
+;;   - the fn never hands out its own name. The var holds the stand-in and the
+;;     body's self-name is the compiled procedure, so (identical? (f) f) would
+;;     tell them apart (lambda.clj fn-self-ref-escapes?).
 (defn- emit-var-def-init [node]
   (let [init (:init node)
         pool jolt.backend-scheme.hoist/*load-time-pool*
         pooled (if pool (count @pool) 0)
-        s (emit-with-cells #(emit init))]
-    (if (and (defer-fns?)
-             (= :chez (target))
-             (identical? node *top-level-node*)
-             (= :fn (:op init))
-             (= pooled (if pool (count @pool) 0))
-             (not (fn-self-ref-escapes? init)))
-      (str "(jolt-deferrable-fn " (emit-arity-shape (:arities init)) " " s ")")
-      s)))
+        deferrable? (and (defer-fns?)
+                         (= :chez (target))
+                         (identical? node *top-level-node*)
+                         (= :fn (:op init))
+                         (not (fn-self-ref-escapes? init)))]
+    (emit-with-cells-wrapping
+     (fn [names body]
+       (if (and deferrable? (= pooled (if pool (count @pool) 0)))
+         (str "(jolt-deferrable-fn " (emit-arity-shape (:arities init))
+              " (" (str/join " " names) ") " body ")")
+         body))
+     #(emit init))))
 
 ;; A def: the var, its init, and the linked or cached forms it takes.
 (defn- emit-def-node [node]
