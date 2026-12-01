@@ -1247,15 +1247,33 @@
   (when (jolt-nil? v)
     (throw-jvm (quote IllegalArgumentException) "Can't put nil on channel")))
 
-;; clojure.core.async/*go-backend* — the R4 opt-in seam (epic jolt-nvpr.5):
-;; :thread (default) is byte-for-byte today's go (a real OS thread); :fiber
-;; spawns the body on the R4 fiber carrier. Read at SPAWN time — a runtime
-;; call, not a macroexpansion — so (binding [*go-backend* :fiber] …) covers
-;; every go that runs inside the scope, including ones in functions it calls.
-;; The default stays :thread for the whole epic; R6 decides whether it flips.
+;; clojure.core.async/*go-backend* — the R4 seam (epic jolt-nvpr.5): :fiber
+;; (the default) spawns the body on the fiber carrier pool; :thread runs it on
+;; an OS thread of its own. Read at SPAWN time — a runtime call, not a
+;; macroexpansion — so (binding [*go-backend* :thread] …) covers every go that
+;; runs inside the scope, including ones in functions it calls.
+;;
+;; Why :fiber is the default (R6, jolt-w72). A JVM go block never holds a
+;; thread while it is parked: the IOC rewrite stores the rest of the body as a
+;; callback on the channel and hands its pool thread (8 of them, fixed) back.
+;; The :thread backend is the one model the JVM never had — a parked go IS a
+;; blocked OS thread — so 10 000 go blocks parked on a reply channel were 10 000
+;; threads, 96KB of stack each and every one of them a participant in each GC
+;; rendezvous. Datahike's stress test (10 000 concurrent transact!, each a go
+;; parked on the writer's promise-chan) sat at 10 008 threads and never
+;; finished; on :fiber it holds a handful. A parked fiber is a stack segment or,
+;; when the CPS pass could rewrite the park, a closure — the JVM's shape.
+;;
+;; JOLT_GO_BACKEND=thread in the environment makes :thread the root value
+;; instead, for a program that relied on a go body owning an OS thread (a
+;; blocking call no fiber can park on, which pins a carrier — see
+;; *fiber-block-warn-ms* below for how that is reported).
 (define jolt-go-backend-thread (keyword #f "thread"))
 (define jolt-go-backend-fiber (keyword #f "fiber"))
-(def-dynvar! "clojure.core.async" "*go-backend*" jolt-go-backend-thread)
+(define jolt-go-backend-default
+  (let ((e (getenv "JOLT_GO_BACKEND")))
+    (if (and e (string=? e "thread")) jolt-go-backend-thread jolt-go-backend-fiber)))
+(def-dynvar! "clojure.core.async" "*go-backend*" jolt-go-backend-default)
 ;; R5: the fiber carrier-pool size (fibers.ss reads this root; jolt-nil = the
 ;; machine's processor count, a positive fixnum pins the pool — set it BEFORE
 ;; the first :fiber go, or between a jolt-fiber-pool-reset! and the next go).
@@ -1279,12 +1297,28 @@
 ;; jolt-fiber-preempt-ticks-set! is immediate and refuses an out-of-range value
 ;; out loud.
 (def-var! "clojure.core.async" "*fiber-preempt-ticks*" jolt-nil)
+;; How long one fiber may hold its carrier, with others queued behind it, before
+;; the pinned-carrier watchdog warns (fibers.ss jolt-fiber-watchdog-start!): a
+;; positive fixnum of milliseconds, 0 for never, jolt-nil for the default 2000.
+;; Read at every sample, so it can be changed while a program runs.
+(def-var! "clojure.core.async" "*fiber-block-warn-ms*" jolt-nil)
 (define (go-backend-current)
   (let ((cell (var-cell-lookup "clojure.core.async" "*go-backend*")))
     (if (and cell (var-cell-defined? cell))
         (let ((bv (dyn-binding-value cell)))
-          (if (eq? bv dyn-no-binding) (var-cell-root cell) bv))
-        jolt-go-backend-thread)))
+          (cond ((not (eq? bv dyn-no-binding)) bv)
+                ;; The built-in default yields to a program that named its own
+                ;; executor for go blocks through clojure.core.async.executor-factory
+                ;; (:core-async-dispatch, or :mixed which it falls back to): core.async
+                ;; 1.9.865 runs go on that executor, so a go there must be a task
+                ;; handed to it, which is the :thread backend's spawn. A binding, or a
+                ;; root someone set, still wins — only the default defers.
+                ((and (eq? (var-cell-root cell) jolt-go-backend-default)
+                      (eq? jolt-go-backend-default jolt-go-backend-fiber)
+                      (not (async-pool? (workload-executor kw-core-async-dispatch))))
+                 jolt-go-backend-thread)
+                (else (var-cell-root cell))))
+        jolt-go-backend-default)))
 
 ;; The R4 dispatcher: go/go-loop/go-spawn go through here and honor the var.
 ;; Nothing else does — thread is always an OS thread and io-thread is always a
@@ -1318,7 +1352,61 @@
 ;; a thread body on its workload's (:mixed unless thread-call says otherwise),
 ;; as core.async 1.9.865 runs them (async-dispatch.ss), with the spawner's
 ;; bindings and namespace.
-(define (async-go-spawn-thread thunk) (async-spawn-on thunk kw-core-async-dispatch))
+(define (async-go-spawn-thread thunk)
+  (go-thread-enter!)
+  (async-spawn-on (lambda () (dynamic-wind void (lambda () (jolt-invoke thunk)) go-thread-exit!))
+                  kw-core-async-dispatch))
+
+;; --- the :thread backend's soft limit -----------------------------------------
+;; A thread-backed go holds its OS thread for as long as it is parked, and the pool
+;; under it is unbounded, so a program that parks thousands of go blocks gets
+;; thousands of threads. Nothing fails: each costs a stack and a seat at every GC
+;; rendezvous, and past a few thousand the process slows to a crawl and stays there
+;; (jolt-w72: 10 000 parked transact! calls, 10 008 threads, no progress worth the
+;; name). That is the failure worth reporting, because it never reports itself.
+;;
+;; So the live count is kept, and crossing the limit prints ONE warning to stderr
+;; naming the cause and the fix. It warns rather than refuses: a refusal would break
+;; a program that was merely slow, and the JVM has no limit to match. The warning
+;; re-arms once the count falls back under half the limit, so a process that does
+;; this in waves hears about each wave, not every spawn of it.
+;;
+;; The limit is clojure.core.async/*go-thread-warn-count* (a positive fixnum; nil or
+;; anything else means the default). Only go blocks count: `thread` and io-thread
+;; name their carrier at the call site and an OS thread per `thread` is the JVM's
+;; behaviour too.
+(define go-thread-warn-default 1024)
+(def-var! "clojure.core.async" "*go-thread-warn-count*" jolt-nil)
+(define go-thread-live 0)
+(define go-thread-warned? #f)
+(define go-thread-mu (make-mutex))
+(define (go-thread-warn-limit)
+  (let* ((cell (var-cell-lookup "clojure.core.async" "*go-thread-warn-count*"))
+         (v (and cell (var-cell-defined? cell) (var-cell-root cell))))
+    (if (and (fixnum? v) (fx>? v 0)) v go-thread-warn-default)))
+(define (go-thread-live-count) go-thread-live)
+(define (go-thread-enter!)
+  (let ((limit (go-thread-warn-limit)))
+    (when (jolt-with-mutex go-thread-mu
+            (set! go-thread-live (fx+ go-thread-live 1))
+            (and (not go-thread-warned?) (fx>? go-thread-live limit)
+                 (begin (set! go-thread-warned? #t) #t)))
+      (guard (_ (#t #f))
+        (display
+         (string-append
+          "WARNING: " (number->string (fx+ limit 1))
+          " go blocks are running on the :thread backend at once, each holding an OS"
+          " thread while it is parked. Past a few thousand the process slows to a"
+          " crawl. Bind clojure.core.async/*go-backend* to :fiber (the default; unset"
+          " JOLT_GO_BACKEND) so a parked go block holds no thread, or raise"
+          " clojure.core.async/*go-thread-warn-count* if this many is intended.\n")
+         (current-error-port))
+        (flush-output-port (current-error-port))))))
+(define (go-thread-exit!)
+  (jolt-with-mutex go-thread-mu
+    (set! go-thread-live (fx- go-thread-live 1))
+    (when (and go-thread-warned? (fx<? go-thread-live (fxsrl (go-thread-warn-limit) 1)))
+      (set! go-thread-warned? #f))))
 (define (async-thread-spawn thunk . workload)
   (async-spawn-on thunk (if (pair? workload) (car workload) kw-mixed)))
 (define (async-spawn-on thunk kw)

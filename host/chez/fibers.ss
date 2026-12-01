@@ -344,8 +344,14 @@
           ;; default pool. live: how many fibers spawned onto it have not
           ;; finished, counted under mu for a pool carrier only, so a shut-down
           ;; pool's carrier knows when it may stop (see jolt-fiber-pool-make).
-          pool (mutable live))
-  (nongenerative jolt-carrier-v7))
+          pool (mutable live)
+          ;; switches: bumped on the way into a fiber and on the way back out, by
+          ;; this carrier's thread only, so it is odd exactly while a fiber is on
+          ;; the carrier. The pinned-carrier watchdog reads it racily (below,
+          ;; jolt-fiber-watchdog-sample!): unchanged and odd across a sample means
+          ;; one fiber has held the carrier for the whole interval.
+          (mutable switches))
+  (nongenerative jolt-carrier-v8))
 
 ;; (jolt-fiber-bump-sm-parks! f) / (jolt-fiber-bump-chan-parks! f) — called by the
 ;; parking fiber, on its own carrier's field, so no two threads touch one field.
@@ -443,7 +449,7 @@
         (do ((i 0 (fx+ i 1))) ((fx=? i n))
           (vector-set! v i
             (make-jolt-carrier (make-mutex) (make-condition) #f #f #f
-                               (make-jolt-dslice #f #f #f) #f #f 0 0 0 0 #f 0)))
+                               (make-jolt-dslice #f #f #f) #f #f 0 0 0 0 #f 0 0)))
         (set! jolt-fiber-carriers v)))
     (jolt-unlock! jolt-fiber-rr-mu)))
 
@@ -1456,6 +1462,7 @@
         (jolt-adjust-interrupts! (jolt-current-disable-count)
                                  (if (jolt-fiber-k f) (jolt-fiber-sic f) base))
         (set-virtual-register! jolt-vreg-current-fiber f)
+        (jolt-carrier-switches-set! c (fx+ (jolt-carrier-switches c) 1))
         ;; Armed LAST, so the only poll between arming and entering the body is
         ;; the call to jolt-fiber-resume* itself. One poll cannot exhaust a
         ;; quantum, because jolt-fiber-preempt-ticks-min is far above 1.
@@ -1464,6 +1471,7 @@
     ;; Disarm FIRST: everything below runs on the scheduler, which must never be
     ;; preempted (a timer here would park the carrier's own loop).
     (jolt-fiber-disarm-preempt!)
+    (jolt-carrier-switches-set! c (fx+ (jolt-carrier-switches c) 1))
     ;; However the fiber left the interrupt depth — parked inside a region, or
     ;; simply finished — the scheduler resumes at its own baseline.
     (jolt-adjust-interrupts! (jolt-current-disable-count) base)
@@ -1693,8 +1701,97 @@
         (let ((c (vector-ref v i)))
           (jolt-carrier-thread-set! c
             ;; daemon, as the JVM's go dispatch threads are
-            (fork-thread/daemon #t (lambda () (rdr-default-modes!) (jolt-fiber-carrier-loop c))))))))
+            (fork-thread/daemon #t (lambda () (rdr-default-modes!) (jolt-fiber-carrier-loop c))))))
+      (jolt-fiber-watchdog-start!)))
   (jolt-unlock! jolt-fiber-pool-mu))
+
+;; --- the pinned-carrier watchdog ----------------------------------------------
+;; A fiber cannot move carriers (R0(d), above), so the JVM's answer to a pinned
+;; carrier — Loom adds a carrier, Go hands the P to a fresh M around a syscall —
+;; is not open to us: a new carrier would have nothing it is allowed to run. What
+;; pins one is a call that blocks the OS thread without parking the fiber: file
+;; I/O and fsync, a blocking foreign call, a long region under a counted lock.
+;; Compute does not — the preemption quantum switches a busy fiber out in well
+;; under a millisecond — and neither does anything that waits through jolt's
+;; own primitives (channels, promises, futures, locks, monitors, Thread/sleep,
+;; sockets), which park.
+;;
+;; So the remedy is the caller's, and the runtime's job is to SAY so instead of
+;; letting every fiber queued behind the pinned one stall in silence. This is the
+;; analogue of the JDK's jdk.tracePinnedThreads: a daemon samples each carrier's
+;; switch counter, and a carrier whose counter has not moved for the threshold,
+;; with a fiber on it and others queued behind it, earns one warning per
+;; incident on stderr.
+;;
+;; The threshold is clojure.core.async/*fiber-block-warn-ms*: a positive fixnum
+;; of milliseconds, 0 to turn the warning off, nil (the default) for 2000. Read
+;; at every sample, so a program can change it while running.
+(define jolt-fiber-block-warn-default-ms 2000)
+(define jolt-fiber-watchdog-started? #f)
+(define (jolt-fiber-block-warn-ms)
+  (let ((v (guard (e (#t #f))
+             (let ((cell (var-cell-lookup "clojure.core.async" "*fiber-block-warn-ms*")))
+               (if (and cell (var-cell-defined? cell)) (var-cell-root cell) #f)))))
+    (if (and (fixnum? v) (fx>=? v 0)) v jolt-fiber-block-warn-default-ms)))
+(define (jolt-fiber-now-ms)
+  (let ((t (current-time 'time-monotonic)))
+    (+ (* 1000 (time-second t)) (quotient (time-nanosecond t) 1000000))))
+(define (jolt-fiber-queued c)
+  (jolt-lock! (jolt-carrier-mu c))
+  (let loop ((f (jolt-carrier-head c)) (n 0))
+    (if f
+        (loop (jolt-fiber-next f) (fx+ n 1))
+        (begin (jolt-unlock! (jolt-carrier-mu c)) n))))
+(define (jolt-fiber-pinned-warning! i ms queued)
+  (guard (_ (#t #f))
+    (display
+     (string-append
+      "WARNING: fiber carrier " (number->string i) " has been held by one fiber for "
+      (number->string ms) "ms while " (number->string queued)
+      " fiber(s) wait behind it. A call that blocks its OS thread without parking"
+      " (file I/O or fsync, a blocking foreign call, a long section under a lock)"
+      " pins the carrier, and fibers never move to another one. Run the blocking"
+      " call on clojure.core.async/thread and <! its result, or set"
+      " JOLT_GO_BACKEND=thread. clojure.core.async/*fiber-block-warn-ms* sets the"
+      " threshold (0 turns this off).\n")
+     (current-error-port))
+    (flush-output-port (current-error-port))))
+;; One sample over the default pool. state is a vector of per-carrier
+;; #(switches since-ms warned?) and is rebuilt when the pool is (a reset can
+;; change the count).
+(define (jolt-fiber-watchdog-sample! state threshold)
+  (let ((v jolt-fiber-carriers) (now (jolt-fiber-now-ms)))
+    (if (not v)
+        state
+        (let ((state (if (and state (fx=? (vector-length state) (vector-length v)))
+                         state
+                         (let ((s (make-vector (vector-length v))))
+                           (do ((i 0 (fx+ i 1))) ((fx=? i (vector-length v)) s)
+                             (vector-set! s i (vector -1 now #f)))))))
+          (do ((i 0 (fx+ i 1))) ((fx=? i (vector-length v)) state)
+            (let* ((c (vector-ref v i)) (st (vector-ref state i))
+                   (sw (jolt-carrier-switches c)))
+              (if (not (eqv? sw (vector-ref st 0)))
+                  (begin (vector-set! st 0 sw) (vector-set! st 1 now) (vector-set! st 2 #f))
+                  (when (and (fxodd? sw) (not (vector-ref st 2))
+                             (>= (- now (vector-ref st 1)) threshold))
+                    (let ((q (jolt-fiber-queued c)))
+                      (when (fx>? q 0)
+                        (vector-set! st 2 #t)
+                        (jolt-fiber-pinned-warning! i (- now (vector-ref st 1)) q)))))))))))
+(define (jolt-fiber-watchdog-start!)
+  (unless jolt-fiber-watchdog-started?
+    (set! jolt-fiber-watchdog-started? #t)
+    (fork-thread/daemon #t
+      (lambda ()
+        (let loop ((state #f))
+          (let* ((threshold (jolt-fiber-block-warn-ms))
+                 ;; a quarter of the threshold, so an incident is reported within
+                 ;; 1.25x of it; floored so a tiny threshold cannot spin the thread
+                 (period (if (fx=? threshold 0) 1000 (fxmax 25 (fxquotient threshold 4)))))
+            (sleep (make-time 'time-duration (* (fxremainder period 1000) 1000000)
+                              (fxquotient period 1000)))
+            (loop (if (fx=? threshold 0) state (jolt-fiber-watchdog-sample! state threshold)))))))))
 
 ;; (jolt-fiber-pool-reset!) -> void. Stop every carrier thread (each finishes
 ;; its queue, then exits on the stop flag), join them, and drop the pool so
@@ -1775,7 +1872,7 @@
     (do ((i 0 (fx+ i 1))) ((fx=? i n))
       (vector-set! v i
         (make-jolt-carrier (make-mutex) (make-condition) #f #f #f
-                           (make-jolt-dslice #f #f #f) #f #f 0 0 0 0 p 0)))
+                           (make-jolt-dslice #f #f #f) #f #f 0 0 0 0 p 0 0)))
     (jolt-pool-carriers-set! p v)
     (do ((i 0 (fx+ i 1))) ((fx=? i n))
       (let ((c (vector-ref v i)))
