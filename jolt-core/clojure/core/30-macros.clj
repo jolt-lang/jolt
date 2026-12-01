@@ -91,6 +91,61 @@
 (defn- protocol-key [sym]
   (or (jolt.host/protocol-key-of sym) (name sym)))
 
+;; deftype, defrecord, reify and extend-type/extend-protocol dispatch on names,
+;; not on a generated interface, so a head that names nothing at all used to
+;; expand anyway, its methods filed under a name no value ever carries: datahike's
+;; (defrecord DB ... data/EqualityPartition ...) loaded against a clojure.data
+;; with no such protocol (jolt-cad). The JVM resolves each head when it compiles
+;; the form, and this refuses what it would, with its messages:
+;;
+;;   - a bare name that is no protocol, var or class: "Unable to resolve symbol".
+;;     A bare name reaches a class only through an :import (jolt records any
+;;     import, modelled or not) or the default imports (all of which jolt
+;;     models), so this costs no program the JVM loads.
+;;   - ns/name whose namespace half is no alias or loaded namespace: "No such
+;;     namespace"; one that is, lacking the var: "No such var". The latter only
+;;     where the form runs as it compiles, as the analyzer reports a missing
+;;     qualified var (jolt.host/late-bound-namespace?).
+;;
+;; A dotted, unqualified name (java.util.RandomAccess, clojure.lang.IFn, a
+;; protocol's class spelling) stays accepted whether or not jolt models the
+;; class. The JVM would throw ClassNotFoundException for one that does not exist,
+;; but jolt cannot tell an interface it does not model from one that is not
+;; there, and libraries name unmodelled JVM interfaces routinely; their methods
+;; then answer by name, as they always have. *allow-unresolved-vars* lifts the
+;; check, as it does for any other reference.
+(defn- check-impl-head [sym]
+  (when (and (symbol? sym)
+             (not (jolt.host/protocol-key-of sym))
+             (not (jolt.host/allow-unresolved-vars?))
+             (not (try (clojure.core/resolve sym) (catch Throwable _ nil))))
+    (let [ns-part (namespace sym)
+          fail (fn [kind msg extra]
+                 (throw (ex-info msg (merge {:jolt.error/kind kind
+                                             :jolt.error/type :analysis-error
+                                             :jolt.error/symbol (str sym)
+                                             :jolt.error/ns (str *ns*)}
+                                            extra))))]
+      (if (nil? ns-part)
+        (when-not (some #{\.} (name sym))
+          (fail :analyze/unresolved-symbol
+                (str "Unable to resolve symbol: " (name sym) " in this context")
+                {:jolt.error/suggestions []}))
+        (let [target (or (get (ns-aliases *ns*) (symbol ns-part))
+                         (find-ns (symbol ns-part)))]
+          (cond
+            (nil? target)
+            (fail :analyze/unknown-namespace (str "No such namespace: " ns-part)
+                  {:jolt.error/namespace ns-part})
+            (not (jolt.host/late-bound-namespace? nil (str (ns-name target))))
+            (fail :analyze/no-such-var (str "No such var: " sym)
+                  {:jolt.error/namespace (str (ns-name target))})))))))
+
+;; The head as protocol-key files it, once check-impl-head has let it through.
+(defn- checked-protocol-key [sym]
+  (check-impl-head sym)
+  (protocol-key sym))
+
 ;; instance? stays a MACRO: jolt class names (and host-shim class names registered
 ;; via __register-class-ctor!) don't uniformly evaluate to values, so a bare
 ;; class-name symbol is passed QUOTED to the ctx-capturing checker. A LIST in type
@@ -796,7 +851,7 @@
 (declare distinct) ; 40-lazy.clj; a defmacro body may reach ahead, a defn may not
 (defn- inline-impl-registrations [tname by-name groups]
   (mapcat (fn [g]
-            (let [proto (protocol-key (first g))
+            (let [proto (checked-protocol-key (first g))
                   names (distinct (map (fn [spec] (name (first spec))) (rest g)))]
               (cons `(register-inline-protocol! ~(name tname) ~proto)
                     (map (fn [nm]
@@ -1082,7 +1137,9 @@
   ;; (extend-type T P1 (m1 [_] ..) P2 (m2 [_] ..)) — a bare symbol switches the
   ;; current protocol (like reify), so multiple protocols extend in one form.
   ;; tsym may be a symbol/nil (name resolved at compile time) or a computed class
-  ;; expression like (Class/forName "[B") — bind its runtime name once.
+  ;; expression like (Class/forName "[B") — bind its runtime name once. A type
+  ;; symbol naming nothing is refused as a protocol head is (check-impl-head).
+  (check-impl-head tsym)
   (let [literal? (or (nil? tsym) (symbol? tsym))
         tn (gensym "tname")
         tref (if literal? (if (nil? tsym) "nil" (name tsym)) tn)
@@ -1092,7 +1149,7 @@
                    forms
                    (let [x (first items)]
                      (if (symbol? x)
-                       (recur (rest items) (protocol-key x) forms)
+                       (recur (rest items) (checked-protocol-key x) forms)
                        (recur (rest items) proto
                               (conj forms
                                     `(register-method ~tref ~proto ~(name (first x))
@@ -1257,7 +1314,7 @@
     ;; reify class: a protocol redefined after that is not the one the site
     ;; implements (records-dispatch.ss reify-site-shape)
     `(make-reified-at
-       (jolt.host/load-time-value (jolt.host/reify-site-shape [[~@order] [~@(map protocol-key protos)] ~cls]))
+       (jolt.host/load-time-value (jolt.host/reify-site-shape [[~@order] [~@(map checked-protocol-key protos)] ~cls]))
        ~@(map (fn [k] `(fn ~@(map (fn [x] `(~(vary-meta (nth x 1) assoc :jolt/type-method true :jolt/objx cls) ~@(method-recur-body (nth x 1) (body-sym-names (drop 2 x)) (drop 2 x))))
                                   (get methods k))))
               order))))
@@ -1331,7 +1388,7 @@
                                      ~ctor ~m)
                          `(reduce-kv assoc ~ctor ~m)))))
        ~@(mapcat (fn [g]
-                   (let [proto (protocol-key (first g))
+                   (let [proto (checked-protocol-key (first g))
                          names (distinct (map (fn [spec] (name (first spec))) (rest g)))]
                      (cons `(register-inline-protocol! ~(name name-sym) ~proto)
                            (map (fn [nm]
