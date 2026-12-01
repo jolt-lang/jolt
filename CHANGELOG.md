@@ -51,6 +51,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`Objects/checkIndex` through an imported `Objects` wrapped a long to an
+  int.** After `(import 'java.util.Objects)`, `(Objects/checkIndex 5000000000
+  6000000000)` returned 705032704, and an index past `Integer/MAX_VALUE` could
+  pass the bounds check, because the short name never reached the long
+  overload. It now behaves like `java.util.Objects/checkIndex`, as the JVM does.
+
 - **`eval` from fibers or several threads at once no longer crashes.** An
   expansion interleaved with another, by a fiber preempted partway through
   one or by two threads at once, faulted later with "invalid memory
