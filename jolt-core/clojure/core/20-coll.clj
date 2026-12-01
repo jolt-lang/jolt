@@ -440,21 +440,25 @@
 (defn isa?
   ([child parent] (isa? (deref global-hierarchy) child parent))
   ([h child parent]
-   (or (= child parent)
-       ;; JVM class assignability (Object root + modeled clojure.lang/java.* ancestry),
-       ;; so a class-keyed multimethod / (isa? (class x) C) dispatches like the JVM.
-       (jolt.host/class-isa? child parent)
-       (contains? (get (get h :ancestors) child #{}) parent)
-       ;; a hierarchy relationship established on one of a class's supers
-       (and (class-tag? child)
-            (some (fn [s] (contains? (get (get h :ancestors) s #{}) parent))
-                  (jolt.host/class-supers child)))
-       (and (vector? parent) (vector? child)
-            (= (count parent) (count child))
-            (loop [ret true i 0]
-              (if (or (not ret) (= i (count parent)))
-                ret
-                (recur (isa? h (nth child i) (nth parent i)) (inc i))))))))
+   (let [anc (get h :ancestors)]
+    (or (= child parent)
+        ;; JVM class assignability (Object root + modeled clojure.lang/java.* ancestry),
+        ;; so a class-keyed multimethod / (isa? (class x) C) dispatches like the JVM.
+        (jolt.host/class-isa? child parent)
+        (contains? (get anc child #{}) parent)
+        ;; a hierarchy relationship established on one of a class's supers. None
+        ;; can be when the hierarchy derives nothing, as the global one usually
+        ;; doesn't: print-method's lookup asks this of every class it sees.
+        (and (seq anc)
+             (class-tag? child)
+             (some (fn [s] (contains? (get anc s #{}) parent))
+                   (jolt.host/class-supers child)))
+        (and (vector? parent) (vector? child)
+             (= (count parent) (count child))
+             (loop [ret true i 0]
+               (if (or (not ret) (= i (count parent)))
+                 ret
+                 (recur (isa? h (nth child i) (nth parent i)) (inc i)))))))))
 
 (defn parents
   ([tag] (parents (deref global-hierarchy) tag))
