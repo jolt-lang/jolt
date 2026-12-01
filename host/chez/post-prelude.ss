@@ -16,12 +16,15 @@
 
 (define jolt-assoc-in-original
   (capture-optional-guard-procedure "clojure.core" "assoc-in"))
+(define (jolt-assoc-in-root? f) (eq? f jolt-assoc-in-original))
 
 ;; Guard the linked root read at each scalar update site. The update guard
 ;; and the memo run on every loop write, so they are spliced (as
 ;; jolt-identical? is) rather than called.
 (define jolt-loop-map-standard-update
   (capture-optional-guard-procedure "clojure.core" "update"))
+;; jolt.passes.edit-chains' entry test for a chain with an update step.
+(define (jolt-update-root? f) (eq? f jolt-loop-map-standard-update))
 (define-syntax jolt-loop-map-update?
   (syntax-rules ()
     ((_ f) (eq? f jolt-loop-map-standard-update))))

@@ -1075,13 +1075,6 @@
         (make-hnode 0 (hamt-sll 1 bi) (vector (nest-bucket (fx+ shift 5) b h k v)))
         (make-hnode (hamt-sll 1 ni) (hamt-sll 1 bi) (vector k v b)))))
 
-(define (hcoll-assoc child entry k v added)
-  (cond ((not entry)
-         (set-box! added #t)
-         (make-hcoll (hcoll-hash child) (append (hcoll-alist child) (list (cons k v)))))
-        ((eq? (cdr entry) v) child)
-        (else (make-hcoll (hcoll-hash child) (alist-replace entry v (hcoll-alist child))))))
-
 ;; Answers the node ITSELF when the key is present with that very value — the
 ;; reference's `if(val == valOrNode) return this` — so pmap-assoc can hand the
 ;; caller's map back untouched (the eq? test at the root), the way both
@@ -2547,6 +2540,36 @@
   (or (jolt-nil? m)
       (and (pmap? m) (not (hnode? (pmap-root m)))
            (fx<=? (fx+ (pmap-cnt m) n) (if kw? array-map-limit-kw array-map-limit)))))
+
+;; Whether a hash-mode lookup or insert of a key hashing to h compares with,
+;; or rehashes beside, only stable stored keys. A bucket is compared whole
+;; whatever its hash (node-get), so all its keys must be stable.
+(define (hnode-edit-safe? node shift h)
+  (let* ((bit (hamt-bitpos h shift)) (dm (hnode-dmap node)) (arr (hnode-arr node)))
+    (if (not (hamt=? 0 (hamt-and dm bit)))
+        (stable-hamt-key? (vector-ref arr (fx* 2 (hamt-arr-index dm bit))))
+        (let ((nm (hnode-nmap node)))
+          (or (hamt=? 0 (hamt-and nm bit))
+              (let ((b (vector-ref arr (hamt-branch-slot arr nm bit))))
+                (if (hnode? b)
+                    (hnode-edit-safe? b (fx+ shift 5) h)
+                    (let loop ((es (hcoll-alist b)))
+                      (or (null? es) (and (stable-hamt-key? (caar es)) (loop (cdr es))))))))))))
+
+;; Whether reading k from m and assoc'ing it there, among n new keys, runs no
+;; user code: k is stable, and m is nil, an array map with room for n more
+;; keys of k's kind, or a hash map whose keys beside k's slot are stable.
+;; Every key of one map is tested with the same n, so the strictest limit
+;; holds for all of them.
+(define (jolt-edit-key-safe? m k n)
+  (and (stable-hamt-key? k)
+       (or (jolt-nil? m)
+           (and (pmap? m)
+                (let ((root (pmap-root m)))
+                  (if (hnode? root)
+                      (hnode-edit-safe? root 0 (key-hash k))
+                      (fx<=? (fx+ (pmap-cnt m) n)
+                             (if (keyword-t? k) array-map-limit-kw array-map-limit))))))))
 
 (define (jolt-dissoc-throw coll)
   (jolt-throw (jolt-host-throwable "java.lang.ClassCastException"
