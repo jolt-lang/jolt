@@ -64,17 +64,21 @@
 ;; Before everything else that locks: jolt-with-mutex is a MACRO, so it has to be
 ;; defined before any file that uses it is loaded. It depends on nothing but Chez.
 (load "host/chez/locks.ss")
-;; Every expansion is a counted-lock region, so a fiber is never preempted inside
-;; one (the preempt handler waits it out, as for any lock). A fiber preempted
-;; while Chez's expander was expanding a macro faulted with an invalid memory
-;; reference: 200 fibers at the 100-tick quantum, each eval-ing a lambda that
-;; used jolt's arithmetic macros, lost about half of themselves to it, and none
-;; with the expansion held this way. Compiling and running stay preemptible;
-;; the expansion runs no user code, so nothing in it parks. Installed here,
-;; before rt.ss starts any thread, so every thread inherits it.
+;; One expansion at a time, under a counted lock. Chez's expander writes shared
+;; state as it goes, most of all the first time code names a macro, and an
+;; expansion that another one interleaved with faulted later with an invalid
+;; memory reference. Two ways to interleave, and the lock stops both:
+;;   - a fiber preempted partway through, and another fiber on the same carrier
+;;     thread expanding: 200 fibers at the 100-tick quantum each eval-ing a
+;;     lambda that used jolt's arithmetic macros lost about half of themselves;
+;;   - two threads expanding at once: rarer, about one fiber in a thousand once
+;;     preemption was ruled out, and none with expansions serialized.
+;; Compiling and running stay parallel and preemptible; the expansion runs no
+;; user code, so nothing under the lock parks or waits on another thread.
+;; Installed here, before rt.ss starts any thread, so every thread inherits it.
+(define jolt-expand-mutex (make-mutex))
 (sa-expand-around!
- (lambda (expansion)
-   (dynamic-wind (lambda () (jolt-locks-enter!)) expansion (lambda () (jolt-locks-exit!)))))
+ (lambda (expansion) (jolt-with-mutex jolt-expand-mutex (expansion))))
 (load "host/chez/fx-digits.ss")
 (load "host/chez/values.ss")
 (load "host/chez/hasheq.ss")

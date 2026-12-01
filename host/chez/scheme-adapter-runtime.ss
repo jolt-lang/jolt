@@ -1245,6 +1245,7 @@
 ;; Run every expansion in the process as (AROUND THUNK), THUNK doing the
 ;; expansion and answering its result. eval, compile, interpret, load and
 ;; compile-file all expand through (current-expand), so this wraps that, once.
+;; rt.ss makes AROUND hold a lock, so expansions run one at a time.
 ;; rt.ss installs it while it loads, before any other thread exists, and
 ;; fork-thread copies the creating thread's parameters, so every thread
 ;; expands through it. Contract: AROUND sees every expansion, and what the
