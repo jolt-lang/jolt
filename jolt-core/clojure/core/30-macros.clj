@@ -103,9 +103,11 @@
 ;;     import, modelled or not) or the default imports (all of which jolt
 ;;     models), so this costs no program the JVM loads.
 ;;   - ns/name whose namespace half is no alias or loaded namespace: "No such
-;;     namespace"; one that is, lacking the var: "No such var". The latter only
-;;     where the form runs as it compiles, as the analyzer reports a missing
-;;     qualified var (jolt.host/late-bound-namespace?).
+;;     namespace"; one that is, lacking the var: "No such var". Unlike a
+;;     qualified reference in code, which the analyzer may leave late-bound, a
+;;     head is read HERE: the key its methods are filed under is fixed as the
+;;     form expands, so a var that does not exist yet could never be the one
+;;     they dispatch on. jolt.host alone stays exempt, as everywhere.
 ;;
 ;; A dotted, unqualified name (java.util.RandomAccess, clojure.lang.IFn, a
 ;; protocol's class spelling) stays accepted whether or not jolt models the
@@ -137,7 +139,7 @@
             (nil? target)
             (fail :analyze/unknown-namespace (str "No such namespace: " ns-part)
                   {:jolt.error/namespace ns-part})
-            (not (jolt.host/late-bound-namespace? nil (str (ns-name target))))
+            (not= "jolt.host" (str (ns-name target)))
             (fail :analyze/no-such-var (str "No such var: " sym)
                   {:jolt.error/namespace (str (ns-name target))})))))))
 
