@@ -54,12 +54,17 @@
     (swap! (:captures state) assoc name
            {:binding (first binding) :origins (or (second binding) unknown)})))
 
+(defn- native-local [name] {:kind :literal :site [:native-local name]})
+
 (defn- walk-local [state node path env]
   (let [name (:name node)
         [binder origins :as binding] (get env name)]
     (note-capture! state name binding)
     (when binder (swap! (:uses state) assoc path binder))
-    (or origins unknown)))
+    (or origins
+        (when (and (nil? binding) (contains? (:native-locals state) name))
+          #{(native-local name)})
+        unknown)))
 
 (defn- letrec-scope [state bindings path env]
   (reduce-kv
@@ -262,24 +267,116 @@
           (reduced nil))))
     nil receiver))
 
+(defn- stable-map-site?
+  "A map built here whose keys are all scalar literals. Editing it with a
+  scalar literal key compares and hashes only those keys, so no user code
+  runs, even when it grows past an array map."
+  [state origin]
+  (let [{:keys [kind slots stable?]} (container state origin)]
+    (and (= :map kind) (or stable? (some? slots)))))
+
+(defn- native-candidate?
+  "Whether origin may be a native persistent map with scalar keys (see
+  stable-map-site?). Maps built here are; edit
+  results and loop slots are assumed so while walking and checked against
+  their receivers and recurs afterwards (analyze-facts retries without an
+  assumption that fails)."
+  [state origin]
+  (and (not (contains? (:non-native state) origin))
+       (case (:kind origin)
+         (:literal :allocation) (stable-map-site? state origin)
+         (:edit :loop-slot) true
+         :argument (contains? (:native-arguments state) (:binding origin))
+         false)))
+
+(defn- native-receiver? [state receiver]
+  (when (and (seq receiver) (every? #(native-candidate? state %) receiver))
+    (swap! (:assumed state) into receiver)
+    true))
+
+(defn- native-read
+  "A literal scalar key read from a possibly native map with no proven slot.
+  Such a get runs no user code. The value can be anything the map holds."
+  [state path mode receiver-path k]
+  (let [receiver (child-origins state receiver-path)]
+    (when (and (= mode :get) (native-receiver? state receiver))
+      (effect! state :read receiver)
+      (swap! (:reads state) assoc path {:key k})
+      unknown)))
+
 (defn- projection-call [state path mode receiver-path key-node fallback]
   (when (literal-key? key-node)
     (let [k (:val key-node)]
       (if-let [answer (projection state mode (child-origins state receiver-path) k fallback)]
         (do (effect! state :read (child-origins state receiver-path))
-            (when (some? (:present? answer)) (swap! (:projections state) assoc path answer))
+            (when (some? (:present? answer))
+              (swap! (:projections state) assoc path (assoc answer :key k)))
             (:origins answer))
-        nil))))
+        (native-read state path mode receiver-path k)))))
 
-(defn- reducer-edit [state path [receiver key value]]
-  ;; Only the scoped reducer query can install this native map receiver.
-  ;; Assoc can call out while comparing or hashing keys. Its result stores
-  ;; the supplied operands, and can reuse the receiver on a no-op. Track the
-  ;; new contents separately from the old version.
-  (effect! state :read receiver)
-  (opaque! state key)
-  (swap! (:containers state) assoc path {:children (join-origins key value)})
-  (join-origins receiver (site :reducer-edit path)))
+(defn- resolved-call? [node ns name n]
+  (let [f (:fn node)]
+    (and (= :invoke (:op node)) (= n (count (:args node)))
+         (= :var (:op f)) (= ns (:ns f)) (= name (:name f))
+         (not (or (:proto node) (:devirt-type node) (:prim-op node)))
+         (not (host/protocol-call-key nil ns name n)))))
+
+(defn- core-native-call? [node name n proc]
+  (let [{:keys [arity call fixed]} (get ops/op-registry name)]
+    (and (resolved-call? node "clojure.core" name n)
+         (= proc (get fixed n call)) (or (nil? arity) (arity n)))))
+
+(defn- intrinsic-call? [node name n]
+  (let [{:keys [call fixed]} (get ops/op-registry name)]
+    (core-native-call? node name n (get fixed n call))))
+
+(defn- map-edit-op
+  "assoc and dissoc reach their intrinsics. update reads clojure.core's root,
+  so a consumer has to guard that root before relying on the model."
+  [node]
+  (let [n (count (:args node))]
+    (cond
+      (intrinsic-call? node "assoc" n) :assoc
+      (and (>= n 2) (intrinsic-call? node "dissoc" n)) :dissoc
+      (and (>= n 3) (resolved-call? node "clojure.core" "update" n)) :update)))
+
+(defn- edit-key-indices [op n]
+  (case op
+    :assoc (range 1 n 2)
+    :dissoc (range 1 n)
+    :update [1]))
+
+(defn- map-edit
+  "Model assoc, dissoc or update on a possibly native map as value flow. With
+  scalar literal keys the edit runs no user code and cannot throw. The result
+  stores the new values and may be the receiver itself on a no-op. update
+  passes the old field and its extra operands to the updater, an opaque call
+  that never sees the map. The reducer query alone admits a computed key."
+  [state node path operands]
+  (when-let [op (map-edit-op node)]
+    (let [args (:args node)
+          n (count args)
+          receiver (nth operands 0)
+          computed? (= path (:reducer-edit-path state))
+          key-indices (edit-key-indices op n)]
+      (when (and (or computed? (every? #(literal-key? (nth args %)) key-indices))
+                 (native-receiver? state receiver))
+        (effect! state :read receiver)
+        (when computed? (doseq [i key-indices] (opaque! state (nth operands i))))
+        (let [stored (case op
+                       :assoc (reduce join-origins #{} (map #(nth operands %) (range 2 n 2)))
+                       :dissoc #{}
+                       ;; The updater's answer is stored; it can be anything.
+                       :update (do (opaque! state (reduce join-origins #{} (subvec operands 2)))
+                                   unknown))
+              stored (if computed?
+                       (reduce join-origins stored (map #(nth operands %) key-indices))
+                       stored)]
+          (swap! (:containers state) assoc path {:kind :edit :children stored})
+          (swap! (:edits state) assoc path
+                 {:op op :receiver receiver
+                  :keys (when-not computed? (mapv #(:val (nth args %)) key-indices))})
+          (join-origins receiver (site :edit path)))))))
 
 (defn- fixed-clause [node n]
   (some (fn [a] (when (and (not (:rest a)) (= n (count (:params a)))) a))
@@ -358,9 +455,8 @@
 
 (defn- invoke-origins [state node path operands]
   (when-not (or (:proto node) (:devirt-type node))
-    (cond
-      (= path (:reducer-edit-path state)) (reducer-edit state path operands)
-      :else
+    (or
+      (map-edit state node path operands)
       (let [f (:fn node)
             args (:args node)
             callee (child-origins state (conj path :fn))
@@ -409,6 +505,14 @@
           (:let :loop) (walk-let state node path env recur-params)
           :fn (walk-fn state node path env)
           :try (walk-try state node path env recur-params)
+          ;; Multiple values from an unmodeled producer: the names are unknown.
+          :let-values
+          (let [init (walk state (:init node) (conj path :init) env recur-params)]
+            (opaque! state init)
+            (walk state (:body node) (conj path :body)
+                  (reduce-kv (fn [env i name] (bind-local! state env name (conj path :names i) :values nil))
+                             env (vec (:names node)))
+                  recur-params))
           (let [child (fn [step] (child-origins state (conj path step)))
                 opaque-children
                 (fn []
@@ -474,10 +578,57 @@
                :recurrent (atom #{}) :remaining remaining
                :loops (atom {}) :recurs (atom {})
                :containers (atom {}) :closures (atom {}) :projections (atom {})
+               :edits (atom {}) :reads (atom {}) :assumed (atom #{})
                :effects (atom {}) :calls (atom {}) :fn-targets (atom {}) :active-fns []
                :record-classes record-classes}
         state (merge state options)]
+    ;; A caller-declared free local holds a native map literal: its contents
+    ;; are not modeled, and it may be shared outside this body.
+    (doseq [name (keys (:native-locals state))]
+      (swap! (:containers state) assoc [:native-local name] {:kind :map :stable? true :children unknown}))
     (assoc state :result (walk state body [] {} nil))))
+
+(defn- native-origins
+  "The greatest set of origins that hold native maps: maps built here or
+  declared by the caller, and edit results and loop slots whose receivers
+  and incoming values are all in the set. It is an invariant every edit and
+  recur preserves, so the largest such set is sound."
+  [state aliases]
+  (let [edits @(:edits state)
+        deps (fn [o] (case (:kind o)
+                       :edit (get-in edits [(:site o) :receiver])
+                       :loop-slot (get aliases (:site o) unknown)
+                       nil))
+        base? (fn [o] (case (:kind o)
+                        (:literal :allocation) (stable-map-site? state o)
+                        :argument (contains? (:native-arguments state) (:binding o))
+                        false))
+        candidates (loop [seen #{}
+                          pending (into (vec @(:assumed state))
+                                        (map (fn [p] {:kind :edit :site p}))
+                                        (keys edits))]
+                     (if-let [o (peek pending)]
+                       (if (contains? seen o)
+                         (recur seen (pop pending))
+                         (recur (conj seen o) (into (pop pending) (deps o))))
+                       seen))]
+    (loop [native candidates]
+      (let [kept (into #{} (filter (fn [o] (or (base? o)
+                                               (when-let [ds (deps o)]
+                                                 (every? native ds)))))
+                       native)]
+        (if (= kept native) native (recur kept))))))
+
+(defn- updater-contents
+  "Each update hands its updater an old field: anything a receiver version
+  holds. Those versions are the receiver origins and what flowed into them."
+  [state aliases contained]
+  (reduce-kv (fn [out _ {:keys [op receiver]}]
+               (if (= op :update)
+                 (reduce (fn [out o] (join-origins out (get contained (:site o) #{})))
+                         out (reachable receiver aliases nil))
+                 out))
+             #{} @(:edits state)))
 
 (defn- analyze-body [body record-classes options]
   (let [state (walk-body body record-classes (atom max-nodes) options)
@@ -496,7 +647,11 @@
                            (update edges p join-origins
                                    (join-origins (:returns c) (get-in c [:effects :opaque]))))
                          flow-edges closures)
-        immediate @(:effects state)
+        native (native-origins state aliases)
+        failed (into #{} (remove native) @(:assumed state))
+        _ (when (seq failed) (throw (ex-info "IR facts retry" {::non-native failed})))
+        immediate (update @(:effects state) :opaque (fnil join-origins #{})
+                          (updater-contents state aliases contained))
         published (reachable (into (:result state) (get immediate :opaque)) edges nil)
         effects (reduce (fn [effects {:keys [site kind]}]
                           (if (= :allocation kind)
@@ -506,8 +661,12 @@
         opaque (reachable (get effects :opaque #{}) edges nil)
         identity-observed (reachable (get effects :identity #{}) aliases nil)
         representation-observed (reachable (get effects :representation #{}) aliases nil)]
-    {:bindings @(:bindings state) :uses @(:uses state) :origins @(:origins state)
-     :recurrent @(:recurrent state)
+    {:root (:root state) :bindings @(:bindings state) :uses @(:uses state)
+     :origins @(:origins state) :recurrent @(:recurrent state)
+     :edits @(:edits state) :reads @(:reads state) :native native
+     :map-sites (into #{} (keep (fn [[p c]] (when (and (= :map (:kind c)) (or (:stable? c) (:slots c))) p)))
+                      @(:containers state))
+     :recurs @(:recurs state) :native-locals (:native-locals state)
      :calls @(:calls state) :aliases aliases :flow-edges flow-edges :escape-edges edges
      :contained contained :closures closures :projections @(:projections state)
      :published published :opaque opaque :identity identity-observed
@@ -520,12 +679,23 @@
                             ;; tag. The matching constructor is ambiguous.
                             (assoc classes class (when-not (contains? classes class) shape))))
                         {} (vals shapes))]
-    (try
-      (analyze-body body classes options)
-      (catch clojure.lang.ExceptionInfo e
-        ;; Unsupported layouts and exhausted budgets can hide uses of even
-        ;; the sites we already walked.
-        (if (::incomplete (ex-data e)) {} (throw e))))))
+    ;; An edit modeled on a receiver that turns out not to be a native map
+    ;; ran user code the walk didn't record. Walk again treating it as opaque.
+    (loop [non-native #{} attempts 0]
+      (let [answer (try
+                     (analyze-body body classes
+                                   (assoc options :root body :non-native non-native))
+                     (catch clojure.lang.ExceptionInfo e
+                       (let [data (ex-data e)]
+                         (cond
+                           ;; Unsupported layouts and exhausted budgets can hide
+                           ;; uses of even the sites we already walked.
+                           (::incomplete data) {}
+                           (::non-native data) data
+                           :else (throw e)))))]
+        (if-let [failed (::non-native answer)]
+          (if (< attempts 8) (recur (into non-native failed) (inc attempts)) {})
+          answer)))))
 
 (defn body-facts
   "Return facts for body in the given compilation unit. Request again after
@@ -669,49 +839,179 @@
         (contains? (:representation facts) origin) (conj :representation)))
     #{} (origins-at facts path)))
 
-(defn- resolved-call? [node ns name n]
-  (let [f (:fn node)]
-    (and (= :invoke (:op node)) (= n (count (:args node)))
-         (= :var (:op f)) (= ns (:ns f)) (= name (:name f))
-         (not (or (:proto node) (:devirt-type node) (:prim-op node)))
-         (not (host/protocol-call-key nil ns name n)))))
+;; --- Ownership --------------------------------------------------------------
+;;
+;; A version is one value of a map that a chain of edits threads through: a
+;; loop slot, a reducer's accumulator, or the result of an edit of one. A
+;; region owns its versions when nothing but that chain can see them: every
+;; use is a literal-key read, the receiver of a modeled edit, plain flow
+;; (a let, an if branch, a do's value), a recur, or the region's own value.
+;; Anything else, such as a test, a statement, an operand, a capture or a
+;; store, uses the version as an object. The proof is about object identity
+;; and visibility, not representation; native-map-at answers that.
 
-(defn- core-native-call? [node name n proc]
-  (let [{:keys [arity call fixed]} (get ops/op-registry name)]
-    (and (resolved-call? node "clojure.core" name n)
-         (= proc (get fixed n call)) (or (nil? arity) (arity n)))))
+(defn- version-closure [facts seeds]
+  (let [edits (:edits facts)]
+    (loop [versions seeds]
+      (let [more (reduce-kv (fn [out p {:keys [receiver]}]
+                              (if (intersect? receiver out) (conj out {:kind :edit :site p}) out))
+                            versions edits)]
+        (if (= more versions) versions (recur more))))))
 
-(defn- references-binding? [facts node path binding]
-  (or (= binding (binding-at facts path))
-      ;; Include image captures even when no corresponding :local remains.
-      (some #(= binding (:binding %)) (vals (get-in facts [:closures path :captures])))
-      (ir/reduce-ir-children-with-path
-        (fn [seen child p] (or seen (references-binding? facts child p binding)))
-        false node path)))
+(defn- carries? [facts versions path]
+  (intersect? (get (:origins facts) path) versions))
 
-(defn- private-reducer-step? [callback edit edit-path]
-  (let [facts (analyze-facts callback {} {:reducer-edit-path edit-path})
-        binding [:arities 0 :params 0]
-        receiver (conj edit-path :args 0)]
-    (and (= binding (binding-at facts receiver))
-         ;; Assoc itself reads the receiver and a no-op can return that same
-         ;; version. A reference retained *inside* the result is observable
-         ;; in a later step, so :return-contains is disqualifying.
-         (= #{:read :return-alias} (get-in (call-summary-at facts edit-path) [:arguments 0]))
-         (empty? (observations-at facts receiver))
-         ;; No additional reference, even in an effect-free read or in a
-         ;; closure passed to an opaque transform.
-         (not (references-binding? facts (get-in edit [:args 1]) (conj edit-path :args 1) binding))
-         (not (references-binding? facts (get-in edit [:args 2]) (conj edit-path :args 2) binding)))))
+(defn- child-role [facts parent ppath cpath]
+  (let [step (nth cpath (count ppath))]
+    (case (:op parent)
+      :let (if (or (= :body step) (not (:letrec parent))) :flow :object)
+      ;; A nested loop's slot is a different variable.
+      :loop (if (= :body step) :flow :object)
+      :let-values (if (= :body step) :flow :object)
+      :if (if (= :test step) :object :flow)
+      :do (if (= :ret step) :flow :object)
+      :invoke (if (and (= :args step) (= 0 (nth cpath (inc (count ppath)))))
+                (cond (or (contains? (:projections facts) ppath)
+                          (contains? (:reads facts) ppath)) :read
+                      (contains? (:edits facts) ppath) :edit
+                      :else :object)
+                :object)
+      :recur [:recur (get-in facts [:recurs ppath :loop]) (nth cpath (inc (count ppath)))]
+      :object)))
 
-(defn- native-map-source? [unit body path]
-  (or (= :map (:op (get-in body path)))
-      (let [origins (origins-at (body-facts unit body) path)]
-        (and (seq origins)
-             (every? (fn [{:keys [kind site]}]
-                       (and (#{:literal :allocation} kind)
-                            (= :map (:op (get-in body site)))))
-                     origins)))))
+(defn- captures-versions? [facts versions path]
+  (or (some #(intersect? (:origins %) versions)
+            (vals (get-in facts [:closures path :captures])))
+      (some (fn [[p origins]]
+              (and (> (count p) (count path)) (= path (subvec p 0 (count path)))
+                   (intersect? origins versions)))
+            (:origins facts))))
+
+(defn- version-uses
+  "Every use of versions inside the region at region-path, as {path role}, or
+  nil when one uses a version as an object. The region's own value is :exit."
+  [facts region-path versions]
+  ;; nil marks a failed walk; the child fold carries it to the end.
+  (letfn [(visit [uses node path]
+            (cond
+              (nil? uses) nil
+              (contains? #{:fn :try :load-time-value} (:op node))
+              (when-not (captures-versions? facts versions path) uses)
+              :else
+              (ir/reduce-ir-children-with-path
+                (fn [uses child cpath]
+                  (when uses
+                    (if (carries? facts versions cpath)
+                      (let [role (child-role facts node path cpath)]
+                        (when-not (= :object role)
+                          (visit (assoc uses cpath role) child cpath)))
+                      (visit uses child cpath))))
+                uses node path)))]
+    (when-let [root (:root facts)]
+      (visit (cond-> {} (carries? facts versions region-path) (assoc region-path :exit))
+             (get-in root region-path) region-path))))
+
+(defn- native? [facts origin]
+  (or (contains? (:native facts) origin)
+      (and (contains? #{:literal :allocation} (:kind origin))
+           (contains? (:map-sites facts) (:site origin)))))
+
+(defn native-map-at
+  "Prove that the value at path is always a native persistent map whose keys
+  are all scalars: built in this body with literal keys, declared by the
+  caller, or an edit or loop slot only ever holding one. Returns {:origins ...}, or nil when a consumer must guard
+  with pmap? at run time instead."
+  [facts path]
+  (let [origins (get (:origins facts) path)]
+    (when (and (seq origins) (every? #(native? facts %) origins))
+      {:origins origins})))
+
+(defn- map-layout
+  "The keyword keys of a native map literal, in order, when it is the only
+  origin at path and fits an array map."
+  [facts path]
+  (let [origins (get (:origins facts) path)
+        origin (first origins)]
+    (when (and (= 1 (count origins)) (native? facts origin))
+      (if-let [[_ name] (when (= :native-local (first (:site origin))) (:site origin))]
+        (get (:native-locals facts) name)
+        (let [node (get-in (:root facts) (:site origin))
+              ks (map first (:pairs node))]
+          (when (and (= :map (:op node)) (<= 1 (count ks) 8)
+                     (every? #(and (= :const (:op %)) (keyword? (:val %))) ks)
+                     (apply distinct? (map :val ks)))
+            (mapv :val ks)))))))
+
+(defn owned-at
+  "Prove that the region at region-path owns the versions grown from seeds.
+  Returns {:uses {path role} :edits {path edit} :reads {path read} :guard g}
+  or nil. A role is :exit, :flow, :read, :edit, or [:recur loop-path index];
+  the consumer decides which recurs and edit shapes it can lower. An edit
+  is {:op :assoc|:dissoc|:update :keys [...]} (keys nil when computed). :guard
+  is {:root [\"clojure.core\" \"update\"]} when an update was modeled: the
+  model holds only while that root is the standard one.
+
+  Versions are not proven native maps unless the seeds are; ask
+  native-map-at. The proof assumes one-shot control (see the ns doc)."
+  [facts region-path seeds]
+  (when (every? #(native? facts %) seeds)
+    (let [versions (version-closure facts seeds)]
+      (when-let [uses (version-uses facts region-path versions)]
+        (let [edits (into {} (keep (fn [[p role]]
+                                     (when (= :edit role)
+                                       (let [edit-path (pop (pop p))]
+                                         [edit-path (dissoc (get (:edits facts) edit-path) :receiver)]))))
+                          uses)
+              ;; An edit of a version and of some other map is a merge the
+              ;; chain can't own.
+              mixed? (some (fn [[p _]] (not-every? versions (get-in facts [:edits p :receiver]))) edits)]
+          (when-not mixed?
+            {:uses uses :edits edits
+             :reads (into {} (keep (fn [[p role]]
+                                     (when (= :read role)
+                                       (let [read-path (pop (pop p))]
+                                         [read-path (get (:reads facts) read-path
+                                                         (get (:projections facts) read-path))]))))
+                          uses)
+             :guard (when (some #(= :update (:op (val %))) edits)
+                      {:root ["clojure.core" "update"]})}))))))
+
+(defn loop-slot-proof
+  "Prove that loop slot i of the loop at loop-path holds a private fixed-key
+  array map: it starts as a keyword-keyed map literal, every version is
+  owned by the loop body (see owned-at), and each recur carrying one feeds
+  it back to the same slot. Adds :layout, the literal's keys in order.
+  Fields, edit shapes and the update guard are the consumer's to check."
+  [facts loop-path i]
+  (let [binder (into loop-path [:bindings i 0])
+        slot {:kind :loop-slot :site binder}]
+    (when-let [layout (map-layout facts (into loop-path [:bindings i 1]))]
+      (when-let [proof (owned-at facts loop-path #{slot})]
+        (when (every? (fn [[_ role]]
+                        (or (keyword? role)
+                            (= role [:recur loop-path i])))
+                      (:uses proof))
+          (assoc proof :layout layout))))))
+
+(defn region-facts
+  "Facts for body with caller assumptions, uncached. :native-locals maps
+  a free local's name to the keyword keys of the native map literal it is
+  bound to outside body."
+  [unit body options]
+  (if @(:debug-locals? unit)
+    {}
+    (analyze-facts body (:record-shapes @(:config unit)) options)))
+
+(defn- private-reducer-step? [callback edit-path]
+  ;; The driver hands the step a map it built (the seed or a previous step's
+  ;; answer), and the step's only use of it is the edit it returns. A key or
+  ;; value that reads or retains the accumulator, even inside a closure, is
+  ;; an object use. A no-op edit returning that same version is still owned.
+  (let [param [:arities 0 :params 0]
+        facts (analyze-facts callback {} {:reducer-edit-path edit-path
+                                          :native-arguments #{param}})
+        proof (owned-at facts edit-path #{{:kind :argument :binding param}})]
+    (= {edit-path :exit (conj edit-path :args 0) :edit} (:uses proof))))
 
 (defn reducer-confinement-at
   "Prove private intermediate accumulator versions at a reduce-kv call in
@@ -767,8 +1067,9 @@
                       (not (or (:name callback) (:once callback)))
                       (core-native-call? edit "assoc" 3 "jolt-assoc3")
                       (= :local (:op (get-in edit [:args 0])))
-                      (private-reducer-step? callback edit edit-path))
+                      (private-reducer-step? callback edit-path))
              {:driver :native-map-reduce-kv
               :step (into (conj path :args 0) edit-path)
-              :guard (when-not (native-map-source? unit body (conj path :args 2))
+              :guard (when-not (or (= :map (:op (get-in body (conj path :args 2))))
+                                   (native-map-at (body-facts unit body) (conj path :args 2)))
                        {:predicate "pmap?" :argument 2})})))))))

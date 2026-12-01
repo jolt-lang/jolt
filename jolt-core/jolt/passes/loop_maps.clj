@@ -4,9 +4,13 @@
   and an ordinary fallback lane for runtime update redefinitions."
   (:require [jolt.host :refer [seed-callable?]]
             [jolt.ir :as ir :refer [map-ir-children reduce-ir-children distinct-const-keys?]]
+            [jolt.passes.facts :as facts]
             [jolt.passes.fold :refer [kw-callee?]]
             [jolt.passes.inline :refer [fresh lookup-key any-binding-named?]]))
 
+;; Which slots qualify is jolt.passes.facts/loop-slot-proof's answer: the loop
+;; owns every version, so no one else can tell the map was never built. This
+;; pass checks only what it can lower: fields, edit shapes, binding scope.
 ;; Fixed-field loop state. The version is the seed until the first effective
 ;; write and false after it; an exit returns the seed or builds a fresh map.
 ;; Re-entering a continuation is covered by jolt.passes.facts's policy.
@@ -103,8 +107,11 @@
       (reject-loop-map! state node)
 
       (= :let (:op node)) (rewrite-loop-let node state rewrite-loop-value)
-      ;; These regions can capture the old binding or have their own recur.
-      (contains? #{:fn :loop :try :load-time-value} (:op node))
+      ;; The ownership proof rules out a version inside a closure, try or
+      ;; load-time value, so nothing there needs rewriting.
+      (contains? #{:fn :try :load-time-value} (:op node)) node
+      ;; A nested loop has its own recur; this rewrite doesn't follow it.
+      (= :loop (:op node))
       (if (references-loop-name? node (into aliases (:retired state)))
         (reject-loop-map! state node)
         node)
@@ -293,6 +300,19 @@
       (recur (fresh prefix))
       candidate)))
 
+(defn- slot-layout
+  "The fixed keys of loop slot i, when facts prove the loop owns its versions
+  and every read and edit stays on those keys. Edit shapes are checked as
+  the rewrite meets them."
+  [loop-facts i]
+  (when-let [{:keys [layout edits reads]} (facts/loop-slot-proof loop-facts [] i)]
+    (let [fields (set layout)]
+      (when (and (every? (fn [[_ {:keys [op keys]}]]
+                           (and (contains? #{:assoc :update} op) (every? fields keys)))
+                         edits)
+                 (every? (fn [[_ {:keys [key]}]] (contains? fields key)) reads))
+        layout))))
+
 (defn- scalar-loop-binding-eligible? [binds i name ks projection]
   (let [later (subvec binds (inc i))]
     (and ks (every? (set ks) (:keys projection))
@@ -326,11 +346,13 @@
 
 (defn- scalar-loop-map [node layouts projection]
   (let [binds (:bindings node)]
-    (loop [i 0 layouts layouts]
-      (when-let [[name init] (get binds i)]
-        (let [ks (fixed-map-keys init layouts)]
-          (or (try-scalar-loop-binding node binds i name init ks projection)
-              (recur (inc i) (if ks (assoc layouts name ks) (dissoc layouts name)))))))))
+    ;; A slot can only start as a map literal, here or bound outside.
+    (when (some (fn [[_ init]] (or (= :map (:op init)) (= :local (:op init)))) binds)
+      (let [loop-facts (facts/region-facts (unit) node {:native-locals layouts})]
+        (loop [i 0]
+          (when-let [[name init] (get binds i)]
+            (or (try-scalar-loop-binding node binds i name init (slot-layout loop-facts i) projection)
+                (recur (inc i)))))))))
 
 (defn- loop-destructuring
   "Match the map destructurer's sequence coercion and consecutive fixed reads.
