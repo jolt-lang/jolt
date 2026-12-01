@@ -104,8 +104,12 @@
 ;;     models), and the short name of any class jolt registers or deftype it
 ;;     has seen (Map, StringWriter: the implicit imports, which the analyzer
 ;;     also lets a bare reference reach). So this costs no program the JVM loads.
-;;   - ns/name whose namespace half is no alias or loaded namespace: "No such
-;;     namespace"; one that is, lacking the var: "No such var". Unlike a
+;;   - ns/name whose namespace half is an undotted name that is no alias or
+;;     loaded namespace: "No such namespace". A DOTTED namespace that is not
+;;     loaded is let through: the JVM loads some at startup that jolt loads on
+;;     demand (data.priority-map names clojure.core.protocols/IKVReduce with no
+;;     require), and such a head keeps its bare name, the host interface's tag,
+;;     as before. One that is loaded, lacking the var: "No such var". Unlike a
 ;;     qualified reference in code, which the analyzer may leave late-bound, a
 ;;     head is read HERE: the key its methods are filed under is fixed as the
 ;;     form expands, so a var that does not exist yet could never be the one
@@ -138,10 +142,10 @@
         (let [target (or (get (ns-aliases *ns*) (symbol ns-part))
                          (find-ns (symbol ns-part)))]
           (cond
-            (nil? target)
+            (and (nil? target) (not (some #{\.} ns-part)))
             (fail :analyze/unknown-namespace (str "No such namespace: " ns-part)
                   {:jolt.error/namespace ns-part})
-            (not= "jolt.host" (str (ns-name target)))
+            (and target (not= "jolt.host" (str (ns-name target))))
             (fail :analyze/no-such-var (str "No such var: " sym)
                   {:jolt.error/namespace (str (ns-name target))})))))))
 
