@@ -35,8 +35,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   source compiled every top-level `defn` as it loaded, and most of them are
   never called in that run. Now a fn def is compiled on its first call
   instead, and one nothing calls is never compiled (#1820). Cold loads take
-  7-23% less CPU: rewrite-clj 5.4 to 4.6 s, malli 5.6 to 4.8 s, honeysql 2.0
-  to 1.5 s. Warm loads from the AOT cache, `jolt build` binaries and the
+  7-23% less CPU: rewrite-clj 5.4 to 4.6 s, malli 5.6 to 4.8 s, honeysql 4.7
+  to 3.6 s. Warm loads from the AOT cache, `jolt build` binaries and the
   cache files themselves are unchanged. Arity, `apply`, metadata, printing,
   exceptions and backtraces behave the same, and the def's constants (a
   protocol call site's snapshot of its protocol among them) are still bound as
