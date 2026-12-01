@@ -115,6 +115,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   from literal keys needs no check. Any other receiver is tested once on entry,
   and a hash map, record, sorted map or custom type takes the original steps,
   each at its original place. Operands still run once, in source order.
+- **Sibling `assoc-in` chains moved to the same compiler pass.** Nested
+  `assoc-in` calls whose literal paths have one length now descend once and
+  rebuild each shared ancestor once, through ordinary `get` and `assoc`. Path
+  keys may be keyword, fixnum or char literals or locals, the paths may fork
+  at any depth, and the values may be any expression (before, each had to be
+  a local or a constant): 1.15x to 1.3x faster than the fusion this replaces,
+  and 4.3x for a chain with call values, which did not fuse before. A guard
+  at entry checks the `assoc-in` root and every map on the paths. A miss runs
+  the original calls in place. The guarded runtime walk in
+  `host/chez/assoc-in.ss` is gone. String, symbol and UUID keys no longer
+  fuse, and a hash map on the path is about 18% slower than the old walk
+  (580ns vs 490ns), still 1.6x faster than unfused.
 
 ## [0.8.32] - 2026-11-29
 
