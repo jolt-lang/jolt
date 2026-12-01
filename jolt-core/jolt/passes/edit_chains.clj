@@ -1,10 +1,16 @@
 (ns jolt.passes.edit-chains
   "Straight-line edit chains on one map. (assoc (assoc m k1 v1) k2 v2)
-  evaluates m, k1, v1, edits, then k2, v2 and edits again. When neither edit
-  can run user code or throw, the operands may all run first and the edits
-  land together: the pairs in one multi-pair assoc, which on an array map
-  copies once, or sibling assoc-in paths under one descent of their shared
-  prefix, which copies each ancestor once.
+  evaluates m, k1, v1, edits, then k2, v2 and edits again. When no edit can
+  run user code or throw, the edits may wait while later operands run, and
+  land together: assoc, dissoc and update steps on distinct keys as one
+  multi-pair assoc and one multi-key dissoc, which on an array map copy once
+  each, or sibling assoc-in paths under one descent of their shared prefix,
+  which copies each ancestor once.
+
+  An update's updater is user code, so it still runs at its step's place. Its
+  argument is the base map's value for the key, since no earlier step of a
+  chain over distinct keys touched it. update is a var, so a chain with one
+  tests update's root at entry, like assoc-in's below.
 
   That holds when every key is a keyword, fixnum or char and every map the
   chain edits is nil, an array map with room for its new keys, or (for
@@ -61,11 +67,13 @@
 
 (defn- lower
   "One chain as sequential bindings. Each step is {:values [[node path] ...]
-  :call (fn [prev reads] node)}: its operands, bound in order, and its
-  original call over the previous map and those reads. entry, given the base
-  local, answers {:binds :ok} for the guard, or nil when the fused form is
-  proven. fused builds the edited map from the guard's answer and every
-  step's reads."
+  :call (fn [prev reads] node) :fast (fn [m reads] node)}: its operands,
+  bound in order; its original call over the previous map and those reads;
+  and, optionally, a value the fused form needs computed at the step's own
+  place (an updater's call). entry, given the base local, answers {:binds
+  :ok} for the guard, or nil when the fused form is proven. fused builds the
+  edited map from the guard's answer, the base and each step's
+  {:reads :fast}."
   [head base steps entry fused rewrite]
   (let [fresh-name (namer head)
         m (fresh-name)
@@ -74,11 +82,15 @@
         last-i (dec (count steps))
         [binds reads prev]
         (reduce
-          (fn [[binds reads prev] [i {:keys [values call]}]]
+          (fn [[binds reads prev] [i {:keys [values call fast]}]]
             (let [named (mapv (fn [[v p]] [(fresh-name) (rewrite v p)]) values)
                   step-reads (mapv (comp ir/local first) named)
                   binds (into binds named)
-                  reads (conj reads step-reads)]
+                  fast-name (when fast (fresh-name))
+                  binds (cond-> binds
+                          fast (conj [fast-name (let [v (fast (ir/local m) step-reads)]
+                                                  (if fast? (ir/if-node fast? v (ir/const nil)) v))]))
+                  reads (conj reads {:reads step-reads :fast (some-> fast-name ir/local)})]
               (if (and fast? (< i last-i))
                 ;; The miss lane performs this step now, before the next
                 ;; step's operands, exactly where the original did.
@@ -90,55 +102,124 @@
           (map-indexed vector steps))
         built (fused guard (ir/local m) reads)
         body (if fast?
-               (ir/if-node fast? built ((:call (peek steps)) prev (peek reads)))
+               (ir/if-node fast? built ((:call (peek steps)) prev (:reads (peek reads))))
                built)]
     (ir/let-node (-> [[m base]] (into (:binds guard)) (into binds)) body)))
 
-(defn- grouped-assoc
-  "One assoc per max-group pairs, nested in order, as head's call."
-  [head m pairs]
-  (reduce (fn [acc group] (with-args head (into [acc] cat group)))
-          m (partition-all max-group pairs)))
+(defn- grouped
+  "One call of core function nm per max-group groups of args, nested in order."
+  [nm m groups]
+  (reduce (fn [acc group] (core-invoke nm (into [acc] cat group)))
+          m (partition-all max-group groups)))
 
-;; --- assoc ------------------------------------------------------------------
+;; --- assoc, dissoc and update -----------------------------------------------
 
-(defn- assoc-step? [node]
-  (and (= :assoc (facts/map-edit-op node))
-       (every? stable-key? (take-nth 2 (rest (:args node))))))
+(defn- update-root [node]
+  (let [link (seed-callable? nil "clojure.core" "update" (count (:args node)))]
+    (when (string? link) (assoc (:fn node) :loop-map-procedure link))))
 
-(defn- assoc-chain
-  "Steps innermost first as [node path], and the base path, for the assoc
-  chain headed at path; nil unless it has two steps over distinct keys."
+(defn- edit-step
+  "{:op :keys} for an assoc, dissoc or update of literal keyword, fixnum or
+  char keys, or nil. An update needs its root linked, to test it at entry."
+  [node]
+  (when-let [op (facts/map-edit-op node)]
+    (let [args (:args node)
+          ks (case op
+               :assoc (take-nth 2 (rest args))
+               :dissoc (rest args)
+               :update [(second args)])]
+      (when (and (seq ks) (every? stable-key? ks)
+                 (or (not= op :update) (update-root node)))
+        {:op op :keys (vec ks)}))))
+
+(defn- copies
+  "How many copies the fused form makes: one per max-group keys added, and
+  one per max-group keys dissoc'd."
+  [steps]
+  (let [n (fn [pred] (count (mapcat (fn [[_ _ {:keys [op keys]}]] (when (pred op) keys)) steps)))
+        groups (fn [k] (quot (+ k (dec max-group)) max-group))]
+    (+ (groups (n #{:assoc :update})) (groups (n #{:dissoc})))))
+
+(defn- edit-chain
+  "Steps innermost first as [node path step], and the base path, for the
+  edit chain headed at path; nil unless it has two steps over distinct keys
+  and fusing saves a copy. A dissoc beside an assoc still copies twice."
   [node path]
   (loop [n node p path steps ()]
-    (if (assoc-step? n)
-      (recur (first (:args n)) (conj p :args 0) (conj steps [n p]))
-      (let [ks (mapcat (fn [[s _]] (map :val (take-nth 2 (rest (:args s))))) steps)]
-        (when (and (>= (count steps) 2) (apply distinct? ks))
+    (if-let [step (edit-step n)]
+      (recur (first (:args n)) (conj p :args 0) (conj steps [n p step]))
+      (let [ks (mapcat (fn [[_ _ s]] (map :val (:keys s))) steps)]
+        (when (and (>= (count steps) 2) (apply distinct? ks)
+                   (< (copies steps) (count steps)))
           [p (vec steps)])))))
 
 (defn- proven-map? [facts base base-path]
   (or (= :struct (:hint base))
       (some? (facts/native-map-at facts base-path))))
 
-(defn- fuse-assoc [head base steps proven? rewrite]
-  (let [step-keys (mapv (fn [[step _]] (vec (take-nth 2 (rest (:args step))))) steps)
-        all-keys (into [] cat step-keys)]
+(defn- chain-step
+  "The lowering of one step. An update's updater runs at the step's place on
+  the base map's value for its key: no earlier step touches that key."
+  [[node path {:keys [op keys]}]]
+  (let [args (:args node)
+        operand (fn [i] [(nth args i) (into path [:args i])])]
+    (case op
+      :assoc {:values (mapv operand (range 2 (count args) 2))
+              :call (fn [prev reads] (with-args node (into [prev] cat (map vector keys reads))))}
+      :dissoc {:values []
+               :call (fn [prev _] (with-args node (into [prev] keys)))}
+      ;; A var updater reads its root with no effect, so it stays a call
+      ;; head the emitter can open-code, as (inc x) is.
+      :update (let [f (nth args 2)
+                    var-f? (= :var (:op f))
+                    first-value (if var-f? 3 2)]
+                {:values (mapv operand (range first-value (count args)))
+                 :call (fn [prev reads]
+                         (with-args node (into [prev (first keys)] (if var-f? (cons f reads) reads))))
+                 :fast (fn [m reads]
+                         (let [[f extras] (if var-f? [f reads] [(first reads) (rest reads)])]
+                           (ir/invoke f (into [(core-invoke "get" [m (first keys)])] extras))))}))))
+
+(defn- fuse-edits
+  "The fused form: every new value in step order through multi-pair assoc,
+  then every dissoc'd key. Edits of distinct keys commute, so this is the
+  chain's map, keys in the same order."
+  [steps]
+  (fn [_ m reads]
+    (let [pairs (mapcat (fn [[_ _ {:keys [op keys]}] {r :reads f :fast}]
+                          (case op
+                            :assoc (map vector keys r)
+                            :update [[(first keys) f]]
+                            :dissoc nil))
+                        steps reads)
+          gone (mapcat (fn [[_ _ {:keys [op keys]}]] (when (= op :dissoc) keys)) steps)]
+      (grouped "dissoc" (grouped "assoc" m pairs) (map vector gone)))))
+
+(defn- fuse-chain [head base steps proven? rewrite]
+  (let [added (mapcat (fn [[_ _ {:keys [op keys]}]] (when (not= op :dissoc) keys)) steps)
+        roots (keep (fn [[node _ {:keys [op]}]] (when (= op :update) (update-root node))) steps)
+        ;; The fused form adds every key before it drops any, so its peak
+        ;; count can pass the array limit where the chain's never did, and
+        ;; the result would be a hash map with another order. A proven map
+        ;; of unknown size still needs the room test then.
+        sized? (and proven? (or (empty? added) (not-any? (fn [[_ _ {:keys [op]}]] (= op :dissoc)) steps)))]
     (lower head base
-           (mapv (fn [[step path] ks]
-                   {:values (mapv (fn [j] [(nth (:args step) (+ 2 (* 2 j)))
-                                           (into path [:args (+ 2 (* 2 j))])])
-                                  (range (count ks)))
-                    :call (fn [prev reads] (with-args step (into [prev] cat (map vector ks reads))))})
-                 steps step-keys)
-           (when-not proven?
+           (mapv chain-step steps)
+           (when-not (and sized? (empty? roots))
              (fn [m fresh-name]
                (let [ok (fresh-name)
-                     kw? (every? (comp keyword? :val) all-keys)]
+                     receiver (if sized?
+                                (ir/const true)
+                                (runtime "edit-chain-safe?"
+                                         [m (ir/const (count added))
+                                          (ir/const (every? (comp keyword? :val) added))]))]
                  {:ok ok
-                  :binds [[ok (runtime "edit-chain-safe?"
-                                       [m (ir/const (count all-keys)) (ir/const kw?)])]]})))
-           (fn [_ m reads] (grouped-assoc head m (map vector all-keys (into [] cat reads))))
+                  ;; Every update step names the same var: one read suffices.
+                  :binds [[ok (if-let [root (first roots)]
+                                (ir/if-node (assoc (runtime "update-root?" [root]) :scheme-bool true)
+                                            receiver (ir/const false))
+                                receiver)]]})))
+           (fuse-edits steps)
            rewrite)))
 
 ;; --- assoc-in ---------------------------------------------------------------
@@ -251,11 +332,11 @@
   (let [assoc-node (fn [args] (core-invoke "assoc" args))
         build (fn build [{:keys [level edges entries]}]
                 (let [pairs (if entries
-                              (map (fn [[k i]] [k (first (nth reads i))]) entries)
+                              (map (fn [[k i]] [k (first (:reads (nth reads i)))]) entries)
                               (map (fn [[k child]] [k (build child)]) edges))
                       ks (map first pairs)]
                   (if (and (every? stable-key? ks) (apply distinct? (map :val ks)))
-                    (grouped-assoc (assoc-node []) level pairs)
+                    (grouped "assoc" level pairs)
                     (reduce (fn [acc [k v]] (assoc-node [acc k v])) level pairs))))]
     (build shape)))
 
@@ -276,9 +357,9 @@
   (let [recur-rewrite #(rewrite facts %1 %2)
         base-of (fn [base-path] (get-in node (subvec base-path (count path))))]
     (or (when (= :invoke (:op node))
-          (or (when-let [[base-path steps] (assoc-chain node path)]
+          (or (when-let [[base-path steps] (edit-chain node path)]
                 (let [base (base-of base-path)]
-                  (fuse-assoc node (rewrite facts base base-path) steps
+                  (fuse-chain node (rewrite facts base base-path) steps
                               (proven-map? facts base base-path) recur-rewrite)))
               (when-let [[base-path steps trie] (assoc-in-chain node path)]
                 (fuse-assoc-in node (rewrite facts (base-of base-path) base-path)
