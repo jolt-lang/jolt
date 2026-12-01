@@ -61,6 +61,125 @@
                      (= [0 65 -56 -1 10] (vec back))
                      (= [0 65 200 255 10] (mapv #(bit-and % 0xff) back)))))")))
 
+;; A byte-array range can be lent to exactly one synchronous native operation
+;; without a staging copy. The pointer is valid only while the backing is
+;; locked; every exit retires it.
+(ev "(def loan-arr (byte-array [1 2 3 4]))")
+(ok "scoped byte-array pointer names and mutates the interior range"
+    (jolt-truthy?
+      (ev "(let [answer (jolt.ffi/with-byte-array-pointer
+                           loan-arr 1 2
+                           (fn [p n]
+                             (jolt.ffi/write p :uint8 205)
+                             [n (jolt.ffi/read p :uint8)]))]
+              (= [2 205 [1 -51 3 4]]
+                 [(first answer) (second answer) (vec loan-arr)]))")))
+(ok "whole-array pointer arity lends every byte"
+    (jolt-truthy?
+      (ev "(let [a (byte-array [5 6 7])]
+              (= [3 [5 -56 7]]
+                 [(jolt.ffi/with-byte-array-pointer
+                    a (fn [p n] (jolt.ffi/write (+ p 1) :uint8 200) n))
+                  (vec a)]))")))
+(let* ((arr (var-deref "user" "loan-arr"))
+       (bv (jolt-array-vec arr)))
+  (ok "scoped byte-array pointer stays stable across collection"
+      (ffi-with-byte-array-pointer
+        arr 1 2
+        (lambda (p n)
+          (collect)
+          (foreign-set! 'unsigned-8 p 1 177)
+          (and (= n 2) (= 205 (foreign-ref 'unsigned-8 p 0))))))
+  (ok "nested scopes balance their reference-counted locks"
+      (and (not (locked-object? bv))
+           (ffi-with-byte-array-pointer
+             arr 1 2
+             (lambda (p n)
+               (and (locked-object? bv)
+                    (ffi-with-byte-array-pointer
+                      arr 2 1
+                      (lambda (q m)
+                        (and (locked-object? bv) (= q (+ p 1)) (= m 1))))
+                    (locked-object? bv)
+                    (= n 2))))
+           (not (locked-object? bv))))
+  (ok "distinct byte arrays may be loaned together"
+      (let* ((other (ev "(byte-array [9 10])"))
+             (other-bv (jolt-array-vec other)))
+        (and
+          (ffi-with-byte-array-pointer
+            arr 0 1
+            (lambda (p n)
+              (and (locked-object? bv)
+                   (not (locked-object? other-bv))
+                   (ffi-with-byte-array-pointer
+                     other 0 2
+                     (lambda (q m)
+                       (and (= n 1) (= m 2) (not (= p q))
+                            (locked-object? bv) (locked-object? other-bv))))
+                   (locked-object? bv)
+                   (not (locked-object? other-bv)))))
+          (not (locked-object? bv))
+          (not (locked-object? other-bv)))))
+  (ok "throw and nonlocal exit both unlock a scoped pointer"
+      (and (guard (e (#t #t))
+             (ffi-with-byte-array-pointer arr 0 1
+               (lambda (p n) (error 'loan "boom")))
+             #f)
+           (not (locked-object? bv))
+           (call/cc
+             (lambda (leave)
+               (ffi-with-byte-array-pointer arr 0 1
+                 (lambda (p n) (leave #t)))))
+           (not (locked-object? bv))))
+  (ok "an empty exact-tail loan is valid"
+      (ffi-with-byte-array-pointer arr 4 0
+        (lambda (p n) (and (> p 0) (= n 0)))))
+  (ok "invalid loan values are rejected before callback and pin"
+      (let ((called? #f)
+            (bad (lambda (value off n)
+                   (guard (e (#t #t))
+                     (ffi-with-byte-array-pointer value off n
+                       (lambda (p n) (set! called? #t)))
+                     #f))))
+        (and (bad arr 3 2)
+             (bad arr -1 1)
+             (bad arr 0 -1)
+             (bad arr 5 0)
+             (bad (ev "(int-array [1 2])") 0 1)
+             (bad (ev "nil") 0 0)
+             (not called?)
+             (not (locked-object? bv))))))
+
+;; A continuation captured inside the receiver contains the old numeric pointer.
+;; Re-entering after the scope retired must fail before the receiver resumes.
+(let* ((arr (var-deref "user" "loan-arr"))
+       (bv (jolt-array-vec arr))
+       (saved #f)
+       (phase 0)
+       (visits '())
+       (outcome
+        (guard (e (#t (list 'raised (reverse visits) (locked-object? bv))))
+          (let ((value
+                 (ffi-with-byte-array-pointer
+                   arr 0 2
+                   (lambda (p n)
+                     (call/cc
+                       (lambda (continuation)
+                         (unless saved (set! saved continuation))
+                         'first-entry))
+                     (set! visits (cons (locked-object? bv) visits))
+                     n))))
+            (if (= phase 0)
+                (begin (set! phase 1) (saved 'second-entry))
+                (list 'returned value (reverse visits) (locked-object? bv)))))))
+  (ok "a retired scoped pointer rejects continuation re-entry"
+      (and (eq? 'raised (car outcome))
+           (equal? '(#t) (cadr outcome))
+           (not (caddr outcome))
+           (= 2 (ffi-with-byte-array-pointer arr 0 2 (lambda (p n) n)))
+           (not (locked-object? bv)))))
+
 ;; a :blocking foreign call is collect-safe: a thread parked in it must not pin
 ;; the stop-the-world collector. (collect) here would throw "cannot collect when
 ;; multiple threads are active" if usleep weren't emitted __collect_safe.

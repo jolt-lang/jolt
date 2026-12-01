@@ -187,6 +187,20 @@
   fills one buffer instead of regrowing an accumulator per chunk. All of them
   move the block in one copy, not a byte at a time.
 
+  with-byte-array-pointer does not copy. `(with-byte-array-pointer arr f)` lends
+  the whole array; `(with-byte-array-pointer arr off len f)` lends one validated
+  range. Each calls the synchronous callback with its interior pointer and
+  validated length. The pointer is valid only for that callback's dynamic
+  extent: native code must not retain it, and the callback must not park, yield,
+  or hand it to asynchronous work. A nonblocking I/O loop releases the scope
+  before waiting for readiness and acquires a fresh pointer before retrying.
+  The backing stays stable across allocation and collection inside a bounded
+  callback, and every normal, exceptional or nonlocal exit unlocks it. The scope
+  is a counted runtime lock, so fiber preemption is deferred and an explicit
+  park is rejected before the scheduler commits it. Resuming a callback after a
+  different nonlocal exit raises IllegalStateException before its code can
+  observe the retired address.
+
   write-bytes takes a byte-array too, and then writes its octets exactly rather
   than encoding anything — the same block move write-array makes. Its `str`
   coercion below is for VALUES, and a byte-array is not one: rendering it would
@@ -1582,6 +1596,23 @@
   (if (bytes? v)
     (jolt.ffi/__write-array p v)
     (jolt.ffi/__write-bytes p v)))
+
+(defn with-byte-array-pointer
+  "Synchronously call f with a zero-copy pointer to a byte-array and the lent
+  length. With two arguments, lend the whole array. With four arguments, lend
+  the validated range beginning at off and spanning len bytes.
+
+  The pointer is valid only during f: native code must not retain it, and f
+  must not park, yield, or hand it to asynchronous work. Fiber preemption is
+  deferred while f runs; an explicit park is rejected before the scheduler
+  commits it. Every normal, exceptional, or nonlocal exit unlocks the backing,
+  and a stale continuation cannot re-enter the retired scope. A nonblocking
+  I/O loop must leave the scope before waiting for readiness and acquire a new
+  pointer before retrying."
+  ([arr f]
+   (jolt.ffi/__with-byte-array-pointer arr f))
+  ([arr off len f]
+   (jolt.ffi/__with-byte-array-pointer arr off len f)))
 
 (defn byte-buffer
   "A java.nio.ByteBuffer view of `len` bytes at pointer p — a byte count, a type
