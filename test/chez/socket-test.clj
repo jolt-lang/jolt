@@ -1386,6 +1386,24 @@
 
 (defn- port-free [s port] (str/replace s (str port) "P"))
 
+;; An explicitly bound listener hands its accepted sockets their local address
+;; without asking the kernel, but each gets its own InetAddress: getHostName
+;; caches the name it finds in the object, so a shared one would leak one
+;; socket's lookup into every later socket's toString.
+(let [ss   (java.net.ServerSocket. 0 50 (by-name "127.0.0.1"))
+      port (.getLocalPort ss)
+      c1   (java.net.Socket. "127.0.0.1" port)
+      a1   (.accept ss)
+      _    (.getHostName (.getLocalAddress a1))
+      c2   (java.net.Socket. "127.0.0.1" port)
+      a2   (.accept ss)]
+  (try
+    (check-eq "accepted sockets do not share a local InetAddress"
+              [(str (.getLocalAddress a2)) (= port (.getLocalPort a2))
+               (identical? (.getLocalAddress a1) (.getLocalAddress a2))]
+              ["/127.0.0.1" true false])
+    (finally (doseq [x [c1 a1 c2 a2 ss]] (.close x)))))
+
 (when v6-loopback?
   (let [ss   (java.net.ServerSocket. 0 50 (by-name "::1"))
         port (.getLocalPort ss)

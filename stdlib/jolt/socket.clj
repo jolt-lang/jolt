@@ -74,6 +74,18 @@
                                                      :else ""))
                              (v4-text bs)))))))
 
+(defn- copy-inet
+  "A fresh InetAddress with a's fields. getHostName and getCanonicalHostName
+  cache into the object they are called on, so a template shared by several
+  sockets must be copied, or one caller's lookup names them all."
+  [a]
+  (doto (tt :inet-address (jolt.host/ref-get a :class))
+    (jolt.host/ref-put! :host (jolt.host/ref-get a :host))
+    (jolt.host/ref-put! :bytes (jolt.host/ref-get a :bytes))
+    (jolt.host/ref-put! :scope-id (jolt.host/ref-get a :scope-id))
+    (jolt.host/ref-put! :scope-ifname (jolt.host/ref-get a :scope-ifname))
+    (jolt.host/ref-put! :address (jolt.host/ref-get a :address))))
+
 (defn- inet? [x] (= :inet-address (jolt.host/ref-get x :jolt/type)))
 (defn- inet-bytes [a] (jolt.host/ref-get a :bytes))
 (defn- inet6? [a] (= 16 (count (inet-bytes a))))
@@ -1247,7 +1259,9 @@
                ;; the accepted fd which local address the client reached.
                (mark-connected-with-local!
                  (sockaddr->inet sa) (native/sockaddr-port sa)
-                 (or accepted-local-inet (local-inet cfd))
+                 (if accepted-local-inet
+                   (copy-inet accepted-local-inet)
+                   (local-inet cfd))
                  (jolt.host/ref-get self :port)))))
          (finally (ffi/free sa) (ffi/free lenp)))))
 
