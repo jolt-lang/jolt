@@ -57,6 +57,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`clojure.data/diff` consults a type's own `EqualityPartition` and `Diff`.**
+  `clojure.data` partitioned and diffed through plain functions, so a deftype
+  or defrecord implementing those protocols (datahike's DB does) was never
+  asked: a record diffed as its fields and a deftype as an atom. They are
+  protocols again, extended over nil, `java.util.Set`/`List`/`Map`, arrays and
+  `Object` as the reference does, so a record without its own impl still
+  partitions as `:map` and an array as `:sequential`.
+
 - **`Console.readPassword` echoed on Windows.** Echo was turned off only
   through POSIX `tcsetattr`. That was unreachable on Windows until
   `System/console` started answering a `Console` there, after which the

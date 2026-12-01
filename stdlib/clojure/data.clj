@@ -3,10 +3,11 @@
 ;   Eclipse Public License 1.0 (http://opensource.org/licenses/eclipse-1.0.php)
 ;   which can be found in the file epl-v10.html at the root of this distribution.
 
-;; Ported from clojure.data (Stuart Halloway). The reference dispatches via the
-;; EqualityPartition/Diff protocols extended over host types; Jolt uses a plain
-;; equality-partition fn over its own predicates instead — same behaviour, no
-;; host-type protocol plumbing.
+;; Ported from clojure.data (Stuart Halloway). As in the reference, partitioning
+;; and diffing dispatch through the EqualityPartition and Diff protocols, so a
+;; deftype or defrecord that implements them (datahike's DB does) supplies its
+;; own answer. jolt's collections report java.util.Set/List/Map ancestry and a
+;; record reports java.util.Map, so the host-type extensions below cover them.
 (ns clojure.data
   "Non-core data functions."
   (:require [clojure.set :as set]))
@@ -54,28 +55,60 @@
                         (if (vector? b) b (vec b))
                         (range (max (count a) (count b)))))))
 
-(defn- diff-set [a b]
-  [(not-empty (set/difference a b))
-   (not-empty (set/difference b a))
-   (not-empty (set/intersection a b))])
+;; Implementation detail. Subject to change.
+(defprotocol ^{:added "1.3"} EqualityPartition
+  "Implementation detail. Subject to change."
+  (^{:added "1.3"} equality-partition [obj] "Implementation detail. Subject to change."))
 
-;; public, as the reference's protocol method is
-(defn equality-partition [x]
-  (cond
-    (nil? x) :atom
-    (map? x) :map
-    (set? x) :set
-    (sequential? x) :sequential
-    :else :atom))
+;; Implementation detail. Subject to change.
+(defprotocol ^{:added "1.3"} Diff
+  "Implementation detail. Subject to change."
+  (^{:added "1.3"} diff-similar [a b] "Implementation detail. Subject to change."))
 
-;; public, as the reference's Diff protocol method is
-(defn diff-similar [a b]
-  ((case (equality-partition a)
-     :atom atom-diff
-     :set diff-set
-     :sequential diff-sequential
-     :map (fn [a b] (diff-associative a b (set/union (keys a) (keys b)))))
-   a b))
+(defn- array? [x] (.isArray (class x)))
+
+(extend-protocol EqualityPartition
+  nil
+  (equality-partition [x] :atom)
+
+  java.util.Set
+  (equality-partition [x] :set)
+
+  java.util.List
+  (equality-partition [x] :sequential)
+
+  java.util.Map
+  (equality-partition [x] :map)
+
+  Object
+  (equality-partition [x] (if (array? x) :sequential :atom)))
+
+(defn- as-set-value [s] (if (set? s) s (into #{} s)))
+
+(extend-protocol Diff
+  java.util.Set
+  (diff-similar [a b]
+    (let [aval (as-set-value a)
+          bval (as-set-value b)]
+      [(not-empty (set/difference aval bval))
+       (not-empty (set/difference bval aval))
+       (not-empty (set/intersection aval bval))]))
+
+  java.util.List
+  (diff-similar [a b]
+    (diff-sequential a b))
+
+  java.util.Map
+  (diff-similar [a b]
+    (diff-associative a b (set/union (keys a) (keys b))))
+
+  Object
+  (diff-similar [a b]
+    ((if (array? a) diff-sequential atom-diff) a b))
+
+  nil
+  (diff-similar [a b]
+    (atom-diff a b)))
 
 (defn diff
   "Recursively compares a and b, returning a tuple of
