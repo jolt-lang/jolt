@@ -31,6 +31,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- **Accepting a TCP socket no longer formats and reparses its peer address, or
+  asks the kernel again for an explicitly bound listener's local endpoint.**
+  The peer's `sockaddr` is read as address bytes directly. An accepted socket
+  reuses the listener's nameless local address and port when it can; wildcard
+  listeners still ask the accepted descriptor which local address the client
+  reached.
 - **A cold load compiles only the fns it calls.** Loading a namespace from
   source compiled every top-level `defn` as it loaded, and most of them are
   never called in that run. Now a fn def is compiled on its first call
@@ -58,6 +64,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   protocols again, extended over nil, `java.util.Set`/`List`/`Map`, arrays and
   `Object` as the reference does, so a record without its own impl still
   partitions as `:map` and an array as `:sequential`.
+
+- **`Console.readPassword` echoed on Windows.** Echo was turned off only
+  through POSIX `tcsetattr`. That was unreachable on Windows until
+  `System/console` started answering a `Console` there, after which the
+  password showed as it was typed. It now clears `ENABLE_ECHO_INPUT` with
+  `SetConsoleMode`, as the JDK does, and puts the mode back afterwards.
 
 - **`Objects/checkIndex` through an imported `Objects` wrapped a long to an
   int.** After `(import 'java.util.Objects)`, `(Objects/checkIndex 5000000000

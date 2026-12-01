@@ -25,7 +25,7 @@
   Helpers: new-socket, set-listener-reuse!, set-dual-stack!, set-int-option!,
   set-timeout!, pending-error, close-on-exec!, set-blocking!, available,
   make-sockaddr, make-sockaddr-un, sockaddr-un-path, local-path,
-  alloc-sockaddr, sockaddr-family, sockaddr-ip, sockaddr-port,
+  alloc-sockaddr, sockaddr-family, sockaddr-address-bytes, sockaddr-ip, sockaddr-port,
   sockaddr-scope-id, local-address, peer-address, resolve-addrs, pollfd
   helpers and poll-one, error classification and messages, host-name,
   numeric-address?, reverse-lookup, interface-index, interface-addresses.
@@ -572,6 +572,21 @@
           (let [p (c-inet-ntop af-inet6 (+ sa 8) out 46)]
             (when-not (or (nil? p) (ffi/null? p)) (ffi/ptr->string out)))
           (finally (ffi/free out)))))))
+
+(defn sockaddr-address-bytes
+  "The address bytes in sa: four for IPv4, sixteen for IPv6, nil for another
+  family. Unlike sockaddr-ip this does not format the address as text."
+  [sa]
+  (let [fam (sockaddr-family sa)
+        [off n] (cond
+                  (= fam af-inet) [4 4]
+                  (= fam af-inet6) [8 16]
+                  :else nil)]
+    (when off
+      (loop [i 0 out (transient [])]
+        (if (< i n)
+          (recur (inc i) (conj! out (ffi/read sa :uint8 (+ off i))))
+          (persistent! out))))))
 
 (defn sockaddr-scope-id
   "sin6_scope_id of a v6 sockaddr (the interface a link-local address is on),
