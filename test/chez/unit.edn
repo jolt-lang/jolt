@@ -4348,6 +4348,10 @@
   ;; ucoll.Shape was filed under "Shape" once any Shape existed, so the value's
   ;; ["ucoll.Shape"] tags never found the extension
   {:suite "dispatch-caches" :expr "(do (defprotocol UcollShape (ucs [_])) (defprotocol Shape (ushape [_])) (defrecord UcollSq [] Shape (ushape [_] 1)) (clojure.core/__register-class! (fn [x] (= :ucoll (jolt.host/ref-get x :ucoll))) (fn [_] \"ucoll.Pt\") (fn [_] [\"ucoll.Pt\" \"ucoll.Shape\"])) (extend-protocol UcollShape ucoll.Shape (ucs [_] :shape)) [(ucs (doto (jolt.host/tagged-table :ucoll) (jolt.host/ref-put! :ucoll :ucoll))) (str (class (doto (jolt.host/tagged-table :ucoll) (jolt.host/ref-put! :ucoll :ucoll))))])" :expected "[:shape \"class ucoll.Pt\"]"}
+  ;; a value a library declared through __register-class! falls back to an
+  ;; Object extension its tags-fn doesn't list, as every other value does, and
+  ;; its own class still wins over Object
+  {:suite "dispatch-caches" :expr "(do (defprotocol UobjOnly (uobj-only [_])) (defprotocol UobjBoth (uobj-both [_])) (clojure.core/__register-class! (fn [x] (= :uobj (jolt.host/ref-get x :uobj))) (fn [_] \"uobj.Pt\") (fn [_] [\"uobj.Pt\"])) (extend-protocol UobjOnly Object (uobj-only [_] :object)) (extend-protocol UobjBoth Object (uobj-both [_] :object) uobj.Pt (uobj-both [_] :pt)) (let [v (doto (jolt.host/tagged-table :uobj) (jolt.host/ref-put! :uobj :uobj))] [(uobj-only v) (uobj-both v) (satisfies? UobjOnly v)]))" :expected "[:object :pt true]"}
   ;; Counted seqs (jolt-d5g, jolt-4j4, jolt-40b): a list, a string/array/reverse-vector
   ;; seq and a long range count without a walk, and stay counted down their rest;
   ;; = between two of them compares counts first. Values pinned to JVM Clojure 1.12.

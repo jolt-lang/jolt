@@ -65,6 +65,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Object` as the reference does, so a record without its own impl still
   partitions as `:map` and an array as `:sequential`.
 
+- **A protocol extended to `Object` now reaches `java.time` values.** With
+  jolt-lang/time loaded, `(extend-protocol P Object ...)` dispatched for
+  numbers, strings and deftypes but threw "No implementation of method" for a
+  `LocalDate`, `LocalDateTime`, `LocalTime` or `Instant`, while `(instance?
+  Object d)` was true. A value a library registers with `__register-class!`
+  now falls back to an `Object` extension like any other value, and its own
+  class still comes first.
+
 - **`Console.readPassword` echoed on Windows.** Echo was turned off only
   through POSIX `tcsetattr`. That was unreachable on Windows until
   `System/console` started answering a `Console` there, after which the

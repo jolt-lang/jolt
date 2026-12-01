@@ -345,6 +345,9 @@
 (check "(clojure.core/__register-class! spt? (fn [_] \"my.Spt\") (fn [_] [\"my.Spt\" \"my.Shape\"]))" "nil")
 (check "(do (defprotocol SptName (spt-name [x])) (extend-protocol SptName my.Shape (spt-name [x] :shape)) [(str (class (spt 1))) (spt-name (spt 1))])"
        "[\"class my.Spt\" :shape]")
+;; ...and falls back to an Object extension its tags-fn doesn't list
+(check "(do (defprotocol SptObj (spt-obj [x])) (extend-protocol SptObj Object (spt-obj [x] :object)) [(spt-obj (spt 1)) (spt-name (spt 1))])"
+       "[:object :shape]")
 ;; the ctor/statics halves of the same library surface (jolt/time/*.clj call
 ;; __register-class-statics! at the top level)
 (check "[(clojure.core/__register-class-statics! \"my.SptUtil\" {\"twice\" (fn [x] (* 2 x)) \"ZERO\" 0}) (clojure.core/__register-class-ctor! \"my.SptBox\" (fn [x] [:box x]))]" "[nil nil]")
