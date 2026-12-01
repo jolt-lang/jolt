@@ -1515,9 +1515,12 @@ fnform:
 # A top-level fn def compiled on its first call (#1820): which defs the back end
 # marks (jolt-deferrable-fn), that a marked def stays uncompiled until it is
 # called, and that nothing a caller can see differs — arity, apply over an
-# infinite seq, throws, identity, concurrent first calls.
+# infinite seq, throws, identity, concurrent first calls, and first calls from
+# fibers preempted at the tightest quantum. That last one runs in source mode,
+# as CI runs bin/jolt: the dev boot image does not show the failure.
 deferredfn:
 	@$(CHEZ) --script test/chez/deferred-fn-test.ss
+	@JOLT_NO_DEVCACHE=1 bin/jolt run test/chez/deferred-fn-fibers-test.clj
 
 # A constant pool's scope nesting does not grow with the pool (a let* pool is
 # quadratic in Chez's compile; see pool-layers in backend_scheme.clj).

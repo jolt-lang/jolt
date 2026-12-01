@@ -2871,19 +2871,37 @@
       (when vfixed (jolt-register-variadic! vfixed w))
       w)))
 
+;; One deferred compile at a time, under a counted lock (locks.ss). Eagerly, a
+;; def compiled on the thread loading its namespace, one form after another; a
+;; first call can come from any thread or fiber, and several at once. Compiling
+;; emitted code on several threads at once is not safe here: 200 futures each
+;; first-calling its own deferred fn lost one or two to an invalid memory
+;; reference in source mode, and 50 fibers at the 100-tick quantum lost most of
+;; theirs, while a plain Scheme lambda compiled on 200 threads was fine. The
+;; lock serializes the compiles as the loading thread did, and as a counted lock
+;; it also keeps a fiber from being preempted partway through one. Only the
+;; compile is held: evaluating a lambda expression runs no user code, so nothing
+;; under it parks or takes this lock again. It is long for a lock region, but
+;; it happens once per fn.
+(define deferred-compile-mutex (make-mutex))
+(define (deferred-fn-compile form)
+  (jolt-with-mutex deferred-compile-mutex
+    (parameterize ((compile-profile #f))
+      (eval form (interaction-environment)))))
+
 ;; Compile W's code, apply it to W's args, and point W at the procedure that
 ;; makes, unless another thread got there first; answers the procedure. Two
-;; threads making the first call at once may both compile, and the first to
-;; install wins: the other's procedure is dropped before anything has called it.
-;; That is what keeps the lock off the compile, which takes locks of its own.
+;; threads making the first call at once may both compile it, one after the
+;; other (deferred-fn-compile), and the first to install wins: the other's
+;; procedure is dropped before anything has called it. deferred-fn-mutex guards
+;; only the read and the install, never the compile.
 ;; Compiled uninstrumented, as the def would have been when it loaded — nothing
 ;; is deferred while jolt.profile instruments (jolt-defer-fn-inits).
 (define (deferred-fn-force! w)
   (let* ((d (wrapper-procedure-data w))
          (code (jolt-with-mutex deferred-fn-mutex (deferred-fn-code d))))
     (when code
-      (let* ((mk (parameterize ((compile-profile #f))
-                   (eval (deferred-code-form code) (interaction-environment))))
+      (let* ((mk (deferred-fn-compile (deferred-code-form code)))
              (p (apply mk (deferred-fn-args d))))
         (deferred-fn-check code p)
         (jolt-with-mutex deferred-fn-mutex

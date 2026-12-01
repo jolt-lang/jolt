@@ -38,6 +38,7 @@ host/chez/rt.ss::jolt->fx
 host/chez/rt.ss::jolt-available-processors
 host/chez/rt.ss::jolt-capture-fault!
 host/chez/rt.ss::jolt-capture-throwable!
+host/chez/rt.ss::jolt-defer-fn-inits
 host/chez/rt.ss::jolt-host-call
 host/chez/rt.ss::jolt-object-repr
 host/chez/rt.ss::jolt-raise-thrown
