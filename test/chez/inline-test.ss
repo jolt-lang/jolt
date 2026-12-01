@@ -83,26 +83,35 @@
 (define assoc-in-pair
   "(defn sibling-edits [m k a b] (-> m (assoc-in [:root k :a] a) (assoc-in [:root k :b] b)))")
 (let ((e (code-part (emitf "u" assoc-in-pair))))
-  (ok "assoc-in chain emits guards and ordered sibling writes"
-      (and (has? e "jolt-assoc-in-original") (has? e "(jolt-assoc-in-map-edit ")
-           (has? e "(jolt-assoc-in-leaf-edit ") (has? e "jv$clojure.core/assoc-in"))))
+  (ok "assoc-in chain emits one root test, a guarded descent and a miss lane"
+      (and (has? e "(jolt-assoc-in-root? jv$clojure.core/assoc-in)")
+           (has? e "(jolt-edit-key-safe? ") (has? e "(jolt-assoc ")
+           (not (has? e "jolt-truthy?")))))
 (for-each
   (lambda (form)
     (ok (string-append "ordinary assoc-in emission: " form)
-        (not (has? (code-part (emitf "u" form)) "(jolt-assoc-in-map-edit "))))
+        (not (has? (code-part (emitf "u" form)) "jolt-assoc-in-root?"))))
   '("(defn no-edit [assoc-in m k a b] (-> m (assoc-in [:root k :a] a) (assoc-in [:root k :b] b)))"
     "(defn no-edit [m k a b] (-> m (assoc-in [:root k] a) (assoc-in [:root k :b] b)))"
     "(defn no-edit [m k a b] (-> m (assoc-in [:root (k) :a] a) (assoc-in [:root (k) :b] b)))"
-    "(defn no-edit [m k a b] (-> m (assoc-in [:root k :a] (a)) (assoc-in [:root k :b] b)))"
-    "(defn no-edit [m k a b] (-> (m) (assoc-in [:root k :a] a) (assoc-in [:root k :b] b)))"
+    "(defn no-edit [m k a b] (-> m (assoc-in [:root \"s\" :a] a) (assoc-in [:root \"s\" :b] b)))"
+    "(defn no-edit [m j k a b] (-> m (assoc-in [:root j :a] a) (assoc-in [:root k :b] b)))"
     "(defn no-edit [m k a b] (assoc-in (let [k :other] (assoc-in m [:root k :a] a)) [:root k :b] b))"))
-(ok "a literal path, as inlining leaves a keyword argument, still fuses"
-    (has? (code-part (emitf "u" "(defn lit-edit [m a b] (-> m (assoc-in [:root :shape :a] a) (assoc-in [:root :shape :b] b)))"))
-          "(jolt-assoc-in-map-edit "))
+(for-each
+  (lambda (form)
+    (ok (string-append "fused assoc-in emission: " form)
+        (has? (code-part (emitf "u" form)) "jolt-assoc-in-root?")))
+  '("(defn lit-edit [m a b] (-> m (assoc-in [:root :shape :a] a) (assoc-in [:root :shape :b] b)))"
+    "(defn call-edit [m k a b] (-> m (assoc-in [:root k :a] (a)) (assoc-in [:root k :b] b)))"
+    "(defn base-edit [m k a b] (-> (m) (assoc-in [:root k :a] a) (assoc-in [:root k :b] b)))"
+    "(defn fork-edit [m k a b] (-> m (assoc-in [:root k :x :a] a) (assoc-in [:root k :y :b] b)))"
+    "(defn leaf-edit [m j k a b] (-> m (assoc-in [:root j] a) (assoc-in [:root k] b)))"))
 (set-direct-link-flag! #f)
 
-(ok "dynamic calls keep ordinary assoc-in dispatch"
-    (not (has? (code-part (emitf "u" assoc-in-pair)) "(jolt-assoc-in-map-edit ")))
+;; The guard reads the seed's linked binding, which follows the var's root,
+;; so a build without direct linking fuses the same chain.
+(ok "a build without direct linking fuses the same chain"
+    (has? (code-part (emitf "u" assoc-in-pair)) "(jolt-assoc-in-root? jv$clojure.core/assoc-in)"))
 (set-direct-link-flag! #t)
 (ev assoc-in-pair)
 (ev "(defrecord EditRecord [root])")
@@ -195,70 +204,34 @@
              (and (= {:a 1 :b 2} (edit {} :shape 1 2))
                   (= [:init :next] @seen))))"))
 
-;; Both ordinary and fused array-map edits use this slot write. Install a new
-;; root after the first write has run, without changing an eligible operand.
-(let ((cell (var-cell-lookup "clojure.core" "assoc-in"))
-      (write-slot pmap-array-assoc-at)
-      (set-trace! (var-deref "jolt.backend-scheme" "set-trace-frames!"))
-      (root-key (keyword #f "root")) (shape (keyword #f "shape"))
-      (replaced (keyword #f "replaced")) (later (keyword #f "later")))
-  (define original (var-cell-root cell))
-  (define (run label trace? paths)
-    (let* ((name (format "assoc-in-rebind-~a" label))
-           (edits (apply string-append
-                         (map (lambda (path) (apply format " (assoc-in [:root ~a :~a] v)" path)) paths)))
-           (form (format "(defn ~a [m k v] (-> m~a))" name edits))
-           (ks (map (lambda (path) (keyword #f (cadr path))) paths))
-           (root (ev "(with-meta {:root {:shape {:old true}} :kept true} {:marked true})"))
-           (v (jolt-vector (keyword #f "token")))
-           (writes '()) (calls '()))
-      (define (value-at m k)
-        (jolt-get (jolt-get (jolt-get m root-key) shape) k))
-      (define (replacement marker)
-        (lambda (m path arg)
-          (set! calls (cons (list marker m path arg) calls))
-          (when (eq? marker replaced) (var-root-set! cell (replacement later)))
-          (original m path marker)))
-      (set-trace! trace?)
-      (ok (string-append name " uses fused edits")
-          (has? (code-part (emitf "u" form)) "(jolt-assoc-in-map-edit "))
-      (ev form)
-      (let ((result (dynamic-wind
-                      (lambda ()
-                        (set! pmap-array-assoc-at
-                          (lambda (m arr i k value)
-                            (let ((r (write-slot m arr i k value)))
-                              (when (memq k ks) (set! writes (cons k writes)))
-                              (when (eq? k (car ks)) (var-root-set! cell (replacement replaced)))
-                              r))))
-                      (lambda () ((var-deref "u" name) root shape v))
-                      (lambda ()
-                        (set! pmap-array-assoc-at write-slot)
-                        (var-root-set! cell original)))))
-        (ok name
-            (and (equal? (reverse writes) ks)
-                 (eq? jolt-nil (value-at root (car ks)))
-                 (eq? (jolt-meta root) (jolt-meta result))
-                 (= (length calls) (- (length ks) 1))
-                 (let loop ((i 0) (keys ks) (calls (reverse calls)) (before root))
-                   (or (null? keys)
-                       (let* ((k (car keys))
-                              (marker (cond ((= i 0) v) ((= i 1) replaced) (else later)))
-                              (path (jolt-vector root-key shape k)))
-                         (and (eq? marker (value-at result k))
-                              (or (= i 0)
-                                  (let ((entry (car calls)))
-                                    (and (eq? marker (car entry)) (clj= before (cadr entry))
-                                         (eq? (jolt-meta root) (jolt-meta (cadr entry)))
-                                         (clj= path (caddr entry)) (eq? v (cadddr entry)))))
-                              (loop (+ i 1) (cdr keys) (if (= i 0) calls (cdr calls))
-                                    (original before path marker)))))))))))
-  (run 'dynamic #f '(("k" "a") ("k" "b") ("k" "c") ("k" "d")))
-  (run 'traced-tail #t '((":shape" "a") (":shape" "b")))
-  (run 'literal #f '((":shape" "a") (":shape" "b") (":shape" "c")))
-  (set-trace! #f))
-
-(ok "the UUID edit guard accepts the boot registries" (assoc-in-native-uuid?))
+;; The guard reads assoc-in's root once, before any value operand, as the
+;; JVM reads every call's function before its arguments: a value that
+;; redefines the root does not change which assoc-in the chain applies.
+(ok "a fused chain applies the root it read at entry"
+    (ev "(let [edit (fn [m b] (-> m (assoc-in [:p :a] 1) (assoc-in [:p :b] (b))))
+               original (var-get #'clojure.core/assoc-in)
+               seen (atom [])
+               other (fn [m path v] (swap! seen conj path) (original m path v))]
+           (try
+             (and (= {:p {:a 1 :b 2}}
+                     (edit {} #(do (alter-var-root #'clojure.core/assoc-in (constantly other)) 2)))
+                  (= [] @seen))
+             (finally (alter-var-root #'clojure.core/assoc-in (constantly original)))))"))
+(let ((set-trace! (var-deref "jolt.backend-scheme" "set-trace-frames!")))
+  (set-trace! #t)
+  (ev "(defn traced-edits [m k a b] (-> m (assoc-in [:root k :a] a) (assoc-in [:root k :b] b)))")
+  (set-trace! #f)
+  (ok "a chain compiled with trace frames fuses and answers the same"
+      (ev "(and (= {:root {:shape {:a 1 :b 2}} :kept true}
+                   (traced-edits {:root {:shape {}} :kept true} :shape 1 2))
+               (= {:root {\"s\" {:a 1 :b 2}}} (traced-edits nil \"s\" 1 2)))")))
+(ok "a redefined root at entry takes the original calls"
+    (ev "(let [edit (fn [m] (-> m (assoc-in [:p :a] 1) (assoc-in [:p :b] 2)))
+               seen (atom [])
+               original (var-get #'clojure.core/assoc-in)]
+           (with-redefs [clojure.core/assoc-in (fn [m path v] (swap! seen conj path) (original m path v))]
+             (and (= {:p {:a 1 :b 2}} (edit {}))
+                  (= [[:p :a] [:p :b]] @seen))))"))
 
 (let ((original jolt-eq-arms) (observed 0))
   (dynamic-wind
@@ -1976,6 +1949,64 @@
 (ok "an all no-op chain returns its receiver"
     (eq? #t (ev "(let [f (fn [e] (-> e (assoc :a 1) (assoc :b 2)))
                        m {:a 1 :b 2}]
+                   (identical? m (f m)))")))
+
+;; assoc-in chains against the unfused original, with each receiver at the
+;; root and one level down. A ChainMut answer is compared by its state, a
+;; ChainKey by its number, and a record as a tagged map.
+(define assoc-in-shapes
+  '("(fn [e events] (-> e (assoc-in [:p :a] (do (swap! events conj :a) 1)) (assoc-in [:p :b] (do (swap! events conj [:b (get-in e [:p :a])]) 2))))"
+    "(fn [e events] (-> e (assoc-in [:p :q :a] 1) (assoc-in [:p :r :b] (do (swap! events conj :r) 2)) (assoc-in [:p :q :c] 3)))"
+    "(fn [e events] (let [k (if (map? e) :p 0)] (-> e (assoc-in [k :a] (do (swap! events conj k) 1)) (assoc-in [k :b] 2))))"
+    "(fn [e events] (let [j :a k (if (map? e) :a 0)] (-> e (assoc-in [:p j] 1) (assoc-in [:p k] (do (swap! events conj k) 2)))))"
+    "(fn [e events] (-> e (assoc-in [:p :x] :new) (assoc-in [:p :x] (do (swap! events conj :x) :old))))"
+    "(fn [e events] (-> e (assoc-in [:p :a] 1) (assoc-in [:p :b] (if (map? (:p e)) 2 (throw (ex-info \"op\" {}))))))"
+    "(fn [e events] (-> e (assoc-in [:a] 1) (assoc-in [:b] (do (swap! events conj (meta e)) 2))))"
+    "(fn [e events] (let [k (if (map? e) (->ChainKey 3) 0)] (-> e (assoc-in [k :a] 1) (assoc-in [k :b] (do (swap! events conj @chain-log) 2)))))"
+    "(fn [e events] (-> e (assoc-in [7 :a] 1) (assoc-in [7 :b] (do (swap! events conj @chain-log) 2))))"))
+(ev "(require (quote clojure.walk))")
+;; A key whose equality logs, and whose hashes all collide with 7's: looking
+;; one up, or 7, calls user code in any map that holds one.
+(ev "(def chain-log (atom []))")
+(ev "(deftype ChainKey [n]
+       clojure.lang.IHashEq
+       (hasheq [_] (hash 7))
+       Object
+       (equals [_ o] (swap! chain-log conj n) (and (instance? ChainKey o) (= n (.-n o))))
+       (hashCode [_] 7))")
+(define (assoc-in-run shape)
+  (ev (string-append
+        "(let [f " shape "
+               mut (fn [x] (clojure.walk/postwalk #(cond (instance? ChainMut %) [:mut @(.-state %)]
+                                                         (instance? ChainKey %) [:key (.-n %)]
+                                                         :else %)
+                                                   (clojure.walk/prewalk #(if (record? %) (into {::record (type %)} %) %) x)))
+               receivers " chain-receivers "]
+           (mapv (fn [e]
+                   (let [events (atom [])
+                         _ (reset! chain-log [])
+                         answer (try (let [r (f e events)]
+                                       [(mut r) (identical? r e) (meta r) (meta (:p r))])
+                                     (catch Throwable t
+                                       [:threw (class t) (clojure.string/replace (str (ex-message t)) #\"0x[0-9a-f]+\" \"\")]))]
+                     [answer @events @chain-log]))
+                 (concat receivers (map (fn [r] {:p r}) receivers)
+                         [{:p {:q {:z 1}}} {:p {:q (->ChainRec 1 2)}} {:p (with-meta {:x :old} {:tag :p})}
+                          (into {} (map (fn [i] [(->ChainKey i) {}])) (range 10))])))")))
+(for-each
+  (lambda (shape)
+    (set-optimize! #t) (set-direct-link-flag! #t)
+    (let ((fused (assoc-in-run shape)))
+      (set-optimize! #f) (set-direct-link-flag! #f)
+      (let ((plain (assoc-in-run shape)))
+        (unless (clj= fused plain)
+          (printf "  fused: ~a\n  plain: ~a\n" (jolt-pr-str fused) (jolt-pr-str plain)))
+        (ok (string-append "a fused assoc-in chain matches the original: " shape) (clj= fused plain)))))
+  assoc-in-shapes)
+(set-optimize! #t) (set-direct-link-flag! #t)
+(ok "an all no-op assoc-in chain returns its receiver"
+    (eq? #t (ev "(let [f (fn [e] (-> e (assoc-in [:p :a] 1) (assoc-in [:p :b] 2)))
+                       m {:p {:a 1 :b 2}}]
                    (identical? m (f m)))")))
 
 (set-optimize! #f)

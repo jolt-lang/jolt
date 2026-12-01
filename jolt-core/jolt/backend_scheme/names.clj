@@ -111,10 +111,8 @@
   (let [from-registry op-registry/registry-emitted-names
         helpers #{"jolt-nil" "jolt-invoke" "jolt-invoke0" "jolt-invoke1"
                   "jolt-loop-map-update?" "jolt-loop-map-standard-seq?"
-                  ;; the fused assoc-in and reduce-kv lowerings (fused.clj);
-                  ;; into/filter/map's heads are listed with the pvec helpers
-                  "jolt-assoc-in-original" "jolt-assoc-in-map-edit" "jolt-assoc-in-leaf-edit"
-                  "jolt-assoc-in-apply"
+                  ;; the fused reduce-kv lowering (fused.clj); into/filter/map's
+                  ;; heads are listed with the pvec helpers
                   "jolt-reduce-kv-builder-source?" "jolt-reduce-kv-build" "jolt-reduce-kv-collect"
                   "jolt-invoke2" "jolt-invoke3" "jolt-invoke4"
                   "jolt-invoke-t0" "jolt-invoke-t1" "jolt-invoke-t2" "jolt-invoke-t3" "jolt-invoke-t4"
@@ -234,8 +232,8 @@
                   "jrec-own-slot-miss" "jrec-own-slot-set-miss!" "jrec*-vals" "unbox" "pvec-in-range/i" "jrec-self-site-fill!" "jrec-field" "jolt-psite-make" "jolt-psite-tick!" "jolt-spec-const" "image-register-fn-pos!"
                   "jolt-atom-new" "jolt-atom-val" "jolt-atom-cas!"
                   "pvec?" "pvec-cnt" "pvec-nth-in-range" "fx<?"
-                  ;; jolt.passes.edit-chains' entry guard
-                  "jolt-edit-chain-safe?"
+                  ;; jolt.passes.edit-chains' entry guards
+                  "jolt-edit-chain-safe?" "jolt-edit-key-safe?" "jolt-assoc-in-root?"
                   ;; The guarded into/filter/map lowering keeps these runtime
                   ;; entries visible even when a user local has the same name.
                   "pvec-ent" "jolt-vector-filter-map-comp" "jolt-vector-filter-map" "td-filter" "td-map"

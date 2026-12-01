@@ -16,6 +16,7 @@
 
 (define jolt-assoc-in-original
   (capture-optional-guard-procedure "clojure.core" "assoc-in"))
+(define (jolt-assoc-in-root? f) (eq? f jolt-assoc-in-original))
 
 ;; Guard the linked root read at each scalar update site. The update guard
 ;; and the memo run on every loop write, so they are spliced (as
