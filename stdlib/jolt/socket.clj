@@ -74,6 +74,18 @@
                                                      :else ""))
                              (v4-text bs)))))))
 
+(defn- copy-inet
+  "A fresh InetAddress with a's fields. getHostName and getCanonicalHostName
+  cache into the object they are called on, so a template shared by several
+  sockets must be copied, or one caller's lookup names them all."
+  [a]
+  (doto (tt :inet-address (jolt.host/ref-get a :class))
+    (jolt.host/ref-put! :host (jolt.host/ref-get a :host))
+    (jolt.host/ref-put! :bytes (jolt.host/ref-get a :bytes))
+    (jolt.host/ref-put! :scope-id (jolt.host/ref-get a :scope-id))
+    (jolt.host/ref-put! :scope-ifname (jolt.host/ref-get a :scope-ifname))
+    (jolt.host/ref-put! :address (jolt.host/ref-get a :address))))
+
 (defn- inet? [x] (= :inet-address (jolt.host/ref-get x :jolt/type)))
 (defn- inet-bytes [a] (jolt.host/ref-get a :bytes))
 (defn- inet6? [a] (= 16 (count (inet-bytes a))))
@@ -246,7 +258,11 @@
                           port (or (jolt.host/ref-get a :scope-id) 0))))
 
 (defn- sockaddr->inet [sa]
-  (entry->inet "" {:ip (native/sockaddr-ip sa) :scope-id (native/sockaddr-scope-id sa)}))
+  ;; accept already gives us the network-order address bytes. Keeping them as
+  ;; bytes avoids formatting a literal only to parse it back immediately.
+  (let [bs (unmap (native/sockaddr-address-bytes sa))
+        scope-id (native/sockaddr-scope-id sa)]
+    (make-inet "" bs (when (and (= 16 (count bs)) (pos? scope-id)) scope-id) nil)))
 
 (defn- local-inet
   "The address fd is bound to, nameless, or nil when getsockname fails."
@@ -406,13 +422,16 @@
 ;; none for a literal or an accepted peer
 (defn- peer-address [self] (jolt.host/ref-get self :remote-inet))
 
-(defn- mark-connected! [self fd inet port]
+(defn- mark-connected-with-local! [self inet port local-inet local-port]
   (jolt.host/ref-put! self :connected? true)
   (jolt.host/ref-put! self :remote-inet inet)
   (jolt.host/ref-put! self :port port)
-  (jolt.host/ref-put! self :local-port (local-port fd))
+  (jolt.host/ref-put! self :local-port local-port)
   ;; read now: once the socket closes, its fd number may be another socket's
-  (jolt.host/ref-put! self :local-inet (local-inet fd)))
+  (jolt.host/ref-put! self :local-inet local-inet))
+
+(defn- mark-connected! [self fd inet port]
+  (mark-connected-with-local! self inet port (local-inet fd) (local-port fd)))
 
 ;; The JDK picks a socket's family when it connects or binds, from the address;
 ;; an unconnected Socket or unbound ServerSocket starts with an IPv4 fd here and
@@ -1142,6 +1161,13 @@
   (jolt.host/ref-put! self :bound? true)
   ;; the address as given, name and all: getInetAddress and toString answer it
   (jolt.host/ref-put! self :bind-inet inet)
+  ;; An accepted Socket's local address is nameless even when the address used
+  ;; to bind the listener carried a host name. Keep that form once per listener
+  ;; so an explicit bind does not need getsockname on every accept.
+  (jolt.host/ref-put! self :accepted-local-inet
+                      (when-not (any-local? inet)
+                        (make-inet "" (inet-bytes inet)
+                                   (jolt.host/ref-get inet :scope-id) nil)))
   (jolt.host/ref-put! self :port (if (zero? port) (local-port fd) port)))
 
 (defn- server-ctor [& args]
@@ -1223,11 +1249,20 @@
            (guard-fd! cfd)
            ;; a dual-stack listener's IPv4 peer arrives as ::ffff:a.b.c.d,
            ;; which sockaddr->inet reads back as the Inet4Address it is
-           (doto (tt :socket "java.net.Socket")
-             (jolt.host/ref-put! :fd cfd)
-             (jolt.host/ref-put! :family (jolt.host/ref-get self :family))
-             (jolt.host/ref-put! :closed? false)
-             (mark-connected! cfd (sockaddr->inet sa) (native/sockaddr-port sa))))
+           (let [accepted-local-inet (jolt.host/ref-get self :accepted-local-inet)]
+             (doto (tt :socket "java.net.Socket")
+               (jolt.host/ref-put! :fd cfd)
+               (jolt.host/ref-put! :family (jolt.host/ref-get self :family))
+               (jolt.host/ref-put! :closed? false)
+               ;; An explicitly bound listener and every socket it accepts have
+               ;; the same local endpoint. A wildcard listener still has to ask
+               ;; the accepted fd which local address the client reached.
+               (mark-connected-with-local!
+                 (sockaddr->inet sa) (native/sockaddr-port sa)
+                 (if accepted-local-inet
+                   (copy-inet accepted-local-inet)
+                   (local-inet cfd))
+                 (jolt.host/ref-get self :port)))))
          (finally (ffi/free sa) (ffi/free lenp)))))
 
    "close"
