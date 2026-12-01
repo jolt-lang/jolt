@@ -713,9 +713,10 @@
   ;; throw, leaving the taker blocked. JVM core.async answers [true true 1].
   {:suite "interrupt / blocking channels" :expr "(do (require (quote [clojure.core.async :as a])) (let [c (a/chan) t (a/thread (a/<!! c))] (Thread/sleep 100) (deref (future (.interrupt (Thread/currentThread)) [(try (a/>!! c 1) (catch InterruptedException e :interrupted)) (Thread/interrupted) (first (a/alts!! [t (a/timeout 5000)]))]) 5000 :hung)))" :expected "[true true 1]"}
   ;; <! is a PARK, and a parked go block holds no thread to interrupt, so a go body
-  ;; on the default :thread backend waits on through an interrupt of the thread it
-  ;; runs on and sees the flag still set afterwards.
-  {:suite "interrupt / blocking channels" :expr "(do (require (quote [clojure.core.async :as a])) (let [t (promise) c (a/chan) g (a/go (deliver t (Thread/currentThread)) (let [v (a/<! c)] [v (Thread/interrupted)]))] (deref t 5000 nil) (Thread/sleep 100) (.interrupt (deref t)) (Thread/sleep 50) (a/>!! c 5) (deref (future (a/<!! g)) 5000 :hung)))" :expected "[5 true]"}
+  ;; on the :thread backend waits on through an interrupt of the thread it
+  ;; runs on and sees the flag still set afterwards. Bound to :thread explicitly
+  ;; since :fiber became the default (jolt-w72); the fiber twin is below.
+  {:suite "interrupt / blocking channels" :expr "(do (require (quote [clojure.core.async :as a])) (binding [a/*go-backend* :thread] (let [t (promise) c (a/chan) g (a/go (deliver t (Thread/currentThread)) (let [v (a/<! c)] [v (Thread/interrupted)]))] (deref t 5000 nil) (Thread/sleep 100) (.interrupt (deref t)) (Thread/sleep 50) (a/>!! c 5) (deref (future (a/<!! g)) 5000 :hung))))" :expected "[5 true]"}
   ;; The same on a fiber, where the interrupt reaches that fiber alone: its own
   ;; flag, and a direct wake of its park.
   ;; The try keeps the CPS pass off the op, though it leaves <!! alone either way.

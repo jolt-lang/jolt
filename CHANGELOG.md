@@ -131,6 +131,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`go` blocks run on fibers by default.** A parked go block no longer holds
+  an OS thread, which is how the JVM's go works too: it parks as a fiber on a
+  carrier pool of one thread per core. Before, every parked go was a blocked
+  thread from an unbounded pool, so 10 000 concurrent datahike `transact!`
+  calls, each a go waiting on its reply, made 10 000 threads and never
+  finished. `*go-backend*` still takes `:thread`, and `JOLT_GO_BACKEND=thread`
+  makes it the default again. A program that names its own go executor through
+  `clojure.core.async.executor-factory` keeps running go there, as core.async
+  1.9.865 does.
+  - A fiber that blocks its carrier's OS thread without parking (file I/O,
+    `fsync`, a blocking foreign call), while other fibers wait behind it, now
+    prints one warning per incident naming the remedy. Fibers cannot move
+    between carriers, so a pinned carrier can only be reported, not
+    compensated as the JVM does. `clojure.core.async/*fiber-block-warn-ms*` sets
+    the threshold (2000 by default, 0 turns it off).
+  - On the `:thread` backend, more live go blocks than
+    `clojure.core.async/*go-thread-warn-count*` (1024 by default) prints one
+    warning, which re-arms once the count falls below half.
+
 - **Re-entering a raw Scheme continuation no longer promises `identical?`
   results.** The compiler now states one continuation policy, in
   `jolt.passes.facts`: control is one-shot, as `jolt.continuations` already

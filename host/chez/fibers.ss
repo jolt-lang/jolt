@@ -1756,6 +1756,11 @@
       " threshold (0 turns this off).\n")
      (current-error-port))
     (flush-output-port (current-error-port))))
+;; Where a report goes: the warning above, unless a gate swaps it for a
+;; collector (test/chez/go-backend-default-test.ss). A variable, not a
+;; parameter, because the watchdog thread is the caller.
+(define jolt-fiber-pinned-report jolt-fiber-pinned-warning!)
+(define (jolt-fiber-pinned-report-set! p) (set! jolt-fiber-pinned-report p))
 ;; One sample over the default pool. state is a vector of per-carrier
 ;; #(switches since-ms warned?) and is rebuilt when the pool is (a reset can
 ;; change the count).
@@ -1778,7 +1783,7 @@
                     (let ((q (jolt-fiber-queued c)))
                       (when (fx>? q 0)
                         (vector-set! st 2 #t)
-                        (jolt-fiber-pinned-warning! i (- now (vector-ref st 1)) q)))))))))))
+                        (jolt-fiber-pinned-report i (- now (vector-ref st 1)) q)))))))))))
 (define (jolt-fiber-watchdog-start!)
   (unless jolt-fiber-watchdog-started?
     (set! jolt-fiber-watchdog-started? #t)
