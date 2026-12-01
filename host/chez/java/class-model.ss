@@ -325,13 +325,28 @@
       (jolt-hash (string-append (jclass-name x) retired-tag-marker))
       (jolt-hash (jclass-name x))))
 (register-hash-arm! jclass? jclass-hash)
+;; (jclass-compare c x) — c a class, x anything not eq? to it: what the two eq
+;; arms above answer for the pair, or 'walk when neither claims it and the walk
+;; must decide. A class equals another class by jclass-equiv=?, and a deftype's
+;; ctor token of the same name unless c is retired (the second arm); a base
+;; scalar or any other procedure never. jolt=2 calls this ahead of its walk for
+;; a pair with a class on either side. Fressian's handler table scans keys AND
+;; handler fns with =, so class-vs-fn is its hottest pair.
+(define (jclass-compare c x)
+  (cond ((jclass? x) (jclass-equiv=? c x))
+        ((procedure? x)
+         (and (deftype-ctor-tag x) (not (jclass-retired? c))
+              (let ((ka (class-key c)) (kb (class-key x)))
+                (and ka kb (string=? ka kb) #t))))
+        ((base-scalar? x) #f)
+        (else 'walk)))
 ;; The arms above stay registered, so every walk still finds them (Gambit's
 ;; jolt-hasheq, jolt-identity-hashed?, the image writer); jolt=2, jolt-hash and
 ;; jolt-hasheq just answer a class first, with the same values. Installed AFTER
 ;; the registrations, because from here on eq-fast-probes and hash-fast-probes
 ;; hold class probes, and they would refuse the very arms that define class
 ;; equality. Every arm registered later is checked against them.
-(jolt-class-value-install! jclass? (make-class-obj "java.lang.Long") (make-class-obj "java.lang.String"))
+(jolt-class-value-install! jclass? jclass-compare (make-class-obj "java.lang.Long") (make-class-obj "java.lang.String"))
 ;; The nine primitive classes. jolt names them exactly as the JVM does — the
 ;; class `long` is spelled "long" — and they are in no class graph row, so this
 ;; literal set is what tells them from a reference class.

@@ -576,7 +576,7 @@
     (if (null? cs)
         '()
         (let ((a (car cs)) (b (cadr cs)))
-          (list (cons a b) (cons a "s") (cons 0 b))))))
+          (list (cons a b) (cons a "s") (cons 0 b) (cons a car) (cons cdr b))))))
 (define (eq-arm-reject-fast-type! who pred)
   (reject-fast-type-claim! who
                            (lambda (probe) (pred (car probe) (cdr probe)))
@@ -596,9 +596,11 @@
 ;; The two classes the fast-path probes use come with the predicate, so this file
 ;; never looks a class up itself.
 (define jolt-class-value? (lambda (x) #f))
+(define jolt-class-compare (lambda (c x) 'walk))
 (define jolt-class-probe-values '())
-(define (jolt-class-value-install! pred a b)
+(define (jolt-class-value-install! pred compare a b)
   (set! jolt-class-probe-values (list a b))
+  (set! jolt-class-compare compare)
   (set! jolt-class-value? pred))
 (define (jolt=2-base a b)
   (cond
@@ -759,13 +761,14 @@
         ;; (= Long Double) cost 373 ns where the JVM takes 9, and a handler table
         ;; keyed by class (Fressian's writer, a multimethod's) paid it per entry.
         ;; jolt-class-value? answers #f until class-model.ss installs jclass?, so
-        ;; jolt=2 can run during boot, before classes exist; jclass-equiv=? is
-        ;; only reached once it has. The pairs are in eq-fast-probes. A class
-        ;; against a deftype's ctor token still takes its arm.
-        ((jolt-class-value? a) (cond ((jolt-class-value? b) (jclass-equiv=? a b))
-                                     ((base-scalar? b) #f)
-                                     (else (jolt=2-walk a b))))
-        ((and (jolt-class-value? b) (base-scalar? a)) #f)
+        ;; jolt=2 can run during boot, before classes exist. jolt-class-compare
+        ;; (class-model.ss jclass-compare) gives the class arms' answer for a
+        ;; class against another class, a procedure or a base scalar, and 'walk
+        ;; for anything else. Those pairs are in eq-fast-probes.
+        ((jolt-class-value? a) (let ((r (jolt-class-compare a b)))
+                                 (if (eq? r 'walk) (jolt=2-walk a b) r)))
+        ((jolt-class-value? b) (let ((r (jolt-class-compare b a)))
+                                 (if (eq? r 'walk) (jolt=2-walk a b) r)))
         (else (jolt=2-walk a b))))
 (define (jolt=2-walk a b)
   (let loop ((as jolt-eq-arms))
