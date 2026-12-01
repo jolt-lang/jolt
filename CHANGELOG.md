@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`SocketChannel` implements the two standard gathering-write overloads.**
+  `write(ByteBuffer[])` and `write(ByteBuffer[], offset, length)` preserve
+  segment order, advance each source position by exactly the bytes accepted,
+  and share the channel's readiness and close-safety rules. The portable path
+  coalesces a bounded prefix for one send, so a large gather may report partial
+  progress as the interface permits; platform `sendmsg`/`WSASend` backends can
+  replace that path without changing its cursor contract.
+
 - **The `Character`, boxed-number and `Float` statics that were still
   missing.** Each was "No matching field or method":
   - `Character`: `codePointBefore`, `codePointCount` and `offsetByCodePoints`;

@@ -1789,7 +1789,7 @@
               n)
             (finally (return-recv-buf! ch buf size))))))))
 
-(defn- channel-write! [ch bb]
+(defn- channel-write-one! [ch bb]
   (ensure-channel-connected! ch)
   (when (jolt.host/ref-get ch :out-shutdown?) (closed-channel!))
   (let [n (.remaining bb)]
@@ -1802,6 +1802,120 @@
           (channel-io ch (send-fully! ch (jolt.host/ref-get ch :fd) buf n))
           (finally (ffi/free buf)))))
     n))
+
+;; SocketChannel implements GatheringByteChannel on the JVM. Keep that standard
+;; API even before the platform layer has sendmsg/WSASend: coalesce one bounded
+;; prefix into foreign memory, make one readiness-aware send, then advance only
+;; the ByteBuffers whose bytes the syscall accepted. The bound is intentional:
+;; a gathering write is allowed to make partial progress, and an unbounded sum
+;; would turn an array of buffers into an equally unbounded temporary copy.
+;;
+;; TODO(native-gather): replace this copy with iovec/sendmsg(MSG_NOSIGNAL) on
+;; Linux, iovec/sendmsg plus SO_NOSIGPIPE on macOS, and WSABUF/WSASend on
+;; Windows. Keep gather-advance! as the shared partial-progress oracle.
+;; TODO(managed-array-loans): casselc/jolt 0148c8c9 (the HK0B prototype) pins
+;; an interior byte-array range without copying. A socket loan must surround
+;; only ONE nonblocking send attempt: release it before io-call parks for
+;; readiness, then reacquire it before retrying. This also needs a distinct
+;; nonblocking FFI binding: native/c-send is declared :blocking even though the
+;; descriptor is O_NONBLOCK, while HK0B correctly refuses managed loans on a
+;; collect-safe :blocking call. Never hold a managed pointer across a wait.
+;; Direct ByteBuffers need a parallel address-range loan.
+(def ^:private gather-copy-limit (* 64 1024))
+
+(defn- byte-buffer-array? [x]
+  ;; Array Class tokens are synthesized host values. Compare their JVM name so
+  ;; a source reload and an image-built token agree too.
+  (and (some? x) (= "[Ljava.nio.ByteBuffer;" (.getName (class x)))))
+
+(defn- need-byte-buffer-array [srcs]
+  (cond
+    (nil? srcs) (throw (NullPointerException.))
+    (byte-buffer-array? srcs) srcs
+    :else (throw (ClassCastException.
+                  (str "class " (.getName (class srcs))
+                       " cannot be cast to class [Ljava.nio.ByteBuffer;")))))
+
+(defn- check-gather-range! [srcs offset length]
+  (let [n (alength (need-byte-buffer-array srcs))]
+    (when (or (neg? offset) (neg? length) (> offset (- n length)))
+      (throw (IndexOutOfBoundsException.
+              (str "Range [" offset ", " offset " + " length
+                   ") out of bounds for length " n))))
+    n))
+
+(defn- gather-count
+  "Validate the selected buffers before moving any cursor, then answer the
+  bounded prefix this fallback will attempt."
+  [srcs offset length]
+  (loop [i offset left length total 0]
+    (if (zero? left)
+      total
+      (let [bb (aget srcs i)]
+        (when (nil? bb) (throw (NullPointerException.)))
+        (when-not (instance? java.nio.ByteBuffer bb)
+          (throw (ClassCastException.
+                  (str "class " (.getName (class bb))
+                       " cannot be cast to class java.nio.ByteBuffer"))))
+        (recur (inc i) (dec left)
+               (min (long gather-copy-limit)
+                    (+ total (long (.remaining bb)))))))))
+
+(defn- gather-copy!
+  "Copy exactly n bytes from duplicate views, leaving every source position
+  untouched until the socket reports progress."
+  [srcs offset length dest n]
+  (loop [i offset left length out 0]
+    (when (and (pos? left) (< out n))
+      (let [bb (aget srcs i)
+            take (min (long (.remaining bb)) (- n out))]
+        (when (pos? take)
+          (.get (.duplicate bb) dest out take))
+        (recur (inc i) (dec left) (+ out take))))))
+
+(defn- gather-advance!
+  "Distribute one syscall's byte count over the selected buffers in order."
+  [srcs offset length n]
+  (loop [i offset left length remaining n]
+    (when (and (pos? left) (pos? remaining))
+      (let [bb (aget srcs i)
+            take (min (long (.remaining bb)) remaining)]
+        (when (pos? take) (.position bb (+ (.position bb) take)))
+        (recur (inc i) (dec left) (- remaining take))))))
+
+(defn- channel-write-gather! [ch srcs offset length]
+  (ensure-channel-connected! ch)
+  (when (jolt.host/ref-get ch :out-shutdown?) (closed-channel!))
+  (check-gather-range! srcs offset length)
+  (let [n (gather-count srcs offset length)]
+    (if (zero? n)
+      0
+      (let [arr (byte-array n)
+            buf (ffi/alloc n)
+            fd  (jolt.host/ref-get ch :fd)]
+        (try
+          (gather-copy! srcs offset length arr n)
+          (ffi/write-array buf :byte arr 0 0 n)
+          ;; One send, not send-fully!: GatheringByteChannel may make partial
+          ;; progress. io-call still waits through EAGAIN and owns the fd for
+          ;; the whole attempt, so a close cannot recycle its number under us.
+          (let [sent (channel-io ch
+                       (io-call ch
+                                #(native/c-send fd buf n native/msg-nosignal)
+                                fd :write))]
+            (when-not (pos? sent)
+              (throw (java.net.SocketException. "Broken pipe")))
+            (gather-advance! srcs offset length sent)
+            sent)
+          (finally (ffi/free buf)))))))
+
+(defn- channel-write!
+  ([ch src]
+   (if (instance? java.nio.ByteBuffer src)
+     (channel-write-one! ch src)
+     (channel-write-gather! ch src 0 (alength (need-byte-buffer-array src)))))
+  ([ch srcs offset length]
+   (channel-write-gather! ch srcs offset length)))
 
 (defn- channel-shutdown! [ch how flag]
   (ensure-channel-connected! ch)
@@ -2005,7 +2119,9 @@
    :socket-channel       #{"SocketChannel" "java.nio.channels.SocketChannel"
                            "sun.nio.ch.SocketChannelImpl"
                            "java.nio.channels.ByteChannel" "java.nio.channels.ReadableByteChannel"
-                           "java.nio.channels.WritableByteChannel" "java.nio.channels.Channel"
+                           "java.nio.channels.WritableByteChannel"
+                           "java.nio.channels.GatheringByteChannel"
+                           "java.nio.channels.Channel"
                            "java.nio.channels.NetworkChannel" "java.io.Closeable"
                            "java.lang.AutoCloseable"}
    :server-socket-channel #{"ServerSocketChannel" "java.nio.channels.ServerSocketChannel"
