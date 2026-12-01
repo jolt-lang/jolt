@@ -110,8 +110,7 @@
 (def ^:private rt-emitted-names
   (let [from-registry op-registry/registry-emitted-names
         helpers #{"jolt-nil" "jolt-invoke" "jolt-invoke0" "jolt-invoke1"
-                  "jolt-loop-map-update?" "jolt-loop-map-memo" "jolt-loop-map-value" "jolt-loop-map-save!"
-                  "jolt-loop-map-standard-seq?"
+                  "jolt-loop-map-update?" "jolt-loop-map-standard-seq?"
                   ;; the fused assoc-in and reduce-kv lowerings (fused.clj);
                   ;; into/filter/map's heads are listed with the pvec helpers
                   "jolt-assoc-in-original" "jolt-assoc-in-map-edit" "jolt-assoc-in-leaf-edit"
@@ -235,6 +234,8 @@
                   "jrec-own-slot-miss" "jrec-own-slot-set-miss!" "jrec*-vals" "unbox" "pvec-in-range/i" "jrec-self-site-fill!" "jrec-field" "jolt-psite-make" "jolt-psite-tick!" "jolt-spec-const" "image-register-fn-pos!"
                   "jolt-atom-new" "jolt-atom-val" "jolt-atom-cas!"
                   "pvec?" "pvec-cnt" "pvec-nth-in-range" "fx<?"
+                  ;; jolt.passes.edit-chains' entry guard
+                  "jolt-edit-chain-safe?"
                   ;; The guarded into/filter/map lowering keeps these runtime
                   ;; entries visible even when a user local has the same name.
                   "pvec-ent" "jolt-vector-filter-map-comp" "jolt-vector-filter-map" "td-filter" "td-map"

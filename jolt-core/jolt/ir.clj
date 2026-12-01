@@ -480,6 +480,26 @@
           (f a v p))))
     acc (get ir-child-layout (:op node))))
 
+(defn map-ir-children-with-path
+  "map-ir-children, with f given (child path) for the same paths
+  reduce-ir-children-with-path reports."
+  [f node path]
+  (let [layout (get ir-child-layout (:op node))]
+    (if (nil? layout)
+      node
+      (reduce
+        (fn [n [k shape]]
+          (let [v (get node k)
+                p (conj path k)]
+            (case shape
+              :opt (if v (assoc n k (f v p)) n)
+              :nodes (assoc n k (into [] (map-indexed (fn [i c] (f c (conj p i)))) v))
+              :pairs (assoc n k (into [] (map-indexed (fn [i [l r]] [(f l (conj p i 0)) (f r (conj p i 1))])) v))
+              :bindings (assoc n k (into [] (map-indexed (fn [i [nm init]] [nm (f init (conj p i 1))])) v))
+              :arities (assoc n k (into [] (map-indexed (fn [i ar] (assoc ar :body (f (:body ar) (conj p i :body))))) v))
+              (assoc n k (f v p)))))
+        node layout))))
+
 ;; The scope rule of a binding form, in one place. let* and loop bind in
 ;; sequence: an init sees only the binders before it. A :letrec let (letfn) does
 ;; not: every init sees every binder, so a sibling's name inside an init is the

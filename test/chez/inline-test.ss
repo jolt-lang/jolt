@@ -1611,6 +1611,66 @@
       (has? (loop-shape direct-loop) "(jolt-assoc3 "))
   (debug! #f))
 
+;; --- ownership proofs (jolt.passes.facts owned-at / loop-slot-proof) --------
+(define loop-slot-proof (var-deref "jolt.passes.facts" "loop-slot-proof"))
+(define native-map-at (var-deref "jolt.passes.facts" "native-map-at"))
+(define region-facts (var-deref "jolt.passes.facts" "region-facts"))
+(define (slot-proof src i)
+  (loop-slot-proof (facts-for src) (jolt-vector) i))
+(define (proof-layout p) (if (jolt-nil? p) #f (jolt-pr-str (fact-get p 'layout))))
+
+(let ((p (slot-proof "(loop* [i 0 m {:k 0 :j 1}]
+                        (if (< i 3) (recur (inc i) (assoc m :k (inc (:k m)))) m))" 1)))
+  (ok "a loop slot edited and read on its own keys is owned by the loop"
+      (and (equal? (proof-layout p) "[:k :j]")
+           (jolt-nil? (fact-get p 'guard))
+           (clj= (fact-get p 'edits)
+                 (ev "{[:body :then :args 1] {:op :assoc :keys [:k]}}")))))
+(ok "a modeled update makes the proof depend on update's root"
+    (clj= (fact-get (slot-proof "(loop* [m {:k 0} i 0]
+                                   (if (< i 2) (recur (update m :k inc) (inc i)) m))" 0)
+                    'guard)
+          (ev "{:root [\"clojure.core\" \"update\"]}")))
+(for-each
+  (lambda (case)
+    (ok (car case) (jolt-nil? (slot-proof (cadr case) 0))))
+  '(("a version carried in another slot is not owned"
+     "(loop* [m {:k 0} i 0 prev nil] (if (< i 2) (recur (assoc m :k (inc i)) (inc i) m) [m prev]))")
+    ("a version captured by a closure is not owned"
+     "(loop* [m {:k 0} i 0] (if (< i 2) (recur (assoc m :k (inc i)) (inc i)) #(:k m)))")
+    ("an identity test uses the version as an object"
+     "(loop* [m {:k 0} i 0] (if (identical? m i) m (recur (assoc m :k 1) (inc i))))")
+    ("a version stored in a collection is not owned"
+     "(loop* [m {:k 0} acc []] (if (< (count acc) 2) (recur (assoc m :k 1) (conj acc m)) m))")
+    ("an edit of a version merged with another map is not owned"
+     "(loop* [m {:k 0} i 0]
+        (if (< i 1) (recur (assoc (if (zero? i) m {:k 5}) :k 1) (inc i)) m))")))
+(let* ((src "(fn* ([p] (loop* [m p i 0] (if (< i 1) (recur (assoc m :k 1) (inc i)) m))))")
+       (f (facts-for src)))
+  (ok "a slot fed by an argument is not proven native, and its edit stays opaque"
+      (and (jolt-nil? (loop-slot-proof f (in-body) 0))
+           (jolt-nil? (native-map-at f (in-body 'body 'then 'args 0)))
+           (origin? f '(arities 0 body body then args 0) 'unknown))))
+(ok "a map with a computed key may hold a key whose equality is user code"
+    (jolt-nil? (native-map-at (facts-for "(fn* ([k] (assoc {k 1} :b 2)))") (in-body))))
+(let ((f (facts-for "(fn* ([x] (let* [m {:a x}] (dissoc (assoc m :b 2) :a))))")))
+  (ok "an edit of a map built here is a native map"
+      (not (jolt-nil? (native-map-at f (in-body 'body)))))
+  (ok "an edit result may be its receiver"
+      (jolt-contains? (origins-at f (in-body 'body))
+                      (jolt-hash-map (fact-kw 'kind) (fact-kw 'allocation)
+                                     (fact-kw 'site) (in-body 'bindings 0 1)))))
+(let ((f (facts-for "(fn* ([g x] (let* [v [x] m {:k v}] (do (update m :k g) nil))))")))
+  (ok "update hands its updater the old field, which publishes it"
+      (and (may-publish? f (in-body 'bindings 0 1))
+           (not (may-publish? f (in-body 'bindings 1 1))))))
+(let* ((ir (ir-at (fact-ir "(fn* ([seed] (loop* [m seed i 0] (if (< i 1) (recur (assoc m :k 1) (inc i)) m))))")
+                 '(arities 0 body)))
+       (declared (region-facts facts-unit ir (ev "{:native-locals {\"seed\" [:k :j]}}"))))
+  (ok "a free local declared as a native map literal seeds a slot"
+      (and (equal? (proof-layout (loop-slot-proof declared (jolt-vector) 0)) "[:k :j]")
+           (jolt-nil? (loop-slot-proof (body-facts facts-unit ir) (jolt-vector) 0)))))
+
 (define guarded-counter
   "(defn guarded-counter [change]
      (loop [i 0 m {:count 0 :items []}]
@@ -1642,9 +1702,10 @@
     (clj= (ev "(with-redefs [clojure.core/update loop-map-edit] (guarded-counter identity))")
           (ev "{:count 20 :items [1]}")))
 
-;; Resume once before a write and once after it. A write that runs a second
-;; time creates a different map, while a repeated exit from one write returns
-;; the very same map. Keep the continuation in Scheme so it can be re-entered.
+;; Resume once before a write and once after it. Both resumes must give the
+;; same value; identity across re-entry is not guaranteed (the continuation
+;; policy in jolt.passes.facts). Keep the continuation in Scheme so it can be
+;; re-entered.
 (define continuation-loop
   "(fn [done?]
      (loop [i 0 m {:k 0}]
@@ -1657,15 +1718,15 @@
                         (= i 1))))
            (result (jolt-invoke1 f done?)))
       (if first-map
-          (and (clj= result first-map) (eq? (eq? result first-map) (= capture-at 1)))
+          (clj= result first-map)
           (begin (set! first-map result) (saved (= capture-at 1)))))))
 (for-each
   (lambda (enabled)
     (set-optimize! enabled)
     (set-direct-link-flag! enabled)
     (let ((f (ev continuation-loop)))
-      (ok "continuation reentry before a write makes a fresh version" (loop-reentry f 0))
-      (ok "continuation reentry after a write returns the same version" (loop-reentry f 1))))
+      (ok "continuation reentry before a write gives the same value" (loop-reentry f 0))
+      (ok "continuation reentry after a write gives the same value" (loop-reentry f 1))))
   '(#f #t))
 
 ;; Put a real Chez timer delivery inside the first native replacement, after
@@ -1843,6 +1904,80 @@
                      (builder-headers (array-map :a \"a\" :b \"b\" :c \"c\")))
                    (let [[[a b] [c d] [e f]] @args]
                      (and (identical? a c) (identical? c e) (identical? b d) (identical? d f))))")))
+;; --- fused assoc chains (jolt.passes.edit-chains) ---------------------------
+(set-optimize! #t)
+(set-direct-link-flag! #t)
+(define (chain-code src) (code-part (emitf "u" src)))
+(let ((guarded (chain-code "(fn [e x] (-> e (assoc :a x) (assoc :b (:a e))))"))
+      (literal (chain-code "(fn [x] (-> {:z 1} (assoc :a x) (assoc :b 2)))"))
+      (bound (chain-code "(fn [x] (let [m {:z 1}] (-> m (assoc :a x) (assoc :b 2))))")))
+  (ok "a chain on an unknown receiver tests it once and keeps a miss lane"
+      (and (has? guarded "(jolt-edit-chain-safe? ") (has? guarded "(jolt-assoc ")
+           (has? guarded "(jolt-assoc3 ") (not (has? guarded "jolt-truthy?"))))
+  (ok "a chain on a map literal is fused without a test"
+      (and (has? literal "(jolt-assoc ") (not (has? literal "jolt-edit-chain-safe?"))))
+  (ok "a chain on a let-bound literal is proven too"
+      (and (has? bound "(jolt-assoc ") (not (has? bound "jolt-edit-chain-safe?")))))
+(for-each
+  (lambda (case)
+    (ok (car case) (not (has? (chain-code (cadr case)) "jolt-edit-chain-safe?"))))
+  '(("a repeated key keeps the steps apart" "(fn [e] (-> e (assoc :a 1) (assoc :a 2)))")
+    ("a computed key keeps the steps apart" "(fn [e k] (-> e (assoc k 1) (assoc :a 2)))")
+    ("a string key keeps the steps apart" "(fn [e] (-> e (assoc \"a\" 1) (assoc :b 2)))")
+    ("one step is not a chain" "(fn [e] (assoc e :a 1 :b 2))")))
+
+;; Each chain against the unfused original: the same answer, the same operand
+;; effects in the same order, and the same exception.
+(ev "(deftype ChainMut [state]
+       clojure.lang.ILookup
+       (valAt [_ k] (get @state k))
+       (valAt [_ k d] (get @state k d))
+       clojure.lang.Associative
+       (assoc [this k v] (swap! state assoc k v) this)
+       (containsKey [_ k] (contains? @state k))
+       (entryAt [_ k] (find @state k)))")
+(ev "(defrecord ChainRec [a b])")
+(define chain-receivers
+  "[nil {} {:z 0} {:a 1 :b 2} (zipmap (map #(keyword (str \"k\" %)) (range 6)) (range))
+    (zipmap (map #(keyword (str \"k\" %)) (range 7)) (range))
+    (zipmap (range 6) (range)) (zipmap (range 7) (range)) (zipmap (range 8) (range))
+    (zipmap (map #(keyword (str \"k\" %)) (range 62)) (range))
+    (zipmap (map #(keyword (str \"k\" %)) (range 63)) (range))
+    (zipmap (range 20) (range)) (sorted-map :y 1) (->ChainRec 1 2) (with-meta {:m 1} {:tag :x})
+    [1 2] \"s\" 5 (->ChainMut (atom {:z 0}))]")
+(define chain-shapes
+  '("(fn [e events] (-> e (assoc :a (do (swap! events conj :a) 1)) (assoc :b (do (swap! events conj [:b (get e :a)]) 2))))"
+    "(fn [e events] (-> e (assoc :a 1 :b (do (swap! events conj :b) 2)) (assoc :c (count events)) (assoc :d 4 :e 5)))"
+    "(fn [e events] (-> e (assoc 0 (do (swap! events conj 0) :x)) (assoc 1 :y) (assoc 2 (do (swap! events conj 2) :z))))"
+    "(fn [e events] (-> e (assoc :a 1) (assoc :b (if (map? e) (:a e) (throw (ex-info \"op\" {}))))))"
+    "(fn [e events] (assoc (assoc (assoc e :a 1) :b 2) :c (do (swap! events conj (meta e)) 3)))"))
+(define (chain-run shape)
+  (ev (string-append
+        "(let [f " shape "]
+           (mapv (fn [e]
+                   (let [events (atom [])
+                         answer (try (let [r (f e events)]
+                                       [(if (instance? ChainMut r) [:mut @(.-state r)] r)
+                                        (identical? r e) (meta r)])
+                                     (catch Throwable t [:threw (class t) (ex-message t)]))]
+                     [answer @events]))
+                 " chain-receivers "))")))
+(for-each
+  (lambda (shape)
+    (set-optimize! #t) (set-direct-link-flag! #t)
+    (let ((fused (chain-run shape)))
+      (set-optimize! #f) (set-direct-link-flag! #f)
+      (let ((plain (chain-run shape)))
+        (unless (clj= fused plain)
+          (printf "  fused: ~a\n  plain: ~a\n" (jolt-pr-str fused) (jolt-pr-str plain)))
+        (ok (string-append "a fused chain matches the original: " shape) (clj= fused plain)))))
+  chain-shapes)
+(set-optimize! #t) (set-direct-link-flag! #t)
+(ok "an all no-op chain returns its receiver"
+    (eq? #t (ev "(let [f (fn [e] (-> e (assoc :a 1) (assoc :b 2)))
+                       m {:a 1 :b 2}]
+                   (identical? m (f m)))")))
+
 (set-optimize! #f)
 (set-direct-link-flag! #f)
 

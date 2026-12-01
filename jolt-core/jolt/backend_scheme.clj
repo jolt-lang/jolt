@@ -1257,6 +1257,8 @@
   ([node bools]
    (cond
      (and (= :const (:op node)) (boolean? (:val node))) true
+     ;; a pass that bound a runtime predicate's answer says so on its reads
+     (:scheme-bool node) true
      ;; a guarded splice's test is an eq? (hoist-inline-guard)
      (= :inline-guard (:op node)) true
      (= :proto-guard (:op node)) true

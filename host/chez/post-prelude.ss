@@ -26,15 +26,6 @@
   (syntax-rules ()
     ((_ f) (eq? f jolt-loop-map-standard-update))))
 
-;; A version is the original map or a memo shared by continuations of the
-;; same write. Competing or resumed escapes publish one persistent map.
-(define-syntax jolt-loop-map-memo
-  (syntax-rules ()
-    ((_) (box #f))))
-(define (jolt-loop-map-value version)
-  (if (box? version) (unbox version) version))
-(define (jolt-loop-map-save! memo m)
-  (if (sa-box-cas! memo #f m) m (unbox memo)))
 
 ;; Inspect the same seed procedure the ordinary destructurer would invoke.
 (define (jolt-loop-map-standard-seq? proc)
