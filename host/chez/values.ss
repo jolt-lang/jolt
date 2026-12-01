@@ -566,7 +566,17 @@
    ;; two jrecs (jolt=2's jrec-pair=? clause). records.ss builds the probe after
    ;; the earliest arms register; those are checked by the dispatch-caches unit
    ;; row after boot instead (probe-if-available).
-   (probe-if-available (lambda () (cons jrec-fast-type-probe jrec-fast-type-probe)))))
+   (probe-if-available (lambda () (cons jrec-fast-type-probe jrec-fast-type-probe)))
+   ;; two classes, and a class against a base scalar either way (jolt=2's class
+   ;; clauses). Built once class-model.ss has installed the predicate; the arms
+   ;; registered before that are checked by the dispatch-caches unit row.
+   (class-value-eq-probes)))
+(define (class-value-eq-probes)
+  (guard (e (#t '()))
+    (let ((a (jolt-class-for "java.lang.Long")) (b (jolt-class-for "java.lang.String")))
+      (if (and (jolt-class-value? a) (jolt-class-value? b))
+          (list (cons a b) (cons a "s") (cons 0 b))
+          '()))))
 (define (eq-arm-reject-fast-type! who pred)
   (reject-fast-type-claim! who
                            (lambda (probe) (pred (car probe) (cdr probe)))
@@ -580,6 +590,11 @@
 (define (register-eq-arm-last! pred handler)
   (eq-arm-reject-fast-type! 'register-eq-arm-last! pred)
   (set! jolt-eq-arms (append jolt-eq-arms (list (cons pred handler)))))
+;; Is x a java.lang.Class value? #f until class-model.ss, which loads after
+;; this file, installs its jclass? here (jolt-class-value-install!). jolt=2 and
+;; jolt-hash answer a class ahead of their arm walks through it.
+(define jolt-class-value? (lambda (x) #f))
+(define (jolt-class-value-install! pred) (set! jolt-class-value? pred))
 (define (jolt=2-base a b)
   (cond
     ((and (jolt-nil? a) (jolt-nil? b)) #t)
@@ -733,10 +748,25 @@
                ((and (char? a) (char? b)) (char=? a b))
                ((and (boolean? a) (boolean? b)) (eq? a b))
                (else #f)))
-        (else (let loop ((as jolt-eq-arms))
-                (cond ((null? as) (jolt=2-base a b)) 
-                      (((caar as) a b) ((cdar as) a b)) 
-                      (else (loop (cdr as))))))))
+        ;; Two classes, by class-model.ss's rule (by name; a retired one only to
+        ;; itself), and a class against a base scalar, never equal (Class.equals
+        ;; is identity). A class sat behind ~28 arms, more per library loaded, so
+        ;; (= Long Double) cost 373 ns where the JVM takes 9, and a handler table
+        ;; keyed by class (Fressian's writer, a multimethod's) paid it per entry.
+        ;; jolt-class-value? answers #f until class-model.ss installs jclass?, so
+        ;; jolt=2 can run during boot, before classes exist; jclass-equiv=? is
+        ;; only reached once it has. The pairs are in eq-fast-probes. A class
+        ;; against a deftype's ctor token still takes its arm.
+        ((jolt-class-value? a) (cond ((jolt-class-value? b) (jclass-equiv=? a b))
+                                     ((base-scalar? b) #f)
+                                     (else (jolt=2-walk a b))))
+        ((and (jolt-class-value? b) (base-scalar? a)) #f)
+        (else (jolt=2-walk a b))))
+(define (jolt=2-walk a b)
+  (let loop ((as jolt-eq-arms))
+    (cond ((null? as) (jolt=2-base a b))
+          (((caar as) a b) ((cdar as) a b))
+          (else (loop (cdr as))))))
 ;; the scalar kinds whose equality the JVM decides by kind: nil, Number, Keyword,
 ;; Symbol, String, Character, Boolean. Records, host types and collections are
 ;; NOT here — those are what the arm registry exists for.
@@ -770,7 +800,9 @@
    ;; a jrec answers via its hasheq slot ahead of the walk. records.ss loads
    ;; after several arm registrants, and a probe that cannot be built is one
    ;; those registrations are not checked against (probe-if-available).
-   (probe-if-available (lambda () jrec-fast-type-probe))))
+   (probe-if-available (lambda () jrec-fast-type-probe))
+   ;; a class (jolt-hash's class clause)
+   (map car (class-value-eq-probes))))
 (define (hash-arm-reject-fast-type! who pred)
   (reject-fast-type-claim! who pred (hash-fast-probes) "the jolt-hash fast path"))
 (define jolt-hash-arms '())
@@ -824,6 +856,10 @@
         ;; jrec: hasheq slot read, slow-path dispatch on 0 (records-coll.ss,
         ;; loads later — runtime forward ref like the collection clauses).
         ((jrec? x) (jrec-hasheq-fast x))
+        ;; a class: its name's hash (class-model.ss jclass-hash), ahead of the
+        ;; ~28 arms it used to sit behind (see the class clause in jolt=2). In
+        ;; hash-fast-probes, so no arm may claim one.
+        ((jolt-class-value? x) (jclass-hash x))
         (else (let loop ((as jolt-hash-arms))
                 (cond ((null? as) (jolt-hash-base x))
                       (((caar as) x) ((cdar as) x))
