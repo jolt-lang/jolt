@@ -7,9 +7,9 @@
             [jolt.passes.fold :refer [kw-callee?]]
             [jolt.passes.inline :refer [fresh lookup-key any-binding-named?]]))
 
-;; Fixed-field loop state. The version starts as the seed and becomes a lazy
-;; map memo on each effective write. A resumed continuation can exit twice
-;; with the same version; the memo makes both exits return the same object.
+;; Fixed-field loop state. The version is the seed until the first effective
+;; write and false after it; an exit returns the seed or builds a fresh map.
+;; Re-entering a continuation is covered by jolt.passes.facts's policy.
 ;; A linked update can change at runtime. The first nonstandard invocation
 ;; materializes its receiver and puts its result in the ordinary lane. A
 ;; one-element vector marks this lane even if the replacement returned nil.
@@ -35,13 +35,9 @@
   (core-invoke "nth" [(:spill state) (ir/const 0)]))
 
 (defn- loop-map [state]
-  (let [name ((:fresh state) "#loop")
-        saved (ir/local name)
-        version (:version state)
+  (let [version (:version state)
         fields (ir/map-node (mapv (fn [k] [(ir/const k) (get (:fields state) k)]) (:keys state)))]
-    (ordinary-lane state (spilled-map state)
-      (ir/let-node [[name (loop-map-runtime "loop-map-value" [version])]]
-        (ir/if-node saved saved (loop-map-runtime "loop-map-save!" [version fields]))))))
+    (ordinary-lane state (spilled-map state) (ir/if-node version version fields))))
 
 (defn- loop-project [state lookup k]
   (assoc (ordinary-lane state (assoc-in lookup [:args 0] (spilled-map state))
@@ -165,7 +161,7 @@
         value (ir/local value-name)
         version-name (fresh-name "#loop")
         version (ir/if-node (core-invoke "identical?" [old value]) (:version state)
-                            (loop-map-runtime "loop-map-memo" []))
+                            (ir/const false))
         spill-name (when fast-test (fresh-name "#loop"))
         spill (when spill-name
                 (ir/if-node (ir/local fast?) (:spill state)

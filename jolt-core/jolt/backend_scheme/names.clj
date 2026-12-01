@@ -110,8 +110,7 @@
 (def ^:private rt-emitted-names
   (let [from-registry op-registry/registry-emitted-names
         helpers #{"jolt-nil" "jolt-invoke" "jolt-invoke0" "jolt-invoke1"
-                  "jolt-loop-map-update?" "jolt-loop-map-memo" "jolt-loop-map-value" "jolt-loop-map-save!"
-                  "jolt-loop-map-standard-seq?"
+                  "jolt-loop-map-update?" "jolt-loop-map-standard-seq?"
                   ;; the fused assoc-in and reduce-kv lowerings (fused.clj);
                   ;; into/filter/map's heads are listed with the pvec helpers
                   "jolt-assoc-in-original" "jolt-assoc-in-map-edit" "jolt-assoc-in-leaf-edit"

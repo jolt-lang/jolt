@@ -1642,9 +1642,10 @@
     (clj= (ev "(with-redefs [clojure.core/update loop-map-edit] (guarded-counter identity))")
           (ev "{:count 20 :items [1]}")))
 
-;; Resume once before a write and once after it. A write that runs a second
-;; time creates a different map, while a repeated exit from one write returns
-;; the very same map. Keep the continuation in Scheme so it can be re-entered.
+;; Resume once before a write and once after it. Both resumes must give the
+;; same value; identity across re-entry is not guaranteed (the continuation
+;; policy in jolt.passes.facts). Keep the continuation in Scheme so it can be
+;; re-entered.
 (define continuation-loop
   "(fn [done?]
      (loop [i 0 m {:k 0}]
@@ -1657,15 +1658,15 @@
                         (= i 1))))
            (result (jolt-invoke1 f done?)))
       (if first-map
-          (and (clj= result first-map) (eq? (eq? result first-map) (= capture-at 1)))
+          (clj= result first-map)
           (begin (set! first-map result) (saved (= capture-at 1)))))))
 (for-each
   (lambda (enabled)
     (set-optimize! enabled)
     (set-direct-link-flag! enabled)
     (let ((f (ev continuation-loop)))
-      (ok "continuation reentry before a write makes a fresh version" (loop-reentry f 0))
-      (ok "continuation reentry after a write returns the same version" (loop-reentry f 1))))
+      (ok "continuation reentry before a write gives the same value" (loop-reentry f 0))
+      (ok "continuation reentry after a write gives the same value" (loop-reentry f 1))))
   '(#f #t))
 
 ;; Put a real Chez timer delivery inside the first native replacement, after

@@ -96,6 +96,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to. Chez takes memory in 2MB chunks, so under a ceiling of a few MB the total
   is capped at the ceiling, as the JVM's is.
 
+### Changed
+
+- **Re-entering a raw Scheme continuation no longer promises `identical?`
+  results.** The compiler now states one continuation policy, in
+  `jolt.passes.facts`: control is one-shot, as `jolt.continuations` already
+  is. A continuation captured through `jolt.scheme` and resumed twice still
+  gives equal values, but a map built by a loop over fixed keyword keys may be
+  a fresh object on the second exit. That loop rewrite no longer allocates a
+  memo box on every write that changes a field.
+
 ## [0.8.32] - 2026-11-29
 
 `jolt.reload` brings clj-reload in, hot protocol calls are specialized at
