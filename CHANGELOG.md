@@ -122,6 +122,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   does, and the compiler keeps it as a constant; a macro may also return a
   record value now. A literal whose type is not loaded yet still compiles to
   the constructor call.
+- **`dotimes` takes its count through `long`.** `(dotimes [i 2.5] …)` ran its
+  body three times, for 0, 1 and 2, where the reference binds `(long n)` and
+  runs it twice; a character count threw instead of running its code point's
+  number of times.
+
 - **`abs` of a double is `Math/abs` of it.** `(abs -0.0)` answered `-0.0`,
   since `-0.0` is not negative, and `abs` of a positive `Float` answered the
   `Float`. The reference's `abs` of either is `Math/abs` of the double value:

@@ -1678,6 +1678,7 @@
   {:suite "forms / loop" :label "sum" :expected "55" :actual "(loop* [sum 0 cnt 10] (if (= cnt 0) sum (recur (+ cnt sum) (dec cnt))))" :portability :common}
   {:suite "forms / loop" :label "multi binding" :expected "[4 2]" :actual "(loop* [a 1 b 2 n 0] (if (< n 3) (recur (inc a) b (inc n)) [a b]))" :portability :common}
   {:suite "forms / loop" :label "init sees prior" :expected "[1 2 3]" :actual "(loop* [a 1 b (+ a 1) c (+ b 1)] [a b c])" :portability :common}
+  {:suite "forms / dotimes" :label "the count is coerced to a long, as by long" :expected "[0 1 0 -1]" :actual "(let [a (atom [])] (dotimes [i 2.5] (swap! a conj i)) (dotimes [i 5/2] (swap! a conj (- i))) @a)" :portability :common}
   {:suite "forms / try" :label "immediate throw caught" :expected ":caught" :actual "(try (throw :boom) (catch :default e :caught))" :portability :common}
   {:suite "forms / try" :label "first throw wins" :expected "\"a\"" :actual "(try (throw (ex-info \"a\" {})) (throw (ex-info \"b\" {})) (catch :default e (ex-message e)))" :portability :common}
   {:suite "forms / try" :label "catch ex-data" :expected "7" :actual "(try (throw (ex-info \"e\" {:v 7})) (catch :default e (:v (ex-data e))))" :portability :common}
