@@ -92,6 +92,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`nth` on an empty lazy seq throws.** `(nth (filter odd? [2]) 0)` answered
+  `nil`, as if the seq were `nil`; an empty lazy seq is still sequential, so
+  the JVM walks it and throws `IndexOutOfBoundsException`.
+
 - **`reduce` over an unchunked lazy seq stops realizing where the JVM does.**
   It realized the next element before checking whether the reducing fn had
   returned `reduced`, and before the fn ran at all, so a source was realized

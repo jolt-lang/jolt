@@ -8161,6 +8161,7 @@
   {:suite "collections / nth tail and trie" :label "out of range throws" :expected ":oob" :actual "(try (nth [1 2 3] 3) (catch IndexOutOfBoundsException _ :oob))" :portability :common}
   {:suite "collections / nth tail and trie" :label "nil index throws NPE" :expected ":npe" :actual "(try (nth [1 2 3] nil) (catch NullPointerException _ :npe))" :portability :common}
   {:suite "collections / nth tail and trie" :label "nth on nil is nil" :expected "nil" :actual "(nth nil 5)" :portability :common}
+  {:suite "collections / nth tail and trie" :label "an empty lazy seq is a seq, not nil: nth throws" :expected "[:ioobe :ioobe :ioobe :ioobe :nf nil]" :actual "(mapv (fn [f] (try (f) (catch IndexOutOfBoundsException _ :ioobe))) [#(nth (lazy-seq nil) 0) #(nth (filter odd? [2]) 5) #(nth (take 0 [1]) 0) #(nth (partition 2 [1]) 0) #(nth (lazy-seq nil) 0 :nf) #(nth (seq []) 0)])" :portability :common}
   ;; the unchecked family lowers to direct helper calls and the unchecked casts
   ;; type their result :long; the answers must not move with the lowering
   {:suite "numbers / unchecked lowering" :label "hinted char scan sums code points" :expected "294" :actual "(let [s \"abc\" n (long (.length ^String s))] (loop [i (unchecked-long 0) acc 0] (if (>= i n) acc (recur (unchecked-inc i) (unchecked-add acc (unchecked-long (unchecked-int (.charAt ^String s (unchecked-int i)))))))))" :portability :common}
