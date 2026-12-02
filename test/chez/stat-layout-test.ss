@@ -121,6 +121,25 @@
       (let ((a (nio-file-key tmp #t)) (b (nio-file-key tmp #t)))
         (and (file-key? a) (equal? (jhost-state a) (jhost-state b))
              (eqv? (cdr (jhost-state a)) (nio-stat-ino tmp)))))
+  ;; lstat and fstat fill the struct stat fills (#1990). On x86-64
+  ;; macOS each plain symbol is the legacy 32-bit-inode struct and only its
+  ;; $INODE64 twin matches the darwin row, so a binding that missed the twin
+  ;; reads st_mode and st_ino from the wrong offsets. The file's mode is 0640
+  ;; from the chmod above, so both readers have to agree with stat on it.
+  (let ((lbuf (nio-stat-buf tmp #f)))
+    (ok "lstat reads the layout stat does: mode 0640 and stat's st_ino"
+        (and lbuf
+             (= #o640 (bitwise-and (nio-layout-mode-ref resolved lbuf) #o777))
+             (eqv? (bytevector-u64-ref lbuf 8 (native-endianness)) (nio-stat-ino tmp)))))
+  (let ((c-open (jolt-foreign-proc-safe "open" '(string int) 'int))
+        (c-close (jolt-foreign-proc-safe "close" '(int) 'int)))
+    (when (and c-fc-fstat c-open c-close)
+      (let ((fd (c-open tmp 0)) (fbuf (make-bytevector 256 0)))   ; O_RDONLY
+        (ok "fstat reads the layout stat does: mode 0640 and stat's st_ino"
+            (and (>= fd 0) (= 0 (c-fc-fstat fd fbuf))
+                 (= #o640 (bitwise-and (nio-layout-mode-ref resolved fbuf) #o777))
+                 (eqv? (bytevector-u64-ref fbuf 8 (native-endianness)) (nio-stat-ino tmp))))
+        (when (>= fd 0) (c-close fd)))))
   (delete-file tmp))
 
 (printf "stat-layout: ~a checks, ~a failures\n" total fails)
