@@ -109,6 +109,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   does, and the compiler keeps it as a constant; a macro may also return a
   record value now. A literal whose type is not loaded yet still compiles to
   the constructor call.
+- **`reduce-kv` reduces any other collection's map entries.** The reference
+  extends `IKVReduce` to `Object` with a plain reduce that casts each element
+  to `Map$Entry`, so `(reduce-kv f init (seq m))` walks the entries,
+  `(reduce-kv f init ())` and `(update-vals () f)` answer the empty result, and
+  an element that is no entry throws `ClassCastException`. jolt threw
+  "No implementation of method: :kv-reduce" for every one of them.
 
 - **`clojure.data/diff` consults a type's own `EqualityPartition` and `Diff`.**
   `clojure.data` partitioned and diffed through plain functions, so a deftype
