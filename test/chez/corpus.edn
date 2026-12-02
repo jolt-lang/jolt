@@ -4516,6 +4516,9 @@
   {:suite "seq / overlay-migrated fns" :label "reductions with init" :expected "[10 11 13 16]" :actual "(reductions + 10 [1 2 3])" :portability :common}
   {:suite "seq / overlay-migrated fns" :label "reductions empty calls f" :expected "[0]" :actual "(reductions + [])" :portability :common}
   {:suite "seq / overlay-migrated fns" :label "reductions empty + init" :expected "[5]" :actual "(reductions + 5 [])" :portability :common}
+  {:suite "seq / overlay-migrated fns" :label "a reduced step ends the reductions" :expected "[[1 1] [0 :x]]" :actual "[(reductions (fn [a b] (if (= b 2) (reduced a) (+ a b))) [1 2 3]) (reductions (fn [_ _] (reduced :x)) 0 [1 2 3])]" :portability :common}
+  {:suite "seq / overlay-migrated fns" :label "a reduced step ends reductions over an infinite seq" :expected "[0 1 3 6 6]" :actual "(reductions (fn [a b] (if (> a 5) (reduced a) (+ a b))) (range))" :portability :common}
+  {:suite "seq / overlay-migrated fns" :label "a reduced init is the only element" :expected "[1]" :actual "(reductions + (reduced 1) [2 3])" :portability :common}
   {:suite "seq / overlay-migrated fns" :label "tree-seq pre-order" :expected "[[1 [2] 3] 1 [2] 2 3]" :actual "(tree-seq sequential? seq [1 [2] 3])" :portability :common}
   {:suite "seq / overlay-migrated fns" :label "some found" :expected "true" :actual "(some even? [1 3 4])" :portability :common}
   {:suite "seq / overlay-migrated fns" :label "some none -> nil" :expected "nil" :actual "(some even? [1 3 5])" :portability :common}

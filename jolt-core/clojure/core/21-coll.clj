@@ -67,7 +67,8 @@
 (defn comparator [pred]
   (fn [a b] (cond (pred a b) -1 (pred b a) 1 :else 0)))
 
-;; Lazy: the running accumulators, one at a time (matches Clojure).
+;; Lazy: the running accumulators, one at a time (matches Clojure). A step that
+;; answers reduced ends the seq with its value, as reduce would stop there.
 (defn reductions
   ([f coll]
    (lazy-seq
@@ -76,10 +77,12 @@
          (reductions f (first s) (rest s))
          (list (f))))))
   ([f init coll]
-   (cons init
-         (lazy-seq
-           (when-let [s (seq coll)]
-             (reductions f (f init (first s)) (rest s)))))))
+   (if (reduced? init)
+     (list @init)
+     (cons init
+           (lazy-seq
+             (when-let [s (seq coll)]
+               (reductions f (f init (first s)) (rest s))))))))
 
 ;; Lazy pre-order DFS (matches Clojure): node, then its children's walks spliced
 ;; via the (now lazy) mapcat.

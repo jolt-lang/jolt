@@ -122,6 +122,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   does, and the compiler keeps it as a constant; a macro may also return a
   record value now. A literal whose type is not loaded yet still compiles to
   the constructor call.
+- **`reductions` stops at `reduced`.** A step that answered `reduced` was
+  handed on as the next accumulator, so
+  `(reductions (fn [a b] (if (= b 2) (reduced a) (+ a b))) [1 2 3])` threw a
+  ClassCastException instead of answering `(1 1)`. A reduced accumulator now
+  ends the seq with its value, as in the reference.
 
 - **`clojure.data/diff` consults a type's own `EqualityPartition` and `Diff`.**
   `clojure.data` partitioned and diffed through plain functions, so a deftype
