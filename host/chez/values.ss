@@ -111,7 +111,9 @@
 ;;
 ;; An arm that uses its operand twice binds it first (jolt-truthy? below), so the
 ;; argument expression is still evaluated exactly once; the binding is hygienic
-;; and cannot capture. The single-use arms splice the expression directly.
+;; and cannot capture (on Gambit, whose syntax-rules is not hygienic, because
+;; host/gambit/syntax-rules-hygiene.ss renames it). The single-use arms splice
+;; the expression directly.
 (define (jolt-nil?-fn x) (jolt-nil-t? x))
 (define-syntax jolt-nil?
   (syntax-rules ()

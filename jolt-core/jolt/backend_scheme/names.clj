@@ -2,7 +2,8 @@
   "How the Scheme back end spells what it writes: Chez string literals, the
   injective munging of a Clojure name into a Scheme identifier (and the names it
   must stay clear of), and the direct-link binding name of a var. Pure text — no
-  emit-session state — so every other back-end namespace can lean on it."
+  emit-session state but the unit's target, which munge-name reads — so every
+  other back-end namespace can lean on it."
   (:require [clojure.string :as str]
             [jolt.op-registry :as op-registry]))
 
@@ -307,9 +308,25 @@
 ;; munge can start with $R (an unprefixed $ is always $$/$P/$H/$V/$U), so the
 ;; prefix keeps munge-name injective. A $ -> $$ still leaves the jv$/jolt-
 ;; prefix tests true, and those runtime names never reach munge-name.
+;;
+;; On the Gambit target EVERY name takes the prefix. Gambit's syntax-rules is
+;; unhygienic, and the host macros the emitter calls (seq.ss's jolt-n<, the
+;; spliced predicates, ...) are expanded in the same unit as the code it
+;; writes. host/gambit/syntax-rules-hygiene.ss renames the locals a template
+;; binds, so a user's `a` is not captured by jolt-n<'s; nothing renames the
+;; names a template CALLS, so a user local named `number?` or `pvec-cnt` would
+;; still be read by the template in place of the global. Which names those are
+;; is whatever host code happens to write, so no list could keep up; hand-written
+;; host code never spells a $R name, so with every local prefixed none can meet
+;; one. Chez output is unchanged.
+(defn- gambit-target? []
+  ;; the unit in VALUE position, as jolt.passes.inline reads it
+  (let [u @jolt.op-registry/current-unit-box]
+    (and (some? u) (= :gambit @(:target u)))))
 (defn munge-name [s]
   (let [s (munge-chars s)]
-    (if (or (zero? (count s))
+    (if (or (gambit-target?)
+            (zero? (count s))
             (contains? scheme-reserved s)
             (contains? bare-native-names s)
             (contains? rt-emitted-names s)

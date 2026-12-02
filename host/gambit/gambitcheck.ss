@@ -592,6 +592,111 @@
     (sa-fiber-run-all)
     (check "deep yield: result" (jolt-fiber-result f) 'deep-ok)))
 
+;; ---- syntax-rules hygiene (syntax-rules-hygiene.ss) --------------------------
+;;
+;; Every define-syntax in this unit goes through the shim prelude-shims.ss
+;; includes first. Each row's expected value is what Chez's hygiene gives; plain
+;; Gambit gave the other answer in the comment (an operand reading a local the
+;; macro bound). The macros are this file's own, shaped like the host ones the
+;; boot splices; kernel-test.ss runs the real ones.
+
+;; capture: the operand t must not read the macro's t (plain Gambit: #f)
+(define-syntax hyg-or2
+  (syntax-rules () ((_ a b) (let ((t a)) (if t t b)))))
+;; seq.ss's define-n-cmp: a macro-generating macro whose variadic rule binds a
+;; and b around the remaining operands, and whose one-operand rule has a as a
+;; pattern variable (that rule must keep meaning the operand)
+(define (hyg-lt2 a b) (< a b))
+(define-syntax hyg-define-n-cmp
+  (syntax-rules ()
+    ((_ name op op2)
+     (define-syntax name
+       (syntax-rules ()
+         ((_) (op2))
+         ((_ a) (begin a #t))
+         ((_ ea eb) (let ((a ea) (b eb))
+                      (if (and (number? a) (number? b)) (op a b) (op2 a b))))
+         ((_ ea eb c (... ...)) (let ((a ea) (b eb))
+                                  (and (name a b) (name b c (... ...))))))))))
+(hyg-define-n-cmp hyg-n< < hyg-lt2)
+;; named let and lambda binders around an operand (plain Gambit: 8)
+(define-syntax hyg-sum-to
+  (syntax-rules ()
+    ((_ n f) (let loop ((i 0) (acc 0)) (if (= i n) acc (loop (+ i 1) (+ acc (f i))))))))
+;; a name passed to a macro that rebinds it (collections.ss amap-put-all!):
+;; hyg-sum3 binds n and hands it to hyg-put-all as p (plain Gambit: 6)
+(define-syntax hyg-put-all
+  (syntax-rules ()
+    ((_ p) p)
+    ((_ p x rest ...) (let ((p (+ p x))) (hyg-put-all p rest ...)))))
+(define-syntax hyg-sum3
+  (syntax-rules () ((_ a b c) (let ((n 0)) (hyg-put-all n a b c)))))
+;; an internal define and a do loop (plain Gambit: an error, the operand's
+;; helper reads the macro's procedure)
+(define-syntax hyg-twice-sum
+  (syntax-rules ()
+    ((_ e) (let ()
+             (define (helper k) (+ k e))
+             (do ((j 0 (+ j 1)) (acc 0 (+ acc (helper j)))) ((= j 2) acc))))))
+;; the let-values prelude-shims.ss defines (plain Gambit: 6)
+(define-syntax hyg-lv
+  (syntax-rules () ((_ e) (let-values (((q r) (values 1 2))) (+ q r e)))))
+;; a define at the template's top level is a global: it keeps its name
+(define-syntax hyg-def-helper
+  (syntax-rules () ((_ v) (define hyg-fixed-helper (let ((t v)) (lambda () t))))))
+(hyg-def-helper 42)
+
+(define (test-syntax-rules-hygiene)
+  (printf "== syntax-rules hygiene ==\n")
+  (check "operand's t is the caller's" (let ((t 5)) (hyg-or2 #f t)) 5)
+  (check "generated comparator: caller's a" (let ((a 10) (x 5)) (hyg-n< 0 x a)) #t)
+  ;; the last operand is spliced two expansions deep (plain Gambit: #f)
+  (check "generated comparator: caller's a, four operands" (let ((a 5)) (hyg-n< 1 2 3 a)) #t)
+  ;; a is a pattern variable in this rule and a binder in others: its slot is
+  ;; a dummy, so it still names the operand
+  (check "generated comparator: one operand is still the operand" (let ((a 9)) (hyg-n< a)) #t)
+  (check "named let and lambda binders" (let ((i 100) (acc 7)) (hyg-sum-to 3 (lambda (k) (+ k i acc)))) 324)
+  (check "name passed to a rebinding macro" (let ((n 100)) (hyg-sum3 1 2 n)) 103)
+  (check "let-values formals" (let ((q 10) (r 20)) (hyg-lv (+ q r))) 33)
+  (check "top-level define keeps its name" (hyg-fixed-helper) 42)
+  (check "internal define and do"
+         (let ((j 10) (acc 5) (helper 1) (k 3)) (hyg-twice-sum (+ j acc helper k))) 39)
+  ;; refusals: a template the shim cannot rename safely fails at its
+  ;; definition. A refused definition aborts the unit, so these go through eval,
+  ;; with the shim loaded into the interaction environment (gsi only).
+  (eval '(##include "host/gambit/syntax-rules-hygiene.ss") (interaction-environment))
+  (let ((refusal
+         (lambda (label form fragment)
+           (check label
+                  (with-exception-catcher
+                    (lambda (e)
+                      (let ((m (if (error-exception? e) (error-exception-message e) "")))
+                        (and (string? m)
+                             (let scan ((i 0))
+                               (cond ((> (+ i (string-length fragment)) (string-length m)) #f)
+                                     ((string=? (substring m i (+ i (string-length fragment))) fragment) #t)
+                                     (else (scan (+ i 1))))))))
+                    (lambda () (eval form (interaction-environment)) 'accepted))
+                  #t))))
+    (refusal "refuses a binder that also appears quoted"
+             '(define-syntax hyg-bad-quote (syntax-rules () ((_ e) (let ((t e)) (list t 't)))))
+             "quoted data")
+    (refusal "refuses a binder also used free"
+             '(define-syntax hyg-bad-free (syntax-rules () ((_ e) (begin (list list) (let ((list e)) list)))))
+             "outside that binding")
+    (refusal "refuses a binder inside a nested syntax-rules"
+             '(define-syntax hyg-bad-nested
+                (syntax-rules () ((_ e) (begin (define-syntax hyg-inner (syntax-rules () ((_) t))) (let ((t e)) t)))))
+             "nested macro definition")
+    (eval '(define-syntax hyg-bind1 (syntax-rules () ((_ (v) e) (let ((v 1)) e)))) (interaction-environment))
+    (refusal "refuses a call whose binding operands it cannot locate"
+             '(define-syntax hyg-bad-call (syntax-rules () ((_ e) (hyg-bind1 x e))))
+             "cannot tell which operands")
+    (eval '(define-syntax hyg-early-caller (syntax-rules () ((_ e) (hyg-late-binder x e)))) (interaction-environment))
+    (refusal "refuses a binding macro defined after a template that calls it"
+             '(define-syntax hyg-late-binder (syntax-rules () ((_ v e) (let ((v 1)) e))))
+             "define this macro before that one")))
+
 ;; ---- main --------------------------------------------------------------------
 
 (assert-contract-names)
@@ -604,6 +709,8 @@
 (test-sa-surface)
 (test-continuations)
 (test-coroutines)
+;; last: its refusal rows load the shim into the interaction environment
+(test-syntax-rules-hygiene)
 
 (printf "\ngambitcheck: ~a failure(s)\n" failures)
 (if (= failures 0)

@@ -266,8 +266,7 @@
 ;; either end: this is that slash's index, or #f. A macro, and each caller
 ;; applies its own interner, so (keyword "x") still calls keyword directly: a split procedure
 ;; that took the interner cost every one-argument string keyword ~1.5ns, and
-;; binding it to a local ~0.5ns. Gambit expands syntax-rules without hygiene,
-;; so the operand is evaluated, once, before the macro binds a name of its own.
+;; binding it to a local ~0.5ns. The operand is evaluated once, before the loop.
 (define-syntax keyword-split-index
   (syntax-rules ()
     ((_ str)

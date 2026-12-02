@@ -302,10 +302,9 @@
 (test-vars)
 (test-equality)
 
-;; converters.ss's keyword-split-index under Gambit's unhygienic syntax-rules:
-;; its operand runs once, and sees the caller's bindings of the names the macro
-;; uses inside; jolt-keyword splits by it. test/chez/transient-test.ss runs the
-;; same rows on Chez.
+;; converters.ss's keyword-split-index: its operand runs once, and sees the
+;; caller's bindings of the names the macro uses inside; jolt-keyword splits by
+;; it. test/chez/transient-test.ss runs the same rows on Chez.
 (define (test-keyword-split)
   (printf "== keyword-split-index operand ==\n")
   (for-each
@@ -322,6 +321,29 @@
     '(("" #f "") ("/" #f "/") ("//" #f "//") ("/a" #f "/a") ("a/" #f "a/")
       ("a//" 1 "a" "/") ("a/b/c" 1 "a" "b/c") ("é/😀" 1 "é" "😀") ("n/ " 1 "n" " "))))
 (test-keyword-split)
+
+;; The spliced host/chez macros that bind a local around an operand, called
+;; with operands naming that local. Gambit's syntax-rules is unhygienic, and
+;; syntax-rules-hygiene.ss (included first by prelude-shims.ss) renames what
+;; each template binds; without it every row here reads the macro's local
+;; (the plain-Gambit answer is in each comment). gambitcheck.ss pins the
+;; mechanism on macros of its own.
+(define (test-macro-hygiene)
+  (printf "== spliced macros keep the caller's locals ==\n")
+  ;; seq.ss define-n-cmp, the emitter's (< ...): binds a and b around the
+  ;; remaining operands (plain Gambit: #f)
+  (check "jolt-n< reads the caller's a" (let ((a 10) (x 5)) (jolt-n< 0 x a)) #t)
+  ;; (plain Gambit: #t)
+  (check "jolt-n<= reads the caller's a and b" (let ((a 1) (b 2)) (jolt-n<= a b 3 b)) #f)
+  ;; collections.ss conj-many binds tail and tl around the conj'd values
+  ;; (plain Gambit: [1 1 <the tail vector>])
+  (check "conj-many reads the caller's tl and tail"
+         (jolt-pr-readable (let ((tl 100) (tail 7)) (conj-many (jolt-vector 1) 2 vec-pad-2 tl tail)))
+         "[1 100 7]")
+  ;; string-builder.ss %sb-char-at evaluates its index inside st and n
+  ;; (plain Gambit: an out-of-range raise, n read as the length 3)
+  (check "%sb-char-at reads the caller's n" (let ((n 1) (st #f)) (%sb-char-at (make-sb-state "abc" 16) n)) #\b))
+(test-macro-hygiene)
 
 ;; Forcing a lazy cell once a thread exists takes seq.ss's claim path
 ;; (cell-force-claimed! for a cell, force-claimed! for a node), which the single-threaded rows above never reach: every

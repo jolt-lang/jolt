@@ -52,6 +52,11 @@
                 ;; top-level defines; regenerate when either changes.
                 cond-expand current-time define-record-type error fl* fl+ fl- fl> floor fold-right fx* fx+ fx- fxand fxarithmetic-shift-left fxarithmetic-shift-right fxbit-count fxior fxmax fxmin fxmodulo fxnot fxquotient fxremainder fxxor fxzero? gensym getenv interaction-environment keyword? let*-values let-values read-file-string thread-yield!))
 
+;; Before any define-syntax: Gambit's syntax-rules is unhygienic, and this
+;; gives the locals every template binds fresh names, as Chez's hygiene does
+;; for the host/chez macros spliced into this unit.
+(##include "syntax-rules-hygiene.ss")
+
 ;; let-values/let*-values: bound in gsi's interpreter but compiled as VARIABLE
 ;; references by gsc -target js ((#!void #!void) at runtime — probed 4.9.7).
 ;; The standard syntax-rules definitions over call-with-values, ours on both

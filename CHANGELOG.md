@@ -65,6 +65,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Runtime macros keep their locals to themselves on the Gambit target.**
+  Gambit's `syntax-rules` is unhygienic, and its boot splices most of the Chez
+  runtime into one unit. Where a runtime macro binds a local around an
+  operand, an operand naming the same thing read the macro's local instead of
+  its own: `(let ((a 10) (x 5)) (jolt-n< 0 x a))` was `#f`, and `(< 0 x a)` in
+  `clojure.core` or the compiler would have compiled that way into the Gambit
+  seed. A scan of the tree found no call site that hit it yet. The Gambit host
+  now gives every local a `syntax-rules` template binds a fresh name on each
+  expansion, which is what Chez's hygiene does, and refuses a template it could
+  not rename safely. The back end prefixes every local it writes for the Gambit
+  target, so a user's local can no longer stand in for a global a runtime macro
+  calls either. Chez output is unchanged.
+
 - **A quoted record literal is the record.** `'#user.P{:a 1}` was the list
   `(user/map->P {:a 1})`, so it was not `=` to `(->P 1)`, and the same held for
   `#user.P[1]`, a literal inside quoted data and one passed to a macro. The
