@@ -11,7 +11,7 @@
             [jolt.host
              :refer [inline-enabled? var-dynamic? var-root-callable? var-linked?]]
             [jolt.passes.types :as types]
-            [jolt.backend-scheme.names :refer [chez-str-lit dl-fqn munge-name]]))
+            [jolt.backend-scheme.names :refer [chez-str-lit dl-fqn munge-name target-prims]]))
 
 ;; The current compilation-unit context (jolt.passes.types unit). ALL emit-session
 ;; state — the mode flags, the direct-link name registries, the record-ctor shape
@@ -64,17 +64,10 @@
 ;; runtime eval path turns it on for user code, where it's the big win.
 (defn var-cache? [] @(:var-cache? (cur)))
 
-;; TARGET PRIMITIVES. The back end emits a small set of Chez-only spellings
-;; directly — the #3% unsafe variants of runtime ops (vector-ref, fx=, the
-;; flonum arithmetic ops) that the PIC inline-cache probe and the proven-
-;; :double/:long emit sites rely on. A target port swaps THIS table, never the
-;; emitter: each key is a MEANING, and all seven emission sites derive their
-;; spelling from :unsafe-prefix + the safe op name (one mechanism, no per-site
-;; strings). A target without unsafe variants maps :unsafe-prefix to "" — every
-;; derived spelling degrades to the checked op, safe-and-slower, never wrong.
+;; The emission target, and its unsafe-op prefix from the per-target table
+;; (names.clj target-prims, where a port adds its entry): all seven emission
+;; sites that write a #3% unsafe variant derive it from here + the safe op name.
 (defn target [] @(:target (cur)))
-(def ^:private target-prims
-  {:chez {:unsafe-prefix "#3%"}})
 (defn unsafe-prefix [] (get-in target-prims [(target) :unsafe-prefix]))
 
 ;; contagion clone sites (jolt devirt-gated fl* contagion for :num fields): a set of

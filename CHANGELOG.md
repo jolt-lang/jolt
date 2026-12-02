@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`Channels.newInputStream` adapts any `ReadableByteChannel`.** Reified and
+  library-defined channels now get the standard `InputStream` read, EOF,
+  range-checking and close-propagation behavior. Jolt socket channels keep
+  their direct stream implementation.
+
 - **`SocketChannel` implements the two standard gathering-write overloads.**
   `write(ByteBuffer[])` and `write(ByteBuffer[], offset, length)` preserve
   segment order, advance each source position by exactly the bytes accepted,
@@ -92,6 +97,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Compiled code's locals stay clear of runtime macros on the Gambit target.**
+  Gambit's `syntax-rules` is unhygienic, and its boot expands the Chez
+  runtime's macros in the same unit as the compiled seed. Where a runtime macro
+  binds a local around an operand, an operand naming the same thing read the
+  macro's local: `(< 0 x a)` compiles to `(jolt-n< 0 x a)`, whose variadic rule
+  rebinds `a`, so with `a` 10 and `x` 5 it was false. A local named like a
+  function the macro calls (`number?`) was called in its place. A scan found no
+  such call site in `clojure.core` or the compiler yet. The back end now
+  prefixes every local it writes for a target whose `syntax-rules` is not
+  hygienic, so neither can happen. Chez output is unchanged.
+
 - **Data that dies in the oldest generation is collected within 64MB of the
   live set.** The collector policy runs a full collection once the heap passes
   `max(2 x live, live + 64MB)`, but it read "live" with the static boot image
@@ -104,6 +120,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   102MB. The nursery's footprint bound counted the image the same way and is
   fixed with it. `jolt.host/gc-old-growth-bytes` now reports 64MB for a small
   program.
+
+- **`JOLT_GC_LOG=1` no longer hangs a program whose threads write to stderr.**
+  The log line was printed through the error port from inside the collector,
+  with every other thread stopped. If one of them had stopped partway through
+  its own stderr write, holding the port's lock, the collector waited on that
+  lock forever: one core spinning, every other thread blocked, and SIGTERM
+  ignored. A web server that logged each request stopped answering within
+  seconds under load. The line is now written straight to descriptor 2.
 
 - **`reduce` over an unchunked lazy seq stops realizing where the JVM does.**
   It realized the next element before checking whether the reducing fn had

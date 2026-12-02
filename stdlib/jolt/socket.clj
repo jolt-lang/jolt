@@ -2118,7 +2118,7 @@
    "toString"       server-channel->str})
 
 ;; -- Channels --
-(defn- channel-stream [ch tag cls marker]
+(defn- socket-channel-stream [ch tag cls marker]
   (when (nil? ch) (throw (NullPointerException. "ch")))
   (when-not (= :socket-channel (jolt.host/ref-get ch :jolt/type))
     (throw (UnsupportedOperationException.
@@ -2128,11 +2128,54 @@
     (jolt.host/ref-put! :fd (jolt.host/ref-get ch :fd))
     (jolt.host/ref-put! :socket ch)))
 
+(defn- generic-channel-read-into! [self b off len]
+  (check-from-index-size! b off len)
+  (if (zero? len)
+    0
+    (.read (jolt.host/ref-get self :channel)
+           (java.nio.ByteBuffer/wrap b off len))))
+
+(def ^:private channel-input-stream-methods
+  {"read"
+   (fn
+     ([self]
+      ;; ChannelInputStream.read() makes one channel read and treats anything
+      ;; other than one byte (EOF, or zero progress) as EOF.
+      (let [b (byte-array 1)
+            n (generic-channel-read-into! self b 0 1)]
+        (if (= n 1) (bit-and (aget b 0) 0xff) -1)))
+     ([self b]
+      (generic-channel-read-into! self b 0 (alength (need-buffer b))))
+     ([self b off len]
+      (generic-channel-read-into! self b off len)))
+   "available"
+   (fn [self]
+     (let [ch (jolt.host/ref-get self :channel)]
+       (if (instance? java.nio.channels.SeekableByteChannel ch)
+         (let [remaining (max 0 (- (.size ch) (.position ch)))]
+           (int (min Integer/MAX_VALUE remaining)))
+         0)))
+   "close"
+   (fn [self] (.close (jolt.host/ref-get self :channel)))})
+
+(defn- channel-input-stream [ch]
+  (when (nil? ch) (throw (NullPointerException. "ch")))
+  (if (= :socket-channel (jolt.host/ref-get ch :jolt/type))
+    (socket-channel-stream ch :socket-input-stream "sun.nio.ch.ChannelInputStream"
+                           :jolt/in-stream)
+    (do
+      (when-not (instance? java.nio.channels.ReadableByteChannel ch)
+        (throw (ClassCastException.
+                (str (class ch) " cannot be cast to java.nio.channels.ReadableByteChannel"))))
+      (doto (tt :channel-input-stream "sun.nio.ch.ChannelInputStream")
+        (jolt.host/ref-put! :jolt/in-stream true)
+        (jolt.host/ref-put! :channel ch)))))
+
 (def ^:private channels-statics
   {"newInputStream"
-   (fn [ch] (channel-stream ch :socket-input-stream "sun.nio.ch.ChannelInputStream" :jolt/in-stream))
+   channel-input-stream
    "newOutputStream"
-   (fn [ch] (channel-stream ch :socket-output-stream "java.nio.channels.Channels$1" :jolt/out-stream))})
+   (fn [ch] (socket-channel-stream ch :socket-output-stream "java.nio.channels.Channels$1" :jolt/out-stream))})
 
 ;; -- value-semantics + registration -------------------------------------------
 
@@ -2141,6 +2184,7 @@
    :socket-option        #{"SocketOption" "java.net.SocketOption"}
    :server-socket        #{"ServerSocket" "java.net.ServerSocket"}
    :socket-input-stream  #{"InputStream" "java.io.InputStream"}
+   :channel-input-stream #{"InputStream" "java.io.InputStream"}
    :socket-output-stream #{"OutputStream" "java.io.OutputStream"}
    :inet-socket-address  #{"InetSocketAddress" "java.net.InetSocketAddress"
                            "SocketAddress" "java.net.SocketAddress"}
@@ -2185,6 +2229,7 @@
     (clojure.core/__register-class-statics! "StandardSocketOptions" standard-socket-options)
     (clojure.core/__register-class-statics! "java.net.StandardSocketOptions" standard-socket-options)
     (clojure.core/__register-class-methods! :socket-input-stream socket-input-stream-methods)
+    (clojure.core/__register-class-methods! :channel-input-stream channel-input-stream-methods)
     (clojure.core/__register-class-methods! :socket-output-stream socket-output-stream-methods)
     (clojure.core/__register-class-methods! :server-socket (merge server-socket-methods option-accessors))
     (clojure.core/__register-class-methods! :inet-socket-address inet-socket-address-methods)

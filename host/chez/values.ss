@@ -110,8 +110,10 @@
 ;; wrong-arity use raises exactly what it raised before.
 ;;
 ;; An arm that uses its operand twice binds it first (jolt-truthy? below), so the
-;; argument expression is still evaluated exactly once; the binding is hygienic
-;; and cannot capture. The single-use arms splice the expression directly.
+;; argument expression is still evaluated exactly once. The operand is the
+;; binding's init, evaluated outside its scope, so it cannot be captured even on
+;; Gambit, whose syntax-rules is not hygienic. The single-use arms splice the
+;; expression directly.
 (define (jolt-nil?-fn x) (jolt-nil-t? x))
 (define-syntax jolt-nil?
   (syntax-rules ()
