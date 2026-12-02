@@ -654,6 +654,24 @@
       ((or (string=? method-name "replaceAll") (string=? method-name "sort")) jolt-nil)
       (else (throw-jvm 'UnsupportedOperationException "")))))
 
+;; x.equals(o) for a value with no equals of its own: =, except that a
+;; defrecord's, or a map's against one, is APersistentMap.mapEquals, the entries
+;; alone. So a record equals any java.util.Map holding them, another record
+;; type's included, where = also compares the record's type.
+(define (jolt-dot-equals obj o)
+  (if (and (or (jrec-record? obj) (jrec-record? o)) (rd-java-map? obj) (rd-java-map? o))
+      (rd-map-equals? obj o)
+      (if (jolt= obj o) #t #f)))
+(define (rd-java-map? x)
+  (jolt-truthy? (instance-check (jolt-symbol #f "java.util.Map") x)))
+(define (rd-map-equals? m o)
+  (and (= (jolt-count m) (jolt-count o))
+       (let loop ((s (jolt-seq m)))
+         (or (jolt-nil? s)
+             (let* ((e (jolt-first s)) (k (jolt-nth e 0 jolt-nil)))
+               (and (jolt-truthy? (jolt-contains? o k))
+                    (jolt=2 (jolt-nth e 1 jolt-nil) (jolt-get o k jolt-nil))
+                    (loop (jolt-next s))))))))
 (define (record-method-dispatch-base obj method-name rest-args)
   (let ((rest (method-rest-args->list rest-args)))
     (cond
@@ -821,7 +839,7 @@
        (if (or (cseq? obj) (empty-list-t? obj) (jolt-lazyseq? obj))
            (jolt-java-hashcode obj)
            (jolt-hash obj)))
-      ((string=? method-name "equals") (and (pair? rest) (if (jolt= obj (car rest)) #t #f)))
+      ((string=? method-name "equals") (and (pair? rest) (jolt-dot-equals obj (car rest))))
       ;; __methodImplCache is the JVM's per-fn protocol-method cache. jolt does not
       ;; cache protocol dispatch, so a read is nil (and the paired set! is a no-op):
       ;; libraries that wrap protocol methods sync this cache (schema's fn
