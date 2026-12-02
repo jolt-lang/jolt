@@ -72,9 +72,20 @@
 (define slow-ms 400)
 (define fsync-start #f)
 (define fsync-end #f)
+;; The slow fsync lasts at least slow-ms and then until the fiber behind it has
+;; finished, up to a 10 s ceiling. A fixed 400 ms window failed when starting
+;; the behind fiber on a loaded runner took the whole window (it finished 405 ms
+;; in) with the carrier free all along. Waiting on the fiber makes the check the
+;; property itself: with the carrier held the behind fiber cannot finish until
+;; the fsync gives up at the ceiling, so it still finishes after the fsync ends.
+(define behind-done #f)
+(define ceiling-ms 10000)
 (set! c-fsync (lambda (fd)
                 (set! fsync-start (wall-ms))
                 (pause slow-ms)
+                (let wait ()
+                  (when (and (not behind-done) (< (- (wall-ms) fsync-start) ceiling-ms))
+                    (pause 5) (wait)))
                 (set! fsync-end (wall-ms))
                 (real-fsync fd)))
 (ev (format "(def fch (open-w ~s))" (path "c")))
@@ -86,6 +97,7 @@
   (when (and (not fsync-start) (< n 1000)) (pause 5) (wait (+ n 1))))
 (define behind (ev "(start-behind)"))
 (define behind-at (jolt-async-take behind))
+(set! behind-done #t)
 (ok "2a. the forcing fiber reached the fsync" (number? fsync-start))
 (ok (format "2b. the queued fiber finished ~ams into the ~ams fsync, before it ended"
             (and fsync-start (- behind-at fsync-start)) slow-ms)

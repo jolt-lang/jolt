@@ -279,6 +279,17 @@ bionic-ci:
 # measured 2026-11-24), so a neighbour's binary build landing on that peak ran
 # the runner out of memory and GitHub reported it lost, with no log.
 QUIET-GATES := fastpathratio stdlibratio specializeratio pmoverhead gambitunbound
+
+# Gates a pull request does not run; main runs them on every push, so a change
+# that breaks one shows on main's next run instead of on the PR. In the
+# month to 2026-12-02 (300 failed runs mined) these were either never the
+# failure, or failed as often on unrelated branches and on main as anywhere —
+# noise that held PRs. The QUIET-GATES are here too: they run one at a time
+# at the end of a shard, so on a PR they cost more wall time than any other
+# gate, and fastpathratio was the most frequent single failure in that month
+# (21 runs, 4 of them main). gambitunbound failed on branches that never
+# touched the Gambit backend (14GB peak, see above).
+PR-SKIP-GATES := $(QUIET-GATES)
 # Runs the QUIET-GATES of $(1) one at a time. -j1 takes the sub-make off the
 # jobserver, so nothing else this make started is running beside them.
 define run-quiet
@@ -303,17 +314,46 @@ gate-run-bionic-ci: $(filter-out $(QUIET-GATES),$(CI-GATES))
 SHARD ?= 1
 SHARDS ?= 1
 SHARD-SET ?= test
-SHARD-POOL = $(sort $(filter-out ci,$(if $(filter ci,$(SHARD-SET)),$(CI-GATES),$(TEST-GATES) $(CI-GATES))))
-SHARD-GATES = $(shell printf '%s\n' $(SHARD-POOL) | awk -v i='$(SHARD)' -v n='$(SHARDS)' '(NR - 1) % n == i - 1')
+# SHARD-TIER=pr leaves out PR-SKIP-GATES: what a pull request runs (ci/plan.sh
+# decides). full, the default, is what a push to main and a merge group run.
+SHARD-TIER ?= full
+SHARD-POOL = $(sort $(filter-out ci $(if $(filter pr,$(SHARD-TIER)),$(PR-SKIP-GATES)),$(if $(filter ci,$(SHARD-SET)),$(CI-GATES),$(TEST-GATES) $(CI-GATES))))
+SHARD-GATES = $(shell printf '%s\n' $(SHARD-POOL) | sh tools/shard-gates.sh '$(SHARD)' '$(SHARDS)' '$(SHARD-WEIGHTS)')
+# What each gate cost in CI, seconds, for the deal above. The deal used to be
+# every SHARDS-th name of the sorted list, which put selfhost, certify, cts and
+# sci in one shard: it ran 27-38 minutes while another finished in 10-15. Refresh
+# it from a run's "gate times" lines (each shard prints its own) when a gate's
+# cost moves a lot; a stale or missing line only unbalances, it never drops a gate.
+SHARD-WEIGHTS := ci/gate-times.txt
+# Each shard times its gates (GATE-TIMING=1, which reaches the quiet sub-make
+# too): their recipe lines run through tools/gate-timer.sh,
+# which appends "<gate> <seconds>" per line to GATE-TIMES, and ci-shard prints
+# the per-gate sums when it finishes, pass or fail.
+#
+# A shard also builds the dev boot cache before any of its gates starts. Most
+# gates drive bin/jolt, and with no fresh target/dev/flat.so every bin/jolt
+# call compiles the runtime from source (~10 s, more on a loaded runner). A
+# fresh CI checkout has none, and only a shard that happened to hold
+# devbootsmoke built it, so in the others systemstreams (~80 calls) took 20
+# minutes and aotcachesmoke 23. devboot costs ~70 s, once per shard.
+GATE-TIMES := $(CURDIR)/target/gate-times
+ifeq (1,$(GATE-TIMING))
+$(SHARD-GATES): SHELL = /bin/sh $(CURDIR)/tools/gate-timer.sh $@ $(GATE-TIMES)
+$(filter-out submodules,$(SHARD-GATES)): | devboot
+endif
 ci-shard:
 	@case '$(SHARD-SET)' in test|ci) ;; *) echo "ci-shard: SHARD-SET must be test or ci, not '$(SHARD-SET)'"; exit 2;; esac
+	@case '$(SHARD-TIER)' in full|pr) ;; *) echo "ci-shard: SHARD-TIER must be full or pr, not '$(SHARD-TIER)'"; exit 2;; esac
 	@if ! [ '$(SHARDS)' -ge 1 ] 2>/dev/null || ! [ '$(SHARD)' -ge 1 ] 2>/dev/null || [ '$(SHARD)' -gt '$(SHARDS)' ]; then \
 	  echo "ci-shard: need 1 <= SHARD <= SHARDS, got SHARD=$(SHARD) SHARDS=$(SHARDS)"; exit 2; fi
-	@echo "ci-shard: $(SHARD-SET) shard $(SHARD)/$(SHARDS), $(words $(SHARD-GATES)) of $(words $(SHARD-POOL)) gates"
-	+@if $(MAKE) --no-print-directory gate-run-ci-shard; then \
+	@echo "ci-shard: $(SHARD-SET) ($(SHARD-TIER) tier) shard $(SHARD)/$(SHARDS), $(words $(SHARD-GATES)) of $(words $(SHARD-POOL)) gates"
+	@mkdir -p target && rm -f '$(GATE-TIMES)'
+	+@if $(MAKE) --no-print-directory gate-run-ci-shard GATE-TIMING=1; then \
+	  $(MAKE) --no-print-directory gate-times; \
 	  echo "OK: $(SHARD-SET) shard $(SHARD)/$(SHARDS) passed ($(words $(SHARD-GATES)) targets)"; \
 	else \
 	  st=$$?; \
+	  $(MAKE) --no-print-directory gate-times; \
 	  echo "FAILED: $(SHARD-SET) shard $(SHARD)/$(SHARDS) did not complete — targets after the failure never ran,"; \
 	  echo "        so nothing here is evidence the rest of the shard passes."; \
 	  exit $$st; \
@@ -322,6 +362,12 @@ gate-run-ci-shard: $(filter-out $(QUIET-GATES),$(SHARD-GATES))
 	$(call run-quiet,$(SHARD-GATES))
 ci-shard-list:
 	@printf '%s\n' $(SHARD-GATES)
+# The last shard's per-gate seconds, heaviest first, in SHARD-WEIGHTS' format.
+# A prerequisite such as testbin is timed under its own name, once.
+gate-times:
+	@echo "gate times (seconds, this shard):"
+	@if [ -f '$(GATE-TIMES)' ]; then \
+	  awk '{ s[$$1] += $$2 } END { for (g in s) print g, s[g] }' '$(GATE-TIMES)' | sort -k2,2nr -k1,1; fi
 
 # Is THIS working tree covered by a complete gate run? A subset run leaves the
 # receipt absent (the wrapper clears it) and any edit since changes the tree hash.
