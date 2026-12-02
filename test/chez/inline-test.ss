@@ -2057,6 +2057,175 @@
              (and (= {:a 1 :b 3} (edit {:b 2 :c 0}))
                   (= [:b] @seen))))"))
 
+;; --- let-threaded edit chains (jolt.passes.edit-chains) ---------------------
+(set-optimize! #t) (set-direct-link-flag! #t)
+(let ((plain (chain-code "(fn [m x y] (let [a (assoc m :w x) b (assoc a :x y)] (assoc b :y 3)))"))
+      (between (chain-code "(fn [m x y] (let [a (assoc m :w x) z (+ x y) b (assoc a :x z)] (assoc b :y 3)))"))
+      (proven (chain-code "(fn [x] (let [m {:z 1} a (assoc m :a x) b (assoc a :b 2)] (assoc b :c 3)))"))
+      (mid-end (chain-code "(fn [m x y] (let [a (assoc m :w x) z (+ x y) b (assoc a :x z) c (assoc b :y 3)] [z c]))"))
+      (two-seq (chain-code "(fn [m1 m2] (let [a (assoc m1 :a 1) b (assoc a :b 2) c (assoc m2 :c 3) d (assoc c :d 4)] [b d]))"))
+      (rebind (chain-code "(fn [m x y] (let [m (assoc m :w x) m (assoc m :x y)] (assoc m :y 3)))"))
+      (mixed (chain-code "(fn [m x] (let [a (update m :a inc) b (assoc a :b x)] (dissoc b :c)))"))
+      (hybrid (chain-code "(fn [m x] (let [a (-> m (assoc :a x) (assoc :b 2))] (assoc a :c 3)))")))
+  (ok "let-threaded assoc chain fuses with one guard and a miss lane"
+      (and (= 1 (count-occ plain "(jolt-edit-chain-safe? ")) (has? plain "(jolt-assoc ")
+           (has? plain "(jolt-assoc3 ") (not (has? plain "jolt-truthy?"))))
+  (ok "let-threaded chain with unrelated binding between steps fuses"
+      (and (= 1 (count-occ between "(jolt-edit-chain-safe? ")) (has? between "(jolt-assoc ")
+           (not (has? between "jolt-truthy?"))))
+  (ok "let-threaded chain on a let-bound map literal fuses without a guard"
+      (and (has? proven "(jolt-assoc ") (not (has? proven "jolt-edit-chain-safe?"))))
+  (ok "let-threaded chain ending in a binding with an intervening binding fuses"
+      (and (= 1 (count-occ mid-end "(jolt-edit-chain-safe? ")) (has? mid-end "(jolt-assoc ")))
+  (ok "two candidate chains in one let fuse the first in binding order"
+      (and (= 1 (count-occ two-seq "(jolt-edit-chain-safe? ")) (= 1 (count-occ two-seq "(jolt-assoc "))))
+  (ok "let-threaded chain rebinding the same local name fuses"
+      (and (= 1 (count-occ rebind "(jolt-edit-chain-safe? ")) (has? rebind "(jolt-assoc ")))
+  (ok "let-threaded mixed chain with update in the first slot fuses and open-codes var updaters"
+      (and (= 1 (count-occ mixed "(jolt-edit-chain-safe? ")) (= 1 (count-occ mixed "(jolt-update-root? "))
+           (has? mixed "(jolt-assoc ") (has? mixed "(jolt-dissoc2 ")
+           (has? mixed "(jolt-n-inc ") (not (has? mixed "jolt-truthy?"))))
+  (ok "hybrid -> and let-threaded chain fuses under one guard"
+      (and (= 1 (count-occ hybrid "(jolt-edit-chain-safe? ")) (has? hybrid "(jolt-assoc "))))
+
+(set-direct-link-flag! #f)
+(ok "let-threaded chain fuses without direct linking too"
+    (let ((e (chain-code "(fn [m x y] (let [a (assoc m :w x) b (assoc a :x y)] (assoc b :y 3)))")))
+      (and (= 1 (count-occ e "(jolt-edit-chain-safe? ")) (has? e "(jolt-assoc "))))
+(set-direct-link-flag! #t)
+
+;; Non-fusion cases for let-threaded chains.
+(for-each
+  (lambda (case)
+    (ok (car case) (not (has? (chain-code (cadr case)) "jolt-edit-chain-safe?"))))
+  '(("an intermediate read in the body does not fuse"
+     "(fn [m] (let [a (assoc m :a 1) b (assoc a :b 2)] [b a]))")
+    ("an intermediate used as both receiver and value does not fuse"
+     "(fn [m] (let [a (assoc m :a 1)] (assoc a :b a)))")
+    ("an intermediate read by an intervening binding does not fuse"
+     "(fn [m] (let [a (assoc m :a 1) z (:a a)] (assoc a :b z)))")
+    ("an intermediate captured by a closure does not fuse"
+     "(fn [m] (let [a (assoc m :a 1) f (fn [] a) b (assoc a :b 2)] [b f]))")
+    ("an intermediate captured only in a dead closure branch does not fuse"
+     "(fn [m] (let [a (assoc m :a 1) f (fn [] (if false a 0)) b (assoc a :b 2)] [b f]))")
+    ("a let chain does not cross an if"
+     "(fn [m flag] (let [a (assoc m :a 1)] (if flag (assoc a :b 2) :other)))")
+    ("a let chain does not cross a do"
+     "(fn [m f] (let [a (assoc m :a 1)] (do (f) (assoc a :b 2))))")
+    ("a let chain does not cross a loop"
+     "(fn [m] (let [a (assoc m :a 1)] (loop [i 0 acc a] (if (< i 1) (recur (inc i) (assoc acc :b i)) acc))))")
+    ("a let chain does not cross a nested let"
+     "(fn [m] (let [a (assoc m :a 1)] (let [b (assoc a :b 2)] b)))")
+    ("an update in a later let slot does not fuse with an earlier binding"
+     "(fn [m] (let [a (assoc m :a 1)] (update a :b inc)))")
+    ("two updates in separate let slots do not fuse"
+     "(fn [m] (let [a (update m :a inc)] (update a :b inc)))")
+    ("a repeated key across let keeps the steps apart"
+     "(fn [m] (let [a (assoc m :a 1)] (assoc a :a 2)))")
+    ("a mid-chain repeated key disqualifies the whole linked path"
+     "(fn [m] (let [a (assoc m :a 1) b (assoc a :b 2) c (assoc b :a 3) d (assoc c :c 4)] d))")
+    ("a lone dissoc and assoc across let saves no copy"
+     "(fn [m x] (let [a (dissoc m :a)] (assoc a :b x)))")))
+
+;; A letrec node is never let-threaded even when its bindings are single-use edit steps.
+(let* ((fuse-pass (var-deref "jolt.passes.edit-chains" "fuse-edit-chains"))
+       (ir (jolt-assoc (fact-ir "(let* [a (assoc {} :a 1)] (assoc a :b 2))")
+                       (fact-kw 'letrec) #t))
+       (out (jolt-invoke1 fuse-pass ir)))
+  (ok "letrec let bindings are not fused"
+      (equal? (jolt-count (ir-at out '(bindings))) 1)))
+
+;; When facts analysis gives up (node budget exceeded), let-threaded fusion is
+;; skipped while direct -> chains still fuse.
+(let* ((pad (let loop ((i 0) (acc "")) (if (= i 3000) acc (loop (+ i 1) (string-append acc " (+ x 1)")))))
+       (src (string-append "(fn [m x] (do" pad " [(let [a (assoc m :a 1)] (assoc a :b 2)) (-> m (assoc :c 3) (assoc :d 4))]))"))
+       (e (chain-code src)))
+  (ok "incomplete facts skips let fusion but still fuses direct -> chains"
+      (and (equal? 0 (jolt-count (facts-for src)))
+           (= 1 (count-occ e "(jolt-edit-chain-safe? ")))))
+
+;; Pass-skip modes stay skipped for let-threaded chains.
+(let ((debug! (var-deref "jolt.backend-scheme" "set-debug-locals!")))
+  (debug! #t)
+  (ok "debug-locals skips let-threaded fusion"
+      (not (has? (chain-code "(fn [m] (let [a (assoc m :a 1) b (assoc a :b 2)] (assoc b :c 3)))")
+                 "jolt-edit-chain-safe?")))
+  (debug! #f))
+(set-optimize! #f) (set-direct-link-flag! #f)
+(ok "optimize-off skips let-threaded fusion"
+    (not (has? (chain-code "(fn [m] (let [a (assoc m :a 1) b (assoc a :b 2)] (assoc b :c 3)))")
+               "jolt-edit-chain-safe?")))
+(set-optimize! #t) (set-direct-link-flag! #t)
+
+;; Proven map that drops and adds through let still keeps the room test.
+(let ((full "(let [m {1 1 2 2 3 3 4 4 5 5 6 6 7 7 8 8} a (dissoc m 1) b (dissoc a 2)] (assoc b 9 9))"))
+  (ok "a proven let chain that drops and adds keeps the room test"
+      (has? (chain-code (string-append "(fn [] " full ")")) "(jolt-edit-chain-safe? "))
+  (ok "a proven let chain that drops and adds stays an array map"
+      (clj= (ev (string-append "(let [r " full "] [(str (type r)) (vec (keys r))])"))
+            (ev "[\"class clojure.lang.PersistentArrayMap\" [3 4 5 6 7 8 9]]"))))
+
+;; Semantic edge cases: shadowing, intervening bindings, multi-use tail,
+;; and update root redefinition.
+(ok "let chain preserves shadowing of operand and base names"
+    (clj= (ev "(let [f (fn [m x] (let [a (assoc m :a x) x (+ x 10) m :shadow b (assoc a :b x)] (assoc b :c m)))]
+                 (f {:z 0} 1))")
+          (ev "{:z 0 :a 1 :b 11 :c :shadow}")))
+(ok "let chain ending in a binding keeps intervening bindings visible to body"
+    (clj= (ev "(let [f (fn [m x] (let [a (assoc m :a x) z (+ x 5) b (assoc a :b z) c (assoc b :c 3)] [z c]))]
+                 (f {:z 0} 1))")
+          (ev "[6 {:z 0 :a 1 :b 6 :c 3}]")))
+(ok "a multi-use earlier binding still allows the single-use tail to fuse"
+    (let ((src "(fn [m] (let [a (assoc m :a 1) z (:a a) b (assoc a :b z)] (assoc b :c 3)))"))
+      (and (= 1 (count-occ (chain-code src) "(jolt-edit-chain-safe? "))
+           (clj= (ev (string-append "(" src " {:z 0})")) (ev "{:z 0 :a 1 :b 1 :c 3}")))))
+(ok "a let-threaded mixed chain honors with-redefs on update at entry"
+    (ev "(let [edit (fn [m] (let [a (update m :b inc) b (assoc a :a 1)] (dissoc b :c)))
+               seen (atom [])
+               original (var-get #'clojure.core/update)]
+           (with-redefs [clojure.core/update (fn [m k f & args] (swap! seen conj k) (apply original m k f args))]
+             (and (= {:a 1 :b 3} (edit {:b 2 :c 0}))
+                  (= [:b] @seen))))"))
+;; A later slot reads update's root after the earlier bindings ran, so a let
+;; chain is not fused through it: an entry read would come too early.
+(ok "an update in a later let slot applies the root an earlier binding installed"
+    (ev "(let [original (var-get #'clojure.core/update)
+               seen (atom [])
+               other (fn [m k f & args] (swap! seen conj k) (apply original m k f args))
+               edit (fn [m] (let [a (assoc m :a (do (alter-var-root #'clojure.core/update (constantly other)) 1))]
+                              (update a :b (constantly 2))))]
+           (try
+             (and (= {:a 1 :b 2} (edit {})) (= [:b] @seen))
+             (finally (alter-var-root #'clojure.core/update (constantly original)))))"))
+
+;; Differential test of let-threaded shapes over all 19 chain-receivers.
+(define let-chain-shapes
+  '("(fn [e events] (let [a (assoc e :a (do (swap! events conj :a) 1)) b (assoc a :b (do (swap! events conj [:b (get e :a)]) 2))] (assoc b :c 3)))"
+    "(fn [e events] (let [a (assoc e :a (do (swap! events conj :a) 1)) z (do (swap! events conj [:mid (get e :a)]) (+ 10 (count @events))) b (assoc a :b z)] (assoc b :c (do (swap! events conj :c) 3))))"
+    "(fn [e events] (let [x 5 a (assoc e :a x) x (do (swap! events conj :shadow) (+ x 10)) b (assoc a :b x)] (assoc b :c x)))"
+    "(fn [e events] (let [a (assoc e :a (do (swap! events conj :a) 1)) z (if (map? e) (do (swap! events conj :z) 9) (throw (ex-info \"mid\" {}))) b (assoc a :b z) c (assoc b :c 3)] (do (swap! events conj z) c)))"
+    "(fn [e events] (let [a (assoc e 0 (do (swap! events conj 0) :x)) b (assoc a 1 :y)] (assoc b 2 (do (swap! events conj 2) :z))))"
+    "(fn [e events] (let [a (update e :b (fn [v] (swap! events conj [:b v]) [v])) b (assoc a :a 1) c (dissoc b :c)] (assoc c :d (do (swap! events conj :d) 4))))"
+    "(fn [e events] (let [a (update e :z (fnil conj []) (do (swap! events conj :arg) :x)) _ (swap! events conj :between) b (assoc a :a 1)] (assoc b :c 3)))"
+    "(fn [e events] (let [a (assoc e :a 1) b (update a :b (fn [v] (if (number? v) (inc v) (throw (ex-info \"upd\" {})))))] (assoc b :c (do (swap! events conj :c) 3))))"
+    "(fn [e events] (let [a (dissoc e :a) b (dissoc a :b :z)] (assoc b :c (do (swap! events conj :c) 3))))"
+    "(fn [e events] (let [a (assoc e :a (do (swap! events conj :a) 1)) z (get a :a) b (assoc a :b z)] (assoc b :c (do (swap! events conj :c) 3))))"))
+(for-each
+  (lambda (shape)
+    (set-optimize! #t) (set-direct-link-flag! #t)
+    (let ((fused (chain-run shape)))
+      (set-optimize! #f) (set-direct-link-flag! #f)
+      (let ((plain (chain-run shape)))
+        (unless (clj= fused plain)
+          (printf "  fused: ~a\n  plain: ~a\n" (jolt-pr-str fused) (jolt-pr-str plain)))
+        (ok (string-append "a fused let chain matches the original: " shape) (clj= fused plain)))))
+  let-chain-shapes)
+(set-optimize! #t) (set-direct-link-flag! #t)
+(ok "an all no-op let chain returns its receiver"
+    (eq? #t (ev "(let [f (fn [e] (let [a (assoc e :a 1)] (assoc a :b 2)))
+                       m {:a 1 :b 2}]
+                   (identical? m (f m)))")))
+
 (set-optimize! #f)
 (set-direct-link-flag! #f)
 
