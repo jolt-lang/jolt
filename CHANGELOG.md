@@ -12,10 +12,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`SocketChannel` implements the two standard gathering-write overloads.**
   `write(ByteBuffer[])` and `write(ByteBuffer[], offset, length)` preserve
   segment order, advance each source position by exactly the bytes accepted,
-  and share the channel's readiness and close-safety rules. The portable path
-  coalesces a bounded prefix for one send, so a large gather may report partial
-  progress as the interface permits; platform `sendmsg`/`WSASend` backends can
-  replace that path without changing its cursor contract.
+  and share the channel's readiness and close-safety rules. On 64-bit Linux,
+  large writes from two heap buffers can use `sendmsg` without copying their
+  payloads. Other gathers coalesce a bounded prefix. Either path may report
+  partial progress as the interface permits.
 
 - **`jolt.ffi/with-byte-array-pointer` lends a byte array, or one of its ranges,
   to a synchronous native operation without copying.** The callback receives
