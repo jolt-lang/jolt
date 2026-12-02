@@ -164,6 +164,14 @@
   Carries :symbol, :namespace (the namespace the alias names) and :ns alongside
   the position."
 
+ :analyze/invalid-impl-head
+ "A `deftype`, `defrecord`, `reify`, `extend-type` or `extend-protocol` head
+  that resolves to a var holding neither a protocol nor a class: `1 is not a
+  protocol`, or for the type `extend-type` extends, `Unable to resolve
+  classname: x`. An unbound var is refused the same way: it is how a protocol
+  defined earlier in the same fn, let or when body looks when the form expands,
+  before that defprotocol has run. Carries :symbol, :var and :ns."
+
  :analyze/invalid-member-access
  "A host interop form that does not parse: (. target member ...), (.method
   target ...) or (.-field target) with a missing or non-symbol member."

@@ -122,32 +122,57 @@
 ;; there, and libraries name unmodelled JVM interfaces routinely; their methods
 ;; then answer by name, as they always have. *allow-unresolved-vars* lifts the
 ;; check, as it does for any other reference.
-(defn- check-impl-head [sym]
-  (when (and (symbol? sym)
-             (not (jolt.host/protocol-key-of sym))
-             (not (jolt.host/allow-unresolved-vars?))
-             (not (try (clojure.core/resolve sym) (catch Throwable _ nil))))
-    (let [ns-part (namespace sym)
-          fail (fn [kind msg extra]
-                 (throw (ex-info msg (merge {:jolt.error/kind kind
-                                             :jolt.error/type :analysis-error
-                                             :jolt.error/symbol (str sym)
-                                             :jolt.error/ns (str *ns*)}
-                                            extra))))]
-      (if (nil? ns-part)
-        (when-not (or (some #{\.} (name sym)) (jolt.host/host-class-name? (name sym)))
-          (fail :analyze/unresolved-symbol
-                (str "Unable to resolve symbol: " (name sym) " in this context")
-                {:jolt.error/suggestions []}))
-        (let [target (or (get (ns-aliases *ns*) (symbol ns-part))
-                         (find-ns (symbol ns-part)))]
-          (cond
-            (and (nil? target) (not (some #{\.} ns-part)))
-            (fail :analyze/unknown-namespace (str "No such namespace: " ns-part)
-                  {:jolt.error/namespace ns-part})
-            (and target (not= "jolt.host" (str (ns-name target))))
-            (fail :analyze/no-such-var (str "No such var: " sym)
-                  {:jolt.error/namespace (str (ns-name target))})))))))
+(defn- check-unresolved-impl-head [sym fail]
+  (let [ns-part (namespace sym)]
+    (if (nil? ns-part)
+      (when-not (or (some #{\.} (name sym)) (jolt.host/host-class-name? (name sym)))
+        (fail :analyze/unresolved-symbol
+              (str "Unable to resolve symbol: " (name sym) " in this context")
+              {:jolt.error/suggestions []}))
+      (let [target (or (get (ns-aliases *ns*) (symbol ns-part))
+                       (find-ns (symbol ns-part)))]
+        (cond
+          (and (nil? target) (not (some #{\.} ns-part)))
+          (fail :analyze/unknown-namespace (str "No such namespace: " ns-part)
+                {:jolt.error/namespace ns-part})
+          (and target (not= "jolt.host" (str (ns-name target))))
+          (fail :analyze/no-such-var (str "No such var: " sym)
+                {:jolt.error/namespace (str (ns-name target))}))))))
+
+;; A head that DOES resolve must resolve to a protocol, a class or a
+;; definterface (whose var definterface marks :jolt/interface). A var holding
+;; anything else is refused (:analyze/invalid-impl-head): in a protocol slot,
+;; "<value> is not a protocol", as the JVM's extend says (its deftype and reify
+;; die on a NullPointerException instead); for extend-type's type,
+;; "Unable to resolve classname", as the JVM says. An UNBOUND var is how a
+;; protocol defined earlier in the same fn, let or when body looks here: the
+;; defprotocol has not run when this form expands, so its key is not known, and
+;; the JVM refuses that body too. Before this, the methods filed under the bare
+;; name and every call answered "No implementation of method".
+(defn- check-impl-head
+  ([sym] (check-impl-head sym :protocol))
+  ([sym slot]
+   (when (and (symbol? sym)
+              (not (jolt.host/protocol-key-of sym))
+              (not (jolt.host/allow-unresolved-vars?)))
+     (let [r (try (clojure.core/resolve sym) (catch Throwable _ nil))
+           fail (fn [kind msg extra]
+                  (throw (ex-info msg (merge {:jolt.error/kind kind
+                                              :jolt.error/type :analysis-error
+                                              :jolt.error/symbol (str sym)
+                                              :jolt.error/ns (str *ns*)}
+                                             extra))))]
+       (if r
+         (when (var? r)
+           (let [bound (bound? r)]
+             (when-not (or (:jolt/interface (meta r))
+                           (and bound (jolt.host/class-object? @r)))
+               (fail :analyze/invalid-impl-head
+                     (cond (= slot :class) (str "Unable to resolve classname: " sym)
+                           bound (str (pr-str @r) " is not a protocol")
+                           :else (str r " is not a protocol: it is unbound when this form expands"))
+                     {:jolt.error/var (str r)}))))
+         (check-unresolved-impl-head sym fail))))))
 
 ;; The head as protocol-key files it, once check-impl-head has let it through.
 (defn- checked-protocol-key [sym]
@@ -1147,7 +1172,7 @@
   ;; tsym may be a symbol/nil (name resolved at compile time) or a computed class
   ;; expression like (Class/forName "[B") — bind its runtime name once. A type
   ;; symbol naming nothing is refused as a protocol head is (check-impl-head).
-  (check-impl-head tsym)
+  (check-impl-head tsym :class)
   (let [literal? (or (nil? tsym) (symbol? tsym))
         tn (gensym "tname")
         tref (if literal? (if (nil? tsym) "nil" (name tsym)) tn)
@@ -1265,7 +1290,7 @@
 ;; definterface is JVM-only; bind the name to a marker and return the name (not a
 ;; var), matching the JVM where definterface yields the interface Class.
 (defmacro definterface [name-sym & body]
-  `(do (def ~name-sym {}) (quote ~name-sym)))
+  `(do (def ~(vary-meta name-sym assoc :jolt/interface true) {}) (quote ~name-sym)))
 
 ;; Compiler.trimGenID: s up to its last "__", if it has one. Plain seq fns, not
 ;; String methods: the macro runs on every host.
