@@ -390,18 +390,40 @@
 (define jolt-fiber-pool-mu (make-mutex))  ; guards pool start/reset
 (define jolt-fiber-pool-started? #f)
 
-;; The pool size. N defaults to the machine's processor count (jolt's
-;; established probe, rt.ss jolt-available-processors — affinity first, then
-;; sysctl/sysconf/env; a standalone load has no runtime and falls back to 1,
-;; which is also the value the R1-R3 gates pin explicitly for determinism).
-;; Overridable by the jolt var clojure.core.async/*fiber-carrier-count* (a
-;; program pins it, e.g. to 1, BEFORE the first :fiber go spawn) or by the
-;; host setter (tests, embedding). #f at any level means "unset". Read once,
-;; at the first pool start; change it via jolt-fiber-pool-reset! + a new
-;; count.
+;; The pool size. In order: the jolt var clojure.core.async/*fiber-carrier-count*
+;; (a program pins it, e.g. to 1, BEFORE the first :fiber go spawn) or the host
+;; setter (tests, embedding); then the system property
+;; clojure.core.async.pool-size, the knob JVM core.async reads for its go pool;
+;; then the machine's processor count with a floor of 8 (jolt-fiber-pool-floor).
+;; #f at any level means "unset". Read once, at the first pool start; change it
+;; via jolt-fiber-pool-reset! + a new count.
+;;
+;; Why a floor (jolt-ht3 follow-up). A go body that does heavy work inline --
+;; datahike's commit! persists its index nodes in a go block -- holds its carrier
+;; for that long, and a fiber cannot move to another. The JVM absorbs this: its
+;; go pool was a fixed 8 threads for most of core.async's life (pool-size), and
+;; 1.9.865 dispatches go to a cached pool that grows. One carrier per core gave
+;; a 4-core machine 4, and datahike's 2000 concurrent synced commits ran 53-56s
+;; there against 49.5s with 8 carriers and 50.7s on the :thread backend. A
+;; carrier that has nothing to run parks on its condition, so the extra ones
+;; cost a stack each and nothing while idle; preemption still time-slices the
+;; fibers on each. The processor count stays the size above 8 cores.
+;;
+;; jolt-available-processors is rt.ss's probe (affinity first, then
+;; sysctl/sysconf/env). A standalone load has no runtime and falls back to 1,
+;; with no floor: the R1-R3 gates pin the count explicitly for determinism.
 (define jolt-fiber-carrier-count-global #f)
+(define jolt-fiber-pool-floor 8)
 (define (jolt-fiber-probe-count)
-  (guard (e (#t 1)) (jolt-available-processors)))
+  (guard (e (#t 1)) (max jolt-fiber-pool-floor (jolt-available-processors))))
+;; clojure.core.async.pool-size as a positive fixnum, or #f. sys-get-property is
+;; java/host-static-methods.ss's (loads later; a runtime reference, guarded so a
+;; standalone load reads it as unset).
+(define (jolt-fiber-pool-size-property)
+  (guard (e (#t #f))
+    (let* ((v (sys-get-property "clojure.core.async.pool-size"))
+           (n (and (string? v) (string->number v))))
+      (and (fixnum? n) (fx>? n 0) n))))
 (define (jolt-fiber-carrier-count)
   (let ((v (guard (e (#t #f))
              (let ((cell (var-cell-lookup "clojure.core.async" "*fiber-carrier-count*")))
@@ -410,6 +432,7 @@
         (and (fixnum? jolt-fiber-carrier-count-global)
              (fx>? jolt-fiber-carrier-count-global 0)
              jolt-fiber-carrier-count-global)
+        (jolt-fiber-pool-size-property)
         (jolt-fiber-probe-count))))
 ;; (jolt-fiber-carrier-count-set! n | #f) — set the pool size for the NEXT
 ;; pool start; #f restores the machine default. Writes both the host global

@@ -159,6 +159,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The fiber carrier pool has at least 8 carriers, and
+  `clojure.core.async.pool-size` sets its size.** It was one carrier per
+  processor. A go body that does heavy work inline holds its carrier for that
+  long, and a fiber cannot move to another one, so on a small machine a few such
+  bodies held most of the pool. The JVM's go pool was a fixed 8 threads for most
+  of core.async's history, and 1.9.865's grows. datahike, whose `commit!`
+  persists its index nodes in a go block, ran 2,000 concurrent synced commits in
+  53–56s on a 4-core machine's 4 carriers and in 49.5s on 8, the same as on
+  threads. Machines with more than 8 processors keep one carrier each. An idle
+  carrier parks, so the extra ones cost a thread stack and nothing else.
+  `*fiber-carrier-count*` still overrides both.
+
 - **Re-entering a raw Scheme continuation no longer promises `identical?`
   results.** The compiler now states one continuation policy, in
   `jolt.passes.facts`: control is one-shot, as `jolt.continuations` already
