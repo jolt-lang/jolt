@@ -364,7 +364,12 @@
   ([f] (completing f identity))
   ([f cf] (fn ([] (f)) ([x] (cf x)) ([x y] (f x y)))))
 
-(defn abs [x] (if (neg? x) (- 0 x) x))
+;; A double or float is Math/abs of its double value, as the reference's
+;; DoubleOps answers: positive zero for -0.0, and a Double for a Float.
+(defn abs [x]
+  (if (float? x)
+    (Math/abs (double x))
+    (if (neg? x) (- 0 x) x)))
 
 (defn NaN? [x]
   (if (number? x) (not (== x x)) (throw (ClassCastException. "NaN? requires a number"))))

@@ -3350,6 +3350,8 @@
   {:suite "numbers / arithmetic" :label "max" :expected "9" :actual "(max 3 9 1)" :portability :common}
   {:suite "numbers / arithmetic" :label "min" :expected "1" :actual "(min 3 9 1)" :portability :common}
   {:suite "numbers / arithmetic" :label "abs" :expected "5" :actual "(abs -5)" :portability :common}
+  {:suite "numbers / arithmetic" :label "abs of negative zero is positive zero" :expected "[\"0.0\" \"0.0\" \"1.5\" 3]" :actual "[(str (abs -0.0)) (str (abs 0.0)) (str (abs -1.5)) (abs -3)]" :portability :common}
+  {:suite "numbers / arithmetic" :label "abs of a float is a double, as Math/abs of its double value" :expected "[\"Double\" \"0.0\" \"Infinity\" \"NaN\" 1/2 \"1.50\"]" :actual "[(.getSimpleName (class (abs (float 2.5)))) (str (abs (float -0.0))) (str (abs ##-Inf)) (str (abs ##NaN)) (abs -1/2) (str (abs -1.50M))]" :portability :jvm}
   {:suite "numbers / arithmetic" :label "promoting + alias" :expected "3" :actual "(+' 1 2)" :portability :common}
   {:suite "numbers / arithmetic" :label "inc' alias" :expected "6" :actual "(inc' 5)" :portability :common}
   {:suite "numbers / n-ary primitive arithmetic" :label "3-arg +/-/* over ^long params" :expected "[12 2 42]" :actual "(do (defn nary3 [^long a ^long b ^long c] [(+ a b c) (- a b c) (* a b c)]) (nary3 7 2 3))" :portability :common}

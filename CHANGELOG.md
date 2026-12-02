@@ -122,6 +122,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   does, and the compiler keeps it as a constant; a macro may also return a
   record value now. A literal whose type is not loaded yet still compiles to
   the constructor call.
+- **`abs` of a double is `Math/abs` of it.** `(abs -0.0)` answered `-0.0`,
+  since `-0.0` is not negative, and `abs` of a positive `Float` answered the
+  `Float`. The reference's `abs` of either is `Math/abs` of the double value:
+  `0.0` for `-0.0`, and always a `Double`.
+
 - **`char-escape-string` and `char-name-string` are maps.** They were functions
   over private maps, so they could be called but `get`, `keys`, `count` and
   `contains?` on them failed, and `(map? char-escape-string)` was false. They
