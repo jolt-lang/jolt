@@ -61,20 +61,38 @@
 
 ;; --- 2. the carrier stays free --------------------------------------------------
 (printf "\n== 2. a fiber behind a forcing one runs during the fsync ==\n")
+;; Timed against the slow fsync's own start and end, on the wall clock that
+;; System/currentTimeMillis reads, not from before the go blocks are compiled: on
+;; a loaded CI runner compiling them took most of the window, and a check timed
+;; from there failed with the carrier free (#1993).
+(define (wall-ms)
+  (let ((t (current-time 'time-utc)))
+    (+ (* 1000 (time-second t)) (quotient (time-nanosecond t) 1000000))))
 (define real-fsync c-fsync)
 (define slow-ms 400)
-(set! c-fsync (lambda (fd) (pause slow-ms) (real-fsync fd)))
+(define fsync-start #f)
+(define fsync-end #f)
+(set! c-fsync (lambda (fd)
+                (set! fsync-start (wall-ms))
+                (pause slow-ms)
+                (set! fsync-end (wall-ms))
+                (real-fsync fd)))
 (ev (format "(def fch (open-w ~s))" (path "c")))
-(define t0 (now-ms))
-(define forcing (ev "(binding [a/*go-backend* :fiber] (a/go (.force fch true) :forced))"))
-(pause 50)   ; the forcing fiber is inside the fsync now
-(define behind (ev "(binding [a/*go-backend* :fiber] (a/go (System/currentTimeMillis)))"))
-(jolt-async-take behind)
-(define behind-at (- (now-ms) t0))
-(ok (format "2a. the queued fiber finished ~ams in, inside the ~ams fsync" behind-at slow-ms)
-    (< behind-at (- slow-ms 100)))
-(ok "2b. the force still answers" (equal? (jolt-pr-str (jolt-async-take forcing)) ":forced"))
-(ok "2c. and took the fsync's time" (>= (- (now-ms) t0) slow-ms))
+;; compiled up front, so starting each fiber below is one call
+(ev "(defn start-forcing [] (binding [a/*go-backend* :fiber] (a/go (.force fch true) :forced)))")
+(ev "(defn start-behind [] (binding [a/*go-backend* :fiber] (a/go (System/currentTimeMillis))))")
+(define forcing (ev "(start-forcing)"))
+(let wait ((n 0))                     ; until the forcing fiber is inside the fsync
+  (when (and (not fsync-start) (< n 1000)) (pause 5) (wait (+ n 1))))
+(define behind (ev "(start-behind)"))
+(define behind-at (jolt-async-take behind))
+(ok "2a. the forcing fiber reached the fsync" (number? fsync-start))
+(ok (format "2b. the queued fiber finished ~ams into the ~ams fsync, before it ended"
+            (and fsync-start (- behind-at fsync-start)) slow-ms)
+    (and fsync-start (number? behind-at)
+         (or (not fsync-end) (< behind-at fsync-end))))
+(ok "2c. the force still answers" (equal? (jolt-pr-str (jolt-async-take forcing)) ":forced"))
+(ok "2d. and took the fsync's time" (and fsync-end (>= (- fsync-end fsync-start) slow-ms)))
 
 ;; --- 3. close during a force ------------------------------------------------------
 (printf "\n== 3. a close while a force is in flight ==\n")
