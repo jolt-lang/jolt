@@ -109,6 +109,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   does, and the compiler keeps it as a constant; a macro may also return a
   record value now. A literal whose type is not loaded yet still compiles to
   the constructor call.
+- **`.toString` of an infinite or NaN double is `Double.toString`'s.**
+  `(.toString ##Inf)` answered `"##Inf"`, the reader's spelling, where the JVM
+  answers `"Infinity"`. `cl-format`'s `~f` and `~$` build on it, so they
+  printed `##inf.0` where the JVM prints `infinity.0`.
 
 - **`clojure.data/diff` consults a type's own `EqualityPartition` and `Diff`.**
   `clojure.data` partitioned and diffed through plain functions, so a deftype

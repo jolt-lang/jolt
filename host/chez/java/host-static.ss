@@ -1832,7 +1832,11 @@
     ;; it follows BigInteger: a radix outside 2..36 renders in base 10 rather than
     ;; raising, and a double has no such overload.
     ("toString"
-     (cond ((null? args) (jolt-num->string n))
+     ;; Double.toString spells the non-finite values Infinity and NaN; the
+     ;; ##Inf spelling is the reader's, which jolt-num->string renders for pr.
+     ;; cl-format's ~f reads its digits off this.
+     (cond ((and (null? args) (flonum? n) (not (finite? n))) (jolt-str-render-one n))
+           ((null? args) (jolt-num->string n))
            ((and (exact? n) (integer? n))
             (let ((radix (jnum->exact (car args))))
               (string-downcase
