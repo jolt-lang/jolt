@@ -517,11 +517,11 @@
            (begin (matcher-t-last-set! m #f) jolt-nil))))))
 
 ;; re-groups: the groups of the matcher's last successful find. Throws when no
-;; match has succeeded, like Clojure's IllegalStateException "No match found".
+;; match has succeeded, Clojure's IllegalStateException "No match found" from
+;; the .group it calls.
 (define (jolt-re-groups m)
   (let ((last (matcher-t-last m)))
-    (if last (irx-result last)
-        (jolt-throw (jolt-ex-info "No match found" (jolt-hash-map))))))
+    (if last (irx-result last) (jolt-matcher-no-match))))
 
 ;; java.util.regex.Matcher methods over a matcher-t. .matches anchors a full-region
 ;; match and remembers it for .group; .group n returns submatch n (0 = whole) or
