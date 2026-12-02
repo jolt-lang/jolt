@@ -1247,8 +1247,9 @@
         (cons "parseDouble" parse-double-or-throw)
         (cons "valueOf" ->double)
         (cons "valueOf(reflect)" jolt-reflect-double-value-of)
-        (cons "toString" (lambda (x) (jolt-str-render-one (->double x))))
-        ;; a Float argument widens, as the double parameter takes it
+        ;; a Float argument widens, as the double parameter takes it:
+        ;; (Double/toString (float 0.1)) is "0.10000000149011612"
+        (cons "toString" (lambda (x) (jolt-str-render-one (jolt-unbox-double x))))
         ;; isNaN(double) and its kin have one overload, which the JVM compiler
         ;; resolves whatever the argument: a Float widens, a long converts, nil
         ;; fails unboxing and a String is no Number
