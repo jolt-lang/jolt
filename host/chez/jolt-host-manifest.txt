@@ -268,6 +268,7 @@ rec-type?
 record-ctor-key
 record-shapes
 record-type?
+record-value-tag
 ref-get
 ref-put!
 refine-extension!

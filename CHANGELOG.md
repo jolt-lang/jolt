@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`SocketChannel` implements the two standard gathering-write overloads.**
+  `write(ByteBuffer[])` and `write(ByteBuffer[], offset, length)` preserve
+  segment order, advance each source position by exactly the bytes accepted,
+  and share the channel's readiness and close-safety rules. The portable path
+  coalesces a bounded prefix for one send, so a large gather may report partial
+  progress as the interface permits; platform `sendmsg`/`WSASend` backends can
+  replace that path without changing its cursor contract.
+
 - **The `Character`, boxed-number and `Float` statics that were still
   missing.** Each was "No matching field or method":
   - `Character`: `codePointBefore`, `codePointCount` and `offsetByCodePoints`;
@@ -65,6 +73,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`reduce` over an unchunked lazy seq stops realizing where the JVM does.**
+  It realized the next element before checking whether the reducing fn had
+  returned `reduced`, and before the fn ran at all, so a source was realized
+  one element past where the reduction stopped or threw. `transduce`, `into`
+  with a transducer, `some`, `every?` and `run!` reduce through it and had the
+  same off-by-one: `(transduce (take 3) conj (map f (iterate inc 1)))` called
+  `f` four times, and an `into` whose step threw on the 4th row had realized a
+  5th. Each now realizes exactly what the JVM does. Chunked seqs still realize
+  a chunk at a time, as on the JVM.
+
+- **A quoted record literal is the record.** `'#user.P{:a 1}` was the list
+  `(user/map->P {:a 1})`, so it was not `=` to `(->P 1)`, and the same held for
+  `#user.P[1]`, a literal inside quoted data and one passed to a macro. The
+  reader now builds the record when its type is loaded, as the JVM's reader
+  does, and the compiler keeps it as a constant; a macro may also return a
+  record value now. A literal whose type is not loaded yet still compiles to
+  the constructor call.
+
 - **`clojure.data/diff` consults a type's own `EqualityPartition` and `Diff`.**
   `clojure.data` partitioned and diffed through plain functions, so a deftype
   or defrecord implementing those protocols (datahike's DB does) was never
@@ -72,6 +98,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   protocols again, extended over nil, `java.util.Set`/`List`/`Map`, arrays and
   `Object` as the reference does, so a record without its own impl still
   partitions as `:map` and an array as `:sequential`.
+
+- **A protocol extended to `Object` now reaches `java.time` values.** With
+  jolt-lang/time loaded, `(extend-protocol P Object ...)` dispatched for
+  numbers, strings and deftypes but threw "No implementation of method" for a
+  `LocalDate`, `LocalDateTime`, `LocalTime` or `Instant`, while `(instance?
+  Object d)` was true. A value a library registers with `__register-class!`
+  now falls back to an `Object` extension like any other value, and its own
+  class still comes first.
 
 - **`Console.readPassword` echoed on Windows.** Echo was turned off only
   through POSIX `tcsetattr`. That was unreachable on Windows until
@@ -159,6 +193,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`go` blocks run on fibers by default.** A parked go block no longer holds
+  an OS thread, which is how the JVM's go works too: it parks as a fiber on a
+  carrier pool of one thread per core. Before, every parked go was a blocked
+  thread from an unbounded pool, so 10 000 concurrent datahike `transact!`
+  calls, each a go waiting on its reply, made 10 000 threads and never
+  finished. `*go-backend*` still takes `:thread`, and `JOLT_GO_BACKEND=thread`
+  makes it the default again. A program that names its own go executor through
+  `clojure.core.async.executor-factory` keeps running go there, as core.async
+  1.9.865 does.
+  - `JOLT_TRACE_PINNED_FIBERS` traces pinned carriers, opt-in as the JDK's
+    `jdk.tracePinnedThreads` is. Set to a number of milliseconds (or to any
+    other value for 20ms), it reports on stderr, once per incident, a fiber
+    that holds its carrier's OS thread in a call that does not park (file
+    I/O, `fsync`, a blocking foreign call) while other fibers wait behind it.
+    Fibers cannot move between carriers, so a pinned carrier can be found but
+    not compensated as the JVM does. Unset, nothing runs and nothing prints.
+
+- **`deftype`, `defrecord`, `reify`, `extend-type` and `extend-protocol`
+  refuse a protocol or interface name that names nothing.** They dispatch by
+  name, so `(deftype T [x] NoSuchIface (foo [_] 1))` expanded anyway and filed
+  its methods under a name no value ever carries. That is how datahike's
+  `data/EqualityPartition` loaded against a `clojure.data` with no such
+  protocol. Now a bare name that is no protocol, var or class is "Unable to
+  resolve symbol", and `alias/Name` is "No such var" or "No such namespace",
+  as on the JVM. The type named in `extend-type` is checked the same way. A
+  dotted class name such as `java.util.RandomAccess` is still accepted
+  whether or not jolt models the class, since jolt cannot tell an interface it
+  does not model from one that does not exist. Code that loaded only because a
+  head was never checked now fails to compile; on the JVM it never loaded.
 - **Re-entering a raw Scheme continuation no longer promises `identical?`
   results.** The compiler now states one continuation policy, in
   `jolt.passes.facts`: control is one-shot, as `jolt.continuations` already
