@@ -109,6 +109,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   does, and the compiler keeps it as a constant; a macro may also return a
   record value now. A literal whose type is not loaded yet still compiles to
   the constructor call.
+- **A split limit is cast as an `int`.** `Pattern.split` and `String.split`
+  take an int, so a limit past the int range is ArithmeticException "integer
+  overflow" through `clojure.string/split`, `.split` on a string and `.split`
+  on a pattern alike. jolt raised Chez's own "fx-: … is not a fixnum" for a
+  limit past the fixnum range and split fully below it.
 
 - **`clojure.data/diff` consults a type's own `EqualityPartition` and `Diff`.**
   `clojure.data` partitioned and diffed through plain functions, so a deftype

@@ -1074,7 +1074,7 @@
 ;; already normalized from split-limit-arg on the dispatch path; normalizing here
 ;; is idempotent, so both callers can hand over whatever they hold.
 (define (jolt-str-split s pat limit)
-  (jvm-split-array (str-irx pat) s (if (number? limit) (exact (truncate limit)) 0)))
+  (jvm-split-array (str-irx pat) s (if (number? limit) (jolt-int-cast limit) 0)))
 (define (jolt-str-sub-sequence s from to) (jolt-substr s (jolt->idx from) (jolt->idx to)))
 (define (jolt-str-simple-name s)
   (let ((i (str-last-index-of s "."))) (if (>= i 0) (substring s (+ i 1) (string-length s)) s)))
@@ -1440,9 +1440,12 @@
         parts)))
 
 ;; The int limit of a .split call, defaulting to 0 (the 1-arg form).
+;; a split limit is an int parameter, so it goes through RT.intCast: a long
+;; outside the int range is "integer overflow", not a bignum that broke the
+;; fixnum loop with Chez's own fx error
 (define (split-limit-arg rest n)
   (if (fx>? (length rest) n)
-      (let ((v (list-ref rest n))) (if (number? v) (exact (truncate v)) 0))
+      (let ((v (list-ref rest n))) (if (number? v) (jolt-int-cast v) 0))
       0))
 
 ;; .split answers a String[], so hand back a real array — seqable, countable,
@@ -1494,7 +1497,7 @@
 ;; (str-split pat s [limit]) -> parts. Regex or literal separator; a positive
 ;; limit caps the part count (the unsplit tail kept), matching core-str-split.
 (define (str-split pat s . opt)
-  (let ((limit (if (and (pair? opt) (not (jolt-nil? (car opt)))) (jolt->idx (car opt)) #f)))
+  (let ((limit (if (and (pair? opt) (not (jolt-nil? (car opt)))) (jolt-int-cast (car opt)) #f)))
     (if (jolt-regex? pat)
         (let ((src (regex-t-source pat)))
           (apply jolt-vector
