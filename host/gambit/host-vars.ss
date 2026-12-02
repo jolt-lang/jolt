@@ -186,9 +186,13 @@
         (cond ((null? as) (prev obj))
               (((caar as) obj) ((cdar as) obj))
               (else (loop (cdr as))))))))
+;; The list ends in "Object", as every other value's tags do, so a protocol
+;; extended to Object reaches a value whose tags-fn doesn't name it.
 (define (jt-jolt-strs->list v)
   (let loop ((s (jolt-seq v)) (acc '()))
-    (if (jolt-nil? s) (reverse acc) (loop (jolt-seq (jolt-rest s)) (cons (jolt-first s) acc)))))
+    (if (jolt-nil? s)
+        (reverse (if (member "Object" acc) acc (cons "Object" acc)))
+        (loop (jolt-seq (jolt-rest s)) (cons (jolt-first s) acc)))))
 (def-var! "clojure.core" "__register-class!"
   (lambda (pred class-fn tags-fn)
     (let ((p (lambda (x) (jolt-truthy? (seam-invoke1 pred x)))))

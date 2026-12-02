@@ -1777,6 +1777,144 @@
                        (catch java.nio.channels.ClosedChannelException _ :closed))
                   :closed)))
     (finally (.close server))))
+
+;; SocketChannel's GatheringByteChannel overloads. The current implementation
+;; deliberately coalesces one bounded prefix before its single send; these
+;; checks pin the public API and cursor rules so a later sendmsg/WSASend backend
+;; can replace that fallback without changing observable semantics.
+(let [server (java.nio.channels.ServerSocketChannel/open)]
+  (try
+    (.bind server (java.net.InetSocketAddress. "127.0.0.1" 0))
+    (let [received (promise)
+          reader (future
+                   (let [peer (.accept server)
+                         bb (java.nio.ByteBuffer/allocate 128)]
+                     (try
+                       (loop [n 0]
+                         (if (= n 12)
+                           (do (.flip bb)
+                               (let [a (byte-array n)]
+                                 (.get bb a)
+                                 (deliver received (String. a "UTF-8"))))
+                           (recur (+ n (.read peer bb)))))
+                       (finally (.close peer)))))
+          c (java.nio.channels.SocketChannel/open (.getLocalAddress server))]
+      (try
+        (check-eq "SocketChannel implements GatheringByteChannel"
+                  (instance? java.nio.channels.GatheringByteChannel c) true)
+        (let [a (java.nio.ByteBuffer/wrap (.getBytes "xxhead" "UTF-8"))
+              _ (.position a 2)
+              empty (java.nio.ByteBuffer/allocate 0)
+              b (.asReadOnlyBuffer
+                 (java.nio.ByteBuffer/wrap (.getBytes "body" "UTF-8")))
+              buffers (into-array java.nio.ByteBuffer [a empty b])]
+          (check-eq "gather write returns the bytes accepted"
+                    (.write c buffers) 8)
+          (check-eq "gather write advances every consumed source"
+                    [(.position a) (.position empty) (.position b)] [6 0 4]))
+        (let [guard (java.nio.ByteBuffer/wrap (.getBytes "NO" "UTF-8"))
+              a (doto (java.nio.ByteBuffer/allocateDirect 4)
+                  (.put (.getBytes "left" "UTF-8"))
+                  (.flip))
+              b (java.nio.ByteBuffer/wrap (.getBytes "over" "UTF-8"))
+              buffers (into-array java.nio.ByteBuffer [guard a b])]
+          (check-eq "gather range writes only the selected buffers"
+                    (.write c buffers 1 1) 4)
+          (check-eq "gather range leaves buffers outside it untouched"
+                    [(.position guard) (.position a) (.position b)] [0 4 0]))
+        (check-eq "gathered bytes arrive in segment order"
+                  (deref received 5000 :hung) "headbodyleft")
+        @reader
+        (finally (.close c))))
+    (finally (.close server))))
+
+;; A gathering write blocked behind a full send buffer owns the descriptor
+;; through io-call, just like a scalar channel write. Close must wake it, and it
+;; must not retry on a descriptor number the OS may already have recycled.
+(let [server (java.nio.channels.ServerSocketChannel/open)]
+  (try
+    (.bind server (java.net.InetSocketAddress. "127.0.0.1" 0))
+    (let [accepted (future (.accept server))
+          c (java.nio.channels.SocketChannel/open (.getLocalAddress server))
+          peer @accepted
+          a (java.nio.ByteBuffer/allocate 32768)
+          b (java.nio.ByteBuffer/allocate 32768)
+          buffers (into-array java.nio.ByteBuffer [a b])
+          result (promise)]
+      (try
+        (future
+          (deliver result
+                   (try
+                     (loop []
+                       (when-not (or (.hasRemaining a) (.hasRemaining b))
+                         (.rewind a) (.rewind b))
+                       (.write c buffers)
+                       (recur))
+                     (catch java.nio.channels.AsynchronousCloseException _ :async-close)
+                     (catch java.nio.channels.ClosedChannelException _ :closed))))
+        (Thread/sleep 200)
+        (.close c)
+        (check-eq "close wakes a blocked gathering write"
+                  (contains? #{:async-close :closed} (deref result 5000 :hung)) true)
+        (finally (.close c) (.close peer))))
+    (finally (.close server))))
+
+(let [server (java.nio.channels.ServerSocketChannel/open)]
+  (try
+    (.bind server (java.net.InetSocketAddress. "127.0.0.1" 0))
+    (let [drained (promise)
+          reader (future
+                   (let [peer (.accept server)
+                         bb (java.nio.ByteBuffer/allocate 8192)]
+                     (try
+                       (loop [n 0]
+                         (if (= n 80000)
+                           (deliver drained n)
+                           (let [r (.read peer bb)]
+                             (.clear bb)
+                             (recur (+ n r)))))
+                       (finally (.close peer)))))
+          c (java.nio.channels.SocketChannel/open (.getLocalAddress server))]
+      (try
+        (let [a (java.nio.ByteBuffer/wrap (byte-array 40000))
+              b (java.nio.ByteBuffer/wrap (byte-array 40000))
+              buffers (into-array java.nio.ByteBuffer [a b])
+              first-n (.write c buffers)]
+          (check-eq "the bounded gather fallback makes partial progress"
+                    first-n 65536)
+          (check-eq "partial gather progress is distributed in order"
+                    [(.position a) (.position b)] [40000 25536])
+          (loop [n first-n]
+            (if (= n 80000)
+              (check-eq "repeated gathers finish the remaining suffix" n 80000)
+              (recur (+ n (.write c buffers)))))
+          (check-eq "the peer receives the whole gathered stream"
+                    (deref drained 5000 :hung) 80000))
+        (finally (.close c) @reader)))
+    (finally (.close server))))
+
+(let [server (java.nio.channels.ServerSocketChannel/open)]
+  (try
+    (.bind server (java.net.InetSocketAddress. "127.0.0.1" 0))
+    (let [peer (future (.accept server))
+          c (java.nio.channels.SocketChannel/open (.getLocalAddress server))
+          p @peer]
+      (try
+        (let [good (java.nio.ByteBuffer/wrap (byte-array [1]))
+              with-nil (into-array java.nio.ByteBuffer [good nil])]
+          (check-eq "a nil gathering array is rejected"
+                    (try (.write c nil) :wrote (catch NullPointerException _ :npe)) :npe)
+          (check-eq "a nil selected buffer is rejected before cursors move"
+                    [(try (.write c with-nil) :wrote (catch NullPointerException _ :npe))
+                     (.position good)]
+                    [:npe 0])
+          (check-eq "a bad gathering range is rejected"
+                    (try (.write c (into-array java.nio.ByteBuffer [good]) 1 1) :wrote
+                         (catch IndexOutOfBoundsException _ :range))
+                    :range))
+        (finally (.close c) (.close p))))
+    (finally (.close server))))
+
 (check-eq "channels are blocking only"
           (let [c (java.nio.channels.SocketChannel/open)]
             (try [(.isBlocking c) (try (.configureBlocking c false) :ok

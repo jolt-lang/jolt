@@ -140,9 +140,23 @@ Reading it:
   past Chez's 61-bit fixnum) and by open-world generator dispatch.
 
 Diagnostics kept out of the table because the JVM has no reference for them:
-`ffi_arenas.clj` and `ffi_typed_arrays.clj` (jolt.ffi), `image_refs.clj` (jolt.image) and `fibers/`.
+`ffi_arenas.clj` and `ffi_typed_arrays.clj` (jolt.ffi), `image_refs.clj` (jolt.image),
+`socket_gather.clj` (two scalar channel writes versus one gathering write over
+loopback), and `fibers/`.
 Run them from this directory with `../bin/jolt -Sdeps '{:paths ["."]}' -m <ns>`
 and compare exact base and candidate runs on one host.
+
+The socket diagnostic accepts `rounds`, `target-MiB-per-sample`, and
+`max-iterations`. It interleaves scalar/gather order over a matrix of payload
+sizes and segment counts, then prints EDN sample and summary maps. Every sample
+checks the exact received bytes with `Arrays/mismatch` and a CRC32. Allocation
+is the process-wide `jolt.profile` counter during the send region, so it also
+includes receiver work that overlaps the measurement; socket setup and byte
+verification are outside it. Read median ratios with `:*-mad-pct`; the full
+`:*-spread-pct` is deliberately sensitive to an isolated scheduler stall. The
+summary's descriptive `:verdict` says `:noise` unless the median gap clears
+twice the noisier arm's median absolute deviation; it is not a significance
+test.
 
 ## Running
 

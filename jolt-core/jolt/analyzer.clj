@@ -1809,6 +1809,11 @@
     (form-tagged? form) (analysis-error :read/invalid-data-reader
                                         (str "No reader function for tag "
                                              (form-tag-name form)))
+    ;; a record value: a #ns.Rec{...} literal the reader built (its type was
+    ;; loaded, as the JVM's reader requires) or one a macro returned. The JVM
+    ;; compiles it as a constant, and so does this -- the quoted-data emitter
+    ;; rebuilds it through its type's map->Rec, once per site.
+    (jolt.host/record-value-tag form) (quote-node form)
     ;; ...and anything else is a live VALUE a macro put in the form it returned,
     ;; not a syntax error: every shape the reader can produce is handled above,
     ;; so what is left came from evaluation. Clojure's compiler falls through to

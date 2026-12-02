@@ -1367,7 +1367,7 @@
   ;; flag, so interrupting one fiber throws that fiber and no other out of its wait,
   ;; and a fiber's Thread/sleep parks it and is interruptible — as a JDK 21 virtual
   ;; thread's does. io-thread runs on one, as on the JVM. What stays different is a
-  ;; go block on the :fiber backend: core.async 1.9.865 runs go blocks on its :mixed
+  ;; go block on the :fiber backend (the default since jolt-w72): core.async 1.9.865 runs go blocks on its :mixed
   ;; pool of PLATFORM threads (dispatch/executor-for :core-async-dispatch), so
   ;; Thread/currentThread inside one is whichever pool thread runs that segment, and
   ;; may differ after each park. jolt's :fiber go block is a fiber, so it answers
@@ -1376,24 +1376,24 @@
   ;; its parks (<!, >!, alts!), which matches what interrupting the pool thread a
   ;; running go block is on does to that block on the JVM.
   {:category :concurrency-model
-   :behavior "(binding [*go-backend* :fiber] (<!! (go [(.isVirtual (Thread/currentThread)) (.getName (Thread/currentThread))])))"
+   :behavior "(<!! (go [(.isVirtual (Thread/currentThread)) (.getName (Thread/currentThread))]))"
    :jvm "go blocks run on core.async's platform dispatch pool: [false \"async-mixed-N\"], and the thread can change across a park"
    :jolt "[true \"\"] — the go block's own virtual thread, stable for its life"
    :check :prose
-   :why "*go-backend* :fiber has no JVM counterpart; the default :thread backend runs a go block on a platform thread, as the JVM does"
+   :why "a fiber is the only way jolt can park a go block without holding an OS thread (the JVM's IOC state machine resumes on whichever pool thread is free; a jolt continuation cannot move threads), so the go block answers the thread it really runs on. *go-backend* :thread gives the JVM's [false \"async-mixed-N\"], at the cost of an OS thread per parked block"
    :note "Pinned by the \"virtual threads / fibers\" rows in test/chez/unit.edn. The fiber's Thread object is virtual-thread-object in host/chez/java/io.ss and its flag is read by current-interrupt-box in host/chez/java/host-static-methods.ss."}
-  ;; A go block on the default :thread backend runs on the :mixed pool, as
+  ;; A go block on the :thread backend (opt-in since jolt-w72) runs on the :mixed pool, as
   ;; core.async 1.9.865 runs one, but its body is a plain function: a park (<!,
   ;; >!, alts!) blocks the pool thread until the op completes. The JVM's go is a
   ;; state machine that gives its dispatch thread back at every park and resumes on
   ;; whichever pool thread is free. So 1000 go blocks parked at once hold 1000 jolt
-  ;; pool threads and none of the JVM's. The :fiber backend (opt-in) parks for real.
+  ;; pool threads and none of the JVM's. The :fiber backend (the default) parks for real.
   {:category :concurrency-model
-   :behavior "(dotimes [_ 1000] (go (<! c))) on the default backend"
+   :behavior "(binding [*go-backend* :thread] (dotimes [_ 1000] (go (<! c))))"
    :jvm "the parked go blocks hold no thread; the :mixed pool stays at its working size"
    :jolt "each parked go block holds a :mixed pool thread until its op completes"
    :check :prose
-   :why "the difference is how many threads the pool holds while blocks are parked, which no single expression renders the same on two machines; the thread backend is a deliberate default (blocking inside go stays legal and parallel), and *go-backend* :fiber is the parking alternative"
+   :why "the difference is how many threads the pool holds while blocks are parked, which no single expression renders the same on two machines. The :thread backend is opt-in, for a go body that must own an OS thread; the default :fiber backend parks without one"
    :note "async.ss async-go-spawn-thread; the :fiber backend is fibers-async.ss jolt-fiber-go-spawn."}
   ;; An alts that both takes from and puts to the same unbuffered channel. On the
   ;; JVM the put finds the alts's own take registered and commits against it: the
@@ -2376,4 +2376,13 @@
    {:suite "time / sdf locale names", :label "explicit ROOT locale id renders ROOT names", :category :host-model}
    {:suite "time / sdf locale names", :label "numeric pattern ignores the locale id", :category :host-model}
    {:suite "time / sdf locale names", :label "unregistered locale id falls back to ROOT", :category :host-model}
-   {:suite "protocols / satisfies?", :label "satisfies? on a class or interface answers instance?", :category :host-model}]}
+   {:suite "protocols / satisfies?", :label "satisfies? on a class or interface answers instance?", :category :host-model}
+
+   ;; deftype / reify resolve a dotted head as a class, and the JVM throws
+   ;; ClassNotFoundException for one that does not exist. jolt has no class files
+   ;; to look in: it cannot tell a JVM interface it does not model
+   ;; (java.util.RandomAccess, clojure.lang.IHashEq) from one that is not there,
+   ;; and libraries name unmodelled interfaces routinely, so a dotted head is
+   ;; accepted and its methods answer by name. A bare or alias-qualified head that
+   ;; names nothing is refused as on the JVM (jolt-cad).
+   {:suite "protocols / unresolvable impl heads", :label "a dotted class name jolt cannot find is still accepted", :category :host-model}]}
