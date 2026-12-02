@@ -109,6 +109,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   does, and the compiler keeps it as a constant; a macro may also return a
   record value now. A literal whose type is not loaded yet still compiles to
   the constructor call.
+- **`clojure.math`'s long parameters cast as `long` does.** `floor-div`,
+  `floor-mod` and the `-exact` fns take `^long` arguments, which go through
+  `RT.longCast`: a NaN is 0 and a double past the long range is
+  "Value out of range for long". jolt raised Chez's own "exact: no exact
+  representation for ##NaN" for a NaN or an infinity, and widened `1e20`.
 
 - **`clojure.data/diff` consults a type's own `EqualityPartition` and `Diff`.**
   `clojure.data` partitioned and diffed through plain functions, so a deftype

@@ -130,10 +130,10 @@
 ;; toward zero (Java's ^long cast) so a double like 7.0 becomes 7, then compute
 ;; on exact integers so the result is a long, not a double.
 (define (jolt-math-floor-div a b)
-  (let ((a (exact (truncate a))) (b (exact (truncate b))))
+  (let ((a (exact-long a)) (b (exact-long b)))
     (if (eqv? b 0) (jolt-l-div0-throw) (floor (/ a b)))))
 (define (jolt-math-floor-mod a b)
-  (let ((a (exact (truncate a))) (b (exact (truncate b))))
+  (let ((a (exact-long a)) (b (exact-long b)))
     (if (eqv? b 0) (jolt-l-div0-throw) (- a (* b (floor (/ a b)))))))
 
 ;; --- IEEE 754 bit-level ops ---------------------------------------------------
@@ -258,7 +258,10 @@
   (if (and (>= r -9223372036854775808) (<= r 9223372036854775807))
       r
       (throw-jvm 'ArithmeticException "long overflow")))
-(define (exact-long x) (exact (truncate (jolt-need-num x))))
+;; a clojure.math ^long parameter: RT.longCast, so a NaN is 0 and a double
+;; past the long range is "Value out of range for long" (truncate and exact
+;; raised a raw Chez condition on NaN or an infinity, and a big double widened)
+(define (exact-long x) (jolt-long-cast (jolt-need-num x)))
 (define (jolt-math-add-exact a b) (jolt-math-long-exact (+ (exact-long a) (exact-long b))))
 (define (jolt-math-subtract-exact a b) (jolt-math-long-exact (- (exact-long a) (exact-long b))))
 (define (jolt-math-multiply-exact a b) (jolt-math-long-exact (* (exact-long a) (exact-long b))))
