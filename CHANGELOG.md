@@ -109,6 +109,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   does, and the compiler keeps it as a constant; a macro may also return a
   record value now. A literal whose type is not loaded yet still compiles to
   the constructor call.
+- **A `java.util.Date` hashes as `Date.hashCode` does.** `hash` of an `#inst`
+  mixed its epoch milliseconds as a long, so it disagreed with the JVM
+  (`(hash (java.util.Date. 1))` is 1 there), and `.hashCode` fell through to
+  an identity hash, so two equal dates answered different `.hashCode`s. Both
+  are now `(int) t ^ (int) (t >> 32)` over `getTime()`, for `java.sql.Date`
+  and `Timestamp` too.
 
 - **`clojure.data/diff` consults a type's own `EqualityPartition` and `Diff`.**
   `clojure.data` partitioned and diffed through plain functions, so a deftype
