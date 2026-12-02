@@ -152,6 +152,17 @@
 ;; at run time, so there the var is returned and the key is looked up when the
 ;; form runs (extend-protocol-key). Before this, the methods filed under the
 ;; bare name and every call answered "No implementation of method".
+(defn- check-var-impl-head [sym r slot fail]
+  (let [bound (bound? r)]
+    (cond
+      (or (:jolt/interface (meta r)) (and bound (jolt.host/class-object? @r))) nil
+      (and (= slot :extend) (not bound)) r
+      :else (fail :analyze/invalid-impl-head
+                  (cond (= slot :class) (str "Unable to resolve classname: " sym)
+                        bound (str @r " is not a protocol")
+                        :else (str r " is not a protocol: it is unbound when this form expands"))
+                  {:jolt.error/var (str r)}))))
+
 (defn- check-impl-head
   ([sym] (check-impl-head sym :protocol))
   ([sym slot]
@@ -165,19 +176,9 @@
                                               :jolt.error/symbol (str sym)
                                               :jolt.error/ns (str *ns*)}
                                              extra))))]
-       (if r
-         (when (var? r)
-           (let [bound (bound? r)]
-             (when-not (or (:jolt/interface (meta r))
-                           (and bound (jolt.host/class-object? @r)))
-               (if (and (= slot :extend) (not bound))
-                 r
-                 (fail :analyze/invalid-impl-head
-                       (cond (= slot :class) (str "Unable to resolve classname: " sym)
-                             bound (str @r " is not a protocol")
-                             :else (str r " is not a protocol: it is unbound when this form expands"))
-                       {:jolt.error/var (str r)})))))
-         (check-unresolved-impl-head sym fail))))))
+       (cond
+         (nil? r) (check-unresolved-impl-head sym fail)
+         (var? r) (check-var-impl-head sym r slot fail))))))
 
 ;; The head as protocol-key files it, once check-impl-head has let it through.
 (defn- checked-protocol-key [sym]
