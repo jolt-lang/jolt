@@ -128,6 +128,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `divideToIntegralValue(mc)`, which keeps at most the context's digits and
   throws "Division impossible" when the integer part does not fit.
 
+- **`(with-precision 0 …)` is unlimited precision.** A `MathContext` of
+  precision 0 means exact arithmetic, but jolt rounded every BigDecimal result
+  to no digits at all: `(with-precision 0 (+ 1.5M 1))` was `0E+1M` and
+  `(with-precision 0 (/ 1M 3))` was `0M` where it throws "Non-terminating
+  decimal expansion".
+
 - **`clojure.data/diff` consults a type's own `EqualityPartition` and `Diff`.**
   `clojure.data` partitioned and diffed through plain functions, so a deftype
   or defrecord implementing those protocols (datahike's DB does) was never

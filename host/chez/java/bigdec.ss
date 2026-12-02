@@ -244,10 +244,10 @@
   (let-values (((ua ub s) (jbd-align a b)))
     (let* ((q (quotient ua ub)) (pref (- (jbigdec-scale a) (jbigdec-scale b)))
            (mc (jbd-math-context))
-           (p (if mc (jbd-mc-precision mc) 0)))
+           (p (and mc (jbd-mc-precision mc))))
       (cond
         ((= q 0) (make-jbigdec 0 pref))
-        ((= p 0) (jbd-pad-to (jbd-strip-to (make-jbigdec q 0) pref) pref))
+        ((not p) (jbd-pad-to (jbd-strip-to (make-jbigdec q 0) pref) pref))
         ((> (jbd-digits q) p)
          (let ((div (expt 10 (- (jbd-digits q) p))))
            (unless (= 0 (remainder q div))
@@ -270,9 +270,10 @@
 ;; MODE}; every exact bigdec result rounds through it (java.math.MathContext).
 (define jbd-kw-precision (keyword #f "precision"))
 (define jbd-kw-rounding (keyword #f "rounding"))
+;; precision 0 is MathContext.UNLIMITED's: exact arithmetic, as with no context
 (define (jbd-math-context)
   (let ((mc (var-deref "clojure.core" "*math-context*")))
-    (if (jolt-nil? mc) #f mc)))
+    (if (or (jolt-nil? mc) (eqv? 0 (jolt-get mc jbd-kw-precision))) #f mc)))
 (define (jbd-mc-precision mc) (jolt-get mc jbd-kw-precision))
 (define (jbd-mc-mode mc)
   (let ((r (jolt-get mc jbd-kw-rounding)))
