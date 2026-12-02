@@ -1272,7 +1272,10 @@
 ;; sorted colls render in :seq order via the calling printer (str vs readable).
 (register-pr-readable-arm! htable-sorted? (lambda (x) (sorted-render x jolt-pr-readable)))
 (register-pr-str-arm! htable-sorted? (lambda (x) (sorted-render x jolt-pr-str)))
-(register-str-render! htable-sorted? (lambda (x) (sorted-render x jolt-str-render-one)))
+;; str of a collection is its readable form, as (str ["a"]) is "[\"a\"]" (the
+;; JVM's toString of a collection is RT.printString): the strings inside keep
+;; their quotes.
+(register-str-render! htable-sorted? (lambda (x) (sorted-render x jolt-pr-readable)))
 
 ;; --- protocol dispatch over builtins (extend-protocol Map/Set on sorted) ------
 ;; value-host-tags (records.ss) drives extend-protocol on host values; a
