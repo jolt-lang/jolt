@@ -527,10 +527,29 @@
   (lambda (tree cmp k) (bt-locate cmp tree k (l i) (make-map-entry (bt-key l i) (bt-val l i)) jolt-nil)))
 (def-var! "jolt.host" "rbt-contains?"
   (lambda (tree cmp k) (bt-locate cmp tree k (l i) #t #f)))
+;; PersistentTreeMap.add: a NEW key reaching its leaf under the default
+;; comparator (cmp nil) must be nil, a Number or Comparable, or it is refused
+;; there, before anything compares it: (sorted-set #{}) throws though a lone key
+;; is never compared. A key that met a stored one was compared on the way down,
+;; and an incomparable one was refused by that compare already.
+(define (bt-default-key-check! cmp k)
+  (when (and (jolt-nil? cmp) (not (bt-default-comparable? k)))
+    (throw-jvm (quote ClassCastException)
+               (string-append "Default comparator requires nil, Number, or Comparable: "
+                              (jolt-str k)))))
+(define (bt-default-comparable? k)
+  (or (jolt-nil? k) (fixnum? k) (string? k) (keyword-t? k) (flonum? k) (symbol-t? k)
+      (char? k) (boolean? k) (pvec? k) (jolt-number? k)
+      ;; only a definite no refuses: a value whose class jolt cannot name passes
+      (let ((cn (jolt-class-name k)))
+        (or (not (string? cn)) (jch-isa? cn "java.lang.Comparable")))))
 (define (bt-assoc tree cmp k v)
   (if (jolt-nil? tree)
-      (let ((l (bt-alloc #t 1))) (vector-set! l 1 k) (vector-set! l 2 v) l)
+      (begin
+        (bt-default-key-check! cmp k)
+        (let ((l (bt-alloc #t 1))) (vector-set! l 1 k) (vector-set! l 2 v) l))
       (let-values (((r old) (bt-ins cmp tree k v 3)))
+        (when (eq? old bt-absent) (bt-default-key-check! cmp k))
         (cond ((not (eq? old bt-absent)) (cons 'rbt-present (or r tree)))
               ((pair? r)
                (let ((t (bt-alloc #f 2)))
@@ -698,6 +717,9 @@
                                 (if (negative? c) (values #f dups) (check (fx+ i 1) (or dups (zero? c)))))))))
             (unless sorted (bt-sort-flat! f m cmp))
             (let ((d (if (or dups (not sorted)) (bt-dedup-flat! f m cmp) m)))
+              ;; the keys a bulk load stores never meet bt-assoc's check
+              (when (jolt-nil? tree)
+                (do ((i 0 (fx+ i 1))) ((fx=? i d)) (bt-default-key-check! cmp (vector-ref f (fx+ i i)))))
               (if (jolt-nil? tree)
                   (make-map-entry (bt-bulk f d) d)
                   (let-values (((t n changed) (bt-merge-load tree cmp f d)))

@@ -906,7 +906,8 @@
         ;; a reference array's backing is a plain vector (na-list->backing's else)
         (make-jolt-array (list->vector xs) kind))))
 (define (na-head-checked? h)
-  (or (fixnum? h) (string? h) (keyword-t? h) (flonum? h) (symbol-t? h) (char? h) (boolean? h)))
+  (or (fixnum? h) (string? h) (keyword-t? h) (flonum? h) (symbol-t? h) (char? h) (boolean? h)
+      (jfloat? h)))
 (define (na-to-array coll)          (na-from-seq coll 'object))
 ;; aclone of nil is nil, an array read punning nil like alength and aget (the
 ;; JVM raises NullPointerException; :permissive in known-divergences.edn).

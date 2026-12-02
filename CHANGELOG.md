@@ -92,6 +92,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`with-meta` and `vary-meta` refuse a map entry.** A `MapEntry` is not an
+  `IObj` on the JVM, so they throw `ClassCastException`; jolt attached the meta.
+
+- **A sorted collection under the default comparator refuses a key that is not
+  nil, a Number or Comparable**, even the first one, with the JVM's "Default
+  comparator requires nil, Number, or Comparable" message.
+  `(sorted-set #{})` answered a set.
+
+- **`into-array` checks the rest of the seq against a `Float` head**, so
+  `(into-array [(float 1) true])` throws "array element type mismatch".
+
 - **Data that dies in the oldest generation is collected within 64MB of the
   live set.** The collector policy runs a full collection once the heap passes
   `max(2 x live, live + 64MB)`, but it read "live" with the static boot image

@@ -580,6 +580,40 @@
            :jvm "throws IllegalArgumentException"
            :jolt "[[2] [1]]"}
    :note "The same narrowing int-array, aset-int and Arrays/fill apply, where the JVM agrees. Verified against Clojure 1.12.5."}
+  ;; The untyped into-array checks the rest of the seq against the head's class
+  ;; only when jolt names that class exactly (a final value class held as its own
+  ;; Scheme type). A collection's class is jolt's report of it, which can be more
+  ;; specific than the JVM's, so checking against it would refuse elements the
+  ;; JVM takes; the cost is taking a few the JVM refuses.
+  {:category :permissive
+   :behavior "(into-array [[1] '(2)]) — a collection head, and a later element of another collection class"
+   :jvm "throws IllegalArgumentException (array element type mismatch)"
+   :jolt "stores it in an array of the head's class"
+   :check {:expr "(vec (into-array [[1] (list 2)]))"
+           :jvm "throws IllegalArgumentException"
+           :jolt "[[1] (2)]"}
+   :note "Found by make fuzz (jolt-xj4ka). A Float, Long, Double, String, Keyword, Symbol, Character or Boolean head is checked as the JVM checks it. Verified against Clojure 1.12.5."}
+  ;; transient on a record rides the copy-on-write transient that lists and seqs
+  ;; use (host/chez/transients.ss), the same superset as theirs.
+  {:category :permissive
+   :behavior "(transient (->R 1)) — a record"
+   :jvm "throws ClassCastException (a record is not IEditableCollection)"
+   :jolt "a copy-on-write transient over the record"
+   :check {:expr "(do (defrecord TrR [a]) (count (persistent! (conj! (transient (->TrR 1)) [:b 2]))))"
+           :jvm "throws ClassCastException"
+           :jolt "2"}
+   :note "Found by make fuzz (jolt-7tp73). Sorted colls are refused as on the JVM. Verified against Clojure 1.12.5."}
+  ;; BigDecimal's parser reports running off the end of its input as an
+  ;; ArrayIndexOutOfBoundsException it wraps in the NumberFormatException; which
+  ;; inputs do is an accident of that parser ("" and "1e" do, "x" does not).
+  {:category :permissive
+   :behavior "(bigdec \"\") — the NumberFormatException's cause"
+   :jvm "a NumberFormatException caused by ArrayIndexOutOfBoundsException"
+   :jolt "a NumberFormatException with no cause"
+   :check {:expr "(bigdec \"\")"
+           :jvm "throws ArrayIndexOutOfBoundsException"
+           :jolt "throws NumberFormatException"}
+   :note "Found by make fuzz (jolt-t75l5). The class callers catch is the same. Verified against Clojure 1.12.5."}
   ;; doseq with an unknown keyword among its bindings: the reference fails from
   ;; inside its own expansion (a NullPointerException, its "steppair" is null),
   ;; while for refuses the same keyword by name. jolt refuses both by name.
