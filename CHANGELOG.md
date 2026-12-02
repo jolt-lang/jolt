@@ -97,6 +97,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`jolt build` no longer holds the whole binary in memory to write it.** The
+  boot was read back as one bytevector (grown block by block) and the stub
+  re-read beside it, all on top of the build's live heap, so a mid-sized app's
+  self-contained build could pass the default heap ceiling (a quarter of
+  physical memory) on a 7 GB machine. The boot now streams onto the stub in
+  1 MiB pieces.
+
 - **Compiled code's locals stay clear of runtime macros on the Gambit target.**
   Gambit's `syntax-rules` is unhygienic, and its boot expands the Chez
   runtime's macros in the same unit as the compiled seed. Where a runtime macro
