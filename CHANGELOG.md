@@ -109,6 +109,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   does, and the compiler keeps it as a constant; a macro may also return a
   record value now. A literal whose type is not loaded yet still compiles to
   the constructor call.
+- **`clojure.math/pow` and `Math/pow` in value position take Java's special
+  cases.** They went through the generic `expt`, whose answer for a negative
+  base is complex and so became `##NaN`: `(pow ##-Inf 2.5)` is `##Inf`,
+  `(pow ##-Inf -0.3)` is `0.0` and `(pow -0.0 -0.3)` is `##Inf` on the JVM.
+  They now use `flexpt`, as the compiled double path already did.
+  `(Math/log1p -0.0)` is `-0.0`, where the series summed it into `0.0`.
 
 - **`clojure.data/diff` consults a type's own `EqualityPartition` and `Diff`.**
   `clojure.data` partitioned and diffed through plain functions, so a deftype
