@@ -563,7 +563,9 @@
 (define (hc-cell-jvm-long-ret? cell)
   (let* ((m (and cell (var-cell-meta cell)))
          (al (and m (jolt-get m hc-kw-arglists))))
-    (and al (not (jolt-nil? al))
+    ;; :arglists is only data: alter-meta! can leave anything there, and a
+    ;; reference to the var must still compile, as it does on the JVM
+    (and al (jolt-sequential? al)
          (let loop ((s (jolt-seq al)) (any #f))
            (if (or (not s) (jolt-nil? s))
                any
