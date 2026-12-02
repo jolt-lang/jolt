@@ -3447,6 +3447,7 @@
   {:suite "numbers / bigdec call position" :label "max tie keeps second operand" :expected "\"1.50\"" :actual "(str (max 1.5M 1.50M))" :portability :common}
   {:suite "numbers / bigdec arithmetic" :label "max (value position)" :expected "3M" :actual "(reduce max [1M 3M 2M])" :portability :common}
   {:suite "numbers / bigdec arithmetic" :label "min (apply)" :expected "1M" :actual "(apply min [3M 1M 2M])" :portability :common}
+  {:suite "numbers / bigdec arithmetic" :label "bigint and biginteger of a BigDecimal truncate toward zero" :expected "[1N -2N 9 1000N 0N 0N 0]" :actual "[(bigint 1M) (bigint -2.5M) (biginteger 9.99M) (bigint 1E+3M) (bigint 0.5M) (bigint 0.00M) (biginteger -0.5M)]" :portability :common}
   {:suite "numbers / literal syntax" :label "ratio -> double" :expected "1/2" :actual "1/2" :portability :common}
   {:suite "numbers / literal syntax" :label "ratio 3/4" :expected "3/4" :actual "3/4" :portability :common}
   {:suite "numbers / literal syntax" :label "neg ratio" :expected "-1/2" :actual "-1/2" :portability :common}
