@@ -65,6 +65,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Compiled code's locals stay clear of runtime macros on the Gambit target.**
+  Gambit's `syntax-rules` is unhygienic, and its boot expands the Chez
+  runtime's macros in the same unit as the compiled seed. Where a runtime macro
+  binds a local around an operand, an operand naming the same thing read the
+  macro's local: `(< 0 x a)` compiles to `(jolt-n< 0 x a)`, whose variadic rule
+  rebinds `a`, so with `a` 10 and `x` 5 it was false. A local named like a
+  function the macro calls (`number?`) was called in its place. A scan found no
+  such call site in `clojure.core` or the compiler yet. The back end now
+  prefixes every local it writes for a target whose `syntax-rules` is not
+  hygienic, so neither can happen. Chez output is unchanged.
+
 - **`reduce` over an unchunked lazy seq stops realizing where the JVM does.**
   It realized the next element before checking whether the reducing fn had
   returned `reduced`, and before the fn ran at all, so a source was realized
