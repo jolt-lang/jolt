@@ -173,6 +173,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to. Chez takes memory in 2MB chunks, so under a ceiling of a few MB the total
   is capped at the ceiling, as the JVM's is.
 
+- **A var whose `:arglists` is not a list compiles as a value again.** After
+  `(alter-meta! (var v) assoc :arglists :bad)`, a later reference to `v` failed
+  to compile with "Don't know how to create ISeq from: clojure.lang.Keyword",
+  because the compiler read `:arglists` on every var reference to look for
+  `^long` arities. It now skips one that isn't a sequence, so `v` and `(var v)`
+  work as they do on the JVM (#2002).
+
 ### Changed
 
 - **`deftype`, `defrecord`, `reify`, `extend-type` and `extend-protocol`
