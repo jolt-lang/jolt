@@ -861,6 +861,10 @@
                                (jolt-hash-map))))
     ((hc-literal? form) form)
     ((symbol-t? form) (jolt-list (hc-sym "quote") (hc-sq-symbol ctx form gsmap)))
+    ;; a record literal whose type was not loaded when it was read: the JVM's
+    ;; reader would have built the record, which syntax-quote hands back whole,
+    ;; so its constructor call stays a call rather than becoming list data
+    ((rdr-ctor-call? form) form)
     ((hc-list? form)
      (apply jolt-list (hc-sym "__sqcat")
             (map (lambda (it) (hc-sq-lower-part ctx it gsmap)) (seq->list form))))
@@ -920,6 +924,11 @@
   (cond ((symbol-t? name) (symbol-t-name name))
         ((string? name) name)
         (else #f)))
+;; A record VALUE in a form -- a #ns.Rec{...} literal the reader built because
+;; its type was loaded, or a record a macro put in its expansion -- answers its
+;; "ns.Name" tag, the namespace (as written, not munged) whose map->Name
+;; rebuilds it; anything else answers nil. A deftype instance is not a record.
+(define (hc-record-value-tag x) (if (jrec-record? x) (jrec-tag x) jolt-nil))
 (define (hc-record-type? ctx name)
   (let ((nm (hc-record-tag-name name)))
     (if (and nm (chez-find-ctor-key nm (hc-current-ns ctx))) #t #f)))
@@ -1402,6 +1411,7 @@
   (def-var! "jolt.host" "form-syntax-quote-lower" hc-syntax-quote-lower)
   (def-var! "jolt.host" "form-syntax-quote-expand" hc-sq-expand-all)
   (def-var! "jolt.host" "record-type?" hc-record-type?)
+  (def-var! "jolt.host" "record-value-tag" hc-record-value-tag)
   (def-var! "jolt.host" "record-ctor-key" hc-record-ctor-key)
   (def-var! "jolt.host" "deftype-ctor-class" hc-deftype-ctor-class)
   (def-var! "jolt.host" "record-shapes" hc-record-shapes)
