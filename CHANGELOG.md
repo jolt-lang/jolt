@@ -92,6 +92,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Compiled code's locals stay clear of runtime macros on the Gambit target.**
+  Gambit's `syntax-rules` is unhygienic, and its boot expands the Chez
+  runtime's macros in the same unit as the compiled seed. Where a runtime macro
+  binds a local around an operand, an operand naming the same thing read the
+  macro's local: `(< 0 x a)` compiles to `(jolt-n< 0 x a)`, whose variadic rule
+  rebinds `a`, so with `a` 10 and `x` 5 it was false. A local named like a
+  function the macro calls (`number?`) was called in its place. A scan found no
+  such call site in `clojure.core` or the compiler yet. The back end now
+  prefixes every local it writes for a target whose `syntax-rules` is not
+  hygienic, so neither can happen. Chez output is unchanged.
+
 - **Data that dies in the oldest generation is collected within 64MB of the
   live set.** The collector policy runs a full collection once the heap passes
   `max(2 x live, live + 64MB)`, but it read "live" with the static boot image

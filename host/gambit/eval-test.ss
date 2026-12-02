@@ -365,6 +365,26 @@
              (set! failures (+ failures 1)))
       (printf "  ok     ^double emission carries no #3% (target-prims :gambit)\n")))
 
+;; every local the back end writes for this target carries the $R escape
+;; (names.clj munge-name, target-prims :unhygienic-syntax-rules?). The seed's
+;; compiled code calls seq.ss's jolt-n< with these locals in this same unit, and
+;; Gambit's syntax-rules is not hygienic: spelled a and x, jolt-n<'s variadic
+;; rule rebinds a around the last operand, so (< 0 x a) with a = 10, x = 5 was
+;; #f, and its fast path called a local named number? in place of the global.
+;; Pinned as text: eval'd code calls eval-fns.ss's function twins, not the
+;; macros, so only a unit-compiled form shows the difference itself.
+(let ((scm (jolt-analyze-emit-form
+             (jolt-ce-read "(defn lt3 [a x number?] (< 0 x a))") "user"))
+      (has? (lambda (s sub)
+              (let loop ((i 0))
+                (cond ((> (+ i (string-length sub)) (string-length s)) #f)
+                      ((string=? (substring s i (+ i (string-length sub))) sub) #t)
+                      (else (loop (+ i 1))))))))
+  (if (and (has? scm "(lambda ($Ra $Rx $Rnumber?)") (has? scm "(jolt-n< 0 $Rx $Ra)"))
+      (printf "  ok     emitted locals carry $R (target-prims :unhygienic-syntax-rules?)\n")
+      (begin (printf "  FAIL   emitted locals are not all $R-prefixed: ~a\n" scm)
+             (set! failures (+ failures 1)))))
+
 ;; a cast on a proven double takes the inline window + flonum->fixnum (the
 ;; back end's :fl-arg branch); the emitted fl>=?/fl<=? and flonum->fixnum
 ;; are prelude-shims names on this host. Edges: the window keeps the cast's
