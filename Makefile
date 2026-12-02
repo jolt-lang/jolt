@@ -318,7 +318,7 @@ SHARD-SET ?= test
 # decides). full, the default, is what a push to main and a merge group run.
 SHARD-TIER ?= full
 SHARD-POOL = $(sort $(filter-out ci $(if $(filter pr,$(SHARD-TIER)),$(PR-SKIP-GATES)),$(if $(filter ci,$(SHARD-SET)),$(CI-GATES),$(TEST-GATES) $(CI-GATES))))
-SHARD-GATES = $(shell printf '%s\n' $(SHARD-POOL) | sh tools/shard-gates.sh '$(SHARD)' '$(SHARDS)' '$(SHARD-WEIGHTS)')
+SHARD-GATES = $(shell printf '%s\n' $(SHARD-POOL) | sh tools/shard-gates.sh '$(SHARD)' '$(SHARDS)' '$(SHARD-WEIGHTS)' '$(QUIET-GATES)' 4)
 # What each gate cost in CI, seconds, for the deal above. The deal used to be
 # every SHARDS-th name of the sorted list, which put selfhost, certify, cts and
 # sci in one shard: it ran 27-38 minutes while another finished in 10-15. Refresh
