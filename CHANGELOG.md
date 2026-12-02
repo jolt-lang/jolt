@@ -109,6 +109,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   does, and the compiler keeps it as a constant; a macro may also return a
   record value now. A literal whose type is not loaded yet still compiles to
   the constructor call.
+- **A lazy seq past `*print-level*` prints `#` without being realized.** The
+  printer forced a lazy seq before looking at the level, so an empty one
+  printed `()` where the JVM prints `#`, and one whose elements throw threw
+  where the JVM, never asking for them, prints `#`:
+  `(binding [*print-level* 1] (pr-str [(map #(/ 1 %) [0])]))` is `"[#]"`.
 
 - **`clojure.data/diff` consults a type's own `EqualityPartition` and `Diff`.**
   `clojure.data` partitioned and diffed through plain functions, so a deftype
