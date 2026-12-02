@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`Channels.newInputStream` adapts any `ReadableByteChannel`.** Reified and
+  library-defined channels now get the standard `InputStream` read, EOF,
+  range-checking and close-propagation behavior. Jolt socket channels keep
+  their direct stream implementation.
+
 - **`SocketChannel` implements the two standard gathering-write overloads.**
   `write(ByteBuffer[])` and `write(ByteBuffer[], offset, length)` preserve
   segment order, advance each source position by exactly the bytes accepted,
