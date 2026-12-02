@@ -185,6 +185,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`go` blocks run on fibers by default.** A parked go block no longer holds
+  an OS thread, which is how the JVM's go works too: it parks as a fiber on a
+  carrier pool of one thread per core. Before, every parked go was a blocked
+  thread from an unbounded pool, so 10 000 concurrent datahike `transact!`
+  calls, each a go waiting on its reply, made 10 000 threads and never
+  finished. `*go-backend*` still takes `:thread`, and `JOLT_GO_BACKEND=thread`
+  makes it the default again. A program that names its own go executor through
+  `clojure.core.async.executor-factory` keeps running go there, as core.async
+  1.9.865 does.
+  - `JOLT_TRACE_PINNED_FIBERS` traces pinned carriers, opt-in as the JDK's
+    `jdk.tracePinnedThreads` is. Set to a number of milliseconds (or to any
+    other value for 20ms), it reports on stderr, once per incident, a fiber
+    that holds its carrier's OS thread in a call that does not park (file
+    I/O, `fsync`, a blocking foreign call) while other fibers wait behind it.
+    Fibers cannot move between carriers, so a pinned carrier can be found but
+    not compensated as the JVM does. Unset, nothing runs and nothing prints.
+
 - **`deftype`, `defrecord`, `reify`, `extend-type` and `extend-protocol`
   refuse a protocol or interface name that names nothing.** They dispatch by
   name, so `(deftype T [x] NoSuchIface (foo [_] 1))` expanded anyway and filed

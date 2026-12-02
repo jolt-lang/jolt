@@ -16,10 +16,12 @@
 ;; representation per site needs &env, macroexpand and resolve. This overlay
 ;; adds the portable dataflow operators — alts!, pipe, pipeline, split, reduce,
 ;; transduce, mult, mix, pub/sub, map, merge, and the deprecated map</map>/… —
-;; ported from clojure.core.async over those primitives. Because go blocks are real
-;; threads, parking ops are ordinary blocking ops and work anywhere; this is a
-;; superset of the JVM model (no fixed thread pool). A channel does keep the JVM's
-;; limit of 1024 pending puts and 1024 pending takes (async.ss ac-check-pending!).
+;; ported from clojure.core.async over those primitives. go runs its body on a
+;; fiber by default (*go-backend* :fiber, async.ss): a park holds no OS thread, as
+;; on the JVM, and parking ops work anywhere in the body, including in functions
+;; it calls, which is a superset of the JVM model. *go-backend* :thread gives each
+;; go an OS thread of its own instead. A channel keeps the JVM's limit of 1024
+;; pending puts and 1024 pending takes (async.ss ac-check-pending!).
 
 (ns clojure.core.async
   (:refer-clojure :exclude [reduce transduce into merge map take partition partition-by bounded-count])

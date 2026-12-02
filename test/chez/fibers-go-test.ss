@@ -4,8 +4,8 @@
 ;;
 ;; R4 (fibers-r4-go.md) delivers two things:
 ;;   1. clojure.core.async/go on the fiber backend, opt-in via the dynamic var
-;;      *go-backend* (:thread default, :fiber opt-in) read AT SPAWN TIME. The
-;;      default stays byte-for-byte today's go (a real OS thread). Parking works
+;;      *go-backend* read AT SPAWN TIME (:fiber has been the default since R6,
+;;      jolt-w72; :thread is the opt-in real OS thread). Parking works
 ;;      ACROSS FUNCTION BOUNDARIES — a go body calling a function that calls a
 ;;      function that does <! — the headline capability. The carrier is exactly
 ;;      ONE OS thread (fibers.ss), started lazily on the first :fiber spawn,
@@ -112,12 +112,12 @@
 (printf "== R4: go on fibers, alts! as a wait set ==\n")
 
 ;; --- 1. a :fiber go body runs to completion; value lands on the channel ------
-;; The same shape under the default :thread backend first (the no-touch
-;; baseline), then the opt-in :fiber backend. Note the FIRST :fiber spawn
+;; The same shape under the default backend (:fiber since jolt-w72) first,
+;; then :fiber bound explicitly. Note the FIRST :fiber spawn
 ;; starts the R4 carrier lazily and it stays live for the rest of the file.
 (printf "\n== 1. go body runs, value lands on the channel ==\n")
 (define r1a (ev "(<!! (go 42))"))
-(ok "1a. default :thread backend value" (= r1a 42))
+(ok "1a. default backend value" (= r1a 42))
 (define r1b (ev "(binding [*go-backend* :fiber] (<!! (go 42)))"))
 (ok "1b. :fiber backend value" (= r1b 42))
 
