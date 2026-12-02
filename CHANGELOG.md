@@ -17,6 +17,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   progress as the interface permits; platform `sendmsg`/`WSASend` backends can
   replace that path without changing its cursor contract.
 
+- **`jolt.ffi/with-byte-array-pointer` lends a byte array, or one of its ranges,
+  to a synchronous native operation without copying.** The callback receives
+  the pinned range's interior pointer and length. The pointer retires when the
+  callback exits and cannot be retained or held across a park; a readiness loop
+  releases it before waiting and acquires a fresh pointer for its next attempt.
+  Range rejection happens before pinning, exceptional and nonlocal exits
+  unlock, nested scopes balance their pins, and resuming a retired continuation
+  raises `IllegalStateException` before it can observe the stale address.
+
 - **The `Character`, boxed-number and `Float` statics that were still
   missing.** Each was "No matching field or method":
   - `Character`: `codePointBefore`, `codePointCount` and `offsetByCodePoints`;

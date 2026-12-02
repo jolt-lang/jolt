@@ -943,6 +943,60 @@
                   (ffi-typed-range-ok? off n (ja-len arr)))
        (ffi-byte-range-error who arr off n)))))
 
+;; A scoped interior pointer into a byte-array's bytevector backing. The range
+;; is validated before the object is pinned or the receiver runs. The pointer
+;; belongs only to this dynamic extent: native code must not retain it, and a
+;; caller using it for nonblocking I/O must release the scope before parking for
+;; readiness. lock-object keeps the backing stable across allocations and a GC;
+;; nested scopes are safe because Chez counts locks. A counted runtime lock also
+;; keeps a fiber on its carrier and makes an attempted park fail before the
+;; scheduler commits it; otherwise timer preemption could leave this wind before
+;; the receiver even begins. The retirement guard is essential: re-entering a
+;; captured continuation would otherwise resume with the address computed before
+;; the backing was unlocked and possibly moved.
+(define (ffi-with-locked-byte-range who arr off n receive arg)
+  (let ((off (ffi-byte-index off)) (n (ffi-byte-index n)))
+    (ffi-check-byte-range who arr off n)
+    (let ((bv (jolt-array-vec arr)) (retired? #f))
+      ;; jolt-locks-enter! is the masked edge: preemption cannot land between
+      ;; pinning the backing and installing the cleanup wind. If pinning itself
+      ;; fails, balance the count before propagating the failure.
+      (jolt-locks-enter!)
+      (guard (e (#t (jolt-locks-exit!) (raise e)))
+        (sa-lock-object bv))
+      (dynamic-wind
+        (lambda ()
+          (when retired?
+            (throw-jvm 'IllegalStateException
+                       "jolt.ffi: scoped byte-array pointer continuation cannot be re-entered")))
+        (lambda ()
+          (receive (+ (object->reference-address bv) off) n arg))
+        (lambda ()
+          (set! retired? #t)
+          ;; Dropping the runtime count is the final cleanup even if an internal
+          ;; unlock failure is raised.
+          (dynamic-wind
+            void
+            (lambda () (sa-unlock-object bv))
+            (lambda () (jolt-locks-exit!))))))))
+
+(define (ffi-invoke-byte-array-pointer p n f) (jolt-invoke2 f p n))
+(define (ffi-with-byte-array-pointer-range arr off n f)
+  (ffi-with-locked-byte-range "with-byte-array-pointer" arr off n
+                              ffi-invoke-byte-array-pointer f))
+(define ffi-with-byte-array-pointer
+  (case-lambda
+    ((arr f)
+     ;; Let the range helper report the ordinary expected-byte-array error. The
+     ;; zero here is observed only for an invalid value; a valid array supplies
+     ;; its complete length.
+     (ffi-with-byte-array-pointer-range
+       arr 0 (if (and (jolt-array? arr) (eq? (jolt-array-kind arr) 'byte))
+                 (ja-len arr) 0)
+       f))
+    ((arr off n f)
+     (ffi-with-byte-array-pointer-range arr off n f))))
+
 (define (ffi-read-into! ptr arr off n)
   (let* ((n (ffi-byte-index n)) (off (ffi-byte-index off)) (p (jnum->exact ptr)))
     (ffi-check-byte-range "read-into!" arr off n)
@@ -964,13 +1018,15 @@
 (def-var! "jolt.ffi" "read-array" ffi-read-array)
 (def-var! "jolt.ffi" "read-into!" ffi-read-into!)
 (def-var! "jolt.ffi" "write-array" ffi-write-array)
+(def-var! "jolt.ffi" "with-byte-array-pointer" ffi-with-byte-array-pointer)
 ;; …and under the reserved names, for the same reason as __read/__write below:
-;; stdlib/jolt/ffi.clj defines read-array, write-array and read-into! over these
-;; to add the typed forms, so it needs a name for the primitive its own
-;; definition has not taken.
+;; stdlib/jolt/ffi.clj defines read-array, write-array, read-into! and
+;; with-byte-array-pointer over these to add typed forms or public metadata, so
+;; it needs a name for the primitive its own definition has not taken.
 (def-var! "jolt.ffi" "__read-array" ffi-read-array)
 (def-var! "jolt.ffi" "__write-array" ffi-write-array)
 (def-var! "jolt.ffi" "__read-into!" ffi-read-into!)
+(def-var! "jolt.ffi" "__with-byte-array-pointer" ffi-with-byte-array-pointer)
 
 ;; --- typed array moves ------------------------------------------------------
 ;; The wider widths of read-array / write-array / read-into!: block copies
