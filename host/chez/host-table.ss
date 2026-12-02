@@ -1245,15 +1245,21 @@
 ;; sorted-map prints "{k v, k v}" (", " between pairs) like the pmap arm.
 ;; *print-level* and *print-length* apply as to the hash collections (the JVM
 ;; prints both through print-sequential): a level past the limit is "#", and at
-;; most *print-length* elements are rendered before "...".
+;; most *print-length* elements are rendered before "...". Under
+;; *print-namespace-maps*, keys that share one namespace lift it, #:a{:b 1}, as
+;; print-map's lift-ns does for every map (pr-seq-shared-ns, printing.ss).
 (define (sorted-map-render sc render)
   (if (jolt-print-hash?) "#"
       (with-deeper-print
-        (string-append "{"
-          (jolt-str-join-comma
-            (jolt-limited-seq-strs (jolt-seq (sc-call sc kw-op-seq))
-              (lambda (e) (string-append (render (jolt-nth e 0)) " " (render (jolt-nth e 1))))))
-          "}"))))
+        (let* ((s (jolt-seq (sc-call sc kw-op-seq)))
+               (ns (pr-seq-shared-ns s)))
+          (string-append (if ns (string-append "#:" ns "{") "{")
+            (jolt-str-join-comma
+              (jolt-limited-seq-strs s
+                (lambda (e)
+                  (let ((k (jolt-nth e 0)))
+                    (string-append (render (if ns (pr-strip-ns k) k)) " " (render (jolt-nth e 1)))))))
+            "}")))))
 (define (sorted-set-render sc render)
   (if (jolt-print-hash?) "#"
       (with-deeper-print

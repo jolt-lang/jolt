@@ -109,6 +109,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   does, and the compiler keeps it as a constant; a macro may also return a
   record value now. A literal whose type is not loaded yet still compiles to
   the constructor call.
+- **A sorted map prints with namespace-map syntax.** Under
+  `*print-namespace-maps*`, which the REPL and scripts bind, a map whose keys
+  share one namespace prints as `#:a{:b 1, :c 2}`. Hash and array maps did; a
+  sorted map printed `{:a/b 1, :a/c 2}` through `pr`, `print` and `str` alike.
 
 - **`clojure.data/diff` consults a type's own `EqualityPartition` and `Diff`.**
   `clojure.data` partitioned and diffed through plain functions, so a deftype
