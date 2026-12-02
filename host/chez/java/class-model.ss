@@ -284,11 +284,23 @@
 ;; = compares jclass values by name (stable interning makes this eq?-level);
 ;; strings are no longer = to a jclass — class-key survives for internal
 ;; dispatch boundaries only (multimethod tables, catch dispatch, isa?).
-(register-eq-arm! (lambda (a b) (and (jclass? a) (jclass? b)))
-                  (lambda (a b) (if (or (jclass-retired? a) (jclass-retired? b))
-                                    (eq? a b)
-                                    (let ((ka (class-key a)) (kb (class-key b)))
-                                      (and ka kb (string=? ka kb) #t)))))
+;;
+;; Two classes, and a class's hash, are answered by jolt=2, jolt-hash and
+;; jolt-hasheq ahead of their arm walks, through these two. Before, a class
+;; reached its own arm only after ~28 others: (= Long Double) cost 373 ns against the JVM's
+;; 9, and (get m SomeClass) 361 ns against 18, because every library that loads
+;; adds arms ahead of it. Fressian's writer looks its handler up by class for
+;; every value it writes, which made class compares 70% of a datahike commit's
+;; CPU.
+;; Both are classes, so class-key's answer is the name: read it directly. Two
+;; tokens of one name can coexist (a dropped spelling re-interned, above), so
+;; the name compare stays; eq? settles the common case first.
+(define (jclass-equiv=? a b)
+  (or (eq? a b)
+      (let ((sa (jhost-state a)) (sb (jhost-state b)))
+        (and (fx=? (vector-length sa) 1) (fx=? (vector-length sb) 1)   ; neither retired
+             (string=? (vector-ref sa 0) (vector-ref sb 0))))))
+(register-eq-arm! (lambda (a b) (and (jclass? a) (jclass? b))) jclass-equiv=?)
 ;; A deftype/defrecord TYPE TOKEN and (class inst) are the same Class object on
 ;; the JVM — identical?, not merely =. jolt spells them differently (the token is
 ;; the ctor procedure, so it stays callable) and they compared unequal, so
@@ -308,9 +320,33 @@
                                        (and ka kb (string=? ka kb) #t)))))
 ;; A retired token is = only to itself, so it need not hash with its name; it
 ;; hashes apart from it, as the JVM's two Class objects do.
-(register-hash-arm! jclass? (lambda (x) (if (jclass-retired? x)
-                                            (jolt-hash (string-append (jclass-name x) retired-tag-marker))
-                                            (jolt-hash (jclass-name x)))))
+(define (jclass-hash x)
+  (if (jclass-retired? x)
+      (jolt-hash (string-append (jclass-name x) retired-tag-marker))
+      (jolt-hash (jclass-name x))))
+(register-hash-arm! jclass? jclass-hash)
+;; (jclass-compare c x) — c a class, x anything not eq? to it: what the two eq
+;; arms above answer for the pair, or 'walk when neither claims it and the walk
+;; must decide. A class equals another class by jclass-equiv=?, and a deftype's
+;; ctor token of the same name unless c is retired (the second arm); a base
+;; scalar or any other procedure never. jolt=2 calls this ahead of its walk for
+;; a pair with a class on either side. Fressian's handler table scans keys AND
+;; handler fns with =, so class-vs-fn is its hottest pair.
+(define (jclass-compare c x)
+  (cond ((jclass? x) (jclass-equiv=? c x))
+        ((procedure? x)
+         (and (deftype-ctor-tag x) (not (jclass-retired? c))
+              (let ((ka (class-key c)) (kb (class-key x)))
+                (and ka kb (string=? ka kb) #t))))
+        ((base-scalar? x) #f)
+        (else 'walk)))
+;; The arms above stay registered, so every walk still finds them (Gambit's
+;; jolt-hasheq, jolt-identity-hashed?, the image writer); jolt=2, jolt-hash and
+;; jolt-hasheq just answer a class first, with the same values. Installed AFTER
+;; the registrations, because from here on eq-fast-probes and hash-fast-probes
+;; hold class probes, and they would refuse the very arms that define class
+;; equality. Every arm registered later is checked against them.
+(jolt-class-value-install! jclass? jclass-compare (make-class-obj "java.lang.Long") (make-class-obj "java.lang.String"))
 ;; The nine primitive classes. jolt names them exactly as the JVM does — the
 ;; class `long` is spelled "long" — and they are in no class graph row, so this
 ;; literal set is what tells them from a reference class.
