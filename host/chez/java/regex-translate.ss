@@ -1351,14 +1351,18 @@
       ((#\v) (values vertical-ws-sre (+ i 1)))
       ((#\V) (values `(~ ,vertical-ws-sre) (+ i 1)))
       ((#\p #\P) (parse-prop c src i end))
-      ;; Two escapes the JVM compiles and jolt cannot build, refused as syntax
+      ;; Three escapes the JVM compiles and jolt cannot build, refused as syntax
       ;; errors rather than matched as the literal letter (which is what an
       ;; unknown escape falls to below): \N{NAME} needs the Unicode name table,
-      ;; \X the grapheme-cluster rules. known-divergences.edn carries both.
+      ;; \X the grapheme-cluster rules, and \G an anchor at the previous match's
+      ;; end, where an irregex anchor sees only the region origin.
+      ;; known-divergences.edn carries all three.
       ((#\N)
        (java-re-error "\\N{name} is unsupported on jolt (no Unicode character name table)" i))
       ((#\X)
        (java-re-error "\\X (extended grapheme cluster) is unsupported on jolt" i))
+      ((#\G)
+       (java-re-error "\\G (end of the previous match) is unsupported on jolt" i))
       ((#\e) (values (integer->char #x1B) (+ i 1)))
       ((#\t) (values #\tab (+ i 1)))
       ((#\n) (values #\newline (+ i 1)))
