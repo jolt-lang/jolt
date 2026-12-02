@@ -92,6 +92,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A `binding` of `*out*` inside `with-out-str` holds across a fiber's
+  preemption.** The capture pushed its own `*out*` frame again each time a
+  preempted fiber resumed in it, so from the next quantum on the body's writer
+  lost to the capture. `cl-format`'s `~S` on a fiber, which prints under a
+  binding of its own, returned an empty string and wrote its text into the
+  enclosing capture.
+
 - **Data that dies in the oldest generation is collected within 64MB of the
   live set.** The collector policy runs a full collection once the heap passes
   `max(2 x live, live + 64MB)`, but it read "live" with the static boot image
