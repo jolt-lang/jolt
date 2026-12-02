@@ -3228,10 +3228,11 @@
                                (jolt-object-content x))))))
          (cls (and (string? cls) cls))
          (hex (and cls (or hex (jolt-identity-hex x))))
-         ;; an array's class name is quoted, as Clojure's print-method writes it
+         ;; an array's class name goes through print-method, as Clojure's
+         ;; print-object writes it, so it is quoted only when printing readably
          (array? (and hex (fx>? (string-length cls) 0) (char=? (string-ref cls 0) #\[)))
          (content (if (and array? (not (string? content))) (string-append cls "@" hex) content))
-         (cls* (and hex (if array? (string-append "\"" cls "\"") cls))))
+         (cls* (and hex (if (and array? readable? (jolt-pr-readable?)) (string-append "\"" cls "\"") cls))))
     ;; each form is one string-append: building the #object[cls 0xhex head first
     ;; and appending to it copied it twice
     (cond ((not hex) (format "~a" x))
