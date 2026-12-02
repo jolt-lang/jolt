@@ -318,10 +318,13 @@
     ((cmp coll) (jolt-sort* (cmp->less cmp) coll))))
 ;; clojure.lang.ArraySeq: RT.sort copies into an Object[], sorts it in place and
 ;; hands back that array's seq, so (class (sort …)) is an ArraySeq on the JVM.
+;; The reference gives that seq the collection's metadata.
 (define (jolt-sort* less? coll)
   (let ((s (jolt-seq coll)))
     (if (jolt-nil? s) jolt-empty-list
-        (list->cseq/k (list-sort less? (seq->list s)) sk-array-seq))))
+        (let ((r (list->cseq/k (list-sort less? (seq->list s)) sk-array-seq))
+              (m (jolt-meta coll)))
+          (if (jolt-nil? m) r (jolt-with-meta r m))))))
 
 ;; identical?: reference identity (Clojure ==). eq? gives pointer identity over
 ;; the value model — interned keywords/fixnums/nil compare equal, distinct

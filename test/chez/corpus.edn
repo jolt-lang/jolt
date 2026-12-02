@@ -3154,6 +3154,7 @@
   ;; original and the copy together, whichever is walked first.
   {:suite "metadata / collection ops preserve meta" :label "with-meta on a cons shares its unforced tail (original walked first)" :expected "[3 {:m 1} [1 2 3]]" :actual "(let [a (atom 0) s (seq (map (fn [x] (swap! a inc) x) (list 1 2 3))) t (with-meta s {:m 1})] (doall s) (doall t) [@a (meta t) (vec t)])" :portability :common}
   {:suite "metadata / collection ops preserve meta" :label "with-meta on a cons shares its unforced tail (copy walked first)" :expected "[3 {:m 1} [1 2 3] [1 2 3]]" :actual "(let [a (atom 0) s (seq (map (fn [x] (swap! a inc) x) (list 1 2 3))) t (with-meta s {:m 1})] (doall t) (doall s) [@a (meta t) (vec t) (vec s)])" :portability :common}
+  {:suite "metadata / collection ops preserve meta" :label "sort and sort-by keep the collection's meta" :expected "[{:m 1} {:m 1} {:m 1} nil]" :actual "[(meta (sort (with-meta [2 1] {:m 1}))) (meta (sort > (with-meta '(1 2) {:m 1}))) (meta (sort-by - (with-meta #{1 2} {:m 1}))) (meta (sort (with-meta [] {:m 1})))]" :portability :common}
   {:suite "metadata / def metadata" :label "^:dynamic var binds" :expected "9" :actual "(do (def ^:dynamic *d* 1) (binding [*d* 9] *d*))" :portability :common}
   {:suite "metadata / def metadata" :label "^:private on var" :expected "true" :actual "(do (def ^:private pv 1) (:private (meta (var pv))))" :portability :common}
   {:suite "metadata / def metadata" :label "^Type tag on var" :expected "java.lang.String" :actual "(do (def ^String tv \"a\") (:tag (meta (var tv))))" :portability :jvm}
