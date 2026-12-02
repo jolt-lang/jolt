@@ -167,6 +167,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`deftype`, `defrecord`, `reify`, `extend-type` and `extend-protocol`
+  refuse a protocol or interface name that names nothing.** They dispatch by
+  name, so `(deftype T [x] NoSuchIface (foo [_] 1))` expanded anyway and filed
+  its methods under a name no value ever carries. That is how datahike's
+  `data/EqualityPartition` loaded against a `clojure.data` with no such
+  protocol. Now a bare name that is no protocol, var or class is "Unable to
+  resolve symbol", and `alias/Name` is "No such var" or "No such namespace",
+  as on the JVM. The type named in `extend-type` is checked the same way. A
+  dotted class name such as `java.util.RandomAccess` is still accepted
+  whether or not jolt models the class, since jolt cannot tell an interface it
+  does not model from one that does not exist. Code that loaded only because a
+  head was never checked now fails to compile; on the JVM it never loaded.
 - **Re-entering a raw Scheme continuation no longer promises `identical?`
   results.** The compiler now states one continuation policy, in
   `jolt.passes.facts`: control is one-shot, as `jolt.continuations` already
