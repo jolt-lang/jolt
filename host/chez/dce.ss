@@ -118,6 +118,24 @@
            (if (jolt-nil? s)
                acc
                (fold-left (lambda (a x) (dce-const-ns-refs x a)) acc (seq->list s)))))))
+;; A record value in quoted data (a #ns.Rec{...} literal the reader built) is
+;; rebuilt through its type's map->Rec by name (literals.clj emit-quoted-record),
+;; which no :var node names, so the quote itself references that factory.
+(define (dce-record-refs v acc)
+  (if (or (symbol-t? v) (string? v) (keyword-t? v) (number? v) (char? v) (boolean? v) (jolt-nil? v))
+      acc
+      (let* ((acc (if (jrec-record? v)
+                      (let* ((tag (jrec-tag v))
+                             (i (let loop ((k (- (string-length tag) 1)))
+                                  (if (char=? (string-ref tag k) #\.) k (loop (- k 1))))))
+                        (cons (string-append (substring tag 0 i) "/map->"
+                                             (substring tag (+ i 1) (string-length tag)))
+                              acc))
+                      acc))
+             (s (guard (e (#t jolt-nil)) (jolt-seq v))))
+        (if (jolt-nil? s)
+            acc
+            (fold-left (lambda (a x) (dce-record-refs x a)) acc (seq->list s))))))
 (define (dce-collect-refs acc node)
   (let ((op (jolt-get node dce-kw-op)))
     (cond ((or (eq? op dce-kw-var) (eq? op dce-kw-the-var))
@@ -142,6 +160,7 @@
                                                (dce-const-ns-refs (jolt-get arg dce-kw-form) a))
                                              acc (seq->list args)))))
                      (fold-left dce-collect-refs acc (seq->list args)))))))
+          ((eq? op dce-kw-quote) (dce-record-refs (jolt-get node dce-kw-form) acc))
           (else (dce-reduce-children dce-collect-refs acc node)))))
 
 ;; The fqn of a bare top-level def (the only prunable IR form), else #f.
