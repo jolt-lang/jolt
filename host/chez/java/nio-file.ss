@@ -2849,7 +2849,54 @@
 
 ;; force the open descriptor, including when its pathname has been replaced.
 ;; fsync also satisfies force(false), which permits writing metadata.
+;;
+;; ON A FIBER the fsync runs on a helper thread and the fiber parks for it
+;; (jolt-offload-start!, java/concurrency.ss). An fsync can take hundreds of
+;; milliseconds on a slow disk, and a fiber cannot leave its carrier, so made in
+;; place it stopped every fiber queued on that carrier for the length of the call
+;; (jolt-8dx). The op goes on the channel's waits list under its mutex, as a
+;; lock wait does, so a close that comes meanwhile ends or waits for it before
+;; it closes the descriptor, and the mutex is not held across the call. A thread
+;; keeps the inline call: it has its OS thread to block, and a helper would only
+;; add a fork. So does a host without the offload helper (a stock Chez), and
+;; Windows, where FlushFileBuffers keeps its own path.
 (define (fc-force self metadata?)
+  (if (and (jolt-current-fiber) (not (nio-windows?)) c-fsync (jolt-offload-available?))
+      (fc-force-offloaded self)
+      (fc-force-inline self metadata?)))
+(define (fc-force-offloaded self)
+  (let ((op (jolt-with-mutex (fc-mutex self)
+              (fc-ensure-open! self)
+              (let* ((native (fc-native-of self))
+                     ;; the helper runs no jolt code: it answers a code, and the
+                     ;; waiter raises
+                     (op (jolt-offload-start!
+                           (lambda (op)
+                             (let retry ()
+                               (if (jolt-offload-cancelled? op)
+                                   'cancelled
+                                   (let-values (((r err) (io-call+errno (c-fsync native))))
+                                     (cond ((>= r 0) 'ok)
+                                           ((= err 4) (retry))     ; EINTR
+                                           (else err)))))))))
+                (fc-waits-set! self (cons op (fc-waits self)))
+                op))))
+    (define (forget!)
+      (jolt-with-mutex (fc-mutex self) (fc-waits-set! self (remq op (fc-waits self)))))
+    ;; Not interruptible, as the inline call is not: a box nobody sets. Any other
+    ;; way out of the wait (a fiber's interrupt payload, a kill) waits for the
+    ;; helper to finish rather than leaving it running against the descriptor.
+    (let ((how (guard (e (#t (jolt-offload-cancel! op) (forget!) (raise e)))
+                 (jolt-offload-await op (box #f)))))
+      (forget!)
+      (case how
+        ((abandoned) (throw-jvm 'java.nio.channels.AsynchronousCloseException jolt-nil))
+        (else
+         (let ((r (jolt-offload-result op)))
+           (cond ((eq? r 'ok) jolt-nil)
+                 ((eq? r 'cancelled) (throw-jvm 'java.nio.channels.AsynchronousCloseException jolt-nil))
+                 (else (throw-jvm 'IOException (fc-posix-error-message r))))))))))
+(define (fc-force-inline self metadata?)
   (jolt-with-mutex (fc-mutex self)
     (fc-ensure-open! self)
     (let ((native (fc-native-of self)))

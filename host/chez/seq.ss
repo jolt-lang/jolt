@@ -2303,24 +2303,35 @@
   ;; direct? is bound once (a boolean, no allocation) and consulted in the
   ;; non-chunked step so a raw fn steps with (f acc x) instead of jolt-invoke.
   ;; The chunked branch already hoists via vec-reduce.
+  ;; A reduced init is answered before the loop; inside it every branch checks
+  ;; its own step's result before going round again, so rec need not re-check.
   (let ((direct? (procedure? f)))
-    (let rec ((acc acc) (s s))
-      (cond
-        ((jolt-reduced? acc) (jolt-reduced-val acc))
-        ((jolt-nil? s) acc)
-        ;; a chunked seq reduces its chunk pvec directly, in a tight loop. A vector seq
-        ;; (crest #f) reduces the whole backing vector and is then done; a ChunkedCons
-        ;; reduces this chunk and continues into its after-chunk rest.
-        ((and (cseq? s) (cseq-cvec s))
-         (let ((acc2 (vec-reduce f acc (cseq-cvec s) (cseq-ci s))))
-           (cond ((jolt-reduced? acc2) (jolt-reduced-val acc2))
-                 ((cseq-crest s) (rec acc2 (jolt-seq (cseq-crest s))))
-                 (else acc2))))
-        ;; an array's seq reduces the rest of its array in place (seq-first above)
-        ((array-cells-kind? (cseq-kind s))
-         (array-cells-reduce f acc (cseq-head s) (cseqn-cnt s)))
-        (else (rec (if direct? (jolt-site-kept (f acc (cseq-head s))) (jolt-invoke2 f acc (cseq-head s)))
-                   (jolt-seq (seq-more s))))))))
+    (if (jolt-reduced? acc)
+        (jolt-reduced-val acc)
+        (let rec ((acc acc) (s s))
+          (cond
+            ((jolt-nil? s) acc)
+            ;; a chunked seq reduces its chunk pvec directly, in a tight loop. A vector seq
+            ;; (crest #f) reduces the whole backing vector and is then done; a ChunkedCons
+            ;; reduces this chunk and continues into its after-chunk rest.
+            ((and (cseq? s) (cseq-cvec s))
+             (let ((acc2 (vec-reduce f acc (cseq-cvec s) (cseq-ci s))))
+               (cond ((jolt-reduced? acc2) (jolt-reduced-val acc2))
+                     ((cseq-crest s) (rec acc2 (jolt-seq (cseq-crest s))))
+                     (else acc2))))
+            ;; an array's seq reduces the rest of its array in place (seq-first above)
+            ((array-cells-kind? (cseq-kind s))
+             (array-cells-reduce f acc (cseq-head s) (cseqn-cnt s)))
+            ;; Step first, and realize the rest only once the step is known not to
+            ;; have stopped the reduction: the JVM's internal-reduce calls f, checks
+            ;; reduced?, and only then calls next, so a lazy source is realized no
+            ;; further than the element f stopped on (or threw on). As rec's argument
+            ;; the rest was realized before f even ran.
+            (else
+             (let ((acc2 (if direct? (jolt-site-kept (f acc (cseq-head s))) (jolt-invoke2 f acc (cseq-head s)))))
+               (if (jolt-reduced? acc2)
+                   (jolt-reduced-val acc2)
+                   (rec acc2 (jolt-seq (seq-more s)))))))))))
 ;; A host collection that hands its elements out as a list (the java.util views,
 ;; jutil-views.ss) reduces over that list directly rather than through a seq of
 ;; it, as a Java Iterable reduces over its iterator. #f until a host sets it.

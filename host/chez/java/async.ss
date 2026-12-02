@@ -1247,15 +1247,33 @@
   (when (jolt-nil? v)
     (throw-jvm (quote IllegalArgumentException) "Can't put nil on channel")))
 
-;; clojure.core.async/*go-backend* — the R4 opt-in seam (epic jolt-nvpr.5):
-;; :thread (default) is byte-for-byte today's go (a real OS thread); :fiber
-;; spawns the body on the R4 fiber carrier. Read at SPAWN time — a runtime
-;; call, not a macroexpansion — so (binding [*go-backend* :fiber] …) covers
-;; every go that runs inside the scope, including ones in functions it calls.
-;; The default stays :thread for the whole epic; R6 decides whether it flips.
+;; clojure.core.async/*go-backend* — the R4 seam (epic jolt-nvpr.5): :fiber
+;; (the default) spawns the body on the fiber carrier pool; :thread runs it on
+;; an OS thread of its own. Read at SPAWN time — a runtime call, not a
+;; macroexpansion — so (binding [*go-backend* :thread] …) covers every go that
+;; runs inside the scope, including ones in functions it calls.
+;;
+;; Why :fiber is the default (R6, jolt-w72). A JVM go block never holds a
+;; thread while it is parked: the IOC rewrite stores the rest of the body as a
+;; callback on the channel and hands its pool thread (8 of them, fixed) back.
+;; The :thread backend is the one model the JVM never had — a parked go IS a
+;; blocked OS thread — so 10 000 go blocks parked on a reply channel were 10 000
+;; threads, 96KB of stack each and every one of them a participant in each GC
+;; rendezvous. Datahike's stress test (10 000 concurrent transact!, each a go
+;; parked on the writer's promise-chan) sat at 10 008 threads and never
+;; finished; on :fiber it holds a handful. A parked fiber is a stack segment or,
+;; when the CPS pass could rewrite the park, a closure — the JVM's shape.
+;;
+;; JOLT_GO_BACKEND=thread in the environment makes :thread the root value
+;; instead, for a program that relied on a go body owning an OS thread (a
+;; blocking call no fiber can park on, which pins a carrier; set
+;; JOLT_TRACE_PINNED_FIBERS to have the runtime report one, fibers.ss).
 (define jolt-go-backend-thread (keyword #f "thread"))
 (define jolt-go-backend-fiber (keyword #f "fiber"))
-(def-dynvar! "clojure.core.async" "*go-backend*" jolt-go-backend-thread)
+(define jolt-go-backend-default
+  (let ((e (getenv "JOLT_GO_BACKEND")))
+    (if (and e (string=? e "thread")) jolt-go-backend-thread jolt-go-backend-fiber)))
+(def-dynvar! "clojure.core.async" "*go-backend*" jolt-go-backend-default)
 ;; R5: the fiber carrier-pool size (fibers.ss reads this root; jolt-nil = the
 ;; clojure.core.async.pool-size system property if set, else the machine's
 ;; processor count with a floor of 8; a positive fixnum pins the pool — set it BEFORE
@@ -1284,8 +1302,19 @@
   (let ((cell (var-cell-lookup "clojure.core.async" "*go-backend*")))
     (if (and cell (var-cell-defined? cell))
         (let ((bv (dyn-binding-value cell)))
-          (if (eq? bv dyn-no-binding) (var-cell-root cell) bv))
-        jolt-go-backend-thread)))
+          (cond ((not (eq? bv dyn-no-binding)) bv)
+                ;; The built-in default yields to a program that named its own
+                ;; executor for go blocks through clojure.core.async.executor-factory
+                ;; (:core-async-dispatch, or :mixed which it falls back to): core.async
+                ;; 1.9.865 runs go on that executor, so a go there must be a task
+                ;; handed to it, which is the :thread backend's spawn. A binding, or a
+                ;; root someone set, still wins — only the default defers.
+                ((and (eq? (var-cell-root cell) jolt-go-backend-default)
+                      (eq? jolt-go-backend-default jolt-go-backend-fiber)
+                      (not (async-pool? (workload-executor kw-core-async-dispatch))))
+                 jolt-go-backend-thread)
+                (else (var-cell-root cell))))
+        jolt-go-backend-default)))
 
 ;; The R4 dispatcher: go/go-loop/go-spawn go through here and honor the var.
 ;; Nothing else does — thread is always an OS thread and io-thread is always a
