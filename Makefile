@@ -329,9 +329,17 @@ SHARD-WEIGHTS := ci/gate-times.txt
 # too): their recipe lines run through tools/gate-timer.sh,
 # which appends "<gate> <seconds>" per line to GATE-TIMES, and ci-shard prints
 # the per-gate sums when it finishes, pass or fail.
+#
+# A shard also builds the dev boot cache before any of its gates starts. Most
+# gates drive bin/jolt, and with no fresh target/dev/flat.so every bin/jolt
+# call compiles the runtime from source (~10 s, more on a loaded runner). A
+# fresh CI checkout has none, and only a shard that happened to hold
+# devbootsmoke built it, so in the others systemstreams (~80 calls) took 20
+# minutes and aotcachesmoke 23. devboot costs ~70 s, once per shard.
 GATE-TIMES := $(CURDIR)/target/gate-times
 ifeq (1,$(GATE-TIMING))
 $(SHARD-GATES): SHELL = /bin/sh $(CURDIR)/tools/gate-timer.sh $@ $(GATE-TIMES)
+$(filter-out submodules,$(SHARD-GATES)): | devboot
 endif
 ci-shard:
 	@case '$(SHARD-SET)' in test|ci) ;; *) echo "ci-shard: SHARD-SET must be test or ci, not '$(SHARD-SET)'"; exit 2;; esac
