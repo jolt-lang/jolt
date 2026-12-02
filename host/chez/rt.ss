@@ -1171,11 +1171,13 @@
         (max gc-room-min (quotient (max 0 (- c (sa-bytes-allocated))) 4))
         gc-trip-cap)))
 (define (gc-max-trip) (min gc-trip-cap (gc-room-cap)))
-;; The footprint bound: live * P/(100-P), within [floor, cap].
+;; The footprint bound: live * P/(100-P), within [floor, cap]. Live is the
+;; program's, without the boot image (gc-old-growth-limit says why): with it a
+;; 4MB-live program's bound was ~90MB rather than the floor.
 (define (gc-trip-limit)
   (min (gc-max-trip)
        (max gc-trip-floor
-            (quotient (* gc-live-after-full gc-free-ratio) (- 100 gc-free-ratio)))))
+            (quotient (* (gc-heap-bytes gc-live-after-full) gc-free-ratio) (- 100 gc-free-ratio)))))
 ;; Growth past the bound is a bet that a bigger window lets more die young, and
 ;; it does not always pay: a program whose working set spans the window copies
 ;; more the bigger it is (writ's prover: 10.6ms a young collection at 256MB, 105ms
@@ -1291,8 +1293,21 @@
 ;; How far the heap may grow past the live set before the older generations are
 ;; collected: garbage promoted before then stays, so work that holds nothing can
 ;; raise the footprint by up to this (jolt.host/gc-old-growth-bytes).
+;;
+;; "Live" here is the program's: the boot image (gc-boot-bytes) is in Chez's
+;; reading but is static, so no collection frees or copies any of it, and the
+;; ceiling already leaves it out. Counted, it made the allowance the image's
+;; size plus the program's live set rather than max(live, 64MB): ~90MB for a
+;; 4MB-live `jolt -e`, more for a built app with a larger image. A server whose
+;; sessions and caches outlive a few young collections -- most of them, at a
+;; health check's allocation rate -- promoted them, and they piled up dead in
+;; the oldest generation by that much before anything collected it (a 37MB-live
+;; request loop held 108MB of it, reaching 162MB). The limit is still compared
+;; against the raw reading, so the image is added back once.
 (define (gc-old-growth-limit live)
-  (max (exact (floor (* gc-old-factor live))) (+ live (* 64 1024 1024))))
+  (let ((own (gc-heap-bytes live)))
+    (+ gc-boot-bytes
+       (max (exact (floor (* gc-old-factor own))) (+ own (* 64 1024 1024))))))
 (define (gc-old-growth-bytes) (- (gc-old-growth-limit gc-live-after-full) gc-live-after-full))
 (define (gc-collect-old-when-grown! collect-full!)
   (let ((live gc-live-after-full))

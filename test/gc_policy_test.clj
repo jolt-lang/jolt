@@ -47,6 +47,28 @@
     (System/gc)
     (println "growth" with-held (jolt.host/gc-old-growth-bytes))))
 
+;; For the boot image: the older generations' allowance is sized from the
+;; program's live set, not Chez's reading, which carries the static boot image no
+;; collection frees. Counted, the allowance was the image's size plus live
+;; (~90MB for a near-empty program, not the 64MB minimum), and a server whose
+;; sessions outlive a few young collections piled that much dead data into the
+;; oldest generation before a full collection ran. Each request makes garbage
+;; and a session that lives for the next 20000; the heap is read every 500, and
+;; the peak over the live set is the dead data plus at most a nursery.
+(defn- sessions []
+  (let [heap #(- (jolt.host/bytes-allocated) (jolt.host/static-memory-bytes))
+        q (java.util.ArrayDeque.)
+        peak (volatile! 0)]
+    (System/gc)
+    (println "allowance" (jolt.host/gc-old-growth-bytes))
+    (dotimes [i 300000]
+      (aget (long-array 4096) 0)
+      (.addLast q (long-array 200))
+      (when (> (.size q) 20000) (.removeFirst q))
+      (when (zero? (rem i 500)) (vswap! peak max (heap))))
+    (System/gc)
+    (println "sessions" @peak (heap) (jolt.host/gc-trip-bytes) (.size q))))
+
 ;; For nepotism: a walk down one long lazy seq keeps nothing it has passed, so
 ;; what the heap holds after each young collection stays flat. With Chez's own
 ;; schedule the cell the walk was on at a collection was promoted, then its
@@ -80,7 +102,8 @@
 ;; is only ~40 collections long, and it ends wherever the probe stands. Main read
 ;; 84MB, 168MB or 670MB for the same binary (about one run in seven at 670MB,
 ;; which the old "under 512MB" check failed). Here each scenario resets the
-;; policy, takes ~64MB as the live set (so the bound is 64MB) and feeds 120
+;; policy, takes ~64MB as the live set (so the bound is 64MB; the live set is
+;; the program's, so the boot image goes on top of the reading) and feeds 120
 ;; collections whose share of time is a function of the nursery they ran in;
 ;; the path of sizes it leaves is exact. Run with JOLT_MAX_HEAP=off, so the cap
 ;; is the 1GB one on every machine. Interrupts are off while it runs, so no real
@@ -91,7 +114,7 @@
        (set! gc-share-gc 0.0) (set! gc-share-el 0.0) (set! gc-share 0.0) (set! gc-seen 0)
        (set! gc-probe-from #f) (set! gc-probe-jumped? #f) (set! gc-growth-hold #f) (set! gc-hold-n 0)
        (set! gc-hot-at-bound 0) (gc-win-reset!) (sa-gc-trip-bytes! gc-trip-floor)
-       (set! gc-live-after-full live)
+       (set! gc-live-after-full (+ live gc-boot-bytes))
        (let loop ((i 0) (path (list (sa-gc-trip-bytes))))
          (if (= i n)
              (let ((ms (map (lambda (b) (number->string (quotient b 1048576))) (reverse path))))
@@ -140,6 +163,7 @@
   (case mode
     "decide" (decide)
     "refresh" (refresh)
+    "sessions" (sessions)
     "churn" (churn)
     "light" (reduce + (range 1000))
     "walk" (walk)
@@ -159,8 +183,10 @@
   (println "trip" (jolt.host/gc-trip-bytes))
   (when (= mode "churn")
     ;; the live set its bound is sized from, read raw: the bound the policy
-    ;; computes would let a broken bound vouch for itself
-    (println "live" (jolt.host/scheme-eval-string "gc-live-after-full")))
+    ;; computes would let a broken bound vouch for itself. The program's, as the
+    ;; bound takes it: the boot image is no part of it.
+    (println "live" (- (jolt.host/scheme-eval-string "gc-live-after-full")
+                       (jolt.host/static-memory-bytes))))
   (when (= mode "ceiling")
     ;; the high-water mark is of everything Chez holds; the ceiling leaves out
     ;; the boot image, so the peak it is judged against does too
