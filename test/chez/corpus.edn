@@ -1848,6 +1848,7 @@
   {:suite "clojure.core / leaf batch 4" :label "char-name space" :expected "\"space\"" :actual "(char-name-string \\space)" :portability :common}
   {:suite "clojure.core / leaf batch 4" :label "char-name newline" :expected "\"newline\"" :actual "(char-name-string \\newline)" :portability :common}
   {:suite "clojure.core / leaf batch 4" :label "char-name none" :expected "nil" :actual "(char-name-string \\a)" :portability :common}
+  {:suite "clojure.core / leaf batch 4" :label "char-escape-string and char-name-string are maps" :expected "[true true \"\\\\\\\"\" \"space\" 7 true]" :actual "[(map? char-escape-string) (map? char-name-string) (get char-escape-string \\\") (get char-name-string \\space) (count char-escape-string) (contains? char-name-string \\newline)]" :portability :common}
   {:suite "functions / recur into variadic arity" :label "counts rest via recur" :expected "3" :actual "((fn cnt [acc & xs] (if (seq xs) (recur (inc acc) (rest xs)) acc)) 0 :a :b :c)" :portability :common}
   {:suite "functions / recur into variadic arity" :label "zero-fixed variadic" :expected "4" :actual "((fn f [& xs] (if (< (count xs) 4) (recur (cons :x xs)) (count xs))) :a)" :portability :common}
   {:suite "functions / recur into variadic arity" :label "rest empties to nil" :expected "[:done]" :actual "((fn f [& xs] (if xs (recur (next xs)) (list :done))) 1 2)" :portability :common}

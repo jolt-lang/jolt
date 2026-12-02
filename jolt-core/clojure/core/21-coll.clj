@@ -44,16 +44,15 @@
 ;; over anything the overlay defines here. An overlay copy would be dead code
 ;; (this one was, and it called a __make-uuid constructor the host never had).
 
-;; The char escape/name tables, as char-keyed maps (Clojure's shape).
-(def ^:private char-escape-strings
+;; The char escape/name tables. They ARE the char-keyed maps, as in the
+;; reference, so they answer get/keys/count as well as being called.
+(def char-escape-string
   {\newline "\\n" \tab "\\t" \return "\\r" \formfeed "\\f"
    \backspace "\\b" \" "\\\"" \\ "\\\\"})
-(defn char-escape-string [c] (get char-escape-strings c))
 
-(def ^:private char-name-strings
+(def char-name-string
   {\newline "newline" \tab "tab" \return "return" \formfeed "formfeed"
    \backspace "backspace" \space "space"})
-(defn char-name-string [c] (get char-name-strings c))
 
 ;; Random selection over the host rand primitives — the reference shape:
 ;; nth directly (nil returns nil via RT.nth; a set throws like the JVM).

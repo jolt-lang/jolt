@@ -122,6 +122,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   does, and the compiler keeps it as a constant; a macro may also return a
   record value now. A literal whose type is not loaded yet still compiles to
   the constructor call.
+- **`char-escape-string` and `char-name-string` are maps.** They were functions
+  over private maps, so they could be called but `get`, `keys`, `count` and
+  `contains?` on them failed, and `(map? char-escape-string)` was false. They
+  are the maps themselves now, as in the reference.
+
 - **`update-vals` and `update-keys` keep the map's metadata.** The reference
   answers `(with-meta … (meta m))`; jolt's dropped it.
 
