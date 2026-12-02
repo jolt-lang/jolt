@@ -455,7 +455,10 @@
 (define %ls-nth jolt-nth)
 (set! jolt-nth (case-lambda
   ((coll i)   (if (jolt-lazyseq? coll) (%ls-nth (jolt-seq coll) i)   (%ls-nth coll i)))
-  ((coll i d) (if (jolt-lazyseq? coll) (%ls-nth (jolt-seq coll) i d) (%ls-nth coll i d)))))
+  ;; a negative index answers d unrealized (RT.nthFrom tests it first)
+  ((coll i d) (if (jolt-lazyseq? coll)
+                  (%ls-nth (if (and (real? i) (< i 0)) jolt-empty-list (jolt-seq coll)) i d)
+                  (%ls-nth coll i d)))))
 ;; a lazy seq prints as its realized seq — force, then re-dispatch through the
 ;; printer. An empty realized lazy seq is still a sequence, printing "()" (like a
 ;; JVM LazySeq), not "nil" — so (lazy-seq nil) and (rest '(1)) render "()".

@@ -109,6 +109,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   does, and the compiler keeps it as a constant; a macro may also return a
   record value now. A literal whose type is not loaded yet still compiles to
   the constructor call.
+- **`nth` with a not-found answers it for a negative index on any type, and
+  walks a queue.** `RT.nthFrom` tests a negative index before the type, so
+  `(nth {:a 1} -1 :nf)` is `:nf` and a lazy seq is not realized; jolt threw
+  "nth not supported" or forced the seq. A `PersistentQueue`, like any other
+  sequential collection, is walked to the index; jolt refused it.
 
 - **`clojure.data/diff` consults a type's own `EqualityPartition` and `Diff`.**
   `clojure.data` partitioned and diffed through plain functions, so a deftype
