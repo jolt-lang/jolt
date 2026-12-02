@@ -1,10 +1,24 @@
 name: tests
 
-# Run the gate (make test) on every push and pull request. Chez is the sole
-# substrate; the JVM is used only as the conformance oracle (certify).
+# Run the gate (make test). Chez is the sole substrate; the JVM is used only as
+# the conformance oracle (certify).
+#
+# Branches are checked through their PR only: a branch push used to run this
+# whole workflow a second time beside the PR's run (62 of 200 commits did, in
+# the two days to 2026-12-02), and the two queued for the same runners. main
+# runs on every push. How much a run does is ci/plan.sh's call: everything for
+# main, a merge group and a manual run; for a PR, the gate without
+# PR-SKIP-GATES and the platform jobs only when it touches what they watch.
+# A PR labelled full-ci gets the whole run from its next push; to get it now,
+# `gh workflow run tests.yml --ref <branch>` (a manual run is always full).
+# Adding a label does not start a run: the concurrency group would cancel the
+# one in flight for it.
 on:
   push:
+    branches: [main]
   pull_request:
+  merge_group:
+  workflow_dispatch:
 
 # A newer push to the same branch or PR makes the run in flight moot, so it is
 # cancelled rather than left to hold runners for half an hour. main keeps
@@ -17,14 +31,37 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
+  plan:
+    name: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tier: ${{ steps.plan.outputs.tier }}
+      gate: ${{ steps.plan.outputs.gate }}
+      android: ${{ steps.plan.outputs.android }}
+      windows: ${{ steps.plan.outputs.windows }}
+      macos: ${{ steps.plan.outputs.macos }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 2   # a PR's merge commit and its base, for the diff
+      - id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          LABELS: ${{ join(github.event.pull_request.labels.*.name, ' ') }}
+        run: sh ci/plan.sh
+
   # The gate (make test) as parallel shards. The runner has 4 cores and the
   # gate is ~180 independent targets, so one job spent ~27 minutes working
-  # through them; `make ci-shard` deals the sorted gate list out SHARD of
-  # SHARDS, so the shards between them still run every gate exactly once, a
-  # new gate needs no edit here, and each shard's log holds only its own
-  # targets. fail-fast is off so one red shard doesn't hide another's result.
+  # through them; `make ci-shard` deals the gate list out by each gate's
+  # measured cost (ci/gate-times.txt, tools/shard-gates.sh), so the shards
+  # between them still run every gate exactly once, a new gate needs no edit
+  # here, and each shard's log holds only its own targets and ends with what
+  # each one cost. fail-fast is off so one red shard doesn't hide another's result.
   gate:
     name: test (${{ matrix.shard }}/4)
+    needs: plan
+    if: needs.plan.outputs.gate == 'true'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -72,19 +109,26 @@ jobs:
         # TMPDIR on the runner's disk: from ubuntu-26.04, /tmp is a tmpfs with a
         # size limit, and the build gates' mktemp dirs (shakelocal keeps two
         # binaries per app until it exits) ran it out with EDQUOT.
-        run: TMPDIR="$RUNNER_TEMP" make CHEZ=/opt/chez/bin/chez GAMBIT_PREFIX=/opt/gambit -j"$(nproc)" -Oline ci-shard SHARD-SET=test SHARD=${{ matrix.shard }} SHARDS=4
+        run: TMPDIR="$RUNNER_TEMP" make CHEZ=/opt/chez/bin/chez GAMBIT_PREFIX=/opt/gambit -j"$(nproc)" -Oline ci-shard SHARD-SET=test SHARD-TIER=${{ needs.plan.outputs.tier }} SHARD=${{ matrix.shard }} SHARDS=4
 
   # The check that says the whole gate passed, under the name the single job
   # had, so anything that waits on "test" (a required status check, a person)
   # still waits on all of it.
+  # A gate the plan left out is a pass; a plan that failed is not.
   test:
     name: test
-    needs: gate
+    needs: [plan, gate]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - run: test "${{ needs.gate.result }}" = success
+      - run: |
+          test "${{ needs.plan.result }}" = success
+          case "${{ needs.gate.result }}" in
+            success) ;;
+            skipped) test "${{ needs.plan.outputs.gate }}" = false ;;
+            *) exit 1 ;;
+          esac
 
   # The gate on bionic (Android/Termux, #943): jolt and its pinned Chez build in
   # termux/termux-docker on an arm64 runner, the release smokes run there
@@ -103,6 +147,8 @@ jobs:
   # fresh one back out to target/bionic-chez for the save step.
   android-gate:
     name: Android (bionic ${{ matrix.shard }}/3)
+    needs: plan
+    if: needs.plan.outputs.android == 'true'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 90
     strategy:
@@ -149,7 +195,7 @@ jobs:
           chmod 777 target target/release
           docker run --rm --entrypoint /system/bin/sh -v "$PWD":/src \
             termux/termux-docker:aarch64 \
-            -c 'mkdir -p /tmp && chmod 1777 /tmp && exec /entrypoint.sh sh /src/ci/termux-build.sh ci-shard SHARD-SET=ci SHARD=${{ matrix.shard }} SHARDS=3'
+            -c 'mkdir -p /tmp && chmod 1777 /tmp && exec /entrypoint.sh sh /src/ci/termux-build.sh ci-shard SHARD-SET=ci SHARD-TIER=${{ needs.plan.outputs.tier }} SHARD=${{ matrix.shard }} SHARDS=3'
       - name: Stage bionic Chez for the cache
         if: steps.bionic-chez-cache.outputs.cache-hit != 'true'
         run: |
@@ -165,18 +211,26 @@ jobs:
 
   android:
     name: Android (bionic)
-    needs: android-gate
+    needs: [plan, android-gate]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - run: test "${{ needs.android-gate.result }}" = success
+      - run: |
+          test "${{ needs.plan.result }}" = success
+          case "${{ needs.android-gate.result }}" in
+            success) ;;
+            skipped) test "${{ needs.plan.outputs.android }}" = false ;;
+            *) exit 1 ;;
+          esac
 
   # `make build` on a Mac with no Chez on PATH, so makes provisions Chez 10.4.1
   # and the Makefile builds it with the host cc (#1601: xPack GCC 14.2.0-1's
   # <stdio.h> fails against current SDKs). No other job builds this path.
   macos-provisioned:
     name: macOS build, provisioned Chez
+    needs: plan
+    if: needs.plan.outputs.macos == 'true'
     runs-on: macos-15
     timeout-minutes: 30
     steps:
@@ -250,6 +304,8 @@ jobs:
 
   windows-deps:
     name: Windows dependency paths
+    needs: plan
+    if: needs.plan.outputs.windows == 'true'
     runs-on: windows-latest
     timeout-minutes: 45
     defaults:
