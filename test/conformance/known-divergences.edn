@@ -2376,4 +2376,13 @@
    {:suite "time / sdf locale names", :label "explicit ROOT locale id renders ROOT names", :category :host-model}
    {:suite "time / sdf locale names", :label "numeric pattern ignores the locale id", :category :host-model}
    {:suite "time / sdf locale names", :label "unregistered locale id falls back to ROOT", :category :host-model}
-   {:suite "protocols / satisfies?", :label "satisfies? on a class or interface answers instance?", :category :host-model}]}
+   {:suite "protocols / satisfies?", :label "satisfies? on a class or interface answers instance?", :category :host-model}
+
+   ;; deftype / reify resolve a dotted head as a class, and the JVM throws
+   ;; ClassNotFoundException for one that does not exist. jolt has no class files
+   ;; to look in: it cannot tell a JVM interface it does not model
+   ;; (java.util.RandomAccess, clojure.lang.IHashEq) from one that is not there,
+   ;; and libraries name unmodelled interfaces routinely, so a dotted head is
+   ;; accepted and its methods answer by name. A bare or alias-qualified head that
+   ;; names nothing is refused as on the JVM (jolt-cad).
+   {:suite "protocols / unresolvable impl heads", :label "a dotted class name jolt cannot find is still accepted", :category :host-model}]}

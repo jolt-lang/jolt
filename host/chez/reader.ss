@@ -1275,6 +1275,37 @@
    (else
     (jolt-list (jolt-symbol #f "quote") v)))) ; symbol or other — quote it
 
+;; The JVM's CtorReader builds a record literal at READ time, so a quoted one, one
+;; inside quoted data, a macro's argument and a syntax-quoted one are all the
+;; record itself. Do the same whenever the record type is loaded when the literal
+;; is read, which is the JVM's own precondition: the literal is then a record
+;; value, and the analyzer compiles a record value as a constant (a quoted one,
+;; literals.clj emit-quoted-record). Anything else keeps the constructor-call
+;; form below, which is right for an unquoted literal: the build's scan reads
+;; before any namespace is loaded, a deftype has no map->T to rebuild a constant
+;; from, and a field holding a literal of a type not loaded yet cannot be built.
+;; Answers (list record) or #f.
+(define (rdr-bound-fn ns name)
+  (let ((c (var-cell-lookup ns name)))
+    (and c (let ((v (var-cell-root c))) (and (procedure? v) v)))))
+(define (rdr-holds-ctor-call? v)
+  (cond ((rdr-ctor-call? v) #t)
+        ((pvec? v) (exists rdr-holds-ctor-call? (vector->list (pvec-v v))))
+        ((pmap? v) (pmap-fold v (lambda (k x a) (or a (rdr-holds-ctor-call? k)
+                                                      (rdr-holds-ctor-call? x)))
+                              #f))
+        ((cseq? v) (exists rdr-holds-ctor-call? (seq->list v)))
+        (else #f)))
+(define (rdr-record-literal-value ns simple form)
+  (and (not (rdr-scan-mode)) (not (rdr-edn-mode))
+       (or (pmap? form) (pvec? form))
+       (rdr-bound-fn ns (string-append "map->" simple))
+       (not (rdr-holds-ctor-call? form))
+       (if (pmap? form)
+           (list ((rdr-bound-fn ns (string-append "map->" simple)) (rdr-form->data form)))
+           (let ((ctor (rdr-bound-fn ns (string-append "->" simple))))
+             (and ctor (list (apply ctor (map rdr-form->data (vector->list (pvec-v form))))))))))
+
 ;; #a.b.C{..} -> (a.b/map->C {:keys (datafy vals)...})
 ;; #a.b.C[..] -> (a.b/->C  (datafy val)...).  The factory call compiles like any
 ;; invoke; defrecord interns map->C/->C in the type's ns.
@@ -1287,8 +1318,10 @@
   (let* ((tok (or (jch-registered-name tok) tok))
          (di (rdr-string-rindex-char tok #\.))
          (ns (substring tok 0 di))
-         (simple (substring tok (+ di 1) (string-length tok))))
+         (simple (substring tok (+ di 1) (string-length tok)))
+         (value (rdr-record-literal-value ns simple form)))
     (cond
+      (value (car value))
       ((pmap? form)
        (rdr-mark-ctor-form
         (jolt-list (jolt-symbol ns (string-append "map->" simple))
@@ -2165,6 +2198,7 @@
     ((symbol-t? form)
      (jolt-list (jolt-symbol #f "quote")
                 (rdr-sq-symbol form gsmap)))
+    ((rdr-ctor-call? form) form)         ; a record literal: a value, as on the JVM
     ;; `() is (clojure.core/list) => (), NOT (clojure.core/list ()) => (()).
     ((empty-list-t? form)
      (jolt-list (jolt-symbol "clojure.core" "list")))
