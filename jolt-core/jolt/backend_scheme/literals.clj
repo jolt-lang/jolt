@@ -181,10 +181,23 @@
     (q-intern (str "(jolt-tagged-literal (jolt-symbol " (if tns (chez-str-lit tns) "#f") " "
                    (chez-str-lit tn) ") " (emit-quoted (get form :form)) ")"))))
 
+;; A record value (a #ns.Rec{...} literal the reader built, quoted or not) is
+;; rebuilt through its type's map->Rec from its fields and extension keys, the
+;; record's metadata around it. The tag's namespace is the one as written, which
+;; is where defrecord interned the factory.
+(defn- emit-quoted-record [form tag]
+  (let [i (str/last-index-of tag ".")
+        ctor (str "((var-deref " (chez-str-lit (subs tag 0 i)) " "
+                  (chez-str-lit (str "map->" (subs tag (inc i)))) ") "
+                  (emit-quoted-map-value (into {} form)) ")")
+        m (meta form)]
+    (q-intern (if (seq m) (str "(jolt-with-meta " ctor " " (emit-quoted m) ")") ctor))))
+
 ;; plain jolt VALUES (metadata maps and anything nested in them), after the
-;; reader forms: a tagged literal first, since it is a map too.
+;; reader forms: a record and a tagged literal first, since both are maps too.
 (defn- emit-quoted-value [form]
   (cond
+    (jolt.host/record-value-tag form) (emit-quoted-record form (jolt.host/record-value-tag form))
     (and (map? form) (= :jolt/tagged (get form :jolt/type))) (emit-quoted-tagged form)
     (map? form) (emit-quoted-map-value form)
     (vector? form) (q-intern (str "(jolt-vector " (str/join " " (map emit-quoted form)) ")"))

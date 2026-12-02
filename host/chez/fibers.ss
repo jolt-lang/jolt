@@ -344,8 +344,14 @@
           ;; default pool. live: how many fibers spawned onto it have not
           ;; finished, counted under mu for a pool carrier only, so a shut-down
           ;; pool's carrier knows when it may stop (see jolt-fiber-pool-make).
-          pool (mutable live))
-  (nongenerative jolt-carrier-v7))
+          pool (mutable live)
+          ;; switches: bumped on the way into a fiber and on the way back out, by
+          ;; this carrier's thread only, so it is odd exactly while a fiber is on
+          ;; the carrier. The pinned-carrier sampler reads it racily (below,
+          ;; jolt-fiber-watchdog-sample!): unchanged and odd across a sample means
+          ;; one fiber has held the carrier for the whole interval.
+          (mutable switches))
+  (nongenerative jolt-carrier-v8))
 
 ;; (jolt-fiber-bump-sm-parks! f) / (jolt-fiber-bump-chan-parks! f) — called by the
 ;; parking fiber, on its own carrier's field, so no two threads touch one field.
@@ -390,18 +396,40 @@
 (define jolt-fiber-pool-mu (make-mutex))  ; guards pool start/reset
 (define jolt-fiber-pool-started? #f)
 
-;; The pool size. N defaults to the machine's processor count (jolt's
-;; established probe, rt.ss jolt-available-processors — affinity first, then
-;; sysctl/sysconf/env; a standalone load has no runtime and falls back to 1,
-;; which is also the value the R1-R3 gates pin explicitly for determinism).
-;; Overridable by the jolt var clojure.core.async/*fiber-carrier-count* (a
-;; program pins it, e.g. to 1, BEFORE the first :fiber go spawn) or by the
-;; host setter (tests, embedding). #f at any level means "unset". Read once,
-;; at the first pool start; change it via jolt-fiber-pool-reset! + a new
-;; count.
+;; The pool size. In order: the jolt var clojure.core.async/*fiber-carrier-count*
+;; (a program pins it, e.g. to 1, BEFORE the first :fiber go spawn) or the host
+;; setter (tests, embedding); then the system property
+;; clojure.core.async.pool-size, the knob JVM core.async reads for its go pool;
+;; then the machine's processor count with a floor of 8 (jolt-fiber-pool-floor).
+;; #f at any level means "unset". Read once, at the first pool start; change it
+;; via jolt-fiber-pool-reset! + a new count.
+;;
+;; Why a floor (jolt-ht3 follow-up). A go body that does heavy work inline --
+;; datahike's commit! persists its index nodes in a go block -- holds its carrier
+;; for that long, and a fiber cannot move to another. The JVM absorbs this: its
+;; go pool was a fixed 8 threads for most of core.async's life (pool-size), and
+;; 1.9.865 dispatches go to a cached pool that grows. One carrier per core gave
+;; a 4-core machine 4, and datahike's 2000 concurrent synced commits ran 53-56s
+;; there against 49.5s with 8 carriers and 50.7s on the :thread backend. A
+;; carrier that has nothing to run parks on its condition, so the extra ones
+;; cost a stack each and nothing while idle; preemption still time-slices the
+;; fibers on each. The processor count stays the size above 8 cores.
+;;
+;; jolt-available-processors is rt.ss's probe (affinity first, then
+;; sysctl/sysconf/env). A standalone load has no runtime and falls back to 1,
+;; with no floor: the R1-R3 gates pin the count explicitly for determinism.
 (define jolt-fiber-carrier-count-global #f)
+(define jolt-fiber-pool-floor 8)
 (define (jolt-fiber-probe-count)
-  (guard (e (#t 1)) (jolt-available-processors)))
+  (guard (e (#t 1)) (max jolt-fiber-pool-floor (jolt-available-processors))))
+;; clojure.core.async.pool-size as a positive fixnum, or #f. sys-get-property is
+;; java/host-static-methods.ss's (loads later; a runtime reference, guarded so a
+;; standalone load reads it as unset).
+(define (jolt-fiber-pool-size-property)
+  (guard (e (#t #f))
+    (let* ((v (sys-get-property "clojure.core.async.pool-size"))
+           (n (and (string? v) (string->number v))))
+      (and (fixnum? n) (fx>? n 0) n))))
 (define (jolt-fiber-carrier-count)
   (let ((v (guard (e (#t #f))
              (let ((cell (var-cell-lookup "clojure.core.async" "*fiber-carrier-count*")))
@@ -410,6 +438,7 @@
         (and (fixnum? jolt-fiber-carrier-count-global)
              (fx>? jolt-fiber-carrier-count-global 0)
              jolt-fiber-carrier-count-global)
+        (jolt-fiber-pool-size-property)
         (jolt-fiber-probe-count))))
 ;; (jolt-fiber-carrier-count-set! n | #f) — set the pool size for the NEXT
 ;; pool start; #f restores the machine default. Writes both the host global
@@ -443,7 +472,7 @@
         (do ((i 0 (fx+ i 1))) ((fx=? i n))
           (vector-set! v i
             (make-jolt-carrier (make-mutex) (make-condition) #f #f #f
-                               (make-jolt-dslice #f #f #f) #f #f 0 0 0 0 #f 0)))
+                               (make-jolt-dslice #f #f #f) #f #f 0 0 0 0 #f 0 0)))
         (set! jolt-fiber-carriers v)))
     (jolt-unlock! jolt-fiber-rr-mu)))
 
@@ -1456,6 +1485,7 @@
         (jolt-adjust-interrupts! (jolt-current-disable-count)
                                  (if (jolt-fiber-k f) (jolt-fiber-sic f) base))
         (set-virtual-register! jolt-vreg-current-fiber f)
+        (jolt-carrier-switches-set! c (fx+ (jolt-carrier-switches c) 1))
         ;; Armed LAST, so the only poll between arming and entering the body is
         ;; the call to jolt-fiber-resume* itself. One poll cannot exhaust a
         ;; quantum, because jolt-fiber-preempt-ticks-min is far above 1.
@@ -1464,6 +1494,7 @@
     ;; Disarm FIRST: everything below runs on the scheduler, which must never be
     ;; preempted (a timer here would park the carrier's own loop).
     (jolt-fiber-disarm-preempt!)
+    (jolt-carrier-switches-set! c (fx+ (jolt-carrier-switches c) 1))
     ;; However the fiber left the interrupt depth — parked inside a region, or
     ;; simply finished — the scheduler resumes at its own baseline.
     (jolt-adjust-interrupts! (jolt-current-disable-count) base)
@@ -1693,8 +1724,107 @@
         (let ((c (vector-ref v i)))
           (jolt-carrier-thread-set! c
             ;; daemon, as the JVM's go dispatch threads are
-            (fork-thread/daemon #t (lambda () (rdr-default-modes!) (jolt-fiber-carrier-loop c))))))))
+            (fork-thread/daemon #t (lambda () (rdr-default-modes!) (jolt-fiber-carrier-loop c))))))
+      (jolt-fiber-watchdog-start!)))
   (jolt-unlock! jolt-fiber-pool-mu))
+
+;; --- tracing pinned carriers (JOLT_TRACE_PINNED_FIBERS) ------------------------
+;; A fiber cannot move carriers (R0(d), above), so the JVM's answer to a pinned
+;; carrier — Loom adds a carrier, Go hands the P to a fresh M around a syscall —
+;; is not open to us: a new carrier would have nothing it is allowed to run. What
+;; pins one is a call that blocks the OS thread without parking the fiber: file
+;; I/O and fsync, a blocking foreign call, a long region under a counted lock.
+;; Compute does not — the preemption quantum switches a busy fiber out in well
+;; under a millisecond — and neither does anything that waits through jolt's
+;; own primitives (channels, promises, futures, locks, monitors, Thread/sleep,
+;; sockets), which park.
+;;
+;; Finding one is a diagnosis the program asks for, as on the JVM: the JDK's
+;; jdk.tracePinnedThreads and its JFR event jdk.VirtualThreadPinned are both off
+;; unless requested, and the runtime says nothing otherwise. Here the request is
+;; the environment variable JOLT_TRACE_PINNED_FIBERS, read once when the carrier
+;; pool starts:
+;;   unset, empty or 0   off — no sampler thread is started at all
+;;   a positive integer  the threshold, in milliseconds
+;;   anything else       20ms, jdk.VirtualThreadPinned's default threshold
+;; When on, a daemon samples each carrier's switch counter, and a carrier whose
+;; counter has not moved for the threshold, with a fiber on it and others queued
+;; behind it, is reported once per incident on stderr.
+(define jolt-fiber-trace-pinned-default-ms 20)
+(define jolt-fiber-trace-pinned-ms #f)    ; #f = off; set once, at pool start
+(define jolt-fiber-watchdog-started? #f)
+(define (jolt-fiber-trace-pinned-env)
+  (let ((v (getenv "JOLT_TRACE_PINNED_FIBERS")))
+    (cond ((or (not v) (string=? v "") (string=? v "0")) #f)
+          ((let ((n (string->number v)))
+             (and n (integer? n) (exact? n) (> n 0) (fixnum? n) n)))
+          (else jolt-fiber-trace-pinned-default-ms))))
+(define (jolt-fiber-now-ms)
+  (let ((t (current-time 'time-monotonic)))
+    (+ (* 1000 (time-second t)) (quotient (time-nanosecond t) 1000000))))
+(define (jolt-fiber-queued c)
+  (jolt-lock! (jolt-carrier-mu c))
+  (let loop ((f (jolt-carrier-head c)) (n 0))
+    (if f
+        (loop (jolt-fiber-next f) (fx+ n 1))
+        (begin (jolt-unlock! (jolt-carrier-mu c)) n))))
+(define (jolt-fiber-pinned-trace! i ms queued)
+  (guard (_ (#t #f))
+    (display
+     (string-append
+      "Fiber carrier " (number->string i) " pinned for " (number->string ms)
+      "ms with " (number->string queued) " fiber(s) waiting behind it"
+      " (a call that blocks the OS thread without parking).\n")
+     (current-error-port))
+    (flush-output-port (current-error-port))))
+;; Where a report goes: the trace line above, unless a gate swaps it for a
+;; collector (test/chez/go-backend-default-test.ss). A variable, not a
+;; parameter, because the sampler thread is the caller.
+(define jolt-fiber-pinned-report jolt-fiber-pinned-trace!)
+(define (jolt-fiber-pinned-report-set! p) (set! jolt-fiber-pinned-report p))
+;; One sample over the default pool. state is a vector of per-carrier
+;; #(switches since-ms reported?) and is rebuilt when the pool is (a reset can
+;; change the count).
+(define (jolt-fiber-watchdog-sample! state threshold)
+  (let ((v jolt-fiber-carriers) (now (jolt-fiber-now-ms)))
+    (if (not v)
+        state
+        (let ((state (if (and state (fx=? (vector-length state) (vector-length v)))
+                         state
+                         (let ((s (make-vector (vector-length v))))
+                           (do ((i 0 (fx+ i 1))) ((fx=? i (vector-length v)) s)
+                             (vector-set! s i (vector -1 now #f)))))))
+          (do ((i 0 (fx+ i 1))) ((fx=? i (vector-length v)) state)
+            (let* ((c (vector-ref v i)) (st (vector-ref state i))
+                   (sw (jolt-carrier-switches c)))
+              (if (not (eqv? sw (vector-ref st 0)))
+                  (begin (vector-set! st 0 sw) (vector-set! st 1 now) (vector-set! st 2 #f))
+                  (when (and (fxodd? sw) (not (vector-ref st 2))
+                             (>= (- now (vector-ref st 1)) threshold))
+                    (let ((q (jolt-fiber-queued c)))
+                      (when (fx>? q 0)
+                        (vector-set! st 2 #t)
+                        (jolt-fiber-pinned-report i (- now (vector-ref st 1)) q)))))))))))
+;; (jolt-fiber-trace-pinned! ms) — turn tracing on at threshold ms and start the
+;; sampler if it is not running. What the pool start calls when the environment
+;; asks for it, and the door a gate uses to turn it on in-process.
+(define (jolt-fiber-trace-pinned! ms)
+  (set! jolt-fiber-trace-pinned-ms ms)
+  (unless jolt-fiber-watchdog-started?
+    (set! jolt-fiber-watchdog-started? #t)
+    (fork-thread/daemon #t
+      (lambda ()
+        (let loop ((state #f))
+          (let* ((threshold jolt-fiber-trace-pinned-ms)
+                 ;; a quarter of the threshold, so an incident is reported within
+                 ;; 1.25x of it; floored so a tiny threshold cannot spin the thread
+                 (period (fxmax 10 (fxquotient threshold 4))))
+            (sleep (make-time 'time-duration (* (fxremainder period 1000) 1000000)
+                              (fxquotient period 1000)))
+            (loop (jolt-fiber-watchdog-sample! state threshold))))))))
+(define (jolt-fiber-watchdog-start!)
+  (let ((ms (jolt-fiber-trace-pinned-env)))
+    (when ms (jolt-fiber-trace-pinned! ms))))
 
 ;; (jolt-fiber-pool-reset!) -> void. Stop every carrier thread (each finishes
 ;; its queue, then exits on the stop flag), join them, and drop the pool so
@@ -1775,7 +1905,7 @@
     (do ((i 0 (fx+ i 1))) ((fx=? i n))
       (vector-set! v i
         (make-jolt-carrier (make-mutex) (make-condition) #f #f #f
-                           (make-jolt-dslice #f #f #f) #f #f 0 0 0 0 p 0)))
+                           (make-jolt-dslice #f #f #f) #f #f 0 0 0 0 p 0 0)))
     (jolt-pool-carriers-set! p v)
     (do ((i 0 (fx+ i 1))) ((fx=? i n))
       (let ((c (vector-ref v i)))
