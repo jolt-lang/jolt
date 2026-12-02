@@ -92,6 +92,15 @@
 
 ;; --- 5. no report for compute --------------------------------------------------------
 (printf "\n== 5. a busy fiber is not a pinned one ==\n")
+;; One carrier per processor for this section. The sampler reads a carrier's
+;; switch count, and a carrier the OS has descheduled stops counting just as a
+;; pinned one does: with more carriers than CPUs (the default pool's floor of 8
+;; on a 4-vCPU runner), 2x that many spinners left one off-CPU past the
+;; threshold and 5a failed every run. Busy vs pinned is only decidable here
+;; when every carrier can be running at once.
+(jolt-fiber-pool-reset!)
+(jolt-fiber-carrier-count-set! (jolt-available-processors))
+(set! ncarriers (jolt-available-processors))
 (set! reports '())
 (define (spin ms)
   (let ((end (+ (jolt-fiber-now-ms) ms)))
