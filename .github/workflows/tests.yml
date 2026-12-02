@@ -508,6 +508,34 @@ jobs:
           }
           if ($failed.Count -gt 0) { throw "System/console disagreed with the JVM in: $($failed -join ', ')" }
 
+      # #1979: Console.readPassword turns echo off on Windows by clearing
+      # ENABLE_ECHO_INPUT with SetConsoleMode, and puts the mode back after.
+      # The probe types into its own console with WriteConsoleInputW, then
+      # reads the screen buffer: the readLine control's text must be on the
+      # screen and the password must not, and echo must be on again after.
+      - name: Console.readPassword echo in a real console
+        shell: powershell
+        run: |
+          $scheme = Join-Path $env:GITHUB_WORKSPACE 'chez-install\bin\scheme.exe'
+          $dir = Join-Path $env:RUNNER_TEMP 'winpassword'
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $probe = Join-Path $env:GITHUB_WORKSPACE 'test\chez\win-console-password-probe.clj'
+          $out = Join-Path $dir 'result.edn'
+          $bat = Join-Path $dir 'probe.cmd'
+          Set-Content -Encoding ascii -Path $bat -Value @(
+            '@echo off',
+            "set `"JOLT_CONSOLE_OUT=$out`"",
+            "`"$scheme`" --script host\chez\cli.ss `"$probe`""
+          )
+          $p = Start-Process -FilePath cmd.exe -ArgumentList '/c', "`"$bat`"" `
+                 -WorkingDirectory $env:GITHUB_WORKSPACE -PassThru
+          if (-not $p.WaitForExit(180000)) { $p.Kill(); throw "readPassword probe timed out" }
+          $got = if (Test-Path $out) { (Get-Content -Raw $out).Trim() } else { '<no output>' }
+          $want = '{:line "shownline1", :pw "hidden42pw", :echo-before true, :echo-after true, :line-echoed true, :pw-echoed false}'
+          Write-Host "got:  $got"
+          Write-Host "want: $want"
+          if ($got -ne $want) { throw "readPassword on a Windows console did not behave as the JDK does" }
+
       # The three defects of #1074, none of which a POSIX runner can observe.
       # test/chez/win-platform-test.ss pins the decisions with the platform as a
       # parameter; only a real Windows filesystem, PATH and process table can say

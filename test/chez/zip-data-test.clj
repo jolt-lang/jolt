@@ -61,6 +61,46 @@
      [:sequential :set :atom]
      "equality-partition of the other categories")
 
+;; EqualityPartition and Diff are protocols, as in the reference: a type that
+;; implements them answers for itself (datahike's DB does), and the host-type
+;; extensions cover the rest — a record is a java.util.Map, a seq a
+;; java.util.List, an array :sequential through the Object arm.
+(defrecord DfR [x]
+  d/EqualityPartition (equality-partition [_] :my/r)
+  d/Diff (diff-similar [_ _] [:a-only :b-only :both]))
+(deftype DfT [x]
+  d/EqualityPartition (equality-partition [_] :my/t)
+  d/Diff (diff-similar [_ _] [:ta :tb :tboth]))
+(defrecord DfP [x])
+(deftype DfQ [x])
+
+(ok= (d/diff (->DfR 1) (->DfR 2)) [:a-only :b-only :both] "a record's own Diff is used")
+(ok= (d/equality-partition (->DfR 1)) :my/r "a record's own EqualityPartition is used")
+(ok= (d/diff (DfT. 1) (DfT. 2)) [:ta :tb :tboth] "a deftype's own Diff is used")
+(ok= (d/equality-partition (DfT. 1)) :my/t "a deftype's own EqualityPartition is used")
+(ok= (pr-str (d/diff (->DfP 1) (->DfP 2))) "({:x 1} {:x 2} nil)"
+     "a record with no impl diffs as a map")
+(ok= (d/equality-partition (->DfP 1)) :map "a record with no impl partitions as :map")
+(ok= (d/equality-partition (DfQ. 1)) :atom "a bare deftype partitions as :atom")
+(ok= (mapv d/equality-partition
+           [nil 1 "s" :k () (list 1) (range 3) (map inc [1]) (seq [1 2]) (first {1 2})
+            (sorted-map) (sorted-set)])
+     [:atom :atom :atom :atom :sequential :sequential :sequential :sequential
+      :sequential :sequential :map :set]
+     "equality-partition over nil, scalars, seqs and sorted colls")
+(ok= (mapv d/equality-partition
+           [(int-array 2) (object-array 1) (java.util.ArrayList.) (java.util.HashMap.)
+            (java.util.HashSet.)])
+     [:sequential :sequential :sequential :map :set]
+     "equality-partition over arrays and java.util collections")
+(ok= (d/diff (int-array [1 2]) (int-array [1 3])) [[nil 2] [nil 3] [1]]
+     "an array diffs as sequential")
+(ok= (d/diff (java.util.HashSet. [1 2]) #{2 3}) [#{1} #{3} #{2}]
+     "a java.util.Set diffs as a set")
+(ok= (d/diff [1 2] '(1 3)) [[nil 2] [nil 3] [1]] "a vector and a list diff positionally")
+(ok= (d/diff {:a 1} [1]) [{:a 1} [1] nil] "different partitions diff as atoms")
+(ok= (d/diff "abc" "abd") ["abc" "abd" nil] "a string is an atom")
+
 (let [n @passes f @fails]
   (doseq [m f] (println "zip-data FAIL " m))
   (println "ZIP-DATA-RESULT pass" n "fail" (count f))

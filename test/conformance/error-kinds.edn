@@ -126,7 +126,10 @@
 
  :analyze/unresolved-symbol
  "A symbol that names neither a local, an interned var, nor an imported class.
-  Carries :symbol, :suggestions and :ns alongside the position."
+  Also a bare protocol or interface name in `deftype`, `defrecord`, `reify` or
+  `extend-type` that names none of them (an alias-qualified one is
+  :analyze/no-such-var or :analyze/unknown-namespace). Carries :symbol,
+  :suggestions and :ns alongside the position."
 
  :analyze/type-error
  "A call that can never succeed: a core op handed an argument PROVEN to be a
@@ -151,7 +154,8 @@
  :analyze/no-such-var
  "A qualified symbol whose namespace half, an alias or a namespace name, names a
   loaded namespace that has no such var: `No such var: s/nope`, as the JVM's
-  Compiler.resolveIn reports it. Raised where a form runs as soon as it compiles
+  Compiler.resolveIn reports it. A `deftype`, `reify` or `extend-type` head
+  naming such a var is refused wherever it expands. Raised where a form runs as soon as it compiles
   (load, require, eval, the REPLs). The walks that analyze without running (the
   seed mint, `jolt build` inference) keep such a reference late-bound, since the
   var may be defined before the code runs, and so does `jolt.host` everywhere:

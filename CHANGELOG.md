@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`SocketChannel` implements the two standard gathering-write overloads.**
+  `write(ByteBuffer[])` and `write(ByteBuffer[], offset, length)` preserve
+  segment order, advance each source position by exactly the bytes accepted,
+  and share the channel's readiness and close-safety rules. The portable path
+  coalesces a bounded prefix for one send, so a large gather may report partial
+  progress as the interface permits; platform `sendmsg`/`WSASend` backends can
+  replace that path without changing its cursor contract.
+
 - **The `Character`, boxed-number and `Float` statics that were still
   missing.** Each was "No matching field or method":
   - `Character`: `codePointBefore`, `codePointCount` and `offsetByCodePoints`;
@@ -31,6 +39,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- **Accepting a TCP socket no longer formats and reparses its peer address, or
+  asks the kernel again for an explicitly bound listener's local endpoint.**
+  The peer's `sockaddr` is read as address bytes directly. An accepted socket
+  reuses the listener's nameless local address and port when it can; wildcard
+  listeners still ask the accepted descriptor which local address the client
+  reached.
 - **A cold load compiles only the fns it calls.** Loading a namespace from
   source compiled every top-level `defn` as it loaded, and most of them are
   never called in that run. Now a fn def is compiled on its first call
@@ -58,6 +72,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   does, and the compiler keeps it as a constant; a macro may also return a
   record value now. A literal whose type is not loaded yet still compiles to
   the constructor call.
+
+- **`clojure.data/diff` consults a type's own `EqualityPartition` and `Diff`.**
+  `clojure.data` partitioned and diffed through plain functions, so a deftype
+  or defrecord implementing those protocols (datahike's DB does) was never
+  asked: a record diffed as its fields and a deftype as an atom. They are
+  protocols again, extended over nil, `java.util.Set`/`List`/`Map`, arrays and
+  `Object` as the reference does, so a record without its own impl still
+  partitions as `:map` and an array as `:sequential`.
+
+- **A protocol extended to `Object` now reaches `java.time` values.** With
+  jolt-lang/time loaded, `(extend-protocol P Object ...)` dispatched for
+  numbers, strings and deftypes but threw "No implementation of method" for a
+  `LocalDate`, `LocalDateTime`, `LocalTime` or `Instant`, while `(instance?
+  Object d)` was true. A value a library registers with `__register-class!`
+  now falls back to an `Object` extension like any other value, and its own
+  class still comes first.
+
+- **`Console.readPassword` echoed on Windows.** Echo was turned off only
+  through POSIX `tcsetattr`. That was unreachable on Windows until
+  `System/console` started answering a `Console` there, after which the
+  password showed as it was typed. It now clears `ENABLE_ECHO_INPUT` with
+  `SetConsoleMode`, as the JDK does, and puts the mode back afterwards.
 
 - **`Objects/checkIndex` through an imported `Objects` wrapped a long to an
   int.** After `(import 'java.util.Objects)`, `(Objects/checkIndex 5000000000
@@ -139,6 +175,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`deftype`, `defrecord`, `reify`, `extend-type` and `extend-protocol`
+  refuse a protocol or interface name that names nothing.** They dispatch by
+  name, so `(deftype T [x] NoSuchIface (foo [_] 1))` expanded anyway and filed
+  its methods under a name no value ever carries. That is how datahike's
+  `data/EqualityPartition` loaded against a `clojure.data` with no such
+  protocol. Now a bare name that is no protocol, var or class is "Unable to
+  resolve symbol", and `alias/Name` is "No such var" or "No such namespace",
+  as on the JVM. The type named in `extend-type` is checked the same way. A
+  dotted class name such as `java.util.RandomAccess` is still accepted
+  whether or not jolt models the class, since jolt cannot tell an interface it
+  does not model from one that does not exist. Code that loaded only because a
+  head was never checked now fails to compile; on the JVM it never loaded.
 - **Re-entering a raw Scheme continuation no longer promises `identical?`
   results.** The compiler now states one continuation policy, in
   `jolt.passes.facts`: control is one-shot, as `jolt.continuations` already

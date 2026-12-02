@@ -2792,15 +2792,43 @@
 ;; THUNK leaves, and a shutdown hook puts them back if a signal ends the process
 ;; mid-read, which is why the JDK installs one too: otherwise ^C at a password
 ;; prompt leaves the shell not echoing what is typed.
+;; Windows has no termios: the JDK clears ENABLE_ECHO_INPUT (4) in the stdin
+;; handle's console mode with SetConsoleMode, and so does this. Answers
+;; (set! . saved-mode) for console-without-echo, or #f when stdin is no console
+;; (GetConsoleMode fails) or kernel32 cannot be reached.
+(define (console-win-mode-access)
+  (guard (e (#t #f))
+    (sa-load-shared-object "kernel32.dll")
+    (let* ((get-std (sa-foreign-procedure-runtime "GetStdHandle" '(int) 'void* #f))
+           (get-mode (sa-foreign-procedure-runtime "GetConsoleMode" '(void* u8*) 'int #f))
+           (set-mode (sa-foreign-procedure-runtime "SetConsoleMode" '(void* unsigned-32) 'int #f))
+           (h (get-std -10))
+           (bv (make-bytevector 4 0)))
+      (and (not (= 0 (get-mode h bv)))
+           (cons (lambda (mode) (set-mode h mode))
+                 (bytevector-u32-native-ref bv 0))))))
+;; (on-quiet!) turns echo off and answers the thunk that puts it back, or #f
+;; when echo cannot be changed here.
+(define (console-echo-control)
+  (if (eq? (sa-os-family) 'windows)
+      (let ((acc (console-win-mode-access)))
+        (and acc
+             (let ((set-mode (car acc)) (saved (cdr acc)))
+               (cons (lambda () (set-mode (bitwise-and saved (bitwise-not 4))))
+                     (lambda () (set-mode saved) jolt-nil)))))
+      (let ((saved (make-bytevector 256 0)))
+        (and console-tcgetattr console-tcsetattr (= 0 (console-tcgetattr 0 saved))
+             (let ((quiet (bytevector-copy saved)))
+               (console-lflag-set! quiet (bitwise-and (console-lflag-ref quiet) (bitwise-not 8)))
+               (cons (lambda () (console-tcsetattr 0 0 quiet))
+                     (lambda () (console-tcsetattr 0 0 saved) jolt-nil)))))))
 (define (console-without-echo thunk)
-  (let ((saved (make-bytevector 256 0)))
-    (if (not (and console-tcgetattr console-tcsetattr (= 0 (console-tcgetattr 0 saved))))
+  (let ((ctl (console-echo-control)))
+    (if (not ctl)
         (thunk)
-        (let ((quiet (bytevector-copy saved))
-              (restore (lambda () (console-tcsetattr 0 0 saved) jolt-nil)))
-          (console-lflag-set! quiet (bitwise-and (console-lflag-ref quiet) (bitwise-not 8)))
+        (let ((quiet! (car ctl)) (restore (cdr ctl)))
           (dynamic-wind
-            (lambda () (jolt-add-runtime-shutdown-hook restore) (console-tcsetattr 0 0 quiet))
+            (lambda () (jolt-add-runtime-shutdown-hook restore) (quiet!))
             thunk
             (lambda () (restore) (jolt-remove-shutdown-hook! restore)))))))
 
