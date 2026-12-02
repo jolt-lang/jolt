@@ -1785,6 +1785,12 @@
 ;; One sample over the default pool. state is a vector of per-carrier
 ;; #(switches since-ms reported?) and is rebuilt when the pool is (a reset can
 ;; change the count).
+;;
+;; What a sample cannot see: whether a carrier's OS thread is blocked or merely
+;; waiting for a CPU. Both leave switches unchanged, so with more carriers than
+;; free CPUs (the pool's floor of 8 on a smaller or loaded machine) a busy
+;; carrier the OS has descheduled past the threshold is reported as pinned.
+;; Treat a report on an oversubscribed machine as a hint, not proof.
 (define (jolt-fiber-watchdog-sample! state threshold)
   (let ((v jolt-fiber-carriers) (now (jolt-fiber-now-ms)))
     (if (not v)
