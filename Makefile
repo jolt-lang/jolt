@@ -125,7 +125,7 @@ JOLT-TARGETS-NEEDING-DEPS := \
   threadsafety maskedacquire ioerrno values wp ci
 
 # Only mark PHONY targets for names that have file system conflicts:
-.PHONY: nsaudit kondocheck build install test ci mirlib bionic-ci ci-shard ci-shard-list gate-run-test gate-run-ci gate-run-bionic-ci gate-run-ci-shard gate-status hooks attributioncheck noticecheck monitormodel \
+.PHONY: nsaudit fuzz fuzzcheck kondocheck build install test ci mirlib bionic-ci ci-shard ci-shard-list gate-run-test gate-run-ci gate-run-bionic-ci gate-run-ci-shard gate-status hooks attributioncheck noticecheck monitormodel \
         gambitcheck gambitkernel gambiteval gambitseed gambitweb gambitprofile \
         gambitgen gambitgencheck gambitseedcheck gambitunbound gambitunbound-regen \
         gambitvars gambitvars-regen gambitstatics gambitstatics-regen gambittwins grenadinecheck \
@@ -675,6 +675,28 @@ libconformance: testbin
 	@JOLT_BIN="$${JOLT_BIN:-target/release/jolt}" \
 	 JOLT_NO_USER_DEPS=1 target/release/jolt run test/conformance/libs/run.clj $(LIBS)
 	@JOLT_BIN="$${JOLT_BIN:-target/release/jolt}" sh host/chez/embedded-migratus-upstream-smoke.sh
+
+# OPT-IN: differential fuzzing against JVM Clojure. Generates forms from a
+# seed, runs each on jolt and on the oracle certify uses (the Clojure and JDK
+# test/conformance/profile.edn pins), and prints every high-severity divergence
+# that is neither documented (known-divergences.edn) nor already filed upstream;
+# exits 1 when there is one. Not in `make test` — needs the clojure launcher and
+# the pinned JDK, and is a search, not a pinned suite. Record in target/fuzz/.
+#   make fuzz FUZZ_SEED=7 FUZZ_BATCHES=20       ; a different or longer campaign
+#   make fuzz FUZZ_CMD=shrink                   ; minimal forms for the last run
+# See test/conformance/fuzz/README.md. `make fuzzcheck` runs its self-tests.
+FUZZ_CMD ?= fuzz
+FUZZ_SEED ?= 1
+FUZZ_BATCHES ?= 4
+FUZZ_SIZE ?= 400
+FUZZ_PARALLEL ?= 4
+fuzz: testbin
+	@if [ "$(FUZZ_CMD)" = fuzz ]; then \
+		sh test/conformance/fuzz/run.sh fuzz :seed $(FUZZ_SEED) :batches $(FUZZ_BATCHES) :size $(FUZZ_SIZE) :parallel $(FUZZ_PARALLEL); \
+	else sh test/conformance/fuzz/run.sh $(FUZZ_CMD); fi
+
+fuzzcheck: testbin
+	@sh test/conformance/fuzz/run.sh selftest
 
 # OPT-IN: time the same library suites per test on jolt and on JVM Clojure, and
 # list the tests more than JOLT_LIBPERF_THRESHOLD (default 5) times slower on
@@ -2038,12 +2060,9 @@ hooks:
 # The oracle's Clojure version AND JDK are READ from the committed profile, which
 # certify.clj also checks the running oracle against — so each pin has one source,
 # and bumping the oracle is a profile edit rather than two edits that can drift
-# apart. The clojure launcher runs JAVA_CMD first, else whatever java is first on
-# PATH — on a machine with several JDKs that is rarely the pinned one, and a
-# mismatched JDK reports its own java.* changes as jolt divergences. With
-# JAVA_CMD unset, look for the pinned JDK in the usual places (Homebrew, the
-# Linux jvm directory, macOS java_home) and hand it to the launcher; certify.clj
-# still refuses whatever JDK actually runs if it is not the pinned one.
+# apart. With JAVA_CMD unset, test/conformance/oracle-java.sh finds the pinned
+# JDK and it is handed to the launcher; certify.clj still refuses whatever JDK
+# actually runs if it is not the pinned one.
 # The reference JVM renders locale-dependent text (zone names in SimpleDateFormat,
 # say) for its default locale, which it takes from the machine: on an en_AU Mac
 # "zzz" prints GMT-05:00 where en_US prints EST. Pin the locale the corpus was
@@ -2056,16 +2075,8 @@ certify:
 		if [ -z "$$v" ]; then echo "certify: no :clojure-version in test/conformance/profile.edn"; exit 1; fi; \
 		jdk=$$(sed -n 's/^ :oracle-jdk \([0-9]*\).*/\1/p' test/conformance/profile.edn); \
 		if [ -z "$$jdk" ]; then echo "certify: no :oracle-jdk in test/conformance/profile.edn"; exit 1; fi; \
-		if [ -z "$$JAVA_CMD" ]; then \
-			for c in /opt/homebrew/opt/openjdk@$$jdk/bin/java /usr/local/opt/openjdk@$$jdk/bin/java \
-			         /usr/lib/jvm/java-$$jdk-openjdk*/bin/java /usr/lib/jvm/temurin-$$jdk-jdk*/bin/java \
-			         /usr/lib/jvm/java-$$jdk-*/bin/java; do \
-				if [ -x "$$c" ]; then JAVA_CMD="$$c"; break; fi; \
-			done; \
-			if [ -z "$$JAVA_CMD" ] && [ -x /usr/libexec/java_home ]; then \
-				h=$$(/usr/libexec/java_home -v "$$jdk" 2>/dev/null) && [ -x "$$h/bin/java" ] && JAVA_CMD="$$h/bin/java"; \
-			fi; \
-			if [ -n "$$JAVA_CMD" ]; then echo "certify: JAVA_CMD=$$JAVA_CMD (profile pins JDK $$jdk)"; export JAVA_CMD; fi; \
+		if [ -z "$$JAVA_CMD" ] && JAVA_CMD=$$(sh test/conformance/oracle-java.sh); then \
+			echo "certify: JAVA_CMD=$$JAVA_CMD (profile pins JDK $$jdk)"; export JAVA_CMD; \
 		fi; \
 		deps="{:deps {org.clojure/clojure {:mvn/version \"$$v\"}}}"; \
 		clojure $(CERTIFY_JVM_OPTS) -Sdeps "$$deps" -M test/conformance/certify.clj --self-test && \
