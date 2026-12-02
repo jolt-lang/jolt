@@ -109,6 +109,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   does, and the compiler keeps it as a constant; a macro may also return a
   record value now. A literal whose type is not loaded yet still compiles to
   the constructor call.
+- **BigDecimal `/`, `quot` and `rem` answer at the JVM's scale.** Division gave
+  the exact quotient at its smallest scale, so `(/ 2.50M 0.5M)` was `5M` where
+  `BigDecimal.divide` answers `5.0M`, and `(with-precision 10 (/ 2.50M 0.5M))`
+  kept all ten digits, `5.000000000M`. The quotient now sits at the preferred
+  scale, the dividend's less the divisor's, as near as its digits allow, and a
+  rounded one drops trailing zeros down to it. `quot` is
+  `divideToIntegralValue` (`(quot 7.5M 2)` is `3.0M`, not `3M`) and `rem` is
+  the dividend less `quot` times the divisor, so `(rem 20M 2.0M)` is `0M`. A
+  zero now prints as `BigDecimal.toString` does at any scale, `0E+1` and
+  `0E-10` included, where it printed `0` or a long run of zeros.
 
 - **`clojure.data/diff` consults a type's own `EqualityPartition` and `Diff`.**
   `clojure.data` partitioned and diffed through plain functions, so a deftype
