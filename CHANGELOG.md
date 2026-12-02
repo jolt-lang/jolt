@@ -109,6 +109,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   does, and the compiler keeps it as a constant; a macro may also return a
   record value now. A literal whose type is not loaded yet still compiles to
   the constructor call.
+- **`format` gives a BigDecimal zero its scale's exponent.** `Formatter`
+  reads the exponent off the unscaled value and the scale, so `%e` of `0.00M`
+  is `0.00e-02` and of `0E+1M` is `0.000000e+01`, and `%g` treats only `0M`
+  as zero (`equals` counts scale): `%g` of `0.000M` is `0.00000e-03`. jolt
+  printed every BigDecimal zero as `0.0…e+00` and `%g` of one as fixed.
 
 - **`clojure.data/diff` consults a type's own `EqualityPartition` and `Diff`.**
   `clojure.data` partitioned and diffed through plain functions, so a deftype

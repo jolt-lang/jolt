@@ -76,10 +76,14 @@
           (cond ((fx=? j i) (values "0" 1))
                 ((char=? (string-ref raw (fx- j 1)) #\0) (trail (fx- j 1)))
                 (else (values (substring raw i j) (- expo i))))))))
+;; A BigDecimal zero keeps its scale's exponent, as Formatter reads one off
+;; unscaledValue and scale: 0.00M is 0.00e-02 under %e. A double zero is 0, 1.
 (define (num-digits x)
   (if (jbigdec? x)
       (let ((u (number->string (abs (jbigdec-unscaled x)))))
-        (digits-normalize u (- (string-length u) (jbigdec-scale x))))
+        (if (= 0 (jbigdec-unscaled x))
+            (values "0" (- 1 (jbigdec-scale x)))
+            (digits-normalize u (- (string-length u) (jbigdec-scale x)))))
       (let ((d (jolt-flonum-digits (inexact x))))
         (values (car d) (cdr d)))))
 ;; (digits-round digits n) -> (cons digits* carry?): the first n digits, rounded
@@ -102,7 +106,7 @@
 (define (fmt-fixed digits expo prec)
   (let* ((r (digits-round digits (+ expo prec)))
          (d (car r)) (expo (if (cdr r) (+ expo 1) expo))
-         (int (if (<= expo 0)
+         (int (if (or (<= expo 0) (string=? d "0"))   ; a zero, whatever its exponent
                   "0"
                   (let ((s (make-string expo)))
                     (do ((k 0 (fx+ k 1))) ((fx=? k expo) s) (string-set! s k (digit-at d k))))))
@@ -137,7 +141,9 @@
          (r (digits-round digits prec))
          (d (car r)) (expo (if (cdr r) (+ expo 1) expo))
          (e (- expo 1)))
-    (if (and (>= e -4) (< e prec))
+    ;; Formatter tests a BigDecimal against ZERO with equals, which counts the
+    ;; scale, so only 0M (and a double zero) is fixed; 0.000M is 0.00000e-03
+    (if (and (>= e -4) (< e prec) (not (and (string=? d "0") (not (eqv? expo 1)))))
         (group (fmt-fixed d expo (fx- prec (fx+ e 1))))
         (fmt-sci d expo (fx- prec 1)))))
 ;; digit grouping for the , flag: the integer part in threes, the fraction as is
