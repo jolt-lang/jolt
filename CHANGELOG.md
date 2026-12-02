@@ -113,6 +113,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `3.0` is `3.` and `%#.0e` of `1.0` is `1.e+00` on the JVM; jolt accepted the
   flag and dropped the point.
 
+- **`format`'s upper-case conversions upcase everything they print.** `%E`,
+  `%G` and `%A` print `INFINITY` and `NAN`, and every conversion prints a nil
+  argument as `null` through the general path, so `%E` of nil is `NULL` and
+  `%.2e` of nil is `nu`. `%C` is supported. A flag or argument refused by an
+  upper-case conversion names the lower-case one, as `Formatter` does:
+  `%,E` is "Conversion = e, Flags = ,".
+
 - **`clojure.data/diff` consults a type's own `EqualityPartition` and `Diff`.**
   `clojure.data` partitioned and diffed through plain functions, so a deftype
   or defrecord implementing those protocols (datahike's DB does) was never
