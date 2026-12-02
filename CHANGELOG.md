@@ -65,6 +65,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A quoted record literal is the record.** `'#user.P{:a 1}` was the list
+  `(user/map->P {:a 1})`, so it was not `=` to `(->P 1)`, and the same held for
+  `#user.P[1]`, a literal inside quoted data and one passed to a macro. The
+  reader now builds the record when its type is loaded, as the JVM's reader
+  does, and the compiler keeps it as a constant; a macro may also return a
+  record value now. A literal whose type is not loaded yet still compiles to
+  the constructor call.
+
 - **`clojure.data/diff` consults a type's own `EqualityPartition` and `Diff`.**
   `clojure.data` partitioned and diffed through plain functions, so a deftype
   or defrecord implementing those protocols (datahike's DB does) was never
