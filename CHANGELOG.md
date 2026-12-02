@@ -109,6 +109,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   does, and the compiler keeps it as a constant; a macro may also return a
   record value now. A literal whose type is not loaded yet still compiles to
   the constructor call.
+- **`cat` and the `mapcat` transducer stop at `reduced`.** `cat` folded each
+  inner collection to its end without looking for `reduced`, so
+  `(into [] (comp cat (take 2)) [[1 2 3]])` answered a `Reduced` box instead of
+  `[1 2]`, nested one level deeper for every element past the cut. `mapcat`
+  checked for `reduced` but realized each inner collection whole first, so
+  `(into [] (comp (mapcat repeat) (take 3)) [7])` never returned. Both now
+  reduce the inner collection through a step that wraps a `Reduced` once more,
+  as `clojure.core/cat` does, so they stop where the downstream does.
 
 - **`clojure.data/diff` consults a type's own `EqualityPartition` and `Diff`.**
   `clojure.data` partitioned and diffed through plain functions, so a deftype

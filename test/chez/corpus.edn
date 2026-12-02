@@ -6190,6 +6190,10 @@
   {:suite "conformance / transducers" :label "partition-all xform comp" :expected "[2 2 1]" :actual "(into [] (comp (partition-all 2) (map count)) [1 2 3 4 5])" :portability :common}
   {:suite "conformance / transducers" :label "partition-by xform" :expected "[[1 1] [2 4] [5]]" :actual "(into [] (partition-by odd?) [1 1 2 4 5])" :portability :common}
   {:suite "conformance / transducers" :label "partition-by xform reduced" :expected "[[1 1] [2 4]]" :actual "(into [] (comp (partition-by odd?) (take 2)) [1 1 2 4 5 5])" :portability :common}
+  {:suite "conformance / transducers" :label "cat stops once the downstream take is done" :expected "[1 2]" :actual "(into [] (comp cat (take 2)) [[1 2 3] [4]])" :portability :common}
+  {:suite "conformance / transducers" :label "cat hands a long inner coll's reduced back once" :expected "[0 1]" :actual "(transduce (comp cat (take 2)) conj [] [(vec (range 50))])" :portability :common}
+  {:suite "conformance / transducers" :label "cat walks its inner coll only as far as reduced" :expected "true" :actual "(let [n (atom 0)] (into [] (comp cat (take 3)) [(take 1000 (iterate (fn [y] (swap! n inc) (inc y)) 0))]) (< @n 10))" :portability :common}
+  {:suite "conformance / transducers" :label "mapcat walks each inner coll only as far as reduced" :expected "true" :actual "(let [n (atom 0)] (into [] (comp (mapcat (fn [_] (take 1000 (iterate (fn [y] (swap! n inc) (inc y)) 0)))) (take 3)) [:x]) (< @n 10))" :portability :common}
   {:suite "conformance / regex (capturing groups, backtracking, flags, lookahead)" :label "re-find groups" :expected "[\"12-34\" \"12\" \"34\"]" :actual "(re-find #\"(\\d+)-(\\d+)\" \"x12-34y\")" :portability :common}
   {:suite "conformance / regex (capturing groups, backtracking, flags, lookahead)" :label "re-find no-groups" :expected "\"123\"" :actual "(re-find #\"\\d+\" \"ab123\")" :portability :common}
   {:suite "conformance / regex (capturing groups, backtracking, flags, lookahead)" :label "re-matches groups" :expected "[\"1.2\" \"1\" \"2\"]" :actual "(re-matches #\"(\\d+)\\.(\\d+)\" \"1.2\")" :portability :common}

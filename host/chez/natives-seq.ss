@@ -100,23 +100,36 @@
                        (when (and dropping (not (jolt-truthy? (jolt-invoke1 pred x))))
                          (set! dropping #f))
                        (if dropping acc (jolt-invoke2 rf acc x))))))))))
-;; (mapcat f) transducer: map f, then splice (cat) f's result into rf, honoring a
-;; mid-splice `reduced`. The JVM's is (comp (map f) cat), so like map's its step
-;; takes several inputs: (sequence (mapcat list) [1 2] [3 4]) is (1 3 2 4) -- and
-;; its classes are comp's fn and map's reducing fn.
+;; clojure.core's preserving-reduced: rf, but a Reduced it answers comes back
+;; wrapped once more. cat reduces each inner coll through it, so the inner reduce
+;; stops at the Reduced and answers it unwrapped once, which then ends the outer
+;; reduction. The inner coll is walked only that far, so an infinite one is fine.
+(define (td-preserving-reduced rf)
+  (lambda (acc x)
+    (let ((r (jolt-invoke2 rf acc x)))
+      (if (jolt-reduced? r) (make-jolt-reduced r) r))))
+;; (reduce rrf acc coll) for cat's inner coll. A vector, what a mapcat fn most
+;; often returns, goes straight to the vector fold: for a short one, reduce's
+;; host-collection hooks and seq cost more than the elements.
+(define (td-cat-reduce rrf acc coll)
+  (if (pvec? coll)
+      (let ((r (vec-reduce rrf acc coll 0)))
+        (if (jolt-reduced? r) (jolt-reduced-val r) r))
+      (jolt-reduce rrf acc coll)))
+;; (mapcat f) transducer: map f, then splice (cat) f's result into rf. The JVM's
+;; is (comp (map f) cat), so like map's its step takes several inputs:
+;; (sequence (mapcat list) [1 2] [3 4]) is (1 3 2 4) -- and its classes are
+;; comp's fn and map's reducing fn.
 (define (td-mapcat f)
   (jvm-class-named clojure.core$comp$fn__5895
     (lambda (rf)
-      (define (splice acc r)
-        (let loop ((acc acc) (xs (seq->list (jolt-seq r))))
-          (if (or (null? xs) (jolt-reduced? acc)) acc
-              (loop (jolt-invoke2 rf acc (car xs)) (cdr xs)))))
-      (jvm-class-named clojure.core$map$fn__5950$fn__5951
-        (case-lambda
-          (() (jolt-invoke rf))
-          ((acc) (jolt-invoke1 rf acc))
-          ((acc x) (splice acc (jolt-invoke1 f x)))
-          ((acc x . xs) (splice acc (apply jolt-invoke f x xs))))))))
+      (let ((rrf (td-preserving-reduced rf)))
+        (jvm-class-named clojure.core$map$fn__5950$fn__5951
+          (case-lambda
+            (() (jolt-invoke rf))
+            ((acc) (jolt-invoke1 rf acc))
+            ((acc x) (td-cat-reduce rrf acc (jolt-invoke1 f x)))
+            ((acc x . xs) (td-cat-reduce rrf acc (apply jolt-invoke f x xs)))))))))
 
 ;; (into to xform from): transduce `from` through `xform` with conj as the rf.
 (define (into-xform to xform from)
