@@ -769,33 +769,36 @@
 
 ;; (re-split irx s limit) -> parts, splitting at each match. Keeps interior AND
 ;; trailing empty strings (the clojure.string wrapper drops trailing for limit 0);
-;; a positive limit yields at most `limit` parts (the rest kept unsplit).
+;; a positive limit yields at most `limit` parts (the rest kept unsplit), and
+;; one of zero or below is no limit.
 ;; The clojure.string.clj split wrapper
 ;; layers the trailing-empty trim on top.
+;;
+;; java.util.regex.Pattern.split, step for step: each find adds the text from
+;; the previous match's end to this match's start, except that a zero-width
+;; match at the very start adds nothing; the limit-th part is the rest of the
+;; input; the text after the last match is always the final part, even empty;
+;; and no match at all is the input whole. A find after a zero-width match
+;; starts one past it, as Matcher.find does, so the same match is never found
+;; twice (#940). So (split "abc" #"" -1) is ["a" "b" "c" ""]: the zero-width
+;; match at the end adds "c", and the empty rest after it is the last part.
 (define (re-split irx s limit)
   (let* ((s (jolt-need-str s))
-         (len (string-length s)))
+         (len (string-length s))
+         (limit (and limit (fx>? limit 0) limit)))
     ;; nout counts out — (length out) per part made a limited split O(parts^2)
-    (let loop ((start 0) (last 0) (out '()) (nout 0))
-      (if (and limit (fx>=? nout (fx- limit 1)))
-          (reverse (cons (substring s last len) out))
-          (let ((m (and (fx<=? start len) (irx-search-from irx s start))))
-            (if (not m)
-                (reverse (cons (substring s last len) out))
-                (let ((ms (irregex-match-start-index m 0))
-                      (me (irregex-match-end-index m 0)))
-                  (if (fx=? me ms)                 ; zero-width: emit single-char segment
-                      (if (fx>=? start len)
-                          (reverse (cons (substring s last len) out))
-                          ;; Emit the segment from last to this match point, skip
-                          ;; leading empty (JVM semantics for zero-width splits).
-                          ;; Resume at me+1, not start+1 — start+1 can still sit at
-                          ;; or before ms and re-find this same match (#940).
-                          (let ((seg (substring s last ms)))
-                            (if (and (string=? seg "") (null? out))
-                                (loop (fx+ me 1) me out nout)
-                                (loop (fx+ me 1) me (cons seg out) (fx+ nout 1)))))
-                      (loop me me (cons (substring s last ms) out) (fx+ nout 1))))))))))
+    (let loop ((from 0) (index 0) (out '()) (nout 0))
+      (let ((m (and (fx<=? from len) (irx-search-from irx s from))))
+        (if (not m)
+            (if (fx=? index 0) (list s) (reverse (cons (substring s index len) out)))
+            (let* ((ms (irregex-match-start-index m 0))
+                   (me (irregex-match-end-index m 0))
+                   (next (if (fx=? ms me) (fx+ me 1) me)))
+              (cond
+                ((and (fx=? index 0) (fx=? ms 0) (fx=? me 0)) (loop next index out nout))
+                ((and limit (fx>=? nout (fx- limit 1)))
+                 (reverse (cons (substring s index len) out)))
+                (else (loop next me (cons (substring s index ms) out) (fx+ nout 1))))))))))
 
 ;; ---- replacing --------------------------------------------------------------
 ;; The same split of labor for clojure.string/replace and replace-first: here
