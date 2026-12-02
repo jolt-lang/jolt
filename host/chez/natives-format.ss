@@ -99,7 +99,8 @@
 (define (digit-at d k)
   (if (and (fx>=? k 0) (fx<? k (string-length d))) (string-ref d k) #\0))
 ;; %f: prec fraction digits. The digits kept are the expo integer ones plus prec.
-(define (fmt-fixed digits expo prec)
+;; alt? is the # flag, which keeps the decimal separator at precision 0 ("3.").
+(define (fmt-fixed digits expo prec alt?)
   (let* ((r (digits-round digits (+ expo prec)))
          (d (car r)) (expo (if (cdr r) (+ expo 1) expo))
          (int (if (<= expo 0)
@@ -108,10 +109,10 @@
                     (do ((k 0 (fx+ k 1))) ((fx=? k expo) s) (string-set! s k (digit-at d k))))))
          (frac (let ((s (make-string prec)))
                  (do ((i 0 (fx+ i 1))) ((fx=? i prec) s) (string-set! s i (digit-at d (+ expo i)))))))
-    (if (fx>? prec 0) (string-append int (format-decimal-sep) frac) int)))
+    (if (or (fx>? prec 0) alt?) (string-append int (format-decimal-sep) frac) int)))
 ;; %e: d.dddddde+xx, prec fraction digits, the exponent at least two digits with
-;; a sign. prec+1 significant digits are kept.
-(define (fmt-sci digits expo prec)
+;; a sign. prec+1 significant digits are kept. alt? as for fmt-fixed ("1.e+00").
+(define (fmt-sci digits expo prec alt?)
   (let* ((r (digits-round digits (fx+ prec 1)))
          (d (car r)) (expo (if (cdr r) (+ expo 1) expo))
          (e (- expo 1))
@@ -119,7 +120,7 @@
                  (do ((i 0 (fx+ i 1))) ((fx=? i prec) s) (string-set! s i (digit-at d (fx+ i 1))))))
          (es (number->string (abs e))))
     (string-append (string (digit-at d 0))
-                   (if (fx>? prec 0) (string-append (format-decimal-sep) frac) "")
+                   (if (or (fx>? prec 0) alt?) (string-append (format-decimal-sep) frac) "")
                    "e" (if (< e 0) "-" "+")
                    (if (fx<? (string-length es) 2) (string-append "0" es) es))))
 ;; %g: prec significant digits (a 0 reads as 1); fixed notation when the ROUNDED
@@ -138,8 +139,8 @@
          (d (car r)) (expo (if (cdr r) (+ expo 1) expo))
          (e (- expo 1)))
     (if (and (>= e -4) (< e prec))
-        (group (fmt-fixed d expo (fx- prec (fx+ e 1))))
-        (fmt-sci d expo (fx- prec 1)))))
+        (group (fmt-fixed d expo (fx- prec (fx+ e 1)) #f))
+        (fmt-sci d expo (fx- prec 1) #f))))
 ;; digit grouping for the , flag: the integer part in threes, the fraction as is
 (define (fmt-group s)
   (let* ((sep (format-decimal-sep))
@@ -420,14 +421,15 @@
 (define (fmt-directive d a flags width prec)
   (fmt-check-flags d flags width prec)
   (let ((grouped (lambda (s) (if (fmt-flag? flags #\,) (fmt-group s) s)))
-        (up (lambda (f) (lambda (ds ex) (string-upcase (f ds ex))))))
+        (up (lambda (f) (lambda (ds ex) (string-upcase (f ds ex)))))
+        (alt? (fmt-flag? flags #\#)))
     (case d
       ((#\d) (cond ((jolt-nil? a) (fmt-pad "null" flags width #f))
                    ((fmt-integer? a) (fmt-sign-pad (< a 0) (grouped (number->string (abs a))) flags width #t))
                    (else (fmt-conversion-throw d a))))
-      ((#\f) (fmt-real d a flags width (lambda (ds ex) (grouped (fmt-fixed ds ex (or prec 6))))))
-      ((#\e) (fmt-real d a flags width (lambda (ds ex) (fmt-sci ds ex (or prec 6)))))
-      ((#\E) (fmt-real d a flags width (up (lambda (ds ex) (fmt-sci ds ex (or prec 6))))))
+      ((#\f) (fmt-real d a flags width (lambda (ds ex) (grouped (fmt-fixed ds ex (or prec 6) alt?)))))
+      ((#\e) (fmt-real d a flags width (lambda (ds ex) (fmt-sci ds ex (or prec 6) alt?))))
+      ((#\E) (fmt-real d a flags width (up (lambda (ds ex) (fmt-sci ds ex (or prec 6) alt?)))))
       ((#\g) (fmt-real d a flags width (lambda (ds ex) (fmt-general ds ex (or prec 6) grouped))))
       ((#\G) (fmt-real d a flags width (up (lambda (ds ex) (fmt-general ds ex (or prec 6) grouped)))))
       ((#\a #\A) (fmt-hex-real d a flags width prec))
