@@ -426,6 +426,7 @@ fibers:
 	@$(CHEZ) --script test/chez/go-backend-default-test.ss
 	@$(CHEZ) --script test/chez/fibers-pool-test.ss
 	@$(CHEZ) --script test/chez/fibers-io-test.ss
+	@$(CHEZ) --script test/chez/fiber-force-test.ss
 	@$(CHEZ) --script test/chez/fibers-process-io-test.ss
 	@$(CHEZ) --script test/chez/fibers-sm-test.ss
 	@$(CHEZ) --script test/chez/fibers-preempt-test.ss
@@ -1104,6 +1105,7 @@ ffi:
 	@sh test/chez/ffi-callable-by-value-test.sh
 	@sh test/chez/ffi-stack-args-test.sh "$(CHEZ)"
 	@bin/jolt run test/chez/jolt-ffi-scoped-test.clj
+	@bin/jolt run test/chez/jolt-ffi-byte-array-pointer-test.clj
 	@bin/jolt run test/chez/jolt-ffi-arena-test.clj
 	@bin/jolt run test/chez/jolt-ffi-typed-array-test.clj
 	@bin/jolt run test/chez/jolt-ffi-callback-preempt-test.clj

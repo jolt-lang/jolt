@@ -17,6 +17,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   progress as the interface permits; platform `sendmsg`/`WSASend` backends can
   replace that path without changing its cursor contract.
 
+- **`jolt.ffi/with-byte-array-pointer` lends a byte array, or one of its ranges,
+  to a synchronous native operation without copying.** The callback receives
+  the pinned range's interior pointer and length. The pointer retires when the
+  callback exits and cannot be retained or held across a park; a readiness loop
+  releases it before waiting and acquires a fresh pointer for its next attempt.
+  Range rejection happens before pinning, exceptional and nonlocal exits
+  unlock, nested scopes balance their pins, and resuming a retired continuation
+  raises `IllegalStateException` before it can observe the stale address.
+
 - **The `Character`, boxed-number and `Float` statics that were still
   missing.** Each was "No matching field or method":
   - `Character`: `codePointBefore`, `codePointCount` and `offsetByCodePoints`;
@@ -38,6 +47,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is about 125KB compressed.
 
 ### Performance
+
+- **`FileChannel.force` on a fiber parks instead of holding its carrier.** The
+  `fsync` runs on a helper thread while the fiber waits, so the fibers queued on
+  the same carrier keep running. Made in place, an `fsync` of a few hundred
+  milliseconds stopped all of them for its length, because a fiber can't move
+  to another carrier. A `close` that arrives during a
+  `force` waits for it before closing the descriptor. Threads, Windows, and a
+  stock Chez without the offload helper keep the inline call.
+
+- **`=` and `hash` on a class no longer walk the equality and hash arms.** A
+  class reached its own arm only after every other registered one, and
+  libraries add arms as they load. With datahike's dependencies loaded,
+  `(= Long Double)` took 373 ns (the JVM: 9 ns), a class against a string 537 ns,
+  and a class-keyed map lookup 361 ns. They now take 60, 53 and 134 ns. A class
+  against a fn, the pair a handler table keyed by class compares most, takes
+  56 ns. Fressian's writer looks a handler up by class for every value it
+  writes, so this cut the CPU of a datahike commit 2.6x. The answers are the
+  arms' own, `hash` values included, and an arm may no longer claim a class.
 
 - **Accepting a TCP socket no longer formats and reparses its peer address, or
   asks the kernel again for an explicitly bound listener's local endpoint.**
@@ -194,11 +221,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to. Chez takes memory in 2MB chunks, so under a ceiling of a few MB the total
   is capped at the ceiling, as the JVM's is.
 
+- **A var whose `:arglists` is not a list compiles as a value again.** After
+  `(alter-meta! (var v) assoc :arglists :bad)`, a later reference to `v` failed
+  to compile with "Don't know how to create ISeq from: clojure.lang.Keyword",
+  because the compiler read `:arglists` on every var reference to look for
+  `^long` arities. It now skips one that isn't a sequence, so `v` and `(var v)`
+  work as they do on the JVM (#2002).
+
 ### Changed
+
+- **An impl head that names a var holding no protocol is refused when the form
+  expands.** `(def x 1) (deftype T [] x ...)` and `(extend-type String x ...)`
+  are "1 is not a protocol", and `(extend-type x P ...)` is "Unable to resolve
+  classname: x", as on the JVM. A protocol defined earlier in the same `let`,
+  `fn` or `when` body has not been defined yet when the implementing form
+  expands, so its methods used to file under the bare name and every call
+  answered "No implementation of method". `deftype`, `defrecord` and `reify`
+  now refuse that body, as the JVM does. `extend-type` and `extend-protocol`
+  look the protocol up when they run, as the JVM's `extend` does, so that body
+  now works. A `definterface` name is still accepted.
+
+- **The fiber carrier pool has at least 8 carriers, and
+  `clojure.core.async.pool-size` sets its size.** It was one carrier per
+  processor. A go body that does heavy work inline holds its carrier for that
+  long, and a fiber cannot move to another one, so on a small machine a few such
+  bodies held most of the pool. The JVM's go pool was a fixed 8 threads for most
+  of core.async's history, and 1.9.865's grows. datahike, whose `commit!`
+  persists its index nodes in a go block, ran 2,000 concurrent synced commits in
+  53–56s on a 4-core machine's 4 carriers and in 49.5s on 8, the same as on
+  threads. Machines with more than 8 processors keep one carrier each. An idle
+  carrier parks, so the extra ones cost a thread stack and nothing else.
+  `*fiber-carrier-count*` still overrides both.
 
 - **`go` blocks run on fibers by default.** A parked go block no longer holds
   an OS thread, which is how the JVM's go works too: it parks as a fiber on a
-  carrier pool of one thread per core. Before, every parked go was a blocked
+  small carrier pool (see above). Before, every parked go was a blocked
   thread from an unbounded pool, so 10 000 concurrent datahike `transact!`
   calls, each a go waiting on its reply, made 10 000 threads and never
   finished. `*go-backend*` still takes `:thread`, and `JOLT_GO_BACKEND=thread`
@@ -212,7 +269,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     I/O, `fsync`, a blocking foreign call) while other fibers wait behind it.
     Fibers cannot move between carriers, so a pinned carrier can be found but
     not compensated as the JVM does. Unset, nothing runs and nothing prints.
-
 - **`deftype`, `defrecord`, `reify`, `extend-type` and `extend-protocol`
   refuse a protocol or interface name that names nothing.** They dispatch by
   name, so `(deftype T [x] NoSuchIface (foo [_] 1))` expanded anyway and filed
