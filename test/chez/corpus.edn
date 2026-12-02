@@ -4538,6 +4538,7 @@
   {:suite "seq / overlay-migrated fns" :label "dedupe consecutive" :expected "[1 2 3 1]" :actual "(dedupe [1 1 2 2 3 1 1])" :portability :common}
   {:suite "seq / overlay-migrated fns" :label "dedupe empty" :expected "[]" :actual "(dedupe [])" :portability :common}
   {:suite "seq / overlay-migrated fns" :label "dedupe no dups" :expected "[1 2 3]" :actual "(dedupe [1 2 3])" :portability :common}
+  {:suite "seq / overlay-migrated fns" :label "take-last of a negative count is nil" :expected "[nil nil nil [1 2]]" :actual "[(take-last -1 [1 2]) (take-last 0 [1 2]) (take-last -1 (list 1 2)) (take-last 5 [1 2])]" :portability :common}
   {:suite "seq / partitionv & splitv-at (1.11)" :label "partitionv" :expected "[[1 2] [3 4]]" :actual "(partitionv 2 [1 2 3 4 5])" :portability :common}
   {:suite "seq / partitionv & splitv-at (1.11)" :label "partitionv elems are vectors" :expected "true" :actual "(every? vector? (partitionv 2 [1 2 3 4]))" :portability :common}
   {:suite "seq / partitionv & splitv-at (1.11)" :label "partitionv step" :expected "[[1 2] [3 4]]" :actual "(partitionv 2 2 [1 2 3 4 5])" :portability :common}

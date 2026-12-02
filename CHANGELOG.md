@@ -122,6 +122,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   does, and the compiler keeps it as a constant; a macro may also return a
   record value now. A literal whose type is not loaded yet still compiles to
   the constructor call.
+- **`take-last` of a negative count is nil.** `(take-last -1 [1 2])` threw
+  "subvec index out of range" where the reference answers nil, as it does for 0.
+
 - **`dotimes` takes its count through `long`.** `(dotimes [i 2.5] …)` ran its
   body three times, for 0, 1 and 2, where the reference binds `(long n)` and
   runs it twice; a character count threw instead of running its code point's

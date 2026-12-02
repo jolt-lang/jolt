@@ -322,7 +322,7 @@
 ;; Returns a seq (JVM does), nil when n<=0 or coll is empty.
 (defn take-last [n coll]
   (let [c (vec coll) len (count c)]
-    (when (pos? len) (seq (subvec c (max 0 (- len n)))))))
+    (when (and (pos? len) (pos? n)) (seq (subvec c (max 0 (- len n)))))))
 
 ;; The JVM definition: a lazy seq (() when empty), not a vector.
 (defn drop-last
