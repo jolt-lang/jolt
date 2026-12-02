@@ -115,6 +115,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "Value out of range for long". jolt raised Chez's own "exact: no exact
   representation for ##NaN" for a NaN or an infinity, and widened `1e20`.
 
+- **A double passed to a host method's int or long parameter is cast as
+  `long` does.** The reflector converts it with `RT.longCast`, so
+  `(Integer/toHexString ##NaN)` is `"0"` and `(Long/toHexString ##-Inf)` is
+  "Value out of range for long: -Infinity". jolt raised Chez's "exact: no
+  exact representation" for both, and widened `1e20` past the long range.
+
 - **`clojure.data/diff` consults a type's own `EqualityPartition` and `Diff`.**
   `clojure.data` partitioned and diffed through plain functions, so a deftype
   or defrecord implementing those protocols (datahike's DB does) was never
