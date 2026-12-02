@@ -844,6 +844,11 @@
     ;; Ahead of the arm walk, like keywords/symbols/collections: a procedure is
     ;; in hash-fast-probes, so no arm may claim one (values.ss guard).
     ((procedure? x) (procedure-hasheq x))
+    ;; A class: the value its hash arm gives (class-model.ss jclass-hash, i32 as
+    ;; the walk below applies it), ahead of the ~28 arms it sat behind, so a
+    ;; class-keyed map lookup does not walk them. jolt-class-value? answers #f
+    ;; until class-model.ss installs jclass? (values.ss).
+    ((jolt-class-value? x) (i32 (jclass-hash x)))
     (else
      ;; New hasheq arms (jrec via records.ss, etc.)
      (let loop ((as jolt-hasheq-arms))
