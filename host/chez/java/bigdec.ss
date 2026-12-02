@@ -233,15 +233,29 @@
 
 ;; quot is BigDecimal.divideToIntegralValue: the quotient truncated toward zero,
 ;; at the preferred scale (trailing zeros dropped down to it, padded up to it),
-;; so (quot 7.5M 2) is 3.0M and (quot 20M 2.0M) is 1E+1M.
+;; so (quot 7.5M 2) is 3.0M and (quot 20M 2.0M) is 1E+1M. Under a bound
+;; *math-context* of precision p it is divideToIntegralValue(mc), which ignores
+;; the rounding mode: an integer part of more than p digits keeps only p of
+;; them, and is "Division impossible" when that drops a nonzero digit; padding
+;; toward the preferred scale stops at p digits.
 (define (jbd-int-quot a b)
   (when (= 0 (jbigdec-unscaled b))
     (jolt-throw (jolt-host-throwable "java.lang.ArithmeticException" "Divide by zero")))
   (let-values (((ua ub s) (jbd-align a b)))
-    (let ((q (quotient ua ub)) (pref (- (jbigdec-scale a) (jbigdec-scale b))))
-      (if (= q 0)
-          (make-jbigdec 0 pref)
-          (jbd-pad-to (jbd-strip-to (make-jbigdec q 0) pref) pref)))))
+    (let* ((q (quotient ua ub)) (pref (- (jbigdec-scale a) (jbigdec-scale b)))
+           (mc (jbd-math-context))
+           (p (if mc (jbd-mc-precision mc) 0)))
+      (cond
+        ((= q 0) (make-jbigdec 0 pref))
+        ((= p 0) (jbd-pad-to (jbd-strip-to (make-jbigdec q 0) pref) pref))
+        ((> (jbd-digits q) p)
+         (let ((div (expt 10 (- (jbd-digits q) p))))
+           (unless (= 0 (remainder q div))
+             (jolt-throw (jolt-host-throwable "java.lang.ArithmeticException" "Division impossible")))
+           (jbd-strip-to (make-jbigdec (quotient q div) (- p (jbd-digits q))) pref)))
+        ((and (> pref 0) (< (jbd-digits q) p))
+         (jbd-pad-to (make-jbigdec q 0) (min pref (- p (jbd-digits q)))))
+        (else (jbd-strip-to (make-jbigdec q 0) pref))))))
 ;; rem is BigDecimal.remainder: a less (quot a b) times b, so it takes its scale
 ;; from that product as well as from a.
 (define (jbd-int-rem a b)
@@ -311,6 +325,12 @@
       (flonum-op (if (jbigdec? a) (jbigdec->flonum a) a)
                  (if (jbigdec? b) (jbigdec->flonum b) b))
       (jbd-mc-round (bd-op (jbd-coerce a) (jbd-coerce b)))))
+;; a - b is Numbers.minus, a + (negate b), and negating a BigDecimal b already
+;; rounds under *math-context*: (with-precision 3 (- 2.675M 2.675M)) is -0.005M.
+(define (jbd-sub2 a b)
+  (if (jbigdec? b)
+      (jbd-binop + jbd2+ a (jbd-mc-round (jbd-negate b)))
+      (jbd-binop - jbd2- a b)))
 
 ;; --- variadic engine ops (Phase-2 emit targets + value-position folds) -------
 (define (jbd-fold flonum-op bd-op init xs)
@@ -323,8 +343,8 @@
         (else (jbd-fold + jbd2+ (car xs) (cdr xs)))))
 (define (jbd-sub . xs)
   (cond ((null? xs) (throw-jvm (quote ArityException) "Wrong number of args (0) passed to: -"))
-        ((null? (cdr xs)) (if (jbigdec? (car xs)) (jbd-negate (car xs)) (- (car xs))))
-        (else (jbd-fold - jbd2- (car xs) (cdr xs)))))
+        ((null? (cdr xs)) (if (jbigdec? (car xs)) (jbd-mc-round (jbd-negate (car xs))) (- (car xs))))
+        (else (fold-left jbd-sub2 (car xs) (cdr xs)))))
 (define (jbd-mul . xs)
   (cond ((null? xs) (make-jbigdec 1 0))
         ((null? (cdr xs)) (car xs))
@@ -386,7 +406,7 @@
       (lambda (a b)
         (if (or (jbigdec? a) (jbigdec? b)) (handler a b) (prev a b))))))
 (jbd-num-arm 'add-slow (lambda (a b) (jbd-binop + jbd2+ a b)))
-(jbd-num-arm 'sub-slow (lambda (a b) (jbd-binop - jbd2- a b)))
+(jbd-num-arm 'sub-slow jbd-sub2)
 (jbd-num-arm 'mul-slow (lambda (a b) (jbd-binop * jbd2* a b)))
 (jbd-num-arm 'div-slow (lambda (a b) (jbd-binop / jbd2-div a b)))
 (register-num-arm! 'num-cmp-slow
@@ -412,7 +432,11 @@
         (jolt-mod (jbd->num a) (jbd->num b))
         (let* ((bb (jbd-coerce b))
                (m (jbd-int-rem (jbd-coerce a) bb)))
-          (if (or (jbd-zero? m) (eq? (jbd-neg? m) (jbd-neg? bb))) m (jbd2+ m bb))))))
+          (if (or (jbd-zero? m) (eq? (jbd-neg? m) (jbd-neg? bb))) m (jbd-mc-round (jbd2+ m bb)))))))
+;; unary minus is Numbers.negate, so a BigDecimal keeps its scale and rounds
+;; under *math-context*
+(register-num-arm! 'negate-slow
+  (lambda (prev) (lambda (x) (if (jbigdec? x) (jbd-mc-round (jbd-negate x)) (prev x)))))
 ;; unary shims: inc/dec and the sign predicates take a bigdec arm. Registration
 ;; updates call-position references; the re-def-var! updates the var cell AND
 ;; claims the wrapped proc's class name before the prelude's inc'/dec' aliases

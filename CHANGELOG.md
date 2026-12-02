@@ -120,6 +120,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   zero now prints as `BigDecimal.toString` does at any scale, `0E+1` and
   `0E-10` included, where it printed `0` or a long run of zeros.
 
+- **BigDecimal `-`, unary `-`, `mod` and `quot` round as `Numbers` does under
+  `with-precision`.** `(- a b)` is `a + (negate b)` with the negation itself
+  rounded, so `(with-precision 3 (- 2.675M 2.675M))` is `-0.005M`, not
+  `0.000M`. Unary `-` negates (keeping the scale, `(apply - [1E+2M])` is
+  `-1E+2M`, not `-100M`) and rounds; `mod`'s final add rounds; and `quot` is
+  `divideToIntegralValue(mc)`, which keeps at most the context's digits and
+  throws "Division impossible" when the integer part does not fit.
+
 - **`clojure.data/diff` consults a type's own `EqualityPartition` and `Diff`.**
   `clojure.data` partitioned and diffed through plain functions, so a deftype
   or defrecord implementing those protocols (datahike's DB does) was never
