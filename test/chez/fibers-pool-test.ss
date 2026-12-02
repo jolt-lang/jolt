@@ -322,5 +322,30 @@
 (ok "6. the sleeping fiber's carrier ran its queued fiber (c before a woke)"
     (and ia6 ic6 (< ic6 ia6)))
 
+;; --- 7. the default size -------------------------------------------------------
+;; Unset, the pool is the processor count with a floor of 8 (fibers.ss
+;; jolt-fiber-pool-floor), so a go body that does heavy work inline holds an
+;; eighth of the pool at most where it held a quarter of a 4-core machine's.
+;; clojure.core.async.pool-size, JVM core.async's knob, sets it; an explicit
+;; count still wins over both. Read at pool start, so each case resets.
+(printf "\n== 7. the default pool size ==\n")
+(jolt-fiber-carrier-count-set! #f)
+(ok "7. unset: at least 8 carriers" (fx>=? (jolt-fiber-carrier-count) 8))
+(ok "7. unset: at least the processor count"
+    (fx>=? (jolt-fiber-carrier-count) (jolt-available-processors)))
+(ev "(System/setProperty \"clojure.core.async.pool-size\" \"3\")")
+(ok "7. clojure.core.async.pool-size sets it" (eqv? (jolt-fiber-carrier-count) 3))
+(jolt-fiber-pool-reset!)
+(jolt-fiber-ensure-carrier!)
+(ok "7. and the pool starts that size" (eqv? (vector-length jolt-fiber-carriers) 3))
+(ev "(System/setProperty \"clojure.core.async.pool-size\" \"zero\")")
+(ok "7. a value that is not a positive count is ignored" (fx>=? (jolt-fiber-carrier-count) 8))
+(ev "(System/setProperty \"clojure.core.async.pool-size\" \"3\")")
+(jolt-fiber-carrier-count-set! 2)
+(ok "7. an explicit count wins over the property" (eqv? (jolt-fiber-carrier-count) 2))
+(jolt-fiber-carrier-count-set! #f)
+(ev "(System/clearProperty \"clojure.core.async.pool-size\")")
+(jolt-fiber-pool-reset!)
+
 (printf "\nfibers-pool: ~a checks, ~a failures\n" total fails)
 (exit (if (zero? fails) 0 1))

@@ -1796,7 +1796,12 @@
                                (let [a (byte-array n)]
                                  (.get bb a)
                                  (deliver received (String. a "UTF-8"))))
-                           (recur (+ n (.read peer bb)))))
+                           (let [r (.read peer bb)]
+                             ;; EOF before all 12 bytes: report it rather than
+                             ;; looping forever on a shrinking count.
+                             (if (neg? r)
+                               (deliver received [:eof-after n])
+                               (recur (+ n r))))))
                        (finally (.close peer)))))
           c (java.nio.channels.SocketChannel/open (.getLocalAddress server))]
       (try
@@ -1872,7 +1877,9 @@
                            (deliver drained n)
                            (let [r (.read peer bb)]
                              (.clear bb)
-                             (recur (+ n r)))))
+                             (if (neg? r)
+                               (deliver drained [:eof-after n])
+                               (recur (+ n r))))))
                        (finally (.close peer)))))
           c (java.nio.channels.SocketChannel/open (.getLocalAddress server))]
       (try
@@ -1880,10 +1887,14 @@
               b (java.nio.ByteBuffer/wrap (byte-array 40000))
               buffers (into-array java.nio.ByteBuffer [a b])
               first-n (.write c buffers)]
+          ;; The fallback copies at most 64 KiB, so one call can never take
+          ;; all 80000 bytes. The kernel may accept less than that (a small
+          ;; send buffer), so pin the bound, not an exact count.
           (check-eq "the bounded gather fallback makes partial progress"
-                    first-n 65536)
+                    (<= 1 first-n 65536) true)
           (check-eq "partial gather progress is distributed in order"
-                    [(.position a) (.position b)] [40000 25536])
+                    [(.position a) (.position b)]
+                    [(min 40000 first-n) (max 0 (- first-n 40000))])
           (loop [n first-n]
             (if (= n 80000)
               (check-eq "repeated gathers finish the remaining suffix" n 80000)

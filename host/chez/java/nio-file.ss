@@ -1699,7 +1699,15 @@
     (jolt-throw (jolt-host-throwable "java.lang.UnsupportedOperationException"
       (string-append who " is not supported on this host: unverified struct stat layout for "
                      (sa-host-tag))))))
-(define c-stat (jolt-foreign-proc-safe "stat" '(string u8*) 'int))
+;; stat$INODE64 first, as statfs does below. On x86-64 macOS the plain "stat"
+;; symbol is the legacy 32-bit-inode struct (st_mode@8, st_ino a 32-bit field at
+;; 4), which no row above describes, so the root probe verified nothing and every
+;; reader refused (#1990). The $INODE64 entry fills the struct the
+;; darwin row was measured from. arm64 macOS exports no $INODE64 (its plain
+;; symbol already is that struct) and Linux has none, so both fall through.
+;; lstat and fstat below take the same pair.
+(define c-stat (or (jolt-foreign-proc-safe "stat$INODE64" '(string u8*) 'int)
+                   (jolt-foreign-proc-safe "stat" '(string u8*) 'int)))
 (define (nio-stat-mode fp)
   (and c-stat
        (begin
@@ -1944,7 +1952,8 @@
   (set! files-accum-chunks (cons files-create+move files-accum-chunks)))
 
 ;; ---- nofollow timestamps (the link's own mtime, via lstat/lutimes) ----------
-(define c-lstat (jolt-foreign-proc-safe "lstat" '(string u8*) 'int))
+(define c-lstat (or (jolt-foreign-proc-safe "lstat$INODE64" '(string u8*) 'int)
+                    (jolt-foreign-proc-safe "lstat" '(string u8*) 'int)))
 (define (nio-stat-buf fp follow?)                ; struct stat of FP, or #f
   (let ((f (if follow? c-stat c-lstat)))
     (and f (nio-stat-layout)
@@ -2243,7 +2252,9 @@
 ;; change; the path where fstat isn't bound (glibc before 2.33), and the path
 ;; string where stat can't answer either. struct stat is stat's (nio-stat-layout).
 (define c-fc-fstat
-  (and (not (nio-windows?)) (jolt-foreign-proc-safe "fstat" '(int u8*) 'int)))
+  (and (not (nio-windows?))
+       (or (jolt-foreign-proc-safe "fstat$INODE64" '(int u8*) 'int)
+           (jolt-foreign-proc-safe "fstat" '(int u8*) 'int))))
 (define (fc-posix-file-id fd fp)
   (let ((buf (or (and c-fc-fstat (nio-stat-layout)
                       (let ((b (make-bytevector 256 0))) (and (= 0 (c-fc-fstat fd b)) b)))
@@ -2849,7 +2860,54 @@
 
 ;; force the open descriptor, including when its pathname has been replaced.
 ;; fsync also satisfies force(false), which permits writing metadata.
+;;
+;; ON A FIBER the fsync runs on a helper thread and the fiber parks for it
+;; (jolt-offload-start!, java/concurrency.ss). An fsync can take hundreds of
+;; milliseconds on a slow disk, and a fiber cannot leave its carrier, so made in
+;; place it stopped every fiber queued on that carrier for the length of the call
+;; (jolt-8dx). The op goes on the channel's waits list under its mutex, as a
+;; lock wait does, so a close that comes meanwhile ends or waits for it before
+;; it closes the descriptor, and the mutex is not held across the call. A thread
+;; keeps the inline call: it has its OS thread to block, and a helper would only
+;; add a fork. So does a host without the offload helper (a stock Chez), and
+;; Windows, where FlushFileBuffers keeps its own path.
 (define (fc-force self metadata?)
+  (if (and (jolt-current-fiber) (not (nio-windows?)) c-fsync (jolt-offload-available?))
+      (fc-force-offloaded self)
+      (fc-force-inline self metadata?)))
+(define (fc-force-offloaded self)
+  (let ((op (jolt-with-mutex (fc-mutex self)
+              (fc-ensure-open! self)
+              (let* ((native (fc-native-of self))
+                     ;; the helper runs no jolt code: it answers a code, and the
+                     ;; waiter raises
+                     (op (jolt-offload-start!
+                           (lambda (op)
+                             (let retry ()
+                               (if (jolt-offload-cancelled? op)
+                                   'cancelled
+                                   (let-values (((r err) (io-call+errno (c-fsync native))))
+                                     (cond ((>= r 0) 'ok)
+                                           ((= err 4) (retry))     ; EINTR
+                                           (else err)))))))))
+                (fc-waits-set! self (cons op (fc-waits self)))
+                op))))
+    (define (forget!)
+      (jolt-with-mutex (fc-mutex self) (fc-waits-set! self (remq op (fc-waits self)))))
+    ;; Not interruptible, as the inline call is not: a box nobody sets. Any other
+    ;; way out of the wait (a fiber's interrupt payload, a kill) waits for the
+    ;; helper to finish rather than leaving it running against the descriptor.
+    (let ((how (guard (e (#t (jolt-offload-cancel! op) (forget!) (raise e)))
+                 (jolt-offload-await op (box #f)))))
+      (forget!)
+      (case how
+        ((abandoned) (throw-jvm 'java.nio.channels.AsynchronousCloseException jolt-nil))
+        (else
+         (let ((r (jolt-offload-result op)))
+           (cond ((eq? r 'ok) jolt-nil)
+                 ((eq? r 'cancelled) (throw-jvm 'java.nio.channels.AsynchronousCloseException jolt-nil))
+                 (else (throw-jvm 'IOException (fc-posix-error-message r))))))))))
+(define (fc-force-inline self metadata?)
   (jolt-with-mutex (fc-mutex self)
     (fc-ensure-open! self)
     (let ((native (fc-native-of self)))

@@ -64,7 +64,8 @@
 
   opts:
     :name  any value, for pool-name (default nil)
-    :size  how many carriers (OS threads); defaults to the processor count"
+    :size  how many carriers (OS threads); defaults to the default pool's size
+           (the processor count, at least 8, or clojure.core.async.pool-size)"
   ([] (pool {}))
   ([{:keys [name size]}]
    (jolt.host/fiber-pool-make name (or size (jolt.host/fiber-carrier-count)))))
