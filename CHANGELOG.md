@@ -92,6 +92,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Data that dies in the oldest generation is collected within 64MB of the
+  live set.** The collector policy runs a full collection once the heap passes
+  `max(2 x live, live + 64MB)`, but it read "live" with the static boot image
+  in it, which no collection frees. The allowance was therefore the image's
+  size plus the live set: 86MB for a near-empty `jolt -e`, and more in a built
+  app with a bigger image. A server whose sessions and caches outlive a few
+  young collections (most of them, at a health check's allocation rate) had
+  the heap climb linearly with requests until `jolt.host/gc-full!` or that
+  threshold. A request loop with 37MB live peaked at 162MB, and now peaks at
+  102MB. The nursery's footprint bound counted the image the same way and is
+  fixed with it. `jolt.host/gc-old-growth-bytes` now reports 64MB for a small
+  program.
+
 - **`reduce` over an unchunked lazy seq stops realizing where the JVM does.**
   It realized the next element before checking whether the reducing fn had
   returned `reduced`, and before the fn ran at all, so a source was realized
