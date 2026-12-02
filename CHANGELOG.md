@@ -47,6 +47,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `force` waits for it before closing the descriptor. Threads, Windows, and a
   stock Chez without the offload helper keep the inline call.
 
+- **`=` and `hash` on a class no longer walk the equality and hash arms.** A
+  class reached its own arm only after every other registered one, and
+  libraries add arms as they load. With datahike's dependencies loaded,
+  `(= Long Double)` took 373 ns (the JVM: 9 ns), a class against a string 537 ns,
+  and a class-keyed map lookup 361 ns. They now take 60, 53 and 134 ns. A class
+  against a fn, the pair a handler table keyed by class compares most, takes
+  56 ns. Fressian's writer looks a handler up by class for every value it
+  writes, so this cut the CPU of a datahike commit 2.6x. The answers are the
+  arms' own, `hash` values included, and an arm may no longer claim a class.
+
 - **Accepting a TCP socket no longer formats and reparses its peer address, or
   asks the kernel again for an explicitly bound listener's local endpoint.**
   The peer's `sockaddr` is read as address bytes directly. An accepted socket
