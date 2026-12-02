@@ -1335,11 +1335,32 @@
 ;; it leaves,
 ;; and whether the policy collected everything
 ;; (grown: the heap passed twice the live set; ceiling: it passed the soft limit).
+;;
+;; The line goes to descriptor 2 with one write(2), not through
+;; current-error-port. This runs in the collect handler, which holds Chez's
+;; thread mutex with every other thread stopped, and the error port takes a lock
+;; of its own on each write (jolt-make-failsafe-port's mutex, or the console
+;; port's). A thread stopped inside a stderr write -- a logger, any println to
+;; *err* -- holds that lock and cannot release it until the collection ends, so
+;; the handler waited on it for good: one core spinning in the contended
+;; acquire's sched_yield, every other thread blocked, SIGTERM ignored. A web app
+;; that logged each request stopped answering within seconds under load. A
+;; complete line per write lands between other writers' lines, since the error
+;; port flushes at each newline; without a write entry the port is the fallback.
 (define gc-log? #f)
+(define gc-log-c-write
+  (or (jolt-foreign-proc-safe "write" '(int u8* size_t) 'ssize_t)
+      (jolt-foreign-proc-safe "_write" '(int u8* unsigned-32) 'int)))
+(define (gc-log-emit! line)
+  (let ((w gc-log-c-write))
+    (if w
+        (let ((bv (string->utf8 line)))
+          (guard (e (#t #f)) (w 2 bv (bytevector-length bv))))
+        (display line (current-error-port)))))
 (define (gc-log-line gc-ns elapsed-ns)
   (let ((mb (lambda (b) (quotient b (* 1024 1024)))))
-    (fprintf (current-error-port)
-             "gc: ~ams (~a% of ~ams) heap ~aMB total ~aMB peak ~aMB live-after-full ~aMB trip ~aMB~a\n"
+    (gc-log-emit!
+     (format "gc: ~ams (~a% of ~ams) heap ~aMB total ~aMB peak ~aMB live-after-full ~aMB trip ~aMB~a\n"
              (quotient gc-ns 1000000)
              (if (> elapsed-ns 0) (quotient (* 100 gc-ns) elapsed-ns) 0)
              (quotient elapsed-ns 1000000)
@@ -1347,7 +1368,7 @@
              (mb (gc-heap-bytes gc-live-after-full)) (mb (sa-gc-trip-bytes))
              (if gc-full-this-time
                  (format " full:~a ~ams old-x~a" gc-full-this-time gc-full-ms-this-time gc-old-factor)
-                 ""))))
+                 "")))))
 
 ;; Run THUNK with the nursery at least BYTES, the floor restored after: for a
 ;; phase known to churn before the average has seen it (the build's back end).
