@@ -169,7 +169,7 @@
                            (and bound (jolt.host/class-object? @r)))
                (fail :analyze/invalid-impl-head
                      (cond (= slot :class) (str "Unable to resolve classname: " sym)
-                           bound (str (pr-str @r) " is not a protocol")
+                           bound (str @r " is not a protocol")
                            :else (str r " is not a protocol: it is unbound when this form expands"))
                      {:jolt.error/var (str r)}))))
          (check-unresolved-impl-head sym fail))))))
