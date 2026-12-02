@@ -35,9 +35,9 @@
 ;; For the refresh: a full collection the program asks for measures the live set
 ;; as the policy's own do, so the older generations' allowance afterwards is sized
 ;; from what is live NOW. Held data grows the allowance past its 64MB minimum;
-;; dropped and collected, it shrinks with the live set. It need not land on the
-;; minimum: building the held data can cross the old-generation limit, and a
-;; full collection the policy runs then may raise its growth factor. Before,
+;; dropped and collected, it shrinks with the live set, to the minimum: the live
+;; set is the program's, so with the data gone it is too small for the growth
+;; factor to matter, whatever full collections building the data ran. Before,
 ;; System/gc left the policy's figure where its last own full collection put it.
 (defn- refresh []
   (reset! held (vec (map (fn [i] {:i i :s (str "held-" i)}) (range 600000))))
@@ -46,28 +46,6 @@
     (reset! held nil)
     (System/gc)
     (println "growth" with-held (jolt.host/gc-old-growth-bytes))))
-
-;; For the boot image: the older generations' allowance is sized from the
-;; program's live set, not Chez's reading, which carries the static boot image no
-;; collection frees. Counted, the allowance was the image's size plus live
-;; (~90MB for a near-empty program, not the 64MB minimum), and a server whose
-;; sessions outlive a few young collections piled that much dead data into the
-;; oldest generation before a full collection ran. Each request makes garbage
-;; and a session that lives for the next 20000; the heap is read every 500, and
-;; the peak over the live set is the dead data plus at most a nursery.
-(defn- sessions []
-  (let [heap #(- (jolt.host/bytes-allocated) (jolt.host/static-memory-bytes))
-        q (java.util.ArrayDeque.)
-        peak (volatile! 0)]
-    (System/gc)
-    (println "allowance" (jolt.host/gc-old-growth-bytes))
-    (dotimes [i 300000]
-      (aget (long-array 4096) 0)
-      (.addLast q (long-array 200))
-      (when (> (.size q) 20000) (.removeFirst q))
-      (when (zero? (rem i 500)) (vswap! peak max (heap))))
-    (System/gc)
-    (println "sessions" @peak (heap) (jolt.host/gc-trip-bytes) (.size q))))
 
 ;; For nepotism: a walk down one long lazy seq keeps nothing it has passed, so
 ;; what the heap holds after each young collection stays flat. With Chez's own
@@ -163,7 +141,6 @@
   (case mode
     "decide" (decide)
     "refresh" (refresh)
-    "sessions" (sessions)
     "churn" (churn)
     "light" (reduce + (range 1000))
     "walk" (walk)
