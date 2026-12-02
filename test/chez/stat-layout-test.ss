@@ -121,7 +121,7 @@
       (let ((a (nio-file-key tmp #t)) (b (nio-file-key tmp #t)))
         (and (file-key? a) (equal? (jhost-state a) (jhost-state b))
              (eqv? (cdr (jhost-state a)) (nio-stat-ino tmp)))))
-  ;; lstat and fstat fill the struct stat fills (burinc/jolt#64). On x86-64
+  ;; lstat and fstat fill the struct stat fills (#1990). On x86-64
   ;; macOS each plain symbol is the legacy 32-bit-inode struct and only its
   ;; $INODE64 twin matches the darwin row, so a binding that missed the twin
   ;; reads st_mode and st_ino from the wrong offsets. The file's mode is 0640

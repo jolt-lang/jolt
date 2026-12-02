@@ -1702,7 +1702,7 @@
 ;; stat$INODE64 first, as statfs does below. On x86-64 macOS the plain "stat"
 ;; symbol is the legacy 32-bit-inode struct (st_mode@8, st_ino a 32-bit field at
 ;; 4), which no row above describes, so the root probe verified nothing and every
-;; reader refused (burinc/jolt#64). The $INODE64 entry fills the struct the
+;; reader refused (#1990). The $INODE64 entry fills the struct the
 ;; darwin row was measured from. arm64 macOS exports no $INODE64 (its plain
 ;; symbol already is that struct) and Linux has none, so both fall through.
 ;; lstat and fstat below take the same pair.
