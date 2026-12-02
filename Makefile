@@ -747,7 +747,10 @@ footprint: testbin
 # name. The older generations' allowance and the nursery's bound are sized from
 # the program's live set, not one carrying the boot image: data that dies in
 # the oldest generation (a server's sessions) is collected within 64MB of the
-# live set, not the image's size plus it. Each mode is its own process, since the policy is per process. The
+# live set, not the image's size plus it. The churn loop's live reading is its
+# last full collection's, which can land before the window is built and read a
+# few MB, so the bound its nursery is checked against is never under the floor,
+# as the policy's is. Each mode is its own process, since the policy is per process. The
 # ceiling cases run under 196m: the room 256m left beside the 60MB boot image
 # they were sized for, so they stay near the ceiling as the image grows.
 # Recipes run under bash -e (.cache/makes/init.mk), so a capture whose process is
@@ -763,7 +766,7 @@ gcpolicy: testbin
 	 capped=$$(trip JOLT_MAX_NEW_SIZE=24m); \
 	 echo "gcpolicy: churn $$churn (live $$live), light $$light, pinned $$pinned, max-new-size 24m -> $$capped"; \
 	 [ -n "$$churn" ] && [ "$$churn" -gt "$$floor" ] || { echo "FAIL gcpolicy: a churning program kept the $$floor floor"; exit 1; }; \
-	 [ "$$live" -gt 0 ] && [ "$$churn" -le $$((live * 8)) ] || { echo "FAIL gcpolicy: a ~40MB-live loop grew its nursery to $$churn, past 8x its live set $$live (the bound is the live set at the default free ratio, and one checked growth past it reaches 8x)"; exit 1; }; \
+	 [ "$$live" -gt 0 ] && [ "$$churn" -le $$(((live > floor ? live : floor) * 8)) ] || { echo "FAIL gcpolicy: a ~40MB-live loop grew its nursery to $$churn, past 8x its bound, the larger of its live set $$live and the $$floor floor (the bound is the live set at the default free ratio, never under the floor, and one checked growth past it reaches 8x)"; exit 1; }; \
 	 paths=$$(JOLT_NO_USER_DEPS=1 JOLT_MAX_HEAP=off $$j run $$t decide 2>&1 | sed -n 's/^path //p' | paste -sd' ' -); \
 	 echo "gcpolicy: nursery paths (MB) on supplied readings, 64MB live: $$paths"; \
 	 [ "$$paths" = "over-target 16,32,64 paid 16,32,64,128 costlier 16,32,64,128,512,64 big-window 16,32,64,128,512" ] || { echo "FAIL gcpolicy: the live-set bound or the check on growth past it decided differently on the same readings: collection over the target stops at the 64MB bound, a doubling past it that pays is kept, one that costs more jumps once to 8x, then comes back and holds unless that paid"; exit 1; }; \
