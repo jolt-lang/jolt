@@ -146,9 +146,12 @@
 ;; die on a NullPointerException instead); for extend-type's type,
 ;; "Unable to resolve classname", as the JVM says. An UNBOUND var is how a
 ;; protocol defined earlier in the same fn, let or when body looks here: the
-;; defprotocol has not run when this form expands, so its key is not known, and
-;; the JVM refuses that body too. Before this, the methods filed under the bare
-;; name and every call answered "No implementation of method".
+;; defprotocol has not run when this form expands, so its key is not known.
+;; deftype, defrecord and reify refuse it, as the JVM does. extend-type and
+;; extend-protocol (slot :extend) do not: the JVM's extend reads the protocol
+;; at run time, so there the var is returned and the key is looked up when the
+;; form runs (extend-protocol-key). Before this, the methods filed under the
+;; bare name and every call answered "No implementation of method".
 (defn- check-impl-head
   ([sym] (check-impl-head sym :protocol))
   ([sym slot]
@@ -167,17 +170,34 @@
            (let [bound (bound? r)]
              (when-not (or (:jolt/interface (meta r))
                            (and bound (jolt.host/class-object? @r)))
-               (fail :analyze/invalid-impl-head
-                     (cond (= slot :class) (str "Unable to resolve classname: " sym)
-                           bound (str @r " is not a protocol")
-                           :else (str r " is not a protocol: it is unbound when this form expands"))
-                     {:jolt.error/var (str r)}))))
+               (if (and (= slot :extend) (not bound))
+                 r
+                 (fail :analyze/invalid-impl-head
+                       (cond (= slot :class) (str "Unable to resolve classname: " sym)
+                             bound (str @r " is not a protocol")
+                             :else (str r " is not a protocol: it is unbound when this form expands"))
+                       {:jolt.error/var (str r)})))))
          (check-unresolved-impl-head sym fail))))))
 
 ;; The head as protocol-key files it, once check-impl-head has let it through.
 (defn- checked-protocol-key [sym]
   (check-impl-head sym)
   (protocol-key sym))
+
+;; extend-type's protocol key: the key itself, or, for a var still unbound when
+;; the form expands (a defprotocol earlier in the same body), a form that looks
+;; the key up when the extend runs and, if the var holds no protocol by then,
+;; throws what the JVM's extend does: "1 is not a protocol", or
+;; "Unbound: #'user/P is not a protocol".
+(defn- extend-protocol-key [sym]
+  (let [v (check-impl-head sym :extend)]
+    (if v
+      (let [fq (symbol (subs (str v) 2))]
+        `(or (jolt.host/protocol-key-of '~fq)
+             (throw (IllegalArgumentException.
+                     (str (if (bound? (var ~fq)) @(var ~fq) ~(str "Unbound: " v))
+                          " is not a protocol")))))
+      (protocol-key sym))))
 
 ;; instance? stays a MACRO: jolt class names (and host-shim class names registered
 ;; via __register-class-ctor!) don't uniformly evaluate to values, so a bare
@@ -1182,7 +1202,7 @@
                    forms
                    (let [x (first items)]
                      (if (symbol? x)
-                       (recur (rest items) (checked-protocol-key x) forms)
+                       (recur (rest items) (extend-protocol-key x) forms)
                        (recur (rest items) proto
                               (conj forms
                                     `(register-method ~tref ~proto ~(name (first x))

@@ -207,10 +207,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   expands.** `(def x 1) (deftype T [] x ...)` and `(extend-type String x ...)`
   are "1 is not a protocol", and `(extend-type x P ...)` is "Unable to resolve
   classname: x", as on the JVM. A protocol defined earlier in the same `let`,
-  `fn` or `when` body is refused the same way: its `defprotocol` has not run
-  when the implementing form expands, so its methods used to file under the
-  bare name and every call answered "No implementation of method". The JVM
-  refuses that body too. A `definterface` name is still accepted.
+  `fn` or `when` body has not been defined yet when the implementing form
+  expands, so its methods used to file under the bare name and every call
+  answered "No implementation of method". `deftype`, `defrecord` and `reify`
+  now refuse that body, as the JVM does. `extend-type` and `extend-protocol`
+  look the protocol up when they run, as the JVM's `extend` does, so that body
+  now works. A `definterface` name is still accepted.
 
 - **The fiber carrier pool has at least 8 carriers, and
   `clojure.core.async.pool-size` sets its size.** It was one carrier per
