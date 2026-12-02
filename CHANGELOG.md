@@ -212,6 +212,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **An impl head that names a var holding no protocol is refused when the form
+  expands.** `(def x 1) (deftype T [] x ...)` and `(extend-type String x ...)`
+  are "1 is not a protocol", and `(extend-type x P ...)` is "Unable to resolve
+  classname: x", as on the JVM. A protocol defined earlier in the same `let`,
+  `fn` or `when` body has not been defined yet when the implementing form
+  expands, so its methods used to file under the bare name and every call
+  answered "No implementation of method". `deftype`, `defrecord` and `reify`
+  now refuse that body, as the JVM does. `extend-type` and `extend-protocol`
+  look the protocol up when they run, as the JVM's `extend` does, so that body
+  now works. A `definterface` name is still accepted.
+
 - **The fiber carrier pool has at least 8 carriers, and
   `clojure.core.async.pool-size` sets its size.** It was one carrier per
   processor. A go body that does heavy work inline holds its carrier for that
@@ -240,7 +251,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     I/O, `fsync`, a blocking foreign call) while other fibers wait behind it.
     Fibers cannot move between carriers, so a pinned carrier can be found but
     not compensated as the JVM does. Unset, nothing runs and nothing prints.
-
 - **`deftype`, `defrecord`, `reify`, `extend-type` and `extend-protocol`
   refuse a protocol or interface name that names nothing.** They dispatch by
   name, so `(deftype T [x] NoSuchIface (foo [_] 1))` expanded anyway and filed
