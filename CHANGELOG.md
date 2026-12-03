@@ -258,6 +258,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `(re-seq #"\G\d" "12a3")` answered nil where the JVM answers `("1" "2")`.
   `re-pattern` now throws a `PatternSyntaxException` that says `\G` is
   unsupported, as it does for `\X` and `\N{...}`.
+- **`bigint` and `biginteger` take a BigDecimal.** Both threw "truncate: 1M is
+  not a real number" for any BigDecimal. They now truncate it toward zero, as
+  `BigDecimal.toBigInteger` does: `(bigint -2.5M)` is `-2`.
 
 - **`clojure.data/diff` consults a type's own `EqualityPartition` and `Diff`.**
   `clojure.data` partitioned and diffed through plain functions, so a deftype
