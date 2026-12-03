@@ -159,6 +159,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   quotes: `(format "%s" {:k "v"})` answered `"{:k v}"` where the JVM, whose
   `%s` is the argument's `toString`, and jolt's own `str` both give
   `"{:k \"v\"}"`. `%S` had the same fault.
+- **`bit-set`, `bit-clear`, `bit-flip` and `bit-test` take the bit index mod
+  64.** The JVM shifts `1L` by the index, which masks it to six bits, so
+  `(bit-set 0 64)` is 1 and `(bit-test -1 -1)` tests bit 63. jolt shifted by
+  the raw index: an index of 64 or more answered as if the bit were past the
+  word, and a negative one threw. The index is now masked as the shift counts
+  of `bit-shift-left` and `bit-shift-right` already were.
 
 - **`clojure.data/diff` consults a type's own `EqualityPartition` and `Diff`.**
   `clojure.data` partitioned and diffed through plain functions, so a deftype
