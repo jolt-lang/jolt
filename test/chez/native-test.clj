@@ -28,7 +28,11 @@
 (def failures (atom []))
 (defn fail! [msg] (swap! failures conj msg) (println "FAIL" msg))
 
-(def work-dir (str (System/getProperty "user.dir") "/target/native-test"))
+;; nativesan runs this file beside `make native`, often in the same CI shard and
+;; under the same -j, so each run builds its libraries in a directory of its own:
+;; sharing one, a run loaded the other's half-written or ASan-built jn_t*.dylib.
+(def work-dir (str (System/getProperty "user.dir") "/target/native-test"
+                   (when (System/getenv "NATIVE_SANITIZE") "-san")))
 (.mkdirs (java.io.File. work-dir))
 
 ;; A per-library allocation tracker: every live block in a small registry, a
