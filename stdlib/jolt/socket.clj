@@ -1838,24 +1838,13 @@
           (finally (ffi/free buf)))))
     n))
 
-;; SocketChannel implements GatheringByteChannel on the JVM. Keep that standard
-;; API even before the platform layer has sendmsg/WSASend: coalesce one bounded
-;; prefix into foreign memory, make one readiness-aware send, then advance only
-;; the ByteBuffers whose bytes the syscall accepted. The bound is intentional:
-;; a gathering write is allowed to make partial progress, and an unbounded sum
-;; would turn an array of buffers into an equally unbounded temporary copy.
+;; GatheringByteChannel advances only the bytes accepted by one syscall. The
+;; portable path coalesces a bounded prefix so temporary storage stays bounded.
+;; The Linux heap-pair path borrows the source ranges for a single sendmsg
+;; attempt. io-call only parks after both loans have been released.
 ;;
-;; TODO(native-gather): replace this copy with iovec/sendmsg(MSG_NOSIGNAL) on
-;; Linux, iovec/sendmsg plus SO_NOSIGPIPE on macOS, and WSABUF/WSASend on
-;; Windows. Keep gather-advance! as the shared partial-progress oracle.
-;; TODO(managed-array-loans): casselc/jolt 0148c8c9 (the HK0B prototype) pins
-;; an interior byte-array range without copying. A socket loan must surround
-;; only ONE nonblocking send attempt: release it before io-call parks for
-;; readiness, then reacquire it before retrying. This also needs a distinct
-;; nonblocking FFI binding: native/c-send is declared :blocking even though the
-;; descriptor is O_NONBLOCK, while HK0B correctly refuses managed loans on a
-;; collect-safe :blocking call. Never hold a managed pointer across a wait.
-;; Direct ByteBuffers need a parallel address-range loan.
+;; Direct ByteBuffers would need a parallel address-range loan. macOS requires
+;; SO_NOSIGPIPE for sendmsg, and Windows supplies WSASend.
 (def ^:private gather-copy-limit (* 64 1024))
 
 (defn- byte-buffer-array? [x]
@@ -1918,6 +1907,32 @@
         (when (pos? take) (.position bb (+ (.position bb) take)))
         (recur (inc i) (dec left) (- remaining take))))))
 
+(def ^:private sendmsg2-supported?
+  (and (= native/os :linux) (= 8 (ffi/sizeof :pointer))))
+
+(defn- write-heap-pair! [ch fd a b]
+  ;; Two distinct, nonempty heap views. Save their original positions so a
+  ;; short send can advance each view by its share of the accepted prefix.
+  (let [arr-a (.array a)
+        arr-b (.array b)
+        pos-a (long (.position a))
+        pos-b (long (.position b))
+        off-a (+ (long (.arrayOffset a)) pos-a)
+        off-b (+ (long (.arrayOffset b)) pos-b)
+        len-a (long (.remaining a))
+        len-b (long (.remaining b))
+        sent (channel-io ch
+               (io-call ch
+                        #(jolt.ffi/__sendmsg2-nonblocking
+                          fd arr-a off-a len-a arr-b off-b len-b native/msg-nosignal)
+                        fd :write))]
+    (when-not (pos? sent)
+      (throw (java.net.SocketException. "Broken pipe")))
+    (let [from-a (min sent len-a)]
+      (.position a (+ pos-a from-a))
+      (.position b (+ pos-b (- sent from-a))))
+    sent))
+
 (defn- channel-write-gather! [ch srcs offset length]
   (ensure-channel-connected! ch)
   (when (jolt.host/ref-get ch :out-shutdown?) (closed-channel!))
@@ -1925,24 +1940,27 @@
   (let [n (gather-count srcs offset length)]
     (if (zero? n)
       0
-      (let [arr (byte-array n)
-            buf (ffi/alloc n)
-            fd  (jolt.host/ref-get ch :fd)]
-        (try
-          (gather-copy! srcs offset length arr n)
-          (ffi/write-array buf :byte arr 0 0 n)
-          ;; One send, not send-fully!: GatheringByteChannel may make partial
-          ;; progress. io-call still waits through EAGAIN and owns the fd for
-          ;; the whole attempt, so a close cannot recycle its number under us.
-          (let [sent (channel-io ch
-                       (io-call ch
-                                #(native/c-send fd buf n native/msg-nosignal)
-                                fd :write))]
-            (when-not (pos? sent)
-              (throw (java.net.SocketException. "Broken pipe")))
-            (gather-advance! srcs offset length sent)
-            sent)
-          (finally (ffi/free buf)))))))
+      (let [a (when (= length 2) (aget srcs offset))
+            b (when a (aget srcs (inc offset)))
+            fd (jolt.host/ref-get ch :fd)]
+        (if (and sendmsg2-supported? (>= n 16384) a b
+                 (not (identical? a b)) (.hasArray a) (.hasArray b)
+                 (.hasRemaining a) (.hasRemaining b))
+          (write-heap-pair! ch fd a b)
+          (let [arr (byte-array n)]
+            (ffi/with-alloc [buf n]
+              (gather-copy! srcs offset length arr n)
+              (ffi/write-array buf :byte arr 0 0 n)
+              ;; io-call waits through EAGAIN and holds the descriptor through
+              ;; the operation. Partial progress is reflected in the cursors.
+              (let [sent (channel-io ch
+                           (io-call ch
+                                    #(native/c-send fd buf n native/msg-nosignal)
+                                    fd :write))]
+                (when-not (pos? sent)
+                  (throw (java.net.SocketException. "Broken pipe")))
+                (gather-advance! srcs offset length sent)
+                sent))))))))
 
 (defn- channel-write!
   ([ch src]
@@ -2118,7 +2136,7 @@
    "toString"       server-channel->str})
 
 ;; -- Channels --
-(defn- channel-stream [ch tag cls marker]
+(defn- socket-channel-stream [ch tag cls marker]
   (when (nil? ch) (throw (NullPointerException. "ch")))
   (when-not (= :socket-channel (jolt.host/ref-get ch :jolt/type))
     (throw (UnsupportedOperationException.
@@ -2128,11 +2146,54 @@
     (jolt.host/ref-put! :fd (jolt.host/ref-get ch :fd))
     (jolt.host/ref-put! :socket ch)))
 
+(defn- generic-channel-read-into! [self b off len]
+  (check-from-index-size! b off len)
+  (if (zero? len)
+    0
+    (.read (jolt.host/ref-get self :channel)
+           (java.nio.ByteBuffer/wrap b off len))))
+
+(def ^:private channel-input-stream-methods
+  {"read"
+   (fn
+     ([self]
+      ;; ChannelInputStream.read() makes one channel read and treats anything
+      ;; other than one byte (EOF, or zero progress) as EOF.
+      (let [b (byte-array 1)
+            n (generic-channel-read-into! self b 0 1)]
+        (if (= n 1) (bit-and (aget b 0) 0xff) -1)))
+     ([self b]
+      (generic-channel-read-into! self b 0 (alength (need-buffer b))))
+     ([self b off len]
+      (generic-channel-read-into! self b off len)))
+   "available"
+   (fn [self]
+     (let [ch (jolt.host/ref-get self :channel)]
+       (if (instance? java.nio.channels.SeekableByteChannel ch)
+         (let [remaining (max 0 (- (.size ch) (.position ch)))]
+           (int (min Integer/MAX_VALUE remaining)))
+         0)))
+   "close"
+   (fn [self] (.close (jolt.host/ref-get self :channel)))})
+
+(defn- channel-input-stream [ch]
+  (when (nil? ch) (throw (NullPointerException. "ch")))
+  (if (= :socket-channel (jolt.host/ref-get ch :jolt/type))
+    (socket-channel-stream ch :socket-input-stream "sun.nio.ch.ChannelInputStream"
+                           :jolt/in-stream)
+    (do
+      (when-not (instance? java.nio.channels.ReadableByteChannel ch)
+        (throw (ClassCastException.
+                (str (class ch) " cannot be cast to java.nio.channels.ReadableByteChannel"))))
+      (doto (tt :channel-input-stream "sun.nio.ch.ChannelInputStream")
+        (jolt.host/ref-put! :jolt/in-stream true)
+        (jolt.host/ref-put! :channel ch)))))
+
 (def ^:private channels-statics
   {"newInputStream"
-   (fn [ch] (channel-stream ch :socket-input-stream "sun.nio.ch.ChannelInputStream" :jolt/in-stream))
+   channel-input-stream
    "newOutputStream"
-   (fn [ch] (channel-stream ch :socket-output-stream "java.nio.channels.Channels$1" :jolt/out-stream))})
+   (fn [ch] (socket-channel-stream ch :socket-output-stream "java.nio.channels.Channels$1" :jolt/out-stream))})
 
 ;; -- value-semantics + registration -------------------------------------------
 
@@ -2141,6 +2202,7 @@
    :socket-option        #{"SocketOption" "java.net.SocketOption"}
    :server-socket        #{"ServerSocket" "java.net.ServerSocket"}
    :socket-input-stream  #{"InputStream" "java.io.InputStream"}
+   :channel-input-stream #{"InputStream" "java.io.InputStream"}
    :socket-output-stream #{"OutputStream" "java.io.OutputStream"}
    :inet-socket-address  #{"InetSocketAddress" "java.net.InetSocketAddress"
                            "SocketAddress" "java.net.SocketAddress"}
@@ -2185,6 +2247,7 @@
     (clojure.core/__register-class-statics! "StandardSocketOptions" standard-socket-options)
     (clojure.core/__register-class-statics! "java.net.StandardSocketOptions" standard-socket-options)
     (clojure.core/__register-class-methods! :socket-input-stream socket-input-stream-methods)
+    (clojure.core/__register-class-methods! :channel-input-stream channel-input-stream-methods)
     (clojure.core/__register-class-methods! :socket-output-stream socket-output-stream-methods)
     (clojure.core/__register-class-methods! :server-socket (merge server-socket-methods option-accessors))
     (clojure.core/__register-class-methods! :inet-socket-address inet-socket-address-methods)

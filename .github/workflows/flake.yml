@@ -7,10 +7,28 @@ name: flake
 # run no step at all. So branches are checked through their PR only, main on
 # every push, and a newer push to the same PR cancels the queued one instead
 # of competing with it for a runner.
+#
+# On a PR it runs only when the PR touches the packaging or the build it drives:
+# a source change that breaks `nix build` breaks tests.yml's own build first,
+# and main runs this on every push either way. Every PR used to hold a
+# macos-latest runner for ~15 minutes here.
 on:
   push:
     branches: [main]
   pull_request:
+    paths:
+      - 'flake.nix'
+      - 'flake.lock'
+      - 'Makefile'
+      - 'host/chez/build*.ss'
+      - 'host/chez/provision-chez.sh'
+      - 'host/chez/chez-patches/**'
+      - 'ci/apply-chez-patches.sh'
+      - 'build/**'
+      - '.gitmodules'
+      - 'vendor/**'
+      - '.github/workflows/flake.yml'
+  workflow_dispatch:
 
 concurrency:
   group: flake-${{ github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || github.ref }}

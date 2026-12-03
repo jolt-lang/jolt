@@ -9,13 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`Channels.newInputStream` adapts any `ReadableByteChannel`.** Reified and
+  library-defined channels now get the standard `InputStream` read, EOF,
+  range-checking and close-propagation behavior. Jolt socket channels keep
+  their direct stream implementation.
+
 - **`SocketChannel` implements the two standard gathering-write overloads.**
   `write(ByteBuffer[])` and `write(ByteBuffer[], offset, length)` preserve
   segment order, advance each source position by exactly the bytes accepted,
-  and share the channel's readiness and close-safety rules. The portable path
-  coalesces a bounded prefix for one send, so a large gather may report partial
-  progress as the interface permits; platform `sendmsg`/`WSASend` backends can
-  replace that path without changing its cursor contract.
+  and share the channel's readiness and close-safety rules. On 64-bit Linux,
+  large writes from two heap buffers can use `sendmsg` without copying their
+  payloads. Other gathers coalesce a bounded prefix. Either path may report
+  partial progress as the interface permits.
 
 - **`jolt.ffi/with-byte-array-pointer` lends a byte array, or one of its ranges,
   to a synchronous native operation without copying.** The callback receives
@@ -92,6 +97,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Compiled code's locals stay clear of runtime macros on the Gambit target.**
+  Gambit's `syntax-rules` is unhygienic, and its boot expands the Chez
+  runtime's macros in the same unit as the compiled seed. Where a runtime macro
+  binds a local around an operand, an operand naming the same thing read the
+  macro's local: `(< 0 x a)` compiles to `(jolt-n< 0 x a)`, whose variadic rule
+  rebinds `a`, so with `a` 10 and `x` 5 it was false. A local named like a
+  function the macro calls (`number?`) was called in its place. A scan found no
+  such call site in `clojure.core` or the compiler yet. The back end now
+  prefixes every local it writes for a target whose `syntax-rules` is not
+  hygienic, so neither can happen. Chez output is unchanged.
+
+- **Data that dies in the oldest generation is collected within 64MB of the
+  live set.** The collector policy runs a full collection once the heap passes
+  `max(2 x live, live + 64MB)`, but it read "live" with the static boot image
+  in it, which no collection frees. The allowance was therefore the image's
+  size plus the live set: 86MB for a near-empty `jolt -e`, and more in a built
+  app with a bigger image. A server whose sessions and caches outlive a few
+  young collections (most of them, at a health check's allocation rate) had
+  the heap climb linearly with requests until `jolt.host/gc-full!` or that
+  threshold. A request loop with 37MB live peaked at 162MB, and now peaks at
+  102MB. The nursery's footprint bound counted the image the same way and is
+  fixed with it. `jolt.host/gc-old-growth-bytes` now reports 64MB for a small
+  program.
+
+- **`JOLT_GC_LOG=1` no longer hangs a program whose threads write to stderr.**
+  The log line was printed through the error port from inside the collector,
+  with every other thread stopped. If one of them had stopped partway through
+  its own stderr write, holding the port's lock, the collector waited on that
+  lock forever: one core spinning, every other thread blocked, and SIGTERM
+  ignored. A web server that logged each request stopped answering within
+  seconds under load. The line is now written straight to descriptor 2.
+
 - **`reduce` over an unchunked lazy seq stops realizing where the JVM does.**
   It realized the next element before checking whether the reducing fn had
   returned `reduced`, and before the fn ran at all, so a source was realized
@@ -117,6 +154,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `(into [] (comp (mapcat repeat) (take 3)) [7])` never returned. Both now
   reduce the inner collection through a step that wraps a `Reduced` once more,
   as `clojure.core/cat` does, so they stop where the downstream does.
+- **`format`'s `%s` renders a collection the way `str` does.** It used the
+  scalar renderer, so strings and characters inside a collection lost their
+  quotes: `(format "%s" {:k "v"})` answered `"{:k v}"` where the JVM, whose
+  `%s` is the argument's `toString`, and jolt's own `str` both give
+  `"{:k \"v\"}"`. `%S` had the same fault.
 
 - **`clojure.data/diff` consults a type's own `EqualityPartition` and `Diff`.**
   `clojure.data` partitioned and diffed through plain functions, so a deftype
@@ -218,7 +260,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to. Chez takes memory in 2MB chunks, so under a ceiling of a few MB the total
   is capped at the ceiling, as the JVM's is.
 
+- **A var whose `:arglists` is not a list compiles as a value again.** After
+  `(alter-meta! (var v) assoc :arglists :bad)`, a later reference to `v` failed
+  to compile with "Don't know how to create ISeq from: clojure.lang.Keyword",
+  because the compiler read `:arglists` on every var reference to look for
+  `^long` arities. It now skips one that isn't a sequence, so `v` and `(var v)`
+  work as they do on the JVM (#2002).
+
 ### Changed
+
+- **An impl head that names a var holding no protocol is refused when the form
+  expands.** `(def x 1) (deftype T [] x ...)` and `(extend-type String x ...)`
+  are "1 is not a protocol", and `(extend-type x P ...)` is "Unable to resolve
+  classname: x", as on the JVM. A protocol defined earlier in the same `let`,
+  `fn` or `when` body has not been defined yet when the implementing form
+  expands, so its methods used to file under the bare name and every call
+  answered "No implementation of method". `deftype`, `defrecord` and `reify`
+  now refuse that body, as the JVM does. `extend-type` and `extend-protocol`
+  look the protocol up when they run, as the JVM's `extend` does, so that body
+  now works. A `definterface` name is still accepted.
 
 - **The fiber carrier pool has at least 8 carriers, and
   `clojure.core.async.pool-size` sets its size.** It was one carrier per
@@ -248,7 +308,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     I/O, `fsync`, a blocking foreign call) while other fibers wait behind it.
     Fibers cannot move between carriers, so a pinned carrier can be found but
     not compensated as the JVM does. Unset, nothing runs and nothing prints.
-
 - **`deftype`, `defrecord`, `reify`, `extend-type` and `extend-protocol`
   refuse a protocol or interface name that names nothing.** They dispatch by
   name, so `(deftype T [x] NoSuchIface (foo [_] 1))` expanded anyway and filed
