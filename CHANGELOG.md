@@ -180,6 +180,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   binding of its own, returned an empty string and wrote its text into the
   enclosing capture.
 
+- **`nth` refuses a `java.util.LinkedList`.** It is not `RandomAccess`, so
+  the JVM throws "nth not supported on this type: LinkedList" with either
+  arity; jolt walked it.
+
 - **`nth` on an empty lazy seq throws.** `(nth (filter odd? [2]) 0)` answered
   `nil`, as if the seq were `nil`; an empty lazy seq is still sequential, so
   the JVM walks it and throws `IndexOutOfBoundsException`.

@@ -4856,12 +4856,17 @@
         (throw-jvm 'IndexOutOfBoundsException
                    (string-append "Index " (number->string i) " out of bounds for length " (number->string n)))
         (%shim-nth (list->cseq ls) i))))
+;; RT.nthFrom reads a List by index only when it is RandomAccess, so a
+;; LinkedList is refused with either arity, as an ArrayDeque or a set is.
 (set! jolt-nth
   (case-lambda
     ((coll i) (cond ((shim-nth-native? coll) (%shim-nth coll i))
-                    ((al-family? coll) (al-nth coll i))
+                    ((al-family? coll)
+                     (if (al-linked? coll) (unsupported-on-type "nth" coll) (al-nth coll i)))
                     (else (%shim-nth (shim-nth-target coll) i))))
-    ((coll i d) (if (shim-nth-native? coll) (%shim-nth coll i d) (%shim-nth (shim-nth-target coll) i d)))))
+    ((coll i d) (cond ((shim-nth-native? coll) (%shim-nth coll i d))
+                      ((and (al-family? coll) (al-linked? coll)) (unsupported-on-type "nth" coll))
+                      (else (%shim-nth (shim-nth-target coll) i d))))))
 (def-var! "clojure.core" "nth" jolt-nth)
 
 ;; --- java.nio.charset ---------------------------------------------------------
