@@ -1989,7 +1989,7 @@
           c (java.nio.channels.SocketChannel/open (.getLocalAddress server))]
       (try
         (let [a (java.nio.ByteBuffer/wrap (byte-array 40000))
-              b (java.nio.ByteBuffer/wrap (byte-array 40000))
+              b (.asReadOnlyBuffer (java.nio.ByteBuffer/wrap (byte-array 40000)))
               buffers (into-array java.nio.ByteBuffer [a b])
               first-n (.write c buffers)]
           ;; The fallback copies at most 64 KiB, so one call can never take
@@ -2029,6 +2029,40 @@
                          (catch IndexOutOfBoundsException _ :range))
                     :range))
         (finally (.close c) (.close p))))
+    (finally (.close server))))
+
+(let [server (java.nio.channels.ServerSocketChannel/open)]
+  (try
+    (.bind server (java.net.InetSocketAddress. "127.0.0.1" 0))
+    (let [payload (byte-array 80000)
+          _ (dotimes [i (alength payload)]
+              (aset payload i (unchecked-byte (mod (+ i 17) 251))))
+          reader (future
+                   (with-open [peer (.accept server)]
+                     (let [received (byte-array (alength payload))
+                           dst (java.nio.ByteBuffer/wrap received)]
+                       (while (.hasRemaining dst)
+                         (when (neg? (.read peer dst))
+                           (throw (java.io.EOFException. "truncated gather"))))
+                       (java.util.Arrays/equals payload received))))]
+      (with-open [ch (java.nio.channels.SocketChannel/open (.getLocalAddress server))]
+        (let [guard (java.nio.ByteBuffer/allocate 1)
+              a (.slice (java.nio.ByteBuffer/wrap payload 0 40000))
+              b (.slice (java.nio.ByteBuffer/wrap payload 40000 40000))
+              buffers (into-array java.nio.ByteBuffer [guard a b])]
+          (loop [written 0]
+            (when (< written (alength payload))
+              (let [n (.write ch buffers 1 2)]
+                (when-not (<= 1 n (- (alength payload) written))
+                  (throw (ex-info "Unexpected gather progress" {:written n})))
+                (let [sent (+ written n)
+                      expected-a (min sent 40000)]
+                  (check-eq "a two-slice gather advances the selected positions"
+                            [(.position guard) (.position a) (.position b)]
+                            [0 expected-a (- sent expected-a)])
+                  (recur sent)))))
+          (check-eq "a two-slice gather with one backing array writes every byte"
+                    (deref reader 5000 :hung) true))))
     (finally (.close server))))
 
 (check-eq "channels are blocking only"
