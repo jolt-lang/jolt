@@ -997,6 +997,43 @@
     ((arr off n f)
      (ffi-with-byte-array-pointer-range arr off n f))))
 
+;; Two Linux64 iovecs followed by an msghdr. Use the pointer-loan machinery
+;; for all three bytevectors so scheduler masking and cleanup are identical
+;; to any other managed-pointer call.
+(define ffi-sendmsg2-c
+  (and (eq? (sa-os-family) 'linux)
+       (= 8 (sa-foreign-sizeof 'void*))
+       (jolt-foreign-proc-safe "sendmsg" '(int void* int) 'ssize_t)))
+
+(define (ffi-sendmsg2-nonblocking fd arr0 off0 len0 arr1 off1 len1 flags)
+  (unless ffi-sendmsg2-c
+    (throw-jvm 'UnsupportedOperationException "sendmsg2 requires 64-bit Linux"))
+  (let* ((descriptor (make-bytevector 88 0))
+         (descriptor-array (make-jolt-array descriptor 'byte))
+         (fd (jnum->exact fd))
+         (flags (jnum->exact flags)))
+    (ffi-with-locked-byte-range "sendmsg2" arr0 off0 len0
+      (lambda (p0 n0 _)
+        (ffi-with-locked-byte-range "sendmsg2" arr1 off1 len1
+          (lambda (p1 n1 _)
+            (ffi-with-locked-byte-range "sendmsg2" descriptor-array 0 88
+              (lambda (message _n _)
+                (bytevector-u64-native-set! descriptor 0 p0)
+                (bytevector-u64-native-set! descriptor 8 n0)
+                (bytevector-u64-native-set! descriptor 16 p1)
+                (bytevector-u64-native-set! descriptor 24 n1)
+                (bytevector-u64-native-set! descriptor 48 message)
+                (bytevector-u64-native-set! descriptor 56 2)
+                (let-values (((sent errno)
+                              (io-call+errno
+                                (ffi-sendmsg2-c fd (+ message 32) flags))))
+                  (jolt-vector sent errno)))
+              #f))
+          #f))
+      #f)))
+
+(def-var! "jolt.ffi" "__sendmsg2-nonblocking" ffi-sendmsg2-nonblocking)
+
 (define (ffi-read-into! ptr arr off n)
   (let* ((n (ffi-byte-index n)) (off (ffi-byte-index off)) (p (jnum->exact ptr)))
     (ffi-check-byte-range "read-into!" arr off n)

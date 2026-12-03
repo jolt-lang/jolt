@@ -1182,6 +1182,10 @@
   (cond ((and (number? a) (number? b)) (- a b))
         ((and (jolt-floating? a) (jolt-floating? b)) (fl- (jfloat-unbox a) (jfloat-unbox b)))
         (else (jolt-sub-slow a b))))
+;; unary minus is Numbers.negate, not 0 - x: numeric shims extend the slow hook
+;; (a BigDecimal keeps its scale), anything else answers as 0 - x did.
+(define (jolt-negate-slow x) (jolt-sub2 0 x))
+(define (jolt-negate x) (if (number? x) (- x) (jolt-negate-slow x)))
 (define (jolt-mul2 a b)
   (cond ((and (number? a) (number? b))
          (if (or (flonum? a) (flonum? b))
@@ -1311,6 +1315,7 @@
     ;; seq.ss (this file)
     ((add-slow)      (set! jolt-add-slow      (extend jolt-add-slow)))
     ((sub-slow)      (set! jolt-sub-slow      (extend jolt-sub-slow)))
+    ((negate-slow)   (set! jolt-negate-slow   (extend jolt-negate-slow)))
     ((mul-slow)      (set! jolt-mul-slow      (extend jolt-mul-slow)))
     ((div-slow)      (set! jolt-div-slow      (extend jolt-div-slow)))
     ((quot-slow)     (set! jolt-quot-slow     (extend jolt-quot-slow)))
@@ -1361,10 +1366,10 @@
         (if bs
             (let ((s (jolt-seq bs)))
               (cond ((jolt-nil? s) (jolt-arity0-throw "-"))
-                    ((rest-seq-empty? s) (jolt-sub2 0 (seq-first s)))
+                    ((rest-seq-empty? s) (jolt-negate (seq-first s)))
                     (else (fold-rest-seq jolt-sub2 (seq-first s) (seq-more s)))))
             (cond ((null? xs) (jolt-arity0-throw "-"))
-                  ((null? (cdr xs)) (jolt-sub2 0 (car xs)))
+                  ((null? (cdr xs)) (jolt-negate (car xs)))
                   (else (fold-left jolt-sub2 (car xs) (cdr xs)))))))))
 (define jolt-mul
   (jolt-register-variadic! 0
