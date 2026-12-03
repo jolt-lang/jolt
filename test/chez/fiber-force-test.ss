@@ -132,9 +132,9 @@
       (cond ((> (+ i m) n) #f)
             ((string=? (substring hay i (+ i m)) needle) i)
             (else (loop (+ i 1)))))))
-(ok "2f. c-fsync is bound collect-safe (jolt-foreign-proc-blocking)"
+(ok "2f. c-fsync is bound collect-safe (jolt-foreign-proc-collect-safe)"
     (let ((src (file->string "host/chez/java/nio-file.ss")))
-      (and (string-index-of src "(define c-fsync (jolt-foreign-proc-blocking \"fsync\"") #t)))
+      (and (string-index-of src "(define c-fsync (jolt-foreign-proc-collect-safe \"fsync\"") #t)))
 
 ;; --- 3. close during a force ------------------------------------------------------
 (printf "\n== 3. a close while a force is in flight ==\n")

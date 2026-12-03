@@ -473,6 +473,7 @@ fibers:
 	@$(CHEZ) --script test/chez/fibers-pool-test.ss
 	@$(CHEZ) --script test/chez/fibers-io-test.ss
 	@$(CHEZ) --script test/chez/fiber-force-test.ss
+	@$(CHEZ) --script test/chez/collect-safe-syscall-test.ss
 	@$(CHEZ) --script test/chez/fibers-process-io-test.ss
 	@$(CHEZ) --script test/chez/fibers-sm-test.ss
 	@$(CHEZ) --script test/chez/fibers-preempt-test.ss
