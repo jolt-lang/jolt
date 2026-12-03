@@ -2317,6 +2317,8 @@
               ((jolt-host-entry coll)
                => (lambda (kv) (case i ((0) (car kv)) ((1) (cdr kv))
                                  (else (throw-jvm 'IndexOutOfBoundsException jolt-nil)))))
+              ;; RT.nthFrom walks the seq of any other Sequential (a queue)
+              ((jolt-sequential? coll) (seq-nth coll i #f jolt-nil))
               (else (unsupported-on-type "nth" coll)))))
     ((coll i0 d)
      (jolt-nth-nil-idx! i0)
@@ -2325,6 +2327,10 @@
              ;; notFound answers an out-of-range index, not one RT.intCast refuses
              ((begin (index-int-check! i0) #f) #f)
              ((jolt-nil? coll) d)                 ; RT.nth(nil, i, notFound) is notFound
+             ;; so is a negative index on anything but an Indexed type, before
+             ;; RT.nthFrom looks at the type: (nth {:a 1} -1 :nf) is :nf, and a
+             ;; lazy seq is not realized
+             ((and (fx<? i 0) (not (rec-coll-method coll "nth"))) d)
              ((string? coll) (if (and (fx>=? i 0) (fx<? i (string-length coll))) (string-ref coll i) d))
              ((or (cseq? coll) (empty-list-t? coll)) (seq-nth coll i #t d))
              ((rec-coll-method coll "nth") => (lambda (m) (jolt-invoke m coll i d)))
@@ -2333,6 +2339,7 @@
                                (if (and (fx>=? i 0) (fx<? i n)) (jolt-invoke m coll i) d))))
              ((jolt-host-entry coll)
               => (lambda (kv) (case i ((0) (car kv)) ((1) (cdr kv)) (else d))))
+             ((jolt-sequential? coll) (seq-nth coll i #t d))
              ;; NOT (else d). RT.nth's notFound answers an out-of-range INDEX on a
              ;; type that HAS nth; a type with no nth raises here exactly as it does
              ;; in the two-arity above. Returning d instead turned "you cannot index
