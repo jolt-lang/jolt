@@ -1386,12 +1386,14 @@
 (define (str-lower-c s) (str-lower (str-coerce s)))
 
 ;; (str-join coll [sep]) -> stringify each element (Clojure str), join by sep.
-;; str-join-strs (defined below) does the join; here we just render each element.
+;; str-join-strs (defined below) does the join; here we just render each element,
+;; with str's own renderer, so a collection element renders readably as
+;; (str ["a"]) does: (join [["a"]]) is "[\"a\"]".
 ;; One seq walk, no intermediate list when the coll is 0/1 elements (the common
 ;; case for entity/column joining): the old map-over-seq->list tripled the walks
 ;; and cost ~260ns for a single-element join.
 (define (str-join coll . opt)
-  (let ((sep (if (pair? opt) (jolt-str-render-one (car opt)) "")))
+  (let ((sep (if (pair? opt) (jolt-str-piece (car opt)) "")))
     (let ((s (jolt-seq coll)))
       (if (jolt-nil? s)
           ""
@@ -1399,16 +1401,16 @@
                 (r (jolt-seq (seq-more s))))
             (cond
               ((jsurr? f) (str-join-units s sep))
-              ((jolt-nil? r) (jolt-str-render-one f))
+              ((jolt-nil? r) (jolt-str-piece f))
               (else
                (let* ((units? #f)
-                      (strs (cons (jolt-str-render-one f)
+                      (strs (cons (jolt-str-piece f)
                                   (let loop ((r r))
                                     (if (jolt-nil? r)
                                         '()
                                         (let ((x (seq-first r)))
                                           (when (jsurr? x) (set! units? #t))
-                                          (cons (jolt-str-render-one x)
+                                          (cons (jolt-str-piece x)
                                                 (loop (jolt-seq (seq-more r))))))))))
                  (if units? (str-join-units s sep) (str-join-strs strs sep))))))))))
 ;; A join over surrogate units (chars of a char[] given as halves): adjacent

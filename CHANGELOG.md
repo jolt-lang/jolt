@@ -263,6 +263,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `BigDecimal.ZERO`. Equal values already hashed alike; this makes them hash as
   on the JVM, which is what hash-collection iteration order follows.
 
+- **`clojure.string/join` renders an element the way `str` does.** It used the
+  scalar renderer, so a collection element lost the quotes of the strings in
+  it: `(join [["a"]])` answered `"[a]"` where the JVM, whose `join` calls `str`
+  on each element, answers `"[\"a\"]"`. Joining a map's entries showed it most.
+
 - **`clojure.data/diff` consults a type's own `EqualityPartition` and `Diff`.**
   `clojure.data` partitioned and diffed through plain functions, so a deftype
   or defrecord implementing those protocols (datahike's DB does) was never
