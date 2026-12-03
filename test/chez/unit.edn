@@ -517,7 +517,7 @@
   ;; with a transducer as without one. The transducer used to be dropped (1, not
   ;; 2), and a promise buffer with one counted as a full fixed buffer.
   ;; JVM, as above: [true true :done true 2 2].
-  {:suite "core.async / promise-chan xform" :expr "(do (require (quote [clojure.core.async :as a])) (let [c (a/promise-chan (map inc)) t (a/timeout 200)] [(a/offer! c 1) (a/offer! c 2) (deref (future (a/>!! c 3) :done) 1000 :blocked) (first (a/alts!! [[c 4] t])) (a/poll! c) (a/<!! c)]))" :expected "[true true :done true 2 2]"}
+  {:suite "core.async / promise-chan xform" :expr "(do (require (quote [clojure.core.async :as a])) (let [c (a/promise-chan (map inc)) t (a/timeout 200)] [(a/offer! c 1) (a/offer! c 2) (deref (future (a/>!! c 3) :done) 1000 :blocked) (first (a/alts!! [[c 4] t] :priority true)) (a/poll! c) (a/<!! c)]))" :expected "[true true :done true 2 2]"}
   ;; @ on a promise or future that has settled answers at once, even on a fiber
   ;; holding a lock, as a transducer's completion does inside close! from an
   ;; io-thread: it used to begin a wait, whose may-park check refused it.
