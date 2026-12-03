@@ -448,8 +448,10 @@
                     (string-append pfx (make-string (fx- width (fx+ (string-length pfx) (string-length s))) #\0) s)
                     (fmt-pad (string-append pfx s) flags width #f))))
              (else (fmt-conversion-throw d a))))
-      ((#\s) (fmt-pad (fmt-truncate (if (jolt-nil? a) "null" (jolt-str-render-one a)) prec) flags width #f))
-      ((#\S) (fmt-pad (string-upcase (fmt-truncate (if (jolt-nil? a) "null" (jolt-str-render-one a)) prec)) flags width #f))
+      ;; %s is the argument's toString, so a collection renders as str renders it,
+      ;; strings inside it quoted: (format "%s" ["a"]) is "[\"a\"]"
+      ((#\s) (fmt-pad (fmt-truncate (if (jolt-nil? a) "null" (jolt-str-one a)) prec) flags width #f))
+      ((#\S) (fmt-pad (string-upcase (fmt-truncate (if (jolt-nil? a) "null" (jolt-str-one a)) prec)) flags width #f))
       ((#\b) (fmt-pad (fmt-truncate (if (jolt-truthy? a) "true" "false") prec) flags width #f))
       ((#\B) (fmt-pad (string-upcase (fmt-truncate (if (jolt-truthy? a) "true" "false") prec)) flags width #f))
       ((#\h) (fmt-pad (fmt-truncate (fmt-hash a) prec) flags width #f))

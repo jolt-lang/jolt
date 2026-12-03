@@ -599,7 +599,7 @@
 ;; (libc always has chmod) while hiding a broken FFI. A libc without it is an
 ;; error that says so.
 (define jolt-chmod-755
-  (let ((c (jolt-foreign-proc-safe "chmod" '(string int) 'int)))
+  (let ((c (jolt-foreign-proc-collect-safe "chmod" '(cstring int) 'int)))
     (lambda (path)
       (cond
         (c (c path #o755))
@@ -994,7 +994,7 @@
 ;; then passes for a symlink inside root pointing anywhere at all, so a static
 ;; file server built on it serves whatever the link names. ring.middleware.file
 ;; is written exactly that way.
-(define c-realpath (jolt-foreign-proc-safe "realpath" '(string u8*) 'iptr))
+(define c-realpath (jolt-foreign-proc-collect-safe "realpath" '(cstring buf) 'iptr))
 
 (define (jfile-cstr buf)                        ; buf up to the first NUL, as a string
   (let loop ((i 0))
@@ -1036,7 +1036,7 @@
 ;; through Chez: EEXIST when the name is taken, and its condition otherwise.
 (define c-mkdir
   (and (not (eq? (sa-os-family) 'windows))
-       (jolt-foreign-proc-safe "mkdir" '(string int) 'int)))
+       (jolt-foreign-proc-collect-safe "mkdir" '(cstring int) 'int)))
 (define (io-mkdir p mode)
   (if c-mkdir
       (let-values (((r err) (io-call+errno (c-mkdir p mode))))
@@ -1054,7 +1054,7 @@
 ;; open is variadic: the convention is what puts mode where its va_list reads it
 (define c-open-exclusive
   (and io-O-create-exclusive
-       (jolt-foreign-proc-safe (__varargs_after 2) "open" '(string int int) 'int)))
+       (jolt-foreign-proc-collect-safe (__varargs_after 2) "open" '(cstring int int) 'int)))
 (define c-close-fd (jolt-foreign-proc-safe "close" '(int) 'int))
 (define (io-create-exclusive p mode)
   (if (and c-open-exclusive c-close-fd)
@@ -1867,8 +1867,8 @@
 ;; on the path as Win32 takes it at any length (win32-with-path-wstr): the
 ;; narrow access reads its string in the ANSI code page, not UTF-8, and is held
 ;; to MAX_PATH, so past it canWrite answered #f for every file.
-(define c-access (or (jolt-foreign-proc-safe "access" '(string int) 'int)
-                     (jolt-foreign-proc-safe "_access" '(string int) 'int)))
+(define c-access (or (jolt-foreign-proc-collect-safe "access" '(cstring int) 'int)
+                     (jolt-foreign-proc-collect-safe "_access" '(cstring int) 'int)))
 (define-win32-proc win32-waccess "msvcrt.dll" "_waccess" (void* int) int)
 (define access-r-ok 4)
 (define access-w-ok 2)
@@ -1889,14 +1889,14 @@
 ;; directory's mtime was never set (jolt-lang/jolt#1119) — and it has second
 ;; resolution. win32-set-file-times! (SetFileTime) is what the JDK's Windows
 ;; provider does. Answers whether the time was set.
-(define c-utimes (jolt-foreign-proc-safe "utimes" '(string u8*) 'int))
+(define c-utimes (jolt-foreign-proc-collect-safe "utimes" '(cstring buf) 'int))
 ;; utimensat(2) sets either time alone (UTIME_OMIT in the other slot) at
 ;; nanosecond resolution, and can leave a symbolic link's target alone
 ;; (AT_SYMLINK_NOFOLLOW). Setting the mtime through utimes moved the access time
 ;; to it as well, where the JDK keeps the access time as it was, for
 ;; File.setLastModified and Files.setLastModifiedTime both. The constants are
 ;; per-OS, measured with cc/gcc: #(AT_FDCWD UTIME_OMIT AT_SYMLINK_NOFOLLOW).
-(define c-utimensat (jolt-foreign-proc-safe "utimensat" '(int string u8* int) 'int))
+(define c-utimensat (jolt-foreign-proc-collect-safe "utimensat" '(int cstring buf int) 'int))
 (define utimensat-consts
   (case (sa-os-family)
     ((linux) '#(-100 1073741822 #x100))

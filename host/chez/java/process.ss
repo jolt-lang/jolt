@@ -48,17 +48,11 @@
   (or (jolt-foreign-proc-safe "getpid" '() 'int)
       (jolt-foreign-proc-safe "_getpid" '() 'int)
       (jolt-foreign-proc-safe "GetCurrentProcessId" '() 'unsigned-32)))
-;; errno, to tell a waitpid that was merely interrupted (EINTR — retry) from one
-;; that can never succeed (ECHILD — the child is gone, retrying is an infinite
-;; loop). All three spellings of the location accessor: Darwin/BSD, glibc/musl,
-;; then bionic (Android — __errno_location does not exist there, and leaving it
-;; out reads every error as 0, so an EINTR retry never fires).
-(define proc-errno-loc
-  (or (jolt-foreign-proc-safe "__error" '() 'void*)
-      (jolt-foreign-proc-safe "__errno_location" '() 'void*)
-      (jolt-foreign-proc-safe "__errno" '() 'void*)))
-(define (proc-errno)
-  (if proc-errno-loc (guard (e (#t 0)) (sa-foreign-ref 'int (proc-errno-loc) 0)) 0))
+;; errno tells a call that was merely interrupted (EINTR, retry) from one that
+;; can never succeed (ECHILD: the child is gone, and retrying loops forever).
+;; Every read here goes through io-call+errno (rt.ss), which reads it inside
+;; disable-interrupts from the accessor bionic needs too (no __errno_location
+;; there: without it every error reads as 0 and an EINTR retry never fires).
 
 (define proc-WNOHANG 1)        ; macOS + Linux
 (define proc-SIGTERM 15)
@@ -108,7 +102,7 @@
 ;; fork path leaves SIGINT at SIG_IGN in the child (see the comment above
 ;; proc-spawn-fd-mutex). Correct child signal dispositions are not worth
 ;; trading for O_NONBLOCK.
-(define proc-nonblock-ok? (and proc-fcntl-get proc-fcntl-set proc-errno-loc #t))
+(define proc-nonblock-ok? (and proc-fcntl-get proc-fcntl-set io-errno-loc #t))
 
 (define (proc-set-nonblocking! fd)
   (when proc-nonblock-ok?
@@ -234,11 +228,11 @@
   (if (not proc-waitpid)
       (values -1 #f proc-ECHILD)
       (let ((buf (sa-foreign-alloc 4)))
-        (let* ((rc (proc-waitpid pid buf (if nohang? proc-WNOHANG 0)))
-               (err (if (< rc 0) (proc-errno) 0))
-               (raw (sa-foreign-ref 'int buf 0)))
-          (sa-foreign-free buf)
-          (values rc (and (= rc pid) (proc-decode-status raw)) err)))))
+        (let-values (((rc err0) (io-call+errno (proc-waitpid pid buf (if nohang? proc-WNOHANG 0)))))
+          (let ((err (if (< rc 0) err0 0))
+                (raw (sa-foreign-ref 'int buf 0)))
+            (sa-foreign-free buf)
+            (values rc (and (= rc pid) (proc-decode-status raw)) err))))))
 
 ;; The status to report for a child that can no longer be waited on (ECHILD:
 ;; something else reaped it). If we signalled it, Unix convention gives the answer
@@ -458,7 +452,7 @@
                       (else (f 'rdonly)))))))))
 (define proc-c-open
   (and proc-open-flags
-       (jolt-foreign-proc-safe (__varargs_after 2) "open" '(string int int) 'int)))
+       (jolt-foreign-proc-collect-safe (__varargs_after 2) "open" '(cstring int int) 'int)))
 (define proc-c-strerror (jolt-foreign-proc-safe "strerror" '(int) 'string))
 ;; Open every file in FILES -> ((fd . opened-fd) ...), or throw the JDK's
 ;; IOException naming the path as given. A relative path is the user's
@@ -771,8 +765,8 @@
 (define proc-fa-close   (jolt-foreign-proc-safe "posix_spawn_file_actions_addclose" '(void* int) 'int))
 (define proc-fa-destroy (jolt-foreign-proc-safe "posix_spawn_file_actions_destroy"  '(void*) 'int))
 (define proc-c-spawn (jolt-foreign-proc-safe "posix_spawn" '(void* string void* void* void* void*) 'int))
-(define proc-c-read  (jolt-foreign-proc-blocking "read"  '(int void* size_t) 'ssize_t))
-(define proc-c-write (jolt-foreign-proc-blocking "write" '(int void* size_t) 'ssize_t))
+(define proc-c-read  (jolt-foreign-proc-collect-safe "read"  '(int void* size_t) 'ssize_t))
+(define proc-c-write (jolt-foreign-proc-collect-safe "write" '(int void* size_t) 'ssize_t))
 
 ;; posix_spawn_file_actions_addclosefrom_np(fa, 3): one file action that closes
 ;; every descriptor at or above 3 in the child, after the dup2s below have put
@@ -1036,7 +1030,7 @@
                   ;; top of every iteration: a fiber woken by a shut resumes here
                   (if (proc-fd-shut-now? l)
                       0
-                      (let ((got (proc-c-read fd buf want)))
+                      (let-values (((got err) (io-call+errno (proc-c-read fd buf want))))
                         (cond
                           ((> got 0)
                            (proc-buf->bv! buf bv start got scratch)
@@ -1044,8 +1038,8 @@
                           ;; the write end is gone and nothing more can arrive: let
                           ;; go of the descriptor now (released when this read leaves)
                           ((= got 0) (proc-fd-shut! l) 0)
-                          ((= (proc-errno) proc-EINTR) (retry))
-                          ((= (proc-errno) proc-EAGAIN)
+                          ((= err proc-EINTR) (retry))
+                          ((= err proc-EAGAIN)
                            (if (proc-poller-wait-ready fd (jolt-keyword "read"))
                                (retry)
                                (begin
@@ -1075,11 +1069,11 @@
                   ;; lands on
                   (if (proc-fd-shut-now? l)
                       (shut-write)
-                      (let ((wrote (proc-c-write fd buf want)))
+                      (let-values (((wrote err) (io-call+errno (proc-c-write fd buf want))))
                         (cond
                           ((>= wrote 0) wrote)
-                          ((= (proc-errno) proc-EINTR) (retry))
-                          ((= (proc-errno) proc-EAGAIN)
+                          ((= err proc-EINTR) (retry))
+                          ((= err proc-EAGAIN)
                            (if (proc-poller-wait-ready fd (jolt-keyword "write"))
                                (retry)
                                (begin
@@ -1291,9 +1285,9 @@
 (define (proc-await-exec fd)
   (let ((buf (sa-foreign-alloc 1)))
     (let retry ()
-      (let ((got (proc-c-read fd buf 1)))
+      (let-values (((got err) (io-call+errno (proc-c-read fd buf 1))))
         (cond ((> got 0) (retry))
-              ((and (< got 0) (= (proc-errno) proc-EINTR)) (retry))
+              ((and (< got 0) (= err proc-EINTR)) (retry))
               (else #f))))
     (sa-foreign-free buf)
     (proc-c-close fd)))
@@ -2951,12 +2945,12 @@
       ;; its handle. A pid nothing can be opened for is gone.
       (proc-win-pid-alive? pid)
   (if proc-kill
-      (or (= 0 (proc-kill pid 0))
-          ;; EPERM says the process EXISTS and this one may not signal it —
-          ;; another user's, pid 1 being the everyday case. Only ESRCH means
-          ;; there is nothing there, so reading any failure as dead would
-          ;; report every process but our own as gone.
-          (= (proc-errno) proc-EPERM))
+      ;; EPERM says the process EXISTS and this one may not signal it —
+      ;; another user's, pid 1 being the everyday case. Only ESRCH means
+      ;; there is nothing there, so reading any failure as dead would
+      ;; report every process but our own as gone.
+      (let-values (((rc err) (io-call+errno (proc-kill pid 0))))
+        (or (= 0 rc) (= err proc-EPERM)))
       #t)))
 
 ;; --- liveness locks ------------------------------------------------------------

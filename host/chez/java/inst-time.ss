@@ -353,7 +353,13 @@
   (and (date-value? a) (date-value? b) (= (date-value-ms a) (date-value-ms b))))
 (register-eq-arm! (lambda (a b) (or (jinst? a) (jinst? b))) date-values=?)
 
-(register-hash-arm! jinst? (lambda (x) (jolt-hash (jinst-ms x))))
+;; Date.hashCode, (int) t ^ (int) (t >> 32) over getTime(), which is what
+;; Clojure's hash of a Date answers too. Every Date kind hashes by it, since
+;; they are equal at the same instant.
+(define (date-hashcode ms)
+  (let ((t (exact (floor ms))))
+    (int32-low (bitwise-xor t (bitwise-arithmetic-shift-right t 32)))))
+(register-hash-arm! jinst? (lambda (x) (date-hashcode (jinst-ms x))))
 
 ;; a java.util.Date is Comparable (compareTo / clojure.core compare), by epoch ms.
 (register-compare-arm! (lambda (a b) (and (jinst? a) (jinst? b)))
@@ -370,7 +376,7 @@
 ;; java.sql.Date shim values (mk-sql-date jhosts) are equal by kind + epoch-ms.
 (define-jhost-tag-pred (time-jhost? t) (string=? t "sql-date"))
 (register-eq-arm! (lambda (a b) (or (time-jhost? a) (time-jhost? b))) date-values=?)
-(register-hash-arm! time-jhost? (lambda (x) (jolt-hash (ms-of x))))
+(register-hash-arm! time-jhost? (lambda (x) (date-hashcode (ms-of x))))
 
 ;; A Timestamp prints its fraction to nanoseconds, as clojure.instant's
 ;; print-method for it does (the sub-millisecond digits are zero here).
@@ -499,6 +505,7 @@
   (list (cons "valueOf" (lambda (s) (mk-sql-date (jinst-ms (parse-ms "yyyy-MM-dd" (if (string? s) s (jolt-str-render-one s)) (default-timezone))))))))
 (register-host-methods! "sql-date"
   (list (cons "getTime" (lambda (self) (ms-of self)))
+        (cons "hashCode" (lambda (self) (date-hashcode (ms-of self))))
         (cons "toInstant" (lambda (self) (mk-instant (ms-of self))))
         (cons "toLocalDate" (lambda (self)
                               (let ((f (date-local-fields (ms-of self))))
@@ -1218,6 +1225,7 @@
     (cond
       ((jinst? obj)
        (cond ((string=? method-name "getTime") (jinst-ms obj))
+             ((string=? method-name "hashCode") (date-hashcode (jinst-ms obj)))
              ;; deprecated java.util.Date accessors: the default zone's clock.
              ((string=? method-name "getYear") (- (list-ref (date-local-fields (jinst-ms obj)) 0) 1900))
              ((string=? method-name "getMonth") (- (list-ref (date-local-fields (jinst-ms obj)) 1) 1))

@@ -1959,8 +1959,10 @@
            (mapv (fn [e]
                    (let [events (atom [])
                          answer (try (let [r (f e events)]
-                                       [(if (instance? ChainMut r) [:mut @(.-state r)] r)
-                                        (identical? r e) (meta r)])
+                                       ;; A shape may answer a vector of maps.
+                                       (let [state #(if (instance? ChainMut %) [:mut @(.-state %)] %)]
+                                         [(if (vector? r) (mapv state r) (state r))
+                                          (identical? r e) (meta r)]))
                                      (catch Throwable t [:threw (class t) (ex-message t)]))]
                      [answer @events]))
                  " chain-receivers "))")))
@@ -2077,8 +2079,8 @@
       (and (has? proven "(jolt-assoc ") (not (has? proven "jolt-edit-chain-safe?"))))
   (ok "let-threaded chain ending in a binding with an intervening binding fuses"
       (and (= 1 (count-occ mid-end "(jolt-edit-chain-safe? ")) (has? mid-end "(jolt-assoc ")))
-  (ok "two candidate chains in one let fuse the first in binding order"
-      (and (= 1 (count-occ two-seq "(jolt-edit-chain-safe? ")) (= 1 (count-occ two-seq "(jolt-assoc "))))
+  (ok "two sequential chains in one let both fuse"
+      (and (= 2 (count-occ two-seq "(jolt-edit-chain-safe? ")) (= 2 (count-occ two-seq "(jolt-assoc "))))
   (ok "let-threaded chain rebinding the same local name fuses"
       (and (= 1 (count-occ rebind "(jolt-edit-chain-safe? ")) (has? rebind "(jolt-assoc ")))
   (ok "let-threaded mixed chain with update in the first slot fuses and open-codes var updaters"
@@ -2122,8 +2124,6 @@
      "(fn [m] (let [a (update m :a inc)] (update a :b inc)))")
     ("a repeated key across let keeps the steps apart"
      "(fn [m] (let [a (assoc m :a 1)] (assoc a :a 2)))")
-    ("a mid-chain repeated key disqualifies the whole linked path"
-     "(fn [m] (let [a (assoc m :a 1) b (assoc a :b 2) c (assoc b :a 3) d (assoc c :c 4)] d))")
     ("a lone dissoc and assoc across let saves no copy"
      "(fn [m x] (let [a (dissoc m :a)] (assoc a :b x)))")))
 
@@ -2179,11 +2179,11 @@
     (let ((src "(fn [m] (let [a (assoc m :a 1) z (:a a) b (assoc a :b z)] (assoc b :c 3)))"))
       (and (= 1 (count-occ (chain-code src) "(jolt-edit-chain-safe? "))
            (clj= (ev (string-append "(" src " {:z 0})")) (ev "{:z 0 :a 1 :b 1 :c 3}")))))
-(ok "interleaved chains in one let fuse the first and keep the second's bindings in scope"
+(ok "interleaved chains in one let both fuse"
     (let* ((src "(fn [m1 m2] (let [a1 (assoc m1 :a 1) b1 (assoc m2 :x 10) a2 (assoc a1 :b 2) b2 (assoc b1 :y 20)] [a2 b2]))")
            (e (chain-code src)))
-      (and (= 1 (count-occ e "(jolt-edit-chain-safe? "))
-           (= 1 (count-occ e "(jolt-assoc "))
+      (and (= 2 (count-occ e "(jolt-edit-chain-safe? "))
+           (= 2 (count-occ e "(jolt-assoc "))
            (clj= (ev (string-append "(" src " {:z 0} {:w 0})"))
                  (ev "[{:z 0 :a 1 :b 2} {:w 0 :x 10 :y 20}]")))))
 (ok "an invalid first chain in a let does not block a later valid chain from fusing"
@@ -2193,6 +2193,22 @@
            (= 1 (count-occ e "(jolt-assoc "))
            (clj= (ev (string-append "(" src " {:z 0} {:w 0})"))
                  (ev "[{:z 0 :a 2} {:w 0 :x 1 :y 2}]")))))
+(ok "three chains in one let, one ending in the body, all fuse"
+    (let* ((src "(fn [m1 m2 m3] (let [a (assoc m1 :a 1) p (assoc m2 :p 1) b (assoc a :b 2) x (assoc m3 :x 1) q (assoc p :q 2) y (assoc x :y 2)] [b q (assoc y :z 3)]))")
+           (e (chain-code src)))
+      (and (= 3 (count-occ e "(jolt-edit-chain-safe? "))
+           (clj= (ev (string-append "(" src " {} {} {})"))
+                 (ev "[{:a 1 :b 2} {:p 1 :q 2} {:x 1 :y 2 :z 3}]")))))
+(ok "a repeated key splits a linked chain into fused segments"
+    (let* ((src "(fn [m] (let [a (assoc m :a 1) b (assoc a :b 2) c (assoc b :a 3) d (assoc c :c 4)] d))")
+           (e (chain-code src)))
+      (and (= 2 (count-occ e "(jolt-edit-chain-safe? "))
+           (clj= (ev (string-append "(" src " {:z 0})")) (ev "{:z 0 :a 3 :b 2 :c 4}")))))
+(ok "a segment that saves no copy is skipped and the rest of the chain still fuses"
+    (let* ((src "(fn [m] (let [a (dissoc m :a) b (assoc a :a 1) c (assoc b :b 2)] (assoc c :c 3)))")
+           (e (chain-code src)))
+      (and (= 1 (count-occ e "(jolt-edit-chain-safe? "))
+           (clj= (ev (string-append "(" src " {:a 0 :z 0})")) (ev "{:z 0 :a 1 :b 2 :c 3}")))))
 (let* ((single-uses (var-deref "jolt.passes.facts" "single-uses"))
        (f (facts-for "(fn* ([m] (let* [a (assoc m :a 1) b (assoc a :b 2) c (assoc m :c 3) f (fn* ([] c))] [b b f])))"))
        (su (jolt-invoke1 single-uses f)))
@@ -2232,7 +2248,10 @@
     "(fn [e events] (let [a (update e :z (fnil conj []) (do (swap! events conj :arg) :x)) _ (swap! events conj :between) b (assoc a :a 1)] (assoc b :c 3)))"
     "(fn [e events] (let [a (assoc e :a 1) b (update a :b (fn [v] (if (number? v) (inc v) (throw (ex-info \"upd\" {})))))] (assoc b :c (do (swap! events conj :c) 3))))"
     "(fn [e events] (let [a (dissoc e :a) b (dissoc a :b :z)] (assoc b :c (do (swap! events conj :c) 3))))"
-    "(fn [e events] (let [a (assoc e :a (do (swap! events conj :a) 1)) z (get a :a) b (assoc a :b z)] (assoc b :c (do (swap! events conj :c) 3))))"))
+    "(fn [e events] (let [a (assoc e :a (do (swap! events conj :a) 1)) z (get a :a) b (assoc a :b z)] (assoc b :c (do (swap! events conj :c) 3))))"
+    "(fn [e events] (let [a (assoc e :a (do (swap! events conj :a) 1)) p (assoc e :p (do (swap! events conj :p) 1)) b (assoc a :b (do (swap! events conj :b) 2)) q (assoc p :q (do (swap! events conj :q) 2))] [b (assoc q :r 3)]))"
+    "(fn [e events] (let [a (assoc e :a (do (swap! events conj :a) 1)) b (assoc a :b 2) c (assoc b :a (do (swap! events conj :a2) 3)) d (assoc c :c 4)] (assoc d :d (do (swap! events conj :d) 5))))"
+    "(fn [e events] (let [a (update e :a (fn [v] (swap! events conj [:a v]) v)) b (assoc a :b 1) p (update e :p (fn [v] (swap! events conj [:p v]) v)) q (assoc p :q 1)] [b q]))"))
 (for-each
   (lambda (shape)
     (set-optimize! #t) (set-direct-link-flag! #t)
@@ -2240,7 +2259,12 @@
       (set-optimize! #f) (set-direct-link-flag! #f)
       (let ((plain (chain-run shape)))
         (unless (clj= fused plain)
-          (printf "  fused: ~a\n  plain: ~a\n" (jolt-pr-str fused) (jolt-pr-str plain)))
+          (let loop ((i 0))
+            (when (< i (jolt-count fused))
+              (unless (clj= (jolt-nth fused i) (jolt-nth plain i))
+                (printf "  receiver ~a\n  fused: ~a\n  plain: ~a\n" i
+                        (jolt-pr-str (jolt-nth fused i)) (jolt-pr-str (jolt-nth plain i))))
+              (loop (+ i 1)))))
         (ok (string-append "a fused let chain matches the original: " shape) (clj= fused plain)))))
   let-chain-shapes)
 (set-optimize! #t) (set-direct-link-flag! #t)
