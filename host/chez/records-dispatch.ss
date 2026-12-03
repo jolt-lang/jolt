@@ -1959,7 +1959,10 @@
 ;; The tag-keyed half, which an image restore also calls for a record type whose
 ;; defrecord never ran in this process (state-image.ss image-register-types!).
 (define (register-record-tag! tag)
-  (jolt-with-mutex rec-tbl-mu (hashtable-set! chez-record-type-tbl tag #t))
+  (jolt-with-mutex rec-tbl-mu
+    (hashtable-set! chez-record-type-tbl tag #t)
+    (let ((fks (hashtable-ref chez-record-fields-tbl tag #f)))
+      (when fks (chez-record-field-kws-add! fks))))
   (chez-infer-registry-bump!)
   (let ((protos (filter (lambda (s) (not (string=? s "clojure.lang.IType")))
                         (jch-direct-supers tag))))
@@ -1969,7 +1972,10 @@
                                    "clojure.lang.IHashEq" "java.io.Serializable")))))
 (define (register-record-type! name-sym)
   (let ((tag (string-append (chez-current-ns) "." (symbol-t-name name-sym))))
-    (jolt-with-mutex rec-tbl-mu (hashtable-set! chez-record-type-tbl tag #t))
+    (jolt-with-mutex rec-tbl-mu
+      (hashtable-set! chez-record-type-tbl tag #t)
+      (let ((fks (hashtable-ref chez-record-fields-tbl tag #f)))
+        (when fks (chez-record-field-kws-add! fks))))
     ;; chez-type-owns-lookup? reads this table while the shapes map is built, so
     ;; the inference-registry cache has to rebuild after it changes.
     (chez-infer-registry-bump!)

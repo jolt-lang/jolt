@@ -291,9 +291,19 @@
     (let ((e (emitf "(defn kw-site-h [m] [(get m :a) (get m :b 0)])")))
       (and (has? e "(jolt-kw-get-site ") (has? e "(jolt-kw-site)"))))
 (evv "(defrecord KwSiteRec [kw-site-field])")
+(evv "(deftype KwSiteType [kw-site-type-only])")
 (ok "a defrecord field's key opens the record hit inline, by (:k x) and by get"
     (let ((e (emitf "(defn kw-site-r [m] [(:kw-site-field m) (get m :kw-site-field) (:a m)])")))
       (and (has? e "(jolt-kw-get-site/i ") (has? e "(jolt-kw-get-site "))))
+(ok "a bare deftype field's key keeps the plain site head"
+    (let ((e (emitf "(defn kw-site-t [m] (:kw-site-type-only m))")))
+      (and (has? e "(jolt-kw-get-site ") (not (has? e "(jolt-kw-get-site/i ")))))
+(ok "kw-site-head checks record fields without materializing chez-record-shapes-memo"
+    (begin
+      (evv "(defrecord KwSiteNoBuild [kw-site-nobuild-field])")
+      (let ((e (emitf "(defn kw-site-nb [m] (:kw-site-nobuild-field m))")))
+        (and (has? e "(jolt-kw-get-site/i ")
+             (not chez-record-shapes-memo)))))
 (is "the inline record hit, a miss on another type, and a map with that key"
     "(let [f (fn [m] (:kw-site-field m))] [(f (->KwSiteRec 1)) (f (->KwSiteRec 2)) (f {:kw-site-field 3}) (f nil)])"
     "[1 2 3 nil]")
