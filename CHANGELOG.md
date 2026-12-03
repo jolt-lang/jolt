@@ -141,6 +141,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   as a failed write. Those calls now capture errno as C returns. waitpid and
   kill read theirs the same way.
 
+- **A portable-bytecode build keeps its bignums after a failed file call.** On
+  a `pb` or `tpb` target, such as a `tpb64l` iOS build, Chez hands a captured
+  errno back through a thread register that its bignum code also uses as
+  scratch space, and leaves it there. After any path call that set errno, the
+  next bignum operation on that thread failed with "invalid memory reference",
+  so jolt-lang/time's `now`, and then printing any integer past 2^60, threw.
+  Calls that capture errno now clear that register as they return on pb
+  targets. Native targets were not affected. (#2066)
+
 - **Compiled code's locals stay clear of runtime macros on the Gambit target.**
   Gambit's `syntax-rules` is unhygienic, and its boot expands the Chez
   runtime's macros in the same unit as the compiled seed. Where a runtime macro

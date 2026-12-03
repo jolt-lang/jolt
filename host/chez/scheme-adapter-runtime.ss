@@ -1017,10 +1017,41 @@
 ;; slot. `error-convention` is __errno on POSIX and __get_last_error on Windows.
 ;; A target adapter must provide the equivalent atomic call-boundary capture;
 ;; reading errno/GetLastError in a later host call is racy and is not equivalent.
+;;
+;; Portable bytecode hands the captured value back through the thread's U
+;; register (c/ffi.c stores it there and s/pb.ss reads it out) and leaves it
+;; there. The bignum routines in c/number.c use U as a scratch bignum and only
+;; replace it when it holds 0 or a bignum that is too short, so a nonzero errno
+;; left in U made the next bignum operation on that thread read a fixnum as a
+;; bignum and fail with "invalid memory reference". On a pb machine the
+;; procedure clears U on the way out, before anything else runs on the thread.
+;; Native backends keep the value in a register, so there the foreign procedure
+;; is returned as it is. The machine is this process's, read once at load: a
+;; cross-built image runs on the target it was built for.
+(define sa-native-error-in-tc-u?
+  (and (memq (machine-type)
+             '(pb tpb pb32l tpb32l pb32b tpb32b pb64l tpb64l pb64b tpb64b))
+       #t))
+(define (sa-native-error-clear-tc-u!) (#%$tc-field 'U (#%$tc) 0))
+;; jolt.ffi's run-time varargs path builds its foreign procedure with eval and
+;; any number of arguments, so it takes this wrapper instead of the macro's.
+(define (sa-native-error-procedure-wrap p)
+  (if sa-native-error-in-tc-u?
+      (lambda args
+        (call-with-values (lambda () (apply p args))
+          (lambda (r e) (sa-native-error-clear-tc-u!) (values r e))))
+      p))
 (define-syntax sa-foreign-procedure-native-error
-  (syntax-rules ()
-    ((_ error-convention (conv ...) name args res)
-     (foreign-procedure error-convention conv ... name args res))))
+  (lambda (x)
+    (syntax-case x ()
+      ((_ error-convention (conv ...) name (arg ...) res)
+       (with-syntax (((t ...) (generate-temporaries #'(arg ...))))
+         #'(let ((p (foreign-procedure error-convention conv ... name (arg ...) res)))
+             (if sa-native-error-in-tc-u?
+                 (lambda (t ...)
+                   (call-with-values (lambda () (p t ...))
+                     (lambda (r e) (sa-native-error-clear-tc-u!) (values r e))))
+                 p)))))))
 
 ;; (sa-foreign-procedure-blocking name args res) -> foreign procedure
 ;; SYNTAX: like sa-foreign-procedure, but the call is __collect_safe — a blocking
