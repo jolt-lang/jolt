@@ -580,6 +580,34 @@
 ;; length — to locate and register the boot, so a boot that itself contains the
 ;; magic bytes can't be mistaken for the frame.
 (define jolt-payload-magic (string->utf8 "JOLTBOOT"))
+
+;; The same frame, with the boot streamed from `boot-path` onto the end of the
+;; file in `chunk`-sized pieces (1 MiB by default). jolt-append-payload! read the
+;; stub back and took the boot as one bytevector, which get-bytevector-all grows
+;; by appending blocks: on top of a build's live heap that was enough to pass
+;; the default heap ceiling on a mid-sized app.
+(define jolt-append-payload-file!
+  (case-lambda
+    ((path boot-path) (jolt-append-payload-file! path boot-path 1048576))
+    ((path boot-path chunk)
+     (let ((buf (make-bytevector chunk))
+           (lb (make-bytevector 8 0)))
+       (with-port (open-file-output-port path (file-options no-fail no-truncate append)
+                                         (buffer-mode block))
+         (lambda (out)
+           (let ((total
+                  (with-port (open-file-input-port boot-path)
+                    (lambda (in)
+                      (let loop ((total 0))
+                        (let ((n (get-bytevector-n! in buf 0 chunk)))
+                          (if (eof-object? n)
+                              total
+                              (begin (put-bytevector out buf 0 n)
+                                     (loop (+ total n))))))))))
+             (bytevector-u64-set! lb 0 total (endianness little))
+             (put-bytevector out lb)
+             (put-bytevector out jolt-payload-magic))))))))
+
 (define (jolt-append-payload! path boot-bv)
   (let* ((head (read-file-bytes path))           ; the stub bytes already written
          (lb (make-bytevector 8 0)))
