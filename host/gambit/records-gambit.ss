@@ -3708,6 +3708,28 @@
        jolt-nil)
       (else (throw-jvm 'UnsupportedOperationException "")))))
 
+(define (jolt-dot-equals obj o)
+  (if (and (or (jrec-record? obj) (jrec-record? o))
+           (rd-java-map? obj)
+           (rd-java-map? o))
+      (rd-map-equals? obj o)
+      (if (jolt= obj o) #t #f)))
+
+(define (rd-java-map? x)
+  (jolt-truthy?
+    (instance-check (jolt-symbol #f "java.util.Map") x)))
+
+(define (rd-map-equals? m o)
+  (and (= (jolt-count m) (jolt-count o))
+       (let loop ((s (jolt-seq m)))
+         (or (jolt-nil? s)
+             (let* ((e (jolt-first s)) (k (jolt-nth e 0 jolt-nil)))
+               (and (jolt-truthy? (jolt-contains? o k))
+                    (jolt=2
+                      (jolt-nth e 1 jolt-nil)
+                      (jolt-get o k jolt-nil))
+                    (loop (jolt-next s))))))))
+
 (define (record-method-dispatch-base obj method-name
          rest-args)
   (let ((rest (method-rest-args->list rest-args)))
@@ -3785,7 +3807,7 @@
            (jolt-java-hashcode obj)
            (jolt-hash obj)))
       ((string=? method-name "equals")
-       (and (pair? rest) (if (jolt= obj (car rest)) #t #f)))
+       (and (pair? rest) (jolt-dot-equals obj (car rest))))
       ((string=? method-name "__methodImplCache") jolt-nil)
       ((jrec? obj)
        (let ((boxed (dot-coll-method obj method-name rest)))

@@ -291,6 +291,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   printed `()` where the JVM prints `#`, and one whose elements throw threw
   where the JVM, never asking for them, prints `#`:
   `(binding [*print-level* 1] (pr-str [(map #(/ 1 %) [0])]))` is `"[#]"`.
+- **`nth` with a not-found answers it for a negative index on any type, and
+  walks a queue.** `RT.nthFrom` tests a negative index before the type, so
+  `(nth {:a 1} -1 :nf)` is `:nf` and a lazy seq is not realized; jolt threw
+  "nth not supported" or forced the seq. A `PersistentQueue`, like any other
+  sequential collection, is walked to the index; jolt refused it.
+- **An array's `#object` class name is quoted only when printing readably.**
+  Clojure's `print-object` writes it with `print-method`, so `print` and a
+  `pr` under `*print-readably* false` show `#object[[Ljava.lang.String; …`;
+  jolt quoted it every time.
+- **`(partition 0 coll)` answers empty seqs, not nils.** Each partition is
+  `(doall (take 0 s))`, an empty seq that prints `()` and is `seq?`; jolt
+  answered nil for it.
+- **`.equals` between a record and a map compares their entries alone.** A
+  defrecord's `.equals`, like a map's, is `APersistentMap.mapEquals`, so
+  `(.equals (->R 1 2) {:a 1 :b 2})` is true, either way round, and so is a
+  record of another type with the same fields; only `=` compares the record's
+  type. jolt answered false for all of them.
 - **`rest` of an empty list keeps its metadata.** The empty list's `more()` is
   the list itself, so `(meta (rest (with-meta () {:m 1})))` is `{:m 1}` on the
   JVM. jolt answered a fresh empty list and nil.
