@@ -94,8 +94,58 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   nothing, as the global one usually is, it no longer asks it about each of a
   class's supers. Printing and `assert` call it on every class they meet: a
   cold rewrite-clj load spends about 200 ms less there.
+- **A straight-line `assoc` chain copies its map once.** `(-> m (assoc :a x)
+  (assoc :b y))` compiles to one multi-pair `assoc` when every key is a
+  distinct keyword, fixnum or char literal: 2.1x to 3.2x faster on a small
+  map, 6.7x when the map starts as `nil`. A map the compiler can see is built
+  from literal keys needs no check. Any other receiver is tested once on entry,
+  and a hash map, record, sorted map or custom type takes the original steps,
+  each at its original place. Operands still run once, in source order.
+- **Sibling `assoc-in` chains moved to the same compiler pass.** Nested
+  `assoc-in` calls whose literal paths have one length now descend once and
+  rebuild each shared ancestor once, through ordinary `get` and `assoc`. Path
+  keys may be keyword, fixnum or char literals or locals, the paths may fork
+  at any depth, and the values may be any expression (before, each had to be
+  a local or a constant): 1.15x to 1.3x faster than the fusion this replaces,
+  and 4.3x for a chain with call values, which did not fuse before. A guard
+  at entry checks the `assoc-in` root and every map on the paths. A miss runs
+  the original calls in place. The guarded runtime walk in
+  `host/chez/assoc-in.ss` is gone. String, symbol and UUID keys no longer
+  fuse, and a hash map on the path is about 18% slower than the old walk
+  (580ns vs 490ns), still 1.6x faster than unfused.
+- **Mixed `assoc`/`dissoc`/`update` chains fuse too.** A chain such as
+  `(-> db (assoc :loading? false) (update :count inc) (dissoc :error))` on
+  distinct literal keys lands as one multi-pair `assoc` and one multi-key
+  `dissoc`. Each updater still runs at its own step, on the original map's
+  value: 1.5x for that shape, 2.3x for a four-step chain with two updates,
+  1.4x with an updater that is a closure. A chain fuses only when that makes
+  fewer copies, so a lone `dissoc`/`assoc` pair stays as written. `update`'s
+  root is read once at entry, the JVM's order; a redefined `update` takes
+  the original calls. Chains threaded through single-use `let` bindings
+  (`(let [a (assoc m :x 1) b (assoc a :y 2)] ...)`) fuse the same way.
+- `assoc` with two to four key/value pairs, `dissoc` with two to four keys and
+  `conj` with two or three elements make one copy instead of one per pair, key
+  or element. The `assoc` and `dissoc` paths apply to a small map with keyword,
+  fixnum or char keys, where a four-pair `assoc` of new keys goes from 160ns to
+  36ns and a two-key `dissoc` from 68ns to 25ns; the `conj` path applies to a
+  vector with room in its tail (two elements, 52ns to 16ns). Other receivers
+  and key types take the same path as before. Appending to a vector's tail or
+  an array map's slots is a block copy, which also speeds up chained
+  single-pair `assoc` (four chained new keys, 162ns to 104ns).
 
 ### Fixed
+
+- **File permissions, owner and attributes work on Intel macOS.** The plain
+  `stat`, `lstat` and `fstat` symbols fill the legacy 32-bit-inode struct
+  there, which the layout check did not recognise, so
+  `getPosixFilePermissions`, `getOwner` and the attribute readers refused with
+  "unverified struct stat layout". They now bind the `$INODE64` entries
+  (#1991).
+- **The heap stays under a small `JOLT_MAX_HEAP`.** The collector counted the
+  boot image twice in its copy bound and estimated a growth collection's copy
+  from the last live set, so tight mode came on ~96MB early and a copying
+  collection could peak about 45MB over a 196m ceiling. The copy is now
+  bounded by the heap in use (#1961).
 
 - **`cl-format` has `~P`, `~E`, `~G` and English `~R`.** Plural, exponential
   and general float directives were undefined, and `~R` / `~:R` without a
@@ -703,37 +753,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   gives equal values, but a map built by a loop over fixed keyword keys may be
   a fresh object on the second exit. That loop rewrite no longer allocates a
   memo box on every write that changes a field.
-
-### Performance
-
-- **A straight-line `assoc` chain copies its map once.** `(-> m (assoc :a x)
-  (assoc :b y))` compiles to one multi-pair `assoc` when every key is a
-  distinct keyword, fixnum or char literal: 2.1x to 3.2x faster on a small
-  map, 6.7x when the map starts as `nil`. A map the compiler can see is built
-  from literal keys needs no check. Any other receiver is tested once on entry,
-  and a hash map, record, sorted map or custom type takes the original steps,
-  each at its original place. Operands still run once, in source order.
-- **Sibling `assoc-in` chains moved to the same compiler pass.** Nested
-  `assoc-in` calls whose literal paths have one length now descend once and
-  rebuild each shared ancestor once, through ordinary `get` and `assoc`. Path
-  keys may be keyword, fixnum or char literals or locals, the paths may fork
-  at any depth, and the values may be any expression (before, each had to be
-  a local or a constant): 1.15x to 1.3x faster than the fusion this replaces,
-  and 4.3x for a chain with call values, which did not fuse before. A guard
-  at entry checks the `assoc-in` root and every map on the paths. A miss runs
-  the original calls in place. The guarded runtime walk in
-  `host/chez/assoc-in.ss` is gone. String, symbol and UUID keys no longer
-  fuse, and a hash map on the path is about 18% slower than the old walk
-  (580ns vs 490ns), still 1.6x faster than unfused.
-- **Mixed `assoc`/`dissoc`/`update` chains fuse too.** A chain such as
-  `(-> db (assoc :loading? false) (update :count inc) (dissoc :error))` on
-  distinct literal keys lands as one multi-pair `assoc` and one multi-key
-  `dissoc`. Each updater still runs at its own step, on the original map's
-  value: 1.5x for that shape, 2.3x for a four-step chain with two updates,
-  1.4x with an updater that is a closure. A chain fuses only when that makes
-  fewer copies, so a lone `dissoc`/`assoc` pair stays as written. `update`'s
-  root is read once at entry, the JVM's order; a redefined `update` takes
-  the original calls.
 
 ## [0.8.32] - 2026-11-29
 
@@ -1347,15 +1366,6 @@ and overload choice as the JVM compiler and Reflector work them out, the JDK 21
 
 ### Performance
 
-- `assoc` with two to four key/value pairs, `dissoc` with two to four keys and
-  `conj` with two or three elements make one copy instead of one per pair, key
-  or element. The `assoc` and `dissoc` paths apply to a small map with keyword,
-  fixnum or char keys, where a four-pair `assoc` of new keys goes from 160ns to
-  36ns and a two-key `dissoc` from 68ns to 25ns; the `conj` path applies to a
-  vector with room in its tail (two elements, 52ns to 16ns). Other receivers
-  and key types take the same path as before. Appending to a vector's tail or
-  an array map's slots is a block copy, which also speeds up chained
-  single-pair `assoc` (four chained new keys, 162ns to 104ns).
 - A native region's fast copy drops the bounds check on an index bounded by a
   long parameter (`(< i m)`, guarded once at entry by `m` against the array's
   length), by another array parameter's length, or by a length minus a
