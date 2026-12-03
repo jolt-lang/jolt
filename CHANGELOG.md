@@ -97,6 +97,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A slow fsync no longer stops every thread at the next collection.**
+  `FileChannel.force` and `StandardOpenOption/SYNC` writes called fsync as a
+  plain foreign call, so the thread stayed active for the stop-the-world
+  collector until the fsync returned, and a collection any other thread asked
+  for in that time waited for it. A fiber forcing a channel parked as designed,
+  but its carrier and the main thread waited in the collection instead, so the
+  fibers queued behind it ran only once the fsync was over. fsync is now
+  collect-safe.
+
 - **Compiled code's locals stay clear of runtime macros on the Gambit target.**
   Gambit's `syntax-rules` is unhygienic, and its boot expands the Chez
   runtime's macros in the same unit as the compiled seed. Where a runtime macro

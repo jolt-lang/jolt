@@ -1491,7 +1491,16 @@
 
 ;; SYNC / DSYNC: every write reaches the device before it returns, as the JDK
 ;; opens with O_SYNC / O_DSYNC — here an unbuffered port whose writes fsync.
-(define c-fsync (jolt-foreign-proc-safe "fsync" '(int) 'int))
+;;
+;; Collect-safe: an fsync can wait on the device for hundreds of milliseconds,
+;; and a plain foreign call keeps its thread active for the stop-the-world
+;; collector the whole time, so a collection any other thread asked for in that
+;; window stopped EVERY thread until the fsync returned. That undid
+;; fc-force-offloaded (the forcing fiber parked, but its carrier and the main
+;; thread waited in the rendezvous instead) and stalled the process once per
+;; SYNC write. fsync takes only a descriptor, so nothing C reads can move while
+;; the thread is deactivated. fiber-force-test.ss checks the binding.
+(define c-fsync (jolt-foreign-proc-blocking "fsync" '(int) 'int))
 (define (nio-sync-port port fp opt)
   (let ((fd (and c-fsync (guard (_ (#t #f)) (port-file-descriptor port)))))
     (unless fd

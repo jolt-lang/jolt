@@ -73,19 +73,27 @@
 (define fsync-start #f)
 (define fsync-end #f)
 ;; The slow fsync lasts at least slow-ms and then until the fiber behind it has
-;; finished, up to a 10 s ceiling. A fixed 400 ms window failed when starting
-;; the behind fiber on a loaded runner took the whole window (it finished 405 ms
-;; in) with the carrier free all along. Waiting on the fiber makes the check the
-;; property itself: with the carrier held the behind fiber cannot finish until
-;; the fsync gives up at the ceiling, so it still finishes after the fsync ends.
+;; finished, up to a 10 s ceiling: with the carrier held the behind fiber cannot
+;; finish until the fsync gives up, so it still finishes after the fsync ends.
+;;
+;; It waits the way the real call does. c-fsync runs inside io-call+errno, with
+;; interrupts disabled, and the real binding is collect-safe: its thread is
+;; deactivated for the syscall, so a collection another thread asks for goes
+;; ahead. A fake that waited in Scheme (Chez sleep) held every collection for
+;; the whole fake fsync instead -- the carrier and the main thread stopped in the
+;; rendezvous, and the queued fiber ran only once the fsync was over (405-419 ms
+;; into a 400 ms one, 10 s into the ceiling). So the fake naps through a
+;; collect-safe usleep, and between naps reads a flag and the clock only.
 (define behind-done #f)
 (define ceiling-ms 10000)
+(define safe-nap (jolt-foreign-proc-blocking "usleep" '(unsigned-32) 'int))
+(define (nap ms) (safe-nap (* ms 1000)))
 (set! c-fsync (lambda (fd)
                 (set! fsync-start (wall-ms))
-                (pause slow-ms)
+                (nap slow-ms)
                 (let wait ()
                   (when (and (not behind-done) (< (- (wall-ms) fsync-start) ceiling-ms))
-                    (pause 5) (wait)))
+                    (nap 5) (wait)))
                 (set! fsync-end (wall-ms))
                 (real-fsync fd)))
 (ev (format "(def fch (open-w ~s))" (path "c")))
@@ -96,6 +104,12 @@
 (let wait ((n 0))                     ; until the forcing fiber is inside the fsync
   (when (and (not fsync-start) (< n 1000)) (pause 5) (wait (+ n 1))))
 (define behind (ev "(start-behind)"))
+;; A collection asked for while the fsync is in progress must not wait for it to
+;; end. collect-rendezvous is how an allocation-triggered collection gathers the
+;; threads; sa-gc-collect is no probe here, since without jolt's collect handler
+;; (gate-boot installs none) it gives up after ~100 ms instead of waiting.
+(collect-rendezvous)
+(define gc-done-at (wall-ms))
 (define behind-at (jolt-async-take behind))
 (set! behind-done #t)
 (ok "2a. the forcing fiber reached the fsync" (number? fsync-start))
@@ -105,6 +119,22 @@
          (or (not fsync-end) (< behind-at fsync-end))))
 (ok "2c. the force still answers" (equal? (jolt-pr-str (jolt-async-take forcing)) ":forced"))
 (ok "2d. and took the fsync's time" (and fsync-end (>= (- fsync-end fsync-start) slow-ms)))
+(ok (format "2e. a collection asked for during the fsync finished ~ams in, before it ended"
+            (and fsync-start (- gc-done-at fsync-start)))
+    (and fsync-end (< gc-done-at fsync-end)))
+;; The fake above stands in for c-fsync, so it cannot see how the real one is
+;; bound. A plain binding (jolt-foreign-proc-safe) brings the stall back on every
+;; real slow fsync, so the binding is read from the source.
+(define (file->string f) (call-with-input-file f get-string-all))
+(define (string-index-of hay needle)
+  (let ((n (string-length hay)) (m (string-length needle)))
+    (let loop ((i 0))
+      (cond ((> (+ i m) n) #f)
+            ((string=? (substring hay i (+ i m)) needle) i)
+            (else (loop (+ i 1)))))))
+(ok "2f. c-fsync is bound collect-safe (jolt-foreign-proc-blocking)"
+    (let ((src (file->string "host/chez/java/nio-file.ss")))
+      (and (string-index-of src "(define c-fsync (jolt-foreign-proc-blocking \"fsync\"") #t)))
 
 ;; --- 3. close during a force ------------------------------------------------------
 (printf "\n== 3. a close while a force is in flight ==\n")
