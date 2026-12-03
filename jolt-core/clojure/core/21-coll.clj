@@ -226,8 +226,8 @@
         trace-of (fn [t] (if (instance-check Throwable t) (.getStackTrace t) []))
         entry (fn [t]
                 (let [c (class t)
-                      m {:type (symbol (if (string? c) c (.getName c)))
-                         :message (msg-of t)}
+                      m {:type (symbol (if (string? c) c (.getName c)))}
+                      m (let [msg (msg-of t)] (if msg (assoc m :message msg) m))
                       m (let [d (ex-data t)] (if d (assoc m :data d) m))
                       st (trace-of t)]
                   (if (pos? (count st)) (assoc m :at (ste-vec (first st))) m)))

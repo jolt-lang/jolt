@@ -765,12 +765,15 @@
     ((symbol-t? m) (jolt-hash-map rdr-kw-tag m))
     ((string? m) (jolt-hash-map rdr-kw-tag m))
     ;; ^[long String] -> {:param-tags [long String]} (Clojure 1.12)
-    ((pvec? m) (jolt-hash-map rdr-kw-param-tags m))
+    ;; EdnReader has no vector branch: ^[...] there is the read error below.
+    ((and (pvec? m) (not (rdr-edn-mode))) (jolt-hash-map rdr-kw-param-tags m))
     ((and (pmap? m) (not (rdr-set-form? m)) (not (rdr-tagged-form? m))) m)
     ((rdr-scan-mode) (jolt-hash-map rdr-kw-tag m))
     (else (rdr-error-here* "java.lang.IllegalArgumentException"
                            (keyword "read" "invalid-metadata")
-                           "Metadata must be Symbol,Keyword,String,Vector or Map"))))
+                           (if (rdr-edn-mode)
+                               "Metadata must be Symbol,Keyword,String or Map"
+                               "Metadata must be Symbol,Keyword,String,Vector or Map")))))
 
 (define (rdr-merge-meta old new)
   (if (pmap? old)

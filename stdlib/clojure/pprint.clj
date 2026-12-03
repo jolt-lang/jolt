@@ -1332,9 +1332,9 @@ exactly equivalent to (pprint *1)."
            remainder (next parts)]
       (if (nil? remainder)
         (str (apply str (interpose ", " acc))
-             (when (and (not (empty? this)) (not (empty? acc))) ", ")
+             (when (and (seq this) (seq acc)) ", ")
              this
-             (when (and (not (empty? this)) (pos? (+ pos offset)))
+             (when (and (seq this) (pos? (+ pos offset)))
                (str " " (nth english-scale-numbers (+ pos offset)))))
         (recur (if (empty? this)
                  acc
@@ -1394,9 +1394,9 @@ exactly equivalent to (pprint *1)."
                 tail-str (format-simple-ordinal (last parts))]
             (print (str (when (neg? arg) "minus ")
                         (cond
-                          (and (not (empty? head-str)) (not (empty? tail-str)))
+                          (and (seq head-str) (seq tail-str))
                           (str head-str ", " tail-str)
-                          (not (empty? head-str)) (str head-str "th")
+                          (seq head-str) (str head-str "th")
                           :else tail-str))))
           (do (english-fallback-integer arg)
               ;; not-teens is always true in the reference, kept for parity

@@ -124,6 +124,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   inside `.` and `new` forms the cheap way, as it did for the sugar. A qualified
   ctor head (`other.ns/Name.`) is left alone; see known-divergences. (#2035)
 
+- **`clojure.edn` refuses `^[...]` metadata** with EdnReader's message, which
+  does not list Vector; only the full reader takes it as `:param-tags`.
+  `Throwable->map` leaves `:message` out of a `:via` entry whose throwable has
+  none, as the reference does. Eval'd `+` and `-` on Gambit take the same
+  double path as compiled code, so `(eval '(+ 0 -0.0))` is `0.0` there too.
+
 - **Minor divergences from the differential fuzzer (#2045).**
   - An array map's seq is `counted?`, as `PersistentArrayMap$Seq` is, so
     `(counted? (drop 1 {:a 1 :b 2}))` is true.
