@@ -987,7 +987,8 @@
 (define (jolt-rest x)
   (let ((s (jolt-seq x)))
     (cond
-      ((jolt-nil? s) jolt-empty-list)
+      ;; the empty list's more() is the list itself, so its meta stays
+      ((jolt-nil? s) (if (empty-list-t? x) x jolt-empty-list))
       ;; A cvec cell's tail is already realized, so rest hands it back directly
       ;; rather than wrapping a lazy-seq around a value that is simply present.
       ;; force? #f is the whole point: at a chunk boundary this returns the

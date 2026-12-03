@@ -291,6 +291,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   printed `()` where the JVM prints `#`, and one whose elements throw threw
   where the JVM, never asking for them, prints `#`:
   `(binding [*print-level* 1] (pr-str [(map #(/ 1 %) [0])]))` is `"[#]"`.
+- **`rest` of an empty list keeps its metadata.** The empty list's `more()` is
+  the list itself, so `(meta (rest (with-meta () {:m 1})))` is `{:m 1}` on the
+  JVM. jolt answered a fresh empty list and nil.
 
 - **`clojure.data/diff` consults a type's own `EqualityPartition` and `Diff`.**
   `clojure.data` partitioned and diffed through plain functions, so a deftype

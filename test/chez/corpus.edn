@@ -3124,6 +3124,7 @@
   {:suite "metadata / clojure.edn preserves meta" :label "edn map meta" :expected "{:m true}" :actual "(do (require (quote [clojure.edn :as e1])) (meta (e1/read-string \"^:m {:a 1}\")))" :portability :common}
   {:suite "metadata / clojure.edn preserves meta" :label "edn set meta" :expected "{:s true}" :actual "(do (require (quote [clojure.edn :as e1])) (meta (e1/read-string \"^:s #{1}\")))" :portability :common}
   {:suite "metadata / collection ops preserve meta" :label "empty keeps vector meta" :expected "{:k 9}" :actual "(meta (empty (with-meta [1] {:k 9})))" :portability :common}
+  {:suite "metadata / collection ops preserve meta" :label "rest of an empty list is the list itself, meta and all" :expected "[{:m 1} nil nil]" :actual "[(meta (rest (with-meta () {:m 1}))) (meta (rest (with-meta '(1) {:m 1}))) (meta (rest (with-meta [] {:m 1})))]" :portability :common}
   {:suite "metadata / collection ops preserve meta" :label "empty keeps map meta" :expected "{:k 9}" :actual "(meta (empty (with-meta {:a 1} {:k 9})))" :portability :common}
   {:suite "metadata / collection ops preserve meta" :label "empty keeps set meta" :expected "{:k 9}" :actual "(meta (empty (with-meta #{1} {:k 9})))" :portability :common}
   {:suite "metadata / collection ops preserve meta" :label "empty keeps list meta" :expected "{:k 9}" :actual "(meta (empty (with-meta (list 1) {:k 9})))" :portability :common}
