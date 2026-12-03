@@ -7316,6 +7316,7 @@
   {:suite "conformance / hasheq" :label "hash bigint -2^63-1" :expected "2147483647" :actual "(hash -9223372036854775809N)" :portability :common}
   {:suite "conformance / hasheq" :label "hash bigint 10^99" :expected "838100522" :actual "(hash 1000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000N)" :portability :common}
   {:suite "conformance / hasheq" :label "hash bigint 5N equals hash 5" :expected "true" :actual "(= (hash 5N) (hash 5))" :portability :common}
+  {:suite "conformance / hasheq" :label "a BigDecimal hashes with its trailing zeros stripped, every zero alike" :expected "[29 29 30 0 0 466 true]" :actual "[(hash 100.00M) (hash 1E+2M) (hash 10M) (hash 0E+1M) (hash 0.00M) (hash 1.50M) (= (hash 100M) (hash 1E+2M))]" :portability :common}
   ;; ============================================================================
   ;; conformance / hamt-order — JVM PersistentHashMap/HashSet iteration order (Stage 2)
   ;; ============================================================================

@@ -261,6 +261,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`bigint` and `biginteger` take a BigDecimal.** Both threw "truncate: 1M is
   not a real number" for any BigDecimal. They now truncate it toward zero, as
   `BigDecimal.toBigInteger` does: `(bigint -2.5M)` is `-2`.
+- **A BigDecimal hashes as Clojure hashes it.** `hash` stripped trailing zeros
+  only down to scale 0, so `(hash 100M)` was 3100 where the JVM, whose
+  `stripTrailingZeros` gives `1E+2`, answers 29, and a zero hashed by its scale.
+  Stripping now continues below scale 0 and every zero hashes as
+  `BigDecimal.ZERO`. Equal values already hashed alike; this makes them hash as
+  on the JVM, which is what hash-collection iteration order follows.
 
 - **`clojure.data/diff` consults a type's own `EqualityPartition` and `Diff`.**
   `clojure.data` partitioned and diffed through plain functions, so a deftype
