@@ -109,6 +109,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Lists, vectors, maps and sets also print their metadata under
   `*print-meta*`, as the reference's `pprint-meta` does.
 
+- **`^[...]` reads as `:param-tags`.** `^[long String] x` carried
+  `{:tag [long String]}`, so `Class/.method` and `Class/new` method values never
+  saw their param-tags and always took the variadic reflective path. Metadata
+  that is not a symbol, keyword, string, vector or map (`^1 x`, `^#{a} x`) is
+  now the JVM's read error instead of becoming a `:tag`. (#2037)
+
+- **`macroexpand-1` desugars the interop shorthands.** `(.foo x 1)` expands to
+  `(. x foo 1)`, `(.-f x)` to `(. x -f)` and `(Foo. 1 2)` to `(new Foo 1 2)`, as
+  `Compiler.macroexpand1` does, so `macroexpand` and
+  `clojure.walk/macroexpand-all` hand back only `.` and `new`. A class target is
+  wrapped in `identity` so the call stays an instance call on the Class, and
+  `(.a)` throws "Malformed member expression". The `go` pass rewrites parks
+  inside `.` and `new` forms the cheap way, as it did for the sugar. A qualified
+  ctor head (`other.ns/Name.`) is left alone; see known-divergences. (#2035)
+
 - **A `binding` of `*out*` inside `with-out-str` holds across a fiber's
   preemption.** The capture pushed its own `*out*` frame again each time a
   preempted fiber resumed in it, so from the next quantum on the body's writer

@@ -72,6 +72,19 @@
            :jvm "\"user$evalN$fn__N$G__N__N\""
            :jolt "\"user$kd_pfc\""}
    :note "Every other fn's class follows the JVM's Compiler naming; only the counters differ there (the :prose entry on generated class names)."}
+  ;; A namespace-qualified constructor head. Compiler.macroexpand1 desugars
+  ;; (Name. …) from the symbol's NAME alone, so (other.ns/Name. 1) becomes
+  ;; (new Name 1) and the namespace is dropped. jolt reads that head as the
+  ;; deftype Name of other.ns (sci's types/Reified. and friends), which (new Name
+  ;; …) would no longer name, so macroexpand leaves it as written.
+  {:category :host-model
+   :behavior "(macroexpand-1 '(other.ns/Name. 1))"
+   :jvm "(new Name 1), the namespace dropped"
+   :jolt "unchanged, since jolt constructs other.ns's deftype from it"
+   :check {:expr "(macroexpand-1 (quote (kd.other/Thing. 1)))"
+           :jvm "(new Thing 1)"
+           :jolt "(kd.other/Thing. 1)"}
+   :note "Unqualified (Name. …) desugars to (new Name …) on both (host/chez/natives-reader.ss nr-desugar-interop)."}
   ;; The JVM checks core macro calls against clojure.core.specs.alpha before
   ;; expanding them; jolt carries no macro specs. A malformed call still fails at
   ;; compile time on both -- (let [x] 1), (for [] 1), (doseq [x] 1) -- but with
