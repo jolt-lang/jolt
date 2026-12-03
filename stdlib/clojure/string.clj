@@ -97,8 +97,11 @@
    ;; Java Pattern.split semantics: limit > 0 caps the parts (trailing empties
    ;; kept); limit < 0 splits fully and keeps trailing empties; limit 0 (the
    ;; default) splits fully then drops trailing empty strings — but a no-match
-   ;; result ([input], the only 1-element case) is returned as-is.
-   (let [parts (vec (str-split re s (if (pos? limit) limit nil)))]
+   ;; result ([input], the only 1-element case) is returned as-is. The limit is
+   ;; an int parameter, so every limit goes through RT.intCast first: 0.5 is 0,
+   ;; and a long past the int range is "integer overflow" whatever its sign.
+   (let [limit (int limit)
+         parts (vec (str-split re s (if (pos? limit) limit nil)))]
      (if (and (zero? limit) (> (count parts) 1))
        (loop [v parts] (if (and (seq v) (= "" (peek v))) (recur (pop v)) v))
        parts)))

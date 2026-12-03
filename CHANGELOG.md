@@ -97,6 +97,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Minor divergences from the differential fuzzer (#2045).**
+  - An array map's seq is `counted?`, as `PersistentArrayMap$Seq` is, so
+    `(counted? (drop 1 {:a 1 :b 2}))` is true.
+  - `nth` past the end of a vector, list or seq, `assoc` past the end of a
+    vector or transient and a bad `subvec` range throw
+    `IndexOutOfBoundsException` with no message, as the JVM's bare
+    constructor does. jolt wrote "index out of bounds".
+  - `defonce` of a name that already has a root answers nil.
+  - `find-var` in a namespace that does not exist throws
+    IllegalArgumentException "No such namespace: …"; it answered nil.
+  - `defrecord` answers the record class, as `deftype` does, not a var.
+  - `clojure.string/split` casts every limit through `int`: a negative one
+    past the int range is "integer overflow" and a fractional one truncates
+    (0.5 is limit 0).
+  - `sequence`, and an eduction read as a seq, complete the transducer with
+    nil after a reduced step, as `TransformerIterator` does, so
+    `(sequence (comp (halt-when p) (partition-by f)) xs)` flushes the last
+    partition.
+  - `vec` of an eduction that halts answers the elements conjoined before the
+    halt, as `PersistentVector.create(IReduceInit)` does. It threw "persistent!:
+    not a transient".
+  - Documented the rest: a fn comparator's `intValue` wrap, `*print-dup*` of a
+    sorted map entry, `(abs Long/MIN_VALUE)`, a long literal past the int range
+    stored into an int array, the short array store, and the message of `nth`
+    on an array.
+
 - **A `binding` of `*out*` inside `with-out-str` holds across a fiber's
   preemption.** The capture pushed its own `*out*` frame again each time a
   preempted fiber resumed in it, so from the next quantum on the body's writer

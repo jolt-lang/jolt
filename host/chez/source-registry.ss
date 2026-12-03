@@ -1775,8 +1775,12 @@
           (let ((cn (jolt-ex-info-record-class-name v)))
             (unless (member cn '("clojure.lang.ExceptionInfo" "java.lang.Exception"))
               (display " (" port) (display (last-dot cn) port) (display ")" port)))
-          (display ": " port)
-          (display (jolt-str-render-one (jolt-ex-info-record-message v)) port)
+          ;; a throwable with no message (the JVM's bare IndexOutOfBoundsException())
+          ;; ends the headline at its class rather than at a dangling ": "
+          (let ((msg (jolt-ex-info-record-message v)))
+            (unless (jolt-nil? msg)
+              (display ": " port)
+              (display (jolt-str-render-one msg) port)))
           (newline port)
           ;; The USER's ex-data, never jolt's. A diagnostic's position and kind
           ;; live in the :jolt.error namespace and are machinery: printing them
