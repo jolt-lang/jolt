@@ -965,6 +965,7 @@
         jolt-nil)))
 ;; record + protocol-method shapes for the inference, from the runtime registries
 ;; (records.ss) populated as deftype/defprotocol forms load.
+(define (hc-record-field-kw? kw) (chez-record-field-kw? kw))
 (define (hc-record-shapes ctx) (chez-record-shapes-map))
 (define (hc-protocol-methods ctx) (chez-protocol-methods-map))
 ;; Do the optimizing passes run at all? On for every build that is not --dev,
@@ -1416,6 +1417,7 @@
   (def-var! "jolt.host" "record-value-tag" hc-record-value-tag)
   (def-var! "jolt.host" "record-ctor-key" hc-record-ctor-key)
   (def-var! "jolt.host" "deftype-ctor-class" hc-deftype-ctor-class)
+  (def-var! "jolt.host" "record-field-kw?" hc-record-field-kw?)
   (def-var! "jolt.host" "record-shapes" hc-record-shapes)
   (def-var! "jolt.host" "protocol-methods" hc-protocol-methods)
   (def-var! "jolt.host" "inline-enabled?" hc-inline-enabled?)

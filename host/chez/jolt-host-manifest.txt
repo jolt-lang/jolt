@@ -266,6 +266,7 @@ read-all-stdin
 real-nanos
 rec-type?
 record-ctor-key
+record-field-kw?
 record-shapes
 record-type?
 record-value-tag
