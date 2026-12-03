@@ -97,6 +97,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A `binding` of `*out*` inside `with-out-str` holds across a fiber's
+  preemption.** The capture pushed its own `*out*` frame again each time a
+  preempted fiber resumed in it, so from the next quantum on the body's writer
+  lost to the capture. `cl-format`'s `~S` on a fiber, which prints under a
+  binding of its own, returned an empty string and wrote its text into the
+  enclosing capture.
+
 - **`nth` on an empty lazy seq throws.** `(nth (filter odd? [2]) 0)` answered
   `nil`, as if the seq were `nil`; an empty lazy seq is still sequential, so
   the JVM walks it and throws `IndexOutOfBoundsException`.

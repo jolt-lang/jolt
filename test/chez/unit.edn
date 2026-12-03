@@ -1963,6 +1963,13 @@
   ;; pprint and (cl-format true ...) print to a Writer bound to *out*, as on the JVM,
   ;; and nothing reaches the port underneath it (the outer with-out-str stays empty)
   {:suite "pprint-writer" :expr "(do (require 'clojure.pprint) (let [sw (java.io.StringWriter.)] [(with-out-str (binding [*out* sw] (clojure.pprint/pprint {:a 1}))) (str sw)]))" :expected "[\"\" \"{:a 1}\\n\"]"}
+  ;; with-out-str pushes its *out* frame once. As a dynamic-wind before-thunk it
+  ;; was pushed again each time a preempted fiber resumed inside the capture, so a
+  ;; binding of *out* made in the body lost to the stale frame from the fiber's
+  ;; next quantum on: the body's own writer, and cl-format's ~S (a pr-str under
+  ;; cl-format's binding), wrote into the enclosing capture instead.
+  {:suite "with-out-str / fibers" :label "a binding of *out* inside with-out-str survives a preemption on a fiber" :expr "(do (require (quote jolt.fibers)) (try (jolt.fibers/set-preempt-ticks! 1000) (jolt.fibers/join (jolt.fibers/spawn (fn [] (let [w (java.io.StringWriter.) same (atom nil)] [(with-out-str (binding [*out* w] (loop [i 0] (when (< i 400000) (recur (inc i)))) (reset! same (identical? *out* w)) (print \"in\")) (print \"out\")) @same (str w)])))) (finally (jolt.fibers/set-preempt-ticks! nil))))" :expected "[\"out\" true \"in\"]"}
+  {:suite "with-out-str / fibers" :label "cl-format ~s on a fiber returns its text when preempted mid-print" :expr "(do (require (quote jolt.fibers) (quote clojure.pprint)) (try (jolt.fibers/set-preempt-ticks! 1000) (jolt.fibers/join (jolt.fibers/spawn (fn [] (with-out-str (print \"x\" (clojure.pprint/cl-format nil \"~s\" (map (fn [x] (loop [i 0] (when (< i 400000) (recur (inc i)))) x) (range 3)))) (print \"|y\"))))) (finally (jolt.fibers/set-preempt-ticks! nil))))" :expected "\"x (0 1 2)|y\""}
   {:suite "pprint-writer" :expr "(do (require 'clojure.pprint) (let [sw (java.io.StringWriter.)] [(with-out-str (binding [*out* sw] (clojure.pprint/cl-format true \"~a!\" 1))) (str sw)]))" :expected "[\"\" \"1!\"]"}
   {:suite "pprint-pp" :expr "(do (require 'clojure.pprint) (binding [*1 {:a 1}] (with-out-str (clojure.pprint/pp))))" :expected "\"{:a 1}\\n\""}
   {:suite "pprint-pp" :expr "(do (require 'clojure.pprint) (macroexpand-1 '(clojure.pprint/pp)))" :expected "(clojure.pprint/pprint clojure.core/*1)"}
