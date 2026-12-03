@@ -459,12 +459,18 @@
 ;; a lazy seq prints as its realized seq — force, then re-dispatch through the
 ;; printer. An empty realized lazy seq is still a sequence, printing "()" (like a
 ;; JVM LazySeq), not "nil" — so (lazy-seq nil) and (rest '(1)) render "()".
+;; Past *print-level* it is "#" before anything is forced, as print-sequential
+;; checks the level first: an empty seq still prints "#", and one whose next
+;; element would throw is never asked for it.
 (register-pr-str-arm! jolt-lazyseq?
-  (lambda (x) (let ((s (jolt-seq x))) (if (jolt-nil? s) "()" (jolt-pr-str s)))))
+  (lambda (x) (if (jolt-print-hash?) "#"
+                  (let ((s (jolt-seq x))) (if (jolt-nil? s) "()" (jolt-pr-str s))))))
 (register-pr-readable-arm! jolt-lazyseq?
-  (lambda (x) (let ((s (jolt-seq x))) (if (jolt-nil? s) "()" (jolt-pr-readable s)))))
+  (lambda (x) (if (jolt-print-hash?) "#"
+                  (let ((s (jolt-seq x))) (if (jolt-nil? s) "()" (jolt-pr-readable s))))))
 (register-pr-stream-arm! jolt-lazyseq?
-  (lambda (p x) (let ((s (jolt-seq x))) (if (jolt-nil? s) (put-string p "()") (pr-to! p s)))))
+  (lambda (p x) (if (jolt-print-hash?) (put-string p "#")
+                    (let ((s (jolt-seq x))) (if (jolt-nil? s) (put-string p "()") (pr-to! p s))))))
 (register-str-render! jolt-lazyseq?
   (lambda (x) (let ((s (jolt-seq x))) (if (jolt-nil? s) "()" (jolt-str-render-one s)))))
 

@@ -286,6 +286,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   over 44 patterns, 22 strings and 7 limits through `clojure.string/split`,
   `Pattern.split` and `String.split`.
 
+- **A lazy seq past `*print-level*` prints `#` without being realized.** The
+  printer forced a lazy seq before looking at the level, so an empty one
+  printed `()` where the JVM prints `#`, and one whose elements throw threw
+  where the JVM, never asking for them, prints `#`:
+  `(binding [*print-level* 1] (pr-str [(map #(/ 1 %) [0])]))` is `"[#]"`.
+
 - **`clojure.data/diff` consults a type's own `EqualityPartition` and `Diff`.**
   `clojure.data` partitioned and diffed through plain functions, so a deftype
   or defrecord implementing those protocols (datahike's DB does) was never
