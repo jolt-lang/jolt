@@ -197,6 +197,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`sort` and `sort-by` keep the collection's metadata.** The reference sorts
   into an array and answers `(with-meta (seq a) (meta coll))`, so
   `(meta (sort (with-meta [2 1] {:m 1})))` is `{:m 1}`. jolt answered nil.
+- **`str` of a sorted map or set quotes the strings inside.** A collection's
+  `str` is its readable form, `(str ["a"])` being `"[\"a\"]"`, but a sorted
+  collection rendered through the scalar renderer: `(str (sorted-map :a "b"))`
+  answered `"{:a b}"`.
+
+- **A sorted map prints with namespace-map syntax.** Under
+  `*print-namespace-maps*`, which the REPL and scripts bind, a map whose keys
+  share one namespace prints as `#:a{:b 1, :c 2}`. Hash and array maps did; a
+  sorted map printed `{:a/b 1, :a/c 2}` through `pr`, `print` and `str` alike.
 
 - **`clojure.data/diff` consults a type's own `EqualityPartition` and `Diff`.**
   `clojure.data` partitioned and diffed through plain functions, so a deftype
