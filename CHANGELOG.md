@@ -165,6 +165,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the raw index: an index of 64 or more answered as if the bit were past the
   word, and a negative one threw. The index is now masked as the shift counts
   of `bit-shift-left` and `bit-shift-right` already were.
+- **BigDecimal `/`, `quot` and `rem` answer at the JVM's scale.** Division gave
+  the exact quotient at its smallest scale, so `(/ 2.50M 0.5M)` was `5M` where
+  `BigDecimal.divide` answers `5.0M`, and `(with-precision 10 (/ 2.50M 0.5M))`
+  kept all ten digits, `5.000000000M`. The quotient now sits at the preferred
+  scale, the dividend's less the divisor's, as near as its digits allow, and a
+  rounded one drops trailing zeros down to it. `quot` is
+  `divideToIntegralValue` (`(quot 7.5M 2)` is `3.0M`, not `3M`) and `rem` is
+  the dividend less `quot` times the divisor, so `(rem 20M 2.0M)` is `0M`. A
+  zero now prints as `BigDecimal.toString` does at any scale, `0E+1` and
+  `0E-10` included, where it printed `0` or a long run of zeros.
+
+- **BigDecimal `-`, unary `-`, `mod` and `quot` round as `Numbers` does under
+  `with-precision`.** `(- a b)` is `a + (negate b)` with the negation itself
+  rounded, so `(with-precision 3 (- 2.675M 2.675M))` is `-0.005M`, not
+  `0.000M`. Unary `-` negates (keeping the scale, `(apply - [1E+2M])` is
+  `-1E+2M`, not `-100M`) and rounds; `mod`'s final add rounds; and `quot` is
+  `divideToIntegralValue(mc)`, which keeps at most the context's digits and
+  throws "Division impossible" when the integer part does not fit.
+
+- **`(with-precision 0 …)` is unlimited precision.** A `MathContext` of
+  precision 0 means exact arithmetic, but jolt rounded every BigDecimal result
+  to no digits at all: `(with-precision 0 (+ 1.5M 1))` was `0E+1M` and
+  `(with-precision 0 (/ 1M 3))` was `0M` where it throws "Non-terminating
+  decimal expansion".
 
 - **`clojure.data/diff` consults a type's own `EqualityPartition` and `Diff`.**
   `clojure.data` partitioned and diffed through plain functions, so a deftype
