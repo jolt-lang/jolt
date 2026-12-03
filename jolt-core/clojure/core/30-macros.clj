@@ -422,9 +422,10 @@
 (defmacro while [test & body]
   `(loop [] (when ~test ~@body (recur))))
 
+;; n goes through long, as the reference's does: (dotimes [i 2.5] …) runs twice.
 (defmacro dotimes [bindings & body]
   (let [i (bindings 0) n (bindings 1)]
-    `(let [n# ~n]
+    `(let [n# (long ~n)]
        (loop [~i 0]
          (when (< ~i n#) ~@body (recur (inc ~i)))))))
 
