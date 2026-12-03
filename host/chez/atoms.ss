@@ -40,6 +40,24 @@
 (define (jolt-iref-state-throw)
   (jolt-throw (jolt-host-throwable "java.lang.IllegalStateException" "Invalid reference state")))
 
+;; Is a thrown value a checked exception: an Exception that is no
+;; RuntimeException. records-interop.ss installs the class-lattice test once
+;; instance-check exists; nothing validates before it loads.
+(define jolt-checked-exception? (lambda (v) #f))
+;; ARef.validate, the one path every reference's validator runs through (atom,
+;; ref, agent, var): a falsey answer is IllegalStateException "Invalid reference
+;; state"; a RuntimeException or Error the validator throws passes through as
+;; itself, and any other Exception becomes that IllegalStateException's cause.
+(define (jolt-validate-with vf v)
+  (unless (jolt-nil? vf)
+    (when (jolt-not
+           (guard (e ((jolt-checked-exception? (jolt-unwrap-throw e))
+                      (jolt-throw (jolt-host-throwable "java.lang.IllegalStateException"
+                                                       "Invalid reference state"
+                                                       (jolt-unwrap-throw e)))))
+             (jolt-invoke1 vf v)))
+      (jolt-iref-state-throw))))
+
 ;; (atom init :meta m :validator f) — the ARef ctor contract: the validator runs
 ;; against the initial value (an invalid init never constructs), :meta must be a
 ;; map (anything else is the JVM's IPersistentMap cast failure).
@@ -94,9 +112,7 @@
 
 ;; validate a candidate value: a non-nil validator that returns falsey rejects.
 (define (jolt-atom-validate a v)
-  (let ((vf (jolt-atom-validator a)))
-    (when (and (not (jolt-nil? vf)) (jolt-not (jolt-invoke1 vf v)))
-      (jolt-iref-state-throw))))
+  (jolt-validate-with (jolt-atom-validator a) v))
 
 ;; notify each watch (k ref old new), in insertion order (alist is reverse-built,
 ;; so walk it reversed to match add order).
@@ -271,9 +287,7 @@
   (for-each (lambda (kv) (jolt-invoke4 (cdr kv) (car kv) r old new))
             (reverse (iref-watches-of r))))
 (define (iref-validate r v)
-  (let ((vf (iref-validator-of r)))
-    (when (and (not (jolt-nil? vf)) (jolt-not (jolt-invoke1 vf v)))
-      (jolt-iref-state-throw))))
+  (jolt-validate-with (iref-validator-of r) v))
 
 ;; add-watch interns (key . fn) (replacing any existing key, keeping order);
 ;; remove-watch drops it; both return the reference. set-validator! installs a
@@ -329,12 +343,10 @@
   (let ((vf (if (jolt-nil? f) jolt-nil f)))
     (cond
       ((jolt-atom? a)
-       (when (and (not (jolt-nil? vf)) (jolt-not (jolt-invoke1 vf (jolt-atom-val a))))
-         (jolt-iref-state-throw))
+       (jolt-validate-with vf (jolt-atom-val a))
        (jolt-atom-validator-set! a vf))
       ((iref? a)
-       (when (and (not (jolt-nil? vf)) (jolt-not (jolt-invoke1 vf (jolt-deref a))))
-         (jolt-iref-state-throw))
+       (jolt-validate-with vf (jolt-deref a))
        (jolt-with-mutex iref-tbl-mu
          (iref-tbl-bump!)
          (hashtable-set! iref-validator-tbl a vf)))

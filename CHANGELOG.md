@@ -97,6 +97,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A validator's checked exception is wrapped as "Invalid reference state".**
+  As in `ARef.validate`, an `Exception` that is not a `RuntimeException` thrown
+  by the validator of an atom, ref, agent or var now surfaces as
+  `IllegalStateException` with the original as its cause. Runtime exceptions
+  and errors still pass through unchanged (#2038).
+
 - **A `binding` of `*out*` inside `with-out-str` holds across a fiber's
   preemption.** The capture pushed its own `*out*` frame again each time a
   preempted fiber resumed in it, so from the next quantum on the body's writer

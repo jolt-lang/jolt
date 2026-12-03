@@ -452,8 +452,7 @@
          (jolt-ref-min-hist-set! r minh)
          (jolt-ref-max-hist-set! r maxh)
          ;; validate init via iref validator table
-         (when (and (not (jolt-nil? validator)) (jolt-not (jolt-invoke validator v)))
-           (jolt-iref-state-throw))
+         (jolt-validate-with validator v)
          (unless (jolt-nil? validator)
            (jolt-with-mutex iref-tbl-mu
              (iref-tbl-bump!)

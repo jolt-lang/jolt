@@ -1310,6 +1310,15 @@
 (def-var! "clojure.core" "__catch-broad?"
   (lambda (nm v) (if (jolt-catch-broad? nm v) #t #f)))
 
+;; atoms.ss's ARef.validate wraps a checked exception: an Exception that is not
+;; a RuntimeException, by the same instance? a catch clause dispatches on.
+(define exception-type-sym (jolt-symbol #f "java.lang.Exception"))
+(define runtime-exception-type-sym (jolt-symbol #f "java.lang.RuntimeException"))
+(set! jolt-checked-exception?
+  (lambda (v)
+    (and (instance-check exception-type-sym v)
+         (not (instance-check runtime-exception-type-sym v)))))
+
 ;; ---- the JDK signatures jolt models ------------------------------------------
 ;; What the JVM compiler knows of a method from its class file: the parameter
 ;; classes a resolved call casts its arguments to (register-method-params!), and
