@@ -97,6 +97,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`nth` on an empty lazy seq throws.** `(nth (filter odd? [2]) 0)` answered
+  `nil`, as if the seq were `nil`; an empty lazy seq is still sequential, so
+  the JVM walks it and throws `IndexOutOfBoundsException`.
+
 - **`with-meta` and `vary-meta` refuse a map entry.** A `MapEntry` is not an
   `IObj` on the JVM, so they throw `ClassCastException`; jolt attached the meta.
 
