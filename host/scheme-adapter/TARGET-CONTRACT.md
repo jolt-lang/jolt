@@ -16,10 +16,16 @@ history is RFC 0010 on the site.
    absent capability raises or returns empty — it never fakes.
 3. **Replace the two target-owned files**: `scheme-adapter-runtime.ss` (your
    adapter IS this file for your target) and `hasheq.ss` (see below).
-4. **Add a backend primitive-table entry** (jolt-core/jolt/backend_scheme.clj
-   `target-prims`): your spelling for the unsafe-op prefix (empty string =
-   checked ops, safe and slower) — and make the four `sa-foreign-*` syntaxes
-   expand to your FFI forms.
+4. **Add a backend primitive-table entry** (jolt-core/jolt/backend_scheme/names.clj
+   `target-prims`): your spelling for the unsafe-op prefix (leave it out for
+   checked ops, safe and slower), and `:unhygienic-syntax-rules? true` if your
+   `syntax-rules` is not hygienic (Gambit's is not). The boot splices the host
+   macros into the same unit as emitted code, and that flag makes the back end
+   prefix every local it writes, so a host macro's locals cannot capture a
+   user's and a user's cannot stand in for a global the macro calls. Hygiene
+   inside the host files themselves is still yours: on an unhygienic target a
+   host macro is right only while no caller's operand names a local it binds.
+   Also make the four `sa-foreign-*` syntaxes expand to your FFI forms.
 5. **Start from `guile.ss`** — the structural stub mirrors the Chez adapter
    section by section and marks every place where "the target has this" still
    needs "and it behaves the same" verified.

@@ -9,13 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`Channels.newInputStream` adapts any `ReadableByteChannel`.** Reified and
+  library-defined channels now get the standard `InputStream` read, EOF,
+  range-checking and close-propagation behavior. Jolt socket channels keep
+  their direct stream implementation.
+
 - **`SocketChannel` implements the two standard gathering-write overloads.**
   `write(ByteBuffer[])` and `write(ByteBuffer[], offset, length)` preserve
   segment order, advance each source position by exactly the bytes accepted,
-  and share the channel's readiness and close-safety rules. The portable path
-  coalesces a bounded prefix for one send, so a large gather may report partial
-  progress as the interface permits; platform `sendmsg`/`WSASend` backends can
-  replace that path without changing its cursor contract.
+  and share the channel's readiness and close-safety rules. On 64-bit Linux,
+  large writes from two heap buffers can use `sendmsg` without copying their
+  payloads. Other gathers coalesce a bounded prefix. Either path may report
+  partial progress as the interface permits.
 
 - **`jolt.ffi/with-byte-array-pointer` lends a byte array, or one of its ranges,
   to a synchronous native operation without copying.** The callback receives
@@ -103,6 +108,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`into-array` checks the rest of the seq against a `Float` head**, so
   `(into-array [(float 1) true])` throws "array element type mismatch".
 
+- **A blocked file call no longer stops every thread at the next collection.**
+  Every libc call that takes a path (open, stat, rename, mkdir, readlink,
+  realpath, chmod and the rest under `java.io.File`, `java.nio.file` and
+  `ProcessBuilder` redirects) was a plain foreign call, as were the user and
+  group lookups. One blocked on a FIFO with no writer, a hung network mount or
+  a slow NSS lookup held every collection until it returned, and every thread
+  waited with it. They are collect-safe now: the path travels as an immobile
+  copy and output buffers are copied back.
+
+- **Pipe reads, writes and blocking file calls keep their own errno.** A
+  collection that ran during a collect-safe call could leave a different errno
+  behind when the thread rejoined it, so an EAGAIN on a child's pipe could read
+  as a failed write. Those calls now capture errno as C returns. waitpid and
+  kill read theirs the same way.
+
+- **Compiled code's locals stay clear of runtime macros on the Gambit target.**
+  Gambit's `syntax-rules` is unhygienic, and its boot expands the Chez
+  runtime's macros in the same unit as the compiled seed. Where a runtime macro
+  binds a local around an operand, an operand naming the same thing read the
+  macro's local: `(< 0 x a)` compiles to `(jolt-n< 0 x a)`, whose variadic rule
+  rebinds `a`, so with `a` 10 and `x` 5 it was false. A local named like a
+  function the macro calls (`number?`) was called in its place. A scan found no
+  such call site in `clojure.core` or the compiler yet. The back end now
+  prefixes every local it writes for a target whose `syntax-rules` is not
+  hygienic, so neither can happen. Chez output is unchanged.
+
 - **Data that dies in the oldest generation is collected within 64MB of the
   live set.** The collector policy runs a full collection once the heap passes
   `max(2 x live, live + 64MB)`, but it read "live" with the static boot image
@@ -115,6 +146,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   102MB. The nursery's footprint bound counted the image the same way and is
   fixed with it. `jolt.host/gc-old-growth-bytes` now reports 64MB for a small
   program.
+
+- **`JOLT_GC_LOG=1` no longer hangs a program whose threads write to stderr.**
+  The log line was printed through the error port from inside the collector,
+  with every other thread stopped. If one of them had stopped partway through
+  its own stderr write, holding the port's lock, the collector waited on that
+  lock forever: one core spinning, every other thread blocked, and SIGTERM
+  ignored. A web server that logged each request stopped answering within
+  seconds under load. The line is now written straight to descriptor 2.
 
 - **`reduce` over an unchunked lazy seq stops realizing where the JVM does.**
   It realized the next element before checking whether the reducing fn had
@@ -133,6 +172,71 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   does, and the compiler keeps it as a constant; a macro may also return a
   record value now. A literal whose type is not loaded yet still compiles to
   the constructor call.
+- **An fsync no longer holds up the garbage collector.** `fsync` was a plain
+  foreign call, so a collect asked for on any thread waited until it returned:
+  a slow disk stalled every thread, and every fiber, for the length of a
+  `FileChannel.force` or a `SYNC` write, offloaded or not. It is now a
+  collect-safe call.
+- **`cat` and the `mapcat` transducer stop at `reduced`.** `cat` folded each
+  inner collection to its end without looking for `reduced`, so
+  `(into [] (comp cat (take 2)) [[1 2 3]])` answered a `Reduced` box instead of
+  `[1 2]`, nested one level deeper for every element past the cut. `mapcat`
+  checked for `reduced` but realized each inner collection whole first, so
+  `(into [] (comp (mapcat repeat) (take 3)) [7])` never returned. Both now
+  reduce the inner collection through a step that wraps a `Reduced` once more,
+  as `clojure.core/cat` does, so they stop where the downstream does.
+- **`format`'s `%s` renders a collection the way `str` does.** It used the
+  scalar renderer, so strings and characters inside a collection lost their
+  quotes: `(format "%s" {:k "v"})` answered `"{:k v}"` where the JVM, whose
+  `%s` is the argument's `toString`, and jolt's own `str` both give
+  `"{:k \"v\"}"`. `%S` had the same fault.
+- **`bit-set`, `bit-clear`, `bit-flip` and `bit-test` take the bit index mod
+  64.** The JVM shifts `1L` by the index, which masks it to six bits, so
+  `(bit-set 0 64)` is 1 and `(bit-test -1 -1)` tests bit 63. jolt shifted by
+  the raw index: an index of 64 or more answered as if the bit were past the
+  word, and a negative one threw. The index is now masked as the shift counts
+  of `bit-shift-left` and `bit-shift-right` already were.
+- **BigDecimal `/`, `quot` and `rem` answer at the JVM's scale.** Division gave
+  the exact quotient at its smallest scale, so `(/ 2.50M 0.5M)` was `5M` where
+  `BigDecimal.divide` answers `5.0M`, and `(with-precision 10 (/ 2.50M 0.5M))`
+  kept all ten digits, `5.000000000M`. The quotient now sits at the preferred
+  scale, the dividend's less the divisor's, as near as its digits allow, and a
+  rounded one drops trailing zeros down to it. `quot` is
+  `divideToIntegralValue` (`(quot 7.5M 2)` is `3.0M`, not `3M`) and `rem` is
+  the dividend less `quot` times the divisor, so `(rem 20M 2.0M)` is `0M`. A
+  zero now prints as `BigDecimal.toString` does at any scale, `0E+1` and
+  `0E-10` included, where it printed `0` or a long run of zeros.
+
+- **BigDecimal `-`, unary `-`, `mod` and `quot` round as `Numbers` does under
+  `with-precision`.** `(- a b)` is `a + (negate b)` with the negation itself
+  rounded, so `(with-precision 3 (- 2.675M 2.675M))` is `-0.005M`, not
+  `0.000M`. Unary `-` negates (keeping the scale, `(apply - [1E+2M])` is
+  `-1E+2M`, not `-100M`) and rounds; `mod`'s final add rounds; and `quot` is
+  `divideToIntegralValue(mc)`, which keeps at most the context's digits and
+  throws "Division impossible" when the integer part does not fit.
+
+- **`(with-precision 0 …)` is unlimited precision.** A `MathContext` of
+  precision 0 means exact arithmetic, but jolt rounded every BigDecimal result
+  to no digits at all: `(with-precision 0 (+ 1.5M 1))` was `0E+1M` and
+  `(with-precision 0 (/ 1M 3))` was `0M` where it throws "Non-terminating
+  decimal expansion".
+- **`sort` and `sort-by` keep the collection's metadata.** The reference sorts
+  into an array and answers `(with-meta (seq a) (meta coll))`, so
+  `(meta (sort (with-meta [2 1] {:m 1})))` is `{:m 1}`. jolt answered nil.
+- **`str` of a sorted map or set quotes the strings inside.** A collection's
+  `str` is its readable form, `(str ["a"])` being `"[\"a\"]"`, but a sorted
+  collection rendered through the scalar renderer: `(str (sorted-map :a "b"))`
+  answered `"{:a b}"`.
+- **A sorted map prints with namespace-map syntax.** Under
+  `*print-namespace-maps*`, which the REPL and scripts bind, a map whose keys
+  share one namespace prints as `#:a{:b 1, :c 2}`. Hash and array maps did; a
+  sorted map printed `{:a/b 1, :a/c 2}` through `pr`, `print` and `str` alike.
+- **A `java.util.Date` hashes as `Date.hashCode` does.** `hash` of an `#inst`
+  mixed its epoch milliseconds as a long, so it disagreed with the JVM
+  (`(hash (java.util.Date. 1))` is 1 there), and `.hashCode` fell through to
+  an identity hash, so two equal dates answered different `.hashCode`s. Both
+  are now `(int) t ^ (int) (t >> 32)` over `getTime()`, for `java.sql.Date`
+  and `Timestamp` too.
 
 - **`clojure.data/diff` consults a type's own `EqualityPartition` and `Diff`.**
   `clojure.data` partitioned and diffed through plain functions, so a deftype

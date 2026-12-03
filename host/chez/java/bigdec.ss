@@ -6,9 +6,10 @@
 ;; java.math.BigDecimal.
 ;;
 ;; Arithmetic follows java.math.BigDecimal's scale rules: add/sub align to the
-;; larger scale; multiply adds scales; divide gives the exact quotient at minimal
-;; scale or throws ArithmeticException on a non-terminating expansion (a bound
-;; *math-context* rounds instead). Clojure contagion: a bigdec mixed with an
+;; larger scale; multiply adds scales; divide gives the exact quotient at the
+;; preferred scale (the dividend's less the divisor's) or throws
+;; ArithmeticException on a non-terminating expansion (a bound *math-context*
+;; rounds instead). Clojure contagion: a bigdec mixed with an
 ;; integer or ratio stays a bigdec; a flonum operand wins (the result is a
 ;; double). jbd-add/-sub/-mul/-div, jbd-min/-max, the jbd-lt?/…/zero? helpers,
 ;; and jbd-quot/-rem are the shared engine. Two paths reach it, both leaving the
@@ -111,25 +112,24 @@
 
 ;; render the decimal text (no M), matching java.math.BigDecimal.toString: plain
 ;; decimal when the adjusted exponent (precision-1-scale) is >= -6 and scale >= 0,
-;; else scientific d(.ddd)E+/-exp. Zero prints "0" / "0.0" / "0.00" ...
+;; else scientific d(.ddd)E+/-exp. Zero follows the same rule: "0.00" at scale
+;; 2, but "0E+1" at scale -1 and "0E-10" at scale 10.
 (define (jbigdec->string bd)
   (let* ((u (jbigdec-unscaled bd)) (sc (jbigdec-scale bd))
          (neg (< u 0)) (digs (number->string (abs u))))
     (define (prefix body) (if neg (string-append "-" body) body))
-    (if (= u 0)
-        (prefix (if (<= sc 0) "0" (string-append "0." (make-string sc #\0))))
-        (let* ((dlen (string-length digs))
-               (adjexp (- (+ dlen -1) sc)))
-          (prefix
-            (if (or (< sc 0) (< adjexp -6))
-                (string-append
-                  (if (= dlen 1) digs
-                      (string-append (substring digs 0 1) "." (substring digs 1 dlen)))
-                  "E" (if (>= adjexp 0) "+" "-") (number->string (abs adjexp)))
-                (cond ((= sc 0) digs)
-                      ((<= dlen sc) (string-append "0." (make-string (- sc dlen) #\0) digs))
-                      (else (string-append (substring digs 0 (- dlen sc)) "."
-                                           (substring digs (- dlen sc) dlen))))))))))
+    (let* ((dlen (string-length digs))
+           (adjexp (- (+ dlen -1) sc)))
+      (prefix
+        (if (or (< sc 0) (< adjexp -6))
+            (string-append
+              (if (= dlen 1) digs
+                  (string-append (substring digs 0 1) "." (substring digs 1 dlen)))
+              "E" (if (>= adjexp 0) "+" "-") (number->string (abs adjexp)))
+            (cond ((= sc 0) digs)
+                  ((<= dlen sc) (string-append "0." (make-string (- sc dlen) #\0) digs))
+                  (else (string-append (substring digs 0 (- dlen sc)) "."
+                                       (substring digs (- dlen sc) dlen)))))))))
 
 ;; value as a Chez flonum (for double contagion: a flonum operand wins).
 (define (jbigdec->flonum b)
@@ -199,29 +199,67 @@
         ;; trailing zero, never re-rounds.
         (if (> (jbd-digits q2) prec) (jbd-round-prec res prec mode) res))))
 
+;; A quotient's preferred scale (java.math.BigDecimal's) is the dividend's scale
+;; less the divisor's. x with trailing zeros dropped while its scale is above
+;; pref (BigDecimal.stripZerosToMatchScale), and x padded with zeros up to pref.
+(define (jbd-strip-to x pref)
+  (let loop ((u (jbigdec-unscaled x)) (s (jbigdec-scale x)))
+    (if (and (> s pref) (not (= u 0)) (= 0 (remainder u 10)))
+        (loop (quotient u 10) (- s 1))
+        (make-jbigdec u s))))
+(define (jbd-pad-to x pref)
+  (let ((s (jbigdec-scale x)))
+    (if (< s pref)
+        (make-jbigdec (* (jbigdec-unscaled x) (expt 10 (- pref s))) pref)
+        x)))
+
 (define (jbd2-div a b)
   (when (= 0 (jbigdec-unscaled b))
     (jolt-throw (jolt-host-throwable "java.lang.ArithmeticException" "Divide by zero")))
   ;; a/b = (ua * 10^sb) / (ub * 10^sa) as an exact rational. Unlimited context:
-  ;; exact result at minimal scale or throw on a non-terminating expansion. A
-  ;; bound *math-context* instead rounds to its precision.
+  ;; the exact quotient, or throw on a non-terminating expansion. A bound
+  ;; *math-context* instead rounds to its precision. Either way the result sits
+  ;; as near the preferred scale as its digits allow, as BigDecimal.divide's
+  ;; does: trailing zeros go only down to it, and an exact quotient is padded up
+  ;; to it, so (/ 2.50M 0.5M) is 5.0M. A zero quotient is zero at that scale.
   (let ((r (/ (* (jbigdec-unscaled a) (expt 10 (jbigdec-scale b)))
               (* (jbigdec-unscaled b) (expt 10 (jbigdec-scale a)))))
-        (mc (jbd-math-context)))
-    (if mc
-        (jbd-rational-prec r (jbd-mc-precision mc) (jbd-mc-mode mc))
-        (jbd-rational->bigdec r))))
+        (mc (jbd-math-context))
+        (pref (- (jbigdec-scale a) (jbigdec-scale b))))
+    (cond
+      ((= r 0) (make-jbigdec 0 pref))
+      (mc (jbd-strip-to (jbd-rational-prec r (jbd-mc-precision mc) (jbd-mc-mode mc)) pref))
+      (else (jbd-pad-to (jbd-strip-to (jbd-rational->bigdec r) pref) pref)))))
 
-;; integer-division semantics (quot/rem): truncate toward zero, scale 0.
+;; quot is BigDecimal.divideToIntegralValue: the quotient truncated toward zero,
+;; at the preferred scale (trailing zeros dropped down to it, padded up to it),
+;; so (quot 7.5M 2) is 3.0M and (quot 20M 2.0M) is 1E+1M. Under a bound
+;; *math-context* of precision p it is divideToIntegralValue(mc), which ignores
+;; the rounding mode: an integer part of more than p digits keeps only p of
+;; them, and is "Division impossible" when that drops a nonzero digit; padding
+;; toward the preferred scale stops at p digits.
 (define (jbd-int-quot a b)
   (when (= 0 (jbigdec-unscaled b))
     (jolt-throw (jolt-host-throwable "java.lang.ArithmeticException" "Divide by zero")))
-  (let-values (((ua ub s) (jbd-align a b))) (make-jbigdec (quotient ua ub) 0)))
-(define (jbd-int-rem a b)
-  (when (= 0 (jbigdec-unscaled b))
-    (jolt-throw (jolt-host-throwable "java.lang.ArithmeticException" "Divide by zero")))
   (let-values (((ua ub s) (jbd-align a b)))
-    (make-jbigdec (remainder ua ub) (max (jbigdec-scale a) (jbigdec-scale b)))))
+    (let* ((q (quotient ua ub)) (pref (- (jbigdec-scale a) (jbigdec-scale b)))
+           (mc (jbd-math-context))
+           (p (and mc (jbd-mc-precision mc))))
+      (cond
+        ((= q 0) (make-jbigdec 0 pref))
+        ((not p) (jbd-pad-to (jbd-strip-to (make-jbigdec q 0) pref) pref))
+        ((> (jbd-digits q) p)
+         (let ((div (expt 10 (- (jbd-digits q) p))))
+           (unless (= 0 (remainder q div))
+             (jolt-throw (jolt-host-throwable "java.lang.ArithmeticException" "Division impossible")))
+           (jbd-strip-to (make-jbigdec (quotient q div) (- p (jbd-digits q))) pref)))
+        ((and (> pref 0) (< (jbd-digits q) p))
+         (jbd-pad-to (make-jbigdec q 0) (min pref (- p (jbd-digits q)))))
+        (else (jbd-strip-to (make-jbigdec q 0) pref))))))
+;; rem is BigDecimal.remainder: a less (quot a b) times b, so it takes its scale
+;; from that product as well as from a.
+(define (jbd-int-rem a b)
+  (jbd2- a (jbd2* (jbd-int-quot a b) b)))
 
 ;; scale-independent ordering: compare unscaled values aligned to a common scale.
 (define (jbd-compare2 a b)
@@ -232,9 +270,10 @@
 ;; MODE}; every exact bigdec result rounds through it (java.math.MathContext).
 (define jbd-kw-precision (keyword #f "precision"))
 (define jbd-kw-rounding (keyword #f "rounding"))
+;; precision 0 is MathContext.UNLIMITED's: exact arithmetic, as with no context
 (define (jbd-math-context)
   (let ((mc (var-deref "clojure.core" "*math-context*")))
-    (if (jolt-nil? mc) #f mc)))
+    (if (or (jolt-nil? mc) (eqv? 0 (jolt-get mc jbd-kw-precision))) #f mc)))
 (define (jbd-mc-precision mc) (jolt-get mc jbd-kw-precision))
 (define (jbd-mc-mode mc)
   (let ((r (jolt-get mc jbd-kw-rounding)))
@@ -287,6 +326,12 @@
       (flonum-op (if (jbigdec? a) (jbigdec->flonum a) a)
                  (if (jbigdec? b) (jbigdec->flonum b) b))
       (jbd-mc-round (bd-op (jbd-coerce a) (jbd-coerce b)))))
+;; a - b is Numbers.minus, a + (negate b), and negating a BigDecimal b already
+;; rounds under *math-context*: (with-precision 3 (- 2.675M 2.675M)) is -0.005M.
+(define (jbd-sub2 a b)
+  (if (jbigdec? b)
+      (jbd-binop + jbd2+ a (jbd-mc-round (jbd-negate b)))
+      (jbd-binop - jbd2- a b)))
 
 ;; --- variadic engine ops (Phase-2 emit targets + value-position folds) -------
 (define (jbd-fold flonum-op bd-op init xs)
@@ -299,8 +344,8 @@
         (else (jbd-fold + jbd2+ (car xs) (cdr xs)))))
 (define (jbd-sub . xs)
   (cond ((null? xs) (throw-jvm (quote ArityException) "Wrong number of args (0) passed to: -"))
-        ((null? (cdr xs)) (if (jbigdec? (car xs)) (jbd-negate (car xs)) (- (car xs))))
-        (else (jbd-fold - jbd2- (car xs) (cdr xs)))))
+        ((null? (cdr xs)) (if (jbigdec? (car xs)) (jbd-mc-round (jbd-negate (car xs))) (- (car xs))))
+        (else (fold-left jbd-sub2 (car xs) (cdr xs)))))
 (define (jbd-mul . xs)
   (cond ((null? xs) (make-jbigdec 1 0))
         ((null? (cdr xs)) (car xs))
@@ -362,7 +407,7 @@
       (lambda (a b)
         (if (or (jbigdec? a) (jbigdec? b)) (handler a b) (prev a b))))))
 (jbd-num-arm 'add-slow (lambda (a b) (jbd-binop + jbd2+ a b)))
-(jbd-num-arm 'sub-slow (lambda (a b) (jbd-binop - jbd2- a b)))
+(jbd-num-arm 'sub-slow jbd-sub2)
 (jbd-num-arm 'mul-slow (lambda (a b) (jbd-binop * jbd2* a b)))
 (jbd-num-arm 'div-slow (lambda (a b) (jbd-binop / jbd2-div a b)))
 (register-num-arm! 'num-cmp-slow
@@ -388,7 +433,11 @@
         (jolt-mod (jbd->num a) (jbd->num b))
         (let* ((bb (jbd-coerce b))
                (m (jbd-int-rem (jbd-coerce a) bb)))
-          (if (or (jbd-zero? m) (eq? (jbd-neg? m) (jbd-neg? bb))) m (jbd2+ m bb))))))
+          (if (or (jbd-zero? m) (eq? (jbd-neg? m) (jbd-neg? bb))) m (jbd-mc-round (jbd2+ m bb)))))))
+;; unary minus is Numbers.negate, so a BigDecimal keeps its scale and rounds
+;; under *math-context*
+(register-num-arm! 'negate-slow
+  (lambda (prev) (lambda (x) (if (jbigdec? x) (jbd-mc-round (jbd-negate x)) (prev x)))))
 ;; unary shims: inc/dec and the sign predicates take a bigdec arm. Registration
 ;; updates call-position references; the re-def-var! updates the var cell AND
 ;; claims the wrapped proc's class name before the prelude's inc'/dec' aliases
