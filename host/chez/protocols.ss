@@ -839,6 +839,20 @@
     ;; right after) replaces the row with the record interface set.
     (jch-set-supers! tag '("clojure.lang.IType"))
     (deftype-ctor-tag-set! ctor tag)
+    ;; every deftype and defrecord class has a static getBasis on the JVM: its
+    ;; field symbols, each carrying the metadata it was declared with (hints,
+    ;; mutability). The macro hands that meta over as a 4th argument.
+    (let* ((metas (if (and (pair? rest-args) (pair? (cdr rest-args)) (pair? (cddr rest-args)))
+                      (seq->list (caddr rest-args))
+                      '()))
+           (basis (apply jolt-vector
+                         (let loop ((ks kws) (ms metas))
+                           (if (null? ks) '()
+                               (let ((s (jolt-symbol #f (keyword-t-name (car ks))))
+                                     (m (if (pair? ms) (car ms) jolt-nil)))
+                                 (cons (if (jolt-nil? m) s (jolt-with-meta s m))
+                                       (loop (cdr ks) (if (pair? ms) (cdr ms) '())))))))))
+      (user-type-statics-merge! tag (list (cons "getBasis" (lambda () basis)))))
     ;; record the shape for whole-program inference, keyed by the positional
     ;; ctor var "ns/->Name" the analyzer resolves a (->Name …) call to.
     (register-record-shape! (string-append (chez-current-ns) "/->" (symbol-t-name name-sym))

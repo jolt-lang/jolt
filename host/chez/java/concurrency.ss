@@ -632,8 +632,7 @@
        (let* ((em (or mode (if (jolt-nil? handler) 'fail 'continue)))
               (a (make-jolt-agent state jolt-nil validator (vector '() '()) #f
                                   (make-mutex) (jolt-make-cv) em handler)))
-         (when (and (not (jolt-nil? validator)) (jolt-not (jolt-invoke validator state)))
-           (jolt-iref-state-throw))
+         (jolt-validate-with validator state)
          (when (and m (not (jolt-nil? m)))
            (unless (jolt-map? m)
              (jolt-throw (jolt-host-throwable
@@ -748,9 +747,7 @@
               (let* ((old (jolt-agent-state a))
                      (nv (with-agent-binding a
                            (lambda () (apply jolt-invoke (cadr act) old (cddr act))))))
-                (let ((vf (jolt-agent-validator a)))
-                  (when (and (not (jolt-nil? vf)) (jolt-not (jolt-invoke vf nv)))
-                    (jolt-iref-state-throw)))
+                (jolt-validate-with (jolt-agent-validator a) nv)
                 (jolt-agent-state-set! a nv)
                 (iref-notify a old nv)))
             ;; post-action handling runs while *agent-nested* is still the box, so
@@ -1012,9 +1009,7 @@
           (when (jolt-nil? (jolt-agent-err a))
             (jolt-throw (jolt-host-throwable "java.lang.RuntimeException"
                                              "Agent does not need a restart"))))
-        (let ((vf (jolt-agent-validator a)))
-          (when (and (not (jolt-nil? vf)) (jolt-not (jolt-invoke vf new-state)))
-            (jolt-iref-state-throw)))
+        (jolt-validate-with (jolt-agent-validator a) new-state)
         (jolt-with-mutex (jolt-agent-mu a)
           (jolt-agent-state-set! a new-state)
           (jolt-agent-err-set! a jolt-nil)

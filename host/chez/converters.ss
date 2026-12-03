@@ -258,8 +258,14 @@
            (else (coll-with-meta coll jolt-nil))))
     ((string? coll) (make-pvec (list->vector (string->list coll))))
     ;; a source that drives its own reduce (IReduce/IReduceInit deftype or
-    ;; reify) builds the vector by reduction, like LazilyPersistentVector.
-    ((iface-method coll "reduce" 3) (jolt-into (make-pvec (vector)) coll))
+    ;; reify) builds the vector by reduction, like LazilyPersistentVector. As
+    ;; PersistentVector.create(IReduceInit) does, the vector is the transient the
+    ;; reduction conjoined into, whatever the reduce answers: an eduction ending
+    ;; in halt-when answers the halting value, and vec still gets the elements.
+    ((iface-method coll "reduce" 3)
+     (let ((t (jolt-transient-new (make-pvec (vector)))))
+       (into-fold (lambda (acc x) (jolt-conj! acc x)) t coll)
+       (jolt-persistent! t)))
     (else (make-pvec (list->vector (seq->list coll))))))
 
 ;; The one-argument string spelling splits on the FIRST slash, except at

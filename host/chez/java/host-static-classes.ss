@@ -3874,17 +3874,13 @@
   (apply host-new (if (jclass? cls) (jclass-name cls) (jolt-str-render-one cls)) args))
 ;; clojure.lang.Var / Symbol / Keyword statics — all four used to raise "No
 ;; dependency provides", and typedclojure gensyms every fresh type variable
-;; through Symbol/intern. Var.find is find-var plus the JVM's missing-namespace
-;; error (find-var answers nil for any missing cell); Var.intern is spelled out
+;; through Symbol/intern. Var.find is find-var, missing-namespace error
+;; included; Var.intern is spelled out
 ;; below, where it parts ways with clojure.core/intern. Symbol.intern / create are `symbol` (the first slash
 ;; splits the namespace); Keyword.intern is `keyword`; Keyword.find answers only
 ;; a keyword the intern table already holds, nil otherwise, as on the JVM.
 (register-class-statics! "clojure.lang.Var"
-  (list (cons "find" (lambda (sym)
-          (let ((sns (symbol-t-ns sym)))
-            (if (and (string? sns) (not (ns-lookup sns)))
-                (throw-jvm (quote IllegalArgumentException) (string-append "No such namespace: " sns))
-                (jolt-find-var sym)))))
+  (list (cons "find" (lambda (sym) (jolt-find-var sym)))
         ;; Var.intern is NOT clojure.core/intern: the two-argument overload takes a
         ;; symbol and findOrCreates the namespace, where clojure.core/intern raises
         ;; on a missing one; and only the Namespace overload takes a root, so a
@@ -4148,6 +4144,75 @@
        (arrays-range-check! a af at "a")
        (arrays-range-check! b bf bt "b")
        (arrays-mismatch-range a af at b bf bt)))))
+;; --- Arrays.toString / deepToString ----------------------------------------
+;; "[a, b]": the elements comma-separated, "null" for a nil array or element.
+(define (arrays-join-strings parts)
+  (string-append "[" (if (null? parts) ""
+                         (fold-left (lambda (acc s) (string-append acc ", " s))
+                                    (car parts) (cdr parts)))
+                 "]"))
+(define (arrays-to-string a)
+  (if (jolt-nil? a) "null"
+      (arrays-join-strings
+       (map (lambda (x) (if (jolt-nil? x) "null" (jolt-str-render-one x))) (ja->list a)))))
+;; deepToString descends into nested arrays: a reference array as deepToString,
+;; a primitive one as toString, and an array already being rendered (one that
+;; contains itself) as "[...]".
+(define (arrays-deep-to-string a)
+  (let walk ((a a) (seen '()))
+    (if (jolt-nil? a) "null"
+        (arrays-join-strings
+         (map (lambda (x)
+                (cond ((jolt-nil? x) "null")
+                      ((not (jolt-array? x)) (jolt-str-render-one x))
+                      ((not (na-ref-kind? (jolt-array-kind x))) (arrays-to-string x))
+                      ((memq x seen) "[...]")
+                      (else (walk x (cons a seen)))))
+              (ja->list a))))))
+
+;; --- Arrays.binarySearch ----------------------------------------------------
+;; The JDK's binarySearch0 over [from, to): the index of KEY, else -(insertion
+;; point + 1). A primitive array compares as its element type's compare does
+;; (a double by Double.compare's order, the key first narrowed to the element
+;; type as the overload's parameter is); a reference array by compareTo, or by
+;; the comparator given (nil is natural order).
+(define (arrays-binary-search a from to key cmp)
+  (let* ((kind (jolt-array-kind a))
+         (key (if (na-ref-kind? kind) key (na-elem-of kind key)))
+         ;; a primitive element read off the backing, as compare reads it (a
+         ;; float[] element stays the flonum the double order takes)
+         (ref (if (na-ref-kind? kind)
+                  (lambda (i) (ja-ref a i))
+                  (let ((v (arrays-backing a))) (lambda (i) (arrays-backing-ref v i)))))
+         (c (cond ((not (na-ref-kind? kind))
+                   (lambda (x) (arrays-elem-compare kind x key #f)))
+                  ((jolt-nil? cmp) (lambda (x) (jnum->exact (jolt-compare x key))))
+                  (else (let ((f (jolt-comparator->cmp cmp)))
+                          (lambda (x) (jnum->exact (f x key))))))))
+    (let loop ((low from) (high (- to 1)))
+      (if (> low high)
+          (- (+ low 1))
+          (let* ((mid (quotient (+ low high) 2)) (r (c (ref mid))))
+            (cond ((< r 0) (loop (+ mid 1) high))
+                  ((> r 0) (loop low (- mid 1)))
+                  (else mid)))))))
+(define arrays-binary-search-static
+  (case-lambda
+    ((a key)
+     (when (jolt-nil? a) (arrays-null-array "a"))
+     (arrays-binary-search a 0 (ja-len a) key jolt-nil))
+    ((a key cmp)
+     (when (jolt-nil? a) (arrays-null-array "a"))
+     (arrays-binary-search a 0 (ja-len a) key cmp))
+    ((a from to key)
+     (let ((f (jnum->exact from)) (t (jnum->exact to)))
+       (arrays-range-check! a f t "a")
+       (arrays-binary-search a f t key jolt-nil)))
+    ((a from to key cmp)
+     (let ((f (jnum->exact from)) (t (jnum->exact to)))
+       (arrays-range-check! a f t "a")
+       (arrays-binary-search a f t key cmp)))))
+
 (let ((arrays-statics
        (list
          (cons "equals" (lambda (a b)
@@ -4202,15 +4267,9 @@
          ;; Arrays.toString is "[a, b]" — comma-separated element toString, "null"
          ;; for a nil array. It used to print the elements as a jolt VECTOR, which
          ;; renders "[a b]" (no commas) and pr-quotes a string element.
-         (cons "toString" (lambda (a)
-                            (if (jolt-nil? a) "null"
-                                (let ((parts (map (lambda (x) (if (jolt-nil? x) "null" (jolt-str-render-one x)))
-                                                  (ja->list a))))
-                                  (string-append
-                                    "[" (if (null? parts) ""
-                                            (fold-left (lambda (acc s) (string-append acc ", " s))
-                                                       (car parts) (cdr parts)))
-                                    "]")))))
+         (cons "toString" arrays-to-string)
+         (cons "deepToString" arrays-deep-to-string)
+         (cons "binarySearch" arrays-binary-search-static)
          (cons "asList" arrays-as-list))))
   (register-class-statics! "Arrays" arrays-statics)
   (register-class-statics! "java.util.Arrays" arrays-statics))
@@ -4852,10 +4911,25 @@
 ;; them) were most of its cost for a vector.
 (define-syntax shim-nth-native?
   (syntax-rules () ((_ c) (or (pvec? c) (string? c) (cseq? c) (jolt-nil? c)))))
+;; An index outside a List is List.get's refusal, which names the index and
+;; length; the seq walk's own refusal is RT.nthFrom's bare one.
+(define (al-nth coll i)
+  (let* ((ls (al->list coll)) (n (length ls)))
+    (if (and (fixnum? i) (or (fx<? i 0) (fx>=? i n)))
+        (throw-jvm 'IndexOutOfBoundsException
+                   (string-append "Index " (number->string i) " out of bounds for length " (number->string n)))
+        (%shim-nth (list->cseq ls) i))))
+;; RT.nthFrom reads a List by index only when it is RandomAccess, so a
+;; LinkedList is refused with either arity, as an ArrayDeque or a set is.
 (set! jolt-nth
   (case-lambda
-    ((coll i) (if (shim-nth-native? coll) (%shim-nth coll i) (%shim-nth (shim-nth-target coll) i)))
-    ((coll i d) (if (shim-nth-native? coll) (%shim-nth coll i d) (%shim-nth (shim-nth-target coll) i d)))))
+    ((coll i) (cond ((shim-nth-native? coll) (%shim-nth coll i))
+                    ((al-family? coll)
+                     (if (al-linked? coll) (unsupported-on-type "nth" coll) (al-nth coll i)))
+                    (else (%shim-nth (shim-nth-target coll) i))))
+    ((coll i d) (cond ((shim-nth-native? coll) (%shim-nth coll i d))
+                      ((and (al-family? coll) (al-linked? coll)) (unsupported-on-type "nth" coll))
+                      (else (%shim-nth (shim-nth-target coll) i d))))))
 (def-var! "clojure.core" "nth" jolt-nth)
 
 ;; --- java.nio.charset ---------------------------------------------------------

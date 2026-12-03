@@ -393,9 +393,11 @@ values:
 
 # A double's printed form: number-print.ss's flonum fast path (short decimals)
 # against the host's shortest digits, pinned Double.toString text, and the fast
-# path's speed as a ratio of the host path's in one process.
+# path's speed as a ratio of the host path's in one process. fx-digits-width
+# checks the digit helpers' 30-bit build (#2068): no multiply-shift divide there.
 flonumprint:
 	@$(CHEZ) --script test/chez/flonum-print-test.ss
+	@$(CHEZ) --script test/chez/fx-digits-width-test.ss
 
 # Record predicates/accessors/mutators/constructors are open-coded: the
 # define-record-type in scheme-adapter-runtime.ss binds them as syntax over the
@@ -419,10 +421,13 @@ hasheq:
 # generic twins under the JVM-pinned hash goldens, the value-model suite and the
 # transient HAMT suite on ordinary hardware. Slower than `hasheq`: the knob is
 # read during expansion, so gate-boot has to compile the preamble from source.
+# flonum-print-narrow runs number-print.ss's narrow double printer under 30-bit
+# checked fixnum ops against the wide one (it sets the knob itself).
 narrowhash:
 	@JOLT_NARROW_HASH=1 $(CHEZ) --script test/chez/hasheq-test.ss
 	@JOLT_NARROW_HASH=1 $(CHEZ) --script test/chez/values-test.ss
 	@JOLT_NARROW_HASH=1 $(CHEZ) --script test/chez/transient-test.ss
+	@$(CHEZ) --script test/chez/flonum-print-narrow-test.ss
 
 # Fibers R1 (epic jolt-nvpr.2): the fiber primitive + single-carrier scheduler
 # behind the CONTRACT.txt coroutines tier. Correctness (round trip, completion,

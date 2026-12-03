@@ -97,6 +97,135 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`cl-format` has `~P`, `~E`, `~G` and English `~R`.** Plural, exponential
+  and general float directives were undefined, and `~R` / `~:R` without a
+  radix threw instead of spelling the number out. All four are ported from
+  the reference `cl_format.clj` (#2036).
+
+- **`pprint` of a set breaks like the reference.** The set printer used an
+  older format string: it filled lines four elements at a time where the JVM
+  puts each element on its own line once the set does not fit, and it printed
+  `#{}` instead of `#{...}` for an empty set under `*print-length*` 0 (#2045).
+  Lists, vectors, maps and sets also print their metadata under
+  `*print-meta*`, as the reference's `pprint-meta` does.
+
+- **`^[...]` reads as `:param-tags`.** `^[long String] x` carried
+  `{:tag [long String]}`, so `Class/.method` and `Class/new` method values never
+  saw their param-tags and always took the variadic reflective path. Metadata
+  that is not a symbol, keyword, string, vector or map (`^1 x`, `^#{a} x`) is
+  now the JVM's read error instead of becoming a `:tag`. (#2037)
+
+- **`macroexpand-1` desugars the interop shorthands.** `(.foo x 1)` expands to
+  `(. x foo 1)`, `(.-f x)` to `(. x -f)` and `(Foo. 1 2)` to `(new Foo 1 2)`, as
+  `Compiler.macroexpand1` does, so `macroexpand` and
+  `clojure.walk/macroexpand-all` hand back only `.` and `new`. A class target is
+  wrapped in `identity` so the call stays an instance call on the Class, and
+  `(.a)` throws "Malformed member expression". The `go` pass rewrites parks
+  inside `.` and `new` forms the cheap way, as it did for the sugar. A qualified
+  ctor head (`other.ns/Name.`) is left alone; see known-divergences. (#2035)
+
+- **`clojure.edn` refuses `^[...]` metadata** with EdnReader's message, which
+  does not list Vector; only the full reader takes it as `:param-tags`.
+  `Throwable->map` leaves `:message` out of a `:via` entry whose throwable has
+  none, as the reference does. Eval'd `+` and `-` on Gambit take the same
+  double path as compiled code, so `(eval '(+ 0 -0.0))` is `0.0` there too.
+
+- **Minor divergences from the differential fuzzer (#2045).**
+  - An array map's seq is `counted?`, as `PersistentArrayMap$Seq` is, so
+    `(counted? (drop 1 {:a 1 :b 2}))` is true.
+  - `nth` past the end of a vector, list or seq, `assoc` past the end of a
+    vector or transient and a bad `subvec` range throw
+    `IndexOutOfBoundsException` with no message, as the JVM's bare
+    constructor does. jolt wrote "index out of bounds".
+  - `defonce` of a name that already has a root answers nil.
+  - `find-var` in a namespace that does not exist throws
+    IllegalArgumentException "No such namespace: …"; it answered nil.
+  - `defrecord` answers the record class, as `deftype` does, not a var.
+  - `clojure.string/split` casts every limit through `int`: a negative one
+    past the int range is "integer overflow" and a fractional one truncates
+    (0.5 is limit 0).
+  - `sequence`, and an eduction read as a seq, complete the transducer with
+    nil after a reduced step, as `TransformerIterator` does, so
+    `(sequence (comp (halt-when p) (partition-by f)) xs)` flushes the last
+    partition.
+  - `vec` of an eduction that halts answers the elements conjoined before the
+    halt, as `PersistentVector.create(IReduceInit)` does. It threw "persistent!:
+    not a transient".
+  - Documented the rest: a fn comparator's `intValue` wrap, `*print-dup*` of a
+    sorted map entry, `(abs Long/MIN_VALUE)`, a long literal past the int range
+    stored into an int array, the short array store, and the message of `nth`
+    on an array.
+
+- **A call the JVM types as a primitive double divides as one.** `Math/sqrt`,
+  `Math/pow` and the other `java.lang.Math` members that only return doubles,
+  `clojure.math`'s fns, and a fn with `^double` on every arglist now type their
+  call as a double whatever the argument, so `(/ (Math/sqrt 4) 0)` is `##Inf`
+  rather than "Divide by zero". `clojure.math` vars carry the reference's
+  `:arglists`, and `clojure.math/expm1`, `log1p` and `log10` convert an exact
+  argument to a double first, so `(clojure.math/expm1 0)` is `0.0`.
+
+- **`+` and `-` with an exact zero and a double give the JVM's zero sign.** A
+  long meeting a double converts first, so `(- 0 0.0)` and `(+ 0 -0.0)` are
+  `0.0`; Chez treats an exact `0` as an identity and answered `-0.0`, which
+  `str`, `Math/atan2` and `1/x` could see. Double `quot` and `rem` now truncate
+  as the JVM's `(long)` cast does, so `(quot 0 -1.5)` is `0.0` and
+  `(rem -0.0 1.0)` is `-0.0`. Generic `+` and `-` test a fixnum pair first,
+  which makes untyped long arithmetic slightly faster.
+
+- **Printing an integer of 100 or more works on 32-bit targets again.** The
+  multiply-and-shift divide the digit printer took in 0.8.31 needs 61-bit
+  fixnums; on `tpb32b` its product wrapped and the bad quotient faulted in
+  `fx-fill-small!`. A build with narrow fixnums now divides with `fxquotient`,
+  and the powers-of-ten table holds only fixnums. 64-bit builds compile to the
+  same code as before.
+
+- **`\G` matches at the end of the previous match, and `\b`/`\B` use ASCII word
+  characters.** `\G` was refused at `re-pattern`; it now anchors where the last
+  find ended (or where the first one starts) across `re-seq`, `re-find` on a
+  matcher, regions, `.find(int)`, `split` and `replace` (#2041). `\b` and `\B`
+  counted any Unicode letter as a word character while `\w` did not, so
+  `(re-find #"\b\w" "İ007")` was nil where JDK 19+ answers "0" (#2042). They
+  now follow `\w`, including the JDK's rule that a combining mark after a
+  letter or digit belongs to the word; under `(?U)` they stay Unicode.
+
+- **`format` reports a bad specifier the way `java.util.Formatter` does.** A
+  specifier wrong in more than one way throws the problem Formatter checks
+  first, in its per-conversion order, so `%#.2d` is
+  `IllegalFormatPrecisionException` and `%-#d` `MissingFormatWidthException`
+  where jolt threw a flag mismatch (#2043). Every specifier is now checked
+  before any argument is read, as the JVM parses the whole string first, so a
+  bad later specifier wins over a missing or mistyped argument and a failing
+  `printf` writes nothing. Messages spell flags and specifiers in Formatter's
+  order, and an out-of-range width, precision or index carries the JVM's text.
+
+- **More `java.*` members answer.** `ExceptionInfo.getData`, the static
+  `getBasis` of every deftype and defrecord (field symbols with their declared
+  meta), `URL.getQuery`/`getRef`/`getAuthority`/`getUserInfo`/`getPort`/
+  `getDefaultPort`, `String.formatted`, `Arrays/deepToString`,
+  `Arrays/binarySearch` (every primitive array, `Object[]`, comparator and
+  range overloads), `Collections/frequency`, `Comparator.reversed` on a fn, and
+  `BigDecimal.divideToIntegralValue` (#2039).
+
+- **`URL.getPath`, `getFile` and `getHost` split the spec as the JVM does.**
+  `getPath` and `getFile` kept the query and fragment, and `getHost` kept the
+  user info and port.
+
+- **Two defrecords with the same simple name keep their own `create`.** The
+  second record's statics were merged into the first's table, so
+  `(a.R/create m)` built a `b.R`. A bare `R/create` in the namespace that
+  defined `R` now reaches that `R`, as a bare `(R. …)` already did, and a
+  record named like a host class (`Date`) no longer adds its statics to it.
+
+- **`BigDecimal.remainder` and `divideToIntegralValue` ignore
+  `*math-context*` and word a zero divisor as the JDK does** ("Division by
+  zero", or "Division undefined" for 0/0). `quot` and `rem` keep Clojure's
+  "Divide by zero".
+
+- **A validator's checked exception is wrapped as "Invalid reference state".**
+  As in `ARef.validate`, an `Exception` that is not a `RuntimeException` thrown
+  by the validator of an atom, ref, agent or var now surfaces as
+  `IllegalStateException` with the original as its cause. Runtime exceptions
+  and errors still pass through unchanged (#2038).
 - **`jolt build` no longer holds the whole binary in memory to write it.** The
   boot was read back as one bytevector (grown block by block) and the stub
   re-read beside it, all on top of the build's live heap, so a mid-sized app's
@@ -110,6 +239,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   lost to the capture. `cl-format`'s `~S` on a fiber, which prints under a
   binding of its own, returned an empty string and wrote its text into the
   enclosing capture.
+
+- **Doubles print on 32-bit targets.** The double printer held a 17-digit
+  significand and its Schubfach products in fixnums through unsafe ops, which
+  wrap on a 30-bit fixnum (tpb32b, tpb32l): past nine significant digits it
+  printed garbage or faulted. Those targets now compile a generic-arithmetic
+  twin, picked at expansion time; 64-bit builds compile the same code as before.
+  `make narrowhash` runs the twin under checked 30-bit fixnum ops.
+
+- **`nth` refuses a `java.util.LinkedList`.** It is not `RandomAccess`, so
+  the JVM throws "nth not supported on this type: LinkedList" with either
+  arity; jolt walked it.
 
 - **`nth` on an empty lazy seq throws.** `(nth (filter odd? [2]) 0)` answered
   `nil`, as if the seq were `nil`; an empty lazy seq is still sequential, so

@@ -742,6 +742,8 @@
 (define (flonum->fixnum x) (##flonum->fixnum x))
 (define (most-positive-fixnum) (- (expt 2 (- (##fixnum-width) 1)) 1))
 (define (most-negative-fixnum) (- (expt 2 (- (##fixnum-width) 1))))
+;; Chez's (fixnum-width); fx-digits.ss picks its divide by it (#2068)
+(define (fixnum-width) (##fixnum-width))
 
 ;; R6RS char-general-category backs the \p{L}-style classes in
 ;; regex-translate.ss. Gambit exposes no Unicode general categories, so such a
@@ -934,6 +936,21 @@
 ;; boot has no provider registry to ask — records-dispatch.ss's defrecord
 ;; `create` takes the merge, so the name has to exist.
 (define (class-statics-merge! name members) (register-class-statics! name members))
+;; A user type's own statics table, as host-static.ss keeps it on Chez: under
+;; its tag, never merged into what its simple name already holds.
+(define user-type-statics-tables (make-weak-eq-hashtable))
+(define (user-type-statics-merge! tag members)
+  (let* ((short (short-class-name tag))
+         (h (or (hashtable-ref class-statics-tbl tag #f)
+                (let ((h (make-hashtable string-hash string=?)))
+                  (hashtable-set! user-type-statics-tables h #t)
+                  h)))
+         (sh (hashtable-ref class-statics-tbl short #f)))
+    (hashtable-set! class-statics-tbl tag h)
+    (when (and (not (string=? short tag))
+               (or (not sh) (hashtable-ref user-type-statics-tables sh #f)))
+      (hashtable-set! class-statics-tbl short h))
+    (for-each (lambda (p) (hashtable-set! h (car p) (cdr p))) members)))
 ;; Chez gives a checked member wrapper the arities of the procedure it wraps
 ;; (make-arity-wrapper-procedure), so a reflective arity probe sees the JVM's.
 ;; Gambit has no arity masks and its static sites do not probe one: the

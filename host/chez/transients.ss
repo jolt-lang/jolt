@@ -326,7 +326,7 @@
            (jolt-transient-ord-set! t (pvec-assoc (jolt-transient-ord t) i x)))
           ((and (fixnum? i) (fx>=? i off) (fx<? i cnt)) (vector-set! (jolt-transient-buf t) (fx- i off) x))
           ((and (fixnum? i) (fx=? i cnt)) (tvec-conj1! t x))
-          (else (throw-jvm (quote IndexOutOfBoundsException) "assoc!: index out of bounds")))))
+          (else (throw-jvm (quote IndexOutOfBoundsException) jolt-nil)))))
 (define (tvec-pop1! t)
   (let ((cnt (jolt-transient-n t)))
     (cond ((fx=? cnt 0) (throw-jvm (quote IllegalStateException) "pop!: can't pop empty transient vector"))

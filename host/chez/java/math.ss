@@ -307,7 +307,7 @@
 (def-var! "clojure.math" "cbrt" (n1 jolt-math-cbrt))
 (def-var! "clojure.math" "pow" (lambda (a b) (jolt-math-pow (->dbl a) (->dbl b))))
 (def-var! "clojure.math" "exp" (m1 exp))
-(def-var! "clojure.math" "expm1" (n1 jolt-math-expm1))
+(def-var! "clojure.math" "expm1" (lambda (x) (jolt-math-expm1 (->dbl x))))
 (def-var! "clojure.math" "log" (m1c log))
 ;; Math.log10 is fdlibm's e_log10 (the JDK's FdLibm.Log10), ported over the
 ;; high word as cbrt is above; it also backs clojure.math/log10 so the two never
@@ -375,8 +375,8 @@
               (z (fl+ (fl* y 3.69423907715893078616e-13)            ; log10(2) lo
                       (fl* 4.34294481903251816668e-01 (fdlibm-log m)))))  ; 1/ln(10)
          (fl+ z (fl* y 3.01029995663611771306e-01)))))))           ; log10(2) hi
-(def-var! "clojure.math" "log10" (n1 jolt-math-log10))
-(def-var! "clojure.math" "log1p" (n1 jolt-math-log1p))
+(def-var! "clojure.math" "log10" (lambda (x) (jolt-math-log10 (->dbl x))))
+(def-var! "clojure.math" "log1p" (lambda (x) (jolt-math-log1p (->dbl x))))
 (def-var! "clojure.math" "sin" (m1 sin))
 (def-var! "clojure.math" "cos" (m1 cos))
 (def-var! "clojure.math" "tan" (m1 tan))
@@ -415,6 +415,51 @@
 (def-var! "clojure.math" "increment-exact" jolt-math-increment-exact)
 (def-var! "clojure.math" "decrement-exact" jolt-math-decrement-exact)
 (def-var! "clojure.math" "negate-exact" jolt-math-negate-exact)
+;; clojure.math's :arglists, with the reference's ^double/^long tags. They are
+;; what the JVM compiler reads to call a clojure.math fn through its primitive
+;; interface, so (/ (clojure.math/sqrt 4) 0) is the double division, ##Inf; the
+;; analyzer reads a ^double on every arglist the same way (host-contract.ss
+;; hc-cell-num-ret, #2044). Every fn tagged ^double here answers a flonum for any
+;; number (make rettype checks it).
+(define clojure-math-arglists
+  ;; name, return tag, then each parameter's name and tag (#f: untagged)
+  '(("IEEE-remainder" "double" ("dividend" . "double") ("divisor" . "double"))
+    ("acos" "double" ("a" . "double")) ("asin" "double" ("a" . "double"))
+    ("atan" "double" ("a" . "double")) ("atan2" "double" ("y" . "double") ("x" . "double"))
+    ("cbrt" "double" ("a" . "double")) ("ceil" "double" ("a" . "double"))
+    ("copy-sign" "double" ("magnitude" . "double") ("sign" . "double"))
+    ("cos" "double" ("a" . "double")) ("cosh" "double" ("x" . "double"))
+    ("exp" "double" ("a" . "double")) ("expm1" "double" ("x" . "double"))
+    ("floor" "double" ("a" . "double")) ("get-exponent" #f ("d" . "double"))
+    ("hypot" "double" ("x" . "double") ("y" . "double"))
+    ("log" "double" ("a" . "double")) ("log10" "double" ("a" . "double"))
+    ("log1p" "double" ("x" . "double"))
+    ("next-after" "double" ("start" . "double") ("direction" . "double"))
+    ("next-down" "double" ("d" . "double")) ("next-up" "double" ("d" . "double"))
+    ("pow" "double" ("a" . "double") ("b" . "double")) ("random" "double")
+    ("rint" "double" ("a" . "double")) ("round" "long" ("a" . "double"))
+    ("scalb" "double" ("d" . "double") ("scaleFactor" . #f))
+    ("signum" "double" ("d" . "double")) ("sin" "double" ("a" . "double"))
+    ("sinh" "double" ("x" . "double")) ("sqrt" "double" ("a" . "double"))
+    ("tan" "double" ("a" . "double")) ("tanh" "double" ("x" . "double"))
+    ("to-degrees" "double" ("r" . "double")) ("to-radians" "double" ("deg" . "double"))
+    ("ulp" "double" ("d" . "double"))
+    ("add-exact" "long" ("x" . "long") ("y" . "long"))
+    ("subtract-exact" "long" ("x" . "long") ("y" . "long"))
+    ("multiply-exact" "long" ("x" . "long") ("y" . "long"))
+    ("increment-exact" "long" ("a" . "long")) ("decrement-exact" "long" ("a" . "long"))
+    ("negate-exact" "long" ("a" . "long"))
+    ("floor-div" "long" ("x" . "long") ("y" . "long"))
+    ("floor-mod" "long" ("x" . "long") ("y" . "long"))))
+(let ((kw-tag (keyword #f "tag")) (kw-arglists (keyword #f "arglists")))
+  (define (tag-meta t) (if t (jolt-hash-map kw-tag (jolt-symbol #f t)) jolt-nil))
+  (for-each
+    (lambda (e)
+      (let* ((params (map (lambda (p) (jolt-symbol/meta #f (car p) (tag-meta (cdr p)))) (cddr e)))
+             (v (apply jolt-vector params))
+             (arglist (if (cadr e) (jolt-with-meta v (tag-meta (cadr e))) v)))
+        (set-var-meta! "clojure.math" (car e) (jolt-hash-map kw-arglists (jolt-list arglist)))))
+    clojure-math-arglists))
 
 ;; ---- java.lang.Math -------------------------------------------------------
 ;; java.lang.Math: sqrt/pow/floor/ceil/trig/log/exp always return a DOUBLE on the

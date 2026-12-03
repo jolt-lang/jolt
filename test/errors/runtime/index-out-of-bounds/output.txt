@@ -1,4 +1,4 @@
-Unhandled exception (IndexOutOfBoundsException): index out of bounds
+Unhandled exception (IndexOutOfBoundsException)
   at ./test/errors/runtime/index-out-of-bounds/input.clj:5:1
   trace:
     input/f (./test/errors/runtime/index-out-of-bounds/input.clj:3)

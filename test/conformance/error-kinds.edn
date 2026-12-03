@@ -65,6 +65,11 @@
  :read/odd-entries-in-map
  "A map literal with an odd number of forms, so some key has no value."
 
+ :read/invalid-metadata
+ "A `^` metadata form that is not a symbol, keyword, string, vector or map, as
+  in `^1 x` or `^#{a} x`. An `IllegalArgumentException` on both runtimes. A
+  vector reads as `:param-tags`, a symbol or string as `:tag`."
+
  :analyze/invalid-def
  "A `def` whose first argument is not a symbol, or one with too few or too many
   arguments: a name, then an optional docstring and an optional value."

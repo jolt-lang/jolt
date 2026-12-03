@@ -409,6 +409,26 @@
             (sm-cps-seq ctx (vec (rest ex))
                         (fn [_ args] (apply list (:name rec) args))))
 
+          ;; Member and constructor calls. macroexpand hands (.m x a) and (C. a)
+          ;; back as (. x m a) and (new C a), as Compiler.macroexpand1 does, so
+          ;; these are where the sugared spellings land too. Their operands are
+          ;; CPS'd like an application's and the member and class names stay as
+          ;; written. A symbol target stays in place: (. Math abs a) names a
+          ;; static only while its target is that symbol, and a symbol never parks.
+          (and (= sf 'new) (symbol? (second ex)))
+          (sm-cps-seq ctx (vec (drop 2 ex))
+                      (fn [_ args]
+                        (list k (with-meta (apply list h (second ex) args) (meta ex)))))
+
+          (and (= sf '.) (>= (count ex) 3) (symbol? (nth ex 2)))
+          (let [t (second ex)
+                m (nth ex 2)
+                rebuild (fn [t args] (list k (with-meta (apply list h t m args) (meta ex))))]
+            (if (symbol? t)
+              (sm-cps-seq ctx (vec (drop 3 ex)) (fn [_ args] (rebuild t args)))
+              (sm-cps-seq ctx (vec (cons t (drop 3 ex)))
+                          (fn [_ args] (rebuild (first args) (rest args))))))
+
           ;; A form this pass does not rewrite. Emitting it whole is correct: a
           ;; park inside it captures a continuation, and that capture includes the
           ;; pending (k _) frame, so the resume carries on properly.

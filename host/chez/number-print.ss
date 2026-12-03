@@ -19,6 +19,19 @@
 ;; its digit search is arbitrary-precision and its ties go the other way.
 
 
+;; Fixnum width. The digit producers below marked /fx hold a 17-digit
+;; significand, 2^52 and 2^59 constants and 28-bit limb products in fixnums,
+;; through unsafe ops: sound on a 61-bit fixnum, wrong on a 30-bit one (tpb32b,
+;; tpb32l), where the first double past nine digits indexed a string out of
+;; bounds. Each has a /g twin below in generic arithmetic, which is exact at any
+;; width, and flonum-width-arm picks one at EXPAND time through hasheq.ss's
+;; define-width-op, so a wide build compiles exactly the /fx code it always did.
+;; JOLT_NARROW_HASH=1 selects the /g arm on a wide machine, which is how
+;; `make narrowhash` runs it (test/chez/flonum-print-narrow-test.ss).
+(define-syntax flonum-wide-arm (syntax-rules () ((_ wide narrow) wide)))
+(define-syntax flonum-narrow-arm (syntax-rules () ((_ wide narrow) narrow)))
+(define-width-op flonum-width-arm flonum-wide-arm flonum-narrow-arm)
+
 ;; The fast path: a double that some decimal of at most 15 significant digits
 ;; reads back as -- 1.1, 3.25, 0.001, what EDN and JSON mostly carry -- has its
 ;; digits found in flonum arithmetic, about a third of Schubfach's time, which
@@ -68,7 +81,23 @@
                        (if (and (fl>= n 1.0) (fl= (fl/ n p) x))
                            (flonum-fixnum-digits/fx (flonum->fixnum n) k)
                            (loop (fx+ k 1))))))))))
-(define (flonum-fast-digits x) (let ((d (flonum-fast-digits/fx x))) (and d (fx-digits-pair->strings d))))
+;; the same search with the digits found in exact arithmetic (N reaches 10^15)
+(define (flonum-fast-digits/g x)
+  (and (fl>= x 1e-22) (fl< x 1e15)
+       (let loop ((k 0))
+         (and (fx< k 23)
+              (let* ((p (vector-ref flonum-pow10 k))
+                     (y (fl* x p)))
+                (and (fl< y 1e15)
+                     (let ((n (flround y)))
+                       (if (and (fl>= n 1.0) (fl= (fl/ n p) x))
+                           (sf-to-digits/g (exact n) (- k))
+                           (loop (fx+ k 1))))))))))
+(define (digits-pair->strings/g d) (cons (number->string (car d)) (cdr d)))
+(define (flonum-fast-digits x)
+  (flonum-width-arm
+    (let ((d (flonum-fast-digits/fx x))) (and d (fx-digits-pair->strings d)))
+    (let ((d (flonum-fast-digits/g x))) (and d (digits-pair->strings/g d)))))
 
 ;; --- Schubfach --------------------------------------------------------------
 ;; DoubleToDecimal.toDecimal, ported. The paper: R. Giulietti, "The Schubfach way
@@ -82,9 +111,15 @@
 ;; 64..126 as the sticky bit is exactly what the JDK's rop computes.
 ;; fixnum arithmetic: E is a binary exponent (|e| <= 1074) or a decimal one
 ;; (|e| <= 324), so every product stays below 2^50 (#1713)
-(define (sf-flog10pow2 e) (fxsra (fx* e 661971961083) 41))
-(define (sf-flog10-3q-pow2 e) (fxsra (fx+ (fx* e 661971961083) -274743187321) 41))
-(define (sf-flog2pow10 e) (fxsra (fx* e 913124641741) 38))
+(define (sf-flog10pow2 e)
+  (flonum-width-arm (fxsra (fx* e 661971961083) 41)
+                    (bitwise-arithmetic-shift-right (* e 661971961083) 41)))
+(define (sf-flog10-3q-pow2 e)
+  (flonum-width-arm (fxsra (fx+ (fx* e 661971961083) -274743187321) 41)
+                    (bitwise-arithmetic-shift-right (+ (* e 661971961083) -274743187321) 41)))
+(define (sf-flog2pow10 e)
+  (flonum-width-arm (fxsra (fx* e 913124641741) 38)
+                    (bitwise-arithmetic-shift-right (* e 913124641741) 38)))
 (define sf-g-table #f)
 (define (sf-g k)
   (let ((v (or sf-g-table
@@ -98,7 +133,7 @@
     (vector-ref v (+ k 324))))
 (define (sf-rop p)
   (let ((v (bitwise-arithmetic-shift-right p 127)))
-    (if (eqv? 0 (bitwise-bit-field p 64 127)) v (fxior v 1))))
+    (if (eqv? 0 (bitwise-bit-field p 64 127)) v (bitwise-ior v 1))))
 ;; The same rop over g's 28-bit limbs and a multiplier CP below 2^59, in
 ;; fixnums (#1713). The JDK takes g as two 63-bit halves and multiplies in longs
 ;; with multiplyHigh; a Chez fixnum is 61 bits, so the product is formed limb by
@@ -193,7 +228,52 @@
               (sf-to-decimal (fx- 0 mq) c 0)))
         ;; subnormal: below C_TINY the JDK scales by 10 for a second digit
         (if (fx<? t 3) (sf-to-decimal -1074 (fx* 10 t) -1) (sf-to-decimal -1074 t 0)))))
-(define (flonum-schubfach-digits x) (fx-digits-pair->strings (flonum-schubfach-digits/fx x)))
+;; The /g twins: the same steps over exact integers, every product through the
+;; bignum rop (sf-rop), and the digits' length counted on their text.
+(define (sf-to-digits/g f e)
+  (let strip ((m f) (z 0))
+    (if (eqv? 0 (remainder m 10))
+        (strip (quotient m 10) (+ z 1))
+        (cons m (+ (string-length (number->string m)) z e)))))
+(define (sf-to-decimal/g q c dk)
+  (let* ((out (bitwise-and c 1))
+         (cb (* c 4))
+         (regular (or (not (= c 4503599627370496)) (= q -1074)))
+         (k (if regular (sf-flog10pow2 q) (sf-flog10-3q-pow2 q)))
+         (h (+ q (sf-flog2pow10 (- k)) 2))
+         (g (sf-g k))
+         (vb (sf-rop (* g (bitwise-arithmetic-shift-left cb h))))
+         (vbl (sf-rop (* g (bitwise-arithmetic-shift-left (- cb (if regular 2 1)) h))))
+         (vbr (sf-rop (* g (bitwise-arithmetic-shift-left (+ cb 2) h))))
+         (s (bitwise-arithmetic-shift-right vb 2)))
+    (or (and (>= s 100)
+             (let* ((sp10 (* 10 (quotient s 10)))
+                    (tp10 (+ sp10 10))
+                    (upin (<= (+ vbl out) (* sp10 4)))
+                    (wpin (<= (+ (* tp10 4) out) vbr)))
+               (and (not (eq? upin wpin)) (sf-to-digits/g (if upin sp10 tp10) k))))
+        (let* ((t (+ s 1))
+               (uin (<= (+ vbl out) (* s 4)))
+               (win (<= (+ (* t 4) out) vbr)))
+          (if (not (eq? uin win))
+              (sf-to-digits/g (if uin s t) (+ k dk))
+              (let ((cmp (- vb (* (+ s t) 2))))
+                (sf-to-digits/g (if (or (< cmp 0) (and (= cmp 0) (even? s))) s t)
+                                (+ k dk))))))))
+(define (flonum-schubfach-digits/g x)
+  (let* ((hi (sa-flonum-hi32 x))
+         (bq (bitwise-and (bitwise-arithmetic-shift-right hi 20) #x7ff))
+         (t (+ (* (bitwise-and hi #xfffff) 4294967296) (sa-flonum-lo32 x))))
+    (if (> bq 0)
+        (let ((mq (- 1075 bq)) (c (+ 4503599627370496 t)))
+          (or (and (> mq 0) (< mq 53)
+                   (let ((f (bitwise-arithmetic-shift-right c mq)))
+                     (and (= (bitwise-arithmetic-shift-left f mq) c) (sf-to-digits/g f 0))))
+              (sf-to-decimal/g (- mq) c 0)))
+        (if (< t 3) (sf-to-decimal/g -1074 (* 10 t) -1) (sf-to-decimal/g -1074 t 0)))))
+(define (flonum-schubfach-digits x)
+  (flonum-width-arm (fx-digits-pair->strings (flonum-schubfach-digits/fx x))
+                    (digits-pair->strings/g (flonum-schubfach-digits/g x))))
 
 ;; Double.toString's layout of the decimal 0.DIGITS x 10^POINT
 ;; Double.toString's layout of (digits . point). The plain decimal forms
@@ -240,13 +320,17 @@
       (cons "0" 1)
       (or (flonum-fast-digits (flabs x)) (flonum-schubfach-digits (flabs x)))))
 (define (jolt-flonum->string x)
-  (cond ((fl= x 0.0) (if (fx=? 0 (sa-flonum-hi32 x)) "0.0" "-0.0"))
+  (cond ((fl= x 0.0) (if (eqv? 0 (sa-flonum-hi32 x)) "0.0" "-0.0"))
         ;; NaN and the infinities print as jolt-num->string decides, before here
         ((not (fl= (fl- x x) 0.0)) (number->string x))
         (else
-         (let* ((ax (flabs x))
-                (d (or (flonum-fast-digits/fx ax) (flonum-schubfach-digits/fx ax))))
-           (flonum-layout/fx (fl<? x 0.0) (car d) (cdr d))))))
+         (flonum-width-arm
+           (let* ((ax (flabs x))
+                  (d (or (flonum-fast-digits/fx ax) (flonum-schubfach-digits/fx ax))))
+             (flonum-layout/fx (fl<? x 0.0) (car d) (cdr d)))
+           (let* ((ax (flabs x))
+                  (d (or (flonum-fast-digits/g ax) (flonum-schubfach-digits/g ax))))
+             (flonum-layout (fl<? x 0.0) (number->string (car d)) (cdr d)))))))
 ;; flonum-layout's plain decimal forms with the digits M (a fixnum, no trailing
 ;; zero) written once, into the result itself: the digit string and the copy
 ;; out of it were a third of a 17-digit double's print. The scientific form,

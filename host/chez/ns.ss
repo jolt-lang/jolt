@@ -732,11 +732,16 @@
       (let ((env a) (sym (car rest)))
         (if (and (pmap? env) (pmap-contains? env sym)) jolt-nil (jolt-resolve-1 sym)))))
 
+;; find-var is Var.find: a namespace that does not exist is the JVM's
+;; IllegalArgumentException, not a missing var.
 (define (jolt-find-var sym)
   (let ((sns (symbol-t-ns sym)) (nm (symbol-t-name sym)))
-    (if (string? sns)
-        (let ((c (var-cell-lookup sns nm))) (if (and c (var-cell-defined? c)) c jolt-nil))
-        (throw-jvm (quote IllegalArgumentException) "Symbol must be namespace-qualified"))))
+    (cond ((not (string? sns))
+           (throw-jvm (quote IllegalArgumentException) "Symbol must be namespace-qualified"))
+          ((not (chez-ns-exists? sns))
+           (throw-jvm (quote IllegalArgumentException) (string-append "No such namespace: " sns)))
+          (else
+           (let ((c (var-cell-lookup sns nm))) (if (and c (var-cell-defined? c)) c jolt-nil))))))
 
 ;; ns-unmap: clear the mapping — drop defined? and reset the root to unbound, so a
 ;; later resolve returns nil. Also records an 'unmapped tombstone in the refer table

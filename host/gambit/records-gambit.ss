@@ -2428,6 +2428,28 @@
         tag))
     (jch-set-supers! tag '("clojure.lang.IType"))
     (deftype-ctor-tag-set! ctor tag)
+    (let* ((metas (if (and (pair? rest-args)
+                           (pair? (cdr rest-args))
+                           (pair? (cddr rest-args)))
+                      (seq->list (caddr rest-args))
+                      '()))
+           (basis (apply
+                    jolt-vector
+                    (let loop ((ks kws) (ms metas))
+                      (if (null? ks)
+                          '()
+                          (let ((s (jolt-symbol
+                                     #f
+                                     (keyword-t-name (car ks))))
+                                (m (if (pair? ms) (car ms) jolt-nil)))
+                            (cons
+                              (if (jolt-nil? m) s (jolt-with-meta s m))
+                              (loop
+                                (cdr ks)
+                                (if (pair? ms) (cdr ms) '())))))))))
+      (user-type-statics-merge!
+        tag
+        (list (cons "getBasis" (lambda () basis)))))
     (register-record-shape!
       (string-append
         (chez-current-ns)
@@ -4952,7 +4974,7 @@
                      (symbol-t-name name-sym))
                    #f)))
       (when (and ctor shape)
-        (class-statics-merge!
+        (user-type-statics-merge!
           tag
           (list
             (cons

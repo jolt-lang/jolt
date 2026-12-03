@@ -168,7 +168,16 @@
     :match (fn [{:keys [b form]}]
              (and (#{:value :jvm-throws} b)
                   (contains-any? form ["Integer/" "(int " "(short " "(byte " "unchecked-int"
-                                       "unchecked-short" "unchecked-byte" "unchecked-char"])))}])
+                                       "unchecked-short" "unchecked-byte" "unchecked-char"])))}
+   {:id :fn-comparator-int-result
+    :doc "known-divergences.edn :host-model: a fn Comparator's numeric result is ordered by its sign, not its intValue"
+    :match (fn [{:keys [b form]}] (and (= b :value) (str/includes? form "(fn [a b] (- a b))")))}
+   {:id :print-dup-sorted-map-entry
+    :doc "known-divergences.edn: print-dup of a sorted map's entry names MapEntry, not PersistentTreeMap$BlackVal"
+    :match (fn [{:keys [b form]}] (and (= b :value) (str/includes? form "*print-dup*") (str/includes? form "sorted-map")))}
+   {:id :abs-long-min-promotes
+    :doc "known-divergences.edn: (abs Long/MIN_VALUE) promotes to a bigint, as jolt's overflow model does for -"
+    :match (fn [{:keys [b form]}] (and (= b :value) (str/includes? form "abs") (str/includes? form "-9223372036854775808")))}])
 
 ;; ---- divergences already filed ---------------------------------------------
 ;; Not documented by jolt, so still bugs, but already filed upstream: a repeat
@@ -200,18 +209,9 @@
                   (or (and (str/includes? form "reductions") (re-find #"#deref|Reduced" (jolt-said jolt)))
                       (and (str/includes? form "(meta ") (re-find #"\(update-(keys|vals) " form))
                       (str/includes? form "(dotimes "))))}
-   {:id :gh-2036-cl-format
-    :match (fn [{:keys [b jolt]}]
-             (and (= b :jolt-throws)
-                  (re-find #"is not implemented|Directive \\\\\"[eEgGpP]\\\\\" is undefined|Directive \"[eEgGpP]\" is undefined"
-                           (str (:msg jolt)))))}
    {:id :gh-2024-reduce-kv
     :match (fn [{:keys [b jolt]}]
              (and (#{:jolt-throws :throw-class} b) (str/includes? (str (:msg jolt)) ":kv-reduce of protocol")))}
-   {:id :gh-2040-negative-zero
-    :match (fn [{:keys [b jvm jolt]}]
-             (and (= b :value)
-                  (= (str/replace (:text jvm) #"(?<![\d.])0\.0" "Z") (str/replace (:text jolt) #"-0\.0" "Z"))))}
    {:id :gh-2017-bigint-of-bigdec
     :match (fn [{:keys [b jolt]}] (and (#{:jolt-throws :throw-class} b) (str/includes? (str (:msg jolt)) "is not a real number")))}
    {:id :gh-2013-gh-2019-str-quoting
@@ -220,15 +220,10 @@
     :match (fn [{:keys [b jvm jolt]}]
              (and (= b :value) (re-find #"\\[\"\\]" (:text jvm))
                   (= (str/replace (:text jvm) #"[\\\"]" "") (str/replace (:text jolt) #"[\\\"]" ""))))}
-   {:id :gh-2045-comparator-int-result
-    ;; the JVM's fn-as-Comparator takes the int value of a long result
-    :match (fn [{:keys [b form]}] (and (= b :value) (str/includes? form "(fn [a b] (- a b))")))}
    {:id :gh-2027-pow-generic
     :match (fn [{:keys [b form jolt]}] (and (= b :value) (str/includes? form "pow") (str/includes? (:text jolt) "NaN")))}
    {:id :gh-2020-double-tostring-float
     :match (fn [{:keys [b form]}] (and (= b :value) (str/includes? form "Double/toString") (str/includes? form "(float ")))}
-   {:id :gh-2042-regex-word-boundary
-    :match (fn [{:keys [b form]}] (and (#{:value :jolt-throws} b) (str/includes? form "\\b")))}
    {:id :gh-2026-format-upper-nonfinite
     :match (fn [{:keys [b form jvm]}] (and (= b :value) (re-find #"%[^%]*[EG]" form) (re-find #"INFINITY|NAN" (:text jvm))))}
    {:id :gh-2026-format-alternate-point
@@ -236,9 +231,6 @@
    {:id :gh-2025-regroups-class
     :match (fn [{:keys [b jvm jolt]}] (and (= b :throw-class) (= "IllegalStateException" (:root jvm))
                                            (str/includes? (str (:msg jolt)) "No match found")))}
-   {:id :gh-2043-format-error-class
-    :match (fn [{:keys [b form jvm]}] (and (= b :throw-class) (str/includes? form "(format ")
-                                           (re-find #"Format" (:root jvm))))}
    {:id :gh-2020-tostring-infinite
     :match (fn [{:keys [b jvm jolt]}]
              (and (= b :value) (re-find #"##-?[Ii]nf|##NaN" (:text jolt))
@@ -257,8 +249,6 @@
     :match (fn [{:keys [b form]}] (and (= b :value) (str/includes? form ".equals") (str/includes? form "FzRec")))}
    {:id :gh-2031-partition-zero
     :match (fn [{:keys [b form]}] (and (= b :value) (re-find #"\(partitionv? 0 " form)))}
-   {:id :gh-2045-nth-message
-    :match (fn [{:keys [b jvm jolt]}] (and (= b :value) (= "nil" (:text jvm)) (str/includes? (:text jolt) "out of bounds")))}
    {:id :gh-2033-format-bigdec-zero-exponent
     :match (fn [{:keys [b form]}] (and (= b :value) (re-find #"%[-#+ 0,(]*\d*(\.\d+)?[eEgG]" form) (re-find #"0E[+-]?\d+M|0\.0+M" form)))}
    {:id :gh-2028-nth
@@ -274,10 +264,6 @@
                   (not (str/includes? (:text jolt) "#object[["))))}
    {:id :gh-2034-split-limit
     :match (fn [{:keys [jolt]}] (re-find #"fx[-<>=?+*]*: \d+ is not a fixnum" (str (:msg jolt))))}
-   {:id :gh-2044-double-division
-    :match (fn [{:keys [b jvm jolt]}]
-             (and (= b :jolt-throws) (str/includes? (str (:msg jolt)) "Divide by zero")
-                  (re-find #"Inf|NaN" (str (:text jvm)))))}
 ;; found by this fuzzer and filed as beads (bd show <id>)
    {:id :jolt-v0ef1-nth-empty-lazy-seq
     :match (fn [{:keys [b form jvm]}]
@@ -298,16 +284,7 @@
    {:id :jolt-t75l5-bigdec-parse-cause
     :match (fn [{:keys [b form jvm]}]
              (and (= b :throw-class) (str/includes? form "(bigdec ")
-                  (= "NumberFormatException" (:cls jvm))))}
-   {:id :gh-2045-minor
-    :match (fn [{:keys [b form]}]
-             (and (= b :value)
-                  (or (and (str/includes? form "counted?") (str/includes? form "(drop "))
-                      (and (str/includes? form "halt-when") (str/includes? form "(sequence "))
-                      (and (str/includes? form "*print-dup*") (str/includes? form "sorted-map"))
-                      (and (str/includes? form "abs") (str/includes? form "-9223372036854775808"))
-                      (and (str/includes? form "pp/pprint")
-                           (or (str/includes? form "*print-length* 0") (str/includes? form "set"))))))}])
+                  (= "NumberFormatException" (:cls jvm))))}])
 
 (defn classify
   "{:bucket b :severity s :rule id-or-nil :known id-or-nil} or nil when the

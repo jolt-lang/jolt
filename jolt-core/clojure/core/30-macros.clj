@@ -368,8 +368,8 @@
       (throw (new IllegalArgumentException
                   (str "defonce takes a name, an optional docstring and an init: "
                        "(defonce " n-str " doc-string? init)"))))
-    `(if-let [v# (jolt.host/find-var ~ns-str ~n-str)]
-       v#
+    `(if (jolt.host/find-var ~ns-str ~n-str)
+       nil
        ~(clojure.core/if doc
           `(def ~name ~doc ~expr)
           `(def ~name ~expr)))))
@@ -959,7 +959,7 @@
                                                specs)))
                            {} (merge-method-specs (type-class-file tname) (mapcat rest groups)))]
     `(do
-       (def ~tname (make-deftype-ctor (quote ~tname) [~@field-kws] [~@field-tags] [~@field-muts]))
+       (def ~tname (make-deftype-ctor (quote ~tname) [~@field-kws] [~@field-tags] [~@field-muts] (quote ~(map meta fields))))
        (def ~arrow ~tname)
        ~@(inline-impl-registrations tname by-name groups)
        ~tname)))
@@ -1451,7 +1451,7 @@
                                                            (fn ~@(map (fn [c] (type-method-clause (cons (vary-meta (first c) assoc :jolt/type-name (name name-sym)) (rest c))))
                                                                       (get by-name nm)))))
                                 names))))
-                 groups))))
+                 groups) ~name-sym)))
 
 ;; --- laziness --------------------------------------------------------------
 ;; lazy-seq / lazy-cat moved to the 00-syntax tier: the seq/coll tiers (10-seq,

@@ -46,6 +46,21 @@
    "exp" ["flexp" 1] "log" ["fllog" 1] "floor" ["flfloor" 1] "ceil" ["flceiling" 1]
    "pow" ["jolt-fl-pow" 2] "abs" ["flabs" 1]})
 
+;; java.lang.Math members whose every overload returns a primitive double, as
+;; name -> the JVM method's arity. A call to one the branch above cannot lower
+;; (an integer or untyped argument) is still a double on the JVM, so it types
+;; :double, and (/ (Math/sqrt 4) 0) is the double division, ##Inf (#2044). The
+;; host-static call answers it, so the type is a claim about the shims in
+;; host/chez/java/math.ss: :num-ret-guard has the back end check it, and make
+;; rettype checks every shim here answers a flonum. Members with an int, long or
+;; float overload (abs, max, min, signum, ulp, copySign, nextUp, scalb, ...) are
+;; not here: their result follows the argument.
+(def math-dbl-ret
+  {"sqrt" 1 "cbrt" 1 "pow" 2 "hypot" 2 "exp" 1 "expm1" 1 "log" 1 "log10" 1
+   "log1p" 1 "sin" 1 "cos" 1 "tan" 1 "asin" 1 "acos" 1 "atan" 1 "atan2" 2
+   "sinh" 1 "cosh" 1 "tanh" 1 "floor" 1 "ceil" 1 "rint" 1 "toRadians" 1
+   "toDegrees" 1 "IEEEremainder" 2 "random" 0})
+
 ;; java.lang.Math members that are integer-in/integer-out on the JVM, as
 ;; [op arity] over the jolt-l-* fixnum macros (host/chez/seq.ss). Without this a
 ;; Math call on a proven :long took host-static-call — a string-keyed method
@@ -410,8 +425,11 @@
   (when (and (= :host-static (get fnode :op)) (= "Math" (get fnode :class))
              ;; an int overload with its own member (abs(int) wraps at 32 bits)
              (nil? (get fnode :entry)))
-    (or (math-fl-invoke node1 (get math-fl-ops (get fnode :member)) ars n)
-        (math-lng-invoke node1 (get math-lng-ops (get fnode :member)) ars n))))
+    (let [member (get fnode :member)]
+      (or (math-fl-invoke node1 (get math-fl-ops member) ars n)
+          (math-lng-invoke node1 (get math-lng-ops member) ars n)
+          (when (= n (get math-dbl-ret member))
+            [:double (assoc node1 :num-ret-guard :double)])))))
 
 ;; (aget ^doubles-array i) -> unboxed flvector read, result proven :double, so
 ;; the surrounding arithmetic unboxes to fl*/fl+. A PROVEN-:long (or fixnum-

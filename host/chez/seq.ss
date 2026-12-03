@@ -1075,9 +1075,9 @@
                            (if (jolt-nil? s) last (loop (jolt-seq (seq-more s)) (seq-first s)))))
 ;; nth over a seq (walks; forces lazily). default? selects the 3-arg behavior.
 (define (seq-nth coll i default? d)
-  (if (fx<? i 0) (if default? d (jolt-throw (jolt-host-throwable "java.lang.IndexOutOfBoundsException" "index out of bounds")))
+  (if (fx<? i 0) (if default? d (jolt-throw (jolt-host-throwable "java.lang.IndexOutOfBoundsException" jolt-nil)))
       (let loop ((s (jolt-seq coll)) (i i))
-        (cond ((jolt-nil? s) (if default? d (jolt-throw (jolt-host-throwable "java.lang.IndexOutOfBoundsException" "index out of bounds"))))
+        (cond ((jolt-nil? s) (if default? d (jolt-throw (jolt-host-throwable "java.lang.IndexOutOfBoundsException" jolt-nil))))
               ((fx=? i 0) (seq-first s))
               (else (loop (jolt-seq (seq-more s)) (fx- i 1)))))))
 
@@ -1182,12 +1182,22 @@
 ;; second full dispatch, and a jolt.ffi :float result is a Float. Every other
 ;; mix still reaches the hooks, which float.ss extends.
 (define (jolt-floating? x) (or (flonum? x) (jfloat? x)))
+;; A long meeting a double is double arithmetic on the JVM: the long converts
+;; first. Chez's + and - treat an exact 0 as a true identity, (+ 0 -0.0) is
+;; -0.0 and (- 0 0.0) is -0.0, where the JVM answers 0.0 (#2040); so a flonum
+;; operand converts both, as jolt-mul2 does. A fixnum pair is tested first:
+;; that is the common case, and the one test made it cheaper than the bare
+;; number? pair it replaced.
 (define (jolt-add2 a b)
-  (cond ((and (number? a) (number? b)) (+ a b))
+  (cond ((and (fixnum? a) (fixnum? b)) (+ a b))
+        ((and (number? a) (number? b))
+         (if (or (flonum? a) (flonum? b)) (fl+ (real->flonum a) (real->flonum b)) (+ a b)))
         ((and (jolt-floating? a) (jolt-floating? b)) (fl+ (jfloat-unbox a) (jfloat-unbox b)))
         (else (jolt-add-slow a b))))
 (define (jolt-sub2 a b)
-  (cond ((and (number? a) (number? b)) (- a b))
+  (cond ((and (fixnum? a) (fixnum? b)) (- a b))
+        ((and (number? a) (number? b))
+         (if (or (flonum? a) (flonum? b)) (fl- (real->flonum a) (real->flonum b)) (- a b)))
         ((and (jolt-floating? a) (jolt-floating? b)) (fl- (jfloat-unbox a) (jfloat-unbox b)))
         (else (jolt-sub-slow a b))))
 ;; unary minus is Numbers.negate, not 0 - x: numeric shims extend the slow hook
@@ -1258,6 +1268,11 @@
 (define (jolt-quot-slow a b) (jolt-num2-throw-divisor-first a b))
 (define (jolt-rem-slow a b) (jolt-num2-throw-divisor-first a b))
 (define (jolt-mod-slow a b) (jolt-num2-throw-divisor-first a b))
+;; Numbers.quotient/remainder(double, double) truncate as (double)(long) q
+;; below 2^63, and a long has no negative zero: (quot 0 -1.5) and (quot -0.5 1.0)
+;; are 0.0, where fltruncate keeps q's sign (#2040). Past the long range q is
+;; already an integer, never zero.
+(define (jolt-quot-trunc q) (let ((t (fltruncate q))) (if (fl= t 0.0) 0.0 t)))
 (define (jolt-quot a b)
   (cond ((not (and (number? a) (number? b))) (jolt-quot-slow a b))
         ((or (flonum? a) (flonum? b))
@@ -1267,7 +1282,7 @@
                  (when (or (nan? q) (infinite? q))
                    (jolt-throw (jolt-host-throwable "java.lang.NumberFormatException"
                                                     "Infinite or NaN")))
-                 (fltruncate q)))))
+                 (jolt-quot-trunc q)))))
         ((eqv? b 0) (jolt-div0-throw))
         ((and (integer? a) (integer? b)) (quotient a b))
         (else (truncate (/ a b)))))
@@ -1280,7 +1295,7 @@
                  (when (or (nan? q) (infinite? q))
                    (jolt-throw (jolt-host-throwable "java.lang.NumberFormatException"
                                                     "Infinite or NaN")))
-                 (fl- n (fl* d (fltruncate q)))))))
+                 (fl- n (fl* d (jolt-quot-trunc q)))))))
         ((eqv? b 0) (jolt-div0-throw))
         ((and (integer? a) (integer? b)) (remainder a b))
         (else (- a (* b (truncate (/ a b)))))))
@@ -1443,14 +1458,20 @@
     ((_) 0)
     ((_ a) (jolt-add a))
     ((_ ea eb) (let ((a ea) (b eb))
-                 (if (and (number? a) (number? b)) (+ a b) (jolt-add2 a b))))
+                 (cond ((and (fixnum? a) (fixnum? b)) (+ a b))
+                       ((and (number? a) (number? b))
+                        (if (or (flonum? a) (flonum? b)) (fl+ (real->flonum a) (real->flonum b)) (+ a b)))
+                       (else (jolt-add2 a b)))))
     ((_ a b c ...) (jolt-n+ (jolt-n+ a b) c ...))))
 (define-syntax jolt-n-
   (syntax-rules ()
     ((_) (jolt-sub))
     ((_ a) (jolt-sub a))
     ((_ ea eb) (let ((a ea) (b eb))
-                 (if (and (number? a) (number? b)) (- a b) (jolt-sub2 a b))))
+                 (cond ((and (fixnum? a) (fixnum? b)) (- a b))
+                       ((and (number? a) (number? b))
+                        (if (or (flonum? a) (flonum? b)) (fl- (real->flonum a) (real->flonum b)) (- a b)))
+                       (else (jolt-sub2 a b)))))
     ((_ a b c ...) (jolt-n- (jolt-n- a b) c ...))))
 (define-syntax jolt-n*
   (syntax-rules ()

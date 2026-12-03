@@ -312,7 +312,7 @@
               (pvec-nth-in-range p i)
               (begin
                 (index-int-check! i)
-                (jolt-throw (jolt-host-throwable "java.lang.IndexOutOfBoundsException" "index out of bounds"))))))))
+                (jolt-throw (jolt-host-throwable "java.lang.IndexOutOfBoundsException" jolt-nil))))))))
 (define (pvec-nth-d p i d)
   (let ((i (->idx i)))
     (if (and (fixnum? i) (fx>=? i 0) (fx<? i (pvec-cnt p)))
@@ -409,7 +409,7 @@
                       (vec-set (pvec-tail p) (fx- i tailoff) x) (pv-derived-ent p))
              (mk-pvec cnt (pvec-shift p)
                       (pv-assoc-trie (pvec-shift p) (pvec-root p) i x) (pvec-tail p) (pv-derived-ent p)))))
-      (else (jolt-throw (jolt-host-throwable "java.lang.IndexOutOfBoundsException" "vector index out of bounds"))))))
+      (else (jolt-throw (jolt-host-throwable "java.lang.IndexOutOfBoundsException" jolt-nil))))))
 (define (pvec-peek p)
   (let ((n (pvec-cnt p))) (if (fx=? n 0) jolt-nil (pvec-nth-d p (fx- n 1) jolt-nil))))
 ;; pop the last trie chunk back into the tail; #f means the subtree emptied.
@@ -850,7 +850,7 @@
     (cond
       ((or (not (fixnum? start)) (not (fixnum? end))
            (fx<? start 0) (fx>? end cnt) (fx>? start end))
-       (jolt-throw (jolt-host-throwable "java.lang.IndexOutOfBoundsException" "slice index out of bounds")))
+       (jolt-throw (jolt-host-throwable "java.lang.IndexOutOfBoundsException" jolt-nil)))
       ((and (fx=? start 0) (fx=? end cnt)) p)
       ((fx=? start end) empty-pvec)
       ((fx<=? (fx- end start) pv-width)

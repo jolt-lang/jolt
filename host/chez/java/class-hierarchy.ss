@@ -642,9 +642,10 @@
 ;; StringSeq reduces itself only from an init: IReduceInit, not IReduce
 (jch-register-supers! "clojure.lang.StringSeq" '("clojure.lang.ASeq" "clojure.lang.Counted" "clojure.lang.IReduceInit"))
 (jch-register-supers! "clojure.lang.APersistentVector$RSeq" '("clojure.lang.ASeq" "clojure.lang.Counted"))
-;; The map/set seq views. PersistentArrayMap$Seq is Counted on the JVM; jolt
-;; materializes it into a cell chain, so it is not claimed here either.
-(jch-register-supers! "clojure.lang.PersistentArrayMap$Seq" '("clojure.lang.ASeq" "clojure.lang.IReduce"))
+;; The map/set seq views. An array map's seq is vector-backed like a vector's
+;; own (seq.ss pmap-view-seq), so jolt-count answers it without walking, and it
+;; is Counted as PersistentArrayMap$Seq is. A hash map's NodeSeq is not.
+(jch-register-supers! "clojure.lang.PersistentArrayMap$Seq" '("clojure.lang.ASeq" "clojure.lang.Counted" "clojure.lang.IReduce"))
 (jch-register-supers! "clojure.lang.PersistentHashMap$NodeSeq" '("clojure.lang.ASeq"))
 (jch-register-supers! "clojure.lang.PersistentTreeMap$Seq" '("clojure.lang.ASeq"))
 (jch-register-supers! "clojure.lang.APersistentMap$KeySeq" '("clojure.lang.ASeq"))

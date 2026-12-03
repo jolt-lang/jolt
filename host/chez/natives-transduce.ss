@@ -52,9 +52,13 @@
         (cond
           ((pair? (unbox buf)) (values src acc completed))
           (completed (values src acc #t))
+          ;; completion may flush. TransformerIterator completes with its own
+          ;; nil accumulator, not the reduced value, so halt-when (which only
+          ;; short-circuits a completion handed its halt map) passes it on and a
+          ;; stateful xform downstream flushes, as on the JVM.
           ((jolt-reduced? acc)
-           (jolt-invoke xrf (jolt-reduced-val acc))      ; completion may flush
-           (loop src (jolt-reduced-val acc) #t))
+           (jolt-invoke xrf jolt-nil)
+           (loop src jolt-nil #t))
           ((not multi?)
            (let ((s (jolt-seq src)))
              (if (jolt-nil? s)

@@ -72,6 +72,19 @@
            :jvm "\"user$evalN$fn__N$G__N__N\""
            :jolt "\"user$kd_pfc\""}
    :note "Every other fn's class follows the JVM's Compiler naming; only the counters differ there (the :prose entry on generated class names)."}
+  ;; A namespace-qualified constructor head. Compiler.macroexpand1 desugars
+  ;; (Name. …) from the symbol's NAME alone, so (other.ns/Name. 1) becomes
+  ;; (new Name 1) and the namespace is dropped. jolt reads that head as the
+  ;; deftype Name of other.ns (sci's types/Reified. and friends), which (new Name
+  ;; …) would no longer name, so macroexpand leaves it as written.
+  {:category :host-model
+   :behavior "(macroexpand-1 '(other.ns/Name. 1))"
+   :jvm "(new Name 1), the namespace dropped"
+   :jolt "unchanged, since jolt constructs other.ns's deftype from it"
+   :check {:expr "(macroexpand-1 (quote (kd.other/Thing. 1)))"
+           :jvm "(new Thing 1)"
+           :jolt "(kd.other/Thing. 1)"}
+   :note "Unqualified (Name. …) desugars to (new Name …) on both (host/chez/natives-reader.ss nr-desugar-interop)."}
   ;; The JVM checks core macro calls against clojure.core.specs.alpha before
   ;; expanding them; jolt carries no macro specs. A malformed call still fails at
   ;; compile time on both -- (let [x] 1), (for [] 1), (doseq [x] 1) -- but with
@@ -434,6 +447,19 @@
            :jvm "false"
            :jolt "true"}
    :note "Numeric-category-blind value equality; a deep = property, not a cheap fix. Verified against Clojure 1.12.5."}
+  ;; format's integer conversions take Byte through Long and BigInteger, and a
+  ;; clojure.lang.BigInt is none of them, so the JVM refuses (format "%d" 5N).
+  ;; jolt has one exact-integer type: a BigInt inside the long range IS a long,
+  ;; and one outside it is the same bignum (biginteger x) gives, so %d %x %o
+  ;; print it. Found with #2043's Formatter differential.
+  {:category :numeric-model
+   :behavior "(format \"%d\" 123456789012345678901234567890N)"
+   :jvm "throws IllegalFormatConversionException \"d != clojure.lang.BigInt\""
+   :jolt "\"123456789012345678901234567890\" — a BigInt and a BigInteger are the same value"
+   :check {:expr "(format \"%d\" 123456789012345678901234567890N)"
+           :jvm "throws IllegalFormatConversionException"
+           :jolt "\"123456789012345678901234567890\""}
+   :note "(format \"%d\" (biginteger 123456789012345678901234567890N)) prints on both."}
   ;; A ratio becomes a double by the nearest double here (Chez's inexact). The
   ;; JVM's Ratio.doubleValue goes through BigDecimal at DECIMAL64, 16 significant
   ;; digits half-even, and DoubleOps converts a ratio operand the same way. Kept
@@ -1809,8 +1835,8 @@
            :jolt "\"(?i)a.c\""}
    :note "(.flags p) is 2 on both. A flag with an inline spelling (d i x m s u U) round-trips through .flags; LITERAL (16) and CANON_EQ (128) do not, since neither has one — LITERAL is spelled by quoting the source, CANON_EQ is a no-op."}
   ;; UNICODE_CHARACTER_CLASS is accepted (as a compile flag and as an inline
-  ;; (?U)) but not yet applied: the JVM makes \w \d \s \b and the POSIX
-  ;; \p{..} names Unicode-aware under it, jolt keeps them ASCII. The pieces are
+  ;; (?U)) but only \b and \B follow it: the JVM makes \w \d \s and the POSIX
+  ;; \p{..} names Unicode-aware under it too, jolt keeps them ASCII. The pieces are
   ;; in regex-translate.ss (unicode-category-ranges already builds the sets
   ;; \p{L} uses); jolt-janu tracks threading the flag through. Delete this entry
   ;; when that lands.
@@ -1845,17 +1871,6 @@
    :jolt "throws PatternSyntaxException — no grapheme-cluster rules"
    :check {:expr "(count (re-find (re-pattern \"\\\\X\") \"e\\u0301\"))"
            :jvm "2"
-           :jolt "throws PatternSyntaxException"}}
-  ;; \G is refused the same way. It anchors at the end of the previous match
-  ;; (the region start for the first find), and an irregex anchor sees the
-  ;; region origin, not where each find began. It used to fall through to the
-  ;; literal letter, so (re-find #"\G" "G") answered "G" and \G\d never matched.
-  {:category :restrictive
-   :behavior "(re-seq (re-pattern \"\\\\G\\\\d\") \"12a3\")"
-   :jvm "(\"1\" \"2\") — each find must start where the last one ended"
-   :jolt "throws PatternSyntaxException — no anchor at the previous match's end"
-   :check {:expr "(re-seq (re-pattern \"\\\\G\\\\d\") \"12a3\")"
-           :jvm "(\"1\" \"2\")"
            :jolt "throws PatternSyntaxException"}}
   {:category :restrictive
    :behavior "(re-find (re-pattern \"\\\\p{IsLatin}+\") \"abc\")"
@@ -2156,6 +2171,80 @@
            :jvm "true"
            :jolt "false"}
    :note "A higher-order use, (mapv double? xs), answers the same way."}
+  ;; A fn used as a Comparator: AFunction.compare takes the intValue of a
+  ;; numeric result, so a long difference past the int range wraps (4294967296
+  ;; is 0 as an int) and a fraction truncates to 0, "equal". jolt orders by the
+  ;; sign of the whole result, which is what the comparator says. #2045.
+  {:category :host-model
+   :behavior "(sort (fn [a b] (- a b)) [88 -2 4294967296]) — a fn comparator answering a number past the int range, or a fraction"
+   :jvm "(-2 4294967296 88): the result's intValue decides, so a difference of 2^32 reads as equal and -0.3 as 0"
+   :jolt "(-2 88 4294967296): the sign of the result decides"
+   :check {:expr "[(sort (fn [a b] (- a b)) [88 -2 4294967296]) (sort (fn [a b] (- a b)) [1.5 1.2 1.7])]"
+           :jvm "[(-2 4294967296 88) (1.5 1.2 1.7)]"
+           :jolt "[(-2 88 4294967296) (1.2 1.5 1.7)]"}
+   :note "A comparator answering an int-range integer (compare, or a difference of small numbers) sorts alike on both."}
+  ;; print-dup writes a collection as #=(<its class>/create [...]). A sorted
+  ;; map's entry on the JVM is a node of the red-black tree, so the class it
+  ;; names is PersistentTreeMap$BlackVal, which has no create and does not read
+  ;; back. jolt's sorted map is a B+tree whose entries are MapEntry, and prints
+  ;; the form that reads back as the entry. #2045.
+  {:category :printer-model
+   :behavior "(binding [*print-dup* true] (pr-str (first (sorted-map 1 2))))"
+   :jvm "\"#=(clojure.lang.PersistentTreeMap$BlackVal/create [1 2])\", a tree node class that does not read back"
+   :jolt "\"#=(clojure.lang.MapEntry/create [1 2])\""
+   :check {:expr "(binding [*print-dup* true] (pr-str (first (sorted-map 1 2))))"
+           :jvm "\"#=(clojure.lang.PersistentTreeMap$BlackVal/create [1 2])\""
+           :jolt "\"#=(clojure.lang.MapEntry/create [1 2])\""}
+   :note "An entry of a hash or array map prints MapEntry/create on both."}
+  ;; abs of a long is Numbers.abs, which is Math.abs, and that wraps for
+  ;; Long/MIN_VALUE. jolt's generic arithmetic promotes past the long range
+  ;; instead (see the loop-overflow note above), as (- Long/MIN_VALUE) does
+  ;; here where the JVM throws "long overflow"; abs follows the same model. #2045.
+  {:category :numeric-model
+   :behavior "(abs Long/MIN_VALUE)"
+   :jvm "-9223372036854775808, Math.abs wrapping"
+   :jolt "9223372036854775808N, the magnitude promoted"
+   :check {:expr "(abs Long/MIN_VALUE)"
+           :jvm "-9223372036854775808"
+           :jolt "9223372036854775808N"}
+   :note "(Math/abs Long/MIN_VALUE) is the host method and wraps on both."}
+  ;; An int array's store narrows a long past the int range to its low 32 bits.
+  ;; The JVM compiles (aset a i v) against RT.aset(int[], int, int) when a is
+  ;; known to be an int[] and v is a primitive long, and casts v with the checked
+  ;; RT.intCast; with v boxed, or a untyped, the Reflector's intValue wraps.
+  ;; jolt has no primitive/boxed distinction to choose on, so it takes the boxed
+  ;; rule, the one that never fails, as the hashCode entry above does. #2045.
+  {:category :integer-box-model
+   :behavior "(let [a (int-array 1)] (aset a 0 3000000000) (aget a 0)) — a long literal past the int range stored through an int-array local"
+   :jvm "throws ArithmeticException (integer overflow, RT.intCast of a primitive long)"
+   :jolt "-1294967296, the low 32 bits, as (aset a 0 (identity 3000000000)) is on the JVM"
+   :check {:expr "(let [a (int-array 1)] (aset a 0 3000000000) (aget a 0))"
+           :jvm "throws ArithmeticException"
+           :jolt "-1294967296"}
+   :note "A boxed value or an untyped array wraps on both. aset-int casts with (int v) and throws on both."}
+  ;; A short array's store narrows the way Short.shortValue() does, like the
+  ;; byte array entry above. On the JVM RT.aset(short[], int, short) takes only a
+  ;; Short, so a long is "No matching method aset found". #2045.
+  {:category :permissive
+   :behavior "(aset (short-array 1) 0 70000) — an integer outside the short range stored into a short array"
+   :jvm "throws IllegalArgumentException (No matching method aset found taking 3 args)"
+   :jolt "stores the low 16 bits sign-folded: 70000 -> 4464"
+   :check {:expr "(let [a (short-array 1)] (aset a 0 70000) (aget a 0))"
+           :jvm "throws IllegalArgumentException"
+           :jolt "4464"}
+   :note "(short 70000) throws on both; portable code passes (short v) or (unchecked-short v)."}
+  ;; nth on an array reads through java.lang.reflect.Array.get on the JVM, whose
+  ;; ArrayIndexOutOfBoundsException carries no message, while aget's array
+  ;; access carries "Index 5 out of bounds for length 1". jolt lowers an untyped
+  ;; aget to nth, so the two share one read and one message: aget's. #2045.
+  {:category :host-model
+   :behavior "(nth (long-array 1) 5) — the message of an out-of-range nth on an array"
+   :jvm "ArrayIndexOutOfBoundsException with no message"
+   :jolt "ArrayIndexOutOfBoundsException \"Index 5 out of bounds for length 1\", aget's message"
+   :check {:expr "(try (nth (long-array 1) 5) (catch ArrayIndexOutOfBoundsException e (ex-message e)))"
+           :jvm "nil"
+           :jolt "\"Index 5 out of bounds for length 1\""}
+   :note "The exception class matches; only the message differs. nth on a vector, list or seq has no message on both."}
 ]
  :entries
  [;; sorted-map/sorted-set are a B+tree, not PersistentTreeMap's red-black tree,
