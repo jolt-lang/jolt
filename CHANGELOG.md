@@ -300,6 +300,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `(reduce-kv f init ())` and `(update-vals () f)` answer the empty result, and
   an element that is no entry throws `ClassCastException`. jolt threw
   "No implementation of method: :kv-reduce" for every one of them.
+- **`re-groups` with no match is `IllegalStateException`.** It threw a bare
+  ex-info "No match found", which `(catch IllegalStateException …)` could not
+  select; `.group` on the same matcher already threw the JVM's class.
 
 - **`clojure.data/diff` consults a type's own `EqualityPartition` and `Diff`.**
   `clojure.data` partitioned and diffed through plain functions, so a deftype
