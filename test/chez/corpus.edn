@@ -3368,6 +3368,9 @@
   {:suite "numbers / n-ary primitive arithmetic" :label "1 operand: +/*/min/max are the operand, - negates (^long)" :expected "[5 5 5 5 -5]" :actual "(do (defn nary1 [^long a] [(+ a) (* a) (min a) (max a) (- a)]) (nary1 5))" :portability :common}
   {:suite "numbers / n-ary primitive arithmetic" :label "1 operand over ^double, and / reciprocates" :expected "[4.0 4.0 4.0 4.0 -4.0 0.25]" :actual "(do (defn dnary1 [^double a] [(+ a) (* a) (min a) (max a) (- a) (/ a)]) (dnary1 4.0))" :portability :common}
   {:suite "numbers / arithmetic" :label "mod/rem/quot over BigDecimal operands" :expected "[2M 2M 2M 2M]" :actual "[(mod 8M 3M) (rem 8M 3M) (quot 8M 3M) (mod -1M 3M)]" :portability :common}
+  {:suite "numbers / arithmetic" :label "an exact zero meeting a double zero is double arithmetic, so the sum is +0.0" :expected "[\"0.0\" \"0.0\" \"0.0\" \"0.0\" \"-0.0\" 3.141592653589793]" :actual "[(str (- 0 0.0)) (str (+ 0 -0.0)) (str (+ -0.0 0)) (str (apply - [0 0.0])) (str (- 0.0)) (Math/atan2 (- 0 0.0) -1.0)]" :portability :common}
+  {:suite "numbers / arithmetic" :label "quot of zero by a negative double is +0.0" :expected "\"0.0\"" :actual "(str (quot 0 -1.5))" :portability :common}
+  {:suite "numbers / arithmetic" :label "double quot/rem truncate through a long, which has no negative zero" :expected "[\"0.0\" \"-0.0\" \"0.0\" \"-0.0\" \"-0.0\" \"0.0\"]" :actual "[(str (quot -0.5 1.0)) (str (rem -0.0 1.0)) (str (rem 0.0 -1.0)) (str (rem -0.0 1)) (str (- -0.0 0)) (str (- 0N 0.0))]" :portability :common}
   ;; BigDecimal x Double contagion: a double operand makes the result a Double
   ;; (3.0, not 3.0M). An audit once called these divergences; they are JVM-correct
   ;; and pinned here so the claim cannot resurface. (byte 300) throwing and the
