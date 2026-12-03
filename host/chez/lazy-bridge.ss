@@ -457,7 +457,7 @@
   ;; an empty lazy seq realizes to nil, but it is still a Sequential: RT.nthFrom
   ;; walks it and throws, where (nth nil i) is nil
   ((coll i)   (if (jolt-lazyseq? coll)
-                  (let ([s (jolt-seq coll)])
+                  (let ((s (jolt-seq coll)))
                     (%ls-nth (if (jolt-nil? s) jolt-empty-list s) i))
                   (%ls-nth coll i)))
   ((coll i d) (if (jolt-lazyseq? coll) (%ls-nth (jolt-seq coll) i d) (%ls-nth coll i d)))))
