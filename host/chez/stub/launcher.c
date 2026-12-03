@@ -5,7 +5,7 @@
  *
  *     [stub bytes][boot bytes][boot-length : little-endian u64]["JOLTBOOT"]
  *
- * (see host/chez/java/io.ss jolt-append-payload!). At startup the stub locates
+ * (see host/chez/java/io.ss jolt-append-payload-file!). At startup the stub locates
  * its own executable, reads the trailing 16-byte frame to find the boot, and
  * maps the boot read-only out of the executable itself and registers the
  * mapping, unmapped once Sbuild_heap has consumed it (where mapping is not

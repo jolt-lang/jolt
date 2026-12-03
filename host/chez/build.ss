@@ -4357,7 +4357,7 @@
         (bld-relink-stub builddir native-link out-path)
         (jolt-spill-embedded! "stub/launcher" out-path))
     ;; link: stub bytes ++ boot ++ frame, then make it executable.
-    (jolt-append-payload! out-path (read-file-bytes boot))
+    (jolt-append-payload-file! out-path boot)
     (jolt-chmod-755 out-path)
     (ei-mark! "stub + payload link")
     (display (string-append "jolt build: wrote " out-path "\n"))

@@ -379,6 +379,20 @@
 ;; handed a class and has to answer what that class declares.
 (define chez-record-fields-tbl (make-hashtable string-hash string=?))
 
+;; declared field keywords of every defrecord (not deftype), kept current
+;; incrementally so the emitter's kw-site-head (#1713) can test membership in
+;; O(1) without materializing chez-record-shapes-map on every registration.
+;; Append-only: a field dropped by redefining a record stays listed (safe; at
+;; worst a non-record receiver pays the inline guard before falling back).
+;; Holds rec-tbl-mu on reads because this is an eq-hashtable rather than a
+;; strong general table, so concurrent rehashes are not safe to read unlocked.
+(define chez-record-field-kw-tbl (make-eq-hashtable))
+(define (chez-record-field-kws-add! fks)
+  (for-each (lambda (kw) (hashtable-set! chez-record-field-kw-tbl kw #t)) fks))
+(define (chez-record-field-kw? kw)
+  (jolt-with-mutex rec-tbl-mu
+    (and (hashtable-ref chez-record-field-kw-tbl kw #f) #t)))
+
 ;; --- inference-registry materialization cache ---------------------------------
 ;; chez-record-shapes-map / chez-protocol-methods-map walk the registries above
 ;; and rebuild a whole jolt map on every call. jolt.passes/run-passes calls BOTH
@@ -413,7 +427,9 @@
                     (vector field-kws field-tags type-tag))
     (hashtable-set! chez-record-fields-tbl type-tag field-kws)
     (hashtable-set! chez-record-dbl-tbl type-tag
-                    (list->vector (map chez-double-tag? field-tags))))
+                    (list->vector (map chez-double-tag? field-tags)))
+    (when (hashtable-ref chez-record-type-tbl type-tag #f)
+      (chez-record-field-kws-add! field-kws)))
   (chez-infer-registry-bump!))
 
 ;; Coerce ^double fields to flonums in-place on a freshly-built field vector.
