@@ -4833,4 +4833,8 @@
   {:suite "class-fast-path" :label "a redefined type's old class equals only itself" :expr "(load-string \"(ns ucls2.ns) (defrecord Rr [a]) (def old (class (->Rr 1))) (defrecord Rr [a]) [(= old (class (->Rr 1))) (= old old) (contains? #{old} (class (->Rr 1))) (contains? #{old} old)]\")" :expected "[false true false true]"}
   {:suite "class-fast-path" :label "an arm may not claim a pair of classes" :expr "(__register-eq! (fn [a b] (and (class? a) (class? b))) (fn [a b] false))" :expected :throws}
   {:suite "class-fast-path" :label "nor a class's hash" :expr "(__register-hash! (fn [x] (class? x)) (fn [x] 0))" :expected :throws}
+  ;; #2035: macroexpand turns (.m x) and (C. a) into (. x m) and (new C a). The go
+  ;; pass sees those and still rewrites a park in their operands the cheap way
+  ;; (no park op left inside an emitted-whole form), keeping a class target in place.
+  {:suite "go pass / member and ctor forms" :label "parks in . and new operands" :expr "(do (require (quote [clojure.core.async :as a])) (let [c (a/to-chan! [\"ab\" \"cd\" \"x\" \"-5\"]) body @(resolve (quote clojure.core.async/sm-cps-go-body)) cheap? (fn [f] (not (re-find #\"\\(clojure.core.async/<!\" (pr-str (body nil (list f))))))] [(a/<!! (a/go [(.toUpperCase (a/<! c)) (.concat (a/<! c) \"!\") (String. (a/<! c)) (Math/abs (Long/parseLong (a/<! c)))])) (cheap? (quote (.foo (clojure.core.async/<! ch) 1))) (cheap? (quote (java.util.Date. (clojure.core.async/<! ch)))) (cheap? (quote (. Math abs (clojure.core.async/<! ch))))]))" :expected "[[\"AB\" \"cd!\" \"x\" 5] true true true]"}
 ]

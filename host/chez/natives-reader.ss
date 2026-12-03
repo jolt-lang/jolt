@@ -110,9 +110,59 @@
 ;; answer — and __-prefixed like the other internal entry points here.
 (define (nr-macroexpand-1* form env)
   (if (and (hc-list? form) (not (jolt-nil? (jolt-seq form))) (symbol-t? (seq-first (jolt-seq form))))
-      (let ((ctx (make-analyze-ctx (chez-current-ns))))
-        (if (hc-macro? ctx (seq-first (jolt-seq form))) (hc-expand-1-raw ctx form env) form))
+      (let ((ctx (make-analyze-ctx (chez-current-ns)))
+            (op (seq-first (jolt-seq form))))
+        (cond
+          ((hc-macro? ctx op) (hc-expand-1-raw ctx form env))
+          (else (nr-desugar-interop ctx form op))))
       form))
+
+;; The interop shorthands, desugared as Compiler.macroexpand1 does once the head
+;; is not a macro (the bare `.` special is the one head of their shape left alone;
+;; `..` is a macro):
+;;   (.m target arg*)  -> (. target m arg*)   carrying over only the form's :tag
+;;   (Name. arg*)      -> (new Name arg*)
+;; A class-symbol target becomes (clojure.core/identity T) tagged Class, so the
+;; expansion still calls the instance method on the Class object rather than a
+;; static of T. The analyzer reads the sugar itself and never comes through here;
+;; this is the shape macroexpand, macroexpand-all and the go pass hand to code
+;; that walks expansions, which only ever sees `.` and `new` on the JVM.
+;; Unlike the JVM, a QUALIFIED ctor head (other.ns/Name.) is left alone: the JVM
+;; keeps only the name and answers (new Name …), but jolt reads that head as the
+;; deftype Name of other.ns, which (new Name …) would no longer name.
+(define (nr-desugar-interop ctx form op)
+  (let* ((nm (symbol-t-name op))
+         (n (string-length nm))
+         (args (jolt-next form)))
+    (cond
+      ((and (not (symbol-t-ns op)) (> n 1) (char=? (string-ref nm 0) #\.))
+       (when (jolt-nil? args)
+         (jolt-throw (jolt-host-throwable "java.lang.IllegalArgumentException"
+                                          "Malformed member expression, expecting (.member target ...)")))
+       (let* ((target (seq-first args))
+              (target (if (nr-class-symbol? ctx target)
+                          (jolt-with-meta (jolt-list (jolt-symbol "clojure.core" "identity") target)
+                                          (jolt-hash-map rdr-kw-tag (jolt-symbol #f "Class")))
+                          target))
+              (out (jolt-cons (jolt-symbol #f ".")
+                              (jolt-cons target
+                                         (jolt-cons (jolt-symbol #f (substring nm 1 n))
+                                                    (jolt-next args)))))
+              (m (jolt-meta form))
+              (tag (if (pmap? m) (jolt-get m rdr-kw-tag) jolt-nil)))
+         (if (jolt-nil? tag) out (jolt-with-meta out (jolt-hash-map rdr-kw-tag tag)))))
+      ((and (not (symbol-t-ns op)) (> n 1) (char=? (string-ref nm (- n 1)) #\.))
+       (jolt-cons (jolt-symbol #f "new")
+                  (jolt-cons (jolt-symbol #f (substring nm 0 (- n 1))) args)))
+      (else form))))
+
+;; HostExpr.maybeClass for a member target: an unqualified symbol naming a class,
+;; by the same test analyze-dot uses to read (. T m) as a static call.
+(define (nr-class-symbol? ctx x)
+  (and (symbol-t? x)
+       (not (symbol-t-ns x))
+       (or (hc-host-class-name? (symbol-t-name x))
+           (eq? (jolt-get (hc-resolve-global ctx x) hc-kw-kind) hc-kw-class))))
 (define (nr-macroexpand* form env)
   (let loop ((cur form))
     (let ((nxt (nr-macroexpand-1* cur env))) (if (eq? cur nxt) cur (loop nxt)))))
