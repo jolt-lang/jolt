@@ -784,14 +784,19 @@
       (let ((cell (var-cell-lookup "clojure.core" "*out*"))
             (cap (make-capture (current-output-port))))
         ;; masked at its edges (jolt-wind*, locks.ss): an interrupt's escape
-        ;; before the pop left *out* bound to this dead string port
+        ;; before the pop left *out* bound to this dead string port.
+        ;; The push is the SETUP, run once, as `binding` does (dyn-binding.ss).
+        ;; As the before-thunk it ran again every time a preempted or parked
+        ;; fiber re-entered this extent, stacking a second capture frame over
+        ;; whatever the body had bound: a (binding [*out* w] ...) inside the
+        ;; capture lost w at the fiber's next quantum, and cl-format's ~S, which
+        ;; prints under a binding of its own, wrote into the outer capture.
         (jolt-wind*
-          (lambda ()
-            (when cell
-              (jolt-push-thread-bindings
-                (jolt-hash-map cell (make-jhost "port-writer"
-                                                (vector (current-output-port) cap))))))
-          #f
+          (lambda () #f)
+          (when cell
+            (jolt-push-thread-bindings
+              (jolt-hash-map cell (make-jhost "port-writer"
+                                              (vector (current-output-port) cap)))))
           (lambda () (parameterize ((jolt-pprint-hook-suppressed #t)) (jolt-invoke thunk)))
           ;; a high unit still waiting for its low one ends the capture as the
           ;; lone half it is (U+FFFD) rather than staying pending for a port

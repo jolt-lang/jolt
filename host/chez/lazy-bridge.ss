@@ -454,7 +454,12 @@
 (register-empty-arm! jolt-lazyseq? (lambda (x) (jolt-empty? (jolt-seq x))))
 (define %ls-nth jolt-nth)
 (set! jolt-nth (case-lambda
-  ((coll i)   (if (jolt-lazyseq? coll) (%ls-nth (jolt-seq coll) i)   (%ls-nth coll i)))
+  ;; an empty lazy seq realizes to nil, but it is still a Sequential: RT.nthFrom
+  ;; walks it and throws, where (nth nil i) is nil
+  ((coll i)   (if (jolt-lazyseq? coll)
+                  (let ((s (jolt-seq coll)))
+                    (%ls-nth (if (jolt-nil? s) jolt-empty-list s) i))
+                  (%ls-nth coll i)))
   ;; a negative index answers d unrealized (RT.nthFrom tests it first)
   ((coll i d) (if (jolt-lazyseq? coll)
                   (%ls-nth (if (and (real? i) (< i 0)) jolt-empty-list (jolt-seq coll)) i d)
