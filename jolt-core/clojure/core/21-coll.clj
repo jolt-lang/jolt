@@ -44,16 +44,15 @@
 ;; over anything the overlay defines here. An overlay copy would be dead code
 ;; (this one was, and it called a __make-uuid constructor the host never had).
 
-;; The char escape/name tables, as char-keyed maps (Clojure's shape).
-(def ^:private char-escape-strings
+;; The char escape/name tables. They ARE the char-keyed maps, as in the
+;; reference, so they answer get/keys/count as well as being called.
+(def char-escape-string
   {\newline "\\n" \tab "\\t" \return "\\r" \formfeed "\\f"
    \backspace "\\b" \" "\\\"" \\ "\\\\"})
-(defn char-escape-string [c] (get char-escape-strings c))
 
-(def ^:private char-name-strings
+(def char-name-string
   {\newline "newline" \tab "tab" \return "return" \formfeed "formfeed"
    \backspace "backspace" \space "space"})
-(defn char-name-string [c] (get char-name-strings c))
 
 ;; Random selection over the host rand primitives — the reference shape:
 ;; nth directly (nil returns nil via RT.nth; a set throws like the JVM).
@@ -67,7 +66,8 @@
 (defn comparator [pred]
   (fn [a b] (cond (pred a b) -1 (pred b a) 1 :else 0)))
 
-;; Lazy: the running accumulators, one at a time (matches Clojure).
+;; Lazy: the running accumulators, one at a time (matches Clojure). A step that
+;; answers reduced ends the seq with its value, as reduce would stop there.
 (defn reductions
   ([f coll]
    (lazy-seq
@@ -76,10 +76,12 @@
          (reductions f (first s) (rest s))
          (list (f))))))
   ([f init coll]
-   (cons init
-         (lazy-seq
-           (when-let [s (seq coll)]
-             (reductions f (f init (first s)) (rest s)))))))
+   (if (reduced? init)
+     (list @init)
+     (cons init
+           (lazy-seq
+             (when-let [s (seq coll)]
+               (reductions f (f init (first s)) (rest s))))))))
 
 ;; Lazy pre-order DFS (matches Clojure): node, then its children's walks spliced
 ;; via the (now lazy) mapcat.
@@ -240,12 +242,13 @@
 
 ;; Clojure 1.11 map transformers. An empty-map base keeps insertion order;
 ;; transformed keys canonicalize via assoc (collisions: last entry in seq order
-;; wins, matching the reference).
+;; wins, matching the reference). The result carries m's metadata, as the
+;; reference's does.
 (defn update-keys [m f]
-  (reduce-kv (fn [acc k v] (assoc acc (f k) v)) {} m))
+  (with-meta (reduce-kv (fn [acc k v] (assoc acc (f k) v)) {} m) (meta m)))
 
 (defn update-vals [m f]
-  (reduce-kv (fn [acc k v] (assoc acc k (f v))) {} m))
+  (with-meta (reduce-kv (fn [acc k v] (assoc acc k (f v))) {} m) (meta m)))
 
 ;; partitionv / partitionv-all / splitv-at (1.12) live in 40-lazy, beside
 ;; partition-all, whose transducer partitionv-all's one-arity form is.

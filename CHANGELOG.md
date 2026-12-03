@@ -226,6 +226,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   an identity hash, so two equal dates answered different `.hashCode`s. Both
   are now `(int) t ^ (int) (t >> 32)` over `getTime()`, for `java.sql.Date`
   and `Timestamp` too.
+- **`take-last` of a negative count is nil.** `(take-last -1 [1 2])` threw
+  "subvec index out of range" where the reference answers nil, as it does for 0.
+- **`dotimes` takes its count through `long`.** `(dotimes [i 2.5] …)` ran its
+  body three times, for 0, 1 and 2, where the reference binds `(long n)` and
+  runs it twice; a character count threw instead of running its code point's
+  number of times.
+- **`abs` of a double is `Math/abs` of it.** `(abs -0.0)` answered `-0.0`,
+  since `-0.0` is not negative, and `abs` of a positive `Float` answered the
+  `Float`. The reference's `abs` of either is `Math/abs` of the double value:
+  `0.0` for `-0.0`, and always a `Double`.
+- **`char-escape-string` and `char-name-string` are maps.** They were functions
+  over private maps, so they could be called but `get`, `keys`, `count` and
+  `contains?` on them failed, and `(map? char-escape-string)` was false. They
+  are the maps themselves now, as in the reference.
+- **`update-vals` and `update-keys` keep the map's metadata.** The reference
+  answers `(with-meta … (meta m))`; jolt's dropped it.
+- **`reductions` stops at `reduced`.** A step that answered `reduced` was
+  handed on as the next accumulator, so
+  `(reductions (fn [a b] (if (= b 2) (reduced a) (+ a b))) [1 2 3])` threw a
+  ClassCastException instead of answering `(1 1)`. A reduced accumulator now
+  ends the seq with its value, as in the reference.
+- **A regex `\G` is refused instead of matching the letter G.** `\G` anchors at
+  the end of the previous match, and jolt has no such anchor, so the escape
+  fell through to a literal: `(re-find #"\G" "G")` answered `"G"` and
+  `(re-seq #"\G\d" "12a3")` answered nil where the JVM answers `("1" "2")`.
+  `re-pattern` now throws a `PatternSyntaxException` that says `\G` is
+  unsupported, as it does for `\X` and `\N{...}`.
+- **`bigint` and `biginteger` take a BigDecimal.** Both threw "truncate: 1M is
+  not a real number" for any BigDecimal. They now truncate it toward zero, as
+  `BigDecimal.toBigInteger` does: `(bigint -2.5M)` is `-2`.
+- **A BigDecimal hashes as Clojure hashes it.** `hash` stripped trailing zeros
+  only down to scale 0, so `(hash 100M)` was 3100 where the JVM, whose
+  `stripTrailingZeros` gives `1E+2`, answers 29, and a zero hashed by its scale.
+  Stripping now continues below scale 0 and every zero hashes as
+  `BigDecimal.ZERO`. Equal values already hashed alike; this makes them hash as
+  on the JVM, which is what hash-collection iteration order follows.
 
 - **`clojure.data/diff` consults a type's own `EqualityPartition` and `Diff`.**
   `clojure.data` partitioned and diffed through plain functions, so a deftype

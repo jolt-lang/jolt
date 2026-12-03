@@ -476,6 +476,18 @@
         (else (jolt-num-cast-throw x))))
 (def-var! "clojure.core" "rationalize" jolt-rationalize)
 
+;; bigint / biginteger of a bigdec: BigDecimal.toBigInteger, the value truncated
+;; toward zero, so (bigint -2.5M) is -2. The native knows no bigdec, and its
+;; truncate refused one as "not a real number".
+(define %jbd-prev-bigint jolt-bigint)
+(set! jolt-bigint
+  (lambda (x)
+    (if (jbigdec? x)
+        (jbd->integer x)
+        (%jbd-prev-bigint x))))
+(def-var! "clojure.core" "bigint" jolt-bigint)
+(def-var! "clojure.core" "biginteger" jolt-bigint)
+
 ;; double/float of a bigdec is its flonum value.
 (register-num-arm! 'double-slow
   (lambda (prev)
@@ -527,11 +539,16 @@
 ;; hasheq: Clojure Numbers.hasheq(BigDecimal) — strip trailing zeros, then
 ;; strippedUnscaled.hashCode() * 31 + stripped.scale() (int32). Matches JVM so
 ;; bigdec keys collide correctly and (= 1.5M 1.50M) implies equal hashes.
+;; stripTrailingZeros keeps going below scale 0 (100M strips to 1E+2, hash 29),
+;; and every zero hashes as BigDecimal.ZERO, since stripping leaves a zero's
+;; scale alone.
 (define (jbigdec-hasheq bd)
-  (let loop ((u (jbigdec-unscaled bd)) (sc (jbigdec-scale bd)))
-    (if (or (<= sc 0) (= u 0) (not (= 0 (modulo u 10))))
-        (i32 (+ (* 31 (big-integer-hashcode u)) sc))
-        (loop (quotient u 10) (- sc 1)))))
+  (if (= 0 (jbigdec-unscaled bd))
+      0
+      (let loop ((u (jbigdec-unscaled bd)) (sc (jbigdec-scale bd)))
+        (if (not (= 0 (modulo u 10)))
+            (i32 (+ (* 31 (big-integer-hashcode u)) sc))
+            (loop (quotient u 10) (- sc 1))))))
 (register-hash-arm! jbigdec? jbigdec-hasheq)
 
 ;; class / decimal?
