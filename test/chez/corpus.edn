@@ -2363,6 +2363,8 @@
   {:suite "inst / value semantics & printing" :label "unequal instants" :expected "false" :actual "(= #inst \"2020-01-01T00:00:00Z\" #inst \"2020-01-01T00:00:01Z\")" :portability :common}
   {:suite "inst / value semantics & printing" :label "works as map key" :expected ":v" :actual "(get {#inst \"2020-01-01T00:00:00Z\" :v} #inst \"2020-01-01T00:00:00.000Z\")" :portability :common}
   {:suite "inst / value semantics & printing" :label "pr-str round-trips" :expected "\"#inst \\\"2020-01-01T00:00:00.000-00:00\\\"\"" :actual "(pr-str #inst \"2020-01-01T00:00:00Z\")" :portability :common}
+  {:suite "inst / value semantics & printing" :label "an inst hashes as Date.hashCode does" :expected "[1583802735 1 1 true]" :actual "[(hash #inst \"2020-01-01T00:00:00Z\") (hash (java.util.Date. 1)) (hash (java.util.Date. 4294967296)) (= (hash #inst \"2020-01-01T00:00:00Z\") (.hashCode #inst \"2020-01-01T00:00:00Z\"))]" :portability :jvm}
+  {:suite "inst / value semantics & printing" :label "hashCode and hash agree with Date.hashCode, java.sql.Date included" :expected "[1 0 1 1 true]" :actual "[(.hashCode (java.util.Date. 1)) (.hashCode (java.util.Date. -1)) (hash (java.sql.Date. 4294967296)) (.hashCode (java.sql.Date. 4294967296)) (= (hash (java.sql.Date. 77)) (hash (java.util.Date. 77)))]" :portability :jvm}
   {:suite "reader / digit separators" :label "underscores group a long decimal" :expected "1000000" :actual "1_000_000" :portability :common}
   {:suite "reader / digit separators" :label "a run of underscores is one separator" :expected "52" :actual "5_______2" :portability :common}
   {:suite "reader / digit separators" :label "a separator survives a leading sign" :expected "[-1000 1000]" :actual "[-1_000 +1_000]" :portability :common}

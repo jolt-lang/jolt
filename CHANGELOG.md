@@ -206,6 +206,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `*print-namespace-maps*`, which the REPL and scripts bind, a map whose keys
   share one namespace prints as `#:a{:b 1, :c 2}`. Hash and array maps did; a
   sorted map printed `{:a/b 1, :a/c 2}` through `pr`, `print` and `str` alike.
+- **A `java.util.Date` hashes as `Date.hashCode` does.** `hash` of an `#inst`
+  mixed its epoch milliseconds as a long, so it disagreed with the JVM
+  (`(hash (java.util.Date. 1))` is 1 there), and `.hashCode` fell through to
+  an identity hash, so two equal dates answered different `.hashCode`s. Both
+  are now `(int) t ^ (int) (t >> 32)` over `getTime()`, for `java.sql.Date`
+  and `Timestamp` too.
 
 - **`clojure.data/diff` consults a type's own `EqualityPartition` and `Diff`.**
   `clojure.data` partitioned and diffed through plain functions, so a deftype
