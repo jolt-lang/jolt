@@ -279,71 +279,115 @@
 (define (fmt-missing-arg spec)
   (fmt-jvm-throw "java.util.MissingFormatArgumentException"
                  (string-append "Format specifier '" spec "'")))
+;; An index past int range is the JVM's Integer.MIN_VALUE case, which says so.
 (define (fmt-arg-index-throw n)
   (fmt-jvm-throw "java.util.IllegalFormatArgumentIndexException"
-                 (string-append "Illegal format argument index = " (number->string n))))
+                 (if (> n fmt-int-max)
+                     "Format argument index: (not representable as int)"
+                     (string-append "Illegal format argument index = " (number->string n)))))
 
-;; --- which flags and precision each conversion takes ------------------------------
+;; --- checking a specifier, in java.util.Formatter's order -------------------------
 ;; The JVM rejects a flag a conversion cannot use rather than ignoring it, and
-;; the refusal is part of the contract a caller catches: %#d and %,g are
+;; the refusal is part of the contract a caller catches: %#d and %,e are
 ;; FormatFlagsConversionMismatchException, %.2d is IllegalFormatPrecisionException.
 ;; Silently dropping them let a typo'd format string render, which is worse than
 ;; the throw — a %,d that meant %,f printed ungrouped and looked fine.
 ;;
-;; # (alternate form) prefixes a radix conversion and is otherwise a no-op on the
-;; float conversions; , groups the integer part; ( parenthesizes a negative.
-(define (fmt-alt-ok? d) (and (memv d '(#\x #\X #\o #\a #\A #\e #\E #\f)) #t))
-(define (fmt-group-ok? d) (and (memv d '(#\d #\f #\g #\G)) #t))
-(define (fmt-paren-ok? d) (and (memv d '(#\d #\o #\x #\X #\e #\E #\f #\g #\G)) #t))
-;; + and space force a sign, so they are the SIGNED conversions only: %x %X %o
-;; are unsigned and refuse them, as do the general ones.
-(define (fmt-sign-ok? d) (and (memv d '(#\d #\e #\E #\f #\g #\G #\a #\A)) #t))
-;; Precision means fraction/significant digits on the float conversions and
-;; TRUNCATION on the general ones (%.3s of "abcdef" is "abc"); the integer, char
-;; and date conversions refuse it.
-(define (fmt-prec-ok? d) (and (memv d '(#\s #\S #\b #\B #\h #\H #\e #\E #\f #\g #\G #\a #\A)) #t))
-;; A DATE conversion takes only - and a width: java.util.Formatter's checkDateTime
-;; refuses a precision outright and rejects # + space 0 , and ( — and its message
-;; names the SUB-conversion (%#tF is "Conversion = F"), not the t.
-(define (fmt-check-date-flags sub flags prec)
-  (for-each (lambda (c) (when (fmt-flag? flags c) (fmt-flag-mismatch sub c)))
-            '(#\# #\+ #\space #\0 #\, #\())
-  (when prec (fmt-precision-throw prec)))
-;; 0 pads a NUMBER: the general, character and %% conversions refuse it.
-(define (fmt-zero-ok? d) (and (memv d '(#\d #\o #\x #\X #\e #\E #\f #\g #\G #\a #\A)) #t))
-;; Flags that make no sense together (+ with space, - with 0), the JVM's
-;; IllegalFormatFlagsException; and a flag that needs a width to mean anything
-;; (- and 0) with none given, its MissingFormatWidthException, whose message is
-;; the specifier.
-(define (fmt-flags-throw flags)
+;; A specifier wrong in more than one way throws whichever problem Formatter
+;; checks FIRST, and the order differs per conversion category (the
+;; FormatSpecifier constructor's checkGeneral / checkCharacter / checkInteger /
+;; checkFloat / checkText / checkDateTime), so it is one arm per category below,
+;; each in its JDK order: %#.2d is the precision exception, %-#d the missing
+;; width, %+% the flags exception (#2043). These are parse-time checks: the JVM
+;; runs them over the whole format string before it looks at any argument.
+
+;; Formatter's flag order, which every message that names flags uses — ^ is its
+;; internal UPPERCASE flag (%X, %E …), shown only by IllegalFormatFlagsException.
+(define (fmt-canon-flags flags upper?)
+  (let loop ((cs '(#\- #\^ #\# #\+ #\space #\0 #\, #\( #\<)) (out '()))
+    (cond ((null? cs) (list->string (reverse out)))
+          ((if (char=? (car cs) #\^) upper? (fmt-flag? flags (car cs)))
+           (loop (cdr cs) (cons (car cs) out)))
+          (else (loop (cdr cs) out)))))
+;; The specifier as FormatSpecifier.toString spells it, the text the
+;; MissingFormatWidth / MissingFormatArgument messages carry: flags in canonical
+;; order, then the explicit index, width, precision, and the conversion (a date
+;; one as t/T plus its sub-conversion, upcased under T).
+(define (fmt-spec-string flags idx width prec d sub)
+  (string-append "%" (fmt-canon-flags flags #f)
+                 (if idx (string-append (number->string idx) "$") "")
+                 (if width (number->string width) "")
+                 (if prec (string-append "." (number->string prec)) "")
+                 (if sub
+                     (string d (if (char=? d #\T) (char-upcase sub) sub))
+                     (string d))))
+(define (fmt-flags-throw flags upper?)
   (fmt-jvm-throw "java.util.IllegalFormatFlagsException"
-                 (string-append "Flags = '" (list->string (reverse flags)) "'")))
-(define (fmt-missing-width d flags)
-  (fmt-jvm-throw "java.util.MissingFormatWidthException"
-                 (string-append "%" (list->string (reverse flags)) (string d))))
-(define (fmt-check-flags d flags width prec)
+                 (string-append "Flags = '" (fmt-canon-flags flags upper?) "'")))
+;; checkBadFlags: every flag of BAD that is present, named together.
+(define (fmt-check-bad-flags conv flags bad)
+  (let loop ((bad bad) (hit '()))
+    (cond ((pair? bad)
+           (loop (cdr bad) (if (fmt-flag? flags (car bad)) (cons (car bad) hit) hit)))
+          ((pair? hit)
+           (fmt-jvm-throw "java.util.FormatFlagsConversionMismatchException"
+                          (string-append "Conversion = " (string conv)
+                                         ", Flags = " (fmt-canon-flags hit #f)))))))
+;; The sub-conversions a %t / %T takes (Formatter.DateTime.isValid).
+(define (fmt-date-conversion? c)
+  (and (memv c (string->list "HIklMNLQpsSTzZaAbBCdehjmyYrRcDF")) #t))
+(define (fmt-check-spec d sub flags width prec idx)
   (define lc (char-downcase d))
-  ;; %n takes no flag at all, and says so with the flags exception
-  (when (and (char=? d #\n) (pair? flags)) (fmt-flags-throw flags))
-  (when (and (fmt-flag? flags #\#) (not (fmt-alt-ok? d))) (fmt-flag-mismatch lc #\#))
-  (when (and (fmt-flag? flags #\,) (not (fmt-group-ok? d))) (fmt-flag-mismatch lc #\,))
-  (when (and (fmt-flag? flags #\() (not (fmt-paren-ok? d))) (fmt-flag-mismatch lc #\())
-  (when (and (fmt-flag? flags #\+) (not (fmt-sign-ok? d))) (fmt-flag-mismatch lc #\+))
-  (when (and (fmt-flag? flags #\space) (not (fmt-sign-ok? d))) (fmt-flag-mismatch lc #\space))
-  (when (and (fmt-flag? flags #\0) (not (fmt-zero-ok? d))) (fmt-flag-mismatch lc #\0))
-  (when (and (not width) (or (fmt-flag? flags #\-) (fmt-flag? flags #\0))) (fmt-missing-width d flags))
-  (when (or (and (fmt-flag? flags #\+) (fmt-flag? flags #\space))
-            (and (fmt-flag? flags #\-) (fmt-flag? flags #\0)))
-    (fmt-flags-throw flags))
-  (when (and prec (not (fmt-prec-ok? d))) (fmt-precision-throw prec))
-  (when (and width (memv d '(#\n))) (fmt-width-throw width)))
-;; ( + and space on a RADIX conversion are for a BigInteger argument only: the
-;; JVM formats a long as its two's-complement bit pattern there, which has no
-;; sign to show, and refuses the flags with the mismatch exception.
+  (define (missing-width-unless-width . cs)
+    (when (and (not width)
+               (let any ((cs cs)) (and (pair? cs) (or (fmt-flag? flags (car cs)) (any (cdr cs))))))
+      (fmt-jvm-throw "java.util.MissingFormatWidthException"
+                     (fmt-spec-string flags idx width prec d sub))))
+  (define (no-precision) (when prec (fmt-precision-throw prec)))
+  ;; checkNumeric: - and 0 need a width; + with space, and - with 0, conflict
+  (define (numeric)
+    (missing-width-unless-width #\- #\0)
+    (when (or (and (fmt-flag? flags #\+) (fmt-flag? flags #\space))
+              (and (fmt-flag? flags #\-) (fmt-flag? flags #\0)))
+      (fmt-flags-throw flags (char-upper-case? d))))
+  (cond
+    (sub
+     (no-precision)
+     (unless (fmt-date-conversion? sub) (fmt-unknown-conversion (string #\t sub)))
+     (fmt-check-bad-flags sub flags '(#\# #\+ #\space #\0 #\, #\())
+     (missing-width-unless-width #\-))
+    ((memv lc '(#\b #\h #\s))
+     (when (and (memv lc '(#\b #\h)) (fmt-flag? flags #\#)) (fmt-check-bad-flags lc flags '(#\#)))
+     (missing-width-unless-width #\-)
+     (fmt-check-bad-flags lc flags '(#\+ #\space #\0 #\, #\()))
+    ((char=? lc #\c)
+     (no-precision)
+     (fmt-check-bad-flags lc flags '(#\# #\+ #\space #\0 #\, #\())
+     (missing-width-unless-width #\-))
+    ((memv d '(#\d #\o #\x #\X))
+     (numeric)
+     (no-precision)
+     (fmt-check-bad-flags lc flags (if (char=? d #\d) '(#\#) '(#\,))))
+    ((memv d '(#\e #\E #\f #\g #\G #\a #\A))
+     (numeric)
+     (fmt-check-bad-flags lc flags (case lc ((#\a) '(#\( #\,)) ((#\e) '(#\,)) ((#\g) '(#\#)) (else '()))))
+    ((char=? d #\%)
+     (no-precision)
+     (unless (or (null? flags) (and (null? (cdr flags)) (char=? (car flags) #\-)))
+       (fmt-flags-throw flags #f))
+     (missing-width-unless-width #\-))
+    ((char=? d #\n)
+     (no-precision)
+     (when width (fmt-width-throw width))
+     (unless (null? flags) (fmt-flags-throw flags #f)))
+    (else (fmt-unknown-conversion (string d)))))
+;; Checks the JVM makes when it PRINTS, once the argument is known: # on %s is
+;; for a Formattable argument (jolt has none), and ( + and space on a RADIX
+;; conversion are for a BigInteger only — the JVM formats a long as its
+;; two's-complement bit pattern there, which has no sign to show.
 (define (fmt-check-radix-sign-flags d a flags)
   (unless (bignum? a)
-    (for-each (lambda (c) (when (fmt-flag? flags c) (fmt-flag-mismatch (char-downcase d) c)))
-              '(#\( #\+ #\space))))
+    (fmt-check-bad-flags (char-downcase d) flags '(#\( #\+ #\space))))
 ;; the # flag's radix prefix, empty when the flag is absent
 (define (fmt-alt-prefix d flags)
   (if (fmt-flag? flags #\#)
@@ -432,7 +476,8 @@
           ((and (>= cp #xD800) (<= cp #xDFFF)) (integer->char #xFFFD))
           (else (integer->char cp)))))
 (define (fmt-directive d a flags width prec)
-  (fmt-check-flags d flags width prec)
+  ;; # on %s asks a Formattable argument for its alternate form; nothing is one
+  (when (and (memv d '(#\s #\S)) (fmt-flag? flags #\#)) (fmt-flag-mismatch #\s #\#))
   (let ((grouped (lambda (s) (if (fmt-flag? flags #\,) (fmt-group s) s)))
         (up (lambda (f) (lambda (ds ex) (string-upcase (f ds ex)))))
         (alt? (fmt-flag? flags #\#)))
@@ -492,124 +537,147 @@
 ;; instead of growing a bignum, which used to reach fx* and escape as a raw
 ;; "fixnum overflow" ArithmeticException that no catch clause could select.
 (define fmt-int-max 2147483647)
+;;
+;; Formatter PARSES the whole format string before it prints anything — every
+;; specifier's own checks (fmt-check-spec) run first, and only then are the
+;; arguments looked up and rendered — so a bad specifier anywhere wins over a
+;; missing or mistyped argument anywhere, and a printf that fails parsing writes
+;; nothing. jolt-format* keeps the same two phases: fmt-parse answers the pieces,
+;; then they are rendered.
+(define (jolt-format fmt . args) (jolt-format* #f fmt args))
+;; Formatter's grammar as its regex states it:
+;;   %(\d+\$)?([-#+ 0,(\<]*)?(\d+)?(\.\d+)?([tT])?([a-zA-Z%])
+;; A '%' that does not start a match is UnknownFormatConversionException naming
+;; the character after it ("abc%" names '%', "%1$" names '1', "%.s" names '.').
+;; The pieces are (start . end) for literal text and, for a directive,
+;; #(idx flags width prec conversion sub-conversion-or-#f).
+(define (fmt-letter? c)
+  (or (and (char>=? c #\a) (char<=? c #\z)) (and (char>=? c #\A) (char<=? c #\Z))))
+(define (fmt-parse fmt n)
+  ;; DIGITS from i: (cons value next-index), or #f when there are none. The
+  ;; value saturates at fmt-int-max + 1, so "not representable as an int" is
+  ;; visible to the caller without any bignum arithmetic.
+  (define (scan-digits i)
+    (let loop ((j i) (acc 0) (any #f))
+      (if (and (fx<? j n) (fmt-digit? (string-ref fmt j)))
+          (loop (fx+ j 1)
+                (let ((v (fx+ (fx* (fxmin acc (fx+ fmt-int-max 1)) 10)
+                              (fx- (char->integer (string-ref fmt j)) 48))))
+                  (if (fx>? v fmt-int-max) (fx+ fmt-int-max 1) v))
+                #t)
+          (and any (cons acc j)))))
+  ;; DIGITS '$' from i -> (cons index next-index), else #f
+  (define (scan-index i)
+    (let ((ds (scan-digits i)))
+      (and ds (fx<? (cdr ds) n) (char=? (string-ref fmt (cdr ds)) #\$)
+           (cons (car ds) (fx+ (cdr ds) 1)))))
+  ;; the flags, in any order, and the first one given twice (#f if none); a 0
+  ;; is a flag only ahead of the width
+  (define (scan-flags i)
+    (let loop ((j i) (acc '()) (dup #f))
+      (if (and (fx<? j n) (memv (string-ref fmt j) '(#\- #\# #\+ #\space #\0 #\, #\( #\<)))
+          (let ((c (string-ref fmt j)))
+            (loop (fx+ j 1) (cons c acc) (or dup (and (memv c acc) c))))
+          (vector acc dup j))))
+  ;; '.' DIGITS from i -> (cons precision next-index); without a digit there is
+  ;; no precision, and the '.' is left for the conversion (which it is not)
+  (define (scan-prec i)
+    (let ((ds (and (fx<? i n) (char=? (string-ref fmt i) #\.) (scan-digits (fx+ i 1)))))
+      (or ds (cons #f i))))
+  (define (conv-char? j)
+    (and (fx<? j n) (let ((c (string-ref fmt j))) (or (fmt-letter? c) (char=? c #\%)))))
+  ;; the directive at i (a '%'): (cons piece next-index)
+  (define (directive i)
+    (when (fx>=? (fx+ i 1) n) (fmt-unknown-conversion "%"))
+    (let* ((idx (scan-index (fx+ i 1)))
+           (fl (scan-flags (if idx (cdr idx) (fx+ i 1))))
+           (flags (vector-ref fl 0))
+           (w (scan-digits (vector-ref fl 2)))
+           (pr (scan-prec (if w (cdr w) (vector-ref fl 2))))
+           (width (and w (car w)))
+           (prec (car pr))
+           (j (cdr pr))
+           (date? (and (fx<? j n) (memv (string-ref fmt j) '(#\t #\T)) (conv-char? (fx+ j 1)))))
+      (unless (or date? (conv-char? j))
+        (fmt-unknown-conversion (string (string-ref fmt (fx+ i 1)))))
+      ;; FormatSpecifier's constructor order: index, flags, width, precision,
+      ;; conversion, then the per-category checks
+      (when idx
+        (when (or (fx=? (car idx) 0) (fx>? (car idx) fmt-int-max)) (fmt-arg-index-throw (car idx))))
+      (when (vector-ref fl 1)
+        (fmt-jvm-throw "java.util.DuplicateFormatFlagsException"
+                       (string-append "Flags = '" (string (vector-ref fl 1)) "'")))
+      (when (and width (fx>? width fmt-int-max)) (fmt-width-throw (- (+ fmt-int-max 1))))
+      (when (and prec (fx>? prec fmt-int-max)) (fmt-precision-throw (- (+ fmt-int-max 1))))
+      (let ((d (string-ref fmt j))
+            (sub (and date? (string-ref fmt (fx+ j 1)))))
+        (fmt-check-spec d sub flags width prec (and idx (car idx)))
+        (cons (vector (and idx (car idx)) flags width prec d sub)
+              (if date? (fx+ j 2) (fx+ j 1))))))
+  (let loop ((i 0) (lit 0) (acc '()))
+    (define (with-lit acc) (if (fx<? lit i) (cons (cons lit i) acc) acc))
+    (cond ((fx>=? i n) (reverse (with-lit acc)))
+          ((char=? (string-ref fmt i) #\%)
+           (let ((d (directive i)))
+             (loop (cdr d) (cdr d) (cons (car d) (with-lit acc)))))
+          (else (loop (fx+ i 1) lit acc)))))
 ;; SINK, when not #f, is handed the output a piece at a time, in the units
 ;; java.util.Formatter appends to its destination: each run of literal text, and
 ;; each directive's text (%n and %% included). PrintWriter/PrintStream .printf
 ;; write those pieces separately, as the JDK's do; format and String/format pass
 ;; #f and get the one string.
-(define (jolt-format fmt . args) (jolt-format* #f fmt args))
 (define (jolt-format* sink fmt args)
   (let* ((fmt (jolt-need-string fmt))
-         (n (string-length fmt))
+         (pieces (fmt-parse fmt (string-length fmt)))
          (argv (list->vector args))
          (nargs (vector-length argv))
          (out (open-output-string)))
-    ;; DIGITS from i: (cons value next-index), or #f when there are none. The
-    ;; value saturates at fmt-int-max + 1, so "not representable as an int" is
-    ;; visible to the caller without any bignum arithmetic.
-    (define (scan-digits i)
-      (let loop ((j i) (acc 0) (any #f))
-        (if (and (fx<? j n) (fmt-digit? (string-ref fmt j)))
-            (loop (fx+ j 1)
-                  (let ((v (fx+ (fx* (fxmin acc (fx+ fmt-int-max 1)) 10)
-                                (fx- (char->integer (string-ref fmt j)) 48))))
-                    (if (fx>? v fmt-int-max) (fx+ fmt-int-max 1) v))
-                  #t)
-            (and any (cons acc j)))))
-    ;; DIGITS '$' from i -> (cons index next-index), else #f
-    (define (scan-index i)
-      (let ((ds (scan-digits i)))
-        (and ds (fx<? (cdr ds) n) (char=? (string-ref fmt (cdr ds)) #\$)
-             (cons (car ds) (fx+ (cdr ds) 1)))))
-    ;; the flags, in any order; a 0 is a flag only ahead of the width
-    ;; A flag given twice is the JVM's DuplicateFormatFlagsException, not a no-op.
-    (define (scan-flags i)
-      (let loop ((j i) (acc '()))
-        (if (and (fx<? j n) (memv (string-ref fmt j) '(#\- #\# #\+ #\space #\0 #\, #\( #\<)))
-            (let ((c (string-ref fmt j)))
-              (when (memv c acc)
-                (fmt-jvm-throw "java.util.DuplicateFormatFlagsException"
-                               (string-append "Flags = '" (string c) "'")))
-              (loop (fx+ j 1) (cons c acc)))
-            (cons acc j))))
-    ;; '.' DIGITS from i -> (cons precision next-index); a bare '.' is precision 0
-    (define (scan-prec i)
-      (if (and (fx<? i n) (char=? (string-ref fmt i) #\.))
-          (let ((ds (scan-digits (fx+ i 1))))
-            (if ds (cons (car ds) (cdr ds)) (cons 0 (fx+ i 1))))
-          (cons #f i)))
-    ;; a spec that runs off the end of the format string is the JVM's
-    ;; UnknownFormatConversionException naming the character after the '%'
-    ;; ("abc%" -> '%', "%1$" -> '1')
-    (define (unterminated i)
-      (fmt-unknown-conversion (if (fx<? (fx+ i 1) n) (string (string-ref fmt (fx+ i 1))) "%")))
     (define (piece!)
       (when sink
         (let ((s (get-output-string out)))
           (unless (string=? s "") (sink s)))))
-    (let loop ((i 0) (ordinary 0) (last -1))
-      (if (fx>=? i n)
+    (let loop ((ps pieces) (ordinary 0) (last -1))
+      (if (null? ps)
           (begin (piece!) (get-output-string out))
-          (let ((c (string-ref fmt i)))
-            (if (not (char=? c #\%))
-                (begin (write-char c out) (loop (fx+ i 1) ordinary last))
-                (begin
-                (piece!)
-                (let* ((idx (scan-index (fx+ i 1)))
-                       (fl (scan-flags (if idx (cdr idx) (fx+ i 1))))
-                       (flags (car fl))
-                       (w (scan-digits (cdr fl)))
-                       (pr (scan-prec (if w (cdr w) (cdr fl))))
-                       (width (and w (car w)))
-                       (prec (car pr))
-                       (j (cdr pr)))
-                  (when (fx>=? j n) (unterminated i))
-                  (when (and width (fx>? width fmt-int-max)) (fmt-width-throw width))
-                  (when (and prec (fx>? prec fmt-int-max)) (fmt-precision-throw prec))
-                  (let ((d (string-ref fmt j)))
-                    (cond
-                      ;; %%: a literal percent, taking a width but no argument
-                      ((char=? d #\%)
-                       (fmt-check-flags d flags width prec)
-                       (display (fmt-pad "%" flags width #f) out)
+          (let ((p (car ps)))
+            (if (pair? p)
+                (begin (display (substring fmt (car p) (cdr p)) out)
                        (piece!)
-                       (loop (fx+ j 1) ordinary last))
-                      ;; %n: the line separator, taking neither width nor argument
-                      ((char=? d #\n)
-                       (fmt-check-flags d flags width prec)
-                       (write-char #\newline out)
+                       (loop (cdr ps) ordinary last))
+                (let ((idx (vector-ref p 0)) (flags (vector-ref p 1))
+                      (width (vector-ref p 2)) (prec (vector-ref p 3))
+                      (d (vector-ref p 4)) (sub (vector-ref p 5)))
+                  (cond
+                    ;; %%: a literal percent, taking a width but no argument
+                    ((char=? d #\%)
+                     (display (fmt-pad "%" flags width #f) out)
+                     (piece!)
+                     (loop (cdr ps) ordinary last))
+                    ;; %n: the line separator, taking neither width nor argument
+                    ((char=? d #\n)
+                     (write-char #\newline out)
+                     (piece!)
+                     (loop (cdr ps) ordinary last))
+                    (else
+                     ;; the argument: an explicit index (1-based), the previous
+                     ;; one under the < flag, else the next un-indexed one
+                     (let ((k (cond (idx (fx- idx 1))
+                                    ((fmt-flag? flags #\<) last)
+                                    (else ordinary))))
+                       (when (or (fx<? k 0) (fx>=? k nargs))
+                         (fmt-missing-arg (fmt-spec-string flags idx width prec d sub)))
+                       (let ((a (vector-ref argv k)))
+                         (display (if sub
+                                      (let ((s (fmt-datetime d sub a)))
+                                        (fmt-pad (if (char=? d #\T) (string-upcase s) s)
+                                                 flags width #f))
+                                      (fmt-directive d a flags width prec))
+                                  out))
                        (piece!)
-                       (loop (fx+ j 1) ordinary last))
-                      (else
-                       (let* ((date? (or (char=? d #\t) (char=? d #\T)))
-                              (sub (and date?
-                                        (begin (when (fx>=? (fx+ j 1) n) (unterminated i))
-                                               (string-ref fmt (fx+ j 1)))))
-                              (end (if date? (fx+ j 2) (fx+ j 1)))
-                              ;; the argument: an explicit index (1-based), the
-                              ;; previous one under the < flag, else the next
-                              ;; un-indexed one
-                              (k (cond (idx (when (or (fx=? (car idx) 0)
-                                                     (fx>? (car idx) fmt-int-max))
-                                              (fmt-arg-index-throw (car idx)))
-                                            (fx- (car idx) 1))
-                                       ((fmt-flag? flags #\<) last)
-                                       (else ordinary)))
-                              (spec (substring fmt i end)))
-                         (when (or (fx<? k 0) (fx>=? k nargs)) (fmt-missing-arg spec))
-                         (let ((a (vector-ref argv k)))
-                           (display (if date?
-                                        (begin (fmt-check-date-flags sub flags prec)
-                                               (let ((s (fmt-datetime d sub a)))
-                                                 (fmt-pad (if (char=? d #\T) (string-upcase s) s)
-                                                          flags width #f)))
-                                        (fmt-directive d a flags width prec))
-                                    out))
-                         (piece!)
-                         ;; only an un-indexed directive advances the ordinary
-                         ;; cursor, and every one of them remembers its argument
-                         ;; for a following %<
-                         (loop end
-                               (if (or idx (fmt-flag? flags #\<)) ordinary (fx+ ordinary 1))
-                               k)))))))))))))
+                       ;; only an un-indexed directive advances the ordinary
+                       ;; cursor, and every one of them remembers its argument
+                       ;; for a following %<
+                       (loop (cdr ps)
+                             (if (or idx (fmt-flag? flags #\<)) ordinary (fx+ ordinary 1))
+                             k)))))))))))
 (def-var! "clojure.core" "format" jolt-format)

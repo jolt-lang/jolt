@@ -173,6 +173,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and the powers-of-ten table holds only fixnums. 64-bit builds compile to the
   same code as before.
 
+- **`\G` matches at the end of the previous match, and `\b`/`\B` use ASCII word
+  characters.** `\G` was refused at `re-pattern`; it now anchors where the last
+  find ended (or where the first one starts) across `re-seq`, `re-find` on a
+  matcher, regions, `.find(int)`, `split` and `replace` (#2041). `\b` and `\B`
+  counted any Unicode letter as a word character while `\w` did not, so
+  `(re-find #"\b\w" "İ007")` was nil where JDK 19+ answers "0" (#2042). They
+  now follow `\w`, including the JDK's rule that a combining mark after a
+  letter or digit belongs to the word; under `(?U)` they stay Unicode.
+
+- **`format` reports a bad specifier the way `java.util.Formatter` does.** A
+  specifier wrong in more than one way throws the problem Formatter checks
+  first, in its per-conversion order, so `%#.2d` is
+  `IllegalFormatPrecisionException` and `%-#d` `MissingFormatWidthException`
+  where jolt threw a flag mismatch (#2043). Every specifier is now checked
+  before any argument is read, as the JVM parses the whole string first, so a
+  bad later specifier wins over a missing or mistyped argument and a failing
+  `printf` writes nothing. Messages spell flags and specifiers in Formatter's
+  order, and an out-of-range width, precision or index carries the JVM's text.
+
 - **A `binding` of `*out*` inside `with-out-str` holds across a fiber's
   preemption.** The capture pushed its own `*out*` frame again each time a
   preempted fiber resumed in it, so from the next quantum on the body's writer

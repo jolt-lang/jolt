@@ -253,6 +253,9 @@
         ;; java-nel below. It used to be accepted and dropped, which was harmless
         ;; only because the narrow set was all jolt ever applied.
         ((char=? c #\d) 'unix-lines)
+        ;; U (UNICODE_CHARACTER_CLASS) only reaches \b and \B so far; \w \d \s
+        ;; and the POSIX names stay ASCII under it (known-divergences.edn)
+        ((char=? c #\U) 'unicode-class)
         (else #f)))
 
 ;; A run of unscoped flag groups at the head of the pattern becomes irregex
@@ -1351,18 +1354,21 @@
       ((#\v) (values vertical-ws-sre (+ i 1)))
       ((#\V) (values `(~ ,vertical-ws-sre) (+ i 1)))
       ((#\p #\P) (parse-prop c src i end))
-      ;; Three escapes the JVM compiles and jolt cannot build, refused as syntax
+      ;; Two escapes the JVM compiles and jolt cannot build, refused as syntax
       ;; errors rather than matched as the literal letter (which is what an
       ;; unknown escape falls to below): \N{NAME} needs the Unicode name table,
-      ;; \X the grapheme-cluster rules, and \G an anchor at the previous match's
-      ;; end, where an irregex anchor sees only the region origin.
-      ;; known-divergences.edn carries all three.
+      ;; \X the grapheme-cluster rules. known-divergences.edn carries both.
       ((#\N)
        (java-re-error "\\N{name} is unsupported on jolt (no Unicode character name table)" i))
       ((#\X)
        (java-re-error "\\X (extended grapheme cluster) is unsupported on jolt" i))
+      ;; \G is where the previous find ended: a primitive that reads the
+      ;; position each search hands it (regex-anchors.ss). A host that compiles
+      ;; no primitives has nowhere to put that position, so it still refuses.
       ((#\G)
-       (java-re-error "\\G (end of the previous match) is unsupported on jolt" i))
+       (if jr-anchor-prims?
+           (values '%java-prev-match-end (+ i 1))
+           (java-re-error "\\G (end of the previous match) is unsupported on this host" i)))
       ((#\e) (values (integer->char #x1B) (+ i 1)))
       ((#\t) (values #\tab (+ i 1)))
       ((#\n) (values #\newline (+ i 1)))
@@ -1524,13 +1530,31 @@
       (if jr-anchor-prims? '%java-final-eol-unix final-eol-sre-unix)
       (if jr-anchor-prims? '%java-final-eol final-eol-sre-wide)))
 
+;; \b and \B are boundaries between a \w and a \W, and \w is [a-zA-Z0-9_]
+;; unless UNICODE_CHARACTER_CLASS is on (JDK 19+, JDK-8264160) — so a letter
+;; like é is NOT a word character to \b any more than it is to \w (#2042).
+;; irregex's own bow/eow/nwb test Unicode letters, which is what (?U) asks for.
+;; Otherwise the boundary is the %java-word-boundary primitive (regex-anchors.ss),
+;; or, on a host without primitives, the same ASCII test as look-arounds.
+(define java-word-unit-sre '(or (/ #\a #\z) (/ #\A #\Z) (/ #\0 #\9) #\_))
+(define java-word-boundary-sre
+  `(or (seq (look-behind ,java-word-unit-sre) (neg-look-ahead ,java-word-unit-sre))
+       (seq (neg-look-behind ,java-word-unit-sre) (look-ahead ,java-word-unit-sre))))
+(define java-non-word-boundary-sre
+  `(or (seq (look-behind ,java-word-unit-sre) (look-ahead ,java-word-unit-sre))
+       (seq (neg-look-behind ,java-word-unit-sre) (neg-look-ahead ,java-word-unit-sre))))
+(define (jr-word-boundary-sre flags non?)
+  (cond ((jr-flag? flags 'unicode-class) (if non? 'nwb '(or bow eow)))
+        (jr-anchor-prims? (if non? '%java-non-word-boundary '%java-word-boundary))
+        (else (if non? java-non-word-boundary-sre java-word-boundary-sre))))
+
 (define (parse-escape src i end flags)
   (if (>= i end)
       (values #\\ i)
       (let ((c (string-ref src i)))
         (case c
-          ((#\b) (values '(or bow eow) (+ i 1)))
-          ((#\B) (values 'nwb (+ i 1)))
+          ((#\b) (values (jr-word-boundary-sre flags #f) (+ i 1)))
+          ((#\B) (values (jr-word-boundary-sre flags #t) (+ i 1)))
           ((#\A) (values 'bos (+ i 1)))
           ((#\Z) (values (jr-final-eol-sre flags) (+ i 1)))
           ((#\z) (values 'eos (+ i 1)))
@@ -1847,10 +1871,10 @@
 ;; A letter named on both sides is off — the JVM runs addFlag and then subFlag —
 ;; and resolving it here is also what keeps wrap-case-flag from being handed both
 ;; case-insensitive and case-sensitive and taking whichever it tests for first.
-;; u, U and c (UNICODE_CASE, UNICODE_CHARACTER_CLASS, CANON_EQ) are accepted and
-;; dropped: they do not change what this engine matches.
+;; u and c (UNICODE_CASE, CANON_EQ) are accepted and dropped: they do not change
+;; what this engine matches.
 (define (flag-group-opts g)
-  (let loop ((cs '(#\i #\s #\m #\x #\d)) (out '()))
+  (let loop ((cs '(#\i #\s #\m #\x #\d #\U)) (out '()))
     (if (null? cs)
         out
         (let ((c (car cs)))
@@ -1865,6 +1889,7 @@
         ((char=? c #\m) 'not-multi-line)
         ((char=? c #\x) 'not-ignore-space)
         ((char=? c #\d) 'not-unix-lines)
+        ((char=? c #\U) 'not-unicode-class)
         (else #f)))
 
 (define (apply-inline-flags flags fs)
@@ -1877,6 +1902,7 @@
            ((eq? f 'not-multi-line) (loop (cdr fs) (remq 'multi-line flags)))
            ((eq? f 'not-ignore-space) (loop (cdr fs) (remq 'ignore-space flags)))
            ((eq? f 'not-unix-lines) (loop (cdr fs) (remq 'unix-lines flags)))
+           ((eq? f 'not-unicode-class) (loop (cdr fs) (remq 'unicode-class flags)))
            (else (loop (cdr fs) (cons f flags))))))))
 
 (define (wrap-case-flag sre fs)
@@ -1892,6 +1918,7 @@
           (cond
            ((eq? f 'case-insensitive) (loop (cdr fs) `(w/nocase ,sre)))
            ((eq? f 'case-sensitive)   (loop (cdr fs) `(w/case ,sre)))
-           ((memq f '(not-single-line not-multi-line not-ignore-space not-unix-lines))
+           ((memq f '(not-single-line not-multi-line not-ignore-space not-unix-lines
+                      not-unicode-class))
             (loop (cdr fs) sre))
            (else (loop (cdr fs) sre)))))))

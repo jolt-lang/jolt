@@ -114,9 +114,13 @@
 ;; except to make irregex build the NFA twice before giving up.
 (define (sre-zero-width? x)
   (cond ((symbol? x)
+         ;; the %java- names are regex-anchors.ss's primitives; this file is
+         ;; shared with the Gambit host, which has no table to ask
          (and (memq x '(epsilon bos eos bol eol bow eow nwb commit
                         %java-bol %java-eol %java-final-eol
-                        %java-bol-unix %java-final-eol-unix))
+                        %java-bol-unix %java-final-eol-unix
+                        %java-word-boundary %java-non-word-boundary
+                        %java-prev-match-end))
               #t))
         ((pair? x)
          (case (car x)
@@ -435,13 +439,19 @@
         (set-cdr! init a)))))
 ;; The matcher's own search: irx-search-from's body over the matcher's reused
 ;; vector and triple. Answers the match vector (the matcher's own) or #f.
+;; \G anchors where the last successful find ended — read before the reset,
+;; since `last` IS this vector — or, with none since the reset, where this search
+;; starts, as Matcher.oldLast does.
 (define (matcher-search! m i)
   (let ((irx (matcher-t-irx m)) (origin (matcher-t-rstart m)))
     (and (or (= i origin) (not (flag-set? (irregex-flags irx) ~consumer?)))
          (let* ((init (matcher-src! m))
+                (last (matcher-t-last m))
+                (prev-end (if last (irregex-match-end-index last 0) i))
                 (matches (matcher-matches! m)))
            (irregex-reset-matches! matches)
            (irregex-match-chunker-set! matches irregex-basic-string-chunker)
+           (rx-set-prev-match-end! matches prev-end)
            (irregex-search/matches irx irregex-basic-string-chunker
                                    init (car init) i matches)))))
 ;; EVERY regex entry point takes a CharSequence on the JVM, not just a String, and
@@ -679,14 +689,31 @@
 ;; The ~consumer? guard in front is now an optimization rather than a correction:
 ;; a pattern anchored at the start of input cannot match past the origin, and
 ;; irregex answers #f there on its own — this just saves it the scan.
+;;
+;; PREV-END is where the loop's previous match ended, the position \G anchors
+;; at; #f, the first search of a loop, means the origin. A scanning loop has to
+;; pass it, because after a zero-width match the next search starts one PAST the
+;; previous end, and \G must not match there: (re-seq #"\G" "ab") is ("").
+;;
+;; It travels in the match vector, which every search makes or resets for itself
+;; and hands to every step, in the spare group's second unit: irregex sizes the
+;; vector one group past the pattern's and uses only that group's last unit (the
+;; backtrack fail); regex-anchor-sre.scm takes the two before this one for its
+;; memo and cells. Set it after the reset, which clears it.
+(define (rx-prev-match-end-slot matches) (fx- (vector-length matches) 2))
+(define (rx-prev-match-end matches) (vector-ref matches (rx-prev-match-end-slot matches)))
+(define (rx-set-prev-match-end! matches pos)
+  (vector-set! matches (rx-prev-match-end-slot matches) pos))
 (define irx-search-from
   (case-lambda
-    ((irx s i) (irx-search-from irx s i 0 (string-length s)))
-    ((irx s i origin end)
+    ((irx s i) (irx-search-from irx s i 0 (string-length s) #f))
+    ((irx s i prev-end) (irx-search-from irx s i 0 (string-length s) prev-end))
+    ((irx s i origin end prev-end)
      (and (or (= i origin) (not (flag-set? (irregex-flags irx) ~consumer?)))
           (let ((src (list s origin end))
                 (matches (irregex-new-matches irx)))
             (irregex-match-chunker-set! matches irregex-basic-string-chunker)
+            (when prev-end (rx-set-prev-match-end! matches prev-end))
             (irregex-search/matches irx irregex-basic-string-chunker
                                     (cons src origin) src i matches))))))
 
@@ -699,14 +726,14 @@
   (let* ((s (rx-charseq->string s))
          (irx (regex-t-irx (jolt-re-pattern re)))
          (len (string-length s)))
-    (let loop ((start 0) (acc '()))
-      (let ((m (and (<= start len) (irx-search-from irx s start))))
+    (let loop ((start 0) (prev #f) (acc '()))
+      (let ((m (and (<= start len) (irx-search-from irx s start prev))))
         (if m
             (let ((ms (irregex-match-start-index m 0))
                   (e (irregex-match-end-index m 0)))
               ;; to the match end, or one past a zero-width match (relative to its
               ;; own start, which may be past the search origin).
-              (loop (if (> e ms) e (+ e 1)) (cons (irx-result m) acc)))
+              (loop (if (> e ms) e (+ e 1)) e (cons (irx-result m) acc)))
             (list->cseq (reverse acc)))))))
 
 (def-var! "clojure.core" "re-pattern" jolt-re-pattern)
@@ -787,18 +814,18 @@
          (len (string-length s))
          (limit (and limit (fx>? limit 0) limit)))
     ;; nout counts out — (length out) per part made a limited split O(parts^2)
-    (let loop ((from 0) (index 0) (out '()) (nout 0))
-      (let ((m (and (fx<=? from len) (irx-search-from irx s from))))
+    (let loop ((from 0) (index 0) (out '()) (nout 0) (prev #f))
+      (let ((m (and (fx<=? from len) (irx-search-from irx s from prev))))
         (if (not m)
             (if (fx=? index 0) (list s) (reverse (cons (substring s index len) out)))
             (let* ((ms (irregex-match-start-index m 0))
                    (me (irregex-match-end-index m 0))
                    (next (if (fx=? ms me) (fx+ me 1) me)))
               (cond
-                ((and (fx=? index 0) (fx=? ms 0) (fx=? me 0)) (loop next index out nout))
+                ((and (fx=? index 0) (fx=? ms 0) (fx=? me 0)) (loop next index out nout me))
                 ((and limit (fx>=? nout (fx- limit 1)))
                  (reverse (cons (substring s index len) out)))
-                (else (loop next me (cons (substring s index ms) out) (fx+ nout 1))))))))))
+                (else (loop next me (cons (substring s index ms) out) (fx+ nout 1) me)))))))))
 
 ;; ---- replacing --------------------------------------------------------------
 ;; The same split of labor for clojure.string/replace and replace-first: here
@@ -912,8 +939,8 @@
 ;; regex replace, first or all matches.
 (define (re-replace irx s replacement all?)
   (let ((len (string-length s)))
-    (let loop ((start 0) (last 0) (acc '()))
-      (let ((m (and (fx<=? start len) (irx-search-from irx s start))))
+    (let loop ((start 0) (last 0) (acc '()) (prev #f))
+      (let ((m (and (fx<=? start len) (irx-search-from irx s start prev))))
         (if (not m)
             (apply string-append (reverse (cons (substring s last len) acc)))
             (let ((ms (irregex-match-start-index m 0))
@@ -924,7 +951,7 @@
                 ;; which is emitted like any other, then stepped over. The same
                 ;; rule re-seq and the matcher's .find use.
                 (if all?
-                    (loop (if (fx=? me ms) (fx+ me 1) me) me acc2)
+                    (loop (if (fx=? me ms) (fx+ me 1) me) me acc2 me)
                     (apply string-append (reverse (cons (substring s me len) acc2)))))))))))
 
 ;; Matcher.replaceAll / .replaceFirst: substitute every match in the region (or
@@ -937,8 +964,8 @@
          (len (string-length s))
          (a (matcher-t-rstart m))
          (b (matcher-t-rend m)))
-    (let loop ((pos a) (last a) (acc '()))
-      (let ((mm (and (fx<=? pos b) (irx-search-from irx s pos a b))))
+    (let loop ((pos a) (last a) (acc '()) (prev #f))
+      (let ((mm (and (fx<=? pos b) (irx-search-from irx s pos a b prev))))
         (if (not mm)
             (begin
               (matcher-reset! m)
@@ -949,7 +976,7 @@
                                 (cons (substring s last ms) acc))))
                 ;; same zero-width advance rule as re-replace/re-seq/.find
                 (if all?
-                    (loop (if (fx=? me ms) (fx+ me 1) me) me acc2)
+                    (loop (if (fx=? me ms) (fx+ me 1) me) me acc2 me)
                     (begin
                       (matcher-reset! m)
                       (apply string-append (reverse (cons (substring s me len) acc2))))))))))))

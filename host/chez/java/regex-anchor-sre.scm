@@ -82,15 +82,14 @@
   (cond
     ((char? sre) 1)
     ((string? sre) (string-length sre))
+    ;; jolt #1062: the java.util.regex anchor primitives (regex-anchors.ss)
+    ;; are zero-width assertions, exactly like `eos` and `eol`, and are
+    ;; bounded the same way.
+    ((%java-anchor-proc sre) 0)
     ((symbol? sre)
      (case sre
        ((any nonl) 1)
        ((bos bol bow eos eol eow nwb epsilon) 0)
-       ;; jolt #1062: the java.util.regex line-anchor primitives
-       ;; (regex-anchors.ss) are zero-width assertions, exactly like `eos`
-       ;; and `eol` above, and are bounded the same way.
-       ((%java-bol %java-eol %java-final-eol
-         %java-bol-unix %java-final-eol-unix) 0)
        (else #f)))
     ((pair? sre)
      (case (car sre)
@@ -128,15 +127,14 @@
   (cond
     ((char? sre) 1)
     ((string? sre) (string-length sre))
+    ;; jolt #1062: the java.util.regex anchor primitives (regex-anchors.ss)
+    ;; are zero-width assertions, exactly like `eos` and `eol`, and are
+    ;; bounded the same way.
+    ((%java-anchor-proc sre) 0)
     ((symbol? sre)
      (case sre
        ((any nonl) 1)
        ((bos bol bow eos eol eow nwb epsilon) 0)
-       ;; jolt #1062: the java.util.regex line-anchor primitives
-       ;; (regex-anchors.ss) are zero-width assertions, exactly like `eos`
-       ;; and `eol` above, and are bounded the same way.
-       ((%java-bol %java-eol %java-final-eol
-         %java-bol-unix %java-final-eol-unix) 0)
        (else #f)))
     ((pair? sre)
      (case (car sre)
@@ -229,11 +227,10 @@
     ;;
     ;; bos is the one assertion left at 0: \A is i = 0 and nothing else, a purely
     ;; backward question no wrap can affect.
+    ((%java-anchor-ext sre) => values)
     ((symbol? sre)
      (case sre
-       ((eos eol eow nwb bow bol
-         %java-bol %java-eol %java-final-eol
-         %java-bol-unix %java-final-eol-unix) %lookbehind-assertion-ext)
+       ((eos eol eow nwb bow bol) %lookbehind-assertion-ext)
        (else 0)))
     (else 0)))
 
@@ -244,6 +241,9 @@
 ;; back by hand, which is the tell -- so bow/eow/nwb disagreed with the \w sitting
 ;; beside them in the same pattern: (re-seq #"\b" "a_b") was (0 1 2 3), splitting
 ;; the identifier at its underscore, against the JVM's (0 3).  jolt-406.
+;; Since #2042 the translator emits bow/eow/nwb only under (?U), where a Unicode
+;; letter IS a word character; without it \b and \B are regex-anchors.ss's
+;; ASCII %java-word-boundary primitives.
 (define (%word-char? c) (or (char-alphanumeric? c) (eqv? c #\_)))
 
 ;; jolt-0e5k: a repetition over a body that can match empty — (?:c?)*, (x?)*y,
@@ -268,7 +268,8 @@
 ;; one carrier. The match vector is made for each search by its caller and
 ;; reaches every step as `matches`. irregex sizes it for one group more than the
 ;; pattern has and uses only that group's last slot (the backtrack fail), so the
-;; three before it are free: one holds the memo state below, one the cells.
+;; three before it are free: one holds the memo state below, one the cells, and
+;; the third the previous match's end that \G reads (regex.ss rx-prev-match-end).
 ;; irregex clears them with the groups between attempts.
 (define (%memo-slot matches) (fx- (vector-length matches) 4))
 (define (%cells-slot matches) (fx- (vector-length matches) 3))
@@ -320,9 +321,8 @@
 ;; does capture. Java's \b is one node, so the (or bow eow) it translates to counts.
 (define (%zero-width-group-body sre)
   (define (assertion? x)
-    (or (memq x '(bos eos bol eol bow eow nwb epsilon
-                  %java-bol %java-eol %java-final-eol
-                  %java-bol-unix %java-final-eol-unix))
+    (or (memq x '(bos eos bol eol bow eow nwb epsilon))
+        (%java-anchor-proc x)
         (equal? x "")))
   (define (det-empty? x)
     (cond ((assertion? x) #t)
@@ -1089,7 +1089,7 @@
            ((%java-anchor-proc sre)
             => (lambda (anchor?)
                  (lambda (cnk init src str i end matches fail)
-                   (if (anchor? cnk init src str i end)
+                   (if (anchor? cnk init src str i end matches)
                        (next cnk init src str i end matches fail)
                        (fail)))))
            ;; …and a named class (`whitespace`, `alphanumeric`, `punctuation`, …)

@@ -447,6 +447,19 @@
            :jvm "false"
            :jolt "true"}
    :note "Numeric-category-blind value equality; a deep = property, not a cheap fix. Verified against Clojure 1.12.5."}
+  ;; format's integer conversions take Byte through Long and BigInteger, and a
+  ;; clojure.lang.BigInt is none of them, so the JVM refuses (format "%d" 5N).
+  ;; jolt has one exact-integer type: a BigInt inside the long range IS a long,
+  ;; and one outside it is the same bignum (biginteger x) gives, so %d %x %o
+  ;; print it. Found with #2043's Formatter differential.
+  {:category :numeric-model
+   :behavior "(format \"%d\" 123456789012345678901234567890N)"
+   :jvm "throws IllegalFormatConversionException \"d != clojure.lang.BigInt\""
+   :jolt "\"123456789012345678901234567890\" — a BigInt and a BigInteger are the same value"
+   :check {:expr "(format \"%d\" 123456789012345678901234567890N)"
+           :jvm "throws IllegalFormatConversionException"
+           :jolt "\"123456789012345678901234567890\""}
+   :note "(format \"%d\" (biginteger 123456789012345678901234567890N)) prints on both."}
   ;; A ratio becomes a double by the nearest double here (Chez's inexact). The
   ;; JVM's Ratio.doubleValue goes through BigDecimal at DECIMAL64, 16 significant
   ;; digits half-even, and DoubleOps converts a ratio operand the same way. Kept
@@ -1822,8 +1835,8 @@
            :jolt "\"(?i)a.c\""}
    :note "(.flags p) is 2 on both. A flag with an inline spelling (d i x m s u U) round-trips through .flags; LITERAL (16) and CANON_EQ (128) do not, since neither has one — LITERAL is spelled by quoting the source, CANON_EQ is a no-op."}
   ;; UNICODE_CHARACTER_CLASS is accepted (as a compile flag and as an inline
-  ;; (?U)) but not yet applied: the JVM makes \w \d \s \b and the POSIX
-  ;; \p{..} names Unicode-aware under it, jolt keeps them ASCII. The pieces are
+  ;; (?U)) but only \b and \B follow it: the JVM makes \w \d \s and the POSIX
+  ;; \p{..} names Unicode-aware under it too, jolt keeps them ASCII. The pieces are
   ;; in regex-translate.ss (unicode-category-ranges already builds the sets
   ;; \p{L} uses); jolt-janu tracks threading the flag through. Delete this entry
   ;; when that lands.
@@ -1858,17 +1871,6 @@
    :jolt "throws PatternSyntaxException — no grapheme-cluster rules"
    :check {:expr "(count (re-find (re-pattern \"\\\\X\") \"e\\u0301\"))"
            :jvm "2"
-           :jolt "throws PatternSyntaxException"}}
-  ;; \G is refused the same way. It anchors at the end of the previous match
-  ;; (the region start for the first find), and an irregex anchor sees the
-  ;; region origin, not where each find began. It used to fall through to the
-  ;; literal letter, so (re-find #"\G" "G") answered "G" and \G\d never matched.
-  {:category :restrictive
-   :behavior "(re-seq (re-pattern \"\\\\G\\\\d\") \"12a3\")"
-   :jvm "(\"1\" \"2\") — each find must start where the last one ended"
-   :jolt "throws PatternSyntaxException — no anchor at the previous match's end"
-   :check {:expr "(re-seq (re-pattern \"\\\\G\\\\d\") \"12a3\")"
-           :jvm "(\"1\" \"2\")"
            :jolt "throws PatternSyntaxException"}}
   {:category :restrictive
    :behavior "(re-find (re-pattern \"\\\\p{IsLatin}+\") \"abc\")"
