@@ -5422,6 +5422,8 @@
   {:suite "format / precision on the general conversions" :label "precision on %x is refused" :expected "java.util.IllegalFormatPrecisionException" :actual "(try (format \"%.2x\" 255) (catch Exception e (class e)))" :portability :common}
   {:suite "format / precision on the general conversions" :label "precision on %c is refused" :expected "java.util.IllegalFormatPrecisionException" :actual "(try (format \"%.2c\" 97) (catch Exception e (class e)))" :portability :common}
   {:suite "format / precision on the general conversions" :label "which is an IllegalFormatException" :expected ":ife" :actual "(try (format \"%.2d\" 5) (catch java.util.IllegalFormatException e :ife))" :portability :common}
+  {:suite "format / precision on the general conversions" :label "%s renders a collection the way str does" :expected "[\"[1 \\\"a\\\"]\" \"{:k \\\"v\\\"}\" \"(\\\"x\\\" \\\\c)\" true]" :actual "[(format \"%s\" [1 \"a\"]) (format \"%s\" {:k \"v\"}) (format \"%s\" (list \"x\" \\c)) (= (format \"%s\" #{\"s\"}) (str #{\"s\"}))]" :portability :common}
+  {:suite "format / precision on the general conversions" :label "%S upper-cases a collection rendered the way str does" :expected "[\"[\\\"A\\\" \\\\B]\" \"{:K \"]" :actual "[(format \"%S\" [\"a\" \\b]) (format \"%.4S\" {:k \"v\"})]" :portability :common}
   {:suite "format / the # alternate form" :label "%#x prefixes 0x" :expected "\"0xff\"" :actual "(format \"%#x\" 255)" :portability :common}
   {:suite "format / the # alternate form" :label "%#X prefixes 0X" :expected "\"0XFF\"" :actual "(format \"%#X\" 255)" :portability :common}
   {:suite "format / the # alternate form" :label "%#o prefixes 0" :expected "\"010\"" :actual "(format \"%#o\" 8)" :portability :common}

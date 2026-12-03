@@ -146,6 +146,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   does, and the compiler keeps it as a constant; a macro may also return a
   record value now. A literal whose type is not loaded yet still compiles to
   the constructor call.
+- **`format`'s `%s` renders a collection the way `str` does.** It used the
+  scalar renderer, so strings and characters inside a collection lost their
+  quotes: `(format "%s" {:k "v"})` answered `"{:k v}"` where the JVM, whose
+  `%s` is the argument's `toString`, and jolt's own `str` both give
+  `"{:k \"v\"}"`. `%S` had the same fault.
 
 - **`clojure.data/diff` consults a type's own `EqualityPartition` and `Diff`.**
   `clojure.data` partitioned and diffed through plain functions, so a deftype
