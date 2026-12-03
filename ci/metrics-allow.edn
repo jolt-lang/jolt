@@ -16,7 +16,21 @@
 ;; golden file pins.
 {:critical-free ["jolt-core/"]
  :unused-requires
- [{:path "stdlib/clojure/core/async/flow/impl.clj" :lib "clojure.core.async.flow.impl.graph"
+ [{:path "test/conformance/fuzz/runner.clj" :lib "clojure.set"
+   :why "fuzz runner: the generated forms are evaluated in this ns and call through the alias"}
+  {:path "test/conformance/fuzz/runner.clj" :lib "clojure.walk"
+   :why "fuzz runner: the generated forms are evaluated in this ns and call through the alias"}
+  {:path "test/conformance/fuzz/runner.clj" :lib "clojure.edn"
+   :why "fuzz runner: the generated forms are evaluated in this ns and call through the alias"}
+  {:path "test/conformance/fuzz/runner.clj" :lib "clojure.pprint"
+   :why "fuzz runner: the generated forms are evaluated in this ns and call through the alias"}
+  {:path "test/conformance/fuzz/runner.clj" :lib "clojure.data"
+   :why "fuzz runner: the generated forms are evaluated in this ns and call through the alias"}
+  {:path "test/conformance/fuzz/runner.clj" :lib "clojure.zip"
+   :why "fuzz runner: the generated forms are evaluated in this ns and call through the alias"}
+  {:path "test/conformance/fuzz/runner.clj" :lib "clojure.math"
+   :why "fuzz runner: the generated forms are evaluated in this ns and call through the alias"}
+  {:path "stdlib/clojure/core/async/flow/impl.clj" :lib "clojure.core.async.flow.impl.graph"
    :why "upstream core.async's own require; impl.clj names the Graph class it defines"}
   {:path "test/chez/ns-audit/good/host.cljc" :lib "clojure.set"
    :why "ns-audit fixture"}

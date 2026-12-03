@@ -1,0 +1,36 @@
+(+ 1 2)
+(/ 1 2)
+1.5
+(float 1.5)
+1.50M
+"a\"b\nc"
+\a
+:k/w
+'sym
+nil
+[1 [2 #{3}] {:a 1}]
+(list 1 2)
+(map inc [1 2])
+(sorted-map :b 1 :a 2)
+(sorted-set 3 1 2)
+(hash-set 1 2 3 4 5 6 7 8 9 10)
+(zipmap (range 10) (range))
+(with-meta [1] {:m 1})
+(->FzRec 1 2)
+(first {:a 1})
+inc
+(atom 1)
+#"a+b"
+(ex-info "m" {})
+(range)
+(/ 1 0)
+(throw (ex-info "boom" {:a 1}))
+(fz-describe [1])
+(fz-kind "abc")
+(str/upper-case "abc")
+(set/union #{1} #{2})
+(Object.)
+(java.util.UUID/fromString "00000000-0000-0000-0000-000000000001")
+#inst "2020-01-01T00:00:00Z"
+(vec (range 50))
+(nth (iterate inc 0) 5)
