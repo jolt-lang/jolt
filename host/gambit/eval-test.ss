@@ -132,11 +132,11 @@
 ;; sort with comparator
 (check "(sort > [3 1 4 1 5 9 2 6])" "(9 6 5 4 3 2 1 1)")
 ;; records + protocols
-(check "(defrecord Pt [x y])" "#'user/map->Pt")
+(check "(defrecord Pt [x y])" "user.Pt")
 (check "(:x (->Pt 3 4))" "3")
 (check "(pr-str (->Pt 1 2))" "\"#user.Pt{:x 1, :y 2}\"")
 (check "(defprotocol Shape (perim [s]))" "Shape")
-(check "(defrecord Sq [w] Shape (perim [s] (* 4 (:w s))))" "nil")
+(check "(defrecord Sq [w] Shape (perim [s] (* 4 (:w s))))" "user.Sq")
 (check "(perim (->Sq 5))" "20")
 ;; multimethods
 (check "(defmulti area :shape)" "#'user/area")
@@ -219,7 +219,7 @@
 (check "(hash [1 2 3])" "736442005")
 (check "(hash (map inc [1 2]))" "-1504369821")
 (check "[(.hashCode :a) (.hashCode (quote a/b)) (.hashCode \"ab\")]" "[1013910569 -1640525104 3105]")
-(check "(defrecord Q [a])" "#'user/map->Q")
+(check "(defrecord Q [a])" "user.Q")
 (check "(= (hash (->Q 1)) (hash (->Q 1)))" "true")
 ;; rt-core: indexOf/lastIndexOf on the kernel's own search, object monitors, the
 ;; ns-cells index ns.ss reads, proc-name-of for (class a-fn)
