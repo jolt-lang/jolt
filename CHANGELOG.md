@@ -252,6 +252,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `(reductions (fn [a b] (if (= b 2) (reduced a) (+ a b))) [1 2 3])` threw a
   ClassCastException instead of answering `(1 1)`. A reduced accumulator now
   ends the seq with its value, as in the reference.
+- **A regex `\G` is refused instead of matching the letter G.** `\G` anchors at
+  the end of the previous match, and jolt has no such anchor, so the escape
+  fell through to a literal: `(re-find #"\G" "G")` answered `"G"` and
+  `(re-seq #"\G\d" "12a3")` answered nil where the JVM answers `("1" "2")`.
+  `re-pattern` now throws a `PatternSyntaxException` that says `\G` is
+  unsupported, as it does for `\X` and `\N{...}`.
 
 - **`clojure.data/diff` consults a type's own `EqualityPartition` and `Diff`.**
   `clojure.data` partitioned and diffed through plain functions, so a deftype

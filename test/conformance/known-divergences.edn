@@ -1812,6 +1812,17 @@
    :check {:expr "(count (re-find (re-pattern \"\\\\X\") \"e\\u0301\"))"
            :jvm "2"
            :jolt "throws PatternSyntaxException"}}
+  ;; \G is refused the same way. It anchors at the end of the previous match
+  ;; (the region start for the first find), and an irregex anchor sees the
+  ;; region origin, not where each find began. It used to fall through to the
+  ;; literal letter, so (re-find #"\G" "G") answered "G" and \G\d never matched.
+  {:category :restrictive
+   :behavior "(re-seq (re-pattern \"\\\\G\\\\d\") \"12a3\")"
+   :jvm "(\"1\" \"2\") — each find must start where the last one ended"
+   :jolt "throws PatternSyntaxException — no anchor at the previous match's end"
+   :check {:expr "(re-seq (re-pattern \"\\\\G\\\\d\") \"12a3\")"
+           :jvm "(\"1\" \"2\")"
+           :jolt "throws PatternSyntaxException"}}
   {:category :restrictive
    :behavior "(re-find (re-pattern \"\\\\p{IsLatin}+\") \"abc\")"
    :jvm "\"abc\" — a Unicode script name"
