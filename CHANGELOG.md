@@ -97,6 +97,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A call the JVM types as a primitive double divides as one.** `Math/sqrt`,
+  `Math/pow` and the other `java.lang.Math` members that only return doubles,
+  `clojure.math`'s fns, and a fn with `^double` on every arglist now type their
+  call as a double whatever the argument, so `(/ (Math/sqrt 4) 0)` is `##Inf`
+  rather than "Divide by zero". `clojure.math` vars carry the reference's
+  `:arglists`, and `clojure.math/expm1`, `log1p` and `log10` convert an exact
+  argument to a double first, so `(clojure.math/expm1 0)` is `0.0`.
+
 - **`+` and `-` with an exact zero and a double give the JVM's zero sign.** A
   long meeting a double converts first, so `(- 0 0.0)` and `(+ 0 -0.0)` are
   `0.0`; Chez treats an exact `0` as an identity and answered `-0.0`, which
