@@ -103,14 +103,13 @@
 (define (jolt-cat rf)
   ;; the reference's cat's reducing fn and its class name (natives-seq.ss
   ;; jvm-class-named)
-  (let ((clojure.core$cat$fn__8893
-         (lambda a
-           (cond
-             ((null? a) (jolt-invoke rf))
-             ((null? (cdr a)) (jolt-invoke rf (car a)))
-             (else
-              (let loop ((xs (seq->list (jolt-seq (cadr a)))) (acc (car a)))
-                (if (null? xs) acc (loop (cdr xs) (jolt-invoke rf acc (car xs))))))))))
+  (let* ((rrf (td-preserving-reduced rf))
+         (clojure.core$cat$fn__8893
+          (lambda a
+            (cond
+              ((null? a) (jolt-invoke rf))
+              ((null? (cdr a)) (jolt-invoke rf (car a)))
+              (else (td-cat-reduce rrf (car a) (cadr a)))))))
     clojure.core$cat$fn__8893))
 (def-var! "clojure.core" "cat" jolt-cat)
 
