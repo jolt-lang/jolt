@@ -268,6 +268,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it: `(join [["a"]])` answered `"[a]"` where the JVM, whose `join` calls `str`
   on each element, answers `"[\"a\"]"`. Joining a map's entries showed it most.
 
+- **`Double/toString` of a Float prints the double it widens to.** It printed
+  the Float's own shortest form, `(Double/toString (float 0.1))` being `"0.1"`,
+  where the JVM widens the argument to the double parameter and prints
+  `"0.10000000149011612"`.
+
+- **`.toString` of an infinite or NaN double is `Double.toString`'s.**
+  `(.toString ##Inf)` answered `"##Inf"`, the reader's spelling, where the JVM
+  answers `"Infinity"`. `cl-format`'s `~f` and `~$` build on it, so they
+  printed `##inf.0` where the JVM prints `infinity.0`.
+
 - **`clojure.data/diff` consults a type's own `EqualityPartition` and `Diff`.**
   `clojure.data` partitioned and diffed through plain functions, so a deftype
   or defrecord implementing those protocols (datahike's DB does) was never
