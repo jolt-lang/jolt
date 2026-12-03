@@ -296,6 +296,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `(nth {:a 1} -1 :nf)` is `:nf` and a lazy seq is not realized; jolt threw
   "nth not supported" or forced the seq. A `PersistentQueue`, like any other
   sequential collection, is walked to the index; jolt refused it.
+- **An array's `#object` class name is quoted only when printing readably.**
+  Clojure's `print-object` writes it with `print-method`, so `print` and a
+  `pr` under `*print-readably* false` show `#object[[Ljava.lang.String; …`;
+  jolt quoted it every time.
 
 - **`clojure.data/diff` consults a type's own `EqualityPartition` and `Diff`.**
   `clojure.data` partitioned and diffed through plain functions, so a deftype
