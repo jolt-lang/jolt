@@ -335,6 +335,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is `0.00e-02` and of `0E+1M` is `0.000000e+01`, and `%g` treats only `0M`
   as zero (`equals` counts scale): `%g` of `0.000M` is `0.00000e-03`. jolt
   printed every BigDecimal zero as `0.0…e+00` and `%g` of one as fixed.
+- **A split limit is cast as an `int`.** `Pattern.split` and `String.split`
+  take an int, so a limit past the int range is ArithmeticException "integer
+  overflow" through `clojure.string/split`, `.split` on a string and `.split`
+  on a pattern alike. jolt raised Chez's own "fx-: … is not a fixnum" for a
+  limit past the fixnum range and split fully below it.
 
 - **`clojure.data/diff` consults a type's own `EqualityPartition` and `Diff`.**
   `clojure.data` partitioned and diffed through plain functions, so a deftype
