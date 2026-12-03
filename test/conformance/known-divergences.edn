@@ -434,6 +434,19 @@
            :jvm "false"
            :jolt "true"}
    :note "Numeric-category-blind value equality; a deep = property, not a cheap fix. Verified against Clojure 1.12.5."}
+  ;; format's integer conversions take Byte through Long and BigInteger, and a
+  ;; clojure.lang.BigInt is none of them, so the JVM refuses (format "%d" 5N).
+  ;; jolt has one exact-integer type: a BigInt inside the long range IS a long,
+  ;; and one outside it is the same bignum (biginteger x) gives, so %d %x %o
+  ;; print it. Found with #2043's Formatter differential.
+  {:category :numeric-model
+   :behavior "(format \"%d\" 123456789012345678901234567890N)"
+   :jvm "throws IllegalFormatConversionException \"d != clojure.lang.BigInt\""
+   :jolt "\"123456789012345678901234567890\" — a BigInt and a BigInteger are the same value"
+   :check {:expr "(format \"%d\" 123456789012345678901234567890N)"
+           :jvm "throws IllegalFormatConversionException"
+           :jolt "\"123456789012345678901234567890\""}
+   :note "(format \"%d\" (biginteger 123456789012345678901234567890N)) prints on both."}
   ;; A ratio becomes a double by the nearest double here (Chez's inexact). The
   ;; JVM's Ratio.doubleValue goes through BigDecimal at DECIMAL64, 16 significant
   ;; digits half-even, and DoubleOps converts a ratio operand the same way. Kept

@@ -97,6 +97,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`format` reports a bad specifier the way `java.util.Formatter` does.** A
+  specifier wrong in more than one way throws the problem Formatter checks
+  first, in its per-conversion order, so `%#.2d` is
+  `IllegalFormatPrecisionException` and `%-#d` `MissingFormatWidthException`
+  where jolt threw a flag mismatch (#2043). Every specifier is now checked
+  before any argument is read, as the JVM parses the whole string first, so a
+  bad later specifier wins over a missing or mistyped argument and a failing
+  `printf` writes nothing. Messages spell flags and specifiers in Formatter's
+  order, and an out-of-range width, precision or index carries the JVM's text.
+
 - **A `binding` of `*out*` inside `with-out-str` holds across a fiber's
   preemption.** The capture pushed its own `*out*` frame again each time a
   preempted fiber resumed in it, so from the next quantum on the body's writer
