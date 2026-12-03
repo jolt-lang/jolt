@@ -44,6 +44,11 @@
     (< 0 (ev "(count (set-problems :str-ret string? \"clojure.core\" #{\"first\"}))")))
 (ok "a false vector-return claim is caught (list)"
     (< 0 (ev "(count (set-problems :vec-ret vector? \"clojure.core\" #{\"list\"}))")))
+;; the double-return check sees a shim that answers an exact number
+(ok "a false double-return claim is caught (Math/abs)"
+    (< 0 (ev "(count (dbl-ret-problems \"Math/abs\" (math-static-fn \"abs\" 1) 1))")))
+(ok "clojure.math's arglists are read as ^double returns"
+    (ev "(double-arglists? #'clojure.math/sqrt)"))
 ;; the entry this gate found wrong: without :arg1-identity?, + claims (+ nil) is a number
 (ok "+ without its arg1-identity flag fails its :num-result? claim"
     (< 0 (ev "(count (spec-problems \"+\" + (dissoc (get jolt.op-registry/op-registry \"+\") :arg1-identity?)))")))

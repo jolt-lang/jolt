@@ -150,6 +150,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     stored into an int array, the short array store, and the message of `nth`
     on an array.
 
+- **A call the JVM types as a primitive double divides as one.** `Math/sqrt`,
+  `Math/pow` and the other `java.lang.Math` members that only return doubles,
+  `clojure.math`'s fns, and a fn with `^double` on every arglist now type their
+  call as a double whatever the argument, so `(/ (Math/sqrt 4) 0)` is `##Inf`
+  rather than "Divide by zero". `clojure.math` vars carry the reference's
+  `:arglists`, and `clojure.math/expm1`, `log1p` and `log10` convert an exact
+  argument to a double first, so `(clojure.math/expm1 0)` is `0.0`.
+
+- **`+` and `-` with an exact zero and a double give the JVM's zero sign.** A
+  long meeting a double converts first, so `(- 0 0.0)` and `(+ 0 -0.0)` are
+  `0.0`; Chez treats an exact `0` as an identity and answered `-0.0`, which
+  `str`, `Math/atan2` and `1/x` could see. Double `quot` and `rem` now truncate
+  as the JVM's `(long)` cast does, so `(quot 0 -1.5)` is `0.0` and
+  `(rem -0.0 1.0)` is `-0.0`. Generic `+` and `-` test a fixnum pair first,
+  which makes untyped long arithmetic slightly faster.
+
+- **Printing an integer of 100 or more works on 32-bit targets again.** The
+  multiply-and-shift divide the digit printer took in 0.8.31 needs 61-bit
+  fixnums; on `tpb32b` its product wrapped and the bad quotient faulted in
+  `fx-fill-small!`. A build with narrow fixnums now divides with `fxquotient`,
+  and the powers-of-ten table holds only fixnums. 64-bit builds compile to the
+  same code as before.
+
 - **A `binding` of `*out*` inside `with-out-str` holds across a fiber's
   preemption.** The capture pushed its own `*out*` frame again each time a
   preempted fiber resumed in it, so from the next quantum on the body's writer

@@ -556,11 +556,17 @@
 ;; a hint: jolt.ffi/defcfn sets :float on a binding whose C result is a float,
 ;; which the binding always answers as a java.lang.Float. A ^float tag is not
 ;; read, since on the JVM it is only a hint and coerces nothing.
-;; Whether every arity's arglist carries ^long, (defn f ^long [x] ...): the JVM
-;; then compiles a call to f as answering a primitive long, which decides the
-;; overload a quot/rem over the call takes (jolt.passes.numeric jvm-long-expr?).
-;; Only that message reads it; the call's value is typed by :num-ret alone.
-(define (hc-cell-jvm-long-ret? cell)
+;; Whether every arity's arglist carries the return tag NAME, (defn f ^long [x]
+;; ...): the JVM compiles a call through the var's :arglists, so a ^double on
+;; every arity makes the call answer a primitive double, and a ^long one a
+;; primitive long.
+;;
+;; A ^double arglist types the call :double (hc-cell-num-ret), as clojure.math's
+;; fns are on the JVM: (/ (f 1) 0) is then the primitive division, ##Inf (#2044).
+;; A ^long one only decides the overload a quot/rem over the call takes
+;; (jolt.passes.numeric jvm-long-expr?); the call's value is typed by :num-ret
+;; alone.
+(define (hc-cell-arglists-ret? cell name)
   (let* ((m (and cell (var-cell-meta cell)))
          (al (and m (jolt-get m hc-kw-arglists))))
     ;; :arglists is only data: alter-meta! can leave anything there, and a
@@ -573,7 +579,11 @@
                       (vm (jolt-meta v))
                       (t (and vm (not (jolt-nil? vm)) (jolt-get vm hc-kw-tag)))
                       (n (cond ((symbol-t? t) (symbol-t-name t)) ((string? t) t) (else #f))))
-                 (and (equal? n "long") (loop (jolt-seq (seq-more s)) #t))))))))
+                 (and (equal? n name) (loop (jolt-seq (seq-more s)) #t))))))))
+(define (hc-cell-jvm-long-ret? cell) (hc-cell-arglists-ret? cell "long"))
+;; A ^double/^long on the var, a :jolt/num-ret, or ^double on every arglist. The
+;; numeric pass guards a :double call's answer (:num-ret-guard), so a stale
+;; claim costs a conversion, never an unsafe fl op on a non-flonum.
 (define (hc-cell-num-ret cell)
   (let ((m (and cell (var-cell-meta cell))))
     (and m (let ((declared (jolt-get m hc-kw-jolt-num-ret)))
@@ -583,6 +593,7 @@
                         (s (cond ((symbol-t? t) (symbol-t-name t)) ((string? t) t) (else #f))))
                    (cond ((equal? s "double") hc-kw-double)
                          ((equal? s "long") hc-kw-long)
+                         ((hc-cell-arglists-ret? cell "double") hc-kw-double)
                          (else #f))))))))
 
 ;; A slash-free dotted symbol whose final segment is Capitalized is a class

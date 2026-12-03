@@ -14,6 +14,8 @@
 
 (ns rettype-check
   (:require [jolt.op-registry :as reg]
+            [jolt.passes.numeric :as numeric]
+            [clojure.math]
             [jolt.passes.types.lattice :as lat]
             [jolt.passes.types.check :as chk]))
 
@@ -126,8 +128,45 @@
 (defn domain-problems []
   (concat (num-domain-problems) (seq-domain-problems) (call-domain-problems)))
 
+;; --- calls typed :double from what the JVM would call ------------------------
+;; jolt.passes.numeric types a java.lang.Math call :double when every overload of
+;; the member returns a double (math-dbl-ret), and a var call :double when every
+;; arglist carries ^double (clojure.math's, host-contract.ss hc-cell-num-ret). A
+;; guard checks the answer before an fl op takes it, so a shim that answered an
+;; exact number would cost a conversion, but it would be wrong on its own: the
+;; value is a double on the JVM. Each must answer a flonum for every number.
+(defn math-static-fn [member n]
+  (eval (list 'fn (vec (take n '[a b])) (cons (symbol "Math" member) (take n '[a b])))))
+
+;; small ratios too: a series a shim sums for a small argument stays exact over
+;; an exact one
+(def dbl-reps (into num-reps [1/3 -1/4]))
+
+(defn dbl-ret-problems [label f n]
+  (for [args (tuples dbl-reps n)
+        :let [r (call f args)]
+        :when (and (contains? r :ok) (not (double? (:ok r))))]
+    [:dbl-ret label args (:ok r)]))
+
+(defn double-arglists? [v]
+  (let [al (:arglists (meta v))]
+    (and (seq al) (every? (fn [a] (= 'double (:tag (meta a)))) al))))
+
+(defn dbl-ret-var-problems [ns-name]
+  (for [[s v] (sort-by key (ns-publics (symbol ns-name)))
+        :when (and (double-arglists? v) (fn? @v))
+        arglist (:arglists (meta v))
+        p (dbl-ret-problems (str ns-name "/" s) @v (count arglist))]
+    p))
+
+(defn dbl-ret-all-problems []
+  (concat (mapcat (fn [[m n]] (dbl-ret-problems (str "Math/" m) (math-static-fn m n) n))
+                  (sort-by key numeric/math-dbl-ret))
+          (dbl-ret-var-problems "clojure.math")))
+
 (defn all-problems []
   (concat (domain-problems)
+          (dbl-ret-all-problems)
           (registry-problems reg/op-registry)
           (set-problems :vec-ret vector? "clojure.core" lat/vector-ret-fns)
           (set-problems :str-ret string? "clojure.core" lat/str-ret-fns)
