@@ -742,6 +742,8 @@
 (define (flonum->fixnum x) (##flonum->fixnum x))
 (define (most-positive-fixnum) (- (expt 2 (- (##fixnum-width) 1)) 1))
 (define (most-negative-fixnum) (- (expt 2 (- (##fixnum-width) 1))))
+;; Chez's (fixnum-width); fx-digits.ss picks its divide by it (#2068)
+(define (fixnum-width) (##fixnum-width))
 
 ;; R6RS char-general-category backs the \p{L}-style classes in
 ;; regex-translate.ss. Gambit exposes no Unicode general categories, so such a

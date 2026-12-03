@@ -9,26 +9,44 @@
 ;; is ~30 cycles of latency, and a digit loop is a chain of them (a five-digit
 ;; (str n) was ~10 dependent divides, 208 ns). Both constants were checked
 ;; against fxquotient for every m below their bounds, and their products stay
-;; under 2^60; past a bound the divide is fxquotient.
+;; under 2^60; past a bound the divide is fxquotient. Those products need
+;; 61-bit fixnums: on a 30-bit target (tpb32b) they wrap (#2068), so there the
+;; divide is always fxquotient. The width test is (fixnum-width), which cp0
+;; folds to the TARGET's constant, so each build keeps one arm and the 64-bit
+;; code is the multiply-shift alone.
+(define-syntax fx-quot-by
+  (syntax-rules ()
+    ((_ m0 d bound mul)
+     (let ((m m0))
+       (if (and (fx>= (fixnum-width) 61) (sa-ufx<? m bound))
+           (sa-ufxsra (sa-ufx* m mul) 32)
+           (fxquotient m d))))))
 (define-syntax fx-quot10
-  (syntax-rules ()
-    ((_ m0) (let ((m m0)) (if (sa-ufx<? m 100000000) (sa-ufxsra (sa-ufx* m 429496730) 32) (fxquotient m 10))))))
+  (syntax-rules () ((_ m0) (fx-quot-by m0 10 100000000 429496730))))
 (define-syntax fx-quot100
-  (syntax-rules ()
-    ((_ m0) (let ((m m0)) (if (sa-ufx<? m 10000000) (sa-ufxsra (sa-ufx* m 42949673) 32) (fxquotient m 100))))))
+  (syntax-rules () ((_ m0) (fx-quot-by m0 100 10000000 42949673))))
 ;; "000102...99": pair i at 2i
 (define fx-digit-pairs
   (let ((s (make-string 200 #\0)))
     (do ((i 0 (fx+ i 1))) ((fx=? i 100) s)
       (string-set! s (fx* 2 i) (integer->char (fx+ 48 (fxquotient i 10))))
       (string-set! s (fx+ 1 (fx* 2 i)) (integer->char (fx+ 48 (fxremainder i 10)))))))
+;; the powers of ten that are fixnums: 10^0..10^18 on 61-bit fixnums, 10^0..10^8
+;; on 30-bit ones. Every entry is a fixnum, so the unsafe compares below never
+;; meet a bignum.
 (define fx-pow10
-  (let ((v (make-vector 19 1)))
-    (do ((k 1 (fx+ k 1))) ((fx=? k 19) v) (vector-set! v k (* 10 (vector-ref v (fx- k 1)))))))
+  (let loop ((p 1) (acc '()))
+    (if (> p (most-positive-fixnum))
+        (list->vector (reverse acc))
+        (loop (* p 10) (cons p acc)))))
+;; how many entries fx-pow10 has; the 61-bit count is a literal (cp0 folds the
+;; test), so that build's search is the one it always was
+(define-syntax fx-pow10-count
+  (syntax-rules () ((_) (if (fx>= (fixnum-width) 61) 19 (vector-length fx-pow10)))))
 ;; how many decimal digits positive fixnum M has: a binary search over the
 ;; powers of ten, five compares where a linear count took up to nineteen
 (define (fx-decimal-length m)
-  (let search ((lo 1) (hi 19))          ; 10^(lo-1) <= m, and m < 10^hi or hi = 19
+  (let search ((lo 1) (hi (fx-pow10-count)))  ; 10^(lo-1) <= m, and m < 10^hi or hi = the count
     (if (sa-ufx>=? lo hi)
         lo
         (let ((mid (sa-ufxsra (sa-ufx+ lo hi) 1)))
