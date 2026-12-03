@@ -114,10 +114,12 @@
                (loop nt (+ n 1) acc2)))))
       (else (- (exp x) 1.0)))))
 ;; java.lang.Math.log1p — alternating series for |x|<0.3 (where 1+x rounds to 1),
-;; else log(1+x). log1p(-1)->-Inf, log1p(<-1)->NaN.
+;; else log(1+x). log1p(-1)->-Inf, log1p(<-1)->NaN, and a zero is itself, so
+;; -0.0 keeps its sign (the series would sum it into 0.0).
 (define (jolt-math-log1p x)
   (cond
     ((nan? x) x)
+    ((and (flonum? x) (fl= x 0.0)) x)
     ((= x -1.0) -inf.0)
     ((< x -1.0) +nan.0)
     ((< (abs x) 0.3)
@@ -130,10 +132,10 @@
 ;; toward zero (Java's ^long cast) so a double like 7.0 becomes 7, then compute
 ;; on exact integers so the result is a long, not a double.
 (define (jolt-math-floor-div a b)
-  (let ((a (exact (truncate a))) (b (exact (truncate b))))
+  (let ((a (exact-long a)) (b (exact-long b)))
     (if (eqv? b 0) (jolt-l-div0-throw) (floor (/ a b)))))
 (define (jolt-math-floor-mod a b)
-  (let ((a (exact (truncate a))) (b (exact (truncate b))))
+  (let ((a (exact-long a)) (b (exact-long b)))
     (if (eqv? b 0) (jolt-l-div0-throw) (- a (* b (floor (/ a b)))))))
 
 ;; --- IEEE 754 bit-level ops ---------------------------------------------------
@@ -258,7 +260,10 @@
   (if (and (>= r -9223372036854775808) (<= r 9223372036854775807))
       r
       (throw-jvm 'ArithmeticException "long overflow")))
-(define (exact-long x) (exact (truncate (jolt-need-num x))))
+;; a clojure.math ^long parameter: RT.longCast, so a NaN is 0 and a double
+;; past the long range is "Value out of range for long" (truncate and exact
+;; raised a raw Chez condition on NaN or an infinity, and a big double widened)
+(define (exact-long x) (jolt-long-cast (jolt-need-num x)))
 (define (jolt-math-add-exact a b) (jolt-math-long-exact (+ (exact-long a) (exact-long b))))
 (define (jolt-math-subtract-exact a b) (jolt-math-long-exact (- (exact-long a) (exact-long b))))
 (define (jolt-math-multiply-exact a b) (jolt-math-long-exact (* (exact-long a) (exact-long b))))
@@ -286,11 +291,13 @@
 ;; infinite power is NaN, where expt (C's pow) answers 1.0 for both. The proven-
 ;; double lowering, jolt-fl-pow in seq.ss, makes the same two checks, and the
 ;; same squaring: a double to the power 2.0 is a*a, as HotSpot answers, where
-;; the host pow can land an ulp away.
+;; the host pow can land an ulp away. Both take doubles and use flexpt, whose
+;; other special cases are Java's; the generic expt went complex (so NaN) for a
+;; negative base, where (pow ##-Inf 2.5) is ##Inf and (pow -0.0 -0.3) ##Inf.
 (define (jolt-math-pow a b)
-  (cond ((and (flonum? a) (flonum? b) (fl= b 2.0)) (fl* a a))
-        ((or (nan? b) (and (infinite? b) (= (abs a) 1.0))) +nan.0)
-        (else (real-or-nan (expt a b)))))
+  (cond ((fl= b 2.0) (fl* a a))
+        ((or (nan? b) (and (infinite? b) (fl= (flabs a) 1.0))) +nan.0)
+        (else (flexpt a b))))
 ;; the clojure.math fns implemented above take their numbers as given; these
 ;; take any jolt number first, as the m1/m2 wrappers do (a Float is the double
 ;; it widens to, which is what clojure.math's ^double parameters receive)
@@ -533,7 +540,7 @@
         ;; cbrt/log10 (and hypot/expm1/log1p below) share the clojure.math impls
         ;; above so Math/x and clojure.math/x never diverge.
         (cons "cbrt" (lambda (x) (jolt-math-cbrt (->dbl x))))
-        (cons "pow" (lambda (a b) (jolt-math-pow a b)))
+        (cons "pow" (lambda (a b) (jolt-math-pow (->dbl a) (->dbl b))))
         ;; hypot/expm1/log1p route to the numerically-stable clojure.math impls
         ;; so Math/hypot doesn't overflow and expm1/log1p keep
         ;; full precision near zero.
