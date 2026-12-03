@@ -224,8 +224,6 @@
     :match (fn [{:keys [b form jolt]}] (and (= b :value) (str/includes? form "pow") (str/includes? (:text jolt) "NaN")))}
    {:id :gh-2020-double-tostring-float
     :match (fn [{:keys [b form]}] (and (= b :value) (str/includes? form "Double/toString") (str/includes? form "(float ")))}
-   {:id :gh-2042-regex-word-boundary
-    :match (fn [{:keys [b form]}] (and (#{:value :jolt-throws} b) (str/includes? form "\\b")))}
    {:id :gh-2026-format-upper-nonfinite
     :match (fn [{:keys [b form jvm]}] (and (= b :value) (re-find #"%[^%]*[EG]" form) (re-find #"INFINITY|NAN" (:text jvm))))}
    {:id :gh-2026-format-alternate-point
@@ -233,9 +231,6 @@
    {:id :gh-2025-regroups-class
     :match (fn [{:keys [b jvm jolt]}] (and (= b :throw-class) (= "IllegalStateException" (:root jvm))
                                            (str/includes? (str (:msg jolt)) "No match found")))}
-   {:id :gh-2043-format-error-class
-    :match (fn [{:keys [b form jvm]}] (and (= b :throw-class) (str/includes? form "(format ")
-                                           (re-find #"Format" (:root jvm))))}
    {:id :gh-2020-tostring-infinite
     :match (fn [{:keys [b jvm jolt]}]
              (and (= b :value) (re-find #"##-?[Ii]nf|##NaN" (:text jolt))
