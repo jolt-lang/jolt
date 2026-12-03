@@ -24,6 +24,7 @@
 (define rdr-kw-jolt-tagged (keyword "jolt" "tagged"))
 (define rdr-kw-value (keyword #f "value"))
 (define rdr-kw-tag   (keyword #f "tag"))
+(define rdr-kw-param-tags (keyword #f "param-tags"))
 (define rdr-kw-form  (keyword #f "form"))
 
 ;; A unique sentinel meaning "no form here" (EOF, or a close delimiter that the
@@ -763,8 +764,13 @@
     ;; tolerate a symbol). ^"Type" keeps the string.
     ((symbol-t? m) (jolt-hash-map rdr-kw-tag m))
     ((string? m) (jolt-hash-map rdr-kw-tag m))
-    ((pmap? m) m)
-    (else (jolt-hash-map rdr-kw-tag m))))
+    ;; ^[long String] -> {:param-tags [long String]} (Clojure 1.12)
+    ((pvec? m) (jolt-hash-map rdr-kw-param-tags m))
+    ((and (pmap? m) (not (rdr-set-form? m)) (not (rdr-tagged-form? m))) m)
+    ((rdr-scan-mode) (jolt-hash-map rdr-kw-tag m))
+    (else (rdr-error-here* "java.lang.IllegalArgumentException"
+                           (keyword "read" "invalid-metadata")
+                           "Metadata must be Symbol,Keyword,String,Vector or Map"))))
 
 (define (rdr-merge-meta old new)
   (if (pmap? old)

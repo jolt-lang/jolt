@@ -97,6 +97,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`^[...]` reads as `:param-tags`.** `^[long String] x` carried
+  `{:tag [long String]}`, so `Class/.method` and `Class/new` method values never
+  saw their param-tags and always took the variadic reflective path. Metadata
+  that is not a symbol, keyword, string, vector or map (`^1 x`, `^#{a} x`) is
+  now the JVM's read error instead of becoming a `:tag`. (#2037)
+
 - **A `binding` of `*out*` inside `with-out-str` holds across a fiber's
   preemption.** The capture pushed its own `*out*` frame again each time a
   preempted fiber resumed in it, so from the next quantum on the body's writer
