@@ -255,11 +255,11 @@
 ;; The keyword-site head for key KW (#1713). Chez open-codes the record-cache hit
 ;; (rt.ss jolt-kw-get-site/i), which saves a defrecord field read ~12 ns but costs
 ;; every other receiver -- a map, nil, a vector -- ~2 ns for the test, so it is
-;; emitted only for a key some defrecord declares as a field. The host keeps an
-;; incremental set of defrecord field keywords (records.ss chez-record-field-kw-tbl)
-;; so each site checks membership in O(1) without rebuilding the shapes map.
-;; A record defined after this site was compiled leaves the site on the procedure,
-;; whose own record cache still serves it.
+;; emitted only for a key some defrecord has ever declared as a field. The host
+;; keeps an append-only set of defrecord field keywords (records.ss
+;; chez-record-field-kw-tbl) so each site checks membership in O(1) without
+;; rebuilding the shapes map. A record defined after this site was compiled leaves
+;; the site on the procedure, whose own record cache still serves it.
 (defn kw-site-head [kw]
   (if (and (not= :gambit (session/target)) (record-field-kw? kw))
     "(jolt-kw-get-site/i "
