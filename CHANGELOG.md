@@ -228,6 +228,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   binding of its own, returned an empty string and wrote its text into the
   enclosing capture.
 
+- **Doubles print on 32-bit targets.** The double printer held a 17-digit
+  significand and its Schubfach products in fixnums through unsafe ops, which
+  wrap on a 30-bit fixnum (tpb32b, tpb32l): past nine significant digits it
+  printed garbage or faulted. Those targets now compile a generic-arithmetic
+  twin, picked at expansion time; 64-bit builds compile the same code as before.
+  `make narrowhash` runs the twin under checked 30-bit fixnum ops.
+
 - **`nth` refuses a `java.util.LinkedList`.** It is not `RandomAccess`, so
   the JVM throws "nth not supported on this type: LinkedList" with either
   arity; jolt walked it.

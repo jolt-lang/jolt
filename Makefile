@@ -421,10 +421,13 @@ hasheq:
 # generic twins under the JVM-pinned hash goldens, the value-model suite and the
 # transient HAMT suite on ordinary hardware. Slower than `hasheq`: the knob is
 # read during expansion, so gate-boot has to compile the preamble from source.
+# flonum-print-narrow runs number-print.ss's narrow double printer under 30-bit
+# checked fixnum ops against the wide one (it sets the knob itself).
 narrowhash:
 	@JOLT_NARROW_HASH=1 $(CHEZ) --script test/chez/hasheq-test.ss
 	@JOLT_NARROW_HASH=1 $(CHEZ) --script test/chez/values-test.ss
 	@JOLT_NARROW_HASH=1 $(CHEZ) --script test/chez/transient-test.ss
+	@$(CHEZ) --script test/chez/flonum-print-narrow-test.ss
 
 # Fibers R1 (epic jolt-nvpr.2): the fiber primitive + single-carrier scheduler
 # behind the CONTRACT.txt coroutines tier. Correctness (round trip, completion,
