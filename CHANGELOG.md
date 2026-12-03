@@ -303,6 +303,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`(partition 0 coll)` answers empty seqs, not nils.** Each partition is
   `(doall (take 0 s))`, an empty seq that prints `()` and is `seq?`; jolt
   answered nil for it.
+- **`.equals` between a record and a map compares their entries alone.** A
+  defrecord's `.equals`, like a map's, is `APersistentMap.mapEquals`, so
+  `(.equals (->R 1 2) {:a 1 :b 2})` is true, either way round, and so is a
+  record of another type with the same fields; only `=` compares the record's
+  type. jolt answered false for all of them.
 
 - **`clojure.data/diff` consults a type's own `EqualityPartition` and `Diff`.**
   `clojure.data` partitioned and diffed through plain functions, so a deftype

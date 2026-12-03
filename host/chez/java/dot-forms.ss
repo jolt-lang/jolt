@@ -51,7 +51,7 @@
     ((string=? name "getStackTrace") (list (jolt-ref-array '() "java.lang.StackTraceElement")))
     ((string=? name "toString")  (list (jolt-str-one obj)))
     ((string=? name "hashCode")  (list (jolt-hash obj)))
-    ((string=? name "equals")    (list (if (jolt= obj (car args)) #t #f)))
+    ((string=? name "equals")    (list (jolt-dot-equals obj (car args))))
     (else #f)))
 
 ;; The record class's own two public fields on the JVM, boxed, or #f: __extmap
