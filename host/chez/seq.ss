@@ -2635,9 +2635,18 @@
              ((jolt-map? coll)
               (let ((step (kv-step f)))
                 (reduce-seq (lambda (acc k) (step acc k (jolt-get coll k))) init (jolt-seq (jolt-keys coll)))))
-             (else (jolt-throw (jolt-host-throwable "java.lang.IllegalArgumentException"
-                     (string-append "No implementation of method: :kv-reduce of protocol: #'clojure.core.protocols/IKVReduce found for class: "
-                                    (guard (e (#t "?")) (jolt-class-name coll)))))))))
+             ;; anything else takes the reference's slow-path default for
+             ;; Object: a reduce over its elements, each a java.util.Map$Entry,
+             ;; so a seq of a map's entries reduces as the map does, an empty
+             ;; collection answers init, and an element that is no entry (a
+             ;; vector included) is the ClassCastException of that cast
+             (else
+              (let ((step (kv-step f)))
+                (reduce-seq (lambda (acc e)
+                              (cond ((jolt-map-entry? e) (step acc (jolt-nth e 0) (jolt-nth e 1)))
+                                    ((jolt-host-entry e) => (lambda (kv) (step acc (car kv) (cdr kv))))
+                                    (else (jolt-cast-throw e "java.util.Map$Entry"))))
+                            init (jolt-seq coll)))))))
     (if (jolt-reduced? r) (jolt-reduced-val r) r)))
 
 ;; (range) with no bound is clojure.lang.Iterate on the JVM — it IS (iterate inc' 0)
