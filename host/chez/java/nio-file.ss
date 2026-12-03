@@ -1491,7 +1491,12 @@
 
 ;; SYNC / DSYNC: every write reaches the device before it returns, as the JDK
 ;; opens with O_SYNC / O_DSYNC — here an unbuffered port whose writes fsync.
-(define c-fsync (jolt-foreign-proc-safe "fsync" '(int) 'int))
+;; Collect-safe: an fsync can take hundreds of milliseconds, and a thread in a
+;; plain foreign call stays active for the stop-the-world collector, so a collect
+;; asked for anywhere else waited for the fsync to return -- every thread stalled
+;; behind it, the offloaded force's helper (fc-force-offloaded) included. It takes
+;; only a descriptor, so nothing can move under it while the thread is out.
+(define c-fsync (jolt-foreign-proc-blocking "fsync" '(int) 'int))
 (define (nio-sync-port port fp opt)
   (let ((fd (and c-fsync (guard (_ (#t #f)) (port-file-descriptor port)))))
     (unless fd

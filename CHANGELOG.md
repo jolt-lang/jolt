@@ -146,6 +146,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   does, and the compiler keeps it as a constant; a macro may also return a
   record value now. A literal whose type is not loaded yet still compiles to
   the constructor call.
+- **An fsync no longer holds up the garbage collector.** `fsync` was a plain
+  foreign call, so a collect asked for on any thread waited until it returned:
+  a slow disk stalled every thread, and every fiber, for the length of a
+  `FileChannel.force` or a `SYNC` write, offloaded or not. It is now a
+  collect-safe call.
 - **`cat` and the `mapcat` transducer stop at `reduced`.** `cat` folded each
   inner collection to its end without looking for `reduced`, so
   `(into [] (comp cat (take 2)) [[1 2 3]])` answered a `Reduced` box instead of
