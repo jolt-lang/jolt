@@ -582,10 +582,10 @@
 (define jolt-payload-magic (string->utf8 "JOLTBOOT"))
 
 ;; The same frame, with the boot streamed from `boot-path` onto the end of the
-;; file in `chunk`-sized pieces (1 MiB by default). jolt-append-payload! read the
-;; stub back and took the boot as one bytevector, which get-bytevector-all grows
-;; by appending blocks: on top of a build's live heap that was enough to pass
-;; the default heap ceiling on a mid-sized app.
+;; file in `chunk`-sized pieces (1 MiB by default). Reading the stub back and
+;; taking the boot as one bytevector, which get-bytevector-all grows by appending
+;; blocks, was enough on top of a build's live heap to pass the default heap
+;; ceiling on a mid-sized app.
 (define jolt-append-payload-file!
   (case-lambda
     ((path boot-path) (jolt-append-payload-file! path boot-path 1048576))
@@ -607,17 +607,6 @@
              (bytevector-u64-set! lb 0 total (endianness little))
              (put-bytevector out lb)
              (put-bytevector out jolt-payload-magic))))))))
-
-(define (jolt-append-payload! path boot-bv)
-  (let* ((head (read-file-bytes path))           ; the stub bytes already written
-         (lb (make-bytevector 8 0)))
-    (bytevector-u64-set! lb 0 (bytevector-length boot-bv) (endianness little))
-    (with-port (open-file-output-port path (file-options no-fail) (buffer-mode block))
-      (lambda (p)
-        (put-bytevector p head)
-        (put-bytevector p boot-bv)
-        (put-bytevector p lb)
-        (put-bytevector p jolt-payload-magic)))))
 
 ;; chmod 0755 via libc, so the produced binary is executable. load-shared-object
 ;; with #f pulls the running process's own symbols (chmod is in libc, linked into

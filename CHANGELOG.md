@@ -103,6 +103,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   self-contained build could pass the default heap ceiling (a quarter of
   physical memory) on a 7 GB machine. The boot now streams onto the stub in
   1 MiB pieces.
+
 - **A `binding` of `*out*` inside `with-out-str` holds across a fiber's
   preemption.** The capture pushed its own `*out*` frame again each time a
   preempted fiber resumed in it, so from the next quantum on the body's writer
