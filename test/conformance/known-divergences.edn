@@ -1822,8 +1822,8 @@
            :jolt "\"(?i)a.c\""}
    :note "(.flags p) is 2 on both. A flag with an inline spelling (d i x m s u U) round-trips through .flags; LITERAL (16) and CANON_EQ (128) do not, since neither has one — LITERAL is spelled by quoting the source, CANON_EQ is a no-op."}
   ;; UNICODE_CHARACTER_CLASS is accepted (as a compile flag and as an inline
-  ;; (?U)) but not yet applied: the JVM makes \w \d \s \b and the POSIX
-  ;; \p{..} names Unicode-aware under it, jolt keeps them ASCII. The pieces are
+  ;; (?U)) but only \b and \B follow it: the JVM makes \w \d \s and the POSIX
+  ;; \p{..} names Unicode-aware under it too, jolt keeps them ASCII. The pieces are
   ;; in regex-translate.ss (unicode-category-ranges already builds the sets
   ;; \p{L} uses); jolt-janu tracks threading the flag through. Delete this entry
   ;; when that lands.
@@ -1858,17 +1858,6 @@
    :jolt "throws PatternSyntaxException — no grapheme-cluster rules"
    :check {:expr "(count (re-find (re-pattern \"\\\\X\") \"e\\u0301\"))"
            :jvm "2"
-           :jolt "throws PatternSyntaxException"}}
-  ;; \G is refused the same way. It anchors at the end of the previous match
-  ;; (the region start for the first find), and an irregex anchor sees the
-  ;; region origin, not where each find began. It used to fall through to the
-  ;; literal letter, so (re-find #"\G" "G") answered "G" and \G\d never matched.
-  {:category :restrictive
-   :behavior "(re-seq (re-pattern \"\\\\G\\\\d\") \"12a3\")"
-   :jvm "(\"1\" \"2\") — each find must start where the last one ended"
-   :jolt "throws PatternSyntaxException — no anchor at the previous match's end"
-   :check {:expr "(re-seq (re-pattern \"\\\\G\\\\d\") \"12a3\")"
-           :jvm "(\"1\" \"2\")"
            :jolt "throws PatternSyntaxException"}}
   {:category :restrictive
    :behavior "(re-find (re-pattern \"\\\\p{IsLatin}+\") \"abc\")"

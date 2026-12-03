@@ -97,6 +97,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`\G` matches at the end of the previous match, and `\b`/`\B` use ASCII word
+  characters.** `\G` was refused at `re-pattern`; it now anchors where the last
+  find ended (or where the first one starts) across `re-seq`, `re-find` on a
+  matcher, regions, `.find(int)`, `split` and `replace` (#2041). `\b` and `\B`
+  counted any Unicode letter as a word character while `\w` did not, so
+  `(re-find #"\b\w" "İ007")` was nil where JDK 19+ answers "0" (#2042). They
+  now follow `\w`, including the JDK's rule that a combining mark after a
+  letter or digit belongs to the word; under `(?U)` they stay Unicode.
+
 - **`format` reports a bad specifier the way `java.util.Formatter` does.** A
   specifier wrong in more than one way throws the problem Formatter checks
   first, in its per-conversion order, so `%#.2d` is

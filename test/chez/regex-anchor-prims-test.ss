@@ -70,7 +70,11 @@
         (string-append "a" nel "b") (string-append "a" ls "b") (string-append "a" ps "b")
         (string-append "a" nel) (string-append "a" ls) (string-append "a" ps)
         (string-append "a\r" nel "b")
-        " \t  \n  \t \n" "x   \n   \ny   "))
+        " \t  \n  \t \n" "x   \n   \ny   "
+        ;; letters \w does not cover, which \b must not treat as word units
+        ;; (no combining marks: the primitive's mark rule has no SRE spelling)
+        (string-append "a" (string (integer->char #xE9)) "b c_1")
+        (string-append (string (integer->char #xDF)) "Ab" (string (integer->char #x130)) "07")))
 
 ;; Every anchor, alone and in company, multiline and not, wide terminators and
 ;; UNIX_LINES — the four (jr-bol-sre / jr-eol-sre / jr-final-eol-sre) arms plus
@@ -80,7 +84,9 @@
     "(?m)$" "(?m)^" "(?d)$" "(?d)^" "(?dm)$" "(?dm)^"
     "a$" "^a" "\\s+$" "\\s*$" "(?m)\\s+$" "(?m)^.*$" "(?m)^$" "(?m)^\\s*$"
     "a\\Z" "(?d)\\Z" "(?m)^a" "(?m)b$" "^.*$" "(?s)^.*$"
-    "(?i)A$" "(?m)(?i)^A" "\\b$" "(?m)\\w+$"))
+    "(?i)A$" "(?m)(?i)^A" "\\b$" "(?m)\\w+$"
+    ;; \b and \B are primitives too (#2042), expanding to ASCII look-arounds
+    "\\b" "\\B" "\\b\\w+\\b" "\\B.\\B" "a\\b" "\\Ba"))
 
 (define exercised 0)
 (for-each
@@ -114,6 +120,11 @@
     (compiles-to? "(?d)$" '%java-final-eol-unix))
 (ok "(?dm)^ compiles to the UNIX_LINES bol primitive"
     (compiles-to? "(?dm)^" '%java-bol-unix))
+(ok "\\b compiles to the word-boundary primitive" (compiles-to? "\\b" '%java-word-boundary))
+(ok "\\B compiles to the non-word-boundary primitive" (compiles-to? "\\B" '%java-non-word-boundary))
+(ok "(?U)\\b keeps irregex's Unicode bow/eow" (compiles-to? "(?U)\\b" 'bow))
+(ok "(?U:\\B) keeps irregex's Unicode nwb" (compiles-to? "(?U:\\B)" 'nwb))
+(ok "\\G compiles to the previous-match-end primitive" (compiles-to? "\\Ga" '%java-prev-match-end))
 
 ;; ── char classes fold to char sets ───────────────────────────────────────────
 ;; What may fold: single code units, however they are spelled.

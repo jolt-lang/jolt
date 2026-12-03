@@ -54,7 +54,7 @@
 ;; MULTILINE `$`, wide terminators — regex-translate.ss's eol-sre-wide.
 ;; End of input, or before a terminator, except BETWEEN a \r and its \n: a CRLF is
 ;; one terminator and no anchor may sit inside it.
-(define (%java-eol? cnk init src str i end)
+(define (%java-eol? cnk init src str i end matches)
   (let ((c0 (%java-ahead cnk src str i end 0)))
     (cond
       ((not c0) #t)
@@ -67,7 +67,7 @@
 ;; After a terminator (or at the origin) and NOT at the very end of input: Java's
 ;; Caret returns false at endIndex before it looks at anything, which the SRE says
 ;; as a trailing `(look-ahead any)`.  Inside a CRLF is not a line start either.
-(define (%java-bol? cnk init src str i end)
+(define (%java-bol? cnk init src str i end matches)
   (and (%java-ahead cnk src str i end 0)
        (let ((p (%java-prev cnk init src str i)))
          (cond
@@ -80,7 +80,7 @@
 ;; `$` outside MULTILINE, and `\Z`, wide terminators — final-eol-sre-wide.
 ;; End of input, or before the FINAL terminator; again a CRLF is one terminator, so
 ;; the position between its halves is not "before a final \n".
-(define (%java-final-eol? cnk init src str i end)
+(define (%java-final-eol? cnk init src str i end matches)
   (let ((c0 (%java-ahead cnk src str i end 0)))
     (cond
       ((not c0) #t)
@@ -97,27 +97,95 @@
 
 ;; The UNIX_LINES ((?d)) forms, whose terminator set is \n alone.  Multiline `$` is
 ;; already irregex's own `eol`, so only these two need a primitive.
-(define (%java-bol-unix? cnk init src str i end)
+(define (%java-bol-unix? cnk init src str i end matches)
   (and (%java-ahead cnk src str i end 0)
        (let ((p (%java-prev cnk init src str i)))
          (or (not p) (eqv? p #\newline)))))
 
-(define (%java-final-eol-unix? cnk init src str i end)
+(define (%java-final-eol-unix? cnk init src str i end matches)
   (let ((c0 (%java-ahead cnk src str i end 0)))
     (or (not c0)
         (and (eqv? c0 #\newline) (not (%java-ahead cnk src str i end 1))))))
 
-;; The primitive -> predicate table regex-anchor-sre.scm compiles against, and the
-;; primitive -> SRE table the rest of irregex reads it through.  Both are keyed by
-;; the same symbols; %java-anchor-sre? is what the matcher's zero-width check asks.
-(define %java-anchor-procs
-  (list (cons '%java-bol %java-bol?)
-        (cons '%java-eol %java-eol?)
-        (cons '%java-final-eol %java-final-eol?)
-        (cons '%java-bol-unix %java-bol-unix?)
-        (cons '%java-final-eol-unix %java-final-eol-unix?)))
+;; ── \b and \B: ASCII word boundaries (#2042) ─────────────────────────────────
+;; Since JDK 19 a word boundary is a change between a \w and a \W unit, and \w is
+;; [a-zA-Z0-9_] without UNICODE_CHARACTER_CLASS — so é, ß and İ are not word
+;; characters to \b, exactly as they are not to the \w beside it.  One JDK rule
+;; survives from the Unicode-aware days (Pattern.Bound.check): a NON_SPACING_MARK
+;; counts as a word character when the run of marks it belongs to follows a
+;; Character.isLetterOrDigit — the combining acute in "e\u0301" is part of the
+;; word, so \b falls after it, not inside the letter.  hasBaseCharacter scans back
+;; no further than the region start, which is where the chunk starts.
+(define (%java-ascii-word-unit? c)
+  (or (and (char>=? c #\a) (char<=? c #\z)) (and (char>=? c #\A) (char<=? c #\Z))
+      (and (char>=? c #\0) (char<=? c #\9)) (eqv? c #\_)))
+(define (%java-nonspacing-mark? c)
+  (and (char>? c #\x7f) (eq? (char-jdk-category c) 'Mn)))
+;; Is there a letter or digit before index K (exclusive), past any marks?
+(define (%java-mark-has-base? str lo k)
+  (let lp ((k (fx- k 1)))
+    (and (fx>=? k lo)
+         (let ((c (string-ref str k)))
+           (cond ((memq (char-jdk-category c) '(Lu Ll Lt Lm Lo Nd)) #t)
+                 ((eq? (char-jdk-category c) 'Mn) (lp (fx- k 1)))
+                 (else #f))))))
+;; Are the units on either side of i word units?  Answers the two as one fixnum
+;; (bit 1 the one before, bit 0 the one at i) so both primitives share the reads.
+(define (%java-word-sides cnk init src str i end)
+  (let ((lo ((chunker-get-start cnk) src))
+        (p (%java-prev cnk init src str i))
+        (c (%java-ahead cnk src str i end 0)))
+    (fxior (if (and p (or (%java-ascii-word-unit? p)
+                          (and (%java-nonspacing-mark? p) (fx>? i lo)
+                               (%java-mark-has-base? str lo (fx- i 1)))))
+               2 0)
+           (if (and c (or (%java-ascii-word-unit? c)
+                          (and (%java-nonspacing-mark? c) (fx<? i end)
+                               (%java-mark-has-base? str lo i))))
+               1 0))))
+(define (%java-word-boundary? cnk init src str i end matches)
+  (let ((w (%java-word-sides cnk init src str i end)))
+    (or (fx=? w 1) (fx=? w 2))))
+(define (%java-non-word-boundary? cnk init src str i end matches)
+  (let ((w (%java-word-sides cnk init src str i end)))
+    (or (fx=? w 0) (fx=? w 3))))
 
-(define (%java-anchor-proc sre) (cond ((assq sre %java-anchor-procs) => cdr) (else #f)))
+;; ── \G: the end of the previous match (#2041) ────────────────────────────────
+;; java.util.regex's \G is Matcher.oldLast: where the previous successful find
+;; ended, or — for the first find after a reset — where this search starts.  An
+;; anchor only sees `init`, the region origin, so the position travels in the
+;; match vector, which every search makes (or resets) for itself and hands to
+;; every step: a scanning loop stores it there (rx-set-prev-match-end!, regex.ss,
+;; which owns the slot) after the reset and before the search.  Nothing set means
+;; a search with no previous match: the origin.
+(define (%java-prev-match-end? cnk init src str i end matches)
+  (eqv? i (or (rx-prev-match-end matches) (cdr init))))
+
+;; The primitives: each one's predicate, the SRE every OTHER irregex walker reads
+;; it as (registered in sre-named-definitions below), and how far past the
+;; position it reads (a look-behind widens its chunk by that much so a forward
+;; read sees the subject and not the wrap; see %lookbehind-assertion-ext).  This
+;; table is the one list of them: regex-anchor-sre.scm asks it rather than naming
+;; the symbols.
+;;
+;; \G's expansion is only a stand-in for the walkers — zero width, and a
+;; look-around, so sre->nfa declines the DFA exactly as for the others — since
+;; no SRE can say "where the previous find ended".  \b's ignores the mark rule
+;; above; on the Chez host nothing matches through either expansion.
+(define %java-anchor-table
+  (list (list '%java-bol %java-bol? bol-sre-wide 3)
+        (list '%java-eol %java-eol? eol-sre-wide 3)
+        (list '%java-final-eol %java-final-eol? final-eol-sre-wide 3)
+        (list '%java-bol-unix %java-bol-unix? bol-sre-unix 3)
+        (list '%java-final-eol-unix %java-final-eol-unix? final-eol-sre-unix 3)
+        (list '%java-word-boundary %java-word-boundary? java-word-boundary-sre 1)
+        (list '%java-non-word-boundary %java-non-word-boundary? java-non-word-boundary-sre 1)
+        (list '%java-prev-match-end %java-prev-match-end? '(look-ahead epsilon) 0)))
+
+(define (%java-anchor-proc sre)
+  (and (symbol? sre) (cond ((assq sre %java-anchor-table) => cadr) (else #f))))
+(define (%java-anchor-ext sre)
+  (cond ((assq sre %java-anchor-table) => cadddr) (else #f)))
 
 ;; ── Character classes as char SETS, not alternations (#1062) ──────────────────
 ;; java.util.regex's classes all reach irregex as `or`: the translator emits
@@ -197,9 +265,5 @@
 ;; so sre->nfa declines exactly as it declined the SRE these replaced — the engine
 ;; choice for an anchored pattern is unchanged, only its matcher is faster.
 (define sre-named-definitions
-  (append (list (cons '%java-bol bol-sre-wide)
-                (cons '%java-eol eol-sre-wide)
-                (cons '%java-final-eol final-eol-sre-wide)
-                (cons '%java-bol-unix bol-sre-unix)
-                (cons '%java-final-eol-unix final-eol-sre-unix))
+  (append (map (lambda (e) (cons (car e) (caddr e))) %java-anchor-table)
           sre-named-definitions))
