@@ -18,9 +18,8 @@
 ;; clause could select it. %c also takes a char.
 (define (fmt-numeric d a f)
   (cond ((jolt-nil? a) "null")
-        ((or (number? a) (and (or (char? a) (jsurr? a)) (char=? d #\c))) (f a))
-        (else (jolt-throw (jolt-host-throwable "java.util.IllegalFormatConversionException"
-                (string-append (string d) " != " (jolt-class-name a)))))))
+        ((or (number? a) (and (or (char? a) (jsurr? a)) (char-ci=? d #\c))) (f a))
+        (else (fmt-conversion-throw d a))))
 ;; %x / %X / %o are UNSIGNED conversions on the JVM: a negative argument prints the
 ;; two's complement of its integer type, not a signed magnitude ("%x" -1 was "-1"
 ;; here, which is wrong under any width). The WIDTH is the argument's Java type —
@@ -99,7 +98,8 @@
 (define (digit-at d k)
   (if (and (fx>=? k 0) (fx<? k (string-length d))) (string-ref d k) #\0))
 ;; %f: prec fraction digits. The digits kept are the expo integer ones plus prec.
-(define (fmt-fixed digits expo prec)
+;; alt? is the # flag, which keeps the decimal separator at precision 0 ("3.").
+(define (fmt-fixed digits expo prec alt?)
   (let* ((r (digits-round digits (+ expo prec)))
          (d (car r)) (expo (if (cdr r) (+ expo 1) expo))
          (int (if (<= expo 0)
@@ -108,10 +108,10 @@
                     (do ((k 0 (fx+ k 1))) ((fx=? k expo) s) (string-set! s k (digit-at d k))))))
          (frac (let ((s (make-string prec)))
                  (do ((i 0 (fx+ i 1))) ((fx=? i prec) s) (string-set! s i (digit-at d (+ expo i)))))))
-    (if (fx>? prec 0) (string-append int (format-decimal-sep) frac) int)))
+    (if (or (fx>? prec 0) alt?) (string-append int (format-decimal-sep) frac) int)))
 ;; %e: d.dddddde+xx, prec fraction digits, the exponent at least two digits with
-;; a sign. prec+1 significant digits are kept.
-(define (fmt-sci digits expo prec)
+;; a sign. prec+1 significant digits are kept. alt? as for fmt-fixed ("1.e+00").
+(define (fmt-sci digits expo prec alt?)
   (let* ((r (digits-round digits (fx+ prec 1)))
          (d (car r)) (expo (if (cdr r) (+ expo 1) expo))
          (e (- expo 1))
@@ -119,7 +119,7 @@
                  (do ((i 0 (fx+ i 1))) ((fx=? i prec) s) (string-set! s i (digit-at d (fx+ i 1))))))
          (es (number->string (abs e))))
     (string-append (string (digit-at d 0))
-                   (if (fx>? prec 0) (string-append (format-decimal-sep) frac) "")
+                   (if (or (fx>? prec 0) alt?) (string-append (format-decimal-sep) frac) "")
                    "e" (if (< e 0) "-" "+")
                    (if (fx<? (string-length es) 2) (string-append "0" es) es))))
 ;; %g: prec significant digits (a 0 reads as 1); fixed notation when the ROUNDED
@@ -138,8 +138,8 @@
          (d (car r)) (expo (if (cdr r) (+ expo 1) expo))
          (e (- expo 1)))
     (if (and (>= e -4) (< e prec))
-        (group (fmt-fixed d expo (fx- prec (fx+ e 1))))
-        (fmt-sci d expo (fx- prec 1)))))
+        (group (fmt-fixed d expo (fx- prec (fx+ e 1)) #f))
+        (fmt-sci d expo (fx- prec 1) #f))))
 ;; digit grouping for the , flag: the integer part in threes, the fraction as is
 (define (fmt-group s)
   (let* ((sep (format-decimal-sep))
@@ -258,9 +258,11 @@
 (define (fmt-unknown-conversion s)
   (fmt-jvm-throw "java.util.UnknownFormatConversionException"
                  (string-append "Conversion = '" s "'")))
+;; Formatter keeps %E as e plus an UPPERCASE flag, so these two messages name
+;; the lower-case conversion: %,E is "Conversion = e", %X of 1.5 "x != …".
 (define (fmt-conversion-throw d a)
   (fmt-jvm-throw "java.util.IllegalFormatConversionException"
-                 (string-append (string d) " != " (jolt-class-name a))))
+                 (string-append (string (char-downcase d)) " != " (jolt-class-name a))))
 (define (fmt-precision-throw p)
   (fmt-jvm-throw "java.util.IllegalFormatPrecisionException" (number->string p)))
 (define (fmt-width-throw w)
@@ -314,14 +316,15 @@
   (fmt-jvm-throw "java.util.MissingFormatWidthException"
                  (string-append "%" (list->string (reverse flags)) (string d))))
 (define (fmt-check-flags d flags width prec)
+  (define lc (char-downcase d))
   ;; %n takes no flag at all, and says so with the flags exception
   (when (and (char=? d #\n) (pair? flags)) (fmt-flags-throw flags))
-  (when (and (fmt-flag? flags #\#) (not (fmt-alt-ok? d))) (fmt-flag-mismatch d #\#))
-  (when (and (fmt-flag? flags #\,) (not (fmt-group-ok? d))) (fmt-flag-mismatch d #\,))
-  (when (and (fmt-flag? flags #\() (not (fmt-paren-ok? d))) (fmt-flag-mismatch d #\())
-  (when (and (fmt-flag? flags #\+) (not (fmt-sign-ok? d))) (fmt-flag-mismatch d #\+))
-  (when (and (fmt-flag? flags #\space) (not (fmt-sign-ok? d))) (fmt-flag-mismatch d #\space))
-  (when (and (fmt-flag? flags #\0) (not (fmt-zero-ok? d))) (fmt-flag-mismatch d #\0))
+  (when (and (fmt-flag? flags #\#) (not (fmt-alt-ok? d))) (fmt-flag-mismatch lc #\#))
+  (when (and (fmt-flag? flags #\,) (not (fmt-group-ok? d))) (fmt-flag-mismatch lc #\,))
+  (when (and (fmt-flag? flags #\() (not (fmt-paren-ok? d))) (fmt-flag-mismatch lc #\())
+  (when (and (fmt-flag? flags #\+) (not (fmt-sign-ok? d))) (fmt-flag-mismatch lc #\+))
+  (when (and (fmt-flag? flags #\space) (not (fmt-sign-ok? d))) (fmt-flag-mismatch lc #\space))
+  (when (and (fmt-flag? flags #\0) (not (fmt-zero-ok? d))) (fmt-flag-mismatch lc #\0))
   (when (and (not width) (or (fmt-flag? flags #\-) (fmt-flag? flags #\0))) (fmt-missing-width d flags))
   (when (or (and (fmt-flag? flags #\+) (fmt-flag? flags #\space))
             (and (fmt-flag? flags #\-) (fmt-flag? flags #\0)))
@@ -333,7 +336,7 @@
 ;; sign to show, and refuses the flags with the mismatch exception.
 (define (fmt-check-radix-sign-flags d a flags)
   (unless (bignum? a)
-    (for-each (lambda (c) (when (fmt-flag? flags c) (fmt-flag-mismatch d c)))
+    (for-each (lambda (c) (when (fmt-flag? flags c) (fmt-flag-mismatch (char-downcase d) c)))
               '(#\( #\+ #\space))))
 ;; the # flag's radix prefix, empty when the flag is absent
 (define (fmt-alt-prefix d flags)
@@ -375,16 +378,22 @@
 ;; %d %x %X %o take an integer -- Byte through BigInteger on the JVM, never a
 ;; Double or a Ratio (IllegalFormatConversionException there, so here too).
 (define (fmt-integer? a) (and (number? a) (exact? a) (integer? a)))
+;; A nil argument prints through Formatter's general path as "null": a precision
+;; truncates it and an upper-case conversion upcases it, so %E of nil is "NULL"
+;; and %.2e is "nu". An upper-case conversion upcases NaN and Infinity too.
+(define (fmt-upper d s) (if (char-upper-case? d) (string-upcase s) s))
+(define (fmt-null d flags width prec)
+  (fmt-pad (fmt-upper d (fmt-truncate "null" prec)) flags width #f))
 ;; %f %e %g %a take a Float, a Double or a BigDecimal; an integer or a ratio is
 ;; the same refusal. NaN and the infinities print as the JVM prints them.
-(define (fmt-real d a flags width render)
+(define (fmt-real d a flags width prec render)
   (cond
-    ((jolt-nil? a) (fmt-pad "null" flags width #f))
+    ((jolt-nil? a) (fmt-null d flags width prec))
     ;; Formatter prints a Float as the double it widens to
-    ((jfloat? a) (fmt-real d (jfloat-fl a) flags width render))
+    ((jfloat? a) (fmt-real d (jfloat-fl a) flags width prec render))
     ((flonum? a)
-     (cond ((nan? a) (fmt-sign-pad #f "NaN" flags width #f))
-           ((infinite? a) (fmt-sign-pad (< a 0) "Infinity" flags width #f))
+     (cond ((nan? a) (fmt-sign-pad #f (fmt-upper d "NaN") flags width #f))
+           ((infinite? a) (fmt-sign-pad (< a 0) (fmt-upper d "Infinity") flags width #f))
            (else (let-values (((ds ex) (num-digits (abs a))))
                    (fmt-sign-pad (or (< a 0) (eqv? a -0.0)) (render ds ex) flags width #t)))))
     ((jbigdec? a)
@@ -395,14 +404,13 @@
 ;; its decimal digits, and pads its own way.
 (define (fmt-hex-real d a flags width prec)
   (cond
-    ((jolt-nil? a) (fmt-pad "null" flags width #f))
+    ((jolt-nil? a) (fmt-null d flags width prec))
     ((jfloat? a) (fmt-hex-real d (jfloat-fl a) flags width prec))
     ((flonum? a)
-     (cond ((nan? a) (fmt-sign-pad #f "NaN" flags width #f))
-           ((infinite? a) (fmt-sign-pad (< a 0) "Infinity" flags width #f))
+     (cond ((nan? a) (fmt-sign-pad #f (fmt-upper d "NaN") flags width #f))
+           ((infinite? a) (fmt-sign-pad (< a 0) (fmt-upper d "Infinity") flags width #f))
            (else (fmt-hex-float-pad (or (< a 0) (eqv? a -0.0))
-                                    (let ((s (fmt-hex-float a prec)))
-                                      (if (char=? d #\A) (string-upcase s) s))
+                                    (fmt-upper d (fmt-hex-float a prec))
                                     flags width))))
     (else (fmt-conversion-throw d a))))
 ;; %c of a number is Character.isValidCodePoint: past U+10FFFF is the JVM's
@@ -420,19 +428,20 @@
 (define (fmt-directive d a flags width prec)
   (fmt-check-flags d flags width prec)
   (let ((grouped (lambda (s) (if (fmt-flag? flags #\,) (fmt-group s) s)))
-        (up (lambda (f) (lambda (ds ex) (string-upcase (f ds ex))))))
+        (up (lambda (f) (lambda (ds ex) (string-upcase (f ds ex)))))
+        (alt? (fmt-flag? flags #\#)))
     (case d
-      ((#\d) (cond ((jolt-nil? a) (fmt-pad "null" flags width #f))
+      ((#\d) (cond ((jolt-nil? a) (fmt-null d flags width prec))
                    ((fmt-integer? a) (fmt-sign-pad (< a 0) (grouped (number->string (abs a))) flags width #t))
                    (else (fmt-conversion-throw d a))))
-      ((#\f) (fmt-real d a flags width (lambda (ds ex) (grouped (fmt-fixed ds ex (or prec 6))))))
-      ((#\e) (fmt-real d a flags width (lambda (ds ex) (fmt-sci ds ex (or prec 6)))))
-      ((#\E) (fmt-real d a flags width (up (lambda (ds ex) (fmt-sci ds ex (or prec 6))))))
-      ((#\g) (fmt-real d a flags width (lambda (ds ex) (fmt-general ds ex (or prec 6) grouped))))
-      ((#\G) (fmt-real d a flags width (up (lambda (ds ex) (fmt-general ds ex (or prec 6) grouped)))))
+      ((#\f) (fmt-real d a flags width prec (lambda (ds ex) (grouped (fmt-fixed ds ex (or prec 6) alt?)))))
+      ((#\e) (fmt-real d a flags width prec (lambda (ds ex) (fmt-sci ds ex (or prec 6) alt?))))
+      ((#\E) (fmt-real d a flags width prec (up (lambda (ds ex) (fmt-sci ds ex (or prec 6) alt?)))))
+      ((#\g) (fmt-real d a flags width prec (lambda (ds ex) (fmt-general ds ex (or prec 6) grouped))))
+      ((#\G) (fmt-real d a flags width prec (up (lambda (ds ex) (fmt-general ds ex (or prec 6) grouped)))))
       ((#\a #\A) (fmt-hex-real d a flags width prec))
       ((#\x #\X #\o)
-       (cond ((jolt-nil? a) (fmt-pad "null" flags width #f))
+       (cond ((jolt-nil? a) (fmt-null d flags width prec))
              ((fmt-integer? a)
               (fmt-check-radix-sign-flags d a flags)
               ;; Chez spells hex digits in upper case; %x is the lower-case conversion
@@ -458,10 +467,10 @@
       ((#\H) (fmt-pad (string-upcase (fmt-truncate (fmt-hash a) prec)) flags width #f))
       ;; a surrogate unit ((char 0xD83D)) is a char too; on its own it is a
       ;; lone unit, U+FFFD in finished text
-      ((#\c) (fmt-pad (fmt-numeric d a (lambda (n) (cond ((char? n) (string n))
-                                                         ((jsurr? n) jolt-replacement-string)
-                                                         (else (string (fmt-code-point n))))))
-                      flags width #f))
+      ((#\c #\C) (fmt-pad (fmt-upper d (fmt-numeric d a (lambda (n) (cond ((char? n) (string n))
+                                                                       ((jsurr? n) jolt-replacement-string)
+                                                                       (else (string (fmt-code-point n)))))))
+                          flags width #f))
       (else (fmt-unknown-conversion (string d))))))
 
 ;; --- the format string -----------------------------------------------------------
