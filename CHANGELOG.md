@@ -194,6 +194,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to no digits at all: `(with-precision 0 (+ 1.5M 1))` was `0E+1M` and
   `(with-precision 0 (/ 1M 3))` was `0M` where it throws "Non-terminating
   decimal expansion".
+- **`sort` and `sort-by` keep the collection's metadata.** The reference sorts
+  into an array and answers `(with-meta (seq a) (meta coll))`, so
+  `(meta (sort (with-meta [2 1] {:m 1})))` is `{:m 1}`. jolt answered nil.
 
 - **`clojure.data/diff` consults a type's own `EqualityPartition` and `Diff`.**
   `clojure.data` partitioned and diffed through plain functions, so a deftype
