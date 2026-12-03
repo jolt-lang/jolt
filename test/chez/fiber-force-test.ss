@@ -80,12 +80,19 @@
 ;; the fsync gives up at the ceiling, so it still finishes after the fsync ends.
 (define behind-done #f)
 (define ceiling-ms 10000)
+;; The real c-fsync is collect-safe, so a collect asked for elsewhere does not
+;; wait on it. The fake models that by taking interrupts while it waits:
+;; io-call+errno calls it with them disabled, and a Scheme thread that cannot
+;; take the collect request holds every other thread at the rendezvous for the
+;; whole wait (it failed this way when a collect landed in the window).
 (set! c-fsync (lambda (fd)
                 (set! fsync-start (wall-ms))
+                (enable-interrupts)
                 (pause slow-ms)
                 (let wait ()
                   (when (and (not behind-done) (< (- (wall-ms) fsync-start) ceiling-ms))
                     (pause 5) (wait)))
+                (disable-interrupts)
                 (set! fsync-end (wall-ms))
                 (real-fsync fd)))
 (ev (format "(def fch (open-w ~s))" (path "c")))
@@ -95,6 +102,9 @@
 (define forcing (ev "(start-forcing)"))
 (let wait ((n 0))                     ; until the forcing fiber is inside the fsync
   (when (and (not fsync-start) (< n 1000)) (pause 5) (wait (+ n 1))))
+;; a collect while the fsync is in flight, so a stall behind it shows every run
+;; rather than only when allocation happens to ask for one in the window
+(define collect-ms (let ((t0 (wall-ms))) (collect-rendezvous) (- (wall-ms) t0)))
 (define behind (ev "(start-behind)"))
 (define behind-at (jolt-async-take behind))
 (set! behind-done #t)
@@ -105,6 +115,8 @@
          (or (not fsync-end) (< behind-at fsync-end))))
 (ok "2c. the force still answers" (equal? (jolt-pr-str (jolt-async-take forcing)) ":forced"))
 (ok "2d. and took the fsync's time" (and fsync-end (>= (- fsync-end fsync-start) slow-ms)))
+(ok (format "2e. a collect during the fsync took ~ams, not the fsync's time" collect-ms)
+    (< collect-ms slow-ms))
 
 ;; --- 3. close during a force ------------------------------------------------------
 (printf "\n== 3. a close while a force is in flight ==\n")

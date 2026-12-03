@@ -146,11 +146,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   does, and the compiler keeps it as a constant; a macro may also return a
   record value now. A literal whose type is not loaded yet still compiles to
   the constructor call.
+- **An fsync no longer holds up the garbage collector.** `fsync` was a plain
+  foreign call, so a collect asked for on any thread waited until it returned:
+  a slow disk stalled every thread, and every fiber, for the length of a
+  `FileChannel.force` or a `SYNC` write, offloaded or not. It is now a
+  collect-safe call.
+- **`cat` and the `mapcat` transducer stop at `reduced`.** `cat` folded each
+  inner collection to its end without looking for `reduced`, so
+  `(into [] (comp cat (take 2)) [[1 2 3]])` answered a `Reduced` box instead of
+  `[1 2]`, nested one level deeper for every element past the cut. `mapcat`
+  checked for `reduced` but realized each inner collection whole first, so
+  `(into [] (comp (mapcat repeat) (take 3)) [7])` never returned. Both now
+  reduce the inner collection through a step that wraps a `Reduced` once more,
+  as `clojure.core/cat` does, so they stop where the downstream does.
 - **`format`'s `%s` renders a collection the way `str` does.** It used the
   scalar renderer, so strings and characters inside a collection lost their
   quotes: `(format "%s" {:k "v"})` answered `"{:k v}"` where the JVM, whose
   `%s` is the argument's `toString`, and jolt's own `str` both give
   `"{:k \"v\"}"`. `%S` had the same fault.
+- **`bit-set`, `bit-clear`, `bit-flip` and `bit-test` take the bit index mod
+  64.** The JVM shifts `1L` by the index, which masks it to six bits, so
+  `(bit-set 0 64)` is 1 and `(bit-test -1 -1)` tests bit 63. jolt shifted by
+  the raw index: an index of 64 or more answered as if the bit were past the
+  word, and a negative one threw. The index is now masked as the shift counts
+  of `bit-shift-left` and `bit-shift-right` already were.
+- **BigDecimal `/`, `quot` and `rem` answer at the JVM's scale.** Division gave
+  the exact quotient at its smallest scale, so `(/ 2.50M 0.5M)` was `5M` where
+  `BigDecimal.divide` answers `5.0M`, and `(with-precision 10 (/ 2.50M 0.5M))`
+  kept all ten digits, `5.000000000M`. The quotient now sits at the preferred
+  scale, the dividend's less the divisor's, as near as its digits allow, and a
+  rounded one drops trailing zeros down to it. `quot` is
+  `divideToIntegralValue` (`(quot 7.5M 2)` is `3.0M`, not `3M`) and `rem` is
+  the dividend less `quot` times the divisor, so `(rem 20M 2.0M)` is `0M`. A
+  zero now prints as `BigDecimal.toString` does at any scale, `0E+1` and
+  `0E-10` included, where it printed `0` or a long run of zeros.
+
+- **BigDecimal `-`, unary `-`, `mod` and `quot` round as `Numbers` does under
+  `with-precision`.** `(- a b)` is `a + (negate b)` with the negation itself
+  rounded, so `(with-precision 3 (- 2.675M 2.675M))` is `-0.005M`, not
+  `0.000M`. Unary `-` negates (keeping the scale, `(apply - [1E+2M])` is
+  `-1E+2M`, not `-100M`) and rounds; `mod`'s final add rounds; and `quot` is
+  `divideToIntegralValue(mc)`, which keeps at most the context's digits and
+  throws "Division impossible" when the integer part does not fit.
+
+- **`(with-precision 0 …)` is unlimited precision.** A `MathContext` of
+  precision 0 means exact arithmetic, but jolt rounded every BigDecimal result
+  to no digits at all: `(with-precision 0 (+ 1.5M 1))` was `0E+1M` and
+  `(with-precision 0 (/ 1M 3))` was `0M` where it throws "Non-terminating
+  decimal expansion".
 
 - **`clojure.data/diff` consults a type's own `EqualityPartition` and `Diff`.**
   `clojure.data` partitioned and diffed through plain functions, so a deftype
