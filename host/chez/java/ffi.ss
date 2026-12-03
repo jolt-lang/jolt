@@ -771,13 +771,7 @@
 ;; jolt/backend_scheme/ffi.clj), since C's copy of the address doesn't count as
 ;; a reference.
 (define (jolt-ffi-string-arg x)
-  (cond ((string? x)
-         (let* ((bv (string->utf8 x))
-                (n (bytevector-length bv))
-                (out (make-immobile-bytevector (fx+ n 1))))
-           (bytevector-copy! bv 0 out 0 n)
-           (bytevector-u8-set! out n 0)
-           out))
+  (cond ((string? x) (sa-immobile-cstring x))
         ((jolt-nil? x) #f)
         (else (jolt-ffi-string->c x))))
 

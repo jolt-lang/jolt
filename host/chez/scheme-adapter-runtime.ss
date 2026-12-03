@@ -182,6 +182,37 @@
     (bytevector-fill! bv 0)
     bv))
 
+;; (sa-immobile-cstring s) -> bytevector | #f
+;; S as Chez's `string` argument type passes it (UTF-8 and a NUL), but in an
+;; immobile bytevector, so C can hold the address while the collector runs: in
+;; a collect-safe call, or across a callback into jolt. #f stays #f (NULL). The
+;; caller keeps the bytevector live until C returns, since C's copy of the
+;; address doesn't count as a reference. Contract: a bytevector holding S's
+;; UTF-8 octets then 0, whose address does not change while it is live.
+;; Degradation: an ordinary bytevector, where no collection can run during a
+;; foreign call.
+;; An ASCII string (most paths) is copied byte by byte into the result: going
+;; through string->utf8 cost a second allocation and ~2x the time, which put a
+;; stat call 12% over a plain binding's.
+(define (sa-immobile-cstring s)
+  (if (string? s)
+      (let* ((n (string-length s))
+             (out (make-immobile-bytevector (fx+ n 1))))
+        ;; unchecked: 0 <= i < n = (string-length s) < (bytevector-length out)
+        (let loop ((i 0))
+          (cond ((#3%fx= i n) (#3%bytevector-u8-set! out n 0) out)
+                ((#3%fx< (#3%char->integer (#3%string-ref s i)) 128)
+                 (#3%bytevector-u8-set! out i (#3%char->integer (#3%string-ref s i)))
+                 (loop (#3%fx+ i 1)))
+                (else
+                 (let* ((bv (string->utf8 s))
+                        (m (bytevector-length bv))
+                        (out (make-immobile-bytevector (fx+ m 1))))
+                   (bytevector-copy! bv 0 out 0 m)
+                   (bytevector-u8-set! out m 0)
+                   out)))))
+      s))
+
 ;; (sa-max-memory-bytes) -> exact integer
 ;; Peak heap bytes: the most the collector has held from the OS since the last
 ;; sa-reset-max-memory-bytes! (or since boot) -- the high-water mark behind

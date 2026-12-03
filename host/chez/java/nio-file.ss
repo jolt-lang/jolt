@@ -748,8 +748,8 @@
 
 ;; delete-file and delete-directory answer #f on failure rather than raising,
 ;; so the answer is checked here and the errno read straight after it.
-(define c-unlink (and (not (nio-windows?)) (jolt-foreign-proc-safe "unlink" '(string) 'int)))
-(define c-rmdir  (and (not (nio-windows?)) (jolt-foreign-proc-safe "rmdir" '(string) 'int)))
+(define c-unlink (and (not (nio-windows?)) (jolt-foreign-proc-collect-safe "unlink" '(cstring) 'int)))
+(define c-rmdir  (and (not (nio-windows?)) (jolt-foreign-proc-collect-safe "rmdir" '(cstring) 'int)))
 (define (nio-delete1 fp missing-ok? . shown)
   (let ((m (if (pair? shown) (car shown) fp)))
     ;; libc's own call where it is bound: Chez's answers #f having built its
@@ -1237,10 +1237,10 @@
 ;; symlinks + hard links + chmod, via libc (jolt-foreign-proc-safe resolves the
 ;; already-loaded process symbol; a literal foreign-procedure would be a fasl
 ;; relocation that aborts the boot where the symbol is absent).
-(define c-symlink  (jolt-foreign-proc-safe "symlink"  '(string string) 'int))
-(define c-link     (jolt-foreign-proc-safe "link"     '(string string) 'int))
-(define c-readlink (jolt-foreign-proc-safe "readlink" '(string u8* unsigned-long) 'long))
-(define c-chmod    (jolt-foreign-proc-safe "chmod"    '(string int) 'int))
+(define c-symlink  (jolt-foreign-proc-collect-safe "symlink"  '(cstring cstring) 'int))
+(define c-link     (jolt-foreign-proc-collect-safe "link"     '(cstring cstring) 'int))
+(define c-readlink (jolt-foreign-proc-collect-safe "readlink" '(cstring buf unsigned-long) 'long))
+(define c-chmod    (jolt-foreign-proc-collect-safe "chmod"    '(cstring int) 'int))
 ;; The JDK's Windows filesystem provider has no PosixFileAttributeView, so
 ;; getPosixFilePermissions / setPosixFilePermissions raise
 ;; UnsupportedOperationException there, and so does a create given a
@@ -1495,8 +1495,9 @@
 ;; plain foreign call stays active for the stop-the-world collector, so a collect
 ;; asked for anywhere else waited for the fsync to return -- every thread stalled
 ;; behind it, the offloaded force's helper (fc-force-offloaded) included. It takes
-;; only a descriptor, so nothing can move under it while the thread is out.
-(define c-fsync (jolt-foreign-proc-blocking "fsync" '(int) 'int))
+;; only a descriptor, so nothing can move under it while the thread is out, and
+;; the macro hands io-call+errno fsync's own errno.
+(define c-fsync (jolt-foreign-proc-collect-safe "fsync" '(int) 'int))
 (define (nio-sync-port port fp opt)
   (let ((fd (and c-fsync (guard (_ (#t #f)) (port-file-descriptor port)))))
     (unless fd
@@ -1711,8 +1712,8 @@
 ;; darwin row was measured from. arm64 macOS exports no $INODE64 (its plain
 ;; symbol already is that struct) and Linux has none, so both fall through.
 ;; lstat and fstat below take the same pair.
-(define c-stat (or (jolt-foreign-proc-safe "stat$INODE64" '(string u8*) 'int)
-                   (jolt-foreign-proc-safe "stat" '(string u8*) 'int)))
+(define c-stat (or (jolt-foreign-proc-collect-safe "stat$INODE64" '(cstring buf) 'int)
+                   (jolt-foreign-proc-collect-safe "stat" '(cstring buf) 'int)))
 (define (nio-stat-mode fp)
   (and c-stat
        (begin
@@ -1872,7 +1873,7 @@
 (define nio-EXDEV 18)                       ; the same on macOS and Linux
 (define c-rename
   (and (not (eq? (sa-os-family) 'windows))
-       (jolt-foreign-proc-safe "rename" '(string string) 'int)))
+       (jolt-foreign-proc-collect-safe "rename" '(cstring cstring) 'int)))
 (define (nio-win-atomic-move! s d shown-s shown-d)
   (let loop ((delays fs-retry-delays-ms))
     (let ((err (win32-move-replacing! s d)))
@@ -1957,8 +1958,8 @@
   (set! files-accum-chunks (cons files-create+move files-accum-chunks)))
 
 ;; ---- nofollow timestamps (the link's own mtime, via lstat/lutimes) ----------
-(define c-lstat (or (jolt-foreign-proc-safe "lstat$INODE64" '(string u8*) 'int)
-                    (jolt-foreign-proc-safe "lstat" '(string u8*) 'int)))
+(define c-lstat (or (jolt-foreign-proc-collect-safe "lstat$INODE64" '(cstring buf) 'int)
+                    (jolt-foreign-proc-collect-safe "lstat" '(cstring buf) 'int)))
 (define (nio-stat-buf fp follow?)                ; struct stat of FP, or #f
   (let ((f (if follow? c-stat c-lstat)))
     (and f (nio-stat-layout)
@@ -1981,7 +1982,7 @@
 ;; time from struct stat on macOS, statx(2) on Linux, and GetFileAttributesEx's
 ;; FILETIMEs on Windows. A host or filesystem with no birth time answers the
 ;; mtime, which is the JDK's fallback too.
-(define c-statx (jolt-foreign-proc-safe "statx" '(int string int unsigned-32 u8*) 'int))
+(define c-statx (jolt-foreign-proc-collect-safe "statx" '(int cstring int unsigned-32 buf) 'int))
 (define (nio-statx-btime fp follow?)
   ;; statx(AT_FDCWD, fp, AT_SYMLINK_NOFOLLOW?, STATX_BTIME, buf): stx_mask@0
   ;; says whether the filesystem answered, stx_btime@80 is {s64 sec, u32 nsec}.
@@ -2016,7 +2017,7 @@
 ;; Windows through SetFileTime; Linux has no way to set it and the JDK ignores
 ;; the set there, so this answers #t without doing anything. Both answer whether
 ;; the time was set.
-(define c-setattrlist (jolt-foreign-proc-safe "setattrlist" '(string u8* u8* size_t unsigned-long) 'int))
+(define c-setattrlist (jolt-foreign-proc-collect-safe "setattrlist" '(cstring buf buf size_t unsigned-long) 'int))
 ;; Each setter takes epoch NANOSECONDS; io.ss set-file-times-ns! is the one
 ;; utimensat / SetFileTime call for the access and modification times.
 (define (nio-set-mtime! fp ns follow?) (set-file-times-ns! fp #f ns follow?))
@@ -2131,7 +2132,7 @@
 (define nio-EISDIR 21)                      ; the same on macOS and Linux
 (define c-fc-open
   (and (not (nio-windows?))
-       (jolt-foreign-proc-safe (__varargs_after 2) "open" '(string int int) 'int)))
+       (jolt-foreign-proc-collect-safe (__varargs_after 2) "open" '(cstring int int) 'int)))
 (define (fc-posix-nofollow?) (let ((o (fc-posix-oflags))) (and o (> (vector-ref o 6) 0))))
 ;; UnixChannelFactory.open: the descriptor, or the JDK's exception for the errno.
 (define (fc-posix-open fp shown syms mode)
@@ -2203,7 +2204,7 @@
 ;; with the struct in foreign memory, where a collection cannot move it.
 (define c-fcntl-flock-wait
   (and (not (nio-windows?))
-       (jolt-foreign-proc-safe __collect_safe (__varargs_after 2) "fcntl" '(int int void*) 'int)))
+       (jolt-foreign-proc-collect-safe (__varargs_after 2) "fcntl" '(int int void*) 'int)))
 (define c-fcntl-flock
   (and (not (nio-windows?))
        (jolt-foreign-proc-safe (__varargs_after 2) "fcntl" '(int int u8*) 'int)))
@@ -3438,8 +3439,8 @@
 ;; statfs record itself.
 ;;   #(block-size-offset block-size-width blocks bfree bavail flags-offset
 ;;     type-name-offset mount-on-offset mount-from-offset)
-(define c-statfs (or (jolt-foreign-proc-safe "statfs$INODE64" '(string u8*) 'int)
-                     (jolt-foreign-proc-safe "statfs" '(string u8*) 'int)))
+(define c-statfs (or (jolt-foreign-proc-collect-safe "statfs$INODE64" '(cstring buf) 'int)
+                     (jolt-foreign-proc-collect-safe "statfs" '(cstring buf) 'int)))
 (define nio-statfs-layout
   (case (sa-os-family)
     ((macos) (vector 0 4 8 16 24 64 72 88 1112))
@@ -3550,8 +3551,8 @@
 
 ;; Files.setOwner: chown(2) to the uid getpwnam(3) answers for the principal's
 ;; name. struct passwd keeps pw_uid at 16 on every 64-bit host here.
-(define c-chown (jolt-foreign-proc-safe "chown" '(string unsigned-int unsigned-int) 'int))
-(define c-getpwnam (jolt-foreign-proc-safe "getpwnam" '(string) 'iptr))
+(define c-chown (jolt-foreign-proc-collect-safe "chown" '(cstring unsigned-int unsigned-int) 'int))
+(define c-getpwnam (jolt-foreign-proc-collect-safe "getpwnam" '(cstring) 'iptr))
 (define (nio-host-set-owner p owner)
   (if (nio-windows?)
       ;; the ACL view's owner (WindowsAclFileAttributeView.setOwner)
@@ -3669,20 +3670,20 @@
 (define nio-xattr
   (case (sa-os-family)
     ((linux)
-     (let ((get (jolt-foreign-proc-safe "fgetxattr" '(int string u8* size_t) 'iptr))
-           (set (jolt-foreign-proc-safe "fsetxattr" '(int string u8* size_t int) 'int))
+     (let ((get (jolt-foreign-proc-collect-safe "fgetxattr" '(int cstring buf size_t) 'iptr))
+           (set (jolt-foreign-proc-collect-safe "fsetxattr" '(int cstring buf size_t int) 'int))
            (lst (jolt-foreign-proc-safe "flistxattr" '(int u8* size_t) 'iptr))
-           (rm  (jolt-foreign-proc-safe "fremovexattr" '(int string) 'int)))
+           (rm  (jolt-foreign-proc-collect-safe "fremovexattr" '(int cstring) 'int)))
        (and get set lst rm
             (vector (lambda (fd name buf n) (io-call+errno (get fd name buf n)))
                     (lambda (fd name buf n) (io-call+errno (set fd name buf n 0)))
                     (lambda (fd buf n) (io-call+errno (lst fd buf n)))
                     (lambda (fd name) (io-call+errno (rm fd name)))))))
     ((macos)
-     (let ((get (jolt-foreign-proc-safe "fgetxattr" '(int string u8* size_t unsigned-32 int) 'iptr))
-           (set (jolt-foreign-proc-safe "fsetxattr" '(int string u8* size_t unsigned-32 int) 'int))
+     (let ((get (jolt-foreign-proc-collect-safe "fgetxattr" '(int cstring buf size_t unsigned-32 int) 'iptr))
+           (set (jolt-foreign-proc-collect-safe "fsetxattr" '(int cstring buf size_t unsigned-32 int) 'int))
            (lst (jolt-foreign-proc-safe "flistxattr" '(int u8* size_t int) 'iptr))
-           (rm  (jolt-foreign-proc-safe "fremovexattr" '(int string int) 'int)))
+           (rm  (jolt-foreign-proc-collect-safe "fremovexattr" '(int cstring int) 'int)))
        (and get set lst rm
             (vector (lambda (fd name buf n) (io-call+errno (get fd name buf n 0 0)))
                     (lambda (fd name buf n) (io-call+errno (set fd name buf n 0 0)))
@@ -4565,7 +4566,7 @@
 ;; that reads as a number being the id itself, and anything else
 ;; UserPrincipalNotFoundException; the principal keeps the name it was asked
 ;; for. Windows: LookupAccountNameW.
-(define c-getgrnam (jolt-foreign-proc-safe "getgrnam" '(string) 'iptr))
+(define c-getgrnam (jolt-foreign-proc-collect-safe "getgrnam" '(cstring) 'iptr))
 (define (nio-lookup-principal name group?)
   (let ((n (npath-string-of name)))
     (if (nio-windows?)

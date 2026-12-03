@@ -171,6 +171,95 @@
                         (sa-foreign-procedure-blocking name args res)))))
          #'(if (eq? (sa-os-family) 'windows) win unx))))))
 
+;; (jolt-foreign-proc-collect-safe [conv] name '(arg ...) 'res) -> procedure | #f
+;; A libc call that can block: an fsync on a slow disk, a lock wait, a pipe
+;; read, and every call taking a path (open(2) of a FIFO waits for the other
+;; end, and any path call can wait on a network filesystem). Bound plain, such
+;; a call keeps its thread active for the stop-the-world collector while it
+;; waits, so a collection any other thread asks for waits with it, and every
+;; thread stops. Collect-safe is the fix, with two costs this macro pays so its
+;; callers don't have to:
+;;
+;; Nothing C reads or writes may move during the call, and Chez refuses a
+;; `string` argument outright (the copy it makes is movable). Two argument
+;; kinds stand in for the pointer types:
+;;   cstring  a string (or #f, NULL) C reads, passed as an immobile UTF-8 copy
+;;   buf      a bytevector (or #f) C reads or writes, passed as an immobile
+;;            copy that is copied back into the caller's bytevector afterwards
+;; Both copies are kept live across the call.
+;;
+;; And errno: the thread rejoins a collection in progress on its way back, and
+;; that runs libc code that can overwrite errno before io-call+errno reads it
+;; (#1529 is the same loss on the allocation path). So the call is bound
+;; __errno, which captures errno as C returns, and the value is stored back
+;; into the thread's errno before anything else runs.
+;;
+;; CONV is an optional (__varargs_after n). The Windows branch is a plain call,
+;; as jolt-foreign-proc-safe's is.
+(define (jolt-immobile-buf bv)
+  (if (bytevector? bv)
+      (let ((out (make-immobile-bytevector (bytevector-length bv))))
+        (bytevector-copy! bv 0 out 0 (bytevector-length bv))
+        out)
+      bv))
+(define (jolt-immobile-buf-back! tmp bv)
+  (when (bytevector? bv) (bytevector-copy! tmp 0 bv 0 (bytevector-length bv))))
+(define (jolt-errno-restore! e)
+  (let ((loc (and io-errno-loc (io-errno-loc))))
+    (when loc (sa-foreign-set! 'int loc 0 e))))
+(define-syntax jolt-foreign-proc-collect-safe
+  (lambda (x)
+    (define (kind a) (let ((d (syntax->datum a))) (and (memq d '(cstring buf)) d)))
+    (define (build convs name args res)
+      (with-syntax (((t ...) (generate-temporaries args))
+                    ((c ...) (generate-temporaries args))
+                    ((ct ...) (map (lambda (a) (if (kind a) #'u8* a)) args))
+                    ((conv ...) convs)
+                    (name name)
+                    (res res))
+        (with-syntax (((cv ...) (map (lambda (a t)
+                                       (case (kind a)
+                                         ((cstring) #`(sa-immobile-cstring #,t))
+                                         ((buf) #`(jolt-immobile-buf #,t))
+                                         (else t)))
+                                     args #'(t ...)))
+                      ((after ...) (let loop ((as args) (ts #'(t ...)) (cs #'(c ...)))
+                                     (if (null? as)
+                                         '()
+                                         (let ((rest (loop (cdr as) (cdr ts) (cdr cs))))
+                                           (case (kind (car as))
+                                             ((cstring) (cons #`(keep-live #,(car cs)) rest))
+                                             ((buf) (cons #`(jolt-immobile-buf-back! #,(car cs) #,(car ts)) rest))
+                                             (else rest)))))))
+          #'(if (eq? (sa-os-family) 'windows)
+                (let ((f (guard (e (#t #f))
+                           (sa-load-shared-object #f)
+                           (and (sa-foreign-entry? name)
+                                (sa-foreign-procedure-runtime name '(ct ...) 'res #f)))))
+                  (and f
+                       (lambda (t ...)
+                         (let ((c cv) ...)
+                           (let ((r (f c ...)))
+                             after ...
+                             r)))))
+                (let ((f (guard (e (#t #f))
+                           (sa-load-shared-object #f)
+                           (and (sa-foreign-entry? name)
+                                (sa-foreign-procedure-native-error
+                                 __errno (__collect_safe conv ...) name (ct ...) res)))))
+                  (and f
+                       (lambda (t ...)
+                         (let ((c cv) ...)
+                           (let-values (((r err) (f c ...)))
+                             (jolt-errno-restore! err)
+                             after ...
+                             r)))))))))
+    (syntax-case x (quote)
+      ((_ name (quote (a ...)) (quote res))
+       (build '() #'name #'(a ...) #'res))
+      ((_ conv name (quote (a ...)) (quote res))
+       (build (list #'conv) #'name #'(a ...) #'res)))))
+
 ;; --- the process's output streams ---------------------------------------------
 ;; On the JVM, System.out and System.err are PrintStreams, and a PrintStream never
 ;; throws: when the descriptor stops taking output (the reader of the pipe went

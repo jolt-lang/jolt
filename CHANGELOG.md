@@ -97,6 +97,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A blocked file call no longer stops every thread at the next collection.**
+  Every libc call that takes a path (open, stat, rename, mkdir, readlink,
+  realpath, chmod and the rest under `java.io.File`, `java.nio.file` and
+  `ProcessBuilder` redirects) was a plain foreign call, as were the user and
+  group lookups. One blocked on a FIFO with no writer, a hung network mount or
+  a slow NSS lookup held every collection until it returned, and every thread
+  waited with it. They are collect-safe now: the path travels as an immobile
+  copy and output buffers are copied back.
+
+- **Pipe reads, writes and blocking file calls keep their own errno.** A
+  collection that ran during a collect-safe call could leave a different errno
+  behind when the thread rejoined it, so an EAGAIN on a child's pipe could read
+  as a failed write. Those calls now capture errno as C returns. waitpid and
+  kill read theirs the same way.
+
 - **Compiled code's locals stay clear of runtime macros on the Gambit target.**
   Gambit's `syntax-rules` is unhygienic, and its boot expands the Chez
   runtime's macros in the same unit as the compiled seed. Where a runtime macro
