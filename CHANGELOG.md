@@ -303,6 +303,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`re-groups` with no match is `IllegalStateException`.** It threw a bare
   ex-info "No match found", which `(catch IllegalStateException …)` could not
   select; `.group` on the same matcher already threw the JVM's class.
+- **`format`'s `#` flag keeps the decimal point at precision 0.** `%#.0f` of
+  `3.0` is `3.` and `%#.0e` of `1.0` is `1.e+00` on the JVM; jolt accepted the
+  flag and dropped the point.
+
+- **`format`'s upper-case conversions upcase everything they print.** `%E`,
+  `%G` and `%A` print `INFINITY` and `NAN`, and every conversion prints a nil
+  argument as `null` through the general path, so `%E` of nil is `NULL` and
+  `%.2e` of nil is `nu`. `%C` is supported. A flag or argument refused by an
+  upper-case conversion names the lower-case one, as `Formatter` does:
+  `%,E` is "Conversion = e, Flags = ,".
 
 - **`clojure.data/diff` consults a type's own `EqualityPartition` and `Diff`.**
   `clojure.data` partitioned and diffed through plain functions, so a deftype
