@@ -200,11 +200,6 @@
                   (or (and (str/includes? form "reductions") (re-find #"#deref|Reduced" (jolt-said jolt)))
                       (and (str/includes? form "(meta ") (re-find #"\(update-(keys|vals) " form))
                       (str/includes? form "(dotimes "))))}
-   {:id :gh-2036-cl-format
-    :match (fn [{:keys [b jolt]}]
-             (and (= b :jolt-throws)
-                  (re-find #"is not implemented|Directive \\\\\"[eEgGpP]\\\\\" is undefined|Directive \"[eEgGpP]\" is undefined"
-                           (str (:msg jolt)))))}
    {:id :gh-2024-reduce-kv
     :match (fn [{:keys [b jolt]}]
              (and (#{:jolt-throws :throw-class} b) (str/includes? (str (:msg jolt)) ":kv-reduce of protocol")))}

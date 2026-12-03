@@ -97,6 +97,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`cl-format` has `~P`, `~E`, `~G` and English `~R`.** Plural, exponential
+  and general float directives were undefined, and `~R` / `~:R` without a
+  radix threw instead of spelling the number out. All four are ported from
+  the reference `cl_format.clj` (#2036).
+
+- **`pprint` of a set breaks like the reference.** The set printer used an
+  older format string: it filled lines four elements at a time where the JVM
+  puts each element on its own line once the set does not fit, and it printed
+  `#{}` instead of `#{...}` for an empty set under `*print-length*` 0 (#2045).
+  Lists, vectors, maps and sets also print their metadata under
+  `*print-meta*`, as the reference's `pprint-meta` does.
+
 - **A `binding` of `*out*` inside `with-out-str` holds across a fiber's
   preemption.** The capture pushed its own `*out*` frame again each time a
   preempted fiber resumed in it, so from the next quantum on the body's writer

@@ -1115,6 +1115,98 @@ exactly equivalent to (pprint *1)."
              full-repr))
     navigator))
 
+(defn- insert-scaled-decimal [m k]
+  (if (neg? k)
+    (str "." m)
+    (str (subs m 0 k) "." (subs m k))))
+
+;; ~E. Lifted from the reference, including its TODOs: no rational or
+;; Infinity special cases.
+(defn- exponential-float [params navigator offsets]
+  (let [[arg navigator] (next-arg navigator)
+        arg (convert-ratio arg)]
+    (loop [[mantissa exp] (float-parts (if (neg? arg) (- arg) arg))]
+      (let [w (:w params)
+            d (:d params)
+            e (:e params)
+            k (:k params)
+            expchar (or (:exponentchar params) \E)
+            add-sign (or (:at params) (neg? arg))
+            prepend-zero (<= k 0)
+            scaled-exp (- exp (dec k))
+            scaled-exp-str (str (Math/abs scaled-exp))
+            scaled-exp-str (str expchar (if (neg? scaled-exp) \- \+)
+                                (when e (apply str (repeat (- e (count scaled-exp-str)) \0)))
+                                scaled-exp-str)
+            exp-width (count scaled-exp-str)
+            base-mantissa-width (count mantissa)
+            scaled-mantissa (str (apply str (repeat (- k) \0))
+                                 mantissa
+                                 (when d
+                                   (apply str
+                                          (repeat (- d (dec base-mantissa-width)
+                                                     (if (neg? k) (- k) 0))
+                                                  \0))))
+            w-mantissa (when w (- w exp-width))
+            [rounded-mantissa _ incr-exp] (round-str
+                                            scaled-mantissa 0
+                                            (cond
+                                              (= k 0) (dec d)
+                                              (pos? k) d
+                                              (neg? k) (dec d))
+                                            (when w-mantissa
+                                              (- w-mantissa (if add-sign 1 0))))
+            full-mantissa (insert-scaled-decimal rounded-mantissa k)
+            append-zero (and (= k (count rounded-mantissa)) (nil? d))]
+        (if (not incr-exp)
+          (if w
+            (let [len (+ (count full-mantissa) exp-width)
+                  signed-len (if add-sign (inc len) len)
+                  prepend-zero (and prepend-zero (not (= signed-len w)))
+                  full-len (if prepend-zero (inc signed-len) signed-len)
+                  append-zero (and append-zero (< full-len w))]
+              (if (and (or (> full-len w) (and e (> (- exp-width 2) e)))
+                       (:overflowchar params))
+                (print (apply str (repeat w (:overflowchar params))))
+                (print (str
+                         (apply str (repeat (- w full-len (if append-zero 1 0))
+                                            (:padchar params)))
+                         (when add-sign (if (neg? arg) \- \+))
+                         (when prepend-zero "0")
+                         full-mantissa
+                         (when append-zero "0")
+                         scaled-exp-str))))
+            (print (str
+                     (when add-sign (if (neg? arg) \- \+))
+                     (when prepend-zero "0")
+                     full-mantissa
+                     (when append-zero "0")
+                     scaled-exp-str)))
+          (recur [rounded-mantissa (inc exp)]))))
+    navigator))
+
+;; ~G hands off to ~F or ~E by the CLtL rule, as the reference.
+(defn- general-float [params navigator offsets]
+  (let [[arg _] (next-arg navigator)
+        arg (convert-ratio arg)
+        [mantissa exp] (float-parts (if (neg? arg) (- arg) arg))
+        w (:w params)
+        d (:d params)
+        e (:e params)
+        n (if (= arg 0.0) 0 (inc exp))
+        ee (if e (+ e 2) 4)
+        ww (when w (- w ee))
+        d (if d d (max (count mantissa) (min n 7)))
+        dd (- d n)]
+    (if (<= 0 dd d)
+      (let [navigator (fixed-float {:w ww, :d dd, :k 0,
+                                    :overflowchar (:overflowchar params),
+                                    :padchar (:padchar params), :at (:at params)}
+                                   navigator offsets)]
+        (print (apply str (repeat ee \space)))
+        navigator)
+      (exponential-float params navigator offsets))))
+
 ;;======================================================================
 ;; ~C character formatting
 ;;======================================================================
@@ -1149,8 +1241,7 @@ exactly equivalent to (pprint *1)."
     navigator))
 
 ;;======================================================================
-;; ~R radix / english / roman. Roman (the tested path) is fully lifted; the
-;; cardinal/ordinal English branches are a documented residual (format-error).
+;; ~R radix / english / roman, lifted from the JVM cl_format.clj.
 ;;======================================================================
 
 (def ^:private old-roman-table
@@ -1192,11 +1283,132 @@ exactly equivalent to (pprint *1)."
 (defn- format-new-roman [params navigator offsets]
   (format-roman new-roman-table params navigator offsets))
 
-(defn- format-cardinal-english [_params _navigator _offsets]
-  (format-error "cardinal-English ~R is not implemented (use ~@R for roman)" 0))
+;; short scale, Blue Book rules, as the reference
+(def ^:private english-cardinal-units
+  ["zero" "one" "two" "three" "four" "five" "six" "seven" "eight" "nine"
+   "ten" "eleven" "twelve" "thirteen" "fourteen"
+   "fifteen" "sixteen" "seventeen" "eighteen" "nineteen"])
 
-(defn- format-ordinal-english [_params _navigator _offsets]
-  (format-error "ordinal-English ~:R is not implemented (use ~@R for roman)" 0))
+(def ^:private english-ordinal-units
+  ["zeroth" "first" "second" "third" "fourth" "fifth" "sixth" "seventh" "eighth" "ninth"
+   "tenth" "eleventh" "twelfth" "thirteenth" "fourteenth"
+   "fifteenth" "sixteenth" "seventeenth" "eighteenth" "nineteenth"])
+
+(def ^:private english-cardinal-tens
+  ["" "" "twenty" "thirty" "forty" "fifty" "sixty" "seventy" "eighty" "ninety"])
+
+(def ^:private english-ordinal-tens
+  ["" "" "twentieth" "thirtieth" "fortieth" "fiftieth"
+   "sixtieth" "seventieth" "eightieth" "ninetieth"])
+
+(def ^:private english-scale-numbers
+  ["" "thousand" "million" "billion" "trillion" "quadrillion" "quintillion"
+   "sextillion" "septillion" "octillion" "nonillion" "decillion"
+   "undecillion" "duodecillion" "tredecillion" "quattuordecillion"
+   "quindecillion" "sexdecillion" "septendecillion"
+   "octodecillion" "novemdecillion" "vigintillion"])
+
+(defn- format-simple-cardinal [num]
+  (let [hundreds (quot num 100)
+        tens (rem num 100)]
+    (str
+      (when (pos? hundreds) (str (nth english-cardinal-units hundreds) " hundred"))
+      (when (and (pos? hundreds) (pos? tens)) " ")
+      (when (pos? tens)
+        (if (< tens 20)
+          (nth english-cardinal-units tens)
+          (let [ten-digit (quot tens 10)
+                unit-digit (rem tens 10)]
+            (str
+              (when (pos? ten-digit) (nth english-cardinal-tens ten-digit))
+              (when (and (pos? ten-digit) (pos? unit-digit)) "-")
+              (when (pos? unit-digit) (nth english-cardinal-units unit-digit)))))))))
+
+(defn- add-english-scales [parts offset]
+  (let [cnt (count parts)]
+    (loop [acc []
+           pos (dec cnt)
+           this (first parts)
+           remainder (next parts)]
+      (if (nil? remainder)
+        (str (apply str (interpose ", " acc))
+             (when (and (not (empty? this)) (not (empty? acc))) ", ")
+             this
+             (when (and (not (empty? this)) (pos? (+ pos offset)))
+               (str " " (nth english-scale-numbers (+ pos offset)))))
+        (recur (if (empty? this)
+                 acc
+                 (conj acc (str this " " (nth english-scale-numbers (+ pos offset)))))
+               (dec pos)
+               (first remainder)
+               (next remainder))))))
+
+(defn- english-fallback-integer [arg]
+  ;; past 10^63 the reference falls back on ~:D
+  (format-integer 10
+                  {:mincol 0, :padchar \space, :commachar \, :commainterval 3, :colon true}
+                  (init-navigator [arg])
+                  {:mincol 0, :padchar 0, :commachar 0, :commainterval 0}))
+
+(defn- format-cardinal-english [params navigator offsets]
+  (let [[arg navigator] (next-arg navigator)]
+    (if (= 0 arg)
+      (print "zero")
+      (let [abs-arg (if (neg? arg) (- arg) arg)
+            parts (remainders 1000 abs-arg)]
+        (if (<= (count parts) (count english-scale-numbers))
+          (let [parts-strs (map format-simple-cardinal parts)
+                full-str (add-english-scales parts-strs 0)]
+            (print (str (when (neg? arg) "minus ") full-str)))
+          (english-fallback-integer arg))))
+    navigator))
+
+(defn- format-simple-ordinal [num]
+  (let [hundreds (quot num 100)
+        tens (rem num 100)]
+    (str
+      (when (pos? hundreds) (str (nth english-cardinal-units hundreds) " hundred"))
+      (when (and (pos? hundreds) (pos? tens)) " ")
+      (if (pos? tens)
+        (if (< tens 20)
+          (nth english-ordinal-units tens)
+          (let [ten-digit (quot tens 10)
+                unit-digit (rem tens 10)]
+            (if (and (pos? ten-digit) (not (pos? unit-digit)))
+              (nth english-ordinal-tens ten-digit)
+              (str
+                (when (pos? ten-digit) (nth english-cardinal-tens ten-digit))
+                (when (and (pos? ten-digit) (pos? unit-digit)) "-")
+                (when (pos? unit-digit) (nth english-ordinal-units unit-digit))))))
+        (when (pos? hundreds) "th")))))
+
+(defn- format-ordinal-english [params navigator offsets]
+  (let [[arg navigator] (next-arg navigator)]
+    (if (= 0 arg)
+      (print "zeroth")
+      (let [abs-arg (if (neg? arg) (- arg) arg)
+            parts (remainders 1000 abs-arg)]
+        (if (<= (count parts) (count english-scale-numbers))
+          (let [parts-strs (map format-simple-cardinal (drop-last parts))
+                head-str (add-english-scales parts-strs 1)
+                tail-str (format-simple-ordinal (last parts))]
+            (print (str (when (neg? arg) "minus ")
+                        (cond
+                          (and (not (empty? head-str)) (not (empty? tail-str)))
+                          (str head-str ", " tail-str)
+                          (not (empty? head-str)) (str head-str "th")
+                          :else tail-str))))
+          (do (english-fallback-integer arg)
+              ;; not-teens is always true in the reference, kept for parity
+              (let [low-two-digits (rem arg 100)
+                    not-teens (or (< 11 low-two-digits) (> 19 low-two-digits))
+                    low-digit (rem low-two-digits 10)]
+                (print (cond
+                         (and (== low-digit 1) not-teens) "st"
+                         (and (== low-digit 2) not-teens) "nd"
+                         (and (== low-digit 3) not-teens) "rd"
+                         :else "th")))))))
+    navigator))
 
 ;;======================================================================
 ;; ~( ~) case conversion. The JVM streams through a proxy Writer; jolt accumulates
@@ -1576,6 +1788,16 @@ exactly equivalent to (pprint *1)."
       (:colon params) format-ordinal-english
       :else format-cardinal-english))
 
+  (\P
+    []
+    #{:at :colon :both} {}
+    (fn [params navigator offsets]
+      (let [navigator (if (:colon params) (relative-reposition navigator -1) navigator)
+            strs (if (:at params) ["y" "ies"] ["" "s"])
+            [arg navigator] (next-arg navigator)]
+        (print (if (= arg 1) (first strs) (second strs)))
+        navigator)))
+
   (\C
     [:char-format [nil Character]]
     #{:at :colon :both} {}
@@ -1589,6 +1811,20 @@ exactly equivalent to (pprint *1)."
      :padchar [\space Character]]
     #{:at} {}
     fixed-float)
+
+  (\E
+    [:w [nil Long] :d [nil Long] :e [nil Long] :k [1 Long]
+     :overflowchar [nil Character] :padchar [\space Character]
+     :exponentchar [nil Character]]
+    #{:at} {}
+    exponential-float)
+
+  (\G
+    [:w [nil Long] :d [nil Long] :e [nil Long] :k [1 Long]
+     :overflowchar [nil Character] :padchar [\space Character]
+     :exponentchar [nil Character]]
+    #{:at} {}
+    general-float)
 
   (\$
     [:d [2 Long] :n [1 Long] :w [0 Long] :padchar [\space Character]]
@@ -2082,7 +2318,18 @@ exactly equivalent to (pprint *1)."
 
 ;;; simple dispatch
 
+(declare pprint-map)
+
+(defn- pprint-meta [obj]
+  (when *print-meta*
+    (when-let [m (meta obj)]
+      (-write *out* "^")
+      (pprint-map m)
+      (-write *out* " ")
+      (pprint-newline :linear))))
+
 (defn- pprint-simple-list [alis]
+  (pprint-meta alis)
   (pprint-logical-block :prefix "(" :suffix ")"
     (print-length-loop [alis (seq alis)]
       (when alis
@@ -2097,6 +2344,7 @@ exactly equivalent to (pprint *1)."
     (pprint-simple-list alis)))
 
 (defn- pprint-vector [avec]
+  (pprint-meta avec)
   (pprint-logical-block :prefix "[" :suffix "]"
     (print-length-loop [aseq (seq avec)]
       (when aseq
@@ -2108,6 +2356,7 @@ exactly equivalent to (pprint *1)."
 
 
 (defn- pprint-map [amap]
+  (pprint-meta amap)
   (let [[ns lift-map] (when (not (record? amap))
                         (#'clojure.core/lift-ns amap))
         amap (or lift-map amap)
@@ -2129,7 +2378,18 @@ exactly equivalent to (pprint *1)."
 (defn- pprint-simple-default [obj]
   (-write *out* (pr-str obj)))
 
-(def pprint-set (formatter-out "~<#{~;~@{~w~^ ~:_~}~;}~:>"))
+;; The reference's own: the older format string "~<#{~;~@{~w~^ ~:_~}~;}~:>"
+;; filled lines (~:_) and never consulted *print-length* for an empty set.
+(defn- pprint-set [aset]
+  (pprint-meta aset)
+  (pprint-logical-block :prefix "#{" :suffix "}"
+    (print-length-loop [aseq (seq aset)]
+      (when aseq
+        (write-out (first aseq))
+        (when (next aseq)
+          (-write *out* " ")
+          (pprint-newline :linear)
+          (recur (next aseq)))))))
 (def pprint-pqueue (formatter-out "~<<-(~;~@{~w~^ ~_~}~;)-<~:>"))
 
 ;; simple-dispatch and code-dispatch are multimethods on class, like the
