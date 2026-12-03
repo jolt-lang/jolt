@@ -330,6 +330,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `%.2e` of nil is `nu`. `%C` is supported. A flag or argument refused by an
   upper-case conversion names the lower-case one, as `Formatter` does:
   `%,E` is "Conversion = e, Flags = ,".
+- **`clojure.math/pow` and `Math/pow` in value position take Java's special
+  cases.** They went through the generic `expt`, whose answer for a negative
+  base is complex and so became `##NaN`: `(pow ##-Inf 2.5)` is `##Inf`,
+  `(pow ##-Inf -0.3)` is `0.0` and `(pow -0.0 -0.3)` is `##Inf` on the JVM.
+  They now use `flexpt`, as the compiled double path already did.
+  `(Math/log1p -0.0)` is `-0.0`, where the series summed it into `0.0`.
+- **`clojure.math`'s long parameters cast as `long` does.** `floor-div`,
+  `floor-mod` and the `-exact` fns take `^long` arguments, which go through
+  `RT.longCast`: a NaN is 0 and a double past the long range is
+  "Value out of range for long". jolt raised Chez's own "exact: no exact
+  representation for ##NaN" for a NaN or an infinity, and widened `1e20`.
+
+- **A double passed to a host method's int or long parameter is cast as
+  `long` does.** The reflector converts it with `RT.longCast`, so
+  `(Integer/toHexString ##NaN)` is `"0"` and `(Long/toHexString ##-Inf)` is
+  "Value out of range for long: -Infinity". jolt raised Chez's "exact: no
+  exact representation" for both, and widened `1e20` past the long range.
+- **`format` gives a BigDecimal zero its scale's exponent.** `Formatter`
+  reads the exponent off the unscaled value and the scale, so `%e` of `0.00M`
+  is `0.00e-02` and of `0E+1M` is `0.000000e+01`, and `%g` treats only `0M`
+  as zero (`equals` counts scale): `%g` of `0.000M` is `0.00000e-03`. jolt
+  printed every BigDecimal zero as `0.0…e+00` and `%g` of one as fixed.
+- **A split limit is cast as an `int`.** `Pattern.split` and `String.split`
+  take an int, so a limit past the int range is ArithmeticException "integer
+  overflow" through `clojure.string/split`, `.split` on a string and `.split`
+  on a pattern alike. jolt raised Chez's own "fx-: … is not a fixnum" for a
+  limit past the fixnum range and split fully below it.
 
 - **`clojure.data/diff` consults a type's own `EqualityPartition` and `Diff`.**
   `clojure.data` partitioned and diffed through plain functions, so a deftype
