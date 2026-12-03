@@ -517,7 +517,7 @@
   ;; with a transducer as without one. The transducer used to be dropped (1, not
   ;; 2), and a promise buffer with one counted as a full fixed buffer.
   ;; JVM, as above: [true true :done true 2 2].
-  {:suite "core.async / promise-chan xform" :expr "(do (require (quote [clojure.core.async :as a])) (let [c (a/promise-chan (map inc)) t (a/timeout 200)] [(a/offer! c 1) (a/offer! c 2) (deref (future (a/>!! c 3) :done) 1000 :blocked) (first (a/alts!! [[c 4] t])) (a/poll! c) (a/<!! c)]))" :expected "[true true :done true 2 2]"}
+  {:suite "core.async / promise-chan xform" :expr "(do (require (quote [clojure.core.async :as a])) (let [c (a/promise-chan (map inc)) t (a/timeout 200)] [(a/offer! c 1) (a/offer! c 2) (deref (future (a/>!! c 3) :done) 1000 :blocked) (first (a/alts!! [[c 4] t] :priority true)) (a/poll! c) (a/<!! c)]))" :expected "[true true :done true 2 2]"}
   ;; @ on a promise or future that has settled answers at once, even on a fiber
   ;; holding a lock, as a transducer's completion does inside close! from an
   ;; io-thread: it used to begin a wait, whose may-park check refused it.
@@ -1966,6 +1966,13 @@
   ;; pprint and (cl-format true ...) print to a Writer bound to *out*, as on the JVM,
   ;; and nothing reaches the port underneath it (the outer with-out-str stays empty)
   {:suite "pprint-writer" :expr "(do (require 'clojure.pprint) (let [sw (java.io.StringWriter.)] [(with-out-str (binding [*out* sw] (clojure.pprint/pprint {:a 1}))) (str sw)]))" :expected "[\"\" \"{:a 1}\\n\"]"}
+  ;; with-out-str pushes its *out* frame once. As a dynamic-wind before-thunk it
+  ;; was pushed again each time a preempted fiber resumed inside the capture, so a
+  ;; binding of *out* made in the body lost to the stale frame from the fiber's
+  ;; next quantum on: the body's own writer, and cl-format's ~S (a pr-str under
+  ;; cl-format's binding), wrote into the enclosing capture instead.
+  {:suite "with-out-str / fibers" :label "a binding of *out* inside with-out-str survives a preemption on a fiber" :expr "(do (require (quote jolt.fibers)) (try (jolt.fibers/set-preempt-ticks! 1000) (jolt.fibers/join (jolt.fibers/spawn (fn [] (let [w (java.io.StringWriter.) same (atom nil)] [(with-out-str (binding [*out* w] (loop [i 0] (when (< i 400000) (recur (inc i)))) (reset! same (identical? *out* w)) (print \"in\")) (print \"out\")) @same (str w)])))) (finally (jolt.fibers/set-preempt-ticks! nil))))" :expected "[\"out\" true \"in\"]"}
+  {:suite "with-out-str / fibers" :label "cl-format ~s on a fiber returns its text when preempted mid-print" :expr "(do (require (quote jolt.fibers) (quote clojure.pprint)) (try (jolt.fibers/set-preempt-ticks! 1000) (jolt.fibers/join (jolt.fibers/spawn (fn [] (with-out-str (print \"x\" (clojure.pprint/cl-format nil \"~s\" (map (fn [x] (loop [i 0] (when (< i 400000) (recur (inc i)))) x) (range 3)))) (print \"|y\"))))) (finally (jolt.fibers/set-preempt-ticks! nil))))" :expected "\"x (0 1 2)|y\""}
   {:suite "pprint-writer" :expr "(do (require 'clojure.pprint) (let [sw (java.io.StringWriter.)] [(with-out-str (binding [*out* sw] (clojure.pprint/cl-format true \"~a!\" 1))) (str sw)]))" :expected "[\"\" \"1!\"]"}
   {:suite "pprint-pp" :expr "(do (require 'clojure.pprint) (binding [*1 {:a 1}] (with-out-str (clojure.pprint/pp))))" :expected "\"{:a 1}\\n\""}
   {:suite "pprint-pp" :expr "(do (require 'clojure.pprint) (macroexpand-1 '(clojure.pprint/pp)))" :expected "(clojure.pprint/pprint clojure.core/*1)"}
@@ -4825,4 +4832,8 @@
   {:suite "class-fast-path" :label "a redefined type's old class equals only itself" :expr "(load-string \"(ns ucls2.ns) (defrecord Rr [a]) (def old (class (->Rr 1))) (defrecord Rr [a]) [(= old (class (->Rr 1))) (= old old) (contains? #{old} (class (->Rr 1))) (contains? #{old} old)]\")" :expected "[false true false true]"}
   {:suite "class-fast-path" :label "an arm may not claim a pair of classes" :expr "(__register-eq! (fn [a b] (and (class? a) (class? b))) (fn [a b] false))" :expected :throws}
   {:suite "class-fast-path" :label "nor a class's hash" :expr "(__register-hash! (fn [x] (class? x)) (fn [x] 0))" :expected :throws}
+  ;; jolt build frames the boot onto the stub by streaming the boot file in
+  ;; chunks (here 3 bytes, so the loop runs several times) rather than holding
+  ;; stub and boot in memory: [stub][boot][len:le64]["JOLTBOOT"].
+  {:suite "build-payload" :label "the boot streams onto the stub in the launcher's frame" :expr "(do (require 'jolt.scheme) (jolt.scheme/scheme (let ((out \"/tmp/jolt-payload-row.bin\") (boot \"/tmp/jolt-payload-row.boot\")) (call-with-port (open-file-output-port out (file-options no-fail)) (lambda (p) (put-bytevector p (string->utf8 \"STUB\")))) (call-with-port (open-file-output-port boot (file-options no-fail)) (lambda (p) (put-bytevector p (string->utf8 \"BOOTDATA\")))) (jolt-append-payload-file! out boot 3) (let* ((bv (call-with-port (open-file-input-port out) get-bytevector-all)) (sub (lambda (s e) (let ((r (make-bytevector (- e s)))) (bytevector-copy! bv s r 0 (- e s)) r)))) (string-append (utf8->string (sub 0 12)) \"|\" (number->string (bytevector-u64-ref bv 12 (endianness little))) \"|\" (utf8->string (sub 20 28)) \"|\" (number->string (bytevector-length bv)))))))" :expected "\"STUBBOOTDATA|8|JOLTBOOT|28\""}
 ]
