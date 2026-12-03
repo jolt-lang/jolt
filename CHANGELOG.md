@@ -192,6 +192,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `printf` writes nothing. Messages spell flags and specifiers in Formatter's
   order, and an out-of-range width, precision or index carries the JVM's text.
 
+- **More `java.*` members answer.** `ExceptionInfo.getData`, the static
+  `getBasis` of every deftype and defrecord (field symbols with their declared
+  meta), `URL.getQuery`/`getRef`/`getAuthority`/`getUserInfo`/`getPort`/
+  `getDefaultPort`, `String.formatted`, `Arrays/deepToString`,
+  `Arrays/binarySearch` (every primitive array, `Object[]`, comparator and
+  range overloads), `Collections/frequency`, `Comparator.reversed` on a fn, and
+  `BigDecimal.divideToIntegralValue` (#2039).
+
+- **`URL.getPath`, `getFile` and `getHost` split the spec as the JVM does.**
+  `getPath` and `getFile` kept the query and fragment, and `getHost` kept the
+  user info and port.
+
+- **Two defrecords with the same simple name keep their own `create`.** The
+  second record's statics were merged into the first's table, so
+  `(a.R/create m)` built a `b.R`. A bare `R/create` in the namespace that
+  defined `R` now reaches that `R`, as a bare `(R. …)` already did, and a
+  record named like a host class (`Date`) no longer adds its statics to it.
+
+- **`BigDecimal.remainder` and `divideToIntegralValue` ignore
+  `*math-context*` and word a zero divisor as the JDK does** ("Division by
+  zero", or "Division undefined" for 0/0). `quot` and `rem` keep Clojure's
+  "Divide by zero".
+
+- **A validator's checked exception is wrapped as "Invalid reference state".**
+  As in `ARef.validate`, an `Exception` that is not a `RuntimeException` thrown
+  by the validator of an atom, ref, agent or var now surfaces as
+  `IllegalStateException` with the original as its cause. Runtime exceptions
+  and errors still pass through unchanged (#2038).
+
 - **A `binding` of `*out*` inside `with-out-str` holds across a fiber's
   preemption.** The capture pushed its own `*out*` frame again each time a
   preempted fiber resumed in it, so from the next quantum on the body's writer

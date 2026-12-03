@@ -209,6 +209,10 @@
              (cond ((boolean? r) (cond (r -1) ((jolt-truthy? (jolt-invoke obj b a)) 1) (else 0)))
                    ((real? r) (fn-compare-int r))
                    (else r)))))
+        ;; Comparator.reversed, a default method every fn inherits: the
+        ;; reverse comparator Collections.reverseOrder(fn) builds (tree-map.ss)
+        ((and (procedure? obj) (null? rest) (string=? mname "reversed"))
+         (tm-reverse-of obj))
         ;; (.run f) / (.call f): a fn is a Runnable and a Callable — AFn.run and
         ;; AFn.call invoke it with no arguments — so an Executor handed a fn as
         ;; its task runs it this way. run answers nil, call the fn's value.

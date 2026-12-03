@@ -964,6 +964,28 @@
 ;; members: list of (str . val/proc)
 (define (class-statics-merge! name members)
   (class-statics-write! name members #t))
+;; A deftype's or defrecord's own statics (create, getBasis), under its
+;; "ns.Name" tag in a table of its own. class-statics-merge! looks the tag up,
+;; misses, and merges into whatever the SIMPLE name already holds: a second
+;; ns's R took the first's table and replaced its create, so (a1.R/create m)
+;; built an a2.R, and a type named like a host class added its members to that
+;; class. The simple name follows the ctor table's rule (protocols.ss): it
+;; points at the newest user type's table, never over a host class's statics.
+(define user-type-statics-tables (make-weak-eq-hashtable))
+(define (user-type-statics-merge! tag members)
+  (jolt-with-mutex host-registry-mu
+    (let* ((short (short-class-name tag))
+           (h (or (hashtable-ref class-statics-tbl tag #f)
+                  (let ((h (make-hashtable string-hash string=?)))
+                    (hashtable-set! user-type-statics-tables h #t)
+                    h)))
+           (sh (hashtable-ref class-statics-tbl short #f)))
+      (hashtable-set! class-statics-tbl tag h)
+      (when (and (not (string=? short tag))
+                 (or (not sh) (hashtable-ref user-type-statics-tables sh #f)))
+        (hashtable-set! class-statics-tbl short h))
+      (for-each (lambda (p) (hashtable-set! h (car p) (cdr p))) members)
+      (host-static-epoch-bump!))))
 ;; Replace members as they are (class-model.ss promotes Long/TYPE from a name to
 ;; the class token): not a second registration, so not reported as one.
 (define (class-statics-replace! name members)

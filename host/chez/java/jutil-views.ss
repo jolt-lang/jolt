@@ -504,6 +504,13 @@
         (cons "sort" (case-lambda ((l) (jx-call l "sort" (list jolt-nil)) jolt-nil)
                                   ((l c) (jx-call l "sort" (list c)) jolt-nil)))
         (cons "reverse" jx-collections-reverse!)
+        ;; how many elements equal o (nil counts the nils), as o.equals(e) asks
+        (cons "frequency" (lambda (c o)
+                            (when (jolt-nil? c)
+                              (throw-jvm 'NullPointerException
+                                         "Cannot invoke \"java.util.Collection.iterator()\" because \"c\" is null"))
+                            (->num (fold-left (lambda (n e) (if (objects-equals? o e) (fx+ n 1) n))
+                                              0 (jx-seq-list c)))))
         (cons "max" (case-lambda ((c) (jx-collections-pick c jolt-nil positive?))
                                  ((c cmp) (jx-collections-pick c cmp positive?))))
         (cons "min" (case-lambda ((c) (jx-collections-pick c jolt-nil negative?))

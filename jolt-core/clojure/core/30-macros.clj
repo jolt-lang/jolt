@@ -959,7 +959,7 @@
                                                specs)))
                            {} (merge-method-specs (type-class-file tname) (mapcat rest groups)))]
     `(do
-       (def ~tname (make-deftype-ctor (quote ~tname) [~@field-kws] [~@field-tags] [~@field-muts]))
+       (def ~tname (make-deftype-ctor (quote ~tname) [~@field-kws] [~@field-tags] [~@field-muts] (quote ~(map meta fields))))
        (def ~arrow ~tname)
        ~@(inline-impl-registrations tname by-name groups)
        ~tname)))
