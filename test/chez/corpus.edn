@@ -4563,6 +4563,7 @@
   {:suite "seq / partitionv & splitv-at (1.11)" :label "splitv-at" :expected "[[1 2] [3 4]]" :actual "(splitv-at 2 [1 2 3 4])" :portability :common}
   {:suite "seq / partitionv & splitv-at (1.11)" :label "splitv-at first is vector" :expected "true" :actual "(vector? (first (splitv-at 2 [1 2 3])))" :portability :common}
   {:suite "seq / partitionv & splitv-at (1.11)" :label "splitv-at past end" :expected "[[1 2] []]" :actual "(splitv-at 5 [1 2])" :portability :common}
+  {:suite "seq / partitionv & splitv-at (1.11)" :label "partition of size 0 answers empty seqs, not nil" :expected "[[[] [] []] [[] []] [true] [[] []] []]" :actual "[(take 3 (partition 0 [1 2])) (partition 0 2 [1 2 3]) (map seq? (partition 0 5 [1])) (take 2 (partition 0 0 [:p] [1])) (partition -1 [1 2])]" :portability :common}
   {:suite "sequences / linear walks over concrete collections" :label "rest of vector is a seq" :expected "true" :actual "(seq? (rest [1 2 3]))" :portability :common}
   {:suite "sequences / linear walks over concrete collections" :label "rest of vector not vector" :expected "false" :actual "(vector? (rest [1 2 3]))" :portability :common}
   {:suite "sequences / linear walks over concrete collections" :label "rest values" :expected "[2 3]" :actual "(rest [1 2 3])" :portability :common}

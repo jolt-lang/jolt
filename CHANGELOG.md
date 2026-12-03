@@ -300,6 +300,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Clojure's `print-object` writes it with `print-method`, so `print` and a
   `pr` under `*print-readably* false` show `#object[[Ljava.lang.String; …`;
   jolt quoted it every time.
+- **`(partition 0 coll)` answers empty seqs, not nils.** Each partition is
+  `(doall (take 0 s))`, an empty seq that prints `()` and is `seq?`; jolt
+  answered nil for it.
 
 - **`clojure.data/diff` consults a type's own `EqualityPartition` and `Diff`.**
   `clojure.data` partitioned and diffed through plain functions, so a deftype

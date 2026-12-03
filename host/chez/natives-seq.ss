@@ -265,9 +265,10 @@
     (if (jolt-nil? s) jolt-empty-list
         (let-values (((part rest taken) (take-n n s)))
           (cond
-            ;; full partition: emit it, advance `step` from its START
+            ;; full partition: emit it, advance `step` from its START. A size of
+            ;; 0 makes every partition the empty (take 0 s), (), not nil.
             ((fx=? taken n)
-             (cseq-lazy (list->cseq part)
+             (cseq-lazy (if (null? part) jolt-empty-list (list->cseq part))
                         (make-lazy-src lz-partition-more shape s)))
             ;; short final partition with pad: top up to n from pad, then stop
             ((and has-pad (fx>? taken 0))
