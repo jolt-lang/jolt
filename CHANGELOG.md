@@ -263,6 +263,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `BigDecimal.ZERO`. Equal values already hashed alike; this makes them hash as
   on the JVM, which is what hash-collection iteration order follows.
 
+- **`clojure.string/join` renders an element the way `str` does.** It used the
+  scalar renderer, so a collection element lost the quotes of the strings in
+  it: `(join [["a"]])` answered `"[a]"` where the JVM, whose `join` calls `str`
+  on each element, answers `"[\"a\"]"`. Joining a map's entries showed it most.
+
+- **`Double/toString` of a Float prints the double it widens to.** It printed
+  the Float's own shortest form, `(Double/toString (float 0.1))` being `"0.1"`,
+  where the JVM widens the argument to the double parameter and prints
+  `"0.10000000149011612"`.
+
+- **`.toString` of an infinite or NaN double is `Double.toString`'s.**
+  `(.toString ##Inf)` answered `"##Inf"`, the reader's spelling, where the JVM
+  answers `"Infinity"`. `cl-format`'s `~f` and `~$` build on it, so they
+  printed `##inf.0` where the JVM prints `infinity.0`.
+
+- **A regex split keeps the empty part after a zero-width match at the end.**
+  `(clojure.string/split "abc" #"" -1)` answered `["a" "b" "c"]` where the JVM
+  answers `["a" "b" "c" ""]`, and `(split "ab," #",*" -1)` dropped its last
+  `""` the same way. The splitter now follows `Pattern.split` step for step: the
+  text after the last match is always the final part. Checked against the JDK
+  over 44 patterns, 22 strings and 7 limits through `clojure.string/split`,
+  `Pattern.split` and `String.split`.
+
+- **A lazy seq past `*print-level*` prints `#` without being realized.** The
+  printer forced a lazy seq before looking at the level, so an empty one
+  printed `()` where the JVM prints `#`, and one whose elements throw threw
+  where the JVM, never asking for them, prints `#`:
+  `(binding [*print-level* 1] (pr-str [(map #(/ 1 %) [0])]))` is `"[#]"`.
+
 - **`clojure.data/diff` consults a type's own `EqualityPartition` and `Diff`.**
   `clojure.data` partitioned and diffed through plain functions, so a deftype
   or defrecord implementing those protocols (datahike's DB does) was never
