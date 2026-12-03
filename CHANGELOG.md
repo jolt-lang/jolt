@@ -209,6 +209,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to no digits at all: `(with-precision 0 (+ 1.5M 1))` was `0E+1M` and
   `(with-precision 0 (/ 1M 3))` was `0M` where it throws "Non-terminating
   decimal expansion".
+- **`sort` and `sort-by` keep the collection's metadata.** The reference sorts
+  into an array and answers `(with-meta (seq a) (meta coll))`, so
+  `(meta (sort (with-meta [2 1] {:m 1})))` is `{:m 1}`. jolt answered nil.
+- **`str` of a sorted map or set quotes the strings inside.** A collection's
+  `str` is its readable form, `(str ["a"])` being `"[\"a\"]"`, but a sorted
+  collection rendered through the scalar renderer: `(str (sorted-map :a "b"))`
+  answered `"{:a b}"`.
+- **A sorted map prints with namespace-map syntax.** Under
+  `*print-namespace-maps*`, which the REPL and scripts bind, a map whose keys
+  share one namespace prints as `#:a{:b 1, :c 2}`. Hash and array maps did; a
+  sorted map printed `{:a/b 1, :a/c 2}` through `pr`, `print` and `str` alike.
+- **A `java.util.Date` hashes as `Date.hashCode` does.** `hash` of an `#inst`
+  mixed its epoch milliseconds as a long, so it disagreed with the JVM
+  (`(hash (java.util.Date. 1))` is 1 there), and `.hashCode` fell through to
+  an identity hash, so two equal dates answered different `.hashCode`s. Both
+  are now `(int) t ^ (int) (t >> 32)` over `getTime()`, for `java.sql.Date`
+  and `Timestamp` too.
 
 - **`clojure.data/diff` consults a type's own `EqualityPartition` and `Diff`.**
   `clojure.data` partitioned and diffed through plain functions, so a deftype
