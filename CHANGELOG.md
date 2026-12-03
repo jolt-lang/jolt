@@ -220,6 +220,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   by the validator of an atom, ref, agent or var now surfaces as
   `IllegalStateException` with the original as its cause. Runtime exceptions
   and errors still pass through unchanged (#2038).
+- **`jolt build` no longer holds the whole binary in memory to write it.** The
+  boot was read back as one bytevector (grown block by block) and the stub
+  re-read beside it, all on top of the build's live heap, so a mid-sized app's
+  self-contained build could pass the default heap ceiling (a quarter of
+  physical memory) on a 7 GB machine. The boot now streams onto the stub in
+  1 MiB pieces.
 
 - **A `binding` of `*out*` inside `with-out-str` holds across a fiber's
   preemption.** The capture pushed its own `*out*` frame again each time a
@@ -268,6 +274,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   behind when the thread rejoined it, so an EAGAIN on a child's pipe could read
   as a failed write. Those calls now capture errno as C returns. waitpid and
   kill read theirs the same way.
+
+- **A portable-bytecode build keeps its bignums after a failed file call.** On
+  a `pb` or `tpb` target, such as a `tpb64l` iOS build, Chez hands a captured
+  errno back through a thread register that its bignum code also uses as
+  scratch space, and leaves it there. After any path call that set errno, the
+  next bignum operation on that thread failed with "invalid memory reference",
+  so jolt-lang/time's `now`, and then printing any integer past 2^60, threw.
+  Calls that capture errno now clear that register as they return on pb
+  targets. Native targets were not affected. (#2066)
 
 - **Compiled code's locals stay clear of runtime macros on the Gambit target.**
   Gambit's `syntax-rules` is unhygienic, and its boot expands the Chez

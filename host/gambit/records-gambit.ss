@@ -483,6 +483,19 @@
 (define chez-record-fields-tbl
   (make-hashtable string-hash string=?))
 
+(define chez-record-field-kw-tbl (make-eq-hashtable))
+
+(define (chez-record-field-kws-add! fks)
+  (for-each
+    (lambda (kw)
+      (hashtable-set! chez-record-field-kw-tbl kw #t))
+    fks))
+
+(define (chez-record-field-kw? kw)
+  (jolt-with-mutex
+    rec-tbl-mu
+    (and (hashtable-ref chez-record-field-kw-tbl kw #f) #t)))
+
 (define chez-infer-map-mu (make-mutex))
 
 (define chez-infer-registry-gen 0)
@@ -501,8 +514,7 @@
 
 (define (register-record-shape! ctor-key field-kws
          field-tags type-tag)
-  (jolt-with-mutex
-    rec-tbl-mu
+  (jolt-with-mutex rec-tbl-mu
     (hashtable-set!
       chez-record-shapes-tbl
       ctor-key
@@ -511,7 +523,9 @@
     (hashtable-set!
       chez-record-dbl-tbl
       type-tag
-      (list->vector (map chez-double-tag? field-tags))))
+      (list->vector (map chez-double-tag? field-tags)))
+    (when (hashtable-ref chez-record-type-tbl type-tag #f)
+      (chez-record-field-kws-add! field-kws)))
   (chez-infer-registry-bump!))
 
 (define (chez-shape-simple-name s)
@@ -4915,7 +4929,9 @@
 (define (register-record-tag! tag)
   (jolt-with-mutex
     rec-tbl-mu
-    (hashtable-set! chez-record-type-tbl tag #t))
+    (hashtable-set! chez-record-type-tbl tag #t)
+    (let ((fks (hashtable-ref chez-record-fields-tbl tag #f)))
+      (when fks (chez-record-field-kws-add! fks))))
   (chez-infer-registry-bump!)
   (let ((protos (filter
                   (lambda (s) (not (string=? s "clojure.lang.IType")))
@@ -4935,7 +4951,9 @@
                (symbol-t-name name-sym))))
     (jolt-with-mutex
       rec-tbl-mu
-      (hashtable-set! chez-record-type-tbl tag #t))
+      (hashtable-set! chez-record-type-tbl tag #t)
+      (let ((fks (hashtable-ref chez-record-fields-tbl tag #f)))
+        (when fks (chez-record-field-kws-add! fks))))
     (chez-infer-registry-bump!)
     (let ((protos (filter
                     (lambda (s) (not (string=? s "clojure.lang.IType")))

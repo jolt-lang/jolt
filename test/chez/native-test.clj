@@ -28,7 +28,12 @@
 (def failures (atom []))
 (defn fail! [msg] (swap! failures conj msg) (println "FAIL" msg))
 
-(def work-dir (str (System/getProperty "user.dir") "/target/native-test"))
+;; One directory per process: make runs native and nativesan at once under -j,
+;; and with a shared directory each rebuilt the other's jn_tN.dylib while the
+;; other had it loaded, so a run read a truncated object (invalid ELF header,
+;; file too short) or crashed in one at exit. A run that passes removes its own.
+(def work-dir (str (System/getProperty "user.dir") "/target/native-test/"
+                   (.pid (ProcessHandle/current))))
 (.mkdirs (java.io.File. work-dir))
 
 ;; A per-library allocation tracker: every live block in a small registry, a
@@ -1899,4 +1904,6 @@
       (println "native-test:" @golden-checked "outcomes matched golden.edn")))
 (if (seq @failures)
   (do (println (count @failures) "native-test failure(s)") (System/exit 1))
-  (println "NATIVE OK"))
+  (do (doseq [^java.io.File f (.listFiles (java.io.File. ^String work-dir))] (.delete f))
+      (.delete (java.io.File. ^String work-dir))
+      (println "NATIVE OK")))

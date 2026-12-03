@@ -1478,19 +1478,21 @@
   (if (eq? (sa-os-family) 'windows) '(__get_last_error) '(__errno)))
 
 (define (ffi-varargs-compile vc shape-types)
-  (let ((name (ffi-vc-name vc)))
-    (eval (append (list 'foreign-procedure)
-                  (if (ffi-vc-capture? vc) (ffi-varargs-error-convention) '())
-                  (ffi-varargs-convention (ffi-vc-fixed-count vc))
-                  (list
-                   ;; A declared :jolt/native is dlopen'd RTLD_LOCAL, so its
-                   ;; symbols are NOT in the process-global table a name
-                   ;; resolves through -- build against the address its own
-                   ;; handle answers when there is one, exactly as every
-                   ;; non-variadic binding does, and fall back to the name.
-                   (or (jolt-ffi-dlsym-native name) name)
-                   (append (ffi-vc-fixed-types vc) shape-types)
-                   (ffi-vc-ret vc))))))
+  (let* ((name (ffi-vc-name vc))
+         (p (eval (append (list 'foreign-procedure)
+                          (if (ffi-vc-capture? vc) (ffi-varargs-error-convention) '())
+                          (ffi-varargs-convention (ffi-vc-fixed-count vc))
+                          (list
+                           ;; A declared :jolt/native is dlopen'd RTLD_LOCAL, so its
+                           ;; symbols are NOT in the process-global table a name
+                           ;; resolves through -- build against the address its own
+                           ;; handle answers when there is one, exactly as every
+                           ;; non-variadic binding does, and fall back to the name.
+                           (or (jolt-ffi-dlsym-native name) name)
+                           (append (ffi-vc-fixed-types vc) shape-types)
+                           (ffi-vc-ret vc))))))
+    ;; a capture binding returns errno through the thread's U register on pb
+    (if (ffi-vc-capture? vc) (sa-native-error-procedure-wrap p) p)))
 
 ;; Reads are unlocked: entries is one variable holding an immutable alist, so a
 ;; reader sees either the old list or the new one. The COMPILE is serialized and

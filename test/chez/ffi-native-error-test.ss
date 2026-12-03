@@ -342,5 +342,46 @@
                (ev "(ffi/defcfn bad-extra \"jolt_ne_ok\" [] :int
                        {:capture-native-error true} :extra)"))))
 
+;; --- portable bytecode: the captured errno must not stay in the tc's U --------
+;; pb's foreign-call path returns the captured value through the thread's U
+;; register and leaves it there, and c/number.c takes U as a scratch bignum, so
+;; a fixnum left in U breaks the next bignum operation on the thread (on a
+;; tpb64l build, jolt-lang/time's now and then any print past 2^60 threw
+;; "invalid memory reference"). Native backends keep the value in a register.
+;; These cases put the native path where pb leaves it, with U holding the
+;; errno, and check that a pb binding clears U as it returns.
+(define (tc-u) (#%$tc-field 'U (#%$tc)))
+(define (tc-u-set! v) (#%$tc-field 'U (#%$tc) v))
+(define big-2^60 (expt 2 60))
+(ok "this host's native backend is not flagged as returning errno through U"
+    (not sa-native-error-in-tc-u?))
+(define pb-like-call (lambda (x) (tc-u-set! 42) (values -1 42)))
+(ok "off pb the wrapper hands the procedure back unchanged"
+    (eq? pb-like-call (sa-native-error-procedure-wrap pb-like-call)))
+(define saved-in-tc-u? sa-native-error-in-tc-u?)
+(set! sa-native-error-in-tc-u? #t)
+(let ((wrapped (sa-native-error-procedure-wrap pb-like-call)))
+  (ok "a pb wrapper keeps the (result errno) pair"
+      (equal? '(-1 42) (guard (e (#t #f)) (call-with-values (lambda () (wrapped 1)) list))))
+  (ok "a pb wrapper leaves U at 0"
+      (eqv? 0 (tc-u)))
+  (ok "a bignum prints after a pb wrapper's call"
+      (guard (e (#t #f)) (string=? "1152921504606846976" (number->string big-2^60)))))
+;; The macro behind the path calls and jolt.ffi's compiled capture lowering,
+;; with a real foreign call: U holds an errno-like fixnum going in, so only the
+;; clear on the way out can leave it at 0.
+(let ((f (eval '(sa-foreign-procedure-native-error __errno () "jolt_ne_fail" (int) int))))
+  (let ((pair (guard (e (#t #f))
+                (tc-u-set! 42)
+                (call-with-values (lambda () (f 42)) list))))
+    (ok "a pb native-error binding still answers (-1 42)"
+        (equal? pair '(-1 42)))
+    (ok "a pb native-error binding leaves U at 0"
+        (eqv? 0 (tc-u)))
+    (ok "a bignum prints after a pb native-error binding's call"
+        (guard (e (#t #f)) (string=? "1152921504606846976" (number->string big-2^60))))))
+(set! sa-native-error-in-tc-u? saved-in-tc-u?)
+(tc-u-set! 0)
+
 (printf "~a/~a passed~n" (- total fails) total)
 (exit (if (zero? fails) 0 1))
