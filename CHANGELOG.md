@@ -97,6 +97,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`with-meta` and `vary-meta` refuse a map entry.** A `MapEntry` is not an
+  `IObj` on the JVM, so they throw `ClassCastException`; jolt attached the meta.
+
+- **A sorted collection under the default comparator refuses a key that is not
+  nil, a Number or Comparable**, even the first one, with the JVM's "Default
+  comparator requires nil, Number, or Comparable" message.
+  `(sorted-set #{})` answered a set.
+
+- **`into-array` checks the rest of the seq against a `Float` head**, so
+  `(into-array [(float 1) true])` throws "array element type mismatch".
+
 - **A blocked file call no longer stops every thread at the next collection.**
   Every libc call that takes a path (open, stat, rename, mkdir, readlink,
   realpath, chmod and the rest under `java.io.File`, `java.nio.file` and

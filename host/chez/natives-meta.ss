@@ -298,6 +298,9 @@
      (let* ((io (jrec-iobj/i x)) (meth (and io (cdr io))))
        (if meth (jolt-invoke meth x m) (jrec-with-meta x m))))
     ((symbol-t? x) (if (eq? (jolt-meta x) m) x (symbol-t-with-meta x m)))
+    ;; a map entry is a vector here, but clojure.lang.MapEntry is not an IObj
+    ((jolt-map-entry? x)
+     (throw-jvm (quote ClassCastException) "clojure.lang.MapEntry cannot be cast to clojure.lang.IObj"))
     ((coll-meta x) => (lambda (cur) (if (eq? cur m) x (coll-with-meta x m))))
     ((or (jreify? x) (procedure? x))
      (if (eq? (jolt-meta x) m)
