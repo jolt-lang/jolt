@@ -15,6 +15,10 @@
   chain, update may appear only in the first slot's group so that entry read
   stays where unfused code reads it.
 
+  Every such chain in a let fuses, interleaved ones included: each chain's
+  bindings sit where its steps were. A linked run with a repeated key is cut
+  into the longest segments over distinct keys that save a copy.
+
   That holds when every key is a keyword, fixnum or char and every map the
   chain edits is nil, an array map with room for its new keys, or (for
   assoc-in) a hash map whose stored keys beside the edited ones are stable
@@ -69,30 +73,29 @@
 (defn- with-args [node args] (assoc node :args (vec args)))
 
 (defn- lower
-  "One chain as sequential bindings. Each step is {:values [[node path] ...]
-  :call (fn [prev reads] node) :fast (fn [m reads] node)}: its operands,
-  bound in order; its original call over the previous map and those reads;
-  and, optionally, a value the fused form needs computed at the step's own
-  place (an updater's call). A step of a let-threaded chain may also carry
-  :before [[name node path] ...], the let's own bindings that sit between the
-  previous step and this one; they are bound under their own names ahead of
-  the step's operands. entry, given the base local, answers {:binds
-  :ok} for the guard, or nil when the fused form is proven. fused builds the
-  edited map from the guard's answer, the base and each step's
-  {:reads :fast}."
+  "One chain as sequential bindings, in parts: {:entry binds :steps [binds
+  ...] :result node}. :entry binds the base and the guard; each step's binds
+  run at that step's own place, and :result is the edited map. A caller may
+  put other bindings between the parts (see rewrite-let); as-let joins them.
+  Each step is {:values [[node path] ...] :call (fn [prev reads] node) :fast
+  (fn [m reads] node)}: its operands, bound in order; its original call over
+  the previous map and those reads; and, optionally, a value the fused form
+  needs computed at the step's own place (an updater's call). entry, given
+  the base local, answers {:binds :ok} for the guard, or nil when the fused
+  form is proven. fused builds the edited map from the guard's answer, the
+  base and each step's {:reads :fast}."
   [head base steps entry fused rewrite]
   (let [fresh-name (namer head)
         m (fresh-name)
         guard (when entry (entry (ir/local m) fresh-name))
         fast? (when guard (scheme-bool (:ok guard)))
         last-i (dec (count steps))
-        [binds reads prev]
+        [step-binds reads prev]
         (reduce
-          (fn [[binds reads prev] [i {:keys [before values call fast]}]]
-            (let [binds (if before (into binds (map (fn [[nm v p]] [nm (rewrite v p)]) before)) binds)
-                  named (mapv (fn [[v p]] [(fresh-name) (rewrite v p)]) values)
+          (fn [[step-binds reads prev] [i {:keys [values call fast]}]]
+            (let [named (mapv (fn [[v p]] [(fresh-name) (rewrite v p)]) values)
                   step-reads (mapv (comp ir/local first) named)
-                  binds (into binds named)
+                  binds named
                   fast-name (when fast (fresh-name))
                   binds (cond-> binds
                           fast (conj [fast-name (let [v (fast (ir/local m) step-reads)]
@@ -102,16 +105,20 @@
                 ;; The miss lane performs this step now, before the next
                 ;; step's operands, exactly where the original did.
                 (let [nm (fresh-name)]
-                  [(conj binds [nm (ir/if-node fast? (ir/local m) (call prev step-reads))])
+                  [(conj step-binds (conj binds [nm (ir/if-node fast? (ir/local m) (call prev step-reads))]))
                    reads (ir/local nm)])
-                [binds reads prev])))
+                [(conj step-binds binds) reads prev])))
           [[] [] (ir/local m)]
           (map-indexed vector steps))
-        built (fused guard (ir/local m) reads)
-        body (if fast?
+        built (fused guard (ir/local m) reads)]
+    {:entry (into [[m base]] (:binds guard))
+     :steps step-binds
+     :result (if fast?
                (ir/if-node fast? built ((:call (peek steps)) prev (:reads (peek reads))))
-               built)]
-    (ir/let-node (-> [[m base]] (into (:binds guard)) (into binds)) body)))
+               built)}))
+
+(defn- as-let [{:keys [entry steps result]}]
+  (ir/let-node (into entry cat steps) result))
 
 (defn- grouped
   "One call of core function nm per max-group groups of args, nested in order."
@@ -217,10 +224,7 @@
         ;; the result would be a hash map with another order. A proven map
         ;; of unknown size still needs the room test then.
         sized? (and proven? (or (empty? added) (not-any? (fn [[_ _ {:keys [op]}]] (= op :dissoc)) steps)))]
-    (lower head base
-           (mapv (fn [[_ _ {:keys [before]} :as s]]
-                   (cond-> (chain-step s) before (assoc :before before)))
-                 steps)
+    (lower head base (mapv chain-step steps)
            (when-not (and sized? (empty? roots))
              (fn [m fresh-name]
                (let [ok (fresh-name)
@@ -262,18 +266,47 @@
                    (seq (:steps (nth slots j))))
           j)))))
 
-(defn- slot-run
-  "Walk next-of from start to build a maximal linked run; return it when valid."
-  [slots next-of start]
-  (let [run (loop [s start acc []]
-              (let [acc (conj acc (nth slots s))]
-                (if-let [n (get next-of s)] (recur n acc) acc)))]
-    (when (valid-chain? (vec (mapcat :steps run))) run)))
+(defn- linked-runs
+  "Every maximal run of slots linked by single-use bindings, in slot order.
+  Each slot links to at most one later slot (its binding has one use), so
+  the runs are disjoint."
+  [slots]
+  (let [next-of (into {} (keep (fn [{:keys [slot prev]}] (when prev [prev slot]))) slots)]
+    (keep (fn [{:keys [slot prev]}]
+            (when (and (nil? prev) (contains? next-of slot))
+              (loop [s slot acc []]
+                (let [acc (conj acc (nth slots s))]
+                  (if-let [n (get next-of s)] (recur n acc) acc)))))
+          slots)))
 
-(defn- let-chain
-  "First maximal single-use edit chain inside a non-letrec :let at path.
-  An update may appear only in the first slot's group; a later update
-  starts a new run rather than linking to an earlier binding."
+(defn- run-keys [run] (mapcat (fn [{:keys [steps]}] (mapcat (fn [[_ _ s]] (map :val (:keys s))) steps)) run))
+
+(defn- segments
+  "A run cut into fusable segments: from each start, the longest prefix whose
+  keys are distinct and that saves a copy. A start with none moves on one
+  slot. A segment after the first starts on the map an earlier slot's
+  binding names, which that slot builds whether it fused or not."
+  [run]
+  (loop [run (vec run) out []]
+    (if (< (count run) 2)
+      out
+      (let [distinct-n (loop [n 0 seen #{}]
+                         (if (= n (count run))
+                           n
+                           (let [ks (run-keys [(nth run n)])]
+                             (if (and (apply distinct? (or (seq ks) [nil])) (not-any? seen ks))
+                               (recur (inc n) (into seen ks))
+                               n))))
+            n (first (filter #(valid-chain? (vec (mapcat :steps (subvec run 0 %))))
+                             (range distinct-n 1 -1)))]
+        (if n
+          (recur (subvec run n) (conj out (subvec run 0 n)))
+          (recur (subvec run 1) out))))))
+
+(defn- let-chains
+  "Every fusable single-use edit chain inside a non-letrec :let at path, as
+  disjoint runs of slots. An update may appear only in a run's first slot;
+  a later update starts a new run rather than linking to an earlier binding."
   [facts uses node path]
   (let [bindings (:bindings node)
         nb (count bindings)
@@ -285,44 +318,49 @@
                         [base bp steps :as unwound] (unwind-edits expr epath)
                         prev (link-prev facts uses path slots unwound)]
                     (conj slots {:slot s :base base :base-path bp :steps steps :prev prev})))
-                [] (range (inc nb)))
-        next-of (into {} (keep (fn [{:keys [slot prev]}] (when prev [prev slot]))) slots)]
-    (some (fn [{:keys [slot prev]}]
-            (when (and (nil? prev) (contains? next-of slot))
-              (slot-run slots next-of slot)))
-          slots)))
+                [] (range (inc nb)))]
+    (mapcat segments (linked-runs slots))))
 
-(defn- rewrite-let [facts uses node path recur-rewrite]
+(defn- slot-binds
+  "Each slot of run mapped to the fused chain's bindings that run there: the
+  entry with the first slot, each step's with the slot that holds it."
+  [run {:keys [entry steps]}]
+  (let [counts (map (comp count :steps) run)
+        groups (map (fn [start n] (into [] cat (subvec steps start (+ start n))))
+                    (reductions + 0 counts) counts)]
+    (zipmap (map :slot run)
+            (cons (into entry (first groups)) (rest groups)))))
+
+(defn- rewrite-let
+  "Fuse every let-threaded chain in node. Each chain's bindings go where its
+  steps were, so the let's other bindings, other chains' among them, keep
+  their place between them; its result is bound to the name its last slot
+  bound, or is the body."
+  [facts uses node path recur-rewrite]
   (when (and (not (:letrec node)) (seq (:bindings node)) (seq uses))
-    (when-let [run (let-chain facts uses node path)]
+    (when-let [runs (seq (let-chains facts uses node path))]
       (let [bindings (:bindings node)
             nb (count bindings)
-            {:keys [base base-path]} (first run)
-            start (:slot (first run))
-            end (:slot (peek run))
-            steps (vec (mapcat (fn [prev-entry entry]
-                                 (let [between (when prev-entry
-                                                 (mapv (fn [i]
-                                                         (let [[nm init] (nth bindings i)]
-                                                           [nm init (conj path :bindings i 1)]))
-                                                       (range (inc (:slot prev-entry)) (:slot entry))))]
-                                   (cond-> (:steps entry)
-                                     (seq between) (assoc-in [0 2 :before] between))))
-                               (cons nil run) run))
-            fused (fuse-chain node (recur-rewrite base base-path) steps
-                              (proven-map? facts base base-path) recur-rewrite)
-            rw-range (fn [a b]
-                       (mapv (fn [i]
-                               (let [[nm init] (nth bindings i)]
-                                 [nm (recur-rewrite init (conj path :bindings i 1))]))
-                             (range a b)))
-            out-binds (cond-> (into (rw-range 0 start) (:bindings fused))
-                        (< end nb) (-> (conj [(first (nth bindings end)) (:body fused)])
-                                       (into (rw-range (inc end) nb))))
-            out-body (if (< end nb)
-                       (recur-rewrite (:body node) (conj path :body))
-                       (:body fused))]
-        (assoc node :bindings out-binds :body out-body)))))
+            [placed ends]
+            (reduce (fn [[placed ends] run]
+                      (let [{:keys [base base-path]} (first run)
+                            parts (fuse-chain node (recur-rewrite base base-path)
+                                              (vec (mapcat :steps run))
+                                              (proven-map? facts base base-path) recur-rewrite)]
+                        [(merge placed (slot-binds run parts))
+                         (assoc ends (:slot (peek run)) (:result parts))]))
+                    [{} {}] runs)
+            out-binds (into []
+                            (mapcat (fn [i]
+                                      (let [[nm init] (nth bindings i)]
+                                        (if-let [binds (placed i)]
+                                          (cond-> binds (ends i) (conj [nm (ends i)]))
+                                          [[nm (recur-rewrite init (conj path :bindings i 1))]]))))
+                            (range nb))]
+        (if-let [body-binds (placed nb)]
+          (assoc node :bindings (into out-binds body-binds) :body (ends nb))
+          (assoc node :bindings out-binds
+                      :body (recur-rewrite (:body node) (conj path :body))))))))
 
 ;; --- assoc-in ---------------------------------------------------------------
 
@@ -462,11 +500,12 @@
           :invoke
           (or (when-let [[base-path steps] (edit-chain node path)]
                 (let [base (base-of base-path)]
-                  (fuse-chain node (rewrite facts uses base base-path) steps
-                              (proven-map? facts base base-path) recur-rewrite)))
+                  (as-let (fuse-chain node (rewrite facts uses base base-path) steps
+                                      (proven-map? facts base base-path) recur-rewrite))))
               (when-let [[base-path steps trie] (assoc-in-chain node path)]
-                (fuse-assoc-in node (rewrite facts uses (base-of base-path) base-path)
-                               steps trie recur-rewrite)))
+                (some-> (fuse-assoc-in node (rewrite facts uses (base-of base-path) base-path)
+                               steps trie recur-rewrite)
+                        as-let)))
           :let (rewrite-let facts uses node path recur-rewrite)
           nil)
         (ir/map-ir-children-with-path recur-rewrite node path))))

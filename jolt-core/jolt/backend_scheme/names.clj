@@ -1,10 +1,27 @@
 (ns jolt.backend-scheme.names
   "How the Scheme back end spells what it writes: Chez string literals, the
   injective munging of a Clojure name into a Scheme identifier (and the names it
-  must stay clear of), and the direct-link binding name of a var. Pure text — no
-  emit-session state — so every other back-end namespace can lean on it."
+  must stay clear of), the direct-link binding name of a var, and the per-target
+  facts that change a spelling. Pure text — no emit-session state but the
+  unit's target, which munge-name reads — so every other back-end namespace can
+  lean on it."
   (:require [clojure.string :as str]
             [jolt.op-registry :as op-registry]))
+
+;; TARGET PRIMITIVES. A target port swaps THIS table, never the emitter: each
+;; key is a MEANING, and every site that spells it reads the table.
+;; :unsafe-prefix — the back end emits the #3% unsafe variants of a few runtime
+;;   ops (vector-ref, fx=, the flonum arithmetic ops) that the PIC inline-cache
+;;   probe and the proven-:double/:long emit sites rely on; all seven emission
+;;   sites derive their spelling from this prefix + the safe op name. A target
+;;   without unsafe variants leaves it out (session.clj unsafe-prefix answers
+;;   nil, spelled "") — every derived spelling degrades to the checked op,
+;;   safe-and-slower, never wrong.
+;; :unhygienic-syntax-rules? — the target expands syntax-rules without hygiene,
+;;   as Gambit's does; munge-name then prefixes every local (see there).
+(def target-prims
+  {:chez {:unsafe-prefix "#3%"}
+   :gambit {:unhygienic-syntax-rules? true}})
 
 ;; A Chez string literal. Every char outside printable ASCII becomes a
 ;; codepoint hex escape \x<cp>; ; the named escapes (\n \t \r \" \\) match what
@@ -307,9 +324,29 @@
 ;; munge can start with $R (an unprefixed $ is always $$/$P/$H/$V/$U), so the
 ;; prefix keeps munge-name injective. A $ -> $$ still leaves the jv$/jolt-
 ;; prefix tests true, and those runtime names never reach munge-name.
+;;
+;; On a target whose syntax-rules is not hygienic (target-prims
+;; :unhygienic-syntax-rules?, Gambit's) EVERY name takes the prefix. The host
+;; macros the emitter calls (seq.ss's jolt-n<, the spliced predicates, ...)
+;; expand in the same unit as the code it writes, and without hygiene a name
+;; the template binds captures an operand that mentions it: jolt-n<'s variadic
+;; rule binds a and b around its remaining operands, so (< 0 x a) read the
+;; macro's a. The other way round, a local named like a global the template
+;; calls (number?) is read in its place. Which names those are is whatever host
+;; code happens to write, so no list could keep up; hand-written host code never
+;; spells a $R name, so with every local prefixed neither can happen. The
+;; emitter's own temporaries do not come through here: its fresh labels (_a$12)
+;; are spellings host code never uses either, and the few bare binders
+;; (emitted-heads-check.clj's :binder entries) hold no user form in their scope.
+(defn- unit-target []
+  ;; the unit in VALUE position, as jolt.passes.inline reads it; no unit yet
+  ;; means the default a new one gets
+  (let [u @jolt.op-registry/current-unit-box]
+    (if (some? u) @(:target u) :chez)))
 (defn munge-name [s]
   (let [s (munge-chars s)]
-    (if (or (zero? (count s))
+    (if (or (get-in target-prims [(unit-target) :unhygienic-syntax-rules?])
+            (zero? (count s))
             (contains? scheme-reserved s)
             (contains? bare-native-names s)
             (contains? rt-emitted-names s)

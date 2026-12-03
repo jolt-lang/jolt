@@ -1649,6 +1649,111 @@
   (fib/spawn (fn [] (deliver p (late-connect))))
   (check-eq "…on a fiber too" (deref p 5000 :hung) :connected))
 
+;; -- Channels/newInputStream over a generic ReadableByteChannel ---------------
+;; Libraries such as Teensyp expose a channel with reify, rather than a Jolt
+;; SocketChannel. The adapter must use the interface, preserve the caller's
+;; destination range, and close the channel it wraps.
+(defn- readable-bytes [data zero-first?]
+  (let [pos       (atom 0)
+        open?     (atom true)
+        zero-next (atom zero-first?)
+        closes    (atom 0)]
+    [(reify java.nio.channels.ReadableByteChannel
+       (read [_ dst]
+         (when-not @open?
+           (throw (java.nio.channels.ClosedChannelException.)))
+         (if (compare-and-set! zero-next true false)
+           0
+           (let [left (- (alength data) @pos)]
+             (if (zero? left)
+               -1
+               (let [n (min left (.remaining dst))]
+                 (.put dst data @pos n)
+                 (swap! pos + n)
+                 n)))))
+       (isOpen [_] @open?)
+       (close [_]
+         (swap! closes inc)
+         (reset! open? false)))
+     open? closes]))
+
+(let [[ch open? closes] (readable-bytes
+                          (byte-array [65 (unchecked-byte 255) 66 67]) false)
+      in (java.nio.channels.Channels/newInputStream ch)
+      dst (byte-array [9 9 9 9])]
+  (check-eq "a generic channel produces an InputStream"
+            (instance? java.io.InputStream in) true)
+  (check-eq "generic channel scalar read is unsigned" (.read in) 65)
+  (check-eq "generic channel ranged read returns its count" (.read in dst 1 2) 2)
+  (check-eq "generic channel ranged read preserves bytes outside its window"
+            (vec dst) [9 -1 66 9])
+  (check-eq "generic channel zero-length read is zero" (.read in dst 4 0) 0)
+  (check-eq "generic channel has no available estimate" (.available in) 0)
+  (check-eq "generic channel supports inherited readAllBytes"
+            (vec (.readAllBytes in)) [67])
+  (check-eq "generic channel EOF is -1" (.read in) -1)
+  (.close in)
+  (check-eq "closing the stream closes its generic channel" [@open? @closes]
+            [false 1])
+  (check-eq "a read after close keeps the channel's exception"
+            (try (.read in) :read
+                 (catch java.nio.channels.ClosedChannelException _ :closed))
+            :closed))
+
+;; ChannelInputStream.read() performs one channel read. OpenJDK treats a
+;; zero-progress result from that one-byte read like EOF; the next invocation
+;; can still make progress.
+(let [[ch _ _] (readable-bytes (byte-array [88]) true)
+      in (java.nio.channels.Channels/newInputStream ch)]
+  (try
+    (check-eq "generic scalar read matches OpenJDK on zero progress" (.read in) -1)
+    (check-eq "generic scalar read can progress after zero" (.read in) 88)
+    (finally (.close in))))
+
+(check-eq "generic Channels/newInputStream rejects nil"
+          (try (java.nio.channels.Channels/newInputStream nil) :made
+               (catch NullPointerException _ :npe))
+          :npe)
+
+(let [position (atom 0)
+      size (+ Integer/MAX_VALUE 10)
+      ch (reify java.nio.channels.SeekableByteChannel
+           (read [_ _] -1)
+           (isOpen [_] true)
+           (close [_] nil)
+           (size [_] size)
+           (position [_] @position)
+           (position [this offset] (reset! position offset) this))]
+  (with-open [in (java.nio.channels.Channels/newInputStream ch)]
+    (check-eq "seekable channel available caps the remaining size"
+              (.available in) Integer/MAX_VALUE)
+    (.position ch (- size 7))
+    (check-eq "seekable channel available uses the current position"
+              (.available in) 7)
+    (.position ch (inc size))
+    (check-eq "seekable channel available is zero beyond EOF"
+              (.available in) 0)))
+
+;; Closing an adapter delegates immediately to the channel. Interruptible
+;; channels may throw AsynchronousCloseException; a library-defined channel may
+;; instead wake its reader and report EOF, as this one does.
+(let [started (promise)
+      closed  (promise)
+      ch      (reify java.nio.channels.ReadableByteChannel
+                (read [_ _]
+                  (deliver started true)
+                  @closed
+                  -1)
+                (isOpen [_] (not (realized? closed)))
+                (close [_] (deliver closed true)))
+      in      (java.nio.channels.Channels/newInputStream ch)
+      reading (future (.read in))]
+  (check-eq "generic channel read started before asynchronous close"
+            (deref started 5000 :hung) true)
+  (.close in)
+  (check-eq "generic stream close wakes a channel-defined blocked read"
+            (deref reading 5000 :hung) -1))
+
 ;; -- unix-domain sockets and NIO socket channels (jolt-lang/jolt#1911) ---------
 ;; UnixDomainSocketAddress and SocketChannel/ServerSocketChannel over AF_UNIX:
 ;; bind in a temp directory, connect, a line each way through Channels' streams,
@@ -1884,7 +1989,7 @@
           c (java.nio.channels.SocketChannel/open (.getLocalAddress server))]
       (try
         (let [a (java.nio.ByteBuffer/wrap (byte-array 40000))
-              b (java.nio.ByteBuffer/wrap (byte-array 40000))
+              b (.asReadOnlyBuffer (java.nio.ByteBuffer/wrap (byte-array 40000)))
               buffers (into-array java.nio.ByteBuffer [a b])
               first-n (.write c buffers)]
           ;; The fallback copies at most 64 KiB, so one call can never take
@@ -1924,6 +2029,40 @@
                          (catch IndexOutOfBoundsException _ :range))
                     :range))
         (finally (.close c) (.close p))))
+    (finally (.close server))))
+
+(let [server (java.nio.channels.ServerSocketChannel/open)]
+  (try
+    (.bind server (java.net.InetSocketAddress. "127.0.0.1" 0))
+    (let [payload (byte-array 80000)
+          _ (dotimes [i (alength payload)]
+              (aset payload i (unchecked-byte (mod (+ i 17) 251))))
+          reader (future
+                   (with-open [peer (.accept server)]
+                     (let [received (byte-array (alength payload))
+                           dst (java.nio.ByteBuffer/wrap received)]
+                       (while (.hasRemaining dst)
+                         (when (neg? (.read peer dst))
+                           (throw (java.io.EOFException. "truncated gather"))))
+                       (java.util.Arrays/equals payload received))))]
+      (with-open [ch (java.nio.channels.SocketChannel/open (.getLocalAddress server))]
+        (let [guard (java.nio.ByteBuffer/allocate 1)
+              a (.slice (java.nio.ByteBuffer/wrap payload 0 40000))
+              b (.slice (java.nio.ByteBuffer/wrap payload 40000 40000))
+              buffers (into-array java.nio.ByteBuffer [guard a b])]
+          (loop [written 0]
+            (when (< written (alength payload))
+              (let [n (.write ch buffers 1 2)]
+                (when-not (<= 1 n (- (alength payload) written))
+                  (throw (ex-info "Unexpected gather progress" {:written n})))
+                (let [sent (+ written n)
+                      expected-a (min sent 40000)]
+                  (check-eq "a two-slice gather advances the selected positions"
+                            [(.position guard) (.position a) (.position b)]
+                            [0 expected-a (- sent expected-a)])
+                  (recur sent)))))
+          (check-eq "a two-slice gather with one backing array writes every byte"
+                    (deref reader 5000 :hung) true))))
     (finally (.close server))))
 
 (check-eq "channels are blocking only"

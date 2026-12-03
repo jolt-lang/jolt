@@ -279,6 +279,17 @@ bionic-ci:
 # measured 2026-11-24), so a neighbour's binary build landing on that peak ran
 # the runner out of memory and GitHub reported it lost, with no log.
 QUIET-GATES := fastpathratio stdlibratio specializeratio pmoverhead gambitunbound
+
+# Gates a pull request does not run; main runs them on every push, so a change
+# that breaks one shows on main's next run instead of on the PR. In the
+# month to 2026-12-02 (300 failed runs mined) these were either never the
+# failure, or failed as often on unrelated branches and on main as anywhere —
+# noise that held PRs. The QUIET-GATES are here too: they run one at a time
+# at the end of a shard, so on a PR they cost more wall time than any other
+# gate, and fastpathratio was the most frequent single failure in that month
+# (21 runs, 4 of them main). gambitunbound failed on branches that never
+# touched the Gambit backend (14GB peak, see above).
+PR-SKIP-GATES := $(QUIET-GATES)
 # Runs the QUIET-GATES of $(1) one at a time. -j1 takes the sub-make off the
 # jobserver, so nothing else this make started is running beside them.
 define run-quiet
@@ -303,17 +314,46 @@ gate-run-bionic-ci: $(filter-out $(QUIET-GATES),$(CI-GATES))
 SHARD ?= 1
 SHARDS ?= 1
 SHARD-SET ?= test
-SHARD-POOL = $(sort $(filter-out ci,$(if $(filter ci,$(SHARD-SET)),$(CI-GATES),$(TEST-GATES) $(CI-GATES))))
-SHARD-GATES = $(shell printf '%s\n' $(SHARD-POOL) | awk -v i='$(SHARD)' -v n='$(SHARDS)' '(NR - 1) % n == i - 1')
+# SHARD-TIER=pr leaves out PR-SKIP-GATES: what a pull request runs (ci/plan.sh
+# decides). full, the default, is what a push to main and a merge group run.
+SHARD-TIER ?= full
+SHARD-POOL = $(sort $(filter-out ci $(if $(filter pr,$(SHARD-TIER)),$(PR-SKIP-GATES)),$(if $(filter ci,$(SHARD-SET)),$(CI-GATES),$(TEST-GATES) $(CI-GATES))))
+SHARD-GATES = $(shell printf '%s\n' $(SHARD-POOL) | sh tools/shard-gates.sh '$(SHARD)' '$(SHARDS)' '$(SHARD-WEIGHTS)' '$(QUIET-GATES)' 4)
+# What each gate cost in CI, seconds, for the deal above. The deal used to be
+# every SHARDS-th name of the sorted list, which put selfhost, certify, cts and
+# sci in one shard: it ran 27-38 minutes while another finished in 10-15. Refresh
+# it from a run's "gate times" lines (each shard prints its own) when a gate's
+# cost moves a lot; a stale or missing line only unbalances, it never drops a gate.
+SHARD-WEIGHTS := ci/gate-times.txt
+# Each shard times its gates (GATE-TIMING=1, which reaches the quiet sub-make
+# too): their recipe lines run through tools/gate-timer.sh,
+# which appends "<gate> <seconds>" per line to GATE-TIMES, and ci-shard prints
+# the per-gate sums when it finishes, pass or fail.
+#
+# A shard also builds the dev boot cache before any of its gates starts. Most
+# gates drive bin/jolt, and with no fresh target/dev/flat.so every bin/jolt
+# call compiles the runtime from source (~10 s, more on a loaded runner). A
+# fresh CI checkout has none, and only a shard that happened to hold
+# devbootsmoke built it, so in the others systemstreams (~80 calls) took 20
+# minutes and aotcachesmoke 23. devboot costs ~70 s, once per shard.
+GATE-TIMES := $(CURDIR)/target/gate-times
+ifeq (1,$(GATE-TIMING))
+$(SHARD-GATES): SHELL = /bin/sh $(CURDIR)/tools/gate-timer.sh $@ $(GATE-TIMES)
+$(filter-out submodules,$(SHARD-GATES)): | devboot
+endif
 ci-shard:
 	@case '$(SHARD-SET)' in test|ci) ;; *) echo "ci-shard: SHARD-SET must be test or ci, not '$(SHARD-SET)'"; exit 2;; esac
+	@case '$(SHARD-TIER)' in full|pr) ;; *) echo "ci-shard: SHARD-TIER must be full or pr, not '$(SHARD-TIER)'"; exit 2;; esac
 	@if ! [ '$(SHARDS)' -ge 1 ] 2>/dev/null || ! [ '$(SHARD)' -ge 1 ] 2>/dev/null || [ '$(SHARD)' -gt '$(SHARDS)' ]; then \
 	  echo "ci-shard: need 1 <= SHARD <= SHARDS, got SHARD=$(SHARD) SHARDS=$(SHARDS)"; exit 2; fi
-	@echo "ci-shard: $(SHARD-SET) shard $(SHARD)/$(SHARDS), $(words $(SHARD-GATES)) of $(words $(SHARD-POOL)) gates"
-	+@if $(MAKE) --no-print-directory gate-run-ci-shard; then \
+	@echo "ci-shard: $(SHARD-SET) ($(SHARD-TIER) tier) shard $(SHARD)/$(SHARDS), $(words $(SHARD-GATES)) of $(words $(SHARD-POOL)) gates"
+	@mkdir -p target && rm -f '$(GATE-TIMES)'
+	+@if $(MAKE) --no-print-directory gate-run-ci-shard GATE-TIMING=1; then \
+	  $(MAKE) --no-print-directory gate-times; \
 	  echo "OK: $(SHARD-SET) shard $(SHARD)/$(SHARDS) passed ($(words $(SHARD-GATES)) targets)"; \
 	else \
 	  st=$$?; \
+	  $(MAKE) --no-print-directory gate-times; \
 	  echo "FAILED: $(SHARD-SET) shard $(SHARD)/$(SHARDS) did not complete — targets after the failure never ran,"; \
 	  echo "        so nothing here is evidence the rest of the shard passes."; \
 	  exit $$st; \
@@ -322,6 +362,12 @@ gate-run-ci-shard: $(filter-out $(QUIET-GATES),$(SHARD-GATES))
 	$(call run-quiet,$(SHARD-GATES))
 ci-shard-list:
 	@printf '%s\n' $(SHARD-GATES)
+# The last shard's per-gate seconds, heaviest first, in SHARD-WEIGHTS' format.
+# A prerequisite such as testbin is timed under its own name, once.
+gate-times:
+	@echo "gate times (seconds, this shard):"
+	@if [ -f '$(GATE-TIMES)' ]; then \
+	  awk '{ s[$$1] += $$2 } END { for (g in s) print g, s[g] }' '$(GATE-TIMES)' | sort -k2,2nr -k1,1; fi
 
 # Is THIS working tree covered by a complete gate run? A subset run leaves the
 # receipt absent (the wrapper clears it) and any edit since changes the tree hash.
@@ -427,6 +473,7 @@ fibers:
 	@$(CHEZ) --script test/chez/fibers-pool-test.ss
 	@$(CHEZ) --script test/chez/fibers-io-test.ss
 	@$(CHEZ) --script test/chez/fiber-force-test.ss
+	@$(CHEZ) --script test/chez/collect-safe-syscall-test.ss
 	@$(CHEZ) --script test/chez/fibers-process-io-test.ss
 	@$(CHEZ) --script test/chez/fibers-sm-test.ss
 	@$(CHEZ) --script test/chez/fibers-preempt-test.ss
@@ -766,7 +813,13 @@ footprint: testbin
 # (fragments that cannot go back to the OS), and leaves out the boot image as
 # -Xmx leaves out code (a 96m ceiling holds data beside a 93MB image) --
 # JOLT_MAX_RAM_PERCENTAGE sets the heap ceiling, and a bad value is refused by
-# name. Each mode is its own process, since the policy is per process. The
+# name. The older generations' allowance and the nursery's bound are sized from
+# the program's live set, not one carrying the boot image: data that dies in
+# the oldest generation (a server's sessions) is collected within 64MB of the
+# live set, not the image's size plus it. The churn loop's live reading is its
+# last full collection's, which can land before the window is built and read a
+# few MB, so the bound its nursery is checked against is never under the floor,
+# as the policy's is. Each mode is its own process, since the policy is per process. The
 # ceiling cases run under 196m: the room 256m left beside the 60MB boot image
 # they were sized for, so they stay near the ceiling as the image grows.
 # Recipes run under bash -e (.cache/makes/init.mk), so a capture whose process is
@@ -782,7 +835,7 @@ gcpolicy: testbin
 	 capped=$$(trip JOLT_MAX_NEW_SIZE=24m); \
 	 echo "gcpolicy: churn $$churn (live $$live), light $$light, pinned $$pinned, max-new-size 24m -> $$capped"; \
 	 [ -n "$$churn" ] && [ "$$churn" -gt "$$floor" ] || { echo "FAIL gcpolicy: a churning program kept the $$floor floor"; exit 1; }; \
-	 [ "$$live" -gt 0 ] && [ "$$churn" -le $$((live * 8)) ] || { echo "FAIL gcpolicy: a ~40MB-live loop grew its nursery to $$churn, past 8x its live set $$live (the bound is the live set at the default free ratio, and one checked growth past it reaches 8x)"; exit 1; }; \
+	 [ "$$live" -gt 0 ] && [ "$$churn" -le $$(((live > floor ? live : floor) * 8)) ] || { echo "FAIL gcpolicy: a ~40MB-live loop grew its nursery to $$churn, past 8x its bound, the larger of its live set $$live and the $$floor floor (the bound is the live set at the default free ratio, never under the floor, and one checked growth past it reaches 8x)"; exit 1; }; \
 	 paths=$$(JOLT_NO_USER_DEPS=1 JOLT_MAX_HEAP=off $$j run $$t decide 2>&1 | sed -n 's/^path //p' | paste -sd' ' -); \
 	 echo "gcpolicy: nursery paths (MB) on supplied readings, 64MB live: $$paths"; \
 	 [ "$$paths" = "over-target 16,32,64 paid 16,32,64,128 costlier 16,32,64,128,512,64 big-window 16,32,64,128,512" ] || { echo "FAIL gcpolicy: the live-set bound or the check on growth past it decided differently on the same readings: collection over the target stops at the 64MB bound, a doubling past it that pays is kept, one that costs more jumps once to 8x, then comes back and holds unless that paid"; exit 1; }; \
@@ -820,13 +873,20 @@ gcpolicy: testbin
 	 done; \
 	 set -- $$(JOLT_NO_USER_DEPS=1 $$j run $$t refresh 2>&1 | sed -n 's/^growth //p'); \
 	 echo "gcpolicy: older generations' allowance with ~100MB held $$(($${1:-0} / 1048576))MB, after dropping it and System/gc $$(($${2:-0} / 1048576))MB"; \
-	 [ -n "$${2:-}" ] && [ "$$1" -gt 67108864 ] && [ "$$2" -ge 67108864 ] && [ $$(($$2 * 2)) -lt "$$1" ] || { echo "FAIL gcpolicy: System/gc did not re-measure the live set the older generations' allowance is sized from"; exit 1; }; \
+	 [ -n "$${2:-}" ] && [ "$$1" -gt $$((67108864 + 16777216)) ] && [ "$$2" = 67108864 ] || { echo "FAIL gcpolicy: System/gc did not re-measure the live set the older generations' allowance is sized from"; exit 1; }; \
+	 set -- $$(JOLT_NO_USER_DEPS=1 JOLT_GC_TRIP_BYTES=16777216 $$j run test/gc_old_growth_test.clj 2>&1 | sed -n 's/^allowance //p;s/^sessions //p'); al=$${1:-0}; pk=$${2:-0}; lv=$${3:-0}; \
+	 echo "gcpolicy: sessions that die in the oldest generation, 16MB nursery: allowance $$((al / 1048576))MB, heap peaked $$(((pk - lv) / 1048576))MB over the $$((lv / 1048576))MB live"; \
+	 [ "$$al" = 67108864 ] || { echo "FAIL gcpolicy: a near-empty program's older-generation allowance was $$al, not 64MB: the live set it is sized from counted the boot image, which no collection frees"; exit 1; }; \
+	 [ "$$lv" -gt 0 ] && [ $$((pk - lv)) -le $$((al + 2 * 16777216)) ] || { echo "FAIL gcpolicy: dead sessions in the oldest generation carried the heap $$((pk - lv)) past the live set, more than the allowance plus a nursery and slack (0.8.32 reached 130MB, the boot image's size over)"; exit 1; }; \
 	 st=$$(JOLT_NO_USER_DEPS=1 $$j run $$t startup 2>&1 | sed -n 's/^trip //p'); \
 	 echo "gcpolicy: a sub-millisecond first reading then cheap collections -> nursery $$st"; \
 	 [ "$$st" = "$$floor" ] || { echo "FAIL gcpolicy: one collection right after startup grew the nursery to $${st:-?} (the share must weigh collections by their time, and wait for five)"; exit 1; }; \
 	 set -- $$(JOLT_NO_USER_DEPS=1 JOLT_GC_TRIP_BYTES=16m JOLT_GC_LOG=1 $$j run $$t walk 2>&1 >/dev/null | sed -n 's/^gc: .* heap \([0-9]*\)MB .*/\1/p' | sort -n | sed -n '1p;$$p'); \
 	 echo "gcpolicy: a lazy-seq walk's heap after each collection ranged $${1:-?}MB..$${2:-?}MB"; \
 	 [ -n "$${2:-}" ] && [ $$(($$2 - $$1)) -le 4 ] || { echo "FAIL gcpolicy: the heap after a lazy-seq walk's collections climbed from $${1:-?}MB to $${2:-?}MB: a dead promoted cell is rooting the cells realized after it (nepotism; see sa-collect-young!)"; exit 1; }; \
+	 lg=$$(JOLT_NO_USER_DEPS=1 JOLT_GC_LOG=1 timeout -s KILL 120 $$j run test/gc_log_stderr_test.clj 2>/dev/null | tail -1); \
+	 echo "gcpolicy: JOLT_GC_LOG=1 with four threads writing stderr while they allocate -> $${lg:-hung}"; \
+	 [ "$$lg" = "done 80000" ] || { echo "FAIL gcpolicy: under JOLT_GC_LOG=1 threads writing to stderr hung (the log line waited, inside the collect handler, on an error-port lock a stopped writer held; see gc-log-emit!)"; exit 1; }; \
 	 oh=$$(JOLT_NO_USER_DEPS=1 JOLT_MAX_HEAP=1g JOLT_GC_TIME_LIMIT=0 JOLT_GC_HEAP_FREE_LIMIT=100 $$j run $$t churn 2>&1) || true; \
 	 case "$$oh" in *OutOfMemoryError*"GC overhead limit exceeded"*) ;; *) echo "FAIL gcpolicy: with every collection over the limits, the GC overhead limit did not raise: $$(printf '%s' "$$oh" | head -2)"; exit 1;; esac; \
 	 off=$$(JOLT_NO_USER_DEPS=1 JOLT_MAX_HEAP=1g JOLT_GC_TIME_LIMIT=0 JOLT_GC_HEAP_FREE_LIMIT=100 JOLT_GC_OVERHEAD_LIMIT=off $$j run $$t churn 2>&1 | sed -n 's/^trip //p'); \

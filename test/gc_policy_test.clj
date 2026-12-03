@@ -35,9 +35,9 @@
 ;; For the refresh: a full collection the program asks for measures the live set
 ;; as the policy's own do, so the older generations' allowance afterwards is sized
 ;; from what is live NOW. Held data grows the allowance past its 64MB minimum;
-;; dropped and collected, it shrinks with the live set. It need not land on the
-;; minimum: building the held data can cross the old-generation limit, and a
-;; full collection the policy runs then may raise its growth factor. Before,
+;; dropped and collected, it shrinks with the live set, to the minimum: the live
+;; set is the program's, so with the data gone it is too small for the growth
+;; factor to matter, whatever full collections building the data ran. Before,
 ;; System/gc left the policy's figure where its last own full collection put it.
 (defn- refresh []
   (reset! held (vec (map (fn [i] {:i i :s (str "held-" i)}) (range 600000))))
@@ -80,7 +80,8 @@
 ;; is only ~40 collections long, and it ends wherever the probe stands. Main read
 ;; 84MB, 168MB or 670MB for the same binary (about one run in seven at 670MB,
 ;; which the old "under 512MB" check failed). Here each scenario resets the
-;; policy, takes ~64MB as the live set (so the bound is 64MB) and feeds 120
+;; policy, takes ~64MB as the live set (so the bound is 64MB; the live set is
+;; the program's, so the boot image goes on top of the reading) and feeds 120
 ;; collections whose share of time is a function of the nursery they ran in;
 ;; the path of sizes it leaves is exact. Run with JOLT_MAX_HEAP=off, so the cap
 ;; is the 1GB one on every machine. Interrupts are off while it runs, so no real
@@ -91,7 +92,7 @@
        (set! gc-share-gc 0.0) (set! gc-share-el 0.0) (set! gc-share 0.0) (set! gc-seen 0)
        (set! gc-probe-from #f) (set! gc-probe-jumped? #f) (set! gc-growth-hold #f) (set! gc-hold-n 0)
        (set! gc-hot-at-bound 0) (gc-win-reset!) (sa-gc-trip-bytes! gc-trip-floor)
-       (set! gc-live-after-full live)
+       (set! gc-live-after-full (+ live gc-boot-bytes))
        (let loop ((i 0) (path (list (sa-gc-trip-bytes))))
          (if (= i n)
              (let ((ms (map (lambda (b) (number->string (quotient b 1048576))) (reverse path))))
@@ -159,8 +160,10 @@
   (println "trip" (jolt.host/gc-trip-bytes))
   (when (= mode "churn")
     ;; the live set its bound is sized from, read raw: the bound the policy
-    ;; computes would let a broken bound vouch for itself
-    (println "live" (jolt.host/scheme-eval-string "gc-live-after-full")))
+    ;; computes would let a broken bound vouch for itself. The program's, as the
+    ;; bound takes it: the boot image is no part of it.
+    (println "live" (- (jolt.host/scheme-eval-string "gc-live-after-full")
+                       (jolt.host/static-memory-bytes))))
   (when (= mode "ceiling")
     ;; the high-water mark is of everything Chez holds; the ceiling leaves out
     ;; the boot image, so the peak it is judged against does too

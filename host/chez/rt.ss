@@ -171,6 +171,95 @@
                         (sa-foreign-procedure-blocking name args res)))))
          #'(if (eq? (sa-os-family) 'windows) win unx))))))
 
+;; (jolt-foreign-proc-collect-safe [conv] name '(arg ...) 'res) -> procedure | #f
+;; A libc call that can block: an fsync on a slow disk, a lock wait, a pipe
+;; read, and every call taking a path (open(2) of a FIFO waits for the other
+;; end, and any path call can wait on a network filesystem). Bound plain, such
+;; a call keeps its thread active for the stop-the-world collector while it
+;; waits, so a collection any other thread asks for waits with it, and every
+;; thread stops. Collect-safe is the fix, with two costs this macro pays so its
+;; callers don't have to:
+;;
+;; Nothing C reads or writes may move during the call, and Chez refuses a
+;; `string` argument outright (the copy it makes is movable). Two argument
+;; kinds stand in for the pointer types:
+;;   cstring  a string (or #f, NULL) C reads, passed as an immobile UTF-8 copy
+;;   buf      a bytevector (or #f) C reads or writes, passed as an immobile
+;;            copy that is copied back into the caller's bytevector afterwards
+;; Both copies are kept live across the call.
+;;
+;; And errno: the thread rejoins a collection in progress on its way back, and
+;; that runs libc code that can overwrite errno before io-call+errno reads it
+;; (#1529 is the same loss on the allocation path). So the call is bound
+;; __errno, which captures errno as C returns, and the value is stored back
+;; into the thread's errno before anything else runs.
+;;
+;; CONV is an optional (__varargs_after n). The Windows branch is a plain call,
+;; as jolt-foreign-proc-safe's is.
+(define (jolt-immobile-buf bv)
+  (if (bytevector? bv)
+      (let ((out (make-immobile-bytevector (bytevector-length bv))))
+        (bytevector-copy! bv 0 out 0 (bytevector-length bv))
+        out)
+      bv))
+(define (jolt-immobile-buf-back! tmp bv)
+  (when (bytevector? bv) (bytevector-copy! tmp 0 bv 0 (bytevector-length bv))))
+(define (jolt-errno-restore! e)
+  (let ((loc (and io-errno-loc (io-errno-loc))))
+    (when loc (sa-foreign-set! 'int loc 0 e))))
+(define-syntax jolt-foreign-proc-collect-safe
+  (lambda (x)
+    (define (kind a) (let ((d (syntax->datum a))) (and (memq d '(cstring buf)) d)))
+    (define (build convs name args res)
+      (with-syntax (((t ...) (generate-temporaries args))
+                    ((c ...) (generate-temporaries args))
+                    ((ct ...) (map (lambda (a) (if (kind a) #'u8* a)) args))
+                    ((conv ...) convs)
+                    (name name)
+                    (res res))
+        (with-syntax (((cv ...) (map (lambda (a t)
+                                       (case (kind a)
+                                         ((cstring) #`(sa-immobile-cstring #,t))
+                                         ((buf) #`(jolt-immobile-buf #,t))
+                                         (else t)))
+                                     args #'(t ...)))
+                      ((after ...) (let loop ((as args) (ts #'(t ...)) (cs #'(c ...)))
+                                     (if (null? as)
+                                         '()
+                                         (let ((rest (loop (cdr as) (cdr ts) (cdr cs))))
+                                           (case (kind (car as))
+                                             ((cstring) (cons #`(keep-live #,(car cs)) rest))
+                                             ((buf) (cons #`(jolt-immobile-buf-back! #,(car cs) #,(car ts)) rest))
+                                             (else rest)))))))
+          #'(if (eq? (sa-os-family) 'windows)
+                (let ((f (guard (e (#t #f))
+                           (sa-load-shared-object #f)
+                           (and (sa-foreign-entry? name)
+                                (sa-foreign-procedure-runtime name '(ct ...) 'res #f)))))
+                  (and f
+                       (lambda (t ...)
+                         (let ((c cv) ...)
+                           (let ((r (f c ...)))
+                             after ...
+                             r)))))
+                (let ((f (guard (e (#t #f))
+                           (sa-load-shared-object #f)
+                           (and (sa-foreign-entry? name)
+                                (sa-foreign-procedure-native-error
+                                 __errno (__collect_safe conv ...) name (ct ...) res)))))
+                  (and f
+                       (lambda (t ...)
+                         (let ((c cv) ...)
+                           (let-values (((r err) (f c ...)))
+                             (jolt-errno-restore! err)
+                             after ...
+                             r)))))))))
+    (syntax-case x (quote)
+      ((_ name (quote (a ...)) (quote res))
+       (build '() #'name #'(a ...) #'res))
+      ((_ conv name (quote (a ...)) (quote res))
+       (build (list #'conv) #'name #'(a ...) #'res)))))
+
 ;; --- the process's output streams ---------------------------------------------
 ;; On the JVM, System.out and System.err are PrintStreams, and a PrintStream never
 ;; throws: when the descriptor stops taking output (the reader of the pipe went
@@ -1171,11 +1260,13 @@
         (max gc-room-min (quotient (max 0 (- c (sa-bytes-allocated))) 4))
         gc-trip-cap)))
 (define (gc-max-trip) (min gc-trip-cap (gc-room-cap)))
-;; The footprint bound: live * P/(100-P), within [floor, cap].
+;; The footprint bound: live * P/(100-P), within [floor, cap]. Live is the
+;; program's, without the boot image (gc-old-growth-limit says why): with it a
+;; 4MB-live program's bound was ~90MB rather than the floor.
 (define (gc-trip-limit)
   (min (gc-max-trip)
        (max gc-trip-floor
-            (quotient (* gc-live-after-full gc-free-ratio) (- 100 gc-free-ratio)))))
+            (quotient (* (gc-heap-bytes gc-live-after-full) gc-free-ratio) (- 100 gc-free-ratio)))))
 ;; Growth past the bound is a bet that a bigger window lets more die young, and
 ;; it does not always pay: a program whose working set spans the window copies
 ;; more the bigger it is (writ's prover: 10.6ms a young collection at 256MB, 105ms
@@ -1291,8 +1382,21 @@
 ;; How far the heap may grow past the live set before the older generations are
 ;; collected: garbage promoted before then stays, so work that holds nothing can
 ;; raise the footprint by up to this (jolt.host/gc-old-growth-bytes).
+;;
+;; "Live" here is the program's: the boot image (gc-boot-bytes) is in Chez's
+;; reading but is static, so no collection frees or copies any of it, and the
+;; ceiling already leaves it out. Counted, it made the allowance the image's
+;; size plus the program's live set rather than max(live, 64MB): ~90MB for a
+;; 4MB-live `jolt -e`, more for a built app with a larger image. A server whose
+;; sessions and caches outlive a few young collections -- most of them, at a
+;; health check's allocation rate -- promoted them, and they piled up dead in
+;; the oldest generation by that much before anything collected it (a 37MB-live
+;; request loop held 108MB of it, reaching 162MB). The limit is still compared
+;; against the raw reading, so the image is added back once.
 (define (gc-old-growth-limit live)
-  (max (exact (floor (* gc-old-factor live))) (+ live (* 64 1024 1024))))
+  (let ((own (gc-heap-bytes live)))
+    (+ gc-boot-bytes
+       (max (exact (floor (* gc-old-factor own))) (+ own (* 64 1024 1024))))))
 (define (gc-old-growth-bytes) (- (gc-old-growth-limit gc-live-after-full) gc-live-after-full))
 (define (gc-collect-old-when-grown! collect-full!)
   (let ((live gc-live-after-full))
@@ -1320,11 +1424,32 @@
 ;; it leaves,
 ;; and whether the policy collected everything
 ;; (grown: the heap passed twice the live set; ceiling: it passed the soft limit).
+;;
+;; The line goes to descriptor 2 with one write(2), not through
+;; current-error-port. This runs in the collect handler, which holds Chez's
+;; thread mutex with every other thread stopped, and the error port takes a lock
+;; of its own on each write (jolt-make-failsafe-port's mutex, or the console
+;; port's). A thread stopped inside a stderr write -- a logger, any println to
+;; *err* -- holds that lock and cannot release it until the collection ends, so
+;; the handler waited on it for good: one core spinning in the contended
+;; acquire's sched_yield, every other thread blocked, SIGTERM ignored. A web app
+;; that logged each request stopped answering within seconds under load. A
+;; complete line per write lands between other writers' lines, since the error
+;; port flushes at each newline; without a write entry the port is the fallback.
 (define gc-log? #f)
+(define gc-log-c-write
+  (or (jolt-foreign-proc-safe "write" '(int u8* size_t) 'ssize_t)
+      (jolt-foreign-proc-safe "_write" '(int u8* unsigned-32) 'int)))
+(define (gc-log-emit! line)
+  (let ((w gc-log-c-write))
+    (if w
+        (let ((bv (string->utf8 line)))
+          (guard (e (#t #f)) (w 2 bv (bytevector-length bv))))
+        (display line (current-error-port)))))
 (define (gc-log-line gc-ns elapsed-ns)
   (let ((mb (lambda (b) (quotient b (* 1024 1024)))))
-    (fprintf (current-error-port)
-             "gc: ~ams (~a% of ~ams) heap ~aMB total ~aMB peak ~aMB live-after-full ~aMB trip ~aMB~a\n"
+    (gc-log-emit!
+     (format "gc: ~ams (~a% of ~ams) heap ~aMB total ~aMB peak ~aMB live-after-full ~aMB trip ~aMB~a\n"
              (quotient gc-ns 1000000)
              (if (> elapsed-ns 0) (quotient (* 100 gc-ns) elapsed-ns) 0)
              (quotient elapsed-ns 1000000)
@@ -1332,7 +1457,7 @@
              (mb (gc-heap-bytes gc-live-after-full)) (mb (sa-gc-trip-bytes))
              (if gc-full-this-time
                  (format " full:~a ~ams old-x~a" gc-full-this-time gc-full-ms-this-time gc-old-factor)
-                 ""))))
+                 "")))))
 
 ;; Run THUNK with the nursery at least BYTES, the floor restored after: for a
 ;; phase known to churn before the average has seen it (the build's back end).
