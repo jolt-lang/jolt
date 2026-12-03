@@ -2004,8 +2004,8 @@
     ;; every defrecord gets a static create(map) on the JVM — it is what the
     ;; #ns.Rec{…} literal is read through, positionally or by key.
     ;;
-    ;; class-statics-merge! and not register-class-statics!: this runs when USER
-    ;; code defines a record, not at boot, and register-class-statics! also
+    ;; user-type-statics-merge! and not register-class-statics!: this runs when
+    ;; USER code defines a record, not at boot, and register-class-statics! also
     ;; records the class in host-class-statics-tbl — "the runtime provides this
     ;; class", the table runtime-provides-class? answers from. A record's tag is
     ;; not the runtime's: register-class-provider! runs at deps time, before any
@@ -2016,7 +2016,7 @@
           (shape (hashtable-ref chez-record-shapes-tbl
                                 (string-append (chez-current-ns) "/->" (symbol-t-name name-sym)) #f)))
       (when (and ctor shape)
-        (class-statics-merge! tag
+        (user-type-statics-merge! tag
           (list (cons "create"
                       (lambda (m)
                         ;; declared fields positionally, anything else assoc'd on —

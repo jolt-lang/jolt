@@ -1258,6 +1258,10 @@
      (list (jolt-throwable-message obj)))
     ((string=? name "toString") (list (jolt-throwable-tostring obj)))
     ((string=? name "getCause") (list (throwable-cause obj)))
+    ;; IExceptionInfo.getData: what ex-data reads, on the classes that have it
+    ((and (string=? name "getData") (null? args) (jolt-ex-info-record? obj)
+          (exception-isa? (jolt-ex-info-record-class-name obj) "clojure.lang.IExceptionInfo"))
+     (list (jolt-ex-info-record-data obj)))
     ((and (string=? name "initCause") (pair? args) (null? (cdr args)))
      (list (throwable-init-cause! obj (car args))))
     ;; java.sql.SQLException chaining — jolt throwables don't chain.

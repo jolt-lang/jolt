@@ -6,7 +6,8 @@
   (:require [jolt.host :refer [resolve-global resolve-class-hint host-class-name?
                                namespace-for ns-shaped-name? late-bound-namespace?
                                allow-unresolved-vars? compile-ns invoke-rewriter
-                               form-sym? form-sym-name form-sym-meta]]
+                               form-sym? form-sym-name form-sym-meta
+                               deftype-ctor-class]]
             [jolt.analyzer.diagnostics :refer [analysis-error]]))
 
 ;; A `.-field` head: `(.-field target)` is field access (the dash signals field
@@ -101,9 +102,15 @@
 ;; A registered class wins over the shape: (defrecord point [x]) makes
 ;; `point/create` a static call however lowercase the name, as the JVM's
 ;; macroexpand1 finds the class before resolveIn ever runs.
+;; A bare name a deftype or defrecord of THIS namespace defines is that type,
+;; its "ns.Name" tag, as a bare (Name. …) is (analyze-ctor): R/create in the
+;; ns that defined R is that R's, whichever other R was defined since, and a
+;; record named like a host class (Date) keeps its statics apart from it.
 (defn static-class-ns [ctx ns nm]
-  (let [target (namespace-for ctx ns)]
+  (let [target (namespace-for ctx ns)
+        own (deftype-ctor-class ctx ns)]
     (cond
+      own own
       (host-class-name? ns) ns
       (and (ns-shaped-name? ns) (not target))
         (analysis-error :analyze/unknown-namespace

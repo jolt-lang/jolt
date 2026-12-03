@@ -101,7 +101,7 @@
   {:suite "reflect-member-model" :expr "(try (.getMethod Math \"nope\" nil) (catch NoSuchMethodException _ :nsm))" :expected ":nsm"}
   {:suite "reflect-member-model" :expr "(do (defrecord RC [a b]) (.getParameterCount (.getConstructor RC (into-array Class [Object Object]))))" :expected "2"}
   {:suite "reflect-member-model" :expr "(.invoke (.getMethod Math \"floor\" nil) nil (into-array Object [2.7]))" :expected "2.0"}
-  {:suite "reflect-member-model" :expr "(do (defprotocol PA (pa [this])) (defprotocol PB (pb [this])) (deftype TT [] PA (pa [_] 1) PB (pb [_] 2)) (count (.getMethods TT)))" :expected "2"}
+  {:suite "reflect-member-model" :expr "(do (defprotocol PA (pa [this])) (defprotocol PB (pb [this])) (deftype TT [] PA (pa [_] 1) PB (pb [_] 2)) (sort (remove #{\"equals\" \"getClass\" \"hashCode\" \"notify\" \"notifyAll\" \"toString\" \"wait\"} (map #(.getName %) (.getMethods TT)))))" :expected "(\"getBasis\" \"pa\" \"pb\")"}
   {:suite "reflect-member-model" :expr "(do (defrecord RR [a b]) (mapv (fn [f] (.getName f)) (.getDeclaredFields RR)))" :expected "[\"a\" \"b\"]"}
   {:suite "reflect-member-model" :expr "(do (defrecord RS [a]) (.getName (.getDeclaredField RS \"a\")))" :expected "\"a\""}
   {:suite "reflect-member-model" :expr "(do (defrecord RT [a]) (= (.getName (.getField RT \"a\")) (.getName (.getDeclaredField RT \"a\"))))" :expected "true"}
@@ -4086,10 +4086,11 @@
   {:suite "records" :label "an inline declaration survives a later extend"
    :expr "(do (defprotocol MemoR (mr [_])) (deftype MemoV [] MemoR (mr [_] :inline)) (let [before (instance? user.MemoR (->MemoV))] (extend-type MemoV MemoR (mr [_] :extended)) [before (instance? user.MemoR (->MemoV)) (satisfies? MemoR (->MemoV)) (mr (->MemoV))]))"
    :expected "[true true true :extended]"}
-  ;; neither bookkeeping mark is a member of the class
+  ;; neither bookkeeping mark is a member of the class (getBasis is: every
+  ;; deftype declares it on the JVM)
   {:suite "records" :label "the extend/inline marks are not reflected methods"
    :expr "(do (defprotocol MemoS (ms [_])) (deftype MemoW [] MemoS (ms [_] 1)) (deftype MemoX []) (extend-type MemoX MemoS (ms [_] 2)) [(sort (map #(.getName %) (.getDeclaredMethods (class (->MemoW))))) (sort (map #(.getName %) (.getDeclaredMethods (class (->MemoX)))))])"
-   :expected "[(\"ms\") ()]"}
+   :expected "[(\"getBasis\" \"ms\") (\"getBasis\")]"}
 
   ;; apply on a deftype/record/reify that implements clojure.lang.IFn goes
   ;; through its OWN applyTo, as it does on the JVM for every IFn that is not an

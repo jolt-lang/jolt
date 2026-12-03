@@ -1117,7 +1117,7 @@
     (for-each (lambda (e) (hashtable-set! h (car e) (mask (cdr e))))
       '(("length" 0) ("charAt" 1) ("toString" 0) ("indexOf" 1 2) ("startsWith" 1 2)
         ("hashCode" 0) ("toLowerCase" 0 1) ("toUpperCase" 0 1) ("trim" 0)
-        ("isEmpty" 0) ("isBlank" 0) ("repeat" 1) ("codePointAt" 1)
+        ("isEmpty" 0) ("isBlank" 0) ("repeat" 1) ("formatted" 1) ("codePointAt" 1)
         ("codePointBefore" 1) ("codePointCount" 2) ("offsetByCodePoints" 2)
         ("chars" 0) ("codePoints" 0)
         ("substring" 1 2) ("lastIndexOf" 1 2) ("endsWith" 1) ("contains" 1)
@@ -1181,6 +1181,9 @@
     ((string=? method "isEmpty") (fx=? (string-length s) 0))
     ((string=? method "isBlank") (jolt-str-blank? s))
     ((string=? method "repeat") (jolt-str-repeat s (arg 0)))
+    ;; formatted(Object...) is String.format with this string as the format; the
+    ;; one argument is the varargs array, which jvm-format-string splats
+    ((string=? method "formatted") (jvm-format-string s rest))
     ((string=? method "codePointAt") (jolt-str-code-point-at s (arg 0)))
     ((string=? method "codePointBefore")
      (let ((j (- (jolt->idx (arg 0)) 1)) (n (string-length s)))

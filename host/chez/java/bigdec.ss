@@ -238,12 +238,19 @@
 ;; the rounding mode: an integer part of more than p digits keeps only p of
 ;; them, and is "Division impossible" when that drops a nonzero digit; padding
 ;; toward the preferred scale stops at p digits.
-(define (jbd-int-quot a b)
+(define (jbd-int-quot a b) (jbd-int-quot/mc a b (jbd-math-context) #f))
+;; The engine. MC is the bound *math-context* quot honours, or #f; METHOD? is a
+;; call of the BigDecimal method itself (divideToIntegralValue, remainder), which
+;; takes no *math-context* and words a zero divisor as BigDecimal.divide does
+;; rather than as clojure.lang.Numbers' quot.
+(define (jbd-int-quot/mc a b mc method?)
   (when (= 0 (jbigdec-unscaled b))
-    (jolt-throw (jolt-host-throwable "java.lang.ArithmeticException" "Divide by zero")))
+    (jolt-throw (jolt-host-throwable "java.lang.ArithmeticException"
+                  (cond ((not method?) "Divide by zero")
+                        ((= 0 (jbigdec-unscaled a)) "Division undefined")
+                        (else "Division by zero")))))
   (let-values (((ua ub s) (jbd-align a b)))
     (let* ((q (quotient ua ub)) (pref (- (jbigdec-scale a) (jbigdec-scale b)))
-           (mc (jbd-math-context))
            (p (and mc (jbd-mc-precision mc))))
       (cond
         ((= q 0) (make-jbigdec 0 pref))
@@ -768,7 +775,11 @@
    (cons "subtract" (lambda (b x . mc) (jbd-mc-round (jbd2- b (jbd-coerce x)))))
    (cons "multiply" (lambda (b x . mc) (jbd-mc-round (jbd2* b (jbd-coerce x)))))
    (cons "divide" (lambda (b . args) (jbd-divide b args)))
-   (cons "remainder" (lambda (b x . mc) (jbd-int-rem b (jbd-coerce x))))
+   ;; quot's own engine, as the methods themselves run it: no *math-context*
+   (cons "remainder" (lambda (b x . mc)
+                       (let ((x (jbd-coerce x)))
+                         (jbd2- b (jbd2* (jbd-int-quot/mc b x #f #t) x)))))
+   (cons "divideToIntegralValue" (lambda (b x) (jbd-int-quot/mc b (jbd-own-arg x) #f #t)))
    (cons "pow"
          (lambda (b n . mc)
            (let ((k (jnum->exact n)))

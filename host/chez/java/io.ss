@@ -2009,20 +2009,71 @@
     (and (> (vector-length st) 1)
          (let ((h (vector-ref st 1))) (and (not (jolt-nil? h)) h)))))
 (define-jhost-tag-pred (url-jhost? t) (string=? t "url"))
-;; The path component: the spec without its scheme, and without an authority when
-;; one is present. "https://example.com/a.html" -> "/a.html", "file:/a/b" -> "/a/b"
-;; (a file: URL keeps giving the filesystem path callers read it for).
-(define (url-path spec)
-  (let* ((i (let loop ((j 0)) (cond ((>= j (string-length spec)) #f)
-                                    ((char=? (string-ref spec j) #\:) j)
-                                    (else (loop (+ j 1))))))
-         (rest (if i (substring spec (+ i 1) (string-length spec)) spec)))
-    (if (and (>= (string-length rest) 2) (string=? (substring rest 0 2) "//"))
-        (let loop ((j 2))
-          (cond ((>= j (string-length rest)) "")
-                ((char=? (string-ref rest j) #\/) (substring rest j (string-length rest)))
-                (else (loop (+ j 1)))))
-        rest)))
+;; A spec's components, as URLStreamHandler.parseURL splits them: the ref after
+;; the first #, then, past the scheme, an authority when the rest starts with
+;; "//" (up to the next / or ?), the path, and the query after the first ?.
+;; Answers #(authority path query ref), each part #f when the spec has none.
+;; "http://x.com/a?b=1#c" -> #("x.com" "/a" "b=1" "c"); "file:/a/b" ->
+;; #(#f "/a/b" #f #f), so a file: URL keeps giving the filesystem path callers
+;; read it for.
+(define (url-index-of s ch from)
+  (let loop ((j from))
+    (cond ((>= j (string-length s)) #f)
+          ((char=? (string-ref s j) ch) j)
+          (else (loop (+ j 1))))))
+(define (url-parts spec)
+  (let* ((i (url-index-of spec #\: 0))
+         (rest (if i (substring spec (+ i 1) (string-length spec)) spec))
+         (h (url-index-of rest #\# 0))
+         (ref (and h (substring rest (+ h 1) (string-length rest))))
+         (rest (if h (substring rest 0 h) rest))
+         (auth? (and (>= (string-length rest) 2) (string=? (substring rest 0 2) "//")))
+         (aend (and auth?
+                    (let loop ((j 2))
+                      (cond ((>= j (string-length rest)) j)
+                            ((memv (string-ref rest j) '(#\/ #\?)) j)
+                            (else (loop (+ j 1)))))))
+         (authority (and auth? (substring rest 2 aend)))
+         (pq (if auth? (substring rest aend (string-length rest)) rest))
+         (q (url-index-of pq #\? 0)))
+    (vector authority
+            (if q (substring pq 0 q) pq)
+            (and q (substring pq (+ q 1) (string-length pq)))
+            ref)))
+(define (url-path spec) (vector-ref (url-parts spec) 1))
+;; getFile is the path with its query
+(define (url-file spec)
+  (let ((p (url-parts spec)))
+    (if (vector-ref p 2) (string-append (vector-ref p 1) "?" (vector-ref p 2)) (vector-ref p 1))))
+;; The authority's pieces: user info before the last @, then the host and the
+;; port after its colon (past the ] of an IPv6 literal). No port is -1.
+(define (url-user-info spec)
+  (let ((a (vector-ref (url-parts spec) 0)))
+    (or (and a (let loop ((j (- (string-length a) 1)))
+                 (cond ((< j 0) #f)
+                       ((char=? (string-ref a j) #\@) (substring a 0 j))
+                       (else (loop (- j 1))))))
+        jolt-nil)))
+(define (url-host-port spec)
+  (let* ((a (or (vector-ref (url-parts spec) 0) ""))
+         (at (let loop ((j (- (string-length a) 1)))
+               (cond ((< j 0) #f) ((char=? (string-ref a j) #\@) j) (else (loop (- j 1))))))
+         (hp (if at (substring a (+ at 1) (string-length a)) a))
+         (c (url-index-of hp #\: (or (and (> (string-length hp) 0)
+                                          (char=? (string-ref hp 0) #\[)
+                                          (url-index-of hp #\] 0))
+                                     0))))
+    (if c
+        (values (substring hp 0 c)
+                (let ((n (string->number (substring hp (+ c 1) (string-length hp)) 10)))
+                  (if (and n (exact? n) (integer? n)) n -1)))
+        (values hp -1))))
+(define (url-default-port spec)
+  (let ((proto (url-protocol spec)))
+    (cond ((string=? proto "http") 80)
+          ((string=? proto "https") 443)
+          ((string=? proto "ftp") 21)
+          (else -1))))
 ;; The filesystem path a URL names for WRITING. Reading a URL is broad — a stream
 ;; handler decides, and url-content knows several protocols — but there is nowhere
 ;; to write anything except a file: one, so every other protocol is the JVM's
@@ -2036,17 +2087,6 @@
         (throw-jvm (quote IllegalArgumentException)
                    (string-append "Can not write to non-file URL <" spec ">")))))
 
-(define (url-authority spec)
-  (let* ((i (let loop ((j 0)) (cond ((>= j (string-length spec)) #f)
-                                    ((char=? (string-ref spec j) #\:) j)
-                                    (else (loop (+ j 1))))))
-         (rest (if i (substring spec (+ i 1) (string-length spec)) spec)))
-    (if (and (>= (string-length rest) 2) (string=? (substring rest 0 2) "//"))
-        (let loop ((j 2))
-          (cond ((>= j (string-length rest)) (substring rest 2 (string-length rest)))
-                ((char=? (string-ref rest j) #\/) (substring rest 2 j))
-                (else (loop (+ j 1)))))
-        "")))
 (define (url-protocol spec)
   (let ((i (let loop ((j 0)) (cond ((>= j (string-length spec)) #f)
                                    ((char=? (string-ref spec j) #\:) j) (else (loop (+ j 1)))))))
@@ -2279,8 +2319,14 @@
         (cons "hashCode"       (lambda (self) (java-string-hashcode (url-spec self))))
         (cons "getProtocol"    (lambda (self) (url-protocol (url-spec self))))
         (cons "getPath"        (lambda (self) (url-path (url-spec self))))
-        (cons "getFile"        (lambda (self) (url-path (url-spec self))))
-        (cons "getHost"        (lambda (self) (url-authority (url-spec self))))
+        (cons "getFile"        (lambda (self) (url-file (url-spec self))))
+        (cons "getQuery"       (lambda (self) (or (vector-ref (url-parts (url-spec self)) 2) jolt-nil)))
+        (cons "getRef"         (lambda (self) (or (vector-ref (url-parts (url-spec self)) 3) jolt-nil)))
+        (cons "getAuthority"   (lambda (self) (or (vector-ref (url-parts (url-spec self)) 0) jolt-nil)))
+        (cons "getUserInfo"    (lambda (self) (url-user-info (url-spec self))))
+        (cons "getHost"        (lambda (self) (let-values (((h p) (url-host-port (url-spec self)))) h)))
+        (cons "getPort"        (lambda (self) (let-values (((h p) (url-host-port (url-spec self)))) p)))
+        (cons "getDefaultPort" (lambda (self) (url-default-port (url-spec self))))
         (cons "getName"        (lambda (self) (path-last-segment (url-path (url-spec self)))))
         ;; openStream / io/input-stream: a URL built with a stream handler reads
         ;; through it; a file: URL reads its target from disk; a URL of any other
