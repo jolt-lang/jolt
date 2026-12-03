@@ -3874,17 +3874,13 @@
   (apply host-new (if (jclass? cls) (jclass-name cls) (jolt-str-render-one cls)) args))
 ;; clojure.lang.Var / Symbol / Keyword statics — all four used to raise "No
 ;; dependency provides", and typedclojure gensyms every fresh type variable
-;; through Symbol/intern. Var.find is find-var plus the JVM's missing-namespace
-;; error (find-var answers nil for any missing cell); Var.intern is spelled out
+;; through Symbol/intern. Var.find is find-var, missing-namespace error
+;; included; Var.intern is spelled out
 ;; below, where it parts ways with clojure.core/intern. Symbol.intern / create are `symbol` (the first slash
 ;; splits the namespace); Keyword.intern is `keyword`; Keyword.find answers only
 ;; a keyword the intern table already holds, nil otherwise, as on the JVM.
 (register-class-statics! "clojure.lang.Var"
-  (list (cons "find" (lambda (sym)
-          (let ((sns (symbol-t-ns sym)))
-            (if (and (string? sns) (not (ns-lookup sns)))
-                (throw-jvm (quote IllegalArgumentException) (string-append "No such namespace: " sns))
-                (jolt-find-var sym)))))
+  (list (cons "find" (lambda (sym) (jolt-find-var sym)))
         ;; Var.intern is NOT clojure.core/intern: the two-argument overload takes a
         ;; symbol and findOrCreates the namespace, where clojure.core/intern raises
         ;; on a missing one; and only the Namespace overload takes a root, so a
@@ -4852,9 +4848,19 @@
 ;; them) were most of its cost for a vector.
 (define-syntax shim-nth-native?
   (syntax-rules () ((_ c) (or (pvec? c) (string? c) (cseq? c) (jolt-nil? c)))))
+;; An index outside a List is List.get's refusal, which names the index and
+;; length; the seq walk's own refusal is RT.nthFrom's bare one.
+(define (al-nth coll i)
+  (let* ((ls (al->list coll)) (n (length ls)))
+    (if (and (fixnum? i) (or (fx<? i 0) (fx>=? i n)))
+        (throw-jvm 'IndexOutOfBoundsException
+                   (string-append "Index " (number->string i) " out of bounds for length " (number->string n)))
+        (%shim-nth (list->cseq ls) i))))
 (set! jolt-nth
   (case-lambda
-    ((coll i) (if (shim-nth-native? coll) (%shim-nth coll i) (%shim-nth (shim-nth-target coll) i)))
+    ((coll i) (cond ((shim-nth-native? coll) (%shim-nth coll i))
+                    ((al-family? coll) (al-nth coll i))
+                    (else (%shim-nth (shim-nth-target coll) i))))
     ((coll i d) (if (shim-nth-native? coll) (%shim-nth coll i d) (%shim-nth (shim-nth-target coll) i d)))))
 (def-var! "clojure.core" "nth" jolt-nth)
 

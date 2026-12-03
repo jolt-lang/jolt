@@ -47,7 +47,7 @@
        (throw (jolt.host/throwable "java.lang.ArithmeticException" "integer overflow")))
      (when (or (< s 0) (< e s) (< (count v) e))
        (throw (jolt.host/throwable "java.lang.IndexOutOfBoundsException"
-                                    (str "subvec index out of range: " s " " e))))
+                                    nil)))
      ;; O(log n) structural slice, stamped as the JVM's SubVector class for a
      ;; non-empty range (as-subvec — a fresh nil-meta view, so the stamp also
      ;; sheds any metadata a full-range identity return would carry; an empty
