@@ -483,7 +483,7 @@
 (set! jolt-bigint
   (lambda (x)
     (if (jbigdec? x)
-        (truncate (/ (jbigdec-unscaled x) (expt 10 (jbigdec-scale x))))
+        (jbd->integer x)
         (%jbd-prev-bigint x))))
 (def-var! "clojure.core" "bigint" jolt-bigint)
 (def-var! "clojure.core" "biginteger" jolt-bigint)
