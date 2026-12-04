@@ -1824,9 +1824,7 @@
 ;; runnable but got no CPU is the OS's doing on a loaded machine, not the
 ;; program's. probe-ms/probe-cpu are the thread's CPU time when the stall was
 ;; first seen, so the CPU it used over the stall can be measured.
-(define (jolt-fiber-gc-ms)
-  (let ((t (sstats-gc-real (statistics))))
-    (+ (* 1000 (time-second t)) (quotient (time-nanosecond t) 1000000))))
+(define (jolt-fiber-gc-ms) (quotient (vector-ref (sa-stats) 4) 1000000))
 (define (jolt-fiber-watchdog-sample! state threshold)
   (let ((v jolt-fiber-carriers) (now (jolt-fiber-now-ms)))
     (if (not v)

@@ -20,12 +20,7 @@
 ;; gettid is in glibc from 2.30 only; older ones (the manylinux floor) take the
 ;; raw syscall, whose number is per architecture
 (define (linux-gettid-nr)
-  (let ((m (symbol->string (machine-type))))
-    (define (has? sub)
-      (let ((n (string-length m)) (k (string-length sub)))
-        (let loop ((i 0)) (and (<= (+ i k) n) (or (string=? (substring m i (+ i k)) sub) (loop (+ i 1)))))))
-    (cond ((has? "a6") 186) ((or (has? "arm64") (has? "rv64")) 178)
-          ((or (has? "i3") (has? "arm32")) 224) (else #f))))
+  (case (sa-arch) ((x86-64) 186) ((arm64) 178) ((i386) 224) (else #f)))
 (define (jolt-os-thread-handle)
   (guard (e (#t #f))
     (case (sa-os-family)
@@ -38,22 +33,22 @@
 (define (jolt-os-thread-release! h)
   (guard (e (#t (void)))
     (when (and h (eq? (sa-os-family) 'macos) c-mach-port-deallocate (sa-foreign-entry? "mach_task_self_"))
-      (c-mach-port-deallocate (foreign-ref 'unsigned-32 (foreign-entry "mach_task_self_") 0) h))))
+      (c-mach-port-deallocate (sa-foreign-ref 'unsigned-32 (sa-foreign-entry-address "mach_task_self_") 0) h))))
 ;; thread_basic_info is ten integers: user and system time as (seconds,
 ;; microseconds) pairs, cpu_usage, policy, run_state, flags, suspend_count,
 ;; sleep_time. THREAD_BASIC_INFO is flavor 3; run_state 1 is running or
 ;; runnable, 3 waiting, 4 waiting uninterruptibly.
 (define (mach-thread-probe h)
-  (let ((buf (foreign-alloc 44)))
-    (foreign-set! 'integer-32 buf 40 10)
+  (let ((buf (sa-foreign-alloc 44)))
+    (sa-foreign-set! 'integer-32 buf 40 10)
     (let ((rc (guard (e (#t -1)) (c-mach-thread-info h 3 buf (+ buf 40)))))
       (let-values (((st cpu)
                     (if (eqv? rc 0)
-                        (let ((i (lambda (k) (foreign-ref 'integer-32 buf (* 4 k)))))
+                        (let ((i (lambda (k) (sa-foreign-ref 'integer-32 buf (* 4 k)))))
                           (values (case (i 6) ((1) 'runnable) ((3 4) 'blocked) (else #f))
                                   (+ (* 1000 (+ (i 0) (i 2))) (quotient (+ (i 1) (i 3)) 1000))))
                         (values #f #f))))
-        (foreign-free buf)
+        (sa-foreign-free buf)
         (values st cpu)))))
 ;; /proc/self/task/<tid>/stat: the state letter is the first field after the
 ;; parenthesized name, utime and stime the 12th and 13th after it, in clock ticks
