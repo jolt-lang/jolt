@@ -9,6 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`jolt -A:alias build` reads the alias's `:jolt/build`.** An alias such as
+  `:release {:jolt/build {:opt true :closed-world true}}` was ignored, so the
+  release profile built as a plain binary, three times the size, without a
+  warning. The selected aliases' `:jolt/build` now merges over the project's,
+  appending `:embed`, `:include` and `:exclude-resources`. An alias's
+  `:jolt/tree-shake {:allow-dynamic […]}` counts too.
+
+- **Closed-world builds of ring apps are no longer refused.** ring-core's
+  cookies extend a protocol to Joda-Time's classes through `eval` of a quoted
+  form when the namespace loads, behind a `Class/forName` guard. The tree shake
+  saw the `eval` and refused every app that used ring's cookie middleware. An
+  `eval` of a quoted form at load time is now compiled in place, which is the
+  same program: it runs in the namespace being loaded, outside any fn body, in
+  a top-level form that does not rebind or read `*ns*`. A refusal caused by a
+  top-level form now names that form's namespace instead of printing `<form>`.
+
 - **A large app's boot no longer needs one multi-MB buffer.** `jolt build`
   ended a vfasl boot segment every 256KB of runtime source but never inside
   the app, so a closed-world app was one boot entry. Its decompressed image
@@ -30,6 +46,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   form".
 
 ### Performance
+
+- **A built app's defs no longer carry a setter closure each.** `jolt build`
+  registers a linked app def without its `(lambda (v) (set! jv$… v))`; a root
+  write (`alter-var-root`, `with-redefs`, a re-def) reaches the top-level
+  binding through `set-top-level-value!` instead. On a closed-world ring app
+  (chequer, 3761 defs) the binary is 190KB smaller and the static heap 0.8MB.
 
 - **Closed-world builds drop the host Scheme the program never reaches.**
   `jolt build --closed-world` already shook `clojure.core`. When that shake
@@ -122,12 +144,6 @@ JDK and compare scale; `=` and `hash` still compare by value.
   is about 125KB compressed.
 
 ### Performance
-
-- **A built app's defs no longer carry a setter closure each.** `jolt build`
-  registers a linked app def without its `(lambda (v) (set! jv$… v))`; a root
-  write (`alter-var-root`, `with-redefs`, a re-def) reaches the top-level
-  binding through `set-top-level-value!` instead. On a closed-world ring app
-  (chequer, 3761 defs) the binary is 190KB smaller and the static heap 0.8MB.
 
 - **`FileChannel.force` on a fiber parks instead of holding its carrier.** The
   `fsync` runs on a helper thread while the fiber waits, so the fibers queued on
@@ -307,22 +323,6 @@ JDK and compare scale; `=` and `hash` still compare by value.
   `(identical? r (dissoc r :x))` was true. A plain deftype now throws
   `ClassCastException` on `dissoc`, as on the JVM, where it used to be read as
   a map of its fields.
-
-- **`jolt -A:alias build` reads the alias's `:jolt/build`.** An alias such as
-  `:release {:jolt/build {:opt true :closed-world true}}` was ignored, so the
-  release profile built as a plain binary, three times the size, without a
-  warning. The selected aliases' `:jolt/build` now merges over the project's,
-  appending `:embed`, `:include` and `:exclude-resources`. An alias's
-  `:jolt/tree-shake {:allow-dynamic […]}` counts too.
-
-- **Closed-world builds of ring apps are no longer refused.** ring-core's
-  cookies extend a protocol to Joda-Time's classes through `eval` of a quoted
-  form when the namespace loads, behind a `Class/forName` guard. The tree shake
-  saw the `eval` and refused every app that used ring's cookie middleware. An
-  `eval` of a quoted form at load time is now compiled in place, which is the
-  same program: it runs in the namespace being loaded, outside any fn body, in
-  a top-level form that does not rebind or read `*ns*`. A refusal caused by a
-  top-level form now names that form's namespace instead of printing `<form>`.
 
 - **`cl-format` has `~P`, `~E`, `~G` and English `~R`.** Plural, exponential
   and general float directives were undefined, and `~R` / `~:R` without a
