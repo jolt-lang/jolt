@@ -5,7 +5,20 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.8.33] - 2026-12-04
+
+`go` blocks run on fibers by default, so a parked go no longer holds an OS
+thread, and the carrier pool has at least 8 carriers. `java.math.MathContext`
+is new, and `with-precision` binds one as the JVM does. `FileChannel/open`
+channels read, write and transfer, `Files/newByteChannel` answers the same
+channel, and both close on an interrupt as the JDK's do. Straight-line `assoc`,
+`assoc-in` and mixed `assoc`/`dissoc`/`update` chains copy their map once, and a
+cold load compiles only the fns it calls. `deftype`, `defrecord`, `reify` and
+the `extend` forms now refuse a protocol or interface name that resolves to
+nothing, as the JVM does: code that loaded only because the name was never
+checked, such as a `cljs.core` protocol like `IComparable` named in `.clj`
+code, now fails to compile. A BigDecimal's `.equals` and `.hashCode` follow the
+JDK and compare scale; `=` and `hash` still compare by value.
 
 ### Added
 
@@ -147,17 +160,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **`with-precision` works on Gambit again**, which has no BigDecimal but
-  now carries `MathContext` and the `RoundingMode` constants, so the binding
-  constructs. `BigDecimal(String)`, `bigdec` and the `char[]` constructors
-  refuse bad input with the JDK's `NumberFormatException` messages ("Character
-  x is neither a decimal digit number…", "No digits found.", running off the
-  end as an `ArrayIndexOutOfBoundsException` cause), and accept any Unicode
-  digit as the JDK does. The `BigDecimal` arithmetic members refuse an operand
-  that is no `BigDecimal` (a long, double or ratio) with the JVM's
-  `ClassCastException` or "No matching method" instead of converting it. A
-  resolved call casting a `BigDecimal` argument tests it inline, as it does a
-  `String` or `Long`, instead of walking the class model.
+- **`BigDecimal(String)` refuses bad input with the JDK's messages.**
+  `BigDecimal(String)`, `bigdec` and the `char[]` constructors throw the JDK's
+  `NumberFormatException` for each bad input ("Character x is neither a decimal
+  digit number…", "No digits found.", running off the end as an
+  `ArrayIndexOutOfBoundsException` cause), and accept any Unicode digit as the
+  JDK does. The `BigDecimal` arithmetic members refuse an operand that is no
+  `BigDecimal` (a long, double or ratio) with the JVM's `ClassCastException` or
+  "No matching method" instead of converting it.
 
 - **`BigDecimal` methods no longer round to `*math-context*`.** Only
   Clojure's arithmetic does on the JVM: `(with-precision 2 (.add 1.234M 1M))`
