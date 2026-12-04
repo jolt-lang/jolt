@@ -2942,6 +2942,26 @@
      (parameterize ((aot-dep-sink #f) (io-file-read-sink #f))
        (ldr-wrapping (lambda () (load-jolt-file file)))))))
 
+;; Would a load of NAME right now take aot-load-or-compile's hit arm, i.e. read a
+;; cached .so? Asked by the parallel preload (ldr-preload-targets!) before it
+;; claims anything, so it only consults what a consumer's key walk consults
+;; (aot-own-key and the sidecars) and leaves aot-load-key's first-load mark
+;; alone; the load itself decides again. Any failure answers #f.
+(define (aot-probe-hit? name)
+  (guard (e (else #f))
+    (let ((file (find-ns-file name)))
+      (and file
+           (aot-cache-enabled?)
+           (not (ldr-install-file? file))
+           (aot-runtime-fingerprint)
+           (aot-cache-usable?)
+           (let ((own (aot-own-key name)))
+             (and own
+                  (let* ((obase (aot-base-for-own name own))
+                         (deps (aot-read-dep-list (aot-dep-sidecar obase)))
+                         (res (aot-read-dep-list (aot-res-sidecar obase (aot-res-ctx name)))))
+                    (file-exists? (string-append (aot-base-full name own deps res) ".so")))))))))
+
 ;; Mark a namespace as loaded in both the host hashtable and the *loaded-libs* ref.
 ;; Namespaces defined by the CLI's OWN AOT closure (bld-emit-cli-aot bakes
 ;; jolt.main, jolt.deps and their on-demand requires into the CLI boot image and
@@ -4027,6 +4047,15 @@
 ;; ns-load+register still runs the sequential loop afterwards so AOT dep
 ;; recording, alias/refer registration, cycle retries, and error reporting stay
 ;; deterministic in exact source order.
+;;
+;; Only a target that has to COMPILE is preloaded. One whose cached .so would
+;; load (aot-probe-hit?) is left to that sequential loop: reading a fasl takes
+;; Chez's tc mutex for every symbol and record type it interns, so several
+;; threads loading .so files run no faster than one and spend their time
+;; handing the mutex back and forth -- on a fully cached 547-namespace project,
+;; 4 threads cost 420k context switches, 6s of system time and 1s of wall
+;; clock over 1 thread.
+;; The workers do the asking, so the source hashing it needs stays parallel.
 (define ldr-par-mu (make-mutex))
 (define ldr-par-active-extras 0)
 (define (ldr-par-max-threads)
@@ -4093,8 +4122,10 @@
                                                cur)
                                              #f))))
                                 (when i
-                                  (guard (e (else #f))
-                                    (load-namespace* (vector-ref pending i) #f))
+                                  (let ((target (vector-ref pending i)))
+                                    (unless (aot-probe-hit? target)
+                                      (guard (e (else #f))
+                                        (load-namespace* target #f))))
                                   (loop))))))))
                     (define (worker-done!)
                       (jolt-with-mutex ldr-par-mu
