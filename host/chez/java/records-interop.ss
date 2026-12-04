@@ -1353,6 +1353,9 @@
 ;; BigDecimal
 (register-method-params! "java.math.BigDecimal" "min" '("java.math.BigDecimal") "java.math.BigDecimal")
 (register-method-params! "java.math.BigDecimal" "max" '("java.math.BigDecimal") "java.math.BigDecimal")
+;; the one-argument members whose only overload takes a MathContext
+(for-each (lambda (m) (register-method-params! "java.math.BigDecimal" m '("java.math.MathContext") "java.math.BigDecimal"))
+          '("round" "sqrt" "plus" "abs" "negate"))
 (register-static-method! "java.math.BigDecimal" "valueOf" '("long") "java.math.BigDecimal")
 (register-static-method! "java.math.BigDecimal" "valueOf" '("double") "java.math.BigDecimal")
 (register-static-method! "java.math.BigDecimal" "valueOf" '("long" "int") "java.math.BigDecimal")

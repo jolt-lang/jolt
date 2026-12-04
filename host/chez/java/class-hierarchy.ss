@@ -463,7 +463,7 @@
             "java.lang.Integer" "java.lang.Long" "java.lang.Math"
             "java.lang.Short" "java.lang.String" "java.lang.StringBuffer"
             "java.lang.StringBuilder"
-            "java.lang.System" "java.net.URI" "java.net.URLDecoder"
+            "java.lang.System" "java.math.MathContext" "java.net.URI" "java.net.URLDecoder"
             "java.net.URLEncoder" "java.time.DayOfWeek"
             "java.time.Duration" "java.time.format.DateTimeFormatter" "java.time.Instant"
             "java.time.LocalDate" "java.time.LocalDateTime" "java.time.LocalTime"
@@ -752,6 +752,7 @@
 (jch-register-supers! "java.lang.Float" '("java.lang.Number" "java.lang.Comparable"))
 (jch-register-supers! "java.math.BigDecimal" '("java.lang.Number" "java.lang.Comparable"))
 (jch-register-supers! "java.math.BigInteger" '("java.lang.Number" "java.lang.Comparable"))
+(jch-register-supers! "java.math.MathContext" '("java.io.Serializable"))
 (jch-register-supers! "java.lang.Boolean" '("java.lang.Comparable" "java.io.Serializable"))
 (jch-register-supers! "java.lang.Character" '("java.lang.Comparable" "java.io.Serializable"))
 (jch-register-supers! "java.util.UUID" '("java.lang.Comparable" "java.io.Serializable"))
@@ -1743,6 +1744,7 @@
     ("double-buffer" . "java.nio.DoubleBuffer")
     ("byte-order" . "java.nio.ByteOrder")
     ("coder-result" . "java.nio.charset.CoderResult")
+    ("math-context" . "java.math.MathContext")
     ("coding-error-action" . "java.nio.charset.CodingErrorAction")
     ("arraylist" . "java.util.ArrayList")
     ("arrays-aslist" . "java.util.Arrays$ArrayList")

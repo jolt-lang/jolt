@@ -220,9 +220,16 @@
         (make-jbigdec (* (jbigdec-unscaled x) (expt 10 (- pref s))) pref)
         x)))
 
-(define (jbd2-div a b)
+;; MC is the context to round to, or #f for the exact quotient; METHOD? is a
+;; call of BigDecimal.divide itself, which words a zero divisor its own way
+;; rather than as clojure.lang.Numbers' divide.
+(define (jbd2-div a b) (jbd2-div/mc a b (jbd-math-context) #f))
+(define (jbd2-div/mc a b mc method?)
   (when (= 0 (jbigdec-unscaled b))
-    (jolt-throw (jolt-host-throwable "java.lang.ArithmeticException" "Divide by zero")))
+    (jolt-throw (jolt-host-throwable "java.lang.ArithmeticException"
+                  (cond ((not method?) "Divide by zero")
+                        ((= 0 (jbigdec-unscaled a)) "Division undefined")
+                        (else "Division by zero")))))
   ;; a/b = (ua * 10^sb) / (ub * 10^sa) as an exact rational. Unlimited context:
   ;; the exact quotient, or throw on a non-terminating expansion. A bound
   ;; *math-context* instead rounds to its precision. Either way the result sits
@@ -231,7 +238,6 @@
   ;; to it, so (/ 2.50M 0.5M) is 5.0M. A zero quotient is zero at that scale.
   (let ((r (/ (* (jbigdec-unscaled a) (expt 10 (jbigdec-scale b)))
               (* (jbigdec-unscaled b) (expt 10 (jbigdec-scale a)))))
-        (mc (jbd-math-context))
         (pref (- (jbigdec-scale a) (jbigdec-scale b))))
     (cond
       ((= r 0) (make-jbigdec 0 pref))
@@ -287,21 +293,23 @@
   (let-values (((ua ub s) (jbd-align a b))) (cond ((< ua ub) -1) ((> ua ub) 1) (else 0))))
 
 ;; --- *math-context* (with-precision) -----------------------------------------
-;; with-precision binds clojure.core/*math-context* to {:precision N :rounding
-;; MODE}; every exact bigdec result rounds through it (java.math.MathContext).
-(define jbd-kw-precision (keyword #f "precision"))
-(define jbd-kw-rounding (keyword #f "rounding"))
-;; precision 0 is MathContext.UNLIMITED's: exact arithmetic, as with no context
+;; with-precision binds clojure.core/*math-context* to a java.math.MathContext,
+;; and every exact bigdec result of a Numbers op rounds through it. A
+;; MathContext is a jhost "math-context" whose state is
+;; #(precision RoundingMode-constant mode-name); the class itself (constructors,
+;; statics, members) is below, after RoundingMode.
+(define-jhost-tag-pred (jbd-mc? t) (string=? t "math-context"))
+(define (jbd-mc-precision mc) (vector-ref (jhost-state mc) 0))
+(define (jbd-mc-rounding mc) (vector-ref (jhost-state mc) 1))
+(define (jbd-mc-mode mc) (vector-ref (jhost-state mc) 2))
+;; The bound context, or #f for none. Precision 0 is MathContext.UNLIMITED's:
+;; exact arithmetic, as with no context. Numbers casts the bound value, so
+;; anything else there is its ClassCastException.
 (define (jbd-math-context)
   (let ((mc (var-deref "clojure.core" "*math-context*")))
-    (if (or (jolt-nil? mc) (eqv? 0 (jolt-get mc jbd-kw-precision))) #f mc)))
-(define (jbd-mc-precision mc) (jolt-get mc jbd-kw-precision))
-(define (jbd-mc-mode mc)
-  (let ((r (jolt-get mc jbd-kw-rounding)))
-    (cond ((symbol-t? r) (symbol-t-name r))
-          ((string? r) r)
-          ((jbd-rounding-mode-constant? r) (jhost-state r))
-          (else "HALF_UP"))))
+    (cond ((jolt-nil? mc) #f)
+          ((jbd-mc? mc) (if (eqv? 0 (jbd-mc-precision mc)) #f mc))
+          (else (jolt-checkcast-fail mc "java.math.MathContext")))))
 
 ;; should |value| = q + r/div (0 <= r < div) round up in magnitude? neg is the
 ;; value's sign; r/div may be exact rationals (the division path).
@@ -586,12 +594,40 @@
 ;; that wants an exact scale writes (BigDecimal. "1.50") rather than calling
 ;; bigdec — tools.reader's own number reader does, which is why reading "1M"
 ;; through it failed with "No matching ctor found for class BigDecimal".
-;; A trailing MathContext argument is accepted and ignored: rounding here follows
-;; *math-context*, as everywhere else in this file.
-(define (jbd-class-ctor x . _)
-  (if (string? x)
-      (jolt-bigdec-from-string x)
-      (jolt-bigdec x)))
+;; The constructors the JDK has: a String, a char[] (whole or a region), a
+;; double (its exact binary value, not valueOf's shortest decimal), an integer,
+;; and an unscaled integer with a scale, each optionally rounded to a trailing
+;; MathContext. jolt has one integer type, so the BigInteger(unscaled, scale)
+;; pair also takes a long, which the JVM would refuse (see :integer-box-model).
+(define (jbd-from-double d)
+  (if (or (nan? d) (infinite? d))
+      (throw-jvm 'NumberFormatException "Infinite or NaN")
+      (jbd-rational->bigdec/exact (exact d))))
+(define (jbd-ctor-value x)
+  (cond ((string? x) (jolt-bigdec-from-string x))
+        ((char-array-arg? x) (jolt-bigdec-from-string (char-array->string x)))
+        ((flonum? x) (jbd-from-double x))
+        (else (jolt-bigdec x))))
+(define (jbd-int-arg? n) (and (number? n) (exact? n) (integer? n)))
+(define (jbd-no-ctor)
+  (throw-jvm 'IllegalArgumentException "No matching ctor found for class java.math.BigDecimal"))
+(define jbd-class-ctor
+  (case-lambda
+    ((x) (jbd-ctor-value x))
+    ((x y)
+     (cond ((not (jbd-int-arg? y)) (jbd-round-mc (jbd-ctor-value x) (jbd-mc-arg y)))
+           ((jbd-int-arg? x) (make-jbigdec x y))
+           (else (jbd-no-ctor))))
+    ((x y z)
+     (cond ((and (char-array-arg? x) (jbd-int-arg? y) (jbd-int-arg? z))
+            (jolt-bigdec-from-string (char-array-chunk x y z "BigDecimal")))
+           ((and (jbd-int-arg? x) (jbd-int-arg? y)) (jbd-round-mc (make-jbigdec x y) (jbd-mc-arg z)))
+           (else (jbd-no-ctor))))
+    ((x y z mc)
+     (if (and (char-array-arg? x) (jbd-int-arg? y) (jbd-int-arg? z))
+         (jbd-round-mc (jolt-bigdec-from-string (char-array-chunk x y z "BigDecimal")) (jbd-mc-arg mc))
+         (jbd-no-ctor)))
+    (args (jbd-no-ctor))))
 (define jbd-class-statics
   ;; BigDecimal.valueOf(long unscaled, int scale) is unscaled x 10^-scale — the
   ;; scale is the value, not a formatting hint. Dropping it returned 50 where the
@@ -645,6 +681,97 @@
   (let loop ((ns jbd-rounding-mode-names) (i 0) (acc '()))
     (if (null? ns) (reverse acc)
         (loop (cdr ns) (+ i 1) (cons (cons (string-append "ROUND_" (car ns)) i) acc)))))
+
+;; --- java.math.MathContext ---------------------------------------------------
+;; The value *math-context* holds (the jbd-mc accessors above read it), and what
+;; the BigDecimal members below take where the JDK overloads on a MathContext.
+;; Immutable: a precision of at least 0 and a RoundingMode constant.
+(define (jbd-rounding-mode-const name) (cdr (assoc name jbd-rounding-mode-constants)))
+(define (jbd-make-mc prec rm) (make-jhost "math-context" (vector prec rm (jhost-state rm))))
+(define (jbd-mc->string mc)
+  (string-append "precision=" (number->string (jbd-mc-precision mc))
+                 " roundingMode=" (jbd-mc-mode mc)))
+;; MathContext.hashCode: precision + 59 * roundingMode.hashCode(), the enum
+;; constant's identity hash being what Enum.hashCode answers here too
+(define (jbd-mc-hash mc)
+  (i32 (+ (jbd-mc-precision mc) (* 59 (jolt-identity-hasheq (jbd-mc-rounding mc))))))
+(define (jbd-mc=? a b)
+  (and (jbd-mc? a) (jbd-mc? b)
+       (= (jbd-mc-precision a) (jbd-mc-precision b))
+       (eq? (jbd-mc-rounding a) (jbd-mc-rounding b))))
+;; An int parameter: a long past int's range is RT.intCast's overflow, and a
+;; non-integer fits no constructor at all.
+(define (jbd-mc-int-arg n)
+  (cond ((not (and (number? n) (exact? n) (integer? n)))
+         (throw-jvm 'IllegalArgumentException "No matching ctor found for class java.math.MathContext"))
+        ((<= -2147483648 n 2147483647) n)
+        (else (throw-jvm 'ArithmeticException "integer overflow"))))
+(define (jbd-mc-digits p)
+  (if (< p 0) (throw-jvm 'IllegalArgumentException "Digits < 0") p))
+;; Integer.parseInt: an optional sign, then decimal digits, within int's range;
+;; #f for anything else
+(define (jbd-parse-java-int str)
+  (let* ((n (string-length str))
+         (sign (and (> n 0) (memv (string-ref str 0) '(#\+ #\-)) (string-ref str 0)))
+         (body (if sign (substring str 1 n) str)))
+    (and (> (string-length body) 0)
+         (for-all (lambda (c) (and (char>=? c #\0) (char<=? c #\9))) (string->list body))
+         (let ((v (* (if (eqv? sign #\-) -1 1) (string->number body))))
+           (and (<= -2147483648 v 2147483647) v)))))
+;; MathContext(String): exactly the form toString prints. Every malformed
+;; string is the one "bad string format"; a well-formed negative precision is
+;; still "Digits < 0".
+(define (jbd-mc-parse s)
+  (define (bad) (throw-jvm 'IllegalArgumentException "bad string format"))
+  (let ((n (string-length s)))
+    (unless (and (>= n 10) (string=? (substring s 0 10) "precision=")) (bad))
+    (let* ((fence (let loop ((i 10))
+                    (cond ((= i n) (bad))
+                          ((char=? (string-ref s i) #\space) i)
+                          (else (loop (+ i 1))))))
+           (p (or (jbd-parse-java-int (substring s 10 fence)) (bad)))
+           (off (+ fence 1)))
+      (unless (and (<= (+ off 13) n) (string=? (substring s off (+ off 13)) "roundingMode="))
+        (bad))
+      (let ((name (substring s (+ off 13) n)))
+        (unless (member name jbd-rounding-mode-names) (bad))
+        (jbd-make-mc (jbd-mc-digits p) (jbd-rounding-mode-const name))))))
+(define (jbd-mc-ctor . args)
+  (cond
+    ((and (pair? args) (null? (cdr args)))
+     (let ((x (car args)))
+       (cond ((string? x) (jbd-mc-parse x))
+             ((jolt-nil? x) (throw-jvm 'NullPointerException "null String"))
+             (else (jbd-make-mc (jbd-mc-digits (jbd-mc-int-arg x))
+                                (jbd-rounding-mode-const "HALF_UP"))))))
+    ((and (pair? args) (pair? (cdr args)) (null? (cddr args)))
+     (let ((p (jbd-mc-digits (jbd-mc-int-arg (car args)))) (rm (cadr args)))
+       (cond ((jolt-nil? rm) (throw-jvm 'NullPointerException "null RoundingMode"))
+             ((jbd-rounding-mode-constant? rm) (jbd-make-mc p rm))
+             (else (jolt-checkcast-fail rm "java.math.RoundingMode")))))
+    (else (throw-jvm 'IllegalArgumentException "No matching ctor found for class java.math.MathContext"))))
+(define jbd-mc-unlimited (jbd-make-mc 0 (jbd-rounding-mode-const "HALF_UP")))
+(define jbd-mc-statics
+  (list (cons "UNLIMITED" jbd-mc-unlimited)
+        (cons "DECIMAL32" (jbd-make-mc 7 (jbd-rounding-mode-const "HALF_EVEN")))
+        (cons "DECIMAL64" (jbd-make-mc 16 (jbd-rounding-mode-const "HALF_EVEN")))
+        (cons "DECIMAL128" (jbd-make-mc 34 (jbd-rounding-mode-const "HALF_EVEN")))))
+;; the simple name too, which an (import '[java.math MathContext]) call site uses
+(for-each
+  (lambda (n)
+    (register-class-ctor! n jbd-mc-ctor)
+    (register-class-statics! n jbd-mc-statics))
+  '("MathContext" "java.math.MathContext"))
+(register-host-methods! "math-context"
+  (list (cons "getPrecision" jbd-mc-precision)
+        (cons "getRoundingMode" jbd-mc-rounding)
+        (cons "equals" jbd-mc=?)
+        (cons "hashCode" jbd-mc-hash)
+        (cons "toString" jbd-mc->string)))
+(register-str-render! jbd-mc? jbd-mc->string)
+;; = and hash are MathContext.equals / hashCode: it is a value on the JVM
+(register-eq-arm-last! (lambda (a b) (or (jbd-mc? a) (jbd-mc? b))) jbd-mc=?)
+(register-hash-arm-last! jbd-mc? jbd-mc-hash)
 
 ;; Normalize whatever spelling arrived — the enum name, a keyword/symbol, or one
 ;; of the legacy ints — to the mode name jbd-round-inc? reads. An unknown
@@ -722,31 +849,59 @@
         (jolt-throw (jolt-host-throwable "java.lang.ArithmeticException"
                                          "Rounding necessary")))))
 
-;; a MathContext argument — the {:precision N :rounding MODE} map
-;; with-precision binds — rounds the result to its significant digits. Java
-;; overloads several members on it; jolt reads it off the map the same way
-;; jbd-mc-round does for *math-context*.
-(define (jbd-math-context-arg? x) (and (jolt-map? x) (not (jolt-nil? (jolt-get x jbd-kw-precision)))))
+;; A MathContext argument. nil is the method's NullPointerException reading
+;; mc.precision; another class is the reflector's cast (a resolved call casts
+;; first, records-interop.ss).
+(define (jbd-mc-arg x)
+  (cond ((jbd-mc? x) x)
+        ((jolt-nil? x)
+         (throw-jvm 'NullPointerException "Cannot read field \"precision\" because \"mc\" is null"))
+        (else (jolt-reflect-cast-fail x "java.math.MathContext"))))
+;; BigDecimal.doRound: x to the context's precision, untouched under precision 0
+;; (MathContext.UNLIMITED). An UNNECESSARY context that has to drop a nonzero
+;; digit raises "Rounding necessary" (jbd-round-inc?).
 (define (jbd-round-mc bd mc)
-  (let ((prec (jnum->exact (jbd-mc-precision mc))))
-    ;; precision 0 is java.math.MathContext.UNLIMITED — no rounding at all.
-    (if (<= prec 0) bd (jbd-round-prec bd prec (jbd-mc-mode mc)))))
+  (let ((prec (jbd-mc-precision mc)))
+    (if (= prec 0) bd (jbd-round-prec bd prec (jbd-mc-mode mc)))))
+;; A context of precision 0 means the exact operation; the engines take #f for it.
+(define (jbd-mc-or-exact mc) (and (not (= 0 (jbd-mc-precision mc))) mc))
 
-;; divide's three shapes: exact (or *math-context*-rounded, or ArithmeticException
-;; on a non-terminating expansion), rounded at THIS value's scale, and rounded at
-;; a caller-named scale.
+;; add(augend, mc): the exact sum rounded, except that a zero operand leaves the
+;; other one (rounded) at a scale as near the larger operand scale as the
+;; precision allows, as BigDecimal.add does.
+(define (jbd-add/mc a b mc)
+  (let ((p (jbd-mc-precision mc)))
+    (cond
+      ((= p 0) (jbd2+ a b))
+      ((or (= 0 (jbigdec-unscaled a)) (= 0 (jbigdec-unscaled b)))
+       (let ((pref (max (jbigdec-scale a) (jbigdec-scale b))))
+         (if (and (= 0 (jbigdec-unscaled a)) (= 0 (jbigdec-unscaled b)))
+             (make-jbigdec 0 pref)
+             (let* ((r (jbd-round-mc (if (= 0 (jbigdec-unscaled a)) b a) mc))
+                    (s (jbigdec-scale r)))
+               (cond ((= s pref) r)
+                     ((> s pref) (jbd-strip-to r pref))
+                     (else (let ((pd (- p (jbd-precision r))) (sd (- pref s)))
+                             (jbd-pad-to r (if (>= pd sd) pref (+ s pd))))))))))
+      (else (jbd-round-mc (jbd2+ a b) mc)))))
+
+;; divide's shapes: exact (ArithmeticException on a non-terminating expansion),
+;; rounded to a MathContext, rounded at THIS value's scale, and rounded at a
+;; caller-named scale. The method takes no *math-context*: only Numbers' / does.
 (define (jbd-divide bd args)
   (let ((d (jbd-coerce (car args))) (rest (cdr args)))
     (cond
-      ((null? rest) (jbd-mc-round (jbd2-div bd d)))
-      ((jbd-math-context-arg? (car rest)) (jbd-round-mc (jbd2-div bd d) (car rest)))
+      ((null? rest) (jbd2-div/mc bd d #f #t))
+      ((jbd-mc? (car rest)) (jbd2-div/mc bd d (jbd-mc-or-exact (car rest)) #t))
       ((null? (cdr rest))
        (jbd-divide-scaled bd d (jbigdec-scale bd) (jbd-rounding-mode (car rest))))
       (else
        (jbd-divide-scaled bd d (jnum->exact (car rest)) (jbd-rounding-mode (cadr rest)))))))
 (define (jbd-divide-scaled bd d scale mode)
+  ;; the scaled divide reaches BigDecimal's long-division helper, whose zero
+  ;; divisor is the JVM's integer "/ by zero"
   (when (= 0 (jbigdec-unscaled d))
-    (jolt-throw (jolt-host-throwable "java.lang.ArithmeticException" "Divide by zero")))
+    (jolt-throw (jolt-host-throwable "java.lang.ArithmeticException" "/ by zero")))
   ;; the exact quotient as a rational, then one rescale — the same rounding step
   ;; setScale takes, so both spellings round identically.
   (let* ((r (/ (* (jbigdec-unscaled bd) (expt 10 (jbigdec-scale d)))
@@ -756,6 +911,94 @@
          (q (floor a)) (rem (- a q))
          (q2 (if (jbd-round-inc? q rem 1 mode neg) (+ q 1) q)))
     (make-jbigdec (if neg (- q2) q2) scale)))
+
+;; divideToIntegralValue and remainder, with or without a context: quot's
+;; engine as the methods run it (no *math-context*, BigDecimal.divide's zero
+;; wording). remainder is this less the integral quotient times the divisor.
+(define (jbd-int-quot-method a b mc) (jbd-int-quot/mc a b mc #t))
+(define (jbd-rem-method a b mc) (jbd2- a (jbd2* (jbd-int-quot-method a b mc) b)))
+(define (jbd-quot-rem-array a b mc)
+  (let ((q (jbd-int-quot-method a b mc)))
+    (make-jolt-array (vector q (jbd2- a (jbd2* q b))) "java.math.BigDecimal")))
+
+(define (jbd-invalid-operation)
+  (jolt-throw (jolt-host-throwable "java.lang.ArithmeticException" "Invalid operation")))
+(define (jbd-pow bd n)
+  (let ((k (jnum->exact n)))
+    (when (or (< k 0) (> k 999999999)) (jbd-invalid-operation))
+    (make-jbigdec (expt (jbigdec-unscaled bd) k) (* (jbigdec-scale bd) k))))
+;; pow(n, mc) is the X3.274 algorithm BigDecimal runs, not the exact power
+;; rounded: square-and-multiply over n's 31 low bits at a working precision of
+;; mc.precision + digits(n) + 1, a negative n's reciprocal taken at that
+;; precision too, and one final rounding. Its intermediate roundings decide the
+;; last digit, so it is reproduced step for step.
+(define (jbd-pow/mc bd n mc)
+  (let ((k (jnum->exact n)) (p (jbd-mc-precision mc)))
+    (cond
+      ((= p 0) (jbd-pow bd k))
+      ((or (< k -999999999) (> k 999999999)) (jbd-invalid-operation))
+      ((= k 0) (make-jbigdec 1 0))
+      (else
+       (let* ((mag (abs k)) (elength (jbd-digits mag)))
+         (when (> elength p) (jbd-invalid-operation))
+         (let* ((wmc (jbd-make-mc (+ p elength 1) (jbd-mc-rounding mc)))
+                (mul (lambda (x y) (jbd-round-mc (jbd2* x y) wmc))))
+           (let loop ((bit 30) (acc (make-jbigdec 1 0)) (seen #f))
+             (if (< bit 0)
+                 (jbd-round-mc (if (< k 0) (jbd2-div/mc (make-jbigdec 1 0) acc wmc #t) acc) mc)
+                 (let* ((set (bitwise-bit-set? mag bit))
+                        (acc (if set (mul acc bd) acc))
+                        (seen (or seen set)))
+                   (loop (- bit 1) (if (and seen (> bit 0)) (mul acc acc) acc) seen))))))))))
+
+;; sqrt(mc): the square root correctly rounded to the context, which is what
+;; BigDecimal's Newton iteration and fix-ups deliver, then set at the preferred
+;; scale (this.scale()/2) as far as the precision allows. Precision 0 or
+;; UNNECESSARY asks for the exact root, and its absence is "Computed square
+;; root not exact." rather than a rounding error.
+(define (jbd-sqrt/mc bd mc)
+  (let ((u (jbigdec-unscaled bd)) (s (jbigdec-scale bd)))
+    (cond
+      ((< u 0) (jolt-throw (jolt-host-throwable "java.lang.ArithmeticException"
+                             "Attempted square root of negative BigDecimal")))
+      ((= u 0) (make-jbigdec 0 (quotient s 2)))
+      (else
+       (let* ((p (jbd-mc-precision mc)) (mode (jbd-mc-mode mc))
+              (st (jbd-strip-trailing-zeros bd))
+              (v (/ (jbigdec-unscaled st) (expt 10 (jbigdec-scale st))))
+              (exact-only (or (= p 0) (string=? mode "UNNECESSARY")))
+              ;; the root's significant digits: the context's, or for an exact
+              ;; root enough for any root of v (an N-digit square has a root of
+              ;; at most N/2 + 1 digits)
+              (tp (if (= p 0) (+ (quotient (jbd-precision st) 2) 1) p))
+              ;; the root's scale k puts exactly tp digits before the point of
+              ;; root * 10^k, whose floor q is the integer square root of x
+              (k (- tp 1 (floor (/ (jbd-exp10 v) 2))))
+              (x (* v (expt 10 (* 2 k))))
+              (q (let-values (((r rem) (exact-integer-sqrt (floor x)))) r))
+              (exact (= (* q q) x))
+              (root
+               (cond
+                 (exact (make-jbigdec q k))
+                 (exact-only (jolt-throw (jolt-host-throwable "java.lang.ArithmeticException"
+                                           "Computed square root not exact.")))
+                 ;; where the root lies against q + 1/2 is where 4x lies against
+                 ;; (2q+1)^2, handed to the rounding rule as a fraction of 4
+                 (else
+                  (let* ((c (- (* 4 x) (let ((h (+ (* 2 q) 1))) (* h h))))
+                         (q2 (if (jbd-round-inc? q (cond ((< c 0) 1) ((= c 0) 2) (else 3)) 4 mode #f)
+                                 (+ q 1) q))
+                         (r (make-jbigdec q2 k)))
+                    (if (> (jbd-digits q2) tp) (jbd-round-prec r tp mode) r)))))
+              (pref (quotient s 2)))
+         (if (= (jbigdec-scale root) pref)
+             root
+             ;; root.stripTrailingZeros().add(0 at the preferred scale, precision p)
+             (let* ((r (jbd-strip-trailing-zeros root)) (rs (jbigdec-scale r)))
+               (cond ((>= rs pref) r)
+                     ((= p 0) (jbd-pad-to r pref))
+                     (else (let ((pd (- p (jbd-precision r))) (sd (- pref rs)))
+                             (jbd-pad-to r (if (>= pd sd) pref (+ rs pd)))))))))))))
 
 ;; precision: significant digits in the unscaled value; zero has precision 1.
 (define (jbd-precision bd)
@@ -783,26 +1026,39 @@
    (cons "scaleByPowerOfTen"
          (lambda (b n) (make-jbigdec (jbigdec-unscaled b) (- (jbigdec-scale b) (jnum->exact n)))))
    (cons "stripTrailingZeros" jbd-strip-trailing-zeros)
-   (cons "round" (lambda (b mc) (if (jbd-math-context-arg? mc) (jbd-round-mc b mc) b)))
+   (cons "round" (lambda (b mc) (jbd-round-mc b (jbd-mc-arg mc))))
+   (cons "ulp" (lambda (b) (make-jbigdec 1 (jbigdec-scale b))))
    ;; --- sign and arithmetic --------------------------------------------------
-   (cons "negate" (lambda (b . mc) (jbd-negate b)))
-   (cons "abs" (lambda (b . mc) (if (< (jbigdec-unscaled b) 0) (jbd-negate b) b)))
-   (cons "plus" (lambda (b . mc) b))
-   (cons "add" (lambda (b x . mc) (jbd-mc-round (jbd2+ b (jbd-coerce x)))))
-   (cons "subtract" (lambda (b x . mc) (jbd-mc-round (jbd2- b (jbd-coerce x)))))
-   (cons "multiply" (lambda (b x . mc) (jbd-mc-round (jbd2* b (jbd-coerce x)))))
+   ;; A method rounds only to a MathContext it is handed: *math-context* is
+   ;; Clojure's (Numbers'), and (with-precision 2 (.add 1.234M 1M)) is 2.234M.
+   (cons "negate" (case-lambda ((b) (jbd-negate b))
+                               ((b mc) (jbd-round-mc (jbd-negate b) (jbd-mc-arg mc)))))
+   (cons "abs" (case-lambda ((b) (if (< (jbigdec-unscaled b) 0) (jbd-negate b) b))
+                            ((b mc) (jbd-round-mc (if (< (jbigdec-unscaled b) 0) (jbd-negate b) b)
+                                                  (jbd-mc-arg mc)))))
+   (cons "plus" (case-lambda ((b) b) ((b mc) (jbd-round-mc b (jbd-mc-arg mc)))))
+   (cons "add" (case-lambda ((b x) (jbd2+ b (jbd-coerce x)))
+                            ((b x mc) (jbd-add/mc b (jbd-coerce x) (jbd-mc-arg mc)))))
+   (cons "subtract" (case-lambda ((b x) (jbd2- b (jbd-coerce x)))
+                                 ((b x mc) (jbd-add/mc b (jbd-negate (jbd-coerce x)) (jbd-mc-arg mc)))))
+   (cons "multiply" (case-lambda ((b x) (jbd2* b (jbd-coerce x)))
+                                 ((b x mc) (jbd-round-mc (jbd2* b (jbd-coerce x)) (jbd-mc-arg mc)))))
    (cons "divide" (lambda (b . args) (jbd-divide b args)))
-   ;; quot's own engine, as the methods themselves run it: no *math-context*
-   (cons "remainder" (lambda (b x . mc)
-                       (let ((x (jbd-coerce x)))
-                         (jbd2- b (jbd2* (jbd-int-quot/mc b x #f #t) x)))))
-   (cons "divideToIntegralValue" (lambda (b x) (jbd-int-quot/mc b (jbd-own-arg x) #f #t)))
-   (cons "pow"
-         (lambda (b n . mc)
-           (let ((k (jnum->exact n)))
-             (when (< k 0)
-               (jolt-throw (jolt-host-throwable "java.lang.ArithmeticException" "Invalid operation")))
-             (make-jbigdec (expt (jbigdec-unscaled b) k) (* (jbigdec-scale b) k)))))
+   (cons "remainder" (case-lambda ((b x) (jbd-rem-method b (jbd-coerce x) #f))
+                                  ((b x mc) (jbd-rem-method b (jbd-coerce x) (jbd-mc-or-exact (jbd-mc-arg mc))))))
+   (cons "divideToIntegralValue"
+         (case-lambda ((b x) (jbd-int-quot-method b (jbd-own-arg x) #f))
+                      ((b x mc) (jbd-int-quot-method b (jbd-own-arg x) (jbd-mc-or-exact (jbd-mc-arg mc))))))
+   (cons "divideAndRemainder"
+         (case-lambda ((b x) (jbd-quot-rem-array b (jbd-own-arg x) #f))
+                      ((b x mc) (jbd-quot-rem-array b (jbd-own-arg x) (jbd-mc-or-exact (jbd-mc-arg mc))))))
+   (cons "pow" (case-lambda ((b n) (jbd-pow b n))
+                            ((b n mc) (jbd-pow/mc b n (jbd-mc-arg mc)))))
+   (cons "sqrt" (lambda (b mc)
+                  (if (jolt-nil? mc)
+                      (throw-jvm 'NullPointerException
+                                 "Cannot invoke \"java.math.MathContext.getPrecision()\" because \"mc\" is null")
+                      (jbd-sqrt/mc b (jbd-mc-arg mc)))))
    ;; min/max(BigDecimal), like compareTo below: another class is the
    ;; reflector's cast (a resolved call casts first), nil the method's NPE
    (cons "min" (lambda (b x) (jbd-min2 b (jbd-coerce (jbd-own-arg x)))))

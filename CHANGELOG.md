@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`java.math.MathContext`.** The `(int)`, `(int, RoundingMode)` and
+  `(String)` constructors, `DECIMAL32`/`DECIMAL64`/`DECIMAL128`/`UNLIMITED`,
+  `getPrecision`, `getRoundingMode`, and the JDK's `equals`, `hashCode`,
+  `toString` and constructor errors. `with-precision` now binds
+  `*math-context*` to a `MathContext`, expanding as the JVM's does, and binding
+  `*math-context*` to one you built drives arithmetic the same way. The
+  `BigDecimal` members that take a `MathContext` round to it: `add`,
+  `subtract`, `multiply`, `divide`, `remainder`, `divideToIntegralValue`,
+  `divideAndRemainder` (new), `pow` (the JDK's X3.274 algorithm), `sqrt`
+  (new), `abs`, `negate`, `plus` and `round`, as do the `String`, `double`,
+  `char[]`, integer and unscaled-plus-scale constructors. `ulp` is new too.
+
 - **`Channels.newInputStream` adapts any `ReadableByteChannel`.** Reified and
   library-defined channels now get the standard `InputStream` read, EOF,
   range-checking and close-propagation behavior. Jolt socket channels keep
@@ -134,6 +146,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   single-pair `assoc` (four chained new keys, 162ns to 104ns).
 
 ### Fixed
+
+- **`BigDecimal` methods no longer round to `*math-context*`.** Only
+  Clojure's arithmetic does on the JVM: `(with-precision 2 (.add 1.234M 1M))`
+  is `2.234M`, and `.divide` without a context still throws on a
+  non-terminating quotient. `(BigDecimal. 0.1)` is the double's exact value
+  rather than `0.1M`, a NaN or infinity is `"Infinite or NaN"`,
+  `(BigDecimal. unscaled scale)` keeps its scale, and a zero divisor in the
+  scaled `divide` overloads is `"/ by zero"`.
 
 - **File permissions, owner and attributes work on Intel macOS.** The plain
   `stat`, `lstat` and `fstat` symbols fill the legacy 32-bit-inode struct

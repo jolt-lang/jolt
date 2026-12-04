@@ -3453,9 +3453,9 @@
   {:suite "bigdec-members" :label "RoundingMode constants and the legacy ints"
    :expr "[(str java.math.RoundingMode/HALF_UP) (class RoundingMode/CEILING) BigDecimal/ROUND_HALF_UP (.setScale (BigDecimal. \"1.55\") 1 BigDecimal/ROUND_HALF_UP)]"
    :expected "[\"HALF_UP\" java.math.RoundingMode 4 1.6M]"}
-  {:suite "bigdec-members" :label "round takes a MathContext map, and with-precision still rounds divide"
-   :expr "[(.round (BigDecimal. \"123.456\") {:precision 4 :rounding :half-up}) (with-precision 3 (.divide (BigDecimal. \"10\") (BigDecimal. \"3\")))]"
-   :expected "[123.5M 3.33M]"}
+  {:suite "bigdec-members" :label "round takes a MathContext, and with-precision rounds / but not the divide method"
+   :expr "[(.round (BigDecimal. \"123.456\") (java.math.MathContext. 4)) (with-precision 3 (/ (BigDecimal. \"10\") (BigDecimal. \"3\"))) (try (with-precision 3 (.divide (BigDecimal. \"10\") (BigDecimal. \"3\"))) (catch ArithmeticException _ :exact-only))]"
+   :expected "[123.5M 3.33M :exact-only]"}
   ;; compiler-review R3 stage 3 — == handles BigDecimal operands (predicates.ss
   ;; jolt-num-equiv). Used to throw ClassCastException "== requires numbers" for any
   ;; bigdec; now compares by value across the tower (mirrors compare), while = keeps

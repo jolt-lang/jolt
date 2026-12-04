@@ -314,6 +314,17 @@
            :jvm "2N"
            :jolt "throws ExceptionInfo"}
    :note "Only a BigInt literal inside the long range under a non-numeric tag; (let [^Object x 100000000000000000000N] x) compiles on both. The refusal is the positioned compile error, an ExceptionInfo whose cause is the UnsupportedOperationException."}
+;; BigDecimal(BigInteger unscaledVal, int scale): jolt's one exact integer is
+;; also its BigInteger, so a long reaches this constructor where the JVM finds
+;; no (long, long) constructor at all.
+  {:category :integer-box-model
+   :behavior "(BigDecimal. 5 2)"
+   :jvm "IllegalArgumentException: No matching ctor found — a Long is no BigInteger"
+   :jolt "0.05M, the unscaled value 5 at scale 2"
+   :check {:expr "(BigDecimal. 5 2)"
+           :jvm "throws IllegalArgumentException"
+           :jolt "0.05M"}
+   :note "(BigDecimal. (biginteger 5) 2) is 0.05M on both."}
   ;; (NumberFormat/getCurrencyInstance) with no argument resolves the JVM's DEFAULT
   ;; locale, which is a property of the machine — en_CA gives "$123.45", en_US
   ;; "$123.45", de_DE "123,45 €". jolt core has no notion of a default locale (it does
