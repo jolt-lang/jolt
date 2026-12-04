@@ -65,6 +65,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Splitting 200k log lines on `#"\s+"` and joining each with `","` goes from
   305 ms to 47 ms; babashka takes 163 ms.
 
+- **`re-find` and `re-seq` scan simple patterns without the regex engine.** A
+  regex now caches a search plan, built from its parsed form on first search.
+  A literal is found by a character scan. A chain of literals, character
+  classes and greedy `+`/`*` runs that can never backtrack, with or without
+  capturing groups (`#"user=(\d+)"`, `#"\w+=\d+"`, `#"(\d+)-(\d+)-(\d+)"`), is
+  matched by a direct scanner. Other backtracking patterns try the engine only
+  where their leading literal or first character can occur. Everything else
+  runs the engine as before, reusing one match vector across a `re-seq`. Over
+  200k log lines, `re-seq` of `#"\w+=\d+"` goes from 836 ms to 20 ms
+  (babashka 287 ms) and `re-find` of `#"user=(\d+)"` from 63 ms to 13 ms
+  (babashka 48 ms).
+
 - **A built app's defs no longer carry a setter closure each.** `jolt build`
   registers a linked app def without its `(lambda (v) (set! jv$… v))`; a root
   write (`alter-var-root`, `with-redefs`, a re-def) reaches the top-level
