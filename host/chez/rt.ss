@@ -1620,6 +1620,34 @@
 (define jolt-s64-add-wrap (jolt-kernel-s64-op "(cs)s64_add_wrap"))
 (define jolt-s64-sub-wrap (jolt-kernel-s64-op "(cs)s64_sub_wrap"))
 (define jolt-s64-mul-wrap (jolt-kernel-s64-op "(cs)s64_mul_wrap"))
+;; --- the var cell's layout ------------------------------------------------------
+;; Defined here, ahead of collections.ss, because amap-index keys an arm on
+;; var-cell? and a record op is open-coded only in forms compiled after its
+;; definition (test/chez/record-inline-test.ss, load order). The registry and
+;; everything else about vars is further down, at "var cells".
+;; `defined?` distinguishes a genuinely interned var (def / declare / a native-op
+;; cell) from a cell lazily materialised by a forward `var-deref` / `(var x)` on a
+;; not-yet-defined name — `resolve` returns the cell iff defined?.
+;; ns-unmap clears it. Avoids the (def x nil) edge of probing the root.
+;; meta and macro? live IN the cell, not in side-tables keyed by it. They used to
+;; be two eq-hashtables, which a Chez hashtable's lack of thread safety made a
+;; hazard: a def on one thread writing them while another reads is unsynchronized
+;; mutation, and the damage surfaces as a fault inside the collector. A field is
+;; safe (two threads writing one field write a whole value, never a torn
+;; structure) and it is FASTER than the lookup it replaces, which matters because
+;; macro-var? is on the analyzer's hot path.
+;;
+;; dyn-bound? is the "has this var EVER had a thread binding" flag — Clojure's
+;; Var.threadBound, and the whole reason a var read is not O(binding depth). See
+;; dyn-binding.ss, which owns it; it lives here because it has to be a field for
+;; the same reason meta and macro? are.
+(define-record-type (var-cell %make-var-cell var-cell?)
+  (fields ns name (mutable root) (mutable defined?)
+          (mutable meta var-cell-meta-raw var-cell-meta-raw-set!) (mutable macro?)
+          (mutable dyn-bound?) (mutable dynamic?) (mutable resolve-cache))
+  (nongenerative var-cell-v6))
+(define (make-var-cell ns name root defined? meta macro? dyn-bound? dynamic?)
+  (%make-var-cell ns name root defined? meta macro? dyn-bound? dynamic? #f))
 (load "host/chez/collections.ss")
 (load "host/chez/seq.ss")
 
@@ -2306,29 +2334,7 @@
 ;; single global) so it names its var like the JVM's Var$Unbound, and every read
 ;; surface (a plain read, var-get, deref/@) returns the SAME object.
 (define-record-type jolt-var-unbound (fields ns name) (nongenerative jolt-var-unbound-v1))
-;; `defined?` distinguishes a genuinely interned var (def / declare / a native-op
-;; cell) from a cell lazily materialised by a forward `var-deref` / `(var x)` on a
-;; not-yet-defined name — `resolve` returns the cell iff defined?.
-;; ns-unmap clears it. Avoids the (def x nil) edge of probing the root.
-;; meta and macro? live IN the cell, not in side-tables keyed by it. They used to
-;; be two eq-hashtables, which a Chez hashtable's lack of thread safety made a
-;; hazard: a def on one thread writing them while another reads is unsynchronized
-;; mutation, and the damage surfaces as a fault inside the collector. A field is
-;; safe (two threads writing one field write a whole value, never a torn
-;; structure) and it is FASTER than the lookup it replaces, which matters because
-;; macro-var? is on the analyzer's hot path.
-;;
-;; dyn-bound? is the "has this var EVER had a thread binding" flag — Clojure's
-;; Var.threadBound, and the whole reason a var read is not O(binding depth). See
-;; dyn-binding.ss, which owns it; it lives here because it has to be a field for
-;; the same reason meta and macro? are.
-(define-record-type (var-cell %make-var-cell var-cell?)
-  (fields ns name (mutable root) (mutable defined?)
-          (mutable meta var-cell-meta-raw var-cell-meta-raw-set!) (mutable macro?)
-          (mutable dyn-bound?) (mutable dynamic?) (mutable resolve-cache))
-  (nongenerative var-cell-v6))
-(define (make-var-cell ns name root defined? meta macro? dyn-bound? dynamic?)
-  (%make-var-cell ns name root defined? meta macro? dyn-bound? dynamic? #f))
+;; The cell's record type is defined above collections.ss (see there).
 
 ;; --- lazy var metadata descriptors ------------------------------------------
 ;; On the open-world runtime spine, a def whose metadata is all constants emits
