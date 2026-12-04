@@ -375,10 +375,24 @@
                    c))
             ;; Single probe of ns-refer-table for both :refer and 'unmapped tombstone.
             (let* ((rt (hashtable-ref ns-refer-table cns #f))
-                   (raw-ref (and rt (hashtable-ref rt nm #f))))
+                   (raw-ref (and rt (hashtable-ref rt nm #f)))
+                   ;; clojure.core last — unless (:refer-clojure :exclude [nm]) took
+                   ;; the name out of this ns (an 'unmapped tombstone is answered
+                   ;; before this is reached). Public vars only, as the JVM's refer
+                   ;; maps them.
+                   (core-cell
+                    (lambda ()
+                      (and (not (chez-core-excluded? cns nm))
+                           (let* ((cc (chez-actx-core-cells ctx))
+                                  (c (if cc (hashtable-ref cc nm #f) (var-cell-lookup "clojure.core" nm))))
+                             (and c (not (var-private? c)) (hc-mint-visible c)))))))
               (cond
                 ((eq? raw-ref 'unmapped) #f)
-                (raw-ref (hc-mint-visible (var-cell-lookup (car raw-ref) (cdr raw-ref))))
+                ;; an explicit :refer whose target var is gone (remove-ns, ns-unmap
+                ;; in the source ns) falls through to clojure.core, as the runtime's
+                ;; resolve does: the two must name the same var
+                (raw-ref (or (hc-mint-visible (var-cell-lookup (car raw-ref) (cdr raw-ref)))
+                             (core-cell)))
                 (else
                  (or
                   ;; :refer :all (bare `use`)
@@ -391,13 +405,7 @@
                                          (and c (var-cell-defined? c))))
                                   (hc-mint-visible (var-cell-lookup (car ts) nm)))
                                  (else (loop (cdr ts)))))))
-                  ;; clojure.core last — unless (:refer-clojure :exclude [nm]) took the name
-                  ;; out of this ns (an 'unmapped tombstone was already short-circuited above).
-                  ;; Public vars only, as the JVM's refer maps them.
-                  (and (not (chez-core-excluded? cns nm))
-                       (let* ((cc (chez-actx-core-cells ctx))
-                              (c (if cc (hashtable-ref cc nm #f) (var-cell-lookup "clojure.core" nm))))
-                         (and c (not (var-private? c)) (hc-mint-visible c))))))))))))
+                  (core-cell)))))))))
 
 ;; Runtime macros: a defmacro is emitted into the prelude as a
 ;; def-var! of its cross-compiled expander fn plus (mark-macro! ns name), so the
