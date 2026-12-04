@@ -459,7 +459,7 @@
                         (display (string-append "build-jolt: stdlib-fasl FAILED " name ": " msg "\n")
                                  (current-error-port))
                         (cons 'skip (string-append "load failed: " msg)))))
-            (cons 'ok (aot-capture-load abs (ldr-read-source abs))))))
+            (cons 'ok (aot-capture-load abs (ldr-read-source abs) #f)))))
     (cond
       ((eq? (car captured-or-skip) 'skip) (cons 'skip (cdr captured-or-skip)))
       ((or (not (string? (cdr captured-or-skip)))

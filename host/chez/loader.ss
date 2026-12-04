@@ -2312,10 +2312,15 @@
          (procedure? off) (not (off))
          (or (not (procedure? in-bld)) (not (in-bld)))
          (or (and (procedure? tr) (tr)) (not hc-guarded-inline-on)))))
-(define (aot-capture-load file src)
+;; IR? asks for the IR capture when this process can use one. Only the cache's
+;; own compile does (aot-compile-and-cache hands the chunks to a worker): it is
+;; the one caller that reads the (vector 'aot-ir ...) result. Every other caller
+;; -- compile under *compile-path*, the build's capture -- gets the Scheme text,
+;; whatever the process could have deferred.
+(define (aot-capture-load file src ir?)
   (ldr-need-compiler! file)
   (let* ((cap (open-output-string))
-         (irc (and (aot-use-ir-capture?)
+         (irc (and ir? (aot-use-ir-capture?)
                    (vector cap '()
                            (make-hashtable string-hash string=?)
                            (make-hashtable string-hash string=?)
@@ -2514,7 +2519,7 @@
       (lambda ()
         (let ((captured (parameterize ((aot-dep-sink sink) (io-file-read-sink res-sink)
                                        (jolt-def-ordinal-sink stamps))
-                          (aot-capture-load file src))))
+                          (aot-capture-load file src #t))))
           (if (or (and (string? captured) (fx>? (string-length captured) 0))
                   (and (vector? captured) (eq? (vector-ref captured 0) 'aot-ir)
                        (pair? (vector-ref captured 1))))
@@ -3122,7 +3127,7 @@
 (define (cpath-compile-load name file dir)
   (let* ((src (ldr-read-source file))
          (sink (aot-new-dep-sink))
-         (captured (parameterize ((aot-dep-sink sink)) (aot-capture-load file src))))
+         (captured (parameterize ((aot-dep-sink sink)) (aot-capture-load file src #f))))
     (and (string? captured) (fx>? (string-length captured) 0)
          (cpath-publish! name dir captured (filter aot-cacheable-file (vector-ref sink 0))))))
 
