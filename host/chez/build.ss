@@ -992,9 +992,12 @@
 ;; hello's boot peak from 43MB to 47MB, and jolt held a 12MB chunk with one
 ;; segment in use. At 256KB a block is ~1.2MB and fits a standard chunk: the
 ;; same app peaks at 41MB whatever the layout, for 0.3MB more binary (1.5%
-;; on jolt itself) and under 2% on startup.
+;; on jolt itself) and under 2% on startup. Each app unit is segmented the same
+;; way, between its declarations and init chunks (bld-emit-app-unit!). The app
+;; half keeps inspector information, so its blocks are bigger for the same
+;; source: 3.1-3.8MB for a 1.3MB closed-world app unit on tpb32b.
 (define bld-segment-source-bytes (* 256 1024))
-(define bld-segment-out #f)        ; the port bld-emit-runtime is segmenting
+(define bld-segment-out #f)        ; the port being segmented (runtime or an app unit)
 (define bld-segment-pending 0)     ; source bytes emitted since the last break
 (define (bld-segment-count! out n)
   (when (eq? out bld-segment-out)
@@ -1493,9 +1496,29 @@
                (after (let drop ((r rest) (i 0))
                         (if (or (null? r) (fx= i bld-app-init-chunk)) r (drop (cdr r) (fx+ i 1))))))
           (put-string out (string-append "(define (" nm ")\n"))
-          (for-each (lambda (s) (put-string out s) (put-string out "\n")) chunk)
+          (for-each (lambda (s)
+                      (put-string out s) (put-string out "\n")
+                      (bld-segment-count! out (+ (string-length s) 1)))
+                    chunk)
           (put-string out ")\n")
+          (bld-segment-break! out)
           (loop after (fx+ k 1) (cons nm names))))))
+
+;; One app unit's forms: DECLS, then BODIES in init chunks. Segmented like the
+;; runtime (see "boot image segments"): without breaks vfasl-convert-file folds
+;; the unit into one entry, and a closed-world app is one unit, so its whole
+;; image needed one contiguous buffer at boot (14.6MB on a 32-bit target, #2079).
+(define (bld-emit-app-unit! out tag decls bodies)
+  (set! bld-segment-out out)
+  (set! bld-segment-pending 0)
+  (for-each (lambda (s)
+              (put-string out s) (put-string out "\n")
+              (bld-segment-count! out (+ (string-length s) 1))
+              (bld-segment-break! out))
+            decls)
+  (let ((names (bld-emit-app-chunks out tag bodies)))
+    (set! bld-segment-out #f)
+    names))
 
 (define (bld-ns-prelude ns-name src)
   (let ((acc (list (string-append "(set-chez-ns! " (ei-str-lit ns-name) ")")))
@@ -3270,8 +3293,7 @@
                           (when split?
                             (put-string gout (string-append ";; app unit: " (caar gs) "\n")))
                           (let-values (((decls bodies) (bld-defer-app-strs (cdar gs))))
-                            (for-each (lambda (s) (put-string gout s) (put-string gout "\n")) decls)
-                            (let ((ns-names (bld-emit-app-chunks gout (bld-unit-tag (caar gs)) bodies)))
+                            (let ((ns-names (bld-emit-app-unit! gout (bld-unit-tag (caar gs)) decls bodies)))
                               (when split?
                                 (close-port gout)
                                 ;; a shaken app is one group holding every namespace

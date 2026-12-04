@@ -157,6 +157,54 @@
       (emit-load unbalanced 10)
       #f))
 
+;; --- (d) ----------------------------------------------------------------------
+;; An app unit is segmented like the runtime. A closed-world app is one unit,
+;; and unbroken it was one boot entry whose buffer had to be contiguous (#2079).
+(define (emit-app-unit decls bodies limit)
+  (let-values (((out get) (open-string-output-port)))
+    (let ((saved bld-segment-source-bytes))
+      (set! bld-segment-source-bytes limit)
+      (let ((names (dynamic-wind
+                     void
+                     (lambda () (bld-emit-app-unit! out "t" decls bodies))
+                     (lambda () (set! bld-segment-source-bytes saved)))))
+        (values (get) names)))))
+(define app-decls
+  (map (lambda (i) (string-append "(define (g" (number->string i) " x)\n  (list x \"(\"))")) (iota 40)))
+(define app-bodies
+  (map (lambda (i) (string-append "(set! v" (number->string i) " (g" (number->string i) " 1))")) (iota 40)))
+(define (count-breaks text)
+  (length (filter (lambda (l) (string=? l break-line)) (bld-string-lines text))))
+(define (top-level-forms text)
+  (let ((p (open-input-string text)))
+    (let loop ((acc '()))
+      (let ((d (read p)))
+        (if (eof-object? d) (reverse acc) (loop (cons d acc)))))))
+(let-values (((text names) (emit-app-unit app-decls app-bodies 200)))
+  (let ((breaks (count-breaks text))
+        (forms (top-level-forms text)))
+    (ok "(d) an app unit over the segment size is broken" (> breaks 5))
+    (ok "(d) breaks fall between the declarations and after the init chunks"
+        (let* ((tags (map (lambda (f)
+                            (cond ((equal? f '(define jolt-boot-segment-break '$install-library-entry)) 'break)
+                                  ((and (pair? (cadr f)) (memq (caadr f) (map string->symbol names))) 'chunk)
+                                  (else 'decl)))
+                          forms))
+               (first-chunk (let loop ((ts tags) (i 0)) (if (eq? (car ts) 'chunk) i (loop (cdr ts) (+ i 1))))))
+          (and (memq 'break (list-head tags first-chunk))
+               (memq 'break (list-tail tags first-chunk)))))
+    (ok "(d) the unit reads as its declarations, its chunks and the breaks"
+        (= (length forms) (+ (length app-decls) (length names) breaks)))
+    (ok "(d) every break is a top-level form"
+        (= breaks (length (filter (lambda (f) (equal? f '(define jolt-boot-segment-break '$install-library-entry)))
+                                  forms))))
+    (ok "(d) the init chunk names do not change"
+        (equal? names (let-values (((out get) (open-string-output-port)))
+                        (bld-emit-app-chunks out "t" app-bodies))))
+    (ok "(d) the unit stops segmenting its port once written" (not bld-segment-out))))
+(let-values (((text names) (emit-app-unit app-decls app-bodies (* 256 1024))))
+  (ok "(d) a small app unit gets no break" (= 0 (count-breaks text))))
+
 (system (string-append "rm -rf '" work "'"))
 (printf "\nbuild segments: ~a passed, ~a failed\n" (- total fails) fails)
 (when (> fails 0) (exit 1))
