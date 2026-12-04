@@ -224,6 +224,13 @@
                            (symbol (form-sym-ns head) (form-sym-name head))
                            (symbol (form-sym-name head)))
         :else nil))
+;; A call the JVM compiler types as a primitive double or float, as the
+;; signature table says (jvm-type): the call carries :jvm-prim-ret, and the
+;; numeric pass gives it that kind, so (/ (Math/ulp x) 0) is the double division
+;; whatever the method. Asked only of a call whose class the table knows.
+(defn stamp-prim-ret [ctx node env]
+  (let [k (case (jvm-type ctx node env) "double" :double "float" :float nil)]
+    (if k (assoc node :jvm-prim-ret k) node)))
 ;; HEAD is the call's head form (or "."), named by a refusal.
 (defn static-invoke [ctx f args env head]
   (let [cls (when (= :host-static (:op f)) (tag-class ctx (:class f)))
@@ -235,7 +242,9 @@
                           (refusal-symbol head)))
     (if (some? ps)
       (let [entry (method-overload-entry cls (:member f) acs)]
-        (assoc (invoke (if (string? entry) (assoc f :entry entry) f) args) :arg-casts (vec ps)))
+        (stamp-prim-ret ctx (assoc (invoke (if (string? entry) (assoc f :entry entry) f) args)
+                                   :arg-casts (vec ps))
+                        env))
       ;; no overload fits: the Reflector's member when the runtime has one
       ;; (records-interop.ss register-reflect-entry!)
       (let [rcs (when cls (reflect-arg-classes ctx args env))
@@ -997,3 +1006,15 @@
   (let [tag (when (form-sym? raw) (get (form-sym-meta raw) :tag))]
     (cond (or (sb-tag? tag) (= :sb (:hint target))) :sb
           (or (sbuf-tag? tag) (= :sbuf (:hint target))) :sbuf)))
+
+;; The :host-call node for (.m target args*), before stamp-prim-ret types it.
+(defn host-call-node [hname raw target cls args casts]
+  (cond-> {:op :host-call
+           :method (subs hname 1)
+           :target target
+           :args args}
+    (str-target-type raw target) (assoc :target-type :str)
+    (kw-target-type raw target) (assoc :target-type :kw)
+    (sb-target-type raw target) (assoc :target-type (sb-target-type raw target))
+    cls (assoc :target-class cls)
+    casts (assoc :arg-casts casts)))

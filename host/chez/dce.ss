@@ -124,15 +124,19 @@
 (define (dce-record-refs v acc)
   (if (or (symbol-t? v) (string? v) (keyword-t? v) (number? v) (char? v) (boolean? v) (jolt-nil? v))
       acc
-      (let* ((acc (if (jrec-record? v)
-                      (let* ((tag (jrec-tag v))
-                             (i (let loop ((k (- (string-length tag) 1)))
-                                  (if (char=? (string-ref tag k) #\.) k (loop (- k 1))))))
-                        (cons (string-append (substring tag 0 i) "/map->"
-                                             (substring tag (+ i 1) (string-length tag)))
-                              acc))
-                      acc))
-             (s (guard (e (#t jolt-nil)) (jolt-seq v))))
+      (let* ((dtag (hc-deftype-value-tag v))
+             (factory (lambda (tag prefix)
+                        (let ((i (let loop ((k (- (string-length tag) 1)))
+                                   (if (char=? (string-ref tag k) #\.) k (loop (- k 1))))))
+                          (string-append (substring tag 0 i) "/" prefix
+                                         (substring tag (+ i 1) (string-length tag))))))
+             (acc (cond ((jrec-record? v) (cons (factory (jrec-tag v) "map->") acc))
+                        ((jolt-nil? dtag) acc)
+                        (else (cons (factory dtag "->") acc))))
+             ;; a deftype is no seq: walk its field values instead
+             (s (if (jolt-nil? dtag)
+                    (guard (e (#t jolt-nil)) (jolt-seq v))
+                    (jolt-seq (hc-deftype-value-fields v)))))
         (if (jolt-nil? s)
             acc
             (fold-left (lambda (a x) (dce-record-refs x a)) acc (seq->list s))))))

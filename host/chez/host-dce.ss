@@ -32,9 +32,10 @@
 ;;
 ;; Sound only where nothing names a host binding at run time from data the build
 ;; cannot see: the caller runs it only for a closed-world build that shook its
-;; core without a bail and dropped the compiler, and hdce-shake! refuses (keeps
-;; everything) when the program reaches jolt.scheme/proc, which resolves any
-;; top-level Scheme name from a runtime string.
+;; core without a bail and dropped the compiler. jolt.scheme/proc and
+;; jolt.scheme/call resolve a top-level Scheme name from a string: a literal
+;; name keeps its define (str! -> sym!), and a name computed at run time can
+;; miss, which the lookup reports as "no top-level Scheme binding".
 
 ;; Top-level heads whose form registers into a name-keyed host table. Each is
 ;; gated on the strings of its FIRST argument, the registration's subject: the
@@ -293,9 +294,7 @@
 ;; derived tag at boot, and a copy of the surviving rows is what the derived
 ;; tag's callers need — they spell the same names. The class list
 ;; (jolt.host/class-names, all-classes) answers every class and tag
-;; registered, so reaching it keeps those registrations too. The
-;; class list also answers every class and tag registered, so it releases those
-;; registrations too.
+;; registered, so reaching it keeps those registrations too.
 (define hdce-member-heads '(register-host-methods! derive-host-methods! register-class-statics!))
 (define hdce-release-syms '(jolt-class-names))
 (define hdce-release-all-units-syms '(jolt-class-names))
@@ -677,9 +676,7 @@
       ;; which member rows and clauses survive
       keep-row?)))
 
-;; The run-time lookups by a name the graph cannot see. jolt.scheme/proc
-;; resolves any top-level Scheme binding from a string: refuse outright.
-;; Class/forName and ClassLoader.loadClass resolve a class from a string:
+;; The run-time lookups by a name the graph cannot see. Class/forName and ClassLoader.loadClass resolve a class from a string:
 ;; every static and constructor stays (all-interop).
 (define (hdce-app-strings root-datums)
   (let ((syms (make-eq-hashtable)) (strs (make-hashtable string-hash string=?)))
@@ -730,7 +727,7 @@
     (get)))
 
 ;; Shake RT-PATH in place against the app half in APP-PATHS. Answers
-;; (kept-units total-units kept-bytes total-bytes), or #f when it refused.
+;; (kept-units total-units kept-bytes total-bytes).
 (define (hdce-shake! rt-path app-paths)
   (let* ((app-datums (apply append (map (lambda (p) (map car (hdce-read-forms (hdce-read-file p))))
                                         app-paths)))

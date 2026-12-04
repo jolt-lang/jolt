@@ -491,6 +491,15 @@
 (check "[(.strip \" a \") (.stripLeading \" a \") (.stripTrailing \" a \") (.intern \"a\")]"
        "[\"a\" \"a \" \" a\" \"a\"]")
 
+;; with-precision binds *math-context* to a java.math.MathContext, so the
+;; class (and RoundingMode's constants) must construct here too, though this
+;; target has no BigDecimal for the context to round
+(check "(with-precision 5 (+ 1 2))" "3")
+(check "(with-precision 5 :rounding FLOOR (str *math-context*))" "\"precision=5 roundingMode=FLOOR\"")
+(check "[(str (java.math.MathContext. 7 java.math.RoundingMode/HALF_EVEN)) (= java.math.MathContext/DECIMAL32 (java.math.MathContext. \"precision=7 roundingMode=HALF_EVEN\")) (.getPrecision (java.math.MathContext. 3)) (class (java.math.MathContext. 3))]"
+       "[\"precision=7 roundingMode=HALF_EVEN\" true 3 java.math.MathContext]")
+(check "(try (java.math.MathContext. -1) (catch IllegalArgumentException e (ex-message e)))" "\"Digits < 0\"")
+
 (printf "eval-test: ~a failure(s)\n" failures)
 (if (= failures 0)
     (begin (display "eval-test: PASS — jolt compiles and evaluates on native gsi\n") (exit 0))
