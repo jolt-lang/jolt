@@ -16,6 +16,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   target with a 60MB heap, which ran out of memory there. App units now break
   between their declarations and init chunks the same way (#2079).
 
+### Performance
+
+- **Closed-world builds drop the host Scheme the program never reaches.**
+  `jolt build --closed-world` already shook `clojure.core`. When that shake
+  succeeds and the compiler is dropped, the build now also removes unreached
+  top-level forms from the runtime's Scheme host layer: interop shims, method
+  tables and `jolt.host` vars. A hello world's static image goes from 38.7MB to
+  35.4MB, its resident memory from 48MB to 44MB, and its peak from 58MB to 53MB.
+  A literal name handed to `jolt.scheme/proc` or `jolt.scheme/call` keeps its
+  binding; a name computed at run time can miss, and the lookup then throws
+  "no top-level Scheme binding". `JOLT_NO_HOST_SHAKE=1` turns it off.
+
+- **Closed-world builds also drop host methods the program never names.**
+  The host shake now works per method. A row of a host class's method table, a
+  static member, or a method arm (`((string=? method "x") ...)`) is kept only
+  when some kept code spells that method's name. Static members need a static
+  call site, or a runtime call of that static by name. Reflection keeps every
+  row (`getMethods`, `invokeInstanceMethod`, the class list). The probe hello
+  world goes from 35.4MB to 33.8MB of static image, 44MB to 43MB resident, and
+  10.4MB to 9.9MB of binary.
+
 ## [0.8.33] - 2026-12-04
 
 `go` blocks run on fibers by default, so a parked go no longer holds an OS

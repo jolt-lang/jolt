@@ -19,6 +19,7 @@
 
 (load "host/chez/emit-image.ss")
 (load "host/chez/dce.ss")
+(load "host/chez/host-dce.ss")
 ;; The build's own subprocesses that need no shell: PATH lookups and fixed-argv
 ;; tools (jolt-which, jolt-run-capture), and the compile workers.
 (load "host/chez/spawn.ss")
@@ -3309,6 +3310,18 @@
           (bld-emit-launcher! out entry-ns mode natives ext-roots library?)
           (close-port out))
         (ei-mark! "write flat.ss")
+        ;; A closed world whose core shook cleanly and which never compiles at
+        ;; run time keeps only the host Scheme its program reaches (host-dce.ss).
+        ;; The runtime half is per-app already when its core is shaken, so the
+        ;; uncached unit is the one rewritten. JOLT_NO_HOST_SHAKE=1 turns it off,
+        ;; for telling a host-shake drop from any other build problem.
+        (when (and split? core-strs drop-compiler? (not library?)
+                   (not (bld-profile-gen?)) (not (getenv "JOLT_NO_HOST_SHAKE")))
+          (let ((r (hdce-shake! rt-ss (cons flat-ss (append group-files (list post-ss))))))
+            (display (string-append "jolt build: host shake kept "
+                                    (number->string (car r)) " of "
+                                    (number->string (cadr r)) " runtime forms\n")))
+          (ei-mark! "host shake"))
         (bld-link! entry-ns out-path mode natives library? drop-compiler? builddir units boot boot-h main-c)
         ;; 5. what the linker kept is only known from the output: a {:lib}
         ;; native has to supply the symbols the app binds
