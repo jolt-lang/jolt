@@ -517,18 +517,36 @@
 ;; thread, can make libc calls on this thread. Two mkdir races in 2,900 lost
 ;; EEXIST that way and reported ENOMEM (jolt-lang/jolt#1529). So the thread's
 ;; errno address is taken first, and the call and the read sit inside
-;; disable-interrupts, which holds off the collect request. The arguments must
-;; not be able to raise: nothing here would re-enable interrupts. Same three
+;; disable-interrupts, which holds off the collect request. The operator and
+;; operands are evaluated before interrupts go off, and a raise from the call
+;; itself (a foreign procedure refusing an argument's type) re-enables them on
+;; its way out: left disabled, nothing would collect again and the timer ticks
+;; that preempt fibers would stop. The handler is installed before the call and
+;; the errno read sits inside it, so nothing runs between the two. Same three
 ;; accessor spellings process.ss uses: Darwin/BSD, glibc/musl, then bionic.
 (define-syntax io-call+errno
   (syntax-rules ()
-    ((_ call)
-     (let ((loc (and io-errno-loc (io-errno-loc))))
-       (disable-interrupts)
-       (let* ((r call)
-              (err (if loc (sa-foreign-ref 'int loc 0) 0)))
-         (enable-interrupts)
-         (values r err))))))
+    ((_ (f arg ...))
+     (io-call+errno-run f arg ...))))
+(define-syntax io-call+errno-run
+  (lambda (x)
+    (syntax-case x ()
+      ((_ f arg ...)
+       (with-syntax (((t ...) (generate-temporaries #'(arg ...))))
+         #'(let ((fp f) (t arg) ...)
+             (let ((loc (and io-errno-loc (io-errno-loc))))
+               (disable-interrupts)
+               (call-with-values
+                 (lambda ()
+                   (with-exception-handler
+                     (lambda (c) (enable-interrupts) (raise-continuable c))
+                     (lambda ()
+                       (let* ((r (fp t ...))
+                              (err (if loc (sa-foreign-ref 'int loc 0) 0)))
+                         (values r err)))))
+                 (lambda (r err)
+                   (enable-interrupts)
+                   (values r err))))))))))
 
 ;; --- how many processors can this process use ---------------------------------
 ;; Backs jolt.host/available-processors, which Runtime.availableProcessors and

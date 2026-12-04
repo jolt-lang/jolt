@@ -58,5 +58,21 @@
                                   (make-irritants-condition (list 1)))))))
     '("java.io.IOException" "thing: went wrong 1"))
 
+;; io-call+errno runs its call with interrupts disabled. A call that raises
+;; before reaching C (an operand that throws, or a foreign procedure refusing an
+;; argument's type) must not leave them disabled: nothing would collect again,
+;; and timer ticks, which drive fiber preemption, would stop.
+(define (interrupt-depth) (disable-interrupts) (enable-interrupts))
+(define c-access (foreign-procedure "access" (string int) int))
+(guard (e (#t #f)) (io-call+errno (c-access 42 0)))
+(ok "a foreign argument refused inside io-call+errno re-enables interrupts"
+    (interrupt-depth) 0)
+(guard (e (#t #f)) (io-call+errno (c-access (raise 'operand) 0)))
+(ok "an operand that raises inside io-call+errno re-enables interrupts"
+    (interrupt-depth) 0)
+(ok "io-call+errno still answers the call's result and errno"
+    (call-with-values (lambda () (io-call+errno (c-access "/nonexistent-jolt-path" 0))) list)
+    '(-1 2))
+
 (printf "io-errno-message: ~a checks, ~a failures\n" total fails)
 (exit (if (= fails 0) 0 1))
