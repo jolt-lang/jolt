@@ -493,6 +493,12 @@
 (define (sa-baked-global sym)
   #f)
 
+;; (sa-top-level-set! sym v) -> unspecified
+;; Write the top-level binding of SYM. Degradation: raises — only a Chez
+;; `jolt build` drops a linked def's setter, so nothing here calls it.
+(define (sa-top-level-set! sym v)
+  (error 'sa-top-level-set! "no setter-less linked defs on this target" sym))
+
 ;; (sa-expand-around! around) -> unspecified
 ;; Run every expansion in the process as (AROUND THUNK). Contract: AROUND sees
 ;; every expansion. Degradation: a no-op. The Chez target needs it because
