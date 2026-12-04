@@ -1754,6 +1754,7 @@
     ("byte-order" . "java.nio.ByteOrder")
     ("coder-result" . "java.nio.charset.CoderResult")
     ("math-context" . "java.math.MathContext")
+    ("rounding-mode" . "java.math.RoundingMode")
     ("coding-error-action" . "java.nio.charset.CodingErrorAction")
     ("arraylist" . "java.util.ArrayList")
     ("arrays-aslist" . "java.util.Arrays$ArrayList")

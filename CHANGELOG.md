@@ -147,6 +147,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`with-precision` works on Gambit again**, which has no BigDecimal but
+  now carries `MathContext` and the `RoundingMode` constants, so the binding
+  constructs. `BigDecimal(String)`, `bigdec` and the `char[]` constructors
+  refuse bad input with the JDK's `NumberFormatException` messages ("Character
+  x is neither a decimal digit number…", "No digits found.", running off the
+  end as an `ArrayIndexOutOfBoundsException` cause), and accept any Unicode
+  digit as the JDK does. The `BigDecimal` arithmetic members refuse an operand
+  that is no `BigDecimal` (a long, double or ratio) with the JVM's
+  `ClassCastException` or "No matching method" instead of converting it. A
+  resolved call casting a `BigDecimal` argument tests it inline, as it does a
+  `String` or `Long`, instead of walking the class model.
+
 - **`BigDecimal` methods no longer round to `*math-context*`.** Only
   Clojure's arithmetic does on the JVM: `(with-precision 2 (.add 1.234M 1M))`
   is `2.234M`, and `.divide` without a context still throws on a

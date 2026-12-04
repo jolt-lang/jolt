@@ -640,17 +640,6 @@
            :jvm "throws ClassCastException"
            :jolt "2"}
    :note "Found by make fuzz (jolt-7tp73). Sorted colls are refused as on the JVM. Verified against Clojure 1.12.5."}
-  ;; BigDecimal's parser reports running off the end of its input as an
-  ;; ArrayIndexOutOfBoundsException it wraps in the NumberFormatException; which
-  ;; inputs do is an accident of that parser ("" and "1e" do, "x" does not).
-  {:category :permissive
-   :behavior "(bigdec \"\") — the NumberFormatException's cause"
-   :jvm "a NumberFormatException caused by ArrayIndexOutOfBoundsException"
-   :jolt "a NumberFormatException with no cause"
-   :check {:expr "(bigdec \"\")"
-           :jvm "throws ArrayIndexOutOfBoundsException"
-           :jolt "throws NumberFormatException"}
-   :note "Found by make fuzz (jolt-t75l5). The class callers catch is the same. Verified against Clojure 1.12.5."}
   ;; doseq with an unknown keyword among its bindings: the reference fails from
   ;; inside its own expansion (a NullPointerException, its "steppair" is null),
   ;; while for refuses the same keyword by name. jolt refuses both by name.
