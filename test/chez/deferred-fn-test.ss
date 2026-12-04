@@ -167,6 +167,24 @@
     (equal? (vector->list results) (map (lambda (i) (* i i)) (iota 8))))
 (ok "...and leave it compiled" (compiled? sq))
 
+;; --- a top-level loop is compiled, not interpreted ---------------------------
+;; A form with no lambda left in it is run by Chez's interpreter (rt.ss
+;; jolt-eval-top-form), which is right for def and registration glue and 50-75x
+;; slower for a loop. A def whose init loops must cost what the same loop costs
+;; inside a fn; the bound leaves an order of magnitude either way.
+(define (ms thunk) (let ((t0 (real-time))) (thunk) (- (real-time) t0)))
+(define (best-ms thunk) (min (ms thunk) (ms thunk) (ms thunk)))
+(define loop-src "(loop [i 0 acc 0] (if (< i 5000000) (recur (inc i) (+ acc (bit-and i 7))) acc))")
+(jolt-eval (string-append "(defn in-fn [] " loop-src ")") "dfl")
+(jolt-eval "(in-fn)" "dfl")
+(let ((fn-ms (best-ms (lambda () (jolt-eval "(in-fn)" "dfl"))))
+      (def-ms (best-ms (lambda () (jolt-eval (string-append "(def at-top " loop-src ")") "dfl"))))
+      (dotimes-ms (best-ms (lambda () (jolt-eval "(dotimes [i 5000000] (bit-and i 3))" "dfl")))))
+  (ok "a def whose init loops runs compiled"
+      (and (eqv? (root "dfl" "at-top") (jolt-eval "(in-fn)" "dfl"))
+           (< def-ms (+ 60 (* 8 fn-ms)))))
+  (ok "a top-level dotimes runs compiled" (< dotimes-ms (+ 60 (* 8 fn-ms)))))
+
 ;; --- where deferral does not apply ------------------------------------------
 ;; the text the AOT cache compiles as a file: the mark is the identity macro
 (let ((txt (emit-src "dfc" "(defn filed [x] (* 3 x))")))

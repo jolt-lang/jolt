@@ -3290,10 +3290,19 @@
 ;; Nothing is deferred while jolt.profile instruments, in either mode: that code
 ;; is compiled as it loads, under the instrumentation it loaded under.
 ;;
-;; A form that runs once at load time and creates no non-deferred closures (no
-;; remaining lambda or case-lambda outside quote) uses Chez's interpreter,
-;; avoiding register allocation and native codegen for one-shot load glue.
-;; Deferred fn bodies still compile natively on first call (deferred-fn-force!).
+;; A form that runs once at load time, creates no non-deferred closures (no
+;; remaining lambda or case-lambda outside quote) and cannot iterate uses Chez's
+;; interpreter, avoiding register allocation and native codegen for one-shot
+;; load glue. Deferred fn bodies still compile natively on first call
+;; (deferred-fn-force!).
+;;
+;; "Cannot iterate" is what bounds the interpreter's cost by the form's size: a
+;; top-level loop / dotimes / doseq / while, or a def whose init loops, holds no
+;; lambda either, and interpreted it ran 50-75x slower than compiled. The back
+;; end writes every loop as a named let (emit-loop; a fn-level recur target is
+;; one too, under its lambda), so a named let -- or a Scheme do loop, should an
+;; emitter ever write one -- sends the form to the compiler like a lambda does
+;; (has-lambda? below is "must be compiled").
 (define (dfi-strip x) (if (annotation? x) (annotation-expression x) x))
 (define (jolt-eval-top-form form)
   (if (or (sa-profile-instrumenting?) (jolt-debug-locals-instrumenting?))
@@ -3316,6 +3325,11 @@
                                            (list 'lambda names (car (cddddr e)))))
                              (cons 'list names))))
                     (else
+                     ;; a loop: compile the form, as a lambda does
+                     (when (or (eq? h 'do)
+                               (and (eq? h 'let) (pair? (cdr e))
+                                    (symbol? (dfi-strip (cadr e)))))
+                       (set! has-lambda? #t))
                      (let loop ((p e))
                        (when (pair? p)
                          (set-car! p (walk (car p)))
