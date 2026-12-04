@@ -213,7 +213,9 @@
 
 ;; jolt models every number as a double, so vector indices arrive as flonums —
 ;; coerce an integer-valued index to a Scheme fixnum before bounds math.
-(define (->idx i) (if (fixnum? i) i (if (flonum? i) (exact (fltruncate i)) i)))
+;; A double index is RT.intCast's longCast first (jolt-long-of-double): NaN is
+;; 0 and an infinity is "Value out of range for long", not Chez's exact error.
+(define (->idx i) (if (fixnum? i) i (if (flonum? i) (jolt-long-of-double i) i)))
 ;; An int-indexed op (nth, aget, aset, subs, subvec, .charAt) takes its index
 ;; through RT.intCast on the JVM before it looks at the collection: longCast
 ;; (a double or bignum past the long range is IllegalArgumentException "Value
@@ -307,7 +309,7 @@
   (pvec-ref-or p i
     (if (jolt-nil? i)
         (jolt-throw (jolt-host-throwable "java.lang.NullPointerException" "nth index"))
-        (let ((i (if (flonum? i) (exact (fltruncate i)) i)))
+        (let ((i (->idx i)))
           (if (and (fixnum? i) (fx>=? i 0) (fx<? i (pvec-cnt p)))
               (pvec-nth-in-range p i)
               (begin

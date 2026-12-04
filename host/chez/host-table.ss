@@ -540,9 +540,14 @@
 (define (bt-default-comparable? k)
   (or (jolt-nil? k) (fixnum? k) (string? k) (keyword-t? k) (flonum? k) (symbol-t? k)
       (char? k) (boolean? k) (pvec? k) (jolt-number? k)
-      ;; only a definite no refuses: a value whose class jolt cannot name passes
+      ;; only a definite no refuses: a value whose class jolt cannot name, or
+      ;; names but the class graph has no ancestry for, passes; a modelled class
+      ;; passes when it reaches Comparable or Number (an AtomicLong is a Number)
       (let ((cn (jolt-class-name k)))
-        (or (not (string? cn)) (jch-isa? cn "java.lang.Comparable")))))
+        (or (not (string? cn))
+            (jch-isa? cn "java.lang.Comparable")
+            (jch-isa? cn "java.lang.Number")
+            (not (or (jch-known-exact? cn) (pair? (jch-closure cn))))))))
 (define (bt-assoc tree cmp k v)
   (if (jolt-nil? tree)
       (begin
