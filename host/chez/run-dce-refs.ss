@@ -423,7 +423,16 @@
                                       (rec "gate.app/-main" '()))
                             "gate.app/-main" '())))))
     (gate-check "allow: a <form> bail lists the form" (gate-sub? out "  <form> -> clojure.core/resolve\n") #t)
-    (gate-check "allow: a <form> bail prints no hint" (gate-sub? out ":jolt/tree-shake") #f)))
+    (gate-check "allow: a <form> bail prints no hint" (gate-sub? out ":jolt/tree-shake") #f))
+  ;; an app's top-level form says which namespace it is in, so a refusal can be
+  ;; traced to its source (ring-core's cookies once read only as <form>)
+  (let ((out (with-output-to-string
+               (lambda ()
+                 (dce-shake '() (list (dce-rec-kept-in '("clojure.core/eval") "(eval-at-load)" "gate.lib")
+                                      (rec "gate.app/-main" '()))
+                            "gate.app/-main" '())))))
+    (gate-check "a top-level form's bail names its namespace"
+                (gate-sub? out "  <a top-level form in gate.lib> -> clojure.core/eval\n") #t)))
 
 ;; --- :allow-dynamic covers a vouched def's computed require ------------------
 ;; spec.gen's dynaload is a (require (symbol ns)) followed by a resolve, in one

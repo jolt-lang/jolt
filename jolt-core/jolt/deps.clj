@@ -1268,6 +1268,25 @@
          (:deps bb-extra)
          (:extra-deps argmap)))
 
+;; :jolt/build from the project, then from each selected alias in order, as
+;; `jolt -A:release build` reads it: an alias's :jolt/build {:opt true
+;; :closed-world true} is how a project keeps a release profile, and reading
+;; only the top-level map built that profile as a plain build without a word.
+;; Scalar keys go to the alias (the later alias over the earlier), and the
+;; list-valued ones (:embed, :include, :exclude-resources) add to the project's,
+;; as :extra-paths adds to :paths.
+(def ^:private build-list-keys #{:embed :include :exclude-resources})
+(defn- build-options-for [edn argmap]
+  (let [alias-build (:jolt/build argmap)]
+    (if (map? alias-build)
+      (reduce-kv (fn [m k v]
+                   (if (and (build-list-keys k) (sequential? (get m k)) (sequential? v))
+                     (assoc m k (vec (distinct (concat (get m k) v))))
+                     (assoc m k v)))
+                 (or (:jolt/build edn) {})
+                 alias-build)
+      (:jolt/build edn))))
+
 (defn- check-resolved-project!
   "The checks that need the resolution in hand: every :jolt/min-version floor,
   and a warning for deps whose :deps/prep-lib steps jolt does not run."
@@ -1309,8 +1328,8 @@
    :project-dir project-dir
    :project-paths (vec project-paths)
    :project-roots (vec project-roots)
-   :build (:jolt/build edn)
-   :embed-dirs (mapv #(abspath project-dir %) (:embed (:jolt/build edn)))
+   :build (build-options-for edn argmap)
+   :embed-dirs (mapv #(abspath project-dir %) (:embed (build-options-for edn argmap)))
    ;; :tasks from both files, bb.edn last — a name in both is babashka's.
    ;; (When bb.edn IS the project config the second merge is a no-op.)
    :tasks (not-empty (merge (:tasks edn) (:tasks bb-edn)))
@@ -1332,7 +1351,11 @@
    ;; project's list is where an app allows a site in a library that has
    ;; not shipped its own list yet.
    :allow-dynamic (dedup-by identity
-                            (concat (decl/allow-dynamic-entries edn) dep-allow-dynamic))
+                            ;; a selected alias's :jolt/tree-shake vouches too,
+                            ;; beside the :jolt/build profile it may carry
+                            (concat (decl/allow-dynamic-entries edn)
+                                    (decl/allow-dynamic-entries argmap)
+                                    dep-allow-dynamic))
    ;; declared host-class providers (RFC 0014), the project's own first: a
    ;; project may supply a class itself rather than take a library's.
    ;; A closer declaration overrides a farther one — the project's over any
