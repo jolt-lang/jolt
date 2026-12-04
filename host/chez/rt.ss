@@ -2352,6 +2352,11 @@
   (fields ns name (mutable root) (mutable defined?) (mutable meta) (mutable macro?)
           (mutable dyn-bound?) (mutable dynamic?))
   (nongenerative var-cell-v5))
+(jolt-var-value-install! var-cell?
+                         (lambda (a b) (and (string=? (var-cell-ns a) (var-cell-ns b))
+                                            (string=? (var-cell-name a) (var-cell-name b))))
+                         (make-var-cell "jolt.probe" "a" #f #f #f #f #f #f)
+                         (make-var-cell "jolt.probe" "b" #f #f #f #f #f #f))
 (define var-table (make-hashtable string-hash string=?))
 (define var-table-mu (make-mutex))
 ;; var-table-mu covers EVERY mutation of var-table and of ns-has-vars-set below
