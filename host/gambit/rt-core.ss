@@ -676,7 +676,8 @@
   (if var-root-write-hook (var-root-write-hook c))
   (var-cell-root-set! c v)
   (let ((l (hashtable-ref var-linked-tbl c #f)))
-    (when l ((cdr l) v))))
+    ;; a #f setter is a Chez build's top-level binding (rt.ss); none arrives here
+    (when (and l (cdr l)) ((cdr l) v))))
 (define (var-linked-symbol c)
   (let ((l (hashtable-ref var-linked-tbl c #f)))
     (and l (car l))))
