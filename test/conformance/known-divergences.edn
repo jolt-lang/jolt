@@ -540,6 +540,20 @@
            :jvm "throws IllegalArgumentException"
            :jolt "[\\b 1]"}
    :note "jolt-aenwy. Kept: libraries ported to jolt read vectors through aget, and making it strict would break them for no gain on portable code."}
+  ;; An overloaded String/StringBuilder method takes a double where it wants an
+  ;; int index. The JVM's Reflector converts a double to an int parameter only
+  ;; when one method has that name and arity (.charAt, StringBuilder's
+  ;; .indexOf); with overloads it finds none and refuses. jolt's shims read the
+  ;; index as a number either way. Kept by decision: the answer is the one the
+  ;; int index gives, only more permissive.
+  {:category :permissive
+   :behavior "(.indexOf \"abcabc\" \"b\" 2.0), (.lastIndexOf s \"b\" 3.0), (.insert sb 1.0 \"X\"), (.deleteCharAt sb 1.0)"
+   :jvm "throws IllegalArgumentException \"No matching method indexOf found taking 2 args for class java.lang.String\" (likewise lastIndexOf, and insert/deleteCharAt for class java.lang.StringBuilder)"
+   :jolt "4, 1, \"aXbc\", \"ac\": the double is taken as the int index"
+   :check {:expr "(let [t (fn [f] (try (f) (catch IllegalArgumentException e (ex-message e))))] [(t #(.indexOf \"abcabc\" \"b\" (identity 2.0))) (t #(.lastIndexOf \"abcabc\" \"b\" (identity 3.0))) (t #(str (.insert (StringBuilder. \"abc\") (identity 1.0) \"X\"))) (t #(str (.deleteCharAt (StringBuilder. \"abc\") (identity 1.0))))])"
+           :jvm "[\"No matching method indexOf found taking 2 args for class java.lang.String\" \"No matching method lastIndexOf found taking 2 args for class java.lang.String\" \"No matching method insert found taking 2 args for class java.lang.StringBuilder\" \"No matching method deleteCharAt found taking 1 args for class java.lang.StringBuilder\"]"
+           :jolt "[4 1 \"aXbc\" \"ac\"]"}
+   :note "A single-overload method converts on both: (.charAt \"abc\" 1.0) is \\b everywhere. (.indexOf \"abcabc\" 98.0) is 1 on jolt (the double read as the char code of b), the same No matching method on the JVM."}
   ;; A call the form itself proves can never succeed is refused at compile
   ;; time (:analyze/type-error), even in a branch that never runs. The JVM
   ;; compiles it and throws only if the call executes. Kept by decision for

@@ -33,6 +33,9 @@
 ;; significant digits. Running off the end of the input is the JVM's
 ;; ArrayIndexOutOfBoundsException, which it wraps as the cause of a
 ;; NumberFormatException with no message ("" and "1e" do; "x" does not).
+;; This host has BigDecimal values, so a macro's 1M argument is one
+;; (host-contract.ss hc-literal-form->value). Gambit answers #f.
+(define jolt-host-bigdec? #t)
 (define (jolt-bigdec-from-string s) (jbd-parse-chars s 0 (string-length s)))
 (define jbd-nfe-bad-char-tail
   " is neither a decimal digit number, decimal point, nor \"e\" notation exponential mark.")

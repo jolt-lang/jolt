@@ -16,6 +16,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   target with a 60MB heap, which ran out of memory there. App units now break
   between their declarations and init chunks the same way (#2079).
 
+- **A macro gets a `1M`, `#inst` or `#uuid` literal as the value, not a map.**
+  `(defmacro k [x] (class x)) (k 1M)` answered
+  `clojure.lang.PersistentArrayMap`, the reader's internal
+  `{:jolt/type :jolt/tagged :tag :bigdec :form "1"}`, where the JVM answers
+  `java.math.BigDecimal`; `#inst` and `#uuid` arguments were maps the same
+  way. A macro now sees the BigDecimal, Date or UUID in its arguments, nested
+  in collections, in `&form`, and in a collection argument's metadata (where a
+  set literal was also still a map), so `(= x 1.5M)`, `(decimal? x)` and
+  `(pr-str x)` answer as on the JVM. A data reader fn is handed the same
+  values instead of the reader's forms, and a quote holding a live BigDecimal,
+  Date, UUID or Float compiles instead of failing with "unsupported quoted
+  form".
+
 ### Performance
 
 - **Closed-world builds drop the host Scheme the program never reaches.**
@@ -294,6 +307,22 @@ JDK and compare scale; `=` and `hash` still compare by value.
   `(identical? r (dissoc r :x))` was true. A plain deftype now throws
   `ClassCastException` on `dissoc`, as on the JVM, where it used to be read as
   a map of its fields.
+
+- **`jolt -A:alias build` reads the alias's `:jolt/build`.** An alias such as
+  `:release {:jolt/build {:opt true :closed-world true}}` was ignored, so the
+  release profile built as a plain binary, three times the size, without a
+  warning. The selected aliases' `:jolt/build` now merges over the project's,
+  appending `:embed`, `:include` and `:exclude-resources`. An alias's
+  `:jolt/tree-shake {:allow-dynamic […]}` counts too.
+
+- **Closed-world builds of ring apps are no longer refused.** ring-core's
+  cookies extend a protocol to Joda-Time's classes through `eval` of a quoted
+  form when the namespace loads, behind a `Class/forName` guard. The tree shake
+  saw the `eval` and refused every app that used ring's cookie middleware. An
+  `eval` of a quoted form at load time is now compiled in place, which is the
+  same program: it runs in the namespace being loaded, outside any fn body, in
+  a top-level form that does not rebind or read `*ns*`. A refusal caused by a
+  top-level form now names that form's namespace instead of printing `<form>`.
 
 - **`cl-format` has `~P`, `~E`, `~G` and English `~R`.** Plural, exponential
   and general float directives were undefined, and `~R` / `~:R` without a

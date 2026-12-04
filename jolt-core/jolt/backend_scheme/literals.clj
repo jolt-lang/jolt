@@ -5,7 +5,9 @@
   quote pool is bound."
   (:require [clojure.string :as str]
             [jolt.host
-             :refer [form-sym? form-sym-name form-sym-ns form-sym-meta form-list? form-vec? form-map? form-set? form-char? form-literal? form-elements form-vec-items form-map-pairs form-set-items form-char-code form-regex? form-regex-source form-inst? form-inst-source form-uuid? form-uuid-source form-bigdec? form-bigdec-source form-class-value? form-class-value-name form-coll-meta]]
+             :refer [form-sym? form-sym-name form-sym-ns form-sym-meta form-list? form-vec? form-map? form-set? form-char? form-literal? form-elements form-vec-items form-map-pairs form-set-items form-char-code form-regex? form-regex-source form-inst? form-inst-source form-uuid? form-uuid-source form-bigdec? form-bigdec-source form-class-value? form-class-value-name form-coll-meta
+                     form-bigdec-value? form-bigdec-value-source form-inst-value? form-inst-value-source
+                     form-uuid-value? form-uuid-value-source form-float-value? form-float-value-double]]
             [jolt.backend-scheme.names :refer [chez-str-lit]]
             [jolt.backend-scheme.hoist :refer [hoist-const]]))
 
@@ -165,6 +167,15 @@
     ;; (first '[1.5M]) was an opaque object printing as #bigdec "1.5", = to
     ;; nothing, and (eval '(+ 1.5M 1)) could not compile it.
     (form-bigdec? form) (str "(jolt-bigdec-from-string " (chez-str-lit (form-bigdec-source form)) ")")
+    ;; ...and the VALUES themselves: a macro's 1M/#inst/#uuid argument is the
+    ;; value the reader builds (host-contract.ss hc-literal-form->value), so a
+    ;; quote it lands under holds one, as does a quote a macro builds around a
+    ;; value it computed. Each rebuilds from its canonical text, as the analyzer's
+    ;; value leaves do; a Float, which has no literal, through its cast.
+    (form-bigdec-value? form) (str "(jolt-bigdec-from-string " (chez-str-lit (form-bigdec-value-source form)) ")")
+    (form-inst-value? form) (str "(jolt-inst-from-string " (chez-str-lit (form-inst-value-source form)) ")")
+    (form-uuid-value? form) (str "(jolt-uuid-from-string " (chez-str-lit (form-uuid-value-source form)) ")")
+    (form-float-value? form) (str "(jolt-float " (emit-const (form-float-value-double form)) ")")
     :else nil))
 
 ;; a quoted custom #tag with no registered reader -> a tagged-literal value

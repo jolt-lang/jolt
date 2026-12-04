@@ -55,6 +55,9 @@
              (and (digit? (string-ref s j))
                   (loop (+ j 1) (+ (* acc 10) (- (char->integer (string-ref s j)) 48))))))))
 
+;; This host has #inst values, so a macro's #inst argument is one
+;; (host-contract.ss hc-literal-form->value). Gambit answers #f.
+(define jolt-host-inst? #t)
 (define (jolt-inst-from-string ts0)
   ;; a leading '-' marks a negative (proleptic) year; the rest of the field may be
   ;; more than 4 digits (java.time prints -999999999-…). Read the year up to the
