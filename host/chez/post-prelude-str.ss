@@ -44,6 +44,20 @@
           (str-replace-literal (str-coerce s) match replacement))
          (else (jolt-invoke ov-replace s match replacement)))))))
 (def-var! "clojure.string" "replace" jolt-string-replace)
+;; clojure.string/split, split-lines, and join: bypass the prelude's Clojure
+;; wrappers (split -> split* -> int -> str-split -> vec -> peek/pop, and
+;; join -> str-join varargs) and go straight to the direct-pvec splitters and
+;; pre-sized join in natives-str.ss.
+(def-var! "clojure.string" "split"
+  (case-lambda
+    ((s re) (if (jolt-nil? s) jolt-nil (str-split-pvec re s 0)))
+    ((s re limit) (if (jolt-nil? s) jolt-nil (str-split-pvec re s (jolt-int-cast limit))))))
+(def-var! "clojure.string" "split-lines"
+  (lambda (s) (if (jolt-nil? s) jolt-nil (str-split-crlf-pvec s 0))))
+(def-var! "clojure.string" "join"
+  (case-lambda
+    ((coll) (str-join-2 coll ""))
+    ((sep coll) (str-join-2 coll (jolt-str-piece sep)))))
 
 ;; A confined reduce-kv whose callback only hands its accumulator to a final
 ;; (assoc acc K V); jolt.passes.facts/reducer-confinement-at proves that shape.

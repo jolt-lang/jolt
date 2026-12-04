@@ -54,6 +54,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- **`clojure.string/split` and `join` skip the regex engine and the
+  intermediate lists.** A regex now caches how it splits. `#"\s+"`, `#"\s"`,
+  `#"\r?\n"`, a literal, a literal followed by `+`, and a plain ASCII class
+  such as `#"[,;]"` or `#"[ \t]+"` are scanned directly, with
+  `Pattern.split`'s limit rules; any other pattern still goes through the
+  engine, which reuses one match vector for the whole split. The parts are
+  built straight into the vector, and `join` sums the lengths first and fills
+  one string. `split`, `split-lines` and `join` are bound to these natives.
+  Splitting 200k log lines on `#"\s+"` and joining each with `","` goes from
+  305 ms to 47 ms; babashka takes 163 ms.
+
 - **A built app's defs no longer carry a setter closure each.** `jolt build`
   registers a linked app def without its `(lambda (v) (set! jv$… v))`; a root
   write (`alter-var-root`, `with-redefs`, a re-def) reaches the top-level
