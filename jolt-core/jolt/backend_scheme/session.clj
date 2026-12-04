@@ -162,7 +162,7 @@
 ;; With this on, a top-level def whose init is a fn literal wraps that init in
 ;; (jolt-deferrable-fn MASK VFIXED INIT): an identity macro (rt.ss) wherever the
 ;; text is compiled as a file, and to the runtime's in-process eval a mark that
-;; INIT may be compiled on its first call instead (rt.ss jolt-defer-fn-inits).
+;; INIT may be compiled on its first call instead (rt.ss jolt-eval-top-form).
 ;; On for runtime eval (compile-eval.ss). Off for the seed mint (emit-image.ss)
 ;; and for `jolt build`, whose fresh unit starts with it off. See lambda.clj emit-def-fn-init.
 (defn defer-fns? [] @(:defer-fns? (cur)))

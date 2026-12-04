@@ -167,6 +167,54 @@
     (equal? (vector->list results) (map (lambda (i) (* i i)) (iota 8))))
 (ok "...and leave it compiled" (compiled? sq))
 
+;; --- glue is interpreted; a closure or a loop is compiled -------------------
+;; Once a root fn def is a stand-in, what is left of most top-level forms runs
+;; once and keeps nothing, so jolt-eval-top-form hands it to Chez's interpreter
+;; (rt.ss). A form that makes a closure it keeps, or that loops, is compiled as
+;; before: interpreted, a loop ran 50-75x slower.
+(define (compiled-form? ns src)
+  (let ((compile? (box #f)))
+    (dfi-walk (read (open-input-string (emit-src ns src))) compile?)
+    (unbox compile?)))
+(define loop-src "(loop [i 0 acc 0] (if (< i 5000000) (recur (inc i) (+ acc (bit-and i 7))) acc))")
+(ok "a def of a constant is interpreted" (not (compiled-form? "dfl" "(def k {:a [1 2] :b \"s\"})")))
+(ok "a defn is interpreted: its body waits for the first call"
+    (not (compiled-form? "dfl" "(defn plus1 [x] (inc x))")))
+(ok "a def whose init makes a closure is compiled"
+    (compiled-form? "dfl" "(def twice-inc (comp inc (fn [x] (* 2 x))))"))
+(ok "a def whose init loops is compiled"
+    (compiled-form? "dfl" (string-append "(def at-top " loop-src ")")))
+(ok "a top-level dotimes is compiled" (compiled-form? "dfl" "(dotimes [i 3] (bit-and i 3))"))
+(ok "a top-level doseq is compiled" (compiled-form? "dfl" "(doseq [i [1 2 3]] (bit-and i 3))"))
+;; either evaluator binds the same value and raises the same error; the
+;; instrumenting mode is the one that compiles every form
+(define (both-ways thunk)
+  (let ((interpreted (thunk)))
+    (sa-profile-instrument! #t)
+    (let ((compiled (guard (e (#t (sa-profile-instrument! #f) (raise e))) (thunk))))
+      (sa-profile-instrument! #f)
+      (cons interpreted compiled))))
+(let ((r (both-ways (lambda () (jolt-eval "(def k {:a [1 2] :b \"s\"})" "dfl") (root "dfl" "k")))))
+  (ok "an interpreted def binds what a compiled one binds"
+      (and (jolt= (car r) (cdr r))
+           (jolt= (car r) (jolt-eval "{:a [1 2] :b \"s\"}" "dfl")))))
+(let ((r (both-ways (lambda () (throw-text (lambda () (jolt-eval "(def bad (/ 1 0))" "dfl")))))))
+  (ok "an interpreted form raises what a compiled one raises"
+      (and (string? (car r)) (equal? (car r) (cdr r)))))
+;; and the loop really is compiled: a def whose init loops costs what the same
+;; loop costs inside a fn. The bound leaves an order of magnitude either way.
+(define (ms thunk) (let ((t0 (real-time))) (thunk) (- (real-time) t0)))
+(define (best-ms thunk) (min (ms thunk) (ms thunk) (ms thunk)))
+(jolt-eval (string-append "(defn in-fn [] " loop-src ")") "dfl")
+(jolt-eval "(in-fn)" "dfl")
+(let ((fn-ms (best-ms (lambda () (jolt-eval "(in-fn)" "dfl"))))
+      (def-ms (best-ms (lambda () (jolt-eval (string-append "(def at-top " loop-src ")") "dfl"))))
+      (dotimes-ms (best-ms (lambda () (jolt-eval "(dotimes [i 5000000] (bit-and i 3))" "dfl")))))
+  (ok "a def whose init loops runs compiled"
+      (and (eqv? (root "dfl" "at-top") (jolt-eval "(in-fn)" "dfl"))
+           (< def-ms (+ 60 (* 8 fn-ms)))))
+  (ok "a top-level dotimes runs compiled" (< dotimes-ms (+ 60 (* 8 fn-ms)))))
+
 ;; --- where deferral does not apply ------------------------------------------
 ;; the text the AOT cache compiles as a file: the mark is the identity macro
 (let ((txt (emit-src "dfc" "(defn filed [x] (* 3 x))")))
