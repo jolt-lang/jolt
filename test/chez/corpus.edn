@@ -396,6 +396,13 @@
   {:suite "reify / IPending" :label "realized? dispatches to the isRealized method" :expected "true" :actual "(realized? (reify clojure.lang.IPending (isRealized [_] true)))" :portability :jvm}
   {:suite "compilation unit / top-level do" :label "defmacro then use in one top-level do" :expected "42" :actual "(do (defmacro cu-m [] 42) (cu-m))" :portability :jvm}
   {:suite "compilation unit / top-level do" :label "a macro expanding to do unrolls into top-level forms" :expected "8" :actual "(do (defmacro cu-emit [] (quote (do (def cu-x 7) (def cu-y (+ cu-x 1))))) (cu-emit) cu-y)" :portability :jvm}
+  ;; A top-level macro call is expanded once, as Compiler.eval does: the probe
+  ;; for a (do ...) expansion hands its expansions to the analyzer instead of
+  ;; the analyzer expanding the form again. jolt-80zcq
+  {:suite "compilation unit / expand once" :label "a top-level macro call runs its expander once" :expected "1" :actual "(do (def xo-n1 (atom 0)) (defmacro xo-wrap [x] (swap! xo-n1 inc) x) (xo-wrap 1) @xo-n1)" :portability :jvm}
+  {:suite "compilation unit / expand once" :label "each macro in a top-level expansion chain runs once" :expected "2" :actual "(do (def xo-n2 (atom 0)) (defmacro xo-b [] (swap! xo-n2 inc) 2) (defmacro xo-a [] (swap! xo-n2 inc) (quote (xo-b))) (xo-a) @xo-n2)" :portability :jvm}
+  {:suite "compilation unit / expand once" :label "a macro expanding to do runs its expander once" :expected "1" :actual "(do (def xo-n3 (atom 0)) (defmacro xo-d [] (swap! xo-n3 inc) (quote (do 1 2))) (xo-d) @xo-n3)" :portability :jvm}
+  {:suite "compilation unit / expand once" :label "a top-level reify from a macro still builds" :expected "\"xo\"" :actual "(do (defmacro xo-r [] `(reify Object (toString [_#] \"xo\"))) (str (xo-r)))" :portability :jvm}
   ;; A reify that DECLARES clojure.lang.IFn is callable and answers ifn?/instance?
   ;; for it, like the JVM; fn? stays false (reify does not implement Fn). Calling
   ;; one already worked — only the predicates read false, so malli's :ifn schema
