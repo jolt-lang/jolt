@@ -926,6 +926,7 @@
 (define-width-op hamt-sll     fxsll       bitwise-arithmetic-shift-left)
 (define-width-op hamt-sra     fxsra       bitwise-arithmetic-shift-right)
 (define-width-op hamt-popcount fxbit-count bitwise-bit-count)
+(define-width-op hamt-add     sa-ufx+     +)
 
 ;; The runtime fixnum? test stays, on both arms: an extension type can return a
 ;; bignum here via equal-hash whatever the machine's width is, and that case has
@@ -933,10 +934,13 @@
 ;; on a 32-bit machine an ORDINARY int hash is a bignum too, so the test is not
 ;; the only thing keeping fxand off a non-fixnum there.
 (define (key-hash k)
-  (if (fixnum? k)
-      (murmur3-hash-fixnum-u32 k)
-      (let ((h (jolt-hasheq k)))
-        (if (fixnum? h) (hamt-and h hmask) (bitwise-and h hmask)))))
+  (cond
+    ((fixnum? k) (murmur3-hash-fixnum-u32 k))
+    ((keyword-t? k) (hamt-and (keyword-t-khash k) hmask))
+    ((string? k) (hamt-and (string-hasheq k) hmask))
+    (else
+     (let ((h (jolt-hasheq k)))
+       (if (fixnum? h) (hamt-and h hmask) (bitwise-and h hmask))))))
 ;; Macros: every level of every lookup, insert and removal runs them, and as
 ;; procedures they were out-of-line calls a level -- most of a set lookup's cost
 ;; once the key is hashed (a cache-resident two-level lookup took 37 ns).
@@ -1295,35 +1299,88 @@
     (make-enode (hamt-ior dm nm) out)))
 (define (enode-claim nd) (if (enode? nd) nd (hnode->enode nd)))
 
+;; Fast key equality for editable HAMT nodes: handles the scalar types whose
+;; equality is settled by kind (eq-fast-probes) inline, falling back to jolt=2.
+(define-syntax enode-key=?
+  (syntax-rules ()
+    ((_ ck k)
+     (let ((a ck) (b k))
+       (cond ((fixnum? b) (and (fixnum? a) (fx=? a b)))
+             ((keyword-t? b) (eq? a b))
+             ((string? b) (or (eq? a b) (and (string? a) (string=? a b))))
+             ((char? b) (eq? a b))
+             (else (jolt=2 a b)))))))
+
 ;; The caller owns nd. Return #t when this write adds a key.
+;; Every (key . val) pair stored in an enode is freshly owned by that enode
+;; (hnode->enode, enode-assoc!, enode-inc!, and enode-dissoc!'s bucket-collapse
+;; all cons a fresh pair, and enode-freeze unpacks pairs into flat hnode vectors),
+;; so updating cdr in place keeps the stored key and never mutates a persistent map.
 (define (enode-assoc! nd shift h k v)
-  (let* ((i (hamt-chunk h shift)) (arr (enode-arr nd)) (child (vector-ref arr i)))
-    (cond
-      ((not child)
-       (vector-set! arr i (cons k v))
-       (enode-bm-set! nd (hamt-ior (enode-bm nd) (hamt-sll 1 i)))
-       #t)
-      ((pair? child)
-       (if (jolt=2 (car child) k)
-           ;; the pair may be shared with a frozen node's source; its stored
-           ;; key stays
-           (begin (vector-set! arr i (cons (car child) v)) #f)
-           (begin (vector-set! arr i (split-leaf (fx+ shift 5) (car child) (cdr child) h k v)) #t)))
-      ((enode? child) (enode-assoc! child (fx+ shift 5) h k v))
-      ((hnode? child)
-       (let ((c (hnode->enode child)))
-         (vector-set! arr i c)
-         (enode-assoc! c (fx+ shift 5) h k v)))
-      ((not (hamt=? h (hcoll-hash child)))
-       (vector-set! arr i (nest-bucket (fx+ shift 5) child h k v))
-       #t)
-      ;; collisions are rare, so the bucket stays immutable and is replaced
-      (else
-       (let* ((al (hcoll-alist child)) (existing (assoc-jolt k al)))
-         (vector-set! arr i
-           (make-hcoll (hcoll-hash child)
-             (if existing (alist-replace existing v al) (bucket-add al k v))))
-         (not existing))))))
+  (let loop ((nd nd) (shift shift))
+    (let* ((i (hamt-chunk h shift)) (arr (enode-arr nd)) (child (sa-uvector-ref arr i)))
+      (cond
+        ((not child)
+         (vector-set! arr i (cons k v))
+         (enode-bm-set! nd (hamt-ior (enode-bm nd) (hamt-sll 1 i)))
+         #t)
+        ((pair? child)
+         (let ((ck (car child)))
+           (if (enode-key=? ck k)
+               (begin (set-cdr! child v) #f)
+               (begin (vector-set! arr i (split-leaf (fx+ shift 5) ck (cdr child) h k v)) #t))))
+        ((enode? child) (loop child (fx+ shift 5)))
+        ((hnode? child)
+         (let ((c (hnode->enode child)))
+           (vector-set! arr i c)
+           (loop c (fx+ shift 5))))
+        ((not (hamt=? h (hcoll-hash child)))
+         (vector-set! arr i (nest-bucket (fx+ shift 5) child h k v))
+         #t)
+        ;; collisions are rare, so the bucket stays immutable and is replaced
+        (else
+         (let* ((al (hcoll-alist child)) (existing (assoc-jolt k al)))
+           (vector-set! arr i
+             (make-hcoll (hcoll-hash child)
+               (if existing (alist-replace existing v al) (bucket-add al k v))))
+           (not existing)))))))
+
+;; Single-pass frequency increment in an owned enode: increments an existing
+;; key's count in place (no pair alloc) or inserts (k . 1). Returns #t when k
+;; was newly inserted, #f when an existing entry was incremented.
+(define (enode-inc! nd shift h k)
+  (let loop ((nd nd) (shift shift))
+    (let* ((i (hamt-chunk h shift)) (arr (enode-arr nd)) (child (sa-uvector-ref arr i)))
+      (cond
+        ((pair? child)
+         (let ((ck (car child)))
+           (if (enode-key=? ck k)
+               (begin (set-cdr! child (hamt-add (cdr child) 1)) #f)
+               (begin (vector-set! arr i (split-leaf (fx+ shift 5) ck (cdr child) h k 1)) #t))))
+        ((enode? child) (loop child (fx+ shift 5)))
+        ((not child)
+         (vector-set! arr i (cons k 1))
+         (enode-bm-set! nd (hamt-ior (enode-bm nd) (hamt-sll 1 i)))
+         #t)
+        ((hnode? child)
+         (let ((c (hnode->enode child)))
+           (vector-set! arr i c)
+           (loop c (fx+ shift 5))))
+        ((not (hamt=? h (hcoll-hash child)))
+         (vector-set! arr i (nest-bucket (fx+ shift 5) child h k 1))
+         #t)
+        (else
+         (let* ((al (hcoll-alist child)) (existing (assoc-jolt k al)))
+           (if existing
+               (begin
+                 (vector-set! arr i
+                   (make-hcoll (hcoll-hash child)
+                     (alist-replace existing (hamt-add (cdr existing) 1) al)))
+                 #f)
+               (begin
+                 (vector-set! arr i
+                   (make-hcoll (hcoll-hash child) (bucket-add al k 1)))
+                 #t))))))))
 
 ;; Mirrors node-dissoc, including dropping an interior node the removal empties,
 ;; except in a bucket, where the transient's swap-the-last-entry-in removal applies
@@ -1347,7 +1404,9 @@
            (set-box! removed #t)
            (let ((al (alist-remove-swap entry (hcoll-alist child))))
              (cond ((null? al) (drop-slot!))
-                   ((null? (cdr al)) (vector-set! arr i (car al)))
+                   ;; Fresh pair: hcoll's pair may be shared with a persistent map,
+                   ;; while every pair in an enode must be exclusively owned.
+                   ((null? (cdr al)) (vector-set! arr i (cons (caar al) (cdar al))))
                    (else (vector-set! arr i (make-hcoll (hcoll-hash child) al)))))))))))
 
 ;; Reads work over a MIXED tree: the part the transient has written to is
@@ -1357,14 +1416,15 @@
 ;; is, and an unclaimed subtree hands off to node-get, which carries no enode
 ;; tests at all.
 (define (enode-get nd shift h k default)
-  (if (enode? nd)
-      (let ((child (vector-ref (enode-arr nd) (hamt-chunk h shift))))
-        (cond ((pair? child) (if (jolt=2 (car child) k) (cdr child) default))
-              ((not child) default)
-              ((enode? child) (enode-get child (fx+ shift 5) h k default))
-              ((hcoll? child) (let ((p (assoc-jolt k (hcoll-alist child)))) (if p (cdr p) default)))
-              (else (node-get child (fx+ shift 5) h k default))))
-      (node-get nd shift h k default)))
+  (let loop ((nd nd) (shift shift))
+    (if (enode? nd)
+        (let ((child (sa-uvector-ref (enode-arr nd) (hamt-chunk h shift))))
+          (cond ((pair? child) (if (enode-key=? (car child) k) (cdr child) default))
+                ((not child) default)
+                ((enode? child) (loop child (fx+ shift 5)))
+                ((hcoll? child) (let ((p (assoc-jolt k (hcoll-alist child)))) (if p (cdr p) default)))
+                (else (node-get child (fx+ shift 5) h k default))))
+        (node-get nd shift h k default))))
 
 ;; Freeze an edited tree: every enode becomes an hnode holding exactly its used
 ;; fragments, entries unpacked into key/value slots. An hnode subtree was never
@@ -2132,9 +2192,13 @@
 ;; simply no record to probe against.
 (define (probe-jrecs)
   (probe-if-available (lambda () jrec-fast-type-probe)))
+(define (probe-transients)
+  (probe-if-available (lambda () (jolt-transient-new empty-pmap))))
 
 (define (get-fast-probes)
-  (append (list (probe-pmap) (probe-pvec) (probe-pset) "s" jolt-nil) (probe-jrecs)))
+  (append (list (probe-pmap) (probe-pvec) (probe-pset) "s" jolt-nil)
+          (probe-jrecs)
+          (probe-transients)))
 (define (get-arm-reject-fast-type! who pred)
   (reject-fast-type-claim! who pred (get-fast-probes) "the jolt-get fast path"))
 (define jolt-get-arms '())
@@ -2262,6 +2326,9 @@
         ;; a string answers here, not after every registered arm's predicate:
         ;; no arm may claim one (get-fast-probes), so the order is free
         ((string? coll) (jolt-get-base coll k d))
+        ;; transients (t-get in transients.ss, loaded later): answered here
+        ;; instead of walking every registered arm (no arm may claim one).
+        ((jolt-transient? coll) (t-get coll k d))
         (else (let loop ((as jolt-get-arms))
                 (cond ((null? as) (jolt-get-base coll k d))
                       (((caar as) coll) ((cdar as) coll k d))

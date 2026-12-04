@@ -241,6 +241,13 @@
   (fields (immutable desc) (immutable ext) (mutable hasheq) (mutable meta))
   (nongenerative chez-jrec-v6))
 
+;; transient collection wrapper (transients.ss): defined here so jolt-transient?
+;; is open-coded in collections.ss (jolt-get-dispatch) and seq.ss without a
+;; forward-reference call.
+(define-record-type jolt-transient
+  (fields kind (mutable buf) (mutable n) (mutable active) (mutable ord))
+  (nongenerative jolt-transient-v3))
+
 ;; --- the exit-only-cleanup marker --------------------------------------------
 ;; A fiber park is a continuation escape that is NOT an exit — the computation
 ;; resumes where it left off. try/finally lowers to dynamic-wind, so its

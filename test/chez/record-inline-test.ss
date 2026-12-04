@@ -212,7 +212,7 @@
   ;; the cold forward arms a checked file may keep: a var or reify called as a
   ;; function, a transient's count, an unbound-var marker
   '(("host/chez/seq.ss" jolt-var-unbound? jolt-var-unbound-ns jolt-var-unbound-name
-                        jreify? jreify-protos jolt-transient?)
+                        jreify? jreify-protos)
     ("host/chez/natives-meta.ss" juuid? jvol?)))
 (define (forward-refs path)
   (let ((here (hashtable-ref load-index path #f))

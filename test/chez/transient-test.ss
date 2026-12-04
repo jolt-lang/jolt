@@ -339,5 +339,123 @@
   (printf "  (into 100k-vector (list x)): ~a bytes\n" per)
   (ok "into a 100k vector allocates per element added, not per element held (<= 4096 bytes; it was O(count v))" (<= per 4096)))
 
+;; --- 3-arg / 5-arg assoc! fast paths & hcoll-collapse immutability -----------
+(is "3-arg assoc! on map (array & hash) and vector"
+    "(let [tm (transient {}) _ (dotimes [i 20] (assoc! tm i (* i 2)))
+           _ (assoc! tm 5 :over)
+           tv (transient [10 20]) _ (assoc! tv 0 11) _ (assoc! tv 2 30)
+           m (persistent! tm) v (persistent! tv)]
+       [(= (count m) 20) (= (get m 5) :over) (= (get m 19) 38) (= v [11 20 30])])"
+    "[true true true true]")
+(is "5-arg assoc! on map and vector"
+    "(let [m (persistent! (assoc! (transient {}) :a 1 :b 2))
+           v (persistent! (assoc! (transient [0 0]) 0 :x 1 :y))]
+       [(= m {:a 1 :b 2}) (= v [:x :y])])"
+    "[true true]")
+(is "assoc! error checks on 3-arg, 5-arg, lone key, retired, non-transient"
+    "(let [retired (let [t (transient {})] (persistent! t) t)
+           catch-cls (fn [f] (try (f) :ok (catch Throwable t (.getSimpleName (class t)))))]
+       [(catch-cls #(assoc! retired :a 1))
+        (catch-cls #(assoc! retired :a 1 :b 2))
+        (catch-cls #(assoc! {} :a 1))
+        (catch-cls #(assoc! {} :a 1 :b 2))
+        (catch-cls #(assoc! (transient {}) :lone))])"
+    "[IllegalAccessError IllegalAccessError ClassCastException ClassCastException IllegalArgumentException]")
+(is "assoc! custom ITransientAssociative on 3-arg, 5-arg, variadic"
+    "(do (deftype CustomTAssoc [state]
+           clojure.lang.ITransientAssociative
+           (assoc [this k v] (swap! state assoc k v) this)
+           clojure.lang.ITransientCollection
+           (conj [this x] this)
+           (persistent [_] @state))
+         (let [t (CustomTAssoc. (atom {}))]
+           (assoc! t :a 1)
+           (assoc! t :b 2 :c 3)
+           (assoc! t :d 4 :e 5 :f)
+           (= (persistent! t) {:a 1 :b 2 :c 3 :d 4 :e 5 :f nil})))"
+    "true")
+(is "dissoc! hcoll collapse then assoc! in-place leaves source persistent map unchanged"
+    "(let [src (into (zipmap (map #(str \"k\" %) (range 20)) (range 20)) {\"Aa\" :orig-a \"BB\" :orig-b})
+           t (transient src)
+           _ (dissoc! t \"BB\")
+           _ (assoc! t \"Aa\" :mutated)
+           res (persistent! t)]
+       [(= (get src \"Aa\") :orig-a) (= (get src \"BB\") :orig-b)
+        (= (get res \"Aa\") :mutated) (nil? (get res \"BB\"))])"
+    "[true true true true]")
+(is "get on transient map/vec/set/retired"
+    "(let [tm (reduce (fn [t i] (assoc! t i (* i 10))) (transient {}) (range 20))
+           tv (transient [:x :y :z])
+           ts (conj! (transient #{}) :k)
+           r (let [t (transient {})] (persistent! t) t)]
+       [(get tm 7) (get tm 99 :miss) (get tv 1) (get tv 9 :miss) (get ts :k) (get ts :no :miss)
+        (try (get r :a) :ok (catch IllegalAccessError _ :retired))])"
+    "[70 :miss :y :miss :k :miss :retired]")
+
+;; --- single-pass native frequencies ------------------------------------------
+(is "frequencies empty and nil"
+    "[(frequencies nil) (frequencies []) (frequencies ()) (frequencies {}) (frequencies #{}) (frequencies \"\")]"
+    "[{} {} {} {} {} {}]")
+(is "frequencies array mode preserves insertion order and type"
+    "(let [m (frequencies [:b :a :b :c :a :b])]
+       [(= m {:b 3 :a 2 :c 1}) (= (keys m) '(:b :a :c)) (= (type m) clojure.lang.PersistentArrayMap)])"
+    "[true true true]")
+(is "frequencies promotes to PersistentHashMap at 9 distinct keywords"
+    "(let [m (frequencies (map #(keyword (str \"k\" %)) (range 9)))]
+       [(= (count m) 9) (= (type m) clojure.lang.PersistentHashMap) (= (get m :k8) 1)])"
+    "[true true true]")
+(is "frequencies over pvec, subvec, strings, keywords, ints, sets, maps, lists, arrays"
+    "(let [ints (mapv #(mod % 25) (range 500))
+           strs (mapv #(str \"s-\" (mod % 25)) (range 500))
+           kws  (mapv #(keyword (str \"kw-\" (mod % 25))) (range 500))
+           sub  (subvec (vec (range 100)) 10 60)]
+       [(= (count (frequencies ints)) 25) (= (get (frequencies ints) 7) 20)
+        (= (count (frequencies strs)) 25) (= (get (frequencies strs) \"s-7\") 20)
+        (= (count (frequencies kws)) 25)  (= (get (frequencies kws) :kw-7) 20)
+        (= (count (frequencies sub)) 50)  (= (get (frequencies sub) 10) 1) (nil? (get (frequencies sub) 9))
+        (= (frequencies #{:a :b :c}) {:a 1 :b 1 :c 1})
+        (= (frequencies {:a 1 :b 2}) {[:a 1] 1 [:b 2] 1})
+        (= (frequencies \"abracadabra\") {\\a 5 \\b 2 \\r 2 \\c 1 \\d 1})
+        (= (frequencies '(1 2 1 3 2 1)) {1 3 2 2 3 1})
+        (= (frequencies (int-array [1 2 1 3 1])) {1 3 2 1 3 1})])"
+    "[true true true true true true true true true true true true true true]")
+(is "frequencies over chunked and non-chunked lazy seqs"
+    "(let [chunked (map #(mod % 50) (range 5000))
+           non-chunked (take 200 (iterate #(mod (inc %) 10) 0))
+           m1 (frequencies chunked)
+           m2 (frequencies non-chunked)]
+       [(= (count m1) 50) (= (get m1 42) 100) (= (count m2) 10) (= (get m2 3) 20)])"
+    "[true true true true]")
+(is "frequencies over custom IReduceInit"
+    "(let [r (reify clojure.lang.IReduceInit
+               (reduce [_ f init]
+                 (loop [i 0 acc init]
+                   (if (< i 30) (recur (inc i) (f acc (mod i 10))) acc))))
+           m (frequencies r)]
+       [(= (count m) 10) (= (get m 0) 3) (= (get m 9) 3)])"
+    "[true true true]")
+(is "frequencies key equivalence: 1 vs 1.0, hash-0 bucket, Aa/BB collisions, equal colls, key metadata"
+    "(let [k1 (with-meta [1 2] {:tag :first})
+           k2 (with-meta [1 2] {:tag :second})
+           m-num (frequencies [1 1.0 1 1.0 2])
+           m-z (frequencies (concat (range 1 15) [0 0.0 nil \"\" 0 nil \"\" 0.0 \"Aa\" \"BB\" \"Aa\" \"BB\" \"Aa\"]))
+           m-coll (frequencies [[1 2] '(1 2) {:a 1 :b 2} (array-map :b 2 :a 1) #{1 2} #{2 1}])
+           m-meta (frequencies [k1 k2])]
+       [(= (get m-num 1) 2) (= (get m-num 1.0) 2) (= (count m-num) 3)
+        (= (get m-z 0) 2) (= (get m-z 0.0) 2) (= (get m-z nil) 2) (= (get m-z \"\") 2)
+        (= (get m-z \"Aa\") 3) (= (get m-z \"BB\") 2)
+        (= (get m-coll [1 2]) 2) (= (get m-coll {:a 1 :b 2}) 2) (= (get m-coll #{1 2}) 2)
+        (= (count m-coll) 3)
+        (= (meta (first (keys m-meta))) {:tag :first}) (= (get m-meta [1 2]) 2)])"
+    "[true true true true true true true true true true true true true true true]")
+(is "frequencies with NaN keys creates distinct entries"
+    "(let [m (frequencies [##NaN ##NaN ##NaN])] [(= (count m) 3) (= (vals m) '(1 1 1))])"
+    "[true true]")
+(let* ((n 100000)
+       (run (jolt-compile-eval "(let [v (mapv #(mod % 1000) (range 100000))] (fn [] (frequencies v)))" "user"))
+       (per (bytes-per-element n (lambda () (jolt-invoke0 run)))))
+  (printf "  (frequencies 100k-int-vec, 1000 keys): ~a bytes/element\n" per)
+  (ok "frequencies over repeated keys allocates near zero per element (<= 8 bytes/element)" (<= per 8)))
+
 (printf "~a/~a passed~n" (- total fails) total)
 (exit (if (zero? fails) 0 1))

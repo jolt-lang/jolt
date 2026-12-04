@@ -156,6 +156,7 @@ form-var-value-ns
 form-var-value?
 form-vec-items
 form-vec?
+frequencies
 gc-bytes
 gc-count
 gc-cpu-nanos

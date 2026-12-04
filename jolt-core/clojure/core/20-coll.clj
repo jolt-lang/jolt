@@ -97,14 +97,11 @@
 ;; makes (println …) through an OutputStreamWriter arrive at the stream beneath it.
 (defn println [& xs] (apply print xs) (__append "\n") (when *flush-on-newline* (flush)) nil)
 
-;; Transient accumulation (canonical JVM form): assoc! into a native-backed
-;; scratch table per element, then persistent! bulk-builds the HAMT once —
-;; instead of a fresh persistent assoc (full trie-path rebuild) per element.
-;; A transient map canonicalizes collection keys (it is canon-keyed, like a
-;; PHM), so counting/grouping by collection value still works across map reps.
+;; Single-pass native transient accumulation: hashes and descends the HAMT once
+;; per element, updating owned transient entry pairs in place and iterating pvec
+;; leaves / chunked seqs directly (while honoring IReduceInit and custom colls).
 (defn frequencies [coll]
-  (persistent!
-    (reduce (fn [counts x] (assoc! counts x (inc (get counts x 0)))) (transient {}) coll)))
+  (jolt.host/frequencies coll))
 
 ;; Buckets are transient vectors, not persistent ones: the JVM form rebuilds the
 ;; bucket's persistent vector per element (conj (get ret k []) x), an O(log n)
