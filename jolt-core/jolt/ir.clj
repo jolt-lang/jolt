@@ -345,9 +345,14 @@
 ;; by value; the identity-keyed backend caches (hoisted literals, quote sharing)
 ;; key on the user's literal OBJECTS, which sharing does not clone or merge.
 ;;
+;; assoc-ir, mapv-ir and keep-pair are the whole contract, and public: every
+;; pass that rebuilds a node (types.clj's infer arms too) goes through them, so a
+;; walk that changes nothing hands back the very tree it was given
+;; (host/chez/run-ir-identity.ss, `make iridentity`).
+;;
 ;; Uses cond/=/get only — same constructs as the passes that consume it, so it
 ;; loads at the same compiler tier with no new macro dependency.
-(defn- assoc-ir [node kvs]
+(defn assoc-ir [node kvs]
   (let [n (count kvs)]
     (loop [i 0 out nil]
       (if (>= i n)
@@ -359,7 +364,7 @@
               (recur (+ i 2) (assoc node k v)))
             (recur (+ i 2) (assoc out k v))))))))
 
-(defn- mapv-ir [f coll]
+(defn mapv-ir [f coll]
   (let [n (count coll)]
     (loop [i 0 out nil]
       (if (>= i n)
@@ -414,12 +419,17 @@
    :host-new [[:args :nodes]]
    :try [[:body :node] [:catch-body :opt] [:finally :opt]]})
 
+;; A two-element vector (a map literal's [k v], a let's [name init]) with its
+;; slots set to A and B: the vector itself when both are already there.
+(defn keep-pair [pr a b]
+  (if (and (identical? a (nth pr 0)) (identical? b (nth pr 1))) pr [a b]))
+
 ;; f over one child position of the given shape (see ir-child-layout).
 (defn- map-ir-child [f shape v]
   (cond
     (= shape :nodes) (mapv-ir f v)
-    (= shape :pairs) (mapv-ir (fn [pr] [(f (nth pr 0)) (f (nth pr 1))]) v)
-    (= shape :bindings) (mapv-ir (fn [b] [(nth b 0) (f (nth b 1))]) v)
+    (= shape :pairs) (mapv-ir (fn [pr] (keep-pair pr (f (nth pr 0)) (f (nth pr 1)))) v)
+    (= shape :bindings) (mapv-ir (fn [b] (keep-pair b (nth b 0) (f (nth b 1)))) v)
     (= shape :arities) (mapv-ir (fn [a] (assoc-ir a [:body (f (get a :body))])) v)
     :else (f v)))
 
