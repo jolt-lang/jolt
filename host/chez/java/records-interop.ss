@@ -1353,6 +1353,19 @@
 ;; BigDecimal
 (register-method-params! "java.math.BigDecimal" "min" '("java.math.BigDecimal") "java.math.BigDecimal")
 (register-method-params! "java.math.BigDecimal" "max" '("java.math.BigDecimal") "java.math.BigDecimal")
+;; the members whose only overload at an arity takes a BigDecimal (and a
+;; MathContext): a call on a known BigDecimal casts its operand, as javac's
+;; checkcast does
+(for-each (lambda (m)
+            (register-method-params! "java.math.BigDecimal" m '("java.math.BigDecimal") "java.math.BigDecimal"))
+          '("add" "subtract" "multiply" "divide" "remainder" "divideToIntegralValue"))
+(register-method-params! "java.math.BigDecimal" "divideAndRemainder" '("java.math.BigDecimal") "[Ljava.math.BigDecimal;")
+(for-each (lambda (m)
+            (register-method-params! "java.math.BigDecimal" m '("java.math.BigDecimal" "java.math.MathContext")
+                                     "java.math.BigDecimal"))
+          '("add" "subtract" "multiply" "remainder" "divideToIntegralValue"))
+(register-method-params! "java.math.BigDecimal" "divideAndRemainder" '("java.math.BigDecimal" "java.math.MathContext")
+                         "[Ljava.math.BigDecimal;")
 ;; the one-argument members whose only overload takes a MathContext
 (for-each (lambda (m) (register-method-params! "java.math.BigDecimal" m '("java.math.MathContext") "java.math.BigDecimal"))
           '("round" "sqrt" "plus" "abs" "negate"))
