@@ -1466,22 +1466,23 @@
 (define jolt-proto-impl-mu (make-mutex))
 (define (jolt-note-proto-impl! proto method fn)
   (when (and (string? proto) (string? method) (procedure? fn))
-    (let* ((slash (let find ((i (fx- (string-length proto) 1)))
-                    (cond ((fx<? i 0) #f)
-                          ((char=? (string-ref proto i) #\/) i)
-                          (else (find (fx- i 1))))))
-           (fqn (and slash (string-append (substring proto 0 slash) "/" method)))
-           ;; under rec-tbl-mu, the table's writer lock (protocols.ss): a defprotocol
-           ;; on another thread can be resizing it
-           (decl (and fqn (jolt-with-mutex rec-tbl-mu
-                            (hashtable-ref chez-protocol-methods-tbl fqn #f))))
-           (nm (and decl (equal? (car decl) proto)
-                    (guard (e (#t #f)) (sa-procedure-code-name fn)))))
-      (when (string? nm)
-        (jolt-with-mutex jolt-proto-impl-mu
-          (let ((cur (hashtable-ref jolt-proto-impl-names nm '())))
-            (unless (member fqn cur)
-              (hashtable-set! jolt-proto-impl-names nm (cons fqn cur)))))))))
+    (unless (jolt-deferred-fn-on-force! fn (lambda (p) (jolt-note-proto-impl! proto method p)))
+      (let* ((slash (let find ((i (fx- (string-length proto) 1)))
+                      (cond ((fx<? i 0) #f)
+                            ((char=? (string-ref proto i) #\/) i)
+                            (else (find (fx- i 1))))))
+             (fqn (and slash (string-append (substring proto 0 slash) "/" method)))
+             ;; under rec-tbl-mu, the table's writer lock (protocols.ss): a defprotocol
+             ;; on another thread can be resizing it
+             (decl (and fqn (jolt-with-mutex rec-tbl-mu
+                              (hashtable-ref chez-protocol-methods-tbl fqn #f))))
+             (nm (and decl (equal? (car decl) proto)
+                      (guard (e (#t #f)) (sa-procedure-code-name fn)))))
+        (when (string? nm)
+          (jolt-with-mutex jolt-proto-impl-mu
+            (let ((cur (hashtable-ref jolt-proto-impl-names nm '())))
+              (unless (member fqn cur)
+                (hashtable-set! jolt-proto-impl-names nm (cons fqn cur))))))))))
 (set! protocol-impl-hook jolt-note-proto-impl!)
 ;; Whether frame F runs one of CALLEES: the fn itself, or an impl of a protocol
 ;; method among them. The table is read under its mutex too: an impl can

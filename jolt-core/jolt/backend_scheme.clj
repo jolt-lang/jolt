@@ -1069,7 +1069,15 @@
     (or (emit-fused-invoke emit node tail?)
       (let [fnode (:fn node)
             arg-nodes (:args node)
-            args (mapv emit arg-nodes)
+            top-invoke? (and (session/defer-fns?)
+                             (= :chez (target))
+                             (identical? node *top-level-node*))
+            args (if top-invoke?
+                   (mapv (fn [a] (if (= :fn (:op a))
+                                   (emit-def-fn-init a #(emit a))
+                                   (emit a)))
+                         arg-nodes)
+                   (mapv emit arg-nodes))
             tl (or (node-line node) 0)]
       ;; R2: record this site's static callee for the callsite table. Runs after
       ;; the args are emitted, so when a line carries both a call and its

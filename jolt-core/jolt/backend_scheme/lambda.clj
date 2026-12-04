@@ -644,12 +644,13 @@
 ;;     body's self-name is the compiled procedure, so (identical? (f) f) would
 ;;     tell them apart (fn-self-ref-escapes? above).
 (defn emit-def-fn-init [node emit-init]
-  (let [init (:init node)
+  (let [fn-node? (= :fn (:op node))
+        init (if fn-node? node (:init node))
         pool jolt.backend-scheme.hoist/*load-time-pool*
         pooled (if pool (count @pool) 0)
         deferrable? (and (defer-fns?)
                          (= :chez (target))
-                         (identical? node *top-level-node*)
+                         (or fn-node? (identical? node *top-level-node*))
                          (= :fn (:op init))
                          (not (fn-self-ref-escapes? init)))]
     (emit-with-cells-wrapping

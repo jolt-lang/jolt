@@ -2998,8 +2998,8 @@
 ;; of NAME… as the def bound them. The mutex orders the install against a reader
 ;; on another thread; nothing is compiled under it.
 (define-record-type deferred-fn
-  (fields (mutable code) args)
-  (nongenerative jolt-deferred-fn-v2))
+  (fields (mutable code) args (mutable hooks))
+  (nongenerative jolt-deferred-fn-v3))
 (define deferred-fn-mutex (make-mutex))
 
 (define (jolt-make-deferred-fn code args)
@@ -3007,9 +3007,22 @@
     (letrec ((w (make-arity-wrapper-procedure
                  (lambda xs (apply (deferred-fn-force! w) xs))
                  (deferred-code-mask code)
-                 (make-deferred-fn code args))))
+                 (make-deferred-fn code args '()))))
       (when vfixed (jolt-register-variadic! vfixed w))
       w)))
+
+;; If W is an unforced deferred-fn, queue HOOK (called with the compiled proc)
+;; to run on force and return #t; otherwise return #f so the caller runs it now.
+(define (jolt-deferred-fn-on-force! w hook)
+  (and (wrapper-procedure? w)
+       (let ((d (wrapper-procedure-data w)))
+         (and (deferred-fn? d)
+              (jolt-with-mutex deferred-fn-mutex
+                (if (deferred-fn-code d)
+                    (begin
+                      (deferred-fn-hooks-set! d (cons hook (deferred-fn-hooks d)))
+                      #t)
+                    #f))))))
 
 ;; Compile W's code, apply it to W's args, and point W at the procedure that
 ;; makes, unless another thread got there first; answers the procedure. Two
@@ -3024,12 +3037,19 @@
     (when code
       (let* ((mk (parameterize ((compile-profile #f))
                    (eval (deferred-code-form code) (interaction-environment))))
-             (p (apply mk (deferred-fn-args d))))
+             (p (apply mk (deferred-fn-args d)))
+             (hooks '())
+             (installed #f))
         (deferred-fn-check code p)
         (jolt-with-mutex deferred-fn-mutex
           (when (deferred-fn-code d)
             (set-wrapper-procedure-procedure! w p)
-            (deferred-fn-code-set! d #f)))))
+            (deferred-fn-code-set! d #f)
+            (set! hooks (deferred-fn-hooks d))
+            (deferred-fn-hooks-set! d '())
+            (set! installed p)))
+        (when installed
+          (for-each (lambda (h) (h installed)) (reverse hooks)))))
     (jolt-with-mutex deferred-fn-mutex (wrapper-procedure-procedure w))))
 
 ;; The procedure whose code a fn value runs: a stand-in's compiled body —
@@ -3087,6 +3107,43 @@
                  (loop (cdr p))))
              x)))
         x)))
+
+;; Evaluate a top-level form after replacing deferrable fns. A form that runs
+;; once at load time and creates no non-deferred closures (no remaining lambda
+;; or case-lambda outside quote) uses Chez's interpreter, avoiding register
+;; allocation and native codegen for one-shot load glue. Deferred fn bodies
+;; still compile natively on first call (deferred-fn-force!).
+(define (jolt-eval-top-form form)
+  (if (or (sa-profile-instrumenting?) (jolt-debug-locals-instrumenting?))
+      (eval form (interaction-environment))
+      (let ((has-lambda? #f))
+        (define (walk x)
+          (let ((e (dfi-strip x)))
+            (if (pair? e)
+                (let ((h (dfi-strip (car e))))
+                  (cond
+                    ((eq? h 'quote) x)
+                    ((memq h '(lambda case-lambda))
+                     (set! has-lambda? #t)
+                     x)
+                    ((and (eq? h 'jolt-deferrable-fn) (list? e) (fx= (length e) 5))
+                     (let ((names (map dfi-strip (dfi-strip (cadddr e)))))
+                       (list 'jolt-make-deferred-fn
+                             (list 'quote (make-deferred-code
+                                           (dfi-strip (cadr e)) (dfi-strip (caddr e))
+                                           (list 'lambda names (car (cddddr e)))))
+                             (cons 'list names))))
+                    (else
+                     (let loop ((p e))
+                       (when (pair? p)
+                         (set-car! p (walk (car p)))
+                         (loop (cdr p))))
+                     x)))
+                x)))
+        (let ((rewritten (walk form)))
+          (if has-lambda?
+              (eval rewritten (interaction-environment))
+              (interpret rewritten (interaction-environment)))))))
 
 ;; Attach meta to an already-interned var (the declare/no-init emission path:
 ;; (def ^:dynamic *x*) must be bindable before its root is set).
