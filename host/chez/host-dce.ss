@@ -685,7 +685,13 @@
   (let ((syms (make-eq-hashtable)) (strs (make-hashtable string-hash string=?)))
     (for-each (lambda (d) (hdce-collect! d syms strs)) root-datums)
     strs))
-(define (hdce-refuses? strs) (hashtable-ref strs "scheme-proc" #f))
+;; jolt.host/scheme-proc (jolt.scheme/proc, jolt.scheme/call) looks a
+;; top-level binding up by the name it is handed, and needs no refusal: the
+;; names programs hand it are literals ("string->utf8"), and every string kept
+;; code spells already keeps the define of that name (str! -> sym!). A name
+;; computed at run time can miss; the lookup then throws "no top-level Scheme
+;; binding: NAME", the named failure a primitive the Clojure shake dropped
+;; gives too.
 (define (hdce-all-interop? strs)
   (or (hashtable-ref strs "forName" #f) (hashtable-ref strs "loadClass" #f)))
 
@@ -729,9 +735,7 @@
   (let* ((app-datums (apply append (map (lambda (p) (map car (hdce-read-forms (hdce-read-file p))))
                                         app-paths)))
          (app-strs (hdce-app-strings app-datums)))
-    (if (hdce-refuses? app-strs)
-        #f
-        (let* ((src (hdce-read-file rt-path))
+    (let* ((src (hdce-read-file rt-path))
                (forms (hdce-read-forms src))
                (_ (set! hdce-member-accums (hdce-find-member-accums (map car forms))))
                (_ (set! hdce-member-defines (hdce-find-member-defines (map car forms))))
@@ -762,4 +766,4 @@
                           (loop (cdr us) (+ k 1) (+ kb (string-length text))))
                         ;; a dropped form leaves its trailing newline so the
                         ;; next form's leading comment still starts a line
-                        (begin (put-string out "\n") (loop (cdr us) k kb)))))))))))
+                        (begin (put-string out "\n") (loop (cdr us) k kb))))))))))

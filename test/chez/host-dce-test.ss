@@ -222,9 +222,10 @@
              "text/b")
        #t)
 
-;; --- refusal -----------------------------------------------------------------------
-(check "jolt.scheme/proc refuses the shake"
-       (shake rt1 "(jolt-var \"jolt.host\" \"scheme-proc\")") 'refused)
+;; --- jolt.scheme ---------------------------------------------------------------------
+(check "jolt.scheme/proc keeps the define its literal names"
+       (shake rt1 "(jolt-var \"jolt.host\" \"scheme-proc\") (f \"dead\")")
+       '(b dead))
 
 (for-each (lambda (f) (delete-file (string-append dir "/" f))) (directory-list dir))
 (delete-directory dir)
