@@ -1517,12 +1517,13 @@
 
 (define %r-jolt-dissoc2 jolt-dissoc2)
 
-(define (jrec-dissoc1 coll k)
+(define (jrec-dissoc-step coll k)
   (if (not (jrec? coll))
       (%r-jolt-dissoc2 coll k)
       (let ((i (and (keyword? k) (jrec-field-index coll k))))
         (if i
-            (jrec->map-without coll k)
+            (let ((m (jrec-meta coll)) (r (jrec->map-without coll k)))
+              (if (eq? m jolt-nil) r (meta-attach r m)))
             (let ((ext (jrec-ext coll)))
               (if (jolt-nil? ext)
                   coll
@@ -1533,26 +1534,43 @@
                       #f
                       (if (= 0 (jolt-count ne)) jolt-nil ne)))))))))
 
+(define (jrec-dissoc-fresh coll r)
+  (if (eq? r coll)
+      (make-jrec-from-existing coll #f #f jolt-nil)
+      r))
+
+(define (jrec-dissoc1 coll k)
+  (jrec-dissoc-fresh coll (jrec-dissoc-step coll k)))
+
+(define (jrec-dissoc-fold coll ks)
+  (if (null? ks)
+      coll
+      (jrec-dissoc-fresh
+        coll
+        (fold-left jrec-dissoc-step coll ks))))
+
 (define (jrec-dissoc-many coll ks)
   (cond
-    ((jrec-plain? coll)
-     (meta-carry coll (fold-left jrec-dissoc1 coll ks)))
+    ((jrec-plain? coll) (jrec-dissoc-fold coll ks))
     ((jrec-cl coll "without") =>
      (lambda (m)
        (fold-left (lambda (c k) (jolt-invoke m c k)) coll ks)))
-    (else (meta-carry coll (fold-left jrec-dissoc1 coll ks)))))
+    ((jrec-record? coll) (jrec-dissoc-fold coll ks))
+    (else (jolt-dissoc-throw coll))))
 
 (set! jolt-dissoc
   (dissoc-override jrec? jrec-dissoc-many %r-jolt-dissoc))
 
 (set! jolt-dissoc2
   (lambda (coll k)
-    (cond
-      ((jrec-plain? coll) (meta-carry coll (jrec-dissoc1 coll k)))
-      ((jrec-cl coll "without") =>
-       (lambda (m) (jolt-invoke m coll k)))
-      ((jrec? coll) (meta-carry coll (jrec-dissoc1 coll k)))
-      (else (%r-jolt-dissoc2 coll k)))))
+    (if (jrec? coll)
+        (cond
+          ((jrec-plain? coll) (jrec-dissoc1 coll k))
+          ((jrec-cl coll "without") =>
+           (lambda (m) (jolt-invoke m coll k)))
+          ((jrec-record? coll) (jrec-dissoc1 coll k))
+          (else (jolt-dissoc-throw coll)))
+        (%r-jolt-dissoc2 coll k))))
 
 (define (jrec-seq-col m which)
   (let loop ((s (jolt-seq m)) (acc '()))

@@ -97,6 +97,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`dissoc` of an absent key on a record answers a new record.** It returned
+  the record itself, where defrecord's `without` builds a new one, so
+  `(identical? r (dissoc r :x))` was true. A plain deftype now throws
+  `ClassCastException` on `dissoc`, as on the JVM, where it used to be read as
+  a map of its fields.
+
 - **`cl-format` has `~P`, `~E`, `~G` and English `~R`.** Plural, exponential
   and general float directives were undefined, and `~R` / `~:R` without a
   radix threw instead of spelling the number out. All four are ported from
