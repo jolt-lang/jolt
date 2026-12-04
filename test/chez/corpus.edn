@@ -9917,4 +9917,7 @@
   ;; and never an outer local of that name: the compile-time check typed `b` as
   ;; the outer 5 and refused the call.
   {:suite "letfn / sibling scope" :label "a letfn fn that calls a sibling shadowing an outer local compiles and runs" :expected "[2 2]" :actual "(do (defn letfn-shadow-num [] (let [b 5] (letfn [(a [x] (b x)) (b [x] (inc x))] (a 1)))) (defn letfn-shadow-str [] (let [b \"str\"] (letfn [(a [x] (count (b x))) (b [x] [x x])] (a 1)))) [(letfn-shadow-num) (letfn-shadow-str)])" :portability :common}
+  ;; A hand-written :arglists is any sequential: a ^double on its vectors types
+  ;; the var's calls whether or not something has read (meta #'f) yet.
+  {:suite "numbers / ^double return from :arglists" :label "a vector of arglists types the call before and after the var's metadata is read" :expected "[##Inf ##Inf ##Inf]" :actual "(do (def ^{:arglists '[^double [x]]} al-vec (fn [x] 1.5)) (defn al-before [] (/ (al-vec 1) 0)) (def al-before-v (al-before)) (meta #'al-vec) (defn al-after [] (/ (al-vec 1) 0)) (def ^{:arglists '^:x (^double [x])} al-meta-list (fn [x] 1.5)) (defn al-list [] (/ (al-meta-list 1) 0)) [al-before-v (al-after) (al-list)])" :portability :jvm}
 ]

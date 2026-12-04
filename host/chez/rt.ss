@@ -2417,6 +2417,14 @@
          (not (eq? v #f)))))
 (define (lazy-meta-has-key? d key)
   (not (eq? (lazy-meta-ref d key) lazy-meta-missing)))
+;; Whether the descriptor might declare a numeric return: a :tag, a
+;; :jolt/num-ret, or an :arglists that could carry a ^double/^long
+;; (host-contract.ss hc-cell-arglists-ret? reads any sequential :arglists).
+;; #f lets hc-cell-resolve-cache answer from the descriptor without building the
+;; map, so it is only for what the descriptor PROVES: no :arglists at all, or
+;; the shape defn writes -- a list of bare vectors, none wrapped in metadata.
+;; Any other :arglists (a vector of arglists, a list carrying metadata of its
+;; own, something that is not a collection) answers #t and the map is built.
 (define (lazy-meta-has-num-hint? d)
   (or (lazy-meta-has-key? d 'tag)
       (lazy-meta-has-key? d '(k "jolt" "num-ret"))
