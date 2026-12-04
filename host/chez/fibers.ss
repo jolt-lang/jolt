@@ -350,8 +350,11 @@
           ;; the carrier. The pinned-carrier sampler reads it racily (below,
           ;; jolt-fiber-watchdog-sample!): unchanged and odd across a sample means
           ;; one fiber has held the carrier for the whole interval.
-          (mutable switches))
-  (nongenerative jolt-carrier-v8))
+          (mutable switches)
+          ;; os: the carrier thread's OS handle (jolt-os-thread-handle), set by
+          ;; that thread as it starts, for the pinned-carrier sampler's probe.
+          (mutable os))
+  (nongenerative jolt-carrier-v9))
 
 ;; (jolt-fiber-bump-sm-parks! f) / (jolt-fiber-bump-chan-parks! f) — called by the
 ;; parking fiber, on its own carrier's field, so no two threads touch one field.
@@ -472,7 +475,7 @@
         (do ((i 0 (fx+ i 1))) ((fx=? i n))
           (vector-set! v i
             (make-jolt-carrier (make-mutex) (make-condition) #f #f #f
-                               (make-jolt-dslice #f #f #f) #f #f 0 0 0 0 #f 0 0)))
+                               (make-jolt-dslice #f #f #f) #f #f 0 0 0 0 #f 0 0 #f)))
         (set! jolt-fiber-carriers v)))
     (jolt-unlock! jolt-fiber-rr-mu)))
 
@@ -1724,7 +1727,7 @@
         (let ((c (vector-ref v i)))
           (jolt-carrier-thread-set! c
             ;; daemon, as the JVM's go dispatch threads are
-            (fork-thread/daemon #t (lambda () (rdr-default-modes!) (jolt-fiber-carrier-loop c))))))
+            (fork-thread/daemon #t (lambda () (rdr-default-modes!) (jolt-carrier-run c jolt-fiber-carrier-loop))))))
       (jolt-fiber-watchdog-start!)))
   (jolt-unlock! jolt-fiber-pool-mu))
 
@@ -1748,8 +1751,12 @@
 ;;   a positive integer  the threshold, in milliseconds
 ;;   anything else       20ms, jdk.VirtualThreadPinned's default threshold
 ;; When on, a daemon samples each carrier's switch counter, and a carrier whose
-;; counter has not moved for the threshold, with a fiber on it and others queued
-;; behind it, is reported once per incident on stderr.
+;; counter has not moved for the threshold (collector time left out), with a
+;; fiber on it and others queued behind it, is reported once per incident on
+;; stderr, if its OS thread is blocked in the kernel or kept running through the
+;; stall. A thread that was runnable but got no CPU is a loaded machine starving
+;; it, and is not reported (thread-probe.ss; Windows has no probe yet and reports
+;; on the stall alone).
 (define jolt-fiber-trace-pinned-default-ms 20)
 (define jolt-fiber-trace-pinned-ms #f)    ; #f = off; set once, at pool start
 (define jolt-fiber-watchdog-started? #f)
@@ -1782,35 +1789,78 @@
 ;; parameter, because the sampler thread is the caller.
 (define jolt-fiber-pinned-report jolt-fiber-pinned-trace!)
 (define (jolt-fiber-pinned-report-set! p) (set! jolt-fiber-pinned-report p))
-;; One sample over the default pool. state is a vector of per-carrier
-;; #(switches since-ms reported?) and is rebuilt when the pool is (a reset can
-;; change the count).
+;; A carrier thread's body: record the handle the sampler probes, run the loop,
+;; give the handle back.
+(define (jolt-carrier-run c loop)
+  (let ((h (jolt-os-thread-handle)))
+    (jolt-carrier-os-set! c h)
+    (loop c)
+    (jolt-carrier-os-set! c #f)
+    (jolt-os-thread-release! h)))
+;; (jolt-fiber-pinned-verdict held-ms gc-ms os-state cpu-ms span-ms threshold):
+;; is a carrier whose switch counter has not moved for held-ms pinned? gc-ms of
+;; that was the collector, which stops every thread, so it does not count. What
+;; is left must reach the threshold, and then: blocked in the kernel is pinned;
+;; runnable is pinned only if the thread ran for at least half of the span-ms
+;; over which cpu-ms was measured (a call computing without yielding) — less is
+;; the OS not scheduling it. Without an OS answer (state #f, or no CPU time),
+;; the stall alone decides, as it did before the probe.
+(define (jolt-fiber-pinned-verdict held-ms gc-ms os-state cpu-ms span-ms threshold)
+  (and (>= (- held-ms gc-ms) threshold)
+       (case os-state
+         ((blocked) #t)
+         ((runnable) (or (not cpu-ms) (>= (* 2 cpu-ms) (max 1 (- span-ms gc-ms)))))
+         (else #t))))
+;; One sample over the default pool. state is (carriers . per-carrier) for the
+;; carriers vector it was built from, each per-carrier entry
+;; #(switches since-ms reported? gc-at-since probe-ms probe-cpu), and is rebuilt
+;; when the pool is: a reset makes a new vector even at the same size, and its
+;; carriers must not be compared against the old ones' counts.
 ;;
-;; What a sample cannot see: whether a carrier's OS thread is blocked or merely
-;; waiting for a CPU. Both leave switches unchanged, so with more carriers than
-;; free CPUs (the pool's floor of 8 on a smaller or loaded machine) a busy
-;; carrier the OS has descheduled past the threshold is reported as pinned.
-;; Treat a report on an oversubscribed machine as a hint, not proof.
+;; A stalled switch counter is a pinned carrier, a starved one, or a collection.
+;; The collector's time is left out of the stall (it stops every thread), and a
+;; stall that is still long enough is reported only if the thread is blocked in
+;; the kernel or has been running (jolt-fiber-pinned-verdict): a thread that is
+;; runnable but got no CPU is the OS's doing on a loaded machine, not the
+;; program's. probe-ms/probe-cpu are the thread's CPU time when the stall was
+;; first seen, so the CPU it used over the stall can be measured.
+(define (jolt-fiber-gc-ms)
+  (let ((t (sstats-gc-real (statistics))))
+    (+ (* 1000 (time-second t)) (quotient (time-nanosecond t) 1000000))))
 (define (jolt-fiber-watchdog-sample! state threshold)
   (let ((v jolt-fiber-carriers) (now (jolt-fiber-now-ms)))
     (if (not v)
         state
-        (let ((state (if (and state (fx=? (vector-length state) (vector-length v)))
-                         state
-                         (let ((s (make-vector (vector-length v))))
-                           (do ((i 0 (fx+ i 1))) ((fx=? i (vector-length v)) s)
-                             (vector-set! s i (vector -1 now #f)))))))
+        (let* ((gc-now (jolt-fiber-gc-ms))
+               (state (if (and (pair? state) (eq? (car state) v))
+                          state
+                          (let ((s (make-vector (vector-length v))))
+                            (do ((i 0 (fx+ i 1))) ((fx=? i (vector-length v)) (cons v s))
+                              (vector-set! s i (vector -1 now #f gc-now #f #f))))))
+               (per (cdr state)))
           (do ((i 0 (fx+ i 1))) ((fx=? i (vector-length v)) state)
-            (let* ((c (vector-ref v i)) (st (vector-ref state i))
+            (let* ((c (vector-ref v i)) (st (vector-ref per i))
                    (sw (jolt-carrier-switches c)))
-              (if (not (eqv? sw (vector-ref st 0)))
-                  (begin (vector-set! st 0 sw) (vector-set! st 1 now) (vector-set! st 2 #f))
-                  (when (and (fxodd? sw) (not (vector-ref st 2))
-                             (>= (- now (vector-ref st 1)) threshold))
-                    (let ((q (jolt-fiber-queued c)))
-                      (when (fx>? q 0)
-                        (vector-set! st 2 #t)
-                        (jolt-fiber-pinned-report i (- now (vector-ref st 1)) q)))))))))))
+              (cond
+                ((not (eqv? sw (vector-ref st 0)))
+                 (vector-set! st 0 sw) (vector-set! st 1 now) (vector-set! st 2 #f)
+                 (vector-set! st 3 gc-now) (vector-set! st 4 #f) (vector-set! st 5 #f))
+                ((and (fxodd? sw) (not (vector-ref st 2)))
+                 (unless (vector-ref st 4)
+                   (let-values (((os-state cpu) (jolt-os-thread-probe (jolt-carrier-os c))))
+                     (vector-set! st 4 now) (vector-set! st 5 cpu)))
+                 (let ((held (- now (vector-ref st 1)))
+                       (gc (- gc-now (vector-ref st 3))))
+                   (when (>= (- held gc) threshold)
+                     (let-values (((os-state cpu) (jolt-os-thread-probe (jolt-carrier-os c))))
+                       (when (jolt-fiber-pinned-verdict
+                              held gc os-state
+                              (and cpu (vector-ref st 5) (- cpu (vector-ref st 5)))
+                              (- now (vector-ref st 4)) threshold)
+                         (let ((q (jolt-fiber-queued c)))
+                           (when (fx>? q 0)
+                             (vector-set! st 2 #t)
+                             (jolt-fiber-pinned-report i held q)))))))))))))))
 ;; (jolt-fiber-trace-pinned! ms) — turn tracing on at threshold ms and start the
 ;; sampler if it is not running. What the pool start calls when the environment
 ;; asks for it, and the door a gate uses to turn it on in-process.
@@ -1911,12 +1961,12 @@
     (do ((i 0 (fx+ i 1))) ((fx=? i n))
       (vector-set! v i
         (make-jolt-carrier (make-mutex) (make-condition) #f #f #f
-                           (make-jolt-dslice #f #f #f) #f #f 0 0 0 0 p 0 0)))
+                           (make-jolt-dslice #f #f #f) #f #f 0 0 0 0 p 0 0 #f)))
     (jolt-pool-carriers-set! p v)
     (do ((i 0 (fx+ i 1))) ((fx=? i n))
       (let ((c (vector-ref v i)))
         (jolt-carrier-thread-set! c
-          (fork-thread/daemon #t (lambda () (rdr-default-modes!) (jolt-fiber-pool-carrier-loop c))))))
+          (fork-thread/daemon #t (lambda () (rdr-default-modes!) (jolt-carrier-run c jolt-fiber-pool-carrier-loop))))))
     p))
 
 (define (jolt-fiber-pool-size p) (vector-length (jolt-pool-carriers p)))
