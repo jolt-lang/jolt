@@ -4871,4 +4871,10 @@
   ;; chunks (here 3 bytes, so the loop runs several times) rather than holding
   ;; stub and boot in memory: [stub][boot][len:le64]["JOLTBOOT"].
   {:suite "build-payload" :label "the boot streams onto the stub in the launcher's frame" :expr "(do (require 'jolt.scheme) (jolt.scheme/scheme (let ((out \"/tmp/jolt-payload-row.bin\") (boot \"/tmp/jolt-payload-row.boot\")) (call-with-port (open-file-output-port out (file-options no-fail)) (lambda (p) (put-bytevector p (string->utf8 \"STUB\")))) (call-with-port (open-file-output-port boot (file-options no-fail)) (lambda (p) (put-bytevector p (string->utf8 \"BOOTDATA\")))) (jolt-append-payload-file! out boot 3) (let* ((bv (call-with-port (open-file-input-port out) get-bytevector-all)) (sub (lambda (s e) (let ((r (make-bytevector (- e s)))) (bytevector-copy! bv s r 0 (- e s)) r)))) (string-append (utf8->string (sub 0 12)) \"|\" (number->string (bytevector-u64-ref bv 12 (endianness little))) \"|\" (utf8->string (sub 20 28)) \"|\" (number->string (bytevector-length bv)))))))" :expected "\"STUBBOOTDATA|8|JOLTBOOT|28\""}
+  ;; An explicit :refer whose source var is gone (remove-ns) resolves to
+  ;; clojure.core at compile time, as resolve does at run time: the compiler's
+  ;; lookup answered "Unable to resolve symbol" where the runtime found core's.
+  {:suite "refer / vanished target" :label "a :refer of a removed ns's var falls through to clojure.core, for the compiler and for resolve alike"
+   :expr "(do (ns unit.rfv.a) (defn inc [x] :a-inc) (ns unit.rfv.b (:require [unit.rfv.a :refer [inc]])) (def before (inc 1)) (remove-ns 'unit.rfv.a) [before (eval '(inc 1)) (= (resolve 'inc) #'clojure.core/inc)])"
+   :expected "[:a-inc 2 true]"}
 ]

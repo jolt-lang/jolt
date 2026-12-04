@@ -363,9 +363,10 @@
 (define (jolt-eval-with-source scm form written ns)
   ;; The descriptor takes its checksum from bytes, so it gets the UTF-8 of the
   ;; text; the read takes the string itself. Annotation positions on a textual
-  ;; port count characters either way (and emitted text is ASCII), so they match
-  ;; what the marker table counts in scm; reading the string skips decoding the
-  ;; bytes back into the characters we started with.
+  ;; port count characters either way, so they match what the marker table
+  ;; counts in scm whatever the text holds (a name may be any character);
+  ;; reading the string skips decoding the bytes back into the characters we
+  ;; started with.
   (let* ((name (jolt-register-eval-marker-table! scm (hc-form-position form) written ns))
          (sfd (make-source-file-descriptor name (open-bytevector-input-port (string->utf8 scm))))
          (ann (call-with-values
