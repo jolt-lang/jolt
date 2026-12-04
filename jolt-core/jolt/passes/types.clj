@@ -5,7 +5,7 @@
   checker. Also the inter-procedural driver API the back end calls to
   propagate param types across a unit / the whole program. Weakly coupled to the
   IR-rewriting passes — shares the const-shape predicates (jolt.passes.fold)."
-  (:require [jolt.ir :refer [reduce-ir-children map-ir-children coerce-node thread-bindings]]
+  (:require [jolt.ir :refer [reduce-ir-children map-ir-children coerce-node thread-bindings letrec?]]
             [jolt.analyzer.diagnostics :refer [diagnostic-data]]
             [jolt.op-registry :as op-registry]
             [jolt.passes.fold :refer [scalar-const? kw-callee? get-callee?]]
@@ -693,6 +693,14 @@
                   (when-not (nilable? rt0) (get rt0 :type))))]
     (when rtype [rtype (nth pm 0) (nth pm 1)])))
 
+;; The check-only walk's reading of a devirt site whose contagion clone
+;; returns :double (infer-call's devirt-double?), without building the site.
+;; The set is empty outside a whole-program build.
+(defn- clone-double-site? [fnode n ares env]
+  (and (seq @(:clone-double-ret (:unit env)))
+       (when-let [d (devirt-target (protocol-method-of env fnode) n ares)]
+         (clone-double-ret? (:unit env) (nth d 0) (nth d 1) (nth d 2)))))
+
 (defn- call-result-type [c ares maybe-dbl env]
   (let [cn (:cn c)]
     (cond
@@ -763,7 +771,7 @@
       (let [cn (:cn c)
             maybe-dbl (and cn (contains? dbl-arith-ops cn) (dbl-arith? ares args))
             rt (call-result-type c ares maybe-dbl env)]
-        [rt node])
+        [(if (and iscall-var (clone-double-site? fnode (:n c) ares env)) :double rt) node])
       (let [pm (and iscall-var (protocol-method-of env fnode))
             devirt (devirt-target pm (:n c) ares)
             ;; Annotate EVERY recognized protocol call with :proto/:method so the back
@@ -962,12 +970,20 @@
     (swap! (get env :escapes) conj (var-key node)))
   [(let [vt (get (get env :vtypes) (var-key node))] (if vt vt :any)) node])
 
+;; The check-only arm threads the same scope thread-bindings does, without
+;; rebuilding the bindings: a :letrec let (letfn) brings every name into scope,
+;; untyped, before the first init, so a sibling's name inside an init is the
+;; sibling and never an outer local of that name.
 (defn- infer-let [node tenv env]
   (if (get env :check-only?)
-    (let [te (reduce (fn [te b]
+    (let [binds (get node :bindings)
+          te0 (if (letrec? node)
+                (reduce (fn [te b] (assoc te (nth b 0) :any)) tenv binds)
+                tenv)
+          te (reduce (fn [te b]
                        (let [t (nth (infer (nth b 1) te env) 0)]
                          (assoc te (nth b 0) (if (nil? t) :any t))))
-                     tenv (get node :bindings))]
+                     te0 binds)]
       [(nth (infer (get node :body) te env) 0) node])
     (let [res (thread-bindings node tenv identity
                                (fn [te nm _ t] (assoc te nm (if (nil? t) :any t)))
