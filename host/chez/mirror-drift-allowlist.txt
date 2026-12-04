@@ -38,10 +38,12 @@ host/chez/rt.ss::jolt->fx
 host/chez/rt.ss::jolt-available-processors
 host/chez/rt.ss::jolt-capture-fault!
 host/chez/rt.ss::jolt-capture-throwable!
+host/chez/rt.ss::jolt-debug-locals-instrumenting?
 host/chez/rt.ss::jolt-defer-fn-inits
 host/chez/rt.ss::jolt-eval-top-form
 host/chez/rt.ss::jolt-host-call
 host/chez/rt.ss::jolt-lazy-meta-off?
+host/chez/rt.ss::jolt-make-deferred-fn
 host/chez/rt.ss::jolt-object-repr
 host/chez/rt.ss::jolt-raise-thrown
 host/chez/rt.ss::jolt-random
@@ -52,8 +54,11 @@ host/chez/rt.ss::jolt-str-join-sep
 host/chez/rt.ss::jolt-table-add!
 host/chez/rt.ss::jolt-throw
 host/chez/rt.ss::jolt-unwrap-throw
+host/chez/rt.ss::jolt-with-unredefed-seed
+host/chez/rt.ss::lazy-meta-decode
 host/chez/rt.ss::lazy-meta-has-key?
 host/chez/rt.ss::lazy-meta-has-num-hint?
+host/chez/rt.ss::lazy-meta-ns-file
 host/chez/rt.ss::lazy-meta-truthy?
 host/chez/rt.ss::register-code-value!
 host/chez/rt.ss::register-proc-name!

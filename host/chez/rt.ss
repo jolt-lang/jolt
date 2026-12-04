@@ -2690,9 +2690,38 @@
 ;; not moved since the source was registered.
 (define jolt-resolve-epoch 0)
 (define (jolt-resolve-epoch-bump!) (set! jolt-resolve-epoch (fx+ jolt-resolve-epoch 1)))
-(define (var-root-set! c v)
-  (when var-root-write-hook (var-root-write-hook c))
-  (when (and (var-cell-macro? c) (procedure? (var-cell-root c))) (jolt-resolve-epoch-bump!))
+;; Track post-boot root overrides on compiler-runtime namespaces so a deferred
+;; IR fn forced inside (with-redefs [str ...] ...) emits with intact core fns.
+(define jolt-seed-booted? #f)
+(define jolt-seed-override-mu (make-mutex))
+(define jolt-seed-orig-roots (make-eq-hashtable))
+(define jolt-seed-overridden (make-eq-hashtable))
+(define (jolt-seed-tracked-ns? ns)
+  (let ((n (string-length ns)))
+    (or (string=? ns "clojure.core")
+        (string=? ns "clojure.string")
+        (string=? ns "jolt.ir")
+        (string=? ns "jolt.op-registry")
+        (string=? ns "jolt.host")
+        (string=? ns "jolt.passes")
+        (and (fx>=? n 12) (string=? (substring ns 0 12) "jolt.passes."))
+        (string=? ns "jolt.backend-scheme")
+        (and (fx>=? n 20) (string=? (substring ns 0 20) "jolt.backend-scheme.")))))
+(define (jolt-seed-track-override! c v)
+  (when (and jolt-seed-booted? (jolt-seed-tracked-ns? (var-cell-ns c)))
+    (jolt-with-mutex jolt-seed-override-mu
+      (let ((orig (hashtable-ref jolt-seed-orig-roots c 'none)))
+        (cond
+          ((eq? orig 'none)
+           (let ((cur (var-cell-root c)))
+             (unless (or (jolt-var-unbound? cur) (eq? cur v))
+               (hashtable-set! jolt-seed-orig-roots c cur)
+               (hashtable-set! jolt-seed-overridden c #t))))
+          ((eq? v orig)
+           (hashtable-delete! jolt-seed-overridden c))
+          (else
+           (hashtable-set! jolt-seed-overridden c #t)))))))
+(define (var-root-set-raw! c v)
   (let ((l (hashtable-ref var-linked-tbl c #f)))
     (if l
         ;; The cell and the binding are ONE value, so the two writes are one
@@ -2704,6 +2733,36 @@
           (var-cell-root-set! c v)
           ((cdr l) v))
         (var-cell-root-set! c v))))
+(define (jolt-with-unredefed-seed thunk)
+  (if (fx=? (hashtable-size jolt-seed-overridden) 0)
+      (thunk)
+      (jolt-with-mutex jolt-seed-override-mu
+        (let* ((cs (hashtable-keys jolt-seed-overridden))
+               (n (vector-length cs)))
+          (if (fx=? n 0)
+              (thunk)
+              (let ((saved (make-vector n)))
+                (dynamic-wind
+                  (lambda ()
+                    (let loop ((i 0))
+                      (when (fx<? i n)
+                        (let* ((c (vector-ref cs i))
+                               (orig (hashtable-ref jolt-seed-orig-roots c 'none)))
+                          (vector-set! saved i (var-cell-root c))
+                          (unless (eq? orig 'none)
+                            (var-root-set-raw! c orig)))
+                        (loop (fx+ i 1)))))
+                  thunk
+                  (lambda ()
+                    (let loop ((i 0))
+                      (when (fx<? i n)
+                        (var-root-set-raw! (vector-ref cs i) (vector-ref saved i))
+                        (loop (fx+ i 1))))))))))))
+(define (var-root-set! c v)
+  (when var-root-write-hook (var-root-write-hook c))
+  (when (and (var-cell-macro? c) (procedure? (var-cell-root c))) (jolt-resolve-epoch-bump!))
+  (jolt-seed-track-override! c v)
+  (var-root-set-raw! c v))
 ;; The jv$ symbol a linked var is bound under, or #f. jolt.host/seed-callable?
 ;; answers it so an app's direct call site applies the binding itself (the back end's
 ;; emit-invoke) rather than a root hoisted once at load.
@@ -3169,13 +3228,17 @@
 ;; deferred-fn-mutex guards only the read and the install, never the compile.
 ;; Compiled uninstrumented, as the def would have been when it loaded — nothing
 ;; is deferred while jolt.profile instruments (jolt-defer-fn-inits).
+(define jolt-defer-ir-supported? #t)
 (define (deferred-fn-force! w)
   (let* ((d (wrapper-procedure-data w))
          (code (jolt-with-mutex deferred-fn-mutex (deferred-fn-code d))))
     (when code
-      (let* ((mk (parameterize ((compile-profile #f))
-                   (eval (deferred-code-form code) (interaction-environment))))
-             (p (apply mk (deferred-fn-args d)))
+      (let* ((cf (deferred-code-form code))
+             (p (if (procedure? cf)
+                    (parameterize ((compile-profile #f)) (cf))
+                    (let ((mk (parameterize ((compile-profile #f))
+                                (eval cf (interaction-environment)))))
+                      (apply mk (deferred-fn-args d)))))
              (hooks '())
              (installed #f))
         (deferred-fn-check code p)

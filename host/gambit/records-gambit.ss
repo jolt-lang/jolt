@@ -1958,23 +1958,52 @@
 (define protocol-fn-tbl
   (make-hashtable string-hash string=?))
 
+(define protocol-fn-ns-tbl
+  (make-hashtable string-hash string=?))
+
+(define jolt-proto-override-cell
+  (make-var-cell "jolt.internal" "*proto-override*" #f #t #f
+    #f #f #t))
+
+(define (jolt-proto-override-lookup ns nm)
+  (let ((ov (var-cell-deref jolt-proto-override-cell)))
+    (and (pair? ov)
+         (let loop ((xs ov))
+           (cond
+             ((null? xs) #f)
+             ((and (string=? (caaar xs) ns) (string=? (cdaar xs) nm))
+              (cdar xs))
+             (else (loop (cdr xs))))))))
+
+(define (protocol-fn-fast-lookup ns nm)
+  (let ((sub (hashtable-ref protocol-fn-ns-tbl ns #f)))
+    (and sub (hashtable-ref sub nm #f))))
+
 (define (register-protocol-fn! ns nm f)
   (jolt-with-mutex
     rec-tbl-mu
     (let ((key (string-append ns "/" nm)))
       (hashtable-set! protocol-fn-tbl key f)
+      (let ((sub (or (hashtable-ref protocol-fn-ns-tbl ns #f)
+                     (let ((h (make-hashtable string-hash string=?)))
+                       (hashtable-set! protocol-fn-ns-tbl ns h)
+                       h))))
+        (hashtable-set! sub nm f))
       (let* ((pm (hashtable-ref chez-protocol-methods-tbl key #f))
              (g (and pm (hashtable-ref defined-protocols (car pm) #f))))
         (when g (hashtable-set! protocol-fn-gens f g)))))
   jolt-nil)
 
 (define (protocol-fn-of ns nm)
-  (jolt-with-mutex
-    rec-tbl-mu
-    (hashtable-ref
-      protocol-fn-tbl
-      (string-append ns "/" nm)
-      #f)))
+  (let ((ov (jolt-proto-override-lookup ns nm)))
+    (if (and ov (cdr ov))
+        (cdr ov)
+        (jolt-with-mutex
+          rec-tbl-mu
+          (hashtable-ref
+            protocol-fn-tbl
+            (string-append ns "/" nm)
+            #f)))))
 
 (define protocol-impl-hook (lambda (proto method fn) #f))
 

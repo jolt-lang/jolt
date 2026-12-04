@@ -1416,6 +1416,46 @@
                      (str "(let ((" v " " d "))" @reg creg " " v ")")))]
       (str pre body post))))
 
+;; Emit ONLY the compiled procedure of a deferred-IR top-level fn def or invoke
+;; fn arg (called on first invocation from deferred-fn-force!).
+(defn emit-deferred-def-fn [ns nm init]
+  (binding [*qualifying-ns* (when (source-reg?) ns)
+            *callsites* (when (trace-frames?) (atom {}))
+            *fnsrc-ns* ns
+            *fnsrc-def* nm
+            *fnsrc-counter* (atom 0)
+            *fnsrc-regs* (atom [])
+            *fnsrc-def-init?* (and (= :fn (:op init))
+                                   (or (nil? (:name init))
+                                       (= (:name init) nm)))]
+    (let [body (with-load-time-scope (fn [] (emit-with-cells #(emit init))))
+          creg (trace-callsite-reg)
+          freg (fnsrc-flush)
+          pre (if (= freg "") "" (str "(begin" freg " "))
+          post (if (= freg "") "" ")")
+          inner (if (= creg "") body
+                    (let [v (fresh-label "_dp$")]
+                      (str "(let ((" v " " body "))" creg " " v ")")))]
+      (str pre inner post))))
+
+(defn emit-deferred-arg-fn [fn-node ns]
+  (binding [*qualifying-ns* (when (source-reg?) ns)
+            *callsites* (when (trace-frames?) (atom {}))
+            *fnsrc-ns* ns
+            *fnsrc-def* nil
+            *fnsrc-counter* (atom 0)
+            *fnsrc-regs* (atom [])
+            *fnsrc-def-init?* false]
+    (let [body (with-load-time-scope (fn [] (emit-with-cells #(emit fn-node))))
+          creg (trace-callsite-reg)
+          freg (fnsrc-flush)
+          pre (if (= freg "") "" (str "(begin" freg " "))
+          post (if (= freg "") "" ")")
+          inner (if (= creg "") body
+                    (let [v (fresh-label "_dp$")]
+                      (str "(let ((" v " " body "))" creg " " v ")")))]
+      (str pre inner post))))
+
 ;; throw, with the site the reporter needs.
 (defn- emit-throw-node [node]
   (let [line (or (node-line node) (node-line (:expr node)))
