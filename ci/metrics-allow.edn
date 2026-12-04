@@ -86,6 +86,12 @@
    :why "compile-eval.ss turns it on for runtime loads; emit-image.ss and make-devboot.ss set it (var-deref)"}
   {:path "jolt-core/jolt/backend_scheme.clj" :name "seed-fnsrc-ns-counter!"
    :why "var-deref from host/chez/build.ss"}
+  {:path "jolt-core/jolt/backend_scheme.clj" :name "emit-deferred-def-fn"
+   :why "looked up by name from host/chez/compile-eval.ss, which lowers a deferred top-level fn def on its first call"}
+  {:path "jolt-core/jolt/backend_scheme.clj" :name "emit-deferred-arg-fn"
+   :why "looked up by name from host/chez/compile-eval.ss, which lowers a deferred top-level invoke's fn argument on its first call"}
+  {:path "jolt-core/jolt/backend_scheme/session.clj" :name "set-lazy-meta!"
+   :why "looked up by name from host/chez (compile-eval.ss at boot, loader.ss for the AOT worker's IR emit)"}
   {:path "compatibility/cheshire/core.clj" :name "parse-string-strict"
    :why "cheshire's public API, for scripts that call it; nothing in jolt does"}
   {:path "compatibility/cheshire/core.clj" :name "parse-stream-strict"
