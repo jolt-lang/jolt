@@ -2947,32 +2947,43 @@
   jolt-nil)
 
 ;; ---- reading and writing through a channel's port -------------------------------
-;; The one I/O path of both channels: FileChannel/open's (below) and
-;; Files/newByteChannel's SeekableByteChannel (host-byte-channel). The caller
+;; The I/O path of the channel FileChannel/open and Files/newByteChannel both
+;; answer (below). The caller
 ;; has made the open and mode checks. SIZE-OF answers the file's length from
 ;; the port; TRUNCATE! cuts it, given the port and a length.
+;; A writable heap ByteBuffer is read into, and written from, its own bytevector
+;; at its position, with no copy between; any other buffer goes through a byte
+;; array and the buffer's get / put.
+(define (nio-heap-bb? buffer) (and (bb? buffer) (bytevector? (bb-backing buffer))))
 (define (nio-port-read port buffer)
   (let ((want (nb-remaining buffer)))
-    (if (= want 0)
-        0
-        (let ((bv (get-bytevector-n port want)))
-          (if (eof-object? bv)
-              -1
-              (let ((n (bytevector-length bv)))
-                (nb-put buffer (na-byte-array bv) 0 n)
-                n))))))
+    (cond
+      ((= want 0) 0)
+      ((and (nio-heap-bb? buffer) (not (nb-ro? buffer)))
+       (let ((n (get-bytevector-n! port (bb-backing buffer) (fx+ (bb-off buffer) (bb-pos buffer)) want)))
+         (if (eof-object? n)
+             -1
+             (begin (bb-pos! buffer (fx+ (bb-pos buffer) n)) n))))
+      (else
+       (let ((bv (get-bytevector-n port want)))
+         (if (eof-object? bv)
+             -1
+             (let ((n (bytevector-length bv)))
+               (nb-put buffer (na-byte-array bv) 0 n)
+               n)))))))
 ;; APPEND? writes at the end of the file, wherever the position is.
 (define (nio-port-write port append? size-of buffer)
-  (let* ((n (nb-remaining buffer))
-         (arr (na-byte-array (make-bytevector n))))
-    (nb-get buffer arr 0 n)
+  (let ((n (nb-remaining buffer)))
     (when append? (set-port-position! port (size-of port)))
-    (put-bytevector port (na-bytearray->bv arr))
+    (if (nio-heap-bb? buffer)
+        (begin
+          (put-bytevector port (bb-backing buffer) (fx+ (bb-off buffer) (bb-pos buffer)) n)
+          (bb-pos! buffer (fx+ (bb-pos buffer) n)))
+        (let ((arr (na-byte-array (make-bytevector n))))
+          (nb-get buffer arr 0 n)
+          (put-bytevector port (na-bytearray->bv arr))))
     (flush-output-port port)
     n))
-;; In append mode the position is the size, as FileChannelImpl answers it.
-(define (nio-port-position port append? size-of)
-  (if append? (size-of port) (port-position port)))
 (define (nio-port-position! port position)
   (let ((position (jnum->exact position)))
     (when (< position 0) (throw-jvm 'IllegalArgumentException jolt-nil))
@@ -3727,98 +3738,11 @@
   (set! files-accum-chunks (cons files-owner2 files-accum-chunks)))
 
 ;; ---- the host filesystem's channels, stores and owners ------------------------
-;; Files.newByteChannel: a SeekableByteChannel over the file, newFileChannel's
-;; options and checks (nio-channel-syms): READ by default, READ + APPEND and
-;; APPEND + TRUNCATE_EXISTING refused. A read channel is an input port; WRITE /
-;; APPEND open the file through the same option table newOutputStream uses, on a
-;; port that also reads. DELETE_ON_CLOSE opens through the channel's ops, as the
-;; streams do (nio-native-port).
-;; State: #(port open? append? readable? size truncate!)
-(define (nio-host-byte-channel p . opts)
-  (let* ((fp (nfp p))
-         (shown (nio-shown p))
-         (syms (nio-channel-syms opts))
-         (read? (and (memq 'read syms) #t))
-         (write? (and (memq 'write syms) #t))
-         (st (cond
-               ((or (memq 'delete-on-close syms) (memq 'nofollow-links syms))
-                (nio-native-port fp shown syms
-                                 (cond ((and read? write?) 'input/output) (write? 'output) (else 'input))))
-               (write?
-                (let ((no-read (filter (lambda (o) (not (eq? (oopt-sym o) 'read))) (npath-spread-args opts))))
-                  (vector (nio-fs-call fp (lambda () (open-file-input/output-port fp (nio-output-file-options no-read)))
-                                       shown)
-                          file-length set-port-length!)))
-               (else (vector (nio-open-input-port fp shown) file-length set-port-length!)))))
-    (make-jhost "host-byte-channel"
-                (vector (vector-ref st 0) #t (and (memq 'append syms) #t) read? (vector-ref st 1) (vector-ref st 2)))))
-(define (nio-hbc-port self) (vector-ref (jhost-state self) 0))
-(define (nio-hbc-size self) ((vector-ref (jhost-state self) 4) (nio-hbc-port self)))
-(define (nio-hbc-open! self)
-  (unless (vector-ref (jhost-state self) 1)
-    (throw-jvm 'java.nio.channels.ClosedChannelException jolt-nil)))
-(define (nio-hbc-writable! self)
-  (unless (output-port? (nio-hbc-port self))
-    (throw-jvm 'java.nio.channels.NonWritableChannelException jolt-nil)))
-;; The byte channel is FileChannelImpl on the JDK, an interruptible channel: an
-;; interrupt pending as an I/O call starts closes it and the call throws
-;; ClosedByInterruptException, the status left set, after the same open, mode
-;; and argument checks as fc-begin!'s.
-(define (nio-hbc-close! self)
-  (when (vector-ref (jhost-state self) 1)
-    (vector-set! (jhost-state self) 1 #f)
-    (close-port (nio-hbc-port self)))
-  jolt-nil)
-(define (nio-hbc-begin! self)
-  (when (jolt-interrupted? (current-interrupt-box))
-    (nio-hbc-close! self)
-    (throw-jvm 'java.nio.channels.ClosedByInterruptException jolt-nil)))
-(define (nio-hbc-read self buffer)
-  (nio-hbc-open! self)
-  (unless (vector-ref (jhost-state self) 3)
-    (throw-jvm 'java.nio.channels.NonReadableChannelException jolt-nil))
-  (nio-hbc-begin! self)
-  (nio-port-read (nio-hbc-port self) buffer))
-(define (nio-hbc-write self buffer)
-  (nio-hbc-open! self)
-  (nio-hbc-writable! self)
-  (nio-hbc-begin! self)
-  (nio-port-write (nio-hbc-port self) (vector-ref (jhost-state self) 2) (vector-ref (jhost-state self) 4)
-                  buffer))
-(register-host-methods! "host-byte-channel"
-  (list
-   (cons "read" nio-hbc-read)
-   (cons "write" nio-hbc-write)
-   (cons "position" (lambda (self . position)
-                      (nio-hbc-open! self)
-                      (if (pair? position)
-                          (begin
-                            (when (< (jnum->exact (car position)) 0)
-                              (throw-jvm 'IllegalArgumentException jolt-nil))
-                            (nio-hbc-begin! self)
-                            (nio-port-position! (nio-hbc-port self) (car position))
-                            self)
-                          (begin
-                            (nio-hbc-begin! self)
-                            (nio-port-position (nio-hbc-port self) (vector-ref (jhost-state self) 2)
-                                               (vector-ref (jhost-state self) 4))))))
-   (cons "size" (lambda (self) (nio-hbc-open! self) (nio-hbc-begin! self) (nio-hbc-size self)))
-   (cons "truncate" (lambda (self size)
-                      (nio-hbc-open! self)
-                      (when (< (jnum->exact size) 0) (throw-jvm 'IllegalArgumentException "Negative size"))
-                      (nio-hbc-writable! self)
-                      (nio-hbc-begin! self)
-                      (nio-port-truncate! (nio-hbc-port self) (vector-ref (jhost-state self) 4)
-                                          (vector-ref (jhost-state self) 5) size)
-                      self))
-   (cons "isOpen" (lambda (self) (vector-ref (jhost-state self) 1)))
-   (cons "close" nio-hbc-close!)))
-(hashtable-set! jhost-tag->fqn "host-byte-channel" "java.nio.channels.SeekableByteChannel")
-(let ((prev jolt-close))
-  (set! jolt-close (lambda (x) (if (and (jhost? x) (string=? (jhost-tag x) "host-byte-channel"))
-                                   (record-method-dispatch x "close" jolt-nil)
-                                   (prev x))))
-  (def-var! "clojure.core" "__close" jolt-close))
+;; Files.newByteChannel: on the JDK the default provider's newByteChannel is
+;; newFileChannel, so the answer is the channel FileChannel/open builds
+;; (nio-host-file-channel): sun.nio.ch.FileChannelImpl, with its option checks,
+;; locks, force, transfers, interrupts and FIFO waits.
+(define (nio-host-byte-channel p . opts) (apply nio-host-file-channel p opts))
 
 ;; Files.getFileStore: the mounted filesystem a path lives on, read through
 ;; statfs(2). The struct is an ABI, so each host names its own offsets (as the

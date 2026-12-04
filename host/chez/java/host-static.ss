@@ -475,7 +475,6 @@
     ("embedded-file-store" "getFileStoreAttributeView" 1)
     ("embedded-principal-lookup" "lookupPrincipalByName" 1)
     ("embedded-principal-lookup" "lookupPrincipalByGroupName" 1)
-    ("host-byte-channel" "position" 0 1)
     ("embedded-watch-service" "poll" 0 2)
     ("embedded-watch-service" "take" 0)
     ("embedded-watch-service" "close" 0)

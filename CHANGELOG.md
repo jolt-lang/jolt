@@ -184,8 +184,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `AsynchronousCloseException`. Such a wait used to hold the channel, so the
   close hung behind it. A FIFO channel's position, positional reads and writes
   and truncate are IOException "Illegal seek". A channel on a directory keeps
-  the position it is given instead of throwing. Exceptions and errors are
-  `java.io.Serializable` now, as `Throwable` is on the JVM.
+  the position it is given instead of throwing. `Files/newByteChannel` answers
+  the same channel, a `sun.nio.ch.FileChannelImpl` as on the JDK, so it has
+  `lock`, `force` and the transfers too, and a read or write on a heap
+  `ByteBuffer` no longer copies the bytes through a byte array. Exceptions and
+  errors are `java.io.Serializable` now, as `Throwable` is on the JVM.
 
 - **`.hashCode` and `.equals` on a BigDecimal are the JDK's.** `hashCode` is
   `31*unscaledValue().hashCode() + scale` with nothing stripped, so
