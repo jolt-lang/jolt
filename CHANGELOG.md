@@ -112,6 +112,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `` `foo. `` stays `foo.`. A class-qualified symbol qualifies its class the
   same way: `` `Math/abs `` is `java.lang.Math/abs`.
 
+- **Syntax-quote names a deftype or defrecord by its class.** `` `Rec `` read as
+  `user/Rec` where the JVM gives `user.Rec` (`my_lib.core.Rec` in a dashed
+  namespace), and `` `Rec/create `` stayed unqualified. A namespace part that
+  names a class now also wins over an `:as` alias of the same name, as in
+  `LispReader`.
+
 - **`dissoc` of an absent key on a record answers a new record.** It returned
   the record itself, where defrecord's `without` builds a new one, so
   `(identical? r (dissoc r :x))` was true. A plain deftype now throws
