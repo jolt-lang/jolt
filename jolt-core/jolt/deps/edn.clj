@@ -108,6 +108,22 @@
 (def ^:private last-wins (comp last #(remove nil? %) vector))
 (def ^:private append (comp vec concat))
 (def ^:private append-unique (comp vec distinct concat))
+(defn- merge-lists-in
+  "A map merge where the keys in LIST-KEYS append uniquely when both sides hold
+  a list, and every other key is last-wins."
+  [list-keys]
+  (fn [m1 m2]
+    (if (and (map? m1) (map? m2))
+      (reduce-kv (fn [m k v]
+                   (if (and (list-keys k) (sequential? (get m k)) (sequential? v))
+                     (assoc m k (append-unique (get m k) v))
+                     (assoc m k v)))
+                 m1 m2)
+      (if (nil? m2) m1 m2))))
+(def merge-build
+  "Two :jolt/build maps, the second over the first, :embed, :include and
+  :exclude-resources appended."
+  (merge-lists-in #{:embed :include :exclude-resources}))
 
 (def ^:private merge-alias-rules
   {:deps merge ;; FUTURE: remove
@@ -124,7 +140,12 @@
    :exec-fn last-wins
    :exec-args merge-or-replace
    :ns-aliases merge
-   :ns-default last-wins})
+   :ns-default last-wins
+   ;; jolt's own keys: one level of merge as for any map, except that their
+   ;; list-valued entries add up across aliases as they do onto the project's
+   ;; (jolt.deps build-options-for), so -A:a:b keeps a's :embed beside b's
+   :jolt/build merge-build
+   :jolt/tree-shake (merge-lists-in #{:allow-dynamic})})
 
 (defn- choose-rule [alias-key val]
   (or (merge-alias-rules alias-key)

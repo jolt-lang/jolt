@@ -1275,16 +1275,10 @@
 ;; Scalar keys go to the alias (the later alias over the earlier), and the
 ;; list-valued ones (:embed, :include, :exclude-resources) add to the project's,
 ;; as :extra-paths adds to :paths.
-(def ^:private build-list-keys #{:embed :include :exclude-resources})
 (defn- build-options-for [edn argmap]
   (let [alias-build (:jolt/build argmap)]
     (if (map? alias-build)
-      (reduce-kv (fn [m k v]
-                   (if (and (build-list-keys k) (sequential? (get m k)) (sequential? v))
-                     (assoc m k (vec (distinct (concat (get m k) v))))
-                     (assoc m k v)))
-                 (or (:jolt/build edn) {})
-                 alias-build)
+      (dedn/merge-build (or (:jolt/build edn) {}) alias-build)
       (:jolt/build edn))))
 
 (defn- check-resolved-project!
