@@ -1496,7 +1496,14 @@
 ;; the boxed numbers' parsers, and Integer/valueOf
 (register-static-rows! "java.lang.Integer" '(("parseInt" "IS" "ISI")))
 (register-static-rows! "java.lang.Long" '(("parseLong" "JS" "JSI")))
-(register-static-rows! "java.lang.Double" '(("parseDouble" "DS")))
+(register-static-rows! "java.lang.Double"
+ '(("parseDouble" "DS") ("sum" "DDD") ("max" "DDD") ("min" "DDD") ("longBitsToDouble" "DJ")))
+;; Number's primitive accessors, which every boxed number and BigDecimal, Ratio
+;; and BigInt inherit: a receiver of a known class types (.doubleValue x) a
+;; primitive double, as the JVM compiler resolves it.
+(for-each (lambda (m r) (register-method-params! "java.lang.Number" m '() r))
+          '("doubleValue" "floatValue" "longValue" "intValue" "shortValue" "byteValue")
+          '("double" "float" "long" "int" "short" "byte"))
 (register-static-rows! "java.lang.Float" '(("parseFloat" "FS")))
 ;; Float's statics over float parameters (math.ss float-member): (name member
 ;; return params). valueOf(float) has its own member, since the shim named

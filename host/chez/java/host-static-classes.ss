@@ -4017,6 +4017,29 @@
 ;; typed reference array checks it against its component class once — the JVM
 ;; stores it slot by slot, so a refused value leaves every slot as it was, and an
 ;; empty range stores nothing and refuses nothing.
+;; The Reflector's paramArgTypeMatch for a primitive array's element parameter
+;; (fill's value, binarySearch's key), which no overload fits otherwise: a double
+;; takes a Double or a Float, a float only a Float, a long or an int a Long, a
+;; char a Character, a boolean a Boolean. A byte or a short takes only its own
+;; box on the JVM, which jolt cannot tell from a Long (one exact-integer type),
+;; so any integer passes there. A reference array takes any value; fill's store
+;; check refuses what its component class does.
+(define (arrays-elem-arg-ok? kind v)
+  (case kind
+    ((double) (or (flonum? v) (jfloat? v)))
+    ((float) (jfloat? v))
+    ((long int short byte)
+     (or (fixnum? v)
+         (and (number? v) (exact? v) (integer? v)
+              (<= -9223372036854775808 v 9223372036854775807))))
+    ((char) (char? v))
+    ((boolean) (boolean? v))
+    (else #t)))
+(define (arrays-elem-arg-check! a v member n)
+  (when (and (jolt-array? a) (not (arrays-elem-arg-ok? (jolt-array-kind a) v)))
+    (throw-jvm 'IllegalArgumentException
+               (string-append "No matching method " member " found taking "
+                              (number->string n) " args"))))
 (define (arrays-fill! a f t v)
   (let* ((kind (jolt-array-kind a)) (v (na-elem-of kind v)))
     (when (and (string? kind) (< f t)) (na-ref-store-check! a f kind v))
@@ -4200,11 +4223,13 @@
   (case-lambda
     ((a key)
      (when (jolt-nil? a) (arrays-null-array "a"))
+     (arrays-elem-arg-check! a key "binarySearch" 2)
      (arrays-binary-search a 0 (ja-len a) key jolt-nil))
     ((a key cmp)
      (when (jolt-nil? a) (arrays-null-array "a"))
      (arrays-binary-search a 0 (ja-len a) key cmp))
     ((a from to key)
+     (arrays-elem-arg-check! a key "binarySearch" 4)
      (let ((f (jnum->exact from)) (t (jnum->exact to)))
        (arrays-range-check! a f t "a")
        (arrays-binary-search a f t key jolt-nil)))
@@ -4220,8 +4245,10 @@
                                 ((or (jolt-nil? a) (jolt-nil? b)) #f)
                                 (else (ja-equal? a b)))))
          (cons "fill" (case-lambda
-                        ((a v) (arrays-fill! a 0 (ja-len a) v))
+                        ((a v) (arrays-elem-arg-check! a v "fill" 2)
+                               (arrays-fill! a 0 (ja-len a) v))
                         ((a from to v)
+                         (arrays-elem-arg-check! a v "fill" 4)
                          (let ((f (jnum->exact from)) (t (jnum->exact to)))
                            (cond ((> f t)
                                   (throw-jvm 'IllegalArgumentException

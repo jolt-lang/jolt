@@ -165,8 +165,15 @@
 (define (jbd-negate a) (make-jbigdec (- (jbigdec-unscaled a)) (jbigdec-scale a)))
 
 ;; exact rational -> bigdec at minimal scale, or throw if non-terminating. den must
-;; factor into 2s and 5s; scale = max(count2, count5).
+;; factor into 2s and 5s; scale = max(count2, count5). Under a bound
+;; *math-context* it is Numbers.toBigDecimal's Ratio arm, the numerator divided by
+;; the denominator through BigDecimalOps.divide, which rounds to the context:
+;; (with-precision 5 (+ 1M 1/3)) is 1.3333M where the exact expansion throws.
 (define (jbd-rational->bigdec r)
+  (if (jbd-math-context)
+      (jbd2-div (make-jbigdec (numerator r) 0) (make-jbigdec (denominator r) 0))
+      (jbd-rational->bigdec/exact r)))
+(define (jbd-rational->bigdec/exact r)
   (let ((p (numerator r)) (q (denominator r)))
     (let loop ((d q) (c2 0) (c5 0))
       (cond
@@ -228,8 +235,15 @@
         (pref (- (jbigdec-scale a) (jbigdec-scale b))))
     (cond
       ((= r 0) (make-jbigdec 0 pref))
-      (mc (jbd-strip-to (jbd-rational-prec r (jbd-mc-precision mc) (jbd-mc-mode mc)) pref))
-      (else (jbd-pad-to (jbd-strip-to (jbd-rational->bigdec r) pref) pref)))))
+      ;; BigDecimal.divide(divisor, mc) strips toward the preferred scale only
+      ;; an exact quotient (divideAndRound's zero remainder): an inexact one
+      ;; keeps every digit of the precision, so (with-precision 5 (/ 1M 0.33333M))
+      ;; is 3.0000M
+      (mc (let ((q (jbd-rational-prec r (jbd-mc-precision mc) (jbd-mc-mode mc))))
+            (if (= r (/ (jbigdec-unscaled q) (expt 10 (jbigdec-scale q))))
+                (jbd-strip-to q pref)
+                q)))
+      (else (jbd-pad-to (jbd-strip-to (jbd-rational->bigdec/exact r) pref) pref)))))
 
 ;; quot is BigDecimal.divideToIntegralValue: the quotient truncated toward zero,
 ;; at the preferred scale (trailing zeros dropped down to it, padded up to it),
@@ -335,10 +349,13 @@
       (jbd-mc-round (bd-op (jbd-coerce a) (jbd-coerce b)))))
 ;; a - b is Numbers.minus, a + (negate b), and negating a BigDecimal b already
 ;; rounds under *math-context*: (with-precision 3 (- 2.675M 2.675M)) is -0.005M.
+;; An exact b negates exactly first, so a ratio converts negated and a directed
+;; rounding mode rounds -1/3, not 1/3: (with-precision 5 :rounding FLOOR
+;; (- 1M 1/3)) is 0.66666M.
 (define (jbd-sub2 a b)
-  (if (jbigdec? b)
-      (jbd-binop + jbd2+ a (jbd-mc-round (jbd-negate b)))
-      (jbd-binop - jbd2- a b)))
+  (cond ((jbigdec? b) (jbd-binop + jbd2+ a (jbd-mc-round (jbd-negate b))))
+        ((and (number? b) (exact? b)) (jbd-binop + jbd2+ a (- b)))
+        (else (jbd-binop - jbd2- a b))))
 
 ;; --- variadic engine ops (Phase-2 emit targets + value-position folds) -------
 (define (jbd-fold flonum-op bd-op init xs)

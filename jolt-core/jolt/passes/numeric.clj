@@ -46,20 +46,18 @@
    "exp" ["flexp" 1] "log" ["fllog" 1] "floor" ["flfloor" 1] "ceil" ["flceiling" 1]
    "pow" ["jolt-fl-pow" 2] "abs" ["flabs" 1]})
 
-;; java.lang.Math members whose every overload returns a primitive double, as
-;; name -> the JVM method's arity. A call to one the branch above cannot lower
-;; (an integer or untyped argument) is still a double on the JVM, so it types
-;; :double, and (/ (Math/sqrt 4) 0) is the double division, ##Inf (#2044). The
-;; host-static call answers it, so the type is a claim about the shims in
-;; host/chez/java/math.ss: :num-ret-guard has the back end check it, and make
-;; rettype checks every shim here answers a flonum. Members with an int, long or
-;; float overload (abs, max, min, signum, ulp, copySign, nextUp, scalb, ...) are
-;; not here: their result follows the argument.
-(def math-dbl-ret
-  {"sqrt" 1 "cbrt" 1 "pow" 2 "hypot" 2 "exp" 1 "expm1" 1 "log" 1 "log10" 1
-   "log1p" 1 "sin" 1 "cos" 1 "tan" 1 "asin" 1 "acos" 1 "atan" 1 "atan2" 2
-   "sinh" 1 "cosh" 1 "tanh" 1 "floor" 1 "ceil" 1 "rint" 1 "toRadians" 1
-   "toDegrees" 1 "IEEEremainder" 2 "random" 0})
+;; A host call the JVM compiler types as a primitive double or float (the
+;; analyzer's :jvm-prim-ret, read from the runtime's signature table: Math/sqrt
+;; of anything, Math/ulp of a double, Double/parseDouble, (Math/random), a
+;; (.doubleValue ^Long x)) is still that on the JVM when the branches below
+;; cannot lower it, so it types that kind and (/ (Math/sqrt 4) 0) is the double
+;; division, ##Inf (#2044). The host call answers it, so the type is a claim
+;; about the shims: :num-ret-guard has the back end check it (a stray exact
+;; answer widens as the JVM's double would), and make rettype checks the Math
+;; shims answer a flonum.
+(defn- jvm-prim-ret-kind [node1]
+  (let [k (get node1 :jvm-prim-ret)]
+    (when k [k (assoc node1 :num-ret-guard k)])))
 
 ;; java.lang.Math members that are integer-in/integer-out on the JVM, as
 ;; [op arity] over the jolt-l-* fixnum macros (host/chez/seq.ss). Without this a
@@ -427,9 +425,7 @@
              (nil? (get fnode :entry)))
     (let [member (get fnode :member)]
       (or (math-fl-invoke node1 (get math-fl-ops member) ars n)
-          (math-lng-invoke node1 (get math-lng-ops member) ars n)
-          (when (= n (get math-dbl-ret member))
-            [:double (assoc node1 :num-ret-guard :double)])))))
+          (math-lng-invoke node1 (get math-lng-ops member) ars n)))))
 
 ;; (aget ^doubles-array i) -> unboxed flvector read, result proven :double, so
 ;; the surrounding arithmetic unboxes to fl*/fl+. A PROVEN-:long (or fixnum-
@@ -724,7 +720,7 @@
       (get fnode :num-ret)
       (let [k (get fnode :num-ret)]
         [k (if (or (= k :double) (= k :float)) (assoc node1 :num-ret-guard k) node1)])
-      (nil? nm) (or (math-invoke fnode node1 ars n) [nil node1])
+      (nil? nm) (or (math-invoke fnode node1 ars n) (jvm-prim-ret-kind node1) [nil node1])
       :else (or (array-invoke nm n node1 ars)
                 (indexed-invoke nm n node1 ars)
                 (core-kind-invoke nm n node1 ars)
@@ -850,8 +846,9 @@
       ;; a proven-receiver interop call answering a fixnum is a :long operand, so
       ;; (+ (.length s) 1) lowers to the fx path rather than generic jolt-n+.
       (= op :host-call)
-      [(interop-fx-kind (get node :target-type) (get node :method))
-       (map-ir-children (fn [c] (nth (an c tenv) 1)) node)]
+      (let [node1 (map-ir-children (fn [c] (nth (an c tenv) 1)) node)]
+        (or (jvm-prim-ret-kind node1)
+            [(interop-fx-kind (get node :target-type) (get node :method)) node1]))
       ;; every other op introduces no bindings and isn't numeric: descend with the
       ;; same env to specialize nested arithmetic, no kind.
       :else [nil (map-ir-children (fn [c] (nth (an c tenv) 1)) node)])))
