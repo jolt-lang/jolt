@@ -625,27 +625,33 @@
 (define %r-jolt-dissoc2 jolt-dissoc2)
 ;; One key's step, keeping the record's metadata on what it answers -- the
 ;; record, or the map a field's removal downgrades it to -- as defrecord's
-;; without does on the JVM. An absent key on a record with no extension map
-;; answers COLL itself here; jrec-dissoc-fresh turns that into the new record
-;; the JVM builds, once per dissoc call rather than once per key.
+;; without does on the JVM. ABSENT is what an absent key on a record with no
+;; extension map answers: the record itself while folding several keys (the
+;; fold copies once at the end), a jrec-copy for one key -- the new record the
+;; JVM's without builds.
+(define-syntax jrec-dissoc-rec
+  (syntax-rules ()
+    ((_ coll k absent)
+     (let ((i (and (keyword-t? k) (jrec-field-index coll k))))
+       (if i
+           (let ((m (jrec-meta coll)) (r (jrec->map-without coll k)))
+             (if (eq? m jolt-nil) r (meta-attach r m)))
+           (let ((ext (jrec-ext coll)))
+             (if (eq? ext jolt-nil)
+                 absent
+                 (let ((ne (%r-jolt-dissoc2 ext k)))
+                   (make-jrec-from-existing coll #f #f
+                                            (if (= 0 (jolt-count ne)) jolt-nil ne))))))))))
 (define (jrec-dissoc-step coll k)
-  (if (not (jrec? coll))
-      (%r-jolt-dissoc2 coll k)            ; an earlier declared-field dissoc downgraded it
-      (let ((i (and (keyword? k) (jrec-field-index coll k))))
-        (if i
-            (let ((m (jrec-meta coll)) (r (jrec->map-without coll k)))
-              (if (eq? m jolt-nil) r (meta-attach r m)))
-            (let ((ext (jrec-ext coll)))
-              (if (jolt-nil? ext)
-                  coll
-                  (let ((ne (%r-jolt-dissoc2 ext k)))
-                    (make-jrec-from-existing coll #f #f
-                                (if (= 0 (jolt-count ne)) jolt-nil ne)))))))))
-(define (jrec-dissoc-fresh coll r)
-  (if (eq? r coll) (make-jrec-from-existing coll #f #f jolt-nil) r))
-(define (jrec-dissoc1 coll k) (jrec-dissoc-fresh coll (jrec-dissoc-step coll k)))
+  (if (jrec? coll)
+      (jrec-dissoc-rec coll k coll)
+      (%r-jolt-dissoc2 coll k)))           ; an earlier declared-field dissoc downgraded it
+(define (jrec-dissoc1 coll k) (jrec-dissoc-rec coll k (jrec-copy coll)))
 (define (jrec-dissoc-fold coll ks)
-  (if (null? ks) coll (jrec-dissoc-fresh coll (fold-left jrec-dissoc-step coll ks))))
+  (if (null? ks)
+      coll
+      (let ((r (fold-left jrec-dissoc-step coll ks)))
+        (if (eq? r coll) (jrec-copy coll) r))))
 (define (jrec-dissoc-many coll ks)
   (cond ((jrec-plain? coll) (jrec-dissoc-fold coll ks))
         ((jrec-cl coll "without")
@@ -658,12 +664,13 @@
 (set! jolt-dissoc2
   (lambda (coll k)
     (if (jrec? coll)
-        (cond ((jrec-plain? coll) (jrec-dissoc1 coll k))
-              ((jrec-cl coll "without") => (lambda (m) (jolt-invoke m coll k)))
-              ((jrec-record? coll) (jrec-dissoc1 coll k))
-              ;; a deftype without IPersistentMap is no map: the JVM's dissoc
-              ;; casts and throws, a declared field's name or not
-              (else (jolt-dissoc-throw coll)))
+        (let ((ifc (jrdesc-ifc-of coll)))
+          (cond ((vector-ref ifc 14) (jrec-dissoc-rec coll k (jrec-copy coll)))   ; plain record
+                ((jrec-cl coll "without") => (lambda (m) (jolt-invoke m coll k)))
+                ((vector-ref ifc 3) (jrec-dissoc1 coll k))                          ; record
+                ;; a deftype without IPersistentMap is no map: the JVM's dissoc
+                ;; casts and throws, a declared field's name or not
+                (else (jolt-dissoc-throw coll))))
         (%r-jolt-dissoc2 coll k))))
 ;; keys/vals over a jrec read its entry seq (jolt-seq is method-first, so a
 ;; map-like deftype delegates to its Seqable; a defrecord's seq is its fields, so
