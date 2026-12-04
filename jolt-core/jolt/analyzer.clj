@@ -54,7 +54,7 @@
                                          host-call-arg-casts host-call-entry static-invoke host-call-target-class stamp-prim-ret
                                          with-ret-nhint fi-tag-class fi-adapt-form
                                          parse-params strip-arglist-meta arglist-ret-nkind arglist-type-method? arglist-meta
-                                         str-target-type kw-target-type sb-target-type
+                                         host-call-node
                                          binding-unbox-kind prim-init-cast-kind prim-cast-node]]
             [jolt.analyzer.tree :refer [check-recur-tails! fn-free-names check-fn-arities uniquify-params]]
             [jolt.analyzer.ffi :refer [analyze-ffi-layout analyze-ffi-fn analyze-ffi-pointer-fn
@@ -1110,18 +1110,7 @@
       ;; an overload that answers differently from the method of that name on
       ;; some receiver (Map.forEach on a jolt map, an Iterable too)
       (invoke (var-ref "jolt.host" entry) (into [target] args))
-    (let [node (cond-> {:op :host-call
-                        :method (subs hname 1)
-                        :target target
-                        :args args}
-                 (str-target-type raw target) (assoc :target-type :str)
-                 (kw-target-type raw target) (assoc :target-type :kw)
-                 (sb-target-type raw target) (assoc :target-type (sb-target-type raw target))
-                 cls (assoc :target-class cls)
-                 casts (assoc :arg-casts casts))]
-      ;; a receiver of a known class resolves the method, and its primitive
-      ;; double or float result types the call: (.doubleValue ^Long x)
-      (if cls (stamp-prim-ret ctx node env) node)))))
+      (host-call-node ctx hname raw target cls args casts env))))
 
 ;; `(Class. args*)` and `(new Class args*)` -> a :host-new node carrying the class
 ;; token and the analyzed args. The Chez back end lowers it to a runtime
