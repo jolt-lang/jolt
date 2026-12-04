@@ -185,6 +185,67 @@
            (< def-ms (+ 60 (* 8 fn-ms)))))
   (ok "a top-level dotimes runs compiled" (< dotimes-ms (+ 60 (* 8 fn-ms)))))
 
+;; --- the compiler's vars, and a fn lowered on its first call ----------------
+;; A def whose IR is kept is lowered by jolt's compiler when it is first called,
+;; and the compiler reaches clojure.core through its vars. It must still see the
+;; roots the def loaded under -- and no root is ever written on its behalf, since
+;; every other thread reads them (rt.ss jolt-seed-track-override!).
+(define (waiting? v) (hashtable-contains? jolt-seed-pending v))
+(define (def-n! ns prefix n)
+  (do ((i 0 (+ i 1))) ((= i n))
+    (jolt-eval (string-append "(defn " prefix (number->string i) " [x] (let [a (+ x " (number->string i)
+                              ") b (str a)] (if (> (count b) 1) [a b] (vec (map inc [a])))))")
+               ns)))
+(define (call-n ns prefix n)
+  (do ((i 0 (+ i 1)) (acc '() (cons (jolt-eval (string-append "(" prefix (number->string i) " 1)") ns) acc)))
+      ((= i n) (reverse acc))))
+(def-n! "dfo" "p" 40)
+(ok "a def's IR waits for its first call" (waiting? (root "dfo" "p0")))
+;; with-redefs of fns the compiler runs on, around a first call: the def was
+;; lowered against the roots it loaded under, as when it compiled as it loaded
+(ok "a first call under with-redefs of compiler-used core fns answers"
+    (jolt= (jolt-eval "(with-redefs [clojure.core/reduce (fn [& _] (throw (ex-info \"poisoned reduce\" {})))
+                                     clojure.core/mapv (fn [& _] (throw (ex-info \"poisoned mapv\" {})))
+                                     clojure.core/assoc (fn [& _] (throw (ex-info \"poisoned assoc\" {})))]
+                         (p0 1))" "dfo")
+           (jolt-eval "[2]" "dfo")))
+(ok "...and the override ended with it" (not (jolt-seed-override-active?)))
+;; a permanent override, watched from another thread while fns that were
+;; waiting, and fns defined after it, are first called
+(define first-cell (jolt-var "clojure.core" "first"))
+(define boot-first (var-cell-root first-cell))
+(jolt-eval "(alter-var-root #'clojure.core/first (fn [f] (fn [c] :patched)))" "dfo")
+(define patched-first (var-cell-root first-cell))
+(ok "a root write that begins an override lowers every waiting fn first"
+    (and (not (eq? patched-first boot-first))
+         (fx=? 0 (hashtable-size jolt-seed-pending))
+         (pending? (root "dfo" "p1"))))
+(define polls 0) (define resets 0) (define stop-poll #f) (define poll-done #f)
+(fork-thread
+ (lambda ()
+   (let loop ()
+     (unless stop-poll
+       (set! polls (+ polls 1))
+       (unless (eq? (var-cell-root first-cell) patched-first) (set! resets (+ resets 1)))
+       (loop)))
+   (set! poll-done #t)))
+(let wait () (when (= polls 0) (sleep (make-time 'time-duration 1000000 0)) (wait)))
+(define waited-answers (call-n "dfo" "p" 40))
+(def-n! "dfo" "q" 20)
+(ok "a def under an override keeps no IR" (not (waiting? (root "dfo" "q0"))))
+(define late-answers (call-n "dfo" "q" 20))
+(set! stop-poll #t)
+(let wait () (unless poll-done (sleep (make-time 'time-duration 1000000 0)) (wait)))
+(ok "fns first called under the override answer"
+    (and (jolt= (car waited-answers) (jolt-eval "[2]" "dfo"))
+         (jolt= (list-ref waited-answers 39) (jolt-eval "[40 \"40\"]" "dfo"))
+         (jolt= (list-ref late-answers 19) (jolt-eval "[20 \"20\"]" "dfo"))))
+(ok "no other thread ever sees the overridden root change" (and (> polls 0) (= resets 0)))
+(var-root-set! first-cell boot-first)
+(ok "writing the boot value back ends the override" (not (jolt-seed-override-active?)))
+(jolt-eval "(defn again [x] x)" "dfo")
+(ok "...and a def's IR waits again" (waiting? (root "dfo" "again")))
+
 ;; --- where deferral does not apply ------------------------------------------
 ;; the text the AOT cache compiles as a file: the mark is the identity macro
 (let ((txt (emit-src "dfc" "(defn filed [x] (* 3 x))")))

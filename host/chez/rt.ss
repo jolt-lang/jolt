@@ -2421,11 +2421,13 @@
   (or (lazy-meta-has-key? d 'tag)
       (lazy-meta-has-key? d '(k "jolt" "num-ret"))
       (let ((al (lazy-meta-ref d 'arglists)))
-        (and (pair? al) (eq? (car al) 'l)
-             (let loop ((xs (cdr al)))
-               (and (pair? xs)
-                    (or (and (pair? (car xs)) (eq? (caar xs) 'wm))
-                        (loop (cdr xs)))))))))
+        (not (or (eq? al lazy-meta-missing)
+                 (and (pair? al) (eq? (car al) 'l)
+                      (let loop ((xs (cdr al)))
+                        (or (null? xs)
+                            (and (pair? xs)
+                                 (pair? (car xs)) (eq? (caar xs) 'v)
+                                 (loop (cdr xs)))))))))))
 (define (lazy-meta-dynamic? d) (lazy-meta-truthy? d 'dynamic))
 (define var-table (make-hashtable string-hash string=?))
 (define var-table-mu (make-mutex))
@@ -2696,12 +2698,36 @@
 ;; not moved since the source was registered.
 (define jolt-resolve-epoch 0)
 (define (jolt-resolve-epoch-bump!) (set! jolt-resolve-epoch (fx+ jolt-resolve-epoch 1)))
-;; Track post-boot root overrides on compiler-runtime namespaces so a deferred
-;; IR fn forced inside (with-redefs [str ...] ...) emits with intact core fns.
+;; --- the compiler's own vars, and a fn lowered on its first call -------------
+;; A top-level fn whose IR is kept and lowered to Scheme on its first call
+;; (compile-eval.ss ce-make-deferred-ir-fn) runs jolt's compiler -- Clojure code
+;; that reaches clojure.core through its vars -- at a time the program chose, not
+;; when the def loaded. Compiled as it loaded, the fn was lowered against the
+;; roots of that moment; a later (with-redefs [reduce poison] (f)) or a permanent
+;; alter-var-root never reached the compiler. To keep that, without ever writing
+;; a root on the compiler's behalf (other threads read those roots):
+;;
+;;   - a root write that BEGINS an override of a var in a namespace the compiler
+;;     runs on first lowers every fn still waiting, on the writing thread, and
+;;     only then lets the write happen (jolt-seed-track-override!). Each is left
+;;     as Scheme text, natively compiled on its first call like any deferred def;
+;;   - while any such override is in place, a def's IR is not kept at all
+;;     (jolt-seed-override-active?, read by ce-defer-ir-active?): it is lowered
+;;     as it loads, under whatever roots are current, as it always was.
+;;
+;; So every fn is lowered with no override in place, which is the state its def
+;; loaded in. A lowering already running on another thread when the write lands
+;; may see the new root; the writer has by then lowered that same fn itself, and
+;; the late one finds its result superseded and drops it (ce-make-deferred-ir-fn).
+;; An override is a post-boot write that changes a bound root; writing the boot
+;; value back ends it.
 (define jolt-seed-booted? #f)
 (define jolt-seed-override-mu (make-mutex))
 (define jolt-seed-orig-roots (make-eq-hashtable))
 (define jolt-seed-overridden (make-eq-hashtable))
+;; stand-in -> the thunk that lowers it now; an ephemeron table, since the thunk
+;; holds the stand-in.
+(define jolt-seed-pending (make-ephemeron-eq-hashtable))
 (define (jolt-seed-tracked-ns? ns)
   (let ((n (string-length ns)))
     (or (string=? ns "clojure.core")
@@ -2713,20 +2739,45 @@
         (and (fx>=? n 12) (string=? (substring ns 0 12) "jolt.passes."))
         (string=? ns "jolt.backend-scheme")
         (and (fx>=? n 20) (string=? (substring ns 0 20) "jolt.backend-scheme.")))))
+(define (jolt-seed-override-active?)
+  (fx>? (hashtable-size jolt-seed-overridden) 0))
+;; Register stand-in W as waiting, LOWER being what lowers it ahead of its first
+;; call. #f when an override is already in place -- the caller lowers it now.
+(define (jolt-seed-pending-add! w lower)
+  (jolt-with-mutex jolt-seed-override-mu
+    (and (fx=? (hashtable-size jolt-seed-overridden) 0)
+         (begin (hashtable-set! jolt-seed-pending w lower) #t))))
+(define (jolt-seed-pending-remove! w)
+  (jolt-with-mutex jolt-seed-override-mu
+    (hashtable-delete! jolt-seed-pending w)))
+;; Called by var-root-set! BEFORE the write. The lowerings run outside the mutex:
+;; they are the compiler, and each removes its own entry when it is done, so a
+;; second writer arriving meanwhile lowers what is still listed rather than
+;; writing under the first one's unfinished work. A lowering that raises leaves
+;; its fn to raise the same on its first call.
 (define (jolt-seed-track-override! c v)
   (when (and jolt-seed-booted? (jolt-seed-tracked-ns? (var-cell-ns c)))
-    (jolt-with-mutex jolt-seed-override-mu
-      (let ((orig (hashtable-ref jolt-seed-orig-roots c 'none)))
-        (cond
-          ((eq? orig 'none)
-           (let ((cur (var-cell-root c)))
-             (unless (or (jolt-var-unbound? cur) (eq? cur v))
-               (hashtable-set! jolt-seed-orig-roots c cur)
-               (hashtable-set! jolt-seed-overridden c #t))))
-          ((eq? v orig)
-           (hashtable-delete! jolt-seed-overridden c))
-          (else
-           (hashtable-set! jolt-seed-overridden c #t)))))))
+    (let ((waiting
+           (jolt-with-mutex jolt-seed-override-mu
+             (let ((orig (hashtable-ref jolt-seed-orig-roots c 'none)))
+               (cond
+                 ((eq? orig 'none)
+                  (let ((cur (var-cell-root c)))
+                    (if (or (jolt-var-unbound? cur) (eq? cur v))
+                        '#()
+                        (begin
+                          (hashtable-set! jolt-seed-orig-roots c cur)
+                          (hashtable-set! jolt-seed-overridden c #t)
+                          (hashtable-values jolt-seed-pending)))))
+                 ((eq? v orig)
+                  (hashtable-delete! jolt-seed-overridden c)
+                  '#())
+                 (else
+                  (hashtable-set! jolt-seed-overridden c #t)
+                  (hashtable-values jolt-seed-pending)))))))
+      (vector-for-each
+       (lambda (lower) (guard (e (#t #f)) (lower)))
+       waiting))))
 (define (var-root-set-raw! c v)
   (let ((l (hashtable-ref var-linked-tbl c #f)))
     (if l
@@ -2739,31 +2790,6 @@
           (var-cell-root-set! c v)
           ((cdr l) v))
         (var-cell-root-set! c v))))
-(define (jolt-with-unredefed-seed thunk)
-  (if (fx=? (hashtable-size jolt-seed-overridden) 0)
-      (thunk)
-      (jolt-with-mutex jolt-seed-override-mu
-        (let* ((cs (hashtable-keys jolt-seed-overridden))
-               (n (vector-length cs)))
-          (if (fx=? n 0)
-              (thunk)
-              (let ((saved (make-vector n)))
-                (dynamic-wind
-                  (lambda ()
-                    (let loop ((i 0))
-                      (when (fx<? i n)
-                        (let* ((c (vector-ref cs i))
-                               (orig (hashtable-ref jolt-seed-orig-roots c 'none)))
-                          (vector-set! saved i (var-cell-root c))
-                          (unless (eq? orig 'none)
-                            (var-root-set-raw! c orig)))
-                        (loop (fx+ i 1)))))
-                  thunk
-                  (lambda ()
-                    (let loop ((i 0))
-                      (when (fx<? i n)
-                        (var-root-set-raw! (vector-ref cs i) (vector-ref saved i))
-                        (loop (fx+ i 1))))))))))))
 (define (var-root-set! c v)
   (when var-root-write-hook (var-root-write-hook c))
   (when (and (var-cell-macro? c) (procedure? (var-cell-root c))) (jolt-resolve-epoch-bump!))
@@ -3232,6 +3258,9 @@
 ;; threads making the first call at once may both compile it, and the first to
 ;; install wins: the other's procedure is dropped before anything has called it.
 ;; deferred-fn-mutex guards only the read and the install, never the compile.
+;; The install is for the CODE this call read: a stand-in whose code was swapped
+;; meanwhile (jolt-deferred-fn-swap-code!) keeps waiting on the new code, and the
+;; trampoline this then answers forces that.
 ;; Compiled uninstrumented, as the def would have been when it loaded — nothing
 ;; is deferred while jolt.profile instruments (jolt-eval-top-form).
 (define jolt-defer-ir-supported? #t)
@@ -3249,7 +3278,7 @@
              (installed #f))
         (deferred-fn-check code p)
         (jolt-with-mutex deferred-fn-mutex
-          (when (deferred-fn-code d)
+          (when (eq? (deferred-fn-code d) code)
             (set-wrapper-procedure-procedure! w p)
             (deferred-fn-code-set! d #f)
             (set! hooks (deferred-fn-hooks d))
@@ -3257,7 +3286,21 @@
             (set! installed p)))
         (when installed
           (for-each (lambda (h) (h installed)) (reverse hooks)))))
-    (jolt-with-mutex deferred-fn-mutex (wrapper-procedure-procedure w))))
+    (or (jolt-with-mutex deferred-fn-mutex
+          (and (not (deferred-fn-code d)) (wrapper-procedure-procedure w)))
+        (deferred-fn-force! w))))
+
+;; Replace unforced W's code OLD by NEW (same arity facts), unless it was forced
+;; or swapped first; #t when this call swapped it. How a fn waiting on its IR
+;; becomes one waiting on its lowered text (compile-eval.ss).
+(define (jolt-deferred-fn-swap-code! w old new)
+  (let ((d (wrapper-procedure-data w)))
+    (jolt-with-mutex deferred-fn-mutex
+      (and (eq? (deferred-fn-code d) old)
+           (begin (deferred-fn-code-set! d new) #t)))))
+;; W's code if it is still unforced, else #f.
+(define (jolt-deferred-fn-pending-code w)
+  (jolt-with-mutex deferred-fn-mutex (deferred-fn-code (wrapper-procedure-data w))))
 
 ;; The procedure whose code a fn value runs: a stand-in's compiled body —
 ;; compiling it now if nothing has called it yet — and any other procedure

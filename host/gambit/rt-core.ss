@@ -754,10 +754,17 @@
 (define (jolt-lazy-meta-off?) #t)
 (define jolt-defer-ir-supported? #f)
 (define jolt-seed-booted? #f)
-(define (jolt-with-unredefed-seed thunk) (thunk))
+(define (jolt-seed-override-active?) #f)
 (define (jolt-debug-locals-instrumenting?) #f)
 (define (make-deferred-code mask vfixed form) #f)
 (define (jolt-make-deferred-fn code args) #f)
+;; the rest of what compile-eval.ss's ce-make-deferred-ir-fn names: unreached
+;; here (jolt-defer-ir-supported? is #f), bound so the boot links
+(define (deferred-fn-force! w) w)
+(define (jolt-deferred-fn-swap-code! w old new) #f)
+(define (jolt-deferred-fn-pending-code w) #f)
+(define (jolt-seed-pending-add! w lower) #t)
+(define (jolt-seed-pending-remove! w) #f)
 (define (srcreg-pend! ns nm row) #f)
 (define (lazy-meta-decode x ns) jolt-nil)
 (define (lazy-meta-ns-file ns ext) "")

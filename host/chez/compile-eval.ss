@@ -724,6 +724,7 @@
 (define (ce-defer-ir-active? cap)
   (and jolt-defer-ir-supported?
        (not (jolt-defer-ir-off?))
+       (not (jolt-seed-override-active?))
        (begin (unless ce-defer-refs-ready? (ce-init-defer-refs!)) #t)
        jolt-ce-emit-deferred-def-fn
        jolt-ce-emit-deferred-arg-fn
@@ -1152,32 +1153,63 @@
         (eval ann (interaction-environment)))
       (eval (read (open-input-string scm)) (interaction-environment))))
 
+;; The stand-in for a fn whose IR is kept. Its code is a thunk in two halves:
+;; LOWER runs the passes and the emitter (jolt's compiler, Clojure code) and
+;; answers (scm . trace?); FINISH hands that text to Chez. They are separate
+;; because a root write that begins an override of a compiler-used var lowers
+;; every waiting fn first (rt.ss jolt-seed-track-override!): it calls PRELOWER,
+;; which swaps the stand-in's code for one holding the text, so the Chez compile
+;; still waits for the first call. A first call whose own lowering was overtaken
+;; by that -- the code is no longer the one it started from -- drops what it made
+;; (it may have run against the new root, or raised under it) and forces the
+;; stand-in again, which now finds the text or the installed procedure.
 (define (ce-make-deferred-ir-fn fn-node def-ns def-nm proto-snap)
   (let-values (((mask vfixed) (ce-fn-arity-shape (jolt-get fn-node ce-kw-arities empty-pvec))))
-    (let ((thunk
-            (lambda ()
-              (parameterize ((dyn-binding-stack '()))
-                (let* ((compile-scm
-                         (lambda ()
-                           (let* ((ctx (make-analyze-ctx def-ns))
-                                  (pfn (jolt-ce-run-passes fn-node ctx))
-                                  (tr (jolt-ce-trace-frames?))
-                                  (scm (if def-nm
-                                           (jolt-ce-emit-deferred-def-fn def-ns def-nm pfn)
-                                           (jolt-ce-emit-deferred-arg-fn pfn def-ns))))
-                             (cons scm tr))))
-                       (with-proto
-                         (lambda ()
-                           (if (pair? proto-snap)
-                               (dyn-with-frame (list (cons jolt-proto-override-cell proto-snap))
-                                 compile-scm)
-                               (compile-scm))))
-                       (pair (jolt-with-unredefed-seed with-proto)))
-                  (if (pair? proto-snap)
-                      (dyn-with-frame (list (cons jolt-proto-override-cell proto-snap))
-                        (lambda () (jolt-eval-deferred-proc (car pair) (cdr pair))))
-                      (jolt-eval-deferred-proc (car pair) (cdr pair))))))))
-      (jolt-make-deferred-fn (make-deferred-code mask vfixed thunk) '()))))
+    (letrec* ((with-proto
+               (lambda (thunk)
+                 (if (pair? proto-snap)
+                     (dyn-with-frame (list (cons jolt-proto-override-cell proto-snap)) thunk)
+                     (thunk))))
+              (lower
+               (lambda ()
+                 (parameterize ((dyn-binding-stack '()))
+                   (with-proto
+                    (lambda ()
+                      (let* ((ctx (make-analyze-ctx def-ns))
+                             (pfn (jolt-ce-run-passes fn-node ctx))
+                             (tr (jolt-ce-trace-frames?))
+                             (scm (if def-nm
+                                      (jolt-ce-emit-deferred-def-fn def-ns def-nm pfn)
+                                      (jolt-ce-emit-deferred-arg-fn pfn def-ns))))
+                        (cons scm tr)))))))
+              (finish
+               (lambda (pair)
+                 (parameterize ((dyn-binding-stack '()))
+                   (with-proto
+                    (lambda () (jolt-eval-deferred-proc (car pair) (cdr pair)))))))
+              (current? (lambda () (eq? (jolt-deferred-fn-pending-code w) code)))
+              (code
+               (make-deferred-code
+                mask vfixed
+                (lambda ()
+                  (let ((p (guard (e ((not (current?)) #f))
+                             (let ((pair (lower)))
+                               (and (current?) (finish pair))))))
+                    (jolt-seed-pending-remove! w)
+                    (or p (deferred-fn-force! w))))))
+              (prelower
+               (lambda ()
+                 (when (current?)
+                   (let ((pair (lower)))
+                     (jolt-deferred-fn-swap-code!
+                      w code
+                      (make-deferred-code mask vfixed (lambda () (finish pair))))))
+                 (jolt-seed-pending-remove! w)))
+              (w (jolt-make-deferred-fn code '())))
+      ;; an override that began after ce-defer-ir-active? looked: lower it now
+      (unless (jolt-seed-pending-add! w prelower)
+        (deferred-fn-force! w))
+      w)))
 
 (define (ce-node-eval-site node)
   (let ((p (jolt-get node ce-kw-eval-site jolt-nil)))
