@@ -864,6 +864,7 @@
 (jch-register-supers! "java.nio.channels.NonReadableChannelException" '("java.lang.IllegalStateException"))
 (jch-register-supers! "java.nio.channels.NonWritableChannelException" '("java.lang.IllegalStateException"))
 (jch-register-supers! "java.nio.channels.AsynchronousCloseException" '("java.nio.channels.ClosedChannelException"))
+(jch-register-supers! "java.nio.channels.ClosedByInterruptException" '("java.nio.channels.AsynchronousCloseException"))
 (jch-register-supers! "java.nio.channels.FileLockInterruptionException" '("java.io.IOException"))
 ;; The socket channels jolt.socket provides (SocketChannel, ServerSocketChannel)
 ;; and the failures they raise, where java.base puts them.
@@ -964,7 +965,8 @@
 ;; leaf/root classes with only Object as super
 (jch-register-supers! "java.lang.Object" '())
 (jch-register-supers! "java.lang.Class" '())
-(jch-register-supers! "java.lang.Throwable" '())
+;; Throwable implements Serializable, so every exception and error does
+(jch-register-supers! "java.lang.Throwable" '("java.io.Serializable"))
 ;; java.lang.reflect — the member objects Class.getDeclaredFields / getMethods /
 ;; getConstructors hand back (java/natives-array.ss, java/host-static-classes.ss).
 ;; The JVM's own shape: Member is the interface all three implement, Executable
