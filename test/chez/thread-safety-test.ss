@@ -385,6 +385,57 @@
             ((member "t8.Base" (jch-closure (jch-name i))) (loop (fx+ i 1)))
             (else #f))))
 
+;; --- 8b. the name tables, added to in place ----------------------------------
+;; A register adds its names to the published name tables under jch-cache-mutex
+;; instead of dropping them for a rebuild, and jch-known-exact?,
+;; jch-registered-name and jch-fqn-of-simple probe those tables with no lock. A
+;; name registered BEFORE the churn must answer on every probe, through every
+;; table growth the registrars cause; and a registrar must read its own name
+;; back at once (a lock-free miss is re-read under the mutex, class-hierarchy.ss
+;; jch-name-ref).
+(printf "\n== 8b. name lookups while registrations grow the name tables ==\n")
+(define t8b-pre 300)
+(define t8b-n 4000)
+(define (t8b-pre-name i) (string-append "t8b.pre-ns.P" (number->string i)))
+(define (t8b-pre-jvm i) (string-append "t8b.pre_ns.P" (number->string i)))
+(define (t8b-new-name t i)
+  (string-append "t8b.new-ns.N" (number->string t) "x" (number->string i)))
+(define (t8b-new-jvm t i)
+  (string-append "t8b.new_ns.N" (number->string t) "x" (number->string i)))
+(define (t8b-named? name jvm simple)
+  (and (jch-known-exact? name)
+       (equal? (jch-registered-name jvm) name)
+       (equal? (jch-fqn-of-simple simple) name)))
+(let loop ((i 0))
+  (when (fx<? i t8b-pre)
+    (jch-register-supers! (t8b-pre-name i) (list "java.lang.Object"))
+    (loop (fx+ i 1))))
+;; build and publish the three tables before the churn starts
+(t8b-named? (t8b-pre-name 0) (t8b-pre-jvm 0) "P0")
+(define t8b-bad 0)
+(define t8b-bad-mu (make-mutex))
+(define (t8b-bad!) (with-mutex t8b-bad-mu (set! t8b-bad (+ t8b-bad 1))))
+(ok "8b. registrars and askers all finished"
+    (run-threads 8
+                 (lambda (t)
+                   (if (fx<? t 2)
+                       (let loop ((i 0))
+                         (when (fx<? i t8b-n)
+                           (jch-register-supers! (t8b-new-name t i) (list "java.lang.Object"))
+                           (unless (t8b-named? (t8b-new-name t i) (t8b-new-jvm t i)
+                                               (string-append "N" (number->string t) "x" (number->string i)))
+                             (t8b-bad!))
+                           (loop (fx+ i 1))))
+                       (let loop ((r 0))
+                         (when (fx<? r 20000)
+                           (let ((i (fxmod (fx+ r t) t8b-pre)))
+                             (unless (t8b-named? (t8b-pre-name i) (t8b-pre-jvm i)
+                                                 (string-append "P" (number->string i)))
+                               (t8b-bad!)))
+                           (loop (fx+ r 1))))))
+                 120.0 "8b. name-table churn"))
+(ok "8b. a registered name answered on every probe" (= t8b-bad 0))
+
 ;; --- 9. keyword interning ----------------------------------------------------
 ;; The worst one the audit found, and not because it corrupts anything: these are
 ;; STRONG hashtables, so the failure is a lost update, not a fault. But keyword

@@ -62,6 +62,14 @@
   (hashtable-clear! jch-tags-cache)
   (set! jch-graph-epoch (fx+ jch-graph-epoch 1)))
 
+;; A register ADDS to the published name tables in place, under
+;; jch-cache-mutex, rather than rebuilding them from the whole graph per
+;; defrecord. Their readers (jch-known?, jch-known-exact?, jch-registered-name,
+;; jch-fqn-of-simple) probe with no lock, so the rule that keeps that sound is
+;; theirs to follow: a HIT is final -- an entry is never changed or removed in
+;; place, only by dropping the whole table -- and a MISS is re-read under the
+;; mutex (jch-name-ref) before it is believed, because a probe racing an insert
+;; or the table's resize may not see what is there. Call with the mutex HELD.
 (define (jch-update-name-caches!/locked name supers)
   (let ((k jch-known-cache))
     (when k
@@ -256,12 +264,24 @@
                  keys vals))
               (set! jch-known-cache t)
               t)))))
+;; One name-table probe: lock-free, and a miss re-read under jch-cache-mutex,
+;; where no register can be adding to the table (jch-update-name-caches!/locked).
+;; TABLE is the accessor, called again under the mutex: the table may have been
+;; dropped and rebuilt since the first probe.
+(define (jch-name-ref table key)
+  (or (hashtable-ref (table) key #f)
+      (jolt-with-mutex jch-cache-mutex (hashtable-ref (table) key #f))))
 (define (jch-known? wanted)
   ;; bind once: an invalidation between the two probes would otherwise hand the
   ;; second one #f instead of a table
-  (let ((t (jch-known-table)))
+  (let ((t (jch-known-table))
+        (seg (jch-last-segment wanted)))
     (or (hashtable-ref t wanted #f)
-        (hashtable-ref t (jch-last-segment wanted) #f))))
+        (hashtable-ref t seg #f)
+        (jolt-with-mutex jch-cache-mutex
+          (let ((t (jch-known-table)))
+            (or (hashtable-ref t wanted #f)
+                (hashtable-ref t seg #f)))))))
 
 ;; Exact membership, no last-segment fallback. The fallback above is there so a
 ;; SIMPLE name answers (chez-condition-exc-class hands over "ArityException"),
@@ -269,7 +289,7 @@
 ;; fake.pkg.String, no.such.Class — read as known. A caller asking "does the host
 ;; back THIS class" rather than "have I seen this name" wants this one.
 (define (jch-known-exact? wanted)
-  (and (hashtable-ref (jch-known-table) wanted #f) #t))
+  (and (jch-name-ref jch-known-table wanted) #t))
 
 ;; JVM spelling -> registered name, for every class the graph registers under a
 ;; name that is not its JVM spelling. A deftype/defrecord in ns rf.def-two is
@@ -301,7 +321,12 @@
 (define (jch-registered-name nm)
   (cond ((hashtable-ref (jch-known-table) nm #f) nm)
         ((hashtable-ref (jch-jvm-name-table) nm #f))
-        (else #f)))
+        ;; both missed: believe it only under the mutex
+        (else
+         (jolt-with-mutex jch-cache-mutex
+           (cond ((hashtable-ref (jch-known-table) nm #f) nm)
+                 ((hashtable-ref (jch-jvm-name-table) nm #f))
+                 (else #f))))))
 
 ;; simple last-segment -> canonical FQN for a modeled class (first registered
 ;; wins). Lets a simple exception name (from chez-condition-exc-class) resolve to
@@ -327,7 +352,7 @@
               (set! jch-simple->fqn-cache t)
               t)))))
 (define (jch-fqn-of-simple name)
-  (or (hashtable-ref (jch-simple->fqn-table) name #f) name))
+  (or (jch-name-ref jch-simple->fqn-table name) name))
 
 ;; A register also invalidates the derived caches. The mutation and BOTH resets
 ;; are one critical section, and the resets come AFTER the mutation: resetting
