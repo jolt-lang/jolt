@@ -78,6 +78,15 @@ JDK and compare scale; `=` and `hash` still compare by value.
 
 ### Performance
 
+- **A program gives back the memory a burst made it hold.** Chez returned free
+  memory to the OS only when it collected its oldest generation, and jolt
+  collects that only when the heap in use doubles, so a server whose data stays
+  small kept what its busiest moment needed. A young collection now returns
+  free memory when the heap holds more than twice the heap in use plus a
+  nursery. A web app went from 323MB to 209MB RSS after a load test, at the same
+  throughput. A program that churns steadily stays under that bound, so its
+  speed is unchanged.
+
 - **`FileChannel.force` on a fiber parks instead of holding its carrier.** The
   `fsync` runs on a helper thread while the fiber waits, so the fibers queued on
   the same carrier keep running. Made in place, an `fsync` of a few hundred

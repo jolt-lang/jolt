@@ -883,6 +883,9 @@ gcpolicy: testbin
 	 echo "gcpolicy: sessions that die in the oldest generation, 16MB nursery: allowance $$((al / 1048576))MB, heap peaked $$(((pk - lv) / 1048576))MB over the $$((lv / 1048576))MB live"; \
 	 [ "$$al" = 67108864 ] || { echo "FAIL gcpolicy: a near-empty program's older-generation allowance was $$al, not 64MB: the live set it is sized from counted the boot image, which no collection frees"; exit 1; }; \
 	 [ "$$lv" -gt 0 ] && [ $$((pk - lv)) -le $$((al + 2 * 16777216)) ] || { echo "FAIL gcpolicy: dead sessions in the oldest generation carried the heap $$((pk - lv)) past the live set, more than the allowance plus a nursery and slack (0.8.32 reached 130MB, the boot image's size over)"; exit 1; }; \
+	 set -- $$(JOLT_NO_USER_DEPS=1 JOLT_GC_TRIP_BYTES=16777216 $$j run test/gc_release_test.clj 2>&1 | sed -n 's/^release //p'); \
+	 echo "gcpolicy: a 50MB burst that dies young, then churn: held $$(($${1:-0} / 1048576))MB after it, $$(($${2:-0} / 1048576))MB later"; \
+	 [ -n "$${2:-}" ] && [ $$(($$2 * 2)) -le "$$1" ] || { echo "FAIL gcpolicy: the memory a burst made the heap hold was not given back at the young collections after it (it stays until a full collection, which a small live set never triggers; see sa-collect-young!)"; exit 1; }; \
 	 st=$$(JOLT_NO_USER_DEPS=1 $$j run $$t startup 2>&1 | sed -n 's/^trip //p'); \
 	 echo "gcpolicy: a sub-millisecond first reading then cheap collections -> nursery $$st"; \
 	 [ "$$st" = "$$floor" ] || { echo "FAIL gcpolicy: one collection right after startup grew the nursery to $${st:-?} (the share must weigh collections by their time, and wait for five)"; exit 1; }; \
