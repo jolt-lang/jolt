@@ -1353,6 +1353,10 @@
 ;; #(manifest out-port process owner-lock) once started
 (define aot-worker-state (vector #f #f #f #f))
 (define aot-worker-mu (make-mutex))
+;; #t while one thread starts the worker, which it does outside aot-worker-mu
+;; (aot-worker-ready?); the others wait on the condition for how that went.
+(define aot-worker-starting? #f)
+(define aot-worker-cv (jolt-make-cv))
 ;; aot-jobs-<pid>-<nonce>.edn: the pid says whose it is, and the nonce keeps two
 ;; runs that were handed the same pid (reuse, or Wine, which gives every
 ;; top-level process the same one) from sharing a manifest.
@@ -1664,18 +1668,41 @@
                 (lambda () (close-output-port out)))))))
       (lambda () (close-input-port ip)))))
 
+;; Is a worker up to take a job? The first job starts one. Starting it sweeps the
+;; cache directory and spawns a process, either of which may park a fiber, so it
+;; runs OUTSIDE aot-worker-mu (locks.ss: commit under the lock, switch outside
+;; it). One caller claims the start under the lock; a caller that arrives while
+;; it runs waits on aot-worker-cv for the outcome, rather than start a second
+;; worker or take its job back to compile in the foreground. A start that fails
+;; leaves the next caller to try again, as it always has.
+(define (aot-worker-ready?)
+  (let ((r (jolt-cv-wait aot-worker-mu aot-worker-cv #f
+             (lambda (timed-out?)
+               (cond ((vector-ref aot-worker-state 1) 'up)
+                     (aot-worker-starting? jolt-cv-again)
+                     (else (set! aot-worker-starting? #t) 'start))))))
+    (or (eq? r 'up)
+        (let ((ok (guard (e (else (aot-worker-start-done!) (raise e)))
+                    (aot-worker-start!))))
+          (aot-worker-start-done!)
+          ok))))
+(define (aot-worker-start-done!)
+  (jolt-with-mutex aot-worker-mu
+    (set! aot-worker-starting? #f)
+    (jolt-cv-wake! aot-worker-cv)))
 ;; #t when a worker owns the job, #f when the caller must compile it here.
+;; aot-worker-mu serializes the writers: loads on several threads publish at once.
 (define (aot-enqueue-job! job)
   (and (aot-async?)
+       (aot-worker-ready?)
        (jolt-with-mutex aot-worker-mu
-         (and (or (vector-ref aot-worker-state 1) (aot-worker-start!))
-              (let ((out (vector-ref aot-worker-state 1)))
-                (and out
-                     (guard (e (else #f))
-                       (write job out)
-                       (newline out)
-                       (flush-output-port out)
-                       #t)))))))
+         (let ((out (vector-ref aot-worker-state 1)))
+           (and out
+                (guard (e (else #f))
+                  (write job out)
+                  (newline out)
+                  (flush-output-port out)
+                  #t))))))
 (define (aot-enqueue-compile! scm so)
   (aot-enqueue-job! (list scm so)))
 (define (aot-enqueue-compile-ir! ir scm so)
