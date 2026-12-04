@@ -97,6 +97,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`jolt -A:alias build` reads the alias's `:jolt/build`.** An alias such as
+  `:release {:jolt/build {:opt true :closed-world true}}` was ignored, so the
+  release profile built as a plain binary, three times the size, without a
+  warning. The selected aliases' `:jolt/build` now merges over the project's,
+  appending `:embed`, `:include` and `:exclude-resources`. An alias's
+  `:jolt/tree-shake {:allow-dynamic […]}` counts too.
+
+- **Closed-world builds of ring apps are no longer refused.** ring-core's
+  cookies extend a protocol to Joda-Time's classes through `eval` of a quoted
+  form when the namespace loads, behind a `Class/forName` guard. The tree shake
+  saw the `eval` and refused every app that used ring's cookie middleware. An
+  `eval` of a quoted form at load time is now compiled in place, which is the
+  same program: it runs in the namespace being loaded, outside any fn body, in
+  a top-level form that does not rebind or read `*ns*`. A refusal caused by a
+  top-level form now names that form's namespace instead of printing `<form>`.
+
 - **`cl-format` has `~P`, `~E`, `~G` and English `~R`.** Plural, exponential
   and general float directives were undefined, and `~R` / `~:R` without a
   radix threw instead of spelling the number out. All four are ported from

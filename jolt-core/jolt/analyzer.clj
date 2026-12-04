@@ -461,7 +461,7 @@
         dn (:def-name env)
         env (dissoc env :def-name)]
     (cond
-      (and (map? pm) (string? (get pm :jolt/objx))) (assoc env :objx [{:class (get pm :jolt/objx)}])
+      (and (map? pm) (string? (get pm :jolt/objx))) (assoc env :objx [{:class (get pm :jolt/objx)}] :deferred? true)
       (or (and (map? hm) (get hm :jolt/same-objx)) (and (map? pm) (get pm :jolt/same-objx)))
       (assoc env :body-cx (or (:up-here env) :expression))
       :else
@@ -481,7 +481,7 @@
                  (str (nth sp 1) (objx-seg-name seg))
                  (objx-path-name path))]
         ;; the fn's own class name, which (class f) reports (:class on the node)
-        (assoc env :objx path :objx-spelled [path nm] :fn-class nm)))))
+        (assoc env :objx path :objx-spelled [path nm] :fn-class nm :deferred? true)))))
 
 ;; Is the form's own head already the bare, meta-free symbol fn*? Then the form IS
 ;; what :src-form rebuilds and the rebuild can be skipped — see analyze-fn.
@@ -1594,6 +1594,64 @@
         p (form-position form)]
     (if p (assoc node :pos p) node)))
 
+;; --- (eval 'FORM) at load time -----------------------------------------------
+;; A library that must not name a class at compile time hides the code that does
+;; behind eval of a quoted form, run when its namespace loads -- ring-core's
+;; cookies extend a protocol to Joda's classes that way, behind a Class/forName
+;; guard. That eval runs FORM in the namespace being loaded, with that
+;; namespace's aliases, which is where FORM sits in the source: so where nothing
+;; can change *ns* in between, compiling FORM in place is the same program, and
+;; a built binary needs no compiler for it. (A closed-world build refused every
+;; ring app: the shake sees eval and keeps the compiler and the whole core.)
+;;
+;; Load time means outside every fn body (:deferred?, set by fn-objx-env; the
+;; wrappers a let or try gets in :eval run inline and do not count), in a
+;; top-level form that names nothing that rebinds or reads the namespace
+;; (:aot-eval?). jolt names unknown classes at run time, so FORM compiles where
+;; the JVM's compiler would refuse it, and an analysis that fails anyway leaves
+;; the eval as written. A top-level form with a try in it keeps its evals too:
+;; eval reports what only its compile checks (a call that can never succeed,
+;; :analyze/type-error) as a throw a try can catch, and in place there is none.
+(def ^:private keeps-eval-names
+  #{"*ns*" "in-ns" "ns" "binding" "push-thread-bindings" "with-bindings" "with-bindings*"
+    "the-ns" "create-ns" "remove-ns" "require" "use" "alias" "refer" "import"
+    "load" "load-file" "load-string" "load-reader" "try"})
+(defn- keeps-eval? [form]
+  (cond (form-sym? form) (contains? keeps-eval-names (form-sym-name form))
+        (form-list? form) (some keeps-eval? (form-elements form))
+        (form-vec? form) (some keeps-eval? (form-vec-items form))
+        (form-map? form) (some (fn [[k v]] (or (keeps-eval? k) (keeps-eval? v))) (form-map-pairs form))
+        (form-set? form) (some keeps-eval? (form-set-items form))
+        :else false))
+(defn- aot-eval-env [env form]
+  (if (:top? env)
+    (assoc env :aot-eval? (and (get env :aot-eval? true) (not (keeps-eval? form))))
+    env))
+;; A FORM that defines anything stays an eval: eval runs a (do …) one top-level
+;; form at a time, so a defmacro there is a macro by the time the next form is
+;; compiled, and compiled in place it is not -- analysis interns the name as a
+;; plain var first and the use compiles as a call to it.
+(defn- defines? [form]
+  (cond (form-list? form)
+        (let [es (form-elements form) h (first es)]
+          (or (and (form-sym? h) (let [n (form-sym-name h)] (and (>= (count n) 3) (= "def" (subs n 0 3)))))
+              (some defines? es)))
+        (form-vec? form) (some defines? (form-vec-items form))
+        (form-map? form) (some (fn [[k v]] (or (defines? k) (defines? v))) (form-map-pairs form))
+        (form-set? form) (some defines? (form-set-items form))
+        :else false))
+(defn- load-time-eval-form [ctx head items env shadowed]
+  (when (and (= 2 (count items)) (form-sym? head) (not shadowed)
+             (:aot-eval? env) (not (:deferred? env))
+             (= "eval" (form-sym-name head)) (core-head? ctx head))
+    (let [arg (nth items 1)]
+      (when (and (form-list? arg)
+                 (let [es (vec (form-elements arg))]
+                   (and (= 2 (count es)) (form-sym? (first es))
+                        (= "quote" (form-sym-name (first es))))))
+        (let [f (unquote-form arg)]
+          (when-not (defines? f) f))))))
+
 (defn- analyze-invoke [ctx head form items env shadowed]
   ;; a call through a var the compile-time hook rewrites (jolt.host/
   ;; *invoke-rewrite*, bound by jolt.loader around a context's
@@ -1604,6 +1662,13 @@
   (if-let [rw (and (form-sym? head) (not shadowed)
                    (invoke-rewrite ctx head form))]
     (analyze ctx rw env)
+    (if-let [node (when-let [f (load-time-eval-form ctx head items env shadowed)]
+                    ;; eval sees no locals: FORM's symbols are the namespace's
+                    (try (analyze ctx f (-> env (merge (empty-env))
+                                            (dissoc :recur :recur-arity :recur-prims
+                                                    :recur-blocked :recur-casts)))
+                         (catch :default _ nil)))]
+      node
     ;; Stamp the list form's source offset onto the :invoke so the success
     ;; checker and stack reader can report file:line:col. A macro-generated
     ;; call inherits the nearest positioned source form, as the JVM's LINE
@@ -1616,7 +1681,7 @@
           args (mapv #(analyze ctx % env) (rest items))
           n (static-invoke ctx f args env head)
           p (or (form-position form) (current-form-position))]
-      (if p (assoc n :pos p) n))))
+      (if p (assoc n :pos p) n)))))
 
 ;; Interop by the head's shape, or nil when it is an ordinary call. Only for a
 ;; head no local shadows.
@@ -1642,7 +1707,8 @@
     (cond-> node (and (:line p) (:column p)) (assoc :eval-site (select-keys p [:line :column])))))
 
 (defn- analyze-list* [ctx form env]
-  (let [items (vec (form-elements form))]
+  (let [env (aot-eval-env env form)
+        items (vec (form-elements form))]
     (if (zero? (count items))
       (quote-node form)
       (let [head (first items)

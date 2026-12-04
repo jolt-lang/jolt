@@ -817,6 +817,31 @@
     (finally (jolt.host/setenv! "JOLT_DEPS_LOCAL" "")))
   (jolt.host/delete-tree! root))
 
+;; `jolt -A:release build` reads the alias's :jolt/build: an alias is how a
+;; project keeps a release profile, and reading only the top-level map built it
+;; as a plain build without a word.
+(let [dir (str (System/getProperty "java.io.tmpdir") "/jolt-alias-build-" (System/nanoTime))
+      _ (.mkdirs (java.io.File. (str dir "/src")))
+      _ (spit (str dir "/deps.edn")
+              (pr-str {:paths ["src"]
+                       :jolt/build {:embed ["resources"] :trace true}
+                       :jolt/tree-shake {:allow-dynamic ['a/b]}
+                       :aliases {:release {:jolt/build {:opt true :closed-world true
+                                                        :embed ["extra"] :trace false}
+                                           :jolt/tree-shake {:allow-dynamic ['c/d]}}}}))
+      plain (deps/resolve-project dir)
+      release (deps/resolve-project dir [:release])]
+  (is= "without the alias, the project's :jolt/build"
+       {:embed ["resources"] :trace true} (:build plain))
+  (is= "an alias's :jolt/build merges over the project's, list keys appended"
+       {:embed ["resources" "extra"] :trace false :opt true :closed-world true}
+       (:build release))
+  (is= "and its embed dirs are embedded"
+       ["resources" "extra"]
+       (mapv #(.getName (java.io.File. %)) (:embed-dirs release)))
+  (is= "an alias's :jolt/tree-shake vouches beside the project's"
+       ["a/b" "c/d"] (vec (:allow-dynamic release))))
+
 (let [pom (java.io.File/createTempFile "jolt-local-pom" ".xml")]
   (try
     (spit pom "<project><dependencies>
