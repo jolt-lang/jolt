@@ -14,7 +14,6 @@
 
 (ns rettype-check
   (:require [jolt.op-registry :as reg]
-            [jolt.passes.numeric :as numeric]
             [clojure.math]
             [jolt.passes.types.lattice :as lat]
             [jolt.passes.types.check :as chk]))
@@ -129,8 +128,9 @@
   (concat (num-domain-problems) (seq-domain-problems) (call-domain-problems)))
 
 ;; --- calls typed :double from what the JVM would call ------------------------
-;; jolt.passes.numeric types a java.lang.Math call :double when every overload of
-;; the member returns a double (math-dbl-ret), and a var call :double when every
+;; jolt.passes.numeric types a java.lang.Math call :double when the signature
+;; table resolves it to a double-returning overload (the analyzer's
+;; :jvm-prim-ret), and a var call :double when every
 ;; arglist carries ^double (clojure.math's, host-contract.ss hc-cell-num-ret). A
 ;; guard checks the answer before an fl op takes it, so a shim that answered an
 ;; exact number would cost a conversion, but it would be wrong on its own: the
@@ -159,9 +159,17 @@
         p (dbl-ret-problems (str ns-name "/" s) @v (count arglist))]
     p))
 
+;; java.lang.Math members whose every overload returns a double, as name -> the
+;; method's arity: whatever the argument, the call types :double.
+(def math-dbl-ret
+  {"sqrt" 1 "cbrt" 1 "pow" 2 "hypot" 2 "exp" 1 "expm1" 1 "log" 1 "log10" 1
+   "log1p" 1 "sin" 1 "cos" 1 "tan" 1 "asin" 1 "acos" 1 "atan" 1 "atan2" 2
+   "sinh" 1 "cosh" 1 "tanh" 1 "floor" 1 "ceil" 1 "rint" 1 "toRadians" 1
+   "toDegrees" 1 "IEEEremainder" 2 "random" 0})
+
 (defn dbl-ret-all-problems []
   (concat (mapcat (fn [[m n]] (dbl-ret-problems (str "Math/" m) (math-static-fn m n) n))
-                  (sort-by key numeric/math-dbl-ret))
+                  (sort-by key math-dbl-ret))
           (dbl-ret-var-problems "clojure.math")))
 
 (defn all-problems []

@@ -217,13 +217,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     stored into an int array, the short array store, and the message of `nth`
     on an array.
 
-- **A call the JVM types as a primitive double divides as one.** `Math/sqrt`,
-  `Math/pow` and the other `java.lang.Math` members that only return doubles,
-  `clojure.math`'s fns, and a fn with `^double` on every arglist now type their
-  call as a double whatever the argument, so `(/ (Math/sqrt 4) 0)` is `##Inf`
-  rather than "Divide by zero". `clojure.math` vars carry the reference's
+- **A call the JVM types as a primitive double divides as one.** A static or
+  instance call the JVM compiler resolves to a method returning a double or a
+  float, `clojure.math`'s fns, and a fn with `^double` on every arglist now type
+  their call as a double, so `(/ (Math/sqrt 4) 0)`, `(/ (Math/random) 0)`,
+  `(/ (Math/ulp 1.0) 0)`, `(/ (Double/parseDouble s) 0)` and
+  `(/ (.doubleValue ^Long x) 0)` are `##Inf` rather than "Divide by zero". The
+  method is read from the runtime's signature table, which now also has
+  `Double/sum`, `max`, `min` and `longBitsToDouble` and `Number`'s primitive
+  accessors. A call the JVM leaves reflective, such as
+  `(Math/signum (identity 2.0))`, still divides as an Object. `clojure.math` vars carry the reference's
   `:arglists`, and `clojure.math/expm1`, `log1p` and `log10` convert an exact
   argument to a double first, so `(clojure.math/expm1 0)` is `0.0`.
+
+- **A ratio meeting a BigDecimal under `with-precision` rounds to the context.**
+  The ratio converts as `Numbers.toBigDecimal` does, dividing its numerator by
+  its denominator through the bound `MathContext`, so
+  `(with-precision 5 (+ 1M 1/3))` is `1.3333M` where jolt threw
+  "Non-terminating decimal expansion". Subtracting a ratio negates it first, so
+  a directed rounding mode rounds the right way, and a `MathContext` divide
+  whose quotient is inexact keeps every digit of the precision:
+  `(with-precision 5 (/ 1M 1/3))` is `3.0000M`, not `3M`.
+
+- **A `Float[]` refuses a Double.** `(aset (make-array Float 1) 0 2.0)` is
+  ArrayStoreException and `(into-array Float [2.0])` and
+  `(into-array [(float 1) 2.0])` are "array element type mismatch", as on the
+  JVM; floats have been their own type for a while, so the store check no
+  longer needs to let a double through. `Arrays/fill` and `Arrays/binarySearch`
+  over a primitive array take only a value the Reflector converts to the
+  element type: a long into a `double[]`, a double into a `long[]` or
+  `float[]`, or a number into a `char[]` is "No matching method".
+
+- **An atom, ref, agent, volatile, delay, future or promise prints its
+  `{:status … :val …}` map as a map.** It counts as a `*print-level*` level and
+  takes `*print-length*`, so `(binding [*print-level* 1] (pr-str (atom [1])))`
+  is `#object[clojure.lang.Atom 0x… {:status :ready, :val #}]`.
 
 - **`+` and `-` with an exact zero and a double give the JVM's zero sign.** A
   long meeting a double converts first, so `(- 0 0.0)` and `(+ 0 -0.0)` are
