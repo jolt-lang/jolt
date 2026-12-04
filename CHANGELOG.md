@@ -16,6 +16,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   target with a 60MB heap, which ran out of memory there. App units now break
   between their declarations and init chunks the same way (#2079).
 
+- **A macro gets a `1M`, `#inst` or `#uuid` literal as the value, not a map.**
+  `(defmacro k [x] (class x)) (k 1M)` answered
+  `clojure.lang.PersistentArrayMap`, the reader's internal
+  `{:jolt/type :jolt/tagged :tag :bigdec :form "1"}`, where the JVM answers
+  `java.math.BigDecimal`; `#inst` and `#uuid` arguments were maps the same
+  way. A macro now sees the BigDecimal, Date or UUID in its arguments, nested
+  in collections, in `&form`, and in a collection argument's metadata (where a
+  set literal was also still a map), so `(= x 1.5M)`, `(decimal? x)` and
+  `(pr-str x)` answer as on the JVM. A data reader fn is handed the same
+  values instead of the reader's forms, and a quote holding a live BigDecimal,
+  Date, UUID or Float compiles instead of failing with "unsupported quoted
+  form".
+
 ### Performance
 
 - **Closed-world builds drop the host Scheme the program never reaches.**

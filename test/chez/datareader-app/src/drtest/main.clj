@@ -5,9 +5,13 @@
 ;; used to hand the analyzer (#<procedure> 'form) and die there.
 (alter-var-root #'clojure.core/*data-readers* assoc
                 'fnr/code  (fn [_] (list '+ 1 2))
-                'fnr/value (fn [s] (str s "-value")))
+                'fnr/value (fn [s] (str s "-value"))
+                ;; the reader fn gets the values the reader builds, as on the JVM:
+                ;; a BigDecimal, a set and a Date, not jolt's reader forms
+                'fnr/classes (fn [xs] (mapv (fn [x] (.getName (class x))) xs)))
 (defn -main [& _]
   (println #code [:ignored])
   (println (read-string "#my/rev \"hello\""))
   (println #fnr/code [:ignored])
-  (println #fnr/value "shout"))
+  (println #fnr/value "shout")
+  (println #fnr/classes [1M #{1} #inst "2020"]))

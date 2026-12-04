@@ -2303,11 +2303,12 @@ dr_out="$(JOLT_PWD="$root/test/chez/datareader-app" $jolt run -m drtest.main 2>/
 dr_want="42
 olleh!
 3
-shout-value"
+shout-value
+[java.math.BigDecimal clojure.lang.PersistentHashSet java.util.Date]"
 if [ "$dr_out" = "$dr_want" ]; then
   pass=$((pass + 1))
 else
-  echo "  FAIL: data readers — got \`$dr_out\`, want \`$dr_want\` (#code compiled; transitive reader-ns require; fn-valued table entries)"
+  echo "  FAIL: data readers — got \`$dr_out\`, want \`$dr_want\` (#code compiled; transitive reader-ns require; fn-valued table entries; reader fns get values)"
   fails=$((fails + 1))
 fi
 
