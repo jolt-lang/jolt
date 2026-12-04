@@ -1170,6 +1170,31 @@ else
   fails=$((fails + 1))
 fi
 
+# One require of several unloaded namespaces loads them in the order written, on
+# the requiring thread, each to its end before the next starts: a failing target
+# stops the require where it failed, and a target that requires a namespace the
+# caller is loading, or another target, is re-entry. Two passes over one AOT
+# cache and one set of files: the second loads from the cache what the first
+# compiled (once its worker is done), and must leave what the first left.
+mr_cache="$(mktemp -d)"
+mr_root="$(mktemp -d)"
+for mr_pass in cold warm; do
+  mr_out="$(JOLT_CACHE_DIR="$mr_cache" MULTIREQ_ROOT="$mr_root" $jolt run test/chez/multi-require.clj 2>&1)"
+  if printf '%s' "$mr_out" | grep -q 'MULTI-REQUIRE OK'; then
+    pass=$((pass + 1))
+  else
+    echo "  FAIL: require of several namespaces ($mr_pass)"
+    printf '%s\n' "$mr_out" | grep -E 'FAIL|rror' | head -8 | sed 's/^/    /'
+    fails=$((fails + 1))
+  fi
+  # the worker that fills the cache outlives the run; wait for it (60s at most)
+  mr_i=0
+  while [ -n "$(find "$mr_cache" -name 'aot-jobs-*.edn' 2>/dev/null)" ] && [ $mr_i -lt 120 ]; do
+    sleep 0.5; mr_i=$((mr_i + 1))
+  done
+done
+rm -rf "$mr_cache" "$mr_root" 2>/dev/null || true
+
 # A dynamic var must still read its binding after the read path learned to skip
 # the walk for vars nobody binds (jolt-3bo). The gate is the two push sites that
 # do NOT go through push-thread-bindings — the loader's per-file vars and the

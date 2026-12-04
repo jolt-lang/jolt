@@ -10,6 +10,8 @@
 #   2. (POSIX) ^C to the run's process group mid-run: the worker, in a group of
 #      its own, still finishes and cleans up
 #   3. what a killed worker left is swept by the next run that starts one
+#   4. the run that loads the worker's .so prints what the cold run printed: the
+#      worker compiles the text the cold run evaluated, and nothing else
 #
 # JOLT_BIN is the jolt under test (a built binary: source mode has no worker).
 jolt="${JOLT_BIN:-target/release/jolt}"
@@ -97,5 +99,72 @@ verdict "the next run sweeps what a killed worker left" "$c3" 2
 if [ -e "$v1/x.so.part$dead" ]; then
   echo "FAIL: the killed worker's partial fasl is still there"; fails=$((fails+1))
 fi
+
+# --- 4. a warm run answers what the cold run answered ------------------------
+# Constants a macro builds or the reader tags, whose order shows (an array map
+# keeps insertion order; it came back reversed), metadata that prints, and the
+# jfn$ns/$N a backtrace names a defmethod's fn by, which must not depend on which
+# method was called first or on which run compiled it.
+mkdir -p "$tmp/cw/src/cw"
+cat > "$tmp/cw/src/cw/mac.clj" <<'CLJ'
+(ns cw.mac)
+(defmacro qam [] `(quote ~(array-map :z 1 :a 2 :m 3)))
+(defmacro big [] `(quote ~(apply array-map (interleave (range 12) (range 12)))))
+(defmacro st [] `(quote ~(conj #{} :z :a :m)))
+(defmacro hm [] `(quote ~(hash-map :z 1 :a 2 :m 3)))
+CLJ
+cat > "$tmp/cw/src/cw/use.clj" <<'CLJ'
+(ns cw.use (:require [cw.mac :as m]))
+(defn quoted-array-map [] (seq (m/qam)))
+(defn big-array-map [] (seq (m/big)))
+(defn quoted-hash-map [] (seq (m/hm)))
+(defn sym-meta [] (keys (meta '^:z ^:a ^:m sym)))
+(defn vec-meta [] (keys (meta '^:z ^:a ^:m [1])))
+(defn small-set [] (seq (m/st)))
+(defn nested [] '{:k [1 {:z 1 :a 2} #{:q}] :l (a ^:t b)})
+(def ^{:arglists '([q])} anon (fn [q] q))
+(defmulti mm :t)
+(defmethod mm :a [m] (mapv (fn [x] x) [m]))
+(defn thrower [m] (throw (ex-info "in :b" m)))
+(defmethod mm :b [m] (inc (thrower m)))
+(defn report []
+  (binding [*print-meta* true]
+    (prn (quoted-array-map)) (prn (big-array-map)) (prn (quoted-hash-map))
+    (prn (sym-meta)) (prn (vec-meta)) (prn (small-set)) (prn (nested))
+    (prn (:arglists (meta #'anon)))))
+(defn boom [] (inc (mm {:t :b})))
+CLJ
+cwproj="$(native "$tmp/cw")"
+runcw() {   # $1 cache dir
+  JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$(native "$1")" "$jolt" -e "
+    (require 'jolt.deps)
+    (jolt.deps/add-deps {:deps {'cw/cw {:local/root \"$cwproj\"}}})
+    (require 'cw.use)
+    (cw.use/report)
+    (cw.use/boom)" 2>&1 | tr -d '\r'
+}
+c4="$tmp/c4"; mkdir -p "$c4"
+cold="$(runcw "$c4")"
+await_clean "$c4"
+cwsos="$(find "$c4" -name 'cw.*.so' 2>/dev/null | wc -l | tr -d ' ')"
+warm="$(runcw "$c4")"
+if [ "$cwsos" -lt 2 ]; then
+  echo "FAIL: the cold run's worker left $cwsos cw.*.so, want 2"; fails=$((fails+1))
+fi
+if [ "$cold" = "$warm" ]; then
+  echo "PASS: the warm run prints what the cold run printed"
+else
+  echo "FAIL: the warm run differs from the cold run"
+  printf '%s\n' "$cold" > "$tmp/cold.out"; printf '%s\n' "$warm" > "$tmp/warm.out"
+  diff "$tmp/cold.out" "$tmp/warm.out" | sed 's/^/  /'
+  fails=$((fails+1))
+fi
+# ...and what both print is right, not merely the same
+for want in '([:z 1] [:a 2] [:m 3])' '(:m :a :z)' '^{:line 9, :column 19} ([q])' 'jfn$cw.use/$2'; do
+  case "$warm" in
+    *"$want"*) ;;
+    *) echo "FAIL: the warm run does not print $want:"; printf '%s\n' "$warm" | sed 's/^/  /'; fails=$((fails+1)) ;;
+  esac
+done
 
 if [ "$fails" -eq 0 ]; then echo "aot-worker-cleanup smoke: passed"; else echo "aot-worker-cleanup smoke: $fails failed"; exit 1; fi

@@ -215,6 +215,72 @@
            (< def-ms (+ 60 (* 8 fn-ms)))))
   (ok "a top-level dotimes runs compiled" (< dotimes-ms (+ 60 (* 8 fn-ms)))))
 
+;; --- anon fn names do not depend on which fn is called first ----------------
+;; A fn literal takes its jfn$ns/$N number when its form is emitted, as the form
+;; loads, so a backtrace names the same literal whichever method the program
+;; calls first, and the same with deferral on as with it off.
+(define (method-names ns order)
+  (jolt-eval "(defmulti mm :t)" ns)
+  (jolt-eval "(defmethod mm :a [m] (mapv (fn [x] x) [m]))" ns)
+  (jolt-eval "(defmethod mm :b [m] m)" ns)
+  (jolt-eval "(defn after [m] (mapv (fn [x] x) [m]))" ns)
+  (let ((nm (lambda (k) (cons k (sa-procedure-code-name
+                                 (jolt-eval (string-append "(get (methods mm) " k ")") ns))))))
+    (let ((names (map nm order)))
+      (list (cdr (assoc ":a" names)) (cdr (assoc ":b" names))
+            (throw-text (lambda () (jolt-eval "(after 1)" ns)))
+            (sa-procedure-code-name (jolt-eval "(first (after (fn [y] y)))" ns))))))
+(set-defer! #f)
+(define eager-names (method-names "dfn" '(":a" ":b")))
+(set-defer! #t)
+(jolt-eval "(remove-ns 'dfn)" "user")
+((var-deref "jolt.backend-scheme" "seed-fnsrc-ns-counter!") "dfn" 0)
+(define deferred-names (method-names "dfn" '(":b" ":a")))
+(ok "a method's fn is $0, the literal inside it $1, the next method's $2"
+    (and (equal? (car eager-names) "jfn$dfn/$0") (equal? (cadr eager-names) "jfn$dfn/$2")))
+(ok "...with deferral on, whichever is called first" (equal? deferred-names eager-names))
+
+;; --- a first call does not run jolt's compiler -------------------------------
+;; What waits for a fn's first call is the Scheme compile of code already
+;; emitted. A first call made while clojure.core fns the analyzer and emitter
+;; run on are redefined answers as a later call does, and a fn defined before a
+;; root is rewritten and first called after it answers what its twin, compiled
+;; before the write, answers.
+(define (def-n! ns prefix n)
+  (do ((i 0 (+ i 1))) ((= i n))
+    (jolt-eval (string-append "(defn " prefix (number->string i) " [x] (let [a (+ x " (number->string i)
+                              ") b (str a)] (if (> (count b) 1) [a b] (vec (map inc [a])))))")
+               ns)))
+(def-n! "dfo" "p" 12)
+(jolt-eval "(defn late [c] [(first c) (peek c) (reduce + c)])" "dfo")
+(jolt-eval "(defn early [c] [(first c) (peek c) (reduce + c)])" "dfo")
+(jolt-eval "(early [1 2])" "dfo")
+(ok "a defn waits for its first call"
+    (and (pending? (root "dfo" "p0")) (pending? (root "dfo" "late")) (compiled? (root "dfo" "early"))))
+(ok "a first call under with-redefs of compiler-used core fns answers"
+    (jolt= (jolt-eval "(with-redefs [clojure.core/mapv (fn [& _] (throw (ex-info \"poisoned mapv\" {})))
+                                     clojure.core/assoc (fn [& _] (throw (ex-info \"poisoned assoc\" {})))
+                                     clojure.core/update (fn [& _] (throw (ex-info \"poisoned update\" {})))]
+                         [(p0 1) (p11 1)])" "dfo")
+           (jolt-eval "[[2] [12 \"12\"]]" "dfo")))
+(ok "...and it compiled there" (and (compiled? (root "dfo" "p0")) (pending? (root "dfo" "p1"))))
+(define (rewrite-root! ns name)
+  (let* ((cell (jolt-var ns name)) (old (var-cell-root cell)))
+    (jolt-eval (string-append "(alter-var-root #'" ns "/" name " (fn [f] (fn [& _] :patched)))") "dfo")
+    (lambda () (var-root-set! cell old))))
+(let* ((undo (map (lambda (nm) (rewrite-root! "clojure.core" nm)) '("first" "peek" "reduce")))
+       (still-waiting (pending? (root "dfo" "late")))
+       (late (jolt-eval "(late [1 2])" "dfo"))
+       (early (jolt-eval "(early [1 2])" "dfo"))
+       (p1 (jolt-eval "(p1 1)" "dfo")))
+  (for-each (lambda (u) (u)) undo)
+  (ok "a root write leaves a waiting fn waiting" still-waiting)
+  (ok "a fn first called after a root write answers what its compiled twin answers" (jolt= late early))
+  (ok "...and a waiting fn that does not use the root is untouched" (jolt= p1 (jolt-eval "[3]" "dfo")))
+  (ok "...and both follow the roots written back"
+      (and (jolt= (jolt-eval "(late [1 2])" "dfo") (jolt-eval "(early [1 2])" "dfo"))
+           (jolt= (jolt-eval "(early [1 2])" "dfo") (jolt-eval "[1 2 3]" "dfo")))))
+
 ;; --- where deferral does not apply ------------------------------------------
 ;; the text the AOT cache compiles as a file: the mark is the identity macro
 (let ((txt (emit-src "dfc" "(defn filed [x] (* 3 x))")))
