@@ -1170,6 +1170,32 @@ else
   fails=$((fails + 1))
 fi
 
+# One require of several unloaded namespaces loads them on worker threads as
+# well as the caller's (loader.ss ldr-preload-targets!), and must leave what one
+# thread leaves: a failing target runs once and raises in source order, and a
+# target that requires a namespace the caller is loading, or another target,
+# finishes instead of waiting on the thread that waits for it (120s, until the
+# load watchdog). Three passes: cold, where every target compiles on the pool;
+# again over the same AOT cache, where a cached target is left to the caller;
+# and with the preload switched off, which must be a complete off switch. The
+# cache is the test's own, so the first pass is cold on every run.
+pr_cache="$(mktemp -d)"
+for pr_mode in cold warm off; do
+  case "$pr_mode" in
+    cold) pr_out="$(JOLT_CACHE_DIR="$pr_cache" $jolt run test/chez/parallel-require.clj 2>&1)" ;;
+    warm) pr_out="$(JOLT_CACHE_DIR="$pr_cache" PARREQ_WARM=1 $jolt run test/chez/parallel-require.clj 2>&1)" ;;
+    off)  pr_out="$(JOLT_CACHE_DIR="$pr_cache/off" JOLT_PARALLEL_REQUIRE=0 $jolt run test/chez/parallel-require.clj 2>&1)" ;;
+  esac
+  if printf '%s' "$pr_out" | grep -q 'PARALLEL-REQUIRE OK'; then
+    pass=$((pass + 1))
+  else
+    echo "  FAIL: parallel require preload ($pr_mode)"
+    printf '%s\n' "$pr_out" | grep -E 'FAIL|rror' | head -8 | sed 's/^/    /'
+    fails=$((fails + 1))
+  fi
+done
+rm -rf "$pr_cache" 2>/dev/null || true   # an AOT worker may still be writing
+
 # A dynamic var must still read its binding after the read path learned to skip
 # the walk for vars nobody binds (jolt-3bo). The gate is the two push sites that
 # do NOT go through push-thread-bindings — the loader's per-file vars and the
