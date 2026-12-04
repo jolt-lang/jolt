@@ -1568,8 +1568,15 @@
     (put-string out "(i ")
     (write ns out)
     (put-string out (if armed " #t " " #f "))
+    ;; then the namespace's anon-literal counter as this form found it: the
+    ;; form's deferred fn arguments take their numbers from here as it loads
+    ;; (compile-eval.ss ce-reserve-fn-names), and the worker emits the form from
+    ;; the same number, so jfn$ns/$N is one literal in this run and the next
     (if (aot-ir-write-datum! node out rfkw-tbl #f)
-        (begin (put-char out #\)) (get-output-string out))
+        (begin (put-char out #\space)
+               (write (aot-fnsrc-ns-counter ns) out)
+               (put-char out #\))
+               (get-output-string out))
         #f)))
 
 (define (aot-ir-decode-datum x)
@@ -1626,17 +1633,18 @@
                  (proto-ov (map (lambda (e)
                                   (cons (cons (list-ref e 0) (list-ref e 1))
                                         (cons (jolt-vector (list-ref e 2) (list-ref e 3) (list-ref e 4)) #f)))
-                                proto-entries)))
+                                proto-entries))
+                 (seed-fnsrc!
+                  (let* ((sfc (var-cell-lookup "jolt.backend-scheme" "seed-fnsrc-ns-counter!"))
+                         (sf (and sfc (var-cell-defined? sfc) (var-cell-deref sfc))))
+                    (lambda (ns n) (when (procedure? sf) (sf ns n))))))
             (let ((stf (var-deref "jolt.backend-scheme" "set-trace-frames!")))
               (when (procedure? stf) (stf trace?)))
             (let ((c (var-cell-lookup "jolt.backend-scheme.session" "set-lazy-meta!")))
               (when (and c (var-cell-defined? c))
                 (let ((sl (var-cell-deref c)))
                   (when (procedure? sl) (sl lazy-meta?)))))
-            (let ((sfc (var-cell-lookup "jolt.backend-scheme" "seed-fnsrc-ns-counter!")))
-              (when (and sfc (var-cell-defined? sfc))
-                (let ((sf (var-cell-deref sfc)))
-                  (when (procedure? sf) (sf ns-name fnsrc-start)))))
+            (seed-fnsrc! ns-name fnsrc-start)
             (when (pair? rfkw-names)
               (chez-record-field-kws-add! (map (lambda (s) (keyword #f s)) rfkw-names)))
             (let ((out (open-output-file tmp-scm 'replace)))
@@ -1652,7 +1660,9 @@
                                      ((and (pair? rec) (eq? (car rec) 'i))
                                       (let* ((form-ns (cadr rec))
                                              (armed (caddr rec))
-                                             (node (aot-ir-decode-datum (cadddr rec)))
+                                             (node (begin
+                                                     (seed-fnsrc! form-ns (car (cddddr rec)))
+                                                     (aot-ir-decode-datum (cadddr rec))))
                                              (ctx (make-analyze-ctx form-ns))
                                              (pnode (jolt-ce-run-passes node ctx))
                                              (scm-text (if armed

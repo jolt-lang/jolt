@@ -633,6 +633,7 @@
 (define ce-defer-refs-ready? #f)
 (define jolt-ce-emit-deferred-def-fn #f)
 (define jolt-ce-emit-deferred-arg-fn #f)
+(define jolt-ce-reserve-fnsrc-names #f)
 (define jolt-ce-munge-name-fn #f)
 (define jolt-ce-defer-fns?-fn #f)
 (define jolt-ce-direct-link?-fn #f)
@@ -649,6 +650,7 @@
   (unless ce-defer-refs-ready?
     (set! jolt-ce-emit-deferred-def-fn (ce-lookup-proc "jolt.backend-scheme" "emit-deferred-def-fn"))
     (set! jolt-ce-emit-deferred-arg-fn (ce-lookup-proc "jolt.backend-scheme" "emit-deferred-arg-fn"))
+    (set! jolt-ce-reserve-fnsrc-names (ce-lookup-proc "jolt.backend-scheme.fnsrc" "reserve-fnsrc-names!"))
     (set! jolt-ce-munge-name-fn (ce-lookup-proc "jolt.backend-scheme.names" "munge-name"))
     (set! jolt-ce-defer-fns?-fn (ce-lookup-proc "jolt.backend-scheme.session" "defer-fns?"))
     (set! jolt-ce-direct-link?-fn (ce-lookup-proc "jolt.backend-scheme.session" "direct-link?"))
@@ -713,6 +715,7 @@
 (define ce-kw-statements (keyword #f "statements"))
 (define ce-kw-ret (keyword #f "ret"))
 (define ce-kw-expr (keyword #f "expr"))
+(define ce-kw-src-form (keyword #f "src-form"))
 (define ce-kw-target (keyword #f "target"))
 (define ce-kw-obj (keyword #f "obj"))
 (define ce-kw-catch-body (keyword #f "catch-body"))
@@ -728,6 +731,7 @@
        (begin (unless ce-defer-refs-ready? (ce-init-defer-refs!)) #t)
        jolt-ce-emit-deferred-def-fn
        jolt-ce-emit-deferred-arg-fn
+       jolt-ce-reserve-fnsrc-names
        (or (not cap)
            (let ((irc (jolt-aot-ir-capture)))
              (and irc (eq? (vector-ref irc 0) cap))))
@@ -758,16 +762,20 @@
 ;; :load-time-value / FFI / regex / inst / uuid, and no escaping self-ref),
 ;; while snapshotting any protocol methods called in its body so a later
 ;; defprotocol redefinition still dispatches against the load-time generation.
-;; Returns (values ok? proto-snap).
+;; Returns (values ok? proto-snap names): NAMES counts the fn literals in it,
+;; itself included, that the emitter binds under a registry name (a literal
+;; with a :src-form, lambda.clj fn-registry-name) -- how many of its
+;; namespace's anon-literal numbers a top-level fn argument takes.
 (define (ce-fn-ir-deferrable? fn-node)
   (if (not (and (pmap? fn-node)
                 (eq? (jolt-get fn-node ce-kw-op jolt-nil) ce-kw-fn)
                 (let ((fnm (jolt-get fn-node ce-kw-free-names jolt-nil)))
                   (or (jolt-nil? fnm) (fx=? (jolt-count fnm) 0)))))
-      (values #f '())
+      (values #f '() 0)
       (let* ((self-v (jolt-get fn-node ce-kw-name jolt-nil))
              (self (and (string? self-v) self-v))
-             (proto-snap '()))
+             (proto-snap '())
+             (names (if (jolt-nil? (jolt-get fn-node ce-kw-src-form jolt-nil)) 0 1)))
         (define (record-proto! fnode args)
           (when (and (pmap? fnode)
                      (eq? (jolt-get fnode ce-kw-op jolt-nil) ce-kw-var)
@@ -850,6 +858,8 @@
                    ((eq? op ce-kw-recur)
                     (walk-vec (jolt-get n ce-kw-args empty-pvec) nested?))
                    ((eq? op ce-kw-fn)
+                    (unless (jolt-nil? (jolt-get n ce-kw-src-form jolt-nil))
+                      (set! names (fx+ names 1)))
                     (walk-arities (jolt-get n ce-kw-arities empty-pvec) #t))
                    ((or (eq? op ce-kw-vector) (eq? op ce-kw-set))
                     (walk-vec (jolt-get n ce-kw-items empty-pvec) nested?))
@@ -880,7 +890,7 @@
                    ;; :inst, :uuid, :inline-guard, :proto-guard, or unknown ops.
                    (else #f)))))
         (let ((ok? (walk-arities (jolt-get fn-node ce-kw-arities empty-pvec) #f)))
-          (values ok? (if ok? proto-snap '()))))))
+          (values ok? (if ok? proto-snap '()) names)))))
 
 ;; Build a lazy-meta Scheme descriptor (rt.ss lazy-meta-decode) directly in
 ;; memory from a :def node's :meta-expr / :meta, returning ce-desc-fail if the
@@ -1163,7 +1173,14 @@
 ;; by that -- the code is no longer the one it started from -- drops what it made
 ;; (it may have run against the new root, or raised under it) and forces the
 ;; stand-in again, which now finds the text or the installed procedure.
-(define (ce-make-deferred-ir-fn fn-node def-ns def-nm proto-snap)
+;;
+;; NAMES is (start . count) for a fn that is a top-level form's argument, #f for
+;; a def's init: the anon-literal numbers of its namespace it took when the form
+;; loaded (ce-reserve-fn-names), so jfn$ns/$N names the same literal whichever
+;; fn is called first, as it does when the form is compiled as it loads.
+(define (ce-reserve-fn-names ns n)
+  (cons (jolt-ce-reserve-fnsrc-names ns n) n))
+(define (ce-make-deferred-ir-fn fn-node def-ns def-nm proto-snap names)
   (let-values (((mask vfixed) (ce-fn-arity-shape (jolt-get fn-node ce-kw-arities empty-pvec))))
     (letrec* ((with-proto
                (lambda (thunk)
@@ -1180,7 +1197,8 @@
                              (tr (jolt-ce-trace-frames?))
                              (scm (if def-nm
                                       (jolt-ce-emit-deferred-def-fn def-ns def-nm pfn)
-                                      (jolt-ce-emit-deferred-arg-fn pfn def-ns))))
+                                      (jolt-ce-emit-deferred-arg-fn
+                                       pfn def-ns (car names) (cdr names)))))
                         (cons scm tr)))))))
               (finish
                (lambda (pair)
@@ -1259,7 +1277,7 @@
                             (else (ce-meta-desc def-ns (jolt-get node ce-kw-meta-expr jolt-nil) meta)))))
                (if (eq? desc ce-desc-fail)
                    (values #f #f)
-                   (let-values (((ok? proto-snap) (ce-fn-ir-deferrable? init)))
+                   (let-values (((ok? proto-snap names) (ce-fn-ir-deferrable? init)))
                      (if (or (not ok?)
                              (and cap (not (ce-aot-ir-record! cap ns armed node proto-snap))))
                          (values #f #f)
@@ -1268,7 +1286,7 @@
                            (when armed
                              (let ((c (jolt-eval-site-cell)))
                                (when c (set-box! c (ce-def-site node)))))
-                           (let* ((fn-val (ce-make-deferred-ir-fn init def-ns def-nm proto-snap))
+                           (let* ((fn-val (ce-make-deferred-ir-fn init def-ns def-nm proto-snap #f))
                                   (cell (cond
                                           ((not has-meta?)
                                            (def-var-plain! def-ns def-nm fn-val))
@@ -1321,11 +1339,18 @@
                                  (if (or (not has-fn?)
                                          (and cap (not (ce-aot-ir-record! cap ns armed node all-psnaps))))
                                      (values #f #f)
-                                     (let ((vals (map (lambda (step)
-                                                        (if (eq? (car step) 'fn)
-                                                            (ce-make-deferred-ir-fn (cadr step) ns #f (cddr step))
-                                                            (cdr step)))
-                                                      (reverse plan))))
+                                     ;; in argument order: each fn takes its
+                                     ;; anon-literal numbers as the form loads
+                                     (let ((vals (let mk ((steps (reverse plan)))
+                                                   (if (null? steps)
+                                                       '()
+                                                       (let* ((step (car steps))
+                                                              (v (if (eq? (car step) 'fn)
+                                                                     (ce-make-deferred-ir-fn
+                                                                      (cadr step) ns #f (caddr step)
+                                                                      (ce-reserve-fn-names ns (cadddr step)))
+                                                                     (cdr step))))
+                                                         (cons v (mk (cdr steps))))))))
                                        (jolt-site-reset!)
                                        (let ((res (parameterize ((jolt-eval-site-armed #f) (jolt-aot-capture #f))
                                                     (when armed
@@ -1335,11 +1360,11 @@
                                          (values #t res))))
                                  (let ((a (jolt-nth args-ir i)))
                                    (if (and (pmap? a) (eq? (jolt-get a ce-kw-op jolt-nil) ce-kw-fn))
-                                       (let-values (((ok? psnap) (ce-fn-ir-deferrable? a)))
+                                       (let-values (((ok? psnap names) (ce-fn-ir-deferrable? a)))
                                          (if (not ok?)
                                              (values #f #f)
                                              (loop (fx+ i 1) #t
-                                                   (cons (cons 'fn (cons a psnap)) plan)
+                                                   (cons (list 'fn a psnap names) plan)
                                                    (if (null? psnap) all-psnaps (append psnap all-psnaps)))))
                                        (let ((v (ce-eval-const-ir a)))
                                          (if (eq? v ce-eval-fail)

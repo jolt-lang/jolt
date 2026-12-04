@@ -65,16 +65,31 @@
 ;; jolt.backend-scheme/seed-fnsrc-ns-counter!.
 (def fnsrc-ns-counters (atom {}))
 
+;; Take the next n of namespace ns's numbers; answers the first.
+(defn reserve-fnsrc-names! [ns n]
+  (let [k (str ns)]
+    (- (get (swap! fnsrc-ns-counters update k (fnil + 0) n) k) n)))
+
+;; A top-level fn argument lowered on its first call rather than as its form
+;; loads (emit-deferred-arg-fn) is emitted whenever the program first calls it,
+;; so numbering its literals then would name them by call order. Its form took
+;; their numbers when it loaded instead: an atom [next end] over that block.
+;; Passes that leave it more literals than it had take the excess from the
+;; namespace counter.
+(def ^:dynamic *fnsrc-reserved* nil)
+(defn- reserved-fnsrc-number []
+  (when-let [r *fnsrc-reserved*]
+    (let [[n end] @r]
+      (when (< n end) (reset! r [(inc n) end]) n))))
+
 (defn fnsrc-name []
   (str "jfn$" (munge-chars *fnsrc-ns*) "/"
        (if *fnsrc-def* (munge-chars *fnsrc-def*) "")
        "$"
        (if *fnsrc-def*
          (let [n @*fnsrc-counter*] (swap! *fnsrc-counter* inc) n)
-         (let [k (str *fnsrc-ns*)
-               n (get @fnsrc-ns-counters k 0)]
-           (swap! fnsrc-ns-counters assoc k (inc n))
-           n))))
+         (or (reserved-fnsrc-number)
+             (reserve-fnsrc-names! *fnsrc-ns* 1)))))
 
 ;; A top-level form's collected anon-fn registrations as Scheme siblings:
 ;;   (image-register-fn-form! "jfn$ns/def$0" (image-fn-form-src "<source text>") "ns" <quoted free names>)

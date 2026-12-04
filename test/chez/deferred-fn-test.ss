@@ -185,6 +185,29 @@
            (< def-ms (+ 60 (* 8 fn-ms)))))
   (ok "a top-level dotimes runs compiled" (< dotimes-ms (+ 60 (* 8 fn-ms)))))
 
+;; --- anon fn names do not depend on which fn is called first ----------------
+;; A top-level form's fn arguments (a defmethod's, an extend's) take their
+;; jfn$ns/$N numbers as the form loads, so a backtrace names the same literal
+;; whichever method the program calls first, and the same as when the forms are
+;; compiled as they load.
+(define (method-names ns order)
+  (jolt-eval "(defmulti mm :t)" ns)
+  (jolt-eval "(defmethod mm :a [m] (mapv (fn [x] x) [m]))" ns)
+  (jolt-eval "(defmethod mm :b [m] m)" ns)
+  (let ((nm (lambda (k) (cons k (sa-procedure-code-name
+                                 (jolt-eval (string-append "(get (methods mm) " k ")") ns))))))
+    (let ((names (map nm order)))
+      (list (cdr (assoc ":a" names)) (cdr (assoc ":b" names))))))
+(set-defer! #f)
+(define eager-names (method-names "dfn" '(":a" ":b")))
+(set-defer! #t)
+(jolt-eval "(remove-ns 'dfn)" "user")
+((var-deref "jolt.backend-scheme" "seed-fnsrc-ns-counter!") "dfn" 0)
+(define deferred-names (method-names "dfn" '(":b" ":a")))
+(ok "a method's fn is $0, the literal inside it $1, the next method's $2"
+    (equal? eager-names '("jfn$dfn/$0" "jfn$dfn/$2")))
+(ok "...whichever is called first" (equal? deferred-names eager-names))
+
 ;; --- the compiler's vars, and a fn lowered on its first call ----------------
 ;; A def whose IR is kept is lowered by jolt's compiler when it is first called,
 ;; and the compiler reaches clojure.core through its vars. It must still see the

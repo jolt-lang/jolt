@@ -1289,8 +1289,11 @@
         (with-def-regs body creg freg "_dp$")))))
 (defn emit-deferred-def-fn [ns nm init]
   (emit-deferred-fn ns nm (def-names-init? nm init) init))
-(defn emit-deferred-arg-fn [fn-node ns]
-  (emit-deferred-fn ns nil false fn-node))
+;; START and N are the block of NS's anon-literal numbers the fn's form took when
+;; it loaded (fnsrc/*fnsrc-reserved*).
+(defn emit-deferred-arg-fn [fn-node ns start n]
+  (binding [fnsrc/*fnsrc-reserved* (atom [start (+ start n)])]
+    (emit-deferred-fn ns nil false fn-node)))
 
 ;; throw, with the site the reporter needs.
 (defn- emit-throw-node [node]
