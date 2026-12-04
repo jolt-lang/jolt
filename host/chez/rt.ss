@@ -3178,7 +3178,7 @@
 ;;   (let (CONSTANTS…) (jolt-deferrable-fn MASK VFIXED (NAME…) BODY))
 ;; Compiled as a file — the AOT cache's .so, clojure.core/compile — the mark is
 ;; BODY, by the macro below, and the code is what it always was. Evaluated in
-;; process, jolt-defer-fn-inits first rewrites the mark into a call that makes a
+;; process, jolt-eval-top-form first rewrites the mark into a call that makes a
 ;; stand-in from the constants' values, so the constants are evaluated as the def
 ;; loads, exactly as before, and only compiling (lambda (NAME…) BODY) waits for
 ;; the stand-in's first call.
@@ -3233,7 +3233,7 @@
 ;; install wins: the other's procedure is dropped before anything has called it.
 ;; deferred-fn-mutex guards only the read and the install, never the compile.
 ;; Compiled uninstrumented, as the def would have been when it loaded — nothing
-;; is deferred while jolt.profile instruments (jolt-defer-fn-inits).
+;; is deferred while jolt.profile instruments (jolt-eval-top-form).
 (define jolt-defer-ir-supported? #t)
 (define (deferred-fn-force! w)
   (let* ((d (wrapper-procedure-data w))
@@ -3280,46 +3280,21 @@
            (list (deferred-code-mask code) (deferred-code-vfixed code))
            (list (procedure-arity-mask p) (variadic-fixed-arity-of p)))))
 
-;; FORM, a datum read from emitted text (annotated or not), with each
+;; Evaluate FORM, a datum read from emitted text (annotated or not), with each
 ;; (jolt-deferrable-fn MASK VFIXED (NAME…) BODY) in it replaced by
 ;; (jolt-make-deferred-fn 'CODE (list NAME…)). BODY is kept as read, annotations
 ;; and all, so the code it compiles to carries the same source objects the eager
 ;; compile would have; CODE is a record so that quoting it strips nothing. The
 ;; emitter marks only the init of a form's root def, so the walk stops at a
-;; lambda or a quote. Rewrites in place, and answers the form to evaluate.
+;; lambda or a quote. Rewrites in place.
 ;; Nothing is deferred while jolt.profile instruments, in either mode: that code
 ;; is compiled as it loads, under the instrumentation it loaded under.
-(define (jolt-defer-fn-inits form)
-  (if (or (sa-profile-instrumenting?) (jolt-debug-locals-instrumenting?))
-      form
-      (dfi-walk form)))
+;;
+;; A form that runs once at load time and creates no non-deferred closures (no
+;; remaining lambda or case-lambda outside quote) uses Chez's interpreter,
+;; avoiding register allocation and native codegen for one-shot load glue.
+;; Deferred fn bodies still compile natively on first call (deferred-fn-force!).
 (define (dfi-strip x) (if (annotation? x) (annotation-expression x) x))
-(define (dfi-walk x)
-  (let ((e (dfi-strip x)))
-    (if (pair? e)
-        (let ((h (dfi-strip (car e))))
-          (cond
-            ((memq h '(quote lambda case-lambda)) x)
-            ((and (eq? h 'jolt-deferrable-fn) (list? e) (fx= (length e) 5))
-             (let ((names (map dfi-strip (dfi-strip (cadddr e)))))
-               (list 'jolt-make-deferred-fn
-                     (list 'quote (make-deferred-code
-                                   (dfi-strip (cadr e)) (dfi-strip (caddr e))
-                                   (list 'lambda names (car (cddddr e)))))
-                     (cons 'list names))))
-            (else
-             (let loop ((p e))
-               (when (pair? p)
-                 (set-car! p (dfi-walk (car p)))
-                 (loop (cdr p))))
-             x)))
-        x)))
-
-;; Evaluate a top-level form after replacing deferrable fns. A form that runs
-;; once at load time and creates no non-deferred closures (no remaining lambda
-;; or case-lambda outside quote) uses Chez's interpreter, avoiding register
-;; allocation and native codegen for one-shot load glue. Deferred fn bodies
-;; still compile natively on first call (deferred-fn-force!).
 (define (jolt-eval-top-form form)
   (if (or (sa-profile-instrumenting?) (jolt-debug-locals-instrumenting?))
       (eval form (interaction-environment))

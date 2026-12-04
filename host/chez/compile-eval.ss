@@ -278,7 +278,7 @@
 ;; Compile a top-level fn def on its first call rather than as it loads (rt.ss
 ;; jolt-make-deferred-fn): the runtime pays only for the fns a run calls. The
 ;; emitter marks such a def only for a :chez target, so on Gambit, which shares
-;; this file, nothing is marked and jolt-defer-fn-inits has nothing to do.
+;; this file, nothing is marked and jolt-eval-top-form has nothing to rewrite.
 ;; emit-image.ss turns it back off for the seed mint.
 (let ((sdf (var-deref "jolt.backend-scheme" "set-defer-fns!")))
   (when (procedure? sdf) (sdf #t)))

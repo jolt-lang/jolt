@@ -252,7 +252,6 @@
 ;; compile-eval.ss passes every form it evaluates through this. On Chez it puts
 ;; off compiling a marked fn def until its first call (rt.ss); the emitter marks
 ;; nothing for a :gambit target, so here every form is evaluated as it is.
-(define (jolt-defer-fn-inits form) form)
 (define (jolt-eval-top-form form) (eval form (interaction-environment)))
 
 ;; TAIL call emissions store their static ('ns/fn' . line) pair here right
