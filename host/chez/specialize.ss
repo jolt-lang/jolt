@@ -350,8 +350,8 @@
         jolt-nil)))
 
 ;; FORM rebuilt with each list form's reader position from POS ((file . table),
-;; fn-form-registry.ss fn-pos-lookup), by the walk that recorded them (fnsrc.clj
-;; fnsrc-pos-table): list forms in prefix order, through lists and vectors. FORM
+;; fn-form-registry.ss fn-pos-lookup), by the walk that recorded them (host-contract.ss
+;; hc-fnsrc-pos-info): list forms in prefix order, through lists and vectors. FORM
 ;; unchanged when the walk and the table disagree.
 (define (spec-form-with-pos form pos)
   (let ((file (car pos)) (table (cdr pos)) (i 0))

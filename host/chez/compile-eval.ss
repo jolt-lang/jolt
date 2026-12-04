@@ -1418,7 +1418,7 @@
 ;; clojure.core/fn, not a bare `fn`, so it resolves to the real fn macro even when
 ;; the macro being defined IS `fn` (schema's s/fn) or the ns excluded it.
 ;; The same [&form &env & declared] prefix the analyzer's defmacro arm applies
-;; (analyzer.clj macro-fn-arities) — this is the build/image path's lowering of
+;; (analyzer/hints.clj macro-fn-arities) — this is the build/image path's lowering of
 ;; the same form, so the two must agree or an image-baked macro would answer a
 ;; different calling convention than a runtime-defined one.
 (define ce-amp-form-sym (jolt-symbol #f "&form"))
@@ -1432,7 +1432,7 @@
   (cond ((null? after) after)                               ; (defmacro m) declares none
         ((pvec? (car after))                                 ; a lone (params body …)
          ;; normalized into ONE clause, as the reference does before it prepends
-         ;; anything, so the shape matches analyzer.clj macro-fn-arities exactly.
+         ;; anything, so the shape matches analyzer/hints.clj macro-fn-arities exactly.
          (list (apply jolt-list (cons (ce-macro-params (car after)) (cdr after)))))
         (else
          (map (lambda (clause)                               ; ((params body …) …)
@@ -1444,7 +1444,7 @@
 ;; as defn does; running it through the arity lowering made it a bogus
 ;; ([&form &env]) clause. Only a MULTI-arity body can carry one — a single
 ;; `[params] body` is one clause already, so its last form is a map-returning
-;; body. Matches analyzer.clj macro-trail-attr, which is the runtime path's
+;; body. Matches analyzer/hints.clj macro-trail-attr, which is the runtime path's
 ;; spelling of this same split.
 (define (ce-macro-trail-attr after)
   (if (and (pair? after) (not (pvec? (car after))) (pair? (cdr after)))

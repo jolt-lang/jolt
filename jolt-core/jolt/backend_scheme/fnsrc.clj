@@ -6,7 +6,7 @@
   rebuild a live closure as code."
   (:require [clojure.string :as str]
             [jolt.host
-             :refer [form-sym? form-sym-name form-sym-ns form-sym-meta form-list? form-vec? form-map? form-set? form-char? form-literal? form-elements form-vec-items form-map-pairs form-set-items form-regex? form-regex-source form-inst? form-inst-source form-uuid? form-uuid-source form-bigdec? form-bigdec-source form-class-value? form-coll-meta]]
+             :refer [form-sym? form-sym-name form-sym-ns form-sym-meta form-list? form-vec? form-map? form-set? form-char? form-literal? form-elements form-vec-items form-map-pairs form-set-items form-regex? form-regex-source form-inst? form-inst-source form-uuid? form-uuid-source form-bigdec? form-bigdec-source form-class-value?]]
             [jolt.backend-scheme.names :refer [chez-str-lit munge-chars munge-name]]
             [jolt.backend-scheme.session :refer [fresh-label]]
             [jolt.backend-scheme.hoist :refer [*cache-cells*]]
@@ -214,41 +214,6 @@
     (fn [s]
       (binding [*quote-pool* nil *quote-shared* nil]
         (quoted-same? (jolt.host/fn-form-parse s) form)))))
-
-;; The reader position of each list form in FORM, for the runtime specializer
-;; (#1861): the registered text reads back with none, and a recompile from it
-;; needs them for the lines a backtrace reports, its own and those of the
-;; methods it inlines. "line:column ..." over every list form in prefix order,
-;; descending lists and vectors only, 0:0 for a list with no position; nil when
-;; no list form has one. The registry re-attaches them by the same walk
-;; (fn-form-registry.ss image-fn-form-with-pos).
-(defn fnsrc-pos-table [form]
-  (let [acc (atom []) any (atom false)]
-    (letfn [(walk [x]
-              (cond
-                (form-list? x)
-                (let [m (form-coll-meta x)
-                      l (when (map? m) (get m :line))
-                      c (when (map? m) (get m :column))]
-                  (if (int? l)
-                    (do (reset! any true) (swap! acc conj (str l ":" (if (int? c) c 0))))
-                    (swap! acc conj "0:0"))
-                  (run! walk (form-elements x)))
-                (form-vec? x) (run! walk (form-vec-items x))
-                :else nil))]
-      (walk form))
-    (when @any (str/join " " @acc))))
-
-;; The file the first positioned list form in FORM names, or nil.
-(defn fnsrc-pos-file [form]
-  (letfn [(walk [x]
-            (cond
-              (form-list? x)
-              (let [m (form-coll-meta x) f (when (map? m) (get m :file))]
-                (if (string? f) f (some walk (form-elements x))))
-              (form-vec? x) (some walk (form-vec-items x))
-              :else nil))]
-    (walk form)))
 
 (defn- fnsrc-reg-call [nm f ns frees lives cls]
   (str "(image-register-fn-form! " (chez-str-lit nm) " " f " " (chez-str-lit ns) " "

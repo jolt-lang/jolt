@@ -16,7 +16,6 @@
             [jolt.backend-scheme.once :refer [*once-clears* once-last-uses]]
             [jolt.backend-scheme.fnsrc
              :refer [*fnsrc-def-init?* *fnsrc-ns* *fnsrc-regs* fnsrc-maker-site
-                     fnsrc-pos-table fnsrc-pos-file
                      fnsrc-name fnsrc-system-ns?]]))
 
 ;; One arity -> a Scheme lambda param-list + a named-let-wrapped body. The named

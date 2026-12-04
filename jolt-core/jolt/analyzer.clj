@@ -55,7 +55,8 @@
                                          with-ret-nhint fi-tag-class fi-adapt-form
                                          parse-params strip-arglist-meta arglist-ret-nkind arglist-type-method? arglist-meta
                                          str-target-type kw-target-type sb-target-type
-                                         binding-unbox-kind prim-init-cast-kind prim-cast-node]]
+                                         binding-unbox-kind prim-init-cast-kind prim-cast-node
+                                         macro-trail-attr macro-fn-arities]]
             [jolt.analyzer.tree :refer [check-recur-tails! fn-free-names check-fn-arities uniquify-params]]
             [jolt.analyzer.ffi :refer [analyze-ffi-layout analyze-ffi-fn analyze-ffi-pointer-fn
                                        analyze-ffi-signature-type]]
@@ -310,55 +311,11 @@
                  (conj pairs [nm init]))))
       [pairs env])))
 
-;; The JVM's macro calling convention: an expander fn's parameters are
-;; [&form &env & declared], so (apply macro-fn form env args) is a legal call.
-;; That shape is not decoration — every tools.analyzer-style macroexpand-1
-;; (typedclojure's included) expands a macro by applying its fn that way, and a
-;; declared-params-only fn answers those with an ArityException. Inside the body
-;; &form/&env are then ordinary lexical params, so a closure over them works
-;; where a dynamically-bound var would already have been popped. The DECLARED
-;; params are what :arglists keeps, as on the JVM.
-(defn- macro-arity-params [pvec]
-  (let [m (form-coll-meta pvec)
-        v (vec (concat [(symbol "&form") (symbol "&env")] (form-vec-items pvec)))]
-    (if m (with-meta v m) v)))
-
-;; Split a defmacro's forms after the docstring and leading attr-map into
-;; [arity-forms trailing-attr-map]. defmacro takes a trailing attr-map exactly as
-;; defn does (the JVM's hands the whole fdecl, that map included, straight to
-;; defn); jolt used to run it through the arity lowering, which made it a bogus
-;; ([&form &env]) clause and lost it from the var's metadata. Only a MULTI-arity
-;; body can carry one — a single `[params] body` is one clause already, so its
-;; last form is a map-returning body, not an attr-map (the same rule defn states).
-(defn- macro-trail-attr [after]
-  (if (and (form-list? (first after)) (> (count after) 1))
-    (let [lst (last after)]
-      (if (form-map? lst) [(butlast after) lst] [after nil]))
-    [after nil]))
-
-;; The arity CLAUSES, each with the two implicit params in front. `after` here is
-;; already past the docstring, the leading attr-map and the trailing one.
-;; Always a list of clauses, never a spliced single arity — the reference
-;; normalizes a lone `[params] body` into one clause before it prepends anything
-;; ((if (vector? (first fdecl)) (list fdecl) fdecl)), and both readers of this
-;; want that shape: `fn` accepts either, and the macroexpand-1 answer has to BE
-;; the JVM's. Empty when the form declares no arity at all: (defmacro m) is a defn
-;; with no body, not one taking [&form &env].
-(defn- macro-fn-arities [after]
-  (cond
-    (empty? after) after
-    (form-list? (first after))
-    (map (fn [clause]
-           (let [es (vec (form-elements clause))]
-             (cons (macro-arity-params (first es)) (rest es))))
-         after)
-    :else (list (cons (macro-arity-params (first after)) (rest after)))))
-
 ;; What macroexpand-1 answers for a defmacro form. defmacro is a special form
 ;; here, so this never runs during compilation — but a tools.analyzer-style
 ;; consumer expands to a fixpoint and reads the result, and on the JVM that
 ;; result is a defn plus a setMacro, not an opaque call to defmacro. It shares
-;; macro-arity-params with the special-form arm below so the reported shape
+;; macro-fn-arities (hints.clj) with the special-form arm below so the reported shape
 ;; cannot drift from the compiled one: docstring and attr-map keep their place,
 ;; every arity becomes a clause, and &form/&env lead the declared params.
 (defn defmacro-expansion [form]

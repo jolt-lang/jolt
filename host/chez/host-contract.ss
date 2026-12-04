@@ -530,7 +530,7 @@
                  (loop (fx+ i 1) (pset-conj s (pvec-nth-d items i jolt-nil)))))))))
 (define (hc-macro-arg x) (hc-walk-form hc-set-form->set x))
 ;; &form and &env are the expander fn's first two PARAMETERS, as on the JVM —
-;; the lowering that adds them is analyzer.clj's macro-fn-arities (and its build
+;; the lowering that adds them is analyzer/hints.clj's macro-fn-arities (and its build
 ;; path twin, ce-macro-arities). They used to be dynamic vars bound around the
 ;; call instead, which read the same from inside a macro body but left the
 ;; expander fn taking only its declared parameters: (apply macro-fn form env args)
@@ -1716,9 +1716,14 @@
                 (string-append "(image-fn-form-src " (hc-chez-str-lit s) ")")
                 jolt-nil))))))
 
-;; Single-pass native replacement for fnsrc-pos-table + fnsrc-pos-file:
-;; walks list and vector forms in prefix order, collecting "line:col ..." and
-;; the first positioned :file string. Returns [file table-str] or jolt-nil.
+;; The reader position of each list form in FORM, for the runtime specializer
+;; (#1861): a literal's registered text reads back with none, and a recompile
+;; from it needs them for the lines a backtrace reports, its own and those of
+;; the methods it inlines. One walk over list and vector forms in prefix order
+;; collects "line:column ..." (0:0 for a list with no position) and the first
+;; positioned :file string. Returns [file table-str], or jolt-nil when no list
+;; form has a position. The registry re-attaches them by the same walk
+;; (fn-form-registry.ss image-fn-form-with-pos).
 (define (hc-fnsrc-pos-info form)
   (let ((p (open-output-string))
         (any? #f)

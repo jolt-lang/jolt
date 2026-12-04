@@ -93,7 +93,7 @@
        (fx= (vector-ref reg 7) jolt-resolve-epoch)))
 ;; The reader positions of a top-level literal's list forms, which its
 ;; registered text reads back without: name -> (file . table), the table the
-;; back end's "line:column ..." (fnsrc.clj fnsrc-pos-table) as UTF-8 bytes until
+;; back end's "line:column ..." (host-contract.ss hc-fnsrc-pos-info) as UTF-8 bytes until
 ;; first asked for, a vector of (line . column) after. Only the runtime
 ;; specializer asks (compile-eval.ss), to recompile a literal with the lines a
 ;; backtrace reports.

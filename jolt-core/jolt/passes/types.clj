@@ -6,7 +6,6 @@
   propagate param types across a unit / the whole program. Weakly coupled to the
   IR-rewriting passes — shares the const-shape predicates (jolt.passes.fold)."
   (:require [jolt.ir :refer [reduce-ir-children map-ir-children coerce-node thread-bindings]]
-            [jolt.host :refer [protocol-method-var?]]
             [jolt.analyzer.diagnostics :refer [diagnostic-data]]
             [jolt.op-registry :as op-registry]
             [jolt.passes.fold :refer [scalar-const? kw-callee? get-callee?]]
@@ -15,14 +14,17 @@
             [jolt.passes.types.lattice :refer
              [velem vec-type? mk-vec mk-set mk-struct
               join-t join type-depth cap struct-safe? field-type
-              mark-struct truthy-type? num-ret-fns vector-ret-fns
-              str-ret-fns string-ns-ret-fns nilable?
+              mark-struct truthy-type? nilable?
               interop-ret-type decl decl-of erase-decl]]
             [jolt.passes.types.records :refer
              [*field-type-box* record-type-from-entry record-t? map->-self-for-record?
               join-ctor-args derive-field-types shallow-field-type shallow-field-type-rich]]
             [jolt.passes.types.narrow :refer
-             [fold-preds defrec-tag-fn pure-node? if-narrow]]))
+             [fold-preds defrec-tag-fn pure-node? if-narrow]]
+            [jolt.passes.types.calls :refer [var-key protocol-method-of call-ret-type]]
+            [jolt.passes.types.wp :refer
+             [wp-specializable wp-empty-ptypes wp-memo-off? wp-skippable? wp-contribute
+              wp-memo-entry wp-replay-ctor-ops! wp-pick-seeds]]))
 
 ;; --- engine state ------------------------------------------------------------
 ;; The walk threads an immutable `env` (mk-env) instead of reading scattered
@@ -195,82 +197,6 @@
 (declare check-user-call)
 (declare inline-impl-receiver-type)
 
-(defn- var-key [fnode] (str (get fnode :ns) "/" (get fnode :name)))
-;; The protocol-method registry entry for a call through fnode's var, or nil.
-;; The registry records what defprotocol declared, but the var can since have
-;; been redefined -- a defmulti or defn over the name, or a fresh var after
-;; ns-unmap -- and a call through it is then no protocol call at all.
-(defn- protocol-method-of [env fnode]
-  (let [pm (get (get env :protocol-methods) (var-key fnode))]
-    (when (and pm (some? (protocol-method-var? nil (get fnode :ns) (get fnode :name))))
-      pm)))
-
-;; The declared return type of a library fn, by bare name.
-;; Every table here is keyed by BARE NAME, so which
-;; namespace the name came from has to gate the lookup
-;; rather than being checked inside it — clojure.core
-;; and clojure.string share names whose return types
-;; differ (core/replace is polymorphic, string/replace
-;; is always a string; core/reverse answers a seq,
-;; string/reverse a string). One `case` per ns keeps a
-;; name from ever being read against another ns's
-;; table, which a shared `nm` plus per-arm ns tests
-;; only achieves by there happening to be no overlap.
-(defn- library-ret-type [fnode]
-  (let [nm (get fnode :name)]
-    (case (get fnode :ns)
-      "clojure.core"
-      (cond (nil? nm) :any
-            (contains? num-ret-fns nm) :num
-            (contains? vector-ret-fns nm) (mk-vec :any)
-            (contains? str-ret-fns nm) :str
-            :else :any)
-      "clojure.string"
-      (if (contains? string-ns-ret-fns nm) :str :any)
-      :any)))
-
-;; a protocol-method call types as its impls' joined return
-;; (monomorphic): so (:ray (scatter m ..)) reads off a Ray. nil when unknown.
-(defn- protocol-ret-type [fnode env]
-  (let [pm (protocol-method-of env fnode)
-        pmr (when pm (get @(:pm-rets (:unit env)) (str (nth pm 0) "/" (nth pm 1))))]
-    (when (and pmr (not= pmr :any)) pmr)))
-
-;; a user fn whose return type the fixpoint has estimated
-(defn- var-call-ret-type [fnode env]
-  (let [shapes (get env :record-shapes)
-        rs (get shapes (var-key fnode))
-        r (when-not rs (get (get env :rtenv) (var-key fnode)))]
-    (cond
-      ;; record ctor -> struct of declared shape; :shape
-      ;; is the DECLARED field order the back end indexes by, :type
-      ;; the record tag (devirt), and field types come from the
-      ;; declared hints so nested records stay typed
-      rs (record-type-from-entry rs (var-key fnode) type-depth shapes)
-      r r
-      :else (let [pr (protocol-ret-type fnode env)]
-              (if pr pr (library-ret-type fnode))))))
-
-(defn- call-ret-type [fnode env]
-  (let [op (get fnode :op)]
-    (cond
-      (= op :var) (var-call-ret-type fnode env)
-      (= op :host) (let [nm (get fnode :name)]
-                    (cond (contains? num-ret-fns nm) :num
-                           (contains? vector-ret-fns nm) (mk-vec :any)
-                           :else :any))
-      ;; `defn` names its fn, so a self-recursive call resolves through that name as
-      ;; a :local, not a :var — but it is the same fn, so it returns whatever the
-      ;; fixpoint has estimated for the enclosing def (the same rtenv entry the :var
-      ;; path reads, reached through the local binding). Without this every
-      ;; self-recursive defn reads :any at its own recursive sites: a recursive
-      ;; constructor like (defn make-tree [d] ... (->Node (make-tree ..) ..)) fed
-      ;; :any into its own ctor args, so the record's field types never resolved.
-      ;; A `def` + anonymous `fn` was unaffected, which is why this stayed hidden.
-      (and (= op :local) (get env :self-key) (= (get fnode :name) (get env :self-name)))
-      (let [r (get (get env :rtenv) (get env :self-key))] (if r r :any))
-      :else :any)))
-
 
 (declare infer)
 
@@ -339,50 +265,54 @@
   {"map" {:epos 0} "mapv" {:epos 0} "filter" {:epos 0} "filterv" {:epos 0}
    "keep" {:epos 0} "remove" {:epos 0} "run!" {:epos 0} "mapcat" {:epos 0}})
 
+;; The tenv one arity's body is inferred under: each param at its seed (:any
+;; without one), a rest param :any, captured locals from tenv.
+(defn- seeded-param-env [a seeds tenv]
+  (let [params (get a :params)
+        pe (reduce (fn [e i] (assoc e (nth params i) (or (get seeds i) :any)))
+                   tenv (range (count params)))]
+    (if (get a :rest) (assoc pe (get a :rest) :any) pe)))
+
+;; a seeded :double param (a reduce accumulator over 0.0, or a :double vector
+;; element) becomes a ^double nhint so the numeric pass unboxes arithmetic on it
+;; — without this a reduce closure's acc stays generic even when the callee's
+;; pm-ret is :double.
+(defn- seeded-nhints [a seeds]
+  (let [params (get a :params)]
+    (reduce (fn [h i] (if (= :double (get seeds i)) (assoc h (nth params i) :double) h))
+            {} (range (count params)))))
+
+;; One arity inferred under its seeds: [body-type arity'], the arity rebuilt
+;; around the inferred body and carrying the seeded nhints when it returns a
+;; flonum.
+(defn- infer-seeded-arity [a seeds tenv env]
+  (let [br (infer (get a :body) (seeded-param-env a seeds tenv) env)
+        existing (into {} (get a :nhints))]
+    [(ty br) (assoc a :body (nd br) :nhints
+                    (if (= :double (ty br)) (merge (seeded-nhints a seeds) existing) existing))]))
+
+;; The lub of the arities' tail types alone, for a check-only walk: nothing is
+;; rebuilt, so nothing is collected either.
+(defn- seeded-ret-type [arities seeds tenv env]
+  (let [ret (reduce (fn [acc a]
+                      (let [rt (erase-decl (ty (infer (get a :body) (seeded-param-env a seeds tenv) env)))]
+                        (if (nil? acc) rt (join acc rt))))
+                    nil arities)]
+    (if (nil? ret) :any ret)))
+
 (defn- infer-fn-seeded
   "Infer a fn-literal passed to a HOF, seeding the given params to element/accum
   types (seeds: param-index -> type), other params :any, captured locals from
   tenv. Returns [ret-type node'] — ret is the lub of arity tail types, used to
   type the HOF result (e.g. reduce's accumulator, mapv's element)."
   [node seeds tenv env]
-  (if (get env :check-only?)
-    (let [arities (get node :arities)
-          ret (reduce (fn [acc a]
-                        (let [params (get a :params)
-                              pe (reduce (fn [e i]
-                                           (assoc e (nth params i)
-                                                  (let [s (get seeds i)] (if s s :any))))
-                                         tenv (range (count params)))
-                              pe (if (get a :rest) (assoc pe (get a :rest) :any) pe)
-                              rt (erase-decl (ty (infer (get a :body) pe env)))]
-                          (if (nil? acc) rt (join acc rt))))
-                      nil arities)]
-      [(if (nil? ret) :any ret) node])
-    (let [res (mapv (fn [a]
-                      (let [params (get a :params)
-                            pe (reduce (fn [e i]
-                                         (assoc e (nth params i)
-                                                (let [s (get seeds i)] (if s s :any))))
-                                       tenv (range (count params)))
-                            pe (if (get a :rest) (assoc pe (get a :rest) :any) pe)
-                            ;; a seeded :double param (a reduce accumulator over 0.0, or
-                            ;; a :double vector element) becomes a ^double nhint so the
-                            ;; numeric pass unboxes arithmetic on it — without this a
-                            ;; reduce closure's acc stays generic even when the callee's
-                            ;; pm-ret is :double.
-                            nh (reduce (fn [h i]
-                                         (let [s (get seeds i)]
-                                           (if (= s :double) (assoc h (nth params i) :double) h)))
-                                       {} (range (count params)))
-                            br (infer (get a :body) pe env)
-                            ret-ty (ty br)]
-                        [(ty br) (assoc a :body (nd br) :nhints
-                                   (let [existing (into {} (get a :nhints))]
-                                     (if (= ret-ty :double) (merge nh existing) existing)))]))
-                    (get node :arities))
-          rets (mapv (fn [r] (erase-decl (ty r))) res)
-          ret (if (empty? rets) :any (reduce join (first rets) (rest rets)))]
-      [ret (assoc node :arities (mapv (fn [r] (nd r)) res))])))
+  (let [arities (get node :arities)]
+    (if (get env :check-only?)
+      [(seeded-ret-type arities seeds tenv env) node]
+      (let [res (mapv (fn [a] (infer-seeded-arity a seeds tenv env)) arities)
+            rets (mapv (fn [r] (erase-decl (ty r))) res)]
+        [(if (empty? rets) :any (reduce join (first rets) (rest rets)))
+         (assoc node :arities (mapv nd res))]))))
 
 ;; --- :invoke call patterns ---------------------------------------------------
 ;; infer's :invoke arm splits the callee/args once, then dispatches by callee
@@ -1217,6 +1147,29 @@
            :else (nth r 0))
      (if (get env :check-only?) node (assoc node :expr (nth r 1)))]))
 
+(defn- infer-throw [node tenv env]
+  (let [r (infer (get node :expr) tenv env)]
+    [:any (if (get env :check-only?) node (assoc node :expr (nth r 1)))]))
+
+(defn- infer-let-values [node tenv env]
+  (let [init (nd (infer (:init node) tenv env))
+        [t body] (infer (:body node) (apply dissoc tenv (:names node)) env)]
+    [t (if (get env :check-only?) node (assoc node :init init :body body))]))
+
+;; A node with no arm in `infer`. Answering :any is right — this pass has no
+;; opinion on the node's own type — but the node must still be WALKED, or
+;; nothing inside it is annotated and every record read and every numeric op
+;; in the subtree silently degrades to the generic path. That is not
+;; hypothetical: it is what :coerce did before it had an arm, and :set-var,
+;; :set-field, :defmacro, :ffi-callable and :host-new all carry child nodes and
+;; still land here. A missing arm should cost this pass its opinion about one
+;; node, never the annotation of a whole subtree.
+(defn- infer-unhandled [node tenv env]
+  (if (get env :check-only?)
+    (do (reduce-ir-children (fn [_ c] (infer c tenv env) nil) nil node)
+        [:any node])
+    [:any (map-ir-children (fn [c] (nth (infer c tenv env) 1)) node)]))
+
 (defn- infer
   "Returns [type node'] — the inferred type of node and node with struct-safe
   :local references annotated :hint :struct. tenv maps in-scope local names to
@@ -1230,15 +1183,11 @@
     :set (infer-items node tenv env mk-set)
     :if (infer-if node tenv env)
     :do (infer-do node tenv env)
-    :throw (let [r (infer (get node :expr) tenv env)]
-             [:any (if (get env :check-only?) node (assoc node :expr (nth r 1)))])
+    :throw (infer-throw node tenv env)
     :var (infer-var-value node env)
     :invoke (infer-invoke node tenv env)
     :let (infer-let node tenv env)
-    :let-values
-    (let [init (nd (infer (:init node) tenv env))
-          [t body] (infer (:body node) (apply dissoc tenv (:names node)) env)]
-      [t (if (get env :check-only?) node (assoc node :init init :body body))])
+    :let-values (infer-let-values node tenv env)
     :loop (infer-loop node tenv env)
     :recur (infer-recur node tenv env)
     :fn (infer-fn node tenv env)
@@ -1246,18 +1195,7 @@
     :try (infer-try node tenv env)
     :host-call (infer-host-call node tenv env)
     :coerce (infer-coerce node tenv env)
-    ;; Anything with no arm above. Answering :any is right — this pass has no
-    ;; opinion on the node's own type — but the node must still be WALKED, or
-    ;; nothing inside it is annotated and every record read and every numeric op
-    ;; in the subtree silently degrades to the generic path. That is not
-    ;; hypothetical: it is what :coerce did before the arm above existed, and
-    ;; :set-var, :set-field, :defmacro, :ffi-callable and :host-new all carry
-    ;; child nodes and still land here. A missing arm should cost this pass its
-    ;; opinion about one node, never the annotation of a whole subtree.
-    (if (get env :check-only?)
-      (do (reduce-ir-children (fn [_ c] (infer c tenv env) nil) nil node)
-          [:any node])
-      [:any (map-ir-children (fn [c] (nth (infer c tenv env) 1)) node)])))
+    (infer-unhandled node tenv env)))
 
 (defn- infer-top [node env] (nth (infer node {} env) 1))
 
@@ -1633,44 +1571,6 @@
   "The param-name -> :double seed map for a def's hintless flonum params, or nil."
   [unit k] (get @(:wp-num-seeds unit) k))
 
-;; var-key -> {:params [names] :body ir} for each single-fixed-arity fn def.
-(defn- wp-specializable [nodes]
-  (reduce (fn [m d]
-            (let [f (get d :init)]
-              (if (jolt.ir/single-fixed-arity-fn-def? d)
-                (let [a (first (get f :arities))]
-                  (assoc m (str (get d :ns) "/" (get d :name))
-                         {:name (get d :name) :params (get a :params) :body (get a :body)}))
-                m)))
-          {} nodes))
-
-(defn- wp-empty-ptypes [spec ks]
-  (reduce (fn [m k] (assoc m k (vec (repeat (count (:params (get spec k))) nil)))) {} ks))
-
-;; join one call's arg types into its (specializable) callee's param slots.
-(defn- wp-accum [pt spec calls]
-  (reduce (fn [pt2 c]
-            (let [callee (nth c 0) args (nth c 1)]
-              (if (contains? spec callee)
-                (let [cur (get pt2 callee)]
-                  (assoc pt2 callee
-                         (vec (map-indexed
-                                (fn [i t] (if (< i (count args)) (join t (nth args i)) t)) cur))))
-                pt2)))
-          pt calls))
-
-;; JOLT_NO_WP_MEMO=1 disables the walk skip; the pass then walks every node
-;; every pass and folds ctor ops straight into the unit accumulator, i.e. the
-;; pre-memo pass. The memoized and unmemoized passes must produce identical
-;; seeds/field types, so an A/B of the two over the same program is the
-;; equivalence check.
-(def ^:private wp-memo-off? (jolt.host/getenv "JOLT_NO_WP_MEMO"))
-
-;; the keys whose current return types a walk can read (its collected call heads),
-;; as a stable set.
-(defn- wp-call-keys [calls]
-  (reduce (fn [s c] (conj s (nth c 0))) (sorted-set) calls))
-
 ;; one fixpoint pass over every top-level node: a specializable def is typed
 ;; under the current param seeds (so a seeded record flows into the calls it
 ;; makes) and contributes its return type; any other form is typed only to
@@ -1689,22 +1589,6 @@
 ;; all-node pass's outputs; it just stops re-walking the part of the graph the
 ;; last pass already settled, which is where the Jacobi iteration's redundant
 ;; work lives (a change reaches one more level of the call graph per pass).
-(defn- wp-skippable?
-  "Whether a node whose last walk recorded `old` can skip this pass: its seeds and
-  every return type its walk read are unchanged since."
-  [old seeds rets]
-  (and (not wp-memo-off?) old (= seeds (:seeds old))
-       (every? (fn [d] (= (get rets d) (get (:vals old) d))) (:deps old))))
-
-;; fold one node's walk outputs (fresh or recorded) into the pass accumulator:
-;; its return type under its key `rk` (nil for a non-specializable node) and its
-;; calls' arg types into the callees' param slots. `counter` is :walked/:skipped.
-(defn- wp-contribute [acc spec rk ret calls counter]
-  (-> acc
-      (update counter inc)
-      (cond-> rk (assoc-in [:rets rk] ret))
-      (update :ptypes wp-accum spec calls)))
-
 ;; type one node: a specializable def `s` under its param seeds, anything else
 ;; only to harvest its call sites and escapes. Its ctor-site ops land in `cells`.
 (defn- wp-walk-node [unit node s k seeds cells]
@@ -1712,16 +1596,6 @@
     (if s
       (infer-body unit (:body s) (zipmap (:params s) seeds) (:name s) k (:params s))
       (infer-body unit node {}))))
-
-;; the memo entry a fresh walk `r` of a node leaves for the next pass.
-(defn- wp-memo-entry [old rets rk seeds r cells]
-  (let [calls (nth r 2)
-        deps (cond-> (into (or (:deps old) (sorted-set)) (wp-call-keys calls))
-               rk (conj rk))]
-    {:deps deps
-     :vals (reduce (fn [m d] (assoc m d (get rets d))) {} deps)
-     :seeds seeds :ret (when rk (nth r 0)) :calls calls
-     :join-ops @(nth cells 0) :demotes @(nth cells 1)}))
 
 ;; one node's step of wp-pass. ctx is {:unit :spec :ptypes :rets}.
 (defn- wp-pass-node [ctx acc i node]
@@ -1752,21 +1626,6 @@
       (fn [acc [i node]] (wp-pass-node ctx acc i node))
       {:rets {} :ptypes (wp-empty-ptypes spec ks) :memo memo :walked 0 :skipped 0}
       (map-indexed vector nodes))))
-
-;; install the ctor ops the param fixpoint's last pass recorded for each node.
-;; A node's ops are from its last walk; a node the last pass skipped had its
-;; inputs unmoved since that walk, so the replay is exactly the accumulator an
-;; all-node pass would have left — but folded once, after convergence, instead
-;; of once per pass (the passes themselves no longer touch the accumulator, and
-;; nothing reads it until the outer field loop does).
-(defn- wp-replay-ctor-ops! [unit memo]
-  (reset! (:wp-field-joins unit) {})
-  (reset! (:wp-field-demote unit) #{})
-  (doseq [m memo]
-    (when m
-      (doseq [[vk fields ats] (:join-ops m)]
-        (swap! (:wp-field-joins unit) join-ctor-args vk fields ats))
-      (doseq [ck (:demotes m)] (swap! (:wp-field-demote unit) conj ck)))))
 
 ;; iterate ptypes/rets to a fixpoint with back-edge collection on or off. Returns
 ;; [converged? ptypes rets] so the caller can chain one phase into the next.
@@ -1825,19 +1684,6 @@
   (let [primed (wp-iterate unit nodes spec ks (wp-empty-ptypes spec ks) {} false)
         main (wp-iterate unit nodes spec ks (nth primed 1) (nth primed 2) true)]
     [(nth main 0) (nth main 1) (nth main 3)]))
-
-(defn- wp-pick-seeds
-  "def-key -> {param-name -> type} for each specializable def's params whose
-  converged type satisfies keep?."
-  [spec ks seed-ptypes keep?]
-  (reduce (fn [m k]
-            (let [s (get spec k)
-                  pm (reduce (fn [pm pr]
-                               (let [nm (nth pr 0) t (nth pr 1)]
-                                 (if (and t (keep? t)) (assoc pm nm t) pm)))
-                             {} (map vector (:params s) (get seed-ptypes k)))]
-              (if (seq pm) (assoc m k pm) m)))
-          {} ks))
 
 ;; One round of wp-infer!'s outer field-type loop: run the (converging) param
 ;; fixpoint with `ftypes` installed as the lean field types, then derive the field
