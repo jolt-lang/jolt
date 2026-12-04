@@ -97,6 +97,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A quoted deftype literal is the instance.** `'#user.T[1 2]` stayed the
+  list `(user/->T 1 2)`, so `(.-x '#user.T[1 2])` threw; #1983 fixed this for
+  records only. The reader now builds a deftype's positional literal when the
+  type is loaded, and the compiler re-emits the instance through `->T`, as the
+  JVM compiler re-emits an IType constant through its constructor.
+
+- **Syntax-quote leaves `..` and other `.`-leading names bare.** `` `(.. a b) ``
+  read as `(clojure.core/.. user/a user/b)` and `(macroexpand-1 '(.. x foo
+  bar))` showed a `clojure.core/..` head. Syntax-quote now follows
+  `LispReader`'s rule exactly: a name starting with `.` is quoted as written,
+  and a `Name.` constructor resolves only a class, so `` `String. `` is
+  `java.lang.String.` and `` `Rec. `` for a defrecord is `user.Rec.`, while
+  `` `foo. `` stays `foo.`. A class-qualified symbol qualifies its class the
+  same way: `` `Math/abs `` is `java.lang.Math/abs`.
+
 - **`dissoc` of an absent key on a record answers a new record.** It returned
   the record itself, where defrecord's `without` builds a new one, so
   `(identical? r (dissoc r :x))` was true. A plain deftype now throws

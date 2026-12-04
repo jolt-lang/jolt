@@ -307,6 +307,13 @@
   ;; and analyzes each method as the evaluator reaches it, after the type exists.
   ;; A vector or set template stays eager (the JVM applies vector/hash-set).
   {:suite "syntax-quote / ~@ is lazy" :label "a spliced lazy seq is not realized by building the template, only by walking to it" :expected "(quote [[] user/a [] 1 [1 2 3]])" :actual "(do (in-ns (quote user)) (let [log (atom []) f (fn [x] (swap! log conj x) x) form `(a b ~@(map f [1 2 3]) c)] [@log (first form) @log (nth form 2) @log]))" :portability :common}
+  {:suite "syntax-quote / dot names" :label "a .-leading symbol stays bare, the .. macro included" :expected "\"(.. user/a user/b)\"" :actual "(do (in-ns (quote user)) (pr-str `(.. a b)))" :portability :common}
+  {:suite "syntax-quote / dot names" :label "macroexpand-1 of .. leaves the .. head bare" :expected "\"(.. (. x foo) bar)\"" :actual "(pr-str (macroexpand-1 (quote (.. x foo bar))))" :portability :common}
+  {:suite "syntax-quote / dot names" :label "method, dot and unresolved ctor names stay bare" :expected "\"[.foo .. . foo. .-x java.util.Date.]\"" :actual "(do (in-ns (quote user)) (pr-str [`.foo `.. `. `foo. `.-x `java.util.Date.]))" :portability :common}
+  {:suite "syntax-quote / dot names" :label "a trailing-dot ctor resolves its class name" :expected "\"[java.lang.String. user.Sqdr.]\"" :actual "(load-string \"(in-ns 'user) (defrecord Sqdr [a]) (pr-str [`String. `Sqdr.])\")" :portability :common}
+  {:suite "syntax-quote / dot names" :label "read-string's syntax-quote leaves .. bare" :expected "(quote (quote ..))" :actual "(read-string \"`..\")" :portability :common}
+  {:suite "syntax-quote / classes" :label "a class-qualified symbol qualifies its class to the FQN" :expected "\"[java.lang.Math/abs java.lang.Thread/sleep java.lang.Integer/MAX_VALUE java.util.Date/from clojure.string/join]\"" :actual "(do (in-ns (quote user)) (pr-str [`Math/abs `Thread/sleep `Integer/MAX_VALUE `java.util.Date/from `clojure.string/join]))" :portability :common}
+  {:suite "syntax-quote / classes" :label "a macro's class-qualified call still compiles" :expected "[2 true]" :actual "(load-string \"(defmacro sqcq [x] `(Math/abs ~x)) [(sqcq -2) (= (quote java.lang.Math/abs) (first (macroexpand-1 (quote (sqcq 1)))))]\")" :portability :common}
   ;; Bounded on purpose: `(a ~@(range)) is the same claim, but an eager
   ;; regression would hang this gate instead of failing it. One chunk realized
   ;; is what taking three of a chunked map costs on either runtime.
@@ -7513,6 +7520,13 @@
   {:suite "reader / quoted record literal" :label "a macro's argument is the record" :expected "true" :actual "(load-string \"(defrecord QrlF [a]) (defmacro qrl-f [x] (record? x)) (qrl-f #user.QrlF{:a 1})\")" :portability :common}
   {:suite "reader / quoted record literal" :label "a macro may return a record value" :expected "true" :actual "(load-string \"(defrecord QrlG [a]) (defmacro qrl-g [] (->QrlG 2)) (= (->QrlG 2) (qrl-g))\")" :portability :common}
   {:suite "reader / quoted record literal" :label "a syntax-quoted literal is the record" :expected "true" :actual "(load-string \"(defrecord QrlH [a]) (= (->QrlH 1) `#user.QrlH{:a 1})\")" :portability :common}
+  {:suite "reader / quoted deftype literal" :label "a quoted #ns.Type[] deftype literal is the instance" :expected "1" :actual "(load-string \"(deftype QtlA [x y]) (.-x '#user.QtlA[1 2])\")" :portability :common}
+  {:suite "reader / quoted deftype literal" :label "a quoted deftype literal keeps its fields as data" :expected "[true (quote x)]" :actual "(load-string \"(deftype QtlB [x y]) (let [t '#user.QtlB[1 x]] [(instance? QtlB t) (.-y t)])\")" :portability :common}
+  {:suite "reader / quoted deftype literal" :label "a deftype literal inside a quoted collection is the instance" :expected "5" :actual "(load-string \"(deftype QtlC [x]) (.-x (first '[#user.QtlC[5]]))\")" :portability :common}
+  {:suite "reader / quoted deftype literal" :label "a quoted deftype literal is one constant per site" :expected "true" :actual "(load-string \"(deftype QtlD [x]) (let [f (fn [] '#user.QtlD[1])] (identical? (f) (f)))\")" :portability :common}
+  {:suite "reader / quoted deftype literal" :label "a syntax-quoted deftype literal is the instance" :expected "3" :actual "(load-string \"(deftype QtlE [x y]) (.-x `#user.QtlE[3 4])\")" :portability :common}
+  {:suite "reader / quoted deftype literal" :label "a macro's argument is the deftype instance" :expected "true" :actual "(load-string \"(deftype QtlF [x]) (defmacro qtl-f [t] (instance? QtlF t)) (qtl-f #user.QtlF[1])\")" :portability :common}
+  {:suite "reader / quoted deftype literal" :label "a deftype has no map literal form" :expected :throws :actual "(load-string \"(deftype QtlG [x]) (read-string \\\"#user.QtlG{:x 1}\\\")\")" :portability :common}
   {:suite "reader / qualified arrow call" :label "a qualified ->name call is a list, not a record ctor to apply" :expected "true" :actual "(= (list 'u/->long 1) (read-string \"(u/->long 1)\"))" :portability :common}
   {:suite "reader / qualified arrow call" :label "a qualified map->name call is a list too" :expected "true" :actual "(= (list 'u/map->Foo {:a 1}) (read-string \"(u/map->Foo {:a 1})\"))" :portability :common}
   {:suite "reader / EOF in unicode escape" :label "\\\\u with <4 hex digits throws" :expected :throws :actual "(read-string \"\\\"\\\\uD\\\"\")" :portability :common}
