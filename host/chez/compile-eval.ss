@@ -361,14 +361,15 @@
 ;; top-level form ran last — and WRITTEN, the form the user wrote (FORM, or the
 ;; macro call it was unrolled from), to name its fn by.
 (define (jolt-eval-with-source scm form written ns)
-  (let* ((bv (string->utf8 scm))
-         (name (jolt-register-eval-marker-table! scm (hc-form-position form) written ns))
-         (sfd (make-source-file-descriptor name (open-bytevector-input-port bv)))
+  ;; The descriptor takes its checksum from bytes, so it gets the UTF-8 of the
+  ;; text; the read takes the string itself. Annotation positions on a textual
+  ;; port count characters either way (and emitted text is ASCII), so they match
+  ;; what the marker table counts in scm; reading the string skips decoding the
+  ;; bytes back into the characters we started with.
+  (let* ((name (jolt-register-eval-marker-table! scm (hc-form-position form) written ns))
+         (sfd (make-source-file-descriptor name (open-bytevector-input-port (string->utf8 scm))))
          (ann (call-with-values
-               (lambda ()
-                 (get-datum/annotations
-                  (transcoded-port (open-bytevector-input-port bv) (native-transcoder))
-                  sfd 0))
+               (lambda () (get-datum/annotations (open-string-input-port scm) sfd 0))
                (lambda (a p) a))))
     (sa-profile-compile
      (lambda () (eval (jolt-defer-fn-inits ann) (interaction-environment))))))
