@@ -156,7 +156,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   channel throws `ClosedChannelException`, APPEND writes at the end and reports
   the size as its position, and a negative position is
   `IllegalArgumentException`, as on the JVM; a byte channel's `position` also
-  checks for a negative one now.
+  checks for a negative one now. Both channels are interruptible as the JDK's
+  are: an interrupt pending when a call starts, or arriving while a read or
+  write waits on a FIFO or socket, closes the channel and throws
+  `ClosedByInterruptException` with the interrupt status left set, for a
+  virtual thread too, and a close from another thread ends a waiting call with
+  `AsynchronousCloseException`. Such a wait used to hold the channel, so the
+  close hung behind it. A FIFO channel's position, positional reads and writes
+  and truncate are IOException "Illegal seek". A channel on a directory keeps
+  the position it is given instead of throwing. Exceptions and errors are
+  `java.io.Serializable` now, as `Throwable` is on the JVM.
 
 - **`cl-format` has `~P`, `~E`, `~G` and English `~R`.** Plural, exponential
   and general float directives were undefined, and `~R` / `~:R` without a
