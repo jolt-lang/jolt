@@ -1007,17 +1007,14 @@
     (cond (or (sb-tag? tag) (= :sb (:hint target))) :sb
           (or (sbuf-tag? tag) (= :sbuf (:hint target))) :sbuf)))
 
-;; The :host-call node for (.m target args*). A receiver of a known class
-;; resolves the method, and its primitive double or float result types the
-;; call: (.doubleValue ^Long x).
-(defn host-call-node [ctx hname raw target cls args casts env]
-  (let [node (cond-> {:op :host-call
-                      :method (subs hname 1)
-                      :target target
-                      :args args}
-               (str-target-type raw target) (assoc :target-type :str)
-               (kw-target-type raw target) (assoc :target-type :kw)
-               (sb-target-type raw target) (assoc :target-type (sb-target-type raw target))
-               cls (assoc :target-class cls)
-               casts (assoc :arg-casts casts))]
-    (if cls (stamp-prim-ret ctx node env) node)))
+;; The :host-call node for (.m target args*), before stamp-prim-ret types it.
+(defn host-call-node [hname raw target cls args casts]
+  (cond-> {:op :host-call
+           :method (subs hname 1)
+           :target target
+           :args args}
+    (str-target-type raw target) (assoc :target-type :str)
+    (kw-target-type raw target) (assoc :target-type :kw)
+    (sb-target-type raw target) (assoc :target-type (sb-target-type raw target))
+    cls (assoc :target-class cls)
+    casts (assoc :arg-casts casts)))

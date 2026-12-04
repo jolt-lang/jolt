@@ -1110,7 +1110,10 @@
       ;; an overload that answers differently from the method of that name on
       ;; some receiver (Map.forEach on a jolt map, an Iterable too)
       (invoke (var-ref "jolt.host" entry) (into [target] args))
-      (host-call-node ctx hname raw target cls args casts env))))
+      ;; a receiver of a known class resolves the method, and its primitive
+      ;; double or float result types the call: (.doubleValue ^Long x)
+      (let [node (host-call-node hname raw target cls args casts)]
+        (if cls (stamp-prim-ret ctx node env) node)))))
 
 ;; `(Class. args*)` and `(new Class args*)` -> a :host-new node carrying the class
 ;; token and the analyzed args. The Chez back end lowers it to a runtime
