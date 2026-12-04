@@ -116,6 +116,112 @@
               "(open-jar 1)")
        #t)
 
+;; --- member rows and method clauses ---------------------------------------------------
+;; Shake and answer the text of the runtime that survives, for row-level checks.
+(define (shaken-text runtime app)
+  (let ((rt (string-append dir "/runtime.ss")) (ap (string-append dir "/app.ss")))
+    (write-file! rt runtime)
+    (write-file! ap app)
+    (hdce-shake! rt (list ap))
+    (hdce-read-file rt)))
+(define (has? text sub)
+  (let ((n (string-length text)) (m (string-length sub)))
+    (let loop ((i 0))
+      (cond ((> (+ i m) n) #f)
+            ((string=? (substring text i (+ i m)) sub) #t)
+            (else (loop (+ i 1)))))))
+
+(define rtm (string-append
+             "(define (zclose s) 1)\n(define (zentries s) 2)\n"
+             "(register-host-methods! \"zip-file\" (list (cons \"close\" zclose) (cons \"entries\" zentries)))\n"
+             "(define (open-zip p) (make-jhost \"zip-file\" p))\n"))
+(check "a row whose method is called is kept"
+       (has? (shaken-text rtm "(open-zip 1) (host-call z \"close\")") "zclose") #t)
+(check "a row whose method is never spelled is dropped, with its procedure"
+       (has? (shaken-text rtm "(open-zip 1) (host-call z \"close\")") "zentries") #f)
+(check "a row with a computed name is kept"
+       (has? (shaken-text (string-append
+                           "(define (g s) 1)\n"
+                           "(register-host-methods! \"t\" (list (cons (string-append \"get\" \"X\") g) (cons \"y\" g)))\n"
+                           "(define (mk) (make-jhost \"t\" 0))\n")
+                          "(mk)")
+             "string-append")
+       #t)
+(check "a metadata registration spelling the name does not keep the row"
+       (has? (shaken-text (string-append rtm "(register-method-sig! \"zip-file\" \"entries\" #f '() #f)\n")
+                          "(open-zip 1) (f \"zip-file\")")
+             "zentries")
+       #f)
+
+(define rts (string-append
+             "(define (fdel p) 1)\n(define (fsize p) 2)\n"
+             "(register-class-statics! \"Files\" (list (cons \"delete\" fdel) (cons \"size\" fsize)))\n"))
+(check "a static row is kept by a static site"
+       (has? (shaken-text rts "(host-static-proc-site/i k \"Files\" \"size\" 1)") "fsize") #t)
+;; in the runtime: the app half is Clojure-emitted, and there any spelling may be
+;; a static site's
+(check "a static row is not kept by a runtime instance call of the same name"
+       (has? (shaken-text (string-append rts "(define (sb-del s) (host-call s \"delete\"))\n(sb-del 1)\n")
+                          "(host-static-proc-site/i k \"Files\" \"size\" 1)")
+             "fdel")
+       #f)
+(check "a runtime Files call by name keeps the static row"
+       (has? (shaken-text (string-append rts "(define (rm p) (nio-files-call \"delete\" p))\n")
+                          "(host-static-proc-site/i k \"Files\" \"size\" 1) (rm 1)")
+             "fdel")
+       #t)
+
+(define rtr (string-append
+             "(define (reflect-all c) 1)\n(define (cls-name c) 2)\n"
+             "(register-host-methods! \"class\" (list (cons \"getMethods\" reflect-all) (cons \"getName\" cls-name)))\n"
+             "(define (mk-class) (make-jhost \"class\" 0))\n"
+             "(define (multifn-get m) (dispatch m \"getMethods\"))\n"))
+(check "a runtime spelling of a reflection name does not keep the reflection row"
+       (has? (shaken-text rtr "(mk-class) (multifn-get 1)") "reflect-all") #f)
+(check "the program spelling a reflection name keeps every row"
+       (has? (shaken-text rtr "(mk-class) (call c \"getMethods\")") "cls-name") #t)
+
+(define rtc (string-append
+             "(define (re-replace s) 1)\n(define (str-len s) 2)\n"
+             "(define (string-arms method s)\n"
+             "  (cond ((string=? method \"length\") (str-len s))\n"
+             "        ((or (string=? method \"replaceAll\") (string=? method \"replaceFirst\")) (re-replace s))\n"
+             "        (else (miss s method))))\n"))
+(check "a method clause whose name is spelled is kept"
+       (has? (shaken-text rtc "(string-arms m s) (call s \"length\")") "str-len") #t)
+(check "a method clause whose names are never spelled is dropped, with what it calls"
+       (has? (shaken-text rtc "(string-arms m s) (call s \"length\")") "re-replace") #f)
+(check "a method clause is kept by any one of its names"
+       (has? (shaken-text rtc "(string-arms m s) (call s \"replaceFirst\")") "re-replace") #t)
+(check "the cond's other clauses stay"
+       (has? (shaken-text rtc "(string-arms m s)") "miss") #t)
+
+(check "the class list keeps every class registration"
+       (kept? 'register-class-statics!
+              (string-append rti "(define (jolt-class-names) 1)\n")
+              "(jolt-class-names)")
+       #t)
+
+(check "a method clause named like a reflection method follows the plain rule"
+       (has? (shaken-text (string-append
+                           "(define (mf-get m) 1)\n"
+                           "(define (multifn-arms method-name m) (cond ((string=? method-name \"getMethod\") (mf-get m)) (else 0)))\n"
+                           "(define (use m) (multifn-arms \"getMethod\" m))\n")
+                          "(use 1)")
+             "mf-get")
+       #t)
+(check "the app half is never deferred into (its text stays whole)"
+       (kept? 'helper "(define (helper) 1)\n"
+              "(define (arms method) (cond ((string=? method \"never\") (helper)) (else 0)))")
+       #t)
+(check "a data table of strings is not a member table"
+       (has? (shaken-text (string-append
+                           "(register-host-methods! \"t\" (list (cons \"a\" \"text/a\") (cons \"b\" \"text/b\")))\n"
+                           "(define (mk) (make-jhost \"t\" 0))\n")
+                          "(mk)")
+             "text/b")
+       #t)
+
 ;; --- refusal -----------------------------------------------------------------------
 (check "jolt.scheme/proc refuses the shake"
        (shake rt1 "(jolt-var \"jolt.host\" \"scheme-proc\")") 'refused)

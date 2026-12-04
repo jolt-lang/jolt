@@ -62,6 +62,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A program that resolves Scheme names at run time (`jolt.scheme/proc`) skips
   the step; `JOLT_NO_HOST_SHAKE=1` turns it off.
 
+- **Closed-world builds also drop host methods the program never names.**
+  The host shake now works per method. A row of a host class's method table, a
+  static member, or a method arm (`((string=? method "x") ...)`) is kept only
+  when some kept code spells that method's name. Static members need a static
+  call site, or a runtime call of that static by name. Reflection keeps every
+  row (`getMethods`, `invokeInstanceMethod`, the class list). The probe hello
+  world goes from 35.4MB to 33.8MB of static image, 44MB to 43MB resident, and
+  10.4MB to 9.9MB of binary.
+
 - **`FileChannel.force` on a fiber parks instead of holding its carrier.** The
   `fsync` runs on a helper thread while the fiber waits, so the fibers queued on
   the same carrier keep running. Made in place, an `fsync` of a few hundred

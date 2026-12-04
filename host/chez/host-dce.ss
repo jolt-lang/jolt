@@ -233,11 +233,16 @@
 ;; Runtime forms that reach the static/constructor tables by a literal class name
 ;; themselves (io.ss reads clojure.lang.RT's statics): their strings count as
 ;; interop references, like the Clojure side's.
-(define (hdce-interop-sym? s)
-  (or (memq s '(class-statics-tbl class-ctors-tbl))
-      (let ((n (symbol->string s)))
-        (or (and (fx>=? (string-length n) 11) (string=? (substring n 0 11) "host-static"))
-            (and (fx>=? (string-length n) 8) (string=? (substring n 0 8) "host-new"))))))
+;; The entry points by name, not a prefix: host-static-arity-rows is a TABLE
+;; spelling every static member jolt has, and counting it as a call site kept
+;; every static row.
+(define hdce-interop-syms
+  '(class-statics-tbl class-ctors-tbl
+    host-new host-new* host-new-ctor host-static-call host-static-ref host-static-ref*
+    host-static-resolve host-static-proc-site host-static-ref-site
+    host-static-proc-site/i host-static-ref-site/i host-new-site/i
+    nio-files-call nio-files-provider-call nio-provider-op))
+(define (hdce-interop-sym? s) (and (memq s hdce-interop-syms) #t))
 
 ;; Clojure vars are reached by NAME STRING, and the back end always spells a
 ;; reference with both halves in one call, (jolt-var "clojure.core" "intern"), so
@@ -266,6 +271,243 @@
       units)
     h))
 
+;; --- per-member tables ----------------------------------------------------------
+;; A kept registration keeps its tag's or class's whole member table, and each row
+;; names the procedure behind one method, usually a define of its own that holds
+;; the code: (register-host-methods! "zip-file" (list (cons "close" zfile-close)
+;; …)). A method is called by its name, which the call site spells as a string,
+;; (.close z) or (host-method-ref tag "close"), so a row is needed only when its
+;; name is: rows of a literal member table are deferred until their name turns up
+;; in kept code, and a kept registration that lost rows is re-emitted without
+;; them. A row whose name is computed, (cons (string-append "get" nm) …), is not
+;; a literal row and stays.
+;;
+;; Reflection answers rows whatever the program spells: getMethods lists them,
+;; getMethod and the Reflector look one up by a name built at run time. Every
+;; way to it is a row of its own, on the "class" tag or a reflection class's
+;; statics, named by a reflection method; such a row is kept only when
+;; Clojure-emitted code spells a reflection name, which keeps every row of every
+;; table (release-all). Not on a runtime spelling: "getMethod" there is
+;; MultiFn's, and keeping Class.getMethod on it reached the enumerator. The
+;; runtime's own enumerations (host-method-entries) only COPY a tag's rows to a
+;; derived tag at boot, and a copy of the surviving rows is what the derived
+;; tag's callers need — they spell the same names. The class list
+;; (jolt.host/class-names, all-classes) answers every class and tag
+;; registered, so reaching it keeps those registrations too. The
+;; class list also answers every class and tag registered, so it releases those
+;; registrations too.
+(define hdce-member-heads '(register-host-methods! derive-host-methods! register-class-statics!))
+(define hdce-release-syms '(jolt-class-names))
+(define hdce-release-all-units-syms '(jolt-class-names))
+(define hdce-reflect-names
+  '("getMethod" "getMethods" "getDeclaredMethod" "getDeclaredMethods"
+    "getField" "getFields" "getDeclaredField" "getDeclaredFields"
+    "invokeInstanceMethod" "invokeStaticMethod" "invokeNoArgInstanceMember"
+    "invokeInstanceMember" "getStaticField" "setStaticField" "class-names" "all-classes"))
+
+;; A row with a literal name whose value is code — a lambda, a procedure's name,
+;; a call that builds one. Not a string, number or quoted datum: a table of
+;; those is data keyed by a name (a content type, a charset, a format), and the
+;; name it is looked up by can be one a runtime value picks.
+(define (hdce-member-row? x)
+  (and (pair? x) (eq? (car x) 'cons) (list? x) (= (length x) 3) (string? (cadr x))
+       (let ((v (caddr x)))
+         (or (symbol? v) (and (pair? v) (not (memq (car v) '(quote quasiquote))))))))
+;; A list of (cons NAME PROC) rows, at least one with a literal name. A row
+;; whose name is computed is walked and kept like any other code.
+(define (hdce-member-table? x)
+  (and (pair? x) (eq? (car x) 'list) (list? (cdr x)) (pair? (cdr x))
+       (for-all (lambda (e) (and (pair? e) (eq? (car e) 'cons))) (cdr x))
+       (exists hdce-member-row? (cdr x))))
+;; Accumulators of member chunks: a variable a name-keyed table is loaded from,
+;; (for-each (lambda (p) (hashtable-set! H (car p) (cdr p))) (apply append
+;; (reverse ACC))), Files' statics being assembled that way across nio-file.ss.
+;; Set by hdce-shake! before marking.
+(define hdce-member-accums '())
+(define (hdce-find-member-accums datums)
+  (let ((acc '()))
+    (for-each
+      (lambda (d)
+        (let walk ((x d))
+          (when (pair? x)
+            (when (and (eq? (car x) 'for-each) (list? x) (= (length x) 3)
+                       (let ((f (cadr x)))
+                         (and (pair? f) (eq? (car f) 'lambda) (equal? (cadr f) '(p))
+                              (list? f) (= (length f) 3)
+                              (let ((b (caddr f)))
+                                (and (pair? b) (eq? (car b) 'hashtable-set!) (list? b) (= (length b) 4)
+                                     (equal? (caddr b) '(car p)) (equal? (cadddr b) '(cdr p))))))
+                       (let ((l (caddr x)))
+                         (and (pair? l) (eq? (car l) 'apply) (list? l) (= (length l) 3)
+                              (eq? (cadr l) 'append))))
+              (let ((a (caddr (caddr x))))
+                (cond ((symbol? a) (set! acc (cons a acc)))
+                      ((and (pair? a) (eq? (car a) 'reverse) (pair? (cdr a)) (symbol? (cadr a)))
+                       (set! acc (cons (cadr a) acc))))))
+            (walk (car x)) (walk (cdr x)))))
+      datums)
+    acc))
+
+;; Defines of member rows loaded into a name-keyed member table elsewhere,
+;; (for-each (lambda (p) (hashtable-set! TABLE (car p) (cdr p))) VAR). Named
+;; tables only, with whether their members are static: the same load shape fills
+;; tables keyed by class name (class-hint-table), whose rows a runtime-computed
+;; name looks up and which must stay whole.
+(define hdce-member-load-tables '((nio-files-table . #t) (jbd-instance-tbl . #f)))
+(define hdce-member-defines '())   ; ((var . static?) …), set by hdce-shake!
+(define (hdce-find-member-defines datums)
+  (let ((acc '()))
+    (for-each
+      (lambda (d)
+        (let walk ((x d))
+          (when (pair? x)
+            (when (and (eq? (car x) 'for-each) (list? x) (= (length x) 3) (symbol? (caddr x))
+                       (let ((f (cadr x)))
+                         (and (pair? f) (eq? (car f) 'lambda) (list? f) (= (length f) 3)
+                              (equal? (cadr f) '(p))
+                              (let ((b (caddr f)))
+                                (and (pair? b) (eq? (car b) 'hashtable-set!) (list? b) (= (length b) 4)
+                                     (assq (cadr b) hdce-member-load-tables)
+                                     (equal? (caddr b) '(car p)) (equal? (cadddr b) '(cdr p)))))))
+              (set! acc (cons (cons (caddr x) (cdr (assq (cadr (caddr (cadr x))) hdce-member-load-tables)))
+                              acc)))
+            (walk (car x)) (walk (cdr x)))))
+      datums)
+    acc))
+(define (hdce-member-define? form)
+  (and (pair? form) (eq? (car form) 'define) (list? form) (= (length form) 3)
+       (symbol? (cadr form)) (assq (cadr form) hdce-member-defines)
+       (hdce-member-table? (caddr form))))
+
+;; Where a member table's rows go. A registration; or a let that binds tables
+;; and only hands them to a registration, to a for-each registering them under
+;; several tags, (for-each (lambda (t) (register-host-methods! t rows)) tags), or
+;; to a member accumulator, (set! ACC (cons rows ACC)).
+(define (hdce-member-sink? f vars)
+  (and (pair? f)
+       (or (memq (car f) hdce-member-heads)
+           (and (eq? (car f) 'for-each) (list? f) (= (length f) 3)
+                (let ((l (cadr f)))
+                  (and (pair? l) (eq? (car l) 'lambda) (list? l) (= (length l) 3)
+                       (pair? (cadr l)) (null? (cdadr l))
+                       (pair? (caddr l)) (memq (car (caddr l)) hdce-member-heads))))
+           (and (eq? (car f) 'set!) (list? f) (= (length f) 3)
+                (memq (cadr f) hdce-member-accums)
+                (let ((v (caddr f)))
+                  (and (pair? v) (eq? (car v) 'cons) (list? v) (= (length v) 3)
+                       (memq (cadr v) vars) (eq? (caddr v) (cadr f))))))))
+(define (hdce-member-form? form)
+  (and (pair? form)
+       (or (memq (car form) hdce-member-heads)
+           (hdce-member-define? form)
+           ;; (set! ACC (cons (list (cons "name" proc) …) ACC))
+           (and (eq? (car form) 'set!) (list? form) (= (length form) 3)
+                (memq (cadr form) hdce-member-accums)
+                (let ((v (caddr form)))
+                  (and (pair? v) (eq? (car v) 'cons) (list? v) (= (length v) 3)
+                       (hdce-member-table? (cadr v)) (eq? (caddr v) (cadr form)))))
+           (and (memq (car form) '(let let*)) (list? form) (>= (length form) 3)
+                (list? (cadr form))
+                (let ((vars (map (lambda (b) (and (pair? b) (car b))) (cadr form))))
+                  (for-all (lambda (f) (hdce-member-sink? f vars)) (cddr form)))))))
+
+;; Are FORM's rows a class's STATIC members? Then, like the class-level interop
+;; registrations, a row is needed only when Clojure-emitted code spells its name
+;; (a static site, (host-static-proc-site/i k "Files" "delete" 1)) or a runtime
+;; form that calls statics by name does ((nio-files-call "delete" …)): not on any
+;; string, since "delete", "get", "size" are instance methods everywhere. The
+;; member accumulators assemble Files' statics.
+(define (hdce-static-member-form? form)
+  (if (hdce-member-define? form)
+      (cdr (assq (cadr form) hdce-member-defines))
+      (hdce-static-member-form?* form)))
+(define (hdce-static-member-form?* form)
+  (let has? ((x form))
+    (and (pair? x)
+         (or (eq? (car x) 'register-class-statics!)
+             (and (eq? (car x) 'set!) (pair? (cdr x)) (memq (cadr x) hdce-member-accums) #t)
+             (has? (car x)) (has? (cdr x))))))
+
+;; The same rule for the dispatchers that ARE code: a method arm written as a
+;; cond on the method's name, ((string=? method "matches") …), one clause per
+;; method, String's arms among them (and with them the regex engine). A clause
+;; whose test only compares the dispatch variable with literal names is needed
+;; only when one of its names is spelled. By the variable's name: method,
+;; method-name and mname are what jolt's host dispatch calls the name it was
+;; handed; name, nm and k also name fields, charsets and keys, which a runtime
+;; value can pick.
+(define hdce-method-vars '(method method-name mname))
+(define (hdce-name-test x)          ; the literal names X tests, or #f
+  (and (pair? x) (list? x)
+       (case (car x)
+         ((string=? equal?)
+          (and (= (length x) 3) (memq (cadr x) hdce-method-vars) (string? (caddr x))
+               (list (caddr x))))
+         ((or)
+          (and (pair? (cdr x))
+               (let loop ((ts (cdr x)) (acc '()))
+                 (if (null? ts) acc
+                     (let ((n (hdce-name-test (car ts)))) (and n (loop (cdr ts) (append n acc))))))))
+         (else #f))))
+(define (hdce-method-clause? c)
+  (and (pair? c) (hdce-name-test (car c)) #t))
+(define (hdce-method-cond? x)
+  (and (pair? x) (eq? (car x) 'cond) (list? (cdr x)) (exists hdce-method-clause? (cdr x))))
+
+;; hdce-collect!, but each literal member row of a registration, and each method
+;; clause of a cond, goes to DEFER! as (names expr) instead of being walked.
+;; The app half is never rewritten, so nothing in it may be deferred: its text
+;; stays whole and every reference in it has to be walked.
+(define (hdce-collect-app! x syms strs defer!) (hdce-collect! x syms strs))
+(define (hdce-collect-deferring! x syms strs defer!)
+  (let ((members? (hdce-member-form? x)))
+    (let walk ((x x))
+      (cond ((and members? (hdce-member-table? x))
+             (for-each (lambda (row)
+                         (if (hdce-member-row? row)
+                             (defer! (list (cadr row)) (caddr row) #f)
+                             (walk row)))
+                       (cdr x)))
+            ((hdce-method-cond? x)
+             (for-each (lambda (c)
+                         (if (hdce-method-clause? c)
+                             (defer! (hdce-name-test (car c)) (cdr c) #t)
+                             (walk c)))
+                       (cdr x)))
+            ((pair? x) (walk (car x)) (walk (cdr x)))
+            ((symbol? x) (hashtable-set! syms x #t))
+            ((string? x) (hashtable-set! strs x #t))
+            ((vector? x) (vector-for-each walk x))
+            (else #f)))))
+
+;; X without the member rows and method clauses KEEP? refuses (KEEP? takes the
+;; names and whether it is a clause).
+(define (hdce-filter-members x keep? members?)
+  (let f ((x x))
+    (cond ((and members? (hdce-member-table? x))
+           (cons 'list (map f (filter (lambda (row) (or (not (hdce-member-row? row))
+                                                        (keep? (list (cadr row)) #f)))
+                                      (cdr x)))))
+          ((hdce-method-cond? x)
+           (cons 'cond (map f (filter (lambda (c) (or (not (hdce-method-clause? c))
+                                                      (keep? (hdce-name-test (car c)) #t)))
+                                      (cdr x)))))
+          ((pair? x) (cons (f (car x)) (f (cdr x))))
+          (else x))))
+(define (hdce-drops-members? x keep? members?)
+  (let d ((x x))
+    (cond ((and members? (hdce-member-table? x))
+           (or (exists (lambda (row) (and (hdce-member-row? row) (not (keep? (list (cadr row)) #f))))
+                       (cdr x))
+               (exists d (cdr x))))
+          ((hdce-method-cond? x)
+           (or (exists (lambda (c) (and (hdce-method-clause? c)
+                                        (not (keep? (hdce-name-test (car c)) #t))))
+                       (cdr x))
+               (exists d (cdr x))))
+          ((pair? x) (or (d (car x)) (d (cdr x))))
+          (else #f))))
+
 ;; Mark the reachable units. ROOT-DATUMS are the app half's forms (every symbol
 ;; and string in them is a reference, and an interop one). CORE? says whether a
 ;; runtime unit is part of the spliced clojure.core: Clojure-emitted, so its
@@ -284,8 +526,22 @@
         (seen-sym (make-eq-hashtable))
         (seen-str (make-hashtable string-hash string=?))
         (seen-iop (make-hashtable string-hash string=?))
-        (queue '()))                                      ; (interop? . datum)
+        (deferred (make-hashtable string-hash string=?))  ; member name -> queue entries
+        (deferred-static (make-hashtable string-hash string=?)) ; static member rows
+        (seen-static (make-hashtable string-hash string=?)) ; names an interop site spells
+        (seen-method (make-hashtable string-hash string=?)) ; names code (not metadata) spells
+        (all-members? #f)                                 ; an enumeration was reached
+        (queue '()))                                      ; #(interop? datum unit)
     (define (index! tbl k u) (hashtable-update! tbl k (lambda (l) (cons u l)) '()))
+;; A ROW named by a reflection method waits for release-all; a method CLAUSE
+    ;; of the same name is an ordinary arm (MultiFn's getMethod) and follows the
+    ;; plain rule.
+    (define (keep-row? names static? clause?)
+      (or all-members?
+          (exists (lambda (n)
+                    (and (hashtable-ref (if static? seen-static seen-method) n #f)
+                         (or clause? (not (member n hdce-reflect-names)))))
+                  names)))
     (for-each
       (lambda (u)
         (case (hdce-unit-kind u)
@@ -303,16 +559,52 @@
                          (when (and hdce-trace (not (hdce-unit-kept? u)))
                            (hashtable-set! hdce-trace u (cons cur ref)))
                          (keep! u)))
+             (release-all! (lambda ()
+                             (when (and hdce-trace (not all-members?))
+                               (hashtable-set! hdce-trace 'release-all cur))
+                             (unless all-members?
+                               (set! all-members? #t)
+                               (vector-for-each (lambda (l) (set! queue (append l queue)))
+                                                (hashtable-values deferred))
+                               (vector-for-each (lambda (l) (set! queue (append l queue)))
+                                                (hashtable-values deferred-static))
+                               (hashtable-clear! deferred)
+                               (hashtable-clear! deferred-static))))
              (sym! (lambda (s)
                      (unless (hashtable-ref seen-sym s #f)
                        (hashtable-set! seen-sym s #t)
+                       (when (memq s hdce-release-syms)
+                         (when (and hdce-trace (not all-members?)) (hashtable-set! hdce-trace 'release-why s))
+                         (release-all!))
+                       (when (memq s hdce-release-all-units-syms)
+                         (for-each (lambda (u) (when (memq (hdce-unit-kind u) '(interop tag))
+                                                 (keep-by! u s)))
+                                   units))
                        (for-each (lambda (u) (keep-by! u s)) (hashtable-ref by-name s '())))))
              (str! (lambda (s)
                      (unless (hashtable-ref seen-str s #f)
                        (hashtable-set! seen-str s #t)
                        (for-each (lambda (u) (keep-by! u s)) (hashtable-ref by-key s '()))
                        (sym! (string->symbol s)))))
+             ;; a method name spelled by code: releases the rows and clauses
+             ;; filed under it
+             (meth! (lambda (s)
+                      (unless (hashtable-ref seen-method s #f)
+                        (hashtable-set! seen-method s #t)
+                        (when hdce-trace (hashtable-set! hdce-trace (string->symbol (string-append "method:" s)) cur))
+                        (let ((rows (hashtable-ref deferred s '())))
+                          (unless (null? rows)
+                            (hashtable-delete! deferred s)
+                            (set! queue (append rows queue)))))))
              (iop! (lambda (s)
+                     (unless (hashtable-ref seen-static s #f)
+                       (hashtable-set! seen-static s #t)
+                       (when hdce-trace (hashtable-set! hdce-trace (string->symbol (string-append "static:" s)) cur))
+                       (unless (member s hdce-reflect-names)
+                         (let ((rows (hashtable-ref deferred-static s '())))
+                           (unless (null? rows)
+                             (hashtable-delete! deferred-static s)
+                             (set! queue (append rows queue))))))
                      (let ((k (hdce-short-name s)))
                        (unless (hashtable-ref seen-iop k #f)
                          (hashtable-set! seen-iop k #t)
@@ -325,10 +617,36 @@
             (set! queue (cdr queue))
             (set! cur (vector-ref x 2))
             (let ((syms (make-eq-hashtable)) (strs (make-hashtable string-hash string=?)))
-              (hdce-collect! (vector-ref x 1) syms strs)
+              ((if (vector? (vector-ref x 2)) hdce-collect-deferring! hdce-collect-app!)
+                (vector-ref x 1) syms strs
+                (lambda (names expr clause?)
+                  (let ((e (vector (vector-ref x 0) expr (vector-ref x 2)))
+                        (static? (and (not clause?) (hdce-static-member-form? (vector-ref x 1))))
+                        (reflect? (and (not clause?)
+                                       (exists (lambda (n) (member n hdce-reflect-names)) names))))
+                    (cond ((or all-members? (keep-row? names static? clause?))
+                           (set! queue (cons e queue)))
+                          ;; a reflection row waits for release-all alone
+                          (reflect?
+                           (hashtable-update! deferred "\x0;reflect" (lambda (l) (cons e l)) '()))
+                          (else
+                           ;; filed under every name; whichever turns up first
+                           ;; releases it (a released entry walks once more at
+                           ;; worst, which adds nothing)
+                           (for-each (lambda (n)
+                                       (hashtable-update! (if static? deferred-static deferred) n
+                                                          (lambda (l) (cons e l)) '()))
+                                     names))))))
               (let ((sv (hashtable-keys syms)) (tv (hashtable-keys strs)))
                 (vector-for-each sym! sv)
                 (vector-for-each str! tv)
+                ;; A gated registration is metadata about a class — its method
+                ;; signatures, its supertypes, a table row — and naming a method
+                ;; there calls nothing: String's signature rows spell
+                ;; "replaceAll", which kept the regex engine for every program.
+                (unless (and (vector? (vector-ref x 2)) (eq? (hdce-unit-kind (vector-ref x 2)) 'gated)
+                             (eq? (vector-ref x 1) (hdce-unit-form (vector-ref x 2))))
+                  (vector-for-each meth! tv))
                 (when (exists (lambda (y) (hashtable-ref tag-syms y #f)) (vector->list sv))
                   (vector-for-each
                     (lambda (t)
@@ -349,8 +667,15 @@
                                 (hashtable-ref by-var t '())))
                     tv))
                 (when (or (vector-ref x 0) (exists hdce-interop-sym? (vector->list sv)))
-                  (vector-for-each iop! tv)))))
-          (loop))))))
+                  (vector-for-each iop! tv))
+                ;; a reflection call the PROGRAM makes; the runtime spells these
+                ;; names as ordinary methods too (MultiFn.getMethod)
+                (when (and (vector-ref x 0) (exists (lambda (n) (hashtable-ref strs n #f)) hdce-reflect-names))
+                  (when (and hdce-trace (not all-members?)) (hashtable-set! hdce-trace 'release-why 'reflect-name))
+                  (release-all!)))))
+          (loop)))
+      ;; which member rows and clauses survive
+      keep-row?)))
 
 ;; The run-time lookups by a name the graph cannot see. jolt.scheme/proc
 ;; resolves any top-level Scheme binding from a string: refuse outright.
@@ -385,6 +710,19 @@
   (let ((p (open-input-file path)))
     (let ((s (get-string-all p))) (close-port p) (if (eof-object? s) "" s))))
 
+;; A re-emitted form, as Chez reads it back: #3%car reads as ($primitive 3 car)
+;; and writes as #3%car, quote forms as 'x. Fresh line before and after, so it
+;; cannot run into a neighbour's trailing comment.
+(define (hdce-write-datum d)
+  (let-values (((port get) (open-string-output-port)))
+    (parameterize ((print-graph #f) (print-gensym #t) (print-radix 10)
+                   (print-level #f) (print-length #f) (print-vector-length #f)
+                   (print-brackets #f))
+      (put-string port "\n")
+      (write d port)
+      (put-string port "\n"))
+    (get)))
+
 ;; Shake RT-PATH in place against the app half in APP-PATHS. Answers
 ;; (kept-units total-units kept-bytes total-bytes), or #f when it refused.
 (define (hdce-shake! rt-path app-paths)
@@ -394,11 +732,15 @@
     (if (hdce-refuses? app-strs)
         #f
         (let* ((src (hdce-read-file rt-path))
-               (units (map (lambda (f) (apply hdce-unit f)) (hdce-read-forms src)))
+               (forms (hdce-read-forms src))
+               (_ (set! hdce-member-accums (hdce-find-member-accums (map car forms))))
+               (_ (set! hdce-member-defines (hdce-find-member-defines (map car forms))))
+               (units (map (lambda (f) (apply hdce-unit f)) forms))
                (core (hdce-core-region units))
                (all? (hdce-all-interop? app-strs)))
-          (hdce-mark! units app-datums
-                      (lambda (u) (or all? (hashtable-ref core u #f))))
+          (define keep-row?
+            (hdce-mark! units app-datums
+                        (lambda (u) (or all? (hashtable-ref core u #f)))))
           (let ((out (open-output-file rt-path 'replace)))
             (let loop ((us units) (k 0) (kb 0))
               (if (null? us)
@@ -408,7 +750,14 @@
                     (list k (length units) kb (string-length src)))
                   (let ((u (car us)))
                     (if (hdce-unit-kept? u)
-                        (let ((text (substring src (vector-ref u 2) (vector-ref u 3))))
+                        (let* ((f (hdce-unit-form u))
+                               (members? (hdce-member-form? f))
+                               (keep? (let ((static? (and members? (hdce-static-member-form? f))))
+                                        (lambda (names clause?)
+                                          (keep-row? names (and (not clause?) static?) clause?))))
+                               (text (if (hdce-drops-members? f keep? members?)
+                                         (hdce-write-datum (hdce-filter-members f keep? members?))
+                                         (substring src (vector-ref u 2) (vector-ref u 3)))))
                           (put-string out text)
                           (loop (cdr us) (+ k 1) (+ kb (string-length text))))
                         ;; a dropped form leaves its trailing newline so the
