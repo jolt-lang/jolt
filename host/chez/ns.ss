@@ -361,8 +361,24 @@
 ;; Target + opts both come from parse-libspec above, the single spec->target+opts
 ;; parser this, chez-register-spec! and ce-scan-requires! (compile-eval.ss) all
 ;; route through.
+;;
+;; Several unloaded targets may first be loaded in parallel (ns-preload-targets!,
+;; installed by loader.ss). The loop below still visits every target in source
+;; order and finds those already loaded. When one FAILED in the preload, the
+;; answer is (target . thunk): the loop calls THUNK on reaching that target in
+;; place of loading it again, and THUNK raises what the load raised.
 (define (ns-load+register specs force-named? use?)
-  (when (and ns-preload-targets! (not force-named?) (pair? specs))
+  (let ((failed (ns-preload specs force-named? use?)))
+    (for-each
+      (lambda (s0)
+        (for-each
+          (lambda (s)
+            (ns-load+register-1 s force-named? use? failed))
+          (expand-libspec s0)))
+      specs)))
+
+(define (ns-preload specs force-named? use?)
+  (and ns-preload-targets! (not force-named?) (pair? specs)
     (let ((targets
            (let loop-outer ((xs specs) (acc '()))
              (if (null? xs)
@@ -381,43 +397,41 @@
                                      (if (and target (not alias-only?) (not (member target acc)))
                                          (cons target acc)
                                          acc)))))))))
-      (when (and (pair? targets) (pair? (cdr targets)))
-        (ns-preload-targets! targets))))
-  (for-each
-    (lambda (s0)
-      (for-each
-        (lambda (s)
-          (let* ((parsed (parse-libspec s))
-                 (target (and parsed (car parsed)))
-                 (opt-names (if parsed (map car (cdr parsed)) '()))
-                 ;; :as-alias establishes the alias WITHOUT loading the target — for
-                 ;; a namespace that may not exist yet, or exists only to qualify
-                 ;; keywords. clojure.core's load-lib picks the loader with
-                 ;; `need-ns (or as use)`, falling to (create-ns lib) when the spec
-                 ;; is :as-alias and neither — so a spec that also carries :as, or
-                 ;; that arrives through `use`, still loads.
-                 (alias-only? (and target
-                                   (member "as-alias" opt-names)
-                                   (not (member "as" opt-names))
-                                   (not use?))))
-            (cond
-              ((not target) #f)
-              (alias-only? (intern-ns! target))   ; create-ns, without loading
-              ((not ns-load-target!) #f)          ; no loader here — aliases only
-              (else (ns-load-target! target force-named?)))
-            (chez-register-spec! (chez-current-ns) s)
-            (when (and use? target
-                       (not (or (member "only" opt-names) (member "refer" opt-names))))
-              (chez-register-refer-all! (chez-current-ns) target)
-              ;; [ns :exclude [names]] — the excluded names stay OUT of the
-              ;; refer-all set (load-lib applies the same filter to its refer).
-              (let ((excl (assoc "exclude" (cdr parsed))))
-                (when excl
-                  (chez-register-refer-all-excludes!
-                    (chez-current-ns) target
-                    (map symbol-t-name (filter symbol-t? (seq->list (cdr excl))))))))))
-        (expand-libspec s0)))
-    specs))
+      (and (pair? targets) (pair? (cdr targets))
+           (let ((failed (ns-preload-targets! targets)))
+             (and (pair? failed) failed))))))
+
+(define (ns-load+register-1 s force-named? use? failed)
+  (let* ((parsed (parse-libspec s))
+         (target (and parsed (car parsed)))
+         (opt-names (if parsed (map car (cdr parsed)) '()))
+         ;; :as-alias establishes the alias WITHOUT loading the target — for
+         ;; a namespace that may not exist yet, or exists only to qualify
+         ;; keywords. clojure.core's load-lib picks the loader with
+         ;; `need-ns (or as use)`, falling to (create-ns lib) when the spec
+         ;; is :as-alias and neither — so a spec that also carries :as, or
+         ;; that arrives through `use`, still loads.
+         (alias-only? (and target
+                           (member "as-alias" opt-names)
+                           (not (member "as" opt-names))
+                           (not use?))))
+    (cond
+      ((not target) #f)
+      (alias-only? (intern-ns! target))   ; create-ns, without loading
+      ((not ns-load-target!) #f)          ; no loader here — aliases only
+      ((and failed (string=? (car failed) target)) ((cdr failed)))
+      (else (ns-load-target! target force-named?)))
+    (chez-register-spec! (chez-current-ns) s)
+    (when (and use? target
+               (not (or (member "only" opt-names) (member "refer" opt-names))))
+      (chez-register-refer-all! (chez-current-ns) target)
+      ;; [ns :exclude [names]] — the excluded names stay OUT of the
+      ;; refer-all set (load-lib applies the same filter to its refer).
+      (let ((excl (assoc "exclude" (cdr parsed))))
+        (when excl
+          (chez-register-refer-all-excludes!
+            (chez-current-ns) target
+            (map symbol-t-name (filter symbol-t? (seq->list (cdr excl))))))))))
 
 (define (ns-require+use specs use?)
   (let* ((flags (ns-flag-names specs))

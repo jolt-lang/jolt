@@ -3425,6 +3425,14 @@
 ")))
       (hashtable-keys ldr-waiting))
     (vector-for-each
+      (lambda (ctx)
+        (set! out (string-append out "  " (ldr-ctx-str ctx) " waits for "
+                                 (number->string
+                                   (length (ldr-pg-workers (hashtable-ref ldr-par-joins ctx #f))))
+                                 " parallel require worker(s)
+")))
+      (hashtable-keys ldr-par-joins))
+    (vector-for-each
       (lambda (ns)
         (set! out (string-append out "  " (number->string
                                             (length (hashtable-ref ldr-fiber-waiters ns '())))
@@ -3515,20 +3523,230 @@
 ;; future that reaches one of the provider's classes, the JVM's
 ;; class-initialization deadlock. Each edge is #(context text ns): TEXT for the
 ;; message, NS when the edge is a wait on a load (#f for a blocked-on edge).
+;;
+;; A third kind leaves a context that is waiting for the workers of a parallel
+;; preload it started (ldr-par-joins, below): one edge to each worker still
+;; running, NS the symbol join. It needs all of them, so a path back to ME
+;; through any one is a cycle, and the walk is a search rather than a chain.
 ;; Call with ldr-load-mu HELD.
 (define (ldr-wait-walk t me acc)
-  (let loop ((t t) (n 0) (acc acc))
-    (and (fx< n 256)
-         (let ((w (hashtable-ref ldr-waiting t #f)))
-           (if w
-               (let ((o (hashtable-ref ldr-loading w #f))
-                     (acc (cons (vector t w w) acc)))
-                 (and o (if (eqv? o me) (reverse acc) (loop o (fx+ n 1) acc))))
-               (let* ((obj (jolt-blocked-on-ref t))
-                      (r (and obj (jolt-block-releaser obj))))
-                 (and r
-                      (let ((acc (cons (vector t (ldr-blocked-text r) #f) acc)))
-                        (if (eqv? (car r) me) (reverse acc) (loop (car r) (fx+ n 1) acc))))))))))
+  (let ((seen '()) (budget 256))
+    (let walk ((t t) (acc acc))
+      (and (fx> budget 0)
+           (not (memv t seen))
+           (let ((step (lambda (next edge)
+                         (let ((acc (cons edge acc)))
+                           (if (eqv? next me) (reverse acc) (walk next acc))))))
+             (set! budget (fx- budget 1))
+             (set! seen (cons t seen))
+             (or (let* ((w (hashtable-ref ldr-waiting t #f))
+                        (o (and w (hashtable-ref ldr-loading w #f))))
+                   (and o (step o (vector t w w))))
+                 (let* ((obj (jolt-blocked-on-ref t))
+                        (r (and obj (jolt-block-releaser obj))))
+                   (and r (step (car r) (vector t (ldr-blocked-text r) #f))))
+                 (let ((g (hashtable-ref ldr-par-joins t #f)))
+                   (and g (exists (lambda (w) (step w (vector t (ldr-par-join-text w) 'join)))
+                                  (ldr-pg-workers g))))))))))
+
+;; --- parallel preload: who is loading for whom --------------------------------
+;; ldr-preload-targets! (below) loads the targets of one require on the calling
+;; thread and on worker threads. One thread doing that work sequentially would
+;; hold every one of those loads on ONE stack, and a require that reached back
+;; into the stack would be step 3, complete normally. Spread over threads the
+;; same require meets a claim another thread holds and waits, on a thread that
+;; is itself waiting for the waiter: the caller for its workers, or a sibling
+;; for the namespace this thread is loading. These tables say which threads are
+;; one such family, so those waits are answered as the one stack would have
+;; answered them instead of standing until the watchdog.
+;;
+;; A GROUP is one preload: #(caller frozen parent workers root turn started low).
+;;   caller   the context that called require and waits for the workers
+;;   frozen   the namespaces CALLER was loading when the preload began. They are
+;;            on its stack beneath the require, so they cannot move until the
+;;            preload returns, and to anything the preload loads they are what
+;;            they would be on one stack: in progress by "this thread".
+;;   parent   CALLER's own seat when the preload began, #f for a caller that is
+;;            no group's member (nested preloads: a target's ns form fans out)
+;;   workers  the forked workers still running
+;;   root     the outermost group of the family
+;;   turn, started, low   the order targets start in (ldr-par-await-turn!)
+;; A SEAT is a thread's place in a group while it loads that group's targets:
+;; #(group idx entered?), IDX the source-order index of the target it is on.
+;; The caller has one too while it takes its share of the targets.
+;; All of it is read and written under ldr-load-mu.
+(define ldr-par-seats (make-eqv-hashtable))   ; context -> seat
+(define ldr-par-joins (make-eqv-hashtable))   ; context -> group whose workers it waits for
+(define (ldr-pg-caller g) (vector-ref g 0))
+(define (ldr-pg-frozen g) (vector-ref g 1))
+(define (ldr-pg-parent g) (vector-ref g 2))
+(define (ldr-pg-workers g) (vector-ref g 3))
+(define (ldr-pg-workers-set! g ws) (vector-set! g 3 ws))
+(define (ldr-pg-root g) (or (vector-ref g 4) g))
+(define (ldr-pg-turn g) (vector-ref g 5))
+(define (ldr-pg-started g) (vector-ref g 6))
+(define (ldr-pg-low g) (vector-ref g 7))
+(define (ldr-ps-group s) (vector-ref s 0))
+(define (ldr-ps-idx s) (vector-ref s 1))
+(define (ldr-par-join-text w)
+  (string-append "its parallel require worker (" (ldr-ctx-str w) ")"))
+
+;; under ldr-load-mu: the group for a preload of M targets ME is about to start
+(define (ldr-par-make-group me m)
+  (let ((parent (hashtable-ref ldr-par-seats me #f))
+        (frozen '()))
+    (vector-for-each
+      (lambda (ns) (when (eqv? (hashtable-ref ldr-loading ns #f) me) (set! frozen (cons ns frozen))))
+      (hashtable-keys ldr-loading))
+    (vector me frozen parent '() (and parent (ldr-pg-root (ldr-ps-group parent)))
+            (make-condition) (make-vector m #f) 0)))
+
+;; Take a seat in G and answer (seat . the seat this context had before); a
+;; forked worker (WORKER? true) is also entered in G's worker list.
+(define (ldr-par-seat-enter! g worker?)
+  (let ((me (ldr-load-ctx)))
+    (jolt-with-mutex ldr-load-mu
+      (let ((prev (hashtable-ref ldr-par-seats me #f))
+            (seat (vector g 0 #t)))
+        (hashtable-set! ldr-par-seats me seat)
+        (when worker? (ldr-pg-workers-set! g (cons me (ldr-pg-workers g))))
+        (cons seat prev)))))
+(define (ldr-par-seat-leave! g entered)
+  (let ((me (ldr-load-ctx)))
+    (jolt-with-mutex ldr-load-mu
+      (if (cdr entered)
+          (hashtable-set! ldr-par-seats me (cdr entered))
+          (hashtable-delete! ldr-par-seats me))
+      (ldr-pg-workers-set! g (remv me (ldr-pg-workers g))))))
+(define (ldr-par-seat-idx-set! seat i)
+  (jolt-with-mutex ldr-load-mu (vector-set! seat 1 i) (vector-set! seat 2 #f)))
+
+;; TARGETS START IN SOURCE ORDER. They are handed out in that order, but a
+;; thread that has been handed one still has to look at it (aot-probe-hit?
+;; hashes the source) before it claims the load, and in that gap a thread on a
+;; LATER target can reach a require of this one and claim it for itself,
+;; underneath its own. With no require cycle that is only a different thread
+;; doing the load. With one it moves the point the cycle is entered at: one
+;; thread enters at the earlier target, and the later one then finds it part
+;; loaded; entered from the later target, the earlier one runs to its end
+;; with the later one part loaded, and fails if its top level needs it.
+;; ldr-par-cycle-victim leans on the same order. So a thread does not start
+;; target I until every target before it has started: its loader has reached
+;; the decision in ldr-begin-load!, where the claim (or the wait for whoever
+;; holds the namespace) is on the tables for everyone to see, or has left it
+;; alone as a cache hit, or is done with it. None of those waits on a load, so
+;; this wait is not one the cycle walk needs to know about.
+;; Under ldr-load-mu.
+(define (ldr-par-started! g i)
+  (let ((started (ldr-pg-started g)))
+    (unless (vector-ref started i)
+      (vector-set! started i #t)
+      (let advance ((low (ldr-pg-low g)))
+        (if (and (fx<? low (vector-length started)) (vector-ref started low))
+            (advance (fx+ low 1))
+            (vector-set! g 7 low)))
+      (condition-broadcast (ldr-pg-turn g)))))
+(define (ldr-par-await-turn! g i)
+  (jolt-with-mutex ldr-load-mu
+    (let wait ()
+      (when (fx<? (ldr-pg-low g) i)
+        (jolt-condition-wait (ldr-pg-turn g) ldr-load-mu)
+        (wait)))))
+;; ME is deciding a load (ldr-begin-load!): if that is the target of its seat,
+;; the target has started.
+(define (ldr-par-note-entry! me)
+  (unless (fx=? 0 (hashtable-size ldr-par-seats))
+    (let ((s (hashtable-ref ldr-par-seats me #f)))
+      (when (and s (not (vector-ref s 2)))
+        (vector-set! s 2 #t)
+        (ldr-par-started! (ldr-ps-group s) (ldr-ps-idx s))))))
+
+;; Is NAME, held by OWNER, frozen beneath a preload ME is working for? Then ME
+;; is loading on OWNER's behalf while OWNER waits, and the load of NAME is in
+;; progress by "this thread" exactly as it would be had OWNER loaded ME's target
+;; itself. Walks out through nested preloads. Under ldr-load-mu.
+(define (ldr-par-frozen? me name owner)
+  (let loop ((s (hashtable-ref ldr-par-seats me #f)))
+    (and s
+         (let ((g (ldr-ps-group s)))
+           (or (and (eqv? owner (ldr-pg-caller g)) (member name (ldr-pg-frozen g)) #t)
+               (loop (ldr-pg-parent g)))))))
+
+;; A seat's position in the order one thread would have loaded everything in:
+;; the target indexes from the outermost preload inward. A shorter path that is
+;; a prefix sorts first -- that is the caller of a nested preload, whose target
+;; one thread would have begun before any of the targets nested under it.
+(define (ldr-par-seat-path s)
+  (let loop ((s s) (acc '()))
+    (if s (loop (ldr-pg-parent (ldr-ps-group s)) (cons (ldr-ps-idx s) acc)) acc)))
+(define (ldr-par-path<? a b)
+  (cond ((null? a) (pair? b))
+        ((null? b) #f)
+        ((fx<? (car a) (car b)) #t)
+        ((fx>? (car a) (car b)) #f)
+        (else (ldr-par-path<? (cdr a) (cdr b)))))
+
+;; CYCLE is a closed wait-for cycle, a list of edges #(context text ns) each
+;; leading to the next one's context and the last back to the first. When every
+;; context in it is seated in one preload family and every edge is a wait on a
+;; load or a wait for workers, it is a require cycle that one thread would have
+;; met as step 3: it would have come round to a namespace still on its stack
+;; and carried on. So one of these waits is answered 'recursive rather than any
+;; of them raising, and which one is not left to whoever happened to wait last.
+;; One thread enters the cycle through the member earliest in source order and
+;; breaks it at the require that leads back to that member, so the wait to
+;; release is the one ON a namespace of the earliest seat: that namespace then
+;; reads as it would have, part-loaded and standing still at its own require,
+;; and every other namespace of the cycle is complete before its requirer goes
+;; on. Released at any other edge, a namespace that works when loaded by one
+;; thread would find a dependency half-defined.
+;; -> the edge of the wait to release, or #f when the cycle is not such a one
+;; (it then raises, as a cycle between unrelated threads always has).
+;; Under ldr-load-mu.
+(define (ldr-par-cycle-victim cycle)
+  (let ((seats (map (lambda (e) (hashtable-ref ldr-par-seats (vector-ref e 0) #f)) cycle)))
+    (and (for-all (lambda (e) (vector-ref e 2)) cycle)
+         (for-all (lambda (s) s) seats)
+         (let ((root (ldr-pg-root (ldr-ps-group (car seats)))))
+           (for-all (lambda (s) (eq? (ldr-pg-root (ldr-ps-group s)) root)) seats))
+         (let loop ((es cycle) (ss seats) (prev (car (last-pair cycle))) (best #f) (best-path #f))
+           (if (null? es)
+               ;; the edge into the earliest seat is a wait on one of its loads:
+               ;; a wait for workers would come from its preload's caller, whose
+               ;; path is a prefix of its own and so earlier still
+               (and (string? (vector-ref best 2)) best)
+               (let ((p (ldr-par-seat-path (car ss))))
+                 (if (or (not best-path) (ldr-par-path<? p best-path))
+                     (loop (cdr es) (cdr ss) (car es) prev p)
+                     (loop (cdr es) (cdr ss) (car es) best best-path))))))))
+
+;; Release the wait EDGE describes, which ldr-par-cycle-victim chose: its
+;; context is told to take step 3 for the namespace it waits on, as long as
+;; OWNER still holds it. The entry in ldr-waiting goes now, so a walk made
+;; before the context has woken does not find the same cycle again.
+(define (ldr-par-release-waiter! edge)
+  (let ((ctx (vector-ref edge 0)) (ns (vector-ref edge 2)))
+    (hashtable-delete! ldr-waiting ctx)
+    (ldr-break-waiter! ctx ns (cons 'recursive (hashtable-ref ldr-loading ns #f)))))
+
+;; ME has loaded its share of group G's targets and is about to wait for G's
+;; workers. That wait can be the last edge of a cycle: a worker waits on a load
+;; whose owner waits, directly or not, on a namespace ME holds. Every other edge
+;; was walked when it was added and found nothing, so it is looked for here.
+;; A cycle inside the family is released at the wait ldr-par-cycle-victim
+;; names; any other is broken at its first wait on a load, which raises there.
+;; Under ldr-load-mu, with ME already in ldr-par-joins.
+(define (ldr-par-join-check! me g)
+  (let again ((n 0))
+    (let ((cycle (exists (lambda (w)
+                           (ldr-wait-walk w me (list (vector me (ldr-par-join-text w) 'join))))
+                         (ldr-pg-workers g))))
+      (when (and cycle (fx< n 64))
+        (let ((victim (ldr-par-cycle-victim cycle)))
+          (if victim
+              (ldr-par-release-waiter! victim)
+              (ldr-break-chain-waiter! cycle)))
+        (again (fx+ n 1))))))
 (define (ldr-blocked-text r)
   (if (jolt-fiber? (car r))
       (cdr r)
@@ -3589,19 +3807,39 @@
             (let ((chain (if (eqv? (car r) me)
                              '()
                              (ldr-wait-walk (car r) me (list (vector me (ldr-blocked-text r) #f))))))
-              (when chain
-                (let ((w (find (lambda (e) (vector-ref e 2)) chain)))
-                  (when w
-                    ;; rotate the chain to start at the waiter's load owner, as
-                    ;; the waiter's own walk would have rendered it
-                    (let* ((ns (vector-ref w 2))
-                           (owner (hashtable-ref ldr-loading ns #f))
-                           (rest (let split ((c chain) (before '()))
-                                   (if (eq? (car c) w)
-                                       (append (cdr c) (reverse before))
-                                       (split (cdr c) (cons (car c) before))))))
-                      (ldr-break-waiter! (vector-ref w 0) ns
-                        (ldr-blocked-cycle-message (vector-ref w 0) ns owner rest)))))))))))))
+              (when chain (ldr-break-chain-waiter! chain)))))))))
+
+;; CHAIN is a closed cycle that somebody other than a waiter on a load closed
+;; (a load blocking on work, a preload's caller starting to wait for its
+;; workers). Its first wait on a load is told to raise.
+(define (ldr-break-chain-waiter! chain)
+  (let ((w (find (lambda (e) (string? (vector-ref e 2))) chain)))
+    (when w
+      ;; rotate the chain to start at the waiter's load owner, as the waiter's
+      ;; own walk would have rendered it
+      (let* ((ctx (vector-ref w 0))
+             (ns (vector-ref w 2))
+             (owner (hashtable-ref ldr-loading ns #f))
+             (rest (let split ((c chain) (before '()))
+                     (if (eq? (car c) w)
+                         (append (cdr c) (reverse before))
+                         (split (cdr c) (cons (car c) before))))))
+        (hashtable-delete! ldr-waiting ctx)
+        (ldr-break-waiter! ctx ns (ldr-cycle-message ctx ns owner rest))))))
+
+;; What a context raises when its wait on the load of NAME, held by OWNER,
+;; closes CHAIN.
+(define (ldr-cycle-message me name owner chain)
+  (if (ldr-chain-has-block? chain)
+      (ldr-blocked-cycle-message me name owner chain)
+      (string-append
+        "Deadlocked require: " (ldr-ctx-str me)
+        " is about to wait on " name " (held by "
+        (ldr-ctx-str owner) "), and " (ldr-wait-chain-str chain)
+        ", which closes back on " (ldr-ctx-str me) ". "
+        (number->string (fx+ 1 (length chain)))
+        " loads entered a require cycle from different ends; break"
+        " the cycle or require these namespaces from one thread.")))
 
 ;; Every way out of the decision below leaves the wait-for graph as it found it.
 ;; Deleting on the way out rather than immediately after each wait is what lets the
@@ -3623,37 +3861,50 @@
         (deadline (and (> ldr-wait-limit-ms 0) (+ (sa-real-time-ms) ldr-wait-limit-ms))))
     (jolt-lock-wait ldr-load-mu
       (lambda ()
+        (ldr-par-note-entry! me)
         (let loop ()
           (let ((owner (hashtable-ref ldr-loading name #f)))
             (cond
               ((and owner (eqv? owner me))                    ; step 3
                (ldr-decided! me 'recursive))
+              ;; step 3 again, for a parallel preload: the owner is waiting for
+              ;; this thread's work with NAME on its stack
+              ((and owner (ldr-par-frozen? me name owner))
+               (ldr-decided! me 'recursive))
               (owner                                          ; step 2
-               ;; a load that blocked on this context's work after it started
-               ;; waiting closed the cycle on it (ldr-block-closing!)
+               ;; Somebody else closed a cycle on this wait after it began: a
+               ;; load that blocked on this context's work (ldr-block-closing!)
+               ;; or a preload's caller (ldr-par-join-check!) leaves a message
+               ;; to raise, and a cycle inside a preload family leaves
+               ;; (recursive . owner), this wait's turn to take step 3.
                (let ((msg (hashtable-ref ldr-broken me #f)))
-                 (when msg
-                   (ldr-decided! me #f)
-                   (throw-jvm (quote IllegalStateException) msg)))
-               (let ((chain (ldr-wait-cycle owner me)))
-                 (when chain
-                   ;; the entry a previous round of this wait left, gone with it
-                   (ldr-decided! me #f)
-                   (throw-jvm (quote IllegalStateException)
-                     (if (ldr-chain-has-block? chain)
-                         (ldr-blocked-cycle-message me name owner chain)
-                     (string-append
-                       "Deadlocked require: " (ldr-ctx-str me)
-                       " is about to wait on " name " (held by "
-                       (ldr-ctx-str owner) "), and " (ldr-wait-chain-str chain)
-                       ", which closes back on " (ldr-ctx-str me) ". "
-                       (number->string (fx+ 1 (length chain)))
-                       " loads entered a require cycle from different ends; break"
-                       " the cycle or require these namespaces from one thread.")))))
-               (hashtable-set! ldr-waiting me name)
-               ;; a thread's wait ends under this lock, so it loops HERE; a fiber
-               ;; answers jolt-lock-parked and comes back in at the top.
-               (or (ldr-wait-for-load! name deadline) (loop)))
+                 (cond
+                   ((string? msg)
+                    (ldr-decided! me #f)
+                    (throw-jvm (quote IllegalStateException) msg))
+                   ((and (pair? msg) (eqv? (cdr msg) owner))
+                    (ldr-decided! me 'recursive))
+                   (else
+                    ;; (a release for an owner that has since gone is dropped)
+                    (hashtable-delete! ldr-broken me)
+                    (let* ((chain (ldr-wait-cycle owner me))
+                           (mine (vector me name name))
+                           (victim (and chain (ldr-par-cycle-victim (cons mine chain)))))
+                      (cond
+                        ((not chain)
+                         (hashtable-set! ldr-waiting me name)
+                         ;; a thread's wait ends under this lock, so it loops
+                         ;; HERE; a fiber answers jolt-lock-parked and comes
+                         ;; back in at the top.
+                         (or (ldr-wait-for-load! name deadline) (loop)))
+                        ((not victim)
+                         ;; the entry a previous round of this wait left, gone with it
+                         (ldr-decided! me #f)
+                         (throw-jvm (quote IllegalStateException)
+                           (ldr-cycle-message me name owner chain)))
+                        ;; a require cycle inside one preload family
+                        ((eq? victim mine) (ldr-decided! me 'recursive))
+                        (else (ldr-par-release-waiter! victim) (loop))))))))
               ;; step 4. Inside a :reload-all, "loaded" means loaded by THIS
               ;; extent; a load that failed rolled its mark back, so it retries.
               ((and (not force?) (ns-dedup-loaded? name)
@@ -4045,17 +4296,52 @@
 ;; Preload independent targets of a multi-libspec require/use across a bounded
 ;; pool of worker threads so large namespace fan-outs compile in parallel.
 ;; ns-load+register still runs the sequential loop afterwards so AOT dep
-;; recording, alias/refer registration, cycle retries, and error reporting stay
-;; deterministic in exact source order.
+;; recording, alias/refer registration and error reporting stay in exact source
+;; order; a target the preload loaded is already loaded when the loop reaches it.
 ;;
-;; Only a target that has to COMPILE is preloaded. One whose cached .so would
-;; load (aot-probe-hit?) is left to that sequential loop: reading a fasl takes
-;; Chez's tc mutex for every symbol and record type it interns, so several
-;; threads loading .so files run no faster than one and spend their time
-;; handing the mutex back and forth -- on a fully cached 547-namespace project,
-;; 4 threads cost 420k context switches, 6s of system time and 1s of wall
-;; clock over 1 thread.
-;; The workers do the asking, so the source hashing it needs stays parallel.
+;; Only a target that has to COMPILE goes to the pool. One whose cached .so
+;; would load (aot-probe-hit?) is loaded by the caller alone: reading a fasl
+;; takes Chez's tc mutex for every symbol and record type it interns, so
+;; several threads loading .so files run no faster than one and spend their
+;; time handing the mutex back and forth -- on a fully cached 547-namespace
+;; project, 4 threads cost 420k context switches, 6s of system time and 1s of
+;; wall clock over 1 thread. The hits listed ahead of the first target that
+;; has to compile are loaded before the pool starts, in order, so a list that
+;; is all hits forks nothing and loads exactly as it does with the preload
+;; off. A hit listed after one is left to the sequential loop, unless a pool
+;; thread's target requires it first, and the pool threads ask about those
+;; themselves, so the source hashing that takes stays parallel.
+;;
+;; That last case is the one place a target can load after one listed behind
+;; it. It moves only load-time effects between targets that do not require
+;; each other, which running them at once moves anyway -- unless the cache
+;; holds an artifact for a namespace and none for one it requires in a cycle
+;; with it, where it can also move the point the cycle is entered at.
+;;
+;; A TARGET THAT FAILS. Its load is not run again: the condition it raised is
+;; kept, and the answer is (target . thunk) for the failed target earliest in
+;; source order, THUNK raising that same condition. ns-load+register calls it
+;; when its loop reaches the target, so the targets before it are registered
+;; and the caller sees what it would have seen loading them one at a time --
+;; minus a second run of the failing namespace's top level, which is what
+;; loading it again to get the error would be. Answers #f when nothing failed
+;; or nothing was preloaded.
+;;
+;; Targets are handed out in source order and none is handed out once any has
+;; failed, so no target after a failed one is STARTED after the failure. One
+;; that another thread started before then cannot be taken back: it runs to
+;; its end, its effects stand, and if it fails too its condition is dropped in
+;; favour of the earlier one (it is not marked loaded, so a later require runs
+;; it again, as a later require of any failed load does). That is the price of
+;; starting a target before the ones ahead of it have finished, and it cannot
+;; be had for less: at the moment of a failure it is at most one target in
+;; flight per other thread, plus whatever those threads finished while the
+;; failing target was still on its way to failing.
+;;
+;; The threads of one preload are a family to the loader's wait protocol (see
+;; "parallel preload: who is loading for whom" above): a require that reaches
+;; a namespace on the waiting caller's stack completes normally, and a require
+;; cycle among the targets is broken where one thread would have broken it.
 (define ldr-par-mu (make-mutex))
 (define ldr-par-active-extras 0)
 (define (ldr-par-max-threads)
@@ -4065,89 +4351,191 @@
       ((aot-env-off? "JOLT_PARALLEL_REQUIRE") 1)
       (else (let ((n (string->number v)))
               (if (and (fixnum? n) (fx>=? n 1)) (fxmin n 16) 4))))))
+(define (ldr-preload-ok?)
+  (let ((in-bld (sa-baked-global 'jolt-check-in-build)))
+    (and (not (and (procedure? in-bld) (in-bld)))
+         (not (ldr-reload-all?))
+         (not (ldr-verbose?))
+         (not (ldr-source-only?))
+         (not (jolt-current-fiber))
+         (not (jolt-txn-running?))
+         (not (sa-profile-instrumenting?))
+         (not (jolt-debug-locals-instrumenting?))
+         (not (jolt-truthy? (guard (_ (#t #f)) (var-deref "clojure.core" "*compile-files*")))))))
+;; How many extra threads a preload of M targets may fork, claimed from the
+;; process-wide allowance; each worker gives its one back as it ends.
+(define (ldr-par-claim-extras! m)
+  (let ((max-extras (fx- (ldr-par-max-threads) 1)))
+    (jolt-with-mutex ldr-par-mu
+      (let ((n (fxmin (fx- max-extras ldr-par-active-extras) (fx- m 1))))
+        (if (fx>? n 0)
+            (begin (set! ldr-par-active-extras (fx+ ldr-par-active-extras n)) n)
+            0)))))
 (define (ldr-preload-targets! targets)
   (let ((prep (sa-baked-global 'jolt-ce-prepare-parallel!))
-        (wrap (sa-baked-global 'jolt-ce-with-parallel-worker))
-        (in-bld (sa-baked-global 'jolt-check-in-build)))
-    (when (and (procedure? prep)
-               (procedure? wrap)
-               (not (and (procedure? in-bld) (in-bld)))
-               (not (ldr-reload-all?))
-               (not (ldr-verbose?))
-               (not (ldr-source-only?))
-               (not (jolt-current-fiber))
-               (not (jolt-txn-running?))
-               (not (sa-profile-instrumenting?))
-               (not (jolt-debug-locals-instrumenting?))
-               (not (jolt-truthy? (guard (_ (#t #f)) (var-deref "clojure.core" "*compile-files*")))))
-      (let ((max-threads (ldr-par-max-threads)))
-        (when (fx>? max-threads 1)
-          (let ((unloaded (filter (lambda (t) (not (ns-dedup-loaded? t))) targets)))
-            (when (and (pair? unloaded) (pair? (cdr unloaded)))
-              (let* ((pending (list->vector unloaded))
-                     (m (vector-length pending))
-                     (max-extras (fx- max-threads 1))
-                     (n-extra
-                      (jolt-with-mutex ldr-par-mu
-                        (let* ((avail (fx- max-extras ldr-par-active-extras))
-                               (n (fxmin avail (fx- m 1))))
-                          (if (fx>? n 0)
-                              (begin
-                                (set! ldr-par-active-extras (fx+ ldr-par-active-extras n))
-                                n)
-                              0)))))
-                (when (fx>? n-extra 0)
-                  (prep)
-                  (ldr-file-cells-ready?)
-                  (let ((q-mu (make-mutex))
-                        (done-cv (make-condition))
-                        (next-idx 0)
-                        (remaining n-extra))
-                    (define (run-work!)
-                      (wrap
-                        (lambda ()
-                          (parameterize ((aot-dep-sink #f)
-                                         (io-file-read-sink #f)
-                                         (jolt-def-ordinal-sink #f)
-                                         (jolt-def-capture #f)
-                                         (jolt-load-frames '())
-                                         (jolt-load-wrap #f)
-                                         (ldr-file-load-path #f)
-                                         (aot-loading-file #f))
-                            (let loop ()
-                              (let ((i (jolt-with-mutex q-mu
-                                         (if (fx<? next-idx m)
-                                             (let ((cur next-idx))
-                                               (set! next-idx (fx+ cur 1))
-                                               cur)
-                                             #f))))
-                                (when i
-                                  (let ((target (vector-ref pending i)))
-                                    (unless (aot-probe-hit? target)
-                                      (guard (e (else #f))
-                                        (load-namespace* target #f))))
-                                  (loop))))))))
-                    (define (worker-done!)
-                      (jolt-with-mutex ldr-par-mu
-                        (set! ldr-par-active-extras (fx- ldr-par-active-extras 1)))
-                      (jolt-with-mutex q-mu
-                        (set! remaining (fx- remaining 1))
-                        (when (fx=? remaining 0)
-                          (condition-broadcast done-cv))))
-                    (do ((k 0 (fx+ k 1))) ((fx=? k n-extra))
-                      (guard (e (else (worker-done!)))
-                        (fork-thread/daemon #t
-                          (lambda ()
-                            (dynamic-wind
-                              void
-                              (lambda () (rdr-default-modes!) (run-work!))
-                              worker-done!)))))
-                    (run-work!)
-                    (jolt-with-mutex q-mu
-                      (let wait ()
-                        (when (fx>? remaining 0)
-                          (jolt-condition-wait done-cv q-mu)
-                          (wait))))))))))))))
+        (wrap (sa-baked-global 'jolt-ce-with-parallel-worker)))
+    (and (procedure? prep)
+         (procedure? wrap)
+         (ldr-preload-ok?)
+         (fx>? (ldr-par-max-threads) 1)
+         (let ((unloaded (filter (lambda (t) (not (ns-dedup-loaded? t))) targets)))
+           (and (pair? unloaded) (pair? (cdr unloaded))
+                ;; The cache hits ahead of the first target that has to compile
+                ;; are loaded here, one after another, as the caller's loop
+                ;; would load them: nothing is forked for a list that is all
+                ;; hits, and the targets that do go to the pool find everything
+                ;; listed ahead of them loaded.
+                (let lead ((u unloaded) (hits '()))
+                  (cond
+                    ((or (null? u) (null? (cdr u))) #f)   ; the caller's loop loads it all
+                    ((aot-probe-hit? (car u)) (lead (cdr u) (cons (car u) hits)))
+                    (else
+                     (or (ldr-preload-hits! (reverse hits))
+                         (let* ((pending (list->vector
+                                           (filter (lambda (t) (not (ns-dedup-loaded? t))) u)))
+                                (n-extra (if (fx>? (vector-length pending) 1)
+                                             (ldr-par-claim-extras! (vector-length pending))
+                                             0)))
+                           (and (fx>? n-extra 0)
+                                (begin
+                                  (prep)
+                                  (ldr-file-cells-ready?)
+                                  (ldr-preload-run! pending n-extra wrap)))))))))))))
+
+;; Load HITS in order on this thread. -> #f, or (target . thunk) for one that
+;; failed, as ldr-preload-run! answers; nothing after it is loaded.
+(define (ldr-preload-hits! hits)
+  (let loop ((hs hits))
+    (and (pair? hs)
+         (let ((failure (guard (e (else (ldr-preload-failure (car hs) e #f)))
+                          (load-namespace* (car hs) #f)
+                          #f)))
+           (or failure (loop (cdr hs)))))))
+
+;; What a preload answers for TARGET, whose load raised E: the thunk the
+;; caller's loop runs on reaching TARGET in place of loading it. SRC is
+;; compile-eval.ss's (raised-object . position) record from the thread that
+;; raised, when that was another thread, for this thread's report.
+;; Should TARGET have been loaded since -- a namespace loaded in between
+;; required it and its load went through this time -- there is nothing to
+;; raise, and the thunk is the ordinary load step, which finds it loaded.
+(define (ldr-preload-failure target e src)
+  (cons target
+        (lambda ()
+          ;; the dep is recorded as ns-load-target! records it, before the load
+          (aot-record-dep! target)
+          (if (ns-dedup-loaded? target)
+              (load-namespace* target #f)
+              (let ((throw-src (sa-baked-global 'jolt-throw-source)))
+                (when (and (procedure? throw-src) (pair? src) (eq? (car src) e))
+                  (throw-src src))
+                (raise e))))))
+
+;; Load PENDING's targets on this thread and N-EXTRA forked ones, and wait for
+;; them all. -> (target . thunk) for the earliest failed target, or #f.
+(define (ldr-preload-run! pending n-extra wrap)
+  (let* ((me (ldr-load-ctx))
+         (m (vector-length pending))
+         (group (jolt-with-mutex ldr-load-mu (ldr-par-make-group me m)))
+         (q-mu (make-mutex))
+         (done-cv (make-condition))
+         (next-idx 0)
+         (remaining n-extra)
+         (fail-idx #f)
+         (fail-exn #f)
+         (fail-src #f)
+         ;; compile-eval.ss's record of where a throw happened, when there is a
+         ;; compiler: (raised-object . position), per thread
+         (throw-src (sa-baked-global 'jolt-throw-source)))
+    ;; the next target in source order, or #f once they are all handed out or
+    ;; one has failed
+    (define (take!)
+      (jolt-with-mutex q-mu
+        (and (not fail-idx)
+             (fx<? next-idx m)
+             (let ((cur next-idx))
+               (set! next-idx (fx+ cur 1))
+               cur))))
+    ;; Called from the guard around a target's load, so still inside WRAP's
+    ;; bindings and on the thread that raised: the failing form's position is
+    ;; this thread's to read, and is kept for the caller's report.
+    (define (failed! i e)
+      (let ((src (and (procedure? throw-src) (throw-src))))
+        (jolt-with-mutex q-mu
+          (when (or (not fail-idx) (fx<? i fail-idx))
+            (set! fail-idx i)
+            (set! fail-exn e)
+            (set! fail-src src)))))
+    (define (started! i)
+      (jolt-with-mutex ldr-load-mu (ldr-par-started! group i)))
+    (define (load-target! seat i)
+      (let ((target (vector-ref pending i)))
+        (ldr-par-seat-idx-set! seat i)
+        (dynamic-wind
+          void
+          (lambda ()
+            (unless (aot-probe-hit? target)
+              (ldr-par-await-turn! group i)
+              (guard (e (else (failed! i e)))
+                (load-namespace* target #f))))
+          ;; a hit left for the caller's loop, a load that is over, or a
+          ;; thread on its way out: none of them holds the next target up
+          (lambda () (started! i)))))
+    (define (run-work! worker?)
+      (let ((entered (ldr-par-seat-enter! group worker?)))
+        (dynamic-wind
+          void
+          (lambda ()
+            (wrap
+              (lambda ()
+                (parameterize ((aot-dep-sink #f)
+                               (io-file-read-sink #f)
+                               (jolt-def-ordinal-sink #f)
+                               (jolt-def-capture #f)
+                               (jolt-load-frames '())
+                               (jolt-load-wrap #f)
+                               (ldr-file-load-path #f)
+                               (aot-loading-file #f))
+                  (let loop ()
+                    (let ((i (take!)))
+                      (when i
+                        (load-target! (car entered) i)
+                        (loop))))))))
+          (lambda () (ldr-par-seat-leave! group entered)))))
+    (define (worker-done!)
+      (jolt-with-mutex ldr-par-mu
+        (set! ldr-par-active-extras (fx- ldr-par-active-extras 1)))
+      (jolt-with-mutex q-mu
+        (set! remaining (fx- remaining 1))
+        (when (fx=? remaining 0)
+          (condition-broadcast done-cv))))
+    (do ((k 0 (fx+ k 1))) ((fx=? k n-extra))
+      (guard (e (else (worker-done!)))
+        (fork-thread/daemon #t
+          (lambda ()
+            (dynamic-wind
+              void
+              (lambda () (rdr-default-modes!) (run-work! #t))
+              worker-done!)))))
+    (run-work! #f)
+    ;; From here this thread only waits, and says so where the cycle walk can
+    ;; see it: a worker may be waiting, at any remove, on a namespace this
+    ;; thread holds, which nothing but the end of this wait would release.
+    (dynamic-wind
+      (lambda ()
+        (jolt-with-mutex ldr-load-mu
+          (hashtable-set! ldr-par-joins me group)
+          (ldr-par-join-check! me group)))
+      (lambda ()
+        (jolt-with-mutex q-mu
+          (let wait ()
+            (when (fx>? remaining 0)
+              (jolt-condition-wait done-cv q-mu)
+              (wait)))))
+      (lambda ()
+        (jolt-with-mutex ldr-load-mu (hashtable-delete! ldr-par-joins me))))
+    (and fail-idx
+         (ldr-preload-failure (vector-ref pending fail-idx) fail-exn fail-src))))
 (set-ns-preload-targets! ldr-preload-targets!)
 
 ;; ns-with-load-opts interprets the keyword flags clojure.core's load-libs
