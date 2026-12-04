@@ -282,12 +282,22 @@
 ;; annotations, which are small values recomputed each run (a :shape map, a
 ;; devirt target), compared by value; nds is the child vector of results RS, the
 ;; vector ORIG itself when every child came back identical.
-(defn- up! [node & kvs] (assoc-ir node (vec kvs)))
-(defn- ann! [node & kvs]
-  (loop [ps kvs]
-    (cond (nil? ps) node
-          (and (contains? node (first ps)) (= (get node (first ps)) (second ps))) (recur (nnext ps))
-          :else (apply assoc node kvs))))
+(defn- same? [node k v] (identical? (get node k) v))
+(defn- up!
+  ([node k v] (if (same? node k v) node (assoc node k v)))
+  ([node k1 v1 k2 v2]
+   (if (and (same? node k1 v1) (same? node k2 v2)) node (assoc node k1 v1 k2 v2)))
+  ([node k1 v1 k2 v2 k3 v3]
+   (if (and (same? node k1 v1) (same? node k2 v2) (same? node k3 v3))
+     node (assoc node k1 v1 k2 v2 k3 v3))))
+(defn- has? [node k v] (and (contains? node k) (= (get node k) v)))
+(defn- ann!
+  ([node k v] (if (has? node k v) node (assoc node k v)))
+  ([node k1 v1 k2 v2]
+   (if (and (has? node k1 v1) (has? node k2 v2)) node (assoc node k1 v1 k2 v2)))
+  ([node k1 v1 k2 v2 k3 v3]
+   (if (and (has? node k1 v1) (has? node k2 v2) (has? node k3 v3))
+     node (assoc node k1 v1 k2 v2 k3 v3))))
 (defn- nds [orig rs]
   (let [n (count rs)]
     (if (and (= n (count orig))
