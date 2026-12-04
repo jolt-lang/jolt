@@ -1305,15 +1305,23 @@
                               #f))
         ((cseq? v) (exists rdr-holds-ctor-call? (seq->list v)))
         (else #f)))
+;; A deftype has only the positional form, #ns.T[...], built through its ->T:
+;; the JVM's CtorReader calls the class's constructor for a vector and the static
+;; create(IPersistentMap) for a map, which only a record has.
 (define (rdr-record-literal-value ns simple form)
   (and (not (rdr-scan-mode)) (not (rdr-edn-mode))
        (or (pmap? form) (pvec? form))
-       (rdr-bound-fn ns (string-append "map->" simple))
        (not (rdr-holds-ctor-call? form))
-       (if (pmap? form)
-           (list ((rdr-bound-fn ns (string-append "map->" simple)) (rdr-form->data form)))
-           (let ((ctor (rdr-bound-fn ns (string-append "->" simple))))
-             (and ctor (list (apply ctor (map rdr-form->data (vector->list (pvec-v form))))))))))
+       (let ((ctor (rdr-bound-fn ns (string-append "->" simple))))
+         (cond ((rdr-bound-fn ns (string-append "map->" simple))
+                => (lambda (mapf)
+                     (if (pmap? form)
+                         (list (mapf (rdr-form->data form)))
+                         (and ctor (list (apply ctor (map rdr-form->data (vector->list (pvec-v form)))))))))
+               ((and ctor (pvec? form)
+                     (hashtable-ref chez-deftype-tag-set (string-append ns "." simple) #f))
+                (list (apply ctor (map rdr-form->data (vector->list (pvec-v form))))))
+               (else #f)))))
 
 ;; #a.b.C{..} -> (a.b/map->C {:keys (datafy vals)...})
 ;; #a.b.C[..] -> (a.b/->C  (datafy val)...).  The factory call compiles like any
@@ -2136,6 +2144,11 @@
     "fn*" "let*" "loop*" "recur" "throw" "try" "set!" "var" "new" "."
     "&" "catch" "finally" "case*" "letfn*" "monitor-enter" "monitor-exit"
     "reify*" "deftype*"))
+;; ...as a set, since every bare symbol of every template is looked up in it
+(define jsq-special-set
+  (let ((h (make-hashtable string-hash string=?)))
+    (for-each (lambda (n) (hashtable-set! h n #t)) jsq-specials)
+    h))
 
 ;; The one syntax-quote symbol resolver, shared by both paths. `cns` is the
 ;; namespace to resolve against (the compile ns / the current ns); `gensym-fn`
@@ -2147,10 +2160,32 @@
 ;; unless the name is :refer-clojure-excluded or ns-unmapped; else qualify to cns.
 (define (jsq-class-symbol cell)
   ;; A var holding a Class object is jolt's model of an import — syntax-quote
-  ;; renders it as the class's FQN (ns=nil), like the JVM.
+  ;; renders it as the class's FQN (ns=nil), like the JVM. A deftype/defrecord
+  ;; name is the var of that name holding the type's constructor token, which
+  ;; renders as its class name (munged, as (class x) reports it): the JVM maps
+  ;; the name to the class itself.
   (and (var-cell? cell)
        (let ((v (var-cell-root cell)))
-         (and (jclass? v) (jolt-symbol #f (vector-ref (jhost-state v) 0))))))
+         (cond ((jclass? v) (jolt-symbol #f (jclass-jvm-name v)))
+               ((and (procedure? v) (deftype-ctor-tag v))
+                => (lambda (tag)
+                     (let ((i (rdr-string-rindex-char tag #\.)))
+                       (and i
+                            (string=? (substring tag (fx+ i 1) (string-length tag))
+                                      (var-cell-name cell))
+                            (let ((c (jolt-class-for tag)))
+                              (and (jclass? c) (jolt-symbol #f (jclass-jvm-name c))))))))
+               (else #f)))))
+
+;; The symbol `Base. reads as: Base's class FQN plus the dot when Base names a
+;; class (jsq-class-symbol, a deftype included), else SYM unchanged.
+(define (jsq-ctor-symbol cns sym base)
+  (if (or (fx=? (string-length base) 0)
+          (char=? (string-ref base (fx- (string-length base) 1)) #\#)
+          (rdr-string-index-char base #\.))
+      sym
+      (let ((c (jsq-class-name cns base)))
+        (if c (jolt-symbol #f (string-append c ".")) sym))))
 
 (define (jsq-resolve-symbol cns sym gsmap gensym-fn)
   (let ((sns (symbol-t-ns sym)) (nm (symbol-t-name sym)))
@@ -2161,8 +2196,17 @@
            (or (hashtable-ref gsmap nm #f)
                (let ((g (gensym-fn (substring nm 0 (fx- (string-length nm) 1)))))
                  (hashtable-set! gsmap nm g) g)))
-          ((member nm jsq-specials) sym)
-          ((hc-interop-head? nm) sym)         ; interop (.method / Class. / .-field)
+          ((hashtable-ref jsq-special-set nm #f) sym)
+          ((fx=? (string-length nm) 0) (jolt-symbol cns nm))
+          ;; Class. names its class's constructor: LispReader resolves the name
+          ;; before the dot and keeps only that symbol's NAME, so a class (an
+          ;; import, java.lang, a deftype) becomes its FQN and anything else --
+          ;; a var, an unresolved name, the "." of ".." -- stays as written.
+          ((char=? (string-ref nm (fx- (string-length nm) 1)) #\.)
+           (jsq-ctor-symbol cns sym (substring nm 0 (fx- (string-length nm) 1))))
+          ;; a .-leading name (.method, .-field, and the .. macro) is quoted
+          ;; as written, never qualified
+          ((char=? (string-ref nm 0) #\.) sym)
           ((hc-fq-class-name? nm) sym)        ; a fully-qualified class token
           ((var-cell-lookup cns nm)                              ; the ns's own var
            => (lambda (cell) (or (jsq-class-symbol cell) (jolt-symbol cns nm))))
@@ -2176,10 +2220,27 @@
                 (var-cell-lookup "clojure.core" nm))               ; unless excluded/unmapped
            => (lambda (cell) (or (jsq-class-symbol cell) (jolt-symbol "clojure.core" nm))))
           (else (jolt-symbol cns nm)))                             ; else the ns itself
-        ;; qualified: resolve an :as alias in cns to the target ns, else leave as
-        ;; written (a real ns or an interop class token).
-        (let ((target (chez-resolve-alias cns sns)))
-          (if target (jolt-symbol target nm) sym)))))
+        ;; qualified: a namespace part naming a class qualifies to the class's
+        ;; FQN -- ahead of an alias of the same name, as in LispReader -- an :as
+        ;; alias to its target ns, and anything else stays as written.
+        (cond ((jsq-class-name cns sns) => (lambda (fqn) (jolt-symbol fqn nm)))
+              ((chez-resolve-alias cns sns) => (lambda (target) (jolt-symbol target nm)))
+              (else sym)))))
+
+;; The FQN of the class a simple name maps to in CNS (an import, a java.lang
+;; class, a deftype/defrecord), else #f: the class mappings jsq-resolve-symbol
+;; consults for a bare name, in its order, without its other arms.
+(define (jsq-class-name cns name)
+  (and (fx>? (string-length name) 0)
+       (not (rdr-string-index-char name #\.))
+       (let ((sym (cond ((var-cell-lookup cns name) => jsq-class-symbol)
+                        ((chez-resolve-refer cns name)
+                         => (lambda (ref) (jsq-class-symbol (var-cell-lookup (car ref) (cdr ref)))))
+                        ((and (not (chez-core-excluded? cns name))
+                              (not (eq? (hashtable-ref ns-refer-table (cons cns name) #f) 'unmapped)))
+                         (jsq-class-symbol (var-cell-lookup "clojure.core" name)))
+                        (else #f))))
+         (and sym (symbol-t-name sym)))))
 
 (define (rdr-sq-head-is? x nm)
   (and (cseq? x)

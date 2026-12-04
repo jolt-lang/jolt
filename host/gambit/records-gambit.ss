@@ -341,6 +341,50 @@
          (when ov (vector-set! nv ov ov-val))
          (make-jrec* desc ext 0 meta nv))))))
 
+(define (jrec-copy src)
+  (let ((desc (jrec-desc src)))
+    (case (jrdesc-nfields desc)
+      ((0)
+       (make-jrec0
+         desc
+         (jrec-ext src)
+         (jrec-hasheq src)
+         (jrec-meta src)))
+      ((1)
+       (make-jrec1 desc (jrec-ext src) (jrec-hasheq src)
+         (jrec-meta src) (jrec1-f0 src)))
+      ((2)
+       (make-jrec2 desc (jrec-ext src) (jrec-hasheq src)
+         (jrec-meta src) (jrec2-f0 src) (jrec2-f1 src)))
+      ((3)
+       (make-jrec3 desc (jrec-ext src) (jrec-hasheq src)
+         (jrec-meta src) (jrec3-f0 src) (jrec3-f1 src)
+         (jrec3-f2 src)))
+      ((4)
+       (make-jrec4 desc (jrec-ext src) (jrec-hasheq src) (jrec-meta src)
+         (jrec4-f0 src) (jrec4-f1 src) (jrec4-f2 src)
+         (jrec4-f3 src)))
+      ((5)
+       (make-jrec5 desc (jrec-ext src) (jrec-hasheq src) (jrec-meta src)
+         (jrec5-f0 src) (jrec5-f1 src) (jrec5-f2 src) (jrec5-f3 src)
+         (jrec5-f4 src)))
+      ((6)
+       (make-jrec6 desc (jrec-ext src) (jrec-hasheq src) (jrec-meta src)
+         (jrec6-f0 src) (jrec6-f1 src) (jrec6-f2 src) (jrec6-f3 src)
+         (jrec6-f4 src) (jrec6-f5 src)))
+      ((7)
+       (make-jrec7 desc (jrec-ext src) (jrec-hasheq src) (jrec-meta src)
+         (jrec7-f0 src) (jrec7-f1 src) (jrec7-f2 src) (jrec7-f3 src)
+         (jrec7-f4 src) (jrec7-f5 src) (jrec7-f6 src)))
+      ((8)
+       (make-jrec8 desc (jrec-ext src) (jrec-hasheq src) (jrec-meta src)
+         (jrec8-f0 src) (jrec8-f1 src) (jrec8-f2 src) (jrec8-f3 src)
+         (jrec8-f4 src) (jrec8-f5 src) (jrec8-f6 src)
+         (jrec8-f7 src)))
+      (else
+       (make-jrec* desc (jrec-ext src) (jrec-hasheq src)
+         (jrec-meta src) (jrec*-vals src))))))
+
 (define (make-jrec desc vals ext)
   (let ((n (vector-length vals)))
     (if (fx<= n 8)
@@ -1517,42 +1561,61 @@
 
 (define %r-jolt-dissoc2 jolt-dissoc2)
 
+(define-syntax jrec-dissoc-rec
+  (syntax-rules ()
+    ((_ coll k absent)
+     (let ((i (and (keyword-t? k) (jrec-field-index coll k))))
+       (if i
+           (let ((m (jrec-meta coll)) (r (jrec->map-without coll k)))
+             (if (eq? m jolt-nil) r (meta-attach r m)))
+           (let ((ext (jrec-ext coll)))
+             (if (eq? ext jolt-nil)
+                 absent
+                 (let ((ne (%r-jolt-dissoc2 ext k)))
+                   (make-jrec-from-existing
+                     coll
+                     #f
+                     #f
+                     (if (= 0 (jolt-count ne)) jolt-nil ne))))))))))
+
+(define (jrec-dissoc-step coll k)
+  (if (jrec? coll)
+      (jrec-dissoc-rec coll k coll)
+      (%r-jolt-dissoc2 coll k)))
+
 (define (jrec-dissoc1 coll k)
-  (if (not (jrec? coll))
-      (%r-jolt-dissoc2 coll k)
-      (let ((i (and (keyword? k) (jrec-field-index coll k))))
-        (if i
-            (jrec->map-without coll k)
-            (let ((ext (jrec-ext coll)))
-              (if (jolt-nil? ext)
-                  coll
-                  (let ((ne (%r-jolt-dissoc2 ext k)))
-                    (make-jrec-from-existing
-                      coll
-                      #f
-                      #f
-                      (if (= 0 (jolt-count ne)) jolt-nil ne)))))))))
+  (jrec-dissoc-rec coll k (jrec-copy coll)))
+
+(define (jrec-dissoc-fold coll ks)
+  (if (null? ks)
+      coll
+      (let ((r (fold-left jrec-dissoc-step coll ks)))
+        (if (eq? r coll) (jrec-copy coll) r))))
 
 (define (jrec-dissoc-many coll ks)
   (cond
-    ((jrec-plain? coll)
-     (meta-carry coll (fold-left jrec-dissoc1 coll ks)))
+    ((jrec-plain? coll) (jrec-dissoc-fold coll ks))
     ((jrec-cl coll "without") =>
      (lambda (m)
        (fold-left (lambda (c k) (jolt-invoke m c k)) coll ks)))
-    (else (meta-carry coll (fold-left jrec-dissoc1 coll ks)))))
+    ((jrec-record? coll) (jrec-dissoc-fold coll ks))
+    (else (jolt-dissoc-throw coll))))
 
 (set! jolt-dissoc
   (dissoc-override jrec? jrec-dissoc-many %r-jolt-dissoc))
 
 (set! jolt-dissoc2
   (lambda (coll k)
-    (cond
-      ((jrec-plain? coll) (meta-carry coll (jrec-dissoc1 coll k)))
-      ((jrec-cl coll "without") =>
-       (lambda (m) (jolt-invoke m coll k)))
-      ((jrec? coll) (meta-carry coll (jrec-dissoc1 coll k)))
-      (else (%r-jolt-dissoc2 coll k)))))
+    (if (jrec? coll)
+        (let ((ifc (jrdesc-ifc-of coll)))
+          (cond
+            ((vector-ref ifc 14)
+             (jrec-dissoc-rec coll k (jrec-copy coll)))
+            ((jrec-cl coll "without") =>
+             (lambda (m) (jolt-invoke m coll k)))
+            ((vector-ref ifc 3) (jrec-dissoc1 coll k))
+            (else (jolt-dissoc-throw coll))))
+        (%r-jolt-dissoc2 coll k))))
 
 (define (jrec-seq-col m which)
   (let loop ((s (jolt-seq m)) (acc '()))
