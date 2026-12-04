@@ -51,10 +51,10 @@
                                          init-proves-hint add-hint tag->nkind ahint-of
                                          sym-tag-class init-jclass add-jclass
                                          binding-jlocal add-jlocal loop-body note-recur! *jmemo* jmemo
-                                         host-call-arg-casts host-call-entry static-invoke host-call-target-class
+                                         host-call-arg-casts host-call-entry static-invoke host-call-target-class stamp-prim-ret
                                          with-ret-nhint fi-tag-class fi-adapt-form
                                          parse-params strip-arglist-meta arglist-ret-nkind arglist-type-method? arglist-meta
-                                         str-target-type kw-target-type sb-target-type
+                                         host-call-node
                                          binding-unbox-kind prim-init-cast-kind prim-cast-node
                                          macro-trail-attr macro-fn-arities]]
             [jolt.analyzer.tree :refer [check-recur-tails! fn-free-names check-fn-arities uniquify-params]]
@@ -1064,15 +1064,10 @@
       ;; an overload that answers differently from the method of that name on
       ;; some receiver (Map.forEach on a jolt map, an Iterable too)
       (invoke (var-ref "jolt.host" entry) (into [target] args))
-    (cond-> {:op :host-call
-             :method (subs hname 1)
-             :target target
-             :args args}
-      (str-target-type raw target) (assoc :target-type :str)
-      (kw-target-type raw target) (assoc :target-type :kw)
-      (sb-target-type raw target) (assoc :target-type (sb-target-type raw target))
-      cls (assoc :target-class cls)
-      casts (assoc :arg-casts casts)))))
+      ;; a receiver of a known class resolves the method, and its primitive
+      ;; double or float result types the call: (.doubleValue ^Long x)
+      (let [node (host-call-node hname raw target cls args casts)]
+        (if cls (stamp-prim-ret ctx node env) node)))))
 
 ;; `(Class. args*)` and `(new Class args*)` -> a :host-new node carrying the class
 ;; token and the analyzed args. The Chez back end lowers it to a runtime
@@ -1155,8 +1150,9 @@
       ;; one registry for both, so the decision happens at runtime on what is
       ;; registered. With arguments it is unambiguously a call.
       (and class-target (form-sym? member) (empty? (drop 3 items)))
-        (invoke (var-ref "jolt.host" "static-member")
-                [(const class-target) (const (form-sym-name member))])
+        (stamp-prim-ret ctx (invoke (var-ref "jolt.host" "static-member")
+                                    [(const class-target) (const (form-sym-name member))])
+                        env)
       (and class-target (form-sym? member))
         (static-invoke ctx (host-static class-target (form-sym-name member))
                        (mapv #(analyze ctx % env) (drop 3 items)) env ".")
@@ -1537,9 +1533,10 @@
         ;; ...and a head whose ns half is an alias or a loaded namespace is a
         ;; var reference, so (s/nope) is "No such var: s/nope" at compile time
         ;; as (s/nope 1) is, not "Unknown class s" when it runs.
-        (invoke (var-ref "jolt.host" "static-member")
-                [(const (static-class-ns ctx cns n))
-                 (const n)])
+        (stamp-prim-ret ctx (invoke (var-ref "jolt.host" "static-member")
+                                    [(const (static-class-ns ctx cns n))
+                                     (const n)])
+                        env)
       :else nil)))
 
 ;; A clojure.core numeric cast (bare or clojure.core/-qualified, the latter from
@@ -1776,6 +1773,8 @@
     ;; compiles it as a constant, and so does this -- the quoted-data emitter
     ;; rebuilds it through its type's map->Rec, once per site.
     (jolt.host/record-value-tag form) (quote-node form)
+    ;; ...and a deftype instance likewise, rebuilt through its ->T
+    (jolt.host/deftype-value-tag form) (quote-node form)
     ;; ...and anything else is a live VALUE a macro put in the form it returned,
     ;; not a syntax error: every shape the reader can produce is handled above,
     ;; so what is left came from evaluation. Clojure's compiler falls through to

@@ -499,7 +499,7 @@
             "java.lang.Integer" "java.lang.Long" "java.lang.Math"
             "java.lang.Short" "java.lang.String" "java.lang.StringBuffer"
             "java.lang.StringBuilder"
-            "java.lang.System" "java.net.URI" "java.net.URLDecoder"
+            "java.lang.System" "java.math.MathContext" "java.net.URI" "java.net.URLDecoder"
             "java.net.URLEncoder" "java.time.DayOfWeek"
             "java.time.Duration" "java.time.format.DateTimeFormatter" "java.time.Instant"
             "java.time.LocalDate" "java.time.LocalDateTime" "java.time.LocalTime"
@@ -788,6 +788,7 @@
 (jch-register-supers! "java.lang.Float" '("java.lang.Number" "java.lang.Comparable"))
 (jch-register-supers! "java.math.BigDecimal" '("java.lang.Number" "java.lang.Comparable"))
 (jch-register-supers! "java.math.BigInteger" '("java.lang.Number" "java.lang.Comparable"))
+(jch-register-supers! "java.math.MathContext" '("java.io.Serializable"))
 (jch-register-supers! "java.lang.Boolean" '("java.lang.Comparable" "java.io.Serializable"))
 (jch-register-supers! "java.lang.Character" '("java.lang.Comparable" "java.io.Serializable"))
 (jch-register-supers! "java.util.UUID" '("java.lang.Comparable" "java.io.Serializable"))
@@ -900,6 +901,7 @@
 (jch-register-supers! "java.nio.channels.NonReadableChannelException" '("java.lang.IllegalStateException"))
 (jch-register-supers! "java.nio.channels.NonWritableChannelException" '("java.lang.IllegalStateException"))
 (jch-register-supers! "java.nio.channels.AsynchronousCloseException" '("java.nio.channels.ClosedChannelException"))
+(jch-register-supers! "java.nio.channels.ClosedByInterruptException" '("java.nio.channels.AsynchronousCloseException"))
 (jch-register-supers! "java.nio.channels.FileLockInterruptionException" '("java.io.IOException"))
 ;; The socket channels jolt.socket provides (SocketChannel, ServerSocketChannel)
 ;; and the failures they raise, where java.base puts them.
@@ -1000,7 +1002,8 @@
 ;; leaf/root classes with only Object as super
 (jch-register-supers! "java.lang.Object" '())
 (jch-register-supers! "java.lang.Class" '())
-(jch-register-supers! "java.lang.Throwable" '())
+;; Throwable implements Serializable, so every exception and error does
+(jch-register-supers! "java.lang.Throwable" '("java.io.Serializable"))
 ;; java.lang.reflect — the member objects Class.getDeclaredFields / getMethods /
 ;; getConstructors hand back (java/natives-array.ss, java/host-static-classes.ss).
 ;; The JVM's own shape: Member is the interface all three implement, Executable
@@ -1021,8 +1024,8 @@
 ;; as the JVM does, jolt-of08.8
 (jch-register-supers! "java.lang.Math" '())
 (jch-register-supers! "java.lang.System" '())
-(jch-register-supers! "java.lang.Byte" '("java.lang.Number"))
-(jch-register-supers! "java.lang.Short" '("java.lang.Number"))
+(jch-register-supers! "java.lang.Byte" '("java.lang.Number" "java.lang.Comparable"))
+(jch-register-supers! "java.lang.Short" '("java.lang.Number" "java.lang.Comparable"))
 ;; java.lang.AutoCloseable / java.io.Closeable / java.io.Flushable — the
 ;; interfaces the stream taxonomy actually implements. with-open and every
 ;; (instance? java.io.Closeable x) branch reads them, and a stream that reported
@@ -1109,7 +1112,7 @@
 (jch-register-supers! "java.lang.StringBuilder" '("java.lang.CharSequence" "java.lang.Appendable" "java.lang.Comparable"))
 (jch-register-supers! "java.lang.Appendable" '())
 (jch-register-supers! "java.util.StringTokenizer" '())
-(jch-register-supers! "java.nio.charset.Charset" '())
+(jch-register-supers! "java.nio.charset.Charset" '("java.lang.Comparable"))
 (jch-register-supers! "java.nio.CharBuffer" '("java.nio.Buffer" "java.lang.Comparable" "java.lang.CharSequence" "java.lang.Appendable" "java.lang.Readable"))
 (jch-register-supers! "java.nio.charset.CharsetDecoder" '())
 (jch-register-supers! "java.nio.charset.CharsetEncoder" '())
@@ -1140,7 +1143,7 @@
 ;; (protocol dispatch) and records-interop.ss (instance?). #998.
 (jch-register-supers! "java.util.regex.MatchResult" '())
 (jch-register-supers! "java.util.regex.Matcher" '("java.util.regex.MatchResult"))
-(jch-register-supers! "java.net.URI" '())
+(jch-register-supers! "java.net.URI" '("java.lang.Comparable" "java.io.Serializable"))
 ;; The two www-form-urlencoded utility classes. Their statics have worked since
 ;; #83 (host-static-classes.ss), but nothing put the NAMES in the graph, so
 ;; Class/forName, :import, a type hint and instance? all missed them while the
@@ -1390,7 +1393,11 @@
 ;; the handle shim's class had the same gap the redirect's did below — a tag row
 ;; and no graph row — so it was not a known class, and the statics process.ss
 ;; now registers had nothing to hang an (instance? ProcessHandle …) off
-(jch-register-supers! "java.lang.ProcessHandle" '())
+(jch-register-supers! "java.lang.ProcessHandle" '("java.lang.Comparable"))
+;; Runtime.version()'s class (zip-file.ss) and a file's time stamp (nio-file.ss):
+;; both Comparable, so the default comparator takes them
+(jch-register-supers! "java.lang.Runtime$Version" '("java.lang.Comparable"))
+(jch-register-supers! "java.nio.file.attribute.FileTime" '("java.lang.Comparable"))
 (jch-register-supers! "java.lang.ProcessBuilder" '())
 ;; the redirect shim's class had a tag row but no graph row, so it was not a
 ;; known class: no token, no nested-static modifier bit
@@ -1578,6 +1585,7 @@
 (jch-register-supers! "java.time.temporal.ChronoField" '())
 (jch-register-supers! "java.time.Month" '("java.time.temporal.TemporalAccessor" "java.time.temporal.TemporalAdjuster"))
 (jch-register-supers! "java.time.DayOfWeek" '("java.time.temporal.TemporalAccessor" "java.time.temporal.TemporalAdjuster"))
+(jch-register-supers! "java.time.MonthDay" '("java.time.temporal.TemporalAccessor" "java.time.temporal.TemporalAdjuster" "java.lang.Comparable" "java.io.Serializable"))
 (jch-register-supers! "java.time.Clock" '())
 (jch-register-supers! "java.time.format.DateTimeFormatter" '())
 ;; text / util classes with host shims
@@ -1634,7 +1642,9 @@
             "java.nio.file.FileVisitResult" "java.nio.file.FileVisitOption"
             "java.nio.file.attribute.PosixFilePermission" "java.nio.file.attribute.AclEntryType"
             "java.nio.file.attribute.AclEntryPermission" "java.nio.file.attribute.AclEntryFlag"))
-(jch-register-supers! "java.util.GregorianCalendar" '())
+(jch-register-supers! "java.util.Calendar" '("java.io.Serializable" "java.lang.Cloneable" "java.lang.Comparable"))
+(jch-mark-abstract! "java.util.Calendar")
+(jch-register-supers! "java.util.GregorianCalendar" '("java.util.Calendar"))
 (jch-register-supers! "java.util.Locale" '())
 (jch-register-supers! "java.util.TimeZone" '())
 ;; #inst / (Date.) classes. java.sql.Date and java.sql.Timestamp are Date
@@ -1779,6 +1789,8 @@
     ("double-buffer" . "java.nio.DoubleBuffer")
     ("byte-order" . "java.nio.ByteOrder")
     ("coder-result" . "java.nio.charset.CoderResult")
+    ("math-context" . "java.math.MathContext")
+    ("rounding-mode" . "java.math.RoundingMode")
     ("coding-error-action" . "java.nio.charset.CodingErrorAction")
     ("arraylist" . "java.util.ArrayList")
     ("arrays-aslist" . "java.util.Arrays$ArrayList")

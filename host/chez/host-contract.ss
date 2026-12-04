@@ -1027,6 +1027,26 @@
 ;; "ns.Name" tag, the namespace (as written, not munged) whose map->Name
 ;; rebuilds it; anything else answers nil. A deftype instance is not a record.
 (define (hc-record-value-tag x) (if (jrec-record? x) (jrec-tag x) jolt-nil))
+;; A deftype instance in a form -- a #ns.T[...] literal the reader built, or one
+;; a macro put in its expansion -- answers its "ns.Name" tag when that namespace
+;; holds the ->Name factory that rebuilds it, as the JVM compiler re-emits an
+;; IType constant through its constructor; anything else answers nil.
+(define (hc-deftype-value-tag x)
+  (if (and (jrec? x) (not (jrec-record? x)))
+      (let ((tag (jrec-tag x)))
+        (if (and (string? tag) (hashtable-ref chez-deftype-tag-set tag #f))
+            (let ((i (rdr-string-rindex-char tag #\.)))
+              (if (and i (rdr-bound-fn (substring tag 0 i)
+                                       (string-append "->" (substring tag (+ i 1) (string-length tag)))))
+                  tag
+                  jolt-nil))
+            jolt-nil))
+      jolt-nil))
+;; The field values of a deftype instance, in declaration order, as a vector.
+(define (hc-deftype-value-fields x)
+  (let ((n (jrdesc-nfields (jrec-desc x))))
+    (let loop ((i (fx- n 1)) (acc '()))
+      (if (fx<? i 0) (apply jolt-vector acc) (loop (fx- i 1) (cons (jrec-field-ref x i) acc))))))
 (define (hc-record-type? ctx name)
   (let ((nm (hc-record-tag-name name)))
     (if (and nm (chez-find-ctor-key nm (hc-current-ns ctx))) #t #f)))
@@ -1900,6 +1920,8 @@
   (def-var! "jolt.host" "form-syntax-quote-expand" hc-sq-expand-all)
   (def-var! "jolt.host" "record-type?" hc-record-type?)
   (def-var! "jolt.host" "record-value-tag" hc-record-value-tag)
+  (def-var! "jolt.host" "deftype-value-tag" hc-deftype-value-tag)
+  (def-var! "jolt.host" "deftype-value-fields" hc-deftype-value-fields)
   (def-var! "jolt.host" "record-ctor-key" hc-record-ctor-key)
   (def-var! "jolt.host" "deftype-ctor-class" hc-deftype-ctor-class)
   (def-var! "jolt.host" "record-field-kw?" hc-record-field-kw?)

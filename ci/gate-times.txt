@@ -180,6 +180,7 @@ aotcachepathsmoke 2
 aotcachestarfilesmoke 2
 continuations 2
 enummodel 2
+comparablemodel 2
 grenadine 2
 ioscaling 2
 loadercache 2

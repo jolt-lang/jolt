@@ -475,7 +475,6 @@
     ("embedded-file-store" "getFileStoreAttributeView" 1)
     ("embedded-principal-lookup" "lookupPrincipalByName" 1)
     ("embedded-principal-lookup" "lookupPrincipalByGroupName" 1)
-    ("host-byte-channel" "position" 0 1)
     ("embedded-watch-service" "poll" 0 2)
     ("embedded-watch-service" "take" 0)
     ("embedded-watch-service" "close" 0)
@@ -1494,6 +1493,25 @@
                 (set! class-arms-last (cons k e))
                 n)))))))
 
+;; Object's instance methods on a Class object that the class table does not
+;; carry: (.equals String String), (.hashCode Long). A call on a class token
+;; reaches here only after the class table missed, and is read as a static of
+;; the named class first; when that class registers no static of the name taking
+;; this many arguments, the Class object answers it, as the JVM's compiler does
+;; for (.equals String String). The hash is the one hash answers, so
+;; (= (hash Long) (.hashCode Long)).
+(define class-object-methods
+  (list (cons "equals" (lambda (self o) (jolt=2 self o)))
+        (cons "hashCode" (lambda (self) (nm-hash self)))))
+(define (class-object-method cls name nargs)
+  (let ((m (assoc name class-object-methods)))
+    (and m
+         (host-arity-ok? (cdr m) nargs #t)
+         (let* ((h (lookup-class class-statics-tbl cls))
+                (v (and h (hashtable-ref h name #f))))
+           (not (and (procedure? v) (host-arity-ok? v nargs #f))))
+         (cdr m))))
+
 ;; record-method-dispatch (records.ss) gets a jhost arm: dispatch (.method obj a*)
 ;; through the tag's method table.
 (define host-type-arm
@@ -1533,8 +1551,10 @@
                                    (char=? (string-ref method-name 0) #\-))
                               (substring method-name 1 (string-length method-name))
                               method-name))
-                   (v (host-static-ref (jclass-name obj) mname)))
-              (cond ((procedure? v) (apply v args))
+                   (om (class-object-method (jclass-name obj) mname (length args)))
+                   (v (if om om (host-static-ref (jclass-name obj) mname))))
+              (cond (om (apply om obj args))
+                    ((procedure? v) (apply v args))
                     ((null? args) v)
                     (else (throw-jvm (quote IllegalArgumentException)
                             (string-append (jclass-name obj) "/" mname

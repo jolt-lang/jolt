@@ -221,7 +221,8 @@
 ;; primitive is left to the method. Both targets: the helpers are in the runtime
 ;; file the two hosts share.
 (def ^:private checkcast-preds
-  {"java.lang.String" "string?" "java.lang.Long" "fixnum?" "java.lang.Double" "flonum?"})
+  {"java.lang.String" "string?" "java.lang.Long" "fixnum?" "java.lang.Double" "flonum?"
+   "java.math.BigDecimal" "jbigdec?"})
 (def ^:private unbox-entries {"int" "jolt-unbox-int" "long" "jolt-unbox-long" "char" "jolt-unbox-char"})
 (defn- checkcast-emit [cls e]
   (let [lit (chez-str-lit cls)]

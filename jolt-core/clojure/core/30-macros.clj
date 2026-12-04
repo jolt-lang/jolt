@@ -328,14 +328,17 @@
          (with-open ~(vec (drop 2 bindings)) ~@body)
          (finally (__close ~(first bindings)))))))
 
-;; Binds *math-context*; BigDecimal arithmetic in the dynamic scope rounds its
-;; results to the precision with the rounding mode (default HALF_UP, like
-;; java.math.MathContext).
+;; Binds *math-context* to a java.math.MathContext, expanding as the JVM's does;
+;; BigDecimal arithmetic in the dynamic scope rounds its results to it (default
+;; HALF_UP, MathContext's). The rounding mode names a RoundingMode field; a
+;; keyword spelling (:half-even) is accepted too and names the same field.
 (defmacro with-precision [precision & exprs]
-  (let [[rounding body] (if (= :rounding (first exprs))
-                          [(second exprs) (drop 2 exprs)]
-                          ['HALF_UP exprs])]
-    `(binding [clojure.core/*math-context* {:precision ~precision :rounding '~rounding}]
+  (let [[body rm] (if (= :rounding (first exprs))
+                    (let [r (second exprs)
+                          r (if (keyword? r) (symbol (.toUpperCase (.replace (name r) "-" "_"))) r)]
+                      [(drop 2 exprs) `((. java.math.RoundingMode ~r))])
+                    [exprs nil])]
+    `(binding [clojure.core/*math-context* (java.math.MathContext. ~precision ~@rm)]
        ~@body)))
 
 (defmacro with-bindings [binding-map & body]

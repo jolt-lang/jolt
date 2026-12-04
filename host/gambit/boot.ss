@@ -104,6 +104,11 @@
 ;; java.nio's buffers and ByteOrder, over bytevectors (no byte arrays here: a
 ;; ByteBuffer has no .array, and the typed buffers exist only as views).
 (##include "../chez/java/byte-buffer.ss")
+;; java.math.MathContext, which with-precision binds even with no BigDecimal
+;; here, and RoundingMode's constants: an enum on Chez (bigdec.ss through
+;; java/enums.ss, which this boot does not carry), plain statics here.
+(##include "../chez/java/math-context.ss")
+(register-class-statics! "java.math.RoundingMode" jbd-rounding-mode-constants)
 (##include "../chez/float.ss")  ;; java.lang.Float as a value (jfloat)
 (##include "../chez/surrogates.ss")  ;; a UTF-16 surrogate unit as a Character (jsurr)
 

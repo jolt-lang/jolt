@@ -280,18 +280,28 @@
 (define jolt-c-isatty
   (and (not (eq? (sa-os-family) 'windows))
        (jolt-foreign-proc-safe "isatty" '(int) 'int)))
+;; Windows only: #(GetStdHandle GetFileType GetConsoleMode), built on first use
+;; at run time (a literal foreign-procedure is a boot relocation on Windows) and
+;; kept, since System/console asks on every call.
+(define jolt-win-std-procs-memo #f)
+(define (jolt-win-std-procs)
+  (or jolt-win-std-procs-memo
+      (begin
+        (sa-load-shared-object "kernel32.dll")
+        (let ((v (vector (sa-foreign-procedure-runtime "GetStdHandle" '(int) 'void* #f)
+                         (sa-foreign-procedure-runtime "GetFileType" '(void*) 'unsigned-32 #f)
+                         (sa-foreign-procedure-runtime "GetConsoleMode" '(void* u8*) 'int #f))))
+          (set! jolt-win-std-procs-memo v)
+          v))))
 ;; Is descriptor FD (1 or 2) a terminal? #t when it cannot tell, which keeps the
 ;; port the process started with. Windows asks the standard handle rather than
 ;; the C runtime's descriptor table, whose owner is whichever CRT answers.
 (define (jolt-std-fd-terminal? fd)
   (guard (e (#t #t))
     (if (eq? (sa-os-family) 'windows)
-        (begin
-          (sa-load-shared-object "kernel32.dll")
-          (let ((get-std (sa-foreign-procedure-runtime "GetStdHandle" '(int) 'void* #f))
-                (file-type (sa-foreign-procedure-runtime "GetFileType" '(void*) 'unsigned-32 #f)))
-            ;; FILE_TYPE_CHAR: a console, or a device such as NUL
-            (= 2 (file-type (get-std (if (= fd 1) -11 -12))))))
+        (let ((procs (jolt-win-std-procs)))
+          ;; FILE_TYPE_CHAR: a console, or a device such as NUL
+          (= 2 ((vector-ref procs 1) ((vector-ref procs 0) (if (= fd 1) -11 -12)))))
         (if jolt-c-isatty (= 1 (jolt-c-isatty fd)) #t))))
 ;; Is descriptor FD (0, 1 or 2) attached to a console? Unlike
 ;; jolt-std-fd-terminal? this answers #f when it cannot tell, as System/console
@@ -301,14 +311,12 @@
 (define (jolt-std-fd-console? fd)
   (guard (e (#t #f))
     (if (eq? (sa-os-family) 'windows)
-        (begin
-          (sa-load-shared-object "kernel32.dll")
-          (let ((get-std (sa-foreign-procedure-runtime "GetStdHandle" '(int) 'void* #f))
-                (get-mode (sa-foreign-procedure-runtime "GetConsoleMode" '(void* u8*) 'int #f))
-                (mode (make-bytevector 4 0)))
-            ;; no handle or INVALID_HANDLE_VALUE: GetConsoleMode fails, so #f
-            (not (= 0 (get-mode (get-std (case fd ((0) -10) ((1) -11) (else -12)))
-                                mode)))))
+        (let ((procs (jolt-win-std-procs))
+              (mode (make-bytevector 4 0)))
+          ;; no handle or INVALID_HANDLE_VALUE: GetConsoleMode fails, so #f
+          (not (= 0 ((vector-ref procs 2)
+                     ((vector-ref procs 0) (case fd ((0) -10) ((1) -11) (else -12)))
+                     mode))))
         (and jolt-c-isatty (= 1 (jolt-c-isatty fd))))))
 ;; (jolt-swallow-io on-fail body ...): BODY's value, or (ON-FAIL) when BODY
 ;; raises an i/o error; anything else propagates. The light form of R6RS guard —
@@ -517,18 +525,36 @@
 ;; thread, can make libc calls on this thread. Two mkdir races in 2,900 lost
 ;; EEXIST that way and reported ENOMEM (jolt-lang/jolt#1529). So the thread's
 ;; errno address is taken first, and the call and the read sit inside
-;; disable-interrupts, which holds off the collect request. The arguments must
-;; not be able to raise: nothing here would re-enable interrupts. Same three
+;; disable-interrupts, which holds off the collect request. The operator and
+;; operands are evaluated before interrupts go off, and a raise from the call
+;; itself (a foreign procedure refusing an argument's type) re-enables them on
+;; its way out: left disabled, nothing would collect again and the timer ticks
+;; that preempt fibers would stop. The handler is installed before the call and
+;; the errno read sits inside it, so nothing runs between the two. Same three
 ;; accessor spellings process.ss uses: Darwin/BSD, glibc/musl, then bionic.
 (define-syntax io-call+errno
   (syntax-rules ()
-    ((_ call)
-     (let ((loc (and io-errno-loc (io-errno-loc))))
-       (disable-interrupts)
-       (let* ((r call)
-              (err (if loc (sa-foreign-ref 'int loc 0) 0)))
-         (enable-interrupts)
-         (values r err))))))
+    ((_ (f arg ...))
+     (io-call+errno-run f arg ...))))
+(define-syntax io-call+errno-run
+  (lambda (x)
+    (syntax-case x ()
+      ((_ f arg ...)
+       (with-syntax (((t ...) (generate-temporaries #'(arg ...))))
+         #'(let ((fp f) (t arg) ...)
+             (let ((loc (and io-errno-loc (io-errno-loc))))
+               (disable-interrupts)
+               (call-with-values
+                 (lambda ()
+                   (with-exception-handler
+                     (lambda (c) (enable-interrupts) (raise-continuable c))
+                     (lambda ()
+                       (let* ((r (fp t ...))
+                              (err (if loc (sa-foreign-ref 'int loc 0) 0)))
+                         (values r err)))))
+                 (lambda (r err)
+                   (enable-interrupts)
+                   (values r err))))))))))
 
 ;; --- how many processors can this process use ---------------------------------
 ;; Backs jolt.host/available-processors, which Runtime.availableProcessors and
@@ -4678,6 +4704,7 @@
 ;; BigDecimal: the jbigdec value type + bigdec/decimal?/class/equality/
 ;; printing. Loads LAST so its set!-wraps of jolt-class/jolt=2/the printers sit
 ;; outermost over every earlier extension.
+(load "host/chez/java/math-context.ss")  ; MathContext + RoundingMode constants (shared with gambit)
 (load "host/chez/java/bigdec.ss")
 (load "host/chez/float.ss")                       ; java.lang.Float as a value (jfloat)
 (load "host/chez/surrogates.ss")                  ; a UTF-16 surrogate unit as a Character (jsurr)

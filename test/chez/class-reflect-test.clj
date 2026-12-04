@@ -95,6 +95,19 @@
                             (str (miss-msg #(java.sql.DriverManager/getConnection "x")))))
           true)
 
+;; The default comparator takes a java.time value whose class the JDK marks
+;; Comparable (the corpus runner has no java.time provider, so these are here).
+;; The class graph check itself is make comparablemodel.
+(check-eq "sorted-set takes the Comparable java.time values"
+          (mapv #(count (sorted-set %)) [(java.time.MonthDay/of 1 2) java.time.Month/MAY
+                                         java.time.DayOfWeek/MONDAY java.time.temporal.ChronoUnit/DAYS
+                                         java.time.temporal.ChronoField/YEAR (java.time.LocalDate/of 2020 1 1)])
+          [1 1 1 1 1 1])
+(check-eq "the java.time enums are Comparable"
+          (mapv #(instance? Comparable %) [java.time.Month/MAY java.time.DayOfWeek/MONDAY
+                                           java.time.temporal.ChronoUnit/DAYS java.time.temporal.ChronoField/YEAR])
+          [true true true true])
+
 (if (empty? @failures)
   (println "CLASS-REFLECT-TEST OK")
   (do (doseq [f @failures] (println "FAIL:" f))
