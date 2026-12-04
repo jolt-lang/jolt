@@ -3390,8 +3390,18 @@
         (let ((rewritten (walk form)))
           (if has-lambda?
               (eval rewritten (interaction-environment))
-              (parameterize ((run-cp0 (lambda (cp0 x) x)))
-                (interpret rewritten (interaction-environment))))))))
+              ;; Skip cp0 for THIS form only. interpret asks (run-cp0) once,
+              ;; before it runs the form, so the hook puts the caller's value
+              ;; back as it answers: a bare parameterize would stay in force
+              ;; for everything the form goes on to run -- a require compiling
+              ;; another namespace, a deferred fn's first call
+              ;; (deferred-fn-force!) -- and all of that would be compiled
+              ;; without cp0 and cptypes. That code stays slower for the life
+              ;; of the process and compiles no faster: the back end spends on
+              ;; the unoptimized code what cp0 and cptypes would have cost.
+              (let ((outer (run-cp0)))
+                (parameterize ((run-cp0 (lambda (cp0 x) (run-cp0 outer) x)))
+                  (interpret rewritten (interaction-environment)))))))))
 
 ;; Attach meta to an already-interned var (the declare/no-init emission path:
 ;; (def ^:dynamic *x*) must be bindable before its root is set).
