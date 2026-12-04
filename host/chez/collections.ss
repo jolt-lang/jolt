@@ -1534,19 +1534,94 @@
 ;; the map may stay in array mode; otherwise the slots become a trie first and
 ;; the key goes in there. Replacing a key keeps its position. Assoc of the value
 ;; already held is the map itself, in both modes.
+;; Fast 32-bit unsigned hash and equality for the five dominant callback-free
+;; key types (same set pmap-fast-get specializes). Returns a fixnum hash, or #f
+;; for exotic keys / non-fixnum hashes (32-bit host) so callers fall back.
+(define-syntax pmap-fast-key-hash
+  (syntax-rules ()
+    ((_ k0)
+     (let ((k k0))
+       (cond ((keyword-t? k) (let ((h (keyword-t-khash k))) (and (fixnum? h) (hamt-and h hmask))))
+             ((fixnum? k) (let ((h (murmur3-hash-fixnum-u32 k))) (and (fixnum? h) h)))
+             ((string? k) (let ((h (string-hasheq k))) (and (fixnum? h) (hamt-and h hmask))))
+             ((symbol-t? k) (let ((h (symbol-hasheq k))) (and (fixnum? h) (hamt-and h hmask))))
+             ((char? k) (char->integer k))
+             (else #f))))))
+(define-syntax pmap-fast-key=?
+  (syntax-rules ()
+    ((_ ck0 k0)
+     (let ((ck ck0) (k k0))
+       (cond ((keyword-t? ck) (and (keyword-t? k) (eq? ck k)))
+             ((fixnum? ck) (and (fixnum? k) (fx=? ck k)))
+             ((string? ck) (and (string? k) (string=? ck k)))
+             ((char? ck) (eq? ck k))
+             (else (jolt=2 ck k)))))))
+
 (define (pmap-hash-write-result m root r added)
   (cond ((unbox added) (make-pmap r (fx+ (pmap-cnt m) 1)))
         ((eq? r root) m)
         (else (make-pmap r (pmap-cnt m)))))
+;; Flattened, box-free hash-mode assoc for the dominant key types (keyword,
+;; fixnum, string, symbol, char): returns (values new-node added?) instead of
+;; allocating a box per assoc and compares keys inline without jolt=2 dispatch.
+(define (pmap-hash-assoc-fast m root h k v)
+  (let-values (((r added?)
+                (let lp ((node root) (shift 0))
+                  (let* ((bit (hamt-bitpos h shift))
+                         (dm (hnode-dmap node))
+                         (nm (hnode-nmap node))
+                         (arr (hnode-arr node)))
+                    (cond
+                      ((not (hamt=? 0 (hamt-and dm bit)))
+                       (let* ((i (fx* 2 (hamt-arr-index dm bit)))
+                              (ck (sa-uvector-ref arr i)))
+                         (if (pmap-fast-key=? ck k)
+                             (let ((j (sa-ufx+ i 1)))
+                               (if (eq? (sa-uvector-ref arr j) v)
+                                   (values node #f)
+                                   (values (make-hnode dm nm (vec-set arr j v)) #f)))
+                             (let ((b (split-hashed-leaves (fx+ shift 5) (key-hash ck) ck
+                                                           (sa-uvector-ref arr (sa-ufx+ i 1)) h k v)))
+                               (values (make-hnode (hamt-and dm (hamt-not bit)) (hamt-ior nm bit)
+                                                   (vec-entry->branch arr i (fx+ (hamt-branch-slot arr nm bit) 1) b))
+                                       #t)))))
+                      ((not (hamt=? 0 (hamt-and nm bit)))
+                       (let* ((j (hamt-branch-slot arr nm bit))
+                              (b (sa-uvector-ref arr j)))
+                         (cond
+                           ((hnode? b)
+                            (let-values (((nb added?) (lp b (fx+ shift 5))))
+                              (if (eq? nb b)
+                                  (values node #f)
+                                  (values (make-hnode dm nm (vec-set arr j nb)) added?))))
+                           ((not (hamt=? h (hcoll-hash b)))
+                            (values (make-hnode dm nm (vec-set arr j (nest-bucket (fx+ shift 5) b h k v))) #t))
+                           (else
+                            (let* ((al (hcoll-alist b)) (p (assoc-jolt k al)))
+                              (cond ((not p)
+                                     (values (make-hnode dm nm (vec-set arr j (make-hcoll (hcoll-hash b) (bucket-add al k v)))) #t))
+                                    ((eq? (cdr p) v) (values node #f))
+                                    (else (values (make-hnode dm nm (vec-set arr j (make-hcoll (hcoll-hash b) (alist-replace p v al)))) #f))))))))
+                      (else
+                       (values (make-hnode (hamt-ior dm bit) nm (vec-insert2 arr (fx* 2 (hamt-arr-index dm bit)) k v)) #t)))))))
+    (cond (added? (make-pmap r (fx+ (pmap-cnt m) 1)))
+          ((eq? r root) m)
+          (else (make-pmap r (pmap-cnt m))))))
 (define (pmap-hash-assoc m root k v)
-  (let* ((added (box #f)) (r (node-assoc root 0 (key-hash k) k v added)))
-    (pmap-hash-write-result m root r added)))
+  (let ((h (pmap-fast-key-hash k)))
+    (if h
+        (pmap-hash-assoc-fast m root h k v)
+        (let* ((added (box #f)) (r (node-assoc root 0 (key-hash k) k v added)))
+          (pmap-hash-write-result m root r added)))))
 
 (define (pmap-array-assoc-at m root i k v)
   (cond ((fx>=? i 0)
-         (if (eq? (vector-ref root (fx+ i 1)) v)
+         (if (eq? (sa-uvector-ref root (sa-ufx+ i 1)) v)
              m
-             (make-pmap (vec-set root (fx+ i 1) v) (pmap-cnt m))))
+             (make-pmap (if (sa-ufx=? (vector-length root) 2)
+                            (vector (sa-uvector-ref root 0) v)
+                            (vec-set root (sa-ufx+ i 1) v))
+                        (pmap-cnt m))))
         ((pmap-array-keep? (pmap-cnt m) k)
          (make-pmap (vec-append2 root k v) (fx+ (pmap-cnt m) 1)))
         (else (pmap-hash-assoc m (amap->hnode root) k v))))
@@ -2532,14 +2607,124 @@
     ((coll k1 v1 k2 v2 k3 v3 k4 v4)
      (amap-assoc-pairs coll (jolt-assoc-fb4 coll k1 v1 k2 v2 k3 v3 k4 v4) (vector k1 v1 k2 v2 k3 v3 k4 v4)
        (i1 k1 v1) (i2 k2 v2) (i3 k3 v3) (i4 k4 v4)))
-    ((coll k v) (meta-carry coll (jolt-assoc1 coll k v)))
+    ((coll k v) (jolt-assoc3 coll k v))
     ((coll . kvs)
      (meta-carry coll
        (let loop ((coll coll) (kvs kvs))
          (cond ((null? kvs) coll)
                ((null? (cdr kvs)) (throw-jvm (quote IllegalArgumentException) "assoc expects an even number of key/vals"))
                (else (loop (jolt-assoc1 coll (car kvs) (cadr kvs)) (cddr kvs)))))))))
-(define jolt-assoc3 (lambda (coll k v) (meta-carry coll (jolt-assoc1 coll k v))))
+(define (jolt-assoc3 coll k v)
+  (if (pmap? coll)
+      (let ((r (pmap-assoc coll k v)) (mt (pmap-meta coll)))
+        (if (or (eq? mt jolt-nil) (eq? r coll))
+            r
+            (%mk-pmap (pmap-root r) (pmap-cnt r) 0 mt)))
+      (meta-carry coll (jolt-assoc1 coll k v))))
+
+;; Single-descent persistent associative update at key K:
+;; binds OLD-VAR to the current value at K (or jolt-nil if absent), evaluates
+;; COMPUTE-EXPR to obtain the new value, and writes it back in one array scan
+;; or one HAMT descent for pmap with a fast callback-free key (keyword, fixnum,
+;; string, symbol, char), direct 1-entry map for nil, and jolt-get + jolt-assoc3
+;; for all other receivers/keys (pvec, defrecord, sorted map, exotic keys).
+(define-syntax pmap-update-step
+  (syntax-rules ()
+    ((_ m-expr k-expr old-var compute-expr)
+     (let ((m m-expr) (k k-expr))
+       (cond
+         ((pmap? m)
+          (let ((root (pmap-root m)))
+            (if (not (hnode? root))
+                (if (or (keyword-t? k) (fixnum? k) (string? k) (char? k) (symbol-t? k))
+                    (let* ((len (vector-length root))
+                           (i (if (keyword-t? k)
+                                  (let lp ((j 0))
+                                    (cond ((sa-ufx>=? j len) -1)
+                                          ((eq? (sa-uvector-ref root j) k) j)
+                                          (else (lp (sa-ufx+ j 2)))))
+                                  (amap-index root len k)))
+                           (old-var (if (sa-ufx>=? i 0) (sa-uvector-ref root (sa-ufx+ i 1)) jolt-nil))
+                           (nv compute-expr))
+                      (cond
+                        ((sa-ufx>=? i 0)
+                         (if (eq? old-var nv)
+                             m
+                             (%mk-pmap (if (sa-ufx=? len 2)
+                                           (vector (sa-uvector-ref root 0) nv)
+                                           (vec-set root (sa-ufx+ i 1) nv))
+                                       (pmap-cnt m) 0 (pmap-meta m))))
+                        ((pmap-array-keep? (pmap-cnt m) k)
+                         (%mk-pmap (vec-append2 root k nv) (fx+ (pmap-cnt m) 1) 0 (pmap-meta m)))
+                        (else
+                         (let ((r (pmap-hash-assoc m (amap->hnode root) k nv))
+                               (mt (pmap-meta m)))
+                           (if (eq? mt jolt-nil) r (%mk-pmap (pmap-root r) (pmap-cnt r) 0 mt))))))
+                    (let* ((old-var (amap-get root k jolt-nil))
+                           (nv compute-expr))
+                      (jolt-assoc3 m k nv)))
+                (let ((h (pmap-fast-key-hash k)))
+                  (if h
+                      (let-values (((r added?)
+                                    (let lp ((node root) (shift 0))
+                                      (let* ((bit (hamt-bitpos h shift))
+                                             (dm (hnode-dmap node))
+                                             (nm (hnode-nmap node))
+                                             (arr (hnode-arr node)))
+                                        (cond
+                                          ((not (hamt=? 0 (hamt-and dm bit)))
+                                           (let* ((i (fx* 2 (hamt-arr-index dm bit)))
+                                                  (ck (sa-uvector-ref arr i)))
+                                             (if (pmap-fast-key=? ck k)
+                                                 (let* ((j (sa-ufx+ i 1))
+                                                        (old-var (sa-uvector-ref arr j))
+                                                        (nv compute-expr))
+                                                   (if (eq? old-var nv)
+                                                       (values node #f)
+                                                       (values (make-hnode dm nm (vec-set arr j nv)) #f)))
+                                                 (let* ((old-var jolt-nil)
+                                                        (nv compute-expr)
+                                                        (b (split-hashed-leaves (fx+ shift 5) (key-hash ck) ck
+                                                                                (sa-uvector-ref arr (sa-ufx+ i 1)) h k nv)))
+                                                   (values (make-hnode (hamt-and dm (hamt-not bit)) (hamt-ior nm bit)
+                                                                       (vec-entry->branch arr i (fx+ (hamt-branch-slot arr nm bit) 1) b))
+                                                           #t)))))
+                                          ((not (hamt=? 0 (hamt-and nm bit)))
+                                           (let* ((j (hamt-branch-slot arr nm bit))
+                                                  (b (sa-uvector-ref arr j)))
+                                             (cond
+                                               ((hnode? b)
+                                                (let-values (((nb added?) (lp b (fx+ shift 5))))
+                                                  (if (eq? nb b)
+                                                      (values node #f)
+                                                      (values (make-hnode dm nm (vec-set arr j nb)) added?))))
+                                               ((not (hamt=? h (hcoll-hash b)))
+                                                (let* ((old-var jolt-nil) (nv compute-expr))
+                                                  (values (make-hnode dm nm (vec-set arr j (nest-bucket (fx+ shift 5) b h k nv))) #t)))
+                                               (else
+                                                (let* ((al (hcoll-alist b)) (p (assoc-jolt k al)))
+                                                  (if (not p)
+                                                      (let* ((old-var jolt-nil) (nv compute-expr))
+                                                        (values (make-hnode dm nm (vec-set arr j (make-hcoll (hcoll-hash b) (bucket-add al k nv)))) #t))
+                                                      (let* ((old-var (cdr p)) (nv compute-expr))
+                                                        (if (eq? old-var nv)
+                                                            (values node #f)
+                                                            (values (make-hnode dm nm (vec-set arr j (make-hcoll (hcoll-hash b) (alist-replace p nv al)))) #f)))))))))
+                                          (else
+                                           (let* ((old-var jolt-nil) (nv compute-expr))
+                                             (values (make-hnode (hamt-ior dm bit) nm (vec-insert2 arr (fx* 2 (hamt-arr-index dm bit)) k nv)) #t))))))))
+                        (cond (added? (%mk-pmap r (fx+ (pmap-cnt m) 1) 0 (pmap-meta m)))
+                              ((eq? r root) m)
+                              (else (%mk-pmap r (pmap-cnt m) 0 (pmap-meta m)))))
+                      (let* ((old-var (node-get root 0 (key-hash k) k jolt-nil))
+                             (nv compute-expr))
+                        (jolt-assoc3 m k nv)))))))
+         ((jolt-nil? m)
+          (let* ((old-var jolt-nil) (nv compute-expr))
+            (make-pmap (vector k nv) 1)))
+         (else
+          (let* ((old-var (jolt-get m k jolt-nil)) (nv compute-expr))
+            (jolt-assoc3 m k nv))))))))
 ;; The entry test of a fused assoc chain (jolt.passes.edit-chains). The chain
 ;; runs all of its operands before its edits, which is unobservable only when
 ;; the edits run no user code: the receiver is nil, or an array-mode map that

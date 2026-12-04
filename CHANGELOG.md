@@ -79,6 +79,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   world goes from 35.4MB to 33.8MB of static image, 44MB to 43MB resident, and
   10.4MB to 9.9MB of binary.
 
+- **`update-in`, `assoc-in` and `fnil` are native, and a map `assoc` allocates
+  less.** `update-in` and `assoc-in` walk a vector path by index, with no
+  closure, no path destructuring and no `apply` for up to three extra
+  arguments. At each map level keyed by a keyword, integer, string, symbol or
+  char, `assoc-in` and `update-in` with at most one extra argument read the old
+  value and write the new one in a single scan or trie descent, where they used
+  to `get` and then `assoc`. An `update-in` whose path is not a vector or that
+  takes more extra arguments, and any level that is a vector, record or sorted
+  map or whose key is of another type, still goes through `get` and `assoc`.
+  `fnil` answers a fn with fixed arities for
+  one to three arguments, as the JVM's does, in place of a rest list and an
+  `apply`. A hash-map `assoc` on those five key types no longer allocates a box
+  to report whether the key was new, and replacing the value of a one-entry map
+  builds its two slots directly. 300,000 rounds of
+  `(update-in m [:a :b (mod i 16)] (fnil inc 0))` go from 200ms to 26ms.
+
 ## [0.8.33] - 2026-12-04
 
 `go` blocks run on fibers by default, so a parked go no longer holds an OS

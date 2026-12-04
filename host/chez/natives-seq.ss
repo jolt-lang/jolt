@@ -131,6 +131,54 @@
             ((acc x) (td-cat-reduce rrf acc (jolt-invoke1 f x)))
             ((acc x . xs) (td-cat-reduce rrf acc (apply jolt-invoke f x xs)))))))))
 
+;; Canonical Clojure fnil with fixed arities matching JVM clojure.core/fnil:
+;; avoids rest-list / jolt-apply on 1..3 args, checks (procedure? f) once at
+;; creation, and registers variadic arity statically by code name (no per-call
+;; mutex or weak-hashtable write when constructed inside loops).
+(jolt-register-variadic-name! "clojure.core$fnil$fn__5118" 3)
+(jolt-register-variadic-name! "clojure.core$fnil$fn__5122" 3)
+(jolt-register-variadic-name! "clojure.core$fnil$fn__5126" 3)
+(define jolt-fnil
+  (case-lambda
+    ((f x)
+     (if (procedure? f)
+         (jvm-class-named clojure.core$fnil$fn__5118
+           (case-lambda
+             ((a) (f (if (jolt-nil? a) x a)))
+             ((a b) (f (if (jolt-nil? a) x a) b))
+             ((a b c) (f (if (jolt-nil? a) x a) b c))
+             ((a b c . ds) (jolt-apply f (if (jolt-nil? a) x a) b c (jolt-rest-seq ds)))))
+         (jvm-class-named clojure.core$fnil$fn__5118
+           (case-lambda
+             ((a) (jolt-invoke-t1 f (if (jolt-nil? a) x a)))
+             ((a b) (jolt-invoke-t2 f (if (jolt-nil? a) x a) b))
+             ((a b c) (jolt-invoke-t3 f (if (jolt-nil? a) x a) b c))
+             ((a b c . ds) (jolt-apply f (if (jolt-nil? a) x a) b c (jolt-rest-seq ds)))))))
+    ((f x y)
+     (if (procedure? f)
+         (jvm-class-named clojure.core$fnil$fn__5122
+           (case-lambda
+             ((a b) (f (if (jolt-nil? a) x a) (if (jolt-nil? b) y b)))
+             ((a b c) (f (if (jolt-nil? a) x a) (if (jolt-nil? b) y b) c))
+             ((a b c . ds) (jolt-apply f (if (jolt-nil? a) x a) (if (jolt-nil? b) y b) c (jolt-rest-seq ds)))))
+         (jvm-class-named clojure.core$fnil$fn__5122
+           (case-lambda
+             ((a b) (jolt-invoke-t2 f (if (jolt-nil? a) x a) (if (jolt-nil? b) y b)))
+             ((a b c) (jolt-invoke-t3 f (if (jolt-nil? a) x a) (if (jolt-nil? b) y b) c))
+             ((a b c . ds) (jolt-apply f (if (jolt-nil? a) x a) (if (jolt-nil? b) y b) c (jolt-rest-seq ds)))))))
+    ((f x y z)
+     (if (procedure? f)
+         (jvm-class-named clojure.core$fnil$fn__5126
+           (case-lambda
+             ((a b) (f (if (jolt-nil? a) x a) (if (jolt-nil? b) y b)))
+             ((a b c) (f (if (jolt-nil? a) x a) (if (jolt-nil? b) y b) (if (jolt-nil? c) z c)))
+             ((a b c . ds) (jolt-apply f (if (jolt-nil? a) x a) (if (jolt-nil? b) y b) (if (jolt-nil? c) z c) (jolt-rest-seq ds)))))
+         (jvm-class-named clojure.core$fnil$fn__5126
+           (case-lambda
+             ((a b) (jolt-invoke-t2 f (if (jolt-nil? a) x a) (if (jolt-nil? b) y b)))
+             ((a b c) (jolt-invoke-t3 f (if (jolt-nil? a) x a) (if (jolt-nil? b) y b) (if (jolt-nil? c) z c)))
+             ((a b c . ds) (jolt-apply f (if (jolt-nil? a) x a) (if (jolt-nil? b) y b) (if (jolt-nil? c) z c) (jolt-rest-seq ds)))))))))
+
 ;; (into to xform from): transduce `from` through `xform` with conj as the rf.
 (define (into-xform to xform from)
   (if (htable-sorted? to) (sorted-into to xform from) (into-xform-conj to xform from)))
