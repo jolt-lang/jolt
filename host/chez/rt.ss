@@ -2737,7 +2737,7 @@
 ;; aot-replay-def-ordinals!): a build's pass 1 may then load from the cache and
 ;; still hand the emit walk a stamped program. #f, or #(file stamps) collecting
 ;; (ns name ord) for stamps against FILE.
-(define jolt-def-ordinal-sink (make-parameter #f))
+(define jolt-def-ordinal-sink (make-thread-parameter #f))
 (define (var-def-ordinal-stamp1! file ns name ord)
   (let ((k (var-def-ordinal-key file ns name))
         (sink (jolt-def-ordinal-sink)))
@@ -2765,7 +2765,7 @@
 ;; whether that var was already defined before the load's first def of it. Only
 ;; NS is recorded — a require nested in the load defines another namespace's
 ;; vars for real, and the recompile will not load that namespace again.
-(define jolt-def-capture (make-parameter #f))
+(define jolt-def-capture (make-thread-parameter #f))
 (define (jolt-def-capture-note! cap ns name)
   (when (string=? ns (vector-ref cap 0))
     (let ((k (string-append ns "/" name)) (t (vector-ref cap 1)))
@@ -2809,14 +2809,14 @@
 (define (load-frame-file f) (vector-ref f 0))
 (define (load-frame-ord f) (vector-ref f 1))
 (define (load-frame-ns f) (vector-ref f 2))
-(define jolt-load-frames (make-parameter '()))
+(define jolt-load-frames (make-thread-parameter '()))
 (define jolt-form-ordinal (make-parameter #f))
 ;; While a build walk visits a loaded file: #(file ordinal settled later) for each
 ;; enclosing file's form that loaded it. A var the enclosing file defines after that
 ;; form was not visible to the loaded file, whatever the loaded file's own counter
 ;; says. A var that form itself defined has one ordinal however many files it named,
 ;; so those are told apart by file: SETTLED ran by now, LATER had not.
-(define jolt-form-outer-frames (make-parameter '()))
+(define jolt-form-outer-frames (make-thread-parameter '()))
 (define (var-def-visible-in-outer-frames? ns name)
   (let ((frames (jolt-form-outer-frames)))
     (or (null? frames)

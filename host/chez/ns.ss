@@ -341,6 +341,8 @@
 ;;                                            (k force-named?)
 (define ns-load-target! #f)
 (define (set-ns-load-target! f) (set! ns-load-target! f))
+(define ns-preload-targets! #f)
+(define (set-ns-preload-targets! f) (set! ns-preload-targets! f))
 (define ns-with-load-opts #f)
 (define (set-ns-with-load-opts! f) (set! ns-with-load-opts f))
 
@@ -360,6 +362,27 @@
 ;; parser this, chez-register-spec! and ce-scan-requires! (compile-eval.ss) all
 ;; route through.
 (define (ns-load+register specs force-named? use?)
+  (when (and ns-preload-targets! (not force-named?) (pair? specs))
+    (let ((targets
+           (let loop-outer ((xs specs) (acc '()))
+             (if (null? xs)
+                 (reverse acc)
+                 (let loop-inner ((ys (expand-libspec (car xs))) (acc acc))
+                   (if (null? ys)
+                       (loop-outer (cdr xs) acc)
+                       (let* ((parsed (parse-libspec (car ys)))
+                              (target (and parsed (car parsed)))
+                              (opt-names (if parsed (map car (cdr parsed)) '()))
+                              (alias-only? (and target
+                                                (member "as-alias" opt-names)
+                                                (not (member "as" opt-names))
+                                                (not use?))))
+                         (loop-inner (cdr ys)
+                                     (if (and target (not alias-only?) (not (member target acc)))
+                                         (cons target acc)
+                                         acc)))))))))
+      (when (and (pair? targets) (pair? (cdr targets)))
+        (ns-preload-targets! targets))))
   (for-each
     (lambda (s0)
       (for-each

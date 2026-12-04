@@ -513,6 +513,7 @@
 ;; emit walk (ei-emit-ns-records) checks every app form and prints them, once each.
 (define jolt-check-in-build (make-parameter #f))
 (define jolt-check-printed (make-hashtable string-hash string=?))
+(define jolt-check-printed-mu (make-mutex))
 
 (define (jolt-print-diags! diags warn?)
   (let ((port (current-error-port)))
@@ -526,10 +527,15 @@
                    (msg (jolt-get d diag-kw-msg jolt-nil))
                    (line (string-append (if loc (string-append loc ": ") "") "warning: "
                                         (if (jolt-nil? msg) "" (jolt-str-render-one msg)))))
-              (unless (hashtable-contains? jolt-check-printed line)
-                (when (jolt-check-in-build) (hashtable-set! jolt-check-printed line #t))
-                (display line port)
-                (newline port)))))
+              (let ((should-print?
+                     (jolt-with-mutex jolt-check-printed-mu
+                       (and (not (hashtable-contains? jolt-check-printed line))
+                            (begin
+                              (when (jolt-check-in-build) (hashtable-set! jolt-check-printed line #t))
+                              #t)))))
+                (when should-print?
+                  (display line port)
+                  (newline port))))))
         (loop (jolt-seq (seq-more s)))))))
 (define (jolt-check-run! node warn?)
   (unless jolt-check-off?
@@ -1253,3 +1259,31 @@
           (if (eof-object? form)
               last
               (loop (eval form))))))))
+
+;; Initialize one-time lazy compiler globals before spawning parallel require
+;; workers, and clear inherited per-form thread parameters inside each worker.
+(define (jolt-ce-prepare-parallel!)
+  (unless jolt-check-off?
+    (unless jolt-check-form-fn
+      (set! jolt-check-form-fn (var-deref "jolt.passes.types" "check-form"))
+      (set! jolt-check-raise-fn (var-deref "jolt.passes.types" "raise-check-errors!"))
+      (set! jolt-check-unit ((var-deref "jolt.passes.types" "new-unit")))))
+  (unless jolt-ce-eval-sites-cell
+    (set! jolt-ce-eval-sites-cell
+      (or (var-cell-lookup "jolt.backend-scheme" "*eval-sites?*") 'none)))
+  (unless ce-objx-cell
+    (let ((c (var-cell-lookup "jolt.analyzer" "*objx*")))
+      (when c (set! ce-objx-cell c))))
+  (unless jolt-eval-site-spath
+    (set! jolt-eval-site-spath
+      (or (var-cell-lookup "clojure.core" "*source-path*") 'none))))
+
+(define (jolt-ce-with-parallel-worker thunk)
+  (parameterize ((jolt-aot-capture #f)
+                 (jolt-aot-capture-file #f)
+                 (jolt-eval-site-armed #f)
+                 (jolt-eval-site-cell #f)
+                 (jolt-current-source #f)
+                 (jolt-throw-source #f)
+                 (hc-cached-expand-1 #f))
+    (thunk)))

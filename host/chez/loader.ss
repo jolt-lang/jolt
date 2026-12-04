@@ -143,6 +143,8 @@
 ;; aot-readers-digest). A merge adds to the registry, so it invalidates the
 ;; memo — declared here, before the first merge can run.
 (define aot-readers-digest-memo 'unset)
+(define aot-readers-epoch 0)
+(define aot-readers-computing? (make-thread-parameter #f))
 (define (data-readers-table) (var-deref "clojure.core" "*data-readers*"))
 ;; tag keyword (:#time/date) -> its registered reader symbol, or #f.
 (define (data-reader-symbol tag)
@@ -269,7 +271,9 @@
           (apply jolt-assoc (if (pmap? cur) cur empty-pmap)
                  (pmap-fold m (lambda (k v a) (cons k (cons v a))) '()))))
       (set! data-readers-active #t)
-      (set! aot-readers-digest-memo 'unset)
+      (jolt-with-mutex ldr-tbl-mu
+        (set! aot-readers-epoch (fx+ aot-readers-epoch 1))
+        (set! aot-readers-digest-memo 'unset))
       ;; eagerly load each reader fn's namespace so the rewritten call resolves.
       ;; Tolerant — a data_readers entry must not kill the project load — but a
       ;; failure is reported in full (ldr-warn-reader-ns-failed!), or the miss
@@ -1179,7 +1183,8 @@
 ;; that had just seen the file exist find it gone, and two processes compiling
 ;; the same namespace ended one of them with a FileNotFoundException.
 (define (aot-write-sidecar! path write!)
-  (let ((tmp (string-append path ".part" (number->string (get-process-id)))))
+  (let ((tmp (string-append path ".part" (number->string (get-process-id))
+                            "-" (number->string (get-thread-id)))))
     (guard (e (else (guard (e2 (#t #f)) (delete-file tmp #f)) #f))
       (let ((out (open-output-file tmp 'replace)))
         ;; closed on a failed write too, or the .part stays open (and, on
@@ -1345,6 +1350,7 @@
        (not (ldr-build-aot-cache?))))
 ;; #(manifest out-port process owner-lock) once started
 (define aot-worker-state (vector #f #f #f #f))
+(define aot-worker-mu (make-mutex))
 ;; aot-jobs-<pid>-<nonce>.edn: the pid says whose it is, and the nonce keeps two
 ;; runs that were handed the same pid (reuse, or Wine, which gives every
 ;; top-level process the same one) from sharing a manifest.
@@ -1398,14 +1404,15 @@
 ;; #t when a worker owns the job, #f when the caller must compile it here.
 (define (aot-enqueue-compile! scm so)
   (and (aot-async?)
-       (or (vector-ref aot-worker-state 1) (aot-worker-start!))
-       (let ((out (vector-ref aot-worker-state 1)))
-         (and out
-              (guard (e (else #f))
-                (write (list scm so) out)
-                (newline out)
-                (flush-output-port out)
-                #t)))))
+       (jolt-with-mutex aot-worker-mu
+         (and (or (vector-ref aot-worker-state 1) (aot-worker-start!))
+              (let ((out (vector-ref aot-worker-state 1)))
+                (and out
+                     (guard (e (else #f))
+                       (write (list scm so) out)
+                       (newline out)
+                       (flush-output-port out)
+                       #t)))))))
 (define (aot-run-job! job)
   (let* ((scm (car job))
          (so (cadr job))
@@ -1862,8 +1869,8 @@
   (hashtable-clear! aot-res-digest-memo)
   (hashtable-clear! aot-ct-state-memo)
   (hashtable-clear! aot-assumed-memo)
-  (unless (eq? aot-readers-digest-memo 'computing)
-    (set! aot-readers-digest-memo 'unset)))
+  (set! aot-readers-epoch (fx+ aot-readers-epoch 1))
+  (set! aot-readers-digest-memo 'unset))
 (define (aot-own-key name)
   (let ((m (hashtable-ref aot-own-key-memo name #f)))
     (if m
@@ -1931,15 +1938,19 @@
 ;; cutting a recursive walk — a reader namespace that requires the namespace
 ;; being keyed — at the same constant an empty registry folds to.
 (define (aot-readers-digest)
-  (cond
-    ((eq? aot-readers-digest-memo 'unset)
-     (set! aot-readers-digest-memo 'computing)
-     (let* ((names (sort string<? (aot-reader-namespaces)))
-            (d (fold-left (lambda (h ns) (aot-hash-mix h (aot-ns-digest ns))) 17 names)))
-       (set! aot-readers-digest-memo d)
-       d))
-    ((eq? aot-readers-digest-memo 'computing) 17)
-    (else aot-readers-digest-memo)))
+  (if (aot-readers-computing?)
+      17
+      (let ((m aot-readers-digest-memo))
+        (if (not (eq? m 'unset))
+            m
+            (let ((ep aot-readers-epoch))
+              (parameterize ((aot-readers-computing? #t))
+                (let* ((names (sort string<? (aot-reader-namespaces)))
+                       (d (fold-left (lambda (h ns) (aot-hash-mix h (aot-ns-digest ns))) 17 names)))
+                  (jolt-with-mutex ldr-tbl-mu
+                    (when (fx= ep aot-readers-epoch)
+                      (set! aot-readers-digest-memo d)))
+                  d)))))))
 (define (aot-ns-digest name)
   ;; a namespace's whole contribution: its own hash, the files its compile read,
   ;; its deps', and the project's data readers. All four so a change anywhere
@@ -2229,14 +2240,15 @@
       (hashtable-delete! aot-res-digest-memo name)
       (hashtable-delete! aot-ct-state-memo name)
       (hashtable-delete! aot-assumed-memo name)
-      (unless (eq? aot-readers-digest-memo 'computing)
-        (set! aot-readers-digest-memo 'unset)))))
+      (set! aot-readers-epoch (fx+ aot-readers-epoch 1))
+      (set! aot-readers-digest-memo 'unset))))
 ;; The artifact under its full key: the captured Scheme, then its fasl.
 (define (aot-publish-artifact! name own deps res captured stamps)
   (let* ((base (aot-base-full name own deps res))
          (scm (string-append base ".scm"))
          (so  (string-append base ".so"))
-         (pid (number->string (get-process-id)))
+         (pid (string-append (number->string (get-process-id))
+                             "-" (number->string (get-thread-id))))
          (tmp-scm (string-append base ".tmp" pid ".scm"))
          (tmp-so  (string-append base ".tmp" pid ".so")))
     ;; also the read-only cache's miss: open-output-file is refused, nothing is
@@ -2312,7 +2324,7 @@
 ;; namespaces, whose defs DO get set!-overridden after load, never take this
 ;; path at all. Non-fatal — a repeated failure just misses every run.
 ;; The file a cached artifact is being loaded for, while it loads.
-(define aot-loading-file (make-parameter #f))
+(define aot-loading-file (make-thread-parameter #f))
 ;; Replay the first-def stamps a source load of the artifact's file made (rt.ss
 ;; var-def-ordinals): a cached load runs compiled defs outside the reader walk
 ;; that stamps them, and a build's pass 1 loading from the cache would otherwise
@@ -3564,6 +3576,103 @@
   (lambda (target force-named?)
     (aot-record-dep! target)
     (load-namespace* target force-named?)))
+
+;; Preload independent targets of a multi-libspec require/use across a bounded
+;; pool of worker threads so large namespace fan-outs compile in parallel.
+;; ns-load+register still runs the sequential loop afterwards so AOT dep
+;; recording, alias/refer registration, cycle retries, and error reporting stay
+;; deterministic in exact source order.
+(define ldr-par-mu (make-mutex))
+(define ldr-par-active-extras 0)
+(define (ldr-par-max-threads)
+  (let ((v (getenv "JOLT_PARALLEL_REQUIRE")))
+    (cond
+      ((or (not v) (string=? v "")) 4)
+      ((aot-env-off? "JOLT_PARALLEL_REQUIRE") 1)
+      (else (let ((n (string->number v)))
+              (if (and (fixnum? n) (fx>=? n 1)) (fxmin n 16) 4))))))
+(define (ldr-preload-targets! targets)
+  (let ((prep (sa-baked-global 'jolt-ce-prepare-parallel!))
+        (wrap (sa-baked-global 'jolt-ce-with-parallel-worker))
+        (in-bld (sa-baked-global 'jolt-check-in-build)))
+    (when (and (procedure? prep)
+               (procedure? wrap)
+               (not (and (procedure? in-bld) (in-bld)))
+               (not (ldr-reload-all?))
+               (not (ldr-verbose?))
+               (not (ldr-source-only?))
+               (not (jolt-current-fiber))
+               (not (jolt-txn-running?))
+               (not (sa-profile-instrumenting?))
+               (not (jolt-debug-locals-instrumenting?))
+               (not (jolt-truthy? (guard (_ (#t #f)) (var-deref "clojure.core" "*compile-files*")))))
+      (let ((max-threads (ldr-par-max-threads)))
+        (when (fx>? max-threads 1)
+          (let ((unloaded (filter (lambda (t) (not (ns-dedup-loaded? t))) targets)))
+            (when (and (pair? unloaded) (pair? (cdr unloaded)))
+              (let* ((pending (list->vector unloaded))
+                     (m (vector-length pending))
+                     (max-extras (fx- max-threads 1))
+                     (n-extra
+                      (jolt-with-mutex ldr-par-mu
+                        (let* ((avail (fx- max-extras ldr-par-active-extras))
+                               (n (fxmin avail (fx- m 1))))
+                          (if (fx>? n 0)
+                              (begin
+                                (set! ldr-par-active-extras (fx+ ldr-par-active-extras n))
+                                n)
+                              0)))))
+                (when (fx>? n-extra 0)
+                  (prep)
+                  (ldr-file-cells-ready?)
+                  (let ((q-mu (make-mutex))
+                        (done-cv (make-condition))
+                        (next-idx 0)
+                        (remaining n-extra))
+                    (define (run-work!)
+                      (wrap
+                        (lambda ()
+                          (parameterize ((aot-dep-sink #f)
+                                         (io-file-read-sink #f)
+                                         (jolt-def-ordinal-sink #f)
+                                         (jolt-def-capture #f)
+                                         (jolt-load-frames '())
+                                         (jolt-load-wrap #f)
+                                         (ldr-file-load-path #f)
+                                         (aot-loading-file #f))
+                            (let loop ()
+                              (let ((i (jolt-with-mutex q-mu
+                                         (if (fx<? next-idx m)
+                                             (let ((cur next-idx))
+                                               (set! next-idx (fx+ cur 1))
+                                               cur)
+                                             #f))))
+                                (when i
+                                  (guard (e (else #f))
+                                    (load-namespace* (vector-ref pending i) #f))
+                                  (loop))))))))
+                    (define (worker-done!)
+                      (jolt-with-mutex ldr-par-mu
+                        (set! ldr-par-active-extras (fx- ldr-par-active-extras 1)))
+                      (jolt-with-mutex q-mu
+                        (set! remaining (fx- remaining 1))
+                        (when (fx=? remaining 0)
+                          (condition-broadcast done-cv))))
+                    (do ((k 0 (fx+ k 1))) ((fx=? k n-extra))
+                      (guard (e (else (worker-done!)))
+                        (fork-thread/daemon #t
+                          (lambda ()
+                            (dynamic-wind
+                              void
+                              (lambda () (rdr-default-modes!) (run-work!))
+                              worker-done!)))))
+                    (run-work!)
+                    (jolt-with-mutex q-mu
+                      (let wait ()
+                        (when (fx>? remaining 0)
+                          (jolt-condition-wait done-cv q-mu)
+                          (wait))))))))))))))
+(set-ns-preload-targets! ldr-preload-targets!)
 
 ;; ns-with-load-opts interprets the keyword flags clojure.core's load-libs
 ;; collects, once for the whole call: :reload forces the NAMED libs past the
