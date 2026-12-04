@@ -36,19 +36,48 @@
 ;; cannot go 'ambiguous, because a fqn identifies exactly one var.
 (define source-registry-by-fqn (make-hashtable string-hash string=?))
 (define (srcreg-record-for-fqn fqn)
+  (srcreg-drain!)
   (and (string? fqn) (hashtable-ref source-registry-by-fqn fqn #f)))
+(define (srcreg-register-locked! procname ns nm file line)
+  (let ((rec (vector ns nm file line))
+        (existing (hashtable-ref source-registry procname #f)))
+    (hashtable-set! source-registry-by-fqn (string-append ns "/" nm) rec)
+    (cond
+      ((not existing) (hashtable-set! source-registry procname rec))
+      ((and (vector? existing)
+            (or (not (equal? (vector-ref existing 0) ns))
+                (not (equal? (vector-ref existing 1) nm))))
+       (hashtable-set! source-registry procname 'ambiguous)))))
 (define (jolt-register-source! procname ns nm file line)
   (jolt-with-mutex source-registry-mu
-    (let ((rec (vector ns nm file line))
-          (existing (hashtable-ref source-registry procname #f)))
-      (hashtable-set! source-registry-by-fqn (string-append ns "/" nm) rec)
-      (cond
-        ((not existing) (hashtable-set! source-registry procname rec))
-        ((and (vector? existing)
-              (or (not (equal? (vector-ref existing 0) ns))
-                  (not (equal? (vector-ref existing 1) nm))))
-         (hashtable-set! source-registry procname 'ambiguous)))))
+    (srcreg-drain-locked!)
+    (srcreg-register-locked! procname ns nm file line))
   jolt-nil)
+;; Deferred fn-def source rows from def-var-lazy-meta!: row is #(proc-or-#t file-or-#f line),
+;; where #t means "ns/nm", and #t / 'c in file means ns-derived .clj / .cljc path.
+(define srcreg-pending '())
+(define (srcreg-pend! ns nm row)
+  (jolt-with-mutex source-registry-mu
+    (set! srcreg-pending (cons (cons ns (cons nm row)) srcreg-pending))))
+(define (srcreg-drain-locked!)
+  (unless (null? srcreg-pending)
+    (let ((ps (reverse srcreg-pending)))
+      (set! srcreg-pending '())
+      (for-each (lambda (p)
+                  (let* ((ns (car p)) (nm (cadr p)) (row (cddr p))
+                         (k (vector-ref row 0))
+                         (f (vector-ref row 1))
+                         (file (cond ((eq? f #t) (lazy-meta-ns-file ns ".clj"))
+                                     ((eq? f 'c) (lazy-meta-ns-file ns ".cljc"))
+                                     (f f)
+                                     (else jolt-nil))))
+                    (srcreg-register-locked!
+                      (if (eq? k #t) (string-append ns "/" nm) k)
+                      ns nm file (vector-ref row 2))))
+                ps))))
+(define (srcreg-drain!)
+  (when (pair? srcreg-pending)
+    (jolt-with-mutex source-registry-mu (srcreg-drain-locked!))))
 (def-var! "jolt.host" "register-source!" jolt-register-source!)
 
 ;; The continuation to walk for an uncaught value: the one jolt-throw captured for
@@ -208,6 +237,7 @@
 ;; (source-name . offset); only a mapped frame reads it, since only a mapped
 ;; frame prints a line. Error traces and the sampler both resolve through this.
 (define (srcreg-logical-frames nm source-pair)
+  (srcreg-drain!)
   (let ((src (and nm (hashtable-ref source-registry nm #f))))
     (if (not (and nm (or src (not (srcreg-plumbing-name? nm)))))
         '()
@@ -1090,6 +1120,7 @@
   (let ((want (make-hashtable string-hash string=?)))
     (for-each (lambda (f) (when (string? f) (hashtable-set! want f #t))) (seq->list files))
     (let-values (((ks vs) (jolt-with-mutex source-registry-mu
+                            (srcreg-drain-locked!)
                             (hashtable-entries source-registry-by-fqn))))
       (let loop ((i 0) (acc '()))
         (if (fx=? i (vector-length ks))
@@ -1258,6 +1289,7 @@
 ;; it, then this fn at the call. Deepest first, matching the order the callers
 ;; splice these in.
 (define (jolt-site-frame* site)
+  (srcreg-drain!)
   (srcreg-entry-frames (car site)
                        (hashtable-ref source-registry (car site) #f)
                        (cdr site)))

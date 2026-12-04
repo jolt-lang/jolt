@@ -106,6 +106,7 @@ file-mtime
 files-digest
 find-var
 fn-form-parse
+fnsrc-pos-info
 fnsrc-row-src
 fnsrc-with-memo
 form-bigdec-source

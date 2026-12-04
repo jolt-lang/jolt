@@ -396,3 +396,12 @@
 ;; is still uninitialised, which Chez reports as "variable lp__2 is not bound".
 ;; So a literal whose free names meet this set gets no maker. See fnsrc-maker-site.
 (def ^:dynamic *letrec-binders* #{})
+
+;; Lazy def metadata descriptors + deferred source-registry rows on the
+;; open-world Chez runtime spine (off during seed mint, direct-link builds,
+;; Gambit, or when JOLT_LAZY_META=0).
+(def lazy-meta (atom true))
+(defn set-lazy-meta! [on] (reset! lazy-meta (boolean on)))
+(defn lazy-meta? []
+  (and @lazy-meta (defer-fns?) (var-cache?) (not (direct-link?)) (not (seed-mint?))
+       (identical? :chez (target))))

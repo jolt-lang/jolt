@@ -329,7 +329,14 @@
 ;; --no-trace run …`), which this takes off ARGS before it decides. A `jolt build`
 ;; binary is unaffected: its prologues are baked at build time, so this runtime
 ;; switch cannot add them. Returns the arguments left to dispatch.
+(define (jolt-lazy-meta-init-from-env!)
+  (let ((c (var-cell-lookup "jolt.backend-scheme.session" "set-lazy-meta!")))
+    (when (and c (var-cell-defined? c))
+      (let ((sl (var-cell-deref c)))
+        (when (procedure? sl) (sl (not (jolt-lazy-meta-off?))))))))
+(jolt-lazy-meta-init-from-env!)
 (define (jolt-trace-init! args)
+  (jolt-lazy-meta-init-from-env!)
   (let ((args (if (and (pair? args) (equal? (car args) "--no-trace"))
                   (begin (jolt-trace-set-off!) (cdr args))
                   args)))

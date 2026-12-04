@@ -41,6 +41,7 @@ host/chez/rt.ss::jolt-capture-throwable!
 host/chez/rt.ss::jolt-defer-fn-inits
 host/chez/rt.ss::jolt-eval-top-form
 host/chez/rt.ss::jolt-host-call
+host/chez/rt.ss::jolt-lazy-meta-off?
 host/chez/rt.ss::jolt-object-repr
 host/chez/rt.ss::jolt-raise-thrown
 host/chez/rt.ss::jolt-random
@@ -51,8 +52,12 @@ host/chez/rt.ss::jolt-str-join-sep
 host/chez/rt.ss::jolt-table-add!
 host/chez/rt.ss::jolt-throw
 host/chez/rt.ss::jolt-unwrap-throw
+host/chez/rt.ss::lazy-meta-has-key?
+host/chez/rt.ss::lazy-meta-has-num-hint?
+host/chez/rt.ss::lazy-meta-truthy?
 host/chez/rt.ss::register-code-value!
 host/chez/rt.ss::register-proc-name!
+host/chez/rt.ss::set-var-lazy-meta!
 host/chez/rt.ss::var-def-ordinal
 host/chez/rt.ss::var-def-visible-in-outer-frames?
 host/chez/rt.ss::var-redefined-clear!

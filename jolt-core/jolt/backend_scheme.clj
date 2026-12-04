@@ -327,6 +327,10 @@
 ;; A def's :meta is a jolt map value. Non-empty? (a plain def carries {}).
 (defn- jmeta-nonempty? [m] (and (map? m) (pos? (count m))))
 
+(defn- lazy-meta-desc [node]
+  (when (session/lazy-meta?)
+    (literals/meta-desc (:ns node) (:meta-expr node) (:meta node))))
+
 ;; The meta argument to def-var-with-meta!. When the analyzer attached a
 ;; :meta-expr (metadata with values to evaluate, e.g. ^{:a some-fn}), emit it as a
 ;; runtime expression; otherwise the static :meta map as quoted data.
@@ -1295,18 +1299,28 @@
 ;; the fn's own name). Returns "" when off / not a positioned fn def, so the seed
 ;; mint's output stays byte-identical. Direct-link builds already register via
 ;; emit-def-cached; this covers the open-world eval path.
-(defn- trace-source-reg [node]
+(defn- trace-source-parts [node]
   (let [init (:init node) pos (:pos node)]
-    (if (and (or (trace-frames?) (source-reg?)) (= :fn (:op init)) (:name init) pos)
-      (let [nm (munge-name (:name init))
-            key (if *qualifying-ns*
-                  (str (munge-name *qualifying-ns*) "/" nm)
-                  nm)]
-        (str " (jolt-register-source! " (chez-str-lit key) " "
-             (chez-str-lit (:ns node)) " " (chez-str-lit (:name node)) " "
-             (if (:file pos) (chez-str-lit (:file pos)) "jolt-nil") " "
-             (or (:line pos) 0) ")"))
-      "")))
+    (when (and (or (trace-frames?) (source-reg?)) (= :fn (:op init)) (:name init) pos)
+      (let [nm (munge-name (:name init))]
+        [(if *qualifying-ns* (str (munge-name *qualifying-ns*) "/" nm) nm)
+         (:file pos) (or (:line pos) 0)]))))
+(defn- trace-source-reg [node]
+  (if-let [[key file line] (trace-source-parts node)]
+    (str " (jolt-register-source! " (chez-str-lit key) " "
+         (chez-str-lit (:ns node)) " " (chez-str-lit (:name node)) " "
+         (if file (chez-str-lit file) "jolt-nil") " "
+         line ")")
+    ""))
+(defn- trace-source-datum [node]
+  (when-let [[key file line] (trace-source-parts node)]
+    (let [ns (:ns node)
+          f (cond (nil? file) "#f"
+                  (= file (literals/desc-ns-file ns ".clj")) "#t"
+                  (= file (literals/desc-ns-file ns ".cljc")) "c"
+                  :else (chez-str-lit file))]
+      (str "#(" (if (= key (str ns "/" (:name node))) "#t" (chez-str-lit key)) " "
+           f " " line ")"))))
 
 ;; A (register-inline-method type-name proto method fn) / register-method call whose
 ;; fn arg is a single-arity impl literal. Returns [type-name proto method fn-node] or
@@ -1357,20 +1371,28 @@
             *fnsrc-def-init?* (and (= :fn (:op (:init node)))
                                    (or (nil? (:name (:init node)))
                                        (= (:name (:init node)) (:name node))))]
-    (let [reg (trace-source-reg node)
+    (let [reg (volatile! (trace-source-reg node))
           d (cond
               (:no-init node)
               (if (jmeta-nonempty? (:meta node))
                 ;; set-var-meta! interns the same cell declare-var! returns, so
                 ;; declare-var! runs LAST — a no-init def evaluates to its var,
                 ;; like the JVM ((var? (def x)) is true), not set-var-meta!'s void.
-                (str "(begin (set-var-meta! " (chez-str-lit (:ns node)) " " (chez-str-lit (:name node)) " "
-                     (emit-def-meta node) ")"
-                     " (declare-var! " (chez-str-lit (:ns node)) " " (chez-str-lit (:name node)) "))")
+                (let [md (lazy-meta-desc node)]
+                  (str "(begin (" (if md "set-var-lazy-meta! " "set-var-meta! ")
+                       (chez-str-lit (:ns node)) " " (chez-str-lit (:name node)) " "
+                       (if md (str "'" md) (emit-def-meta node)) ")"
+                       " (declare-var! " (chez-str-lit (:ns node)) " " (chez-str-lit (:name node)) "))"))
                 (str "(declare-var! " (chez-str-lit (:ns node)) " " (chez-str-lit (:name node)) ")"))
               (jmeta-nonempty? (:meta node))
-              (str "(def-var-with-meta! " (chez-str-lit (:ns node)) " " (chez-str-lit (:name node)) " "
-                   (emit-def-fn-init node #(emit (:init node))) " " (emit-def-meta node) ")")
+              (let [init (emit-def-fn-init node #(emit (:init node)))]
+                (if-let [md (lazy-meta-desc node)]
+                  (let [src (when (not= "" @reg) (trace-source-datum node))]
+                    (when src (vreset! reg ""))
+                    (str "(def-var-lazy-meta! " (chez-str-lit (:ns node)) " " (chez-str-lit (:name node)) " "
+                         init " '" md (if src (str " '" src) "") ")"))
+                  (str "(def-var-with-meta! " (chez-str-lit (:ns node)) " " (chez-str-lit (:name node)) " "
+                       init " " (emit-def-meta node) ")")))
               :else
               (str "(def-var-plain! " (chez-str-lit (:ns node)) " " (chez-str-lit (:name node)) " "
                    (emit-def-fn-init node #(emit (:init node))) ")"))
@@ -1389,9 +1411,9 @@
           ;; form's own evaluation may already dump a closure it just created.
           pre (if (= freg "") "" (str "(begin" freg " "))
           post (if (= freg "") "" ")")
-          body (if (= (str reg creg) "") d
+          body (if (= (str @reg creg) "") d
                    (let [v (fresh-label "_dv$")]
-                     (str "(let ((" v " " d "))" reg creg " " v ")")))]
+                     (str "(let ((" v " " d "))" @reg creg " " v ")")))]
       (str pre body post))))
 
 ;; throw, with the site the reporter needs.
@@ -1557,11 +1579,13 @@
                    (str "(jolt-set-field! " (emit (:obj node)) " " kw " " (emit (:val node)) ")")))
     ;; a non-top-level defmacro -> def the expander fn + mark the var a macro at
     ;; runtime (the spine does the same for top-level forms).
-    :defmacro (str "(begin (def-var-with-meta! " (chez-str-lit (:ns node)) " " (chez-str-lit (:name node)) " "
-                   (emit (:fn node)) " "
-                   (emit-def-meta node)
-                   ") (mark-macro! " (chez-str-lit (:ns node)) " "
-                   (chez-str-lit (:name node)) ") jolt-nil)")))
+    :defmacro (let [md (lazy-meta-desc node)]
+                (str "(begin (" (if md "def-var-lazy-meta! " "def-var-with-meta! ")
+                     (chez-str-lit (:ns node)) " " (chez-str-lit (:name node)) " "
+                     (emit (:fn node)) " "
+                     (if md (str "'" md) (emit-def-meta node))
+                     ") (mark-macro! " (chez-str-lit (:ns node)) " "
+                     (chez-str-lit (:name node)) ") jolt-nil)"))))
 
 ;; Host references and constructions.
 (defn- emit-host-node [node]

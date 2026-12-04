@@ -486,10 +486,10 @@
         ;; back with no positions: its positions ride alongside
         pos (when (and (nil? *psite-owner*) (empty? frees) (nil? lives)
                        (not= :gambit (target)) (not (seed-mint?)))
-              (when-let [t (fnsrc-pos-table (:src-form node))]
-                [(or (fnsrc-pos-file (:src-form node))
+              (when-let [info (jolt.host/fnsrc-pos-info (:src-form node))]
+                [(or (nth info 0)
                      (let [p (:pos node)] (when (map? p) (:file p))))
-                 t]))]
+                 (nth info 1)]))]
     (if (or lives (nil? *cache-cells*)
             ;; nothing captured, nothing to recover: the restore wrapper
             ;; binds no free names, so this closure never needs a layout

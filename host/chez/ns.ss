@@ -528,11 +528,13 @@
 ;; JVM. ns-aliases is an empty map (map? is true).
 (define ns-kw-private (keyword #f "private"))
 (define (var-private? c)
-  (let* ((m (var-cell-meta c))
-         (rc (var-cell-resolve-cache c)))
-    (if (and rc (eq? (vector-ref rc 0) m))
-        (vector-ref rc 1)
-        (and m (jolt-truthy? (jolt-get m ns-kw-private))))))
+  (let ((raw (var-cell-meta-raw c)))
+    (if (pair? raw)
+        (lazy-meta-truthy? raw 'private)
+        (let ((rc (var-cell-resolve-cache c)))
+          (if (and rc (eq? (vector-ref rc 0) raw))
+              (vector-ref rc 1)
+              (and raw (jolt-truthy? (jolt-get raw ns-kw-private))))))))
 ;; A namespace maps class names as well as vars, and the JVM keeps the two apart:
 ;; a class mapping is an IMPORT, never an intern, so ns-interns / ns-publics /
 ;; ns-map's intern layer must skip it. jolt holds a class mapping as a cell —

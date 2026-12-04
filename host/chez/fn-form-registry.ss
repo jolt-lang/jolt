@@ -74,25 +74,23 @@
 (define (image-register-fn-form! name form ns free-names . rest)
   (let* ((lv (if (null? rest) #f (car rest)))
          (mk (if (or (null? rest) (null? (cdr rest))) #f (cadr rest)))
-         (cls (if (or (null? rest) (null? (cdr rest)) (null? (cddr rest))) #f (caddr rest))))
+         (cls (if (or (null? rest) (null? (cdr rest)) (null? (cddr rest))) #f (caddr rest)))
+         (reg (vector form ns free-names
+                      (if (or (not lv) (jolt-nil? lv)) free-names lv)
+                      mk
+                      #f
+                      cls
+                      jolt-resolve-epoch)))
     (jolt-with-mutex fn-form-tbl-mu
       (fn-name-note! name)
       (fn-flags-note! name)
-      (let ((reg (vector form ns free-names
-                         (if (or (not lv) (jolt-nil? lv)) free-names lv)
-                         mk
-                         #f
-                         cls)))
-        (hashtable-set! fn-form-epoch-tbl reg jolt-resolve-epoch)
-        (hashtable-set! fn-form-tbl name reg))))
+      (hashtable-set! fn-form-tbl name reg)))
   jolt-nil)
-;; registration vector -> jolt-resolve-epoch (rt.ss) when it was registered: a
-;; recompile from the source is the load's own compile only while that epoch
-;; has not moved (specialize.ss spec-owner-reg).
-(define fn-form-epoch-tbl (make-weak-eq-hashtable))
+;; Slot 7 holds jolt-resolve-epoch at registration time (no weak-eq-hashtable
+;; overhead on every registration and every GC).
 (define (fn-form-resolves-as-loaded? reg)
-  (let ((e (jolt-with-mutex fn-form-tbl-mu (hashtable-ref fn-form-epoch-tbl reg #f))))
-    (and e (fx= e jolt-resolve-epoch))))
+  (and (fx>? (vector-length reg) 7)
+       (fx= (vector-ref reg 7) jolt-resolve-epoch)))
 ;; The reader positions of a top-level literal's list forms, which its
 ;; registered text reads back without: name -> (file . table), the table the
 ;; back end's "line:column ..." (fnsrc.clj fnsrc-pos-table) as UTF-8 bytes until
@@ -171,9 +169,9 @@
     (when cs
       (let ((um (jolt-truthy? (var-cell-deref (car cs))))
             (as (jolt-truthy? (var-cell-deref (cdr cs)))))
-        (if (or um (not as))
-            (hashtable-set! fn-flags-tbl name (cons um as))
-            (hashtable-delete! fn-flags-tbl name))))))
+        (cond
+          ((or um (not as)) (hashtable-set! fn-flags-tbl name (cons um as)))
+          ((fx>? (hashtable-size fn-flags-tbl) 0) (hashtable-delete! fn-flags-tbl name)))))))
 (define (fn-flags-of name)
   (jolt-with-mutex fn-form-tbl-mu (hashtable-ref fn-flags-tbl name fn-flags-default)))
 ;; The class a registered literal's closures report, from the name its code

@@ -6,8 +6,9 @@
   (:require [clojure.string :as str]
             [jolt.host
              :refer [form-sym? form-sym-name form-sym-ns form-sym-meta form-list? form-vec? form-map? form-set? form-char? form-literal? form-elements form-vec-items form-map-pairs form-set-items form-char-code form-regex? form-regex-source form-inst? form-inst-source form-uuid? form-uuid-source form-bigdec? form-bigdec-source form-class-value? form-class-value-name form-coll-meta]]
+            [jolt.ir :refer [distinct-const-keys?]]
             [jolt.backend-scheme.names :refer [chez-str-lit]]
-            [jolt.backend-scheme.hoist :refer [hoist-const]]))
+            [jolt.backend-scheme.hoist :refer [hoist-const unique-keyword-key-literal? *const-pool*]]))
 
 (defn emit-const [v]
   (cond
@@ -329,3 +330,162 @@
            :map (quoted-items-same? (mapcat identity (form-map-pairs a))
                                     (mapcat identity (form-map-pairs b)))
            (= (emit-quoted a) (emit-quoted b))))))
+
+;; --- lazy metadata descriptors (rt.ss def-var-lazy-meta!) -------------------
+;; Constant def metadata encoded as one quoted Scheme datum built on first read.
+;; See host/chez/rt.ss lazy-meta-decode for the inverse encoding.
+(def ^:dynamic *desc-ns* nil)
+
+(def ^:private desc-common-kws
+  #{"arglists" "line" "column" "file" "private" "doc" "dynamic" "macro" "tag"
+    "added" "static" "inline" "const" "test" "ns" "name" "deprecated" "no-doc"
+    "redef" "once" "protocol"})
+
+(defn- desc-kw-name-ok? [nm]
+  (or (contains? desc-common-kws nm)
+      (let [n (count nm)
+            first-ok (fn [c] (let [i (int c)]
+                               (or (and (>= i 97) (<= i 122)) (and (>= i 65) (<= i 90))
+                                   (contains? #{\* \! \? \< \> \= \_} c))))
+            rest-ok (fn [c] (let [i (int c)]
+                              (or (first-ok c) (and (>= i 48) (<= i 57))
+                                  (contains? #{\- \+ \. \/} c))))]
+        (and (pos? n) (first-ok (nth nm 0)) (every? rest-ok (subs nm 1))))))
+
+(defn- desc-str-or-f [s] (if s (chez-str-lit s) "#f"))
+
+(defn- desc-tagged [tag body] (str "(" tag " " body ")"))
+
+(defn- desc-const [v]
+  (cond
+    (nil? v) "()"
+    (keyword? v) (let [kns (namespace v) nm (name v)]
+                   (if (and (nil? kns) (desc-kw-name-ok? nm))
+                     nm
+                     (desc-tagged "k" (str (desc-str-or-f kns) " " (chez-str-lit nm)))))
+    (form-char? v) (str "#\\x" (format "%x" (form-char-code v)))
+    (boolean? v) (if v "#t" "#f")
+    (string? v) (chez-str-lit v)
+    (and (number? v)
+         (not (jolt.host/form-float-value? v))
+         (not (jolt.host/form-bigdec-value? v))) (emit-const v)
+    :else nil))
+
+(defn- desc-all [f xs]
+  (loop [xs (seq xs) acc []]
+    (if xs
+      (when-let [e (f (first xs))] (recur (next xs) (conj acc e)))
+      acc)))
+
+(defn- desc-coll [tag f xs]
+  (when-let [es (desc-all f xs)]
+    (str "(" tag (apply str (map (fn [e] (str " " e)) es)) ")")))
+
+(declare form-desc)
+
+(defn- with-desc-meta [form d]
+  (when d
+    (if-let [m (quoted-coll-meta form)]
+      (when-let [md (form-desc m)]
+        (desc-tagged "wm" (str d " " md)))
+      d)))
+
+(defn- sym-desc [form]
+  (let [m (form-sym-meta form) sns (form-sym-ns form) nm (form-sym-name form)]
+    (if (and m (pos? (count m)))
+      (when-let [md (form-desc m)]
+        (desc-tagged "ym" (str (desc-str-or-f sns) " " (chez-str-lit nm) " " md)))
+      (if sns
+        (str "#(" (chez-str-lit sns) " " (chez-str-lit nm) ")")
+        (str "#(" (chez-str-lit nm) ")")))))
+
+(defn- desc-sorted [items text-of]
+  (binding [*quote-pool* nil *const-pool* nil]
+    (map second (sort-by first (map (fn [x] [(text-of x) x]) items)))))
+
+(defn form-desc [form]
+  (cond
+    (or (form-char? form) (form-literal? form)) (desc-const form)
+    (form-sym? form) (sym-desc form)
+    (form-set? form) (with-desc-meta form (desc-coll "s" form-desc (desc-sorted (form-set-items form) emit-quoted)))
+    (form-list? form) (with-desc-meta form (desc-coll "l" form-desc (form-elements form)))
+    (form-vec? form) (with-desc-meta form (desc-coll "v" form-desc (form-vec-items form)))
+    (form-map? form) (with-desc-meta form
+                       (desc-coll "m" form-desc
+                                  (mapcat (fn [p] [(nth p 0) (nth p 1)]) (form-map-pairs form))))
+    (emit-quoted-sourced form) nil
+    (jolt.host/record-value-tag form) nil
+    (and (map? form) (= :jolt/tagged (get form :jolt/type))) nil
+    (map? form) (desc-coll "m" form-desc
+                           (mapcat identity
+                                   (desc-sorted (map (fn [k] [k (get form k)]) (keys form))
+                                                (fn [p] (str (emit-quoted (nth p 0)) " "
+                                                             (emit-quoted (nth p 1)))))))
+    (vector? form) (desc-coll "v" form-desc form)
+    (set? form) (desc-coll "s" form-desc (desc-sorted form emit-quoted))
+    (seq? form) (desc-coll "l" form-desc form)
+    :else nil))
+
+(defn node-desc [n]
+  (when-not (:site-id n)
+    (case (:op n)
+      :const (desc-const (:val n))
+      :quote (binding [*quote-meta* true] (form-desc (:form n)))
+      :the-var (desc-tagged "var" (str (if (= (:ns n) *desc-ns*) "#t" (chez-str-lit (:ns n)))
+                                       " " (chez-str-lit (:name n))))
+      :vector (desc-coll "v" node-desc (:items n))
+      :set (when (distinct-const-keys? (:items n)) (desc-coll "s" node-desc (:items n)))
+      :map (let [kvs (mapcat (fn [p] [(nth p 0) (nth p 1)]) (:pairs n))]
+             (cond (unique-keyword-key-literal? n) (desc-coll "am" node-desc kvs)
+                   (distinct-const-keys? (map first (:pairs n))) (desc-coll "m" node-desc kvs)
+                   :else nil))
+      nil)))
+
+(defn desc-ns-file [ns ext]
+  (str (str/replace (str/replace ns "." "/") "-" "_") ext))
+
+(defn- desc-digits? [s]
+  (and (pos? (count s))
+       (every? (fn [c] (let [i (int c)] (and (>= i 48) (<= i 57)))) s)))
+
+(defn- desc-top [ns tag es]
+  (let [n (count es)
+        tail? (and (>= n 6)
+                   (= (nth es (- n 6)) "line") (= (nth es (- n 4)) "column")
+                   (= (nth es (- n 2)) "file")
+                   (desc-digits? (nth es (- n 5))) (desc-digits? (nth es (- n 3)))
+                   (str/starts-with? (nth es (- n 1)) "\""))
+        body (fn [xs] (apply str (map (fn [e] (str " " e)) xs)))]
+    (if tail?
+      (let [f (nth es (- n 1))
+            f (cond (= f (chez-str-lit (desc-ns-file ns ".clj"))) "#t"
+                    (= f (chez-str-lit (desc-ns-file ns ".cljc"))) "c"
+                    :else f)]
+        (str "(" tag (body (subvec es 0 (- n 6))) " . #(" (nth es (- n 5)) " "
+             (nth es (- n 3)) " " f "))"))
+      (str "(" tag (body es) ")"))))
+
+(defn meta-desc [ns meta-expr meta]
+  (binding [*desc-ns* ns]
+    (if meta-expr
+      (let [n meta-expr]
+        (when (and (= :map (:op n)) (not (:site-id n)))
+          (let [kvs (mapcat (fn [p] [(nth p 0) (nth p 1)]) (:pairs n))
+                tag (cond (unique-keyword-key-literal? n) "am"
+                          (distinct-const-keys? (map first (:pairs n))) "m"
+                          :else nil)]
+            (when tag
+              (when-let [es (desc-all node-desc kvs)] (desc-top ns tag es))))))
+      (cond
+        (form-map? meta)
+        (when-let [es (desc-all form-desc (mapcat (fn [p] [(nth p 0) (nth p 1)]) (form-map-pairs meta)))]
+          (desc-top ns "m" es))
+        (and (map? meta) (not= :jolt/tagged (get meta :jolt/type))
+             (not (jolt.host/record-value-tag meta)))
+        (when-let [es (desc-all form-desc
+                                (mapcat identity
+                                        (desc-sorted (map (fn [k] [k (get meta k)]) (keys meta))
+                                                     (fn [p] (str (emit-quoted (nth p 0)) " "
+                                                                  (emit-quoted (nth p 1)))))))]
+          (desc-top ns "m" es))
+        :else nil))))

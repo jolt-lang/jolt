@@ -740,21 +740,25 @@
 ;; Recomputed only when var-cell-meta or var-cell-macro? changes. Avoids rebuilding
 ;; jolt-hash-map, walking :arglists, and re-checking form-macro? on every symbol ref.
 (define (hc-cell-resolve-cache cell)
-  (let* ((m (var-cell-meta cell))
+  (let* ((raw (var-cell-meta-raw cell))
          (mac? (if (var-cell-macro? cell) #t #f))
          (rc (var-cell-resolve-cache cell)))
-    (if (and rc (eq? (vector-ref rc 0) m) (eq? (vector-ref rc 4) mac?))
+    (if (and rc (eq? (vector-ref rc 0) raw) (eq? (vector-ref rc 4) mac?))
         rc
-        (let* ((vns (var-cell-ns cell))
+        (let* ((lazy-plain? (and (pair? raw) (not (lazy-meta-has-num-hint? raw))))
+               (m (if lazy-plain? raw (var-cell-meta cell)))
+               (vns (var-cell-ns cell))
                (vnm (var-cell-name cell))
-               (priv? (and m (jolt-truthy? (jolt-get m hc-kw-private))))
+               (priv? (if lazy-plain?
+                          (lazy-meta-truthy? raw 'private)
+                          (and m (jolt-truthy? (jolt-get m hc-kw-private)))))
                (base (jolt-hash-map hc-kw-kind hc-kw-var
                                     hc-kw-ns vns
                                     hc-kw-name vnm))
                (base (if mac? (jolt-assoc base hc-kw-macro #t) base))
-               (nr (hc-cell-num-ret cell))
+               (nr (if lazy-plain? #f (hc-cell-num-ret cell)))
                (base (if nr (jolt-assoc base hc-kw-num-ret nr) base))
-               (base (if (and (not nr) (hc-cell-jvm-long-ret? cell))
+               (base (if (and (not lazy-plain?) (not nr) (hc-cell-jvm-long-ret? cell))
                          (jolt-assoc base hc-kw-jvm-long-ret #t)
                          base))
                (other-priv
@@ -1178,13 +1182,16 @@
 (define (hc-protocol-method-var? ctx ns-name nm)
   (let ((c (var-cell-lookup ns-name nm)))
     (if (and c
-             (let* ((m (var-cell-meta c))
-                    (pv (and (pmap? m) (jolt-get m hc-kw-protocol jolt-nil))))
-               (and pv (jolt-truthy? pv)
-                    (not (and (var-cell? pv)
-                              (let ((p (var-cell-root pv)))
-                                (and (pmap? p)
-                                     (jolt-truthy? (jolt-get p hc-kw-extend-via-metadata jolt-nil)))))))))
+             (let ((raw (var-cell-meta-raw c)))
+               (and raw
+                    (or (not (pair? raw)) (lazy-meta-has-key? raw 'protocol))
+                    (let* ((m (var-cell-meta c))
+                           (pv (and (pmap? m) (jolt-get m hc-kw-protocol jolt-nil))))
+                      (and pv (jolt-truthy? pv)
+                           (not (and (var-cell? pv)
+                                     (let ((p (var-cell-root pv)))
+                                       (and (pmap? p)
+                                            (jolt-truthy? (jolt-get p hc-kw-extend-via-metadata jolt-nil)))))))))))
         #t jolt-nil)))
 ;; Is the var dynamic NOW? A direct-linked def can be made dynamic after it ran
 ;; (.setDynamic), and a form compiled after that must read it through the var
@@ -1273,10 +1280,13 @@
 (define (hc-var-opted-out? c)
   (and c
        (or (var-cell-dynamic? c)
-           (let ((m (var-cell-meta c)))
-             (and (pmap? m)
-                  (or (jolt-truthy? (jolt-get m hc-kw-dynamic jolt-nil))
-                      (jolt-truthy? (jolt-get m hc-kw-redef jolt-nil))))))))
+           (let ((raw (var-cell-meta-raw c)))
+             (if (pair? raw)
+                 (or (lazy-meta-truthy? raw 'dynamic)
+                     (lazy-meta-truthy? raw 'redef))
+                 (and (pmap? raw)
+                      (or (jolt-truthy? (jolt-get raw hc-kw-dynamic jolt-nil))
+                          (jolt-truthy? (jolt-get raw hc-kw-redef jolt-nil)))))))))
 (define (hc-inline-ir ctx ns-name nm)
   (let* ((fqn (string-append ns-name "/" nm))
          (owner (hashtable-ref inline-stash-owner fqn #f))
@@ -1355,8 +1365,11 @@
     (if (and p (pmap? p) (fixnum? nargs) (fx>=? nargs 1)
              (procedure? (var-cell-root cell))
              (not (var-cell-dynamic? cell))
-             (let ((m (var-cell-meta cell)))
-               (and (pmap? m) (jolt-truthy? (jolt-get m hc-kw-protocol jolt-nil)))))
+             (let ((raw (var-cell-meta-raw cell)))
+               (and raw
+                    (or (not (pair? raw)) (lazy-meta-has-key? raw 'protocol))
+                    (let ((m (var-cell-meta cell)))
+                      (and (pmap? m) (jolt-truthy? (jolt-get m hc-kw-protocol jolt-nil)))))))
         (jolt-vector (car e) (cdr e)
                      (jolt-truthy? (jolt-get p hc-kw-extend-via-metadata jolt-nil)))
         jolt-nil)))
@@ -1700,6 +1713,49 @@
                 (string-append "(image-fn-form-src " (hc-chez-str-lit s) ")")
                 jolt-nil))))))
 
+;; Single-pass native replacement for fnsrc-pos-table + fnsrc-pos-file:
+;; walks list and vector forms in prefix order, collecting "line:col ..." and
+;; the first positioned :file string. Returns [file table-str] or jolt-nil.
+(define (hc-fnsrc-pos-info form)
+  (let ((p (open-output-string))
+        (any? #f)
+        (first? #t)
+        (file jolt-nil))
+    (define (walk x)
+      (cond
+        ((or (cseq? x) (empty-list-t? x) (jolt-lazyseq? x))
+         (let ((m (jolt-meta x)))
+           (unless first? (write-char #\space p))
+           (set! first? #f)
+           (if (pmap? m)
+               (let ((l (jolt-get m hc-kw-line jolt-nil)))
+                 (if (fixnum? l)
+                     (let ((c (jolt-get m hc-kw-column jolt-nil)))
+                       (set! any? #t)
+                       (when (jolt-nil? file)
+                         (let ((f (jolt-get m hc-kw-file jolt-nil)))
+                           (when (string? f) (set! file f))))
+                       (put-string p (number->string l))
+                       (write-char #\: p)
+                       (put-string p (if (fixnum? c) (number->string c) "0")))
+                     (put-string p "0:0")))
+               (put-string p "0:0")))
+         (unless (empty-list-t? x)
+           (let loop ((s (jolt-seq x)))
+             (unless (or (not s) (jolt-nil? s))
+               (walk (seq-first s))
+               (loop (jolt-seq (seq-more s)))))))
+        ((pvec? x)
+         (let ((n (pvec-count x)))
+           (let loop ((i 0))
+             (when (fx<? i n)
+               (walk (pvec-nth-d x i jolt-nil))
+               (loop (fx+ i 1))))))))
+    (walk form)
+    (if any?
+        (jolt-vector file (get-output-string p))
+        jolt-nil)))
+
 ;; --- declare the hot clojure.core primitives so resolve-global sees them ------
 ;; Mirrors backend_scheme.clj native-ops keys (op-registry entries with a :call)
 ;; minus the internal protocol-dispatch{1,2,3} emit helpers, which are not
@@ -1846,7 +1902,8 @@
   (def-var! "jolt.host" "var-redefined?" hc-var-redefined?)
   (def-var! "jolt.host" "seed-callable?" hc-seed-callable?)
   (def-var! "jolt.host" "protocol-call-key" hc-protocol-call-key)
-  (def-var! "jolt.host" "mark-spliced!" hc-mark-spliced!))
+  (def-var! "jolt.host" "mark-spliced!" hc-mark-spliced!)
+  (def-var! "jolt.host" "fnsrc-pos-info" hc-fnsrc-pos-info))
 
 (hc-install!)
 

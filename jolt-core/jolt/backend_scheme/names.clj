@@ -193,7 +193,7 @@
                   "pvec-ent" "jolt-vector-filter-map-comp" "jolt-vector-filter-map" "td-filter" "td-map"
                   "jrec1?" "jrec2?" "jrec3?" "jrec4?" "jrec5?" "jrec6?" "jrec7?" "jrec8?"
                   "keyword-t?" "mark-macro!" "set-var-meta!" "throw-jvm"
-                  "def-var-linked!" "amap-slots->pmap"
+                  "def-var-linked!" "def-var-lazy-meta!" "set-var-lazy-meta!" "amap-slots->pmap"
                   ;; the per-arity record slot accessors and their setters,
                   ;; built by name at deftype field sites
                   ;; (emit-deftype-slot-read/-write) and record field reads

@@ -2323,11 +2323,104 @@
 ;; dyn-binding.ss, which owns it; it lives here because it has to be a field for
 ;; the same reason meta and macro? are.
 (define-record-type (var-cell %make-var-cell var-cell?)
-  (fields ns name (mutable root) (mutable defined?) (mutable meta) (mutable macro?)
+  (fields ns name (mutable root) (mutable defined?)
+          (mutable meta var-cell-meta-raw var-cell-meta-raw-set!) (mutable macro?)
           (mutable dyn-bound?) (mutable dynamic?) (mutable resolve-cache))
   (nongenerative var-cell-v6))
 (define (make-var-cell ns name root defined? meta macro? dyn-bound? dynamic?)
   (%make-var-cell ns name root defined? meta macro? dyn-bound? dynamic? #f))
+
+;; --- lazy var metadata descriptors ------------------------------------------
+;; On the open-world runtime spine, a def whose metadata is all constants emits
+;; (def-var-lazy-meta! ns name init '<descriptor> ['<src-row>]) instead of code
+;; building the metadata map. var-cell-meta-raw holds that Scheme pair until the
+;; first reader asks for the full map (var-cell-meta), while hot compile-time
+;; checks (var-private?, hc-cell-resolve-cache, hc-protocol-method-var?,
+;; hc-var-opted-out?) inspect the descriptor directly without allocating.
+(define (jolt-lazy-meta-off?)
+  (let ((e (getenv "JOLT_LAZY_META")))
+    (and (string? e)
+         (let ((s (string-downcase e)))
+           (or (string=? s "0") (string=? s "false") (string=? s "no")
+               (string=? s "off") (string=? s "n"))))))
+(define lazy-meta-mu (make-mutex))
+(define lazy-meta-missing (list 'lazy-meta-missing))
+(define (lazy-meta-decode x ns)
+  (define (dec x) (lazy-meta-decode x ns))
+  (cond
+    ((null? x) jolt-nil)
+    ((symbol? x) (keyword #f (symbol->string x)))
+    ((vector? x) (if (fx= (vector-length x) 1)
+                     (jolt-symbol #f (vector-ref x 0))
+                     (jolt-symbol (vector-ref x 0) (vector-ref x 1))))
+    ((pair? x)
+     (let ((args (cdr x)))
+       (case (car x)
+         ((am) (amap-slots->pmap (list->vector (lazy-meta-top-kvs args ns))))
+         ((m) (apply jolt-hash-map (lazy-meta-top-kvs args ns)))
+         ((v) (apply jolt-vector (map dec args)))
+         ((l) (apply jolt-list (map dec args)))
+         ((s) (apply jolt-hash-set (map dec args)))
+         ((k) (keyword (car args) (cadr args)))
+         ((ym) (jolt-symbol/meta (car args) (cadr args) (dec (caddr args))))
+         ((wm) (jolt-with-meta (dec (car args)) (dec (cadr args))))
+         ((var) (jolt-var (if (eq? (car args) #t) ns (car args)) (cadr args)))
+         (else (error 'lazy-meta-decode "bad descriptor" x)))))
+    (else x)))
+(define (lazy-meta-ns-file ns ext)
+  (string-append
+    (list->string (map (lambda (c) (case c ((#\.) #\/) ((#\-) #\_) (else c))) (string->list ns)))
+    ext))
+(define (lazy-meta-top-kvs kvs ns)
+  (let loop ((x kvs))
+    (cond
+      ((pair? x) (cons (lazy-meta-decode (car x) ns) (loop (cdr x))))
+      ((vector? x)
+       (list (keyword #f "line") (vector-ref x 0)
+             (keyword #f "column") (vector-ref x 1)
+             (keyword #f "file")
+             (let ((f (vector-ref x 2)))
+               (cond ((eq? f #t) (lazy-meta-ns-file ns ".clj"))
+                     ((eq? f 'c) (lazy-meta-ns-file ns ".cljc"))
+                     (else f)))))
+      (else '()))))
+(define (lazy-meta-force! c d)
+  (let* ((built (lazy-meta-decode d (var-cell-ns c)))
+         (cur (jolt-with-mutex lazy-meta-mu
+                (let ((cur (var-cell-meta-raw c)))
+                  (if (eq? cur d)
+                      (begin (var-cell-meta-raw-set! c built) built)
+                      cur)))))
+    (if (pair? cur) (lazy-meta-force! c cur) cur)))
+(define (var-cell-meta c)
+  (let ((m (var-cell-meta-raw c)))
+    (if (pair? m) (lazy-meta-force! c m) m)))
+(define (var-cell-meta-set! c m)
+  (if (pair? (var-cell-meta-raw c))
+      (jolt-with-mutex lazy-meta-mu (var-cell-meta-raw-set! c m))
+      (var-cell-meta-raw-set! c m)))
+(define (lazy-meta-ref d key)
+  (let loop ((kv (cdr d)))
+    (cond ((not (and (pair? kv) (pair? (cdr kv)))) lazy-meta-missing)
+          ((equal? (car kv) key) (cadr kv))
+          (else (loop (cddr kv))))))
+(define (lazy-meta-truthy? d key)
+  (let ((v (lazy-meta-ref d key)))
+    (and (not (eq? v lazy-meta-missing))
+         (not (null? v))
+         (not (eq? v #f)))))
+(define (lazy-meta-has-key? d key)
+  (not (eq? (lazy-meta-ref d key) lazy-meta-missing)))
+(define (lazy-meta-has-num-hint? d)
+  (or (lazy-meta-has-key? d 'tag)
+      (lazy-meta-has-key? d '(k "jolt" "num-ret"))
+      (let ((al (lazy-meta-ref d 'arglists)))
+        (and (pair? al) (eq? (car al) 'l)
+             (let loop ((xs (cdr al)))
+               (and (pair? xs)
+                    (or (and (pair? (car xs)) (eq? (caar xs) 'wm))
+                        (loop (cdr xs)))))))))
+(define (lazy-meta-dynamic? d) (lazy-meta-truthy? d 'dynamic))
 (define var-table (make-hashtable string-hash string=?))
 (define var-table-mu (make-mutex))
 ;; var-table-mu covers EVERY mutation of var-table and of ns-has-vars-set below
@@ -2739,6 +2832,9 @@
 ;; (ns name ord) for stamps against FILE.
 (define jolt-def-ordinal-sink (make-thread-parameter #f))
 (define (var-def-ordinal-stamp1! file ns name ord)
+  (var-def-ordinals-drain!)
+  (var-def-ordinal-stamp1-now! file ns name ord))
+(define (var-def-ordinal-stamp1-now! file ns name ord)
   (let ((k (var-def-ordinal-key file ns name))
         (sink (jolt-def-ordinal-sink)))
     (when (and sink (equal? file (vector-ref sink 0)))
@@ -2746,6 +2842,25 @@
     (jolt-with-mutex var-table-mu
       (unless (hashtable-contains? var-def-ordinals k)
         (hashtable-set! var-def-ordinals k ord)))))
+;; Deferred replay of cached artifact def-ordinals: kept as (file . groups) until
+;; first read or eager stamp.
+(define var-def-ordinals-pending '())
+(define (var-def-ordinals-defer! file groups)
+  (jolt-with-mutex var-table-mu
+    (set! var-def-ordinals-pending (cons (cons file groups) var-def-ordinals-pending))))
+(define (var-def-ordinals-replay! file groups)
+  (for-each (lambda (g)
+              (let loop ((xs (cdr g)))
+                (unless (null? xs)
+                  (var-def-ordinal-stamp1-now! file (car g) (car xs) (cadr xs))
+                  (loop (cddr xs)))))
+            groups))
+(define (var-def-ordinals-drain!)
+  (when (pair? var-def-ordinals-pending)
+    (jolt-with-mutex var-table-mu
+      (let ((ps (reverse var-def-ordinals-pending)))
+        (set! var-def-ordinals-pending '())
+        (for-each (lambda (p) (var-def-ordinals-replay! (car p) (cdr p))) ps)))))
 ;; Stamp this def against every load frame it is visible from (jolt-load-frames
 ;; below): its own file at its own form, and — for a file pulled in by `load`
 ;; from INSIDE another file's form, the multi-file namespace shape
@@ -2786,6 +2901,7 @@
 ;; (defined in another file or outside any walked file — the host runtime
 ;; itself): visible from every form, as it would have been in-order.
 (define (var-def-ordinal ns name)
+  (var-def-ordinals-drain!)
   (jolt-with-mutex var-table-mu
     (or (hashtable-ref var-def-ordinals
          (var-def-ordinal-key (jolt-ordinal-source-file) ns name) #f)
@@ -2819,6 +2935,7 @@
 (define jolt-form-outer-frames (make-thread-parameter '()))
 (define (var-def-visible-in-outer-frames? ns name)
   (let ((frames (jolt-form-outer-frames)))
+    (unless (null? frames) (var-def-ordinals-drain!))
     (or (null? frames)
         (jolt-with-mutex var-table-mu
           (let ((stamped? (lambda (file)
@@ -2962,6 +3079,21 @@
     (var-cell-meta-set! c m)
     (var-cell-dynamic?-set! c (var-meta-dynamic? m))
     c))
+(define def-var-lazy-meta!
+  (case-lambda
+    ((ns name v d)
+     (let ((c (def-var! ns name v)))
+       (var-cell-meta-set! c d)
+       (var-cell-dynamic?-set! c (lazy-meta-dynamic? d))
+       c))
+    ((ns name v d src)
+     (let ((c (def-var-lazy-meta! ns name v d)))
+       (srcreg-pend! ns name src)
+       c))))
+(define (set-var-lazy-meta! ns name d)
+  (let ((c (jolt-var ns name)))
+    (var-cell-meta-set! c d)
+    (var-cell-dynamic?-set! c (lazy-meta-dynamic? d))))
 ;; Does this DECLARED metadata map ask for a dynamic var? Only a def consults it
 ;; — see def-var! on why the flag is not read back out of the metadata later.
 (define (var-meta-dynamic? m)

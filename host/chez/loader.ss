@@ -984,9 +984,11 @@
 ;; JOLT_GUARDED_INLINE=0 is a third mode with artifacts of its own ("-ng"); a
 ;; traced run never splices, so tracing alone decides its tag.
 (define (aot-trace-tag)
-  (cond (jolt-trace-on? "-tr")
-        (hc-guarded-inline-on "")
-        (else "-ng")))
+  (string-append
+    (cond (jolt-trace-on? "-tr")
+          (hc-guarded-inline-on "")
+          (else "-ng"))
+    (if (jolt-lazy-meta-off?) "-nlm" "")))
 ;; <dir>/<jolt-version>-<runtime fingerprint>[-tr|-ng]/v1 — the version names the release
 ;; a fasl came from, the fingerprint pins the exact runtime that emitted it. One
 ;; such GENERATION per runtime; rebuilding jolt starts a new one and strands the
@@ -2258,8 +2260,11 @@
       (let ((out (open-output-file tmp-scm 'replace)))
         (put-string out captured)
         ;; the first-def stamps this load made, replayed against whatever
-        ;; file the artifact is loaded for (aot-replay-def-ordinals!)
-        (put-string out (format "\n(aot-replay-def-ordinals! '~s)" (reverse (vector-ref stamps 1))))
+        ;; file the artifact is loaded for (aot-replay-def-ordinals*!)
+        (if (jolt-lazy-meta-off?)
+            (put-string out (format "\n(aot-replay-def-ordinals! '~s)" (reverse (vector-ref stamps 1))))
+            (put-string out (format "\n(aot-replay-def-ordinals*! '~s)"
+                                    (aot-def-ordinal-groups (reverse (vector-ref stamps 1))))))
         (put-string out (format "\n(aot-mark-complete! ~s)\n" name))
         (close-output-port out))
       (rename-replace! tmp-scm scm)
@@ -2335,6 +2340,25 @@
     (when file
       (for-each (lambda (s) (var-def-ordinal-stamp1! file (car s) (cadr s) (caddr s)))
                 stamps))))
+(define (aot-def-ordinal-groups stamps)
+  (let ((seen (make-hashtable equal-hash equal?)) (groups '()))
+    (for-each
+      (lambda (s)
+        (let ((ns (car s)) (nm (cadr s)))
+          (unless (hashtable-contains? seen (cons ns nm))
+            (hashtable-set! seen (cons ns nm) #t)
+            (let ((g (assoc ns groups)))
+              (if g
+                  (set-cdr! g (cons (caddr s) (cons nm (cdr g))))
+                  (set! groups (cons (list ns (caddr s) nm) groups)))))))
+      stamps)
+    (reverse (map (lambda (g) (cons (car g) (reverse (cdr g)))) groups))))
+(define (aot-replay-def-ordinals*! groups)
+  (let ((file (aot-loading-file)))
+    (when file
+      (if (jolt-def-ordinal-sink)
+          (begin (var-def-ordinals-drain!) (var-def-ordinals-replay! file groups))
+          (var-def-ordinals-defer! file groups)))))
 
 ;; Take back the defs a cached load made (rt.ss jolt-def-capture): every var the
 ;; load defined that was not defined before it goes back to undefined, as a
