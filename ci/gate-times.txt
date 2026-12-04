@@ -206,6 +206,7 @@ regexanchorcheck 1
 specializeratio 1
 submodules 1
 vecscaling 1
+nsscaling 1
 attributioncheck 0
 deps 0
 errnocheck 0

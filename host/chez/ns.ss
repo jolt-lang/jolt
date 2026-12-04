@@ -100,26 +100,49 @@
 ;; unsynchronized inserts into one of these drop mappings, which surfaces as a
 ;; symbol that will not resolve in a namespace that plainly refers it.
 (define ns-map-mu (make-mutex))
-(define ns-alias-table (make-hashtable equal-hash equal?))
+;; The alias and refer tables are two levels, cns -> (name -> value), so one
+;; namespace's mappings are found without walking every other namespace's:
+;; keyed by a (cns . name) pair, ns-aliases, ns-refers and the AOT cache's refer
+;; probe each scanned the whole program per call, which made a load that asks
+;; once per namespace quadratic in the namespace count (test/ns_scaling_test.clj).
+;; A namespace's inner table is made and published under ns-map-mu; readers
+;; probe both levels with no lock, by the rule above.
+(define (ns-sub-table/locked outer cns)
+  (or (hashtable-ref outer cns #f)
+      (let ((t (make-hashtable string-hash string=?)))
+        (hashtable-set! outer cns t)
+        t)))
+(define (ns-sub-ref outer cns name)
+  (let ((t (hashtable-ref outer cns #f)))
+    (and t (hashtable-ref t name #f))))
+;; cns's inner table as (keys . vals) vectors read under the lock, or #f
+(define (ns-sub-entries outer cns)
+  (jolt-with-mutex ns-map-mu
+    (let ((t (hashtable-ref outer cns #f)))
+      (and t (let-values (((ks vs) (hashtable-entries t))) (cons ks vs))))))
+(define ns-alias-table (make-hashtable string-hash string=?))
 (define (chez-register-alias! cns alias target)
-  (jolt-with-mutex ns-map-mu (hashtable-set! ns-alias-table (cons cns alias) target)))
+  (jolt-with-mutex ns-map-mu
+    (hashtable-set! (ns-sub-table/locked ns-alias-table cns) alias target)))
 (define (chez-resolve-alias cns alias)
-  (hashtable-ref ns-alias-table (cons cns alias) #f))
+  (ns-sub-ref ns-alias-table cns alias))
 ;; :refer brings an UNQUALIFIED name into cns.  The table value records both
 ;; the target namespace and the source name so :rename can map local-name to
-;; target-ns/source-name.
-(define ns-refer-table (make-hashtable equal-hash equal?))
+;; target-ns/source-name; an ns-unmap leaves the tombstone 'unmapped.
+(define ns-refer-table (make-hashtable string-hash string=?))
+(define (chez-refer-raw cns name) (ns-sub-ref ns-refer-table cns name))
+(define (chez-refer-unmapped? cns name) (eq? (chez-refer-raw cns name) 'unmapped))
 (define (chez-register-refer! cns name target . source-name)
   (jolt-with-mutex ns-map-mu
-    (let ((k (cons cns name))
+    (let ((t (ns-sub-table/locked ns-refer-table cns))
           (new (cons target (if (pair? source-name) (car source-name) name))))
       ;; a name referred to another var than before (specialize.ss reads this)
-      (let ((old (hashtable-ref ns-refer-table k #f)))
+      (let ((old (hashtable-ref t name #f)))
         (when (and old (not (equal? old new))) (jolt-resolve-epoch-bump!)))
-      (hashtable-set! ns-refer-table k new))))
+      (hashtable-set! t name new))))
 ;; refer-all (a bare `use`): cns -> list of fully-referred target ns names. A name
 ;; not found per-name resolves to the first refer-all target that defines it.
-(define ns-refer-all-table (make-hashtable equal-hash equal?))
+(define ns-refer-all-table (make-hashtable string-hash string=?))
 (define (chez-register-refer-all! cns target)
   ;; read-modify-write of a list, so it is one step: two threads `use`-ing
   ;; different namespaces into one cns would otherwise each cons onto the value
@@ -145,7 +168,7 @@
   (let ((h (hashtable-ref ns-refer-all-exclude-table (cons cns target) #f)))
     (and h (hashtable-ref h name #f) #t)))
 (define (chez-resolve-refer cns name)
-  (let ((r (hashtable-ref ns-refer-table (cons cns name) #f)))
+  (let ((r (chez-refer-raw cns name)))
     (cond
      ((eq? r 'unmapped) #f)
      (r r)
@@ -537,12 +560,12 @@
 (define (jolt-ns-aliases . desig)
   (let ((cns (if (pair? desig) (ns-existing-name (car desig)) (chez-current-ns)))
         (m (jolt-hash-map)))
-    (vector-for-each
-      (lambda (k)
-        (when (string=? (car k) cns)
-          (set! m (jolt-assoc m (jolt-symbol #f (cdr k))
-                              (intern-ns! (hashtable-ref ns-alias-table k #f))))))
-      (jolt-with-mutex ns-map-mu (hashtable-keys ns-alias-table)))
+    (let ((es (ns-sub-entries ns-alias-table cns)))
+      (when es
+        (vector-for-each
+          (lambda (alias target)
+            (set! m (jolt-assoc m (jolt-symbol #f alias) (intern-ns! target))))
+          (car es) (cdr es))))
     m))
 
 ;; ns-refers: the {sym -> var} referred into `desig` via refer/use, plus the
@@ -562,14 +585,13 @@
                                    acc
                                    (jolt-assoc acc k v))))
                            (jolt-hash-map)))))
-     (vector-for-each
-       (lambda (k)
-         (when (string=? (car k) cns)
-           (let* ((ref (hashtable-ref ns-refer-table k #f))
-                  (c (and (pair? ref)
-                          (var-cell-lookup (car ref) (cdr ref)))))
-             (when c (set! m (jolt-assoc m (jolt-symbol #f (cdr k)) c))))))
-       (jolt-with-mutex ns-map-mu (hashtable-keys ns-refer-table)))
+     (let ((es (ns-sub-entries ns-refer-table cns)))
+       (when es
+         (vector-for-each
+           (lambda (name ref)
+             (let ((c (and (pair? ref) (var-cell-lookup (car ref) (cdr ref)))))
+               (when c (set! m (jolt-assoc m (jolt-symbol #f name) c)))))
+           (car es) (cdr es))))
      ;; refer-all: merge all public vars from :refer :all namespaces
      (let ((all-refs (hashtable-ref ns-refer-all-table cns #f)))
        (when all-refs
@@ -754,7 +776,8 @@
             (var-root-set! c (make-jolt-var-unbound (var-cell-ns c) (var-cell-name c))))
     (jolt-resolve-epoch-bump!)
     ;; tombstone: block resolution of this name in this ns via refers/all
-    (jolt-with-mutex ns-map-mu (hashtable-set! ns-refer-table (cons cns nm) 'unmapped)))
+    (jolt-with-mutex ns-map-mu
+      (hashtable-set! (ns-sub-table/locked ns-refer-table cns) nm 'unmapped)))
   jolt-nil)
 
 ;; --- ns runtime fns ---------------------------------------------------------
@@ -834,8 +857,7 @@
                                    (hashtable-ref ns-core-exclude-table cns #f))
                                (ns-reference-core-public? nm)
                                (not (chez-core-excluded? cns nm))
-                               (not (eq? (hashtable-ref ns-refer-table (cons cns nm) #f)
-                                         'unmapped)))
+                               (not (chez-refer-unmapped? cns nm)))
                           (var-cell-lookup "clojure.core" nm))
                          (else #f))))
            (and c (var-cell-defined? c)
@@ -1033,8 +1055,10 @@
     (chez-register-alias! cns alias target)
     jolt-nil))
 (define (jolt-ns-unalias ns-desig alias-sym)
-  (jolt-with-mutex ns-map-mu
-    (hashtable-delete! ns-alias-table (cons (ns-desig->name ns-desig) (symbol-t-name alias-sym))))
+  (let ((cns (ns-desig->name ns-desig)))
+    (jolt-with-mutex ns-map-mu
+      (let ((t (hashtable-ref ns-alias-table cns #f)))
+        (when t (hashtable-delete! t (symbol-t-name alias-sym))))))
   jolt-nil)
 
 ;; refer: bring the public vars of `ns-sym` into the current ns as unqualified
@@ -1098,7 +1122,7 @@
 ;;   excl E1 & excl E2  -> excl (E1 ∩ E2)      excl E & allow A -> excl (E \ A)
 ;;   allow A1 & allow A2 -> allow (A1 ∪ A2)
 ;; so the entry is (excl . names) or (allow . names), and a lookup one probe.
-(define ns-core-exclude-table (make-hashtable equal-hash equal?))  ; cns -> (excl|allow . names)
+(define ns-core-exclude-table (make-hashtable string-hash string=?))  ; cns -> (excl|allow . names)
 (define (name-set names)
   (let ((h (make-hashtable string-hash string=?)))
     (for-each (lambda (n) (hashtable-set! h n #t)) names)
@@ -1142,7 +1166,7 @@
 (define (chez-core-visible? cns name)
   (or (string=? name "ns") (string=? name "in-ns")
       (and (not (chez-core-excluded? cns name))
-           (not (eq? (hashtable-ref ns-refer-table (cons cns name) #f) 'unmapped)))))
+           (not (chez-refer-unmapped? cns name)))))
 ;; The var the implicit clojure.core refer maps NM to in CNS, or #f. Only a
 ;; PUBLIC var: the JVM's refer copies clojure.core's publics into the namespace,
 ;; so a private core name (strip-ns, lift-ns) is simply unmapped elsewhere and a

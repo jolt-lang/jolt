@@ -62,6 +62,39 @@
   (hashtable-clear! jch-tags-cache)
   (set! jch-graph-epoch (fx+ jch-graph-epoch 1)))
 
+;; A register ADDS its names to the three published name tables in place, under
+;; jch-cache-mutex, instead of dropping them for a rebuild from the whole graph
+;; (the JDK model included), which every defrecord/deftype used to cost the next
+;; class-name probe. The tables' readers (jch-known?, jch-known-exact?,
+;; jch-registered-name, jch-fqn-of-simple) probe with no lock, and the rule that
+;; keeps that sound is theirs: a HIT is final, since an entry is only ever added
+;; in place (a removal drops the whole table), and a MISS is re-read under the
+;; mutex before it is believed, because a probe racing an insert or a resize can
+;; fail to see what is there. Call with the mutex HELD; a table not built yet is
+;; left for its builder.
+(define (jch-update-name-caches!/locked name supers)
+  (let ((k jch-known-cache))
+    (when k
+      (for-each (lambda (n)
+                  (hashtable-set! k n #t)
+                  (hashtable-set! k (jch-last-segment n) #t))
+                (cons name supers))))
+  (let ((j jch-jvm-name-cache))
+    (when j
+      (let ((m (jch-munge-segments name)))
+        (unless (string=? m name) (hashtable-set! j m name)))))
+  (let ((sf jch-simple->fqn-cache))
+    (when sf
+      (for-each (lambda (n)
+                  (let ((seg (jch-last-segment n)))
+                    (unless (hashtable-ref sf seg #f)
+                      (hashtable-set! sf seg n))))
+                (cons name supers)))))
+(define (jch-drop-name-caches!/locked)
+  (set! jch-known-cache #f)
+  (set! jch-simple->fqn-cache #f)
+  (set! jch-jvm-name-cache #f))
+
 ;; Merge direct supers for a class (union with any already registered). Public so
 ;; libraries can graft their own classes onto the modeled hierarchy.
 (define (jch-register-supers! name supers)
@@ -75,11 +108,8 @@
                         (cond ((null? ss) acc)
                               ((member (car ss) acc) (add (cdr ss) acc))
                               (else (add (cdr ss) (append acc (list (car ss)))))))))
-    ;; the name tables are derived from the rows too (jch-set-supers! resets
-    ;; them the same way); left alone, jch-known? missed a class registered here
-    (set! jch-known-cache #f)
-    (set! jch-simple->fqn-cache #f)
-    (set! jch-jvm-name-cache #f)
+    ;; a union only adds names, so the name tables take them in place
+    (jch-update-name-caches!/locked name supers)
     (jch-invalidate!/locked)))
 
 ;; Register a class no other class can name as a super yet — a reify form's or a
@@ -96,16 +126,7 @@
                        (hashtable-set! jvm-class-parents name supers)
                        (hashtable-delete! jch-closure-cache name)
                        (hashtable-delete! jch-tags-cache name)
-                       ;; the known-name table is published whole and read with no
-                       ;; lock: add to a copy and publish that
-                       (let ((k jch-known-cache))
-                         (when k
-                           (let ((c (hashtable-copy k #t)))
-                             (for-each (lambda (n) (hashtable-set! c n #t) (hashtable-set! c (jch-last-segment n) #t))
-                                       (cons name supers))
-                             (set! jch-known-cache c))))
-                       (set! jch-simple->fqn-cache #f)
-                       (set! jch-jvm-name-cache #f)
+                       (jch-update-name-caches!/locked name supers)
                        #t)))))
     (if new?
         (jch-class-registered-hook name)
@@ -129,13 +150,16 @@
           (else '()))))
 
 ;; Replace a class's direct supers outright (defrecord re-declares the row its
-;; deftype half registered). Same cache invalidation as a register.
+;; deftype half registered). The name tables take the row in place when it keeps
+;; every super the old one had; dropping one can leave a name no row mentions, so
+;; that drops the tables for a rebuild.
 (define (jch-set-supers! name supers)
   (jolt-with-mutex jch-cache-mutex
-    (hashtable-set! jvm-class-parents name supers)
-    (set! jch-known-cache #f)
-    (set! jch-simple->fqn-cache #f)
-    (set! jch-jvm-name-cache #f)
+    (let ((old (hashtable-ref jvm-class-parents name '())))
+      (hashtable-set! jvm-class-parents name supers)
+      (if (for-all (lambda (s) (member s supers)) old)
+          (jch-update-name-caches!/locked name supers)
+          (jch-drop-name-caches!/locked)))
     (jch-invalidate!/locked))
   (jch-class-registered-hook name))
 
@@ -241,12 +265,23 @@
                  keys vals))
               (set! jch-known-cache t)
               t)))))
+;; One name-table probe by the rule at jch-update-name-caches!/locked: lock-free,
+;; and a miss re-read under the mutex, where no register is adding to the table.
+;; TABLE is the accessor, called again there: the table may have been dropped
+;; and rebuilt since the first probe.
+(define (jch-name-ref table key)
+  (or (hashtable-ref (table) key #f)
+      (jolt-with-mutex jch-cache-mutex (hashtable-ref (table) key #f))))
 (define (jch-known? wanted)
   ;; bind once: an invalidation between the two probes would otherwise hand the
   ;; second one #f instead of a table
-  (let ((t (jch-known-table)))
+  (let ((t (jch-known-table)) (seg (jch-last-segment wanted)))
     (or (hashtable-ref t wanted #f)
-        (hashtable-ref t (jch-last-segment wanted) #f))))
+        (hashtable-ref t seg #f)
+        (jolt-with-mutex jch-cache-mutex
+          (let ((t (jch-known-table)))
+            (or (hashtable-ref t wanted #f)
+                (hashtable-ref t seg #f)))))))
 
 ;; Exact membership, no last-segment fallback. The fallback above is there so a
 ;; SIMPLE name answers (chez-condition-exc-class hands over "ArityException"),
@@ -254,7 +289,7 @@
 ;; fake.pkg.String, no.such.Class — read as known. A caller asking "does the host
 ;; back THIS class" rather than "have I seen this name" wants this one.
 (define (jch-known-exact? wanted)
-  (and (hashtable-ref (jch-known-table) wanted #f) #t))
+  (and (jch-name-ref jch-known-table wanted) #t))
 
 ;; JVM spelling -> registered name, for every class the graph registers under a
 ;; name that is not its JVM spelling. A deftype/defrecord in ns rf.def-two is
@@ -286,7 +321,12 @@
 (define (jch-registered-name nm)
   (cond ((hashtable-ref (jch-known-table) nm #f) nm)
         ((hashtable-ref (jch-jvm-name-table) nm #f))
-        (else #f)))
+        ;; both missed: believe it only under the mutex
+        (else
+         (jolt-with-mutex jch-cache-mutex
+           (cond ((hashtable-ref (jch-known-table) nm #f) nm)
+                 ((hashtable-ref (jch-jvm-name-table) nm #f))
+                 (else #f))))))
 
 ;; simple last-segment -> canonical FQN for a modeled class (first registered
 ;; wins). Lets a simple exception name (from chez-condition-exc-class) resolve to
@@ -312,22 +352,13 @@
               (set! jch-simple->fqn-cache t)
               t)))))
 (define (jch-fqn-of-simple name)
-  (or (hashtable-ref (jch-simple->fqn-table) name #f) name))
+  (or (jch-name-ref jch-simple->fqn-table name) name))
 
-;; A register also invalidates the derived caches. The mutation and BOTH resets
-;; are one critical section, and the resets come AFTER the mutation: resetting
-;; first would leave a window where the graph is still the old one, so a
-;; concurrent jch-known-table could rebuild from it and publish, and this
-;; register would then never invalidate what that thread just cached. (The inner
-;; fn takes the same mutex; Chez's are recursive.)
+;; A register runs the class-registered hook once the mutex is released.
 (define jch-register-supers!-inner jch-register-supers!)
 (set! jch-register-supers!
   (lambda (name supers)
-    (jolt-with-mutex jch-cache-mutex
-      (jch-register-supers!-inner name supers)
-      (set! jch-known-cache #f)
-      (set! jch-simple->fqn-cache #f)
-      (set! jch-jvm-name-cache #f))
+    (jch-register-supers!-inner name supers)
     (jch-class-registered-hook name)))
 
 ;; throw-jvm (rt.ss) resolves an unlisted simple exception name through this graph
