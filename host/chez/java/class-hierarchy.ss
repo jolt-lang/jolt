@@ -72,24 +72,29 @@
 ;; mutex before it is believed, because a probe racing an insert or a resize can
 ;; fail to see what is there. Call with the mutex HELD; a table not built yet is
 ;; left for its builder.
+;;
+;; What one class row puts in each table is defined ONCE, by the three
+;; jch-*-add! below: the builders (jch-known-table and the rest) fold them over
+;; the whole graph and a register applies them to its own row, so a table
+;; built from scratch and one grown in place cannot disagree.
+(define (jch-known-add! t name supers)
+  (for-each (lambda (n)
+              (hashtable-set! t n #t)
+              (hashtable-set! t (jch-last-segment n) #t))
+            (cons name supers)))
+(define (jch-jvm-name-add! t name)
+  (let ((m (jch-munge-segments name)))
+    (unless (string=? m name) (hashtable-set! t m name))))
+(define (jch-simple->fqn-add! t name supers)
+  (for-each (lambda (n)
+              (let ((seg (jch-last-segment n)))
+                (unless (hashtable-ref t seg #f)
+                  (hashtable-set! t seg n))))
+            (cons name supers)))
 (define (jch-update-name-caches!/locked name supers)
-  (let ((k jch-known-cache))
-    (when k
-      (for-each (lambda (n)
-                  (hashtable-set! k n #t)
-                  (hashtable-set! k (jch-last-segment n) #t))
-                (cons name supers))))
-  (let ((j jch-jvm-name-cache))
-    (when j
-      (let ((m (jch-munge-segments name)))
-        (unless (string=? m name) (hashtable-set! j m name)))))
-  (let ((sf jch-simple->fqn-cache))
-    (when sf
-      (for-each (lambda (n)
-                  (let ((seg (jch-last-segment n)))
-                    (unless (hashtable-ref sf seg #f)
-                      (hashtable-set! sf seg n))))
-                (cons name supers)))))
+  (let ((k jch-known-cache)) (when k (jch-known-add! k name supers)))
+  (let ((j jch-jvm-name-cache)) (when j (jch-jvm-name-add! j name)))
+  (let ((sf jch-simple->fqn-cache)) (when sf (jch-simple->fqn-add! sf name supers))))
 (define (jch-drop-name-caches!/locked)
   (set! jch-known-cache #f)
   (set! jch-simple->fqn-cache #f)
@@ -254,15 +259,7 @@
         (or jch-known-cache
             (let ((t (make-hashtable string-hash string=?)))
               (let-values (((keys vals) (hashtable-entries jvm-class-parents)))
-                (vector-for-each
-                 (lambda (k supers)
-                   (hashtable-set! t k #t)
-                   (hashtable-set! t (jch-last-segment k) #t)
-                   (for-each (lambda (s)
-                               (hashtable-set! t s #t)
-                               (hashtable-set! t (jch-last-segment s) #t))
-                             supers))
-                 keys vals))
+                (vector-for-each (lambda (k supers) (jch-known-add! t k supers)) keys vals))
               (set! jch-known-cache t)
               t)))))
 ;; One name-table probe by the rule at jch-update-name-caches!/locked: lock-free,
@@ -305,11 +302,7 @@
         (or jch-jvm-name-cache
             (let ((t (make-hashtable string-hash string=?)))
               (let-values (((keys vals) (hashtable-entries jvm-class-parents)))
-                (vector-for-each
-                 (lambda (k)
-                   (let ((m (jch-munge-segments k)))
-                     (unless (string=? m k) (hashtable-set! t m k))))
-                 keys))
+                (vector-for-each (lambda (k) (jch-jvm-name-add! t k)) keys))
               (set! jch-jvm-name-cache t)
               t)))))
 ;; The name jolt registers a class under, given any spelling the JVM accepts for
@@ -341,14 +334,7 @@
         (or jch-simple->fqn-cache
             (let ((t (make-hashtable string-hash string=?)))
               (let-values (((keys vals) (hashtable-entries jvm-class-parents)))
-                (vector-for-each
-                 (lambda (k supers)
-                   (for-each (lambda (n)
-                               (let ((seg (jch-last-segment n)))
-                                 (when (not (hashtable-ref t seg #f))
-                                   (hashtable-set! t seg n))))
-                             (cons k supers)))
-                 keys vals))
+                (vector-for-each (lambda (k supers) (jch-simple->fqn-add! t k supers)) keys vals))
               (set! jch-simple->fqn-cache t)
               t)))))
 (define (jch-fqn-of-simple name)
