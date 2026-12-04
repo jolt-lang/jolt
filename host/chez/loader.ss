@@ -4388,7 +4388,8 @@
                 (let lead ((u unloaded) (hits '()))
                   (cond
                     ((or (null? u) (null? (cdr u))) #f)   ; the caller's loop loads it all
-                    ((aot-probe-hit? (car u)) (lead (cdr u) (cons (car u) hits)))
+                    ((and (ldr-par-cache-had-artifacts?) (aot-probe-hit? (car u)))
+                     (lead (cdr u) (cons (car u) hits)))
                     (else
                      (or (ldr-preload-hits! (reverse hits))
                          (let* ((pending (list->vector
@@ -4401,6 +4402,30 @@
                                   (prep)
                                   (ldr-file-cells-ready?)
                                   (ldr-preload-run! pending n-extra wrap)))))))))))))
+
+;; Did this runtime's cache hold a compiled artifact when a preload first
+;; asked? The scan for leading hits above runs on the caller before anything
+;; is forked, and aot-probe-hit? has to hash the target's source to answer, so
+;; over an empty cache it would hold every fan-out's workers back by one hash
+;; to learn what an empty directory already says. Asked once per process: a
+;; cache this process is itself filling holds nothing for a namespace it has
+;; yet to load, and an artifact that turns up some other way is still found by
+;; the pool thread that draws it. Anything that goes wrong answers #t, and the
+;; scan asks as usual.
+(define ldr-par-cache-seen 'unset)
+(define (ldr-par-cache-had-artifacts?)
+  (when (eq? ldr-par-cache-seen 'unset)
+    (set! ldr-par-cache-seen
+      (guard (e (else #t))
+        (and (aot-cache-enabled?)
+             (aot-runtime-fingerprint)
+             (aot-cache-usable?)
+             (exists (lambda (f)
+                       (let ((n (string-length f)))
+                         (and (fx>? n 3) (string=? (substring f (fx- n 3) n) ".so"))))
+                     (directory-list (aot-cache-subdir)))
+             #t))))
+  ldr-par-cache-seen)
 
 ;; Load HITS in order on this thread. -> #f, or (target . thunk) for one that
 ;; failed, as ldr-preload-run! answers; nothing after it is loaded.
