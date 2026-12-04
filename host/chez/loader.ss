@@ -3709,7 +3709,7 @@
          (for-all (lambda (s) s) seats)
          (let ((root (ldr-pg-root (ldr-ps-group (car seats)))))
            (for-all (lambda (s) (eq? (ldr-pg-root (ldr-ps-group s)) root)) seats))
-         (let loop ((es cycle) (ss seats) (prev (car (last-pair cycle))) (best #f) (best-path #f))
+         (let loop ((es cycle) (ss seats) (prev (list-ref cycle (fx- (length cycle) 1))) (best #f) (best-path #f))
            (if (null? es)
                ;; the edge into the earliest seat is a wait on one of its loads:
                ;; a wait for workers would come from its preload's caller, whose
