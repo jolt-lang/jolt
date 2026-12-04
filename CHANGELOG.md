@@ -97,6 +97,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`FileChannel/open` channels read and write.** The channel only knew
+  `size`, `force`, `lock` and `tryLock`, so `(.write c buf)` threw "No matching
+  method write". It now has `read` and `write` (with and without a position),
+  `position`, `truncate`, `transferTo` and `transferFrom`, through the same port
+  code `Files/newByteChannel` uses, put on the channel's own descriptor or
+  HANDLE so its locks still apply. The open mode is checked
+  (`NonReadableChannelException` / `NonWritableChannelException`), a closed
+  channel throws `ClosedChannelException`, APPEND writes at the end and reports
+  the size as its position, and a negative position is
+  `IllegalArgumentException`, as on the JVM; a byte channel's `position` also
+  checks for a negative one now.
+
 - **`cl-format` has `~P`, `~E`, `~G` and English `~R`.** Plural, exponential
   and general float directives were undefined, and `~R` / `~:R` without a
   radix threw instead of spelling the number out. All four are ported from
