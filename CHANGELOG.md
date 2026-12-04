@@ -110,6 +110,12 @@ JDK and compare scale; `=` and `hash` still compare by value.
 
 ### Performance
 
+- **A built app's defs no longer carry a setter closure each.** `jolt build`
+  registers a linked app def without its `(lambda (v) (set! jv$… v))`; a root
+  write (`alter-var-root`, `with-redefs`, a re-def) reaches the top-level
+  binding through `set-top-level-value!` instead. On a closed-world ring app
+  (chequer, 3761 defs) the binary is 190KB smaller and the static heap 0.8MB.
+
 - **`FileChannel.force` on a fiber parks instead of holding its carrier.** The
   `fsync` runs on a helper thread while the fiber waits, so the fibers queued on
   the same carrier keep running. Made in place, an `fsync` of a few hundred

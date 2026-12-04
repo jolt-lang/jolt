@@ -164,6 +164,8 @@
 ;; tier: capability-native-compile
 ;; ---------------------------------------------------------------------------
 ;;   sa-baked-global        UNIMPLEMENTED  ?? baked-runtime fingerprint plumbing.
+;;   sa-top-level-set!      UNIMPLEMENTED  Guile: module-set! on the current module; only
+;;                                        reached if its builds drop linked-def setters.
 ;;   sa-compile-file        UNIMPLEMENTED  Guile: compile-file (Guile native, emits .go).
 ;;                                        must verify profile-alist mapping and AOT-cache
 ;;                                        contract; may RAISE (cache disables, loads source).

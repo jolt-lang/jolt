@@ -1424,6 +1424,20 @@
 ;; jv$ name is unique to its var, so the occurrence is unambiguous; exactly one
 ;; is required, and a miss fails the build rather than silently leaving a define
 ;; that would become an illegal internal definition.
+;;
+;; The same pass drops each linked def's setter, (lambda (v) (set! nm v)), for
+;; #f: nm is a top-level binding of the interaction environment here, so
+;; var-root-set! (rt.ss) writes a new root through set-top-level-value! on the
+;; symbol def-var-linked! records anyway. The closure was one more lambda per
+;; app def, run only if something writes the root: chequer's 3761 defs carried
+;; 190KB of binary and 0.8MB of static heap for alter-var-root and friends.
+(define (bld-drop-linked-setter str n)
+  (let* ((pat (string-append " (lambda (v) (set! " n " v)) "))
+         (at (bld-find-substring str pat 0)))
+    (if at
+        (string-append (substring str 0 at) " #f "
+                       (substring str (fx+ at (string-length pat)) (string-length str)))
+        str)))
 (define (bld-defer-app-strs app-strs)
   (let loop ((rest app-strs) (decls '()) (bodies '()))
     (if (null? rest)
@@ -1443,10 +1457,12 @@
                               (error 'bld-defer-app-strs "no (define …) text for" nm))
                             (when (bld-find-substring str pat (fx+ at 1))
                               (error 'bld-defer-app-strs "ambiguous (define …) text for" nm))
-                            (string-append (substring str 0 at)
-                                           "(set! " n " "
-                                           (substring str (fx+ at (string-length pat))
-                                                      (string-length str)))))
+                            (bld-drop-linked-setter
+                              (string-append (substring str 0 at)
+                                             "(set! " n " "
+                                             (substring str (fx+ at (string-length pat))
+                                                        (string-length str)))
+                              n)))
                         s names)
                       bodies)))))) 
 
