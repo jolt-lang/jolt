@@ -53,6 +53,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- **Closed-world builds drop the host Scheme the program never reaches.**
+  `jolt build --closed-world` already shook `clojure.core`. When that shake
+  succeeds and the compiler is dropped, the build now also removes unreached
+  top-level forms from the runtime's Scheme host layer: interop shims, method
+  tables and `jolt.host` vars. A hello world's static image goes from 38.7MB to
+  35.4MB, its resident memory from 48MB to 44MB, and its peak from 58MB to 53MB.
+  A program that resolves Scheme names at run time (`jolt.scheme/proc`) skips
+  the step; `JOLT_NO_HOST_SHAKE=1` turns it off.
+
 - **`FileChannel.force` on a fiber parks instead of holding its carrier.** The
   `fsync` runs on a helper thread while the fiber waits, so the fibers queued on
   the same carrier keep running. Made in place, an `fsync` of a few hundred
