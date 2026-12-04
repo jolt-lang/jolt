@@ -167,6 +167,122 @@
     (equal? (vector->list results) (map (lambda (i) (* i i)) (iota 8))))
 (ok "...and leave it compiled" (compiled? sq))
 
+;; --- glue is interpreted; a closure or a loop is compiled -------------------
+;; Once a root fn def is a stand-in, what is left of most top-level forms runs
+;; once and keeps nothing, so jolt-eval-top-form hands it to Chez's interpreter
+;; (rt.ss). A form that makes a closure it keeps, or that loops, is compiled as
+;; before: interpreted, a loop ran 50-75x slower.
+;; The choice is made on the datum read from the emitted text. An untraced load
+;; reads it plain; a traced one, the CLI's default, reads it with annotations
+;; from text that carries trace marks. All three must come out the same way.
+(define (prepared scm annotate?)
+  (jolt-prepare-top-form
+   (if annotate?
+       (let ((sfd (make-source-file-descriptor
+                   "deferred-fn-test" (open-bytevector-input-port (string->utf8 scm)))))
+         (let-values (((a p) (get-datum/annotations (open-string-input-port scm) sfd 0))) a))
+       (read (open-input-string scm)))))
+(define (compile?-of scm annotate?)
+  (let-values (((form compile?) (prepared scm annotate?))) compile?))
+(define set-trace-frames! (var-deref "jolt.backend-scheme" "set-trace-frames!"))
+(define (emit-src-traced ns src)
+  (set-trace-frames! #t)
+  (let ((scm (guard (e (#t (set-trace-frames! #f) (raise e))) (emit-src ns src))))
+    (set-trace-frames! #f)
+    scm))
+(define (ways ns src)
+  (let ((scm (emit-src ns src)))
+    (list (compile?-of scm #f) (compile?-of scm #t) (compile?-of (emit-src-traced ns src) #t))))
+(define (compiled-form? ns src) (equal? (ways ns src) '(#t #t #t)))
+(define (interpreted-form? ns src) (equal? (ways ns src) '(#f #f #f)))
+(define loop-src "(loop [i 0 acc 0] (if (< i 5000000) (recur (inc i) (+ acc (bit-and i 7))) acc))")
+(ok "a def of a constant is interpreted" (interpreted-form? "dfl" "(def k {:a [1 2] :b \"s\"})"))
+(ok "a defn is interpreted: its body waits for the first call"
+    (interpreted-form? "dfl" "(defn plus1 [x] (inc x))"))
+(ok "a def whose init makes a closure is compiled"
+    (compiled-form? "dfl" "(def twice-inc (comp inc (fn [x] (* 2 x))))"))
+(ok "a def whose init loops is compiled"
+    (compiled-form? "dfl" (string-append "(def at-top " loop-src ")")))
+(ok "a top-level dotimes is compiled" (compiled-form? "dfl" "(dotimes [i 3] (bit-and i 3))"))
+(ok "a top-level doseq is compiled" (compiled-form? "dfl" "(doseq [i [1 2 3]] (bit-and i 3))"))
+;; ...and the choice is acted on. Chez's own pass statistics say whether the
+;; compiler's back end ran: not for glue, and not until a defn's first call.
+(define (back-end-ran? thunk)
+  (#%$enable-pass-timing #t)
+  (#%$clear-pass-stats)
+  (let ((ran (guard (e (#t (#%$enable-pass-timing #f) (raise e)))
+               (thunk)
+               (and (assq 'np-generate-code (#%$pass-stats)) #t))))
+    (#%$enable-pass-timing #f)
+    ran))
+(ok "a def of a constant runs without the compiler's back end"
+    (not (back-end-ran? (lambda () (jolt-eval "(def k2 {:a [1 2] :b \"s\"})" "dfl")))))
+(ok "a defn loads without the compiler's back end"
+    (not (back-end-ran? (lambda () (jolt-eval "(defn plus2 [x] (+ 2 x))" "dfl")))))
+(ok "...which runs at its first call"
+    (back-end-ran? (lambda () (jolt-eval "(plus2 1)" "dfl"))))
+(ok "a def whose init makes a closure goes through the back end"
+    (back-end-ran? (lambda () (jolt-eval "(def twice-inc2 (comp inc (fn [x] (* 2 x))))" "dfl"))))
+;; The walk sees the text, not what Chez's expander makes of it. A runtime macro
+;; that expanded to a lambda inside glue would leave a closure interpreted for
+;; good, so no form the walk hands to the interpreter may expand to one.
+(define (holds-lambda? x)
+  (and (pair? x)
+       (not (eq? (car x) 'quote))
+       (or (and (memq (car x) '(lambda case-lambda)) #t)
+           (holds-lambda? (car x))
+           (holds-lambda? (cdr x)))))
+(define (expands-to-lambda? scm)
+  (let-values (((form compile?) (prepared scm #f)))
+    (and (not compile?) (holds-lambda? (expand form (interaction-environment))))))
+(ok "the expansion check sees a lambda a macro makes"
+    (holds-lambda? (expand '(let-values (((a b) (values 1 2))) a) (interaction-environment))))
+(for-each
+ (lambda (src)
+   (ok (string-append "interpreted, " src " expands to no lambda")
+       (not (or (expands-to-lambda? (emit-src "dfl" src))
+                (expands-to-lambda? (emit-src-traced "dfl" src))))))
+ '("(def k {:a [1 2] :b \"s\"})"
+   "(defn plus1 [x] (inc x))"
+   "(defn vary ([x] x) ([x & more] more))"
+   "(def ^:dynamic *dyn* 1)"
+   "(defonce once 1)"
+   "(declare later)"
+   "(defmulti dispatch :t)"
+   "(def ^{:doc \"d\" :arglists '([q])} noted 1)"
+   "(def called (str \"a\" 1))"
+   "(defprotocol Shape (area [s]))"
+   "(defrecord Sq [side])"
+   "(if (pos? 1) (def yes 1) (def no 2))"))
+;; either evaluator binds the same value and raises the same error; the
+;; instrumenting mode is the one that compiles every form
+(define (both-ways thunk)
+  (let ((interpreted (thunk)))
+    (sa-profile-instrument! #t)
+    (let ((compiled (guard (e (#t (sa-profile-instrument! #f) (raise e))) (thunk))))
+      (sa-profile-instrument! #f)
+      (cons interpreted compiled))))
+(let ((r (both-ways (lambda () (jolt-eval "(def k {:a [1 2] :b \"s\"})" "dfl") (root "dfl" "k")))))
+  (ok "an interpreted def binds what a compiled one binds"
+      (and (jolt= (car r) (cdr r))
+           (jolt= (car r) (jolt-eval "{:a [1 2] :b \"s\"}" "dfl")))))
+(let ((r (both-ways (lambda () (throw-text (lambda () (jolt-eval "(def bad (/ 1 0))" "dfl")))))))
+  (ok "an interpreted form raises what a compiled one raises"
+      (and (string? (car r)) (equal? (car r) (cdr r)))))
+;; and the loop really is compiled: a def whose init loops costs what the same
+;; loop costs inside a fn. The bound leaves an order of magnitude either way.
+(define (ms thunk) (let ((t0 (real-time))) (thunk) (- (real-time) t0)))
+(define (best-ms thunk) (min (ms thunk) (ms thunk) (ms thunk)))
+(jolt-eval (string-append "(defn in-fn [] " loop-src ")") "dfl")
+(jolt-eval "(in-fn)" "dfl")
+(let ((fn-ms (best-ms (lambda () (jolt-eval "(in-fn)" "dfl"))))
+      (def-ms (best-ms (lambda () (jolt-eval (string-append "(def at-top " loop-src ")") "dfl"))))
+      (dotimes-ms (best-ms (lambda () (jolt-eval "(dotimes [i 5000000] (bit-and i 3))" "dfl")))))
+  (ok "a def whose init loops runs compiled"
+      (and (eqv? (root "dfl" "at-top") (jolt-eval "(in-fn)" "dfl"))
+           (< def-ms (+ 60 (* 8 fn-ms)))))
+  (ok "a top-level dotimes runs compiled" (< dotimes-ms (+ 60 (* 8 fn-ms)))))
+
 ;; --- where deferral does not apply ------------------------------------------
 ;; the text the AOT cache compiles as a file: the mark is the identity macro
 (let ((txt (emit-src "dfc" "(defn filed [x] (* 3 x))")))

@@ -275,7 +275,7 @@
 ;; Compile a top-level fn def on its first call rather than as it loads (rt.ss
 ;; jolt-make-deferred-fn): the runtime pays only for the fns a run calls. The
 ;; emitter marks such a def only for a :chez target, so on Gambit, which shares
-;; this file, nothing is marked and jolt-defer-fn-inits has nothing to do.
+;; this file, nothing is marked and jolt-eval-top-form evaluates the form as it is.
 ;; emit-image.ss turns it back off for the seed mint.
 (let ((sdf (var-deref "jolt.backend-scheme" "set-defer-fns!")))
   (when (procedure? sdf) (sdf #t)))
@@ -372,7 +372,7 @@
                (lambda () (get-datum/annotations (open-string-input-port scm) sfd 0))
                (lambda (a p) a))))
     (sa-profile-compile
-     (lambda () (eval (jolt-defer-fn-inits ann) (interaction-environment))))))
+     (lambda () (jolt-eval-top-form ann)))))
 
 ;; (with-meta sym m) -> sym, else x — an (ns ^:no-doc name …) yields the name with
 ;; reader metadata as a with-meta form; strip it to read the bare ns symbol.
@@ -955,8 +955,7 @@
        (let* ((run0 (lambda ()
                       (if (jolt-ce-trace-frames?)
                           (jolt-eval-with-source scm form (or outer form) ns)
-                          (eval (jolt-defer-fn-inits (read (open-input-string scm)))
-                                (interaction-environment)))))
+                          (jolt-eval-top-form (read (open-input-string scm))))))
               (run (if (jolt-eval-site-armed)
                        ;; each sited form's run starts at its def's site (none for
                        ;; another form), which the back end does not record
