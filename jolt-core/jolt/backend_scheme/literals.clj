@@ -193,11 +193,22 @@
         m (meta form)]
     (q-intern (if (seq m) (str "(jolt-with-meta " ctor " " (emit-quoted m) ")") ctor))))
 
+;; A deftype instance is rebuilt through its type's ->T from its field values in
+;; declaration order, as the JVM compiler emits an IType constant through its
+;; constructor.
+(defn- emit-quoted-deftype [form tag]
+  (let [i (str/last-index-of tag ".")]
+    (q-intern (str "((var-deref " (chez-str-lit (subs tag 0 i)) " "
+                   (chez-str-lit (str "->" (subs tag (inc i)))) ")"
+                   (apply str (map #(str " " (emit-quoted %)) (jolt.host/deftype-value-fields form)))
+                   ")"))))
+
 ;; plain jolt VALUES (metadata maps and anything nested in them), after the
 ;; reader forms: a record and a tagged literal first, since both are maps too.
 (defn- emit-quoted-value [form]
   (cond
     (jolt.host/record-value-tag form) (emit-quoted-record form (jolt.host/record-value-tag form))
+    (jolt.host/deftype-value-tag form) (emit-quoted-deftype form (jolt.host/deftype-value-tag form))
     (and (map? form) (= :jolt/tagged (get form :jolt/type))) (emit-quoted-tagged form)
     (map? form) (emit-quoted-map-value form)
     (vector? form) (q-intern (str "(jolt-vector " (str/join " " (map emit-quoted form)) ")"))

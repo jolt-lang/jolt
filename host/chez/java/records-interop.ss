@@ -1353,6 +1353,22 @@
 ;; BigDecimal
 (register-method-params! "java.math.BigDecimal" "min" '("java.math.BigDecimal") "java.math.BigDecimal")
 (register-method-params! "java.math.BigDecimal" "max" '("java.math.BigDecimal") "java.math.BigDecimal")
+;; the members whose only overload at an arity takes a BigDecimal (and a
+;; MathContext): a call on a known BigDecimal casts its operand, as javac's
+;; checkcast does
+(for-each (lambda (m)
+            (register-method-params! "java.math.BigDecimal" m '("java.math.BigDecimal") "java.math.BigDecimal"))
+          '("add" "subtract" "multiply" "divide" "remainder" "divideToIntegralValue"))
+(register-method-params! "java.math.BigDecimal" "divideAndRemainder" '("java.math.BigDecimal") "[Ljava.math.BigDecimal;")
+(for-each (lambda (m)
+            (register-method-params! "java.math.BigDecimal" m '("java.math.BigDecimal" "java.math.MathContext")
+                                     "java.math.BigDecimal"))
+          '("add" "subtract" "multiply" "remainder" "divideToIntegralValue"))
+(register-method-params! "java.math.BigDecimal" "divideAndRemainder" '("java.math.BigDecimal" "java.math.MathContext")
+                         "[Ljava.math.BigDecimal;")
+;; the one-argument members whose only overload takes a MathContext
+(for-each (lambda (m) (register-method-params! "java.math.BigDecimal" m '("java.math.MathContext") "java.math.BigDecimal"))
+          '("round" "sqrt" "plus" "abs" "negate"))
 (register-static-method! "java.math.BigDecimal" "valueOf" '("long") "java.math.BigDecimal")
 (register-static-method! "java.math.BigDecimal" "valueOf" '("double") "java.math.BigDecimal")
 (register-static-method! "java.math.BigDecimal" "valueOf" '("long" "int") "java.math.BigDecimal")
@@ -1496,7 +1512,14 @@
 ;; the boxed numbers' parsers, and Integer/valueOf
 (register-static-rows! "java.lang.Integer" '(("parseInt" "IS" "ISI")))
 (register-static-rows! "java.lang.Long" '(("parseLong" "JS" "JSI")))
-(register-static-rows! "java.lang.Double" '(("parseDouble" "DS")))
+(register-static-rows! "java.lang.Double"
+ '(("parseDouble" "DS") ("sum" "DDD") ("max" "DDD") ("min" "DDD") ("longBitsToDouble" "DJ")))
+;; Number's primitive accessors, which every boxed number and BigDecimal, Ratio
+;; and BigInt inherit: a receiver of a known class types (.doubleValue x) a
+;; primitive double, as the JVM compiler resolves it.
+(for-each (lambda (m r) (register-method-params! "java.lang.Number" m '() r))
+          '("doubleValue" "floatValue" "longValue" "intValue" "shortValue" "byteValue")
+          '("double" "float" "long" "int" "short" "byte"))
 (register-static-rows! "java.lang.Float" '(("parseFloat" "FS")))
 ;; Float's statics over float parameters (math.ss float-member): (name member
 ;; return params). valueOf(float) has its own member, since the shim named

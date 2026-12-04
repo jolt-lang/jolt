@@ -314,6 +314,17 @@
            :jvm "2N"
            :jolt "throws ExceptionInfo"}
    :note "Only a BigInt literal inside the long range under a non-numeric tag; (let [^Object x 100000000000000000000N] x) compiles on both. The refusal is the positioned compile error, an ExceptionInfo whose cause is the UnsupportedOperationException."}
+;; BigDecimal(BigInteger unscaledVal, int scale): jolt's one exact integer is
+;; also its BigInteger, so a long reaches this constructor where the JVM finds
+;; no (long, long) constructor at all.
+  {:category :integer-box-model
+   :behavior "(BigDecimal. 5 2)"
+   :jvm "IllegalArgumentException: No matching ctor found — a Long is no BigInteger"
+   :jolt "0.05M, the unscaled value 5 at scale 2"
+   :check {:expr "(BigDecimal. 5 2)"
+           :jvm "throws IllegalArgumentException"
+           :jolt "0.05M"}
+   :note "(BigDecimal. (biginteger 5) 2) is 0.05M on both."}
   ;; (NumberFormat/getCurrencyInstance) with no argument resolves the JVM's DEFAULT
   ;; locale, which is a property of the machine — en_CA gives "$123.45", en_US
   ;; "$123.45", de_DE "123,45 €". jolt core has no notion of a default locale (it does
@@ -629,17 +640,6 @@
            :jvm "throws ClassCastException"
            :jolt "2"}
    :note "Found by make fuzz (jolt-7tp73). Sorted colls are refused as on the JVM. Verified against Clojure 1.12.5."}
-  ;; BigDecimal's parser reports running off the end of its input as an
-  ;; ArrayIndexOutOfBoundsException it wraps in the NumberFormatException; which
-  ;; inputs do is an accident of that parser ("" and "1e" do, "x" does not).
-  {:category :permissive
-   :behavior "(bigdec \"\") — the NumberFormatException's cause"
-   :jvm "a NumberFormatException caused by ArrayIndexOutOfBoundsException"
-   :jolt "a NumberFormatException with no cause"
-   :check {:expr "(bigdec \"\")"
-           :jvm "throws ArrayIndexOutOfBoundsException"
-           :jolt "throws NumberFormatException"}
-   :note "Found by make fuzz (jolt-t75l5). The class callers catch is the same. Verified against Clojure 1.12.5."}
   ;; doseq with an unknown keyword among its bindings: the reference fails from
   ;; inside its own expansion (a NullPointerException, its "steppair" is null),
   ;; while for refuses the same keyword by name. jolt refuses both by name.
@@ -1917,22 +1917,6 @@
            :jvm "[1 1]"
            :jolt "[2 1]"}
    :note "Declaring the var ^:dynamic, as portable code has to for the binding to mean anything, agrees on both: [2 1]."}
-  ;; BigDecimal's .equals and .hashCode. The JDK pair is scale-sensitive —
-  ;; (.equals 1.5M 1.50M) is false and the two hash apart — while Clojure's own
-  ;; = and hash on the same values compare by numeric value (BigDecimalOps.equiv
-  ;; is compareTo, hasheq strips trailing zeros), so on the JVM the operator and
-  ;; the method beside it disagree. jolt's BigDecimal members (java/bigdec.ss,
-  ;; #968) answer .equals and .hashCode with what = and hash answer, rather than
-  ;; register a member that contradicts the operator. The same :numeric-model
-  ;; root as the {:a 1}/{:a 1N} entry above. = and hash agree on both runtimes.
-  {:category :numeric-model
-   :behavior "(.equals 1.5M 1.50M)"
-   :jvm "false — BigDecimal.equals compares scale as well as value, and hashCode is 31*unscaled.hashCode()+scale"
-   :jolt "true — the value's = and hash under the Java names"
-   :check {:expr "[(.equals 1.5M 1.50M) (= (.hashCode 1.5M) (.hashCode 1.50M)) (= 1.5M 1.50M) (= (hash 1.5M) (hash 1.50M))]"
-           :jvm "[false false true true]"
-           :jolt "[true true true true]"}
-   :note "Verified against Clojure 1.12.5. Only the two Java-named members diverge; = , ==, hash and compareTo agree."}
   ;; io/copy puts bytes into the port directly, not through write(), so after
   ;; finish() a copy of a few bytes waits in the port's buffer and is refused when
   ;; it reaches the finished Deflater, at close, where the JDK refuses the write.

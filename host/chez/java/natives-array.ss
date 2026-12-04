@@ -1198,15 +1198,14 @@
 ;; instance — never kept.
 ;; jolt keeps fewer number representations than the JVM: every exact integer in
 ;; long range is one fixnum, whether it came from (byte 1), (int 1), a
-;; BigInteger or a Long, and a float a host API hands back may be a flonum. So
-;; an exact integer is never refused by an integral wrapper class, nor a flonum
-;; by Float — jolt cannot tell that the JVM would have refused it.
+;; BigInteger or a Long. So an exact integer is never refused by an integral
+;; wrapper class — jolt cannot tell that the JVM would have refused it. A Float
+;; is its own type (a jfloat: (float x), a float[] read and every float-returning
+;; method answer one), so a flonum is a Double and a Float[] refuses it.
 (define (na-num-collapsed? kind v)
-  (cond ((and (number? v) (exact? v) (integer? v))
-         (member kind '("java.lang.Long" "java.lang.Integer" "java.lang.Short" "java.lang.Byte"
-                        "java.math.BigInteger" "clojure.lang.BigInt")))
-        ((flonum? v) (string=? kind "java.lang.Float"))
-        (else #f)))
+  (and (number? v) (exact? v) (integer? v)
+       (member kind '("java.lang.Long" "java.lang.Integer" "java.lang.Short" "java.lang.Byte"
+                      "java.math.BigInteger" "clojure.lang.BigInt"))))
 ;; Is class FROM assignable to class TO, as far as the model can say? Unknown to
 ;; the model on either side reads as yes, by the rule above.
 (define (na-class-assignable? from to)

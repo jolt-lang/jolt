@@ -150,11 +150,25 @@
                    (else (let ((nv (jrec-vec-copy (jrec*-vals src))))
                            (when ov (vector-set! nv ov ov-val))
                            (make-jrec* desc ext 0 meta nv)))))))
+          ;; jrec-copy: a fresh record equal to SRC in every slot, its cached
+          ;; hasheq included (equal contents hash alike). Only for a defrecord,
+          ;; whose fields never change: the spill copy shares the vals vector.
+          (define (copy-clause k)
+            `((,k) (,(mkname k) desc (jrec-ext src) (jrec-hasheq src) (jrec-meta src)
+                    ,@(map (lambda (j) `(,(acc k j) src)) (range 0 (- k 1))))))
+          (define copy-def
+            `(define (jrec-copy src)
+               (let ((desc (jrec-desc src)))
+                 (case (jrdesc-nfields desc)
+                   ((0) (make-jrec0 desc (jrec-ext src) (jrec-hasheq src) (jrec-meta src)))
+                   ,@(map copy-clause (range 1 mn))
+                   (else (make-jrec* desc (jrec-ext src) (jrec-hasheq src) (jrec-meta src)
+                                     (jrec*-vals src)))))))
           (datum->syntax tid
             `(begin ,@(map child-def (range 1 mn))
                     ,spill-def
                     ,nfields-def ,fieldref-def ,fieldset-def ,fieldat-def
-                    ,ctor-vec-def ,fromexisting-def)))))))
+                    ,ctor-vec-def ,fromexisting-def ,copy-def)))))))
 (define-jrec-family 8)
 ;; compatibility ctor (desc vals-vector ext): dispatches to the native per-arity
 ;; ctor. The hot ctor paths (make-deftype-ctor / backend inline emission) build

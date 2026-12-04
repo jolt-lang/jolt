@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`java.math.MathContext`.** The `(int)`, `(int, RoundingMode)` and
+  `(String)` constructors, `DECIMAL32`/`DECIMAL64`/`DECIMAL128`/`UNLIMITED`,
+  `getPrecision`, `getRoundingMode`, and the JDK's `equals`, `hashCode`,
+  `toString` and constructor errors. `with-precision` now binds
+  `*math-context*` to a `MathContext`, expanding as the JVM's does, and binding
+  `*math-context*` to one you built drives arithmetic the same way. The
+  `BigDecimal` members that take a `MathContext` round to it: `add`,
+  `subtract`, `multiply`, `divide`, `remainder`, `divideToIntegralValue`,
+  `divideAndRemainder` (new), `pow` (the JDK's X3.274 algorithm), `sqrt`
+  (new), `abs`, `negate`, `plus` and `round`, as do the `String`, `double`,
+  `char[]`, integer and unscaled-plus-scale constructors. `ulp` is new too.
+
 - **`Channels.newInputStream` adapts any `ReadableByteChannel`.** Reified and
   library-defined channels now get the standard `InputStream` read, EOF,
   range-checking and close-propagation behavior. Jolt socket channels keep
@@ -94,8 +106,146 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   nothing, as the global one usually is, it no longer asks it about each of a
   class's supers. Printing and `assert` call it on every class they meet: a
   cold rewrite-clj load spends about 200 ms less there.
+- **A straight-line `assoc` chain copies its map once.** `(-> m (assoc :a x)
+  (assoc :b y))` compiles to one multi-pair `assoc` when every key is a
+  distinct keyword, fixnum or char literal: 2.1x to 3.2x faster on a small
+  map, 6.7x when the map starts as `nil`. A map the compiler can see is built
+  from literal keys needs no check. Any other receiver is tested once on entry,
+  and a hash map, record, sorted map or custom type takes the original steps,
+  each at its original place. Operands still run once, in source order.
+- **Sibling `assoc-in` chains moved to the same compiler pass.** Nested
+  `assoc-in` calls whose literal paths have one length now descend once and
+  rebuild each shared ancestor once, through ordinary `get` and `assoc`. Path
+  keys may be keyword, fixnum or char literals or locals, the paths may fork
+  at any depth, and the values may be any expression (before, each had to be
+  a local or a constant): 1.15x to 1.3x faster than the fusion this replaces,
+  and 4.3x for a chain with call values, which did not fuse before. A guard
+  at entry checks the `assoc-in` root and every map on the paths. A miss runs
+  the original calls in place. The guarded runtime walk in
+  `host/chez/assoc-in.ss` is gone. String, symbol and UUID keys no longer
+  fuse, and a hash map on the path is about 18% slower than the old walk
+  (580ns vs 490ns), still 1.6x faster than unfused.
+- **Mixed `assoc`/`dissoc`/`update` chains fuse too.** A chain such as
+  `(-> db (assoc :loading? false) (update :count inc) (dissoc :error))` on
+  distinct literal keys lands as one multi-pair `assoc` and one multi-key
+  `dissoc`. Each updater still runs at its own step, on the original map's
+  value: 1.5x for that shape, 2.3x for a four-step chain with two updates,
+  1.4x with an updater that is a closure. A chain fuses only when that makes
+  fewer copies, so a lone `dissoc`/`assoc` pair stays as written. `update`'s
+  root is read once at entry, the JVM's order; a redefined `update` takes
+  the original calls. Chains threaded through single-use `let` bindings
+  (`(let [a (assoc m :x 1) b (assoc a :y 2)] ...)`) fuse the same way.
+- `assoc` with two to four key/value pairs, `dissoc` with two to four keys and
+  `conj` with two or three elements make one copy instead of one per pair, key
+  or element. The `assoc` and `dissoc` paths apply to a small map with keyword,
+  fixnum or char keys, where a four-pair `assoc` of new keys goes from 160ns to
+  36ns and a two-key `dissoc` from 68ns to 25ns; the `conj` path applies to a
+  vector with room in its tail (two elements, 52ns to 16ns). Other receivers
+  and key types take the same path as before. Appending to a vector's tail or
+  an array map's slots is a block copy, which also speeds up chained
+  single-pair `assoc` (four chained new keys, 162ns to 104ns).
 
 ### Fixed
+
+- **`with-precision` works on Gambit again**, which has no BigDecimal but
+  now carries `MathContext` and the `RoundingMode` constants, so the binding
+  constructs. `BigDecimal(String)`, `bigdec` and the `char[]` constructors
+  refuse bad input with the JDK's `NumberFormatException` messages ("Character
+  x is neither a decimal digit number…", "No digits found.", running off the
+  end as an `ArrayIndexOutOfBoundsException` cause), and accept any Unicode
+  digit as the JDK does. The `BigDecimal` arithmetic members refuse an operand
+  that is no `BigDecimal` (a long, double or ratio) with the JVM's
+  `ClassCastException` or "No matching method" instead of converting it. A
+  resolved call casting a `BigDecimal` argument tests it inline, as it does a
+  `String` or `Long`, instead of walking the class model.
+
+- **`BigDecimal` methods no longer round to `*math-context*`.** Only
+  Clojure's arithmetic does on the JVM: `(with-precision 2 (.add 1.234M 1M))`
+  is `2.234M`, and `.divide` without a context still throws on a
+  non-terminating quotient. `(BigDecimal. 0.1)` is the double's exact value
+  rather than `0.1M`, a NaN or infinity is `"Infinite or NaN"`,
+  `(BigDecimal. unscaled scale)` keeps its scale, and a zero divisor in the
+  scaled `divide` overloads is `"/ by zero"`.
+
+- **File permissions, owner and attributes work on Intel macOS.** The plain
+  `stat`, `lstat` and `fstat` symbols fill the legacy 32-bit-inode struct
+  there, which the layout check did not recognise, so
+  `getPosixFilePermissions`, `getOwner` and the attribute readers refused with
+  "unverified struct stat layout". They now bind the `$INODE64` entries
+  (#1991).
+- **The heap stays under a small `JOLT_MAX_HEAP`.** The collector counted the
+  boot image twice in its copy bound and estimated a growth collection's copy
+  from the last live set, so tight mode came on ~96MB early and a copying
+  collection could peak about 45MB over a 196m ceiling. The copy is now
+  bounded by the heap in use (#1961).
+- **`FileChannel/open` channels read and write.** The channel only knew
+  `size`, `force`, `lock` and `tryLock`, so `(.write c buf)` threw "No matching
+  method write". It now has `read` and `write` (with and without a position),
+  `position`, `truncate`, `transferTo` and `transferFrom`, through the same port
+  code `Files/newByteChannel` uses, put on the channel's own descriptor or
+  HANDLE so its locks still apply. The open mode is checked
+  (`NonReadableChannelException` / `NonWritableChannelException`), a closed
+  channel throws `ClosedChannelException`, APPEND writes at the end and reports
+  the size as its position, and a negative position is
+  `IllegalArgumentException`, as on the JVM; a byte channel's `position` also
+  checks for a negative one now. Both channels are interruptible as the JDK's
+  are: an interrupt pending when a call starts, or arriving while a read or
+  write waits on a FIFO or socket, closes the channel and throws
+  `ClosedByInterruptException` with the interrupt status left set, for a
+  virtual thread too, and a close from another thread ends a waiting call with
+  `AsynchronousCloseException`. Such a wait used to hold the channel, so the
+  close hung behind it. A FIFO channel's position, positional reads and writes
+  and truncate are IOException "Illegal seek". A channel on a directory keeps
+  the position it is given instead of throwing. `Files/newByteChannel` answers
+  the same channel, a `sun.nio.ch.FileChannelImpl` as on the JDK, so it has
+  `lock`, `force` and the transfers too, and a read or write on a heap
+  `ByteBuffer` no longer copies the bytes through a byte array. Exceptions and
+  errors are `java.io.Serializable` now, as `Throwable` is on the JVM.
+
+- **`.hashCode` and `.equals` on a BigDecimal are the JDK's.** `hashCode` is
+  `31*unscaledValue().hashCode() + scale` with nothing stripped, so
+  `(.hashCode 1.00M)` is 3102 and `(.hashCode -1.0M)` is -309 (they answered
+  Clojure's `hash`, 31 and -31), and `.equals` compares scale as well as value:
+  `(.equals 1.5M 1.50M)` is false. `=` and `hash` still compare by value.
+
+- **A class answers `.equals` and `.hashCode`.** `(.equals String String)` and
+  `(.hashCode Long)` threw "No matching field or method"; when the class has no
+  static of that name and arity, the Class object answers, with `.hashCode`
+  equal to `hash`.
+
+- **A double index into a host method is cast the way the JVM casts it.**
+  `(.substring "abc" ##NaN)` raised Chez's "exact: no exact representation"
+  where the JVM answers "abc": NaN is 0, and an infinity is "Value out of range
+  for long". The same holds for `.charAt`, the other string index methods and
+  `nth` on a vector. A vector's `.get` is `List.get`, so `(.get [1 2] 5)`
+  throws `IndexOutOfBoundsException` where it answered nil.
+
+- **A quoted deftype literal is the instance.** `'#user.T[1 2]` stayed the
+  list `(user/->T 1 2)`, so `(.-x '#user.T[1 2])` threw; #1983 fixed this for
+  records only. The reader now builds a deftype's positional literal when the
+  type is loaded, and the compiler re-emits the instance through `->T`, as the
+  JVM compiler re-emits an IType constant through its constructor.
+
+- **Syntax-quote leaves `..` and other `.`-leading names bare.** `` `(.. a b) ``
+  read as `(clojure.core/.. user/a user/b)` and `(macroexpand-1 '(.. x foo
+  bar))` showed a `clojure.core/..` head. Syntax-quote now follows
+  `LispReader`'s rule exactly: a name starting with `.` is quoted as written,
+  and a `Name.` constructor resolves only a class, so `` `String. `` is
+  `java.lang.String.` and `` `Rec. `` for a defrecord is `user.Rec.`, while
+  `` `foo. `` stays `foo.`. A class-qualified symbol qualifies its class the
+  same way: `` `Math/abs `` is `java.lang.Math/abs`.
+
+- **Syntax-quote names a deftype or defrecord by its class.** `` `Rec `` read as
+  `user/Rec` where the JVM gives `user.Rec` (`my_lib.core.Rec` in a dashed
+  namespace), and `` `Rec/create `` stayed unqualified. A namespace part that
+  names a class now also wins over an `:as` alias of the same name, as in
+  `LispReader`.
+
+- **`dissoc` of an absent key on a record answers a new record.** It returned
+  the record itself, where defrecord's `without` builds a new one, so
+  `(identical? r (dissoc r :x))` was true. A plain deftype now throws
+  `ClassCastException` on `dissoc`, as on the JVM, where it used to be read as
+  a map of its fields.
 
 - **`cl-format` has `~P`, `~E`, `~G` and English `~R`.** Plural, exponential
   and general float directives were undefined, and `~R` / `~:R` without a
@@ -156,13 +306,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     stored into an int array, the short array store, and the message of `nth`
     on an array.
 
-- **A call the JVM types as a primitive double divides as one.** `Math/sqrt`,
-  `Math/pow` and the other `java.lang.Math` members that only return doubles,
-  `clojure.math`'s fns, and a fn with `^double` on every arglist now type their
-  call as a double whatever the argument, so `(/ (Math/sqrt 4) 0)` is `##Inf`
-  rather than "Divide by zero". `clojure.math` vars carry the reference's
+- **A call the JVM types as a primitive double divides as one.** A static or
+  instance call the JVM compiler resolves to a method returning a double or a
+  float, `clojure.math`'s fns, and a fn with `^double` on every arglist now type
+  their call as a double, so `(/ (Math/sqrt 4) 0)`, `(/ (Math/random) 0)`,
+  `(/ (Math/ulp 1.0) 0)`, `(/ (Double/parseDouble s) 0)` and
+  `(/ (.doubleValue ^Long x) 0)` are `##Inf` rather than "Divide by zero". The
+  method is read from the runtime's signature table, which now also has
+  `Double/sum`, `max`, `min` and `longBitsToDouble` and `Number`'s primitive
+  accessors. A call the JVM leaves reflective, such as
+  `(Math/signum (identity 2.0))`, still divides as an Object. `clojure.math` vars carry the reference's
   `:arglists`, and `clojure.math/expm1`, `log1p` and `log10` convert an exact
   argument to a double first, so `(clojure.math/expm1 0)` is `0.0`.
+
+- **A ratio meeting a BigDecimal under `with-precision` rounds to the context.**
+  The ratio converts as `Numbers.toBigDecimal` does, dividing its numerator by
+  its denominator through the bound `MathContext`, so
+  `(with-precision 5 (+ 1M 1/3))` is `1.3333M` where jolt threw
+  "Non-terminating decimal expansion". Subtracting a ratio negates it first, so
+  a directed rounding mode rounds the right way, and a `MathContext` divide
+  whose quotient is inexact keeps every digit of the precision:
+  `(with-precision 5 (/ 1M 1/3))` is `3.0000M`, not `3M`.
+
+- **A `Float[]` refuses a Double.** `(aset (make-array Float 1) 0 2.0)` is
+  ArrayStoreException and `(into-array Float [2.0])` and
+  `(into-array [(float 1) 2.0])` are "array element type mismatch", as on the
+  JVM; floats have been their own type for a while, so the store check no
+  longer needs to let a double through. `Arrays/fill` and `Arrays/binarySearch`
+  over a primitive array take only a value the Reflector converts to the
+  element type: a long into a `double[]`, a double into a `long[]` or
+  `float[]`, or a number into a `char[]` is "No matching method".
+
+- **An atom, ref, agent, volatile, delay, future or promise prints its
+  `{:status … :val …}` map as a map.** It counts as a `*print-level*` level and
+  takes `*print-length*`, so `(binding [*print-level* 1] (pr-str (atom [1])))`
+  is `#object[clojure.lang.Atom 0x… {:status :ready, :val #}]`.
 
 - **`+` and `-` with an exact zero and a double give the JVM's zero sign.** A
   long meeting a double converts first, so `(- 0 0.0)` and `(+ 0 -0.0)` are
@@ -261,7 +439,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A sorted collection under the default comparator refuses a key that is not
   nil, a Number or Comparable**, even the first one, with the JVM's "Default
   comparator requires nil, Number, or Comparable" message.
-  `(sorted-set #{})` answered a set.
+  `(sorted-set #{})` answered a set. A class the JDK marks Comparable or Number
+  is taken (a `URI`, a `Charset`, a `Calendar`, an `AtomicLong`), and so is a
+  value whose class jolt has no ancestry for; `make comparablemodel` holds the
+  class graph to the JDK's list of Comparable and Number classes.
 
 - **`into-array` checks the rest of the seq against a `Float` head**, so
   `(into-array [(float 1) true])` throws "array element type mismatch".
@@ -703,37 +884,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   gives equal values, but a map built by a loop over fixed keyword keys may be
   a fresh object on the second exit. That loop rewrite no longer allocates a
   memo box on every write that changes a field.
-
-### Performance
-
-- **A straight-line `assoc` chain copies its map once.** `(-> m (assoc :a x)
-  (assoc :b y))` compiles to one multi-pair `assoc` when every key is a
-  distinct keyword, fixnum or char literal: 2.1x to 3.2x faster on a small
-  map, 6.7x when the map starts as `nil`. A map the compiler can see is built
-  from literal keys needs no check. Any other receiver is tested once on entry,
-  and a hash map, record, sorted map or custom type takes the original steps,
-  each at its original place. Operands still run once, in source order.
-- **Sibling `assoc-in` chains moved to the same compiler pass.** Nested
-  `assoc-in` calls whose literal paths have one length now descend once and
-  rebuild each shared ancestor once, through ordinary `get` and `assoc`. Path
-  keys may be keyword, fixnum or char literals or locals, the paths may fork
-  at any depth, and the values may be any expression (before, each had to be
-  a local or a constant): 1.15x to 1.3x faster than the fusion this replaces,
-  and 4.3x for a chain with call values, which did not fuse before. A guard
-  at entry checks the `assoc-in` root and every map on the paths. A miss runs
-  the original calls in place. The guarded runtime walk in
-  `host/chez/assoc-in.ss` is gone. String, symbol and UUID keys no longer
-  fuse, and a hash map on the path is about 18% slower than the old walk
-  (580ns vs 490ns), still 1.6x faster than unfused.
-- **Mixed `assoc`/`dissoc`/`update` chains fuse too.** A chain such as
-  `(-> db (assoc :loading? false) (update :count inc) (dissoc :error))` on
-  distinct literal keys lands as one multi-pair `assoc` and one multi-key
-  `dissoc`. Each updater still runs at its own step, on the original map's
-  value: 1.5x for that shape, 2.3x for a four-step chain with two updates,
-  1.4x with an updater that is a closure. A chain fuses only when that makes
-  fewer copies, so a lone `dissoc`/`assoc` pair stays as written. `update`'s
-  root is read once at entry, the JVM's order; a redefined `update` takes
-  the original calls.
 
 ## [0.8.32] - 2026-11-29
 
@@ -1347,15 +1497,6 @@ and overload choice as the JVM compiler and Reflector work them out, the JDK 21
 
 ### Performance
 
-- `assoc` with two to four key/value pairs, `dissoc` with two to four keys and
-  `conj` with two or three elements make one copy instead of one per pair, key
-  or element. The `assoc` and `dissoc` paths apply to a small map with keyword,
-  fixnum or char keys, where a four-pair `assoc` of new keys goes from 160ns to
-  36ns and a two-key `dissoc` from 68ns to 25ns; the `conj` path applies to a
-  vector with room in its tail (two elements, 52ns to 16ns). Other receivers
-  and key types take the same path as before. Appending to a vector's tail or
-  an array map's slots is a block copy, which also speeds up chained
-  single-pair `assoc` (four chained new keys, 162ns to 104ns).
 - A native region's fast copy drops the bounds check on an index bounded by a
   long parameter (`(< i m)`, guarded once at entry by `m` against the array's
   length), by another array parameter's length, or by a length minus a

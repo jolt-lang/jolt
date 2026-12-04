@@ -279,6 +279,12 @@
 (register-class-ctor! "Object" (lambda _ (make-jhost "object" (vector))))
 (register-class-arm! (lambda (x) (and (jhost? x) (string=? (jhost-tag x) "object")))
                      (lambda (x) "java.lang.Object"))
+;; A shim value reports its JVM class by the single jhost-tag->fqn registry
+;; (class-hierarchy.ss), as host-static-classes.ss's arm does on Chez: a
+;; MathContext, a ByteBuffer, a RoundingMode constant.
+(register-class-arm!
+  (lambda (x) (and (jhost? x) (jhost-fqn (jhost-tag x)) #t))
+  (lambda (x) (jhost-fqn (jhost-tag x))))
 (define rt-require-lock (make-jhost "object" (vector)))
 (register-class-statics! "RT" (list (cons "REQUIRE_LOCK" rt-require-lock)))
 (register-class-statics! "clojure.lang.RT" (list (cons "REQUIRE_LOCK" rt-require-lock)))

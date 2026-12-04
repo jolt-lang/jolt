@@ -160,8 +160,11 @@
 
 ;; jolt indices are flonums; substring etc. need exact ints. A fixnum is already
 ;; one — this sits on the proven-string .charAt/.substring path, so it must not
-;; call anything for the common case.
-(define (jolt->idx n) (if (fixnum? n) n (exact (truncate (jolt-need-num n)))))
+;; call anything for the common case. Anything else is the int/long parameter
+;; cast a host method's argument takes (jnum->exact): a double goes through
+;; RT.longCast, so NaN is 0 and an infinity is the JVM's "Value out of range"
+;; rather than Chez's exact error.
+(define (jolt->idx n) (if (fixnum? n) n (jnum->exact n)))
 ;; String.charAt and every CharSequence charAt over a string's characters
 ;; (StringBuilder reads its buffer through the same check): an index outside
 ;; [0, length) is the JVM's StringIndexOutOfBoundsException with its message,
