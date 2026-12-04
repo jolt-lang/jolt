@@ -1118,11 +1118,13 @@
     ;; answered past this table (dot-forms.ss sorted-iface-dispatch)
     ((and (string=? name "seq") (null? args)) (list (jolt-seq obj)))
     ((string=? name "nth")   (dot-coll-has! obj name args '(vec)) (list (apply jolt-nth obj args)))
-    ;; List.get(int) indexes; a set's or map's get looks up
+    ;; List.get(int) indexes — a vector's too (APersistentVector.get is nth: an
+    ;; index past the end throws, a double index is cast); a set's or map's get
+    ;; looks up
     ((string=? name "get")
      (let ((k (dot-coll-kind-fast obj)))
        (cond ((eq? k 'queue) (no-method-throw name obj (length args)))
-             ((memq k dck-seq) (list (jolt-nth obj (car args))))
+             ((memq k dck-list) (list (jolt-nth obj (car args))))
              (else (list (apply jolt-get obj args))))))
     ((string=? name "valAt") (dot-coll-has! obj name args dck-assoc) (list (apply jolt-get obj args)))
     ((string=? name "containsKey") (dot-coll-has! obj name args dck-assoc) (list (jolt-contains? obj (car args))))

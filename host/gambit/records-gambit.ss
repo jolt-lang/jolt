@@ -4110,7 +4110,7 @@
      (let ((k (dot-coll-kind-fast obj)))
        (cond
          ((eq? k 'queue) (no-method-throw name obj (length args)))
-         ((memq k dck-seq) (list (jolt-nth obj (car args))))
+         ((memq k dck-list) (list (jolt-nth obj (car args))))
          (else (list (apply jolt-get obj args))))))
     ((string=? name "valAt")
      (dot-coll-has! obj name args dck-assoc)

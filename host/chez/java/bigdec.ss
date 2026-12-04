@@ -557,6 +557,15 @@
             (i32 (+ (* 31 (big-integer-hashcode u)) sc))
             (loop (quotient u 10) (- sc 1))))))
 (register-hash-arm! jbigdec? jbigdec-hasheq)
+;; BigDecimal.hashCode and .equals: 31*unscaledValue().hashCode() + scale, and
+;; the same unscaled value at the same scale. Nothing is stripped, so 10M is
+;; 310 and 1.00M is 3102 where hash answers 30 and 31.
+(define (jbigdec-java-hashcode bd)
+  (i32 (+ (* 31 (big-integer-hashcode (jbigdec-unscaled bd))) (jbigdec-scale bd))))
+(define (jbigdec-java-equals? b x)
+  (and (jbigdec? x)
+       (= (jbigdec-scale b) (jbigdec-scale x))
+       (= (jbigdec-unscaled b) (jbigdec-unscaled x))))
 
 ;; class / decimal?
 (register-class-arm! jbigdec? (lambda (x) "java.math.BigDecimal"))
@@ -795,11 +804,12 @@
    ;; jolt-checkcast), so another class here is the reflector's cast; nil is
    ;; still the method's NullPointerException
    (cons "compareTo" (lambda (b x) (->num (jbd-compare2 b (jbd-coerce (jbd-own-arg x))))))
-   ;; jolt's bigdec equality is by VALUE throughout — (= 1.5M 1.50M) is true, the
-   ;; hash strips trailing zeros to match — so .equals answers what = answers
-   ;; rather than contradicting it with the JVM's scale-sensitive test.
-   (cons "equals" (lambda (b x) (and (jbigdec? x) (jbigdec=? b x))))
-   (cons "hashCode" (lambda (b) (->num (jbigdec-hasheq b))))
+   ;; The JDK pair, scale-sensitive: (.equals 1.5M 1.50M) is false and the two
+   ;; hash apart, while = and hash (jbigdec=?, jbigdec-hasheq) compare by value.
+   ;; The members keep the JDK's contract with each other, as the operators keep
+   ;; Clojure's.
+   (cons "equals" (lambda (b x) (jbigdec-java-equals? b x)))
+   (cons "hashCode" (lambda (b) (->num (jbigdec-java-hashcode b))))
    (cons "toBigInteger" jbd->integer)
    (cons "toBigIntegerExact" jbd->integer-exact)
    (cons "intValue" jbd->integer)

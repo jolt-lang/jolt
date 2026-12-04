@@ -3432,12 +3432,10 @@
   {:suite "bigdec-members" :label "conversions truncate toward zero; the Exact pair raises instead"
    :expr "[(.doubleValue (BigDecimal. \"1.50\")) (.longValue (BigDecimal. \"9.99\")) (.toBigInteger (BigDecimal. \"-9.99\")) (.intValueExact (BigDecimal. \"9.00\")) (try (.intValueExact (BigDecimal. \"9.99\")) (catch ArithmeticException e :threw))]"
    :expected "[1.5 9 -9 9 :threw]"}
-  ;; .equals / .hashCode answer what jolt's = and hash answer -- by VALUE, the
-  ;; way every other bigdec comparison in the runtime does -- rather than the
-  ;; JVM's scale-sensitive pair, which would contradict (= 1.5M 1.50M).
-  {:suite "bigdec-members" :label "equals and hashCode agree with = and hash"
+  ;; .equals / .hashCode are the JDK's scale-sensitive pair; = compares by value
+  {:suite "bigdec-members" :label "equals and hashCode are scale-sensitive, = is not"
    :expr "(let [a (BigDecimal. \"1.50\") b (BigDecimal. \"1.5\")] [(.equals a b) (= a b) (= (.hashCode a) (.hashCode b)) (.equals a \"1.50\")])"
-   :expected "[true true true false]"}
+   :expected "[false true false false]"}
   {:suite "bigdec-members" :label "a M literal answers the same members"
    :expr "[(.scale 1.50M) (.movePointLeft 1.50M 2) (.compareTo 1.50M 2.5M)]"
    :expected "[2 0.0150M -1]"}

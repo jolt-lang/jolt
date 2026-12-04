@@ -97,6 +97,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`.hashCode` and `.equals` on a BigDecimal are the JDK's.** `hashCode` is
+  `31*unscaledValue().hashCode() + scale` with nothing stripped, so
+  `(.hashCode 1.00M)` is 3102 and `(.hashCode -1.0M)` is -309 (they answered
+  Clojure's `hash`, 31 and -31), and `.equals` compares scale as well as value:
+  `(.equals 1.5M 1.50M)` is false. `=` and `hash` still compare by value.
+
+- **A class answers `.equals` and `.hashCode`.** `(.equals String String)` and
+  `(.hashCode Long)` threw "No matching field or method"; when the class has no
+  static of that name and arity, the Class object answers, with `.hashCode`
+  equal to `hash`.
+
+- **A double index into a host method is cast the way the JVM casts it.**
+  `(.substring "abc" ##NaN)` raised Chez's "exact: no exact representation"
+  where the JVM answers "abc": NaN is 0, and an infinity is "Value out of range
+  for long". The same holds for `.charAt`, the other string index methods and
+  `nth` on a vector. A vector's `.get` is `List.get`, so `(.get [1 2] 5)`
+  throws `IndexOutOfBoundsException` where it answered nil.
+
 - **`cl-format` has `~P`, `~E`, `~G` and English `~R`.** Plural, exponential
   and general float directives were undefined, and `~R` / `~:R` without a
   radix threw instead of spelling the number out. All four are ported from
@@ -261,7 +279,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A sorted collection under the default comparator refuses a key that is not
   nil, a Number or Comparable**, even the first one, with the JVM's "Default
   comparator requires nil, Number, or Comparable" message.
-  `(sorted-set #{})` answered a set.
+  `(sorted-set #{})` answered a set. A class the JDK marks Comparable or Number
+  is taken (a `URI`, a `Charset`, a `Calendar`, an `AtomicLong`), and so is a
+  value whose class jolt has no ancestry for; `make comparablemodel` holds the
+  class graph to the JDK's list of Comparable and Number classes.
 
 - **`into-array` checks the rest of the seq against a `Float` head**, so
   `(into-array [(float 1) true])` throws "array element type mismatch".
