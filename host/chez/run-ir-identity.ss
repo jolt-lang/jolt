@@ -14,6 +14,10 @@
 ;;   re-inference   inferring an already-inferred tree returns it unchanged:
 ;;                  every annotation infer adds is already there, so no arm has
 ;;                  anything to rebuild
+;;   re-pass        const-fold, flatten-lets and scalar-replace, run again on
+;;                  their own output, return it: the inline fixpoint reruns them
+;;                  every round, and an unchanged subtree should come back as the
+;;                  same object, not a copy
 ;;
 ;; The forms cover each infer arm (types.clj infer's case), the call patterns
 ;; infer-invoke dispatches to, and every child shape in ir.clj's layout.
@@ -29,6 +33,16 @@
 (define map-ir-children  (var-deref "jolt.ir" "map-ir-children"))
 (define reduce-ir-children (var-deref "jolt.ir" "reduce-ir-children"))
 (define U ((var-deref "jolt.passes.types" "new-unit")))
+(define const-fold       (var-deref "jolt.passes.fold" "const-fold"))
+(define flatten-lets     (var-deref "jolt.passes.inline" "flatten-lets"))
+(define scalar-replace   (var-deref "jolt.passes.inline" "scalar-replace"))
+(define unit-box (var-deref "jolt.op-registry" "current-unit-box"))
+;; flatten-lets and scalar-replace read the unit through the box, which the back
+;; end also reads: set it only around a pass
+(define (under-unit f n)
+  (let ((old (jolt-deref unit-box)))
+    (jolt-reset! unit-box U)
+    (let ((r (f n))) (jolt-reset! unit-box old) r)))
 
 (define (anode src) (analyze (make-analyze-ctx "user") (jolt-ce-read src)))
 (define (evals src) (jolt-compile-eval (string-append "(do " src ")") "user"))
@@ -74,7 +88,11 @@
     "(fn [a] (let [m (transient {})] (persistent! (assoc! m :a a))))"
     "(fn [] (binding [*print-length* 3] (pr-str (range 10))))"
     "(fn [a] (lazy-seq (cons a nil)))"
-    "(fn [a] (when-let [b (seq a)] (first b)))"))
+    "(fn [a] (when-let [b (seq a)] (first b)))"
+    "(fn [a] (if a (+ 1 2) (if true 3 a)))"
+    "(fn [a] (let [x (let [y (inc a)] (* y 2))] (+ x 1)))"
+    "(fn [a] (let [m {:k a :j 2}] (:k m)))"
+    "(fn [a] (:k {:k a}))"))
 
 ;; every node of a tree
 (define (nodes n)
@@ -95,7 +113,14 @@
            (miss (identity-walk-misses n1)))
       (gate-check (string-append "identity walk: " src)
                   (map (lambda (x) (jolt-str-render-one (op-of x))) miss) '())
-      (gate-check (string-append "re-inference: " src) (eq? n1 n2) #t)))
+      (gate-check (string-append "re-inference: " src) (eq? n1 n2) #t)
+      (for-each
+        (lambda (p)
+          (let ((once (under-unit (cdr p) n0)))
+            (gate-check (string-append "re-pass " (car p) ": " src)
+                        (eq? once (under-unit (cdr p) once)) #t)))
+        (list (cons "const-fold" const-fold) (cons "flatten-lets" flatten-lets)
+              (cons "scalar-replace" scalar-replace)))))
   forms)
 
 (gate-summary "ir-identity")
