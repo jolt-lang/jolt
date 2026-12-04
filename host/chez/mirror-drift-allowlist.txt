@@ -22,9 +22,9 @@ host/chez/hasheq.ss::jolt-identity-hashed?
 host/chez/hasheq.ss::jolt-identity-hasheq-seed!
 host/chez/hasheq.ss::jolt-identity-hasheq/locked
 host/chez/hasheq.ss::murmur3-fmix
+host/chez/hasheq.ss::murmur3-hash-fixnum-u32
 host/chez/hasheq.ss::murmur3-hash-int
 host/chez/hasheq.ss::murmur3-hash-long
-host/chez/hasheq.ss::murmur3-hash-fixnum-u32
 host/chez/hasheq.ss::murmur3-hash-unencoded-chars
 host/chez/hasheq.ss::murmur3-mix-h1
 host/chez/hasheq.ss::pvec-hasheq-cached
@@ -39,6 +39,7 @@ host/chez/rt.ss::jolt-available-processors
 host/chez/rt.ss::jolt-capture-fault!
 host/chez/rt.ss::jolt-capture-throwable!
 host/chez/rt.ss::jolt-defer-fn-inits
+host/chez/rt.ss::jolt-eval-top-form
 host/chez/rt.ss::jolt-host-call
 host/chez/rt.ss::jolt-object-repr
 host/chez/rt.ss::jolt-raise-thrown
