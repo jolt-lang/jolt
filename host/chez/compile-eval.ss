@@ -772,25 +772,41 @@
 ;; only forms that really unroll take this route. Special-form heads never
 ;; expand, mirroring analyze-list's precedence; an expander that throws is the
 ;; analyzer's to report, with its source position.
+(define ce-objx-cell #f)
+(define ce-kw-top (keyword #f "top"))
+(define (ce-expand-1-top ctx form)
+  (unless ce-objx-cell
+    (let ((c (var-cell-lookup "jolt.analyzer" "*objx*")))
+      (when c (set! ce-objx-cell c))))
+  (if ce-objx-cell
+      (dyn-with-frame (list (cons ce-objx-cell ce-kw-top))
+                      (lambda () (hc-expand-1 ctx form)))
+      (hc-expand-1 ctx form)))
+
 (define (ce-expand-to-top-do form ns)
+  (hc-cached-expand-1 #f)
   (and (cseq? form)
        (let ((h0 (seq-first form)))
          (and (symbol-t? h0)
               (not (hc-special? (symbol-t-name h0)))
               (let ((ctx (make-analyze-ctx ns)))
                 (and (hc-macro? ctx h0)
-                     (let loop ((f (guard (e (#t #f)) (hc-expand-1 ctx form))) (n 1))
-                       (cond
-                         ((not f) #f)
-                         ((> n 100) #f)                    ; runaway expansion; leave it to the analyzer
-                         ((ce-top-do? f) f)
-                         ((and (cseq? f)
-                               (let ((h (seq-first f)))
-                                 (and (symbol-t? h)
-                                      (not (hc-special? (symbol-t-name h)))
-                                      (hc-macro? ctx h))))
-                          (loop (guard (e (#t #f)) (hc-expand-1 ctx f)) (+ n 1)))
-                         (else #f)))))))))
+                     (let ((f1 (guard (e (#t #f)) (ce-expand-1-top ctx form))))
+                       (and f1
+                            (let loop ((f f1) (n 1))
+                              (cond
+                                ((not f) (hc-cached-expand-1 (vector form ns f1)) #f)
+                                ((> n 100) #f)                    ; runaway expansion; leave it to the analyzer
+                                ((ce-top-do? f) f)
+                                ((and (cseq? f)
+                                      (let ((h (seq-first f)))
+                                        (and (symbol-t? h)
+                                             (not (hc-special? (symbol-t-name h)))
+                                             (hc-macro? ctx h))))
+                                 (loop (guard (e (#t #f)) (hc-expand-1 ctx f)) (+ n 1)))
+                                (else
+                                 (hc-cached-expand-1 (vector form ns f1))
+                                 #f)))))))))))
 
 ;; Compile + eval ONE already-read form in ns `ns`; returns the value.
 ;;

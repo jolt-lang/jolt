@@ -193,15 +193,17 @@
 ;; A body: every form but the last is a statement, the last takes CX (all of
 ;; them :eval under :eval, as BodyExpr does).
 (defn- analyze-body [ctx forms env cx]
-  (let [fs (vec forms)
-        n (count fs)
-        senv (assoc env :cx (if (= cx :eval) :eval :statement))
-        lenv (assoc env :cx cx)
-        v (mapv (fn [i] (analyze ctx (nth fs i) (if (= i (dec n)) lenv senv))) (range n))]
-    (cond
-      (zero? n) (const nil)
-      (= 1 n) (first v)
-      :else (do-node (subvec v 0 (dec n)) (peek v)))))
+  (if (empty? forms)
+    (const nil)
+    (let [nxt (next forms)]
+      (if (nil? nxt)
+        (analyze ctx (first forms) (assoc env :cx cx))
+        (let [fs (vec forms)
+              n (count fs)
+              senv (assoc env :cx (if (= cx :eval) :eval :statement))
+              lenv (assoc env :cx cx)
+              v (mapv (fn [i] (analyze ctx (nth fs i) (if (= i (dec n)) lenv senv))) (range n))]
+          (do-node (subvec v 0 (dec n)) (peek v)))))))
 ;; The fn a try or loop is wrapped in when its context asks for one.
 (defn- wrapper-env [ctx form env]
   (assoc env :objx (objx-in ctx env [:fn nil (form-position form)]) :here :return
@@ -227,18 +229,13 @@
 ;; (Clojure's &env maps locals to compiler binding objects; consumers like
 ;; core.logic's matche only read its keys to tell locals from fresh pattern vars).
 (defn- amp-env-map [env]
-  (reduce (fn [m n] (assoc m (symbol n) nil)) {} (:locals env)))
-;; The macro var's qualified symbol, as the reference names an expanding macro
-;; whose argument check failed (clojure.core/let for a bare `let`); the head as
-;; written when it does not resolve to a var (it cannot fail to, having passed
-;; form-macro?, but a name is better than a nil either way). The macro-run box
-;; carries this AND the head as written, for the two spellings macro-run-symbol
-;; picks between.
-(defn- macro-symbol [ctx head]
-  (let [r (resolve-global ctx head)]
-    (if (and (= :var (:kind r)) (:ns r))
-      (symbol (:ns r) (:name r))
-      (symbol (form-sym-name head)))))
+  (let [ls (:locals env)]
+    (if (empty? ls) {} (reduce (fn [m n] (assoc m (symbol n) nil)) {} ls))))
+;; The macro var's qualified symbol from an already-resolved global map `r`.
+(defn- macro-symbol-from [r head]
+  (if (and (= :var (:kind r)) (:ns r))
+    (symbol (:ns r) (:name r))
+    (symbol (form-sym-name head))))
 ;; A recur target carries its name (the compiled self-call) and its ARITY (the
 ;; binding count) so a recur with the wrong number of args is a compile error,
 ;; like the JVM, instead of failing only at runtime on the branch that runs.
@@ -1237,7 +1234,7 @@
 ;; to an interpreter fallback. #'foo and (var foo) of a macro are handled in
 ;; `analyze` (form-var-value?) and analyze-special ("var") and never reach here.
 (defn- deny-macro-value [ctx form r]
-  (when (form-macro? ctx form)
+  (when (if (contains? r :macro) (:macro r) (form-macro? ctx form))
     (analysis-error :analyze/invalid-macro-value
            (str "Can't take value of a macro: #'" (:ns r) "/" (:name r)))))
 
@@ -1267,8 +1264,8 @@
 ;; value still can't produce a class value — that residual keeps the macro's
 ;; known divergence.) Returns the node to emit, or nil to fall through.
 (defn- macro-value-fn [ctx form r]
-  (when (and (form-macro? ctx form)
-             (= "clojure.core" (:ns r)) (= "instance?" (:name r)))
+  (when (and (= "clojure.core" (:ns r)) (= "instance?" (:name r))
+             (if (contains? r :macro) (:macro r) (form-macro? ctx form)))
     (var-ref "jolt.host" "instance-of")))
 
 ;; A symbol that resolved to a var: the var's node, unless it names a macro or a
@@ -1473,10 +1470,12 @@
 ;; throw out of it is filed under the reference's macro phases and
 ;; names the macro, which is a different thing from the note above.
 (defn- analyze-macro-call [ctx head form env]
-  (let* [_ (deny-private head (resolve-global ctx head) true)
+  (let* [r (resolve-global ctx head)
+         _ (deny-private head r true)
+         msym (macro-symbol-from r head)
          mbox *macro-run-box*
          mprev (when mbox @mbox)
-         _ (when mbox (reset! mbox [(macro-symbol ctx head) head form]))
+         _ (when mbox (reset! mbox [msym head form]))
          expanded (binding [*objx* (if (:top? env) :top (:objx env))]
                     (form-expand-1 ctx form (amp-env-map env)))
          _ (when mbox (reset! mbox mprev))
@@ -1492,7 +1491,7 @@
          ;; user macro expanding to its own foo* keeps its note.
          own-sf? (contains? '#{clojure.core/fn clojure.core/let
                                clojure.core/loop clojure.core/letfn}
-                            (macro-symbol ctx head))
+                            msym)
          _ (when (and ebox (not own-sf?)) (reset! ebox [(form-sym-name head) form]))
          node (analyze ctx expanded env)
          _ (when ebox (reset! ebox prev))]
@@ -1610,9 +1609,15 @@
     ;; binding does during expansion.
     ;; qualified heads only: an unqualified one resolves again in
     ;; analyze-symbol, which applies the same check.
-    (let [_ (when (and (form-sym? head) (form-sym-ns head))
-              (deny-private head (resolve-global ctx head) true))
-          f (analyze ctx head env)
+    (let [f (if (and (form-sym? head) (form-sym-ns head))
+              (let [r (resolve-global ctx head)]
+                (deny-private head r true)
+                (if (= :var (:kind r))
+                  (let [vnode (var-symbol-node ctx head r)
+                        m (form-sym-meta head)]
+                    (if (and (map? m) (get m :tag)) (assoc vnode :jtag true) vnode))
+                  (analyze ctx head env)))
+              (analyze ctx head env))
           args (mapv #(analyze ctx % env) (rest items))
           n (static-invoke ctx f args env head)
           p (or (form-position form) (current-form-position))]

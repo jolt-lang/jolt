@@ -297,11 +297,10 @@
   per call (the runtime compile spine, which never optimizes, so it's unused there);
   build/emit-image call the 3-arg arity with the whole-program-seeded unit they share
   across forms, so param-seeds-for reaches the seeds wp-infer! stashed."
-  ;; the 2-arg arity (the runtime compile spine) makes a fresh unit: it never
-  ;; optimizes (the const-fold :else branch), so it never installs record-shapes and
-  ;; the emit reads an empty registry either way. build/emit-image pass their published
-  ;; unit as the 3-arg arity, so the inference branches and the emit share ONE unit.
-  ([node ctx] (run-passes node ctx (jolt.passes.types/new-unit)))
+  ;; the 2-arg arity (the runtime compile spine) passes nil: it takes the
+  ;; const-fold :else branch and never touches `unit`, avoiding a 27-atom
+  ;; new-unit allocation on every top-level form.
+  ([node ctx] (run-passes node ctx nil))
   ([node ctx unit]
   ;; INVARIANT (optimize/inference branches): the caller must have published `unit`
   ;; to the back end (set-emit-unit!) so it is @jolt.op-registry/current-unit-box.
@@ -313,9 +312,9 @@
   (let [node (prepare-node node ctx)]
     (stash-def! ctx node)
     (let [ir (cond
-               (inline-enabled? ctx) (optimize-inline node ctx unit)
-               (inference-enabled? ctx) (optimize-inference node ctx unit)
-               (guarded-inline? ctx) (pt :inline (fn [] (optimize-guarded node ctx unit)))
+               (inline-enabled? ctx) (optimize-inline node ctx (or unit (jolt.passes.types/new-unit)))
+               (inference-enabled? ctx) (optimize-inference node ctx (or unit (jolt.passes.types/new-unit)))
+               (guarded-inline? ctx) (pt :inline (fn [] (optimize-guarded node ctx (or unit (jolt.passes.types/new-unit)))))
                ;; Dev/normal: const-fold + numeric only
                :else (pt :fold (fn [] (const-fold node))))
           result (pt :numeric (fn [] (numeric/annotate ir)))

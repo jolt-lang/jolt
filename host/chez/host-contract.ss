@@ -35,6 +35,7 @@
 (define hc-kw-name  (keyword #f "name"))
 (define hc-kw-var   (keyword #f "var"))
 (define hc-kw-private (keyword #f "private"))
+(define hc-kw-macro (keyword #f "macro"))
 (define hc-kw-unresolved (keyword #f "unresolved"))
 (define hc-kw-class (keyword #f "class"))
 (define hc-kw-num-ret (keyword #f "num-ret"))
@@ -546,10 +547,22 @@
     (if (or (jolt-nil? m) (jolt-nil? (jolt-get m hc-kw-file jolt-nil)))
         form
         (jolt-with-meta form (jolt-dissoc2 m hc-kw-file)))))
+;; One-slot thread-local cache of top-level 1-step macro expansion from
+;; ce-expand-to-top-do so non-do top-level macros (defn, defmethod, etc.) are
+;; not expanded a second time when analyze-macro-call calls hc-expand-1.
+(define hc-cached-expand-1 (make-thread-parameter #f))
 ;; The compiler's expansion: the call form's position carried onto the
 ;; expansion (hc-propagate-pos), so code a macro built names the call site.
 (define (hc-expand-1 ctx form . maybe-env)
-  (hc-propagate-pos form (apply hc-expand-1-raw ctx form maybe-env)))
+  (let ((c (hc-cached-expand-1)))
+    (if (and c
+             (eq? (vector-ref c 0) form)
+             (string=? (vector-ref c 1) (chez-actx-cns ctx))
+             (or (null? maybe-env) (zero? (jolt-count (car maybe-env)))))
+        (begin
+          (hc-cached-expand-1 #f)
+          (vector-ref c 2))
+        (hc-propagate-pos form (apply hc-expand-1-raw ctx form maybe-env)))))
 ;; What the macro itself returned. clojure.core/macroexpand-1 answers this: the
 ;; reference's hands back the expander's value untouched, so (meta
 ;; (macroexpand-1 '(when x y))) is nil there -- the position the compiler gives
@@ -723,14 +736,14 @@
   (or (not (hc-compiling-to-run))
       (string=? target "jolt.host")))
 
-;; Cached per-cell resolve-global descriptor: #(meta-ref private? pub-map priv-map).
-;; Recomputed only when var-cell-meta changes (pointer equality check on the
-;; immutable meta map). Avoids rebuilding jolt-hash-map and walking :arglists on
-;; every symbol reference across 200k lines.
+;; Cached per-cell resolve-global descriptor: #(meta-ref private? pub-map priv-map macro?).
+;; Recomputed only when var-cell-meta or var-cell-macro? changes. Avoids rebuilding
+;; jolt-hash-map, walking :arglists, and re-checking form-macro? on every symbol ref.
 (define (hc-cell-resolve-cache cell)
   (let* ((m (var-cell-meta cell))
+         (mac? (if (var-cell-macro? cell) #t #f))
          (rc (var-cell-resolve-cache cell)))
-    (if (and rc (eq? (vector-ref rc 0) m))
+    (if (and rc (eq? (vector-ref rc 0) m) (eq? (vector-ref rc 4) mac?))
         rc
         (let* ((vns (var-cell-ns cell))
                (vnm (var-cell-name cell))
@@ -738,6 +751,7 @@
                (base (jolt-hash-map hc-kw-kind hc-kw-var
                                     hc-kw-ns vns
                                     hc-kw-name vnm))
+               (base (if mac? (jolt-assoc base hc-kw-macro #t) base))
                (nr (hc-cell-num-ret cell))
                (base (if nr (jolt-assoc base hc-kw-num-ret nr) base))
                (base (if (and (not nr) (hc-cell-jvm-long-ret? cell))
@@ -748,7 +762,7 @@
                      (not (and (string=? vns "clojure.core")
                                (hashtable-ref hc-native-op-name-table vnm #f)))
                      (jolt-assoc base hc-kw-private #t)))
-               (entry (vector m (if priv? #t #f) base other-priv)))
+               (entry (vector m (if priv? #t #f) base other-priv mac?)))
           (var-cell-resolve-cache-set! cell entry)
           entry))))
 
@@ -1366,6 +1380,326 @@
           (if sym (symbol->string sym) #t))
         jolt-nil)))
 
+;; --- fast native Scheme emitter helpers (names.clj / fnsrc.clj) --------------
+;; Portable across Chez and Gambit (host/gambit/boot.ss includes this file).
+
+(define hc-hex-digits "0123456789abcdef")
+(define (hc-put-hex-lower! port n)
+  (if (fx<? n 16)
+      (write-char (string-ref hc-hex-digits n) port)
+      (let loop ((x n) (acc '()))
+        (if (fx=? x 0)
+            (for-each (lambda (c) (write-char c port)) acc)
+            (loop (quotient x 16)
+                  (cons (string-ref hc-hex-digits (remainder x 16)) acc))))))
+
+;; Byte-identical to jolt.backend-scheme.names/chez-str-lit.
+(define (hc-chez-str-lit s)
+  (let ((n (string-length s)))
+    (let scan ((i 0))
+      (if (fx=? i n)
+          (string-append "\"" s "\"")
+          (let ((cp (char->integer (string-ref s i))))
+            (if (and (fx>=? cp 32) (fx<? cp 127) (not (fx=? cp 34)) (not (fx=? cp 92)))
+                (scan (fx+ i 1))
+                (let ((p (open-output-string)))
+                  (write-char #\" p)
+                  (when (fx>? i 0) (put-string p (substring s 0 i)))
+                  (let emit ((j i))
+                    (if (fx=? j n)
+                        (begin (write-char #\" p) (get-output-string p))
+                        (let* ((c (string-ref s j))
+                               (cp (char->integer c)))
+                          (cond
+                            ((fx=? cp 34) (put-string p "\\\""))
+                            ((fx=? cp 92) (put-string p "\\\\"))
+                            ((fx=? cp 10) (put-string p "\\n"))
+                            ((fx=? cp 9)  (put-string p "\\t"))
+                            ((fx=? cp 13) (put-string p "\\r"))
+                            ((and (fx>=? cp 32) (fx<? cp 127)) (write-char c p))
+                            (else (put-string p "\\x")
+                                  (hc-put-hex-lower! p cp)
+                                  (write-char #\; p)))
+                          (emit (fx+ j 1))))))))))))
+
+;; Byte-identical to jolt.backend-scheme.names/munge-chars.
+(define hc-munge-ascii-unsafe
+  (let ((v (make-vector 128 #f)))
+    (let loop ((i 0))
+      (when (fx<? i 33) (vector-set! v i #t) (loop (fx+ i 1))))
+    (for-each (lambda (cp) (vector-set! v cp #t))
+              '(34 35 36 39 40 41 44 59 91 92 93 96 123 124 125))
+    v))
+(define (hc-munge-unicode-space? cp)
+  (or (fx=? cp #x85) (fx=? cp #xA0) (fx=? cp #x1680)
+      (and (fx>=? cp #x2000) (fx<=? cp #x200A))
+      (fx=? cp #x2028) (fx=? cp #x2029) (fx=? cp #x202F)
+      (fx=? cp #x205F) (fx=? cp #x3000)))
+(define (hc-munge-cp-unsafe? cp)
+  (if (fx<? cp 128)
+      (vector-ref hc-munge-ascii-unsafe cp)
+      (hc-munge-unicode-space? cp)))
+(define (hc-munge-chars s)
+  (let ((n (string-length s)))
+    (let scan ((i 0))
+      (if (fx=? i n)
+          s
+          (let ((cp (char->integer (string-ref s i))))
+            (if (hc-munge-cp-unsafe? cp)
+                (let ((p (open-output-string)))
+                  (when (fx>? i 0) (put-string p (substring s 0 i)))
+                  (let emit ((j i))
+                    (if (fx=? j n)
+                        (get-output-string p)
+                        (let* ((c (string-ref s j))
+                               (cp (char->integer c)))
+                          (if (hc-munge-cp-unsafe? cp)
+                              (cond
+                                ((fx=? cp 36) (put-string p "$$"))
+                                ((fx=? cp 39) (put-string p "$P"))
+                                ((fx=? cp 35) (put-string p "$H"))
+                                ((fx=? cp 124) (put-string p "$V"))
+                                (else (put-string p "$U")
+                                      (hc-put-hex-lower! p cp)
+                                      (write-char #\$ p)))
+                              (write-char c p))
+                          (emit (fx+ j 1))))))
+                (scan (fx+ i 1))))))))
+
+;; Native fast renderer for fnsrc-row-src (jolt.backend-scheme.fnsrc).
+;; Renders reader forms to Clojure source in one pass and tracks whether every
+;; visited leaf is provably round-tripped by image-fn-form-parse; only falls back
+;; to calling verify-fn (fn-form-parse + quoted-same?) when a non-trivial leaf is
+;; encountered. Shared lists/vectors are memoized per fnsrc-flush via eq-hashtable.
+(define hc-fnsrc-memo (make-thread-parameter #f))
+(define (hc-fnsrc-with-memo thunk)
+  (parameterize ((hc-fnsrc-memo (make-eq-hashtable)))
+    (jolt-invoke0 thunk)))
+
+;; ASCII characters safe inside standard Clojure symbols/keywords without quoting.
+(define hc-fnsrc-id-ok
+  (let ((v (make-vector 128 #f)))
+    (let ((mark-range (lambda (a b)
+                        (let loop ((i a))
+                          (when (fx<=? i b) (vector-set! v i #t) (loop (fx+ i 1)))))))
+      (mark-range 48 57)   ; 0-9
+      (mark-range 65 90)   ; A-Z
+      (mark-range 97 122)) ; a-z
+    (for-each (lambda (c) (vector-set! v (char->integer c) #t))
+              '(#\* #\+ #\! #\- #\_ #\? #\< #\> #\= #\$ #\& #\.))
+    v))
+(define (hc-digit-cp? cp) (and (fx>=? cp 48) (fx<=? cp 57)))
+(define (hc-fnsrc-safe-ident? s allow-quote? reject-reserved?)
+  (let ((n (string-length s)))
+    (and (fx>? n 0)
+         (or (string=? s "/")
+             (let ((c0 (char->integer (string-ref s 0))))
+               (and (fx<? c0 128)
+                    (vector-ref hc-fnsrc-id-ok c0)
+                    (not (hc-digit-cp? c0))
+                    (not (and (or (fx=? c0 43) (fx=? c0 45) (fx=? c0 46)) ; + - .
+                              (fx>? n 1)
+                              (hc-digit-cp? (char->integer (string-ref s 1)))))
+                    (not (and reject-reserved?
+                              (or (string=? s "nil")
+                                  (string=? s "true")
+                                  (string=? s "false"))))
+                    (let loop ((i 1))
+                      (if (fx=? i n)
+                          #t
+                          (let ((cp (char->integer (string-ref s i))))
+                            (and (fx<? cp 128)
+                                 (or (vector-ref hc-fnsrc-id-ok cp)
+                                     (and allow-quote? (fx=? cp 39)))
+                                 (loop (fx+ i 1))))))))))))
+
+(define (hc-fnsrc-safe-string? s)
+  (let ((n (string-length s)))
+    (let loop ((i 0))
+      (if (fx=? i n)
+          #t
+          (let ((cp (char->integer (string-ref s i))))
+            (and (or (and (fx>=? cp 32) (fx<? cp 127))
+                     (fx=? cp 10) (fx=? cp 9) (fx=? cp 13)
+                     (fx=? cp 8) (fx=? cp 12))
+                 (loop (fx+ i 1))))))))
+
+(define (hc-fnsrc-has-adj-dup? sorted)
+  (let loop ((xs sorted))
+    (and (pair? xs) (pair? (cdr xs))
+         (or (string=? (car xs) (cadr xs))
+             (loop (cdr xs))))))
+
+(define (hc-fnsrc-row-src form verify-fn)
+  (let ((memo (hc-fnsrc-memo))
+        (need-verify? #f)
+        (bailed? #f))
+    (define (put-sep! p items render-item!)
+      (let loop ((xs items) (first? #t))
+        (when (and (pair? xs) (not bailed?))
+          (unless first? (write-char #\space p))
+          (render-item! p (car xs))
+          (loop (cdr xs) #f))))
+    (define (render->str x)
+      (let ((p (open-output-string)))
+        (render-to! p x)
+        (get-output-string p)))
+    (define (render-memo! p x open-ch close-ch body!)
+      (let ((hit (and memo (hashtable-ref memo x #f))))
+        (if hit
+            (begin
+              (when (cdr hit) (set! need-verify? #t))
+              (put-string p (car hit)))
+            (let ((saved-v need-verify?)
+                  (sub (open-output-string)))
+              (set! need-verify? #f)
+              (write-char open-ch sub)
+              (body! sub)
+              (write-char close-ch sub)
+              (let ((local-v need-verify?))
+                (set! need-verify? (or saved-v local-v))
+                (unless bailed?
+                  (let ((s (get-output-string sub)))
+                    (when memo (hashtable-set! memo x (cons s local-v)))
+                    (put-string p s))))))))
+    (define (render-to! p x)
+      (unless bailed?
+        (cond
+          ((jolt-nil? x) (put-string p "nil"))
+          ((boolean? x) (put-string p (if x "true" "false")))
+          ((fixnum? x) (put-string p (number->string x)))
+          ((string? x)
+           (unless (hc-fnsrc-safe-string? x) (set! need-verify? #t))
+           (write-char #\" p)
+           (put-string p (jolt-str-escape x))
+           (write-char #\" p))
+          ((keyword-t? x)
+           (let ((kns (keyword-t-ns x)) (knm (keyword-t-name x)))
+             (unless (and (or (not (string? kns)) (hc-fnsrc-safe-ident? kns #f #f))
+                          (hc-fnsrc-safe-ident? knm #f #f))
+               (set! need-verify? #t))
+             (write-char #\: p)
+             (when (string? kns) (put-string p kns) (write-char #\/ p))
+             (put-string p knm)))
+          ((char? x)
+           (set! need-verify? #t)
+           (put-string p (jolt-pr-readable x)))
+          ((number? x)
+           (set! need-verify? #t)
+           (put-string p (jolt-pr-readable x)))
+          ((symbol-t? x)
+           (let ((m (hc-sym-meta x))
+                 (sns (hc-sym-ns x))
+                 (nm (symbol-t-name x)))
+             (when (and (not (jolt-nil? m)) (fx>? (jolt-count m) 0))
+               (set! need-verify? #t)
+               (write-char #\^ p)
+               (render-to! p m)
+               (write-char #\space p))
+             (unless (and (or (jolt-nil? sns) (hc-fnsrc-safe-ident? sns #f #f))
+                          (hc-fnsrc-safe-ident? nm #t #t))
+               (set! need-verify? #t))
+             (unless (jolt-nil? sns) (put-string p sns) (write-char #\/ p))
+             (put-string p nm)))
+          ((empty-list-t? x) (put-string p "()"))
+          ((cseq? x)
+           (render-memo! p x #\( #\)
+             (lambda (sub) (put-sep! sub (seq->list x) render-to!))))
+          ((jolt-lazyseq? x)
+           (set! need-verify? #t)
+           (render-memo! p x #\( #\)
+             (lambda (sub) (put-sep! sub (seq->list x) render-to!))))
+          ((pvec? x)
+           (render-memo! p x #\[ #\]
+             (lambda (sub)
+               (let ((n (pvec-count x)))
+                 (let loop ((i 0))
+                   (when (and (fx<? i n) (not bailed?))
+                     (when (fx>? i 0) (write-char #\space sub))
+                     (render-to! sub (pvec-nth-d x i jolt-nil))
+                     (loop (fx+ i 1))))))))
+          ((pset? x)
+           (let ((items (sort string<? (map render->str (pset-fold x cons '())))))
+             (unless bailed?
+               (put-string p "#{")
+               (put-sep! p items put-string)
+               (write-char #\} p))))
+          ((pmap? x)
+           (let ((ty (jolt-get x hc-kw-jolt-type)))
+             (cond
+               ((eq? ty hc-kw-jolt-set)
+                (let* ((v (jolt-get x hc-kw-value))
+                       (n (pvec-count v))
+                       (items (let loop ((i 0) (acc '()))
+                                (if (or (fx=? i n) bailed?)
+                                    (sort string<? acc)
+                                    (loop (fx+ i 1)
+                                          (cons (render->str (pvec-nth-d v i jolt-nil)) acc))))))
+                  (unless bailed?
+                    (when (hc-fnsrc-has-adj-dup? items) (set! need-verify? #t))
+                    (put-string p "#{")
+                    (put-sep! p items put-string)
+                    (write-char #\} p))))
+               ((eq? ty hc-kw-jolt-tagged)
+                (set! need-verify? #t)
+                (let ((tag (jolt-get x hc-kw-tag)))
+                  (cond
+                    ((eq? tag hc-kw-inst)
+                     (put-string p "#inst ")
+                     (put-string p (jolt-pr-readable (jolt-get x hc-kw-form))))
+                    ((eq? tag hc-kw-uuid)
+                     (put-string p "#uuid ")
+                     (put-string p (jolt-pr-readable (jolt-get x hc-kw-form))))
+                    ((eq? tag hc-kw-bigdec)
+                     (put-string p (jolt-get x hc-kw-form))
+                     (write-char #\M p))
+                    (else
+                     (write-char #\# p)
+                     (put-string p (hc-tag-name x))
+                     (write-char #\space p)
+                     (render-to! p (jolt-get x hc-kw-form))))))
+               ((jolt-nil? ty)
+                (let ((order (rdr-map-order-ref x)))
+                  (if order
+                      (begin
+                        (unless (fx=? (length order) (fx* 2 (pmap-cnt x)))
+                          (set! need-verify? #t))
+                        (write-char #\{ p)
+                        (let loop ((kv order) (first? #t))
+                          (when (and (pair? kv) (pair? (cdr kv)) (not bailed?))
+                            (unless first? (write-char #\space p))
+                            (render-to! p (car kv))
+                            (write-char #\space p)
+                            (render-to! p (cadr kv))
+                            (loop (cddr kv) #f)))
+                        (write-char #\} p))
+                      (let ((ks (let ((s (jolt-seq (jolt-keys x))))
+                                  (if (jolt-nil? s) '() (seq->list s)))))
+                        (write-char #\{ p)
+                        (let loop ((ks ks) (first? #t))
+                          (when (and (pair? ks) (not bailed?))
+                            (unless first? (write-char #\space p))
+                            (render-to! p (car ks))
+                            (write-char #\space p)
+                            (render-to! p (jolt-get x (car ks)))
+                            (loop (cdr ks) #f)))
+                        (write-char #\} p)))))
+               (else (set! bailed? #t)))))
+          ((regex-t? x)
+           (set! need-verify? #t)
+           (put-string p "#\"")
+           (put-string p (regex-t-source x))
+           (write-char #\" p))
+          (else (set! bailed? #t)))))
+    (guard (_ (#t jolt-nil))
+      (let ((s (render->str form)))
+        (if bailed?
+            jolt-nil
+            (if (or (not need-verify?)
+                    (jolt-truthy? (jolt-invoke1 verify-fn s)))
+                (string-append "(image-fn-form-src " (hc-chez-str-lit s) ")")
+                jolt-nil))))))
+
 ;; --- declare the hot clojure.core primitives so resolve-global sees them ------
 ;; Mirrors backend_scheme.clj native-ops keys (op-registry entries with a :call)
 ;; minus the internal protocol-dispatch{1,2,3} emit helpers, which are not
@@ -1468,6 +1802,10 @@
   ;; own str follows the reference printer (bigint N suffix, E exponents),
   ;; which Chez's reader rejects
   (def-var! "jolt.host" "chez-number-literal" (lambda (n) (number->string n)))
+  (def-var! "jolt.host" "chez-str-lit" hc-chez-str-lit)
+  (def-var! "jolt.host" "munge-chars" hc-munge-chars)
+  (def-var! "jolt.host" "fnsrc-with-memo" hc-fnsrc-with-memo)
+  (def-var! "jolt.host" "fnsrc-row-src" hc-fnsrc-row-src)
   (def-var! "jolt.host" "form-special?" hc-special?)
   (def-var! "jolt.host" "compile-ns" hc-current-ns)
   ;; A ctx for a DIFFERENT namespace than the one being compiled. The analyzer

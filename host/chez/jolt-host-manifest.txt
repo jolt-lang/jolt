@@ -33,6 +33,7 @@ call-with-read-opts
 callable-host?
 catvec
 chez-number-literal
+chez-str-lit
 class-ancestors
 class-arg
 class-bases
@@ -105,6 +106,8 @@ file-mtime
 files-digest
 find-var
 fn-form-parse
+fnsrc-row-src
+fnsrc-with-memo
 form-bigdec-source
 form-bigdec-value-source
 form-bigdec-value?
@@ -226,6 +229,7 @@ monitor-enter
 monitor-exit
 mono-nanos
 multi-threaded?
+munge-chars
 munge-name
 mutex-allocations
 namespace-for

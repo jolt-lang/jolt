@@ -205,16 +205,15 @@
     :else (or (fnsrc-src-sourced form) (fnsrc-src-value form))))
 
 ;; A registration's form argument as text, (image-fn-form-src "..."), or nil when
-;; the form has no rendering that reads back to the same construction -- checked
-;; here against the very parse the registry runs, so a mismatch falls back to
-;; the construction instead of registering a different form.
+;; the form has no rendering that reads back to the same construction -- rendered
+;; natively by jolt.host/fnsrc-row-src, which calls the verification callback
+;; (fn-form-parse + quoted-same?) only when a non-trivial leaf is encountered.
 (defn- fnsrc-row-src [form]
-  (try
-    (let [s (fnsrc-src form)
-          same? (binding [*quote-pool* nil *quote-shared* nil]
-                  (quoted-same? (jolt.host/fn-form-parse s) form))]
-      (when same? (str "(image-fn-form-src " (chez-str-lit s) ")")))
-    (catch Exception _ nil)))
+  (jolt.host/fnsrc-row-src
+    form
+    (fn [s]
+      (binding [*quote-pool* nil *quote-shared* nil]
+        (quoted-same? (jolt.host/fn-form-parse s) form)))))
 
 ;; The reader position of each list form in FORM, for the runtime specializer
 ;; (#1861): the registered text reads back with none, and a recompile from it
@@ -321,7 +320,9 @@
           ;; the rows in order, innermost first, so a nested literal is already
           ;; there by the time its parent is emitted. reduce and not map: each
           ;; row's emission depends on the ones before it.
-          out (binding [*quote-pool* pool *src-memo* (atom {})]
-                (reduce fnsrc-add-row {:calls [] :shared []} @*fnsrc-regs*))]
+          out (jolt.host/fnsrc-with-memo
+                (fn []
+                  (binding [*quote-pool* pool]
+                    (reduce fnsrc-add-row {:calls [] :shared []} @*fnsrc-regs*))))]
       (fnsrc-wrap (:calls out) (:order @pool)))))
 

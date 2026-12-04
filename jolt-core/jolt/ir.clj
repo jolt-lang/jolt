@@ -418,8 +418,16 @@
 (defn- map-ir-child [f shape v]
   (cond
     (= shape :nodes) (mapv-ir f v)
-    (= shape :pairs) (mapv-ir (fn [pr] [(f (nth pr 0)) (f (nth pr 1))]) v)
-    (= shape :bindings) (mapv-ir (fn [b] [(nth b 0) (f (nth b 1))]) v)
+    (= shape :pairs)
+    (mapv-ir (fn [pr]
+               (let [k0 (nth pr 0) v0 (nth pr 1) k1 (f k0) v1 (f v0)]
+                 (if (and (identical? k0 k1) (identical? v0 v1)) pr [k1 v1])))
+             v)
+    (= shape :bindings)
+    (mapv-ir (fn [b]
+               (let [v0 (nth b 1) v1 (f v0)]
+                 (if (identical? v0 v1) b [(nth b 0) v1])))
+             v)
     (= shape :arities) (mapv-ir (fn [a] (assoc-ir a [:body (f (get a :body))])) v)
     :else (f v)))
 
@@ -427,13 +435,15 @@
   (let [layout (get ir-child-layout (get node :op))]
     (if (nil? layout)
       node
-      (loop [i 0 kvs []]
-        (if (>= i (count layout))
-          (assoc-ir node kvs)
-          (let [slot (nth layout i) k (nth slot 0) shape (nth slot 1) v (get node k)]
-            (if (and (= shape :opt) (not v))
-              (recur (inc i) kvs)
-              (recur (inc i) (conj kvs k (map-ir-child f shape v))))))))))
+      (let [n (count layout)]
+        (loop [i 0 res node]
+          (if (>= i n)
+            res
+            (let [slot (nth layout i) k (nth slot 0) shape (nth slot 1) v (get node k)]
+              (if (and (= shape :opt) (not v))
+                (recur (inc i) res)
+                (let [nv (map-ir-child f shape v)]
+                  (recur (inc i) (if (identical? nv v) res (assoc res k nv))))))))))))
 
 ;; The read-only companion to map-ir-children: fold f over node's child IR nodes,
 ;; left to right, threading acc — same single-sourced child layout, so a read-only

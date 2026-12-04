@@ -23,78 +23,14 @@
   {:chez {:unsafe-prefix "#3%"}
    :gambit {:unhygienic-syntax-rules? true}})
 
-;; A Chez string literal. Every char outside printable ASCII becomes a
-;; codepoint hex escape \x<cp>; ; the named escapes (\n \t \r \" \\) match what
-;; Chez's reader accepts. For pure printable ASCII this is byte-identical to %j.
-(defn- char-escape [cp]
-  (cond
-    (= cp 34) "\\\""
-    (= cp 92) "\\\\"
-    (= cp 10) "\\n"
-    (= cp 9) "\\t"
-    (= cp 13) "\\r"
-    (and (>= cp 32) (< cp 127)) (str (char cp))
-    :else (str "\\x" (format "%x" cp) ";")))
-
-;; A string with nothing to escape, the common case, is quoted as is rather
-;; than rebuilt a char at a time.
-(defn- str-lit-plain? [s]
-  (let [n (count s)]
-    (loop [i 0]
-      (if (= i n)
-        true
-        (let [cp (int (nth s i))]
-          (if (and (>= cp 32) (< cp 127) (not= cp 34) (not= cp 92))
-            (recur (inc i))
-            false))))))
-(defn chez-str-lit [s]
-  (if (str-lit-plain? s)
-    (str "\"" s "\"")
-    (str "\"" (apply str (map (fn [c] (char-escape (int c))) s)) "\"")))
+;; A Chez string literal — delegated to host primitive (host-contract.ss
+;; hc-chez-str-lit) for speed while staying byte-identical across Chez and Gambit.
+(defn chez-str-lit [s] (jolt.host/chez-str-lit s))
 ;; --- identifier munging ------------------------------------------------------
 ;; Every Clojure name the emitter writes as a Scheme IDENTIFIER — a local, a
 ;; param, a fn's letrec self-name, a direct-link binding — goes through
-;; munge-chars. A Clojure symbol can hold any character: the reader lets ' # |
-;; and $ through, and (symbol s) lets everything through, including the chars
-;; the Scheme reader takes as delimiters (a space, ; ( ) [ ] { } " , ` \) — an
-;; identifier emitted bare with one of those either fails to read, reads as two
-;; datums, or (a backslash, which Chez swallows) silently ALIASES a different
-;; name. The escape is INJECTIVE, so two distinct Clojure names never munge to
-;; one Scheme identifier: $ is the escape lead and is itself escaped FIRST
-;; ($$ = a literal $), then ' -> $P, # -> $H, | -> $V, and any other unsafe
-;; char -> $U<hex>$ (self-delimiting, so the codepoint width is free). Every $
-;; in the output therefore begins one of those tokens, and decoding is a plain
-;; left-to-right inverse. The same mapping runs at a binding and at every
-;; reference, so resolution stays consistent.
-;;
-;; The unsafe set was derived by probing both readers (Chez 10.4, Gambit 4.9),
-;; not from the standards: whitespace and controls (code < 33), the fourteen
-;; ASCII chars below, and the non-ASCII Unicode White_Space characters, which
-;; Chez's char-whitespace? delimits on while the reference reader lets them
-;; through (Java's isWhitespace excludes NBSP). test/chez/unit.edn
-;; munge-injective pins one row per class.
-(def ^:private munge-unsafe-ascii
-  ;; " # $ ' ( ) , ; [ \ ] ` { | }
-  #{34 35 36 39 40 41 44 59 91 92 93 96 123 124 125})
-(defn- munge-unicode-space? [cp]
-  (or (= cp 0x85) (= cp 0xA0) (= cp 0x1680)
-      (and (>= cp 0x2000) (<= cp 0x200A))
-      (= cp 0x2028) (= cp 0x2029) (= cp 0x202F) (= cp 0x205F) (= cp 0x3000)))
-(defn- munge-unsafe? [cp]
-  (or (< cp 33)
-      (contains? munge-unsafe-ascii cp)
-      (and (> cp 127) (munge-unicode-space? cp))))
-(defn- munge-char [cp]
-  (cond (= cp 36) "$$"
-        (= cp 39) "$P"
-        (= cp 35) "$H"
-        (= cp 124) "$V"
-        :else (str "$U" (format "%x" cp) "$")))
-(defn munge-chars [s]
-  ;; a name with nothing to escape (nearly all of them) is returned as-is
-  (if (some (fn [c] (munge-unsafe? (int c))) s)
-    (apply str (map (fn [c] (let [cp (int c)] (if (munge-unsafe? cp) (munge-char cp) c))) s))
-    s))
+;; munge-chars (delegated to host-contract.ss hc-munge-chars).
+(defn munge-chars [s] (jolt.host/munge-chars s))
 ;; Scheme syntactic keywords. A jolt local with one of these names would, when
 ;; emitted verbatim, shadow the Scheme form in operator position (a local named
 ;; `if` would turn the special form (if …) the back end emits into a call), so
@@ -338,6 +274,9 @@
 ;; emitter's own temporaries do not come through here: its fresh labels (_a$12)
 ;; are spellings host code never uses either, and the few bare binders
 ;; (emitted-heads-check.clj's :binder entries) hold no user form in their scope.
+(def ^:private all-reserved-names
+  (into (into scheme-reserved bare-native-names) rt-emitted-names))
+
 (defn- unit-target []
   ;; the unit in VALUE position, as jolt.passes.inline reads it; no unit yet
   ;; means the default a new one gets
@@ -345,11 +284,9 @@
     (if (some? u) @(:target u) :chez)))
 (defn munge-name [s]
   (let [s (munge-chars s)]
-    (if (or (get-in target-prims [(unit-target) :unhygienic-syntax-rules?])
+    (if (or (identical? (unit-target) :gambit)
             (zero? (count s))
-            (contains? scheme-reserved s)
-            (contains? bare-native-names s)
-            (contains? rt-emitted-names s)
+            (contains? all-reserved-names s)
             (.startsWith ^String s "jolt-")
             (.startsWith ^String s "jv$")
             (number-lookalike? s))
