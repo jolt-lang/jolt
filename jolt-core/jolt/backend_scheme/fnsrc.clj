@@ -6,7 +6,9 @@
   rebuild a live closure as code."
   (:require [clojure.string :as str]
             [jolt.host
-             :refer [form-sym? form-sym-name form-sym-ns form-sym-meta form-list? form-vec? form-map? form-set? form-char? form-literal? form-elements form-vec-items form-map-pairs form-set-items form-regex? form-regex-source form-inst? form-inst-source form-uuid? form-uuid-source form-bigdec? form-bigdec-source form-class-value? form-coll-meta]]
+             :refer [form-sym? form-sym-name form-sym-ns form-sym-meta form-list? form-vec? form-map? form-set? form-char? form-literal? form-elements form-vec-items form-map-pairs form-set-items form-regex? form-regex-source form-inst? form-inst-source form-uuid? form-uuid-source form-bigdec? form-bigdec-source form-class-value? form-coll-meta
+                     form-bigdec-value? form-bigdec-value-source form-inst-value? form-inst-value-source
+                     form-uuid-value? form-uuid-value-source]]
             [jolt.backend-scheme.names :refer [chez-str-lit munge-chars munge-name]]
             [jolt.backend-scheme.session :refer [fresh-label]]
             [jolt.backend-scheme.hoist :refer [*cache-cells*]]
@@ -160,6 +162,10 @@
     (form-class-value? form) (throw (ex-info "fnsrc-src: a class value has no reader syntax" {}))
     (form-uuid? form) (str "#uuid " (pr-str (form-uuid-source form)))
     (form-bigdec? form) (str (form-bigdec-source form) "M")
+    ;; the values a macro's literal arguments are (hc-literal-form->value)
+    (form-bigdec-value? form) (str (form-bigdec-value-source form) "M")
+    (form-inst-value? form) (str "#inst " (pr-str (form-inst-value-source form)))
+    (form-uuid-value? form) (str "#uuid " (pr-str (form-uuid-value-source form)))
     :else nil))
 
 ;; Plain jolt values, after the reader forms: a tagged literal first, since it

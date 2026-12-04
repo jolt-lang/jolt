@@ -5,6 +5,23 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **A macro gets a `1M`, `#inst` or `#uuid` literal as the value, not a map.**
+  `(defmacro k [x] (class x)) (k 1M)` answered
+  `clojure.lang.PersistentArrayMap`, the reader's internal
+  `{:jolt/type :jolt/tagged :tag :bigdec :form "1"}`, where the JVM answers
+  `java.math.BigDecimal`; `#inst` and `#uuid` arguments were maps the same
+  way. A macro now sees the BigDecimal, Date or UUID in its arguments, nested
+  in collections, in `&form`, and in a collection argument's metadata (where a
+  set literal was also still a map), so `(= x 1.5M)`, `(decimal? x)` and
+  `(pr-str x)` answer as on the JVM. A data reader fn is handed the same
+  values instead of the reader's forms, and a quote holding a live BigDecimal,
+  Date, UUID or Float compiles instead of failing with "unsupported quoted
+  form".
+
 ## [0.8.33] - 2026-12-04
 
 `go` blocks run on fibers by default, so a parked go no longer holds an OS
