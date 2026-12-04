@@ -1514,9 +1514,12 @@
                        (begin (put-char out #\)) #t)
                        (begin (put-char out #\space)
                               (and (w (car xs) #t) (loop (cdr xs)))))))
+               ;; in iteration order, and tagged with the map's mode, so the
+               ;; decoder rebuilds the same map: an array map keeps its
+               ;; insertion order at any size, a hash map its trie
                (let ((ok #t))
-                 (put-string out "(m")
-                 (pmap-fold x
+                 (put-string out (if (pmap-array? x) "(am" "(m"))
+                 (pmap-fold-fwd x
                    (lambda (k v _)
                      (when ok
                        (let ((val-inf? (or in-form?
@@ -1544,13 +1547,16 @@
     ((pset? x)
      (w-meta-wrap (coll-meta x)
        (lambda ()
+         ;; an element whose lookup value is a different object (a transient
+         ;; conj! of an equal element, collections.ss pset-fold-pairs) cannot
+         ;; be rebuilt by conj: refuse it, and the form is emitted eagerly
          (let ((ok #t))
            (put-string out "(s")
-           (pset-fold x
-             (lambda (v _)
+           (pmap-fold-fwd (pset-m x)
+             (lambda (k v _)
                (when ok
                  (put-char out #\space)
-                 (unless (w v in-form?) (set! ok #f))))
+                 (unless (and (eq? k v) (w k in-form?)) (set! ok #f))))
              #f)
            (when ok (put-char out #\)))
            ok))))
@@ -1591,7 +1597,8 @@
     ((pair? x)
      (let ((args (cdr x)))
        (case (car x)
-         ((m) (apply jolt-hash-map (map dec args)))
+         ((am) (jolt-array-map-build (map dec args)))
+         ((m) (jolt-hash-map-build (map dec args)))
          ((mo) (let* ((kvs (map dec args))
                       (mp (apply jolt-hash-map kvs)))
                  (when (pair? kvs) (rdr-map-order-set! mp kvs))
