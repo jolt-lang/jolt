@@ -5,6 +5,17 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **A large app's boot no longer needs one multi-MB buffer.** `jolt build`
+  ended a vfasl boot segment every 256KB of runtime source but never inside
+  the app, so a closed-world app was one boot entry. Its decompressed image
+  needed one contiguous buffer at startup, 14.6MB for a game on a 32-bit
+  target with a 60MB heap, which ran out of memory there. App units now break
+  between their declarations and init chunks the same way (#2079).
+
 ## [0.8.33] - 2026-12-04
 
 `go` blocks run on fibers by default, so a parked go no longer holds an OS
