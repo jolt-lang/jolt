@@ -37,15 +37,17 @@
     :else (str "\\x" (format "%x" cp) ";")))
 
 ;; A string with nothing to escape, the common case, is quoted as is rather
-;; than rebuilt a char at a time.
-(defn- str-lit-plain? [s]
-  (let [n (count s)]
+;; than rebuilt a char at a time. The scan reads the string by index: the
+;; emitter writes a string literal or an identifier for nearly every node, and
+;; walking each as a seq of chars was a twentieth of a cold load's emit.
+(defn- str-lit-plain? [^String s]
+  (let [n (.length s)]
     (loop [i 0]
-      (if (= i n)
+      (if (== i n)
         true
-        (let [cp (int (nth s i))]
-          (if (and (>= cp 32) (< cp 127) (not= cp 34) (not= cp 92))
-            (recur (inc i))
+        (let [cp (int (.charAt s i))]
+          (if (and (>= cp 32) (< cp 127) (not (== cp 34)) (not (== cp 92)))
+            (recur (unchecked-inc i))
             false))))))
 (defn chez-str-lit [s]
   (if (str-lit-plain? s)
@@ -81,20 +83,29 @@
       (and (>= cp 0x2000) (<= cp 0x200A))
       (= cp 0x2028) (= cp 0x2029) (= cp 0x202F) (= cp 0x205F) (= cp 0x3000)))
 (defn- munge-unsafe? [cp]
-  (or (< cp 33)
-      (contains? munge-unsafe-ascii cp)
-      (and (> cp 127) (munge-unicode-space? cp))))
+  (cond
+    ;; a-z first: most of every name, and never unsafe
+    (and (>= cp 97) (<= cp 122)) false
+    (< cp 33) true
+    (< cp 128) (contains? munge-unsafe-ascii cp)
+    :else (munge-unicode-space? cp)))
 (defn- munge-char [cp]
   (cond (= cp 36) "$$"
         (= cp 39) "$P"
         (= cp 35) "$H"
         (= cp 124) "$V"
         :else (str "$U" (format "%x" cp) "$")))
+(defn- munge-clean? [^String s]
+  (let [n (.length s)]
+    (loop [i 0]
+      (cond (== i n) true
+            (munge-unsafe? (int (.charAt s i))) false
+            :else (recur (unchecked-inc i))))))
 (defn munge-chars [s]
   ;; a name with nothing to escape (nearly all of them) is returned as-is
-  (if (some (fn [c] (munge-unsafe? (int c))) s)
-    (apply str (map (fn [c] (let [cp (int c)] (if (munge-unsafe? cp) (munge-char cp) c))) s))
-    s))
+  (if (munge-clean? s)
+    s
+    (apply str (map (fn [c] (let [cp (int c)] (if (munge-unsafe? cp) (munge-char cp) c))) s))))
 ;; Scheme syntactic keywords. A jolt local with one of these names would, when
 ;; emitted verbatim, shadow the Scheme form in operator position (a local named
 ;; `if` would turn the special form (if …) the back end emits into a call), so
@@ -343,13 +354,15 @@
   ;; means the default a new one gets
   (let [u @jolt.op-registry/current-unit-box]
     (if (some? u) @(:target u) :chez)))
+;; every name the three lists above keep a local from spelling, in one set: one
+;; hash of the name per identifier instead of three
+(def ^:private reserved-names
+  (into (into scheme-reserved bare-native-names) rt-emitted-names))
 (defn munge-name [s]
   (let [s (munge-chars s)]
-    (if (or (get-in target-prims [(unit-target) :unhygienic-syntax-rules?])
+    (if (or (:unhygienic-syntax-rules? (get target-prims (unit-target)))
             (zero? (count s))
-            (contains? scheme-reserved s)
-            (contains? bare-native-names s)
-            (contains? rt-emitted-names s)
+            (contains? reserved-names s)
             (.startsWith ^String s "jolt-")
             (.startsWith ^String s "jv$")
             (number-lookalike? s))

@@ -3344,6 +3344,29 @@
   {:suite "munge-injective" :expr "(let [lambda 1 _lambda 2] lambda)" :expected "1"}
   {:suite "munge-injective" :expr "(let [keyword 1] ((fn [_keyword] keyword) 2))" :expected "1"}
   {:suite "munge-injective" :expr "(let [if 1] ((fn [_if] if) 2))" :expected "1"}
+  ;; The scans behind every emitted identifier and string literal read the name
+  ;; by index, with a-z answered first. What they produce is pinned over every
+  ;; code point through U+30FF (the controls, each unsafe ASCII char, DEL, the
+  ;; Unicode spaces) against the hash the seq-walking scans gave, and spelled
+  ;; out for one name of each class.
+  {:suite "munge-injective"
+   :expr "(hash (apply str (interpose \"\\u0001\" (map (fn [i] (jolt.backend-scheme.names/munge-chars (str \"a\" (String. (Character/toChars (int i))) \"z\"))) (concat (range 0 0x3100) [0xFEFF 0x1F600])))))"
+   :expected "615706569"}
+  {:suite "munge-injective"
+   :expr "(hash (apply str (interpose \"\\u0001\" (map (fn [i] (jolt.backend-scheme.names/chez-str-lit (str \"a\" (String. (Character/toChars (int i))) \"z\"))) (concat (range 0 0x3100) [0xFEFF 0x1F600])))))"
+   :expected "-1582974513"}
+  {:suite "munge-injective"
+   :expr "(= (jolt.backend-scheme.names/munge-chars \"a-b.c/d*e?f!g>h<i=j+k_l:m\") \"a-b.c/d*e?f!g>h<i=j+k_l:m\")"
+   :expected "true"}
+  {:suite "munge-injective"
+   :expr "(jolt.backend-scheme.names/munge-chars \"a b(c)d[e]f{g}h,i;j`k'l#m|n$o\")"
+   :expected "\"a$U20$b$U28$c$U29$d$U5b$e$U5d$f$U7b$g$U7d$h$U2c$i$U3b$j$U60$k$Pl$Hm$Vn$$o\""}
+  {:suite "munge-injective"
+   :expr "(= (jolt.backend-scheme.names/munge-chars \"a\\u00a0b\\u2003c\\u3000d\\u0085e\\u007ff\") (str \"a$Ua0$b$U2003$c$U3000$d$U85$e\" (char 127) \"f\"))"
+   :expected "true"}
+  {:suite "munge-injective"
+   :expr "(mapv jolt.backend-scheme.names/munge-name [\"if\" \"jolt-x\" \"jv$a\" \"+i\" \"\" \"x\" \"car\"])"
+   :expected "[\"$Rif\" \"$Rjolt-x\" \"$Rjv$$a\" \"$R+i\" \"$R\" \"x\" \"$Rcar\"]"}
   ;; A Clojure symbol both Scheme readers take for a NUMBER: +i/-i, +inf.0 and
   ;; friends, and a dot-leading or sign-dot-leading decimal. The reference reader
   ;; yields symbols for all of these; emitted bare they were "invalid bound
