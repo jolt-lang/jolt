@@ -280,18 +280,28 @@
 (define jolt-c-isatty
   (and (not (eq? (sa-os-family) 'windows))
        (jolt-foreign-proc-safe "isatty" '(int) 'int)))
+;; Windows only: #(GetStdHandle GetFileType GetConsoleMode), built on first use
+;; at run time (a literal foreign-procedure is a boot relocation on Windows) and
+;; kept, since System/console asks on every call.
+(define jolt-win-std-procs-memo #f)
+(define (jolt-win-std-procs)
+  (or jolt-win-std-procs-memo
+      (begin
+        (sa-load-shared-object "kernel32.dll")
+        (let ((v (vector (sa-foreign-procedure-runtime "GetStdHandle" '(int) 'void* #f)
+                         (sa-foreign-procedure-runtime "GetFileType" '(void*) 'unsigned-32 #f)
+                         (sa-foreign-procedure-runtime "GetConsoleMode" '(void* u8*) 'int #f))))
+          (set! jolt-win-std-procs-memo v)
+          v))))
 ;; Is descriptor FD (1 or 2) a terminal? #t when it cannot tell, which keeps the
 ;; port the process started with. Windows asks the standard handle rather than
 ;; the C runtime's descriptor table, whose owner is whichever CRT answers.
 (define (jolt-std-fd-terminal? fd)
   (guard (e (#t #t))
     (if (eq? (sa-os-family) 'windows)
-        (begin
-          (sa-load-shared-object "kernel32.dll")
-          (let ((get-std (sa-foreign-procedure-runtime "GetStdHandle" '(int) 'void* #f))
-                (file-type (sa-foreign-procedure-runtime "GetFileType" '(void*) 'unsigned-32 #f)))
-            ;; FILE_TYPE_CHAR: a console, or a device such as NUL
-            (= 2 (file-type (get-std (if (= fd 1) -11 -12))))))
+        (let ((procs (jolt-win-std-procs)))
+          ;; FILE_TYPE_CHAR: a console, or a device such as NUL
+          (= 2 ((vector-ref procs 1) ((vector-ref procs 0) (if (= fd 1) -11 -12)))))
         (if jolt-c-isatty (= 1 (jolt-c-isatty fd)) #t))))
 ;; Is descriptor FD (0, 1 or 2) attached to a console? Unlike
 ;; jolt-std-fd-terminal? this answers #f when it cannot tell, as System/console
@@ -301,14 +311,12 @@
 (define (jolt-std-fd-console? fd)
   (guard (e (#t #f))
     (if (eq? (sa-os-family) 'windows)
-        (begin
-          (sa-load-shared-object "kernel32.dll")
-          (let ((get-std (sa-foreign-procedure-runtime "GetStdHandle" '(int) 'void* #f))
-                (get-mode (sa-foreign-procedure-runtime "GetConsoleMode" '(void* u8*) 'int #f))
-                (mode (make-bytevector 4 0)))
-            ;; no handle or INVALID_HANDLE_VALUE: GetConsoleMode fails, so #f
-            (not (= 0 (get-mode (get-std (case fd ((0) -10) ((1) -11) (else -12)))
-                                mode)))))
+        (let ((procs (jolt-win-std-procs))
+              (mode (make-bytevector 4 0)))
+          ;; no handle or INVALID_HANDLE_VALUE: GetConsoleMode fails, so #f
+          (not (= 0 ((vector-ref procs 2)
+                     ((vector-ref procs 0) (case fd ((0) -10) ((1) -11) (else -12)))
+                     mode))))
         (and jolt-c-isatty (= 1 (jolt-c-isatty fd))))))
 ;; (jolt-swallow-io on-fail body ...): BODY's value, or (ON-FAIL) when BODY
 ;; raises an i/o error; anything else propagates. The light form of R6RS guard —
