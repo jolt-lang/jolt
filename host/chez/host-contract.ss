@@ -17,8 +17,11 @@
 ;; ctx is opaque to the analyzer (only ever threaded to these contract fns); we
 ;; make it a box carrying the compile namespace. The var/ns registry it consults
 ;; is the global var-table (rt.ss).
-(define-record-type chez-actx (fields (mutable cns)) (nongenerative chez-actx-v1))
-(define (make-analyze-ctx ns) (make-chez-actx ns))
+(define-record-type chez-actx
+  (fields (mutable cns) (mutable core-cells))
+  (nongenerative chez-actx-v2))
+(define (make-analyze-ctx ns)
+  (make-chez-actx ns (hashtable-ref ns-cells-index "clojure.core" #f)))
 
 ;; Interned keywords reused for form tags + resolve-global's result map.
 (define hc-kw-jolt-type (keyword "jolt" "type"))
@@ -109,8 +112,13 @@
 ;; *unchecked-math* read at compile time: when truthy (a file's (set!
 ;; *unchecked-math* …)), the analyzer rewrites +/-/*/inc/dec to their wrapping
 ;; unchecked-* forms for the rest of that file, like the JVM.
+(define hc-unchecked-math-cell #f)
 (define (hc-unchecked-math?)
-  (jolt-truthy? (guard (e (#t #f)) (var-deref "clojure.core" "*unchecked-math*"))))
+  (let ((c (or hc-unchecked-math-cell
+               (let ((c (var-cell-lookup "clojure.core" "*unchecked-math*")))
+                 (when c (set! hc-unchecked-math-cell c))
+                 c))))
+    (and c (jolt-truthy? (var-cell-deref c)))))
 
 ;; *allow-unresolved-vars* read at compile time — clojure.core's var, the same one
 ;; RT.ALLOW_UNRESOLVED_VARS is on the JVM. Default false: an unqualified symbol
@@ -118,8 +126,13 @@
 ;; var-ref in the compiling namespace instead, so a name that arrives in a later
 ;; eval still works (what nREPL binds it for). Only unqualified symbols consult it,
 ;; like Compiler.resolveIn's else branch.
+(define hc-allow-unresolved-cell #f)
 (define (hc-allow-unresolved-vars?)
-  (jolt-truthy? (guard (e (#t #f)) (var-deref "clojure.core" "*allow-unresolved-vars*"))))
+  (let ((c (or hc-allow-unresolved-cell
+               (let ((c (var-cell-lookup "clojure.core" "*allow-unresolved-vars*")))
+                 (when c (set! hc-allow-unresolved-cell c))
+                 c))))
+    (and c (jolt-truthy? (var-cell-deref c)))))
 
 ;; jolt.host/*invoke-rewrite* read at compile time: a hook over calls through a
 ;; VAR. (f var-ns var-name form) answers a replacement form, or nil to leave the
@@ -130,8 +143,13 @@
 ;; hand-written one. nil (the default) costs one deref per var call analyzed.
 ;; jolt.loader binds it while evaluating a context's source, so `require` and
 ;; its kin carry the loader that owns the code, whoever calls the fn later.
+(define hc-invoke-rewrite-cell #f)
 (define (hc-invoke-rewriter)
-  (let ((f (guard (e (#t #f)) (var-deref "jolt.host" "*invoke-rewrite*"))))
+  (let* ((c (or hc-invoke-rewrite-cell
+                (let ((c (var-cell-lookup "jolt.host" "*invoke-rewrite*")))
+                  (when c (set! hc-invoke-rewrite-cell c))
+                  c)))
+         (f (and c (var-cell-deref c))))
     (if (or (not f) (jolt-nil? f)) #f f)))
 
 ;; --- form accessors ---------------------------------------------------------
@@ -251,6 +269,10 @@
   '("quote" "unquote" "unquote-splicing" "do" "if" "def"
     "defmacro" "fn*" "let*" "loop*" "recur" "throw" "try" "set!" "new"
     "." "gen-class" "monitor-enter" "monitor-exit" "letfn"))
+(define hc-special-names-tbl
+  (let ((t (make-hashtable string-hash string=?)))
+    (for-each (lambda (s) (hashtable-set! t s #t)) hc-special-names)
+    t))
 (define (hc-interop-head? name)
   (let ((n (string-length name)))
     (and (> n 1)
@@ -258,7 +280,7 @@
          (or (char=? (string-ref name 0) #\.)
              (char=? (string-ref name (- n 1)) #\.)))))
 (define (hc-special? name)
-  (if (or (member name hc-special-names) (hc-interop-head? name)) #t #f))
+  (if (or (hashtable-ref hc-special-names-tbl name #f) (hc-interop-head? name)) #t #f))
 
 ;; --- compile-time environment -----------------------------------------------
 (define (hc-current-ns ctx) (chez-actx-cns ctx))
@@ -308,10 +330,11 @@
 (define (hc-resolve-cell ctx sym)
   (let* ((nm (symbol-t-name sym))
          (sns (symbol-t-ns sym))
-         (qualified (and sns (not (jolt-nil? sns)) (not (null? sns)) sns)))
+         (qualified (and sns (not (jolt-nil? sns)) (not (null? sns)) sns))
+         (cns (chez-actx-cns ctx)))
     (if qualified
         ;; a qualified ns may be a require :as alias (s/split -> clojure.string/split)
-        (let* ((target (or (chez-resolve-alias (chez-actx-cns ctx) qualified) qualified))
+        (let* ((target (or (chez-resolve-alias cns qualified) qualified))
                (c (var-cell-lookup target nm)))
           ;; a qualified miss is not an error -- the analyzer takes it for a
           ;; late-bound host static -- so one the gate hides would compile to a
@@ -327,8 +350,9 @@
             ;; defines its own) requiring a lib otherwise analyzed that lib's
             ;; (ns ...) as a call to sci.core/ns.
             (and (or (string=? nm "ns") (string=? nm "in-ns"))
-                 (var-cell-lookup "clojure.core" nm))
-            (let ((c (hc-mint-visible (var-cell-lookup (chez-actx-cns ctx) nm))))
+                 (let ((cc (chez-actx-core-cells ctx)))
+                   (if cc (hashtable-ref cc nm #f) (var-cell-lookup "clojure.core" nm))))
+            (let ((c (hc-mint-visible (var-cell-lookup cns nm))))
               ;; an undefined forward-intern must not shadow a real referred
               ;; or clojure.core var — e.g. the compiler ns referencing `set`,
               ;; which late-binds (interns `jolt.backend-scheme/set` undefined)
@@ -345,19 +369,34 @@
                    ;; (off) outside the build's walks.
                    (let ((cur (jolt-form-ordinal)))
                      (or (not cur)
-                         (and (fx<=? (var-def-ordinal (chez-actx-cns ctx) nm) cur)
-                              (var-def-visible-in-outer-frames? (chez-actx-cns ctx) nm))))
+                         (and (fx<=? (var-def-ordinal cns nm) cur)
+                              (var-def-visible-in-outer-frames? cns nm))))
                    c))
-            ;; a :refer'd name resolves to its source ns
-            (let ((ref (chez-resolve-refer (chez-actx-cns ctx) nm)))
-              (and ref (hc-mint-visible (var-cell-lookup (car ref) (cdr ref)))))
-            ;; clojure.core last — unless (:refer-clojure :exclude [nm]) or
-            ;; ns-unmap took the name out of this ns. The JVM has no core
-            ;; mapping to fall back on then, so a use ABOVE the ns's own
-            ;; (defn nm …) is "Unable to resolve symbol", not clojure.core/nm
-            ;; (jolt#1095). The same guard jsq-resolve-symbol applies.
-            ;; Public vars only, as the JVM's refer maps them.
-            (hc-mint-visible (chez-core-refer-cell (chez-actx-cns ctx) nm))))))
+            ;; Single probe of ns-refer-table for both :refer and 'unmapped tombstone.
+            (let* ((rt (hashtable-ref ns-refer-table cns #f))
+                   (raw-ref (and rt (hashtable-ref rt nm #f))))
+              (cond
+                ((eq? raw-ref 'unmapped) #f)
+                (raw-ref (hc-mint-visible (var-cell-lookup (car raw-ref) (cdr raw-ref))))
+                (else
+                 (or
+                  ;; :refer :all (bare `use`)
+                  (let ((ts (hashtable-ref ns-refer-all-table cns '())))
+                    (and (pair? ts)
+                         (let loop ((ts ts))
+                           (cond ((null? ts) #f)
+                                 ((and (not (chez-refer-all-excluded? cns (car ts) nm))
+                                       (let ((c (var-cell-lookup (car ts) nm)))
+                                         (and c (var-cell-defined? c))))
+                                  (hc-mint-visible (var-cell-lookup (car ts) nm)))
+                                 (else (loop (cdr ts)))))))
+                  ;; clojure.core last — unless (:refer-clojure :exclude [nm]) took the name
+                  ;; out of this ns (an 'unmapped tombstone was already short-circuited above).
+                  ;; Public vars only, as the JVM's refer maps them.
+                  (and (not (chez-core-excluded? cns nm))
+                       (let* ((cc (chez-actx-core-cells ctx))
+                              (c (if cc (hashtable-ref cc nm #f) (var-cell-lookup "clojure.core" nm))))
+                         (and c (not (var-private? c)) (hc-mint-visible c))))))))))))
 
 ;; Runtime macros: a defmacro is emitted into the prelude as a
 ;; def-var! of its cross-compiled expander fn plus (mark-macro! ns name), so the
@@ -684,27 +723,47 @@
   (or (not (hc-compiling-to-run))
       (string=? target "jolt.host")))
 
-(define (hc-resolve-global ctx sym)
-  (let* ((nm (symbol-t-name sym))
-         (cell (hc-resolve-cell ctx sym)))
-    (if (and cell (var-cell-defined? cell))
-        (let* ((base (jolt-hash-map hc-kw-kind hc-kw-var
-                                    hc-kw-ns (var-cell-ns cell)
-                                    hc-kw-name (var-cell-name cell)))
+;; Cached per-cell resolve-global descriptor: #(meta-ref private? pub-map priv-map).
+;; Recomputed only when var-cell-meta changes (pointer equality check on the
+;; immutable meta map). Avoids rebuilding jolt-hash-map and walking :arglists on
+;; every symbol reference across 200k lines.
+(define (hc-cell-resolve-cache cell)
+  (let* ((m (var-cell-meta cell))
+         (rc (var-cell-resolve-cache cell)))
+    (if (and rc (eq? (vector-ref rc 0) m))
+        rc
+        (let* ((vns (var-cell-ns cell))
+               (vnm (var-cell-name cell))
+               (priv? (and m (jolt-truthy? (jolt-get m hc-kw-private))))
+               (base (jolt-hash-map hc-kw-kind hc-kw-var
+                                    hc-kw-ns vns
+                                    hc-kw-name vnm))
                (nr (hc-cell-num-ret cell))
                (base (if nr (jolt-assoc base hc-kw-num-ret nr) base))
                (base (if (and (not nr) (hc-cell-jvm-long-ret? cell))
                          (jolt-assoc base hc-kw-jvm-long-ret #t)
-                         base)))
+                         base))
+               (other-priv
+                (and priv?
+                     (not (and (string=? vns "clojure.core")
+                               (hashtable-ref hc-native-op-name-table vnm #f)))
+                     (jolt-assoc base hc-kw-private #t)))
+               (entry (vector m (if priv? #t #f) base other-priv)))
+          (var-cell-resolve-cache-set! cell entry)
+          entry))))
+
+(define (hc-resolve-global ctx sym)
+  (let* ((nm (symbol-t-name sym))
+         (cell (hc-resolve-cell ctx sym)))
+    (if (and cell (var-cell-defined? cell))
+        (let ((rc (hc-cell-resolve-cache cell)))
           ;; :private — a ^:private var of ANOTHER namespace, which the analyzer
           ;; refuses to reference ("var: a/hidden is not public"), as the JVM's
           ;; Compiler.resolveIn / isMacro do. (var a/hidden) still takes it.
-          (if (and (not (string=? (var-cell-ns cell) (chez-actx-cns ctx)))
-                   (var-private? cell)
-                   (not (and (string=? (var-cell-ns cell) "clojure.core")
-                             (hashtable-ref hc-native-op-name-table (var-cell-name cell) #f))))
-              (jolt-assoc base hc-kw-private #t)
-              base))
+          (if (and (vector-ref rc 3)
+                   (not (string=? (var-cell-ns cell) (chez-actx-cns ctx))))
+              (vector-ref rc 3)
+              (vector-ref rc 2)))
         (cond
           ;; java.util.Map / clojure.lang.Named — a dotted class name.
           ((hc-fq-class-name? nm) (jolt-hash-map hc-kw-kind hc-kw-class hc-kw-name nm))
@@ -997,8 +1056,13 @@
 (define hc-form-direct-link (make-thread-parameter #f))
 ;; Does the current thread's *compiler-options* ask for direct linking?
 (define hc-kw-direct-linking (keyword #f "direct-linking"))
+(define hc-compiler-options-cell #f)
 (define (hc-compiler-direct-linking?)
-  (let ((o (guard (e (#t jolt-nil)) (var-deref "clojure.core" "*compiler-options*"))))
+  (let* ((c (or hc-compiler-options-cell
+                (let ((c (var-cell-lookup "clojure.core" "*compiler-options*")))
+                  (when c (set! hc-compiler-options-cell c))
+                  c)))
+         (o (and c (var-cell-deref c))))
     (and (pmap? o) (jolt-truthy? (jolt-get o hc-kw-direct-linking jolt-nil)))))
 (define (hc-inference-enabled? ctx) (or hc-optimize? (hc-form-direct-link)))
 ;; Inline requires direct-link, and that is the WHOLE condition: splicing a defn

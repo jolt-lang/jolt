@@ -360,15 +360,13 @@
 ;; sticky jolt-current-source, which for a form built at run time is whatever
 ;; top-level form ran last — and WRITTEN, the form the user wrote (FORM, or the
 ;; macro call it was unrolled from), to name its fn by.
+(define jolt-empty-bv (make-bytevector 0))
 (define (jolt-eval-with-source scm form written ns)
-  (let* ((bv (string->utf8 scm))
-         (name (jolt-register-eval-marker-table! scm (hc-form-position form) written ns))
-         (sfd (make-source-file-descriptor name (open-bytevector-input-port bv)))
+  (let* ((name (jolt-register-eval-marker-table! scm (hc-form-position form) written ns))
+         (sfd (make-source-file-descriptor name (open-bytevector-input-port jolt-empty-bv)))
          (ann (call-with-values
                (lambda ()
-                 (get-datum/annotations
-                  (transcoded-port (open-bytevector-input-port bv) (native-transcoder))
-                  sfd 0))
+                 (get-datum/annotations (open-string-input-port scm) sfd 0))
                (lambda (a p) a))))
     (sa-profile-compile
      (lambda () (jolt-eval-top-form ann)))))
@@ -775,18 +773,24 @@
 ;; expand, mirroring analyze-list's precedence; an expander that throws is the
 ;; analyzer's to report, with its source position.
 (define (ce-expand-to-top-do form ns)
-  (let ((ctx (make-analyze-ctx ns)))
-    (let loop ((f form) (n 0))
-      (cond
-        ((> n 100) #f)                    ; runaway expansion; leave it to the analyzer
-        ((ce-top-do? f) f)
-        ((and (cseq? f)
-              (let ((h (seq-first f)))
-                (and (symbol-t? h)
-                     (not (hc-special? (symbol-t-name h)))
-                     (hc-macro? ctx h))))
-         (loop (guard (e (#t #f)) (hc-expand-1 ctx f)) (+ n 1)))
-        (else #f)))))
+  (and (cseq? form)
+       (let ((h0 (seq-first form)))
+         (and (symbol-t? h0)
+              (not (hc-special? (symbol-t-name h0)))
+              (let ((ctx (make-analyze-ctx ns)))
+                (and (hc-macro? ctx h0)
+                     (let loop ((f (guard (e (#t #f)) (hc-expand-1 ctx form))) (n 1))
+                       (cond
+                         ((not f) #f)
+                         ((> n 100) #f)                    ; runaway expansion; leave it to the analyzer
+                         ((ce-top-do? f) f)
+                         ((and (cseq? f)
+                               (let ((h (seq-first f)))
+                                 (and (symbol-t? h)
+                                      (not (hc-special? (symbol-t-name h)))
+                                      (hc-macro? ctx h))))
+                          (loop (guard (e (#t #f)) (hc-expand-1 ctx f)) (+ n 1)))
+                         (else #f)))))))))
 
 ;; Compile + eval ONE already-read form in ns `ns`; returns the value.
 ;;

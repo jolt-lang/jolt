@@ -698,15 +698,15 @@
                    (apply jolt-debug-source-entry info)))
   (jolt-lock! jolt-eval-source-mutex)
   (let ((name (string-append "jolt-eval-src-"
-                             (number->string jolt-eval-source-counter)))
-        (table (jolt-marker-table scm)))
+                             (number->string jolt-eval-source-counter))))
     (set! jolt-eval-source-counter (+ jolt-eval-source-counter 1))
     (when (fx>=? (hashtable-size jolt-eval-marker-registry) jolt-eval-source-max)
       (let ((old (jolt-eval-queue-pop!)))
         (when old
           (hashtable-delete! jolt-eval-marker-registry old)
           (hashtable-delete! jolt-debug-sources old))))
-    (hashtable-set! jolt-eval-marker-registry name table)
+    ;; Store raw text lazily; jolt-marker-table runs only if a trace/lookup queries this entry.
+    (hashtable-set! jolt-eval-marker-registry name scm)
     (jolt-eval-queue-push! name)
     (when prof (jolt-profile-note-source! name prof))
     (when dbg (hashtable-set! jolt-debug-sources name dbg))
@@ -716,7 +716,16 @@
 ;; name was evicted / never registered or no marker precedes the offset.
 (define (jolt-eval-source-entry name offset)
   (let ((tbl (hashtable-ref jolt-eval-marker-registry name #f)))
-    (and tbl (jolt-marker-line-from-table tbl offset))))
+    (cond
+      ((vector? tbl) (jolt-marker-line-from-table tbl offset))
+      ((string? tbl)
+       (let ((parsed (jolt-marker-table tbl)))
+         (jolt-lock! jolt-eval-source-mutex)
+         (when (hashtable-contains? jolt-eval-marker-registry name)
+           (hashtable-set! jolt-eval-marker-registry name parsed))
+         (jolt-unlock! jolt-eval-source-mutex)
+         (jolt-marker-line-from-table parsed offset)))
+      (else #f))))
 (define (jolt-eval-source-line name offset)
   (jolt-marker-entry-line (jolt-eval-source-entry name offset)))
 ;; Is this source name a registry key rather than a real file? The distinguisher

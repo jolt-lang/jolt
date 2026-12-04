@@ -1496,6 +1496,11 @@
                              (and (string? xns) (string? kns) (string=? xns kns))))))
                 i)
                (else (lp (sa-ufx+ i 2)))))))
+    ((var-cell? k)
+     (let lp ((i 0))
+       (cond ((sa-ufx>=? i n) -1)
+             ((eq? (sa-uvector-ref arr i) k) i)
+             (else (lp (sa-ufx+ i 2))))))
     (else
      (let lp ((i 0))
        (cond ((sa-ufx>=? i n) -1)

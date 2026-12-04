@@ -2172,7 +2172,7 @@
                   (or (jsq-class-symbol cell)
                       (jolt-symbol (car ref) (cdr ref))))))
           ((and (not (chez-core-excluded? cns nm))                 ; else clojure.core,
-                (not (eq? (hashtable-ref ns-refer-table (cons cns nm) #f) 'unmapped))
+                (not (eq? (chez-refer-raw cns nm) 'unmapped))
                 (var-cell-lookup "clojure.core" nm))               ; unless excluded/unmapped
            => (lambda (cell) (or (jsq-class-symbol cell) (jolt-symbol "clojure.core" nm))))
           (else (jolt-symbol cns nm)))                             ; else the ns itself

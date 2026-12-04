@@ -2322,10 +2322,12 @@
 ;; Var.threadBound, and the whole reason a var read is not O(binding depth). See
 ;; dyn-binding.ss, which owns it; it lives here because it has to be a field for
 ;; the same reason meta and macro? are.
-(define-record-type var-cell
+(define-record-type (var-cell %make-var-cell var-cell?)
   (fields ns name (mutable root) (mutable defined?) (mutable meta) (mutable macro?)
-          (mutable dyn-bound?) (mutable dynamic?))
-  (nongenerative var-cell-v5))
+          (mutable dyn-bound?) (mutable dynamic?) (mutable resolve-cache))
+  (nongenerative var-cell-v6))
+(define (make-var-cell ns name root defined? meta macro? dyn-bound? dynamic?)
+  (%make-var-cell ns name root defined? meta macro? dyn-bound? dynamic? #f))
 (define var-table (make-hashtable string-hash string=?))
 (define var-table-mu (make-mutex))
 ;; var-table-mu covers EVERY mutation of var-table and of ns-has-vars-set below
@@ -2396,14 +2398,16 @@
     (vector-for-each ns-cells-add! (hashtable-values var-table))))
 
 (define (jolt-var ns name)
-  (let ((k (string-append ns "/" name)))
-    (or (hashtable-ref var-table k #f)
-        (jolt-with-mutex var-table-mu
-          (or (hashtable-ref var-table k #f)
-              (let ((c (make-var-cell ns name (make-jolt-var-unbound ns name) #f #f #f #f #f)))
-                (hashtable-set! var-table k c)
-                (ns-cells-add! c)
-                c))))))
+  (or (let ((b (hashtable-ref ns-cells-index ns #f)))
+        (and b (hashtable-ref b name #f)))
+      (let ((k (string-append ns "/" name)))
+        (or (hashtable-ref var-table k #f)
+            (jolt-with-mutex var-table-mu
+              (or (hashtable-ref var-table k #f)
+                  (let ((c (make-var-cell ns name (make-jolt-var-unbound ns name) #f #f #f #f #f)))
+                    (hashtable-set! var-table k c)
+                    (ns-cells-add! c)
+                    c)))))))
 ;; A whole-table scan is the one read that DOES need the lock, and for a different
 ;; reason than a rehash: hashtable-keys/values read ht-size, allocate a
 ;; zero-filled vector of that length, then walk the buckets bounded by both. A
@@ -2422,7 +2426,9 @@
     (let-values (((ks vs) (hashtable-entries var-table))) (cons ks vs))))
 ;; non-creating lookup (resolve / find-var / ns-unmap): #f when absent, so a
 ;; probe never interns an empty cell.
-(define (var-cell-lookup ns name) (hashtable-ref var-table (string-append ns "/" name) #f))
+(define (var-cell-lookup ns name)
+  (let ((b (hashtable-ref ns-cells-index ns #f)))
+    (and b (hashtable-ref b name #f))))
 
 ;; Where the source a position NAMES can be opened. A namespace loaded off a
 ;; root is named by its classpath name ("mylib/where.clj", reader.ss
@@ -3143,7 +3149,8 @@
         (let ((rewritten (walk form)))
           (if has-lambda?
               (eval rewritten (interaction-environment))
-              (interpret rewritten (interaction-environment)))))))
+              (parameterize ((run-cp0 (lambda (cp0 x) x)))
+                (interpret rewritten (interaction-environment))))))))
 
 ;; Attach meta to an already-interned var (the declare/no-init emission path:
 ;; (def ^:dynamic *x*) must be bindable before its root is set).

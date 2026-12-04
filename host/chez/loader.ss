@@ -2082,17 +2082,16 @@
 ;; ns map) and reach a macro/record that N's own source never defines. clojure.core
 ;; and the install roots are skipped — they are part of the runtime fingerprint.
 (define (aot-ns-forwards-ref? ns)
-  (or (jolt-with-mutex ns-map-mu
-        (let ((ks (hashtable-keys ns-refer-table)))
-          (let loop ((i 0))
-            (cond ((fx>=? i (vector-length ks)) #f)
-                  (else
-                   (let ((k (vector-ref ks i)))
-                     (if (and (pair? k) (string=? ns (car k)))
-                         (let ((ref (hashtable-ref ns-refer-table k #f)))
-                           (if (and (pair? ref) (aot-cacheable-file (car ref)))
-                               #t (loop (fx+ i 1))))
-                         (loop (fx+ i 1)))))))))
+  (or (let ((vs (jolt-with-mutex ns-map-mu
+                  (let ((t (hashtable-ref ns-refer-table ns #f)))
+                    (if t (hashtable-values t) #f)))))
+        (and vs
+             (let loop ((i 0))
+               (cond ((fx>=? i (vector-length vs)) #f)
+                     (else
+                      (let ((ref (vector-ref vs i)))
+                        (if (and (pair? ref) (aot-cacheable-file (car ref)))
+                            #t (loop (fx+ i 1)))))))))
       (let ((alls (jolt-with-mutex ns-map-mu (hashtable-ref ns-refer-all-table ns #f))))
         (and (pair? alls)
              (let loop ((xs alls))

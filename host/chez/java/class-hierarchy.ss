@@ -62,6 +62,27 @@
   (hashtable-clear! jch-tags-cache)
   (set! jch-graph-epoch (fx+ jch-graph-epoch 1)))
 
+(define (jch-update-name-caches!/locked name supers)
+  (let ((k jch-known-cache))
+    (when k
+      (hashtable-set! k name #t)
+      (hashtable-set! k (jch-last-segment name) #t)
+      (for-each (lambda (s)
+                  (hashtable-set! k s #t)
+                  (hashtable-set! k (jch-last-segment s) #t))
+                supers)))
+  (let ((j jch-jvm-name-cache))
+    (when j
+      (let ((m (jch-munge-segments name)))
+        (unless (string=? m name) (hashtable-set! j m name)))))
+  (let ((sf jch-simple->fqn-cache))
+    (when sf
+      (for-each (lambda (n)
+                  (let ((seg (jch-last-segment n)))
+                    (unless (hashtable-ref sf seg #f)
+                      (hashtable-set! sf seg n))))
+                (cons name supers)))))
+
 ;; Merge direct supers for a class (union with any already registered). Public so
 ;; libraries can graft their own classes onto the modeled hierarchy.
 (define (jch-register-supers! name supers)
@@ -75,11 +96,8 @@
                         (cond ((null? ss) acc)
                               ((member (car ss) acc) (add (cdr ss) acc))
                               (else (add (cdr ss) (append acc (list (car ss)))))))))
-    ;; the name tables are derived from the rows too (jch-set-supers! resets
-    ;; them the same way); left alone, jch-known? missed a class registered here
-    (set! jch-known-cache #f)
-    (set! jch-simple->fqn-cache #f)
-    (set! jch-jvm-name-cache #f)
+    ;; incremental O(1) update: jch-register-supers! only adds entries, never removes.
+    (jch-update-name-caches!/locked name supers)
     (jch-invalidate!/locked)))
 
 ;; Register a class no other class can name as a super yet — a reify form's or a
@@ -96,16 +114,7 @@
                        (hashtable-set! jvm-class-parents name supers)
                        (hashtable-delete! jch-closure-cache name)
                        (hashtable-delete! jch-tags-cache name)
-                       ;; the known-name table is published whole and read with no
-                       ;; lock: add to a copy and publish that
-                       (let ((k jch-known-cache))
-                         (when k
-                           (let ((c (hashtable-copy k #t)))
-                             (for-each (lambda (n) (hashtable-set! c n #t) (hashtable-set! c (jch-last-segment n) #t))
-                                       (cons name supers))
-                             (set! jch-known-cache c))))
-                       (set! jch-simple->fqn-cache #f)
-                       (set! jch-jvm-name-cache #f)
+                       (jch-update-name-caches!/locked name supers)
                        #t)))))
     (if new?
         (jch-class-registered-hook name)
@@ -132,10 +141,16 @@
 ;; deftype half registered). Same cache invalidation as a register.
 (define (jch-set-supers! name supers)
   (jolt-with-mutex jch-cache-mutex
-    (hashtable-set! jvm-class-parents name supers)
-    (set! jch-known-cache #f)
-    (set! jch-simple->fqn-cache #f)
-    (set! jch-jvm-name-cache #f)
+    (let ((old (hashtable-ref jvm-class-parents name #f)))
+      (hashtable-set! jvm-class-parents name supers)
+      (if (or (not old)
+              (let all-in? ((xs old))
+                (or (null? xs) (and (member (car xs) supers) (all-in? (cdr xs))))))
+          (jch-update-name-caches!/locked name supers)
+          (begin
+            (set! jch-known-cache #f)
+            (set! jch-simple->fqn-cache #f)
+            (set! jch-jvm-name-cache #f))))
     (jch-invalidate!/locked))
   (jch-class-registered-hook name))
 
@@ -323,11 +338,7 @@
 (define jch-register-supers!-inner jch-register-supers!)
 (set! jch-register-supers!
   (lambda (name supers)
-    (jolt-with-mutex jch-cache-mutex
-      (jch-register-supers!-inner name supers)
-      (set! jch-known-cache #f)
-      (set! jch-simple->fqn-cache #f)
-      (set! jch-jvm-name-cache #f))
+    (jch-register-supers!-inner name supers)
     (jch-class-registered-hook name)))
 
 ;; throw-jvm (rt.ss) resolves an unlisted simple exception name through this graph

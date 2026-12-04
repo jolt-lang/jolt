@@ -563,10 +563,12 @@
 ;; Mirrors host/chez/rt.ss var-cell-v4 field for field: shared chez files
 ;; (ns.ss meta/macro?, dyn-binding.ss dyn-bound?) read these accessors, so the
 ;; two hosts' cells must not drift (this one sat at v2 while chez moved twice).
-(define-record-type var-cell
+(define-record-type (var-cell %make-var-cell var-cell?)
   (fields ns name (mutable root) (mutable defined?) (mutable meta) (mutable macro?)
-          (mutable dyn-bound?) (mutable dynamic?))
-  (nongenerative var-cell-v5))
+          (mutable dyn-bound?) (mutable dynamic?) (mutable resolve-cache))
+  (nongenerative var-cell-v6))
+(define (make-var-cell ns name root defined? meta macro? dyn-bound? dynamic?)
+  (%make-var-cell ns name root defined? meta macro? dyn-bound? dynamic? #f))
 (define var-table (make-hashtable string-hash string=?))
 ;; The whole-table snapshots host-contract.ss's completion scan reads (mirrors
 ;; host/chez/rt.ss: a locked copy, iterated by the caller outside the lock).
@@ -599,17 +601,21 @@
   (jolt-with-mutex var-table-mu
     (let-values (((ks vs) (hashtable-entries var-table))) (cons ks vs))))
 (define (jolt-var ns name)
-  (let ((k (string-append ns "/" name)))
-    (or (hashtable-ref var-table k #f)
-        (jolt-with-mutex var-table-mu
-          (or (hashtable-ref var-table k #f)
-              (let ((c (make-var-cell ns name (make-jolt-var-unbound ns name) #f #f #f #f #f)))
-                (hashtable-set! var-table k c)
-                (ns-cells-add! c)
-                c))))))
+  (or (let ((b (hashtable-ref ns-cells-index ns #f)))
+        (and b (hashtable-ref b name #f)))
+      (let ((k (string-append ns "/" name)))
+        (or (hashtable-ref var-table k #f)
+            (jolt-with-mutex var-table-mu
+              (or (hashtable-ref var-table k #f)
+                  (let ((c (make-var-cell ns name (make-jolt-var-unbound ns name) #f #f #f #f #f)))
+                    (hashtable-set! var-table k c)
+                    (ns-cells-add! c)
+                    c)))))))
 ;; non-creating lookup (resolve / find-var / ns-unmap): #f when absent, so a
 ;; probe never interns an empty cell.
-(define (var-cell-lookup ns name) (hashtable-ref var-table (string-append ns "/" name) #f))
+(define (var-cell-lookup ns name)
+  (let ((b (hashtable-ref ns-cells-index ns #f)))
+    (and b (hashtable-ref b name #f))))
 (define (var-deref ns name) (var-cell-root (jolt-var ns name)))
 ;; def-var! / declare-var! return the VAR CELL, not the value — Clojure's `def`
 ;; evaluates to #'ns/name (a first-class var), so (var? (def x 1)) is true and
