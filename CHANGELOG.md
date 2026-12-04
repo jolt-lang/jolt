@@ -79,6 +79,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   world goes from 35.4MB to 33.8MB of static image, 44MB to 43MB resident, and
   10.4MB to 9.9MB of binary.
 
+- **JSON to and from a string is parsed and written by the Scheme host.**
+  `cheshire.core/parse-string` and `generate-string`, `clojure.data.json/read-str`
+  and `write-str`, and `jsonista.core/read-value` of a string and
+  `write-value-as-string` read through a `PushbackReader` and wrote through a
+  `StringWriter` a character at a time. A string now goes to a recursive-descent
+  parser that builds the maps and vectors directly, and a value made of maps,
+  vectors, sets, seqs, strings, keywords, symbols and numbers to a generator
+  that fills one buffer. On 50k six-key maps (4.4MB of JSON) cheshire's
+  `generate-string` goes from 323 ms to 13 ms and `parse-string` with keyword
+  keys from 2500 ms to 13 ms (babashka: 26 ms and 33 ms). Everything else takes
+  the path it took before: a reader or stream, an `array-coerce-fn`, `:bigdec`,
+  `:value-fn`, `:extra-data-fn`, `:pretty` or `:indent`, a `:key-fn` on write,
+  jsonista's `:bigdecimals`, `:java-collections`, `:strip-nils`,
+  `:order-by-keys` and `:encode-key-fn`, a value the generator has no case for
+  (a date, a UUID, a record, a `BigDecimal`), and a `JSONWriter` extension that
+  replaces one of data.json's own.
+
 ## [0.8.33] - 2026-12-04
 
 `go` blocks run on fibers by default, so a parked go no longer holds an OS

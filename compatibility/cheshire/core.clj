@@ -70,35 +70,44 @@
 (defn- pushback ^PushbackReader [rdr]
   (if (instance? PushbackReader rdr) rdr (PushbackReader. ^Reader rdr 64)))
 
-(defn- string-reader
-  "A reader over s, which must be a string: cheshire casts it, so a number or a
-  keyword throws rather than being read as its printed form."
-  [s]
-  (when-not (string? s)
-    (throw (ClassCastException. (str (.getName (class s)) " cannot be cast to java.lang.String"))))
-  (StringReader. ^String s))
-
 (defn- parse* [rdr key-fn array-coerce-fn strict?]
   (finish (read-one (pushback rdr)) (key-fn->f key-fn) array-coerce-fn strict?))
+
+(defn- parse-string*
+  "parse-string and parse-string-strict. string must be a string: cheshire
+  casts it, so a number or a keyword throws rather than being read as its
+  printed form."
+  [string key-fn array-coerce-fn strict?]
+  (when string
+    (when-not (string? string)
+      (throw (ClassCastException. (str (.getName (class string)) " cannot be cast to java.lang.String"))))
+    (if array-coerce-fn
+      (parse* (StringReader. ^String string) key-fn array-coerce-fn strict?)
+      (let [kf (cond (true? key-fn) true
+                     (fn? key-fn) key-fn
+                     (ifn? key-fn) key-fn
+                     :else false)
+            v (jolt.host/json-parse-string string kf false nil false)]
+        (if (and (vector? v) (not strict?))
+          (lazy-seq (seq v))
+          v)))))
 
 (defn parse-string
   "Returns the Clojure value of the JSON in string, nil for nil or blank.
   key-fn true makes the keys keywords, a fn is applied to each key.
   array-coerce-fn, called with an array's field name, returns the collection
   its elements go into. A top-level array comes back as a lazy seq."
-  ([string] (parse-string string nil nil))
-  ([string key-fn] (parse-string string key-fn nil))
+  ([string] (parse-string* string nil nil false))
+  ([string key-fn] (parse-string* string key-fn nil false))
   ([^String string key-fn array-coerce-fn]
-   (when string
-     (parse* (string-reader string) key-fn array-coerce-fn false))))
+   (parse-string* string key-fn array-coerce-fn false)))
 
 (defn parse-string-strict
   "parse-string, with a top-level array as a vector."
-  ([string] (parse-string-strict string nil nil))
-  ([string key-fn] (parse-string-strict string key-fn nil))
+  ([string] (parse-string* string nil nil true))
+  ([string key-fn] (parse-string* string key-fn nil true))
   ([^String string key-fn array-coerce-fn]
-   (when string
-     (parse* (string-reader string) key-fn array-coerce-fn true))))
+   (parse-string* string key-fn array-coerce-fn true)))
 
 (defn parse-stream
   "parse-string over a java.io.Reader: the next JSON value read from it, or nil
@@ -310,9 +319,15 @@
   "obj as a JSON string. opts: :pretty (true, an options map, or
   create-pretty-printer's result), :escape-non-ascii, :key-fn (applied to
   keyword keys), :date-format (a SimpleDateFormat pattern, written in UTC)."
-  ([obj] (generate-string obj nil))
+  ([obj]
+   (or (jolt.host/json-generate-string obj 248 nil)
+       (str (generate-stream obj (StringWriter.) nil))))
   ([obj opts]
-   (str (generate-stream obj (StringWriter.) opts))))
+   (or (when (or (nil? opts)
+                 (and (not (:pretty opts))
+                      (not (:key-fn opts))))
+         (jolt.host/json-generate-string obj (if (:escape-non-ascii opts) 250 248) nil))
+       (str (generate-stream obj (StringWriter.) opts)))))
 
 (def ^{:arglists '([string] [string key-fn] [string key-fn array-coerce-fn])}
   decode

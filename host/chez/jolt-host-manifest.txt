@@ -198,6 +198,8 @@ java-hashcode
 jolt-class-for
 jolt-version
 jrec-method?
+json-generate-string
+json-parse-string
 late-bind?
 late-bound-namespace?
 list-dir
