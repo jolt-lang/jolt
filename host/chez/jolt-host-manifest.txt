@@ -64,6 +64,7 @@ dispatch-macros
 embed-plan
 embedded-resource-names
 embedded-resource?
+emit-line-base
 empty-coll-arm
 enable-trace!
 entry-at

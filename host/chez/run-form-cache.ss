@@ -15,7 +15,10 @@
 ;;      (a forged header) is refused: a miss, the right result;
 ;;   4. traced: a reload hits, and a throw from cached code still resolves its
 ;;      frames to the right source lines;
-;;   5. JOLT_FORM_CACHE=0 compiles without touching the cache.
+;;   5. JOLT_FORM_CACHE=0 compiles without touching the cache;
+;;   6. traced: lines inserted above the forms leave their text alone (lines are
+;;      relative to the line each form starts on), so the moved forms still hit,
+;;      and their frames and var metadata name the lines they moved to.
 ;;
 ;;   chez --script host/chez/run-form-cache.ss
 (import (chezscheme))
@@ -140,11 +143,28 @@
                   (if sp (cons sp acc) acc)))))))
 (define reg (filter (lambda (sp) (and (pair? sp) (jolt-eval-source-name? (car sp))))
                     (walk-source-pairs boom-k)))
+(define (innermost-line rs)
+  (let loop ((rs rs))
+    (and (pair? rs)
+         (or (jolt-eval-source-line (car (car rs)) (cdr (car rs))) (loop (cdr rs))))))
 (check! "4. the throw's innermost frame resolves to the call site, line 4"
-        (let loop ((rs reg))
-          (and (pair? rs)
-               (or (jolt-eval-source-line (car (car rs)) (cdr (car rs))) (loop (cdr rs)))))
-        4)
+        (innermost-line reg) 4)
+
+;; 6. three lines inserted above the defs: the same texts, at new lines
+(define src3-shifted
+  (string-append "(ns fc.t)\n;; one\n;; two\n;; three"
+                 (substring src3 (string-length "(ns fc.t)") (string-length src3))))
+(check! "6. forms moved down three lines still hit"
+        (cadr (counts (lambda () (jolt-load-string src3-shifted)))) 0)
+(define boom-k6
+  (guard (e (#t (jolt-error-continuation e)))
+    (jolt-compile-eval "(fc.t/caller 1)" "fc.t")))
+(check! "6. the throw resolves to the line its call moved to, 7"
+        (innermost-line (filter (lambda (sp) (and (pair? sp) (jolt-eval-source-name? (car sp))))
+                                (walk-source-pairs boom-k6)))
+        7)
+(check! "6. the var's :line is the line its def moved to"
+        (jolt-pr-str (ev "(:line (meta #'fc.t/boom))")) "5")
 ((var-deref "jolt.backend-scheme" "set-trace-frames!") #f)
 
 ;; 5. switched off: no lookups, no stores

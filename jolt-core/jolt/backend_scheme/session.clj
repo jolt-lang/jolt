@@ -144,9 +144,25 @@
     (when (and (seq ch) (every? (fn [e] (marker-safe-fqn? (nth e 0))) ch))
       (apply str (map (fn [e] (str "@" (nth e 0) "@" (nth e 1))) ch)))))
 
+;; Relative lines. A form compiled on the runtime load path emits its own
+;; lines relative to the line it starts on, *unit-line-base* (compile-eval.ss
+;; supplies it with the form; nil everywhere else: builds, the seed, Gambit), so
+;; the same form emits the same text wherever it sits and the per-form compile
+;; cache (loader.ss) still serves it after an edit above it moved it. The load
+;; supplies the base again as the unit runs (jolt-unit-line-base), and the text
+;; adds it back: hoist.clj line-text for a value, a lowercase #|l<k>|# marker
+;; for a trace's line, which the marker table resolves against the base the
+;; unit registered with (source-registry.ss).
+(def ^:dynamic *unit-line-base* nil)
+;; true inside a fn body: code there runs when the fn is called, after the load
+;; that supplied the base
+(def ^:dynamic *in-fn?* false)
+(defn marker-head [l]
+  (if-let [b *unit-line-base*] (str "l" (- l b)) (str "L" l)))
+
 (defn with-site [node s]
   (if-let [l (and (trace-frames?) (node-line node))]
-    (str "#|L" l (or (inline-chain-suffix node) "") "|# " s)
+    (str "#|" (marker-head l) (or (inline-chain-suffix node) "") "|# " s)
     s))
 
 ;; Source-map registration for a fn def: one hashtable insert at definition time,
@@ -377,13 +393,14 @@
 ;; and `jolt build` emit with tracing off, so they stay byte-identical. Entries
 ;; sorted for deterministic output; "last call emitted on a line wins" (a tail
 ;; call is emitted after its operands, so its callee wins a shared line).
-(defn trace-callsite-reg []
+;; RENDER-LINE renders a line as emitted text (hoist.clj line-text).
+(defn trace-callsite-reg [render-line]
   (if (and (trace-frames?) *callsites* (seq @*callsites*))
     (str/join ""
       (for [[site sites] (sort-by key @*callsites*)
             [line callees] (sort-by key sites)
             [callee tail?] (sort-by (fn [e] (nth e 0)) callees)]
-        (str " (jolt-register-callsite! " (chez-str-lit site) " " line " "
+        (str " (jolt-register-callsite! " (chez-str-lit site) " " (render-line line) " "
              (chez-str-lit callee) " " (if tail? "#t" "#f") ")")))
     ""))
 

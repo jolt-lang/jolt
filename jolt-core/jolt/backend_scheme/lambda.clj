@@ -11,7 +11,7 @@
              :refer [*array-vecs* *self-recs* *dbg-scope* *known-procs* *letrec-binders*
                      *psite-owner* *qualifying-ns* *recur-target* *self-wrap* *site-call* *tail?*
                      *trace-frame* *trace-self* *trace-site* *variadic-reg-suppressed?* dbg-record
-                     debug-locals? defer-fns? *top-level-node* fresh-label seed-mint? target trace-frames?]]
+                     debug-locals? defer-fns? *top-level-node* *in-fn?* fresh-label seed-mint? target trace-frames?]]
             [jolt.backend-scheme.hoist :refer [*cache-cells* *const-pool* emit-with-cells-wrapping hoist-const hoist-const-per-site]]
             [jolt.backend-scheme.once :refer [*once-clears* once-last-uses]]
             [jolt.backend-scheme.fnsrc
@@ -296,7 +296,8 @@
             ;; The constraint applies only to a literal created
             ;; DURING the initialisation, which is this fn itself.
             *letrec-binders* #{}
-            *fnsrc-def-init?* false]
+            *fnsrc-def-init?* false
+            *in-fn?* true]
     (mapv (fn [a] (emit-site-clause emit a)) arities)))
 
 ;; the self-calls' placeholder head, now that the body is known (*self-wrap*)

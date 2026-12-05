@@ -9,7 +9,7 @@
                      form-bigdec-value? form-bigdec-value-source form-inst-value? form-inst-value-source
                      form-uuid-value? form-uuid-value-source form-float-value? form-float-value-double]]
             [jolt.backend-scheme.names :refer [chez-str-lit]]
-            [jolt.backend-scheme.hoist :refer [hoist-const]]))
+            [jolt.backend-scheme.hoist :refer [hoist-const line-text]]))
 
 (defn emit-const [v]
   (cond
@@ -258,7 +258,7 @@
         ;; one runtime call that builds {:line l :column c}, rather than a map
         ;; literal emitted (pairs sorted, keys re-emitted) once per list --
         ;; that doubled the compile time of a quoted form (natives-meta.ss)
-        (str "(jolt-with-pos " ctor " " l " " c ")")
+        (str "(jolt-with-pos " ctor " " (line-text l) " " c ")")
         (str "(jolt-with-meta " ctor " " (emit-quoted m) ")")))
     ctor))
 ;; A list or vector's construction. One carrying only the reader's position --
@@ -284,7 +284,7 @@
     (if pos
       ;; spelled out, so each runtime name appears as itself (deadhost)
       (str "(" (if (= ctor "jolt-list") "jolt-list-pos" "jolt-vector-pos")
-           " " (nth pos 0) " " (nth pos 1) " " body ")")
+           " " (line-text (nth pos 0)) " " (nth pos 1) " " body ")")
       ;; byte-identical to the rendering before positions, the bare one included
       (quoted-meta-text form (str "(" ctor " " body ")")))))
 ;; A set or map arrives already pooled (its sorted rendering interns itself);

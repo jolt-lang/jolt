@@ -1334,7 +1334,9 @@
         pos (meta form)
         nsm (munge (str *ns*))]
     (if (and spell id)
-      (str (cond (= o :top) (str nsm "$eval" (id pos))
+      ;; a top-level reify's own form tells it apart once lines are relative
+      ;; (jolt.analyzer/objx-pos-id)
+      (str (cond (= o :top) (str nsm "$eval" (id (when (map? pos) (assoc pos :jolt.analyzer/form-hash (hash form)))))
                  (vector? o) (trim-gen-id (spell o))
                  :else nsm)
            "$reify__" (id pos))
