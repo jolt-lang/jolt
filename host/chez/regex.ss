@@ -44,7 +44,13 @@
 ;; on one host motivated this; the cost now lands on first use or never.)
 ;; The irx-cell starts #f and is filled through regex-t-irx below; the fill is
 ;; a single store of an interned value, so a racing double-fill is benign.
-(define-record-type regex-t (fields source (mutable irx-cell)) (nongenerative jolt-regex-v2))
+;; split-cell caches the pattern's split classification (computed lazily once
+;; per regex-t by regex-t-split-plan) so repeated str/split and str/replace
+;; calls skip re-parsing the pattern source and bypass irregex for common
+;; splitters (#"\s+", #"\s", #"\r?\n", literals, simple char/class +).
+(define-record-type regex-t
+  (fields source (mutable irx-cell) (mutable split-cell))
+  (nongenerative jolt-regex-v3))
 ;; A capturing pattern is compiled with irregex's BACKTRACKING matcher ('backtrack),
 ;; not its DFA. java.util.regex is itself a leftmost-first backtracking engine, so
 ;; this matches the JVM's submatch semantics; irregex's DFA is POSIX leftmost-longest
@@ -329,7 +335,7 @@
 
 (define (jolt-regex source)
   (regex-parsed-entry source)        ; eager syntax validation, no engine build
-  (make-regex-t source #f))
+  (make-regex-t source #f #f))
 
 ;; every reader of a regex's engine comes through here; first read compiles.
 (define (regex-t-irx r)
@@ -767,39 +773,130 @@
 ;; a metacharacter, a quantifier, a class, a group, an anchor, a predefined class
 ;; like \d, an inline flag like (?i) — declines and keeps the engine. Declining
 ;; is always safe; only accepting wrongly would be a bug.
+(define (regex-literal-text-range src start end)
+  (and (fx<? start end)
+       (let ((out (open-output-string)))
+         (let loop ((i start))
+           (if (fx>=? i end)
+               (get-output-string out)
+               (let ((c (string-ref src i)))
+                 (cond
+                   ((memv c '(#\. #\* #\+ #\? #\[ #\] #\( #\) #\{ #\} #\| #\^ #\$)) #f)
+                   ((char=? c #\\)
+                    (and (fx<? (fx+ i 1) end)
+                         (let ((e (string-ref src (fx+ i 1))))
+                           (cond
+                             ((char=? e #\n) (write-char #\newline out) (loop (fx+ i 2)))
+                             ((char=? e #\r) (write-char #\return out) (loop (fx+ i 2)))
+                             ((char=? e #\t) (write-char #\tab out) (loop (fx+ i 2)))
+                             ((char=? e #\f) (write-char #\page out) (loop (fx+ i 2)))
+                             ;; a quoted punctuation character stands for itself;
+                             ;; a quoted LETTER or DIGIT is a class or a back
+                             ;; reference (\d \w \s \b \Q \p \1), never a literal
+                             ((and (char>? e #\space) (char<=? e #\~)
+                                   (not (char-alphabetic? e)) (not (char-numeric? e)))
+                              (write-char e out) (loop (fx+ i 2)))
+                             (else #f)))))
+                   (else (write-char c out) (loop (fx+ i 1))))))))))
+
 (define (regex-literal-text src)
-  (let ((n (string-length src)))
-    (and (fx>? n 0)
-         (let ((out (open-output-string)))
-           (let loop ((i 0))
-             (if (fx>=? i n)
-                 (get-output-string out)
+  (regex-literal-text-range src 0 (string-length src)))
+
+;; Parse a simple positive ASCII character class src[start..end) where
+;; src[start] is '[' and src[end-1] is ']'. Returns a 128-slot boolean vector
+;; or #f for anything with negation, ranges, nesting, intersection, non-ASCII,
+;; or unmodelled escapes. Declining is always safe (falls back to irregex).
+(define (regex-ascii-cset src start end)
+  (let ((body-end (fx- end 1)))
+    (and (fx<? (fx+ start 1) body-end)
+         (not (char=? (string-ref src (fx+ start 1)) #\^))
+         (let ((tbl (make-vector 128 #f)))
+           (let loop ((i (fx+ start 1)))
+             (if (fx>=? i body-end)
+                 tbl
                  (let ((c (string-ref src i)))
                    (cond
-                     ((memv c '(#\. #\* #\+ #\? #\[ #\] #\( #\) #\{ #\} #\| #\^ #\$)) #f)
+                     ((memv c '(#\[ #\] #\- #\&)) #f)
                      ((char=? c #\\)
-                      (and (fx<? (fx+ i 1) n)
+                      (and (fx<? (fx+ i 1) body-end)
                            (let ((e (string-ref src (fx+ i 1))))
                              (cond
-                               ((char=? e #\n) (write-char #\newline out) (loop (fx+ i 2)))
-                               ((char=? e #\r) (write-char #\return out) (loop (fx+ i 2)))
-                               ((char=? e #\t) (write-char #\tab out) (loop (fx+ i 2)))
-                               ((char=? e #\f) (write-char #\page out) (loop (fx+ i 2)))
-                               ;; a quoted punctuation character stands for itself;
-                               ;; a quoted LETTER or DIGIT is a class or a back
-                               ;; reference (\d \w \s \b \Q \p \1), never a literal
+                               ((char=? e #\n) (vector-set! tbl 10 #t) (loop (fx+ i 2)))
+                               ((char=? e #\r) (vector-set! tbl 13 #t) (loop (fx+ i 2)))
+                               ((char=? e #\t) (vector-set! tbl 9 #t) (loop (fx+ i 2)))
+                               ((char=? e #\f) (vector-set! tbl 12 #t) (loop (fx+ i 2)))
+                               ((char=? e #\s)
+                                (vector-set! tbl 9 #t) (vector-set! tbl 10 #t)
+                                (vector-set! tbl 11 #t) (vector-set! tbl 12 #t)
+                                (vector-set! tbl 13 #t) (vector-set! tbl 32 #t)
+                                (loop (fx+ i 2)))
                                ((and (char>? e #\space) (char<=? e #\~)
                                      (not (char-alphabetic? e)) (not (char-numeric? e)))
-                                (write-char e out) (loop (fx+ i 2)))
+                                (vector-set! tbl (char->integer e) #t) (loop (fx+ i 2)))
                                (else #f)))))
-                     (else (write-char c out) (loop (fx+ i 1)))))))))))
+                     ((fx<? (char->integer c) 128)
+                      (vector-set! tbl (char->integer c) #t)
+                      (loop (fx+ i 1)))
+                     (else #f)))))))))
 
-;; (re-split irx s limit) -> parts, splitting at each match. Keeps interior AND
-;; trailing empty strings (the clojure.string wrapper drops trailing for limit 0);
-;; a positive limit yields at most `limit` parts (the rest kept unsplit), and
-;; one of zero or below is no limit.
-;; The clojure.string.clj split wrapper
-;; layers the trailing-empty trim on top.
+;; Classify a Java regex source into a cached split plan (computed once per
+;; regex-t, never #f):
+;;   'ws+                   #"\s+"   (Java [ \t\n\x0B\f\r]+)
+;;   'ws                    #"\s"    (Java [ \t\n\x0B\f\r])
+;;   'crlf                  #"\r?\n" (clojure.string/split-lines)
+;;   (vector 'char ch lit)  1-char literal (lit kept for literal-replace-text)
+;;   (cons 'lit str)        multi-char literal
+;;   (cons 'char+ ch)       1-char literal followed by + (e.g. #" +", #",+")
+;;   (cons 'cset tbl)       simple positive ASCII [...] class
+;;   (cons 'cset+ tbl)      simple positive ASCII [...]+ class
+;;   'engine                general regex (use irregex)
+(define (regex-classify-split src)
+  (let ((n (string-length src)))
+    (cond
+      ((string=? src "\\s+") 'ws+)
+      ((string=? src "\\s") 'ws)
+      ((string=? src "\\r?\\n") 'crlf)
+      ((regex-literal-text-range src 0 n)
+       => (lambda (lit)
+            (if (fx=? (string-length lit) 1)
+                (vector 'char (string-ref lit 0) lit)
+                (cons 'lit lit))))
+      ((and (fx>=? n 2) (char=? (string-ref src (fx- n 1)) #\+))
+       (let ((lit (regex-literal-text-range src 0 (fx- n 1))))
+         (cond
+           ((and lit (fx=? (string-length lit) 1))
+            (cons 'char+ (string-ref lit 0)))
+           ((and (fx>=? n 4)
+                 (char=? (string-ref src 0) #\[)
+                 (char=? (string-ref src (fx- n 2)) #\]))
+            (let ((tbl (regex-ascii-cset src 0 (fx- n 1))))
+              (if tbl (cons 'cset+ tbl) 'engine)))
+           (else 'engine))))
+      ((and (fx>=? n 3)
+            (char=? (string-ref src 0) #\[)
+            (char=? (string-ref src (fx- n 1)) #\]))
+       (let ((tbl (regex-ascii-cset src 0 n)))
+         (if tbl (cons 'cset tbl) 'engine)))
+      (else 'engine))))
+
+(define (regex-t-split-plan r)
+  (or (regex-t-split-cell r)
+      (let ((plan (regex-classify-split (regex-t-source r))))
+        (regex-t-split-cell-set! r plan)
+        plan)))
+
+(define (regex-t-literal-text r)
+  (let ((plan (regex-t-split-plan r)))
+    (cond
+      ((vector? plan) (vector-ref plan 2))
+      ((and (pair? plan) (eq? (car plan) 'lit)) (cdr plan))
+      (else #f))))
+
+;; (re-split-rev irx s limit) -> (values rev-parts nout), splitting at each match.
+;; Reuses one match vector, one source triple, and one init pair across every
+;; match in the split (zero per-match search-state allocation). Returns parts in
+;; reverse order along with their count so callers can trim trailing empties
+;; from the head in O(1) per empty and build a pvec directly without reversing.
 ;;
 ;; java.util.regex.Pattern.split, step for step: each find adds the text from
 ;; the previous match's end to this match's start, except that a zero-width
@@ -809,23 +906,48 @@
 ;; starts one past it, as Matcher.find does, so the same match is never found
 ;; twice (#940). So (split "abc" #"" -1) is ["a" "b" "c" ""]: the zero-width
 ;; match at the end adds "c", and the empty rest after it is the last part.
-(define (re-split irx s limit)
+(define (re-split-rev irx s limit)
   (let* ((s (jolt-need-str s))
          (len (string-length s))
-         (limit (and limit (fx>? limit 0) limit)))
-    ;; nout counts out — (length out) per part made a limited split O(parts^2)
-    (let loop ((from 0) (index 0) (out '()) (nout 0) (prev #f))
-      (let ((m (and (fx<=? from len) (irx-search-from irx s from prev))))
-        (if (not m)
-            (if (fx=? index 0) (list s) (reverse (cons (substring s index len) out)))
-            (let* ((ms (irregex-match-start-index m 0))
-                   (me (irregex-match-end-index m 0))
-                   (next (if (fx=? ms me) (fx+ me 1) me)))
-              (cond
-                ((and (fx=? index 0) (fx=? ms 0) (fx=? me 0)) (loop next index out nout me))
-                ((and limit (fx>=? nout (fx- limit 1)))
-                 (reverse (cons (substring s index len) out)))
-                (else (loop next me (cons (substring s index ms) out) (fx+ nout 1) me)))))))))
+         (cap (and limit (fx>? limit 0) (fx- limit 1))))
+    (if (and cap (fx=? cap 0))
+        (values (list s) 1)
+        (let* ((consumer? (flag-set? (irregex-flags irx) ~consumer?))
+               (src (list s 0 len))
+               (init (cons src 0))
+               (matches (irregex-new-matches irx)))
+          (let loop ((from 0) (index 0) (out '()) (nout 0) (prev #f))
+            (let ((m (and (fx<=? from len)
+                          (or (fx=? from 0) (not consumer?))
+                          (begin
+                            (when prev (irregex-reset-matches! matches))
+                            (irregex-match-chunker-set! matches irregex-basic-string-chunker)
+                            (when prev (rx-set-prev-match-end! matches prev))
+                            (irregex-search/matches irx irregex-basic-string-chunker
+                                                    init src from matches)))))
+              (if (not m)
+                  (if (fx=? nout 0)
+                      (values (list s) 1)
+                      (let ((tail-part (if (fx=? index len) "" (substring s index len))))
+                        (values (cons tail-part out) (fx+ nout 1))))
+                  ;; group 0 start/end slots under irregex-basic-string-chunker (irregex.scm:149,151)
+                  (let* ((ms (vector-ref m 4))
+                         (me (vector-ref m 6))
+                         (next (if (fx=? ms me) (fx+ me 1) me)))
+                    (cond
+                      ((and (fx=? nout 0) (fx=? index 0) (fx=? ms 0) (fx=? me 0))
+                       (loop next index out nout me))
+                      ((and cap (fx>=? nout cap))
+                       (let ((rest-part (if (fx=? index len) "" (substring s index len))))
+                         (values (cons rest-part out) (fx+ nout 1))))
+                      (else
+                       (let ((part (if (fx=? index ms) "" (substring s index ms))))
+                         (loop next me (cons part out) (fx+ nout 1) me))))))))))))
+
+;; (re-split irx s limit) -> parts as a Scheme list (kept for jvm-split and Gambit).
+(define (re-split irx s limit)
+  (let-values (((rev n) (re-split-rev irx s limit)))
+    (reverse rev)))
 
 ;; ---- replacing --------------------------------------------------------------
 ;; The same split of labor for clojure.string/replace and replace-first: here
@@ -996,4 +1118,4 @@
        (string? repl)
        (not (string-has-char? repl #\$))
        (not (string-has-char? repl #\\))
-       (regex-literal-text (regex-t-source pat))))
+       (regex-t-literal-text pat)))

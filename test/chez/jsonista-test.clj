@@ -88,6 +88,10 @@
        (mapv (fn [o] (try (j/object-mapper o) :accepted (catch UnsupportedOperationException e (ex-message e)))) [{:factory 1} {:encoders {String (fn [x g])}} {:modules [1]} {:mapper 1}])
        "[\"jsonista.core on jolt has no Jackson: :factory is not supported\" \"jsonista.core on jolt has no Jackson: :encoders is not supported\" \"jsonista.core on jolt has no Jackson: the module 1 is not supported\" \"jsonista.core on jolt has no Jackson: a :mapper that is a java.lang.Long is not supported\"]")
 
+(check "a raw control character inside a string or key is a parse error, as Jackson's default has it; an escaped one reads"
+       [(try (j/read-value "\"a\tb\"") (catch java.io.IOException e :io)) (try (j/read-value "\"a\\n\tb\"") (catch java.io.IOException e :io)) (try (j/read-value "{\"a\tb\":1}") (catch java.io.IOException e :io)) (j/read-value "\"a\\tb\"")]
+       "[:io :io :io \"a\\tb\"]")
+
 (check "java-collection-module decodes to java.util.HashMap and ArrayList; :mapper starts from another mapper"
        (let [m (j/object-mapper {:modules [(j/java-collection-module)] :decode-key-fn true}) v (j/read-value "{\"a\":[1]}" m)] [(class v) (class (get v :a)) (j/read-value "{\"a\":1}" (j/object-mapper {:mapper j/keyword-keys-object-mapper}))])
        "[java.util.HashMap java.util.ArrayList {:a 1}]")
