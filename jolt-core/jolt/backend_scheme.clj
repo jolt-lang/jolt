@@ -33,7 +33,8 @@
              :refer [*const-pool* hoist-coll-literal
                      emit-top-cells emit-with-cells hoist-const hoist-const-for
                      hoist-const-per-site hoist-inline-guard hoist-load-time hoist-seed-root hoist-var-cell
-                     site-const unique-keyword-key-literal? with-load-time-scope line-text]]
+                     site-const unique-keyword-key-literal? with-load-time-scope line-text
+                     def-meta-line set-line-pairs trace-source-reg linked-def-source-reg]]
             [jolt.backend-scheme.calls
              :refer [bit-fx-ops direct-field-accessor emit-bit-fx-call emit-call
                      emit-devirt-call emit-fl-aget emit-fl-aset
@@ -353,25 +354,6 @@
 ;; each var they reference resolved by name per call: a loop calling an aliased
 ;; var ran 66 ns/iter in a deftest body against 8 ns in a defn. Gated on
 ;; var-cache? like emit-top-cells, so the seed mint's output does not move.
-;; The var's :line, under a unit line base (session *unit-line-base*), is the
-;; flagged offset, which def-var-with-meta! / set-var-meta! resolve as the def
-;; loads (rt.ss jolt-meta-unit-line).
-(defn- def-meta-line [node]
-  (let [l (get (:meta node) :line)]
-    (when (int? l)
-      (let [t (line-text l)]
-        (when (not= t (str l)) (+ session/line-rel-flag (- l session/*unit-line-base*)))))))
-;; the metadata with its :line value replaced: a :map IR node's pair, or the
-;; static map's entry (assoc on a key it holds keeps its position)
-(defn- set-line-pairs [mexpr lt]
-  (if (= :map (:op mexpr))
-    (assoc mexpr :pairs
-           (mapv (fn [[k v]]
-                   (if (and (= :const (:op k)) (= :line (:val k)) (= :const (:op v)))
-                     [k (assoc v :val lt)]
-                     [k v]))
-                 (:pairs mexpr)))
-    mexpr))
 (defn- emit-def-meta [node]
   (let [lt (def-meta-line node)]
     (if (:meta-expr node)
@@ -1309,25 +1291,6 @@
        (returns-scheme-bool? (:body node) bools'))
      :else false)))
 
-;; A fn def registers its source so a backtrace maps the frame-name to
-;; "ns/name (file:line)" instead of a bare name — for the tail-frame history in
-;; trace mode, and for the live continuation on the ordinary eval path. Keyed by
-;; the SAME munged name the entry push records (emit-fn's letrec self-binding =
-;; the fn's own name). Returns "" when off / not a positioned fn def, so the seed
-;; mint's output stays byte-identical. Direct-link builds already register via
-;; emit-def-cached; this covers the open-world eval path.
-(defn- trace-source-reg [node]
-  (let [init (:init node) pos (:pos node)]
-    (if (and (or (trace-frames?) (source-reg?)) (= :fn (:op init)) (:name init) pos)
-      (let [nm (munge-name (:name init))
-            key (if *qualifying-ns*
-                  (str (munge-name *qualifying-ns*) "/" nm)
-                  nm)]
-        (str " (jolt-register-source! " (chez-str-lit key) " "
-             (chez-str-lit (:ns node)) " " (chez-str-lit (:name node)) " "
-             (if (:file pos) (chez-str-lit (:file pos)) "jolt-nil") " "
-             (if-let [l (:line pos)] (line-text l) 0) ")"))
-      "")))
 
 ;; A (register-inline-method type-name proto method fn) / register-method call whose
 ;; fn arg is a single-arity impl literal. Returns [type-name proto method fn-node] or
@@ -1822,22 +1785,6 @@
 ;; so callers must go through the var cell. m is a def's :meta (a jolt map value).
 (defn- dl-opt-out? [m] (jolt.ir/closed-world-opt-out? m))
 
-;; A fn def gets a source-registry entry so a native backtrace can map its
-;; frame to ns/name (file:line). Chez names the frame by whatever emit-fn
-;; binds the lambda to: a NAMED fn (defn, or (fn foo …)) gets a letrec
-;; self-binding = munge-name of the fn's own name; an ANONYMOUS fn def has
-;; no letrec, so the lambda sits directly under (define jv$ns/name …) and
-;; takes that name (B). Register under whichever Chez will report.
-;; Not in the seed mint: a registration carries the def's file, and the
-;; seed must not bake this machine's paths (a core frame prints by name).
-(defn- linked-def-source-reg [node b]
-  (let [pos (:pos node)
-        frame-name (if-let [fnm (:name (:init node))] (munge-name fnm) b)]
-    (when (and pos (not (seed-mint?)))
-      (str " (jolt-register-source! " (chez-str-lit frame-name) " "
-           (chez-str-lit (:ns node)) " " (chez-str-lit (:name node)) " "
-           (if (get pos :file) (chez-str-lit (get pos :file)) "jolt-nil") " "
-           (if-let [l (get pos :line)] (line-text l) 0) ")"))))
 
 ;; The def's init emitted under its cache-cell scope, with the callsite table and
 ;; fnsrc context bound around it: [init callsite-registrations fnsrc-registrations].
