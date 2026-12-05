@@ -147,9 +147,18 @@
         (let-values (((st cpu) (jolt-os-thread-probe h)))
           (ok (format "6g. a sleeping thread reads blocked (~s)" st) (eq? st 'blocked))))
       (let ((h (probe-of (lambda () (let loop () (unless stop? (loop)))))))
+        ;; CPU time is what the spinner is GIVEN, not what the wall clock
+        ;; says: an oversubscribed runner (the Android emulator) gave it 10ms
+        ;; of a 200ms window. Poll until it has had 50ms, for up to 10s, so the
+        ;; row asks whether CPU time advances, not how fast the runner is.
         (let-values (((st0 cpu0) (jolt-os-thread-probe h)))
-          (pause 200)
-          (let-values (((st1 cpu1) (jolt-os-thread-probe h)))
+          (let-values (((st1 cpu1)
+                        (let poll ((i 0))
+                          (pause 100)
+                          (let-values (((st cpu) (jolt-os-thread-probe h)))
+                            (if (or (fx>=? i 100) (not cpu0) (not cpu) (> (- cpu cpu0) 50))
+                                (values st cpu)
+                                (poll (fx+ i 1)))))))
             (set! stop? #t)
             (ok (format "6h. a spinning thread reads runnable (~s)" st1) (eq? st1 'runnable))
             (ok (format "6i. and its CPU time advances (~s -> ~s ms)" cpu0 cpu1)
