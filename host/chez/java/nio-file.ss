@@ -724,14 +724,21 @@
          (loop (+ i 1) (+ i 1) (cons (substring s start i) acc)))
         (else (loop (+ i 1) start acc))))))
 
+;; Files.write's Iterable<CharSequence>: each line and the line separator ("\n"
+;; on every platform, known-divergences.edn), built in one pass.
+(define (nio-lines-text data)
+  (call-with-string-output-port
+    (lambda (out)
+      (let loop ((s (jolt-seq data)))
+        (unless (jolt-nil? s)
+          (put-string out (jolt-str-render-one (jolt-first s)))
+          (put-char out #\newline)
+          (loop (jolt-next s)))))))
 (define (nio-output-data->bv data)
   (cond
     ((jolt-array? data) (na-bytearray->bv data))
     ((string? data) (string->utf8 data))
-    (else                                    ; Iterable<CharSequence>: line + separator each
-     (let ((body (fold-left (lambda (acc ln) (string-append acc (jolt-str-render-one ln) "\n"))
-                            "" (seq->list (jolt-seq data)))))
-       (string->utf8 body)))))
+    (else (string->utf8 (nio-lines-text data)))))
 
 (define nio-ENOTEMPTY (if (eq? (sa-os-family) 'macos) 66 39))
 ;; A failed unlink/rmdir named the JDK's way (UnixFileSystemProvider.implDelete):
@@ -5531,8 +5538,7 @@
 ;; coder, as writeString encodes, then the provider's write of the bytes.
 (define (nio-files-write p data . args)
   (if (and (pair? args) (nio-charset-arg? (car args)) (not (jolt-array? data)))
-      (let ((text (fold-left (lambda (acc ln) (string-append acc (jolt-str-render-one ln) "\n"))
-                             "" (seq->list (jolt-seq data)))))
+      (let ((text (nio-lines-text data)))
         (apply (nio-files-dispatcher "write") p
                (na-bv->bytearray (charset-encode-report text (nio-charset-name args)))
                (cdr args)))
