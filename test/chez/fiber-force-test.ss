@@ -43,7 +43,11 @@
              '[java.nio ByteBuffer])")
 (ev "(defn open-w [p] (FileChannel/open (.toPath (java.io.File. p))
        (into-array StandardOpenOption [StandardOpenOption/CREATE StandardOpenOption/WRITE])))")
-(define dir (format "/tmp/fiber-force-test-~a" (now-ms)))
+;; pid-named and removed at the end: the monotonic clock counts from process
+;; start, so a name built from it came out the same run after run, and the
+;; directory a run left behind failed the next one's mkdir
+(define dir (format "/tmp/fiber-force-test-~a" (get-process-id)))
+(system (format "rm -rf '~a'" dir))
 (mkdir dir)
 (define (path n) (string-append dir "/" n))
 
@@ -142,6 +146,7 @@
 (ok "4a. IOException" (equal? (jolt-pr-str r4) ":io-exception"))
 (ev "(.close ech)")
 
+(system (format "rm -rf '~a'" dir))
 (printf "\nfiber-force-test: ~a checks, ~a failure(s)\n" total fails)
 (if (= fails 0)
     (begin (printf "fiber-force-test: PASS — force parks a fiber\n") (exit 0))
