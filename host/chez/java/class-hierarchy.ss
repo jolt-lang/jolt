@@ -1690,6 +1690,8 @@
 (jch-register-supers! "java.nio.file.attribute.BasicFileAttributeView" '("java.nio.file.attribute.FileAttributeView"))
 (jch-register-supers! "java.nio.file.attribute.FileOwnerAttributeView" '("java.nio.file.attribute.FileAttributeView"))
 (jch-register-supers! "java.nio.file.attribute.DosFileAttributeView" '("java.nio.file.attribute.BasicFileAttributeView"))
+(jch-register-supers! "java.nio.file.attribute.PosixFileAttributeView"
+                      '("java.nio.file.attribute.BasicFileAttributeView" "java.nio.file.attribute.FileOwnerAttributeView"))
 (jch-register-supers! "java.nio.file.attribute.AclFileAttributeView" '("java.nio.file.attribute.FileOwnerAttributeView"))
 (jch-register-supers! "java.nio.file.attribute.UserDefinedFileAttributeView" '("java.nio.file.attribute.FileAttributeView"))
 (jch-register-supers! "java.nio.file.attribute.DosFileAttributes" '("java.nio.file.attribute.BasicFileAttributes"))
