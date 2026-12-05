@@ -676,7 +676,8 @@
   (if var-root-write-hook (var-root-write-hook c))
   (var-cell-root-set! c v)
   (let ((l (hashtable-ref var-linked-tbl c #f)))
-    (when l ((cdr l) v))))
+    ;; a #f setter is a Chez build's top-level binding (rt.ss); none arrives here
+    (when (and l (cdr l)) ((cdr l) v))))
 (define (var-linked-symbol c)
   (let ((l (hashtable-ref var-linked-tbl c #f)))
     (and l (car l))))
@@ -1622,6 +1623,10 @@
 (define (jts? x) #f)
 (define (jfile? x) #f)
 (define (jbigdec? x) #f)
+;; no BigDecimal or #inst value exists here, so a macro's 1M / #inst argument
+;; stays the reader's tagged form (host-contract.ss hc-literal-form->value)
+(define jolt-host-bigdec? #f)
+(define jolt-host-inst? #f)
 ;; records-interop.ss's Number.intValue reads a BigDecimal's integer part only
 ;; behind jbigdec?, which nothing here satisfies
 (define (jbd->integer x) (error "jbd->integer: no BigDecimal on the gambit target" x))

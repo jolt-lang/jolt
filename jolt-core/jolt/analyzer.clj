@@ -21,6 +21,7 @@
                              coerce-node
                              def-node let-node fn-node vector-node map-node set-node
                              quote-node throw-node host-static host-new]]
+            [jolt.analyzer.load-eval :as le]
             [jolt.host :refer [form-sym? form-sym-name form-sym-ns form-list?
                                form-vec? form-map? form-set?
                                form-literal? form-keyword? form-elements form-vec-items
@@ -166,15 +167,6 @@
   (let [root (first path)]
     (apply str (if (map? root) (:class root) (munge (str root)))
            (map objx-seg-name (rest path)))))
-;; A top-level form whose head names a def* is evaluated directly; anything else
-;; is compiled as a fn (Compiler.eval's startsWith("def") test, after expansion).
-;; jolt's defmulti and defmethod expand to calls of its own -setup fns where the
-;; reference's are a let and a .addMethod call, so those do not count.
-(defn- def-head? [form]
-  (let [h (first (form-elements form))
-        n (when (form-sym? h) (form-sym-name h))]
-    (and n (>= (count n) 3) (= "def" (subs n 0 3))
-         (not= n "defmethod-setup") (not= n "defmulti-setup"))))
 (defn- top-eval-env [ctx form env]
   (-> (dissoc env :top?) (assoc :objx [(compile-ns ctx) [:eval nil (form-position form)]])))
 ;; The env a list form's handler analyzes its parts in: parts are expressions
@@ -185,7 +177,7 @@
         [env here] (cond
                      (not top?) [env here]
                      (= sf-name "do") [env :return]
-                     (def-head? form) [(dissoc env :top?) :eval]
+                     (le/def-head? form) [(dissoc env :top?) :eval]
                      :else [(top-eval-env ctx form env) :return])
         env (if (= sf-name "fn*") env (dissoc env :def-name))]
     ;; a part is an expression, or analyzed in :eval under :eval (Compiler's
@@ -470,7 +462,7 @@
         dn (:def-name env)
         env (dissoc env :def-name)]
     (cond
-      (and (map? pm) (string? (get pm :jolt/objx))) (assoc env :objx [{:class (get pm :jolt/objx)}])
+      (and (map? pm) (string? (get pm :jolt/objx))) (assoc env :objx [{:class (get pm :jolt/objx)}] :deferred? true)
       (or (and (map? hm) (get hm :jolt/same-objx)) (and (map? pm) (get pm :jolt/same-objx)))
       (assoc env :body-cx (or (:up-here env) :expression))
       :else
@@ -490,7 +482,7 @@
                  (str (nth sp 1) (objx-seg-name seg))
                  (objx-path-name path))]
         ;; the fn's own class name, which (class f) reports (:class on the node)
-        (assoc env :objx path :objx-spelled [path nm] :fn-class nm)))))
+        (assoc env :objx path :objx-spelled [path nm] :fn-class nm :deferred? true)))))
 
 ;; Is the form's own head already the bare, meta-free symbol fn*? Then the form IS
 ;; what :src-form rebuilds and the rebuild can be skipped — see analyze-fn.
@@ -653,17 +645,6 @@
 ;; (jolt.host/jolt-class-for), as the JVM stores the Class itself in var meta;
 ;; primitive hints like `double` stay quoted symbols. nil when there's no
 ;; metadata, so a plain def keeps the cheap static path.
-;; Strip ONE (quote x) layer if there is one, else return the form unchanged. Used
-;; for :arglists, which arrives either already-data (derived by defn/defmacro) or
-;; as the user's quoted literal.
-(defn- unquote-form [v]
-  (if (and (form-list? v)
-           (let [es (vec (form-elements v))]
-             (and (= 2 (count es)) (form-sym? (first es))
-                  (= "quote" (form-sym-name (first es))))))
-    (second (vec (form-elements v)))
-    v))
-
 (defn- def-meta-expr [ctx base env]
   (when (pos? (count base))
     (map-node (mapv (fn [p]
@@ -676,7 +657,7 @@
                         ;; store the quote form itself, so unwrap it first — one
                         ;; (quote …) layer either way.
                         [(const k)
-                         (cond (= k :arglists) (quote-node (unquote-form v))
+                         (cond (= k :arglists) (quote-node (le/unquote-form v))
                                (and (= k :tag) (string? v))
                                (invoke (var-ref "jolt.host" "jolt-class-for") [(const v)])
                                (= k :tag) (quote-node v)
@@ -1610,6 +1591,10 @@
   (if-let [rw (and (form-sym? head) (not shadowed)
                    (invoke-rewrite ctx head form))]
     (analyze ctx rw env)
+    ;; (eval 'FORM) at load time compiles in place (jolt.analyzer.load-eval)
+    (if-let [node (when (and (form-sym? head) (not shadowed) (= "eval" (form-sym-name head)) (core-head? ctx head))
+                    (le/analyze-in-place #(analyze ctx %1 %2) items env (empty-env)))]
+      node
     ;; Stamp the list form's source offset onto the :invoke so the success
     ;; checker and stack reader can report file:line:col. A macro-generated
     ;; call inherits the nearest positioned source form, as the JVM's LINE
@@ -1622,7 +1607,7 @@
           args (mapv #(analyze ctx % env) (rest items))
           n (static-invoke ctx f args env head)
           p (or (form-position form) (current-form-position))]
-      (if p (assoc n :pos p) n))))
+      (if p (assoc n :pos p) n)))))
 
 ;; Interop by the head's shape, or nil when it is an ordinary call. Only for a
 ;; head no local shadows.
@@ -1648,7 +1633,7 @@
     (cond-> node (and (:line p) (:column p)) (assoc :eval-site (select-keys p [:line :column])))))
 
 (defn- analyze-list* [ctx form env]
-  (let [items (vec (form-elements form))]
+  (let [env (le/aot-eval-env env form) items (vec (form-elements form))]
     (if (zero? (count items))
       (quote-node form)
       (let [head (first items)

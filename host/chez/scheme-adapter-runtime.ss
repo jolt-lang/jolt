@@ -1303,6 +1303,13 @@
   (guard (e (#t #f))
     (and (top-level-bound? sym) (top-level-value sym))))
 
+;; (sa-top-level-set! sym v) -> unspecified
+;; Write the top-level binding of SYM. rt.ss var-root-set! writes a `jolt build`
+;; app's linked def through it: the build drops each def's setter closure, and
+;; the def's jv$ binding is a top-level one of the interaction environment.
+(define (sa-top-level-set! sym v)
+  (set-top-level-value! sym v))
+
 ;; (sa-expand-around! around) -> unspecified
 ;; Run every expansion in the process as (AROUND THUNK), THUNK doing the
 ;; expansion and answering its result. eval, compile, interpret, load and

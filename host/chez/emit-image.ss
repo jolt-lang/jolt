@@ -661,7 +661,7 @@
                         (ei-timed "emit: emit-top" (lambda () (jolt-ce-emit-top ir)))))
                (fqn (if (eq? kind 'macro) (string-append ns "/" nm) (dce-def-fqn ir)))
                (refs (ei-timed "emit: dce-refs" (lambda () (dce-app-refs ir str)))))
-          (set! acc (cons (if fqn (dce-rec #f fqn refs str (dce-def-init-runs? ir)) (dce-rec #t #f refs str)) acc)))))
+          (set! acc (cons (if fqn (dce-rec #f fqn refs str (dce-def-init-runs? ir)) (dce-rec-kept-in refs str ns)) acc)))))
     (reverse acc)))
 
 ;; Scheme string literal for a ns/name — uses the runtime's own writer
@@ -688,6 +688,7 @@
         (cons "jolt.analyzer.ffi" "jolt-core/jolt/analyzer/ffi.clj")
         (cons "jolt.analyzer.interop" "jolt-core/jolt/analyzer/interop.clj")
         (cons "jolt.analyzer.native" "jolt-core/jolt/analyzer/native.clj")
+        (cons "jolt.analyzer.load-eval" "jolt-core/jolt/analyzer/load_eval.clj")
         (cons "jolt.analyzer" "jolt-core/jolt/analyzer.clj")
         (cons "jolt.passes.facts" "jolt-core/jolt/passes/facts.clj")
         (cons "jolt.passes.fold" "jolt-core/jolt/passes/fold.clj")

@@ -387,11 +387,14 @@
 
 ;; --- rewriting a form the reader built, before anything else sees it ----------
 ;; Two things have to happen to a form between the reader and the code that reads
-;; it: a syntax-quote marker gets lowered (hc-sq-expand-all) and a set-form gets
-;; turned into a real set (hc-macro-arg). Both are "the reader's shape is not the
-;; language's shape", both walk the same eager reader shapes, so both go through
-;; this one traversal. `visit` gets first refusal on each node and answers a
-;; replacement, or #f to keep descending.
+;; it: a syntax-quote marker gets lowered (hc-sq-expand-all), and a set-form or a
+;; literal the reader left as a tagged form (1M, #inst, #uuid) gets turned into
+;; the value the JVM's reader builds (hc-macro-arg). Both are "the reader's shape
+;; is not the language's shape", both walk the same eager reader shapes, so both
+;; go through this one traversal. `visit` gets first refusal on each node and
+;; answers a replacement, or #f to keep descending. A collection's metadata is
+;; walked like its items, since the reader reads a ^{...} map with the same read
+;; as any value.
 ;;
 ;; A container is rebuilt only when something below it changed, so a form with
 ;; nothing to rewrite comes back as it went in, unallocated. A rebuilt one is
@@ -449,11 +452,36 @@
           (if (eq? nm m) form (jolt-with-meta form nm)))
         form)))
 
+;; Metadata worth walking holds a collection or a reader form somewhere. A list's
+;; position map (:line/:column/:file) and a ^:flag never do, so the common case
+;; costs one fold over a two- or three-entry map and allocates nothing.
+(define (hc-form-shape? x) (or (pmap? x) (pvec? x) (pset? x) (cseq? x)))
+(define (hc-deep-meta? m)
+  (and (pmap? m)
+       (pmap-fold m (lambda (k v acc) (or acc (hc-form-shape? k) (hc-form-shape? v))) #f)))
+;; res is form or its rebuild (which already carries form's metadata as read).
+(define (hc-walk-coll-meta visit form res)
+  (let ((m (jolt-meta form)))
+    (if (not (hc-deep-meta? m))
+        res
+        (let ((nm (hc-walk-map visit m)))
+          (if (eq? nm m)
+              res
+              (let ((c (jolt-with-meta res nm)))
+                (let ((order (and (pmap? res) (rdr-map-order-ref res))))
+                  (when order (rdr-map-order-set! c order)))
+                (when (and (cseq? res) (rdr-ctor-call? res)) (rdr-mark-ctor-form c))
+                c))))))
+
 (define (hc-walk-form visit form)
   (cond
     ((visit form))
     ((symbol-t? form) (hc-walk-sym-meta visit form))
     ((or (hc-literal? form) (empty-list-t? form)) form)
+    (else (hc-walk-coll-meta visit form (hc-walk-coll visit form)))))
+
+(define (hc-walk-coll visit form)
+  (cond
     ((cseq? form)
      (let-values (((items changed) (hc-walk-items visit (seq->list form))))
        (if (not changed)
@@ -483,12 +511,31 @@
        ;; the set-form is what carries the literal's metadata, so the set built
        ;; from it has to inherit that — reitit writes ^:replace #{...} in route
        ;; data and meta-merge unions instead of replacing without it.
-       (let ((items (hc-walk-form hc-set-form->set (jolt-get x rdr-kw-value))))
-         (hc-keep-identity x
-           (let loop ((i 0) (s empty-pset))
-             (if (fx>=? i (pvec-count items)) s
-                 (loop (fx+ i 1) (pset-conj s (pvec-nth-d items i jolt-nil)))))))))
-(define (hc-macro-arg x) (hc-walk-form hc-set-form->set x))
+       (let ((items (hc-walk-form hc-macro-visit (jolt-get x rdr-kw-value))))
+         (hc-walk-coll-meta hc-macro-visit x
+           (hc-keep-identity x
+             (let loop ((i 0) (s empty-pset))
+               (if (fx>=? i (pvec-count items)) s
+                   (loop (fx+ i 1) (pset-conj s (pvec-nth-d items i jolt-nil))))))))))
+;; The same for the literals the reader leaves as tagged forms for the analyzer:
+;; 1.5M, #inst and #uuid. The JVM's reader builds the BigDecimal, Date and UUID,
+;; so a macro gets one — (class x), (= x 1.5M), (pr-str x) all depend on it, and
+;; the raw form was a map. The analyzer compiles the value to the same leaf the
+;; form compiles to (form-bigdec-value? and its kin), so a macro handing the
+;; argument back loses nothing. A host with no BigDecimal or no Date (Gambit)
+;; keeps the form, which is what it always had: the value cannot exist there.
+(define (hc-literal-form->value x)
+  (and (pmap? x)
+       (eq? (jolt-get x hc-kw-jolt-type) hc-kw-jolt-tagged)
+       (let ((tag (jolt-get x hc-kw-tag))
+             (f (jolt-get x hc-kw-form)))
+         (and (string? f)
+              (or (eq? tag hc-kw-uuid)
+                  (and (eq? tag hc-kw-bigdec) jolt-host-bigdec?)
+                  (and (eq? tag hc-kw-inst) jolt-host-inst?))
+              (jolt-read-tagged tag f)))))
+(define (hc-macro-visit x) (or (hc-set-form->set x) (hc-literal-form->value x)))
+(define (hc-macro-arg x) (hc-walk-form hc-macro-visit x))
 ;; &form and &env are the expander fn's first two PARAMETERS, as on the JVM —
 ;; the lowering that adds them is analyzer.clj's macro-fn-arities (and its build
 ;; path twin, ce-macro-arities). They used to be dynamic vars bound around the

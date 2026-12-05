@@ -9,12 +9,68 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`jolt -A:alias build` reads the alias's `:jolt/build`.** An alias such as
+  `:release {:jolt/build {:opt true :closed-world true}}` was ignored, so the
+  release profile built as a plain binary, three times the size, without a
+  warning. The selected aliases' `:jolt/build` now merges over the project's,
+  appending `:embed`, `:include` and `:exclude-resources`. An alias's
+  `:jolt/tree-shake {:allow-dynamic […]}` counts too.
+
+- **Closed-world builds of ring apps are no longer refused.** ring-core's
+  cookies extend a protocol to Joda-Time's classes through `eval` of a quoted
+  form when the namespace loads, behind a `Class/forName` guard. The tree shake
+  saw the `eval` and refused every app that used ring's cookie middleware. An
+  `eval` of a quoted form at load time is now compiled in place, which is the
+  same program: it runs in the namespace being loaded, outside any fn body, in
+  a top-level form that does not rebind or read `*ns*`. A refusal caused by a
+  top-level form now names that form's namespace instead of printing `<form>`.
+
 - **A large app's boot no longer needs one multi-MB buffer.** `jolt build`
   ended a vfasl boot segment every 256KB of runtime source but never inside
   the app, so a closed-world app was one boot entry. Its decompressed image
   needed one contiguous buffer at startup, 14.6MB for a game on a 32-bit
   target with a 60MB heap, which ran out of memory there. App units now break
   between their declarations and init chunks the same way (#2079).
+
+- **A macro gets a `1M`, `#inst` or `#uuid` literal as the value, not a map.**
+  `(defmacro k [x] (class x)) (k 1M)` answered
+  `clojure.lang.PersistentArrayMap`, the reader's internal
+  `{:jolt/type :jolt/tagged :tag :bigdec :form "1"}`, where the JVM answers
+  `java.math.BigDecimal`; `#inst` and `#uuid` arguments were maps the same
+  way. A macro now sees the BigDecimal, Date or UUID in its arguments, nested
+  in collections, in `&form`, and in a collection argument's metadata (where a
+  set literal was also still a map), so `(= x 1.5M)`, `(decimal? x)` and
+  `(pr-str x)` answer as on the JVM. A data reader fn is handed the same
+  values instead of the reader's forms, and a quote holding a live BigDecimal,
+  Date, UUID or Float compiles instead of failing with "unsupported quoted
+  form".
+
+### Performance
+
+- **A built app's defs no longer carry a setter closure each.** `jolt build`
+  registers a linked app def without its `(lambda (v) (set! jv$… v))`; a root
+  write (`alter-var-root`, `with-redefs`, a re-def) reaches the top-level
+  binding through `set-top-level-value!` instead. On a closed-world ring app
+  (chequer, 3761 defs) the binary is 190KB smaller and the static heap 0.8MB.
+
+- **Closed-world builds drop the host Scheme the program never reaches.**
+  `jolt build --closed-world` already shook `clojure.core`. When that shake
+  succeeds and the compiler is dropped, the build now also removes unreached
+  top-level forms from the runtime's Scheme host layer: interop shims, method
+  tables and `jolt.host` vars. A hello world's static image goes from 38.7MB to
+  35.4MB, its resident memory from 48MB to 44MB, and its peak from 58MB to 53MB.
+  A literal name handed to `jolt.scheme/proc` or `jolt.scheme/call` keeps its
+  binding; a name computed at run time can miss, and the lookup then throws
+  "no top-level Scheme binding". `JOLT_NO_HOST_SHAKE=1` turns it off.
+
+- **Closed-world builds also drop host methods the program never names.**
+  The host shake now works per method. A row of a host class's method table, a
+  static member, or a method arm (`((string=? method "x") ...)`) is kept only
+  when some kept code spells that method's name. Static members need a static
+  call site, or a runtime call of that static by name. Reflection keeps every
+  row (`getMethods`, `invokeInstanceMethod`, the class list). The probe hello
+  world goes from 35.4MB to 33.8MB of static image, 44MB to 43MB resident, and
+  10.4MB to 9.9MB of binary.
 
 ## [0.8.33] - 2026-12-04
 

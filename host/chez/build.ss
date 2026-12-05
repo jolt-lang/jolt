@@ -19,6 +19,7 @@
 
 (load "host/chez/emit-image.ss")
 (load "host/chez/dce.ss")
+(load "host/chez/host-dce.ss")
 ;; The build's own subprocesses that need no shell: PATH lookups and fixed-argv
 ;; tools (jolt-which, jolt-run-capture), and the compile workers.
 (load "host/chez/spawn.ss")
@@ -1423,6 +1424,20 @@
 ;; jv$ name is unique to its var, so the occurrence is unambiguous; exactly one
 ;; is required, and a miss fails the build rather than silently leaving a define
 ;; that would become an illegal internal definition.
+;;
+;; The same pass drops each linked def's setter, (lambda (v) (set! nm v)), for
+;; #f: nm is a top-level binding of the interaction environment here, so
+;; var-root-set! (rt.ss) writes a new root through set-top-level-value! on the
+;; symbol def-var-linked! records anyway. The closure was one more lambda per
+;; app def, run only if something writes the root: chequer's 3761 defs carried
+;; 190KB of binary and 0.8MB of static heap for alter-var-root and friends.
+(define (bld-drop-linked-setter str n)
+  (let* ((pat (string-append " (lambda (v) (set! " n " v)) "))
+         (at (bld-find-substring str pat 0)))
+    (if at
+        (string-append (substring str 0 at) " #f "
+                       (substring str (fx+ at (string-length pat)) (string-length str)))
+        str)))
 (define (bld-defer-app-strs app-strs)
   (let loop ((rest app-strs) (decls '()) (bodies '()))
     (if (null? rest)
@@ -1442,10 +1457,12 @@
                               (error 'bld-defer-app-strs "no (define …) text for" nm))
                             (when (bld-find-substring str pat (fx+ at 1))
                               (error 'bld-defer-app-strs "ambiguous (define …) text for" nm))
-                            (string-append (substring str 0 at)
-                                           "(set! " n " "
-                                           (substring str (fx+ at (string-length pat))
-                                                      (string-length str)))))
+                            (bld-drop-linked-setter
+                              (string-append (substring str 0 at)
+                                             "(set! " n " "
+                                             (substring str (fx+ at (string-length pat))
+                                                        (string-length str)))
+                              n)))
                         s names)
                       bodies)))))) 
 
@@ -3309,6 +3326,18 @@
           (bld-emit-launcher! out entry-ns mode natives ext-roots library?)
           (close-port out))
         (ei-mark! "write flat.ss")
+        ;; A closed world whose core shook cleanly and which never compiles at
+        ;; run time keeps only the host Scheme its program reaches (host-dce.ss).
+        ;; The runtime half is per-app already when its core is shaken, so the
+        ;; uncached unit is the one rewritten. JOLT_NO_HOST_SHAKE=1 turns it off,
+        ;; for telling a host-shake drop from any other build problem.
+        (when (and split? core-strs drop-compiler? (not library?)
+                   (not (bld-profile-gen?)) (not (getenv "JOLT_NO_HOST_SHAKE")))
+          (let ((r (hdce-shake! rt-ss (cons flat-ss (append group-files (list post-ss))))))
+            (display (string-append "jolt build: host shake kept "
+                                    (number->string (car r)) " of "
+                                    (number->string (cadr r)) " runtime forms\n")))
+          (ei-mark! "host shake"))
         (bld-link! entry-ns out-path mode natives library? drop-compiler? builddir units boot boot-h main-c)
         ;; 5. what the linker kept is only known from the output: a {:lib}
         ;; native has to supply the symbols the app binds

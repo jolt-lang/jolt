@@ -2629,7 +2629,10 @@
         ;; row 14 reads the pair under the same mutex.
         (jolt-with-mutex var-linked-mu
           (var-cell-root-set! c v)
-          ((cdr l) v))
+          ;; a built app's def registers no setter (build.ss
+          ;; bld-drop-linked-setter): its binding is a top-level one
+          (let ((set (cdr l)))
+            (if set (set v) (sa-top-level-set! (car l) v))))
         (var-cell-root-set! c v))))
 ;; The jv$ symbol a linked var is bound under, or #f. jolt.host/seed-callable?
 ;; answers it so an app's direct call site applies the binding itself (the back end's
@@ -2639,6 +2642,7 @@
     (and l (car l))))
 ;; The linked def: bind the var as def-var-with-meta! / def-var-plain! would (M
 ;; is the declared meta or #f), then record SYM and SETTER against the cell.
+;; SETTER is #f when SYM is bound at top level, as a `jolt build` app's defs are.
 (define (def-var-linked! ns name sym v setter m)
   (let ((c (if m (def-var-with-meta! ns name v m) (def-var-plain! ns name v))))
     (jolt-with-mutex var-linked-mu

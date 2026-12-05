@@ -318,7 +318,12 @@ interaction-environment
 # expansion in the process inside a procedure the host supplies (rt.ss makes
 # it a lock, so expansions run one at a time and a fiber is not preempted in
 # one); a target whose expander is safe to interleave may make it a no-op.
+# sa-top-level-set! writes a top-level binding by symbol: a `jolt build` app's
+# linked defs register no setter closure (build.ss bld-drop-linked-setter), so
+# a root write reaches their binding through it. A target whose builds keep
+# the setters never calls it, and may RAISE.
 sa-baked-global
+sa-top-level-set!
 sa-compile-file
 sa-expand-around!
 sa-make-boot-file

@@ -1324,7 +1324,8 @@ got_dr="$(cd / && "$drout" 2>&1)"
 dr_want='42
 olleh!
 3
-shout-value'
+shout-value
+[java.math.BigDecimal clojure.lang.PersistentHashSet java.util.Date]'
 if [ "$got_dr" != "$dr_want" ]; then
   echo "  FAIL: built data-reader output mismatch"
   echo "--- want ---"; echo "$dr_want"

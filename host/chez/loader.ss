@@ -229,7 +229,11 @@
            ;; catch-all guard silently downgraded every reader bug to a call).
            (let ((rfn (ldr-reader-fn rdr)))
              (if rfn
-                 (let ((result (ldr-invoke-reader (jolt-get x rdr-kw-tag) rfn inner)))
+                 ;; the fn gets DATA, as the JVM's reader hands it: a set, a
+                 ;; BigDecimal, a Date -- not the set-form and tagged forms the
+                 ;; compiler spine keeps (the same conversion read-string's
+                 ;; rdr-construct-tag gives its reader fns)
+                 (let ((result (ldr-invoke-reader (jolt-get x rdr-kw-tag) rfn (rdr-form->data inner))))
                    (cond
                      ((cseq? result) result)
                      ;; a SYMBOL reader has a name to call at runtime
