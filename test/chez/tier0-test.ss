@@ -36,6 +36,13 @@
       thunk
       (lambda () (putenv "JOLT_TIER0" (or prev ""))))))
 
+(define (slurp-file path)
+  (call-with-input-file path
+    (lambda (p)
+      (let loop ((cs '()) (c (read-char p)))
+        (if (eof-object? c) (list->string (reverse cs))
+            (loop (cons c cs) (read-char p)))))))
+
 (define (string-contains? hay needle)
   (let ((hl (string-length hay))
         (nl (string-length needle)))
@@ -390,6 +397,363 @@
       (ok "inst/uuid/bigdec all executed on Tier-0"
           (= 0 (stat-ref (jolt-tier0-stats) 'punted)))))
 
+  ;; --- :throw & :try (catch, multi-class, rethrow, finally, binding, call-cc, fibers) ---
+  (check-same "try: empty and body-only"
+              "[(try) (try 42) (try 1 2 3)]")
+  (check-same "try: empty catch and empty finally"
+              "[(try (finally)) (try 42 (finally)) (try (catch Exception e)) (try (throw (ex-info \"e\" {})) (catch Exception e))]")
+  (check-same-error "throw: uncaught ex-info"
+                    "(throw (ex-info \"t0-boom\" {:code 7}))"
+                    "t0-boom")
+  (check-same "try/catch: ex-info message and data"
+              "(try (throw (ex-info \"boom\" {:a 1})) (catch clojure.lang.ExceptionInfo e [(ex-message e) (ex-data e)]))")
+  (check-same "try/catch: multi-class dispatch (IAE, ExceptionInfo, Exception, Throwable)"
+              "(let [run (fn [f]
+                          (try
+                            (f)
+                            (catch IllegalArgumentException e [:iae (ex-message e)])
+                            (catch ArithmeticException e [:arith])
+                            (catch clojure.lang.ExceptionInfo e [:ex-info (ex-data e)])
+                            (catch Exception e [:ex])
+                            (catch Throwable e [:th])))]
+                 [(run (fn [] :ok))
+                  (run (fn [] (/ 1 0)))
+                  (run (fn [] (throw (ex-info \"ei\" {:k 1}))))
+                  (run (fn [] (throw :non-ex)))])")
+  (check-same "try/catch: :default catches non-Throwable thrown value"
+              "[(try (throw \"raw-str\") (catch :default e e))
+                (try (throw :kw-val) (catch Throwable t t))]")
+  (check-same "try/catch: unmatched catch rethrows to outer catch"
+              "(try
+                 (try
+                   (throw (ex-info \"inner\" {:v 9}))
+                   (catch ArithmeticException e :wrong))
+                 (catch clojure.lang.ExceptionInfo e [:outer (ex-data e)]))")
+  (check-same "try/catch: explicit rethrow preserves value to outer catch"
+              "(try
+                 (try
+                   (throw (ex-info \"re\" {:n 3}))
+                   (catch Exception e (throw e)))
+                 (catch clojure.lang.ExceptionInfo e [(ex-message e) (ex-data e)]))")
+  (check-same "try/catch: throwing new exception inside catch propagates new exception"
+              "(try
+                 (try
+                   (throw (ex-info \"first\" {}))
+                   (catch Exception e (throw (ex-info \"second\" {:orig (ex-message e)}))))
+                 (catch clojure.lang.ExceptionInfo e [(ex-message e) (ex-data e)]))")
+  (check-same "try/finally: runs on return and preserves body return value"
+              "(let [log (atom [])]
+                 (let [v (try
+                           (swap! log conj :body)
+                           :body-val
+                           (finally
+                             (swap! log conj :fin)
+                             :ignored-fin-val))]
+                   [v @log]))")
+  (check-same "try/finally: runs on throw and propagates original exception"
+              "(let [log (atom [])]
+                 (let [v (try
+                           (try
+                             (swap! log conj :body)
+                             (throw (ex-info \"boom\" {:x 1}))
+                             (finally
+                               (swap! log conj :fin)))
+                           (catch clojure.lang.ExceptionInfo e [:caught (ex-message e)]))]
+                   [v @log]))")
+  (check-same "try/catch/finally: normal, caught, and rethrown paths"
+              "(let [run (fn [mode]
+                          (let [log (atom [])]
+                            (let [res (try
+                                        (try
+                                          (swap! log conj :body)
+                                          (when (not= mode :ok)
+                                            (throw (ex-info \"err\" {:m mode})))
+                                          :ok-val
+                                          (catch clojure.lang.ExceptionInfo e
+                                            (swap! log conj :catch)
+                                            (if (= mode :rethrow)
+                                              (throw e)
+                                              [:handled (:m (ex-data e))]))
+                                          (finally
+                                            (swap! log conj :finally)))
+                                        (catch clojure.lang.ExceptionInfo e
+                                          [:outer (:m (ex-data e))]))]
+                              [res @log])))]
+                 [(run :ok) (run :catch) (run :rethrow)])")
+  (check-same "try/finally: throw in finally replaces return value and original throw"
+              "[(try
+                  (try :ok (finally (throw (ex-info \"fin-ret\" {}))))
+                  (catch clojure.lang.ExceptionInfo e (ex-message e)))
+                (try
+                  (try (throw (ex-info \"orig\" {})) (finally (throw (ex-info \"fin-err\" {}))))
+                  (catch clojure.lang.ExceptionInfo e (ex-message e)))]")
+  (check-same "try: nested try/catch/finally + closure capturing caught exception"
+              "(let [log (atom [])]
+                 (let [res (try
+                             (throw (ex-info \"outer\" {:o 1}))
+                             (catch Exception e1
+                               (let [f (fn [] (ex-message e1))]
+                                 (try
+                                   (throw (ex-info \"inner\" {:i 2}))
+                                   (catch Exception e2
+                                     [(f) (ex-message e2)])
+                                   (finally
+                                     (try
+                                       (throw (ex-info \"fin-inner\" {}))
+                                       (catch Exception e3
+                                         (swap! log conj (ex-message e3))))
+                                     (swap! log conj :inner-fin)))))
+                             (finally
+                               (swap! log conj :outer-fin)))]
+                   [res @log]))")
+  (check-same "try: inner loop/recur inside try, catch, and finally"
+              "(let [log (atom [])]
+                 [(try
+                    (loop [i 0 s 0] (if (< i 5) (recur (inc i) (+ s i)) s))
+                    (finally
+                      (swap! log conj (loop [i 0 s 0] (if (< i 4) (recur (inc i) (+ s i)) s)))))
+                  (try
+                    (throw (ex-info \"go\" {}))
+                    (catch Exception _
+                      (loop [i 0 s 0] (if (< i 6) (recur (inc i) (+ s i)) s))))
+                  @log])")
+
+  ;; binding (expands to push-binding1! + try/finally pop-thread-bindings)
+  (jolt-compile-eval "(def ^:dynamic *t0-dyn-a* :root-a)" "user")
+  (jolt-compile-eval "(def ^:dynamic *t0-dyn-b* :root-b)" "user")
+  (check-same "binding: normal return, nested binding, and restoration on throw"
+              "(let [before [*t0-dyn-a* *t0-dyn-b*]
+                     mid (binding [*t0-dyn-a* :a1]
+                           [*t0-dyn-a*
+                            (binding [*t0-dyn-a* :a2 *t0-dyn-b* :b2]
+                              [*t0-dyn-a* *t0-dyn-b*])
+                            *t0-dyn-a*])
+                     caught (try
+                              (binding [*t0-dyn-a* :temp]
+                                (throw (ex-info \"in-bind\" {:v *t0-dyn-a*})))
+                              (catch clojure.lang.ExceptionInfo e (ex-data e)))
+                     after [*t0-dyn-a* *t0-dyn-b*]]
+                 [before mid caught after])")
+
+  ;; Runtime contracts: jolt-catch-complete!, :catch-raw-sym, call-cc, fibers, interrupt masking
+  (with-tier0 "1"
+    (lambda ()
+      ;; jolt-catch-complete! clears jolt-throw-cont and jolt-throw-sitep after catch completes
+      (t0-stats-reset!)
+      (let* ((r (jolt-compile-eval "(try (throw (ex-info \"clr\" {})) (catch Exception e (ex-message e)))" "user"))
+             (s (jolt-tier0-stats)))
+        (ok "try/catch: catch-complete! cleared jolt-throw-cont" (eq? #f (jolt-throw-cont)))
+        (ok "try/catch: catch-complete! cleared jolt-throw-sitep" (eq? #f (jolt-throw-sitep)))
+        (ok "try/catch: result ok and executed on Tier-0"
+            (and (equal? "clr" r) (= 1 (stat-ref s 'executed)) (= 0 (stat-ref s 'punted)))))
+
+      ;; Rethrow preserves original jolt-throw-cont until an outer catch completes
+      (let ((seen-tc #f)
+            (rethrow-tc #f))
+        (def-var! "user" "t0-snap-tc-1" (lambda () (set! seen-tc (jolt-throw-cont)) jolt-nil))
+        (def-var! "user" "t0-snap-tc-2" (lambda () (set! rethrow-tc (jolt-throw-cont)) jolt-nil))
+        (t0-stats-reset!)
+        (let* ((r (jolt-compile-eval
+                    "(try
+                       (try
+                         (throw (ex-info \"rethrow-tc\" {}))
+                         (catch Exception e
+                           (t0-snap-tc-1)
+                           (throw e)))
+                       (catch Exception e
+                         (t0-snap-tc-2)
+                         (ex-message e)))"
+                    "user"))
+               (s (jolt-tier0-stats)))
+          (ok "try/catch rethrow: original throw-cont preserved across rethrow"
+              (and (pair? seen-tc) (eq? seen-tc rethrow-tc)))
+          (ok "try/catch rethrow: outer catch-complete! cleared jolt-throw-cont"
+              (eq? #f (jolt-throw-cont)))
+          (ok "try/catch rethrow: result ok and executed on Tier-0"
+              (and (equal? "rethrow-tc" r) (= 1 (stat-ref s 'executed)) (= 0 (stat-ref s 'punted))))))
+
+      ;; :catch-raw-sym binds raw condition while :catch-sym binds unwrapped value
+      (t0-stats-reset!)
+      (let* ((ctx (make-analyze-ctx "user"))
+             (nd (jolt-hash-map
+                   (keyword #f "op") (keyword #f "try")
+                   (keyword #f "body") (jolt-ce-analyze ctx (jolt-ce-read "(throw (ex-info \"raw-test\" {:ok true}))"))
+                   (keyword #f "catch-sym") "_t0_e"
+                   (keyword #f "catch-raw-sym") "_t0_raw"
+                   (keyword #f "catch-body")
+                   (jolt-hash-map
+                     (keyword #f "op") (keyword #f "vector")
+                     (keyword #f "items")
+                     (jolt-vector
+                       (jolt-hash-map (keyword #f "op") (keyword #f "local") (keyword #f "name") "_t0_e")
+                       (jolt-hash-map (keyword #f "op") (keyword #f "local") (keyword #f "name") "_t0_raw")))))
+             (thk (jolt-tier0-try-eval nd ctx "user" #f #f #f)))
+        (ok "try :catch-raw-sym: compiled on Tier-0" (procedure? thk))
+        (let* ((res (thk))
+               (unwrapped (pvec-nth-d res 0 jolt-nil))
+               (raw (pvec-nth-d res 1 jolt-nil)))
+          (ok "try :catch-raw-sym: catch-sym received unwrapped ex-info"
+              (and (jolt-ex-info-record? unwrapped)
+                   (equal? "raw-test" (jolt-ex-info-record-message unwrapped))))
+          (ok "try :catch-raw-sym: catch-raw-sym received raw &jolt-throw condition"
+              (and (jolt-throw-condition? raw)
+                   (eq? unwrapped (jolt-unwrap-throw raw))))))
+
+      ;; Load jolt.continuations and jolt.fibers for call-cc and fiber tests
+      (jolt-invoke (var-deref "clojure.core" "load-string") (slurp-file "stdlib/jolt/continuations.clj"))
+      (jolt-invoke (var-deref "clojure.core" "load-string") (slurp-file "stdlib/jolt/fibers.clj"))
+      (set-chez-ns! "user")))
+
+  ;; jolt.continuations/call-cc inside try/catch/finally (compiled vs Tier-0)
+  (check-same "call-cc inside try/catch/finally: escape runs inner finally, not catch"
+              "(let [log (atom [])]
+                 (let [v (try
+                           (jolt.continuations/call-cc
+                             (fn [esc]
+                               (try
+                                 (swap! log conj :in-inner)
+                                 (esc :escaped)
+                                 (swap! log conj :unreachable)
+                                 (finally (swap! log conj :inner-fin)))))
+                           (catch Exception e :caught)
+                           (finally (swap! log conj :outer-fin)))]
+                   [v @log]))")
+  (check-same "call-cc inside try/catch: throw inside call-cc is caught normally"
+              "(let [log (atom [])]
+                 (let [v (try
+                           (jolt.continuations/call-cc
+                             (fn [esc]
+                               (swap! log conj :before-throw)
+                               (throw (ex-info \"cc-boom\" {:n 5}))
+                               (esc :never)))
+                           (catch clojure.lang.ExceptionInfo e
+                             (swap! log conj :caught)
+                             (ex-data e))
+                           (finally (swap! log conj :fin)))]
+                   [v @log]))")
+  (check-same "call-cc outside try/finally: escape runs finally and restores binding"
+              "(let [log (atom [])]
+                 (let [v (jolt.continuations/call-cc
+                           (fn [esc]
+                             (binding [*t0-dyn-a* :bound-in-cc]
+                               (try
+                                 (swap! log conj *t0-dyn-a*)
+                                 (esc :out)
+                                 (finally (swap! log conj :fin-on-esc))))))]
+                   [v *t0-dyn-a* @log]))")
+
+  ;; Fiber park/resume across try/finally, try/catch/finally, binding, and call-cc
+  (check-same "fiber park/resume across try/finally: finally does not fire prematurely on park"
+              "(let [log (atom [])
+                     entered (promise)
+                     gate (promise)
+                     f (jolt.fibers/spawn
+                         (fn []
+                           (try
+                             (swap! log conj :before-park)
+                             (deliver entered true)
+                             (let [v @gate]
+                               (swap! log conj [:resumed v])
+                               v)
+                             (finally
+                               (swap! log conj :finally)))))]
+                 @entered
+                 (loop [i 0]
+                   (when (and (< i 500) (not= :parked (jolt.fibers/state f)))
+                     (deref (promise) 1 nil)
+                     (recur (inc i))))
+                 (let [mid-state (jolt.fibers/state f)
+                       mid-log @log]
+                   (deliver gate :go)
+                   (let [res (jolt.fibers/join f)]
+                     [mid-state mid-log @log res])))")
+  (check-same "fiber park/resume across try/catch/finally with throw after resume"
+              "(let [log (atom [])
+                     entered (promise)
+                     gate (promise)
+                     f (jolt.fibers/spawn
+                         (fn []
+                           (try
+                             (swap! log conj :start)
+                             (deliver entered true)
+                             (let [v @gate]
+                               (throw (ex-info \"after-park\" {:v v})))
+                             (catch clojure.lang.ExceptionInfo e
+                               (swap! log conj [:caught (:v (ex-data e))])
+                               :recovered)
+                             (finally
+                               (swap! log conj :finally)))))]
+                 @entered
+                 (loop [i 0]
+                   (when (and (< i 500) (not= :parked (jolt.fibers/state f)))
+                     (deref (promise) 1 nil)
+                     (recur (inc i))))
+                 (let [mid-log @log]
+                   (deliver gate :boom)
+                   (let [res (jolt.fibers/join f)]
+                     [mid-log @log res])))")
+  (check-same "fiber park/resume across binding (try/finally) preserves dynamic var"
+              "(let [entered (promise)
+                     gate (promise)
+                     f (jolt.fibers/spawn
+                         (fn []
+                           (binding [*t0-dyn-a* :fiber-val]
+                             (let [a1 *t0-dyn-a*]
+                               (deliver entered true)
+                               @gate
+                               [a1 *t0-dyn-a*]))))]
+                 @entered
+                 (deliver gate true)
+                 [(jolt.fibers/join f) *t0-dyn-a*])")
+  (check-same "fiber park between call-cc capture and escape inside try/finally"
+              "(let [log (atom [])
+                     gate (promise)
+                     f (jolt.fibers/spawn
+                         (fn []
+                           (try
+                             (jolt.continuations/call-cc
+                               (fn [esc]
+                                 (try
+                                   (swap! log conj :park)
+                                   (let [v @gate]
+                                     (esc [:escaped v]))
+                                   (finally (swap! log conj :inner-fin)))))
+                             (finally (swap! log conj :outer-fin)))))]
+                 (deliver gate :resumed)
+                 [(jolt.fibers/join f) @log])")
+
+  ;; Interrupt-masking edge check on Tier-0 binding (try/finally):
+  ;; sweeping run-interruptible across ticks must interrupt at least once and
+  ;; never leak dyn-binding-stack, virtual-register 7, or interrupt disable depth.
+  (with-tier0 "1"
+    (lambda ()
+      (t0-stats-reset!)
+      (let* ((bind-fn (jolt-compile-eval "(fn [] (binding [*t0-dyn-a* :in-sweep] *t0-dyn-a*))" "user"))
+             (s-stats (jolt-tier0-stats))
+             (l0 (virtual-register 7))
+             (d0 (sa-disable-count))
+             (st0 (dyn-binding-stack)))
+        (ok "try/finally interrupt sweep: binding fn compiled on Tier-0"
+            (and (= 1 (stat-ref s-stats 'executed)) (= 0 (stat-ref s-stats 'punted))))
+        (let loop ((t 1) (interrupted 0) (bad #f))
+          (if (or bad (> t 200))
+              (ok "try/finally interrupt sweep: vreg 7, disable count, and binding stack stay balanced"
+                  (and (not bad) (> interrupted 0)
+                       (= l0 (virtual-register 7))
+                       (= d0 (sa-disable-count))
+                       (eq? st0 (dyn-binding-stack))))
+              (let ((tok (jolt-make-interrupt)))
+                (jolt-interrupt! tok)
+                (let* ((r (guard (e (#t 'interrupted))
+                            (jolt-run-interruptible tok
+                              (lambda () (set-timer t) (jolt-invoke bind-fn)))))
+                       (ok-tick (and (= l0 (virtual-register 7))
+                                     (= d0 (sa-disable-count))
+                                     (eq? st0 (dyn-binding-stack)))))
+                  (loop (+ t 1)
+                        (if (eq? r 'interrupted) (+ interrupted 1) interrupted)
+                        (not ok-tick)))))))))
+
   ;; --- Whole-form punt: zero side effects & clean fallback ---
   (with-tier0 "1"
     (lambda ()
@@ -419,13 +783,7 @@
 ;; 2. Corpus punt-census mode (--census or JOLT_TIER0_CENSUS=1)
 ;; ============================================================================
 (define (run-corpus-census!)
-  (define (slurp path)
-    (call-with-input-file path
-      (lambda (p)
-        (let loop ((cs '()) (c (read-char p)))
-          (if (eof-object? c) (list->string (reverse cs))
-              (loop (cons c cs) (read-char p)))))))
-  (define corpus (jolt-read-string (slurp "test/chez/corpus.edn")))
+  (define corpus (jolt-read-string (slurp-file "test/chez/corpus.edn")))
   (define kw-label    (keyword #f "label"))
   (define kw-actual   (keyword #f "actual"))
   (define kw-expected (keyword #f "expected"))

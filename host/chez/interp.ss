@@ -157,6 +157,8 @@
 (define t0-kw-inst         (keyword #f "inst"))
 (define t0-kw-uuid         (keyword #f "uuid"))
 (define t0-kw-bigdec       (keyword #f "bigdec"))
+(define t0-kw-throw        (keyword #f "throw"))
+(define t0-kw-try          (keyword #f "try"))
 
 (define t0-kw-val          (keyword #f "val"))
 (define t0-kw-name         (keyword #f "name"))
@@ -187,6 +189,11 @@
 (define t0-kw-pairs        (keyword #f "pairs"))
 (define t0-kw-source       (keyword #f "source"))
 (define t0-kw-eval-site    (keyword #f "eval-site"))
+(define t0-kw-expr         (keyword #f "expr"))
+(define t0-kw-catch-sym    (keyword #f "catch-sym"))
+(define t0-kw-catch-raw-sym (keyword #f "catch-raw-sym"))
+(define t0-kw-catch-body   (keyword #f "catch-body"))
+(define t0-kw-finally      (keyword #f "finally"))
 
 (define (t0-op->symbol op)
   (if (keyword-t? op)
@@ -1152,6 +1159,81 @@
         (lambda (frame) (ctor src))
         (lambda (frame) val))))
 
+(define (t0-compile-throw node cctx env next-slot max-box)
+  (let ((expr-fn (t0-compile-node (jolt-get node t0-kw-expr jolt-nil)
+                                  cctx env next-slot max-box #f #f)))
+    (lambda (frame) (jolt-throw (expr-fn frame)))))
+
+;; Fiber-safe, interrupt-masked finally matching backend_scheme.clj emit-finally-wind.
+;; `jolt-finally-in` MUST appear by name (eq?-checked by fibers.ss jolt-park-winders
+;; so fiber parking skips finally without running it prematurely).
+(define (t0-wrap-finally core-fn fin-fn)
+  (lambda (frame)
+    (let ((lv (virtual-register 7)))
+      (set-virtual-register! 7 (fx+ lv 1))
+      (jolt-wind-inline
+        jolt-finally-in
+        (begin
+          (set-virtual-register! 7 (fx- (virtual-register 7) 1))
+          (let ((r (core-fn frame)))
+            (set-virtual-register! 7 (fx+ (virtual-register 7) 1))
+            r))
+        (lambda ()
+          (when (fx>? (virtual-register 7) lv)
+            (set-virtual-register! 7 (fx- (virtual-register 7) 1)))
+          (fin-fn frame))))))
+
+;; Fiber-safe try/catch/finally matching backend_scheme.clj emit-try.
+;; Uses call/1cc + jolt-guard-body (never Scheme `guard`, which promotes one-shot
+;; continuations to multi-shot and breaks call/1cc and fiber parking).
+;; The try body runs non-tail whenever catch or finally is present.
+(define (t0-compile-try node cctx env next-slot max-box)
+  (let* ((catch-sym (jolt-get node t0-kw-catch-sym jolt-nil))
+         (has-catch? (string? catch-sym))
+         (fin-nd (jolt-get node t0-kw-finally jolt-nil))
+         (has-finally? (not (jolt-nil? fin-nd))))
+    (when (and (not (jolt-nil? catch-sym)) (not has-catch?))
+      (t0-punt! cctx 'unsupported-op 'try))
+    (let* ((body-fn (t0-compile-node (jolt-get node t0-kw-body jolt-nil)
+                                     cctx env next-slot max-box #f #f))
+           (core-fn
+            (if has-catch?
+                (let* ((raw-sym (jolt-get node t0-kw-catch-raw-sym jolt-nil))
+                       (has-raw? (string? raw-sym))
+                       (catch-slot next-slot)
+                       (raw-slot (and has-raw? (fx+ next-slot 1)))
+                       (catch-end (if has-raw? (fx+ next-slot 2) (fx+ next-slot 1)))
+                       (env1 (cons (cons catch-sym catch-slot) env))
+                       (env2 (if has-raw? (cons (cons raw-sym raw-slot) env1) env1)))
+                  (t0-bump-max! max-box catch-end)
+                  (let ((catch-fn (t0-compile-node (jolt-get node t0-kw-catch-body jolt-nil)
+                                                   cctx env2 catch-end max-box #f #f)))
+                    (if has-raw?
+                        (lambda (frame)
+                          (let ((gr (call/1cc (lambda (k) (jolt-guard-body k (body-fn frame))))))
+                            (if (jolt-caught? gr)
+                                (let ((raw (jolt-caught-val gr)))
+                                  (vector-set! frame catch-slot (jolt-unwrap-throw raw))
+                                  (vector-set! frame raw-slot raw)
+                                  (let ((r (catch-fn frame)))
+                                    (jolt-catch-complete!)
+                                    r))
+                                gr)))
+                        (lambda (frame)
+                          (let ((gr (call/1cc (lambda (k) (jolt-guard-body k (body-fn frame))))))
+                            (if (jolt-caught? gr)
+                                (let ((raw (jolt-caught-val gr)))
+                                  (vector-set! frame catch-slot (jolt-unwrap-throw raw))
+                                  (let ((r (catch-fn frame)))
+                                    (jolt-catch-complete!)
+                                    r))
+                                gr))))))
+                body-fn)))
+      (if has-finally?
+          (let ((fin-fn (t0-compile-node fin-nd cctx env next-slot max-box #f #f)))
+            (t0-wrap-finally core-fn fin-fn))
+          core-fn))))
+
 (define (t0-compile-node node cctx env next-slot max-box recur-target root-def?)
   (unless (pmap? node)
     (t0-punt! cctx 'unsupported-op 'unknown))
@@ -1192,6 +1274,8 @@
       ((eq? op t0-kw-inst)    (t0-compile-hoisted-sourced node jolt-inst-from-string))
       ((eq? op t0-kw-uuid)    (t0-compile-hoisted-sourced node jolt-uuid-from-string))
       ((eq? op t0-kw-bigdec)  (t0-compile-hoisted-sourced node jolt-bigdec-from-string))
+      ((eq? op t0-kw-throw)   (t0-compile-throw node cctx env next-slot max-box))
+      ((eq? op t0-kw-try)     (t0-compile-try node cctx env next-slot max-box))
       (else (t0-punt! cctx 'unsupported-op (t0-op->symbol op))))))
 
 ;; --- Tier-0 entry point -----------------------------------------------------
