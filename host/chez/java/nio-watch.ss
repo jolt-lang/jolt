@@ -90,7 +90,7 @@
 (define watch-max-events 512)
 (define (watch-closed!) (jolt-throw (jolt-host-throwable "java.nio.file.ClosedWatchServiceException" jolt-nil)))
 
-(define (new-watch-service . _)
+(define (new-watch-service fs)
   (make-jhost "watch-service"
               (make-watch-service-state (make-mutex) (jolt-make-cv) #t '()
                                         (make-hashtable equal-hash equal?) #f 0)))
