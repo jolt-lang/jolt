@@ -5081,7 +5081,7 @@
 ;; provider's primitives -- its bytes, its directory stream, its attributes --
 ;; the way the JDK's Files builds them on FileSystemProvider, so one
 ;; implementation serves every filesystem.
-;; A Charset; StandardCharsets' constants are their names here.
+;; A Charset, or a charset name.
 (define (nio-charset-arg? x) (or (string? x) (and (jhost? x) (string=? (jhost-tag x) "charset"))))
 (define (nio-charset-name args)
   (if (and (pair? args) (nio-charset-arg? (car args))) (string-charset-name args) "UTF-8"))
@@ -5527,8 +5527,19 @@
 (define (nio-files-same-file a b)
   (if (nio-foreign-pair? a b) #f (nio-files-provider-call "isSameFile" a b)))
 
+;; Files.write(path, lines, charset, options): the lines encoded with a reporting
+;; coder, as writeString encodes, then the provider's write of the bytes.
+(define (nio-files-write p data . args)
+  (if (and (pair? args) (nio-charset-arg? (car args)) (not (jolt-array? data)))
+      (let ((text (fold-left (lambda (acc ln) (string-append acc (jolt-str-render-one ln) "\n"))
+                             "" (seq->list (jolt-seq data)))))
+        (apply (nio-files-dispatcher "write") p
+               (na-bv->bytearray (charset-encode-report text (nio-charset-name args)))
+               (cdr args)))
+      (apply (nio-files-dispatcher "write") p data args)))
 (define nio-files-shared
-  (list (cons "readString" nio-files-read-string)
+  (list (cons "write" nio-files-write)
+        (cons "readString" nio-files-read-string)
         (cons "readAllLines" nio-files-read-all-lines)
         (cons "lines" nio-files-lines)
         (cons "newBufferedReader" nio-files-buffered-reader)
