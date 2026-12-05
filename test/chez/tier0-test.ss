@@ -763,6 +763,226 @@
                         (if (eq? r 'interrupted) (+ interrupted 1) interrupted)
                         (not ok-tick)))))))))
 
+  ;; --- Interop: .method, .-field, Class/static, Class., set-field, deftype/defrecord/reify ---
+  (check-same "interop .method: 0, 1, 2, 3 args on String/StringBuilder/File"
+              "(let [sb (StringBuilder. \"hi\")
+                     f (java.io.File. \".\")]
+                 [(.length \"hello\")
+                  (.charAt \"hello\" 1)
+                  (.substring \"hello\" 1 4)
+                  (.indexOf \"ababa\" \"ba\" 2)
+                  (.toString (.append (.append sb \"!\") 42))
+                  (.isDirectory f)
+                  (>= (count (.listFiles f)) 1)
+                  (.toString (doto (java.util.ArrayList.) (.add 10) (.add 20)))])")
+  (check-same "interop Class/static: fields, 0..3+ args, overloads (:entry), Character preds"
+              "[Long/MAX_VALUE
+                Long/MIN_VALUE
+                Math/PI
+                (Math/sqrt 9.0)
+                (Math/pow 2.0 10.0)
+                (Math/abs -42)
+                (Math/abs (long -42))
+                (Math/abs -3.5)
+                (Math/max 10 20)
+                (Long/parseLong \"ff\" 16)
+                (Long/valueOf \"7\" 8)
+                (String/valueOf (char-array \"abc\") 1 2)
+                (String/join \",\" [\"a\" \"b\" \"c\"])
+                (Character/isDigit \\7)
+                (Character/isDigit \\a)
+                (try (String/valueOf nil) (catch NullPointerException _ :npe))]")
+  (check-same "interop Class.: host ctors (0, 1, 2 args)"
+              "[(.toString (StringBuilder.))
+                (.toString (StringBuilder. \"init\"))
+                (ex-message (Exception. \"boom\"))
+                (.getName (java.io.File. \".\"))
+                (count (java.util.ArrayList. [1 2 3]))
+                (= java.lang.Character (class (Character. \\z)))]")
+
+  ;; defprotocol + defrecord + deftype (mutable fields, __deftype-slot*, >3 arg method) + reify
+  (with-tier0 "1"
+    (lambda ()
+      (t0-stats-reset!)
+      (jolt-compile-eval "(defprotocol T0Proto (t0-val [this]) (t0-add4 [this a b c d]))" "user")
+      (jolt-compile-eval "(defrecord T0Rec [x y] T0Proto (t0-val [this] (+ x y)) (t0-add4 [this a b c d] (+ x y a b c d)))" "user")
+      (jolt-compile-eval "(deftype T0Mut [^:unsynchronized-mutable n ^:volatile-mutable ^double d imm]
+                            T0Proto
+                            (t0-val [this] [n d imm])
+                            (t0-add4 [this a b c d2]
+                              (set! n (+ n a b))
+                              (set! d (+ d c d2))
+                              [n d imm]))" "user")
+      (ok "defprotocol/defrecord/deftype definitions executed on Tier-0 (0 punts)"
+          (= 0 (stat-ref (jolt-tier0-stats) 'punted)))))
+  (check-same "interop defrecord: positional ctor, .-field, protocol dispatch, .method (>3 args)"
+              "(let [r (T0Rec. 3 4)]
+                 [(.-x r) (.-y r) (t0-val r) (.t0-val r)
+                  (t0-add4 r 1 2 3 4) (.t0-add4 r 10 20 30 40)])")
+  (check-same "interop deftype mutable fields: __deftype-slot*, set! inside method, (set! (.-field x) v) + ^double coercion"
+              "(let [m (T0Mut. 1 2.5 :tag)]
+                 (let [s0 [(.-n m) (.-d m) (.-imm m) (t0-val m)]
+                       s1 (.t0-add4 m 2 3 1 4)
+                       r1 (set! (.-n m) 99)
+                       r2 (set! (.-d m) 7)]
+                   [s0 s1 r1 r2 (class (.-d m)) (t0-val m)]))")
+  (check-same-error "interop set-field: unknown field throws IAE"
+                    "(let [m (T0Mut. 1 2.0 :k)] (set! (.-nope m) 5))"
+                    "IllegalArgumentException")
+  (check-same-error "interop set-field: non-record throws IAE"
+                    "(set! (.-x 42) 5)"
+                    "IllegalArgumentException")
+  ;; reify creation uses :load-time-value (owned by jolt-66); exercise protocol & .method calls on Tier-0
+  (jolt-compile-eval "(def t0-reify-obj (reify T0Proto (t0-val [this] :from-reify) (t0-add4 [this a b c d] (+ a b c d))))" "user")
+  (check-same "interop reify: protocol dispatch and .method (0 and >3 args) execute on Tier-0"
+              "[(t0-val t0-reify-obj) (.t0-val t0-reify-obj)
+                (t0-add4 t0-reify-obj 1 2 3 4) (.t0-add4 t0-reify-obj 5 6 7 8)]")
+
+  ;; --- :arg-casts: exception class, resolved vs reflective wording, left-to-right eval order ---
+  (check-same "arg-casts: strings, Throwables, primitives (int/long/char/double), primitive & ref arrays"
+              "(let [msg (fn [f] (try (f) :ok (catch Throwable t [(.getName (class t)) (ex-message t)])))
+                     untyped (fn [o x] (.setLevel o x))]
+                 [(msg #(.compareTo \"a\" 1))
+                  (msg #(let [e (Exception. \"o\")] (.addSuppressed e \"s\")))
+                  (msg #(let [^Exception e nil] (.addSuppressed e \"s\")))
+                  (msg #(let [d (java.util.zip.Deflater.)] (.setLevel d \"a\")))
+                  (msg #(untyped (java.util.zip.Deflater.) \"a\"))
+                  (msg #(let [d (java.util.zip.Deflater.)] (.setLevel d 3000000000)))
+                  (msg #(let [d (java.util.zip.Deflater.)] (.setLevel d 1e30)))
+                  (msg #(let [e (java.util.zip.ZipEntry. \"a\")] (.setTime e \"x\")))
+                  (msg #(let [e (java.util.zip.ZipEntry. \"a\")] (.setTime e 1e30)))
+                  (msg #(Character/valueOf \"a\"))
+                  (msg #(Character/valueOf nil))
+                  (msg #(Math/sqrt \"a\"))
+                  (msg #(let [e (java.util.zip.ZipEntry. \"a\")] (.setExtra e \"bad\")))
+                  (msg #(String/copyValueOf \"bad\"))
+                  (msg #(let [^\"[Ljava.lang.CharSequence;\" a (into-array Long [1])] (String/join \",\" a)))])")
+  (check-same "arg-casts: left-to-right eval and cast order on :host-call and :host-static"
+              "[(let [log (atom [])]
+                  (try
+                    (.update (do (swap! log conj :recv) (java.util.zip.CRC32.))
+                             (do (swap! log conj :a0) \"bad\")
+                             (do (swap! log conj :a1) \"bad2\")
+                             (do (swap! log conj :a2) 1))
+                    (catch ClassCastException e [@log (ex-message e)])))
+                (let [log (atom [])]
+                  (try
+                    (.update (do (swap! log conj :recv) (java.util.zip.CRC32.))
+                             (do (swap! log conj :a0) (byte-array 3))
+                             (do (swap! log conj :a1) \"bad\")
+                             (do (swap! log conj :a2) 1))
+                    (catch ClassCastException e [@log (ex-message e)])))
+                (let [log (atom [])]
+                  (try
+                    (Long/parseLong 123 (do (swap! log conj :a1) \"bad\"))
+                    (catch ClassCastException e [@log (ex-message e)])))]")
+  ;; Verify all 8 primitive array kind casts ([B [I [J [D [F [C [S [Z) in t0-arg-caster
+  (let ((pairs (list (cons "[B" (jolt-compile-eval "(byte-array 1)" "user"))
+                     (cons "[I" (jolt-compile-eval "(int-array 1)" "user"))
+                     (cons "[J" (jolt-compile-eval "(long-array 1)" "user"))
+                     (cons "[D" (jolt-compile-eval "(double-array 1)" "user"))
+                     (cons "[F" (jolt-compile-eval "(float-array 1)" "user"))
+                     (cons "[C" (jolt-compile-eval "(char-array 1)" "user"))
+                     (cons "[S" (jolt-compile-eval "(short-array 1)" "user"))
+                     (cons "[Z" (jolt-compile-eval "(boolean-array 1)" "user")))))
+    (for-each
+      (lambda (pr)
+        (let* ((tag (car pr))
+               (arr (cdr pr))
+               (cf  (t0-arg-caster tag))
+               (bad (guard (e (#t (jolt-class-name (jolt-unwrap-throw e))))
+                      (cf "not-an-array") 'no-throw)))
+          (ok (string-append "arg-casts primitive array " tag ": accepts matching, nil, rejects String with CCE")
+              (and (procedure? cf)
+                   (eq? arr (cf arr))
+                   (jolt-nil? (cf jolt-nil))
+                   (equal? "java.lang.ClassCastException" bad)))))
+      pairs))
+
+  ;; --- :nhints, :ret-nhint, :dcast, :coerce, and fixnum-literal :loop overflow ---
+  (check-same "fn :nhints: ^long and ^double param coercions, mixed widening, bignum long->double"
+              "[((fn [^long x] (+ x 1)) 41)
+                ((fn [^long x] x) 3.9)
+                ((fn [^double x] (+ x 1)) 3)
+                ((fn [^double x ^long y] (+ x y)) 1.5 (bit-shift-left 1 62))
+                (try ((fn [^long x] x) 1e30) (catch IllegalArgumentException e [:iae (ex-message e)]))
+                (try ((fn [^long x] x) \\a) (catch ClassCastException _ :cce))
+                (try ((fn [^long x] x) nil) (catch NullPointerException _ :npe))
+                (try ((fn [^double x] x) \"s\") (catch ClassCastException _ :cce))]")
+  (check-same "fn :ret-nhint: ^long return wraps/saturates (jolt->fx-ret), ^double widens, deep recur O(1) stack"
+              "[((fn ^long [x] x) 18446744073709551616N)
+                ((fn ^long [x] x) ##Inf)
+                ((fn ^long [x] x) ##NaN)
+                ((fn ^long [x] x) 3.9)
+                ((fn ^double [x] x) 3)
+                (try ((fn ^double [x] x) \"s\") (catch ClassCastException _ :cce))
+                ((fn ^long [n acc] (if (zero? n) acc (recur (dec n) (+ acc n)))) 10000 0)]")
+  (check-same "local :dcast: ^double/^long let locals unbox on arithmetic, preserve boxed value elsewhere"
+              "[(let [^double x (first [2])] [(class x) (identity x) (* x x)])
+                (let [^long x (first [2.5])] [(class x) (identity x) (* x x)])
+                (try (let [^long x (first [\"s\"])] (+ x 1)) (catch ClassCastException _ :cce))]")
+  (check-same "coerce: checked/unchecked casts, :fl-prim vs boxed, overflow errors"
+              "(let [msg (fn [f] (try (f) (catch Throwable t [(.getName (class t)) (ex-message t)])))]
+                 [(long \\a) (long ##NaN) (double 3) (class (float 1.5))
+                  (unchecked-long 18446744073709551616N)
+                  (unchecked-int 2147483648)
+                  (msg #(long 1e30))
+                  (msg #(int 2147483648))
+                  (msg #(int 2.5e9))
+                  (msg #(int (identity 2.5e9)))
+                  (msg #(short 40000))
+                  (msg #(byte 200))
+                  (msg #(char -1))])")
+  (check-same "loop fixnum-literal overflow & BigInt demotion parity"
+              "[(try (loop [i 1] (if (> i 0) (recur (* i 2)) i))
+                  (catch ArithmeticException e [:overflow (ex-message e)]))
+                (try (loop [i 1152921504606846975] (if (> i 0) (recur (* i 10)) i))
+                  (catch ArithmeticException e [:overflow (ex-message e)]))
+                (try (loop [i (+ 1 2)] (if (> i 0) (recur (* i 2)) i))
+                  (catch ArithmeticException e [:overflow (ex-message e)]))
+                (loop [i 1 n 0] (if (< n 2) (recur (* i 10000000000000000000N) (inc n)) i))]")
+  (check-same "hinted array ops: ^doubles, ^floats, ^longs, ^bytes, aclone nil throws NPE"
+              "(let [da (double-array [1.0 2.0 3.0])
+                     fa (float-array [1.5 2.5])
+                     ba (byte-array [1 2])]
+                 [((fn [^doubles a] (aset a 1 9.5) (+ (aget a 0) (aget a 1) (alength a))) da)
+                  ((fn [^floats a] (aset a 0 3.5) [(class (aget a 0)) (+ (aget a 0) 1.0)]) fa)
+                  ((fn [^bytes a] (aset a 0 255) (aget a 0)) ba)
+                  (try ((fn [^doubles a] (aclone a)) nil) (catch NullPointerException _ :npe))
+                  (try ((fn [^doubles a] 1) \"not-arr\") (catch ClassCastException _ :cce))])")
+
+  ;; --- Core-op registry lowering & with-redefs parity ---
+  (jolt-compile-eval "(defn t0-ordinary-fn [x] (+ x 10))" "user")
+  (check-same "with-redefs parity: op-registry core ops ignore redef, ordinary vars honor redef"
+              "[(with-redefs [+ (fn [a b] (* a b))] [(+ 2 3) (apply + [2 3])])
+                (with-redefs [keys (fn [_] :redefd)] [(keys {:a 1}) ((identity keys) {:a 1})])
+                (with-redefs [zero? (fn [_] :redefd)] (zero? 0))
+                (with-redefs [str (fn [& xs] :redefd-str)] (str \"a\" \"b\"))
+                (with-redefs [t0-ordinary-fn (fn [x] (* x 100))] (t0-ordinary-fn 3))
+                (with-redefs [find (fn [_ _] :redefd-find)]
+                  [(find {:a 1} :a) (apply find [{:a 1} :a])])]")
+  (check-same "core-op parity regressions: keys/vals, peek/pop, zero?/pos?, hash-map, reduce-kv, division/##Inf"
+              "(let [err (fn [f] (try (f) (catch Throwable t [(.getName (class t)) (ex-message t)])))]
+                 [(zero? 0M)
+                  (err #(zero? nil))
+                  (err #(pos? false))
+                  (err #(keys [\"ab\"]))
+                  (err #(peek (cons 1 (list 2))))
+                  (err #(pop (cons 1 (list 2))))
+                  (err #(peek #{1 2}))
+                  (meta (pop (with-meta '(1) {:k 9})))
+                  (= clojure.lang.APersistentMap$KeySeq (class (keys {:a 1})))
+                  (= clojure.lang.APersistentMap$ValSeq (class (vals {:a 1})))
+                  (= clojure.lang.PersistentHashMap (class (hash-map :a 1 :b 2)))
+                  (reduce-kv (fn [_ k _] (reduced [:k k])) (reduced 0) (hash-map :a 1))
+                  (/ 1.0 0.0)
+                  (/ -1.0 0.0)
+                  (Double/isNaN (/ 0.0 0.0))
+                  (Double/isInfinite ##Inf)
+                  (/ 1.0 (identity 0.0))
+                  (err #(/ (identity 1.0) (identity 0.0)))
+                  (err #(quot 1 0))])")
+
   ;; --- Whole-form punt: zero side effects & clean fallback ---
   (with-tier0 "1"
     (lambda ()
@@ -776,14 +996,7 @@
         (ok "punt side-effect freedom: pre-punt swap! ran exactly once" (equal? 1 cnt))
         (ok "punt side-effect freedom: whole form punted (0 executed, 1 punted)"
             (and (= 0 (stat-ref s 'executed)) (= 1 (stat-ref s 'punted))))
-        (ok "punt side-effect freedom: recorded letrec op punt" (= 1 (op-count s 'letrec))))
-
-      ;; fn with :nhints punts cleanly until jolt-65
-      (t0-stats-reset!)
-      (let* ((r (jolt-compile-eval "((fn [^long x] (+ x 1)) 41)" "user"))
-             (s (jolt-tier0-stats)))
-        (ok "fn-nhint punt: result matches compiled (42)" (equal? 42 r))
-        (ok "fn-nhint punt: recorded fn-nhint op punt" (= 1 (op-count s 'fn-nhint))))))
+        (ok "punt side-effect freedom: recorded letrec op punt" (= 1 (op-count s 'letrec))))))
 
   (printf "tier0: ~a checks, ~a failure(s)\n" total fails)
   (unless (= fails 0) (exit 1)))
@@ -791,12 +1004,14 @@
 ;; ============================================================================
 ;; 2. Corpus punt-census mode (--census or JOLT_TIER0_CENSUS=1)
 ;; ============================================================================
+;; Compares Tier-0 (JOLT_TIER0=1) directly against compiled mode (JOLT_TIER0=0)
+;; on every non-blocking corpus row (both value rows and :throws rows).
 (define (run-corpus-census!)
   (define corpus (jolt-read-string (slurp-file "test/chez/corpus.edn")))
   (define kw-label    (keyword #f "label"))
   (define kw-actual   (keyword #f "actual"))
-  (define kw-expected (keyword #f "expected"))
   (define kw-throws   (keyword #f "throws"))
+  (define ex-msg-fn   (var-deref "clojure.core" "ex-message"))
   (define skip-blocking
     (let ((h (make-hashtable string-hash string=?)))
       (for-each (lambda (l) (hashtable-set! h l #t))
@@ -805,20 +1020,29 @@
                   "cancel an in-flight future returns true"
                   "future-cancelled? after cancel"))
       h))
-  (define known-fail
-    (let ((h (make-hashtable string-hash string=?)))
-      (for-each (lambda (l) (hashtable-set! h l #t))
-                '("getMessage on a thrown string"
-                  "close on throw" "macroexpand-1"
-                  "bean is the map" "proxy resolves nil"
-                  "transient vector" "transient map"
-                  "atom override fires nested"
-                  "reader conditional" "reader cond :jolt" "reader cond no match"
-                  "reader cond splice" "reader cond splice no match"
-                  "nil nested" "bool nested"
-                  "double and float reject a char; the integer casts take its code point"
-                  "no param vector"))
-      h))
+  (define (capture-eval src)
+    (guard (e (#t (let* ((u (jolt-unwrap-throw e))
+                         (cls (guard (_ (#t "?")) (jolt-class-name u)))
+                         (msg (guard (_ (#t (jolt-pr-str u)))
+                                (let ((m (jolt-invoke ex-msg-fn u)))
+                                  (if (jolt-nil? m) "" m)))))
+                    (list 'err cls msg))))
+      (let* ((v (jolt-compile-eval src "user"))
+             (s (guard (_ (#t "<unprintable>")) (jolt-pr-str v))))
+        (list 'ok v s))))
+  (define (results-match? a b)
+    (cond
+      ((and (eq? (car a) 'ok) (eq? (car b) 'ok))
+       (guard (_ (#t (equal? (caddr a) (caddr b))))
+         (jolt= (cadr a) (cadr b))))
+      ((and (eq? (car a) 'err) (eq? (car b) 'err))
+       (and (equal? (cadr a) (cadr b))
+            (equal? (caddr a) (caddr b))))
+      (else #f)))
+  (define (fmt-result r)
+    (if (eq? (car r) 'ok)
+        (caddr r)
+        (string-append "ERR " (cadr r) " | " (caddr r))))
 
   ;; World snapshot/reset matching host/chez/run-corpus.ss
   (define zj-base (let ((h (make-hashtable string-hash string=?)))
@@ -861,36 +1085,27 @@
          (cases-run 0)
          (t0-diverged '()))
     (t0-stats-reset!)
-    (with-tier0 "1"
-      (lambda ()
-        (let loop ((i 0))
-          (when (< i nc)
-            (let* ((row (pvec-nth-d corpus i jolt-nil))
-                   (label (jolt-get row kw-label))
-                   (ev-src (jolt-get row kw-expected))
-                   (av-src (jolt-get row kw-actual)))
-              (unless (or (jolt-truthy? (jolt-get row kw-throws))
-                          (hashtable-ref skip-blocking label #f))
-                (set! cases-run (+ cases-run 1))
+    (let loop ((i 0))
+      (when (< i nc)
+        (let* ((row (pvec-nth-d corpus i jolt-nil))
+               (label (jolt-get row kw-label))
+               (throws? (jolt-truthy? (jolt-get row kw-throws)))
+               (av-src (jolt-get row kw-actual)))
+          (unless (hashtable-ref skip-blocking label #f)
+            (set! cases-run (+ cases-run 1))
+            (zj-reset!)
+            (let* ((before-exec (stat-ref (jolt-tier0-stats) 'executed))
+                   (got (with-tier0 "1" (lambda () (capture-eval av-src))))
+                   (after-exec (stat-ref (jolt-tier0-stats) 'executed)))
+              (when (> after-exec before-exec)
                 (zj-reset!)
-                (let* ((before-exec (stat-ref (jolt-tier0-stats) 'executed))
-                       (got (guard (e (#t (cons 'err e)))
-                              (cons 'ok (jolt-compile-eval av-src "user"))))
-                       (after-exec (stat-ref (jolt-tier0-stats) 'executed)))
-                  (when (and (> after-exec before-exec)
-                             (not (hashtable-ref known-fail label #f)))
-                    (let ((exp (with-tier0 "0"
-                                 (lambda ()
-                                   (guard (e (#t (cons 'err e)))
-                                     (cons 'ok (jolt-compile-eval ev-src "user")))))))
-                      (when (eq? (car exp) 'ok)
-                        (unless (and (eq? (car got) 'ok) (jolt= (cdr got) (cdr exp)))
-                          (set! t0-diverged
-                                (cons (list label
-                                            (if (eq? (car got) 'ok) (jolt-pr-str (cdr got)) (cdr got))
-                                            (jolt-pr-str (cdr exp)))
-                                      t0-diverged)))))))))
-            (loop (+ i stride))))))
+                (let ((cmp (with-tier0 "0" (lambda () (capture-eval av-src)))))
+                  (unless (results-match? got cmp)
+                    (set! t0-diverged
+                          (cons (list label (if throws? 'throws 'value)
+                                      (fmt-result got) (fmt-result cmp))
+                                t0-diverged))))))))
+        (loop (+ i stride))))
     (let* ((s (jolt-tier0-stats))
            (att (stat-ref s 'attempts))
            (exe (stat-ref s 'executed))
@@ -910,7 +1125,8 @@
       (when (and (member "--strict" args) (not (null? t0-diverged)))
         (printf "FAIL: ~a corpus case(s) diverged under Tier-0:\n" (length t0-diverged))
         (for-each (lambda (d)
-                    (printf "  [~a]\n    got: ~s\n    exp: ~s\n" (car d) (cadr d) (caddr d)))
+                    (printf "  [~a] (~a)\n    t0:  ~a\n    cmp: ~a\n"
+                            (car d) (cadr d) (caddr d) (cadddr d)))
                   (reverse t0-diverged))
         (exit 1)))))
 
