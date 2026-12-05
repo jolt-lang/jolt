@@ -707,6 +707,7 @@
                  [(jolt.fibers/join f) *t0-dyn-a*])")
   (check-same "fiber park between call-cc capture and escape inside try/finally"
               "(let [log (atom [])
+                     entered (promise)
                      gate (promise)
                      f (jolt.fibers/spawn
                          (fn []
@@ -715,12 +716,20 @@
                                (fn [esc]
                                  (try
                                    (swap! log conj :park)
+                                   (deliver entered true)
                                    (let [v @gate]
                                      (esc [:escaped v]))
                                    (finally (swap! log conj :inner-fin)))))
                              (finally (swap! log conj :outer-fin)))))]
-                 (deliver gate :resumed)
-                 [(jolt.fibers/join f) @log])")
+                 @entered
+                 (loop [i 0]
+                   (when (and (< i 500) (not= :parked (jolt.fibers/state f)))
+                     (deref (promise) 1 nil)
+                     (recur (inc i))))
+                 (let [mid-state (jolt.fibers/state f)
+                       mid-log @log]
+                   (deliver gate :resumed)
+                   [mid-state mid-log (jolt.fibers/join f) @log]))")
 
   ;; Interrupt-masking edge check on Tier-0 binding (try/finally):
   ;; sweeping run-interruptible across ticks must interrupt at least once and
