@@ -79,6 +79,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   world goes from 35.4MB to 33.8MB of static image, 44MB to 43MB resident, and
   10.4MB to 9.9MB of binary.
 
+- **`frequencies` counts in one pass.** It was the JVM's form: a `reduce` that
+  does a `get` and an `assoc!` on a transient map per element, so each element
+  hashed its key twice, walked the trie twice and allocated a fresh entry pair.
+  It is now a host primitive that hashes and descends once per element and adds
+  to the count in the transient's own entry pair. A vector or a chunked seq is
+  walked a leaf at a time. `(frequencies (map #(mod % 1000) (range 1000000)))`
+  goes from 116ms to 29ms. The transient paths under it are shorter for other
+  callers too: `get` on a transient is answered ahead of the registered `get`
+  arms, `assoc!` with one or two key/value pairs builds no rest list, and a
+  write to a key the transient already holds overwrites its entry pair instead
+  of allocating a new one. `bench/transients` runs in 0.9x the time.
+
 ## [0.8.33] - 2026-12-04
 
 `go` blocks run on fibers by default, so a parked go no longer holds an OS

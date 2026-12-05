@@ -1064,11 +1064,13 @@
                    ((pvec? c) (pvec-ref-or c k (pvec-get c k jolt-nil)))
                    ((string? c) (string-ref-or c k (jolt-get-base c k jolt-nil)))
                    ((jolt-array? c) (ja-get c k jolt-nil))
+                   ((jolt-transient? c) (t-get c k jolt-nil))
                    (else (%na-get c k))))
     ((c k d) (cond ((pmap? c) (pmap-fast-get c k d))
                    ((pvec? c) (pvec-ref-or c k (pvec-get c k d)))
                    ((string? c) (string-ref-or c k (jolt-get-base c k d)))
                    ((jolt-array? c) (ja-get c k d))
+                   ((jolt-transient? c) (t-get c k d))
                    (else (%na-get c k d))))))
 ;; get on an array is RT.getFrom's: any Number key, by intValue; anything else
 ;; is the default.

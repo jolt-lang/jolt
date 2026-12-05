@@ -45,9 +45,8 @@
 ;; TransientArrayMap -> TransientHashMap. Deciding lazily at persistent! from
 ;; the final count instead let a transient that grew past the limit and shrank
 ;; back come down an array map, where the JVM gives a hash map.
-(define-record-type jolt-transient
-  (fields kind (mutable buf) (mutable n) (mutable active) (mutable ord))
-  (nongenerative jolt-transient-v3))
+;; The jolt-transient record (jolt-transient-v3) is defined in values.ss so
+;; jolt-transient? is open-coded in collections.ss and seq.ss.
 
 (define tvec-min-cap 8)
 ;; A few compact copies avoid expanding and freezing a 32-slot spine for short
@@ -424,21 +423,45 @@
 
 ;; assoc! is variadic. JVM: a complete first key/val pair present (>=3 kvs) with a
 ;; trailing lone key fills nil; a lone key alone (1 kv) is a wrong-arity throw.
+;; Fast fixed clauses for 3-arg (assoc! t k v) and 5-arg (assoc! t k1 v1 k2 v2)
+;; avoid rest-list allocation and length/assoc-pad checks on the hot path.
 (define (assoc-pad kvs) (if (and (>= (length kvs) 3) (odd? (length kvs))) (append kvs (list jolt-nil)) kvs))
-(define (jolt-assoc! t . kvs0)
+(define (jolt-assoc-one! t k v)
   (cond
-    ((jrec-trans-method t "assoc")
-     => (lambda (m) (let lp ((xs (assoc-pad kvs0)))
-                      (if (null? xs) t (begin (jolt-invoke m t (car xs) (cadr xs)) (lp (cddr xs)))))))
-    (else
-  (jolt-trans-check t "assoc!")
-  (let ((kvs (assoc-pad kvs0)))
-    (when (odd? (length kvs)) (throw-jvm (quote IllegalArgumentException) "assoc!: no value supplied for key"))
-    (case (jolt-transient-kind t)
-      ((map) (let lp ((xs kvs)) (unless (null? xs) (tmap-put! t (car xs) (cadr xs)) (lp (cddr xs)))))
-      ((vec) (let lp ((xs kvs)) (unless (null? xs) (tvec-assoc1! t (car xs) (cadr xs)) (lp (cddr xs)))))
-      (else (jolt-transient-buf-set! t (apply jolt-assoc (jolt-transient-buf t) kvs)))))
-  t)))
+    ((jolt-transient? t)
+     (unless (jolt-transient-active t)
+       (jolt-throw (jolt-host-throwable "java.lang.IllegalAccessError"
+                     "assoc!: transient used after persistent!")))
+     (case (jolt-transient-kind t)
+       ((map) (tmap-put! t k v))
+       ((vec) (tvec-assoc1! t k v))
+       (else (jolt-transient-buf-set! t (jolt-assoc (jolt-transient-buf t) k v))))
+     t)
+    ((jrec-trans-method t "assoc") => (lambda (m) (jolt-invoke m t k v)))
+    (else (jolt-trans-check t "assoc!") t)))
+(define jolt-assoc!
+  (case-lambda
+    ((t k v) (jolt-assoc-one! t k v))
+    ((t k1 v1 k2 v2) (jolt-assoc-one! (jolt-assoc-one! t k1 v1) k2 v2))
+    ((t . kvs0)
+     (cond
+       ((jrec-trans-method t "assoc")
+        => (lambda (m)
+             (let ((kvs (assoc-pad kvs0)))
+               (when (odd? (length kvs))
+                 (throw-jvm (quote IllegalArgumentException) "assoc!: no value supplied for key"))
+               (let lp ((acc t) (xs kvs))
+                 (if (null? xs) acc (lp (jolt-invoke m acc (car xs) (cadr xs)) (cddr xs)))))))
+       (else
+        (jolt-trans-check t "assoc!")
+        (let ((kvs (assoc-pad kvs0)))
+          (when (odd? (length kvs))
+            (throw-jvm (quote IllegalArgumentException) "assoc!: no value supplied for key"))
+          (case (jolt-transient-kind t)
+            ((map) (let lp ((xs kvs)) (unless (null? xs) (tmap-put! t (car xs) (cadr xs)) (lp (cddr xs)))))
+            ((vec) (let lp ((xs kvs)) (unless (null? xs) (tvec-assoc1! t (car xs) (cadr xs)) (lp (cddr xs)))))
+            (else (jolt-transient-buf-set! t (apply jolt-assoc (jolt-transient-buf t) kvs)))))
+        t)))))
 (define (jolt-dissoc! t . ks)
   (cond
     ((jrec-trans-method t "without")
@@ -527,11 +550,136 @@
     ((set) (not (eq? t-absent (thash-get t k t-absent))))
     (else (%prev-jolt-contains? (jolt-transient-buf t) k))))
 
-;; Redefine the native get/count/contains?/nth (captured first) so the existing
-;; emit lowerings unwrap a transient; non-transients are untouched.
-;; count/contains?/nth wrappers are collapsed into records.ss (loaded later) —
-;; only the get-arm registration lives here.
-(register-get-arm! jolt-transient? (lambda (coll k d) (t-get coll k d)))
+;; jolt-get handles jolt-transient? directly in collections.ss (jolt-get-dispatch)
+;; and java/natives-array.ss, so no get-arm registration is needed here.
+;; count/contains?/nth wrappers live in records-coll.ss (loaded later).
+
+;; --- single-pass native frequencies ------------------------------------------
+;; Counts occurrences of each distinct item in coll into a fresh transient map
+;; (array mode up to array-map-limit entries, one-way promotion to editable HAMT)
+;; with a single hash and HAMT descent per element, incrementing owned entry
+;; pairs in place, and walking pvec leaves / chunked seqs directly.
+(define (tmap-freq-inc! t k)
+  (let ((buf (jolt-transient-buf t)))
+    (if (enode? buf)
+        (when (enode-inc! buf 0 (key-hash k) k) (thash-count-add! t 1))
+        (let* ((n (jolt-transient-n t)) (len (fx* 2 n))
+               (i (amap-index buf len k)))
+          (cond
+            ((fx>=? i 0)
+             (let ((vslot (sa-ufx+ i 1)))
+               (sa-uvector-set! buf vslot (freq-count-inc (sa-uvector-ref buf vslot)))))
+            ((fx<? len (vector-length buf))
+             (sa-uvector-set! buf len k)
+             (sa-uvector-set! buf (sa-ufx+ len 1) 1)
+             (jolt-transient-n-set! t (fx+ n 1)))
+            (else
+             (tmap-promote! t)
+             (when (enode-inc! (jolt-transient-buf t) 0 (key-hash k) k)
+               (thash-count-add! t 1))))))))
+
+(define (freq-leaf! t leaf off end)
+  (let ((buf (jolt-transient-buf t)))
+    (if (enode? buf)
+        (let inner ((j off) (added 0))
+          (if (sa-ufx>=? j end)
+              (unless (fx=? added 0) (thash-count-add! t added))
+              (let ((k (sa-uvector-ref leaf j)))
+                (if (enode-inc! buf 0 (key-hash k) k)
+                    (inner (sa-ufx+ j 1) (sa-ufx+ added 1))
+                    (inner (sa-ufx+ j 1) added)))))
+        (let inner ((j off))
+          (unless (sa-ufx>=? j end)
+            (tmap-freq-inc! t (sa-uvector-ref leaf j))
+            (let ((nbuf (jolt-transient-buf t)))
+              (if (enode? nbuf)
+                  (let hash-tail ((j2 (sa-ufx+ j 1)) (added 0))
+                    (if (sa-ufx>=? j2 end)
+                        (unless (fx=? added 0) (thash-count-add! t added))
+                        (let ((k2 (sa-uvector-ref leaf j2)))
+                          (if (enode-inc! nbuf 0 (key-hash k2) k2)
+                              (hash-tail (sa-ufx+ j2 1) (sa-ufx+ added 1))
+                              (hash-tail (sa-ufx+ j2 1) added)))))
+                  (inner (sa-ufx+ j 1)))))))))
+
+(define (freq-pvec! t v start n)
+  (let ((tail (pvec-tail v)))
+    (if (fx=? n (vector-length tail))
+        (freq-leaf! t tail start n)
+        (let outer ((i start))
+          (when (fx<? i n)
+            (let-values (((leaf off) (pv-leaf-for v i)))
+              (let ((run (fxmin (fx- n i) (fx- (vector-length leaf) off))))
+                (freq-leaf! t leaf off (fx+ off run))
+                (outer (fx+ i run)))))))))
+
+(define (jolt-frequencies coll)
+  (if (jolt-nil? coll)
+      (fresh-empty-pmap)
+      (let ((t (jolt-transient-new empty-pmap)))
+        (cond
+          ((pvec? coll)
+           (freq-pvec! t coll 0 (pvec-cnt coll))
+           (jolt-persistent! t))
+          ((string? coll)
+           (let ((n (string-length coll)))
+             (let loop ((i 0))
+               (when (fx<? i n)
+                 (tmap-freq-inc! t (sa-ustring-ref coll i))
+                 (loop (fx+ i 1)))))
+           (jolt-persistent! t))
+          ((and (jrec? coll) (jrec-plain? coll))
+           (let loop ((xs (jrec-plain-entries coll)))
+             (unless (null? xs)
+               (tmap-freq-inc! t (car xs))
+               (loop (cdr xs))))
+           (jolt-persistent! t))
+          ((iface-method coll "reduce" 3)
+           => (lambda (m)
+                (let ((res (jolt-invoke m coll
+                             (lambda (acc x)
+                               (if (eq? acc t)
+                                   (begin
+                                     (unless (jolt-transient-active t)
+                                       (jolt-throw (jolt-host-throwable "java.lang.IllegalAccessError"
+                                                     "assoc!: transient used after persistent!")))
+                                     (tmap-freq-inc! t x)
+                                     t)
+                                   (jolt-assoc! acc x (jolt-n-inc (jolt-get acc x 0)))))
+                             t)))
+                  (jolt-persistent! res))))
+          ((and jolt-reduce-iter-hook (jolt-reduce-iter-hook coll))
+           => (lambda (step)
+                (let loop ()
+                  (let ((x (step)))
+                    (unless (eq? x reduce-iter-done)
+                      (tmap-freq-inc! t x)
+                      (loop))))
+                (jolt-persistent! t)))
+          ((and jolt-reduce-elems-hook (jolt-reduce-elems-hook coll))
+           => (lambda (xs)
+                (let loop ((xs xs))
+                  (unless (null? xs)
+                    (tmap-freq-inc! t (car xs))
+                    (loop (cdr xs))))
+                (jolt-persistent! t)))
+          (else
+           (let loop ((s (jolt-seq coll)))
+             (cond
+               ((jolt-nil? s) (jolt-persistent! t))
+               ((and (cseq? s) (cseq-cvec s))
+                (let ((cv (cseq-cvec s)))
+                  (freq-pvec! t cv (cseq-ci s) (pvec-cnt cv))
+                  (let ((cr (cseq-crest s)))
+                    (if cr (loop (jolt-seq cr)) (jolt-persistent! t)))))
+               ((array-cells-kind? (cseq-kind s))
+                (array-cells-reduce (lambda (acc x) (tmap-freq-inc! t x) acc) t (cseq-head s) (cseqn-cnt s))
+                (jolt-persistent! t))
+               (else
+                (tmap-freq-inc! t (cseq-head s))
+                (loop (jolt-seq (seq-more s)))))))))))
+
+(def-var! "jolt.host" "frequencies" jolt-frequencies)
 
 ;; Is this transient key-addressable — the JVM's ITransientAssociative2, which is
 ;; what RT.find accepts alongside Associative? A transient map or vector is; a
