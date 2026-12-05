@@ -78,9 +78,10 @@ emit gate true
 # can still break a platform; main's full run is where that shows.
 #
 # bionic: libc, the kernel build, process/terminal/charset/ffi seams, and the
-# Termux harness.
+# Termux harness. thread-probe.ss calls sysconf, whose names bionic numbers
+# differently.
 if touches '*.c' '*.h' 'build/*' 'host/chez/provision-chez.sh' 'host/chez/chez-patches/*' \
-           'host/chez/build*.ss' 'host/chez/cap.sh' 'host/chez/spawn.ss' \
+           'host/chez/build*.ss' 'host/chez/cap.sh' 'host/chez/spawn.ss' 'host/chez/thread-probe.ss' \
            'host/chez/terminal.ss' 'host/chez/java/ffi.ss' 'host/chez/java/process.ss' \
            'host/chez/java/charset*' 'host/chez/java/zlib.ss' 'host/chez/java/io*.ss' \
            'host/chez/java/nio-file.ss' 'host/chez/java/tz-*' 'host/chez/java/inst-time.ss' \
