@@ -926,7 +926,6 @@
 (define-width-op hamt-sll     fxsll       bitwise-arithmetic-shift-left)
 (define-width-op hamt-sra     fxsra       bitwise-arithmetic-shift-right)
 (define-width-op hamt-popcount fxbit-count bitwise-bit-count)
-(define-width-op hamt-add     sa-ufx+     +)
 
 ;; The runtime fixnum? test stays, on both arms: an extension type can return a
 ;; bignum here via equal-hash whatever the machine's width is, and that case has
@@ -1345,6 +1344,15 @@
                (if existing (alist-replace existing v al) (bucket-add al k v))))
            (not existing)))))))
 
+;; One more than a count frequencies stored. A fixnum takes the inline add, which
+;; still promotes past the fixnum range; anything else goes to jolt-inc, which
+;; throws as inc does. The slot is not always a count frequencies wrote: a
+;; reducible's own reduce is handed the accumulating transient and can assoc!
+;; any value into it, and an unchecked add on that value made a corrupt object.
+(define-syntax freq-count-inc
+  (syntax-rules ()
+    ((_ e) (let ((c e)) (if (fixnum? c) (+ c 1) (jolt-inc c))))))
+
 ;; Single-pass frequency increment in an owned enode: increments an existing
 ;; key's count in place (no pair alloc) or inserts (k . 1). Returns #t when k
 ;; was newly inserted, #f when an existing entry was incremented.
@@ -1355,7 +1363,7 @@
         ((pair? child)
          (let ((ck (car child)))
            (if (enode-key=? ck k)
-               (begin (set-cdr! child (hamt-add (cdr child) 1)) #f)
+               (begin (set-cdr! child (freq-count-inc (cdr child))) #f)
                (begin (vector-set! arr i (split-leaf (fx+ shift 5) ck (cdr child) h k 1)) #t))))
         ((enode? child) (loop child (fx+ shift 5)))
         ((not child)
@@ -1375,7 +1383,7 @@
                (begin
                  (vector-set! arr i
                    (make-hcoll (hcoll-hash child)
-                     (alist-replace existing (hamt-add (cdr existing) 1) al)))
+                     (alist-replace existing (freq-count-inc (cdr existing)) al)))
                  #f)
                (begin
                  (vector-set! arr i

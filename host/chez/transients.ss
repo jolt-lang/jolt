@@ -568,7 +568,7 @@
           (cond
             ((fx>=? i 0)
              (let ((vslot (sa-ufx+ i 1)))
-               (sa-uvector-set! buf vslot (hamt-add (sa-uvector-ref buf vslot) 1))))
+               (sa-uvector-set! buf vslot (freq-count-inc (sa-uvector-ref buf vslot)))))
             ((fx<? len (vector-length buf))
              (sa-uvector-set! buf len k)
              (sa-uvector-set! buf (sa-ufx+ len 1) 1)
