@@ -4,7 +4,9 @@
 # the second time to a copy of itself, which rebuilds the form's datum from the
 # job line, compiles it under the parent's settings and stores the entry.
 #
-# For traced and untraced runs alike:
+# Only a form that holds a closure or a loop is cached (a defn is deferred and
+# interpreted), and in a traced run no defn carries an inline mark, so scale is
+# the form both modes cache. For traced and untraced runs alike:
 #   1. a run loading a file twice queues its forms and stores none itself
 #   2. once that worker is done, a new run loading the file once misses
 #      nothing, gets the right values, and a throw from cached traced code
@@ -28,6 +30,7 @@ cat > "$src" <<'EOF'
 (defn pt-sum [] (let [p (->Pt 3 4)] (+ (:x p) (:y p))))
 (defn boom []
   (throw (ex-info "boom" {})))
+(def scale (let [k 2] (fn [x] (* k x))))
 EOF
 f="$(native "$src")"
 
@@ -57,7 +60,7 @@ for mode in traced untraced; do
   await_clean "$c"
   out="$(JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$(native "$c")" "$jolt" $flag -e "
     $(load_stats "(load-file \"$f\")")
-    (println \"VALUES\" (fcw.core/total) (fcw.core/pt-sum))
+    (println \"VALUES\" (fcw.core/total) (fcw.core/pt-sum) (fcw.core/scale 5))
     (println \"LINE\" (try (fcw.core/boom)
                          (catch Exception e
                            (some (fn [el] (when (= \"fcw.core\$boom\" (.getClassName el)) (.getLineNumber el)))
@@ -66,7 +69,7 @@ for mode in traced untraced; do
   check "$mode 2. a new run hits" "$( [ "${2:-0}" -gt 0 ]; echo $?)" "$out"
   check "$mode 2. and misses nothing" "$( [ "${3:-x}" = 0 ]; echo $?)" "$out"
   check "$mode 2. cached code computes the same values" \
-    "$(printf '%s\n' "$out" | grep -qx 'VALUES 30 7'; echo $?)" "$out"
+    "$(printf '%s\n' "$out" | grep -qx 'VALUES 30 7 10'; echo $?)" "$out"
   if [ "$mode" = traced ]; then
     check "$mode 2. a throw from cached code names its line" \
       "$(printf '%s\n' "$out" | grep -qx 'LINE 8'; echo $?)" "$out"
