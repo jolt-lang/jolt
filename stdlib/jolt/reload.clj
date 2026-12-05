@@ -198,7 +198,9 @@
    :files       :: #\"<regex>\"    - which files to scan, defaults to #\".*\\\\.(clj|cljc|jolt)\"
    :no-reload   :: #{<symbol> ...} - list of namespaces to skip reload entirely
    :no-unload   :: #{<symbol> ...} - list of namespaces to skip unload only.
-                                     These will be loaded “on top” of previous state
+                                     These will be loaded “on top” of previous state.
+                                     jolt: a fn of the namespace symbol works too,
+                                     so (constantly true) loads every one on top
    :unload-hook :: <symbol>        - if function with this name exists in a namespace,
                                      it will be called before unloading. Default: 'before-ns-unload
    :reload-hook :: <symbol>        - if function with this name exists in a namespace,
@@ -221,7 +223,7 @@
             (constantly
               {:dirs        dirs
                :files       files
-               :no-unload   (set (:no-unload opts))
+               :no-unload   (let [x (:no-unload opts)] (if (fn? x) x (set x)))
                :no-reload   (set (:no-reload opts))
                :reload-hook (:reload-hook opts 'after-ns-reload)
                :unload-hook (:unload-hook opts 'before-ns-unload)
@@ -269,7 +271,10 @@
                              #_regex  (-> (scan-impl state since)
                                         (add-unloaded only loaded)))
         
-        _                (doseq [[ns {:keys [exception]}] broken
+        ;; jolt: broken maps ns -> the read's exception itself. Upstream
+        ;; destructures {:keys [exception]} out of it, so it threw nil (an NPE
+        ;; on the JVM) instead of saying which file failed to read and why.
+        _                (doseq [[ns exception] broken
                                  :when (loaded ns)
                                  :when (not (no-reload ns))]
                            (throw exception))
@@ -415,7 +420,14 @@
                      files (-> state :namespaces ns :ns-files)]
                  (if-some [ex (some #(ns-load ns % (-> state :namespaces ns :keep)) files)]
                    (do
-                     (swap! *state update :to-unload #(cons ns %))
+                     ;; jolt: queued to unload before the next try -- unless it
+                     ;; is never unloaded, which upstream also queued, so a
+                     ;; no-unload namespace that failed to load was removed by
+                     ;; the next reload instead of loaded on top again. It is
+                     ;; still first in :to-load, so the next reload retries it.
+                     (when-not (or (ns-flag (-> state :namespaces ns :meta) "no-unload")
+                                   ((:no-unload *config*) ns))
+                       (swap! *state update :to-unload #(cons ns %)))
                      (if (:throw opts true)
                        (throw
                          (ex-info

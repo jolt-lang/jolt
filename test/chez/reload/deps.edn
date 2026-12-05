@@ -1,1 +1,2 @@
-{:paths ["test" "fixtures/core_test" "fixtures/keep_test" "fixtures/shadow_test"]}
+{:paths ["test" "fixtures/core_test" "fixtures/keep_test" "fixtures/shadow_test"
+         "fixtures/watch_test"]}
