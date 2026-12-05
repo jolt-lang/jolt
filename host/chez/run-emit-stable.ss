@@ -176,7 +176,9 @@
    "(defrecord R8 [a])\n"
    "(dotimes [i 2] (f8 i))\n"
    "(defn t8 [x] (if (pos? x) (f8 x) (recur 1)))\n"
-   "(defn n8 [] (def inner8 1))\n"
+   ;; a def nested in an init runs as the unit loads; one nested in a fn body
+   ;; runs at the call and keeps its absolute line (hoist.clj line-text)
+   "(def n8 (do (def inner8 1) inner8))\n"
    "(defmacro m8 [x] `(list ~x))\n"
    "(def v8 (m8 1))\n"
    "(defn boom8 []\n  (throw (ex-info \"boom8\" {})))\n"

@@ -389,17 +389,6 @@
 ;; names, so unique per form), 6 back-end labels, 7 inline renames (both lexical,
 ;; so from 0). Slot 8 is the owning thread.
 (define jolt-name-frame (make-thread-parameter #f))
-;; --- unit line bases ----------------------------------------------------------
-;; A form compiled on the runtime load path emits its lines relative to the
-;; line it starts on (jolt.backend-scheme.session *unit-line-base*), so its text
-;; does not change when an edit above it moves it. jolt-emit-line-base is that
-;; line while the back end emits it (jolt.host/emit-line-base); the loaded code
-;; reads jolt-unit-line-base back as it runs, which the load binds around the
-;; unit (compile-eval.ss) or, in a namespace cache file that replays the units,
-;; sets with a statement written ahead of each one.
-(define jolt-emit-line-base (make-thread-parameter #f))
-(define jolt-unit-line-base (make-thread-parameter #f))
-(define (jolt-unit-line-base-set! b) (jolt-unit-line-base b))
 (define (make-jolt-name-frame base)
   (let ((v (make-vector 9 0)) (q (expt 2 18)))
     (vector-set! v 0 base)

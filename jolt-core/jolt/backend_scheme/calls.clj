@@ -17,7 +17,7 @@
                      note-tail-call! seed-mint? target trace-frames? unsafe-prefix var-cache?]]
             [jolt.backend-scheme.hoist
              :refer [*cache-cells* *const-pool* cached-tag-desc
-                     hoist-const hoist-const-per-site hoist-seed-root line-text]]))
+                     hoist-const hoist-const-per-site hoist-seed-root site-line-text]]))
 
 ;; The op-registry tables the call heads read, bound to local names as
 ;; jolt.backend-scheme binds them (qualified refs, not :refer — see the note
@@ -335,23 +335,18 @@
 ;; erased frame, and a fn clause unboxes it at entry (lambda.clj site-entry). The
 ;; constant is built once, when the code loads, so a tail site still stores
 ;; without allocating.
-;; Under a unit line base (session *unit-line-base*) the line is computed, so
-;; the pair is built as the code loads, in the def's pool: per site, so it is
-;; still one object a tail site stores without allocating. With no pool to
-;; build it in, it stays the quoted literal with the absolute line.
+;; The line is relative where the site's registrations are (calls.clj
+;; site-line-text); the snapshot a throw takes adds the base back.
 (defn site-literal [site-qname line inl-chain]
-  (let [lt (line-text line)
-        chain-text (when (seq inl-chain)
-                     (str "(" (str/join " " (map (fn [e] (str "(" (chez-str-lit (nth e 0))
-                                                                 " . " (nth e 1) ")")) inl-chain))
-                          ")"))]
-    (if (and (= :chez (target)) *const-pool* (not= lt (str line)))
-      (hoist-const-per-site
-       (str "(box (cons " (chez-str-lit site-qname) " "
-            (if chain-text (str "(vector " lt " '" chain-text ")") lt) "))"))
-      (str (if (= :chez (target)) "'#&(" "'(") (chez-str-lit site-qname) " . "
-           (if chain-text (str "#(" line " " chain-text ")") (str line))
-           ")"))))
+  (let [lt (site-line-text line)]
+    (str (if (= :chez (target)) "'#&(" "'(") (chez-str-lit site-qname) " . "
+         (if (seq inl-chain)
+           (str "#(" lt " ("
+                (str/join " " (map (fn [e] (str "(" (chez-str-lit (nth e 0))
+                                                " . " (nth e 1) ")")) inl-chain))
+                "))")
+           lt)
+         ")")))
 ;; The inline chain a node carries, when every fn in it can be named by a marker.
 (defn node-inline-chain [node]
   (let [c (get node :inline-chain)]
