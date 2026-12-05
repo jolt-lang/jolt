@@ -1907,25 +1907,24 @@
 ;; bridge: every other reader tests pair? and ignores it. The outer-site is
 ;; allocated here, at the throw, so the slot itself never allocates.
 (define-record-type outer-site (fields pair) (nongenerative jolt-outer-site-v1))
-;; A site pair whose line is relative (jolt-register-callsite!) is copied with
-;; the line resolved, against the base its fn's registrations recorded; one with
-;; no recorded base keeps the flagged line, which no callsite table entry
-;; matches, so the reporter skips it as it skips any unregistered site.
+;; A site pair whose line is relative is copied with the line resolved, against
+;; the base its def registered (jolt-register-site-base!), which the back end
+;; emits for every site name it gave a relative line. Without one the line
+;; cannot be told, and the snapshot has no site rather than a wrong one.
 (define (jolt-site-resolve p)
   (let* ((l (cdr p))
          (l0 (if (vector? l) (vector-ref l 0) l)))
     (if (jolt-unit-line-rel? l0)
         (let ((b (jolt-with-mutex jolt-callsite-mu
                    (hashtable-ref jolt-site-line-bases (car p) #f))))
-          (if b
-              (let ((n (+ b (- l0 jolt-line-rel-flag))))
-                (cons (car p) (if (vector? l) (vector n (vector-ref l 1)) n)))
-              p))
+          (and b
+               (let ((n (+ b (- l0 jolt-line-rel-flag))))
+                 (cons (car p) (if (vector? l) (vector n (vector-ref l 1)) n)))))
         p)))
 (define (jolt-site-snapshot)
   (let ((s (virtual-register jolt-vreg-site)))
     (cond ((box? s) (let ((p (unbox s))) (and (pair? p) (jolt-site-resolve p))))
-          ((pair? s) (make-outer-site (jolt-site-resolve s)))
+          ((pair? s) (let ((r (jolt-site-resolve s))) (and r (make-outer-site r))))
           (else #f))))
 ;; A top-level form is a root: nothing tail-called it, so whatever the slot holds
 ;; when one starts is a returned call's residue — the reporter's validator cannot
@@ -2023,15 +2022,16 @@
 ;; (source-registry jolt-site-exited?), which a dynamic tail call answers the
 ;; same way a static one does.
 (define jolt-dynamic-tail-lines (make-hashtable string-hash string=?))
-;; A relative line (converters.ss jolt-unit-line) also records the base its
-;; unit loaded at against FQN: the fn's site constants carry the same relative
-;; lines, and jolt-site-snapshot resolves them against it at a throw.
+;; The base a def's unit loaded at, for each site name whose constants carry
+;; relative lines (values.ss jolt-unit-line): the def registers it as it loads,
+;; and jolt-site-snapshot resolves those lines against it at a throw.
 (define jolt-site-line-bases (make-hashtable string-hash string=?))
+(define (jolt-register-site-base! fqn)
+  (jolt-with-mutex jolt-callsite-mu
+    (hashtable-set! jolt-site-line-bases fqn (or (jolt-unit-line-base) 0)))
+  jolt-nil)
 (define (jolt-register-callsite! fqn line0 callee tail?)
   (define line (jolt-unit-line line0))
-  (when (jolt-unit-line-rel? line0)
-    (jolt-with-mutex jolt-callsite-mu
-      (hashtable-set! jolt-site-line-bases fqn (or (jolt-unit-line-base) 0))))
   (if (string=? callee "?")
       (jolt-table-add! jolt-dynamic-tail-lines fqn line)
       (begin

@@ -338,7 +338,7 @@
 ;; The line is relative where the site's registrations are (calls.clj
 ;; site-line-text); the snapshot a throw takes adds the base back.
 (defn site-literal [site-qname line inl-chain]
-  (let [lt (site-line-text line)]
+  (let [lt (site-line-text site-qname line)]
     (str (if (= :chez (target)) "'#&(" "'(") (chez-str-lit site-qname) " . "
          (if (seq inl-chain)
            (str "#(" lt " ("
