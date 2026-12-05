@@ -318,6 +318,7 @@ sh
 sh-out
 site-const-salt
 slice
+sort-by
 sorted-cmp
 sorted-cmp-fn
 sorted-cnt

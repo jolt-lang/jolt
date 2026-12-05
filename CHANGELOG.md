@@ -79,6 +79,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   world goes from 35.4MB to 33.8MB of static image, 44MB to 43MB resident, and
   10.4MB to 9.9MB of binary.
 
+- **`sort-by` computes each key once, and `sort` sorts a vector in place.**
+  `sort-by` called its key fn twice per comparison through two closure layers,
+  and `sort` went from seq to list to sorted list to a chain of seq cells.
+  Both now copy the collection into one vector, sort it in place and hand back
+  an `ArraySeq` over it; `sort-by` computes every key up front, so the key fn
+  runs once per element where it ran twice per comparison. The sort is still
+  stable and the result keeps the collection's metadata, and a collection of
+  zero or one element still calls neither the key fn nor the comparator.
+  `juxt` has the reference's fixed arities for one to three fns, so a call
+  builds its vector directly without a rest seq or `apply`. `compare` answers
+  two fixnums, two flonums and two vectors of up to 32 elements without the
+  generic numeric and `nth` paths, `last` on a vector or a vector's seq reads
+  the last element directly, and a keyword called on a map goes straight to
+  the map lookup. `(sort-by (juxt :group :score) maps)` over 50,000 maps went
+  from 272 ms to 7.3 ms (babashka: 42 ms).
+
 ## [0.8.33] - 2026-12-04
 
 `go` blocks run on fibers by default, so a parked go no longer holds an OS
