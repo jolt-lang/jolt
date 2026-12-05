@@ -556,12 +556,24 @@
 (defn read-str
   "Reads one JSON value from input String. Options are the same as for
   read."
-  [string & {:as options}]
-  (let [{:keys [eof-error? eof-value]
-         :or {eof-error? true}} options]
-    (->> options
-         (merge default-read-options)
-         (-read1 (string-pbr string) eof-error? eof-value))))
+  ([string]
+   (if (string? string)
+     (jolt.host/json-parse-string string false true nil false false true)
+     (-read1 (string-pbr string) true nil default-read-options)))
+  ([string & {:as options}]
+   (let [{:keys [eof-error? eof-value bigdec key-fn value-fn extra-data-fn]
+          :or {eof-error? true}} options]
+     (if (and (string? string)
+              (not bigdec)
+              (nil? value-fn)
+              (nil? extra-data-fn))
+       (let [kf (cond (or (nil? key-fn) (identical? key-fn identity)) false
+                      (identical? key-fn keyword) true
+                      :else key-fn)]
+         (jolt.host/json-parse-string string kf (boolean eof-error?) eof-value false false true))
+       (->> options
+            (merge default-read-options)
+            (-read1 (string-pbr string) eof-error? eof-value))))))
 
 ;;; JSON WRITER
 
@@ -804,6 +816,26 @@
 ;; Maybe a Java array, otherwise fail
 (extend java.lang.Object       JSONWriter {:-write write-generic})
 
+(def ^:private default-json-writer-guard
+  [nil write-null
+   true write-plain
+   0 write-plain
+   0.0 write-double
+   1/2 write-ratio
+   1000000000000000000000 write-bignum
+   "" write-string
+   :a write-named
+   'a write-named
+   {} write-object
+   (hash-map :a 1) write-object
+   [] write-array
+   (first {:a 1}) write-array
+   (subvec [1 2] 1) write-array
+   #{} write-array
+   () write-array
+   (list 1) write-array
+   (lazy-seq nil) write-array])
+
 (defn- default-write-fn [x out options]
   (throw (Exception. (str "Don't know how to write JSON of " (class x)))))
 
@@ -891,10 +923,22 @@
 (defn write-str
   "Converts x to a JSON-formatted string. Options are the same as
   write."
-  ^String [x & {:as options}]
-  (let [sw (StringWriter.)]
-    (-write x sw (merge default-write-options options))
-    (.toString sw)))
+  (^String [x]
+   (or (jolt.host/json-generate-string x 263 default-json-writer-guard)
+       (let [sw (StringWriter.)]
+         (-write x sw default-write-options)
+         (.toString sw))))
+  (^String [x & {:as options}]
+   (or (when (and (not (:indent options))
+                  (identical? (:key-fn options default-write-key-fn) default-write-key-fn)
+                  (identical? (:value-fn options default-value-fn) default-value-fn))
+         (let [flags (+ 256 (if (:escape-slash options true) 1 0)
+                        (if (:escape-unicode options true) 2 0)
+                        (if (:escape-js-separators options true) 4 0))]
+           (jolt.host/json-generate-string x flags default-json-writer-guard)))
+       (let [sw (StringWriter.)]
+         (-write x sw (merge default-write-options options))
+         (.toString sw)))))
 
 ;;; JSON PRETTY-PRINTER
 
