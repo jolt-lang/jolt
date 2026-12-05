@@ -815,7 +815,16 @@
 ;; only forms that really unroll take this route. Special-form heads never
 ;; expand, mirroring analyze-list's precedence; an expander that throws is the
 ;; analyzer's to report, with its source position.
+;; The expansion runs in a name frame of its own, seeded from the form: what it
+;; mints (defrecord's gensyms) ends up in the children's text, which must not
+;; depend on what ran before. Only the expansion: the children compile in frames
+;; of their own and run outside any.
 (define (ce-expand-to-top-do form ns)
+  (if (cseq? form)
+      (parameterize ((jolt-name-frame (make-jolt-name-frame (ce-name-base (jolt-hash form) ns "x:"))))
+        (ce-expand-to-top-do* form ns))
+      #f))
+(define (ce-expand-to-top-do* form ns)
   (let ((ctx (make-analyze-ctx ns)))
     (let loop ((f form) (n 0))
       (cond

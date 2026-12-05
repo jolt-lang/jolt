@@ -11,7 +11,9 @@
 ;;   3. a form whose read mints names (#(), `x#) reads again to the same names;
 ;;   4. two equal macro calls that def a gensym in one load still make two vars,
 ;;      and a reload of the same text mints the same names again;
-;;   5. a runtime (gensym) keeps drawing from the process counter.
+;;   5. a runtime (gensym) keeps drawing from the process counter;
+;;   6. a top-level macro that expands to a (do ...) (defrecord) mints the same
+;;      names on every load: its expansion runs in a frame of its own.
 ;;
 ;;   chez --script host/chez/run-emit-stable.ss
 (import (chezscheme))
@@ -83,15 +85,16 @@
 ((var-deref "jolt.backend-scheme" "set-trace-frames!") #f)
 
 ;; 2. two threads at once
-(let* ((m (make-mutex)) (c (make-condition)) (done 0) (res '()))
+(let* ((m (make-mutex)) (res '()))
   (define (worker srcs)
     (fork-thread
      (lambda ()
        (let ((r (emit-all srcs)))
-         (with-mutex m (set! res (cons r res)) (set! done (+ done 1)) (condition-broadcast c))))))
+         (jolt-with-mutex m (set! res (cons r res)))))))
+  (define (done) (jolt-with-mutex m (length res)))
   (worker corpus)
   (worker (reverse corpus))
-  (with-mutex m (let loop () (when (< done 2) (condition-wait c m) (loop))))
+  (let loop () (when (< (done) 2) (sleep (make-time 'time-duration 10000000 0)) (loop)))
   (for-each (lambda (r) (compare! "2. threads" base r)) res))
 
 ;; 3. a read that mints names reads again to the same names
@@ -123,6 +126,21 @@
 (let ((n (string->number
           (jolt-str-render-one (jolt-compile-eval "(gensym \"\")" "es.t")))))
   (check! "5. runtime gensym draws from the process counter" (and n (< n (expt 2 42))) n))
+
+;; 6. the top-level expansion of a do-producing macro: capture each unit's text
+;;    as it runs, load the same defrecord twice, compare
+(define seen-texts '())
+(define real-emit jolt-analyze-emit-form)
+(set! jolt-analyze-emit-form
+      (lambda (form ns) (let ((scm (real-emit form ns))) (set! seen-texts (cons scm seen-texts)) scm)))
+(define (texts-of src) (set! seen-texts '()) (jolt-compile-eval (format "(load-string ~s)" src) "es.t") (reverse seen-texts))
+(texts-of "(defrecord Q [a b])")
+(let* ((a (texts-of "(defrecord Q [a b])"))
+       (_ (jolt-compile-eval "(dotimes [_ 20] (gensym))" "es.t"))
+       (b (texts-of "(defrecord Q [a b])")))
+  (check! "6. a defrecord's units emit the same text on every load"
+          (and (= (length a) (length b)) (andmap string=? a b))))
+(set! jolt-analyze-emit-form real-emit)
 
 (printf "emit-stable: ~a checks, ~a failure(s)\n" checks fails)
 (exit (if (= fails 0) 0 1))
