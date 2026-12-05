@@ -19,8 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A comparator's answer is read as the JVM reads it.** `sort`, `sort-by`
   and the sorted collections treated a comparator returning `nil` as false and
   any other non-number as true. Like `AFunction.compare`, a `nil` answer now
-  throws `NullPointerException`, a non-number `ClassCastException`, and a
-  fractional answer counts as its `intValue` (`0.5` is equal).
+  throws `NullPointerException` and a non-number `ClassCastException`.
 
 - **`sort` and `sort-by` order an `Object[]` in place.** `to-array` copied a
   reference array, so sorting one left the caller's array as it was. It now

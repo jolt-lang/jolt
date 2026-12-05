@@ -372,16 +372,12 @@
     (else (lambda (a b) (jolt-invoke2 cmp a b)))))
 (def-var! "clojure.core" "__comparator-fn" jolt-comparator-fn)
 ;; AFunction.compare's reading of an answer that is not a boolean: it casts it
-;; to Number and takes intValue, so a fraction truncates toward zero (0.5 is
-;; equal), nil is a NullPointerException and anything else a
-;; ClassCastException.
+;; to Number, so nil is a NullPointerException and anything else a
+;; ClassCastException. A number orders by its sign; the JVM takes its intValue,
+;; which reads 2^32 and 0.5 as equal (a documented divergence, #2045).
 (define (cmp-number-order r)
   (cond ((fixnum? r) r)
-        ((and (number? r) (real? r))
-         (cond ((and (exact? r) (integer? r)) r)
-               ((nan? r) 0)                      ; intValue of NaN is 0
-               ((infinite? r) (if (> r 0) 1 -1))
-               (else (exact (truncate r)))))
+        ((and (number? r) (real? r)) r)
         ((jolt-nil? r)
          (jolt-throw (jolt-host-throwable "java.lang.NullPointerException"
                        "Cannot invoke \"java.lang.Number.intValue()\" because \"n\" is null")))
@@ -442,18 +438,18 @@
 ;; primitive array is copied there too, and is here). natives-array.ss (not on
 ;; every host) sets this to answer such an array's backing vector, else #f.
 (define sort-array-backing (lambda (coll) #f))
-;; Sort COLL with SORT!, which orders a fresh vector in place (and calls
+;; Sort COLL with ORDER!, which orders a fresh vector in place (and calls
 ;; nothing for fewer than two elements), and answer the sorted seq. A
 ;; reference array gets the order written back, from a copy, so a key fn or
 ;; comparator that throws leaves the array's elements as they were.
-(define (jolt-sort-coll coll sort!)
+(define (jolt-sort-coll coll order!)
   (let ((arr (sort-array-backing coll)))
     (if arr
         (let ((n (vector-length arr)))
           (if (fx=? n 0)
               jolt-empty-list
               (let ((v (vector-copy arr)))
-                (sort! v)
+                (order! v)
                 (let loop ((i 0))
                   (when (fx<? i n)
                     (vector-set! arr i (vector-ref v i))
@@ -462,7 +458,7 @@
         (let ((v (coll->sort-vec coll)))
           (if (not v)
               jolt-empty-list
-              (begin (sort! v) (sort-vec->result v coll)))))))
+              (begin (order! v) (sort-vec->result v coll)))))))
 
 ;; clojure.lang.ArraySeq: RT.sort copies into an Object[], sorts it in place and
 ;; hands back that array's seq, so (class (sort …)) is an ArraySeq on the JVM.
