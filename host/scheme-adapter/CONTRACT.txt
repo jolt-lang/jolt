@@ -313,6 +313,8 @@ interaction-environment
 # target maps the keys it has and ignores the rest. Permitted degradation:
 # sa-compile-settings answers the settings in force as an alist with the same
 # keys (plus (debug . 0..3)); '() on a target with no native compile.
+# sa-call-with-compile-settings runs a thunk under such an alist (a worker
+# process compiling for the process that queued the job); (thunk) there.
 # sa-compile-file and sa-make-boot-file must RAISE on targets that cannot
 # compile to native code — the AOT cache (loader.ss) treats the raise as a
 # cache disable and loads from source, and `jolt build` must surface it as a
@@ -328,6 +330,7 @@ sa-baked-global
 sa-top-level-set!
 sa-compile-file
 sa-compile-settings
+sa-call-with-compile-settings
 sa-expand-around!
 sa-make-boot-file
 #

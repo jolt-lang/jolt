@@ -111,6 +111,7 @@ form-bigdec-source
 form-bigdec-value-source
 form-bigdec-value?
 form-bigdec?
+form-cache-stats
 form-char-code
 form-char?
 form-class-value-name

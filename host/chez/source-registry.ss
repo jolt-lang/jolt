@@ -691,6 +691,8 @@
                 (if (string? v) v #f))))
     (and (string? ns)
          (vector file ns (car (jolt-profile-form-labels written ns))))))
+(define (jolt-eval-content-name scm)
+  (string-append "jolt-eval-src-" (number->string (jolt-text-hash60 scm))))
 ;; A table's name is derived from the text, so the same text registers under the
 ;; same name in any process: compiled code keeps the name in its source objects,
 ;; and a per-form compile cache (loader.ss) hands back code compiled in another
@@ -704,8 +706,7 @@
   (define dbg (and (jolt-debug-locals-instrumenting?) (= (length info) 3)
                    (apply jolt-debug-source-entry info)))
   (define per-compile? (or (sa-profile-instrumenting?) (jolt-debug-locals-instrumenting?)))
-  (define content-name
-    (and (not per-compile?) (string-append "jolt-eval-src-" (number->string (jolt-text-hash60 scm)))))
+  (define content-name (and (not per-compile?) (jolt-eval-content-name scm)))
   (jolt-lock! jolt-eval-source-mutex)
   (if (and content-name (hashtable-contains? jolt-eval-marker-registry content-name))
       (begin (jolt-unlock! jolt-eval-source-mutex) content-name)

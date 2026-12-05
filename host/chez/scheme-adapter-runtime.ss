@@ -1332,6 +1332,20 @@
         (cons 'inspector-info (and (generate-inspector-information) #t))
         (cons 'source-info (and (generate-procedure-source-information) #t))))
 
+;; (sa-call-with-compile-settings settings thunk) -> thunk's values
+;; Run THUNK with the compiler's settings set from SETTINGS, an alist of
+;; sa-compile-settings' keys; a key it does not name keeps its current value.
+;; Degradation: (thunk) on a target that does not compile natively.
+(define (sa-call-with-compile-settings settings thunk)
+  (define (get k d) (let ((p (assq k settings))) (if p (cdr p) d)))
+  (parameterize ((optimize-level (get 'optimize (optimize-level)))
+                 (debug-level (get 'debug (debug-level)))
+                 (generate-inspector-information
+                  (get 'inspector-info (generate-inspector-information)))
+                 (generate-procedure-source-information
+                  (get 'source-info (generate-procedure-source-information))))
+    (thunk)))
+
 ;; (sa-compile-file src so profile) -> void
 ;; Compile the Scheme source file SRC to the native object SO under PROFILE:
 ;; #f = target defaults, or an alist with TARGET-NEUTRAL keys

@@ -515,6 +515,8 @@
 ;; The compiler's current settings as sa-compile-file's profile keys. Gambit
 ;; compiles nothing natively at run time: '() (the documented degradation).
 (define (sa-compile-settings) '())
+;; (sa-call-with-compile-settings settings thunk): nothing to set, so (thunk).
+(define (sa-call-with-compile-settings settings thunk) (thunk))
 
 ;; (sa-make-boot-file out base-boots) -> void
 ;; Assemble the boot file OUT from the base boot files BASE-BOOTS. Contract:

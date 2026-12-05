@@ -170,6 +170,7 @@
 ;;                                        must verify profile-alist mapping and AOT-cache
 ;;                                        contract; may RAISE (cache disables, loads source).
 ;;   sa-compile-settings    UNIMPLEMENTED  Guile: '() until compile-file is mapped.
+;;   sa-call-with-compile-settings UNIMPLEMENTED  Guile: (thunk) until then.
 ;;   sa-make-boot-file      UNIMPLEMENTED  ?? Guile has no boot files (different build
 ;;                                        model); raise candidate — must verify.
 

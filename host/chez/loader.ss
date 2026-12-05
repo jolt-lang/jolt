@@ -1367,12 +1367,25 @@
 ;; depends on a pid that may have been reused.
 (define (aot-owner-lock mf) (string-append mf ".plock"))
 (define (aot-worker-lock mf) (string-append mf ".wlock"))
+;; A start that fails is not retried: what stops it (no executable to name, a
+;; spawn the OS refuses, an unwritable cache) holds for the rest of the run, and
+;; each attempt sweeps the cache directory.
+(define aot-worker-failed? #f)
 (define (aot-worker-start!)
+  (and (not aot-worker-failed?)
+       (or (aot-worker-start*!)
+           (begin (set! aot-worker-failed? #t) #f))))
+(define (aot-worker-start*!)
   (let ((exe (aot-self-exe)))
     (and exe (aot-worker-capable? exe)
          (let* ((dir (aot-cache-subdir))
                 (mf (aot-manifest-name dir))
                 (out (begin
+                       ;; the generation's v1 directory exists once a namespace
+                       ;; entry has been written into it, not before: a first
+                       ;; job from the per-form cache found no directory to
+                       ;; open its manifest in
+                       (guard (e (else #f)) (aot-mkdir-p dir))
                        (aot-sweep-dead-workers! dir)
                        (vector-set! aot-worker-state 3 (jolt-lock-hold! (aot-owner-lock mf)))
                        (guard (e (else #f)) (open-output-file mf 'replace)))))
@@ -1404,17 +1417,22 @@
            (vector-set! aot-worker-state 2 p)
            #t))))
 ;; #t when a worker owns the job, #f when the caller must compile it here.
-(define (aot-enqueue-compile! scm so)
+;; A job is one manifest line: (SCM-FILE SO-FILE) for a namespace, or a form
+;; job of the per-form compile cache (fc-job, at the end of this file).
+(define (aot-enqueue-job! job)
   (and (aot-async?)
        (or (vector-ref aot-worker-state 1) (aot-worker-start!))
        (let ((out (vector-ref aot-worker-state 1)))
          (and out
               (guard (e (else #f))
-                (write (list scm so) out)
+                (write job out)
                 (newline out)
                 (flush-output-port out)
                 #t)))))
+(define (aot-enqueue-compile! scm so) (aot-enqueue-job! (list scm so)))
 (define (aot-run-job! job)
+  (if (fc-job? job) (fc-run-job! job) (aot-run-file-job! job)))
+(define (aot-run-file-job! job)
   (let* ((scm (car job))
          (so (cadr job))
          (tmp (string-append so ".part" (number->string (get-process-id)))))
@@ -1425,17 +1443,50 @@
       (parameterize ((current-output-port (open-output-string)))
         (sa-compile-file scm tmp #f))
       (rename-replace! tmp so))))
+;; One manifest line -> its job, or #f for the worker line and anything unreadable.
+(define (aot-manifest-line->job line)
+  (guard (e (#t #f))
+    (let ((x (read (open-input-string line))))
+      (and (pair? x)
+           (or (fc-job? x)
+               (and (string? (car x)) (pair? (cdr x)) (string? (cadr x))))
+           x))))
 (define (aot-manifest-jobs manifest)
   (if (not (file-exists? manifest))
       '()
       (let loop ((lines (bld-string-lines-like (read-file-string manifest))) (acc '()))
         (if (null? lines)
             (reverse acc)
-            (let ((job (guard (e (#t #f))
-                         (let ((x (read (open-input-string (car lines)))))
-                           (and (pair? x) (string? (car x)) (pair? (cdr x))
-                                (string? (cadr x)) x)))))
+            (let ((job (aot-manifest-line->job (car lines))))
               (loop (cdr lines) (if job (cons job acc) acc)))))))
+;; A reader of the jobs appended to MANIFEST since its last call: -> a list,
+;; empty when nothing new. It keeps the byte offset it has consumed and takes
+;; only whole lines, so a line the parent is still writing waits for the next
+;; call. Reading the whole manifest per job made the worker quadratic in its job
+;; count, which a per-form cache job stream (hundreds per reload) exposed.
+(define (aot-manifest-tail manifest)
+  (let ((off 0))
+    (lambda ()
+      (let ((bv (guard (e (#t #f))
+                  (call-with-port (open-file-input-port manifest)
+                    (lambda (in)
+                      (set-port-position! in off)
+                      (get-bytevector-all in))))))
+        (if (not (bytevector? bv))
+            '()
+            (let find ((i (fx- (bytevector-length bv) 1)))
+              (cond
+                ((fx<? i 0) '())
+                ((not (fx=? (bytevector-u8-ref bv i) 10)) (find (fx- i 1)))
+                (else
+                 (let ((whole (make-bytevector (fx+ i 1))))
+                   (bytevector-copy! bv 0 whole 0 (fx+ i 1))
+                   (set! off (+ off i 1))
+                   (let loop ((lines (bld-string-lines-like (utf8->string whole))) (acc '()))
+                     (if (null? lines)
+                         (reverse acc)
+                         (let ((job (aot-manifest-line->job (car lines))))
+                           (loop (cdr lines) (if job (cons job acc) acc))))))))))))))
 ;; Entry for `jolt --aot-worker MANIFEST`: compile every job as it appears and
 ;; exit once the parent is gone and every job it wrote is done. The worker does
 ;; NOT exit on idleness while the parent lives: the parent keeps one open port to
@@ -1525,18 +1576,31 @@
                               (aot-manifest-jobs mf)))
                   (aot-worker-cleanup! mf #f))))))
         (directory-list dir)))))
+;; The worker runs at a lower priority (nice 10): it fills a cache for a later
+;; load, and on a busy machine every cycle it takes at the default priority
+;; came out of the program it is compiling for. POSIX only; elsewhere it keeps
+;; the priority it was started with.
+(define (aot-worker-lower-priority!)
+  (guard (e (else #f))
+    (when (memq (sa-os-family) '(macos linux))
+      (let ((f (jolt-foreign-proc-safe "setpriority" '(int unsigned int) 'int)))
+        ;; PRIO_PROCESS is 0 on both; who 0 is this process
+        (when f (f 0 0 10))))))
 (define (aot-compile-worker manifest)
+  (aot-worker-lower-priority!)
   (let ((owner (aot-manifest-owner manifest))
         (lock (jolt-lock-hold! (aot-worker-lock manifest))))
-    (let loop ((done 0) (idle 0))
-      (let ((jobs (aot-manifest-jobs manifest)))
+    (define next-jobs (aot-manifest-tail manifest))
+    (let loop ((pending '()) (idle 0))
+      (let ((jobs (if (null? pending) (next-jobs) pending)))
         (cond
-          ((> (length jobs) done)
-           (aot-run-job! (list-ref jobs done))
-           (loop (fx+ done 1) 0))
-          ;; the parent is gone: no job can arrive after it, and the read above
-          ;; came after its last flush
+          ((pair? jobs)
+           (aot-run-job! (car jobs))
+           (loop (cdr jobs) 0))
+          ;; the parent is gone: no job can arrive after it, but one may have
+          ;; landed between the read above and this check, so read once more
           ((and owner (not (aot-lock-alive? (aot-owner-lock manifest) owner)))
+           (for-each aot-run-job! (next-jobs))
            (aot-worker-cleanup! manifest lock))
           ;; no owner to watch (a manifest not named by a pid): the old idle
           ;; window, ~10s at the capped poll
@@ -1549,7 +1613,7 @@
           ;; look at the manifest.
           ;; The nanosecond field must stay below 1e9, so the 1s cap is 950ms.
           (else (sleep (make-time 'time-duration (fxmin 950000000 (fx* 50000000 (fx+ idle 1))) 0))
-                (loop done (fx+ idle 1))))))))
+                (loop '() (fx+ idle 1))))))))
 (def-var! "jolt.host" "aot-compile-worker"
   (lambda (manifest) (aot-compile-worker (jolt-str-render-one manifest)) jolt-nil))
 ;; The jolt executable this process is, when it is one: a built jolt binary
@@ -4006,12 +4070,18 @@
 ;; collision in the file name costs a miss, never the wrong code.
 ;;
 ;; Text seen for the first time in this process runs through plain eval and is
-;; not stored: a first load, a one-off REPL eval, never pays for the slower
-;; compile to a fasl or the write. Text the process has compiled before (a
-;; reload, a form re-evaluated) compiles once, to a fasl, runs that fasl, and
-;; publishes the entry by rename, so a reader sees an entry whole or not at all.
-;; The next process to compile that text, or this one on its next reload, loads
-;; it. Off where the namespace cache is
+;; not stored: a first load, a one-off REPL eval, never pays for the compile to
+;; a fasl or the write. Text the process has compiled before (a reload, a form
+;; re-evaluated) is stored, and storing costs more than the eval it replaces
+;; (Chez's eval interprets simple forms where compile-to-port generates code
+;; for every one, and the entry is a file), so it goes to the namespace cache's
+;; worker process as a job (aot-enqueue-job!): the form runs through plain eval
+;; here, and the worker rebuilds its datum from the text (jolt-ce-datum),
+;; compiles it under this process's settings and publishes the entry by rename,
+;; so a reader sees an entry whole or not at all. Where no worker can start
+;; (source mode, JOLT_AOT_ASYNC=0) the form compiles here, to a fasl that it
+;; then runs. The next process to compile that text, or this one on a later
+;; reload, loads the entry. Off where the namespace cache is
 ;; off (JOLT_AOT_CACHE=0, which the source-mode bin/jolt sets), with
 ;; JOLT_FORM_CACHE=0, and while jolt.profile or jolt.debug instrument, since
 ;; that code is compiled under instrumentation.
@@ -4019,15 +4089,22 @@
 (define fc-hits 0)
 (define fc-misses 0)
 (define fc-stores 0)
-;; text hashes this process has compiled, for the second-chance admission above
+(define fc-queued 0)   ; stores handed to the worker
+;; text hashes this process has compiled, for the second-chance admission
+;; above: -> #f the first time, then seen, then queued once a job for it went
+;; to the worker. A text is queued once per process (a reload outrunning the
+;; worker would queue it again and again); a miss on a text compiled here
+;; stores again, since its entry may be gone or damaged.
 (define fc-seen (make-eqv-hashtable))
 (define fc-seen-mutex (make-mutex))
-(define (fc-seen-before! h)
+(define (fc-sighting! h)
   (jolt-with-mutex fc-seen-mutex
     (or (hashtable-ref fc-seen h #f)
         (begin (when (fx>=? (hashtable-size fc-seen) 200000) (hashtable-clear! fc-seen))
-               (hashtable-set! fc-seen h #t)
+               (hashtable-set! fc-seen h 'seen)
                #f))))
+(define (fc-queued! h)
+  (jolt-with-mutex fc-seen-mutex (hashtable-set! fc-seen h 'queued)))
 (define (fc-enabled?)
   (and (aot-cache-enabled?)
        (not (aot-env-off? "JOLT_FORM_CACHE"))
@@ -4069,11 +4146,22 @@
                 (let ((p (open-bytevector-input-port bv)))
                   (set-port-position! p (fx+ m 4 n))
                   p))))))
-(define (fc-store! path hdr fasl)
+;; bucket directories this process has made, so a store does not mkdir -p each time
+(define fc-dirs (make-hashtable string-hash string=?))
+;; TMP-SUFFIX names the temporary: a worker's is ".part<pid>", the name the
+;; sweep of a dead worker deletes (aot-sweep-dead-workers!), and a store in
+;; process adds the thread, since several may load at once.
+(define (fc-store! path hdr fasl . tmp-suffix)
   (guard (e (#t #f))
-    (aot-mkdir-p (path-parent path))
-    (let ((tmp (string-append path ".part" (number->string (get-process-id))
-                              "-" (number->string (get-thread-id))))
+    (let ((dir (path-parent path)))
+      (unless (hashtable-ref fc-dirs dir #f)
+        (aot-mkdir-p dir)
+        (hashtable-set! fc-dirs dir #t)))
+    (let ((tmp (string-append path
+                              (if (pair? tmp-suffix)
+                                  (car tmp-suffix)
+                                  (string-append ".part" (number->string (get-process-id))
+                                                 "-" (number->string (get-thread-id))))))
           (len (make-bytevector 4)))
       (bytevector-u32-set! len 0 (bytevector-length hdr) (endianness big))
       (let ((out (open-file-output-port tmp (file-options no-fail))))
@@ -4084,23 +4172,58 @@
           (put-bytevector out fasl))
         (close-port out))
       (rename-replace! tmp path))))
-(define (jolt-form-cache-run scm traced? datum)
+;; Compile SCM to a fasl under the current settings -> (values header fasl).
+(define (fc-compile scm traced? name)
+  (let-values (((p get) (open-bytevector-output-port)))
+    (compile-to-port (list (jolt-ce-datum scm traced? name)) p)
+    (values (fc-header scm traced?) (get))))
+;; A worker job: (form PATH SCM TRACED? NAME SETTINGS), SETTINGS as
+;; sa-compile-settings answered in the process that queued it. The worker
+;; compiles under those settings, and the header it stores records the
+;; settings it actually ran under, so a setting it could not reproduce makes an
+;; entry that never hits rather than one that lies.
+(define (fc-job? x)
+  (and (pair? x) (eq? (car x) 'form) (list? x) (fx=? (length x) 6)
+       (string? (list-ref x 1)) (string? (list-ref x 2)) (boolean? (list-ref x 3))
+       (or (string? (list-ref x 4)) (not (list-ref x 4))) (list? (list-ref x 5))))
+(define (fc-run-job! job)
+  (let ((path (list-ref job 1)) (scm (list-ref job 2))
+        (traced? (list-ref job 3)) (name (list-ref job 4)))
+    (guard (e (else (when (jolt-warnings?)
+                      (display "jolt: aot worker: a form compile failed\n" (current-error-port)))))
+      (sa-call-with-compile-settings (list-ref job 5)
+        (lambda ()
+          (unless (fc-lookup path (lambda () (fc-header scm traced?)))
+            (let-values (((hdr fasl) (parameterize ((current-output-port (open-output-string)))
+                                       (fc-compile scm traced? name))))
+              (fc-store! path hdr fasl
+                         (string-append ".part" (number->string (get-process-id)))))))))))
+(define (jolt-form-cache-run scm traced? name)
   (if (not (fc-enabled?))
-      (eval (datum) (interaction-environment))
+      (eval (jolt-ce-datum scm traced? name) (interaction-environment))
       (let* ((path (fc-path scm))
              (hit (fc-lookup path (lambda () (fc-header scm traced?)))))
-        (cond
-          (hit (set! fc-hits (+ fc-hits 1))
-               (load-compiled-from-port hit))
-          ((not (fc-seen-before! (jolt-text-hash60 scm)))
-           (set! fc-misses (+ fc-misses 1))
-           (eval (datum) (interaction-environment)))
-          (else
-           (let-values (((p get) (open-bytevector-output-port)))
-             (set! fc-misses (+ fc-misses 1))
-             (set! fc-stores (+ fc-stores 1))
-             (compile-to-port (list (datum)) p)
-             (let ((fasl (get)))
-               (fc-store! path (fc-header scm traced?) fasl)
-               (load-compiled-from-port (open-bytevector-input-port fasl)))))))))
+        (if hit
+            (begin (set! fc-hits (+ fc-hits 1))
+                   (load-compiled-from-port hit))
+            (begin
+              (set! fc-misses (+ fc-misses 1))
+              (cond
+                ((memq (fc-sighting! (jolt-text-hash60 scm)) '(#f queued))
+                 (eval (jolt-ce-datum scm traced? name) (interaction-environment)))
+                ((aot-enqueue-job! (list 'form path scm traced? name (sa-compile-settings)))
+                 (fc-queued! (jolt-text-hash60 scm))
+                 (set! fc-queued (+ fc-queued 1))
+                 (eval (jolt-ce-datum scm traced? name) (interaction-environment)))
+                (else
+                 ;; no worker: compile here once, store it, and run what was stored
+                 (let-values (((hdr fasl) (fc-compile scm traced? name)))
+                   (set! fc-stores (+ fc-stores 1))
+                   (fc-store! path hdr fasl)
+                   (load-compiled-from-port (open-bytevector-input-port fasl))))))))))
 (jolt-ce-run-datum-install! jolt-form-cache-run)
+;; this process's counts, for the worker smoke (test/chez/form-cache-worker-smoke.sh)
+(def-var! "jolt.host" "form-cache-stats"
+  (lambda ()
+    (jolt-hash-map (keyword #f "hits") fc-hits (keyword #f "misses") fc-misses
+                   (keyword #f "stores") fc-stores (keyword #f "queued") fc-queued)))
