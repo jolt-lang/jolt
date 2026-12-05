@@ -108,7 +108,7 @@
                   (else (nio-no-such-file fp))))
          (z (make-zipfs fp key (make-mutex) #t (not exists?)
                         (make-hashtable string-hash string=?) (make-hashtable string-hash string=?)
-                        '() d (if exists? (* 1000 (time-second (file-modification-time fp))) (zipfs-now)) #f)))
+                        '() d (if exists? (* 1000 (quotient (sa-file-mtime-ms fp) 1000)) (zipfs-now)) #f)))
     (when d
       (vector-for-each
        (lambda (ent)
