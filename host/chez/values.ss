@@ -920,3 +920,24 @@
   (fields name dispatch-fn methods default hierarchy prefers
           cache (mutable cache-epoch) (mutable cache-hier) (mutable icache))
   (nongenerative jolt-multifn-v3))
+
+;; --- unit line bases ----------------------------------------------------------
+;; A form compiled on the runtime load path emits its lines relative to the
+;; line it starts on (jolt.backend-scheme.session *unit-line-base*), so its text
+;; does not change when an edit above it moves it. jolt-emit-line-base is that
+;; line while the back end emits it (jolt.host/emit-line-base); the loaded code
+;; reads jolt-unit-line-base back as it runs, which the load binds around the
+;; unit (compile-eval.ss) or, in a namespace cache file that replays the units,
+;; sets with a statement written ahead of each one.
+(define jolt-emit-line-base (make-thread-parameter #f))
+(define jolt-unit-line-base (make-thread-parameter #f))
+(define (jolt-unit-line-base-set! b) (jolt-unit-line-base b))
+;; A relative line in the text is the offset plus this flag (2^40, past any
+;; real line), so a reader can tell it from an absolute one; jolt-unit-line
+;; resolves it against the base bound as the unit runs.
+(define jolt-line-rel-flag 1099511627776)
+(define (jolt-unit-line-rel? l) (and (fixnum? l) (>= l jolt-line-rel-flag)))
+(define (jolt-unit-line l)
+  (if (jolt-unit-line-rel? l)
+      (+ (or (jolt-unit-line-base) 0) (- l jolt-line-rel-flag))
+      l))

@@ -271,7 +271,7 @@
 ;; A def's constants are built when the def loads, and an `is` quotes a nested
 ;; form, so this runs once per quoted list per load.
 (define (jolt-pos-meta l c)
-  (make-pmap (vector jolt-with-pos-kw-line l jolt-with-pos-kw-column c) 2))
+  (make-pmap (vector jolt-with-pos-kw-line (jolt-unit-line l) jolt-with-pos-kw-column c) 2))
 (define (jolt-list-pos l c . xs)
   (if (null? xs)
       (coll-with-meta jolt-empty-list (jolt-pos-meta l c))
@@ -286,7 +286,7 @@
 ;; literals.clj emits this for a quoted collection whose metadata is exactly
 ;; that, in place of a map literal per list).
 (define (jolt-with-pos x l c)
-  (jolt-with-meta x (jolt-hash-map jolt-with-pos-kw-line l jolt-with-pos-kw-column c)))
+  (jolt-with-meta x (jolt-hash-map jolt-with-pos-kw-line (jolt-unit-line l) jolt-with-pos-kw-column c)))
 (define (jolt-with-meta x m)
   (cond
     ;; a deftype with an explicit clojure.lang.IObj withMeta carries meta in a

@@ -353,37 +353,34 @@
 ;; each var they reference resolved by name per call: a loop calling an aliased
 ;; var ran 66 ns/iter in a deftest body against 8 ns in a defn. Gated on
 ;; var-cache? like emit-top-cells, so the seed mint's output does not move.
-;; The var's :line, under a unit line base (session *unit-line-base*), is put
-;; in as the def loads: the map is emitted as it is, and its :line value is
-;; replaced in place (jolt-assoc1 on a key it holds keeps its position), so the
-;; text holds only the offset.
+;; The var's :line, under a unit line base (session *unit-line-base*), is the
+;; flagged offset, which def-var-with-meta! / set-var-meta! resolve as the def
+;; loads (rt.ss jolt-meta-unit-line).
 (defn- def-meta-line [node]
   (let [l (get (:meta node) :line)]
     (when (int? l)
-      (let [t (line-text l)] (when (not= t (str l)) t)))))
-;; the map with its :line value 0, for the text: a :map IR node's pair, or the
+      (let [t (line-text l)]
+        (when (not= t (str l)) (+ session/line-rel-flag (- l session/*unit-line-base*)))))))
+;; the metadata with its :line value replaced: a :map IR node's pair, or the
 ;; static map's entry (assoc on a key it holds keeps its position)
-(defn- zero-line-pairs [mexpr]
+(defn- set-line-pairs [mexpr lt]
   (if (= :map (:op mexpr))
     (assoc mexpr :pairs
            (mapv (fn [[k v]]
                    (if (and (= :const (:op k)) (= :line (:val k)) (= :const (:op v)))
-                     [k (assoc v :val 0)]
+                     [k (assoc v :val lt)]
                      [k v]))
                  (:pairs mexpr)))
     mexpr))
 (defn- emit-def-meta [node]
-  (let [lt (def-meta-line node)
-        m (if (:meta-expr node)
-            (binding [*fnsrc-def-init?* false]
-              (let [mexpr (cond-> (:meta-expr node) lt zero-line-pairs)]
-                (if (var-cache?)
-                  (emit-with-cells #(emit mexpr))
-                  (emit mexpr))))
-            (emit-quoted (cond-> (:meta node) lt (assoc :line 0))))]
-    (if lt
-      (str "(jolt-assoc1 " m " (keyword #f \"line\") " lt ")")
-      m)))
+  (let [lt (def-meta-line node)]
+    (if (:meta-expr node)
+      (binding [*fnsrc-def-init?* false]
+        (let [mexpr (cond-> (:meta-expr node) lt (set-line-pairs lt))]
+          (if (var-cache?)
+            (emit-with-cells #(emit mexpr))
+            (emit mexpr))))
+      (emit-quoted (cond-> (:meta node) lt (assoc :line lt))))))
 
 (defn- emit-binding [b]
   (str "(" (munge-name (nth b 0)) " " (emit (nth b 1)) ")"))
@@ -1371,6 +1368,7 @@
 (defn- emit-def-node [node]
   (binding [*qualifying-ns* (when (source-reg?) (:ns node))
             *callsites* (when (trace-frames?) (atom {}))
+            session/*callsites-at-load?* (not session/*in-fn?*)
             *fnsrc-ns* (:ns node)
             *fnsrc-def* (:name node)
             *fnsrc-counter* (atom 0)
@@ -1714,8 +1712,7 @@
 (defn- emit-load-time-value [node]
   (hoist-load-time
    (binding [*const-pool* nil
-             ;; it runs as the unit loads: a line reads the unit's base directly
-             jolt.backend-scheme.hoist/*line-pool* nil
+             ;; it runs as the unit loads
              session/*in-fn?* false
              jolt.backend-scheme.hoist/*cache-cells* nil
              jolt.backend-scheme.hoist/*const-ids* nil
@@ -1854,6 +1851,7 @@
   (binding [*dl-self* dl-self
             *variadic-reg-suppressed?* (boolean anon-variadic)
             *callsites* (when (trace-frames?) (atom {}))
+            session/*callsites-at-load?* (not session/*in-fn?*)
             *fnsrc-ns* (:ns node)
             *fnsrc-def* (:name node)
             *fnsrc-counter* (atom 0)

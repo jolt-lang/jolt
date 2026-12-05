@@ -37,7 +37,8 @@
 (define source-registry-by-fqn (make-hashtable string-hash string=?))
 (define (srcreg-record-for-fqn fqn)
   (and (string? fqn) (hashtable-ref source-registry-by-fqn fqn #f)))
-(define (jolt-register-source! procname ns nm file line)
+(define (jolt-register-source! procname ns nm file line0)
+  (define line (jolt-unit-line line0))   ; converters.ss: a unit's line may be relative
   (jolt-with-mutex source-registry-mu
     (let ((rec (vector ns nm file line))
           (existing (hashtable-ref source-registry procname #f)))

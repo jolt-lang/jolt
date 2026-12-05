@@ -594,7 +594,7 @@
 ;; A site key is line*65536+col; one counting from its unit's base also has
 ;; ce-site-rel-flag set, and the base is added back as the raise reads it
 ;; (converters.ss jolt-unit-line-base, still the unit's there).
-(define ce-site-rel-flag (expt 2 40))
+(define ce-site-rel-flag jolt-line-rel-flag)
 (define (ce-site-line k)
   (if (fx>=? k ce-site-rel-flag)
       (fx+ (or (jolt-unit-line-base) 0) (fxsrl (fx- k ce-site-rel-flag) 16))

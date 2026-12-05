@@ -7,7 +7,8 @@
   (:require [clojure.string :as str]
             [jolt.ir :as ir]
             [jolt.backend-scheme.names :refer [chez-str-lit]]
-            [jolt.backend-scheme.session :refer [fresh-label var-cache? *unit-line-base* *in-fn?*]]))
+            [jolt.backend-scheme.session :refer [fresh-label var-cache? *unit-line-base* *in-fn?*
+                                                  *callsites-at-load?* line-rel-flag]]))
 
 ;; Per-site cache cells collected while emitting one top-level def. A site that
 ;; resolves a STABLE value — a devirtualized impl (constant tag/proto/method) or a
@@ -35,11 +36,9 @@
 (def ^:dynamic *cache-cells* nil)
 
 (def ^:dynamic *const-pool* nil)
-;; The first constant pool opened outside any fn body: its bindings are
-;; evaluated as the unit loads (a root def's pool, a top-level expression's),
-;; and every fn and nested pool inside it sees them, a deferred init included
-;; (its NAMEs are the pool's). Where a line value reads the unit's base.
-(def ^:dynamic *line-pool* nil)
+;; Whether the innermost constant pool is evaluated as the unit loads: opened
+;; outside any fn body (a root def's pool, a top-level expression's).
+(def ^:dynamic *pool-at-load?* false)
 
 ;; Emit a def's init (via the supplied thunk) under a fresh cache-cell collector,
 ;; then wrap the result in a let binding any cells its body registered so they
@@ -244,8 +243,7 @@
         raw (binding [*cache-cells* cells
                       *const-pool* pool
                       *const-ids* ids
-                      *line-pool* (or *line-pool*
-                                      (when (and *unit-line-base* (not *in-fn?*)) pool))]
+                      *pool-at-load?* (not *in-fn?*)]
               (emit-thunk))
         raw (if wrap-body
               (wrap-body (concat (map first (vals @pool)) (when cells @cells)) raw)
@@ -420,37 +418,23 @@
       nm)
     expr))
 
-(def ^:private line-base-read "(jolt-unit-line-base)")
-;; The emitted expression for source line L, a value the code computes (a var's
-;; :line, a registered call site, a site constant). With a unit base, the
-;; offset from it plus the base the load supplies, read where it is still the
-;; unit's: a binding in the line pool, a direct read in code that runs at load
-;; (outside any fn), or a binding in the form's load-time scope (a top-level
-;; form that is not a def: no deferred init to keep). Anywhere else, and with
-;; no base, the absolute line, which costs only the cache hit.
-(defn line-text [l]
+;; The emitted text for source line L (session *unit-line-base*): the offset
+;; from the unit's base, flagged, where its reader runs while the unit loads;
+;; the absolute line anywhere else, which costs only the cache hit. A line above
+;; the base (a form a macro spliced in from elsewhere) stays absolute too.
+(defn- rel-line-text [l]
   (let [b *unit-line-base*]
-    (if (and b (int? l) (pos? l))
-      (let [k (- l b)]
-        (cond
-          *line-pool*
-          (str "(fx+ " (let [pool *line-pool*]
-                         (or (first (get @pool line-base-read))
-                             (let [nm (fresh-label "_kc$")]
-                               (swap! pool assoc line-base-read [nm (count @pool) line-base-read])
-                               nm)))
-               " " k ")")
-          (not *in-fn?*) (str "(fx+ " line-base-read " " k ")")
-          *load-time-pool*
-          (str "(fx+ " (let [pool *load-time-pool*
-                             tail (str " " line-base-read ")")]
-                         (or (some (fn [e] (when (str/ends-with? e tail)
-                                             (subs e 1 (str/index-of e " "))))
-                                   @pool)
-                             (hoist-load-time line-base-read)))
-               " " k ")")
-          :else (str l)))
+    (if (and b (int? l) (pos? l) (>= l b))
+      (str (+ line-rel-flag (- l b)))
       (str l))))
+;; read by code where it sits: a registration, a def's metadata
+(defn line-text [l] (if *in-fn?* (str l) (rel-line-text l)))
+;; read by a construction the :quote arm hoists into the current pool, or
+;; leaves where it sits when there is none
+(defn hoisted-line-text [l]
+  (if (if *const-pool* *pool-at-load?* (not *in-fn?*)) (rel-line-text l) (str l)))
+;; read off a call site's constant at a throw (rt.ss jolt-site-snapshot)
+(defn site-line-text [l] (if *callsites-at-load?* (rel-line-text l) (str l)))
 
 (defn with-load-time-scope
   "Emit via EMIT-THUNK with a load-time scope open, wrapping the result in a

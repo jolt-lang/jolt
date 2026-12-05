@@ -148,15 +148,22 @@
 ;; lines relative to the line it starts on, *unit-line-base* (compile-eval.ss
 ;; supplies it with the form; nil everywhere else: builds, the seed, Gambit), so
 ;; the same form emits the same text wherever it sits and the per-form compile
-;; cache (loader.ss) still serves it after an edit above it moved it. The load
-;; supplies the base again as the unit runs (jolt-unit-line-base), and the text
-;; adds it back: hoist.clj line-text for a value, a lowercase #|l<k>|# marker
-;; for a trace's line, which the marker table resolves against the base the
-;; unit registered with (source-registry.ss).
+;; cache (loader.ss) still serves it after an edit above it moved it. A line
+;; value stays an integer literal, the offset plus line-rel-flag, and whatever
+;; reads it adds back the base the load binds as the unit runs
+;; (converters.ss jolt-unit-line); so it is relative only where its reader runs
+;; during that load (hoist.clj line-text). A trace's line is a lowercase
+;; #|l<k>|# marker, which the marker table resolves against the base the unit
+;; registered with (source-registry.ss).
 (def ^:dynamic *unit-line-base* nil)
+(def line-rel-flag 1099511627776)
 ;; true inside a fn body: code there runs when the fn is called, after the load
 ;; that supplied the base
 (def ^:dynamic *in-fn?* false)
+;; true while the def whose call sites *callsites* collects registers them as it
+;; loads: their lines are relative, and so may the site constants be, which are
+;; decoded against the base those registrations record (rt.ss jolt-site-snapshot)
+(def ^:dynamic *callsites-at-load?* false)
 (defn marker-head [l]
   (if-let [b *unit-line-base*] (str "l" (- l b)) (str "L" l)))
 
