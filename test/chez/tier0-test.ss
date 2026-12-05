@@ -395,11 +395,14 @@
     (lambda ()
       (jolt-compile-eval "(def t0-punt-side-fx (atom 0))" "user")
       (t0-stats-reset!)
-      (let* ((r (jolt-compile-eval "(do (swap! t0-punt-side-fx inc) (letfn [(even? [n] (if (zero? n) true (odd? (dec n)))) (odd? [n] (if (zero? n) false (even? (dec n))))] (even? 4)))" "user"))
-             (cnt (jolt-compile-eval "@t0-punt-side-fx" "user"))
-             (s (jolt-tier0-stats)))
-        (ok "punt side-effect freedom: letfn* result is true" (equal? #t r))
+      (let* ((f (jolt-compile-eval "(let [_ (swap! t0-punt-side-fx inc)] (fn [] (let [x 1] (if x (letfn [(even? [n] (if (zero? n) true (odd? (dec n)))) (odd? [n] (if (zero? n) false (even? (dec n))))] (even? 4)) false))))" "user"))
+             (s (jolt-tier0-stats))
+             (r (jolt-invoke f))
+             (cnt (jolt-compile-eval "@t0-punt-side-fx" "user")))
+        (ok "punt side-effect freedom: nested letfn* result is true" (equal? #t r))
         (ok "punt side-effect freedom: pre-punt swap! ran exactly once" (equal? 1 cnt))
+        (ok "punt side-effect freedom: whole form punted (0 executed, 1 punted)"
+            (and (= 0 (stat-ref s 'executed)) (= 1 (stat-ref s 'punted))))
         (ok "punt side-effect freedom: recorded letrec op punt" (= 1 (op-count s 'letrec))))
 
       ;; fn with :nhints punts cleanly until jolt-65
