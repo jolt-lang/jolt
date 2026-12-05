@@ -371,18 +371,36 @@
      (lambda (a b) (record-method-dispatch cmp "compare" (jolt-list a b))))
     (else (lambda (a b) (jolt-invoke2 cmp a b)))))
 (def-var! "clojure.core" "__comparator-fn" jolt-comparator-fn)
+;; AFunction.compare's reading of an answer that is not a boolean: it casts it
+;; to Number and takes intValue, so a fraction truncates toward zero (0.5 is
+;; equal), nil is a NullPointerException and anything else a
+;; ClassCastException.
+(define (cmp-number-order r)
+  (cond ((fixnum? r) r)
+        ((and (number? r) (real? r))
+         (cond ((and (exact? r) (integer? r)) r)
+               ((nan? r) 0)                      ; intValue of NaN is 0
+               ((infinite? r) (if (> r 0) 1 -1))
+               (else (exact (truncate r)))))
+        ((jolt-nil? r)
+         (jolt-throw (jolt-host-throwable "java.lang.NullPointerException"
+                       "Cannot invoke \"java.lang.Number.intValue()\" because \"n\" is null")))
+        (else
+         (jolt-throw (jolt-host-throwable "java.lang.ClassCastException"
+                       (string-append "class " (guard (e (#t "?")) (jolt-class-name r))
+                                      " cannot be cast to class java.lang.Number"))))))
 ;; A comparator as a 3-way procedure, with AFunction.compare's reading of its
-;; answer: a number is the order, a boolean is a less-than predicate (true is
-;; -1, else ask the other way round). What sorted-map-by / sorted-set-by and a
-;; java.util.TreeMap hold as their tree's comparator.
+;; answer: a boolean is a less-than predicate (true is -1, else ask the other
+;; way round), anything else is cmp-number-order's. What sorted-map-by /
+;; sorted-set-by and a java.util.TreeMap hold as their tree's comparator.
 (define (jolt-comparator->cmp c)
   (let ((f (jolt-comparator-fn c)))
     (lambda (a b)
       (let ((r (f a b)))
-        (cond ((number? r) r)
-              ((jolt-truthy? r) -1)
-              ((jolt-truthy? (f b a)) 1)
-              (else 0))))))
+        (cond ((fixnum? r) r)
+              ((eq? r #t) -1)
+              ((eq? r #f) (if (jolt-truthy? (f b a)) 1 0))
+              (else (cmp-number-order r)))))))
 (def-var! "jolt.host" "comparator->cmp" jolt-comparator->cmp)
 
 ;; Default 3-way compare as a strict less-than predicate for vector-sort!.
@@ -390,13 +408,12 @@
   (let ((r (jolt-compare a b)))
     (if (fixnum? r) (sa-ufx<? r 0) (< r 0))))
 
-;; Normalize a Clojure comparator result (number or boolean/truthy) to #t/#f.
+;; A comparator's answer as less-than, read as jolt-comparator->cmp reads it.
 (define (cmp-result-less? r)
   (cond ((fixnum? r) (sa-ufx<? r 0))
         ((eq? r #f) #f)
         ((eq? r #t) #t)
-        ((number? r) (< r 0))
-        (else (jolt-truthy? r))))
+        (else (< (cmp-number-order r) 0))))
 
 ;; sort: (sort coll) uses compare; (sort cmp coll) uses cmp, whose result may be
 ;; a 3-way number (<0 / 0 / >0) OR a boolean (a Clojure-style less-than pred).
@@ -420,6 +437,33 @@
      (let ((s (jolt-seq coll)))
        (if (jolt-nil? s) #f (list->vector (seq->list s)))))))
 
+;; A reference array is sorted where it stands: RT.sort's to-array hands back
+;; an Object[] itself, so the JVM sorts the caller's array in place (a
+;; primitive array is copied there too, and is here). natives-array.ss (not on
+;; every host) sets this to answer such an array's backing vector, else #f.
+(define sort-array-backing (lambda (coll) #f))
+;; Sort COLL with SORT!, which orders a fresh vector in place (and calls
+;; nothing for fewer than two elements), and answer the sorted seq. A
+;; reference array gets the order written back, from a copy, so a key fn or
+;; comparator that throws leaves the array's elements as they were.
+(define (jolt-sort-coll coll sort!)
+  (let ((arr (sort-array-backing coll)))
+    (if arr
+        (let ((n (vector-length arr)))
+          (if (fx=? n 0)
+              jolt-empty-list
+              (let ((v (vector-copy arr)))
+                (sort! v)
+                (let loop ((i 0))
+                  (when (fx<? i n)
+                    (vector-set! arr i (vector-ref v i))
+                    (loop (fx+ i 1))))
+                (sort-vec->result v coll))))
+        (let ((v (coll->sort-vec coll)))
+          (if (not v)
+              jolt-empty-list
+              (begin (sort! v) (sort-vec->result v coll)))))))
+
 ;; clojure.lang.ArraySeq: RT.sort copies into an Object[], sorts it in place and
 ;; hands back that array's seq, so (class (sort …)) is an ArraySeq on the JVM.
 ;; Backing it with a pvec-wrapped cseqv keeps O(1) count/first/last/drop and
@@ -435,13 +479,8 @@
     ((coll) (jolt-sort* jolt-compare-less? coll))
     ((cmp coll) (jolt-sort* (cmp->less cmp) coll))))
 (define (jolt-sort* less? coll)
-  (let ((v (coll->sort-vec coll)))
-    (if (not v)
-        jolt-empty-list
-        (begin
-          (when (fx>? (vector-length v) 1)
-            (vector-sort! less? v))
-          (sort-vec->result v coll)))))
+  (jolt-sort-coll coll
+    (lambda (v) (when (fx>? (vector-length v) 1) (vector-sort! less? v)))))
 
 ;; Specialize keyfn dispatch once per sort-by call rather than per element.
 (define (keyfn->proc keyfn)
@@ -469,9 +508,8 @@
   (case-lambda
     ((keyfn coll) (jolt-sort-by keyfn jolt-compare coll))
     ((keyfn cmp coll)
-     (let ((v (coll->sort-vec coll)))
-       (if (not v)
-           jolt-empty-list
+     (jolt-sort-coll coll
+       (lambda (v)
            (let ((n (vector-length v)))
              (when (fx>? n 1)
                (let ((less? (cmp->less cmp)))
@@ -489,8 +527,7 @@
                        (let loop ((i 0))
                          (when (sa-ufx<? i n)
                            (sa-uvector-set! v i (cdr (sa-uvector-ref v i)))
-                           (loop (sa-ufx+ i 1))))))))
-             (sort-vec->result v coll)))))))
+                           (loop (sa-ufx+ i 1))))))))))))))
 (def-var! "jolt.host" "sort-by" jolt-sort-by)
 
 ;; identical?: reference identity (Clojure ==). eq? gives pointer identity over

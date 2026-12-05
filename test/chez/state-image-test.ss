@@ -132,6 +132,10 @@
 ;; a map fn alike.
 (def-var! "user" "raw-holder"
   (jolt-vector (lambda args (if (null? args) jolt-nil (car args)))))
+;; The same kind of unnameable closure, shaped as a comparator: a sort reads
+;; its answer as a number, as AFunction.compare does.
+(def-var! "user" "raw-cmp-holder"
+  (jolt-vector (lambda (a b) (jolt-compare a b))))
 
 ;; --- the value-kind matrix: restored values must still WORK ---------------------
 ;; `rt` above compares printed forms, which settles a value type. It settles
@@ -496,7 +500,7 @@
 ;; (partial compare) would be compare ITSELF (partial's 1-arg arity), a named
 ;; fn — (first raw-holder) is a real core-tier closure with no registration
 (is "scan of a sorted-map-by with an unregistered closure reports one finding at the comparator"
-    (string-append "(let [f (jolt.host/image-scan (sorted-map-by (first raw-holder) :b 2 :a 1))]"
+    (string-append "(let [f (jolt.host/image-scan (sorted-map-by (first raw-cmp-holder) :b 2 :a 1))]"
                    " (vector (count f) (boolean (re-find #\"cmp-fn\" (str (:path (first f)))))))")
     "[1 true]")
 

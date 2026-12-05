@@ -908,7 +908,17 @@
 (define (na-head-checked? h)
   (or (fixnum? h) (string? h) (keyword-t? h) (flonum? h) (symbol-t? h) (char? h) (boolean? h)
       (jfloat? h)))
-(define (na-to-array coll)          (na-from-seq coll 'object))
+;; An Object[] (any reference array) is its own to-array, as RT.toArray hands
+;; one back uncopied; anything else is copied into a fresh Object[].
+(define (na-to-array coll)
+  (if (and (jolt-array? coll) (na-ref-kind? (jolt-array-kind coll)))
+      coll
+      (na-from-seq coll 'object)))
+;; sort and sort-by order a reference array in place (natives-seq.ss).
+(set! sort-array-backing
+  (lambda (coll)
+    (and (jolt-array? coll) (na-ref-kind? (jolt-array-kind coll))
+         (let ((v (jolt-array-vec coll))) (and (vector? v) v)))))
 ;; aclone of nil is nil, an array read punning nil like alength and aget (the
 ;; JVM raises NullPointerException; :permissive in known-divergences.edn).
 (define (na-aclone arr)
