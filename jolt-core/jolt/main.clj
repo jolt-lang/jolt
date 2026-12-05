@@ -1432,8 +1432,8 @@
     "-Sforce"   (apply -main more)
     "-Sthreads" (apply -main (rest more))))
 
-(defn- run-command
-  "Runs CMD: a built-in command, a main option, a file, or else a task."
+(defn- run-builtin
+  "Runs CMD, one of builtin-commands."
   [cmd more]
   (case cmd
     "run"          (cmd-run more)
@@ -1443,7 +1443,10 @@
     "path"         (cmd-path)
     "tasks"        (cmd-tasks)
     "completions"  (cmd-completions more)
-    "build"        (cmd-build more)
+    "build"        (cmd-build more)))
+
+(defn- run-option-or-file [cmd more]
+  (case cmd
     ;; -Sdeps '<edn>' — an extra deps.edn map merged last into the chain,
     ;; bound around the re-dispatch of the remaining argv.
     "-Sdeps"
@@ -1482,6 +1485,13 @@
       ;; non-file token falls through to a bb.edn/deps.edn :tasks lookup.
       (run-file-arg? cmd) (cmd-run (cons cmd more))
       :else (run-task cmd more false))))
+
+(defn- run-command
+  "Runs CMD: a built-in command, a main option, a file, or else a task."
+  [cmd more]
+  (if (builtin-commands cmd)
+    (run-builtin cmd more)
+    (run-option-or-file cmd more)))
 
 (defn -main [& args]
   (let [[cmd & more] args]
