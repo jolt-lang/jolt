@@ -823,7 +823,7 @@
               ;; delimiter: )" here (jolt-3amm).
               ;; the value of the last form is the load's, as Compiler.load's is
               ;; pos: the reader's (line . col) at i, kept only for a wrap
-              (ce-with-occurrences (lambda ()
+              (jolt-with-form-occurrences (lambda ()
               (let ((locate (make-ce-locator src)))
               (let loop ((i0 0) (ord 0) (last jolt-nil) (pos0 '(1 . 1)))
                 (if (>= i0 end)
@@ -831,8 +831,8 @@
                   (let* ((i (if w (ce-skip-ws src i0 end) i0))
                          (pos (if w (ce-advance src i0 i (car pos0) (cdr pos0)) pos0)))
                   ;; a form whose read minted names reads again with numbers seeded
-                  ;; from its text (compile-eval.ss ce-read-stable)
-                  (let-values (((form j) (ce-read-stable src i (chez-current-ns)
+                  ;; from its text (compile-eval.ss jolt-read-stable)
+                  (let-values (((form j) (jolt-read-stable src i (chez-current-ns)
                                                          (lambda () (rdr-read-top src i end)))))
                     (if (<= j i)
                         last

@@ -589,9 +589,9 @@
 ;; gensyms, while a reload, which binds a fresh count, mints the names it minted
 ;; last time. Bases start at 2^42, above the build's per-namespace ranges
 ;; (build.ss bld-name-base), and each form owns 2^20 numbers.
-(define ce-form-occurrences (make-thread-parameter #f))
-(define (ce-name-base h ns tag)
-  (let* ((t (ce-form-occurrences))
+(define jolt-form-occurrences (make-thread-parameter #f))
+(define (jolt-form-name-base h ns tag)
+  (let* ((t (jolt-form-occurrences))
          (occ (if t
                   (let* ((k (string-append tag ns ":" (number->string h)))
                          (n (hashtable-ref t k 0)))
@@ -605,22 +605,22 @@
 ;; read of a form minted names (a #() literal, a `x# in a syntax-quote): the
 ;; form is read again from its text, src[i,j), with numbers seeded from that
 ;; text. READ is (lambda () (values form j)) over the reader at i.
-(define (ce-read-stable src i ns read)
+(define (jolt-read-stable src i ns read)
   (let ((a0 rdr-anon-counter) (s0 rdr-sq-gensym-counter))
     (let-values (((form j) (read)))
       (if (and (eqv? a0 rdr-anon-counter) (eqv? s0 rdr-sq-gensym-counter))
           (values form j)
           (parameterize ((jolt-name-frame
                           (make-jolt-name-frame
-                           (ce-name-base (jolt-hash (substring src i j)) ns "r:"))))
+                           (jolt-form-name-base (jolt-hash (substring src i j)) ns "r:"))))
             (read))))))
 ;; Bind a fresh occurrence count for one load (a file, an eval-string).
-(define (ce-with-occurrences thunk)
-  (parameterize ((ce-form-occurrences (make-hashtable string-hash string=?)))
+(define (jolt-with-form-occurrences thunk)
+  (parameterize ((jolt-form-occurrences (make-hashtable string-hash string=?)))
     (thunk)))
 
 (define (jolt-analyze-emit-form form ns)
-  (parameterize ((jolt-name-frame (make-jolt-name-frame (ce-name-base (jolt-hash form) ns ""))))
+  (parameterize ((jolt-name-frame (make-jolt-name-frame (jolt-form-name-base (jolt-hash form) ns ""))))
     (jolt-analyze-emit-form* form ns)))
 (define (jolt-analyze-emit-form* form ns)
   (let* ((armed (jolt-eval-site-armed))
@@ -821,7 +821,7 @@
 ;; of their own and run outside any.
 (define (ce-expand-to-top-do form ns)
   (if (cseq? form)
-      (parameterize ((jolt-name-frame (make-jolt-name-frame (ce-name-base (jolt-hash form) ns "x:"))))
+      (parameterize ((jolt-name-frame (make-jolt-name-frame (jolt-form-name-base (jolt-hash form) ns "x:"))))
         (ce-expand-to-top-do* form ns))
       #f))
 (define (ce-expand-to-top-do* form ns)
@@ -946,9 +946,9 @@
 ;; Source string -> value (read one form, compile + eval on Chez, in the
 ;; top-level environment where rt.ss's runtime procedures live).
 (define (jolt-compile-eval src ns)
-  (ce-with-occurrences
+  (jolt-with-form-occurrences
    (lambda ()
-     (let-values (((form j) (ce-read-stable src 0 ns
+     (let-values (((form j) (jolt-read-stable src 0 ns
                                             (lambda () (values (jolt-ce-read src) (string-length src))))))
        (jolt-compile-eval-form form ns)))))
 
@@ -1189,7 +1189,7 @@
                               (else ls-file-cells))
           (lambda ()
             (parameterize ((rdr-source-file path) (jolt-load-wrap #f)
-                           (ce-form-occurrences (make-hashtable string-hash string=?)))
+                           (jolt-form-occurrences (make-hashtable string-hash string=?)))
              (let ((locate (make-ce-locator s)))
               ;; rdr-read-top, not rdr-read-form: a stray close delimiter is
               ;; "Unmatched delimiter", raised when the read reaches it, after the
@@ -1201,7 +1201,7 @@
                     result
                     (let* ((k (if w (ce-skip-ws s i end) i))
                            (pos (if w (ce-advance s i k (car pos) (cdr pos)) pos)))
-                      (let-values (((form j) (ce-read-stable s k (chez-current-ns)
+                      (let-values (((form j) (jolt-read-stable s k (chez-current-ns)
                                                              (lambda () (rdr-read-top s k end)))))
                         (if (> j k)
                             (loop j

@@ -1,7 +1,7 @@
 ;; run-emit-stable.ss — a form compiles to the same text whatever ran before it.
 ;;
 ;; Each top-level form compiles inside a name frame seeded from the form
-;; (converters.ss make-jolt-name-frame, compile-eval.ss ce-name-base), so the
+;; (converters.ss make-jolt-name-frame, compile-eval.ss jolt-form-name-base), so the
 ;; labels, generated names and gensyms in its emitted text do not depend on how
 ;; many names the process minted first. A compile cache keyed on that text
 ;; depends on it. This gate pins:
@@ -13,7 +13,9 @@
 ;;      and a reload of the same text mints the same names again;
 ;;   5. a runtime (gensym) keeps drawing from the process counter;
 ;;   6. a top-level macro that expands to a (do ...) (defrecord) mints the same
-;;      names on every load: its expansion runs in a frame of its own.
+;;      names on every load: its expansion runs in a frame of its own;
+;;   7. a small defn a guarded splice may copy carries the same token on its
+;;      second load (the salt is a digest of its body, not a per-compile nonce).
 ;;
 ;;   chez --script host/chez/run-emit-stable.ss
 (import (chezscheme))
@@ -56,9 +58,9 @@
 ;; define everything once, so each form resolves when emitted alone
 (for-each (lambda (s) (jolt-compile-eval s "es.t")) corpus)
 
-;; read the way a load does (ce-read-stable), then emit through the framed seam
+;; read the way a load does (jolt-read-stable), then emit through the framed seam
 (define (emit-src src)
-  (let-values (((form j) (ce-read-stable src 0 "es.t"
+  (let-values (((form j) (jolt-read-stable src 0 "es.t"
                                          (lambda () (values (jolt-ce-read src) (string-length src))))))
     (jolt-analyze-emit-form form "es.t")))
 
@@ -99,7 +101,7 @@
 
 ;; 3. a read that mints names reads again to the same names
 (define (read-pr src)
-  (let-values (((form j) (ce-read-stable src 0 "es.t"
+  (let-values (((form j) (jolt-read-stable src 0 "es.t"
                                          (lambda () (values (jolt-ce-read src) (string-length src))))))
     (jolt-pr-str form)))
 (let ((a (read-pr "(map #(+ % 1) `(x# y#))")) (b (read-pr "(map #(+ % 1) `(x# y#))")))
@@ -140,6 +142,24 @@
        (b (texts-of "(defrecord Q [a b])")))
   (check! "6. a defrecord's units emit the same text on every load"
           (and (= (length a) (length b)) (andmap string=? a b))))
+;; 7. the guarded-inline token: a defn loaded twice (still defined once when
+;;    the second load compiles it, so still a candidate) emits the same text.
+;;    Guarded inlining is on in the CLI (cli.ss), off in this harness.
+(set-guarded-inline-flag! #t)
+(let* ((a (texts-of "(defn sm7 [x] (inc x))"))
+       (b (texts-of "(defn sm7 [x] (inc x))")))
+  (check! "7. the defn carries an inline mark (the check is not vacuous)"
+          ;; any unit: the first is the outer (load-string ...) call
+          (and (exists (lambda (s)
+                         (let ((k "jolt-inline-mark!"))
+                           (let loop ((i 0)) (and (<= (+ i (string-length k)) (string-length s))
+                                                  (or (string=? (substring s i (+ i (string-length k))) k)
+                                                      (loop (+ i 1)))))))
+                       a)
+               #t))
+  (check! "7. a small defn's second load emits the same text"
+          (and (= (length a) (length b)) (andmap string=? a b))))
+(set-guarded-inline-flag! #f)
 (set! jolt-analyze-emit-form real-emit)
 
 (printf "emit-stable: ~a checks, ~a failure(s)\n" checks fails)

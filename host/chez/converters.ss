@@ -351,6 +351,28 @@
        (jolt-symbol/unpooled (if (jolt-nil? ns) #f ns) nm)))
     (args (throw-jvm (quote ArityException) "Wrong number of args passed to: symbol"))))
 
+;; A 60-bit hash of every character of S, two 30-bit lanes in one pass: FNV-1a
+;; and a multiply-add. The traced path asks twice for the same text (the marker
+;; table's name, then the compile cache's path), so the last answer is kept,
+;; keyed by the string object itself; one pair, replaced whole, so a reader on
+;; another thread sees a matching pair or none.
+(define jolt-text-hash-memo (cons #f 0))
+(define (jolt-text-hash60 s)
+  (let ((m jolt-text-hash-memo))
+    (if (eq? (car m) s)
+        (cdr m)
+        (let ((h (jolt-text-hash60* s)))
+          (set! jolt-text-hash-memo (cons s h))
+          h))))
+(define (jolt-text-hash60* s)
+  (let ((n (string-length s)))
+    (let loop ((i 0) (a 2166136261) (b 7))
+      (if (fx=? i n)
+          (+ (* (fxlogand a #x3FFFFFFF) (expt 2 30)) b)
+          (let ((c (char->integer (string-ref s i))))
+            (loop (fx+ i 1)
+                  (fxlogand (fx* (fxlogxor a c) 16777619) #xFFFFFFFF)
+                  (fxlogand (fx+ (fx* b 31) c) #x3FFFFFFF)))))))
 ;; --- per-form name frames -----------------------------------------------------
 ;; While a top-level form compiles to run (compile-eval.ss jolt-analyze-emit-form,
 ;; and the loaders' re-read of a form whose read minted names), every counter
