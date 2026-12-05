@@ -2473,14 +2473,21 @@
     (class-ctor-set! tag ctor)
     (when (and (not (lazy-shims-provides?
                       (symbol-t-name name-sym)))
-               (or (not (hashtable-ref
-                          class-ctors-tbl
-                          (symbol-t-name name-sym)
-                          #f))
-                   (hashtable-ref
-                     chez-simple-name-tag
-                     (symbol-t-name name-sym)
-                     #f)))
+               (let ((cur (hashtable-ref
+                            class-ctors-tbl
+                            (symbol-t-name name-sym)
+                            #f))
+                     (prior (hashtable-ref
+                              chez-simple-name-tag
+                              (symbol-t-name name-sym)
+                              #f)))
+                 (or (not cur)
+                     (and prior
+                          (eq? cur
+                               (hashtable-ref
+                                 class-ctors-tbl
+                                 prior
+                                 #f))))))
       (class-ctor-set! (symbol-t-name name-sym) ctor))
     (jolt-with-mutex
       rec-tbl-mu
