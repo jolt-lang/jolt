@@ -219,6 +219,17 @@
       (watch-service-state-thread?-set! st #t)
       (fork-thread/daemon #t (lambda () (watch-thread-loop ws))))))
 
+;; The key a directory registers under: its file key, as PollingWatchService
+;; keys it, with its birth time. Linux hands a deleted directory's inode to the
+;; next one made, and the file key alone would answer the dead directory's key
+;; (signalled, so its events never queue); inotify gives the new directory a new
+;; watch. A renamed directory keeps both, and its key, as under inotify.
+(define (watch-dir-identity fp)
+  (let ((k (nio-file-key fp #t))
+        (born (nio-read-time fp "creationTime" #t)))
+    (cons (if (jolt-nil? k) (jfile-abs fp) (jhost-state k))
+          (if born (file-time-ns born) 0))))
+
 ;; PollingWatchService.register, Path.register's answer on the host filesystem.
 (define (watch-register path ws . rest)
   (let* ((args (map (lambda (x) (if (jolt-array? x) (ja->list x) (list x))) rest))
@@ -247,8 +258,7 @@
         (let* ((fp (nfp path)) (shown (nio-shown path)))
           (unless (or (file-exists? fp) (nio-is-symlink? fp)) (nio-no-such-file shown))
           (unless (file-directory? fp) (nio-fs-throw "java.nio.file.NotDirectoryException" shown))
-          (let* ((fk (let ((k (nio-file-key fp #t)))
-                       (if (jolt-nil? k) (jfile-abs fp) (jhost-state k))))
+          (let* ((fk (watch-dir-identity fp))
                  (existing (jolt-with-mutex (watch-service-state-mu st)
                              (hashtable-ref (watch-service-state-keys st) fk #f)))
                  (key (or existing
