@@ -301,9 +301,11 @@
 ;; both targets) set!s this to look there.
 (define jhost-compare-method? (lambda (x) #f))
 (define (jolt-comparator-fn cmp)
-  (if (or (iface-method cmp "compare" #f) (jhost-compare-method? cmp))
-      (lambda (a b) (record-method-dispatch cmp "compare" (jolt-list a b)))
-      (lambda (a b) (jolt-invoke2 cmp a b))))
+  (cond
+    ((procedure? cmp) (lambda (a b) (jolt-site-kept (cmp a b))))
+    ((or (iface-method cmp "compare" #f) (jhost-compare-method? cmp))
+     (lambda (a b) (record-method-dispatch cmp "compare" (jolt-list a b))))
+    (else (lambda (a b) (jolt-invoke2 cmp a b)))))
 (def-var! "clojure.core" "__comparator-fn" jolt-comparator-fn)
 ;; A comparator as a 3-way procedure, with AFunction.compare's reading of its
 ;; answer: a number is the order, a boolean is a less-than predicate (true is
@@ -319,26 +321,113 @@
               (else 0))))))
 (def-var! "jolt.host" "comparator->cmp" jolt-comparator->cmp)
 
+;; Default 3-way compare as a strict less-than predicate for vector-sort!.
+(define (jolt-compare-less? a b)
+  (let ((r (jolt-compare a b)))
+    (if (fixnum? r) (sa-ufx<? r 0) (< r 0))))
+
+;; Normalize a Clojure comparator result (number or boolean/truthy) to #t/#f.
+(define (cmp-result-less? r)
+  (cond ((fixnum? r) (sa-ufx<? r 0))
+        ((eq? r #f) #f)
+        ((eq? r #t) #t)
+        ((number? r) (< r 0))
+        (else (jolt-truthy? r))))
+
 ;; sort: (sort coll) uses compare; (sort cmp coll) uses cmp, whose result may be
 ;; a 3-way number (<0 / 0 / >0) OR a boolean (a Clojure-style less-than pred).
 (define (cmp->less cmp)
-  (let ((f (jolt-comparator-fn cmp)))
-    (lambda (a b)
-      (let ((r (f a b)))
-        (if (number? r) (< r 0) (jolt-truthy? r))))))
-(define jolt-sort
-  (case-lambda
-    ((coll) (jolt-sort* (cmp->less jolt-compare) coll))
-    ((cmp coll) (jolt-sort* (cmp->less cmp) coll))))
+  (cond
+    ((eq? cmp jolt-compare) jolt-compare-less?)
+    ((procedure? cmp)
+     (lambda (a b) (cmp-result-less? (jolt-site-kept (cmp a b)))))
+    (else
+     (let ((f (jolt-comparator-fn cmp)))
+       (lambda (a b) (cmp-result-less? (f a b)))))))
+
+;; Materialize coll into a fresh mutable Scheme vector, or #f if empty.
+;; A pvec copies its trie leaves directly via pvec-v (no intermediate cseq/list).
+(define (coll->sort-vec coll)
+  (cond
+    ((jolt-nil? coll) #f)
+    ((pvec? coll)
+     (if (fx=? (pvec-cnt coll) 0) #f (pvec-v coll)))
+    (else
+     (let ((s (jolt-seq coll)))
+       (if (jolt-nil? s) #f (list->vector (seq->list s)))))))
+
 ;; clojure.lang.ArraySeq: RT.sort copies into an Object[], sorts it in place and
 ;; hands back that array's seq, so (class (sort …)) is an ArraySeq on the JVM.
+;; Backing it with a pvec-wrapped cseqv keeps O(1) count/first/last/drop and
+;; tight vec-reduce without allocating a linked cseq cell per element.
 ;; The reference gives that seq the collection's metadata.
+(define (sort-vec->result v coll)
+  (let ((r (cseq-vec (vector-ref v 0) (make-pvec v #f) 0 sk-array-seq))
+        (m (jolt-meta coll)))
+    (if (jolt-nil? m) r (jolt-with-meta r m))))
+
+(define jolt-sort
+  (case-lambda
+    ((coll) (jolt-sort* jolt-compare-less? coll))
+    ((cmp coll) (jolt-sort* (cmp->less cmp) coll))))
 (define (jolt-sort* less? coll)
-  (let ((s (jolt-seq coll)))
-    (if (jolt-nil? s) jolt-empty-list
-        (let ((r (list->cseq/k (list-sort less? (seq->list s)) sk-array-seq))
-              (m (jolt-meta coll)))
-          (if (jolt-nil? m) r (jolt-with-meta r m))))))
+  (let ((v (coll->sort-vec coll)))
+    (if (not v)
+        jolt-empty-list
+        (begin
+          (when (fx>? (vector-length v) 1)
+            (vector-sort! less? v))
+          (sort-vec->result v coll)))))
+
+;; Specialize keyfn dispatch once per sort-by call rather than per element.
+(define (keyfn->proc keyfn)
+  (cond
+    ((procedure? keyfn)
+     (lambda (x) (jolt-site-kept (keyfn x))))
+    ((keyword-t? keyfn)
+     (lambda (x)
+       (if (pmap? x)
+           (pmap-fast-get x keyfn jolt-nil)
+           (jolt-site-kept (jolt-get x keyfn)))))
+    ((pmap? keyfn)
+     (lambda (x) (jolt-site-kept (pmap-fast-get keyfn x jolt-nil))))
+    ((pvec? keyfn)
+     (lambda (x) (pvec-ref-or keyfn x (jolt-site-kept (jolt-invoke1 keyfn x)))))
+    (else
+     (lambda (x) (jolt-site-kept (jolt-invoke1 keyfn x))))))
+
+;; Native sort-by: avoids wrapping keyfn+comparator through multiple Clojure/host
+;; closure layers, and precomputes keys once per element (Schwartzian decorate-
+;; sort-undecorate) so O(n log n) comparisons do not recompute keyfn (or
+;; re-allocate key vectors from juxt). For n <= 1, neither keyfn nor cmp is
+;; called (matching Clojure).
+(define jolt-sort-by
+  (case-lambda
+    ((keyfn coll) (jolt-sort-by keyfn jolt-compare coll))
+    ((keyfn cmp coll)
+     (let ((v (coll->sort-vec coll)))
+       (if (not v)
+           jolt-empty-list
+           (let ((n (vector-length v)))
+             (when (fx>? n 1)
+               (let ((less? (cmp->less cmp)))
+                 (if (eq? keyfn jolt-identity-fn)
+                     (vector-sort! less? v)
+                     (let ((kf (keyfn->proc keyfn)))
+                       (let loop ((i 0))
+                         (when (sa-ufx<? i n)
+                           (let ((x (sa-uvector-ref v i)))
+                             (sa-uvector-set! v i (cons (kf x) x)))
+                           (loop (sa-ufx+ i 1))))
+                       (if (eq? less? jolt-compare-less?)
+                           (vector-sort! (lambda (a b) (jolt-compare-less? (car a) (car b))) v)
+                           (vector-sort! (lambda (a b) (less? (car a) (car b))) v))
+                       (let loop ((i 0))
+                         (when (sa-ufx<? i n)
+                           (sa-uvector-set! v i (cdr (sa-uvector-ref v i)))
+                           (loop (sa-ufx+ i 1))))))))
+             (sort-vec->result v coll)))))))
+(def-var! "jolt.host" "sort-by" jolt-sort-by)
 
 ;; identical?: reference identity (Clojure ==). eq? gives pointer identity over
 ;; the value model — interned keywords/fixnums/nil compare equal, distinct
