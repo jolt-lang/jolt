@@ -61,32 +61,50 @@
 
   or for a whole run, JOLT_PROFILE=sample. A thread started while sampling is on
   is sampled from its start, and one already running joins within a few milliseconds
-  of CPU time. Frames erased by tail calls are not on the stack, and a
-  thread blocked in a wait uses no CPU and is not sampled."
+  of CPU time. A thread blocked in a wait uses no CPU and is not sampled.
+
+  A fn whose body ends in a call has no frame while that call runs: Chez makes
+  it a tail call, as the JVM does not. So in plain compiled code such a caller
+  is missing from the stacks, and its callee's time is charged to whatever
+  called it instead. Code compiled under (prof/instrument! :frames) keeps those
+  frames, at the cost of the stack a tail call saves; recur stays a jump, so a
+  loop runs as fast as it did. sample! with :keep-frames does that for the code
+  loaded while it runs, and JOLT_PROFILE=sample-frames for the whole run:
+
+    (prof/sample! {:keep-frames true})
+    (require 'my.app :reload)
+    (my.app/run)
+    (prof/stop-sampling!)
+
+  Only code compiled that way keeps them: clojure.core and the rest of the
+  stdlib ship compiled, so their tail calls stay erased. An anonymous fn is named
+  as Clojure demunges its class, ns/def/fn--n, at its def's file."
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
             [jolt.host :as host]))
 
 (defn instrument!
   "Turn on instrumentation for code compiled from now on, or with false turn it
-  off. mode is true (or :counts) for the execution counters, or :debug for
-  debug locals: code compiled under :debug keeps every fn's params and locals
-  visible to its frame, for jolt.debug/frames to read. One mode at a time; code
-  already compiled keeps what it was compiled with either way. Returns true;
-  throws on any other mode, or when the host cannot instrument."
+  off. mode is true (or :counts) for the execution counters, :debug for debug
+  locals, or :frames for kept frames. Code compiled under :debug keeps every
+  fn's params and locals visible to its frame, for jolt.debug/frames to read.
+  Code compiled under :frames keeps the frame of a fn whose body ends in a call
+  while that call runs, for the sampler to see; :debug does too. One mode at a
+  time; code already compiled keeps what it was compiled with either way.
+  Returns true; throws on any other mode, or when the host cannot instrument."
   ([] (instrument! true))
   ([mode]
-   (when-not (contains? #{true false nil :counts :debug} mode)
+   (when-not (contains? #{true false nil :counts :debug :frames} mode)
      (throw (ex-info (str "jolt.profile: unknown instrument! mode " (pr-str mode)
-                          "; expected true, :counts, :debug or false")
+                          "; expected true, :counts, :debug, :frames or false")
                      {:mode mode})))
-   (let [debug? (= mode :debug)]
-     (if (host/profile-instrument! (if debug? :debug (boolean mode)))
-       true
-       (throw (ex-info (if debug?
-                         "jolt.profile: this host cannot keep debug locals"
-                         "jolt.profile: this host has no compile-profile counters")
-                       {:host :unsupported}))))))
+   (if (host/profile-instrument! (if (#{:debug :frames} mode) mode (boolean mode)))
+     true
+     (throw (ex-info (case mode
+                       :debug "jolt.profile: this host cannot keep debug locals"
+                       :frames "jolt.profile: this host cannot keep frames"
+                       "jolt.profile: this host has no compile-profile counters")
+                     {:host :unsupported})))))
 
 (defn instrumenting?
   "True while code being compiled is instrumented, in either mode."
@@ -94,7 +112,7 @@
   (boolean (host/profile-instrumenting?)))
 
 (defn instrument-mode
-  "What code compiled now carries: :counts, :debug, or nil."
+  "What code compiled now carries: :counts, :debug, :frames, or nil."
   []
   (host/profile-instrument-mode))
 
@@ -307,25 +325,44 @@
 
 ;; --- sampling -------------------------------------------------------------------
 
+;; true while sample! :keep-frames has the :frames compile on, for
+;; stop-sampling! to turn it off again
+(defonce ^:private keeping-frames (atom false))
+
+(defn- end-keep-frames! []
+  (when (compare-and-set! keeping-frames true false)
+    (when (= :frames (instrument-mode))
+      (instrument! false))))
+
 (defn sample!
   "Start sampling every thread that runs jolt code, dropping the samples of any
   earlier run. Options:
 
     :interval-ms  thread CPU time between samples (default 1)
     :depth        frames kept per stack, innermost first (default 64)
+    :keep-frames  compile the code loaded until stop-sampling! as
+                  (instrument! :frames) does, so a fn that ends in a call
+                  keeps its frame (default false; no effect while another
+                  instrument! mode is on)
 
   Returns true; throws when the host cannot sample."
   ([] (sample! {}))
-  ([{:keys [interval-ms depth] :or {interval-ms 1 depth 64}}]
+  ([{:keys [interval-ms depth keep-frames] :or {interval-ms 1 depth 64}}]
+   (end-keep-frames!)
    (if (host/sample-start! (long (* interval-ms 1000000)) (long depth))
-     true
+     (do (when (and keep-frames (nil? (instrument-mode)))
+           (instrument! :frames)
+           (reset! keeping-frames true))
+         true)
      (throw (ex-info "jolt.profile: this host cannot sample stacks"
                      {:host :unsupported})))))
 
 (defn stop-sampling!
-  "Stop sampling. The samples stay readable until the next sample!."
+  "Stop sampling, and end the :keep-frames compile a sample! started. The
+  samples stay readable until the next sample!."
   []
   (host/sample-stop!)
+  (end-keep-frames!)
   nil)
 
 (defn sampling?
@@ -361,7 +398,10 @@
   "Time per fn, most self time first, as maps of :fn, :file, :line (where it is
   defined), :self-ms (in the fn itself), :total-ms (in it and what it called)
   and :samples (samples it was on the stack for). A recursive fn counts once per
-  stack."
+  stack. A fn whose body ends in a call is not on the stack while that call
+  runs unless it was compiled under (instrument! :frames) or sample!'s
+  :keep-frames, so in plain compiled code its :total-ms misses that call's
+  time, and a fn that does nothing but make one may have no row."
   []
   (->> (samples)
        (reduce (fn [acc {:keys [stack ms count]}]
@@ -374,7 +414,10 @@
 
 (defn sample-lines
   "Self time per line, most first, as maps of :file, :line, :fn, :self-ms and
-  :samples. A sample is charged to its innermost frame that has a source line."
+  :samples. A sample is charged to its innermost frame that has a source line.
+  A frame stopped where Chez kept no source position reads at its fn's def
+  line: the usual case is a loop whose body is arithmetic, where the samples
+  land at the generic number calls the arithmetic expands into."
   []
   (->> (samples)
        (reduce (fn [acc {:keys [stack ms count]}]

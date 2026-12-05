@@ -211,6 +211,13 @@
 ;; jump (emit-recur). So debug-compiled code loses tail calls except recur, as on
 ;; the JVM. Off, nothing here emits a byte, so the seed mint is unchanged.
 (defn debug-locals? [] (boolean (some-> (:debug-locals? (cur)) deref)))
+;; Kept frames (jolt.profile/instrument! :frames, #2122): the tail-leaf half of
+;; debug locals and nothing else. Every tail leaf in a fn body is emitted
+;; non-tail and followed by (keep-live #f), which cp0 leaves in place, so the
+;; fn's frame is on the stack while its last call runs and a stack sampler sees
+;; the caller. No scope records, and recur stays a jump, so a loop runs at its
+;; usual speed. Off, nothing emits a byte.
+(defn keep-frames? [] (boolean (some-> (:keep-frames? (cur)) deref)))
 (def ^:dynamic *dbg-scope* nil)
 ;; The analyzer's own locals (gen-name: _r$<prefix><n>, a raw catch value, a
 ;; destructured arg) are not the program's, so no scope record names them, and

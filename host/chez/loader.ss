@@ -2517,8 +2517,9 @@
           ;; counters, and what an instrumented compile would write to the cache
           ;; is the slower code every later run would load
           (not (sa-profile-instrumenting?))
-          ;; ...and jolt.profile's :debug mode keeps locals that cached code lacks
-          (not (jolt-debug-locals-instrumenting?))
+          ;; ...and jolt.profile's :debug and :frames modes keep frames (and
+          ;; :debug locals) that cached code lacks
+          (not (jolt-frames-instrumenting?))
           (or (not (ldr-source-only?)) (ldr-build-aot-cache?))
           (not (ldr-install-file? file))
           ;; no fingerprint = we can't tell this runtime from another one, so
@@ -3796,7 +3797,7 @@
     (if (and (aot-cache-enabled?)
              (not (ldr-reload-all?))
              (not (sa-profile-instrumenting?))
-             (not (jolt-debug-locals-instrumenting?))
+             (not (jolt-frames-instrumenting?))
              (not (ldr-source-only?))
              (aot-runtime-fingerprint)
              (aot-cache-usable?))
@@ -4117,7 +4118,7 @@
   (and (aot-cache-enabled?)
        (not (aot-env-off? "JOLT_FORM_CACHE"))
        (not (sa-profile-instrumenting?))
-       (not (jolt-debug-locals-instrumenting?))
+       (not (jolt-frames-instrumenting?))
        (aot-runtime-fingerprint)
        #t))
 (define (formc-header scm traced?)

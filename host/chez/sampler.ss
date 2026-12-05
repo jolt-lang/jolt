@@ -27,9 +27,10 @@
 ;; Sites resolve to Clojure fns and lines only when the profile is read, through
 ;; the same path error traces use (source-registry.ss srcreg-logical-frames).
 ;;
-;; What it cannot show: frames erased by tail calls, threads blocked in a wait
-;; (this is a CPU profile), and the difference between a leaf and its caller when
-;; the leaf makes no call the timer could be polled at.
+;; What it cannot show: frames erased by tail calls (code compiled under
+;; jolt.profile's :frames mode keeps them), threads blocked in a wait (this is a
+;; CPU profile), and the difference between a leaf and its caller when the leaf
+;; makes no call the timer could be polled at.
 
 (define jolt-sample-gen 0)            ; bumped by each start; a thread on an older one rejoins
 (define jolt-sample-interval 1000000) ; nanoseconds of thread CPU time between samples
@@ -206,12 +207,19 @@
         fs)))
 (define (sample-frame-row f)
   (let ((r (srcreg-frame-rec f)) (line (srcreg-frame-line f)))
-    (if (vector? r)
-        (vector (string-append (vector-ref r 0) "/" (vector-ref r 1))
-                (and (string? (vector-ref r 2)) (vector-ref r 2))
-                (or line (vector-ref r 3))
-                (vector-ref r 3))
-        (vector (srcreg-display-name (srcreg-frame-nm f)) #f #f #f))))
+    (cond
+      ((vector? r)
+       (vector (string-append (vector-ref r 0) "/" (vector-ref r 1))
+               (and (string? (vector-ref r 2)) (vector-ref r 2))
+               (or line (vector-ref r 3))
+               (vector-ref r 3)))
+      ;; an anonymous fn in a registered def: ns/def/fn--n at the def's file
+      ((srcreg-anon-frame-info f)
+       => (lambda (a)
+            (vector (car a) (cadr a) (or (caddr a) (cadddr a)) (cadddr a))))
+      ;; anything else by its display name, which demangles an anonymous fn
+      ;; of a def nothing registered (clojure.core's) the same way
+      (else (vector (srcreg-display-name (srcreg-frame-nm f)) #f #f #f)))))
 
 ;; Every recorded stack as (thread count nanos frames), frames a list of
 ;; #(name file line def-line) ROOT FIRST.
@@ -265,9 +273,11 @@
 ;; does a built binary's launcher, which is why the report does not depend on
 ;; jolt.profile: a binary has it only when the app requires it. When it is there
 ;; its report is used; otherwise the fns tables are printed from here.
+;; sample-frames is the same sampling; the CLI also compiles the app under
+;; :frames for it, which a built binary, compiled already, cannot.
 (define (jolt-sample-init-from-env!)
   (let ((e (getenv "JOLT_PROFILE")))
-    (when (and (string? e) (string=? e "sample")
+    (when (and (string? e) (or (string=? e "sample") (string=? e "sample-frames"))
                (jolt-sample-start! jolt-sample-interval jolt-sample-depth))
       (jolt-add-runtime-shutdown-hook jolt-sample-report-at-exit))))
 
