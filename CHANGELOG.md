@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **A prebuilt for aarch64 Linux.** Releases now ship
+  `jolt-<version>-aarch64-linux.tar.gz`, built in manylinux2014 on an arm64
+  runner like the x86_64 one, and the install script picks it on an arm64
+  Linux machine.
+
 ### Fixed
 
 - **`jolt -A:alias build` reads the alias's `:jolt/build`.** An alias such as
