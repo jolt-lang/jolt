@@ -369,7 +369,7 @@
             (if force? (jolt-seq cr) cr))
         (if (fx>=? i1 (pvec-count v))
             jolt-nil
-            (make-cseqv (pvec-nth-d v i1 jolt-nil) #f (cseq-kind s) jolt-nil v i1 #f)))))
+            (make-cseqv (pvec-nth-in-range v i1) #f (cseq-kind s) jolt-nil v i1 #f)))))
 ;; An array's own seq (natives-array.ss arr->seq) is a cell of one of the
 ;; sk-array-cells kinds above, and its head is the ARRAY, not an element: first
 ;; reads the array at the cell's index (the array's length less the cell's
@@ -652,8 +652,24 @@
 (define (jolt-register-variadic! v proc)
   (jolt-with-mutex variadic-tbl-mu (hashtable-set! variadic-fixed-arity-tbl proc v))
   proc)
+;; A native factory that mints variadic closures in a hot loop (natives-seq.ss
+;; jolt-fnil) registers its lambdas once at boot instead of each closure, by the
+;; code-name string OBJECT a sample closure answers: every closure of one lambda
+;; answers that same object, so the probe below is an assq on it. Keyed by the
+;; string's contents it was a string hash on every apply of an unregistered fn
+;; (~20ns on (apply vector x v)). Written only at boot, so read unlocked. A
+;; back end whose closures answer no stable name (Gambit) never matches here,
+;; and the factory registers each closure instead.
+(define variadic-code-names '())
+(define (jolt-register-variadic-code! v proc)
+  (let ((nm (sa-procedure-code-name proc)))
+    ;; lambdas bound under one name share its string, so a miss scans each once
+    (when (and nm (not (assq nm variadic-code-names)))
+      (set! variadic-code-names (cons (cons nm v) variadic-code-names)))))
 (define (variadic-fixed-arity-of proc)
-  (jolt-with-mutex variadic-tbl-mu (hashtable-ref variadic-fixed-arity-tbl proc #f)))
+  (or (jolt-with-mutex variadic-tbl-mu (hashtable-ref variadic-fixed-arity-tbl proc #f))
+      (let ((e (assq (sa-procedure-code-name proc) variadic-code-names)))
+        (and e (cdr e)))))
 ;; The rest binding emitted for every variadic arity. A boxed rest is the seq
 ;; itself; anything else is the ordinary Chez rest list.
 (define (jolt-rest-seq xs)
@@ -1071,8 +1087,17 @@
               (if (empty-list-t? acc)
                   (make-cseqn (seq-first s) jolt-nil sk-list jolt-nil 1)
                   (make-cseqn (seq-first s) acc sk-list jolt-nil (fx+ (cseqn-cnt acc) 1)))))))
-(define (jolt-last coll) (let loop ((s (jolt-seq coll)) (last jolt-nil))
-                           (if (jolt-nil? s) last (loop (jolt-seq (seq-more s)) (seq-first s)))))
+(define (jolt-last coll)
+  (cond
+    ((pvec? coll)
+     (let ((n (pvec-cnt coll)))
+       (if (fx>? n 0) (pvec-nth-in-range coll (fx- n 1)) jolt-nil)))
+    ((and (cseqv? coll) (not (cseqv-crest coll)))
+     (let* ((v (cseqv-cvec coll)) (n (pvec-cnt v)))
+       (if (fx>? n (cseqv-ci coll)) (pvec-nth-in-range v (fx- n 1)) jolt-nil)))
+    (else
+     (let loop ((s (jolt-seq coll)) (last jolt-nil))
+       (if (jolt-nil? s) last (loop (jolt-seq (seq-more s)) (seq-first s)))))))
 ;; nth over a seq (walks; forces lazily). default? selects the 3-arg behavior.
 (define (seq-nth coll i default? d)
   (if (fx<? i 0) (if default? d (jolt-throw (jolt-host-throwable "java.lang.IndexOutOfBoundsException" jolt-nil)))
@@ -2076,7 +2101,7 @@
     ;; a map or a keyword as the fn -- (m k), (map :k xs) -- straight to the
     ;; lookup jolt-invoke-t1 and jolt-get would reach two calls later (#1713)
     ((pmap? f) (jolt-site-kept (pmap-fast-get f a jolt-nil)))
-    ((keyword-t? f) (jolt-site-kept (jolt-get a f)))
+    ((keyword-t? f) (if (pmap? a) (pmap-fast-get a f jolt-nil) (jolt-site-kept (jolt-get a f))))
     (else (jolt-site-kept (jolt-invoke-t1 f a)))))
 (define (jolt-invoke2 f a b)
   (cond
@@ -3139,6 +3164,160 @@
       ((jolt-apply-to-method f)
        => (lambda (m) (jolt-invoke m f (fold-right cseq-realized (jolt-seq tail) fixed))))
       (else (apply jolt-invoke f (append fixed (seq->list (jolt-seq tail))))))))
+
+;; ============================================================================
+;; assoc-in / update-in — direct pvec index walk + single-descent pmap update
+;; ============================================================================
+;; Avoids per-call closure allocation, cseq destructuring of vector paths,
+;; double map lookup+assoc on array/HAMT pmaps, and jolt-apply on 0..3 extra
+;; arguments. Empty ks ([], (), nil) matches Clojure's [k & ks] destructuring:
+;; k = nil, single-level leaf assoc/update.
+(define (jolt-assoc-in m ks v)
+  (if (pvec? ks)
+      (let ((n (pvec-cnt ks)))
+        (if (fx=? n 0)
+            (jolt-assoc3 m jolt-nil v)
+            (let ((last (fx- n 1)))
+              (let walk ((m m) (idx 0))
+                (let ((k (pvec-nth-in-range ks idx)))
+                  (if (fx=? idx last)
+                      (jolt-assoc3 m k v)
+                      (pmap-update-step m k ov (walk ov (fx+ idx 1)))))))))
+      (let ((s (jolt-seq ks)))
+        (if (jolt-nil? s)
+            (jolt-assoc3 m jolt-nil v)
+            (let walk ((m m) (s s))
+              (let ((k (seq-first s)) (nx (jolt-seq (seq-more s))))
+                (if (jolt-nil? nx)
+                    (jolt-assoc3 m k v)
+                    (pmap-update-step m k ov (walk ov nx)))))))))
+
+(define (update-in-vec0 m ks n f)
+  (let ((proc? (procedure? f)))
+    (if (fx=? n 0)
+        (pmap-update-step m jolt-nil ov
+          (if proc? (jolt-site-kept (f ov)) (jolt-invoke1 f ov)))
+        (let ((last (fx- n 1)))
+          (let walk ((m m) (idx 0))
+            (let ((k (pvec-nth-in-range ks idx)))
+              (pmap-update-step m k ov
+                (if (fx=? idx last)
+                    (if proc? (jolt-site-kept (f ov)) (jolt-invoke1 f ov))
+                    (walk ov (fx+ idx 1))))))))))
+
+(define (update-in-vec1 m ks n f a)
+  (let ((proc? (procedure? f)))
+    (if (fx=? n 0)
+        (pmap-update-step m jolt-nil ov
+          (if proc? (jolt-site-kept (f ov a)) (jolt-invoke2 f ov a)))
+        (let ((last (fx- n 1)))
+          (let walk ((m m) (idx 0))
+            (let ((k (pvec-nth-in-range ks idx)))
+              (pmap-update-step m k ov
+                (if (fx=? idx last)
+                    (if proc? (jolt-site-kept (f ov a)) (jolt-invoke2 f ov a))
+                    (walk ov (fx+ idx 1))))))))))
+
+(define (update-in-vec2 m ks n f a b)
+  (if (fx=? n 0)
+      (jolt-assoc3 m jolt-nil (jolt-invoke3 f (jolt-get m jolt-nil jolt-nil) a b))
+      (let ((last (fx- n 1)))
+        (let walk ((m m) (idx 0))
+          (let ((k (pvec-nth-in-range ks idx)))
+            (if (fx=? idx last)
+                (jolt-assoc3 m k (jolt-invoke3 f (jolt-get m k jolt-nil) a b))
+                (jolt-assoc3 m k (walk (jolt-get m k jolt-nil) (fx+ idx 1)))))))))
+
+(define (update-in-vec3 m ks n f a b c)
+  (if (fx=? n 0)
+      (jolt-assoc3 m jolt-nil (jolt-invoke4 f (jolt-get m jolt-nil jolt-nil) a b c))
+      (let ((last (fx- n 1)))
+        (let walk ((m m) (idx 0))
+          (let ((k (pvec-nth-in-range ks idx)))
+            (if (fx=? idx last)
+                (jolt-assoc3 m k (jolt-invoke4 f (jolt-get m k jolt-nil) a b c))
+                (jolt-assoc3 m k (walk (jolt-get m k jolt-nil) (fx+ idx 1)))))))))
+
+(define (update-in-vec* m ks n f a b c args)
+  (if (fx=? n 0)
+      (jolt-assoc3 m jolt-nil (jolt-apply f (jolt-get m jolt-nil jolt-nil) a b c args))
+      (let ((last (fx- n 1)))
+        (let walk ((m m) (idx 0))
+          (let ((k (pvec-nth-in-range ks idx)))
+            (if (fx=? idx last)
+                (jolt-assoc3 m k (jolt-apply f (jolt-get m k jolt-nil) a b c args))
+                (jolt-assoc3 m k (walk (jolt-get m k jolt-nil) (fx+ idx 1)))))))))
+
+;; (update-in m ks nil) is the NullPointerException the JVM's
+;; (apply f (get m k) args) raises, thrown where f is called, after the walk.
+(define (update-in-nil-fn . _) (jolt-nil-invoke-error "applyTo(clojure.lang.ISeq)"))
+(define-syntax update-in-fn
+  (syntax-rules () ((_ f) (if (jolt-nil? f) update-in-nil-fn f))))
+
+(define jolt-update-in
+  (jolt-register-variadic! 6
+    (case-lambda
+      ((m ks f)
+       (let ((f (update-in-fn f)))
+         (if (pvec? ks)
+             (update-in-vec0 m ks (pvec-cnt ks) f)
+             (let ((s (jolt-seq ks)))
+               (if (jolt-nil? s)
+                   (jolt-assoc3 m jolt-nil (jolt-invoke1 f (jolt-get m jolt-nil jolt-nil)))
+                   (let walk ((m m) (s s))
+                     (let ((k (seq-first s)) (nx (jolt-seq (seq-more s))))
+                       (if (jolt-nil? nx)
+                           (jolt-assoc3 m k (jolt-invoke1 f (jolt-get m k jolt-nil)))
+                           (jolt-assoc3 m k (walk (jolt-get m k jolt-nil) nx))))))))))
+      ((m ks f a)
+       (let ((f (update-in-fn f)))
+         (if (pvec? ks)
+             (update-in-vec1 m ks (pvec-cnt ks) f a)
+             (let ((s (jolt-seq ks)))
+               (if (jolt-nil? s)
+                   (jolt-assoc3 m jolt-nil (jolt-invoke2 f (jolt-get m jolt-nil jolt-nil) a))
+                   (let walk ((m m) (s s))
+                     (let ((k (seq-first s)) (nx (jolt-seq (seq-more s))))
+                       (if (jolt-nil? nx)
+                           (jolt-assoc3 m k (jolt-invoke2 f (jolt-get m k jolt-nil) a))
+                           (jolt-assoc3 m k (walk (jolt-get m k jolt-nil) nx))))))))))
+      ((m ks f a b)
+       (let ((f (update-in-fn f)))
+         (if (pvec? ks)
+             (update-in-vec2 m ks (pvec-cnt ks) f a b)
+             (let ((s (jolt-seq ks)))
+               (if (jolt-nil? s)
+                   (jolt-assoc3 m jolt-nil (jolt-invoke3 f (jolt-get m jolt-nil jolt-nil) a b))
+                   (let walk ((m m) (s s))
+                     (let ((k (seq-first s)) (nx (jolt-seq (seq-more s))))
+                       (if (jolt-nil? nx)
+                           (jolt-assoc3 m k (jolt-invoke3 f (jolt-get m k jolt-nil) a b))
+                           (jolt-assoc3 m k (walk (jolt-get m k jolt-nil) nx))))))))))
+      ((m ks f a b c)
+       (let ((f (update-in-fn f)))
+         (if (pvec? ks)
+             (update-in-vec3 m ks (pvec-cnt ks) f a b c)
+             (let ((s (jolt-seq ks)))
+               (if (jolt-nil? s)
+                   (jolt-assoc3 m jolt-nil (jolt-invoke4 f (jolt-get m jolt-nil jolt-nil) a b c))
+                   (let walk ((m m) (s s))
+                     (let ((k (seq-first s)) (nx (jolt-seq (seq-more s))))
+                       (if (jolt-nil? nx)
+                           (jolt-assoc3 m k (jolt-invoke4 f (jolt-get m k jolt-nil) a b c))
+                           (jolt-assoc3 m k (walk (jolt-get m k jolt-nil) nx))))))))))
+      ((m ks f a b c . more)
+       ;; f unwrapped: jolt-apply raises the nil-f error without realizing args
+       (let ((args (jolt-rest-seq more)))
+         (if (pvec? ks)
+             (update-in-vec* m ks (pvec-cnt ks) f a b c args)
+             (let ((s (jolt-seq ks)))
+               (if (jolt-nil? s)
+                   (jolt-assoc3 m jolt-nil (jolt-apply f (jolt-get m jolt-nil jolt-nil) a b c args))
+                   (let walk ((m m) (s s))
+                     (let ((k (seq-first s)) (nx (jolt-seq (seq-more s))))
+                       (if (jolt-nil? nx)
+                           (jolt-assoc3 m k (jolt-apply f (jolt-get m k jolt-nil) a b c args))
+                           (jolt-assoc3 m k (walk (jolt-get m k jolt-nil) nx)))))))))))))
 
 ;; ============================================================================
 ;; numeric predicates / identity — usable in fn AND value position (map/filter).

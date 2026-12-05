@@ -16,6 +16,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A record named like a JDK class no longer takes that class's
+  constructor.** Once two namespaces had each defined a record called
+  `IOException`, `(IOException. msg cause)` in a namespace importing
+  `java.io.IOException` built a record. A record that is redefined now also
+  takes over its own bare-name constructor, which it kept from the first
+  definition before.
+
+- **An unnamed unix socket binds under `/tmp`.** `bind(null)` put the socket
+  in `java.io.tmpdir`, which a long `TMPDIR` pushed past the 104-byte
+  `sun_path` limit ("Unix domain path too long"). It now reads
+  `jdk.net.unixdomain.tmpdir` and falls back to `/tmp`, as the JDK does
+  (`java.io.tmpdir` on Windows).
+
+- **`StandardCharsets`' constants are `Charset`s.** They were their name
+  strings, so `(.name StandardCharsets/UTF_8)` failed and a constant never
+  equalled what `Charset/forName` returned. `Charset` gains `aliases`,
+  `compareTo`, `contains`, `isRegistered`, `encode` and `decode`, readers and
+  writers answer `getEncoding`, a `PrintStream` built with a charset encodes
+  through it, and `Files/write` takes lines with a charset.
+
+- **More of `java.nio.file` answers.** The default `FileSystem` has
+  `provider`, `getRootDirectories`, `getFileStores`, `isOpen`, `isReadOnly`
+  and `close`; `getFileAttributeView` gives a posix, owner or basic view with
+  that interface's members; `PosixFilePermissions/asFileAttribute` returns a
+  `FileAttribute`; and `Files/createDirectories` returns the absolute path
+  when it made parents.
+
+- **A comparator's answer is read as the JVM reads it.** `sort`, `sort-by`
+  and the sorted collections treated a comparator returning `nil` as false and
+  any other non-number as true. Like `AFunction.compare`, a `nil` answer now
+  throws `NullPointerException` and a non-number `ClassCastException`.
+
+- **`sort` and `sort-by` order an `Object[]` in place.** `to-array` copied a
+  reference array, so sorting one left the caller's array as it was. It now
+  hands the array back as `RT.toArray` does, and the sort writes the order
+  into it. A primitive array is still copied.
+
 - **`jolt -A:alias build` reads the alias's `:jolt/build`.** An alias such as
   `:release {:jolt/build {:opt true :closed-world true}}` was ignored, so the
   release profile built as a plain binary, three times the size, without a
@@ -54,6 +91,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- **Reloading a file reuses each form's compiled code.** A form compiled on
+  the load path is stored under its emitted text, and a later load of the same
+  text runs the stored code instead of compiling it again. Source lines in
+  that text are written relative to the line the form starts on, so lines
+  added or removed above a form leave it a cache hit, while its var `:line`,
+  trace frames and error positions still name the line it moved to.
+
+- **`clojure.string/split` and `join` skip the regex engine and the
+  intermediate lists.** A regex now caches how it splits. `#"\s+"`, `#"\s"`,
+  `#"\r?\n"`, a literal, a literal followed by `+`, and a plain ASCII class
+  such as `#"[,;]"` or `#"[ \t]+"` are scanned directly, with
+  `Pattern.split`'s limit rules; any other pattern still goes through the
+  engine, which reuses one match vector for the whole split. The parts are
+  built straight into the vector, and `join` sums the lengths first and fills
+  one string. `split`, `split-lines` and `join` are bound to these natives.
+  Splitting 200k log lines on `#"\s+"` and joining each with `","` goes from
+  305 ms to 47 ms; babashka takes 163 ms.
+
+- **`re-find` and `re-seq` scan simple patterns without the regex engine.** A
+  regex now caches a search plan, built from its parsed form on first search. A
+  literal is found by a character scan. A chain of literals, character classes
+  and greedy `+`/`*` runs that can never backtrack, with or without capturing
+  groups (`#"user=(\d+)"`, `#"\w+=\d+"`, `#"(\d+)-(\d+)-(\d+)"`), is matched by
+  a direct scanner, unless a failed attempt could leave a long run that later
+  attempts read again (`#"x[x\d]+y"` over a string of `x`s), which stays on the
+  engine and its linear DFA. Other backtracking patterns try the engine only
+  where their leading literal or first character can occur. Everything else runs
+  the engine as before, reusing one match vector across a `re-seq`. Over 200k
+  log lines, `re-seq` of `#"\w+=\d+"` goes from 836 ms to 20 ms (babashka
+  287 ms) and `re-find` of `#"user=(\d+)"` from 63 ms to 13 ms (babashka
+  48 ms).
+
 - **A built app's defs no longer carry a setter closure each.** `jolt build`
   registers a linked app def without its `(lambda (v) (set! jv$… v))`; a root
   write (`alter-var-root`, `with-redefs`, a re-def) reaches the top-level
@@ -90,6 +159,61 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   arms, `assoc!` with one or two key/value pairs builds no rest list, and a
   write to a key the transient already holds overwrites its entry pair instead
   of allocating a new one. `bench/transients` runs in 0.9x the time.
+
+- **JSON to and from a string is parsed and written by the Scheme host.**
+  `cheshire.core/parse-string` and `generate-string`, `clojure.data.json/read-str`
+  and `write-str`, and `jsonista.core/read-value` of a string and
+  `write-value-as-string` read through a `PushbackReader` and wrote through a
+  `StringWriter` a character at a time. A string now goes to a recursive-descent
+  parser that builds the maps and vectors directly, and a value made of maps,
+  vectors, sets, seqs, strings, keywords, symbols and numbers to a generator
+  that fills one buffer. On 50k six-key maps (4.4MB of JSON) cheshire's
+  `generate-string` goes from 323 ms to 13 ms and `parse-string` with keyword
+  keys from 2500 ms to 13 ms (babashka: 26 ms and 33 ms). Everything else takes
+  the path it took before: a reader or stream, an `array-coerce-fn`, `:bigdec`,
+  `:value-fn`, `:extra-data-fn`, `:pretty` or `:indent`, a `:key-fn` on write,
+  jsonista's `:bigdecimals`, `:java-collections`, `:strip-nils`,
+  `:order-by-keys` and `:encode-key-fn`, a value the generator has no case for
+  (a date, a UUID, a record, a `BigDecimal`), and a `JSONWriter` extension that
+  replaces one of data.json's own. Malformed input throws what it threw
+  before, class and message (data.json's own errors, as on the JVM), except
+  that `jsonista.core/read-value` of a string now rejects a raw control
+  character inside a JSON string, as Jackson does (cheshire and data.json keep
+  accepting one), and cheshire and jsonista reject a `\u` escape with a sign
+  in it (`\u+041`), as Jackson does, where data.json reads it as
+  `Integer/parseInt` does.
+
+- **`update-in`, `assoc-in` and `fnil` are native, and a map `assoc` allocates
+  less.** `update-in` and `assoc-in` walk a vector path by index, with no
+  closure, no path destructuring and no `apply` for up to three extra
+  arguments. At each map level keyed by a keyword, integer, string, symbol or
+  char, `assoc-in` and `update-in` with at most one extra argument read the old
+  value and write the new one in a single scan or trie descent, where they used
+  to `get` and then `assoc`. An `update-in` whose path is not a vector or that
+  takes more extra arguments, and any level that is a vector, record or sorted
+  map or whose key is of another type, still goes through `get` and `assoc`.
+  `fnil` answers a fn with fixed arities for
+  one to three arguments, as the JVM's does, in place of a rest list and an
+  `apply`. A hash-map `assoc` on those five key types no longer allocates a box
+  to report whether the key was new, and replacing the value of a one-entry map
+  builds its two slots directly. 300,000 rounds of
+  `(update-in m [:a :b (mod i 16)] (fnil inc 0))` go from 200ms to 26ms.
+
+- **`sort-by` computes each key once, and `sort` sorts a vector in place.**
+  `sort-by` called its key fn twice per comparison through two closure layers,
+  and `sort` went from seq to list to sorted list to a chain of seq cells.
+  Both now copy the collection into one vector, sort it in place and hand back
+  an `ArraySeq` over it; `sort-by` computes every key up front, so the key fn
+  runs once per element where it ran twice per comparison. The sort is still
+  stable and the result keeps the collection's metadata, and a collection of
+  zero or one element still calls neither the key fn nor the comparator.
+  `juxt` has the reference's fixed arities for one to three fns, so a call
+  builds its vector directly without a rest seq or `apply`. `compare` answers
+  two fixnums, two flonums and two vectors of up to 32 elements without the
+  generic numeric and `nth` paths, `last` on a vector or a vector's seq reads
+  the last element directly, and a keyword called on a map goes straight to
+  the map lookup. `(sort-by (juxt :group :score) maps)` over 50,000 maps went
+  from 272 ms to 7.3 ms (babashka: 42 ms).
 
 ## [0.8.33] - 2026-12-04
 

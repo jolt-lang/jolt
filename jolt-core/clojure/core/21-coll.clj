@@ -28,16 +28,13 @@
 ;; comparator compares KEYS and may be 3-way or a boolean predicate (the host
 ;; sort seam normalizes).
 (defn sort-by
-  ([keyfn coll] (sort-by keyfn compare coll))
+  ([keyfn coll] (jolt.host/sort-by keyfn compare coll))
   ([keyfn comp coll]
    ;; a collection is never a Comparator (the JVM cast would fail); catching it
    ;; here beats silently "sorting" through coll-as-fn lookups
    (when (coll? comp)
      (throw (new ClassCastException (str (class comp) " cannot be cast to java.util.Comparator"))))
-   ;; comp may be a reify/deftype Comparator, which is not IFn — route it through
-   ;; the shared comparator seam rather than invoking it directly.
-   (let [cf (__comparator-fn comp)]
-     (sort (fn [x y] (cf (keyfn x) (keyfn y))) coll))))
+   (jolt.host/sort-by keyfn comp coll)))
 
 ;; parse-uuid / random-uuid live in the host (natives-misc.ss) — a uuid is a Chez
 ;; record, not a tagged map, so post-prelude.ss re-asserts the native versions
@@ -364,15 +361,30 @@
   [f]
   (fn [& args] (not (apply f args))))
 
-;; Canonical Clojure fnil: patches only the FIRST 1-3 arguments.
+;; The argument fnil passes on: the default where the caller's was nil.
+(defn- fnil-arg [a default] (if (nil? a) default a))
+
+;; Canonical Clojure fnil: patches only the FIRST 1-3 arguments, with fixed
+;; arities for 1-3 args matching JVM clojure.core/fnil. post-prelude.ss rebinds
+;; the var to the native jolt-fnil (natives-seq.ss), which is what calls reach;
+;; this is the same fn in portable form.
 (defn fnil
   ([f x]
-   (fn [a & args] (apply f (if (nil? a) x a) args)))
+   (fn
+     ([a] (f (fnil-arg a x)))
+     ([a b] (f (fnil-arg a x) b))
+     ([a b c] (f (fnil-arg a x) b c))
+     ([a b c & ds] (apply f (fnil-arg a x) b c ds))))
   ([f x y]
-   (fn [a b & args] (apply f (if (nil? a) x a) (if (nil? b) y b) args)))
+   (fn
+     ([a b] (f (fnil-arg a x) (fnil-arg b y)))
+     ([a b c] (f (fnil-arg a x) (fnil-arg b y) c))
+     ([a b c & ds] (apply f (fnil-arg a x) (fnil-arg b y) c ds))))
   ([f x y z]
-   (fn [a b c & args]
-     (apply f (if (nil? a) x a) (if (nil? b) y b) (if (nil? c) z c) args))))
+   (fn
+     ([a b] (f (fnil-arg a x) (fnil-arg b y)))
+     ([a b c] (f (fnil-arg a x) (fnil-arg b y) (fnil-arg c z)))
+     ([a b c & ds] (apply f (fnil-arg a x) (fnil-arg b y) (fnil-arg c z) ds)))))
 
 (defn clojure-version [] "1.12.0-jolt")
 

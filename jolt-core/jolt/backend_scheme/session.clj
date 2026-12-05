@@ -144,9 +144,35 @@
     (when (and (seq ch) (every? (fn [e] (marker-safe-fqn? (nth e 0))) ch))
       (apply str (map (fn [e] (str "@" (nth e 0) "@" (nth e 1))) ch)))))
 
+;; Relative lines. A form compiled on the runtime load path emits its own
+;; lines relative to the line it starts on, *unit-line-base* (compile-eval.ss
+;; supplies it with the form; nil everywhere else: builds, the seed, Gambit), so
+;; the same form emits the same text wherever it sits and the per-form compile
+;; cache (loader.ss) still serves it after an edit above it moved it. A line
+;; value stays an integer literal, the offset plus line-rel-flag, and whatever
+;; reads it adds back the base the load binds as the unit runs
+;; (values.ss jolt-unit-line); so it is relative only where its reader runs
+;; during that load (hoist.clj line-text). A trace's line is a lowercase
+;; #|l<k>|# marker, which the marker table resolves against the base the unit
+;; registered with (source-registry.ss).
+(def ^:dynamic *unit-line-base* nil)
+(def line-rel-flag 1099511627776)
+;; true inside a fn body: code there runs when the fn is called, after the load
+;; that supplied the base
+(def ^:dynamic *in-fn?* false)
+;; true while the def whose call sites *callsites* collects registers them as it
+;; loads: its site constants' lines may then be relative. *site-bases* collects
+;; the site names that have one, and the def registers each name's base as it
+;; loads (trace-callsite-reg), which a throw's snapshot resolves them against
+;; (rt.ss jolt-site-snapshot).
+(def ^:dynamic *callsites-at-load?* false)
+(def ^:dynamic *site-bases* nil)
+(defn marker-head [l]
+  (if-let [b *unit-line-base*] (str "l" (- l b)) (str "L" l)))
+
 (defn with-site [node s]
   (if-let [l (and (trace-frames?) (node-line node))]
-    (str "#|L" l (or (inline-chain-suffix node) "") "|# " s)
+    (str "#|" (marker-head l) (or (inline-chain-suffix node) "") "|# " s)
     s))
 
 ;; Source-map registration for a fn def: one hashtable insert at definition time,
@@ -377,15 +403,21 @@
 ;; and `jolt build` emit with tracing off, so they stay byte-identical. Entries
 ;; sorted for deterministic output; "last call emitted on a line wins" (a tail
 ;; call is emitted after its operands, so its callee wins a shared line).
-(defn trace-callsite-reg []
-  (if (and (trace-frames?) *callsites* (seq @*callsites*))
-    (str/join ""
-      (for [[site sites] (sort-by key @*callsites*)
-            [line callees] (sort-by key sites)
-            [callee tail?] (sort-by (fn [e] (nth e 0)) callees)]
-        (str " (jolt-register-callsite! " (chez-str-lit site) " " line " "
-             (chez-str-lit callee) " " (if tail? "#t" "#f") ")")))
-    ""))
+;; RENDER-LINE renders a line as emitted text (hoist.clj line-text).
+(defn trace-callsite-reg [render-line]
+  (str
+   (if (and (trace-frames?) *callsites* (seq @*callsites*))
+     (str/join ""
+       (for [[site sites] (sort-by key @*callsites*)
+             [line callees] (sort-by key sites)
+             [callee tail?] (sort-by (fn [e] (nth e 0)) callees)]
+         (str " (jolt-register-callsite! " (chez-str-lit site) " " (render-line line) " "
+              (chez-str-lit callee) " " (if tail? "#t" "#f") ")")))
+     "")
+   (if (and (trace-frames?) *site-bases* (seq @*site-bases*))
+     (str/join "" (map (fn [q] (str " (jolt-register-site-base! " (chez-str-lit q) ")"))
+                       (sort @*site-bases*)))
+     "")))
 
 (defn fresh-label [prefix]
   (str prefix (or (jolt.host/name-frame-next! 6) (swap! (:gensym-counter (cur)) inc))))

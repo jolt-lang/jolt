@@ -14,6 +14,12 @@
 (define jolt-vector-filter-map-comp
   (capture-optional-guard-procedure "clojure.core" "comp"))
 
+;; Native assoc-in / update-in / fnil (seq.ss, natives-seq.ss): installed before
+;; jolt-assoc-in-original captures the final root so edit-chains' guard matches.
+(def-var! "clojure.core" "assoc-in" jolt-assoc-in)
+(def-var! "clojure.core" "update-in" jolt-update-in)
+(def-var! "clojure.core" "fnil" jolt-fnil)
+
 (define jolt-assoc-in-original
   (capture-optional-guard-procedure "clojure.core" "assoc-in"))
 (define (jolt-assoc-in-root? f) (eq? f jolt-assoc-in-original))

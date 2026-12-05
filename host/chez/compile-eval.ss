@@ -591,12 +591,27 @@
 (define ce-kw-eval-site (keyword #f "eval-site"))
 (define ce-kw-line (keyword #f "line"))
 (define ce-kw-column (keyword #f "column"))
+;; A site key is line*65536+col; one counting from its unit's base also has
+;; ce-site-rel-flag set, and the base is added back as the raise reads it
+;; (values.ss jolt-unit-line-base, still the unit's there).
+(define ce-site-rel-flag jolt-line-rel-flag)
+(define (ce-site-line k)
+  (if (fx>=? k ce-site-rel-flag)
+      (fx+ (or (jolt-unit-line-base) 0) (fxsrl (fx- k ce-site-rel-flag) 16))
+      (fxsrl k 16)))
 (define (ce-def-site node)
   (let ((p (and (eq? (jolt-get node ce-kw-op jolt-nil) ce-kw-def)
                 (jolt-get node ce-kw-eval-site jolt-nil))))
     (if (pmap? p)
         (let ((l (jolt-get p ce-kw-line jolt-nil)) (c (jolt-get p ce-kw-column jolt-nil)))
-          (if (and (fixnum? l) (fixnum? c)) (fx- 0 (fx+ (fx* l 65536) (fxmin c 65535))) 0))
+          ;; relative to the unit's base, as the back end's keys are (ce-site-line)
+          (if (and (fixnum? l) (fixnum? c))
+              (let* ((b (jolt-emit-line-base))
+                     (k (if (and (fixnum? b) (fx>=? l b))
+                            (fx+ ce-site-rel-flag (fx* (fx- l b) 65536))
+                            (fx* l 65536))))
+                (fx- 0 (fx+ k (fxmin c 65535))))
+              0))
         0)))
 ;; --- per-form names -------------------------------------------------------------
 ;; A form compiles inside a name frame (converters.ss) seeded from the form
@@ -951,11 +966,22 @@
 ;; defmacro is compiled like any other form — the analyzer lowers it to a def
 ;; of the expander fn + (mark-macro! …) so subsequent forms expand it. One
 ;; macro-expansion path (no separate spine interception).
+;; The line FORM starts on, the base its text's lines are relative to
+;; (values.ss jolt-emit-line-base), or #f for a form with no position.
+(define (ce-unit-line-base form)
+  (let ((p (hc-form-position form)))
+    (and (pmap? p)
+         (let ((l (jolt-get p hc-kw-line)))
+           (and (fixnum? l) (fx>? l 0) l)))))
 (define (ce-compile-eval-one form ns outer probe)
-     (let* ((scm (parameterize ((hc-probe-expansions probe))
+     (let* ((base (ce-unit-line-base form))
+            (scm (parameterize ((hc-probe-expansions probe) (jolt-emit-line-base base))
                    (jolt-analyze-emit-form form ns)))
             (cap (jolt-aot-capture)))            ; tee for the AOT cache (loader.ss)
-       (when cap (put-string cap scm) (newline cap))
+       ;; a cache file replays the units in order, each after its base
+       (when cap
+         (when base (put-string cap (format "(jolt-unit-line-base-set! ~a)\n" base)))
+         (put-string cap scm) (newline cap))
        ;; the run is a root as much as the compile was: expanding the form ran
        ;; macros, whose tail sites would otherwise be what a throw here reports.
        (jolt-site-reset!)
@@ -979,9 +1005,10 @@
                                     (let ((c (jolt-eval-site-cell))) (when c (set-box! c (ce-form-site))))
                                     (run0)))
                        run0)))
-         (if cap
-             (parameterize ((jolt-aot-capture #f)) (run))
-             (run)))))
+         (parameterize ((jolt-unit-line-base base))
+           (if cap
+               (parameterize ((jolt-aot-capture #f)) (run))
+               (run))))))
 
 ;; Source string -> value (read one form, compile + eval on Chez, in the
 ;; top-level environment where rt.ss's runtime procedures live).
@@ -1159,7 +1186,7 @@
                  (let ((k (fxabs at)))
                    (jolt-note-throw-source! raw)
                    (jolt-raise-thrown
-                     (apply ce-load-exception raw (jolt-eval-site-source) (fxsrl k 16) (fxand k 65535)
+                     (apply ce-load-exception raw (jolt-eval-site-source) (ce-site-line k) (fxand k 65535)
                             (if (fx<? at 0) '("def") '())))))
                 (else (fallback raw)))))
       (lambda ()

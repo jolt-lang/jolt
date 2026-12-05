@@ -64,6 +64,7 @@ dispatch-macros
 embed-plan
 embedded-resource-names
 embedded-resource?
+emit-line-base
 empty-coll-arm
 enable-trace!
 entry-at
@@ -200,6 +201,8 @@ java-hashcode
 jolt-class-for
 jolt-version
 jrec-method?
+json-generate-string
+json-parse-string
 late-bind?
 late-bound-namespace?
 list-dir
@@ -279,6 +282,7 @@ ref-get
 ref-put!
 refine-extension!
 regex-compiled?
+regex-search-plan
 register-class-provider!
 register-class-supers!
 register-enum!
@@ -320,6 +324,7 @@ sh
 sh-out
 site-const-salt
 slice
+sort-by
 sorted-cmp
 sorted-cmp-fn
 sorted-cnt

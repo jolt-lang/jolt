@@ -171,7 +171,17 @@
 
   String
   (-read-value [this mapper]
-    (read-json (StringReader. this) (options-of mapper)))
+    (let [options (options-of mapper)]
+      (if (or (:bigdecimals options) (:java-collections options))
+        (read-json (StringReader. this) options)
+        (let [dkf (:decode-key-fn options)
+              kf (cond (true? dkf) true
+                       (fn? dkf) dkf
+                       :else false)]
+          (try
+            (jolt.host/json-parse-string this kf true nil true true false)
+            (catch IOException e (throw e))
+            (catch Exception e (throw (IOException. (ex-message e) e))))))))
 
   Reader
   (-read-value [this mapper]
@@ -400,9 +410,16 @@
 
   To configure, pass in an ObjectMapper created with [[object-mapper]]."
   ([object]
-   (write-value-as-string object default-object-mapper))
+   (or (jolt.host/json-generate-string object 120 nil)
+       (str (write-to (StringWriter.) object default-object-mapper))))
   ([object mapper]
-   (str (write-to (StringWriter.) object mapper))))
+   (let [opts (options-of mapper)]
+     (or (when (and (not (:pretty opts))
+                    (not (:strip-nils opts))
+                    (not (:order-by-keys opts))
+                    (true? (:encode-key-fn opts true)))
+           (jolt.host/json-generate-string object (if (:escape-non-ascii opts) 122 120) nil))
+         (str (write-to (StringWriter.) object mapper))))))
 
 (defn write-value-as-bytes
   "Encode a value as a JSON byte-array.

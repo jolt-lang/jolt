@@ -1907,6 +1907,30 @@
 ;; bridge: every other reader tests pair? and ignores it. The outer-site is
 ;; allocated here, at the throw, so the slot itself never allocates.
 (define-record-type outer-site (fields pair) (nongenerative jolt-outer-site-v1))
+;; A site pair whose line is relative (values.ss jolt-unit-line) carries the
+;; offset from its def's unit base, which the def registered as it loaded
+;; (jolt-register-site-base!). The snapshot keeps the pair as the constant holds
+;; it, so a throw pays no lookup; the reporter resolves it when it reads the
+;; frames (source-registry.ss jolt-continuation-recs/site, jolt-history-backtrace)
+;; against the base registered then. Without one the line cannot be told, and the
+;; site reads as none rather than a wrong one.
+(define (jolt-site-resolve-pair p)
+  (let* ((l (cdr p))
+         (l0 (if (vector? l) (vector-ref l 0) l)))
+    (if (jolt-unit-line-rel? l0)
+        (let ((b (jolt-with-mutex jolt-callsite-mu
+                   (hashtable-ref jolt-site-line-bases (car p) #f))))
+          (and b
+               (let ((n (+ b (- l0 jolt-line-rel-flag))))
+                 (cons (car p) (if (vector? l) (vector n (vector-ref l 1)) n)))))
+        p)))
+;; A snapshot (a pair, an outer-site or #f) with its line resolved.
+(define (jolt-site-resolve s)
+  (cond ((pair? s) (jolt-site-resolve-pair s))
+        ((outer-site? s)
+         (let* ((p (outer-site-pair s)) (r (jolt-site-resolve-pair p)))
+           (cond ((eq? r p) s) (r (make-outer-site r)) (else #f))))
+        (else s)))
 (define (jolt-site-snapshot)
   (let ((s (virtual-register jolt-vreg-site)))
     (cond ((box? s) (let ((p (unbox s))) (and (pair? p) p)))
@@ -2008,7 +2032,16 @@
 ;; (source-registry jolt-site-exited?), which a dynamic tail call answers the
 ;; same way a static one does.
 (define jolt-dynamic-tail-lines (make-hashtable string-hash string=?))
-(define (jolt-register-callsite! fqn line callee tail?)
+;; The base a def's unit loaded at, for each site name whose constants carry
+;; relative lines (values.ss jolt-unit-line): the def registers it as it loads,
+;; and the reporter resolves those lines against it (jolt-site-resolve).
+(define jolt-site-line-bases (make-hashtable string-hash string=?))
+(define (jolt-register-site-base! fqn)
+  (jolt-with-mutex jolt-callsite-mu
+    (hashtable-set! jolt-site-line-bases fqn (or (jolt-unit-line-base) 0)))
+  jolt-nil)
+(define (jolt-register-callsite! fqn line0 callee tail?)
+  (define line (jolt-unit-line line0))
   (if (string=? callee "?")
       (jolt-table-add! jolt-dynamic-tail-lines fqn line)
       (begin
@@ -2986,7 +3019,16 @@
 (define jolt-kw-var-ns (keyword #f "ns"))
 (define jolt-kw-var-name (keyword #f "name"))
 (define jolt-kw-var-macro (keyword #f "macro"))
-(define (def-var-with-meta! ns name v m)
+;; A def's :line under a unit base is relative (values.ss jolt-unit-line),
+;; resolved here as the def loads.
+(define jolt-meta-kw-line (keyword #f "line"))
+(define (jolt-meta-unit-line m)
+  (if (and (jolt-unit-line-base) (pmap? m))
+      (let ((l (jolt-get m jolt-meta-kw-line jolt-nil)))
+        (if (jolt-unit-line-rel? l) (jolt-assoc1 m jolt-meta-kw-line (jolt-unit-line l)) m))
+      m))
+(define (def-var-with-meta! ns name v m0)
+  (define m (jolt-meta-unit-line m0))
   (let ((c (def-var! ns name v)))
     (var-cell-meta-set! c m)
     (var-cell-dynamic?-set! c (var-meta-dynamic? m))
@@ -3153,7 +3195,8 @@
 
 ;; Attach meta to an already-interned var (the declare/no-init emission path:
 ;; (def ^:dynamic *x*) must be bindable before its root is set).
-(define (set-var-meta! ns name m)
+(define (set-var-meta! ns name m0)
+  (define m (jolt-meta-unit-line m0))
   (let ((c (jolt-var ns name)))
     (var-cell-meta-set! c m)
     (var-cell-dynamic?-set! c (var-meta-dynamic? m))))
@@ -3652,6 +3695,7 @@
 (def-var! "jolt.host" "identity-hash" (lambda (x) (->num (jolt-identity-hasheq x))))
 ;; the next number from a name-frame slot (converters.ss), nil outside a frame
 (def-var! "jolt.host" "name-frame-next!" (lambda (slot) (or (jolt-name-frame-next! slot) jolt-nil)))
+(def-var! "jolt.host" "emit-line-base" (lambda () (or (jolt-emit-line-base) jolt-nil)))
 (load "host/chez/java/records-interop.ss")   ; exception hierarchy + instance-check taxonomy
 (load "host/chez/java/host-faults.ss")       ; a raw host fault caught = a typed throwable
 
@@ -4436,6 +4480,7 @@
 (load "host/chez/java/bigdec.ss")
 (load "host/chez/float.ss")                       ; java.lang.Float as a value (jfloat)
 (load "host/chez/surrogates.ss")                  ; a UTF-16 surrogate unit as a Character (jsurr)
+(load "host/chez/json.ss")                        ; native JSON parser/generator (jolt.host/json-*)
 
 ;; The library seam for extending / overriding a class jolt already part-shims.
 ;; After every java shim and after bigdec.ss's class-arm wraps, so the class name

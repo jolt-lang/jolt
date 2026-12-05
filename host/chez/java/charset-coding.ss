@@ -313,3 +313,44 @@
    (cons "averageCharsPerByte" (lambda (self) (->num 1)))
    (cons "maxCharsPerByte" (lambda (self) (->num 1)))
    (cons "toString" host-object-tostring)))
+
+;; --- Charset's own coding, and the encoder's one-shot encode -----------------
+;; Charset.encode and decode REPLACE what the charset cannot hold or read ("?"
+;; and U+FFFD), as String's conversions do; CharsetEncoder.encode REPORTS it.
+;; Each takes what remains of a CharBuffer or ByteBuffer and leaves it consumed.
+(define (charset-chars-in x)
+  (if (nb? x)
+      (let ((s (nb-char-string x (bb-pos x) (bb-limit x)))) (bb-pos! x (bb-limit x)) s)
+      (jolt-str-render-one x)))
+(define (charset-bytes-out bv) (nb-wrap-bytes (na-bv->bytearray bv) 0 (bytevector-length bv)))
+(define (charset-replacing-decoder c)
+  (make-jhost "charset-decoder" (vector c (coding-error-action "REPLACE") (coding-error-action "REPLACE") "\xFFFD;")))
+;; The charsets each one contains (Charset.contains), as JDK 21's say: a Unicode
+;; charset holds the ASCII, Latin-1, UTF-8 and UTF-16 families, and no UTF-32 one,
+;; not even itself; a charset outside the table holds only US-ASCII and itself.
+(define charset-unicode-contains '("US-ASCII" "ISO-8859-1" "UTF-8" "UTF-16" "UTF-16BE" "UTF-16LE"))
+(define (charset-contains-names name)
+  (cond ((string=? name "US-ASCII") '("US-ASCII"))
+        ((string=? name "ISO-8859-1") '("US-ASCII" "ISO-8859-1"))
+        ((member name '("UTF-8" "UTF-16" "UTF-16BE" "UTF-16LE" "UTF-32" "UTF-32BE" "UTF-32LE"))
+         charset-unicode-contains)
+        (else (list "US-ASCII" name))))
+(define (charset-aliases c)
+  (let ((row (assoc (charset-name c) charset-table)))
+    (apply jolt-hash-set (if row (cddr row) '()))))
+(register-host-methods! "charset"
+  (list (cons "encode" (lambda (c x) (charset-bytes-out (charset-encode-bv (charset-chars-in x) (charset-name c)))))
+        (cons "decode" (lambda (c b) (decoder-decode-all (charset-replacing-decoder c) b)))
+        (cons "aliases" charset-aliases)
+        (cons "contains" (lambda (c o)
+                           (and (member (charset-name o) (charset-contains-names (charset-name c))) #t)))
+        (cons "compareTo" (lambda (c o) (jvm-string-ci-compare (charset-name c) (charset-name o))))
+        ;; an unregistered charset's name starts with "X-" or "x-" (IANA's rule)
+        (cons "isRegistered" (lambda (c)
+                               (let ((n (charset-name c)))
+                                 (not (and (>= (string-length n) 2) (char-ci=? (string-ref n 0) #\x)
+                                           (char=? (string-ref n 1) #\-))))))))
+(register-host-methods! "charset-encoder"
+  (list (cons "encode" (lambda (e x)
+                         (let ((c (vector-ref (jhost-state e) 0)))
+                           (charset-bytes-out (charset-encode-report (charset-chars-in x) (charset-name c))))))))
