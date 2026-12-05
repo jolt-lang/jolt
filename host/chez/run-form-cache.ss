@@ -2,14 +2,17 @@
 ;;
 ;; A form whose emitted text was compiled before loads the stored code instead of
 ;; compiling again. This gate pins, against a throwaway cache directory:
-;;   1. a first load misses every form and stores none (text is stored the
-;;      second time this process compiles it); once reloads have settled (a var
+;; Only forms jolt-eval-top-form compiles (holding a lambda or a loop) go
+;; through the cache; glue is interpreted, never stored and never counted.
+;;   1. a first load hits nothing and stores none (text is stored the second
+;;      time this process compiles it); once reloads have settled (a var
 ;;      defined twice stops being a guarded-inline candidate, which changes its
-;;      def's text once), loading the same text hits every form and behaves the
-;;      same;
-;;   2. editing one form misses that form alone, and the edit takes effect;
-;;   3. an entry stored for different text (a forged header) is refused: a miss,
-;;      the right result;
+;;      def's text once), loading the same text hits every compiled form,
+;;      misses none, and behaves the same;
+;;   2. editing one compiled form misses that form alone, and the edit takes
+;;      effect;
+;;   3. glue evaluated twice is not stored; an entry stored for different text
+;;      (a forged header) is refused: a miss, the right result;
 ;;   4. traced: a reload hits, and a throw from cached code still resolves its
 ;;      frames to the right source lines;
 ;;   5. JOLT_FORM_CACHE=0 compiles without touching the cache.
@@ -42,7 +45,7 @@
 
 (define src1
   "(ns fc.a)
-(defn sq [x] (* x x))
+(def sq (let [k 1] (fn [x] (* k x x))))
 (defrecord P [a b])
 (defmacro twice [x] `(let [v# ~x] (+ v# v#)))
 (defn f [xs] (mapv #(twice (sq %)) xs))
@@ -55,7 +58,6 @@
 (define first-stores (- formc-stores stores0))
 ;; a unit whose text repeats within the load (the ns form unrolls into several)
 ;; hits even the first time; every other one misses
-(define nunits (+ (car first) (cadr first)))
 (check! "1. a first load hits nothing" (car first) 0)
 (check! "1. and stores only what repeats within it" (<= first-stores 1) #t)
 (define v1 (jolt-pr-str (ev "(fc.a/total)")))
@@ -63,27 +65,40 @@
 (jolt-load-string src1)
 (jolt-load-string src1)
 (jolt-load-string src1)
-(check! "1. a settled reload hits every form" (counts (lambda () (jolt-load-string src1))) (list nunits 0))
+(define settled (counts (lambda () (jolt-load-string src1))))
+;; the compiled forms: sq's closure, the record, at least
+(define nunits (car settled))
+(check! "1. a settled reload hits the compiled forms" (>= nunits 2) #t)
+(check! "1. and misses none" (cadr settled) 0)
 (check! "1. reload result" (jolt-pr-str (ev "(fc.a/total)")) v1)
 
 ;; 2. one edited form misses alone and takes effect
 (define src2
-  (let* ((from "(defn sq [x] (* x x))") (to "(defn sq [x] (* x x x))")
+  (let* ((from "(* k x x)") (to "(* k x x x)")
          (i (let loop ((i 0)) (if (string=? (substring src1 i (+ i (string-length from))) from) i (loop (+ i 1))))))
     (string-append (substring src1 0 i) to (substring src1 (+ i (string-length from)) (string-length src1)))))
 (check! "2. an edit misses that form alone" (counts (lambda () (jolt-load-string src2))) (list (- nunits 1) 1))
 (check! "2. the edit takes effect" (jolt-pr-str (ev "(fc.a/total)")) "22")
 
-;; 3. an entry stored for other text is refused
-;; a plain def: a small defn's text changes once it is redefined (it stops
-;; being a guarded-inline candidate), which would move it to another entry
-(define probe "(def formc-probe (vector 41))")
-;; the probe's text, as the run path sees it
-(define probe-scm #f)
-(jolt-ce-run-datum-install!
- (lambda (scm traced? datum) (set! probe-scm scm) (jolt-form-cache-run scm traced? datum)))
-(ev probe)
-(jolt-ce-run-datum-install! jolt-form-cache-run)
+;; 3. glue is never stored; an entry stored for other text is refused
+;; the text a probe runs as, as the run path sees it
+(define (probe-text src)
+  (let ((scm #f))
+    (jolt-ce-run-datum-install!
+     (lambda (s traced? name) (set! scm s) (jolt-form-cache-run s traced? name)))
+    (ev src)
+    (jolt-ce-run-datum-install! jolt-form-cache-run)
+    scm))
+(define glue "(def formc-glue (vector 41))")
+(define glue-scm (probe-text glue))
+(check! "3. glue twice: no hit, no miss" (counts (lambda () (ev glue))) (list 0 0))
+(check! "3. and no entry" (file-exists? (formc-path glue-scm)) #f)
+(check! "3. glue result" (jolt-pr-str (ev "formc-glue")) "[41]")
+;; a plain def holding a closure: a small defn's text changes once it is
+;; redefined (it stops being a guarded-inline candidate), which would move it to
+;; another entry
+(define probe "(def formc-probe (mapv (fn [x] (inc x)) [40]))")
+(define probe-scm (probe-text probe))
 (check! "3. text compiled once is not stored" (file-exists? (formc-path probe-scm)) #f)
 (ev probe)
 (let* ((scm probe-scm)

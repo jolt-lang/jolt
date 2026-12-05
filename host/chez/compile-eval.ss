@@ -351,7 +351,7 @@
 ;; annotated with source objects under the marker table NAME. A function of its
 ;; arguments alone, so the per-form compile cache's worker process (loader.ss)
 ;; rebuilds the same datum from a job line.
-(define (jolt-ce-read scm traced? name)
+(define (jolt-ce-scm-datum scm traced? name)
   (if traced?
       ;; The descriptor takes its checksum from bytes, so it gets the UTF-8 of
       ;; the text; the read takes the string itself. Annotation positions on a
@@ -364,12 +364,12 @@
          (lambda () (get-datum/annotations (open-string-input-port scm) sfd 0))
          (lambda (a p) a)))
       (read (open-input-string scm))))
-;; Run one form's emitted text SCM (jolt-ce-read's arguments) through
+;; Run one form's emitted text SCM (jolt-ce-scm-datum's arguments) through
 ;; jolt-eval-top-form (rt.ss), which compiles or interprets it. On Chez the
 ;; per-form compile cache (loader.ss jolt-form-cache-run) installs itself here,
 ;; and may hand back code compiled from the same text earlier.
 (define jolt-ce-run-datum
-  (lambda (scm traced? name) (jolt-eval-top-form (jolt-ce-read scm traced? name))))
+  (lambda (scm traced? name) (jolt-eval-top-form (jolt-ce-scm-datum scm traced? name))))
 (define (jolt-ce-run-datum-install! f) (set! jolt-ce-run-datum f))
 
 ;; Eval one emitted Scheme form WITH Chez source annotations, so a frame from

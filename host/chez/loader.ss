@@ -4178,7 +4178,7 @@
 ;; What SCM compiles as: its datum with the deferral marks rewritten
 ;; (jolt-prepare-top-form), and whether jolt-eval-top-form would compile it.
 (define (formc-prepare scm traced? name)
-  (jolt-prepare-top-form (jolt-ce-read scm traced? name)))
+  (jolt-prepare-top-form (jolt-ce-scm-datum scm traced? name)))
 (define (formc-datum scm traced? name)
   (let-values (((form compile?) (formc-prepare scm traced? name))) form))
 ;; Compile DATUM, prepared from SCM, to a fasl under the current settings
@@ -4210,7 +4210,7 @@
                          (string-append ".part" (number->string (get-process-id)))))))))))
 (define (jolt-form-cache-run scm traced? name)
   (if (not (formc-enabled?))
-      (jolt-eval-top-form (jolt-ce-read scm traced? name))
+      (jolt-eval-top-form (jolt-ce-scm-datum scm traced? name))
       (let* ((path (formc-path scm))
              (hit (formc-lookup path (lambda () (formc-header scm traced?)))))
         (if hit
