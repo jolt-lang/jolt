@@ -37,7 +37,8 @@
 (define source-registry-by-fqn (make-hashtable string-hash string=?))
 (define (srcreg-record-for-fqn fqn)
   (and (string? fqn) (hashtable-ref source-registry-by-fqn fqn #f)))
-(define (jolt-register-source! procname ns nm file line)
+(define (jolt-register-source! procname ns nm file line0)
+  (define line (jolt-unit-line line0))   ; converters.ss: a unit's line may be relative
   (jolt-with-mutex source-registry-mu
     (let ((rec (vector ns nm file line))
           (existing (hashtable-ref source-registry procname #f)))
@@ -469,13 +470,36 @@
 (define jolt-marker-cache-file (make-hashtable string-hash string=?))
 
 ;; Forward scan -> sorted vector of (start . line) pairs, one per real marker.
-(define (jolt-marker-table text)
-  (jolt-marker-scan text (lambda (start end entry) (cons start entry))))
+;; BASE is the line a unit's relative markers count from (see the scan).
+(define (jolt-marker-table text . base)
+  (apply jolt-marker-scan text (lambda (start end entry) (cons start entry)) base))
 
 ;; The scan itself: (keep start end entry) for each real marker, in text order,
 ;; into a vector. end is the offset just past the marker's closing |#.
-(define (jolt-marker-scan text keep)
+;;
+;; A unit compiled on the runtime load path writes its markers relative to the
+;; line the unit starts on: #|l<k>|# (k may be negative) is line BASE+k, where
+;; BASE starts as the optional argument (the base a per-form unit registered
+;; with) and is replaced by each (jolt-unit-line-base-set! N) the text holds,
+;; which is how a namespace cache file, one unit after another, says where each
+;; starts (compile-eval.ss ce-compile-eval-one). #|L<n>|# is absolute.
+(define (jolt-marker-scan text keep . base0)
   (define n (string-length text))
+  (define base (if (pair? base0) (car base0) #f))
+  (define set-prefix "(jolt-unit-line-base-set! ")
+  (define set-len (string-length set-prefix))
+  ;; at i, a base statement? -> the offset past it, having set base
+  (define (base-set-at i)
+    (and (<= (+ i set-len) n)
+         (string=? (substring text i (+ i set-len)) set-prefix)
+         (let loop ((j (+ i set-len)) (acc 0) (digits? #f))
+           (cond
+             ((and (< j n) (char<=? #\0 (string-ref text j) #\9))
+              (loop (+ j 1) (+ (* acc 10) (- (char->integer (string-ref text j)) 48)) #t))
+             ((and digits? (< j n) (char=? (string-ref text j) #\)))
+              (set! base acc)
+              (+ j 1))
+             (else #f)))))
   (define (digit? c) (char<=? #\0 c #\9))
   (define (alpha? c) (or (char<=? #\a c #\z) (char<=? #\A c #\Z)))
   (define (hex-digit? c)
@@ -492,8 +516,13 @@
     (and (<= (+ i 3) n)
          (char=? (string-ref text i) #\#)
          (char=? (string-ref text (+ i 1)) #\|)
-         (char=? (string-ref text (+ i 2)) #\L)
-         (let loop ((j (+ i 3)) (acc 0) (digits? #f))
+         (memv (string-ref text (+ i 2)) '(#\L #\l))
+         (let* ((rel? (char=? (string-ref text (+ i 2)) #\l))
+                (neg? (and rel? (< (+ i 3) n) (char=? (string-ref text (+ i 3)) #\-)))
+                (j0 (if neg? (+ i 4) (+ i 3)))
+                (line-of (lambda (acc)
+                           (if rel? (+ (or base 0) (if neg? (- acc) acc)) acc))))
+         (let loop ((j j0) (acc 0) (digits? #f))
            (cond
              ((and (< j n) (digit? (string-ref text j)))
               (loop (+ j 1) (+ (* acc 10)
@@ -503,7 +532,7 @@
              ((and digits? (< (+ j 1) n)
                    (char=? (string-ref text j) #\|)
                    (char=? (string-ref text (+ j 1)) #\#))
-              (cons acc (+ j 2)))
+              (cons (line-of acc) (+ j 2)))
              ;; the inline form: one or more @<fqn>@<digits> groups, then |#
              ((and digits? (< j n) (char=? (string-ref text j) #\@))
               (let group ((p j) (chain '()))
@@ -512,7 +541,7 @@
                   ((and (< (+ p 1) n)
                         (char=? (string-ref text p) #\|)
                         (char=? (string-ref text (+ p 1)) #\#))
-                   (and (pair? chain) (cons (vector acc (reverse chain)) (+ p 2))))
+                   (and (pair? chain) (cons (vector (line-of acc) (reverse chain)) (+ p 2))))
                   ((and (< p n) (char=? (string-ref text p) #\@))
                    (let fqn ((k (+ p 1)))
                      (cond
@@ -534,7 +563,7 @@
                             (char=? (string-ref text k) #\#)) #f)
                        (else (fqn (+ k 1))))))
                   (else #f))))
-             (else #f)))))
+             (else #f))))))
   (let scan ((i 0) (out '()))
     (cond
       ((>= i n) (list->vector (reverse out)))
@@ -597,6 +626,8 @@
            ((>= j n) (scan n out))
            ((char=? (string-ref text j) #\newline) (scan (+ j 1) out))
            (else (skip (+ j 1))))))
+      ((and (char=? (string-ref text i) #\() (base-set-at i))
+       => (lambda (j) (scan j out)))
       (else (scan (+ i 1) out)))))
 
 ;; Rightmost marker start <= offset, else #f. Binary search over the sorted
@@ -700,7 +731,18 @@
 ;; same text leaves the first in place. While jolt.profile or jolt.debug
 ;; instrument, each compile keeps a name of its own, since the entries they keep
 ;; beside the table belong to that compile.
+;; The base each content-named table was built against: a unit's relative
+;; markers (#|l<k>|#) count from the line it starts on, which INFO's position
+;; gives. The same text registered again at another line (an edit above moved
+;; it) rebuilds its table against the new base: the name is the text's, so the
+;; most recent load of that text is the one a trace through it resolves for.
+(define jolt-eval-marker-bases (make-hashtable string-hash string=?))
+(define (ce-info-line-base info)
+  (and (pair? info) (pmap? (car info))
+       (let ((l (jolt-get (car info) (keyword #f "line"))))
+         (and (fixnum? l) (fx>? l 0) l))))
 (define (jolt-register-eval-marker-table! scm . info)
+  (define base (ce-info-line-base info))
   (define prof (and (sa-profile-instrumenting?) (= (length info) 3)
                     (apply jolt-profile-source-entry scm info)))
   (define dbg (and (jolt-debug-locals-instrumenting?) (= (length info) 3)
@@ -708,24 +750,33 @@
   (define per-compile? (or (sa-profile-instrumenting?) (jolt-debug-locals-instrumenting?)))
   (define content-name (and (not per-compile?) (jolt-eval-content-name scm)))
   (jolt-lock! jolt-eval-source-mutex)
-  (if (and content-name (hashtable-contains? jolt-eval-marker-registry content-name))
-      (begin (jolt-unlock! jolt-eval-source-mutex) content-name)
+  (cond
+    ((and content-name (hashtable-contains? jolt-eval-marker-registry content-name)
+          (eqv? base (hashtable-ref jolt-eval-marker-bases content-name #f)))
+     (jolt-unlock! jolt-eval-source-mutex) content-name)
+    ((and content-name (hashtable-contains? jolt-eval-marker-registry content-name))
+     (hashtable-set! jolt-eval-marker-registry content-name (jolt-marker-table scm base))
+     (hashtable-set! jolt-eval-marker-bases content-name base)
+     (jolt-unlock! jolt-eval-source-mutex) content-name)
+    (else
   (let ((name (or content-name
                   (string-append "jolt-eval-src-"
                                  (number->string jolt-eval-source-counter))))
-        (table (jolt-marker-table scm)))
+        (table (jolt-marker-table scm base)))
     (set! jolt-eval-source-counter (+ jolt-eval-source-counter 1))
     (when (fx>=? (hashtable-size jolt-eval-marker-registry) jolt-eval-source-max)
       (let ((old (jolt-eval-queue-pop!)))
         (when old
           (hashtable-delete! jolt-eval-marker-registry old)
+          (hashtable-delete! jolt-eval-marker-bases old)
           (hashtable-delete! jolt-debug-sources old))))
     (hashtable-set! jolt-eval-marker-registry name table)
+    (hashtable-set! jolt-eval-marker-bases name base)
     (jolt-eval-queue-push! name)
     (when prof (jolt-profile-note-source! name prof))
     (when dbg (hashtable-set! jolt-debug-sources name dbg))
     (jolt-unlock! jolt-eval-source-mutex)
-    name)))
+    name))))
 ;; Resolve an eval-path frame's (name . offset) to a clj line, or #f when the
 ;; name was evicted / never registered or no marker precedes the offset.
 (define (jolt-eval-source-entry name offset)
@@ -795,14 +846,16 @@
 (define jolt-profile-retired (make-hashtable equal-hash equal?))
 (define jolt-profile-pass-every 1024)
 (define jolt-profile-noted 0)
-(define (jolt-profile-marker-table text)
+;; BASE: the line the unit starts on, which its relative markers count from.
+(define (jolt-profile-marker-table text base)
   (let ((n (string-length text)))
     (jolt-marker-scan text
       (lambda (start end entry)
         (let skip ((j end))
           (if (and (fx<? j n) (char-whitespace? (string-ref text j)))
               (skip (fx+ j 1))
-              (vector start j entry)))))))
+              (vector start j entry))))
+      base)))
 ;; The entry of the marker a counter spanning [bfp, efp) with count k carries
 ;; itself — its own, or the first inside it when that call's count (from
 ;; call-count, offset -> count) is k — or #f.
@@ -893,7 +946,8 @@
                  (let ((v (if (pmap? pos) (jolt-get pos kw jolt-nil) jolt-nil)))
                    (if (jolt-nil? v) #f v))))
         (labels (if (string? ns) (jolt-profile-form-labels written ns) (cons '() #f))))
-    (vector (jolt-profile-marker-table text)
+    (vector (jolt-profile-marker-table
+             text (let ((l (field jolt-profile-kw-line))) (and (fixnum? l) (fx>? l 0) l)))
             (field jolt-profile-kw-file) (field jolt-profile-kw-line)
             (car labels) (cdr labels) '())))
 ;; Called under jolt-eval-source-mutex (jolt-register-eval-marker-table!).

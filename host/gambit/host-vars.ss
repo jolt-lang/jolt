@@ -363,6 +363,7 @@
 (def-var! "jolt.host" "identity-hash" (lambda (x) (jolt-identity-hasheq x)))
 ;; the next number from a name-frame slot (converters.ss), nil outside a frame
 (def-var! "jolt.host" "name-frame-next!" (lambda (slot) (or (jolt-name-frame-next! slot) jolt-nil)))
+(def-var! "jolt.host" "emit-line-base" (lambda () (or (jolt-emit-line-base) jolt-nil)))
 
 ;; ---- the streams and reader tables the printer and reader consult ----------
 ;; *out* / *err* hold the same default port-writer jhosts Chez binds
