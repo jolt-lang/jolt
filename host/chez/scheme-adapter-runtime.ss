@@ -1669,10 +1669,28 @@
 ;; had copied a 24MB generation 1 into a 251MB total under a 256MB ceiling, one
 ;; collection before that full one: 282MB, and on which collection it fell
 ;; depended on a few hundred KB of boot live set (jolt-exoj).
+;;
+;; Free memory goes back to the OS only from a collection into generation
+;; release-minimum-generation or older, by default Chez's oldest, which this
+;; policy collects only when the heap in use has doubled (rt.ss
+;; gc-collect-old-when-grown!). So what a burst made Chez hold stayed held: a
+;; web app (chequer) with ~15MB in use and a 16MB window held 195MB after a
+;; load test until it exited. Releasing at EVERY young collection gives it
+;; back, but a program that churns pays for it -- the window's pages go to the
+;; OS and fault back in each time: binary-trees ran 1.65x slower, bench/seqs
+;; 1.22x. So a young collection releases only when what Chez holds is over
+;; twice what the program can use before the next one, the heap in use plus a
+;; window (sa-young-release?): chequer at 6x does, a churning loop at 1.1x
+;; never does, and after a release the heap holds about that again.
 (define sa-young-count 0)
 (define sa-young-tight? #f)
+(define (sa-young-release?)
+  (let ((static (bytes-allocated 'static)))
+    (> (- (current-memory-bytes) static)
+       (* 2 (+ (- (bytes-allocated) static) (collect-trip-bytes))))))
 (define (sa-collect-young!)
   (set! sa-young-count (fx+ sa-young-count 1))
+  (release-minimum-generation (if (sa-young-release?) 1 (collect-maximum-generation)))
   (if sa-young-tight?
       (if (> (+ (current-memory-bytes) (bytes-allocated 0) (bytes-allocated 1)) sa-young-tight?)
           (collect 0 1 1)
