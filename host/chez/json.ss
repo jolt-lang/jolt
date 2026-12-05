@@ -43,7 +43,7 @@
 ;; ============================================================================
 ;; Native Recursive-Descent JSON Parser
 ;; ============================================================================
-;; (jolt-json-parse-string s key-fn eof-error? eof-value force-hash?)
+;; (jolt-json-parse-string s key-fn eof-error? eof-value force-hash? reject-ctrl?)
 ;;   s          : Scheme string containing JSON text
 ;;   key-fn     : #f/nil -> string keys; #t or jolt-keyword -> keyword keys;
 ;;                else arbitrary Clojure IFn applied to each key string
@@ -52,9 +52,13 @@
 ;;   eof-value  : value returned on empty/whitespace-only input when !eof-error?
 ;;   force-hash?: truthy -> always build PersistentHashMap (jsonista order);
 ;;                falsey -> array-map for <= 8 entries, HAMT for > 8
-(define (jolt-json-parse-string s key-fn eof-error? eof-value force-hash?)
+;;   reject-ctrl?: truthy -> a raw character below U+0020 inside a string or key
+;;                is an error, as Jackson's default is (jsonista);
+;;                falsey -> it is kept, as data.json and cheshire keep it
+(define (jolt-json-parse-string s key-fn eof-error? eof-value force-hash? reject-ctrl?)
   (let* ((len (string-length s))
          (pos 0)
+         (reject-ctrl (jolt-truthy? reject-ctrl?))
          (key-mode (cond ((or (eq? key-fn #f) (jolt-nil? key-fn)) 'string)
                          ((or (eq? key-fn #t) (eq? key-fn jolt-keyword)) 'keyword)
                          (else 'fn)))
@@ -193,7 +197,7 @@
                                  (sa-string-copy-range! buf out-pos s after2 j)
                                  (set! out-pos (sa-ufx+ out-pos run))))
                              (loop j))
-                            ((sa-ufx<? c 32)
+                            ((and (sa-ufx<? c 32) reject-ctrl)
                              (json-parse-error "JSON error (unescaped control character in string)"))
                             (else (scan (sa-ufx+ j 1)))))
                         (json-eof-error "JSON error (end-of-file inside string)"))))))))))
@@ -210,7 +214,7 @@
                    (substring s start i))
                   ((sa-ufx=? c 92)
                    (parse-string-escaped start i))
-                  ((sa-ufx<? c 32)
+                  ((and (sa-ufx<? c 32) reject-ctrl)
                    (json-parse-error "JSON error (unescaped control character in string)"))
                   (else (loop (sa-ufx+ i 1)))))
               (json-eof-error "JSON error (end-of-file inside string)")))))
@@ -245,7 +249,7 @@
                          (if (eq? key-mode 'keyword)
                              (json-str->keyword str)
                              str)))
-                      ((sa-ufx<? c 32)
+                      ((and (sa-ufx<? c 32) reject-ctrl)
                        (json-parse-error "JSON error (unescaped control character in string)"))
                       (else
                        (loop (sa-ufx+ i 1)

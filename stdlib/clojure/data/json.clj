@@ -558,7 +558,7 @@
   read."
   ([string]
    (if (string? string)
-     (jolt.host/json-parse-string string false true nil false)
+     (jolt.host/json-parse-string string false true nil false false)
      (-read1 (string-pbr string) true nil default-read-options)))
   ([string & {:as options}]
    (let [{:keys [eof-error? eof-value bigdec key-fn value-fn extra-data-fn]
@@ -570,7 +570,7 @@
        (let [kf (cond (or (nil? key-fn) (identical? key-fn identity)) false
                       (identical? key-fn keyword) true
                       :else key-fn)]
-         (jolt.host/json-parse-string string kf (boolean eof-error?) eof-value false))
+         (jolt.host/json-parse-string string kf (boolean eof-error?) eof-value false false))
        (->> options
             (merge default-read-options)
             (-read1 (string-pbr string) eof-error? eof-value))))))

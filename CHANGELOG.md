@@ -94,7 +94,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   jsonista's `:bigdecimals`, `:java-collections`, `:strip-nils`,
   `:order-by-keys` and `:encode-key-fn`, a value the generator has no case for
   (a date, a UUID, a record, a `BigDecimal`), and a `JSONWriter` extension that
-  replaces one of data.json's own.
+  replaces one of data.json's own. Malformed input is still an error but the
+  message can differ, and `jsonista.core/read-value` of a string now rejects a
+  raw control character inside a JSON string, as Jackson does; cheshire and
+  data.json keep accepting one.
 
 ## [0.8.33] - 2026-12-04
 

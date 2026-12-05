@@ -87,7 +87,7 @@
                      (fn? key-fn) key-fn
                      (ifn? key-fn) key-fn
                      :else false)
-            v (jolt.host/json-parse-string string kf false nil false)]
+            v (jolt.host/json-parse-string string kf false nil false false)]
         (if (and (vector? v) (not strict?))
           (lazy-seq (seq v))
           v)))))
