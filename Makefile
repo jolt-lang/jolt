@@ -1676,7 +1676,7 @@ deferredfn:
 # predicates, and gate-boot + CLI routing.
 tier0seam:
 	@$(CHEZ) --script test/chez/tier0-seam-test.ss
-	@out=$$((unset JOLT_TIER0; bin/jolt -e '(require (quote jolt.scheme)) (println (+ 1 2) (jolt.scheme/eval-string "(let ((s (jolt-tier0-stats))) (format \"~a ~a ~a\" (cdr (assq (quote attempts) s)) (cdr (assq (quote executed) s)) (cdr (assq (quote punted) s))))"))') | tr -d '\r'); \
+	@out=$$( (unset JOLT_TIER0; bin/jolt -e '(require (quote jolt.scheme)) (println (+ 1 2) (jolt.scheme/eval-string "(let ((s (jolt-tier0-stats))) (format \"~a ~a ~a\" (cdr (assq (quote attempts) s)) (cdr (assq (quote executed) s)) (cdr (assq (quote punted) s))))"))') | tr -d '\r'); \
 	  test "$$out" = "3 0 0 0" || { echo "FAIL: tier0seam CLI (JOLT_TIER0 unset): got '$$out', want '3 0 0 0'" >&2; exit 1; }
 	@out=$$(JOLT_TIER0=1 JOLT_TRACE=0 bin/jolt -e '(require (quote jolt.scheme)) (println (+ 1 2) (jolt.scheme/eval-string "(let* ((s (jolt-tier0-stats)) (rs (cdr (assq (quote by-reason) s))) (tf (assq (quote trace-frames) rs))) (format \"~a ~a ~a ~a\" (cdr (assq (quote attempts) s)) (cdr (assq (quote executed) s)) (cdr (assq (quote punted) s)) (if tf (cdr tf) 0)))"))' | tr -d '\r'); \
 	  set -- $$out; \
