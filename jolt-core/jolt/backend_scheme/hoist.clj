@@ -6,8 +6,10 @@
   a scope at all."
   (:require [clojure.string :as str]
             [jolt.ir :as ir]
-            [jolt.backend-scheme.names :refer [chez-str-lit]]
-            [jolt.backend-scheme.session :refer [fresh-label var-cache?]]))
+            [jolt.backend-scheme.names :refer [chez-str-lit munge-name]]
+            [jolt.backend-scheme.session :refer [fresh-label var-cache? *unit-line-base* *in-fn?*
+                                                  *callsites-at-load?* *site-bases* line-rel-flag
+                                                  trace-frames? source-reg? seed-mint? *qualifying-ns*]]))
 
 ;; Per-site cache cells collected while emitting one top-level def. A site that
 ;; resolves a STABLE value — a devirtualized impl (constant tag/proto/method) or a
@@ -35,6 +37,9 @@
 (def ^:dynamic *cache-cells* nil)
 
 (def ^:dynamic *const-pool* nil)
+;; Whether the innermost constant pool is evaluated as the unit loads: opened
+;; outside any fn body (a root def's pool, a top-level expression's).
+(def ^:dynamic *pool-at-load?* false)
 
 ;; Emit a def's init (via the supplied thunk) under a fresh cache-cell collector,
 ;; then wrap the result in a let binding any cells its body registered so they
@@ -238,7 +243,8 @@
         ids (atom {})
         raw (binding [*cache-cells* cells
                       *const-pool* pool
-                      *const-ids* ids]
+                      *const-ids* ids
+                      *pool-at-load?* (not *in-fn?*)]
               (emit-thunk))
         raw (if wrap-body
               (wrap-body (concat (map first (vals @pool)) (when cells @cells)) raw)
@@ -412,6 +418,83 @@
       (swap! pool conj (str "(" nm " " expr ")"))
       nm)
     expr))
+
+;; The emitted text for source line L (session *unit-line-base*): the offset
+;; from the unit's base, flagged, where its reader runs while the unit loads;
+;; the absolute line anywhere else, which costs only the cache hit. A line above
+;; the base (a form a macro spliced in from elsewhere) stays absolute too.
+(defn- rel-line-text [l]
+  (let [b *unit-line-base*]
+    (if (and b (int? l) (pos? l) (>= l b))
+      (str (+ line-rel-flag (- l b)))
+      (str l))))
+;; read by code where it sits: a registration, a def's metadata
+(defn line-text [l] (if *in-fn?* (str l) (rel-line-text l)))
+;; read by a construction the :quote arm hoists into the current pool, or
+;; leaves where it sits when there is none
+(defn hoisted-line-text [l]
+  (if (if *const-pool* *pool-at-load?* (not *in-fn?*)) (rel-line-text l) (str l)))
+;; read off call site QNAME's constant at a throw (rt.ss jolt-site-snapshot),
+;; against the base the def registers for QNAME as it loads
+(defn site-line-text [qname l]
+  (if (and *callsites-at-load?* *site-bases*)
+    (let [t (rel-line-text l)]
+      (when (not= t (str l)) (swap! *site-bases* conj qname))
+      t)
+    (str l)))
+
+;; The var's :line, under a unit line base (session *unit-line-base*), is the
+;; flagged offset, which def-var-with-meta! / set-var-meta! resolve as the def
+;; loads (rt.ss jolt-meta-unit-line).
+(defn def-meta-line [node]
+  (let [l (get (:meta node) :line)]
+    (when (int? l)
+      (let [t (line-text l)]
+        (when (not= t (str l)) (+ line-rel-flag (- l *unit-line-base*)))))))
+;; the metadata with its :line value replaced: a :map IR node's pair, or the
+;; static map's entry (assoc on a key it holds keeps its position)
+(defn set-line-pairs [mexpr lt]
+  (if (= :map (:op mexpr))
+    (assoc mexpr :pairs
+           (mapv (fn [[k v]]
+                   (if (and (= :const (:op k)) (= :line (:val k)) (= :const (:op v)))
+                     [k (assoc v :val lt)]
+                     [k v]))
+                 (:pairs mexpr)))
+    mexpr))
+
+;; A fn def registers its source so a backtrace maps the frame-name to
+;; "ns/name (file:line)" instead of a bare name — for the tail-frame history in
+;; trace mode, and for the live continuation on the ordinary eval path. Keyed by
+;; the SAME munged name the entry push records (emit-fn's letrec self-binding =
+;; the fn's own name). Returns "" when off / not a positioned fn def, so the seed
+;; mint's output stays byte-identical. Direct-link builds already register via
+;; emit-def-cached; this covers the open-world eval path.
+;; The registration text for a def NODE whose frame Chez names FRAME-NAME.
+(defn- source-reg-text [frame-name node]
+  (let [pos (:pos node)]
+    (str " (jolt-register-source! " (chez-str-lit frame-name) " "
+       (chez-str-lit (:ns node)) " " (chez-str-lit (:name node)) " "
+       (if (:file pos) (chez-str-lit (:file pos)) "jolt-nil") " "
+       (if-let [l (:line pos)] (line-text l) 0) ")")))
+(defn trace-source-reg [node]
+  (let [init (:init node) pos (:pos node)]
+    (if (and (or (trace-frames?) (source-reg?)) (= :fn (:op init)) (:name init) pos)
+      (let [nm (munge-name (:name init))]
+        (source-reg-text (if *qualifying-ns* (str (munge-name *qualifying-ns*) "/" nm) nm) node))
+      "")))
+
+;; A fn def gets a source-registry entry so a native backtrace can map its
+;; frame to ns/name (file:line). Chez names the frame by whatever emit-fn
+;; binds the lambda to: a NAMED fn (defn, or (fn foo …)) gets a letrec
+;; self-binding = munge-name of the fn's own name; an ANONYMOUS fn def has
+;; no letrec, so the lambda sits directly under (define jv$ns/name …) and
+;; takes that name (B). Register under whichever Chez will report.
+;; Not in the seed mint: a registration carries the def's file, and the
+;; seed must not bake this machine's paths (a core frame prints by name).
+(defn linked-def-source-reg [node b]
+  (when (and (:pos node) (not (seed-mint?)))
+    (source-reg-text (if-let [fnm (:name (:init node))] (munge-name fnm) b) node)))
 
 (defn with-load-time-scope
   "Emit via EMIT-THUNK with a load-time scope open, wrapping the result in a

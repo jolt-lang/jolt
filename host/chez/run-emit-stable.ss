@@ -15,7 +15,10 @@
 ;;   6. a top-level macro that expands to a (do ...) (defrecord) mints the same
 ;;      names on every load: its expansion runs in a frame of its own;
 ;;   7. a small defn a guarded splice may copy carries the same token on its
-;;      second load (the salt is a digest of its body, not a per-compile nonce).
+;;      second load (the salt is a digest of its body, not a per-compile nonce);
+;;   8. the same forms emit the same text at another line: positions are
+;;      relative to the unit's own line, which the load supplies (traced and
+;;      untraced), and still come out absolute (var :line, a trace's line).
 ;;
 ;;   chez --script host/chez/run-emit-stable.ss
 (import (chezscheme))
@@ -160,6 +163,55 @@
   (check! "7. a small defn's second load emits the same text"
           (and (= (length a) (length b)) (andmap string=? a b))))
 (set-guarded-inline-flag! #f)
+
+;; 8. the corpus at line 1 and five lines down: settled loads (the third at
+;;    line 1, the second shifted, so both are redefinitions) emit the same
+;;    text; and what the text computes is still the absolute line.
+(define corpus8
+  (string-append
+   "(ns es.t8)\n"
+   "(defn f8 [x] (inc (count (str x))))\n"
+   "(defn g8 [] '(a (b c)))\n"
+   "(def h8 (fn [] (map (fn [y] (* 2 y)) [1 2])))\n"
+   "(defrecord R8 [a])\n"
+   "(dotimes [i 2] (f8 i))\n"
+   "(defn t8 [x] (if (pos? x) (f8 x) (recur 1)))\n"
+   ;; a def nested in an init runs as the unit loads; one nested in a fn body
+   ;; runs at the call and keeps its absolute line (hoist.clj line-text)
+   "(def n8 (do (def inner8 1) inner8))\n"
+   "(defmacro m8 [x] `(list ~x))\n"
+   "(def v8 (m8 1))\n"
+   "(defn boom8 []\n  (throw (ex-info \"boom8\" {})))\n"
+   ;; a load-time value is bound outside the def's pool: its lines read the
+   ;; unit's base directly (backend emit-load-time-value)
+   "(defn lt8 [] (jolt.host/load-time-value (vec '(p (q r)))))\n"))
+(define (unit-texts8 src)
+  (set! seen-texts '())
+  (jolt-load-string src "es/t8.clj")
+  (reverse seen-texts))
+(define (first-diff a b)
+  (let loop ((a a) (b b) (i 0))
+    (cond ((or (null? a) (null? b)) (and (not (and (null? a) (null? b))) (list 'length i)))
+          ((string=? (car a) (car b)) (loop (cdr a) (cdr b) (+ i 1)))
+          (else (list i (car a) (car b))))))
+(define (var-line8 name)
+  (jolt-str-render-one (jolt-compile-eval (format "(:line (meta #'es.t8/~a))" name) "es.t")))
+(for-each
+ (lambda (trace?)
+   ((var-deref "jolt.backend-scheme" "set-trace-frames!") trace?)
+   (let* ((shifted (string-append "\n\n\n\n\n" corpus8))
+          (a (begin (unit-texts8 corpus8) (unit-texts8 corpus8) (unit-texts8 corpus8)))
+          (la (var-line8 "boom8"))
+          (b (begin (unit-texts8 shifted) (unit-texts8 shifted)))
+          (lb (var-line8 "boom8"))
+          (d (first-diff a b)))
+     (check! (format "8. ~a: the corpus emits the same text five lines down"
+                     (if trace? "traced" "untraced"))
+             (not d) d)
+     (check! (format "8. ~a: var :line is still absolute (11, then 16)" (if trace? "traced" "untraced"))
+             (and (equal? la "11") (equal? lb "16")) (list la lb))))
+ '(#f #t))
+((var-deref "jolt.backend-scheme" "set-trace-frames!") #f)
 (set! jolt-analyze-emit-form real-emit)
 
 (printf "emit-stable: ~a checks, ~a failure(s)\n" checks fails)

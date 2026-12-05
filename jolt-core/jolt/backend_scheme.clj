@@ -28,12 +28,13 @@
                      direct-link? direct-linkable? fresh-label marker-safe-fqn?
                      node-line note-tail-call! prelude-mode? record-shape-for-class
                      register-callsite! seed-mint? source-reg? *top-level-node* static-callee
-                     target trace-callsite-reg unsafe-prefix var-cache? with-site]]
+                     target trace-callsite-reg unsafe-prefix var-cache? with-site marker-head]]
             [jolt.backend-scheme.hoist
              :refer [*const-pool* hoist-coll-literal
                      emit-top-cells emit-with-cells hoist-const hoist-const-for
                      hoist-const-per-site hoist-inline-guard hoist-load-time hoist-seed-root hoist-var-cell
-                     site-const unique-keyword-key-literal? with-load-time-scope]]
+                     site-const unique-keyword-key-literal? with-load-time-scope line-text
+                     def-meta-line set-line-pairs trace-source-reg linked-def-source-reg]]
             [jolt.backend-scheme.calls
              :refer [bit-fx-ops direct-field-accessor emit-bit-fx-call emit-call
                      emit-devirt-call emit-fl-aget emit-fl-aset
@@ -234,9 +235,17 @@
       (str "(let ((" r " " (binding [*tail?* false] (emit-plain node)) ")) (keep-live "
            *dbg-scope* ") " r ")"))
     (emit-plain node)))
+;; Under a unit line base (session *unit-line-base*) a site at or below the
+;; base keys its offset from it, flagged with 2^40; the raise adds back the base
+;; the load bound (compile-eval.ss ce-run-sited, ce-site-line). One above it (a
+;; form a macro spliced in from elsewhere) keeps its absolute line.
 (defn- eval-site-key [node def?]
   (when-let [p (when-let [p (:eval-site node)] (when *eval-sites?* p))]
-    (cond-> (+ (* 65536 (:line p)) (min 65535 (:column p))) def? -)))
+    (let [b session/*unit-line-base*
+          k (if (and b (>= (:line p) b))
+              (+ 1099511627776 (* 65536 (- (:line p) b)))
+              (* 65536 (:line p)))]
+      (cond-> (+ k (min 65535 (:column p))) def? -))))
 ;; A direct-linked top-level def emits without passing through emit: its value
 ;; still records against the def's site, which its run's box starts at.
 (defn- with-def-site [node f]
@@ -346,12 +355,14 @@
 ;; var ran 66 ns/iter in a deftest body against 8 ns in a defn. Gated on
 ;; var-cache? like emit-top-cells, so the seed mint's output does not move.
 (defn- emit-def-meta [node]
-  (if (:meta-expr node)
-    (binding [*fnsrc-def-init?* false]
-      (if (var-cache?)
-        (emit-with-cells #(emit (:meta-expr node)))
-        (emit (:meta-expr node))))
-    (emit-quoted (:meta node))))
+  (let [lt (def-meta-line node)]
+    (if (:meta-expr node)
+      (binding [*fnsrc-def-init?* false]
+        (let [mexpr (cond-> (:meta-expr node) lt (set-line-pairs lt))]
+          (if (var-cache?)
+            (emit-with-cells #(emit mexpr))
+            (emit mexpr))))
+      (emit-quoted (cond-> (:meta node) lt (assoc :line lt))))))
 
 (defn- emit-binding [b]
   (str "(" (munge-name (nth b 0)) " " (emit (nth b 1)) ")"))
@@ -1280,25 +1291,6 @@
        (returns-scheme-bool? (:body node) bools'))
      :else false)))
 
-;; A fn def registers its source so a backtrace maps the frame-name to
-;; "ns/name (file:line)" instead of a bare name — for the tail-frame history in
-;; trace mode, and for the live continuation on the ordinary eval path. Keyed by
-;; the SAME munged name the entry push records (emit-fn's letrec self-binding =
-;; the fn's own name). Returns "" when off / not a positioned fn def, so the seed
-;; mint's output stays byte-identical. Direct-link builds already register via
-;; emit-def-cached; this covers the open-world eval path.
-(defn- trace-source-reg [node]
-  (let [init (:init node) pos (:pos node)]
-    (if (and (or (trace-frames?) (source-reg?)) (= :fn (:op init)) (:name init) pos)
-      (let [nm (munge-name (:name init))
-            key (if *qualifying-ns*
-                  (str (munge-name *qualifying-ns*) "/" nm)
-                  nm)]
-        (str " (jolt-register-source! " (chez-str-lit key) " "
-             (chez-str-lit (:ns node)) " " (chez-str-lit (:name node)) " "
-             (if (:file pos) (chez-str-lit (:file pos)) "jolt-nil") " "
-             (or (:line pos) 0) ")"))
-      "")))
 
 ;; A (register-inline-method type-name proto method fn) / register-method call whose
 ;; fn arg is a single-arity impl literal. Returns [type-name proto method fn-node] or
@@ -1339,6 +1331,8 @@
 (defn- emit-def-node [node]
   (binding [*qualifying-ns* (when (source-reg?) (:ns node))
             *callsites* (when (trace-frames?) (atom {}))
+            session/*callsites-at-load?* (not session/*in-fn?*)
+            session/*site-bases* (when (trace-frames?) (atom #{}))
             *fnsrc-ns* (:ns node)
             *fnsrc-def* (:name node)
             *fnsrc-counter* (atom 0)
@@ -1372,7 +1366,7 @@
             d (if-let [tok (:inline-token node)]
                 (str "(jolt-inline-mark! " d " " (chez-str-lit tok) ")")
                 d)
-            creg (trace-callsite-reg)
+            creg (trace-callsite-reg line-text)
             freg (fnsrc-flush)
           ;; a def evaluates to its VAR ((var? (def x)) is true), so the source
           ;; and callsite registrations must not be the value of the form —
@@ -1419,7 +1413,7 @@
     ;; Without a chain the lineless case still emits nothing, because
     ;; there the nearest enclosing marker is a better answer than 0.
     (if (and (trace-frames?) (or line ch))
-      (str "#|L" (or line 0)
+      (str "#|" (if line (marker-head line) "L0")
            (if ch (apply str (map (fn [x] (str "@" (nth x 0) "@" (nth x 1))) ch)) "")
            "|# " call)
       call)))
@@ -1682,6 +1676,8 @@
 (defn- emit-load-time-value [node]
   (hoist-load-time
    (binding [*const-pool* nil
+             ;; it runs as the unit loads
+             session/*in-fn?* false
              jolt.backend-scheme.hoist/*cache-cells* nil
              jolt.backend-scheme.hoist/*const-ids* nil
              literals/*quote-pool* nil
@@ -1789,22 +1785,6 @@
 ;; so callers must go through the var cell. m is a def's :meta (a jolt map value).
 (defn- dl-opt-out? [m] (jolt.ir/closed-world-opt-out? m))
 
-;; A fn def gets a source-registry entry so a native backtrace can map its
-;; frame to ns/name (file:line). Chez names the frame by whatever emit-fn
-;; binds the lambda to: a NAMED fn (defn, or (fn foo …)) gets a letrec
-;; self-binding = munge-name of the fn's own name; an ANONYMOUS fn def has
-;; no letrec, so the lambda sits directly under (define jv$ns/name …) and
-;; takes that name (B). Register under whichever Chez will report.
-;; Not in the seed mint: a registration carries the def's file, and the
-;; seed must not bake this machine's paths (a core frame prints by name).
-(defn- linked-def-source-reg [node b]
-  (let [pos (:pos node)
-        frame-name (if-let [fnm (:name (:init node))] (munge-name fnm) b)]
-    (when (and pos (not (seed-mint?)))
-      (str " (jolt-register-source! " (chez-str-lit frame-name) " "
-           (chez-str-lit (:ns node)) " " (chez-str-lit (:name node)) " "
-           (if (get pos :file) (chez-str-lit (get pos :file)) "jolt-nil") " "
-           (or (get pos :line) 0) ")"))))
 
 ;; The def's init emitted under its cache-cell scope, with the callsite table and
 ;; fnsrc context bound around it: [init callsite-registrations fnsrc-registrations].
@@ -1819,13 +1799,15 @@
   (binding [*dl-self* dl-self
             *variadic-reg-suppressed?* (boolean anon-variadic)
             *callsites* (when (trace-frames?) (atom {}))
+            session/*callsites-at-load?* (not session/*in-fn?*)
+            session/*site-bases* (when (trace-frames?) (atom #{}))
             *fnsrc-ns* (:ns node)
             *fnsrc-def* (:name node)
             *fnsrc-counter* (atom 0)
             *fnsrc-regs* (atom [])
             *fnsrc-def-init?* fn?]
     (let [i (with-load-time-scope (fn [] (emit-with-cells #(emit (:init node)))))]
-      [i (trace-callsite-reg) (fnsrc-flush)])))
+      [i (trace-callsite-reg line-text) (fnsrc-flush)])))
 
 ;; An unlinked def: def-var-with-meta! or def-var-plain!. A def evaluates to its
 ;; var, so with registrations to make it registers first, binds, and hands the
@@ -1924,7 +1906,11 @@
   ;; Rebound to nil, every fn literal in a non-def statement (a deftype method
   ;; body, a defmethod's fn) was emitted unnamed and unregistered, and a reify
   ;; instance holding one refused to dump.
-  (binding [*fnsrc-ns* (or (:ns node) (:fnsrc-ns node) *fnsrc-ns*)
+  (binding [session/*unit-line-base*
+            (or session/*unit-line-base*
+                (when (= :chez (target))
+                  (let [b (jolt.host/emit-line-base)] (when (int? b) b))))
+            *fnsrc-ns* (or (:ns node) (:fnsrc-ns node) *fnsrc-ns*)
             ;; :defmacro too, not just :def. Without it every defmacro in a
             ;; namespace emits its expander under jfn$<ns>/$<n> with the counter
             ;; restarting per top-level form, so sibling macros all claim

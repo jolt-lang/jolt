@@ -16,6 +16,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A comparator's answer is read as the JVM reads it.** `sort`, `sort-by`
+  and the sorted collections treated a comparator returning `nil` as false and
+  any other non-number as true. Like `AFunction.compare`, a `nil` answer now
+  throws `NullPointerException` and a non-number `ClassCastException`.
+
+- **`sort` and `sort-by` order an `Object[]` in place.** `to-array` copied a
+  reference array, so sorting one left the caller's array as it was. It now
+  hands the array back as `RT.toArray` does, and the sort writes the order
+  into it. A primitive array is still copied.
+
 - **`jolt -A:alias build` reads the alias's `:jolt/build`.** An alias such as
   `:release {:jolt/build {:opt true :closed-world true}}` was ignored, so the
   release profile built as a plain binary, three times the size, without a
@@ -54,6 +64,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- **Reloading a file reuses each form's compiled code.** A form compiled on
+  the load path is stored under its emitted text, and a later load of the same
+  text runs the stored code instead of compiling it again. Source lines in
+  that text are written relative to the line the form starts on, so lines
+  added or removed above a form leave it a cache hit, while its var `:line`,
+  trace frames and error positions still name the line it moved to.
+
 - **`clojure.string/split` and `join` skip the regex engine and the
   intermediate lists.** A regex now caches how it splits. `#"\s+"`, `#"\s"`,
   `#"\r?\n"`, a literal, a literal followed by `+`, and a plain ASCII class
@@ -64,6 +81,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   one string. `split`, `split-lines` and `join` are bound to these natives.
   Splitting 200k log lines on `#"\s+"` and joining each with `","` goes from
   305 ms to 47 ms; babashka takes 163 ms.
+
+- **`re-find` and `re-seq` scan simple patterns without the regex engine.** A
+  regex now caches a search plan, built from its parsed form on first search. A
+  literal is found by a character scan. A chain of literals, character classes
+  and greedy `+`/`*` runs that can never backtrack, with or without capturing
+  groups (`#"user=(\d+)"`, `#"\w+=\d+"`, `#"(\d+)-(\d+)-(\d+)"`), is matched by
+  a direct scanner, unless a failed attempt could leave a long run that later
+  attempts read again (`#"x[x\d]+y"` over a string of `x`s), which stays on the
+  engine and its linear DFA. Other backtracking patterns try the engine only
+  where their leading literal or first character can occur. Everything else runs
+  the engine as before, reusing one match vector across a `re-seq`. Over 200k
+  log lines, `re-seq` of `#"\w+=\d+"` goes from 836 ms to 20 ms (babashka
+  287 ms) and `re-find` of `#"user=(\d+)"` from 63 ms to 13 ms (babashka
+  48 ms).
 
 - **A built app's defs no longer carry a setter closure each.** `jolt build`
   registers a linked app def without its `(lambda (v) (set! jv$… v))`; a root
@@ -140,6 +171,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to report whether the key was new, and replacing the value of a one-entry map
   builds its two slots directly. 300,000 rounds of
   `(update-in m [:a :b (mod i 16)] (fnil inc 0))` go from 200ms to 26ms.
+
+- **`sort-by` computes each key once, and `sort` sorts a vector in place.**
+  `sort-by` called its key fn twice per comparison through two closure layers,
+  and `sort` went from seq to list to sorted list to a chain of seq cells.
+  Both now copy the collection into one vector, sort it in place and hand back
+  an `ArraySeq` over it; `sort-by` computes every key up front, so the key fn
+  runs once per element where it ran twice per comparison. The sort is still
+  stable and the result keeps the collection's metadata, and a collection of
+  zero or one element still calls neither the key fn nor the comparator.
+  `juxt` has the reference's fixed arities for one to three fns, so a call
+  builds its vector directly without a rest seq or `apply`. `compare` answers
+  two fixnums, two flonums and two vectors of up to 32 elements without the
+  generic numeric and `nth` paths, `last` on a vector or a vector's seq reads
+  the last element directly, and a keyword called on a map goes straight to
+  the map lookup. `(sort-by (juxt :group :score) maps)` over 50,000 maps went
+  from 272 ms to 7.3 ms (babashka: 42 ms).
 
 ## [0.8.33] - 2026-12-04
 

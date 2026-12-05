@@ -131,6 +131,11 @@
 (check "(try (/ 1 0) (catch Exception e :caught))" ":caught")
 ;; sort with comparator
 (check "(sort > [3 1 4 1 5 9 2 6])" "(9 6 5 4 3 2 1 1)")
+;; sort-by decorates and sorts with the host's vector-sort!, which R6RS does not
+;; promise is stable: equal keys keep their input order on gsi too
+(check "(mapv :i (sort-by :k (map-indexed (fn [i k] {:i i :k k}) [2 1 2 1 0 2 1 0])))" "[4 7 1 3 6 0 2 5]")
+(check "(mapv :i (sort-by :k > (map-indexed (fn [i k] {:i i :k k}) [2 1 2 1 0 2 1 0])))" "[0 2 5 1 3 6 4 7]")
+(check "[((juxt inc dec str -) 5) ((juxt + * - max) 2 3)]" "[[6 4 \"5\" -5] [5 6 -1 3]]")
 ;; records + protocols
 (check "(defrecord Pt [x y])" "user.Pt")
 (check "(:x (->Pt 3 4))" "3")

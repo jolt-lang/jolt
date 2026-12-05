@@ -2361,10 +2361,14 @@
 ;; (compile-eval.ss jolt-eval-site-in), and it runs with no site box: one
 ;; required from inside a def's value would otherwise record its calls in the
 ;; requiring form's box, under that form's file.
+;; The cached file sets each unit's line base as it replays them (compile-eval.ss
+;; ce-compile-eval-one); scoped here, so a require one of its units makes hands
+;; the base back as it was.
 (define (ldr-with-compiled-ns-vars file thunk)
   (parameterize ((jolt-eval-site-cell #f))
-    (dyn-with-frame (append (ldr-file-name-pairs file) (jolt-ns-load-var-pairs))
-                    thunk)))
+    (with-unit-line-base-frame
+      (dyn-with-frame (append (ldr-file-name-pairs file) (jolt-ns-load-var-pairs))
+                      thunk))))
 
 ;; " (msg)" for a diagnostic line, or "" when the message can't be read — the
 ;; jolt.host seam is absent in a bootstrap image, and a diagnostic may not throw.
@@ -3886,8 +3890,9 @@
   (lambda (so token)
     (let ((token (jolt-str-render-one token)))
       (aot-complete-reset! token)
+      ;; the artifact sets each unit's line base as it replays them
       (parameterize ((aot-dep-sink #f) (io-file-read-sink #f) (jolt-aot-capture #f))
-        (load (jolt-str-render-one so)))
+        (with-unit-line-base-frame (load (jolt-str-render-one so))))
       (let ((ok (aot-complete? token)))
         (aot-complete-reset! token)
         (if ok #t #f)))))
