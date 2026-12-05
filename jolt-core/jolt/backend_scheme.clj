@@ -104,6 +104,7 @@
 (defn set-source-reg! [on] (reset! (:source-reg? (cur)) (boolean on)))
 (defn set-defer-fns! [on] (reset! (:defer-fns? (cur)) (boolean on)))
 (defn set-debug-locals! [on] (reset! (:debug-locals? (cur)) (boolean on)))
+(defn set-keep-frames! [on] (reset! (:keep-frames? (cur)) (boolean on)))
 
 ;; Fully-qualified app var names ("ns/name") already emitted with a direct-link
 ;; binding in the current unit; and, of those, the ones whose init is a fn literal
@@ -230,10 +231,11 @@
 (def ^:dynamic ^:private *eval-site-used* nil)
 (def ^:dynamic ^:private *eval-site-init* nil)
 (defn- emit-unsited [node]
-  (if (and *dbg-scope* *tail?* (not (contains? dbg-structural-ops (:op node))))
+  (if (and *tail?* (not (contains? dbg-structural-ops (:op node)))
+           (or *dbg-scope* (and session/*in-fn?* (session/keep-frames?))))
     (let [r (fresh-label "_dr$")]
       (str "(let ((" r " " (binding [*tail?* false] (emit-plain node)) ")) (keep-live "
-           *dbg-scope* ") " r ")"))
+           (or *dbg-scope* "#f") ") " r ")"))
     (emit-plain node)))
 ;; Under a unit line base (session *unit-line-base*) a site at or below the
 ;; base keys its offset from it, flagged with 2^40; the raise adds back the base

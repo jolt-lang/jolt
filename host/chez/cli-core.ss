@@ -430,6 +430,8 @@
 ;; reaches too; they compile nothing of the user's and must not print a report.
 ;; JOLT_PROFILE=sample runs the sampler instead (sampler.ss), which needs no
 ;; compilation, so a built binary's launcher starts it the same way.
+;; JOLT_PROFILE=sample-frames samples too, and compiles the app under :frames
+;; so a fn that ends in a call keeps its frame (jolt.profile, #2122).
 (define (jolt-profile-init-from-env! cli-args)
   (let ((e (getenv "JOLT_PROFILE")))
     (when (and (string? e) (not (string=? e "")) (not (jolt-trace-env-off? e))
@@ -438,6 +440,9 @@
       (load-namespace "jolt.profile")
       (cond
         ((string=? e "sample") (jolt-sample-init-from-env!))
+        ((string=? e "sample-frames")
+         (jolt-profile-instrument! (jolt-keyword "frames"))
+         (jolt-sample-init-from-env!))
         ;; jolt.debug's locals for the whole run; there is nothing to report
         ((string=? e "debug") (jolt-profile-instrument! (jolt-keyword "debug")))
         (else

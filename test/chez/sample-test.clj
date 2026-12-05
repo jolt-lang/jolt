@@ -132,6 +132,58 @@
 (check "a pool thread idle when sampling starts joins"
        (sampled-fn? 'sample-fixture/driver) true)
 
+;; A fn that ends in a call has no frame while the callee runs. Compiled under
+;; :frames it keeps it, and so does code loaded while sample! runs with
+;; :keep-frames.
+(defn tail-fns [stacks]
+  (set (keep (fn [f] (when (= "sample-tail-fixture" (namespace (:fn f))) (name (:fn f))))
+             (mapcat :stack stacks))))
+(defn sample-outer []
+  (prof/sample! {:interval-ms 1})
+  (dotimes [_ 5] ((resolve 'sample-tail-fixture/outer) (* 2 n)))
+  (prof/stop-sampling!)
+  (prof/samples))
+
+(load-file "test/chez/fixtures/sample_tail_fixture.clj")
+(check "plain compiled callers that end in a call are not on the stack"
+       (tail-fns (sample-outer)) #{"leaf"})
+
+(check "instrument! :frames" (prof/instrument! :frames) true)
+(check "instrument-mode :frames" (prof/instrument-mode) :frames)
+(load-file "test/chez/fixtures/sample_tail_fixture.clj")
+(prof/instrument! false)
+(check "instrument! false clears :frames" (prof/instrument-mode) nil)
+(check "code compiled under :frames keeps its callers"
+       (tail-fns (sample-outer)) #{"leaf" "middle" "outer"})
+(check ":frames keeps a loop's speed: recur is still a jump"
+       ((resolve 'sample-tail-fixture/leaf) 10) 29)
+
+(load-file "test/chez/fixtures/sample_tail_fixture.clj")
+(prof/sample! {:interval-ms 1 :keep-frames true})
+(check "sample! :keep-frames compiles code loaded while it runs with frames"
+       (prof/instrument-mode) :frames)
+(load-file "test/chez/fixtures/sample_tail_fixture.clj")
+(dotimes [_ 5] ((resolve 'sample-tail-fixture/outer) (* 2 n)))
+(prof/stop-sampling!)
+(check "stop-sampling! ends the :keep-frames compile" (prof/instrument-mode) nil)
+(check "code loaded under sample! :keep-frames keeps its callers"
+       (tail-fns (prof/samples)) #{"leaf" "middle" "outer"})
+
+;; An anonymous fn reads as Clojure demunges its class, ns/def/fn--n, with its
+;; def's file; a core one too, where the def has no file.
+(prof/sample! {:interval-ms 1})
+(dotimes [_ 5] ((resolve 'sample-tail-fixture/folder) n))
+(prof/stop-sampling!)
+(def anon-names (map (comp str :fn) (prof/sample-counts)))
+(check "no fn reads as a mangled jfn$ name"
+       (filter #(str/starts-with? % "jfn$") anon-names) [])
+(let [r (first (filter #(re-matches #"sample-tail-fixture/folder/fn--\d+" (str (:fn %)))
+                       (prof/sample-counts)))]
+  (check "an anonymous fn is named ns/def/fn--n" (some? r) true)
+  (check "an anonymous fn carries its def's file"
+         (str/ends-with? (str (:file r)) "sample_tail_fixture.clj") true)
+  (check "an anonymous fn carries its def's line" (:line r) 15))
+
 (if (empty? @failures)
   (println "SAMPLE-TEST OK")
   (do (doseq [f @failures] (println "FAIL:" f))

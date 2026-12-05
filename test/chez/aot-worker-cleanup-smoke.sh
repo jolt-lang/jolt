@@ -103,7 +103,7 @@ fi
 # --- 4. a warm run answers what the cold run answered ------------------------
 # Constants a macro builds or the reader tags, whose order shows (an array map
 # keeps insertion order; it came back reversed), metadata that prints, and the
-# jfn$ns/$N a backtrace names a defmethod's fn by, which must not depend on which
+# ns/fn--N a backtrace names a defmethod's fn by, which must not depend on which
 # method was called first or on which run compiled it.
 mkdir -p "$tmp/cw/src/cw"
 cat > "$tmp/cw/src/cw/mac.clj" <<'CLJ'
@@ -162,7 +162,7 @@ fi
 # ...and what both print is right, not merely the same. The fn's number is
 # seeded from its form, so only that the backtrace names it is spelled out; the
 # comparison above holds the two runs to the same number.
-for want in '([:z 1] [:a 2] [:m 3])' '(:m :a :z)' '^{:line 9, :column 19} ([q])' 'jfn$cw.use/$'; do
+for want in '([:z 1] [:a 2] [:m 3])' '(:m :a :z)' '^{:line 9, :column 19} ([q])' 'cw.use/fn--'; do
   case "$warm" in
     *"$want"*) ;;
     *) echo "FAIL: the warm run does not print $want:"; printf '%s\n' "$warm" | sed 's/^/  /'; fails=$((fails+1)) ;;
