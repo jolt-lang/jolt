@@ -715,6 +715,85 @@
           (do (repl-eval-entry! form)
               (recur read-entry)))))))
 
+;; `jolt watch` (#1968): run a program, or a REPL, and reload the namespaces
+;; whose files change while it runs, with jolt.reload doing the reloading: the
+;; changed namespace and everything that depends on it, loaded again in
+;; dependency order. The program keeps running across reloads, so a game loop
+;; or a server picks up each edit without a restart; a reload that fails is
+;; reported and the program carries on with the code it had.
+;;
+;; Every namespace loads ON TOP of itself (:no-unload), as figwheel's reload
+;; does, rather than being removed and made again as a REPL reload does. The
+;; running program holds the vars it was compiled against: a namespace that was
+;; removed leaves it calling the old vars forever, while one loaded on top
+;; redefines those same vars, which is what it calls next. A def deleted from
+;; the file stays defined until a restart.
+(def ^:private watch-default-interval-ms 500)
+
+(defn- watch-dirs
+  "The dirs to watch: the project's own source roots, which are what is being
+  edited. A dependency's root (a git lib, an unpacked jar) is not, and scanning
+  it would cost every poll."
+  [{:keys [roots immutable-roots]}]
+  (let [deps (set immutable-roots)]
+    (vec (filter (fn [r] (and (not (deps r)) (.isDirectory (java.io.File. (str r)))))
+                 roots))))
+
+(defn- watch-error-text [e]
+  (str (or (ex-message e) (pr-str e))
+       (when-let [c (ex-cause e)]
+         (str "\n" (or (repl-load-error c) (ex-message c) (pr-str c))))))
+
+(defn- start-watch!
+  "Scan DIRS now, then from a daemon thread every INTERVAL ms reload what changed
+  since the scan before."
+  [dirs interval]
+  (require 'jolt.reload)
+  ((resolve 'jolt.reload/init) {:dirs dirs :output :quiet :no-unload (constantly true)})
+  (let [reload (resolve 'jolt.reload/reload)
+        say (fn [s] (binding [*out* *err*] (println (str "jolt watch: " s)) (flush)))]
+    (doto (Thread.
+           (fn []
+             ;; A file that does not read fails every poll until it is fixed,
+             ;; so a failure is reported when it changes, not each time.
+             (loop [last-error nil]
+               (Thread/sleep interval)
+               (recur
+                (try
+                  (let [{:keys [loaded]} (reload {:log-fn nil})]
+                    (when (seq loaded) (say (str "reloaded " (str/join " " loaded))))
+                    nil)
+                  (catch :default e
+                    (let [text (watch-error-text e)]
+                      (when (not= text last-error) (say text))
+                      text)))))))
+      (.setDaemon true)
+      (.start))))
+
+(defn- cmd-watch [more]
+  (let [[interval more] (if (= "--interval" (first more))
+                          [(some-> (second more) parse-long) (drop 2 more)]
+                          [watch-default-interval-ms more])
+        _ (when-not (and interval (pos? interval))
+            (throw (ex-info "watch --interval needs a positive number of milliseconds" {})))
+        ;; a REPL starts without a project, as `jolt repl` does
+        resolved (if (seq more)
+                   (resolve-current)
+                   (try (resolve-current) (catch :default _ nil)))]
+    (when resolved (apply-project! resolved))
+    (start-watch! (if resolved (watch-dirs resolved) []) interval)
+    (cond
+      (empty? more) (repl-session)
+      :else
+      (do (if (= "-m" (first more))
+            (do (when-not (second more) (throw (ex-info "watch -m needs a namespace" {})))
+                (run-ns (second more) (drop 2 more)))
+            (run-script! (first more) (rest more) true))
+          ;; The program returned, but what it started (a server, a window)
+          ;; may still be running on other threads: keep reloading into it
+          ;; until ^C.
+          (jolt.host/park-until-interrupt)))))
+
 ;; A task that takes a command's name usually wants that command underneath: a
 ;; `build` task that shells out to `jolt build -m app.main`. That inner call would
 ;; land on the task again, forever. So while an :override-builtin task runs, its
@@ -1194,6 +1273,12 @@
    ["run"
     ["  run -m NS [args]       resolve deps.edn, load NS, call its -main"
      "  run FILE [args]        load a Clojure file"]]
+   ["watch"
+    ["  watch [--interval MS] [-m NS [args] | FILE [args]]"
+     "                         run NS's -main or FILE, or with neither a REPL,"
+     "                         and reload each project namespace whose source"
+     "                         changes, with the ones that depend on it"
+     "                         (jolt.reload); polls every MS ms (default 500)"]]
    [nil
     ["  FILE [args]            the same, with `run` left out — so a file whose"
      "                         first line is `#!/usr/bin/env jolt` runs as an"
@@ -1241,7 +1326,7 @@
 (def ^:private builtin-commands
   "The commands jolt dispatches itself, which a task may take over only with
   :override-builtin, and which answer -h/--help with their own usage."
-  #{"run" "repl" "nrepl-server" "path" "build" "tasks" "completions"})
+  #{"run" "repl" "nrepl-server" "path" "build" "tasks" "completions" "watch"})
 
 (defn- command-usage [cmd]
   (println "usage:")
@@ -1352,6 +1437,7 @@
   [cmd more]
   (case cmd
     "run"          (cmd-run more)
+    "watch"        (cmd-watch more)
     "repl"         (repl)
     "nrepl-server" (nrepl more)
     "path"         (cmd-path)

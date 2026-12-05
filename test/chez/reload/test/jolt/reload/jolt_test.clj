@@ -62,3 +62,45 @@
         (is (not (contains? dirs "stdlib"))))
       (finally
         (.delete stdlib)))))
+
+;; --- load on top, and the broken-file throw --------------------------------
+;; jolt.reload as `jolt watch` drives it: every namespace never unloaded, so a
+;; reload redefines the vars a running program already holds.
+(defmacro ^:private in-watch-dir [& body]
+  `(binding [tu/*dir* "fixtures/watch_test"]
+     (tu/reset '[~'onto])
+     ~@body))
+
+(deftest no-unload-predicate-test
+  (in-watch-dir
+    (tu/init {:no-unload (constantly true)} 'onto)
+    (let [v (resolve 'onto/f)]
+      (is (= 1 (v)))
+      (tu/with-changed 'onto "(ns onto)\n\n(defn f [] 2)\n"
+        (tu/reload)
+        (is (identical? v (resolve 'onto/f)) "loaded on top: the same var")
+        (is (= 2 (v)))))))
+
+;; Upstream threw nil here: it destructured {:keys [exception]} out of the
+;; exception itself.
+(deftest broken-file-throws-its-read-error-test
+  (in-watch-dir
+    (tu/init 'onto)
+    (tu/with-changed 'onto "(ns onto)\n\n(defn f [] (inc)\n"
+      (let [e (try (tu/reload) nil (catch Throwable e e))]
+        (is (some? e))
+        (is (re-find #"onto\.clj" (str (ex-message e))))))))
+
+;; A namespace that is never unloaded and fails to load is loaded on top again
+;; by the next reload; upstream queued it to unload and removed it.
+(deftest failed-no-unload-ns-stays-test
+  (in-watch-dir
+    (tu/init {:no-unload (constantly true)} 'onto)
+    (let [v (resolve 'onto/f)]
+      (tu/with-changed 'onto "(ns onto)\n\n(defn f [] 3)\n(/ 1 0)\n"
+        (is (thrown? Throwable (tu/reload)))
+        (tu/with-changed 'onto "(ns onto)\n\n(defn f [] 4)\n"
+          (tu/reload)
+          (is (some? (find-ns 'onto)))
+          (is (identical? v (resolve 'onto/f)))
+          (is (= 4 (v))))))))

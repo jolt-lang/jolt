@@ -14,7 +14,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   runner like the x86_64 one, and the install script picks it on an arm64
   Linux machine.
 
+- **`jolt watch`.** `jolt watch -m NS`, `jolt watch FILE`, or a bare
+  `jolt watch` for a REPL, runs the program and reloads each project
+  namespace whose source changes, with the ones that depend on it, through
+  `jolt.reload`. The program keeps running across reloads, and a reload that
+  fails is reported while it carries on with the code it had.
+  `--interval MS` sets the poll (default 500). (#1968)
+
+- **The sampler can keep callers that end in a call.** Such a fn is a tail
+  call on Chez, so its frame was gone while its callee ran and its time went
+  to whatever called it. `(jolt.profile/instrument! :frames)` compiles code
+  that keeps those frames (recur stays a jump, so loops run as before),
+  `(sample! {:keep-frames true})` does it for the code loaded while sampling,
+  and `JOLT_PROFILE=sample-frames` for a whole run. (#2122)
+
 ### Fixed
+
+- **Anonymous fns are named in samples and traces.** The sampler reported
+  an anonymous fn as `jfn$clojure.core/mapv$0` with no file. It is now named
+  as Clojure demunges its class, `clojure.core/mapv/fn--0`, with its def's
+  file and line when the def is registered; an error trace that names one
+  reads the same way. (#2122)
 
 - **A record named like a JDK class no longer takes that class's
   constructor.** Once two namespaces had each defined a record called
