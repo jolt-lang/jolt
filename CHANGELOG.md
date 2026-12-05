@@ -16,6 +16,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A record named like a JDK class no longer takes that class's
+  constructor.** Once two namespaces had each defined a record called
+  `IOException`, `(IOException. msg cause)` in a namespace importing
+  `java.io.IOException` built a record. A record that is redefined now also
+  takes over its own bare-name constructor, which it kept from the first
+  definition before.
+
+- **An unnamed unix socket binds under `/tmp`.** `bind(null)` put the socket
+  in `java.io.tmpdir`, which a long `TMPDIR` pushed past the 104-byte
+  `sun_path` limit ("Unix domain path too long"). It now reads
+  `jdk.net.unixdomain.tmpdir` and falls back to `/tmp`, as the JDK does
+  (`java.io.tmpdir` on Windows).
+
+- **`StandardCharsets`' constants are `Charset`s.** They were their name
+  strings, so `(.name StandardCharsets/UTF_8)` failed and a constant never
+  equalled what `Charset/forName` returned. `Charset` gains `aliases`,
+  `compareTo`, `contains`, `isRegistered`, `encode` and `decode`, readers and
+  writers answer `getEncoding`, a `PrintStream` built with a charset encodes
+  through it, and `Files/write` takes lines with a charset.
+
+- **More of `java.nio.file` answers.** The default `FileSystem` has
+  `provider`, `getRootDirectories`, `getFileStores`, `isOpen`, `isReadOnly`
+  and `close`; `getFileAttributeView` gives a posix, owner or basic view with
+  that interface's members; `PosixFilePermissions/asFileAttribute` returns a
+  `FileAttribute`; and `Files/createDirectories` returns the absolute path
+  when it made parents.
+
 - **A comparator's answer is read as the JVM reads it.** `sort`, `sort-by`
   and the sorted collections treated a comparator returning `nil` as false and
   any other non-number as true. Like `AFunction.compare`, a `nil` answer now
