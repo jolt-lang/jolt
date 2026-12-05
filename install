@@ -147,9 +147,9 @@ fi
 
 target="${arch}-${platform}"
 case "$target" in
-    x86_64-linux|aarch64-macos|x86_64-macos|aarch64-android) ;;
+    x86_64-linux|aarch64-linux|aarch64-macos|x86_64-macos|aarch64-android) ;;
     *) >&2 echo "No prebuilt jolt for ${target}."
-       >&2 echo "Available: x86_64-linux, aarch64-macos, x86_64-macos, aarch64-android."
+       >&2 echo "Available: x86_64-linux, aarch64-linux, aarch64-macos, x86_64-macos, aarch64-android."
        >&2 echo "Build from source: https://github.com/${repo} (make jolt-release)."
        exit 1 ;;
 esac

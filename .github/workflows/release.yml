@@ -131,6 +131,11 @@ jobs:
             target: x86_64-linux
             shell: bash
             container-build: quay.io/pypa/manylinux2014_x86_64
+          # aarch64-linux: the same manylinux2014 build on the arm64 runner.
+          - os: ubuntu-24.04-arm
+            target: aarch64-linux
+            shell: bash
+            container-build: quay.io/pypa/manylinux2014_aarch64
           - os: macos-15
             target: aarch64-macos
             shell: bash
@@ -180,7 +185,9 @@ jobs:
         uses: actions/cache@v5
         with:
           path: ~/chez-opt
-          key: chez-manylinux2014-v10.4.1-static-pic-v2-${{ hashFiles('host/chez/chez-patches/*.patch') }}
+          # the target in the key: the x86_64 and aarch64 rows each build their
+          # own Chez, and one restoring the other's would install the wrong arch
+          key: chez-manylinux2014-${{ matrix.target }}-v10.4.1-static-pic-v2-${{ hashFiles('host/chez/chez-patches/*.patch') }}
 
       - name: Build jolt in ${{ matrix.container-build }} (Linux)
         if: runner.os == 'Linux' && !matrix.termux

@@ -53,6 +53,16 @@
 ;; /proc/self/task/<tid>/stat: the state letter is the first field after the
 ;; parenthesized name, utime and stime the 12th and 13th after it, in clock ticks
 (define linux-clk-tck #f)
+;; _SC_CLK_TCK is 2 on glibc and 6 on bionic, where 2 is _SC_BC_DIM_MAX (2048):
+;; read as ticks per second it made a thread's CPU time come out 20x too small on
+;; Android. Tried in turn, as rt.ss heap-phys-from-sysconf does its pairs; a tick
+;; rate outside 10..1000 Hz is a constant that means something else here.
+(define (linux-sysconf-clk-tck)
+  (and c-sysconf
+       (let try ((names '(2 6)))
+         (and (pair? names)
+              (let ((n (guard (e (#t #f)) (c-sysconf (car names)))))
+                (if (and (exact? n) (<= 10 n 1000)) n (try (cdr names))))))))
 (define (linux-thread-probe tid)
   (guard (e (#t (values #f #f)))
     (let* ((line (call-with-input-file
@@ -65,7 +75,7 @@
                             (loop (+ i 1) (+ i 1) (cons (substring line start i) acc)))
                            (else (loop (+ i 1) start acc)))))
            (tck (or linux-clk-tck
-                    (let ((t (or (and c-sysconf (let ((n (c-sysconf 2))) (and (> n 0) n))) 100)))
+                    (let ((t (or (linux-sysconf-clk-tck) 100)))
                       (set! linux-clk-tck t) t)))
            (ticks (+ (string->number (list-ref fields 11)) (string->number (list-ref fields 12)))))
       (values (case (string-ref (car fields) 0) ((#\R) 'runnable) ((#\S #\D) 'blocked) (else #f))
