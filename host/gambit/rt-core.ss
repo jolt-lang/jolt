@@ -355,7 +355,8 @@
 ;; (source-registry jolt-site-exited?), which a dynamic tail call answers the
 ;; same way a static one does.
 (define jolt-dynamic-tail-lines (make-hashtable string-hash string=?))
-(define (jolt-register-callsite! fqn line callee tail?)
+(define (jolt-register-callsite! fqn line0 callee tail?)
+  (define line (jolt-unit-line line0))
   (if (string=? callee "?")
       (jolt-table-add! jolt-dynamic-tail-lines fqn line)
       (begin
@@ -746,7 +747,16 @@
 (define jolt-kw-var-ns (keyword #f "ns"))
 (define jolt-kw-var-name (keyword #f "name"))
 (define jolt-kw-var-macro (keyword #f "macro"))
-(define (def-var-with-meta! ns name v m)
+;; A def's :line under a unit base is relative (values.ss jolt-unit-line),
+;; resolved here as the def loads.
+(define jolt-meta-kw-line (keyword #f "line"))
+(define (jolt-meta-unit-line m)
+  (if (and (jolt-unit-line-base) (pmap? m))
+      (let ((l (jolt-get m jolt-meta-kw-line jolt-nil)))
+        (if (jolt-unit-line-rel? l) (jolt-assoc1 m jolt-meta-kw-line (jolt-unit-line l)) m))
+      m))
+(define (def-var-with-meta! ns name v m0)
+  (define m (jolt-meta-unit-line m0))
   (let ((c (def-var! ns name v)))
     (var-cell-meta-set! c m)
     (var-cell-dynamic?-set! c (var-meta-dynamic? m))
@@ -762,7 +772,8 @@
     (jolt-hash-map (keyword #f "dynamic") #t)))
 ;; Attach meta to an already-interned var (the declare/no-init emission path:
 ;; (def ^:dynamic *x*) must be bindable before its root is set).
-(define (set-var-meta! ns name m)
+(define (set-var-meta! ns name m0)
+  (define m (jolt-meta-unit-line m0))
   (let ((c (jolt-var ns name)))
     (var-cell-meta-set! c m)
     (var-cell-dynamic?-set! c (var-meta-dynamic? m))))

@@ -3009,7 +3009,7 @@
 (define jolt-kw-var-ns (keyword #f "ns"))
 (define jolt-kw-var-name (keyword #f "name"))
 (define jolt-kw-var-macro (keyword #f "macro"))
-;; A def's :line under a unit base is relative (converters.ss jolt-unit-line),
+;; A def's :line under a unit base is relative (values.ss jolt-unit-line),
 ;; resolved here as the def loads.
 (define jolt-meta-kw-line (keyword #f "line"))
 (define (jolt-meta-unit-line m)
