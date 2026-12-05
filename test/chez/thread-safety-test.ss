@@ -391,8 +391,8 @@
 ;; jch-registered-name and jch-fqn-of-simple probe those tables with no lock. A
 ;; name registered BEFORE the churn must answer on every probe, through every
 ;; table growth the registrars cause; and a registrar must read its own name
-;; back at once (a lock-free miss is re-read under the mutex, class-hierarchy.ss
-;; jch-name-ref).
+;; back at once (a miss that overlapped a write is re-read under the mutex,
+;; class-hierarchy.ss jch-probe-names).
 (printf "\n== 8b. name lookups while registrations grow the name tables ==\n")
 (define t8b-pre 300)
 (define t8b-n 4000)
@@ -471,6 +471,56 @@
 (jch-register-supers! "t8c.b-ns.Rec" (list "java.lang.Object"))
 (ok "8c. a later class with the same simple name does not take it over"
     (equal? (jch-fqn-of-simple "Leaf") "t8c.a-ns.Leaf"))
+
+;; --- 8d. a miss takes the mutex only when a write overlapped it -------------
+;; A miss used to be re-read under jch-cache-mutex every time, so threads that
+;; asked about names the graph does not model serialized on it (10x slower per
+;; thread at four). Now a miss with no write in progress is final with no lock:
+;; it answers while another thread holds the mutex. A miss that overlaps a write
+;; (jch-name-seq odd) still waits for the mutex and then sees what was written.
+(printf "\n== 8d. a miss takes the mutex only when a write overlapped it ==\n")
+(t8c-tables)                            ; all three tables built and published
+(define t8d-gate-mu (make-mutex))
+(define t8d-gate (make-condition))
+(define t8d-held? #f)
+(define t8d-release? #f)
+(fork-thread
+ (lambda ()
+   (with-mutex jch-cache-mutex
+     (with-mutex t8d-gate-mu
+       (set! t8d-held? #t)
+       (condition-broadcast t8d-gate)
+       (let w () (unless t8d-release? (condition-wait t8d-gate t8d-gate-mu) (w)))))))
+(with-mutex t8d-gate-mu
+  (let w () (unless t8d-held? (condition-wait t8d-gate t8d-gate-mu) (w))))
+(define t8d-answers #f)
+(ok "8d. misses answer while another thread holds the mutex"
+    (run-threads 1
+                 (lambda (_)
+                   (set! t8d-answers
+                         (list (jch-known? "t8d.no.Such") (jch-known-exact? "t8d.no.Such")
+                               (jch-registered-name "t8d.no_such.X")
+                               (jch-fqn-of-simple "T8dNoSuch"))))
+                 10.0 "8d. a miss waited on the held mutex"))
+(with-mutex t8d-gate-mu (set! t8d-release? #t) (condition-broadcast t8d-gate))
+(ok "8d. and they were misses" (equal? t8d-answers '(#f #f #f "T8dNoSuch")))
+(define t8d-late #f)
+(ok "8d. a miss overlapping a write waits for it and sees the name"
+    (with-mutex jch-cache-mutex
+      (set! jch-name-seq (fx+ jch-name-seq 1))  ; a write in progress
+      (let ((done #f) (mu (make-mutex)))
+        (fork-thread (lambda ()
+                       (let ((r (jch-known-exact? "t8d.late.Late")))
+                         (with-mutex mu (set! t8d-late r) (set! done #t)))))
+        (sleep (make-time 'time-duration 200000000 0))
+        (let ((early (with-mutex mu done)))
+          (jch-known-add! jch-known-cache "t8d.late.Late" '())
+          (set! jch-name-seq (fx+ jch-name-seq 1))
+          (not early)))))
+(let w ((i 0))                          ; the waiter runs once the mutex is free
+  (unless (or t8d-late (fx= i 100))
+    (sleep (make-time 'time-duration 50000000 0)) (w (fx+ i 1))))
+(ok "8d. the waiter read the name the write added" (eq? t8d-late #t))
 
 ;; --- 9. keyword interning ----------------------------------------------------
 ;; The worst one the audit found, and not because it corrupts anything: these are

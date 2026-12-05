@@ -68,10 +68,15 @@
 ;; class-name probe. The tables' readers (jch-known?, jch-known-exact?,
 ;; jch-registered-name, jch-fqn-of-simple) probe with no lock, and the rule that
 ;; keeps that sound is theirs: a HIT is final, since an entry is only ever added
-;; in place (a removal drops the whole table), and a MISS is re-read under the
-;; mutex before it is believed, because a probe racing an insert or a resize can
-;; fail to see what is there. Call with the mutex HELD; a table not built yet is
-;; left for its builder.
+;; in place (a removal drops the whole table). A MISS is believed only when no
+;; write overlapped the probe, since a probe racing an insert or a resize can
+;; fail to see what is there: every change to a published table, in place or a
+;; drop, runs between two bumps of jch-name-seq (odd while it runs), and a probe
+;; that read the same even value before and after it missed cleanly. Otherwise
+;; it is re-read under the mutex (jch-probe-names). Taking the mutex on every
+;; miss instead cost 2.2x a miss on one thread and 10x at four, where misses
+;; serialized on it. Call with the mutex HELD; a table not built yet is left
+;; for its builder.
 ;;
 ;; What one class row puts in each table is defined ONCE, by the three
 ;; jch-*-add! below: the builders (jch-known-table and the rest) fold them over
@@ -91,14 +96,28 @@
                 (unless (hashtable-ref t seg #f)
                   (hashtable-set! t seg n))))
             (cons name supers)))
+;; The seqlock's writer half: THUNK changes the published tables between two
+;; bumps, each fenced so a reader that sees the even value after its probe saw
+;; every store that came before it.
+(define jch-name-seq 0)
+(define (jch-name-write!/locked thunk)
+  (set! jch-name-seq (fx+ jch-name-seq 1))
+  (memory-order-release)
+  (thunk)
+  (memory-order-release)
+  (set! jch-name-seq (fx+ jch-name-seq 1)))
 (define (jch-update-name-caches!/locked name supers)
-  (let ((k jch-known-cache)) (when k (jch-known-add! k name supers)))
-  (let ((j jch-jvm-name-cache)) (when j (jch-jvm-name-add! j name)))
-  (let ((sf jch-simple->fqn-cache)) (when sf (jch-simple->fqn-add! sf name supers))))
+  (jch-name-write!/locked
+   (lambda ()
+     (let ((k jch-known-cache)) (when k (jch-known-add! k name supers)))
+     (let ((j jch-jvm-name-cache)) (when j (jch-jvm-name-add! j name)))
+     (let ((sf jch-simple->fqn-cache)) (when sf (jch-simple->fqn-add! sf name supers))))))
 (define (jch-drop-name-caches!/locked)
-  (set! jch-known-cache #f)
-  (set! jch-simple->fqn-cache #f)
-  (set! jch-jvm-name-cache #f))
+  (jch-name-write!/locked
+   (lambda ()
+     (set! jch-known-cache #f)
+     (set! jch-simple->fqn-cache #f)
+     (set! jch-jvm-name-cache #f))))
 
 ;; Merge direct supers for a class (union with any already registered). Public so
 ;; libraries can graft their own classes onto the modeled hierarchy.
@@ -262,23 +281,31 @@
                 (vector-for-each (lambda (k supers) (jch-known-add! t k supers)) keys vals))
               (set! jch-known-cache t)
               t)))))
-;; One name-table probe by the rule at jch-update-name-caches!/locked: lock-free,
-;; and a miss re-read under the mutex, where no register is adding to the table.
-;; TABLE is the accessor, called again there: the table may have been dropped
-;; and rebuilt since the first probe.
-(define (jch-name-ref table key)
-  (or (hashtable-ref (table) key #f)
-      (jolt-with-mutex jch-cache-mutex (hashtable-ref (table) key #f))))
+;; The seqlock's reader half, by the rule at jch-update-name-caches!/locked: E
+;; probes the name tables with no lock, and a hit is final. A miss is final when
+;; jch-name-seq read the same even value before and after E; else E runs again
+;; under the mutex, where no write is in progress. E names the tables through
+;; their accessors, so the second run sees a table dropped and rebuilt since the
+;; first. A macro so the hit path allocates no closure.
+(define-syntax jch-probe-names
+  (syntax-rules ()
+    ((_ e)
+     (let ((seq jch-name-seq))
+       (memory-order-acquire)
+       (or e
+           (begin
+             (memory-order-acquire)
+             (if (and (fx= 0 (fxand seq 1)) (fx= seq jch-name-seq))
+                 #f
+                 (jolt-with-mutex jch-cache-mutex e))))))))
 (define (jch-known? wanted)
-  ;; bind once: an invalidation between the two probes would otherwise hand the
-  ;; second one #f instead of a table
-  (let ((t (jch-known-table)) (seg (jch-last-segment wanted)))
-    (or (hashtable-ref t wanted #f)
-        (hashtable-ref t seg #f)
-        (jolt-with-mutex jch-cache-mutex
-          (let ((t (jch-known-table)))
-            (or (hashtable-ref t wanted #f)
-                (hashtable-ref t seg #f)))))))
+  (let ((seg (jch-last-segment wanted)))
+    (jch-probe-names
+     ;; bind once: an invalidation between the two probes would otherwise hand
+     ;; the second one #f instead of a table
+     (let ((t (jch-known-table)))
+       (or (hashtable-ref t wanted #f)
+           (hashtable-ref t seg #f))))))
 
 ;; Exact membership, no last-segment fallback. The fallback above is there so a
 ;; SIMPLE name answers (chez-condition-exc-class hands over "ArityException"),
@@ -286,7 +313,7 @@
 ;; fake.pkg.String, no.such.Class — read as known. A caller asking "does the host
 ;; back THIS class" rather than "have I seen this name" wants this one.
 (define (jch-known-exact? wanted)
-  (and (jch-name-ref jch-known-table wanted) #t))
+  (and (jch-probe-names (hashtable-ref (jch-known-table) wanted #f)) #t))
 
 ;; JVM spelling -> registered name, for every class the graph registers under a
 ;; name that is not its JVM spelling. A deftype/defrecord in ns rf.def-two is
@@ -312,14 +339,10 @@
 ;; the token interner), :import, Class/forName, the record-literal reader,
 ;; extend-protocol — so rf.def_two.R3 and rf.def-two.R3 are one class everywhere.
 (define (jch-registered-name nm)
-  (cond ((hashtable-ref (jch-known-table) nm #f) nm)
-        ((hashtable-ref (jch-jvm-name-table) nm #f))
-        ;; both missed: believe it only under the mutex
-        (else
-         (jolt-with-mutex jch-cache-mutex
-           (cond ((hashtable-ref (jch-known-table) nm #f) nm)
-                 ((hashtable-ref (jch-jvm-name-table) nm #f))
-                 (else #f))))))
+  (jch-probe-names
+   (cond ((hashtable-ref (jch-known-table) nm #f) nm)
+         ((hashtable-ref (jch-jvm-name-table) nm #f))
+         (else #f))))
 
 ;; simple last-segment -> canonical FQN for a modeled class (first registered
 ;; wins). Lets a simple exception name (from chez-condition-exc-class) resolve to
@@ -338,7 +361,7 @@
               (set! jch-simple->fqn-cache t)
               t)))))
 (define (jch-fqn-of-simple name)
-  (or (jch-name-ref jch-simple->fqn-table name) name))
+  (or (jch-probe-names (hashtable-ref (jch-simple->fqn-table) name #f)) name))
 
 ;; A register runs the class-registered hook once the mutex is released.
 (define jch-register-supers!-inner jch-register-supers!)
