@@ -204,13 +204,27 @@
     (assoc m k (assoc-in (get m k) ks v))
     (assoc m k v)))
 
-(defn update-in [m ks f & args]
-  (let [up (fn up [m ks f args]
-             (let [[k & ks] ks]
-               (if ks
-                 (assoc m k (up (get m k) ks f args))
-                 (assoc m k (apply f (get m k) args)))))]
-    (up m ks f args)))
+(defn update-in {:arglists '([m ks f & args])}
+  ([m [k & ks] f]
+   (if ks
+     (assoc m k (update-in (get m k) ks f))
+     (assoc m k (f (get m k)))))
+  ([m [k & ks] f a]
+   (if ks
+     (assoc m k (update-in (get m k) ks f a))
+     (assoc m k (f (get m k) a))))
+  ([m [k & ks] f a b]
+   (if ks
+     (assoc m k (update-in (get m k) ks f a b))
+     (assoc m k (f (get m k) a b))))
+  ([m [k & ks] f a b c]
+   (if ks
+     (assoc m k (update-in (get m k) ks f a b c))
+     (assoc m k (f (get m k) a b c))))
+  ([m [k & ks] f a b c & args]
+   (if ks
+     (assoc m k (apply update-in (get m k) ks f a b c args))
+     (assoc m k (apply f (get m k) a b c args)))))
 
 ;; jolt keywords have no intern table (any keyword "exists"), so find-keyword
 ;; always finds — babashka makes the same call.

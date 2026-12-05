@@ -222,7 +222,8 @@
     "clojure.core$drop$fn__6009" "clojure.core$drop$fn__6009$fn__6010"
     "clojure.core$take_while$fn__6001" "clojure.core$take_while$fn__6001$fn__6002"
     "clojure.core$drop_while$fn__6024" "clojure.core$drop_while$fn__6024$fn__6025"
-    "clojure.core$comp$fn__5895" "clojure.core$cat$fn__8893"))
+    "clojure.core$comp$fn__5895" "clojure.core$cat$fn__8893"
+    "clojure.core$fnil$fn__5118" "clojure.core$fnil$fn__5122" "clojure.core$fnil$fn__5126"))
 
 ;; Attach a site's maker to its registration. Called from inside the form's own
 ;; cache-cell scope, after image-register-fn-form! has created the entry at the

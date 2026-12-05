@@ -364,15 +364,30 @@
   [f]
   (fn [& args] (not (apply f args))))
 
-;; Canonical Clojure fnil: patches only the FIRST 1-3 arguments.
+;; The argument fnil passes on: the default where the caller's was nil.
+(defn- fnil-arg [a default] (if (nil? a) default a))
+
+;; Canonical Clojure fnil: patches only the FIRST 1-3 arguments, with fixed
+;; arities for 1-3 args matching JVM clojure.core/fnil. post-prelude.ss rebinds
+;; the var to the native jolt-fnil (natives-seq.ss), which is what calls reach;
+;; this is the same fn in portable form.
 (defn fnil
   ([f x]
-   (fn [a & args] (apply f (if (nil? a) x a) args)))
+   (fn
+     ([a] (f (fnil-arg a x)))
+     ([a b] (f (fnil-arg a x) b))
+     ([a b c] (f (fnil-arg a x) b c))
+     ([a b c & ds] (apply f (fnil-arg a x) b c ds))))
   ([f x y]
-   (fn [a b & args] (apply f (if (nil? a) x a) (if (nil? b) y b) args)))
+   (fn
+     ([a b] (f (fnil-arg a x) (fnil-arg b y)))
+     ([a b c] (f (fnil-arg a x) (fnil-arg b y) c))
+     ([a b c & ds] (apply f (fnil-arg a x) (fnil-arg b y) c ds))))
   ([f x y z]
-   (fn [a b c & args]
-     (apply f (if (nil? a) x a) (if (nil? b) y b) (if (nil? c) z c) args))))
+   (fn
+     ([a b] (f (fnil-arg a x) (fnil-arg b y)))
+     ([a b c] (f (fnil-arg a x) (fnil-arg b y) (fnil-arg c z)))
+     ([a b c & ds] (apply f (fnil-arg a x) (fnil-arg b y) (fnil-arg c z) ds)))))
 
 (defn clojure-version [] "1.12.0-jolt")
 
