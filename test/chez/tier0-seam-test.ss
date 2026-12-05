@@ -62,7 +62,7 @@
       (ok "direct jolt-tier0-try-eval returns t0-punt when disabled"
           (eq? t0-punt (jolt-tier0-try-eval node ctx "user" #f #f #f))))))
 
-;; --- 3. Enabled path routes through jolt-tier0-try-eval and punts cleanly ---
+;; --- 3. Enabled path executes core IR ops and punts unsupported ops cleanly --
 (t0-stats-reset!)
 (with-tier0 "1"
   (lambda ()
@@ -70,15 +70,14 @@
     (ok "enabled eval def" (var-cell? (jolt-compile-eval "(def t0-seam-x 42)" "user")))
     (ok "enabled eval def value" (equal? 42 (jolt-compile-eval "t0-seam-x" "user")))
     (ok "enabled eval let" (equal? 15 (jolt-compile-eval "(let [a 10] (+ a 5))" "user")))
+    (ok "enabled eval permanently punted ffi-layout"
+        (pmap? (jolt-compile-eval "(jolt.ffi/__layout [:struct [[:x :int32]]])" "user")))
     (let ((s (jolt-tier0-stats)))
-      (ok "enabled attempts == 4" (= 4 (stat-ref s 'attempts)))
-      (ok "enabled punted == 4" (= 4 (stat-ref s 'punted)))
-      (ok "enabled executed == 0" (= 0 (stat-ref s 'executed)))
-      (ok "unsupported-op count == 4" (= 4 (reason-count s 'unsupported-op)))
-      (ok "by-op invoke >= 1" (>= (op-count s 'invoke) 1))
-      (ok "by-op def >= 1" (>= (op-count s 'def) 1))
-      (ok "by-op var >= 1" (>= (op-count s 'var) 1))
-      (ok "by-op let >= 1" (>= (op-count s 'let) 1)))))
+      (ok "enabled attempts == 5" (= 5 (stat-ref s 'attempts)))
+      (ok "enabled executed == 4" (= 4 (stat-ref s 'executed)))
+      (ok "enabled punted == 1" (= 1 (stat-ref s 'punted)))
+      (ok "unsupported-op count == 1" (= 1 (reason-count s 'unsupported-op)))
+      (ok "by-op ffi-layout == 1" (= 1 (op-count s 'ffi-layout))))))
 
 ;; --- 4. Mandatory punt predicates -------------------------------------------
 (define set-trace-frames! (var-deref "jolt.backend-scheme" "set-trace-frames!"))

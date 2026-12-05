@@ -702,6 +702,9 @@
             (ce-emit-node (vector-ref pre 3) (vector-ref pre 4) (vector-ref pre 5))))
         (parameterize ((jolt-name-frame (make-jolt-name-frame (jolt-form-name-base (jolt-hash form) ns ""))))
           (jolt-analyze-emit-form* form ns)))))
+;; Snapshot of the default jolt-analyze-emit-form so interp.ss can detect a
+;; monkey-patched emit hook (e.g. run-emit-stable.ss) and punt cleanly to it.
+(define ce-default-analyze-emit-form jolt-analyze-emit-form)
 (define (jolt-analyze-emit-form* form ns)
   (let ((armed (jolt-eval-site-armed)))
     (parameterize ((jolt-eval-site-armed #f))
