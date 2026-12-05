@@ -41,14 +41,15 @@ GitHub's auto-generated "Source code (zip/tar.gz)" archives on the releases page
 do **not** contain submodules, so they can't run or build — clone the repo
 instead.
 
-`bin/jolt` needs a **threaded Chez Scheme 10.x** on `PATH` as `chez` or
-`chezscheme`; set `JOLT_CHEZ` to point at a specific one. `make` uses a Chez on
-`PATH` at or above its pinned version as-is, and provisions its own 10.4.1 only
-when nothing qualifies. It exports `JOLT_CHEZ` so both halves of a build agree —
-running `bin/jolt` by hand against a 9.x picks up whatever primitive that
-release predates (`variable flvector? is not bound`) — and, when provisioning
-did run, `JOLT_CC` too, so the standalone binary links with the same GCC that
-built Chez instead of whatever `cc` happens to resolve to.
+jolt runs on a threaded Chez Scheme 10.x that carries its kernel patches
+(`host/chez/chez-patches`). `make deps` builds the pinned 10.4.1 with them into
+`.cache/local`; a Chez on `PATH` is never used, since nothing says it is
+patched. `bin/jolt` takes `JOLT_CHEZ` when set, else the Chez that built the dev
+image (`target/dev/flat.chez`), else the one `make` provisioned. `make` exports
+`JOLT_CHEZ` so both halves of a build agree, and `JOLT_CC`, so the standalone
+binary links with the compiler that built Chez. The test gates stop at once on
+an unpatched Chez: without patch 0011 nothing can end a blocked FIFO or socket
+read, and the interrupt rows would hang.
 
 `make build` provisions [Chez Scheme](https://cisco.github.io/ChezScheme/) and a
 C compiler locally through [Makes](https://github.com/makeplus/makes), then
