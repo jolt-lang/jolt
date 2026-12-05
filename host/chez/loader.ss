@@ -4066,6 +4066,12 @@
 ;; header with the current one byte by byte before it loads anything, so a hash
 ;; collision in the file name costs a miss, never the wrong code.
 ;;
+;; Only a form that jolt-eval-top-form (rt.ss) would compile -- one holding a
+;; lambda or a loop -- is stored. Any other is glue that Chez's interpreter runs
+;; for less than loading a fasl of it would cost, so it is interpreted on every
+;; load and the cache neither stores it nor counts it as a miss; its one cost
+;; here is the lookup that finds no entry.
+;;
 ;; Text seen for the first time in this process runs through plain eval and is
 ;; not stored: a first load, a one-off REPL eval, never pays for the compile to
 ;; a fasl or the write. Text the process has compiled before (a reload, a form
@@ -4073,7 +4079,7 @@
 ;; (Chez's eval interprets simple forms where compile-to-port generates code
 ;; for every one, and the entry is a file), so it goes to the namespace cache's
 ;; worker process as a job (aot-enqueue-job!): the form runs through plain eval
-;; here, and the worker rebuilds its datum from the text (jolt-ce-datum),
+;; here, and the worker rebuilds its datum from the text (formc-datum),
 ;; compiles it under this process's settings and publishes the entry by rename,
 ;; so a reader sees an entry whole or not at all. Where no worker can start
 ;; (source mode, JOLT_AOT_ASYNC=0) the form compiles here, to a fasl that it
@@ -4169,10 +4175,17 @@
           (put-bytevector out fasl))
         (close-port out))
       (rename-replace! tmp path))))
-;; Compile SCM to a fasl under the current settings -> (values header fasl).
-(define (formc-compile scm traced? name)
+;; What SCM compiles as: its datum with the deferral marks rewritten
+;; (jolt-prepare-top-form), and whether jolt-eval-top-form would compile it.
+(define (formc-prepare scm traced? name)
+  (jolt-prepare-top-form (jolt-ce-read scm traced? name)))
+(define (formc-datum scm traced? name)
+  (let-values (((form compile?) (formc-prepare scm traced? name))) form))
+;; Compile DATUM, prepared from SCM, to a fasl under the current settings
+;; -> (values header fasl).
+(define (formc-compile scm traced? datum)
   (let-values (((p get) (open-bytevector-output-port)))
-    (compile-to-port (list (jolt-ce-datum scm traced? name)) p)
+    (compile-to-port (list datum) p)
     (values (formc-header scm traced?) (get))))
 ;; A worker job: (form PATH SCM TRACED? NAME SETTINGS), SETTINGS as
 ;; sa-compile-settings answered in the process that queued it. The worker
@@ -4192,32 +4205,35 @@
         (lambda ()
           (unless (formc-lookup path (lambda () (formc-header scm traced?)))
             (let-values (((hdr fasl) (parameterize ((current-output-port (open-output-string)))
-                                       (formc-compile scm traced? name))))
+                                       (formc-compile scm traced? (formc-datum scm traced? name)))))
               (formc-store! path hdr fasl
                          (string-append ".part" (number->string (get-process-id)))))))))))
 (define (jolt-form-cache-run scm traced? name)
   (if (not (formc-enabled?))
-      (eval (jolt-ce-datum scm traced? name) (interaction-environment))
+      (jolt-eval-top-form (jolt-ce-read scm traced? name))
       (let* ((path (formc-path scm))
              (hit (formc-lookup path (lambda () (formc-header scm traced?)))))
         (if hit
             (begin (set! formc-hits (+ formc-hits 1))
                    (load-compiled-from-port hit))
-            (begin
-              (set! formc-misses (+ formc-misses 1))
+            (let-values (((datum compile?) (formc-prepare scm traced? name)))
               (cond
-                ((memq (formc-sighting! (jolt-text-hash60 scm)) '(#f queued))
-                 (eval (jolt-ce-datum scm traced? name) (interaction-environment)))
-                ((aot-enqueue-job! (list 'form path scm traced? name (sa-compile-settings)))
-                 (formc-queued! (jolt-text-hash60 scm))
-                 (set! formc-queued (+ formc-queued 1))
-                 (eval (jolt-ce-datum scm traced? name) (interaction-environment)))
+                ((not compile?) (interpret datum (interaction-environment)))
                 (else
-                 ;; no worker: compile here once, store it, and run what was stored
-                 (let-values (((hdr fasl) (formc-compile scm traced? name)))
-                   (set! formc-stores (+ formc-stores 1))
-                   (formc-store! path hdr fasl)
-                   (load-compiled-from-port (open-bytevector-input-port fasl))))))))))
+                 (set! formc-misses (+ formc-misses 1))
+                 (cond
+                   ((memq (formc-sighting! (jolt-text-hash60 scm)) '(#f queued))
+                    (eval datum (interaction-environment)))
+                   ((aot-enqueue-job! (list 'form path scm traced? name (sa-compile-settings)))
+                    (formc-queued! (jolt-text-hash60 scm))
+                    (set! formc-queued (+ formc-queued 1))
+                    (eval datum (interaction-environment)))
+                   (else
+                    ;; no worker: compile here once, store it, and run what was stored
+                    (let-values (((hdr fasl) (formc-compile scm traced? datum)))
+                      (set! formc-stores (+ formc-stores 1))
+                      (formc-store! path hdr fasl)
+                      (load-compiled-from-port (open-bytevector-input-port fasl))))))))))))
 ;; A built app without the compiler has no compile-eval.ss and so no seam to
 ;; install into (probed by name, like jolt-compile-eval-form above).
 (let ((install (sa-baked-global 'jolt-ce-run-datum-install!)))

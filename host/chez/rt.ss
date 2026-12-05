@@ -3010,7 +3010,7 @@
 ;;   (let (CONSTANTS…) (jolt-deferrable-fn MASK VFIXED (NAME…) BODY))
 ;; Compiled as a file — the AOT cache's .so, clojure.core/compile — the mark is
 ;; BODY, by the macro below, and the code is what it always was. Evaluated in
-;; process, jolt-defer-fn-inits first rewrites the mark into a call that makes a
+;; process, jolt-eval-top-form first rewrites the mark into a call that makes a
 ;; stand-in from the constants' values, so the constants are evaluated as the def
 ;; loads, exactly as before, and only compiling (lambda (NAME…) BODY) waits for
 ;; the stand-in's first call.
@@ -3052,7 +3052,7 @@
 ;; install wins: the other's procedure is dropped before anything has called it.
 ;; deferred-fn-mutex guards only the read and the install, never the compile.
 ;; Compiled uninstrumented, as the def would have been when it loaded — nothing
-;; is deferred while jolt.profile instruments (jolt-defer-fn-inits).
+;; is deferred while jolt.profile instruments (jolt-eval-top-form).
 (define (deferred-fn-force! w)
   (let* ((d (wrapper-procedure-data w))
          (code (jolt-with-mutex deferred-fn-mutex (deferred-fn-code d))))
@@ -3088,26 +3088,52 @@
            (list (deferred-code-mask code) (deferred-code-vfixed code))
            (list (procedure-arity-mask p) (variadic-fixed-arity-of p)))))
 
-;; FORM, a datum read from emitted text (annotated or not), with each
-;; (jolt-deferrable-fn MASK VFIXED (NAME…) BODY) in it replaced by
+;; Run FORM, a datum read from the text of one emitted top-level form
+;; (annotated or not).
+;;
+;; Each (jolt-deferrable-fn MASK VFIXED (NAME…) BODY) in it is first replaced by
 ;; (jolt-make-deferred-fn 'CODE (list NAME…)). BODY is kept as read, annotations
 ;; and all, so the code it compiles to carries the same source objects the eager
 ;; compile would have; CODE is a record so that quoting it strips nothing. The
 ;; emitter marks only the init of a form's root def, so the walk stops at a
-;; lambda or a quote. Rewrites in place, and answers the form to evaluate.
-;; Nothing is deferred while jolt.profile instruments, in either mode: that code
-;; is compiled as it loads, under the instrumentation it loaded under.
-(define (jolt-defer-fn-inits form)
+;; lambda or a quote, and it rewrites in place.
+;;
+;; What is left runs once and is dropped, so native code for it pays back only
+;; when it holds something that outlives the form or repeats inside it: a
+;; lambda, whose closure the form makes and keeps, or a loop, which the back end
+;; always writes as a named let. A form holding either is compiled, as every
+;; form used to be. Any other is def and registration glue --
+;; a def-var! of a stand-in, a metadata map, a protocol's method table -- and
+;; goes to Chez's interpreter: the same expander and the same result, without
+;; the compiler's back end, which cost more than everything such a form does.
+;;
+;; Nothing is deferred or interpreted while jolt.profile or the locals debugger
+;; instruments: that code is compiled as it loads, under the instrumentation it
+;; loaded under.
+(define (jolt-eval-top-form form)
   (if (or (sa-profile-instrumenting?) (jolt-debug-locals-instrumenting?))
-      form
-      (dfi-walk form)))
+      (eval form (interaction-environment))
+      (let-values (((form compile?) (jolt-prepare-top-form form)))
+        (if compile?
+            (eval form (interaction-environment))
+            (interpret form (interaction-environment))))))
+;; FORM with its deferral marks rewritten, in place, and whether what is left
+;; holds a lambda or a loop. FORM may carry annotations (the traced read) or not.
+(define (jolt-prepare-top-form form)
+  (let* ((compile? (box #f))
+         (form (dfi-walk form compile?)))
+    (values form (unbox compile?))))
 (define (dfi-strip x) (if (annotation? x) (annotation-expression x) x))
-(define (dfi-walk x)
+;; a named let: (let NAME (BINDING…) BODY…)
+(define (dfi-named-let? e)
+  (and (pair? (cdr e)) (symbol? (dfi-strip (cadr e)))))
+(define (dfi-walk x compile?)
   (let ((e (dfi-strip x)))
     (if (pair? e)
         (let ((h (dfi-strip (car e))))
           (cond
-            ((memq h '(quote lambda case-lambda)) x)
+            ((eq? h 'quote) x)
+            ((memq h '(lambda case-lambda)) (set-box! compile? #t) x)
             ((and (eq? h 'jolt-deferrable-fn) (list? e) (fx= (length e) 5))
              (let ((names (map dfi-strip (dfi-strip (cadddr e)))))
                (list 'jolt-make-deferred-fn
@@ -3116,9 +3142,11 @@
                                    (list 'lambda names (car (cddddr e)))))
                      (cons 'list names))))
             (else
+             (when (and (eq? h 'let) (dfi-named-let? e))
+               (set-box! compile? #t))
              (let loop ((p e))
                (when (pair? p)
-                 (set-car! p (dfi-walk (car p)))
+                 (set-car! p (dfi-walk (car p) compile?))
                  (loop (cdr p))))
              x)))
         x)))

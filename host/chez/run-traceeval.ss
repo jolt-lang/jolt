@@ -72,6 +72,47 @@
 (gate-check "(1) unknown name resolves to #f"
             (jolt-eval-source-line "jolt-eval-src-999999" 0) #f)
 
+;; --- (1b) offsets are character positions, whatever the text holds -------------
+;; A frame's offset is looked up in a marker table scanned from the emitted
+;; string, so it has to count characters of that string. Names outside ASCII are
+;; emitted as written, so text holding them has more UTF-8 bytes than characters:
+;; an offset counted in bytes would resolve past the call site, on a later line.
+;; WIDE is a 40-character name of 2- and 3-byte characters, a parameter and a
+;; local of the same kind beside it.
+;;   line 1: (defn WIDE [WIDEp]
+;;   line 2:   (let [WIDEq (pos? WIDEp)]
+;;   line 3:     (if WIDEq
+;;   line 4:       (+ 0 (WIDE (dec WIDEp)))        <- recursion: the innermost frame
+;;   line 5:       (throw (ex-info "wide" {:x WIDEp})))))
+;;   line 6: (defn wide-caller [y]
+;;   line 7:   (+ 1
+;;   line 8:      (WIDE y)))
+(define wide "∀∃⊗→λ∀∃⊗→λ∀∃⊗→λ∀∃⊗→λ∀∃⊗→λ∀∃⊗→λ∀∃⊗→λ∀∃⊗→λ")
+(define wide-src
+  (string-append
+    "(defn " wide " [" wide "p]\n"
+    "  (let [" wide "q (pos? " wide "p)]\n"
+    "    (if " wide "q\n"
+    "      (+ 0 (" wide " (dec " wide "p)))\n"
+    "      (throw (ex-info \"wide\" {:x " wide "p})))))\n"
+    "(defn wide-caller [y]\n"
+    "  (+ 1\n"
+    "     (" wide " y)))\n"))
+(jolt-load-string wide-src)
+(define wide-k
+  (guard (e (#t (jolt-error-continuation e)))
+    (jolt-compile-eval "(wide-caller 1)" "user")))
+(gate-check "(1b) a throw was captured" (not (eq? wide-k #f)) #t)
+(define wide-lines
+  (filter values
+          (map (lambda (sp) (jolt-eval-source-line (car sp) (cdr sp)))
+               (filter (lambda (sp) (and (pair? sp) (jolt-eval-source-name? (car sp))))
+                       (walk-source-pairs wide-k)))))
+(gate-check "(1b) innermost frame resolves to the recursive call" (and (pair? wide-lines) (car wide-lines)) 4)
+(gate-check "(1b) the caller's frame resolves to its call line" (and (memv 8 wide-lines) #t) #t)
+(gate-check "(1b) no frame resolves outside the source"
+            (filter (lambda (l) (not (and (<= 1 l) (<= l 8)))) wide-lines) '())
+
 ;; --- (2) tracing OFF: the eval path registers nothing --------------------------
 ;; The annotated read is gated on the SAME flag the emitter gates markers on;
 ;; with it off, compiling+evalling a form must not touch the registry.
