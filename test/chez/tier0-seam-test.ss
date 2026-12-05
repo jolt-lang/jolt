@@ -1,0 +1,179 @@
+;; tier0-seam-test.ss — tests for Tier-0 seam, JOLT_TIER0 flag, and punt predicates.
+;; Run: chez --script test/chez/tier0-seam-test.ss
+(import (chezscheme))
+(load "host/chez/gate-boot.ss")
+
+(define total 0)
+(define fails 0)
+(define (ok name pred)
+  (set! total (+ total 1))
+  (unless pred
+    (set! fails (+ fails 1))
+    (printf "FAIL: ~a\n" name)))
+
+(define (stat-ref stats key)
+  (let ((p (assq key stats))) (and p (cdr p))))
+
+(define (reason-count stats key)
+  (let* ((rs (stat-ref stats 'by-reason))
+         (p (and rs (assq key rs))))
+    (if p (cdr p) 0)))
+
+(define (op-count stats key)
+  (let* ((os (stat-ref stats 'by-op))
+         (p (and os (assq key os))))
+    (if p (cdr p) 0)))
+
+;; --- 1. JOLT_TIER0 flag parsing ---------------------------------------------
+(define orig-env (getenv "JOLT_TIER0"))
+(define (with-tier0 val thunk)
+  (putenv "JOLT_TIER0" val)
+  (dynamic-wind
+    (lambda () #f)
+    thunk
+    (lambda () (putenv "JOLT_TIER0" (or orig-env "")))))
+
+(with-tier0 ""      (lambda () (ok "empty JOLT_TIER0 -> #f" (not (t0-enabled?)))))
+(with-tier0 "0"     (lambda () (ok "JOLT_TIER0=0 -> #f" (not (t0-enabled?)))))
+(with-tier0 "false" (lambda () (ok "JOLT_TIER0=false -> #f" (not (t0-enabled?)))))
+(with-tier0 "no"    (lambda () (ok "JOLT_TIER0=no -> #f" (not (t0-enabled?)))))
+(with-tier0 "off"   (lambda () (ok "JOLT_TIER0=off -> #f" (not (t0-enabled?)))))
+(with-tier0 "2"     (lambda () (ok "JOLT_TIER0=2 -> #f" (not (t0-enabled?)))))
+(with-tier0 "1"     (lambda () (ok "JOLT_TIER0=1 -> #t" (t0-enabled?))))
+(with-tier0 "true"  (lambda () (ok "JOLT_TIER0=true -> #t" (t0-enabled?))))
+(with-tier0 "TRUE"  (lambda () (ok "JOLT_TIER0=TRUE -> #t" (t0-enabled?))))
+(with-tier0 "True"  (lambda () (ok "JOLT_TIER0=True -> #t" (t0-enabled?))))
+(with-tier0 "yes"   (lambda () (ok "JOLT_TIER0=yes -> #t" (t0-enabled?))))
+(with-tier0 "YES"   (lambda () (ok "JOLT_TIER0=YES -> #t" (t0-enabled?))))
+(with-tier0 "on"    (lambda () (ok "JOLT_TIER0=on -> #t" (t0-enabled?))))
+(with-tier0 "ON"    (lambda () (ok "JOLT_TIER0=ON -> #t" (t0-enabled?))))
+
+;; --- 2. Disabled path leaves stats untouched --------------------------------
+(t0-stats-reset!)
+(with-tier0 "0"
+  (lambda ()
+    (ok "disabled eval (+ 1 2) => 3" (equal? 3 (jolt-compile-eval "(+ 1 2)" "user")))
+    (let ((s (jolt-tier0-stats)))
+      (ok "disabled attempts == 0" (= 0 (stat-ref s 'attempts)))
+      (ok "disabled punted == 0" (= 0 (stat-ref s 'punted)))
+      (ok "disabled executed == 0" (= 0 (stat-ref s 'executed))))
+    (let* ((ctx (make-analyze-ctx "user"))
+           (node (jolt-ce-analyze ctx (jolt-ce-read "(+ 1 2)"))))
+      (ok "direct jolt-tier0-try-eval returns t0-punt when disabled"
+          (eq? t0-punt (jolt-tier0-try-eval node ctx "user" #f))))))
+
+;; --- 3. Enabled path routes through jolt-tier0-try-eval and punts cleanly ---
+(t0-stats-reset!)
+(with-tier0 "1"
+  (lambda ()
+    (ok "enabled eval (+ 1 2) => 3" (equal? 3 (jolt-compile-eval "(+ 1 2)" "user")))
+    (ok "enabled eval def" (var-cell? (jolt-compile-eval "(def t0-seam-x 42)" "user")))
+    (ok "enabled eval def value" (equal? 42 (jolt-compile-eval "t0-seam-x" "user")))
+    (ok "enabled eval let" (equal? 15 (jolt-compile-eval "(let [a 10] (+ a 5))" "user")))
+    (let ((s (jolt-tier0-stats)))
+      (ok "enabled attempts == 4" (= 4 (stat-ref s 'attempts)))
+      (ok "enabled punted == 4" (= 4 (stat-ref s 'punted)))
+      (ok "enabled executed == 0" (= 0 (stat-ref s 'executed)))
+      (ok "unsupported-op count == 4" (= 4 (reason-count s 'unsupported-op)))
+      (ok "by-op invoke >= 1" (>= (op-count s 'invoke) 1))
+      (ok "by-op def >= 1" (>= (op-count s 'def) 1))
+      (ok "by-op var >= 1" (>= (op-count s 'var) 1))
+      (ok "by-op let >= 1" (>= (op-count s 'let) 1)))))
+
+;; --- 4. Mandatory punt predicates -------------------------------------------
+(define set-trace-frames! (var-deref "jolt.backend-scheme" "set-trace-frames!"))
+(define set-target!       (var-deref "jolt.backend-scheme" "set-target!"))
+
+(with-tier0 "1"
+  (lambda ()
+    ;; trace-frames
+    (t0-stats-reset!)
+    (dynamic-wind
+      (lambda () (set-trace-frames! #t))
+      (lambda () (jolt-compile-eval "(+ 2 3)" "user"))
+      (lambda () (set-trace-frames! #f)))
+    (ok "punt predicate: trace-frames" (= 1 (reason-count (jolt-tier0-stats) 'trace-frames)))
+
+    ;; aot-capture
+    (t0-stats-reset!)
+    (let ((p (open-output-string)))
+      (parameterize ((jolt-aot-capture p))
+        (jolt-compile-eval "(+ 2 3)" "user"))
+      (ok "punt predicate: aot-capture" (= 1 (reason-count (jolt-tier0-stats) 'aot-capture)))
+      (ok "aot-capture received emitted scm" (> (string-length (get-output-string p)) 0)))
+
+    ;; in-build
+    (t0-stats-reset!)
+    (parameterize ((jolt-check-in-build #t))
+      (jolt-compile-eval "(+ 2 3)" "user"))
+    (ok "punt predicate: in-build" (= 1 (reason-count (jolt-tier0-stats) 'in-build)))
+
+    ;; *compile-files*
+    (t0-stats-reset!)
+    (let ((cf-cell (var-cell-lookup "clojure.core" "*compile-files*")))
+      (dyn-with-frame (list (cons cf-cell #t))
+        (lambda () (jolt-compile-eval "(+ 2 3)" "user"))))
+    (ok "punt predicate: compile-files" (= 1 (reason-count (jolt-tier0-stats) 'compile-files)))
+
+    ;; direct-linking
+    (t0-stats-reset!)
+    (jolt-compile-eval "(binding [*compiler-options* {:direct-linking true}] (eval '(+ 2 3)))" "user")
+    (ok "punt predicate: direct-linking" (= 1 (reason-count (jolt-tier0-stats) 'direct-linking)))
+
+    ;; debug-locals
+    (t0-stats-reset!)
+    (let ((orig jolt-debug-locals-on?))
+      (dynamic-wind
+        (lambda () (set! jolt-debug-locals-on? #t))
+        (lambda () (jolt-compile-eval "(+ 2 3)" "user"))
+        (lambda () (set! jolt-debug-locals-on? orig))))
+    (ok "punt predicate: debug-locals" (= 1 (reason-count (jolt-tier0-stats) 'debug-locals)))
+
+    ;; profile
+    (t0-stats-reset!)
+    (let ((orig sa-profile-on?))
+      (dynamic-wind
+        (lambda () (set! sa-profile-on? #t))
+        (lambda () (jolt-compile-eval "(+ 2 3)" "user"))
+        (lambda () (set! sa-profile-on? orig))))
+    (ok "punt predicate: profile" (= 1 (reason-count (jolt-tier0-stats) 'profile)))
+
+    ;; gambit-target (direct call: emitting gambit Scheme into Chez eval is not needed)
+    (t0-stats-reset!)
+    (let* ((ctx (make-analyze-ctx "user"))
+           (node (jolt-ce-analyze ctx (jolt-ce-read "(+ 2 3)"))))
+      (dynamic-wind
+        (lambda () (set-target! (keyword #f "gambit")))
+        (lambda ()
+          (ok "gambit-target returns t0-punt"
+              (eq? t0-punt (jolt-tier0-try-eval node ctx "user" #f))))
+        (lambda () (set-target! (keyword #f "chez")))))
+    (ok "punt predicate: gambit-target" (= 1 (reason-count (jolt-tier0-stats) 'gambit-target)))))
+
+;; --- 5. Seam invariants under JOLT_TIER0=1 ----------------------------------
+(with-tier0 "1"
+  (lambda ()
+    ;; hc-probe-expansions: top-level non-do macro expands exactly once
+    (jolt-compile-eval "(def t0-mac-cnt (atom 0))" "user")
+    (jolt-compile-eval "(defmacro t0-once-mac [x] (swap! t0-mac-cnt inc) `(+ ~x 1))" "user")
+    (ok "non-do macro evaluates correctly" (equal? 42 (jolt-compile-eval "(t0-once-mac 41)" "user")))
+    (ok "hc-probe-expansions prevents double macro expansion"
+        (equal? 1 (jolt-compile-eval "@t0-mac-cnt" "user")))
+
+    ;; jolt-name-frame is NOT active during runtime execution
+    (let ((n (string->number (jolt-str-render-one (jolt-compile-eval "(gensym \"\")" "user")))))
+      (ok "runtime gensym draws from process counter (< 2^42)" (and n (< n (expt 2 42)))))
+
+    ;; jolt-eval-site-armed / ce-form-site preserved on sited load-string throw
+    (let* ((ex-data-fn (var-deref "clojure.core" "ex-data"))
+           (ed-got
+             (guard (e (#t (ex-data-fn (jolt-unwrap-throw e))))
+               (jolt-compile-eval "(load-string \"\\n(def t0-bad (/ 1 0))\")" "user")
+               #f)))
+      (ok "sited def throw reports :clojure.error/line 2 under JOLT_TIER0=1"
+          (and (pmap? ed-got) (equal? 2 (jolt-get ed-got (keyword "clojure.error" "line") #f))))
+      (ok "sited def throw reports :clojure.error/column 13 under JOLT_TIER0=1"
+          (and (pmap? ed-got) (equal? 13 (jolt-get ed-got (keyword "clojure.error" "column") #f)))))))
+
+(printf "tier0-seam: ~a checks, ~a failure(s)\n" total fails)
+(exit (if (= fails 0) 0 1))
