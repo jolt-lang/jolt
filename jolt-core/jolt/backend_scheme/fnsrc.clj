@@ -73,10 +73,11 @@
        "$"
        (if *fnsrc-def*
          (let [n @*fnsrc-counter*] (swap! *fnsrc-counter* inc) n)
-         (let [k (str *fnsrc-ns*)
-               n (get @fnsrc-ns-counters k 0)]
-           (swap! fnsrc-ns-counters assoc k (inc n))
-           n))))
+         (or (jolt.host/name-frame-next! 5)
+             (let [k (str *fnsrc-ns*)
+                   n (get @fnsrc-ns-counters k 0)]
+               (swap! fnsrc-ns-counters assoc k (inc n))
+               n)))))
 
 ;; A top-level form's collected anon-fn registrations as Scheme siblings:
 ;;   (image-register-fn-form! "jfn$ns/def$0" (image-fn-form-src "<source text>") "ns" <quoted free names>)

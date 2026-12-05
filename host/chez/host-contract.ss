@@ -837,9 +837,10 @@
 (define (hc-sq-gensym base)
   (jolt-symbol #f (string-append base "__"
                                  (number->string
-                                  (jolt-with-mutex hc-sq-gensym-mutex
-                                    (set! hc-sq-gensym-counter (+ hc-sq-gensym-counter 1))
-                                    hc-sq-gensym-counter))
+                                  (or (jolt-name-frame-next! 3)
+                                      (jolt-with-mutex hc-sq-gensym-mutex
+                                        (set! hc-sq-gensym-counter (+ hc-sq-gensym-counter 1))
+                                        hc-sq-gensym-counter)))
                                  "__auto__")))  ; the reference's x__N__auto__
 
 (define (hc-sym nm) (jolt-symbol #f nm))
@@ -1208,25 +1209,21 @@
              (let ((r (var-cell-root c)))
                (and (procedure? r) (fxlogbit? nargs (procedure-arity-mask r)))))
         #t jolt-nil)))
-;; The salt in a literal's site id (rt.ss jolt-site-const). A build emits each
-;; def once and caches a namespace's compiled unit on its text, so its ids are
-;; the def's name and the literal's position: "". The runtime spine can compile
-;; the same def again in one process (a REPL re-eval) and replays AOT-cached
-;; code a previous process emitted, so each stash it takes gets a salt unique to
-;; this process (start time and pid) and this stash.
-(define hc-site-const-nonce #f)
-(define hc-site-const-count 0)
-(define (hc-site-const-salt ctx)
+;; The salt in a def's literal site ids (rt.ss jolt-site-const) and in its
+;; guarded-inline token (rt.ss jolt-inline-mark!), from the def's analyzed NODE.
+;; A build emits each def once and caches a namespace's compiled unit on its
+;; text, so its ids are the def's name and the literal's position: "". The
+;; runtime spine can compile the same def again in one process (a REPL re-eval)
+;; and replays code an earlier process compiled (the AOT and per-form caches),
+;; so a splice's guard must fail against any other body of the var: the salt is
+;; a 60-bit digest of the node as printed. A redefinition with another body, or
+;; the same source expanding differently because a macro changed, gets another
+;; salt, and the guard (which also requires the var's root to be the procedure
+;; that was stamped) refuses the old copy. The same body gets the same salt, so
+;; the same def compiles to the same text, and a copy of it is that body.
+(define (hc-site-const-salt ctx node)
   (if (hc-spine-splicing?)
-      (jolt-with-mutex inline-stash-mu
-        (unless hc-site-const-nonce
-          ;; the pid too: two processes starting in the same millisecond and
-          ;; compiling in the same order minted the same salts, so one could
-          ;; replay a splice the other's AOT cache holds against its own callee
-          (set! hc-site-const-nonce (string-append (number->string (sa-epoch-ms)) "-"
-                                                   (number->string (sa-process-id)))))
-        (set! hc-site-const-count (fx+ hc-site-const-count 1))
-        (string-append "@" hc-site-const-nonce "." (number->string hc-site-const-count)))
+      (string-append "@" (number->string (jolt-text-hash60 (jolt-pr-str node)) 36))
       ""))
 (define (hc-var-redefined? ctx ns-name nm)
   (if (var-redefined? ns-name nm) #t jolt-nil))

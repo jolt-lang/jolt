@@ -230,6 +230,7 @@ mono-nanos
 multi-threaded?
 munge-name
 mutex-allocations
+name-frame-next!
 namespace-for
 note-resource-probe!
 ns-shaped-name?

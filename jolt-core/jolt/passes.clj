@@ -84,8 +84,8 @@
 ;; Stamp each identity-carrying literal in a def that is about to be stashed for
 ;; splicing. The def's own emission takes the stamped node too, so a call that
 ;; runs the fn and one that runs a spliced copy see the same object.
-(defn- stamp-site-consts [ctx node]
-  (stamp-site-consts* node (str (:ns node) "/" (:name node) "#" (site-const-salt ctx) ":")
+(defn- stamp-site-consts [node salt]
+  (stamp-site-consts* node (str (:ns node) "/" (:name node) "#" salt ":")
                       (atom 0)))
 
 (defn- stash-of [node]
@@ -177,14 +177,16 @@
                node)]
     (cond
       (not (= :def (:op node))) node
-      (and (inline-enabled? ctx) (inline-eligible? ctx node)) (stamp-site-consts ctx node)
+      (and (inline-enabled? ctx) (inline-eligible? ctx node))
+      (stamp-site-consts node (site-const-salt ctx node))
       ;; Guarded (open-world) splicing stashes only a body small enough to
       ;; splice, so the spine keeps no IR it will never copy, and gives the def
       ;; the token its var is stamped with as it runs (rt.ss jolt-inline-mark!):
       ;; the guard of every copy compares against that stamp.
       (and (guarded-inline? ctx) (inline-eligible? ctx node) (guarded-candidate? node))
-      (assoc (stamp-site-consts ctx node)
-             :inline-token (str (:ns node) "/" (:name node) (site-const-salt ctx)))
+      (let [salt (site-const-salt ctx node)]
+        (assoc (stamp-site-consts node salt)
+               :inline-token (str (:ns node) "/" (:name node) salt)))
       :else node)))
 
 ;; stash an inline-eligible defn so later call sites can splice it (closed-world

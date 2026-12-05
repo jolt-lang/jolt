@@ -387,7 +387,8 @@
              (chez-str-lit callee) " " (if tail? "#t" "#f") ")")))
     ""))
 
-(defn fresh-label [prefix] (str prefix (swap! (:gensym-counter (cur)) inc)))
+(defn fresh-label [prefix]
+  (str prefix (or (jolt.host/name-frame-next! 6) (swap! (:gensym-counter (cur)) inc))))
 ;; The source names a letrec* group is CURRENTLY initialising (letfn, and the
 ;; state-machine loops core.async's CPS transform builds out of it). A literal in
 ;; one of those inits may reference a sibling — or itself — and letrec* makes
