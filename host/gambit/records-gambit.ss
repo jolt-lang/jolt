@@ -2476,18 +2476,8 @@
                (let ((cur (hashtable-ref
                             class-ctors-tbl
                             (symbol-t-name name-sym)
-                            #f))
-                     (prior (hashtable-ref
-                              chez-simple-name-tag
-                              (symbol-t-name name-sym)
-                              #f)))
-                 (or (not cur)
-                     (and prior
-                          (eq? cur
-                               (hashtable-ref
-                                 class-ctors-tbl
-                                 prior
-                                 #f))))))
+                            #f)))
+                 (or (not cur) (deftype-ctor-tag cur))))
       (class-ctor-set! (symbol-t-name name-sym) ctor))
     (jolt-with-mutex
       rec-tbl-mu
