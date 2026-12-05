@@ -209,10 +209,18 @@
 ;; (so the back end bare-indexes). A nilable struct keeps its :shape (so a guard
 ;; can narrow it back to a bare read), but is marked :nilable so the back end
 ;; keeps the nil-safe read path instead of a direct (nil-unsafe) slot accessor.
+;; A node that already carries every mark comes back as is (compared mark by
+;; mark: the node may be a whole subtree), so an unchanged infer pass rebuilds
+;; nothing (jolt.ir assoc-ir).
 (defn mark-struct [node t]
-  (let [n (assoc node :hint :struct)
-        n (if (get t :shape) (assoc n :shape (get t :shape)) n)]
-    (if (nilable? t) (assoc n :nilable true) n)))
+  (let [shape (get t :shape)]
+    (if (and (= :struct (get node :hint))
+             (or (nil? shape) (= shape (get node :shape)))
+             (or (not (nilable? t)) (true? (get node :nilable))))
+      node
+      (let [n (assoc node :hint :struct)
+            n (if shape (assoc n :shape shape) n)]
+        (if (nilable? t) (assoc n :nilable true) n)))))
 ;; a value provably neither nil nor false — the back end only builds a struct
 ;; (vs a phm) when every value is non-nil/non-false, so a map literal is a struct
 ;; only when all its values have such a type. Collections are non-nil.

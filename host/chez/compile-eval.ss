@@ -769,25 +769,43 @@
 ;; form is macroexpanded first, and when the expansion lands on (do ...) its
 ;; children are compiled+evaluated as their own top-level forms — that is how a
 ;; macro can emit (do (require …) (deftest …)) with the require in force before
-;; the deftest compiles. The expansion here is a PROBE: a non-do expansion is
-;; discarded and the ORIGINAL form goes to the analyzer unchanged (its macro
-;; arm re-expands, keeping def position stamping and the rest of that path), so
-;; only forms that really unroll take this route. Special-form heads never
-;; expand, mirroring analyze-list's precedence; an expander that throws is the
-;; analyzer's to report, with its source position.
+;; the deftest compiles. Special-form heads never expand, mirroring
+;; analyze-list's precedence.
+;;
+;; Returns (do . expansion) when the chain lands on a do, else the chain's
+;; expansions as an eq?-keyed alist (form . expansion) for the analyzer
+;; (hc-probe-expansions): a non-do form still goes to the analyzer unchanged,
+;; keeping def position stamping and the rest of its macro arm, but each
+;; expander runs once, as in Compiler.eval. They run through the analyzer's own
+;; jolt.analyzer/expand-1-top (looked up once the analyzer is loaded), so in the
+;; context it would run them in. An expander that throws ends the chain short,
+;; and the analyzer runs it again to report the error with its source position.
+(define ce-expand-1-top-cell #f)
+;; Returned for an expander that threw: a macro may expand to #f itself.
+(define ce-expand-failed (list 'expand-failed))
+(define (ce-expand-1-top ctx f)
+  (unless ce-expand-1-top-cell
+    (set! ce-expand-1-top-cell (var-cell-lookup "jolt.analyzer" "expand-1-top")))
+  (guard (e (#t ce-expand-failed))
+    (if ce-expand-1-top-cell
+        (jolt-invoke (var-cell-root ce-expand-1-top-cell) ctx f)
+        (hc-expand-1 ctx f))))
 (define (ce-expand-to-top-do form ns)
   (let ((ctx (make-analyze-ctx ns)))
-    (let loop ((f form) (n 0))
+    (let loop ((f form) (n 0) (chain '()))
       (cond
-        ((> n 100) #f)                    ; runaway expansion; leave it to the analyzer
-        ((ce-top-do? f) f)
+        ((> n 100) chain)                 ; runaway expansion; leave it to the analyzer
+        ((ce-top-do? f) (cons 'do f))
         ((and (cseq? f)
               (let ((h (seq-first f)))
                 (and (symbol-t? h)
                      (not (hc-special? (symbol-t-name h)))
                      (hc-macro? ctx h))))
-         (loop (guard (e (#t #f)) (hc-expand-1 ctx f)) (+ n 1)))
-        (else #f)))))
+         (let ((x (ce-expand-1-top ctx f)))
+           (if (eq? x ce-expand-failed)
+               chain
+               (loop x (+ n 1) (cons (cons f x) chain)))))
+        (else chain)))))
 
 ;; Compile + eval ONE already-read form in ns `ns`; returns the value.
 ;;
@@ -848,22 +866,28 @@
     ;; children are macro-built and carry no reader position, so each list child
     ;; without one inherits the call form's — an error in a child (an ns form's
     ;; failing :require, say) must still point at the form in the source file.
-    ((ce-expand-to-top-do form ns)
-     => (lambda (expansion)
-          (jolt-compile-eval-form/outer
-            (apply jolt-list
-                   (cons (seq-first expansion)
-                         (map (lambda (c) (hc-propagate-pos form c))
-                              (cdr (seq->list expansion)))))
-            ns (or outer form))))
-    ;; defmacro is compiled like any other form — the analyzer lowers it to a def
-    ;; of the expander fn + (mark-macro! …) so subsequent forms expand it. One
-    ;; macro-expansion path (no separate spine interception).
     (else
      ;; record this form's source location first, so a compile- or run-time error
-     ;; in it reports the right place.
+     ;; in it reports the right place, and so a macro the probe below expands
+     ;; reads this form's *line*, not the last one's.
      (jolt-enter-form! form)
-     (let* ((scm (jolt-analyze-emit-form form ns))
+     (let ((probe (ce-expand-to-top-do form ns)))
+       (if (and (pair? probe) (eq? (car probe) 'do))
+           (let ((expansion (cdr probe)))
+             (jolt-compile-eval-form/outer
+               (apply jolt-list
+                      (cons (seq-first expansion)
+                            (map (lambda (c) (hc-propagate-pos form c))
+                                 (cdr (seq->list expansion)))))
+               ns (or outer form)))
+           (ce-compile-eval-one form ns outer probe))))))
+
+;; defmacro is compiled like any other form — the analyzer lowers it to a def
+;; of the expander fn + (mark-macro! …) so subsequent forms expand it. One
+;; macro-expansion path (no separate spine interception).
+(define (ce-compile-eval-one form ns outer probe)
+     (let* ((scm (parameterize ((hc-probe-expansions probe))
+                   (jolt-analyze-emit-form form ns)))
             (cap (jolt-aot-capture)))            ; tee for the AOT cache (loader.ss)
        (when cap (put-string cap scm) (newline cap))
        ;; the run is a root as much as the compile was: expanding the form ran
@@ -892,7 +916,7 @@
                        run0)))
          (if cap
              (parameterize ((jolt-aot-capture #f)) (run))
-             (run)))))))
+             (run)))))
 
 ;; Source string -> value (read one form, compile + eval on Chez, in the
 ;; top-level environment where rt.ss's runtime procedures live).

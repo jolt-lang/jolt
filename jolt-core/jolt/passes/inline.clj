@@ -719,16 +719,17 @@
   (if-let [first-nested (first-nested-let-index binds)]
     (let [last-read (last-local-reads binds body first-nested)
           n (count binds)]
-      (loop [i 0 out []]
+      ;; binds itself when nothing hoists, so an unchanged let stays the same node
+      (loop [i 0 out [] hoisted? false]
         (if (< i n)
           (let [b (nth binds i)
                 init (nth b 1)]
             (if (and (hoistable-let? init)
                      (not-any? (fn [[nm _]] (> (get last-read nm -1) i)) (:bindings init)))
               (do (mark!)
-                  (recur (inc i) (conj (into out (:bindings init)) [(nth b 0) (:body init)])))
-              (recur (inc i) (conj out b))))
-          out)))
+                  (recur (inc i) (conj (into out (:bindings init)) [(nth b 0) (:body init)]) true))
+              (recur (inc i) (conj out b) hoisted?)))
+          (if hoisted? out binds))))
     binds))
 
 (defn flatten-lets [node]

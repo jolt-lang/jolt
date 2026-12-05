@@ -34,11 +34,11 @@
 (register-invoke-prefix-arm! var-cell?
   (lambda (f args) (apply jolt-invoke (var-cell-root f) args)))
 
-;; two var cells are = iff same ns/name (Clojure var identity).
-(register-eq-arm! (lambda (a b) (or (var-cell? a) (var-cell? b)))
-                  (lambda (a b) (and (var-cell? a) (var-cell? b)
-                                     (string=? (var-cell-ns a) (var-cell-ns b))
-                                     (string=? (var-cell-name a) (var-cell-name b)))))
+;; two var cells are = iff same ns/name; jolt=2 answers that pair itself
+;; (values.ss jolt-var=?, installed by rt.ss). A var against anything else is
+;; never equal.
+(register-eq-arm! (lambda (a b) (not (eq? (var-cell? a) (var-cell? b))))
+                  (lambda (a b) #f))
 
 ;; pr-str / str of a var -> #'ns/name.
 (define (var->str v) (string-append "#'" (var-cell-ns v) "/" (var-cell-name v)))
