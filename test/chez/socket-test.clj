@@ -1766,8 +1766,12 @@
           (str (Class/forName "java.nio.channels.SocketChannel"))
           "class java.nio.channels.SocketChannel")
 
+;; A fresh directory for unix socket paths. sun_path holds 104 bytes on macOS, so
+;; a long temp directory (make exports one under the checkout) cannot hold a
+;; socket; /tmp stands in for it then.
 (defn- uds-dir []
-  (let [d (io/file (System/getProperty "java.io.tmpdir")
+  (let [t (System/getProperty "java.io.tmpdir")
+        d (io/file (if (< (count t) 60) t "/tmp")
                    (str "jolt-uds-" (System/nanoTime) "-" (rand-int 100000)))]
     (.mkdirs d)
     d))
@@ -1846,13 +1850,27 @@
                  (catch java.nio.channels.UnsupportedAddressTypeException _ :unsupported)
                  (finally (.close c))))
           :unsupported)
-(check-eq "bind(null) names a unix listener in the temp directory"
-          (let [s (java.nio.channels.ServerSocketChannel/open java.net.StandardProtocolFamily/UNIX)]
-            (.bind s nil)
-            (let [p (str (.getLocalAddress s))]
-              (.close s)
-              (io/delete-file p)
-              (str/starts-with? p (str (System/getProperty "java.io.tmpdir")))))
+;; bind(null) names its listener in jdk.net.unixdomain.tmpdir when that is set,
+;; else in java.io.tmpdir, as socket_<n>
+(defn- bind-null-path []
+  (let [s (java.nio.channels.ServerSocketChannel/open java.net.StandardProtocolFamily/UNIX)]
+    (try (.bind s nil)
+         (let [p (str (.getLocalAddress s))] (io/delete-file p) p)
+         (catch java.net.SocketException e (.getMessage e))
+         (finally (.close s)))))
+(check-eq "bind(null) names a unix listener in jdk.net.unixdomain.tmpdir"
+          (let [d (uds-dir)]
+            (System/setProperty "jdk.net.unixdomain.tmpdir" (str d))
+            (try (let [p (bind-null-path)]
+                   [(str/starts-with? p (str d "/socket_"))
+                    (boolean (re-matches #"\d+" (subs p (count (str d "/socket_")))))])
+                 (finally (System/clearProperty "jdk.net.unixdomain.tmpdir")
+                          (io/delete-file d))))
+          [true true])
+(check-eq "bind(null) names a unix listener in java.io.tmpdir otherwise"
+          (let [t (System/getProperty "java.io.tmpdir") p (bind-null-path)]
+            ;; a temp directory too long for sun_path fails as the JDK's does
+            (or (str/starts-with? p t) (= p "Unix domain path too long")))
           true)
 
 ;; the same channels over TCP, with ByteBuffer reads and writes, the accept
