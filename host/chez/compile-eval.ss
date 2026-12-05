@@ -777,16 +777,16 @@
 ;; (hc-probe-expansions): a non-do form still goes to the analyzer unchanged,
 ;; keeping def position stamping and the rest of its macro arm, but each
 ;; expander runs once, as in Compiler.eval. They run through the analyzer's own
-;; jolt.analyzer/expand-1-top, so in the context it would run them in. An
-;; expander that throws
-;; ends the chain short, and the analyzer runs it again to report the error with
-;; its source position.
-;; jolt.analyzer/expand-1-top, looked up once the analyzer is loaded.
+;; jolt.analyzer/expand-1-top (looked up once the analyzer is loaded), so in the
+;; context it would run them in. An expander that throws ends the chain short,
+;; and the analyzer runs it again to report the error with its source position.
 (define ce-expand-1-top-cell #f)
+;; Returned for an expander that threw: a macro may expand to #f itself.
+(define ce-expand-failed (list 'expand-failed))
 (define (ce-expand-1-top ctx f)
   (unless ce-expand-1-top-cell
     (set! ce-expand-1-top-cell (var-cell-lookup "jolt.analyzer" "expand-1-top")))
-  (guard (e (#t #f))
+  (guard (e (#t ce-expand-failed))
     (if ce-expand-1-top-cell
         (jolt-invoke (var-cell-root ce-expand-1-top-cell) ctx f)
         (hc-expand-1 ctx f))))
@@ -802,9 +802,9 @@
                      (not (hc-special? (symbol-t-name h)))
                      (hc-macro? ctx h))))
          (let ((x (ce-expand-1-top ctx f)))
-           (if x
-               (loop x (+ n 1) (cons (cons f x) chain))
-               chain)))
+           (if (eq? x ce-expand-failed)
+               chain
+               (loop x (+ n 1) (cons (cons f x) chain)))))
         (else chain)))))
 
 ;; Compile + eval ONE already-read form in ns `ns`; returns the value.
