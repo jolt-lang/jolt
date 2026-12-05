@@ -2152,6 +2152,14 @@
 (define jolt-debug-locals-on? #f)
 (define (jolt-debug-locals-set! on?) (set! jolt-debug-locals-on? (and on? #t)))
 (define (jolt-debug-locals-instrumenting?) jolt-debug-locals-on?)
+;; ...and whether it keeps its frames only (:frames, backend set-keep-frames!).
+(define jolt-keep-frames-on? #f)
+(define (jolt-keep-frames-set! on?) (set! jolt-keep-frames-on? (and on? #t)))
+(define (jolt-keep-frames-instrumenting?) jolt-keep-frames-on?)
+;; Code compiled now keeps every caller's frame, as code in the AOT cache, the
+;; form cache or a deferred compile does not: :debug or :frames. The loader
+;; compiles from source while it holds.
+(define (jolt-frames-instrumenting?) (or jolt-debug-locals-on? jolt-keep-frames-on?))
 
 (define (jolt-throw v)
   ;; The throw takes its own capture for the per-thread slots the uncaught-error
@@ -3153,7 +3161,7 @@
 ;; instruments: that code is compiled as it loads, under the instrumentation it
 ;; loaded under.
 (define (jolt-eval-top-form form)
-  (if (or (sa-profile-instrumenting?) (jolt-debug-locals-instrumenting?))
+  (if (or (sa-profile-instrumenting?) (jolt-frames-instrumenting?))
       (eval form (interaction-environment))
       (let-values (((form compile?) (jolt-prepare-top-form form)))
         (if compile?
@@ -4423,6 +4431,8 @@
 ;; thread-local binding stack (dyn-binding.ss) into workers. pmap/pcalls/pvalues
 ;; (overlay, over `future`) light up once future-call exists here.
 (load "host/chez/java/concurrency.ss")
+;; After concurrency.ss: take and poll wait as BlockingQueue.take does (ms->timeout).
+(load "host/chez/java/nio-watch.ss")               ; java.nio.file.WatchService (polling)
 (load "host/chez/thread-probe.ss")       ; OS thread state for the pinned-carrier sampler
 
 ;; Semaphore and ReentrantReadWriteLock on the same wait protocol (jolt-cv-wait),

@@ -3363,6 +3363,198 @@
         (cons "transferTo" fc-transfer-to)
         (cons "transferFrom" fc-transfer-from)))
 (hashtable-set! jhost-tag->fqn "file-channel" "sun.nio.ch.FileChannelImpl")
+
+;; ---- FileChannel.map ------------------------------------------------------------
+;; A MappedByteBuffer is a direct buffer over the mapped pages: mmap(2) on POSIX,
+;; CreateFileMapping and MapViewOfFile on Windows. READ_WRITE maps the file
+;; shared, so a write to the buffer is a write to the file; PRIVATE maps it
+;; copy-on-write; READ_ONLY, or any mapping of a channel not open for writing,
+;; is a read-only buffer. The mapping starts at the page (POSIX) or 64 KB
+;; (Windows) boundary at or below the position, and the buffer at the position.
+;; The checks and their order are FileChannelImpl.map's: the size against
+;; Integer.MAX_VALUE, then open, the arguments, the mode against how the channel
+;; was opened; a file shorter than the mapped range is extended when the channel
+;; can write and refused when it cannot; a size of 0 maps nothing.
+;;
+;; The mapping lasts as long as some buffer over it does: slices, duplicates and
+;; views all share the base buffer's backing vector, which a guardian holds, and
+;; a mapping whose backing has been collected is unmapped at the next map, as an
+;; unclosed channel's descriptor is given back at the next open.
+(define (map-mode-sym m)
+  (if (and (jhost? m) (string=? (jhost-tag m) "map-mode"))
+      (jhost-state m)
+      (throw-jvm 'NullPointerException "Mode is null")))
+(register-host-methods! "map-mode"
+  (list (cons "toString" (lambda (m) (case (jhost-state m)
+                                       ((read-only) "READ_ONLY") ((read-write) "READ_WRITE")
+                                       (else "PRIVATE"))))))
+(register-str-render! (lambda (x) (and (jhost? x) (string=? (jhost-tag x) "map-mode")))
+                      (lambda (x) (record-method-dispatch x "toString" jolt-nil)))
+(hashtable-set! jhost-tag->fqn "map-mode" "java.nio.channels.FileChannel$MapMode")
+(let ((modes (list (cons "READ_ONLY" (make-jhost "map-mode" 'read-only))
+                   (cons "READ_WRITE" (make-jhost "map-mode" 'read-write))
+                   (cons "PRIVATE" (make-jhost "map-mode" 'private)))))
+  (register-class-statics! "java.nio.channels.FileChannel$MapMode" modes)
+  (register-class-statics! "FileChannel$MapMode" modes))
+
+(define c-mmap (and (not (nio-windows?))
+                    (jolt-foreign-proc-collect-safe "mmap" '(uptr size_t int int int integer-64) 'uptr)))
+(define c-munmap (and (not (nio-windows?)) (jolt-foreign-proc-safe "munmap" '(uptr size_t) 'int)))
+(define c-msync (and (not (nio-windows?)) (jolt-foreign-proc-collect-safe "msync" '(uptr size_t int) 'int)))
+(define c-mincore (and (not (nio-windows?)) (jolt-foreign-proc-safe "mincore" '(uptr size_t u8*) 'int)))
+(define c-getpagesize (and (not (nio-windows?)) (jolt-foreign-proc-safe "getpagesize" '() 'int)))
+(define fc-PROT-READ 1)
+(define fc-PROT-WRITE 2)
+(define fc-MAP-SHARED 1)
+(define fc-MAP-PRIVATE 2)
+(define fc-MS-SYNC (if (eq? (sa-os-family) 'macos) #x10 4))
+(define fc-MAP-FAILED (- (expt 2 64) 1))
+(define-win32-proc win32-create-file-mapping
+  "kernel32.dll" "CreateFileMappingW" (iptr uptr unsigned-32 unsigned-32 unsigned-32 uptr) iptr)
+(define-win32-proc win32-map-view-of-file
+  "kernel32.dll" "MapViewOfFile" (iptr unsigned-32 unsigned-32 unsigned-32 size_t) uptr)
+(define-win32-proc win32-unmap-view-of-file "kernel32.dll" "UnmapViewOfFile" (uptr) int)
+(define-win32-proc win32-flush-view-of-file "kernel32.dll" "FlushViewOfFile" (uptr size_t) int)
+(define win32-PAGE-READONLY #x02)
+(define win32-PAGE-READWRITE #x04)
+(define win32-PAGE-WRITECOPY #x08)
+(define win32-FILE-MAP-COPY #x01)
+(define win32-FILE-MAP-WRITE #x02)
+(define win32-FILE-MAP-READ #x04)
+(define (fc-map-granularity) (if (nio-windows?) 65536 (if c-getpagesize (c-getpagesize) 4096)))
+(define (fc-map-fail) (throw-jvm 'IOException "Map failed"))
+;; map LEN bytes of the file at the granularity-aligned offset AT: the address
+(define (fc-map-native native kind at len)
+  (if (nio-windows?)
+      (let ((create (win32-create-file-mapping)) (view (win32-map-view-of-file))
+            (close (win32-close-handle)))
+        (unless (and create view close) (fc-map-fail))
+        (let* ((end (+ at len))
+               (h (create native 0 (case kind ((read-only) win32-PAGE-READONLY)
+                                     ((read-write) win32-PAGE-READWRITE) (else win32-PAGE-WRITECOPY))
+                          (bitwise-arithmetic-shift-right end 32) (bitwise-and end #xFFFFFFFF) 0)))
+          (when (= h 0) (fc-map-fail))
+          ;; the view keeps the mapping object alive, so its handle closes now
+          (let ((addr (view h (case kind ((read-only) win32-FILE-MAP-READ)
+                                ((read-write) win32-FILE-MAP-WRITE) (else win32-FILE-MAP-COPY))
+                            (bitwise-arithmetic-shift-right at 32) (bitwise-and at #xFFFFFFFF) len)))
+            (close h)
+            (when (= addr 0) (fc-map-fail))
+            addr)))
+      (begin
+        (unless (and c-mmap c-munmap) (fc-map-fail))
+        (let ((addr (c-mmap 0 len (if (eq? kind 'read-only) fc-PROT-READ (fxior fc-PROT-READ fc-PROT-WRITE))
+                            (if (eq? kind 'read-write) fc-MAP-SHARED fc-MAP-PRIVATE) native at)))
+          (when (= addr fc-MAP-FAILED) (fc-map-fail))
+          addr))))
+(define (fc-unmap-native base len)
+  (if (nio-windows?)
+      (let ((unmap (win32-unmap-view-of-file))) (when unmap (unmap base)))
+      (when c-munmap (c-munmap base len))))
+;; backing vector -> #(base length), for force, load and isLoaded, and for the unmap
+(define fc-mappings (make-weak-eq-hashtable))
+(define fc-map-guardian (make-guardian))
+(define fc-map-mu (make-mutex))
+(define (fc-unmap-collected!)
+  (let loop ()
+    (let ((m (jolt-with-mutex fc-map-mu (fc-map-guardian))))
+      (when m
+        (guard (_ (#t #f)) (fc-unmap-native (vector-ref m 0) (vector-ref m 1)))
+        (loop)))))
+(define (fc-mapping-of b) (jolt-with-mutex fc-map-mu (hashtable-ref fc-mappings (bb-backing b) #f)))
+(define (fc-map self mode position size)
+  (when (> (jnum->exact size) 2147483647)
+    (throw-jvm 'IllegalArgumentException "Size exceeds Integer.MAX_VALUE"))
+  ;; the mode is checked before open, as map's requireNonNull comes before
+  ;; mapInternal's ensureOpen
+  (let ((kind (map-mode-sym mode)) (pos (jnum->exact position)) (size (jnum->exact size)))
+    (fc-ensure-open! self)
+    (when (< pos 0) (throw-jvm 'IllegalArgumentException "Negative position"))
+    (when (< size 0) (throw-jvm 'IllegalArgumentException "Negative size"))
+    (when (> (+ pos size) 9223372036854775807)
+      (throw-jvm 'IllegalArgumentException "Position + size overflow"))
+    (when (and (not (eq? kind 'read-only)) (not (fc-writable? self)))
+      (throw-jvm 'java.nio.channels.NonWritableChannelException jolt-nil))
+    (unless (fc-readable? self) (throw-jvm 'java.nio.channels.NonReadableChannelException jolt-nil))
+    (fc-unmap-collected!)
+    (fc-begin! self)
+    (let ((flags (if (or (eq? kind 'read-only) (not (fc-writable? self)))
+                     (fxior nb-flag-direct nb-flag-ro)
+                     nb-flag-direct)))
+      (fc-with-port self
+        (lambda (port size-of truncate!)
+          ;; what the channel's port still holds has to be in the file first
+          (when (output-port? port) (flush-output-port port))
+          (when (< (size-of port) (+ pos size))
+            (unless (fc-writable? self)
+              (throw-jvm 'IOException "Channel not open for writing - cannot extend file to required size"))
+            (truncate! port (+ pos size)))
+          (if (= size 0)
+              (make-bb (bb-direct-backing 0 0) 0 0 0 0 'big flags #f)
+              (let* ((delta (modulo pos (fc-map-granularity)))
+                     (len (+ size delta))
+                     (base (fc-map-native (fc-native-of self) kind (- pos delta) len))
+                     (backing (bb-direct-backing (+ base delta) size))
+                     (m (vector base len)))
+                (jolt-with-mutex fc-map-mu
+                  (hashtable-set! fc-mappings backing m)
+                  (fc-map-guardian backing m))
+                (make-bb backing 0 size 0 size 'big flags #f))))))))
+(register-host-methods! "file-channel" (list (cons "map" fc-map)))
+
+;; MappedByteBuffer's own methods, on every direct ByteBuffer as the JDK's
+;; DirectByteBuffer extends MappedByteBuffer: on one that maps nothing, force and
+;; load do nothing and isLoaded is true, as there.
+(define (mbb-direct! b method)
+  (unless (nb-direct? b) (no-method-throw method b 0)))
+(define (mbb-page-range b index length)
+  (let* ((g (fc-map-granularity)) (start (+ (nb-faddr (bb-backing b)) (bb-off b) index))
+         (aligned (- start (modulo start g))))
+    (values aligned (+ length (- start aligned)))))
+(define (mbb-force b index length)
+  (let ((m (fc-mapping-of b)))
+    (when (and m (> (bb-capacity b) 0))
+      (let-values (((addr len) (mbb-page-range b index length)))
+        (if (nio-windows?)
+            (let ((flush (win32-flush-view-of-file)))
+              (when (and flush (= 0 (flush addr len))) (throw-jvm 'IOException "Flush failed")))
+            (let-values (((r err) (io-call+errno (c-msync addr len fc-MS-SYNC))))
+              (unless (= r 0) (throw-jvm 'IOException (fc-posix-error-message err))))))))
+  b)
+(register-host-methods! "byte-buffer"
+  (list (cons "force" (case-lambda
+                        ((b) (mbb-direct! b "force") (mbb-force b 0 (bb-capacity b)))
+                        ((b index length)
+                         (mbb-direct! b "force")
+                         (let ((i (jnum->exact index)) (n (jnum->exact length)))
+                           (when (or (< i 0) (< n 0) (> (+ i n) (bb-capacity b)))
+                             (throw-jvm 'IndexOutOfBoundsException
+                                        (string-append "Range [" (number->string i) ", " (number->string i)
+                                                       " + " (number->string n) ") out of bounds for length "
+                                                       (number->string (bb-capacity b)))))
+                           (mbb-force b i n)))))
+        ;; touching a byte of each page brings it in, which is what load does
+        (cons "load" (lambda (b)
+                       (mbb-direct! b "load")
+                       (when (fc-mapping-of b)
+                         (let ((g (fc-map-granularity)))
+                           (do ((i 0 (+ i g))) ((>= i (bb-capacity b))) (nb-ref b i))))
+                       b))
+        ;; every page resident, by mincore(2); Windows has no such query, and a
+        ;; mapped buffer there answers false, as isLoaded may when it cannot tell
+        (cons "isLoaded" (lambda (b)
+                           (mbb-direct! b "isLoaded")
+                           (cond ((not (fc-mapping-of b)) #t)
+                                 ((= (bb-capacity b) 0) #t)
+                                 ((or (nio-windows?) (not c-mincore)) #f)
+                                 (else
+                                  (let-values (((addr len) (mbb-page-range b 0 (bb-capacity b))))
+                                    (let* ((g (fc-map-granularity))
+                                           (vec (make-bytevector (quotient (+ len g -1) g) 0)))
+                                      (and (= 0 (c-mincore addr len vec))
+                                           (let loop ((i 0))
+                                             (or (= i (bytevector-length vec))
+                                                 (and (odd? (bytevector-u8-ref vec i)) (loop (+ i 1))))))))))))))
 (let ((prev jolt-close))
   (set! jolt-close (lambda (x)
                      (cond ((and (jhost? x) (string=? (jhost-tag x) "file-channel")) (fc-close! x))

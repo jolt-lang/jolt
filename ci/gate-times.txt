@@ -64,6 +64,7 @@ deleteonclose 25
 rrbscaling 25
 scifunctional 25
 winparity 25
+watchsmoke 25
 gambitprofile 22
 hamt 22
 makefilesmoke 22

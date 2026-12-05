@@ -111,6 +111,9 @@
    ;; jolt.profile/instrument! :debug — the back end keeps each scope's locals
    ;; visible to its frame (backend_scheme *dbg-scope*)
    :debug-locals? (atom false)
+   ;; jolt.profile/instrument! :frames — a fn's tail calls are emitted
+   ;; non-tail, so its frame stays while the callee runs (session keep-frames?)
+   :keep-frames? (atom false)
    :direct-link-defined (atom #{})
    :direct-link-fns (atom #{})
    ;; the back-end gensym label counter — emit scratch, one per unit and shared by

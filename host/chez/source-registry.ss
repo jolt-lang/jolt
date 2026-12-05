@@ -965,19 +965,26 @@
 ;; resolves against, and what names a debug frame's fn and line. Turning it off
 ;; puts trace frames back as they were. #f when the target cannot instrument.
 (define jolt-profile-trace-before #f)   ; #f, or (frames? . ring-on?) to restore
-(define (jolt-profile-debug-mode? mode)
+(define (jolt-profile-mode? mode name)
   (and (keyword-t? mode) (not (string? (keyword-t-ns mode)))
-       (string=? (keyword-t-name mode) "debug")))
+       (string=? (keyword-t-name mode) name)))
+(define (jolt-profile-debug-mode? mode) (jolt-profile-mode? mode "debug"))
+;; mode: true or :counts (counters), :debug (frames and locals), :frames (frames
+;; only), or false.
 (define (jolt-profile-instrument! mode)
   (let* ((debug? (jolt-profile-debug-mode? mode))
-         (on? (and (not debug?) (jolt-truthy? mode)))
-         (any? (or on? debug?))
+         (frames? (jolt-profile-mode? mode "frames"))
+         (on? (and (not debug?) (not frames?) (jolt-truthy? mode)))
+         (any? (or on? debug? frames?))
          (stf (var-deref "jolt.backend-scheme" "set-trace-frames!"))
-         (sdl (var-deref "jolt.backend-scheme" "set-debug-locals!")))
+         (sdl (var-deref "jolt.backend-scheme" "set-debug-locals!"))
+         (skf (var-deref "jolt.backend-scheme" "set-keep-frames!")))
     (and (sa-profile-instrument! on?)
          (begin
            (jolt-debug-locals-set! debug?)
            (when (procedure? sdl) (sdl debug?))
+           (jolt-keep-frames-set! frames?)
+           (when (procedure? skf) (skf frames?))
            (cond
              ((and any? (not jolt-profile-trace-before))
               (set! jolt-profile-trace-before (cons (jolt-ce-trace-frames?) jolt-trace-on?))
@@ -988,10 +995,11 @@
               (set! jolt-trace-on? (cdr jolt-profile-trace-before))
               (set! jolt-profile-trace-before #f)))
            #t))))
-;; :counts, :debug, or nil: what code compiled now carries.
+;; :counts, :debug, :frames, or nil: what code compiled now carries.
 (define (jolt-profile-instrument-mode)
   (cond ((sa-profile-instrumenting?) (jolt-keyword "counts"))
         ((jolt-debug-locals-instrumenting?) (jolt-keyword "debug"))
+        ((jolt-keep-frames-instrumenting?) (jolt-keyword "frames"))
         (else jolt-nil)))
 
 ;; One source's counters CS as rows #(file line count owner name form-line top?
@@ -1164,7 +1172,7 @@
 
 (def-var! "jolt.host" "profile-instrument!" jolt-profile-instrument!)
 (def-var! "jolt.host" "profile-instrumenting?"
-  (lambda () (or (sa-profile-instrumenting?) (jolt-debug-locals-instrumenting?))))
+  (lambda () (or (sa-profile-instrumenting?) (jolt-frames-instrumenting?))))
 (def-var! "jolt.host" "profile-instrument-mode" jolt-profile-instrument-mode)
 (def-var! "jolt.host" "profile-clear!" (lambda () (jolt-profile-clear!) jolt-nil))
 (def-var! "jolt.host" "profile-sites" jolt-profile-sites)
@@ -1251,8 +1259,35 @@
                                     (else mid))))
                        (name (srcreg-strip-il (substring nm (fx+ i2 1) n))))
                   (string-append ns "/" (if (fx=? (string-length def) 0) "" (string-append def "/")) name)))))))
+;; An anonymous literal's label, jfn$<ns>/<def>$<n> (or jfn$<ns>/$<n> outside
+;; any def), shown as Clojure demunges the class the JVM compiles it into,
+;; ns$def$fn__n: <ns>/<def>/fn--<n>, or <ns>/fn--<n>. #f for any other name.
+;; The parts are munge-chars output, decoded back to the names written.
+(define (srcreg-anon-label-display nm)
+  (let ((n (string-length nm)))
+    (and (fx>? n 4) (string=? (substring nm 0 4) "jfn$")
+         (let* ((slash (let find ((i 4)) (cond ((fx=? i n) #f)
+                                               ((char=? (string-ref nm i) #\/) i)
+                                               (else (find (fx+ i 1))))))
+                (dollar (let find ((i (fx- n 1)))
+                          (cond ((or (not slash) (fx<=? i slash)) #f)
+                                ((char=? (string-ref nm i) #\$) i)
+                                (else (find (fx- i 1))))))
+                (digits? (lambda (s e)
+                           (and (fx<? s e)
+                                (let loop ((i s))
+                                  (or (fx=? i e)
+                                      (and (char<=? #\0 (string-ref nm i) #\9) (loop (fx+ i 1)))))))))
+           (and dollar (digits? (fx+ dollar 1) n)
+                (let ((dm (lambda (s) (or (jolt-debug-demunge s) s)))
+                      (ns (substring nm 4 slash))
+                      (def (substring nm (fx+ slash 1) dollar)))
+                  (string-append (dm ns) "/"
+                                 (if (fx=? (string-length def) 0) "" (string-append (dm def) "/"))
+                                 "fn--" (substring nm (fx+ dollar 1) n))))))))
 (define (srcreg-display-name nm)
   (or (srcreg-literal-display nm)
+      (srcreg-anon-label-display nm)
       (srcreg-strip-il nm)))
 
 (define (srcreg-frame name record line) (vector name record line))
@@ -1667,6 +1702,23 @@
   (let ((recs (jolt-throwable-recs v)))
     (if (pair? recs) (jolt-render-recs recs) (jolt-backtrace-string v))))
 
+;; An anonymous fn's frame F whose def is registered, as (name file line
+;; def-line): a named literal by its own name, else as Clojure demunges its
+;; class (ns/def/fn--n), at the def's file. #f for any other frame. jolt.debug
+;; and the sampler both report one this way.
+(define (srcreg-anon-frame-info f)
+  (let* ((nm (srcreg-frame-nm f))
+         (p (and (string? nm) (srcreg-jfn-parts nm))))
+    (and p
+         (let ((rec (srcreg-record-for-fqn (string-append (car p) "/" (cadr p))))
+               (c (fn-literal-class-of-name nm)))
+           (list (or (srcreg-literal-display nm)
+                     (and c (compiler-demunge c))
+                     (string-append (car p) "/" (cadr p) "/fn--" (caddr p)))
+                 (and (string? (vector-ref rec 2)) (vector-ref rec 2))
+                 (srcreg-frame-line f)
+                 (vector-ref rec 3))))))
+
 ;; --- jolt.debug/frames and with-break-handler -----------------------------------
 ;; A frame as jolt.debug reports it: (fn file line locals), for the frames
 ;; getStackTrace would report (one that maps to registered Clojure source), with
@@ -1679,16 +1731,10 @@
       ((vector? r)
        (list (string-append (vector-ref r 0) "/" (vector-ref r 1)) (vector-ref r 2)
              (or line (vector-ref r 3)) locals))
-      ;; an anonymous fn: a named literal by its own name, else as Clojure
-      ;; demunges its class (ns/def/fn--n)
-      ((srcreg-jfn-parts (srcreg-frame-nm f))
-       => (lambda (p)
-            (let ((rec (srcreg-record-for-fqn (string-append (car p) "/" (cadr p))))
-                  (c (fn-literal-class-of-name (srcreg-frame-nm f))))
-              (list (or (srcreg-literal-display (srcreg-frame-nm f))
-                        (and c (compiler-demunge c))
-                        (string-append (car p) "/" (cadr p) "/fn--" (caddr p)))
-                    (vector-ref rec 2) (or line (vector-ref rec 3)) locals))))
+      ;; an anonymous fn (srcreg-anon-frame-info)
+      ((srcreg-anon-frame-info f)
+       => (lambda (a)
+            (list (car a) (cadr a) (or (caddr a) (cadddr a)) locals)))
       (else #f))))
 (define (jolt-debug-recs->rows recs sink)
   (let loop ((fs recs) (acc '()))
