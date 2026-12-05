@@ -179,7 +179,10 @@
    "(defn n8 [] (def inner8 1))\n"
    "(defmacro m8 [x] `(list ~x))\n"
    "(def v8 (m8 1))\n"
-   "(defn boom8 []\n  (throw (ex-info \"boom8\" {})))\n"))
+   "(defn boom8 []\n  (throw (ex-info \"boom8\" {})))\n"
+   ;; a load-time value is bound outside the def's pool: its lines read the
+   ;; unit's base directly (backend emit-load-time-value)
+   "(defn lt8 [] (jolt.host/load-time-value (vec '(p (q r)))))\n"))
 (define (unit-texts8 src)
   (set! seen-texts '())
   (jolt-load-string src "es/t8.clj")
