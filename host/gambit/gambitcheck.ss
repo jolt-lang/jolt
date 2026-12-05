@@ -465,6 +465,8 @@
                        "ffi is unsupported on the gambit target")
   (check-raise-message "sa-compile-file" (lambda () (sa-compile-file "a.ss" "a.so" #f))
                        "native compilation is unsupported on the gambit target")
+  (check "sa-compile-settings (degraded)" (sa-compile-settings) '())
+  (check "sa-call-with-compile-settings (degraded)" (sa-call-with-compile-settings '() (lambda () 7)) 7)
   (check-raise-message "sa-make-boot-file" (lambda () (sa-make-boot-file "out.boot" '()))
                        "native compilation is unsupported on the gambit target")
   (check-raise-message "sa-fasl-write" (lambda () (sa-fasl-write 42 (open-output-string)))

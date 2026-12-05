@@ -360,19 +360,33 @@
 ;; sticky jolt-current-source, which for a form built at run time is whatever
 ;; top-level form ran last — and WRITTEN, the form the user wrote (FORM, or the
 ;; macro call it was unrolled from), to name its fn by.
+;; What a form's emitted text SCM compiles as: read from SCM, and when TRACED?
+;; annotated with source objects under the marker table NAME. A function of its
+;; arguments alone, so the per-form compile cache's worker process (loader.ss)
+;; rebuilds the same datum from a job line.
+(define (jolt-ce-datum scm traced? name)
+  (jolt-defer-fn-inits
+   (if traced?
+       ;; The descriptor takes its checksum from bytes, so it gets the UTF-8 of
+       ;; the text; the read takes the string itself. Annotation positions on a
+       ;; textual port count characters either way (and emitted text is ASCII),
+       ;; so they match what the marker table counts in scm.
+       (let ((sfd (make-source-file-descriptor name (open-bytevector-input-port (string->utf8 scm)))))
+         (call-with-values
+          (lambda () (get-datum/annotations (open-string-input-port scm) sfd 0))
+          (lambda (a p) a)))
+       (read (open-input-string scm)))))
+;; Run one form's emitted text SCM (jolt-ce-datum's arguments). Plain eval here;
+;; on Chez the per-form compile cache (loader.ss jolt-form-cache-run) installs
+;; itself, and may hand back code compiled from the same text earlier.
+(define jolt-ce-run-datum
+  (lambda (scm traced? name) (eval (jolt-ce-datum scm traced? name) (interaction-environment))))
+(define (jolt-ce-run-datum-install! f) (set! jolt-ce-run-datum f))
+
 (define (jolt-eval-with-source scm form written ns)
-  ;; The descriptor takes its checksum from bytes, so it gets the UTF-8 of the
-  ;; text; the read takes the string itself. Annotation positions on a textual
-  ;; port count characters either way (and emitted text is ASCII), so they match
-  ;; what the marker table counts in scm; reading the string skips decoding the
-  ;; bytes back into the characters we started with.
-  (let* ((name (jolt-register-eval-marker-table! scm (hc-form-position form) written ns))
-         (sfd (make-source-file-descriptor name (open-bytevector-input-port (string->utf8 scm))))
-         (ann (call-with-values
-               (lambda () (get-datum/annotations (open-string-input-port scm) sfd 0))
-               (lambda (a p) a))))
+  (let ((name (jolt-register-eval-marker-table! scm (hc-form-position form) written ns)))
     (sa-profile-compile
-     (lambda () (eval (jolt-defer-fn-inits ann) (interaction-environment))))))
+     (lambda () (jolt-ce-run-datum scm #t name)))))
 
 ;; (with-meta sym m) -> sym, else x — an (ns ^:no-doc name …) yields the name with
 ;; reader metadata as a with-meta form; strip it to read the bare ns symbol.
@@ -955,8 +969,7 @@
        (let* ((run0 (lambda ()
                       (if (jolt-ce-trace-frames?)
                           (jolt-eval-with-source scm form (or outer form) ns)
-                          (eval (jolt-defer-fn-inits (read (open-input-string scm)))
-                                (interaction-environment)))))
+                          (jolt-ce-run-datum scm #f #f))))
               (run (if (jolt-eval-site-armed)
                        ;; each sited form's run starts at its def's site (none for
                        ;; another form), which the back end does not record

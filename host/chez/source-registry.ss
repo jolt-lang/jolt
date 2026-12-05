@@ -691,14 +691,28 @@
                 (if (string? v) v #f))))
     (and (string? ns)
          (vector file ns (car (jolt-profile-form-labels written ns))))))
+(define (jolt-eval-content-name scm)
+  (string-append "jolt-eval-src-" (number->string (jolt-text-hash60 scm))))
+;; A table's name is derived from the text, so the same text registers under the
+;; same name in any process: compiled code keeps the name in its source objects,
+;; and a per-form compile cache (loader.ss) hands back code compiled in another
+;; process. The table depends on the text alone, so a second registration of the
+;; same text leaves the first in place. While jolt.profile or jolt.debug
+;; instrument, each compile keeps a name of its own, since the entries they keep
+;; beside the table belong to that compile.
 (define (jolt-register-eval-marker-table! scm . info)
   (define prof (and (sa-profile-instrumenting?) (= (length info) 3)
                     (apply jolt-profile-source-entry scm info)))
   (define dbg (and (jolt-debug-locals-instrumenting?) (= (length info) 3)
                    (apply jolt-debug-source-entry info)))
+  (define per-compile? (or (sa-profile-instrumenting?) (jolt-debug-locals-instrumenting?)))
+  (define content-name (and (not per-compile?) (jolt-eval-content-name scm)))
   (jolt-lock! jolt-eval-source-mutex)
-  (let ((name (string-append "jolt-eval-src-"
-                             (number->string jolt-eval-source-counter)))
+  (if (and content-name (hashtable-contains? jolt-eval-marker-registry content-name))
+      (begin (jolt-unlock! jolt-eval-source-mutex) content-name)
+  (let ((name (or content-name
+                  (string-append "jolt-eval-src-"
+                                 (number->string jolt-eval-source-counter))))
         (table (jolt-marker-table scm)))
     (set! jolt-eval-source-counter (+ jolt-eval-source-counter 1))
     (when (fx>=? (hashtable-size jolt-eval-marker-registry) jolt-eval-source-max)
@@ -711,7 +725,7 @@
     (when prof (jolt-profile-note-source! name prof))
     (when dbg (hashtable-set! jolt-debug-sources name dbg))
     (jolt-unlock! jolt-eval-source-mutex)
-    name))
+    name)))
 ;; Resolve an eval-path frame's (name . offset) to a clj line, or #f when the
 ;; name was evicted / never registered or no marker precedes the offset.
 (define (jolt-eval-source-entry name offset)

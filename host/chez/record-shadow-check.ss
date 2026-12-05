@@ -13,6 +13,14 @@
 ;; generates (constructor, predicate, accessors, mutators) against every
 ;; top-level define in those files.
 ;;
+;; Also checked: a name two of those files both define. The later file's
+;; procedure replaces the earlier's for every caller: the per-form compile
+;; cache's fc-path (loader.ss) took over java/nio-file.ss's, and FileChannel
+;; calls handed a channel to string-length. Two driver scripts (files the
+;; Makefile runs with --script, like build-jolt.ss and make-devboot.ss, or that
+;; load rt.ss themselves) never share a top level, and two identical
+;; definitions replace nothing, so neither counts.
+;;
 ;; Modes:
 ;;   (default)  gate — exit 1 on any collision
 ;;   --list     print the record names it collected, exit 0
@@ -70,6 +78,19 @@
 
 (define generated (make-eq-hashtable))   ; name -> file of its record
 (define defined '())                     ; (name . file) per top-level define
+(define define-forms (make-eq-hashtable)) ; name -> ((file . form) ...)
+(define drivers (make-hashtable string-hash string=?))  ; files that are a top level of their own
+;; every host/chez/*.ss the Makefile runs as `--script FILE`
+(let* ((mk (gs-slurp "Makefile")) (key "--script ") (n (string-length mk)) (k (string-length key)))
+  (let loop ((i 0))
+    (when (< (+ i k) n)
+      (if (string=? (substring mk i (+ i k)) key)
+          (let scan ((j (+ i k)))
+            (if (and (< j n) (not (memv (string-ref mk j) '(#\space #\tab #\newline #\; #\" #\)))))
+                (scan (+ j 1))
+                (begin (hashtable-set! drivers (substring mk (+ i k) j) #t)
+                       (loop j))))
+          (loop (+ i 1))))))
 
 (gs-walk-files "host/chez"
   (lambda (path)
@@ -80,11 +101,35 @@
             (case (car d)
               ((define-record-type)
                (for-each (lambda (n) (hashtable-set! generated n path)) (record-names d)))
+              ((load)
+               (when (equal? (cdr d) '("host/chez/rt.ss")) (hashtable-set! drivers path #t)))
               ((define)
                (when (pair? (cdr d))
                  (let ((head (cadr d)))
                    (let ((n (if (pair? head) (car head) head)))
-                     (when (symbol? n) (set! defined (cons (cons n path) defined))))))))))))))
+                     (when (symbol? n)
+                       (set! defined (cons (cons n path) defined))
+                       (hashtable-update! define-forms n
+                         (lambda (l) (cons (cons path d) l)) '())))))))))))))
+
+;; (name file-a file-b) for each name two runtime files define differently
+(define (duplicate-defines)
+  (let ((out '()))
+    (vector-for-each
+      (lambda (n)
+        (let loop ((l (hashtable-ref define-forms n '())))
+          (when (pair? l)
+            (for-each
+              (lambda (o)
+                (unless (or (string=? (car o) (caar l))
+                            (and (hashtable-ref drivers (car o) #f)
+                                 (hashtable-ref drivers (caar l) #f))
+                            (equal? (cdr o) (cdar l)))
+                  (set! out (cons (list n (car o) (caar l)) out))))
+              (cdr l))
+            (loop (cdr l)))))
+      (hashtable-keys define-forms))
+    out))
 
 (define list-mode? (member "--list" (cdr (command-line))))
 
@@ -95,14 +140,18 @@
         (vector-sort (lambda (a b) (string<? (symbol->string a) (symbol->string b)))
                      (hashtable-keys generated)))
       (exit 0))
-    (let ((hits (filter (lambda (p) (hashtable-ref generated (car p) #f)) defined)))
+    (let ((hits (filter (lambda (p) (hashtable-ref generated (car p) #f)) defined))
+          (dups (duplicate-defines)))
       (for-each
         (lambda (p)
           (printf "  FAIL: ~a (~a) redefines the record name from ~a\n"
                   (car p) (cdr p) (hashtable-ref generated (car p) #f)))
         hits)
-      (if (null? hits)
-          (begin (printf "OK: no top-level define shadows a record's name (~a names)\n"
+      (for-each
+        (lambda (d) (printf "  FAIL: ~a is defined in both ~a and ~a\n" (car d) (cadr d) (caddr d)))
+        dups)
+      (if (and (null? hits) (null? dups))
+          (begin (printf "OK: no top-level define shadows a record's name (~a names) or another file's define\n"
                          (hashtable-size generated))
                  (exit 0))
           (exit 1))))

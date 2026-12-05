@@ -1,0 +1,142 @@
+;; run-form-cache.ss — the per-form compile cache (loader.ss jolt-form-cache-run).
+;;
+;; A form whose emitted text was compiled before loads the stored code instead of
+;; compiling again. This gate pins, against a throwaway cache directory:
+;;   1. a first load misses every form and stores none (text is stored the
+;;      second time this process compiles it); once reloads have settled (a var
+;;      defined twice stops being a guarded-inline candidate, which changes its
+;;      def's text once), loading the same text hits every form and behaves the
+;;      same;
+;;   2. editing one form misses that form alone, and the edit takes effect;
+;;   3. an entry stored for different text (a forged header) is refused: a miss,
+;;      the right result;
+;;   4. traced: a reload hits, and a throw from cached code still resolves its
+;;      frames to the right source lines;
+;;   5. JOLT_FORM_CACHE=0 compiles without touching the cache.
+;;
+;;   chez --script host/chez/run-form-cache.ss
+(import (chezscheme))
+(load "host/chez/run-gate-harness.ss")
+(load "host/chez/loader.ss")
+
+(define fails 0)
+(define checks 0)
+(define (check! label got want)
+  (set! checks (+ checks 1))
+  (unless (equal? got want)
+    (set! fails (+ fails 1))
+    (printf "  FAIL ~a: got ~s, want ~s\n" label got want)))
+
+(define dir (format "/tmp/jolt-form-cache-gate-~a" (get-process-id)))
+(sa-setenv! "JOLT_CACHE_DIR" dir)
+(sa-setenv! "JOLT_AOT_CACHE" "1")
+(sa-setenv! "JOLT_FORM_CACHE" "1")
+(define (rm-rf d) (system (format "rm -rf '~a'" d)))
+(rm-rf dir)
+
+(define (counts thunk)
+  (let ((h0 formc-hits) (m0 formc-misses))
+    (thunk)
+    (list (- formc-hits h0) (- formc-misses m0))))
+(define (ev s) (jolt-compile-eval s "user"))
+
+(define src1
+  "(ns fc.a)
+(defn sq [x] (* x x))
+(defrecord P [a b])
+(defmacro twice [x] `(let [v# ~x] (+ v# v#)))
+(defn f [xs] (mapv #(twice (sq %)) xs))
+(def state (atom {:n 1}))
+(defn total [] (+ (:a (->P 3 4)) (:n @state) (reduce + (f [1 2]))))
+")
+;; 1. miss everything, then, settled, hit everything
+(define stores0 formc-stores)
+(define first (counts (lambda () (jolt-load-string src1))))
+(define first-stores (- formc-stores stores0))
+;; a unit whose text repeats within the load (the ns form unrolls into several)
+;; hits even the first time; every other one misses
+(define nunits (+ (car first) (cadr first)))
+(check! "1. a first load hits nothing" (car first) 0)
+(check! "1. and stores only what repeats within it" (<= first-stores 1) #t)
+(define v1 (jolt-pr-str (ev "(fc.a/total)")))
+(check! "1. first load result" v1 "14")
+(jolt-load-string src1)
+(jolt-load-string src1)
+(jolt-load-string src1)
+(check! "1. a settled reload hits every form" (counts (lambda () (jolt-load-string src1))) (list nunits 0))
+(check! "1. reload result" (jolt-pr-str (ev "(fc.a/total)")) v1)
+
+;; 2. one edited form misses alone and takes effect
+(define src2
+  (let* ((from "(defn sq [x] (* x x))") (to "(defn sq [x] (* x x x))")
+         (i (let loop ((i 0)) (if (string=? (substring src1 i (+ i (string-length from))) from) i (loop (+ i 1))))))
+    (string-append (substring src1 0 i) to (substring src1 (+ i (string-length from)) (string-length src1)))))
+(check! "2. an edit misses that form alone" (counts (lambda () (jolt-load-string src2))) (list (- nunits 1) 1))
+(check! "2. the edit takes effect" (jolt-pr-str (ev "(fc.a/total)")) "22")
+
+;; 3. an entry stored for other text is refused
+;; a plain def: a small defn's text changes once it is redefined (it stops
+;; being a guarded-inline candidate), which would move it to another entry
+(define probe "(def formc-probe (vector 41))")
+;; the probe's text, as the run path sees it
+(define probe-scm #f)
+(jolt-ce-run-datum-install!
+ (lambda (scm traced? datum) (set! probe-scm scm) (jolt-form-cache-run scm traced? datum)))
+(ev probe)
+(jolt-ce-run-datum-install! jolt-form-cache-run)
+(check! "3. text compiled once is not stored" (file-exists? (formc-path probe-scm)) #f)
+(ev probe)
+(let* ((scm probe-scm)
+       (path (formc-path scm)))
+  (check! "3. the entry exists" (file-exists? path) #t)
+  ;; forge: same file name, header for different text, valid fasl of other code
+  (let-values (((p get) (open-bytevector-output-port)))
+    (compile-to-port (list '(quote forged)) p)
+    (formc-store! path (formc-header "(quote forged)" #f) (get)))
+  (check! "3. a forged entry is a miss" (counts (lambda () (ev probe))) (list 0 1))
+  (check! "3. and the miss stored the real entry back" (and (formc-lookup path (lambda () (formc-header scm #f))) #t) #t)
+  (check! "3. and the result is right" (jolt-pr-str (ev "formc-probe")) "[41]"))
+
+;; 4. traced: hits, and frames from cached code resolve to the right lines
+((var-deref "jolt.backend-scheme" "set-trace-frames!") #t)
+(define src3
+  "(ns fc.t)
+(defn boom [x]
+  (if (pos? x)
+      (+ 0 (boom (dec x)))
+      (throw (ex-info \"boom\" {:x x}))))
+(defn caller [y] (+ 1 (boom y)))
+")
+(jolt-load-string src3)
+(jolt-load-string src3)
+(jolt-load-string src3)
+(jolt-load-string src3)
+(check! "4. a settled traced reload misses nothing" (cadr (counts (lambda () (jolt-load-string src3)))) 0)
+(define boom-k
+  (guard (e (#t (jolt-error-continuation e)))
+    (jolt-compile-eval "(fc.t/caller 1)" "fc.t")))
+(define (walk-source-pairs k)
+  (guard (e (#t '()))
+    (let loop ((ios (sa-continuation-frames k)) (acc '()))
+      (if (null? ios)
+          (reverse acc)
+          (loop (cdr ios)
+                (let ((sp (srcreg-frame-source-pair (car ios))))
+                  (if sp (cons sp acc) acc)))))))
+(define reg (filter (lambda (sp) (and (pair? sp) (jolt-eval-source-name? (car sp))))
+                    (walk-source-pairs boom-k)))
+(check! "4. the throw's innermost frame resolves to the call site, line 4"
+        (let loop ((rs reg))
+          (and (pair? rs)
+               (or (jolt-eval-source-line (car (car rs)) (cdr (car rs))) (loop (cdr rs)))))
+        4)
+((var-deref "jolt.backend-scheme" "set-trace-frames!") #f)
+
+;; 5. switched off: no lookups, no stores
+(sa-setenv! "JOLT_FORM_CACHE" "0")
+(check! "5. JOLT_FORM_CACHE=0 leaves the cache alone" (counts (lambda () (jolt-load-string src1))) (list 0 0))
+(sa-setenv! "JOLT_FORM_CACHE" "1")
+
+(rm-rf dir)
+(printf "form-cache: ~a checks, ~a failure(s)\n" checks fails)
+(exit (if (= fails 0) 0 1))
