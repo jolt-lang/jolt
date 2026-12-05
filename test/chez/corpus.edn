@@ -402,6 +402,7 @@
   {:suite "compilation unit / expand once" :label "a top-level macro call runs its expander once" :expected "1" :actual "(do (def xo-n1 (atom 0)) (defmacro xo-wrap [x] (swap! xo-n1 inc) x) (xo-wrap 1) @xo-n1)" :portability :jvm}
   {:suite "compilation unit / expand once" :label "each macro in a top-level expansion chain runs once" :expected "2" :actual "(do (def xo-n2 (atom 0)) (defmacro xo-b [] (swap! xo-n2 inc) 2) (defmacro xo-a [] (swap! xo-n2 inc) (quote (xo-b))) (xo-a) @xo-n2)" :portability :jvm}
   {:suite "compilation unit / expand once" :label "a macro expanding to do runs its expander once" :expected "1" :actual "(do (def xo-n3 (atom 0)) (defmacro xo-d [] (swap! xo-n3 inc) (quote (do 1 2))) (xo-d) @xo-n3)" :portability :jvm}
+  {:suite "compilation unit / expand once" :label "a macro expanding to false runs its expander once" :expected "1" :actual "(do (def xo-n4 (atom 0)) (defmacro xo-f [] (swap! xo-n4 inc) false) (xo-f) @xo-n4)" :portability :jvm}
   {:suite "compilation unit / expand once" :label "a top-level reify from a macro still builds" :expected "\"xo\"" :actual "(do (defmacro xo-r [] `(reify Object (toString [_#] \"xo\"))) (str (xo-r)))" :portability :jvm}
   ;; A reify that DECLARES clojure.lang.IFn is callable and answers ifn?/instance?
   ;; for it, like the JVM; fn? stays false (reify does not implement Fn). Calling
