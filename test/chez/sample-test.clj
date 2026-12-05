@@ -135,8 +135,9 @@
 ;; A fn that ends in a call has no frame while the callee runs. Compiled under
 ;; :frames it keeps it, and so does code loaded while sample! runs with
 ;; :keep-frames.
+;; A stack of nothing but runtime plumbing reads as {:fn [runtime]}, not a symbol.
 (defn tail-fns [stacks]
-  (set (keep (fn [f] (when (= "sample-tail-fixture" (namespace (:fn f))) (name (:fn f))))
+  (set (keep (fn [{s :fn}] (when (and (symbol? s) (= "sample-tail-fixture" (namespace s))) (name s)))
              (mapcat :stack stacks))))
 (defn sample-outer []
   (prof/sample! {:interval-ms 1})
