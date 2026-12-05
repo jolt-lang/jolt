@@ -1164,6 +1164,62 @@
                 (and (rx-flat-disjoint? ops)
                      (rx-select-flat-plan ops ngroups)))))))
 
+;; Linearity of the retrying flat scanners (flat-lit, flat-pivot, flat-cset).
+;; Each of them tries a candidate start, runs the ops after the leading element
+;; forward, and on failure moves on to the next candidate. The input one attempt
+;; reads is a contiguous region [start, fail]. A later attempt re-reads part of
+;; it only if that attempt's start lies inside the region; the danger is a long
+;; run of some (cset+ R) or (cset* R) that holds an unbounded number of starts,
+;; each attempt scanning the rest of the run again before the same later op
+;; fails: (re-find #"x[x\d]+y" "xxxx...") was quadratic where irregex's DFA is
+;; linear.
+;;
+;; Bound the starts inside one attempt's region. A start inside a run of a
+;; FIXED-width op (a literal character or a cset1) is one per op step, so at most
+;; the pattern's length. A start inside a run of R needs the leading element to
+;; begin there:
+;;   - leading literal L (flat-lit, and flat-pivot's pivot literal, whose
+;;     occurrences are its candidates): an occurrence of L that starts inside
+;;     the run and lies wholly in it needs every character of L in R; when one
+;;     character of L is outside R, an occurrence can start only in the last
+;;     |L|-1 positions of the run.
+;;   - leading class C (flat-cset, cset1 or cset+): one character of C starts a
+;;     candidate, so R must not share a character with C.
+;; Only a run read before an op that can still FAIL matters: an attempt that
+;; gets past its last failable op (a literal, a cset1, or a cset+, which fails
+;; only on an empty run, so after reading nothing) succeeds, and every later
+;; search starts at or past its end. With those bounds every input position is
+;; read by a bounded number of attempts, and the scan is linear. flat-pivot's
+;; backward walk over its leading class runs only on success and stops at the
+;; previous match's end, so it reads each position once more at most. A pattern
+;; that fails this check takes no flat plan and goes to the prefilter or engine
+;; tiers, which is what irregex (DFA included) did for it before.
+(define (rx-flat-retry-linear? ops starts-in-run?)
+  (let ((last-fail (let loop ((xs ops) (i 0) (last -1))
+                     (if (null? xs)
+                         last
+                         (loop (cdr xs) (fx+ i 1)
+                               (if (memq (caar xs) '(lit cset1 cset+)) i last))))))
+    (let loop ((xs ops) (i 0))
+      (or (null? xs)
+          (fx>=? i last-fail)
+          (and (not (and (memq (caar xs) '(cset+ cset*))
+                         (starts-in-run? (vector-ref (cdar xs) 2))))
+               (loop (cdr xs) (fx+ i 1)))))))
+
+(define (rx-lit-starts-in-run? lit)
+  (lambda (raw)
+    (let ((n (string-length lit)))
+      (let loop ((i 0))
+        (or (fx>=? i n)
+            (and (cset-contains? raw (string-ref lit i))
+                 (loop (fx+ i 1))))))))
+
+(define (rx-cset-starts-in-run? lead)
+  (let ((lead-raw (vector-ref lead 2)))
+    (lambda (raw)
+      (not (cset-empty? (cset-intersection raw lead-raw))))))
+
 (define (rx-select-flat-plan ops ngroups)
   (let-values (((pre rest) (rx-split-group-ops ops)))
     (and (pair? rest)
@@ -1211,26 +1267,30 @@
              ;; Tier 2 general: leading literal
              ((eq? (car first) 'lit)
               (let ((lit (cdr first)))
-                (vector 'flat-lit lit (string-ref lit 0) (string-length lit)
-                        ngroups (rx-pack-ops pre) (rx-pack-ops after))))
+                (and (rx-flat-retry-linear? after (rx-lit-starts-in-run? lit))
+                     (vector 'flat-lit lit (string-ref lit 0) (string-length lit)
+                             ngroups (rx-pack-ops pre) (rx-pack-ops after)))))
              ;; Tier 2 general: pivot literal after leading (cset+ C) or (cset* C)
              ((or (eq? (car first) 'cset+) (eq? (car first) 'cset*))
               (let-values (((mid after-mid) (rx-split-group-ops after)))
                 (cond
                   ((and (pair? after-mid) (eq? (caar after-mid) 'lit))
                    (let ((lit (cdar after-mid)))
-                     (vector 'flat-pivot (cdr first) (eq? (car first) 'cset+)
-                             lit (string-ref lit 0) (string-length lit)
-                             ngroups (rx-pack-ops pre) (rx-pack-ops mid)
-                             (rx-pack-ops (cdr after-mid)))))
+                     (and (rx-flat-retry-linear? (cdr after-mid) (rx-lit-starts-in-run? lit))
+                          (vector 'flat-pivot (cdr first) (eq? (car first) 'cset+)
+                                  lit (string-ref lit 0) (string-length lit)
+                                  ngroups (rx-pack-ops pre) (rx-pack-ops mid)
+                                  (rx-pack-ops (cdr after-mid))))))
                   ((eq? (car first) 'cset+)
-                   (vector 'flat-cset (cdr first) #t ngroups
-                           (rx-pack-ops pre) (rx-pack-ops after)))
+                   (and (rx-flat-retry-linear? after (rx-cset-starts-in-run? (cdr first)))
+                        (vector 'flat-cset (cdr first) #t ngroups
+                                (rx-pack-ops pre) (rx-pack-ops after))))
                   (else #f))))
              ;; Tier 2 general: leading (cset1 C)
              ((eq? (car first) 'cset1)
-              (vector 'flat-cset (cdr first) #f ngroups
-                      (rx-pack-ops pre) (rx-pack-ops after)))
+              (and (rx-flat-retry-linear? after (rx-cset-starts-in-run? (cdr first)))
+                   (vector 'flat-cset (cdr first) #f ngroups
+                           (rx-pack-ops pre) (rx-pack-ops after))))
              (else #f))))))
 
 ;; Tier 3A: extract mandatory leading literal prefix from an arbitrary SRE
@@ -1962,6 +2022,12 @@
 ;; lazy-compile gate asserts a fresh pattern answers false and a matched one true.
 (def-var! "jolt.host" "regex-compiled?"
   (lambda (x) (if (and (regex-t? x) (or (regex-t-irx-cell x) (regex-t-search-cell x))) #t #f)))
+;; test probe: the search plan re-find and re-seq run for this pattern, as a
+;; keyword (:flat-lit, :prefilter-lit, :engine, ...), building it as a first
+;; search would. Lets a gate pin which tier a pattern takes without timing it.
+(def-var! "jolt.host" "regex-search-plan"
+  (lambda (re)
+    (jolt-keyword (symbol->string (vector-ref (regex-t-search-plan (jolt-re-pattern re)) 0)))))
 
 ;; ---- splitting ----------------------------------------------------------------
 ;; The two halves clojure.string/split and String.split share, here rather than
