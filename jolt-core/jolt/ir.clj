@@ -345,21 +345,64 @@
 ;; by value; the identity-keyed backend caches (hoisted literals, quote sharing)
 ;; key on the user's literal OBJECTS, which sharing does not clone or merge.
 ;;
+;; assoc-ir, ann-ir, mapv-ir, keep-mapped, keep-pair and keep-bindings are the
+;; whole contract, and public: every pass that rebuilds a node (types.clj's
+;; infer arms too) goes through them, so a walk that changes nothing hands back
+;; the very tree it was given (host/chez/run-ir-identity.ss, `make iridentity`).
+;; assoc-ir sets child slots, compared by identity; ann-ir sets annotations,
+;; small values recomputed each run (a :shape map, a devirt target), compared by
+;; value. The fixed arities allocate nothing for an unchanged node.
+;;
 ;; Uses cond/=/get only — same constructs as the passes that consume it, so it
 ;; loads at the same compiler tier with no new macro dependency.
-(defn- assoc-ir [node kvs]
-  (let [n (count kvs)]
-    (loop [i 0 out nil]
-      (if (>= i n)
-        (if (nil? out) node out)
-        (let [k (nth kvs i) v (nth kvs (+ i 1))]
-          (if (nil? out)
-            (if (identical? (get node k) v)
-              (recur (+ i 2) nil)
-              (recur (+ i 2) (assoc node k v)))
-            (recur (+ i 2) (assoc out k v))))))))
+(defn- same-slot? [node k v] (identical? (get node k) v))
+(defn assoc-ir
+  ([node k v] (if (same-slot? node k v) node (assoc node k v)))
+  ([node k1 v1 k2 v2]
+   (if (and (same-slot? node k1 v1) (same-slot? node k2 v2)) node (assoc node k1 v1 k2 v2)))
+  ([node k1 v1 k2 v2 k3 v3]
+   (if (and (same-slot? node k1 v1) (same-slot? node k2 v2) (same-slot? node k3 v3))
+     node
+     (assoc node k1 v1 k2 v2 k3 v3)))
+  ([node kvs]
+   (let [n (count kvs)]
+     (loop [i 0 out nil]
+       (if (>= i n)
+         (if (nil? out) node out)
+         (let [k (nth kvs i) v (nth kvs (+ i 1))]
+           (if (nil? out)
+             (if (identical? (get node k) v)
+               (recur (+ i 2) nil)
+               (recur (+ i 2) (assoc node k v)))
+             (recur (+ i 2) (assoc out k v)))))))))
 
-(defn- mapv-ir [f coll]
+(defn- has-ann? [node k v] (and (contains? node k) (= (get node k) v)))
+(defn ann-ir
+  ([node k v] (if (has-ann? node k v) node (assoc node k v)))
+  ([node k1 v1 k2 v2]
+   (if (and (has-ann? node k1 v1) (has-ann? node k2 v2)) node (assoc node k1 v1 k2 v2)))
+  ([node k1 v1 k2 v2 k3 v3]
+   (if (and (has-ann? node k1 v1) (has-ann? node k2 v2) (has-ann? node k3 v3))
+     node
+     (assoc node k1 v1 k2 v2 k3 v3))))
+
+;; NEW, a vector rebuilt from ORIG's elements (or (f r) over each R of RS): ORIG
+;; itself when every element is identical to ORIG's at the same index.
+(defn keep-mapped
+  ([orig new] (keep-mapped orig new nil))
+  ([orig rs f]
+   (let [n (count rs)]
+     (if (and (= n (count orig))
+              (loop [i 0]
+                (cond (= i n) true
+                      (identical? (nth orig i) (if f (f (nth rs i)) (nth rs i))) (recur (inc i))
+                      :else false)))
+       orig
+       (if f
+         (loop [i 0 out []] (if (= i n) out (recur (inc i) (conj out (f (nth rs i))))))
+         rs)))))
+
+(defn mapv-ir [f coll]
   (let [n (count coll)]
     (loop [i 0 out nil]
       (if (>= i n)
@@ -414,12 +457,30 @@
    :host-new [[:args :nodes]]
    :try [[:body :node] [:catch-body :opt] [:finally :opt]]})
 
+;; A two-element vector (a map literal's [k v], a let's [name init]) with its
+;; slots set to A and B: the vector itself when both are already there.
+(defn keep-pair [pr a b]
+  (if (and (identical? a (nth pr 0)) (identical? b (nth pr 1))) pr [a b]))
+
+;; NEW, [name init] pairs rebuilt from ORIG's: ORIG itself when every pair is
+;; unchanged, and each unchanged pair kept when some other one is not.
+(defn keep-bindings [orig new]
+  (let [n (count new)]
+    (keep-mapped orig
+                 (if (= n (count orig))
+                   (loop [i 0 out []]
+                     (if (= i n)
+                       out
+                       (let [b (nth new i)]
+                         (recur (inc i) (conj out (keep-pair (nth orig i) (nth b 0) (nth b 1)))))))
+                   new))))
+
 ;; f over one child position of the given shape (see ir-child-layout).
 (defn- map-ir-child [f shape v]
   (cond
     (= shape :nodes) (mapv-ir f v)
-    (= shape :pairs) (mapv-ir (fn [pr] [(f (nth pr 0)) (f (nth pr 1))]) v)
-    (= shape :bindings) (mapv-ir (fn [b] [(nth b 0) (f (nth b 1))]) v)
+    (= shape :pairs) (mapv-ir (fn [pr] (keep-pair pr (f (nth pr 0)) (f (nth pr 1)))) v)
+    (= shape :bindings) (mapv-ir (fn [b] (keep-pair b (nth b 0) (f (nth b 1)))) v)
     (= shape :arities) (mapv-ir (fn [a] (assoc-ir a [:body (f (get a :body))])) v)
     :else (f v)))
 

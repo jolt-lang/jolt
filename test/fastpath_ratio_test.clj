@@ -1140,6 +1140,22 @@
             (format "a File's print walks visit %d/%d pr-str, %d/%d readable, %d/%d str arms (want at most a quarter)"
                     a b c d e f)))
 
+  ;; var-eq: two vars are equal when they name the same var. Without its own
+  ;; clause in jolt=2 an unequal pair
+  ;; fell through jolt=2's fast paths into the eq-arm walk, one predicate call
+  ;; per registered arm, and every binding frame is a map keyed by vars, so a
+  ;; (binding [...]) paid that per pair of vars it bound and a dynamic read paid
+  ;; it per frame it looked through. The reference is two unequal keywords,
+  ;; which always answered at once.
+  (let [va #'clojure.core/*print-length* vb #'clojure.core/*print-level*
+        ka :print-length kb :print-level]
+    (judge! "var-eq"
+            #(dotimes [_ 200000] (= ka kb))
+            #(dotimes [_ 200000] (= va vb))
+            ;; 4.2 after: the clause still compares two ns and two name strings
+            ;; behind the earlier type tests; 44 without it
+            8.0))
+
   (.delete (java.io.File. src-path))
   (.delete (java.io.File. data-path))
   (doseq [p small-paths] (.delete (java.io.File. p)))

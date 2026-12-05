@@ -572,7 +572,29 @@
    ;; two classes, and a class against a base scalar either way (jolt=2's class
    ;; clauses). Built once class-model.ss has installed the predicate; the arms
    ;; registered before that are checked by the dispatch-caches unit row.
-   (class-value-eq-probes)))
+   (class-value-eq-probes)
+   ;; two vars (jolt=2's var clause), once rt.ss has installed the predicate
+   (var-value-eq-probes)))
+;; Is x a var? #f until rt.ss, which defines var cells after this file, installs
+;; var-cell? and the ns/name equality (vars.ss's rule) here
+;; (jolt-var-value-install!), with two cells for the probes, so jolt=2 answers
+;; a pair of vars ahead of its arm walk. Arms that registered before the install
+;; are checked against the new probes then.
+(define jolt-var-value? (lambda (x) #f))
+(define jolt-var=? (lambda (a b) #f))
+(define jolt-var-probe-values '())
+(define (var-value-eq-probes)
+  (let ((vs jolt-var-probe-values))
+    (if (null? vs) '() (list (cons (car vs) (cadr vs))))))
+(define (jolt-var-value-install! pred same? a b)
+  (set! jolt-var-probe-values (list a b))
+  (set! jolt-var=? same?)
+  (set! jolt-var-value? pred)
+  (for-each (lambda (arm)
+              (reject-fast-type-claim! 'jolt-var-value-install!
+                                       (lambda (p) ((car arm) (car p) (cdr p)))
+                                       (var-value-eq-probes) "the jolt=2 var clause"))
+            jolt-eq-arms))
 (define (class-value-eq-probes)
   (let ((cs jolt-class-probe-values))
     (if (null? cs)
@@ -705,6 +727,12 @@
         ;; EQUAL case); answering the unequal case here keeps a fn-keyed map's
         ;; bucket scan off the arm walk. The pair is in eq-fast-probes.
         ((and (procedure? a) (procedure? b)) #f)
+        ;; two vars: the same ns and name (vars.ss). Every binding frame is a
+        ;; map keyed by vars, so without this an unequal pair paid the arm walk
+        ;; in every (binding ...) and in every frame a dynamic read looked
+        ;; through (44x a keyword compare). The pair is in eq-fast-probes once
+        ;; rt.ss installs the predicate.
+        ((and (jolt-var-value? a) (jolt-var-value? b)) (jolt-var=? a b))
         ;; two deftype/record values: the record arm's own decision, answered
         ;; ahead of the walk it sat at the end of (records-coll.ss jrec-equiv=?,
         ;; loads later — runtime forward ref). The pair is in eq-fast-probes.

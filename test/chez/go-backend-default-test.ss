@@ -92,12 +92,11 @@
 
 ;; --- 5. no report for compute --------------------------------------------------------
 (printf "\n== 5. a busy fiber is not a pinned one ==\n")
-;; One carrier per processor for this section. The sampler reads a carrier's
-;; switch count, and a carrier the OS has descheduled stops counting just as a
-;; pinned one does: with more carriers than CPUs (the default pool's floor of 8
-;; on a 4-vCPU runner), 2x that many spinners left one off-CPU past the
-;; threshold and 5a failed every run. Busy vs pinned is only decidable here
-;; when every carrier can be running at once.
+;; One carrier per processor for this section. A carrier the OS has descheduled
+;; stops counting just as a pinned one does; the sampler tells them apart by the
+;; thread's CPU time over the stall (section 6), but where it cannot ask the OS
+;; (Windows) it falls back to the stall alone, and there more carriers than CPUs
+;; would leave one off-CPU past the threshold.
 (jolt-fiber-pool-reset!)
 (jolt-fiber-carrier-count-set! (jolt-available-processors))
 (set! ncarriers (jolt-available-processors))
@@ -111,6 +110,60 @@
 (for-each jolt-async-take busy)
 (pause 300)
 (ok "5a. preempted compute was never reported" (null? reports))
+
+;; --- 6. pinned, starved, or collecting -------------------------------------------
+;; A stalled switch counter has three causes: a call blocking the carrier's OS
+;; thread (pinned), the OS not running the thread at all (starved, on a loaded
+;; machine), or a collection stopping every thread. Only the first is reported.
+;; The verdict reads the thread's OS state and its CPU time over the stall, and
+;; leaves the collector's time out of the stall.
+(printf "\n== 6. pinned, starved, or collecting ==\n")
+;; (jolt-fiber-pinned-verdict held-ms gc-ms os-state cpu-ms span-ms threshold)
+(ok "6a. blocked in the kernel past the threshold is pinned"
+    (jolt-fiber-pinned-verdict 200 0 'blocked 0 150 150))
+(ok "6b. runnable and running is pinned (a computing call that never yields)"
+    (jolt-fiber-pinned-verdict 200 0 'runnable 140 150 150))
+(ok "6c. runnable with no CPU time is starved, not pinned"
+    (not (jolt-fiber-pinned-verdict 200 0 'runnable 3 150 150)))
+(ok "6d. a stall the collector accounts for is not pinned"
+    (not (jolt-fiber-pinned-verdict 200 120 'blocked 0 150 150)))
+(ok "6e. an OS that cannot be asked keeps the old answer"
+    (jolt-fiber-pinned-verdict 200 0 #f #f 150 150))
+(ok "6f. under the threshold is never pinned"
+    (not (jolt-fiber-pinned-verdict 100 0 'blocked 0 80 150)))
+
+;; the probe itself, against a thread in a known state
+(if (memq (sa-os-family) '(macos linux))
+    (let* ((handle #f) (mu (make-mutex)) (cv (make-condition)) (stop? #f))
+      (define (probe-of thunk)
+        (set! handle #f)
+        (fork-thread (lambda ()
+                       (with-mutex mu (set! handle (jolt-os-thread-handle)) (condition-broadcast cv))
+                       (thunk)))
+        (with-mutex mu (let loop () (unless handle (condition-wait cv mu) (loop))))
+        (pause 100)
+        handle)
+      (let ((h (probe-of (lambda () (pause 600)))))
+        (let-values (((st cpu) (jolt-os-thread-probe h)))
+          (ok (format "6g. a sleeping thread reads blocked (~s)" st) (eq? st 'blocked))))
+      (let ((h (probe-of (lambda () (let loop () (unless stop? (loop)))))))
+        (let-values (((st0 cpu0) (jolt-os-thread-probe h)))
+          (pause 200)
+          (let-values (((st1 cpu1) (jolt-os-thread-probe h)))
+            (set! stop? #t)
+            (ok (format "6h. a spinning thread reads runnable (~s)" st1) (eq? st1 'runnable))
+            (ok (format "6i. and its CPU time advances (~s -> ~s ms)" cpu0 cpu1)
+                (and cpu0 cpu1 (> (- cpu1 cpu0) 50)))))))
+    (printf "  skip 6g-6i (no thread probe on ~a)\n" (sa-os-family)))
+
+;; a reset pool of the same size gets fresh sampler state, not the old pool's
+(let* ((st1 (jolt-fiber-watchdog-sample! #f 150))
+       (old (car st1)))
+  (jolt-fiber-pool-reset!)
+  (jolt-fiber-ensure-carriers!)
+  (let ((st2 (jolt-fiber-watchdog-sample! st1 150)))
+    (ok "6j. sampler state follows the pool, not its size"
+        (and (eq? (car st2) jolt-fiber-carriers) (not (eq? (car st2) old))))))
 
 (printf "\ngo-backend-default-test: ~a checks, ~a failure(s)\n" total fails)
 (if (= fails 0)
