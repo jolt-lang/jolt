@@ -1432,6 +1432,28 @@
     "-Sforce"   (apply -main more)
     "-Sthreads" (apply -main (rest more))))
 
+(defn- run-other
+  "Runs CMD that no built-in command or main option names: a deps.edn alias
+  option, a file, or else a task."
+  [cmd more]
+  (cond
+    (str/starts-with? cmd "-M") (cmd-M cmd more)
+    (str/starts-with? cmd "-A") (cmd-A cmd more)
+    (str/starts-with? cmd "-X") (cmd-X cmd more)
+    (str/starts-with? cmd "-T") (cmd-T cmd more)
+    ;; An -S option jolt doesn't have. Falling through would report it as an
+    ;; unknown task, which reads like a typo in the deps.edn rather than an
+    ;; option this CLI doesn't carry.
+    (str/starts-with? cmd "-S")
+    (throw (ex-info (str "unsupported option: " cmd " (jolt has -Sdeps, -Scp, -Spath,"
+                         " -Stree, -Strace, -Sdescribe, -Srepro, -Sverbose,"
+                         " -Sforce, -Sthreads)")
+                    {:option cmd}))
+    ;; a bare FILE (or "-" for stdin) runs it, `run` optional — like bb; a
+    ;; non-file token falls through to a bb.edn/deps.edn :tasks lookup.
+    (run-file-arg? cmd) (cmd-run (cons cmd more))
+    :else (run-task cmd more false)))
+
 (defn- run-command
   "Runs CMD: a built-in command, a main option, a file, or else a task."
   [cmd more]
@@ -1465,23 +1487,7 @@
         (eval-expr-string "-" more false))
     "-m"           (cmd-run (cons "-m" more))
     ("-f" "--file") (cmd-run (cons cmd more))
-    (cond
-      (str/starts-with? cmd "-M") (cmd-M cmd more)
-      (str/starts-with? cmd "-A") (cmd-A cmd more)
-      (str/starts-with? cmd "-X") (cmd-X cmd more)
-      (str/starts-with? cmd "-T") (cmd-T cmd more)
-      ;; An -S option jolt doesn't have. Falling through would report it as an
-      ;; unknown task, which reads like a typo in the deps.edn rather than an
-      ;; option this CLI doesn't carry.
-      (str/starts-with? cmd "-S")
-      (throw (ex-info (str "unsupported option: " cmd " (jolt has -Sdeps, -Scp, -Spath,"
-                           " -Stree, -Strace, -Sdescribe, -Srepro, -Sverbose,"
-                           " -Sforce, -Sthreads)")
-                      {:option cmd}))
-      ;; a bare FILE (or "-" for stdin) runs it, `run` optional — like bb; a
-      ;; non-file token falls through to a bb.edn/deps.edn :tasks lookup.
-      (run-file-arg? cmd) (cmd-run (cons cmd more))
-      :else (run-task cmd more false))))
+    (run-other cmd more)))
 
 (defn -main [& args]
   (let [[cmd & more] args]

@@ -3465,10 +3465,14 @@
 (define (fc-map self mode position size)
   (when (> (jnum->exact size) 2147483647)
     (throw-jvm 'IllegalArgumentException "Size exceeds Integer.MAX_VALUE"))
-  (fc-ensure-open! self)
+  ;; the mode is checked before open, as map's requireNonNull comes before
+  ;; mapInternal's ensureOpen
   (let ((kind (map-mode-sym mode)) (pos (jnum->exact position)) (size (jnum->exact size)))
+    (fc-ensure-open! self)
     (when (< pos 0) (throw-jvm 'IllegalArgumentException "Negative position"))
     (when (< size 0) (throw-jvm 'IllegalArgumentException "Negative size"))
+    (when (> (+ pos size) 9223372036854775807)
+      (throw-jvm 'IllegalArgumentException "Position + size overflow"))
     (when (and (not (eq? kind 'read-only)) (not (fc-writable? self)))
       (throw-jvm 'java.nio.channels.NonWritableChannelException jolt-nil))
     (unless (fc-readable? self) (throw-jvm 'java.nio.channels.NonReadableChannelException jolt-nil))

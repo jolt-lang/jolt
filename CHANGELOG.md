@@ -14,6 +14,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   runner like the x86_64 one, and the install script picks it on an arm64
   Linux machine.
 
+- **`FileChannel.map`.** READ_ONLY, READ_WRITE and PRIVATE mappings through
+  mmap (MapViewOfFile on Windows), with MappedByteBuffer's force, load and
+  isLoaded. A READ_WRITE map past the end extends the file, the argument
+  checks and messages are the JDK's, and a mapping is unmapped once no buffer
+  over it is left, so mapping in a loop doesn't run out of address space.
+
+- **`WatchService`.** `FileSystem.newWatchService`, `Path.register`, WatchKey,
+  WatchEvent, StandardWatchEventKinds and the SensitivityWatchEventModifier
+  values, as the JDK's PollingWatchService: each registered directory is
+  listed every 2 seconds (or 10 or 30), and events coalesce and overflow at
+  512 as there. take and poll end on an interrupt or a close.
+
 - **`jolt watch`.** `jolt watch -m NS`, `jolt watch FILE`, or a bare
   `jolt watch` for a REPL, runs the program and reloads each project
   namespace whose source changes, with the ones that depend on it, through
