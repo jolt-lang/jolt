@@ -1714,6 +1714,9 @@
 (defn- emit-load-time-value [node]
   (hoist-load-time
    (binding [*const-pool* nil
+             ;; it runs as the unit loads: a line reads the unit's base directly
+             jolt.backend-scheme.hoist/*line-pool* nil
+             session/*in-fn?* false
              jolt.backend-scheme.hoist/*cache-cells* nil
              jolt.backend-scheme.hoist/*const-ids* nil
              literals/*quote-pool* nil
