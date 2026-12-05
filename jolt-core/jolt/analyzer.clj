@@ -148,9 +148,23 @@
 ;; A generated class's N, from where its form sits (file, line, column), so the
 ;; same source names the same class in every process and an AOT-cached form and
 ;; a fresh expansion never share one; a gensym for a form with no position.
+;;
+;; A form compiled on the runtime load path counts its lines from the line it
+;; starts on (jolt.host/emit-line-base; jolt.backend-scheme.session
+;; *unit-line-base*), so an edit above it does not rename its classes and its
+;; text, which the per-form compile cache is keyed by, stays the same. Every
+;; top-level form then starts at line 0, so its own class (:eval) also hashes
+;; the form, which the position no longer tells apart from its neighbours'.
+(defn- unit-line-base []
+  (let [b (jolt.host/emit-line-base)] (when (int? b) b)))
 (defn objx-pos-id [pos]
   (if (and pos (:line pos))
-    (+ 1000000000 (mod (hash [*file* (:line pos) (:column pos)]) 1000000000))
+    (let [b (unit-line-base)
+          l (if (and b (int? (:line pos))) (- (:line pos) b) (:line pos))
+          k (if (and b (contains? pos ::form-hash))
+              [*file* l (:column pos) (::form-hash pos)]
+              [*file* l (:column pos)])]
+      (+ 1000000000 (mod (hash k) 1000000000)))
     (name (gensym ""))))
 ;; The class name a path spells: its root -- a namespace, munged, or a type's
 ;; class -- then each class's simple name, munged with . as _DOT_.
@@ -168,7 +182,9 @@
     (apply str (if (map? root) (:class root) (munge (str root)))
            (map objx-seg-name (rest path)))))
 (defn- top-eval-env [ctx form env]
-  (-> (dissoc env :top?) (assoc :objx [(compile-ns ctx) [:eval nil (form-position form)]])))
+  (let [pos (form-position form)
+        pos (if (and (map? pos) (unit-line-base)) (assoc pos ::form-hash (hash form)) pos)]
+    (-> (dissoc env :top?) (assoc :objx [(compile-ns ctx) [:eval nil pos]]))))
 ;; The env a list form's handler analyzes its parts in: parts are expressions
 ;; unless the handler says otherwise from :here, this form's own context.
 (defn- child-env [ctx form env sf-name]
