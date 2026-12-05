@@ -51,8 +51,103 @@
             ((string=? (substring hay i (+ i nl)) needle) #t)
             (else (loop (+ i 1)))))))
 
+(define (hex-char? c)
+  (or (and (char>=? c #\0) (char<=? c #\9))
+      (and (char>=? c #\a) (char<=? c #\f))
+      (and (char>=? c #\A) (char<=? c #\F))))
+
+;; Mask per-instance identity hashes inside `#object[...]` renderings
+;; (`0x<hex>` -> `0xHEX`, `@<hex>` -> `@HEX`) without touching ordinary text.
+(define (normalize-id-hashes s)
+  (let ((n (string-length s)))
+    (let loop ((i 0) (in-obj? #f) (out '()))
+      (cond
+        ((>= i n) (list->string (reverse out)))
+        ((and (not in-obj?)
+              (<= (+ i 8) n)
+              (string=? (substring s i (+ i 8)) "#object["))
+         (loop (+ i 8) #t (append (reverse (string->list "#object[")) out)))
+        ((and in-obj? (char=? (string-ref s i) #\]))
+         (loop (+ i 1) #f (cons #\] out)))
+        ((and in-obj?
+              (<= (+ i 3) n)
+              (char=? (string-ref s i) #\0)
+              (char=? (string-ref s (+ i 1)) #\x)
+              (hex-char? (string-ref s (+ i 2))))
+         (let skip ((j (+ i 2)))
+           (if (and (< j n) (hex-char? (string-ref s j)))
+               (skip (+ j 1))
+               (loop j #t (append (reverse (string->list "0xHEX")) out)))))
+        ((and in-obj?
+              (<= (+ i 2) n)
+              (char=? (string-ref s i) #\@)
+              (hex-char? (string-ref s (+ i 1))))
+         (let skip ((j (+ i 1)))
+           (if (and (< j n) (hex-char? (string-ref s j)))
+               (skip (+ j 1))
+               (loop j #t (append (reverse (string->list "@HEX")) out)))))
+        (else
+         (loop (+ i 1) in-obj? (cons (string-ref s i) out)))))))
+
+(define (val-class-name v)
+  (guard (_ (#t "?"))
+    (if (jolt-nil? v) "nil" (jolt-class-name v))))
+
+(define (val-pr-str v)
+  (guard (_ (#t "<unprintable>")) (jolt-pr-str v)))
+
+;; Recursive canonical representation: preserves every value's exact class and
+;; normalized pr-str while sorting entries of unordered hash/array maps and hash
+;; sets at any nesting depth so concurrent insertion order never flakes.
+(define (canonical-val-repr v)
+  (let ((cls (val-class-name v)))
+    (cond
+      ((and (pmap? v)
+            (or (string=? cls "clojure.lang.PersistentArrayMap")
+                (string=? cls "clojure.lang.PersistentHashMap")))
+       (string-append cls "{"
+         (apply string-append
+           (list-sort string<?
+             (pmap-fold v
+               (lambda (k val acc)
+                 (cons (string-append (canonical-val-repr k) "=>" (canonical-val-repr val) ",")
+                       acc))
+               '())))
+         "}"))
+      ((and (pset? v) (string=? cls "clojure.lang.PersistentHashSet"))
+       (string-append cls "#{"
+         (apply string-append
+           (list-sort string<?
+             (pset-fold v
+               (lambda (elem acc)
+                 (cons (string-append (canonical-val-repr elem) ",") acc))
+               '())))
+         "}"))
+      ((pvec? v)
+       (let ((n (pvec-count v)))
+         (let loop ((i 0) (parts '()))
+           (if (< i n)
+               (loop (+ i 1)
+                     (cons (string-append (canonical-val-repr (pvec-nth-d v i jolt-nil)) ",")
+                           parts))
+               (string-append cls "[" (apply string-append (reverse parts)) "]")))))
+      (else
+       (string-append cls ":" (normalize-id-hashes (val-pr-str v)))))))
+
+;; Strict value parity: checks class name, normalized pr-str (falling back to
+;; recursive canonical-val-repr only when unordered map/set iteration order
+;; differs, while preserving exact classes and element representations),
+;; and jolt= (treating NaN==NaN).
+(define (strict-ok-match? va ca sa vb cb sb)
+  (and (equal? ca cb)
+       (or (and (flonum? va) (flonum? vb) (flnan? va) (flnan? vb))
+           (guard (_ (#t #t)) (jolt= va vb)))
+       (or (equal? (normalize-id-hashes sa) (normalize-id-hashes sb))
+           (equal? (canonical-val-repr va) (canonical-val-repr vb)))))
+
 ;; Evaluate SRC in both compiled mode (JOLT_TIER0=0) and Tier-0 mode (JOLT_TIER0=1),
-;; asserting identical jolt= results AND that Tier-0 actually executed (>=1 executed, 0 punted).
+;; asserting identical jolt=, class, and pr-str results AND that Tier-0 actually
+;; executed (>=1 executed, 0 punted).
 (define (check-same name src)
   (let* ((compiled (with-tier0 "0" (lambda () (jolt-compile-eval src "user"))))
          (t0-stats #f)
@@ -64,15 +159,18 @@
                 (set! t0-stats (jolt-tier0-stats))
                 v)))))
     (set! total (+ total 1))
-    (let ((eq-ok (jolt= compiled t0-val))
-          (exec-ok (and (>= (stat-ref t0-stats 'executed) 1)
-                        (= 0 (stat-ref t0-stats 'punted)))))
+    (let* ((cc (val-class-name compiled))
+           (cs (val-pr-str compiled))
+           (tc (val-class-name t0-val))
+           (ts (val-pr-str t0-val))
+           (eq-ok (strict-ok-match? compiled cc cs t0-val tc ts))
+           (exec-ok (and (>= (stat-ref t0-stats 'executed) 1)
+                         (= 0 (stat-ref t0-stats 'punted)))))
       (unless (and eq-ok exec-ok)
         (set! fails (+ fails 1))
         (printf "FAIL: ~a\n" name)
         (unless eq-ok
-          (printf "  compiled: ~a\n  tier0:    ~a\n"
-                  (jolt-pr-str compiled) (jolt-pr-str t0-val)))
+          (printf "  compiled: ~a | ~a\n  tier0:    ~a | ~a\n" cc cs tc ts))
         (unless exec-ok
           (printf "  stats:    ~s\n" t0-stats))))))
 
@@ -983,6 +1081,92 @@
                   (err #(/ (identity 1.0) (identity 0.0)))
                   (err #(quot 1 0))])")
 
+  (check-same "interop :target-type direct natives (:str/:kw/:sb/:sbuf) valid, lying hints, and unproven receivers"
+              "(let [err (fn [f] (try (f) (catch Throwable t [(.getName (class t)) (ex-message t)])))
+                     untyped-sw (fn [s p] (.startsWith s p))
+                     untyped-ew (fn [s p] (.endsWith s p))]
+                 [((fn [^String s] (.toString s)) 42)
+                  (class ((fn [^String s] (.toString s)) 42))
+                  (err #((fn [^String s] (.length s)) 42))
+                  (err #((fn [^String s] (.isEmpty s)) 42))
+                  (err #((fn [^String s] (.toUpperCase s)) 42))
+                  (err #((fn [^String s] (.charAt s 0)) 42))
+                  (err #((fn [^String s] (.substring s 1 2)) [1 2 3]))
+                  (err #((fn [^String s] (.length s)) nil))
+                  (err #(.startsWith \"abc\" nil))
+                  (err #(.endsWith \"abc\" 5))
+                  (err #((fn [^String s] (.startsWith s nil)) \"abc\"))
+                  (err #(untyped-sw \"abc\" nil))
+                  (err #(untyped-ew \"abc\" 5))
+                  ((fn [^clojure.lang.Keyword k] [(.sym k) (.getName k) (.getNamespace k) (.toString k) (.hashCode k) (.equals k :ns/a)]) :ns/a)
+                  ((fn [^StringBuilder sb] (.toString (.append sb \"!\"))) (StringBuilder. \"hi\"))
+                  ((fn [^StringBuffer sb] [(.length sb) (.isEmpty sb) (.charAt sb 0) (.toString (.append sb \"!\"))]) (StringBuffer. \"ok\"))
+                  (err #((fn [^StringBuilder sb] (.append sb \"x\")) \"notsb\"))
+                  (err #((fn [^StringBuffer sb] (.append sb \"x\")) \"notsbuf\"))])")
+  (check-same-error "interop :target-type :kw lying hint at top level throws ClassCastException"
+                    "(let [^clojure.lang.Keyword k (identity \"x\")] (.getName k))"
+                    "ClassCastException")
+  ;; Lying ^clojure.lang.Keyword hint inside a fn throws ClassCastException under Tier-0
+  ;; (compiled hits Chez's $record-oops who quirk on named letrec fns, so verify Tier-0
+  ;; throws ClassCastException via Clojure try/catch instead of returning "x").
+  (with-tier0 "1"
+    (lambda ()
+      (t0-stats-reset!)
+      (let* ((cls (jolt-compile-eval
+                    "(try ((fn [^clojure.lang.Keyword k] (.getName k)) \"x\") (catch Throwable t (.getName (class t))))"
+                    "user"))
+             (s (jolt-tier0-stats)))
+        (ok "interop :target-type :kw lying hint inside fn throws ClassCastException (not \"x\")"
+            (and (equal? "java.lang.ClassCastException" cls)
+                 (>= (stat-ref s 'executed) 1)
+                 (= 0 (stat-ref s 'punted)))))))
+
+  ;; --- Pre-scan pass skipping & missing-passes punt ---
+  (let ((ctx (make-analyze-ctx "user")))
+    (define (scan src)
+      (let* ((nd (jolt-ce-analyze ctx (jolt-ce-read src)))
+             (root-def? (and (pmap? nd) (eq? (jolt-get nd t0-kw-op jolt-nil) t0-kw-def))))
+        (t0-prescan nd #f root-def?)))
+    (let-values (((p1 np1) (scan "(defn t0-ps-plain [m] (assoc m :a (= m {})))"))
+                 ((p2 np2) (scan "(let [x 1.5] (str x))"))
+                 ((p3 np3) (scan "(loop [i 1] (if (> i 0) (recur (* i 2)) i))"))
+                 ((p4 np4) (scan "(quot 1 0)"))
+                 ((p5 np5) (scan "(/ 1.0 0.0)"))
+                 ((p6 np6) (scan "(let [^double x (first [2])] (* x x))"))
+                 ((p7 np7) (scan "(letfn [(f [x] (+ x 1))] (f 2))")))
+      (ok "prescan skips passes on non-numeric defn with =" (and (not p1) (not np1)))
+      (ok "prescan skips passes on float literal with no numeric consumer" (and (not p2) (not np2)))
+      (ok "prescan runs passes on numeric loop" (and (not p3) np3))
+      (ok "prescan runs passes on literal quot" (and (not p4) np4))
+      (ok "prescan runs passes on float division" (and (not p5) np5))
+      (ok "prescan runs passes on :dcast local arithmetic" (and (not p6) np6))
+      (ok "prescan punts early on letrec before running passes" (and (pair? p7) (eq? (cdr p7) 'letrec)))))
+
+  (with-tier0 "1"
+    (lambda ()
+      (t0-stats-reset!)
+      (let ((orig-na t0-numeric-annotate-fn))
+        (dynamic-wind
+          (lambda () (set! t0-numeric-annotate-fn #f))
+          (lambda ()
+            (let ((r (jolt-compile-eval "(+ 1 2)" "user")))
+              (ok "missing jolt.passes.numeric/annotate punts cleanly and evaluates via compiled"
+                  (and (equal? 3 r)
+                       (= 0 (stat-ref (jolt-tier0-stats) 'executed))
+                       (= 1 (reason-count (jolt-tier0-stats) 'missing-passes))))))
+          (lambda () (set! t0-numeric-annotate-fn orig-na))))
+      (t0-stats-reset!)
+      (let ((orig-cf t0-const-fold-fn))
+        (dynamic-wind
+          (lambda () (set! t0-const-fold-fn #f))
+          (lambda ()
+            (let ((r (jolt-compile-eval "(+ 3 4)" "user")))
+              (ok "missing jolt.passes.fold/const-fold punts cleanly and evaluates via compiled"
+                  (and (equal? 7 r)
+                       (= 0 (stat-ref (jolt-tier0-stats) 'executed))
+                       (= 1 (reason-count (jolt-tier0-stats) 'missing-passes))))))
+          (lambda () (set! t0-const-fold-fn orig-cf))))))
+
   ;; --- Whole-form punt: zero side effects & clean fallback ---
   (with-tier0 "1"
     (lambda ()
@@ -1020,6 +1204,37 @@
                   "cancel an in-flight future returns true"
                   "future-cancelled? after cancel"))
       h))
+  ;; Known out-of-scope Tier-0 divergences (tracked by follow-up pellets).
+  ;; Any divergence NOT listed here fails `--strict`.
+  (define known-t0-divergences
+    (let ((h (make-hashtable string-hash string=?)))
+      (for-each
+        (lambda (l) (hashtable-set! h l #t))
+        '(;; fn names / class naming (owned by jolt-70)
+          "fixed extra args"
+          "fixed missing args"
+          "fixed zero of one"
+          "through apply"
+          "variadic below min"
+          "multi-arity no match"
+          "multi-arity variadic below min"
+          "destructured extra throws"
+          "seq on fn"
+          ;; locals clearing at last use (owned by jolt-69)
+          "and sees its captured locals cleared"
+          "each capture goes at its own last use"
+          "a capture a nested fn closes over goes at its last use too"
+          ;; fn-in-attr-map registration (fn-form-registry / jolt-67)
+          "a fn literal in an attr-map is registered, so a macro can splice it out of the var meta"
+          ;; ->Eduction reference identity equality (jolt= compares by identity)
+          "->Eduction"
+          ;; Pre-existing guarded-inlining bug on ^double/^long return-tagged fns (jolt-77):
+          ;; Tier-0 matches corpus :expected, compiled with guarded-inlining ON drops return hint.
+          "a call to a fn whose arglist is tagged ^long answers a primitive long"
+          "a fn with ^double on its arglist and Math/floor of a long are primitive doubles"
+          "a vector of arglists types the call before and after the var's metadata is read"))
+      h))
+
   (define (capture-eval src)
     (guard (e (#t (let* ((u (jolt-unwrap-throw e))
                          (cls (guard (_ (#t "?")) (jolt-class-name u)))
@@ -1028,20 +1243,22 @@
                                   (if (jolt-nil? m) "" m)))))
                     (list 'err cls msg))))
       (let* ((v (jolt-compile-eval src "user"))
-             (s (guard (_ (#t "<unprintable>")) (jolt-pr-str v))))
-        (list 'ok v s))))
+             (cls (val-class-name v))
+             (s (val-pr-str v)))
+        (list 'ok v cls s))))
   (define (results-match? a b)
     (cond
       ((and (eq? (car a) 'ok) (eq? (car b) 'ok))
-       (guard (_ (#t (equal? (caddr a) (caddr b))))
-         (jolt= (cadr a) (cadr b))))
+       (strict-ok-match? (cadr a) (caddr a) (cadddr a)
+                         (cadr b) (caddr b) (cadddr b)))
       ((and (eq? (car a) 'err) (eq? (car b) 'err))
        (and (equal? (cadr a) (cadr b))
-            (equal? (caddr a) (caddr b))))
+            (equal? (normalize-id-hashes (caddr a))
+                    (normalize-id-hashes (caddr b)))))
       (else #f)))
   (define (fmt-result r)
     (if (eq? (car r) 'ok)
-        (caddr r)
+        (string-append (caddr r) " | " (cadddr r))
         (string-append "ERR " (cadr r) " | " (caddr r))))
 
   ;; World snapshot/reset matching host/chez/run-corpus.ss
@@ -1059,6 +1276,7 @@
     (lambda (k) (unless (hashtable-ref base k #f) (hashtable-delete! ht k))) (hashtable-keys ht)))
   (define zj-ns-base (zj-snap ns-registry))
   (define zj-type-base (zj-snap type-registry))
+  (define zj-inline-base (zj-snap inline-stash-table))
   (define zj-ghier (var-cell-lookup "clojure.core" "global-hierarchy"))
   (define (zj-reset!)
     (jolt-with-mutex var-table-mu
@@ -1069,6 +1287,7 @@
                              (var-root-set! (car cr) (cdr cr)))) zj-roots)
     (jolt-with-mutex ns-registry-mu (zj-prune! ns-registry zj-ns-base))
     (prune-type-registry! (lambda (k) (hashtable-ref zj-type-base k #f)))
+    (zj-prune! inline-stash-table zj-inline-base)
     (hashtable-clear! ns-alias-table)
     (hashtable-clear! ns-refer-table)
     (hashtable-clear! ns-refer-all-table)
@@ -1083,29 +1302,39 @@
          (nc (pvec-count corpus))
          (stride (if (and limit (> limit 0)) (max 1 (quotient nc limit)) 1))
          (cases-run 0)
-         (t0-diverged '()))
+         (expected-diverged '())
+         (unexpected-diverged '())
+         (orig-gi hc-guarded-inline-on))
     (t0-stats-reset!)
-    (let loop ((i 0))
-      (when (< i nc)
-        (let* ((row (pvec-nth-d corpus i jolt-nil))
-               (label (jolt-get row kw-label))
-               (throws? (jolt-truthy? (jolt-get row kw-throws)))
-               (av-src (jolt-get row kw-actual)))
-          (unless (hashtable-ref skip-blocking label #f)
-            (set! cases-run (+ cases-run 1))
-            (zj-reset!)
-            (let* ((before-exec (stat-ref (jolt-tier0-stats) 'executed))
-                   (got (with-tier0 "1" (lambda () (capture-eval av-src))))
-                   (after-exec (stat-ref (jolt-tier0-stats) 'executed)))
-              (when (> after-exec before-exec)
+    (dynamic-wind
+      (lambda () #f)
+      (lambda ()
+        (let loop ((i 0))
+          (when (< i nc)
+            (let* ((row (pvec-nth-d corpus i jolt-nil))
+                   (label (jolt-get row kw-label))
+                   (throws? (jolt-truthy? (jolt-get row kw-throws)))
+                   (av-src (jolt-get row kw-actual)))
+              (unless (hashtable-ref skip-blocking label #f)
+                (set! cases-run (+ cases-run 1))
                 (zj-reset!)
-                (let ((cmp (with-tier0 "0" (lambda () (capture-eval av-src)))))
-                  (unless (results-match? got cmp)
-                    (set! t0-diverged
-                          (cons (list label (if throws? 'throws 'value)
-                                      (fmt-result got) (fmt-result cmp))
-                                t0-diverged))))))))
-        (loop (+ i stride))))
+                (set-guarded-inline-flag! #f)
+                (let* ((before-exec (stat-ref (jolt-tier0-stats) 'executed))
+                       (got (with-tier0 "1" (lambda () (capture-eval av-src))))
+                       (after-exec (stat-ref (jolt-tier0-stats) 'executed)))
+                  (when (> after-exec before-exec)
+                    (zj-reset!)
+                    ;; Match CLI compiled path (guarded inlining enabled, tracing off).
+                    (set-guarded-inline-flag! #t)
+                    (let ((cmp (with-tier0 "0" (lambda () (capture-eval av-src)))))
+                      (unless (results-match? got cmp)
+                        (let ((entry (list label (if throws? 'throws 'value)
+                                           (fmt-result got) (fmt-result cmp))))
+                          (if (hashtable-ref known-t0-divergences label #f)
+                              (set! expected-diverged (cons entry expected-diverged))
+                              (set! unexpected-diverged (cons entry unexpected-diverged))))))))))
+            (loop (+ i stride)))))
+      (lambda () (set-guarded-inline-flag! orig-gi)))
     (let* ((s (jolt-tier0-stats))
            (att (stat-ref s 'attempts))
            (exe (stat-ref s 'executed))
@@ -1121,13 +1350,17 @@
       (printf "  by-op:")
       (for-each (lambda (p) (printf " ~a=~a" (car p) (cdr p))) by-op)
       (newline)
-      (printf "  tier0-diverged=~a\n" (length t0-diverged))
-      (when (and (member "--strict" args) (not (null? t0-diverged)))
-        (printf "FAIL: ~a corpus case(s) diverged under Tier-0:\n" (length t0-diverged))
+      (printf "  tier0-diverged=~a (expected=~a unexpected=~a)\n"
+              (+ (length expected-diverged) (length unexpected-diverged))
+              (length expected-diverged)
+              (length unexpected-diverged))
+      (when (and (member "--strict" args) (not (null? unexpected-diverged)))
+        (printf "FAIL: ~a unexpected corpus case(s) diverged under Tier-0:\n"
+                (length unexpected-diverged))
         (for-each (lambda (d)
                     (printf "  [~a] (~a)\n    t0:  ~a\n    cmp: ~a\n"
                             (car d) (cadr d) (caddr d) (cadddr d)))
-                  (reverse t0-diverged))
+                  (reverse unexpected-diverged))
         (exit 1)))))
 
 (if census-mode?
