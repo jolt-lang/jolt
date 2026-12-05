@@ -369,7 +369,7 @@
             (if force? (jolt-seq cr) cr))
         (if (fx>=? i1 (pvec-count v))
             jolt-nil
-            (make-cseqv (pvec-nth-d v i1 jolt-nil) #f (cseq-kind s) jolt-nil v i1 #f)))))
+            (make-cseqv (pvec-nth-in-range v i1) #f (cseq-kind s) jolt-nil v i1 #f)))))
 ;; An array's own seq (natives-array.ss arr->seq) is a cell of one of the
 ;; sk-array-cells kinds above, and its head is the ARRAY, not an element: first
 ;; reads the array at the cell's index (the array's length less the cell's
@@ -1087,8 +1087,17 @@
               (if (empty-list-t? acc)
                   (make-cseqn (seq-first s) jolt-nil sk-list jolt-nil 1)
                   (make-cseqn (seq-first s) acc sk-list jolt-nil (fx+ (cseqn-cnt acc) 1)))))))
-(define (jolt-last coll) (let loop ((s (jolt-seq coll)) (last jolt-nil))
-                           (if (jolt-nil? s) last (loop (jolt-seq (seq-more s)) (seq-first s)))))
+(define (jolt-last coll)
+  (cond
+    ((pvec? coll)
+     (let ((n (pvec-cnt coll)))
+       (if (fx>? n 0) (pvec-nth-in-range coll (fx- n 1)) jolt-nil)))
+    ((and (cseqv? coll) (not (cseqv-crest coll)))
+     (let* ((v (cseqv-cvec coll)) (n (pvec-cnt v)))
+       (if (fx>? n (cseqv-ci coll)) (pvec-nth-in-range v (fx- n 1)) jolt-nil)))
+    (else
+     (let loop ((s (jolt-seq coll)) (last jolt-nil))
+       (if (jolt-nil? s) last (loop (jolt-seq (seq-more s)) (seq-first s)))))))
 ;; nth over a seq (walks; forces lazily). default? selects the 3-arg behavior.
 (define (seq-nth coll i default? d)
   (if (fx<? i 0) (if default? d (jolt-throw (jolt-host-throwable "java.lang.IndexOutOfBoundsException" jolt-nil)))
@@ -2092,7 +2101,7 @@
     ;; a map or a keyword as the fn -- (m k), (map :k xs) -- straight to the
     ;; lookup jolt-invoke-t1 and jolt-get would reach two calls later (#1713)
     ((pmap? f) (jolt-site-kept (pmap-fast-get f a jolt-nil)))
-    ((keyword-t? f) (jolt-site-kept (jolt-get a f)))
+    ((keyword-t? f) (if (pmap? a) (pmap-fast-get a f jolt-nil) (jolt-site-kept (jolt-get a f))))
     (else (jolt-site-kept (jolt-invoke-t1 f a)))))
 (define (jolt-invoke2 f a b)
   (cond

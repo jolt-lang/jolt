@@ -169,8 +169,38 @@
          v)))))
 
 ;; Function combinators (pure HOFs).
-(defn juxt [& fs]
-  (fn [& args] (mapv (fn [f] (apply f args)) fs)))
+;; Fixed arities matching JVM clojure.core/juxt so 1-3 fn juxtapositions and
+;; 0-3 arg calls avoid rest-seq, inner closure, mapv, transient, and apply.
+(defn juxt
+  ([f]
+   (fn
+     ([] [(f)])
+     ([x] [(f x)])
+     ([x y] [(f x y)])
+     ([x y z] [(f x y z)])
+     ([x y z & args] [(apply f x y z args)])))
+  ([f g]
+   (fn
+     ([] [(f) (g)])
+     ([x] [(f x) (g x)])
+     ([x y] [(f x y) (g x y)])
+     ([x y z] [(f x y z) (g x y z)])
+     ([x y z & args] [(apply f x y z args) (apply g x y z args)])))
+  ([f g h]
+   (fn
+     ([] [(f) (g) (h)])
+     ([x] [(f x) (g x) (h x)])
+     ([x y] [(f x y) (g x y) (h x y)])
+     ([x y z] [(f x y z) (g x y z) (h x y z)])
+     ([x y z & args] [(apply f x y z args) (apply g x y z args) (apply h x y z args)])))
+  ([f g h & fs]
+   (let [fs (cons f (cons g (cons h fs)))]
+     (fn
+       ([] (reduce (fn [acc f] (conj acc (f))) [] fs))
+       ([x] (reduce (fn [acc f] (conj acc (f x))) [] fs))
+       ([x y] (reduce (fn [acc f] (conj acc (f x y))) [] fs))
+       ([x y z] (reduce (fn [acc f] (conj acc (f x y z))) [] fs))
+       ([x y z & args] (reduce (fn [acc f] (conj acc (apply f x y z args))) [] fs))))))
 
 ;; The reference's every-pred and some-fn test predicates in a fixed order: for
 ;; the leading arities each predicate over every argument, (p1 x) (p1 y) (p2 x)

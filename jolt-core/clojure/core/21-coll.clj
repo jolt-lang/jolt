@@ -28,16 +28,13 @@
 ;; comparator compares KEYS and may be 3-way or a boolean predicate (the host
 ;; sort seam normalizes).
 (defn sort-by
-  ([keyfn coll] (sort-by keyfn compare coll))
+  ([keyfn coll] (jolt.host/sort-by keyfn compare coll))
   ([keyfn comp coll]
    ;; a collection is never a Comparator (the JVM cast would fail); catching it
    ;; here beats silently "sorting" through coll-as-fn lookups
    (when (coll? comp)
      (throw (new ClassCastException (str (class comp) " cannot be cast to java.util.Comparator"))))
-   ;; comp may be a reify/deftype Comparator, which is not IFn — route it through
-   ;; the shared comparator seam rather than invoking it directly.
-   (let [cf (__comparator-fn comp)]
-     (sort (fn [x y] (cf (keyfn x) (keyfn y))) coll))))
+   (jolt.host/sort-by keyfn comp coll)))
 
 ;; parse-uuid / random-uuid live in the host (natives-misc.ss) — a uuid is a Chez
 ;; record, not a tagged map, so post-prelude.ss re-asserts the native versions
