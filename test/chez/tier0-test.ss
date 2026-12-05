@@ -1121,26 +1121,226 @@
                  (>= (stat-ref s 'executed) 1)
                  (= 0 (stat-ref s 'punted)))))))
 
-  ;; --- Pre-scan pass skipping & missing-passes punt ---
+  ;; --- :letrec (`letfn*`) ---
+  (check-same "letfn*: empty bindings" "(letfn [] 42)")
+  (check-same "letfn*: single self-recursive fn"
+              "(letfn [(fact [n] (if (<= n 1) 1 (* n (fact (dec n)))))] (fact 6))")
+  (check-same "letfn*: 2-way mutual recursion (even?/odd?)"
+              "(letfn [(even? [n] (if (zero? n) true (odd? (dec n))))
+                      (odd? [n] (if (zero? n) false (even? (dec n))))]
+                 [(even? 0) (even? 1) (even? 10) (odd? 9) (odd? 10)])")
+  (check-same "letfn*: 3-way mutual recursion"
+              "(letfn [(a [n] (if (zero? n) :a (b (dec n))))
+                      (b [n] (if (zero? n) :b (c (dec n))))
+                      (c [n] (if (zero? n) :c (a (dec n))))]
+                 [(a 0) (a 1) (a 2) (a 3) (a 7)])")
+  (check-same "letfn*: >3 bindings (general else path)"
+              "(letfn [(f0 [n] (if (zero? n) :f0 (f1 (dec n))))
+                      (f1 [n] (if (zero? n) :f1 (f2 (dec n))))
+                      (f2 [n] (if (zero? n) :f2 (f3 (dec n))))
+                      (f3 [n] (if (zero? n) :f3 (f4 (dec n))))
+                      (f4 [n] (if (zero? n) :f4 (f0 (dec n))))]
+                 [(f0 4) (f0 5) (f0 8)])")
+  (check-same "letfn*: closures escaping letfn* (direct return & nested closure over sibling)"
+              "(let [f (letfn [(even? [n] (if (zero? n) true (odd? (dec n))))
+                              (odd? [n] (if (zero? n) false (even? (dec n))))]
+                         even?)
+                    mk (let [base 100]
+                         (letfn [(make-adder [x] (fn [y] (+ base (step x y))))
+                                 (step [a b] (+ a b))]
+                           make-adder))]
+                 [(f 12) (f 13) ((mk 20) 3)])")
+  (check-same "letfn*: recur inside letfn* fn (fixed, variadic, deep tail recursion)"
+              "(letfn [(sum-even [n acc]
+                        (if (zero? n)
+                          acc
+                          (if (odd? n)
+                            (step-odd n acc)
+                            (recur (- n 2) (+ acc n)))))
+                      (step-odd [n acc]
+                        (sum-even (dec n) acc))
+                      (sum-all [acc & more]
+                        (if more
+                          (recur (+ acc (first more)) (next more))
+                          acc))]
+                 [(sum-even 10 0) (sum-even 9 0) (sum-even 20000 0) (sum-all 0 1 2 3 4 5)])")
+  (check-same "letfn*: recur from letfn* body to enclosing loop"
+              "(loop [i 0 acc []]
+                 (letfn [(tag [x] (if (even? x) [:e x] [:o x]))]
+                   (if (< i 4)
+                     (recur (inc i) (conj acc (tag i)))
+                     acc)))")
+  (check-same "letfn*: inside loop allocates fresh boxes per iteration (no cross-iteration corruption)"
+              "(let [fns (loop [i 0 acc []]
+                          (if (< i 4)
+                            (let [k (* i 10)]
+                              (letfn [(get-k [] (helper))
+                                      (helper [] (+ k i))]
+                                (recur (inc i) (conj acc get-k))))
+                            acc))]
+                 (mapv #(%) fns))")
+  (check-same "letfn*: shadowing outer local and shadowing letfn binding with inner let/param"
+              "(let [f :outer]
+                 [(letfn [(f [x] (g x))
+                          (g [x] (let [f (+ x 1)] (+ f 10)))]
+                    (f 5))
+                  (letfn [(f [g] (+ g 1))
+                          (g [x] (f x))]
+                    (g 41))
+                  f])")
+  (check-same "letfn*: raw letfn* with anonymous self-referential fn and nested let in init"
+              "(letfn* [a (let [k 5] (fn [n] (if (zero? n) k (b (dec n)))))
+                       b (fn [n] (+ 1 (a n)))]
+                 (a 4))")
+
+  ;; --- :set-var (`set!`) ---
+  (check-same "set-var: set! on user ^:dynamic var inside binding and nested binding restoration"
+              "(let [r0 *t0-dyn-a*
+                    r1 (binding [*t0-dyn-a* :outer]
+                         (let [v1 (set! *t0-dyn-a* :mut-outer)
+                               inner (binding [*t0-dyn-a* :inner]
+                                       (let [v2 (set! *t0-dyn-a* :mut-inner)]
+                                         [v2 *t0-dyn-a*]))]
+                           [v1 inner *t0-dyn-a*]))
+                    r2 *t0-dyn-a*]
+                 [r0 r1 r2])")
+  (check-same "set-var: set! on *warn-on-reflection* inside binding and load-string"
+              "[(binding [*warn-on-reflection* false]
+                  (let [r (set! *warn-on-reflection* true)]
+                    [r *warn-on-reflection*]))
+                (load-string \"(let [r (set! *warn-on-reflection* true)] [r *warn-on-reflection*])\")
+                *warn-on-reflection*]")
+  (check-same-error "set-var: error on root-only ^:dynamic var without thread binding"
+                    "(set! *t0-dyn-a* :nope)"
+                    "IllegalStateException")
+  (jolt-compile-eval "(def t0-non-dyn-var 10)" "user")
+  (check-same-error "set-var: error on non-dynamic root-only var"
+                    "(set! t0-non-dyn-var 20)"
+                    "IllegalStateException")
+  (check-same-error "set-var: error from non-binding thread (future)"
+                    "(binding [*t0-dyn-a* :parent]
+                       @(future (set! *t0-dyn-a* :child)))"
+                    "IllegalStateException")
+
+  ;; --- :defmacro ---
+  (check-same "defmacro: defined and immediately invoked in next form (top-level do)"
+              "(do
+                 (defmacro t0-dm-inc [x] (list '+ x 1))
+                 (t0-dm-inc 41))")
+  (check-same "defmacro: return value matches compiled (nil)"
+              "(do (def t0-dm-ret-val (defmacro t0-dm-ret [x] x)) [t0-dm-ret-val (t0-dm-ret :ok)])")
+  (check-same "defmacro: macro expanding to (do ...) defines vars/macros visible immediately"
+              "(load-string \"(defmacro t0-dm-do [nm v] `(do (def ~nm ~v) (defmacro ~(symbol (str (name nm) \\\"-get\\\")) [] '~nm)))
+                             (t0-dm-do t0-dm-x 99)
+                             [(t0-dm-x-get) t0-dm-x]\")")
+  (check-same "defmacro: metadata (name ^meta, docstring, attr-map, trailing attr-map, evaluated meta-expr, :arglists, :macro)"
+              "(do
+                 (defmacro ^:t0-flag t0-dm-meta \"macro doc\" {:k (+ 1 2)}
+                   ([x] x)
+                   ([x y] (list '+ x y))
+                   {:trail :yes})
+                 (let [m (meta #'t0-dm-meta)]
+                   [(:macro m) (:t0-flag m) (:doc m) (:k m) (:trail m)
+                    (pr-str (:arglists m)) (t0-dm-meta 7) (t0-dm-meta 3 4)]))")
+  (check-same "defmacro: &form, &env, destructuring, and non-top-level (when true (defmacro ...))"
+              "(load-string \"(when true
+                               (defmacro t0-dm-env [{:keys [a b]}]
+                                 (list 'quote [(name (first &form)) (contains? &env 'local-x) a b])))
+                             (let [local-x 1]
+                               (t0-dm-env {:a 10 :b 20}))\")")
+
+  ;; --- :load-time-value & reify ---
+  (check-same "load-time-value: evaluated exactly once across repeated calls"
+              "(do
+                 (def t0-ltv-cnt (atom 0))
+                 (defn t0-ltv-fn []
+                   (jolt.host/load-time-value (swap! t0-ltv-cnt inc)))
+                 [(t0-ltv-fn) (t0-ltv-fn) (t0-ltv-fn) @t0-ltv-cnt])")
+  (check-same "load-time-value: multiple and nested LTVs evaluate once in order with own local slots"
+              "(do
+                 (def t0-ltv-log (atom []))
+                 (defn t0-ltv-multi [x]
+                   [x
+                    (jolt.host/load-time-value
+                      (let [a (swap! t0-ltv-log conj :first)]
+                        (count a)))
+                    (jolt.host/load-time-value
+                      (let [inner (jolt.host/load-time-value (do (swap! t0-ltv-log conj :inner) 10))]
+                        (swap! t0-ltv-log conj :outer)
+                        (+ inner 5)))])
+                 [(t0-ltv-multi :a) (t0-ltv-multi :b) @t0-ltv-log])")
+  (check-same "load-time-value: reify evaluated on Tier-0 shares one site shape across repeated calls"
+              "(do
+                 (defn t0-mk-reify [v]
+                   (reify T0Proto
+                     (t0-val [this] v)
+                     (t0-add4 [this a b c d] (+ v a b c d))))
+                 (let [r1 (t0-mk-reify 10)
+                       r2 (t0-mk-reify 20)]
+                   [(identical? (type r1) (type r2))
+                    (t0-val r1) (t0-val r2)
+                    (.t0-val r1) (t0-add4 r2 1 2 3 4)]))")
+
+  ;; --- :eval-site CompilerException bracketing ---
+  (jolt-compile-eval "(defn t0-boom [] (throw (ex-info \"site-boom\" {:ok true})))" "user")
+  (jolt-compile-eval "(defn t0-ok-num [] 1)" "user")
+  (jolt-compile-eval "(defn t0-ok-str [] \"not-a-num\")" "user")
+  (let ((check-eval-site
+         (lambda (name src)
+           (check-same name
+             (string-append
+               "(try " src
+               "  :no-throw"
+               "  (catch Throwable e"
+               "    [(.getName (class e))"
+               "     (ex-message e)"
+               "     (select-keys (ex-data e) [:clojure.error/phase :clojure.error/line :clojure.error/column :clojure.error/source :clojure.error/symbol])"
+               "     (when-let [c (ex-cause e)] [(.getName (class c)) (ex-message c)])]))")))))
+    (check-eval-site "eval-site: top-level (def x (t0-boom)) under load-string"
+                     "(load-string \"(def t0-es1 (t0-boom))\")")
+    (check-eval-site "eval-site: multi-line def with throwing call at line 3 col 6"
+                     "(load-string \"(def t0-es2\\n  (+ (t0-ok-num)\\n     (t0-boom)))\")")
+    (check-eval-site "eval-site: returning calls restore outer + site via jolt-eval-site-out"
+                     "(load-string \"(def t0-es3\\n  (+ (t0-ok-num)\\n     (t0-ok-str)))\")")
+    (check-eval-site "eval-site: explicit source path via jolt.host/load-string"
+                     "(jolt.host/load-string \"\\n(def t0-es4\\n  (t0-boom))\" \"my/dir/sample.clj\")")
+    (check-eval-site "eval-site: throwing call inside def :meta-expr"
+                     "(load-string \"(def ^{:m (t0-boom)} t0-es5 1)\")")
+    (check-eval-site "eval-site: nested def inside def init"
+                     "(load-string \"(def t0-es6\\n  (do\\n    (def t0-es6b (t0-boom))\\n    1))\")")
+    (check-eval-site "eval-site: let / letfn* / try inside top-level def init"
+                     "(load-string \"(def t0-es7\\n  (let [a (t0-ok-num)]\\n    (t0-boom)))\")")
+    (check-eval-site "eval-site: eval of top-level def with throwing call"
+                     "(eval (read-string \"(def t0-es8 (t0-boom))\"))"))
+
+  ;; --- Pre-scan pass skipping, permanent punts, & missing-passes punt ---
   (let ((ctx (make-analyze-ctx "user")))
     (define (scan src)
-      (let* ((nd (jolt-ce-analyze ctx (jolt-ce-read src)))
-             (root-def? (and (pmap? nd) (eq? (jolt-get nd t0-kw-op jolt-nil) t0-kw-def))))
-        (t0-prescan nd #f root-def?)))
+      (t0-prescan (jolt-ce-analyze ctx (jolt-ce-read src))))
     (let-values (((p1 np1) (scan "(defn t0-ps-plain [m] (assoc m :a (= m {})))"))
                  ((p2 np2) (scan "(let [x 1.5] (str x))"))
                  ((p3 np3) (scan "(loop [i 1] (if (> i 0) (recur (* i 2)) i))"))
                  ((p4 np4) (scan "(quot 1 0)"))
                  ((p5 np5) (scan "(/ 1.0 0.0)"))
                  ((p6 np6) (scan "(let [^double x (first [2])] (* x x))"))
-                 ((p7 np7) (scan "(letfn [(f [x] (+ x 1))] (f 2))")))
+                 ((p7 np7) (scan "(letfn [(f [x] (+ x 1))] (f 2))"))
+                 ((p8 np8) (scan "(jolt.ffi/__layout [:struct [[:x :int32] [:y :int32]]])")))
       (ok "prescan skips passes on non-numeric defn with =" (and (not p1) (not np1)))
       (ok "prescan skips passes on float literal with no numeric consumer" (and (not p2) (not np2)))
       (ok "prescan runs passes on numeric loop" (and (not p3) np3))
       (ok "prescan runs passes on literal quot" (and (not p4) np4))
       (ok "prescan runs passes on float division" (and (not p5) np5))
       (ok "prescan runs passes on :dcast local arithmetic" (and (not p6) np6))
-      (ok "prescan punts early on letrec before running passes" (and (pair? p7) (eq? (cdr p7) 'letrec)))))
+      (ok "prescan accepts letrec (no punt)" (not p7))
+      (ok "prescan punts early on ffi-layout before running passes" (and (pair? p8) (eq? (cdr p8) 'ffi-layout))))
+    ;; Verify all 8 permanent-punt ops punt cleanly in t0-prescan.
+    (for-each
+      (lambda (op-sym)
+        (let ((nd (jolt-hash-map (keyword #f "op") (keyword #f (symbol->string op-sym)))))
+          (let-values (((p _np) (t0-prescan nd)))
+            (ok (string-append "prescan permanent punt: :" (symbol->string op-sym))
+                (and (pair? p) (eq? (car p) 'unsupported-op) (eq? (cdr p) op-sym))))))
+      '(host ffi-layout ffi-fn ffi-callable native-region let-values inline-guard proto-guard)))
 
   (with-tier0 "1"
     (lambda ()
@@ -1167,20 +1367,23 @@
                        (= 1 (reason-count (jolt-tier0-stats) 'missing-passes))))))
           (lambda () (set! t0-const-fold-fn orig-cf))))))
 
-  ;; --- Whole-form punt: zero side effects & clean fallback ---
+  ;; --- Whole-form punt: zero side effects & clean fallback (incl. load-time-value) ---
   (with-tier0 "1"
     (lambda ()
       (jolt-compile-eval "(def t0-punt-side-fx (atom 0))" "user")
+      (jolt-compile-eval "(def t0-punt-ltv-fx (atom 0))" "user")
       (t0-stats-reset!)
-      (let* ((f (jolt-compile-eval "(let [_ (swap! t0-punt-side-fx inc)] (fn [] (let [x 1] (if x (letfn [(even? [n] (if (zero? n) true (odd? (dec n)))) (odd? [n] (if (zero? n) false (even? (dec n))))] (even? 4)) false))))" "user"))
+      (let* ((f (jolt-compile-eval "(let [_ (swap! t0-punt-side-fx inc) _ltv (jolt.host/load-time-value (swap! t0-punt-ltv-fx inc))] (fn [] (jolt.ffi/__layout [:struct [[:x :int32] [:y :int32]]])))" "user"))
              (s (jolt-tier0-stats))
              (r (jolt-invoke f))
-             (cnt (jolt-compile-eval "@t0-punt-side-fx" "user")))
-        (ok "punt side-effect freedom: nested letfn* result is true" (equal? #t r))
+             (cnt (jolt-compile-eval "@t0-punt-side-fx" "user"))
+             (ltv-cnt (jolt-compile-eval "@t0-punt-ltv-fx" "user")))
+        (ok "punt side-effect freedom: ffi-layout returns layout descriptor" (not (jolt-nil? r)))
         (ok "punt side-effect freedom: pre-punt swap! ran exactly once" (equal? 1 cnt))
+        (ok "punt side-effect freedom: pre-punt load-time-value ran exactly once" (equal? 1 ltv-cnt))
         (ok "punt side-effect freedom: whole form punted (0 executed, 1 punted)"
             (and (= 0 (stat-ref s 'executed)) (= 1 (stat-ref s 'punted))))
-        (ok "punt side-effect freedom: recorded letrec op punt" (= 1 (op-count s 'letrec))))))
+        (ok "punt side-effect freedom: recorded ffi-layout op punt" (= 1 (op-count s 'ffi-layout))))))
 
   (printf "tier0: ~a checks, ~a failure(s)\n" total fails)
   (unless (= fails 0) (exit 1)))
