@@ -8,7 +8,7 @@
             [jolt.ir :as ir]
             [jolt.backend-scheme.names :refer [chez-str-lit]]
             [jolt.backend-scheme.session :refer [fresh-label var-cache? *unit-line-base* *in-fn?*
-                                                  *callsites-at-load?* line-rel-flag]]))
+                                                  *callsites-at-load?* *site-bases* line-rel-flag]]))
 
 ;; Per-site cache cells collected while emitting one top-level def. A site that
 ;; resolves a STABLE value — a devirtualized impl (constant tag/proto/method) or a
@@ -433,8 +433,14 @@
 ;; leaves where it sits when there is none
 (defn hoisted-line-text [l]
   (if (if *const-pool* *pool-at-load?* (not *in-fn?*)) (rel-line-text l) (str l)))
-;; read off a call site's constant at a throw (rt.ss jolt-site-snapshot)
-(defn site-line-text [l] (if *callsites-at-load?* (rel-line-text l) (str l)))
+;; read off call site QNAME's constant at a throw (rt.ss jolt-site-snapshot),
+;; against the base the def registers for QNAME as it loads
+(defn site-line-text [qname l]
+  (if (and *callsites-at-load?* *site-bases*)
+    (let [t (rel-line-text l)]
+      (when (not= t (str l)) (swap! *site-bases* conj qname))
+      t)
+    (str l)))
 
 (defn with-load-time-scope
   "Emit via EMIT-THUNK with a load-time scope open, wrapping the result in a

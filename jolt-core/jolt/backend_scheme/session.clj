@@ -161,9 +161,12 @@
 ;; that supplied the base
 (def ^:dynamic *in-fn?* false)
 ;; true while the def whose call sites *callsites* collects registers them as it
-;; loads: their lines are relative, and so may the site constants be, which are
-;; decoded against the base those registrations record (rt.ss jolt-site-snapshot)
+;; loads: its site constants' lines may then be relative. *site-bases* collects
+;; the site names that have one, and the def registers each name's base as it
+;; loads (trace-callsite-reg), which a throw's snapshot resolves them against
+;; (rt.ss jolt-site-snapshot).
 (def ^:dynamic *callsites-at-load?* false)
+(def ^:dynamic *site-bases* nil)
 (defn marker-head [l]
   (if-let [b *unit-line-base*] (str "l" (- l b)) (str "L" l)))
 
@@ -402,14 +405,19 @@
 ;; call is emitted after its operands, so its callee wins a shared line).
 ;; RENDER-LINE renders a line as emitted text (hoist.clj line-text).
 (defn trace-callsite-reg [render-line]
-  (if (and (trace-frames?) *callsites* (seq @*callsites*))
-    (str/join ""
-      (for [[site sites] (sort-by key @*callsites*)
-            [line callees] (sort-by key sites)
-            [callee tail?] (sort-by (fn [e] (nth e 0)) callees)]
-        (str " (jolt-register-callsite! " (chez-str-lit site) " " (render-line line) " "
-             (chez-str-lit callee) " " (if tail? "#t" "#f") ")")))
-    ""))
+  (str
+   (if (and (trace-frames?) *callsites* (seq @*callsites*))
+     (str/join ""
+       (for [[site sites] (sort-by key @*callsites*)
+             [line callees] (sort-by key sites)
+             [callee tail?] (sort-by (fn [e] (nth e 0)) callees)]
+         (str " (jolt-register-callsite! " (chez-str-lit site) " " (render-line line) " "
+              (chez-str-lit callee) " " (if tail? "#t" "#f") ")")))
+     "")
+   (if (and (trace-frames?) *site-bases* (seq @*site-bases*))
+     (str/join "" (map (fn [q] (str " (jolt-register-site-base! " (chez-str-lit q) ")"))
+                       (sort @*site-bases*)))
+     "")))
 
 (defn fresh-label [prefix]
   (str prefix (or (jolt.host/name-frame-next! 6) (swap! (:gensym-counter (cur)) inc))))
