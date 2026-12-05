@@ -1850,8 +1850,8 @@
                  (catch java.nio.channels.UnsupportedAddressTypeException _ :unsupported)
                  (finally (.close c))))
           :unsupported)
-;; bind(null) names its listener in jdk.net.unixdomain.tmpdir when that is set,
-;; else in java.io.tmpdir, as socket_<n>
+;; bind(null) names its listener socket_<n> in jdk.net.unixdomain.tmpdir when
+;; that is set, else in /tmp (java.io.tmpdir on Windows), as the JDK does
 (defn- bind-null-path []
   (let [s (java.nio.channels.ServerSocketChannel/open java.net.StandardProtocolFamily/UNIX)]
     (try (.bind s nil)
@@ -1867,10 +1867,10 @@
                  (finally (System/clearProperty "jdk.net.unixdomain.tmpdir")
                           (io/delete-file d))))
           [true true])
-(check-eq "bind(null) names a unix listener in java.io.tmpdir otherwise"
-          (let [t (System/getProperty "java.io.tmpdir") p (bind-null-path)]
-            ;; a temp directory too long for sun_path fails as the JDK's does
-            (or (str/starts-with? p t) (= p "Unix domain path too long")))
+(check-eq "bind(null) names a unix listener in /tmp otherwise, whatever java.io.tmpdir says"
+          (let [win? (str/starts-with? (System/getProperty "os.name") "Windows")
+                p (bind-null-path)]
+            (str/starts-with? p (if win? (System/getProperty "java.io.tmpdir") "/tmp/socket_")))
           true)
 
 ;; the same channels over TCP, with ByteBuffer reads and writes, the accept
