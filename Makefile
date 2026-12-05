@@ -176,7 +176,7 @@ install: build
 # naming the covered tree is written ONLY on a complete pass. `make gate-status`
 # answers "is this working tree gated?" — which is not something to remember.
 
-CI-GATES := submodules values flonumprint recordinline corpus nsaudit unit documented grenadine clishim mvnhttp readscaling gcpolicy stacklimit footprint lazyretain compilescaling applyscaling lazyscaling vecscaling pipescaling chunkscaling printscaling pmoverhead complexity ioscaling hotscaling fastpathratio stdlibratio depssmoke taskssmoke scriptsmoke exitwait completionssmoke depscpcache depsunit \
+CI-GATES := submodules values flonumprint recordinline corpus nsaudit unit documented grenadine clishim mvnhttp readscaling gcpolicy stacklimit footprint lazyretain iridentity compilescaling nsscaling applyscaling lazyscaling vecscaling pipescaling chunkscaling printscaling pmoverhead complexity ioscaling hotscaling fastpathratio stdlibratio depssmoke taskssmoke scriptsmoke exitwait completionssmoke depscpcache depsunit \
   smoke tracesmoke errorreport errorkinds buildsmoke embeddedresources reprobuildsmoke profilebuildsmoke buildlibsmoke staticnativesmoke zlibregistersmoke sci scifunctional cts loaderconf loadercache ffi ffidupsym ffiloadfail continuations stdlibfasl zlibunit depsnounzip zlibnativesmoke zipmemory noexecsmoke \
   transient sortedcoll rrbprop rrbscaling stateimage infer inferscaling wp devirt fieldread numwp fieldnum fieldjoin contagion \
   hasheq narrowhash \
@@ -888,6 +888,9 @@ gcpolicy: testbin
 	 echo "gcpolicy: sessions that die in the oldest generation, 16MB nursery: allowance $$((al / 1048576))MB, heap peaked $$(((pk - lv) / 1048576))MB over the $$((lv / 1048576))MB live"; \
 	 [ "$$al" = 67108864 ] || { echo "FAIL gcpolicy: a near-empty program's older-generation allowance was $$al, not 64MB: the live set it is sized from counted the boot image, which no collection frees"; exit 1; }; \
 	 [ "$$lv" -gt 0 ] && [ $$((pk - lv)) -le $$((al + 2 * 16777216)) ] || { echo "FAIL gcpolicy: dead sessions in the oldest generation carried the heap $$((pk - lv)) past the live set, more than the allowance plus a nursery and slack (0.8.32 reached 130MB, the boot image's size over)"; exit 1; }; \
+	 set -- $$(JOLT_NO_USER_DEPS=1 JOLT_GC_TRIP_BYTES=16777216 $$j run test/gc_release_test.clj 2>&1 | sed -n 's/^release //p'); \
+	 echo "gcpolicy: a 50MB burst that dies young, then churn: held $$(($${1:-0} / 1048576))MB after it, $$(($${2:-0} / 1048576))MB later"; \
+	 [ -n "$${2:-}" ] && [ $$(($$2 * 2)) -le "$$1" ] || { echo "FAIL gcpolicy: the memory a burst made the heap hold was not given back at the young collections after it (it stays until a full collection, which a small live set never triggers; see sa-collect-young!)"; exit 1; }; \
 	 st=$$(JOLT_NO_USER_DEPS=1 $$j run $$t startup 2>&1 | sed -n 's/^trip //p'); \
 	 echo "gcpolicy: a sub-millisecond first reading then cheap collections -> nursery $$st"; \
 	 [ "$$st" = "$$floor" ] || { echo "FAIL gcpolicy: one collection right after startup grew the nursery to $${st:-?} (the share must weigh collections by their time, and wait for five)"; exit 1; }; \
@@ -914,6 +917,11 @@ gcpolicy: testbin
 # slow, and one shipped green through the whole gate (see the file).
 compilescaling: testbin
 	@JOLT_NO_USER_DEPS=1 target/release/jolt run test/compile_scaling_test.clj
+
+# One namespace's alias lookups cost the same beside 200 or 3200 other
+# namespaces: the alias and refer tables are keyed by namespace first.
+nsscaling: testbin
+	@JOLT_NO_USER_DEPS=1 target/release/jolt run test/ns_scaling_test.clj
 
 # apply must stream a variadic's rest, not materialize it: guards the
 # jolt-register-variadic! registration on the native + - * / min max and the
@@ -1344,6 +1352,11 @@ infer:
 # (guard-declared-records). Ratios of depth n+3 to depth n inside one process.
 inferscaling:
 	@$(CHEZ) --script host/chez/run-infer-scaling.ss
+
+# A pass that changes nothing hands back the node it was given: every infer arm
+# and map-ir-children rebuild only around a changed child (jolt.ir assoc-ir).
+iridentity:
+	@$(CHEZ) --script host/chez/run-ir-identity.ss
 
 # Whole-program param-type fixpoint: record types flowing across fn boundaries
 # (a callee's param picks up its callers' ctor return types), the foundation the

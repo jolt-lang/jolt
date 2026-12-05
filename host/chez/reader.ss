@@ -2218,7 +2218,7 @@
                   (or (jsq-class-symbol cell)
                       (jolt-symbol (car ref) (cdr ref))))))
           ((and (not (chez-core-excluded? cns nm))                 ; else clojure.core,
-                (not (eq? (hashtable-ref ns-refer-table (cons cns nm) #f) 'unmapped))
+                (not (chez-refer-unmapped? cns nm))
                 (var-cell-lookup "clojure.core" nm))               ; unless excluded/unmapped
            => (lambda (cell) (or (jsq-class-symbol cell) (jolt-symbol "clojure.core" nm))))
           (else (jolt-symbol cns nm)))                             ; else the ns itself
@@ -2239,7 +2239,7 @@
                         ((chez-resolve-refer cns name)
                          => (lambda (ref) (jsq-class-symbol (var-cell-lookup (car ref) (cdr ref)))))
                         ((and (not (chez-core-excluded? cns name))
-                              (not (eq? (hashtable-ref ns-refer-table (cons cns name) #f) 'unmapped)))
+                              (not (chez-refer-unmapped? cns name)))
                          (jsq-class-symbol (var-cell-lookup "clojure.core" name)))
                         (else #f))))
          (and sym (symbol-t-name sym)))))

@@ -385,6 +385,143 @@
             ((member "t8.Base" (jch-closure (jch-name i))) (loop (fx+ i 1)))
             (else #f))))
 
+;; --- 8b. the name tables, added to in place ----------------------------------
+;; A register adds its names to the published name tables under jch-cache-mutex
+;; instead of dropping them for a rebuild, and jch-known-exact?,
+;; jch-registered-name and jch-fqn-of-simple probe those tables with no lock. A
+;; name registered BEFORE the churn must answer on every probe, through every
+;; table growth the registrars cause; and a registrar must read its own name
+;; back at once (a miss that overlapped a write is re-read under the mutex,
+;; class-hierarchy.ss jch-probe-names).
+(printf "\n== 8b. name lookups while registrations grow the name tables ==\n")
+(define t8b-pre 300)
+(define t8b-n 4000)
+(define (t8b-pre-name i) (string-append "t8b.pre-ns.P" (number->string i)))
+(define (t8b-pre-jvm i) (string-append "t8b.pre_ns.P" (number->string i)))
+(define (t8b-new-name t i)
+  (string-append "t8b.new-ns.N" (number->string t) "x" (number->string i)))
+(define (t8b-new-jvm t i)
+  (string-append "t8b.new_ns.N" (number->string t) "x" (number->string i)))
+(define (t8b-named? name jvm simple)
+  (and (jch-known-exact? name)
+       (equal? (jch-registered-name jvm) name)
+       (equal? (jch-fqn-of-simple simple) name)))
+(let loop ((i 0))
+  (when (fx<? i t8b-pre)
+    (jch-register-supers! (t8b-pre-name i) (list "java.lang.Object"))
+    (loop (fx+ i 1))))
+;; build and publish the three tables before the churn starts
+(t8b-named? (t8b-pre-name 0) (t8b-pre-jvm 0) "P0")
+(define t8b-bad 0)
+(define t8b-bad-mu (make-mutex))
+(define (t8b-bad!) (with-mutex t8b-bad-mu (set! t8b-bad (+ t8b-bad 1))))
+(ok "8b. registrars and askers all finished"
+    (run-threads 8
+                 (lambda (t)
+                   (if (fx<? t 2)
+                       (let loop ((i 0))
+                         (when (fx<? i t8b-n)
+                           (jch-register-supers! (t8b-new-name t i) (list "java.lang.Object"))
+                           (unless (t8b-named? (t8b-new-name t i) (t8b-new-jvm t i)
+                                               (string-append "N" (number->string t) "x" (number->string i)))
+                             (t8b-bad!))
+                           (loop (fx+ i 1))))
+                       (let loop ((r 0))
+                         (when (fx<? r 20000)
+                           (let ((i (fxmod (fx+ r t) t8b-pre)))
+                             (unless (t8b-named? (t8b-pre-name i) (t8b-pre-jvm i)
+                                                 (string-append "P" (number->string i)))
+                               (t8b-bad!)))
+                           (loop (fx+ r 1))))))
+                 120.0 "8b. name-table churn"))
+(ok "8b. a registered name answered on every probe" (= t8b-bad 0))
+
+;; --- 8c. a register keeps the published name tables ----------------------------
+;; A register used to drop all three name tables, so the next class-name probe
+;; after every defrecord/deftype rebuilt them from the whole graph (the JDK model
+;; included): about 3ms a record, paid by any code that names a class after
+;; defining one. A register that only ADDS names updates them in place; only a
+;; jch-set-supers! that drops a super can make a name unknown, and that one
+;; still rebuilds.
+(printf "\n== 8c. a register keeps the published name tables ==\n")
+(define (t8c-tables)
+  (jch-known-exact? "java.lang.Object")
+  (jch-registered-name "t8c.x_y.Nope")
+  (jch-fqn-of-simple "Object")
+  (list jch-known-cache jch-jvm-name-cache jch-simple->fqn-cache))
+(define t8c-before (t8c-tables))
+(jch-register-supers! "t8c.a-ns.Rec" (list "java.lang.Object" "t8c.a-ns.IThing"))
+(jch-register-leaf! "t8c.a-ns.Leaf" (list "java.lang.Object"))
+(jch-set-supers! "t8c.a-ns.Rec" (list "java.lang.Object" "t8c.a-ns.IThing" "t8c.a-ns.IMore"))
+(ok "8c. registers kept the three tables"
+    (and (eq? (car t8c-before) jch-known-cache)
+         (eq? (cadr t8c-before) jch-jvm-name-cache)
+         (eq? (caddr t8c-before) jch-simple->fqn-cache)))
+(ok "8c. the added names answer"
+    (and (jch-known-exact? "t8c.a-ns.Rec") (jch-known-exact? "t8c.a-ns.IMore")
+         (jch-known-exact? "t8c.a-ns.Leaf") (jch-known? "IThing")
+         (equal? (jch-registered-name "t8c.a_ns.Rec") "t8c.a-ns.Rec")
+         (equal? (jch-registered-name "t8c.a_ns.Leaf") "t8c.a-ns.Leaf")
+         (equal? (jch-fqn-of-simple "IMore") "t8c.a-ns.IMore")))
+;; dropping a super can unmodel a name, so that one rebuilds
+(jch-set-supers! "t8c.a-ns.Rec" (list "java.lang.Object"))
+(ok "8c. a super that only Rec named is gone after it is dropped"
+    (not (jch-known-exact? "t8c.a-ns.IMore")))
+;; first registered wins for a simple name, as the table's comment says
+(jch-register-supers! "t8c.b-ns.Rec" (list "java.lang.Object"))
+(ok "8c. a later class with the same simple name does not take it over"
+    (equal? (jch-fqn-of-simple "Leaf") "t8c.a-ns.Leaf"))
+
+;; --- 8d. a miss takes the mutex only when a write overlapped it -------------
+;; A miss used to be re-read under jch-cache-mutex every time, so threads that
+;; asked about names the graph does not model serialized on it (10x slower per
+;; thread at four). Now a miss with no write in progress is final with no lock:
+;; it answers while another thread holds the mutex. A miss that overlaps a write
+;; (jch-name-seq odd) still waits for the mutex and then sees what was written.
+(printf "\n== 8d. a miss takes the mutex only when a write overlapped it ==\n")
+(t8c-tables)                            ; all three tables built and published
+(define t8d-gate-mu (make-mutex))
+(define t8d-gate (make-condition))
+(define t8d-held? #f)
+(define t8d-release? #f)
+(fork-thread
+ (lambda ()
+   (with-mutex jch-cache-mutex
+     (with-mutex t8d-gate-mu
+       (set! t8d-held? #t)
+       (condition-broadcast t8d-gate)
+       (let w () (unless t8d-release? (condition-wait t8d-gate t8d-gate-mu) (w)))))))
+(with-mutex t8d-gate-mu
+  (let w () (unless t8d-held? (condition-wait t8d-gate t8d-gate-mu) (w))))
+(define t8d-answers #f)
+(ok "8d. misses answer while another thread holds the mutex"
+    (run-threads 1
+                 (lambda (_)
+                   (set! t8d-answers
+                         (list (jch-known? "t8d.no.Such") (jch-known-exact? "t8d.no.Such")
+                               (jch-registered-name "t8d.no_such.X")
+                               (jch-fqn-of-simple "T8dNoSuch"))))
+                 10.0 "8d. a miss waited on the held mutex"))
+(with-mutex t8d-gate-mu (set! t8d-release? #t) (condition-broadcast t8d-gate))
+(ok "8d. and they were misses" (equal? t8d-answers '(#f #f #f "T8dNoSuch")))
+(define t8d-late #f)
+(ok "8d. a miss overlapping a write waits for it and sees the name"
+    (with-mutex jch-cache-mutex
+      (set! jch-name-seq (fx+ jch-name-seq 1))  ; a write in progress
+      (let ((done #f) (mu (make-mutex)))
+        (fork-thread (lambda ()
+                       (let ((r (jch-known-exact? "t8d.late.Late")))
+                         (with-mutex mu (set! t8d-late r) (set! done #t)))))
+        (sleep (make-time 'time-duration 200000000 0))
+        (let ((early (with-mutex mu done)))
+          (jch-known-add! jch-known-cache "t8d.late.Late" '())
+          (set! jch-name-seq (fx+ jch-name-seq 1))
+          (not early)))))
+(let w ((i 0))                          ; the waiter runs once the mutex is free
+  (unless (or t8d-late (fx= i 100))
+    (sleep (make-time 'time-duration 50000000 0)) (w (fx+ i 1))))
+(ok "8d. the waiter read the name the write added" (eq? t8d-late #t))
+
 ;; --- 9. keyword interning ----------------------------------------------------
 ;; The worst one the audit found, and not because it corrupts anything: these are
 ;; STRONG hashtables, so the failure is a lost update, not a fault. But keyword

@@ -554,10 +554,22 @@
     (if (or (jolt-nil? m) (jolt-nil? (jolt-get m hc-kw-file jolt-nil)))
         form
         (jolt-with-meta form (jolt-dissoc2 m hc-kw-file)))))
+;; The expansions compile-eval's top-level probe already made of the form it is
+;; compiling, as an eq?-keyed alist (form . expansion): the analyzer takes them
+;; from here instead of running each expander a second time, which the JVM's
+;; Compiler.eval never does (a macro with an effect saw it twice). Bound by
+;; jolt-compile-eval-form* around one form's analysis, so a nested compile
+;; shadows it; only a top-level expansion (no locals in &env) is ever in it.
+(define hc-probe-expansions (make-thread-parameter '()))
 ;; The compiler's expansion: the call form's position carried onto the
 ;; expansion (hc-propagate-pos), so code a macro built names the call site.
 (define (hc-expand-1 ctx form . maybe-env)
-  (hc-propagate-pos form (apply hc-expand-1-raw ctx form maybe-env)))
+  (let ((hit (and (pair? (hc-probe-expansions))
+                  (or (null? maybe-env) (eqv? 0 (jolt-count (car maybe-env))))
+                  (assq form (hc-probe-expansions)))))
+    (if hit
+        (cdr hit)
+        (hc-propagate-pos form (apply hc-expand-1-raw ctx form maybe-env)))))
 ;; What the macro itself returned. clojure.core/macroexpand-1 answers this: the
 ;; reference's hands back the expander's value untouched, so (meta
 ;; (macroexpand-1 '(when x y))) is nil there -- the position the compiler gives

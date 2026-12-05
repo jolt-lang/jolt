@@ -2352,6 +2352,11 @@
   (fields ns name (mutable root) (mutable defined?) (mutable meta) (mutable macro?)
           (mutable dyn-bound?) (mutable dynamic?))
   (nongenerative var-cell-v5))
+(jolt-var-value-install! var-cell?
+                         (lambda (a b) (and (string=? (var-cell-ns a) (var-cell-ns b))
+                                            (string=? (var-cell-name a) (var-cell-name b))))
+                         (make-var-cell "jolt.probe" "a" #f #f #f #f #f #f)
+                         (make-var-cell "jolt.probe" "b" #f #f #f #f #f #f))
 (define var-table (make-hashtable string-hash string=?))
 (define var-table-mu (make-mutex))
 ;; var-table-mu covers EVERY mutation of var-table and of ns-has-vars-set below
@@ -4346,6 +4351,7 @@
 ;; thread-local binding stack (dyn-binding.ss) into workers. pmap/pcalls/pvalues
 ;; (overlay, over `future`) light up once future-call exists here.
 (load "host/chez/java/concurrency.ss")
+(load "host/chez/thread-probe.ss")       ; OS thread state for the pinned-carrier sampler
 
 ;; Semaphore and ReentrantReadWriteLock on the same wait protocol (jolt-cv-wait),
 ;; and AtomicIntegerArray / AtomicLongArray beside the scalar atomics.

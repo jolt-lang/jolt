@@ -136,6 +136,15 @@
 ;; top-level form (its class, ns$evalN, is decided once it has expanded), or nil
 ;; at namespace level. The reify macro reads it.
 (defn current-objx-name [] *objx*)
+;; One macro expansion as the analyzer runs it: the expander sees OBJX as the
+;; enclosing class path (reify names its class by it). compile-eval's top-level
+;; probe expands through this too, with :top, so the expansions it hands the
+;; analyzer are the ones the analyzer would have made (host-contract.ss
+;; hc-probe-expansions).
+(defn expand-1-in [ctx form amp-env objx]
+  (binding [*objx* objx]
+    (form-expand-1 ctx form amp-env)))
+(defn expand-1-top [ctx form] (expand-1-in ctx form {} :top))
 ;; A generated class's N, from where its form sits (file, line, column), so the
 ;; same source names the same class in every process and an AOT-cached form and
 ;; a fresh expansion never share one; a gensym for a form with no position.
@@ -1454,8 +1463,8 @@
          mbox *macro-run-box*
          mprev (when mbox @mbox)
          _ (when mbox (reset! mbox [(macro-symbol ctx head) head form]))
-         expanded (binding [*objx* (if (:top? env) :top (:objx env))]
-                    (form-expand-1 ctx form (amp-env-map env)))
+         expanded (expand-1-in ctx form (amp-env-map env)
+                               (if (:top? env) :top (:objx env)))
          _ (when mbox (reset! mbox mprev))
          ebox *expansion-box*
          prev (when ebox @ebox)
