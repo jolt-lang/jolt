@@ -1388,45 +1388,288 @@
 (define (str-upper-c s) (str-upper (str-coerce s)))
 (define (str-lower-c s) (str-lower (str-coerce s)))
 
-;; (str-join coll [sep]) -> stringify each element (Clojure str), join by sep.
-;; str-join-strs (defined below) does the join; here we just render each element,
-;; with str's own renderer, so a collection element renders readably as
-;; (str ["a"]) does: (join [["a"]]) is "[\"a\"]".
-;; One seq walk, no intermediate list when the coll is 0/1 elements (the common
-;; case for entity/column joining): the old map-over-seq->list tripled the walks
-;; and cost ~260ns for a single-element join.
-(define (str-join coll . opt)
-  (let ((sep (if (pair? opt) (jolt-str-piece (car opt)) "")))
-    (let ((s (jolt-seq coll)))
-      (if (jolt-nil? s)
-          ""
-          (let ((f (seq-first s))
-                (r (jolt-seq (seq-more s))))
-            (cond
-              ((jsurr? f) (str-join-units s sep))
-              ((jolt-nil? r) (jolt-str-piece f))
-              (else
-               (let* ((units? #f)
-                      (strs (cons (jolt-str-piece f)
-                                  (let loop ((r r))
-                                    (if (jolt-nil? r)
-                                        '()
-                                        (let ((x (seq-first r)))
-                                          (when (jsurr? x) (set! units? #t))
-                                          (cons (jolt-str-piece x)
-                                                (loop (jolt-seq (seq-more r))))))))))
-                 (if units? (str-join-units s sep) (str-join-strs strs sep))))))))))
+;; --- fast pre-sized string joining -------------------------------------------
+;; Join a Scheme vector V of N >= 1 strings whose lengths sum to TOTAL with
+;; separator SEP, allocating ONE output string and copying with block moves.
+(define (str-join-vec-strs v n total sep)
+  (let* ((seplen (string-length sep))
+         (out (make-string (fx+ total (fx* seplen (fx- n 1)))))
+         (s0 (sa-uvector-ref v 0))
+         (l0 (string-length s0)))
+    (when (fx>? l0 0) (sa-string-copy-range! out 0 s0 0 l0))
+    (cond
+      ((fx=? seplen 0)
+       (let loop ((i 1) (pos l0))
+         (if (fx<? i n)
+             (let* ((s (sa-uvector-ref v i)) (sl (string-length s)))
+               (when (fx>? sl 0) (sa-string-copy-range! out pos s 0 sl))
+               (loop (fx+ i 1) (fx+ pos sl)))
+             out)))
+      ((fx=? seplen 1)
+       (let ((sc (sa-ustring-ref sep 0)))
+         (let loop ((i 1) (pos l0))
+           (if (fx<? i n)
+               (let* ((s (sa-uvector-ref v i)) (sl (string-length s)))
+                 (sa-ustring-set! out pos sc)
+                 (let ((p1 (fx+ pos 1)))
+                   (when (fx>? sl 0) (sa-string-copy-range! out p1 s 0 sl))
+                   (loop (fx+ i 1) (fx+ p1 sl))))
+               out))))
+      (else
+       (let loop ((i 1) (pos l0))
+         (if (fx<? i n)
+             (let* ((s (sa-uvector-ref v i)) (sl (string-length s)))
+               (sa-string-copy-range! out pos sep 0 seplen)
+               (let ((p1 (fx+ pos seplen)))
+                 (when (fx>? sl 0) (sa-string-copy-range! out p1 s 0 sl))
+                 (loop (fx+ i 1) (fx+ p1 sl))))
+             out))))))
+
+;; Pass 1 over a multi-leaf pvec trie: sum string lengths, returning a fixnum
+;; total when every element is a string, 'units on a surrogate unit, or #f on
+;; any other non-string. Zero allocations.
+(define (pvec-sum-str-lens-node node level acc)
+  (if (fx=? level 0)
+      (let ((n (vector-length node)))
+        (let loop ((i 0) (acc acc))
+          (if (fx>=? i n)
+              acc
+              (let ((x (sa-uvector-ref node i)))
+                (cond
+                  ((string? x) (loop (fx+ i 1) (fx+ acc (string-length x))))
+                  ((jsurr? x) 'units)
+                  (else #f))))))
+      (let* ((cs (if (rrbnode? node) (rrbnode-children node) node))
+             (n (vector-length cs))
+             (sub (fx- level pv-bits)))
+        (let loop ((i 0) (acc acc))
+          (if (fx>=? i n)
+              acc
+              (let ((acc2 (pvec-sum-str-lens-node (sa-uvector-ref cs i) sub acc)))
+                (if (fixnum? acc2) (loop (fx+ i 1) acc2) acc2)))))))
+
+;; Fast pvec join: walks the tail directly for <= 32 elements and the 32-way
+;; trie leaves directly for larger vectors — zero cseq, zero cons lists, one
+;; pre-sized make-string allocation in the all-strings fast path.
+(define (str-join-pvec p sep)
+  (let ((cnt (pvec-cnt p)))
+    (cond
+      ((fx=? cnt 0) "")
+      ((fx=? cnt 1)
+       (let* ((tail (pvec-tail p))
+              (x (if (fx=? (vector-length tail) 1)
+                     (sa-uvector-ref tail 0)
+                     (pvec-nth-in-range p 0))))
+         (if (string? x) x (jolt-str-piece x))))
+      (else
+       (let* ((tail (pvec-tail p))
+              (tlen (vector-length tail)))
+         (if (fx=? tlen cnt)
+             ;; Tail-only pvec (2..32 elements, e.g. per-line split results):
+             ;; Pass 1 checks all-strings and sums lengths; Pass 2 fills one string.
+             (let scan ((i 0) (total 0))
+               (if (fx>=? i cnt)
+                   (str-join-vec-strs tail cnt total sep)
+                   (let ((x (sa-uvector-ref tail i)))
+                     (cond
+                       ((string? x) (scan (fx+ i 1) (fx+ total (string-length x))))
+                       ((jsurr? x) (str-join-units (jolt-seq p) sep))
+                       (else
+                        (let ((buf (make-vector cnt)))
+                          (do ((k 0 (fx+ k 1))) ((fx=? k i))
+                            (sa-uvector-set! buf k (sa-uvector-ref tail k)))
+                          (let ((sx (jolt-str-piece x)))
+                            (sa-uvector-set! buf i sx)
+                            (let render ((j (fx+ i 1)) (tot (fx+ total (string-length sx))))
+                              (if (fx>=? j cnt)
+                                  (str-join-vec-strs buf cnt tot sep)
+                                  (let ((y (sa-uvector-ref tail j)))
+                                    (if (jsurr? y)
+                                        (str-join-units (jolt-seq p) sep)
+                                        (let ((sy (jolt-str-piece y)))
+                                          (sa-uvector-set! buf j sy)
+                                          (render (fx+ j 1) (fx+ tot (string-length sy)))))))))))))))
+             ;; Multi-leaf pvec (classic or RRB): walk trie leaves + tail directly.
+             (let* ((t1 (pvec-sum-str-lens-node (pvec-root p) (pvec-shift p) 0))
+                    (total (if (and (fixnum? t1) (fx>? tlen 0))
+                               (pvec-sum-str-lens-node tail 0 t1)
+                               t1)))
+               (cond
+                 ((fixnum? total)
+                  (let* ((seplen (string-length sep))
+                         (out (make-string (fx+ total (fx* seplen (fx- cnt 1)))))
+                         (pos 0)
+                         (first? #t))
+                    (define (emit-leaf! leaf)
+                      (let ((n (vector-length leaf)))
+                        (when (fx>? n 0)
+                          (let ((start-i
+                                 (if first?
+                                     (let* ((s0 (sa-uvector-ref leaf 0))
+                                            (l0 (string-length s0)))
+                                       (when (fx>? l0 0) (sa-string-copy-range! out pos s0 0 l0))
+                                       (set! pos (fx+ pos l0))
+                                       (set! first? #f)
+                                       1)
+                                     0)))
+                            (cond
+                              ((fx=? seplen 0)
+                               (let loop ((i start-i) (p pos))
+                                 (if (fx<? i n)
+                                     (let* ((s (sa-uvector-ref leaf i)) (sl (string-length s)))
+                                       (when (fx>? sl 0) (sa-string-copy-range! out p s 0 sl))
+                                       (loop (fx+ i 1) (fx+ p sl)))
+                                     (set! pos p))))
+                              ((fx=? seplen 1)
+                               (let ((sc (sa-ustring-ref sep 0)))
+                                 (let loop ((i start-i) (p pos))
+                                   (if (fx<? i n)
+                                       (let* ((s (sa-uvector-ref leaf i)) (sl (string-length s)))
+                                         (sa-ustring-set! out p sc)
+                                         (let ((p1 (fx+ p 1)))
+                                           (when (fx>? sl 0) (sa-string-copy-range! out p1 s 0 sl))
+                                           (loop (fx+ i 1) (fx+ p1 sl))))
+                                       (set! pos p)))))
+                              (else
+                               (let loop ((i start-i) (p pos))
+                                 (if (fx<? i n)
+                                     (let* ((s (sa-uvector-ref leaf i)) (sl (string-length s)))
+                                       (sa-string-copy-range! out p sep 0 seplen)
+                                       (let ((p1 (fx+ p seplen)))
+                                         (when (fx>? sl 0) (sa-string-copy-range! out p1 s 0 sl))
+                                         (loop (fx+ i 1) (fx+ p1 sl))))
+                                     (set! pos p)))))))))
+                    (define (walk! node level)
+                      (if (fx=? level 0)
+                          (emit-leaf! node)
+                          (let* ((cs (if (rrbnode? node) (rrbnode-children node) node))
+                                 (n (vector-length cs))
+                                 (sub (fx- level pv-bits)))
+                            (let loop ((i 0))
+                              (when (fx<? i n)
+                                (walk! (sa-uvector-ref cs i) sub)
+                                (loop (fx+ i 1)))))))
+                    (walk! (pvec-root p) (pvec-shift p))
+                    (when (fx>? tlen 0) (emit-leaf! tail))
+                    out))
+                 ((eq? total 'units) (str-join-units (jolt-seq p) sep))
+                 (else
+                  ;; Multi-leaf pvec with non-string elements: render once into
+                  ;; a scratch vector (checking for jsurr?) and emit in one pass.
+                  (let ((buf (make-vector cnt))
+                        (idx 0)
+                        (tot 0)
+                        (units? #f))
+                    (define (render-leaf! leaf)
+                      (let ((n (vector-length leaf)))
+                        (let loop ((i 0))
+                          (when (and (not units?) (fx<? i n))
+                            (let ((x (sa-uvector-ref leaf i)))
+                              (if (jsurr? x)
+                                  (set! units? #t)
+                                  (let ((sx (jolt-str-piece x)))
+                                    (sa-uvector-set! buf idx sx)
+                                    (set! idx (fx+ idx 1))
+                                    (set! tot (fx+ tot (string-length sx)))
+                                    (loop (fx+ i 1)))))))))
+                    (define (walk! node level)
+                      (unless units?
+                        (if (fx=? level 0)
+                            (render-leaf! node)
+                            (let* ((cs (if (rrbnode? node) (rrbnode-children node) node))
+                                   (n (vector-length cs))
+                                   (sub (fx- level pv-bits)))
+                              (let loop ((i 0))
+                                (when (and (not units?) (fx<? i n))
+                                  (walk! (sa-uvector-ref cs i) sub)
+                                  (loop (fx+ i 1))))))))
+                    (walk! (pvec-root p) (pvec-shift p))
+                    (when (and (not units?) (fx>? tlen 0)) (render-leaf! tail))
+                    (if units?
+                        (str-join-units (jolt-seq p) sep)
+                        (str-join-vec-strs buf cnt tot sep))))))))))))
+
+;; Fill ONE pre-sized string backwards from a reversed list REV of CNT >= 2
+;; strings whose lengths sum to TOTAL (no list reversal).
+(define (str-join-rev-list rev cnt total sep)
+  (let* ((seplen (string-length sep))
+         (final-len (fx+ total (fx* seplen (fx- cnt 1))))
+         (out (make-string final-len)))
+    (cond
+      ((fx=? seplen 0)
+       (let loop ((xs rev) (pos final-len))
+         (if (pair? xs)
+             (let* ((s (car xs)) (sl (string-length s)) (p (fx- pos sl)))
+               (when (fx>? sl 0) (sa-string-copy-range! out p s 0 sl))
+               (loop (cdr xs) p))
+             out)))
+      ((fx=? seplen 1)
+       (let ((sc (sa-ustring-ref sep 0)))
+         (let loop ((xs rev) (pos final-len))
+           (let* ((s (car xs)) (sl (string-length s)) (p (fx- pos sl))
+                  (rest (cdr xs)))
+             (when (fx>? sl 0) (sa-string-copy-range! out p s 0 sl))
+             (if (pair? rest)
+                 (let ((p1 (fx- p 1)))
+                   (sa-ustring-set! out p1 sc)
+                   (loop rest p1))
+                 out)))))
+      (else
+       (let loop ((xs rev) (pos final-len))
+         (let* ((s (car xs)) (sl (string-length s)) (p (fx- pos sl))
+                (rest (cdr xs)))
+           (when (fx>? sl 0) (sa-string-copy-range! out p s 0 sl))
+           (if (pair? rest)
+               (let ((p1 (fx- p seplen)))
+                 (sa-string-copy-range! out p1 sep 0 seplen)
+                 (loop rest p1))
+               out)))))))
+
+;; (str-join-2 coll sep-str) -> stringify each element (Clojure str), join by sep-str.
+;; Fast path for pvec walks trie leaves directly (no cseq, no cons list); general
+;; seqs collect tail-recursively and fill one pre-sized string backwards (no reverse).
+(define (str-join-2 coll sep)
+  (if (pvec? coll)
+      (str-join-pvec coll sep)
+      (let ((s (jolt-seq coll)))
+        (if (jolt-nil? s)
+            ""
+            (let ((f (seq-first s))
+                  (r (jolt-seq (seq-more s))))
+              (cond
+                ((jolt-nil? r) (if (string? f) f (jolt-str-piece f)))
+                ((jsurr? f) (str-join-units s sep))
+                (else
+                 (let ((sf (jolt-str-piece f)))
+                   (let loop ((r r) (rev (list sf)) (cnt 1) (total (string-length sf)))
+                     (if (jolt-nil? r)
+                         (str-join-rev-list rev cnt total sep)
+                         (let ((x (seq-first r)))
+                           (if (jsurr? x)
+                               (str-join-units s sep)
+                               (let ((sx (jolt-str-piece x)))
+                                 (loop (jolt-seq (seq-more r))
+                                       (cons sx rev)
+                                       (fx+ cnt 1)
+                                       (fx+ total (string-length sx))))))))))))))))
+
+(define str-join
+  (case-lambda
+    ((coll) (str-join-2 coll ""))
+    ((coll sep) (str-join-2 coll (jolt-str-piece sep)))))
+
 ;; A join over surrogate units (chars of a char[] given as halves): adjacent
 ;; halves, with no separator between them, pair as str's arguments do.
 (define (str-join-units s sep)
   (jolt-str-units
-   (let loop ((s s) (first? #t))
+   (let loop ((s s) (first? #t) (acc '()))
      (if (jolt-nil? s)
-         '()
-         (let ((rest (loop (jolt-seq (seq-more s)) #f)))
+         (reverse acc)
+         (let ((x (seq-first s))
+               (next (jolt-seq (seq-more s))))
            (if (or first? (string=? sep ""))
-               (cons (seq-first s) rest)
-               (cons sep (cons (seq-first s) rest))))))))
+               (loop next #f (cons x acc))
+               (loop next #f (cons x (cons sep acc)))))))))
 
 ;; JVM split semantics over re-split, shared by String.split and Pattern.split:
 ;;   limit > 0   at most `limit` parts, the last left unsplit
@@ -1464,69 +1707,366 @@
 (define (jvm-split-array irx s limit)
   (make-jolt-array (list->vector (jvm-split irx s limit)) na-string-kind))
 
-;; re-split's semantics over a literal separator: interior AND trailing empty
-;; strings kept, a positive limit capping the parts with the tail left unsplit.
-;; (The clojure.string wrapper layers the trailing-empty trim on top, exactly as
-;; it does for the engine path.)
-(define (literal-split s sep limit)
+;; --- direct pvec construction from reversed split lists ----------------------
+;; Build a persistent vector directly from a reversed list XS of length N:
+;; - N = 0: empty-pvec
+;; - N <= 32: single tail vector filled backwards (no reverse, no apply)
+;; - N > 32: fills tail and 32-element trie leaves directly from right to left,
+;;   skipping both list reversal and any flat N-element intermediate vector.
+(define (rev-list->pvec xs n)
+  (cond
+    ((fx=? n 0) empty-pvec)
+    ((fx<=? n pv-width)
+     (let ((v (make-vector n)))
+       (let fill ((xs xs) (i (fx- n 1)))
+         (if (fx>=? i 0)
+             (begin (sa-uvector-set! v i (car xs))
+                    (fill (cdr xs) (fx- i 1)))
+             (mk-pvec n pv-bits pv-empty-node v #f)))))
+    (else
+     (let* ((tail-len (fx+ 1 (fxand (fx- n 1) pv-mask)))
+            (tail (make-vector tail-len))
+            (xs (let fill-tail ((xs xs) (i (fx- tail-len 1)))
+                  (if (fx>=? i 0)
+                      (begin (sa-uvector-set! tail i (car xs))
+                             (fill-tail (cdr xs) (fx- i 1)))
+                      xs)))
+            (nleaves (fxsra (fx- n tail-len) pv-bits))
+            (leaves (make-vector nleaves)))
+       (let fill-leaves ((xs xs) (li (fx- nleaves 1)))
+         (when (fx>=? li 0)
+           (let ((leaf (make-vector pv-width)))
+             (let fill-leaf ((xs xs) (j (fx- pv-width 1)))
+               (if (fx>=? j 0)
+                   (begin (sa-uvector-set! leaf j (car xs))
+                          (fill-leaf (cdr xs) (fx- j 1)))
+                   (begin (sa-uvector-set! leaves li leaf)
+                          (fill-leaves xs (fx- li 1))))))))
+       (let loop ((nodes leaves) (shift pv-bits))
+         (if (fx<=? (vector-length nodes) pv-width)
+             (mk-pvec n shift nodes tail #f)
+             (let* ((m (vector-length nodes))
+                    (k (fxsra (fx+ m pv-mask) pv-bits))
+                    (parents (make-vector k)))
+               (do ((j 0 (fx+ j 1))) ((fx=? j k))
+                 (sa-uvector-set! parents j
+                   (vec-copy-range nodes (fxsll j pv-bits) (fxmin m (fxsll (fx+ j 1) pv-bits)))))
+               (loop parents (fx+ shift pv-bits)))))))))
+
+;; Finish a reversed split list OUT of length NOUT into a pvec. When
+;; DROP-TRAILING? is true (JVM limit = 0) and NOUT > 1 (at least one split
+;; occurred), drop trailing empty strings straight from the head of OUT in O(1)
+;; per empty before building the pvec.
+(define (split-finish-rev out nout drop-trailing?)
+  (if (and drop-trailing? (fx>? nout 1))
+      (let drop ((xs out) (n nout))
+        (if (and (pair? xs) (fx=? (string-length (car xs)) 0))
+            (drop (cdr xs) (fx- n 1))
+            (rev-list->pvec xs n)))
+      (rev-list->pvec out nout)))
+
+;; Java Pattern \s (without UNICODE_CHARACTER_CLASS): [ \t\n\x0B\f\r].
+;; Fast reject for printable ASCII (code > 32) in a single fixnum compare.
+(define-syntax java-rx-ws?
+  (syntax-rules ()
+    ((_ c)
+     (let ((k (char->integer c)))
+       (and (fx<=? k 32)
+            (or (fx=? k 32) (and (fx>=? k 9) (fx<=? k 13))))))))
+
+;; Fast splitter for #"\s+": tight fixnum scan over sa-ustring-ref with zero
+;; irregex/matcher allocation and direct pvec construction.
+(define (str-split-ws+-pvec s limit)
+  (let* ((s (jolt-need-str s))
+         (len (string-length s)))
+    (if (or (fx=? limit 1) (fx=? len 0))
+        (mk-pvec 1 pv-bits pv-empty-node (vector s) #f)
+        (let ((cap (and (fx>? limit 0) (fx- limit 1)))
+              (drop-trailing? (fx=? limit 0)))
+          (let loop ((start 0) (i 0) (out '()) (nout 0))
+            (if (fx>=? i len)
+                (if (fx=? nout 0)
+                    (mk-pvec 1 pv-bits pv-empty-node (vector s) #f)
+                    (let ((tail-part (if (fx=? start len) "" (substring s start len))))
+                      (split-finish-rev (cons tail-part out) (fx+ nout 1) drop-trailing?)))
+                (if (java-rx-ws? (sa-ustring-ref s i))
+                    (let skip ((j (fx+ i 1)))
+                      (if (and (fx<? j len) (java-rx-ws? (sa-ustring-ref s j)))
+                          (skip (fx+ j 1))
+                          (let* ((part (if (fx=? start i) "" (substring s start i)))
+                                 (out2 (cons part out))
+                                 (nout2 (fx+ nout 1)))
+                            (if (and cap (fx>=? nout2 cap))
+                                (let ((rest-part (if (fx=? j len) "" (substring s j len))))
+                                  (rev-list->pvec (cons rest-part out2) (fx+ nout2 1)))
+                                (loop j j out2 nout2)))))
+                    (loop start (fx+ i 1) out nout))))))))
+
+;; Fast splitter for #"\s": single Java whitespace character.
+(define (str-split-ws-pvec s limit)
+  (let* ((s (jolt-need-str s))
+         (len (string-length s)))
+    (if (or (fx=? limit 1) (fx=? len 0))
+        (mk-pvec 1 pv-bits pv-empty-node (vector s) #f)
+        (let ((cap (and (fx>? limit 0) (fx- limit 1)))
+              (drop-trailing? (fx=? limit 0)))
+          (let loop ((start 0) (i 0) (out '()) (nout 0))
+            (if (fx>=? i len)
+                (if (fx=? nout 0)
+                    (mk-pvec 1 pv-bits pv-empty-node (vector s) #f)
+                    (let ((tail-part (if (fx=? start len) "" (substring s start len))))
+                      (split-finish-rev (cons tail-part out) (fx+ nout 1) drop-trailing?)))
+                (if (java-rx-ws? (sa-ustring-ref s i))
+                    (let* ((part (if (fx=? start i) "" (substring s start i)))
+                           (out2 (cons part out))
+                           (nout2 (fx+ nout 1))
+                           (next (fx+ i 1)))
+                      (if (and cap (fx>=? nout2 cap))
+                          (let ((rest-part (if (fx=? next len) "" (substring s next len))))
+                            (rev-list->pvec (cons rest-part out2) (fx+ nout2 1)))
+                          (loop next next out2 nout2)))
+                    (loop start (fx+ i 1) out nout))))))))
+
+;; Fast splitter for a single-character literal (e.g. #"\n", #",", #" ").
+(define (str-split-char-pvec s ch limit)
+  (let* ((s (jolt-need-str s))
+         (len (string-length s)))
+    (if (or (fx=? limit 1) (fx=? len 0))
+        (mk-pvec 1 pv-bits pv-empty-node (vector s) #f)
+        (let ((cap (and (fx>? limit 0) (fx- limit 1)))
+              (drop-trailing? (fx=? limit 0)))
+          (let loop ((start 0) (i 0) (out '()) (nout 0))
+            (if (fx>=? i len)
+                (if (fx=? nout 0)
+                    (mk-pvec 1 pv-bits pv-empty-node (vector s) #f)
+                    (let ((tail-part (if (fx=? start len) "" (substring s start len))))
+                      (split-finish-rev (cons tail-part out) (fx+ nout 1) drop-trailing?)))
+                (if (eq? (sa-ustring-ref s i) ch)
+                    (let* ((part (if (fx=? start i) "" (substring s start i)))
+                           (out2 (cons part out))
+                           (nout2 (fx+ nout 1))
+                           (next (fx+ i 1)))
+                      (if (and cap (fx>=? nout2 cap))
+                          (let ((rest-part (if (fx=? next len) "" (substring s next len))))
+                            (rev-list->pvec (cons rest-part out2) (fx+ nout2 1)))
+                          (loop next next out2 nout2)))
+                    (loop start (fx+ i 1) out nout))))))))
+
+;; Fast splitter for a single-character literal with + quantifier (e.g. #" +", #",+").
+(define (str-split-char+-pvec s ch limit)
+  (let* ((s (jolt-need-str s))
+         (len (string-length s)))
+    (if (or (fx=? limit 1) (fx=? len 0))
+        (mk-pvec 1 pv-bits pv-empty-node (vector s) #f)
+        (let ((cap (and (fx>? limit 0) (fx- limit 1)))
+              (drop-trailing? (fx=? limit 0)))
+          (let loop ((start 0) (i 0) (out '()) (nout 0))
+            (if (fx>=? i len)
+                (if (fx=? nout 0)
+                    (mk-pvec 1 pv-bits pv-empty-node (vector s) #f)
+                    (let ((tail-part (if (fx=? start len) "" (substring s start len))))
+                      (split-finish-rev (cons tail-part out) (fx+ nout 1) drop-trailing?)))
+                (if (eq? (sa-ustring-ref s i) ch)
+                    (let skip ((j (fx+ i 1)))
+                      (if (and (fx<? j len) (eq? (sa-ustring-ref s j) ch))
+                          (skip (fx+ j 1))
+                          (let* ((part (if (fx=? start i) "" (substring s start i)))
+                                 (out2 (cons part out))
+                                 (nout2 (fx+ nout 1)))
+                            (if (and cap (fx>=? nout2 cap))
+                                (let ((rest-part (if (fx=? j len) "" (substring s j len))))
+                                  (rev-list->pvec (cons rest-part out2) (fx+ nout2 1)))
+                                (loop j j out2 nout2)))))
+                    (loop start (fx+ i 1) out nout))))))))
+
+;; Fast splitter for a simple positive ASCII [...] class.
+(define (str-split-cset-pvec s tbl limit)
+  (let* ((s (jolt-need-str s))
+         (len (string-length s)))
+    (if (or (fx=? limit 1) (fx=? len 0))
+        (mk-pvec 1 pv-bits pv-empty-node (vector s) #f)
+        (let ((cap (and (fx>? limit 0) (fx- limit 1)))
+              (drop-trailing? (fx=? limit 0)))
+          (let loop ((start 0) (i 0) (out '()) (nout 0))
+            (if (fx>=? i len)
+                (if (fx=? nout 0)
+                    (mk-pvec 1 pv-bits pv-empty-node (vector s) #f)
+                    (let ((tail-part (if (fx=? start len) "" (substring s start len))))
+                      (split-finish-rev (cons tail-part out) (fx+ nout 1) drop-trailing?)))
+                (let ((k (char->integer (sa-ustring-ref s i))))
+                  (if (and (fx<? k 128) (sa-uvector-ref tbl k))
+                      (let* ((part (if (fx=? start i) "" (substring s start i)))
+                             (out2 (cons part out))
+                             (nout2 (fx+ nout 1))
+                             (next (fx+ i 1)))
+                        (if (and cap (fx>=? nout2 cap))
+                            (let ((rest-part (if (fx=? next len) "" (substring s next len))))
+                              (rev-list->pvec (cons rest-part out2) (fx+ nout2 1)))
+                            (loop next next out2 nout2)))
+                      (loop start (fx+ i 1) out nout)))))))))
+
+;; Fast splitter for a simple positive ASCII [...]+ class (e.g. #"[ \t]+").
+(define (str-split-cset+-pvec s tbl limit)
+  (let* ((s (jolt-need-str s))
+         (len (string-length s)))
+    (if (or (fx=? limit 1) (fx=? len 0))
+        (mk-pvec 1 pv-bits pv-empty-node (vector s) #f)
+        (let ((cap (and (fx>? limit 0) (fx- limit 1)))
+              (drop-trailing? (fx=? limit 0)))
+          (let loop ((start 0) (i 0) (out '()) (nout 0))
+            (if (fx>=? i len)
+                (if (fx=? nout 0)
+                    (mk-pvec 1 pv-bits pv-empty-node (vector s) #f)
+                    (let ((tail-part (if (fx=? start len) "" (substring s start len))))
+                      (split-finish-rev (cons tail-part out) (fx+ nout 1) drop-trailing?)))
+                (let ((k (char->integer (sa-ustring-ref s i))))
+                  (if (and (fx<? k 128) (sa-uvector-ref tbl k))
+                      (let skip ((j (fx+ i 1)))
+                        (if (and (fx<? j len)
+                                 (let ((k2 (char->integer (sa-ustring-ref s j))))
+                                   (and (fx<? k2 128) (sa-uvector-ref tbl k2))))
+                            (skip (fx+ j 1))
+                            (let* ((part (if (fx=? start i) "" (substring s start i)))
+                                   (out2 (cons part out))
+                                   (nout2 (fx+ nout 1)))
+                              (if (and cap (fx>=? nout2 cap))
+                                  (let ((rest-part (if (fx=? j len) "" (substring s j len))))
+                                    (rev-list->pvec (cons rest-part out2) (fx+ nout2 1)))
+                                  (loop j j out2 nout2)))))
+                      (loop start (fx+ i 1) out nout)))))))))
+
+;; Fast splitter for #"\r?\n" (clojure.string/split-lines and explicit #"\r?\n").
+;; Scanning for \n and dropping an immediately preceding \r matches \r?\n
+;; exactly (a bare \r is not a terminator). Supports positive, zero, and
+;; negative limits with full JVM Pattern.split semantics.
+(define (str-split-crlf-pvec s limit)
+  (let* ((s (jolt-need-str s))
+         (len (string-length s)))
+    (if (or (fx=? limit 1) (fx=? len 0))
+        (mk-pvec 1 pv-bits pv-empty-node (vector s) #f)
+        (let ((cap (and (fx>? limit 0) (fx- limit 1)))
+              (drop-trailing? (fx=? limit 0)))
+          (let loop ((start 0) (i 0) (out '()) (nout 0))
+            (if (fx>=? i len)
+                (if (fx=? nout 0)
+                    (mk-pvec 1 pv-bits pv-empty-node (vector s) #f)
+                    (let ((tail-part (if (fx=? start len) "" (substring s start len))))
+                      (split-finish-rev (cons tail-part out) (fx+ nout 1) drop-trailing?)))
+                (if (eq? (sa-ustring-ref s i) #\newline)
+                    (let* ((end (if (and (fx>? i start) (eq? (sa-ustring-ref s (fx- i 1)) #\return))
+                                    (fx- i 1)
+                                    i))
+                           (part (if (fx=? start end) "" (substring s start end)))
+                           (out2 (cons part out))
+                           (nout2 (fx+ nout 1))
+                           (next (fx+ i 1)))
+                      (if (and cap (fx>=? nout2 cap))
+                          (let ((rest-part (if (fx=? next len) "" (substring s next len))))
+                            (rev-list->pvec (cons rest-part out2) (fx+ nout2 1)))
+                          (loop next next out2 nout2)))
+                    (loop start (fx+ i 1) out nout))))))))
+
+;; Fast splitter for a multi-character literal separator (plen >= 2), building
+;; the BMH skip table once per split when the haystack is long enough.
+(define (str-split-lit-pvec s sep limit)
   (let* ((s (jolt-need-str s))
          (slen (string-length s))
          (plen (string-length sep)))
-    (let loop ((start 0) (out '()) (nout 0))
-      (if (and limit (fx>=? nout (fx- limit 1)))
-          (reverse (cons (substring s start slen) out))
-          (let ((i (str-index-of s sep start)))
-            (if (fx<? i 0)
-                (reverse (cons (substring s start slen) out))
-                (loop (fx+ i plen) (cons (substring s start i) out) (fx+ nout 1))))))))
+    (if (or (fx=? limit 1) (fx<? slen plen))
+        (mk-pvec 1 pv-bits pv-empty-node (vector s) #f)
+        (let* ((cap (and (fx>? limit 0) (fx- limit 1)))
+               (drop-trailing? (fx=? limit 0))
+               (tbl (and (str-bmh-worth? slen plen) (str-bmh-table sep plen))))
+          (let loop ((start 0) (out '()) (nout 0))
+            (let ((i (if tbl (str-index-of/bmh s sep start tbl) (str-index-of s sep start))))
+              (if (fx<? i 0)
+                  (if (fx=? nout 0)
+                      (mk-pvec 1 pv-bits pv-empty-node (vector s) #f)
+                      (let ((tail-part (if (fx=? start slen) "" (substring s start slen))))
+                        (split-finish-rev (cons tail-part out) (fx+ nout 1) drop-trailing?)))
+                  (let* ((part (if (fx=? start i) "" (substring s start i)))
+                         (out2 (cons part out))
+                         (nout2 (fx+ nout 1))
+                         (next (fx+ i plen)))
+                    (if (and cap (fx>=? nout2 cap))
+                        (let ((rest-part (if (fx=? next slen) "" (substring s next slen))))
+                          (rev-list->pvec (cons rest-part out2) (fx+ nout2 1)))
+                        (loop next out2 nout2))))))))))
 
-;; clojure.string/split-lines, which is (split s #"\r?\n") — the one line-shaped
-;; pattern that is NOT a literal, so the recognizer above cannot help it and it
-;; kept paying an irregex search per line (1201 ms against babashka's 234 ms).
-;; Scanning for \n and dropping a \r immediately before it is the same language:
-;; \r?\n matches \n with an optional \r in front, and nothing else — a BARE \r
-;; is not a terminator here (that is line-seq's rule, not this one).
-;; Trailing empties are dropped by the wrapper, as they are for limit 0.
-(define (str-split-lines s)
-  (let* ((s (jolt-need-str s))
-         (len (string-length s)))
-    (let loop ((start 0) (out '()))
-      (let ((i (str-char-index s #\newline start)))
-        (if (fx<? i 0)
-            (reverse (cons (substring s start len) out))
-            (let ((end (if (and (fx>? i start) (char=? (string-ref s (fx- i 1)) #\return))
-                           (fx- i 1)
-                           i)))
-              (loop (fx+ i 1) (cons (substring s start end) out))))))))
+;; General engine splitter -> pvec directly (no reverse, no apply jolt-vector).
+(define (str-split-engine-pvec irx s limit)
+  (let-values (((rev n) (re-split-rev irx s (and (fx>? limit 0) limit))))
+    (split-finish-rev rev n (fx=? limit 0))))
 
-;; (str-split pat s [limit]) -> parts. Regex or literal separator; a positive
-;; limit caps the part count (the unsplit tail kept), matching core-str-split.
+;; Unified pvec splitter with full JVM Pattern.split limit semantics:
+;;   limit > 0: cap at limit parts (last part is unsplit tail)
+;;   limit = 0: split fully, drop trailing empty strings (except [s] on no match)
+;;   limit < 0: split fully, keep trailing empty strings
+(define (str-split-pvec pat s limit)
+  (cond
+    ((jolt-regex? pat)
+     (let ((plan (regex-t-split-plan pat)))
+       (cond
+         ((eq? plan 'ws+) (str-split-ws+-pvec s limit))
+         ((vector? plan) (str-split-char-pvec s (vector-ref plan 1) limit))
+         ((eq? plan 'crlf) (str-split-crlf-pvec s limit))
+         ((eq? plan 'ws) (str-split-ws-pvec s limit))
+         ((pair? plan)
+          (case (car plan)
+            ((lit) (str-split-lit-pvec s (cdr plan) limit))
+            ((char+) (str-split-char+-pvec s (cdr plan) limit))
+            ((cset+) (str-split-cset+-pvec s (cdr plan) limit))
+            ((cset) (str-split-cset-pvec s (cdr plan) limit))
+            (else (str-split-engine-pvec (regex-t-irx pat) s limit))))
+         (else (str-split-engine-pvec (regex-t-irx pat) s limit)))))
+    ((string? pat)
+     (let ((plen (string-length pat)))
+       (cond
+         ((fx=? plen 1) (str-split-char-pvec s (sa-ustring-ref pat 0) limit))
+         ((fx>? plen 1) (str-split-lit-pvec s pat limit))
+         (else
+          (let* ((parts (str-literal-split s pat))
+                 (parts (if (and (fx>? limit 0) (fx>? (length parts) limit))
+                            (append (list-head parts (fx- limit 1))
+                                    (list (str-join-strs (list-tail parts (fx- limit 1)) pat)))
+                            parts))
+                 (parts (if (and (fx=? limit 0) (pair? parts) (pair? (cdr parts)))
+                            (str-split-drop-trailing parts)
+                            parts)))
+            (make-pvec (list->vector parts)))))))
+    (else
+     (let ((parts (str-literal-split s pat)))
+       (make-pvec (list->vector parts))))))
+
+;; (str-split pat s [limit]) -> parts pvec. Regex or literal separator; keeps
+;; trailing empty strings (clojure.string/split passes limit=0 through
+;; str-split-pvec directly via post-prelude-str.ss).
 (define (str-split pat s . opt)
-  (let ((limit (if (and (pair? opt) (not (jolt-nil? (car opt)))) (jolt-int-cast (car opt)) #f)))
-    (if (jolt-regex? pat)
-        (let ((src (regex-t-source pat)))
-          (apply jolt-vector
-                 (cond
-                   ;; clojure.string/split-lines is (split s #"\r?\n"), the one
-                   ;; line-shaped pattern that is not a literal, so it kept
-                   ;; paying an irregex search per line. Recognised here rather
-                   ;; than in stdlib/clojure/string.clj so the whole recognizer
-                   ;; lives in one place — and so `(split s #"\r?\n")` spelled
-                   ;; out by hand is just as fast as the named wrapper.
-                   ((and (not limit) (string=? src "\\r?\\n")) (str-split-lines s))
-                   ((regex-literal-text src) => (lambda (lit) (literal-split s lit limit)))
-                   (else (re-split (regex-t-irx pat) s limit)))))
-        (let ((parts (str-literal-split s pat)))
-          (apply jolt-vector
-            (if (and limit (fx>? limit 0) (fx>? (length parts) limit))
-                (append (list-head parts (fx- limit 1))
-                        (list (str-join-strs (list-tail parts (fx- limit 1)) pat)))
-                parts))))))
+  (let ((limit (if (and (pair? opt) (not (jolt-nil? (car opt)))) (jolt-int-cast (car opt)) -1)))
+    (str-split-pvec pat s (if (fx>? limit 0) limit -1))))
+
+;; Join a Scheme list of strings STRS with SEP into one pre-sized string.
 (define (str-join-strs strs sep)
-  (let loop ((xs strs) (first #t) (acc '()))
-    (cond ((null? xs) (apply string-append (reverse acc)))
-          (first (loop (cdr xs) #f (cons (car xs) acc)))
-          (else (loop (cdr xs) #f (cons (car xs) (cons sep acc)))))))
+  (cond
+    ((null? strs) "")
+    ((null? (cdr strs)) (car strs))
+    (else
+     (let loop ((xs strs) (cnt 0) (total 0))
+       (if (pair? xs)
+           (loop (cdr xs) (fx+ cnt 1) (fx+ total (string-length (car xs))))
+           (let* ((seplen (string-length sep))
+                  (out (make-string (fx+ total (fx* seplen (fx- cnt 1)))))
+                  (s0 (car strs))
+                  (l0 (string-length s0)))
+             (when (fx>? l0 0) (sa-string-copy-range! out 0 s0 0 l0))
+             (let copy ((xs (cdr strs)) (pos l0))
+               (if (pair? xs)
+                   (let* ((s (car xs)) (sl (string-length s)))
+                     (when (fx>? seplen 0) (sa-string-copy-range! out pos sep 0 seplen))
+                     (let ((p1 (fx+ pos seplen)))
+                       (when (fx>? sl 0) (sa-string-copy-range! out p1 s 0 sl))
+                       (copy (cdr xs) (fx+ p1 sl))))
+                   out))))))))
 
 ;; (str-replace-all pat repl s) / (str-replace pat repl s) — regex or literal.
 (define (str-replace-all pat repl s)
@@ -1560,10 +2100,9 @@
 (def-var! "clojure.core" "str-reverse-b" str-reverse-b)
 (def-var! "clojure.core" "str-join" str-join)
 (def-var! "clojure.core" "str-split" str-split)
-;; str-split-lines is deliberately NOT def-var!'d: it answers a Scheme list, not
-;; a jolt vector, so an overlay caller would get #object[:object]. str-split
-;; above is its one entry point, and clojure.string/split-lines reaches it by
-;; being (split s #"\r?\n") — the pattern the recognizer picks out.
+;; str-split-crlf-pvec and str-split-pvec are internal Chez-only helpers;
+;; clojure.string/split, split-lines, and join bind directly to them in
+;; post-prelude-str.ss.
 (def-var! "clojure.core" "str-replace" str-replace)
 (def-var! "clojure.core" "str-replace-all" str-replace-all)
 

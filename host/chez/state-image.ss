@@ -631,7 +631,7 @@
   (and (record? x)
        (memq (record-type-uid (record-rtd x))
              '(chez-pvec-v3 chez-pset-v2 chez-cseq-v6 chez-cseq-v7 jolt-lazyseq-v2 jolt-lazyseq-v3 empty-list-v2
-               async-chan-v3 async-buffer-v1))
+               async-chan-v3 async-buffer-v1 jolt-regex-v2))
        #t))
 (define (legacy-cell head tail kind cvec ci crest meta)
   (if cvec
@@ -644,6 +644,7 @@
          (f (lambda (i) ((record-accessor rtd i) x))))
     (case (record-type-uid rtd)
       ((chez-pvec-v3) (mk-pvec (f 0) (f 1) (f 2) (f 3) (f 4)))
+      ((jolt-regex-v2) (make-regex-t (f 0) #f #f))
       ;; the backing map may itself be a legacy pmap
       ((chez-pset-v2) (make-pset (let ((m (f 0))) (if (image-legacy-pmap? m) (legacy-pmap->pmap m) m))))
       ;; head tail forced? kind cvec ci crest [lock [meta]]: the chunk fields make
@@ -1595,11 +1596,11 @@
                              ;; alone; the restored pattern recompiles on
                              ;; its next match.
                              ((regex-t? x)
-                              (cond ((not (regex-t-irx-cell x))
+                              (cond ((and (not (regex-t-irx-cell x)) (not (regex-t-split-cell x)))
                                      (hashtable-set! memo x x)
                                      (if rebuild? x #t))
                                     (rebuild?
-                                     (let ((nx (make-regex-t (regex-t-source x) #f)))
+                                     (let ((nx (make-regex-t (regex-t-source x) #f #f)))
                                        (hashtable-set! memo x nx)
                                        nx))
                                     (else (hashtable-set! memo x #t) #t)))
