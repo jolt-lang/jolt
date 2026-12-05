@@ -28,8 +28,7 @@
           children      ; directory name -> child names, newest first
           (mutable order) ; names in the order they were made, newest first
           dir           ; the zipdir read at open, or #f for a new archive
-          default-time  ; the archive's mtime at open: a pseudo directory's times
-          (mutable provider))
+          default-time) ; the archive's mtime at open: a pseudo directory's times
   (nongenerative jolt-zipfs-v1))
 (define-record-type zent
   (fields kind (mutable bytes) dirent (mutable mtime))
@@ -108,7 +107,7 @@
                   (else (nio-no-such-file fp))))
          (z (make-zipfs fp key (make-mutex) #t (not exists?)
                         (make-hashtable string-hash string=?) (make-hashtable string-hash string=?)
-                        '() d (if exists? (* 1000 (quotient (sa-file-mtime-ms fp) 1000)) (zipfs-now)) #f)))
+                        '() d (if exists? (* 1000 (quotient (sa-file-mtime-ms fp) 1000)) (zipfs-now)))))
     (when d
       (vector-for-each
        (lambda (ent)
@@ -608,7 +607,7 @@
    (cons "getFileStore" (lambda (path) (zpath-require path) (zipfs-file-store (nio-path-filesystem path))))
    (cons "walkFileTree" (lambda (start . args)
                           (nio-walk-tree start args zpath-require zpath-children make-zip-basic-attrs)))))
-(define zipfs-provider
+(define zip-nio-provider
   (make-nio-provider
    "jar"
    (lambda () #f)
@@ -629,7 +628,7 @@
    zipfs-new-from-uri
    zipfs-get-by-uri
    zpath-bytes))
-(register-nio-provider! "zip-nio-filesystem" zipfs-provider)
+(register-nio-provider! "zip-nio-filesystem" zip-nio-provider)
 (set! nio-new-file-system-from-path zipfs-new-from-path)
 
 (register-host-methods! "zip-file-system-provider"
@@ -650,13 +649,13 @@
 (jch-register-supers! "jdk.nio.zipfs.ZipFileSystemProvider" '("java.nio.file.spi.FileSystemProvider"))
 (hashtable-set! jhost-tag->fqn "zip-nio-filesystem" "jdk.nio.zipfs.ZipFileSystem")
 (jch-register-supers! "jdk.nio.zipfs.ZipFileSystem" '("java.nio.file.FileSystem"))
+;; One provider for every zip filesystem, as FileSystemProvider.installedProviders
+;; holds one ZipFileSystemProvider.
+(define zip-file-system-provider (make-jhost "zip-file-system-provider" #f))
 (define (zfs-open-fs fs) (zipfs-ensure-open! (zfs-of fs)) fs)
 (register-host-methods! "zip-nio-filesystem"
   (list
-   (cons "provider" (lambda (fs)
-                      (let ((z (zfs-of fs)))
-                        (or (zipfs-provider z)
-                            (let ((p (make-jhost "zip-file-system-provider" fs))) (zipfs-provider-set! z p) p)))))
+   (cons "provider" (lambda (fs) zip-file-system-provider))
    (cons "getPath" (lambda (fs first . more) (zfs-open-fs fs) (npath-get-strings-on fs first more)))
    (cons "getPathMatcher" (lambda (fs spec) (zfs-open-fs fs) (npath-make-matcher-on #f (npath-string-of spec))))
    (cons "getSeparator" (lambda (fs) "/"))
