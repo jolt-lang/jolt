@@ -225,6 +225,7 @@ endif
 # The `+` on the sub-make hands the jobserver down; without it the sub-make runs
 # -j1 and a parallel gate silently serializes.
 define run-gate
+@$(CHEZ) --script host/chez/chez-patched-check.ss '$(CHEZ)'
 @rm -f '$(GATE-RECEIPT)'
 +@if $(MAKE) --no-print-directory gate-run-$(1); then \
   mkdir -p target; \
@@ -346,6 +347,7 @@ ci-shard:
 	@case '$(SHARD-TIER)' in full|pr) ;; *) echo "ci-shard: SHARD-TIER must be full or pr, not '$(SHARD-TIER)'"; exit 2;; esac
 	@if ! [ '$(SHARDS)' -ge 1 ] 2>/dev/null || ! [ '$(SHARD)' -ge 1 ] 2>/dev/null || [ '$(SHARD)' -gt '$(SHARDS)' ]; then \
 	  echo "ci-shard: need 1 <= SHARD <= SHARDS, got SHARD=$(SHARD) SHARDS=$(SHARDS)"; exit 2; fi
+	@$(CHEZ) --script host/chez/chez-patched-check.ss '$(CHEZ)'
 	@echo "ci-shard: $(SHARD-SET) ($(SHARD-TIER) tier) shard $(SHARD)/$(SHARDS), $(words $(SHARD-GATES)) of $(words $(SHARD-POOL)) gates"
 	@mkdir -p target && rm -f '$(GATE-TIMES)'
 	+@if $(MAKE) --no-print-directory gate-run-ci-shard GATE-TIMING=1; then \
