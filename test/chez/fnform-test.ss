@@ -309,10 +309,13 @@
 (ok "...and is not registered as a literal" (not (image-fn-form-lookup "app/direct")))
 ;; A backtrace shows the named literal as <ns>/<def>/<name>, the way
 ;; clojure.stacktrace demunges user$f$mapi__12; the counter is a compiler
-;; artifact. An anonymous literal's label is shown as is.
+;; artifact. An anonymous literal's label reads as Clojure demunges the class the
+;; JVM compiles it into (ns$def$fn__n -> ns/def/fn--n).
 (ok "display: named literal" (string=? (srcreg-display-name "jfn$app/a$0/mapi") "app/a/mapi"))
 (ok "display: named literal outside a def" (string=? (srcreg-display-name "jfn$app/$0/f") "app/f"))
-(ok "display: anon literal is shown as is" (string=? (srcreg-display-name "jfn$app/a$0") "jfn$app/a$0"))
+(ok "display: anon literal" (string=? (srcreg-display-name "jfn$app/a$0") "app/a/fn--0"))
+(ok "display: anon literal outside a def" (string=? (srcreg-display-name "jfn$app/$12") "app/fn--12"))
+(ok "display: anon literal's parts are demunged" (string=? (srcreg-display-name "jfn$a$$b/c$P$3") "a$b/c'/fn--3"))
 (ok "display: a user name is left alone" (string=? (srcreg-display-name "jfn") "jfn"))
 ;; the inline splicer alpha-renames a named literal inside a spliced callee
 ;; (step-boom -> step-boom__il22); that artifact is stripped from the label too
