@@ -845,14 +845,16 @@
 (define jolt-profile-retired (make-hashtable equal-hash equal?))
 (define jolt-profile-pass-every 1024)
 (define jolt-profile-noted 0)
-(define (jolt-profile-marker-table text)
+;; BASE: the line the unit starts on, which its relative markers count from.
+(define (jolt-profile-marker-table text base)
   (let ((n (string-length text)))
     (jolt-marker-scan text
       (lambda (start end entry)
         (let skip ((j end))
           (if (and (fx<? j n) (char-whitespace? (string-ref text j)))
               (skip (fx+ j 1))
-              (vector start j entry)))))))
+              (vector start j entry))))
+      base)))
 ;; The entry of the marker a counter spanning [bfp, efp) with count k carries
 ;; itself — its own, or the first inside it when that call's count (from
 ;; call-count, offset -> count) is k — or #f.
@@ -943,7 +945,8 @@
                  (let ((v (if (pmap? pos) (jolt-get pos kw jolt-nil) jolt-nil)))
                    (if (jolt-nil? v) #f v))))
         (labels (if (string? ns) (jolt-profile-form-labels written ns) (cons '() #f))))
-    (vector (jolt-profile-marker-table text)
+    (vector (jolt-profile-marker-table
+             text (let ((l (field jolt-profile-kw-line))) (and (fixnum? l) (fx>? l 0) l)))
             (field jolt-profile-kw-file) (field jolt-profile-kw-line)
             (car labels) (cdr labels) '())))
 ;; Called under jolt-eval-source-mutex (jolt-register-eval-marker-table!).
