@@ -3617,6 +3617,8 @@
 ;; jolt.host/getenv follows, and the same failure if it is broken: the reference
 ;; reads as a class static and the seed form raises where it is used.
 (def-var! "jolt.host" "identity-hash" (lambda (x) (->num (jolt-identity-hasheq x))))
+;; the next number from a name-frame slot (converters.ss), nil outside a frame
+(def-var! "jolt.host" "name-frame-next!" (lambda (slot) (or (jolt-name-frame-next! slot) jolt-nil)))
 (load "host/chez/java/records-interop.ss")   ; exception hierarchy + instance-check taxonomy
 (load "host/chez/java/host-faults.ss")       ; a raw host fault caught = a typed throwable
 

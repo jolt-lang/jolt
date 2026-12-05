@@ -823,13 +823,17 @@
               ;; delimiter: )" here (jolt-3amm).
               ;; the value of the last form is the load's, as Compiler.load's is
               ;; pos: the reader's (line . col) at i, kept only for a wrap
+              (ce-with-occurrences (lambda ()
               (let ((locate (make-ce-locator src)))
               (let loop ((i0 0) (ord 0) (last jolt-nil) (pos0 '(1 . 1)))
                 (if (>= i0 end)
                     last
                   (let* ((i (if w (ce-skip-ws src i0 end) i0))
                          (pos (if w (ce-advance src i0 i (car pos0) (cdr pos0)) pos0)))
-                  (let-values (((form j) (rdr-read-top src i end)))
+                  ;; a form whose read minted names reads again with numbers seeded
+                  ;; from its text (compile-eval.ss ce-read-stable)
+                  (let-values (((form j) (ce-read-stable src i (chez-current-ns)
+                                                         (lambda () (rdr-read-top src i end)))))
                     (if (<= j i)
                         last
                       ;; ord counts every top-level form read (the ns form
@@ -862,7 +866,7 @@
                                                    (jolt-load-frames))))
                               (jolt-compile-eval-form form
                                                       (chez-current-ns)))))))
-                            (loop j (fx+ ord 1) v (if w (ce-advance src i j (car pos) (cdr pos)) pos)))))))))))))))))
+                            (loop j (fx+ ord 1) v (if w (ce-advance src i j (car pos) (cdr pos)) pos)))))))))))))))))))
 
 ;; --- AOT / compile cache for required namespaces ----------------------------
 ;; A disk-backed namespace is recompiled from source on EVERY run (load-jolt-file

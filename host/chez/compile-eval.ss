@@ -581,7 +581,48 @@
         (let ((l (jolt-get p ce-kw-line jolt-nil)) (c (jolt-get p ce-kw-column jolt-nil)))
           (if (and (fixnum? l) (fixnum? c)) (fx- 0 (fx+ (fx* l 65536) (fxmin c 65535))) 0))
         0)))
+;; --- per-form names -------------------------------------------------------------
+;; A form compiles inside a name frame (converters.ss) seeded from the form
+;; itself, so its emitted text does not depend on what compiled before it. The
+;; base mixes the form's hash, its namespace and how many equal forms this load
+;; has compiled before it: two (defanon) calls in one file still mint two
+;; gensyms, while a reload, which binds a fresh count, mints the names it minted
+;; last time. Bases start at 2^42, above the build's per-namespace ranges
+;; (build.ss bld-name-base), and each form owns 2^20 numbers.
+(define ce-form-occurrences (make-thread-parameter #f))
+(define (ce-name-base h ns tag)
+  (let* ((t (ce-form-occurrences))
+         (occ (if t
+                  (let* ((k (string-append tag ns ":" (number->string h)))
+                         (n (hashtable-ref t k 0)))
+                    (hashtable-set! t k (+ n 1))
+                    n)
+                  0))
+         (m (modulo (+ (* h 2654435761) (* (jolt-hash ns) 40503) (* occ 2246822519))
+                    (expt 2 39))))
+    (+ (expt 2 42) (* m (expt 2 20)))))
+;; Run THUNK with the reader's counters in a frame of their own when the first
+;; read of a form minted names (a #() literal, a `x# in a syntax-quote): the
+;; form is read again from its text, src[i,j), with numbers seeded from that
+;; text. READ is (lambda () (values form j)) over the reader at i.
+(define (ce-read-stable src i ns read)
+  (let ((a0 rdr-anon-counter) (s0 rdr-sq-gensym-counter))
+    (let-values (((form j) (read)))
+      (if (and (eqv? a0 rdr-anon-counter) (eqv? s0 rdr-sq-gensym-counter))
+          (values form j)
+          (parameterize ((jolt-name-frame
+                          (make-jolt-name-frame
+                           (ce-name-base (jolt-hash (substring src i j)) ns "r:"))))
+            (read))))))
+;; Bind a fresh occurrence count for one load (a file, an eval-string).
+(define (ce-with-occurrences thunk)
+  (parameterize ((ce-form-occurrences (make-hashtable string-hash string=?)))
+    (thunk)))
+
 (define (jolt-analyze-emit-form form ns)
+  (parameterize ((jolt-name-frame (make-jolt-name-frame (ce-name-base (jolt-hash form) ns ""))))
+    (jolt-analyze-emit-form* form ns)))
+(define (jolt-analyze-emit-form* form ns)
   (let* ((armed (jolt-eval-site-armed))
          (emit (if armed jolt-ce-emit-sited jolt-ce-emit)))
    (parameterize ((jolt-eval-site-armed #f))
@@ -896,7 +937,11 @@
 ;; Source string -> value (read one form, compile + eval on Chez, in the
 ;; top-level environment where rt.ss's runtime procedures live).
 (define (jolt-compile-eval src ns)
-  (jolt-compile-eval-form (jolt-ce-read src) ns))
+  (ce-with-occurrences
+   (lambda ()
+     (let-values (((form j) (ce-read-stable src 0 ns
+                                            (lambda () (values (jolt-ce-read src) (string-length src))))))
+       (jolt-compile-eval-form form ns)))))
 
 ;; clojure.core/load-string: read every form from the source string and compile+
 ;; eval each in the current ns, returning the last value (nil for blank input).
@@ -1134,7 +1179,8 @@
                                                 (if named? (cadr source) (ls-file-name path)))))
                               (else ls-file-cells))
           (lambda ()
-            (parameterize ((rdr-source-file path) (jolt-load-wrap #f))
+            (parameterize ((rdr-source-file path) (jolt-load-wrap #f)
+                           (ce-form-occurrences (make-hashtable string-hash string=?)))
              (let ((locate (make-ce-locator s)))
               ;; rdr-read-top, not rdr-read-form: a stray close delimiter is
               ;; "Unmatched delimiter", raised when the read reaches it, after the
@@ -1146,7 +1192,8 @@
                     result
                     (let* ((k (if w (ce-skip-ws s i end) i))
                            (pos (if w (ce-advance s i k (car pos) (cdr pos)) pos)))
-                      (let-values (((form j) (rdr-read-top s k end)))
+                      (let-values (((form j) (ce-read-stable s k (chez-current-ns)
+                                                             (lambda () (rdr-read-top s k end)))))
                         (if (> j k)
                             (loop j
                                   (if (rdr-eof? form)

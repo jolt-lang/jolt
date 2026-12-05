@@ -94,7 +94,7 @@
 ;; it is two steps, and two threads that interleaved between them got the same name.
 (def ^:private gensym-counter (atom 0))
 (defn- gen-name [prefix]
-  (str "_r$" prefix (dec (swap! gensym-counter inc))))
+  (str "_r$" prefix (or (jolt.host/name-frame-next! 4) (dec (swap! gensym-counter inc)))))
 
 (defn set-name-counter!
   "Reseed the counter behind generated names. The build driver does this at each

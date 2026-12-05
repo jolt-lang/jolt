@@ -1057,9 +1057,10 @@
 (define (rdr-anon-gensym)
   (jolt-symbol #f (string-append "p__"
                                  (number->string
-                                  (jolt-with-mutex rdr-name-counter-mutex
-                                    (set! rdr-anon-counter (+ rdr-anon-counter 1))
-                                    rdr-anon-counter))
+                                  (or (jolt-name-frame-next! 1)
+                                      (jolt-with-mutex rdr-name-counter-mutex
+                                        (set! rdr-anon-counter (+ rdr-anon-counter 1))
+                                        rdr-anon-counter)))
                                  "#")))
 ;; % ->1, %& ->'rest, %N ->N, any other %-token ->'bad, a non-% name ->#f. The
 ;; reference's ArgReader matches %(?:(&)|([1-9][0-9]*))? and raises on anything
@@ -2126,9 +2127,10 @@
 (define (rdr-sq-gensym base)
   (jolt-symbol #f (string-append base "__"
                                  (number->string
-                                  (jolt-with-mutex rdr-name-counter-mutex
-                                    (set! rdr-sq-gensym-counter (fx+ rdr-sq-gensym-counter 1))
-                                    rdr-sq-gensym-counter))
+                                  (or (jolt-name-frame-next! 2)
+                                      (jolt-with-mutex rdr-name-counter-mutex
+                                        (set! rdr-sq-gensym-counter (fx+ rdr-sq-gensym-counter 1))
+                                        rdr-sq-gensym-counter)))
                                  "__auto__")))  ; the reference's x__N__auto__
 
 ;; special forms / interop heads stay bare in backquote, like the JVM reader

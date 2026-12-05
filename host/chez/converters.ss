@@ -351,6 +351,40 @@
        (jolt-symbol/unpooled (if (jolt-nil? ns) #f ns) nm)))
     (args (throw-jvm (quote ArityException) "Wrong number of args passed to: symbol"))))
 
+;; --- per-form name frames -----------------------------------------------------
+;; While a top-level form compiles to run (compile-eval.ss jolt-analyze-emit-form,
+;; and the loaders' re-read of a form whose read minted names), every counter
+;; whose numbers reach the emitted text draws from a frame seeded from that form
+;; instead of from its process-wide counter. The same form then emits the same
+;; text however many names the process minted before it, which is what lets a
+;; compile be cached on its text. The frame lives in a thread parameter bound by
+;; parameterize, so concurrent compiles each keep their own, and a fiber's is
+;; rebound when it resumes. A thread forked during the compile inherits the
+;; parameter but not the frame: the owner slot sends it to the process counters.
+;;
+;; Slots: 0 gensym, 1 #() params, 2 read-time syntax-quote, 3 compile-time
+;; syntax-quote, 4 analyzer locals, 5 a namespace's anon fn literals (registered
+;; names, so unique per form), 6 back-end labels, 7 inline renames (both lexical,
+;; so from 0). Slot 8 is the owning thread.
+(define jolt-name-frame (make-thread-parameter #f))
+(define (make-jolt-name-frame base)
+  (let ((v (make-vector 9 0)) (q (expt 2 18)))
+    (vector-set! v 0 base)
+    (vector-set! v 1 (+ base q))
+    (vector-set! v 2 (+ base (* 2 q)))
+    (vector-set! v 3 (+ base (* 3 q)))
+    (vector-set! v 4 base)
+    (vector-set! v 5 base)
+    (vector-set! v 8 (get-thread-id))
+    v))
+;; The next number from SLOT of this thread's frame, or #f outside one.
+(define (jolt-name-frame-next! slot)
+  (let ((f (jolt-name-frame)))
+    (and f (eqv? (vector-ref f 8) (get-thread-id))
+         (let ((n (+ (vector-ref f slot) 1)))
+           (vector-set! f slot n)
+           n))))
+
 ;; gensym: per-process counter. The bump and the read are ONE step — a bare
 ;; (set! c (+ c 1)) followed by a read of c is a read-modify-write, and two
 ;; threads that interleave in it draw the same number, which is the one thing
@@ -361,9 +395,10 @@
 (define jolt-gensym-mutex (make-mutex))
 (define (jolt-gensym . prefix)
   (let ((p (if (null? prefix) "G__" (car prefix)))
-        (n (jolt-with-mutex jolt-gensym-mutex
-             (set! jolt-gensym-counter (+ jolt-gensym-counter 1))
-             jolt-gensym-counter)))
+        (n (or (jolt-name-frame-next! 0)
+               (jolt-with-mutex jolt-gensym-mutex
+                 (set! jolt-gensym-counter (+ jolt-gensym-counter 1))
+                 jolt-gensym-counter))))
     (jolt-symbol #f
                  (string-append (if (string? p) p (jolt-str-render-one p))
                                 (number->string n)))))

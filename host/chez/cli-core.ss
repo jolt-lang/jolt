@@ -353,14 +353,16 @@
       (lambda ()
        (jolt-with-ns-load-vars
         (lambda ()
-    (let ((result (let ((locate (make-ce-locator expr)))
+    (let ((result (parameterize ((ce-form-occurrences (make-hashtable string-hash string=?)))
+                  (let ((locate (make-ce-locator expr)))
                   (let loop ((i 0) (result jolt-nil))
                     (if (>= i end)
                         result
                         ;; rdr-read-top: a stray close delimiter is an
                         ;; unmatched-delimiter error once the forms before it
                         ;; have run, as clojure.main -e has it, not end of input
-                        (let-values (((form j) (rdr-read-top expr i end)))
+                        (let-values (((form j) (ce-read-stable expr i (chez-current-ns)
+                                                               (lambda () (rdr-read-top expr i end)))))
                           (if (> j i)
                               (loop j (if (rdr-eof? form)
                                           result
@@ -376,7 +378,7 @@
                                             (ce-eval-sited
                                               (maybe-quote-require-args form)
                                               (chez-current-ns)))))
-                              result)))))))
+                              result))))))))
       (let ((s (jolt-repl-str result)))
         (when (and print? (not (string=? s "")))
           (display s) (newline))))))))))

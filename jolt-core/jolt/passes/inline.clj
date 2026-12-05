@@ -28,7 +28,7 @@
 (defn- rec-shapes [] (get @(:config (unit)) :record-shapes))
 
 (defn fresh [base]
-  (str base "__il" (swap! (:fresh-counter (unit)) inc)))
+  (str base "__il" (or (jolt.host/name-frame-next! 7) (swap! (:fresh-counter (unit)) inc))))
 
 ;; ---------------------------------------------------------------------------
 ;; Inlining. The back end stashes {:params [..] :body ir} on the var
