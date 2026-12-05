@@ -4342,6 +4342,9 @@
 
 ;; The application image's resources as a read-only NIO filesystem.
 (load "host/chez/java/embedded-archive.ss")
+;; After embedded-archive.ss: the "jar" scheme is this provider's, which hands the
+;; embedded archive's URIs back to it.
+(load "host/chez/java/zipfs.ss")
 
 ;; Manifest and Attributes values used by archives and connections.
 (load "host/chez/java/embedded-manifest.ss")

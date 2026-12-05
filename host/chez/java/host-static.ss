@@ -198,7 +198,7 @@
     ("File" "createTempFile" 2 3)
     ("FileChannel" "open" varargs)
     ("FileTime" "from" 1 2)
-    ("FileSystems" "newFileSystem" 2 3)
+    ("FileSystems" "newFileSystem" 1 2 3)
     ("AclEntry" "newBuilder" 0 1)
     ("Files" "deleteIfExists" 1)
     ("Files" "readString" 1 2)
