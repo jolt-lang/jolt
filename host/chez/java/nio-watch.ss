@@ -136,9 +136,9 @@
       (let loop ((ns names) (acc '()))
         (if (null? ns)
             acc
-            (let ((t (guard (e (#t #f)) (file-modification-time (string-append fp "/" (car ns)) #f))))
+            (let ((t (guard (e (#t #f)) (nio-read-time (string-append fp "/" (car ns)) "lastModifiedTime" #f))))
               (loop (cdr ns)
-                    (if t (cons (cons (car ns) (cons (time-second t) (time-nanosecond t))) acc) acc))))))))
+                    (if t (cons (cons (car ns) (file-time-ns t)) acc) acc))))))))
 
 ;; PollingWatchKey.poll, on the polling thread.
 (define (watch-poll-key! key)
