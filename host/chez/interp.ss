@@ -1006,8 +1006,8 @@
              (lambda (frame) (declare-var! ns nm)))
             (has-meta?
              (lambda (frame)
-               (let* ((v (init-fn frame))
-                      (m (meta-fn frame)))
+               (let* ((m (meta-fn frame))
+                      (v (init-fn frame)))
                  (def-var-with-meta! ns nm v m))))
             (else
              (lambda (frame)

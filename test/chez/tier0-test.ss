@@ -282,6 +282,23 @@
             (jclass? (jolt-get (var-cell-meta v) (keyword #f "tag") #f)))
         (ok "def shape 3 (with-meta!): executed on Tier-0" (= 0 (stat-ref (jolt-tier0-stats) 'punted))))
 
+      ;; 3b. def-var-with-meta! evaluates meta before init (matching compiled)
+      (t0-stats-reset!)
+      (jolt-compile-eval "(def t0-def-order-log (atom []))" "user")
+      (jolt-compile-eval "(def ^{:m (swap! t0-def-order-log conj :meta)} t0-def-order-z (swap! t0-def-order-log conj :init))" "user")
+      (ok "def with-meta!: top-level meta evaluated before init"
+          (jolt= (with-tier0 "0"
+                   (lambda ()
+                     (jolt-compile-eval "(def t0-def-order-log-c (atom []))" "user")
+                     (jolt-compile-eval "(def ^{:m (swap! t0-def-order-log-c conj :meta)} t0-def-order-z-c (swap! t0-def-order-log-c conj :init))" "user")
+                     (jolt-compile-eval "@t0-def-order-log-c" "user")))
+                 (jolt-compile-eval "@t0-def-order-log" "user")))
+      (ok "def with-meta!: top-level meta-before-init order is [:meta :init]"
+          (jolt= (jolt-compile-eval "[:meta :init]" "user")
+                 (jolt-compile-eval "@t0-def-order-log" "user")))
+      (ok "def with-meta!: meta-before-init executed on Tier-0"
+          (= 0 (stat-ref (jolt-tier0-stats) 'punted)))
+
       ;; 4. def-var-plain! (unpositioned eval)
       (t0-stats-reset!)
       (let ((v (jolt-compile-eval "(eval '(def t0-def-plain 123))" "user")))
