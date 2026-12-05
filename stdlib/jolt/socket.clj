@@ -2045,12 +2045,17 @@
    (let [fam (protocol-family pf)]
      (new-server-channel fam (new-fd! fam) false))))
 
-;; What bind(null) binds a unix listener to: a fresh name in the temp directory,
-;; as the JDK's does.
+;; What bind(null) binds a unix listener to: socket_<n> in jdk.net.unixdomain.tmpdir
+;; when that is set, else in /tmp, as the JDK's UnixDomainSocketsUtil does on
+;; macOS and Linux whatever java.io.tmpdir says (a long TMPDIR would not fit in
+;; sun_path). Windows has no /tmp, so it takes java.io.tmpdir there.
 (defn- temp-unix-path []
-  ;; File joins with the platform separator: tmpdir ends in \ on Windows
-  (.getPath (java.io.File. (or (System/getProperty "java.io.tmpdir") "/tmp")
-                           (str "socket_" (Long/toHexString (rand-int Integer/MAX_VALUE))))))
+  (let [d (System/getProperty "jdk.net.unixdomain.tmpdir")
+        d (cond (seq d) d
+                (= native/os :windows) (or (System/getProperty "java.io.tmpdir") "/tmp")
+                :else "/tmp")]
+    ;; File joins with the platform separator: tmpdir ends in \ on Windows
+    (.getPath (java.io.File. d (str "socket_" (rand-int Integer/MAX_VALUE))))))
 
 (defn- unix-listen! [ch path backlog]
   (let [fd (jolt.host/ref-get ch :fd)

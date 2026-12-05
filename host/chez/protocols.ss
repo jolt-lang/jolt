@@ -821,14 +821,18 @@
     (class-ctor-set! tag ctor)
     ;; Also register the simple name so (Name. …) resolves ns-agnostically across
     ;; files — BUT never clobber a built-in host class of the same simple name (an
-    ;; unrelated ns's bare (Name. …) must still reach the built-in). A prior deftype
-    ;; (tracked in chez-simple-name-tag) is fine to overwrite (last def wins / redef).
+    ;; unrelated ns's bare (Name. …) must still reach the built-in). An entry that is
+    ;; some deftype's ctor (deftype-ctor-tag) is fine to overwrite (last def wins,
+    ;; and a redefinition replaces its own). Asking the entry rather than
+    ;; chez-simple-name-tag matters: a deftype that left a host class's entry alone
+    ;; still records its tag there, so the tag alone let a second same-named
+    ;; deftype take java.io.IOException's bare ctor.
     ;; A host class whose shim loads on first reference (lazy-shims.ss) counts as
     ;; built in although its ctor is not in the table yet: babashka.process's
     ;; ProcessBuilder record must not take a bare (ProcessBuilder. cmd) elsewhere.
     (when (and (not (lazy-shims-provides? (symbol-t-name name-sym)))
-               (or (not (hashtable-ref class-ctors-tbl (symbol-t-name name-sym) #f))
-                   (hashtable-ref chez-simple-name-tag (symbol-t-name name-sym) #f)))
+               (let ((cur (hashtable-ref class-ctors-tbl (symbol-t-name name-sym) #f)))
+                 (or (not cur) (deftype-ctor-tag cur))))
       (class-ctor-set! (symbol-t-name name-sym) ctor))
     ;; index the tag so a cross-ns extend-protocol resolves the bare type name.
     (jolt-with-mutex rec-tbl-mu

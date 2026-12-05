@@ -2397,6 +2397,9 @@
 ;; is the thing that runs.
 (define (ps-target self) (vector-ref (jhost-state self) 0))
 (define (ps-autoflush? self) (vector-ref (jhost-state self) 1))
+;; the charset the ctor named, or #f for UTF-8 (System.out and System.err have none)
+(define (ps-charset self)
+  (let ((st (jhost-state self))) (and (> (vector-length st) 2) (vector-ref st 2))))
 (define (print-stream? x) (and (jhost? x) (string=? (jhost-tag x) "print-stream")))
 (define (ps-emit self str)
   (let ((t (ps-target self)))
@@ -2406,7 +2409,7 @@
         (display str (port-writer-port t))
         ;; through write(byte[],int,int), the overload the JVM's PrintStream
         ;; hands its encoded text to
-        (let ((bv (string->utf8 str)))
+        (let ((bv (let ((cs (ps-charset self))) (if cs (charset-encode-bv str cs) (string->utf8 str)))))
           (record-method-dispatch t "write"
             (list->cseq (list (na-byte-array bv) (->num 0) (->num (bytevector-length bv)))))))
     jolt-nil))
@@ -2455,12 +2458,17 @@
                           (and (jhost? t) (host-method-ref (jhost-tag t) "checkError")
                                (jolt-truthy? (record-method-dispatch t "checkError" jolt-nil))))))
    (cons "toString" host-object-tostring)))
-;; (PrintStream. out) / (PrintStream. out autoFlush). The charset arity is
-;; accepted and ignored: jolt renders UTF-8.
+;; (PrintStream. out) / (PrintStream. out autoFlush) / (PrintStream. out autoFlush
+;; charset), the charset a Charset or its name; text is encoded through it, with
+;; "?" for a character it cannot hold, as the JVM's PrintStream writes.
 (reg-ctor! '("PrintStream" "java.io.PrintStream")
   (lambda (out . rest)
     (make-jhost "print-stream"
-                (vector out (and (pair? rest) (jolt-truthy? (car rest)))))))
+                (vector out (and (pair? rest) (jolt-truthy? (car rest)))
+                        (and (pair? rest) (pair? (cdr rest))
+                             (let ((name (charset-arg-name (cadr rest))))
+                               (io-check-encoding! name)
+                               name))))))
 
 ;; --- System/in, System/out, System/err ---------------------------------------
 ;; The three streams the JVM hands every program. jolt had out and err as bare
@@ -2873,16 +2881,39 @@
       (lambda (port extract)
         (stream-classed! (make-jhost "out-stream" (vector port extract (make-bytevector 0)))
                          "java.io.ByteArrayOutputStream")))))
+;; getEncoding: the charset an InputStreamReader, OutputStreamWriter, FileReader
+;; or FileWriter was built with, by the JDK's historical name for it (UTF8,
+;; ISO8859_1, ...), and nil once the stream is closed. The other readers and
+;; writers share these jhost tags and have no such method, so only the streams
+;; recorded here answer it.
+(define stream-encodings (make-weak-eq-hashtable))
+(define stream-encodings-mu (make-mutex))
+(define (stream-with-encoding! x name)
+  (jolt-with-mutex stream-encodings-mu
+    (hashtable-set! stream-encodings x (let ((hit (charset-lookup name))) (if hit (car hit) name))))
+  x)
+(define charset-historical-names
+  '(("US-ASCII" . "ASCII") ("ISO-8859-1" . "ISO8859_1") ("UTF-8" . "UTF8")
+    ("UTF-16BE" . "UnicodeBigUnmarked") ("UTF-16LE" . "UnicodeLittleUnmarked")))
+(define (stream-get-encoding self)
+  (let ((name (jolt-with-mutex stream-encodings-mu (hashtable-ref stream-encodings self #f))))
+    (cond ((not name) (no-method-throw "getEncoding" self))
+          ((port-closed? (vector-ref (jhost-state self) 0)) jolt-nil)
+          (else (let ((h (assoc name charset-historical-names))) (if h (cdr h) name))))))
+(register-host-methods! "char-reader" (list (cons "getEncoding" stream-get-encoding)))
+(register-host-methods! "char-writer" (list (cons "getEncoding" stream-get-encoding)))
 (reg-ctor! '("FileReader" "java.io.FileReader")
   (lambda (src . rest)   ; (FileReader. f) | (FileReader. f charset)
     (let ((cs (if (and (pair? rest) (ctor-charset? (car rest))) (charset-arg-name (car rest)) "UTF-8")))
       (open-file-guarded src
         (lambda (p)
           (let ((bp (open-file-input-port p (file-options) (buffer-mode block))))
-            (stream-classed!
-              (make-char-reader (guard (e (#t (close-port bp) (raise e)))
-                                  (charset-input-port bp cs p)))
-              "java.io.FileReader")))))))
+            (stream-with-encoding!
+              (stream-classed!
+                (make-char-reader (guard (e (#t (close-port bp) (raise e)))
+                                    (charset-input-port bp cs p)))
+                "java.io.FileReader")
+              cs)))))))
 ;; (FileWriter. f), (FileWriter. f append), (FileWriter. f charset) and
 ;; (FileWriter. f charset append). The append flag was read as "the first extra
 ;; argument", so a Charset there opened the file for APPEND.
@@ -2897,7 +2928,7 @@
           (let ((bp (open-file-output-port p
                       (if append? (file-options no-fail no-truncate append) (file-options no-fail))
                       (buffer-mode block))))
-            (make-charset-writer bp cs #f #t "java.io.FileWriter")))))))
+            (stream-with-encoding! (make-charset-writer bp cs #f #t "java.io.FileWriter") cs)))))))
 ;; InputStreamReader / OutputStreamWriter decode / encode the wrapped byte stream
 ;; (UTF-8 default; an explicit charset is honored only as UTF-8 here).
 ;;
@@ -3017,16 +3048,17 @@
                  "InputStreamReader wraps an InputStream, not a Reader (it is already decoded)"))
     ;; (InputStreamReader. in decoder) decodes as the CharsetDecoder is set to:
     ;; REPORT, its default, refuses malformed input, where a charset replaces it.
-    (let ((decoder (and (pair? rest) (charset-decoder-jhost? (car rest)) (car rest))))
-      (stream-classed!
-        (make-char-reader (charset-input-port (in-stream-source-port in)
-                                              (cond (decoder (charset-name (decoder-charset decoder)))
-                                                    ((and (pair? rest) (ctor-charset? (car rest)))
-                                                     (charset-arg-name (car rest)))
-                                                    (else "UTF-8"))
-                                              "InputStreamReader"
-                                              (and decoder (decoder-reports-malformed? decoder))))
-        "java.io.InputStreamReader"))))
+    (let* ((decoder (and (pair? rest) (charset-decoder-jhost? (car rest)) (car rest)))
+           (cs (cond (decoder (charset-name (decoder-charset decoder)))
+                     ((and (pair? rest) (ctor-charset? (car rest)))
+                      (charset-arg-name (car rest)))
+                     (else "UTF-8"))))
+      (stream-with-encoding!
+        (stream-classed!
+          (make-char-reader (charset-input-port (in-stream-source-port in) cs "InputStreamReader"
+                                                (and decoder (decoder-reports-malformed? decoder))))
+          "java.io.InputStreamReader")
+        cs))))
 ;; A byte port that hands each encoded block to the stream's OWN write method,
 ;; whatever kind of stream it is — a port-backed out-stream, a PrintStream, or a
 ;; proxy over one. Dispatching rather than writing to the stream's port directly
@@ -3053,13 +3085,15 @@
                  "OutputStreamWriter wraps an OutputStream, not a Writer (it already takes characters)"))
     ;; (OutputStreamWriter. out encoder): a CharsetEncoder reports what its
     ;; charset cannot hold, where a charset writes "?".
-    (let ((encoder (and (pair? rest) (charset-encoder-jhost? (car rest)) (car rest))))
-      (make-reporting-charset-writer (out-stream-sink-port out)
-                                     (cond (encoder (charset-name (vector-ref (jhost-state encoder) 0)))
-                                           ((and (pair? rest) (ctor-charset? (car rest)))
-                                            (charset-arg-name (car rest)))
-                                           (else "UTF-8"))
-                                     out #f (and encoder #t) "java.io.OutputStreamWriter"))))
+    (let* ((encoder (and (pair? rest) (charset-encoder-jhost? (car rest)) (car rest)))
+           (cs (cond (encoder (charset-name (vector-ref (jhost-state encoder) 0)))
+                     ((and (pair? rest) (ctor-charset? (car rest)))
+                      (charset-arg-name (car rest)))
+                     (else "UTF-8"))))
+      (stream-with-encoding!
+        (make-reporting-charset-writer (out-stream-sink-port out) cs out #f (and encoder #t)
+                                       "java.io.OutputStreamWriter")
+        cs))))
 ;; BufferedOutputStream is its own stream, as on the JVM: (class x) is
 ;; BufferedOutputStream, and bytes written to it reach the wrapped stream through
 ;; that stream's own write when it flushes, closes or fills its 8192-byte buffer.
