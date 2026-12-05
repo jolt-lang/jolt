@@ -35,9 +35,9 @@
 (rm-rf dir)
 
 (define (counts thunk)
-  (let ((h0 fc-hits) (m0 fc-misses))
+  (let ((h0 formc-hits) (m0 formc-misses))
     (thunk)
-    (list (- fc-hits h0) (- fc-misses m0))))
+    (list (- formc-hits h0) (- formc-misses m0))))
 (define (ev s) (jolt-compile-eval s "user"))
 
 (define src1
@@ -50,9 +50,9 @@
 (defn total [] (+ (:a (->P 3 4)) (:n @state) (reduce + (f [1 2]))))
 ")
 ;; 1. miss everything, then, settled, hit everything
-(define stores0 fc-stores)
+(define stores0 formc-stores)
 (define first (counts (lambda () (jolt-load-string src1))))
-(define first-stores (- fc-stores stores0))
+(define first-stores (- formc-stores stores0))
 ;; a unit whose text repeats within the load (the ns form unrolls into several)
 ;; hits even the first time; every other one misses
 (define nunits (+ (car first) (cadr first)))
@@ -77,25 +77,25 @@
 ;; 3. an entry stored for other text is refused
 ;; a plain def: a small defn's text changes once it is redefined (it stops
 ;; being a guarded-inline candidate), which would move it to another entry
-(define probe "(def fc-probe (vector 41))")
+(define probe "(def formc-probe (vector 41))")
 ;; the probe's text, as the run path sees it
 (define probe-scm #f)
 (jolt-ce-run-datum-install!
  (lambda (scm traced? datum) (set! probe-scm scm) (jolt-form-cache-run scm traced? datum)))
 (ev probe)
 (jolt-ce-run-datum-install! jolt-form-cache-run)
-(check! "3. text compiled once is not stored" (file-exists? (fc-path probe-scm)) #f)
+(check! "3. text compiled once is not stored" (file-exists? (formc-path probe-scm)) #f)
 (ev probe)
 (let* ((scm probe-scm)
-       (path (fc-path scm)))
+       (path (formc-path scm)))
   (check! "3. the entry exists" (file-exists? path) #t)
   ;; forge: same file name, header for different text, valid fasl of other code
   (let-values (((p get) (open-bytevector-output-port)))
     (compile-to-port (list '(quote forged)) p)
-    (fc-store! path (fc-header "(quote forged)" #f) (get)))
+    (formc-store! path (formc-header "(quote forged)" #f) (get)))
   (check! "3. a forged entry is a miss" (counts (lambda () (ev probe))) (list 0 1))
-  (check! "3. and the miss stored the real entry back" (and (fc-lookup path (lambda () (fc-header scm #f))) #t) #t)
-  (check! "3. and the result is right" (jolt-pr-str (ev "fc-probe")) "[41]"))
+  (check! "3. and the miss stored the real entry back" (and (formc-lookup path (lambda () (formc-header scm #f))) #t) #t)
+  (check! "3. and the result is right" (jolt-pr-str (ev "formc-probe")) "[41]"))
 
 ;; 4. traced: hits, and frames from cached code resolve to the right lines
 ((var-deref "jolt.backend-scheme" "set-trace-frames!") #t)

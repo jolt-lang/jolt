@@ -1,6 +1,6 @@
 #!/bin/sh
 # The per-form compile cache's stores go to the AOT worker (loader.ss
-# jolt-form-cache-run, fc-run-job!). A built jolt hands a form it compiles for
+# jolt-form-cache-run, formc-run-job!). A built jolt hands a form it compiles for
 # the second time to a copy of itself, which rebuilds the form's datum from the
 # job line, compiles it under the parent's settings and stores the entry.
 #
