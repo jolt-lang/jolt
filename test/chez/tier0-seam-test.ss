@@ -60,7 +60,7 @@
     (let* ((ctx (make-analyze-ctx "user"))
            (node (jolt-ce-analyze ctx (jolt-ce-read "(+ 1 2)"))))
       (ok "direct jolt-tier0-try-eval returns t0-punt when disabled"
-          (eq? t0-punt (jolt-tier0-try-eval node ctx "user" #f))))))
+          (eq? t0-punt (jolt-tier0-try-eval node ctx "user" #f #f #f))))))
 
 ;; --- 3. Enabled path routes through jolt-tier0-try-eval and punts cleanly ---
 (t0-stats-reset!)
@@ -146,7 +146,7 @@
         (lambda () (set-target! (keyword #f "gambit")))
         (lambda ()
           (ok "gambit-target returns t0-punt"
-              (eq? t0-punt (jolt-tier0-try-eval node ctx "user" #f))))
+              (eq? t0-punt (jolt-tier0-try-eval node ctx "user" #f #f #f))))
         (lambda () (set-target! (keyword #f "chez")))))
     (ok "punt predicate: gambit-target" (= 1 (reason-count (jolt-tier0-stats) 'gambit-target)))))
 
@@ -173,7 +173,62 @@
       (ok "sited def throw reports :clojure.error/line 2 under JOLT_TIER0=1"
           (and (pmap? ed-got) (equal? 2 (jolt-get ed-got (keyword "clojure.error" "line") #f))))
       (ok "sited def throw reports :clojure.error/column 13 under JOLT_TIER0=1"
-          (and (pmap? ed-got) (equal? 13 (jolt-get ed-got (keyword "clojure.error" "column") #f)))))))
+          (and (pmap? ed-got) (equal? 13 (jolt-get ed-got (keyword "clojure.error" "column") #f)))))
+
+    ;; jolt-analyze-emit-form hook observes punted forms without re-analyzing
+    (let ((seen '())
+          (real-emit jolt-analyze-emit-form))
+      (jolt-compile-eval "(reset! t0-mac-cnt 0)" "user")
+      (dynamic-wind
+        (lambda ()
+          (set! jolt-analyze-emit-form
+                (lambda (form ns)
+                  (let ((scm (real-emit form ns)))
+                    (set! seen (cons scm seen))
+                    scm))))
+        (lambda ()
+          (ok "hooked eval under JOLT_TIER0=1 => 10"
+              (equal? 10 (jolt-compile-eval "(t0-once-mac 9)" "user"))))
+        (lambda () (set! jolt-analyze-emit-form real-emit)))
+      (ok "jolt-analyze-emit-form hook saw punted form" (= 1 (length seen)))
+      (ok "hooked punt did not double-expand macro"
+          (equal? 1 (jolt-compile-eval "@t0-mac-cnt" "user"))))
+
+    ;; Non-punt thunk return runs via ce-run-thunk with form/outer forwarded,
+    ;; site cell armed->unarmed, and aot-capture disabled during execution.
+    (let ((orig-try ce-tier0-try-eval)
+          (got-form #f)
+          (got-outer #f)
+          (armed-in-thunk 'unset)
+          (site-in-thunk #f)
+          (cap-in-thunk 'unset))
+      (dynamic-wind
+        (lambda ()
+          (set! ce-tier0-try-eval
+                (lambda (node ctx ns armed form outer)
+                  (set! got-form form)
+                  (set! got-outer outer)
+                  (lambda ()
+                    (set! armed-in-thunk (jolt-eval-site-armed))
+                    (let ((c (jolt-eval-site-cell)))
+                      (set! site-in-thunk (and c (unbox c))))
+                    (set! cap-in-thunk (jolt-aot-capture))
+                    99))))
+        (lambda ()
+          (let ((cell (box 777))
+                (p (open-output-string)))
+            (parameterize ((jolt-eval-site-armed #t)
+                           (jolt-eval-site-cell cell)
+                           (jolt-aot-capture p))
+              (ok "non-punt thunk return value"
+                  (equal? 99 (jolt-compile-eval "(+ 1 2)" "user"))))
+            (ok "non-punt thunk receives form" (cseq? got-form))
+            (ok "non-punt thunk receives outer (#f for plain form)" (eq? #f got-outer))
+            (ok "ce-run-thunk disarms jolt-eval-site-armed inside thunk" (eq? #f armed-in-thunk))
+            (ok "ce-run-thunk sets eval-site cell to ce-form-site" (equal? 0 site-in-thunk))
+            (ok "ce-run-thunk disables jolt-aot-capture inside thunk" (eq? #f cap-in-thunk))
+            (ok "non-punt thunk writes nothing to aot-capture" (= 0 (string-length (get-output-string p))))))
+        (lambda () (set! ce-tier0-try-eval orig-try))))))
 
 (printf "tier0-seam: ~a checks, ~a failure(s)\n" total fails)
 (exit (if (= fails 0) 0 1))

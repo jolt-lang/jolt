@@ -116,7 +116,7 @@ JOLT-TARGETS-NEEDING-DEPS := \
   aotcacheperf aotcachesmoke aotfingerprint asynctimer buildlibsmoke buildsmoke reprobuildsmoke profilebuildsmoke embeddedresources \
   aotcachepathsmoke aotcachesourcepathsmoke aotcachestarfilesmoke compilepathsmoke contagion corpus cts dcerefs depssmoke depsunit devboot \
   readscaling vecscaling pipescaling chunkscaling printscaling pmoverhead complexity ioscaling hotscaling applyscaling zipmemory lazyscaling \
-  devbootsmoke devirt directlink linkedrace mintgate ffi fibers fiberspoll fieldjoin fieldnum fieldread flarr fnform emitstable formcache deferredfn expandpreempt poolshape coreproc grenadine \
+  devbootsmoke devirt directlink linkedrace mintgate ffi fibers fiberspoll fieldjoin fieldnum fieldread flarr fnform emitstable formcache deferredfn tier0seam expandpreempt poolshape coreproc grenadine \
   gateboot gatebootsmoke gosm hasheq httpsfetch infer inferscaling inline inline-body guardedinline specialize specializeratio irvalidate statlayout \
   jolt jolt-debug jolt-release joltsmoke libconformance libperf mandelbrot-num mathfl mvnhttp defmetacells staticsite gcpolicy stacklimit lazyretain \
   deadhost recordshadow emittedheads mirrordrift mirrordrift-regen regexdfacheck regexdfacheck-regen regexdfa regexanchor regexanchorprims regexanchorcheck regexsyntax regexbacktrack \
@@ -1671,6 +1671,19 @@ fnform:
 # infinite seq, throws, identity, concurrent first calls.
 deferredfn:
 	@$(CHEZ) --script test/chez/deferred-fn-test.ss
+
+# Tier-0 Chez interpreter seam, JOLT_TIER0 flag parsing, mandatory punt
+# predicates, and gate-boot + CLI routing.
+tier0seam:
+	@$(CHEZ) --script test/chez/tier0-seam-test.ss
+	@out=$$((unset JOLT_TIER0; bin/jolt -e '(require (quote jolt.scheme)) (println (+ 1 2) (jolt.scheme/eval-string "(let ((s (jolt-tier0-stats))) (format \"~a ~a ~a\" (cdr (assq (quote attempts) s)) (cdr (assq (quote executed) s)) (cdr (assq (quote punted) s))))"))') | tr -d '\r'); \
+	  test "$$out" = "3 0 0 0" || { echo "FAIL: tier0seam CLI (JOLT_TIER0 unset): got '$$out', want '3 0 0 0'" >&2; exit 1; }
+	@out=$$(JOLT_TIER0=1 JOLT_TRACE=0 bin/jolt -e '(require (quote jolt.scheme)) (println (+ 1 2) (jolt.scheme/eval-string "(let* ((s (jolt-tier0-stats)) (rs (cdr (assq (quote by-reason) s))) (tf (assq (quote trace-frames) rs))) (format \"~a ~a ~a ~a\" (cdr (assq (quote attempts) s)) (cdr (assq (quote executed) s)) (cdr (assq (quote punted) s)) (if tf (cdr tf) 0)))"))' | tr -d '\r'); \
+	  set -- $$out; \
+	  if [ "$$#" -ne 5 ] || [ "$$1" != "3" ] || [ "$$2" -le 0 ] 2>/dev/null || [ "$$(($$3 + $$4))" != "$$2" ] || [ "$$5" != "0" ]; then \
+	    echo "FAIL: tier0seam CLI (JOLT_TIER0=1 JOLT_TRACE=0): got '$$out', want '3 <a >0> <e> <p> 0' with e+p=a" >&2; exit 1; \
+	  fi; \
+	  echo "tier0-seam CLI: unset=0/0/0, enabled=attempts=$$2 executed=$$3 punted=$$4 trace-frames=$$5"
 
 # A fiber is not preempted while Chez expands code (rt.ss sa-expand-around!):
 # 200 fibers at the tightest quantum each compile code that uses jolt's macros,

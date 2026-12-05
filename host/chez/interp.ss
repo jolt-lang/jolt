@@ -10,23 +10,31 @@
 ;; and the stats accessor `jolt-tier0-stats`.
 ;;
 ;; Seam contract with host/chez/compile-eval.ss:
+;;   - Load order note: interp.ss loads immediately before compile-eval.ss, so
+;;     references to compile-eval.ss globals (`jolt-check-in-build`,
+;;     `jolt-aot-capture`, `jolt-ce-trace-frames?`, etc.) must appear ONLY
+;;     inside lambdas, never evaluated at top-level load time.
 ;;   - compile-eval.ss probes `jolt-tier0-try-eval`, `t0-enabled?`, and `t0-punt`
 ;;     via `sa-baked-global` (never `(load "host/chez/interp.ss")`, since Gambit
 ;;     ##includes compile-eval.ss).
 ;;   - When `(t0-enabled?)` is #f (default), compile-eval.ss stays on the
-;;     unchanged `jolt-analyze-emit-form` path with zero Tier-0 overhead.
+;;     unchanged `jolt-analyze-emit-form` -> `ce-run-emitted` path (the only
+;;     extra off-path work is the per-top-level-form `(t0-enabled?)` getenv).
 ;;   - When `(t0-enabled?)` is #t, `ce-compile-eval-one` analyzes the form via
-;;     `jolt-ce-analyze`, runs `jolt-check-node!`, records `(ce-form-site ...)`
-;;     when `armed`, and invokes `(jolt-tier0-try-eval node ctx ns armed)`
-;;     OUTSIDE `hc-probe-expansions` and `jolt-name-frame`.
-;;   - On `t0-punt` (checked with `eq?`), `jolt-tier0-try-eval` MUST NOT have
-;;     executed any side effects or mutated `jolt-eval-site-cell`; compile-eval
-;;     falls through to `ce-emit-node` -> `ce-run-emitted` with the same name
-;;     frame and `armed` state.
-;;   - When later pellets (jolt-63..) commit to executing a compiled closure,
-;;     `jolt-tier0-try-eval` must call `(jolt-site-reset!)` and, when `armed`
-;;     is true, run the thunk under `(parameterize ((jolt-eval-site-armed #f)) ...)`
-;;     after setting `(jolt-eval-site-cell)` to `(ce-form-site)`.
+;;     the shared `ce-analyze-form` helper, then invokes
+;;     `(jolt-tier0-try-eval node ctx ns armed form outer)` OUTSIDE
+;;     `hc-probe-expansions` and `jolt-name-frame`.
+;;   - `jolt-tier0-try-eval` returns either `t0-punt` (checked with `eq?`) or a
+;;     zero-arg thunk that evaluates the compiled form.
+;;   - On `t0-punt`, `jolt-tier0-try-eval` MUST NOT have executed any side
+;;     effects or mutated `jolt-eval-site-cell`; compile-eval.ss routes the
+;;     punt through `jolt-analyze-emit-form` (reusing the pre-analyzed
+;;     frame/node/ctx so hooks on `jolt-analyze-emit-form` still observe it)
+;;     and `ce-run-emitted`.
+;;   - When `jolt-tier0-try-eval` returns a thunk (jolt-63..), compile-eval.ss
+;;     runs it through `ce-run-thunk`, which handles `(jolt-site-reset!)`,
+;;     `jolt-eval-site-armed` / `jolt-eval-site-cell`, and turning
+;;     `jolt-aot-capture` off during execution.
 
 ;; Unique punt sentinel (eq?-tested by compile-eval.ss; never a Clojure value).
 (define t0-punt (list 't0-punt))
@@ -115,6 +123,9 @@
   (and (procedure? t0-backend-target-fn)
        (eq? (t0-backend-target-fn) t0-kw-gambit)))
 
+;; References to compile-eval.ss globals (`jolt-check-in-build`,
+;; `jolt-aot-capture`, `jolt-ce-trace-frames?`) live strictly inside this
+;; lambda because interp.ss loads before compile-eval.ss.
 (define (t0-mode-punt-reason)
   (cond
     ((sa-profile-instrumenting?) 'profile)
@@ -138,9 +149,10 @@
 
 ;; --- Tier-0 entry point -----------------------------------------------------
 ;; Probed by host/chez/compile-eval.ss via (sa-baked-global 'jolt-tier0-try-eval).
-;; Returns either the evaluated Clojure value or `t0-punt` to fall back to the
-;; native compiler pipeline.
-(define (jolt-tier0-try-eval node ctx ns armed)
+;; Returns either a zero-arg thunk (executed by compile-eval.ss's `ce-run-thunk`)
+;; or `t0-punt` to fall back to the native compiler pipeline. `form` and `outer`
+;; are forwarded for later trace/profile pellets.
+(define (jolt-tier0-try-eval node ctx ns armed form outer)
   (if (not (t0-enabled?))
       t0-punt
       (let ((reason (t0-mode-punt-reason)))

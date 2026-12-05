@@ -680,18 +680,33 @@
          (emit (jolt-ce-run-passes node ctx (jolt-ce-current-unit)))))
       (else (emit (jolt-ce-run-passes node ctx))))))
 
+(define ce-preanalyzed (make-thread-parameter #f))
+
+(define (ce-analyze-form form ns armed)
+  (let* ((ctx (make-analyze-ctx ns))
+         ;; the form runs as soon as it compiles (hc-late-bound-namespace?)
+         (node (parameterize ((hc-compiling-to-run #t)) (jolt-ce-analyze ctx form))))
+    (jolt-check-node! node)
+    (when armed (ce-form-site (ce-def-site node)))
+    (values node ctx)))
+
 (define (jolt-analyze-emit-form form ns)
-  (parameterize ((jolt-name-frame (make-jolt-name-frame (jolt-form-name-base (jolt-hash form) ns ""))))
-    (jolt-analyze-emit-form* form ns)))
+  (let* ((slot (ce-preanalyzed))
+         (pre (and slot (unbox slot))))
+    (if (and pre (eq? form (vector-ref pre 0)) (eq? ns (vector-ref pre 1)))
+        (begin
+          (set-box! slot #f)
+          (parameterize ((ce-preanalyzed #f)
+                         (jolt-name-frame (vector-ref pre 2))
+                         (jolt-eval-site-armed #f))
+            (ce-emit-node (vector-ref pre 3) (vector-ref pre 4) (vector-ref pre 5))))
+        (parameterize ((jolt-name-frame (make-jolt-name-frame (jolt-form-name-base (jolt-hash form) ns ""))))
+          (jolt-analyze-emit-form* form ns)))))
 (define (jolt-analyze-emit-form* form ns)
   (let ((armed (jolt-eval-site-armed)))
-   (parameterize ((jolt-eval-site-armed #f))
-    (let* ((ctx (make-analyze-ctx ns))
-           ;; the form runs as soon as it compiles (hc-late-bound-namespace?)
-           (node (parameterize ((hc-compiling-to-run #t)) (jolt-ce-analyze ctx form))))
-      (jolt-check-node! node)
-      (when armed (ce-form-site (ce-def-site node)))
-      (ce-emit-node node ctx armed)))))
+    (parameterize ((jolt-eval-site-armed #f))
+      (let-values (((node ctx) (ce-analyze-form form ns armed)))
+        (ce-emit-node node ctx armed)))))
 
 ;; A form compiled under (binding [*compiler-options* {:direct-linking true}] ...)
 ;; gets what `jolt build` gives every app form: calls to the vars defined this
@@ -991,35 +1006,38 @@
 (define ce-tier0-enabled? (sa-baked-global 't0-enabled?))
 (define ce-tier0-punt     (sa-baked-global 't0-punt))
 
+(define (ce-run-thunk cap run0)
+  ;; the run is a root as much as the compile was: expanding the form ran
+  ;; macros, whose tail sites would otherwise be what a throw here reports.
+  (jolt-site-reset!)
+  ;; The run is replayed as itself: a cached load runs SCM, so whatever SCM
+  ;; does when it runs — an (eval '(def keys 1)) in the ns body, a
+  ;; load-string — happens again there on its own. Capture is off for the
+  ;; run, so that work is not ALSO teed in after this form (twice on a warm
+  ;; load: the def ran twice and a refer-replacement warning printed
+  ;; twice). An eval a macro does while this form is ANALYZED stays
+  ;; captured: SCM does not repeat it.
+  ;; Only the form a load compiles is sited, not what its run compiles (an
+  ;; eval in a def's value): jolt-eval-site-armed is off for the run.
+  (let ((run (if (jolt-eval-site-armed)
+                 ;; each sited form's run starts at its def's site (none for
+                 ;; another form), which the back end does not record
+                 (lambda () (parameterize ((jolt-eval-site-armed #f))
+                              (let ((c (jolt-eval-site-cell))) (when c (set-box! c (ce-form-site))))
+                              (run0)))
+                 run0)))
+    (if cap
+        (parameterize ((jolt-aot-capture #f)) (run))
+        (run))))
+
 (define (ce-run-emitted scm form ns outer)
   (let ((cap (jolt-aot-capture)))            ; tee for the AOT cache (loader.ss)
     (when cap (put-string cap scm) (newline cap))
-    ;; the run is a root as much as the compile was: expanding the form ran
-    ;; macros, whose tail sites would otherwise be what a throw here reports.
-    (jolt-site-reset!)
-    ;; The run is replayed as itself: a cached load runs SCM, so whatever SCM
-    ;; does when it runs — an (eval '(def keys 1)) in the ns body, a
-    ;; load-string — happens again there on its own. Capture is off for the
-    ;; run, so that work is not ALSO teed in after this form (twice on a warm
-    ;; load: the def ran twice and a refer-replacement warning printed
-    ;; twice). An eval a macro does while this form is ANALYZED stays
-    ;; captured: SCM does not repeat it.
-    ;; Only the form a load compiles is sited, not what its run compiles (an
-    ;; eval in a def's value): jolt-eval-site-armed is off for the run.
-    (let* ((run0 (lambda ()
-                   (if (jolt-ce-trace-frames?)
-                       (jolt-eval-with-source scm form (or outer form) ns)
-                       (jolt-ce-run-datum scm #f #f))))
-           (run (if (jolt-eval-site-armed)
-                    ;; each sited form's run starts at its def's site (none for
-                    ;; another form), which the back end does not record
-                    (lambda () (parameterize ((jolt-eval-site-armed #f))
-                                 (let ((c (jolt-eval-site-cell))) (when c (set-box! c (ce-form-site))))
-                                 (run0)))
-                    run0)))
-      (if cap
-          (parameterize ((jolt-aot-capture #f)) (run))
-          (run)))))
+    (ce-run-thunk cap
+      (lambda ()
+        (if (jolt-ce-trace-frames?)
+            (jolt-eval-with-source scm form (or outer form) ns)
+            (jolt-ce-run-datum scm #f #f))))))
 
 ;; defmacro is compiled like any other form — the analyzer lowers it to a def
 ;; of the expander fn + (mark-macro! …) so subsequent forms expand it. One
@@ -1036,24 +1054,18 @@
            (procedure? ce-tier0-enabled?)
            (ce-tier0-enabled?))
       (let* ((armed (jolt-eval-site-armed))
-             (frame (make-jolt-name-frame (jolt-form-name-base (jolt-hash form) ns "")))
-             (ctx #f)
-             (node #f))
-        (parameterize ((hc-probe-expansions probe)
-                       (jolt-name-frame frame)
-                       (jolt-eval-site-armed #f))
-          (set! ctx (make-analyze-ctx ns))
-          (set! node (parameterize ((hc-compiling-to-run #t))
-                       (jolt-ce-analyze ctx form)))
-          (jolt-check-node! node)
-          (when armed (ce-form-site (ce-def-site node))))
-        (let ((res (ce-tier0-try-eval node ctx ns armed)))
-          (if (eq? res ce-tier0-punt)
-              (let ((scm (parameterize ((jolt-name-frame frame)
-                                        (jolt-eval-site-armed #f))
-                           (ce-emit-node node ctx armed))))
-                (ce-run-emitted scm form ns outer))
-              res)))
+             (frame (make-jolt-name-frame (jolt-form-name-base (jolt-hash form) ns ""))))
+        (let-values (((node ctx)
+                      (parameterize ((hc-probe-expansions probe)
+                                     (jolt-name-frame frame)
+                                     (jolt-eval-site-armed #f))
+                        (ce-analyze-form form ns armed))))
+          (let ((thunk-or-punt (ce-tier0-try-eval node ctx ns armed form outer)))
+            (if (eq? thunk-or-punt ce-tier0-punt)
+                (let ((scm (parameterize ((ce-preanalyzed (box (vector form ns frame node ctx armed))))
+                             (jolt-analyze-emit-form form ns))))
+                  (ce-run-emitted scm form ns outer))
+                (ce-run-thunk (jolt-aot-capture) thunk-or-punt)))))
       (let ((scm (parameterize ((hc-probe-expansions probe))
                    (jolt-analyze-emit-form form ns))))
         (ce-run-emitted scm form ns outer))))
