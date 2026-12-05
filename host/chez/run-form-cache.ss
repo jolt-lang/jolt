@@ -18,7 +18,10 @@
 ;;   5. JOLT_FORM_CACHE=0 compiles without touching the cache;
 ;;   6. traced: lines inserted above the forms leave their text alone (lines are
 ;;      relative to the line each form starts on), so the moved forms still hit,
-;;      and their frames and var metadata name the lines they moved to.
+;;      and their frames and var metadata name the lines they moved to;
+;;   7. a cache file's line-base statements stay inside the load that runs
+;;      them: a jolt.loader artifact hands the caller's base back, and a set
+;;      with no loader frame open raises instead of leaking.
 ;;
 ;;   chez --script host/chez/run-form-cache.ss
 (import (chezscheme))
@@ -171,6 +174,18 @@
 (sa-setenv! "JOLT_FORM_CACHE" "0")
 (check! "5. JOLT_FORM_CACHE=0 leaves the cache alone" (counts (lambda () (jolt-load-string src1))) (list 0 0))
 (sa-setenv! "JOLT_FORM_CACHE" "1")
+
+;; 7. the line base a cache file sets does not outlive its load
+(let ((so (format "~a-artifact.ss" dir)))
+  (call-with-output-file so
+    (lambda (o) (put-string o "(jolt-unit-line-base-set! 100)\n")) 'replace)
+  (parameterize ((jolt-unit-line-base 3))
+    ((var-deref "jolt.host" "load-loader-artifact!") so "fc-gate-token")
+    (check! "7. a loader artifact hands the caller's line base back" (jolt-unit-line-base) 3))
+  (delete-file so))
+(check! "7. a line-base set with no loader frame open raises"
+        (guard (e (#t 'raised)) (jolt-unit-line-base-set! 100) 'set) 'raised)
+(check! "7. ...and leaves the base alone" (jolt-unit-line-base) #f)
 
 (rm-rf dir)
 (printf "form-cache: ~a checks, ~a failure(s)\n" checks fails)

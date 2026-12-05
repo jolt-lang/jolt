@@ -151,7 +151,7 @@
 ;; cache (loader.ss) still serves it after an edit above it moved it. A line
 ;; value stays an integer literal, the offset plus line-rel-flag, and whatever
 ;; reads it adds back the base the load binds as the unit runs
-;; (converters.ss jolt-unit-line); so it is relative only where its reader runs
+;; (values.ss jolt-unit-line); so it is relative only where its reader runs
 ;; during that load (hoist.clj line-text). A trace's line is a lowercase
 ;; #|l<k>|# marker, which the marker table resolves against the base the unit
 ;; registered with (source-registry.ss).

@@ -236,7 +236,7 @@
                   ;; (fx= fl+ fl- vector-ref) on a target with no unsafe prefix.
                   ;; (let [fx+ 1] (try 1 (finally nil))) called the local.
                   "+" "=" "not" "eq?" "null?" "procedure?" "string?"
-                  "car" "cdr" "cons" "box" "vector" "vector-ref" "vector-set!"
+                  "car" "cdr" "cons" "vector" "vector-ref" "vector-set!"
                   ;; debug locals (*dbg-scope*): every tail leaf and recur
                   "keep-live"
                   "string-append" "string-length" "string-downcase" "string-upcase"

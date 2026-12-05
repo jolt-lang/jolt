@@ -931,7 +931,21 @@
 ;; sets with a statement written ahead of each one.
 (define jolt-emit-line-base (make-thread-parameter #f))
 (define jolt-unit-line-base (make-thread-parameter #f))
-(define (jolt-unit-line-base-set! b) (jolt-unit-line-base b))
+;; A cache file's (jolt-unit-line-base-set! N) statements replace the base for
+;; the units after them, so whatever loads one must give them a frame to set it
+;; in, or the base outlives the file and the caller's own relative lines resolve
+;; against it. with-unit-line-base-frame is that frame, and a set outside one
+;; raises instead of leaking.
+(define jolt-unit-line-frame (make-thread-parameter #f))
+(define-syntax with-unit-line-base-frame
+  (syntax-rules ()
+    ((_ body ...) (parameterize ((jolt-unit-line-base (jolt-unit-line-base))
+                                 (jolt-unit-line-frame #t))
+                    body ...))))
+(define (jolt-unit-line-base-set! b)
+  (unless (jolt-unit-line-frame)
+    (error 'jolt-unit-line-base-set! "no line-base frame open (with-unit-line-base-frame)" b))
+  (jolt-unit-line-base b))
 ;; A relative line in the text is the offset plus this flag (2^40, past any
 ;; real line), so a reader can tell it from an absolute one; jolt-unit-line
 ;; resolves it against the base bound as the unit runs.

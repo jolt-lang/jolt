@@ -593,7 +593,7 @@
 (define ce-kw-column (keyword #f "column"))
 ;; A site key is line*65536+col; one counting from its unit's base also has
 ;; ce-site-rel-flag set, and the base is added back as the raise reads it
-;; (converters.ss jolt-unit-line-base, still the unit's there).
+;; (values.ss jolt-unit-line-base, still the unit's there).
 (define ce-site-rel-flag jolt-line-rel-flag)
 (define (ce-site-line k)
   (if (fx>=? k ce-site-rel-flag)
@@ -967,7 +967,7 @@
 ;; of the expander fn + (mark-macro! …) so subsequent forms expand it. One
 ;; macro-expansion path (no separate spine interception).
 ;; The line FORM starts on, the base its text's lines are relative to
-;; (converters.ss jolt-emit-line-base), or #f for a form with no position.
+;; (values.ss jolt-emit-line-base), or #f for a form with no position.
 (define (ce-unit-line-base form)
   (let ((p (hc-form-position form)))
     (and (pmap? p)

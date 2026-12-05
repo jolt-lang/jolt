@@ -1907,11 +1907,14 @@
 ;; bridge: every other reader tests pair? and ignores it. The outer-site is
 ;; allocated here, at the throw, so the slot itself never allocates.
 (define-record-type outer-site (fields pair) (nongenerative jolt-outer-site-v1))
-;; A site pair whose line is relative is copied with the line resolved, against
-;; the base its def registered (jolt-register-site-base!), which the back end
-;; emits for every site name it gave a relative line. Without one the line
-;; cannot be told, and the snapshot has no site rather than a wrong one.
-(define (jolt-site-resolve p)
+;; A site pair whose line is relative (values.ss jolt-unit-line) carries the
+;; offset from its def's unit base, which the def registered as it loaded
+;; (jolt-register-site-base!). The snapshot keeps the pair as the constant holds
+;; it, so a throw pays no lookup; the reporter resolves it when it reads the
+;; frames (source-registry.ss jolt-continuation-recs/site, jolt-history-backtrace)
+;; against the base registered then. Without one the line cannot be told, and the
+;; site reads as none rather than a wrong one.
+(define (jolt-site-resolve-pair p)
   (let* ((l (cdr p))
          (l0 (if (vector? l) (vector-ref l 0) l)))
     (if (jolt-unit-line-rel? l0)
@@ -1921,10 +1924,17 @@
                (let ((n (+ b (- l0 jolt-line-rel-flag))))
                  (cons (car p) (if (vector? l) (vector n (vector-ref l 1)) n)))))
         p)))
+;; A snapshot (a pair, an outer-site or #f) with its line resolved.
+(define (jolt-site-resolve s)
+  (cond ((pair? s) (jolt-site-resolve-pair s))
+        ((outer-site? s)
+         (let* ((p (outer-site-pair s)) (r (jolt-site-resolve-pair p)))
+           (cond ((eq? r p) s) (r (make-outer-site r)) (else #f))))
+        (else s)))
 (define (jolt-site-snapshot)
   (let ((s (virtual-register jolt-vreg-site)))
-    (cond ((box? s) (let ((p (unbox s))) (and (pair? p) (jolt-site-resolve p))))
-          ((pair? s) (let ((r (jolt-site-resolve s))) (and r (make-outer-site r))))
+    (cond ((box? s) (let ((p (unbox s))) (and (pair? p) p)))
+          ((pair? s) (make-outer-site s))
           (else #f))))
 ;; A top-level form is a root: nothing tail-called it, so whatever the slot holds
 ;; when one starts is a returned call's residue — the reporter's validator cannot
@@ -2024,7 +2034,7 @@
 (define jolt-dynamic-tail-lines (make-hashtable string-hash string=?))
 ;; The base a def's unit loaded at, for each site name whose constants carry
 ;; relative lines (values.ss jolt-unit-line): the def registers it as it loads,
-;; and jolt-site-snapshot resolves those lines against it at a throw.
+;; and the reporter resolves those lines against it (jolt-site-resolve).
 (define jolt-site-line-bases (make-hashtable string-hash string=?))
 (define (jolt-register-site-base! fqn)
   (jolt-with-mutex jolt-callsite-mu

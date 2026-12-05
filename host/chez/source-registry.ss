@@ -1449,7 +1449,7 @@
 ;; there is (a REPL's own continuation is just its machinery). #f when tracing
 ;; is off / nothing was stashed, so a caller can when-let.
 (define (jolt-history-backtrace)
-  (let ((site (jolt-throw-site)))
+  (let ((site (jolt-site-resolve (jolt-throw-site))))
     (and (pair? site)
          (let ((none (make-hashtable string-hash string=?)))
            (call-with-values (lambda () (jolt-backwalk site none))
@@ -1479,7 +1479,8 @@
 ;; it -- a pair a callback left in the slot when it returned to untraced code
 ;; has none.
 (define (jolt-continuation-recs/site k live? site0)
-  (let* ((outer? (outer-site? site0))
+  (let* ((site0 (jolt-site-resolve site0))
+         (outer? (outer-site? site0))
          (site0 (if outer? (outer-site-pair site0) site0))
          (cont (jolt-frame-records k))
          (cont-names (let ((h (make-hashtable string-hash string=?)))
