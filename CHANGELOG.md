@@ -16,6 +16,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A comparator's answer is read as the JVM reads it.** `sort`, `sort-by`
+  and the sorted collections treated a comparator returning `nil` as false and
+  any other non-number as true. Like `AFunction.compare`, a `nil` answer now
+  throws `NullPointerException`, a non-number `ClassCastException`, and a
+  fractional answer counts as its `intValue` (`0.5` is equal).
+
+- **`sort` and `sort-by` order an `Object[]` in place.** `to-array` copied a
+  reference array, so sorting one left the caller's array as it was. It now
+  hands the array back as `RT.toArray` does, and the sort writes the order
+  into it. A primitive array is still copied.
+
 - **`jolt -A:alias build` reads the alias's `:jolt/build`.** An alias such as
   `:release {:jolt/build {:opt true :closed-world true}}` was ignored, so the
   release profile built as a plain binary, three times the size, without a
@@ -53,6 +64,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   form".
 
 ### Performance
+
+- **Reloading a file reuses each form's compiled code.** A form compiled on
+  the load path is stored under its emitted text, and a later load of the same
+  text runs the stored code instead of compiling it again. Source lines in
+  that text are written relative to the line the form starts on, so lines
+  added or removed above a form leave it a cache hit, while its var `:line`,
+  trace frames and error positions still name the line it moved to.
 
 - **`clojure.string/split` and `join` skip the regex engine and the
   intermediate lists.** A regex now caches how it splits. `#"\s+"`, `#"\s"`,
