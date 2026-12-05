@@ -4190,14 +4190,16 @@
   (register-class-statics! "File" statics)
   (register-class-statics! "java.io.File" statics))
 (register-class-ctor! "java.io.File" jolt-file-ctor)
-;; java.nio.charset.StandardCharsets: the constants ARE the charset names —
-;; every jolt charset seam (.getBytes, String ctors, InputStreamReader) takes
-;; the name string, so the constant composes with all of them (clj-uuid's v3/v5
-;; digest .getBytes with StandardCharsets/UTF_8).
+;; java.nio.charset.StandardCharsets: the constants are Charsets, the same
+;; #(canonical-name encode-max) value Charset/forName makes (host-static-classes.ss),
+;; so they answer Charset's methods and equal what forName returns. Every charset
+;; seam (.getBytes, String ctors, InputStreamReader, Files) reads a Charset or a
+;; name through charset-arg-name.
 (register-class-statics! "java.nio.charset.StandardCharsets"
-  (list (cons "UTF_8" "UTF-8") (cons "US_ASCII" "US-ASCII")
-        (cons "ISO_8859_1" "ISO-8859-1") (cons "UTF_16" "UTF-16")
-        (cons "UTF_16BE" "UTF-16BE") (cons "UTF_16LE" "UTF-16LE")))
+  (map (lambda (e) (cons (car e) (make-jhost "charset" (vector (cadr e) (caddr e)))))
+       '(("UTF_8" "UTF-8" #x10FFFF) ("US_ASCII" "US-ASCII" 127)
+         ("ISO_8859_1" "ISO-8859-1" 255) ("UTF_16" "UTF-16" #x10FFFF)
+         ("UTF_16BE" "UTF-16BE" #x10FFFF) ("UTF_16LE" "UTF-16LE" #x10FFFF))))
 ;; UUID: randomUUID / fromString statics + a (UUID. s) string ctor. Registering
 ;; under the FQN also registers the short name (shared member table).
 ;;
