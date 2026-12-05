@@ -1784,8 +1784,18 @@
 ;; PosixFilePermissions/asFileAttribute -> a FileAttribute the create ops apply
 ;; by chmod after making the entry.
 (define (file-attr? x) (and (jhost? x) (string=? (jhost-tag x) "file-attribute")))
+;; Its value is an unmodifiable copy of the set, as the JDK's anonymous
+;; FileAttribute holds.
 (register-class-statics! "java.nio.file.attribute.PosixFilePermissions"
-  (list (cons "asFileAttribute" (lambda (perms) (make-jhost "file-attribute" perms)))))
+  (list (cons "asFileAttribute"
+              (lambda (perms)
+                (let ((xs (seq->list (jolt-seq perms))))
+                  (when (memq jolt-nil xs) (throw-jvm 'NullPointerException jolt-nil))
+                  (make-jhost "file-attribute" (apply jolt-hash-set xs)))))))
+(register-host-methods! "file-attribute"
+  (list (cons "name" (lambda (self) "posix:permissions"))
+        (cons "value" (lambda (self) (jhost-state self)))))
+(hashtable-set! jhost-tag->fqn "file-attribute" "java.nio.file.attribute.FileAttribute")
 
 
 ;; java.util.regex.Pattern statics (incl. quote) are registered once in
@@ -1841,11 +1851,13 @@
 (define (nio-up p)                    ; parent directory, "/" above "/x", "" above a root
   (let ((q (nio-parent-of p)))
     (if (and (string=? q "") (fx>? (string-length p) 1) (char=? (string-ref p 0) #\/)) "/" q)))
+;; #t when it had to make parents, which Files.createDirectories answers with the
+;; absolute path, as the JDK's does once its single create has failed.
 (define (nio-create-directories! fp shown attrs)
   (let ((err (nio-try-mkdir fp attrs)))
     (cond
-      ((eqv? err 0) (nio-apply-attrs-umask! fp attrs))
-      ((eqv? err io-EEXIST) (unless (file-directory? fp) (nio-already-exists shown)))
+      ((eqv? err 0) (nio-apply-attrs-umask! fp attrs) #f)
+      ((eqv? err io-EEXIST) (unless (file-directory? fp) (nio-already-exists shown)) #f)
       (else
        (let ((top (let loop ((q (nio-up fp)))
                     (cond ((string=? q "")
@@ -1857,7 +1869,8 @@
                                         (else (nio-errno-throw q #f e)))))))))
          (for-each (lambda (d) (nio-mkdir-checked! d d attrs))
                    (let loop ((q fp) (acc '()))
-                     (if (or (string=? q top) (string=? q "")) acc (loop (nio-up q) (cons q acc))))))))))
+                     (if (or (string=? q top) (string=? q "")) acc (loop (nio-up q) (cons q acc)))))
+         #t)))))
 ;; is the dest present as a link (even broken) or a real file?
 (define (nio-dest-present? d) (or (file-exists? d) (nio-is-symlink? d)))
 
@@ -1939,8 +1952,10 @@
                                  (unless (eqv? err 0) (nio-errno-throw (nio-shown p) #f err)))
                                (nio-apply-attrs-umask! fp attrs) (->path p))))
         (cons "createDirectories" (lambda (p . attrs)
-                                    (nio-create-directories! (nfp p) (nio-shown p) attrs)
-                                    (->path p)))
+                                    (let ((path (->path p)))
+                                      (if (nio-create-directories! (nfp p) (nio-shown p) attrs)
+                                          ((nio-path-op path "toAbsolutePath") path)
+                                          path))))
         (cons "move" (lambda (src dst . opts)
                        (let ((s (nfp src)) (d (nfp dst)))
                          (cond
@@ -3910,7 +3925,8 @@
 (define (nio-attribute-view supported . refuse)
   (lambda (p view . opts)
     (if (member (nio-view-name view) (if (procedure? supported) (supported) supported))
-        (make-jhost "nio-attribute-view" (vector (nio-view-name view) p opts (and (pair? refuse) (car refuse))))
+        (make-jhost (nio-view-tag (nio-view-name view))
+                    (vector (nio-view-name view) p opts (and (pair? refuse) (car refuse))))
         jolt-nil)))
 (define (nio-view-writable! self what)
   (let ((refuse (vector-ref (jhost-state self) 3)))
@@ -3918,9 +3934,16 @@
 (define (nio-view-path self) (vector-ref (jhost-state self) 1))
 (define (nio-view-call self op . args)
   (apply nio-files-call op (nio-view-path self) (append args (vector-ref (jhost-state self) 2))))
-(register-host-methods! "nio-attribute-view"
+;; Each view is the interface it was asked for, with that interface's members:
+;; the posix view is basic and owner both, plus setPermissions and setGroup, so
+;; a basic view answers neither getOwner nor setPermissions, as on the JDK.
+(define (nio-view-tag name)
+  (cond ((string=? name "posix") "nio-posix-attribute-view")
+        ((string=? name "owner") "nio-owner-attribute-view")
+        (else "nio-basic-attribute-view")))
+(define nio-view-name-member (cons "name" (lambda (self) (vector-ref (jhost-state self) 0))))
+(define nio-basic-view-members
   (list
-   (cons "name" (lambda (self) (vector-ref (jhost-state self) 0)))
    (cons "readAttributes"
          (lambda (self)
            ;; a PosixFileAttributeView reads PosixFileAttributes, every other view
@@ -3936,16 +3959,30 @@
                        (unless (jolt-nil? value) (nio-view-call self "setAttribute" attr value)))
                      '("basic:lastModifiedTime" "basic:lastAccessTime" "basic:creationTime")
                      (list modified access created))
-           jolt-nil))
+           jolt-nil))))
+(define nio-owner-view-members
+  (list
    (cons "getOwner" (lambda (self) (nio-view-call self "getOwner")))
    (cons "setOwner" (lambda (self owner)
                       (nio-view-writable! self "setOwner")
-                      (nio-files-call "setOwner" (nio-view-path self) owner) jolt-nil))
-   (cons "setPermissions" (lambda (self perms)
-                            (nio-view-writable! self "setPermissions")
-                            (nio-files-call "setPosixFilePermissions" (nio-view-path self) perms)
-                            jolt-nil))))
-(hashtable-set! jhost-tag->fqn "nio-attribute-view" "java.nio.file.attribute.BasicFileAttributeView")
+                      (nio-files-call "setOwner" (nio-view-path self) owner) jolt-nil))))
+(register-host-methods! "nio-basic-attribute-view" (cons nio-view-name-member nio-basic-view-members))
+(register-host-methods! "nio-owner-attribute-view" (cons nio-view-name-member nio-owner-view-members))
+(register-host-methods! "nio-posix-attribute-view"
+  (cons nio-view-name-member
+        (append nio-basic-view-members nio-owner-view-members
+                (list
+                 (cons "setPermissions" (lambda (self perms)
+                                          (nio-view-writable! self "setPermissions")
+                                          (nio-files-call "setPosixFilePermissions" (nio-view-path self) perms)
+                                          jolt-nil))
+                 (cons "setGroup" (lambda (self group)
+                                    (nio-view-writable! self "setGroup")
+                                    (nio-view-call self "setAttribute" "posix:group" group)
+                                    jolt-nil))))))
+(hashtable-set! jhost-tag->fqn "nio-basic-attribute-view" "java.nio.file.attribute.BasicFileAttributeView")
+(hashtable-set! jhost-tag->fqn "nio-owner-attribute-view" "java.nio.file.attribute.FileOwnerAttributeView")
+(hashtable-set! jhost-tag->fqn "nio-posix-attribute-view" "java.nio.file.attribute.PosixFileAttributeView")
 
 ;; ---- the dos:, acl: and user: views ---------------------------------------------
 ;; The default filesystem offers the views the JDK 21 provider of each platform
@@ -4915,6 +4952,111 @@
 (register-host-methods! "nio-filesystem"
   (list (cons "supportedFileAttributeViews" (lambda (self) (apply jolt-hash-set (nio-host-attribute-views))))
         (cons "getUserPrincipalLookupService" (lambda (self) (make-jhost "host-principal-lookup" self)))))
+
+;; ---- the default FileSystem's own members --------------------------------------
+;; It is always open and writable, and close is refused, as the JDK's default
+;; filesystem refuses it. The roots are File.listRoots' ("/", or the drives).
+(define (nio-host-root-directories self)
+  (list->cseq (map (lambda (r) (npath-get r))
+                   (file-list-roots-for (nio-windows?) file-exists?))))
+;; getFileStores: a store per mounted filesystem, in the order the system lists
+;; them; one the process cannot read is left out, as the JDK's iterator skips a
+;; mount whose store it cannot make. macOS lists mounts with getfsstat(2), which
+;; fills an array of the statfs records nio-statfs-layout reads (2168 bytes each
+;; with 64-bit inodes, the mount point at offset 88); Linux reads
+;; /proc/self/mounts and drops an entry mounted with the "ignore" option.
+(define c-getfsstat (and (eq? (sa-os-family) 'macos)
+                         (or (jolt-foreign-proc-collect-safe "getfsstat$INODE64" '(buf int int) 'int)
+                             (jolt-foreign-proc-collect-safe "getfsstat" '(buf int int) 'int))))
+(define nio-macos-statfs-size 2168)
+(define nio-MNT-NOWAIT 2)
+(define (nio-host-mount-points)
+  (case (sa-os-family)
+    ((macos)
+     (if (not c-getfsstat)
+         '()
+         (let ((n (c-getfsstat #f 0 nio-MNT-NOWAIT)))        ; NULL asks for the count
+           (if (<= n 0)
+               '()
+               (let* ((buf (make-bytevector (* n nio-macos-statfs-size) 0))
+                      (got (c-getfsstat buf (bytevector-length buf) nio-MNT-NOWAIT)))
+                 (let loop ((i 0) (acc '()))
+                   (if (>= i got)
+                       (reverse acc)
+                       (loop (+ i 1)
+                             (cons (nio-bv-cstr buf (+ (* i nio-macos-statfs-size) (vector-ref nio-statfs-layout 7)))
+                                   acc)))))))))
+    ((linux)
+     (let ((rows (guard (e (#t '()))
+                   (call-with-input-file "/proc/self/mounts"
+                     (lambda (in)
+                       (let loop ((acc '()))
+                         (let ((l (get-line in)))
+                           (if (eof-object? l) (reverse acc) (loop (cons l acc))))))))))
+       (fold-right (lambda (row acc)
+                     (let ((fields (nio-split-spaces row)))
+                       (if (and (>= (length fields) 4)
+                                (not (member "ignore" (nio-split-commas (cadddr fields)))))
+                           (cons (nio-unescape-mount (cadr fields)) acc)
+                           acc)))
+                   '() rows)))
+    (else '())))
+(define (nio-split-commas s)
+  (let loop ((i 0) (start 0) (acc '()))
+    (cond ((= i (string-length s)) (reverse (cons (substring s start i) acc)))
+          ((char=? (string-ref s i) #\,) (loop (+ i 1) (+ i 1) (cons (substring s start i) acc)))
+          (else (loop (+ i 1) start acc)))))
+(define (nio-host-file-stores self)
+  (unless (and c-statfs nio-statfs-layout)
+    (throw-jvm 'UnsupportedOperationException
+               (string-append "getFileStores is not supported on this host: " (sa-host-tag))))
+  (list->cseq
+   (fold-right (lambda (mnt acc)
+                 (let ((st (guard (e (#t #f)) (nio-host-file-store (npath-get mnt)))))
+                   (if st (cons st acc) acc)))
+               '() (nio-host-mount-points))))
+;; FileSystem.provider(): the default provider, whose members are the Files
+;; operations; a URI is a "file" URI, and newFileSystem on one is refused because
+;; the default filesystem already exists, as UnixFileSystemProvider refuses it.
+(define (nio-host-check-access self path . modes)
+  (let ((fp (nfp path)))
+    (unless (nio-dest-present? fp) (nio-no-such-file (nio-shown path)))
+    (for-each (lambda (mode)
+                (let ((bit (case (and (jhost? mode) (jhost-state mode))
+                             ((read) access-r-ok) ((write) access-w-ok) ((execute) access-x-ok)
+                             (else #f))))
+                  (when (and bit (not (file-accessible? fp bit)))
+                    (nio-fs-throw "java.nio.file.AccessDeniedException" (nio-shown path)))))
+              (npath-spread-args modes))
+    jolt-nil))
+(define (nio-host-provider-files op)
+  (lambda (self . args) (apply nio-files-call op args)))
+(register-host-methods! "host-file-system-provider"
+  (append
+   (list
+    (cons "getScheme" (lambda (self) "file"))
+    (cons "getFileSystem" (lambda (self uri) default-nio-filesystem))
+    (cons "getPath" (lambda (self uri) (npath-get uri)))
+    (cons "newFileSystem"
+          (lambda (self first . rest)
+            (if (nio-path? first)
+                (throw-jvm 'UnsupportedOperationException jolt-nil)
+                (jolt-throw (jolt-host-throwable "java.nio.file.FileSystemAlreadyExistsException" jolt-nil)))))
+    (cons "checkAccess" nio-host-check-access))
+   (map (lambda (op) (cons op (nio-host-provider-files op)))
+        '("newInputStream" "newOutputStream" "newByteChannel" "newDirectoryStream" "createDirectory"
+          "createSymbolicLink" "createLink" "delete" "deleteIfExists" "readSymbolicLink" "copy"
+          "move" "isSameFile" "isHidden" "getFileStore" "getFileAttributeView" "readAttributes"
+          "setAttribute"))))
+(hashtable-set! jhost-tag->fqn "host-file-system-provider" "java.nio.file.spi.FileSystemProvider")
+(define nio-host-provider (make-jhost "host-file-system-provider" #f))
+(register-host-methods! "nio-filesystem"
+  (list (cons "provider" (lambda (self) nio-host-provider))
+        (cons "getRootDirectories" nio-host-root-directories)
+        (cons "getFileStores" nio-host-file-stores)
+        (cons "isOpen" (lambda (self) #t))
+        (cons "isReadOnly" (lambda (self) #f))
+        (cons "close" (lambda (self) (throw-jvm 'UnsupportedOperationException jolt-nil)))))
 
 ;; getFileAttributeView: the dos, acl and user views are their own values; the
 ;; others the generic view over the Files operations
