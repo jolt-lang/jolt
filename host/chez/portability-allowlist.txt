@@ -24,6 +24,8 @@ host/chez/scheme-adapter-runtime.ss foreign-procedure
 host/chez/scheme-adapter-runtime.ss foreign-ref
 host/chez/scheme-adapter-runtime.ss foreign-set!
 host/chez/scheme-adapter-runtime.ss foreign-sizeof
+host/chez/scheme-adapter-runtime.ss generate-inspector-information
+host/chez/scheme-adapter-runtime.ss generate-procedure-source-information
 host/chez/scheme-adapter-runtime.ss inspect/object
 host/chez/scheme-adapter-runtime.ss load-shared-object
 host/chez/scheme-adapter-runtime.ss lock-object
@@ -31,6 +33,7 @@ host/chez/scheme-adapter-runtime.ss machine-type
 host/chez/scheme-adapter-runtime.ss make-boot-file
 host/chez/scheme-adapter-runtime.ss maximum-memory-bytes
 host/chez/scheme-adapter-runtime.ss open-process-ports
+host/chez/scheme-adapter-runtime.ss optimize-level
 host/chez/scheme-adapter-runtime.ss putenv
 host/chez/scheme-adapter-runtime.ss real-time
 host/chez/scheme-adapter-runtime.ss set-top-level-value!

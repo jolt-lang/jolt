@@ -47,6 +47,7 @@ largebytesgc 41
 narrowhash 40
 expandpreempt 38
 aotworkersmoke 37
+formcacheworker 25
 buildlibsmoke 37
 seeddefs 37
 largefxgc 34
@@ -83,6 +84,7 @@ arraymap 19
 errorreport 19
 fieldread 19
 emitstable 25
+formcache 30
 fnform 19
 hostarity 19
 monitorescape 19
