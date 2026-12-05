@@ -28,9 +28,8 @@ repl-environment
 # tracing is the excluded source-registry.ss's, and the plain eval path runs.
 get-datum/annotations
 make-source-file-descriptor
-native-transcoder
 open-bytevector-input-port
-transcoded-port
+open-string-input-port
 jolt-register-eval-marker-table!
 #
 # compile-eval.ss's data-reader pass: the loader's flag is read under a guard
