@@ -281,6 +281,7 @@ ref-get
 ref-put!
 refine-extension!
 regex-compiled?
+regex-search-plan
 register-class-provider!
 register-class-supers!
 register-enum!
