@@ -179,7 +179,7 @@
                        (fn? dkf) dkf
                        :else false)]
           (try
-            (jolt.host/json-parse-string this kf true nil true true)
+            (jolt.host/json-parse-string this kf true nil true true false)
             (catch IOException e (throw e))
             (catch Exception e (throw (IOException. (ex-message e) e))))))))
 

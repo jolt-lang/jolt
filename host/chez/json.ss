@@ -40,6 +40,23 @@
 (define (json-parse-error msg)
   (jolt-throw (jolt-host-throwable "java.lang.Exception" msg)))
 
+;; The errors clojure.data.json's reader raises past its own "JSON error"
+;; messages, kept so a malformed input throws what it throws on the JVM: a
+;; `case` with no default clause (an unknown escape, a bad character after an
+;; exponent's e) and Integer/parseInt on a \u escape's four characters.
+(define (json-no-matching-clause code)
+  (jolt-throw (jolt-host-throwable "java.lang.IllegalArgumentException"
+                                   (string-append "No matching clause: " (number->string code)))))
+
+(define (json-bad-hex4 s i)
+  (jolt-throw (jolt-host-throwable "java.lang.NumberFormatException"
+                                   (string-append "For input string: \"" (substring s i (fx+ i 4))
+                                                  "\" under radix 16"))))
+
+(define (json-non-string-key c)
+  (json-parse-error (string-append "JSON error (non-string key in object), found `"
+                                   (string c) "`, expected `\"`")))
+
 ;; ============================================================================
 ;; Native Recursive-Descent JSON Parser
 ;; ============================================================================
@@ -55,10 +72,18 @@
 ;;   reject-ctrl?: truthy -> a raw character below U+0020 inside a string or key
 ;;                is an error, as Jackson's default is (jsonista);
 ;;                falsey -> it is kept, as data.json and cheshire keep it
-(define (jolt-json-parse-string s key-fn eof-error? eof-value force-hash? reject-ctrl?)
+;;   signed-hex?: truthy -> a \u escape's four characters are read as
+;;                Integer/parseInt reads them, so a leading + or - is taken
+;;                (\u+041 is A, \u-041 is out of range for a char), as
+;;                data.json reads them; falsey -> only four hex digits, as
+;;                Jackson (cheshire, jsonista) has it
+;; Malformed input throws what clojure.data.json's reader throws, class and
+;; message, for all three libraries.
+(define (jolt-json-parse-string s key-fn eof-error? eof-value force-hash? reject-ctrl? signed-hex?)
   (let* ((len (string-length s))
          (pos 0)
          (reject-ctrl (jolt-truthy? reject-ctrl?))
+         (signed-hex (jolt-truthy? signed-hex?))
          (key-mode (cond ((or (eq? key-fn #f) (jolt-nil? key-fn)) 'string)
                          ((or (eq? key-fn #t) (eq? key-fn jolt-keyword)) 'keyword)
                          (else 'fn)))
@@ -94,6 +119,24 @@
                                       (sa-ufxior (sa-ufxsll h2 4) h3)))))
           #f))
 
+    ;; The four characters at i are not four hex digits. With signed-hex, a
+    ;; sign and three hex digits is what Integer/parseInt makes of them.
+    (define (parse-signed-hex4 i)
+      (let ((c0 (sa-ustring-ref s i))
+            (h1 (json-hex-val (char->integer (sa-ustring-ref s (sa-ufx+ i 1)))))
+            (h2 (json-hex-val (char->integer (sa-ustring-ref s (sa-ufx+ i 2)))))
+            (h3 (json-hex-val (char->integer (sa-ustring-ref s (sa-ufx+ i 3))))))
+        (if (and signed-hex
+                 (or (char=? c0 #\+) (char=? c0 #\-))
+                 (fx>=? h1 0) (fx>=? h2 0) (fx>=? h3 0))
+            (let ((v (sa-ufxior (sa-ufxsll h1 8) (sa-ufxior (sa-ufxsll h2 4) h3))))
+              (if (and (char=? c0 #\-) (fx>? v 0))
+                  (jolt-throw (jolt-host-throwable "java.lang.IllegalArgumentException"
+                                                   (string-append "Value out of range for char: -"
+                                                                  (number->string v))))
+                  v))
+            (json-bad-hex4 s i))))
+
     (define (parse-hex4 i)
       (when (fx>? (fx+ i 4) len)
         (json-eof-error "JSON error (end-of-file inside Unicode character escape)"))
@@ -101,11 +144,11 @@
             (h1 (json-hex-val (char->integer (sa-ustring-ref s (sa-ufx+ i 1)))))
             (h2 (json-hex-val (char->integer (sa-ustring-ref s (sa-ufx+ i 2)))))
             (h3 (json-hex-val (char->integer (sa-ustring-ref s (sa-ufx+ i 3))))))
-        (when (or (fx<? h0 0) (fx<? h1 0) (fx<? h2 0) (fx<? h3 0))
-          (json-parse-error "JSON error (invalid Unicode escape)"))
-        (sa-ufxior (sa-ufxsll h0 12)
-                   (sa-ufxior (sa-ufxsll h1 8)
-                              (sa-ufxior (sa-ufxsll h2 4) h3)))))
+        (if (or (fx<? h0 0) (fx<? h1 0) (fx<? h2 0) (fx<? h3 0))
+            (parse-signed-hex4 i)
+            (sa-ufxior (sa-ufxsll h0 12)
+                       (sa-ufxior (sa-ufxsll h1 8)
+                                  (sa-ufxior (sa-ufxsll h2 4) h3))))))
 
     ;; Decode a string that contains at least one backslash escape.
     ;; start is the index right after opening quote; first-esc is the index of first '\'.
@@ -176,7 +219,7 @@
                                (put-ch! (integer->char u))
                                after-u))))
                          (else
-                          (json-parse-error "JSON error (invalid escape character)")))))
+                          (json-no-matching-clause ec)))))
                   ;; Scan unescaped run after the escape sequence
                   (let scan ((j after2))
                     (if (sa-ufx<? j len)
@@ -314,14 +357,18 @@
                        (or (sa-ufx=? c 101) (sa-ufx=? c 69))))
             (set! decimal? #t)
             (set! i (sa-ufx+ i 1))
-            (when (and (sa-ufx<? i len)
-                       (let ((c (char->integer (sa-ustring-ref s i))))
-                         (or (sa-ufx=? c 43) (sa-ufx=? c 45))))
-              (set! i (sa-ufx+ i 1)))
-            (when (or (sa-ufx>=? i len)
-                      (let ((c (char->integer (sa-ustring-ref s i))))
-                        (or (sa-ufx<? c 48) (sa-ufx>=? c 58))))
-              (json-parse-error "JSON error (invalid number literal)"))
+            ;; data.json's exponent state has no default clause: anything but
+            ;; a sign or a digit after the e, end of input included (-1), is
+            ;; its IllegalArgumentException. After a sign, it is a bad number.
+            (let ((c (if (sa-ufx<? i len) (char->integer (sa-ustring-ref s i)) -1)))
+              (cond ((or (fx=? c 43) (fx=? c 45))
+                     (set! i (sa-ufx+ i 1))
+                     (when (or (sa-ufx>=? i len)
+                               (let ((c (char->integer (sa-ustring-ref s i))))
+                                 (or (sa-ufx<? c 48) (sa-ufx>=? c 58))))
+                       (json-parse-error "JSON error (invalid number literal)")))
+                    ((and (fx>=? c 48) (fx<? c 58)))
+                    (else (json-no-matching-clause c))))
             (let loop ((j (sa-ufx+ i 1)))
               (if (and (sa-ufx<? j len)
                        (let ((c (char->integer (sa-ustring-ref s j))))
@@ -396,13 +443,10 @@
                    (json-eof-error "JSON error (EOF in array)"))
                  (let ((sep (char->integer (sa-ustring-ref s pos))))
                    (cond
+                     ;; A value must follow: parse-value raises data.json's
+                     ;; errors for `[1,]` (unexpected character) and `[1,`.
                      ((sa-ufx=? sep 44)
                       (set! pos (sa-ufx+ pos 1))
-                      (skip-ws!)
-                      (when (sa-ufx>=? pos len)
-                        (json-eof-error "JSON error (EOF in array)"))
-                      (when (sa-ufx=? (char->integer (sa-ustring-ref s pos)) 93)
-                        (json-parse-error "JSON error (invalid array)"))
                       (loop))
                      ((sa-ufx=? sep 93)
                       (set! pos (sa-ufx+ pos 1))
@@ -461,7 +505,7 @@
                  ((sa-ufx=? kc 125)
                   (json-parse-error "JSON error empty entry in object is not allowed"))
                  (else
-                  (json-parse-error "JSON error (non-string key in object)")))))
+                  (json-non-string-key (sa-ustring-ref s pos))))))
             ((sa-ufx=? sep 125)
              (set! pos (sa-ufx+ pos 1))
              (make-pmap (enode-freeze root) cnt))
@@ -496,7 +540,7 @@
            (set! pos (sa-ufx+ pos 1))
            (if force-hash empty-pmap-hash empty-pmap))
           ((not (sa-ufx=? c 34))
-           (json-parse-error "JSON error (non-string key in object)"))
+           (json-non-string-key (sa-ustring-ref s pos)))
           (force-hash
            (set! pos (sa-ufx+ pos 1))
            (let ((k (parse-key)))
@@ -563,7 +607,7 @@
                                   ((sa-ufx=? kc 125)
                                    (json-parse-error "JSON error empty entry in object is not allowed"))
                                   (else
-                                   (json-parse-error "JSON error (non-string key in object)")))))
+                                   (json-non-string-key (sa-ustring-ref s pos))))))
                              ((sa-ufx=? sep 125)
                               (set! pos (sa-ufx+ pos 1))
                               (set! obj-depth d)
@@ -630,8 +674,13 @@
 ;; Native Direct-Buffer JSON Generator
 ;; ============================================================================
 ;; Epoch-cached protocol guard for clojure.data.json/JSONWriter.
-;; guard-pvec is a pvec of alternating [sample expected-impl ...].
-;; Returns #t iff every built-in type still resolves to data.json's default impl.
+;; guard-pvec is a pvec of alternating [sample expected-impl ...], one sample
+;; per class the generator writes.
+;; Returns #f if any sample no longer resolves to data.json's default impl (a
+;; user extended JSONWriter to that class), else the impl an empty vector
+;; resolves to (write-array). A seq's class is not known up front (Cons,
+;; ChunkedCons, a vector's or a map's seq, LongRange, ...), so the generator
+;; checks each seq it meets against that impl instead.
 (define json-dw-cache (cons -1 (cons #f #f)))
 (define (json-dw-default-impls? guard-pvec)
   (let ((c json-dw-cache) (ep jolt-proto-epoch))
@@ -640,7 +689,7 @@
         (let* ((cnt (pvec-cnt guard-pvec))
                (ok (let loop ((i 0))
                      (if (sa-ufx>=? i cnt)
-                         #t
+                         (protocol-resolve "clojure.data.json/JSONWriter" "-write" empty-pvec)
                          (let ((sample (pvec-nth-in-range guard-pvec i))
                                (expect (pvec-nth-in-range guard-pvec (sa-ufx+ i 1))))
                            (if (eq? (protocol-resolve "clojure.data.json/JSONWriter" "-write" sample)
@@ -664,8 +713,11 @@
 ;;   32  : allow-char?       (encode Scheme chars as 1-char JSON strings)
 ;;   64  : nonfinite-as-str? (NaN/Inf -> "NaN"/"Infinity"/"-Infinity"; else bail)
 ;;   128 : nil-key-as-empty? (nil map key -> ""; else bail)
+;;   256 : js-sep-own?       (U+2028/U+2029 escaped by flag 4 alone, not by
+;;                            flag 2, as data.json's :escape-js-separators has it)
 (define (jolt-json-generate-string obj flags proto-guard)
-  (if (and (pvec? proto-guard) (not (json-dw-default-impls? proto-guard)))
+  (let ((dw-array-impl (and (pvec? proto-guard) (json-dw-default-impls? proto-guard))))
+   (if (and (pvec? proto-guard) (not dw-array-impl))
       jolt-nil
       (let* ((escape-slash?     (not (sa-ufx=? 0 (sa-ufxand flags 1))))
              (escape-non-ascii? (not (sa-ufx=? 0 (sa-ufxand flags 2))))
@@ -677,6 +729,7 @@
              (allow-char?       (not (sa-ufx=? 0 (sa-ufxand flags 32))))
              (nonfinite-as-str? (not (sa-ufx=? 0 (sa-ufxand flags 64))))
              (nil-key-as-empty? (not (sa-ufx=? 0 (sa-ufxand flags 128))))
+             (js-sep-own?       (not (sa-ufx=? 0 (sa-ufxand flags 256))))
              (simple-str?       (not (or escape-slash? escape-non-ascii? escape-js-sep?)))
              ;; Chunked string builder: grows up to 65536 chars, then chains
              ;; L2-cache-friendly 64K chunks and assembles exact-size result once.
@@ -784,8 +837,11 @@
                    (put-hex4! (astral-high-unit code))
                    (put-hex4! (astral-low-unit code)))
                  (put-char! (integer->char code))))
-            ((or (and escape-non-ascii? (fx>=? code 128))
-                 (and escape-js-sep? (or (sa-ufx=? code #x2028) (sa-ufx=? code #x2029))))
+            ((or (sa-ufx=? code #x2028) (sa-ufx=? code #x2029))
+             (if (or escape-js-sep? (and escape-non-ascii? (not js-sep-own?)))
+                 (put-hex4! code)
+                 (put-char! (integer->char code))))
+            ((and escape-non-ascii? (fx>=? code 128))
              (put-hex4! code))
             (else
              (put-char! (integer->char code)))))
@@ -1272,8 +1328,15 @@
              (sa-ustring-set! buf (sa-ufx+ pos 1) #\])
              (set! pos (sa-ufx+ pos 2))
              #t)
-            ((or (cseq? x) (jolt-lazyseq? x))
+            ((jolt-lazyseq? x)
              (emit-seq! x))
+            ;; under data.json, a seq whose class has its own JSONWriter
+            ;; extension is the Clojure encoder's
+            ((cseq? x)
+             (and (or (not dw-array-impl)
+                      (eq? (protocol-resolve "clojure.data.json/JSONWriter" "-write" x)
+                           dw-array-impl))
+                  (emit-seq! x)))
             ((pset? x)
              (emit-pset! x))
             ((and (char? x) allow-char?)
@@ -1305,7 +1368,7 @@
                         (sa-string-copy-range! out at cbuf 0 clen)
                         (fill (cdr cs) at))))
                   out))
-            jolt-nil))))
+            jolt-nil)))))
 
 (def-var! "jolt.host" "json-parse-string" jolt-json-parse-string)
 (def-var! "jolt.host" "json-generate-string" jolt-json-generate-string)

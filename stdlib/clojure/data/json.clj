@@ -558,7 +558,7 @@
   read."
   ([string]
    (if (string? string)
-     (jolt.host/json-parse-string string false true nil false false)
+     (jolt.host/json-parse-string string false true nil false false true)
      (-read1 (string-pbr string) true nil default-read-options)))
   ([string & {:as options}]
    (let [{:keys [eof-error? eof-value bigdec key-fn value-fn extra-data-fn]
@@ -570,7 +570,7 @@
        (let [kf (cond (or (nil? key-fn) (identical? key-fn identity)) false
                       (identical? key-fn keyword) true
                       :else key-fn)]
-         (jolt.host/json-parse-string string kf (boolean eof-error?) eof-value false false))
+         (jolt.host/json-parse-string string kf (boolean eof-error?) eof-value false false true))
        (->> options
             (merge default-read-options)
             (-read1 (string-pbr string) eof-error? eof-value))))))
@@ -827,8 +827,10 @@
    :a write-named
    'a write-named
    {} write-object
-   (hash-map) write-object
+   (hash-map :a 1) write-object
    [] write-array
+   (first {:a 1}) write-array
+   (subvec [1 2] 1) write-array
    #{} write-array
    () write-array
    (list 1) write-array
@@ -922,7 +924,7 @@
   "Converts x to a JSON-formatted string. Options are the same as
   write."
   (^String [x]
-   (or (jolt.host/json-generate-string x 7 default-json-writer-guard)
+   (or (jolt.host/json-generate-string x 263 default-json-writer-guard)
        (let [sw (StringWriter.)]
          (-write x sw default-write-options)
          (.toString sw))))
@@ -930,7 +932,7 @@
    (or (when (and (not (:indent options))
                   (identical? (:key-fn options default-write-key-fn) default-write-key-fn)
                   (identical? (:value-fn options default-value-fn) default-value-fn))
-         (let [flags (+ (if (:escape-slash options true) 1 0)
+         (let [flags (+ 256 (if (:escape-slash options true) 1 0)
                         (if (:escape-unicode options true) 2 0)
                         (if (:escape-js-separators options true) 4 0))]
            (jolt.host/json-generate-string x flags default-json-writer-guard)))
