@@ -131,6 +131,10 @@ jobs:
             target: x86_64-linux
             shell: bash
             container-build: quay.io/pypa/manylinux2014_x86_64
+          - os: ubuntu-24.04-arm
+            target: aarch64-linux
+            shell: bash
+            container-build: quay.io/pypa/manylinux2014_aarch64
           - os: macos-15
             target: aarch64-macos
             shell: bash
