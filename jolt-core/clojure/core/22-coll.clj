@@ -204,7 +204,7 @@
     (assoc m k (assoc-in (get m k) ks v))
     (assoc m k v)))
 
-(defn update-in
+(defn update-in {:arglists '([m ks f & args])}
   ([m [k & ks] f]
    (if ks
      (assoc m k (update-in (get m k) ks f))

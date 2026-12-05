@@ -132,13 +132,11 @@
             ((acc x . xs) (td-cat-reduce rrf acc (apply jolt-invoke f x xs)))))))))
 
 ;; Canonical Clojure fnil with fixed arities matching JVM clojure.core/fnil:
-;; avoids rest-list / jolt-apply on 1..3 args, checks (procedure? f) once at
-;; creation, and registers variadic arity statically by code name (no per-call
-;; mutex or weak-hashtable write when constructed inside loops).
-(jolt-register-variadic-name! "clojure.core$fnil$fn__5118" 3)
-(jolt-register-variadic-name! "clojure.core$fnil$fn__5122" 3)
-(jolt-register-variadic-name! "clojure.core$fnil$fn__5126" 3)
-(define jolt-fnil
+;; avoids rest-list / jolt-apply on 1..3 args and checks (procedure? f) once at
+;; creation. Its variadic arity is registered for jolt-apply (seq.ss
+;; jolt-register-variadic-code!) once per lambda, below, so making an fnil
+;; inside a loop takes no mutex.
+(define fnil-closure
   (case-lambda
     ((f x)
      (if (procedure? f)
@@ -178,6 +176,24 @@
              ((a b) (jolt-invoke-t2 f (if (jolt-nil? a) x a) (if (jolt-nil? b) y b)))
              ((a b c) (jolt-invoke-t3 f (if (jolt-nil? a) x a) (if (jolt-nil? b) y b) (if (jolt-nil? c) z c)))
              ((a b c . ds) (jolt-apply f (if (jolt-nil? a) x a) (if (jolt-nil? b) y b) (if (jolt-nil? c) z c) (jolt-rest-seq ds)))))))))
+
+;; One sample closure of each of fnil-closure's six lambdas registers that
+;; lambda. Where a fresh closure is not then found (Gambit names no inner
+;; lambda), every closure is registered as it is made, as an emitted variadic
+;; fn is.
+(define fnil-samples
+  (lambda () (list (fnil-closure values 0) (fnil-closure jolt-nil 0)
+                   (fnil-closure values 0 0) (fnil-closure jolt-nil 0 0)
+                   (fnil-closure values 0 0 0) (fnil-closure jolt-nil 0 0 0))))
+(for-each (lambda (p) (jolt-register-variadic-code! 3 p)) (fnil-samples))
+(define jolt-fnil
+  (let loop ((ps (fnil-samples)))
+    (cond ((null? ps) fnil-closure)
+          ((eqv? (variadic-fixed-arity-of (car ps)) 3) (loop (cdr ps)))
+          (else (case-lambda
+                  ((f x) (jolt-register-variadic! 3 (fnil-closure f x)))
+                  ((f x y) (jolt-register-variadic! 3 (fnil-closure f x y)))
+                  ((f x y z) (jolt-register-variadic! 3 (fnil-closure f x y z))))))))
 
 ;; (into to xform from): transduce `from` through `xform` with conj as the rf.
 (define (into-xform to xform from)
