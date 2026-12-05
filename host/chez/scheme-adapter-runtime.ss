@@ -1326,6 +1326,18 @@
     (let ((expander (current-expand)))
       (current-expand (lambda args (around (lambda () (apply expander args))))))))
 
+;; (sa-compile-settings) -> alist
+;; The settings the compiler is running under now, with sa-compile-file's
+;; TARGET-NEUTRAL keys: (optimize . 0..3) (debug . 0..3) (inspector-info . bool)
+;; (source-info . bool). Code compiled under different settings is different
+;; code, so the per-form compile cache (loader.ss) keeps them in each entry.
+;; Degradation: '() on a target that does not compile natively.
+(define (sa-compile-settings)
+  (list (cons 'optimize (optimize-level))
+        (cons 'debug (debug-level))
+        (cons 'inspector-info (and (generate-inspector-information) #t))
+        (cons 'source-info (and (generate-procedure-source-information) #t))))
+
 ;; (sa-compile-file src so profile) -> void
 ;; Compile the Scheme source file SRC to the native object SO under PROFILE:
 ;; #f = target defaults, or an alist with TARGET-NEUTRAL keys

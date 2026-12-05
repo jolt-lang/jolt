@@ -311,6 +311,8 @@ interaction-environment
 # under a TARGET-NEUTRAL profile alist: ((optimize . 0..3) (inspector-info .
 # bool) (source-info . bool) (compressed . bool)); #f means target defaults. A
 # target maps the keys it has and ignores the rest. Permitted degradation:
+# sa-compile-settings answers the settings in force as an alist with the same
+# keys (plus (debug . 0..3)); '() on a target with no native compile.
 # sa-compile-file and sa-make-boot-file must RAISE on targets that cannot
 # compile to native code — the AOT cache (loader.ss) treats the raise as a
 # cache disable and loads from source, and `jolt build` must surface it as a
@@ -325,6 +327,7 @@ interaction-environment
 sa-baked-global
 sa-top-level-set!
 sa-compile-file
+sa-compile-settings
 sa-expand-around!
 sa-make-boot-file
 #

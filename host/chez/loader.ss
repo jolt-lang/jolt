@@ -3988,3 +3988,119 @@
   (lambda ()
     (string-append (jolt-version-string) "-" (or (aot-runtime-fingerprint) "nofp")
                    "-" (jolt-image-runtime-version))))
+
+;; --- per-form compile cache -----------------------------------------------------
+;; The namespace cache above serves a namespace whose source is unchanged, and
+;; steps aside on :reload. Editing one form of a namespace, or reloading it,
+;; recompiles every form, and the Chez compile is about half of each form's cost.
+;; Each form's emitted text is the whole input to that compile: a form compiles
+;; to the same text wherever it sits (compile-eval.ss name frames), the traced
+;; path's source objects name a table derived from that text
+;; (source-registry.ss), and the runtime, the trace mode and guarded inlining
+;; each have a generation of their own (aot-generation-dir). So the compiled
+;; code is stored under the text and reused when the same text comes back.
+;;
+;; An entry is "jfc1\n", a 4-byte header length, the header (the compile
+;; parameters and the text itself) and the fasl. A hit compares the stored
+;; header with the current one byte by byte before it loads anything, so a hash
+;; collision in the file name costs a miss, never the wrong code.
+;;
+;; Text seen for the first time in this process runs through plain eval and is
+;; not stored: a first load, a one-off REPL eval, never pays for the slower
+;; compile to a fasl or the write. Text the process has compiled before (a
+;; reload, a form re-evaluated) compiles once, to a fasl, runs that fasl, and
+;; publishes the entry by rename, so a reader sees an entry whole or not at all.
+;; The next process to compile that text, or this one on its next reload, loads
+;; it. Off where the namespace cache is
+;; off (JOLT_AOT_CACHE=0, which the source-mode bin/jolt sets), with
+;; JOLT_FORM_CACHE=0, and while jolt.profile or jolt.debug instrument, since
+;; that code is compiled under instrumentation.
+(define fc-magic (string->utf8 "jfc1\n"))
+(define fc-hits 0)
+(define fc-misses 0)
+(define fc-stores 0)
+;; text hashes this process has compiled, for the second-chance admission above
+(define fc-seen (make-eqv-hashtable))
+(define fc-seen-mutex (make-mutex))
+(define (fc-seen-before! h)
+  (jolt-with-mutex fc-seen-mutex
+    (or (hashtable-ref fc-seen h #f)
+        (begin (when (fx>=? (hashtable-size fc-seen) 200000) (hashtable-clear! fc-seen))
+               (hashtable-set! fc-seen h #t)
+               #f))))
+(define (fc-enabled?)
+  (and (aot-cache-enabled?)
+       (not (aot-env-off? "JOLT_FORM_CACHE"))
+       (not (sa-profile-instrumenting?))
+       (not (jolt-debug-locals-instrumenting?))
+       (aot-runtime-fingerprint)
+       #t))
+(define (fc-header scm traced?)
+  (string->utf8
+   (string-append (if traced? "t " "u ")
+                  (format "~s" (sa-compile-settings))
+                  "\n" scm)))
+(define (fc-path scm)
+  (let ((h (jolt-text-hash60 scm)))
+    (string-append (aot-generation-dir) "/forms/"
+                   (number->string (modulo h 256) 16) "/"
+                   (number->string h 36) "-" (number->string (string-length scm) 36))))
+;; The entry's fasl as a port positioned at it, or #f when there is no entry or
+;; it was stored for other text or parameters.
+(define (fc-lookup path hdr-of)
+  (and (file-exists? path)
+       (guard (e (#t #f))
+         (let* ((hdr (hdr-of))
+                (bv (call-with-port (open-file-input-port path) get-bytevector-all))
+                (m (bytevector-length fc-magic))
+                (n (bytevector-length hdr)))
+           (and (bytevector? bv)
+                (fx>=? (bytevector-length bv) (fx+ m 4 n))
+                (let loop ((i 0))
+                  (or (fx=? i m)
+                      (and (fx=? (bytevector-u8-ref bv i) (bytevector-u8-ref fc-magic i))
+                           (loop (fx+ i 1)))))
+                (= (bytevector-u32-ref bv m (endianness big)) n)
+                (let ((off (fx+ m 4)))
+                  (let loop ((i 0))
+                    (or (fx=? i n)
+                        (and (fx=? (bytevector-u8-ref bv (fx+ off i)) (bytevector-u8-ref hdr i))
+                             (loop (fx+ i 1))))))
+                (let ((p (open-bytevector-input-port bv)))
+                  (set-port-position! p (fx+ m 4 n))
+                  p))))))
+(define (fc-store! path hdr fasl)
+  (guard (e (#t #f))
+    (aot-mkdir-p (path-parent path))
+    (let ((tmp (string-append path ".part" (number->string (get-process-id))
+                              "-" (number->string (get-thread-id))))
+          (len (make-bytevector 4)))
+      (bytevector-u32-set! len 0 (bytevector-length hdr) (endianness big))
+      (let ((out (open-file-output-port tmp (file-options no-fail))))
+        (guard (e (#t (close-port out) (raise e)))
+          (put-bytevector out fc-magic)
+          (put-bytevector out len)
+          (put-bytevector out hdr)
+          (put-bytevector out fasl))
+        (close-port out))
+      (rename-replace! tmp path))))
+(define (jolt-form-cache-run scm traced? datum)
+  (if (not (fc-enabled?))
+      (eval (datum) (interaction-environment))
+      (let* ((path (fc-path scm))
+             (hit (fc-lookup path (lambda () (fc-header scm traced?)))))
+        (cond
+          (hit (set! fc-hits (+ fc-hits 1))
+               (load-compiled-from-port hit))
+          ((not (fc-seen-before! (jolt-text-hash60 scm)))
+           (set! fc-misses (+ fc-misses 1))
+           (eval (datum) (interaction-environment)))
+          (else
+           (let-values (((p get) (open-bytevector-output-port)))
+             (set! fc-misses (+ fc-misses 1))
+             (set! fc-stores (+ fc-stores 1))
+             (compile-to-port (list (datum)) p)
+             (let ((fasl (get)))
+               (fc-store! path (fc-header scm traced?) fasl)
+               (load-compiled-from-port (open-bytevector-input-port fasl)))))))))
+(jolt-ce-run-datum-install! jolt-form-cache-run)

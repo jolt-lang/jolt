@@ -517,6 +517,11 @@
 (define (sa-compile-file src so profile)
   (error 'sa-compile-file "native compilation is unsupported on the gambit target" src))
 
+;; (sa-compile-settings) -> alist
+;; The compiler's current settings as sa-compile-file's profile keys. Gambit
+;; compiles nothing natively at run time: '() (the documented degradation).
+(define (sa-compile-settings) '())
+
 ;; (sa-make-boot-file out base-boots) -> void
 ;; Assemble the boot file OUT from the base boot files BASE-BOOTS. Contract:
 ;; write a boot file the target's runtime can boot from. Degradation: raise —

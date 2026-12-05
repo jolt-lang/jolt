@@ -83,6 +83,7 @@ arraymap 19
 errorreport 19
 fieldread 19
 emitstable 25
+formcache 30
 fnform 19
 hostarity 19
 monitorescape 19
