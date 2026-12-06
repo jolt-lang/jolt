@@ -1712,14 +1712,21 @@ tier0corpustraced:
 	@JOLT_TIER0=1 JOLT_TRACE=1 $(CHEZ) --script host/chez/run-corpus.ss
 
 # Full unit conformance gate under Tier-0 (JOLT_TIER0=1 JOLT_TRACE=0),
-# verifying both the unit suite and the Tier-0 punt census.
+# verifying both the unit suite and the Tier-0 punt census. Runs on a private
+# clean cache with JOLT_AOT_ADMIT=1 so emit-only tee admission runs on run 1
+# (two-touch would only write .seen markers, and a warm cache would only hit)
+# and any aot-capture punting regression fails immediately.
 tier0unit:
-	@JOLT_TIER0=1 JOLT_TRACE=0 $(CHEZ) --script host/chez/run-unit.ss
+	@cache=$$(mktemp -d); rc=0; \
+	  JOLT_TIER0=1 JOLT_TRACE=0 JOLT_AOT_ADMIT=1 JOLT_AOT_ASYNC=0 JOLT_CACHE_DIR="$$cache" $(CHEZ) --script host/chez/run-unit.ss || rc=$$?; \
+	  rm -rf "$$cache"; exit $$rc
 
 # Full unit conformance gate under Tier-0 in traced mode (JOLT_TIER0=1 JOLT_TRACE=1),
 # verifying both the unit suite and the Tier-0 punt census with tracing enabled.
 tier0unittraced:
-	@JOLT_TIER0=1 JOLT_TRACE=1 $(CHEZ) --script host/chez/run-unit.ss
+	@cache=$$(mktemp -d); rc=0; \
+	  JOLT_TIER0=1 JOLT_TRACE=1 JOLT_AOT_ADMIT=1 JOLT_AOT_ASYNC=0 JOLT_CACHE_DIR="$$cache" $(CHEZ) --script host/chez/run-unit.ss || rc=$$?; \
+	  rm -rf "$$cache"; exit $$rc
 
 # Representative clojure-test-suite slice for Tier-0 parity across control flow,
 # functions, collections, protocols/records/hierarchies, exceptions, interop,
