@@ -1670,19 +1670,22 @@
         '("clojure.lang.PersistentArrayMap | {:ok 1, :ise 7}"
           "clojure.lang.PersistentArrayMap | {:ise 7, :ok 1}"))
       h))
-  (define (expected-divergence? label got cmp got-str cmp-str)
+  (define (classify-divergence label got cmp got-str cmp-str)
     (let ((rec (hashtable-ref known-t0-divergences label #f)))
-      (if rec
-          (and (string=? (normalize-id-hashes got-str) (car rec))
-               (string=? (normalize-id-hashes cmp-str) (cdr rec)))
-          (let ((perms (hashtable-ref scheduling-ordered-rows label #f)))
-            (and perms
-                 (eq? (car got) 'ok)
-                 (eq? (car cmp) 'ok)
-                 (guard (_ (#t #f)) (jolt= (cadr got) (cadr cmp)))
-                 (member got-str perms)
-                 (member cmp-str perms)
-                 #t)))))
+      (cond
+        (rec
+         (and (string=? (normalize-id-hashes got-str) (car rec))
+              (string=? (normalize-id-hashes cmp-str) (cdr rec))
+              'known))
+        (else
+         (let ((perms (hashtable-ref scheduling-ordered-rows label #f)))
+           (and perms
+                (eq? (car got) 'ok)
+                (eq? (car cmp) 'ok)
+                (guard (_ (#t #f)) (jolt= (cadr got) (cadr cmp)))
+                (member got-str perms)
+                (member cmp-str perms)
+                'scheduling))))))
 
   (define (capture-eval src)
     (guard (e (#t (let* ((u (jolt-unwrap-throw e))
@@ -1752,6 +1755,7 @@
          (stride (if (and limit (> limit 0)) (max 1 (quotient nc limit)) 1))
          (cases-run 0)
          (expected-diverged '())
+         (scheduling-diverged '())
          (unexpected-diverged '())
          (reached-known (make-hashtable string-hash string=?))
          (stale-known '())
@@ -1797,9 +1801,13 @@
                                     (cmp-str (fmt-result cmp))
                                     (entry (list label (if throws? 'throws 'value)
                                                  got-str cmp-str)))
-                               (if (expected-divergence? label got cmp got-str cmp-str)
-                                   (set! expected-diverged (cons entry expected-diverged))
-                                   (set! unexpected-diverged (cons entry unexpected-diverged))))))))))))
+                               (case (classify-divergence label got cmp got-str cmp-str)
+                                 ((known)
+                                  (set! expected-diverged (cons entry expected-diverged)))
+                                 ((scheduling)
+                                  (set! scheduling-diverged (cons entry scheduling-diverged)))
+                                 (else
+                                  (set! unexpected-diverged (cons entry unexpected-diverged)))))))))))))
             (loop (+ i 1)))))
       (lambda () (set-guarded-inline-flag! orig-gi)))
     (vector-for-each
@@ -1814,10 +1822,19 @@
            (pct (if (> att 0) (inexact->exact (round (* 100.0 (/ exe att)))) 0))
            (by-reason (list-sort (lambda (a b) (> (cdr a) (cdr b))) (stat-ref s 'by-reason)))
            (by-op     (list-sort (lambda (a b) (> (cdr a) (cdr b))) (stat-ref s 'by-op)))
-           (allowed-reasons '(unsupported-op direct-linking compile-files aot-capture))
+           ;; Per-reason ceilings based on clean full-corpus census (direct-linking=1,
+           ;; others=0) with modest headroom so a partial punt regression cannot slip by.
+           (allowed-reason-caps '((unsupported-op . 25)
+                                  (direct-linking . 10)
+                                  (compile-files . 10)
+                                  (aot-capture . 25)))
            (allowed-ops '(ffi-layout ffi-fn ffi-callable native-region host
                           let-values inline-guard proto-guard letrec-shape))
-           (unexpected-reasons (filter (lambda (p) (not (memq (car p) allowed-reasons))) by-reason))
+           (unexpected-reasons (filter (lambda (p) (not (assq (car p) allowed-reason-caps))) by-reason))
+           (over-cap-reasons (filter (lambda (p)
+                                       (let ((cap (assq (car p) allowed-reason-caps)))
+                                         (and cap (> (cdr p) (cdr cap)))))
+                                     by-reason))
            (unexpected-ops (filter (lambda (p) (not (memq (car p) allowed-ops))) by-op))
            (vacuous? (or (<= att 0) (< (* exe 100) (* att 95))))
            (strict-fail? #f))
@@ -1829,10 +1846,11 @@
       (printf "  by-op:")
       (for-each (lambda (p) (printf " ~a=~a" (car p) (cdr p))) by-op)
       (newline)
-      (printf "  tier0-diverged=~a (expected=~a/~a unexpected=~a stale=~a)\n"
-              (+ (length expected-diverged) (length unexpected-diverged))
+      (printf "  tier0-diverged=~a (expected=~a/~a scheduling=~a unexpected=~a stale=~a)\n"
+              (+ (length expected-diverged) (length scheduling-diverged) (length unexpected-diverged))
               (length expected-diverged)
               (hashtable-size known-t0-divergences)
+              (length scheduling-diverged)
               (length unexpected-diverged)
               (length stale-known))
       (unless (null? expected-diverged)
@@ -1841,6 +1859,12 @@
                     (printf "    [~a] (~a)\n      t0:  ~a\n      cmp: ~a\n"
                             (car d) (cadr d) (caddr d) (cadddr d)))
                   (reverse expected-diverged)))
+      (unless (null? scheduling-diverged)
+        (printf "  scheduling-ordered divergences (~a):\n" (length scheduling-diverged))
+        (for-each (lambda (d)
+                    (printf "    [~a] (~a)\n      t0:  ~a\n      cmp: ~a\n"
+                            (car d) (cadr d) (caddr d) (cadddr d)))
+                  (reverse scheduling-diverged)))
       (when (member "--strict" args)
         (when vacuous?
           (set! strict-fail? #t)
@@ -1849,6 +1873,13 @@
           (set! strict-fail? #t)
           (printf "FAIL: unexpected punt reason(s):")
           (for-each (lambda (p) (printf " ~a=~a" (car p) (cdr p))) unexpected-reasons)
+          (newline))
+        (when (pair? over-cap-reasons)
+          (set! strict-fail? #t)
+          (printf "FAIL: punt reason cap exceeded:")
+          (for-each (lambda (p)
+                      (printf " ~a=~a(cap ~a)" (car p) (cdr p) (cdr (assq (car p) allowed-reason-caps))))
+                    over-cap-reasons)
           (newline))
         (when (pair? unexpected-ops)
           (set! strict-fail? #t)
