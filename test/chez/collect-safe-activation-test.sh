@@ -11,13 +11,13 @@
 #     while others allocate and request collections. It passes on a stock
 #     kernel too; on a patched one it is what pins the protocol (with the
 #     collector's lock of a native thread's return code removed it crashes).
-#   - collect-safe-cost.clj, on jolt: a :blocking call against a plain one in
-#     one process. On a patched kernel the ratio must stay under 4 (it is
-#     ~1.7-2.4 on most runners; a stock kernel is ~8). It is a RATIO over a
-#     fixed cost, two CASes and a fence (~13ns), so it climbs as the plain call
-#     gets cheaper: x86 runners whose plain call took 6ns read 3.16x and 3.25x
-#     against the 3x this bound used to be, while the same commit read 2.2x on
-#     a 23ns runner. 4x still sits well clear of the stock kernel.
+#   - collect-safe-cost.clj, on jolt: what a :blocking call adds over a plain
+#     one, in uncontended mutex acquire/release pairs timed in the same rounds.
+#     On a patched kernel it must stay under 1.25 (about 0.25; a stock kernel,
+#     which takes the tc mutex four times, about 2.7). It used to be the ratio
+#     to the plain call, bound 3x then 4x, which climbed as the plain call got
+#     cheaper rather than as the patch got worse: 4.04x on a 5 ns Android
+#     runner. A mutex pair scales with the machine the way the added cost does.
 #   - collect-safe-scaling.ss, on any kernel: the tc mutex and a collection
 #     with many parked threads, so a quadratic thread walk cannot come back.
 #
@@ -42,8 +42,8 @@ fi
 out=$(bin/jolt run test/chez/collect-safe-cost.clj)
 echo "collect-safe cost: $out"
 lockfree=$(echo "$out" | sed -n 's/^LOCKFREE \([a-z]*\) .*/\1/p')
-ratio=$(echo "$out" | sed -n 's/.* RATIO \([0-9.]*\)$/\1/p')
-[ -n "$ratio" ] || { echo "FAIL: no ratio in collect-safe-cost output" >&2; exit 1; }
+excess=$(echo "$out" | sed -n 's/.* EXCESS \([0-9.-]*\)$/\1/p')
+[ -n "$excess" ] || { echo "FAIL: no excess in collect-safe-cost output" >&2; exit 1; }
 
 # Scaling, in one process (collect-safe-scaling.ss): the tc mutex with 2000
 # parked threads over none, and a collection with 1000 parked threads over
@@ -69,9 +69,9 @@ if [ "$lockfree" != true ]; then
   echo "collect-safe-activation: stock Chez kernel, cost bound not checked"
   exit 0
 fi
-if awk "BEGIN { exit !($ratio >= 4) }"; then
-  echo "FAIL: a :blocking call costs ${ratio}x a plain one on a patched kernel (bound 4x)" >&2
+if awk "BEGIN { exit !($excess >= 1.25) }"; then
+  echo "FAIL: a :blocking call adds ${excess} mutex pairs over a plain one on a patched kernel (bound 1.25)" >&2
   exit 1
 fi
 
-echo "collect-safe-activation: passed (ratio ${ratio}x, mutex ${mutex}x, collect ${coll}x)"
+echo "collect-safe-activation: passed (adds ${excess} mutex pairs, mutex ${mutex}x, collect ${coll}x)"
