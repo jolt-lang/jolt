@@ -1789,6 +1789,66 @@
                       "user")))
         (ok "jolt-70: untraced self-recursion .getStackTrace count is deterministic [31 x 6]"
             (equal? "[31 31 31 31 31 31]" (jolt-pr-str counts))))
+      ;; Untraced fused let1 helpers (t0-sf-let1-inv0..3): `site` must stay live
+      ;; across the callee call so enclosing fn frames are never lost under JOLT_TRACE=0.
+      (let ((let1-res
+             (jolt-compile-eval
+               "(do (defn t0-l1-st [e]
+                      (mapv #(.getClassName %)
+                            (filter #(re-find #\"user\\$t0_l1_\" (.getClassName %))
+                                    (.getStackTrace e))))
+                    (defn t0-l1-leaf [] (throw (ex-info \"x\" {})))
+                    (defn t0-l1-leaf1 [x] (throw (ex-info \"x\" {:x x})))
+                    (defn t0-l1-leaf3 [x y z] (throw (ex-info \"x\" {:x x :y y :z z})))
+                    (defn t0-l1-mid [a] (let [r (t0-l1-leaf)] (+ r a)))
+                    (defn t0-l1-top [] (inc (t0-l1-mid 1)))
+                    (defn t0-l1-mid1 [a] (let [r (t0-l1-leaf1 a)] (+ r a)))
+                    (defn t0-l1-top1 [] (inc (t0-l1-mid1 1)))
+                    (defn t0-l1-mid3 [a] (let [r (t0-l1-leaf3 a 2 3)] (+ r a)))
+                    (defn t0-l1-top3 [] (inc (t0-l1-mid3 1)))
+                    (defn t0-l1-midfn [] (let [r (t0-l1-leaf)] (mapv #(inc %) [r])))
+                    (defn t0-l1-topfn [] (inc (count (t0-l1-midfn))))
+                    (defn t0-l1-k2 [n a]
+                      (if (zero? n)
+                        (t0-l1-leaf)
+                        (let [r (t0-l1-k2 (dec n) a)] (+ r a))))
+                    (defn t0-l1-sum2 [a b] (let [r (t0-l1-leaf)] (+ r a b)))
+                    (defn t0-l1-top4 [] (inc (t0-l1-sum2 1 2)))
+                    (defn t0-l1-cur []
+                      (mapv #(.getClassName %)
+                            (filter #(re-find #\"user\\$t0_l1_\" (.getClassName %))
+                                    (.getStackTrace (Thread/currentThread)))))
+                    (defn t0-l1-c2 [a] (let [r (t0-l1-cur)] (conj r a)))
+                    (defn t0-l1-c3 [] (let [r (t0-l1-c2 :x)] r))
+                    [(try (t0-l1-top) (catch Exception e (t0-l1-st e)))
+                     (try (t0-l1-top1) (catch Exception e (t0-l1-st e)))
+                     (try (t0-l1-top3) (catch Exception e (t0-l1-st e)))
+                     (try (t0-l1-topfn) (catch Exception e (t0-l1-st e)))
+                     (try (t0-l1-k2 3 1) (catch Exception e (t0-l1-st e)))
+                     (try (t0-l1-top4) (catch Exception e (t0-l1-st e)))
+                     (t0-l1-c3)])"
+               "user")))
+        (ok "jolt-70: untraced t0-sf-let1-inv0 preserves [leaf mid top]"
+            (equal? "[user$t0_l1_leaf user$t0_l1_mid user$t0_l1_top]"
+                    (jolt-pr-str (pvec-nth-d let1-res 0 jolt-nil))))
+        (ok "jolt-70: untraced t0-sf-let1-inv1 preserves [leaf1 mid1 top1]"
+            (equal? "[user$t0_l1_leaf1 user$t0_l1_mid1 user$t0_l1_top1]"
+                    (jolt-pr-str (pvec-nth-d let1-res 1 jolt-nil))))
+        (ok "jolt-70: untraced t0-sf-let1-inv3 preserves [leaf3 mid3 top3]"
+            (equal? "[user$t0_l1_leaf3 user$t0_l1_mid3 user$t0_l1_top3]"
+                    (jolt-pr-str (pvec-nth-d let1-res 2 jolt-nil))))
+        (ok "jolt-70: untraced let1 with inner fn preserves [leaf midfn topfn]"
+            (equal? "[user$t0_l1_leaf user$t0_l1_midfn user$t0_l1_topfn]"
+                    (jolt-pr-str (pvec-nth-d let1-res 3 jolt-nil))))
+        (ok "jolt-70: untraced t0-sf-let1-inv2 self-recursion preserves [leaf k2 x3]"
+            (equal? "[user$t0_l1_leaf user$t0_l1_k2 user$t0_l1_k2 user$t0_l1_k2]"
+                    (jolt-pr-str (pvec-nth-d let1-res 4 jolt-nil))))
+        (ok "jolt-70: untraced let1 with 2 outer args preserves [leaf sum2 top4]"
+            (equal? "[user$t0_l1_leaf user$t0_l1_sum2 user$t0_l1_top4]"
+                    (jolt-pr-str (pvec-nth-d let1-res 5 jolt-nil))))
+        (ok "jolt-70: untraced Thread.getStackTrace through let1 preserves [cur c2 c3 :x]"
+            (equal? "[user$t0_l1_cur user$t0_l1_c2 user$t0_l1_c3 :x]"
+                    (jolt-pr-str (pvec-nth-d let1-res 6 jolt-nil)))))
       ;; Traced mode (set-trace-frames! #t): Tier-0 executes without punting,
       ;; recovers erased tail chains, handles fn-level recur, preserves frames on
       ;; coercions / hinted params, matches (class f) for anon/letfn, and restores vreg 2.
