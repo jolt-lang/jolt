@@ -635,18 +635,18 @@
 (define (jolt-form-name-base h ns tag)
   (let* ((t (jolt-form-occurrences))
          (occ (cond
-                ((hashtable? t)
-                 (let* ((k (string-append tag ns ":" (number->string h)))
-                        (n (hashtable-ref t k 0)))
-                   (hashtable-set! t k (+ n 1))
-                   n))
+                ((not t) 0)
                 ((eq? t 'process)
                  (jolt-with-mutex jolt-form-eval-count-mutex
                    (set! jolt-form-eval-count (+ jolt-form-eval-count 1))
                    ;; below 0, which is the first count a load gives a form, so
                    ;; an eval never repeats a load's names for the same form
                    (- 0 jolt-form-eval-count)))
-                (else 0)))
+                (else
+                 (let* ((k (string-append tag ns ":" (number->string h)))
+                        (n (hashtable-ref t k 0)))
+                   (hashtable-set! t k (+ n 1))
+                   n))))
          (m (modulo (+ (* h 2654435761) (* (jolt-hash ns) 40503) (* occ 2246822519))
                     (expt 2 39))))
     (+ (expt 2 42) (* m (expt 2 20)))))
