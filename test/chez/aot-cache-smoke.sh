@@ -1608,6 +1608,37 @@ CLJ
     fails=$((fails+1)); show_stderr
   fi
 
+  # (t0-h) Consumer whose dep was only marked seen in this process defers
+  # publishing so concurrent two-touch runs do not write a duplicate .so
+  t0h="$t0_root/t0h"; mkdir -p "$t0h/src/t0h" "$t0h/cache"
+  printf '{:paths ["src"]}\n' > "$t0h/deps.edn"
+  printf '(ns t0h.dep)\n(defn d [] 10)\n' > "$t0h/src/t0h/dep.clj"
+  printf '(ns t0h.top (:require [t0h.dep :as d]))\n(defn t [] (+ (d/d) 32))\n' > "$t0h/src/t0h/top.clj"
+  t0h_run() {
+    env -u JOLT_AOT_ADMIT JOLT_TIER0=1 JOLT_AOT_CACHE=1 JOLT_AOT_ASYNC=0 \
+      JOLT_CACHE_DIR="$t0h/cache" JOLT_QUIET=1 JOLT_DEBUG=1 "$jolt" -e "
+      (require 'jolt.deps) (jolt.deps/add-deps {:deps {'t0h/t0h {:local/root \"$t0h\"}}})
+      (require 't0h.top) (println (t0h.top/t))" 2>&1
+  }
+  t0h_run >/dev/null
+  find "$t0h/cache" -name 't0h.dep-*.seen' -delete
+  t0h_r1="$(t0h_run)"
+  t0h_r1_top_so="$(find "$t0h/cache" -name 't0h.top-*.so' | wc -l | tr -d ' ')"
+  t0h_r2="$(t0h_run)"
+  t0h_r3="$(t0h_run)"
+  t0h_final_top_so="$(find "$t0h/cache" -name 't0h.top-*.so' | wc -l | tr -d ' ')"
+  if printf '%s\n' "$t0h_r1" | grep -q '^42$' && printf '%s\n' "$t0h_r1" | grep -q 'deferred-seen t0h.top' \
+     && [ "$t0h_r1_top_so" -eq 0 ] \
+     && printf '%s\n' "$t0h_r2" | grep -q '^42$' \
+     && printf '%s\n' "$t0h_r3" | grep -q '^42$' && printf '%s\n' "$t0h_r3" | grep -q 'hit t0h.top' \
+     && printf '%s\n' "$t0h_r3" | grep -q 'hit t0h.dep' \
+     && [ "$t0h_final_top_so" -eq 1 ]; then
+    echo "PASS: (t0-h) consumer defers publish when a dep is seen-only (no duplicate .so)"; pass=$((pass+1)); : > "$errlog"
+  else
+    echo "FAIL: (t0-h) r1_so=$t0h_r1_top_so final_so=$t0h_final_top_so deferred=$(printf '%s\n' "$t0h_r1" | grep -c 'deferred-seen t0h.top') hit=$(printf '%s\n' "$t0h_r3" | grep -c 'hit t0h.top')"
+    fails=$((fails+1)); show_stderr
+  fi
+
   rm -rf "$t0_root"
 fi
 

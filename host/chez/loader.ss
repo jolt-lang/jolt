@@ -2134,6 +2134,18 @@
   (and (aot-tier0-cache-mode?)
        (fx>=? (aot-tier0-admit-threshold) 2)
        (not (aot-seen-valid? obase own))))
+;; Namespaces that ran miss-seen (or deferred publishing because a dep did) in
+;; this process. Because their .deps/.ct sidecars were not written by this run,
+;; any consumer that depends on one must defer publishing rather than keying on
+;; missing dep sidecars and writing a duplicate .so on the next wave.
+(define aot-seen-only-ns (make-hashtable string-hash string=?))
+(define (aot-mark-seen-only! name)
+  (jolt-with-mutex ldr-tbl-mu (hashtable-set! aot-seen-only-ns name #t)))
+(define (aot-seen-only? name)
+  (jolt-with-mutex ldr-tbl-mu (hashtable-contains? aot-seen-only-ns name)))
+(define (aot-has-seen-only-dep? deps)
+  (or (exists aot-seen-only? deps)
+      (exists aot-seen-only? (aot-reader-namespaces))))
 ;; Emit-only tee capture for Tier-0 cache admission: top-level forms execute on
 ;; Tier-0 while compile-eval.ss tees Scheme emitted from the pre-analyzed IR into
 ;; `cap` (zero in-process Chez eval/compile; punted forms still tee via compiler).
@@ -2333,9 +2345,14 @@
               (let* ((deps (filter aot-cacheable-file (vector-ref sink 0)))
                      (res (vector-ref res-sink 0))
                      (obase (aot-base-for-own name own)))
-                (aot-write-sidecars! name own obase deps res)
-                (aot-publish-when-readers-settle!
-                  name (lambda () (aot-publish-artifact! name own deps res captured stamps))))
+                (if (and (aot-tier0-cache-mode?) (aot-has-seen-only-dep? deps))
+                    (begin
+                      (aot-mark-seen-only! name)
+                      (aot-info (string-append "deferred-seen " name)))
+                    (begin
+                      (aot-write-sidecars! name own obase deps res)
+                      (aot-publish-when-readers-settle!
+                        name (lambda () (aot-publish-artifact! name own deps res captured stamps))))))
               (aot-info (string-append "nothing captured for " name ", not caching")))
           ;; with or without sidecars this namespace's digest is final now, so
           ;; what waited on it goes ahead either way
@@ -2629,6 +2646,7 @@
                     (aot-safe-load-or-recompile name file source base assumed-now)))
            (if (aot-tier0-skip-admit? obase own)
                (begin (aot-info (string-append "miss-seen " name))
+                      (aot-mark-seen-only! name)
                       (let ((ks (force source)))
                         (parameterize ((aot-dep-sink #f) (io-file-read-sink #f)
                                        (jolt-aot-capture #f) (jolt-aot-tier0-tee #f))
