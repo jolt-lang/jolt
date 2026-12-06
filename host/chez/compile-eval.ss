@@ -621,15 +621,32 @@
 ;; gensyms, while a reload, which binds a fresh count, mints the names it minted
 ;; last time. Bases start at 2^42, above the build's per-namespace ranges
 ;; (build.ss bld-name-base), and each form owns 2^20 numbers.
+;; A runtime (eval form) outside any load binds the count to 'process instead
+;; (clojure.core/eval below) and takes the next number of a process-wide count:
+;; (dotimes [_ 2] (eval '(defanon))) is two compiles of one form in one run and
+;; has to mint two names, as the JVM does, where with no table both counted 0
+;; and defined one var. A count, not a table per form, so a program that evals
+;; many distinct forms holds nothing per form; the same program run again still
+;; draws the same numbers in the same order. A compile with nothing bound (the
+;; compiler's own callers) counts 0.
 (define jolt-form-occurrences (make-thread-parameter #f))
+(define jolt-form-eval-count 0)
+(define jolt-form-eval-count-mutex (make-mutex))
 (define (jolt-form-name-base h ns tag)
   (let* ((t (jolt-form-occurrences))
-         (occ (if t
-                  (let* ((k (string-append tag ns ":" (number->string h)))
-                         (n (hashtable-ref t k 0)))
-                    (hashtable-set! t k (+ n 1))
-                    n)
-                  0))
+         (occ (cond
+                ((hashtable? t)
+                 (let* ((k (string-append tag ns ":" (number->string h)))
+                        (n (hashtable-ref t k 0)))
+                   (hashtable-set! t k (+ n 1))
+                   n))
+                ((eq? t 'process)
+                 (with-mutex jolt-form-eval-count-mutex
+                   (set! jolt-form-eval-count (+ jolt-form-eval-count 1))
+                   ;; below 0, which is the first count a load gives a form, so
+                   ;; an eval never repeats a load's names for the same form
+                   (- 0 jolt-form-eval-count)))
+                (else 0)))
          (m (modulo (+ (* h 2654435761) (* (jolt-hash ns) 40503) (* occ 2246822519))
                     (expt 2 39))))
     (+ (expt 2 42) (* m (expt 2 20)))))
@@ -1312,7 +1329,11 @@
           (col (jolt-atom-val compiler-column-cell)))
       (dynamic-wind
         void
-        (lambda () (ce-eval-sited (ce-eval-at-enclosing form) (chez-current-ns)))
+        (lambda ()
+          (if (jolt-form-occurrences)
+              (ce-eval-sited (ce-eval-at-enclosing form) (chez-current-ns))
+              (parameterize ((jolt-form-occurrences 'process))
+                (ce-eval-sited (ce-eval-at-enclosing form) (chez-current-ns)))))
         (lambda ()
           (jolt-atom-val-set! compiler-line-cell line)
           (jolt-atom-val-set! compiler-column-cell col))))))

@@ -127,6 +127,23 @@
   (check! "4. reloading the same text reuses the names"
           (= 2 (jolt-count (anon-vars))) (jolt-pr-str (anon-vars))))
 
+;; 4b. outside any load (a runtime eval, here with no occurrence table bound)
+;;     each compile of the same form is a new one: two evals, two vars
+(let* ((form (jolt-compile-eval "'(es.t/defanon)" "es.t"))
+       (ev (var-deref "clojure.core" "eval"))
+       (ns (chez-current-ns))
+       (count-anon (lambda ()
+                     (jolt-count
+                      (jolt-compile-eval
+                       (format "(filter #(clojure.string/starts-with? % \"anon\") (map str (keys (ns-interns '~a))))" ns)
+                       "es.t"))))
+       (before (count-anon)))
+  (parameterize ((jolt-form-occurrences #f))
+    (ev form)
+    (ev form))
+  (check! "4b. two runtime evals of one gensym-defining form make two vars"
+          (= (+ before 2) (count-anon)) (list ns before (count-anon))))
+
 ;; 5. runtime gensym stays on the process counter, below every frame's base
 (let ((n (string->number
           (jolt-str-render-one (jolt-compile-eval "(gensym \"\")" "es.t")))))
