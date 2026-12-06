@@ -2095,7 +2095,50 @@
                                   (lambda () (jolt-compile-eval same-line-src "user"))
                                   (lambda () (putenv "JOLT_TIER0" "1"))))))
                   (ok "jolt-71: cached t0-frame-site matches compiled frames on same-line, macro, and recursion"
-                      (equal? (jolt-pr-str t0-r) (jolt-pr-str cmp-r)))))))
+                      (equal? (jolt-pr-str t0-r) (jolt-pr-str cmp-r)))))
+
+              ;; 6. Repeated def execution & repeated eval of defs bound callsite queue heap & read latency.
+              (t0-flush-callsites!)
+              (collect (collect-maximum-generation))
+              (let ((heap0 (bytes-allocated)))
+                (jolt-compile-eval
+                  "(do (defn t0-q71-g [n] (def t0-q71-h (fn t0-q71-hh [x] (inc (count (str x n))))))
+                       (dotimes [i 500000] (t0-q71-g i)))"
+                  "user")
+                (collect (collect-maximum-generation))
+                (let* ((heap1 (bytes-allocated))
+                       (pending-n (length t0-pending-callsites))
+                       (t0 (jolt-mono-nanos))
+                       (callees (jolt-callsite-fn-callees "jfn$user/t0-q71-h$0/t0-q71-hh"))
+                       (dt-ms (/ (- (jolt-mono-nanos) t0) 1000000.0)))
+                  (ok "jolt-71: repeated def execution bounds pending callsite queue, heap, and first-read time"
+                      (and (fx<=? pending-n 4)
+                           (< (- heap1 heap0) (* 4 1024 1024))
+                           (< dt-ms 50.0)
+                           (pair? callees)))))
+              (let ((orig-lim t0-pending-callsites-batch-limit))
+                (dynamic-wind
+                  (lambda () (set! t0-pending-callsites-batch-limit 32))
+                  (lambda ()
+                    (t0-flush-callsites!)
+                    (collect (collect-maximum-generation))
+                    (let ((heap0 (bytes-allocated)))
+                      (jolt-compile-eval
+                        "(dotimes [i 120]
+                           (eval '(def t0-q71-eval-h (fn t0-q71-eval-hh [x] (inc (count (str x)))))))"
+                        "user")
+                      (collect (collect-maximum-generation))
+                      (let* ((heap1 (bytes-allocated))
+                             (pending-n (length t0-pending-callsites))
+                             (t0 (jolt-mono-nanos))
+                             (callees (jolt-callsite-fn-callees "jfn$user/t0-q71-eval-h$0/t0-q71-eval-hh"))
+                             (dt-ms (/ (- (jolt-mono-nanos) t0) 1000000.0)))
+                        (ok "jolt-71: repeated eval of defs auto-flushes at queue cap and bounds read time"
+                            (and (fx<? pending-n 32)
+                                 (< (- heap1 heap0) (* 8 1024 1024))
+                                 (< dt-ms 50.0)
+                                 (pair? callees))))))
+                  (lambda () (set! t0-pending-callsites-batch-limit orig-lim))))))
           (lambda () (set-tf! #f))))))
 
   ;; --- Census strict-ok-match? contract checks ---

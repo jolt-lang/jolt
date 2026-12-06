@@ -54,7 +54,8 @@ else
 fi
 
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+keep_work=0
+trap 'if [ "$keep_work" = "0" ]; then rm -rf "$work"; fi' EXIT
 
 # Parse peak RSS in MB from /usr/bin/time output file $1.
 parse_rss_mb() {
@@ -116,6 +117,7 @@ run_jolt_workload_once() {
   (printf "BENCH load=%.3f run1=%.3f total=%.3f run2=%.3f chk1=%s chk2=%s %s\n"
           (/ (- t1 t0) 1e9) (/ (- t2 t1) 1e9) (/ (- t2 t0) 1e9) (/ (- t3 t2) 1e9)
           r1 r2 st))'
+  rc=0
   (
     cd "$dir"
     unset JOLT_TRACE
@@ -125,17 +127,25 @@ run_jolt_workload_once() {
       export JOLT_TRACE=0
     fi
     /usr/bin/time "$TIME_FLAG" "$bin" -e "$expr" >"$outp.out" 2>"$outp.err"
-  )
+  ) || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    keep_work=1
+    echo "FAIL: jolt exited rc=$rc on $dir (tier0=$tier0 trace=$tr); outputs kept in $work ($outp.out / $outp.err)" >&2
+    cat "$outp.out" "$outp.err" >&2
+    exit "$rc"
+  fi
   line=$(grep '^BENCH ' "$outp.out" | tail -n 1 || true)
   if [ -z "$line" ]; then
-    echo "FAIL: missing BENCH line for $dir (tier0=$tier0 trace=$tr)" >&2
+    keep_work=1
+    echo "FAIL: missing BENCH line for $dir (tier0=$tier0 trace=$tr); outputs kept in $work" >&2
     cat "$outp.out" "$outp.err" >&2
     exit 1
   fi
   chk1=$(printf '%s\n' "$line" | sed -n 's/.* chk1=\([^ ]*\).*/\1/p')
   chk2=$(printf '%s\n' "$line" | sed -n 's/.* chk2=\([^ ]*\).*/\1/p')
   if [ "$chk1" != "$exp_chk" ] || [ "$chk2" != "$exp_chk" ]; then
-    echo "FAIL: checksum mismatch on $dir (tier0=$tier0 trace=$tr): got run1=$chk1 run2=$chk2, expected $exp_chk" >&2
+    keep_work=1
+    echo "FAIL: checksum mismatch on $dir (tier0=$tier0 trace=$tr): got run1=$chk1 run2=$chk2, expected $exp_chk; outputs kept in $work" >&2
     exit 1
   fi
   wall=$(parse_wall_s "$outp.err")

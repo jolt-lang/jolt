@@ -271,20 +271,9 @@
       s
       (if (procedure? t0-munge-chars-fn) (t0-munge-chars-fn s) s)))
 
-(define t0-sys-ns-mu (make-mutex))
-(define t0-sys-ns-cache (make-hashtable string-hash string=?))
 (define (t0-fnsrc-system-ns? ns)
-  (if (string? ns)
-      (jolt-with-mutex t0-sys-ns-mu
-        (let ((hit (hashtable-ref t0-sys-ns-cache ns 'miss)))
-          (if (eq? hit 'miss)
-              (let ((r (and (procedure? t0-fnsrc-system-ns?-fn)
-                            (jolt-truthy? (t0-fnsrc-system-ns?-fn ns)))))
-                (hashtable-set! t0-sys-ns-cache ns r)
-                r)
-              hit)))
-      (and (procedure? t0-fnsrc-system-ns?-fn)
-           (jolt-truthy? (t0-fnsrc-system-ns?-fn ns)))))
+  (and (procedure? t0-fnsrc-system-ns?-fn)
+       (jolt-truthy? (t0-fnsrc-system-ns?-fn ns))))
 
 ;; Fast keyword lookup on IR pmap nodes (always pmap? + keyword-t?, default jolt-nil).
 ;; Bypasses jolt-get's case-lambda, pmap?, and keyword-t? checks on array-mode IR maps.
@@ -662,12 +651,23 @@
 (define t0-callsites-mu (make-mutex))
 (define t0-callsites-flush-mu (make-mutex))
 (define t0-pending-callsites '())
+(define t0-pending-callsites-batches 0)
+(define t0-pending-callsites-entries 0)
 (define t0-pending-callsites-dirty? #f)
+(define t0-pending-callsites-batch-limit 16384)
+(define t0-pending-callsites-entry-limit 131072)
 
 (define (t0-enqueue-callsites! cs)
-  (jolt-with-mutex t0-callsites-mu
-    (set! t0-pending-callsites (cons cs t0-pending-callsites))
-    (set! t0-pending-callsites-dirty? #t)))
+  (let ((need-flush?
+         (jolt-with-mutex t0-callsites-mu
+           (set! t0-pending-callsites (cons cs t0-pending-callsites))
+           (set! t0-pending-callsites-batches (fx+ t0-pending-callsites-batches 1))
+           (set! t0-pending-callsites-entries (fx+ t0-pending-callsites-entries (length cs)))
+           (set! t0-pending-callsites-dirty? #t)
+           (or (fx>=? t0-pending-callsites-batches t0-pending-callsites-batch-limit)
+               (fx>=? t0-pending-callsites-entries t0-pending-callsites-entry-limit)))))
+    (when need-flush?
+      (t0-flush-callsites!))))
 
 (define (t0-flush-callsites!)
   (when (jolt-with-mutex t0-callsites-mu t0-pending-callsites-dirty?)
@@ -677,7 +677,11 @@
                          (let ((b t0-pending-callsites))
                            (if (null? b)
                                (begin (set! t0-pending-callsites-dirty? #f) '())
-                               (begin (set! t0-pending-callsites '()) b))))))
+                               (begin
+                                 (set! t0-pending-callsites '())
+                                 (set! t0-pending-callsites-batches 0)
+                                 (set! t0-pending-callsites-entries 0)
+                                 b))))))
           (when (pair? batches)
             (for-each
               (lambda (cs)
@@ -4514,21 +4518,27 @@
                   t0-base-fn)))
         (cond
           ((and reg-src? (pair? cs-list))
-           (lambda (frame)
-             (let ((v (t0-def-fn frame)))
-               (jolt-register-source! reg-key ns nm reg-file reg-line)
-               (t0-enqueue-callsites! cs-list)
-               v)))
+           (let ((enqueued? #f))
+             (lambda (frame)
+               (let ((v (t0-def-fn frame)))
+                 (jolt-register-source! reg-key ns nm reg-file reg-line)
+                 (unless enqueued?
+                   (set! enqueued? #t)
+                   (t0-enqueue-callsites! cs-list))
+                 v))))
           (reg-src?
            (lambda (frame)
              (let ((v (t0-def-fn frame)))
                (jolt-register-source! reg-key ns nm reg-file reg-line)
                v)))
           ((pair? cs-list)
-           (lambda (frame)
-             (let ((v (t0-def-fn frame)))
-               (t0-enqueue-callsites! cs-list)
-               v)))
+           (let ((enqueued? #f))
+             (lambda (frame)
+               (let ((v (t0-def-fn frame)))
+                 (unless enqueued?
+                   (set! enqueued? #t)
+                   (t0-enqueue-callsites! cs-list))
+                 v))))
           (else t0-def-fn))))))
 
 (define (t0-compile-quote node cctx)
@@ -5431,7 +5441,7 @@
                                                                      '() 0 #f #f top-li #f
                                                                      top-fnsrc-ns #f #f
                                                                      #f #f #f #f #f #f
-                                                                     #f #f '() '()
+                                                                     #f #f #f '()
                                                                      '() #f #f
                                                                      #f #f #f))
                                             (t0-compile-node prepared cctx '() 0 max-box #f #f))))))
