@@ -5,7 +5,15 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.8.34] - 2026-12-06
+
+The zip filesystem, `java.util.Scanner`, `FileChannel.map` and `WatchService`
+are new, and so is `jolt watch`, which keeps a program running while it reloads
+the namespaces you edit. Releases now ship a prebuilt for aarch64 Linux.
+Reloading a file reuses the compiled code of every form that didn't change, a
+top-level macro is expanded once as on the JVM, and `clojure.string`, regex
+scanning, `sort-by`, `update-in` and JSON got faster. The bootstrap seed is
+no longer tracked: `make seed` builds it from a pinned stage0.
 
 ### Added
 
@@ -71,6 +79,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sources stop building from it.
 
 ### Fixed
+
+- **A top-level macro call is expanded once.** The compiler expanded it to
+  look for a `(do ...)`, dropped the expansion when there was none, and the
+  analyzer expanded the form again, so a macro with a side effect ran it twice
+  (four times for a macro that expands to another macro call). It now runs once,
+  as `Compiler.eval` does:
+
+      (def n (atom 0))
+      (defmacro wrap [x] (swap! n inc) x)
+      (wrap 1)
+      @n   ; was 2, now 1
+
+- **`JOLT_TRACE_PINNED_FIBERS` no longer reports a starved carrier as pinned.**
+  The sampler flagged any carrier whose switch count stalled with fibers queued
+  behind it, so on a loaded machine plain compute was reported as "a call that
+  blocks the OS thread without parking". It now asks the OS about the carrier's
+  thread (thread_info on macOS, `/proc` on Linux) and reports only a thread
+  blocked in the kernel or one that kept running through the stall; collector
+  time is subtracted. Windows keeps the old rule.
 
 - **Runtime specialization inlines as deep on a first run as on a cached one.**
   A protocol impl whose body held an open-world inline of a plain fn was not
@@ -210,6 +237,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `nil`, as before.
 
 ### Performance
+
+- **A program gives back the memory a burst made it hold.** Chez returned free
+  memory to the OS only when it collected its oldest generation, and jolt
+  collects that only when the heap in use doubles, so a server whose data stays
+  small kept what its busiest moment needed. A young collection now returns
+  free memory when the heap holds more than twice the heap in use plus a
+  nursery. A web app went from 323MB to 209MB RSS after a load test, at the same
+  throughput. A program that churns steadily stays under that bound, so its
+  speed is unchanged.
+
+- **`binding` and dynamic var reads compare vars directly.** Two different vars
+  fell through `=`'s fast paths into a walk over every registered equality arm,
+  and binding frames are maps keyed by vars, so each bound var and each frame a
+  read looked through paid for it. A `binding` of 4 vars plus 2 reads went from
+  about 1390 ns to 335 ns, and the cost no longer grows as libraries register
+  arms.
+
+- **`ns-aliases`, `ns-refers` and `defrecord` no longer slow down as a program
+  grows.** The alias and refer tables are kept per namespace, so 2000
+  `ns-aliases` calls beside 3200 namespaces take 0.55 ms where they took 146 ms.
+  A `defrecord` or `deftype` adds its names to the class tables in place instead
+  of making the next class lookup rebuild them from every class.
+
+- **Type inference leaves unchanged nodes alone**, so a closed-world build's
+  peak memory is about 3.5% lower at the same build time.
 
 - **Reloading a file reuses each form's compiled code.** A form compiled on
   the load path is stored under its emitted text, and a later load of the same
@@ -410,15 +462,6 @@ JDK and compare scale; `=` and `hash` still compare by value.
   is about 125KB compressed.
 
 ### Performance
-
-- **A program gives back the memory a burst made it hold.** Chez returned free
-  memory to the OS only when it collected its oldest generation, and jolt
-  collects that only when the heap in use doubles, so a server whose data stays
-  small kept what its busiest moment needed. A young collection now returns
-  free memory when the heap holds more than twice the heap in use plus a
-  nursery. A web app went from 323MB to 209MB RSS after a load test, at the same
-  throughput. A program that churns steadily stays under that bound, so its
-  speed is unchanged.
 
 - **`FileChannel.force` on a fiber parks instead of holding its carrier.** The
   `fsync` runs on a helper thread while the fiber waits, so the fibers queued on
