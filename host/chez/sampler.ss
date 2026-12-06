@@ -87,7 +87,7 @@
          (hit (assv offset by-off)))
     (if hit
         (cdr hit)
-        (let ((site (vector (vector-ref r 8) (sa-code-name code) (sa-frame-source-pair frame))))
+        (let ((site (vector (vector-ref r 8) (sa-code-name code) (sa-frame-source-pair frame) code)))
           (vector-set! r 8 (fx+ 1 (vector-ref r 8)))
           (hashtable-set! sites code (cons (cons offset site) by-off))
           site))))
@@ -125,7 +125,7 @@
                 (begin (vector-set! cell 0 (fx+ 1 (vector-ref cell 0)))
                        (vector-set! cell 1 (+ weight (vector-ref cell 1))))
                 (hashtable-set! (sample-rec-stacks r) key (vector 1 weight)))))))))
-(define sample-truncated-site (vector -1 "[truncated]" #f))
+(define sample-truncated-site (vector -1 "[truncated]" #f #f))
 
 ;; The next tick demand, from the demand PREV just spent, the CPU nanoseconds
 ;; SPENT doing it and the nanoseconds REMAINING to the next sample: ticks per
@@ -202,7 +202,8 @@
              (fs (if (eq? site sample-truncated-site)
                      (list (vector "[truncated]" #f #f #f))
                      (map sample-frame-row
-                          (srcreg-logical-frames nm (lambda () (vector-ref site 2)))))))
+                          (srcreg-logical-frames nm (lambda () (vector-ref site 2))
+                                                 (vector-ref site 3))))))
         (hashtable-set! cache site fs)
         fs)))
 (define (sample-frame-row f)

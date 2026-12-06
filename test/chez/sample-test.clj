@@ -28,6 +28,7 @@
 (check "stopped" (prof/sampling?) false)
 
 (def counts (prof/sample-counts))
+
 (def hot-row (row counts 'sample-fixture/hot))
 (def cold-row (row counts 'sample-fixture/cold))
 (def spin-row (row counts 'sample-fixture/spin))
@@ -208,6 +209,18 @@
   (check "an anonymous fn carries its def's file"
          (str/ends-with? (str (:file r)) "sample_tail_fixture.clj") true)
   (check "an anonymous fn carries its def's line" (:line r) 15))
+
+;; A clojure.core fn the runtime defines as a Chez procedure (mapv) reads by
+;; its var, not by the Scheme definition's bare name.
+(defn mapv-work [n] (dotimes [_ n] (mapv (fn [x] (* x x)) (range 2000))))
+(prof/sample! {:interval-ms 1})
+(mapv-work 3000)
+(prof/stop-sampling!)
+(let [names (set (map (comp str :fn) (prof/sample-counts)))]
+  (check "a runtime clojure.core fn reads as clojure.core/<name>"
+         (contains? names "clojure.core/mapv") true)
+  (check "a runtime clojure.core fn does not read by its bare Scheme name"
+         (contains? names "mapv") false))
 
 (if (empty? @failures)
   (println "SAMPLE-TEST OK")
