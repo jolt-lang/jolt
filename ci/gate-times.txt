@@ -79,6 +79,8 @@ deferredfn 20
 tier0seam 20
 tier0 20
 tier0census 20
+tier0corpus 120
+tier0unit 150
 guardedinline 20
 hostnilprim 20
 numwp 20

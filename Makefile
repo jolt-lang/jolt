@@ -116,7 +116,7 @@ JOLT-TARGETS-NEEDING-DEPS := \
   aotcacheperf aotcachesmoke aotfingerprint asynctimer buildlibsmoke buildsmoke reprobuildsmoke profilebuildsmoke embeddedresources \
   aotcachepathsmoke aotcachesourcepathsmoke aotcachestarfilesmoke compilepathsmoke contagion corpus cts dcerefs depssmoke depsunit devboot \
   readscaling vecscaling pipescaling chunkscaling printscaling pmoverhead complexity ioscaling hotscaling applyscaling zipmemory lazyscaling \
-  devbootsmoke devirt directlink linkedrace mintgate ffi fibers fiberspoll fieldjoin fieldnum fieldread flarr fnform emitstable formcache deferredfn tier0seam tier0 tier0census expandpreempt poolshape coreproc grenadine \
+  devbootsmoke devirt directlink linkedrace mintgate ffi fibers fiberspoll fieldjoin fieldnum fieldread flarr fnform emitstable formcache deferredfn tier0seam tier0 tier0census tier0corpus tier0unit expandpreempt poolshape coreproc grenadine \
   gateboot gatebootsmoke gosm hasheq httpsfetch infer inferscaling inline inline-body guardedinline specialize specializeratio irvalidate statlayout \
   jolt jolt-debug jolt-release joltsmoke libconformance libperf mandelbrot-num mathfl mvnhttp defmetacells staticsite gcpolicy stacklimit lazyretain \
   deadhost recordshadow emittedheads mirrordrift mirrordrift-regen regexdfacheck regexdfacheck-regen regexdfa regexanchor regexanchorprims regexanchorcheck regexsyntax regexbacktrack \
@@ -1694,6 +1694,16 @@ tier0:
 # JOLT_CORPUS_LIMIT for CI speed; expected out-of-scope divergences allowlisted).
 tier0census:
 	@JOLT_CORPUS_LIMIT=500 $(CHEZ) --script test/chez/tier0-test.ss --census --strict
+
+# Full corpus conformance gate under Tier-0 (JOLT_TIER0=1 JOLT_TRACE=0),
+# verifying both the corpus pass floor and the Tier-0 punt census.
+tier0corpus:
+	@JOLT_TIER0=1 JOLT_TRACE=0 $(CHEZ) --script host/chez/run-corpus.ss
+
+# Full unit conformance gate under Tier-0 (JOLT_TIER0=1 JOLT_TRACE=0),
+# verifying both the unit suite and the Tier-0 punt census.
+tier0unit:
+	@JOLT_TIER0=1 JOLT_TRACE=0 $(CHEZ) --script host/chez/run-unit.ss
 
 # A fiber is not preempted while Chez expands code (rt.ss sa-expand-around!):
 # 200 fibers at the tightest quantum each compile code that uses jolt's macros,
