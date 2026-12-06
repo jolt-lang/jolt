@@ -76,8 +76,8 @@ printf '(spit "out.txt" "one")\n' > "$s/hello.clj"
 pid=$!
 if wait_for "$s/out.txt" "one" 60; then ok; else bad "the script did not run under watch"; fi
 
-edit "$s/hello.clj" '(spit "out.txt" "two")'
-if wait_for "$s/out.txt" "two" 20; then ok; else bad "an edit to the watched script was not run"; fi
+edit "$s/hello.clj" '(spit "out.txt" (str "two " (ns-name *ns*)))'
+if wait_for "$s/out.txt" "two user" 20; then ok; else bad "an edit to the watched script was not run, or not in user"; fi
 
 edit "$s/hello.clj" '(spit "out.txt" (inc))'
 sleep 2

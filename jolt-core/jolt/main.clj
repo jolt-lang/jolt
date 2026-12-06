@@ -756,8 +756,12 @@
         say (fn [s] (binding [*out* *err*] (println (str "jolt watch: " s)) (flush)))
         script-file (when (and script (not= "-" script)) (java.io.File. (file-arg script)))
         modified #(when script-file (.lastModified script-file))
+        ;; the first run's namespace: the thread's own *ns* is clojure.core,
+        ;; where a script without an ns form would put its defs
+        script-ns *ns*
         rerun (fn []
-                (binding [*command-line-args* (seq (drop-end-of-options args))]
+                (binding [*ns* script-ns
+                          *command-line-args* (seq (drop-end-of-options args))]
                   (load-file (.getPath script-file))))]
     (doto (Thread.
            (fn []
