@@ -167,3 +167,18 @@
 ;; post-prelude.ss's loop-map helper (the fused loop-map emitter writes it in
 ;; call position): the standard-update capture is a plain define there.
 (%eval-fn (define (jolt-loop-map-update? f) (eq? f jolt-loop-map-standard-update)))
+
+;; prelude-shims.ss's variadic fx aliases are unit macros; the emitter writes
+;; fx+/fx- (^long arithmetic, the recursion-depth counter) and the bit-op
+;; inline writes fxand/fxior/fxxor, so eval'd code needs them as procedures.
+(%eval-fn (define (fx+ . xs) (apply + xs)))
+(%eval-fn (define (fx- . xs) (apply - xs)))
+(%eval-fn (define (fx* . xs) (apply * xs)))
+(%eval-fn (define (fxand . xs) (apply bitwise-and xs)))
+(%eval-fn (define (fxior . xs) (apply bitwise-ior xs)))
+(%eval-fn (define (fxxor . xs) (apply bitwise-xor xs)))
+(%eval-fn (define (fxmax . xs) (apply max xs)))
+(%eval-fn (define (fxmin . xs) (apply min xs)))
+(%eval-fn (define (fxlogand . xs) (apply bitwise-and xs)))
+(%eval-fn (define (fxlogor . xs) (apply bitwise-ior xs)))
+(%eval-fn (define (fxlogxor . xs) (apply bitwise-xor xs)))

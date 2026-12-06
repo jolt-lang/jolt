@@ -417,8 +417,17 @@
            (let [state @*state]
              (if (not-empty (:to-load state))
                (let [[ns & to-load'] (:to-load state)
-                     files (-> state :namespaces ns :ns-files)]
-                 (if-some [ex (some #(ns-load ns % (-> state :namespaces ns :keep)) files)]
+                     files (-> state :namespaces ns :ns-files)
+                     keeps (-> state :namespaces ns :keep)
+                     ;; jolt: kept values are captured as a namespace unloads.
+                     ;; One that is loaded on top (no-unload, which is every
+                     ;; namespace under jolt watch) was never unloaded, so take
+                     ;; them from it as it stands, or its kept defs would be
+                     ;; evaluated again.
+                     keeps (if (find-ns ns)
+                             (util/deep-merge keeps (keep/resolve-keeps ns keeps))
+                             keeps)]
+                 (if-some [ex (some #(ns-load ns % keeps) files)]
                    (do
                      ;; jolt: queued to unload before the next try -- unless it
                      ;; is never unloaded, which upstream also queued, so a
