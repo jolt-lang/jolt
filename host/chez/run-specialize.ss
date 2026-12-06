@@ -162,6 +162,31 @@
 (gate-check "a method whose macro was redefined answers its own expansion" (evals "(sp-m-hot)") 4)
 (gate-check "...and still does once its site is hot" (evals "(sp-m-hot)") 4)
 
+;; --- through an impl the open-world inliner already spliced into -----------------
+;; gi-bump is a plain defn compiled in this process, so it has an inline stash and
+;; the middle layer's read gets a guarded splice of it, an :inline-guard in its
+;; body. The outer recompile still copies that body in and inlines through to the
+;; inner layer's site ("0/0"). It used to refuse the body, so a namespace compiled
+;; in process (a cold AOT cache) inlined a level less than the same one loaded
+;; from the cache, which has no stash (jolt-3q52l).
+(define (spliced-paths tag proto method)
+  (let ((o (spec-owner-of (spec-impl-owner
+                            (find-protocol-method-desc (hashtable-ref chez-tag-desc tag #f) proto method)))))
+    (let-values (((ks vs) (hashtable-entries (spec-owner-spliced o))))
+      (list-sort string<? (vector->list ks)))))
+(evals "(defn gi-bump [x] (inc x))")
+(evals "(defprotocol GiRd (gi-read [r]))")
+(evals "(deftype GiStr [^String s ^:unsynchronized-mutable i] GiRd
+          (gi-read [_] (if (< i (count s)) (let [c (.charAt s i)] (set! i (inc i)) c) nil)))")
+(evals "(deftype GiMid [rdr ^:unsynchronized-mutable n] GiRd
+          (gi-read [_] (let [c (gi-read rdr)] (when c (set! n (gi-bump n))) c)))")
+(evals "(deftype GiOut [rdr] GiRd (gi-read [_] (gi-read rdr)))")
+(evals "(defn gi-drain [] (let [r (GiOut. (GiMid. (GiStr. sp-text 0) 0))] (loop [k 0] (if (gi-read r) (recur (inc k)) k))))")
+(evals "(dotimes [_ 5] (gi-drain))")
+(gate-check "an impl body holding a guarded splice is copied, and its own site inlined through"
+            (spliced-paths "user.GiOut" "user/GiRd" "gi-read") '("0" "0/0"))
+(gate-check "...and the chain answers the same" (evals "(gi-drain)") 30000)
+
 ;; --- off ---------------------------------------------------------------------
 (set-specialize-flag! #f)
 (evals "(deftype SpOff [rdr] SpRd (sp-read [_] (sp-read rdr)) (sp-unread [_ c] nil))")
