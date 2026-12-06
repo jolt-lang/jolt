@@ -163,6 +163,15 @@
   (check! "7. a small defn's second load emits the same text"
           (and (= (length a) (length b)) (andmap string=? a b))))
 (set-guarded-inline-flag! #f)
+;; 7c. the salt prints its node whole under a program's print limits: two
+;;     bodies that differ past *print-length* or below *print-level* would
+;;     otherwise share a salt, and each other's site constants and token.
+(check! "7c. the salt's print ignores *print-length* and *print-level*"
+        (equal? (jolt-with-thread-bindings
+                  (jolt-hash-map (jolt-var "clojure.core" "*print-length*") 1
+                                 (jolt-var "clojure.core" "*print-level*") 1)
+                  (lambda () (hc-salt-print (jolt-vector 1 (jolt-vector 2 3)))))
+                "[1 [2 3]]"))
 
 ;; 8. the corpus at line 1 and five lines down: settled loads (the third at
 ;;    line 1, the second shifted, so both are redefinitions) emit the same

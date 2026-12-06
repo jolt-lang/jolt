@@ -1221,10 +1221,19 @@
 ;; salt, and the guard (which also requires the var's root to be the procedure
 ;; that was stamped) refuses the old copy. The same body gets the same salt, so
 ;; the same def compiles to the same text, and a copy of it is that body.
+;; Printed with the print vars at their defaults: under a program's
+;; *print-length* or *print-level* two bodies that differ past the limit print
+;; the same, and would share a salt and so each other's site constants and token.
 (define (hc-site-const-salt ctx node)
   (if (hc-spine-splicing?)
-      (string-append "@" (number->string (jolt-text-hash60 (jolt-pr-str node)) 36))
+      (string-append "@" (number->string (jolt-text-hash60 (hc-salt-print node)) 36))
       ""))
+(define (hc-salt-print node)
+  (jolt-with-thread-bindings
+    (jolt-hash-map (jolt-var "clojure.core" "*print-length*") jolt-nil
+                   (jolt-var "clojure.core" "*print-level*") jolt-nil
+                   (jolt-var "clojure.core" "*print-meta*") #f)
+    (lambda () (jolt-pr-str node))))
 (define (hc-var-redefined? ctx ns-name nm)
   (if (var-redefined? ns-name nm) #t jolt-nil))
 (define (hc-stash-inline! ctx ns-name nm m)
