@@ -1411,6 +1411,7 @@ CLJ
   t0a_r2_all="$(t0a_run 1 1 1)"
   t0a_r2="$(printf '%s\n' "$t0a_r2_all" | tail -1)"
   t0a_r2_so="$(find "$t0a/cache" -name 't0a.core-*.so' | wc -l | tr -d ' ')"
+  t0a_r2_seen="$(find "$t0a/cache" -name 't0a.core-*.seen' | wc -l | tr -d ' ')"
   t0a_r3_all="$(t0a_run 1 1 1)"
   t0a_r3="$(printf '%s\n' "$t0a_r3_all" | tail -1)"
   if [ "$t0a_ref_c0" = "$t0a_ref_t0" ] \
@@ -1418,13 +1419,13 @@ CLJ
      && [ "$t0a_r2" = "$t0a_ref_c0" ] \
      && [ "$t0a_r3" = "$t0a_ref_c0" ] \
      && [ "$t0a_r1_seen" -eq 1 ] && [ "$t0a_r1_so" -eq 0 ] && [ "$t0a_r1_scm" -eq 0 ] \
-     && [ "$t0a_r2_so" -ge 1 ] \
+     && [ "$t0a_r2_so" -ge 1 ] && [ "$t0a_r2_seen" -eq 0 ] \
      && printf '%s\n' "$t0a_r1_all" | grep -q 'miss-seen t0a.core' \
      && printf '%s\n' "$t0a_r2_all" | grep -q 'miss t0a.core' \
      && printf '%s\n' "$t0a_r3_all" | grep -q 'hit t0a.core'; then
     echo "PASS: (t0-a) two-touch lifecycle & full parity (uncached == miss1 == miss2 == warm == compiled)"; pass=$((pass+1)); : > "$errlog"
   else
-    echo "FAIL: (t0-a) r1_seen=$t0a_r1_seen r1_so=$t0a_r1_so r1_scm=$t0a_r1_scm r2_so=$t0a_r2_so hit=$(printf '%s\n' "$t0a_r3_all" | grep -c 'hit t0a.core')"
+    echo "FAIL: (t0-a) r1_seen=$t0a_r1_seen r1_so=$t0a_r1_so r1_scm=$t0a_r1_scm r2_so=$t0a_r2_so r2_seen=$t0a_r2_seen hit=$(printf '%s\n' "$t0a_r3_all" | grep -c 'hit t0a.core')"
     echo "  c0=$t0a_ref_c0"
     echo "  t0=$t0a_ref_t0"
     echo "  r1=$t0a_r1"
@@ -1638,6 +1639,35 @@ CLJ
     echo "FAIL: (t0-h) r1_so=$t0h_r1_top_so final_so=$t0h_final_top_so deferred=$(printf '%s\n' "$t0h_r1" | grep -c 'deferred-seen t0h.top') hit=$(printf '%s\n' "$t0h_r3" | grep -c 'hit t0h.top')"
     fails=$((fails+1)); show_stderr
   fi
+
+  # (t0-i) Read-only cache holding valid .seen markers skips emit-only tee
+  t0i="$t0_root/t0i"; mkdir -p "$t0i/src/t0i" "$t0i/cache"
+  printf '{:paths ["src"]}\n' > "$t0i/deps.edn"
+  printf '(ns t0i.core)\n(defn v [] 99)\n' > "$t0i/src/t0i/core.clj"
+  t0i_run() {
+    env -u JOLT_AOT_ADMIT JOLT_TIER0=1 JOLT_AOT_CACHE=1 JOLT_AOT_ASYNC=0 \
+      JOLT_CACHE_DIR="$t0i/cache" JOLT_QUIET=1 JOLT_DEBUG=1 "$jolt" -e "
+      (require 'jolt.deps) (jolt.deps/add-deps {:deps {'t0i/t0i {:local/root \"$t0i\"}}})
+      (require 't0i.core) (println (t0i.core/v))" 2>&1
+  }
+  t0i_run >/dev/null
+  chmod -R a-w "$t0i/cache"
+  if [ -w "$t0i/cache" ]; then
+    echo "SKIP: (t0-i) chmod does not restrict this user (root?)"
+  else
+    t0i_ro="$(t0i_run)"
+    if printf '%s\n' "$t0i_ro" | grep -q '^99$' \
+       && printf '%s\n' "$t0i_ro" | grep -q 'miss-readonly t0i.core' \
+       && ! printf '%s\n' "$t0i_ro" | grep -q 'could not cache t0i.core' \
+       && ! printf '%s\n' "$t0i_ro" | grep -q '\[jolt\.aot\] miss t0i\.core'; then
+      echo "PASS: (t0-i) read-only cache with valid .seen skips emit-only tee (miss-readonly)"; pass=$((pass+1)); : > "$errlog"
+    else
+      echo "FAIL: (t0-i) ro_skip=$(printf '%s\n' "$t0i_ro" | grep -c 'miss-readonly t0i.core') could_not=$(printf '%s\n' "$t0i_ro" | grep -c 'could not cache')"
+      printf '%s\n' "$t0i_ro" | tail -6 | sed 's/^/    /'
+      fails=$((fails+1)); show_stderr
+    fi
+  fi
+  chmod -R u+w "$t0i/cache"
 
   rm -rf "$t0_root"
 fi

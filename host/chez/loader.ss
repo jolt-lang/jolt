@@ -1010,7 +1010,8 @@
   (guard (e (else #f))
     (let ((out (open-output-file (aot-used-marker gen) 'replace)))
       (put-string out "jolt aot cache generation\n")
-      (close-port out))))
+      (close-port out)
+      #t)))
 (define (aot-file-seconds path)
   (guard (e (else 0))
     (div (sa-file-mtime-ms path) 1000)))
@@ -1063,6 +1064,8 @@
 ;; read-only stays on — its hits are served, and every write below is best effort.
 (define aot-generation-memo #f)
 (define aot-cache-unusable? #f)
+(define aot-cache-readonly? #f)
+(define aot-cache-writable-memo 'unset)
 (define (aot-cache-subdir)
   (unless aot-generation-memo
     (let ((gen (aot-generation-dir)))
@@ -1071,7 +1074,8 @@
             (aot-mkdir-p gen)
             #t)
           (begin
-            (aot-touch-used! gen)
+            (unless (aot-touch-used! gen)
+              (set! aot-cache-readonly? #t))
             (aot-prune-generations! gen))
           (set! aot-cache-unusable? #t))
       (set! aot-generation-memo (string-append gen "/v1"))))
@@ -1079,6 +1083,28 @@
 (define (aot-cache-usable?)
   (aot-cache-subdir)
   (not aot-cache-unusable?))
+;; Check once per process whether v1 accepts writes. Consulted only on Tier-0
+;; cache misses so warm hits stay zero-write; a read-only cache with valid
+;; .seen markers skips emit-only teeing instead of paying it on every run.
+(define (aot-cache-writable?)
+  (if (not (eq? aot-cache-writable-memo 'unset))
+      aot-cache-writable-memo
+      (let ((v1 (aot-cache-subdir)))
+        (jolt-with-mutex ldr-tbl-mu
+          (when (eq? aot-cache-writable-memo 'unset)
+            (set! aot-cache-writable-memo
+              (and (not aot-cache-unusable?)
+                   (not aot-cache-readonly?)
+                   (guard (e (else #f))
+                     (aot-mkdir-p v1)
+                     (let ((probe (string-append v1 "/.wprobe-"
+                                                 (number->string (get-process-id)) "-"
+                                                 (number->string (get-thread-id)))))
+                       (let ((out (open-output-file probe 'replace)))
+                         (close-output-port out))
+                       (delete-file probe #f)
+                       #t)))))
+          aot-cache-writable-memo))))
 (define (aot-cache-sanitize s)
   (list->string
     (map (lambda (c)
@@ -1431,12 +1457,16 @@
                 (newline out)
                 (flush-output-port out)
                 #t)))))
-(define (aot-enqueue-compile! scm so) (aot-enqueue-job! (list scm so)))
+(define (aot-enqueue-compile! scm so . seen)
+  (aot-enqueue-job! (if (and (pair? seen) (string? (car seen)))
+                        (list scm so (car seen))
+                        (list scm so))))
 (define (aot-run-job! job)
   (if (formc-job? job) (formc-run-job! job) (aot-run-file-job! job)))
 (define (aot-run-file-job! job)
   (let* ((scm (car job))
          (so (cadr job))
+         (seen (and (pair? (cddr job)) (string? (caddr job)) (caddr job)))
          (tmp (string-append so ".part" (number->string (get-process-id)))))
     (guard (e (else (when (jolt-warnings?)
                       (display (string-append "jolt: aot worker: compile failed for " scm "\n")
@@ -1444,7 +1474,8 @@
                     (guard (e2 (#t #f)) (delete-file tmp #f))))
       (parameterize ((current-output-port (open-output-string)))
         (sa-compile-file scm tmp #f))
-      (rename-replace! tmp so))))
+      (rename-replace! tmp so)
+      (when seen (guard (e2 (#t #f)) (delete-file seen #f))))))
 ;; One manifest line -> its job, or #f for the worker line and anything unreadable.
 (define (aot-manifest-line->job line)
   (guard (e (#t #f))
@@ -2420,14 +2451,16 @@
       ;; in-process compile: compile-file prints "compiling X with output to
       ;; Y" per file to current-output-port by default — swallow it so a
       ;; cache miss can't corrupt the running program's stdout.
-      (if (aot-enqueue-compile! scm so)
-          (aot-info (string-append "queued " name))
-          (begin
-            (parameterize ((current-output-port (open-output-string)))
-              (sa-compile-file scm tmp-so #f))
-            (rename-replace! tmp-so so)
-            (unless (file-exists? so)
-              (aot-info (string-append "no .so produced for " name))))))))
+      (let ((seen (aot-seen-marker (aot-base-for-own name own))))
+        (if (aot-enqueue-compile! scm so (and (file-exists? seen) seen))
+            (aot-info (string-append "queued " name))
+            (begin
+              (parameterize ((current-output-port (open-output-string)))
+                (sa-compile-file scm tmp-so #f))
+              (rename-replace! tmp-so so)
+              (if (file-exists? so)
+                  (guard (e2 (else #f)) (delete-file seen #f))
+                  (aot-info (string-append "no .so produced for " name)))))))))
 ;; Evaluate a namespace's top-level forms from COMPILED code — an embedded fasl,
 ;; an AOT-cached .so, a classpath artifact. RT.load brackets a compiled class's
 ;; init with the compiler-flag vars exactly as Compiler.load brackets a source
@@ -2640,22 +2673,33 @@
                              (let ((a (and (eq? (aot-ct-state d) 'unknown) (assoc d assumed))))
                                (if a (cons a acc) acc)))
                            '() deps)))
-       (if (file-exists? so)
-           (begin (aot-info (string-append "hit " name))
-                  (parameterize ((aot-dep-sink #f) (io-file-read-sink #f))
-                    (aot-safe-load-or-recompile name file source base assumed-now)))
-           (if (aot-tier0-skip-admit? obase own)
-               (begin (aot-info (string-append "miss-seen " name))
-                      (aot-mark-seen-only! name)
-                      (let ((ks (force source)))
-                        (parameterize ((aot-dep-sink #f) (io-file-read-sink #f)
-                                       (jolt-aot-capture #f) (jolt-aot-tier0-tee #f))
-                          (ldr-wrapping (lambda () (load-jolt-file* file (cdr ks)))))
-                        ;; Written only after clean completion; a throw part-way admits nothing.
-                        (aot-write-seen! (aot-base-for-own name (car ks)) (car ks))))
-               (begin (aot-info (string-append "miss " name))
-                      (let ((ks (force source)))
-                        (ldr-wrapping (lambda () (aot-compile-and-cache name file (cdr ks) (car ks)))))))))))
+       (cond
+         ((file-exists? so)
+          (aot-info (string-append "hit " name))
+          (let ((seen (aot-seen-marker obase)))
+            (when (file-exists? seen)
+              (guard (e (else #f)) (delete-file seen #f))))
+          (parameterize ((aot-dep-sink #f) (io-file-read-sink #f))
+            (aot-safe-load-or-recompile name file source base assumed-now)))
+         ((and (aot-tier0-cache-mode?) (not (aot-cache-writable?)))
+          (aot-info (string-append "miss-readonly " name))
+          (let ((ks (force source)))
+            (parameterize ((aot-dep-sink #f) (io-file-read-sink #f)
+                           (jolt-aot-capture #f) (jolt-aot-tier0-tee #f))
+              (ldr-wrapping (lambda () (load-jolt-file* file (cdr ks)))))))
+         ((aot-tier0-skip-admit? obase own)
+          (aot-info (string-append "miss-seen " name))
+          (aot-mark-seen-only! name)
+          (let ((ks (force source)))
+            (parameterize ((aot-dep-sink #f) (io-file-read-sink #f)
+                           (jolt-aot-capture #f) (jolt-aot-tier0-tee #f))
+              (ldr-wrapping (lambda () (load-jolt-file* file (cdr ks)))))
+            ;; Written only after clean completion; a throw part-way admits nothing.
+            (aot-write-seen! (aot-base-for-own name (car ks)) (car ks))))
+         (else
+          (aot-info (string-append "miss " name))
+          (let ((ks (force source)))
+            (ldr-wrapping (lambda () (aot-compile-and-cache name file (cdr ks) (car ks))))))))))
     (else
      ;; a reload bypasses the cache, and whatever key this process read for the
      ;; namespace before may no longer describe its source
