@@ -550,12 +550,18 @@
         (zip-throw "java.nio.file.ProviderNotFoundException"
                    (string-append "Provider \"" (if (string? scheme) scheme (jolt-str-render-one uri))
                                   "\" not found")))))
+;; newFileSystem(Path ...): the zip filesystem's, once zipfs.ss is loaded; no
+;; provider here opens a file as a filesystem.
+(define nio-new-file-system-from-path
+  (lambda (p . env) (zip-throw "java.nio.file.ProviderNotFoundException" "Provider not found")))
 (let ((paths-statics (list (cons "get" npath-get)))
       (path-statics  (list (cons "of" npath-get)))
       (fs-statics    (list (cons "getDefault" (lambda () default-nio-filesystem))
                            (cons "newFileSystem"
                                  (lambda (uri . env)
-                                   (apply (nio-provider-new-file-system (nio-uri-provider uri)) uri env)))
+                                   (if (nio-path? uri)
+                                       (apply nio-new-file-system-from-path uri env)
+                                       (apply (nio-provider-new-file-system (nio-uri-provider uri)) uri env))))
                            (cons "getFileSystem"
                                  (lambda (uri) ((nio-provider-get-file-system (nio-uri-provider uri)) uri))))))
   (register-class-statics! "Paths" paths-statics)

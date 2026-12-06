@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **The zip filesystem.** `FileSystems/newFileSystem` on a zip or jar's Path
+  or its `jar:` URI, and the Files operations on its paths: read, write,
+  streams, byte channels, create, copy, move, delete, list, walk and
+  attributes, including the zip view. A changed archive is written back
+  when the filesystem closes. Directory listings come out in the JDK's
+  order.
+
 - **A prebuilt for aarch64 Linux.** Releases now ship
   `jolt-<version>-aarch64-linux.tar.gz`, built in manylinux2014 on an arm64
   runner like the x86_64 one, and the install script picks it on an arm64

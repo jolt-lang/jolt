@@ -106,7 +106,11 @@
 ;; burst long enough to spoil all seven rounds of one rarely spoils the next.
 ;; There is no fail-on-sight threshold: one reading is never enough to fail on,
 ;; and a clear regression reads high on the re-measure too.
-(defn- judge [label f1 f4]
+(def ^:private reader-hint
+  (str "The IReader in jolt-core/clojure/core/50-io.clj is re-copying or re-parsing "
+       "the remaining buffer per item instead of advancing a cursor."))
+
+(defn- judge [label f1 f4 & [hint]]
   (let [m (paired f1 f4 factor)
         m (if (<= (nth m 2) max-ratio)
             m
@@ -114,10 +118,29 @@
                 (paired f1 f4 factor)))]
     (report label m "")
     (when (> (nth m 2) max-ratio)
-      (println (str "FAIL io-scaling: " label " drain scaled worse than linearly in the input. "
-                    "The IReader in jolt-core/clojure/core/50-io.clj is re-copying or re-parsing "
-                    "the remaining buffer per item instead of advancing a cursor."))
+      (println (str "FAIL io-scaling: " label " scaled worse than linearly in the input. "
+                    (or hint reader-hint)))
       (swap! failures inc))))
+
+;; Opening a zip filesystem indexes every entry under its directory
+;; (host/chez/java/zipfs.ss). Each directory's children were a list that every
+;; entry was searched for and filtered out of, so an archive whose entries share
+;; one directory opened in time quadratic in their number: 8000 took 646ms.
+(defn- zip-of [n]
+  (let [d (java.nio.file.Files/createTempDirectory "ioscale" (into-array java.nio.file.attribute.FileAttribute []))
+        p (.resolve d "a.zip")]
+    (with-open [out (java.util.zip.ZipOutputStream. (java.io.FileOutputStream. (str p)))]
+      (dotimes [i n]
+        (.putNextEntry out (java.util.zip.ZipEntry. (str "d/f" i)))
+        (.closeEntry out)))
+    p))
+
+(defn- open-zip [p]
+  (let [fs (java.nio.file.FileSystems/newFileSystem p)
+        n (count (iterator-seq (.iterator (java.nio.file.Files/newDirectoryStream
+                                           (.getPath fs "/d" (into-array String []))))))]
+    (.close fs)
+    n))
 
 (defn -main [& _]
   (let [ls1 (lines-src n1) ls4 (lines-src (* factor n1))
@@ -133,6 +156,13 @@
       (System/exit 1))
     (judge "read-line" #(drain-lines ls1) #(drain-lines ls4))
     (judge "read" #(drain-forms fs1) #(drain-forms fs4))
+    (let [z1 (zip-of n1) z4 (zip-of (* factor n1))]
+      (when-not (and (= (open-zip z1) n1) (= (open-zip z4) (* factor n1)))
+        (println "FAIL io-scaling: a zip filesystem listed the wrong entries")
+        (System/exit 1))
+      (judge "zipfs open" #(open-zip z1) #(open-zip z4)
+             "zipfs.ss is searching or rebuilding a directory's children per entry instead of a table.")
+      (doseq [z [z1 z4]] (java.nio.file.Files/delete z) (java.nio.file.Files/delete (.getParent z))))
     (if (pos? @failures)
       (System/exit 1)
       (println "io-scaling: passed"))))

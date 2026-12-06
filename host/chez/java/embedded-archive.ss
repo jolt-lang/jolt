@@ -174,49 +174,53 @@
           (fold-left (lambda (m name) (jolt-assoc m name (embedded-nio-attribute! path name)))
                      empty-pmap names)))))
 
+;; A directory stream's children, through its filter: a glob string, a
+;; DirectoryStream.Filter, or none. Shared with zipfs.ss.
+(define (nio-filter-children arg paths)
+  (cond
+    ((string? arg)
+     (let ((rx (jolt-re-pattern (npath-glob->regex-for #f arg))))
+       (filter (lambda (child)
+                 (jolt-truthy?
+                  (jolt-re-matches rx (npath-string-of (npath-file-name-on (nio-path-filesystem child)
+                                                                         (nio-path-str child))))))
+               paths)))
+    ((and arg (reify-method-ref arg "accept"))
+     => (lambda (m) (filter (lambda (child) (jolt-truthy? (jolt-invoke m arg child))) paths)))
+    (else paths)))
 (define (embedded-nio-directory-stream path . filter-arg)
-  (let ((arg (and (pair? filter-arg) (car filter-arg)))
-        (paths (embedded-nio-children path)))
-    (make-dir-stream
-     (cond
-       ((string? arg)
-        (let ((rx (jolt-re-pattern (npath-glob->regex-for #f arg))))
-          (filter (lambda (child)
-                    (jolt-truthy?
-                     (jolt-re-matches rx (npath-string-of (npath-file-name-on (nio-path-filesystem child)
-                                                                            (nio-path-str child))))))
-                  paths)))
-       ((and arg (reify-method-ref arg "accept"))
-        => (lambda (m) (filter (lambda (child) (jolt-truthy? (jolt-invoke m arg child))) paths)))
-       (else paths)))))
+  (make-dir-stream (nio-filter-children (and (pair? filter-arg) (car filter-arg))
+                                        (embedded-nio-children path))))
 
-(define (embedded-nio-walk start . args)
+;; Files.walkFileTree over a filesystem that answers KIND-OF (directory, file,
+;; or a NoSuchFileException), CHILDREN-OF and ATTRS-OF. Shared with zipfs.ss.
+(define (nio-walk-tree start args kind-of children-of attrs-of)
   (let* ((visitor (list-ref args (- (length args) 1)))
          (max-depth (if (= (length args) 3) (cadr args) 2147483647))
          (md (if (number? max-depth) (exact (truncate max-depth)) 2147483647)))
     (call/cc
      (lambda (stop)
        (define (walk path depth)
-         (if (and (eq? (embedded-nio-require path) 'directory) (< depth md))
-             (let ((result (nio-call-visitor visitor "preVisitDirectory" path
-                                             (make-embedded-basic-attrs path))))
+         (if (and (eq? (kind-of path) 'directory) (< depth md))
+             (let ((result (nio-call-visitor visitor "preVisitDirectory" path (attrs-of path))))
                (cond
                  ((eq? result 'terminate) (stop #t))
                  ((eq? result 'skip-subtree) 'continue)
                  ((eq? result 'skip-siblings) 'skip-siblings)
                  (else
-                  (let loop ((children (embedded-nio-children path)))
+                  (let loop ((children (children-of path)))
                     (unless (null? children)
                       (let ((child-result (walk (car children) (+ depth 1))))
                         (unless (eq? child-result 'skip-siblings)
                           (loop (cdr children))))))
                   (let ((post (nio-call-visitor visitor "postVisitDirectory" path jolt-nil)))
                     (if (eq? post 'terminate) (stop #t) 'continue)))))
-             (let ((result (nio-call-visitor visitor "visitFile" path
-                                             (make-embedded-basic-attrs path))))
+             (let ((result (nio-call-visitor visitor "visitFile" path (attrs-of path))))
                (if (eq? result 'terminate) (stop #t) result))))
        (walk start 0)))
     start))
+(define (embedded-nio-walk start . args)
+  (nio-walk-tree start args embedded-nio-require embedded-nio-children make-embedded-basic-attrs))
 
 ;; ---- channels ---------------------------------------------------------------------
 ;; A read-only SeekableByteChannel over a resource's bytes. State: #(bytes position open?)
