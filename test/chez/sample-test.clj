@@ -5,7 +5,8 @@
 ;; Run: bin/jolt run test/chez/sample-test.clj (smoke.sh greps "SAMPLE-TEST OK").
 (ns sample-test
   (:require [clojure.string :as str]
-            [jolt.profile :as prof]))
+            [jolt.profile :as prof]
+            [jolt.scheme :as scm]))
 
 (def failures (atom []))
 (defn check [label got want]
@@ -50,14 +51,24 @@
 (check "rows sorted by self time"
        (= (map :self-ms counts) (sort > (map :self-ms counts))) true)
 
-;; The loop makes no call a line marker could sit before, so the frame stopped
-;; in it reads at spin's own line, inside the fn either way.
+;; The loop makes no out-of-line call, so every sample stops it at its own
+;; interrupt check. A kernel carrying jolt's patches gives that check the
+;; position of the loop's jump back to its head (chez-patches/0014), so the
+;; hottest line is inside the loop body, 4-6; a stock kernel reads it at spin's
+;; def line, 3. "Patched" is read off chez-patches/0010's probe, the patch set
+;; being built as one unit; CI's kernels all carry it (JOLT_REQUIRE_LOCKFREE_CHEZ).
+(def patched-kernel?
+  (= "#t" (scm/eval-string
+           "(begin (sa-define-inlinable! 'sample-test$probe '(lambda (x) x))
+                   (if (sa-inline-recorded? 'sample-test$probe) \"#t\" \"#f\"))")))
 (def lines (prof/sample-lines))
-(check "the hottest line is in the loop's fn"
-       (let [{:keys [file line fn]} (first lines)]
-         (and (str/ends-with? (str file) "sample_fixture.clj") (<= 3 line 7)
-              (= fn 'sample-fixture/spin)))
-       true)
+(let [{:keys [file line fn]} (first lines)
+      loop-body? (or patched-kernel? (= "1" (System/getenv "JOLT_REQUIRE_LOCKFREE_CHEZ")))]
+  (check (str "the hottest line is in the loop's " (if loop-body? "body" "fn") " (" line ")")
+         (and (str/ends-with? (str file) "sample_fixture.clj")
+              (if loop-body? (<= 4 line 6) (<= 3 line 7))
+              (= fn 'sample-fixture/spin))
+         true))
 
 ;; the stacks, root first, as collapsed lines
 (def folded (with-out-str (prof/write-folded *out*)))

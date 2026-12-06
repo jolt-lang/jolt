@@ -10,7 +10,8 @@
 # tree restored from a cache or patched by an earlier step is left alone.
 #
 # The patches change the C kernel and Scheme sources (s/7.ss, s/inspect.ss,
-# s/vfasl.ss, s/arm64.ss, s/x86_64.ss, s/syntax.ss, s/cp0.ss), so the kernel and boot files must come
+# s/vfasl.ss, s/arm64.ss, s/x86_64.ss, s/syntax.ss, s/cp0.ss, s/cpnanopass.ss,
+# s/np-languages.ss), so the kernel and boot files must come
 # from the same patched build, which configure + make + install from one tree
 # guarantees. A jolt built against a stock Chez (Homebrew, a distro) still
 # works; it just pays the stock price for collect-safe foreign calls (see the
