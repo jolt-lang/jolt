@@ -20,13 +20,22 @@ mode="${1:-}"
 case "$mode" in ""|--if-stale|--stage0) ;; *) echo "usage: remint.sh [--if-stale|--stage0]" >&2; exit 2 ;; esac
 
 stamp="$(seed_inputs_hash)"
-if [ "$mode" = --if-stale ] && seed_present && [ -f "$SEED_STAMP" ] \
-   && [ "$(cat "$SEED_STAMP")" = "$stamp" ]; then
-  exit 0
-fi
+fresh() {
+  [ "$mode" = --if-stale ] && seed_present && [ -f "$SEED_STAMP" ] \
+    && [ "$(cat "$SEED_STAMP")" = "$stamp" ]
+}
+fresh && exit 0
+
+# One mint at a time: make runs `seed` and gambit-seed-fresh (which calls this
+# itself) side by side under -j, and two mints fetch stage0 into the same
+# files and install over each other. Whoever waited re-checks, since the mint
+# it waited on is usually the one it wanted.
+tmp=
+seed_lock
+trap 'rm -rf "$tmp"; seed_unlock' EXIT
+fresh && exit 0
 
 tmp="$(seed_workdir)"
-trap 'rm -rf "$tmp"' EXIT
 
 if seed_present && [ "$mode" != --stage0 ]; then
   from="the current seed"

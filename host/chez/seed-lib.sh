@@ -40,6 +40,33 @@ seed_workdir() {
   mktemp -d .cache/seed-work.XXXXXX
 }
 
+# seed_lock / seed_unlock: a lock on minting, a directory holding the owner's
+# pid. A lock whose owner is gone (killed mid-mint) is taken over.
+SEED_LOCK=.cache/seed.lock
+seed_lock() {
+  mkdir -p .cache
+  waited=0
+  until mkdir "$SEED_LOCK" 2>/dev/null; do
+    owner="$(cat "$SEED_LOCK/pid" 2>/dev/null || true)"
+    if [ -n "$owner" ] && ! kill -0 "$owner" 2>/dev/null; then
+      rm -rf "$SEED_LOCK"
+      continue
+    fi
+    [ "$waited" -eq 0 ] && echo "seed: waiting for another mint (pid ${owner:-?})" >&2
+    waited=$((waited + 1))
+    if [ "$waited" -gt 1800 ]; then
+      echo "seed: gave up after 30 min waiting on $SEED_LOCK" >&2
+      return 1
+    fi
+    sleep 1
+  done
+  echo $$ > "$SEED_LOCK/pid"
+}
+seed_unlock() {
+  [ "$(cat "$SEED_LOCK/pid" 2>/dev/null)" = "$$" ] && rm -rf "$SEED_LOCK"
+  return 0
+}
+
 seed_present() {
   [ -f "$SEED_DIR/prelude.ss" ] && [ -f "$SEED_DIR/image.ss" ]
 }
@@ -78,14 +105,14 @@ seed_stage0_dir() {
       [ -f "$dir/$f.ss" ] && continue
       echo "seed: fetching stage0 $f.ss from $STAGE0_URL" >&2
       if command -v curl >/dev/null 2>&1; then
-        curl -fsSL --retry 3 -o "$dir/$f.ss.part" "$STAGE0_URL/$f.ss" || { rm -f "$dir/$f.ss.part"; return 1; }
+        curl -fsSL --retry 3 -o "$dir/$f.ss.part.$$" "$STAGE0_URL/$f.ss" || { rm -f "$dir/$f.ss.part.$$"; return 1; }
       elif command -v wget >/dev/null 2>&1; then
-        wget -q -O "$dir/$f.ss.part" "$STAGE0_URL/$f.ss" || { rm -f "$dir/$f.ss.part"; return 1; }
+        wget -q -O "$dir/$f.ss.part.$$" "$STAGE0_URL/$f.ss" || { rm -f "$dir/$f.ss.part.$$"; return 1; }
       else
         echo "seed: need curl or wget to fetch stage0, or JOLT_STAGE0_DIR naming a directory that holds it" >&2
         return 1
       fi
-      mv "$dir/$f.ss.part" "$dir/$f.ss"
+      mv "$dir/$f.ss.part.$$" "$dir/$f.ss"
     done
   fi
   for f in prelude image; do
