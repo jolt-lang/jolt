@@ -116,6 +116,29 @@
      (let ((k jch-known-cache)) (when k (jch-known-add! k name supers)))
      (let ((j jch-jvm-name-cache)) (when j (jch-jvm-name-add! j name)))
      (let ((sf jch-simple->fqn-cache)) (when sf (jch-simple->fqn-add! sf name supers))))))
+;; How many rows name each class as a direct super, kept in step with
+;; jvm-class-parents at its three write sites (all under jch-cache-mutex). A name
+;; is in the graph while it is a row or some row names it, which is all a
+;; rebuild of the name tables looks at, so a register that drops a super can
+;; ask this whether the name is still there instead of rebuilding from the
+;; whole graph. Every defrecord drops one -- its deftype half registered the
+;; row as an IType -- and the rebuild that cost made defining records
+;; quadratic in the number of classes.
+(define jch-super-refs (make-hashtable string-hash string=?))
+(define (jch-super-refs-adjust!/locked supers delta)
+  (for-each (lambda (s)
+              (let ((n (fx+ (hashtable-ref jch-super-refs s 0) delta)))
+                (if (fx>? n 0)
+                    (hashtable-set! jch-super-refs s n)
+                    (hashtable-delete! jch-super-refs s))))
+            supers))
+(define (jch-row-set!/locked name supers)
+  (jch-super-refs-adjust!/locked (hashtable-ref jvm-class-parents name '()) -1)
+  (hashtable-set! jvm-class-parents name supers)
+  (jch-super-refs-adjust!/locked supers 1))
+(define (jch-name-live?/locked n)
+  (or (hashtable-contains? jvm-class-parents n)
+      (hashtable-contains? jch-super-refs n)))
 (define (jch-drop-name-caches!/locked)
   (let ((sf (jch-rebuild-simple->fqn/locked)))
     (jch-name-write!/locked
@@ -151,11 +174,11 @@
   ;; and the second write would drop the first's.
   (jolt-with-mutex jch-cache-mutex
     (let ((cur (hashtable-ref jvm-class-parents name '())))
-      (hashtable-set! jvm-class-parents name
-                      (let add ((ss supers) (acc cur))
-                        (cond ((null? ss) acc)
-                              ((member (car ss) acc) (add (cdr ss) acc))
-                              (else (add (cdr ss) (append acc (list (car ss)))))))))
+      (jch-row-set!/locked name
+                           (let add ((ss supers) (acc cur))
+                             (cond ((null? ss) acc)
+                                   ((member (car ss) acc) (add (cdr ss) acc))
+                                   (else (add (cdr ss) (append acc (list (car ss)))))))))
     ;; a union only adds names, so the name tables take them in place
     (jch-update-name-caches!/locked name supers)
     (jch-invalidate!/locked)))
@@ -171,7 +194,7 @@
   (let ((new? (jolt-with-mutex jch-cache-mutex
                 (and (not (hashtable-contains? jvm-class-parents name))
                      (begin
-                       (hashtable-set! jvm-class-parents name supers)
+                       (jch-row-set!/locked name supers)
                        (hashtable-delete! jch-closure-cache name)
                        (hashtable-delete! jch-tags-cache name)
                        (jch-update-name-caches!/locked name supers)
@@ -198,14 +221,15 @@
           (else '()))))
 
 ;; Replace a class's direct supers outright (defrecord re-declares the row its
-;; deftype half registered). The name tables take the row in place when it keeps
-;; every super the old one had; dropping one can leave a name no row mentions, so
-;; that drops the tables for a rebuild.
+;; deftype half registered). The name tables take the row in place unless a
+;; super it drops is left with no row naming it and no row of its own: only then
+;; would a rebuild from the graph differ from the tables with this row added, so
+;; only then are they dropped for a rebuild.
 (define (jch-set-supers! name supers)
   (jolt-with-mutex jch-cache-mutex
     (let ((old (hashtable-ref jvm-class-parents name '())))
-      (hashtable-set! jvm-class-parents name supers)
-      (if (for-all (lambda (s) (member s supers)) old)
+      (jch-row-set!/locked name supers)
+      (if (for-all (lambda (s) (or (member s supers) (jch-name-live?/locked s))) old)
           (jch-update-name-caches!/locked name supers)
           (jch-drop-name-caches!/locked)))
     (jch-invalidate!/locked))
