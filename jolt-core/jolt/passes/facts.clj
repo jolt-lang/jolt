@@ -732,19 +732,18 @@
   [facts path]
   (get (:uses facts) path))
 
-(defn single-uses
-  "Map each binder path that has exactly one use and is captured by no closure
-  to its sole use path, or nil when facts analysis was incomplete."
+(defn binder-uses
+  "Map each binder path captured by no closure to the set of its use paths,
+  or nil when facts analysis was incomplete."
   [facts]
   (when (seq facts)
-    (let [counts (frequencies (vals (:uses facts)))
-          captured (into #{} (mapcat #(map :binding (vals (:captures %))))
+    (let [captured (into #{} (mapcat #(map :binding (vals (:captures %))))
                          (vals (:closures facts)))]
-      (into {} (keep (fn [[use-path binder]]
-                       (when (and (= 1 (get counts binder))
-                                  (not (contains? captured binder)))
-                         [binder use-path])))
-            (:uses facts)))))
+      (reduce (fn [acc [use-path binder]]
+                (if (contains? captured binder)
+                  acc
+                  (update acc binder (fnil conj #{}) use-path)))
+              {} (:uses facts)))))
 
 (defn- unresolved-origin? [facts origin]
   (or (= :loop-slot (:kind origin))

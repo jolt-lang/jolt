@@ -1953,7 +1953,7 @@
     "(fn [e events] (-> e (assoc :a 1) (update :b (fn [v] (if (number? v) (inc v) (throw (ex-info \"upd\" {}))))) (assoc :c (do (swap! events conj :c) 3))))"
     "(fn [e events] (-> e (assoc :a 9) (update :b (fn [v] (swap! events conj [(get e :a) v]) 0)) (dissoc :y)))"
     "(fn [e events] (-> e (dissoc :a) (dissoc :b) (dissoc :m) (update :q (fn [v] (swap! events conj v) v))))"))
-(define (chain-run shape)
+(define (chain-run shape . receivers)
   (ev (string-append
         "(let [f " shape "]
            (mapv (fn [e]
@@ -1965,7 +1965,7 @@
                                           (identical? r e) (meta r)]))
                                      (catch Throwable t [:threw (class t) (ex-message t)]))]
                      [answer @events]))
-                 " chain-receivers "))")))
+                 " (if (null? receivers) chain-receivers (car receivers)) "))")))
 (for-each
   (lambda (shape)
     (set-optimize! #t) (set-direct-link-flag! #t)
@@ -2118,10 +2118,6 @@
      "(fn [m] (let [a (assoc m :a 1)] (loop [i 0 acc a] (if (< i 1) (recur (inc i) (assoc acc :b i)) acc))))")
     ("a let chain does not cross a nested let"
      "(fn [m] (let [a (assoc m :a 1)] (let [b (assoc a :b 2)] b)))")
-    ("an update in a later let slot does not fuse with an earlier binding"
-     "(fn [m] (let [a (assoc m :a 1)] (update a :b inc)))")
-    ("two updates in separate let slots do not fuse"
-     "(fn [m] (let [a (update m :a inc)] (update a :b inc)))")
     ("a repeated key across let keeps the steps apart"
      "(fn [m] (let [a (assoc m :a 1)] (assoc a :a 2)))")
     ("a lone dissoc and assoc across let saves no copy"
@@ -2209,15 +2205,15 @@
            (e (chain-code src)))
       (and (= 1 (count-occ e "(jolt-edit-chain-safe? "))
            (clj= (ev (string-append "(" src " {:a 0 :z 0})")) (ev "{:z 0 :a 1 :b 2 :c 3}")))))
-(let* ((single-uses (var-deref "jolt.passes.facts" "single-uses"))
+(let* ((binder-uses (var-deref "jolt.passes.facts" "binder-uses"))
        (f (facts-for "(fn* ([m] (let* [a (assoc m :a 1) b (assoc a :b 2) c (assoc m :c 3) f (fn* ([] c))] [b b f])))"))
-       (su (jolt-invoke1 single-uses f)))
-  (ok "facts/single-uses maps sole uncaptured uses and excludes multi-use and captured binders"
-      (and (clj= (jolt-get su (ir-path '(arities 0 body bindings 0 0)) jolt-nil)
-                 (ir-path '(arities 0 body bindings 1 1 args 0)))
-           (jolt-nil? (jolt-get su (ir-path '(arities 0 body bindings 1 0)) jolt-nil))
-           (jolt-nil? (jolt-get su (ir-path '(arities 0 body bindings 2 0)) jolt-nil))
-           (jolt-nil? (jolt-invoke1 single-uses (jolt-hash-map))))))
+       (bu (jolt-invoke1 binder-uses f)))
+  (ok "facts/binder-uses maps uncaptured binders to their use paths and drops captured ones"
+      (and (clj= (jolt-get bu (ir-path '(arities 0 body bindings 0 0)) jolt-nil)
+                 (jolt-hash-set (ir-path '(arities 0 body bindings 1 1 args 0))))
+           (= 2 (jolt-count (jolt-get bu (ir-path '(arities 0 body bindings 1 0)) jolt-nil)))
+           (jolt-nil? (jolt-get bu (ir-path '(arities 0 body bindings 2 0)) jolt-nil))
+           (jolt-nil? (jolt-invoke1 binder-uses (jolt-hash-map))))))
 (ok "a let-threaded mixed chain honors with-redefs on update at entry"
     (ev "(let [edit (fn [m] (let [a (update m :b inc) b (assoc a :a 1)] (dissoc b :c)))
                seen (atom [])
@@ -2272,6 +2268,149 @@
     (eq? #t (ev "(let [f (fn [e] (let [a (assoc e :a 1)] (assoc a :b 2)))
                        m {:a 1 :b 2}]
                    (identical? m (f m)))")))
+
+;; --- later-slot updates and same-key updates (jolt.passes.edit-chains) -------
+;; A later let slot's update reads update's root where its slot runs; the
+;; chain fuses through it. Updates of one key thread its value and land as
+;; one assoc; a local key is tested at entry with jolt-edit-slot-safe?.
+(set-optimize! #t) (set-direct-link-flag! #t)
+(let ((later (chain-code "(fn [m] (let [a (assoc m :a 1)] (update a :b inc)))"))
+      (both (chain-code "(fn [m] (let [a (update m :a inc)] (update a :b inc)))"))
+      (same (chain-code "(fn [m] (-> m (update :a inc) (update :a inc)))"))
+      (penpot (chain-code "(fn [result head approx segment skip? close?]
+                             (cond-> result (not skip?) (update head conj approx) close? (update head conj segment)))")))
+  (ok "a later let slot's update fuses and reads the root at its slot"
+      (and (= 1 (count-occ later "(jolt-edit-chain-safe? ")) (= 1 (count-occ later "(jolt-update-root? "))
+           (has? later "(jolt-assoc ")))
+  (ok "updates in two let slots read the root at entry and at the later slot"
+      (and (= 1 (count-occ both "(jolt-edit-chain-safe? ")) (= 2 (count-occ both "(jolt-update-root? "))))
+  (ok "updates of one literal key land as one assoc"
+      (and (= 1 (count-occ same "(jolt-edit-chain-safe? ")) (has? same "(jolt-edit-fresh ")
+           (= 1 (count-occ same "(jolt-assoc3 ")) (= 2 (count-occ same "(jolt-n-inc "))))
+  (ok "cond-> updates of one local key test the slot and land once"
+      (and (= 1 (count-occ penpot "(jolt-edit-slot-safe? ")) (has? penpot "(jolt-assoc-when ")
+           (has? penpot "(jolt-edit-fresh "))))
+(for-each
+  (lambda (case)
+    (ok (car case) (not (has? (chain-code (cadr case)) "jolt-edit-"))))
+  '(("a local key rebound between let slots keeps the steps apart"
+     "(fn [m k] (let [a (update m k inc) k :z] (update a k inc)))")
+    ("a local key beside a literal key keeps the steps apart"
+     "(fn [m k] (-> m (update k inc) (update :a inc)))")
+    ("two local keys keep the steps apart"
+     "(fn [m j k] (-> m (update j inc) (update k inc)))")
+    ("an update and a dissoc of one key keep the steps apart"
+     "(fn [m] (-> m (update :a inc) (dissoc :a) (update :a inc)))")
+    ("an assoc of a local key keeps the steps apart"
+     "(fn [m k] (-> m (assoc k 1) (assoc k 2)))")))
+(define same-key-receivers
+  (string-append "(into " chain-receivers " [[] [1 2 3] [[1] [2]] (with-meta [0 0] {:v 1}) (subvec [1 2 3] 1)])"))
+(define same-key-shapes
+  '("(fn [e events] (-> e (update :a (fnil inc 0)) (update :a (fn [v] (swap! events conj [:a v]) (* 2 v)))))"
+    "(fn [e events] (-> e (update :a (fnil inc 0)) (update :a dec)))"
+    "(fn [e events] (-> e (update :a (constantly 1)) (update :a (constantly nil))))"
+    "(fn [e events] (-> e (update :a (fnil inc 0)) (update :b (fnil inc 0)) (update :a (fn [v] (swap! events conj (get e :b)) v))))"
+    "(fn [e events] (let [k (if (vector? e) 1 :a)] (-> e (update k (fn [v] (swap! events conj [:u1 v]) (if (number? v) (inc v) 1))) (update k (fn [v] (swap! events conj [:u2 v]) v)))))"
+    "(fn [e events] (let [k (cond (vector? e) (count e) (map? e) :a :else 0)] (-> e (update k (fnil inc 0)) (update k (fn [v] (swap! events conj v) v)))))"
+    "(fn [e events] (let [k (if (vector? e) 5 \"s\")] (-> e (update k (fn [v] (swap! events conj :u1) v)) (update k (fn [v] (swap! events conj :u2) v)))))"
+    "(fn [e events] (let [k (if (vector? e) 0 :a)] (cond-> e (do (swap! events conj :t1) true) (update k (fnil conj []) (do (swap! events conj :v1) 1)) (map? e) (update k (fnil conj []) 2))))"
+    "(fn [e events] (let [k (if (vector? e) 0 :a)] (cond-> e false (update k (fnil conj []) 1) (do (swap! events conj :t2) true) (update k (fnil conj []) 2) nil (update k inc))))"
+    "(fn [e events] (cond-> e (some? e) (assoc :x 1) (do (swap! events conj :t) true) (update :b (fnil inc 0)) true (update :c (fn [v] (swap! events conj [:c v]) v))))"
+    "(fn [e events] (let [a (assoc e :a (do (swap! events conj :a) 1)) b (update a :b (fnil inc 0)) c (assoc b :c (count @events))] (update c :b (fn [v] (swap! events conj v) v))))"))
+(for-each
+  (lambda (shape)
+    (set-optimize! #t) (set-direct-link-flag! #t)
+    (let ((fused (chain-run shape same-key-receivers)))
+      (set-optimize! #f) (set-direct-link-flag! #f)
+      (let ((plain (chain-run shape same-key-receivers)))
+        (unless (clj= fused plain)
+          (printf "  fused: ~a\n  plain: ~a\n" (jolt-pr-str fused) (jolt-pr-str plain)))
+        (ok (string-append "a fused same-key or later-slot chain matches the original: " shape) (clj= fused plain)))))
+  same-key-shapes)
+(set-optimize! #t) (set-direct-link-flag! #t)
+(ok "a later cond-> clause applies the update root an earlier clause installed"
+    (ev "(let [original (var-get #'clojure.core/update)
+               seen (atom [])
+               other (fn [m k f & args] (swap! seen conj k) (apply original m k f args))
+               edit (fn [m] (cond-> m true (assoc :x 1)
+                                      (do (alter-var-root #'clojure.core/update (constantly other)) true) (update :b inc)
+                                      true (assoc :y 2)))]
+           (try
+             (and (= {:x 1 :b 2 :y 2} (edit {:b 1})) (= [:b] @seen))
+             (finally (alter-var-root #'clojure.core/update (constantly original)))))"))
+(ok "an update that changes a key and one that restores it still copy the map"
+    (eq? #f (ev "(let [m {:a 1 :b 2}] (identical? m (-> m (update :a inc) (update :a dec))))")))
+
+;; --- cond-> chains (jolt.passes.edit-chains) -------------------------------
+;; cond-> threads one local through (if test (edit g ...) g) slots. The clause
+;; edits fuse like a let-threaded chain, each behind its test's flag.
+(set-optimize! #t) (set-direct-link-flag! #t)
+(let ((literal (chain-code "(fn [f s] (cond-> {} f (assoc :filter f) s (assoc :order-specs s)))"))
+      (param (chain-code "(fn [m a b] (cond-> m a (assoc :x a) b (assoc :y b)))"))
+      (updated (chain-code "(fn [m a b] (cond-> m a (update :x inc) b (assoc :y b)))"))
+      (dropped (chain-code "(fn [m a b c] (cond-> m a (dissoc :x) b (dissoc :y) c (dissoc :z)))"))
+      (long (chain-code "(fn [m a] (cond-> {} a (assoc :a 1) a (assoc :b 2) a (assoc :c 3) a (assoc :d 4) a (assoc :e 5)))")))
+  (ok "a cond-> chain on a map literal is one assoc-when with no test"
+      (and (= 1 (count-occ literal "(jolt-assoc-when ")) (not (has? literal "jolt-edit-chain-safe?"))
+           (not (has? literal "jolt-assoc3"))))
+  (ok "a cond-> chain on a parameter tests it once and keeps a per-clause miss lane"
+      (and (= 1 (count-occ param "(jolt-edit-chain-safe? ")) (has? param "(jolt-assoc-when ")
+           (has? param "(jolt-assoc3 ")))
+  (ok "a cond-> chain whose first clause updates tests update's root"
+      (and (has? updated "(jolt-update-root? ") (has? updated "(jolt-assoc-when ")))
+  (ok "a cond-> dissoc chain is one dissoc-when"
+      (= 1 (count-occ dropped "(jolt-dissoc-when ")))
+  (ok "a long cond-> chain groups by four"
+      (= 2 (count-occ long "(jolt-assoc-when "))))
+(for-each
+  (lambda (case)
+    (ok (car case) (not (has? (chain-code (cadr case)) "-when "))))
+  '(("one cond-> clause is not a chain" "(fn [m a] (cond-> m a (assoc :a 1)))")
+    ("a repeated cond-> key keeps the clauses apart" "(fn [m a b] (cond-> m a (assoc :a 1) b (assoc :a 2)))")
+    ("a computed cond-> key keeps the clauses apart" "(fn [m k a b] (cond-> m a (assoc k 1) b (assoc :b 2)))")
+    ("an update and a dissoc save no copy" "(fn [m a b] (cond-> m a (update :x inc) b (dissoc :y)))")
+    ("a test that reads the threaded map keeps the clauses apart"
+     "(fn [m a] (let [g m g (if a (assoc g :a 1) g)] (if (:a g) (assoc g :b 2) g)))")
+    ("an else branch that is not the threaded map keeps the clauses apart"
+     "(fn [m n a b] (let [g (if a (assoc m :a 1) n)] (if b (assoc g :b 2) g)))")))
+(define cond-chain-shapes
+  '("(fn [e events] (cond-> e (map? e) (assoc :a (do (swap! events conj :a) 1)) (do (swap! events conj :t2) true) (assoc :b (do (swap! events conj [:b (get e :a)]) 2))))"
+    "(fn [e events] (cond-> e (do (swap! events conj :t1) false) (assoc :a 1) (some? e) (assoc :b 2) nil (assoc :c (do (swap! events conj :c) 3))))"
+    "(fn [e events] (cond-> e (do (swap! events conj :t) true) (update :a (fn [v] (swap! events conj [:a v]) [v])) (map? e) (assoc :b 2)))"
+    "(fn [e events] (cond-> e (do (swap! events conj :t) (map? e)) (update :a (fnil inc 0)) (some? e) (assoc :b (do (swap! events conj :b) 2)) false (assoc :c 3)))"
+    "(fn [e events] (cond-> e true (dissoc :a) (map? e) (dissoc :b) (do (swap! events conj :t) true) (dissoc :z)))"
+    "(fn [e events] (cond-> e (map? e) (-> (assoc :a 1) (assoc :b (do (swap! events conj :b) 2))) (number? (:a e)) (assoc :c 3) false (assoc :d 4)))"
+    "(fn [e events] (cond-> e true (assoc :a 1) (if (map? e) true (throw (ex-info \"t\" {}))) (assoc :b 2)))"
+    "(fn [e events] (cond-> e true (assoc :a 1) true (assoc :b (if (map? e) 2 (throw (ex-info \"v\" {}))))))"
+    "(fn [e events] (cond-> e (some? e) (assoc :a 1) (do (swap! events conj :t) true) (dissoc :b) (map? e) (assoc :c 3) true (dissoc :d :a)))"
+    "(fn [e events] (cond-> e (map? e) (assoc :a 1) true (update :b (fnil inc 0)) true (assoc :c 3) (do (swap! events conj :t) true) (assoc :d 4)))"
+    "(fn [e events] (cond-> e (nil? e) (assoc :a 1) (vector? e) (assoc :b 2) (string? e) (assoc :c 3) (number? e) (assoc :d 4) (map? e) (assoc :e 5) true (assoc :f (count @events))))"
+    "(fn [e events] [(cond-> {:z 0} (map? e) (assoc :a e) (do (swap! events conj :t) (vector? e)) (assoc :b 2) (nil? e) (assoc :c 3))
+                    (cond-> {} (map? e) (assoc :a 1) (nil? e) (assoc :b 2) true (assoc :c 3) (vector? e) (assoc :d 4) (string? e) (assoc :e 5) true (assoc :f (count @events)))])"))
+(for-each
+  (lambda (shape)
+    (set-optimize! #t) (set-direct-link-flag! #t)
+    (let ((fused (chain-run shape)))
+      (set-optimize! #f) (set-direct-link-flag! #f)
+      (let ((plain (chain-run shape)))
+        (unless (clj= fused plain)
+          (printf "  fused: ~a\n  plain: ~a\n" (jolt-pr-str fused) (jolt-pr-str plain)))
+        (ok (string-append "a fused cond-> chain matches the original: " shape) (clj= fused plain)))))
+  cond-chain-shapes)
+(set-optimize! #t) (set-direct-link-flag! #t)
+(ok "a cond-> chain whose every clause is skipped returns its receiver"
+    (eq? #t (ev "(let [f (fn [e a] (cond-> e a (assoc :a 1) a (assoc :b 2)))
+                       m {:z 1}]
+                   (identical? m (f m false)))")))
+(ok "a cond-> chain reads update's root after the first clause's test"
+    (ev "(let [original (var-get #'clojure.core/update)
+               seen (atom [])
+               other (fn [m k f & args] (swap! seen conj k) (apply original m k f args))
+               edit (fn [m] (cond-> m (do (alter-var-root #'clojure.core/update (constantly other)) true) (update :a inc)
+                                      true (assoc :b 2)))]
+           (try
+             (and (= {:a 2 :b 2} (edit {:a 1})) (= [:a] @seen))
+             (finally (alter-var-root #'clojure.core/update (constantly original)))))"))
 
 (set-optimize! #f)
 (set-direct-link-flag! #f)

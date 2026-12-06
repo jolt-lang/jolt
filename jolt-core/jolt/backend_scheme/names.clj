@@ -252,6 +252,10 @@
                   ;; jolt.passes.edit-chains' entry guards
                   "jolt-edit-chain-safe?" "jolt-edit-key-safe?" "jolt-assoc-in-root?"
                   "jolt-update-root?"
+                  ;; ... and the edits of its fused cond-> chains
+                  "jolt-assoc-when" "jolt-dissoc-when"
+                  ;; ... and of its same-key update chains
+                  "jolt-edit-slot-safe?" "jolt-edit-fresh"
                   ;; The guarded into/filter/map lowering keeps these runtime
                   ;; entries visible even when a user local has the same name.
                   "pvec-ent" "jolt-vector-filter-map-comp" "jolt-vector-filter-map" "td-filter" "td-map"

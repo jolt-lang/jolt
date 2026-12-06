@@ -2697,6 +2697,42 @@
             (%mk-pmap (pmap-root r) (pmap-cnt r) 0 mt)))
       (meta-carry coll (jolt-assoc1 coll k v))))
 
+;; The edits of a fused cond-> chain (jolt.passes.edit-chains), each behind
+;; its clause's test: (jolt-assoc-when m t1 k1 v1 ...) and (jolt-dissoc-when
+;; m t1 k1 ...), one to four of them, each t a Scheme boolean. The edits whose
+;; test held go, in source order, to the one-edit entry when there is one of
+;; them, else to the fixed arity of jolt-assoc or jolt-dissoc that takes them
+;; all, so the answer is the one those give. None held answers m itself, as
+;; the chain whose every clause was skipped does. (n ...) counts the edits
+;; kept so far, one * each.
+(define-syntax edit-when
+  (syntax-rules ()
+    ((_ f f1 m () ()) m)
+    ((_ f f1 m (acc ...) (n)) (f1 m acc ...))
+    ((_ f f1 m (acc ...) (n ...)) (f m acc ...))
+    ((_ f f1 m (acc ...) (n ...) (t x ...) rest ...)
+     (if t
+         (edit-when f f1 m (acc ... x ...) (n ... *) rest ...)
+         (edit-when f f1 m (acc ...) (n ...) rest ...)))))
+(define jolt-assoc-when
+  (case-lambda
+    ((m t1 k1 v1 t2 k2 v2)
+     (edit-when jolt-assoc jolt-assoc3 m () () (t1 k1 v1) (t2 k2 v2)))
+    ((m t1 k1 v1 t2 k2 v2 t3 k3 v3)
+     (edit-when jolt-assoc jolt-assoc3 m () () (t1 k1 v1) (t2 k2 v2) (t3 k3 v3)))
+    ((m t1 k1 v1 t2 k2 v2 t3 k3 v3 t4 k4 v4)
+     (edit-when jolt-assoc jolt-assoc3 m () () (t1 k1 v1) (t2 k2 v2) (t3 k3 v3) (t4 k4 v4)))
+    ((m t1 k1 v1) (if t1 (jolt-assoc3 m k1 v1) m))))
+(define jolt-dissoc-when
+  (case-lambda
+    ((m t1 k1 t2 k2)
+     (edit-when jolt-dissoc jolt-dissoc2 m () () (t1 k1) (t2 k2)))
+    ((m t1 k1 t2 k2 t3 k3)
+     (edit-when jolt-dissoc jolt-dissoc2 m () () (t1 k1) (t2 k2) (t3 k3)))
+    ((m t1 k1 t2 k2 t3 k3 t4 k4)
+     (edit-when jolt-dissoc jolt-dissoc2 m () () (t1 k1) (t2 k2) (t3 k3) (t4 k4)))
+    ((m t1 k1) (if t1 (jolt-dissoc2 m k1) m))))
+
 ;; Single-descent persistent associative update at key K:
 ;; binds OLD-VAR to the current value at K (or jolt-nil if absent), evaluates
 ;; COMPUTE-EXPR to obtain the new value, and writes it back in one array scan
@@ -2809,6 +2845,24 @@
   (or (jolt-nil? m)
       (and (pmap? m) (not (hnode? (pmap-root m)))
            (fx<=? (fx+ (pmap-cnt m) n) (if kw? array-map-limit-kw array-map-limit)))))
+
+;; The entry test of a fused chain of updates of one local key k (jolt.passes.
+;; edit-chains): reading and assoc'ing k runs no user code and cannot throw.
+;; m is nil or a map that takes k (jolt-edit-key-safe?, below), or a vector
+;; and k an index in [0, count] (assoc at count appends, and then the next
+;; update reads the value it appended).
+(define (jolt-edit-slot-safe? m k)
+  (or (and (pvec? m) (fixnum? k) (fx>=? k 0) (fx<=? k (pvec-cnt m)))
+      (jolt-edit-key-safe? m k 1)))
+
+;; A fused chain that updated one key more than once assoc's its last value
+;; once. When that is the value the key began with, the assoc answers m
+;; itself, but the chain copied m if a step between changed the value: then
+;; answer a copy, as the chain does. Only a map's assoc answers its receiver.
+(define (jolt-edit-fresh r m changed?)
+  (if (and changed? (eq? r m) (pmap? m))
+      (%mk-pmap (pmap-root m) (pmap-cnt m) 0 (pmap-meta m))
+      r))
 
 ;; Whether a hash-mode lookup or insert of a key hashing to h compares with,
 ;; or rehashes beside, only stable stored keys. A bucket is compared whole

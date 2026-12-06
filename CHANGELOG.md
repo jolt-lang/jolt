@@ -5,6 +5,27 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **`cond->` map edits land in one copy** (#1832). The clauses of a
+  `cond->` over a map literal or an existing map that `assoc`, `update` or
+  `dissoc` literal keys now make a single copy of the map, whichever
+  clauses run, instead of one per clause that runs. A builder with four
+  clauses that all run takes 127 ns instead of 237, and one with two takes
+  117 instead of 151. A clause that is skipped still costs nothing, and
+  tests, values and updaters run in the same order as before.
+
+- **Repeated `update`s of one key fuse too.** `(-> m (update :k f)
+  (update :k g))`, and the same in `cond->` or a `let`, read the key once
+  and `assoc` once. The key can be a local, and the receiver a vector it
+  indexes. penpot's `(cond-> v p (update i conj a) q (update i conj b))`
+  takes 234 ns instead of 312. An `update` in a later `let` or `cond->`
+  slot no longer ends a fused chain, which takes a three-clause
+  bookkeeping `cond->` from 237 ns to 157. `bench/cond_edits.clj`
+  measures these shapes.
+
 ## [0.8.34] - 2026-12-06
 
 The zip filesystem, `java.util.Scanner`, `FileChannel.map` and `WatchService`
