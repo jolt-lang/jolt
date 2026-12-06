@@ -801,6 +801,8 @@
                    ;; capture (aot-capture-load) and so already redirected.
                    (jolt-aot-capture (and (equal? path (jolt-aot-capture-file))
                                           (jolt-aot-capture)))
+                   (jolt-aot-tier0-tee (and (equal? path (jolt-aot-capture-file))
+                                            (jolt-aot-tier0-tee)))
                    (jolt-load-wrap #f))
       (ldr-with-file-vars path
         (lambda ()
@@ -2067,7 +2069,80 @@
 (define (aot-capture-load file src)
   (ldr-need-compiler! file)
   (let ((cap (open-output-string)))
-    (parameterize ((jolt-aot-capture cap) (jolt-aot-capture-file file))
+    (parameterize ((jolt-aot-capture cap)
+                   (jolt-aot-capture-file file)
+                   (jolt-aot-tier0-tee #f))
+      (load-jolt-file* file src)
+      (get-output-string cap))))
+
+;; --- Tier-0 AOT cache integration (jolt-74) ----------------------------------
+;; Only active when JOLT_TIER0=1 on ordinary AOT namespace cache misses (never
+;; clojure.core/compile, jolt build pass 1, direct-linking, profile/debug, or
+;; jolt.loader's call-with-capture). With JOLT_TIER0 off, cache behaviour and
+;; cache contents are unchanged.
+;;
+;; Single admission switch:
+;;   aot-tier0-default-admit = 2 (two-touch: miss #1 runs pure Tier-0 and writes
+;;     only a small versioned <obase>.seen marker; miss #2 runs Tier-0 + emit-only
+;;     tee to the AOT worker; run #3+ hits .so).
+;;   JOLT_AOT_ADMIT=1 selects immediate admission (miss #1 runs Tier-0 + emit-only
+;;     tee to the AOT worker; run #2+ hits .so).
+;;   JOLT_AOT_ADMIT=2 selects two-touch admission explicitly.
+(define aot-tier0-default-admit 2)
+(define aot-t0-enabled-fn 'unset)
+(define (aot-tier0-enabled?)
+  (when (eq? aot-t0-enabled-fn 'unset)
+    (let ((f (sa-baked-global 't0-enabled?)))
+      (set! aot-t0-enabled-fn (and (procedure? f) f))))
+  (and aot-t0-enabled-fn (aot-t0-enabled-fn) #t))
+(define (aot-tier0-admit-threshold)
+  (let ((e (getenv "JOLT_AOT_ADMIT")))
+    (if (and (string? e) (fx>? (string-length e) 0))
+        (let ((n (string->number e)))
+          (if (and (fixnum? n) (fx>=? n 1))
+              n
+              aot-tier0-default-admit))
+        aot-tier0-default-admit)))
+(define (aot-tier0-cache-mode?)
+  (and (aot-tier0-enabled?)
+       (not (ldr-build-aot-cache?))
+       (not (jolt-check-in-build))
+       (not (hc-compiler-direct-linking?))
+       (not (sa-profile-instrumenting?))
+       (not (jolt-debug-locals-instrumenting?))
+       (not (jolt-truthy? (guard (e (#t #f)) (var-deref "clojure.core" "*compile-files*"))))))
+(define (aot-seen-marker base) (string-append base ".seen"))
+(define (aot-seen-stamp own) (string-append "t0seen1 " own "\n"))
+;; Validate an on-disk .seen marker against this namespace's current own digest.
+;; A corrupt, truncated, or mismatched marker is removed best-effort and treated
+;; as unseen so the namespace runs pure Tier-0 and writes a clean marker.
+(define (aot-seen-valid? obase own)
+  (let ((p (aot-seen-marker obase)))
+    (if (not (file-exists? p))
+        #f
+        (let ((s (guard (e (else #f)) (read-file-string p))))
+          (if (and (string? s) (string=? s (aot-seen-stamp own)))
+              #t
+              (begin
+                (guard (e (else #f)) (delete-file p #f))
+                #f))))))
+(define (aot-write-seen! obase own)
+  (let ((p (aot-seen-marker obase)))
+    (guard (e (else #f)) (aot-mkdir-p (path-parent p)))
+    (aot-write-sidecar! p (lambda (out) (put-string out (aot-seen-stamp own))))))
+(define (aot-tier0-skip-admit? obase own)
+  (and (aot-tier0-cache-mode?)
+       (fx>=? (aot-tier0-admit-threshold) 2)
+       (not (aot-seen-valid? obase own))))
+;; Emit-only tee capture for Tier-0 cache admission: top-level forms execute on
+;; Tier-0 while compile-eval.ss tees Scheme emitted from the pre-analyzed IR into
+;; `cap` (zero in-process Chez eval/compile; punted forms still tee via compiler).
+(define (aot-capture-load-tier0 file src)
+  (ldr-need-compiler! file)
+  (let ((cap (open-output-string)))
+    (parameterize ((jolt-aot-capture cap)
+                   (jolt-aot-capture-file file)
+                   (jolt-aot-tier0-tee #t))
       (load-jolt-file* file src)
       (get-output-string cap))))
 ;; On a miss: run the capture load (which also evals the ns into the running
@@ -2251,7 +2326,9 @@
       (lambda ()
         (let ((captured (parameterize ((aot-dep-sink sink) (io-file-read-sink res-sink)
                                        (jolt-def-ordinal-sink stamps))
-                          (aot-capture-load file src))))
+                          (if (aot-tier0-cache-mode?)
+                              (aot-capture-load-tier0 file src)
+                              (aot-capture-load file src)))))
           (if (and (string? captured) (fx>? (string-length captured) 0))
               (let* ((deps (filter aot-cacheable-file (vector-ref sink 0)))
                      (res (vector-ref res-sink 0))
@@ -2550,9 +2627,17 @@
            (begin (aot-info (string-append "hit " name))
                   (parameterize ((aot-dep-sink #f) (io-file-read-sink #f))
                     (aot-safe-load-or-recompile name file source base assumed-now)))
-           (begin (aot-info (string-append "miss " name))
-                  (let ((ks (force source)))
-                    (ldr-wrapping (lambda () (aot-compile-and-cache name file (cdr ks) (car ks))))))))))
+           (if (aot-tier0-skip-admit? obase own)
+               (begin (aot-info (string-append "miss-seen " name))
+                      (let ((ks (force source)))
+                        (parameterize ((aot-dep-sink #f) (io-file-read-sink #f)
+                                       (jolt-aot-capture #f) (jolt-aot-tier0-tee #f))
+                          (ldr-wrapping (lambda () (load-jolt-file* file (cdr ks)))))
+                        ;; Written only after clean completion; a throw part-way admits nothing.
+                        (aot-write-seen! (aot-base-for-own name (car ks)) (car ks))))
+               (begin (aot-info (string-append "miss " name))
+                      (let ((ks (force source)))
+                        (ldr-wrapping (lambda () (aot-compile-and-cache name file (cdr ks) (car ks)))))))))))
     (else
      ;; a reload bypasses the cache, and whatever key this process read for the
      ;; namespace before may no longer describe its source
@@ -3839,13 +3924,14 @@
 (def-var! "jolt.host" "call-with-capture"
   (lambda (capture? thunk)
     (if (not (jolt-truthy? capture?))
-        (parameterize ((jolt-aot-capture #f) (aot-dep-sink #f) (io-file-read-sink #f))
+        (parameterize ((jolt-aot-capture #f) (jolt-aot-tier0-tee #f) (aot-dep-sink #f) (io-file-read-sink #f))
           (jolt-invoke0 thunk)
           (jolt-list jolt-nil (jolt-list) (jolt-list)))
         (let ((cap (open-output-string))
               (sink (aot-new-dep-sink))
               (reads (vector '())))
           (parameterize ((jolt-aot-capture cap)
+                         (jolt-aot-tier0-tee #f)
                          ;; a host file loaded while this compiles tees nothing
                          (jolt-aot-capture-file #f)
                          (aot-dep-sink sink)
@@ -3892,7 +3978,8 @@
     (let ((token (jolt-str-render-one token)))
       (aot-complete-reset! token)
       ;; the artifact sets each unit's line base as it replays them
-      (parameterize ((aot-dep-sink #f) (io-file-read-sink #f) (jolt-aot-capture #f))
+      (parameterize ((aot-dep-sink #f) (io-file-read-sink #f)
+                     (jolt-aot-capture #f) (jolt-aot-tier0-tee #f))
         (with-unit-line-base-frame (load (jolt-str-render-one so))))
       (let ((ok (aot-complete? token)))
         (aot-complete-reset! token)

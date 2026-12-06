@@ -43,6 +43,11 @@
 ;; namespace's artifact, because the artifact already re-runs the require that
 ;; pulls it in. See load-jolt-file* for what leaked before this existed.
 (define jolt-aot-capture-file (make-thread-parameter #f))
+;; When #t alongside jolt-aot-capture, Tier-0 executes top-level forms while
+;; compile-eval.ss emits Scheme text from the already-analyzed IR into the
+;; capture port (no in-process Chez eval/compile). Left #f for compiler-only
+;; capture paths (clojure.core/compile, jolt.loader, jolt build, build-jolt).
+(define jolt-aot-tier0-tee (make-thread-parameter #f))
 ;; A def that replaces a refer warns at analysis (host-contract.ss hc-intern!);
 ;; the captured Scheme carries the same line so a cached load prints it too.
 (set-hc-replacement-recorder!
@@ -1030,7 +1035,7 @@
                               (run0)))
                  run0)))
     (if cap
-        (parameterize ((jolt-aot-capture #f)) (run))
+        (parameterize ((jolt-aot-capture #f) (jolt-aot-tier0-tee #f)) (run))
         (run))))
 
 (define (ce-run-emitted scm form ns outer)
@@ -1073,7 +1078,18 @@
                   (let ((scm (parameterize ((ce-preanalyzed (box (vector form ns frame node ctx armed))))
                                (jolt-analyze-emit-form form ns))))
                     (ce-run-emitted scm form ns outer)))
-                (ce-run-thunk (jolt-aot-capture) thunk-or-punt)))))
+                (let ((cap (jolt-aot-capture)))
+                  ;; Emit-only tee for Tier-0 AOT cache admission: emit Scheme from
+                  ;; the pre-analyzed IR directly into `cap` without calling Chez
+                  ;; eval, then run the Tier-0 thunk. Reset frame slot 5 first so
+                  ;; emitted jfn$ literal names match Tier-0 and compiled runs.
+                  (when (and cap (jolt-aot-tier0-tee))
+                    (vector-set! frame 5 saved5)
+                    (let ((scm (parameterize ((ce-preanalyzed (box (vector form ns frame node ctx armed))))
+                                 (jolt-analyze-emit-form form ns))))
+                      (put-string cap scm)
+                      (newline cap)))
+                  (ce-run-thunk cap thunk-or-punt))))))
       (let ((scm (parameterize ((hc-probe-expansions probe))
                    (jolt-analyze-emit-form form ns))))
         (ce-run-emitted scm form ns outer))))

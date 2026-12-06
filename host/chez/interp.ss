@@ -310,7 +310,12 @@
     ((t0-compile-files?) 'compile-files)
     ((jolt-check-in-build) 'in-build)
     ((t0-build-aot-cache?) 'build-aot-cache)
-    ((jolt-aot-capture) 'aot-capture)
+    ;; AOT namespace cache miss #2 (or immediate tee under JOLT_AOT_ADMIT=1)
+    ;; runs Tier-0 with emit-only tee (`jolt-aot-tier0-tee` = #t). Other
+    ;; capture paths (clojure.core/compile, jolt.loader call-with-capture,
+    ;; build-jolt, explicit capture tests) keep `jolt-aot-tier0-tee` = #f
+    ;; and punt cleanly to the compiler.
+    ((and (jolt-aot-capture) (not (jolt-aot-tier0-tee))) 'aot-capture)
     ((not (eq? jolt-analyze-emit-form ce-default-analyze-emit-form)) 'emit-hook)
     ((t0-gambit-target?) 'gambit-target)
     ((or (not (procedure? t0-const-fold-fn))
