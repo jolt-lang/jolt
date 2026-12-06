@@ -4184,7 +4184,8 @@
 ;; What SCM compiles as: its datum with the deferral marks rewritten
 ;; (jolt-prepare-top-form), and whether jolt-eval-top-form would compile it.
 (define (formc-prepare scm traced? name)
-  (jolt-prepare-top-form (jolt-ce-scm-datum scm traced? name)))
+  (parameterize ((dfi-cache-key (cons traced? name)))
+    (jolt-prepare-top-form (jolt-ce-scm-datum scm traced? name))))
 (define (formc-datum scm traced? name)
   (let-values (((form compile?) (formc-prepare scm traced? name))) form))
 ;; Compile DATUM, prepared from SCM, to a fasl under the current settings
@@ -4240,6 +4241,59 @@
                       (set! formc-stores (+ formc-stores 1))
                       (formc-store! path hdr fasl)
                       (load-compiled-from-port (open-bytevector-input-port fasl))))))))))))
+;; --- deferred fn bodies --------------------------------------------------------
+;; A top-level (defn …) loads as glue (rt.ss jolt-eval-top-form): the def runs
+;; interpreted and its body, a deferred stand-in, compiles on the first call
+;; (deferred-fn-force!). That compile is most of what a defn costs, so it goes
+;; through the cache too, under the body's own text: (lambda (NAME…) BODY) as
+;; printed, with the trace mode, the compile settings and the marker table's
+;; name (a traced body's source objects name it) in the header, which a hit
+;; compares whole as the form entries' does. A body compiled once in a process
+;; runs through plain eval; one compiled again (a reload calling it) is
+;; compiled to a fasl here, stored, and run from it, so the next process loads
+;; it. Compiled here and not by the worker: a traced body's source objects are
+;; offsets into its form's text, which the body's own text cannot reproduce.
+(define formc-deferred-hits 0)
+(define formc-deferred-stores 0)
+(define (formc-deferred-header key form)
+  (string->utf8
+   (string-append "d " (if (car key) "t " "u ")
+                  (format "~s" (sa-compile-settings)) "
+"
+                  (let ((nm (cdr key))) (if (string? nm) nm "")) "
+"
+                  (format "~s" (if (annotation? form) (annotation-stripped form) (formc-strip form))))))
+;; FORM without annotations: (lambda NAMES BODY) is a fresh list over a BODY as
+;; read, which is annotated on the traced path.
+(define (formc-strip x)
+  (cond ((annotation? x) (annotation-stripped x))
+        ((pair? x) (cons (formc-strip (car x)) (formc-strip (cdr x))))
+        ((vector? x) (vector-map formc-strip x))
+        (else x)))
+(define (formc-deferred-compile code)
+  (let ((key (deferred-code-cache code)) (form (deferred-code-form code)))
+    (if (not (and key (formc-enabled?)))
+        (eval form (interaction-environment))
+        (let* ((hdr (formc-deferred-header key form))
+               (h (jolt-text-hash60 (utf8->string hdr)))
+               (path (string-append (aot-generation-dir) "/forms/"
+                                    (number->string (modulo h 256) 16) "/d"
+                                    (number->string h 36) "-"
+                                    (number->string (bytevector-length hdr) 36)))
+               (hit (formc-lookup path (lambda () hdr))))
+          (cond
+            (hit (set! formc-deferred-hits (+ formc-deferred-hits 1))
+                 (load-compiled-from-port hit))
+            ((not (formc-sighting! h)) (eval form (interaction-environment)))
+            (else
+             (let-values (((p get) (open-bytevector-output-port)))
+               (compile-to-port (list form) p)
+               (let ((fasl (get)))
+                 (set! formc-deferred-stores (+ formc-deferred-stores 1))
+                 (formc-store! path hdr fasl)
+                 (load-compiled-from-port (open-bytevector-input-port fasl))))))))))
+(jolt-deferred-compile-install! formc-deferred-compile)
+
 ;; A built app without the compiler has no compile-eval.ss and so no seam to
 ;; install into (probed by name, like jolt-compile-eval-form above).
 (let ((install (sa-baked-global 'jolt-ce-run-datum-install!)))

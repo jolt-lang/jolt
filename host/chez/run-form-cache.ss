@@ -9,12 +9,14 @@
 ;;      defined twice stops being a guarded-inline candidate, which changes its
 ;;      def's text once), loading the same text hits every compiled form,
 ;;      misses none, and behaves the same;
+;;   1b. a defn's deferred body, compiled on its first call, is stored when a
+;;      reload calls it again and loaded from the cache after that;
 ;;   2. editing one compiled form misses that form alone, and the edit takes
 ;;      effect;
 ;;   3. glue evaluated twice is not stored; an entry stored for different text
 ;;      (a forged header) is refused: a miss, the right result;
 ;;   4. traced: a reload hits, and a throw from cached code still resolves its
-;;      frames to the right source lines;
+;;      frames to the right source lines, deferred defn bodies included (4b);
 ;;   5. JOLT_FORM_CACHE=0 compiles without touching the cache;
 ;;   6. traced: lines inserted above the forms leave their text alone (lines are
 ;;      relative to the line each form starts on), so the moved forms still hit,
@@ -77,6 +79,23 @@
 (check! "1. a settled reload hits the compiled forms" (>= nunits 2) #t)
 (check! "1. and misses none" (cadr settled) 0)
 (check! "1. reload result" (jolt-pr-str (ev "(fc.a/total)")) v1)
+
+;; 1b. a defn loads as glue and compiles its body on the first call (a deferred
+;;     stand-in): that compile is cached under the body's text. Called after a
+;;     load, then again after a reload (stored), it loads from the cache after
+;;     the next one: f and total at least, and the result is the same.
+(define (deferred-round)
+  (jolt-load-string src1)
+  (let ((h0 formc-deferred-hits) (s0 formc-deferred-stores))
+    (let ((v (jolt-pr-str (ev "(fc.a/total)"))))
+      (list v (- formc-deferred-hits h0) (- formc-deferred-stores s0)))))
+(deferred-round)
+(define deferred-2 (deferred-round))
+(define deferred-3 (deferred-round))
+(check! "1b. reloads' calls stored their bodies" (>= formc-deferred-stores 2) #t)
+(check! "1b. the next reload's calls load them" (>= (cadr deferred-3) 2) #t)
+(check! "1b. and store nothing more" (caddr deferred-3) 0)
+(check! "1b. result from cached bodies" (car deferred-3) v1)
 
 ;; 2. one edited form misses alone and takes effect
 (define src2
@@ -152,6 +171,23 @@
          (or (jolt-eval-source-line (car (car rs)) (cdr (car rs))) (loop (cdr rs))))))
 (check! "4. the throw's innermost frame resolves to the call site, line 4"
         (innermost-line reg) 4)
+
+;; 4b. traced deferred bodies: called after two reloads they are stored, and
+;;     after the next the throw comes from cached bodies and still resolves to
+;;     line 4 (their source objects are the form text's offsets)
+(define (traced-round)
+  (jolt-load-string src3)
+  (let ((h0 formc-deferred-hits))
+    (let ((k (guard (e (#t (jolt-error-continuation e)))
+               (jolt-compile-eval "(fc.t/caller 1)" "fc.t"))))
+      (list (- formc-deferred-hits h0)
+            (innermost-line (filter (lambda (sp) (and (pair? sp) (jolt-eval-source-name? (car sp))))
+                                    (walk-source-pairs k)))))))
+(traced-round)
+(traced-round)
+(define traced-3 (traced-round))
+(check! "4b. traced bodies load from the cache" (>= (car traced-3) 2) #t)
+(check! "4b. and the throw still resolves to line 4" (cadr traced-3) 4)
 
 ;; 6. three lines inserted above the defs: the same texts, at new lines
 (define src3-shifted
