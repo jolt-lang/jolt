@@ -85,13 +85,15 @@
 
 (with-tier0 "1"
   (lambda ()
-    ;; trace-frames
+    ;; trace-frames: Tier-0 executes under traced mode without punting (jolt-70)
     (t0-stats-reset!)
     (dynamic-wind
       (lambda () (set-trace-frames! #t))
-      (lambda () (jolt-compile-eval "(+ 2 3)" "user"))
+      (lambda () (ok "trace-frames eval (+ 2 3) => 5" (equal? 5 (jolt-compile-eval "(+ 2 3)" "user"))))
       (lambda () (set-trace-frames! #f)))
-    (ok "punt predicate: trace-frames" (= 1 (reason-count (jolt-tier0-stats) 'trace-frames)))
+    (let ((s (jolt-tier0-stats)))
+      (ok "trace-frames does not punt" (= 0 (reason-count s 'trace-frames)))
+      (ok "trace-frames executes on Tier-0" (= 1 (stat-ref s 'executed))))
 
     ;; aot-capture
     (t0-stats-reset!)

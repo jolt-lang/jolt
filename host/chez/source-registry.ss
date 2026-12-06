@@ -153,7 +153,8 @@
   (or (hashtable-ref srcreg-plumbing-names nm #f)
       (and (fx>? (string-length nm) 0) (char=? (string-ref nm 0) #\$))
       (and (fx>=? (string-length nm) 5) (string=? (substring nm 0 5) "jolt-"))
-      (and (fx>=? (string-length nm) 4) (string=? (substring nm 0 4) "rdr-"))))
+      (and (fx>=? (string-length nm) 4) (string=? (substring nm 0 4) "rdr-"))
+      (and (fx>=? (string-length nm) 3) (string=? (substring nm 0 3) "t0-"))))
 
 ;; An inspector message that may return ZERO values (e.g. 'source-path when a
 ;; frame carries no source) — read it as one value or #f. `guard` alone cannot
@@ -459,6 +460,11 @@
           (d (jolt-dbg-locals d))
           (else (jolt-frame-io-live io)))))
 
+;; Tier-0 call-site frames carry a t0-frame-site record in one of their live
+;; continuation slots (host/chez/interp.ss). Consulted only for frames whose
+;; procedure name starts with "t0-sf" (dedicated call-site helpers).
+(define srcreg-t0-frame-hook (lambda (io) #f))
+
 (define (jolt-frame-records k)
   ;; read the env at call time, not load time: a built binary runs top-level forms
   ;; at heap-build time, where this would always be unset.
@@ -469,8 +475,13 @@
           (reverse acc)
           (let* ((io (car ios))
                  (nm (srcreg-frame-name io))
-                 (fs (srcreg-logical-frames nm (lambda () (srcreg-frame-source-pair io))
-                                            (srcreg-frame-code io))))
+                 (fs (let ((f0 (srcreg-logical-frames nm (lambda () (srcreg-frame-source-pair io))
+                                                      (srcreg-frame-code io))))
+                       (if (and (null? f0) (string? nm)
+                                (fx>=? (string-length nm) 5)
+                                (string=? (substring nm 0 5) "t0-sf"))
+                           (or (srcreg-t0-frame-hook io) '())
+                           f0))))
             (when (and debug? nm)
               (display (string-append "  [frame] " nm
                                       (cond ((hashtable-ref source-registry nm #f) " *MAPPED*")

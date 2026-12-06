@@ -95,8 +95,9 @@
         (else
          (loop (+ i 1) in-obj? (cons (string-ref s i) out)))))))
 
-(define (t0-ev-err macro col)
-  (let ((msg "Cannot compile this value into code: #object[clojure.lang.AFunction$fn__0 0xHEX \\\"clojure.lang.AFunction$fn__0@HEX\\\"]. A macro put a live value in the form it returned, and this one cannot be rebuilt as code. It is a fn the runtime built rather than one written as a literal in a namespace, or a host object with no reader syntax. Return a form that BUILDS the value instead of the value itself, or store it in a var and splice the var.")
+(define (t0-ev-err macro col cls)
+  (let ((msg (string-append
+               "Cannot compile this value into code: #object[" cls " 0xHEX \\\"" cls "@HEX\\\"]. A macro put a live value in the form it returned, and this one cannot be rebuilt as code. It is a fn the runtime built rather than one written as a literal in a namespace, or a host object with no reader syntax. Return a form that BUILDS the value instead of the value itself, or store it in a var and splice the var."))
         (data (string-append
                 "{:clojure.error/phase :compile-syntax-check, :clojure.error/line 1, :clojure.error/column "
                 col
@@ -113,30 +114,19 @@
   (list
     ;; fn-form-registry registration for macro splicing (owned by jolt-78)
     (list "(do (defn ev-mk [] (fn [x] (+ x 100))) (defmacro ev-d [] (ev-mk)) ((ev-d) 5))"
-          'jolt-78 (t0-ev-err "ev-d" "72"))
+          'jolt-78 (t0-ev-err "ev-d" "72" "user$ev_mk$fn__1548647846"))
     (list "(do (defn ev-clo [n] (fn [x] (+ x n))) (defmacro ev-e [] (ev-clo 7)) ((ev-e) 5))"
-          'jolt-78 (t0-ev-err "ev-e" "75"))
+          'jolt-78 (t0-ev-err "ev-e" "75" "user$ev_clo$fn__1017308923"))
     (list "(do (defmacro ev-h [] (let [n 7] (fn [x] (+ x n)))) (try (eval (quote (ev-h))) :no-throw (catch Throwable t (boolean (re-find #\"folded into the code\" (or (.getMessage t) \"\"))))))"
           'jolt-78 "want `true` got `false`")
     (list "(do (defn ev-cs [k] (fn [m] (get m k))) (defmacro ev-i [] (ev-cs (quote foo))) ((ev-i) {(quote foo) 1}))"
-          'jolt-78 (t0-ev-err "ev-i" "85"))
+          'jolt-78 (t0-ev-err "ev-i" "85" "user$ev_cs$fn__1415710869"))
     (list "(do (defn ev-cl [k] (fn [] k)) (defmacro ev-j [] (ev-cl (list 1 2))) ((ev-j)))"
-          'jolt-78 (t0-ev-err "ev-j" "75"))
+          'jolt-78 (t0-ev-err "ev-j" "75" "user$ev_cl$fn__1415710869"))
     (list "(do (defn ev-cq [k] (fn [] k)) (defmacro ev-o [] (ev-cq (quote clojure.core/inc))) [(symbol? ((ev-o))) ((ev-o))])"
-          'jolt-78 (t0-ev-err "ev-o" "99"))
+          'jolt-78 (t0-ev-err "ev-o" "99" "user$ev_cq$fn__1415710869"))
     (list "(do (defn ev-cv [k] (fn [] k)) (defmacro ev-l [] (ev-cv [1 (quote x)])) ((ev-l)))"
-          'jolt-78 (t0-ev-err "ev-l" "78"))
-    ;; per-site fn class identity & Compiler class naming via jolt-procedure-body (owned by jolt-72)
-    (list "a fn's class is named as Compiler names it: a defn's ns$f, a fn inside one ns$f$fn__N, a named fn name__N, nested fns, a def'd fn, letfn, #(), a let-bound fn by its local, a deftype method's fn, the evalN of a top-level form; str, pr-str and getSimpleName agree (the counters are jolt's, see known-divergences)"
-          'jolt-72
-          "want `[\"rfc1.ns$mk\" \"rfc1.ns$mk$fn__N\" \"rfc1.ns$mk2$inner__N\" \"rfc1.ns$mk3$fn__N$fn__N\" \"rfc1.ns$f\" \"rfc1.ns$gg__N\" \"rfc1.ns$lf$h__N\" \"rfc1.ns$pm$fn__N\" \"rfc1.ns$lt$loc__N\" \"rfc1.ns$dash_name_BANG_\" \"rfc1.ns.T$fn__N\" \"rfc1.ns$fn__N$fn__N\" \"rfc1.ns$evalN$fn__N\" \"class rfc1.ns$mk$fn__N\" \"#object[rfc1.ns$mk$fn__N\" \"ns$mk$fn__N\" true false]` got `[\"rfc1.ns$mk\" \"clojure.lang.AFunction$fn__N\" \"clojure.lang.AFunction$fn__N\" \"clojure.lang.AFunction$fn__N\" \"rfc1.ns$f\" \"rfc1.ns$g\" \"clojure.lang.AFunction$fn__N\" \"clojure.lang.AFunction$fn__N\" \"clojure.lang.AFunction$fn__N\" \"rfc1.ns$dash_name_BANG_\" \"clojure.lang.AFunction$fn__N\" \"rfc1.ns$ff\" \"clojure.lang.AFunction$fn__N\" \"class clojure.lang.AFunction$fn__N\" \"#object[clojure.lang.AFunction$fn__N\" \"fn__N\" true true]`")
-    (list "...one class per fn literal: class-keyed dispatch and instance? on (class f) tell two sites apart"
-          'jolt-72
-          "want `[:mk :default true false true true true]` got `[:mk :mk true true true true true]`")
-    ;; ArityException fn naming (owned by jolt-70)
-    (list "...ArityException names a fn by its demunged class, a core fn defined early by its own class (clojure.core/first--N)"
-          'jolt-70
-          "want `[\"Wrong number of args (1) passed to: rfc3.ns/mk/fn--N\" \"Wrong number of args (1) passed to: rfc3.ns/mk2/inner--N\" \"Wrong number of args (1) passed to: rfc3.ns/mk\" \"Wrong number of args (0) passed to: clojure.core/first--N\" \"Wrong number of args (1) passed to: rfc3.ns/evalN/fn--N/g--N\"]` got `[\"Wrong number of args (1) passed to: fn\" \"Wrong number of args (1) passed to: fn\" \"Wrong number of args (1) passed to: rfc3.ns/mk\" \"Wrong number of args (0) passed to: clojure.core/first--N\" \"Wrong number of args (1) passed to: fn\"]`")))
+          'jolt-78 (t0-ev-err "ev-l" "78" "user$ev_cv$fn__1415710869"))))
 
 (define t0-on? (t0-enabled?))
 (define t0-xfail-table

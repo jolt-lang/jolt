@@ -1680,10 +1680,16 @@ tier0seam:
 	  test "$$out" = "3 0 0 0" || { echo "FAIL: tier0seam CLI (JOLT_TIER0 unset): got '$$out', want '3 0 0 0'" >&2; exit 1; }
 	@out=$$(JOLT_TIER0=1 JOLT_TRACE=0 bin/jolt -e '(require (quote jolt.scheme)) (println (+ 1 2) (jolt.scheme/eval-string "(let* ((s (jolt-tier0-stats)) (rs (cdr (assq (quote by-reason) s))) (tf (assq (quote trace-frames) rs))) (format \"~a ~a ~a ~a\" (cdr (assq (quote attempts) s)) (cdr (assq (quote executed) s)) (cdr (assq (quote punted) s)) (if tf (cdr tf) 0)))"))' | tr -d '\r'); \
 	  set -- $$out; \
-	  if [ "$$#" -ne 5 ] || [ "$$1" != "3" ] || [ "$$2" -le 0 ] 2>/dev/null || [ "$$(($$3 + $$4))" != "$$2" ] || [ "$$5" != "0" ]; then \
-	    echo "FAIL: tier0seam CLI (JOLT_TIER0=1 JOLT_TRACE=0): got '$$out', want '3 <a >0> <e> <p> 0' with e+p=a" >&2; exit 1; \
+	  if [ "$$#" -ne 5 ] || [ "$$1" != "3" ] || [ "$$2" -le 0 ] 2>/dev/null || [ "$$3" -le 0 ] 2>/dev/null || [ "$$(($$3 + $$4))" != "$$2" ] || [ "$$5" != "0" ]; then \
+	    echo "FAIL: tier0seam CLI (JOLT_TIER0=1 JOLT_TRACE=0): got '$$out', want '3 <a >0> <e >0> <p> 0' with e+p=a" >&2; exit 1; \
 	  fi; \
-	  echo "tier0-seam CLI: unset=0/0/0, enabled=attempts=$$2 executed=$$3 punted=$$4 trace-frames=$$5"
+	  echo "tier0-seam CLI (JOLT_TRACE=0): unset=0/0/0, enabled=attempts=$$2 executed=$$3 punted=$$4 trace-frames=$$5"
+	@out=$$( (unset JOLT_TRACE; JOLT_TIER0=1 JOLT_AOT_CACHE=0 bin/jolt -e '(require (quote jolt.scheme)) (println (+ 1 2) (jolt.scheme/eval-string "(let* ((s (jolt-tier0-stats)) (rs (cdr (assq (quote by-reason) s))) (tf (assq (quote trace-frames) rs))) (format \"~a ~a ~a ~a\" (cdr (assq (quote attempts) s)) (cdr (assq (quote executed) s)) (cdr (assq (quote punted) s)) (if tf (cdr tf) 0)))"))') | tr -d '\r'); \
+	  set -- $$out; \
+	  if [ "$$#" -ne 5 ] || [ "$$1" != "3" ] || [ "$$2" -le 0 ] 2>/dev/null || [ "$$3" -le 0 ] 2>/dev/null || [ "$$(($$3 + $$4))" != "$$2" ] || [ "$$5" != "0" ]; then \
+	    echo "FAIL: tier0seam CLI (default trace): got '$$out', want '3 <a >0> <e >0> <p> 0' with e+p=a" >&2; exit 1; \
+	  fi; \
+	  echo "tier0-seam CLI (default trace): enabled=attempts=$$2 executed=$$3 punted=$$4 trace-frames=$$5"
 
 # Tier-0 Chez Scheme IR closure evaluator conformance, frame capture, and
 # edge-case gate (supports `--census` for corpus punt census).

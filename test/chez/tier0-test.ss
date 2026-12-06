@@ -225,7 +225,8 @@
           (printf "  stats:    ~s\n" t0-stats))))))
 
 ;; Evaluate SRC expecting an exception in both compiled and Tier-0 modes,
-;; verifying the rendered exception contains EXPECT-SUB and Tier-0 did not punt.
+;; verifying the whole normalized rendered exception matches compiled mode,
+;; contains EXPECT-SUB, and Tier-0 did not punt.
 (define (check-same-error name src expect-sub)
   (define (run-capture)
     (guard (e (#t (cons 'err (jolt-pr-str (jolt-unwrap-throw e)))))
@@ -240,12 +241,15 @@
                 (set! t0-stats (jolt-tier0-stats))
                 r)))))
     (set! total (+ total 1))
-    (let ((both-err (and (eq? (car c-res) 'err) (eq? (car t-res) 'err)))
-          (c-match (and (eq? (car c-res) 'err) (string-contains? (cdr c-res) expect-sub)))
-          (t-match (and (eq? (car t-res) 'err) (string-contains? (cdr t-res) expect-sub)))
-          (exec-ok (and (>= (stat-ref t0-stats 'executed) 1)
-                        (= 0 (stat-ref t0-stats 'punted)))))
-      (unless (and both-err c-match t-match exec-ok)
+    (let* ((both-err (and (eq? (car c-res) 'err) (eq? (car t-res) 'err)))
+           (c-norm (and both-err (normalize-id-hashes (cdr c-res))))
+           (t-norm (and both-err (normalize-id-hashes (cdr t-res))))
+           (same-msg (and both-err (string=? c-norm t-norm)))
+           (c-match (and both-err (string-contains? (cdr c-res) expect-sub)))
+           (t-match (and both-err (string-contains? (cdr t-res) expect-sub)))
+           (exec-ok (and (>= (stat-ref t0-stats 'executed) 1)
+                         (= 0 (stat-ref t0-stats 'punted)))))
+      (unless (and both-err same-msg c-match t-match exec-ok)
         (set! fails (+ fails 1))
         (printf "FAIL: ~a\n" name)
         (printf "  compiled: ~s\n  tier0:    ~s\n  expect:   ~s\n  stats:    ~s\n"
@@ -1714,8 +1718,88 @@
                                                 (.getStackTrace e))))))"
                      "user")))
               (ok "stack parity: runaway StackOverflowError trace names recursing Tier-0 fn"
-                  (eq? trace-ok #t))))
+                  (eq? trace-ok #t)))
+            ;; jolt-69 review regression: a returned named Tier-0 fn must NEVER
+            ;; appear in a later anonymous StackOverflowError trace.
+            (let ((innocent-trace
+                   (jolt-compile-eval
+                     "(do (defn t0-innocent-named [] 1)
+                          (def t0-so-box (atom nil))
+                          (reset! t0-so-box (fn [x] (inc (@t0-so-box x))))
+                          (t0-innocent-named)
+                          (try (@t0-so-box 1)
+                               (catch StackOverflowError e
+                                 (mapv #(.getClassName %) (take 3 (.getStackTrace e))))))"
+                     "user")))
+              (ok "stack parity: returned named fn cannot haunt anonymous StackOverflowError"
+                  (equal? "[]" (jolt-pr-str innocent-trace)))))
           (lambda () (jolt-stack-limit-set! saved-lim))))))
+
+  ;; --- Tier-0 stack traces, fn class/arity naming, and traced mode (jolt-70) ---
+  (check-same-error "jolt-70: named local fn ArityException matches compiled"
+                    "((fn foo [x] x) 1 2)"
+                    "foo--")
+  (check-same-error "jolt-70: seq on fn matches compiled class name"
+                    "(seq (fn [x] x))"
+                    "Don't know how to create ISeq from:")
+  (check-same "jolt-70: (class f), (str f), (pr-str f) for local named fn"
+              "(let [f (fn foo [x] x)] [(.getName (class f)) (.contains (str f) \"foo__\") (.contains (pr-str f) \"foo__\")])")
+  (check-same "jolt-70: non-tail try/finally preserves caller and helper frames"
+              "(do (defn t0-tf-helper [] (throw (ex-info \"tf-boom\" {})))
+                   (defn t0-tf-caller [] (try (t0-tf-helper) (finally :done)))
+                   (try (t0-tf-caller)
+                        (catch Throwable e
+                          (mapv #(.getClassName %) (.getStackTrace e)))))")
+  (with-tier0 "1"
+    (lambda ()
+      ;; Top-level duplicate-key error must not leak internal Tier-0 frame names
+      ;; (e.g. base-fn / t0-*) into the rendered backtrace.
+      (let ((bt (guard (e (#t (jolt-throwable-backtrace-string e)))
+                  (jolt-compile-eval "(do (def t0-dk1 1) (def t0-dk2 1) (def t0-dk-dup #{t0-dk1 t0-dk2}))" "user")
+                  "")))
+        (ok "jolt-70: duplicate-key error leaks no base-fn/t0- frame"
+            (and (not (string-contains? bt "base-fn"))
+                 (not (string-contains? bt "t0-")))))
+      ;; Traced mode (set-trace-frames! #t): Tier-0 executes without punting,
+      ;; recovers erased tail chains, and restores vreg 2 across try/catch.
+      (let ((set-tf! (var-deref "jolt.backend-scheme" "set-trace-frames!")))
+        (t0-stats-reset!)
+        (dynamic-wind
+          (lambda () (set-tf! #t))
+          (lambda ()
+            (let* ((tail-frames
+                    (jolt-compile-eval
+                     "(do (defn t0-tc-leaf [] (throw (ex-info \"tc-boom\" {})))
+                          (defn t0-tc-mid [] (t0-tc-leaf))
+                          (defn t0-tc-top [] (t0-tc-mid))
+                          (try (t0-tc-top)
+                               (catch Throwable e
+                                 (mapv #(.getClassName %) (.getStackTrace e)))))"
+                     "user"))
+                  (catch-clean
+                   (jolt-compile-eval
+                     "(do (defn t0-ct-thrower [] (throw (ex-info \"inner\" {})))
+                          (defn t0-ct-caller []
+                            (try (t0-ct-thrower) (catch Throwable _ nil))
+                            (try (/ 1 0)
+                                 (catch ArithmeticException e
+                                   (mapv #(.getClassName %) (.getStackTrace e)))))
+                          (t0-ct-caller))"
+                     "user"))
+                  (s (jolt-tier0-stats)))
+              (ok "jolt-70: traced mode executes on Tier-0 with zero trace-frames punts"
+                  (and (>= (stat-ref s 'executed) 2)
+                       (= 0 (reason-count s 'trace-frames))))
+              (ok "jolt-70: traced mode recovers tail-call chain (leaf -> mid -> top)"
+                  (let ((rendered (jolt-pr-str tail-frames)))
+                    (and (string-contains? rendered "t0_tc_leaf")
+                         (string-contains? rendered "t0_tc_mid")
+                         (string-contains? rendered "t0_tc_top"))))
+              (ok "jolt-70: traced mode caught throw cannot haunt subsequent host fault"
+                  (let ((rendered (jolt-pr-str catch-clean)))
+                    (and (string-contains? rendered "t0_ct_caller")
+                         (not (string-contains? rendered "t0_ct_thrower")))))))
+          (lambda () (set-tf! #f))))))
 
   ;; --- Census strict-ok-match? contract checks ---
   (let ((am1 (jolt-compile-eval "(array-map :a 1 :b 2)" "user"))
@@ -1775,37 +1859,9 @@
     (let ((h (make-hashtable string-hash string=?)))
       (for-each
         (lambda (entry) (hashtable-set! h (car entry) (cdr entry)))
-        '(;; fn names / class naming (owned by jolt-70)
-          ("fixed extra args"
-           "ERR clojure.lang.ArityException | Wrong number of args (2) passed to: fn"
-           . "ERR clojure.lang.ArityException | Wrong number of args (2) passed to: user/eval1688470759/fn--1401065588")
-          ("fixed missing args"
-           "ERR clojure.lang.ArityException | Wrong number of args (1) passed to: fn"
-           . "ERR clojure.lang.ArityException | Wrong number of args (1) passed to: user/eval1688470759/fn--1401065588")
-          ("fixed zero of one"
-           "ERR clojure.lang.ArityException | Wrong number of args (0) passed to: fn"
-           . "ERR clojure.lang.ArityException | Wrong number of args (0) passed to: user/eval1688470759/fn--1401065588")
-          ("through apply"
-           "ERR clojure.lang.ArityException | Wrong number of args (2) passed to: fn"
-           . "ERR clojure.lang.ArityException | Wrong number of args (2) passed to: user/eval1688470759/fn--1954190986")
-          ("variadic below min"
-           "ERR clojure.lang.ArityException | Wrong number of args (0) passed to: fn"
-           . "ERR clojure.lang.ArityException | Wrong number of args (0) passed to: user/eval1688470759/fn--1401065588")
-          ("multi-arity no match"
-           "ERR clojure.lang.ArityException | Wrong number of args (3) passed to: fn"
-           . "ERR clojure.lang.ArityException | Wrong number of args (3) passed to: user/eval1688470759/fn--1401065588")
-          ("multi-arity variadic below min"
-           "ERR clojure.lang.ArityException | Wrong number of args (0) passed to: fn"
-           . "ERR clojure.lang.ArityException | Wrong number of args (0) passed to: user/eval1688470759/fn--1401065588")
-          ("destructured extra throws"
-           "ERR clojure.lang.ArityException | Wrong number of args (2) passed to: fn"
-           . "ERR clojure.lang.ArityException | Wrong number of args (2) passed to: user/eval1688470759/fn--1401065588")
-          ("seq on fn"
-           "ERR java.lang.IllegalArgumentException | Don't know how to create ISeq from: clojure.lang.AFunction$fn__0"
-           . "ERR java.lang.IllegalArgumentException | Don't know how to create ISeq from: user$eval1688470759$fn__1632328894")
-          ;; fn-in-attr-map registration (fn-form-registry, owned by jolt-78)
+        '(;; fn-in-attr-map registration (fn-form-registry, owned by jolt-78)
           ("a fn literal in an attr-map is registered, so a macro can splice it out of the var meta"
-           "ERR clojure.lang.ExceptionInfo | Cannot compile this value into code: #object[clojure.lang.AFunction$fn__0 0xHEX \"clojure.lang.AFunction$fn__0@HEX\"]. A macro put a live value in the form it returned, and this one cannot be rebuilt as code. It is a fn the runtime built rather than one written as a literal in a namespace, or a host object with no reader syntax. Return a form that BUILDS the value instead of the value itself, or store it in a var and splice the var."
+           "ERR clojure.lang.ExceptionInfo | Cannot compile this value into code: #object[user$fn__1489050043 0xHEX \"user$fn__1489050043@HEX\"]. A macro put a live value in the form it returned, and this one cannot be rebuilt as code. It is a fn the runtime built rather than one written as a literal in a namespace, or a host object with no reader syntax. Return a form that BUILDS the value instead of the value itself, or store it in a var and splice the var."
            . "java.lang.Long | 7")
           ;; Pre-existing guarded-inlining bug on ^double/^long return-tagged fns (jolt-77):
           ;; Tier-0 matches corpus :expected, compiled with guarded-inlining ON drops return hint.
