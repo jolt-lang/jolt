@@ -1720,19 +1720,19 @@ tier0parity: testbin
 	@JOLT_TIER0=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0 bin/jolt run test/chez/continuations-test.clj
 	@JOLT_TIER0=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0 $(CHEZ) --script test/chez/transient-test.ss
 	@JOLT_TIER0=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0 $(CHEZ) --script test/chez/fibers-go-test.ss
-	@JOLT_TIER0=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0 JOLT_TIER0_CENSUS=150 $(CHEZ) --script test/chez/go-backend-default-test.ss
-	@JOLT_TIER0=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0 JOLT_TIER0_CENSUS=150 $(CHEZ) --script test/chez/fibers-pool-test.ss
-	@JOLT_TIER0=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0 JOLT_TIER0_CENSUS=500:45 $(CHEZ) --script test/chez/fibers-io-test.ss
-	@JOLT_TIER0=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0 JOLT_TIER0_CENSUS=150 $(CHEZ) --script test/chez/fiber-force-test.ss
-	@JOLT_TIER0=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0 JOLT_TIER0_CENSUS=4 $(CHEZ) --script test/chez/collect-safe-syscall-test.ss
-	@JOLT_TIER0=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0 JOLT_TIER0_CENSUS=500:45:94 $(CHEZ) --script test/chez/fibers-process-io-test.ss
-	@JOLT_TIER0=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0 JOLT_TIER0_CENSUS=150 $(CHEZ) --script test/chez/fibers-monitor-test.ss
+	@JOLT_TIER0=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0 JOLT_TIER0_EXIT_CENSUS=150 $(CHEZ) --script test/chez/go-backend-default-test.ss
+	@JOLT_TIER0=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0 JOLT_TIER0_EXIT_CENSUS=150 $(CHEZ) --script test/chez/fibers-pool-test.ss
+	@JOLT_TIER0=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0 JOLT_TIER0_EXIT_CENSUS=500:45 $(CHEZ) --script test/chez/fibers-io-test.ss
+	@JOLT_TIER0=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0 JOLT_TIER0_EXIT_CENSUS=150 $(CHEZ) --script test/chez/fiber-force-test.ss
+	@JOLT_TIER0=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0 JOLT_TIER0_EXIT_CENSUS=4 $(CHEZ) --script test/chez/collect-safe-syscall-test.ss
+	@JOLT_TIER0=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0 JOLT_TIER0_EXIT_CENSUS=500:45:94 $(CHEZ) --script test/chez/fibers-process-io-test.ss
+	@JOLT_TIER0=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0 JOLT_TIER0_EXIT_CENSUS=150 $(CHEZ) --script test/chez/fibers-monitor-test.ss
 	@JOLT_TIER0=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0 $(CHEZ) --script test/chez/fibers-interrupt-test.ss
-	@JOLT_TIER0=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0 JOLT_TIER0_CENSUS=150 $(CHEZ) --script test/chez/async-io-thread-test.ss
-	@out="$$(JOLT_TIER0=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0 JOLT_TIER0_CENSUS=500:60 $(CHEZ) --script host/chez/cli.ss test/chez/sync-classes-test.clj 2>&1)"; rc=$$?; \
+	@JOLT_TIER0=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0 JOLT_TIER0_EXIT_CENSUS=150 $(CHEZ) --script test/chez/async-io-thread-test.ss
+	@out="$$(JOLT_TIER0=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0 JOLT_TIER0_EXIT_CENSUS=500:60 $(CHEZ) --script host/chez/cli.ss test/chez/sync-classes-test.clj 2>&1)"; rc=$$?; \
 	  if [ "$$rc" -eq 0 ] && printf '%s' "$$out" | grep -q 'SYNC-CLASSES-TEST OK'; then echo "tier0parity: sync-classes-test OK"; \
 	  else printf '%s\n' "$$out" | tail -20; echo "tier0parity: sync-classes-test FAILED (rc=$$rc)"; exit 1; fi
-	@out="$$(JOLT_TIER0=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0 JOLT_TIER0_CENSUS=500:60 $(CHEZ) --script host/chez/cli.ss test/chez/async-executor-factory-test.clj 2>&1)"; rc=$$?; \
+	@out="$$(JOLT_TIER0=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0 JOLT_TIER0_EXIT_CENSUS=500:60 $(CHEZ) --script host/chez/cli.ss test/chez/async-executor-factory-test.clj 2>&1)"; rc=$$?; \
 	  if [ "$$rc" -eq 0 ] && printf '%s' "$$out" | grep -q 'EXECUTOR-FACTORY-TEST OK'; then echo "tier0parity: async-executor-factory-test OK"; \
 	  else printf '%s\n' "$$out" | tail -20; echo "tier0parity: async-executor-factory-test FAILED (rc=$$rc)"; exit 1; fi
 	@JOLT_TIER0=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0 JOLT_BIN="$${JOLT_BIN:-target/release/jolt}" JOLT_CTS_NS="$(TIER0-CTS-SLICE)" JOLT_CTS_STRICT=1 bash host/chez/cts.sh

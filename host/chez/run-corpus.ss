@@ -181,17 +181,7 @@
          (loop (+ i 1) in-obj? (cons (string-ref s i) out)))))))
 
 (define t0-expected-failures
-  '(;; locals clearing at last use (owned by jolt-69)
-    ("and sees its captured locals cleared"
-     jolt-69 diverge
-     "[boom2 boom2 false]")
-    ("each capture goes at its own last use"
-     jolt-69 diverge
-     "[:caught (:a :b)]")
-    ("a capture a nested fn closes over goes at its last use too"
-     jolt-69 diverge
-     "[:caught (x x)]")
-    ;; fn-form-registry registration for macro splicing (owned by jolt-78)
+  '(;; fn-form-registry registration for macro splicing (owned by jolt-78)
     ("a fn literal in an attr-map is registered, so a macro can splice it out of the var meta"
      jolt-78 crash
      "Exception: Cannot compile this value into code: #object[clojure.lang.AFunction$fn__0 0xHEX \"clojure.lang.AFunction$fn__0@HEX\"]. A macro put a live value in the form it returned, and this one cannot be rebuilt as code. It is a fn the runtime built rather than one written as a literal in a namespace, or a host object with no reader syntax. Return a form that BUILDS the value instead of the value itself, or store it in a var and splice the var.")))

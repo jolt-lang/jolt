@@ -126,9 +126,6 @@
           'jolt-78 (t0-ev-err "ev-o" "99"))
     (list "(do (defn ev-cv [k] (fn [] k)) (defmacro ev-l [] (ev-cv [1 (quote x)])) ((ev-l)))"
           'jolt-78 (t0-ev-err "ev-l" "78"))
-    ;; ^:once lazy-seq locals clearing (owned by jolt-69)
-    (list "(let [a (atom 0) s (lazy-seq (do (swap! a inc) (when (= 1 @a) (throw (ex-info \"boom\" {})))))] [(try (first s) (catch Throwable e :ex1)) (try (pr-str (first s)) (catch Throwable e :ex2)) @a])"
-          'jolt-69 "want `[:ex1 :ex2 1]` got `[:ex1 \"nil\" 2]`")
     ;; per-site fn class identity & Compiler class naming via jolt-procedure-body (owned by jolt-72)
     (list "a fn's class is named as Compiler names it: a defn's ns$f, a fn inside one ns$f$fn__N, a named fn name__N, nested fns, a def'd fn, letfn, #(), a let-bound fn by its local, a deftype method's fn, the evalN of a top-level form; str, pr-str and getSimpleName agree (the counters are jolt's, see known-divergences)"
           'jolt-72

@@ -1565,6 +1565,158 @@
                        (finally (swap! log conj :finally))))))]
          [r *t0-dyn-a* @log]))")
 
+  ;; --- Locals clearing & ^:once capture clearing (jolt-69) ---
+  (check-same "^:once lazy-seq clears captured local at last use before throw"
+    "(let [s (let [v [1 2 3]]
+              (lazy-seq (if (nil? v) (list :locals-cleared) (throw (ex-info \"boom2\" {})))))]
+       [(try (seq s) (catch Exception e (ex-message e)))
+        (try (seq s) (catch Exception e (ex-message e)))
+        (realized? s)])")
+  (check-same "^:once lazy-seq clears each capture at its own last use"
+    "(do (def t0-lc-c1 (atom 0))
+         (let [s (let [a [:a] b (list :b)]
+                   (lazy-seq
+                     (let [x (first a)]
+                       (when (= 1 (swap! t0-lc-c1 inc)) (throw (ex-info \"w\" {})))
+                       (cons x b))))]
+           [(try (seq s) (catch Exception e :caught)) (seq s)]))")
+  (check-same "^:once lazy-seq clears capture closed over by nested fn at last use"
+    "(do (def t0-lc-c2 (atom 0))
+         (let [s (let [v (str \"x\")]
+                   (lazy-seq
+                     (let [f (fn [] v) w v]
+                       (when (= 1 (swap! t0-lc-c2 inc)) (throw (ex-info \"q\" {})))
+                       (list (f) w))))]
+           [(try (seq s) (catch Exception e :caught)) (seq s)]))")
+  (check-same "^:once lazy-seq nested fn is last use of capture: normal and rerun"
+    "(do (def t0-lc-c3 (atom 0))
+         (let [s1 (let [v (str \"ok\")] (lazy-seq (let [w v f (fn [] v)] (list (f) w))))
+               s2 (let [v (str \"x\")]
+                    (lazy-seq
+                      (let [w v f (fn [] v)]
+                        (when (= 1 (swap! t0-lc-c3 inc)) (throw (ex-info \"q2\" {})))
+                        (list (f) w))))]
+           [(seq s1) (try (seq s2) (catch Exception e :caught)) (seq s2)]))")
+  (check-same "^:once lazy-seq rerun-after-throw clears atom capture after last read"
+    "(let [a (atom 0)
+          s (lazy-seq (do (swap! a inc) (when (= 1 @a) (throw (ex-info \"boom\" {})))))]
+       [(try (first s) (catch Throwable e :ex1))
+        (try (pr-str (first s)) (catch Throwable e :ex2))
+        @a])")
+  (check-same "^:once capture read in loop or only in other branch stays alive across throw"
+    "(do (def t0-lc-c4 (atom 0))
+         (def t0-lc-c5 (atom 0))
+         (let [s1 (let [v [1 2 3]]
+                    (lazy-seq
+                      (loop [i 0 acc []]
+                        (if (< i 3)
+                          (do (when (and (= i 1) (= 1 (swap! t0-lc-c4 inc))) (throw (ex-info \"y\" {})))
+                              (recur (inc i) (conj acc (nth v i))))
+                          (seq acc)))))
+               s2 (let [v (list 1 2)]
+                    (lazy-seq (if (= 1 (swap! t0-lc-c5 inc)) (throw (ex-info \"z\" {})) v)))]
+           [(try (doall s1) (catch Exception e :caught)) (doall s1)
+            (try (seq s2) (catch Exception e :caught)) (seq s2)]))")
+  (check-same "^:once multi-arity clears captures on entry"
+    "(let [v [1 2]
+          f (^:once fn* ([x] (if (nil? v) [:cleared x] (throw (ex-info \"e1\" {}))))
+                        ([x y] [v x y]))]
+       [(try (f 1) (catch Exception _ :caught)) (f 2) (f 3 4)])")
+  ;; Prove frame slots and ^:once captures are actually collected mid-execution
+  ;; (not merely overwritten on return) using a weak cell + forced GC.
+  (with-tier0 "1"
+    (lambda ()
+      (let* ((wp-let #f)
+             (wp-branch #f)
+             (wp-once #f)
+             (wp-recur #f))
+        (def-var-plain! "user" "t0-mk-weak"
+          (lambda (tag)
+            (let* ((obj (jolt-vector tag 1 2 3))
+                   (w (weak-cons obj #f)))
+              (cond ((equal? tag "let") (set! wp-let w))
+                    ((equal? tag "branch") (set! wp-branch w))
+                    ((equal? tag "once") (set! wp-once w))
+                    ((equal? tag "recur") (set! wp-recur w)))
+              obj)))
+        (def-var-plain! "user" "t0-gc-collected?"
+          (lambda (tag)
+            (collect (collect-maximum-generation))
+            (let ((w (cond ((equal? tag "let") wp-let)
+                           ((equal? tag "branch") wp-branch)
+                           ((equal? tag "once") wp-once)
+                           ((equal? tag "recur") wp-recur))))
+              (bwp-object? (car w)))))
+        (let ((r1 (jolt-compile-eval
+                    "(let [x (t0-mk-weak \"let\")
+                           _ (count x)]
+                       (t0-gc-collected? \"let\"))"
+                    "user"))
+              (r2 (jolt-compile-eval
+                    "(let [x (t0-mk-weak \"branch\")]
+                       (if true
+                         (t0-gc-collected? \"branch\")
+                         (count x)))"
+                    "user"))
+              (r3 (jolt-compile-eval
+                    "(let [s (let [x (t0-mk-weak \"once\")]
+                               (lazy-seq
+                                 (let [n (count x)]
+                                   (list n (t0-gc-collected? \"once\")))))]
+                       (vec s))"
+                    "user"))
+              (r4 (jolt-compile-eval
+                    "(loop [i 0]
+                       (if (= i 0)
+                         (let [dead (t0-mk-weak \"recur\")]
+                           (if true (recur 1) (count dead)))
+                         (t0-gc-collected? \"recur\")))"
+                    "user")))
+          (ok "locals clearing: dead let local collected before body finishes" (eq? r1 #t))
+          (ok "locals clearing: dead :if branch local collected inside taken branch" (eq? r2 #t))
+          (ok "locals clearing: ^:once capture collected inside lazy-seq body after last use"
+              (and (pvec? r3) (eq? (pvec-nth-d r3 1 #f) #t)))
+          (ok "locals clearing: loop-body let local cleared on recur" (eq? r4 #t))))))
+
+  ;; --- Stack-depth parity (jolt-69) ---
+  (with-tier0 "1"
+    (lambda ()
+      (def-var-plain! "user" "t0-cur-stack-bytes" (lambda () (sa-current-stack-bytes)))
+      (let* ((base (sa-current-stack-bytes))
+             (loop-bytes (jolt-compile-eval
+                           "(loop [i 50000] (if (zero? i) (t0-cur-stack-bytes) (recur (dec i))))"
+                           "user"))
+             (fnrec-bytes (jolt-compile-eval
+                            "((fn f [i] (if (zero? i) (t0-cur-stack-bytes) (recur (dec i)))) 50000)"
+                            "user"))
+             (saved-lim (jolt-stack-limit)))
+        (ok "stack parity: loop recur is O(1) stack over 50k iterations"
+            (< (- loop-bytes base) 65536))
+        (ok "stack parity: fn-head recur is O(1) stack over 50k iterations"
+            (< (- fnrec-bytes base) 65536))
+        ;; Under a 64m stack limit, non-tail recursion of 4M frames must complete
+        ;; on Tier-0 (matching compiled Chez ~8 bytes/frame).
+        (dynamic-wind
+          (lambda () (jolt-stack-limit-set! (* 64 1024 1024)))
+          (lambda ()
+            (let ((r4m (jolt-compile-eval
+                         "(do (defn t0-depth-4m [n] (if (zero? n) 0 (inc (t0-depth-4m (dec n)))))
+                              (t0-depth-4m 4000000))"
+                         "user")))
+              (ok "stack parity: (f 4000000) completes under JOLT_STACK_LIMIT=64m"
+                  (eqv? r4m 4000000)))
+            (let ((trace-ok
+                   (jolt-compile-eval
+                     "(do (defn t0-runaway-probe [x] (inc (t0-runaway-probe x)))
+                          (try (t0-runaway-probe 1) :returned
+                               (catch StackOverflowError e
+                                 (boolean (some #(.contains (.getClassName %) \"t0_runaway_probe\")
+                                                (.getStackTrace e))))))"
+                     "user")))
+              (ok "stack parity: runaway StackOverflowError trace names recursing Tier-0 fn"
+                  (eq? trace-ok #t))))
+          (lambda () (jolt-stack-limit-set! saved-lim))))))
+
   ;; --- Census strict-ok-match? contract checks ---
   (let ((am1 (jolt-compile-eval "(array-map :a 1 :b 2)" "user"))
         (am2 (jolt-compile-eval "(array-map :b 2 :a 1)" "user"))
@@ -1651,16 +1803,6 @@
           ("seq on fn"
            "ERR java.lang.IllegalArgumentException | Don't know how to create ISeq from: clojure.lang.AFunction$fn__0"
            . "ERR java.lang.IllegalArgumentException | Don't know how to create ISeq from: user$eval1688470759$fn__1632328894")
-          ;; locals clearing at last use (owned by jolt-69)
-          ("and sees its captured locals cleared"
-           "clojure.lang.PersistentVector | [boom2 boom2 false]"
-           . "clojure.lang.PersistentVector | [boom2 (:locals-cleared) true]")
-          ("each capture goes at its own last use"
-           "clojure.lang.PersistentVector | [:caught (:a :b)]"
-           . "clojure.lang.PersistentVector | [:caught (nil :b)]")
-          ("a capture a nested fn closes over goes at its last use too"
-           "clojure.lang.PersistentVector | [:caught (x x)]"
-           . "clojure.lang.PersistentVector | [:caught (nil nil)]")
           ;; fn-in-attr-map registration (fn-form-registry, owned by jolt-78)
           ("a fn literal in an attr-map is registered, so a macro can splice it out of the var meta"
            "ERR clojure.lang.ExceptionInfo | Cannot compile this value into code: #object[clojure.lang.AFunction$fn__0 0xHEX \"clojure.lang.AFunction$fn__0@HEX\"]. A macro put a live value in the form it returned, and this one cannot be rebuilt as code. It is a fn the runtime built rather than one written as a literal in a namespace, or a host object with no reader syntax. Return a form that BUILDS the value instead of the value itself, or store it in a var and splice the var."
