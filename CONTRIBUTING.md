@@ -272,6 +272,7 @@ make test                     # the full gate
 make corpus                   # conformance corpus vs the JVM-sourced spec
 make unit                     # host-specific unit cases
 make selfhost                 # bootstrap fixpoint (rebuild == checked-in seed)
+                              # JOLT_SELFHOST_BASE=origin/main: rebuild from main's seed, as CI does on a PR
 make smoke                    # bin/jolt CLI smoke
 make errorreport              # what a failing program PRINTS, pinned per case
 make sci                      # load borkdude/sci's source through jolt (compat stress)
