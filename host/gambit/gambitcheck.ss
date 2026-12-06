@@ -255,6 +255,14 @@
     (hashtable-set! h (expt 2 70) 'big)
     (hashtable-set! h 1.5 'fl)
     (check "eqv-hashtable bignum and flonum keys" (list (hashtable-ref h (expt 2 70) #f) (hashtable-ref h 1.5 #f)) '(big fl)))
+  ;; equal-hash through both arms: the native equal?-hash (gsi) and the
+  ;; object->string fold the js target falls back to
+  (let ((h (make-hashtable equal-hash equal?)))
+    (hashtable-set! h (list "a" 1) 'x)
+    (hashtable-set! h (cons "fqn" 12) 'y)
+    (check "equal-hash table, equal keys" (list (hashtable-ref h (list "a" 1) #f) (hashtable-ref h (cons "fqn" 12) #f)) '(x y)))
+  (check "string fold agrees on equal keys"
+         (= (%string-fold-hash (object->string (list "a" 1))) (%string-fold-hash (object->string (list "a" 1)))) #t)
   (let ((w (make-weak-eq-hashtable)))
     (let ((k (list 1)))
       (hashtable-set! w k 'v)

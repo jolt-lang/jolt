@@ -747,8 +747,11 @@
 
 ;; Chez's equal-hash. Gambit's equal?-hash exists in gsi but is NOT linked
 ;; into a gsc -target js exe (void at runtime — the let-values class, runtime
-;; edition). Guarded: native when linked, else a portable object->string fold
-;; (equal? values print identically for the key shapes the host hashes).
+;; edition). Native when linked, else a portable object->string fold (equal?
+;; values print identically for the key shapes the host hashes). Which one is
+;; settled once here: calling the void and catching the raise cost an exception
+;; per hash on the js target, where make-hashtable now calls this on every
+;; lookup into an equal? table.
 (define (%string-fold-hash s)
   (let ((n (string-length s)))
     (let loop ((i 0) (h 0))
@@ -756,9 +759,12 @@
           (loop (+ i 1)
                 (bitwise-and (+ (* h 31) (char->integer (string-ref s i)))
                              #x3FFFFFFF))))))
+(define %native-equal?-hash (and (procedure? equal?-hash) equal?-hash))
 (define (equal-hash x)
-  (guard (e (#t (%string-fold-hash (object->string x))))
-    (equal?-hash x)))
+  (if %native-equal?-hash
+      (guard (e (#t (%string-fold-hash (object->string x))))
+        (%native-equal?-hash x))
+      (%string-fold-hash (object->string x))))
 
 ;; CONTRACT: format is the ~a ~s ~d ~% ~~ subset (SRFI-28); printf/fprintf are
 ;; format to the current/given output port. Gambit binds NONE of these natively
