@@ -47,9 +47,11 @@ jolt runs on a threaded Chez Scheme 10.x that carries its kernel patches
 patched. `bin/jolt` takes `JOLT_CHEZ` when set, else the Chez that built the dev
 image (`target/dev/flat.chez`), else the one `make` provisioned. `make` exports
 `JOLT_CHEZ` so both halves of a build agree, and `JOLT_CC`, so the standalone
-binary links with the compiler that built Chez. The test gates stop at once on
-an unpatched Chez: without patch 0011 nothing can end a blocked FIFO or socket
-read, and the interrupt rows would hang.
+binary links with the compiler that built Chez. An explicit `CHEZ=` without the
+patches (Homebrew's, a distro's) still runs jolt, with the degradations
+`ci/apply-chez-patches.sh` lists. The gates that test a patch report and pass on
+it, unless `JOLT_REQUIRE_LOCKFREE_CHEZ=1` says the kernel must be patched, as CI
+does.
 
 `make build` provisions [Chez Scheme](https://cisco.github.io/ChezScheme/) and a
 C compiler locally through [Makes](https://github.com/makeplus/makes), then
