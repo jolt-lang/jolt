@@ -565,6 +565,7 @@
 (define (sa-stack-walk k cap proc) #f)
 (define (sa-frame-source-pair frame) #f)
 (define (sa-code-name code) #f)
+(define (sa-procedure-code p) #f)
 (define (sa-thread-cpu-nanos) 0)
 ;; The shared lazy-bridge.ss fork wrapper asks the Chez tick scheduler whether a
 ;; new thread should join the sampler (host/chez/ticks.ss). Never, here.

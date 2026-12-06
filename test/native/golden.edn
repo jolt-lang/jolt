@@ -38,8 +38,6 @@
 ["a helper's array parameter gets its own guard" 0 2] {:out {:value 6.0}, :inputs [{:doubles [1.0 2.0 3.0 4.0]}]}
 ["a helper's owned result returned by the region" 0 0] {:out {:value {:doubles [2.0 4.0 6.0]}}, :inputs [{:doubles [1.0 2.0 3.0]} 2.0]}
 ["a helper's owned result returned by the region" 0 1] {:out {:value {:doubles []}}, :inputs [{:doubles []} 3.0]}
-["a helper's when beside nil answers nil" 0 0] {:out {:value nil}, :inputs [true]}
-["a helper's when beside nil answers nil" 0 1] {:out {:value nil}, :inputs [false]}
 ["a hinted recursive helper still checks" 0 0] {:out {:value 0.625}, :inputs [10.0]}
 ["a hinted recursive helper still checks" 0 1] {:out {:value 0.5}, :inputs [0.5]}
 ["a libm function through its header" 0 0] {:out {:value 3.0000000000000004}, :inputs [27.0]}
@@ -105,8 +103,6 @@
 ["a store past the fixnum range raises" 0 0] {:out {:throw "java.lang.IllegalArgumentException", :msg "native region: 1152921504606846976 does not fit a borrowed long-array, which holds fixnums (-2^60 to 2^60-1); widen the array outside the region"}, :inputs [{:longs [576460752303423488]} 2]}
 ["a store past the fixnum range raises" 0 1] {:out {:value 576460752303423488}, :inputs [{:longs [576460752303423488]} 1]}
 ["a store past the fixnum range raises" 0 2] {:out {:value 12}, :inputs [{:longs [12]} 4]}
-["a when beside nil answers nil" 0 0] {:out {:value nil}, :inputs [3]}
-["a when beside nil answers nil" 0 1] {:out {:value nil}, :inputs [-1]}
 ["aclone a borrowed long-array" 0 0] {:out {:value {:longs [2 3 4]}}, :inputs [{:longs [1 2 3]}]}
 ["aclone a borrowed long-array" 0 1] {:out {:value {:longs []}}, :inputs [{:longs []}]}
 ["aclone input, scale, return" 0 0] {:out {:value {:doubles [2.0 4.0 6.0]}}, :inputs [{:doubles [1.0 2.0 3.0]} 2.0]}
@@ -117,8 +113,6 @@
 ["an error with stack arrays live frees only the heap ones" 0 0] {:out {:value 2.0}, :inputs [{:doubles [1.0 2.0]} 2]}
 ["an error with stack arrays live frees only the heap ones" 0 1] {:out {:throw "java.lang.ArrayIndexOutOfBoundsException", :msg "Index 9 out of bounds for length 4"}, :inputs [{:doubles [1.0 2.0]} 9]}
 ["an error with stack arrays live frees only the heap ones" 0 2] {:out {:throw "java.lang.ArrayIndexOutOfBoundsException", :msg "Index 0 out of bounds for length 0"}, :inputs [{:doubles []} 0]}
-["an if beside nil in a let answers nil" 0 0] {:out {:value nil}, :inputs [3]}
-["an if beside nil in a let answers nil" 0 1] {:out {:value nil}, :inputs [-1]}
 ["an inc past the guard still overflows" 0 0] {:out {:throw "java.lang.ArithmeticException", :msg "integer overflow"}, :inputs [9223372036854775807]}
 ["an inc past the guard still overflows" 0 1] {:out {:value 6}, :inputs [5]}
 ["an index one past a parameter bound still raises" 0 0] {:out {:value 6.0}, :inputs [{:doubles [1.0 2.0 3.0]} 2]}

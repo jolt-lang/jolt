@@ -439,6 +439,7 @@
   (check "sa-stack-walk -> #f" (sa-stack-walk #f 1 (lambda (c o f) #t)) #f)
   (check "sa-frame-source-pair -> #f" (sa-frame-source-pair #f) #f)
   (check "sa-code-name -> #f" (sa-code-name #f) #f)
+  (check "sa-procedure-code -> #f" (sa-procedure-code car) #f)
   (check "sa-thread-cpu-nanos -> 0" (sa-thread-cpu-nanos) 0)
   (check "sa-baked-global -> #f always" (sa-baked-global 'jolt-baked-version-early) #f)
   (check "sa-gc-collect no-ops" (sa-gc-collect) #f)

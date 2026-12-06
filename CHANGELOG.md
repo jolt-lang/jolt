@@ -58,6 +58,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `(sample! {:keep-frames true})` does it for the code loaded while sampling,
   and `JOLT_PROFILE=sample-frames` for a whole run. (#2122)
 
+### Changed
+
+- **The bootstrap seed is no longer tracked** (#2110). `host/chez/seed/` is
+  generated: `make seed` mints it from a pinned stage0 seed
+  (`host/chez/stage0.lock`, a URL and a sha256 per file, fetched once into
+  `.cache/stage0/`), and re-mints it when its sources change, so every make
+  target that loads it runs on the seed its sources produce. A fresh clone
+  runs `make seed` once before `bin/jolt`. `make selfhost` now rebuilds from
+  stage0 and requires the result to equal the seed in use. CI caches both
+  seeds keyed on their inputs. `tools/stage0-bump.sh` moves the pin when the
+  sources stop building from it.
+
 ### Fixed
 
 - **Runtime specialization inlines as deep on a first run as on a cached one.**
@@ -75,6 +87,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   new kernel patch (chez-patches/0014) gives that check the position of the
   loop's jump back to its head, so such a loop now reads at a line in its
   body. A Chez without jolt's patches still reads it at the def line.
+
+- **A native region refuses an if that drops a value beside nil.** An `if`
+  with no else, a `when`, `when-not`, `if-not` or a `cond` with no catch-all
+  answered nil on both branches when its value was used, since a region has
+  no nullable values, so code ported from plain Clojure compiled and quietly
+  returned nil. Where the value is used (the region's or a helper call's
+  result, an operand, a binding, a test) it is now a compile error that points
+  at the missing else. In statement position it compiles as before (#2132).
+
+- **Runtime clojure.core fns read by their var in samples and traces.** A
+  clojure.core fn the runtime defines as a Chez procedure, such as `mapv`,
+  showed as its bare Scheme name in `jolt.profile` samples and in error
+  traces. It now reads as `clojure.core/mapv` (#2122).
 
 - **A blocked FIFO or socket channel read can be interrupted on a stock Chez.**
   A jolt built against an unpatched Chez (Homebrew's, a distro's) read a

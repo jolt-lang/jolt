@@ -29,8 +29,8 @@ answers with `regen-corpus.clj` and re-certify with `test/conformance/certify.cl
   refs. Each `:expr` is evaluated in-process and its printed value compared to a baked
   `:expected` (`:throws` asserts a raise).
 
-- `selfcheck.sh` — self-host fixpoint: `bootstrap.ss` rebuild byte-equals the
-  checked-in seed (`host/chez/seed/`).
+- `selfcheck.sh` — self-host fixpoint: `bootstrap.ss` run from the pinned
+  stage0 converges to the seed in `host/chez/seed/`.
 - `smoke.sh` — real `bin/jolt -e` CLI smoke.
 - `cts.sh` — the vendored [jank-lang/clojure-test-suite](https://github.com/jank-lang/clojure-test-suite)
   (`vendor/clojure-test-suite`, a per-core-fn clojure.test suite shared across

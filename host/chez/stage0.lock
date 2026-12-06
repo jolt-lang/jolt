@@ -1,0 +1,14 @@
+# The stage0 seed: the bootstrap compiler a checkout with no seed starts from
+# (#2110). host/chez/seed/ is generated, not tracked: `make seed` fetches these
+# two files, checks them against the hashes below, and runs bootstrap.ss from
+# them to the current sources' fixpoint. Read by host/chez/seed-lib.sh and by
+# flake.nix, so keep it to KEY=value lines.
+#
+# Bump it when the sources stop compiling from this seed in a few passes (a
+# change the old compiler cannot build): `sh tools/stage0-bump.sh` publishes the
+# current seed as a release and rewrites this file.
+#
+# This pin is the last seed main tracked in git, at 51c78488.
+STAGE0_URL=https://raw.githubusercontent.com/jolt-lang/jolt/51c7848807873f745da5e11c40a428dbc2dacbf3/host/chez/seed
+STAGE0_PRELUDE_SHA256=b389759b3ff8417678e7abc11fd78e28a9e03880c4e74420aba24bc08b290656
+STAGE0_IMAGE_SHA256=253d495b4b90a97e0ec11a2243300ce91ce7577823cd0e8c4e4642fd01b6d228

@@ -22,7 +22,12 @@ test/_*.janet
 
 # generated gambit profile boots (host/gambit/boot.ss is the source of order)
 host/gambit/boot-*.ss
-# the Gambit seed, minted from the Chez seed by the gates or `make gambitseed` (#2110)
+# the bootstrap seeds are generated, not tracked (#2110): the Chez seed by
+# `make seed` from host/chez/stage0.lock, the Gambit seed from the Chez seed by
+# the gates or `make gambitseed`
+/host/chez/seed/*.ss
+/host/chez/seed/.stamp
+/host/chez/seed/*.tmp
 host/gambit/seed/
 .jolt/
 /remint.log

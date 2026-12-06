@@ -75,6 +75,11 @@ jobs:
           echo "JOLT_CHEZ_CSV=$HOME/chez/ta6le/boot/ta6le" >> "$GITHUB_ENV"
           echo "JOLT_QUIET=1" >> "$GITHUB_ENV"
 
+      # The seed is generated, not tracked (#2110), and bin/jolt below runs
+      # without make, so mint it here from the pinned stage0.
+      - name: Mint seed
+        run: sh host/chez/remint.sh --if-stale
+
       - name: Native baseline (ta6le)
         run: |
           cd tools/cross-compile/hello

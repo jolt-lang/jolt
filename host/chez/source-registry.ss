@@ -99,6 +99,12 @@
                       ((symbol? nm) (symbol->string nm))
                       (else #f)))))))
 
+;; The code object of the continuation frame io, or #f.
+(define (srcreg-frame-code io)
+  (guard (e (#t #f))
+    (let ((code (io 'code)))
+      (and code (code 'value)))))
+
 ;; Frame names that are pure Chez / jolt-runtime plumbing — the eval boundary,
 ;; the var-cell trampoline, continuation/winder internals. They carry no Clojure
 ;; meaning, so an unmapped frame with one of these names is dropped from the trace
@@ -208,18 +214,77 @@
 ;; is the frame's procedure name and source-pair a thunk answering its
 ;; (source-name . offset); only a mapped frame reads it, since only a mapped
 ;; frame prints a line. Error traces and the sampler both resolve through this.
-(define (srcreg-logical-frames nm source-pair)
-  (let ((src (and nm (hashtable-ref source-registry nm #f))))
-    (if (not (and nm (or src (not (srcreg-plumbing-name? nm)))))
-        '()
-        (let* ((parts (and (not src) (srcreg-jfn-parts nm)))
-               (entry (and (or src parts)
-                           (srcreg-source-pair-entry
-                             (source-pair)
-                             (cond ((vector? src) (vector-ref src 0))
-                                   ((pair? parts) (car parts))
-                                   (else #f))))))
-          (srcreg-entry-frames nm src entry)))))
+;; --- runtime procedures that are clojure.core fns ------------------------------
+;; Much of clojure.core is a Chez procedure of the runtime's (rt.ss mapv, ...)
+;; that the var holds directly. Its frame is named by the Scheme definition,
+;; mapv, and nothing registers it, so a trace or a sample read it as a bare
+;; runtime name. A frame whose code is the code of a procedure a clojure.core
+;; var holds is that fn, and reads as clojure.core/<name>. By code identity, not
+;; by name: Chez's own map is not clojure.core/map. A stand-in a def compiles on
+;; first call (a wrapper procedure) is skipped rather than forced: it compiles
+;; to a jfn$ closure, which the jfn path already names.
+;;
+;; A code names a fn only when every procedure with that code is that fn. Two
+;; vars holding distinct closures of one lambda (< and >, the aset-* family, a
+;; factory's products) share it, and a deftype constructor's code is shared with
+;; every user deftype of the same field count, so neither is mapped: the frame
+;; keeps its own name rather than reading as some other fn. Vars holding the very
+;; same procedure are aliases and read by the first name. The table is rebuilt
+;; when clojure.core gains a var; one whose value was replaced keeps naming the
+;; code it held, which was that fn.
+(define srcreg-core-codes (cons -1 #f))   ; (var count . code -> name)
+(define (srcreg-core-code-table)
+  (let* ((cells (ns-cells-list "clojure.core"))
+         (n (length cells))
+         (cur srcreg-core-codes))
+    (if (fx= n (car cur))
+        (cdr cur)
+        (let ((seen (make-eq-hashtable))   ; code -> (proc . name), or 'shared
+              (t (make-weak-eq-hashtable)))
+          (for-each
+            (lambda (c)
+              (let ((v (var-cell-root c)))
+                (when (and (procedure? v) (not (wrapper-procedure? v)))
+                  (let* ((code (sa-procedure-code v))
+                         (nm (var-cell-name c))
+                         (old (hashtable-ref seen code #f)))
+                    (cond
+                      ((not code))
+                      ((deftype-ctor-tag v) (hashtable-set! seen code 'shared))
+                      ((not old) (hashtable-set! seen code (cons v nm)))
+                      ((eq? old 'shared))
+                      ((not (eq? (car old) v)) (hashtable-set! seen code 'shared))
+                      ((string<? nm (cdr old)) (hashtable-set! seen code (cons v nm))))))))
+            cells)
+          (let-values (((codes vals) (hashtable-entries seen)))
+            (vector-for-each
+              (lambda (code v) (when (pair? v) (hashtable-set! t code (cdr v))))
+              codes vals))
+          (set! srcreg-core-codes (cons n t))
+          t))))
+(define (srcreg-core-name code)
+  (and code
+       (let ((nm (hashtable-ref (srcreg-core-code-table) code #f)))
+         (and nm (string-append "clojure.core/" nm)))))
+
+;; NM's logical frames. CODE, when the walk has it, names a runtime procedure
+;; that is a clojure.core fn (srcreg-core-name) when nothing registered NM.
+(define srcreg-logical-frames
+  (case-lambda
+    ((nm source-pair) (srcreg-logical-frames nm source-pair #f))
+    ((nm source-pair code)
+     (let ((src (and nm (hashtable-ref source-registry nm #f))))
+       (if (not (and nm (or src (not (srcreg-plumbing-name? nm)))))
+           '()
+           (let* ((parts (and (not src) (srcreg-jfn-parts nm)))
+                  (core (and (not src) (not parts) (srcreg-core-name code)))
+                  (entry (and (or src parts)
+                              (srcreg-source-pair-entry
+                                (source-pair)
+                                (cond ((vector? src) (vector-ref src 0))
+                                      ((pair? parts) (car parts))
+                                      (else #f))))))
+             (srcreg-entry-frames (or core nm) src entry)))))))
 
 ;; --- marker tables a built binary carries ------------------------------------
 ;; A built binary's app code was compiled from unit files in its build directory,
@@ -404,7 +469,8 @@
           (reverse acc)
           (let* ((io (car ios))
                  (nm (srcreg-frame-name io))
-                 (fs (srcreg-logical-frames nm (lambda () (srcreg-frame-source-pair io)))))
+                 (fs (srcreg-logical-frames nm (lambda () (srcreg-frame-source-pair io))
+                                            (srcreg-frame-code io))))
             (when (and debug? nm)
               (display (string-append "  [frame] " nm
                                       (cond ((hashtable-ref source-registry nm #f) " *MAPPED*")
