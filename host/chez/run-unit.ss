@@ -294,7 +294,7 @@
          ;; Per-reason ceilings based on clean-cache tier0unit run
          ;; (unsupported-op=1455, compile-files=9, aot-capture=6, direct-linking=0)
          ;; with modest headroom so a partial punt regression cannot pass silently.
-         (allowed-reason-caps '((unsupported-op . 1800)
+         (allowed-reason-caps '((unsupported-op . 1500)
                                 (direct-linking . 10)
                                 (compile-files . 25)
                                 (aot-capture . 25)))

@@ -79,3 +79,4 @@
   (let ((t (make-hashtable string-hash string=?)))
     (vector-for-each (lambda (c) (hashtable-set! t (var-cell-ns c) #t)) (var-table-cells))
     (lambda () t)))
+(t0-install-exit-census!)

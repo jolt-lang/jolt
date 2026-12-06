@@ -92,6 +92,120 @@
           (cons 'by-reason (t0-hashtable->alist t0-stat-by-reason))
           (cons 'by-op     (t0-hashtable->alist t0-stat-by-op)))))
 
+;; --- shared punt-census helpers ---------------------------------------------
+;; True when JOLT_TIER0 is set to a non-off value in the environment. Reading
+;; the env first ensures census checks fail loudly if t0-enabled? disagrees
+;; (e.g. a regression or misspelled value) instead of silently skipping.
+(define (t0-env-requested?)
+  (let ((e (getenv "JOLT_TIER0")))
+    (and (string? e)
+         (not (member (string-downcase e) '("" "0" "false" "no" "off")))
+         #t)))
+
+(define t0-allowed-punt-ops
+  '(ffi-layout ffi-fn ffi-callable native-region host
+    let-values inline-guard proto-guard letrec-shape))
+
+(define (t0-check-punt-census min-forms caps verbose? . opt-pct)
+  (let ((min-pct (if (pair? opt-pct) (car opt-pct) 95)))
+    (if (not (t0-env-requested?))
+        #t
+        (if (not (t0-enabled?))
+            (begin
+              (printf "TIER0-CENSUS FAIL: JOLT_TIER0=~s set but (t0-enabled?) is #f\n"
+                      (getenv "JOLT_TIER0"))
+              #f)
+            (let* ((s (jolt-tier0-stats))
+                   (att (cdr (assq 'attempts s)))
+                   (exe (cdr (assq 'executed s)))
+                   (pun (cdr (assq 'punted s)))
+                   (pct (if (> att 0) (inexact->exact (round (* 100.0 (/ exe att)))) 0))
+                   (by-reason (list-sort (lambda (a b) (> (cdr a) (cdr b))) (cdr (assq 'by-reason s))))
+                   (by-op (list-sort (lambda (a b) (> (cdr a) (cdr b))) (cdr (assq 'by-op s))))
+                   (bad-r (filter (lambda (p) (not (assq (car p) caps))) by-reason))
+                   (over-r (filter (lambda (p)
+                                     (let ((c (assq (car p) caps)))
+                                       (and c (> (cdr p) (cdr c)))))
+                                   by-reason))
+                   (bad-o (filter (lambda (p) (not (memq (car p) t0-allowed-punt-ops))) by-op))
+                   (vacuous? (or (< att min-forms) (< (* exe 100) (* att min-pct))))
+                   (ok? #t))
+              (printf "~atier0-punt-census: forms=~a executed=~a (~a%) punted=~a\n"
+                      (if verbose? "\n" "") att exe pct pun)
+              (when verbose?
+                (printf "  by-reason:")
+                (for-each (lambda (p) (printf " ~a=~a" (car p) (cdr p))) by-reason)
+                (newline)
+                (printf "  by-op:")
+                (for-each (lambda (p) (printf " ~a=~a" (car p) (cdr p))) by-op)
+                (newline))
+              (when vacuous?
+                (set! ok? #f)
+                (printf "TIER0-CENSUS FAIL: vacuous execution (~a/~a forms on Tier-0, need >=~a and >=~a%)\n"
+                        exe att min-forms min-pct))
+              (when (pair? bad-r)
+                (set! ok? #f)
+                (printf "TIER0-CENSUS FAIL: unexpected punt reason(s): ~s\n" bad-r))
+              (when (pair? over-r)
+                (set! ok? #f)
+                (printf "TIER0-CENSUS FAIL: punt reason cap exceeded: ~s\n" over-r))
+              (when (pair? bad-o)
+                (set! ok? #f)
+                (printf "TIER0-CENSUS FAIL: unexpected punted op(s): ~s\n" bad-o))
+              ok?)))))
+
+(define t0-exit-census-done? #f)
+(define t0-exit-census-spec #f)
+
+(define (t0-census-spec-active? s)
+  (and (string? s)
+       (not (member (string-downcase s) '("" "0" "false" "no" "off")))))
+
+;; Run once at exit when JOLT_TIER0_CENSUS is set ("<min-forms>",
+;; "<min-forms>:<unsupported-op-cap>", or "<min-forms>:<ucap>:<min-pct>").
+;; Returns #t if disabled or passed, #f on census failure.
+(define (t0-run-exit-census!)
+  (if t0-exit-census-done?
+      #t
+      (let ((spec (or t0-exit-census-spec (getenv "JOLT_TIER0_CENSUS"))))
+        (if (not (t0-census-spec-active? spec))
+            #t
+            (begin
+              (set! t0-exit-census-done? #t)
+              (let* ((c1 (t0-string-index-char spec #\:))
+                     (min-str (if c1 (substring spec 0 c1) spec))
+                     (rest1 (and c1 (substring spec (+ c1 1) (string-length spec))))
+                     (c2 (and rest1 (t0-string-index-char rest1 #\:)))
+                     (cap-str (if c2 (substring rest1 0 c2) rest1))
+                     (pct-str (and c2 (substring rest1 (+ c2 1) (string-length rest1))))
+                     (min-n (and (string? min-str) (string->number min-str)))
+                     (ucap  (and (string? cap-str) (string->number cap-str)))
+                     (pct-n (and (string? pct-str) (string->number pct-str))))
+                (t0-check-punt-census
+                  (if (and (number? min-n) (exact? min-n) (integer? min-n) (> min-n 0)) min-n 1)
+                  `((unsupported-op . ,(if (and (number? ucap) (exact? ucap) (integer? ucap) (>= ucap 0)) ucap 25))
+                    (direct-linking . 10)
+                    (compile-files . 10)
+                    (aot-capture . 25))
+                  #f
+                  (if (and (number? pct-n) (exact? pct-n) (integer? pct-n) (> pct-n 0)) pct-n 95))))))))
+
+(define (t0-install-exit-census!)
+  (let ((spec (getenv "JOLT_TIER0_CENSUS")))
+    (when (t0-census-spec-active? spec)
+      (set! t0-exit-census-spec spec)
+      ;; Clear from child env so subprocesses spawned by a test script do not
+      ;; inherit the parent script's census thresholds.
+      (sa-setenv! "JOLT_TIER0_CENSUS" "")
+      (let ((base (exit-handler)))
+        (exit-handler
+          (lambda args
+            (let ((code (if (pair? args) (car args) 0)))
+              (if (and (or (eqv? code 0) (eq? code #t))
+                       (not (t0-run-exit-census!)))
+                  (base 1)
+                  (apply base args)))))))))
+
 ;; --- mandatory punt predicates ----------------------------------------------
 ;; Tier-0 always punts when any instrumentation, compilation, build, capture,
 ;; trace, or non-Chez target mode is active.
