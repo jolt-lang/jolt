@@ -1,6 +1,6 @@
 ;; cli.ss — the jolt runtime.
 ;;
-;; Loads the checked-in seed (host/chez/seed/{prelude,image}.ss — the bootstrap
+;; Loads the minted seed (host/chez/seed/{prelude,image}.ss — the bootstrap
 ;; compiler) and the spine, then either evaluates a -e expression or dispatches a
 ;; CLI command (run/-M/repl/path/task) through jolt.main. The loader
 ;; (loader.ss) turns `require` into real file loading off the source roots, so a

@@ -436,5 +436,11 @@
 (ok "= string seq against a vector" (jolt=2 (jolt-seq "ab") (jolt-vector #\a #\b)))
 (ok "= with a lazy side walks" (not (jolt=2 (cseq-lazy 1 (lambda () jolt-nil)) (jolt-list 1 2))))
 
+;; the compile caches' text digest: the same value on the wide and the narrow
+;; (32-bit) arms, which make narrowhash runs this file under
+(ok "text hash: empty" (= (jolt-text-hash60* "") 20028090704986119))
+(ok "text hash: a form" (= (jolt-text-hash60* "(defn f [x] (+ x 1))") 903443841813755516))
+(ok "text hash: non-ASCII" (= (jolt-text-hash60* "\x3bb; unicode \x2603; text") 404745107626118361))
+
 (printf "values-test: ~a/~a passed\n" (- total fails) total)
 (exit (if (> fails 0) 1 0))

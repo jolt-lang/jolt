@@ -147,7 +147,11 @@
 ;; or "java.lang.Math", and the tables answer both.
 (define hdce-interop-heads
   '(register-class-statics! register-static-rows! register-static-method!
-    register-class-ctor! reg-ctor! register-enum-class! register-abstract-methods!))
+    register-class-ctor! reg-ctor! register-abstract-methods!))
+;; register-enum-class! is not among them: besides the class's statics it gives
+;; the constants their Enum behaviour (name, ordinal, compareTo, the #object
+;; print form), and a constant reaches a program without its class being named,
+;; (.getState thread), (Comparator/naturalOrder). So it is a root.
 
 (define (hdce-short-name s)
   (let loop ((i (fx- (string-length s) 1)))
@@ -188,6 +192,23 @@
           units)
         (when grew (loop))))
     (for-each (lambda (s) (hashtable-set! h s #t)) hdce-tag-syms)
+    h))
+
+;; A tag computed by a call, (make-jhost (atomic-array-tag kind) …): the tag
+;; strings live in that function's body, not in the constructor's callers. The
+;; functions named in the tag position of a tag-making call, by symbol; when one
+;; of them is kept its strings are tag triggers.
+(define (hdce-tag-sources units tag-syms)
+  (let ((h (make-eq-hashtable)))
+    (for-each
+      (lambda (u)
+        (let walk ((x (hdce-unit-form u)))
+          (when (pair? x)
+            (when (and (symbol? (car x)) (hashtable-ref tag-syms (car x) #f)
+                       (pair? (cdr x)) (pair? (cadr x)) (symbol? (car (cadr x))))
+              (hashtable-set! h (car (cadr x)) #t))
+            (walk (car x)) (walk (cdr x)))))
+      units)
     h))
 
 ;; A unit: #(kind datum start end names-or-keys kept?)
@@ -488,9 +509,11 @@
                                                         (keep? (list (cadr row)) #f)))
                                       (cdr x)))))
           ((hdce-method-cond? x)
-           (cons 'cond (map f (filter (lambda (c) (or (not (hdce-method-clause? c))
-                                                      (keep? (hdce-name-test (car c)) #t)))
-                                      (cdr x)))))
+           (let ((cs (filter (lambda (c) (or (not (hdce-method-clause? c))
+                                             (keep? (hdce-name-test (car c)) #t)))
+                             (cdr x))))
+             ;; (cond) is not a form: every clause dropped leaves no value
+             (if (null? cs) '(if #f #f) (cons 'cond (map f cs)))))
           ((pair? x) (cons (f (car x)) (f (cdr x))))
           (else x))))
 (define (hdce-drops-members? x keep? members?)
@@ -521,6 +544,7 @@
         (helpers (hdce-var-helpers units))                ; helper symbol -> its nss
         (by-tag (make-hashtable string-hash string=?))    ; host tag -> tag units
         (tag-syms (hdce-tag-helpers units))               ; symbols whose forms spell tags
+        (tag-srcs #f)                                     ; fns whose bodies spell tags
         (seen-tag (make-hashtable string-hash string=?))
         (seen-sym (make-eq-hashtable))
         (seen-str (make-hashtable string-hash string=?))
@@ -541,6 +565,7 @@
                     (and (hashtable-ref (if static? seen-static seen-method) n #f)
                          (or clause? (not (member n hdce-reflect-names)))))
                   names)))
+    (set! tag-srcs (hdce-tag-sources units tag-syms))
     (for-each
       (lambda (u)
         (case (hdce-unit-kind u)
@@ -646,7 +671,10 @@
                 (unless (and (vector? (vector-ref x 2)) (eq? (hdce-unit-kind (vector-ref x 2)) 'gated)
                              (eq? (vector-ref x 1) (hdce-unit-form (vector-ref x 2))))
                   (vector-for-each meth! tv))
-                (when (exists (lambda (y) (hashtable-ref tag-syms y #f)) (vector->list sv))
+                (when (or (exists (lambda (y) (hashtable-ref tag-syms y #f)) (vector->list sv))
+                          (let ((u (vector-ref x 2)))
+                            (and (vector? u) (eq? (hdce-unit-kind u) 'prune)
+                                 (exists (lambda (n) (hashtable-ref tag-srcs n #f)) (hdce-unit-keys u)))))
                   (vector-for-each
                     (lambda (t)
                       (unless (hashtable-ref seen-tag t #f)

@@ -47,8 +47,23 @@ fi
 [ "$mode" = --if-stale ] && echo "seed: missing or older than its sources; minting from $from" >&2
 
 if ! seed_converge "$start/prelude.ss" "$start/image.ss" "$tmp"; then
-  echo "re-mint failed (from $from)" >&2
-  exit 1
+  # The seed is untracked, so it survives a checkout: one minted from newer
+  # sources can call a runtime helper an older tree lacks, and then never
+  # mints that tree's seed. stage0 is what the tree pins, so try it before
+  # failing every target that waits on the seed.
+  if [ "$from" = "stage0" ]; then
+    echo "re-mint failed (from stage0)" >&2
+    exit 1
+  fi
+  echo "re-mint from the current seed failed; minting from stage0" >&2
+  rm -rf "$tmp"
+  tmp="$(seed_workdir)"
+  from="stage0"
+  start="$(seed_stage0_dir)"
+  if ! seed_converge "$start/prelude.ss" "$start/image.ss" "$tmp"; then
+    echo "re-mint failed (from the current seed, then from stage0)" >&2
+    exit 1
+  fi
 fi
 seed_install "$tmp" "$stamp"
 echo "minted seed from $from (converged after $SEED_PASSES pass(es))"

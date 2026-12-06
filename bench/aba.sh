@@ -19,7 +19,9 @@ export JOLT_CHEZ_CSV="$csv"
 
 # All three are overridable so a stage can be A/B'd against an exact commit pair
 # (ABA_BASE/ABA_TARGET) and include the runtime .ss files it touches (COMPILER_FILES).
-COMPILER_FILES="${COMPILER_FILES:-host/chez/seed/image.ss jolt-core/jolt/passes/types.clj}"
+# The seed is generated, not tracked (#2139): each side's is minted from the
+# compiler sources it checks out (stash_compiler), never checked out itself.
+COMPILER_FILES="${COMPILER_FILES:-jolt-core/jolt/passes/types.clj}"
 BENCHES="${BENCHES:-fib:30 mandelbrot:200 collections:30000 mono-dispatch:2000 dispatch:2000 binary-trees:14}"
 RUNS=5
 BASE="${ABA_BASE:-HEAD~1}"
@@ -27,6 +29,9 @@ TARGET="${ABA_TARGET:-HEAD}"
 
 stash_compiler () { # $1 = ref
   git checkout "$1" -- $COMPILER_FILES
+  # a built binary's compiler comes from the seed, so mint it from what was
+  # just checked out (a no-op when nothing the seed depends on changed)
+  sh host/chez/remint.sh --if-stale
 }
 
 time_bench () { # echoes "mean" value (ms) averaged over RUNS builds... no: one build, RUNS runs

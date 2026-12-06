@@ -62,7 +62,7 @@
 (define (sample-rec-sites r) (vector-ref r 4))
 
 ;; A stack is a vector of sites, innermost first. A site is #(id name
-;; source-pair), one per thread for each place a frame was seen stopped, so two
+;; source-pair code-weak-pair), one per thread for each place a frame was seen stopped, so two
 ;; stacks are the same when their sites are the same objects, and the hash folds
 ;; the small fixnum ids.
 (define (sample-stack-hash v)
@@ -87,7 +87,11 @@
          (hit (assv offset by-off)))
     (if hit
         (cdr hit)
-        (let ((site (vector (vector-ref r 8) (sa-code-name code) (sa-frame-source-pair frame) code)))
+        ;; the code only weakly: the site is the value of SITES, a weak table
+        ;; keyed by that code, and a value holding its key strongly keeps the key,
+        ;; and every dead fn's code it reaches, for as long as the samples live
+        (let ((site (vector (vector-ref r 8) (sa-code-name code) (sa-frame-source-pair frame)
+                            (weak-cons code #f))))
           (vector-set! r 8 (fx+ 1 (vector-ref r 8)))
           (hashtable-set! sites code (cons (cons offset site) by-off))
           site))))
@@ -194,6 +198,12 @@
     (set! jolt-sample-stop-stats (sa-stats))))
 
 ;; --- reading ------------------------------------------------------------------
+;; The code a site was seen in, while it is alive; #f once collected (a core fn,
+;; the one case srcreg-logical-frames needs it for, never is).
+(define (sample-site-code site)
+  (let ((w (vector-ref site 3)))
+    (and (weak-pair? w)
+         (let ((c (car w))) (and (not (bwp-object? c)) c)))))
 ;; A site's frames as #(name file line def-line), innermost first: one site can
 ;; stand for several fns when code was inlined into it. #f where there is none.
 (define (sample-site-frames site cache)
@@ -203,7 +213,7 @@
                      (list (vector "[truncated]" #f #f #f))
                      (map sample-frame-row
                           (srcreg-logical-frames nm (lambda () (vector-ref site 2))
-                                                 (vector-ref site 3))))))
+                                                 (sample-site-code site))))))
         (hashtable-set! cache site fs)
         fs)))
 (define (sample-frame-row f)

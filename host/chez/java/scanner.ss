@@ -241,10 +241,10 @@
 ;; --- patterns ----------------------------------------------------------------------
 (define (sc-pattern p) (if (regex-t? p) p (jolt-re-pattern p)))
 ;; Does regex P match the WHOLE of token T? (hasNext(pattern) / next(pattern))
+;; A full match, Matcher.matches(): "a|ab" matches "ab", though its leftmost
+;; search hit is "a".
 (define (sc-token-matches? p t)
-  (let ((m (irregex-search (regex-t-irx p) t 0 (string-length t))))
-    (and m (fx=? (irregex-match-start-index m 0) 0) (fx=? (irregex-match-end-index m 0) (string-length t))
-         (or (irregex-match (regex-t-irx p) t) m))))
+  (irregex-match (regex-t-irx p) t))
 ;; A matcher over S whose last match is P's first match at or after FROM — what
 ;; .match hands back.
 (define (sc-matcher-at p s from)
@@ -356,13 +356,18 @@
       (when src (record-method-dispatch src "close" jolt-nil))))
   jolt-nil)
 
+;; tokens(): read as the stream is consumed, so (.limit (.tokens sc) 2) over
+;; System/in or a socket answers after two tokens instead of reading to EOF.
 (define (sc-tokens self)
   (sc-ensure-open self)
-  (let loop ((acc '()))
-    (let ((t (sc-token self)))
-      (if t
-          (begin (sc-take! self) (loop (cons t acc)))
-          (make-stream 'ref (list->cseq (reverse acc)))))))
+  (make-stream 'ref
+    (let loop ()
+      (jolt-make-lazy-seq
+        (lambda ()
+          (let ((t (sc-token self)))
+            (if t
+                (begin (sc-take! self) (jolt-cons t (loop)))
+                jolt-nil)))))))
 
 (define (sc-int-methods name type)
   (list (cons (string-append "next" name)

@@ -1,6 +1,6 @@
 ;; run-unit.ss — host-specific unit gate.
 ;;
-;; Loads the checked-in seed + spine, reads test/chez/unit.edn, and for each case
+;; Loads the minted seed + spine, reads test/chez/unit.edn, and for each case
 ;; evaluates :expr (wrapped in (do ...), as `jolt -e` does) and compares its PRINTED
 ;; value (jolt-repl-str, the readable `-e` printer — an :expected string for a
 ;; string result therefore carries its quotes) to the literal :expected string.

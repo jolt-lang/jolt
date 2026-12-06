@@ -463,6 +463,9 @@
          (equal? (jch-registered-name "t8c.a_ns.Rec") "t8c.a-ns.Rec")
          (equal? (jch-registered-name "t8c.a_ns.Leaf") "t8c.a-ns.Leaf")
          (equal? (jch-fqn-of-simple "IMore") "t8c.a-ns.IMore")))
+;; ten classes sharing a simple name, registered in order: the first answers
+(do ((i 0 (+ i 1))) ((= i 10))
+  (jch-register-supers! (format "t8c.n~a.Dup" i) (list "java.lang.Object")))
 ;; dropping a super can unmodel a name, so that one rebuilds
 (jch-set-supers! "t8c.a-ns.Rec" (list "java.lang.Object"))
 (ok "8c. a super that only Rec named is gone after it is dropped"
@@ -470,7 +473,10 @@
 ;; first registered wins for a simple name, as the table's comment says
 (jch-register-supers! "t8c.b-ns.Rec" (list "java.lang.Object"))
 (ok "8c. a later class with the same simple name does not take it over"
-    (equal? (jch-fqn-of-simple "Leaf") "t8c.a-ns.Leaf"))
+    (and (equal? (jch-fqn-of-simple "Leaf") "t8c.a-ns.Leaf")
+         ;; Rec's winner was picked before the drop above, and survives it
+         (equal? (jch-fqn-of-simple "Rec") "t8c.a-ns.Rec")
+         (equal? (jch-fqn-of-simple "Dup") "t8c.n0.Dup")))
 
 ;; --- 8d. a miss takes the mutex only when a write overlapped it -------------
 ;; A miss used to be re-read under jch-cache-mutex every time, so threads that
