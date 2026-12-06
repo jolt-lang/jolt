@@ -632,7 +632,7 @@ errorkinds:
 irvalidate:
 	@sh host/chez/ir-validate-smoke.sh
 
-# Every var the checked-in seed defines exists after the seed loads. The seed's
+# Every var the minted seed defines exists after the seed loads. The seed's
 # forms are emitted guard-wrapped so the MINT can skip one that fails to compile
 # (remint.sh fails on a nonzero skip count); the same guard is in the emitted
 # text, so it equally swallows a form that raises when the seed LOADS, and that

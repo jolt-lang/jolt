@@ -275,7 +275,7 @@
           (let* ((fk (watch-dir-identity fp))
                  (existing (jolt-with-mutex (watch-service-state-mu st)
                              (hashtable-ref (watch-service-state-keys st) fk #f)))
-                 (key (or existing
+                 (built (or existing
                           (let ((entries (make-hashtable string-hash string=?)))
                             (for-each (lambda (e) (hashtable-set! entries (car e) (cons (cdr e) 0)))
                                       (or (watch-list-dir fp) '()))
@@ -284,20 +284,29 @@
                                                               (make-hashtable string-hash string=?)
                                                               kinds period 0 #f entries 0
                                                               (watch-pin fp)))))))
-            (jolt-with-mutex (watch-service-state-mu st)
-              (unless (watch-service-state-open? st)
-                (unless existing (watch-unpin! (wkey-st key)))
-                (watch-closed!))
-              (let ((ks (wkey-st key)) (now (current-time 'time-monotonic)))
-                (hashtable-set! (watch-service-state-keys st) fk key)
-                (watch-key-state-kinds-set! ks kinds)
-                (watch-key-state-period-set! ks period)
-                (watch-key-state-due-set! ks (+ (* 1000 (time-second now)) (quotient (time-nanosecond now) 1000000)
-                                                (* 1000 period)))
-                (watch-key-state-enabled?-set! ks #t)
-                (watch-changed! st)))
-            (watch-ensure-thread! ws)
-            key))))))
+            ;; the key was built with the mutex released, so another register of
+            ;; the same directory may have put one in first: that one is THE key
+            ;; (the JDK's register answers the same key to both), and ours,
+            ;; never published, gives its pin back
+            (let ((key
+                   (jolt-with-mutex (watch-service-state-mu st)
+                     (unless (watch-service-state-open? st)
+                       (unless existing (watch-unpin! (wkey-st built)))
+                       (watch-closed!))
+                     (let* ((raced (and (not existing)
+                                        (hashtable-ref (watch-service-state-keys st) fk #f)))
+                            (key (if raced (begin (watch-unpin! (wkey-st built)) raced) built))
+                            (ks (wkey-st key)) (now (current-time 'time-monotonic)))
+                       (hashtable-set! (watch-service-state-keys st) fk key)
+                       (watch-key-state-kinds-set! ks kinds)
+                       (watch-key-state-period-set! ks period)
+                       (watch-key-state-due-set! ks (+ (* 1000 (time-second now)) (quotient (time-nanosecond now) 1000000)
+                                                       (* 1000 period)))
+                       (watch-key-state-enabled?-set! ks #t)
+                       (watch-changed! st)
+                       key))))
+              (watch-ensure-thread! ws)
+              key)))))))
 (hashtable-set! (nio-provider-path-ops default-nio-provider) "register" watch-register)
 
 ;; ---- WatchKey -----------------------------------------------------------------------

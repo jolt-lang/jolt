@@ -1,4 +1,4 @@
-;; run-seed-defs.ss — every var the checked-in seed defines is DEFINED after the
+;; run-seed-defs.ss — every var the minted seed defines is DEFINED after the
 ;; seed loads.
 ;;
 ;; The seed's top-level forms are emitted guard-wrapped (emit-image.ss, ei-emit-ns

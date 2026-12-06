@@ -265,9 +265,9 @@ three feed.
 Run the suite on `main`, then on the branch, back to back on a quiet machine,
 and compare the `mean:` lines; a pass is worth landing when it moves the row
 whose axis it targets. `bench/aba.sh` automates an A1/B/A2 over a fixed set of
-benches: it checks out the parent's compiler files, builds and times each bench
-against `HEAD`, then restores the working tree — A1≈A2 rules out drift, B vs A
-is the change.
+benches: it checks out the parent's compiler files, re-mints the (untracked)
+seed from them, builds and times each bench against `HEAD`, then restores the
+working tree — A1≈A2 rules out drift, B vs A is the change.
 
 `aba.sh` compiles with `jolt build`, whose binaries are baked with tracing off,
 so it is structurally blind to anything that only exists on the `jolt run` /

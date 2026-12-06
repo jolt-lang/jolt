@@ -107,6 +107,34 @@
                "(define (make-uri s) (mk \"uri\" s))\n")
               "(make-uri 1)")
        #t)
+(check "a tag computed by a call keeps the tag its function spells"
+       (kept? 'register-host-methods!
+              (string-append
+               "(register-host-methods! \"atomic-long-array\" (list))\n"
+               "(define (arr-tag k) (if (eq? k 'long) \"atomic-long-array\" \"atomic-integer-array\"))\n"
+               "(define (make-arr k n) (make-jhost (arr-tag k) n))\n"
+               "(define (new-long-arr n) (make-arr 'long n))\n")
+              "(new-long-arr 3)")
+       #t)
+(check "an enum registration is a root: its constants reach code that never names the class"
+       (kept? 'register-enum-class! "(register-enum-class! \"java.lang.Thread$State\" (list))\n" "")
+       #t)
+(check "a method cond whose every clause is dropped still reads"
+       (begin
+         (shake (string-append
+                 "(register-host-methods! \"t\" (list))\n"
+                 "(define (open-t p) (make-jhost \"t\" p))\n"
+                 "(define (disp x method) (cond ((string=? method \"frob\") 1)))\n"
+                 "(disp 1 \"q\")\n")
+                "(open-t 1)")
+         (let* ((txt (hdce-read-file (string-append dir "/runtime.ss")))
+                (forms (map car (hdce-read-forms txt))))
+           (and (exists (lambda (f) (and (pair? f) (eq? (car f) 'define) (equal? (cadr f) '(disp x method))))
+                        forms)
+                (not (exists (lambda (f) (let walk ((f f))
+                                           (and (pair? f) (or (equal? f '(cond)) (walk (car f)) (walk (cdr f))))))
+                             forms)))))
+       #t)
 (check "a derived tag keeps its parent's table"
        (kept? 'register-host-methods!
               (string-append

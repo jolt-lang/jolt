@@ -364,15 +364,19 @@
         (let ((h (jolt-text-hash60* s)))
           (set! jolt-text-hash-memo (cons s h))
           h))))
+;; A and B pass 2^29, so fx ops would raise on a 32-bit Chez (tpb32l): generic
+;; ones, which stay fixnum on a 64-bit host (every value is under 2^62) and cost
+;; about 13% on a long text. Not hasheq.ss's width ops: Gambit includes this file
+;; and has no define-width-op.
 (define (jolt-text-hash60* s)
   (let ((n (string-length s)))
     (let loop ((i 0) (a 2166136261) (b 7))
       (if (fx=? i n)
-          (+ (* (fxlogand a #x3FFFFFFF) (expt 2 30)) b)
+          (+ (* (bitwise-and a #x3FFFFFFF) (expt 2 30)) b)
           (let ((c (char->integer (string-ref s i))))
             (loop (fx+ i 1)
-                  (fxlogand (fx* (fxlogxor a c) 16777619) #xFFFFFFFF)
-                  (fxlogand (fx+ (fx* b 31) c) #x3FFFFFFF)))))))
+                  (bitwise-and (* (bitwise-xor a c) 16777619) #xFFFFFFFF)
+                  (bitwise-and (+ (* b 31) c) #x3FFFFFFF)))))))
 ;; --- per-form name frames -----------------------------------------------------
 ;; While a top-level form compiles to run (compile-eval.ss jolt-analyze-emit-form,
 ;; and the loaders' re-read of a form whose read minted names), every counter

@@ -80,8 +80,12 @@
 ;;
 ;; What one class row puts in each table is defined ONCE, by the three
 ;; jch-*-add! below: the builders (jch-known-table and the rest) fold them over
-;; the whole graph and a register applies them to its own row, so a table
-;; built from scratch and one grown in place cannot disagree.
+;; the whole graph and a register applies them to its own row. The simple-name
+;; table is the one whose answer depends on order (first registered wins), and a
+;; fold over the graph runs in bucket order, so a rebuild after a dropped super
+;; starts from the old table's winners that are still in the graph
+;; (jch-rebuild-simple->fqn/locked): without that, whether a drop happened
+;; between two registers decided which of two same-named classes answered.
 (define (jch-known-add! t name supers)
   (for-each (lambda (n)
               (hashtable-set! t n #t)
@@ -113,11 +117,31 @@
      (let ((j jch-jvm-name-cache)) (when j (jch-jvm-name-add! j name)))
      (let ((sf jch-simple->fqn-cache)) (when sf (jch-simple->fqn-add! sf name supers))))))
 (define (jch-drop-name-caches!/locked)
-  (jch-name-write!/locked
-   (lambda ()
-     (set! jch-known-cache #f)
-     (set! jch-simple->fqn-cache #f)
-     (set! jch-jvm-name-cache #f))))
+  (let ((sf (jch-rebuild-simple->fqn/locked)))
+    (jch-name-write!/locked
+     (lambda ()
+       (set! jch-known-cache #f)
+       (set! jch-simple->fqn-cache sf)
+       (set! jch-jvm-name-cache #f)))))
+;; The simple-name table rebuilt from the graph, keeping each winner of the
+;; published one whose class the graph still names; #f when none is published.
+(define (jch-rebuild-simple->fqn/locked)
+  (let ((old jch-simple->fqn-cache))
+    (and old
+         (let ((live (make-hashtable string-hash string=?))
+               (t (make-hashtable string-hash string=?)))
+           (let-values (((keys vals) (hashtable-entries jvm-class-parents)))
+             (vector-for-each
+               (lambda (k supers)
+                 (hashtable-set! live k #t)
+                 (for-each (lambda (n) (hashtable-set! live n #t)) supers))
+               keys vals)
+             (let-values (((segs fqns) (hashtable-entries old)))
+               (vector-for-each
+                 (lambda (seg fqn) (when (hashtable-ref live fqn #f) (hashtable-set! t seg fqn)))
+                 segs fqns))
+             (vector-for-each (lambda (k supers) (jch-simple->fqn-add! t k supers)) keys vals))
+           t))))
 
 ;; Merge direct supers for a class (union with any already registered). Public so
 ;; libraries can graft their own classes onto the modeled hierarchy.
