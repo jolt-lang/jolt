@@ -58,7 +58,10 @@ jobs:
         uses: actions/cache@v5
         with:
           path: ~/chez-opt
-          key: glibc-floor-chez-v10.4.1-${{ matrix.name }}-pic-v2
+          # keyed on the patches, as every other Chez cache is: without it a
+          # kernel cached before a patch landed was reused, and the floor build
+          # ran on a Chez that is not the one the releases ship
+          key: glibc-floor-chez-v10.4.1-${{ matrix.name }}-pic-v2-${{ hashFiles('host/chez/chez-patches/*.patch') }}
 
       - name: Build jolt in ${{ matrix.image }}
         run: |
