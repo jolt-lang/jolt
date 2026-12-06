@@ -641,7 +641,7 @@
                    (hashtable-set! t k (+ n 1))
                    n))
                 ((eq? t 'process)
-                 (with-mutex jolt-form-eval-count-mutex
+                 (jolt-with-mutex jolt-form-eval-count-mutex
                    (set! jolt-form-eval-count (+ jolt-form-eval-count 1))
                    ;; below 0, which is the first count a load gives a form, so
                    ;; an eval never repeats a load's names for the same form
