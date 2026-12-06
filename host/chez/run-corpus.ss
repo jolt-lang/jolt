@@ -411,8 +411,7 @@
          ;; punt regression cannot pass silently.
          (allowed-reason-caps '((unsupported-op . 25)
                                 (direct-linking . 10)
-                                (compile-files . 10)
-                                (aot-capture . 25)))
+                                (compile-files . 10)))
          (allowed-ops '(ffi-layout ffi-fn ffi-callable native-region host
                         let-values inline-guard proto-guard letrec-shape))
          (unexpected-reasons (filter (lambda (p) (not (assq (car p) allowed-reason-caps))) by-reason))

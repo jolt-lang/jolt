@@ -142,8 +142,7 @@
   (not (t0-check-punt-census 400
                              '((unsupported-op . 25)
                                (direct-linking . 10)
-                               (compile-files . 10)
-                               (aot-capture . 25))
+                               (compile-files . 10))
                              #t)))
 (flush-output-port)
 (exit (if (or (< total-ok floor) t0-census-fails) 1 0))

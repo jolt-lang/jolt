@@ -315,7 +315,6 @@
   (not (t0-check-punt-census 100
                              '((unsupported-op . 10)
                                (direct-linking . 10)
-                               (compile-files . 10)
-                               (aot-capture . 25))
+                               (compile-files . 10))
                              #f)))
 (exit (if (and (zero? fails) (not t0-census-fails)) 0 1))

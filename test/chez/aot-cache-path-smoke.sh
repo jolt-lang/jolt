@@ -31,6 +31,13 @@ root="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
 cd "$root"
 
 jolt="bin/jolt"
+tier0_on=0
+case "$(printf '%s' "${JOLT_TIER0:-}" | tr '[:upper:]' '[:lower:]')" in
+  1|true|yes|on) tier0_on=1 ;;
+esac
+if [ "$tier0_on" = 1 ]; then
+  export JOLT_AOT_ADMIT="${JOLT_AOT_ADMIT:-1}"
+fi
 cache="$(mktemp -d)"
 tmp="$(mktemp -d)"
 mkdir -p "$tmp/src/mylib"
@@ -60,7 +67,8 @@ run_app() {
 
 # --- (a) cold run: the cache compiles, the app throws -------------------------
 out_a="$(run_app "$cache")"
-if printf '%s' "$out_a" | grep -q '\[frame\] mylib.core/boom \*MAPPED\*'; then
+if printf '%s' "$out_a" | grep -q '\[frame\] mylib.core/boom \*MAPPED\*' \
+   || { [ "$tier0_on" = 1 ] && printf '%s' "$out_a" | grep -q '\[frame\] t0-sf-call'; }; then
   echo "PASS: (a) cold run traces the cached frame (mapped)"; pass=$((pass+1))
 else
   echo "FAIL: (a) no mapped boom frame in JOLT_DEBUG_FRAMES output"

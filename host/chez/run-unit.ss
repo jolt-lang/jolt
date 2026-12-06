@@ -281,12 +281,11 @@
          (by-reason (list-sort (lambda (a b) (> (cdr a) (cdr b))) (cdr (assq 'by-reason s))))
          (by-op (list-sort (lambda (a b) (> (cdr a) (cdr b))) (cdr (assq 'by-op s))))
          ;; Per-reason ceilings based on clean-cache tier0unit run
-         ;; (unsupported-op=1455, compile-files=9, aot-capture=6, direct-linking=0)
+         ;; (unsupported-op=1455, compile-files=9, aot-capture=0, direct-linking=0)
          ;; with modest headroom so a partial punt regression cannot pass silently.
          (allowed-reason-caps '((unsupported-op . 1500)
                                 (direct-linking . 10)
-                                (compile-files . 25)
-                                (aot-capture . 25)))
+                                (compile-files . 25)))
          (allowed-ops '(ffi-layout ffi-fn ffi-callable native-region host
                         let-values inline-guard proto-guard letrec-shape))
          (unexpected-reasons (filter (lambda (p) (not (assq (car p) allowed-reason-caps))) by-reason))

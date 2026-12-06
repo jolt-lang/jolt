@@ -95,13 +95,23 @@
       (ok "trace-frames does not punt" (= 0 (reason-count s 'trace-frames)))
       (ok "trace-frames executes on Tier-0" (= 1 (stat-ref s 'executed))))
 
-    ;; aot-capture
+    ;; aot-capture (non-tee: clojure.core/compile, jolt.loader, build-jolt) still punts
     (t0-stats-reset!)
     (let ((p (open-output-string)))
-      (parameterize ((jolt-aot-capture p))
+      (parameterize ((jolt-aot-capture p) (jolt-aot-tier0-tee #f))
         (jolt-compile-eval "(+ 2 3)" "user"))
       (ok "punt predicate: aot-capture" (= 1 (reason-count (jolt-tier0-stats) 'aot-capture)))
       (ok "aot-capture received emitted scm" (> (string-length (get-output-string p)) 0)))
+
+    ;; aot-capture with jolt-aot-tier0-tee executes on Tier-0 AND tees emitted scm
+    (t0-stats-reset!)
+    (let ((p (open-output-string)))
+      (parameterize ((jolt-aot-capture p) (jolt-aot-tier0-tee #t))
+        (ok "tier0-tee eval (+ 2 3) => 5" (equal? 5 (jolt-compile-eval "(+ 2 3)" "user"))))
+      (let ((s (jolt-tier0-stats)))
+        (ok "tier0-tee does not punt on aot-capture" (= 0 (reason-count s 'aot-capture)))
+        (ok "tier0-tee executes on Tier-0" (= 1 (stat-ref s 'executed)))
+        (ok "tier0-tee wrote emitted scm" (> (string-length (get-output-string p)) 0))))
 
     ;; in-build
     (t0-stats-reset!)

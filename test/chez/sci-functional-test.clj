@@ -346,7 +346,7 @@
                           (by-r (cdr (assq 'by-reason s)))
                           (by-o (cdr (assq 'by-op s)))
                           (caps '((unsupported-op . 25) (direct-linking . 10)
-                                  (compile-files . 10) (aot-capture . 25)))
+                                  (compile-files . 10)))
                           (ops '(ffi-layout ffi-fn ffi-callable native-region host
                                  let-values inline-guard proto-guard letrec-shape))
                           (bad-r (filter (lambda (p) (not (assq (car p) caps))) by-r))

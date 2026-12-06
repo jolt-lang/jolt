@@ -4352,6 +4352,11 @@
                                        (formc-compile scm traced? (formc-datum scm traced? name)))))
               (formc-store! path hdr fasl
                          (string-append ".part" (number->string (get-process-id)))))))))))
+;; Under JOLT_TIER0=1, ordinary top-level forms execute directly from IR closures
+;; in host/chez/interp.ss without emitting Scheme text, bypassing this text-keyed
+;; form cache. Forms that punt from Tier-0 (e.g. direct-linking, FFI) and Tier-1
+;; tier-up compiles still flow through jolt-form-cache-run; JOLT_TIER0=0 keeps
+;; full form-cache coverage for every compiled form.
 (define (jolt-form-cache-run scm traced? name)
   (if (not (formc-enabled?))
       (jolt-eval-top-form (jolt-ce-scm-datum scm traced? name))

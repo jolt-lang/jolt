@@ -372,8 +372,7 @@
   (not (t0-check-punt-census 100
                              '((unsupported-op . 10)
                                (direct-linking . 10)
-                               (compile-files . 10)
-                               (aot-capture . 25))
+                               (compile-files . 10))
                              #f)))
 (if (and (= fails 0) (not t0-census-fails))
     (begin (printf "fibers-go-test: PASS — go on fibers, alts! wait set\n") (exit 0))

@@ -185,8 +185,7 @@
                   (if (and (number? min-n) (exact? min-n) (integer? min-n) (> min-n 0)) min-n 1)
                   `((unsupported-op . ,(if (and (number? ucap) (exact? ucap) (integer? ucap) (>= ucap 0)) ucap 25))
                     (direct-linking . 10)
-                    (compile-files . 10)
-                    (aot-capture . 25))
+                    (compile-files . 10))
                   #f
                   (if (and (number? pct-n) (exact? pct-n) (integer? pct-n) (> pct-n 0)) pct-n 95))))))))
 
