@@ -195,11 +195,15 @@ TEST-GATES := submodules selfhost ci
 # re-mints it from that seed. seed/.stamp records the inputs it was minted from,
 # so this is a ~50 ms check when nothing changed. Every target that loads the
 # seed, directly or through bin/jolt, waits on it; SEED-FREE are the static
-# checks that read neither.
+# checks that read neither, and the Gambit gates, which skip without Gambit
+# and otherwise reach the seed through gambit-seed-fresh: one that waited on
+# `seed` would demand a provisioned Chez just to print its skip line.
 seed: | submodules $(JOLT-CHEZ)
 	@sh host/chez/remint.sh --if-stale
-SEED-FREE := submodules seed remint shelloutcheck attributioncheck noticecheck readmecheck portcheck lockcheck
-SEED-USERS := $(filter-out $(SEED-FREE),$(sort $(JOLT-TARGETS-NEEDING-DEPS) $(CI-GATES) $(TEST-GATES) gambit-seed-fresh gambitseed \
+SEED-FREE := submodules seed remint shelloutcheck attributioncheck noticecheck readmecheck portcheck lockcheck \
+  gambit-seed-fresh gambitcheck gambitkernel gambitgencheck gambitboot gambiteval gambitunbound gambitvars \
+  gambitstatics gambittwins gambitprofile gambitweb
+SEED-USERS := $(filter-out $(SEED-FREE),$(sort $(JOLT-TARGETS-NEEDING-DEPS) $(CI-GATES) $(TEST-GATES) gambitseed \
   bionic-ci census documented-record dynbench fibersbench fibersresidue fuzz fuzzcheck nativeemitgate regexanchorcheck-regen))
 $(SEED-USERS): | seed
 
@@ -2310,6 +2314,7 @@ gambitgencheck:
 # otherwise.
 gambit-seed-fresh:
 	@if [ -x "$(GAMBIT_GSI)" ] || [ -x "$(GAMBIT_GSC)" ]; then \
+	  sh host/chez/remint.sh --if-stale || exit 1; \
 	  want=$$(sh -c '. host/chez/seed-lib.sh && seed_gambit_stamp') || exit 1; \
 	  if [ ! -f host/gambit/seed/prelude.ss ] || [ ! -f host/gambit/seed/image.ss ] \
 	     || [ "$$(cat host/gambit/seed/.stamp 2>/dev/null)" != "$$want" ]; then \
