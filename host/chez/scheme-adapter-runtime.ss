@@ -803,6 +803,53 @@
                             (and (= hi #x80000000) (not (#%$bigpositive? x))
                                  (eqv? 0 (#%$object-ref 'unsigned-32 x
                                                         (fx+ sa-bignum-data-disp 4))))))))))))
+;; (sa-define-sourced-syntax name transformer): define-syntax, except that
+;; what the expansion's template made carries the source position of the form
+;; it expands. A syntax-rules template has no position of its own (or the
+;; macro definition's, when that file was read annotated), so every call a
+;; numeric fast-path macro expands into had a return point Chez kept no source
+;; for, and a sampled frame stopped at one read at its fn's def line
+;; (jolt-1q1xz). The operands keep their own positions: a piece is left as it
+;; is when its position lies inside the use's span. A rebuilt piece below the
+;; top carries the position for the inspector only, no profile counter: under
+;; compile-profile the use counts once, as any call form does, and not once per
+;; piece of its expansion. Expansion time only: the
+;; code that runs is the same, and the walk is written into each expansion so
+;; nothing it needs has to be bound when the macro is used.
+(define-syntax sa-define-sourced-syntax
+  (syntax-rules ()
+    ((_ name transformer)
+     (define-syntax name
+       (let ((tr transformer))
+         (lambda (x)
+           (let ((out (tr x)) (ann (syntax->annotation x)))
+             (if (not ann)
+                 out
+                 (let* ((src (annotation-source ann))
+                        (sfd (source-object-sfd src))
+                        (bfp (source-object-bfp src))
+                        (efp (source-object-efp src)))
+                   ;; each piece answers itself and its stripped datum, built
+                   ;; bottom up: an operand's is the one its annotation holds
+                   (let-values (((form stripped)
+                                 (let walk ((s out) (opts (annotation-options debug profile)))
+                                   (let ((a (syntax->annotation s)))
+                                     (if (and a
+                                              (let ((o (annotation-source a)))
+                                                (and (eq? (source-object-sfd o) sfd)
+                                                     (fx<= bfp (source-object-bfp o))
+                                                     (fx<= (source-object-efp o) efp))))
+                                         (values s (annotation-stripped a))
+                                         (syntax-case s ()
+                                           ((e (... ...))
+                                            (let loop ((es #'(e (... ...))) (fs '()) (ds '()))
+                                              (if (null? es)
+                                                  (let ((ds (reverse ds)))
+                                                    (values (make-annotation (reverse fs) src ds opts) ds))
+                                                  (let-values (((f d) (walk (car es) (annotation-options debug))))
+                                                    (loop (cdr es) (cons f fs) (cons d ds))))))
+                                           (_ (values s (syntax->datum s)))))))))
+                     form))))))))))
 ;; Built arithmetically, exactly: (1 + m/2^20) * 2^(e-1023) for a normal field,
 ;; m * 2^-1042 for a subnormal one, each power of two from a table.
 (define sa-pow2-base 1100)

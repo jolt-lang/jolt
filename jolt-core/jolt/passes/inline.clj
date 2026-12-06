@@ -98,15 +98,20 @@
 
 (def ^:private inline-budget 120)
 
-(defn- body-size
-  "Node count of an inline-eligible body. A disallowed op contributes a number
-  larger than any budget, so the caller's (<= size budget) test fails and we
-  never try to inline (or alpha-rename) such a body. Only reached for safe ops,
-  so the shared child fold covers it exactly (leaves fold to 1)."
-  [node]
-  (if (not (safe-op? (get node :op)))
+(defn- body-size*
+  "Node count of a body whose every op passes ok?. A disallowed op contributes a
+  number larger than any budget, so the caller's (<= size budget) test fails and
+  we never try to inline (or alpha-rename) such a body. Only reached for allowed
+  ops, so the shared child fold covers it exactly (leaves fold to 1)."
+  [node ok?]
+  (if (not (ok? (get node :op)))
     100000
-    (reduce-ir-children (fn [acc c] (+ acc (body-size c))) 1 node)))
+    (reduce-ir-children (fn [acc c] (+ acc (body-size* c ok?))) 1 node)))
+
+(defn- body-size
+  "Node count of an inline-eligible body (body-size*, over safe-ops)."
+  [node]
+  (body-size* node safe-op?))
 
 ;; Growth budget per top-level form. The per-site check above bounds one splice;
 ;; nothing bounded how many a form takes, so a mid-size callee at many sites grew
@@ -1382,6 +1387,15 @@
 ;; How big an impl body a hot site takes. A hot site has earned more than the
 ;; guarded splice's budget, and the copy replaces a whole dispatch.
 (def ^:private spec-budget 400)
+
+;; What the specializer copies, beyond safe-ops: an impl body the open-world
+;; inliner already put a guarded splice in. Its :inline-guard test reads only the
+;; local its own let binds, which subst renames with that let, and the back end
+;; hoists the guard's token read into whatever form it ends up in. Without it a
+;; body was copyable only when its callee had no inline stash: loaded from the
+;; AOT cache it had none, compiled in this process it had one, so a first run
+;; inlined a level less than every later run (jolt-3q52l).
+(defn- spec-copy-op? [op] (or (safe-op? op) (= op :inline-guard)))
 (def ^:private spec-depth 4)
 
 (declare spec-walk)
@@ -1396,7 +1410,7 @@
         a (first (filter (fn [a] (and (nil? (get a :rest)) (= (count args) (count (get a :params)))))
                          (get (get hit :fn) :arities)))
         body (get a :body)]
-    (if (not (and pk a (<= (body-size body) spec-budget) (recur-bound? body false)))
+    (if (not (and pk a (<= (body-size* body spec-copy-op?) spec-budget) (recur-bound? body false)))
       node
       (let [locals (mapv (fn [_] (fresh "sa")) args)
             fv (fresh "pf")

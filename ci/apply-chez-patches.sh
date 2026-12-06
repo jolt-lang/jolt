@@ -10,7 +10,8 @@
 # tree restored from a cache or patched by an earlier step is left alone.
 #
 # The patches change the C kernel and Scheme sources (s/7.ss, s/inspect.ss,
-# s/vfasl.ss, s/arm64.ss, s/x86_64.ss, s/syntax.ss, s/cp0.ss), so the kernel and boot files must come
+# s/vfasl.ss, s/arm64.ss, s/x86_64.ss, s/syntax.ss, s/cp0.ss, s/cpnanopass.ss,
+# s/np-languages.ss), so the kernel and boot files must come
 # from the same patched build, which configure + make + install from one tree
 # guarantees. A jolt built against a stock Chez (Homebrew, a distro) still
 # works; it just pays the stock price for collect-safe foreign calls (see the
@@ -52,14 +53,6 @@ else
   apply() { patch -d "$src" -p1 -N -f -s < "$1"; }
 fi
 
-# What this script applied to the tree, one "<name> <cksum>" line per patch.
-# The reverse check alone cannot tell a patch is in once a later patch has
-# rewritten the lines it touched (0011 over 0009), so a fully patched extract
-# reused by provision-chez.sh failed to re-apply 0009. A recorded patch is not
-# checked again; one changed since (another cksum) is, as before.
-record="$src/.jolt-chez-patches"
-[ -f "$record" ] || : > "$record"
-
 for p in "$here"/host/chez/chez-patches/*.patch; do
   [ -f "$p" ] || continue
   name=$(basename "$p")
@@ -69,15 +62,10 @@ for p in "$here"/host/chez/chez-patches/*.patch; do
     echo "apply-chez-patches: $name has CRLF line endings; it must be checked out as written (.gitattributes)" >&2
     exit 1
   fi
-  sum=$(cksum < "$p" | awk '{print $1 "-" $2}')
-  if grep -qxF "$name $sum" "$record"; then
+  if applied "$p"; then
     echo "apply-chez-patches: $name already applied"
-  elif applied "$p"; then
-    echo "apply-chez-patches: $name already applied"
-    echo "$name $sum" >> "$record"
   else
     apply "$p"
-    echo "$name $sum" >> "$record"
     echo "apply-chez-patches: applied $name"
   fi
 done
