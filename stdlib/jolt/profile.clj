@@ -416,8 +416,8 @@
   "Self time per line, most first, as maps of :file, :line, :fn, :self-ms and
   :samples. A sample is charged to its innermost frame that has a source line.
   A frame stopped where Chez kept no source position reads at its fn's def
-  line: the usual case is a loop whose body is arithmetic, where the samples
-  land at the generic number calls the arithmetic expands into."
+  line: the usual case is a loop's own interrupt check, which is where a loop
+  that makes no out-of-line call is always stopped."
   []
   (->> (samples)
        (reduce (fn [acc {:keys [stack ms count]}]

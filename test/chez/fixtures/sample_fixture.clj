@@ -19,3 +19,12 @@
       (if (< r 8)
         (recur (inc r) (+ acc (hot m) (cold m)))
         acc))))
+
+;; arithmetic that leaves the fixnum fast path: the ratio sum is the generic +
+;; inside the arithmetic's expansion, an out-of-line call, which is where a
+;; frame in this loop stops
+(defn ratio-spin [n]
+  (loop [i 0 acc 0]
+    (if (< i n)
+      (recur (inc i) (+ acc 1/3))
+      acc)))

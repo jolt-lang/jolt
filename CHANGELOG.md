@@ -49,6 +49,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Sampled arithmetic reads at its own line.** A frame stopped in a call
+  that numeric code expands into (the generic `+` over ratios, a mixed
+  comparison, `jolt-add2`) had no source position, so `sample-lines` charged
+  it to the fn's def line. Those calls now carry the position of the
+  arithmetic they came from. A loop that makes no out-of-line call still
+  reads at the def line: Chez stops it at its interrupt check, which has no
+  position.
+
 - **Anonymous fns are named in samples and traces.** The sampler reported
   an anonymous fn as `jfn$clojure.core/mapv$0` with no file. It is now named
   as Clojure demunges its class, `clojure.core/mapv/fn--0`, with its def's

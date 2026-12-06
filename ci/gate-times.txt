@@ -135,6 +135,7 @@ buildscaling 10
 gosm 10
 lazyretain 10
 oparity 10
+arithsource 10
 recordinline 10
 stdlibratio 10
 cas 9

@@ -71,6 +71,19 @@
 (def report (with-out-str (prof/sample-report)))
 (check "report names the loop" (str/includes? report "sample-fixture/spin") true)
 
+;; A loop whose arithmetic leaves the fixnum fast path stops in the generic +
+;; its expansion calls out to, and that call reads at the arithmetic's own line,
+;; 29, rather than at the defn's (jolt-1q1xz). Before, no frame in the loop had
+;; a source position and every sample read at line 26.
+(prof/sample! {:interval-ms 1})
+((resolve 'sample-fixture/ratio-spin) 3000000)
+(prof/stop-sampling!)
+(let [ratio-lines (filter #(= 'sample-fixture/ratio-spin (:fn %)) (prof/sample-lines))
+      at (fn [l] (reduce + 0 (map :samples (filter #(= l (:line %)) ratio-lines))))]
+  (check (str "samples in ratio-spin read at the arithmetic's line ("
+              (at 29) " at 29, " (at 26) " at 26)")
+         (pos? (at 29)) true))
+
 ;; another thread is sampled too, as its own thread
 (prof/sample! {:interval-ms 1})
 @(future (hot n))
