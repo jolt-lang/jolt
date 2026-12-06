@@ -18,9 +18,9 @@
 ;;   b. a timer interrupt delivered in the loop stops a frame whose source is
 ;;      that self-call, for a Scheme loop and for jolt's emitted spin loop.
 ;;
-;; Every row needs the patched kernel. "Patched" is read off chez-patches/0010's
-;; probe, since the patch set is built as one unit; a stock kernel reports and
-;; passes, unless JOLT_REQUIRE_LOCKFREE_CHEZ=1 says it must carry the patches (CI).
+;; Every row needs the patched kernel, which test/chez/trap-source-probe.ss
+;; asks after; a kernel without 0014 reports and passes, unless
+;; JOLT_REQUIRE_LOCKFREE_CHEZ=1 says it must carry the patches (CI).
 
 (import (chezscheme))
 (load "host/chez/gate-boot.ss")
@@ -31,8 +31,8 @@
   (unless pred (set! fails (+ fails 1)) (printf "FAIL: ~a\n" name)))
 
 (define required? (equal? (getenv "JOLT_REQUIRE_LOCKFREE_CHEZ") "1"))
-(sa-define-inlinable! 'lst$probe '(lambda (x) (fx+ x 1)))
-(define patched? (sa-inline-recorded? 'lst$probe))
+(load "test/chez/trap-source-probe.ss")
+(define patched? (trap-check-has-source?))
 
 (define (emitf ns str)
   (let-values (((f j) (rdr-read-form str 0 (string-length str))))
@@ -126,13 +126,35 @@
 (define spin-scm
   (emitf "u" "(fn* ([n] (loop [i 0 acc 0] (if (< i n) (recur (inc i) (+ acc (bit-and i 7))) acc))))"))
 
+(define (self-call-bfps scm)
+  (let loop ((bs (own-return-point-bfps (compile-annotated scm))) (acc '()))
+    (cond ((null? bs) (reverse acc))
+          ((and (fixnum? (car bs)) (char=? (string-ref scm (car bs)) #\()
+                (not (memv (car bs) acc)))
+           (loop (cdr bs) (cons (car bs) acc)))
+          (else (loop (cdr bs) acc)))))
+;; A loop inside another: each loop's check reads at its own jump back, not
+;; at the inner loop's, which the outer loop's arm walks first.
+(define nested-loop
+  "(lambda (n m) (let outer ((i 0) (acc 0)) (if (fx< i n) (outer (fx+ i 1) (let inner ((j 0) (a acc)) (if (fx< j m) (inner (fx+ j 1) (fx+ a 1)) a))) acc)))")
+(define nested-spin-scm
+  (emitf "u" "(fn* ([n m] (loop [i 0 acc 0] (if (< i n) (recur (inc i) (loop [j 0 a acc] (if (< j m) (recur (inc j) (+ a 1)) a))) acc))))"))
+
 (if (or patched? required?)
     (begin
+      (let ((bfps (self-call-bfps nested-loop)))
+        (ok (format "a. nested loops: the outer check is the outer self-call (~s)" bfps)
+            (exists (lambda (b) (self-call-at? nested-loop b "outer")) bfps))
+        (ok (format "a. nested loops: the inner check is the inner self-call (~s)" bfps)
+            (exists (lambda (b) (self-call-at? nested-loop b "inner")) bfps)))
+      (let ((bfps (self-call-bfps nested-spin-scm)))
+        (ok (format "a. jolt's nested loops: each check reads at its own loop (~s)" bfps)
+            (= 2 (length (filter (lambda (b) (self-call-at? nested-spin-scm b "loop")) bfps)))))
       (check-loop "a loop on one branch" branch-loop "loop" (lambda (f) (f 30000000)))
       (check-loop "a loop on every branch" head-loop "loop" #f)
       (check-loop "jolt's spin loop" spin-scm "loop" (lambda (f) (f 30000000))))
-    (printf "SKIP: the rows need the patched Chez (chez-patches/0014); this one is stock\n"))
+    (printf "SKIP: the rows need the patched Chez (chez-patches/0014); this one lacks it\n"))
 
 (printf "~a/~a passed~a\n" (- total fails) total
-        (if (or patched? required?) "" " (stock kernel: every row skipped)"))
+        (if (or patched? required?) "" " (kernel without 0014: every row skipped)"))
 (when (> fails 0) (exit 1))

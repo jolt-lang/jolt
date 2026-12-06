@@ -54,13 +54,13 @@
 ;; The loop makes no out-of-line call, so every sample stops it at its own
 ;; interrupt check. A kernel carrying jolt's patches gives that check the
 ;; position of the loop's jump back to its head (chez-patches/0014), so the
-;; hottest line is inside the loop body, 4-6; a stock kernel reads it at spin's
-;; def line, 3. "Patched" is read off chez-patches/0010's probe, the patch set
-;; being built as one unit; CI's kernels all carry it (JOLT_REQUIRE_LOCKFREE_CHEZ).
+;; hottest line is inside the loop body, 4-6; a kernel without it reads it at
+;; spin's def line, 3. test/chez/trap-source-probe.ss asks the kernel; CI's
+;; kernels all carry the patch (JOLT_REQUIRE_LOCKFREE_CHEZ).
 (def patched-kernel?
   (= "#t" (scm/eval-string
-           "(begin (sa-define-inlinable! 'sample-test$probe '(lambda (x) x))
-                   (if (sa-inline-recorded? 'sample-test$probe) \"#t\" \"#f\"))")))
+           "(begin (load \"test/chez/trap-source-probe.ss\")
+                   (if (trap-check-has-source?) \"#t\" \"#f\"))")))
 (def lines (prof/sample-lines))
 (let [{:keys [file line fn]} (first lines)
       loop-body? (or patched-kernel? (= "1" (System/getenv "JOLT_REQUIRE_LOCKFREE_CHEZ")))]
@@ -84,16 +84,16 @@
 
 ;; A loop whose arithmetic leaves the fixnum fast path stops in the generic +
 ;; its expansion calls out to, and that call reads at the arithmetic's own line,
-;; 29, rather than at the defn's (jolt-1q1xz). Before, no frame in the loop had
-;; a source position and every sample read at line 26.
+;; 30, rather than at the defn's (jolt-1q1xz): under 5% at the def line, 27.
+;; Without the macros' positions about a third of the samples read there.
 (prof/sample! {:interval-ms 1})
 ((resolve 'sample-fixture/ratio-spin) 3000000)
 (prof/stop-sampling!)
 (let [ratio-lines (filter #(= 'sample-fixture/ratio-spin (:fn %)) (prof/sample-lines))
       at (fn [l] (reduce + 0 (map :samples (filter #(= l (:line %)) ratio-lines))))]
   (check (str "samples in ratio-spin read at the arithmetic's line ("
-              (at 29) " at 29, " (at 26) " at 26)")
-         (pos? (at 29)) true))
+              (at 30) " at 30, " (at 31) " at 31, " (at 27) " at 27)")
+         (and (pos? (at 30)) (< (* 20 (at 27)) (+ (at 27) (at 30) (at 31)))) true))
 
 ;; another thread is sampled too, as its own thread
 (prof/sample! {:interval-ms 1})

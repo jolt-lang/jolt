@@ -810,7 +810,10 @@
 ;; numeric fast-path macro expands into had a return point Chez kept no source
 ;; for, and a sampled frame stopped at one read at its fn's def line
 ;; (jolt-1q1xz). The operands keep their own positions: a piece is left as it
-;; is when its position lies inside the use's span. Expansion time only: the
+;; is when its position lies inside the use's span. A rebuilt piece below the
+;; top carries the position for the inspector only, no profile counter: under
+;; compile-profile the use counts once, as any call form does, and not once per
+;; piece of its expansion. Expansion time only: the
 ;; code that runs is the same, and the walk is written into each expansion so
 ;; nothing it needs has to be bound when the macro is used.
 (define-syntax sa-define-sourced-syntax
@@ -829,7 +832,7 @@
                    ;; each piece answers itself and its stripped datum, built
                    ;; bottom up: an operand's is the one its annotation holds
                    (let-values (((form stripped)
-                                 (let walk ((s out))
+                                 (let walk ((s out) (opts (annotation-options debug profile)))
                                    (let ((a (syntax->annotation s)))
                                      (if (and a
                                               (let ((o (annotation-source a)))
@@ -842,8 +845,8 @@
                                             (let loop ((es #'(e (... ...))) (fs '()) (ds '()))
                                               (if (null? es)
                                                   (let ((ds (reverse ds)))
-                                                    (values (make-annotation (reverse fs) src ds) ds))
-                                                  (let-values (((f d) (walk (car es))))
+                                                    (values (make-annotation (reverse fs) src ds opts) ds))
+                                                  (let-values (((f d) (walk (car es) (annotation-options debug))))
                                                     (loop (cdr es) (cons f fs) (cons d ds))))))
                                            (_ (values s (syntax->datum s)))))))))
                      form))))))))))

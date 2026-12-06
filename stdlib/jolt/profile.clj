@@ -416,8 +416,10 @@
   "Self time per line, most first, as maps of :file, :line, :fn, :self-ms and
   :samples. A sample is charged to its innermost frame that has a source line.
   A frame stopped where Chez kept no source position reads at its fn's def
-  line: the usual case is a loop's own interrupt check, which is where a loop
-  that makes no out-of-line call is always stopped."
+  line. A loop that makes no out-of-line call is always stopped at its own
+  interrupt check, which jolt's Chez reads at the loop's jump back to its head;
+  on a stock Chez that check has no position, so such a loop reads at the def
+  line."
   []
   (->> (samples)
        (reduce (fn [acc {:keys [stack ms count]}]

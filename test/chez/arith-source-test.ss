@@ -31,8 +31,9 @@
 
 ;; The emitted text read the way the traced eval path reads it
 ;; (compile-eval.ss jolt-ce-scm-datum), and read plain.
-(define (annotated-datum scm)
-  (let ((sfd (make-source-file-descriptor "arith-source"
+(define (annotated-datum scm) (annotated-datum-in "arith-source" scm))
+(define (annotated-datum-in name scm)
+  (let ((sfd (make-source-file-descriptor name
                                           (open-bytevector-input-port (string->utf8 scm)))))
     (call-with-values
      (lambda () (get-datum/annotations (open-string-input-port scm) sfd 0))
@@ -158,6 +159,35 @@
   (ok "seam: the template's call reads at the use"
       (let ((rps (source-return-points f)))
         (and (pair? rps) (andmap (lambda (rp) (eqv? (cdr rp) 19)) rps)))))
+
+
+;; An operand keeps its own position even when the use came from another file:
+;; a macro read from one file whose template uses the op on its own operand,
+;; expanded in a second file. The operand's call is in the second file.
+(eval (annotated-datum-in "arith-source-macro"
+        "(define-syntax arith-source-wrap (syntax-rules () ((_ e) (car (arith-source-probe e 2)))))"))
+(let* ((scm "(lambda (g y) (arith-source-wrap (g y)))")
+       (f (parameterize ((generate-inspector-information #t)
+                         (generate-procedure-source-information #f))
+            (compile (annotated-datum-in "arith-source-user" scm))))
+       (rp (find (lambda (rp) (equal? (car rp) '(g y))) (source-return-points f))))
+  (ok (format "seam: an operand from another file than the use keeps its own position (~s)" rp)
+      (and rp (eqv? (cdr rp) 33))))
+
+;; Under compile-profile the use counts once, as any call form does: the template
+;; pieces carry its position for the inspector but no profile counter of their
+;; own, so jolt.profile's :evals for the line is not multiplied by the expansion.
+(let* ((scm (emitf "u" "(fn* ([a b] (+ a b)))"))
+       (d (annotated-datum-in "arith-source-profile" scm))
+       (f (parameterize ((compile-profile 'source)) (compile d))))
+  (f 1 2)
+  (let* ((counts (filter (lambda (e) (equal? (source-file-descriptor-path (source-object-sfd (car e)))
+                                             "arith-source-profile"))
+                         (profile-dump)))
+         (spans (map (lambda (e) (cons (source-object-bfp (car e)) (source-object-efp (car e)))) counts))
+         (dup (let loop ((ss spans))
+                (cond ((null? ss) #f) ((member (car ss) (cdr ss)) (car ss)) (else (loop (cdr ss)))))))
+    (ok (format "profile: one counter per source span (~s has more)" dup) (not dup))))
 
 (printf "~a/~a passed  (~a ops x kinds x arities from op-registry)\n"
         (- total fails) total (pvec-count cases))
