@@ -5,6 +5,15 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **The browser bundle boots faster.** Gambit's JavaScript backend scans every
+  key on a lookup into any table whose test isn't `eq?`, so interning the
+  boot's ~4300 vars and its keywords took quadratic time. String- and
+  equal-keyed tables are now hashed into buckets on the Gambit targets.
+
 ## [0.8.34] - 2026-12-06
 
 The zip filesystem, `java.util.Scanner`, `FileChannel.map` and `WatchService`
