@@ -67,6 +67,28 @@ if wait_for "$p/out.txt" "3!" 20; then ok; else bad "the fix after a broken edit
 
 kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; pid=""
 
+# a script run by path, in a directory with no deps.edn: it is no namespace
+# jolt.reload tracks, so saving it used to change nothing
+s="$tmp/script"
+mkdir -p "$s"
+printf '(spit "out.txt" "one")\n' > "$s/hello.clj"
+(cd "$s" && exec "$JOLT" watch --interval 100 hello.clj > "$tmp/log" 2>&1) &
+pid=$!
+if wait_for "$s/out.txt" "one" 60; then ok; else bad "the script did not run under watch"; fi
+
+edit "$s/hello.clj" '(spit "out.txt" "two")'
+if wait_for "$s/out.txt" "two" 20; then ok; else bad "an edit to the watched script was not run"; fi
+
+edit "$s/hello.clj" '(spit "out.txt" (inc))'
+sleep 2
+if kill -0 "$pid" 2>/dev/null && grep -q "hello.clj" "$tmp/log"; then ok
+else bad "a broken script edit was not reported, or ended the watch"; fi
+
+edit "$s/hello.clj" '(ns hello) (spit "out.txt" "three")'
+if wait_for "$s/out.txt" "three" 20; then ok; else bad "the fix after a broken script edit was not run"; fi
+
+kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; pid=""
+
 # listed, with its usage
 if "$JOLT" help | grep -q '^  watch '; then ok; else bad "jolt help does not list watch"; fi
 if "$JOLT" watch --help | grep -q 'reload'; then ok; else bad "jolt watch --help prints no usage"; fi

@@ -746,27 +746,43 @@
 
 (defn- start-watch!
   "Scan DIRS now, then from a daemon thread every INTERVAL ms reload what changed
-  since the scan before."
-  [dirs interval]
+  since the scan before. SCRIPT, when given, is the file `jolt watch FILE` runs
+  and ARGS its arguments: it is no namespace jolt.reload tracks, so the thread
+  runs it again whenever its modification time changes."
+  [dirs interval script args]
   (require 'jolt.reload)
   ((resolve 'jolt.reload/init) {:dirs dirs :output :quiet :no-unload (constantly true)})
   (let [reload (resolve 'jolt.reload/reload)
-        say (fn [s] (binding [*out* *err*] (println (str "jolt watch: " s)) (flush)))]
+        say (fn [s] (binding [*out* *err*] (println (str "jolt watch: " s)) (flush)))
+        script-file (when (and script (not= "-" script)) (java.io.File. (file-arg script)))
+        modified #(when script-file (.lastModified script-file))
+        rerun (fn []
+                (binding [*command-line-args* (seq (drop-end-of-options args))]
+                  (load-file (.getPath script-file))))]
     (doto (Thread.
            (fn []
              ;; A file that does not read fails every poll until it is fixed,
              ;; so a failure is reported when it changes, not each time.
-             (loop [last-error nil]
+             (loop [last-error nil
+                    script-seen (modified)]
                (Thread/sleep interval)
-               (recur
-                (try
-                  (let [{:keys [loaded]} (reload {:log-fn nil})]
-                    (when (seq loaded) (say (str "reloaded " (str/join " " loaded))))
-                    nil)
-                  (catch :default e
-                    (let [text (watch-error-text e)]
-                      (when (not= text last-error) (say text))
-                      text)))))))
+               (let [error (try
+                             (let [{:keys [loaded]} (reload {:log-fn nil})]
+                               (when (seq loaded) (say (str "reloaded " (str/join " " loaded))))
+                               nil)
+                             (catch :default e
+                               (let [text (watch-error-text e)]
+                                 (when (not= text last-error) (say text))
+                                 text)))
+                     now (modified)]
+                 ;; a script is run again once per change, so a failed run is
+                 ;; reported once without the dedup the namespaces need
+                 (when (and script-file (not= now script-seen))
+                   (try
+                     (rerun)
+                     (say (str "reloaded " script))
+                     (catch :default e (say (watch-error-text e)))))
+                 (recur error now)))))
       (.setDaemon true)
       (.start))))
 
@@ -781,7 +797,9 @@
                    (resolve-current)
                    (try (resolve-current) (catch :default _ nil)))]
     (when resolved (apply-project! resolved))
-    (start-watch! (if resolved (watch-dirs resolved) []) interval)
+    (start-watch! (if resolved (watch-dirs resolved) []) interval
+                  (when (and (seq more) (not= "-m" (first more))) (first more))
+                  (rest more))
     (cond
       (empty? more) (repl-session)
       :else
@@ -1278,7 +1296,8 @@
      "                         run NS's -main or FILE, or with neither a REPL,"
      "                         and reload each project namespace whose source"
      "                         changes, with the ones that depend on it"
-     "                         (jolt.reload); polls every MS ms (default 500)"]]
+     "                         (jolt.reload), and FILE itself is run again when"
+     "                         it changes; polls every MS ms (default 500)"]]
    [nil
     ["  FILE [args]            the same, with `run` left out — so a file whose"
      "                         first line is `#!/usr/bin/env jolt` runs as an"
