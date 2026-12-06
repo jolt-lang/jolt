@@ -128,7 +128,7 @@ JOLT-TARGETS-NEEDING-DEPS := \
 # Only mark PHONY targets for names that have file system conflicts:
 .PHONY: seed nsaudit fuzz fuzzcheck kondocheck build install test ci mirlib bionic-ci ci-shard ci-shard-list gate-run-test gate-run-ci gate-run-bionic-ci gate-run-ci-shard gate-status hooks attributioncheck noticecheck monitormodel \
         gambitcheck gambitkernel gambiteval gambitseed gambitweb gambitprofile \
-        gambitgen gambitgencheck gambitseedcheck gambit-seed-fresh gambitunbound gambitunbound-regen gambitwebcheck \
+        gambitgen gambitgencheck gambitseedcheck gambit-seed-fresh gambitunbound gambitunbound-regen gambitwebcheck gambithashjs \
         gambitvars gambitvars-regen gambitstatics gambitstatics-regen gambittwins grenadinecheck \
         fibersbench dynbench \
         fibersresidue
@@ -202,7 +202,7 @@ seed: | submodules $(JOLT-CHEZ)
 	@sh host/chez/remint.sh --if-stale
 SEED-FREE := submodules seed remint shelloutcheck attributioncheck noticecheck readmecheck portcheck lockcheck \
   gambit-seed-fresh gambitcheck gambitkernel gambitgencheck gambitboot gambiteval gambitunbound gambitvars \
-  gambitstatics gambittwins gambitprofile gambitweb gambitwebcheck
+  gambitstatics gambittwins gambitprofile gambitweb gambitwebcheck gambithashjs
 SEED-USERS := $(filter-out $(SEED-FREE),$(sort $(JOLT-TARGETS-NEEDING-DEPS) $(CI-GATES) $(TEST-GATES) gambitseed \
   bionic-ci census documented-record dynbench fibersbench fibersresidue fuzz fuzzcheck nativeemitgate regexanchorcheck-regen))
 $(SEED-USERS): | seed
@@ -2500,6 +2500,19 @@ gambitwebcheck: gambit-seed-fresh
 		node host/gambit/web-smoke.cjs target/gambit/jolt-web-check.js $(PROFILE); \
 	else \
 		$(GAMBIT-SKIP); \
+	fi
+
+# hasheq.ss's hash entry points have a JS body on the js target (on-js-target),
+# which only a gsc -target js compile ever runs. Loads the hash section once
+# under gsi and once compiled to js under node and diffs the answers
+# (host/gambit/hash-js-parity.sh). A small compile, seconds; skipped without
+# node or the prefix's lib/_gambit.js (Gambit's js runtime, `make _gambit.js`
+# in its source tree), so not in CI-GATES: the runners' Gambit has no js runtime.
+gambithashjs:
+	@if [ -x "$(GAMBIT_GSC)" ] && [ -f "$(abspath $(GAMBIT_PREFIX))/lib/_gambit.js" ] && command -v node > /dev/null; then \
+		JOLT_GSI="$(GAMBIT_GSI)" JOLT_GSC="$(GAMBIT_GSC)" sh host/gambit/hash-js-parity.sh; \
+	else \
+		echo "gambithashjs: needs gsc, node and Gambit's lib/_gambit.js — skipped"; \
 	fi
 
 # G3 compiler-on-gsi (jolt-mj95.4): cross-mint the Gambit seed from the Chez

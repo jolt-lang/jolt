@@ -5,6 +5,16 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **Hashing is faster in the browser bundle.** On Gambit's JavaScript target
+  the murmur3, `String.hashCode` and hash-combine arithmetic now runs as plain
+  int32 JavaScript instead of bignum arithmetic, so keyword and symbol hashes
+  (computed for every one the boot interns) are about 100x cheaper there.
+  Hash values are unchanged.
+
 ## [0.8.34] - 2026-12-06
 
 The zip filesystem, `java.util.Scanner`, `FileChannel.map` and `WatchService`
