@@ -830,6 +830,7 @@
 (jch-register-supers! "java.lang.IndexOutOfBoundsException" '("java.lang.RuntimeException"))
 (jch-register-supers! "java.util.ConcurrentModificationException" '("java.lang.RuntimeException"))
 (jch-register-supers! "java.util.NoSuchElementException" '("java.lang.RuntimeException"))
+(jch-register-supers! "java.util.InputMismatchException" '("java.util.NoSuchElementException"))
 (jch-register-supers! "java.io.UncheckedIOException" '("java.lang.RuntimeException"))
 (jch-register-supers! "java.util.concurrent.RejectedExecutionException" '("java.lang.RuntimeException"))
 (jch-register-supers! "java.util.concurrent.ExecutionException" '("java.lang.Exception"))
