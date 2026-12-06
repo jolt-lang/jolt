@@ -222,7 +222,14 @@
 ;; var holds is that fn, and reads as clojure.core/<name>. By code identity, not
 ;; by name: Chez's own map is not clojure.core/map. A stand-in a def compiles on
 ;; first call (a wrapper procedure) is skipped rather than forced: it compiles
-;; to a jfn$ closure, which the jfn path already names. The table is rebuilt
+;; to a jfn$ closure, which the jfn path already names.
+;;
+;; A code names a fn only when every procedure with that code is that fn. Two
+;; vars holding distinct closures of one lambda (< and >, the aset-* family, a
+;; factory's products) share it, and a deftype constructor's code is shared with
+;; every user deftype of the same field count, so neither is mapped: the frame
+;; keeps its own name rather than reading as some other fn. Vars holding the very
+;; same procedure are aliases and read by the first name. The table is rebuilt
 ;; when clojure.core gains a var; one whose value was replaced keeps naming the
 ;; code it held, which was that fn.
 (define srcreg-core-codes (cons -1 #f))   ; (var count . code -> name)
@@ -232,18 +239,26 @@
          (cur srcreg-core-codes))
     (if (fx= n (car cur))
         (cdr cur)
-        (let ((t (make-weak-eq-hashtable)))
+        (let ((seen (make-eq-hashtable))   ; code -> (proc . name), or 'shared
+              (t (make-weak-eq-hashtable)))
           (for-each
             (lambda (c)
               (let ((v (var-cell-root c)))
                 (when (and (procedure? v) (not (wrapper-procedure? v)))
                   (let* ((code (#%$closure-code v))
                          (nm (var-cell-name c))
-                         (old (hashtable-ref t code #f)))
-                    ;; several vars holding one procedure: the first by name
-                    (when (or (not old) (string<? nm old))
-                      (hashtable-set! t code nm))))))
+                         (old (hashtable-ref seen code #f)))
+                    (cond
+                      ((deftype-ctor-tag v) (hashtable-set! seen code 'shared))
+                      ((not old) (hashtable-set! seen code (cons v nm)))
+                      ((eq? old 'shared))
+                      ((not (eq? (car old) v)) (hashtable-set! seen code 'shared))
+                      ((string<? nm (cdr old)) (hashtable-set! seen code (cons v nm))))))))
             cells)
+          (let-values (((codes vals) (hashtable-entries seen)))
+            (vector-for-each
+              (lambda (code v) (when (pair? v) (hashtable-set! t code (cdr v))))
+              codes vals))
           (set! srcreg-core-codes (cons n t))
           t))))
 (define (srcreg-core-name code)
