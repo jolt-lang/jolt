@@ -200,6 +200,16 @@
              (hashtable-set! seen name #t)
              (let ((ze (host-new "ZipEntry" (if (eq? (zent-kind ent) 'directory) (string-append name "/") name))))
                (record-method-dispatch ze "setTime" (list->cseq (list (zent-mtime ent))))
+               ;; an entry the archive held STORED and nobody rewrote stays
+               ;; STORED, as the JDK's raw copy keeps it: an EPUB's or ODF's
+               ;; mimetype must be, and a DEFLATED rewrite made it invalid
+               (let ((de (and (eq? (zent-kind ent) 'file) (not (zent-bytes ent)) (zent-dirent ent))))
+                 (when (and de (eqv? (zdirent-method de) 0))
+                   (let ((n (bytevector-length (zfs-bytes z ent))))
+                     (record-method-dispatch ze "setMethod" (list->cseq (list 0)))
+                     (record-method-dispatch ze "setSize" (list->cseq (list n)))
+                     (record-method-dispatch ze "setCompressedSize" (list->cseq (list n)))
+                     (record-method-dispatch ze "setCrc" (list->cseq (list (zdirent-crc de)))))))
                (record-method-dispatch out "putNextEntry" (list->cseq (list ze)))
                (when (eq? (zent-kind ent) 'file)
                  (record-method-dispatch out "write" (list->cseq (list (na-bv->bytearray (zfs-bytes z ent))))))
