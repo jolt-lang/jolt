@@ -72,7 +72,7 @@
 
 ;; --- expressions -----------------------------------------------------------
 
-(declare analyze)
+(declare analyze require-value!)
 
 (defn- local-sym? [x] (and (symbol? x) (nil? (namespace x))))
 
@@ -111,7 +111,7 @@
 
 (defn- analyze-let [env [_ bv & body :as form] tail]
   (let [[env bs] (reduce (fn [[env bs] [n init]]
-                           (let [init (analyze env init false)
+                           (let [init (require-value! (analyze env init false))
                                  _ (when (= :unit (:type init))
                                      (fail form (str "let binding " n " has no value")))
                                  id (next-id)]
@@ -120,6 +120,37 @@
                          [env []] (bindings-of form bv "let"))
         body (analyze-body env body tail form)]
     (node :let (:type body) form :bindings bs :body body)))
+
+;; --- a value beside nil ------------------------------------------------------
+;; (if c x nil) joins x's type with nil's and is nil-typed: a region has no
+;; nullable values, so it answers nil on both branches. That is only safe where
+;; the value is discarded (a statement). The if records the value it drops, and
+;; every place that uses a value refuses one that dropped it; when, when-not,
+;; if-not and a cond without a catch-all all lower to such an if.
+
+(defn- dropped-value
+  "Where node's nil type came from an if that dropped a value on its other
+  branch: {:form :line} of that if, or nil. Follows the value through a do, let
+  or loop's result, both branches of an if, and a helper call's result."
+  [n]
+  (when (= :unit (:type n))
+    (case (:op n)
+      :if (or (:drops n) (dropped-value (:then n)) (dropped-value (:else n)))
+      :do (dropped-value (:ret n))
+      (:let :loop) (dropped-value (:body n))
+      :call (:drops n)
+      nil)))
+
+(defn- require-value!
+  "Refuse node where its value is used and it is an if that answers nil on both
+  branches because it has a value on one and nil on the other."
+  [n]
+  (when-let [{:keys [form line]} (dropped-value n)]
+    (binding [*line* line]
+      (fail form (str "this if answers nil on both branches: one branch has a value and the other"
+                      " is nil (a missing else, or a when, when-not or cond with no catch-all), and a"
+                      " region has no nullable values; give it an else, or use it as a statement"))))
+  n)
 
 (defn- unify-branches [form t e]
   (let [tt (:type t) et (:type e)]
@@ -132,7 +163,7 @@
                             (pr-str tt) " and " (pr-str et))))))
 
 (defn- analyze-test [env test-form form]
-  (let [t (analyze env test-form false)]
+  (let [t (require-value! (analyze env test-form false))]
     (when-not (= :bool (:type t))
       (fail form (str "a test must be a boolean, got " (pr-str (:type t))
                       " (every non-nil, non-false value is truthy in Clojure)")))
@@ -160,13 +191,18 @@
     :else (if (= 4 (count form)) (analyze env e tail) (node :const :unit form :val nil))
     (let [c (analyze-test env c form)
           t (analyze env t tail)
-          e (if (= 4 (count form)) (analyze env e tail) (node :const :unit form :val nil))]
-      (node :if (unify-branches form t e) form :test c :then t :else e))))
+          e (if (= 4 (count form)) (analyze env e tail) (node :const :unit form :val nil))
+          ty (unify-branches form t e)
+          value? (fn [b] (not (#{:unit :never} (:type b))))
+          nil-side (cond (and (= :unit (:type e)) (value? t)) e
+                         (and (= :unit (:type t)) (value? e)) t)]
+      (cond-> (node :if ty form :test c :then t :else e)
+        nil-side (assoc :drops (or (dropped-value nil-side) {:form form :line *line*}))))))
 
 (defn- analyze-loop [env [_ bv & body :as form]]
   (let [loop-id (next-id)
         [env bs] (reduce (fn [[env bs] [n init]]
-                           (let [init (analyze env init false)
+                           (let [init (require-value! (analyze env init false))
                                  id (next-id)]
                              (when (= :unit (:type init))
                                (fail form (str "loop binding " n " has no value")))
@@ -183,7 +219,7 @@
     (when-not tail (fail form "recur must be in tail position"))
     (when-not (= (count args) (count (:bindings lp)))
       (fail form (str "recur takes " (count (:bindings lp)) " values, got " (count args))))
-    (let [args (mapv #(analyze env % false) args)]
+    (let [args (mapv #(require-value! (analyze env % false)) args)]
       (doseq [[b a] (map vector (:bindings lp) args)]
         (let [want (:type (:init b))]
           (when-not (or (= want (:type a)) (and (= want :double) (= :long (:type a))))
@@ -324,8 +360,10 @@
                         " gets one it can own")))
       (when (and hinted? (not= assumed t) (not= :never t))
         (fail form (str "native helper " (:sym h) " is hinted " (pr-str assumed) " but returns " (pr-str t))))
-      (let [inst (cond-> {:iid iid :ret (if hinted? assumed t) :params ps :body body :sym (:sym h) :types ptypes}
-                   variants (assoc :variants variants))]
+      (let [drops (some dropped-value (if variants (map :body variants) [body]))
+            inst (cond-> {:iid iid :ret (if hinted? assumed t) :params ps :body body :sym (:sym h) :types ptypes}
+                   variants (assoc :variants variants)
+                   drops (assoc :drops drops))]
         (swap! *instances* assoc key inst)
         inst))))
 
@@ -338,7 +376,8 @@
         key [(:sym h) ptypes]
         inst (or (get @*instances* key) (instantiate! h key ptypes form))]
     (when (:pending inst) (reset! (:recursed inst) true))
-    (node :call (:ret inst) form :instance (:iid inst) :args args :helper-sym (:sym h))))
+    (cond-> (node :call (:ret inst) form :instance (:iid inst) :args args :helper-sym (:sym h))
+      (:drops inst) (assoc :drops (:drops inst)))))
 
 (declare builtins)
 
@@ -346,7 +385,7 @@
   ;; the head first: an unsupported call is the error, not its arguments
   (when-not (or (builtins f) (math-fns f) (helper-of env f) (extern-of env f))
     (fail form (str "not allowed in a native region: " (pr-str f))))
-  (let [args (mapv #(analyze env % false) raw)
+  (let [args (mapv #(require-value! (analyze env % false)) raw)
         n (count args)
         prim (fn [t p] (node :prim t form :prim p :args args))]
     (case f
@@ -543,7 +582,7 @@
                      {:name p :id (next-id) :type (param-type p)})
                    params)
           env (into {} (map (fn [p] [(:name p) p]) ps))
-          body (analyze-body env body false (cons 'native body))
+          body (require-value! (analyze-body env body false (cons 'native body)))
           t (:type body)]
       (when (borrowed? t)
         (fail (:form body) "a region cannot return an array it borrowed; return (aclone it)"))
