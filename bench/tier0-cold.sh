@@ -533,10 +533,13 @@ run_compare_mode() {
             if (a == "") a = v + 0; else b = v + 0
           }
         }
-        n++; d[n] = b - a; sum += d[n]
+        n++; d[n] = b - a; sum += d[n]; raw[n] = d[n]
         if (b < a) wins++
       }
       END {
+        printf "  paired deltas (B - A, s):"
+        for (i = 1; i <= n; i++) printf " %+.3f", raw[i]
+        printf "\n"
         for (i = 2; i <= n; i++) {
           v = d[i]; j = i - 1
           while (j >= 1 && d[j] > v) { d[j+1] = d[j]; j-- }

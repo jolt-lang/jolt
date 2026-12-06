@@ -1960,7 +1960,142 @@
                          (lf-st    (pvec-nth-d lf-pair 1 "")))
                     (and (string=? hof-cls hof-st)
                          (string=? lf-cls lf-st)
-                         (string-contains? lf-st "$b__"))))))
+                         (string-contains? lf-st "$b__"))))
+
+              ;; --- jolt-71: lazy callsite queue & cached t0-frame-site edge cases ---
+              ;; 1. Direct jolt-callsite-* reads before any exception flush pending entries.
+              (jolt-compile-eval
+                "(do (defn t0-q71-leaf [] 1)
+                     (defn t0-q71-mid [] (t0-q71-leaf))
+                     (defn t0-q71-dyn [f] (f)))"
+                "user")
+              (let ((callees (jolt-callsite-fn-callees "user/t0-q71-mid"))
+                    (exits   (jolt-callsite-tail-exits "user/t0-q71-mid"))
+                    (entries (jolt-callsite-tail-entries "user/t0-q71-leaf"))
+                    (dynlns  (jolt-callsite-dynamic-tail-lines "user/t0-q71-dyn")))
+                (ok "jolt-71: direct jolt-callsite-* reads flush lazy Tier-0 queue"
+                    (and (pair? callees)
+                         (member "user/t0-q71-leaf" callees)
+                         (pair? exits)
+                         (pair? entries)
+                         (exists (lambda (e) (equal? (car e) "user/t0-q71-mid")) entries)
+                         (pair? dynlns))))
+
+              ;; 2. Def redefined before flush preserves both callsites and matches compiled backtrace.
+              (jolt-compile-eval
+                "(do (defn t0-rd71-old [] (throw (ex-info \"old\" {})))
+                     (defn t0-rd71-new [] (throw (ex-info \"new\" {})))
+                     (defn t0-rd71-fn [] (t0-rd71-old))
+                     (defn t0-rd71-fn [] (t0-rd71-new)))"
+                "user")
+              (let* ((rd-frames
+                      (jolt-compile-eval
+                        "(try (t0-rd71-fn)
+                           (catch Throwable e
+                             (mapv (fn [el] [(.getClassName el) (.getLineNumber el)])
+                                   (take 3 (.getStackTrace e)))))"
+                        "user"))
+                     (rd-fncs (jolt-callsite-fn-callees "user/t0-rd71-fn"))
+                     (rd-str  (jolt-pr-str rd-frames)))
+                (ok "jolt-71: redefined def before flush flushes callsites and recovers tail trace"
+                    (and (pair? rd-fncs)
+                         (member "user/t0-rd71-old" rd-fncs)
+                         (member "user/t0-rd71-new" rd-fncs)
+                         (string-contains? rd-str "t0_rd71_new")
+                         (string-contains? rd-str "t0_rd71_fn"))))
+
+              ;; 3. Exception unwinding mid-def-init & earlier def in same let/do.
+              (let ((unwind-src
+                     "(let []
+                        (defn t0-uw71-ok-leaf [] (throw (ex-info \"ok-leaf\" {})))
+                        (defn t0-uw71-ok [] (t0-uw71-ok-leaf))
+                        (let [init-trace
+                              (try
+                                (def t0-uw71-bad
+                                  (let [f (fn t0-uw71-bad-fn [] (t0-uw71-ok))]
+                                    (f)))
+                                (catch Throwable e
+                                  (mapv #(.getClassName %) (take 3 (.getStackTrace e)))))
+                              ok-trace
+                              (try
+                                (t0-uw71-ok)
+                                (catch Throwable e
+                                  (mapv #(.getClassName %) (take 3 (.getStackTrace e)))))]
+                          [init-trace ok-trace]))"))
+                (let* ((t0-uw (jolt-compile-eval unwind-src "user"))
+                       (cmp-uw (begin
+                                 (putenv "JOLT_TIER0" "0")
+                                 (dynamic-wind
+                                   (lambda () #f)
+                                   (lambda () (jolt-compile-eval unwind-src "user"))
+                                   (lambda () (putenv "JOLT_TIER0" "1"))))))
+                  (ok "jolt-71: mid-def-init throw unwinds cleanly and matches compiled traces"
+                      (let ((init-s (jolt-pr-str (pvec-nth-d t0-uw 0 jolt-nil)))
+                            (ok-s   (jolt-pr-str (pvec-nth-d t0-uw 1 jolt-nil))))
+                        (and (equal? (jolt-pr-str t0-uw) (jolt-pr-str cmp-uw))
+                             (string-contains? init-s "t0_uw71_ok_leaf")
+                             (string-contains? init-s "t0_uw71_ok")
+                             (string-contains? ok-s "t0_uw71_ok_leaf")
+                             (string-contains? ok-s "t0_uw71_ok"))))))
+
+              ;; 4. Concurrent futures/pmap defining fns and reading traces/callsites.
+              (let ((conc-ok
+                     (jolt-compile-eval
+                       "(let [futs (mapv
+                                     (fn [i]
+                                       (future
+                                         (let [lnm (symbol (str \"t0-cf71-leaf-\" i))
+                                               cnm (symbol (str \"t0-cf71-call-\" i))]
+                                           (eval (list 'do
+                                                       (list 'defn lnm '[] (list 'throw (list 'ex-info \"cf\" {})))
+                                                       (list 'defn cnm '[] (list lnm))))
+                                           (let [f @(ns-resolve 'user cnm)
+                                                 st (try (f)
+                                                      (catch Throwable e
+                                                        (mapv #(.getClassName %) (take 3 (.getStackTrace e)))))]
+                                             (and (some #(clojure.string/includes? % (str \"t0_cf71_leaf_\" i)) st)
+                                                  (some #(clojure.string/includes? % (str \"t0_cf71_call_\" i)) st)
+                                                  true)))))
+                                     (range 8))]
+                          (every? true? (mapv deref futs)))"
+                       "user")))
+                (ok "jolt-71: lazy callsite queue is thread-safe under concurrent futures"
+                    (eq? conc-ok #t)))
+
+              ;; 5. Cached t0-frame-site: two calls on same line, macro sharing line, recursion.
+              (let ((same-line-src
+                     "(do
+                        (defn t0-sl71-inner [x] (if (zero? x) (throw (ex-info \"inner\" {})) (inc x)))
+                        (defn t0-sl71-outer [y] (if (= y 2) (throw (ex-info \"outer\" {})) (inc y)))
+                        (defn t0-sl71-both [x]
+                          (+ 1 (t0-sl71-outer (t0-sl71-inner x))))
+                        (defmacro t0-sl71-mac [x]
+                          `(let [v# (t0-sl71-inner ~x)
+                                 f# (fn t0-sl71-mfn [z#] (+ 1 (t0-sl71-outer z#)))]
+                             (+ 1 (f# v#))))
+                        (defn t0-sl71-use-mac [x]
+                          (t0-sl71-mac x))
+                        (defn t0-sl71-rec [n]
+                          (if (zero? n)
+                            (throw (ex-info \"rec\" {}))
+                            (inc (t0-sl71-rec (dec n)))))
+                        (let [norm (fn [el]
+                                     [(clojure.string/replace (.getClassName el) #\"__[0-9]+\" \"__N\")
+                                      (.getLineNumber el)])]
+                          [(try (t0-sl71-both 0) (catch Throwable e (mapv norm (take 2 (.getStackTrace e)))))
+                           (try (t0-sl71-both 1) (catch Throwable e (mapv norm (take 2 (.getStackTrace e)))))
+                           (try (t0-sl71-use-mac 0) (catch Throwable e (mapv norm (take 2 (.getStackTrace e)))))
+                           (try (t0-sl71-use-mac 1) (catch Throwable e (mapv norm (take 3 (.getStackTrace e)))))
+                           (try (t0-sl71-rec 4) (catch Throwable e (mapv norm (take 5 (.getStackTrace e)))))]))"))
+                (let* ((t0-r (jolt-compile-eval same-line-src "user"))
+                       (cmp-r (begin
+                                (putenv "JOLT_TIER0" "0")
+                                (dynamic-wind
+                                  (lambda () #f)
+                                  (lambda () (jolt-compile-eval same-line-src "user"))
+                                  (lambda () (putenv "JOLT_TIER0" "1"))))))
+                  (ok "jolt-71: cached t0-frame-site matches compiled frames on same-line, macro, and recursion"
+                      (equal? (jolt-pr-str t0-r) (jolt-pr-str cmp-r)))))))
           (lambda () (set-tf! #f))))))
 
   ;; --- Census strict-ok-match? contract checks ---

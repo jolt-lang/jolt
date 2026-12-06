@@ -666,32 +666,33 @@
     (set! t0-pending-callsites-dirty? #t)))
 
 (define (t0-flush-callsites!)
-  (jolt-with-mutex t0-callsites-flush-mu
-    (let loop ()
-      (let ((batches (jolt-with-mutex t0-callsites-mu
-                       (let ((b t0-pending-callsites))
-                         (if (null? b)
-                             (begin (set! t0-pending-callsites-dirty? #f) '())
-                             (begin (set! t0-pending-callsites '()) b))))))
-        (when (pair? batches)
-          (for-each
-            (lambda (cs)
-              (for-each
-                (lambda (e)
-                  (let* ((fs (vector-ref e 0))
-                         (lt (vector-ref e 1))
-                         (ln (fxsrl lt 1))
-                         (tl (fx=? (fxand lt 1) 1))
-                         (a  (vector-ref e 2))
-                         (b  (vector-ref e 3))
-                         (callee (cond
-                                   ((and a b) (string-append (t0-munge-name a) "/" (t0-munge-name b)))
-                                   (b (t0-munge-name b))
-                                   (else a))))
-                    (jolt-register-callsite! fs ln callee tl)))
-                (reverse cs)))
-            (reverse batches))
-          (loop))))))
+  (when (jolt-with-mutex t0-callsites-mu t0-pending-callsites-dirty?)
+    (jolt-with-mutex t0-callsites-flush-mu
+      (let loop ()
+        (let ((batches (jolt-with-mutex t0-callsites-mu
+                         (let ((b t0-pending-callsites))
+                           (if (null? b)
+                               (begin (set! t0-pending-callsites-dirty? #f) '())
+                               (begin (set! t0-pending-callsites '()) b))))))
+          (when (pair? batches)
+            (for-each
+              (lambda (cs)
+                (for-each
+                  (lambda (e)
+                    (let* ((fs (vector-ref e 0))
+                           (lt (vector-ref e 1))
+                           (ln (fxsrl lt 1))
+                           (tl (fx=? (fxand lt 1) 1))
+                           (a  (vector-ref e 2))
+                           (b  (vector-ref e 3))
+                           (callee (cond
+                                     ((and a b) (string-append (t0-munge-name a) "/" (t0-munge-name b)))
+                                     (b (t0-munge-name b))
+                                     (else a))))
+                      (jolt-register-callsite! fs ln callee tl)))
+                  (reverse cs)))
+              (reverse batches))
+            (loop)))))))
 
 (let ((orig-callees jolt-callsite-callees)
       (orig-exits   jolt-callsite-tail-exits)
@@ -700,23 +701,23 @@
       (orig-dyn     jolt-callsite-dynamic-tail-lines))
   (set! jolt-callsite-callees
     (lambda (fqn line)
-      (when t0-pending-callsites-dirty? (t0-flush-callsites!))
+      (t0-flush-callsites!)
       (orig-callees fqn line)))
   (set! jolt-callsite-tail-exits
     (lambda (fqn)
-      (when t0-pending-callsites-dirty? (t0-flush-callsites!))
+      (t0-flush-callsites!)
       (orig-exits fqn)))
   (set! jolt-callsite-tail-entries
     (lambda (fqn)
-      (when t0-pending-callsites-dirty? (t0-flush-callsites!))
+      (t0-flush-callsites!)
       (orig-entries fqn)))
   (set! jolt-callsite-fn-callees
     (lambda (fqn)
-      (when t0-pending-callsites-dirty? (t0-flush-callsites!))
+      (t0-flush-callsites!)
       (orig-fncs fqn)))
   (set! jolt-callsite-dynamic-tail-lines
     (lambda (fqn)
-      (when t0-pending-callsites-dirty? (t0-flush-callsites!))
+      (t0-flush-callsites!)
       (orig-dyn fqn))))
 
 (define (t0-node-line node)
@@ -4278,8 +4279,9 @@
            (single? (fx=? na 1))
            (once? (and (fx>? nc 0) (jolt-truthy? (t0-ir-get node t0-kw-once))))
            (single-self-rec? (and once? single?
-                                  (t0-self-recur? (t0-ir-get (pvec-nth-d arities 0 jolt-nil)
-                                                             t0-kw-body))))
+                                  (let ((a0 (pvec-nth-d arities 0 jolt-nil)))
+                                    (and (pmap? a0)
+                                         (t0-self-recur? (t0-ir-get a0 t0-kw-body))))))
            (uses-self? (and has-self? (t0-fn-uses-self? arities fn-name)))
            (self-slot (and uses-self? nc))
            (after-self (if self-slot (fx+ nc 1) nc))
