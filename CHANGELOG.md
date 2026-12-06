@@ -49,6 +49,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A blocked FIFO or socket channel read can be interrupted on a stock Chez.**
+  A jolt built against an unpatched Chez (Homebrew's, a distro's) read a
+  FileChannel or byte channel on a FIFO or socket through a port, and an
+  interrupt or a close from another thread never ended a read that was
+  waiting. It now waits by polling, as `FileChannel.lock` does there, and ends
+  with `ClosedByInterruptException` or `AsynchronousCloseException` as on the
+  JDK; the calls that seek are "Illegal seek", as on a patched build.
 - **Anonymous fns are named in samples and traces.** The sampler reported
   an anonymous fn as `jfn$clojure.core/mapv$0` with no file. It is now named
   as Clojure demunges its class, `clojure.core/mapv/fn--0`, with its def's

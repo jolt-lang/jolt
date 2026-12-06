@@ -176,7 +176,7 @@ install: build
 # naming the covered tree is written ONLY on a complete pass. `make gate-status`
 # answers "is this working tree gated?" — which is not something to remember.
 
-CI-GATES := submodules values flonumprint recordinline corpus nsaudit unit documented grenadine clishim mvnhttp readscaling gcpolicy stacklimit footprint lazyretain iridentity compilescaling nsscaling applyscaling lazyscaling vecscaling pipescaling chunkscaling printscaling pmoverhead complexity ioscaling hotscaling fastpathratio stdlibratio depssmoke taskssmoke scriptsmoke exitwait watchsmoke completionssmoke depscpcache depsunit \
+CI-GATES := submodules values flonumprint recordinline corpus nsaudit unit documented grenadine clishim mvnhttp readscaling gcpolicy stacklimit footprint lazyretain iridentity compilescaling nsscaling applyscaling lazyscaling vecscaling pipescaling chunkscaling printscaling pmoverhead complexity ioscaling hotscaling fastpathratio stdlibratio depssmoke taskssmoke scriptsmoke exitwait watchsmoke fifofallback completionssmoke depscpcache depsunit \
   smoke tracesmoke errorreport errorkinds buildsmoke embeddedresources reprobuildsmoke profilebuildsmoke buildlibsmoke staticnativesmoke zlibregistersmoke sci scifunctional cts loaderconf loadercache ffi ffidupsym ffiloadfail continuations stdlibfasl zlibunit depsnounzip zlibnativesmoke zipmemory noexecsmoke \
   transient sortedcoll rrbprop rrbscaling stateimage infer inferscaling wp devirt fieldread numwp fieldnum fieldjoin contagion \
   hasheq narrowhash \
@@ -225,7 +225,6 @@ endif
 # The `+` on the sub-make hands the jobserver down; without it the sub-make runs
 # -j1 and a parallel gate silently serializes.
 define run-gate
-@$(CHEZ) --script host/chez/chez-patched-check.ss '$(CHEZ)'
 @rm -f '$(GATE-RECEIPT)'
 +@if $(MAKE) --no-print-directory gate-run-$(1); then \
   mkdir -p target; \
@@ -347,7 +346,6 @@ ci-shard:
 	@case '$(SHARD-TIER)' in full|pr) ;; *) echo "ci-shard: SHARD-TIER must be full or pr, not '$(SHARD-TIER)'"; exit 2;; esac
 	@if ! [ '$(SHARDS)' -ge 1 ] 2>/dev/null || ! [ '$(SHARD)' -ge 1 ] 2>/dev/null || [ '$(SHARD)' -gt '$(SHARDS)' ]; then \
 	  echo "ci-shard: need 1 <= SHARD <= SHARDS, got SHARD=$(SHARD) SHARDS=$(SHARDS)"; exit 2; fi
-	@$(CHEZ) --script host/chez/chez-patched-check.ss '$(CHEZ)'
 	@echo "ci-shard: $(SHARD-SET) ($(SHARD-TIER) tier) shard $(SHARD)/$(SHARDS), $(words $(SHARD-GATES)) of $(words $(SHARD-POOL)) gates"
 	@mkdir -p target && rm -f '$(GATE-TIMES)'
 	+@if $(MAKE) --no-print-directory gate-run-ci-shard GATE-TIMING=1; then \
@@ -1077,6 +1075,13 @@ exitwait: testbin
 # through jolt.reload, and survives a broken one.
 watchsmoke: testbin
 	@JOLT_BIN="$${JOLT_BIN:-target/release/jolt}" sh host/chez/watch-smoke.sh
+
+# The unit gate's FIFO channel rows on the stock-Chez path, where no signal can
+# end a blocked read and the wait polls (JOLT_NO_INTERRUPT_SIGNAL=1 takes it on
+# a patched kernel). On it a read once ignored an interrupt for good
+# (jolt-k6met), and every CI Chez is patched, so nothing else runs it.
+fifofallback: testbin
+	@JOLT_NO_INTERRUPT_SIGNAL=1 "$${JOLT_BIN:-target/release/jolt}" test/chez/fifo-fallback-test.clj
 
 # `jolt completions`: the name/doc lines a completing shell asks for, and the
 # zsh/bash/fish snippets it installs — parsed by their own shells, and the bash
