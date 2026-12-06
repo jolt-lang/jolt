@@ -162,14 +162,16 @@
                  ((char<=? #\a (char-downcase c) #\z) (fx+ 10 (fx- (char->integer (char-downcase c)) 97)))
                  (else 99))))
     (fx<? v radix)))
-;; The numeral at [i, n): plain digits, or 1-3 digits then ",ddd" groups. Answers
-;; the index past it, or #f when there is none.
+;; The numeral at [i, n): plain digits, or 1-3 digits, the first not 0, then
+;; ",ddd" groups (the JDK's groupedNumeral). Answers the index past it, or #f
+;; when there is none.
 (define (sc-numeral-end t i n radix)
   (let digits ((j i))
     (if (and (fx<? j n) (sc-digit? (string-ref t j) radix))
         (digits (fx+ j 1))
         (cond ((fx=? j i) #f)
-              ((and (fx<? j n) (char=? (string-ref t j) #\,) (fx<=? (fx- j i) 3))
+              ((and (fx<? j n) (char=? (string-ref t j) #\,) (fx<=? (fx- j i) 3)
+                    (not (char=? (string-ref t i) #\0)))
                (let group ((k j))
                  (if (and (fx<=? (fx+ k 4) n) (char=? (string-ref t k) #\,)
                           (sc-digit? (string-ref t (fx+ k 1)) radix)
@@ -219,6 +221,9 @@
 (define (sc-parse-double t)
   (and (sc-decimal-shape? t #t)
        (let ((v (parse-double-str (sc-strip-groups t)))) (and v (list v)))))
+;; Float.parseFloat: the token rounded to a float, past its range an infinity
+(define (sc-parse-float t)
+  (let ((v (sc-parse-double t))) (and v (list (jolt-unchecked-float (car v))))))
 (define (sc-parse-bigdec t)
   (and (sc-decimal-shape? t #f)
        (list (host-new "BigDecimal" (sc-strip-groups t)))))
@@ -291,7 +296,9 @@
   (let ((p (sc-pattern p)))
     (let-values (((le se) (sc-line self)))
       (let* ((b (sc-buf self)) (pos (sc-pos self))
-             (m (irx-search-from (regex-t-irx p) b pos 0 le #f)))
+             ;; at a line separator the horizon is 0, and findInLine answers
+             ;; null without searching (it would read 0 as no horizon)
+             (m (and (fx<? pos le) (irx-search-from (regex-t-irx p) b pos 0 le #f))))
         (if m
             (let ((e (irregex-match-end-index m 0)))
               (sc-set! self 7 (sc-matcher-at p (substring b 0 le) (irregex-match-start-index m 0)))
@@ -300,22 +307,50 @@
             (begin (sc-set! self 7 #f) jolt-nil))))))
 
 ;; skip: P anchored at the position, delimiters included; NoSuchElementException
-;; when it does not match there.
+;; when it does not match there. As the JDK's, more input is read only when the
+;; attempt reached the end of the buffer (Matcher.hitEnd): (skip "\r\n|\n")
+;; after "5\n" is settled by the "\n" it has, so an interactive stdin loop does
+;; not wait for the next line.
 (define (sc-skip! self p)
   (sc-ensure-open self)
   (let ((p (sc-pattern p)))
     (let retry ()
-      (let* ((b (sc-buf self)) (n (string-length b)) (pos (sc-pos self))
-             (m (irx-search-from (regex-t-irx p) b pos))
-             (at? (and m (fx=? (irregex-match-start-index m 0) pos))))
-        (cond
-          ((and (not (sc-eof? self)) (or (not at?) (fx=? (irregex-match-end-index m 0) n)))
-           (sc-more! self) (retry))
-          (at?
-           (sc-set! self 7 (sc-matcher-at p b pos))
-           (sc-set! self 1 (irregex-match-end-index m 0))
-           self)
-          (else (sc-no-token)))))))
+      (let* ((b (sc-buf self)) (n (string-length b)) (pos (sc-pos self)))
+        (let-values (((m hit-end?) (sc-looking-at p b pos n)))
+          (cond
+            ((and hit-end? (not (sc-eof? self)) (sc-more! self)) (retry))
+            (m
+             (sc-set! self 7 (sc-matcher-at p b pos))
+             (sc-set! self 1 (irregex-match-end-index m 0))
+             self)
+            (else (sc-no-token))))))))
+;; P anchored at POS of B[.. N), Matcher.lookingAt: (values match-or-#f hit-end?).
+;; P is compiled once more with a leading bos, which irregex tries at POS alone,
+;; over a chunker that notes the matcher asking for input past N.
+(define sc-anchored (make-weak-eq-hashtable))
+(define (sc-anchored-irx p)
+  (or (hashtable-ref sc-anchored p #f)
+      (let* ((entry (regex-parsed-entry (regex-t-source p)))
+             (sre (list 'seq 'bos (vector-ref entry 1)))
+             (opts (vector-ref entry 2))
+             (irx (irx-finish! sre
+                               (if (vector-ref entry 3)
+                                   (apply irregex sre 'backtrack opts)
+                                   (apply irregex sre opts))
+                               opts)))
+        (hashtable-set! sc-anchored p irx)
+        irx)))
+(define (sc-looking-at p b pos n)
+  (let* ((irx (sc-anchored-irx p))
+         (hit #f)
+         (cnk (make-irregex-chunker (lambda (c) (set! hit #t) #f)
+                                    car cadr caddr
+                                    (lambda (c1 s c2 e) (substring (car c1) s e))))
+         (src (list b pos n))
+         (matches (irregex-new-matches irx)))
+    (irregex-match-chunker-set! matches cnk)
+    (let ((m (irregex-search/matches irx cnk (cons src pos) src pos matches)))
+      (values m hit))))
 
 ;; --- construction ------------------------------------------------------------------
 (define (sc-class-isa? x name)
@@ -398,8 +433,8 @@
     (cons "nextLine" sc-next-line)
     (cons "nextDouble" (lambda (self) (sc-next-as self sc-parse-double)))
     (cons "hasNextDouble" (lambda (self) (sc-has-as? self sc-parse-double)))
-    (cons "nextFloat" (lambda (self) (sc-next-as self sc-parse-double)))
-    (cons "hasNextFloat" (lambda (self) (sc-has-as? self sc-parse-double)))
+    (cons "nextFloat" (lambda (self) (sc-next-as self sc-parse-float)))
+    (cons "hasNextFloat" (lambda (self) (sc-has-as? self sc-parse-float)))
     (cons "nextBigDecimal" (lambda (self) (sc-next-as self sc-parse-bigdec)))
     (cons "hasNextBigDecimal" (lambda (self) (sc-has-as? self sc-parse-bigdec)))
     (cons "nextBigInteger" (sc-radix-method (lambda (self radix) (sc-next-as self (sc-parse-big radix)))))

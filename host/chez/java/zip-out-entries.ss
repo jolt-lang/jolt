@@ -219,6 +219,24 @@
           (zipout-entries-set! st (cons x (zipout-entries st)))
           (zipout-write-loc! z x))))))
 
+;; Not ZipOutputStream API: ZipFileSystem's copy of an entry nobody changed,
+;; its compressed bytes RAW written as they are under its own method, sizes and
+;; CRC (set on E), with no inflate and deflate in between. The zip filesystem's
+;; write-back (zipfs.ss) uses it.
+(define (zipout-put-raw-entry! self z e raw)
+  (let ((st (zipout-of z)) (ent (zentry-of e)))
+    (zipout-ensure-open z)
+    (when (zipout-current st) (zipout-close-entry! self z))
+    (when (= (zentry-xdostime ent) -1)
+      (zentry-set-time! ent (now-millis)))
+    (when (hashtable-ref (zipout-names st) (zentry-name ent) #f)
+      (zip-throw "java.util.zip.ZipException" (string-append "duplicate entry: " (zentry-name ent))))
+    (hashtable-set! (zipout-names st) (zentry-name ent) #t)
+    (let ((x (cons ent (cons (if (zipout-coder st) 0 zip-use-utf8) (zipout-written st)))))
+      (zipout-entries-set! st (cons x (zipout-entries st)))
+      (zipout-write-loc! z x)
+      (zipout-write! z raw))))
+
 ;; closeEntry (lines 249-306).
 (define (zipout-close-entry! self z)
   (let ((st (zipout-of z)))

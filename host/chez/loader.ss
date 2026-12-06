@@ -4180,11 +4180,62 @@
           (put-bytevector out hdr)
           (put-bytevector out fasl))
         (close-port out))
-      (rename-replace! tmp path))))
+      (rename-replace! tmp path)
+      (formc-prune-once! (path-parent (path-parent path))))))
+
+;; The entries are keyed by content and nothing replaces one, so every text a
+;; process compiled twice (each edit-and-reload at a REPL) would stay for the
+;; life of a jolt version, in a cache every project shares. A process that
+;; stores sweeps its generation's forms/ once, after its first store: past
+;; JOLT_FORM_CACHE_MAX_MB (256 by default) the oldest entries go until it is
+;; under three quarters of that. Oldest by store time: an entry still in use
+;; that goes is stored again the next time a process compiles its text twice.
+;; A temporary left by a store that died (.part…) goes once it is an hour old.
+(define formc-pruned? #f)
+(define formc-prune-mutex (make-mutex))
+(define (formc-max-bytes)
+  (let* ((v (getenv "JOLT_FORM_CACHE_MAX_MB"))
+         (n (and v (string->number v))))
+    (* (if (and n (>= n 0)) n 256) 1024 1024)))
+(define (formc-prune-once! forms-dir)
+  (when (jolt-with-mutex formc-prune-mutex
+          (and (not formc-pruned?) (begin (set! formc-pruned? #t) #t)))
+    (formc-prune! forms-dir (formc-max-bytes))))
+(define (formc-part-name? f)
+  (let ((n (string-length f)))
+    (let loop ((i 0))
+      (and (fx<=? (fx+ i 5) n)
+           (or (string=? (substring f i (fx+ i 5)) ".part") (loop (fx+ i 1)))))))
+(define (formc-prune! forms-dir max-bytes)
+  (guard (e (#t #f))
+    (let ((now (sa-epoch-ms)) (entries '()) (total 0))
+      (for-each
+        (lambda (b)
+          (let ((bd (string-append forms-dir "/" b)))
+            (when (file-directory? bd)
+              (for-each
+                (lambda (f)
+                  (let ((fp (string-append bd "/" f)))
+                    (guard (e (#t #f))
+                      (let ((mt (sa-file-mtime-ms fp)))
+                        (if (formc-part-name? f)
+                            (when (> (- now mt) 3600000) (delete-file fp #f))
+                            (let ((sz (sa-file-size fp)))
+                              (set! total (+ total sz))
+                              (set! entries (cons (vector mt sz fp) entries))))))))
+                (directory-list bd)))))
+        (if (file-directory? forms-dir) (directory-list forms-dir) '()))
+      (when (> total max-bytes)
+        (let loop ((es (sort (lambda (a b) (< (vector-ref a 0) (vector-ref b 0))) entries))
+                   (total total))
+          (when (and (pair? es) (> total (quotient (* 3 max-bytes) 4)))
+            (delete-file (vector-ref (car es) 2) #f)
+            (loop (cdr es) (- total (vector-ref (car es) 1)))))))))
 ;; What SCM compiles as: its datum with the deferral marks rewritten
 ;; (jolt-prepare-top-form), and whether jolt-eval-top-form would compile it.
 (define (formc-prepare scm traced? name)
-  (jolt-prepare-top-form (jolt-ce-scm-datum scm traced? name)))
+  (parameterize ((dfi-cache-key (cons traced? name)))
+    (jolt-prepare-top-form (jolt-ce-scm-datum scm traced? name))))
 (define (formc-datum scm traced? name)
   (let-values (((form compile?) (formc-prepare scm traced? name))) form))
 ;; Compile DATUM, prepared from SCM, to a fasl under the current settings
@@ -4240,6 +4291,59 @@
                       (set! formc-stores (+ formc-stores 1))
                       (formc-store! path hdr fasl)
                       (load-compiled-from-port (open-bytevector-input-port fasl))))))))))))
+;; --- deferred fn bodies --------------------------------------------------------
+;; A top-level (defn …) loads as glue (rt.ss jolt-eval-top-form): the def runs
+;; interpreted and its body, a deferred stand-in, compiles on the first call
+;; (deferred-fn-force!). That compile is most of what a defn costs, so it goes
+;; through the cache too, under the body's own text: (lambda (NAME…) BODY) as
+;; printed, with the trace mode, the compile settings and the marker table's
+;; name (a traced body's source objects name it) in the header, which a hit
+;; compares whole as the form entries' does. A body compiled once in a process
+;; runs through plain eval; one compiled again (a reload calling it) is
+;; compiled to a fasl here, stored, and run from it, so the next process loads
+;; it. Compiled here and not by the worker: a traced body's source objects are
+;; offsets into its form's text, which the body's own text cannot reproduce.
+(define formc-deferred-hits 0)
+(define formc-deferred-stores 0)
+(define (formc-deferred-header key form)
+  (string->utf8
+   (string-append "d " (if (car key) "t " "u ")
+                  (format "~s" (sa-compile-settings)) "
+"
+                  (let ((nm (cdr key))) (if (string? nm) nm "")) "
+"
+                  (format "~s" (if (annotation? form) (annotation-stripped form) (formc-strip form))))))
+;; FORM without annotations: (lambda NAMES BODY) is a fresh list over a BODY as
+;; read, which is annotated on the traced path.
+(define (formc-strip x)
+  (cond ((annotation? x) (annotation-stripped x))
+        ((pair? x) (cons (formc-strip (car x)) (formc-strip (cdr x))))
+        ((vector? x) (vector-map formc-strip x))
+        (else x)))
+(define (formc-deferred-compile code)
+  (let ((key (deferred-code-cache code)) (form (deferred-code-form code)))
+    (if (not (and key (formc-enabled?)))
+        (eval form (interaction-environment))
+        (let* ((hdr (formc-deferred-header key form))
+               (h (jolt-text-hash60 (utf8->string hdr)))
+               (path (string-append (aot-generation-dir) "/forms/"
+                                    (number->string (modulo h 256) 16) "/d"
+                                    (number->string h 36) "-"
+                                    (number->string (bytevector-length hdr) 36)))
+               (hit (formc-lookup path (lambda () hdr))))
+          (cond
+            (hit (set! formc-deferred-hits (+ formc-deferred-hits 1))
+                 (load-compiled-from-port hit))
+            ((not (formc-sighting! h)) (eval form (interaction-environment)))
+            (else
+             (let-values (((p get) (open-bytevector-output-port)))
+               (compile-to-port (list form) p)
+               (let ((fasl (get)))
+                 (set! formc-deferred-stores (+ formc-deferred-stores 1))
+                 (formc-store! path hdr fasl)
+                 (load-compiled-from-port (open-bytevector-input-port fasl))))))))))
+(jolt-deferred-compile-install! formc-deferred-compile)
+
 ;; A built app without the compiler has no compile-eval.ss and so no seam to
 ;; install into (probed by name, like jolt-compile-eval-form above).
 (let ((install (sa-baked-global 'jolt-ce-run-datum-install!)))

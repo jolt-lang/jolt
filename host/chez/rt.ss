@@ -3074,11 +3074,20 @@
 (define-syntax jolt-deferrable-fn
   (syntax-rules () ((_ mask vfixed (name ...) body) body)))
 
-;; One marked site, lifted out of the form by the walk: its arity facts and the
-;; code to compile, (lambda (NAME…) BODY), kept as read.
+;; One marked site, lifted out of the form by the walk: its arity facts, the
+;; code to compile, (lambda (NAME…) BODY), kept as read, and CACHE: #f, or
+;; (TRACED? . NAME) when the form came through the per-form compile cache
+;; (loader.ss jolt-form-cache-run binds dfi-cache-key), so the body's compile
+;; can be stored and found again under its own text.
 (define-record-type deferred-code
-  (fields mask vfixed form)
-  (nongenerative jolt-deferred-code-v1))
+  (fields mask vfixed form cache)
+  (nongenerative jolt-deferred-code-v2))
+(define dfi-cache-key (make-thread-parameter #f))
+;; How a stand-in's body is compiled: FORM evaluated; the per-form cache
+;; (loader.ss) installs one that stores and reuses the compiled body.
+(define jolt-deferred-compile
+  (lambda (code) (eval (deferred-code-form code) (interaction-environment))))
+(define (jolt-deferred-compile-install! f) (set! jolt-deferred-compile f))
 ;; A stand-in's state: its CODE until compiled (#f after), and ARGS, the values
 ;; of NAME… as the def bound them. The mutex orders the install against a reader
 ;; on another thread; nothing is compiled under it.
@@ -3108,7 +3117,7 @@
          (code (jolt-with-mutex deferred-fn-mutex (deferred-fn-code d))))
     (when code
       (let* ((mk (parameterize ((compile-profile #f))
-                   (eval (deferred-code-form code) (interaction-environment))))
+                   (jolt-deferred-compile code)))
              (p (apply mk (deferred-fn-args d))))
         (deferred-fn-check code p)
         (jolt-with-mutex deferred-fn-mutex
@@ -3189,7 +3198,8 @@
                (list 'jolt-make-deferred-fn
                      (list 'quote (make-deferred-code
                                    (dfi-strip (cadr e)) (dfi-strip (caddr e))
-                                   (list 'lambda names (car (cddddr e)))))
+                                   (list 'lambda names (car (cddddr e)))
+                                   (dfi-cache-key)))
                      (cons 'list names))))
             (else
              (when (and (eq? h 'let) (dfi-named-let? e))
