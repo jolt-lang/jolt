@@ -48,16 +48,18 @@
       # stage0 itself: these fixed-output fetches do, against the lock's own
       # hashes, and the build mints the seed from them.
       stage0Lock = builtins.listToAttrs (
-        map (m: {
-          name = builtins.elemAt m 0;
-          value = builtins.elemAt m 1;
-        }) (
-          builtins.filter (m: m != null) (
-            map (builtins.match "([A-Z0-9_]+)=(.*)") (
-              nixpkgs.lib.splitString "\n" (builtins.readFile ./host/chez/stage0.lock)
+        map
+          (m: {
+            name = builtins.elemAt m 0;
+            value = builtins.elemAt m 1;
+          })
+          (
+            builtins.filter (m: m != null) (
+              map (builtins.match "([A-Z0-9_]+)=(.*)") (
+                nixpkgs.lib.splitString "\n" (builtins.readFile ./host/chez/stage0.lock)
+              )
             )
           )
-        )
       );
       stage0 =
         pkgs:

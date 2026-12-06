@@ -125,10 +125,17 @@ seed_converge() {
       fi
       return 0
     fi
+    if [ "$SEED_PASSES" -eq 8 ]; then break; fi
     mv "$3/new-p.ss" "$3/cur-p.ss"
     mv "$3/new-i.ss" "$3/cur-i.ss"
   done
-  echo "seed: bootstrap did not converge in $SEED_PASSES passes" >&2
+  # What still moves between the last two passes says why: output that
+  # depends on something besides the sources (an address, a path, a
+  # hashtable's order) differs every pass.
+  echo "seed: bootstrap did not converge in $SEED_PASSES passes; the last two differ in:" >&2
+  for f in p i; do
+    diff "$3/cur-$f.ss" "$3/new-$f.ss" | head -20 | cut -c1-300 >&2 || true
+  done
   return 1
 }
 
