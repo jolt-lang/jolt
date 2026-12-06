@@ -364,15 +364,19 @@
         (let ((h (jolt-text-hash60* s)))
           (set! jolt-text-hash-memo (cons s h))
           h))))
+;; A and B pass 2^29, so on a 32-bit Chez (tpb32l) the fx ops would raise: the
+;; width ops (hasheq.ss) take exact arithmetic there, with the same answers.
+(define-width-op text-hash-xor #3%fxlogxor bitwise-xor)
+(define-width-op text-hash-and #3%fxlogand bitwise-and)
 (define (jolt-text-hash60* s)
   (let ((n (string-length s)))
     (let loop ((i 0) (a 2166136261) (b 7))
       (if (fx=? i n)
-          (+ (* (fxlogand a #x3FFFFFFF) (expt 2 30)) b)
+          (+ (* (text-hash-and a #x3FFFFFFF) (expt 2 30)) b)
           (let ((c (char->integer (string-ref s i))))
             (loop (fx+ i 1)
-                  (fxlogand (fx* (fxlogxor a c) 16777619) #xFFFFFFFF)
-                  (fxlogand (fx+ (fx* b 31) c) #x3FFFFFFF)))))))
+                  (text-hash-and (hash-fx*/wrap (text-hash-xor a c) 16777619) #xFFFFFFFF)
+                  (text-hash-and (hash-fx+ (hash-fx* b 31) c) #x3FFFFFFF)))))))
 ;; --- per-form name frames -----------------------------------------------------
 ;; While a top-level form compiles to run (compile-eval.ss jolt-analyze-emit-form,
 ;; and the loaders' re-read of a form whose read minted names), every counter
