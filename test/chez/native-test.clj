@@ -758,6 +758,30 @@
 (check-run "an if beside nil in a let answers nil" '[^long x] '((let [y 1] (if (> x 0) (+ x y) nil))) [[3] [-1]])
 (defnative maybe-five [c] (when c 5))
 (check-run "a helper's when beside nil answers nil" '[^boolean c] '((maybe-five c)) [[true] [false]])
+;; a cond ending in a `true` or `:else` clause never reaches (cond)'s nil, so it
+;; answers its clauses' values like plain Clojure
+(check-run "a cond with a true catch-all answers its value" '[^double x]
+           '((cond (< x 0.0) 1.0 (< x 1.0) 2.0 true 3.0)) [[-1.0] [0.5] [2.0]] :raw true)
+(check-run "a cond with an :else catch-all answers its value" '[^long x]
+           '((cond (< x 0) -1 (= x 0) 0 :else (* x 2))) [[-5] [0] [7]] :raw true)
+(check-run "a cond catch-all inside a loop" '[^long n]
+           '((loop [i 0 s 0] (if (< i n) (recur (inc i) (+ s (cond (zero? (rem i 2)) i :else 1))) s)))
+           [[0] [5] [10]] :raw true)
+(defnative sign-of [x] (cond (pos? x) 1 (neg? x) -1 :else 0))
+(check-run "a helper's cond catch-all answers its value" '[^long x] '((sign-of x)) [[4] [-4] [0]] :raw true)
+(check-run "when true answers its body" '[^long x] '((when true (+ x 1))) [[1]] :raw true)
+;; any test the form settles takes its branch without analyzing the other:
+;; (not <literal>) from when-not / if-not, false and nil, other truthy literals
+(check-run "when-not false answers its body" '[^long x] '((when-not false (+ x 3))) [[1]] :raw true)
+(check-run "if-not false with a nil else answers its then" '[^double x]
+           '((if-not false (+ x 3.0) nil)) [[1.0]] :raw true)
+(check-run "if false with a nil then answers its else" '[^double x]
+           '((if false nil (+ x 4.0))) [[1.0]] :raw true)
+(check-run "if nil answers its else" '[^long x] '((if nil (+ x 1) (+ x 5))) [[1]] :raw true)
+(check-run "a cond with a number or string catch-all answers its value" '[^double x]
+           '((+ (cond (< x 0.0) 1.0 1 6.0) (cond (< x 0.0) 1.0 "else" 7.0))) [[-1.0] [0.5]] :raw true)
+(check-run "a cond without a catch-all still answers nil" '[^long x]
+           '((cond (> x 0) (* x 2) (< x 0) (- x))) [[3] [-3] [0]])
 
 (check-reject "a helper returning an array the region borrowed" '[^doubles xs] '((alength (leak-borrowed xs)))
               #"only borrowed from its caller.*pass \(aclone x\)")
