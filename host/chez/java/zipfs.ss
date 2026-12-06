@@ -25,11 +25,12 @@
           (mutable open?)
           (mutable dirty?)
           entries       ; name -> zent
-          children      ; directory name -> child names, newest first
+          children      ; directory name -> its children: child name -> stamp
           (mutable order) ; names in the order they were made, newest first
           dir           ; the zipdir read at open, or #f for a new archive
-          default-time) ; the archive's mtime at open: a pseudo directory's times
-  (nongenerative jolt-zipfs-v1))
+          default-time  ; the archive's mtime at open: a pseudo directory's times
+          (mutable stamp)) ; the last stamp handed out; a later one lists first
+  (nongenerative jolt-zipfs-v2))
 (define-record-type zent
   (fields kind (mutable bytes) dirent (mutable mtime))
   (nongenerative jolt-zent-v1))
@@ -54,19 +55,36 @@
           (else s))))
 (define (zname-shown name) (string-append "/" name))
 
+;; A directory's children are a table of child name -> stamp, so adding,
+;; moving and dropping one is constant time; listing sorts by stamp, newest
+;; first, the order zipfs's index nodes link them in.
+(define (zfs-kids z dir)
+  (or (hashtable-ref (zipfs-children z) dir #f)
+      (let ((t (make-hashtable string-hash string=?)))
+        (hashtable-set! (zipfs-children z) dir t)
+        t)))
+(define (zfs-has-kids? z dir)
+  (let ((t (hashtable-ref (zipfs-children z) dir #f))) (and t (> (hashtable-size t) 0))))
+(define (zfs-kid-names z dir)
+  (let ((t (hashtable-ref (zipfs-children z) dir #f)))
+    (if (not t)
+        '()
+        (let-values (((names stamps) (hashtable-entries t)))
+          (map car (list-sort (lambda (a b) (> (cdr a) (cdr b)))
+                              (vector->list (vector-map cons names stamps))))))))
 ;; mu held: a name joins its parent's children, and the parent its own, up to the
-;; root. A directory is in the children table, with an empty list or not, for as
-;; long as it is in its parent's.
+;; root. A directory is in the children table, empty or not, for as long as it
+;; is in its parent's.
 (define (zfs-link! z name)
   (unless (string=? name "")
-    (let* ((parent (zname-parent name)) (kids (hashtable-ref (zipfs-children z) parent '())))
-      (unless (member name kids)
-        (hashtable-set! (zipfs-children z) parent (cons name kids))
+    (let* ((parent (zname-parent name)) (kids (zfs-kids z parent)))
+      (unless (hashtable-contains? kids name)
+        (zipfs-stamp-set! z (+ 1 (zipfs-stamp z)))
+        (hashtable-set! kids name (zipfs-stamp z))
         (zfs-link! z parent)))))
 (define (zfs-drop-child! z name)
-  (let ((parent (zname-parent name)))
-    (hashtable-set! (zipfs-children z) parent
-                    (filter (lambda (k) (not (string=? k name))) (hashtable-ref (zipfs-children z) parent '())))))
+  (let ((t (hashtable-ref (zipfs-children z) (zname-parent name) #f)))
+    (when t (hashtable-delete! t name))))
 ;; mu held: ZipFileSystem.update: the entry replaces any old one and moves to
 ;; the front of its parent's children, the way a new one goes in
 (define (zfs-put! z name ent)
@@ -76,7 +94,7 @@
   (zfs-drop-child! z name)
   (zfs-link! z name)
   (when (eq? (zent-kind ent) 'directory)
-    (unless (hashtable-contains? (zipfs-children z) name) (hashtable-set! (zipfs-children z) name '()))))
+    (zfs-kids z name)))
 ;; mu held: the entry leaves the tree; a directory it was the last child of stays
 ;; until the archive is opened again, as zipfs's pseudo directories do
 (define (zfs-remove! z name)
@@ -107,7 +125,7 @@
                   (else (nio-no-such-file fp))))
          (z (make-zipfs fp key (make-mutex) #t (not exists?)
                         (make-hashtable string-hash string=?) (make-hashtable string-hash string=?)
-                        '() d (if exists? (* 1000 (quotient (sa-file-mtime-ms fp) 1000)) (zipfs-now)))))
+                        '() d (if exists? (* 1000 (quotient (sa-file-mtime-ms fp) 1000)) (zipfs-now)) 0)))
     (when d
       (vector-for-each
        (lambda (ent)
@@ -166,7 +184,7 @@
         (make-nio-path-on (zipfs-get-by-uri uri) entry))))
 
 ;; ZipFileSystem.sync: every entry in the order it was made, to a temporary file
-;; beside the archive, renamed over it.
+;; beside the archive, moved over it as Files.move REPLACE_EXISTING does.
 (define (zipfs-sync! z)
   (let* ((fp (zipfs-fp z))
          (tmp (string-append fp ".tmp" (number->string (random 1000000000))))
@@ -187,8 +205,10 @@
                  (record-method-dispatch out "write" (list->cseq (list (na-bv->bytearray (zfs-bytes z ent))))))
                (record-method-dispatch out "closeEntry" jolt-nil)))))
        (reverse (zipfs-order z)))
-      (record-method-dispatch out "close" jolt-nil))
-    (rename-file tmp fp)))
+      (record-method-dispatch out "close" jolt-nil)
+      ;; replacing the archive in one step: rename(2), or MoveFileExW on Windows,
+      ;; where Chez's rename-file refuses a target that exists
+      (nio-atomic-move! tmp fp tmp fp))))
 (define (zipfs-close fs)
   (let ((z (zfs-of fs)))
     (when (jolt-with-mutex (zipfs-mu z)
@@ -231,7 +251,7 @@
                (let ((leaf (substring child (if (string=? name "") 0 (+ 1 (string-length name)))
                                       (string-length child))))
                  (npath-like path (string-append base leaf))))
-             (hashtable-ref (zipfs-children z) name '()))))))
+             (zfs-kid-names z name))))))
 (define (zpath-attribute path attr)
   (with-zfs (z path)
     (let* ((name (zpath-name path)) (kind (zfs-kind z name))
@@ -428,7 +448,7 @@
 (define (zfs-delete! z path)
   (let* ((name (zpath-name path)) (kind (zfs-kind z name)))
     (cond ((not kind) (nio-no-such-file (nio-path-str path)))
-          ((pair? (hashtable-ref (zipfs-children z) name '()))
+          ((zfs-has-kids? z name)
            (nio-fs-throw "java.nio.file.DirectoryNotEmptyException" (nio-path-str path)))
           (else (zfs-remove! z name) (zipfs-dirty?-set! z #t)))))
 (define (zpath-delete path) (with-zfs (z path) (zfs-delete! z path)) jolt-nil)
@@ -464,7 +484,7 @@
                      (string=? (zpath-name src) (zpath-name dst)))))
     (unless same?
       (when (and move? (eq? kind 'directory)
-                 (with-zfs (z src) (pair? (hashtable-ref (zipfs-children z) (zpath-name src) '()))))
+                 (with-zfs (z src) (zfs-has-kids? z (zpath-name src))))
         (nio-fs-throw "java.nio.file.DirectoryNotEmptyException" (nio-path-str src)))
       (zfs-copy-in! dst (and (eq? kind 'file) (zpath-bytes src)) (eq? kind 'directory) opts)
       (when move? (zpath-delete src)))))
