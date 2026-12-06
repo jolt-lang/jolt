@@ -518,6 +518,13 @@ sa-hi32->flonum
 # jolt's range-classed integer model rather than a BigInt. Chez reads it off the
 # object's bigits; a host may answer with two compares.
 sa-bignum-s64?
+# (sa-define-sourced-syntax name transformer) (added for jolt-1q1xz):
+# define-syntax, except that the forms the transformer's template makes carry
+# the source position of the use, so a frame stopped at a call the expansion
+# makes reads at the line of the arithmetic. The operands keep their own.
+# Permitted degradation: plain define-syntax (Gambit), where frames carry no
+# source a sampler reads.
+sa-define-sourced-syntax
 #
 # tier: coroutines
 # Stackful green threads sharing one OS thread (the carrier) — the fibers

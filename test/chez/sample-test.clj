@@ -5,7 +5,8 @@
 ;; Run: bin/jolt run test/chez/sample-test.clj (smoke.sh greps "SAMPLE-TEST OK").
 (ns sample-test
   (:require [clojure.string :as str]
-            [jolt.profile :as prof]))
+            [jolt.profile :as prof]
+            [jolt.scheme :as scm]))
 
 (def failures (atom []))
 (defn check [label got want]
@@ -50,14 +51,24 @@
 (check "rows sorted by self time"
        (= (map :self-ms counts) (sort > (map :self-ms counts))) true)
 
-;; The loop makes no call a line marker could sit before, so the frame stopped
-;; in it reads at spin's own line, inside the fn either way.
+;; The loop makes no out-of-line call, so every sample stops it at its own
+;; interrupt check. A kernel carrying jolt's patches gives that check the
+;; position of the loop's jump back to its head (chez-patches/0014), so the
+;; hottest line is inside the loop body, 4-6; a kernel without it reads it at
+;; spin's def line, 3. test/chez/trap-source-probe.ss asks the kernel; CI's
+;; kernels all carry the patch (JOLT_REQUIRE_LOCKFREE_CHEZ).
+(def patched-kernel?
+  (= "#t" (scm/eval-string
+           "(begin (load \"test/chez/trap-source-probe.ss\")
+                   (if (trap-check-has-source?) \"#t\" \"#f\"))")))
 (def lines (prof/sample-lines))
-(check "the hottest line is in the loop's fn"
-       (let [{:keys [file line fn]} (first lines)]
-         (and (str/ends-with? (str file) "sample_fixture.clj") (<= 3 line 7)
-              (= fn 'sample-fixture/spin)))
-       true)
+(let [{:keys [file line fn]} (first lines)
+      loop-body? (or patched-kernel? (= "1" (System/getenv "JOLT_REQUIRE_LOCKFREE_CHEZ")))]
+  (check (str "the hottest line is in the loop's " (if loop-body? "body" "fn") " (" line ")")
+         (and (str/ends-with? (str file) "sample_fixture.clj")
+              (if loop-body? (<= 4 line 6) (<= 3 line 7))
+              (= fn 'sample-fixture/spin))
+         true))
 
 ;; the stacks, root first, as collapsed lines
 (def folded (with-out-str (prof/write-folded *out*)))
@@ -70,6 +81,19 @@
 
 (def report (with-out-str (prof/sample-report)))
 (check "report names the loop" (str/includes? report "sample-fixture/spin") true)
+
+;; A loop whose arithmetic leaves the fixnum fast path stops in the generic +
+;; its expansion calls out to, and that call reads at the arithmetic's own line,
+;; 30, rather than at the defn's (jolt-1q1xz): under 5% at the def line, 27.
+;; Without the macros' positions about a third of the samples read there.
+(prof/sample! {:interval-ms 1})
+((resolve 'sample-fixture/ratio-spin) 3000000)
+(prof/stop-sampling!)
+(let [ratio-lines (filter #(= 'sample-fixture/ratio-spin (:fn %)) (prof/sample-lines))
+      at (fn [l] (reduce + 0 (map :samples (filter #(= l (:line %)) ratio-lines))))]
+  (check (str "samples in ratio-spin read at the arithmetic's line ("
+              (at 30) " at 30, " (at 31) " at 31, " (at 27) " at 27)")
+         (and (pos? (at 30)) (< (* 20 (at 27)) (+ (at 27) (at 30) (at 31)))) true))
 
 ;; another thread is sampled too, as its own thread
 (prof/sample! {:interval-ms 1})

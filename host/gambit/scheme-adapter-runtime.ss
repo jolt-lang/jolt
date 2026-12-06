@@ -284,6 +284,11 @@
 (define (sa-bignum-s64? x)
   (and (>= x -9223372036854775808) (<= x 9223372036854775807)))
 (define (sa-hi32->flonum h) (##ieee754-64->flonum (* h 4294967296)))
+;; (sa-define-sourced-syntax name transformer): define-syntax. Gambit's frames
+;; carry no return-point source a sampler reads, so there is nothing to carry.
+(define-syntax sa-define-sourced-syntax
+  (syntax-rules ()
+    ((_ name transformer) (define-syntax name transformer))))
 
 (define (sa-endian)
   'little)
