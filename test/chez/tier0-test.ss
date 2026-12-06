@@ -174,11 +174,26 @@
 ;; jolt= is a mismatch, never a match), and recursive canonical-val-repr
 ;; (which always checks nested element classes, metadata, and exact array-map /
 ;; sequential order, sorting only unordered hash maps/sets).
+;; For clojure.core.Eduction (whose jolt= is reference identity and jolt-pr-str
+;; prints only #object[clojure.core.Eduction 0x...]), normalize only the identity
+;; hash in the printed form AND verify strict parity of the realized seq + meta.
 (define (strict-ok-match? va ca sa vb cb sb)
   (and (equal? ca cb)
-       (or (and (flonum? va) (flonum? vb) (flnan? va) (flnan? vb))
-           (guard (_ (#t #f)) (jolt= va vb)))
-       (equal? (canonical-val-repr va) (canonical-val-repr vb))))
+       (cond
+         ((and (flonum? va) (flonum? vb) (flnan? va) (flnan? vb))
+          (equal? (canonical-val-repr va) (canonical-val-repr vb)))
+         ((equal? ca "clojure.core.Eduction")
+          (and (string=? (normalize-id-hashes sa) (normalize-id-hashes sb))
+               (equal? (canonical-val-repr va) (canonical-val-repr vb))
+               (let ((sq-a (guard (_ (#t 'eduction-seq-err)) (jolt-seq va)))
+                     (sq-b (guard (_ (#t 'eduction-seq-err)) (jolt-seq vb))))
+                 (and (not (eq? sq-a 'eduction-seq-err))
+                      (not (eq? sq-b 'eduction-seq-err))
+                      (strict-ok-match? sq-a (val-class-name sq-a) (val-pr-str sq-a)
+                                        sq-b (val-class-name sq-b) (val-pr-str sq-b))))))
+         (else
+          (and (guard (_ (#t #f)) (jolt= va vb))
+               (equal? (canonical-val-repr va) (canonical-val-repr vb)))))))
 
 ;; Evaluate SRC in both compiled mode (JOLT_TIER0=0) and Tier-0 mode (JOLT_TIER0=1),
 ;; asserting identical jolt=, class, and pr-str results AND that Tier-0 actually
@@ -1241,7 +1256,7 @@
         (and (equal? c-val 9)
              (equal? t-val 9)
              (= 0 (stat-ref s 'executed))
-             (= 1 (op-count s 'letrec)))))
+             (= 1 (op-count s 'letrec-shape)))))
 
   ;; --- :set-var (`set!`) ---
   (check-same "set-var: set! on user ^:dynamic var inside binding and nested binding restoration"
@@ -1374,15 +1389,19 @@
                  ((p5 np5) (scan "(/ 1.0 0.0)"))
                  ((p6 np6) (scan "(let [^double x (first [2])] (* x x))"))
                  ((p7 np7) (scan "(letfn [(f [x] (+ x 1))] (f 2))"))
-                 ((p8 np8) (scan "(jolt.ffi/__layout [:struct [[:x :int32] [:y :int32]]])")))
+                 ((p8 np8) (scan "(jolt.ffi/__layout [:struct [[:x :int32] [:y :int32]]])"))
+                 ((p9 np9) (scan "(reify clojure.lang.IFn (invoke [_ x] x))"))
+                 ((p10 np10) (scan "(when false (jolt.host/load-time-value 1))")))
       (ok "prescan skips passes on non-numeric defn with =" (and (not p1) (not np1)))
       (ok "prescan skips passes on float literal with no numeric consumer" (and (not p2) (not np2)))
-      (ok "prescan runs passes on numeric loop" (and (not p3) np3))
-      (ok "prescan runs passes on literal quot" (and (not p4) np4))
-      (ok "prescan runs passes on float division" (and (not p5) np5))
-      (ok "prescan runs passes on :dcast local arithmetic" (and (not p6) np6))
+      (ok "prescan runs passes on numeric loop" (and (not p3) (eq? np3 'all)))
+      (ok "prescan runs passes on literal quot" (and (not p4) (eq? np4 'all)))
+      (ok "prescan runs passes on float division" (and (not p5) (eq? np5 'all)))
+      (ok "prescan runs passes on :dcast local arithmetic" (and (not p6) (eq? np6 'all)))
       (ok "prescan accepts letrec (no punt)" (not p7))
-      (ok "prescan punts early on ffi-layout before running passes" (and (pair? p8) (eq? (cdr p8) 'ffi-layout))))
+      (ok "prescan punts early on ffi-layout before running passes" (and (pair? p8) (eq? (cdr p8) 'ffi-layout)))
+      (ok "prescan skips passes on unconditional reify (load-time-value not in :if)" (and (not p9) (not np9)))
+      (ok "prescan uses fold-only mode for load-time-value inside :if branch" (and (not p10) (eq? np10 'fold))))
     ;; Verify all 8 permanent-punt ops punt cleanly in t0-prescan.
     (for-each
       (lambda (op-sym)
@@ -1460,7 +1479,7 @@
                (string-contains? (cdr c-dup) "duplicate bound variable")
                (string-contains? (cdr t-dup) "duplicate bound variable")
                (= 0 (stat-ref s-dup 'executed))
-               (= 1 (op-count s-dup 'letrec)))))
+               (= 1 (op-count s-dup 'letrec-shape)))))
     (let* ((raw-src "(letfn* [b (fn [] a) a (b)] a)")
            (c-raw (with-tier0 "0" (lambda () (run-cap raw-src))))
            (s-raw #f)
@@ -1475,7 +1494,7 @@
                (string-contains? (cdr c-raw) "attempt to reference undefined variable")
                (string-contains? (cdr t-raw) "attempt to reference undefined variable")
                (= 0 (stat-ref s-raw 'executed))
-               (= 1 (op-count s-raw 'letrec))))))
+               (= 1 (op-count s-raw 'letrec-shape))))))
 
   ;; --- Protocol call-site dispatch (with-redefs, alter-var-root, redefinition, :extend-via-metadata) ---
   (check-same "protocol call site: with-redefs ignores direct deftype/defrecord/reify impls"
@@ -1529,7 +1548,10 @@
         (v-flt (jolt-compile-eval "[(float 1.0)]" "user"))
         (m1 (jolt-compile-eval "(with-meta [1] {:a 1})" "user"))
         (m2 (jolt-compile-eval "(with-meta [1] {:a 2})" "user"))
-        (m0 (jolt-compile-eval "[1]" "user")))
+        (m0 (jolt-compile-eval "[1]" "user"))
+        (ed1 (jolt-compile-eval "(->Eduction (map inc) [1 2])" "user"))
+        (ed2 (jolt-compile-eval "(->Eduction (map inc) [1 2])" "user"))
+        (ed3 (jolt-compile-eval "(->Eduction (map dec) [1 2])" "user")))
     (ok "strict-ok-match?: PersistentArrayMap key order is significant"
         (not (strict-ok-match? am1 (val-class-name am1) (val-pr-str am1)
                                am2 (val-class-name am2) (val-pr-str am2))))
@@ -1540,7 +1562,12 @@
         (and (not (strict-ok-match? m1 (val-class-name m1) (val-pr-str m1)
                                     m2 (val-class-name m2) (val-pr-str m2)))
              (not (strict-ok-match? m1 (val-class-name m1) (val-pr-str m1)
-                                    m0 (val-class-name m0) (val-pr-str m0))))))
+                                    m0 (val-class-name m0) (val-pr-str m0)))))
+    (ok "strict-ok-match?: Eduction compares realized elements while normalizing only identity hash"
+        (and (strict-ok-match? ed1 (val-class-name ed1) (val-pr-str ed1)
+                               ed2 (val-class-name ed2) (val-pr-str ed2))
+             (not (strict-ok-match? ed1 (val-class-name ed1) (val-pr-str ed1)
+                                    ed3 (val-class-name ed3) (val-pr-str ed3))))))
 
   (printf "tier0: ~a checks, ~a failure(s)\n" total fails)
   (unless (= fails 0) (exit 1)))
@@ -1614,10 +1641,6 @@
           ("a fn literal in an attr-map is registered, so a macro can splice it out of the var meta"
            "ERR clojure.lang.ExceptionInfo | Cannot compile this value into code: #object[clojure.lang.AFunction$fn__0 0xHEX \"clojure.lang.AFunction$fn__0@HEX\"]. A macro put a live value in the form it returned, and this one cannot be rebuilt as code. It is a fn the runtime built rather than one written as a literal in a namespace, or a host object with no reader syntax. Return a form that BUILDS the value instead of the value itself, or store it in a var and splice the var."
            . "java.lang.Long | 7")
-          ;; ->Eduction reference identity equality (jolt= compares by identity)
-          ("->Eduction"
-           "clojure.core.Eduction | #object[clojure.core.Eduction 0xHEX clojure.core.Eduction@HEX]"
-           . "clojure.core.Eduction | #object[clojure.core.Eduction 0xHEX clojure.core.Eduction@HEX]")
           ;; Pre-existing guarded-inlining bug on ^double/^long return-tagged fns (jolt-77):
           ;; Tier-0 matches corpus :expected, compiled with guarded-inlining ON drops return hint.
           ("a call to a fn whose arglist is tagged ^long answers a primitive long"
@@ -1730,39 +1753,60 @@
          (cases-run 0)
          (expected-diverged '())
          (unexpected-diverged '())
+         (reached-known (make-hashtable string-hash string=?))
+         (stale-known '())
          (orig-gi hc-guarded-inline-on))
     (t0-stats-reset!)
     (dynamic-wind
       (lambda () #f)
       (lambda ()
+        ;; Always run every strided index PLUS every row in known-t0-divergences
+        ;; so even the sampled gate (JOLT_CORPUS_LIMIT=500) covers and stale-checks
+        ;; 100% of allowlisted divergences.
         (let loop ((i 0))
           (when (< i nc)
             (let* ((row (pvec-nth-d corpus i jolt-nil))
                    (label (jolt-get row kw-label))
-                   (throws? (jolt-truthy? (jolt-get row kw-throws)))
-                   (av-src (jolt-get row kw-actual)))
-              (unless (hashtable-ref skip-blocking label #f)
-                (set! cases-run (+ cases-run 1))
-                (zj-reset!)
-                ;; Match CLI defaults (guarded inlining enabled, tracing off) on both sides.
-                (set-guarded-inline-flag! #t)
-                (let* ((before-exec (stat-ref (jolt-tier0-stats) 'executed))
-                       (got (with-tier0 "1" (lambda () (capture-eval av-src))))
-                       (after-exec (stat-ref (jolt-tier0-stats) 'executed)))
-                  (when (> after-exec before-exec)
-                    (zj-reset!)
-                    (set-guarded-inline-flag! #t)
-                    (let ((cmp (with-tier0 "0" (lambda () (capture-eval av-src)))))
-                      (unless (results-match? got cmp)
-                        (let* ((got-str (fmt-result got))
-                               (cmp-str (fmt-result cmp))
-                               (entry (list label (if throws? 'throws 'value)
-                                            got-str cmp-str)))
-                          (if (expected-divergence? label got cmp got-str cmp-str)
-                              (set! expected-diverged (cons entry expected-diverged))
-                              (set! unexpected-diverged (cons entry unexpected-diverged))))))))))
-            (loop (+ i stride)))))
+                   (known? (and (string? label) (hashtable-ref known-t0-divergences label #f)))
+                   (selected? (or (= 0 (modulo i stride)) known?)))
+              (when (and selected? (not (hashtable-ref skip-blocking label #f)))
+                (let ((throws? (jolt-truthy? (jolt-get row kw-throws)))
+                      (av-src (jolt-get row kw-actual)))
+                  (when known? (hashtable-set! reached-known label #t))
+                  (set! cases-run (+ cases-run 1))
+                  (zj-reset!)
+                  ;; Match CLI defaults (guarded inlining enabled, tracing off) on both sides.
+                  (set-guarded-inline-flag! #t)
+                  (let* ((before-exec (stat-ref (jolt-tier0-stats) 'executed))
+                         (got (with-tier0 "1" (lambda () (capture-eval av-src))))
+                         (after-exec (stat-ref (jolt-tier0-stats) 'executed)))
+                    (cond
+                      ((<= after-exec before-exec)
+                       (when known?
+                         (set! stale-known
+                               (cons (cons label "punted instead of executing on Tier-0") stale-known))))
+                      (else
+                       (zj-reset!)
+                       (set-guarded-inline-flag! #t)
+                       (let ((cmp (with-tier0 "0" (lambda () (capture-eval av-src)))))
+                         (if (results-match? got cmp)
+                             (when known?
+                               (set! stale-known
+                                     (cons (cons label "now matches compiled") stale-known)))
+                             (let* ((got-str (fmt-result got))
+                                    (cmp-str (fmt-result cmp))
+                                    (entry (list label (if throws? 'throws 'value)
+                                                 got-str cmp-str)))
+                               (if (expected-divergence? label got cmp got-str cmp-str)
+                                   (set! expected-diverged (cons entry expected-diverged))
+                                   (set! unexpected-diverged (cons entry unexpected-diverged))))))))))))
+            (loop (+ i 1)))))
       (lambda () (set-guarded-inline-flag! orig-gi)))
+    (vector-for-each
+      (lambda (lbl)
+        (unless (hashtable-ref reached-known lbl #f)
+          (set! stale-known (cons (cons lbl "never reached") stale-known))))
+      (hashtable-keys known-t0-divergences))
     (let* ((s (jolt-tier0-stats))
            (att (stat-ref s 'attempts))
            (exe (stat-ref s 'executed))
@@ -1770,10 +1814,12 @@
            (pct (if (> att 0) (inexact->exact (round (* 100.0 (/ exe att)))) 0))
            (by-reason (list-sort (lambda (a b) (> (cdr a) (cdr b))) (stat-ref s 'by-reason)))
            (by-op     (list-sort (lambda (a b) (> (cdr a) (cdr b))) (stat-ref s 'by-op)))
+           (allowed-reasons '(unsupported-op direct-linking compile-files aot-capture))
            (allowed-ops '(ffi-layout ffi-fn ffi-callable native-region host
-                          let-values inline-guard proto-guard))
+                          let-values inline-guard proto-guard letrec-shape))
+           (unexpected-reasons (filter (lambda (p) (not (memq (car p) allowed-reasons))) by-reason))
            (unexpected-ops (filter (lambda (p) (not (memq (car p) allowed-ops))) by-op))
-           (vacuous? (or (<= att 0) (< (* exe 2) att)))
+           (vacuous? (or (<= att 0) (< (* exe 100) (* att 95))))
            (strict-fail? #f))
       (printf "tier0-census: cases=~a forms=~a executed=~a (~a%) punted=~a\n"
               cases-run att exe pct pun)
@@ -1783,10 +1829,12 @@
       (printf "  by-op:")
       (for-each (lambda (p) (printf " ~a=~a" (car p) (cdr p))) by-op)
       (newline)
-      (printf "  tier0-diverged=~a (expected=~a unexpected=~a)\n"
+      (printf "  tier0-diverged=~a (expected=~a/~a unexpected=~a stale=~a)\n"
               (+ (length expected-diverged) (length unexpected-diverged))
               (length expected-diverged)
-              (length unexpected-diverged))
+              (hashtable-size known-t0-divergences)
+              (length unexpected-diverged)
+              (length stale-known))
       (unless (null? expected-diverged)
         (printf "  expected divergences (~a):\n" (length expected-diverged))
         (for-each (lambda (d)
@@ -1796,12 +1844,23 @@
       (when (member "--strict" args)
         (when vacuous?
           (set! strict-fail? #t)
-          (printf "FAIL: vacuous Tier-0 execution (~a/~a forms)\n" exe att))
+          (printf "FAIL: vacuous Tier-0 execution (~a/~a forms, < 95%)\n" exe att))
+        (when (pair? unexpected-reasons)
+          (set! strict-fail? #t)
+          (printf "FAIL: unexpected punt reason(s):")
+          (for-each (lambda (p) (printf " ~a=~a" (car p) (cdr p))) unexpected-reasons)
+          (newline))
         (when (pair? unexpected-ops)
           (set! strict-fail? #t)
           (printf "FAIL: unexpected punted op(s):")
           (for-each (lambda (p) (printf " ~a=~a" (car p) (cdr p))) unexpected-ops)
           (newline))
+        (when (pair? stale-known)
+          (set! strict-fail? #t)
+          (printf "FAIL: ~a stale known-t0-divergences entry/entries:\n" (length stale-known))
+          (for-each (lambda (st)
+                      (printf "  [~a]: ~a\n" (car st) (cdr st)))
+                    (reverse stale-known)))
         (when (not (null? unexpected-diverged))
           (set! strict-fail? #t)
           (printf "FAIL: ~a unexpected corpus case(s) diverged under Tier-0:\n"
