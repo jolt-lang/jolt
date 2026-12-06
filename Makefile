@@ -116,7 +116,7 @@ JOLT-TARGETS-NEEDING-DEPS := \
   aotcacheperf aotcachesmoke aotfingerprint asynctimer buildlibsmoke buildsmoke reprobuildsmoke profilebuildsmoke embeddedresources \
   aotcachepathsmoke aotcachesourcepathsmoke aotcachestarfilesmoke compilepathsmoke contagion corpus cts dcerefs depssmoke depsunit devboot \
   readscaling vecscaling pipescaling chunkscaling printscaling pmoverhead complexity ioscaling hotscaling applyscaling zipmemory lazyscaling \
-  devbootsmoke devirt directlink linkedrace mintgate ffi fibers fiberspoll fieldjoin fieldnum fieldread flarr fnform emitstable formcache deferredfn tier0seam tier0 tier0census tier0corpus tier0corpustraced tier0unit tier0unittraced tier0parity expandpreempt poolshape coreproc grenadine \
+  devbootsmoke devirt directlink linkedrace mintgate ffi fibers fiberspoll fieldjoin fieldnum fieldread flarr fnform emitstable formcache deferredfn tier0seam tier0 tier0census tier0corpus tier0corpustraced tier0unit tier0unittraced tier0parity tier0aotcache expandpreempt poolshape coreproc grenadine \
   gateboot gatebootsmoke gosm hasheq httpsfetch infer inferscaling inline inline-body guardedinline specialize specializeratio irvalidate statlayout \
   jolt jolt-debug jolt-release joltsmoke libconformance libperf mandelbrot-num mathfl mvnhttp defmetacells staticsite gcpolicy stacklimit lazyretain \
   deadhost recordshadow emittedheads mirrordrift mirrordrift-regen regexdfacheck regexdfacheck-regen regexdfa regexanchor regexanchorprims regexanchorcheck regexsyntax regexbacktrack \
@@ -1759,6 +1759,14 @@ tier0parity: testbin
 	  if [ "$$rc" -eq 0 ] && printf '%s' "$$out" | grep -q 'EXECUTOR-FACTORY-TEST OK'; then echo "tier0parity: async-executor-factory-test OK"; \
 	  else printf '%s\n' "$$out" | tail -20; echo "tier0parity: async-executor-factory-test FAILED (rc=$$rc)"; exit 1; fi
 	@JOLT_TIER0=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0 JOLT_BIN="$${JOLT_BIN:-target/release/jolt}" JOLT_CTS_NS="$(TIER0-CTS-SLICE)" JOLT_CTS_STRICT=1 bash host/chez/cts.sh
+
+# Tier-0 AOT namespace cache, worker cleanup, and per-form compile cache smoke
+# gate: exercises emit-only tee, two-touch admission, worker cleanup section 5,
+# and form-cache (t0) checks in CI under JOLT_TIER0=1.
+tier0aotcache: testbin
+	@JOLT_TIER0=1 sh test/chez/aot-cache-smoke.sh
+	@JOLT_TIER0=1 JOLT_BIN="$${JOLT_BIN:-target/release/jolt}" sh test/chez/aot-worker-cleanup-smoke.sh
+	@JOLT_TIER0=1 JOLT_BIN="$${JOLT_BIN:-target/release/jolt}" sh test/chez/form-cache-worker-smoke.sh
 
 # A fiber is not preempted while Chez expands code (rt.ss sa-expand-around!):
 # 200 fibers at the tightest quantum each compile code that uses jolt's macros,
