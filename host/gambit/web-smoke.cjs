@@ -7,7 +7,7 @@
 // exist in the compiled bundle. This drives the bundle through the same two
 // globals the page uses (joltQueue in, joltOut(kind, text) out) and compares
 // each answer. With profile `repl` the regex rows expect the excluded-group
-// error instead.
+// error instead, and with `browser` the pprint row expects no clojure.pprint.
 
 const { Worker, isMainThread, parentPort, workerData } = require('worker_threads');
 
@@ -23,7 +23,8 @@ if (!isMainThread) {
 
 const bundle = require('path').resolve(process.argv[2] || 'target/gambit/jolt-web.js');
 const profile = process.argv[3] || 'full';
-const noRegex = profile !== 'full';
+const noRegex = profile === 'repl';
+const noPprint = profile === 'browser';
 const excluded = ['error', /regex feature group was excluded/];
 
 const cases = [
@@ -50,7 +51,9 @@ const cases = [
   ['(re-find #"(\\d+)-(\\d+)" "ab 12-34")', ...(noRegex ? excluded : ['result', '["12-34" "12" "34"]'])],
   ['(clojure.string/split "a,b,,c" #",")', ...(noRegex ? excluded : ['result', '["a" "b" "" "c"]'])],
   ['(with-out-str (clojure.pprint/pprint {:a (range 12)}))',
-   ...(noRegex ? excluded : ['result', '"{:a (0 1 2 3 4 5 6 7 8 9 10 11)}\\n"'])],
+   ...(noRegex ? excluded
+       : noPprint ? ['error', /No such namespace: clojure\.pprint/]
+       : ['result', '"{:a (0 1 2 3 4 5 6 7 8 9 10 11)}\\n"'])],
 ];
 
 let failures = 0;
