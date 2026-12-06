@@ -221,7 +221,12 @@
         ((string-ci=? t "false") (list #f))
         (else #f)))
 
-(define (sc-radix-arg self rest) (if (null? rest) (sc-radix self) (jnum->exact (car rest))))
+;; A reader taking an optional radix: nextInt() / nextInt(radix), with the
+;; JDK's two arities stated, so a third argument is an arity error.
+(define (sc-radix-method f)
+  (case-lambda
+    ((self) (f self (sc-radix self)))
+    ((self radix) (f self (jnum->exact radix)))))
 
 ;; --- patterns ----------------------------------------------------------------------
 (define (sc-pattern p) (if (regex-t? p) p (jolt-re-pattern p)))
@@ -351,9 +356,9 @@
 
 (define (sc-int-methods name type)
   (list (cons (string-append "next" name)
-              (lambda (self . r) (sc-next-as self (sc-parse-int type (sc-radix-arg self r)))))
+              (sc-radix-method (lambda (self r) (sc-next-as self (sc-parse-int type r)))))
         (cons (string-append "hasNext" name)
-              (lambda (self . r) (sc-has-as? self (sc-parse-int type (sc-radix-arg self r)))))))
+              (sc-radix-method (lambda (self r) (sc-has-as? self (sc-parse-int type r)))))))
 
 (register-host-methods! "scanner"
   (append
@@ -382,8 +387,8 @@
     (cons "hasNextFloat" (lambda (self) (sc-has-as? self sc-parse-double)))
     (cons "nextBigDecimal" (lambda (self) (sc-next-as self sc-parse-bigdec)))
     (cons "hasNextBigDecimal" (lambda (self) (sc-has-as? self sc-parse-bigdec)))
-    (cons "nextBigInteger" (lambda (self . r) (sc-next-as self (sc-parse-big (sc-radix-arg self r)))))
-    (cons "hasNextBigInteger" (lambda (self . r) (sc-has-as? self (sc-parse-big (sc-radix-arg self r)))))
+    (cons "nextBigInteger" (sc-radix-method (lambda (self r) (sc-next-as self (sc-parse-big r)))))
+    (cons "hasNextBigInteger" (sc-radix-method (lambda (self r) (sc-has-as? self (sc-parse-big r)))))
     (cons "nextBoolean" (lambda (self) (sc-next-as self sc-parse-bool)))
     (cons "hasNextBoolean" (lambda (self) (sc-has-as? self sc-parse-bool)))
     (cons "findInLine" sc-find-in-line)
