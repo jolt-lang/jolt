@@ -3891,7 +3891,7 @@
 ;; from jolt-var), so its two slots are read unchecked: dyn-bound? is field 6
 ;; and root field 2 of var-cell (define-record-type below). The checked
 ;; accessors tested the cell's type on every call.
-(define-syntax jolt-var-fn
+(sa-define-sourced-syntax jolt-var-fn
   (syntax-rules ()
     ((_ c0) (let ((c c0))
               (if (or (sa-record-slot c 6) (eq? c star-ns-cell))
@@ -4022,7 +4022,7 @@
 ;; its slots are read unchecked, as jolt-var-fn reads them. One fn read and one
 ;; eq? is the whole guard: 3.3 -> 4.0 ns on (str s), where a separate root and
 ;; binding test then a second branch on the result measured 4.5.
-(define-syntax jolt-str1/i
+(sa-define-sourced-syntax jolt-str1/i
   (syntax-rules ()
     ((_ e) (let ((v e)) (jolt-str1/i-body v)))
     ((_ c0 e) (let* ((c c0)
