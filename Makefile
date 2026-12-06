@@ -127,7 +127,7 @@ JOLT-TARGETS-NEEDING-DEPS := \
 # Only mark PHONY targets for names that have file system conflicts:
 .PHONY: nsaudit fuzz fuzzcheck kondocheck build install test ci mirlib bionic-ci ci-shard ci-shard-list gate-run-test gate-run-ci gate-run-bionic-ci gate-run-ci-shard gate-status hooks attributioncheck noticecheck monitormodel \
         gambitcheck gambitkernel gambiteval gambitseed gambitweb gambitprofile \
-        gambitgen gambitgencheck gambitseedcheck gambitunbound gambitunbound-regen \
+        gambitgen gambitgencheck gambitseedcheck gambit-seed-fresh gambitunbound gambitunbound-regen \
         gambitvars gambitvars-regen gambitstatics gambitstatics-regen gambittwins grenadinecheck \
         fibersbench dynbench \
         fibersresidue
@@ -2265,24 +2265,29 @@ gambitgencheck:
 	  fi; \
 	  rm -f "$$out"
 
-# Gambit seed-mint gate: re-mint the gambit seed into a temp dir on Chez and
-# require it to match host/gambit/seed/ byte-for-byte. Fails when gen-seed.ss
-# itself cannot run (a chez-only construct reached the emission) or when the
-# chez seed was re-minted without `make gambitseed`. Runs on Chez alone, so it
-# gates in CI whether or not gambit is installed.
+# host/gambit/seed/ is generated, not tracked (#2110): gen-seed.ss mints it on
+# Chez from the Chez seed and the compiler sources. Every gate that boots or
+# reads it depends on gambit-seed-fresh, which mints it once per make run, so it
+# is never stale against the tree. Its inputs are most of host/chez plus the
+# seed, too many to list as file prerequisites without missing one. About 20 s,
+# and only when gambit is installed: the gates it feeds skip otherwise.
+gambit-seed-fresh:
+	@if [ -x "$(GAMBIT_GSI)" ] || [ -x "$(GAMBIT_GSC)" ]; then \
+	  $(CHEZ) --script host/gambit/gen-seed.ss; \
+	fi
+
+# Gambit seed-mint gate: mint the gambit seed into a temp dir on Chez. Fails
+# when gen-seed.ss cannot run, as when a chez-only construct reaches the
+# emission. Runs on Chez alone, so it gates in CI whether or not gambit is
+# installed.
 gambitseedcheck:
 	@out=$$(mktemp -d); \
-	  if ! GEN_SEED_OUT_DIR="$$out" $(CHEZ) --script host/gambit/gen-seed.ss > "$$out/mint.log" 2>&1; then \
-	    tail -20 "$$out/mint.log" >&2; \
-	    echo "gambitseedcheck: gen-seed.ss FAILED — the gambit seed cannot be minted from current sources" >&2; \
-	    rm -rf "$$out"; exit 1; \
-	  fi; \
-	  if diff -q "$$out/prelude.ss" host/gambit/seed/prelude.ss >/dev/null \
-	      && diff -q "$$out/image.ss" host/gambit/seed/image.ss >/dev/null; then \
-	    echo "gambitseedcheck: gambit seed is current with the sources"; \
+	  if GEN_SEED_OUT_DIR="$$out" $(CHEZ) --script host/gambit/gen-seed.ss > "$$out/mint.log" 2>&1; then \
+	    echo "gambitseedcheck: the gambit seed mints from the current sources"; \
 	    rm -rf "$$out"; \
 	  else \
-	    echo "gambitseedcheck: host/gambit/seed is STALE — run 'make gambitseed'" >&2; \
+	    tail -20 "$$out/mint.log" >&2; \
+	    echo "gambitseedcheck: gen-seed.ss FAILED — the gambit seed cannot be minted from current sources" >&2; \
 	    rm -rf "$$out"; exit 1; \
 	  fi
 
@@ -2296,7 +2301,7 @@ gambitcheck:
 # G2 kernel-test gate (jolt-mj95.4): the full booted manifest on native gsi,
 # driven through the real natives. Same detection-gated shape as gambitcheck;
 # a second on gsi. Run from the repo root (boot's irregex load is cwd-relative).
-gambitkernel:
+gambitkernel: gambit-seed-fresh
 	@if [ -x "$(GAMBIT_GSI)" ]; then \
 		"$(GAMBIT_GSI)" host/gambit/kernel-test.ss; \
 	else \
@@ -2308,7 +2313,7 @@ gambitkernel:
 # gated like gambitcheck. In the ci list: it is the only gate that runs
 # emitted code on gsi end to end, and while it sat outside ci every row failed
 # for two weeks (jolt-cw2p) with nothing red. Run from the repo root.
-gambiteval:
+gambiteval: gambit-seed-fresh
 	@if [ -x "$(GAMBIT_GSI)" ]; then \
 		"$(GAMBIT_GSI)" host/gambit/eval-test.ss; \
 	else \
@@ -2324,14 +2329,14 @@ gambiteval:
 # seed to js (text only, no C compiler, no node). Detection-gated. Ordered
 # after gambitboot: both regenerate boot-full.ss, and under -j a reader must
 # not open the file mid-rewrite.
-gambitunbound: gambitboot
+gambitunbound: gambitboot gambit-seed-fresh
 	@if [ -x "$(GAMBIT_GSC)" ]; then \
 		JOLT_GSC="$(GAMBIT_GSC)" sh host/gambit/unbound-check.sh; \
 	else \
 		$(GAMBIT-SKIP); \
 	fi
 
-gambitunbound-regen:
+gambitunbound-regen: gambit-seed-fresh
 	@JOLT_GSC="$(GAMBIT_GSC)" sh host/gambit/unbound-check.sh --regen
 
 # The jolt half of the same question: every var cell the boot interned is
@@ -2341,14 +2346,14 @@ gambitunbound-regen:
 # chunk-first, bound by the excluded natives-array.ss, is how every `defn`
 # died). Against host/gambit/unbound-vars-allowlist.txt; a stale line fails.
 # One gsi boot, a few seconds. Detection-gated.
-gambitvars:
+gambitvars: gambit-seed-fresh
 	@if [ -x "$(GAMBIT_GSI)" ]; then \
 		"$(GAMBIT_GSI)" host/gambit/unbound-vars.ss < /dev/null; \
 	else \
 		$(GAMBIT-SKIP); \
 	fi
 
-gambitvars-regen:
+gambitvars-regen: gambit-seed-fresh
 	@JOLT_GAMBITVARS=regen "$(GAMBIT_GSI)" host/gambit/unbound-vars.ss < /dev/null
 
 # The third question: every Class/member call and (new Class) the seed emits
@@ -2359,14 +2364,14 @@ gambitvars-regen:
 # every gate green). Reads the seed as text, boots, asks the registries; misses
 # against host/gambit/seed-statics-allowlist.txt, a stale line fails. A grep
 # and one gsi boot, a few seconds. Detection-gated.
-gambitstatics:
+gambitstatics: gambit-seed-fresh
 	@if [ -x "$(GAMBIT_GSI)" ]; then \
 		JOLT_GSI="$(GAMBIT_GSI)" sh host/gambit/seed-statics.sh; \
 	else \
 		$(GAMBIT-SKIP); \
 	fi
 
-gambitstatics-regen:
+gambitstatics-regen: gambit-seed-fresh
 	@JOLT_GSI="$(GAMBIT_GSI)" sh host/gambit/seed-statics.sh --regen
 
 # Every macro the emitter can put in call position (the op registry's :call
@@ -2381,7 +2386,7 @@ gambittwins:
 # unbound name. Cheap (a gsi load, no js compile), so it gates the mechanism.
 # Ordered after gambitboot: gen-boot.ss rewrites boot-active.ss for every
 # profile, and under -j two writers would race on it.
-gambitprofile: gambitboot
+gambitprofile: gambitboot gambit-seed-fresh
 	@if [ -x "$(GAMBIT_GSI)" ]; then \
 		$(CHEZ) --script host/gambit/gen-boot.ss repl; \
 		"$(GAMBIT_GSI)" host/gambit/profile-test.ss; \
@@ -2394,7 +2399,7 @@ gambitprofile: gambitboot
 # boot for a week of commits (unbound jolt-with-mutex at the first keyword
 # intern) while every other gambit gate stayed green. Skipped, like the other
 # gambit gates, when gambit-scheme is absent.
-gambitboot:
+gambitboot: gambit-seed-fresh
 	@if [ -x "$(GAMBIT_GSI)" ]; then \
 	  $(CHEZ) --script host/gambit/gen-boot.ss full; \
 	  out=$$(cd host/gambit && "$(GAMBIT_GSI)" boot-probe.scm < /dev/null 2>&1); \
@@ -2419,7 +2424,7 @@ gambitboot:
 # names the group.
 PROFILE ?= full
 GAMBIT_WEB_OUT ?= target/gambit/jolt-web.js
-gambitweb:
+gambitweb: gambit-seed-fresh
 	@if [ -x "$(GAMBIT_GSC)" ]; then \
 		$(CHEZ) --script host/gambit/gen-boot.ss $(PROFILE); \
 		mkdir -p "$$(dirname "$(GAMBIT_WEB_OUT)")"; \
@@ -2434,7 +2439,8 @@ gambitweb:
 # G3 compiler-on-gsi (jolt-mj95.4): cross-mint the Gambit seed from the Chez
 # seed ON CHEZ with the backend target at :gambit (R9), grep-verifying the
 # emission contains no chez-only spelling before writing host/gambit/seed/.
-# Runs on CHEZ (gambitseed), not gsi.
+# Runs on CHEZ (gambitseed), not gsi. The gates mint it themselves
+# (gambit-seed-fresh); this is for running a gsi script by hand.
 gambitseed:
 	$(CHEZ) --script host/gambit/gen-seed.ss
 

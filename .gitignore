@@ -22,6 +22,8 @@ test/_*.janet
 
 # generated gambit profile boots (host/gambit/boot.ss is the source of order)
 host/gambit/boot-*.ss
+# the Gambit seed, minted from the Chez seed by the gates or `make gambitseed` (#2110)
+host/gambit/seed/
 .jolt/
 /remint.log
 metrics-report.md
