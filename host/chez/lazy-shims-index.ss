@@ -106,6 +106,14 @@
      (methods)
      (tags "jolt-env-map" "jolt-runtime" "process" "process-builder" "process-handle" "process-redirect" "process-redirect-type")
      (supers))
+    ("host/chez/java/scanner.ss"
+     (deps)
+     (classes "Scanner" "java.util.Scanner")
+     (statics)
+     (methods)
+     (tags "scanner")
+     (supers
+       ("java.util.Scanner" "java.util.Iterator" "java.io.Closeable")))
     ("host/chez/java/zip-gzip.ss"
      (deps)
      (classes "GZIPInputStream" "GZIPOutputStream" "java.util.zip.GZIPInputStream" "java.util.zip.GZIPOutputStream")
