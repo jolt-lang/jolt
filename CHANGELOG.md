@@ -12,7 +12,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The browser bundle boots faster.** Gambit's JavaScript backend scans every
   key on a lookup into any table whose test isn't `eq?`, so interning the
   boot's ~4300 vars and its keywords took quadratic time. String- and
-  equal-keyed tables are now hashed into buckets on the Gambit targets.
+  equal-keyed tables are now hashed into buckets on the Gambit targets, and the
+  variadic fixnum aliases (`fx+`, `fxand` and the rest) are macros instead of
+  procedures that consed a rest list per call. Under node the bundle reaches
+  ready in about 3.1 s, down from 6.2 s.
 
 ## [0.8.34] - 2026-12-06
 

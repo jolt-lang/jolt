@@ -427,21 +427,29 @@
 ;; The NATIVE fx ops carry the same ~30-bit ceiling — host code runs 32-bit
 ;; hash intermediates through fx+/fx*/fxand (146/10/26 sites), so those shadow
 ;; to generic arithmetic too. Same correctness-over-speed call as the aliases.
-(define (fx+ . xs) (apply + xs))
-(define (fx- . xs) (apply - xs))
-(define (fx* . xs) (apply * xs))
-(define (fxand . xs) (apply bitwise-and xs))
-(define (fxior . xs) (apply bitwise-ior xs))
+;;
+;; The variadic ones are macros, not (define (fx+ . xs) (apply + xs)): that consed
+;; a rest list and went through apply on every call, and these sit in the hash
+;; and HAMT inner loops. A macro call is the generic op itself, which gsc
+;; open-codes under the boot's standard-bindings declaration. Nothing in the
+;; boot takes them as values (define-width-op and seq.ss's define-l-* expand
+;; them in call position). Code the emitter writes at run time and hands to
+;; eval cannot see a unit macro, so eval-fns.ss defines same-named procedures.
+(define-syntax fx+ (syntax-rules () ((_ a ...) (+ a ...))))
+(define-syntax fx- (syntax-rules () ((_ a ...) (- a ...))))
+(define-syntax fx* (syntax-rules () ((_ a ...) (* a ...))))
+(define-syntax fxand (syntax-rules () ((_ a ...) (bitwise-and a ...))))
+(define-syntax fxior (syntax-rules () ((_ a ...) (bitwise-ior a ...))))
+(define-syntax fxxor (syntax-rules () ((_ a ...) (bitwise-xor a ...))))
+(define-syntax fxmax (syntax-rules () ((_ a ...) (max a ...))))
+(define-syntax fxmin (syntax-rules () ((_ a ...) (min a ...))))
+(define-syntax fxlogand (syntax-rules () ((_ a ...) (bitwise-and a ...))))
+(define-syntax fxlogor (syntax-rules () ((_ a ...) (bitwise-ior a ...))))
+(define-syntax fxlogxor (syntax-rules () ((_ a ...) (bitwise-xor a ...))))
 (define (fxnot x) (bitwise-not x))
-(define (fxmax . xs) (apply max xs))
-(define (fxmin . xs) (apply min xs))
 (define (fxquotient a b) (quotient a b))
 (define (fxmodulo a b) (modulo a b))
 (define (fxbit-count x) (bit-count x))
-(define (fxxor . xs) (apply bitwise-xor xs))
-(define (fxlogand . xs) (apply bitwise-and xs))
-(define (fxlogor . xs) (apply bitwise-ior xs))
-(define (fxlogxor . xs) (apply bitwise-xor xs))
 (define (fxzero? x) (zero? x))
 (define (fxsrl x n) (arithmetic-shift (bitwise-and x #xFFFFFFFFFFFFFFFF) (- n)))
 (define (fxarithmetic-shift-right x n) (arithmetic-shift x (- n)))
