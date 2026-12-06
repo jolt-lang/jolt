@@ -770,6 +770,16 @@
 (defnative sign-of [x] (cond (pos? x) 1 (neg? x) -1 :else 0))
 (check-run "a helper's cond catch-all answers its value" '[^long x] '((sign-of x)) [[4] [-4] [0]] :raw true)
 (check-run "when true answers its body" '[^long x] '((when true (+ x 1))) [[1]] :raw true)
+;; any test the form settles takes its branch without analyzing the other:
+;; (not <literal>) from when-not / if-not, false and nil, other truthy literals
+(check-run "when-not false answers its body" '[^long x] '((when-not false (+ x 3))) [[1]] :raw true)
+(check-run "if-not false with a nil else answers its then" '[^double x]
+           '((if-not false (+ x 3.0) nil)) [[1.0]] :raw true)
+(check-run "if false with a nil then answers its else" '[^double x]
+           '((if false nil (+ x 4.0))) [[1.0]] :raw true)
+(check-run "if nil answers its else" '[^long x] '((if nil (+ x 1) (+ x 5))) [[1]] :raw true)
+(check-run "a cond with a number or string catch-all answers its value" '[^double x]
+           '((+ (cond (< x 0.0) 1.0 1 6.0) (cond (< x 0.0) 1.0 "else" 7.0))) [[-1.0] [0.5]] :raw true)
 (check-run "a cond without a catch-all still answers nil" '[^long x]
            '((cond (> x 0) (* x 2) (< x 0) (- x))) [[3] [-3] [0]])
 

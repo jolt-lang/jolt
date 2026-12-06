@@ -138,15 +138,26 @@
                       " (every non-nil, non-false value is truthy in Clojure)")))
     t))
 
-;; A literal true or keyword test can only take the then branch. cond's
-;; catch-all clause (`true x` or `:else x`) expands to (if true x (cond)), and
-;; analyzing that unreachable nil else would make the whole cond nil-typed.
-(defn- always-true-test? [c] (or (true? c) (keyword? c)))
+;; A test whose value is known from its form: :then for a literal Clojure counts
+;; as true (true, a keyword, number, string or char), :else for false or nil,
+;; flipped by (not ...) when not is not a local; nil when only running it can
+;; tell. The branch it rules out is never analyzed: its type would otherwise
+;; join the if's. cond's catch-all (`true x`, `:else x`) expands to
+;; (if true x (cond)), and the unreachable (cond)'s nil made the whole cond
+;; nil-typed; (when-not false x) and (if false nil x) answered nil the same way.
+(defn- const-test [env c]
+  (cond
+    (or (true? c) (keyword? c) (number? c) (string? c) (char? c)) :then
+    (or (false? c) (nil? c)) :else
+    (and (seq? c) (= 2 (count c)) (#{'not 'clojure.core/not} (first c)) (not (contains? env 'not)))
+    ({:then :else :else :then} (const-test env (second c)))
+    :else nil))
 
 (defn- analyze-if [env [_ c t e :as form] tail]
   (when-not (<= 3 (count form) 4) (fail form "if takes a test, a then and an optional else"))
-  (if (always-true-test? c)
-    (analyze env t tail)
+  (case (const-test env c)
+    :then (analyze env t tail)
+    :else (if (= 4 (count form)) (analyze env e tail) (node :const :unit form :val nil))
     (let [c (analyze-test env c form)
           t (analyze env t tail)
           e (if (= 4 (count form)) (analyze env e tail) (node :const :unit form :val nil))]
@@ -411,8 +422,7 @@
       (double-array long-array)
       (do (when-not (= 1 n) (fail form (str f " takes a size here")))
           (long-arg form (args 0) (str f " size"))
-          (let [e (if (= f 'double-array) :double :long)]
-            (node :new-array [:array e] form :elem e :len (args 0))))
+          (node :new-array [:array (if (= f 'double-array) :double :long)] form :len (args 0)))
       aclone (do (when-not (= 1 n) (fail form "aclone takes an array"))
                  (arr-arg form (args 0) "aclone")
                  (when (byte-array-type? (:type (args 0)))
@@ -445,7 +455,7 @@
       (fail form (str (:sym x) " gets a long-array's int64_t elements; a ^longs borrowed from"
                       " Jolt stores fixnums, so pass (aclone it)"))))
   (node :extern (:ret x) form :c (:c x) :header (:header x) :params (:params x)
-        :args args :sym (:sym x)))
+        :args args))
 
 (def ^:private builtins
   "Heads analyze-call handles itself: never macroexpanded."
