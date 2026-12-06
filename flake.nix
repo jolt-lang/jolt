@@ -215,6 +215,9 @@
             M = makes;
             JOLT_CHEZ = "${chez}/bin/scheme";
             CHEZ = "${chez}/bin/scheme";
+            # `make seed` mints from the same fetched stage0 as the package,
+            # so the shell needs neither network nor a downloader for it.
+            JOLT_STAGE0_DIR = "${stage0 pkgs}";
             JOLT_OPENSSL_LIBDIR = pkgs.lib.makeLibraryPath [ pkgs.openssl ];
 
             shellHook = ''

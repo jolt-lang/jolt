@@ -25,7 +25,7 @@ if [ "$mode" = --if-stale ] && seed_present && [ -f "$SEED_STAMP" ] \
   exit 0
 fi
 
-tmp="$(mktemp -d)"
+tmp="$(seed_workdir)"
 trap 'rm -rf "$tmp"' EXIT
 
 if seed_present && [ "$mode" != --stage0 ]; then

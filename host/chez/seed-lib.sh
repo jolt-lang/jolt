@@ -30,6 +30,16 @@ seed_sha256_files() {
   fi
 }
 
+# A scratch directory for minting, as a path RELATIVE to the repo root. On
+# Windows the shell is MSYS2 and Chez is a native program: an absolute MSYS
+# path such as /tmp/x names another place to Chez (\tmp\x on the current
+# drive), so bootstrap.ss wrote its output where the shell never looked, and
+# every pass read as changed. A relative path means the same file to both.
+seed_workdir() {
+  mkdir -p .cache
+  mktemp -d .cache/seed-work.XXXXXX
+}
+
 seed_present() {
   [ -f "$SEED_DIR/prelude.ss" ] && [ -f "$SEED_DIR/image.ss" ]
 }
@@ -69,8 +79,11 @@ seed_stage0_dir() {
       echo "seed: fetching stage0 $f.ss from $STAGE0_URL" >&2
       if command -v curl >/dev/null 2>&1; then
         curl -fsSL --retry 3 -o "$dir/$f.ss.part" "$STAGE0_URL/$f.ss" || { rm -f "$dir/$f.ss.part"; return 1; }
-      else
+      elif command -v wget >/dev/null 2>&1; then
         wget -q -O "$dir/$f.ss.part" "$STAGE0_URL/$f.ss" || { rm -f "$dir/$f.ss.part"; return 1; }
+      else
+        echo "seed: need curl or wget to fetch stage0, or JOLT_STAGE0_DIR naming a directory that holds it" >&2
+        return 1
       fi
       mv "$dir/$f.ss.part" "$dir/$f.ss"
     done
@@ -113,6 +126,10 @@ seed_converge() {
         echo "seed: forms the earlier passes skipped:" >&2
         cat "$3/skips" >&2
       fi
+      return 1
+    fi
+    if [ ! -f "$3/new-p.ss" ] || [ ! -f "$3/new-i.ss" ]; then
+      echo "seed: bootstrap pass $SEED_PASSES exited 0 but wrote no $3/new-p.ss / new-i.ss" >&2
       return 1
     fi
     grep '^mint: .* raised: ' "$3/err" | sed "s/^/pass $SEED_PASSES: /" >>"$3/skips" || true

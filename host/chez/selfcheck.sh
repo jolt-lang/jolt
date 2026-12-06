@@ -18,7 +18,7 @@ if ! seed_present; then
   echo "self-host FAILED: no seed in $SEED_DIR; run 'make seed'" >&2
   exit 1
 fi
-tmp="$(mktemp -d)"
+tmp="$(seed_workdir)"
 trap 'rm -rf "$tmp"' EXIT
 
 stage0="$(seed_stage0_dir)"
