@@ -321,6 +321,88 @@
           excluded-groups)
 (put-string out (if (null? excluded-groups) " none\n\n" "\n\n"))
 
+;; ---- declarations ----------------------------------------------------------
+;; The bundle is ONE compilation unit, so a declare here covers all of it. With
+;; standard-bindings and extended-bindings gsc may open-code car, vector-ref,
+;; fx+ and the rest instead of calling each through its global: every such call
+;; was its own continuation block in the js output. Measured on the full
+;; profile: 95 MB -> 77 MB raw, 10.1 MB -> 8.1 MB gzipped.
+;;
+;; A name the runtime REDEFINES must not be open-coded, or calls would bypass the
+;; redefinition (irregex brings its own filter, fold and vector-copy; prelude-
+;; shims its own gensym and keyword?). So every name any booted file defines or
+;; set!s is opted out, nested defines included: opting out a name gsc does not
+;; know costs nothing, and missing one is a silent wrong answer. Not `block`:
+;; it lets gsc inline across the unit and took the bundle to 200 MB.
+(define (prefix-at? text i p)
+  (let ((pl (string-length p)) (tl (string-length text)))
+    (and (<= (+ i pl) tl)
+         (let loop ((k 0))
+           (or (= k pl)
+               (and (char=? (string-ref text (+ i k)) (string-ref p k))
+                    (loop (+ k 1))))))))
+
+(define (symbol-token? t)
+  (and (> (string-length t) 0)
+       (not (char-numeric? (string-ref t 0)))
+       (let loop ((k 0))
+         (or (= k (string-length t))
+             (and (let ((c (string-ref t k)))
+                    (or (char-alphabetic? c) (char-numeric? c)
+                        (memv c (string->list "!$%&*+-./:<=>?@^_~"))))
+                  (loop (+ k 1)))))))
+
+(define binding-forms '("(define " "(define-syntax " "(define-macro " "(set! "))
+
+(define (text-bound-names text)
+  (let ((tl (string-length text)))
+    (let loop ((i 0) (acc '()))
+      (cond
+        ((>= i tl) acc)
+        ((not (char=? (string-ref text i) #\()) (loop (+ i 1) acc))
+        ((prefix-at? text i "(define-record-type ")
+         (let* ((after (+ i (string-length "(define-record-type ")))
+                (start (if (and (< after tl) (char=? (string-ref text after) #\()) (+ after 1) after))
+                (end (token-end text start))
+                (name (substring text start end)))
+           (loop end (append (list name (string-append name "?") (string-append "make-" name))
+                             (record-accessors text i name)
+                             acc))))
+        ((let find ((fs binding-forms))
+           (cond ((null? fs) #f) ((prefix-at? text i (car fs)) (car fs)) (else (find (cdr fs)))))
+         => (lambda (f)
+              (let* ((after (+ i (string-length f)))
+                     (start (if (and (< after tl) (char=? (string-ref text after) #\()) (+ after 1) after))
+                     (end (token-end text start)))
+                (loop end (cons (substring text start end) acc)))))
+        (else (loop (+ i 1) acc))))))
+
+(define declared-names
+  (let ((seen (make-hashtable string-hash string=?)))
+    (for-each
+      (lambda (path)
+        (for-each (lambda (n) (when (symbol-token? n) (hashtable-set! seen n #t)))
+                  (text-bound-names (file-text path))))
+      ;; excluded files too: their stubs are defined in this boot under the same names
+      (cons "boot.ss" boot-include-paths))
+    (list-sort string<? (vector->list (hashtable-keys seen)))))
+
+(define (put-name-list names)
+  (let loop ((ns names) (col 4))
+    (unless (null? ns)
+      (let ((w (+ 1 (string-length (car ns)))))
+        (if (> (+ col w) 100)
+            (begin (put-string out "\n    ") (loop ns 4))
+            (begin (put-string out " ") (put-string out (car ns)) (loop (cdr ns) (+ col w))))))))
+
+(put-string out (string-append ";; " (number->string (length declared-names))
+                               " names opted out of open-coding: see gen-boot.ss\n"))
+(put-string out "(declare (standard-bindings) (extended-bindings)\n  (not standard-bindings")
+(put-name-list declared-names)
+(put-string out ")\n  (not extended-bindings")
+(put-name-list declared-names)
+(put-string out "))\n\n")
+
 ;; A group's Scheme-level stubs go where its files would have been included, so
 ;; a kept file loaded after that point, and the seed, see them bound. At the end
 ;; of the boot they were still unbound while the seed loaded, and every def that
