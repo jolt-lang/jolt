@@ -134,6 +134,11 @@
   (let ((c (reify-class-name val))) (and c (jch-isa? c tname) #t)))
 
 (define (instance-check-base type-sym val)
+  ;; every arm passed on a type arg that is no class name: a var whose deftype
+  ;; failed to load still holds its unbound marker, and the instance? macro sends
+  ;; a class name it resolved straight here without jolt-class-arg's cast. Fail
+  ;; the way that cast does, not with a record accessor's error.
+  (unless (symbol-t? type-sym) (jolt-checkcast-fail type-sym "java.lang.Class"))
   (let ((tname (symbol-t-name type-sym)))
     (cond
       ((jrec? val)

@@ -3562,13 +3562,18 @@
 ;; | false | nil); nil means "not my class, fall through". First non-nil wins.
 ;; user-instance-checks lives in records-interop.ss.
 (register-instance-check-user-arm!
+  ;; the type arg can be any value (an unbound class var's marker reaches here
+  ;; from pprint's write hook when the type failed to load): only a class NAME
+  ;; is the library seam's business
   (lambda (type-sym val)
-    (let ((tname (symbol-t-name type-sym)))
-      (let loop ((fs user-instance-checks))
-        (if (null? fs)
-            'pass
-            (let ((r (seam-invoke2 (car fs) tname val)))
-              (if (jolt-nil? r) (loop (cdr fs)) (if (jolt-truthy? r) #t #f))))))))
+    (if (not (symbol-t? type-sym))
+        'pass
+        (let ((tname (symbol-t-name type-sym)))
+          (let loop ((fs user-instance-checks))
+            (if (null? fs)
+                'pass
+                (let ((r (seam-invoke2 (car fs) tname val)))
+                  (if (jolt-nil? r) (loop (cdr fs)) (if (jolt-truthy? r) #t #f)))))))))
 ;; the bump retires every instance? answer cached while no library arm existed
 ;; (records-interop.ss jolt-instance-site) — the arm may claim any of them now
 (def-var! "clojure.core" "__register-instance-check!"

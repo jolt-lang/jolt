@@ -32,11 +32,14 @@
 
   ;; Runtime regex: irregex plus the Java-pattern translation in front of it.
   ;; Without it re-pattern/re-find/re-seq/re-matches and #"..." literals raise.
+  ;; A literal inside library code still loads (inert, see gen-boot.ss) and
+  ;; raises only when used, so clojure.pprint and clojure.string load whole.
   (regex
    "regex"
    ("../../vendor/irregex/irregex.scm"
     "../chez/java/regex-translate.ss"
-    "../chez/regex.ss"))
+    "../chez/regex.ss")
+   (inert "jolt-regex"))
 
   ;; clojure.core itself, as emitted by the cross-mint, plus the native
   ;; re-assertions over it. Excluding this leaves the kernel and no standard

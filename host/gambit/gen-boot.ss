@@ -65,6 +65,18 @@
 (define excluded-files
   (apply append (map caddr excluded-groups)))
 
+;; (inert name ...) after a group's files: constructors the seed calls while it
+;; LOADS (a #"..." literal in a fn body is built when its def runs). A raising
+;; stub there would fail the whole def and leave its var unbound, so these
+;; return a stand-in instead: a procedure that raises the excluded message when
+;; anything uses it. The reader's own entry (jolt-re-pattern) still raises, so a
+;; literal a user types reports the group at once.
+(define (group-inert-names g)
+  (let loop ((rest (cdddr g)))
+    (cond ((null? rest) '())
+          ((and (pair? (car rest)) (eq? (caar rest) 'inert)) (cdar rest))
+          (else (loop (cdr rest))))))
+
 ;; ---- the names an excluded group takes with it ------------------------------
 ;; Scan for (def-var! "clojure.core" "name" — the one way a host file publishes
 ;; a core name, and how the emitted prelude publishes every one of them.
@@ -194,13 +206,46 @@
                    (end (token-end text start)))
               (loop end
                     (if (> end start)
-                        (cons (string-append (substring text start end) "?") acc)
+                        (append (record-accessors text hit (substring text start end))
+                                (cons (string-append (substring text start end) "?") acc))
                         acc))))))))
+
+;; The accessors a define-record-type form generates (NAME-FIELD, and
+;; NAME-FIELD-set! for a mutable one), read off the form itself. A kept file that
+;; reads a field of an excluded record type needs a stub as much as one calling
+;; the predicate does (printing.ss reads regex-t-source).
+(define (record-accessors text at name)
+  (let ((form (guard (e (#t #f)) (read (open-input-string (substring text at (string-length text)))))))
+    (if (not (and (pair? form) (list? form)))
+        '()
+        (let ((fields (let find ((cl (cddr form)))
+                        (cond ((null? cl) '())
+                              ((and (pair? (car cl)) (eq? (caar cl) 'fields)) (cdar cl))
+                              (else (find (cdr cl)))))))
+          (apply append
+            (map (lambda (f)
+                   (let* ((mut? (and (pair? f) (eq? (car f) 'mutable)))
+                          (fname (cond ((symbol? f) f) ((and (pair? f) (pair? (cdr f))) (cadr f)) (else #f))))
+                     (if (not fname)
+                         '()
+                         (let ((acc (string-append name "-" (symbol->string fname))))
+                           (if mut? (list acc (string-append acc "-set!")) (list acc))))))
+                 fields))))))
+
+;; Top-level defines only: a define at the start of a line. A helper defined
+;; inside a procedure (irregex's err, regex.ss's scan) is no global, and stubbing
+;; one bound a top-level `char` and `group` that nothing should see.
+(define (line-start? text i)
+  (or (= i 0) (char=? (string-ref text (- i 1)) #\newline)))
 
 (define (file-defines path)
   (let ((text (file-text path)))
     (let loop ((i 0) (acc (list)))
-      (let ((hit (find-substring "(define " text i)))
+      (let ((hit (let next ((j i))
+                   (let ((h (find-substring "(define " text j)))
+                     (cond ((not h) #f)
+                           ((line-start? text h) h)
+                           (else (next (+ h 1))))))))
         (if (not hit)
             (reverse acc)
             (let* ((after (+ hit (string-length "(define ")))
@@ -228,8 +273,24 @@
   (let ((len (string-length n)))
     (and (> len 0) (char=? (string-ref n (- len 1)) #\?))))
 
+;; NAME as a whole token, not inside a longer one: "rf" matched inside every
+;; "transform" and "err" inside every "error".
+(define (token-char? c)
+  (not (memv c (list #\space #\newline #\tab #\( #\) #\' #\` #\, #\" #\;))))
+(define (find-word name text)
+  (let ((nl (string-length name)) (tl (string-length text)))
+    (let loop ((i 0))
+      (let ((h (find-substring name text i)))
+        (cond ((not h) #f)
+              ((and (or (= h 0) (not (token-char? (string-ref text (- h 1)))))
+                    (or (= (+ h nl) tl) (not (token-char? (string-ref text (+ h nl))))))
+               h)
+              (else (loop (+ h 1))))))))
+
+;; Inert names come first and always: the seed calls them, and the seed is no
+;; part of kept-text.
 (define (scheme-degradations-of group)
-  (let loop ((fs (caddr group)) (acc (list)))
+  (let loop ((fs (caddr group)) (acc (reverse (group-inert-names group))))
     (if (null? fs)
         (reverse acc)
         (loop (cdr fs)
@@ -241,7 +302,7 @@
                 (cond ((null? ns) acc)
                       ((member (car ns) kept-defines) (inner (cdr ns) acc))
                       ((member (car ns) acc) (inner (cdr ns) acc))
-                      ((find-substring (car ns) kept-text 0)
+                      ((find-word (car ns) kept-text)
                        (inner (cdr ns) (cons (car ns) acc)))
                       (else (inner (cdr ns) acc))))))))
 
@@ -260,16 +321,73 @@
           excluded-groups)
 (put-string out (if (null? excluded-groups) " none\n\n" "\n\n"))
 
+;; A group's Scheme-level stubs go where its files would have been included, so
+;; a kept file loaded after that point, and the seed, see them bound. At the end
+;; of the boot they were still unbound while the seed loaded, and every def that
+;; built a #"..." literal failed quietly (clojure.pprint/PrettyWriter among them,
+;; which then broke println).
+(define (inert-list-name g)
+  (string-append "profile-inert-" (symbol->string (car g))))
+
+(define (write-scheme-stubs g)
+  (let ((snames (scheme-degradations-of g)))
+    (unless (null? snames)
+      (put-string out (string-append "\n;; " (symbol->string (car g))
+                                     " — direct callers in booted files\n"))
+      ;; the stand-ins the inert constructors hand out, so the group's own
+      ;; predicates know them: code that asks (jolt-regex? x) then goes on to an
+      ;; operation, whose stub names the group, instead of treating the stand-in
+      ;; as some other value and failing on it
+      (unless (null? (group-inert-names g))
+        (put-string out (string-append "(define " (inert-list-name g) " '())\n")))
+      (for-each
+        (lambda (n)
+          (cond
+            ((and (predicate-name? n) (pair? (group-inert-names g)))
+             (put-string out (string-append "(define (" n " x . args) (and (memq x "
+                                            (inert-list-name g) ") #t))\n")))
+            ((predicate-name? n)
+             (put-string out (string-append "(define (" n " . args) #f)\n")))
+            ((member n (group-inert-names g))
+             (put-string out
+               (string-append "(define (" n " . args)\n"
+                              "  (let ((v (lambda more\n"
+                              "             (jolt-throw (jolt-host-throwable\n"
+                              "               \"java.lang.UnsupportedOperationException\"\n"
+                              "               \"" n " is not in this build: the " (cadr g)
+                              " feature group was excluded\")))))\n"
+                              "    (set! " (inert-list-name g) " (cons v " (inert-list-name g) "))\n"
+                              "    v))\n")))
+            (else
+              (put-string out
+                (string-append "(define (" n " . args)\n"
+                               "  (jolt-throw (jolt-host-throwable\n"
+                               "    \"java.lang.UnsupportedOperationException\"\n"
+                               "    \"" n " is not in this build: the " (cadr g)
+                               " feature group was excluded\")))\n")))))
+        snames))))
+
+(define (group-of-file path)
+  (let loop ((gs excluded-groups))
+    (cond ((null? gs) #f)
+          ((member path (caddr (car gs))) (car gs))
+          (else (loop (cdr gs))))))
+
 (define dropped 0)
+(define stubbed '())
 (for-each
   (lambda (l)
     (if (and (include-line? l) (member (included-path l) excluded-files))
-        (begin (set! dropped (+ dropped 1))
-               (put-string out (string-append ";; excluded by profile: " l "\n")))
+        (let ((g (group-of-file (included-path l))))
+          (set! dropped (+ dropped 1))
+          (put-string out (string-append ";; excluded by profile: " l "\n"))
+          (unless (memq (car g) stubbed)
+            (set! stubbed (cons (car g) stubbed))
+            (write-scheme-stubs g)))
         (begin (put-string out l) (put-string out "\n"))))
   boot-lines)
 
-;; Degradation goes last so it wins over anything an earlier file bound.
+;; Core-var degradation goes last so it wins over anything an earlier file bound.
 (unless (null? excluded-groups)
   (put-string out "\n;; ---- excluded features report themselves --------------------------------\n")
   (put-string out ";; Derived from the def-var! forms in the excluded files, so this list cannot\n")
@@ -287,24 +405,6 @@
   (put-string out "        (jolt-host-throwable \"java.lang.UnsupportedOperationException\"\n")
   (put-string out "          (string-append \"clojure.core/\" nm \" is not in this build: the \"\n")
   (put-string out "                         group \" feature group was excluded\"))))))\n")
-  (for-each
-    (lambda (g)
-      (let ((snames (scheme-degradations-of g)))
-        (unless (null? snames)
-          (put-string out (string-append "\n;; " (symbol->string (car g))
-                                         " — direct callers in booted files\n"))
-          (for-each
-            (lambda (n)
-              (if (predicate-name? n)
-                  (put-string out (string-append "(define (" n " . args) #f)\n"))
-                  (put-string out
-                    (string-append "(define (" n " . args)\n"
-                                   "  (jolt-throw (jolt-host-throwable\n"
-                                   "    \"java.lang.UnsupportedOperationException\"\n"
-                                   "    \"" n " is not in this build: the " (cadr g)
-                                   " feature group was excluded\")))\n"))))
-            snames))))
-    excluded-groups)
   (for-each
     (lambda (g)
       (let ((names (missing-names-of g)))
