@@ -142,6 +142,14 @@
     (.close fs)
     n))
 
+;; java.util.Scanner refills its buffer from a Reader a chunk at a time and
+;; retakes the decision over everything still unread (host/chez/java/scanner.ss).
+;; With fixed-size chunks a line spanning many reads was copied and rescanned
+;; once per chunk: an 800k-char nextLine took 1.4s. Each chunk now asks for at
+;; least what is unread, so the buffer doubles.
+(defn- scan-line [s]
+  (count (.nextLine (java.util.Scanner. (java.io.StringReader. s)))))
+
 (defn -main [& _]
   (let [ls1 (lines-src n1) ls4 (lines-src (* factor n1))
         fs1 (forms-src n1) fs4 (forms-src (* factor n1))]
@@ -156,6 +164,12 @@
       (System/exit 1))
     (judge "read-line" #(drain-lines ls1) #(drain-lines ls4))
     (judge "read" #(drain-forms fs1) #(drain-forms fs4))
+    (let [l1 (apply str (repeat (* 100 n1) \x)) l4 (apply str (repeat (* 100 factor n1) \x))]
+      (when-not (and (= (scan-line l1) (* 100 n1)) (= (scan-line l4) (* 100 factor n1)))
+        (println "FAIL io-scaling: Scanner.nextLine returned the wrong line")
+        (System/exit 1))
+      (judge "Scanner nextLine" #(scan-line l1) #(scan-line l4)
+             "scanner.ss is refilling in fixed-size chunks, copying and rescanning the unread text per chunk."))
     (let [z1 (zip-of n1) z4 (zip-of (* factor n1))]
       (when-not (and (= (open-zip z1) n1) (= (open-zip z4) (* factor n1)))
         (println "FAIL io-scaling: a zip filesystem listed the wrong entries")

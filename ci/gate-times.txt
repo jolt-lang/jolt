@@ -165,6 +165,7 @@ values 8
 windescape 8
 depscpcache 7
 foreignhandles 7
+fifofallback 5
 gambitstatics 5
 loaderconf 5
 deadhost 4

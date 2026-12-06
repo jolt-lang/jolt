@@ -6011,6 +6011,8 @@
 ;;
 ;; Without the patched kernel (a stock Chez) there is no way to end the call, so
 ;; jolt-offload-available? answers #f and the caller keeps its own fallback.
+;; JOLT_NO_INTERRUPT_SIGNAL=1 takes that path on a patched kernel too, which is
+;; how the gate covers both (as JOLT_NO_SIGNAL_RELAY does for the relay).
 ;;
 ;; An op is #(mu cv done? result cancel? thread abandoned? after): THREAD is the
 ;; helper's pthread_t or Windows thread HANDLE while it can still be signalled,
@@ -6044,6 +6046,7 @@
                   (and (win32-get-current-thread-id) (win32-open-thread)
                        (win32-cancel-synchronous-io) (win32-close-handle) #t)
                   (and jolt-thread-interrupt-signal jsig-interrupt-init
+                       (not (equal? (getenv "JOLT_NO_INTERRUPT_SIGNAL") "1"))
                        c-pthread-self c-pthread-kill jolt-sigmask-ok?
                        (= 0 (jsig-interrupt-init jolt-thread-interrupt-signal))
                        (begin
