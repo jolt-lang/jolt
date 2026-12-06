@@ -69,14 +69,15 @@ analyzer/IR/backend (`jolt-core/jolt/*.clj`), or the `clojure.core` overlay
 
 ```bash
 make remint                   # iterates host/chez/bootstrap.ss to a byte-fixpoint,
-                              # then cross-mints host/gambit/seed/ from the result
+                              # then checks the Gambit seed still mints from it
 ```
 
 A change that is not followed by `make remint` silently does nothing: the
 checked-in seed still carries the old code, and rebuilding the binary alone does
-not help. Both seeds travel together — `make gambitseedcheck` (in `make ci`)
-holds `host/gambit/seed/` to the same sources, so commit what `remint` wrote
-under both `host/chez/seed/` and `host/gambit/seed/`.
+not help. Commit what `remint` wrote under `host/chez/seed/`. The Gambit seed,
+`host/gambit/seed/`, is not tracked: the Gambit gates mint it from the Chez seed
+before they run, and `make gambitseedcheck` (in `make ci`) checks that it still
+mints on a machine without Gambit.
 
 That trap extends past `jolt-core/`. `ei-prelude-ns-files` in
 `host/chez/emit-image.ss` also compiles seven `stdlib/` namespaces into the seed
@@ -168,7 +169,8 @@ make gambitunbound            # gate: every Scheme global the boot references is
 make gambitvars               # gate: every var the boot interns is bound
 make gambitstatics            # gate: every Class/member and (new Class) the seed emits resolves
 make gambittwins              # gate: every call-position macro has an eval twin (grep only)
-make gambitseed               # re-mint host/gambit/seed/ (runs on Chez, after a seed change)
+make gambitseed               # mint host/gambit/seed/ for running a gsi script by hand
+                              # (runs on Chez; the gates mint it themselves)
 make gambitweb                # => target/gambit/jolt-web.js, the browser bundle
 make gambitweb PROFILE=repl   # a smaller bundle (see Build profiles below)
 make gambitprofile            # gate: reduced profile runs, excluded features report

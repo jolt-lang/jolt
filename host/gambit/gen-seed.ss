@@ -16,7 +16,9 @@
 ;; seed — the R9 table is the only sanctioned source of target-specific spelling,
 ;; and anything else chez-only that surfaces here must go through the supervisor.
 ;;
-;; Generated files, checked in like the chez seed (the seed-mint pattern).
+;; The output is generated, not tracked (#2110): the Gambit gates in the
+;; Makefile mint it first (gambit-seed-fresh), and `make gambitseed` mints it
+;; for running a gsi script by hand.
 
 (import (chezscheme))
 
@@ -153,15 +155,21 @@
 (display (string-append "gen-seed: prelude grep-verified (no #3% / (foreign-procedure op uses)\n"))
 (display (string-append "gen-seed: image  grep-verified (no #3% / (foreign-procedure op uses)\n"))
 
+;; The seed is generated, not tracked (#2110), so the directory may not exist
+;; yet. Each file is written beside its final name and renamed into place, so an
+;; interrupted mint never leaves a truncated seed for a later boot to include.
 (define (gs-write path text)
-  (let ((p (open-output-file path 'replace)))
-    (put-string p text)
-    (close-port p))
+  (let ((dir (path-parent path)) (tmp (string-append path ".tmp")))
+    (unless (or (string=? dir "") (file-directory? dir)) (mkdir dir))
+    (let ((p (open-output-file tmp 'replace)))
+      (put-string p text)
+      (close-port p))
+    (rename-file tmp path))
   (display (string-append "gen-seed: wrote " path " ("
                           (number->string (string-length text)) " bytes)\n")))
 
 ;; GEN_SEED_OUT_DIR redirects the writes, which is what `make gambitseedcheck`
-;; uses to mint into a temp dir and diff against the checked-in seed.
+;; uses to mint into a temp dir.
 (define gs-out-dir (or (getenv "GEN_SEED_OUT_DIR") "host/gambit/seed"))
 (gs-write (string-append gs-out-dir "/prelude.ss") gs-prelude)
 (gs-write (string-append gs-out-dir "/image.ss") gs-image)
