@@ -332,4 +332,34 @@
           :refused
           (try (area other) :answered
                (catch IllegalArgumentException _ :refused))))
+;; Under JOLT_TIER0, confirm Tier-0 actually executed SCI's loaded namespaces
+;; rather than silently punting to the compiled path.
+(when-let [t0-env (System/getenv "JOLT_TIER0")]
+  (when (not (contains? #{"" "0" "false" "no" "off"} (clojure.string/lower-case t0-env)))
+    (let [scheme-eval (requiring-resolve 'jolt.scheme/eval-string)
+          report (scheme-eval
+                  "(let* ((s (jolt-tier0-stats))
+                          (att (cdr (assq 'attempts s)))
+                          (exe (cdr (assq 'executed s)))
+                          (pun (cdr (assq 'punted s)))
+                          (pct (if (> att 0) (inexact->exact (round (* 100.0 (/ exe att)))) 0))
+                          (by-r (cdr (assq 'by-reason s)))
+                          (by-o (cdr (assq 'by-op s)))
+                          (caps '((unsupported-op . 25) (direct-linking . 10)
+                                  (compile-files . 10) (aot-capture . 25)))
+                          (ops '(ffi-layout ffi-fn ffi-callable native-region host
+                                 let-values inline-guard proto-guard letrec-shape))
+                          (bad-r (filter (lambda (p) (not (assq (car p) caps))) by-r))
+                          (over-r (filter (lambda (p) (let ((c (assq (car p) caps))) (and c (> (cdr p) (cdr c))))) by-r))
+                          (bad-o (filter (lambda (p) (not (memq (car p) ops))) by-o)))
+                     (printf \"tier0-punt-census: forms=~a executed=~a (~a%) punted=~a\\n\" att exe pct pun)
+                     (cond
+                       ((not (t0-enabled?)) \"t0-enabled? is false\")
+                       ((or (< att 1500) (< (* exe 100) (* att 95)))
+                        (format \"vacuous Tier-0 execution: ~a/~a forms (need >=1500 and >=95%)\" exe att))
+                       ((pair? bad-r) (format \"unexpected punt reasons: ~s\" bad-r))
+                       ((pair? over-r) (format \"punt reason cap exceeded: ~s\" over-r))
+                       ((pair? bad-o) (format \"unexpected punted ops: ~s\" bad-o))
+                       (else \"ok\")))")]
+      (check= "Tier-0 non-vacuous execution of SCI namespaces" "ok" report))))
 (println "SCI-FUNCTIONAL-TEST OK")

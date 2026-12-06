@@ -1541,6 +1541,30 @@
              (t0-perc \"s\")
              (t0-perc nil)])])")
 
+  ;; --- Transients & letcc unwinding parity (jolt-68) ---
+  (check-same "transients: vector/map/set conj!/assoc!/dissoc!/disj!/pop!/persistent!"
+    "(let [v (persistent! (pop! (reduce conj! (transient []) (range 10))))
+           m (persistent! (dissoc! (reduce (fn [t i] (assoc! t i (* i i))) (transient {}) (range 12)) 0))
+           s (persistent! (disj! (reduce conj! (transient #{}) [:a :b :c :a]) :b))
+           f (frequencies (map #(mod % 7) (range 70)))]
+       [v (count m) (get m 5) (contains? m 0) s (count f) (get f 3)])")
+  (check-same "transients: source persistent collection unaffected and use-after-persistent! throws"
+    "(let [src [1 2 3]
+           t (transient src)
+           res (persistent! (conj! t 4))
+           post (try (conj! t 5) :no-throw (catch Throwable _ :threw))]
+       [src res post])")
+  (check-same "jolt.continuations/letcc unwinds try/finally and dynamic binding"
+    "(let [log (atom [])]
+       (let [r (binding [*t0-dyn-a* :outer]
+                 (jolt.continuations/letcc [escape]
+                   (binding [*t0-dyn-a* :inner]
+                     (try
+                       (swap! log conj *t0-dyn-a*)
+                       (escape [:escaped *t0-dyn-a*])
+                       (finally (swap! log conj :finally))))))]
+         [r *t0-dyn-a* @log]))")
+
   ;; --- Census strict-ok-match? contract checks ---
   (let ((am1 (jolt-compile-eval "(array-map :a 1 :b 2)" "user"))
         (am2 (jolt-compile-eval "(array-map :b 2 :a 1)" "user"))

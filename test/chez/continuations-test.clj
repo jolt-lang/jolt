@@ -309,6 +309,33 @@
        (let [per (bytes-per 20000 (fn [] (k/letcc [escape] 1)))]
          (or (< per 400) (do (println "  normal return allocated" per "bytes") false))))
 
+(when (jolt.scheme/eval-string "(t0-enabled?)")
+  (let [report (jolt.scheme/eval-string
+                "(let* ((s (jolt-tier0-stats))
+                        (att (cdr (assq 'attempts s)))
+                        (exe (cdr (assq 'executed s)))
+                        (pun (cdr (assq 'punted s)))
+                        (pct (if (> att 0) (inexact->exact (round (* 100.0 (/ exe att)))) 0))
+                        (by-r (cdr (assq 'by-reason s)))
+                        (by-o (cdr (assq 'by-op s)))
+                        ;; Source-mode `bin/jolt run` loads deps/ffi namespaces (45 permanent ffi-fn punts).
+                        (caps '((unsupported-op . 80) (direct-linking . 10)
+                                (compile-files . 10) (aot-capture . 25)))
+                        (ops '(ffi-layout ffi-fn ffi-callable native-region host
+                               let-values inline-guard proto-guard letrec-shape))
+                        (bad-r (filter (lambda (p) (not (assq (car p) caps))) by-r))
+                        (over-r (filter (lambda (p) (let ((c (assq (car p) caps))) (and c (> (cdr p) (cdr c))))) by-r))
+                        (bad-o (filter (lambda (p) (not (memq (car p) ops))) by-o)))
+                   (printf \"tier0-punt-census: forms=~a executed=~a (~a%) punted=~a\\n\" att exe pct pun)
+                   (cond
+                     ((or (< att 30) (< (* exe 100) (* att 95)))
+                      (format \"vacuous Tier-0 execution: ~a/~a forms (need >=30 and >=95%)\" exe att))
+                     ((pair? bad-r) (format \"unexpected punt reasons: ~s\" bad-r))
+                     ((pair? over-r) (format \"punt reason cap exceeded: ~s\" over-r))
+                     ((pair? bad-o) (format \"unexpected punted ops: ~s\" bad-o))
+                     (else \"ok\")))")]
+    (check (str "Tier-0 non-vacuous execution (" report ")") (= "ok" report))))
+
 (if (empty? @failures)
   (do (println "CONTINUATIONS-TEST OK") (flush) (System/exit 0))
   (do (doseq [failure @failures] (println "FAIL:" failure))

@@ -116,7 +116,7 @@ JOLT-TARGETS-NEEDING-DEPS := \
   aotcacheperf aotcachesmoke aotfingerprint asynctimer buildlibsmoke buildsmoke reprobuildsmoke profilebuildsmoke embeddedresources \
   aotcachepathsmoke aotcachesourcepathsmoke aotcachestarfilesmoke compilepathsmoke contagion corpus cts dcerefs depssmoke depsunit devboot \
   readscaling vecscaling pipescaling chunkscaling printscaling pmoverhead complexity ioscaling hotscaling applyscaling zipmemory lazyscaling \
-  devbootsmoke devirt directlink linkedrace mintgate ffi fibers fiberspoll fieldjoin fieldnum fieldread flarr fnform emitstable formcache deferredfn tier0seam tier0 tier0census tier0corpus tier0unit expandpreempt poolshape coreproc grenadine \
+  devbootsmoke devirt directlink linkedrace mintgate ffi fibers fiberspoll fieldjoin fieldnum fieldread flarr fnform emitstable formcache deferredfn tier0seam tier0 tier0census tier0corpus tier0unit tier0parity expandpreempt poolshape coreproc grenadine \
   gateboot gatebootsmoke gosm hasheq httpsfetch infer inferscaling inline inline-body guardedinline specialize specializeratio irvalidate statlayout \
   jolt jolt-debug jolt-release joltsmoke libconformance libperf mandelbrot-num mathfl mvnhttp defmetacells staticsite gcpolicy stacklimit lazyretain \
   deadhost recordshadow emittedheads mirrordrift mirrordrift-regen regexdfacheck regexdfacheck-regen regexdfa regexanchor regexanchorprims regexanchorcheck regexsyntax regexbacktrack \
@@ -1704,6 +1704,38 @@ tier0corpus:
 # verifying both the unit suite and the Tier-0 punt census.
 tier0unit:
 	@JOLT_TIER0=1 JOLT_TRACE=0 $(CHEZ) --script host/chez/run-unit.ss
+
+# Representative clojure-test-suite slice for Tier-0 parity across control flow,
+# functions, collections, protocols/records/hierarchies, exceptions, interop,
+# and vars/namespaces/atoms/bindings.
+TIER0-CTS-SLICE := clojure.core-test.and,clojure.core-test.or,clojure.core-test.case,clojure.core-test.doseq,clojure.core-test.when-let,clojure.core-test.apply,clojure.core-test.partial,clojure.core-test.juxt,clojure.core-test.fnil,clojure.core-test.bound-fn,clojure.core-test.eval,clojure.core-test.assoc,clojure.core-test.dissoc,clojure.core-test.conj,clojure.core-test.get-in,clojure.core-test.group-by,clojure.core-test.reduce,clojure.core-test.lazy-seq,clojure.core-test.subvec,clojure.core-test.persistent-bang,clojure.core-test.empty,clojure.core-test.ifn-qmark,clojure.core-test.ancestors,clojure.core-test.descendants,clojure.core-test.derive,clojure.core-test.nth,clojure.core-test.assoc-bang,clojure.core-test.pop,clojure.core-test.parse-long,clojure.core-test.aclone,clojure.core-test.compare,clojure.core-test.format,clojure.edn-test.read-string,clojure.string-test.blank-qmark,clojure.core-test.binding,clojure.core-test.intern,clojure.core-test.var-qmark,clojure.core-test.atom,clojure.core-test.add-watch,clojure.core-test.with-out-str
+
+# Tier-0 ecosystem & subsystem parity gate: sci, scifunctional, continuations,
+# transient, all Jolt-booting fibers tests, and the targeted CTS slice under
+# JOLT_TIER0=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0, with non-vacuous Tier-0 execution
+# verified on every suite.
+tier0parity: testbin
+	@JOLT_TIER0=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0 $(CHEZ) --script host/chez/run-sci.ss
+	@JOLT_TIER0=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0 JOLT_NO_USER_DEPS=1 target/release/jolt -Sdeps '{:deps {borkdude/sci {:local/root "vendor/sci"}}}' run test/chez/sci-functional-test.clj
+	@JOLT_TIER0=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0 bin/jolt run test/chez/continuations-test.clj
+	@JOLT_TIER0=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0 $(CHEZ) --script test/chez/transient-test.ss
+	@JOLT_TIER0=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0 $(CHEZ) --script test/chez/fibers-go-test.ss
+	@JOLT_TIER0=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0 $(CHEZ) --script test/chez/go-backend-default-test.ss
+	@JOLT_TIER0=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0 $(CHEZ) --script test/chez/fibers-pool-test.ss
+	@JOLT_TIER0=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0 $(CHEZ) --script test/chez/fibers-io-test.ss
+	@JOLT_TIER0=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0 $(CHEZ) --script test/chez/fiber-force-test.ss
+	@JOLT_TIER0=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0 $(CHEZ) --script test/chez/collect-safe-syscall-test.ss
+	@JOLT_TIER0=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0 $(CHEZ) --script test/chez/fibers-process-io-test.ss
+	@JOLT_TIER0=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0 $(CHEZ) --script test/chez/fibers-monitor-test.ss
+	@JOLT_TIER0=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0 $(CHEZ) --script test/chez/fibers-interrupt-test.ss
+	@JOLT_TIER0=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0 $(CHEZ) --script test/chez/async-io-thread-test.ss
+	@out="$$(JOLT_TIER0=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0 $(CHEZ) --script host/chez/cli.ss test/chez/sync-classes-test.clj 2>&1)"; \
+	  if printf '%s' "$$out" | grep -q 'SYNC-CLASSES-TEST OK'; then echo "tier0parity: sync-classes-test OK"; \
+	  else printf '%s\n' "$$out" | tail -20; echo "tier0parity: sync-classes-test FAILED"; exit 1; fi
+	@out="$$(JOLT_TIER0=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0 $(CHEZ) --script host/chez/cli.ss test/chez/async-executor-factory-test.clj 2>&1)"; \
+	  if printf '%s' "$$out" | grep -q 'EXECUTOR-FACTORY-TEST OK'; then echo "tier0parity: async-executor-factory-test OK"; \
+	  else printf '%s\n' "$$out" | tail -20; echo "tier0parity: async-executor-factory-test FAILED"; exit 1; fi
+	@JOLT_TIER0=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0 JOLT_BIN="$${JOLT_BIN:-target/release/jolt}" JOLT_CTS_NS="$(TIER0-CTS-SLICE)" JOLT_CTS_STRICT=1 bash host/chez/cts.sh
 
 # A fiber is not preempted while Chez expands code (rt.ss sa-expand-around!):
 # 200 fibers at the tightest quantum each compile code that uses jolt's macros,
