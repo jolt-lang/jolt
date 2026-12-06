@@ -753,11 +753,45 @@
             (str/includes? (:c (compile-region '[^long n] '((sum-pick (long-array 3) 0 n)))) "JN_FRAME() <") false)
   (check-eq "a recursive helper checks the stack" (str/includes? (:c deep-c) "JN_FRAME() <") true))
 
-;; (if c x nil) is a nil-typed if, so the region answers nil in both halves
-(check-run "a when beside nil answers nil" '[^long x] '((when (> x 0) (* x 2))) [[3] [-1]])
-(check-run "an if beside nil in a let answers nil" '[^long x] '((let [y 1] (if (> x 0) (+ x y) nil))) [[3] [-1]])
+;; an if with a value on one branch and nil on the other can only answer nil (a
+;; region has no nullable values), so where its value is used it is refused,
+;; pointing at the missing else; plain Clojure would answer the value
+(def missing-else #"answers nil on both branches.*(line \d+)?")
+(check-reject "a when beside nil" '[^long x] '((when (> x 0) (* x 2))) missing-else)
+(check-reject "an if beside nil in a let" '[^long x] '((let [y 1] (if (> x 0) (+ x y) nil))) missing-else)
+(check-reject "a one-armed if" '[^double x] '((if (< x 1.0) 2.0)) missing-else)
+(check-reject "a nil then beside a value" '[^long x] '((if (> x 0) nil x)) missing-else)
+(check-reject "a when-not beside nil" '[^long x] '((when-not (> x 0) x)) missing-else)
+(check-reject "an if-not beside nil" '[^long x] '((if-not (> x 0) x)) missing-else)
+(check-reject "a cond without a catch-all" '[^long x] '((cond (< x 0) -1 (= x 0) 0)) missing-else)
+(check-reject "a when as a do's value" '[^long x] '((do (inc x) (when (> x 0) x))) missing-else)
+(check-reject "a when inside a value if" '[^long x ^boolean b] '((if b (when (> x 0) x) nil)) missing-else)
+(check-reject "a when as a loop's value" '[^long n]
+              '((loop [i 0] (if (< i n) (recur (inc i)) (when (> i 3) i)))) missing-else)
+(check-reject "a when in an operand" '[^long x] '((+ 1 (when (> x 0) x))) missing-else)
+(check-reject "a when as a let init" '[^long x] '((let [y (when (> x 0) x)] 1)) missing-else)
+(check-reject "a when as a test" '[^long x] '((if (when (> x 0) true) 1 2)) missing-else)
+(check-reject "a when as an aset value" '[^doubles a ^long x] '((aset a 0 (when (> x 0) 1.0)) 0) missing-else)
 (defnative maybe-five [c] (when c 5))
-(check-run "a helper's when beside nil answers nil" '[^boolean c] '((maybe-five c)) [[true] [false]])
+(check-reject "a helper's when beside nil" '[^boolean c] '((maybe-five c)) missing-else)
+(check-reject "a helper's when in an operand" '[^boolean c] '((+ 1 (maybe-five c))) missing-else)
+(defnative maybe-cond [x] (cond (pos? x) 1 (neg? x) -1))
+(check-reject "a helper's cond without a catch-all" '[^long x] '((maybe-cond x)) missing-else)
+;; statement position discards the value, so the same forms still compile there
+(check-run "a when in statement position" '[^doubles a ^long x]
+           '((when (> x 0) (aset a 0 2.0)) (aget a 0)) [[(da 1.0) 3] [(da 1.0) -1]] :raw true)
+(check-run "a cond without a catch-all in statement position" '[^doubles a ^long x]
+           '((cond (> x 0) (aset a 0 2.0) (< x 0) (aset a 0 3.0)) (aget a 0))
+           [[(da 1.0) 3] [(da 1.0) -1] [(da 1.0) 0]] :raw true)
+(check-run "a when in a dotimes body" '[^doubles a]
+           '((dotimes [i (alength a)] (when (neg? (aget a i)) (aset a i 0.0))) (aget a 1))
+           [[(da 1.0 -2.0 3.0)]] :raw true)
+(defnative clamp-first! [a] (when (> (aget a 0) 1.0) (aset a 0 1.0)))
+(check-run "a helper's when called as a statement" '[^doubles a]
+           '((clamp-first! a) (aget a 0)) [[(da 5.0)] [(da 0.5)]] :raw true)
+;; a nil-armed if whose other branch has no value either is not a dropped value
+(check-run "a when around a statement-only body as the result" '[^long n]
+           '((when (> n 0) (dotimes [i n] (inc i)))) [[3] [0]])
 ;; a cond ending in a `true` or `:else` clause never reaches (cond)'s nil, so it
 ;; answers its clauses' values like plain Clojure
 (check-run "a cond with a true catch-all answers its value" '[^double x]
@@ -780,8 +814,8 @@
 (check-run "if nil answers its else" '[^long x] '((if nil (+ x 1) (+ x 5))) [[1]] :raw true)
 (check-run "a cond with a number or string catch-all answers its value" '[^double x]
            '((+ (cond (< x 0.0) 1.0 1 6.0) (cond (< x 0.0) 1.0 "else" 7.0))) [[-1.0] [0.5]] :raw true)
-(check-run "a cond without a catch-all still answers nil" '[^long x]
-           '((cond (> x 0) (* x 2) (< x 0) (- x))) [[3] [-3] [0]])
+(check-reject "a cond without a catch-all is refused where its value is used" '[^long x]
+              '((cond (> x 0) (* x 2) (< x 0) (- x))) missing-else)
 
 (check-reject "a helper returning an array the region borrowed" '[^doubles xs] '((alength (leak-borrowed xs)))
               #"only borrowed from its caller.*pass \(aclone x\)")
