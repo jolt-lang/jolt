@@ -67,6 +67,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   waiting. It now waits by polling, as `FileChannel.lock` does there, and ends
   with `ClosedByInterruptException` or `AsynchronousCloseException` as on the
   JDK; the calls that seek are "Illegal seek", as on a patched build.
+
 - **Compile time no longer grows exponentially with nested fns that call
   each other.** The IR facts analysis walked a fn literal where it was
   defined and again at its call, at every level, so each level of nesting
