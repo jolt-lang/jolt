@@ -68,6 +68,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   result, an operand, a binding, a test) it is now a compile error that points
   at the missing else. In statement position it compiles as before (#2132).
 
+- **Runtime clojure.core fns read by their var in samples and traces.** A
+  clojure.core fn the runtime defines as a Chez procedure, such as `mapv`,
+  showed as its bare Scheme name in `jolt.profile` samples and in error
+  traces. It now reads as `clojure.core/mapv` (#2122).
+
 - **A blocked FIFO or socket channel read can be interrupted on a stock Chez.**
   A jolt built against an unpatched Chez (Homebrew's, a distro's) read a
   FileChannel or byte channel on a FIFO or socket through a port, and an
