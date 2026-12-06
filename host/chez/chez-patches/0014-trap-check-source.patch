@@ -1,0 +1,371 @@
+diff --git a/s/cpnanopass.ss b/s/cpnanopass.ss
+index 7c7851b..3ff07a7 100644
+--- a/s/cpnanopass.ss
++++ b/s/cpnanopass.ss
+@@ -2986,7 +2986,7 @@
+             [(mref ,[e0] ,[e1] ,imm ,type) `(mref ,e0 ,e1 ,imm ,type)])
+           (Expr : Expr (ir oc? tc?) -> Expr ()
+             [(overflow-check ,[e #t tc? -> e]) (if oc? e `(overflow-check ,e))]
+-            [(trap-check ,ioc ,[e oc? #t -> e]) (if tc? e `(trap-check ,(if oc? #f ioc) ,e))]
++            [(trap-check ,ioc ,tsrc ,[e oc? #t -> e]) (if tc? e `(trap-check ,(if oc? #f ioc) ,tsrc ,e))]
+             [(call ,info ,mdcl (literal ,info0) ,[e*] ...)
+              (guard oc? (eq? (info-literal-type info0) 'library)
+                (libspec-does-not-expect-headroom? (info-literal-addr info0)))
+@@ -3005,7 +3005,7 @@
+             (and (andmap well-behaved-goto? goto*) ir)))
+         (define-pass insert-loop-traps : (L9 Expr) (ir) -> (L9.5 Expr) ()
+           (Expr : Expr (ir) -> Expr ()
+-            [(loop ,x (,x* ...) ,[body]) `(loop ,x (,x* ...) (trap-check #f ,body))]))
++            [(loop ,x (,x* ...) ,[body]) `(loop ,x (,x* ...) (trap-check #f #f ,body))]))
+         (define has-no-headroom-libcall?
+           (lambda (e?)
+             (and e?
+@@ -3017,11 +3017,19 @@
+                    [else #f]))))
+         (with-output-language (L9.5 Expr)
+           (define request-trap-check (if (generate-interrupt-trap) 'yes 'no))
++          ;; jolt (chez-patches/0014): a check carries a source position, the
++          ;; event call's, so a frame an interrupt stops there reads at it. A
++          ;; check that guards a loop's jump back to its head takes the jump's
++          ;; position, as a safepoint poll is charged to its back edge;
++          ;; loop-src is the position of the first jump to the innermost loop
++          ;; being walked (cur-loop) that the expression last walked holds.
+           (define add-trap-check
+-            (lambda (overflow? e)
++            (lambda (overflow? src e)
+               (if (eq? request-trap-check 'yes)
+-                  `(trap-check ,overflow? ,e)
+-                  e)))))
++                  `(trap-check ,overflow? ,src ,e)
++                  e))))
++        (define loop-src #f)
++        (define cur-loop #f))
+       (Lvalue : Lvalue (ir) -> Lvalue ('no 'no)
+         [(mref ,[e0 #f -> e0 oc0 tc0] ,[e1 #f -> e1 oc1 tc1] ,imm ,type)
+          (values `(mref ,e0 ,e1 ,imm ,type) (combine-seq oc0 oc1) (combine-seq tc0 tc1))])
+@@ -3034,6 +3042,7 @@
+          (values `(values ,info ,e* ...) (fold-left combine-seq 'no oc*) (fold-left combine-seq 'no tc*))]
+         [(call ,info ,mdcl ,x ,[e* #f -> e* oc* tc*] ...)
+          (guard (uvar? x) (eq? (uvar-location x) 'loop))
++         (when (and (eq? x cur-loop) (not loop-src)) (set! loop-src (info-call-src info)))
+          (values `(call ,info ,mdcl ,x ,e* ...) (fold-left combine-seq 'no oc*) request-trap-check)]
+         [(call ,info ,mdcl ,e? ,[e* #f -> e* oc* tc*] ...)
+          (let-values ([(e? oc tc) (if e? (Expr e? #f) (values e? 'no 'no))])
+@@ -3044,7 +3053,7 @@
+                (if (and (info-call-error? info)
+                         (eq? (fold-left combine-seq tc tc*) 'no))
+                    call
+-                   (add-trap-check overflow? call))))
++                   (add-trap-check overflow? (info-call-src info) call))))
+            (let ([noc? (eq? (fold-left combine-seq oc oc*) 'no)])
+              (cond
+                [(and (not e?) (trap-check-label? mdcl))
+@@ -3074,14 +3083,22 @@
+         [(alloc ,info ,[e #f -> e oc tc]) (values `(alloc ,info ,e) oc tc)]
+         [(loop ,x (,x* ...) ,body)
+          (uvar-location-set! x 'loop)
+-         (let-values ([(body oc tc) (Expr body tail?)])
+-           (uvar-location-set! x #f)
+-           (values
+-             (if (eq? tc 'yes)
+-                 `(loop ,x (,x* ...) ,(add-trap-check #t body))
+-                 `(loop ,x (,x* ...) ,body))
+-             (if (eq? oc 'no) 'no 'yes)
+-             'no))]
++         (let ([outer-src loop-src] [outer-loop cur-loop])
++           (set! loop-src #f)
++           (set! cur-loop x)
++           (let-values ([(body oc tc) (Expr body tail?)])
++             (uvar-location-set! x #f)
++             (let ([src loop-src])
++               ; this loop's jumps stay inside it: the enclosing expression
++               ; reads at its own loop's jump, not at this one's
++               (set! loop-src outer-src)
++               (set! cur-loop outer-loop)
++               (values
++                 (if (eq? tc 'yes)
++                     `(loop ,x (,x* ...) ,(add-trap-check #t src body))
++                     `(loop ,x (,x* ...) ,body))
++                 (if (eq? oc 'no) 'no 'yes)
++                 'no))))]
+         [(foreign-call ,info ,[e #f -> e oc tc] ,[e* #f -> e* oc* tc*] ...)
+          (values `(foreign-call ,info ,e ,e* ...) (fold-left combine-seq oc oc*) (fold-left combine-seq tc tc*))]
+         [(label ,l ,[body oc tc]) (update-label! l oc tc) (values `(label ,l ,body) oc tc)]
+@@ -3095,28 +3112,39 @@
+          (values `(mvcall ,info ,e1 ,e2) 'yes request-trap-check)]
+         [(let ([,x* ,[e* #f -> e* oc* tc*]] ...) ,[body oc tc])
+          (values `(let ([,x* ,e*] ...) ,body) (fold-left combine-seq oc oc*) (fold-left combine-seq tc tc*))]
+-        [(if ,[e0 #f -> e0 oc0 tc0] ,[e1 oc1 tc1] ,[e2 oc2 tc2])
++        [(if ,e0 ,e1 ,e2)
++         ; each arm walked on its own, so a check wrapping one takes the
++         ; position of a loop jump in that arm
+          (define combine-branch
+            (lambda (l r)
+              (case l
+                [(yes) (if (eq? r 'yes) 'yes 'maybe)]
+                [(no) (if (eq? r 'no) 'no 'maybe)]
+                [else l])))
+-         (let ([oc (combine-seq oc0 (combine-branch oc1 oc2))]
+-               [tc (combine-seq tc0 (combine-branch tc1 tc2))])
+-           (define wrap-oc
+-             (lambda (ocx e)
+-               (if (and (eq? ocx 'yes) (not (eq? oc 'yes)))
+-                   `(overflow-check ,e)
+-                   e)))
+-           (define wrap-tc
+-             (lambda (tcx e)
+-               (if (and (eq? tcx 'yes) (not (eq? tc 'yes)))
+-                   (add-trap-check #t e)
+-                   e)))
+-           (values
+-             `(if ,e0 ,(wrap-oc oc1 (wrap-tc tc1 e1)) ,(wrap-oc oc2 (wrap-tc tc2 e2)))
+-             oc tc))]
++         (define walk
++           (lambda (e tail?)
++             (set! loop-src #f)
++             (let-values ([(e oc tc) (Expr e tail?)]) (values e oc tc loop-src))))
++         (let ([outer-src loop-src])
++           (let*-values ([(e0 oc0 tc0 src0) (walk e0 #f)]
++                         [(e1 oc1 tc1 src1) (walk e1 tail?)]
++                         [(e2 oc2 tc2 src2) (walk e2 tail?)])
++             (set! loop-src (or outer-src src0 src1 src2))
++             (let ([oc (combine-seq oc0 (combine-branch oc1 oc2))]
++                   [tc (combine-seq tc0 (combine-branch tc1 tc2))])
++               (define wrap-oc
++                 (lambda (ocx e)
++                   (if (and (eq? ocx 'yes) (not (eq? oc 'yes)))
++                       `(overflow-check ,e)
++                       e)))
++               (define wrap-tc
++                 (lambda (tcx src e)
++                   (if (and (eq? tcx 'yes) (not (eq? tc 'yes)))
++                       (add-trap-check #t src e)
++                       e)))
++               (values
++                 `(if ,e0 ,(wrap-oc oc1 (wrap-tc tc1 src1 e1)) ,(wrap-oc oc2 (wrap-tc tc2 src2 e2)))
++                 oc tc))))]
+         [(raw ,[e #f -> e oc tc]) (values `(raw ,e) oc tc)]
+         [(seq ,[e0 #f -> e0 oc0 tc0] ,[e1 oc1 tc1])
+          (values `(seq ,e0 ,e1) (combine-seq oc0 oc1) (combine-seq tc0 tc1))])
+@@ -3126,11 +3154,13 @@
+          (fluid-let ([request-trap-check (if no-trap-check? 'no request-trap-check)])
+            `(clause (,x* ...) ,mcp ,interface
+               ,(or (let f ()
++                     (set! loop-src #f)
++                     (set! cur-loop #f)
+                      (let-values ([(body oc tc) (Expr body #t)])
+                        (if repeat?
+                            (begin (set! repeat? #f) (f))
+                            (strip-redundant-overflow-and-trap
+-                             (let ([body (if (eq? tc 'yes) (add-trap-check #t body) body)])
++                             (let ([body (if (eq? tc 'yes) (add-trap-check #t #f body) body)])
+                                (if (or force-overflow? (eq? oc 'yes))
+                                    `(overflow-check ,body)
+                                    body))))))
+@@ -3140,7 +3170,7 @@
+                    ; ever violate this assumption on a regular basis, might want to revisit and
+                    ; do something better.
+                    ; ... test punt case by commenting out above for all but library.ss
+-                   `(overflow-check (trap-check #f ,(insert-loop-traps body))))))])
++                   `(overflow-check (trap-check #f #f ,(insert-loop-traps body))))))])
+       (CaseLambdaExpr : CaseLambdaExpr (ir) -> CaseLambdaExpr ()
+         [(case-lambda ,info ,[cl* (let ([libspec (info-lambda-libspec info)])
+                                     (and libspec (libspec-does-not-expect-headroom? libspec)))
+@@ -3489,7 +3519,7 @@
+            (build-seq* setup* (k `(mvcall ,info ,e1 ,t2))))]
+         [(goto ,l) `(goto ,l)]
+         [(label ,l ,[body]) `(label ,l ,body)]
+-        [(trap-check ,ioc ,[body]) `(trap-check ,ioc ,body)]
++        [(trap-check ,ioc ,tsrc ,[body]) `(trap-check ,ioc ,tsrc ,body)]
+         [(overflow-check ,[body]) `(overflow-check ,body)]
+         [(pariah) `(pariah)]
+         [(profile ,src) `(profile ,src)]
+@@ -3542,7 +3572,7 @@
+                   [(seq ,e0 ,[e1]) `(seq ,e0 ,e1)]
+                   [(mlabel ,[e] (,l* ,[e*]) ...) `(mlabel ,e (,l* ,e*) ...)]
+                   [(label ,l ,[body]) `(label ,l ,body)]
+-                  [(trap-check ,ioc ,[body]) `(trap-check ,ioc ,body)]
++                  [(trap-check ,ioc ,tsrc ,[body]) `(trap-check ,ioc ,tsrc ,body)]
+                   [(overflow-check ,[body]) `(overflow-check ,body)]
+                   [(pariah) `(pariah)]
+                   [(profile ,src) `(profile ,src)]
+@@ -3644,7 +3674,7 @@
+                       [(seq ,e0 ,[e1]) `(seq ,e0 ,e1)]
+                       [(label ,l ,[body]) `(label ,l ,body)]
+                       [(profile ,src) `(profile ,src)]
+-                      [(trap-check ,ioc ,[body]) `(trap-check ,ioc ,body)]
++                      [(trap-check ,ioc ,tsrc ,[body]) `(trap-check ,ioc ,tsrc ,body)]
+                       [(overflow-check ,[body]) `(overflow-check ,body)]
+                       [(pariah) `(pariah)]
+                       [(mlabel ,[e] (,l* ,[e*]) ...) `(mlabel ,e (,l* ,e*) ...)]
+@@ -3739,7 +3769,7 @@
+                                 (fp-type? (info-foreign-result-type info)))))
+          (predicafy-rhs (foreign-call ,info ,t0 ,t1 ...))]
+         [(label ,l ,[pbody]) `(seq (label ,l) ,pbody)]
+-        [(trap-check ,ioc ,[pbody]) `(seq (trap-check ,ioc) ,pbody)]
++        [(trap-check ,ioc ,tsrc ,[pbody]) `(seq (trap-check ,ioc ,tsrc) ,pbody)]
+         [(overflow-check ,[pbody]) `(seq (overflow-check) ,pbody)]
+         [(profile ,src) `(seq (profile ,src) (true))]
+         [(pariah) `(seq (pariah) (true))]
+@@ -3806,7 +3836,7 @@
+         [(set! ,[lvalue] (continuation-get))
+          `(set! ,lvalue (continuation-get))]
+         [(label ,l ,[ebody]) `(seq (label ,l) ,ebody)]
+-        [(trap-check ,ioc ,[ebody]) `(seq (trap-check ,ioc) ,ebody)]
++        [(trap-check ,ioc ,tsrc ,[ebody]) `(seq (trap-check ,ioc ,tsrc) ,ebody)]
+         [(overflow-check ,[ebody]) `(seq (overflow-check) ,ebody)]
+         [(profile ,src) `(profile ,src)]
+         [(pariah) `(pariah)]
+@@ -3850,7 +3880,7 @@
+             (mvset ,info (,mdcl ,t0? ,t1 ...) (,t* ...) ((,x** ...) ,interface* ,l*) ...)
+             ,(%constant svoid))]
+         [(label ,l ,[tlbody]) `(seq (label ,l) ,tlbody)]
+-        [(trap-check ,ioc ,[tlbody]) `(seq (trap-check ,ioc) ,tlbody)]
++        [(trap-check ,ioc ,tsrc ,[tlbody]) `(seq (trap-check ,ioc ,tsrc) ,tlbody)]
+         [(overflow-check ,[tlbody]) `(seq (overflow-check) ,tlbody)]
+         [(profile ,src) `(seq (profile ,src) ,(%constant svoid))]
+         [(pariah) `(seq (pariah) ,(%constant svoid))]
+@@ -3872,7 +3902,7 @@
+             (define (maybe-drop-trap-check tl)
+               (if detour-trap-check?
+                   (nanopass-case (L11 Tail) tl
+-                    [(seq (trap-check ,ioc) ,tl) tl]
++                    [(seq (trap-check ,ioc ,tsrc) ,tl) tl]
+                     [(seq (overflow-check) ,tl)
+                      (with-output-language (L11 Tail)
+                        `(seq (overflow-check) ,(maybe-drop-trap-check tl)))]
+@@ -3979,7 +4009,7 @@
+                                                 (and (fx< interface (constant event-resume-max-preferred-arg-cnt))
+                                                      (let loop ([tlbody tlbody])
+                                                        (nanopass-case (L11 Tail) tlbody
+-                                                         [(seq (trap-check ,ioc) ,tlbody) #t]
++                                                         [(seq (trap-check ,ioc ,tsrc) ,tlbody) #t]
+                                                          [(seq (overflow-check) ,tlbody) (loop tlbody)]
+                                                          [else #f])))])))
+                                           cl* (info-lambda-dcl* info)))])
+@@ -3996,13 +4026,13 @@
+     ;; converts any `trap-check` effects not lifted out by `np-flatten-case-lambda`
+     (define-pass np-insert-trap-check : L12 (ir) -> L12.5 ()
+       (Effect : Effect (ir) -> Effect ()
+-        [(trap-check ,ioc)
++        [(trap-check ,ioc ,tsrc)
+          `(seq
+             (set! ,(ref-reg %trap) ,(%inline -/eq ,(ref-reg %trap) (immediate 1)))
+             (if (inline ,(make-info-condition-code 'eq? #f #t) ,%condition-code)
+                 ,(%seq
+                    (pariah)
+-                   (mvcall ,(make-info-call #f #f #f #t #f) #f
++                   (mvcall ,(make-info-call tsrc #f #f #t #f) #f
+                      (literal ,(make-info-literal #f 'library
+                                  (if ioc
+                                      (lookup-does-not-expect-headroom-libspec event)
+diff --git a/s/np-languages.ss b/s/np-languages.ss
+index 11422a7..1844334 100644
+--- a/s/np-languages.ss
++++ b/s/np-languages.ss
+@@ -411,6 +411,11 @@
+     (lambda (x)
+       (or (eq? x #f) (label? x))))
+ 
++  ;; jolt (chez-patches/0014): a trap check's source position, or #f
++  (define maybe-trap-src?
++    (lambda (x)
++      (or (eq? x #f) (source-object? x))))
++
+   (define return-label?
+     (lambda (x)
+       (or (eq? x 'continue) (maybe-label? x))))
+@@ -814,17 +819,18 @@
+ 
+  ; determine where we should be placing interrupt and overflow
+   (define-language L9.5 (extends L9)
+-    (nongenerative-id #{L9.5 cdzl2w7vcr40l9ebd38t92bxg-9.5})
++    (nongenerative-id #{L9.5 cdzl2w7vcr40l9ebd38t92bxg-9.5-j14})
+     (entry Program)
+     (terminals
+-      (+ (boolean (ioc))))
++      (+ (boolean (ioc))
++         (maybe-trap-src (tsrc))))
+     (Expr (e body)
+-      (+ (trap-check ioc e)
++      (+ (trap-check ioc tsrc e)
+          (overflow-check e))))
+ 
+  ; remove the loop form
+   (define-language L9.75 (extends L9.5)
+-    (nongenerative-id #{L9.75 cdzl2w7vcr40l9ebd38t92bxg-9.75})
++    (nongenerative-id #{L9.75 cdzl2w7vcr40l9ebd38t92bxg-9.75-j14})
+     (entry Program)
+     (Expr (e body)
+       (- (loop x (x* ...) body))))
+@@ -836,7 +842,7 @@
+  ; Rhs expressions can appear on the right-hand-side of a set! or anywhere arbitrary
+  ; Exprs can appear.  Exprs appear in the body of a case-lambda clause.
+   (define-language L10 (extends L9.75)
+-    (nongenerative-id #{L10 cdzl2w7vcr40l9ebd38t92bxg-10})
++    (nongenerative-id #{L10 cdzl2w7vcr40l9ebd38t92bxg-10-j14})
+     (terminals
+       (+ (uvar (local))))
+     (entry Program)
+@@ -883,7 +889,7 @@
+          (set! lvalue rhs))))
+ 
+   (define-language L10.5 (extends L10)
+-    (nongenerative-id #{L10.5 jczowy6yjfz400ntojb6av7y0-10.5})
++    (nongenerative-id #{L10.5 jczowy6yjfz400ntojb6av7y0-10.5-j14})
+     (entry Program)
+     (Rhs (rhs)
+       (- (call info mdcl (maybe t0) t1 ...)
+@@ -901,7 +907,7 @@
+  ; labels used as arguments to make-closure, closure-ref, and closure-set! are
+  ; marked as literals so they will not be turned into scheme constants again.
+   (define-language L11 (extends L10.5)
+-    (nongenerative-id #{L11 jczowy6yjfz400ntojb6av7y0-11})
++    (nongenerative-id #{L11 jczowy6yjfz400ntojb6av7y0-11-j14})
+     (terminals
+       (- (primitive (prim)))
+       (+ (value-primitive (value-prim))
+@@ -925,7 +931,7 @@
+          (goto l)
+          (mlabel e (l* e*) ...)
+          (pariah)
+-         (trap-check ioc e)
++         (trap-check ioc tsrc e)
+          (overflow-check e)
+          (profile src)
+          (attachment-set aop (maybe e))
+@@ -949,7 +955,7 @@
+          (label l)
+          (goto l)
+          (pariah)
+-         (trap-check ioc)
++         (trap-check ioc tsrc)
+          (overflow-check)
+          (profile src)                                 => (profile)
+          (set! lvalue rhs)
+@@ -965,7 +971,7 @@
+          (tail tl))))
+ 
+   (define-language L12 (extends L11)
+-    (nongenerative-id #{L12 jczowy6yjfz400ntojb6av7y0-12})
++    (nongenerative-id #{L12 jczowy6yjfz400ntojb6av7y0-12-j14})
+     (terminals
+       (- (fixnum (interface offset))
+          (label (l)))
+@@ -989,12 +995,13 @@
+          (mverror-point))))
+ 
+   (define-language L12.5 (extends L12)
+-    (nongenerative-id #{L12.5 jczowy6yjfz400ntojb6av7y0-12.5})
++    (nongenerative-id #{L12.5 jczowy6yjfz400ntojb6av7y0-12.5-j14})
+     (entry Program)
+     (terminals
+-      (- (boolean (ioc))))
++      (- (boolean (ioc))
++         (maybe-trap-src (tsrc))))
+     (Effect (e ebody)
+-      (- (trap-check ioc))))
++      (- (trap-check ioc tsrc))))
+ 
+   (define exact-integer?
+     (lambda (x)

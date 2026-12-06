@@ -150,7 +150,13 @@
     sa-ufx* sa-ufxior sa-ufxsra sa-ufxsll sa-ustring-set!
     sa-uflvector-ref sa-uflvector-set!
     sa-ubytevector-ieee-single-native-ref sa-ubytevector-ieee-single-native-set!
-    sa-ubytevector-ieee-double-native-ref sa-ubytevector-ieee-double-native-set!))
+    sa-ubytevector-ieee-double-native-ref sa-ubytevector-ieee-double-native-set!
+    ;; define-syntax here: only Chez's annotations carry source positions
+    sa-define-sourced-syntax))
+
+;; a macro defined through the seam behaves as define-syntax's would
+(sa-define-sourced-syntax gc-sourced-probe
+  (syntax-rules () ((_ a b) (let ((x a)) (list x b)))))
 
 (define (bound? s)
   (or (guard (e (#t #f)) (eval s (interaction-environment)) #t)
@@ -317,6 +323,8 @@
     (mutex-unlock! m)
     (check-true "condition-wait timeout returns, mutex re-acquired"
                 (< (- (sa-real-time-ms) t0) 5000)))
+  (check "sa-define-sourced-syntax defines a working macro"
+         (gc-sourced-probe 1 2) '(1 2))
   ;; with-mutex macro: body value + no deadlock
   (check "with-mutex returns body value"
          (with-mutex (make-mutex) 42) 42)

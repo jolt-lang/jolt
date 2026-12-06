@@ -1478,7 +1478,7 @@
 ;; open-coded; anything else falls to the binary dispatch above — jolt-add2, not
 ;; the variadic jolt-add, whose rest list cost a Float operand ~10ns a step. Comparisons
 ;; return a genuine Scheme boolean (the backend's truthy elision relies on it).
-(define-syntax jolt-n+
+(sa-define-sourced-syntax jolt-n+
   (syntax-rules ()
     ((_) 0)
     ((_ a) (jolt-add a))
@@ -1488,7 +1488,7 @@
                         (if (or (flonum? a) (flonum? b)) (fl+ (real->flonum a) (real->flonum b)) (+ a b)))
                        (else (jolt-add2 a b)))))
     ((_ a b c ...) (jolt-n+ (jolt-n+ a b) c ...))))
-(define-syntax jolt-n-
+(sa-define-sourced-syntax jolt-n-
   (syntax-rules ()
     ((_) (jolt-sub))
     ((_ a) (jolt-sub a))
@@ -1498,7 +1498,7 @@
                         (if (or (flonum? a) (flonum? b)) (fl- (real->flonum a) (real->flonum b)) (- a b)))
                        (else (jolt-sub2 a b)))))
     ((_ a b c ...) (jolt-n- (jolt-n- a b) c ...))))
-(define-syntax jolt-n*
+(sa-define-sourced-syntax jolt-n*
   (syntax-rules ()
     ((_) 1)
     ((_ a) (jolt-mul a))
@@ -1509,7 +1509,7 @@
                          (* a b))
                      (jolt-mul2 a b))))
     ((_ a b c ...) (jolt-n* (jolt-n* a b) c ...))))
-(define-syntax jolt-n-div
+(sa-define-sourced-syntax jolt-n-div
   (syntax-rules ()
     ((_) (jolt-div))
     ((_ a) (jolt-div a))
@@ -1518,7 +1518,7 @@
 (define-syntax define-n-cmp
   (syntax-rules ()
     ((_ name op op2)
-     (define-syntax name
+     (sa-define-sourced-syntax name
        (syntax-rules ()
          ((_) (op2))
          ((_ a) (begin a #t))
@@ -1530,13 +1530,13 @@
 (define-n-cmp jolt-n>  >  jolt-gt2)
 (define-n-cmp jolt-n<= <= jolt-le2)
 (define-n-cmp jolt-n>= >= jolt-ge2)
-(define-syntax jolt-n-min
+(sa-define-sourced-syntax jolt-n-min
   (syntax-rules ()
     ((_) (jolt-min))
     ((_ a) (jolt-min a))
     ((_ a b) (jolt-min2 a b))
     ((_ a b c ...) (jolt-n-min (jolt-min2 a b) c ...))))
-(define-syntax jolt-n-max
+(sa-define-sourced-syntax jolt-n-max
   (syntax-rules ()
     ((_) (jolt-max))
     ((_ a) (jolt-max a))
@@ -1545,10 +1545,10 @@
 ;; inc/dec in call position: open-coded number fast path (generic + promotes past
 ;; the fixnum boundary, keeps flonum/ratio contagion); anything else falls to the
 ;; jolt-inc/jolt-dec procedures, whose top-level cells carry the bigdec arms.
-(define-syntax jolt-n-inc
+(sa-define-sourced-syntax jolt-n-inc
   (syntax-rules ()
     ((_ ea) (let ((a ea)) (if (number? a) (+ a 1) (jolt-inc a))))))
-(define-syntax jolt-n-dec
+(sa-define-sourced-syntax jolt-n-dec
   (syntax-rules ()
     ((_ ea) (let ((a ea)) (if (number? a) (- a 1) (jolt-dec a))))))
 
@@ -1763,7 +1763,7 @@
 (define l-long-min -9223372036854775808)
 (define l-long-max 9223372036854775807)
 (define (jolt-l-overflow) (throw-jvm 'ArithmeticException "long overflow"))
-(define-syntax jolt-l-checked
+(sa-define-sourced-syntax jolt-l-checked
   (syntax-rules ()
     ((_ e) (let ((r e))
              (if (fixnum? r)
@@ -1778,7 +1778,7 @@
 (define-syntax define-l-binop
   (syntax-rules ()
     ((_ name fxop genop)
-     (define-syntax name
+     (sa-define-sourced-syntax name
        (syntax-rules ()
          ((_ a b) (let ((x a) (y b))
                     (if (and (fixnum? x) (fixnum? y)) (fxop x y) (genop x y)))))))))
@@ -1797,7 +1797,7 @@
 (define-syntax define-l-divop
   (syntax-rules ()
     ((_ name fxop genop div0)
-     (define-syntax name
+     (sa-define-sourced-syntax name
        (syntax-rules ()
          ((_ a b) (let ((x a) (y b))
                     (if (and (fixnum? x) (fixnum? y) (not (eq? y 0)))
@@ -1833,7 +1833,7 @@
 ;; emitted head cannot be shadowed by a user local.
 ;; Math.abs(long) wraps: Long.MIN_VALUE, the one long whose absolute value is
 ;; not a long, is its own.
-(define-syntax jolt-l-abs
+(sa-define-sourced-syntax jolt-l-abs
   (syntax-rules () ((_ a) (let ((r (abs a)))
                             (if (eqv? r 9223372036854775808) -9223372036854775808 r)))))
 ;; Math.pow over proven doubles. Java's pow is not C's: a NaN exponent is NaN
@@ -1842,21 +1842,21 @@
 ;; An exponent of 2.0 is the one multiply a*a, which is what HotSpot answers:
 ;; glibc's pow is only within an ulp, so (Math/pow -135965.65000000002 2)
 ;; came out one ulp above the JVM's, and the multiply is also far cheaper.
-(define-syntax jolt-fl-pow
+(sa-define-sourced-syntax jolt-fl-pow
   (syntax-rules ()
     ((_ ea eb) (let ((a ea) (b eb))
                  (cond ((fl= b 2.0) (fl* a a))
                        ((or (nan? b) (and (infinite? b) (fl= (flabs a) 1.0))) +nan.0)
                        (else (flexpt a b)))))))
-(define-syntax jolt-l-inc (syntax-rules () ((_ a) (jolt-l-checked (+ a 1)))))
-(define-syntax jolt-l-dec (syntax-rules () ((_ a) (jolt-l-checked (- a 1)))))
+(sa-define-sourced-syntax jolt-l-inc (syntax-rules () ((_ a) (jolt-l-checked (+ a 1)))))
+(sa-define-sourced-syntax jolt-l-dec (syntax-rules () ((_ a) (jolt-l-checked (- a 1)))))
 
 ;; Chez dispatches fixnum-first inside +/-/*, so going generic here costs the
 ;; dispatch, not boxing.
-(define-syntax jolt-l+ (syntax-rules () ((_ a b) (jolt-l-checked (+ a b)))))
-(define-syntax jolt-l- (syntax-rules () ((_ a b) (jolt-l-checked (- a b)))
+(sa-define-sourced-syntax jolt-l+ (syntax-rules () ((_ a b) (jolt-l-checked (+ a b)))))
+(sa-define-sourced-syntax jolt-l- (syntax-rules () ((_ a b) (jolt-l-checked (- a b)))
                                        ((_ a)   (jolt-l-checked (- a)))))
-(define-syntax jolt-l* (syntax-rules () ((_ a b) (jolt-l-checked (* a b)))))
+(sa-define-sourced-syntax jolt-l* (syntax-rules () ((_ a b) (jolt-l-checked (* a b)))))
 
 ;; ============================================================================
 ;; IFn dispatch — the dynamic "value as fn" fallback. A callee that the emitter
