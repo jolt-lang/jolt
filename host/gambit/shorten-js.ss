@@ -10,7 +10,7 @@
 ;; touched, and each is renamed everywhere it occurs, so the program is the same
 ;; one; the Gambit runtime's own names (_aa4, _n, _r) are already short.
 ;;
-;; Measured on the full profile: 77 MB -> 50 MB raw, 8.1 MB -> 7.2 MB gzipped,
+;; Measured on the full profile: 73 MB -> 50 MB raw, 8.0 MB -> 7.2 MB gzipped,
 ;; 4.4 MB brotli.
 
 (import (chezscheme))

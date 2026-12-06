@@ -2461,7 +2461,7 @@ gambitboot: gambit-seed-fresh
 # The browser bundle: the whole stack (kernel + seed + compiler + a queue-polling
 # REPL loop) compiled to one JavaScript file by the Gambit backend, then its
 # generated identifiers shortened (host/gambit/shorten-js.ss). A few minutes of
-# gsc; the full profile is ~47MB raw / ~7MB gzipped, which is what a web server
+# gsc; the full profile is ~50MB raw / ~7MB gzipped, which is what a web server
 # ships. Point GAMBIT_WEB_OUT at
 # a site checkout to refresh the live demo:
 #   make gambitweb GAMBIT_WEB_OUT=../jolt-lang.github.io/resources/static/js/jolt-web.js

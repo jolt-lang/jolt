@@ -326,7 +326,7 @@
 ;; standard-bindings and extended-bindings gsc may open-code car, vector-ref,
 ;; fx+ and the rest instead of calling each through its global: every such call
 ;; was its own continuation block in the js output. Measured on the full
-;; profile: 95 MB -> 77 MB raw, 10.1 MB -> 8.1 MB gzipped.
+;; profile: 95 MB -> 73 MB raw, 10.1 MB -> 8.0 MB gzipped.
 ;;
 ;; A name the runtime REDEFINES must not be open-coded, or calls would bypass the
 ;; redefinition (irregex brings its own filter, fold and vector-copy; prelude-
