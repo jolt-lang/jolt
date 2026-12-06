@@ -1499,8 +1499,9 @@
 ;; Compile `:letrec` (`letfn*`): allocate one mutable box per binding up front
 ;; so mutually recursive closures capture the shared box references while
 ;; non-`:letrec` locals remain flat by-value captures. Mirrors Scheme `letrec*`.
-;; Punts on duplicate binding names or non-:fn initializers so Scheme `letrec*`
-;; enforces its exact duplicate-variable and undefined-variable errors.
+;; Punts on duplicate binding names or non-:fn initializers (op `letrec-shape`)
+;; so Scheme `letrec*` enforces its exact duplicate-variable and undefined-variable
+;; errors without conflating them with an unexpected `:letrec` punt.
 (define (t0-compile-letrec binds body-nd cctx env next-slot max-box recur-target tail?)
   (let ((n (if (pvec? binds) (pvec-count binds) 0)))
     (if (fxzero? n)
@@ -1517,7 +1518,7 @@
                                      (not (member nm seen))
                                      (pmap? init-nd)
                                      (eq? (jolt-get init-nd t0-kw-op jolt-nil) t0-kw-fn))
-                          (t0-punt! cctx 'unsupported-op 'letrec))
+                          (t0-punt! cctx 'unsupported-op 'letrec-shape))
                         (loop (fx+ i 1)
                               (cons (cons nm (cons (fx+ base i) #t)) e)
                               (cons nm seen)))
@@ -2590,11 +2591,15 @@
 ;;      effects.
 ;;   2. Determines whether numeric/annotate can attach any annotation Tier-0
 ;;      observes (requires both a numeric/array kind source and a consumer).
-;; Returns (values early-punt-pair-or-#f needs-passes?).
+;; Returns (values early-punt-pair-or-#f pass-mode) where pass-mode is:
+;;   #f    — no passes needed
+;;   'fold — const-fold only (a :load-time-value sits inside an :if branch)
+;;   'all  — const-fold + numeric/annotate (numeric source + consumer present)
 (define (t0-prescan node)
   (let ((has-source? #f)
         (has-consumer? #f)
-        (has-ltv? #f)
+        (has-ltv-in-if? #f)
+        (in-if-branch? #f)
         (punt #f))
     (define (walk-vec v)
       (when (pvec? v)
@@ -2633,9 +2638,12 @@
                  (set! has-source? #t))
                 ((eq? op t0-kw-if)
                  (walk (jolt-get nd t0-kw-test jolt-nil))
-                 (walk (jolt-get nd t0-kw-then jolt-nil))
-                 (let ((els (jolt-get nd t0-kw-else jolt-nil)))
-                   (unless (jolt-nil? els) (walk els))))
+                 (let ((prev-if in-if-branch?))
+                   (set! in-if-branch? #t)
+                   (walk (jolt-get nd t0-kw-then jolt-nil))
+                   (let ((els (jolt-get nd t0-kw-else jolt-nil)))
+                     (unless (jolt-nil? els) (walk els)))
+                   (set! in-if-branch? prev-if)))
                 ((eq? op t0-kw-do)
                  (walk-vec (jolt-get nd t0-kw-statements jolt-nil))
                  (walk (jolt-get nd t0-kw-ret jolt-nil)))
@@ -2741,17 +2749,19 @@
                  (walk (jolt-get nd t0-kw-the-var jolt-nil))
                  (walk (jolt-get nd t0-kw-val jolt-nil)))
                 ((eq? op t0-kw-load-time-value)
-                 ;; Force passes (const-fold) whenever a :load-time-value appears
-                 ;; so a dead branch containing one is folded away before
-                 ;; t0-compile-load-time-value hoists it, matching compiled mode.
+                 ;; Force const-fold ONLY when a :load-time-value sits inside an
+                 ;; :if branch so dead-branch LTVs are folded away before hoisting
+                 ;; while unconditional LTVs (such as every `reify`) stay pass-free.
                  ;; ir-child-layout treats :load-time-value as a leaf (passes do
-                 ;; not walk its :expr), so preserve numeric flags across :expr
-                 ;; while still scanning :expr for early punts.
-                 (set! has-ltv? #t)
-                 (let ((s0 has-source?) (c0 has-consumer?))
+                 ;; not walk its :expr), so preserve numeric/branch flags across
+                 ;; :expr while still scanning :expr for early punts.
+                 (when in-if-branch? (set! has-ltv-in-if? #t))
+                 (let ((s0 has-source?) (c0 has-consumer?) (i0 in-if-branch?))
+                   (set! in-if-branch? #f)
                    (walk (jolt-get nd t0-kw-expr jolt-nil))
                    (set! has-source? s0)
-                   (set! has-consumer? c0)))
+                   (set! has-consumer? c0)
+                   (set! in-if-branch? i0)))
                 ((eq? op t0-kw-coerce)
                  (set! has-source? #t)
                  (set! has-consumer? #t)
@@ -2759,17 +2769,28 @@
                 (else
                  (set! punt (cons 'unsupported-op (t0-op->symbol op)))))))))
     (walk node)
-    (values punt (or has-ltv? (and has-source? has-consumer?)))))
+    (values punt
+            (cond
+              ((and has-source? has-consumer?) 'all)
+              (has-ltv-in-if? 'fold)
+              (else #f)))))
 
-;; Run the pure dev passes (const-fold + numeric/annotate) matching compiled
-;; mode's run-passes when the pre-scan found both a numeric/array kind source
-;; and a consumer. Returns `t0-punt` if either pass var is missing.
-(define (t0-prepare-ir node needs-passes?)
-  (if (not needs-passes?)
-      node
-      (if (and (procedure? t0-const-fold-fn) (procedure? t0-numeric-annotate-fn))
-          (t0-numeric-annotate-fn (t0-const-fold-fn node))
-          t0-punt)))
+;; Run the pure dev passes matching compiled mode's run-passes:
+;;   #f    — no passes needed
+;;   'fold — const-fold alone (dead-branch :load-time-value elimination)
+;;   'all  — const-fold + numeric/annotate (numeric/array kind source + consumer)
+;; Returns `t0-punt` if a required pass var is missing.
+(define (t0-prepare-ir node pass-mode)
+  (cond
+    ((not pass-mode) node)
+    ((eq? pass-mode 'fold)
+     (if (procedure? t0-const-fold-fn)
+         (t0-const-fold-fn node)
+         t0-punt))
+    (else
+     (if (and (procedure? t0-const-fold-fn) (procedure? t0-numeric-annotate-fn))
+         (t0-numeric-annotate-fn (t0-const-fold-fn node))
+         t0-punt))))
 
 ;; --- Tier-0 entry point -----------------------------------------------------
 ;; Probed by host/chez/compile-eval.ss via (sa-baked-global 'jolt-tier0-try-eval).
