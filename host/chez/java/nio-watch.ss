@@ -82,8 +82,8 @@
   (fields service dir fp file-key
           (mutable valid?) (mutable signalled?) (mutable events) (mutable last-modify)
           (mutable kinds) (mutable period) (mutable due) (mutable enabled?)
-          entries (mutable tick))
-  (nongenerative jolt-watch-key-v1))
+          entries (mutable tick) (mutable pin))
+  (nongenerative jolt-watch-key-v2))
 (define-jhost-tag-pred (watch-service? t) (string=? t "watch-service"))
 (define (ws-st ws) (jhost-state ws))
 (define (wkey-st k) (jhost-state k))
@@ -223,7 +223,21 @@
 ;; keys it, with its birth time. Linux hands a deleted directory's inode to the
 ;; next one made, and the file key alone would answer the dead directory's key
 ;; (signalled, so its events never queue); inotify gives the new directory a new
-;; watch. A renamed directory keeps both, and its key, as under inotify.
+;; watch. A renamed directory keeps both, and its key, as under inotify. The
+;; birth time alone does not settle it: tmpfs on older kernels and Android's
+;; filesystems have none, so each key also holds its directory open (watch-pin),
+;; and an inode something holds open is never handed to another file.
+;; A descriptor on the directory for as long as its key lives, on POSIX; #f on
+;; Windows, whose file key is the path. O_RDONLY|O_CLOEXEC.
+(define watch-O-pin (case (sa-os-family) ((macos) #x1000000) ((linux) #x80000) (else #f)))
+(define (watch-pin fp)
+  (and watch-O-pin c-fc-open c-close-fd
+       (let ((fd (c-fc-open fp watch-O-pin 0))) (and (>= fd 0) fd))))
+(define (watch-unpin! ks)
+  (let ((fd (watch-key-state-pin ks)))
+    (when fd
+      (watch-key-state-pin-set! ks #f)
+      (c-close-fd fd))))
 (define (watch-dir-identity fp)
   (let ((k (nio-file-key fp #t))
         (born (nio-read-time fp "creationTime" #t)))
@@ -268,9 +282,12 @@
                             (make-jhost "watch-key"
                                         (make-watch-key-state ws path fp fk #t #f '()
                                                               (make-hashtable string-hash string=?)
-                                                              kinds period 0 #f entries 0))))))
+                                                              kinds period 0 #f entries 0
+                                                              (watch-pin fp)))))))
             (jolt-with-mutex (watch-service-state-mu st)
-              (unless (watch-service-state-open? st) (watch-closed!))
+              (unless (watch-service-state-open? st)
+                (unless existing (watch-unpin! (wkey-st key)))
+                (watch-closed!))
               (let ((ks (wkey-st key)) (now (current-time 'time-monotonic)))
                 (hashtable-set! (watch-service-state-keys st) fk key)
                 (watch-key-state-kinds-set! ks kinds)
@@ -286,6 +303,7 @@
 ;; ---- WatchKey -----------------------------------------------------------------------
 (define (watch-cancel-locked! key)
   (let* ((ks (wkey-st key)) (st (ws-st (watch-key-state-service ks))))
+    (watch-unpin! ks)
     (watch-key-state-valid?-set! ks #f)
     (watch-key-state-enabled?-set! ks #f)
     (when (eq? key (hashtable-ref (watch-service-state-keys st) (watch-key-state-file-key ks) #f))
@@ -350,6 +368,7 @@
                             (when (watch-service-state-open? st)
                               (watch-service-state-open?-set! st #f)
                               (vector-for-each (lambda (k)
+                                                 (watch-unpin! (wkey-st k))
                                                  (watch-key-state-enabled?-set! (wkey-st k) #f)
                                                  (watch-key-state-valid?-set! (wkey-st k) #f))
                                                (hashtable-values (watch-service-state-keys st)))
