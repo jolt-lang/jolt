@@ -56,6 +56,25 @@
 (evals-to "multimethods"
           "(do (defmulti area :shape) (defmethod area :circle [c] (* 2 (:r c))) (area {:shape :circle :r 21}))"
           "42")
+;; println reaches clojure.pprint's write hook, an (instance? PrettyWriter ...)
+;; check. Without regex the PrettyWriter deftype fails to load, so the class var
+;; stays unbound; the instance? seam then took the unbound marker for a type
+;; symbol and raised, and printing that error re-entered the hook forever.
+;; Printed to the default *out*, as the browser REPL does (it captures the host
+;; port, not *out*). with-out-str swaps *out* for a string writer and missed it.
+(define (prints label src expected)
+  (let* ((failed #f)
+         (out (call-with-output-string
+                (lambda (port)
+                  (parameterize ((current-output-port port))
+                    (guard (e (#t (set! failed (profile-error-text e))))
+                      (jolt-compile-eval src "user")))))))
+    (report (and (not failed) (string=? out expected)) label
+            (if failed (string-append "THREW " failed) (string-append "printed " out)))))
+(prints "println" "(println \"hi\" :k)" "hi :k\n")
+(prints "newline" "(newline)" "\n")
+(evals-to "instance? against an unloaded type"
+          "(instance? clojure.pprint.PrettyWriter 1)" "false")
 (evals-to "host clock still real" "(> (current-time-ms) 1700000000000)" "true")
 
 (printf "== the excluded group reports itself ==\n")

@@ -128,7 +128,7 @@ JOLT-TARGETS-NEEDING-DEPS := \
 # Only mark PHONY targets for names that have file system conflicts:
 .PHONY: seed nsaudit fuzz fuzzcheck kondocheck build install test ci mirlib bionic-ci ci-shard ci-shard-list gate-run-test gate-run-ci gate-run-bionic-ci gate-run-ci-shard gate-status hooks attributioncheck noticecheck monitormodel \
         gambitcheck gambitkernel gambiteval gambitseed gambitweb gambitprofile \
-        gambitgen gambitgencheck gambitseedcheck gambit-seed-fresh gambitunbound gambitunbound-regen \
+        gambitgen gambitgencheck gambitseedcheck gambit-seed-fresh gambitunbound gambitunbound-regen gambitwebcheck \
         gambitvars gambitvars-regen gambitstatics gambitstatics-regen gambittwins grenadinecheck \
         fibersbench dynbench \
         fibersresidue
@@ -202,7 +202,7 @@ seed: | submodules $(JOLT-CHEZ)
 	@sh host/chez/remint.sh --if-stale
 SEED-FREE := submodules seed remint shelloutcheck attributioncheck noticecheck readmecheck portcheck lockcheck \
   gambit-seed-fresh gambitcheck gambitkernel gambitgencheck gambitboot gambiteval gambitunbound gambitvars \
-  gambitstatics gambittwins gambitprofile gambitweb
+  gambitstatics gambittwins gambitprofile gambitweb gambitwebcheck
 SEED-USERS := $(filter-out $(SEED-FREE),$(sort $(JOLT-TARGETS-NEEDING-DEPS) $(CI-GATES) $(TEST-GATES) gambitseed \
   bionic-ci census documented-record dynbench fibersbench fibersresidue fuzz fuzzcheck nativeemitgate regexanchorcheck-regen))
 $(SEED-USERS): | seed
@@ -2459,8 +2459,10 @@ gambitboot: gambit-seed-fresh
 	fi
 
 # The browser bundle: the whole stack (kernel + seed + compiler + a queue-polling
-# REPL loop) compiled to one JavaScript file by the Gambit backend. ~30s, ~32MB
-# raw / ~4MB gzipped, which is what a web server ships. Point GAMBIT_WEB_OUT at
+# REPL loop) compiled to one JavaScript file by the Gambit backend, then its
+# generated identifiers shortened (host/gambit/shorten-js.ss). A few minutes of
+# gsc; the full profile is ~50MB raw / ~7MB gzipped, which is what a web server
+# ships. Point GAMBIT_WEB_OUT at
 # a site checkout to refresh the live demo:
 #   make gambitweb GAMBIT_WEB_OUT=../jolt-lang.github.io/resources/static/js/jolt-web.js
 # NEVER bare gsc — that is Ghostscript on a brew machine.
@@ -2476,9 +2478,24 @@ gambitweb: gambit-seed-fresh
 		$(CHEZ) --script host/gambit/gen-boot.ss $(PROFILE); \
 		mkdir -p "$$(dirname "$(GAMBIT_WEB_OUT)")"; \
 		out="$$(cd "$$(dirname "$(GAMBIT_WEB_OUT)")" && pwd)/$$(basename "$(GAMBIT_WEB_OUT)")"; \
-		(cd host/gambit && "$(GAMBIT_GSC)" -target js -exe -o "$$out" repl-main.ss); \
+		(cd host/gambit && "$(GAMBIT_GSC)" -target js -exe -o "$$out.gsc.js" repl-main.ss) || exit 1; \
+		$(CHEZ) --script host/gambit/shorten-js.ss "$$out.gsc.js" "$$out" || exit 1; \
+		rm -f "$$out.gsc.js"; \
 		echo "gambitweb: $(GAMBIT_WEB_OUT) ($$(wc -c < "$$out" | tr -d ' ') bytes,\
  $$(gzip -c "$$out" | wc -c | tr -d ' ') gzipped)"; \
+	else \
+		$(GAMBIT-SKIP); \
+	fi
+
+# The compiled bundle, run. The gsi gates interpret the boot, so the declarations
+# gen-boot.ss writes and shorten-js.ss's renaming are only ever exercised here:
+# builds PROFILE's bundle and drives it under node through the page's own
+# joltQueue/joltOut contract (host/gambit/web-smoke.cjs). Several minutes of gsc;
+# skipped without gambit-scheme or node.
+gambitwebcheck: gambit-seed-fresh
+	@if [ -x "$(GAMBIT_GSC)" ] && command -v node > /dev/null; then \
+		$(MAKE) --no-print-directory gambitweb PROFILE=$(PROFILE) GAMBIT_WEB_OUT=target/gambit/jolt-web-check.js && \
+		node host/gambit/web-smoke.cjs target/gambit/jolt-web-check.js $(PROFILE); \
 	else \
 		$(GAMBIT-SKIP); \
 	fi

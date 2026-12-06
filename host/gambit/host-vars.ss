@@ -211,13 +211,18 @@
 ;; which must never cache what library code says (records-interop.ss, which also
 ;; holds user-instance-checks so it is bound before the seed prelude loads).
 (register-instance-check-user-arm!
+  ;; the type arg can be any value (an unbound class var's marker reaches here
+  ;; from pprint's write hook when the type failed to load): only a class NAME
+  ;; is the library seam's business
   (lambda (type-sym val)
-    (let ((tname (symbol-t-name type-sym)))
-      (let loop ((fs user-instance-checks))
-        (if (null? fs)
-            'pass
-            (let ((r (seam-invoke2 (car fs) tname val)))
-              (if (jolt-nil? r) (loop (cdr fs)) (if (jolt-truthy? r) #t #f))))))))
+    (if (not (symbol-t? type-sym))
+        'pass
+        (let ((tname (symbol-t-name type-sym)))
+          (let loop ((fs user-instance-checks))
+            (if (null? fs)
+                'pass
+                (let ((r (seam-invoke2 (car fs) tname val)))
+                  (if (jolt-nil? r) (loop (cdr fs)) (if (jolt-truthy? r) #t #f)))))))))
 (def-var! "clojure.core" "__register-instance-check!"
   (lambda (f)
     (set! user-instance-checks (append user-instance-checks (list f)))
