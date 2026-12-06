@@ -23,7 +23,8 @@
 ;;      and their frames and var metadata name the lines they moved to;
 ;;   7. a cache file's line-base statements stay inside the load that runs
 ;;      them: a jolt.loader artifact hands the caller's base back, and a set
-;;      with no loader frame open raises instead of leaking.
+;;      with no loader frame open raises instead of leaking;
+;;   8. forms/ is capped by size, oldest entries first.
 ;;
 ;;   chez --script host/chez/run-form-cache.ss
 (import (chezscheme))
@@ -222,6 +223,36 @@
 (check! "7. a line-base set with no loader frame open raises"
         (guard (e (#t 'raised)) (jolt-unit-line-base-set! 100) 'set) 'raised)
 (check! "7. ...and leaves the base alone" (jolt-unit-line-base) #f)
+
+;; 8. the forms/ directory is capped: past the budget the oldest entries go
+;;    until it is under three quarters of it, the newest stay, and a store's
+;;    temporary left from a dead process goes once it is an hour old
+(let* ((forms (string-append (aot-generation-dir) "/forms"))
+       (files (lambda ()
+                (apply append
+                       (map (lambda (b)
+                              (let ((bd (string-append forms "/" b)))
+                                (if (file-directory? bd)
+                                    (map (lambda (f) (string-append bd "/" f)) (directory-list bd))
+                                    '())))
+                            (directory-list forms)))))
+       (bytes (lambda () (apply + (map sa-file-size (files)))))
+       (newest (lambda ()
+                 (cdr (fold-left (lambda (best f)
+                                   (let ((m (sa-file-mtime-ms f)))
+                                     (if (> m (car best)) (cons m f) best)))
+                                 (cons -1 #f) (files)))))
+       (stale (string-append forms "/00/x.part1-1")))
+  (aot-mkdir-p (string-append forms "/00"))
+  (call-with-output-file stale (lambda (o) (put-string o "partial")) 'replace)
+  (system (format "touch -t 200001010000 '~a'" stale))
+  (let* ((before (bytes)) (keep (newest)) (budget (quotient before 2)))
+    (check! "8. there is something to prune" (> before 0) #t)
+    (formc-prune! forms budget)
+    (check! "8. pruned under three quarters of the budget"
+            (<= (bytes) (quotient (* 3 budget) 4)) #t)
+    (check! "8. the newest entry stays" (file-exists? keep) #t)
+    (check! "8. an hour-old temporary goes" (file-exists? stale) #f)))
 
 (rm-rf dir)
 (printf "form-cache: ~a checks, ~a failure(s)\n" checks fails)

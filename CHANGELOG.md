@@ -216,7 +216,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   text runs the stored code instead of compiling it again. Source lines in
   that text are written relative to the line the form starts on, so lines
   added or removed above a form leave it a cache hit, while its var `:line`,
-  trace frames and error positions still name the line it moved to.
+  trace frames and error positions still name the line it moved to. A
+  `defn`'s body, compiled on its first call, is cached the same way. The
+  cache's `forms/` directory is capped at `JOLT_FORM_CACHE_MAX_MB` (256 by
+  default), dropping its oldest entries first.
 
 - **`clojure.string/split` and `join` skip the regex engine and the
   intermediate lists.** A regex now caches how it splits. `#"\s+"`, `#"\s"`,

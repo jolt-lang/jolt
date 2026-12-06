@@ -4180,7 +4180,57 @@
           (put-bytevector out hdr)
           (put-bytevector out fasl))
         (close-port out))
-      (rename-replace! tmp path))))
+      (rename-replace! tmp path)
+      (formc-prune-once! (path-parent (path-parent path))))))
+
+;; The entries are keyed by content and nothing replaces one, so every text a
+;; process compiled twice (each edit-and-reload at a REPL) would stay for the
+;; life of a jolt version, in a cache every project shares. A process that
+;; stores sweeps its generation's forms/ once, after its first store: past
+;; JOLT_FORM_CACHE_MAX_MB (256 by default) the oldest entries go until it is
+;; under three quarters of that. Oldest by store time: an entry still in use
+;; that goes is stored again the next time a process compiles its text twice.
+;; A temporary left by a store that died (.part…) goes once it is an hour old.
+(define formc-pruned? #f)
+(define formc-prune-mutex (make-mutex))
+(define (formc-max-bytes)
+  (let* ((v (getenv "JOLT_FORM_CACHE_MAX_MB"))
+         (n (and v (string->number v))))
+    (* (if (and n (>= n 0)) n 256) 1024 1024)))
+(define (formc-prune-once! forms-dir)
+  (when (jolt-with-mutex formc-prune-mutex
+          (and (not formc-pruned?) (begin (set! formc-pruned? #t) #t)))
+    (formc-prune! forms-dir (formc-max-bytes))))
+(define (formc-part-name? f)
+  (let ((n (string-length f)))
+    (let loop ((i 0))
+      (and (fx<=? (fx+ i 5) n)
+           (or (string=? (substring f i (fx+ i 5)) ".part") (loop (fx+ i 1)))))))
+(define (formc-prune! forms-dir max-bytes)
+  (guard (e (#t #f))
+    (let ((now (sa-epoch-ms)) (entries '()) (total 0))
+      (for-each
+        (lambda (b)
+          (let ((bd (string-append forms-dir "/" b)))
+            (when (file-directory? bd)
+              (for-each
+                (lambda (f)
+                  (let ((fp (string-append bd "/" f)))
+                    (guard (e (#t #f))
+                      (let ((mt (sa-file-mtime-ms fp)))
+                        (if (formc-part-name? f)
+                            (when (> (- now mt) 3600000) (delete-file fp #f))
+                            (let ((sz (sa-file-size fp)))
+                              (set! total (+ total sz))
+                              (set! entries (cons (vector mt sz fp) entries))))))))
+                (directory-list bd)))))
+        (if (file-directory? forms-dir) (directory-list forms-dir) '()))
+      (when (> total max-bytes)
+        (let loop ((es (sort (lambda (a b) (< (vector-ref a 0) (vector-ref b 0))) entries))
+                   (total total))
+          (when (and (pair? es) (> total (quotient (* 3 max-bytes) 4)))
+            (delete-file (vector-ref (car es) 2) #f)
+            (loop (cdr es) (- total (vector-ref (car es) 1)))))))))
 ;; What SCM compiles as: its datum with the deferral marks rewritten
 ;; (jolt-prepare-top-form), and whether jolt-eval-top-form would compile it.
 (define (formc-prepare scm traced? name)
