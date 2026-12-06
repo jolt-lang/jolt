@@ -60,6 +60,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Runtime specialization inlines as deep on a first run as on a cached one.**
+  A protocol impl whose body held an open-world inline of a plain fn was not
+  copied into its caller's recompile, so code compiled in the running process
+  (a cold AOT cache) stopped a level short of the same code loaded from the
+  cache. The specializer now copies those bodies too.
+
 - **A blocked FIFO or socket channel read can be interrupted on a stock Chez.**
   A jolt built against an unpatched Chez (Homebrew's, a distro's) read a
   FileChannel or byte channel on a FIFO or socket through a port, and an
