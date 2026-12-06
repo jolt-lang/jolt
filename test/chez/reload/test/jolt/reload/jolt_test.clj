@@ -104,3 +104,18 @@
           (is (some? (find-ns 'onto)))
           (is (identical? v (resolve 'onto/f)))
           (is (= 4 (v))))))))
+
+;; A namespace that is never unloaded (what jolt watch does to every one) still
+;; keeps a ^:jolt.reload/keep def: upstream captured kept values only while
+;; unloading, so a load on top evaluated the def again.
+(deftest keep-in-no-unload-ns-test
+  (in-watch-dir
+    (tu/with-changed 'onto "(ns onto)\n\n^:jolt.reload/keep\n(def kept (atom 1))\n(def plain (atom 1))\n(defn f [] 1)\n"
+      (tu/init {:no-unload (constantly true)} 'onto)
+      (reset! @(resolve 'onto/kept) 2)
+      (reset! @(resolve 'onto/plain) 2)
+      (tu/with-changed 'onto "(ns onto)\n\n^:jolt.reload/keep\n(def kept (atom 1))\n(def plain (atom 1))\n(defn f [] 5)\n"
+        (tu/reload)
+        (is (= 5 ((resolve 'onto/f))))
+        (is (= 2 @@(resolve 'onto/kept)) "kept")
+        (is (= 1 @@(resolve 'onto/plain)) "evaluated again")))))
