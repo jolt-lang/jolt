@@ -42,6 +42,14 @@ const cases = [
   ['(try (throw (ex-info "boom" {:a 1})) (catch clojure.lang.ExceptionInfo e [(ex-message e) (ex-data e)]))',
    'result', '["boom" {:a 1}]'],
   ['(/ 22 7)', 'result', '22/7'],
+  // eval'd code calls the fx aliases as procedures (eval-fns.ss): try/finally
+  // writes fx+/fx-, the bit-op inline fxxor/fxior, ^long arithmetic fx+
+  ['(let [a (atom 0)] [(try 1 (finally (swap! a inc))) @a])', 'result', '[1 1]'],
+  ['[(bit-xor 12 10) (bit-or 12 3)]', 'result', '[6 15]'],
+  ['(let [f (fn [^long a ^long b] (+ a b))] (f 40 2))', 'result', '42'],
+  // reify interns its protocol list in an equal-hash table: the object->string
+  // fold on this target, equal?-hash being unlinked
+  ['[(str (reify Object (toString [_] "r1"))) (str (reify Object (toString [_] "r2")))]', 'result', '["r1" "r2"]'],
   ['(bit-and 1392991556 255)', 'result', '68'],
   ['(hash :kw)', 'result', '1158308175'],
   ['(sorted-map :b 2 :a 1 :c 3)', 'result', '{:a 1, :b 2, :c 3}'],
