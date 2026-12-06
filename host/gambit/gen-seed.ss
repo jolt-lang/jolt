@@ -164,6 +164,9 @@
     (let ((p (open-output-file tmp 'replace)))
       (put-string p text)
       (close-port p))
+    ;; rename-file is _wrename on Windows, which refuses a target that exists
+    (when (and (file-exists? path) (memq (machine-type) '(ta6nt a6nt ti3nt i3nt tarm64nt arm64nt)))
+      (delete-file path))
     (rename-file tmp path))
   (display (string-append "gen-seed: wrote " path " ("
                           (number->string (string-length text)) " bytes)\n")))

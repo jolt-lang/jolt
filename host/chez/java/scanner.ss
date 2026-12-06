@@ -16,6 +16,11 @@
 ;; first, and any Reader (a jolt reader, *in*, a reify) is read through its own
 ;; read(char[],int,int), so the Scanner never reaches past a reader's buffering.
 ;;
+;; Every search runs from the scan position with the buffer's start as its
+;; origin (irx-search-from, regex.ss), as Matcher.find(from) does: irregex's own
+;; start argument is also where \A and ^ anchor, so a delimiter of \A, the usual
+;; way to read a whole input as one token, matched again at every position.
+;;
 ;; The delimiter is 'ws for the default \p{javaWhitespace}+, scanned a char at a
 ;; time with java-whitespace?, or a regex for useDelimiter. Numbers follow the
 ;; JDK's US-locale grammar: an optional sign, digits in the radix with optional
@@ -43,14 +48,20 @@
 (define (sc-ensure-open self)
   (when (sc-st self 6) (throw-jvm 'IllegalStateException "Scanner closed")))
 
-;; Read one more chunk from the source onto the buffer; #f at EOF.
+;; Read one more chunk from the source onto the buffer; #f at EOF. A chunk asks
+;; for at least as much as is still unread, so a token or line that spans many
+;; reads doubles the buffer each time, as the JDK's makeSpace does: each refill
+;; copies the unread text and each retry rescans it, and fixed-size chunks made
+;; a long line quadratic (800k chars took 1.4 s). A Reader answers what it has,
+;; so asking for more does not wait for more.
 (define (sc-fill! self)
   (let ((src (sc-st self 2)))
     (if (not src)
         (begin (sc-set! self 3 #t) #f)
-        (let* ((arr (make-jolt-array (make-string scanner-chunk) 'char))
+        (let* ((want (fxmax scanner-chunk (fx- (string-length (sc-buf self)) (sc-pos self))))
+               (arr (make-jolt-array (make-string want) 'char))
                (n (jnum->exact (record-method-dispatch src "read"
-                                 (list->cseq (list arr 0 scanner-chunk))))))
+                                 (list->cseq (list arr 0 want))))))
           (cond
             ((and (fixnum? n) (fx>? n 0))
              (sc-compact! self)
@@ -80,7 +91,7 @@
           (cond ((fx<? j n) (if (java-whitespace? (string-ref b j)) (loop (fx+ j 1)) j))
                 ((sc-eof? self) j)
                 (else #f)))
-        (let ((m (irregex-search (regex-t-irx d) b i n)))
+        (let ((m (irx-search-from (regex-t-irx d) b i)))
           (cond ((not (and m (fx=? (irregex-match-start-index m 0) i)))
                  (if (or (fx<? i n) (sc-eof? self)) i #f))
                 ((and (fx=? (irregex-match-end-index m 0) n) (not (sc-eof? self))) #f)
@@ -98,7 +109,7 @@
                 (else #f)))
         (let ((irx (regex-t-irx d)))
           (let find ((from i))
-            (let ((m (and (fx<=? from n) (irregex-search irx b from n))))
+            (let ((m (and (fx<=? from n) (irx-search-from irx b from))))
               (cond ((not m) (if (sc-eof? self) n #f))
                     ((and (fx=? (irregex-match-end-index m 0) i) (fx<? from n)) (find (fx+ from 1)))
                     (else (irregex-match-start-index m 0)))))))))
@@ -221,7 +232,11 @@
         ((string-ci=? t "false") (list #f))
         (else #f)))
 
-(define (sc-radix-arg self rest) (if (null? rest) (sc-radix self) (jnum->exact (car rest))))
+;; A reader with an optional radix argument: nextInt() and nextInt(radix).
+(define (sc-radix-method f)
+  (case-lambda
+    ((self) (f self (sc-radix self)))
+    ((self radix) (f self (jnum->exact radix)))))
 
 ;; --- patterns ----------------------------------------------------------------------
 (define (sc-pattern p) (if (regex-t? p) p (jolt-re-pattern p)))
@@ -276,7 +291,7 @@
   (let ((p (sc-pattern p)))
     (let-values (((le se) (sc-line self)))
       (let* ((b (sc-buf self)) (pos (sc-pos self))
-             (m (irregex-search (regex-t-irx p) b pos le)))
+             (m (irx-search-from (regex-t-irx p) b pos 0 le #f)))
         (if m
             (let ((e (irregex-match-end-index m 0)))
               (sc-set! self 7 (sc-matcher-at p (substring b 0 le) (irregex-match-start-index m 0)))
@@ -291,7 +306,7 @@
   (let ((p (sc-pattern p)))
     (let retry ()
       (let* ((b (sc-buf self)) (n (string-length b)) (pos (sc-pos self))
-             (m (irregex-search (regex-t-irx p) b pos n))
+             (m (irx-search-from (regex-t-irx p) b pos))
              (at? (and m (fx=? (irregex-match-start-index m 0) pos))))
         (cond
           ((and (not (sc-eof? self)) (or (not at?) (fx=? (irregex-match-end-index m 0) n)))
@@ -351,9 +366,9 @@
 
 (define (sc-int-methods name type)
   (list (cons (string-append "next" name)
-              (lambda (self . r) (sc-next-as self (sc-parse-int type (sc-radix-arg self r)))))
+              (sc-radix-method (lambda (self radix) (sc-next-as self (sc-parse-int type radix)))))
         (cons (string-append "hasNext" name)
-              (lambda (self . r) (sc-has-as? self (sc-parse-int type (sc-radix-arg self r)))))))
+              (sc-radix-method (lambda (self radix) (sc-has-as? self (sc-parse-int type radix)))))))
 
 (register-host-methods! "scanner"
   (append
@@ -382,8 +397,8 @@
     (cons "hasNextFloat" (lambda (self) (sc-has-as? self sc-parse-double)))
     (cons "nextBigDecimal" (lambda (self) (sc-next-as self sc-parse-bigdec)))
     (cons "hasNextBigDecimal" (lambda (self) (sc-has-as? self sc-parse-bigdec)))
-    (cons "nextBigInteger" (lambda (self . r) (sc-next-as self (sc-parse-big (sc-radix-arg self r)))))
-    (cons "hasNextBigInteger" (lambda (self . r) (sc-has-as? self (sc-parse-big (sc-radix-arg self r)))))
+    (cons "nextBigInteger" (sc-radix-method (lambda (self radix) (sc-next-as self (sc-parse-big radix)))))
+    (cons "hasNextBigInteger" (sc-radix-method (lambda (self radix) (sc-has-as? self (sc-parse-big radix)))))
     (cons "nextBoolean" (lambda (self) (sc-next-as self sc-parse-bool)))
     (cons "hasNextBoolean" (lambda (self) (sc-has-as? self sc-parse-bool)))
     (cons "findInLine" sc-find-in-line)
