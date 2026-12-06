@@ -67,6 +67,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   waiting. It now waits by polling, as `FileChannel.lock` does there, and ends
   with `ClosedByInterruptException` or `AsynchronousCloseException` as on the
   JDK; the calls that seek are "Illegal seek", as on a patched build.
+
+- **Compile time no longer grows exponentially with nested fns that call
+  each other.** The IR facts analysis walked a fn literal where it was
+  defined and again at its call, at every level, so each level of nesting
+  doubled the work until the analysis gave up on the whole body. Those
+  bodies then lost assoc-chain fusion. A fn created inside a modeled call is
+  no longer walked again at its own call, and edit-chain fusion computes
+  facts only when a body has a chain. Facts now finish at every depth, and
+  the cost grows quadratically.
+
 - **Anonymous fns are named in samples and traces.** The sampler reported
   an anonymous fn as `jfn$clojure.core/mapv$0` with no file. It is now named
   as Clojure demunges its class, `clojure.core/mapv/fn--0`, with its def's

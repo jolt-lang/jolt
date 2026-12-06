@@ -174,9 +174,15 @@
     (when (valid-chain? steps)
       [base-path steps])))
 
+(defn- once
+  "A thunk that calls f the first time and answers that value after."
+  [f]
+  (let [v (volatile! ::unset)]
+    (fn [] (let [x @v] (if (= ::unset x) (vreset! v (f)) x)))))
+
 (defn- proven-map? [facts base base-path]
   (or (= :struct (:hint base))
-      (some? (facts/native-map-at facts base-path))))
+      (some? (facts/native-map-at (facts) base-path))))
 
 (defn- chain-step
   "The lowering of one step. An update's updater runs at the step's place on
@@ -260,9 +266,9 @@
   (let [[base bp steps] unwound]
     (when (and (seq steps) (= :local (:op base))
                (not-any? #(= :update (:op (nth % 2))) steps))
-      (let [binder (facts/binding-at facts bp)
+      (let [binder (facts/binding-at (facts) bp)
             j (when binder (let-binder-slot path binder))]
-        (when (and j (< j (count slots)) (= bp (get uses binder))
+        (when (and j (< j (count slots)) (= bp (get (uses) binder))
                    (seq (:steps (nth slots j))))
           j)))))
 
@@ -337,7 +343,7 @@
   their place between them; its result is bound to the name its last slot
   bound, or is the body."
   [facts uses node path recur-rewrite]
-  (when (and (not (:letrec node)) (seq (:bindings node)) (seq uses))
+  (when (and (not (:letrec node)) (seq (:bindings node)))
     (when-let [runs (seq (let-chains facts uses node path))]
       (let [bindings (:bindings node)
             nb (count bindings)
@@ -516,5 +522,9 @@
   (let [u (unit)]
     (if (or @(:seed-mint? u) @(:debug-locals? u))
       node
-      (let [facts (facts/body-facts u node)]
-        (rewrite facts (facts/single-uses facts) node [])))))
+      ;; Facts are a whole-body analysis and most bodies hold no chain, so
+      ;; they are computed the first time a found chain asks for them.
+      ;; A memoizing thunk, not a delay: delays are not wired up on gambit,
+      ;; and the compiler runs there too.
+      (let [facts (once #(facts/body-facts u node))]
+        (rewrite facts (once #(facts/single-uses (facts))) node [])))))
