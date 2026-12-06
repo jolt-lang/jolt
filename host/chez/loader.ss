@@ -2379,6 +2379,7 @@
                 (if (and (aot-tier0-cache-mode?) (aot-has-seen-only-dep? deps))
                     (begin
                       (aot-mark-seen-only! name)
+                      (aot-write-seen! obase own)
                       (aot-info (string-append "deferred-seen " name)))
                     (begin
                       (aot-write-sidecars! name own obase deps res)
@@ -2689,11 +2690,11 @@
               (ldr-wrapping (lambda () (load-jolt-file* file (cdr ks)))))))
          ((aot-tier0-skip-admit? obase own)
           (aot-info (string-append "miss-seen " name))
-          (aot-mark-seen-only! name)
           (let ((ks (force source)))
             (parameterize ((aot-dep-sink #f) (io-file-read-sink #f)
                            (jolt-aot-capture #f) (jolt-aot-tier0-tee #f))
               (ldr-wrapping (lambda () (load-jolt-file* file (cdr ks)))))
+            (aot-mark-seen-only! name)
             ;; Written only after clean completion; a throw part-way admits nothing.
             (aot-write-seen! (aot-base-for-own name (car ks)) (car ks))))
          (else
