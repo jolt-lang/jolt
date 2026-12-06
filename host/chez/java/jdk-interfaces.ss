@@ -5,8 +5,8 @@
 ;; (class-hierarchy.ss jch-interface? / jch-jdk-class?).
 (define jdk-public-interfaces
   (let ((t (make-hashtable string-hash string=?)))
-    (for-each (lambda (n) (hashtable-set! t n #t))
-      '(
+    (vector-for-each (lambda (n) (hashtable-set! t n #t))
+      '#(
         "com.sun.java.accessibility.util.GUIInitializedListener"
         "com.sun.java.accessibility.util.TopLevelWindowListener"
         "com.sun.jdi.Accessible"

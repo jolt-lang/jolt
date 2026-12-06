@@ -78,7 +78,14 @@ function next() {
   worker.postMessage(cases[i][0]);
 }
 
-const worker = new Worker(__filename, { workerData: bundle });
+// A browser worker parses the bundle with far less stack than node gives a
+// thread by default, and a deep enough expression (a long quoted list compiles
+// to nested cons calls) loaded under node but died in Chrome with "Maximum call
+// stack size exceeded". Half a megabyte failed on those bundles.
+const worker = new Worker(__filename, {
+  workerData: bundle,
+  resourceLimits: { stackSizeMb: +(process.env.WEB_SMOKE_STACK_MB || 0.5) },
+});
 let timer;
 function arm() {
   clearTimeout(timer);

@@ -900,9 +900,11 @@
            msg))))
 ;; The public names of the reference clojure.core: (keys (ns-publics 'clojure.core))
 ;; on Clojure 1.12.6. Kept as data and only made a table the first time a def
-;; shadows a core name, so startup pays nothing for it.
+;; shadows a core name, so startup pays nothing for it. A quoted vector: gsc
+;; -target js compiles a quoted list to a cons call per element, nested 680
+;; deep, which overflows a browser worker's parser stack.
 (define ns-reference-core-public-names
-  '(
+  '#(
     "*" "*'" "*1" "*2" "*3" "*agent*" "*allow-unresolved-vars*" "*assert*"
     "*clojure-version*" "*command-line-args*" "*compile-files*" "*compile-path*"
     "*compiler-options*" "*data-readers*" "*default-data-reader-fn*" "*e" "*err*"
@@ -1015,7 +1017,7 @@
 (define (ns-reference-core-public? nm)
   (let ((t (or ns-reference-core-public-table
                (let ((t (make-hashtable string-hash string=?)))
-                 (for-each (lambda (n) (hashtable-set! t n #t)) ns-reference-core-public-names)
+                 (vector-for-each (lambda (n) (hashtable-set! t n #t)) ns-reference-core-public-names)
                  ;; a racing first use builds an equal table; either one serves
                  (set! ns-reference-core-public-table t)
                  t))))
