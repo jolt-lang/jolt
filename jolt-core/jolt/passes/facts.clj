@@ -386,10 +386,19 @@
   (and (not (:ret-nhint arity))
        (empty? (:nhints arity)) (empty? (:ahints arity)) (empty? (:phints arity))))
 
-(defn- invoke-known [state path target operands]
+(defn- invoke-known
+  "Walk a known callee's body at this call site, under :call-body. Not for a
+  fn allocated during a call-body walk (target-path under :call-body): that
+  fn literal was already walked where it is defined, inside the body being
+  modeled, and walking it again at its call doubled the work for every level
+  of nested fns that each call the next, until max-nodes gave up on the whole
+  body. A fn defined outside, passed in or closed over (a higher-order
+  helper's argument), is still followed."
+  [state path target-path target operands]
   (let [callee (:fn target)
         arity (fixed-clause callee (count operands))]
     (when (and arity (uncoerced? arity) (not (:once callee))
+               (not-any? #(= :call-body %) target-path)
                (not-any? #(identical? callee %) (:active-fns state)))
       (let [p (conj path :call-body)
             inner (-> state
@@ -401,7 +410,7 @@
   (when (and (= 1 (count callee)) (= :allocation (:kind (first callee))))
     (let [target-path (:site (first callee))]
       (when-let [target (get @(:fn-targets state) target-path)]
-        (or (invoke-known state path target operands)
+        (or (invoke-known state path target-path target operands)
             ;; Existing capture flow for zero-arg once/coercing closures.
             (when-let [closure (when (zero? n) (get @(:closures state) target-path))]
               (when (and (:zero-arity? closure)

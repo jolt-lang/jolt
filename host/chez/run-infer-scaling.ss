@@ -148,6 +148,32 @@
 (gate-check "nested hinted fns: emitted size polynomial in depth"
   (< (report "emitted size depth n+3 / n" (/ size-big (max 1.0 size-small))) 3.5)
   #t)
+;; --- facts over nested known calls ------------------------------------------
+;; facts.clj models a call to a known fn by walking the callee's body at the
+;; call site (:call-body). Walking a call body again inside another one made
+;; these nested fns, each calling the next, cost ~2.7x per level, and past
+;; max-nodes the analysis gave up and answered no facts. That budget is why the
+;; compile-time row below read 3.9 rather than blowing up: n=6 against n+3 had
+;; the deep side capped. Here both depths stay inside the budget, so the ratio
+;; is the real growth, and the deep body must still get its facts.
+(evals "(defn facts-fresh [u body] (reset! (:body-facts u) nil) (jolt.passes.facts/body-facts u body))")
+(define facts-fresh (var-deref "user" "facts-fresh"))
+(define facts-n 4)
+(define facts-small (hinted-def facts-n))
+(define facts-big (hinted-def (+ facts-n 3)))
+(gate-check "nested known calls: facts complete at depth n+3"
+  (jolt-truthy? (jolt-seq (facts-fresh U facts-big)))
+  #t)
+;; Each level's body is walked where it is defined and once more at its call,
+;; and the definition walk holds the levels below it, so the cost is quadratic:
+;; (7/4)^2 = 3.06, measured ~3.5. A walk per enclosing call body read 9.5.
+(gate-check "nested known calls: facts analysis polynomial in depth"
+  (< (report "body-facts depth n+3 / n"
+             (ratio (lambda () (facts-fresh U facts-small))
+                    (lambda () (facts-fresh U facts-big)) 5))
+     4.5)
+  #t)
+
 (gate-check "nested hinted fns: compile time polynomial in depth"
   (< (report "run-passes depth n+3 / n"
              (ratio (lambda () (hinted-emit hint-n))
