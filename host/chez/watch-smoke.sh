@@ -89,6 +89,21 @@ if wait_for "$s/out.txt" "three" 20; then ok; else bad "the fix after a broken s
 
 kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; pid=""
 
+# a script that blocks (a server's main, a keep-alive deref) is still running
+# when it changes: running it again would hang the watch thread, so the edit
+# is reported and the watch goes on
+b="$tmp/blocking"
+mkdir -p "$b"
+printf '(spit "out.txt" "one")\n@(promise)\n' > "$b/main.clj"
+(cd "$b" && exec "$JOLT" watch --interval 100 main.clj > "$tmp/log" 2>&1) &
+pid=$!
+if wait_for "$b/out.txt" "one" 60; then ok; else bad "the blocking script did not run under watch"; fi
+edit "$b/main.clj" '(spit "out.txt" "two") @(promise)'
+sleep 2
+if [ "$(cat "$b/out.txt")" = "one" ] && grep -q "still running" "$tmp/log"; then ok
+else bad "an edit to a script still running was run again, or not reported"; fi
+kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; pid=""
+
 # listed, with its usage
 if "$JOLT" help | grep -q '^  watch '; then ok; else bad "jolt help does not list watch"; fi
 if "$JOLT" watch --help | grep -q 'reload'; then ok; else bad "jolt watch --help prints no usage"; fi
