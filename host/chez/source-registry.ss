@@ -103,7 +103,7 @@
 (define (srcreg-frame-code io)
   (guard (e (#t #f))
     (let ((code (io 'code)))
-      (and code (let ((v (code 'value))) (and (#%$code? v) v))))))
+      (and code (code 'value)))))
 
 ;; Frame names that are pure Chez / jolt-runtime plumbing — the eval boundary,
 ;; the var-cell trampoline, continuation/winder internals. They carry no Clojure
@@ -245,10 +245,11 @@
             (lambda (c)
               (let ((v (var-cell-root c)))
                 (when (and (procedure? v) (not (wrapper-procedure? v)))
-                  (let* ((code (#%$closure-code v))
+                  (let* ((code (sa-procedure-code v))
                          (nm (var-cell-name c))
                          (old (hashtable-ref seen code #f)))
                     (cond
+                      ((not code))
                       ((deftype-ctor-tag v) (hashtable-set! seen code 'shared))
                       ((not old) (hashtable-set! seen code (cons v nm)))
                       ((eq? old 'shared))

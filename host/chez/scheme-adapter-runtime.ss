@@ -964,6 +964,14 @@
           ((symbol? n) (symbol->string n))
           (else #f))))
 
+;; (sa-procedure-code p) -> code | #f: the code object procedure P runs, the
+;; same object sa-stack-walk hands its PROC for P's frames, so a frame can be
+;; matched to a procedure by identity (source-registry.ss names a runtime
+;; clojure.core fn that way). Contract: eq? to the walk's code for P's frames.
+;; Degradation: #f, which matches no frame.
+(define (sa-procedure-code p)
+  (and (procedure? p) (#%$closure-code p)))
+
 ;; (sa-thread-cpu-nanos) -> exact integer: CPU time the calling thread has used.
 ;; A sampler weighs each sample by it, so time a thread spent blocked counts for
 ;; nothing. Contract: monotonic per thread, nanoseconds. Degradation: 0.
