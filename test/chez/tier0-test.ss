@@ -1442,6 +1442,51 @@
                (= 0 (stat-ref s-raw 'executed))
                (= 1 (op-count s-raw 'letrec))))))
 
+  ;; --- Protocol call-site dispatch (with-redefs, alter-var-root, redefinition, :extend-via-metadata) ---
+  (check-same "protocol call site: with-redefs ignores direct deftype/defrecord/reify impls"
+    "(do (defprotocol T0VP (t0-vp [x] [x y]))
+         (deftype T0VPT [] T0VP (t0-vp [_] :real) (t0-vp [_ y] [:real y]))
+         (defrecord T0VPR [] T0VP (t0-vp [_] :rec) (t0-vp [_ y] [:rec y]))
+         (deftype T0VPE [])
+         (extend-type T0VPE T0VP (t0-vp ([_] :ext) ([_ y] [:ext y])))
+         (defn t0-vpc [x] (t0-vp x))
+         (defn t0-vpc2 [x y] (t0-vp x y))
+         (def t0-vpf (reify T0VP (t0-vp [_] :reify) (t0-vp [_ y] [:reify y])))
+         [(with-redefs [t0-vp (fn ([x] :redef) ([x y] [:redef y]))]
+            [(t0-vpc (T0VPT.)) (t0-vpc (->T0VPR)) (t0-vpc (T0VPE.)) (t0-vpc t0-vpf)
+             (t0-vpc2 (T0VPT.) 1) (t0-vpc2 (T0VPE.) 2) (t0-vp (T0VPT.)) (t0-vp (T0VPE.))
+             (mapv t0-vp [(T0VPT.) (T0VPE.)]) (t0-vpc nil) (t0-vpc \"s\")])
+          [(t0-vpc (T0VPT.)) (t0-vpc (T0VPE.))]])")
+  (check-same "protocol call site: alter-var-root preserves direct impls"
+    "(do (defprotocol T0VPA (t0-vpa [x]))
+         (deftype T0VPAT [] T0VPA (t0-vpa [_] :real))
+         (deftype T0VPAE [])
+         (extend-type T0VPAE T0VPA (t0-vpa [_] :ext))
+         (alter-var-root (var t0-vpa) (constantly (fn [x] :redef)))
+         (defn t0-vpah [] [(t0-vpa (T0VPAT.)) (t0-vpa (T0VPAE.))])
+         [(t0-vpah) (t0-vpa (T0VPAT.)) (t0-vpa (T0VPAE.)) (let [x (T0VPAT.)] (t0-vpa x))])")
+  (check-same "protocol call site: defprotocol redefinition pins earlier call site to old gen"
+    "(do (defprotocol T0VP11 (t0-vp11 [x]))
+         (deftype T0VT11 [] T0VP11 (t0-vp11 [_] :one))
+         (defn t0-vc11 [x] (t0-vp11 x))
+         (let [r1 (t0-vc11 (T0VT11.))]
+           (defprotocol T0VP11 (t0-vp11 [x]))
+           (extend-type T0VT11 T0VP11 (t0-vp11 [_] :two))
+           [r1 (t0-vc11 (T0VT11.)) (t0-vp11 (T0VT11.))]))")
+  (check-same "protocol call site: :extend-via-metadata with with-redefs"
+    "(do (defprotocol T0PEvm :extend-via-metadata true (t0-per [x]))
+         (deftype T0TEvm [] T0PEvm (t0-per [_] :real))
+         (extend-protocol T0PEvm String (t0-per [_] :string))
+         (defn t0-perc [x] (t0-per x))
+         [(t0-perc (T0TEvm.))
+          (t0-perc (with-meta {} {`t0-per (fn [_] :meta)}))
+          (t0-perc \"s\")
+          (with-redefs [t0-per (fn [x] :redef)]
+            [(t0-perc (T0TEvm.))
+             (t0-perc (with-meta {} {`t0-per (fn [_] :meta)}))
+             (t0-perc \"s\")
+             (t0-perc nil)])])")
+
   (printf "tier0: ~a checks, ~a failure(s)\n" total fails)
   (unless (= fails 0) (exit 1)))
 
