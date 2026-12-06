@@ -3113,11 +3113,13 @@
 ;; the channel's list under its mutex, as a lock wait is, so a close ends it
 ;; before it closes the descriptor; the caller then gets
 ;; AsynchronousCloseException, or ClosedByInterruptException when it was its own
-;; interrupt that ended the wait (and closed the channel). A regular file only
-;; ever waits on the disk and keeps the port. So does a device, whose reads the
-;; port buffers (a syscall per /dev/urandom read cost 8x), at the price of a
-;; terminal read that only input ends; and so does every channel on Windows, and
-;; on a host without the helper (a stock Chez).
+;; interrupt that ended the wait (and closed the channel). On a host without
+;; the helper (a stock Chez, whose kernel has no signal to end the call) the wait
+;; is poll(2) and a sleep that grows to 50 ms, as fc-lock's is there, checking
+;; for an interrupt and a close between polls. A regular file only ever waits on
+;; the disk and keeps the port. So does a device, whose reads the port buffers (a
+;; syscall per /dev/urandom read cost 8x), at the price of a terminal read that
+;; only input ends; and so does every channel on Windows.
 (define c-fc-poll
   (and (not (nio-windows?)) (jolt-foreign-proc-safe "poll" '(u8* unsigned-long int) 'int)))
 (define c-fc-read-now
@@ -3141,7 +3143,7 @@
               (let ((fmt (fxand (nio-layout-mode-ref (nio-stat-layout) b) #o170000)))
                 (and (or (fx= fmt #o010000) (fx= fmt #o140000))
                      c-fc-poll c-fc-read-now c-fc-write-now c-fc-read-wait c-fc-write-wait
-                     (jolt-offload-available?) #t))))))
+                     #t))))))
 (define (fc-poll-ready? fd events)
   (let ((pfd (make-bytevector 8 0)))
     (bytevector-s32-native-set! pfd 0 fd)
@@ -3152,6 +3154,15 @@
               ((and (< r 0) (= err 4)) (retry))
               (else #f))))))
 (define (fc-stream-fail err) (throw-jvm 'IOException (fc-posix-error-message err)))
+;; read(2) or write(2) of N bytes that poll said will not wait: the count
+(define (fc-stream-now fd read? bv n)
+  (let retry ()
+    (let-values (((r err) (if read?
+                              (io-call+errno (c-fc-read-now fd bv n))
+                              (io-call+errno (c-fc-write-now fd bv n)))))
+      (cond ((>= r 0) r)
+            ((= err 4) (retry))           ; EINTR
+            (else (fc-stream-fail err))))))
 ;; One read into BV, or write of BV, of N bytes: the count (0 is the end of the
 ;; input). Made after the caller's checks and fc-begin!.
 (define (fc-stream-io self kind bv n)
@@ -3159,16 +3170,13 @@
                 (unless (fc-open? self)
                   (throw-jvm 'java.nio.channels.AsynchronousCloseException jolt-nil))
                 (let ((fd (fc-native-of self)) (read? (eq? kind 'read)))
-                  (if (and (null? (fc-waits self))
-                           (or read? (<= n fc-stream-write-now-max))
-                           (fc-poll-ready? fd (if read? fc-POLLIN fc-POLLOUT)))
-                      (let retry ()
-                        (let-values (((r err) (if read?
-                                                  (io-call+errno (c-fc-read-now fd bv n))
-                                                  (io-call+errno (c-fc-write-now fd bv n)))))
-                          (cond ((>= r 0) r)
-                                ((= err 4) (retry))           ; EINTR
-                                (else (fc-stream-fail err)))))
+                  (cond
+                    ((and (null? (fc-waits self))
+                          (or read? (<= n fc-stream-write-now-max))
+                          (fc-poll-ready? fd (if read? fc-POLLIN fc-POLLOUT)))
+                     (fc-stream-now fd read? bv n))
+                    ((not (jolt-offload-available?)) 'poll)
+                    (else
                       ;; the helper's buffer is foreign memory, which the
                       ;; collector does not move while the call waits
                       (let ((p (sa-foreign-alloc n)) (call (if read? c-fc-read-wait c-fc-write-wait)))
@@ -3183,8 +3191,28 @@
                                                     ((= err 4) (retry))   ; cancelled, or a stray signal
                                                     (else (cons 'errno err))))))))))
                           (fc-waits-set! self (cons op (fc-waits self)))
-                          (cons op p))))))))
-    (if (fixnum? step) step (fc-stream-await self kind bv step))))
+                          (cons op p)))))))))
+    (cond ((fixnum? step) step)
+          ((eq? step 'poll) (fc-stream-poll self kind bv n))
+          (else (fc-stream-await self kind bv step)))))
+;; The wait on a host without the helper: poll, then sleep, outside the
+;; channel's mutex so a close can take it. A write is cut to what poll's answer
+;; guarantees goes through without waiting; the caller writes the rest.
+(define (fc-stream-poll self kind bv n)
+  (let ((ibox (current-interrupt-box)) (read? (eq? kind 'read)))
+    (define (interrupted!) (set-box! ibox #t) (fc-closed-by-interrupt! self))
+    (let wait ((ms 1))
+      (when (jolt-interrupted? ibox) (interrupted!))
+      (let ((r (jolt-with-mutex (fc-mutex self)
+                 (unless (fc-open? self)
+                   (throw-jvm 'java.nio.channels.AsynchronousCloseException jolt-nil))
+                 (let ((fd (fc-native-of self)))
+                   (and (fc-poll-ready? fd (if read? fc-POLLIN fc-POLLOUT))
+                        (fc-stream-now fd read? bv (if read? n (min n fc-stream-write-now-max))))))))
+        (or r
+            (begin
+              (when (guard (_ (#t #t)) (jolt-thread-sleep-ms ms) #f) (interrupted!))
+              (wait (min 50 (* ms 2)))))))))
 (define (fc-stream-await self kind bv step)
   (let ((op (car step)) (p (cdr step)) (ibox (current-interrupt-box)))
     (define (forget!)

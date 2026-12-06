@@ -4359,6 +4359,8 @@
 ;; over Chez ports. After io.ss (extends its slurp/__close/reader-jhost?) and
 ;; natives-array.ss (the byte-array <-> bytevector bridge).
 (load "host/chez/java/io-streams.ss")
+;; java.util.Scanner, reading through any Reader or InputStream above.
+(lazy-load "host/chez/java/scanner.ss")
 
 ;; zlib: the entry points java.util.zip binds (jolt_z_* in a built binary, see
 ;; host/chez/stub/jolt_zlib.h) and the z_stream they drive. Mechanism only; the

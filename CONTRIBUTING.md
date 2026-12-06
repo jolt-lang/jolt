@@ -41,14 +41,17 @@ GitHub's auto-generated "Source code (zip/tar.gz)" archives on the releases page
 do **not** contain submodules, so they can't run or build — clone the repo
 instead.
 
-`bin/jolt` needs a **threaded Chez Scheme 10.x** on `PATH` as `chez` or
-`chezscheme`; set `JOLT_CHEZ` to point at a specific one. `make` uses a Chez on
-`PATH` at or above its pinned version as-is, and provisions its own 10.4.1 only
-when nothing qualifies. It exports `JOLT_CHEZ` so both halves of a build agree —
-running `bin/jolt` by hand against a 9.x picks up whatever primitive that
-release predates (`variable flvector? is not bound`) — and, when provisioning
-did run, `JOLT_CC` too, so the standalone binary links with the same GCC that
-built Chez instead of whatever `cc` happens to resolve to.
+jolt runs on a threaded Chez Scheme 10.x that carries its kernel patches
+(`host/chez/chez-patches`). `make deps` builds the pinned 10.4.1 with them into
+`.cache/local`; a Chez on `PATH` is never used, since nothing says it is
+patched. `bin/jolt` takes `JOLT_CHEZ` when set, else the Chez that built the dev
+image (`target/dev/flat.chez`), else the one `make` provisioned. `make` exports
+`JOLT_CHEZ` so both halves of a build agree, and `JOLT_CC`, so the standalone
+binary links with the compiler that built Chez. An explicit `CHEZ=` without the
+patches (Homebrew's, a distro's) still runs jolt, with the degradations
+`ci/apply-chez-patches.sh` lists. The gates that test a patch report and pass on
+it, unless `JOLT_REQUIRE_LOCKFREE_CHEZ=1` says the kernel must be patched, as CI
+does.
 
 `make build` provisions [Chez Scheme](https://cisco.github.io/ChezScheme/) and a
 C compiler locally through [Makes](https://github.com/makeplus/makes), then
@@ -66,14 +69,15 @@ analyzer/IR/backend (`jolt-core/jolt/*.clj`), or the `clojure.core` overlay
 
 ```bash
 make remint                   # iterates host/chez/bootstrap.ss to a byte-fixpoint,
-                              # then cross-mints host/gambit/seed/ from the result
+                              # then checks the Gambit seed still mints from it
 ```
 
 A change that is not followed by `make remint` silently does nothing: the
 checked-in seed still carries the old code, and rebuilding the binary alone does
-not help. Both seeds travel together — `make gambitseedcheck` (in `make ci`)
-holds `host/gambit/seed/` to the same sources, so commit what `remint` wrote
-under both `host/chez/seed/` and `host/gambit/seed/`.
+not help. Commit what `remint` wrote under `host/chez/seed/`. The Gambit seed,
+`host/gambit/seed/`, is not tracked: the Gambit gates mint it from the Chez seed
+before they run, and `make gambitseedcheck` (in `make ci`) checks that it still
+mints on a machine without Gambit.
 
 That trap extends past `jolt-core/`. `ei-prelude-ns-files` in
 `host/chez/emit-image.ss` also compiles seven `stdlib/` namespaces into the seed
@@ -165,7 +169,8 @@ make gambitunbound            # gate: every Scheme global the boot references is
 make gambitvars               # gate: every var the boot interns is bound
 make gambitstatics            # gate: every Class/member and (new Class) the seed emits resolves
 make gambittwins              # gate: every call-position macro has an eval twin (grep only)
-make gambitseed               # re-mint host/gambit/seed/ (runs on Chez, after a seed change)
+make gambitseed               # mint host/gambit/seed/ for running a gsi script by hand
+                              # (runs on Chez; the gates mint it themselves)
 make gambitweb                # => target/gambit/jolt-web.js, the browser bundle
 make gambitweb PROFILE=repl   # a smaller bundle (see Build profiles below)
 make gambitprofile            # gate: reduced profile runs, excluded features report
@@ -267,6 +272,7 @@ make test                     # the full gate
 make corpus                   # conformance corpus vs the JVM-sourced spec
 make unit                     # host-specific unit cases
 make selfhost                 # bootstrap fixpoint (rebuild == checked-in seed)
+                              # JOLT_SELFHOST_BASE=origin/main: rebuild from main's seed, as CI does on a PR
 make smoke                    # bin/jolt CLI smoke
 make errorreport              # what a failing program PRINTS, pinned per case
 make sci                      # load borkdude/sci's source through jolt (compat stress)

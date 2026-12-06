@@ -16,6 +16,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   when the filesystem closes. Directory listings come out in the JDK's
   order.
 
+- **`java.util.Scanner`.** Over a String, an InputStream (System/in), a
+  Reader (`*in*` included), a File or a Path, with an optional charset. It
+  covers next/hasNext with or without a pattern, nextLine, the
+  nextInt/Long/Short/Byte/BigInteger readers with a radix, nextDouble,
+  nextFloat, nextBigDecimal, nextBoolean, useDelimiter, useRadix,
+  findInLine, skip, match, tokens and close. Numbers use the JDK's US-locale
+  grammar (sign, `,` grouping), and a wrong-shaped token throws
+  InputMismatchException without being consumed. Over a stream it reads only
+  as far as the next token or line needs, so an interactive stdin loop
+  answers each line as it arrives.
+
 - **A prebuilt for aarch64 Linux.** Releases now ship
   `jolt-<version>-aarch64-linux.tar.gz`, built in manylinux2014 on an arm64
   runner like the x86_64 one, and the install script picks it on an arm64
@@ -49,6 +60,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A blocked FIFO or socket channel read can be interrupted on a stock Chez.**
+  A jolt built against an unpatched Chez (Homebrew's, a distro's) read a
+  FileChannel or byte channel on a FIFO or socket through a port, and an
+  interrupt or a close from another thread never ended a read that was
+  waiting. It now waits by polling, as `FileChannel.lock` does there, and ends
+  with `ClosedByInterruptException` or `AsynchronousCloseException` as on the
+  JDK; the calls that seek are "Illegal seek", as on a patched build.
 - **Anonymous fns are named in samples and traces.** The sampler reported
   an anonymous fn as `jfn$clojure.core/mapv$0` with no file. It is now named
   as Clojure demunges its class, `clojure.core/mapv/fn--0`, with its def's

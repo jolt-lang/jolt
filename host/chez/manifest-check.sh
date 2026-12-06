@@ -158,7 +158,7 @@ fi
 # in the minted seed is exactly this mistake. The fix is to define the host fn
 # before the load point that reads it, not to move the reference.
 bad_static=$(grep -ohE 'host-static-(call|ref) "[a-z][a-z0-9]*(\.[a-z0-9-]+)+" "[^"]+"' \
-  host/chez/seed/image.ss host/chez/seed/prelude.ss host/gambit/seed/image.ss 2>/dev/null \
+  host/chez/seed/image.ss host/chez/seed/prelude.ss 2>/dev/null \
   | LC_ALL=C sort -u)
 if [ -n "$bad_static" ]; then
   echo "  FAIL: the seed reads a namespace-qualified var as a class static —"
