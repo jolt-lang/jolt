@@ -13,6 +13,8 @@
 (import (chezscheme))
 
 (load "host/chez/run-gate-harness.ss")
+(when (equal? (getenv "JOLT_TRACE") "1")
+  (jolt-enable-trace!))
 ;; The loader + install source roots, so a row's (require 'stdlib.ns) resolves the
 ;; .clj overlay from source exactly like jolt — without this, a require of a ns
 ;; whose NATIVE vars exist (e.g. clojure.core.async) silently no-ops via the

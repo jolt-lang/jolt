@@ -1699,41 +1699,56 @@
         (ok "stack parity: fn-head recur is O(1) stack over 50k iterations"
             (< (- fnrec-bytes base) 65536))
         ;; Under a 64m stack limit, non-tail recursion of 4M frames must complete
-        ;; on Tier-0 (matching compiled Chez ~8 bytes/frame).
-        (dynamic-wind
-          (lambda () (jolt-stack-limit-set! (* 64 1024 1024)))
-          (lambda ()
-            (let ((r4m (jolt-compile-eval
-                         "(do (defn t0-depth-4m [n] (if (zero? n) 0 (inc (t0-depth-4m (dec n)))))
-                              (t0-depth-4m 4000000))"
-                         "user")))
-              (ok "stack parity: (f 4000000) completes under JOLT_STACK_LIMIT=64m"
-                  (eqv? r4m 4000000)))
-            (let ((trace-ok
-                   (jolt-compile-eval
-                     "(do (defn t0-runaway-probe [x] (inc (t0-runaway-probe x)))
-                          (try (t0-runaway-probe 1) :returned
-                               (catch StackOverflowError e
-                                 (boolean (some #(.contains (.getClassName %) \"t0_runaway_probe\")
-                                                (.getStackTrace e))))))"
-                     "user")))
-              (ok "stack parity: runaway StackOverflowError trace names recursing Tier-0 fn"
-                  (eq? trace-ok #t)))
-            ;; jolt-69 review regression: a returned named Tier-0 fn must NEVER
-            ;; appear in a later anonymous StackOverflowError trace.
-            (let ((innocent-trace
-                   (jolt-compile-eval
-                     "(do (defn t0-innocent-named [] 1)
-                          (def t0-so-box (atom nil))
-                          (reset! t0-so-box (fn [x] (inc (@t0-so-box x))))
-                          (t0-innocent-named)
-                          (try (@t0-so-box 1)
-                               (catch StackOverflowError e
-                                 (mapv #(.getClassName %) (take 3 (.getStackTrace e))))))"
-                     "user")))
-              (ok "stack parity: returned named fn cannot haunt anonymous StackOverflowError"
-                  (equal? "[]" (jolt-pr-str innocent-trace)))))
-          (lambda () (jolt-stack-limit-set! saved-lim))))))
+        ;; on Tier-0 across all four canonical recursion shapes (f, g, h, k) in
+        ;; both untraced and traced modes.
+        (let ((set-tf! (var-deref "jolt.backend-scheme" "set-trace-frames!")))
+          (dynamic-wind
+            (lambda () (jolt-stack-limit-set! (* 64 1024 1024)))
+            (lambda ()
+              (for-each
+                (lambda (mode)
+                  (let ((tr? (car mode))
+                        (tag (cdr mode)))
+                    (dynamic-wind
+                      (lambda () (set-tf! tr?))
+                      (lambda ()
+                        (let ((res (jolt-compile-eval
+                                     "(do (defn t0-depth-f [n] (if (zero? n) 0 (inc (t0-depth-f (dec n)))))
+                                          (defn t0-depth-g [n] (if (zero? n) 0 (+ 1 (t0-depth-g (- n 1)))))
+                                          (defn t0-depth-h [n] (if (zero? n) 0 (+ (t0-depth-h (dec n)) 1)))
+                                          (defn t0-depth-k [n] (if (zero? n) 0 (let [r (t0-depth-k (dec n))] (inc r))))
+                                          [(t0-depth-f 4000000) (t0-depth-g 4000000)
+                                           (t0-depth-h 4000000) (t0-depth-k 4000000)])"
+                                     "user")))
+                          (ok (string-append "stack parity (" tag "): f/g/h/k all complete at 4M under 64m")
+                              (equal? "[4000000 4000000 4000000 4000000]" (jolt-pr-str res)))))
+                      (lambda () (set-tf! #f)))))
+                '((#f . "untraced") (#t . "traced")))
+              (let ((trace-ok
+                     (jolt-compile-eval
+                       "(do (defn t0-runaway-probe [x] (inc (t0-runaway-probe x)))
+                            (try (t0-runaway-probe 1) :returned
+                                 (catch StackOverflowError e
+                                   (boolean (some #(.contains (.getClassName %) \"t0_runaway_probe\")
+                                                  (.getStackTrace e))))))"
+                       "user")))
+                (ok "stack parity: runaway StackOverflowError trace names recursing Tier-0 fn"
+                    (eq? trace-ok #t)))
+              ;; jolt-69 review regression: a returned named Tier-0 fn must NEVER
+              ;; appear in a later anonymous StackOverflowError trace.
+              (let ((innocent-trace
+                     (jolt-compile-eval
+                       "(do (defn t0-innocent-named [] 1)
+                            (def t0-so-box (atom nil))
+                            (reset! t0-so-box (fn [x] (inc (@t0-so-box x))))
+                            (t0-innocent-named)
+                            (try (@t0-so-box 1)
+                                 (catch StackOverflowError e
+                                   (mapv #(.getClassName %) (take 3 (.getStackTrace e))))))"
+                       "user")))
+                (ok "stack parity: returned named fn cannot haunt anonymous StackOverflowError"
+                    (equal? "[]" (jolt-pr-str innocent-trace)))))
+            (lambda () (jolt-stack-limit-set! saved-lim)))))))
 
   ;; --- Tier-0 stack traces, fn class/arity naming, and traced mode (jolt-70) ---
   (check-same-error "jolt-70: named local fn ArityException matches compiled"
@@ -1760,8 +1775,23 @@
         (ok "jolt-70: duplicate-key error leaks no base-fn/t0- frame"
             (and (not (string-contains? bt "base-fn"))
                  (not (string-contains? bt "t0-")))))
+      ;; Untraced self-recursion stack trace is deterministic across repeated calls
+      ;; (no global-tick sampling drift).
+      (let ((counts (jolt-compile-eval
+                      "(do (defn t0-det-rec [n]
+                             (if (zero? n)
+                               (throw (ex-info \"det\" {}))
+                               (inc (t0-det-rec (dec n)))))
+                           (mapv (fn [_]
+                                   (try (t0-det-rec 30)
+                                        (catch Throwable e (count (.getStackTrace e)))))
+                                 (range 6)))"
+                      "user")))
+        (ok "jolt-70: untraced self-recursion .getStackTrace count is deterministic [31 x 6]"
+            (equal? "[31 31 31 31 31 31]" (jolt-pr-str counts))))
       ;; Traced mode (set-trace-frames! #t): Tier-0 executes without punting,
-      ;; recovers erased tail chains, and restores vreg 2 across try/catch.
+      ;; recovers erased tail chains, handles fn-level recur, preserves frames on
+      ;; coercions / hinted params, matches (class f) for anon/letfn, and restores vreg 2.
       (let ((set-tf! (var-deref "jolt.backend-scheme" "set-trace-frames!")))
         (t0-stats-reset!)
         (dynamic-wind
@@ -1786,9 +1816,57 @@
                                    (mapv #(.getClassName %) (.getStackTrace e)))))
                           (t0-ct-caller))"
                      "user"))
+                  (recur-sum
+                   (jolt-compile-eval
+                     "(do (defn t0-tr-sum [n acc]
+                            (if (zero? n) acc (recur (dec n) (+ acc n))))
+                          (t0-tr-sum 10 0))"
+                     "user"))
+                  (recur-throw
+                   (jolt-compile-eval
+                     "(do (defn t0-tr-rc-leaf [] (/ 1 0))
+                          (defn t0-tr-rc-loop [n]
+                            (if (zero? n)
+                              (t0-tr-rc-leaf)
+                              (let [x (+ n 1)] (recur (dec n)))))
+                          (try (t0-tr-rc-loop 5)
+                               (catch ArithmeticException e
+                                 (mapv #(.getClassName %) (.getStackTrace e)))))"
+                     "user"))
+                  (coerce-frames
+                   (jolt-compile-eval
+                     "(do (defn t0-tr-long [] (inc (long \"x\")))
+                          (defn t0-tr-dbl [] (inc (double \"x\")))
+                          (defn t0-tr-int [] (inc (int \"x\")))
+                          (defn t0-tr-darith [x] (+ 1.0 ^double x))
+                          (defn t0-tr-hinted [^long x] (+ x 1))
+                          (defn t0-tr-go [] (+ 1 (t0-tr-hinted \"a\")))
+                          (let [st (fn [f]
+                                     (try (f) []
+                                          (catch Throwable e
+                                            (mapv #(.getClassName %) (.getStackTrace e)))))]
+                            [(st t0-tr-long)
+                             (st t0-tr-dbl)
+                             (st t0-tr-int)
+                             (st #(t0-tr-darith \"x\"))
+                             (st t0-tr-go)]))"
+                     "user"))
+                  (anon-letfn-match
+                   (jolt-compile-eval
+                     "(do (defn t0-tr-hof []
+                            (let [f (fn [] (throw (ex-info \"anon\" {})))]
+                              [(.getName (class f))
+                               (try (f) (catch Throwable e (.getClassName (first (.getStackTrace e)))))]))
+                          (defn t0-tr-letfn []
+                            (letfn [(a [] (b))
+                                    (b [] (throw (ex-info \"lf\" {})))]
+                              [(.getName (class b))
+                               (try (a) (catch Throwable e (.getClassName (first (.getStackTrace e)))))]))
+                          [(t0-tr-hof) (t0-tr-letfn)])"
+                     "user"))
                   (s (jolt-tier0-stats)))
               (ok "jolt-70: traced mode executes on Tier-0 with zero trace-frames punts"
-                  (and (>= (stat-ref s 'executed) 2)
+                  (and (>= (stat-ref s 'executed) 6)
                        (= 0 (reason-count s 'trace-frames))))
               (ok "jolt-70: traced mode recovers tail-call chain (leaf -> mid -> top)"
                   (let ((rendered (jolt-pr-str tail-frames)))
@@ -1798,7 +1876,31 @@
               (ok "jolt-70: traced mode caught throw cannot haunt subsequent host fault"
                   (let ((rendered (jolt-pr-str catch-clean)))
                     (and (string-contains? rendered "t0_ct_caller")
-                         (not (string-contains? rendered "t0_ct_thrower")))))))
+                         (not (string-contains? rendered "t0_ct_thrower")))))
+              (ok "jolt-70: traced mode fn-level recur succeeds without sw-slot corruption"
+                  (eqv? recur-sum 55))
+              (ok "jolt-70: traced mode fn-level recur with let preserves caller and leaf frames"
+                  (let ((rendered (jolt-pr-str recur-throw)))
+                    (and (string-contains? rendered "t0_tr_rc_leaf")
+                         (string-contains? rendered "t0_tr_rc_loop"))))
+              (ok "jolt-70: traced mode coerce/cast and hinted params preserve enclosing frames"
+                  (let ((rendered (jolt-pr-str coerce-frames)))
+                    (and (string-contains? rendered "t0_tr_long")
+                         (string-contains? rendered "t0_tr_dbl")
+                         (string-contains? rendered "t0_tr_int")
+                         (string-contains? rendered "t0_tr_darith")
+                         (string-contains? rendered "t0_tr_hinted")
+                         (string-contains? rendered "t0_tr_go"))))
+              (ok "jolt-70: traced mode anon fn and letfn stack frame classes match (class f)"
+                  (let* ((hof-pair (pvec-nth-d anon-letfn-match 0 jolt-nil))
+                         (lf-pair  (pvec-nth-d anon-letfn-match 1 jolt-nil))
+                         (hof-cls  (pvec-nth-d hof-pair 0 ""))
+                         (hof-st   (pvec-nth-d hof-pair 1 ""))
+                         (lf-cls   (pvec-nth-d lf-pair 0 ""))
+                         (lf-st    (pvec-nth-d lf-pair 1 "")))
+                    (and (string=? hof-cls hof-st)
+                         (string=? lf-cls lf-st)
+                         (string-contains? lf-st "$b__"))))))
           (lambda () (set-tf! #f))))))
 
   ;; --- Census strict-ok-match? contract checks ---

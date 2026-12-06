@@ -116,7 +116,7 @@ JOLT-TARGETS-NEEDING-DEPS := \
   aotcacheperf aotcachesmoke aotfingerprint asynctimer buildlibsmoke buildsmoke reprobuildsmoke profilebuildsmoke embeddedresources \
   aotcachepathsmoke aotcachesourcepathsmoke aotcachestarfilesmoke compilepathsmoke contagion corpus cts dcerefs depssmoke depsunit devboot \
   readscaling vecscaling pipescaling chunkscaling printscaling pmoverhead complexity ioscaling hotscaling applyscaling zipmemory lazyscaling \
-  devbootsmoke devirt directlink linkedrace mintgate ffi fibers fiberspoll fieldjoin fieldnum fieldread flarr fnform emitstable formcache deferredfn tier0seam tier0 tier0census tier0corpus tier0unit tier0parity expandpreempt poolshape coreproc grenadine \
+  devbootsmoke devirt directlink linkedrace mintgate ffi fibers fiberspoll fieldjoin fieldnum fieldread flarr fnform emitstable formcache deferredfn tier0seam tier0 tier0census tier0corpus tier0corpustraced tier0unit tier0unittraced tier0parity expandpreempt poolshape coreproc grenadine \
   gateboot gatebootsmoke gosm hasheq httpsfetch infer inferscaling inline inline-body guardedinline specialize specializeratio irvalidate statlayout \
   jolt jolt-debug jolt-release joltsmoke libconformance libperf mandelbrot-num mathfl mvnhttp defmetacells staticsite gcpolicy stacklimit lazyretain \
   deadhost recordshadow emittedheads mirrordrift mirrordrift-regen regexdfacheck regexdfacheck-regen regexdfa regexanchor regexanchorprims regexanchorcheck regexsyntax regexbacktrack \
@@ -1706,10 +1706,20 @@ tier0census:
 tier0corpus:
 	@JOLT_TIER0=1 JOLT_TRACE=0 $(CHEZ) --script host/chez/run-corpus.ss
 
+# Full corpus conformance gate under Tier-0 in traced mode (JOLT_TIER0=1 JOLT_TRACE=1),
+# verifying both the corpus pass floor and the Tier-0 punt census with tracing enabled.
+tier0corpustraced:
+	@JOLT_TIER0=1 JOLT_TRACE=1 $(CHEZ) --script host/chez/run-corpus.ss
+
 # Full unit conformance gate under Tier-0 (JOLT_TIER0=1 JOLT_TRACE=0),
 # verifying both the unit suite and the Tier-0 punt census.
 tier0unit:
 	@JOLT_TIER0=1 JOLT_TRACE=0 $(CHEZ) --script host/chez/run-unit.ss
+
+# Full unit conformance gate under Tier-0 in traced mode (JOLT_TIER0=1 JOLT_TRACE=1),
+# verifying both the unit suite and the Tier-0 punt census with tracing enabled.
+tier0unittraced:
+	@JOLT_TIER0=1 JOLT_TRACE=1 $(CHEZ) --script host/chez/run-unit.ss
 
 # Representative clojure-test-suite slice for Tier-0 parity across control flow,
 # functions, collections, protocols/records/hierarchies, exceptions, interop,

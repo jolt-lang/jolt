@@ -17,6 +17,8 @@
 (import (chezscheme))
 
 (load "host/chez/run-gate-harness.ss")
+(when (equal? (getenv "JOLT_TRACE") "1")
+  (jolt-enable-trace!))
 (load "host/chez/gate-private-tmpdir.ss")
 
 (define (slurp path)
