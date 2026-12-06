@@ -146,6 +146,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Date, UUID or Float compiles instead of failing with "unsupported quoted
   form".
 
+- **A `cond` in a native region answers its catch-all clause's value.** A
+  `cond` ending in `true x` or `:else x` expands to `(if true x (cond))`, and
+  the unreachable `nil` of `(cond)` made the whole `cond` nil-typed, so
+  `(native [^double x] (cond (< x 0.0) 1.0 :else 3.0))` answered `nil` for
+  every input. A test that is a literal `true` or a keyword now takes the then
+  branch without analyzing the else, so such a `cond` answers like plain
+  Clojure, and `:else` no longer fails to compile as a non-boolean test. A
+  `cond` or `when` with no catch-all still answers `nil`, as before.
+
 ### Performance
 
 - **Reloading a file reuses each form's compiled code.** A form compiled on

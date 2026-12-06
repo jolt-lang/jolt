@@ -138,12 +138,19 @@
                       " (every non-nil, non-false value is truthy in Clojure)")))
     t))
 
+;; A literal true or keyword test can only take the then branch. cond's
+;; catch-all clause (`true x` or `:else x`) expands to (if true x (cond)), and
+;; analyzing that unreachable nil else would make the whole cond nil-typed.
+(defn- always-true-test? [c] (or (true? c) (keyword? c)))
+
 (defn- analyze-if [env [_ c t e :as form] tail]
   (when-not (<= 3 (count form) 4) (fail form "if takes a test, a then and an optional else"))
-  (let [c (analyze-test env c form)
-        t (analyze env t tail)
-        e (if (= 4 (count form)) (analyze env e tail) (node :const :unit form :val nil))]
-    (node :if (unify-branches form t e) form :test c :then t :else e)))
+  (if (always-true-test? c)
+    (analyze env t tail)
+    (let [c (analyze-test env c form)
+          t (analyze env t tail)
+          e (if (= 4 (count form)) (analyze env e tail) (node :const :unit form :val nil))]
+      (node :if (unify-branches form t e) form :test c :then t :else e))))
 
 (defn- analyze-loop [env [_ bv & body :as form]]
   (let [loop-id (next-id)
