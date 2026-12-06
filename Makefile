@@ -383,7 +383,9 @@ gate-status:
 	 fi; \
 	 echo "GATED: $$(sed -n 's/^gate: //p' '$(GATE-RECEIPT)') gate passed on this exact tree"
 
-# Self-host fixpoint: bootstrap.ss rebuild == checked-in seed.
+# Self-host fixpoint: bootstrap.ss rebuild == checked-in seed. With
+# JOLT_SELFHOST_BASE=<commit> (CI, on a PR) the rebuild starts from that
+# commit's seed and iterates to its fixpoint (host/chez/selfcheck.sh says why).
 selfhost:
 	@sh host/chez/selfcheck.sh
 
