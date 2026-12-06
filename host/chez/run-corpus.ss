@@ -1,6 +1,6 @@
 ;; run-corpus.ss — the standing correctness gate.
 ;;
-;; Loads the checked-in seed (host/chez/seed/{prelude,image}.ss) + the spine,
+;; Loads the minted seed (host/chez/seed/{prelude,image}.ss) + the spine,
 ;; reads test/chez/corpus.edn, and for each row evaluates :actual and
 ;; :expected through jolt-compile-eval and compares by value-equality (jolt=). The
 ;; corpus :expected is JVM-sourced (test/conformance/regen-corpus.clj), so this
