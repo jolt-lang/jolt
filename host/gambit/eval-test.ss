@@ -505,6 +505,34 @@
        "[\"precision=7 roundingMode=HALF_EVEN\" true 3 java.math.MathContext]")
 (check "(try (java.math.MathContext. -1) (catch IllegalArgumentException e (ex-message e)))" "\"Digits < 0\"")
 
+;; delay: single-threaded here, but forced once and cached like the JVM's
+(check "(let [n (atom 0) d (delay (swap! n inc) :v)] [(delay? d) (realized? d) @d @d (force d) (realized? d) @n])"
+       "[true false :v :v :v true 1]")
+(check "(let [d (delay (throw (ex-info \"boom\" {})))] [(try @d (catch Exception e (ex-message e))) (try @d (catch Exception e (ex-message e)))])"
+       "[\"boom\" \"boom\"]")
+(check "(clojure.string/replace (pr-str (delay 1)) #\"0x[0-9a-f]+\" \"0x\")" "\"#object[clojure.lang.Delay 0x {:status :pending, :val nil}]\"")
+(check "(let [d (delay 1)] @d (clojure.string/replace (pr-str d) #\"0x[0-9a-f]+\" \"0x\"))" "\"#object[clojure.lang.Delay 0x {:status :ready, :val 1}]\"")
+(check "(force 5)" "5")
+
+;; require of a namespace the image already holds: aliases and refers, loads
+;; nothing. One it does not hold says it cannot be loaded here.
+(check "(do (require '[clojure.string :as s]) (s/upper-case \"ab\"))" "\"AB\"")
+(check "(do (require '[clojure.set :refer [union]]) (union #{1} #{2}))" "#{1 2}")
+(check "(do (use 'clojure.walk) (keywordize-keys {\"a\" 1}))" "{:a 1}")
+(check "(try (require 'no.such.lib) (catch Exception e (ex-message e)))"
+       "\"Could not locate no.such.lib: this target loads no source at runtime\"")
+
+;; the array primitives the back end emits for a hinted aget report the absent
+;; capability instead of an unbound Scheme global
+(check "(try ((fn [^ints a] (aget a 0)) nil) (catch Exception e (ex-message e)))"
+       "\"clojure.core/aget is unsupported on the gambit target: arrays are not wired up on this target (java/natives-array.ss)\"")
+
+;; the boxed numbers' bounds and parsers, as Chez registers them
+(check "[Long/MAX_VALUE Long/MIN_VALUE Integer/MAX_VALUE Integer/MIN_VALUE]"
+       "[9223372036854775807 -9223372036854775808 2147483647 -2147483648]")
+(check "[(Integer/parseInt \"42\") (Integer/parseInt \"ff\" 16) (Integer/valueOf \"-7\")]" "[42 255 -7]")
+(check "(try (Integer/parseInt \"3000000000\") (catch NumberFormatException e :nfe))" ":nfe")
+
 (printf "eval-test: ~a failure(s)\n" failures)
 (if (= failures 0)
     (begin (display "eval-test: PASS — jolt compiles and evaluates on native gsi\n") (exit 0))
