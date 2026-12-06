@@ -96,54 +96,89 @@
 (define (val-pr-str v)
   (guard (_ (#t "<unprintable>")) (jolt-pr-str v)))
 
-;; Recursive canonical representation: preserves every value's exact class and
-;; normalized pr-str while sorting entries of unordered hash/array maps and hash
-;; sets at any nesting depth so concurrent insertion order never flakes.
-(define (canonical-val-repr v)
-  (let ((cls (val-class-name v)))
-    (cond
-      ((and (pmap? v)
-            (or (string=? cls "clojure.lang.PersistentArrayMap")
-                (string=? cls "clojure.lang.PersistentHashMap")))
-       (string-append cls "{"
-         (apply string-append
-           (list-sort string<?
-             (pmap-fold v
-               (lambda (k val acc)
-                 (cons (string-append (canonical-val-repr k) "=>" (canonical-val-repr val) ",")
-                       acc))
-               '())))
-         "}"))
-      ((and (pset? v) (string=? cls "clojure.lang.PersistentHashSet"))
-       (string-append cls "#{"
-         (apply string-append
-           (list-sort string<?
-             (pset-fold v
-               (lambda (elem acc)
-                 (cons (string-append (canonical-val-repr elem) ",") acc))
-               '())))
-         "}"))
-      ((pvec? v)
-       (let ((n (pvec-count v)))
-         (let loop ((i 0) (parts '()))
-           (if (< i n)
-               (loop (+ i 1)
-                     (cons (string-append (canonical-val-repr (pvec-nth-d v i jolt-nil)) ",")
-                           parts))
-               (string-append cls "[" (apply string-append (reverse parts)) "]")))))
-      (else
-       (string-append cls ":" (normalize-id-hashes (val-pr-str v)))))))
+;; Recursive canonical representation: preserves every value's exact class,
+;; metadata, and element order across vectors, seqs, and PersistentArrayMap,
+;; while sorting entries only of genuinely unordered PersistentHashMap and
+;; PersistentHashSet at any nesting depth.
+(define (canonical-val-repr* v depth)
+  (let* ((cls (val-class-name v))
+         (m (guard (_ (#t jolt-nil)) (jolt-meta v)))
+         (meta-prefix
+          (if (or (jolt-nil? m) (<= depth 0))
+              ""
+              (string-append "^" (canonical-val-repr* m (- depth 1)) " ")))
+         (body
+          (cond
+            ((<= depth 0)
+             (string-append cls ":" (normalize-id-hashes (val-pr-str v))))
+            ((and (pmap? v) (string=? cls "clojure.lang.PersistentHashMap"))
+             (string-append cls "{"
+               (apply string-append
+                 (list-sort string<?
+                   (pmap-fold v
+                     (lambda (k val acc)
+                       (cons (string-append (canonical-val-repr* k (- depth 1))
+                                            "=>"
+                                            (canonical-val-repr* val (- depth 1))
+                                            ",")
+                             acc))
+                     '())))
+               "}"))
+            ((and (pmap? v) (string=? cls "clojure.lang.PersistentArrayMap"))
+             (string-append cls "{"
+               (apply string-append
+                 (reverse
+                   (pmap-fold-fwd v
+                     (lambda (k val acc)
+                       (cons (string-append (canonical-val-repr* k (- depth 1))
+                                            "=>"
+                                            (canonical-val-repr* val (- depth 1))
+                                            ",")
+                             acc))
+                     '())))
+               "}"))
+            ((and (pset? v) (string=? cls "clojure.lang.PersistentHashSet"))
+             (string-append cls "#{"
+               (apply string-append
+                 (list-sort string<?
+                   (pset-fold v
+                     (lambda (elem acc)
+                       (cons (string-append (canonical-val-repr* elem (- depth 1)) ",") acc))
+                     '())))
+               "}"))
+            ((pvec? v)
+             (let ((n (pvec-count v)))
+               (let loop ((i 0) (parts '()))
+                 (if (< i n)
+                     (loop (+ i 1)
+                           (cons (string-append (canonical-val-repr* (pvec-nth-d v i jolt-nil) (- depth 1)) ",")
+                                 parts))
+                     (string-append cls "[" (apply string-append (reverse parts)) "]")))))
+            ((or (jolt-seq? v) (jolt-lazyseq? v))
+             (guard (_ (#t (string-append cls ":" (normalize-id-hashes (val-pr-str v)))))
+               (let loop ((s (jolt-seq v)) (parts '()) (n 0))
+                 (if (or (jolt-nil? s) (>= n 4096))
+                     (string-append cls "(" (apply string-append (reverse parts)) ")")
+                     (loop (jolt-next s)
+                           (cons (string-append (canonical-val-repr* (jolt-first s) (- depth 1)) ",")
+                                 parts)
+                           (+ n 1))))))
+            (else
+             (string-append cls ":" (normalize-id-hashes (val-pr-str v)))))))
+    (string-append meta-prefix body)))
 
-;; Strict value parity: checks class name, normalized pr-str (falling back to
-;; recursive canonical-val-repr only when unordered map/set iteration order
-;; differs, while preserving exact classes and element representations),
-;; and jolt= (treating NaN==NaN).
+(define (canonical-val-repr v)
+  (canonical-val-repr* v 32))
+
+;; Strict value parity: checks class name, jolt= (treating NaN==NaN; a throwing
+;; jolt= is a mismatch, never a match), and recursive canonical-val-repr
+;; (which always checks nested element classes, metadata, and exact array-map /
+;; sequential order, sorting only unordered hash maps/sets).
 (define (strict-ok-match? va ca sa vb cb sb)
   (and (equal? ca cb)
        (or (and (flonum? va) (flonum? vb) (flnan? va) (flnan? vb))
-           (guard (_ (#t #t)) (jolt= va vb)))
-       (or (equal? (normalize-id-hashes sa) (normalize-id-hashes sb))
-           (equal? (canonical-val-repr va) (canonical-val-repr vb)))))
+           (guard (_ (#t #f)) (jolt= va vb)))
+       (equal? (canonical-val-repr va) (canonical-val-repr vb))))
 
 ;; Evaluate SRC in both compiled mode (JOLT_TIER0=0) and Tier-0 mode (JOLT_TIER0=1),
 ;; asserting identical jolt=, class, and pr-str results AND that Tier-0 actually
@@ -1487,6 +1522,26 @@
              (t0-perc \"s\")
              (t0-perc nil)])])")
 
+  ;; --- Census strict-ok-match? contract checks ---
+  (let ((am1 (jolt-compile-eval "(array-map :a 1 :b 2)" "user"))
+        (am2 (jolt-compile-eval "(array-map :b 2 :a 1)" "user"))
+        (v-dbl (jolt-compile-eval "[(double 1.0)]" "user"))
+        (v-flt (jolt-compile-eval "[(float 1.0)]" "user"))
+        (m1 (jolt-compile-eval "(with-meta [1] {:a 1})" "user"))
+        (m2 (jolt-compile-eval "(with-meta [1] {:a 2})" "user"))
+        (m0 (jolt-compile-eval "[1]" "user")))
+    (ok "strict-ok-match?: PersistentArrayMap key order is significant"
+        (not (strict-ok-match? am1 (val-class-name am1) (val-pr-str am1)
+                               am2 (val-class-name am2) (val-pr-str am2))))
+    (ok "strict-ok-match?: nested Float vs Double class differs even when pr-str matches"
+        (not (strict-ok-match? v-dbl (val-class-name v-dbl) (val-pr-str v-dbl)
+                               v-flt (val-class-name v-flt) (val-pr-str v-flt))))
+    (ok "strict-ok-match?: metadata differences are detected"
+        (and (not (strict-ok-match? m1 (val-class-name m1) (val-pr-str m1)
+                                    m2 (val-class-name m2) (val-pr-str m2)))
+             (not (strict-ok-match? m1 (val-class-name m1) (val-pr-str m1)
+                                    m0 (val-class-name m0) (val-pr-str m0))))))
+
   (printf "tier0: ~a checks, ~a failure(s)\n" total fails)
   (unless (= fails 0) (exit 1)))
 
@@ -1510,35 +1565,101 @@
                   "future-cancelled? after cancel"))
       h))
   ;; Known out-of-scope Tier-0 divergences (tracked by follow-up pellets).
-  ;; Any divergence NOT listed here fails `--strict`.
+  ;; Keyed by label -> (expected-normalized-t0 . expected-normalized-cmp) so any
+  ;; regression that changes a row's actual Tier-0 or compiled result still
+  ;; fails `--strict`.
   (define known-t0-divergences
     (let ((h (make-hashtable string-hash string=?)))
       (for-each
-        (lambda (l) (hashtable-set! h l #t))
+        (lambda (entry) (hashtable-set! h (car entry) (cdr entry)))
         '(;; fn names / class naming (owned by jolt-70)
-          "fixed extra args"
-          "fixed missing args"
-          "fixed zero of one"
-          "through apply"
-          "variadic below min"
-          "multi-arity no match"
-          "multi-arity variadic below min"
-          "destructured extra throws"
-          "seq on fn"
+          ("fixed extra args"
+           "ERR clojure.lang.ArityException | Wrong number of args (2) passed to: fn"
+           . "ERR clojure.lang.ArityException | Wrong number of args (2) passed to: user/eval1688470759/fn--1401065588")
+          ("fixed missing args"
+           "ERR clojure.lang.ArityException | Wrong number of args (1) passed to: fn"
+           . "ERR clojure.lang.ArityException | Wrong number of args (1) passed to: user/eval1688470759/fn--1401065588")
+          ("fixed zero of one"
+           "ERR clojure.lang.ArityException | Wrong number of args (0) passed to: fn"
+           . "ERR clojure.lang.ArityException | Wrong number of args (0) passed to: user/eval1688470759/fn--1401065588")
+          ("through apply"
+           "ERR clojure.lang.ArityException | Wrong number of args (2) passed to: fn"
+           . "ERR clojure.lang.ArityException | Wrong number of args (2) passed to: user/eval1688470759/fn--1954190986")
+          ("variadic below min"
+           "ERR clojure.lang.ArityException | Wrong number of args (0) passed to: fn"
+           . "ERR clojure.lang.ArityException | Wrong number of args (0) passed to: user/eval1688470759/fn--1401065588")
+          ("multi-arity no match"
+           "ERR clojure.lang.ArityException | Wrong number of args (3) passed to: fn"
+           . "ERR clojure.lang.ArityException | Wrong number of args (3) passed to: user/eval1688470759/fn--1401065588")
+          ("multi-arity variadic below min"
+           "ERR clojure.lang.ArityException | Wrong number of args (0) passed to: fn"
+           . "ERR clojure.lang.ArityException | Wrong number of args (0) passed to: user/eval1688470759/fn--1401065588")
+          ("destructured extra throws"
+           "ERR clojure.lang.ArityException | Wrong number of args (2) passed to: fn"
+           . "ERR clojure.lang.ArityException | Wrong number of args (2) passed to: user/eval1688470759/fn--1401065588")
+          ("seq on fn"
+           "ERR java.lang.IllegalArgumentException | Don't know how to create ISeq from: clojure.lang.AFunction$fn__0"
+           . "ERR java.lang.IllegalArgumentException | Don't know how to create ISeq from: user$eval1688470759$fn__1632328894")
           ;; locals clearing at last use (owned by jolt-69)
-          "and sees its captured locals cleared"
-          "each capture goes at its own last use"
-          "a capture a nested fn closes over goes at its last use too"
-          ;; fn-in-attr-map registration (fn-form-registry / jolt-67)
-          "a fn literal in an attr-map is registered, so a macro can splice it out of the var meta"
+          ("and sees its captured locals cleared"
+           "clojure.lang.PersistentVector | [boom2 boom2 false]"
+           . "clojure.lang.PersistentVector | [boom2 (:locals-cleared) true]")
+          ("each capture goes at its own last use"
+           "clojure.lang.PersistentVector | [:caught (:a :b)]"
+           . "clojure.lang.PersistentVector | [:caught (nil :b)]")
+          ("a capture a nested fn closes over goes at its last use too"
+           "clojure.lang.PersistentVector | [:caught (x x)]"
+           . "clojure.lang.PersistentVector | [:caught (nil nil)]")
+          ;; fn-in-attr-map registration (fn-form-registry, owned by jolt-78)
+          ("a fn literal in an attr-map is registered, so a macro can splice it out of the var meta"
+           "ERR clojure.lang.ExceptionInfo | Cannot compile this value into code: #object[clojure.lang.AFunction$fn__0 0xHEX \"clojure.lang.AFunction$fn__0@HEX\"]. A macro put a live value in the form it returned, and this one cannot be rebuilt as code. It is a fn the runtime built rather than one written as a literal in a namespace, or a host object with no reader syntax. Return a form that BUILDS the value instead of the value itself, or store it in a var and splice the var."
+           . "java.lang.Long | 7")
           ;; ->Eduction reference identity equality (jolt= compares by identity)
-          "->Eduction"
+          ("->Eduction"
+           "clojure.core.Eduction | #object[clojure.core.Eduction 0xHEX clojure.core.Eduction@HEX]"
+           . "clojure.core.Eduction | #object[clojure.core.Eduction 0xHEX clojure.core.Eduction@HEX]")
           ;; Pre-existing guarded-inlining bug on ^double/^long return-tagged fns (jolt-77):
           ;; Tier-0 matches corpus :expected, compiled with guarded-inlining ON drops return hint.
-          "a call to a fn whose arglist is tagged ^long answers a primitive long"
-          "a fn with ^double on its arglist and Math/floor of a long are primitive doubles"
-          "a vector of arglists types the call before and after the var's metadata is read"))
+          ("a call to a fn whose arglist is tagged ^long answers a primitive long"
+           "clojure.lang.PersistentVector | [/ by zero / by zero Divide by zero]"
+           . "clojure.lang.PersistentVector | [Divide by zero Divide by zero Divide by zero]")
+          ("a fn with ^double on its arglist and Math/floor of a long are primitive doubles"
+           "clojure.lang.PersistentVector | [Infinity Infinity]"
+           . "ERR java.lang.ArithmeticException | Divide by zero")
+          ("a vector of arglists types the call before and after the var's metadata is read"
+           "clojure.lang.PersistentVector | [##Inf ##Inf ##Inf]"
+           . "ERR java.lang.ArithmeticException | Divide by zero")))
       h))
+  ;; Two multi-threaded rows whose PersistentArrayMap key order depends on
+  ;; thread scheduling (corpus.edn:8562 CyclicBarrier frequencies, :9847
+  ;; initCause under pmap). Allowlisted only when both sides are `ok`, `jolt=`,
+  ;; and match one of the exact valid key-order permutations.
+  (define scheduling-ordered-rows
+    (let ((h (make-hashtable string-hash string=?)))
+      (hashtable-set! h "a barrier is reusable across rounds"
+        '("clojure.lang.PersistentVector | [{0 2, 1 2, 2 2} 0 false]"
+          "clojure.lang.PersistentVector | [{0 2, 2 2, 1 2} 0 false]"
+          "clojure.lang.PersistentVector | [{1 2, 0 2, 2 2} 0 false]"
+          "clojure.lang.PersistentVector | [{1 2, 2 2, 0 2} 0 false]"
+          "clojure.lang.PersistentVector | [{2 2, 0 2, 1 2} 0 false]"
+          "clojure.lang.PersistentVector | [{2 2, 1 2, 0 2} 0 false]"))
+      (hashtable-set! h "initCause from eight threads at once: exactly one sets the cause"
+        '("clojure.lang.PersistentArrayMap | {:ok 1, :ise 7}"
+          "clojure.lang.PersistentArrayMap | {:ise 7, :ok 1}"))
+      h))
+  (define (expected-divergence? label got cmp got-str cmp-str)
+    (let ((rec (hashtable-ref known-t0-divergences label #f)))
+      (if rec
+          (and (string=? (normalize-id-hashes got-str) (car rec))
+               (string=? (normalize-id-hashes cmp-str) (cdr rec)))
+          (let ((perms (hashtable-ref scheduling-ordered-rows label #f)))
+            (and perms
+                 (eq? (car got) 'ok)
+                 (eq? (car cmp) 'ok)
+                 (guard (_ (#t #f)) (jolt= (cadr got) (cadr cmp)))
+                 (member got-str perms)
+                 (member cmp-str perms)
+                 #t)))))
 
   (define (capture-eval src)
     (guard (e (#t (let* ((u (jolt-unwrap-throw e))
@@ -1623,19 +1744,21 @@
               (unless (hashtable-ref skip-blocking label #f)
                 (set! cases-run (+ cases-run 1))
                 (zj-reset!)
-                (set-guarded-inline-flag! #f)
+                ;; Match CLI defaults (guarded inlining enabled, tracing off) on both sides.
+                (set-guarded-inline-flag! #t)
                 (let* ((before-exec (stat-ref (jolt-tier0-stats) 'executed))
                        (got (with-tier0 "1" (lambda () (capture-eval av-src))))
                        (after-exec (stat-ref (jolt-tier0-stats) 'executed)))
                   (when (> after-exec before-exec)
                     (zj-reset!)
-                    ;; Match CLI compiled path (guarded inlining enabled, tracing off).
                     (set-guarded-inline-flag! #t)
                     (let ((cmp (with-tier0 "0" (lambda () (capture-eval av-src)))))
                       (unless (results-match? got cmp)
-                        (let ((entry (list label (if throws? 'throws 'value)
-                                           (fmt-result got) (fmt-result cmp))))
-                          (if (hashtable-ref known-t0-divergences label #f)
+                        (let* ((got-str (fmt-result got))
+                               (cmp-str (fmt-result cmp))
+                               (entry (list label (if throws? 'throws 'value)
+                                            got-str cmp-str)))
+                          (if (expected-divergence? label got cmp got-str cmp-str)
                               (set! expected-diverged (cons entry expected-diverged))
                               (set! unexpected-diverged (cons entry unexpected-diverged))))))))))
             (loop (+ i stride)))))
@@ -1646,7 +1769,12 @@
            (pun (stat-ref s 'punted))
            (pct (if (> att 0) (inexact->exact (round (* 100.0 (/ exe att)))) 0))
            (by-reason (list-sort (lambda (a b) (> (cdr a) (cdr b))) (stat-ref s 'by-reason)))
-           (by-op     (list-sort (lambda (a b) (> (cdr a) (cdr b))) (stat-ref s 'by-op))))
+           (by-op     (list-sort (lambda (a b) (> (cdr a) (cdr b))) (stat-ref s 'by-op)))
+           (allowed-ops '(ffi-layout ffi-fn ffi-callable native-region host
+                          let-values inline-guard proto-guard))
+           (unexpected-ops (filter (lambda (p) (not (memq (car p) allowed-ops))) by-op))
+           (vacuous? (or (<= att 0) (< (* exe 2) att)))
+           (strict-fail? #f))
       (printf "tier0-census: cases=~a forms=~a executed=~a (~a%) punted=~a\n"
               cases-run att exe pct pun)
       (printf "  by-reason:")
@@ -1659,14 +1787,30 @@
               (+ (length expected-diverged) (length unexpected-diverged))
               (length expected-diverged)
               (length unexpected-diverged))
-      (when (and (member "--strict" args) (not (null? unexpected-diverged)))
-        (printf "FAIL: ~a unexpected corpus case(s) diverged under Tier-0:\n"
-                (length unexpected-diverged))
+      (unless (null? expected-diverged)
+        (printf "  expected divergences (~a):\n" (length expected-diverged))
         (for-each (lambda (d)
-                    (printf "  [~a] (~a)\n    t0:  ~a\n    cmp: ~a\n"
+                    (printf "    [~a] (~a)\n      t0:  ~a\n      cmp: ~a\n"
                             (car d) (cadr d) (caddr d) (cadddr d)))
-                  (reverse unexpected-diverged))
-        (exit 1)))))
+                  (reverse expected-diverged)))
+      (when (member "--strict" args)
+        (when vacuous?
+          (set! strict-fail? #t)
+          (printf "FAIL: vacuous Tier-0 execution (~a/~a forms)\n" exe att))
+        (when (pair? unexpected-ops)
+          (set! strict-fail? #t)
+          (printf "FAIL: unexpected punted op(s):")
+          (for-each (lambda (p) (printf " ~a=~a" (car p) (cdr p))) unexpected-ops)
+          (newline))
+        (when (not (null? unexpected-diverged))
+          (set! strict-fail? #t)
+          (printf "FAIL: ~a unexpected corpus case(s) diverged under Tier-0:\n"
+                  (length unexpected-diverged))
+          (for-each (lambda (d)
+                      (printf "  [~a] (~a)\n    t0:  ~a\n    cmp: ~a\n"
+                              (car d) (cadr d) (caddr d) (cadddr d)))
+                    (reverse unexpected-diverged)))
+        (when strict-fail? (exit 1))))))
 
 (if census-mode?
     (run-corpus-census!)
