@@ -1,8 +1,9 @@
 # jolt — Clojure on Chez Scheme. Single substrate, no Janet.
 #
-# bin/jolt runs jolt directly off the checked-in seed (host/chez/seed/).
-# `make build` builds the standalone binary, `make test` is the full gate, and
-# `make remint` rebuilds the seed after a source change.
+# bin/jolt runs jolt directly off the bootstrap seed (host/chez/seed/), which
+# `make seed` mints from the pinned stage0 (host/chez/stage0.lock) and re-mints
+# when its sources change. `make build` builds the standalone binary, `make test`
+# is the full gate, and `make remint` re-mints the seed on demand.
 
 R := https://github.com/makeplus/makes
 M ?= .cache/makes
@@ -125,7 +126,7 @@ JOLT-TARGETS-NEEDING-DEPS := \
   threadsafety maskedacquire ioerrno values wp ci
 
 # Only mark PHONY targets for names that have file system conflicts:
-.PHONY: nsaudit fuzz fuzzcheck kondocheck build install test ci mirlib bionic-ci ci-shard ci-shard-list gate-run-test gate-run-ci gate-run-bionic-ci gate-run-ci-shard gate-status hooks attributioncheck noticecheck monitormodel \
+.PHONY: seed nsaudit fuzz fuzzcheck kondocheck build install test ci mirlib bionic-ci ci-shard ci-shard-list gate-run-test gate-run-ci gate-run-bionic-ci gate-run-ci-shard gate-status hooks attributioncheck noticecheck monitormodel \
         gambitcheck gambitkernel gambiteval gambitseed gambitweb gambitprofile \
         gambitgen gambitgencheck gambitseedcheck gambit-seed-fresh gambitunbound gambitunbound-regen \
         gambitvars gambitvars-regen gambitstatics gambitstatics-regen gambittwins grenadinecheck \
@@ -188,6 +189,20 @@ CI-GATES := submodules values flonumprint recordinline corpus nsaudit unit docum
   certify gambitcheck gambitkernel gambitgencheck gambitseedcheck gambitboot gambiteval gambitunbound gambitvars gambitstatics gambittwins gambitprofile grenadinecheck fibers fiberspoll gosm asynctimer ticks interruptnest monitorescape windescape threadsafety maskedacquire ioerrno cas flow native nativesan nativebuild
 TEST-GATES := submodules selfhost ci
 
+# The bootstrap seed (host/chez/seed/) is generated, not tracked (#2110). A
+# checkout with none mints it from the pinned stage0 (host/chez/stage0.lock,
+# fetched into .cache/stage0/); one whose seed is older than its sources
+# re-mints it from that seed. seed/.stamp records the inputs it was minted from,
+# so this is a ~50 ms check when nothing changed. Every target that loads the
+# seed, directly or through bin/jolt, waits on it; SEED-FREE are the static
+# checks that read neither.
+seed: | submodules $(JOLT-CHEZ)
+	@sh host/chez/remint.sh --if-stale
+SEED-FREE := submodules seed remint shelloutcheck attributioncheck noticecheck readmecheck portcheck lockcheck
+SEED-USERS := $(filter-out $(SEED-FREE),$(sort $(JOLT-TARGETS-NEEDING-DEPS) $(CI-GATES) $(TEST-GATES) gambit-seed-fresh gambitseed \
+  bionic-ci census documented-record dynbench fibersbench fibersresidue fuzz fuzzcheck nativeemitgate regexanchorcheck-regen))
+$(SEED-USERS): | seed
+
 GATE-RECEIPT := target/gate-receipt
 
 # Every tracked and every untracked-but-not-ignored file, so adding a source file
@@ -246,10 +261,9 @@ endef
 test:
 	$(call run-gate,test,$(TEST-GATES))
 
-# CI gate: behavior only. The checked-in seed is a minted artifact (like a
-# lockfile) — it RUNS correctly on any Chez, but `selfhost` rebuilds it and a
-# different Chez version may emit byte-different (gensym/order) output, so the
-# byte-fixpoint is a dev-machine check, not a CI one (jolt-8479).
+# CI gate: behavior only, without selfhost (jolt-8479: it once compared a seed
+# minted on one Chez with a rebuild on another). The seed is now minted on the
+# Chez that runs the gate, so selfhost holds anywhere; `test` runs it.
 ci:
 	$(call run-gate,ci,$(CI-GATES))
 
@@ -383,9 +397,8 @@ gate-status:
 	 fi; \
 	 echo "GATED: $$(sed -n 's/^gate: //p' '$(GATE-RECEIPT)') gate passed on this exact tree"
 
-# Self-host fixpoint: bootstrap.ss rebuild == checked-in seed. With
-# JOLT_SELFHOST_BASE=<commit> (CI, on a PR) the rebuild starts from that
-# commit's seed and iterates to its fixpoint (host/chez/selfcheck.sh says why).
+# Self-host fixpoint: bootstrap.ss run from the pinned stage0 converges to the
+# seed the tree runs on (host/chez/selfcheck.sh says why from stage0).
 selfhost:
 	@sh host/chez/selfcheck.sh
 
@@ -2276,13 +2289,19 @@ gambitgencheck:
 
 # host/gambit/seed/ is generated, not tracked (#2110): gen-seed.ss mints it on
 # Chez from the Chez seed and the compiler sources. Every gate that boots or
-# reads it depends on gambit-seed-fresh, which mints it once per make run, so it
-# is never stale against the tree. Its inputs are most of host/chez plus the
-# seed, too many to list as file prerequisites without missing one. About 20 s,
-# and only when gambit is installed: the gates it feeds skip otherwise.
+# reads it depends on gambit-seed-fresh, which mints it when its stamp (the
+# Chez seed's stamp and bytes, and gen-seed.ss: host/chez/seed-lib.sh) differs
+# from the one it was minted under, so it is never stale against the tree. About
+# 20 s when it mints, and only when gambit is installed: the gates it feeds skip
+# otherwise.
 gambit-seed-fresh:
 	@if [ -x "$(GAMBIT_GSI)" ] || [ -x "$(GAMBIT_GSC)" ]; then \
-	  $(CHEZ) --script host/gambit/gen-seed.ss; \
+	  want=$$(sh -c '. host/chez/seed-lib.sh && seed_gambit_stamp') || exit 1; \
+	  if [ ! -f host/gambit/seed/prelude.ss ] || [ ! -f host/gambit/seed/image.ss ] \
+	     || [ "$$(cat host/gambit/seed/.stamp 2>/dev/null)" != "$$want" ]; then \
+	    rm -f host/gambit/seed/.stamp; \
+	    $(CHEZ) --script host/gambit/gen-seed.ss && printf '%s\n' "$$want" > host/gambit/seed/.stamp; \
+	  fi; \
 	fi
 
 # Gambit seed-mint gate: mint the gambit seed into a temp dir on Chez. Fails
@@ -2453,7 +2472,8 @@ gambitweb: gambit-seed-fresh
 gambitseed:
 	$(CHEZ) --script host/gambit/gen-seed.ss
 
-# Re-mint the seed after changing a seed source (reader/analyzer/backend/core).
+# Re-mint the seed now, from the current seed (or stage0 when there is none).
+# `make seed` already does this when the sources changed; this forces it.
 remint:
 	@sh host/chez/remint.sh
 

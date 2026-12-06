@@ -1,8 +1,9 @@
 #!/bin/sh
 # jolt — the pure-Chez jolt runtime. NO Janet.
 #
-# Compiles and evaluates jolt (Clojure) on Chez using the checked-in bootstrap
-# seed (host/chez/seed/). With only Chez installed it runs jolt end to end:
+# Compiles and evaluates jolt (Clojure) on Chez using the bootstrap seed
+# (host/chez/seed/, which `make seed` mints). With only Chez installed it runs
+# jolt end to end:
 #
 #   jolt -e "(+ 1 2)"             evaluate an expression
 #   jolt run -m app.core [args]   resolve deps.edn, run a namespace's -main
@@ -29,6 +30,12 @@ while [ -L "$target" ]; do
 done
 root="$(CDPATH= cd -- "$(dirname -- "$target")/.." && pwd)"
 export JOLT_PWD="${JOLT_PWD:-$PWD}"
+# The seed is generated, not tracked (#2110). Its absence would otherwise
+# surface as Chez failing to open a file several loads in.
+if [ ! -f "$root/host/chez/seed/prelude.ss" ] || [ ! -f "$root/host/chez/seed/image.ss" ]; then
+  echo "jolt: no bootstrap seed in $root/host/chez/seed; run \`make seed\` there first" >&2
+  exit 1
+fi
 # How jolt re-invokes itself (babashka.tasks/clojure in a task). An installed
 # jolt is on PATH and needs no help; this checkout is not.
 export JOLT_EXE="${JOLT_EXE:-$root/bin/jolt}"

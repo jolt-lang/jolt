@@ -58,6 +58,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `(sample! {:keep-frames true})` does it for the code loaded while sampling,
   and `JOLT_PROFILE=sample-frames` for a whole run. (#2122)
 
+### Changed
+
+- **The bootstrap seed is no longer tracked** (#2110). `host/chez/seed/` is
+  generated: `make seed` mints it from a pinned stage0 seed
+  (`host/chez/stage0.lock`, a URL and a sha256 per file, fetched once into
+  `.cache/stage0/`), and re-mints it when its sources change, so every make
+  target that loads it runs on the seed its sources produce. A fresh clone
+  runs `make seed` once before `bin/jolt`. `make selfhost` now rebuilds from
+  stage0 and requires the result to equal the seed in use. CI caches both
+  seeds keyed on their inputs. `tools/stage0-bump.sh` moves the pin when the
+  sources stop building from it.
+
 ### Fixed
 
 - **A blocked FIFO or socket channel read can be interrupted on a stock Chez.**

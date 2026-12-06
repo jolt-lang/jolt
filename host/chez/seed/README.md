@@ -1,6 +1,6 @@
 # Chez bootstrap seed
 
-These two files are the **bootstrap compiler** for jolt — the seed that makes
+This directory holds the **bootstrap compiler** for jolt, the seed that makes
 the build self-hosting:
 
 - `prelude.ss` — the `clojure.core` prelude (all tiers + clojure.string/walk/
@@ -8,18 +8,17 @@ the build self-hosting:
 - `image.ss` — the compiler image (`jolt.ir` + `jolt.analyzer` +
   `jolt.backend-scheme`) as Scheme `def-var!` forms.
 
-Both are **generated**, not hand-written. They are checked in because a fresh
-checkout must be able to build jolt-on-Chez using only Chez: `host/chez/bootstrap.ss`
-loads this seed, then rebuilds the prelude + image from the `.clj`/`.ss` sources via
-the on-Chez compiler (read → analyze → emit, all on Chez). The seed is a **joint
-byte-fixpoint**: rebuilding from an up-to-date seed reproduces it exactly.
-`make selfhost` (`host/chez/selfcheck.sh`) runs `host/chez/bootstrap.ss` and diffs
-the rebuilt artifacts against the checked-in seed.
+Both are **generated** and not tracked (#2110). `make seed` mints them:
+`host/chez/bootstrap.ss` loads a seed, then rebuilds the prelude + image from the
+`.clj`/`.ss` sources with the on-Chez compiler (read → analyze → emit, all on
+Chez), and is run again on its own output until a pass reproduces its input
+byte-for-byte. A checkout with no seed starts from the pinned **stage0** seed
+(`host/chez/stage0.lock`: a URL and the sha256 of each file, fetched once into
+`.cache/stage0/`); one with a seed starts from it. `.stamp` records a hash of
+the inputs the seed was minted from (`host/chez/seed-lib.sh` lists them), so
+`make seed` re-mints only when they change. Every make target that loads the
+seed runs `make seed` first.
 
-## Re-minting
-
-When the seed sources change (the core tiers, the compiler namespaces, the host
-contract, the reader, `emit-image.ss`), the seed drifts and `make selfhost`
-fails. Re-mint it by running `host/chez/bootstrap.ss` and writing the freshly
-rebuilt prelude/image back to `host/chez/seed/prelude.ss` /
-`host/chez/seed/image.ss`, then commit the refreshed files.
+`make selfhost` (`host/chez/selfcheck.sh`) rebuilds from stage0 and checks that
+the fixpoint equals the seed here. `make remint` re-mints now. When the sources
+can no longer be built from stage0, bump it with `tools/stage0-bump.sh`.

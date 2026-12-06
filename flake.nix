@@ -43,6 +43,40 @@
               )
             );
         });
+      # The stage0 seed host/chez/stage0.lock pins (#2110). The seed is not
+      # tracked and a Nix build has no network, so the build cannot fetch
+      # stage0 itself: these fixed-output fetches do, against the lock's own
+      # hashes, and the build mints the seed from them.
+      stage0Lock = builtins.listToAttrs (
+        map (m: {
+          name = builtins.elemAt m 0;
+          value = builtins.elemAt m 1;
+        }) (
+          builtins.filter (m: m != null) (
+            map (builtins.match "([A-Z0-9_]+)=(.*)") (
+              nixpkgs.lib.splitString "\n" (builtins.readFile ./host/chez/stage0.lock)
+            )
+          )
+        )
+      );
+      stage0 =
+        pkgs:
+        pkgs.linkFarm "jolt-stage0" [
+          {
+            name = "prelude.ss";
+            path = pkgs.fetchurl {
+              url = "${stage0Lock.STAGE0_URL}/prelude.ss";
+              sha256 = stage0Lock.STAGE0_PRELUDE_SHA256;
+            };
+          }
+          {
+            name = "image.ss";
+            path = pkgs.fetchurl {
+              url = "${stage0Lock.STAGE0_URL}/image.ss";
+              sha256 = stage0Lock.STAGE0_IMAGE_SHA256;
+            };
+          }
+        ];
       mkJolt =
         pkgs:
         let
@@ -83,6 +117,7 @@
 
           buildPhase = ''
             runHook preBuild
+            JOLT_CHEZ=scheme JOLT_STAGE0_DIR=${stage0 pkgs} sh host/chez/remint.sh --if-stale
             scheme --script host/chez/build-jolt.ss release target/release/jolt
             runHook postBuild
           '';

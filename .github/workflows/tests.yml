@@ -86,10 +86,27 @@ jobs:
           key: m2-${{ runner.os }}-${{ hashFiles('**/deps.edn', 'test/conformance/libs/manifest.edn') }}
           restore-keys: m2-${{ runner.os }}-
 
+      # The seeds are generated, not tracked (#2110): make mints the Chez seed
+      # from the pinned stage0, or re-mints a restored one whose sources moved,
+      # and the Gambit seed from it. Each carries a stamp of the inputs it was
+      # minted from, which make checks after a restore, so this key only has to
+      # cover those inputs, not match them exactly: a hit skips ~40 s of minting
+      # per shard, and a partial hit restores a seed one or two passes from the
+      # fixpoint instead of the stage0 several remints back.
+      - name: Seed cache
+        uses: actions/cache@v5
+        with:
+          path: |
+            host/chez/seed/*.ss
+            host/chez/seed/.stamp
+            host/gambit/seed
+          key: seed-${{ runner.os }}-${{ hashFiles('host/chez/**', 'jolt-core/**', 'stdlib/**', 'vendor/irregex/**', 'host/gambit/gen-seed.ss', '.github/actions/setup-chez/**', '!host/chez/seed/**') }}
+          restore-keys: seed-${{ runner.os }}-
+
       - name: Gate (shard ${{ matrix.shard }}/4)
-        # `make test` = the self-host byte-fixpoint (the rebuilt seed must equal
-        # the checked-in seed byte-for-byte — holds cross-platform on the pinned
-        # source-built Chez) + the behavior gates (`make ci`: corpus/unit/smoke/
+        # `make test` = the self-host byte-fixpoint (rebuilt from the pinned
+        # stage0, bootstrap.ss must converge to the seed the gates run on) +
+        # the behavior gates (`make ci`: corpus/unit/smoke/
         # buildsmoke/sci/certify). buildsmoke links a real binary (the source
         # build ships the kernel dev files).
         # -j overlaps the independent gates (ci is a plain dependency list);
@@ -106,11 +123,6 @@ jobs:
           # (ci/apply-chez-patches.sh); a kernel without them is a stale cache
           # or a patch that stopped applying, not a stock install to tolerate.
           JOLT_REQUIRE_LOCKFREE_CHEZ: "1"
-          # On a PR, selfhost rebuilds the seed starting from the base branch's
-          # seed rather than the PR's own, so a seed carrying code its sources
-          # don't emit can't rebuild to itself and pass (#2110). Empty on a push
-          # to main, which keeps the plain one-pass check.
-          JOLT_SELFHOST_BASE: ${{ github.event.pull_request.base.sha }}
         # TMPDIR on the runner's disk: from ubuntu-26.04, /tmp is a tmpfs with a
         # size limit, and the build gates' mktemp dirs (shakelocal keeps two
         # binaries per app until it exits) ran it out with EDQUOT.

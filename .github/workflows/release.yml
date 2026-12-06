@@ -398,9 +398,9 @@ jobs:
           # every smoke below runs the produced x86_64 binary via Rosetta 2.
           echo "JOLT_RUN_PREFIX=arch -x86_64" >> "$GITHUB_ENV"
 
-      # build-jolt compiles in a fresh Chez and cc-links; the checked-in seed is
-      # the compiler image, so no selfhost re-mint (that byte-fixpoint is a
-      # dev-machine check — see jolt-8479). `make jolt-release`, not `make jolt`.
+      # build-jolt compiles in a fresh Chez and cc-links; the seed (minted by
+      # `make seed` from the pinned stage0, #2110) is the compiler image. No
+      # selfhost check here: tests.yml runs it. `make jolt-release`, not `make jolt`.
       # JOLT_CROSS_TARGET is empty for native rows and the target machine for the cross
       # row (matrix.cross), which build-jolt.ss consumes with $JOLT_TARGET_PACK.
       - name: Build jolt (release)
