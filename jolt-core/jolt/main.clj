@@ -744,31 +744,68 @@
        (when-let [c (ex-cause e)]
          (str "\n" (or (repl-load-error c) (ex-message c) (pr-str c))))))
 
+(defn- watch-say [s]
+  (binding [*out* *err*] (println (str "jolt watch: " s)) (flush)))
+
+(defn- daemon! [f]
+  (doto (Thread. f) (.setDaemon true) (.start)))
+
+(defn- script-watcher
+  "A fn to call on each poll that runs SCRIPT (the file `jolt watch FILE` runs)
+  again, with ARGS, when its modification time has changed. It is no namespace
+  jolt.reload tracks. RUNNING is true while a run of it has not returned: a
+  script that blocks (a server's main) is not run again on top of itself."
+  [script args running]
+  (let [file (java.io.File. (file-arg script))
+        seen (atom (.lastModified file))
+        ;; the first run's namespace: the watch thread's own *ns* is
+        ;; clojure.core, where a script without an ns form would put its defs
+        script-ns *ns*
+        run (fn []
+              (try
+                (binding [*ns* script-ns
+                          *command-line-args* (seq (drop-end-of-options args))]
+                  (load-file (.getPath file)))
+                (watch-say (str "reloaded " script))
+                ;; run once per change, so a failure is reported once
+                (catch :default e (watch-say (watch-error-text e)))
+                (finally (reset! running false))))]
+    (fn []
+      (let [now (.lastModified file)]
+        (when (not= now @seen)
+          (reset! seen now)
+          (if (compare-and-set! running false true)
+            ;; on a thread of its own, so a run that blocks never stops the
+            ;; namespaces reloading
+            (daemon! run)
+            (watch-say (str script " is still running, so the edit was not run;"
+                            " restart to run it"))))))))
+
 (defn- start-watch!
   "Scan DIRS now, then from a daemon thread every INTERVAL ms reload what changed
-  since the scan before."
-  [dirs interval]
+  since the scan before, and call SCRIPT-POLL (a script-watcher) when given."
+  [dirs interval script-poll]
   (require 'jolt.reload)
   ((resolve 'jolt.reload/init) {:dirs dirs :output :quiet :no-unload (constantly true)})
   (let [reload (resolve 'jolt.reload/reload)
-        say (fn [s] (binding [*out* *err*] (println (str "jolt watch: " s)) (flush)))]
-    (doto (Thread.
-           (fn []
-             ;; A file that does not read fails every poll until it is fixed,
-             ;; so a failure is reported when it changes, not each time.
-             (loop [last-error nil]
-               (Thread/sleep interval)
-               (recur
-                (try
-                  (let [{:keys [loaded]} (reload {:log-fn nil})]
-                    (when (seq loaded) (say (str "reloaded " (str/join " " loaded))))
-                    nil)
-                  (catch :default e
-                    (let [text (watch-error-text e)]
-                      (when (not= text last-error) (say text))
-                      text)))))))
-      (.setDaemon true)
-      (.start))))
+        reload-once (fn [last-error]
+                      (try
+                        (let [{:keys [loaded]} (reload {:log-fn nil})]
+                          (when (seq loaded) (watch-say (str "reloaded " (str/join " " loaded))))
+                          nil)
+                        (catch :default e
+                          (let [text (watch-error-text e)]
+                            (when (not= text last-error) (watch-say text))
+                            text))))]
+    (daemon!
+     (fn []
+       ;; A file that does not read fails every poll until it is fixed, so a
+       ;; failure is reported when it changes, not each time.
+       (loop [last-error nil]
+         (Thread/sleep interval)
+         (let [error (reload-once last-error)]
+           (when script-poll (script-poll))
+           (recur error)))))))
 
 (defn- cmd-watch [more]
   (let [[interval more] (if (= "--interval" (first more))
@@ -779,16 +816,22 @@
         ;; a REPL starts without a project, as `jolt repl` does
         resolved (if (seq more)
                    (resolve-current)
-                   (try (resolve-current) (catch :default _ nil)))]
+                   (try (resolve-current) (catch :default _ nil)))
+        ;; the script's first run, on this thread, is under way
+        running (atom true)]
     (when resolved (apply-project! resolved))
-    (start-watch! (if resolved (watch-dirs resolved) []) interval)
+    (start-watch! (if resolved (watch-dirs resolved) []) interval
+                  (let [script (first more)]
+                    (when (and script (not (#{"-m" "-"} script)))
+                      (script-watcher script (rest more) running))))
     (cond
       (empty? more) (repl-session)
       :else
       (do (if (= "-m" (first more))
             (do (when-not (second more) (throw (ex-info "watch -m needs a namespace" {})))
                 (run-ns (second more) (drop 2 more)))
-            (run-script! (first more) (rest more) true))
+            (do (run-script! (first more) (rest more) true)
+                (reset! running false)))
           ;; The program returned, but what it started (a server, a window)
           ;; may still be running on other threads: keep reloading into it
           ;; until ^C.
@@ -1278,7 +1321,8 @@
      "                         run NS's -main or FILE, or with neither a REPL,"
      "                         and reload each project namespace whose source"
      "                         changes, with the ones that depend on it"
-     "                         (jolt.reload); polls every MS ms (default 500)"]]
+     "                         (jolt.reload), and FILE itself is run again when"
+     "                         it changes; polls every MS ms (default 500)"]]
    [nil
     ["  FILE [args]            the same, with `run` left out — so a file whose"
      "                         first line is `#!/usr/bin/env jolt` runs as an"
