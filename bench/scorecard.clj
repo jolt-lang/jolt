@@ -88,6 +88,7 @@
    "int-map-build" "long-keyed hash maps built by `into {}`, `assoc`, transient `assoc!` and `zipmap`, then a `get` of every key"
    "transient-builds" "`(reduce conj! (transient coll) v)` from a 32k vector into a vector, a map (from pairs) and a set"
    "transient-edits" "one replacement, one removal and two replacements through `transient`/`persistent!` on a 32k-entry map"
+   "cond-edits" "`cond->` map builders and threaded `assoc`/`update` chains from real call sites: literal and existing receivers, same-key updates of a vector or map"
    "string-hash" "`hash` of strings: a reused 2,048-string set, a reused 50k-string set, and strings hashed once"
    "sorted-ops" "sorted collections op by op: `get`/`contains?`/`find`, `dissoc`/`disj`, the first/disj queue loop, `seq`/`reduce`/`rseq`, `subseq`/`rsubseq`, `java.util.TreeMap`"
    "coll-ops" "hash map, hash set, vector and list op by op: `get`, assoc new/replace, `dissoc`, walk, `reduce-kv`, `=`/`hash`/`merge`, transient build, `nth`/`pop`/`subvec`, the cons list"
