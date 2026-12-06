@@ -10,7 +10,7 @@
                      form-bigdec-value? form-bigdec-value-source form-inst-value? form-inst-value-source
                      form-uuid-value? form-uuid-value-source]]
             [jolt.backend-scheme.names :refer [chez-str-lit munge-chars munge-name]]
-            [jolt.backend-scheme.session :refer [fresh-label]]
+            [jolt.backend-scheme.session :refer [fresh-label target]]
             [jolt.backend-scheme.hoist :refer [*cache-cells*]]
             [jolt.backend-scheme.literals
              :refer [*quote-pool* *quote-shared* emit-quoted quoted-same?]]))
@@ -46,7 +46,10 @@
 ;;
 ;; So core's literals register too. The seed prelude grows by their source forms;
 ;; that is the price, and it is paid once at mint rather than by every program.
-(defn fnsrc-system-ns? [ns] (nil? ns))
+;; Nothing registers on the gambit target: a registration only serves a Chez
+;; state image (Gambit's image-register-fn-form! is a no-op), and the rows and
+;; maker sites were ~9% of the gambit seed and of every web bundle.
+(defn fnsrc-system-ns? [ns] (or (nil? ns) (= :gambit (target))))
 ;; The globally unique letrec name for the next anon literal:
 ;; jfn$<ns>/<def>$<counter> (counter per top-level def); literals outside any
 ;; def use jfn$<ns>/$<counter>, with the counter per NAMESPACE for the life of

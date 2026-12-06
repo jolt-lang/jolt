@@ -14,19 +14,13 @@
 ;; forms, so the error surface tracks the code instead of a hand-kept list. A
 ;; dropped feature reports itself; it never fails as an unbound global.
 ;;
-;; Measured cost of each group in the js bundle (raw / gzipped, which is what a
-;; web server ships):
+;; Measured bundles (make gambitweb: declarations on, identifiers shortened),
+;; raw / gzipped, which is what a web server ships:
 ;;
-;;   regex      2.4 MB / 0.4 MB
-;;   compiler   2.9 MB / 0.5 MB
-;;   core       8.7 MB / 0.7 MB
-;;   ---------------------------
-;;   kernel    19.4 MB / 2.1 MB   floor: the Gambit runtime plus jolt's kernel
-;;   full      31.0 MB / 3.3 MB
+;;   full      48 MB / 7.0 MB
+;;   browser   39 MB / 5.7 MB   clojure.core, the compiler and regex only
 ;;
-;; The floor dominates, so profiles trade features for the last third of the
-;; bundle. Adding a group is worth it when it is separable AND measurable; a
-;; group worth kilobytes is churn.
+;; Gambit's own runtime is ~6 MB of that raw and no profile changes it.
 
 (groups
 
@@ -56,18 +50,64 @@
   (compiler
    "compiler"
    ("seed/image.ss"
-    "../chez/compile-eval.ss")))
+    "../chez/compile-eval.ss"))
+
+  ;; The native JSON parser and generator behind cheshire, data.json and
+  ;; jsonista. Nothing in the language itself reaches it.
+  (json
+   "json"
+   ("../chez/json.ss"))
+
+  ;; java.nio's ByteBuffer and the typed buffers.
+  (nio
+   "java.nio buffers"
+   ("../chez/java/byte-buffer.ss"))
+
+  ;; The groups below are parts of the seed rather than files (gen-boot.ss
+  ;; filters the minted forms). Leaving one out leaves its vars undefined.
+
+  ;; clojure.pprint, the largest library namespace in the seed. println does
+  ;; not need it: its write hook stays nil until pprint loads.
+  (pprint
+   "clojure.pprint"
+   (seed-ns "clojure.pprint"))
+
+  ;; doc, source, apropos, and clojure.main's REPL and error reporting. The
+  ;; browser REPL drives the compiler itself and prints errors its own way.
+  (repl-tools
+   "clojure.repl and clojure.main"
+   (seed-ns "clojure.repl" "clojure.main"))
+
+  ;; The compiler's optimizing passes and its success-type check. The runtime
+  ;; spine compiles with neither: it only inlines or infers under a build's
+  ;; direct linking or the CLI's guarded inlining, and without the check a call
+  ;; that can never succeed fails when it runs rather than when it compiles.
+  ;; Everything only these reach goes with them.
+  (optimizer
+   "compiler optimizer"
+   (seed-dead "jolt.passes/optimize-inline" "jolt.passes/optimize-inference"
+              "jolt.passes/optimize-guarded" "jolt.passes.inline/number-psites"
+              "jolt.passes.types/check-form" "jolt.passes.types/raise-check-errors!"))
+
+  ;; Docstrings, arglists and return tags for core vars, one call per var.
+  (docs
+   "core docstrings"
+   (seed-call "clojure.core" "attach-core-doc-meta!")))
 
 (profiles
 
   ;; Everything. What `make gambitcheck`, `gambitkernel` and `gambiteval` run
   ;; against, and the default for a bundle.
-  (full    (regex core compiler))
+  (full    (regex core compiler json nio pprint repl-tools optimizer docs))
 
   ;; The browser REPL: it must compile what a visitor types, and clojure.core is
   ;; the language, so both stay. Regex is the one feature a REPL demo can lose
   ;; and still be a REPL.
-  (repl    (core compiler))
+  (repl    (core compiler json nio pprint repl-tools optimizer docs))
+
+  ;; The site's REPL: the language and its compiler, nothing a library or a
+  ;; JVM program would bring. Regex stays: #"..." is syntax.
+  (browser (regex core compiler))
 
   ;; The floor, for measuring and for embedding: kernel only, no standard
   ;; library and no compiler.

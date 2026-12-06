@@ -2435,8 +2435,10 @@ gambittwins:
 # profile, and under -j two writers would race on it.
 gambitprofile: gambitboot gambit-seed-fresh
 	@if [ -x "$(GAMBIT_GSI)" ]; then \
-		$(CHEZ) --script host/gambit/gen-boot.ss repl; \
-		"$(GAMBIT_GSI)" host/gambit/profile-test.ss; \
+		$(CHEZ) --script host/gambit/gen-boot.ss repl && \
+		"$(GAMBIT_GSI)" host/gambit/profile-test.ss && \
+		$(CHEZ) --script host/gambit/gen-boot.ss browser && \
+		"$(GAMBIT_GSI)" host/gambit/browser-test.ss; \
 	else \
 		$(GAMBIT-SKIP); \
 	fi

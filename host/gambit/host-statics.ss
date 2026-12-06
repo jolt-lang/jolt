@@ -196,6 +196,20 @@
 ;; registered by compile-eval.ss at its load, into the same table.
 (register-class-statics! "Long"
   (list (cons "parseLong" (lambda (s . r) (parse-int-or-throw s (if (null? r) 10 (jnum->exact (car r))) "long")))))
+;; The boxed numbers' bounds, and Integer's parsers (host-static-methods.ss).
+(register-class-statics! "Long"
+  (list (cons "TYPE" "long")
+        (cons "MAX_VALUE" 9223372036854775807)
+        (cons "MIN_VALUE" -9223372036854775808)))
+(register-class-statics! "Integer"
+  (list (cons "TYPE" "int")
+        (cons "MAX_VALUE" 2147483647)
+        (cons "MIN_VALUE" -2147483648)
+        (cons "valueOf" (lambda (x . r)
+                          (if (number? x) x
+                              (parse-int-or-throw x (if (null? r) 10 (jnum->exact (car r))) "int"))))
+        (cons "parseInt" (lambda (x . r)
+                           (parse-int-or-throw x (if (null? r) 10 (jnum->exact (car r))) "int")))))
 ;; The statics in the JDK signature table (records-interop.ss), with Chez's
 ;; bodies (host-static-methods.ss, io.ss): the boxed numbers' and Character's
 ;; valueOf, Long/decode, String/valueOf, and java.util.UUID's factories.

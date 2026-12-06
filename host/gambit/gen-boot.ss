@@ -62,8 +62,20 @@
           ((memq (caar gs) kept-groups) (loop (cdr gs) acc))
           (else (loop (cdr gs) (cons (car gs) acc))))))
 
+;; A group is (name label FILES [(inert ...)]) or (name label SEED-SPEC). A seed
+;; spec names part of the minted seed instead of files: (seed-ns "ns" ...) for
+;; whole namespaces, (seed-call "ns" "name") for the top-level calls of one var
+;; (core's docstrings are one call per var), (seed-dead "ns/name" ...) for vars
+;; this profile never calls, which takes with them every seed def that only
+;; they reach. Those leave the seed itself, so they
+;; cost nothing to exclude and need no stubs: a var they would have defined is
+;; simply not there.
+(define (seed-group? g)
+  (and (pair? (caddr g)) (memq (car (caddr g)) '(seed-ns seed-call seed-dead))))
+(define (group-files g) (if (seed-group? g) '() (caddr g)))
+
 (define excluded-files
-  (apply append (map caddr excluded-groups)))
+  (apply append (map group-files excluded-groups)))
 
 ;; (inert name ...) after a group's files: constructors the seed calls while it
 ;; LOADS (a #"..." literal in a fn body is built when its def runs). A raising
@@ -117,11 +129,11 @@
   (let loop ((gs group-specs) (acc '()))
     (cond ((null? gs) acc)
           ((memq (caar gs) kept-groups)
-           (loop (cdr gs) (append (apply append (map file-core-names (caddar gs))) acc)))
+           (loop (cdr gs) (append (apply append (map file-core-names (group-files (car gs)))) acc)))
           (else (loop (cdr gs) acc)))))
 
 (define (missing-names-of group)
-  (let ((names (apply append (map file-core-names (caddr group)))))
+  (let ((names (apply append (map file-core-names (group-files group)))))
     ;; dedupe, and drop anything still provided elsewhere
     (let loop ((ns names) (seen '()) (acc '()))
       (cond ((null? ns) (reverse acc))
@@ -290,7 +302,7 @@
 ;; Inert names come first and always: the seed calls them, and the seed is no
 ;; part of kept-text.
 (define (scheme-degradations-of group)
-  (let loop ((fs (caddr group)) (acc (reverse (group-inert-names group))))
+  (let loop ((fs (group-files group)) (acc (reverse (group-inert-names group))))
     (if (null? fs)
         (reverse acc)
         (loop (cdr fs)
@@ -452,8 +464,191 @@
 (define (group-of-file path)
   (let loop ((gs excluded-groups))
     (cond ((null? gs) #f)
-          ((member path (caddr (car gs))) (car gs))
+          ((member path (group-files (car gs))) (car gs))
           (else (loop (cdr gs))))))
+
+;; ---- the seed, less the excluded seed groups -------------------------------
+;; The mint writes each top-level form inside a (guard (e (#t #f)) ...), so the
+;; separator splits it into forms exactly. A form belongs to the namespace of the
+;; first var it defines; a form that defines none (a defmethod, an extend) to the
+;; namespace before it, since the mint emits a namespace's forms together.
+(define seed-sep "(guard (e (#t #f))\n")
+
+(define (index-of text needle from)
+  (let ((tl (string-length text)))
+    (let loop ((i from))
+      (cond ((>= i tl) #f)
+            ((prefix-at? text i needle) i)
+            (else (loop (+ i 1)))))))
+
+(define (split-seed text)
+  ;; (head . forms), each form without its separator
+  (let ((first (index-of text seed-sep 0)))
+    (if (not first)
+        (cons text '())
+        (let loop ((i (+ first (string-length seed-sep))) (acc '()))
+          (let ((j (index-of text seed-sep i)))
+            (if j
+                (loop (+ j (string-length seed-sep)) (cons (substring text i j) acc))
+                (cons (substring text 0 first)
+                      (reverse (cons (substring text i (string-length text)) acc)))))))))
+
+(define (string-after text at)
+  ;; the text of the string literal whose opening quote is just before AT
+  (let ((tl (string-length text)))
+    (let loop ((j at))
+      (cond ((>= j tl) (substring text (min at tl) tl))
+            ((char=? (string-ref text j) #\") (substring text at j))
+            (else (loop (+ j 1)))))))
+
+(define (form-def-ns form)
+  (let ((a (index-of form "(def-var! \"" 0))
+        (b (index-of form "(def-var-with-meta! \"" 0)))
+    (cond ((and a (or (not b) (< a b))) (string-after form (+ a (string-length "(def-var! \""))))
+          (b (string-after form (+ b (string-length "(def-var-with-meta! \""))))
+          (else #f))))
+
+;; "ns/name" of the first var a form reads, for a form that defines none
+(define (form-first-call form)
+  (let ((a (index-of form "(var-deref \"" 0)))
+    (and a
+         (let* ((ns-at (+ a (string-length "(var-deref \"")))
+                (ns (string-after form ns-at))
+                (nm-at (+ ns-at (string-length ns) 3)))
+           (string-append ns "/" (string-after form nm-at))))))
+
+(define excluded-seed-specs
+  (map caddr (filter seed-group? excluded-groups)))
+(define dropped-namespaces
+  (apply append (map cdr (filter (lambda (sp) (eq? (car sp) 'seed-ns)) excluded-seed-specs))))
+(define dropped-calls
+  (map (lambda (sp) (string-append (cadr sp) "/" (caddr sp)))
+       (filter (lambda (sp) (eq? (car sp) 'seed-call)) excluded-seed-specs)))
+
+(define seed-forms-dropped 0)
+;; -> (head . kept forms), the seed-ns and seed-call groups applied
+(define (filter-seed-forms path)
+  (let ((parts (split-seed (file-text path))))
+    (let loop ((forms (cdr parts)) (ns #f) (acc '()))
+      (if (null? forms)
+          (cons (car parts) (reverse acc))
+          (let* ((form (car forms))
+                 (def-ns (form-def-ns form))
+                 (ns (or def-ns ns)))
+            (if (or (and ns (member ns dropped-namespaces))
+                    (and (not def-ns) (member (form-first-call form) dropped-calls)))
+                (begin (set! seed-forms-dropped (+ seed-forms-dropped 1))
+                       (loop (cdr forms) ns acc))
+                (loop (cdr forms) ns (cons form acc))))))))
+
+;; ---- seed-dead: vars a profile never calls, and what only they reach -------
+;; A def is kept when any var it defines is reachable: from a var a prelude form
+;; or a booted host file names, or from a seed form that defines nothing (a
+;; defmethod, an extend), following the vars each kept def reads. The dead vars
+;; are taken out of every form's reads first, so whatever only they lead to is
+;; dropped. Each dead var is then bound to a raise naming the group.
+(define dead-vars
+  (apply append (map cdr (filter (lambda (sp) (eq? (car sp) 'seed-dead)) excluded-seed-specs))))
+(define (dead-var-group v)
+  (let loop ((gs (filter seed-group? excluded-groups)))
+    (cond ((null? gs) #f)
+          ((and (eq? (car (caddr (car gs))) 'seed-dead) (member v (cdr (caddr (car gs))))) (car gs))
+          (else (loop (cdr gs))))))
+
+;; every "ns/name" in TEXT that follows one of PREFIXES as two string literals
+(define (quoted-pairs text prefixes)
+  (let ((tl (string-length text)))
+    (let loop ((i 0) (acc '()))
+      (cond
+        ((>= i tl) acc)
+        ((let find ((ps prefixes))
+           (cond ((null? ps) #f) ((prefix-at? text i (car ps)) (car ps)) (else (find (cdr ps)))))
+         => (lambda (pfx)
+              (let* ((ns-at (+ i (string-length pfx)))
+                     (ns (string-after text ns-at))
+                     (sep (+ ns-at (string-length ns) 1)))
+                ;; the name must follow as " "name"
+                (if (and (< (+ sep 1) tl) (char=? (string-ref text sep) #\space)
+                         (char=? (string-ref text (+ sep 1)) #\"))
+                    (let ((nm (string-after text (+ sep 2))))
+                      (loop (+ sep 2 (string-length nm)) (cons (string-append ns "/" nm) acc)))
+                    (loop (+ i 1) acc)))))
+        (else (loop (+ i 1) acc))))))
+
+(define def-prefixes '("(def-var! \"" "(def-var-with-meta! \""))
+(define ref-prefixes '("(jolt-var \"" "(var-deref \"" "(jolt-symbol \""))
+
+(define (shake-forms prelude-forms image-forms host-text)
+  ;; -> image forms to keep
+  (let ((defs-by-var (make-hashtable string-hash string=?))
+        (live (make-hashtable string-hash string=?))
+        (info (map (lambda (f)
+                     (let ((d (quoted-pairs f def-prefixes)))
+                       (list d
+                             (filter (lambda (r) (not (or (member r d) (member r dead-vars))))
+                                     (quoted-pairs f ref-prefixes))
+                             f)))
+                   image-forms)))
+    (for-each (lambda (e) (for-each (lambda (v) (hashtable-update! defs-by-var v (lambda (l) (cons e l)) '()))
+                                    (car e)))
+              info)
+    (let ((stack '()))
+      (define (mark! v)
+        (when (and (not (hashtable-ref live v #f)) (not (member v dead-vars)))
+          (hashtable-set! live v #t)
+          (set! stack (cons v stack))))
+      (for-each (lambda (f) (for-each mark! (quoted-pairs f ref-prefixes))) prelude-forms)
+      (for-each mark! (quoted-pairs host-text '("\"")))
+      (for-each (lambda (e) (when (null? (car e)) (for-each mark! (cadr e)))) info)
+      (let drain ()
+        (unless (null? stack)
+          (let ((v (car stack)))
+            (set! stack (cdr stack))
+            (for-each (lambda (e) (for-each mark! (cadr e)))
+                      (hashtable-ref defs-by-var v '()))
+            (drain)))))
+    (let loop ((es info) (acc '()))
+      (cond ((null? es) (reverse acc))
+            ((and (pair? (car (car es)))
+                  (not (exists (lambda (v) (hashtable-ref live v #f)) (car (car es)))))
+             (set! seed-forms-dropped (+ seed-forms-dropped 1))
+             (loop (cdr es) acc))
+            (else (loop (cdr es) (cons (caddr (car es)) acc)))))))
+
+;; seed/prelude.ss -> seed/prelude-<profile>.ss for each seed file the groups
+;; change; ((path . new) ...)
+(define seed-renames
+  (if (null? excluded-seed-specs)
+      '()
+      (let* ((paths (filter (lambda (path) (and (seed-file? path) (not (member path excluded-files))))
+                            boot-include-paths))
+             (filtered (map filter-seed-forms paths))
+             (prelude (let ((e (assoc "seed/prelude.ss" (map cons paths filtered)))) (if e (cddr e) '())))
+             (shaken (map (lambda (path f)
+                            (if (and (pair? dead-vars) (string=? path "seed/image.ss"))
+                                (cons (car f) (shake-forms prelude (cdr f)
+                                                          ;; boot.ss and the entry file name vars too
+                                                          (string-append kept-text (file-text "boot.ss")
+                                                                         (file-text "repl-main.ss"))))
+                                f))
+                          paths filtered)))
+        (let loop ((ps paths) (fs shaken) (acc '()))
+          (cond
+            ((null? ps) (reverse acc))
+            ((= (length (cdr (car fs))) (length (cdr (split-seed (file-text (car ps))))))
+             (loop (cdr ps) (cdr fs) acc))
+            (else
+             (let* ((path (car ps))
+                    (new (string-append (substring path 0 (- (string-length path) 3))
+                                        "-" (symbol->string profile-name) ".ss"))
+                    (p (open-output-file (string-append "host/gambit/" new) 'replace)))
+               (put-string p (car (car fs)))
+               (for-each (lambda (f) (put-string p seed-sep) (put-string p f)) (cdr (car fs)))
+               (close-port p)
+               (loop (cdr ps) (cdr fs)
+                     (cons (list path new (- (length (cdr (split-seed (file-text path))))
+                                            (length (cdr (car fs)))))
+                           acc)))))))))
 
 (define dropped 0)
 (define stubbed '())
@@ -466,7 +661,12 @@
           (unless (memq (car g) stubbed)
             (set! stubbed (cons (car g) stubbed))
             (write-scheme-stubs g)))
-        (begin (put-string out l) (put-string out "\n"))))
+        (let ((r (and (include-line? l) (assoc (included-path l) seed-renames))))
+          (put-string out (if r
+                              (string-append "(##include \"" (cadr r) "\")  ;; seed groups dropped "
+                                             (number->string (caddr r)) " form(s)")
+                              l))
+          (put-string out "\n"))))
   boot-lines)
 
 ;; Core-var degradation goes last so it wins over anything an earlier file bound.
@@ -499,6 +699,19 @@
                 (put-string out (string-append "(profile-excluded! \"" n "\" \"" (cadr g) "\")\n"))))
           names)))
     excluded-groups))
+
+;; a dead var still answers, naming its group, if anything does call it
+(for-each
+  (lambda (v)
+    (let* ((slash (let loop ((i (- (string-length v) 1)))
+                    (if (char=? (string-ref v i) #\/) i (loop (- i 1)))))
+           (ns (substring v 0 slash)) (nm (substring v (+ slash 1) (string-length v)))
+           (g (dead-var-group v)))
+      (put-string out
+        (string-append "(def-var! \"" ns "\" \"" nm "\"\n"
+                       "  (lambda args (jolt-throw (jolt-host-throwable \"java.lang.UnsupportedOperationException\"\n"
+                       "    \"" v " is not in this build: the " (cadr g) " feature group was excluded\"))))\n"))))
+  dead-vars)
 
 (close-port out)
 
