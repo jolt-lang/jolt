@@ -1188,10 +1188,25 @@
                           (g [x] (f x))]
                     (g 41))
                   f])")
-  (check-same "letfn*: raw letfn* with anonymous self-referential fn and nested let in init"
-              "(letfn* [a (let [k 5] (fn [n] (if (zero? n) k (b (dec n)))))
+  (check-same "letfn*: raw letfn* with anonymous mutually recursive fns"
+              "(letfn* [a (fn [n] (if (zero? n) 5 (b (dec n))))
                        b (fn [n] (+ 1 (a n)))]
                  (a 4))")
+  (let* ((nested-src "(letfn* [a (let [k 5] (fn [n] (if (zero? n) k (b (dec n)))))
+                               b (fn [n] (+ 1 (a n)))]
+                        (a 4))")
+         (c-val (with-tier0 "0" (lambda () (jolt-compile-eval nested-src "user"))))
+         (s #f)
+         (t-val (with-tier0 "1" (lambda ()
+                                  (t0-stats-reset!)
+                                  (let ((r (jolt-compile-eval nested-src "user")))
+                                    (set! s (jolt-tier0-stats))
+                                    r)))))
+    (ok "letfn*: raw letfn* with non-fn (let) init punts and matches compiled value"
+        (and (equal? c-val 9)
+             (equal? t-val 9)
+             (= 0 (stat-ref s 'executed))
+             (= 1 (op-count s 'letrec)))))
 
   ;; --- :set-var (`set!`) ---
   (check-same "set-var: set! on user ^:dynamic var inside binding and nested binding restoration"
@@ -1384,6 +1399,48 @@
         (ok "punt side-effect freedom: whole form punted (0 executed, 1 punted)"
             (and (= 0 (stat-ref s 'executed)) (= 1 (stat-ref s 'punted))))
         (ok "punt side-effect freedom: recorded ffi-layout op punt" (= 1 (op-count s 'ffi-layout))))))
+
+  ;; --- Dead-branch :load-time-value parity (const-fold before hoist) ---
+  (check-same "dead-branch load-time-value does not run"
+    "(do (def t0-ltv-dead (atom [])) (when false (jolt.host/load-time-value (swap! t0-ltv-dead conj :x))) @t0-ltv-dead)")
+  (check-same "live-branch load-time-value runs once"
+    "(do (def t0-ltv-live (atom [])) (when true (jolt.host/load-time-value (swap! t0-ltv-live conj :x))) @t0-ltv-live)")
+
+  ;; --- letfn* / :letrec duplicate-var and non-fn init punt parity ---
+  (let ()
+    (define (run-cap src)
+      (guard (e (#t (cons 'err (jolt-pr-str (jolt-unwrap-throw e)))))
+        (cons 'ok (jolt-compile-eval src "user"))))
+    (let* ((dup-src "(letfn [(f [] 1) (f [] 2)] (f))")
+           (c-dup (with-tier0 "0" (lambda () (run-cap dup-src))))
+           (s-dup #f)
+           (t-dup (with-tier0 "1" (lambda ()
+                                    (t0-stats-reset!)
+                                    (let ((r (run-cap dup-src)))
+                                      (set! s-dup (jolt-tier0-stats))
+                                      r)))))
+      (ok "letfn duplicate binding punts and matches compiled error"
+          (and (eq? (car c-dup) 'err)
+               (eq? (car t-dup) 'err)
+               (string-contains? (cdr c-dup) "duplicate bound variable")
+               (string-contains? (cdr t-dup) "duplicate bound variable")
+               (= 0 (stat-ref s-dup 'executed))
+               (= 1 (op-count s-dup 'letrec)))))
+    (let* ((raw-src "(letfn* [b (fn [] a) a (b)] a)")
+           (c-raw (with-tier0 "0" (lambda () (run-cap raw-src))))
+           (s-raw #f)
+           (t-raw (with-tier0 "1" (lambda ()
+                                    (t0-stats-reset!)
+                                    (let ((r (run-cap raw-src)))
+                                      (set! s-raw (jolt-tier0-stats))
+                                      r)))))
+      (ok "raw letfn* non-fn init punts and matches compiled undefined-variable error"
+          (and (eq? (car c-raw) 'err)
+               (eq? (car t-raw) 'err)
+               (string-contains? (cdr c-raw) "attempt to reference undefined variable")
+               (string-contains? (cdr t-raw) "attempt to reference undefined variable")
+               (= 0 (stat-ref s-raw 'executed))
+               (= 1 (op-count s-raw 'letrec))))))
 
   (printf "tier0: ~a checks, ~a failure(s)\n" total fails)
   (unless (= fails 0) (exit 1)))

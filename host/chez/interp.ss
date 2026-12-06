@@ -1499,6 +1499,8 @@
 ;; Compile `:letrec` (`letfn*`): allocate one mutable box per binding up front
 ;; so mutually recursive closures capture the shared box references while
 ;; non-`:letrec` locals remain flat by-value captures. Mirrors Scheme `letrec*`.
+;; Punts on duplicate binding names or non-:fn initializers so Scheme `letrec*`
+;; enforces its exact duplicate-variable and undefined-variable errors.
 (define (t0-compile-letrec binds body-nd cctx env next-slot max-box recur-target tail?)
   (let ((n (if (pvec? binds) (pvec-count binds) 0)))
     (if (fxzero? n)
@@ -1506,11 +1508,19 @@
         (let* ((base next-slot)
                (end-slot (fx+ base n))
                (env*
-                (let loop ((i 0) (e env))
+                (let loop ((i 0) (e env) (seen '()))
                   (if (fx<? i n)
                       (let* ((b (pvec-nth-d binds i jolt-nil))
-                             (nm (pvec-nth-d b 0 jolt-nil)))
-                        (loop (fx+ i 1) (cons (cons nm (cons (fx+ base i) #t)) e)))
+                             (nm (pvec-nth-d b 0 jolt-nil))
+                             (init-nd (pvec-nth-d b 1 jolt-nil)))
+                        (unless (and (string? nm)
+                                     (not (member nm seen))
+                                     (pmap? init-nd)
+                                     (eq? (jolt-get init-nd t0-kw-op jolt-nil) t0-kw-fn))
+                          (t0-punt! cctx 'unsupported-op 'letrec))
+                        (loop (fx+ i 1)
+                              (cons (cons nm (cons (fx+ base i) #t)) e)
+                              (cons nm seen)))
                       e)))
                (inits (make-vector n)))
           (t0-bump-max! max-box end-slot)
@@ -2510,6 +2520,7 @@
 (define (t0-prescan node)
   (let ((has-source? #f)
         (has-consumer? #f)
+        (has-ltv? #f)
         (punt #f))
     (define (walk-vec v)
       (when (pvec? v)
@@ -2656,9 +2667,13 @@
                  (walk (jolt-get nd t0-kw-the-var jolt-nil))
                  (walk (jolt-get nd t0-kw-val jolt-nil)))
                 ((eq? op t0-kw-load-time-value)
+                 ;; Force passes (const-fold) whenever a :load-time-value appears
+                 ;; so a dead branch containing one is folded away before
+                 ;; t0-compile-load-time-value hoists it, matching compiled mode.
                  ;; ir-child-layout treats :load-time-value as a leaf (passes do
-                 ;; not walk its :expr), so preserve outer pass flags while still
-                 ;; scanning :expr for early punts.
+                 ;; not walk its :expr), so preserve numeric flags across :expr
+                 ;; while still scanning :expr for early punts.
+                 (set! has-ltv? #t)
                  (let ((s0 has-source?) (c0 has-consumer?))
                    (walk (jolt-get nd t0-kw-expr jolt-nil))
                    (set! has-source? s0)
@@ -2670,7 +2685,7 @@
                 (else
                  (set! punt (cons 'unsupported-op (t0-op->symbol op)))))))))
     (walk node)
-    (values punt (and has-source? has-consumer?))))
+    (values punt (or has-ltv? (and has-source? has-consumer?)))))
 
 ;; Run the pure dev passes (const-fold + numeric/annotate) matching compiled
 ;; mode's run-passes when the pre-scan found both a numeric/array kind source
