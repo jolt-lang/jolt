@@ -211,7 +211,8 @@
                        (record-method-dispatch ze "setSize" (list->cseq (list (zdirent-size de))))
                        (record-method-dispatch ze "setCompressedSize" (list->cseq (list (zdirent-csize de))))
                        (record-method-dispatch ze "setCrc" (list->cseq (list (zdirent-crc de))))
-                       (zipout-put-raw-entry! out (zout-of out) ze (zipdir-raw-bytes (zipfs-dir z) de)))
+                       (zipout-put-raw-entry! out (zout-of out) ze (zipdir-raw-bytes (zipfs-dir z) de)
+                                             (zdirent-flag de)))
                      (begin
                        (record-method-dispatch out "putNextEntry" (list->cseq (list ze)))
                        (when (eq? (zent-kind ent) 'file)
