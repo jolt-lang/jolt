@@ -9,6 +9,9 @@
 ;;     holds each entry once, newest first, past the short-list scan bound too
 ;;   - the def-ordinal stamps (rt.ss var-def-ordinals): first writer wins, per
 ;;     file, and a file's stamps say nothing about another file's
+;;   - the names these registries keep (rt.ss jolt-shared-string): one string
+;;     per callee, caller, fn literal namespace and def :file, however many
+;;     copies the loaded code carries
 ;;
 ;;   chez --script test/chez/load-tables-test.ss
 (import (chezscheme))
@@ -116,6 +119,39 @@
 (ok "callsite: the tail views registered once"
     (and (= 1 (length (jolt-callsite-tail-exits "lt.ns/caller")))
          (= 1 (length (jolt-callsite-tail-entries "lt.ns/callee")))))
+;; Two namespaces naming the same callee each carry their own copy of the
+;; string (a fasl shares constants only within a top-level form): what the tables
+;; keep is one string per name, whichever copy came first.
+(define (fresh s) (string-copy s))
+(jolt-register-callsite! (fresh "lt.ns/a") 1 (fresh "lt.ns/shared") #f)
+(jolt-register-callsite! (fresh "lt.ns/b") 2 (fresh "lt.ns/shared") #t)
+(jolt-register-callsite! (fresh "lt.ns/b") 5 (fresh "lt.ns/a") #f)
+(let ((a (car (jolt-callsite-callees "lt.ns/a" (jolt-unit-line 1))))
+      (b (car (jolt-callsite-callees "lt.ns/b" (jolt-unit-line 2)))))
+  (ok "callsite: one string per callee name" (eq? a b))
+  (ok "callsite: the fn-callees view shares it"
+      (eq? a (car (hashtable-ref jolt-fn-callees-table "lt.ns/a" '(#f)))))
+  (ok "callsite: the tail views share it"
+      (eq? a (cdar (jolt-callsite-tail-exits "lt.ns/b")))))
+(ok "callsite: a caller's name is shared with the same name as a callee"
+    (eq? (car (jolt-callsite-callees "lt.ns/b" (jolt-unit-line 5)))
+         (let-values (((ks vs) (hashtable-entries jolt-fn-callees-table)))
+           (find (lambda (k) (string=? k "lt.ns/a")) (vector->list ks)))))
+
+;; A fn literal's namespace, and a def's :file, the same way: each literal and
+;; each def's metadata is a constant of its own top-level form.
+(image-register-fn-form! "jfn$lt.share/f$0" #f (fresh "lt.share") '())
+(image-register-fn-form! "jfn$lt.share/g$0" #f (fresh "lt.share") '())
+(ok "fn-form: one string per namespace"
+    (eq? (vector-ref (hashtable-ref fn-form-tbl "jfn$lt.share/f$0" #f) 1)
+         (vector-ref (hashtable-ref fn-form-tbl "jfn$lt.share/g$0" #f) 1)))
+(define kw-file (keyword #f "file"))
+(def-var-with-meta! "lt.share" "v1" 1 (jolt-hash-map kw-file (fresh "lt/share.clj")))
+(def-var-with-meta! "lt.share" "v2" 2 (jolt-hash-map kw-file (fresh "lt/share.clj") (keyword #f "line") 7))
+(define (file-of name) (jolt-get (var-cell-meta (jolt-var "lt.share" name)) kw-file jolt-nil))
+(ok "def meta: one :file string per file" (eq? (file-of "v1") (file-of "v2")))
+(ok "def meta: the rest of the map is kept"
+    (equal? (jolt-get (var-cell-meta (jolt-var "lt.share" "v2")) (keyword #f "line") jolt-nil) 7))
 
 ;; --- def-ordinal stamps -------------------------------------------------------
 (var-def-ordinal-stamp1! "/lt/a.clj" "lt.a" "x" 4)
