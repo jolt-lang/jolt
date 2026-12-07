@@ -955,6 +955,15 @@
                           (and (string? path) (fixnum? bfp) (cons path bfp)))))
              (_ #f))))))
 
+;; (sa-frame-inspector frame) -> inspector object | #f
+;; A frame from sa-stack-walk as an inspector object, the kind
+;; sa-continuation-frames lists (messages 'length, 'ref …): the sampler reads a
+;; Tier-0 call-site frame's live site record from it. Contract: the inspector.
+;; Degradation: #f — such a frame then reads as the interpreter's own.
+(define (sa-frame-inspector frame)
+  (guard (e (#t #f))
+    (and (sa-introspect-enabled?) (inspect/object frame))))
+
 ;; (sa-code-name code) -> string | #f: the name a code object from sa-stack-walk
 ;; carries, the variable its lambda was bound under. Contract: the name.
 ;; Degradation: #f.

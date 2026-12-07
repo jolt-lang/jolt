@@ -381,14 +381,17 @@ sa-profile-clear!
 # profiler (host/chez/sampler.ss) reads from a timer handler. (sa-stack-walk k
 # cap proc) calls (proc code offset frame) on each of k's frames innermost first,
 # at most cap, and answers how many it walked; (sa-frame-source-pair frame) is the
-# frame's (source-name . byte-offset); (sa-code-name code) the code object's name;
+# frame's (source-name . byte-offset); (sa-frame-inspector frame) the frame's
+# inspector object, the kind sa-continuation-frames lists, which a Tier-0 frame's
+# site record is read from; (sa-code-name code) the code object's name;
 # (sa-procedure-code p) the code object procedure p runs, eq? to the code the walk
 # hands proc for p's frames; (sa-thread-cpu-nanos) the calling thread's CPU time.
 # Permitted degradation: sa-stack-walk answers #f — jolt.profile then reports
-# sampling as unsupported — sa-frame-source-pair, sa-code-name and
-# sa-procedure-code #f, sa-thread-cpu-nanos 0.
+# sampling as unsupported — sa-frame-source-pair, sa-frame-inspector,
+# sa-code-name and sa-procedure-code #f, sa-thread-cpu-nanos 0.
 sa-stack-walk
 sa-frame-source-pair
+sa-frame-inspector
 sa-code-name
 sa-procedure-code
 sa-thread-cpu-nanos

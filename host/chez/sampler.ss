@@ -97,7 +97,7 @@
         hit)))
 (define (sample-site! r code offset frame)
   (let* ((sites (sample-rec-sites r))
-         (t0 (and (sample-t0-code? code) (srcreg-t0-site-of (inspect/object frame))))
+         (t0 (and (sample-t0-code? code) (let ((io (sa-frame-inspector frame))) (and io (srcreg-t0-site-of io)))))
          (key (or t0 code))
          (by-off (hashtable-ref sites key '()))
          (hit (assv offset by-off)))

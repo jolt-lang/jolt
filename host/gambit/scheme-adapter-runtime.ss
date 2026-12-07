@@ -564,6 +564,7 @@
 ;; jolt.profile reports sampling as unsupported.
 (define (sa-stack-walk k cap proc) #f)
 (define (sa-frame-source-pair frame) #f)
+(define (sa-frame-inspector frame) #f)
 (define (sa-code-name code) #f)
 (define (sa-procedure-code p) #f)
 (define (sa-thread-cpu-nanos) 0)
