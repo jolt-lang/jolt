@@ -366,7 +366,7 @@ ci-shard:
 	  echo "ci-shard: need 1 <= SHARD <= SHARDS, got SHARD=$(SHARD) SHARDS=$(SHARDS)"; exit 2; fi
 	@echo "ci-shard: $(SHARD-SET) ($(SHARD-TIER) tier) shard $(SHARD)/$(SHARDS), $(words $(SHARD-GATES)) of $(words $(SHARD-POOL)) gates"
 	@mkdir -p target && rm -f '$(GATE-TIMES)'
-	+@if $(MAKE) -k --no-print-directory gate-run-ci-shard GATE-TIMING=1; then \
+	+@if $(MAKE) --no-print-directory gate-run-ci-shard GATE-TIMING=1; then \
 	  $(MAKE) --no-print-directory gate-times; \
 	  echo "OK: $(SHARD-SET) shard $(SHARD)/$(SHARDS) passed ($(words $(SHARD-GATES)) targets)"; \
 	else \
