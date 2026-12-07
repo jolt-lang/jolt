@@ -84,6 +84,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   bookkeeping `cond->` from 237 ns to 157. `bench/cond_edits.clj`
   measures these shapes.
 
+### Fixed
+
+- **`jolt watch` no longer misses an edit saved just after a scan.** jolt.reload
+  counted a file as changed only when its mtime was later than the last scan's
+  wall-clock time, but the kernel stamps mtimes from a coarser clock that can
+  run a few milliseconds behind. An edit saved in that gap was skipped until
+  the file changed again. A file is now changed when its mtime differs from the
+  one it was last read at.
+
 ## [0.8.34] - 2026-12-06
 
 The zip filesystem, `java.util.Scanner`, `FileChannel.map` and `WatchService`

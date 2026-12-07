@@ -129,10 +129,21 @@
                            ;; foo.jolt) is not that namespace's source
                            (remove util/shadowed-source?))
 
+        ;; jolt: a file read before is changed when its mtime is not the one it
+        ;; was read at. Against SINCE, the wall clock at the scan before, an edit
+        ;; just after that scan was missed for good: the kernel stamps an mtime
+        ;; from a coarse clock that runs up to a tick behind the wall clock, so
+        ;; the edit's mtime could read as at or before the scan that preceded
+        ;; it (jolt watch dropped the edit, now and then, under load). A new
+        ;; file, or a scan from 0 (everything), still goes by SINCE.
+        unchanged?       (fn [file]
+                           (let [m    (util/last-modified file)
+                                 prev (get-in files-before [file :modified])]
+                             (if (and prev (pos? since)) (= m prev) (<= m since))))
         [files-modified
          files-broken]   (reduce
                            (fn [[modified broken] file]
-                             (if (<= (util/last-modified file) since)
+                             (if (unchanged? file)
                                [modified broken]
                                (let [res (parse/read-file file)]
                                  (if (util/throwable? res)
