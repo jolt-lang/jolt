@@ -2007,24 +2007,45 @@
 ;; because one registration writes up to four of them and they are never read
 ;; under it.
 (define jolt-callsite-mu (make-mutex))
-;; Membership is answered by a companion index, not by scanning the list being
-;; built. jolt-tail-entries is keyed by CALLEE, so its list is every tail site
-;; that reaches one function: (member entry cur) made registering n of them cost
-;; O(n^2). Small today — a release build emits 5 registrations — but the cost is
-;; in the number of tail sites in the program, which is not a number to leave
-;; quadratic. The stored value stays a plain list; readers are unchanged.
-(define jolt-table-seen (make-eq-hashtable))          ; tbl -> {(key . entry) -> #t}
-(define (jolt-table-seen-for tbl)
-  (or (hashtable-ref jolt-table-seen tbl #f)
-      (let ((h (make-hashtable equal-hash equal?)))
-        (hashtable-set! jolt-table-seen tbl h)
-        h)))
+;; Membership is answered without scanning a long list. jolt-tail-entries is
+;; keyed by CALLEE, so its list is every tail site that reaches one function:
+;; (member entry cur) over the whole list made registering n of them cost
+;; O(n^2). A key's list is scanned while it is short, which is nearly every key
+;; and needs no hashing beyond the one probe of TBL; once a list outgrows
+;; jolt-table-scan-max, that key gets a set of its entries (built once from the
+;; list) and membership goes through it. The old companion index held a
+;; (key . entry) pair per registration in an equal table, so every registration
+;; equal-hashed a fresh pair twice and the table rehashed as it grew, for every
+;; call site of every namespace loaded. The stored value stays a plain list;
+;; readers are unchanged. Caller holds jolt-callsite-mu.
+(define jolt-table-scan-max 16)
+(define jolt-table-key-sets (make-eq-hashtable))      ; tbl -> {key -> {entry -> #t}}
+(define (jolt-table-key-seen tbl key cur)
+  (let ((by-key (or (hashtable-ref jolt-table-key-sets tbl #f)
+                    (let ((h (make-hashtable string-hash string=?)))
+                      (hashtable-set! jolt-table-key-sets tbl h)
+                      h))))
+    (or (hashtable-ref by-key key #f)
+        (let ((h (make-hashtable equal-hash equal?)))
+          (for-each (lambda (e) (hashtable-set! h e #t)) cur)
+          (hashtable-set! by-key key h)
+          h))))
 (define (jolt-table-add! tbl key entry)
   (jolt-with-mutex jolt-callsite-mu
-    (let ((seen (jolt-table-seen-for tbl)) (k (cons key entry)))
-      (unless (hashtable-ref seen k #f)
-        (hashtable-set! seen k #t)
-        (hashtable-set! tbl key (cons entry (hashtable-ref tbl key '())))))))
+    ;; one probe for the read and the write. A new key's cell holds '() until
+    ;; the set-cdr! below, which an unlocked reader takes as unregistered, as it
+    ;; did before the insert.
+    (let* ((cell (hashtable-cell tbl key '()))
+           (cur (cdr cell)))
+      (let scan ((l cur) (n 0))
+        (cond ((null? l) (set-cdr! cell (cons entry cur)))
+              ((equal? (car l) entry) (void))
+              ((fx<? n jolt-table-scan-max) (scan (cdr l) (fx+ n 1)))
+              (else
+               (let ((seen (jolt-table-key-seen tbl key cur)))
+                 (unless (hashtable-ref seen entry #f)
+                   (hashtable-set! seen entry #t)
+                   (set-cdr! cell (cons entry cur))))))))))
 ;; A TAIL call whose callee is dynamic (a fn value, a keyword, a collection) has
 ;; no callee to name, so the emitter registers it as "?" and it lands only here:
 ;; fqn -> (line …). Nothing walks through it. It answers one question, whether a
@@ -2787,7 +2808,31 @@
 ;; being walked. First writer wins, so a re-definition keeps the first stamp:
 ;; the var is ONE var from its first def, and only its root changes (the value
 ;; divergence is the redefined-set's splice concern, rt.ss def-var!).
+;; file -> ns -> name -> ordinal. Nested rather than one table on a joined
+;; "file\x1;ns/name" key: that key was built for every def of every file loaded,
+;; and its path prefix made it a few hundred bytes (four per character), so a
+;; large program allocated and kept megabytes of keys for stamps a build reads
+;; and nothing else does. FILE #f files under "*". All access under var-table-mu.
 (define var-def-ordinals (make-hashtable string-hash string=?))
+;; the last file's ns table: a load stamps its defs one file at a time, under
+;; the same path object, so most stamps skip the probe on the path
+(define var-def-ordinals-last (cons #f #f))
+(define (var-def-ordinals-of-file/locked file create?)
+  (let ((f (or file "*")) (last var-def-ordinals-last))
+    (if (eq? (car last) f)
+        (cdr last)
+        (let ((t (or (hashtable-ref var-def-ordinals f #f)
+                     (and create?
+                          (let ((t (make-hashtable string-hash string=?)))
+                            (hashtable-set! var-def-ordinals f t)
+                            t)))))
+          (when t (set! var-def-ordinals-last (cons f t)))
+          t))))
+(define (var-def-ordinal-ref/locked file ns name)
+  (let ((by-ns (var-def-ordinals-of-file/locked file #f)))
+    (and by-ns
+         (let ((by-name (hashtable-ref by-ns ns #f)))
+           (and by-name (hashtable-ref by-name name #f))))))
 ;; reader.ss loads at rt.ss's END (rt.ss:~1995) but rt.ss's own def-var! calls
 ;; fire before it does — resolve the parameter late (sa-baked-global: a guarded
 ;; top-level lookup, the scheme-adapter's portable form), treating its absence
@@ -2800,8 +2845,6 @@
 ;; can be backed by more than one file on the roots (a vendored copy and an m2
 ;; cache copy of grenadine.expander, with different form layouts), and a stamp
 ;; from one layout must not gate another's analysis.
-(define (var-def-ordinal-key file ns name)
-  (string-append (or file "*") "\x1;" ns "/" name))
 ;; The AOT cache records the stamps a source load of one file makes, so a later
 ;; load of the cached artifact can replay them (loader.ss aot-compile-and-cache /
 ;; aot-replay-def-ordinals!): a build's pass 1 may then load from the cache and
@@ -2809,13 +2852,17 @@
 ;; (ns name ord) for stamps against FILE.
 (define jolt-def-ordinal-sink (make-parameter #f))
 (define (var-def-ordinal-stamp1! file ns name ord)
-  (let ((k (var-def-ordinal-key file ns name))
-        (sink (jolt-def-ordinal-sink)))
+  (let ((sink (jolt-def-ordinal-sink)))
     (when (and sink (equal? file (vector-ref sink 0)))
       (vector-set! sink 1 (cons (list ns name ord) (vector-ref sink 1))))
     (jolt-with-mutex var-table-mu
-      (unless (hashtable-contains? var-def-ordinals k)
-        (hashtable-set! var-def-ordinals k ord)))))
+      (let* ((by-ns (var-def-ordinals-of-file/locked file #t))
+             (by-name (or (hashtable-ref by-ns ns #f)
+                          (let ((t (make-hashtable string-hash string=?)))
+                            (hashtable-set! by-ns ns t)
+                            t)))
+             (cell (hashtable-cell by-name name #f)))
+        (unless (cdr cell) (set-cdr! cell ord))))))
 ;; Stamp this def against every load frame it is visible from (jolt-load-frames
 ;; below): its own file at its own form, and — for a file pulled in by `load`
 ;; from INSIDE another file's form, the multi-file namespace shape
@@ -2857,8 +2904,7 @@
 ;; itself): visible from every form, as it would have been in-order.
 (define (var-def-ordinal ns name)
   (jolt-with-mutex var-table-mu
-    (or (hashtable-ref var-def-ordinals
-         (var-def-ordinal-key (jolt-ordinal-source-file) ns name) #f)
+    (or (var-def-ordinal-ref/locked (jolt-ordinal-source-file) ns name)
         0)))
 ;; Two clocks, deliberately separate parameters:
 ;;   jolt-load-frames — the loader's stack of files being loaded, innermost
@@ -2892,11 +2938,9 @@
     (or (null? frames)
         (jolt-with-mutex var-table-mu
           (let ((stamped? (lambda (file)
-                            (hashtable-contains? var-def-ordinals
-                              (var-def-ordinal-key file ns name)))))
+                            (and (var-def-ordinal-ref/locked file ns name) #t))))
             (for-all (lambda (fr)
-                       (let ((s (hashtable-ref var-def-ordinals
-                                  (var-def-ordinal-key (vector-ref fr 0) ns name) #f))
+                       (let ((s (var-def-ordinal-ref/locked (vector-ref fr 0) ns name))
                              (ord (vector-ref fr 1)))
                          (if (and s (not (fx=? s ord)))
                              (fx<? s ord)

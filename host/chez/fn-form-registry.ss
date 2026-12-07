@@ -76,15 +76,21 @@
          (mk (if (or (null? rest) (null? (cdr rest))) #f (cadr rest)))
          (cls (if (or (null? rest) (null? (cdr rest)) (null? (cddr rest))) #f (caddr rest))))
     (jolt-with-mutex fn-form-tbl-mu
-      (fn-name-note! name)
-      (fn-flags-note! name)
       (let ((reg (vector form ns free-names
                          (if (or (not lv) (jolt-nil? lv)) free-names lv)
                          mk
                          #f
                          cls)))
         (hashtable-set! fn-form-epoch-tbl reg jolt-resolve-epoch)
-        (hashtable-set! fn-form-tbl name reg))))
+        ;; one probe of fn-form-tbl for fn-name-note!'s question and the write:
+        ;; this runs once per literal of every namespace loaded. A new name's
+        ;; cell holds #f until the set-cdr!, which an unlocked lookup takes as
+        ;; unregistered, as it did before the insert.
+        (let ((cell (hashtable-cell fn-form-tbl name #f)))
+          (when (or (cdr cell) (hashtable-contains? fn-class-only-tbl name))
+            (hashtable-set! fn-name-reused name #t))
+          (fn-flags-note! name)
+          (set-cdr! cell reg)))))
   jolt-nil)
 ;; registration vector -> jolt-resolve-epoch (rt.ss) when it was registered: a
 ;; recompile from the source is the load's own compile only while that epoch
@@ -171,9 +177,9 @@
     (when cs
       (let ((um (jolt-truthy? (var-cell-deref (car cs))))
             (as (jolt-truthy? (var-cell-deref (cdr cs)))))
-        (if (or um (not as))
-            (hashtable-set! fn-flags-tbl name (cons um as))
-            (hashtable-delete! fn-flags-tbl name))))))
+        (cond ((or um (not as)) (hashtable-set! fn-flags-tbl name (cons um as)))
+              ;; nearly every registration, into a table nearly always empty
+              ((fx>? (hashtable-size fn-flags-tbl) 0) (hashtable-delete! fn-flags-tbl name)))))))
 (define (fn-flags-of name)
   (jolt-with-mutex fn-form-tbl-mu (hashtable-ref fn-flags-tbl name fn-flags-default)))
 ;; The class a registered literal's closures report, from the name its code
