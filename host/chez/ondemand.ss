@@ -486,6 +486,50 @@
 
 ;; Inspect raw parameter vector `pvec` (may contain destructuring patterns)
 ;; -> (values n-fixed variadic? plain-syms?)
+;; A primitive hint (^long x, ^double [a b]) makes the compiler coerce the
+;; value; this evaluator does not, so whatever carries one is punted.
+(define (od-prim-tag? m)
+  (and (pmap? m)
+       (let ((t (jolt-get m od-kw-tag jolt-nil)))
+         (and (symbol-t? t) (jolt-nil? (hc-sym-ns t))
+              (member (symbol-t-name t) '("long" "double" "int" "float" "short" "byte"))
+              #t))))
+(define (od-prim-hinted-sym? x)
+  (and (symbol-t? x) (od-prim-tag? (hc-sym-meta x))))
+(define (od-prim-hinted-params? pvec)
+  (or (od-prim-tag? (hc-coll-meta pvec))
+      (let ((n (pvec-count pvec)))
+        (let loop ((i 0))
+          (and (fx<? i n)
+               (or (od-prim-hinted-sym? (pvec-nth-d pvec i jolt-nil))
+                   (loop (fx+ i 1))))))))
+
+;; Does FORM mention `recur` outside a quote or a nested loop/fn (whose recur is
+;; its own)? A branch that does is compiled with its `if`, not lazily: a punt
+;; found only once the loop is running could not be handed to the compiler,
+;; which has no way to recur into this frame.
+(define (od-mentions-recur? form)
+  (cond
+    ((symbol-t? form)
+     (and (jolt-nil? (hc-sym-ns form)) (string=? (symbol-t-name form) "recur")))
+    ((pvec? form)
+     (let ((n (pvec-count form)))
+       (let loop ((i 0))
+         (and (fx<? i n)
+              (or (od-mentions-recur? (pvec-nth-d form i jolt-nil))
+                  (loop (fx+ i 1)))))))
+    ((or (cseq? form) (jolt-lazyseq? form))
+     (let ((items (seq->list form)))
+       (and (pair? items)
+            (let ((h (car items)))
+              (if (and (symbol-t? h) (jolt-nil? (hc-sym-ns h))
+                       (member (symbol-t-name h) '("quote" "loop" "loop*" "fn" "fn*")))
+                  #f
+                  (let loop ((xs items))
+                    (and (pair? xs)
+                         (or (od-mentions-recur? (car xs)) (loop (cdr xs))))))))))
+    (else #f)))
+
 (define (od-scan-params pvec)
   (let ((n (pvec-count pvec)))
     (let loop ((i 0) (nf 0) (var? #f) (plain? #t))
@@ -589,6 +633,8 @@
                          (res
                           (call/1cc
                             (lambda (punt-k)
+                              (when (or (od-prim-hinted-params? pvec0) (od-prim-hinted-params? pvec))
+                                (punt-k (cons 'punt 'prim-hint)))
                               (let ((cctx (make-od-cctx punt-k cenv actx '() exp-box)))
                                 (let ((bfn (od-compile-body raw-body cctx env1 next-slot max-box rtarget #t)))
                                   (let ((ltvs (reverse (od-cctx-ltvs cctx))))
@@ -1030,6 +1076,7 @@
             (od-bump-max! max-box slot)
             (values inits e slot))
           (let* ((bsym (pvec-nth-d bvec (fx* i 2) jolt-nil))
+                 (_ (when (od-prim-hinted-sym? bsym) (od-punt! cctx 'prim-hint)))
                  (nm (symbol-t-name bsym))
                  (init-form (pvec-nth-d bvec (fx+ (fx* i 2) 1) jolt-nil))
                  (init-fn (od-compile init-form cctx e slot max-box #f #f)))
@@ -1150,13 +1197,14 @@
 (define (od-compile-if test-form then-form else-form has-else? cctx env next-slot max-box recur-target tail?)
   (let* ((cenv (od-cctx-cenv cctx))
          (test-fn (od-compile test-form cctx env next-slot max-box #f #f))
-         (then-fn (if (hc-literal? then-form)
-                      (lambda (frame) then-form)
-                      (od-make-lazy-branch cenv then-form env next-slot recur-target tail?)))
-         (else-fn (cond
-                    ((not has-else?) (lambda (frame) jolt-nil))
-                    ((hc-literal? else-form) (lambda (frame) else-form))
-                    (else (od-make-lazy-branch cenv else-form env next-slot recur-target tail?)))))
+         (branch (lambda (form)
+                   (cond
+                     ((hc-literal? form) (lambda (frame) form))
+                     ((and recur-target (od-mentions-recur? form))
+                      (od-compile form cctx env next-slot max-box recur-target tail?))
+                     (else (od-make-lazy-branch cenv form env next-slot recur-target tail?)))))
+         (then-fn (branch then-form))
+         (else-fn (if has-else? (branch else-form) (lambda (frame) jolt-nil))))
     (lambda (frame)
       (if (jolt-truthy? (test-fn frame))
           (then-fn frame)
