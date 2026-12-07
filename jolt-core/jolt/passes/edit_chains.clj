@@ -80,6 +80,95 @@
 
 (defn- with-args [node args] (assoc node :args (vec args)))
 
+(defn- flag-steps
+  "steps with each cond-> clause's edit carrying its clause's flag, a Scheme
+  boolean local named by flags, and its original call skipped when that fails."
+  [steps flags]
+  (mapv (fn [{:keys [test] :as step}]
+          (if test
+            (let [flag (scheme-bool (flags (:path test)))]
+              (-> step
+                  (assoc :flag flag)
+                  (update :call (fn [call]
+                                  (fn [prev reads]
+                                    (ir/if-node flag (call prev reads) prev))))))
+            step))
+        steps))
+
+(defn- opens-clause?
+  "Whether step i is the first edit of its cond-> clause."
+  [steps i]
+  (let [t (:test (nth steps i))]
+    (and t (or (zero? i) (not= t (:test (nth steps (dec i))))))))
+
+;; v in the fast lane, else nil; v alone when there is no miss lane.
+(defn- in-lane [lane v] (if lane (ir/if-node lane v (ir/const nil)) v))
+
+(defn- step-old
+  "[node binds] for the value a :fast step's key holds before it: the value
+  the key's previous step left, else a read of the base, bound once when a
+  later step threads it. nil for a step with no :fast."
+  [{:keys [fast key old]} {:keys [fresh-name m repeated]} cur lane]
+  (cond (nil? fast) nil
+        (cur key) [(cur key) []]
+        (repeated key) (let [nm (fresh-name)]
+                         [(ir/local nm) [[nm (in-lane lane (old (ir/local m)))]]])
+        :else [(old (ir/local m)) []]))
+
+(defn- step-binds
+  "The bindings of step i, in order: its clause's test when it opens a later
+  clause, its :check, its operands, its key's first read, its updater's call,
+  and the miss lane's original call."
+  [{:keys [m repeated test-bind steps]} i {:keys [test check fast key flag]}
+   {:keys [lane lane' ok named step-reads old-node old-binds fast-name miss-name miss-call]}]
+  (-> (if (and (opens-clause? steps i) (pos? i)) [(test-bind test)] [])
+      (cond-> check (conj [ok (if lane
+                                (ir/if-node lane (check) (ir/const false))
+                                (check))]))
+      (into named)
+      (into old-binds)
+      (cond-> fast
+        (conj [fast-name (in-lane lane' (let [v (fast old-node step-reads)
+                                              alt (if (repeated key) old-node (ir/const nil))]
+                                          (if flag (ir/if-node flag v alt) v)))]))
+      ;; The miss lane performs this step now, before the next step's
+      ;; operands, exactly where the original did.
+      (cond-> miss-name (conj [miss-name (ir/if-node lane' (ir/local m) miss-call)]))))
+
+(defn- lower-step
+  "lower's reduction over [i step]: the step's bindings, its reads for the
+  fused form, the miss lane's map after it, the lane, and each :fast key's
+  current value node."
+  [{:keys [fresh-name m guard fused rewrite steps] :as ctx}
+   {:keys [binds reads prev lane cur]}
+   [i {:keys [values call fast key check flag] :as step}]]
+  (let [ok (when check (fresh-name))
+        ;; The edits so far land before the original call takes over at a
+        ;; failed check.
+        prev (if check
+               (let [so-far (fused guard (ir/local m) reads)]
+                 (if lane (ir/if-node lane so-far prev) so-far))
+               prev)
+        lane' (if check (scheme-bool ok) lane)
+        named (mapv (fn [[v p]]
+                      (let [v (rewrite v p)]
+                        [(fresh-name) (if flag (ir/if-node flag v (ir/const nil)) v)]))
+                    values)
+        step-reads (mapv (comp ir/local first) named)
+        [old-node old-binds] (step-old step ctx cur lane')
+        fast-name (when fast (fresh-name))
+        miss-name (when (and lane' (< i (dec (count steps)))) (fresh-name))]
+    {:binds (conj binds (step-binds ctx i step
+                                    {:lane lane :lane' lane' :ok ok :named named :step-reads step-reads
+                                     :old-node old-node :old-binds old-binds
+                                     :fast-name fast-name :miss-name miss-name
+                                     :miss-call (when miss-name (call prev step-reads))}))
+     :reads (conj reads {:reads step-reads :fast (some-> fast-name ir/local) :when flag
+                         :key key :old old-node})
+     :prev (if miss-name (ir/local miss-name) prev)
+     :lane lane'
+     :cur (if fast (assoc cur key (ir/local fast-name)) cur)}))
+
 (defn- lower
   "One chain as sequential bindings, in parts: {:entry binds :steps [binds
   ...] :result node}. :entry binds the base and the guard; each step's binds
@@ -116,75 +205,22 @@
         m (fresh-name)
         flags (into {} (map (fn [p] [p (fresh-name)]))
                     (distinct (keep (comp :path :test) steps)))
-        repeated (into #{} (keep (fn [[k n]] (when (> n 1) k)))
-                       (frequencies (keep :key steps)))
-        steps (mapv (fn [{:keys [test] :as step}]
-                      (if test
-                        (let [flag (scheme-bool (flags (:path test)))]
-                          (-> step
-                              (assoc :flag flag)
-                              (update :call (fn [call]
-                                              (fn [prev reads]
-                                                (ir/if-node flag (call prev reads) prev))))))
-                        step))
-                    steps)
-        test-bind (fn [{:keys [node path]}]
-                    [(flags path) (ir/if-node (rewrite node path) (ir/const true) (ir/const false))])
-        opens-clause? (fn [i] (let [t (:test (nth steps i))]
-                                (and t (or (zero? i) (not= t (:test (nth steps (dec i))))))))
-        ;; v in the fast lane, else nil; v alone when there is no miss lane.
-        in-lane (fn [lane v] (if lane (ir/if-node lane v (ir/const nil)) v))
+        steps (flag-steps steps flags)
         guard (when entry (entry (ir/local m) fresh-name))
-        last-i (dec (count steps))
+        ctx {:fresh-name fresh-name :m m :guard guard :fused fused :steps steps
+             :repeated (into #{} (keep (fn [[k n]] (when (> n 1) k)))
+                             (frequencies (keep :key steps)))
+             :test-bind (fn [{:keys [node path]}]
+                          [(flags path) (ir/if-node (rewrite node path) (ir/const true) (ir/const false))])
+             :rewrite rewrite}
         {:keys [binds reads prev lane]}
-        (reduce
-          (fn [{:keys [binds reads prev lane cur]}
-               [i {:keys [values call fast key old check test flag]}]]
-            (let [when-flag (fn [v alt] (if flag (ir/if-node flag v alt) v))
-                  ok (when check (fresh-name))
-                  ;; The edits so far land before the original call takes
-                  ;; over at a failed check.
-                  prev (if check
-                         (let [so-far (fused guard (ir/local m) reads)]
-                           (if lane (ir/if-node lane so-far prev) so-far))
-                         prev)
-                  lane' (if check (scheme-bool ok) lane)
-                  named (mapv (fn [[v p]] [(fresh-name) (when-flag (rewrite v p) (ir/const nil))]) values)
-                  step-reads (mapv (comp ir/local first) named)
-                  [old-node old-binds]
-                  (cond (nil? fast) nil
-                        (cur key) [(cur key) []]
-                        (repeated key) (let [nm (fresh-name)]
-                                         [(ir/local nm) [[nm (in-lane lane' (old (ir/local m)))]]])
-                        :else [(old (ir/local m)) []])
-                  fast-name (when fast (fresh-name))
-                  miss-name (when (and lane' (< i last-i)) (fresh-name))
-                  step-binds
-                  (-> (if (and (opens-clause? i) (pos? i)) [(test-bind test)] [])
-                      (cond-> check (conj [ok (if lane
-                                                (ir/if-node lane (check) (ir/const false))
-                                                (check))]))
-                      (into named)
-                      (into old-binds)
-                      (cond-> fast
-                        (conj [fast-name (in-lane lane' (when-flag (fast old-node step-reads)
-                                                                   (if (repeated key) old-node (ir/const nil))))]))
-                      ;; The miss lane performs this step now, before the next
-                      ;; step's operands, exactly where the original did.
-                      (cond-> miss-name
-                        (conj [miss-name (ir/if-node lane' (ir/local m) (call prev step-reads))])))]
-              {:binds (conj binds step-binds)
-               :reads (conj reads {:reads step-reads :fast (some-> fast-name ir/local) :when flag
-                                   :key key :old old-node})
-               :prev (if miss-name (ir/local miss-name) prev)
-               :lane lane'
-               :cur (if fast (assoc cur key (ir/local fast-name)) cur)}))
-          {:binds [] :reads [] :prev (ir/local m) :cur {}
-           :lane (when guard (scheme-bool (:ok guard)))}
-          (map-indexed vector steps))
+        (reduce (partial lower-step ctx)
+                {:binds [] :reads [] :prev (ir/local m) :cur {}
+                 :lane (when guard (scheme-bool (:ok guard)))}
+                (map-indexed vector steps))
         built (fused guard (ir/local m) reads)]
     {:entry (-> [[m base]]
-                (cond-> (opens-clause? 0) (conj (test-bind (:test (first steps)))))
+                (cond-> (opens-clause? steps 0) (conj ((:test-bind ctx) (:test (first steps)))))
                 (into (:binds guard)))
      :steps binds
      :result (if lane
