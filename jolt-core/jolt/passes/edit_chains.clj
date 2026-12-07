@@ -9,18 +9,26 @@
   under one descent of their shared prefix, which copies each ancestor once.
 
   An update's updater is user code, so it still runs at its step's place. Its
-  argument is the base map's value for the key, since no earlier step of a
-  chain over distinct keys touched it. update is a var, so a chain with one
-  tests update's root at entry, like assoc-in's below. Within a let-threaded
-  chain, update may appear only in the first slot's group so that entry read
-  stays where unfused code reads it.
+  argument is the key's value before the step: the base map's for the key's
+  first edit, else the value the update before it left, so updates of one
+  key thread their value and land as one assoc. update is a var, so a chain
+  with one tests update's root at entry, like assoc-in's below. In a
+  let-threaded chain, a later slot's update reads the root where its slot
+  runs, as the original does; if it changed there, the edits so far land and
+  the original calls take over from that slot.
 
   Every such chain in a let fuses, interleaved ones included: each chain's
-  bindings sit where its steps were. A linked run with a repeated key is cut
-  into the longest segments over distinct keys that save a copy.
+  bindings sit where its steps were. A linked run whose keys repeat other
+  than through updates is cut into the longest segments that fuse and save a
+  copy.
+
+  cond-> threads its map the same way, through (if test (edit g ...) g)
+  slots. A clause's test runs where it did and its edits land only if it
+  held: the fused form passes each key a flag to assoc-when/dissoc-when.
 
   That holds when every key is a keyword, fixnum or char and every map the
   chain edits is nil, an array map with room for its new keys, or (for
+  updates of one local key) a vector the key indexes, or (for
   assoc-in) a hash map whose stored keys beside the edited ones are stable
   too. A compile-time proof (facts/native-map-at, or an inferred struct type)
   makes a fused assoc unconditional. Otherwise one guard at the chain's entry
@@ -72,59 +80,163 @@
 
 (defn- with-args [node args] (assoc node :args (vec args)))
 
+(defn- flag-steps
+  "steps with each cond-> clause's edit carrying its clause's flag, a Scheme
+  boolean local named by flags, and its original call skipped when that fails."
+  [steps flags]
+  (mapv (fn [{:keys [test] :as step}]
+          (if test
+            (let [flag (scheme-bool (flags (:path test)))]
+              (-> step
+                  (assoc :flag flag)
+                  (update :call (fn [call]
+                                  (fn [prev reads]
+                                    (ir/if-node flag (call prev reads) prev))))))
+            step))
+        steps))
+
+(defn- opens-clause?
+  "Whether step i is the first edit of its cond-> clause."
+  [steps i]
+  (let [t (:test (nth steps i))]
+    (and t (or (zero? i) (not= t (:test (nth steps (dec i))))))))
+
+;; v in the fast lane, else nil; v alone when there is no miss lane.
+(defn- in-lane [lane v] (if lane (ir/if-node lane v (ir/const nil)) v))
+
+(defn- step-old
+  "[node binds] for the value a :fast step's key holds before it: the value
+  the key's previous step left, else a read of the base, bound once when a
+  later step threads it. nil for a step with no :fast."
+  [{:keys [fast key old]} {:keys [fresh-name m repeated]} cur lane]
+  (cond (nil? fast) nil
+        (cur key) [(cur key) []]
+        (repeated key) (let [nm (fresh-name)]
+                         [(ir/local nm) [[nm (in-lane lane (old (ir/local m)))]]])
+        :else [(old (ir/local m)) []]))
+
+(defn- step-binds
+  "The bindings of step i, in order: its clause's test when it opens a later
+  clause, its :check, its operands, its key's first read, its updater's call,
+  and the miss lane's original call."
+  [{:keys [m repeated test-bind steps]} i {:keys [test check fast key flag]}
+   {:keys [lane lane' ok named step-reads old-node old-binds fast-name miss-name miss-call]}]
+  (-> (if (and (opens-clause? steps i) (pos? i)) [(test-bind test)] [])
+      (cond-> check (conj [ok (if lane
+                                (ir/if-node lane (check) (ir/const false))
+                                (check))]))
+      (into named)
+      (into old-binds)
+      (cond-> fast
+        (conj [fast-name (in-lane lane' (let [v (fast old-node step-reads)
+                                              alt (if (repeated key) old-node (ir/const nil))]
+                                          (if flag (ir/if-node flag v alt) v)))]))
+      ;; The miss lane performs this step now, before the next step's
+      ;; operands, exactly where the original did.
+      (cond-> miss-name (conj [miss-name (ir/if-node lane' (ir/local m) miss-call)]))))
+
+(defn- lower-step
+  "lower's reduction over [i step]: the step's bindings, its reads for the
+  fused form, the miss lane's map after it, the lane, and each :fast key's
+  current value node."
+  [{:keys [fresh-name m guard fused rewrite steps] :as ctx}
+   {:keys [binds reads prev lane cur]}
+   [i {:keys [values call fast key check flag] :as step}]]
+  (let [ok (when check (fresh-name))
+        ;; The edits so far land before the original call takes over at a
+        ;; failed check.
+        prev (if check
+               (let [so-far (fused guard (ir/local m) reads)]
+                 (if lane (ir/if-node lane so-far prev) so-far))
+               prev)
+        lane' (if check (scheme-bool ok) lane)
+        named (mapv (fn [[v p]]
+                      (let [v (rewrite v p)]
+                        [(fresh-name) (if flag (ir/if-node flag v (ir/const nil)) v)]))
+                    values)
+        step-reads (mapv (comp ir/local first) named)
+        [old-node old-binds] (step-old step ctx cur lane')
+        fast-name (when fast (fresh-name))
+        miss-name (when (and lane' (< i (dec (count steps)))) (fresh-name))]
+    {:binds (conj binds (step-binds ctx i step
+                                    {:lane lane :lane' lane' :ok ok :named named :step-reads step-reads
+                                     :old-node old-node :old-binds old-binds
+                                     :fast-name fast-name :miss-name miss-name
+                                     :miss-call (when miss-name (call prev step-reads))}))
+     :reads (conj reads {:reads step-reads :fast (some-> fast-name ir/local) :when flag
+                         :key key :old old-node})
+     :prev (if miss-name (ir/local miss-name) prev)
+     :lane lane'
+     :cur (if fast (assoc cur key (ir/local fast-name)) cur)}))
+
 (defn- lower
   "One chain as sequential bindings, in parts: {:entry binds :steps [binds
   ...] :result node}. :entry binds the base and the guard; each step's binds
   run at that step's own place, and :result is the edited map. A caller may
   put other bindings between the parts (see rewrite-let); as-let joins them.
-  Each step is {:values [[node path] ...] :call (fn [prev reads] node) :fast
-  (fn [m reads] node)}: its operands, bound in order; its original call over
-  the previous map and those reads; and, optionally, a value the fused form
-  needs computed at the step's own place (an updater's call). entry, given
-  the base local, answers {:binds :ok} for the guard, or nil when the fused
-  form is proven. fused builds the edited map from the guard's answer, the
-  base and each step's {:reads :fast}."
+
+  Each step is a map of:
+    :values  its operands, [[node path] ...], bound in order;
+    :call    (fn [prev reads] node), its original call over the map before it;
+    :fast    optional, (fn [old reads] node), a value the fused form needs
+             computed at the step's own place (an updater's call), old being
+             the step's :key's value before it;
+    :key :old  with :fast, the key it edits and (fn [m] node) reading it;
+    :check   optional, (fn [] node), a test the fast lane must pass at the
+             step's place (a later slot's update root);
+    :test    for a cond-> clause's edit, the clause's {:node :path}.
+  entry, given the base local, answers {:binds :ok} for the guard, or nil
+  when the fused form is proven. fused builds the edited map from the guard's
+  answer, the base and a prefix of the steps' {:reads :fast :when :key :old},
+  :when being the clause's flag.
+
+  A clause's test is bound once, as a Scheme boolean, before the first
+  operand of its clause's first edit; its edits' operands and updater calls
+  run only when it held, and so does each edit in the miss lane. The first
+  clause's test runs before the entry guard: the original evaluates it
+  before the head of any edit, update's root among them.
+
+  The lane is the guard's answer until a step with a :check: a check that
+  fails there builds the edits so far, then runs that step's and every later
+  step's original call. A key edited by more than one step threads its value
+  through them; with a clause skipped it keeps the value it had."
   [head base steps entry fused rewrite]
   (let [fresh-name (namer head)
         m (fresh-name)
+        flags (into {} (map (fn [p] [p (fresh-name)]))
+                    (distinct (keep (comp :path :test) steps)))
+        steps (flag-steps steps flags)
         guard (when entry (entry (ir/local m) fresh-name))
-        fast? (when guard (scheme-bool (:ok guard)))
-        last-i (dec (count steps))
-        [step-binds reads prev]
-        (reduce
-          (fn [[step-binds reads prev] [i {:keys [values call fast]}]]
-            (let [named (mapv (fn [[v p]] [(fresh-name) (rewrite v p)]) values)
-                  step-reads (mapv (comp ir/local first) named)
-                  binds named
-                  fast-name (when fast (fresh-name))
-                  binds (cond-> binds
-                          fast (conj [fast-name (let [v (fast (ir/local m) step-reads)]
-                                                  (if fast? (ir/if-node fast? v (ir/const nil)) v))]))
-                  reads (conj reads {:reads step-reads :fast (some-> fast-name ir/local)})]
-              (if (and fast? (< i last-i))
-                ;; The miss lane performs this step now, before the next
-                ;; step's operands, exactly where the original did.
-                (let [nm (fresh-name)]
-                  [(conj step-binds (conj binds [nm (ir/if-node fast? (ir/local m) (call prev step-reads))]))
-                   reads (ir/local nm)])
-                [(conj step-binds binds) reads prev])))
-          [[] [] (ir/local m)]
-          (map-indexed vector steps))
+        ctx {:fresh-name fresh-name :m m :guard guard :fused fused :steps steps
+             :repeated (into #{} (keep (fn [[k n]] (when (> n 1) k)))
+                             (frequencies (keep :key steps)))
+             :test-bind (fn [{:keys [node path]}]
+                          [(flags path) (ir/if-node (rewrite node path) (ir/const true) (ir/const false))])
+             :rewrite rewrite}
+        {:keys [binds reads prev lane]}
+        (reduce (partial lower-step ctx)
+                {:binds [] :reads [] :prev (ir/local m) :cur {}
+                 :lane (when guard (scheme-bool (:ok guard)))}
+                (map-indexed vector steps))
         built (fused guard (ir/local m) reads)]
-    {:entry (into [[m base]] (:binds guard))
-     :steps step-binds
-     :result (if fast?
-               (ir/if-node fast? built ((:call (peek steps)) prev (:reads (peek reads))))
+    {:entry (-> [[m base]]
+                (cond-> (opens-clause? steps 0) (conj ((:test-bind ctx) (:test (first steps)))))
+                (into (:binds guard)))
+     :steps binds
+     :result (if lane
+               (ir/if-node lane built ((:call (peek steps)) prev (:reads (peek reads))))
                built)}))
 
 (defn- as-let [{:keys [entry steps result]}]
   (ir/let-node (into entry cat steps) result))
 
 (defn- grouped
-  "One call of core function nm per max-group groups of args, nested in order."
+  "One call of core function nm per max-group groups of args, nested in order.
+  A runtime helper instead when nm is {:runtime name}."
   [nm m groups]
-  (reduce (fn [acc group] (core-invoke nm (into [acc] cat group)))
-          m (partition-all max-group groups)))
+  (let [call (if (map? nm) #(runtime (:runtime nm) %) #(core-invoke nm %))]
+    (reduce (fn [acc group] (call (into [acc] cat group)))
+            m (partition-all max-group groups))))
 
 ;; --- assoc, dissoc and update -----------------------------------------------
 
@@ -133,44 +245,76 @@
     (when (string? link) (assoc (:fn node) :loop-map-procedure link))))
 
 (defn- edit-step
-  "{:op :keys} for an assoc, dissoc or update of literal keyword, fixnum or
-  char keys, or nil. An update needs its root linked, to test it at entry."
-  [node]
+  "{:op :keys :ids} for an assoc, dissoc or update of literal keyword, fixnum
+  or char keys, or nil. An update needs its root linked, to test it at entry.
+  An update may also edit a local key. :ids names each key: [:const v] for a
+  literal, [:local id] for a local, id from (local-id node path)."
+  [node path local-id]
   (when-let [op (facts/map-edit-op node)]
     (let [args (:args node)
           ks (case op
                :assoc (take-nth 2 (rest args))
                :dissoc (rest args)
-               :update [(second args)])]
-      (when (and (seq ks) (every? stable-key? ks)
+               :update [(second args)])
+          local-key? (and (= op :update) (= :local (:op (first ks))))]
+      (when (and (seq ks) (or local-key? (every? stable-key? ks))
                  (or (not= op :update) (update-root node)))
-        {:op op :keys (vec ks)}))))
+        {:op op :keys (vec ks)
+         :ids (if local-key?
+                [[:local (local-id (first ks) (into path [:args 1]))]]
+                (mapv (fn [k] [:const (:val k)]) ks))}))))
+
+(defn- local-key? [id] (= :local (first id)))
+
+(defn- step-ids [steps] (mapcat (fn [[_ _ s]] (:ids s)) steps))
+
+(defn- added-ids
+  "The distinct keys the steps assoc or update, in first-edit order."
+  [steps]
+  (distinct (mapcat (fn [[_ _ {:keys [op ids]}]] (when (not= op :dissoc) ids)) steps)))
 
 (defn- copies
   "How many copies the fused form makes: one per max-group keys added, and
   one per max-group keys dissoc'd."
   [steps]
-  (let [n (fn [pred] (count (mapcat (fn [[_ _ {:keys [op keys]}]] (when (pred op) keys)) steps)))
-        groups (fn [k] (quot (+ k (dec max-group)) max-group))]
-    (+ (groups (n #{:assoc :update})) (groups (n #{:dissoc})))))
+  (let [groups (fn [k] (quot (+ k (dec max-group)) max-group))]
+    (+ (groups (count (added-ids steps)))
+       (groups (count (mapcat (fn [[_ _ {:keys [op ids]}]] (when (= op :dissoc) ids)) steps))))))
 
-(defn- unwind-edits [node path]
+(defn- unwind-edits [node path local-id]
   (loop [n node p path steps ()]
-    (if-let [step (edit-step n)]
+    (if-let [step (edit-step n p local-id)]
       (recur (first (:args n)) (conj p :args 0) (conj steps [n p step]))
       [n p (vec steps)])))
 
+(defn- keys-fuse?
+  "Whether the steps' keys let them fuse: distinct, but for a key only
+  update steps edit, whose updates then thread its value. A local key could
+  equal any other key at run time, so it must be every step's key. A local
+  id of nil (no facts) matches nothing."
+  [steps]
+  (let [ids (step-ids steps)
+        by-id (group-by identity ids)]
+    (and (not-any? #(and (local-key? %) (nil? (second %))) ids)
+         (or (not-any? local-key? ids) (apply = ids))
+         (every? (fn [[id occurrences]]
+                   (or (= 1 (count occurrences))
+                       (every? (fn [[_ _ {:keys [op ids]}]] (or (= :update op) (not (some #{id} ids))))
+                               steps)))
+                 by-id))))
+
 (defn- valid-chain? [steps]
-  (let [ks (mapcat (fn [[_ _ s]] (map :val (:keys s))) steps)]
-    (and (>= (count steps) 2) (apply distinct? ks)
-         (< (copies steps) (count steps)))))
+  (and (>= (count steps) 2) (keys-fuse? steps)
+       (< (copies steps) (count steps))))
 
 (defn- edit-chain
   "Steps innermost first as [node path step], and the base path, for the
   edit chain headed at path; nil unless it has two steps over distinct keys
   and fusing saves a copy. A dissoc beside an assoc still copies twice."
   [node path]
-  (let [[_ base-path steps] (unwind-edits node path)]
+  ;; No binder sits between the calls of a nested chain, so one name is one
+  ;; local throughout it.
+  (let [[_ base-path steps] (unwind-edits node path (fn [k _] (:name k)))]
     (when (valid-chain? steps)
       [base-path steps])))
 
@@ -186,59 +330,107 @@
 
 (defn- chain-step
   "The lowering of one step. An update's updater runs at the step's place on
-  the base map's value for its key: no earlier step touches that key."
-  [[node path {:keys [op keys]}]]
+  its key's value before it: the base map's for the key's first edit, else
+  the value the edit before it left. A step that opens a later let slot
+  carries that slot's update root to :check."
+  [[node path {:keys [op keys ids test root-check]}]]
   (let [args (:args node)
         operand (fn [i] [(nth args i) (into path [:args i])])]
-    (case op
-      :assoc {:values (mapv operand (range 2 (count args) 2))
-              :call (fn [prev reads] (with-args node (into [prev] cat (map vector keys reads))))}
-      :dissoc {:values []
-               :call (fn [prev _] (with-args node (into [prev] keys)))}
-      ;; A var updater reads its root with no effect, so it stays a call
-      ;; head the emitter can open-code, as (inc x) is.
-      :update (let [f (nth args 2)
-                    var-f? (= :var (:op f))
-                    first-value (if var-f? 3 2)]
-                {:values (mapv operand (range first-value (count args)))
-                 :call (fn [prev reads]
-                         (with-args node (into [prev (first keys)] (if var-f? (cons f reads) reads))))
-                 :fast (fn [m reads]
-                         (let [[f extras] (if var-f? [f reads] [(first reads) (rest reads)])]
-                           (ir/invoke f (into [(core-invoke "get" [m (first keys)])] extras))))}))))
+    (cond->
+     (case op
+       :assoc {:values (mapv operand (range 2 (count args) 2))
+               :call (fn [prev reads] (with-args node (into [prev] cat (map vector keys reads))))}
+       :dissoc {:values []
+                :call (fn [prev _] (with-args node (into [prev] keys)))}
+       ;; A var updater reads its root with no effect, so it stays a call
+       ;; head the emitter can open-code, as (inc x) is.
+       :update (let [f (nth args 2)
+                     var-f? (= :var (:op f))
+                     first-value (if var-f? 3 2)
+                     k (first keys)]
+                 {:values (mapv operand (range first-value (count args)))
+                  :call (fn [prev reads]
+                          (with-args node (into [prev k] (if var-f? (cons f reads) reads))))
+                  :key (first ids)
+                  :old (fn [m] (core-invoke "get" [m k]))
+                  :fast (fn [old reads]
+                          (let [[f extras] (if var-f? [f reads] [(first reads) (rest reads)])]
+                            (ir/invoke f (into [old] extras))))}))
+      test (assoc :test test)
+      root-check (assoc :check #(assoc (runtime "update-root?" [root-check]) :scheme-bool true)))))
+
+(defn- any-of
+  "A Scheme boolean node: whether any of the Scheme boolean nodes holds."
+  [tests]
+  (reduce (fn [acc t] (ir/if-node (assoc acc :scheme-bool true) (ir/const true) t))
+          (first tests) (rest tests)))
 
 (defn- fuse-edits
-  "The fused form: every new value in step order through multi-pair assoc,
-  then every dissoc'd key. Edits of distinct keys commute, so this is the
-  chain's map, keys in the same order."
+  "The fused form: every key's last value in first-edit order through
+  multi-pair assoc, then every dissoc'd key. Edits of distinct keys commute,
+  so this is the chain's map, keys in the same order. A key that only
+  updates edit takes the value its last update left.
+
+  A chain with cond-> clauses passes each key its flag, whether any edit of
+  it ran (true outside any clause), to the -when helpers, which make the
+  edits whose flag holds.
+
+  A key updated more than once can end on the value it began with while a
+  step between changed it. The chain then copied its map where the fused
+  assoc answers it unchanged; jolt-edit-fresh copies it then. reads may be
+  a prefix of the steps': the edits so far."
   [steps]
   (fn [_ m reads]
-    (let [pairs (mapcat (fn [[_ _ {:keys [op keys]}] {r :reads f :fast}]
-                          (case op
-                            :assoc (map vector keys r)
-                            :update [[(first keys) f]]
-                            :dissoc nil))
+    (let [edits (mapcat (fn [[_ _ {:keys [op keys ids]}] {r :reads f :fast t :when}]
+                          (map (fn [id k v] {:op op :id id :k k :v v :when t})
+                               ids keys (case op :assoc r :update [f] :dissoc (repeat nil))))
                         steps reads)
-          gone (mapcat (fn [[_ _ {:keys [op keys]}]] (when (= op :dissoc) keys)) steps)]
-      (grouped "dissoc" (grouped "assoc" m pairs) (map vector gone)))))
+          by-id (group-by :id edits)
+          entries (map (fn [id]
+                         (let [es (by-id id)]
+                           {:id id :op (:op (first es)) :k (:k (first es)) :v (:v (peek es))
+                            :when (when (every? :when es) (any-of (map :when es)))}))
+                       (distinct (map :id edits)))
+          flag (fn [e] (or (:when e) (ir/const true)))
+          added (remove (comp #{:dissoc} :op) entries)
+          gone (filter (comp #{:dissoc} :op) entries)
+          built (if (some :when reads)
+                  (grouped {:runtime "dissoc-when"}
+                           (grouped {:runtime "assoc-when"} m (map (fn [e] [(flag e) (:k e) (:v e)]) added))
+                           (map (fn [e] [(flag e) (:k e)]) gone))
+                  (grouped "dissoc" (grouped "assoc" m (map (juxt :k :v) added)) (map (juxt :k) gone)))
+          changes (for [read reads :when (and (:fast read) (< 1 (count (by-id (:key read)))))]
+                    (ir/if-node (assoc (core-invoke "identical?" [(:fast read) (:old read)]) :scheme-bool true)
+                                (ir/const false) (ir/const true)))]
+      (if (seq changes)
+        (runtime "edit-fresh" [built m (any-of changes)])
+        built))))
 
 (defn- fuse-chain [head base steps proven? rewrite]
-  (let [added (mapcat (fn [[_ _ {:keys [op keys]}]] (when (not= op :dissoc) keys)) steps)
-        roots (keep (fn [[node _ {:keys [op]}]] (when (= op :update) (update-root node))) steps)
+  (let [added (added-ids steps)
+        local-key (first (filter local-key? added))
+        ;; update's root, read at entry by every update not in a later let
+        ;; slot (those check it at their slot).
+        roots (keep (fn [[node _ {:keys [op late]}]] (when (and (= op :update) (not late)) (update-root node)))
+                    steps)
         ;; The fused form adds every key before it drops any, so its peak
         ;; count can pass the array limit where the chain's never did, and
         ;; the result would be a hash map with another order. A proven map
-        ;; of unknown size still needs the room test then.
-        sized? (and proven? (or (empty? added) (not-any? (fn [[_ _ {:keys [op]}]] (= op :dissoc)) steps)))]
+        ;; of unknown size still needs the room test then. A local key needs
+        ;; its own test whatever the map.
+        sized? (and proven? (not local-key)
+                    (or (empty? added) (not-any? (fn [[_ _ {:keys [op]}]] (= op :dissoc)) steps)))]
     (lower head base (mapv chain-step steps)
            (when-not (and sized? (empty? roots))
              (fn [m fresh-name]
                (let [ok (fresh-name)
-                     receiver (if sized?
-                                (ir/const true)
-                                (runtime "edit-chain-safe?"
-                                         [m (ir/const (count added))
-                                          (ir/const (every? (comp keyword? :val) added))]))]
+                     receiver (cond
+                                sized? (ir/const true)
+                                local-key (runtime "edit-slot-safe?"
+                                                   [m (first (:keys (nth (first steps) 2)))])
+                                :else (runtime "edit-chain-safe?"
+                                               [m (ir/const (count added))
+                                                (ir/const (every? (fn [[_ v]] (keyword? v)) added))]))]
                  {:ok ok
                   ;; Every update step names the same var: one read suffices.
                   :binds [[ok (if-let [root (first roots)]
@@ -260,17 +452,30 @@
 
 (defn- link-prev
   "The earlier slot index in slots that this slot's edit group links to, or nil.
-  An update step never links backward so its entry root check stays where the
-  slot runs."
-  [facts uses path slots unwound]
-  (let [[base bp steps] unwound]
-    (when (and (seq steps) (= :local (:op base))
-               (not-any? #(= :update (:op (nth % 2))) steps))
-      (let [binder (facts/binding-at (facts) bp)
-            j (when binder (let-binder-slot path binder))]
-        (when (and j (< j (count slots)) (= bp (get (uses) binder))
-                   (seq (:steps (nth slots j))))
-          j)))))
+  The earlier slot's binding must be used only here: by the edit, or by a
+  cond-> clause's edit and its else branch."
+  [facts uses path slots {:keys [base base-path steps else-path]}]
+  (when (and (seq steps) (= :local (:op base)))
+    (let [binder (facts/binding-at (facts) base-path)
+          j (when binder (let-binder-slot path binder))]
+      (when (and j (< j (count slots))
+                 (= (cond-> #{base-path} else-path (conj else-path)) (get (uses) binder))
+                 (seq (:steps (nth slots j))))
+        j))))
+
+(defn- unwind-slot
+  "A let slot's expression as {:base :base-path :steps}: an edit chain, or a
+  cond-> clause, (if test chain g) where chain edits the local g, plus its
+  :else-path. Each of a clause's steps carries the clause's :test."
+  [expr path local-id]
+  (or (when (and (= :if (:op expr)) (= :local (:op (:else expr))))
+        (let [[base bp steps] (unwind-edits (:then expr) (conj path :then) local-id)]
+          (when (and (seq steps) (= :local (:op base)) (= (:name base) (:name (:else expr))))
+            (let [test {:node (:test expr) :path (conj path :test)}]
+              {:base base :base-path bp :else-path (conj path :else)
+               :steps (mapv (fn [s] (assoc-in s [2 :test] test)) steps)}))))
+      (let [[base bp steps] (unwind-edits expr path local-id)]
+        {:base base :base-path bp :steps steps})))
 
 (defn- linked-runs
   "Every maximal run of slots linked by single-use bindings, in slot order.
@@ -285,34 +490,39 @@
                   (if-let [n (get next-of s)] (recur n acc) acc)))))
           slots)))
 
-(defn- run-keys [run] (mapcat (fn [{:keys [steps]}] (mapcat (fn [[_ _ s]] (map :val (:keys s))) steps)) run))
+(defn- run-steps
+  "The steps of a run of slots. Steps of a slot after the first are :late:
+  update's root is read where their slot runs, not at entry, so the first
+  step of such a slot holding an update checks it there."
+  [run]
+  (into (vec (:steps (first run)))
+        (mapcat (fn [{:keys [steps]}]
+                  (let [root (some (fn [[node _ {:keys [op]}]] (when (= :update op) (update-root node)))
+                                   steps)]
+                    (map-indexed (fn [i step]
+                                   (cond-> (assoc-in step [2 :late] true)
+                                     (and root (zero? i)) (assoc-in [2 :root-check] root)))
+                                 steps))))
+        (rest run)))
 
 (defn- segments
   "A run cut into fusable segments: from each start, the longest prefix whose
-  keys are distinct and that saves a copy. A start with none moves on one
-  slot. A segment after the first starts on the map an earlier slot's
-  binding names, which that slot builds whether it fused or not."
+  steps make a valid chain. A start with none moves on one slot. A segment
+  after the first starts on the map an earlier slot's binding names, which
+  that slot builds whether it fused or not."
   [run]
   (loop [run (vec run) out []]
     (if (< (count run) 2)
       out
-      (let [distinct-n (loop [n 0 seen #{}]
-                         (if (= n (count run))
-                           n
-                           (let [ks (run-keys [(nth run n)])]
-                             (if (and (apply distinct? (or (seq ks) [nil])) (not-any? seen ks))
-                               (recur (inc n) (into seen ks))
-                               n))))
-            n (first (filter #(valid-chain? (vec (mapcat :steps (subvec run 0 %))))
-                             (range distinct-n 1 -1)))]
-        (if n
-          (recur (subvec run n) (conj out (subvec run 0 n)))
-          (recur (subvec run 1) out))))))
+      (if-let [n (first (filter #(valid-chain? (run-steps (subvec run 0 %)))
+                                (range (count run) 1 -1)))]
+        (recur (subvec run n) (conj out (subvec run 0 n)))
+        (recur (subvec run 1) out)))))
 
 (defn- let-chains
   "Every fusable single-use edit chain inside a non-letrec :let at path, as
-  disjoint runs of slots. An update may appear only in a run's first slot;
-  a later update starts a new run rather than linking to an earlier binding."
+  disjoint runs of slots. A local key is named by its binder, since a slot
+  between two edits may rebind its name."
   [facts uses node path]
   (let [bindings (:bindings node)
         nb (count bindings)
@@ -321,9 +531,8 @@
                   (let [[expr epath] (if (< s nb)
                                        [(second (nth bindings s)) (conj path :bindings s 1)]
                                        [(:body node) (conj path :body)])
-                        [base bp steps :as unwound] (unwind-edits expr epath)
-                        prev (link-prev facts uses path slots unwound)]
-                    (conj slots {:slot s :base base :base-path bp :steps steps :prev prev})))
+                        slot (unwind-slot expr epath (fn [_ p] (facts/binding-at (facts) p)))]
+                    (conj slots (assoc slot :slot s :prev (link-prev facts uses path slots slot)))))
                 [] (range (inc nb)))]
     (mapcat segments (linked-runs slots))))
 
@@ -351,7 +560,7 @@
             (reduce (fn [[placed ends] run]
                       (let [{:keys [base base-path]} (first run)
                             parts (fuse-chain node (recur-rewrite base base-path)
-                                              (vec (mapcat :steps run))
+                                              (run-steps run)
                                               (proven-map? facts base base-path) recur-rewrite)]
                         [(merge placed (slot-binds run parts))
                          (assoc ends (:slot (peek run)) (:result parts))]))
@@ -527,4 +736,4 @@
       ;; A memoizing thunk, not a delay: delays are not wired up on gambit,
       ;; and the compiler runs there too.
       (let [facts (once #(facts/body-facts u node))]
-        (rewrite facts (once #(facts/single-uses (facts))) node [])))))
+        (rewrite facts (once #(facts/binder-uses (facts))) node [])))))
