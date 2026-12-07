@@ -449,7 +449,22 @@
           (mutable callsites) (mutable fn-classes)
           (mutable known-procs) (mutable cur-line) (mutable node-line)
           (mutable fn-def-site) (mutable fn-ln-site-ln) (mutable fn-ln-site))
-  (nongenerative jolt-t0-cctx-v7))
+  ;; A compile starts from the top-level inputs below; every other field is
+  ;; per-scope state the compile fills in as it descends, so it starts empty.
+  (protocol
+    (lambda (new)
+      (lambda (punt-k armed ns trace? source-reg? num? linfo fnsrc-ns)
+        (new punt-k armed ns trace? source-reg? num?
+             '() 0 #f #f                ; ltvs site-at site-used site-init
+             linfo #f                   ; linfo def-info
+             fnsrc-ns #f #f             ; fnsrc-ns fnsrc-def fnsrc-cnt
+             #f #f #f                   ; fn-site fn-frame fn-rec
+             #f #f #f                   ; fn-self fn-def-fqn self-safe?
+             #f #f                      ; sw-slot sw-used
+             #f '()                     ; callsites fn-classes
+             '() #f #f                  ; known-procs cur-line node-line
+             #f #f #f))))               ; fn-def-site fn-ln-site-ln fn-ln-site
+  (nongenerative jolt-t0-cctx-v8))
 
 (define-record-type t0-recur-target
   (fields base arity body-cell clear-from)
@@ -5438,12 +5453,7 @@
                                             (unless (and is-map? (t0-leaf-op? op))
                                               (t0-analyze-liveness prepared '() 0 0 top-li))
                                             (set! cctx (make-t0-cctx punt-k armed ns trace? source-reg? num?
-                                                                     '() 0 #f #f top-li #f
-                                                                     top-fnsrc-ns #f #f
-                                                                     #f #f #f #f #f #f
-                                                                     #f #f #f '()
-                                                                     '() #f #f
-                                                                     #f #f #f))
+                                                                     top-li top-fnsrc-ns))
                                             (t0-compile-node prepared cctx '() 0 max-box #f #f))))))
                             (if (pair? res)
                                 (t0-record-punt! (car res) (cdr res))
