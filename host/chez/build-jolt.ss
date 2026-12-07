@@ -244,6 +244,13 @@
 (jolt-install-gc-policy!)
 ;; The stack depth limit (rt.ss jolt-install-stack-limit!), for the same reason.
 (jolt-install-stack-limit!)
+;; What jolt compiles at run time (the AOT cache, eval, a deferred body) keeps
+;; Chez's inspector information, where a frame's source position comes from,
+;; but not the s-expression Chez prints from the expanded code for every lambda
+;; and return point: with procedure source information on as well, the patched
+;; compiler leaves those out (chez-patches/0015). A stock Chez ignores this
+;; while inspector information is on.
+(generate-procedure-source-information #t)
 
 (scheme-start
   (lambda args

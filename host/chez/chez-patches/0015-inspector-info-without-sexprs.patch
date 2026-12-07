@@ -1,0 +1,27 @@
+diff --git a/s/cpnanopass.ss b/s/cpnanopass.ss
+--- a/s/cpnanopass.ss
++++ b/s/cpnanopass.ss
+@@ -8487,7 +8487,12 @@
+                     (make-code-info
+                       (info-lambda-src info)
+                       (compile-procedure-realm)
+-                      (info-lambda-sexpr info)
++                      ;; jolt (chez-patches/0015): with procedure source
++                      ;; information asked for too, inspector information keeps
++                      ;; source positions but not the s-expressions printed from
++                      ;; the expanded code, which are most of its size.
++                      (and (not (generate-procedure-source-information))
++                           (info-lambda-sexpr info))
+                       (and (eq? (info-lambda-closure-rep info) 'closure)
+                            (let f ([fv* (info-lambda-fv* info)] [n 0])
+                              (if (null? fv*)
+@@ -8505,7 +8510,8 @@
+                                        (fx- n (fx- (local-label-offset (ctrpi-label ctrpi))
+                                                    (adjust-return-point-offset 0 (ctrpi-label ctrpi))))
+                                        (ctrpi-src ctrpi)
+-                                       (ctrpi-sexpr ctrpi)
++                                       (and (not (generate-procedure-source-information))
++                                            (ctrpi-sexpr ctrpi))
+                                        (ctrpi-mask ctrpi))))
+                                  (list->vector (ctci-rpi* ctci)))])
+                         (vector-sort! (lambda (x y) (fx< (rp-info-offset x) (rp-info-offset y))) v)

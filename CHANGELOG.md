@@ -25,6 +25,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- **Compiled namespaces take about a third less memory and load faster.**
+  Chez's inspector information, which jolt keeps for the source position of
+  every frame, also held an s-expression printed from the expanded code for
+  every lambda and every return point. jolt reads only the positions, and the
+  s-expressions were most of what a loaded namespace kept alive and half of
+  its AOT cache file. A new kernel patch (`chez-patches/0015`) leaves them out
+  when procedure source information is asked for as well, and jolt now asks
+  for it at start. Backtraces and the sampler read the same lines as before.
+  A large app's warm require went from 2.47 s to 1.79 s, its live heap after
+  loading from 560 MB to 357 MB, and the time it spent collecting from 680 ms
+  to 280 ms. A jolt built on a stock Chez behaves as before.
+
 - **Loading compiled namespaces does less hashing.** A `defrecord` replaces
   the IType row its deftype half registered, and dropping that super threw
   away the class-name tables for a rebuild over the whole class graph, so each
