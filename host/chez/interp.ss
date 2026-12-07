@@ -5030,6 +5030,15 @@
                      (let ((k (fx+ (fx* l 65536) (fxmin c 65535))))
                        (if def? (fx- 0 k) k))))))))
 
+;; The IR ops t0-compile-node-body compiles. Every op in jolt.ir/node-ops must be
+;; here or in t0-allowed-punt-ops, and nothing may be here that node-ops lacks;
+;; tier0-seam-test.ss checks both, so a new IR op is a decision for Tier-0 (handle
+;; it or punt it), not a silent fall into the unsupported-op punt.
+(define t0-handled-ops
+  '(local const var invoke let if fn do def vector map quote loop recur
+    host-call set throw try the-var the-ns host-static host-new coerce regex
+    defmacro load-time-value set-field set-var inst uuid bigdec))
+
 (define (t0-compile-node-body node op cctx env next-slot max-box recur-target tail?)
   (let ((t0-base-fn
          (cond

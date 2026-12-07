@@ -241,5 +241,20 @@
             (ok "non-punt thunk writes nothing to aot-capture" (= 0 (string-length (get-output-string p))))))
         (lambda () (set! ce-tier0-try-eval orig-try))))))
 
+;; --- IR op coverage ----------------------------------------------------------
+;; jolt.ir/node-ops is the IR's own list of ops. Each must be compiled by Tier-0
+;; (t0-handled-ops) or deliberately punted (t0-allowed-punt-ops); a handled op the
+;; IR no longer has is stale.
+(let* ((ir-ops (map (lambda (k) (string->symbol (keyword-t-name k)))
+                    (seq->list (var-deref "jolt.ir" "node-ops"))))
+       (unplaced (filter (lambda (op) (not (or (memq op t0-handled-ops)
+                                               (memq op t0-allowed-punt-ops))))
+                         ir-ops))
+       (stale (filter (lambda (op) (not (memq op ir-ops))) t0-handled-ops)))
+  (ok (format "every jolt.ir/node-ops op is handled or punted by Tier-0 (unplaced: ~s)" unplaced)
+      (null? unplaced))
+  (ok (format "every Tier-0 handled op is a jolt.ir/node-ops op (stale: ~s)" stale)
+      (null? stale)))
+
 (printf "tier0-seam: ~a checks, ~a failure(s)\n" total fails)
 (exit (if (= fails 0) 0 1))
