@@ -1028,7 +1028,9 @@
 (define ce-ondemand-enabled? (sa-baked-global 'od-enabled?))
 (define ce-ondemand-punt     (sa-baked-global 'od-punt))
 
-(define (ce-run-thunk cap run0)
+;; BASE is the line the unit's lines are relative to (ce-unit-line-base), bound
+;; as it runs; #f for a Tier-0 thunk, whose IR carries absolute lines.
+(define (ce-run-thunk cap run0 base)
   ;; the run is a root as much as the compile was: expanding the form ran
   ;; macros, whose tail sites would otherwise be what a throw here reports.
   (jolt-site-reset!)
@@ -1048,18 +1050,25 @@
                               (let ((c (jolt-eval-site-cell))) (when c (set-box! c (ce-form-site))))
                               (run0)))
                  run0)))
-    (if cap
-        (parameterize ((jolt-aot-capture #f) (jolt-aot-tier0-tee #f)) (run))
-        (run))))
+    (parameterize ((jolt-unit-line-base base))
+      (if cap
+          (parameterize ((jolt-aot-capture #f) (jolt-aot-tier0-tee #f)) (run))
+          (run)))))
 
-(define (ce-run-emitted scm form ns outer)
+;; a cache file replays the units in order, each after its base
+(define (ce-capture-unit! cap scm base)
+  (when base (put-string cap (format "(jolt-unit-line-base-set! ~a)\n" base)))
+  (put-string cap scm) (newline cap))
+
+(define (ce-run-emitted scm form ns outer base)
   (let ((cap (jolt-aot-capture)))            ; tee for the AOT cache (loader.ss)
-    (when cap (put-string cap scm) (newline cap))
+    (when cap (ce-capture-unit! cap scm base))
     (ce-run-thunk cap
       (lambda ()
         (if (jolt-ce-trace-frames?)
             (jolt-eval-with-source scm form (or outer form) ns)
-            (jolt-ce-run-datum scm #f #f))))))
+            (jolt-ce-run-datum scm #f #f)))
+      base)))
 
 ;; defmacro is compiled like any other form — the analyzer lowers it to a def
 ;; of the expander fn + (mark-macro! …) so subsequent forms expand it. One
@@ -1072,41 +1081,46 @@
          (let ((l (jolt-get p hc-kw-line)))
            (and (fixnum? l) (fx>? l 0) l)))))
 (define (ce-compile-eval-one form ns outer probe)
-  (if (and (procedure? ce-tier0-try-eval)
-           (procedure? ce-tier0-enabled?)
-           (ce-tier0-enabled?))
-      (let* ((armed (jolt-eval-site-armed))
-             (frame (make-jolt-name-frame (jolt-form-name-base (jolt-hash form) ns ""))))
-        (let-values (((node ctx)
-                      (parameterize ((hc-probe-expansions probe)
-                                     (jolt-name-frame frame)
-                                     (jolt-eval-site-armed #f))
-                        (ce-analyze-form form ns armed))))
-          (let* ((saved5 (vector-ref frame 5))
-                 (thunk-or-punt
-                  (parameterize ((jolt-name-frame frame))
-                    (ce-tier0-try-eval node ctx ns armed form outer))))
-            (if (eq? thunk-or-punt ce-tier0-punt)
-                (begin
-                  (vector-set! frame 5 saved5)
-                  (let ((scm (parameterize ((ce-preanalyzed (box (vector form ns frame node ctx armed))))
-                               (jolt-analyze-emit-form form ns))))
-                    (ce-run-emitted scm form ns outer)))
-                (let ((cap (jolt-aot-capture)))
-                  ;; Emit-only tee for Tier-0 AOT cache admission: emit Scheme from
-                  ;; the pre-analyzed IR directly into `cap` without calling Chez
-                  ;; eval, then run the Tier-0 thunk. Reset frame slot 5 first so
-                  ;; emitted jfn$ literal names match Tier-0 and compiled runs.
-                  (when (and cap (jolt-aot-tier0-tee))
+  (let ((base (ce-unit-line-base form)))
+    (if (and (procedure? ce-tier0-try-eval)
+             (procedure? ce-tier0-enabled?)
+             (ce-tier0-enabled?))
+        (let* ((armed (jolt-eval-site-armed))
+               (frame (make-jolt-name-frame (jolt-form-name-base (jolt-hash form) ns "")))
+               ;; emitted from the pre-analyzed IR, relative to the form's base
+               (emit (lambda (node ctx)
+                       (parameterize ((ce-preanalyzed (box (vector form ns frame node ctx armed)))
+                                      (jolt-emit-line-base base))
+                         (jolt-analyze-emit-form form ns)))))
+          ;; analyzed under the form's line base, as the compiled path is, so a
+          ;; class is named the same whichever tier runs it (objx-pos-id)
+          (let-values (((node ctx)
+                        (parameterize ((hc-probe-expansions probe)
+                                       (jolt-emit-line-base base)
+                                       (jolt-name-frame frame)
+                                       (jolt-eval-site-armed #f))
+                          (ce-analyze-form form ns armed))))
+            (let* ((saved5 (vector-ref frame 5))
+                   (thunk-or-punt
+                    (parameterize ((jolt-name-frame frame))
+                      (ce-tier0-try-eval node ctx ns armed form outer))))
+              (if (eq? thunk-or-punt ce-tier0-punt)
+                  (begin
                     (vector-set! frame 5 saved5)
-                    (let ((scm (parameterize ((ce-preanalyzed (box (vector form ns frame node ctx armed))))
-                                 (jolt-analyze-emit-form form ns))))
-                      (put-string cap scm)
-                      (newline cap)))
-                  (ce-run-thunk cap thunk-or-punt))))))
-      (let ((scm (parameterize ((hc-probe-expansions probe))
-                   (jolt-analyze-emit-form form ns))))
-        (ce-run-emitted scm form ns outer))))
+                    (ce-run-emitted (emit node ctx) form ns outer base))
+                  (let ((cap (jolt-aot-capture)))
+                    ;; Emit-only tee for Tier-0 AOT cache admission: emit Scheme from
+                    ;; the pre-analyzed IR directly into `cap` without calling Chez
+                    ;; eval, then run the Tier-0 thunk. Reset frame slot 5 first so
+                    ;; emitted jfn$ literal names match Tier-0 and compiled runs.
+                    (when (and cap (jolt-aot-tier0-tee))
+                      (vector-set! frame 5 saved5)
+                      (ce-capture-unit! cap (emit node ctx) base))
+                    ;; the IR the thunk interprets carries absolute lines
+                    (ce-run-thunk cap thunk-or-punt #f))))))
+        (let ((scm (parameterize ((hc-probe-expansions probe) (jolt-emit-line-base base))
+                     (jolt-analyze-emit-form form ns))))
+          (ce-run-emitted scm form ns outer base)))))
 
 ;; Source string -> value (read one form, compile + eval on Chez, in the
 ;; top-level environment where rt.ss's runtime procedures live).
