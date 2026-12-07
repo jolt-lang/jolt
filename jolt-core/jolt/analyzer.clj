@@ -509,8 +509,34 @@
          (= "fn*" (form-sym-name h))
          (let [m (form-sym-meta h)] (or (nil? m) (zero? (count m)))))))
 
+;; The env a :fn's (or a :loop's) source is analyzed in again when Tier-0
+;; compiles it hot (analyze-in): the one it sat in, so it names the classes it
+;; named and knows what was known about each local it captures -- but not the
+;; locals, nor (given NAMES) what is known about the others, which would keep
+;; the enclosing scope's maps alive for as long as the fn -- plus the file and
+;; line base its classes are numbered from (objx-pos-id).
+(def ^:private local-info-keys [:hints :dcasts :pcasts :jclasses :jlocals :jprims])
+;; A :jlocals entry whose type was already asked for is kept as that type
+;; (hints local-jtype answers either the same): not its init and the env it
+;; was bound in, which the site would otherwise keep.
+(defn- settled-jlocals [m]
+  (reduce-kv (fn [acc nm j]
+               (let [v (when (and (map? j) (not (:tag j)) (:memo j)) @(:memo j))]
+                 (if (some? v) (assoc acc nm v) acc)))
+             m m))
+(defn- fn-reenv [env names]
+  (reduce (fn [e k] (if-let [m (get env k)]
+                      (let [m (if names (select-keys m names) m)]
+                        (assoc e k (if (= k :jlocals) (settled-jlocals m) m)))
+                      e))
+          (assoc (apply dissoc env :locals :recur :recur-arity :recur-prims :recur-blocked
+                        :recur-casts local-info-keys)
+                 ::file *file* ::line-base (unit-line-base))
+          local-info-keys))
+
 (defn- analyze-fn [ctx form items env]
-  (let [named (form-sym? (nth items 1))
+  (let [env0 env
+        named (form-sym? (nth items 1))
         fn-name (when named (form-sym-name (nth items 1)))
         rest-items (if named (drop 2 items) (drop 1 items))
         env (fn-objx-env ctx form items env named fn-name rest-items)
@@ -551,9 +577,11 @@
         ;; the two are equal and not identical, and the back end has no cheap way to
         ;; discover the relationship — jolt seqs do not cache their hash, so testing
         ;; equality costs the subtree the sharing was meant to save.
+        free-names (fn-free-names (:arities node) fn-name)
         node (assoc node
                     :src-form (if (fn-head-canonical? items) form (cons 'fn* (rest items)))
-                    :free-names (fn-free-names (:arities node) fn-name))
+                    :free-names free-names
+                    :reenv (fn-reenv env0 free-names))
         node (if fn-class (assoc node :class fn-class) node)
         ;; ^{:once true} on the fn* symbol, as the reference's lazy-seq writes it:
         ;; the fn runs at most once, so its captures may be let go as it runs
@@ -756,7 +784,11 @@
             node-meta (if has-doc (assoc base-meta :doc (nth items 2)) base-meta)]
         (host-intern! ctx cur nm)
         ;; a ^double/^long return hint on the name applies to all arities of the fn.
-        (let [node (def-node cur nm (with-ret-nhint (analyze ctx val-form (assoc env :def-name nm)) (tag->nkind tag)) node-meta)
+        (let [kind (tag->nkind tag)
+              v (with-ret-nhint (analyze ctx val-form (assoc env :def-name nm)) kind)
+              ;; analyze-in gives a recompiled init the same return hint
+              v (if (and kind (= :fn (:op v)) (:reenv v)) (assoc-in v [:reenv ::ret-nhint] kind) v)
+              node (def-node cur nm v node-meta)
               me (def-meta-expr ctx node-meta env)]
           (if me (assoc node :meta-expr me) node))))))
 
@@ -892,7 +924,8 @@
     node))
 
 (defn- analyze-loop* [ctx form items env]
-  (let [hm (form-sym-meta (first items))
+  (let [env0 env
+        hm (form-sym-meta (first items))
         ;; ^:jolt/up-context: the loop stands for the form it sits in (doseq's
         ;; (do loop nil) is the reference's bare loop)
         ;; (a form the loader runs on its own, a top-level do unrolled, has no
@@ -912,7 +945,10 @@
         ;; against THIS loop may only sit in tail position of its body.
         body-node (loop-body ctx (mapv first pairs) body-env #(analyze-body ctx (drop 2 items) % :return))]
     (check-recur-tails! body-node)
-    {:op :loop :bindings pairs :body body-node}))
+    ;; its source and env, for Tier-0 to compile it mid-run (interp.ss
+    ;; t0-osr): what is known about its own locals comes from env*
+    {:op :loop :bindings pairs :body body-node :src-form form
+     :reenv (fn-reenv (merge env0 (select-keys env* local-info-keys)) nil)}))
 
 ;; A recur onto a ^boolean loop local must pass something that can be a boolean;
 ;; the reference rejects a provably non-boolean argument at compile time.
@@ -1845,6 +1881,19 @@
 ;; :unknown).
 (defn- jtag-node [node m]
   (if (and (map? m) (get m :tag)) (assoc node :jtag true) node))
+
+;; FORM, a fn* (or loop*) literal whose node carried REENV, analyzed again in
+;; that env with LOCALS (names) bound: how Tier-0 compiles a hot fn or loop
+;; (interp.ss t0-tierup!, t0-osr). The caller binds the line base
+;; (jolt.host/emit-line-base).
+(defn analyze-in [ctx form reenv locals]
+  (binding [*file* (::file reenv)
+            *positioned-form-box* (atom nil) *expansion-box* (atom nil)
+            *macro-run-box* (atom nil) *jmemo* (or *jmemo* (jmemo))]
+    (-> (analyze ctx form (update (dissoc reenv ::file ::line-base ::ret-nhint) :locals (fnil into #{}) locals))
+        ;; a def's ^long/^double name hint, as analyze-def gave the original
+        (with-ret-nhint (::ret-nhint reenv))
+        (assoc :fnsrc-ns (compile-ns ctx)))))
 
 (defn analyze
   ([ctx form]

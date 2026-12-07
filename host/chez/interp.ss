@@ -89,7 +89,8 @@
           (cons 'by-reason (t0-hashtable->alist t0-stat-by-reason))
           (cons 'by-op     (t0-hashtable->alist t0-stat-by-op))
           (cons 'tiered-up t0-stat-tiered)
-          (cons 'tier-failed t0-stat-tier-failed))))
+          (cons 'tier-failed t0-stat-tier-failed)
+          (cons 'tier-retained t0-retained))))
 
 ;; --- shared punt-census helpers ---------------------------------------------
 (define t0-allowed-punt-ops
@@ -345,6 +346,8 @@
 (define t0-kw-params       (keyword #f "params"))
 (define t0-kw-rest         (keyword #f "rest"))
 (define t0-kw-free-names   (keyword #f "free-names"))
+(define t0-kw-reenv        (keyword #f "reenv"))
+(define t0-kw-live-names   (keyword #f "live-names"))
 (define t0-kw-nhints       (keyword #f "nhints"))
 (define t0-kw-ahints       (keyword #f "ahints"))
 (define t0-kw-ret-nhint    (keyword #f "ret-nhint"))
@@ -1393,26 +1396,36 @@
 ;; --- tier-up -----------------------------------------------------------------
 ;; A fn Tier-0 interprets stays interpreted for the life of the process, so a
 ;; namespace loaded on a cache miss (or with the cache off) runs its hot code
-;; several times slower than the next run's compiled hit. A site that captures
-;; nothing counts the calls into its arities; at t0-tierup-threshold its source
-;; -- the (fn* …) form, analyzed again in its namespace -- goes through the compiled
-;; path once (compile-eval.ss ce-compile-fn-form), and the compiled procedure is
-;; swapped into every instance's wrapper. A wrapper keeps its identity, its data
-;; (class name, fn-form row) and its variadic registration; only what it calls
-;; changes, so a var, a map or a closure holding the fn sees the compiled one on
-;; its next call. Instances made after that start compiled.
+;; several times slower than the next run's compiled hit. Each fn site counts the
+;; calls into its arities; at t0-tierup-threshold its source -- the (fn* …) form,
+;; analyzed again in the env it was analyzed in (analyzer analyze-in: the same
+;; class names, what was known about its captured locals) -- goes through the
+;; compiled path once (compile-eval.ss ce-compile-fn-form), as a MAKER: a Scheme
+;; procedure over the site's captured locals that returns the compiled fn. Each
+;; instance's wrapper then calls what the maker makes from that instance's
+;; captures. A wrapper keeps its identity, its data (class name, fn-form row) and
+;; its variadic registration; only what it calls changes, so a var, a map or a
+;; closure holding the fn sees the compiled one on its next call. Instances made
+;; after that start compiled.
 ;;
-;; Capture-free only: a closure is compiled when the fn around it is, and a
-;; maker taking its captures as parameters would lose the hints on the locals
-;; they came from. A ^:once fn and a site Tier-0 punts inside are never hot here.
-;; A long loop inside ONE call is not counted: the activation that is running
-;; cannot move to compiled code mid-call.
+;; A fn's own name means that wrapper in Tier-0. Compiled, it would mean the
+;; compiled procedure inside it, so when the name escapes as a value -- returned,
+;; stored, passed, captured -- the source binds it to the wrapper (passed to the
+;; maker) in each arity; a name that is only called stays a direct call.
+;;
+;; Not tiered: a site the inline pass spliced (its locals were renamed), one
+;; holding a load-time-value (Tier-0 ran it already), and one made before
+;; something its source names was redefined (t0-tier-faithful?). A long loop
+;; inside ONE call never re-enters an arity; its back-edges count instead
+;; (t0-osr, below).
 ;;
 ;; JOLT_TIERUP_THRESHOLD sets the count; 0 turns tier-up off.
 (define-record-type t0-tier
   (fields (mutable heat) (mutable state) (mutable proc) (mutable insts) (mutable ninsts)
-          form ns def-name)
-  (nongenerative jolt-t0-tier-v2))
+          (mutable packed) (mutable size)
+          file ns def-name renv rdef lbase free-names boxed once? self shared?
+          epoch)                        ; jolt-resolve-epoch when the site was made
+  (nongenerative jolt-t0-tier-v4))
 
 (define t0-tierup-threshold
   (let* ((s (getenv "JOLT_TIERUP_THRESHOLD"))
@@ -1426,32 +1439,289 @@
 (define t0-tierup-mu (make-mutex))
 (define t0-stat-tiered 0)
 (define t0-stat-tier-failed 0)
-(define t0-ce-compile-ir #f)
+(define t0-ce-compile-fn #f)
+;; the name the source binds a fn's escaping own name to (a maker parameter)
+(define t0-self-local "t0__self")
 
-;; FORM is the fn's source, the (fn* …) the analyzer recorded as :src-form:
-;; what tier-up re-analyzes. Not the IR: a site holding its analyzed node kept
-;; the IR of every fn a load ran alive (+13% live heap and twice the GC time on
-;; an 1800-line project), where the source is a fraction of it, and hot sites
-;; are few. DEF-NAME: the def's name when the fn is its direct init (emitted as
-;; the def emits it), else #f.
-(define (t0-make-tier form ns def-name)
-  (and t0-tierup-threshold
-       (not (jolt-nil? form))
-       (make-t0-tier t0-tierup-threshold 'cold #f '() 0 form ns def-name)))
+;; --- the retained source, packed ---------------------------------------------
+;; A site keeps its source until it is hot, and most never are, so what it keeps
+;; is sized for the many cold ones: the reader's forms cost a list node and a
+;; {:line :column :file} map per list (~3 KB for a one-line defn), packed they
+;; are one Scheme vector per collection,
+;;   #(tag meta x …)
+;; tag   0 list (any seq: a seq form is code either way), 1 vector, 2 map (k v …
+;;       in iteration order), 3 set; +4 a reader ctor-call form, +8 a #= result,
+;;       +16 a map whose source key order the reader recorded (its k v … are
+;;       that order). The marks are the reader's identity-keyed side tables
+;;       (reader.ss rdr-map-order, rdr-ctor-forms, rdr-eval-results), which a
+;;       rebuilt form would otherwise lose.
+;; meta  #f, a fixnum for the position map the reader stamps on a list
+;;       ((line*4096+column)*2, +1 when it has no :file; the file is the site's,
+;;       t0-tier-file), or the meta map itself.
+;; Anything else is kept as it is (shared); a leaf that is itself a Scheme
+;; vector is boxed in a t0-pk-leaf. The reader makes a symbol record per
+;; occurrence, a third of a packed form, so a symbol without metadata is kept as
+;; one shared record per name (t0-pk-sym). A nested literal's :src-form is the very
+;; object inside its parent's, and a site is packed after the sites inside it,
+;; so a subtree is packed once per top-level form (t0-pack-memo) and shared.
+;;
+;; t0-tierup-budget bounds what all sites keep together (JOLT_TIERUP_BUDGET_MB,
+;; default 64): past it a new site is not tiered (it runs on Tier-0 as before).
+;; A site's share is returned when it tiers up or fails to, and when the fn is
+;; collected (t0-tier-guardian).
+(define-record-type t0-pk-leaf (fields v) (nongenerative jolt-t0-pk-leaf-v1))
+(define t0-pack-memo (make-thread-parameter #f))
+(define t0-kw-line (keyword #f "line"))
+(define t0-kw-column (keyword #f "column"))
+(define t0-kw-file (keyword #f "file"))
+
+;; name cell (intern-symbol-cell) -> ((ns . symbol) …), under t0-tierup-mu
+(define t0-pk-syms (make-weak-eq-hashtable))
+(define (t0-pk-sym x)
+  (let ((nc (symbol-t-ncell x)))
+    (if (or (not nc) (not (jolt-nil? (symbol-t-meta x))))
+        x
+        (jolt-with-mutex t0-tierup-mu
+          (let* ((ns (symbol-t-ns x))
+                 (l (hashtable-ref t0-pk-syms nc '()))
+                 (e (find (lambda (p) (equal? (car p) ns)) l)))
+            (if e
+                (cdr e)
+                (begin (hashtable-set! t0-pk-syms nc (cons (cons ns x) l)) x)))))))
+
+;; The env the source is analyzed in again (analyzer fn-reenv) differs between
+;; sites mostly in the def it names and the line its top-level form starts on;
+;; those are kept on the tier, and the rest shared between equal sites.
+(define t0-renvs (make-weak-hashtable jolt-hash jolt=))  ; under t0-tierup-mu
+(define t0-kw-def-name* (keyword #f "def-name"))
+(define t0-kw-line-base (keyword "jolt.analyzer" "line-base"))
+(define (t0-intern-renv reenv)
+  (let ((r (jolt-dissoc reenv t0-kw-def-name* t0-kw-line-base)))
+    (jolt-with-mutex t0-tierup-mu
+      (car (hashtable-cell t0-renvs r #t)))))
+(define (t0-tier-reenv tier)
+  (let* ((r (t0-tier-renv tier))
+         (r (if (jolt-nil? (t0-tier-rdef tier)) r (jolt-assoc r t0-kw-def-name* (t0-tier-rdef tier)))))
+    (if (jolt-nil? (t0-tier-lbase tier)) r (jolt-assoc r t0-kw-line-base (t0-tier-lbase tier)))))
+
+(define (t0-pack-meta m fbox)
+  (cond
+    ((jolt-nil? m) #f)
+    ((not (pmap? m)) m)
+    (else
+     (let ((n (pmap-cnt m))
+           (l (jolt-get m t0-kw-line #f))
+           (c (jolt-get m t0-kw-column #f))
+           (f (jolt-get m t0-kw-file #f)))
+       (cond
+         ((not (and (fixnum? l) (fixnum? c) (fx<=? 0 c 4095) (fx<=? 0 l #xFFFFFFFFFF))) m)
+         ((and (fx=? n 2) (not f)) (fx+ (fx* (fx+ (fx* l 4096) c) 2) 1))
+         ((and (fx=? n 3) (string? f)
+               (or (eq? f (unbox fbox)) (and (not (unbox fbox)) (begin (set-box! fbox f) #t))))
+          (fx* (fx+ (fx* l 4096) c) 2))
+         (else m))))))
+
+(define (t0-unpack-meta m file)
+  (cond
+    ((not m) #f)
+    ((fixnum? m)
+     (let* ((lc (fxsra m 1)) (l (fxquotient lc 4096)) (c (fxremainder lc 4096)))
+       (if (fxodd? m)
+           (jolt-hash-map-build (list t0-kw-line l t0-kw-column c))
+           (jolt-hash-map-build (list t0-kw-line l t0-kw-column c t0-kw-file file)))))
+    (else m)))
+
+(define (t0-pack x fbox size)
+  (let ((memo (let ((b (t0-pack-memo)))
+                (and b (or (unbox b) (let ((h (make-eq-hashtable))) (set-box! b h) h))))))
+    (define (node tag meta items)
+      (let ((v (list->vector (cons* tag (t0-pack-meta meta fbox) items))))
+        (set-box! size (fx+ (unbox size) (fx* 8 (fx+ 1 (vector-length v)))))
+        (when memo (hashtable-set! memo x v))
+        v))
+    (define (marks x) (fx+ (if (rdr-ctor-call? x) 4 0) (if (rdr-eval-result? x) 8 0)))
+    (cond
+      ((and memo (hashtable-ref memo x #f)) => (lambda (v) v))
+      ((cseq? x) (node (marks x) (jolt-meta x) (map (lambda (e) (t0-pack e fbox size)) (seq->list x))))
+      ((pvec? x)
+       (node (fx+ 1 (marks x)) (jolt-meta x)
+             (let loop ((i (fx- (pvec-count x) 1)) (acc '()))
+               (if (fx<? i 0) acc (loop (fx- i 1) (cons (t0-pack (pvec-nth-d x i jolt-nil) fbox size) acc))))))
+      ((pmap? x)
+       (let ((order (rdr-map-order-ref x)))
+         (node (fx+ (if order 18 2) (marks x)) (jolt-meta x)
+               (map (lambda (e) (t0-pack e fbox size))
+                    (or order (reverse (pmap-fold-fwd x (lambda (k v acc) (cons* v k acc)) '())))))))
+      ((pset? x) (node 3 (jolt-meta x) (map (lambda (e) (t0-pack e fbox size)) (seq->list x))))
+      ((symbol-t? x) (t0-pk-sym x))
+      ((or (vector? x) (t0-pk-leaf? x)) (make-t0-pk-leaf x))
+      (else x))))
+
+(define (t0-unpack v file)
+  (cond
+    ((vector? v)
+     (let* ((tag (vector-ref v 0))
+            (meta (t0-unpack-meta (vector-ref v 1) file))
+            (items (let loop ((i (fx- (vector-length v) 1)) (acc '()))
+                     (if (fx<? i 2) acc (loop (fx- i 1) (cons (t0-unpack (vector-ref v i) file) acc)))))
+            (kind (fxlogand tag 3))
+            (x (case kind
+                 ((0) (apply jolt-list items))
+                 ((1) (apply jolt-vector items))
+                 ((2) (jolt-hash-map-build items))
+                 (else (apply jolt-hash-set items))))
+            (x (if meta (jolt-with-meta x meta) x)))
+       (when (fxlogtest tag 16) (rdr-map-order-set! x items))
+       (when (fxlogtest tag 4) (rdr-mark-ctor-form x))
+       (when (fxlogtest tag 8) (rdr-mark-eval-result x))
+       x))
+    ((t0-pk-leaf? v) (t0-pk-leaf-v v))
+    (else v)))
+
+(define t0-tierup-budget
+  (let* ((s (getenv "JOLT_TIERUP_BUDGET_MB"))
+         (n (and s (string->number s))))
+    (* 1048576 (if (and (real? n) (>= n 0)) n 64))))
+;; what a site keeps besides its packed source: the tier record, the counting
+;; arity entries, the guardian's entry, its env's share (measured: 10k fn and
+;; 2k loop sites)
+(define t0-site-overhead 560)
+(define t0-retained 0)                  ; bytes the live sites keep, under t0-tierup-mu
+(define t0-tier-guardian (make-guardian))
+;; under t0-tierup-mu
+(define (t0-release! tier)
+  (set! t0-retained (- t0-retained (t0-tier-size tier)))
+  (t0-tier-size-set! tier 0)
+  (t0-tier-packed-set! tier #f))
+(define (t0-reclaim!)
+  (let loop ()
+    (let ((t (t0-tier-guardian)))
+      (when t (t0-release! t) (loop)))))
+
+;; A tier for a :fn node Tier-0 is compiling, or #f: tier-up off, no source, a
+;; spliced site with captures, or the budget spent. NS and DEF-NAME: the def's,
+;; when the fn is its direct init (emitted as that def emits it), else the
+;; source's namespace and #f. BOXED: the :letrec captures, by caps index, or #f.
+;; SELF: the fn's own name when it escapes as a value (t0-fn-uses-self?).
+(define (t0-make-tier node ns def-name free-names boxed once? self)
+  (let ((form (t0-ir-get node t0-kw-src-form))
+        (reenv (t0-ir-get node t0-kw-reenv))
+        (nc (pvec-count free-names)))
+    (and t0-tierup-threshold
+         (not (jolt-nil? form))
+         (pmap? reenv)
+         (or (fxzero? nc) (jolt-nil? (t0-ir-get node t0-kw-live-names)))
+         (jolt-with-mutex t0-tierup-mu
+           (or (< t0-retained t0-tierup-budget)
+               (begin (t0-reclaim!) (< t0-retained t0-tierup-budget))))
+         (let* ((fbox (box #f))
+                (size (box 0))
+                (packed (t0-pack form fbox size))
+                (size (+ (unbox size) t0-site-overhead))
+                (tier (make-t0-tier t0-tierup-threshold 'cold #f '() 0 packed size
+                                    (unbox fbox) ns def-name (t0-intern-renv reenv)
+                                    (t0-ir-get reenv t0-kw-def-name*) (t0-ir-get reenv t0-kw-line-base)
+                                    free-names boxed once? self (and (fxzero? nc) (not self))
+                                    jolt-resolve-epoch)))
+           (jolt-with-mutex t0-tierup-mu
+             (set! t0-retained (+ t0-retained size)))
+           (t0-tier-guardian tier)
+           tier))))
+
+;; Analyzing the source again is the compile the site had only while nothing it
+;; names has been redefined since (rt.ss jolt-resolve-epoch): a macro, a refer,
+;; a protocol or a type. Past that it stays on Tier-0.
+(define (t0-tier-faithful? tier)
+  (fx=? (t0-tier-epoch tier) jolt-resolve-epoch))
+
+;; The source to compile: unpacked, with an escaping own name bound to the
+;; wrapper in each arity whose params do not shadow it.
+(define (t0-tier-source tier)
+  (let ((form (t0-unpack (t0-tier-packed tier) (t0-tier-file tier)))
+        (self (t0-tier-self tier)))
+    (if self (t0-bind-self form self) form)))
+
+(define (t0-bind-self form self)
+  (let* ((items (seq->list form))
+         (name (cadr items))
+         (self-sym (jolt-symbol #f t0-self-local))
+         (bind (lambda (params body)
+                 (if (exists (lambda (p) (and (symbol-t? p) (equal? (symbol-t-name p) self)))
+                             (if (pvec? params)
+                                 (let loop ((i (fx- (pvec-count params) 1)) (acc '()))
+                                   (if (fx<? i 0) acc (loop (fx- i 1) (cons (pvec-nth-d params i jolt-nil) acc))))
+                                 '()))
+                     body
+                     (list (apply jolt-list (jolt-symbol #f "let*")
+                                  (jolt-vector (jolt-symbol #f self) self-sym)
+                                  body)))))
+         (arities (cddr items))
+         (new (if (and (pair? arities) (pvec? (car arities)))
+                  (cons (car arities) (bind (car arities) (cdr arities)))
+                  (map (lambda (cl)
+                         (let ((cl-items (seq->list cl)))
+                           (let ((x (apply jolt-list (cons (car cl-items) (bind (car cl-items) (cdr cl-items)))))
+                                 (m (jolt-meta cl)))
+                             (if (jolt-nil? m) x (jolt-with-meta x m)))))
+                       arities)))
+         (x (apply jolt-list (car items) name new))
+         (m (jolt-meta form)))
+    (if (jolt-nil? m) x (jolt-with-meta x m))))
+
+;; The maker's parameters, as names: the wrapper (an escaping own name), then
+;; the captures in caps order.
+(define (t0-tier-locals tier)
+  (let ((fns (t0-tier-free-names tier)))
+    (append (if (t0-tier-self tier) (list t0-self-local) '())
+            (let loop ((i (fx- (pvec-count fns) 1)) (acc '()))
+              (if (fx<? i 0) acc (loop (fx- i 1) (cons (pvec-nth-d fns i jolt-nil) acc)))))))
+
+(define (t0-maker-args tier w caps)
+  (let ((boxed (t0-tier-boxed tier)))
+    (append (if (t0-tier-self tier) (list w) '())
+            (let loop ((i (fx- (vector-length caps) 1)) (acc '()))
+              (if (fx<? i 0)
+                  acc
+                  (loop (fx- i 1)
+                        (cons (let ((c (vector-ref caps i)))
+                                (if (and boxed (vector-ref boxed i)) (unbox c) c))
+                              acc)))))))
+
+;; What instance W (captures CAPS) calls once its site is compiled. A :letrec
+;; capture is filled after the fns that hold it are made, so a site with one
+;; makes its procedure on the first call.
+(define (t0-tier-proc-for tier w caps)
+  (let ((p (t0-tier-proc tier)))
+    (cond
+      ((t0-tier-shared? tier) p)
+      ((t0-tier-boxed tier)
+       (lambda args
+         (let ((q (apply p (t0-maker-args tier w caps))))
+           (set-wrapper-procedure-procedure! w q)
+           (apply q args))))
+      (else (apply p (t0-maker-args tier w caps))))))
 
 (define (t0-tierup! tier)
   (when (jolt-with-mutex t0-tierup-mu
           (and (eq? (t0-tier-state tier) 'cold)
+               (t0-tier-packed tier)
                (begin (t0-tier-state-set! tier 'compiling) #t)))
-    (let* ((cmp (or t0-ce-compile-ir
+    (let* ((cmp (or t0-ce-compile-fn
                     (let ((f (sa-baked-global 'ce-compile-fn-form)))
-                      (set! t0-ce-compile-ir f)
+                      (set! t0-ce-compile-fn f)
                       f)))
-           (p (and (procedure? cmp)
-                   (guard (e (#t #f))
-                     (let ((v (cmp (t0-tier-form tier) (t0-tier-ns tier) (t0-tier-def-name tier))))
-                       (and (procedure? v) v))))))
+           (maker (and (procedure? cmp)
+                       (t0-tier-faithful? tier)
+                       (guard (e (#t #f))
+                         (let ((v (cmp (t0-tier-source tier) (t0-tier-ns tier) (t0-tier-def-name tier)
+                                       (t0-tier-reenv tier) (t0-tier-locals tier))))
+                           (and (procedure? v) v)))))
+           (p (and maker
+                   (if (t0-tier-shared? tier)
+                       (guard (e (#t #f)) (let ((v (maker))) (and (procedure? v) v)))
+                       maker))))
       (jolt-with-mutex t0-tierup-mu
+        (t0-release! tier)
         (cond
           (p
            (t0-tier-proc-set! tier p)
@@ -1459,7 +1729,9 @@
            (let loop ((l (t0-tier-insts tier)))
              (when (pair? l)
                (let ((w (car l)))
-                 (unless (bwp-object? w) (set-wrapper-procedure-procedure! w p)))
+                 (unless (bwp-object? w)
+                   (set-wrapper-procedure-procedure!
+                    w (t0-tier-proc-for tier w (t0-fn-data-caps (wrapper-procedure-data w))))))
                (loop (cdr l))))
            (t0-tier-insts-set! tier '())
            (jolt-with-mutex t0-stats-mu (set! t0-stat-tiered (+ t0-stat-tiered 1))))
@@ -1481,27 +1753,220 @@
                       (t0-arity-spec-pbase a) (t0-arity-spec-frame-size a)
                       (t0-heat-wrap tier (t0-arity-spec-body a))))
 
+;; Track W for the swap (racy: an instance lost here is one that stays
+;; interpreted, nothing worse). A full list first drops the collected ones; one
+;; still half full of live instances stops tracking. A ^:once instance is
+;; called once, so it is never swapped.
+(define (t0-track! tier w)
+  (let ((n (t0-tier-ninsts tier)))
+    (cond
+      ((t0-tier-once? tier) #f)
+      ((fx<? n t0-tierup-max-insts)
+       (t0-tier-ninsts-set! tier (fx+ n 1))
+       (t0-tier-insts-set! tier (weak-cons w (t0-tier-insts tier))))
+      ((fx=? n t0-tierup-max-insts)
+       (let loop ((l (t0-tier-insts tier)) (acc '()) (k 0))
+         (cond
+           ((pair? l) (if (bwp-object? (car l))
+                          (loop (cdr l) acc k)
+                          (loop (cdr l) (weak-cons (car l) acc) (fx+ k 1))))
+           ((fx<? k (fxquotient t0-tierup-max-insts 2))
+            (t0-tier-insts-set! tier (weak-cons w acc))
+            (t0-tier-ninsts-set! tier (fx+ k 1)))
+           (else (t0-tier-insts-set! tier acc)
+                 (t0-tier-ninsts-set! tier (fx+ n 1))))))
+      (else #f))))
+
 ;; Mint one fresh arity-wrapped procedure instance for a `:fn` site.
 ;; Never registers any internal interp.ss code-name in variadic tables; instead
 ;; registers variadic arity per wrapper via `jolt-register-variadic!`.
 (define (t0-instantiate-fn fspec caps)
   (let* ((tier (t0-fn-spec-tier fspec))
-         (cp (and tier (t0-tier-proc tier)))
-         (self-box (and (not cp) (t0-fn-spec-self-slot fspec) (box #f)))
-         (proc (or cp (t0-make-fn-proc fspec caps self-box)))
+         (done? (and tier (t0-tier-proc tier) #t))
+         (self-box (and (not done?) (t0-fn-spec-self-slot fspec) (box #f)))
          (w (make-arity-wrapper-procedure
-             proc
+             (if done? values (t0-make-fn-proc fspec caps self-box))
              (t0-fn-spec-mask fspec)
-             (make-t0-fn-data fspec caps)))
+             ;; a compiled ^:once instance holds its captures in the compiled
+             ;; closure, which lets them go as it runs; the data must not keep them
+             (make-t0-fn-data fspec (if (and done? (t0-tier-once? tier)) t0-empty-frame caps))))
          (vfixed (t0-fn-spec-vfixed fspec)))
-    (when self-box (set-box! self-box w))
-    ;; tracked for the swap while the site is still interpreted (racy: an
-    ;; instance lost here is one that stays interpreted, nothing worse)
-    (when (and tier (not cp) (fx<? (t0-tier-ninsts tier) t0-tierup-max-insts))
-      (t0-tier-ninsts-set! tier (fx+ (t0-tier-ninsts tier) 1))
-      (t0-tier-insts-set! tier (weak-cons w (t0-tier-insts tier))))
+    (cond
+      (done? (set-wrapper-procedure-procedure! w (t0-tier-proc-for tier w caps)))
+      (self-box (set-box! self-box w)))
+    (when (and tier (not done?)) (t0-track! tier w))
     (when vfixed (jolt-register-variadic! vfixed w))
     w))
+
+;; --- loop OSR ----------------------------------------------------------------
+;; A loop that runs long inside one call. Each loop site counts its back-edges
+;; (a recur calls the loop body through its target's cell); at
+;; t0-osr-factor x t0-tierup-threshold its source, rebuilt as
+;; (loop* [b b …] body…), goes through the compiled path the way a fn's does
+;; (analyzed again in the loop's env, analyzer :reenv), as a maker over the
+;; locals in scope at the loop and then its own bindings. The recur that finds
+;; it compiled returns what the maker runs from the frame's current values: a
+;; recur is in tail position of its loop, so that is the loop's value. Every
+;; activation of the site, running or new, moves over at its next back-edge.
+;; Not for a loop the inline pass spliced (renamed), a fn arity's own recur, or
+;; a binding vector the loop* form does not spell plainly (no ns, no repeats).
+(define-record-type t0-osr
+  (parent t0-tier)
+  ;; slots: the frame entry per outer name (slot, or (slot . #t) a letrec box);
+  ;; base, k: the loop's own bindings' slots
+  (fields slots base k)
+  (nongenerative jolt-t0-osr-v1))
+(define t0-osr-factor 10)
+
+;; A loop's env keeps what the analyzer knew about every local in scope
+;; (analyzer :reenv); the compiled loop binds only NAMES, so that is all it keeps.
+(define t0-local-info-kws
+  (map (lambda (k) (keyword #f k)) '("hints" "dcasts" "pcasts" "jclasses" "jlocals" "jprims")))
+(define (t0-trim-renv reenv names)
+  (fold-left
+   (lambda (r k)
+     (let ((m (jolt-get r k jolt-nil)))
+       (if (pmap? m)
+           (pmap-assoc r k (fold-left (lambda (acc nm)
+                                        (let ((v (jolt-get m nm pmap-absent)))
+                                          (if (eq? v pmap-absent) acc (pmap-assoc acc nm v))))
+                                      (jolt-hash-map-build '()) names))
+           r)))
+   reenv t0-local-info-kws))
+
+;; the loop's binding names, if its loop* form binds exactly those, plainly
+(define (t0-osr-names form binds)
+  (let* ((items (and (cseq? form) (seq->list form)))
+         (bv (and (pair? items) (pair? (cdr items)) (cadr items)))
+         (k (pvec-count binds)))
+    (and (pvec? bv)
+         (fx=? (pvec-count bv) (fx* 2 k))
+         (let loop ((i 0) (acc '()))
+           (if (fx=? i k)
+               (reverse acc)
+               (let ((s (pvec-nth-d bv (fx* 2 i) jolt-nil))
+                     (nm (pvec-nth-d (pvec-nth-d binds i jolt-nil) 0 jolt-nil)))
+                 (and (symbol-t? s) (let ((ns (symbol-t-ns s))) (or (not ns) (jolt-nil? ns)))
+                      (string? nm) (string=? (symbol-t-name s) nm)
+                      (not (member nm acc))
+                      (loop (fx+ i 1) (cons nm acc)))))))))
+
+;; the names in scope at the loop (innermost first, each once, not the loop's
+;; own) and their frame entries, or #f for an entry that is not a frame slot
+(define (t0-osr-outer env own)
+  (let loop ((e env) (names '()) (slots '()))
+    (cond
+      ((null? e) (cons (reverse names) (reverse slots)))
+      ((or (member (caar e) names) (member (caar e) own)) (loop (cdr e) names slots))
+      ((let ((x (cdar e))) (or (fixnum? x) (and (pair? x) (fixnum? (car x)))))
+       (loop (cdr e) (cons (caar e) names) (cons (cdar e) slots)))
+      (else #f))))
+
+(define (t0-make-osr node env base cctx)
+  (let ((form (t0-ir-get node t0-kw-src-form))
+        (reenv (t0-ir-get node t0-kw-reenv))
+        (binds (t0-ir-get node t0-kw-bindings)))
+    (and t0-tierup-threshold
+         (not (jolt-nil? form))
+         (pmap? reenv)
+         (pvec? binds)
+         (fx>? (pvec-count binds) 0)
+         (let* ((own (t0-osr-names form binds))
+                (outer (and own (t0-osr-outer env own))))
+           (and outer
+                (jolt-with-mutex t0-tierup-mu
+                  (or (< t0-retained t0-tierup-budget)
+                      (begin (t0-reclaim!) (< t0-retained t0-tierup-budget))))
+                (let* ((fbox (box #f))
+                       (size (box 0))
+                       (packed (t0-pack form fbox size))
+                       (size (+ (unbox size) t0-site-overhead))
+                       (tier (make-t0-osr (fx* t0-osr-factor t0-tierup-threshold) 'cold #f '() 0
+                                          packed size (unbox fbox) (t0-cctx-ns cctx) #f
+                                          (t0-intern-renv (t0-trim-renv reenv (append (car outer) own)))
+                                          (t0-ir-get reenv t0-kw-def-name*)
+                                          (t0-ir-get reenv t0-kw-line-base)
+                                          (apply jolt-vector (append (car outer) own))
+                                          #f #f #f #f jolt-resolve-epoch
+                                          (list->vector (cdr outer)) base (length own))))
+                  (jolt-with-mutex t0-tierup-mu
+                    (set! t0-retained (+ t0-retained size)))
+                  (t0-tier-guardian tier)
+                  tier))))))
+
+;; (loop* [b b …] body…): the loop entered again from its locals' values
+(define (t0-osr-source tier)
+  (let* ((form (t0-unpack (t0-tier-packed tier) (t0-tier-file tier)))
+         (items (seq->list form))
+         (bv (cadr items))
+         (nbv (let loop ((i (fx- (pvec-count bv) 2)) (acc '()))
+                (if (fx<? i 0)
+                    (apply jolt-vector acc)
+                    (let ((s (pvec-nth-d bv i jolt-nil)))
+                      (loop (fx- i 2) (cons* s (jolt-symbol #f (symbol-t-name s)) acc))))))
+         (bm (jolt-meta bv))
+         (x (apply jolt-list (car items) (if (jolt-nil? bm) nbv (jolt-with-meta nbv bm)) (cddr items)))
+         (m (jolt-meta form)))
+    (if (jolt-nil? m) x (jolt-with-meta x m))))
+
+(define (t0-osr-compile! tier)
+  (when (jolt-with-mutex t0-tierup-mu
+          (and (eq? (t0-tier-state tier) 'cold)
+               (t0-tier-packed tier)
+               (begin (t0-tier-state-set! tier 'compiling) #t)))
+    (let* ((cmp (or t0-ce-compile-fn
+                    (let ((f (sa-baked-global 'ce-compile-fn-form)))
+                      (set! t0-ce-compile-fn f)
+                      f)))
+           (maker (and (procedure? cmp)
+                       (t0-tier-faithful? tier)
+                       (guard (e (#t #f))
+                         (let ((v (cmp (t0-osr-source tier) (t0-tier-ns tier) #f
+                                       (t0-tier-reenv tier) (t0-tier-locals tier))))
+                           (and (procedure? v) v))))))
+      (jolt-with-mutex t0-tierup-mu
+        (t0-release! tier)
+        (t0-tier-proc-set! tier maker)
+        (t0-tier-state-set! tier (if maker 'done 'failed)))
+      (jolt-with-mutex t0-stats-mu
+        (if maker
+            (set! t0-stat-tiered (+ t0-stat-tiered 1))
+            (set! t0-stat-tier-failed (+ t0-stat-tier-failed 1)))))))
+
+;; run the compiled loop from FRAME's values
+(define (t0-osr-run tier maker frame)
+  (let ((slots (t0-osr-slots tier))
+        (base (t0-osr-base tier)))
+    (apply maker
+           (let loop ((i (fx- (vector-length slots) 1))
+                      (acc (let own ((j (fx- (t0-osr-k tier) 1)) (acc '()))
+                             (if (fx<? j 0) acc
+                                 (own (fx- j 1) (cons (vector-ref frame (fx+ base j)) acc))))))
+             (if (fx<? i 0)
+                 acc
+                 (loop (fx- i 1)
+                       (cons (let ((x (vector-ref slots i)))
+                               (if (pair? x) (unbox (vector-ref frame (car x))) (vector-ref frame x)))
+                             acc)))))))
+
+;; the loop body a recur calls: counts, then runs the compiled loop once it is
+(define (t0-osr-wrap tier body)
+  (lambda (frame)
+    (let ((p (t0-tier-proc tier)))
+      (if p
+          (t0-osr-run tier p frame)
+          (let ((h (fx- (t0-tier-heat tier) 1)))
+            (t0-tier-heat-set! tier h)
+            (cond
+              ((fx>? h 0) (body frame))
+              ((fx=? h 0)
+               (t0-osr-compile! tier)
+               (let ((p (t0-tier-proc tier)))
+                 (if p (t0-osr-run tier p frame) (body frame))))
+              (else
+               ;; failed (or compiling on another thread): stop counting
+               (t0-tier-heat-set! tier -1)
+               (body frame))))))))
 
 ;; --- jolt.op-registry core-op tables ----------------------------------------
 ;; Derived dynamically from jolt.op-registry (loaded in seed/image.ss just
@@ -3057,7 +3522,9 @@
            (jolt-truthy? (t0-ir-get node t0-kw-fl-coerce))
            (jolt-truthy? (t0-ir-get node t0-kw-fl-unbox)))))
 
-(define (t0-fn-uses-self? arities fn-name)
+;; CALLS-OK: a call of the name is not a use (does the name ESCAPE as a value?)
+(define (t0-fn-uses-self? arities fn-name . calls-ok)
+  (define calls-ok? (and (pair? calls-ok) (car calls-ok)))
   (define found #f)
   (define (walk-vec v)
     (when (and (not found) (pvec? v))
@@ -3085,7 +3552,10 @@
                (eq? op t0-kw-the-var) (eq? op t0-kw-the-ns) (eq? op t0-kw-host-static))
            #f)
           ((eq? op t0-kw-invoke)
-           (walk (t0-ir-get nd t0-kw-fn))
+           (let ((f (t0-ir-get nd t0-kw-fn)))
+             (unless (and calls-ok? (pmap? f) (eq? (t0-ir-get f t0-kw-op) t0-kw-local)
+                          (equal? (t0-ir-get f t0-kw-name) fn-name))
+               (walk f)))
            (walk-vec (t0-ir-get nd t0-kw-args)))
           ((or (eq? op t0-kw-let) (eq? op t0-kw-loop))
            (walk-binds (t0-ir-get nd t0-kw-bindings))
@@ -3486,9 +3956,12 @@
       (let* ((k (vector-length inits))
              (body-cell (box #f))
              (target (make-t0-recur-target next-slot k body-cell end-slot))
+             (ltvs0 (t0-cctx-ltvs cctx))
              (body-fn (t0-compile-node (t0-ir-get node t0-kw-body)
-                                       cctx env* end-slot max-box target tail?)))
-        (set-box! body-cell body-fn)
+                                       cctx env* end-slot max-box target tail?))
+             (osr (and (eq? ltvs0 (t0-cctx-ltvs cctx)) (t0-make-osr node env next-slot cctx))))
+        ;; the first pass runs the body directly; only back-edges count
+        (set-box! body-cell (if osr (t0-osr-wrap osr body-fn) body-fn))
         (t0-wrap-bindings next-slot inits body-fn 0)))))
 
 (define (t0-compile-recur node cctx env next-slot max-box recur-target)
@@ -4476,6 +4949,7 @@
                 (t0-cctx-fn-ln-site-set! cctx #f)
                 (when (and has-self? fn-site)
                   (t0-cctx-known-procs-set! cctx (cons (cons fn-name fn-site) prev-kp)))))
+           (ltvs0 (t0-cctx-ltvs cctx))
            (specs
             (let loop ((i 0) (acc '()))
               (if (fx<? i na)
@@ -4498,14 +4972,22 @@
                 (t0-cctx-fn-def-site-set! cctx prev-def-site)
                 (t0-cctx-fn-ln-site-ln-set! cctx prev-ln-ln)
                 (t0-cctx-fn-ln-site-set! cctx prev-ln-site)))
-           ;; capture-free, not ^:once: may be compiled once hot (t0-tierup!)
-           (tier (and (fxzero? nc) (not once?)
-                      (if (and def-init? fn-def-fqn)
-                          (t0-make-tier (t0-ir-get node t0-kw-src-form) (car fn-def-fqn) (cdr fn-def-fqn))
-                          (t0-make-tier (t0-ir-get node t0-kw-src-form)
-                                        (let ((sn (t0-ir-get node t0-kw-src-ns)))
-                                          (if (string? sn) sn (t0-cctx-ns cctx)))
-                                        #f))))
+           ;; compiled once hot (t0-tierup!)
+           (tier (let ((def? (and def-init? fn-def-fqn #t))
+                       (boxed (let ((v (make-vector nc #f)))
+                                (for-each (lambda (e) (when (pair? (cdr e)) (vector-set! v (cadr e) #t)))
+                                          cap-env)
+                                (and (exists (lambda (b) b) (vector->list v)) v))))
+                   ;; a load-time-value ran once, here: compiled, it would run again
+                   (and (eq? ltvs0 (t0-cctx-ltvs cctx))
+                   (t0-make-tier node
+                                 (if def?
+                                     (car fn-def-fqn)
+                                     (let ((sn (t0-ir-get node t0-kw-src-ns)))
+                                       (if (string? sn) sn (t0-cctx-ns cctx))))
+                                 (and def? (cdr fn-def-fqn))
+                                 free-names boxed once?
+                                 (and uses-self? (t0-fn-uses-self? arities fn-name #t) fn-name)))))
            (specs (if tier (map (lambda (a) (t0-heat-arity tier a)) specs) specs))
            ;; Compute arity bitmask, variadic fixed count, and multi-arity table.
            (mask 0)
@@ -5605,12 +6087,13 @@
                                       (and (string? ns) ns)))
                                  (res (call/1cc
                                         (lambda (punt-k)
+                                         (parameterize ((t0-pack-memo (box #f)))
                                           (let ((top-li (make-t0-linfo #f 0 #f)))
                                             (unless (and is-map? (t0-leaf-op? op))
                                               (t0-analyze-liveness prepared '() 0 0 top-li))
                                             (set! cctx (make-t0-cctx punt-k armed ns trace? source-reg? num?
                                                                      top-li top-fnsrc-ns))
-                                            (t0-compile-node prepared cctx '() 0 max-box #f #f))))))
+                                            (t0-compile-node prepared cctx '() 0 max-box #f #f)))))))
                             (if (pair? res)
                                 (t0-record-punt! (car res) (cdr res))
                                 (let ((top-slots (unbox max-box))

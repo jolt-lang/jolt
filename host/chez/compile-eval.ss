@@ -690,13 +690,19 @@
 
 ;; Tier-0 tier-up (interp.ss t0-tierup!): compile a hot fn's source -- the
 ;; (fn* …) form the analyzer recorded for the :fn Tier-0 has been interpreting --
-;; through the compiled path in its namespace, and return its value. Analyzed
-;; again rather than kept as IR (see t0-make-tier), so macros in its body expand
-;; a second time, as rebuilding a spliced closure does (image-embed-plan). Never
-;; teed into an AOT capture: the form that made the fn was captured when it ran.
-;; DEF-NAME is the def's name when the fn is a def's direct init, which is then
-;; emitted as that def emits it (ce-def-init-emit), else #f.
+;; through the compiled path, and return its MAKER: a procedure of the locals
+;; LOCALS (names: the fn's captures, and the wrapper its escaping own name binds
+;; to) returning the compiled fn. The form is analyzed again in REENV, the env
+;; it was analyzed in (analyzer analyze-in), so it names the classes it named and
+;; knows what was known about its captures; macros in its body expand a second
+;; time, as rebuilding a spliced closure does (image-embed-plan). Never teed into
+;; an AOT capture: the form that made the fn was captured when it ran. DEF-NAME
+;; is the def's name when the fn is a def's direct init, which is then emitted as
+;; that def emits it (ce-def-init-emit), else #f. A hot loop (interp.ss t0-osr)
+;; comes the same way: FORM is (loop* [b b …] …), LOCALS the locals in scope at
+;; it and then its bindings, and the maker runs the loop.
 (define ce-tierup-count 0)
+(define ce-kw-line-base (keyword "jolt.analyzer" "line-base"))
 ;; Emit a def's direct fn init as the def does, without the def: under the
 ;; back end's bindings that emit-def-node makes, so the lambda is bound under
 ;; the def's qualified name (what a backtrace and a StackOverflowError name the
@@ -713,18 +719,28 @@
           (var-cell-lookup "jolt.backend-scheme.session" "*qualifying-ns*")
           (if (jolt-truthy? src-reg?) ns jolt-nil))
         (lambda () (jolt-ce-emit node def-name))))))
-(define (ce-compile-fn-form form ns def-name)
+(define (ce-compile-fn-form form ns def-name reenv locals)
   (set! ce-tierup-count (+ ce-tierup-count 1))
-  (parameterize ((jolt-aot-capture #f)
-                 (jolt-aot-tier0-tee #f)
-                 (jolt-eval-site-armed #f)
-                 (jolt-name-frame
-                  (make-jolt-name-frame (jolt-form-name-base ce-tierup-count ns "t:"))))
-    (let-values (((node ctx) (ce-analyze-form form ns #f)))
-      (jolt-ce-run-datum
-        (ce-emit-node-with node ctx
-                           (if def-name (ce-def-init-emit ns def-name) jolt-ce-emit))
-        #f #f))))
+  (let ((lb (jolt-get reenv ce-kw-line-base jolt-nil))
+        (munge (var-deref "jolt.backend-scheme.names" "munge-name")))
+    (parameterize ((jolt-aot-capture #f)
+                   (jolt-aot-tier0-tee #f)
+                   (jolt-eval-site-armed #f)
+                   (jolt-emit-line-base (and (fixnum? lb) lb))
+                   (jolt-name-frame
+                    (make-jolt-name-frame (jolt-form-name-base ce-tierup-count ns "t:"))))
+      (let* ((ctx (make-analyze-ctx ns))
+             (node (parameterize ((hc-compiling-to-run #t))
+                     ((var-deref "jolt.analyzer" "analyze-in")
+                      ctx form reenv (apply jolt-vector locals))))
+             (_ (jolt-check-node! node))
+             (scm (ce-emit-node-with node ctx
+                                     (if def-name (ce-def-init-emit ns def-name) jolt-ce-emit))))
+        (jolt-ce-run-datum
+          (string-append "(lambda ("
+                         (apply string-append (map (lambda (nm) (string-append (munge nm) " ")) locals))
+                         ") " scm ")")
+          #f #f)))))
 
 (define (ce-analyze-form form ns armed)
   (let* ((ctx (make-analyze-ctx ns))

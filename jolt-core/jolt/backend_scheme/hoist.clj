@@ -322,7 +322,7 @@
 ;; not use; nothing reads the cells that is not also emitted by the same pass. A
 ;; quoted {:op :recur} still answers true, through the :quote node rather than
 ;; through :src-form — pre-existing, equally harmless, and left alone.
-(def ^:private node-payload-keys #{:src-form :free-names :live-names})
+(def ^:private node-payload-keys #{:src-form :free-names :live-names :reenv})
 
 (defn- node-tree-any?
   "Does any node in this tree satisfy pred? Walks map values and sequential

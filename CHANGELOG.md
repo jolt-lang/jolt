@@ -25,6 +25,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- **Hot code loaded from source runs compiled.** A namespace the AOT cache
+  misses runs on Tier-0, the closure interpreter; a fn that gets hot there is
+  now compiled and swapped in whatever it captures (closures, `letfn`
+  siblings, `lazy-seq` bodies), and a loop that runs long inside one call moves
+  to compiled code at its next `recur`. A 20M-iteration loop went from 1.25 s
+  to 0.075 s on a cold run. What sites keep for this is bounded by
+  `JOLT_TIERUP_BUDGET_MB` (default 64); a 10,000-fn project keeps about 13 MB.
+  A site made before a macro, protocol, type or refer it names is redefined
+  stays interpreted.
+
 - **Compiled namespaces take about a third less memory and load faster.**
   Chez's inspector information, which jolt keeps for the source position of
   every frame, also held an s-expression printed from the expanded code for

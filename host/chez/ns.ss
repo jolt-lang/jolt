@@ -895,6 +895,8 @@
 (define (ns-check-replacement! cns nm)
   (let ((old (ns-replaced-refer cns nm)))
     (and old
+         ;; the name now resolves to another var (rt.ss jolt-resolve-epoch)
+         (begin (jolt-resolve-epoch-bump!) #t)
          (let ((msg (ns-refer-replace-message cns nm old)))
            (ns-err-println msg)
            msg))))

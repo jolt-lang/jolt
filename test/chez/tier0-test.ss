@@ -2196,8 +2196,104 @@
             (let ((n0 (tiered)))
               (ev "(def tu-c (let [k 5] (fn [x] (+ x k))))")
               (ev "(dotimes [i 200] (tu-c i))")
-              (ok "tier-up: a closure with captures stays interpreted" (= (tiered) n0))
-              (ok "tier-up: ...and answers" (equal? (ev "(tu-c 1)") 6))))))
+              (ok "tier-up: a closure with captures is compiled" (> (tiered) n0))
+              (ok "tier-up: ...and answers with its captures" (equal? (ev "(tu-c 1)") 6)))
+            ;; instances of one site: each compiled over its own captures, those
+            ;; made before (swapped) and after (made compiled)
+            (ev "(defn tu-adder [n] (fn [x] (+ x n)))")
+            (ev "(def tu-a1 (tu-adder 1))")
+            (ev "(dotimes [i 200] (tu-a1 i))")
+            (ok "tier-up: instances keep their own captures"
+                (eq? (ev "(= [(tu-a1 1) ((tu-adder 100) 1) (map (tu-adder 2) [1 2])] [2 101 [3 4]])") #t))
+            ;; a captured ^double local keeps its hint (analyzer :reenv)
+            (ev "(def tu-d (let [^double d 1.5] (fn [x] (+ x d))))")
+            (ev "(dotimes [i 200] (tu-d 1.0))")
+            (ok "tier-up: a captured hinted local" (equal? (ev "(tu-d 2.0)") 3.5))
+            ;; a fn's own name, escaping as a value, is still the fn
+            (ev "(defn tu-me [] tu-me)")
+            (ev "(def tu-h (let [k 3] (fn tu-self [x] (if (pos? x) (tu-self (dec x)) [k tu-self]))))")
+            (ev "(dotimes [i 200] (tu-me) (tu-h 2))")
+            (ok "tier-up: an escaping own name is the fn itself"
+                (eq? (ev "(and (identical? tu-me (tu-me)) (identical? tu-h (second (tu-h 3))) (= 3 (first (tu-h 0))))") #t))
+            ;; class names of the fns a compiled fn makes are the ones Tier-0 gave
+            (ev "(defn tu-outer [n] (fn tu-inner [] (fn [] n)))")
+            (let ((c0 (ev "(pr-str [(class (tu-outer 1)) (class ((tu-outer 1)))])")))
+              (ev "(dotimes [i 200] ((tu-outer i)))")
+              (ok "tier-up: inner fn class names are kept"
+                  (equal? (ev "(pr-str [(class (tu-outer 1)) (class ((tu-outer 1)))])") c0)))
+            ;; letfn captures are filled after the fns are made
+            (ev "(defn tu-even? [n] (letfn [(e? [n] (if (zero? n) true (o? (dec n)))) (o? [n] (if (zero? n) false (e? (dec n))))] (e? n)))")
+            (ok "tier-up: letfn siblings" (eq? (ev "(= [(tu-even? 300) (tu-even? 301)] [true false])") #t))
+            ;; a ^:once site (lazy-seq's body) hot across many instances
+            (ev "(defn tu-lz [s] (lazy-seq (when (seq s) (cons (inc (first s)) (tu-lz (rest s))))))")
+            (ok "tier-up: ^:once fns" (equal? (ev "(reduce + (tu-lz (range 500)))") 125250))
+            (ev "(defn tu-mo [] (let [a (atom []) m {:a (swap! a conj 1) :b (swap! a conj 2) :c (swap! a conj 3) :d (swap! a conj 4) :e (swap! a conj 5) :f (swap! a conj 6) :g (swap! a conj 7) :h (swap! a conj 8) :i (swap! a conj 9)}] @a))")
+            (ev "(dotimes [i 200] (tu-mo))")
+            (ok "tier-up: a map literal still evaluates in source order"
+                (eq? (ev "(= (tu-mo) [1 2 3 4 5 6 7 8 9])") #t))
+;; what Tier-0 already did, or the source meant then, is kept: a
+            ;; load-time-value runs once; a macro or protocol redefined later
+            ;; does not reach a site made before it
+            (ev "(def tu-ln (atom 0))")
+            (ev "(defn tu-ltv [] (jolt.host/load-time-value (swap! tu-ln inc)))")
+            (ev "(dotimes [i 200] (tu-ltv))")
+            (ok "tier-up: a load-time-value runs once" (equal? (ev "@tu-ln") 1))
+            (ev "(defmacro tu-mac [] 1)")
+            (ev "(defn tu-um [] (tu-mac))")
+            (ev "(defmacro tu-mac [] 2)")
+            (ev "(dotimes [i 200] (tu-um))")
+            (ok "tier-up: a later macro redefinition" (equal? (ev "(tu-um)") 1))
+            (ev "(defprotocol TuP (tu-pm [x]))")
+            (ev "(defn tu-mk [] (reify TuP (tu-pm [_] :old)))")
+            (ev "(defprotocol TuP (tu-pm [x]))")
+            (ev "(dotimes [i 200] (tu-mk))")
+            (ok "tier-up: a later protocol redefinition" (eq? (ev "(satisfies? TuP (tu-mk))") #f))
+            (let ((n0 (tiered)))
+              (ev "(def tu-lv (loop [i 0 s 0] (if (< i 1000) (recur (inc i) (+ s (jolt.host/load-time-value (swap! tu-ln inc)))) s)))")
+              (ok "osr: a loop with a load-time-value stays on Tier-0"
+                  (and (eq? (ev "(= [tu-lv @tu-ln] [2000 2])") #t) (= (tiered) n0))))
+            ;; a def's ^long name hint still coerces the compiled fn's return
+            (ev "(defn ^long tu-rl [x] x)")
+            (ev "(dotimes [i 200] (tu-rl i))")
+            (ok "tier-up: a def's ^long return hint" (eq? (ev "(= [3 Long/MAX_VALUE] [(tu-rl 7/2) (tu-rl 1e300)])") #t))
+            ;; a long loop inside one call moves to compiled code mid-run (t0-osr)
+            (let ((n0 (tiered)))
+              (ev "(defn tu-sum [n] (loop [i 0 acc 0] (if (< i n) (recur (inc i) (+ acc i)) acc)))")
+              (ok "osr: a loop in one call answers the same" (equal? (ev "(tu-sum 100000)") 4999950000))
+              (ok "osr: the loop compiled mid-call" (> (tiered) n0)))
+            (ok "osr: an outer local, a shadowed one, closures over loop locals"
+                (eq? (ev "(= [1000 [1001 1002] true] (let [k 3 x 10] (loop [x 0 v []] (if (< x 1000) (recur (inc x) (conj v (fn [] (+ x k)))) [x (mapv #(%) (take-last 2 v)) (= (class (first v)) (class (peek v)))]))))") #t))
+            (ok "osr: a hinted ^double loop local"
+                (equal? (ev "(loop [^double x 0.0 i 0] (if (< i 1000) (recur (+ x 0.5) (inc i)) x))") 500.0))
+            (ok "osr: an inner loop compiled while its outer one runs on"
+                (equal? (ev "(let [a (atom 0)] (dotimes [i 3] (loop [j 0] (when (< j 1000) (swap! a inc) (recur (inc j))))) @a)") 3000))
+            (ok "osr: a letfn sibling in scope"
+                (eq? (ev "(letfn [(f [x] (* 2 x))] (loop [i 0 s 0] (if (< i 1000) (recur (inc i) (+ s (f i))) (= s 999000))))") #t))
+            (ok "osr: destructuring loop"
+                (equal? (ev "(loop [[a b] [0 1] n 0] (if (< n 1000) (recur [b (mod (+ a b) 1000)] (inc n)) a))")
+                        (ev "(loop [[a b] [0 1] n 0] (if (< n 10) (recur [b (mod (+ a b) 1000)] (inc n)) (let [r (atom [a b])] (dotimes [_ 990] (let [[a b] @r] (reset! r [b (mod (+ a b) 1000)]))) (first @r))))")))
+            ;; the budget: a site past it is not tiered; what a collected fn
+            ;; kept is returned, and the next site gets a tier again
+            (let ((b0 t0-tierup-budget)
+                  (tier-of (lambda (v) (t0-fn-spec-tier (t0-fn-data-spec (wrapper-procedure-data (var-deref "user" v)))))))
+              (ev "(def tu-junk (fn [a b c] (let [x (+ a b)] [x c {:k a :j b}])))")
+              (ok "tier-up: a cold site keeps a packed source" (> (stat-ref (jolt-tier0-stats) 'tier-retained) 0))
+              ;; earlier forms' dead sites returned first, so the budget is what
+              ;; the live ones keep
+              (collect (collect-maximum-generation))
+              (jolt-with-mutex t0-tierup-mu (t0-reclaim!))
+              (set! t0-tierup-budget (stat-ref (jolt-tier0-stats) 'tier-retained))
+              (dynamic-wind
+                (lambda () #f)
+                (lambda ()
+                  (ev "(def tu-x (fn [] 1))")
+                  (ok "tier-up: past the budget a site is not tiered" (not (tier-of "tu-x")))
+                  (ev "(def tu-junk nil)")
+                  (collect (collect-maximum-generation))
+                  (ev "(def tu-y (fn [] 2))")
+                  (ok "tier-up: a collected fn's share is returned" (and (tier-of "tu-y") #t))
+                  (ok "tier-up: ...and the fns answer" (eq? (ev "(= [(tu-x) (tu-y)] [1 2])") #t)))
+                (lambda () (set! t0-tierup-budget b0)))))))
       (lambda () (set! t0-tierup-threshold prev-threshold))))
 
   (printf "tier0: ~a checks, ~a failure(s)\n" total fails)

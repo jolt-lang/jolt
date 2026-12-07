@@ -272,6 +272,10 @@
 ;;                           replaced the param (a spliced body has no arity).
 ;;   :src-form :free-names   a :fn literal's source and captured names, the pair
 ;;                           the state image rebuilds a closure from (analyzer).
+;;   :reenv                  the env a :fn literal (or :loop) was analyzed in,
+;;                           trimmed to what analyzing its :src-form again needs
+;;                           (Tier-0 tier-up and loop OSR; analyzer analyze-in).
+;;                           A :loop carries :src-form too; a spliced one neither.
 ;;   :live-names :src-ns     what a SPLICED copy of that literal actually
 ;;                           captures, and the namespace its form was written in
 ;;                           (jolt.passes.inline).
