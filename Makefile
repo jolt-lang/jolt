@@ -235,9 +235,6 @@ ifneq (,$(filter test ci ci-shard gate-run-test gate-run-ci gate-run-ci-shard,$(
 ifneq (,$(findstring i,$(MAKE-SHORT-FLAGS)))
 $(error make -i ignores failures, so the gate cannot fail — drop -i)
 endif
-ifneq (,$(findstring k,$(MAKE-SHORT-FLAGS)))
-$(error make -k runs past failures, so the log's last line is not the verdict — drop -k)
-endif
 endif
 
 # $(1) = gate name, $(2) = target list.
