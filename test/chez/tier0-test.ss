@@ -2252,6 +2252,13 @@
               (ev "(def tu-lv (loop [i 0 s 0] (if (< i 1000) (recur (inc i) (+ s (jolt.host/load-time-value (swap! tu-ln inc)))) s)))")
               (ok "osr: a loop with a load-time-value stays on Tier-0"
                   (and (eq? (ev "(= [tu-lv @tu-ln] [2000 2])") #t) (= (tiered) n0))))
+            ;; a fn's own recur in one long call, with a capture and a hinted param
+            (let ((n0 (tiered)))
+              (ev "(def tu-fr (let [k 2] (fn [^long i acc] (if (< i 100000) (recur (inc i) (+ acc k)) [i acc]))))")
+              (ok "osr: a fn-level recur in one call" (eq? (ev "(= (tu-fr 0 0) [100000 200000])") #t))
+              (ok "osr: ...compiled mid-call" (> (tiered) n0)))
+            (ev "(defn tu-frs [n acc] (if (pos? n) (recur (dec n) (conj acc tu-frs)) (every? #(identical? % tu-frs) acc)))")
+            (ok "osr: an escaping own name across a fn-level recur" (eq? (ev "(tu-frs 20000 [])") #t))
             ;; a def's ^long name hint still coerces the compiled fn's return
             (ev "(defn ^long tu-rl [x] x)")
             (ev "(dotimes [i 200] (tu-rl i))")

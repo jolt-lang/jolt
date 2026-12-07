@@ -1417,7 +1417,7 @@
 ;; holding a load-time-value (Tier-0 ran it already), and one made before
 ;; something its source names was redefined (t0-tier-faithful?). A long loop
 ;; inside ONE call never re-enters an arity; its back-edges count instead
-;; (t0-osr, below).
+;; (t0-fn-osr-wrap and t0-osr, below).
 ;;
 ;; JOLT_TIERUP_THRESHOLD sets the count; 0 turns tier-up off.
 (define-record-type t0-tier
@@ -1798,6 +1798,35 @@
     (when vfixed (jolt-register-variadic! vfixed w))
     w))
 
+;; --- fn-level recur -----------------------------------------------------------
+;; A fixed arity that recurs onto its own params is a loop too: its back-edges
+;; count as calls, and once the fn is compiled the recur calls the compiled fn
+;; with the params' current values (a recur is in tail position, so that call's
+;; value is this one's). The compiled fn is made from the frame's captures
+;; (slots 0..nc-1) and wrapper (self-slot), as an instance's would be. Not for a
+;; variadic arity: its rest seq would have to be spread through apply.
+(define t0-recur-cells (make-thread-parameter #f))
+(define (t0-fn-osr-run tier frame pbase n self-slot nc)
+  (let ((p (if (t0-tier-shared? tier)
+               (t0-tier-proc tier)
+               (let ((caps (make-vector nc)))
+                 (let loop ((i 0))
+                   (when (fx<? i nc) (vector-set! caps i (vector-ref frame i)) (loop (fx+ i 1))))
+                 (apply (t0-tier-proc tier)
+                        (t0-maker-args tier (and self-slot (vector-ref frame self-slot)) caps))))))
+    (apply p (let loop ((i (fx- n 1)) (acc '()))
+               (if (fx<? i 0) acc (loop (fx- i 1) (cons (vector-ref frame (fx+ pbase i)) acc)))))))
+(define (t0-fn-osr-wrap tier body pbase n self-slot nc)
+  (lambda (frame)
+    (if (t0-tier-proc tier)
+        (t0-fn-osr-run tier frame pbase n self-slot nc)
+        (let ((h (fx- (t0-tier-heat tier) 1)))
+          (t0-tier-heat-set! tier h)
+          (when (fx=? h 0) (t0-tierup! tier))
+          (if (t0-tier-proc tier)
+              (t0-fn-osr-run tier frame pbase n self-slot nc)
+              (body frame))))))
+
 ;; --- loop OSR ----------------------------------------------------------------
 ;; A loop that runs long inside one call. Each loop site counts its back-edges
 ;; (a recur calls the loop body through its target's cell); at
@@ -1808,8 +1837,9 @@
 ;; it compiled returns what the maker runs from the frame's current values: a
 ;; recur is in tail position of its loop, so that is the loop's value. Every
 ;; activation of the site, running or new, moves over at its next back-edge.
-;; Not for a loop the inline pass spliced (renamed), a fn arity's own recur, or
-;; a binding vector the loop* form does not spell plainly (no ns, no repeats).
+;; Not for a loop the inline pass spliced (renamed) or a binding vector the
+;; loop* form does not spell plainly (no ns, no repeats). A fn arity's own recur
+;; is the fn's (t0-fn-osr-wrap).
 (define-record-type t0-osr
   (parent t0-tier)
   ;; slots: the frame entry per outer name (slot, or (slot . #t) a letrec box);
@@ -4836,6 +4866,10 @@
                       (t0-entry-fn0 frame))
                     t0-entry-fn0)))
           (set-box! body-cell body-fn)
+          ;; a fixed arity's own recur moves to the compiled fn (t0-fn-osr-wrap)
+          (let ((rc (t0-recur-cells)))
+            (when (and rc self-rec? (not variadic?))
+              (set-box! rc (cons (vector body-cell pbase n-params) (unbox rc)))))
           (make-t0-arity-spec nf variadic? pbase (unbox max-box) t0-entry-fn)))))
 
 (define (t0-compile-fn node cctx env)
@@ -4950,15 +4984,17 @@
                 (when (and has-self? fn-site)
                   (t0-cctx-known-procs-set! cctx (cons (cons fn-name fn-site) prev-kp)))))
            (ltvs0 (t0-cctx-ltvs cctx))
+           (rcells (box '()))
            (specs
-            (let loop ((i 0) (acc '()))
-              (if (fx<? i na)
-                  (loop (fx+ i 1)
-                        (cons (t0-compile-arity (pvec-nth-d arities i jolt-nil)
-                                                cctx cap-env fn-name self-slot pbase
-                                                once-mask once-slot single? nc once?)
-                              acc))
-                  (reverse acc))))
+            (parameterize ((t0-recur-cells rcells))
+              (let loop ((i 0) (acc '()))
+                (if (fx<? i na)
+                    (loop (fx+ i 1)
+                          (cons (t0-compile-arity (pvec-nth-d arities i jolt-nil)
+                                                  cctx cap-env fn-name self-slot pbase
+                                                  once-mask once-slot single? nc once?)
+                                acc))
+                    (reverse acc)))))
            (_ (begin
                 (t0-cctx-armed-set! cctx prev-armed)
                 (t0-cctx-fn-site-set! cctx prev-site)
@@ -4989,6 +5025,12 @@
                                  free-names boxed once?
                                  (and uses-self? (t0-fn-uses-self? arities fn-name #t) fn-name)))))
            (specs (if tier (map (lambda (a) (t0-heat-arity tier a)) specs) specs))
+           (_ (when (and tier (not once?) (or self-slot (not (t0-tier-self tier))))
+                (for-each (lambda (c)
+                            (let ((cell (vector-ref c 0)))
+                              (set-box! cell (t0-fn-osr-wrap tier (unbox cell) (vector-ref c 1)
+                                                             (vector-ref c 2) self-slot nc))))
+                          (unbox rcells))))
            ;; Compute arity bitmask, variadic fixed count, and multi-arity table.
            (mask 0)
            (vfixed #f)
