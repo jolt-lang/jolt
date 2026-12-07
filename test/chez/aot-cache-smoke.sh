@@ -738,66 +738,19 @@ erun() {
     (require 'elib.core)
     (println :embedded (fn? elib.core/a) (elib.core/b 35))" 2>&1
 }
-if [ "$tier0_on" = 1 ]; then
-  # Strict xfail under JOLT_TIER0=1 — owned by pellet jolt-78 ("Register Tier-0
-  # closures in fn-form-registry for macro splicing"). A namespace-level fallback
-  # to compiled capture on this error cannot be done safely without double-
-  # executing earlier top-level side effects in the namespace. Still verify named
-  # var-root fns round-trip through the fasl on Tier-0, and strictly require the
-  # exact jolt-78 error (failing as XPASS once jolt-78 fixes it, so this branch
-  # must be removed then).
-  cat > "$elib/src/elib/named.clj" <<'CLJ'
-(ns elib.named)
-(defmacro named-fn [] (deref #'clojure.core/memfn))
-(def a (named-fn))
-CLJ
-  enrun() {
-    JOLT_DEBUG=1 JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$cache_e" JOLT_QUIET=1 "$jolt" -e "
-      (require 'jolt.deps) (jolt.deps/add-deps {:deps {'elib/elib {:local/root \"$elib\"}}})
-      (require 'elib.named)
-      (println :embedded (fn? elib.named/a))" 2>&1
-  }
-  cache_e="$(mktemp -d)"
-  en_cold="$(enrun || true)"
-  en_warm="$(enrun || true)"
-  e_cold_rc=0; e_cold="$(erun)" || e_cold_rc=$?
-  e_cold_so="$(find "$cache_e" -name 'elib.core-*.so' | wc -l | tr -d ' ')"
-  e_warm_rc=0; e_warm="$(erun)" || e_warm_rc=$?
-  if echo "$e_cold" | grep -q ':embedded true 42' || [ "$e_cold_rc" -eq 0 ]; then
-    echo "FAIL: (w) XPASS: elib.core anon-fn succeeded under Tier-0 (rc=$e_cold_rc); remove the jolt-78 strict xfail branch"
-    fails=$((fails+1)); show_stderr
-  elif echo "$en_cold" | grep -q ':embedded true' \
-     && echo "$en_warm" | grep -q ':embedded true' \
-     && echo "$en_warm" | grep -q 'hit elib.named' \
-     && [ "$e_cold_rc" -ne 0 ] && [ "$e_warm_rc" -ne 0 ] \
-     && [ "$e_cold_so" -eq 0 ] \
-     && ! echo "$e_warm" | grep -q ':embedded true 42' \
-     && echo "$e_cold" | grep -q 'error\[analyze/unsupported-form\]: Cannot compile this value into code:' \
-     && echo "$e_cold" | grep -q 'raised while expanding the `anon-fn` macro' \
-     && echo "$e_warm" | grep -q 'error\[analyze/unsupported-form\]: Cannot compile this value into code:' \
-     && echo "$e_warm" | grep -q 'raised while expanding the `anon-fn` macro'; then
-    echo "PASS: (w) embedded named fn round-trips through fasl (anon-fn strict xfail: jolt-78)"; pass=$((pass+1)); : > "$errlog"
-  else
-    echo "FAIL: (w) Tier-0: named cold=$(echo "$en_cold" | grep -c ':embedded true') warm=$(echo "$en_warm" | grep -c ':embedded true') hit=$(echo "$en_warm" | grep -c 'hit elib.named') anon_rc=$e_cold_rc/$e_warm_rc so=$e_cold_so"
-    echo "$e_cold" | tail -4 | sed 's/^/    /'
-    fails=$((fails+1)); show_stderr
-  fi
-  rm -rf "$cache_e" "$elib"
+cache_e="$(mktemp -d)"
+e_cold="$(erun || true)"
+e_warm="$(erun || true)"
+if echo "$e_cold" | grep -q ':embedded true 42' \
+   && echo "$e_warm" | grep -q ':embedded true 42' \
+   && echo "$e_warm" | grep -q 'hit elib.core'; then
+  echo "PASS: (w) an embedded live value round-trips through the fasl"; pass=$((pass+1)); : > "$errlog"
 else
-  cache_e="$(mktemp -d)"
-  e_cold="$(erun || true)"
-  e_warm="$(erun || true)"
-  if echo "$e_cold" | grep -q ':embedded true 42' \
-     && echo "$e_warm" | grep -q ':embedded true 42' \
-     && echo "$e_warm" | grep -q 'hit elib.core'; then
-    echo "PASS: (w) an embedded live value round-trips through the fasl"; pass=$((pass+1)); : > "$errlog"
-  else
-    echo "FAIL: (w) cold=$(echo "$e_cold" | grep -c ':embedded true 42') warm=$(echo "$e_warm" | grep -c ':embedded true 42') hit=$(echo "$e_warm" | grep -c 'hit elib.core')"
-    echo "$e_warm" | tail -4 | sed 's/^/    /'
-    fails=$((fails+1)); show_stderr
-  fi
-  rm -rf "$cache_e" "$elib"
+  echo "FAIL: (w) cold=$(echo "$e_cold" | grep -c ':embedded true 42') warm=$(echo "$e_warm" | grep -c ':embedded true 42') hit=$(echo "$e_warm" | grep -c 'hit elib.core')"
+  echo "$e_warm" | tail -4 | sed 's/^/    /'
+  fails=$((fails+1)); show_stderr
 fi
+rm -rf "$cache_e" "$elib"
 
 # --- Phase 6: compile-time-relevance narrowing (JOLT_AOT_NARROW) --------------
 # With direct-linking and whole-program inference off (plain `jolt run`), a

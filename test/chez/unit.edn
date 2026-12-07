@@ -1430,7 +1430,7 @@
   ;; ...and a closure over a letfn binder refuses rather than rebuilding: the
   ;; binder's value can close over this one again, so rebuilding each capture as
   ;; code would never finish (under Tier-0 it hung before the refusal).
-  {:suite "embedded-value" :expr "(do (letfn [(f [n] (if (zero? n) :done (g (dec n)))) (g [n] (f n))] (defmacro ev-lr [] (fn [] (f 3)))) (try ((ev-lr)) :no-throw (catch Throwable t (boolean (re-find #\"Cannot compile this value into code\" (or (.getMessage t) \"\"))))))" :expected "true"}
+  {:suite "embedded-value" :expr "(do (letfn [(f [n] (if (zero? n) :done (g (dec n)))) (g [n] (f n))] (defmacro ev-lr [] (fn [] (f 3)))) (try (eval (quote ((ev-lr)))) :no-throw (catch Throwable t (boolean (re-find #\"Cannot compile this value into code\" (or (.getMessage t) \"\"))))))" :expected "true"}
 
   ;; the feature set is {:jolt :clj :default}. :bb is NOT in it: a library's :bb
   ;; branch is written for babashka's host model, not jolt's, and taking it sent
