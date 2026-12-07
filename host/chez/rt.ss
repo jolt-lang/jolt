@@ -1994,7 +1994,8 @@
 (define jolt-shared-strings-mu (make-mutex))
 (define (jolt-shared-string s)
   (jolt-with-mutex jolt-shared-strings-mu
-    (car (hashtable-cell jolt-shared-strings s #t))))
+    (or (hashtable-ref jolt-shared-strings s #f)
+        (begin (hashtable-set! jolt-shared-strings s s) s))))
 (define jolt-callsite-table (make-hashtable string-hash string=?))
 (define jolt-tail-exits (make-hashtable string-hash string=?))
 (define jolt-tail-entries (make-hashtable string-hash string=?))

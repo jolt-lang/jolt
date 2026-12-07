@@ -348,6 +348,20 @@
     (unless (hashtable-ref seen k #f)
       (hashtable-set! seen k #t)
       (hashtable-set! tbl key (cons entry (hashtable-ref tbl key '()))))))
+;; One copy of each name a load-time registry keeps. A name arrives as a
+;; constant of the code registering it, and a fasl shares constants only within
+;; a top-level form, so every form calling clojure.core/str brought its own
+;; "clojure.core/str", every fn literal in malli.core its own "malli.core", and
+;; the registries kept them all: thousands of copies of the common names after a
+;; large app loads. A registry stores (jolt-shared-string s) instead, the first
+;; copy of S it was given. Names only: the table keeps every string it is
+;; handed for good.
+(define jolt-shared-strings (make-hashtable string-hash string=?))
+(define jolt-shared-strings-mu (make-mutex))
+(define (jolt-shared-string s)
+  (jolt-with-mutex jolt-shared-strings-mu
+    (or (hashtable-ref jolt-shared-strings s #f)
+        (begin (hashtable-set! jolt-shared-strings s s) s))))
 ;; A TAIL call whose callee is dynamic (a fn value, a keyword, a collection) has
 ;; no callee to name, so the emitter registers it as "?" and it lands only here:
 ;; fqn -> (line …). Nothing walks through it. It answers one question, whether a
@@ -355,8 +369,10 @@
 ;; (source-registry jolt-site-exited?), which a dynamic tail call answers the
 ;; same way a static one does.
 (define jolt-dynamic-tail-lines (make-hashtable string-hash string=?))
-(define (jolt-register-callsite! fqn line0 callee tail?)
+(define (jolt-register-callsite! fqn0 line0 callee0 tail?)
   (define line (jolt-unit-line line0))
+  (define fqn (jolt-shared-string fqn0))
+  (define callee (jolt-shared-string callee0))
   (if (string=? callee "?")
       (jolt-table-add! jolt-dynamic-tail-lines fqn line)
       (begin
@@ -755,8 +771,19 @@
       (let ((l (jolt-get m jolt-meta-kw-line jolt-nil)))
         (if (jolt-unit-line-rel? l) (jolt-assoc1 m jolt-meta-kw-line (jolt-unit-line l)) m))
       m))
+;; A def's :file, one string per file rather than one per def: each def's
+;; metadata map is a constant of its own top-level form (jolt-shared-string).
+(define jolt-meta-kw-file (keyword #f "file"))
+(define (jolt-meta-shared-file m)
+  (if (pmap? m)
+      (let ((f (jolt-get m jolt-meta-kw-file jolt-nil)))
+        (if (string? f)
+            (let ((g (jolt-shared-string f)))
+              (if (eq? f g) m (jolt-assoc1 m jolt-meta-kw-file g)))
+            m))
+      m))
 (define (def-var-with-meta! ns name v m0)
-  (define m (jolt-meta-unit-line m0))
+  (define m (jolt-meta-shared-file (jolt-meta-unit-line m0)))
   (let ((c (def-var! ns name v)))
     (var-cell-meta-set! c m)
     (var-cell-dynamic?-set! c (var-meta-dynamic? m))
@@ -773,7 +800,7 @@
 ;; Attach meta to an already-interned var (the declare/no-init emission path:
 ;; (def ^:dynamic *x*) must be bindable before its root is set).
 (define (set-var-meta! ns name m0)
-  (define m (jolt-meta-unit-line m0))
+  (define m (jolt-meta-shared-file (jolt-meta-unit-line m0)))
   (let ((c (jolt-var ns name)))
     (var-cell-meta-set! c m)
     (var-cell-dynamic?-set! c (var-meta-dynamic? m))))
