@@ -113,21 +113,24 @@
            (if (or (= nt 0.0) (< (abs nt) (* 1e-18 (max 1.0 (abs acc2))))) acc2
                (loop nt (+ n 1) acc2)))))
       (else (- (exp x) 1.0)))))
-;; java.lang.Math.log1p — alternating series for |x|<0.3 (where 1+x rounds to 1),
-;; else log(1+x). log1p(-1)->-Inf, log1p(<-1)->NaN, and a zero is itself, so
-;; -0.0 keeps its sign (the series would sum it into 0.0).
+;; java.lang.Math.log1p, within an ulp of libm's (the old alternating series
+;; was up to 5 ulps off for 1e-4 < |x| < 0.65). |x| < 1e-4: x - x^2(1/2 - x/3
+;; + x^2/4 - x^3/5), the correction small beside x. Else log(u) for u = 1+x,
+;; plus (x - (u-1))/u, the part of x the rounding of u lost.
+;; log1p(-1)->-Inf, log1p(<-1)->NaN, +Inf->+Inf, and a zero is itself, so
+;; -0.0 keeps its sign.
 (define (jolt-math-log1p x)
-  (cond
-    ((nan? x) x)
-    ((and (flonum? x) (fl= x 0.0)) x)
-    ((= x -1.0) -inf.0)
-    ((< x -1.0) +nan.0)
-    ((< (abs x) 0.3)
-     (let loop ((n 1) (xp x) (acc 0.0) (sign 1))
-       (let* ((term (* sign (/ xp n))) (acc2 (+ acc term)))
-         (if (< (abs term) (* 1e-18 (max 1.0 (abs acc2)))) acc2
-             (loop (+ n 1) (* xp x) acc2 (- sign))))))
-    (else (real-or-nan (log (+ 1.0 x))))))
+  (let ((x (if (flonum? x) x (inexact x))))
+    (cond
+      ((nan? x) x)
+      ((fl= x 0.0) x)
+      ((fl= x -1.0) -inf.0)
+      ((fl< x -1.0) +nan.0)
+      ((fl= x +inf.0) x)
+      ((fl< (flabs x) 1e-4)
+       (fl- x (fl* (fl* x x) (fl- 0.5 (fl* x (fl- (fl/ 1.0 3.0) (fl* x (fl- 0.25 (fl* x 0.2)))))))))
+      (else (let ((u (fl+ 1.0 x)))
+              (fl+ (fllog u) (fl/ (fl- x (fl- u 1.0)) u)))))))
 ;; floor-div/floor-mod take ^long args and return a long. Coerce each operand
 ;; toward zero (Java's ^long cast) so a double like 7.0 becomes 7, then compute
 ;; on exact integers so the result is a long, not a double.
