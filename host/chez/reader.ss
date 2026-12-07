@@ -819,7 +819,7 @@
 ;; ("mylib/where.clj"), as on the JVM, whatever the root's spelling ("./src",
 ;; an absolute path, a jar), so the :file a def carries is the same wherever the
 ;; project sits. The path stays the reader's file: what identifies the file being
-;; walked (rt.ss var-def-ordinal-key) is where it is. The loader installs the
+;; walked (rt.ss var-def-ordinals) is where it is. The loader installs the
 ;; mapping (loader.ss ldr-source-name); without a loader the name is the path.
 (define rdr-file-name-of (lambda (f) f))
 (define (set-rdr-file-name-of! proc) (set! rdr-file-name-of proc))

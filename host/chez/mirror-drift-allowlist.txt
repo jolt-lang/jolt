@@ -9,6 +9,8 @@
 # longer diverges is STALE and fails the gate — the list only shrinks
 # truthfully.
 host/chez/hasheq.ss::big-integer-hashcode
+host/chez/hasheq.ss::compute-keyword-hasheq
+host/chez/hasheq.ss::compute-symbol-hasheq
 host/chez/hasheq.ss::double-hasheq
 host/chez/hasheq.ss::double-to-raw-bits
 host/chez/hasheq.ss::entry-hasheq
@@ -21,12 +23,15 @@ host/chez/hasheq.ss::jolt-hasheq-fallback
 host/chez/hasheq.ss::jolt-identity-hashed?
 host/chez/hasheq.ss::jolt-identity-hasheq-seed!
 host/chez/hasheq.ss::jolt-identity-hasheq/locked
+host/chez/hasheq.ss::mix-coll-hash
 host/chez/hasheq.ss::murmur3-fmix
+host/chez/hasheq.ss::murmur3-hash-fixnum-u32
 host/chez/hasheq.ss::murmur3-hash-int
 host/chez/hasheq.ss::murmur3-hash-long
-host/chez/hasheq.ss::murmur3-hash-fixnum-u32
+host/chez/hasheq.ss::murmur3-hash-long-flat
 host/chez/hasheq.ss::murmur3-hash-unencoded-chars
 host/chez/hasheq.ss::murmur3-mix-h1
+host/chez/hasheq.ss::murmur3-mix-k1
 host/chez/hasheq.ss::pvec-hasheq-cached
 host/chez/hasheq.ss::string-hasheq
 host/chez/hasheq.ss::symbol-hasheq

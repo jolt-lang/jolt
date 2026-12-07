@@ -9,11 +9,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The browser bundle boots faster.** Gambit's JavaScript backend scans every
+  key on a lookup into any table whose test isn't `eq?`, so interning the
+  boot's ~4300 vars and its keywords took quadratic time. String- and
+  equal-keyed tables are now hashed into buckets on the Gambit targets, and the
+  variadic fixnum aliases (`fx+`, `fxand` and the rest) are macros instead of
+  procedures that consed a rest list per call. Under node the bundle reaches
+  ready in about 3.1 s, down from 6.2 s.
+
 - **Hashing is faster in the browser bundle.** On Gambit's JavaScript target
   the murmur3, `String.hashCode` and hash-combine arithmetic now runs as plain
   int32 JavaScript instead of bignum arithmetic, so keyword and symbol hashes
   (computed for every one the boot interns) are about 100x cheaper there.
   Hash values are unchanged.
+
+### Performance
+
+- **Loading compiled namespaces does less hashing.** A `defrecord` replaces
+  the IType row its deftype half registered, and dropping that super threw
+  away the class-name tables for a rebuild over the whole class graph, so each
+  record defined cost a pass over every modeled class. The graph now counts
+  which names its rows mention and takes the row in place unless a dropped
+  name is left unmentioned. The callsite tables every loaded fn registers into
+  no longer equal-hash a fresh pair per call site to check membership, the
+  def-ordinal stamps no longer build a key holding the file's full path for
+  every def, and a fn literal's registration probes its tables twice instead
+  of four times. A large app's warm require went from 3.00 s to 2.68 s
+  (2.49 s to 2.19 s CPU), with about half as many string hashes and 85 MB
+  less allocated.
 
 ## [0.8.34] - 2026-12-06
 
