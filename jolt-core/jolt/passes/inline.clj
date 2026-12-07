@@ -639,9 +639,17 @@
         fl {:op :local :name fv}
         binds (into (into [[fv (assoc f :fn-read true)]] (filter first) raw) (nth parts 1))
         bound (reduce (fn [m b] (assoc m (nth b 0) true)) {} binds)
+        ;; the fallback calls through the local, not the var, so it carries
+        ;; the var's declared ^double/^long return (:num-ret) itself: without
+        ;; it the call typed :any, the :if joined the spliced body's :double
+        ;; with :any, and (/ (f 1) 0) took the throwing generic division where
+        ;; the unspliced call answered ##Inf (jolt-77). The numeric pass
+        ;; guards it exactly as it guards the var call (:num-ret-guard).
         call (assoc node
                     :no-inline true
-                    :fn fl
+                    :fn (cond-> fl
+                          (get f :num-ret) (assoc :num-ret (get f :num-ret))
+                          (get f :jvm-long-ret) (assoc :jvm-long-ret true))
                     :args (if raw
                             (get node :args)
                             (mapv (fn [p a]
@@ -652,6 +660,13 @@
                                   (get stash :params) (get node :args))))
         test {:op :inline-guard :fn fl :ns (get f :ns) :name (get f :name) :token (get stash :token)}]
     {:op :let :bindings binds :body {:op :if :test test :then body :else call}}))
+
+;; A var whose every arglist is tagged ^long (:jvm-long-ret) is a primitive long
+;; call on the JVM whatever its body looks like, and that picks quot/rem's "/ by
+;; zero" message (numeric.clj jvm-long-expr?). The splice that replaces the call
+;; keeps the claim, or the message changed with whether the callee was inlined.
+(defn- long-splice [f spliced]
+  (if (get f :jvm-long-ret) (assoc spliced :jvm-long-splice true) spliced))
 
 (defn- try-inline
   "node is an :invoke whose children are already inlined. If its :fn is a var
@@ -669,8 +684,10 @@
                 (inline-ir ctx (get f :ns) (get f :name)))]
     (cond
       (not (and stash (spliceable? stash f (get node :args) ctx))) node
-      (guarded-inline? ctx) (if (get stash :token) (guarded-splice node ctx f stash) node)
-      :else (splice-call node ctx f stash))))
+      (guarded-inline? ctx) (if (get stash :token)
+                              (long-splice f (guarded-splice node ctx f stash))
+                              node)
+      :else (long-splice f (splice-call node ctx f stash)))))
 
 (defn inline-node
   "Bottom-up: inline children first, then attempt to inline this node."

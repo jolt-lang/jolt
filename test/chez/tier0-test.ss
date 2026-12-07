@@ -2199,17 +2199,7 @@
     (let ((h (make-hashtable string-hash string=?)))
       (for-each
         (lambda (entry) (hashtable-set! h (car entry) (cdr entry)))
-        '(;; Pre-existing guarded-inlining bug on ^double/^long return-tagged fns (jolt-77):
-          ;; Tier-0 matches corpus :expected, compiled with guarded-inlining ON drops return hint.
-          ("a call to a fn whose arglist is tagged ^long answers a primitive long"
-           "clojure.lang.PersistentVector | [/ by zero / by zero Divide by zero]"
-           . "clojure.lang.PersistentVector | [Divide by zero Divide by zero Divide by zero]")
-          ("a fn with ^double on its arglist and Math/floor of a long are primitive doubles"
-           "clojure.lang.PersistentVector | [Infinity Infinity]"
-           . "ERR java.lang.ArithmeticException | Divide by zero")
-          ("a vector of arglists types the call before and after the var's metadata is read"
-           "clojure.lang.PersistentVector | [##Inf ##Inf ##Inf]"
-           . "ERR java.lang.ArithmeticException | Divide by zero")))
+        '())
       h))
   ;; Two multi-threaded rows whose PersistentArrayMap key order depends on
   ;; thread scheduling (corpus.edn:8562 CyclicBarrier frequencies, :9847

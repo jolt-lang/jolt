@@ -250,6 +250,8 @@
 ;;   :jvm-long-ret           every arglist tagged ^long, on a :var node: the JVM
 ;;                           types a call primitive (jolt.passes.numeric)
 ;;                           (:float for a jolt.ffi :float result).
+;;   :jvm-long-splice        on the node an inlined call of a :jvm-long-ret var
+;;                           became: still a primitive long call to the JVM.
 ;;   :div-prim               per-step flags on a (/ ...) :invoke: a true step has a
 ;;                           primitive double/float operand (jolt-div2-prim).
 ;;   :num-ret-guard          :double/:float on an :invoke typed from its var's

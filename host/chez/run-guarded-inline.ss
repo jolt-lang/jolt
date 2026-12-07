@@ -85,5 +85,21 @@
             (evals "(do (reset! gi-log []) (pr-str [(gi-hcaller 1) (gi-hcaller \"s\") @gi-log]))")
             "[[[1 java.lang.Long] [1 java.lang.Long] [1 1]] [[\"s\" java.lang.String] [\"s\" java.lang.String] [\"s\" 1]] [:a :b :c :a :b :c]]")
 
+;; a ^double/^long declared return types the spliced call as the call through
+;; the var types it, on BOTH arms: the fallback calls through a local, and
+;; without the var's :num-ret on it the :if joined to :any and (/ x 0) took the
+;; throwing generic division where the unspliced call answers ##Inf (jolt-77)
+(evals "(defn gi-dret ^double [x] x)")
+(evals "(defn gi-lret ^long [] 0)")
+(let ((scm (emit-src "(defn gi-rcaller [] [(str (/ (gi-dret 1) 0)) (try (rem 5 (gi-lret)) (catch ArithmeticException e (.getMessage e)))])")))
+  (gate-check "a return-tagged callee is spliced" (spliced? scm) #t)
+  (run-scm scm))
+(gate-check "...and the call keeps its primitive return type"
+            (evals "(pr-str (gi-rcaller))") "[\"Infinity\" \"/ by zero\"]")
+(evals "(defn gi-dret [x] x)")
+(evals "(defn gi-lret [] 0)")
+(gate-check "...and so does the fallback call after a redefinition"
+            (evals "(pr-str (gi-rcaller))") "[\"Infinity\" \"/ by zero\"]")
+
 (set-guarded-inline-flag! #f)
 (gate-summary "guarded-inline")
