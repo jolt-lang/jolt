@@ -76,7 +76,9 @@
          (mk (if (or (null? rest) (null? (cdr rest))) #f (cadr rest)))
          (cls (if (or (null? rest) (null? (cdr rest)) (null? (cddr rest))) #f (caddr rest))))
     (jolt-with-mutex fn-form-tbl-mu
-      (let ((reg (vector form ns free-names
+      ;; ns: one string per namespace, not one per literal (rt.ss
+      ;; jolt-shared-string)
+      (let ((reg (vector form (if (string? ns) (jolt-shared-string ns) ns) free-names
                          (if (or (not lv) (jolt-nil? lv)) free-names lv)
                          mk
                          #f

@@ -37,6 +37,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   loading from 560 MB to 357 MB, and the time it spent collecting from 680 ms
   to 280 ms. A jolt built on a stock Chez behaves as before.
 
+- **Load-time registries keep one copy of each name.** A fasl shares string
+  constants only within a top-level form, so the callsite tables, the fn-literal
+  registry and each def's `:file` metadata kept a copy of a name per form that
+  mentioned it: about 3000 copies of `"clojure.core/str"` after a large app
+  loads. They now keep the first copy of each, about 10 MB less live heap on
+  that app.
+
 - **Loading compiled namespaces does less hashing.** A `defrecord` replaces
   the IType row its deftype half registered, and dropping that super threw
   away the class-name tables for a rebuild over the whole class graph, so each
