@@ -476,8 +476,14 @@
 
 (define-record-type t0-fn-spec
   (fields mask vfixed self-slot once-mode single? single-arity fixed-vec var-spec
-          class-name (mutable class-token))
-  (nongenerative jolt-t0-fn-spec-v3))
+          class-name (mutable class-token)
+          ;; #(form ns free-names boxed) for a literal the compiled path would
+          ;; register with fn-form-registry (fnsrc), else #f. free-names is the
+          ;; :free-names pvec, in the same order as the closure's caps vector;
+          ;; boxed is a vector of booleans marking the :letrec captures held
+          ;; as boxes. Read by the embed-plan hook below.
+          src)
+  (nongenerative jolt-t0-fn-spec-v4))
 
 (define-record-type t0-fn-data
   (fields spec caps)
@@ -514,6 +520,41 @@
                        (t0-fn-spec-class-token-set! spec t)
                        t)))))
         (t0-prev-class-token-hook p))))
+
+;; A macro that returns a live Tier-0 closure: the compiled path rebuilds such a
+;; value from its fn-form-registry row (state-image.ss image-embed-plan), keyed
+;; by the closure's code name. A Tier-0 closure has no code name of its own --
+;; every one shares interp.ss's lambdas -- so its spec carries the same row
+;; (form, ns, free names) and its caps vector holds the captured values in
+;; free-name order. Same plan shape as the registry arm.
+(set! image-embed-plan-hook
+  (lambda (p)
+    (and (wrapper-procedure? p)
+         (let ((d (wrapper-procedure-data p)))
+           (and (t0-fn-data? d)
+                (let ((src (t0-fn-spec-src (t0-fn-data-spec d))))
+                  (and src
+                       (let* ((frees (vector-ref src 2))
+                              (boxed (vector-ref src 3))
+                              (caps (t0-fn-data-caps d))
+                              (n (pvec-count frees)))
+                         ;; A :letrec capture (letfn) is refused: its value is a
+                         ;; closure that can capture this one back, and rebuilding
+                         ;; each capture as code would recurse round the cycle.
+                         (and (fx=? n (vector-length caps))
+                              (not (let any ((i 0))
+                                     (and (fx<? i n)
+                                          (or (vector-ref boxed i) (any (fx+ i 1))))))
+                              (jolt-hash-map
+                                (keyword #f "kind") (keyword #f "fnsrc")
+                                (keyword #f "form") (vector-ref src 0)
+                                (keyword #f "ns") (vector-ref src 1)
+                                (keyword #f "frees") frees
+                                (keyword #f "vals")
+                                (let loop ((i (fx- n 1)) (acc '()))
+                                  (if (fx<? i 0)
+                                      (apply jolt-vector acc)
+                                      (loop (fx- i 1) (cons (vector-ref caps i) acc))))))))))))))
 
 ;; Mutable always-#f sentinel: keeps `site` live in t0-sf* continuation frames
 ;; across non-tail calls so Chez's continuation inspector recovers exact Tier-0
@@ -4401,7 +4442,18 @@
                     fv)))
              (fspec (make-t0-fn-spec mask vfixed self-slot once-mode single?
                                      (and single? (car specs))
-                                     fixed-vec var-spec cls #f))
+                                     fixed-vec var-spec cls #f
+                                     (and fnsrc-nm (not once?)
+                                          (vector (t0-ir-get node t0-kw-src-form)
+                                                  (let ((sn (t0-ir-get node t0-kw-src-ns)))
+                                                    (if (string? sn) sn fnsrc-ns))
+                                                  free-names
+                                                  (let ((bx (make-vector nc #f)))
+                                                    (for-each (lambda (e)
+                                                                (when (pair? (cdr e))
+                                                                  (vector-set! bx (cadr e) #t)))
+                                                              cap-env)
+                                                    bx)))))
              (t0-base-fn
               ;; Specialize by-value capture copy at closure creation time.
               (case nc

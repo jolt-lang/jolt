@@ -97,38 +97,10 @@
         (else
          (loop (+ i 1) in-obj? (cons (string-ref s i) out)))))))
 
-(define (t0-ev-err macro col cls)
-  (let ((msg (string-append
-               "Cannot compile this value into code: #object[" cls " 0xHEX \\\"" cls "@HEX\\\"]. A macro put a live value in the form it returned, and this one cannot be rebuilt as code. It is a fn the runtime built rather than one written as a literal in a namespace, or a host object with no reader syntax. Return a form that BUILDS the value instead of the value itself, or store it in a var and splice the var."))
-        (data (string-append
-                "{:clojure.error/phase :compile-syntax-check, :clojure.error/line 1, :clojure.error/column "
-                col
-                ", :jolt.error/kind :analyze/unsupported-form, :jolt.error/type :analysis-error, :jolt.error/macro \""
-                macro
-                "\", :jolt.error/line 1, :jolt.error/column "
-                col
-                "}")))
-    (string-append
-      "raised #error {\n :cause \"" msg "\"\n :data " data
-      "\n :via [ {:type clojure.lang.ExceptionInfo :message \"" msg "\" :data " data " :at nil}]\n :trace []}")))
-
 (define t0-expected-failures
-  (list
-    ;; fn-form-registry registration for macro splicing (owned by jolt-78)
-    (list "(do (defn ev-mk [] (fn [x] (+ x 100))) (defmacro ev-d [] (ev-mk)) ((ev-d) 5))"
-          'jolt-78 (t0-ev-err "ev-d" "72" "user$ev_mk$fn__1463295954"))
-    (list "(do (defn ev-clo [n] (fn [x] (+ x n))) (defmacro ev-e [] (ev-clo 7)) ((ev-e) 5))"
-          'jolt-78 (t0-ev-err "ev-e" "75" "user$ev_clo$fn__1426378160"))
-    (list "(do (defmacro ev-h [] (let [n 7] (fn [x] (+ x n)))) (try (eval (quote (ev-h))) :no-throw (catch Throwable t (boolean (re-find #\"folded into the code\" (or (.getMessage t) \"\"))))))"
-          'jolt-78 "want `true` got `false`")
-    (list "(do (defn ev-cs [k] (fn [m] (get m k))) (defmacro ev-i [] (ev-cs (quote foo))) ((ev-i) {(quote foo) 1}))"
-          'jolt-78 (t0-ev-err "ev-i" "85" "user$ev_cs$fn__1470141208"))
-    (list "(do (defn ev-cl [k] (fn [] k)) (defmacro ev-j [] (ev-cl (list 1 2))) ((ev-j)))"
-          'jolt-78 (t0-ev-err "ev-j" "75" "user$ev_cl$fn__1470141208"))
-    (list "(do (defn ev-cq [k] (fn [] k)) (defmacro ev-o [] (ev-cq (quote clojure.core/inc))) [(symbol? ((ev-o))) ((ev-o))])"
-          'jolt-78 (t0-ev-err "ev-o" "99" "user$ev_cq$fn__1470141208"))
-    (list "(do (defn ev-cv [k] (fn [] k)) (defmacro ev-l [] (ev-cv [1 (quote x)])) ((ev-l)))"
-          'jolt-78 (t0-ev-err "ev-l" "78" "user$ev_cv$fn__1470141208"))))
+  ;; (expr-or-label owner want-msg) per row Tier-0 is known to get wrong; empty
+  ;; while Tier-0 matches the compiled path on every unit row.
+  '())
 
 (define t0-on? (t0-enabled?))
 (define t0-xfail-table

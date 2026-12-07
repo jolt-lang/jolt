@@ -183,10 +183,9 @@
          (loop (+ i 1) in-obj? (cons (string-ref s i) out)))))))
 
 (define t0-expected-failures
-  '(;; fn-form-registry registration for macro splicing (owned by jolt-78)
-    ("a fn literal in an attr-map is registered, so a macro can splice it out of the var meta"
-     jolt-78 crash
-     "Exception: Cannot compile this value into code: #object[user$fn__1053596017 0xHEX \"user$fn__1053596017@HEX\"]. A macro put a live value in the form it returned, and this one cannot be rebuilt as code. It is a fn the runtime built rather than one written as a literal in a namespace, or a host object with no reader syntax. Return a form that BUILDS the value instead of the value itself, or store it in a var and splice the var.")))
+  ;; (label owner kind want) per row Tier-0 is known to get wrong; empty while
+  ;; Tier-0 matches the compiled path on every corpus row.
+  '())
 
 (define t0-on? (t0-enabled?))
 (define t0-xfail-table

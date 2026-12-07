@@ -854,9 +854,13 @@
   (if (not (or (procedure? x) (proc-name-of x)))
       jolt-nil
       (image-embed-plan* x)))
+;; Consulted before the registry: a procedure some other tier made (interp.ss
+;; Tier-0 closures) answers its own plan, or #f to fall through.
+(define image-embed-plan-hook (lambda (x) #f))
 (define (image-embed-plan* x)
   (let ((v (image-proc-verdict x)))
     (cond
+      ((and (eq? v 'refuse) (image-embed-plan-hook x)) => (lambda (plan) plan))
       ((eq? v 'refuse) jolt-nil)
       ((eq? v 'fn-ref)
        (let ((p (proc-name-of x)))
