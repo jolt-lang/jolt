@@ -7,6 +7,9 @@
 (import (chezscheme))
 (load "host/chez/run-gate-harness.ss")
 (load "host/chez/gate-private-tmpdir.ss")
+;; These rows pin what the compiled back end emits (the code a cache hit or a
+;; tier-up runs), so their evals run on it rather than on Tier-0.
+(t0-compiled-only #t)
 
 (define set-record-shapes! (var-deref "jolt.passes.types" "set-record-shapes!"))
 (define set-protocol-methods! (var-deref "jolt.passes.types" "set-protocol-methods!"))
