@@ -1413,9 +1413,9 @@
 ;; A fn Tier-0 interprets stays interpreted for the life of the process, so a
 ;; namespace loaded on a cache miss (or with the cache off) runs its hot code
 ;; several times slower than the next run's compiled hit. A site that captures
-;; nothing counts the calls into its arities; at t0-tierup-threshold its :fn node
-;; -- the IR Tier-0 compiled from, already analyzed -- goes through the compiled
-;; path once (compile-eval.ss ce-compile-ir-value), and the compiled procedure is
+;; nothing counts the calls into its arities; at t0-tierup-threshold its source
+;; -- the (fn* …) form, analyzed again in its namespace -- goes through the compiled
+;; path once (compile-eval.ss ce-compile-fn-form), and the compiled procedure is
 ;; swapped into every instance's wrapper. A wrapper keeps its identity, its data
 ;; (class name, fn-form row) and its variadic registration; only what it calls
 ;; changes, so a var, a map or a closure holding the fn sees the compiled one on
@@ -1430,8 +1430,8 @@
 ;; JOLT_TIERUP_THRESHOLD sets the count; 0 turns tier-up off.
 (define-record-type t0-tier
   (fields (mutable heat) (mutable state) (mutable proc) (mutable insts) (mutable ninsts)
-          node ns def-name)
-  (nongenerative jolt-t0-tier-v1))
+          form ns def-name)
+  (nongenerative jolt-t0-tier-v2))
 
 (define t0-tierup-threshold
   (let* ((s (getenv "JOLT_TIERUP_THRESHOLD"))
@@ -1447,23 +1447,28 @@
 (define t0-stat-tier-failed 0)
 (define t0-ce-compile-ir #f)
 
-;; DEF-NAME: the def's name when NODE is its direct init (emitted as the def
-;; emits it), else #f
-(define (t0-make-tier node ns def-name)
+;; FORM is the fn's source, the (fn* …) the analyzer recorded as :src-form:
+;; what tier-up re-analyzes. Not the IR: a site holding its analyzed node kept
+;; the IR of every fn a load ran alive (+13% live heap and twice the GC time on
+;; an 1800-line project), where the source is a fraction of it, and hot sites
+;; are few. DEF-NAME: the def's name when the fn is its direct init (emitted as
+;; the def emits it), else #f.
+(define (t0-make-tier form ns def-name)
   (and t0-tierup-threshold
-       (make-t0-tier t0-tierup-threshold 'cold #f '() 0 node ns def-name)))
+       (not (jolt-nil? form))
+       (make-t0-tier t0-tierup-threshold 'cold #f '() 0 form ns def-name)))
 
 (define (t0-tierup! tier)
   (when (jolt-with-mutex t0-tierup-mu
           (and (eq? (t0-tier-state tier) 'cold)
                (begin (t0-tier-state-set! tier 'compiling) #t)))
     (let* ((cmp (or t0-ce-compile-ir
-                    (let ((f (sa-baked-global 'ce-compile-ir-value)))
+                    (let ((f (sa-baked-global 'ce-compile-fn-form)))
                       (set! t0-ce-compile-ir f)
                       f)))
            (p (and (procedure? cmp)
                    (guard (e (#t #f))
-                     (let ((v (cmp (t0-tier-node tier) (t0-tier-ns tier) (t0-tier-def-name tier))))
+                     (let ((v (cmp (t0-tier-form tier) (t0-tier-ns tier) (t0-tier-def-name tier))))
                        (and (procedure? v) v))))))
       (jolt-with-mutex t0-tierup-mu
         (cond
@@ -4515,8 +4520,11 @@
            ;; capture-free, not ^:once: may be compiled once hot (t0-tierup!)
            (tier (and (fxzero? nc) (not once?)
                       (if (and def-init? fn-def-fqn)
-                          (t0-make-tier node (car fn-def-fqn) (cdr fn-def-fqn))
-                          (t0-make-tier node (t0-cctx-ns cctx) #f))))
+                          (t0-make-tier (t0-ir-get node t0-kw-src-form) (car fn-def-fqn) (cdr fn-def-fqn))
+                          (t0-make-tier (t0-ir-get node t0-kw-src-form)
+                                        (let ((sn (t0-ir-get node t0-kw-src-ns)))
+                                          (if (string? sn) sn (t0-cctx-ns cctx)))
+                                        #f))))
            (specs (if tier (map (lambda (a) (t0-heat-arity tier a)) specs) specs))
            ;; Compute arity bitmask, variadic fixed count, and multi-arity table.
            (mask 0)

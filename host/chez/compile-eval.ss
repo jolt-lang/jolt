@@ -688,17 +688,18 @@
 
 (define ce-preanalyzed (make-thread-parameter #f))
 
-;; Tier-0 tier-up (interp.ss t0-tierup!): compile one already-analyzed node -- a
-;; hot :fn Tier-0 has been interpreting -- through the compiled path and return
-;; its value. Never teed into an AOT capture: the form that made the fn was
-;; captured when it ran, and this is a recompile of part of it. Each call names
-;; its literals in a frame of its own, as a separate eval would.
-;; DEF-NAME is the def's name when NODE is a def's direct init, which is then
+;; Tier-0 tier-up (interp.ss t0-tierup!): compile a hot fn's source -- the
+;; (fn* …) form the analyzer recorded for the :fn Tier-0 has been interpreting --
+;; through the compiled path in its namespace, and return its value. Analyzed
+;; again rather than kept as IR (see t0-make-tier), so macros in its body expand
+;; a second time, as rebuilding a spliced closure does (image-embed-plan). Never
+;; teed into an AOT capture: the form that made the fn was captured when it ran.
+;; DEF-NAME is the def's name when the fn is a def's direct init, which is then
 ;; emitted as that def emits it (backend emit-def-init-fn: its frames carry the
 ;; def's qualified name), else #f.
 (define ce-tierup-count 0)
 (define ce-emit-def-init-fn #f)
-(define (ce-compile-ir-value node ns def-name)
+(define (ce-compile-fn-form form ns def-name)
   (set! ce-tierup-count (+ ce-tierup-count 1))
   (unless ce-emit-def-init-fn
     (set! ce-emit-def-init-fn (var-deref "jolt.backend-scheme" "emit-def-init-fn")))
@@ -707,12 +708,13 @@
                  (jolt-eval-site-armed #f)
                  (jolt-name-frame
                   (make-jolt-name-frame (jolt-form-name-base ce-tierup-count ns "t:"))))
-    (jolt-ce-run-datum
-      (ce-emit-node-with node (make-analyze-ctx ns)
-                         (if def-name
-                             (lambda (n) (ce-emit-def-init-fn n ns def-name))
-                             jolt-ce-emit))
-      #f #f)))
+    (let-values (((node ctx) (ce-analyze-form form ns #f)))
+      (jolt-ce-run-datum
+        (ce-emit-node-with node ctx
+                           (if def-name
+                               (lambda (n) (ce-emit-def-init-fn n ns def-name))
+                               jolt-ce-emit))
+        #f #f))))
 
 (define (ce-analyze-form form ns armed)
   (let* ((ctx (make-analyze-ctx ns))
