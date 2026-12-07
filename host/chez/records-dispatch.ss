@@ -344,7 +344,7 @@
         (car hit)                       ; the hook wraps, so a nil/#f answer is still a hit
         ;; presented in the JVM spelling of the tag (my_app.core.Foo for
         ;; a type in my-app.core), as the class token's own methods are
-        (let ((jvm (jch-munge-segments tag)))
+        (let ((jvm (jch-jvm-spelling tag)))
           (cond ((or (string=? method-name "getName") (string=? method-name "getCanonicalName")
                      (string=? method-name "getTypeName")) jvm)
                 ((string=? method-name "getSimpleName") (last-dot jvm))

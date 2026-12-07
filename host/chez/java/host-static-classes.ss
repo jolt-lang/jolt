@@ -5171,6 +5171,11 @@
   ;; segment, so fake.pkg.String answered java.lang.String's registration and
   ;; resolve handed back a token for a class that exists nowhere — the opposite
   ;; of the feature-detection answer this is here to give.
+  ;; a deftype/defrecord by any dotted spelling, a lowercase type name included
+  ;; (my_ns.t.exception-record): the case of the last segment says nothing there.
+  (cond
+   ((hc-deftype-dotted-tag nm) => jolt-class-for)
+   (else
   (and (hc-fq-class-name? nm)
        (let ((c (if (or (jch-known-exact? nm) (host-class-registered? nm))
                     nm
@@ -5178,7 +5183,7 @@
                     ;; (rf.def_two.R3), what a library builds from
                     ;; (namespace-munge *ns*) — the same class, one token
                     (jch-registered-name nm))))
-         (and c (jolt-class-for c)))))
+         (and c (jolt-class-for c)))))))
 (define (rsv-through v sym ns)
   (cond ((jolt-nil? v)
          (or (and (symbol-t? sym) (not (string? (symbol-t-ns sym)))

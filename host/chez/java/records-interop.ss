@@ -97,7 +97,8 @@
   (cond ((jrec-retired? val)
          (let ((tag (jrec-tag val)))
            (or (tag-names-class? tag tname)
-               (string=? (jch-munge-segments tag) tname))))
+               (string=? (jch-munge-segments tag) tname)
+               (string=? (jch-munge-ns-part tag) tname))))
         ;; ...and a reify's protocol redefined after its site was laid out
         ;; (records-dispatch.ss reify-retired-protos)
         ((jreify? val)
@@ -1283,6 +1284,17 @@
     ;; A StackTraceElement[], as the JVM's is (jolt-ref-array).
     ((string=? name "getStackTrace")
      (list (jolt-ref-array (jolt-throwable-stack-trace obj) "java.lang.StackTraceElement")))
+    ;; Throwable.setStackTrace: the elements getStackTrace answers from now on,
+    ;; a rethrow included (the capture slot keeps its first value). A copy of
+    ;; the array, as the JVM's is; a null array is its NullPointerException.
+    ;; slingshot's wrap sets an ex-info's trace to the thrown object's.
+    ((and (string=? name "setStackTrace") (pair? args) (null? (cdr args))
+          (jolt-ex-info-record? obj))
+     (when (jolt-nil? (car args))
+       (throw-jvm 'NullPointerException "stackTrace"))
+     (jolt-ex-info-record-capture-set!
+      obj (cons 'elements (apply jolt-vector (seq->list (jolt-seq (car args))))))
+     (list jolt-nil))
     ((string=? name "getSuppressed")
      (list (jolt-ref-array (throwable-suppressed-list obj) "java.lang.Throwable")))
     ((and (string=? name "addSuppressed") (pair? args))
