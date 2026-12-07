@@ -2158,7 +2158,7 @@
         (lambda (entry) (hashtable-set! h (car entry) (cdr entry)))
         '(;; fn-in-attr-map registration (fn-form-registry, owned by jolt-78)
           ("a fn literal in an attr-map is registered, so a macro can splice it out of the var meta"
-           "ERR clojure.lang.ExceptionInfo | Cannot compile this value into code: #object[user$fn__1489050043 0xHEX \"user$fn__1489050043@HEX\"]. A macro put a live value in the form it returned, and this one cannot be rebuilt as code. It is a fn the runtime built rather than one written as a literal in a namespace, or a host object with no reader syntax. Return a form that BUILDS the value instead of the value itself, or store it in a var and splice the var."
+           "ERR clojure.lang.ExceptionInfo | Cannot compile this value into code: #object[user$fn__1053596017 0xHEX \"user$fn__1053596017@HEX\"]. A macro put a live value in the form it returned, and this one cannot be rebuilt as code. It is a fn the runtime built rather than one written as a literal in a namespace, or a host object with no reader syntax. Return a form that BUILDS the value instead of the value itself, or store it in a var and splice the var."
            . "java.lang.Long | 7")
           ;; Pre-existing guarded-inlining bug on ^double/^long return-tagged fns (jolt-77):
           ;; Tier-0 matches corpus :expected, compiled with guarded-inlining ON drops return hint.
