@@ -1,35 +1,35 @@
 (ns ondemand.try-binding-macros)
 
 ;; try / catch / finally: no-throw, specific catch, multi-catch, finally on all paths.
-(let [log (atom [])]
-  (let [r1 (try
-             (swap! log conj :t1-body)
-             :ok1
-             (catch Exception _
-               (swap! log conj :t1-catch)
-               :bad)
+(let [log (atom [])
+      r1 (try
+           (swap! log conj :t1-body)
+           :ok1
+           (catch Exception _
+             (swap! log conj :t1-catch)
+             :bad)
+           (finally
+             (swap! log conj :t1-fin)))
+      r2 (try
+           (swap! log conj :t2-body)
+           (throw (ex-info "boom" {:code 42}))
+           (catch IllegalArgumentException _
+             (swap! log conj :t2-iae)
+             :iae)
+           (catch clojure.lang.ExceptionInfo e
+             (swap! log conj [:t2-exinfo (:code (ex-data e))])
+             (:code (ex-data e)))
+           (finally
+             (swap! log conj :t2-fin)))
+      r3 (try
+           (try
+             (throw (ex-info "outer" {:k :v}))
              (finally
-               (swap! log conj :t1-fin)))
-        r2 (try
-             (swap! log conj :t2-body)
-             (throw (ex-info "boom" {:code 42}))
-             (catch IllegalArgumentException _
-               (swap! log conj :t2-iae)
-               :iae)
-             (catch clojure.lang.ExceptionInfo e
-               (swap! log conj [:t2-exinfo (:code (ex-data e))])
-               (:code (ex-data e)))
-             (finally
-               (swap! log conj :t2-fin)))
-        r3 (try
-             (try
-               (throw (ex-info "outer" {:k :v}))
-               (finally
-                 (swap! log conj :t3-inner-fin)))
-             (catch Exception e
-               (swap! log conj :t3-outer-catch)
-               (ex-message e)))]
-    (println "try" r1 r2 r3 @log)))
+               (swap! log conj :t3-inner-fin)))
+           (catch Exception e
+             (swap! log conj :t3-outer-catch)
+             (ex-message e)))]
+  (println "try" r1 r2 r3 @log))
 
 ;; Dynamic binding: nested binding, set!, lazy fn reading dynamic var, bound-fn.
 (def ^:dynamic *scale* 1)

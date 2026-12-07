@@ -80,8 +80,6 @@
    :why "var-deref from host/chez (the seed mint)"}
   {:path "jolt-core/jolt/backend_scheme.clj" :name "set-var-cache!"
    :why "var-deref from host/chez and the gate harnesses"}
-  {:path "jolt-core/jolt/backend_scheme.clj" :name "set-target!"
-   :why "var-deref from host/chez (build targets)"}
   {:path "jolt-core/jolt/backend_scheme.clj" :name "set-source-reg!"
    :why "var-deref from host/chez"}
   {:path "jolt-core/jolt/backend_scheme.clj" :name "set-keep-frames!"
@@ -116,4 +114,8 @@
   {:path "test/errors/macro/synthetic-expansion/input.clj" :rule :redundant-let :count 2
    :why "error-report fixture; its golden output pins these lines"}
   {:path "test/print_method_overhead_test.clj" :rule :inline-def :count 2
-   :why "install! adds a print-method arm at run time through defmethod (defmethod-setup, not a bare addMethod); that path is what it measures"}]}
+   :why "install! adds a print-method arm at run time through defmethod (defmethod-setup, not a bare addMethod); that path is what it measures"}
+  {:path "test/chez/ondemand/def_prescan.clj" :rule :inline-def :count 10
+   :why "on-demand parity case: a def inside a lazily compiled fn body is what the pre-scan interns"}
+  {:path "test/chez/ondemand/punt-macro-expand-once.clj" :rule :inline-def :count 1
+   :why "on-demand parity case: a def as a subform of a macro's top-level do, ahead of a subform that punts"}]}
