@@ -801,6 +801,8 @@
                    ;; capture (aot-capture-load) and so already redirected.
                    (jolt-aot-capture (and (equal? path (jolt-aot-capture-file))
                                           (jolt-aot-capture)))
+                   (jolt-aot-tier0-tee (and (equal? path (jolt-aot-capture-file))
+                                            (jolt-aot-tier0-tee)))
                    (jolt-load-wrap #f))
       (ldr-with-file-vars path
         (lambda ()
@@ -1008,7 +1010,8 @@
   (guard (e (else #f))
     (let ((out (open-output-file (aot-used-marker gen) 'replace)))
       (put-string out "jolt aot cache generation\n")
-      (close-port out))))
+      (close-port out)
+      #t)))
 (define (aot-file-seconds path)
   (guard (e (else 0))
     (div (sa-file-mtime-ms path) 1000)))
@@ -1061,6 +1064,8 @@
 ;; read-only stays on — its hits are served, and every write below is best effort.
 (define aot-generation-memo #f)
 (define aot-cache-unusable? #f)
+(define aot-cache-readonly? #f)
+(define aot-cache-writable-memo 'unset)
 (define (aot-cache-subdir)
   (unless aot-generation-memo
     (let ((gen (aot-generation-dir)))
@@ -1069,7 +1074,8 @@
             (aot-mkdir-p gen)
             #t)
           (begin
-            (aot-touch-used! gen)
+            (unless (aot-touch-used! gen)
+              (set! aot-cache-readonly? #t))
             (aot-prune-generations! gen))
           (set! aot-cache-unusable? #t))
       (set! aot-generation-memo (string-append gen "/v1"))))
@@ -1077,6 +1083,28 @@
 (define (aot-cache-usable?)
   (aot-cache-subdir)
   (not aot-cache-unusable?))
+;; Check once per process whether v1 accepts writes. Consulted only on Tier-0
+;; cache misses so warm hits stay zero-write; a miss on a read-only cache runs
+;; on Tier-0 alone instead of emitting Scheme no one can store.
+(define (aot-cache-writable?)
+  (if (not (eq? aot-cache-writable-memo 'unset))
+      aot-cache-writable-memo
+      (let ((v1 (aot-cache-subdir)))
+        (jolt-with-mutex ldr-tbl-mu
+          (when (eq? aot-cache-writable-memo 'unset)
+            (set! aot-cache-writable-memo
+              (and (not aot-cache-unusable?)
+                   (not aot-cache-readonly?)
+                   (guard (e (else #f))
+                     (aot-mkdir-p v1)
+                     (let ((probe (string-append v1 "/.wprobe-"
+                                                 (number->string (get-process-id)) "-"
+                                                 (number->string (get-thread-id)))))
+                       (let ((out (open-output-file probe 'replace)))
+                         (close-output-port out))
+                       (delete-file probe #f)
+                       #t)))))
+          aot-cache-writable-memo))))
 (define (aot-cache-sanitize s)
   (list->string
     (map (lambda (c)
@@ -2067,7 +2095,43 @@
 (define (aot-capture-load file src)
   (ldr-need-compiler! file)
   (let ((cap (open-output-string)))
-    (parameterize ((jolt-aot-capture cap) (jolt-aot-capture-file file))
+    (parameterize ((jolt-aot-capture cap)
+                   (jolt-aot-capture-file file)
+                   (jolt-aot-tier0-tee #f))
+      (load-jolt-file* file src)
+      (get-output-string cap))))
+
+;; --- Tier-0 AOT cache integration ------------------------------------------
+;; Only active when JOLT_TIER0=1 on ordinary AOT namespace cache misses (never
+;; clojure.core/compile, jolt build pass 1, direct-linking, profile/debug, or
+;; jolt.loader's call-with-capture). A miss runs its top-level forms on Tier-0
+;; while the Scheme the compiled path would have run is emitted into the
+;; capture, so the artifact, its sidecars (.deps/.ct/.cti/.res) and the next
+;; run's hit are exactly what a compiled miss produces. With JOLT_TIER0 off,
+;; cache behaviour and cache contents are unchanged.
+(define aot-t0-enabled-fn 'unset)
+(define (aot-tier0-enabled?)
+  (when (eq? aot-t0-enabled-fn 'unset)
+    (let ((f (sa-baked-global 't0-enabled?)))
+      (set! aot-t0-enabled-fn (and (procedure? f) f))))
+  (and aot-t0-enabled-fn (aot-t0-enabled-fn) #t))
+(define (aot-tier0-cache-mode?)
+  (and (aot-tier0-enabled?)
+       (not (ldr-build-aot-cache?))
+       (not (jolt-check-in-build))
+       (not (hc-compiler-direct-linking?))
+       (not (sa-profile-instrumenting?))
+       (not (jolt-debug-locals-instrumenting?))
+       (not (jolt-truthy? (guard (e (#t #f)) (var-deref "clojure.core" "*compile-files*"))))))
+;; Emit-only tee capture for Tier-0 cache admission: top-level forms execute on
+;; Tier-0 while compile-eval.ss tees Scheme emitted from the pre-analyzed IR into
+;; `cap` (zero in-process Chez eval/compile; punted forms still tee via compiler).
+(define (aot-capture-load-tier0 file src)
+  (ldr-need-compiler! file)
+  (let ((cap (open-output-string)))
+    (parameterize ((jolt-aot-capture cap)
+                   (jolt-aot-capture-file file)
+                   (jolt-aot-tier0-tee #t))
       (load-jolt-file* file src)
       (get-output-string cap))))
 ;; On a miss: run the capture load (which also evals the ns into the running
@@ -2251,7 +2315,9 @@
       (lambda ()
         (let ((captured (parameterize ((aot-dep-sink sink) (io-file-read-sink res-sink)
                                        (jolt-def-ordinal-sink stamps))
-                          (aot-capture-load file src))))
+                          (if (aot-tier0-cache-mode?)
+                              (aot-capture-load-tier0 file src)
+                              (aot-capture-load file src)))))
           (if (and (string? captured) (fx>? (string-length captured) 0))
               (let* ((deps (filter aot-cacheable-file (vector-ref sink 0)))
                      (res (vector-ref res-sink 0))
@@ -2546,13 +2612,21 @@
                              (let ((a (and (eq? (aot-ct-state d) 'unknown) (assoc d assumed))))
                                (if a (cons a acc) acc)))
                            '() deps)))
-       (if (file-exists? so)
-           (begin (aot-info (string-append "hit " name))
-                  (parameterize ((aot-dep-sink #f) (io-file-read-sink #f))
-                    (aot-safe-load-or-recompile name file source base assumed-now)))
-           (begin (aot-info (string-append "miss " name))
-                  (let ((ks (force source)))
-                    (ldr-wrapping (lambda () (aot-compile-and-cache name file (cdr ks) (car ks))))))))))
+       (cond
+         ((file-exists? so)
+          (aot-info (string-append "hit " name))
+          (parameterize ((aot-dep-sink #f) (io-file-read-sink #f))
+            (aot-safe-load-or-recompile name file source base assumed-now)))
+         ((and (aot-tier0-cache-mode?) (not (aot-cache-writable?)))
+          (aot-info (string-append "miss-readonly " name))
+          (let ((ks (force source)))
+            (parameterize ((aot-dep-sink #f) (io-file-read-sink #f)
+                           (jolt-aot-capture #f) (jolt-aot-tier0-tee #f))
+              (ldr-wrapping (lambda () (load-jolt-file* file (cdr ks)))))))
+         (else
+          (aot-info (string-append "miss " name))
+          (let ((ks (force source)))
+            (ldr-wrapping (lambda () (aot-compile-and-cache name file (cdr ks) (car ks))))))))))
     (else
      ;; a reload bypasses the cache, and whatever key this process read for the
      ;; namespace before may no longer describe its source
@@ -3839,13 +3913,14 @@
 (def-var! "jolt.host" "call-with-capture"
   (lambda (capture? thunk)
     (if (not (jolt-truthy? capture?))
-        (parameterize ((jolt-aot-capture #f) (aot-dep-sink #f) (io-file-read-sink #f))
+        (parameterize ((jolt-aot-capture #f) (jolt-aot-tier0-tee #f) (aot-dep-sink #f) (io-file-read-sink #f))
           (jolt-invoke0 thunk)
           (jolt-list jolt-nil (jolt-list) (jolt-list)))
         (let ((cap (open-output-string))
               (sink (aot-new-dep-sink))
               (reads (vector '())))
           (parameterize ((jolt-aot-capture cap)
+                         (jolt-aot-tier0-tee #f)
                          ;; a host file loaded while this compiles tees nothing
                          (jolt-aot-capture-file #f)
                          (aot-dep-sink sink)
@@ -3892,7 +3967,8 @@
     (let ((token (jolt-str-render-one token)))
       (aot-complete-reset! token)
       ;; the artifact sets each unit's line base as it replays them
-      (parameterize ((aot-dep-sink #f) (io-file-read-sink #f) (jolt-aot-capture #f))
+      (parameterize ((aot-dep-sink #f) (io-file-read-sink #f)
+                     (jolt-aot-capture #f) (jolt-aot-tier0-tee #f))
         (with-unit-line-base-frame (load (jolt-str-render-one so))))
       (let ((ok (aot-complete? token)))
         (aot-complete-reset! token)
@@ -4265,6 +4341,10 @@
                                        (formc-compile scm traced? (formc-datum scm traced? name)))))
               (formc-store! path hdr fasl
                          (string-append ".part" (number->string (get-process-id)))))))))))
+;; Under JOLT_TIER0=1, ordinary top-level forms execute directly from IR closures
+;; in host/chez/interp.ss without emitting Scheme text, bypassing this text-keyed
+;; form cache. Forms that punt from Tier-0 (e.g. direct-linking, FFI) still flow
+;; through jolt-form-cache-run.
 (define (jolt-form-cache-run scm traced? name)
   (if (not (formc-enabled?))
       (jolt-eval-top-form (jolt-ce-scm-datum scm traced? name))

@@ -189,3 +189,4 @@
 (printf "\n~a checks, ~a failed\n" total fails)
 (when (> fails 0) (exit 1))
 (printf "io-thread gate: PASS\n")
+(exit 0)

@@ -76,6 +76,15 @@ inline-body 21
 regexanchorprims 21
 zlibunit 21
 deferredfn 20
+tier0seam 20
+tier0 20
+tier0census 20
+tier0corpus 120
+tier0corpustraced 130
+tier0unit 150
+tier0unittraced 165
+tier0parity 240
+tier0aotcache 300
 guardedinline 20
 hostnilprim 20
 numwp 20

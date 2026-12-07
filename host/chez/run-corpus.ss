@@ -17,6 +17,8 @@
 (import (chezscheme))
 
 (load "host/chez/run-gate-harness.ss")
+(when (equal? (getenv "JOLT_TRACE") "1")
+  (jolt-enable-trace!))
 (load "host/chez/gate-private-tmpdir.ss")
 
 (define (slurp path)
@@ -139,6 +141,64 @@
         ((has? "not seqable") "runtime: not seqable")
         (else (substring m 0 (min 56 (string-length m))))))
 
+;; --- Tier-0 expected failures (consulted ONLY when (t0-enabled?)) ---------------
+;; Keyed by row :label -> (list label owner kind expected-normalized-result).
+;; kind is 'diverge or 'crash; identity hashes inside #object[...] are normalized
+;; to 0xHEX / @HEX. Any unlisted failure, changed result string, unexpected pass,
+;; or unreached entry fails the Tier-0 gate. Flag-off `make corpus` ignores this.
+(define (t0-hex-char? c)
+  (or (and (char>=? c #\0) (char<=? c #\9))
+      (and (char>=? c #\a) (char<=? c #\f))
+      (and (char>=? c #\A) (char<=? c #\F))))
+
+(define (t0-normalize-id-hashes s)
+  (let ((n (string-length s)))
+    (let loop ((i 0) (in-obj? #f) (out '()))
+      (cond
+        ((>= i n) (list->string (reverse out)))
+        ((and (not in-obj?)
+              (<= (+ i 8) n)
+              (string=? (substring s i (+ i 8)) "#object["))
+         (loop (+ i 8) #t (append (reverse (string->list "#object[")) out)))
+        ((and in-obj? (char=? (string-ref s i) #\]))
+         (loop (+ i 1) #f (cons #\] out)))
+        ((and in-obj?
+              (<= (+ i 3) n)
+              (char=? (string-ref s i) #\0)
+              (char=? (string-ref s (+ i 1)) #\x)
+              (t0-hex-char? (string-ref s (+ i 2))))
+         (let skip ((j (+ i 2)))
+           (if (and (< j n) (t0-hex-char? (string-ref s j)))
+               (skip (+ j 1))
+               (loop j #t (append (reverse (string->list "0xHEX")) out)))))
+        ((and in-obj?
+              (<= (+ i 2) n)
+              (char=? (string-ref s i) #\@)
+              (t0-hex-char? (string-ref s (+ i 1))))
+         (let skip ((j (+ i 1)))
+           (if (and (< j n) (t0-hex-char? (string-ref s j)))
+               (skip (+ j 1))
+               (loop j #t (append (reverse (string->list "@HEX")) out)))))
+        (else
+         (loop (+ i 1) in-obj? (cons (string-ref s i) out)))))))
+
+(define t0-expected-failures
+  '(;; fn-form-registry registration for macro splicing (owned by jolt-78)
+    ("a fn literal in an attr-map is registered, so a macro can splice it out of the var meta"
+     jolt-78 crash
+     "Exception: Cannot compile this value into code: #object[user$fn__1053596017 0xHEX \"user$fn__1053596017@HEX\"]. A macro put a live value in the form it returned, and this one cannot be rebuilt as code. It is a fn the runtime built rather than one written as a literal in a namespace, or a host object with no reader syntax. Return a form that BUILDS the value instead of the value itself, or store it in a var and splice the var.")))
+
+(define t0-on? (t0-enabled?))
+(define t0-xfail-table
+  (let ((h (make-hashtable string-hash string=?)))
+    (when t0-on?
+      (for-each (lambda (e) (hashtable-set! h (car e) e)) t0-expected-failures))
+    h))
+(define t0-xfail-reached (make-hashtable string-hash string=?))
+(define t0-xfail-hit '())      ; (label owner kind)
+(define t0-xfail-changed '())  ; (label owner exp-kind exp-str got-kind got-str)
+(define t0-xfail-stale '())    ; (label owner reason)
+
 ;; --- run ------------------------------------------------------------------------
 (define limit (let ((s (getenv "JOLT_CORPUS_LIMIT")))
                 (and s (string->number s))))
@@ -157,7 +217,9 @@
     (let* ((row (pvec-nth-d corpus i jolt-nil))
            (label (jolt-get row kw-label))
            (ev-src (jolt-get row kw-expected))
-           (av-src (jolt-get row kw-actual)))
+           (av-src (jolt-get row kw-actual))
+           (xfail (and t0-on? (hashtable-ref t0-xfail-table label #f))))
+      (when xfail (hashtable-set! t0-xfail-reached label #t))
       (cond
         ((hashtable-ref skip-blocking label #f)
          (set! throws (+ throws 1)))
@@ -172,28 +234,59 @@
                              (jolt-compile-eval av-src "user"))
                            'returned)))
            (if (eq? outcome 'raised)
-               (set! throws (+ throws 1))
-               (if (hashtable-ref known-fail label #f)
-                   (set! known-hit (cons label known-hit))
-                   (set! diverged (cons (cons label "expected :throws, returned a value") diverged)))))
+               (begin
+                 (set! throws (+ throws 1))
+                 (when xfail
+                   (set! t0-xfail-stale (cons (list label (cadr xfail) "now passes") t0-xfail-stale))))
+               (cond
+                 (xfail
+                  (let ((got "expected :throws, returned a value"))
+                    (if (and (eq? (caddr xfail) 'diverge) (string=? got (cadddr xfail)))
+                        (set! t0-xfail-hit (cons (list label (cadr xfail) 'diverge) t0-xfail-hit))
+                        (set! t0-xfail-changed
+                              (cons (list label (cadr xfail) (caddr xfail) (cadddr xfail) 'diverge got)
+                                    t0-xfail-changed)))))
+                 ((hashtable-ref known-fail label #f)
+                  (set! known-hit (cons label known-hit)))
+                 (else
+                  (set! diverged (cons (cons label "expected :throws, returned a value") diverged))))))
          (zj-reset!))
         (else
-         (guard (e (#t (let ((r (crash-reason (zj-clean (zj-err->str e)))))
-                         (bucket! crash-keys r)
-                         (set! crashes (cons (cons label r) crashes)))))
+         (guard (e (#t (let ((clean-err (zj-clean (zj-err->str e))))
+                         (if xfail
+                             (let ((norm (t0-normalize-id-hashes clean-err)))
+                               (if (and (eq? (caddr xfail) 'crash) (string=? norm (cadddr xfail)))
+                                   (set! t0-xfail-hit (cons (list label (cadr xfail) 'crash) t0-xfail-hit))
+                                   (set! t0-xfail-changed
+                                         (cons (list label (cadr xfail) (caddr xfail) (cadddr xfail) 'crash norm)
+                                               t0-xfail-changed))))
+                             (let ((r (crash-reason clean-err)))
+                               (bucket! crash-keys r)
+                               (set! crashes (cons (cons label r) crashes)))))))
            ;; discard a case's own stdout (a (println ...) side effect) so it can't
            ;; pollute the gate report — as if the case ran in its own process.
            (let* ((sink (open-output-string))
                   (av (parameterize ((current-output-port sink)) (jolt-compile-eval av-src "user")))
                   (ev (parameterize ((current-output-port sink)) (jolt-compile-eval ev-src "user"))))
              (cond
-               ((jolt= ev av) (set! pass (+ pass 1)))
+               ((jolt= ev av)
+                (set! pass (+ pass 1))
+                (when xfail
+                  (set! t0-xfail-stale (cons (list label (cadr xfail) "now passes") t0-xfail-stale))))
                ((hashtable-ref known-fail label #f) (set! known-hit (cons label known-hit)))
+               (xfail
+                (let ((norm (t0-normalize-id-hashes (zj-clean (jolt-final-str av)))))
+                  (if (and (eq? (caddr xfail) 'diverge) (string=? norm (cadddr xfail)))
+                      (set! t0-xfail-hit (cons (list label (cadr xfail) 'diverge) t0-xfail-hit))
+                      (set! t0-xfail-changed
+                            (cons (list label (cadr xfail) (caddr xfail) (cadddr xfail) 'diverge norm)
+                                  t0-xfail-changed)))))
                (else (set! diverged (cons (cons label (zj-clean (jolt-final-str av))) diverged))))))
          (zj-reset!))))
     (loop (+ i stride))))
 
-(define n-eval (+ pass (length crashes) (length diverged) (length known-hit)))
+(define n-eval (+ pass (length crashes) (length diverged) (length known-hit)
+                  (length t0-xfail-hit) (length t0-xfail-changed)))
 (define secs (let ((d (time-difference (current-time) t0)))
                (+ (time-second d) (/ (time-nanosecond d) 1e9))))
 (printf "\nCorpus parity: ~a/~a evaluated cases pass  (~as)\n"
@@ -267,8 +360,96 @@
                      (if s (string->number s) 4590)))
 (define floor (if limit 0 base-floor))
 (define crash-gate-fails (and (not limit) (or (pair? crash-new) (pair? crash-stale))))
-(when (or (> (length diverged) 0) (< pass floor) crash-gate-fails)
+(define t0-census-fails #f)
+(define t0-xfail-fails #f)
+(when t0-on?
+  (unless limit
+    (for-each
+      (lambda (entry)
+        (unless (hashtable-ref t0-xfail-reached (car entry) #f)
+          (set! t0-xfail-stale (cons (list (car entry) (cadr entry) "never reached") t0-xfail-stale))))
+      t0-expected-failures))
+  (let ((by-owner (make-eq-hashtable)))
+    (for-each (lambda (h) (hashtable-update! by-owner (cadr h) (lambda (n) (+ n 1)) 0)) t0-xfail-hit)
+    (printf "\ntier0-expected-failures: ~a/~a matched" (length t0-xfail-hit) (length t0-expected-failures))
+    (let-values (((ks vs) (hashtable-entries by-owner)))
+      (let ((pairs (list-sort (lambda (a b) (string<? (symbol->string (car a)) (symbol->string (car b))))
+                              (vector->list (vector-map cons ks vs)))))
+        (unless (null? pairs)
+          (printf " (")
+          (let loop ((ps pairs) (first? #t))
+            (unless (null? ps)
+              (unless first? (printf ", "))
+              (printf "~a=~a" (caar ps) (cdar ps))
+              (loop (cdr ps) #f)))
+          (printf ")"))))
+    (newline))
+  (when (pair? t0-xfail-changed)
+    (set! t0-xfail-fails #t)
+    (printf "TIER0-XFAIL FAIL: ~a listed row(s) changed result:\n" (length t0-xfail-changed))
+    (for-each (lambda (c)
+                (printf "  [~a] (~a)\n    want (~a): ~a\n    got  (~a): ~a\n"
+                        (list-ref c 0) (list-ref c 1)
+                        (list-ref c 2) (list-ref c 3)
+                        (list-ref c 4) (list-ref c 5)))
+              (reverse t0-xfail-changed)))
+  (when (pair? t0-xfail-stale)
+    (set! t0-xfail-fails #t)
+    (printf "TIER0-XFAIL FAIL: ~a stale entry/entries (remove from t0-expected-failures):\n" (length t0-xfail-stale))
+    (for-each (lambda (st)
+                (printf "  [~a] (~a): ~a\n" (car st) (cadr st) (caddr st)))
+              (reverse t0-xfail-stale)))
+  (let* ((s (jolt-tier0-stats))
+         (att (cdr (assq 'attempts s)))
+         (exe (cdr (assq 'executed s)))
+         (pun (cdr (assq 'punted s)))
+         (pct (if (> att 0) (inexact->exact (round (* 100.0 (/ exe att)))) 0))
+         (by-reason (list-sort (lambda (a b) (> (cdr a) (cdr b))) (cdr (assq 'by-reason s))))
+         (by-op (list-sort (lambda (a b) (> (cdr a) (cdr b))) (cdr (assq 'by-op s))))
+         ;; Per-reason ceilings based on clean-cache tier0corpus run
+         ;; (direct-linking=1, others=0) with modest headroom so a partial
+         ;; punt regression cannot pass silently.
+         (allowed-reason-caps '((unsupported-op . 25)
+                                (direct-linking . 10)
+                                (compile-files . 10)))
+         (allowed-ops '(ffi-layout ffi-fn ffi-callable native-region host
+                        let-values inline-guard proto-guard letrec-shape))
+         (unexpected-reasons (filter (lambda (p) (not (assq (car p) allowed-reason-caps))) by-reason))
+         (over-cap-reasons (filter (lambda (p)
+                                     (let ((cap (assq (car p) allowed-reason-caps)))
+                                       (and cap (> (cdr p) (cdr cap)))))
+                                   by-reason))
+         (unexpected-ops (filter (lambda (p) (not (memq (car p) allowed-ops))) by-op))
+         (vacuous? (or (<= att 0) (< (* exe 100) (* att 95)))))
+    (printf "\ntier0-punt-census: forms=~a executed=~a (~a%) punted=~a\n" att exe pct pun)
+    (printf "  by-reason:")
+    (for-each (lambda (p) (printf " ~a=~a" (car p) (cdr p))) by-reason)
+    (newline)
+    (printf "  by-op:")
+    (for-each (lambda (p) (printf " ~a=~a" (car p) (cdr p))) by-op)
+    (newline)
+    (when vacuous?
+      (set! t0-census-fails #t)
+      (printf "TIER0-CENSUS FAIL: vacuous execution (~a/~a forms on Tier-0, < 95%)\n" exe att))
+    (when (pair? unexpected-reasons)
+      (set! t0-census-fails #t)
+      (printf "TIER0-CENSUS FAIL: unexpected punt reason(s):")
+      (for-each (lambda (p) (printf " ~a=~a" (car p) (cdr p))) unexpected-reasons)
+      (newline))
+    (when (pair? over-cap-reasons)
+      (set! t0-census-fails #t)
+      (printf "TIER0-CENSUS FAIL: punt reason cap exceeded:")
+      (for-each (lambda (p)
+                  (printf " ~a=~a(cap ~a)" (car p) (cdr p) (cdr (assq (car p) allowed-reason-caps))))
+                over-cap-reasons)
+      (newline))
+    (when (pair? unexpected-ops)
+      (set! t0-census-fails #t)
+      (printf "TIER0-CENSUS FAIL: unexpected punted op(s):")
+      (for-each (lambda (p) (printf " ~a=~a" (car p) (cdr p))) unexpected-ops)
+      (newline))))
+(when (or (> (length diverged) 0) (< pass floor) crash-gate-fails t0-census-fails t0-xfail-fails)
   (printf "REGRESSION: pass ~a < floor ~a, ~a new divergence(s), ~a new / ~a stale crash(es)\n"
           pass floor (length diverged) (length crash-new) (length crash-stale)))
 (flush-output-port)
-(exit (if (or (> (length diverged) 0) (< pass floor) crash-gate-fails) 1 0))
+(exit (if (or (> (length diverged) 0) (< pass floor) crash-gate-fails t0-census-fails t0-xfail-fails) 1 0))

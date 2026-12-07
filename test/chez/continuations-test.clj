@@ -21,9 +21,16 @@
 ;; hang FAILS this gate instead of wedging it.
 
 (ns continuations-test
-  (:require [jolt.continuations :as k]
+  (:require [clojure.string :as str]
+            [jolt.continuations :as k]
             [jolt.fibers :as fib]
             [jolt.scheme]))
+
+;; Reset Tier-0 counters after CLI/namespace startup so the exit-time census
+;; measures only forms executed by this test file.
+(when-let [t0-env (System/getenv "JOLT_TIER0")]
+  (when-not (contains? #{"" "0" "false" "no" "off"} (str/lower-case t0-env))
+    (jolt.scheme/eval-string "(when (top-level-bound? 't0-stats-reset!) (t0-stats-reset!))")))
 
 (def failures (atom []))
 (defn check [label pred]
@@ -308,6 +315,34 @@
 (check "a normal return through call-cc allocates a few objects, not a stack segment"
        (let [per (bytes-per 20000 (fn [] (k/letcc [escape] 1)))]
          (or (< per 400) (do (println "  normal return allocated" per "bytes") false))))
+
+(when-let [t0-env (System/getenv "JOLT_TIER0")]
+  (when-not (contains? #{"" "0" "false" "no" "off"} (str/lower-case t0-env))
+    (let [report (jolt.scheme/eval-string
+                  "(let* ((s (jolt-tier0-stats))
+                          (att (cdr (assq 'attempts s)))
+                          (exe (cdr (assq 'executed s)))
+                          (pun (cdr (assq 'punted s)))
+                          (pct (if (> att 0) (inexact->exact (round (* 100.0 (/ exe att)))) 0))
+                          (by-r (cdr (assq 'by-reason s)))
+                          (by-o (cdr (assq 'by-op s)))
+                          (caps '((unsupported-op . 10) (direct-linking . 10)
+                                  (compile-files . 10)))
+                          (ops '(ffi-layout ffi-fn ffi-callable native-region host
+                                 let-values inline-guard proto-guard letrec-shape))
+                          (bad-r (filter (lambda (p) (not (assq (car p) caps))) by-r))
+                          (over-r (filter (lambda (p) (let ((c (assq (car p) caps))) (and c (> (cdr p) (cdr c))))) by-r))
+                          (bad-o (filter (lambda (p) (not (memq (car p) ops))) by-o)))
+                     (printf \"tier0-punt-census: forms=~a executed=~a (~a%) punted=~a\\n\" att exe pct pun)
+                     (cond
+                       ((not (t0-enabled?)) \"t0-enabled? is false\")
+                       ((or (< att 30) (< (* exe 100) (* att 95)))
+                        (format \"vacuous Tier-0 execution: ~a/~a forms (need >=30 and >=95%)\" exe att))
+                       ((pair? bad-r) (format \"unexpected punt reasons: ~s\" bad-r))
+                       ((pair? over-r) (format \"punt reason cap exceeded: ~s\" over-r))
+                       ((pair? bad-o) (format \"unexpected punted ops: ~s\" bad-o))
+                       (else \"ok\")))")]
+      (check (str "Tier-0 non-vacuous execution (" report ")") (= "ok" report)))))
 
 (if (empty? @failures)
   (do (println "CONTINUATIONS-TEST OK") (flush) (System/exit 0))

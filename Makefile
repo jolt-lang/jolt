@@ -116,7 +116,7 @@ JOLT-TARGETS-NEEDING-DEPS := \
   aotcacheperf aotcachesmoke aotfingerprint asynctimer buildlibsmoke buildsmoke reprobuildsmoke profilebuildsmoke embeddedresources \
   aotcachepathsmoke aotcachesourcepathsmoke aotcachestarfilesmoke compilepathsmoke contagion corpus cts dcerefs depssmoke depsunit devboot \
   readscaling vecscaling pipescaling chunkscaling printscaling pmoverhead complexity ioscaling hotscaling applyscaling zipmemory lazyscaling \
-  devbootsmoke devirt directlink linkedrace mintgate ffi fibers fiberspoll fieldjoin fieldnum fieldread flarr fnform emitstable formcache deferredfn expandpreempt poolshape coreproc grenadine \
+  devbootsmoke devirt directlink linkedrace mintgate ffi fibers fiberspoll fieldjoin fieldnum fieldread flarr fnform emitstable formcache deferredfn tier0seam tier0 tier0census tier0corpus tier0corpustraced tier0unit tier0unittraced tier0parity tier0aotcache expandpreempt poolshape coreproc grenadine \
   gateboot gatebootsmoke gosm hasheq httpsfetch infer inferscaling inline inline-body guardedinline specialize specializeratio irvalidate statlayout \
   jolt jolt-debug jolt-release joltsmoke libconformance libperf mandelbrot-num mathfl mvnhttp defmetacells staticsite gcpolicy stacklimit lazyretain \
   deadhost recordshadow emittedheads mirrordrift mirrordrift-regen regexdfacheck regexdfacheck-regen regexdfa regexanchor regexanchorprims regexanchorcheck regexsyntax regexbacktrack \
@@ -182,7 +182,7 @@ CI-GATES := submodules values flonumprint recordinline corpus nsaudit unit docum
   transient sortedcoll rrbprop rrbscaling stateimage infer inferscaling wp devirt fieldread numwp fieldnum fieldjoin contagion \
   hasheq narrowhash \
   protoret accfix pic narrow directlink linkedrace mintgate directcall defmetacells staticsite arraymap hamt recfast recfold arraybacking largebytesgc largefxgc unitcontext numeric oparity arithsource loopsource inspectorsexpr rettype s64wrap toplevelinline mathfl flonumdisp flarr \
-  fnform deferredfn expandpreempt poolshape coreproc traceemit traceeval tracecompilecost degradedbacktrace \
+  fnform deferredfn tier0seam tier0 tier0census tier0corpus tier0corpustraced tier0unit tier0unittraced tier0parity tier0aotcache expandpreempt poolshape coreproc traceemit traceeval tracecompilecost degradedbacktrace \
   inline inline-body guardedinline specialize specializeratio dcerefs hostdce shakelocal manifestcheck readmecheck portcheck mirrordrift regexdfacheck regexdfa regexanchor regexanchorprims regexanchorcheck regexreplace regexsyntax regexbacktrack deadhost recordshadow emittedheads adaptercheck hostprops normalizecheck hostregistry loadtables hostarity hostnilprim enummodel comparablemodel imagecoverage lazyshims foreignhandles dispatchalloc hostsite regexmatcher winpath winplatform winparity statlayout lockcheck mmepochcheck parkcheck shelloutcheck errnocheck irvalidate seeddefs devbootsmoke \
   gatebootsmoke aotcachesmoke aotworkersmoke formcacheworker aotcachepathsmoke aotcachesourcepathsmoke aotcachestarfilesmoke aotfingerprint vfaslceiling vfaslstrings vfaslbignums buildscaling buildnatives buildsegments compilepathsmoke makefilesmoke versionsmoke attributioncheck noticecheck \
   systemstreams closedstdout stderrsplit filelock deleteonclose userdirpaths mimetypes utf8decode \
@@ -1671,6 +1671,103 @@ fnform:
 # infinite seq, throws, identity, concurrent first calls.
 deferredfn:
 	@$(CHEZ) --script test/chez/deferred-fn-test.ss
+
+# Tier-0 Chez interpreter seam, JOLT_TIER0 flag parsing, mandatory punt
+# predicates, and gate-boot + CLI routing.
+tier0seam:
+	@$(CHEZ) --script test/chez/tier0-seam-test.ss
+	@out=$$( (unset JOLT_TIER0; bin/jolt -e '(require (quote jolt.scheme)) (println (+ 1 2) (jolt.scheme/eval-string "(let ((s (jolt-tier0-stats))) (format \"~a ~a ~a\" (cdr (assq (quote attempts) s)) (cdr (assq (quote executed) s)) (cdr (assq (quote punted) s))))"))') | tr -d '\r'); \
+	  test "$$out" = "3 0 0 0" || { echo "FAIL: tier0seam CLI (JOLT_TIER0 unset): got '$$out', want '3 0 0 0'" >&2; exit 1; }
+	@out=$$(JOLT_TIER0=1 JOLT_TRACE=0 bin/jolt -e '(require (quote jolt.scheme)) (println (+ 1 2) (jolt.scheme/eval-string "(let* ((s (jolt-tier0-stats)) (rs (cdr (assq (quote by-reason) s))) (tf (assq (quote trace-frames) rs))) (format \"~a ~a ~a ~a\" (cdr (assq (quote attempts) s)) (cdr (assq (quote executed) s)) (cdr (assq (quote punted) s)) (if tf (cdr tf) 0)))"))' | tr -d '\r'); \
+	  set -- $$out; \
+	  if [ "$$#" -ne 5 ] || [ "$$1" != "3" ] || [ "$$2" -le 0 ] 2>/dev/null || [ "$$3" -le 0 ] 2>/dev/null || [ "$$(($$3 + $$4))" != "$$2" ] || [ "$$5" != "0" ]; then \
+	    echo "FAIL: tier0seam CLI (JOLT_TIER0=1 JOLT_TRACE=0): got '$$out', want '3 <a >0> <e >0> <p> 0' with e+p=a" >&2; exit 1; \
+	  fi; \
+	  echo "tier0-seam CLI (JOLT_TRACE=0): unset=0/0/0, enabled=attempts=$$2 executed=$$3 punted=$$4 trace-frames=$$5"
+	@out=$$( (unset JOLT_TRACE; JOLT_TIER0=1 JOLT_AOT_CACHE=0 bin/jolt -e '(require (quote jolt.scheme)) (println (+ 1 2) (jolt.scheme/eval-string "(let* ((s (jolt-tier0-stats)) (rs (cdr (assq (quote by-reason) s))) (tf (assq (quote trace-frames) rs))) (format \"~a ~a ~a ~a\" (cdr (assq (quote attempts) s)) (cdr (assq (quote executed) s)) (cdr (assq (quote punted) s)) (if tf (cdr tf) 0)))"))') | tr -d '\r'); \
+	  set -- $$out; \
+	  if [ "$$#" -ne 5 ] || [ "$$1" != "3" ] || [ "$$2" -le 0 ] 2>/dev/null || [ "$$3" -le 0 ] 2>/dev/null || [ "$$(($$3 + $$4))" != "$$2" ] || [ "$$5" != "0" ]; then \
+	    echo "FAIL: tier0seam CLI (default trace): got '$$out', want '3 <a >0> <e >0> <p> 0' with e+p=a" >&2; exit 1; \
+	  fi; \
+	  echo "tier0-seam CLI (default trace): enabled=attempts=$$2 executed=$$3 punted=$$4 trace-frames=$$5"
+
+# Tier-0 Chez Scheme IR closure evaluator conformance, frame capture, and
+# edge-case gate (supports `--census` for corpus punt census).
+tier0:
+	@$(CHEZ) --script test/chez/tier0-test.ss
+
+# Tier-0 strict corpus parity census against the compiled path (sampled via
+# JOLT_CORPUS_LIMIT for CI speed; expected out-of-scope divergences allowlisted).
+tier0census:
+	@JOLT_CORPUS_LIMIT=500 $(CHEZ) --script test/chez/tier0-test.ss --census --strict
+
+# Full corpus conformance gate under Tier-0 (JOLT_TIER0=1 JOLT_TRACE=0),
+# verifying both the corpus pass floor and the Tier-0 punt census.
+tier0corpus:
+	@JOLT_TIER0=1 JOLT_TRACE=0 $(CHEZ) --script host/chez/run-corpus.ss
+
+# Full corpus conformance gate under Tier-0 in traced mode (JOLT_TIER0=1 JOLT_TRACE=1),
+# verifying both the corpus pass floor and the Tier-0 punt census with tracing enabled.
+tier0corpustraced:
+	@JOLT_TIER0=1 JOLT_TRACE=1 $(CHEZ) --script host/chez/run-corpus.ss
+
+# Full unit conformance gate under Tier-0 (JOLT_TIER0=1 JOLT_TRACE=0),
+# verifying both the unit suite and the Tier-0 punt census. Runs on a private
+# clean cache so every namespace misses and runs on Tier-0 with the emit-only
+# tee (a warm cache would only hit), so any aot-capture punting regression
+# fails immediately.
+tier0unit:
+	@cache=$$(mktemp -d); rc=0; \
+	  JOLT_TIER0=1 JOLT_TRACE=0 JOLT_AOT_ASYNC=0 JOLT_CACHE_DIR="$$cache" $(CHEZ) --script host/chez/run-unit.ss || rc=$$?; \
+	  rm -rf "$$cache"; exit $$rc
+
+# Full unit conformance gate under Tier-0 in traced mode (JOLT_TIER0=1 JOLT_TRACE=1),
+# verifying both the unit suite and the Tier-0 punt census with tracing enabled.
+tier0unittraced:
+	@cache=$$(mktemp -d); rc=0; \
+	  JOLT_TIER0=1 JOLT_TRACE=1 JOLT_AOT_ASYNC=0 JOLT_CACHE_DIR="$$cache" $(CHEZ) --script host/chez/run-unit.ss || rc=$$?; \
+	  rm -rf "$$cache"; exit $$rc
+
+# Representative clojure-test-suite slice for Tier-0 parity across control flow,
+# functions, collections, protocols/records/hierarchies, exceptions, interop,
+# and vars/namespaces/atoms/bindings.
+TIER0-CTS-SLICE := clojure.core-test.and,clojure.core-test.or,clojure.core-test.case,clojure.core-test.doseq,clojure.core-test.when-let,clojure.core-test.apply,clojure.core-test.partial,clojure.core-test.juxt,clojure.core-test.fnil,clojure.core-test.bound-fn,clojure.core-test.eval,clojure.core-test.assoc,clojure.core-test.dissoc,clojure.core-test.conj,clojure.core-test.get-in,clojure.core-test.group-by,clojure.core-test.reduce,clojure.core-test.lazy-seq,clojure.core-test.subvec,clojure.core-test.persistent-bang,clojure.core-test.empty,clojure.core-test.ifn-qmark,clojure.core-test.ancestors,clojure.core-test.descendants,clojure.core-test.derive,clojure.core-test.nth,clojure.core-test.assoc-bang,clojure.core-test.pop,clojure.core-test.parse-long,clojure.core-test.aclone,clojure.core-test.compare,clojure.core-test.format,clojure.edn-test.read-string,clojure.string-test.blank-qmark,clojure.core-test.binding,clojure.core-test.intern,clojure.core-test.var-qmark,clojure.core-test.atom,clojure.core-test.add-watch,clojure.core-test.with-out-str,clojure.core-test.transient,clojure.core-test.mod,clojure.core-test.quot
+
+# Tier-0 ecosystem & subsystem parity gate: sci, scifunctional, continuations,
+# transient, all Jolt-booting fibers tests, and the targeted CTS slice under
+# JOLT_TIER0=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0, with non-vacuous Tier-0 execution
+# verified on every suite.
+tier0parity: testbin
+	@JOLT_TIER0=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0 $(CHEZ) --script host/chez/run-sci.ss
+	@JOLT_TIER0=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0 JOLT_NO_USER_DEPS=1 target/release/jolt -Sdeps '{:deps {borkdude/sci {:local/root "vendor/sci"}}}' run test/chez/sci-functional-test.clj
+	@JOLT_TIER0=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0 bin/jolt run test/chez/continuations-test.clj
+	@JOLT_TIER0=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0 $(CHEZ) --script test/chez/transient-test.ss
+	@JOLT_TIER0=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0 $(CHEZ) --script test/chez/fibers-go-test.ss
+	@JOLT_TIER0=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0 JOLT_TIER0_EXIT_CENSUS=150 $(CHEZ) --script test/chez/go-backend-default-test.ss
+	@JOLT_TIER0=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0 JOLT_TIER0_EXIT_CENSUS=150 $(CHEZ) --script test/chez/fibers-pool-test.ss
+	@JOLT_TIER0=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0 JOLT_TIER0_EXIT_CENSUS=500:45 $(CHEZ) --script test/chez/fibers-io-test.ss
+	@JOLT_TIER0=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0 JOLT_TIER0_EXIT_CENSUS=150 $(CHEZ) --script test/chez/fiber-force-test.ss
+	@JOLT_TIER0=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0 JOLT_TIER0_EXIT_CENSUS=4 $(CHEZ) --script test/chez/collect-safe-syscall-test.ss
+	@JOLT_TIER0=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0 JOLT_TIER0_EXIT_CENSUS=500:45:94 $(CHEZ) --script test/chez/fibers-process-io-test.ss
+	@JOLT_TIER0=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0 JOLT_TIER0_EXIT_CENSUS=150 $(CHEZ) --script test/chez/fibers-monitor-test.ss
+	@JOLT_TIER0=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0 $(CHEZ) --script test/chez/fibers-interrupt-test.ss
+	@JOLT_TIER0=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0 JOLT_TIER0_EXIT_CENSUS=150 $(CHEZ) --script test/chez/async-io-thread-test.ss
+	@out="$$(JOLT_TIER0=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0 $(CHEZ) --script host/chez/cli.ss test/chez/sync-classes-test.clj 2>&1)"; rc=$$?; \
+	  if [ "$$rc" -eq 0 ] && printf '%s' "$$out" | grep -q 'SYNC-CLASSES-TEST OK'; then echo "tier0parity: sync-classes-test OK"; \
+	  else printf '%s\n' "$$out" | tail -20; echo "tier0parity: sync-classes-test FAILED (rc=$$rc)"; exit 1; fi
+	@out="$$(JOLT_TIER0=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0 $(CHEZ) --script host/chez/cli.ss test/chez/async-executor-factory-test.clj 2>&1)"; rc=$$?; \
+	  if [ "$$rc" -eq 0 ] && printf '%s' "$$out" | grep -q 'EXECUTOR-FACTORY-TEST OK'; then echo "tier0parity: async-executor-factory-test OK"; \
+	  else printf '%s\n' "$$out" | tail -20; echo "tier0parity: async-executor-factory-test FAILED (rc=$$rc)"; exit 1; fi
+	@JOLT_TIER0=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0 JOLT_BIN="$${JOLT_BIN:-target/release/jolt}" JOLT_CTS_NS="$(TIER0-CTS-SLICE)" JOLT_CTS_STRICT=1 bash host/chez/cts.sh
+
+# Tier-0 AOT namespace cache, worker cleanup, and per-form compile cache smoke
+# gate: exercises the emit-only tee, Tier-0 cache edge cases, worker cleanup,
+# and form-cache (t0) checks in CI under JOLT_TIER0=1.
+tier0aotcache: testbin
+	@JOLT_TIER0=1 sh test/chez/aot-cache-smoke.sh
+	@JOLT_TIER0=1 JOLT_BIN="$${JOLT_BIN:-target/release/jolt}" sh test/chez/aot-worker-cleanup-smoke.sh
+	@JOLT_TIER0=1 JOLT_BIN="$${JOLT_BIN:-target/release/jolt}" sh test/chez/form-cache-worker-smoke.sh
+
 
 # A fiber is not preempted while Chez expands code (rt.ss sa-expand-around!):
 # 200 fibers at the tightest quantum each compile code that uses jolt's macros,

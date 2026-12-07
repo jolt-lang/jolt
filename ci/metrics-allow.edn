@@ -80,8 +80,6 @@
    :why "var-deref from host/chez (the seed mint)"}
   {:path "jolt-core/jolt/backend_scheme.clj" :name "set-var-cache!"
    :why "var-deref from host/chez and the gate harnesses"}
-  {:path "jolt-core/jolt/backend_scheme.clj" :name "set-target!"
-   :why "var-deref from host/chez (build targets)"}
   {:path "jolt-core/jolt/backend_scheme.clj" :name "set-source-reg!"
    :why "var-deref from host/chez"}
   {:path "jolt-core/jolt/backend_scheme.clj" :name "set-keep-frames!"
