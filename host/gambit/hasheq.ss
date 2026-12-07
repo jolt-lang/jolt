@@ -88,6 +88,70 @@
                          (urs32 x* (- 32 n*))))))))
 
 ;; ============================================================================
+;; The js target's hash path.
+;;
+;; The arithmetic below assumes 62-bit fixnums. Gambit's js fixnums are 30-bit,
+;; so there every 32-bit intermediate is a bignum, and the browser boot (which
+;; hashes every keyword and symbol it interns) spent about half a second in
+;; bignum arithmetic. On that target the hot entry points run as one JS
+;; expression each over Math.imul and int32 operators. A value crosses as a JS
+;; number (an int32 is exact in a double) and comes back through _s32_box, the
+;; Gambit runtime's own int32 -> fixnum-or-bignum boxer (its s32vector-ref uses
+;; it, so every linked bundle has it); `exact` on a flonum, the portable way
+;; back, cost ~30x more and ate most of the gain. Strings cross as JS strings,
+;; which are UTF-16, so the char loops see exactly the code units Java does.
+;;
+;; on-js-target picks its arm when the boot is compiled: gsi and a C build keep
+;; the Scheme bodies and carry nothing of this. gambitcheck pins the Scheme
+;; bodies' answers; make gambithashjs (hash-js-parity.sh) checks the js arms against
+;; them, compiled with gsc -target js.
+;; ============================================================================
+
+(##define-macro (on-js-target js other)
+  (let ((t (with-exception-catcher (lambda (e) #f) (lambda () (##compilation-target)))))
+    (if (memq 'js (if (pair? t) t (list t))) js other)))
+
+(on-js-target
+ (##inline-host-declaration "
+function joltM3MixK1(k) { k = Math.imul(k, 0xcc9e2d51); k = (k << 15) | (k >>> 17); return Math.imul(k, 0x1b873593); }
+function joltM3MixH1(h, k) { h ^= k; h = (h << 13) | (h >>> 19); return (Math.imul(h, 5) + 0xe6546b64) | 0; }
+function joltM3Fmix(h, len) {
+  h ^= len; h ^= h >>> 16; h = Math.imul(h, 0x85ebca6b);
+  h ^= h >>> 13; h = Math.imul(h, 0xc2b2ae35); return h ^ (h >>> 16);
+}
+function joltM3Int(x) { return x === 0 ? 0 : joltM3Fmix(joltM3MixH1(0, joltM3MixK1(x)), 4); }
+function joltM3LongU32(x) {
+  if (x === 0) return 0;
+  var h = joltM3MixH1(0, joltM3MixK1(x | 0));
+  h = joltM3MixH1(h, joltM3MixK1(Math.floor(x / 4294967296) | 0));
+  return joltM3Fmix(h, 8) >>> 0;
+}
+function joltM3Chars(s) {
+  var h = 0, n = s.length, i;
+  for (i = 1; i < n; i += 2) h = joltM3MixH1(h, joltM3MixK1(s.charCodeAt(i - 1) | (s.charCodeAt(i) << 16)));
+  if (n & 1) h ^= joltM3MixK1(s.charCodeAt(n - 1));
+  return joltM3Fmix(h, 2 * n);
+}
+function joltJavaStringHash(s) {
+  var h = 0, n = s.length, i;
+  for (i = 0; i < n; i++) h = (Math.imul(31, h) + s.charCodeAt(i)) | 0;
+  return h;
+}
+function joltHashCombine(seed, hash) {
+  return seed ^ (((hash + 0x9e3779b9) | 0) + (((seed << 6) + (seed >> 2)) | 0) | 0);
+}
+// an absent namespace arrives as the empty string, whose String.hashCode is 0
+function joltSymbolHash(ns, name) { return joltHashCombine(joltM3Chars(name), joltJavaStringHash(ns)); }
+")
+ (begin))
+
+;; an integer going to JS, wrapped to int32 first unless it is a fixnum (which
+;; on this target already is one): JS's ToInt32 is exact only below 2^53
+(define-syntax js-arg
+  (syntax-rules ()
+    ((_ e) (let ((x e)) (if (fixnum? x) x (i32 x))))))
+
+;; ============================================================================
 ;; Murmur3 — exact port of clojure.lang.Murmur3.
 ;; ============================================================================
 
@@ -96,25 +160,31 @@
 (define murmur3-C2   #x1b873593)   ;; 461845907
 
 (define (murmur3-mix-k1 k1)
+  (on-js-target
+   (##inline-host-expression "_s32_box(joltM3MixK1(@scm2host@(@1@)))" (js-arg k1))
   (let* ((k1 (mul32 k1 murmur3-C1))
          (k1 (rotl32 k1 15))
          (k1 (mul32 k1 murmur3-C2)))
-    k1))
+    k1)))
 
 (define (murmur3-mix-h1 h1 k1)
+  (on-js-target
+   (##inline-host-expression "_s32_box(joltM3MixH1(@scm2host@(@1@), @scm2host@(@2@)))" (js-arg h1) (js-arg k1))
   (let* ((h1 (bitwise-xor h1 k1))
          (h1 (rotl32 h1 13))
          (h1 (add32 (mul32 h1 5) #xe6546b64)))
-    h1))
+    h1)))
 
 (define (murmur3-fmix h1 len)
+  (on-js-target
+   (##inline-host-expression "_s32_box(joltM3Fmix(@scm2host@(@1@), @scm2host@(@2@)))" (js-arg h1) len)
   (let* ((h1 (bitwise-xor h1 len))
          (h1 (bitwise-xor h1 (urs32 h1 16)))
          (h1 (mul32 h1 #x85ebca6b))
          (h1 (bitwise-xor h1 (urs32 h1 13)))
          (h1 (mul32 h1 #xc2b2ae35))
          (h1 (bitwise-xor h1 (urs32 h1 16))))
-    h1))
+    h1)))
 
 ;; Flat-inlined murmur3-hash-long for fixnums (Java Long.hasheq: two 32-bit
 ;; halves, count=8; input 0 → 0). Every step is modulo 2^32, where signed and
@@ -139,6 +209,14 @@
 
 ;; The HAMT consumes the unsigned hash. Clojure hash sign-extends it below.
 (define (murmur3-hash-fixnum-u32 input)
+  (on-js-target
+   (if (fixnum? input)
+       ;; the unsigned hash, boxed signed (there is no u32 box) and moved up
+       (let ((h (##inline-host-expression "_s32_box(joltM3LongU32(@scm2host@(@1@)) | 0)" input)))
+         (if (negative? h) (+ h #x100000000) h))
+       (murmur3-hash-fixnum-u32/scm input))
+   (murmur3-hash-fixnum-u32/scm input)))
+(define (murmur3-hash-fixnum-u32/scm input)
   (if (= input 0) 0
       (let* ((low (u32 input))
              (high (arithmetic-shift input -32))
@@ -158,10 +236,18 @@
              (h1 (mulu32 h1 #xc2b2ae35)))
         (bitwise-xor h1 (arithmetic-shift h1 -16)))))
 (define (murmur3-hash-long-flat input)
-  (i32 (murmur3-hash-fixnum-u32 input)))
+  (on-js-target
+   (if (fixnum? input)
+       (##inline-host-expression "_s32_box(joltM3LongU32(@scm2host@(@1@)) | 0)" input)
+       (i32 (murmur3-hash-fixnum-u32/scm input)))
+   (i32 (murmur3-hash-fixnum-u32 input))))
 
 ;; murmur3-hash-int for int32-range values (Java Murmur3.hashInt, count=4).
 (define (murmur3-hash-int input)
+  (on-js-target
+   (##inline-host-expression "_s32_box(joltM3Int(@scm2host@(@1@)))" (js-arg input))
+   (murmur3-hash-int/scm input)))
+(define (murmur3-hash-int/scm input)
   (if (= (i32 input) 0) 0
       (let* ((k1 (murmur3-mix-k1 (i32 input)))
              (h1 (murmur3-mix-h1 murmur3-seed k1)))
@@ -191,6 +277,10 @@
 ;; the string's codepoints directly (jolt/Gambit strings hold astral chars as a
 ;; single position), computing surrogate pairs inline for codepoints >= #x10000.
 (define (java-string-hashcode s)
+  (on-js-target
+   (##inline-host-expression "_s32_box(joltJavaStringHash(@scm2host@(@1@)))" s)
+   (java-string-hashcode/scm s)))
+(define (java-string-hashcode/scm s)
   (let ((len (string-length s)))
     (let loop ((i 0) (h 0))
       (if (>= i len)
@@ -205,6 +295,10 @@
                     (loop (+ i 1) (i32 (+ (* 31 h*) low)))))))))))
 
 (define (murmur3-hash-unencoded-chars s)
+  (on-js-target
+   (##inline-host-expression "_s32_box(joltM3Chars(@scm2host@(@1@)))" s)
+   (murmur3-hash-unencoded-chars/scm s)))
+(define (murmur3-hash-unencoded-chars/scm s)
   ;; Java's Murmur3.hashUnencodedChars(CharSequence) over the UTF-16 code-unit
   ;; sequence: processes 2 code units at a time, mixing each pair as
   ;; k1 = c1 | (c2 << 16); a single trailing unit is mixed alone. Count tracks
@@ -288,9 +382,13 @@
 ;; ============================================================================
 
 (define (mix-coll-hash hash count)
+  (on-js-target
+   (##inline-host-expression
+            "_s32_box(joltM3Fmix(joltM3MixH1(0, joltM3MixK1(@scm2host@(@1@))), @scm2host@(@2@)))"
+            (js-arg hash) count)
   (let* ((k1 (murmur3-mix-k1 hash))
          (h1 (murmur3-mix-h1 murmur3-seed k1)))
-    (murmur3-fmix h1 count)))
+    (murmur3-fmix h1 count))))
 
 ;; hash-ordered and hash-unordered operate over a Jolt seq (cseq/nil).
 ;; Called from seq.ss (seq-hash) and collections.ss (jolt-coll-hash).
@@ -329,6 +427,11 @@
 ;; ============================================================================
 
 (define (hash-combine seed hash)
+  (on-js-target
+   (##inline-host-expression "_s32_box(joltHashCombine(@scm2host@(@1@), @scm2host@(@2@)))"
+                                     (js-arg seed) (js-arg hash))
+   (hash-combine/scm seed hash)))
+(define (hash-combine/scm seed hash)
   ;; a la boost: seed ^= hash + 0x9e3779b9 + (seed << 6) + (seed >> 2)
   ;; Java's >> is arithmetic (sign-extending), NOT >>> (logical/unsigned).
   (let* ((seed (i32 seed))
@@ -346,6 +449,12 @@
 ;; Keyword hasheq = symbol.hasheq() + 0x9e3779b9. Stored in the keyword-t's
 ;; khash field at construction time (values.ss).
 (define (compute-keyword-hasheq ns name)
+  (on-js-target
+   (##inline-host-expression
+            "_s32_box((joltSymbolHash(@scm2host@(@1@), @scm2host@(@2@)) + 0x9e3779b9) | 0)"
+            (if (or (not ns) (eq? ns '())) "" ns) name)
+   (compute-keyword-hasheq/scm ns name)))
+(define (compute-keyword-hasheq/scm ns name)
   ;; sym.hasheq() = hashCombine(murmur3.hashUnencodedChars(name), hash(ns))
   ;; hash(ns) = ns.hashCode() = java-string-hashcode(ns) or 0 if absent.
   ;; Then keyword hasheq = sym.hasheq() + 0x9e3779b9.
@@ -363,6 +472,11 @@
 (define symbol-hasheq-cache (make-eq-hashtable))
 
 (define (compute-symbol-hasheq ns name)
+  (on-js-target
+   (##inline-host-expression "_s32_box(joltSymbolHash(@scm2host@(@1@), @scm2host@(@2@)))"
+                                     (if (or (jolt-nil? ns) (not ns) (eq? ns '())) "" ns) name)
+   (compute-symbol-hasheq/scm ns name)))
+(define (compute-symbol-hasheq/scm ns name)
   (let ((ns-hash (if (or (jolt-nil? ns) (not ns) (eq? ns '()))
                      0
                      (java-string-hashcode ns))))

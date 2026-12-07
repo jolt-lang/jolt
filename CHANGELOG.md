@@ -17,6 +17,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   procedures that consed a rest list per call. Under node the bundle reaches
   ready in about 3.1 s, down from 6.2 s.
 
+- **Hashing is faster in the browser bundle.** On Gambit's JavaScript target
+  the murmur3, `String.hashCode` and hash-combine arithmetic now runs as plain
+  int32 JavaScript instead of bignum arithmetic, so keyword and symbol hashes
+  (computed for every one the boot interns) are about 100x cheaper there.
+  Hash values are unchanged.
+
 ### Performance
 
 - **Loading compiled namespaces does less hashing.** A `defrecord` replaces
