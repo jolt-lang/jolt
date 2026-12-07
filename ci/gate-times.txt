@@ -85,6 +85,7 @@ tier0unit 150
 tier0unittraced 165
 tier0parity 240
 tier0aotcache 300
+ondemand 20
 guardedinline 20
 hostnilprim 20
 numwp 20

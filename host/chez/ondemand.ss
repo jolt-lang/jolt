@@ -7,31 +7,60 @@
 ;; soft-type checker (jolt.passes.types/check-form), and IR passes eagerly on
 ;; every top-level form during `require`, this spike compiles raw Clojure forms
 ;; directly in Chez Scheme to flat-frame Tier-0 closures, strictly ON DEMAND:
-;;   1. `fn*` and `fn` (and top-level `defn`/`defn-`/`defmacro`) do ZERO body
-;;      analysis at definition time — only parameter arities are scanned to mint
-;;      an exact-arity wrapper procedure. Each individual arity is analyzed and
-;;      compiled on its first invocation (hot-swapped in place for single-arity).
+;;   1. `fn*` and `fn` (and top-level `defn`/`defn-`/`defmacro`) skip full body
+;;      macroexpansion and analysis at definition time — only parameter arities
+;;      are scanned to mint an exact-arity wrapper procedure, plus a lightweight
+;;      pre-scan for literal `(def name ...)` / `(defmacro name ...)` forms that
+;;      interns those vars unbound in the defining ns. Each individual arity is
+;;      analyzed and compiled on its first invocation (hot-swapped in place for
+;;      single-arity).
 ;;   2. `if` (and `when`/`when-not`, plus every macro expanding to `if` such as
 ;;      `cond`, `case`, `and`, `or`, `if-let`, `when-let`) compiles ONLY the test
-;;      expression up front; `then` and `else` branches are macroexpanded,
-;;      analyzed, and compiled lazily on first entry and cached.
-;;   3. `try` compiles `catch` clauses lazily ONLY if an exception is actually
-;;      thrown and caught.
-;;   4. Any unsupported construct (FFI, native regions, compile-time errors that
-;;      need full diagnostics, AOT capture/build modes) punts cleanly to the
-;;      existing compile-eval pipeline.
+;;      expression up front; `then` and `else` branches are pre-scanned for `def`
+;;      and macroexpanded, analyzed, and compiled lazily on first entry and cached.
+;;   3. `try` pre-scans `catch` bodies for `def`, and compiles `catch` clauses
+;;      lazily ONLY if an exception is actually thrown and caught.
+;;   4. Unsupported constructs (FFI, native regions, `*unchecked-math*` arithmetic,
+;;      compile-time errors needing full diagnostics, AOT capture/build/direct-
+;;      linking/profiling/debug-locals modes) punt at top level to the standard
+;;      compile-eval pipeline; lazily-compiled fn arities and `if` branches fall
+;;      back per arity/branch when they punt (catch-clause fallback is limited;
+;;      see `od-make-lazy-catch`).
+;;
+;; Deliberate semantic differences of lazy resolution (inherent to on-demand):
+;;   - A later `(defn ...)` / var redefinition (e.g. `(defn inc ...)`) or macro
+;;     redefinition that happens after a fn is defined, but before that fn's
+;;     first call, is seen when the fn body is first compiled.
+;;   - A forward reference to a var not yet defined at fn definition time
+;;     succeeds if the var is defined before the fn's first call.
+;;   - Compile-time errors inside a fn body (or untaken `if` branch / `catch`
+;;     clause) surface on first execution of that arity/branch/catch rather than
+;;     at definition time.
+;;   - The definition-time `def` pre-scan interns literal `(def name ...)` /
+;;     `(defmacro name ...)` forms outside `quote` / `syntax-quote` template data
+;;     (and `comment`), not `def`s that would only appear after macroexpansion.
 
 (define od-punt (list 'od-punt))
 
 ;; --- feature flag -----------------------------------------------------------
+;; Cached on first consult so baked images (flat.so, gate.so, target/release/jolt)
+;; read the runtime process's JOLT_ON_DEMAND once instead of calling getenv on
+;; every form.
+(define od-enabled-cache 'unset)
+
 (define (od-enabled?)
-  (let ((e (getenv "JOLT_ON_DEMAND")))
-    (and (string? e)
-         (or (string=? e "1")
-             (let ((s (string-downcase e)))
-               (or (string=? s "true")
-                   (string=? s "yes")
-                   (string=? s "on")))))))
+  (let ((c od-enabled-cache))
+    (if (eq? c 'unset)
+        (let* ((e (getenv "JOLT_ON_DEMAND"))
+               (v (and (string? e)
+                       (or (string=? e "1")
+                           (let ((s (string-downcase e)))
+                             (or (string=? s "true")
+                                 (string=? s "yes")
+                                 (string=? s "on")))))))
+          (set! od-enabled-cache v)
+          v)
+        c)))
 
 ;; --- stats & instrumentation ------------------------------------------------
 (define od-stats-mu (make-mutex))
@@ -48,22 +77,6 @@
 (define od-time-fn-compile-ns 0)
 (define od-time-branch-compile-ns 0)
 (define od-time-top-ns 0)
-
-(define (od-stats-reset!)
-  (jolt-with-mutex od-stats-mu
-    (set! od-stat-top-forms 0)
-    (set! od-stat-defn-fast 0)
-    (set! od-stat-fns-created 0)
-    (set! od-stat-arities-compiled 0)
-    (set! od-stat-branches-created 0)
-    (set! od-stat-branches-compiled 0)
-    (set! od-stat-catches-created 0)
-    (set! od-stat-catches-compiled 0)
-    (set! od-stat-punts 0)
-    (hashtable-clear! od-stat-punt-reasons)
-    (set! od-time-fn-compile-ns 0)
-    (set! od-time-branch-compile-ns 0)
-    (set! od-time-top-ns 0)))
 
 (define (jolt-ondemand-stats)
   (jolt-with-mutex od-stats-mu
@@ -752,9 +765,106 @@
          (rest-items (if named? (cdr rest0) rest0))
          (spec (od-make-lazy-fn-spec (od-cctx-ns cctx) fn-name rest-items
                                      env next-slot is-fn-macro? cctx)))
+    (od-prescan-spec-defs! (od-cctx-actx cctx) (od-cctx-ns cctx) spec)
     (if (fxzero? next-slot)
         (lambda (frame) (od-instantiate-lazy-fn spec t0-empty-frame))
         (lambda (frame) (od-instantiate-lazy-fn spec (od-copy-caps frame next-slot))))))
+
+;; --- definition-time def pre-scan (interns unbound vars without analyzing) --
+(define (od-prescan-defs! actx ns form)
+  (let walk ((f form) (sq-depth 0))
+    (cond
+      ((or (hc-literal? f) (symbol-t? f) (empty-list-t? f)) #f)
+      ((pvec? f)
+       (let ((m (hc-coll-meta f)))
+         (unless (jolt-nil? m) (walk m sq-depth)))
+       (let ((n (pvec-count f)))
+         (let loop ((i 0))
+           (when (fx<? i n)
+             (walk (pvec-nth-d f i jolt-nil) sq-depth)
+             (loop (fx+ i 1))))))
+      ((hc-map? f)
+       (let ((m (hc-coll-meta f)))
+         (unless (jolt-nil? m) (walk m sq-depth)))
+       (pmap-fold f (lambda (k v _) (walk k sq-depth) (walk v sq-depth) #f) #f))
+      ((hc-set? f)
+       (let ((m (hc-coll-meta f)))
+         (unless (jolt-nil? m) (walk m sq-depth)))
+       (if (pset? f)
+           (pset-fold f (lambda (x _) (walk x sq-depth) #f) #f)
+           (let* ((items (hc-set-items f))
+                  (n (pvec-count items)))
+             (let loop ((i 0))
+               (when (fx<? i n)
+                 (walk (pvec-nth-d items i jolt-nil) sq-depth)
+                 (loop (fx+ i 1)))))))
+      ((or (cseq? f) (jolt-lazyseq? f))
+       (let ((m (hc-coll-meta f)))
+         (unless (jolt-nil? m) (walk m sq-depth)))
+       (let ((items (seq->list f)))
+         (when (pair? items)
+           (let* ((h (car items))
+                  (hname (and (symbol-t? h) (symbol-t-name h)))
+                  (hns (and (symbol-t? h) (hc-sym-ns h)))
+                  (core-or-bare? (and hname (or (jolt-nil? hns)
+                                                (and (string? hns) (string=? hns "clojure.core"))))))
+             (cond
+               ;; (clojure.core/syntax-quote x) enters/deepens template data
+               ((and hname (string=? hname "syntax-quote")
+                     (string? hns) (string=? hns "clojure.core"))
+                (when (pair? (cdr items))
+                  (walk (cadr items) (fx+ sq-depth 1))))
+               ;; Inside syntax-quote template: only unquote(-splicing) exits a level
+               ((fx>? sq-depth 0)
+                (if (and core-or-bare?
+                         (or (string=? hname "unquote")
+                             (string=? hname "unquote-splicing")))
+                    (when (pair? (cdr items))
+                      (walk (cadr items) (fx- sq-depth 1)))
+                    (for-each (lambda (x) (walk x sq-depth)) items)))
+               ;; (quote ...) is opaque data
+               ((and core-or-bare? (string=? hname "quote"))
+                #f)
+               ;; (comment ...) expands to nil and never interns vars
+               ((and core-or-bare? (string=? hname "comment")
+                     (od-core-sym? actx h "comment"))
+                #f)
+               ;; (def name ...) / (defmacro name ...)
+               ((and core-or-bare?
+                     (or (string=? hname "def") (string=? hname "defmacro")))
+                (let ((n (length items)))
+                  (when (fx>=? n 2)
+                    (let ((name-sym (cadr items)))
+                      (when (and (or (string=? hname "defmacro")
+                                     (fx<=? n 3)
+                                     (and (fx=? n 4) (string? (caddr items))))
+                                 (symbol-t? name-sym)
+                                 (jolt-nil? (hc-sym-ns name-sym)))
+                        (let ((sm (hc-sym-meta name-sym)))
+                          (unless (jolt-nil? sm) (walk sm 0)))
+                        (hc-intern! actx ns (symbol-t-name name-sym))))
+                    (for-each (lambda (x) (walk x 0)) (cddr items)))))
+               (else
+                (for-each (lambda (x) (walk x 0)) items)))))))
+      (else #f))))
+
+(define (od-prescan-defs-list! actx ns forms)
+  (for-each (lambda (f) (od-prescan-defs! actx ns f)) forms))
+
+(define (od-prescan-spec-defs! actx ns spec)
+  (if (od-lazy-fn-spec-single? spec)
+      (od-prescan-defs-list! actx ns (od-lazy-arity-raw-body (od-lazy-fn-spec-single-arity spec)))
+      (let ((fvec (od-lazy-fn-spec-fixed-vec spec))
+            (var-ar (od-lazy-fn-spec-var-arity spec)))
+        (when fvec
+          (let ((n (vector-length fvec)))
+            (let loop ((i 0))
+              (when (fx<? i n)
+                (let ((a (vector-ref fvec i)))
+                  (when a (od-prescan-defs-list! actx ns (od-lazy-arity-raw-body a))))
+                (loop (fx+ i 1))))))
+        (when var-ar
+          (od-prescan-defs-list! actx ns (od-lazy-arity-raw-body var-ar))))))
 
 ;; --- body & bindings compilation --------------------------------------------
 (define (od-compile-body forms cctx env next-slot max-box recur-target tail?)
@@ -1267,6 +1377,7 @@
          (macro-arities (ce-macro-arities after-meta)))
     (hc-intern! actx ns nm)
     (let* ((spec (od-make-lazy-fn-spec ns nm macro-arities env next-slot #t cctx))
+           (_ (od-prescan-spec-defs! actx ns spec))
            (fn-fn (if (fxzero? next-slot)
                       (lambda (frame) (od-instantiate-lazy-fn spec t0-empty-frame))
                       (lambda (frame) (od-instantiate-lazy-fn spec (od-copy-caps frame next-slot)))))
@@ -1313,6 +1424,7 @@
                                       (max-box (box 0))
                                       (mfn (od-compile-meta-map base5 form cctx '() 0 max-box)))
                                  (hc-intern! actx ns nm)
+                                 (od-prescan-spec-defs! actx ns spec)
                                  (let* ((f (od-instantiate-lazy-fn spec t0-empty-frame))
                                         (m (if mfn
                                                (let ((fr (if (fxzero? (unbox max-box))
@@ -1779,6 +1891,8 @@
                ((string=? sf "if")
                 (let ((n (length items)))
                   (unless (or (fx=? n 3) (fx=? n 4)) (od-punt! cctx 'invalid-if))
+                  (od-prescan-defs! actx (od-cctx-ns cctx) (caddr items))
+                  (when (fx=? n 4) (od-prescan-defs! actx (od-cctx-ns cctx) (cadddr items)))
                   (od-compile-if (cadr items) (caddr items)
                                  (and (fx=? n 4) (cadddr items)) (fx=? n 4)
                                  cctx env next-slot max-box recur-target tail?)))
@@ -1802,6 +1916,15 @@
                ((string=? sf "defmacro")
                 (od-compile-defmacro form items cctx env next-slot max-box))
                ((string=? sf "try")
+                (for-each
+                  (lambda (x)
+                    (when (and (cseq? x) (not (empty-list-t? x)))
+                      (let ((xl (seq->list x)))
+                        (when (and (symbol-t? (car xl)) (jolt-nil? (hc-sym-ns (car xl)))
+                                   (string=? (symbol-t-name (car xl)) "catch")
+                                   (fx>=? (length xl) 4))
+                          (od-prescan-defs-list! actx (od-cctx-ns cctx) (cdddr xl))))))
+                  args)
                 (od-compile-try items cctx env next-slot max-box tail?))
                ((string=? sf "throw")
                 (unless (fx=? (length items) 2) (od-punt! cctx 'invalid-throw))
@@ -1855,6 +1978,7 @@
              (od-compile-loop items cctx env next-slot max-box tail?))
 
             ((and is-sym? (not shadowed?) (od-core-sym? actx head "when") (pair? args))
+             (od-prescan-defs-list! actx (od-cctx-ns cctx) (cdr args))
              (let ((then-form (if (null? (cdr args))
                                   jolt-nil
                                   (if (null? (cddr args))
@@ -1864,6 +1988,7 @@
                               cctx env next-slot max-box recur-target tail?)))
 
             ((and is-sym? (not shadowed?) (od-core-sym? actx head "when-not") (pair? args))
+             (od-prescan-defs-list! actx (od-cctx-ns cctx) (cdr args))
              (let ((else-form (if (null? (cdr args))
                                   jolt-nil
                                   (if (null? (cddr args))
