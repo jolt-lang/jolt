@@ -972,7 +972,7 @@
   (if (and (procedure? ce-ondemand-try-eval)
            (procedure? ce-ondemand-enabled?)
            (ce-ondemand-enabled?))
-      (let ((r (ce-ondemand-try-eval form ns)))
+      (let ((r (ce-ondemand-try-eval form ns outer)))
         (if (eq? r ce-ondemand-punt)
             (jolt-compile-eval-form-fallback form ns outer)
             r))
@@ -1050,7 +1050,8 @@
                               (let ((c (jolt-eval-site-cell))) (when c (set-box! c (ce-form-site))))
                               (run0)))
                  run0)))
-    (parameterize ((jolt-unit-line-base base))
+    (parameterize ((jolt-unit-line-base base)
+                   (hc-replay-expansions #f))
       (if cap
           (parameterize ((jolt-aot-capture #f) (jolt-aot-tier0-tee #f)) (run))
           (run)))))
