@@ -1,4 +1,4 @@
-;; tier0-seam-test.ss — tests for Tier-0 seam, JOLT_TIER0 flag, and punt predicates.
+;; tier0-seam-test.ss — tests for the Tier-0 seam, its compiled-only switch, and punt predicates.
 ;; Run: chez --script test/chez/tier0-seam-test.ss
 (import (chezscheme))
 (load "host/chez/gate-boot.ss")
@@ -24,29 +24,14 @@
          (p (and os (assq key os))))
     (if p (cdr p) 0)))
 
-;; --- 1. JOLT_TIER0 flag parsing ---------------------------------------------
-(define orig-env (getenv "JOLT_TIER0"))
+;; --- 1. Tier-0 is on unless a harness forces the compiled back end --------
 (define (with-tier0 val thunk)
-  (putenv "JOLT_TIER0" val)
-  (dynamic-wind
-    (lambda () #f)
-    thunk
-    (lambda () (putenv "JOLT_TIER0" (or orig-env "")))))
+  (parameterize ((t0-compiled-only (string=? val "0"))) (thunk)))
 
-(with-tier0 ""      (lambda () (ok "empty JOLT_TIER0 -> #f" (not (t0-enabled?)))))
-(with-tier0 "0"     (lambda () (ok "JOLT_TIER0=0 -> #f" (not (t0-enabled?)))))
-(with-tier0 "false" (lambda () (ok "JOLT_TIER0=false -> #f" (not (t0-enabled?)))))
-(with-tier0 "no"    (lambda () (ok "JOLT_TIER0=no -> #f" (not (t0-enabled?)))))
-(with-tier0 "off"   (lambda () (ok "JOLT_TIER0=off -> #f" (not (t0-enabled?)))))
-(with-tier0 "2"     (lambda () (ok "JOLT_TIER0=2 -> #f" (not (t0-enabled?)))))
-(with-tier0 "1"     (lambda () (ok "JOLT_TIER0=1 -> #t" (t0-enabled?))))
-(with-tier0 "true"  (lambda () (ok "JOLT_TIER0=true -> #t" (t0-enabled?))))
-(with-tier0 "TRUE"  (lambda () (ok "JOLT_TIER0=TRUE -> #t" (t0-enabled?))))
-(with-tier0 "True"  (lambda () (ok "JOLT_TIER0=True -> #t" (t0-enabled?))))
-(with-tier0 "yes"   (lambda () (ok "JOLT_TIER0=yes -> #t" (t0-enabled?))))
-(with-tier0 "YES"   (lambda () (ok "JOLT_TIER0=YES -> #t" (t0-enabled?))))
-(with-tier0 "on"    (lambda () (ok "JOLT_TIER0=on -> #t" (t0-enabled?))))
-(with-tier0 "ON"    (lambda () (ok "JOLT_TIER0=ON -> #t" (t0-enabled?))))
+(ok "Tier-0 on by default" (t0-enabled?))
+(ok "JOLT_TIER0 is not read" (begin (putenv "JOLT_TIER0" "0") (t0-enabled?)))
+(with-tier0 "0" (lambda () (ok "t0-compiled-only -> off" (not (t0-enabled?)))))
+(ok "t0-compiled-only is scoped" (t0-enabled?))
 
 ;; --- 2. Disabled path leaves stats untouched --------------------------------
 (t0-stats-reset!)
@@ -161,7 +146,7 @@
         (lambda () (set-target! (keyword #f "chez")))))
     (ok "punt predicate: gambit-target" (= 1 (reason-count (jolt-tier0-stats) 'gambit-target)))))
 
-;; --- 5. Seam invariants under JOLT_TIER0=1 ----------------------------------
+;; --- 5. Seam invariants on Tier-0 -----------------------------------------
 (with-tier0 "1"
   (lambda ()
     ;; hc-probe-expansions: top-level non-do macro expands exactly once
@@ -181,9 +166,9 @@
              (guard (e (#t (ex-data-fn (jolt-unwrap-throw e))))
                (jolt-compile-eval "(load-string \"\\n(def t0-bad (/ 1 0))\")" "user")
                #f)))
-      (ok "sited def throw reports :clojure.error/line 2 under JOLT_TIER0=1"
+      (ok "sited def throw reports :clojure.error/line 2 on Tier-0"
           (and (pmap? ed-got) (equal? 2 (jolt-get ed-got (keyword "clojure.error" "line") #f))))
-      (ok "sited def throw reports :clojure.error/column 13 under JOLT_TIER0=1"
+      (ok "sited def throw reports :clojure.error/column 13 on Tier-0"
           (and (pmap? ed-got) (equal? 13 (jolt-get ed-got (keyword "clojure.error" "column") #f)))))
 
     ;; jolt-analyze-emit-form hook observes punted forms without re-analyzing
@@ -198,7 +183,7 @@
                     (set! seen (cons scm seen))
                     scm))))
         (lambda ()
-          (ok "hooked eval under JOLT_TIER0=1 => 10"
+          (ok "hooked eval on Tier-0 => 10"
               (equal? 10 (jolt-compile-eval "(t0-once-mac 9)" "user"))))
         (lambda () (set! jolt-analyze-emit-form real-emit)))
       (ok "jolt-analyze-emit-form hook saw punted form" (= 1 (length seen)))

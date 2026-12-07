@@ -2102,13 +2102,13 @@
       (get-output-string cap))))
 
 ;; --- Tier-0 AOT cache integration ------------------------------------------
-;; Only active when JOLT_TIER0=1 on ordinary AOT namespace cache misses (never
+;; Active on ordinary AOT namespace cache misses (never
 ;; clojure.core/compile, jolt build pass 1, direct-linking, profile/debug, or
 ;; jolt.loader's call-with-capture). A miss runs its top-level forms on Tier-0
 ;; while the Scheme the compiled path would have run is emitted into the
 ;; capture, so the artifact, its sidecars (.deps/.ct/.cti/.res) and the next
-;; run's hit are exactly what a compiled miss produces. With JOLT_TIER0 off,
-;; cache behaviour and cache contents are unchanged.
+;; run's hit are exactly what a compiled miss produces. A harness that forces
+;; the compiled path (interp.ss t0-compiled-only) captures as compiled code does.
 (define aot-t0-enabled-fn 'unset)
 (define (aot-tier0-enabled?)
   (when (eq? aot-t0-enabled-fn 'unset)
@@ -4341,7 +4341,7 @@
                                        (formc-compile scm traced? (formc-datum scm traced? name)))))
               (formc-store! path hdr fasl
                          (string-append ".part" (number->string (get-process-id)))))))))))
-;; Under JOLT_TIER0=1, ordinary top-level forms execute directly from IR closures
+;; Ordinary top-level forms execute directly from IR closures
 ;; in host/chez/interp.ss without emitting Scheme text, bypassing this text-keyed
 ;; form cache. Forms that punt from Tier-0 (e.g. direct-linking, FFI) still flow
 ;; through jolt-form-cache-run.

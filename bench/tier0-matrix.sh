@@ -1,5 +1,5 @@
 #!/bin/sh
-# Tier-0 vs compiled across the AOT cache's life cycle, on a generated project.
+# Load and run times across the AOT cache's life cycle, on a generated project.
 #
 # The project: NS leaf namespaces of FNS fns each, all requiring one inert
 # shared namespace (workload.common), one macro namespace (workload.macros)
@@ -17,8 +17,9 @@
 # For each run it reports the process wall time, the time to require
 # workload.main (load), the time of a checksum over every leaf (run), and a
 # compute kernel after the load (compute: fib and a reduce, in a namespace
-# that a miss loads on Tier-0). `settle` is how long the detached AOT worker
-# took to finish compiling after the process exited.
+# that a miss loads on Tier-0, so hot code there runs as Tier-0 tiers it up).
+# `settle` is how long the detached AOT worker took to finish compiling after
+# the process exited. JOLT_TIERUP_THRESHOLD passes through (0: no tier-up).
 #
 #   bench/tier0-matrix.sh                  # NS=40 FNS=40 REPS=3
 #   NS=80 FNS=60 REPS=5 bench/tier0-matrix.sh
@@ -33,7 +34,6 @@ NS="${NS:-40}"
 FNS="${FNS:-40}"
 REPS="${REPS:-3}"
 FIB_N="${FIB_N:-25}"
-MODES="${MODES:-compiled tier0}"
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -125,18 +125,17 @@ wait_workers() {
 
 # one run: prints "wall load run compute settle chk"
 run_one() {
-  dir="$1"; mode="$2"; cache="$3"; nocache="$4"
+  dir="$1"; cache="$2"; nocache="$3"
   t0=$(now)
   out=$(
     cd "$dir"
-    if [ "$mode" = tier0 ]; then export JOLT_TIER0=1; else unset JOLT_TIER0; fi
     if [ "$nocache" = 1 ]; then export JOLT_AOT_CACHE=0; else unset JOLT_AOT_CACHE; fi
     JOLT_CACHE_DIR="$cache" "$jolt" -e "$expr" 2>&1
-  ) || { echo "FAIL ($mode): $out" >&2; exit 1; }
+  ) || { echo "FAIL: $out" >&2; exit 1; }
   t1=$(now)
   wait_workers "$cache"
   t2=$(now)
-  line=$(echo "$out" | grep '^BENCH') || { echo "FAIL ($mode): no BENCH line: $out" >&2; exit 1; }
+  line=$(echo "$out" | grep '^BENCH') || { echo "FAIL: no BENCH line: $out" >&2; exit 1; }
   echo "$line" | awk -v t0="$t0" -v t1="$t1" -v t2="$t2" 'BEGIN { w = t1 - t0; s = t2 - t1 } {
     for (i = 2; i <= NF; i++) { split($i, kv, "="); v[kv[1]] = kv[2] }
     printf "%.3f %s %s %s %.3f %s\n", w, v["load"], v["run"], v["compute"], s, v["chk"] }'
@@ -144,8 +143,8 @@ run_one() {
 
 # a failed run must stop the bench: assigned, not interpolated into an echo
 rec() {
-  r=$(run_one "$proj" "$mode" "$cache" "$2")
-  echo "$mode $1 $r" >> "$results"
+  r=$(run_one "$proj" "$cache" "$2")
+  echo "$1 $r" >> "$results"
 }
 
 results="$work/results"
@@ -156,30 +155,26 @@ echo "project: $NS leaf namespaces x $FNS fns, $lines lines; fib $FIB_N; $REPS r
 
 rep=1
 while [ "$rep" -le "$REPS" ]; do
-  for mode in $MODES; do
-    proj="$work/p-$mode-$rep"; cache="$work/c-$mode-$rep"
-    rm -rf "$proj" "$cache"; cp -R "$work/pristine" "$proj"; mkdir -p "$cache"
-    rec nocache 1
-    rec miss 0
-    rec hit 0
-    edit_leaf "$proj";   rec leaf 0
-    edit_common "$proj"; rec common 0
-    edit_macro "$proj";  rec macro 0
-  done
+  proj="$work/p-$rep"; cache="$work/c-$rep"
+  cp -R "$work/pristine" "$proj"; mkdir -p "$cache"
+  rec nocache 1
+  rec miss 0
+  rec hit 0
+  edit_leaf "$proj";   rec leaf 0
+  edit_common "$proj"; rec common 0
+  edit_macro "$proj";  rec macro 0
   echo "rep $rep done" >&2
   rep=$((rep + 1))
 done
 
 # checksums must agree across every cell
-nchk=$(awk '{print $8}' "$results" | sort -u | wc -l | tr -d ' ')
+nchk=$(awk '{print $7}' "$results" | sort -u | wc -l | tr -d ' ')
 [ "$nchk" = 1 ] || { echo "FAIL: checksums differ:"; cat "$results"; exit 1; }
 
-# medians per (mode, scenario)
-printf "\n%-9s %-8s %8s %8s %8s %8s %8s\n" mode scenario wall load run compute settle
-for mode in $MODES; do
-  for sc in nocache miss hit leaf common macro; do
-    awk -v m="$mode" -v s="$sc" '$1 == m && $2 == s' "$results" > "$work/cell"
-    med() { awk -v c="$1" '{print $c}' "$work/cell" | sort -n | awk '{a[NR]=$1} END {print a[int((NR+1)/2)]}'; }
-    printf "%-9s %-8s %8s %8s %8s %8s %8s\n" "$mode" "$sc" "$(med 3)" "$(med 4)" "$(med 5)" "$(med 6)" "$(med 7)"
-  done
+# medians per scenario
+printf "\n%-8s %8s %8s %8s %8s %8s\n" scenario wall load run compute settle
+med() { awk -v c="$1" '{print $c}' "$work/cell" | sort -n | awk '{a[NR]=$1} END {print a[int((NR+1)/2)]}'; }
+for sc in nocache miss hit leaf common macro; do
+  awk -v s="$sc" '$1 == s' "$results" > "$work/cell"
+  printf "%-8s %8s %8s %8s %8s %8s\n" "$sc" "$(med 2)" "$(med 3)" "$(med 4)" "$(med 5)" "$(med 6)"
 done

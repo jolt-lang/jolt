@@ -7,8 +7,8 @@
             [clojure.test :as t]))
 
 (defn- tier0-census-check []
-  (when-let [v (System/getenv "JOLT_TIER0")]
-    (when-not (contains? #{"" "0" "false" "no" "off"} (str/lower-case v))
+  (when (= "1" (System/getenv "JOLT_TIER0_CENSUS"))
+    (do
       (let [scheme-eval (requiring-resolve 'jolt.scheme/eval-string)]
         (scheme-eval
          "(let* ((s (jolt-tier0-stats))

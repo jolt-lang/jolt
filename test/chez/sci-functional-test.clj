@@ -332,10 +332,11 @@
           :refused
           (try (area other) :answered
                (catch IllegalArgumentException _ :refused))))
-;; Under JOLT_TIER0, confirm Tier-0 actually executed SCI's loaded namespaces
-;; rather than silently punting to the compiled path.
-(when-let [t0-env (System/getenv "JOLT_TIER0")]
-  (when (not (contains? #{"" "0" "false" "no" "off"} (clojure.string/lower-case t0-env)))
+;; With JOLT_TIER0_CENSUS=1 (and the cache off, so nothing loads compiled),
+;; confirm Tier-0 actually executed SCI's loaded namespaces rather than
+;; silently punting to the compiled path.
+(when (= "1" (System/getenv "JOLT_TIER0_CENSUS"))
+  (do
     (let [scheme-eval (requiring-resolve 'jolt.scheme/eval-string)
           report (scheme-eval
                   "(let* ((s (jolt-tier0-stats))

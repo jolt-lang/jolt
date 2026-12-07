@@ -28,9 +28,8 @@
 
 ;; Reset Tier-0 counters after CLI/namespace startup so the exit-time census
 ;; measures only forms executed by this test file.
-(when-let [t0-env (System/getenv "JOLT_TIER0")]
-  (when-not (contains? #{"" "0" "false" "no" "off"} (str/lower-case t0-env))
-    (jolt.scheme/eval-string "(when (top-level-bound? 't0-stats-reset!) (t0-stats-reset!))")))
+(when (= "1" (System/getenv "JOLT_TIER0_CENSUS"))
+  (jolt.scheme/eval-string "(when (top-level-bound? 't0-stats-reset!) (t0-stats-reset!))"))
 
 (def failures (atom []))
 (defn check [label pred]
@@ -316,8 +315,8 @@
        (let [per (bytes-per 20000 (fn [] (k/letcc [escape] 1)))]
          (or (< per 400) (do (println "  normal return allocated" per "bytes") false))))
 
-(when-let [t0-env (System/getenv "JOLT_TIER0")]
-  (when-not (contains? #{"" "0" "false" "no" "off"} (str/lower-case t0-env))
+(when (= "1" (System/getenv "JOLT_TIER0_CENSUS"))
+  (do
     (let [report (jolt.scheme/eval-string
                   "(let* ((s (jolt-tier0-stats))
                           (att (cdr (assq 'attempts s)))

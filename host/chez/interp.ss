@@ -28,18 +28,13 @@
 ;; Unique punt sentinel (eq?-tested by compile-eval.ss; never a Clojure value).
 (define t0-punt (list 't0-punt))
 
-;; --- feature flag -----------------------------------------------------------
-;; Read dynamically from the environment so baked images (flat.so, gate.so,
-;; target/release/jolt) honor the caller's JOLT_TIER0 rather than heap-build
-;; time. Default #f; enabled for "1", "true", "yes", "on" (case-insensitive).
-(define (t0-enabled?)
-  (let ((e (getenv "JOLT_TIER0")))
-    (and (string? e)
-         (or (string=? e "1")
-             (let ((s (string-downcase e)))
-               (or (string=? s "true")
-                   (string=? s "yes")
-                   (string=? s "on")))))))
+;; --- compiled-only switch ---------------------------------------------------
+;; Tier-0 is the eval path; there is no user-facing switch. A test harness that
+;; must run the compiled back end on the same forms (the parity census in
+;; test/chez/tier0-test.ss, `run-unit.ss --compiled`) binds this to #t. A thread
+;; parameter: a thread the harness forks inherits it.
+(define t0-compiled-only (make-thread-parameter #f))
+(define (t0-enabled?) (not (t0-compiled-only)))
 
 ;; --- stats & punt counters --------------------------------------------------
 ;; Thread-safe counters for verification and punt-census reporting.
@@ -97,28 +92,14 @@
           (cons 'tier-failed t0-stat-tier-failed))))
 
 ;; --- shared punt-census helpers ---------------------------------------------
-;; True when JOLT_TIER0 is set to a non-off value in the environment. Reading
-;; the env first ensures census checks fail loudly if t0-enabled? disagrees
-;; (e.g. a regression or misspelled value) instead of silently skipping.
-(define (t0-env-requested?)
-  (let ((e (getenv "JOLT_TIER0")))
-    (and (string? e)
-         (not (member (string-downcase e) '("" "0" "false" "no" "off")))
-         #t)))
-
 (define t0-allowed-punt-ops
   '(ffi-layout ffi-fn ffi-callable native-region host
     let-values inline-guard proto-guard letrec-shape))
 
 (define (t0-check-punt-census min-forms caps verbose? . opt-pct)
   (let ((min-pct (if (pair? opt-pct) (car opt-pct) 95)))
-    (if (not (t0-env-requested?))
+    (if (not (t0-enabled?))
         #t
-        (if (not (t0-enabled?))
-            (begin
-              (printf "TIER0-CENSUS FAIL: JOLT_TIER0=~s set but (t0-enabled?) is #f\n"
-                      (getenv "JOLT_TIER0"))
-              #f)
             (let* ((s (jolt-tier0-stats))
                    (att (cdr (assq 'attempts s)))
                    (exe (cdr (assq 'executed s)))
@@ -156,7 +137,7 @@
               (when (pair? bad-o)
                 (set! ok? #f)
                 (printf "TIER0-CENSUS FAIL: unexpected punted op(s): ~s\n" bad-o))
-              ok?)))))
+              ok?))))
 
 (define t0-exit-census-done? #f)
 (define t0-exit-census-spec #f)

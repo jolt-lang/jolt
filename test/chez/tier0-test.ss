@@ -29,12 +29,8 @@
     (if p (cdr p) 0)))
 
 (define (with-tier0 val thunk)
-  (let ((prev (getenv "JOLT_TIER0")))
-    (putenv "JOLT_TIER0" val)
-    (dynamic-wind
-      (lambda () #f)
-      thunk
-      (lambda () (putenv "JOLT_TIER0" (or prev ""))))))
+  ;; "0": the compiled back end (interp.ss t0-compiled-only); "1": Tier-0
+  (parameterize ((t0-compiled-only (string=? val "0"))) (thunk)))
 
 (define (slurp-file path)
   (call-with-input-file path
@@ -195,7 +191,7 @@
           (and (guard (_ (#t #f)) (jolt= va vb))
                (equal? (canonical-val-repr va) (canonical-val-repr vb)))))))
 
-;; Evaluate SRC in both compiled mode (JOLT_TIER0=0) and Tier-0 mode (JOLT_TIER0=1),
+;; Evaluate SRC on both the compiled back end and Tier-0,
 ;; asserting identical jolt=, class, and pr-str results AND that Tier-0 actually
 ;; executed (>=1 executed, 0 punted).
 (define (check-same name src)
@@ -2023,12 +2019,7 @@
                                   (mapv #(.getClassName %) (take 3 (.getStackTrace e)))))]
                           [init-trace ok-trace]))"))
                 (let* ((t0-uw (jolt-compile-eval unwind-src "user"))
-                       (cmp-uw (begin
-                                 (putenv "JOLT_TIER0" "0")
-                                 (dynamic-wind
-                                   (lambda () #f)
-                                   (lambda () (jolt-compile-eval unwind-src "user"))
-                                   (lambda () (putenv "JOLT_TIER0" "1"))))))
+                       (cmp-uw (with-tier0 "0" (lambda () (jolt-compile-eval unwind-src "user")))))
                   (ok "jolt-71: mid-def-init throw unwinds cleanly and matches compiled traces"
                       (let ((init-s (jolt-pr-str (pvec-nth-d t0-uw 0 jolt-nil)))
                             (ok-s   (jolt-pr-str (pvec-nth-d t0-uw 1 jolt-nil))))
@@ -2088,12 +2079,7 @@
                            (try (t0-sl71-use-mac 1) (catch Throwable e (mapv norm (take 3 (.getStackTrace e)))))
                            (try (t0-sl71-rec 4) (catch Throwable e (mapv norm (take 5 (.getStackTrace e)))))]))"))
                 (let* ((t0-r (jolt-compile-eval same-line-src "user"))
-                       (cmp-r (begin
-                                (putenv "JOLT_TIER0" "0")
-                                (dynamic-wind
-                                  (lambda () #f)
-                                  (lambda () (jolt-compile-eval same-line-src "user"))
-                                  (lambda () (putenv "JOLT_TIER0" "1"))))))
+                       (cmp-r (with-tier0 "0" (lambda () (jolt-compile-eval same-line-src "user")))))
                   (ok "jolt-71: cached t0-frame-site matches compiled frames on same-line, macro, and recursion"
                       (equal? (jolt-pr-str t0-r) (jolt-pr-str cmp-r)))))
 
@@ -2220,7 +2206,7 @@
 ;; ============================================================================
 ;; 2. Corpus punt-census mode (--census or JOLT_TIER0_CENSUS=1)
 ;; ============================================================================
-;; Compares Tier-0 (JOLT_TIER0=1) directly against compiled mode (JOLT_TIER0=0)
+;; Compares Tier-0 directly against the compiled back end (t0-compiled-only)
 ;; on every non-blocking corpus row (both value rows and :throws rows).
 (define (run-corpus-census!)
   (define corpus (jolt-read-string (slurp-file "test/chez/corpus.edn")))

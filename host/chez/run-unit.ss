@@ -55,67 +55,11 @@
 
 (load "host/chez/run-case-isolation.ss")
 
-;; --- Tier-0 expected failures (consulted ONLY when (t0-enabled?)) ---------------
-;; Keyed by row :label when present (else :expr for unlabelled unit.edn rows) ->
-;; (list key owner expected-normalized-msg). Identity hashes inside #object[...]
-;; are normalized to 0xHEX / @HEX. Any unlisted failure, changed failure string,
-;; unexpected pass, or unreached entry fails the Tier-0 gate. Flag-off `make unit`
-;; ignores this table completely.
-(define (t0-hex-char? c)
-  (or (and (char>=? c #\0) (char<=? c #\9))
-      (and (char>=? c #\a) (char<=? c #\f))
-      (and (char>=? c #\A) (char<=? c #\F))))
-
-(define (t0-normalize-id-hashes s)
-  (let ((n (string-length s)))
-    (let loop ((i 0) (in-obj? #f) (out '()))
-      (cond
-        ((>= i n) (list->string (reverse out)))
-        ((and (not in-obj?)
-              (<= (+ i 8) n)
-              (string=? (substring s i (+ i 8)) "#object["))
-         (loop (+ i 8) #t (append (reverse (string->list "#object[")) out)))
-        ((and in-obj? (char=? (string-ref s i) #\]))
-         (loop (+ i 1) #f (cons #\] out)))
-        ((and in-obj?
-              (<= (+ i 3) n)
-              (char=? (string-ref s i) #\0)
-              (char=? (string-ref s (+ i 1)) #\x)
-              (t0-hex-char? (string-ref s (+ i 2))))
-         (let skip ((j (+ i 2)))
-           (if (and (< j n) (t0-hex-char? (string-ref s j)))
-               (skip (+ j 1))
-               (loop j #t (append (reverse (string->list "0xHEX")) out)))))
-        ((and in-obj?
-              (<= (+ i 2) n)
-              (char=? (string-ref s i) #\@)
-              (t0-hex-char? (string-ref s (+ i 1))))
-         (let skip ((j (+ i 1)))
-           (if (and (< j n) (t0-hex-char? (string-ref s j)))
-               (skip (+ j 1))
-               (loop j #t (append (reverse (string->list "@HEX")) out)))))
-        (else
-         (loop (+ i 1) in-obj? (cons (string-ref s i) out)))))))
-
-(define t0-expected-failures
-  ;; (expr-or-label owner want-msg) per row Tier-0 is known to get wrong; empty
-  ;; while Tier-0 matches the compiled path on every unit row.
-  '())
-
-(define t0-on? (t0-enabled?))
-(define t0-xfail-table
-  (let ((h (make-hashtable string-hash string=?)))
-    (when t0-on?
-      (for-each (lambda (e) (hashtable-set! h (car e) e)) t0-expected-failures))
-    h))
-(define t0-xfail-reached (make-hashtable string-hash string=?))
-(define t0-xfail-hit '())      ; (key owner)
-(define t0-xfail-changed '())  ; (key owner want-msg got-msg)
-(define t0-xfail-stale '())    ; (key owner reason)
-
-(define (t0-row-key row expr)
-  (let ((lbl (jolt-get row kw-label)))
-    (if (string? lbl) lbl expr)))
+;; --compiled runs every row on the compiled back end (interp.ss
+;; t0-compiled-only) instead of Tier-0: the code a warm cache hit runs, which
+;; the default run only emits. The punt census below is Tier-0's alone.
+(define t0-on? (not (member "--compiled" (cdr (command-line)))))
+(unless t0-on? (t0-compiled-only #t))
 
 ;; --- run ------------------------------------------------------------------------
 (define pass 0)
@@ -155,13 +99,8 @@
     (guard (_ (#t "(unprintable)"))
       (jolt-repl-str (jolt-unwrap-throw e)))))
 
-(define (record-fail! suite expr xfail msg)
-  (if xfail
-      (let ((norm (t0-normalize-id-hashes msg)))
-        (if (string=? norm (caddr xfail))
-            (set! t0-xfail-hit (cons (list (car xfail) (cadr xfail)) t0-xfail-hit))
-            (set! t0-xfail-changed (cons (list (car xfail) (cadr xfail) (caddr xfail) norm) t0-xfail-changed))))
-      (set! fails (cons (list suite expr msg) fails))))
+(define (record-fail! suite expr msg)
+  (set! fails (cons (list suite expr msg) fails)))
 
 (let loop ((i 0))
   (when (< i (pvec-count cases))
@@ -170,30 +109,23 @@
            (expr (jolt-get row kw-expr))
            (expected (jolt-get row kw-expected))
            (throws? (eq? expected kw-throws))
-           (sink (open-output-string))
-           (xfail (and t0-on? (hashtable-ref t0-xfail-table (t0-row-key row expr) #f))))
-      (when xfail (hashtable-set! t0-xfail-reached (car xfail) #t))
+           (sink (open-output-string)))
       (bump! suite-total suite)
       (set! row-in-flight (list i expr (time-second (current-time))))
       (guard (e (#t (if throws?
                         (begin
                           (set! pass (+ pass 1))
-                          (bump! suite-pass suite)
-                          (when xfail
-                            (set! t0-xfail-stale (cons (list (car xfail) (cadr xfail) "now passes") t0-xfail-stale))))
-                        (record-fail! suite expr xfail (raised-msg e)))))
+                          (bump! suite-pass suite))
+                        (record-fail! suite expr (raised-msg e)))))
         (let ((got (jolt-repl-str
                      (parameterize ((current-output-port sink))
                        (jolt-compile-eval (string-append "(do " expr ")") "user")))))
           (cond
-            (throws? (record-fail! suite expr xfail (string-append "expected throw; got " got)))
+            (throws? (record-fail! suite expr (string-append "expected throw; got " got)))
             ((string=? got expected)
-             (begin
-               (set! pass (+ pass 1))
-               (bump! suite-pass suite)
-               (when xfail
-                 (set! t0-xfail-stale (cons (list (car xfail) (cadr xfail) "now passes") t0-xfail-stale)))))
-            (else (record-fail! suite expr xfail
+             (set! pass (+ pass 1))
+             (bump! suite-pass suite))
+            (else (record-fail! suite expr
                     (string-append "want `" expected "` got `" got "`"))))))
       (zj-reset!)
       (set! row-in-flight #f))
@@ -210,41 +142,7 @@
   (for-each (lambda (f) (printf "  [~a] ~a\n    ~a\n" (car f) (caddr f) (cadr f)))
             (list-head (reverse fails) (min 40 (length fails)))))
 (define t0-census-fails #f)
-(define t0-xfail-fails #f)
 (when t0-on?
-  (for-each
-    (lambda (entry)
-      (unless (hashtable-ref t0-xfail-reached (car entry) #f)
-        (set! t0-xfail-stale (cons (list (car entry) (cadr entry) "never reached") t0-xfail-stale))))
-    t0-expected-failures)
-  (let ((by-owner (make-eq-hashtable)))
-    (for-each (lambda (h) (hashtable-update! by-owner (cadr h) (lambda (n) (+ n 1)) 0)) t0-xfail-hit)
-    (printf "\ntier0-expected-failures: ~a/~a matched" (length t0-xfail-hit) (length t0-expected-failures))
-    (let-values (((ks vs) (hashtable-entries by-owner)))
-      (let ((pairs (list-sort (lambda (a b) (string<? (symbol->string (car a)) (symbol->string (car b))))
-                              (vector->list (vector-map cons ks vs)))))
-        (unless (null? pairs)
-          (printf " (")
-          (let loop ((ps pairs) (first? #t))
-            (unless (null? ps)
-              (unless first? (printf ", "))
-              (printf "~a=~a" (caar ps) (cdar ps))
-              (loop (cdr ps) #f)))
-          (printf ")"))))
-    (newline))
-  (when (pair? t0-xfail-changed)
-    (set! t0-xfail-fails #t)
-    (printf "TIER0-XFAIL FAIL: ~a listed row(s) changed result:\n" (length t0-xfail-changed))
-    (for-each (lambda (c)
-                (printf "  [~a] (~a)\n    want: ~a\n    got:  ~a\n"
-                        (list-ref c 0) (list-ref c 1) (list-ref c 2) (list-ref c 3)))
-              (reverse t0-xfail-changed)))
-  (when (pair? t0-xfail-stale)
-    (set! t0-xfail-fails #t)
-    (printf "TIER0-XFAIL FAIL: ~a stale entry/entries (remove from t0-expected-failures):\n" (length t0-xfail-stale))
-    (for-each (lambda (st)
-                (printf "  [~a] (~a): ~a\n" (car st) (cadr st) (caddr st)))
-              (reverse t0-xfail-stale)))
   (let* ((s (jolt-tier0-stats))
          (att (cdr (assq 'attempts s)))
          (exe (cdr (assq 'executed s)))
@@ -295,4 +193,4 @@
       (for-each (lambda (p) (printf " ~a=~a" (car p) (cdr p))) unexpected-ops)
       (newline))))
 (flush-output-port)
-(exit (if (or (> (length fails) 0) t0-census-fails t0-xfail-fails) 1 0))
+(exit (if (or (> (length fails) 0) t0-census-fails) 1 0))
