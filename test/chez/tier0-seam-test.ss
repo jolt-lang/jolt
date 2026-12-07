@@ -125,6 +125,15 @@
         (lambda () (set! jolt-debug-locals-on? orig))))
     (ok "punt predicate: debug-locals" (= 1 (reason-count (jolt-tier0-stats) 'debug-locals)))
 
+    ;; keep-frames
+    (t0-stats-reset!)
+    (let ((orig jolt-keep-frames-on?))
+      (dynamic-wind
+        (lambda () (set! jolt-keep-frames-on? #t))
+        (lambda () (jolt-compile-eval "(+ 2 3)" "user"))
+        (lambda () (set! jolt-keep-frames-on? orig))))
+    (ok "punt predicate: keep-frames" (= 1 (reason-count (jolt-tier0-stats) 'keep-frames)))
+
     ;; profile
     (t0-stats-reset!)
     (let ((orig sa-profile-on?))

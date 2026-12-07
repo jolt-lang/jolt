@@ -2121,7 +2121,7 @@
        (not (jolt-check-in-build))
        (not (hc-compiler-direct-linking?))
        (not (sa-profile-instrumenting?))
-       (not (jolt-debug-locals-instrumenting?))
+       (not (jolt-frames-instrumenting?))
        (not (jolt-truthy? (guard (e (#t #f)) (var-deref "clojure.core" "*compile-files*"))))))
 ;; Emit-only tee capture for Tier-0 cache admission: top-level forms execute on
 ;; Tier-0 while compile-eval.ss tees Scheme emitted from the pre-analyzed IR into

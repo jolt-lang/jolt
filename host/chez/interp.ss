@@ -280,6 +280,9 @@
   (cond
     ((sa-profile-instrumenting?) 'profile)
     ((jolt-debug-locals-instrumenting?) 'debug-locals)
+    ;; jolt.profile's :frames (and sample! :keep-frames): code loaded now keeps
+    ;; every caller's frame, a compile mode Tier-0 has no frames for
+    ((jolt-keep-frames-instrumenting?) 'keep-frames)
     ((hc-compiler-direct-linking?) 'direct-linking)
     ((t0-compile-files?) 'compile-files)
     ((jolt-check-in-build) 'in-build)
@@ -590,7 +593,7 @@
 ;; any mutable shadow stack (100% safe across call/cc, fibers, and threads).
 (define t0-frame-keep #f)
 
-(set! srcreg-t0-frame-hook
+(set! srcreg-t0-site-of
   (lambda (io)
     (guard (e (#t #f))
       (let ((n (io 'length)))
@@ -598,12 +601,16 @@
           (if (fx>=? i n)
               #f
               (let ((v (((io 'ref i) 'ref) 'value)))
-                (if (t0-frame-site? v)
-                    (let* ((nm (t0-frame-site-name v))
-                           (rec (or (t0-frame-site-rec v)
-                                    (hashtable-ref source-registry nm #f))))
-                      (list (srcreg-frame nm rec (t0-frame-site-line v))))
-                    (loop (fx+ i 1))))))))))
+                (if (t0-frame-site? v) v (loop (fx+ i 1))))))))))
+(set! srcreg-t0-site-frames
+  (lambda (v)
+    (let* ((nm (t0-frame-site-name v))
+           (rec (or (t0-frame-site-rec v) (hashtable-ref source-registry nm #f))))
+      (list (srcreg-frame nm rec (t0-frame-site-line v))))))
+(set! srcreg-t0-frame-hook
+  (lambda (io)
+    (let ((v (srcreg-t0-site-of io)))
+      (and v (srcreg-t0-site-frames v)))))
 
 ;; Dedicated non-tail call-site frame helpers. Every procedure name starts with
 ;; "t0-sf" so source-registry.ss inspects ONLY these frames for t0-frame-site.
@@ -1739,6 +1746,20 @@
            (apply q args))))
       (else (apply p (t0-maker-args tier w caps))))))
 
+;; A fn literal's compiled code is named by the compile (a fresh, unique name),
+;; and a trace or the sampler would read it as an unknown fn--<n>. Its Tier-0
+;; name (jfn$ns/def$n, the compiled path's own name for the literal) resolves
+;; to ns/def/fn--n at the def's file and line, so the compiled name answers as
+;; that (source-registry.ss srcreg-code-aliases). One instance per tier-up is
+;; enough: every instance shares the code. A def's own fn is named by its def
+;; already, and has no Tier-0 literal name.
+(define (t0-alias-compiled-name! w q)
+  (let ((src (t0-fn-spec-src (t0-fn-data-spec (wrapper-procedure-data w)))))
+    (when (and src (string? (vector-ref src 0)) (procedure? q))
+      (let ((raw (guard (e (#t #f)) (sa-procedure-code-name q))))
+        (when (and (string? raw) (not (string=? raw (vector-ref src 0))))
+          (srcreg-alias-code-name! raw (vector-ref src 0)))))))
+
 (define (t0-tierup! tier)
   (when (jolt-with-mutex t0-tierup-mu
           (and (eq? (t0-tier-state tier) 'cold)
@@ -1752,7 +1773,7 @@
                        (t0-tier-faithful? tier)
                        (guard (e (#t #f))
                          (let ((v (cmp (t0-tier-source tier) (t0-tier-ns tier) (t0-tier-def-name tier)
-                                       (t0-tier-reenv tier) (t0-tier-locals tier))))
+                                       (t0-tier-reenv tier) (t0-tier-locals tier) #f)))
                            (and (procedure? v) v)))))
            (p (and maker
                    (if (t0-tier-shared? tier)
@@ -1764,13 +1785,15 @@
           (p
            (t0-tier-proc-set! tier p)
            (t0-tier-state-set! tier 'done)
-           (let loop ((l (t0-tier-insts tier)))
+           (let loop ((l (t0-tier-insts tier)) (named? #f))
              (when (pair? l)
                (let ((w (car l)))
-                 (unless (bwp-object? w)
-                   (set-wrapper-procedure-procedure!
-                    w (t0-tier-proc-for tier w (t0-fn-data-caps (wrapper-procedure-data w))))))
-               (loop (cdr l))))
+                 (if (bwp-object? w)
+                     (loop (cdr l) named?)
+                     (let ((q (t0-tier-proc-for tier w (t0-fn-data-caps (wrapper-procedure-data w)))))
+                       (set-wrapper-procedure-procedure! w q)
+                       (unless named? (t0-alias-compiled-name! w q))
+                       (loop (cdr l) #t))))))
            (t0-tier-insts-set! tier '())
            (jolt-with-mutex t0-stats-mu (set! t0-stat-tiered (+ t0-stat-tiered 1))))
           (else
@@ -1882,8 +1905,12 @@
   (parent t0-tier)
   ;; slots: the frame entry per outer name (slot, or (slot . #t) a letrec box);
   ;; base, k: the loop's own bindings' slots
-  (fields slots base k)
-  (nongenerative jolt-t0-osr-v1))
+  (fields slots base k
+          ;; the frame name of the fn the loop sits in, and its source record
+          ;; (#f when none): the compiled loop's code is named by it, so its
+          ;; frames read as that fn's in a trace and in the sampler
+          frame-name frame-rec)
+  (nongenerative jolt-t0-osr-v2))
 (define t0-osr-factor 10)
 
 ;; A loop's env keeps what the analyzer knew about every local in scope
@@ -1956,7 +1983,8 @@
                                           (t0-ir-get reenv t0-kw-line-base)
                                           (apply jolt-vector (append (car outer) own))
                                           #f #f #f #f jolt-resolve-epoch
-                                          (list->vector (cdr outer)) base (length own))))
+                                          (list->vector (cdr outer)) base (length own)
+                                          (t0-cctx-fn-frame cctx) (t0-cctx-fn-rec cctx))))
                   (jolt-with-mutex t0-tierup-mu
                     (set! t0-retained (+ t0-retained size)))
                   (t0-tier-guardian tier)
@@ -1989,9 +2017,16 @@
            (maker (and (procedure? cmp)
                        (t0-tier-faithful? tier)
                        (guard (e (#t #f))
-                         (let ((v (cmp (t0-osr-source tier) (t0-tier-ns tier) #f
-                                       (t0-tier-reenv tier) (t0-tier-locals tier))))
-                           (and (procedure? v) v))))))
+                         (let* ((nm (t0-osr-frame-name tier))
+                                (rec (t0-osr-frame-rec tier))
+                                (nm (and (string? nm) nm)))
+                           ;; a Tier-0 fn's record need not be registered under
+                           ;; its frame name; the compiled loop's frames look it
+                           ;; up there
+                           (when (and nm (vector? rec)) (srcreg-note-record! nm rec))
+                           (let ((v (cmp (t0-osr-source tier) (t0-tier-ns tier) #f
+                                         (t0-tier-reenv tier) (t0-tier-locals tier) nm)))
+                             (and (procedure? v) v)))))))
       (jolt-with-mutex t0-tierup-mu
         (t0-release! tier)
         (t0-tier-proc-set! tier maker)

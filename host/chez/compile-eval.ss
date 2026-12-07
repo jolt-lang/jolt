@@ -391,7 +391,11 @@
 ;; top-level form ran last — and WRITTEN, the form the user wrote (FORM, or the
 ;; macro call it was unrolled from), to name its fn by.
 (define (jolt-eval-with-source scm form written ns)
-  (let ((name (jolt-register-eval-marker-table! scm (hc-form-position form) written ns)))
+  (jolt-eval-with-source-at scm (hc-form-position form) written ns))
+;; ...at position POS: its line is the base the text's relative markers count
+;; from, which is FORM's own line only when FORM starts its unit
+(define (jolt-eval-with-source-at scm pos written ns)
+  (let ((name (jolt-register-eval-marker-table! scm pos written ns)))
     (sa-profile-compile
      (lambda () (jolt-ce-run-datum scm #t name)))))
 
@@ -700,8 +704,16 @@
 ;; is the def's name when the fn is a def's direct init, which is then emitted as
 ;; that def emits it (ce-def-init-emit), else #f. A hot loop (interp.ss t0-osr)
 ;; comes the same way: FORM is (loop* [b b …] …), LOCALS the locals in scope at
-;; it and then its bindings, and the maker runs the loop.
+;; it and then its bindings, and the maker runs the loop. CODE-NAME, when given,
+;; names the maker's code: a loop runs in the maker's own frame, which a trace or
+;; the sampler then names as the fn the loop sits in (Tier-0's frame name for it).
 (define ce-tierup-count 0)
+;; NM as a |symbol| in source text
+(define (ce-bar-symbol nm)
+  (let loop ((cs (string->list nm)) (acc '(#\|)))
+    (cond ((null? cs) (list->string (reverse (cons #\| acc))))
+          ((memv (car cs) '(#\| #\\)) (loop (cdr cs) (cons (car cs) (cons #\\ acc))))
+          (else (loop (cdr cs) (cons (car cs) acc))))))
 (define ce-kw-line-base (keyword "jolt.analyzer" "line-base"))
 ;; Emit a def's direct fn init as the def does, without the def: under the
 ;; back end's bindings that emit-def-node makes, so the lambda is bound under
@@ -719,7 +731,7 @@
           (var-cell-lookup "jolt.backend-scheme.session" "*qualifying-ns*")
           (if (jolt-truthy? src-reg?) ns jolt-nil))
         (lambda () (jolt-ce-emit node def-name))))))
-(define (ce-compile-fn-form form ns def-name reenv locals)
+(define (ce-compile-fn-form form ns def-name reenv locals code-name)
   (set! ce-tierup-count (+ ce-tierup-count 1))
   (let ((lb (jolt-get reenv ce-kw-line-base jolt-nil))
         (munge (var-deref "jolt.backend-scheme.names" "munge-name")))
@@ -736,11 +748,24 @@
              (_ (jolt-check-node! node))
              (scm (ce-emit-node-with node ctx
                                      (if def-name (ce-def-init-emit ns def-name) jolt-ce-emit))))
-        (jolt-ce-run-datum
-          (string-append "(lambda ("
-                         (apply string-append (map (lambda (nm) (string-append (munge nm) " ")) locals))
-                         ") " scm ")")
-          #f #f)))))
+        (let ((lam (string-append "(lambda ("
+                                  (apply string-append (map (lambda (nm) (string-append (munge nm) " ")) locals))
+                                  ") " scm ")")))
+          (let ((text (if (string? code-name)
+                          (let ((s (ce-bar-symbol code-name)))
+                            (string-append "(let ((" s " " lam ")) " s ")"))
+                          lam)))
+            ;; with source annotations when the trace is on, as any eval is
+            ;; (ce-run-emitted), so the compiled code's frames read at their
+            ;; lines in a trace and in the sampler, not at the def's
+            ;; FORM sits inside its unit, whose line (LB) the markers count from
+            (if (jolt-ce-trace-frames?)
+                (jolt-eval-with-source-at
+                  text
+                  (let ((pos (hc-form-position form)))
+                    (if (and (pmap? pos) (fixnum? lb)) (jolt-assoc pos hc-kw-line lb) pos))
+                  form ns)
+                (jolt-ce-run-datum text #f #f))))))))
 
 (define (ce-analyze-form form ns armed)
   (let* ((ctx (make-analyze-ctx ns))

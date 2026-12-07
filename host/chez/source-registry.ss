@@ -51,6 +51,18 @@
          (hashtable-set! source-registry procname 'ambiguous)))))
   jolt-nil)
 (def-var! "jolt.host" "register-source!" jolt-register-source!)
+;; REC, a record registered already (its line absolute), under one more
+;; procedure name: a Tier-0 loop compiled under its fn's frame name (interp.ss
+;; t0-osr-compile!). The same clash rule as above.
+(define (srcreg-note-record! procname rec)
+  (jolt-with-mutex source-registry-mu
+    (let ((existing (hashtable-ref source-registry procname #f)))
+      (cond
+        ((not existing) (hashtable-set! source-registry procname rec))
+        ((and (vector? existing)
+              (or (not (equal? (vector-ref existing 0) (vector-ref rec 0)))
+                  (not (equal? (vector-ref existing 1) (vector-ref rec 1)))))
+         (hashtable-set! source-registry procname 'ambiguous))))))
 
 ;; The continuation to walk for an uncaught value: the one jolt-throw captured for
 ;; THIS value (identity-tagged via jolt-throw-cont, so a stale entry from an
@@ -270,11 +282,27 @@
 
 ;; NM's logical frames. CODE, when the walk has it, names a runtime procedure
 ;; that is a clojure.core fn (srcreg-core-name) when nothing registered NM.
+;; Code names that stand for another fn's: a fn literal Tier-0 compiled when it
+;; got hot (interp.ss t0-tierup!) is named by the compile, uniquely, while the
+;; literal's own name, jfn$ns/def$n, is what resolves to ns/def/fn--n at its
+;; def's file and line. One entry per tier-up, so the table is bounded by them.
+(define srcreg-code-aliases (make-hashtable string-hash string=?))
+(define srcreg-code-aliases-mu (make-mutex))
+(define (srcreg-alias-code-name! raw nm)
+  (jolt-with-mutex srcreg-code-aliases-mu
+    (hashtable-set! srcreg-code-aliases raw nm)))
+(define (srcreg-dealias nm)
+  (if (and (string? nm) (fx>? (hashtable-size srcreg-code-aliases) 0))
+      (or (jolt-with-mutex srcreg-code-aliases-mu
+            (hashtable-ref srcreg-code-aliases nm #f))
+          nm)
+      nm))
 (define srcreg-logical-frames
   (case-lambda
     ((nm source-pair) (srcreg-logical-frames nm source-pair #f))
-    ((nm source-pair code)
-     (let ((src (and nm (hashtable-ref source-registry nm #f))))
+    ((nm0 source-pair code)
+     (let* ((nm (srcreg-dealias nm0))
+            (src (and nm (hashtable-ref source-registry nm #f))))
        (if (not (and nm (or src (not (srcreg-plumbing-name? nm)))))
            '()
            (let* ((parts (and (not src) (srcreg-jfn-parts nm)))
@@ -464,6 +492,11 @@
 ;; continuation slots (host/chez/interp.ss). Consulted only for frames whose
 ;; procedure name starts with "t0-sf" (dedicated call-site helpers).
 (define srcreg-t0-frame-hook (lambda (io) #f))
+;; The same in two steps, for a reader that caches by site (sampler.ss): the
+;; t0-frame-site record a frame's inspector object IO holds, or #f; and the
+;; logical frames that record stands for.
+(define srcreg-t0-site-of (lambda (io) #f))
+(define srcreg-t0-site-frames (lambda (site) '()))
 
 (define (jolt-frame-records k)
   ;; read the env at call time, not load time: a built binary runs top-level forms
