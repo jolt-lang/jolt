@@ -695,14 +695,26 @@
 ;; a second time, as rebuilding a spliced closure does (image-embed-plan). Never
 ;; teed into an AOT capture: the form that made the fn was captured when it ran.
 ;; DEF-NAME is the def's name when the fn is a def's direct init, which is then
-;; emitted as that def emits it (backend emit-def-init-fn: its frames carry the
-;; def's qualified name), else #f.
+;; emitted as that def emits it (ce-def-init-emit), else #f.
 (define ce-tierup-count 0)
-(define ce-emit-def-init-fn #f)
+;; Emit a def's direct fn init as the def does, without the def: under the
+;; back end's bindings that emit-def-node makes, so the lambda is bound under
+;; the def's qualified name (what a backtrace and a StackOverflowError name the
+;; frame by) and its inner literals are named under the def. Chez-only, as
+;; tier-up is: the binding primitive is looked up, not referenced.
+(define (ce-def-init-emit ns def-name)
+  (lambda (node)
+    (let ((with-bindings (sa-baked-global 'jolt-with-thread-bindings))
+          (src-reg? ((var-deref "jolt.backend-scheme.session" "source-reg?"))))
+      (with-bindings
+        (jolt-hash-map
+          (var-cell-lookup "jolt.backend-scheme.fnsrc" "*fnsrc-ns*") ns
+          (var-cell-lookup "jolt.backend-scheme.fnsrc" "*fnsrc-def-init?*") #t
+          (var-cell-lookup "jolt.backend-scheme.session" "*qualifying-ns*")
+          (if (jolt-truthy? src-reg?) ns jolt-nil))
+        (lambda () (jolt-ce-emit node def-name))))))
 (define (ce-compile-fn-form form ns def-name)
   (set! ce-tierup-count (+ ce-tierup-count 1))
-  (unless ce-emit-def-init-fn
-    (set! ce-emit-def-init-fn (var-deref "jolt.backend-scheme" "emit-def-init-fn")))
   (parameterize ((jolt-aot-capture #f)
                  (jolt-aot-tier0-tee #f)
                  (jolt-eval-site-armed #f)
@@ -711,9 +723,7 @@
     (let-values (((node ctx) (ce-analyze-form form ns #f)))
       (jolt-ce-run-datum
         (ce-emit-node-with node ctx
-                           (if def-name
-                               (lambda (n) (ce-emit-def-init-fn n ns def-name))
-                               jolt-ce-emit))
+                           (if def-name (ce-def-init-emit ns def-name) jolt-ce-emit))
         #f #f))))
 
 (define (ce-analyze-form form ns armed)
