@@ -940,7 +940,11 @@
 ;; millisecond rounded up from now, so with the wake latency on top the read took
 ;; ~2.4ms where the JDK's takes ~1.2. Timed interleaved with a (Thread/sleep 1)
 ;; from this run, so load stretches both; a round that noise puts behind is
-;; retried, and the rounding shows in every round.
+;; retried, and the rounding shows in every round. Each round starts after
+;; 100ms of busy work: the sleeps above let a frequency-scaling governor
+;; (schedutil) clock the core down, which slows the read's wake path (the
+;; poller's wake, then the reader's) far more than one sleep's, ~0.35ms here.
+;; That is the clock, not the deadline this asks about.
 (defn- median-ns [xs] (nth (sort xs) (quot (count xs) 2)))
 (defn- time-ns [f] (let [t (System/nanoTime)] (f) (- (System/nanoTime) t)))
 (with-pair
@@ -948,13 +952,15 @@
     (.setSoTimeout client 1)
     (let [in (.getInputStream client)
           rd #(try (.read in) (catch java.net.SocketTimeoutException _ nil))
-          sl #(Thread/sleep 1)]
+          sl #(Thread/sleep 1)
+          busy #(let [t (System/nanoTime)] (while (< (- (System/nanoTime) t) 100000000)))]
       (rd) (sl)
       (check-eq "a 1ms read timeout never fires early"
                 (every? #(>= % 1000000) (repeatedly 5 #(time-ns rd))) true)
       (check-eq "a 1ms read timeout costs a sleep(1), not two ticks"
                 (boolean
                   (some (fn [_]
+                          (busy)
                           (let [pairs (doall (repeatedly 21 #(vector (time-ns rd) (time-ns sl))))
                                 r (median-ns (map first pairs)) s (median-ns (map second pairs))]
                             (<= r (+ (* 5/4 s) 100000))))
