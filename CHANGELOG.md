@@ -74,6 +74,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   bookkeeping `cond->` from 237 ns to 157. `bench/cond_edits.clj`
   measures these shapes.
 
+### Fixed
+
+- **A stale cache entry no longer breaks the recompile that replaces it.** When
+  a cached namespace turned out to be built against an older dependency, jolt
+  reset the vars it had defined to unbound and recompiled it from source. What
+  the cached load registered elsewhere stayed registered, so a hook it had
+  handed to another namespace, or to the host as jolt-lang/http-client does with
+  its instance checks, could run before the recompile reached the defs and throw
+  `Attempting to call unbound fn`. The vars keep their values now while the
+  recompile can't see them, and each def replaces its own.
+
 ## [0.8.34] - 2026-12-06
 
 The zip filesystem, `java.util.Scanner`, `FileChannel.map` and `WatchService`
