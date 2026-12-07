@@ -573,6 +573,17 @@
                                                    (cons (jolt-vector (vector-ref caps i)) acc))))
                                        #f #f #f))))))))))
 
+;; ...and the name its frames carry, for the trace's protocol-impl table
+;; (source-registry.ss jolt-note-proto-impl!): a tail call into a protocol method
+;; lands below the impl's live frame, which the table names by this.
+(set! jolt-proc-frame-name-hook
+  (lambda (p)
+    (and (wrapper-procedure? p)
+         (let ((d (wrapper-procedure-data p)))
+           (and (t0-fn-data? d)
+                (let ((src (t0-fn-spec-src (t0-fn-data-spec d))))
+                  (and src (string? (vector-ref src 0)) (vector-ref src 0))))))))
+
 ;; Mutable always-#f sentinel: keeps `site` live in t0-sf* continuation frames
 ;; across non-tail calls so Chez's continuation inspector recovers exact Tier-0
 ;; frames on exceptions, Thread/getStackTrace, and StackOverflowError without

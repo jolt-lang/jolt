@@ -1635,6 +1635,10 @@
                   (else body))))
             body)))))
 
+;; The frame name a procedure's own frames carry, when that is not its code's
+;; name: a Tier-0 closure shares the interpreter's code, and its frames are named
+;; by the t0-frame-site it keeps live (interp.ss sets this). #f otherwise.
+(define jolt-proc-frame-name-hook (lambda (p) #f))
 ;; A protocol method's impls by procedure name: "jfn$ns/$n" -> the method vars
 ;; ("ns/m") it implements. A call site registers the protocol fn as its callee,
 ;; but the frame that runs is the impl's (a deftype's, a defrecord's, a reify's or
@@ -1657,7 +1661,8 @@
            (decl (and fqn (jolt-with-mutex rec-tbl-mu
                             (hashtable-ref chez-protocol-methods-tbl fqn #f))))
            (nm (and decl (equal? (car decl) proto)
-                    (guard (e (#t #f)) (sa-procedure-code-name fn)))))
+                    (guard (e (#t #f))
+                      (or (jolt-proc-frame-name-hook fn) (sa-procedure-code-name fn))))))
       (when (string? nm)
         (jolt-with-mutex jolt-proto-impl-mu
           (let ((cur (hashtable-ref jolt-proto-impl-names nm '())))
