@@ -969,6 +969,15 @@
       (jolt-compile-eval-form* form ns outer)
       form))
 (define (jolt-compile-eval-form* form ns outer)
+  (if (and (procedure? ce-ondemand-try-eval)
+           (procedure? ce-ondemand-enabled?)
+           (ce-ondemand-enabled?))
+      (let ((r (ce-ondemand-try-eval form ns)))
+        (if (eq? r ce-ondemand-punt)
+            (jolt-compile-eval-form-fallback form ns outer)
+            r))
+      (jolt-compile-eval-form-fallback form ns outer)))
+(define (jolt-compile-eval-form-fallback form ns outer)
   ;; Written with set-chez-ns! and guarded by a difference test, so this is
   ;; exactly what an (in-ns …) in the form itself would do — including the one
   ;; case where it does nothing: under a (binding [*ns* …]) the current ns
@@ -1013,6 +1022,11 @@
 (define ce-tier0-try-eval (sa-baked-global 'jolt-tier0-try-eval))
 (define ce-tier0-enabled? (sa-baked-global 't0-enabled?))
 (define ce-tier0-punt     (sa-baked-global 't0-punt))
+
+;; On-demand analyzer spike seam (host/chez/ondemand.ss, gated by JOLT_ON_DEMAND=1).
+(define ce-ondemand-try-eval (sa-baked-global 'jolt-ondemand-try-eval))
+(define ce-ondemand-enabled? (sa-baked-global 'od-enabled?))
+(define ce-ondemand-punt     (sa-baked-global 'od-punt))
 
 (define (ce-run-thunk cap run0)
   ;; the run is a root as much as the compile was: expanding the form ran
