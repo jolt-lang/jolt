@@ -458,8 +458,11 @@
   (nongenerative jolt-t0-cctx-v8))
 
 (define-record-type t0-recur-target
-  (fields base arity body-cell clear-from)
-  (nongenerative jolt-t0-recur-target-v2))
+  ;; unused: a mask of the target's own slots its body never reads (a loop
+  ;; binding the liveness pass found dead), whose recur value is computed and
+  ;; not stored; 0 for a fn's params
+  (fields base arity body-cell clear-from unused)
+  (nongenerative jolt-t0-recur-target-v3))
 
 (define-record-type t0-arity-spec
   (fields n-fixed variadic? pbase frame-size body)
@@ -3320,7 +3323,11 @@
                                    (let* ((slot (fx+ base i))
                                           (bit (bitwise-arithmetic-shift-left 1 slot))
                                           (init-nd (pvec-nth-d (pvec-nth-d bs i jolt-nil) 1 jolt-nil)))
-                                     (when (and (not is-loop?) (zero? (bitwise-and l bit)))
+                                     ;; a loop binding too: recur's own args are
+                                     ;; walked in the body, so one not live at
+                                     ;; the body's entry is never read before a
+                                     ;; recur overwrites it
+                                     (when (zero? (bitwise-and l bit))
                                        (set! unused (bitwise-ior unused bit)))
                                      (loop (fx- i 1)
                                            (walk init-nd (vector-ref envs i) slot
@@ -4054,18 +4061,26 @@
                  (t0-wrap-bindings next-slot inits body-fn unused)))))))))
 
 (define (t0-compile-loop node cctx env next-slot max-box tail?)
-  (let ((binds (t0-ir-get node t0-kw-bindings)))
+  (let ((binds (t0-ir-get node t0-kw-bindings))
+        ;; bindings the body never reads: their inits and recur values run and
+        ;; are not stored, so the slot does not hold the last value while the
+        ;; next is computed -- compiled code (and the JVM's locals clearing)
+        ;; keeps neither, and (loop [w []] (recur (mapv ...))) held two
+        (unused (or (t0-linfo-ref (t0-cctx-linfo cctx) node) 0)))
     (let-values (((inits env* end-slot) (t0-compile-bindings binds cctx env next-slot max-box)))
       (let* ((k (vector-length inits))
              (body-cell (box #f))
-             (target (make-t0-recur-target next-slot k body-cell end-slot))
+             (target (make-t0-recur-target next-slot k body-cell end-slot unused))
              (ltvs0 (t0-cctx-ltvs cctx))
              (body-fn (t0-compile-node (t0-ir-get node t0-kw-body)
                                        cctx env* end-slot max-box target tail?))
-             (osr (and (eq? ltvs0 (t0-cctx-ltvs cctx)) (t0-make-osr node env next-slot cctx))))
+             ;; a loop is compiled mid-run from its slots, and an unused one
+             ;; holds nothing of its own
+             (osr (and (eq? ltvs0 (t0-cctx-ltvs cctx)) (zero? unused)
+                       (t0-make-osr node env next-slot cctx))))
         ;; the first pass runs the body directly; only back-edges count
         (set-box! body-cell (if osr (t0-osr-wrap osr body-fn) body-fn))
-        (t0-wrap-bindings next-slot inits body-fn 0)))))
+        (t0-wrap-bindings next-slot inits body-fn unused)))))
 
 (define (t0-compile-recur node cctx env next-slot max-box recur-target)
   (unless recur-target
@@ -4075,7 +4090,8 @@
          (base (t0-recur-target-base recur-target))
          (body-cell (t0-recur-target-body-cell recur-target))
          (clear-from (t0-recur-target-clear-from recur-target))
-         (clear-extra? (fx>? next-slot clear-from)))
+         (clear-extra? (fx>? next-slot clear-from))
+         (unused (t0-recur-target-unused recur-target)))
     (unless (fx=? n (t0-recur-target-arity recur-target))
       (t0-punt! cctx 'unsupported-op 'recur))
     (let ((avec (make-vector n)))
@@ -4084,6 +4100,28 @@
           (vector-set! avec i
                        (t0-compile-node (pvec-nth-d args i jolt-nil) cctx env next-slot max-box #f #f))
           (loop (fx+ i 1))))
+     (if (not (zero? unused))
+      ;; some binding is never read: every arg runs, in order, and only the
+      ;; read ones are stored
+      (let ((keep (let ((v (make-vector n #t)))
+                    (let loop ((i 0))
+                      (when (fx<? i n)
+                        (when (bitwise-bit-set? unused (fx+ base i)) (vector-set! v i #f))
+                        (loop (fx+ i 1))))
+                    v)))
+        (lambda (frame)
+          (let ((tmp (make-vector n)))
+            (let t0-eval-loop ((i 0))
+              (when (fx<? i n)
+                (vector-set! tmp i ((vector-ref avec i) frame))
+                (t0-eval-loop (fx+ i 1))))
+            (let t0-copy-loop ((i 0))
+              (when (fx<? i n)
+                (when (vector-ref keep i)
+                  (vector-set! frame (fx+ base i) (vector-ref tmp i)))
+                (t0-copy-loop (fx+ i 1))))
+            (when clear-extra? (t0-clear-range! frame clear-from next-slot))
+            ((unbox body-cell) frame))))
       ;; Evaluate all recur arguments left-to-right BEFORE mutating frame slots,
       ;; clear any loop-body local slots [base+n .. next-slot-1], then tail-call
       ;; the loop/fn body closure.
@@ -4189,7 +4227,7 @@
                    (when (fx<? i n)
                      (vector-set! frame (fx+ base i) (vector-ref tmp i))
                      (t0-copy-loop (fx+ i 1))))
-                 ((unbox body-cell) frame)))))))))
+                 ((unbox body-cell) frame))))))))))
 
 (define (t0-compile-args args cctx env next-slot max-box)
   (let* ((n (if (pvec? args) (pvec-count args) 0))
@@ -4849,7 +4887,7 @@
                (body-cell (box #f))
                ;; Clear loop-body locals from `body-slot` (after `sw-slot`), never
                ;; touching `sw-slot` on fn-level `recur`.
-               (rtarget (make-t0-recur-target pbase n-params body-cell body-slot))
+               (rtarget (make-t0-recur-target pbase n-params body-cell body-slot 0))
                ;; Collect hinted param slots in left-to-right parameter order.
                (nh-slots
                 (if (null? nh-alist)

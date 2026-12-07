@@ -327,6 +327,15 @@
               "(let [a (atom 0)] (loop [] (if (< @a 5) (do (swap! a inc) (recur)) @a)))")
   (check-same "loop: 1-arg recur"
               "(loop [n 10] (if (zero? n) :done (recur (dec n))))")
+  ;; a binding the body never reads is not stored (its slot would hold the old
+  ;; value while the next is computed); its init and recur values still run,
+  ;; in order with the others
+  (check-same "loop: an unread binding's init and recur values run in order"
+              "(let [a (atom [])] (loop [i 0 w (do (swap! a conj :init) []) j (do (swap! a conj :j) 0)] (if (< i 3) (recur (inc i) (do (swap! a conj i) [i]) (do (swap! a conj (- i)) (+ j i))) [j @a])))")
+  (check-same "loop: an unread binding beside a fn that captures the others"
+              "(loop [i 0 w nil fs []] (if (< i 3) (recur (inc i) (vec (range i)) (conj fs (fn [] i))) (mapv #(%) fs)))")
+  (check-same "loop: a binding read only by a later binding's init"
+              "(loop [a 5 b (* a 2) i 0] (if (< i 2) (recur 1 7 (inc i)) [b i]))")
   (check-same "loop: 2-arg swap (args eval before mutation)"
               "(loop [a 1 b 2 n 5] (if (zero? n) [a b] (recur b (+ a b) (dec n))))")
   (check-same "loop: 4-arg recur"
