@@ -305,6 +305,9 @@
      ;; …and its native counted? does the same for sorted colls, records and
      ;; deftypes that declare clojure.lang.Counted
      "clojure.core/counted?"
+    ;; the on-demand evaluator (ondemand.ss) calls these by name for a catch of
+    ;; a host class and a deftype's set! of a mutable field
+    "clojure.core/__catch-broad?" "clojure.core/__deftype-slot-set!"
     ;; the fn print form wraps the overlay __print1
     "clojure.core/__print1"
     ;; load-reader (compile-eval.ss) drains its reader through slurp
