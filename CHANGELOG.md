@@ -40,6 +40,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `NullPointerException`. slingshot's `throw+` calls it on every throw of a
   non-throwable value.
 
+- **`bean` reads a host object's properties.** It returned `{}` for anything
+  that wasn't a map. Now it returns each no-arg `getX`/`isX` getter as a key
+  (`:stackTrace`, `:message`, `:className`), plus `:class`, for a
+  StackTraceElement, a Throwable and its subclasses' own getters, and any host
+  object jolt models. As on the JVM, a property is read when it's looked up, a
+  map of the same properties compares equal to the bean, and `assoc` returns a
+  plain map. slingshot's suite now passes in full.
+
+- **`count` works on a `reify` or `proxy` that declares `count`.** It threw
+  "count not supported on this type". A `deftype` already worked.
+
 - **`clojure.string/replace` and `replace-first` dispatch on the match as the
   JVM does.** A match that isn't a char, string or regex throws "Invalid match
   arg" instead of returning the input unchanged. With a regex match, a map or

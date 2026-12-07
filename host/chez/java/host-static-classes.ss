@@ -2909,6 +2909,15 @@
     (cond ((not (jolt-array? v)) v)
           ((string=? name "getLargeUpdateCounts") (make-jolt-array (ja-copy v) 'long))
           (else (make-jolt-array (ja-copy v) (jolt-array-kind v))))))
+;; The getters bean reads off a throwable. throwable-method is a dispatch over
+;; the receiver, so they are declared by class (host-static.ss
+;; register-bean-getters!): Throwable's own, ExceptionInfo's data, and each
+;; exception class's detail accessors from the table that already lists them.
+(register-bean-getters! "java.lang.Throwable"
+  '("getMessage" "getLocalizedMessage" "getCause" "getStackTrace" "getSuppressed"))
+(register-bean-getters! "clojure.lang.ExceptionInfo" '("getData"))
+(for-each (lambda (row) (register-bean-getters! (car row) (map car (cdr row))))
+          throwable-detail-accessors)
 (let-values (((keys vals) (hashtable-entries jvm-class-parents)))
   (vector-for-each
     (lambda (canonical supers)

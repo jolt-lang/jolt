@@ -1742,6 +1742,12 @@
 ;; RT.seqFrom asks a Seqable for its seq whatever made it, a reify included
 ;; (records-coll.ss self-seq-arm walks one that answers itself, an ISeq)
 (register-seq-arm! (lambda (x) (and (jreify? x) (reify-method-ref x "seq") #t)) self-seq-arm)
+;; RT.count asks a Counted for its count, and a reify or proxy that declares
+;; count (Counted, IPersistentCollection, APersistentMap) answers for itself, as
+;; a deftype does through jolt-count-base. post-prelude.ss's last arm covers one
+;; that declares no count and is counted by walking its seq.
+(register-count-arm! (lambda (x) (and (jreify? x) (reify-method-ref x "count") #t))
+                     (lambda (x) (jnum->exact (jolt-invoke (reify-method-ref x "count") x))))
 (register-seq-arm! iface-iterator-cursor
                    (lambda (x) (jolt-seq (iterator-cursor->seq x))))
 (register-seq-arm! (lambda (x) (and (iface-iterator-obj x) (not (iface-iterator-cursor x))))

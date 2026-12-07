@@ -18,6 +18,7 @@ array-value?
 as-subvec
 available-processors
 backtrace-string
+bean-getters
 block-sigint
 build-binary
 build-compile-worker

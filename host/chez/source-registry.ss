@@ -1899,6 +1899,10 @@
         (cons "getFileName"   (lambda (self) (ste-field self 2)))
         (cons "getLineNumber" (lambda (self) (ste-field self 3)))
         (cons "isNativeMethod" (lambda (self) #f))
+        ;; Java 9's: a jolt frame belongs to no module and no named class loader
+        (cons "getModuleName" (lambda (self) jolt-nil))
+        (cons "getModuleVersion" (lambda (self) jolt-nil))
+        (cons "getClassLoaderName" (lambda (self) jolt-nil))
         (cons "toString"      (lambda (self) (ste-string self)))
         (cons "hashCode"      (lambda (self) (equal-hash (jhost-state self))))
         (cons "equals"        (lambda (self o) (and (ste? o) (equal? (jhost-state self) (jhost-state o)))))))

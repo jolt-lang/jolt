@@ -4787,6 +4787,12 @@
   (lambda (x) (and (jreify? x) (reify-method-ref x "seq") #t))
   self-seq-arm)
 
+(register-count-arm!
+  (lambda (x)
+    (and (jreify? x) (reify-method-ref x "count") #t))
+  (lambda (x)
+    (jnum->exact (jolt-invoke (reify-method-ref x "count") x))))
+
 (register-seq-arm!
   iface-iterator-cursor
   (lambda (x) (jolt-seq (iterator-cursor->seq x))))
