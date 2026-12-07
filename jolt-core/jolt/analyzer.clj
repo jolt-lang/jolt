@@ -53,11 +53,13 @@
                                          sym-tag-class init-jclass add-jclass
                                          binding-jlocal add-jlocal loop-body note-recur! *jmemo* jmemo
                                          host-call-arg-casts host-call-entry static-invoke host-call-target-class stamp-prim-ret
-                                         with-ret-nhint fi-tag-class fi-adapt-form
+                                         with-ret-nhint with-def-ret-nhint site-reenv with-local-info
+                                         fi-tag-class fi-adapt-form
                                          parse-params strip-arglist-meta arglist-ret-nkind arglist-type-method? arglist-meta
                                          host-call-node
                                          binding-unbox-kind prim-init-cast-kind prim-cast-node]]
-            [jolt.analyzer.tree :refer [check-recur-tails! fn-free-names check-fn-arities uniquify-params]]
+            [jolt.analyzer.tree :refer [check-recur-tails! fn-free-names check-fn-arities uniquify-params
+                                        macro-trail-attr macro-fn-arities]]
             [jolt.analyzer.ffi :refer [analyze-ffi-layout analyze-ffi-fn analyze-ffi-pointer-fn
                                        analyze-ffi-signature-type]]
             [jolt.analyzer.native :refer [native-form? analyze-native-region]]
@@ -330,50 +332,6 @@
                  (conj pairs [nm init]))))
       [pairs env])))
 
-;; The JVM's macro calling convention: an expander fn's parameters are
-;; [&form &env & declared], so (apply macro-fn form env args) is a legal call.
-;; That shape is not decoration — every tools.analyzer-style macroexpand-1
-;; (typedclojure's included) expands a macro by applying its fn that way, and a
-;; declared-params-only fn answers those with an ArityException. Inside the body
-;; &form/&env are then ordinary lexical params, so a closure over them works
-;; where a dynamically-bound var would already have been popped. The DECLARED
-;; params are what :arglists keeps, as on the JVM.
-(defn- macro-arity-params [pvec]
-  (let [m (form-coll-meta pvec)
-        v (vec (concat [(symbol "&form") (symbol "&env")] (form-vec-items pvec)))]
-    (if m (with-meta v m) v)))
-
-;; Split a defmacro's forms after the docstring and leading attr-map into
-;; [arity-forms trailing-attr-map]. defmacro takes a trailing attr-map exactly as
-;; defn does (the JVM's hands the whole fdecl, that map included, straight to
-;; defn); jolt used to run it through the arity lowering, which made it a bogus
-;; ([&form &env]) clause and lost it from the var's metadata. Only a MULTI-arity
-;; body can carry one — a single `[params] body` is one clause already, so its
-;; last form is a map-returning body, not an attr-map (the same rule defn states).
-(defn- macro-trail-attr [after]
-  (if (and (form-list? (first after)) (> (count after) 1))
-    (let [lst (last after)]
-      (if (form-map? lst) [(butlast after) lst] [after nil]))
-    [after nil]))
-
-;; The arity CLAUSES, each with the two implicit params in front. `after` here is
-;; already past the docstring, the leading attr-map and the trailing one.
-;; Always a list of clauses, never a spliced single arity — the reference
-;; normalizes a lone `[params] body` into one clause before it prepends anything
-;; ((if (vector? (first fdecl)) (list fdecl) fdecl)), and both readers of this
-;; want that shape: `fn` accepts either, and the macroexpand-1 answer has to BE
-;; the JVM's. Empty when the form declares no arity at all: (defmacro m) is a defn
-;; with no body, not one taking [&form &env].
-(defn- macro-fn-arities [after]
-  (cond
-    (empty? after) after
-    (form-list? (first after))
-    (map (fn [clause]
-           (let [es (vec (form-elements clause))]
-             (cons (macro-arity-params (first es)) (rest es))))
-         after)
-    :else (list (cons (macro-arity-params (first after)) (rest after)))))
-
 ;; What macroexpand-1 answers for a defmacro form. defmacro is a special form
 ;; here, so this never runs during compilation — but a tools.analyzer-style
 ;; consumer expands to a fixpoint and reads the result, and on the JVM that
@@ -509,31 +467,6 @@
          (= "fn*" (form-sym-name h))
          (let [m (form-sym-meta h)] (or (nil? m) (zero? (count m)))))))
 
-;; The env a :fn's (or a :loop's) source is analyzed in again when Tier-0
-;; compiles it hot (analyze-in): the one it sat in, so it names the classes it
-;; named and knows what was known about each local it captures -- but not the
-;; locals, nor (given NAMES) what is known about the others, which would keep
-;; the enclosing scope's maps alive for as long as the fn -- plus the file and
-;; line base its classes are numbered from (objx-pos-id).
-(def ^:private local-info-keys [:hints :dcasts :pcasts :jclasses :jlocals :jprims])
-;; A :jlocals entry whose type was already asked for is kept as that type
-;; (hints local-jtype answers either the same): not its init and the env it
-;; was bound in, which the site would otherwise keep.
-(defn- settled-jlocals [m]
-  (reduce-kv (fn [acc nm j]
-               (let [v (when (and (map? j) (not (:tag j)) (:memo j)) @(:memo j))]
-                 (if (some? v) (assoc acc nm v) acc)))
-             m m))
-(defn- fn-reenv [env names]
-  (reduce (fn [e k] (if-let [m (get env k)]
-                      (let [m (if names (select-keys m names) m)]
-                        (assoc e k (if (= k :jlocals) (settled-jlocals m) m)))
-                      e))
-          (assoc (apply dissoc env :locals :recur :recur-arity :recur-prims :recur-blocked
-                        :recur-casts local-info-keys)
-                 ::file *file* ::line-base (unit-line-base))
-          local-info-keys))
-
 (defn- analyze-fn [ctx form items env]
   (let [env0 env
         named (form-sym? (nth items 1))
@@ -581,7 +514,7 @@
         node (assoc node
                     :src-form (if (fn-head-canonical? items) form (cons 'fn* (rest items)))
                     :free-names free-names
-                    :reenv (fn-reenv env0 free-names))
+                    :reenv (site-reenv env0 free-names *file* (unit-line-base)))
         node (if fn-class (assoc node :class fn-class) node)
         ;; ^{:once true} on the fn* symbol, as the reference's lazy-seq writes it:
         ;; the fn runs at most once, so its captures may be let go as it runs
@@ -784,11 +717,7 @@
             node-meta (if has-doc (assoc base-meta :doc (nth items 2)) base-meta)]
         (host-intern! ctx cur nm)
         ;; a ^double/^long return hint on the name applies to all arities of the fn.
-        (let [kind (tag->nkind tag)
-              v (with-ret-nhint (analyze ctx val-form (assoc env :def-name nm)) kind)
-              ;; analyze-in gives a recompiled init the same return hint
-              v (if (and kind (= :fn (:op v)) (:reenv v)) (assoc-in v [:reenv ::ret-nhint] kind) v)
-              node (def-node cur nm v node-meta)
+        (let [node (def-node cur nm (with-def-ret-nhint (analyze ctx val-form (assoc env :def-name nm)) (tag->nkind tag)) node-meta)
               me (def-meta-expr ctx node-meta env)]
           (if me (assoc node :meta-expr me) node))))))
 
@@ -945,10 +874,9 @@
         ;; against THIS loop may only sit in tail position of its body.
         body-node (loop-body ctx (mapv first pairs) body-env #(analyze-body ctx (drop 2 items) % :return))]
     (check-recur-tails! body-node)
-    ;; its source and env, for Tier-0 to compile it mid-run (interp.ss
-    ;; t0-osr): what is known about its own locals comes from env*
+    ;; its source and env, for Tier-0 to compile it mid-run (interp.ss t0-osr)
     {:op :loop :bindings pairs :body body-node :src-form form
-     :reenv (fn-reenv (merge env0 (select-keys env* local-info-keys)) nil)}))
+     :reenv (site-reenv (with-local-info env0 env*) nil *file* (unit-line-base))}))
 
 ;; A recur onto a ^boolean loop local must pass something that can be a boolean;
 ;; the reference rejects a provably non-boolean argument at compile time.
@@ -1891,8 +1819,7 @@
             *positioned-form-box* (atom nil) *expansion-box* (atom nil)
             *macro-run-box* (atom nil) *jmemo* (or *jmemo* (jmemo))]
     (-> (analyze ctx form (update (dissoc reenv ::file ::line-base ::ret-nhint) :locals (fnil into #{}) locals))
-        ;; a def's ^long/^double name hint, as analyze-def gave the original
-        (with-ret-nhint (::ret-nhint reenv))
+        (with-ret-nhint (::ret-nhint reenv)) ; a def's name hint (with-def-ret-nhint)
         (assoc :fnsrc-ns (compile-ns ctx)))))
 
 (defn analyze

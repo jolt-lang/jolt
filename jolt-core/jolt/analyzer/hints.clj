@@ -759,6 +759,41 @@
                                (:arities node)))
     node))
 
+;; A def's ^long/^double name hint on its init, given also to the init's
+;; :reenv, so analyzer analyze-in gives a recompiled init the same.
+(defn with-def-ret-nhint [node kind]
+  (let [node (with-ret-nhint node kind)]
+    (if (and kind (= :fn (:op node)) (:reenv node))
+      (assoc-in node [:reenv :jolt.analyzer/ret-nhint] kind)
+      node)))
+
+;; ---- the env a :fn's or :loop's source is analyzed in again -----------------
+;; When Tier-0 compiles it hot (analyzer analyze-in): the env it sat in, so it
+;; names the classes it named and knows what was known about each local it
+;; captures -- but not the locals, nor (given NAMES) what is known about the
+;; others, which would keep the enclosing scope's maps alive for as long as the
+;; fn -- plus the FILE and LINE-BASE its classes are numbered from.
+(def ^:private local-info-keys [:hints :dcasts :pcasts :jclasses :jlocals :jprims])
+;; ENV with what ENV* (a loop's body env) knows about each local
+(defn with-local-info [env env*] (merge env (select-keys env* local-info-keys)))
+;; A :jlocals entry whose type was already asked for is kept as that type
+;; (local-jtype answers either the same): not its init and the env it was bound
+;; in, which the site would otherwise keep.
+(defn- settled-jlocals [m]
+  (reduce-kv (fn [acc nm j]
+               (let [v (when (and (map? j) (not (:tag j)) (:memo j)) @(:memo j))]
+                 (if (some? v) (assoc acc nm v) acc)))
+             m m))
+(defn site-reenv [env names file line-base]
+  (reduce (fn [e k] (if-let [m (get env k)]
+                      (let [m (if names (select-keys m names) m)]
+                        (assoc e k (if (= k :jlocals) (settled-jlocals m) m)))
+                      e))
+          (assoc (apply dissoc env :locals :recur :recur-arity :recur-prims :recur-blocked
+                        :recur-casts local-info-keys)
+                 :jolt.analyzer/file file :jolt.analyzer/line-base line-base)
+          local-info-keys))
+
 ;; ---- functional-interface coercion of a hinted let binding (Clojure 1.12) ---
 ;; (let [^java.util.function.Predicate p even?] (.test p 2)): a binding hinted
 ;; with a functional interface adapts a fn init to that interface, as the JVM's
