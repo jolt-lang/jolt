@@ -78,7 +78,9 @@
     (set! t0-stat-executed 0)
     (set! t0-stat-punted 0)
     (hashtable-clear! t0-stat-by-reason)
-    (hashtable-clear! t0-stat-by-op)))
+    (hashtable-clear! t0-stat-by-op)
+    (set! t0-stat-tiered 0)
+    (set! t0-stat-tier-failed 0)))
 
 ;; Return a snapshot alist:
 ;;   ((attempts . N) (executed . N) (punted . N)
@@ -90,7 +92,9 @@
           (cons 'executed  t0-stat-executed)
           (cons 'punted    t0-stat-punted)
           (cons 'by-reason (t0-hashtable->alist t0-stat-by-reason))
-          (cons 'by-op     (t0-hashtable->alist t0-stat-by-op)))))
+          (cons 'by-op     (t0-hashtable->alist t0-stat-by-op))
+          (cons 'tiered-up t0-stat-tiered)
+          (cons 'tier-failed t0-stat-tier-failed))))
 
 ;; --- shared punt-census helpers ---------------------------------------------
 ;; True when JOLT_TIER0 is set to a non-off value in the environment. Reading
@@ -482,8 +486,10 @@
           ;; :free-names pvec, in the same order as the closure's caps vector;
           ;; boxed is a vector of booleans marking the :letrec captures held
           ;; as boxes. Read by the embed-plan hook below.
-          src)
-  (nongenerative jolt-t0-fn-spec-v4))
+          src
+          ;; a t0-tier when this site may be compiled once it is hot, else #f
+          tier)
+  (nongenerative jolt-t0-fn-spec-v5))
 
 (define-record-type t0-fn-data
   (fields spec caps)
@@ -1403,18 +1409,111 @@
                    (t0-enter-fixed-list a caps self-slot self-box once? args)
                    (t0-enter-var-list var-spec caps self-slot self-box once? args)))))))))
 
+;; --- tier-up -----------------------------------------------------------------
+;; A fn Tier-0 interprets stays interpreted for the life of the process, so a
+;; namespace loaded on a cache miss (or with the cache off) runs its hot code
+;; several times slower than the next run's compiled hit. A site that captures
+;; nothing counts the calls into its arities; at t0-tierup-threshold its :fn node
+;; -- the IR Tier-0 compiled from, already analyzed -- goes through the compiled
+;; path once (compile-eval.ss ce-compile-ir-value), and the compiled procedure is
+;; swapped into every instance's wrapper. A wrapper keeps its identity, its data
+;; (class name, fn-form row) and its variadic registration; only what it calls
+;; changes, so a var, a map or a closure holding the fn sees the compiled one on
+;; its next call. Instances made after that start compiled.
+;;
+;; Capture-free only: a closure is compiled when the fn around it is, and a
+;; maker taking its captures as parameters would lose the hints on the locals
+;; they came from. A ^:once fn and a site Tier-0 punts inside are never hot here.
+;; A long loop inside ONE call is not counted: the activation that is running
+;; cannot move to compiled code mid-call.
+;;
+;; JOLT_TIERUP_THRESHOLD sets the count; 0 turns tier-up off.
+(define-record-type t0-tier
+  (fields (mutable heat) (mutable state) (mutable proc) (mutable insts) (mutable ninsts)
+          node ns def-name)
+  (nongenerative jolt-t0-tier-v1))
+
+(define t0-tierup-threshold
+  (let* ((s (getenv "JOLT_TIERUP_THRESHOLD"))
+         (n (and s (string->number s))))
+    (cond ((not n) 1000)
+          ((and (fixnum? n) (fx>? n 0)) n)
+          (else #f))))
+;; instances tracked per site for the swap; past this, older instances stay
+;; interpreted (new ones still start compiled)
+(define t0-tierup-max-insts 64)
+(define t0-tierup-mu (make-mutex))
+(define t0-stat-tiered 0)
+(define t0-stat-tier-failed 0)
+(define t0-ce-compile-ir #f)
+
+;; DEF-NAME: the def's name when NODE is its direct init (emitted as the def
+;; emits it), else #f
+(define (t0-make-tier node ns def-name)
+  (and t0-tierup-threshold
+       (make-t0-tier t0-tierup-threshold 'cold #f '() 0 node ns def-name)))
+
+(define (t0-tierup! tier)
+  (when (jolt-with-mutex t0-tierup-mu
+          (and (eq? (t0-tier-state tier) 'cold)
+               (begin (t0-tier-state-set! tier 'compiling) #t)))
+    (let* ((cmp (or t0-ce-compile-ir
+                    (let ((f (sa-baked-global 'ce-compile-ir-value)))
+                      (set! t0-ce-compile-ir f)
+                      f)))
+           (p (and (procedure? cmp)
+                   (guard (e (#t #f))
+                     (let ((v (cmp (t0-tier-node tier) (t0-tier-ns tier) (t0-tier-def-name tier))))
+                       (and (procedure? v) v))))))
+      (jolt-with-mutex t0-tierup-mu
+        (cond
+          (p
+           (t0-tier-proc-set! tier p)
+           (t0-tier-state-set! tier 'done)
+           (let loop ((l (t0-tier-insts tier)))
+             (when (pair? l)
+               (let ((w (car l)))
+                 (unless (bwp-object? w) (set-wrapper-procedure-procedure! w p)))
+               (loop (cdr l))))
+           (t0-tier-insts-set! tier '())
+           (jolt-with-mutex t0-stats-mu (set! t0-stat-tiered (+ t0-stat-tiered 1))))
+          (else
+           (t0-tier-state-set! tier 'failed)
+           (jolt-with-mutex t0-stats-mu (set! t0-stat-tier-failed (+ t0-stat-tier-failed 1)))))))))
+
+;; An arity entry that counts. Unsynchronized: a lost decrement only delays the
+;; tier-up, and t0-tierup! runs once whoever reaches zero.
+(define (t0-heat-wrap tier body)
+  (lambda (frame)
+    (let ((h (fx- (t0-tier-heat tier) 1)))
+      (t0-tier-heat-set! tier h)
+      (when (fx=? h 0) (t0-tierup! tier)))
+    (body frame)))
+
+(define (t0-heat-arity tier a)
+  (make-t0-arity-spec (t0-arity-spec-n-fixed a) (t0-arity-spec-variadic? a)
+                      (t0-arity-spec-pbase a) (t0-arity-spec-frame-size a)
+                      (t0-heat-wrap tier (t0-arity-spec-body a))))
+
 ;; Mint one fresh arity-wrapped procedure instance for a `:fn` site.
 ;; Never registers any internal interp.ss code-name in variadic tables; instead
 ;; registers variadic arity per wrapper via `jolt-register-variadic!`.
 (define (t0-instantiate-fn fspec caps)
-  (let* ((self-box (and (t0-fn-spec-self-slot fspec) (box #f)))
-         (proc (t0-make-fn-proc fspec caps self-box))
+  (let* ((tier (t0-fn-spec-tier fspec))
+         (cp (and tier (t0-tier-proc tier)))
+         (self-box (and (not cp) (t0-fn-spec-self-slot fspec) (box #f)))
+         (proc (or cp (t0-make-fn-proc fspec caps self-box)))
          (w (make-arity-wrapper-procedure
              proc
              (t0-fn-spec-mask fspec)
              (make-t0-fn-data fspec caps)))
          (vfixed (t0-fn-spec-vfixed fspec)))
     (when self-box (set-box! self-box w))
+    ;; tracked for the swap while the site is still interpreted (racy: an
+    ;; instance lost here is one that stays interpreted, nothing worse)
+    (when (and tier (not cp) (fx<? (t0-tier-ninsts tier) t0-tierup-max-insts))
+      (t0-tier-ninsts-set! tier (fx+ (t0-tier-ninsts tier) 1))
+      (t0-tier-insts-set! tier (weak-cons w (t0-tier-insts tier))))
     (when vfixed (jolt-register-variadic! vfixed w))
     w))
 
@@ -4413,6 +4512,12 @@
                 (t0-cctx-fn-def-site-set! cctx prev-def-site)
                 (t0-cctx-fn-ln-site-ln-set! cctx prev-ln-ln)
                 (t0-cctx-fn-ln-site-set! cctx prev-ln-site)))
+           ;; capture-free, not ^:once: may be compiled once hot (t0-tierup!)
+           (tier (and (fxzero? nc) (not once?)
+                      (if (and def-init? fn-def-fqn)
+                          (t0-make-tier node (car fn-def-fqn) (cdr fn-def-fqn))
+                          (t0-make-tier node (t0-cctx-ns cctx) #f))))
+           (specs (if tier (map (lambda (a) (t0-heat-arity tier a)) specs) specs))
            ;; Compute arity bitmask, variadic fixed count, and multi-arity table.
            (mask 0)
            (vfixed #f)
@@ -4453,7 +4558,8 @@
                                                                 (when (pair? (cdr e))
                                                                   (vector-set! bx (cadr e) #t)))
                                                               cap-env)
-                                                    bx)))))
+                                                    bx)))
+                                     tier))
              (t0-base-fn
               ;; Specialize by-value capture copy at closure creation time.
               (case nc

@@ -674,18 +674,45 @@
     (thunk)))
 
 (define (ce-emit-node node ctx armed)
-  (let ((emit (if armed jolt-ce-emit-sited jolt-ce-emit)))
-    (cond
-      ((hc-compiler-direct-linking?) (jolt-direct-link-emit node ctx emit))
-      ;; guarded inlining stashes and splices on the back end's unit, the one
-      ;; the inline pass reads (run-passes' invariant), as direct-linking does.
-      ;; Only untraced: a traced report names each fn from its own frame.
-      ((and hc-guarded-inline-on (not (jolt-ce-trace-frames?)))
-       (parameterize ((hc-form-guarded #t))
-         (emit (jolt-ce-run-passes node ctx (jolt-ce-current-unit)))))
-      (else (emit (jolt-ce-run-passes node ctx))))))
+  (ce-emit-node-with node ctx (if armed jolt-ce-emit-sited jolt-ce-emit)))
+(define (ce-emit-node-with node ctx emit)
+  (cond
+    ((hc-compiler-direct-linking?) (jolt-direct-link-emit node ctx emit))
+    ;; guarded inlining stashes and splices on the back end's unit, the one
+    ;; the inline pass reads (run-passes' invariant), as direct-linking does.
+    ;; Only untraced: a traced report names each fn from its own frame.
+    ((and hc-guarded-inline-on (not (jolt-ce-trace-frames?)))
+     (parameterize ((hc-form-guarded #t))
+       (emit (jolt-ce-run-passes node ctx (jolt-ce-current-unit)))))
+    (else (emit (jolt-ce-run-passes node ctx)))))
 
 (define ce-preanalyzed (make-thread-parameter #f))
+
+;; Tier-0 tier-up (interp.ss t0-tierup!): compile one already-analyzed node -- a
+;; hot :fn Tier-0 has been interpreting -- through the compiled path and return
+;; its value. Never teed into an AOT capture: the form that made the fn was
+;; captured when it ran, and this is a recompile of part of it. Each call names
+;; its literals in a frame of its own, as a separate eval would.
+;; DEF-NAME is the def's name when NODE is a def's direct init, which is then
+;; emitted as that def emits it (backend emit-def-init-fn: its frames carry the
+;; def's qualified name), else #f.
+(define ce-tierup-count 0)
+(define ce-emit-def-init-fn #f)
+(define (ce-compile-ir-value node ns def-name)
+  (set! ce-tierup-count (+ ce-tierup-count 1))
+  (unless ce-emit-def-init-fn
+    (set! ce-emit-def-init-fn (var-deref "jolt.backend-scheme" "emit-def-init-fn")))
+  (parameterize ((jolt-aot-capture #f)
+                 (jolt-aot-tier0-tee #f)
+                 (jolt-eval-site-armed #f)
+                 (jolt-name-frame
+                  (make-jolt-name-frame (jolt-form-name-base ce-tierup-count ns "t:"))))
+    (jolt-ce-run-datum
+      (ce-emit-node-with node (make-analyze-ctx ns)
+                         (if def-name
+                             (lambda (n) (ce-emit-def-init-fn n ns def-name))
+                             jolt-ce-emit))
+      #f #f)))
 
 (define (ce-analyze-form form ns armed)
   (let* ((ctx (make-analyze-ctx ns))

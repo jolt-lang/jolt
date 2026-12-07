@@ -2169,6 +2169,51 @@
              (not (strict-ok-match? ed1 (val-class-name ed1) (val-pr-str ed1)
                                     ed3 (val-class-name ed3) (val-pr-str ed3))))))
 
+  ;; --- tier-up: a hot capture-free fn is compiled and swapped in place ---------
+  (let ((prev-threshold t0-tierup-threshold)
+        (ev (lambda (s) (jolt-compile-eval s "user")))
+        (tiered (lambda () (stat-ref (jolt-tier0-stats) 'tiered-up))))
+    (set! t0-tierup-threshold 50)
+    (dynamic-wind
+      (lambda () #f)
+      (lambda ()
+        (with-tier0 "1"
+          (lambda ()
+            (ev "(defn tu-fib [n] (if (< n 2) n (+ (tu-fib (- n 1)) (tu-fib (- n 2)))))")
+            (ev "(def tu-ref tu-fib)")
+            (let* ((w (var-deref "user" "tu-fib"))
+                   (before (wrapper-procedure-procedure w))
+                   (cls0 (ev "(str (class tu-fib))"))
+                   (n0 (tiered)))
+              (ok "tier-up: hot fn answers the same" (equal? (ev "(tu-fib 15)") 610))
+              (ok "tier-up: the site compiled" (> (tiered) n0))
+              (ok "tier-up: the wrapper now calls compiled code"
+                  (not (eq? before (wrapper-procedure-procedure w))))
+              (ok "tier-up: identity is kept" (eq? (ev "(identical? tu-ref tu-fib)") #t))
+              (ok "tier-up: class is kept" (equal? (ev "(str (class tu-fib))") cls0))
+              (ok "tier-up: compiled answers the same" (equal? (ev "(tu-fib 20)") 6765)))
+            (ev "(defn tu-v [a & r] (+ a (count r)))")
+            (ev "(dotimes [_ 100] (apply tu-v 1 [2 3]))")
+            (ok "tier-up: variadic fn through apply"
+                (eq? (ev "(= [(apply tu-v 1 [2 3]) (tu-v 1) (tu-v 1 2 3 4)] [3 1 4])") #t))
+            (ev "(defn tu-m ([] 0) ([a] a) ([a b] (+ a b)))")
+            (ev "(dotimes [i 100] (tu-m) (tu-m i) (tu-m i i))")
+            (ok "tier-up: every arity of a multi-arity fn"
+                (eq? (ev "(= [(tu-m) (tu-m 7) (tu-m 3 4)] [0 7 7])") #t))
+            (ev "(defn tu-t [x] (if (> x 100) (throw (ex-info \"big\" {:x x})) x))")
+            (ev "(dotimes [i 100] (tu-t i))")
+            (ok "tier-up: a compiled fn's throw is caught as before"
+                (equal? (ev "(try (tu-t 1000) (catch clojure.lang.ExceptionInfo e (:x (ex-data e))))") 1000))
+            (ev "(def tu-mf (with-meta (fn [x] (inc x)) {:k 1}))")
+            (ev "(dotimes [i 100] (tu-mf i))")
+            (ok "tier-up: metadata survives" (eq? (ev "(= [(:k (meta tu-mf)) (tu-mf 1)] [1 2])") #t))
+            (let ((n0 (tiered)))
+              (ev "(def tu-c (let [k 5] (fn [x] (+ x k))))")
+              (ev "(dotimes [i 200] (tu-c i))")
+              (ok "tier-up: a closure with captures stays interpreted" (= (tiered) n0))
+              (ok "tier-up: ...and answers" (equal? (ev "(tu-c 1)") 6))))))
+      (lambda () (set! t0-tierup-threshold prev-threshold))))
+
   (printf "tier0: ~a checks, ~a failure(s)\n" total fails)
   (unless (= fails 0) (exit 1)))
 

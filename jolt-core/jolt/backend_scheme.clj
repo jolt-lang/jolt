@@ -1899,6 +1899,18 @@
 ;; ce-defmacro->fn has already split the name off — so the caller supplies it
 ;; here; otherwise every macro in a namespace registers its anon fns under
 ;; jfn$<ns>/$<n> with the counter restarting per form, and siblings collide.
+;; A def's direct fn init, emitted as the def emits it but without the def:
+;; bound under the qualified name the def's frames carry (ns/name, what a
+;; backtrace and a StackOverflowError report), its inner literals named and
+;; registered under the def. Tier-0's tier-up (host/chez/interp.ss t0-tierup!)
+;; compiles a hot defn this way, so its frames read as the compiled def's do.
+(declare emit-top-form)
+(defn emit-def-init-fn [node ns nm]
+  (binding [*fnsrc-ns* ns
+            *qualifying-ns* (when (source-reg?) ns)
+            *fnsrc-def-init?* true]
+    (emit-top-form node nm)))
+
 (defn emit-top-form
   ([node] (emit-top-form node nil))
   ([node fnsrc-def]
