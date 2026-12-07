@@ -18,6 +18,11 @@
 ;; fixture evals that read names directly through the inspector see what that
 ;; half sees; only code compiled after this point is affected.
 (generate-inspector-information #t)
+;; The fixtures below pin how the compiled back end's closures are registered and
+;; read back (their inspector names, capture layout, const-folded captures), so
+;; they run on the compiled path; the Tier-0 block at the end checks that a
+;; closure Tier-0 made travels too (interp.ss image-fnsrc-hook).
+(t0-compiled-only #t)
 
 (define total 0) (define fails 0)
 (define (ok name pred)
@@ -1903,6 +1908,19 @@
       "  [(meta (:r g)) (meta (:plain g)) (meta (:spill g)) (meta (:ext g)) (:z (:ext g))"
       "   (identical? (:r g) (first (:shared g))) (mapv meta (:shared g)) (= (:r g) r)])")
     "[{:m :rec} nil {:m :spill} {:m :ext} 9 true [{:m :rec} {:m :rec}] true]")
+
+;; --- closures Tier-0 made -------------------------------------------------------
+;; A Tier-0 closure has no code name to look its literal up by; it answers its
+;; registration itself, its captured values read from its captures vector.
+(t0-compiled-only #f)
+(ev "(def t0img-a (atom 1))")
+(ev "(defn t0img-nat [n] (lazy-seq (cons n (t0img-nat (inc n)))))")
+(rtu "Tier-0: a closure over a local"  "(let [k 5] (fn [x] (+ x k)))" "($rt 1)" "6")
+(rtu "Tier-0: an unforced delay"       "(delay (+ 1 2))" "[(realized? $rt) @$rt]" "[false 3]")
+(rtu "Tier-0: an unrealized lazy-seq"  "(t0img-nat 0)" "(vec (take 3 $rt))" "[0 1 2]")
+(rtu "Tier-0: closures sharing an atom stay shared"
+     "(let [a (atom 1)] {:f1 (fn [] (swap! a inc)) :f2 (fn [] @a) :a a})"
+     "(do ((:f1 $rt)) [((:f2 $rt)) @(:a $rt)])" "[2 2]")
 
 (printf "~a/~a state-image assertions passed\n" (- total fails) total)
 (when (> fails 0) (exit 1))
