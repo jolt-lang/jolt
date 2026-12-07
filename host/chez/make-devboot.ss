@@ -18,6 +18,8 @@
 (set-chez-ns! "user")
 (load "host/chez/host-contract.ss")
 (load "host/chez/seed/image.ss")
+(load "host/chez/interp.ss")
+(load "host/chez/ondemand.ss")
 (load "host/chez/compile-eval.ss")
 ;; cli-core.ss is inlined into the emitted image below, but it also has to be
 ;; loaded HERE, exactly as in build-jolt.ss: it defines jolt.host/run-expr-string,

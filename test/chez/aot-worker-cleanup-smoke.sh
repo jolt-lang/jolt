@@ -16,6 +16,13 @@
 # JOLT_BIN is the jolt under test (a built binary: source mode has no worker).
 jolt="${JOLT_BIN:-target/release/jolt}"
 case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) windows=1 ;; *) windows= ;; esac
+tier0_on=0
+case "$(printf '%s' "${JOLT_TIER0:-}" | tr '[:upper:]' '[:lower:]')" in
+  1|true|yes|on) tier0_on=1 ;;
+esac
+if [ "$tier0_on" = 1 ]; then
+  export JOLT_AOT_ADMIT="${JOLT_AOT_ADMIT:-1}"
+fi
 
 fails=0
 tmp="$(mktemp -d)"
@@ -168,5 +175,34 @@ for want in '([:z 1] [:a 2] [:m 3])' '(:m :a :z)' '^{:line 9, :column 19} ([q])'
     *) echo "FAIL: the warm run does not print $want:"; printf '%s\n' "$warm" | sed 's/^/  /'; fails=$((fails+1)) ;;
   esac
 done
+
+# --- 5. Tier-0 default two-touch admission: run 1 spawns no worker, run 2 does -
+if [ "$tier0_on" = 1 ]; then
+  c5="$tmp/c5"; mkdir -p "$c5"
+  out5_1="$(env -u JOLT_AOT_ADMIT JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$(native "$c5")" "$jolt" -e "
+    (require 'jolt.deps)
+    (jolt.deps/add-deps {:deps {'mylib/mylib {:local/root \"$proj\"}}})
+    (require 'mylib.n1 'mylib.n2 'mylib.n3)
+    (println :sum (+ (mylib.n1/f) (mylib.n2/f) (mylib.n3/f))
+             :manifests (count (filter #(re-find #\"aot-jobs-.*[.]edn\$\" (.getName %))
+                                       (file-seq (java.io.File. \"$(native "$c5")\")))))" 2>&1 | tr -d '\r')"
+  seen5="$(find "$c5" -name 'mylib.n*.seen' 2>/dev/null | wc -l | tr -d ' ')"
+  so5_1="$(sos "$c5")"
+  case "$out5_1" in *":sum 6 :manifests 0"*) ;; *) echo "FAIL: two-touch run 1 printed: $out5_1"; fails=$((fails+1)) ;; esac
+  if [ "$seen5" -eq 3 ] && [ "$so5_1" -eq 0 ]; then
+    echo "PASS: two-touch run 1 wrote 3 .seen markers and spawned no worker"
+  else
+    echo "FAIL: two-touch run 1 left seen=$seen5 so=$so5_1 (want 3, 0)"; fails=$((fails+1))
+  fi
+  out5_2="$(env -u JOLT_AOT_ADMIT JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$(native "$c5")" "$jolt" -e "
+    (require 'jolt.deps)
+    (jolt.deps/add-deps {:deps {'mylib/mylib {:local/root \"$proj\"}}})
+    (require 'mylib.n1 'mylib.n2 'mylib.n3)
+    (println :sum (+ (mylib.n1/f) (mylib.n2/f) (mylib.n3/f))
+             :manifests (count (filter #(re-find #\"aot-jobs-.*[.]edn\$\" (.getName %))
+                                       (file-seq (java.io.File. \"$(native "$c5")\")))))" 2>&1 | tr -d '\r')"
+  case "$out5_2" in *":sum 6 :manifests 1"*) ;; *) echo "FAIL: two-touch run 2 printed: $out5_2"; fails=$((fails+1)) ;; esac
+  verdict "two-touch run 2's worker builds 3 .so and cleans up" "$c5" 3
+fi
 
 if [ "$fails" -eq 0 ]; then echo "aot-worker-cleanup smoke: passed"; else echo "aot-worker-cleanup smoke: $fails failed"; exit 1; fi

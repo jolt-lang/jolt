@@ -31,6 +31,13 @@ root="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
 cd "$root"
 
 jolt="bin/jolt"
+tier0_on=0
+case "$(printf '%s' "${JOLT_TIER0:-}" | tr '[:upper:]' '[:lower:]')" in
+  1|true|yes|on) tier0_on=1 ;;
+esac
+if [ "$tier0_on" = 1 ]; then
+  export JOLT_AOT_ADMIT="${JOLT_AOT_ADMIT:-1}"
+fi
 cache="$(mktemp -d)"
 tmp="$(mktemp -d)"
 mkdir -p "$tmp/src/mylib"
@@ -59,8 +66,24 @@ run_app() {
 }
 
 # --- (a) cold run: the cache compiles, the app throws -------------------------
+# Under JOLT_TIER0=1, the cold miss executes mylib.core/boom on the Tier-0
+# interpreter while emit-only teeing .scm to the cache (no in-process Chez
+# compile of boom), so Chez's continuation walk (`JOLT_DEBUG_FRAMES=1`) shows
+# the interpreter frame `[frame] t0-sf-call*` rather than a compiled Chez
+# `[frame] mylib.core/boom *MAPPED*` frame, while Tier-0's own trace reports
+# `mylib.core/boom (.../src/mylib/core.clj:4)`. Require both on Tier-0 cold;
+# warm runs (b) and (c) load the cached .so and assert `[frame] mylib.core/boom *MAPPED*`.
 out_a="$(run_app "$cache")"
-if printf '%s' "$out_a" | grep -q '\[frame\] mylib.core/boom \*MAPPED\*'; then
+if [ "$tier0_on" = 1 ]; then
+  if printf '%s' "$out_a" | grep -q '\[frame\] t0-sf-call' \
+     && printf '%s' "$out_a" | grep -q 'mylib\.core/boom (.*/src/mylib/core\.clj:4)'; then
+    echo "PASS: (a) cold run traces boom via Tier-0 (t0-sf-call + source trace)"; pass=$((pass+1))
+  else
+    echo "FAIL: (a) Tier-0 cold run missing t0-sf-call frame or mylib.core/boom source trace"
+    printf '%s\n' "$out_a" | head -25
+    fails=$((fails+1))
+  fi
+elif printf '%s' "$out_a" | grep -q '\[frame\] mylib.core/boom \*MAPPED\*'; then
   echo "PASS: (a) cold run traces the cached frame (mapped)"; pass=$((pass+1))
 else
   echo "FAIL: (a) no mapped boom frame in JOLT_DEBUG_FRAMES output"

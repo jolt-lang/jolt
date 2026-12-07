@@ -1043,8 +1043,8 @@
     (jolt-stack-overflowing #t)
     (call/cc
       (lambda (k)
-        (jolt-ex-info-record-capture-set!
-          t (cons 'resolved (guard (e (#t '())) (jolt-continuation-recs/site k #f site))))))
+        (let ((recs (guard (e (#t '())) (jolt-continuation-recs/site k #f site))))
+          (jolt-ex-info-record-capture-set! t (cons 'resolved recs)))))
     (jolt-stack-overflowing #f)
     (jolt-throw t)))
 

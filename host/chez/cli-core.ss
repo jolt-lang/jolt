@@ -16,9 +16,15 @@
 (let ((base (exit-handler)))
   (exit-handler
     (lambda args
-      (guard (_ (#t #f)) (flush-output-port (current-output-port)))
-      (guard (_ (#t #f)) (flush-output-port (current-error-port)))
-      (apply base args))))
+      (let* ((code (if (pair? args) (car args) 0))
+             (census-fn (and (or (eqv? code 0) (eq? code #t))
+                             (sa-baked-global 't0-run-exit-census!)))
+             (census-ok? (if (procedure? census-fn) (census-fn) #t)))
+        (guard (_ (#t #f)) (flush-output-port (current-output-port)))
+        (guard (_ (#t #f)) (flush-output-port (current-error-port)))
+        (if census-ok?
+            (apply base args)
+            (base 1))))))
 
 ;; --- machine-readable diagnostics (JOLT_DIAG=edn) ---------------------------
 ;; When JOLT_DIAG=edn, an uncaught error is emitted as a single-line EDN map to
@@ -495,6 +501,11 @@
     ;; the exit handler, so the shutdown hooks have to be run from here as well —
     ;; the runner is once-per-process, so whichever path gets there first wins.
     (guard (_ (#t #f)) (jolt-run-shutdown-hooks!))
+    (let ((census-fn (sa-baked-global 't0-run-exit-census!)))
+      (when (and (procedure? census-fn) (not (census-fn)))
+        (guard (_ (#t #f)) (flush-output-port (current-output-port)))
+        (guard (_ (#t #f)) (flush-output-port (current-error-port)))
+        (exit 1)))
     (guard (_ (#t #f)) (flush-output-port (current-output-port)))))
 
 (define (jolt-cli-dispatch cli-args prepare-build!)

@@ -561,6 +561,33 @@
 ;; jolt-compile-eval-form* around one form's analysis, so a nested compile
 ;; shadows it; only a top-level expansion (no locals in &env) is ever in it.
 (define hc-probe-expansions (make-thread-parameter '()))
+;; Expansions recorded by an aborted on-demand compile attempt so its fallback
+;; compilation replays them once (in FIFO order, matched by eq? on `form`, or
+;; by normalized form+meta when an enclosing core macro normalized a reader
+;; set/tagged literal via hc-macro-arg) instead of running side-effecting macro
+;; expanders a second time. Holds #f outside an on-demand fallback (zero cost
+;; when JOLT_ON_DEMAND is unset) or a box containing a list of
+;; #(raw-form norm-form-or-#f expansion) entries.
+(define hc-replay-expansions (make-thread-parameter #f))
+(define (hc-replay-pop! rb form)
+  (let ((xs0 (unbox rb)))
+    (let loop ((xs xs0) (rev '()))
+      (cond
+        ((null? xs)
+         ;; Second pass: only entries whose reader-tagged literals were
+         ;; normalized by hc-macro-arg (norm-form is non-#f).
+         (let loop2 ((xs xs0) (rev '()))
+           (cond
+             ((null? xs) #f)
+             ((let ((nf (vector-ref (car xs) 1)))
+                (and nf (jolt= nf form) (jolt= (jolt-meta nf) (jolt-meta form))))
+              (set-box! rb (append (reverse rev) (cdr xs)))
+              (car xs))
+             (else (loop2 (cdr xs) (cons (car xs) rev))))))
+        ((eq? (vector-ref (car xs) 0) form)
+         (set-box! rb (append (reverse rev) (cdr xs)))
+         (car xs))
+        (else (loop (cdr xs) (cons (car xs) rev)))))))
 ;; The compiler's expansion: the call form's position carried onto the
 ;; expansion (hc-propagate-pos), so code a macro built names the call site.
 (define (hc-expand-1 ctx form . maybe-env)
@@ -569,7 +596,11 @@
                   (assq form (hc-probe-expansions)))))
     (if hit
         (cdr hit)
-        (hc-propagate-pos form (apply hc-expand-1-raw ctx form maybe-env)))))
+        (let* ((rb (hc-replay-expansions))
+               (rhit (and rb (hc-replay-pop! rb form))))
+          (if rhit
+              (vector-ref rhit 2)
+              (hc-propagate-pos form (apply hc-expand-1-raw ctx form maybe-env)))))))
 ;; What the macro itself returned. clojure.core/macroexpand-1 answers this: the
 ;; reference's hands back the expander's value untouched, so (meta
 ;; (macroexpand-1 '(when x y))) is nil there -- the position the compiler gives

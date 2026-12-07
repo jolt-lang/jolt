@@ -20,6 +20,19 @@ root="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
 cd "$root"
 
 jolt="bin/jolt"
+# Under JOLT_TIER0=1, the default two-touch policy (JOLT_AOT_ADMIT=2) writes
+# only a .seen marker on miss #1 and admits to .scm/.so on miss #2. Cases
+# (a)-(ak) verify single-run cold->warm behavior, so drive them under immediate
+# admission (JOLT_AOT_ADMIT=1) when Tier-0 is active, then exercise default
+# two-touch admission and Tier-0 edge cases in Phase 9 below. With Tier-0 off,
+# nothing changes.
+tier0_on=0
+case "$(printf '%s' "${JOLT_TIER0:-}" | tr '[:upper:]' '[:lower:]')" in
+  1|true|yes|on) tier0_on=1 ;;
+esac
+if [ "$tier0_on" = 1 ]; then
+  export JOLT_AOT_ADMIT="${JOLT_AOT_ADMIT:-1}"
+fi
 cache="$(mktemp -d)"
 tmp="$(mktemp -d)"
 mkdir -p "$tmp/src/mylib"
@@ -731,19 +744,66 @@ erun() {
     (require 'elib.core)
     (println :embedded (fn? elib.core/a) (elib.core/b 35))" 2>&1
 }
-cache_e="$(mktemp -d)"
-e_cold="$(erun || true)"
-e_warm="$(erun || true)"
-if echo "$e_cold" | grep -q ':embedded true 42' \
-   && echo "$e_warm" | grep -q ':embedded true 42' \
-   && echo "$e_warm" | grep -q 'hit elib.core'; then
-  echo "PASS: (w) an embedded live value round-trips through the fasl"; pass=$((pass+1)); : > "$errlog"
+if [ "$tier0_on" = 1 ]; then
+  # Strict xfail under JOLT_TIER0=1 — owned by pellet jolt-78 ("Register Tier-0
+  # closures in fn-form-registry for macro splicing"). A namespace-level fallback
+  # to compiled capture on this error cannot be done safely without double-
+  # executing earlier top-level side effects in the namespace. Still verify named
+  # var-root fns round-trip through the fasl on Tier-0, and strictly require the
+  # exact jolt-78 error (failing as XPASS once jolt-78 fixes it, so this branch
+  # must be removed then).
+  cat > "$elib/src/elib/named.clj" <<'CLJ'
+(ns elib.named)
+(defmacro named-fn [] (deref #'clojure.core/memfn))
+(def a (named-fn))
+CLJ
+  enrun() {
+    JOLT_DEBUG=1 JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$cache_e" JOLT_QUIET=1 "$jolt" -e "
+      (require 'jolt.deps) (jolt.deps/add-deps {:deps {'elib/elib {:local/root \"$elib\"}}})
+      (require 'elib.named)
+      (println :embedded (fn? elib.named/a))" 2>&1
+  }
+  cache_e="$(mktemp -d)"
+  en_cold="$(enrun || true)"
+  en_warm="$(enrun || true)"
+  e_cold_rc=0; e_cold="$(erun)" || e_cold_rc=$?
+  e_cold_so="$(find "$cache_e" -name 'elib.core-*.so' | wc -l | tr -d ' ')"
+  e_warm_rc=0; e_warm="$(erun)" || e_warm_rc=$?
+  if echo "$e_cold" | grep -q ':embedded true 42' || [ "$e_cold_rc" -eq 0 ]; then
+    echo "FAIL: (w) XPASS: elib.core anon-fn succeeded under Tier-0 (rc=$e_cold_rc); remove the jolt-78 strict xfail branch"
+    fails=$((fails+1)); show_stderr
+  elif echo "$en_cold" | grep -q ':embedded true' \
+     && echo "$en_warm" | grep -q ':embedded true' \
+     && echo "$en_warm" | grep -q 'hit elib.named' \
+     && [ "$e_cold_rc" -ne 0 ] && [ "$e_warm_rc" -ne 0 ] \
+     && [ "$e_cold_so" -eq 0 ] \
+     && ! echo "$e_warm" | grep -q ':embedded true 42' \
+     && echo "$e_cold" | grep -q 'error\[analyze/unsupported-form\]: Cannot compile this value into code:' \
+     && echo "$e_cold" | grep -q 'raised while expanding the `anon-fn` macro' \
+     && echo "$e_warm" | grep -q 'error\[analyze/unsupported-form\]: Cannot compile this value into code:' \
+     && echo "$e_warm" | grep -q 'raised while expanding the `anon-fn` macro'; then
+    echo "PASS: (w) embedded named fn round-trips through fasl (anon-fn strict xfail: jolt-78)"; pass=$((pass+1)); : > "$errlog"
+  else
+    echo "FAIL: (w) Tier-0: named cold=$(echo "$en_cold" | grep -c ':embedded true') warm=$(echo "$en_warm" | grep -c ':embedded true') hit=$(echo "$en_warm" | grep -c 'hit elib.named') anon_rc=$e_cold_rc/$e_warm_rc so=$e_cold_so"
+    echo "$e_cold" | tail -4 | sed 's/^/    /'
+    fails=$((fails+1)); show_stderr
+  fi
+  rm -rf "$cache_e" "$elib"
 else
-  echo "FAIL: (w) cold=$(echo "$e_cold" | grep -c ':embedded true 42') warm=$(echo "$e_warm" | grep -c ':embedded true 42') hit=$(echo "$e_warm" | grep -c 'hit elib.core')"
-  echo "$e_warm" | tail -4 | sed 's/^/    /'
-  fails=$((fails+1)); show_stderr
+  cache_e="$(mktemp -d)"
+  e_cold="$(erun || true)"
+  e_warm="$(erun || true)"
+  if echo "$e_cold" | grep -q ':embedded true 42' \
+     && echo "$e_warm" | grep -q ':embedded true 42' \
+     && echo "$e_warm" | grep -q 'hit elib.core'; then
+    echo "PASS: (w) an embedded live value round-trips through the fasl"; pass=$((pass+1)); : > "$errlog"
+  else
+    echo "FAIL: (w) cold=$(echo "$e_cold" | grep -c ':embedded true 42') warm=$(echo "$e_warm" | grep -c ':embedded true 42') hit=$(echo "$e_warm" | grep -c 'hit elib.core')"
+    echo "$e_warm" | tail -4 | sed 's/^/    /'
+    fails=$((fails+1)); show_stderr
+  fi
+  rm -rf "$cache_e" "$elib"
 fi
-rm -rf "$cache_e" "$elib"
 
 # --- Phase 6: compile-time-relevance narrowing (JOLT_AOT_NARROW) --------------
 # With direct-linking and whole-program inference off (plain `jolt run`), a
@@ -1291,6 +1351,326 @@ rm -rf "$ak"
 
 # Phase 4 (cold-vs-warm speedup) lives in aot-cache-perf.sh — a timing
 # measurement doesn't belong in this deterministic correctness gate.
+
+# --- Phase 9: Tier-0 two-touch admission & edge cases -------------------------
+# Exercised under JOLT_TIER0=1 with default JOLT_AOT_ADMIT (unset -> 2):
+#   (t0-a) two-touch lifecycle + indistinguishability across uncached / miss #1 /
+#          miss #2 / warm .so hit / compiled (results, var meta, protocol/record
+#          identity, load-order side effects = 1, error reports)
+#   (t0-b) namespace load throwing part-way admits nothing on miss #1 or miss #2
+#   (t0-c) corrupt or stale .seen marker rejected & healed; corrupt .so heals immediately
+#   (t0-d) source changed between run 1 and run 2 re-enters miss #1
+#   (t0-e) :reload and :reload-all bypass .seen and .so and see edits
+#   (t0-f) concurrent processes racing on miss #1 (.seen) and miss #2 (.scm/.so)
+#   (t0-g) namespace with FFI forms (permanently punting on Tier-0) caches & hits
+if [ "$tier0_on" = 1 ]; then
+  t0_root="$(mktemp -d)"
+
+  # (t0-a) Default two-touch lifecycle + full semantic indistinguishability
+  t0a="$t0_root/t0a"; mkdir -p "$t0a/src/t0a" "$t0a/cache"
+  printf '{:paths ["src"]}\n' > "$t0a/deps.edn"
+  cat > "$t0a/src/t0a/core.clj" <<'CLJ'
+(ns t0a.core)
+(def side-effects (atom 0))
+(swap! side-effects inc)
+(defprotocol PTag (tag-of [this]))
+(defrecord Box [v] PTag (tag-of [this] [:box v]))
+(defn ^{:doc "adds one" :custom-k :yes} add1 [x] (+ x 1))
+(defn boom [x] (+ 1 (throw (ex-info "t0a-boom" {:x x}))))
+(defn probe []
+  (let [b (->Box (add1 41))
+        m (meta #'add1)
+        err (try (boom 9)
+                 (catch Exception e
+                   [(ex-message e) (ex-data e)]))]
+    {:val (tag-of b)
+     :rec (record? b)
+     :inst (instance? Box b)
+     :sat (satisfies? PTag b)
+     :se @side-effects
+     :doc (:doc m)
+     :args (:arglists m)
+     :file (:file m)
+     :line (:line m)
+     :custom (:custom-k m)
+     :err err}))
+CLJ
+  t0a_prog="(require 'jolt.deps) (jolt.deps/add-deps {:deps {'t0a/t0a {:local/root \"$t0a\"}}}) (require 't0a.core) (prn (t0a.core/probe))"
+  t0a_run() { # $1: tier0, $2: aot_cache, $3: debug
+    env -u JOLT_AOT_ADMIT JOLT_TIER0="$1" JOLT_AOT_CACHE="$2" JOLT_AOT_ASYNC=0 \
+      JOLT_CACHE_DIR="$t0a/cache" JOLT_QUIET=1 JOLT_DEBUG="$3" \
+      "$jolt" -e "$t0a_prog" 2>&1
+  }
+  t0a_ref_c0="$(t0a_run 0 0 "" | tail -1)"
+  t0a_ref_t0="$(t0a_run 1 0 "" | tail -1)"
+  t0a_r1_all="$(t0a_run 1 1 1)"
+  t0a_r1="$(printf '%s\n' "$t0a_r1_all" | tail -1)"
+  t0a_r1_seen="$(find "$t0a/cache" -name 't0a.core-*.seen' | wc -l | tr -d ' ')"
+  t0a_r1_so="$(find "$t0a/cache" -name 't0a.core-*.so' | wc -l | tr -d ' ')"
+  t0a_r1_scm="$(find "$t0a/cache" -name 't0a.core-*.scm' | wc -l | tr -d ' ')"
+  t0a_r2_all="$(t0a_run 1 1 1)"
+  t0a_r2="$(printf '%s\n' "$t0a_r2_all" | tail -1)"
+  t0a_r2_so="$(find "$t0a/cache" -name 't0a.core-*.so' | wc -l | tr -d ' ')"
+  t0a_r2_seen="$(find "$t0a/cache" -name 't0a.core-*.seen' | wc -l | tr -d ' ')"
+  t0a_r3_all="$(t0a_run 1 1 1)"
+  t0a_r3="$(printf '%s\n' "$t0a_r3_all" | tail -1)"
+  if [ "$t0a_ref_c0" = "$t0a_ref_t0" ] \
+     && [ "$t0a_r1" = "$t0a_ref_c0" ] \
+     && [ "$t0a_r2" = "$t0a_ref_c0" ] \
+     && [ "$t0a_r3" = "$t0a_ref_c0" ] \
+     && [ "$t0a_r1_seen" -eq 1 ] && [ "$t0a_r1_so" -eq 0 ] && [ "$t0a_r1_scm" -eq 0 ] \
+     && [ "$t0a_r2_so" -ge 1 ] && [ "$t0a_r2_seen" -eq 0 ] \
+     && printf '%s\n' "$t0a_r1_all" | grep -q 'miss-seen t0a.core' \
+     && printf '%s\n' "$t0a_r2_all" | grep -q 'miss t0a.core' \
+     && printf '%s\n' "$t0a_r3_all" | grep -q 'hit t0a.core'; then
+    echo "PASS: (t0-a) two-touch lifecycle & full parity (uncached == miss1 == miss2 == warm == compiled)"; pass=$((pass+1)); : > "$errlog"
+  else
+    echo "FAIL: (t0-a) r1_seen=$t0a_r1_seen r1_so=$t0a_r1_so r1_scm=$t0a_r1_scm r2_so=$t0a_r2_so r2_seen=$t0a_r2_seen hit=$(printf '%s\n' "$t0a_r3_all" | grep -c 'hit t0a.core')"
+    echo "  c0=$t0a_ref_c0"
+    echo "  t0=$t0a_ref_t0"
+    echo "  r1=$t0a_r1"
+    echo "  r2=$t0a_r2"
+    echo "  r3=$t0a_r3"
+    fails=$((fails+1)); show_stderr
+  fi
+
+  # (t0-b) Namespace whose load throws part-way admits nothing (miss #1 & miss #2)
+  t0b="$t0_root/t0b"; mkdir -p "$t0b/src/t0b" "$t0b/cache"
+  printf '{:paths ["src"]}\n' > "$t0b/deps.edn"
+  cat > "$t0b/src/t0b/bad.clj" <<'CLJ'
+(ns t0b.bad)
+(def before-throw 1)
+(throw (ex-info "partial-load-fail" {:step :mid}))
+(def after-throw 2)
+CLJ
+  t0b_prog="(require 'jolt.deps) (jolt.deps/add-deps {:deps {'t0b/t0b {:local/root \"$t0b\"}}}) (require 't0b.bad)"
+  t0b_out1="$(env -u JOLT_AOT_ADMIT JOLT_TIER0=1 JOLT_AOT_CACHE=1 JOLT_AOT_ASYNC=0 JOLT_CACHE_DIR="$t0b/cache" JOLT_QUIET=1 "$jolt" -e "$t0b_prog" 2>&1 || true)"
+  t0b_n1="$(find "$t0b/cache" \( -name 't0b.bad-*' \) | wc -l | tr -d ' ')"
+  t0b_out2="$(JOLT_AOT_ADMIT=1 JOLT_TIER0=1 JOLT_AOT_CACHE=1 JOLT_AOT_ASYNC=0 JOLT_CACHE_DIR="$t0b/cache" JOLT_QUIET=1 "$jolt" -e "$t0b_prog" 2>&1 || true)"
+  t0b_n2="$(find "$t0b/cache" \( -name 't0b.bad-*' \) | wc -l | tr -d ' ')"
+  if printf '%s\n' "$t0b_out1" | grep -q 'partial-load-fail' \
+     && printf '%s\n' "$t0b_out2" | grep -q 'partial-load-fail' \
+     && [ "$t0b_n1" -eq 0 ] && [ "$t0b_n2" -eq 0 ]; then
+    echo "PASS: (t0-b) throwing namespace admits nothing (0 artifacts on miss #1 and miss #2)"; pass=$((pass+1)); : > "$errlog"
+  else
+    echo "FAIL: (t0-b) files after miss1=$t0b_n1 miss2=$t0b_n2 (want 0 each)"; fails=$((fails+1)); show_stderr
+  fi
+
+  # (t0-c) Corrupt & stale .seen markers rejected/healed; corrupt .so heals immediately
+  t0c="$t0_root/t0c"; mkdir -p "$t0c/src/t0c" "$t0c/cache"
+  printf '{:paths ["src"]}\n' > "$t0c/deps.edn"
+  printf '(ns t0c.core)\n(defn v [] 77)\n' > "$t0c/src/t0c/core.clj"
+  t0c_run() {
+    env -u JOLT_AOT_ADMIT JOLT_TIER0=1 JOLT_AOT_CACHE=1 JOLT_AOT_ASYNC=0 \
+      JOLT_CACHE_DIR="$t0c/cache" JOLT_QUIET=1 JOLT_DEBUG=1 "$jolt" -e "
+      (require 'jolt.deps) (jolt.deps/add-deps {:deps {'t0c/t0c {:local/root \"$t0c\"}}})
+      (require 't0c.core) (println (t0c.core/v))" 2>&1
+  }
+  t0c_run >/dev/null
+  t0c_seen="$(find "$t0c/cache" -name 't0c.core-*.seen' | head -1)"
+  # Corrupt .seen with garbage -> must NOT admit on next run (must re-mark .seen)
+  printf 'CORRUPT-MARKER' > "$t0c_seen"
+  t0c_garb="$(t0c_run)"
+  t0c_garb_so="$(find "$t0c/cache" -name 't0c.core-*.so' | wc -l | tr -d ' ')"
+  # Stale .seen with wrong digest -> must NOT admit on next run (must re-mark .seen)
+  printf 't0seen1 00-deadbeef-00\n' > "$t0c_seen"
+  t0c_stale="$(t0c_run)"
+  t0c_stale_so="$(find "$t0c/cache" -name 't0c.core-*.so' | wc -l | tr -d ' ')"
+  # Now .seen is fresh & valid -> next run admits .so, following run hits .so
+  t0c_admit="$(t0c_run)"
+  t0c_so="$(find "$t0c/cache" -name 't0c.core-*.so' | head -1)"
+  # Corrupt .so -> recover! must heal immediately to a valid .so under two-touch
+  printf 'GARBAGE-SO' > "$t0c_so"
+  t0c_rec="$(t0c_run)"
+  t0c_heal="$(t0c_run)"
+  if printf '%s\n' "$t0c_garb" | grep -q 'miss-seen t0c.core' && [ "$t0c_garb_so" -eq 0 ] \
+     && printf '%s\n' "$t0c_stale" | grep -q 'miss-seen t0c.core' && [ "$t0c_stale_so" -eq 0 ] \
+     && printf '%s\n' "$t0c_admit" | grep -q 'miss t0c.core' && [ -f "$t0c_so" ] \
+     && printf '%s\n' "$t0c_rec" | grep -q '^77$' && printf '%s\n' "$t0c_rec" | grep -q 'corrupt cache for t0c.core' \
+     && printf '%s\n' "$t0c_heal" | grep -q '^77$' && printf '%s\n' "$t0c_heal" | grep -q 'hit t0c.core'; then
+    echo "PASS: (t0-c) corrupt/stale .seen rejected & healed; corrupt .so heals immediately"; pass=$((pass+1)); : > "$errlog"
+  else
+    echo "FAIL: (t0-c) garb_so=$t0c_garb_so stale_so=$t0c_stale_so heal_hit=$(printf '%s\n' "$t0c_heal" | grep -c 'hit t0c.core')"
+    fails=$((fails+1)); show_stderr
+  fi
+
+  # (t0-d) Source changed between run 1 and run 2 under two-touch
+  t0d="$t0_root/t0d"; mkdir -p "$t0d/src/t0d" "$t0d/cache"
+  printf '{:paths ["src"]}\n' > "$t0d/deps.edn"
+  printf '(ns t0d.core)\n(defn v [] :v1)\n' > "$t0d/src/t0d/core.clj"
+  t0d_run() {
+    env -u JOLT_AOT_ADMIT JOLT_TIER0=1 JOLT_AOT_CACHE=1 JOLT_AOT_ASYNC=0 \
+      JOLT_CACHE_DIR="$t0d/cache" JOLT_QUIET=1 JOLT_DEBUG=1 "$jolt" -e "
+      (require 'jolt.deps) (jolt.deps/add-deps {:deps {'t0d/t0d {:local/root \"$t0d\"}}})
+      (require 't0d.core) (println (t0d.core/v))" 2>&1
+  }
+  t0d_1="$(t0d_run)"
+  sleep 1
+  printf '(ns t0d.core)\n(defn v [] :v2)\n' > "$t0d/src/t0d/core.clj"
+  t0d_2="$(t0d_run)"
+  t0d_2_so="$(find "$t0d/cache" -name 't0d.core-*.so' | wc -l | tr -d ' ')"
+  t0d_3="$(t0d_run)"
+  t0d_4="$(t0d_run)"
+  if printf '%s\n' "$t0d_1" | grep -q '^:v1$' \
+     && printf '%s\n' "$t0d_2" | grep -q '^:v2$' && printf '%s\n' "$t0d_2" | grep -q 'miss-seen t0d.core' && [ "$t0d_2_so" -eq 0 ] \
+     && printf '%s\n' "$t0d_3" | grep -q '^:v2$' && printf '%s\n' "$t0d_3" | grep -q 'miss t0d.core' \
+     && printf '%s\n' "$t0d_4" | grep -q '^:v2$' && printf '%s\n' "$t0d_4" | grep -q 'hit t0d.core'; then
+    echo "PASS: (t0-d) source edit between run 1 and run 2 re-enters miss #1 cleanly"; pass=$((pass+1)); : > "$errlog"
+  else
+    echo "FAIL: (t0-d) r2_so=$t0d_2_so r4_hit=$(printf '%s\n' "$t0d_4" | grep -c 'hit t0d.core')"; fails=$((fails+1)); show_stderr
+  fi
+
+  # (t0-e) :reload and :reload-all bypass cache (.seen and .so) and see edits
+  t0e="$t0_root/t0e"; mkdir -p "$t0e/src/t0e" "$t0e/cache"
+  printf '{:paths ["src"]}\n' > "$t0e/deps.edn"
+  printf '(ns t0e.dep)\n(defn d [] 1)\n' > "$t0e/src/t0e/dep.clj"
+  printf '(ns t0e.top (:require [t0e.dep :as d]))\n(defn t [] (+ 10 (d/d)))\n' > "$t0e/src/t0e/top.clj"
+  t0e_out1="$(env -u JOLT_AOT_ADMIT JOLT_TIER0=1 JOLT_AOT_CACHE=1 JOLT_AOT_ASYNC=0 JOLT_CACHE_DIR="$t0e/cache" JOLT_QUIET=1 "$jolt" -e "
+    (require 'jolt.deps) (jolt.deps/add-deps {:deps {'t0e/t0e {:local/root \"$t0e\"}}})
+    (require 't0e.top :reload-all) (println (t0e.top/t))" 2>>"$errlog" | tail -1)"
+  t0e_files1="$(find "$t0e/cache" \( -name 't0e.*' \) | wc -l | tr -d ' ')"
+  # Populate cache (2 runs), then test in-process :reload and :reload-all after edits
+  for _ in 1 2; do
+    env -u JOLT_AOT_ADMIT JOLT_TIER0=1 JOLT_AOT_CACHE=1 JOLT_AOT_ASYNC=0 JOLT_CACHE_DIR="$t0e/cache" JOLT_QUIET=1 "$jolt" -e "
+      (require 'jolt.deps) (jolt.deps/add-deps {:deps {'t0e/t0e {:local/root \"$t0e\"}}})
+      (require 't0e.top)" >/dev/null 2>&1
+  done
+  t0e_out2="$(env -u JOLT_AOT_ADMIT JOLT_TIER0=1 JOLT_AOT_CACHE=1 JOLT_AOT_ASYNC=0 JOLT_CACHE_DIR="$t0e/cache" JOLT_QUIET=1 "$jolt" -e "
+    (require 'jolt.deps) (jolt.deps/add-deps {:deps {'t0e/t0e {:local/root \"$t0e\"}}})
+    (require 't0e.top)
+    (let [a (t0e.top/t)]
+      (spit \"$t0e/src/t0e/dep.clj\" \"(ns t0e.dep)\n(defn d [] 2)\n\")
+      (spit \"$t0e/src/t0e/top.clj\" \"(ns t0e.top (:require [t0e.dep :as d]))\n(defn t [] (+ 20 (d/d)))\n\")
+      (require 't0e.top :reload)
+      (let [b (t0e.top/t)]
+        (require 't0e.top :reload-all)
+        (println a b (t0e.top/t))))" 2>>"$errlog" | tail -1)"
+  if [ "$t0e_out1" = "11" ] && [ "$t0e_files1" -eq 0 ] && [ "$t0e_out2" = "11 21 22" ]; then
+    echo "PASS: (t0-e) :reload and :reload-all bypass .seen/.so and reflect edits"; pass=$((pass+1)); : > "$errlog"
+  else
+    echo "FAIL: (t0-e) out1='$t0e_out1' files1=$t0e_files1 out2='$t0e_out2' (want '11', 0, '11 21 22')"; fails=$((fails+1)); show_stderr
+  fi
+
+  # (t0-f) Concurrent processes racing on the same cache entry (miss #1 & miss #2)
+  t0f="$t0_root/t0f"; mkdir -p "$t0f/src/t0f" "$t0f/cache"
+  printf '{:paths ["src"]}\n' > "$t0f/deps.edn"
+  printf '(ns t0f.core)\n(defn answer [] 42)\n' > "$t0f/src/t0f/core.clj"
+  t0f_ok=1
+  for wave in 1 2; do
+    pids=""
+    for w in 1 2 3 4; do
+      (
+        env -u JOLT_AOT_ADMIT JOLT_TIER0=1 JOLT_AOT_CACHE=1 JOLT_AOT_ASYNC=0 \
+          JOLT_CACHE_DIR="$t0f/cache" JOLT_QUIET=1 "$jolt" -e "
+          (require 'jolt.deps) (jolt.deps/add-deps {:deps {'t0f/t0f {:local/root \"$t0f\"}}})
+          (require 't0f.core) (println (t0f.core/answer))" >"$t0f/w_${wave}_${w}.out" 2>"$t0f/w_${wave}_${w}.err"
+      ) &
+      pids="$pids $!"
+    done
+    for p in $pids; do wait "$p" || t0f_ok=0; done
+    for w in 1 2 3 4; do
+      [ "$(tail -1 "$t0f/w_${wave}_${w}.out" 2>/dev/null)" = "42" ] || t0f_ok=0
+    done
+  done
+  t0f_hit="$(env -u JOLT_AOT_ADMIT JOLT_TIER0=1 JOLT_AOT_CACHE=1 JOLT_AOT_ASYNC=0 \
+    JOLT_CACHE_DIR="$t0f/cache" JOLT_QUIET=1 JOLT_DEBUG=1 "$jolt" -e "
+    (require 'jolt.deps) (jolt.deps/add-deps {:deps {'t0f/t0f {:local/root \"$t0f\"}}})
+    (require 't0f.core) (println (t0f.core/answer))" 2>&1)"
+  if [ "$t0f_ok" = 1 ] && printf '%s\n' "$t0f_hit" | grep -q '^42$' && printf '%s\n' "$t0f_hit" | grep -q 'hit t0f.core'; then
+    echo "PASS: (t0-f) concurrent processes racing on .seen and .scm/.so all succeed and cache hits"; pass=$((pass+1)); : > "$errlog"
+  else
+    echo "FAIL: (t0-f) ok=$t0f_ok hit=$(printf '%s\n' "$t0f_hit" | grep -c 'hit t0f.core')"; fails=$((fails+1)); show_stderr
+  fi
+
+  # (t0-g) Namespace mixing Tier-0 forms and FFI forms (permanently punting on Tier-0)
+  t0g="$t0_root/t0g"; mkdir -p "$t0g/src/t0g" "$t0g/cache"
+  printf '{:paths ["src"]}\n' > "$t0g/deps.edn"
+  cat > "$t0g/src/t0g/core.clj" <<'CLJ'
+(ns t0g.core (:require [jolt.ffi :as ffi]))
+(ffi/defcfn c-abs "abs" [:int] :int)
+(defn compute [x] (+ (c-abs x) 2))
+CLJ
+  t0g_run() {
+    env -u JOLT_AOT_ADMIT JOLT_TIER0=1 JOLT_AOT_CACHE=1 JOLT_AOT_ASYNC=0 \
+      JOLT_CACHE_DIR="$t0g/cache" JOLT_QUIET=1 JOLT_DEBUG=1 "$jolt" -e "
+      (require 'jolt.deps) (jolt.deps/add-deps {:deps {'t0g/t0g {:local/root \"$t0g\"}}})
+      (require 't0g.core) (println (t0g.core/compute -40))" 2>&1
+  }
+  t0g_1="$(t0g_run)"
+  t0g_1_so="$(find "$t0g/cache" -name 't0g.core-*.so' | wc -l | tr -d ' ')"
+  t0g_2="$(t0g_run)"
+  t0g_3="$(t0g_run)"
+  if printf '%s\n' "$t0g_1" | grep -q '^42$' && [ "$t0g_1_so" -eq 0 ] \
+     && printf '%s\n' "$t0g_2" | grep -q '^42$' && printf '%s\n' "$t0g_2" | grep -q 'miss t0g.core' \
+     && printf '%s\n' "$t0g_3" | grep -q '^42$' && printf '%s\n' "$t0g_3" | grep -q 'hit t0g.core'; then
+    echo "PASS: (t0-g) namespace with FFI forms caches via Tier-0 + compiler punt and hits .so"; pass=$((pass+1)); : > "$errlog"
+  else
+    echo "FAIL: (t0-g) r1_so=$t0g_1_so r2_miss=$(printf '%s\n' "$t0g_2" | grep -c 'miss t0g.core') r3_hit=$(printf '%s\n' "$t0g_3" | grep -c 'hit t0g.core')"
+    fails=$((fails+1)); show_stderr
+  fi
+
+  # (t0-h) Consumer whose dep was only marked seen in this process defers
+  # publishing so concurrent two-touch runs do not write a duplicate .so
+  t0h="$t0_root/t0h"; mkdir -p "$t0h/src/t0h" "$t0h/cache"
+  printf '{:paths ["src"]}\n' > "$t0h/deps.edn"
+  printf '(ns t0h.dep)\n(defn d [] 10)\n' > "$t0h/src/t0h/dep.clj"
+  printf '(ns t0h.top (:require [t0h.dep :as d]))\n(defn t [] (+ (d/d) 32))\n' > "$t0h/src/t0h/top.clj"
+  t0h_run() {
+    env -u JOLT_AOT_ADMIT JOLT_TIER0=1 JOLT_AOT_CACHE=1 JOLT_AOT_ASYNC=0 \
+      JOLT_CACHE_DIR="$t0h/cache" JOLT_QUIET=1 JOLT_DEBUG=1 "$jolt" -e "
+      (require 'jolt.deps) (jolt.deps/add-deps {:deps {'t0h/t0h {:local/root \"$t0h\"}}})
+      (require 't0h.top) (println (t0h.top/t))" 2>&1
+  }
+  t0h_run >/dev/null
+  find "$t0h/cache" -name 't0h.dep-*.seen' -delete
+  t0h_r1="$(t0h_run)"
+  t0h_r1_top_so="$(find "$t0h/cache" -name 't0h.top-*.so' | wc -l | tr -d ' ')"
+  t0h_r2="$(t0h_run)"
+  t0h_r3="$(t0h_run)"
+  t0h_final_top_so="$(find "$t0h/cache" -name 't0h.top-*.so' | wc -l | tr -d ' ')"
+  if printf '%s\n' "$t0h_r1" | grep -q '^42$' && printf '%s\n' "$t0h_r1" | grep -q 'deferred-seen t0h.top' \
+     && [ "$t0h_r1_top_so" -eq 0 ] \
+     && printf '%s\n' "$t0h_r2" | grep -q '^42$' \
+     && printf '%s\n' "$t0h_r3" | grep -q '^42$' && printf '%s\n' "$t0h_r3" | grep -q 'hit t0h.top' \
+     && printf '%s\n' "$t0h_r3" | grep -q 'hit t0h.dep' \
+     && [ "$t0h_final_top_so" -eq 1 ]; then
+    echo "PASS: (t0-h) consumer defers publish when a dep is seen-only (no duplicate .so)"; pass=$((pass+1)); : > "$errlog"
+  else
+    echo "FAIL: (t0-h) r1_so=$t0h_r1_top_so final_so=$t0h_final_top_so deferred=$(printf '%s\n' "$t0h_r1" | grep -c 'deferred-seen t0h.top') hit=$(printf '%s\n' "$t0h_r3" | grep -c 'hit t0h.top')"
+    fails=$((fails+1)); show_stderr
+  fi
+
+  # (t0-i) Read-only cache holding valid .seen markers skips emit-only tee
+  t0i="$t0_root/t0i"; mkdir -p "$t0i/src/t0i" "$t0i/cache"
+  printf '{:paths ["src"]}\n' > "$t0i/deps.edn"
+  printf '(ns t0i.core)\n(defn v [] 99)\n' > "$t0i/src/t0i/core.clj"
+  t0i_run() {
+    env -u JOLT_AOT_ADMIT JOLT_TIER0=1 JOLT_AOT_CACHE=1 JOLT_AOT_ASYNC=0 \
+      JOLT_CACHE_DIR="$t0i/cache" JOLT_QUIET=1 JOLT_DEBUG=1 "$jolt" -e "
+      (require 'jolt.deps) (jolt.deps/add-deps {:deps {'t0i/t0i {:local/root \"$t0i\"}}})
+      (require 't0i.core) (println (t0i.core/v))" 2>&1
+  }
+  t0i_run >/dev/null
+  chmod -R a-w "$t0i/cache"
+  if [ -w "$t0i/cache" ]; then
+    echo "SKIP: (t0-i) chmod does not restrict this user (root?)"
+  else
+    t0i_ro="$(t0i_run)"
+    if printf '%s\n' "$t0i_ro" | grep -q '^99$' \
+       && printf '%s\n' "$t0i_ro" | grep -q 'miss-readonly t0i.core' \
+       && ! printf '%s\n' "$t0i_ro" | grep -q 'could not cache t0i.core' \
+       && ! printf '%s\n' "$t0i_ro" | grep -q '\[jolt\.aot\] miss t0i\.core'; then
+      echo "PASS: (t0-i) read-only cache with valid .seen skips emit-only tee (miss-readonly)"; pass=$((pass+1)); : > "$errlog"
+    else
+      echo "FAIL: (t0-i) ro_skip=$(printf '%s\n' "$t0i_ro" | grep -c 'miss-readonly t0i.core') could_not=$(printf '%s\n' "$t0i_ro" | grep -c 'could not cache')"
+      printf '%s\n' "$t0i_ro" | tail -6 | sed 's/^/    /'
+      fails=$((fails+1)); show_stderr
+    fi
+  fi
+  chmod -R u+w "$t0i/cache"
+
+  rm -rf "$t0_root"
+fi
 
 echo ""
 echo "aot-cache smoke: $pass passed, $fails failed"

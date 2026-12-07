@@ -26,6 +26,9 @@ root="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
 # dir as JOLT_PWD, so its roots are already absolute and the relative spelling
 # never arises.
 jolt="$root/target/release/jolt"
+case "$(printf '%s' "${JOLT_TIER0:-}" | tr '[:upper:]' '[:lower:]')" in
+  1|true|yes|on) export JOLT_AOT_ADMIT="${JOLT_AOT_ADMIT:-1}" ;;
+esac
 cache="$(mktemp -d)"
 tmp="$(cd "$(mktemp -d)" && pwd -P)"
 trap 'rm -rf "$cache" "$tmp"' EXIT

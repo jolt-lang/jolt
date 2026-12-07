@@ -1,0 +1,139 @@
+#!/bin/sh
+# ondemand-smoke.sh — parity and non-vacuity smoke gate for JOLT_ON_DEMAND=1.
+#
+# Runs every test/chez/ondemand/*.clj both plain (JOLT_TIER0/JOLT_ON_DEMAND
+# unset) and under JOLT_TIER0=1 JOLT_ON_DEMAND=1 (both JOLT_AOT_CACHE=0),
+# requiring exit 0 and byte-identical stdout, and verifies via
+# jolt-ondemand-stats that on-demand actually executed (and stayed off when
+# unset).
+#
+# Usage:
+#   sh test/chez/ondemand-smoke.sh
+#   JOLT_BIN=target/release/jolt sh test/chez/ondemand-smoke.sh
+
+set -eu
+
+root="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
+cd "$root"
+
+jolt="${JOLT_BIN:-target/release/jolt}"
+if [ ! -x "$jolt" ]; then
+  echo "FAIL: ondemand-smoke: binary not executable: $jolt" >&2
+  exit 1
+fi
+
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+
+run_jolt_file() {
+  if [ -d test/chez/ondemand/src ]; then
+    "$jolt" -Sdeps '{:paths ["test/chez/ondemand/src"]}' run "$1"
+  else
+    "$jolt" run "$1"
+  fi
+}
+
+run_jolt_eval() {
+  if [ -d test/chez/ondemand/src ]; then
+    "$jolt" -Sdeps '{:paths ["test/chez/ondemand/src"]}' -e "$1"
+  else
+    "$jolt" -e "$1"
+  fi
+}
+
+pass=0
+fails=0
+cases=0
+probe_case=""
+
+for f in test/chez/ondemand/*.clj; do
+  if [ ! -f "$f" ]; then
+    continue
+  fi
+  cases=$((cases + 1))
+  if [ -z "$probe_case" ]; then
+    probe_case="$f"
+  fi
+
+  plain_out="$tmp/plain.out"
+  plain_err="$tmp/plain.err"
+  od_out="$tmp/od.out"
+  od_err="$tmp/od.err"
+
+  plain_rc=0
+  (unset JOLT_TIER0 JOLT_ON_DEMAND; JOLT_AOT_CACHE=0 JOLT_NO_USER_DEPS=1 run_jolt_file "$f") >"$plain_out" 2>"$plain_err" || plain_rc=$?
+
+  od_rc=0
+  (JOLT_TIER0=1 JOLT_ON_DEMAND=1 JOLT_AOT_CACHE=0 JOLT_NO_USER_DEPS=1 run_jolt_file "$f") >"$od_out" 2>"$od_err" || od_rc=$?
+
+  if [ "$plain_rc" -ne 0 ]; then
+    echo "FAIL: $f (plain exited $plain_rc)" >&2
+    cat "$plain_err" >&2
+    fails=$((fails + 1))
+  elif [ "$od_rc" -ne 0 ]; then
+    echo "FAIL: $f (on-demand exited $od_rc)" >&2
+    cat "$od_err" >&2
+    fails=$((fails + 1))
+  elif ! cmp -s "$plain_out" "$od_out"; then
+    echo "FAIL: $f (stdout differs between plain and on-demand)" >&2
+    diff -u "$plain_out" "$od_out" >&2 || true
+    fails=$((fails + 1))
+  else
+    echo "PASS: $f"
+    pass=$((pass + 1))
+  fi
+done
+
+if [ "$cases" -eq 0 ]; then
+  echo "FAIL: ondemand-smoke: no test/chez/ondemand/*.clj cases found" >&2
+  exit 1
+fi
+
+# Verify jolt-ondemand-stats stays zero when unset and records top-forms > 0
+# when JOLT_ON_DEMAND=1, so the gate cannot silently pass with OD disabled.
+stats_expr='(require (quote jolt.scheme)) (load-file "'"$probe_case"'") (println "OD_STATS" (jolt.scheme/eval-string "(let ((s (jolt-ondemand-stats))) (format \"~a ~a ~a ~a\" (cdr (assq (quote top-forms) s)) (cdr (assq (quote fns-created) s)) (cdr (assq (quote arities-compiled) s)) (cdr (assq (quote punts) s))))"))'
+
+plain_stats_out="$tmp/plain-stats.out"
+plain_stats_err="$tmp/plain-stats.err"
+plain_stats_rc=0
+(unset JOLT_TIER0 JOLT_ON_DEMAND; JOLT_AOT_CACHE=0 JOLT_NO_USER_DEPS=1 run_jolt_eval "$stats_expr") >"$plain_stats_out" 2>"$plain_stats_err" || plain_stats_rc=$?
+
+if [ "$plain_stats_rc" -ne 0 ]; then
+  echo "FAIL: ondemand-stats (plain exited $plain_stats_rc)" >&2
+  cat "$plain_stats_err" >&2
+  fails=$((fails + 1))
+else
+  line="$(grep '^OD_STATS ' "$plain_stats_out" | tail -n 1 | tr -d '\r' || true)"
+  set -- $line
+  if [ "$#" -ne 5 ] || [ "$2" != "0" ] || [ "$3" != "0" ] || [ "$4" != "0" ] || [ "$5" != "0" ]; then
+    echo "FAIL: ondemand-stats (JOLT_ON_DEMAND unset): got '$line', want 'OD_STATS 0 0 0 0'" >&2
+    fails=$((fails + 1))
+  else
+    echo "PASS: ondemand-stats (unset: top-forms=0)"
+    pass=$((pass + 1))
+  fi
+fi
+
+od_stats_out="$tmp/od-stats.out"
+od_stats_err="$tmp/od-stats.err"
+od_stats_rc=0
+(JOLT_TIER0=1 JOLT_ON_DEMAND=1 JOLT_AOT_CACHE=0 JOLT_NO_USER_DEPS=1 run_jolt_eval "$stats_expr") >"$od_stats_out" 2>"$od_stats_err" || od_stats_rc=$?
+
+if [ "$od_stats_rc" -ne 0 ]; then
+  echo "FAIL: ondemand-stats (on-demand exited $od_stats_rc)" >&2
+  cat "$od_stats_err" >&2
+  fails=$((fails + 1))
+else
+  line="$(grep '^OD_STATS ' "$od_stats_out" | tail -n 1 | tr -d '\r' || true)"
+  set -- $line
+  if [ "$#" -ne 5 ] || ! [ "$2" -gt 0 ] 2>/dev/null; then
+    echo "FAIL: ondemand-stats (JOLT_ON_DEMAND=1): got '$line', want 'OD_STATS <top-forms > 0> <fns> <arities> <punts>'" >&2
+    fails=$((fails + 1))
+  else
+    echo "PASS: ondemand-stats (enabled: top-forms=$2 fns=$3 arities=$4 punts=$5)"
+    pass=$((pass + 1))
+  fi
+fi
+
+echo "ondemand-smoke: $pass passed, $fails failed"
+[ "$fails" -eq 0 ]

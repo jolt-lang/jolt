@@ -53,8 +53,9 @@ cold=""
 for i in 1 2 3; do d="$(mktemp -d)"; cold="$cold $(one_run "$d")"; rm -rf "$d"; done
 cold="$(median "$cold")"
 
-# warm: median of 3 runs against one populated cache
-wcache="$(mktemp -d)"; JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$wcache" JOLT_QUIET=1 "$jolt" -e "$cmd" >/dev/null 2>&1
+# warm: median of 3 runs against one populated cache (JOLT_AOT_ADMIT=1 ensures
+# the pre-warm populates .so on a single run when JOLT_TIER0=1)
+wcache="$(mktemp -d)"; JOLT_AOT_CACHE=1 JOLT_AOT_ADMIT=1 JOLT_CACHE_DIR="$wcache" JOLT_QUIET=1 "$jolt" -e "$cmd" >/dev/null 2>&1
 warm=""
 for i in 1 2 3; do warm="$warm $(one_run "$wcache")"; done
 rm -rf "$wcache"

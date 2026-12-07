@@ -2517,4 +2517,9 @@
    ;; and libraries name unmodelled interfaces routinely, so a dotted head is
    ;; accepted and its methods answer by name. A bare or alias-qualified head that
    ;; names nothing is refused as on the JVM (jolt-cad).
-   {:suite "protocols / unresolvable impl heads", :label "a dotted class name jolt cannot find is still accepted", :category :host-model}]}
+   {:suite "protocols / unresolvable impl heads", :label "a dotted class name jolt cannot find is still accepted", :category :host-model}
+
+   ;; interop.clj open-codes (.toString ^String s) to s directly, without a
+   ;; runtime checkcast, so a lying ^String hint returns the receiver where the
+   ;; JVM raises ClassCastException.
+   {:suite "host-interop / proven string target", :label "lying ^String hint on .toString returns receiver", :category :type-hint-model}]}

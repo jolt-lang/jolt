@@ -5020,12 +5020,17 @@
   {:suite "host-interop / proven string target" :label "literal target methods" :expected "[5 true \"AB\" 99162322]" :actual "[(.length \"hello\") (.isEmpty \"\") (.toUpperCase \"ab\") (.hashCode \"hello\")]" :portability :common}
   {:suite "host-interop / proven string target" :label "^String param hint routes to the direct natives" :expected "[1 \"-b\" true]" :actual "((fn [^String s] [(.indexOf s 45) (.substring s 1 3) (.endsWith s \"-c\")]) \"a-b-c\")" :portability :common}
   {:suite "host-interop / proven string target" :label "call-site ^String tag on a local" :expected "3" :actual "(let [s \"abc\"] (.length ^String s))" :portability :common}
+  {:suite "host-interop / proven string target" :label "lying ^String hint on .toString returns receiver" :expected "42" :actual "((fn [^String s] (.toString s)) 42)" :portability :jvm}
+  {:suite "host-interop / proven string target" :label "lying ^String hint on .length throws" :expected :throws :actual "((fn [^String s] (.length s)) 42)" :portability :jvm}
+  {:suite "host-interop / proven string target" :label "literal .startsWith nil throws" :expected :throws :actual "(.startsWith \"abc\" nil)" :portability :jvm}
+  {:suite "host-interop / proven string target" :label "literal .endsWith non-string throws" :expected :throws :actual "(.endsWith \"abc\" 5)" :portability :jvm}
   ;; (.m keyword-target …) with a proven-keyword target (literal or ^Keyword
   ;; hint) emits the keyword arm inline — the honeysql kw->sym shape. :expected is
   ;; evaluated as code (corpus convention), so symbol results carry '.
   {:suite "host-interop / proven keyword target" :label "literal .sym keeps the ns" :expected "'ns/qual" :actual "(.sym :ns/qual)" :portability :common}
   {:suite "host-interop / proven keyword target" :label "^Keyword param hint routes to the direct arm" :expected "['x/y \"y\" \"x\"]" :actual "((fn [^clojure.lang.Keyword k] [(.sym k) (.getName k) (.getNamespace k)]) :x/y)" :portability :common}
   {:suite "host-interop / proven keyword target" :label "call-site ^Keyword tag on a local" :expected "'a/b" :actual "(let [k :a/b] (.sym ^clojure.lang.Keyword k))" :portability :common}
+  {:suite "host-interop / proven keyword target" :label "lying ^Keyword hint on .getName throws" :expected :throws :actual "(let [^clojure.lang.Keyword k (identity \"x\")] (.getName k))" :portability :jvm}
   ;; (.m sb …) with a proven StringBuilder target (a local bound to
   ;; (StringBuilder.), or a ^StringBuilder hint) emits the accessor inline.
   {:suite "host-interop / proven StringBuilder target" :label "unhinted let-bound builder" :expected "\"ab\"" :actual "(let [sb (StringBuilder.)] (.append sb \"a\") (.append sb \"b\") (.toString sb))" :portability :common}
@@ -5034,6 +5039,7 @@
   ;; JVM and here; an untyped nil renders "null" (unit.edn).
   {:suite "host-interop / proven StringBuilder target" :label "append is fluent and renders numbers and chars" :expected "[\"a1c\" 3]" :actual "(let [sb (StringBuilder.)] (.append (.append (.append sb \"a\") 1) \\c) [(.toString sb) (.length sb)])" :portability :common}
   {:suite "host-interop / proven StringBuilder target" :label "^StringBuilder param hint" :expected "\"p-x\"" :actual "((fn [^StringBuilder b] (.append b \"x\") (.toString b)) (StringBuilder. \"p-\"))" :portability :common}
+  {:suite "host-interop / proven StringBuilder target" :label "lying ^StringBuilder hint on .append throws" :expected :throws :actual "((fn [^StringBuilder sb] (.append sb \"x\")) \"notsb\")" :portability :jvm}
   {:suite "clojure.string" :label "reverse" :expected "\"cba\"" :actual "(do (require (quote [clojure.string :as s])) (s/reverse \"abc\"))" :portability :common}
   {:suite "clojure.string" :label "index-of" :expected "2" :actual "(do (require (quote [clojure.string :as s])) (s/index-of \"hello\" \"l\"))" :portability :common}
   {:suite "string / subs strictness" :label "subs basic" :expected "\"bcd\"" :actual "(subs \"abcde\" 1 4)" :portability :common}
