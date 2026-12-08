@@ -33,7 +33,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to 0.075 s on a cold run. What sites keep for this is bounded by
   `JOLT_TIERUP_BUDGET_MB` (default 64); a 10,000-fn project keeps about 13 MB.
   A site made before a macro, protocol, type or refer it names is redefined
-  stays interpreted.
+  stays interpreted. The runtime specializer reaches that code too: a hot,
+  monomorphic protocol site in it is recompiled with the impl inlined, as in a
+  namespace loaded from the cache.
 
 - **Compiled namespaces take about a third less memory and load faster.**
   Chez's inspector information, which jolt keeps for the source position of
