@@ -1442,9 +1442,12 @@
                        ((symbol-t? type-sym) (symbol-t-name type-sym))
                        ((jclass? type-sym) (jclass-name type-sym))
                        (else #f))))
-      (if (and tname (> (string-length tname) 0) (char=? (string-ref tname 0) #\[))
-          (and (jolt-array? val) (jclass-name-assignable? tname (na-array-class-name val)))
-          'pass))))
+      (cond ((and tname (> (string-length tname) 0) (char=? (string-ref tname 0) #\[))
+             (and (jolt-array? val) (jclass-name-assignable? tname (na-array-class-name val))))
+            ;; ...and an array is a Cloneable and a Serializable, as on the JVM
+            ;; (class-hierarchy.ss jch-array-supers)
+            ((and tname (jolt-array? val) (jch-isa? (na-array-class-name val) tname)) #t)
+            (else 'pass)))))
 
 ;; instance?'s per-kind memo for an array and a bare (Object.) (records-interop.ss
 ;; set-instance-kind-extra!): a primitive or Object[] array by its kind symbol, a

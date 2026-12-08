@@ -112,6 +112,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Arrays are `Cloneable` and `Serializable`.** Every array, of any element
+  type or dimension, now answers `instance?` and `isa?` for
+  `java.io.Serializable` and `java.lang.Cloneable` as on the JVM, and its class
+  reports `java.lang.Object` as its superclass, those two as its interfaces, and
+  all three as its `supers`. They answered false, nil and empty before.
+
 - **A record or type with a lowercase name has the JVM's class name, and that
   name resolves.** `(defrecord exception-record ...)` in `my-app.core` is the
   class `my_app.core.exception-record` on the JVM: only the namespace is

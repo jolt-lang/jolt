@@ -46,7 +46,10 @@
       (defn miss-object [] (instance? String o))
       (defn miss-bytes [] (instance? String ba))
       (defn miss-longs [] (instance? String la))
-      (defn hit-string [] (instance? String \"x\"))")
+      (defn hit-string [] (instance? String \"x\"))
+      (def gs \"x\")
+      (defn hit-string-var [] (instance? String gs))
+      (defn hit-array-serializable [] (instance? java.io.Serializable ba))")
 
 ;; --- the library check still answers for what it models ----------------------
 (define (ask tn v) (instance-check (jolt-symbol #f tn) v))
@@ -71,6 +74,17 @@
     "[false false false false false false]")
 (is "hits still hit" "[(hit-string) (instance? Object o) (instance? Object ba) (instance? java.util.Map m) (instance? clojure.lang.Counted m)]"
     "[true true true true true]")
+;; --- arrays are Cloneable and Serializable, as on the JVM (JLS 10.8) -----------
+(is "every array kind is a Serializable, a Cloneable and an Object"
+    "(let [as [ba la oa (short-array 1) (int-array 1) (float-array 1) (double-array 1) (char-array 1) (boolean-array 1) (into-array String [\"a\"]) (make-array Long/TYPE 1 1)]] [(every? #(instance? java.io.Serializable %) as) (every? #(instance? Cloneable %) as) (every? #(isa? (class %) java.io.Serializable) as)])"
+    "[true true true]")
+(is "an array class extends Object and implements Cloneable and Serializable"
+    "(pr-str [(.getName (.getSuperclass (class ba))) (mapv #(.getName %) (.getInterfaces (class la))) (count (supers (class oa)))])"
+    "[\"java.lang.Object\" [\"java.lang.Cloneable\" \"java.io.Serializable\"] 3]")
+(is "...and still none of the collection interfaces"
+    "[(instance? java.util.List oa) (instance? clojure.lang.Counted la) (instance? java.lang.Iterable ba)]"
+    "[false false false]")
+
 (ok "a primitive array and a bare Object have a per-kind key"
     (and (instance-kind-key (evv "ba")) (instance-kind-key (evv "la"))
          (instance-kind-key (evv "oa")) (instance-kind-key (evv "o"))))
@@ -105,7 +119,12 @@
     (let* ((f (evv name)) (b (bytes-of (lambda () (jolt-invoke f)))))
       (printf "  ~a: ~a bytes per call\n" name b)
       (ok (string-append name " allocates nothing with a library check registered") (= b 0))))
-  '("miss-long" "miss-map" "miss-file" "miss-object" "miss-bytes" "miss-longs" "hit-string"))
+;; a literal operand is the same object every call: (instance? String "x") costs
+;; what the hit on a var-held string does. The issue's probe read it at 0.15 us
+;; and 52 B only because it was the probe's FIRST row, whose measuring loop ran
+;; its first 10000 iterations on Tier-0 before OSR (any first row does).
+  '("miss-long" "miss-map" "miss-file" "miss-object" "miss-bytes" "miss-longs" "hit-string"
+    "hit-string-var" "hit-array-serializable"))
 
 (printf "instance-miss-test: ~a/~a passed\n" (- total fails) total)
 (exit (if (= fails 0) 0 1))
