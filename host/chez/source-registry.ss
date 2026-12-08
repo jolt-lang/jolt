@@ -1808,15 +1808,21 @@
 ;; thread's site snapshot, which belong to whatever threw last on this thread.
 ;; A capture of ('resolved . recs) was resolved at the throw, because keeping
 ;; its continuation would keep the stack it was thrown from (rt.ss
-;; jolt-stack-overflow!).
+;; jolt-stack-overflow!). A capture of ('elements . vec) is what setStackTrace
+;; installed: elements, not frames, so it has no recs and getStackTrace hands
+;; the elements back as given.
 (define (jolt-throwable-recs v)
   (let ((cap (jolt-thrown-cont (jolt-unwrap-throw v))))
     (cond ((not cap) #f)
           ((eq? (car cap) 'resolved) (cdr cap))
+          ((eq? (car cap) 'elements) #f)
           (else (guard (e (#t #f)) (jolt-continuation-recs/site (car cap) #f (cdr cap)))))))
 (define (jolt-throwable-stack-trace v)
-  (let ((recs (jolt-throwable-recs v)))
-    (if recs (apply jolt-vector (jolt-recs->stack-trace recs)) (jolt-vector))))
+  (let ((cap (jolt-thrown-cont (jolt-unwrap-throw v))))
+    (if (and cap (eq? (car cap) 'elements))
+        (cdr cap)
+        (let ((recs (jolt-throwable-recs v)))
+          (if recs (apply jolt-vector (jolt-recs->stack-trace recs)) (jolt-vector))))))
 ;; printStackTrace's frame lines: the same capture, rendered like a report.
 (define (jolt-throwable-backtrace-string v)
   (let ((recs (jolt-throwable-recs v)))
@@ -1877,6 +1883,7 @@
            (let ((k (jolt-error-continuation raw)))
              (if k (jolt-debug-continuation-rows k (jolt-throw-site)) '())))
           ((eq? (car cap) 'resolved) (jolt-debug-recs->rows (cdr cap) #f))
+          ((eq? (car cap) 'elements) '())
           (else (jolt-debug-continuation-rows (car cap) (cdr cap))))))
 ;; Rows as jolt data: [fn file line [[name value] ...]], nil for what is missing.
 (define (jolt-debug-rows->jolt rows)
@@ -1946,6 +1953,10 @@
         (cons "getFileName"   (lambda (self) (ste-field self 2)))
         (cons "getLineNumber" (lambda (self) (ste-field self 3)))
         (cons "isNativeMethod" (lambda (self) #f))
+        ;; Java 9's: a jolt frame belongs to no module and no named class loader
+        (cons "getModuleName" (lambda (self) jolt-nil))
+        (cons "getModuleVersion" (lambda (self) jolt-nil))
+        (cons "getClassLoaderName" (lambda (self) jolt-nil))
         (cons "toString"      (lambda (self) (ste-string self)))
         (cons "hashCode"      (lambda (self) (equal-hash (jhost-state self))))
         (cons "equals"        (lambda (self o) (and (ste? o) (equal? (jhost-state self) (jhost-state o)))))))

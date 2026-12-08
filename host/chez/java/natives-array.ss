@@ -83,7 +83,7 @@
       (let* ((hit (assoc n na-prim-type-kinds))
              (k (if hit
                     (cdr hit)
-                    (let ((jvm (jch-munge-segments n)))
+                    (let ((jvm (jch-jvm-spelling n)))
                       (if (or (string=? jvm "java.lang.Object") (string=? jvm "Object")) 'object jvm)))))
         (jolt-with-mutex na-name-kind-mu (hashtable-set! na-name-kind-tbl n k))
         k)))

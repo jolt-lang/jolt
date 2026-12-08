@@ -958,7 +958,7 @@
   ;; printer writes. jolt's reader takes either spelling (reader.ss).
   ;; The map part obeys *print-level* / *print-length* like any map — the JVM
   ;; writes #tag then print-map, so a level past the limit is #tag#.
-  (string-append "#" (jch-munge-segments (jrec-tag r))
+  (string-append "#" (jch-jvm-spelling (jrec-tag r))
                  (if (jolt-print-hash?) "#" (with-deeper-print (jrec-field-body r)))))
 (define (jrec-field-body r)
   ;; one "k v" string per entry, joined once: the extension map is unbounded

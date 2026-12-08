@@ -35,7 +35,7 @@
     (for-each
      (lambda (n)
        (when (and (string? n) (class-enum-dotted? n) (not (class-enum-reify? n)))
-         (hashtable-set! seen (jch-munge-segments (or (jch-registered-name n) n)) #t)))
+         (hashtable-set! seen (jch-jvm-spelling (or (jch-registered-name n) n)) #t)))
      (append (class-enum-graph-names)
              (class-enum-keys class-statics-tbl)
              (class-enum-keys class-ctors-tbl)

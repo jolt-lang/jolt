@@ -1507,3 +1507,53 @@
 
 (defn eduction [& args]
   (->Eduction (apply comp (butlast args)) (last args)))
+
+;; bean — a value's JavaBean properties as a read-only map, Clojure's own design:
+;; GETTERS is {property-keyword -> no-arg fn} (jolt.host/bean-getters: a host
+;; class's getX/isX members, plus :class), and a property is read only when it is
+;; looked up or walked, as the reference's proxy reads it, so a getter that
+;; changes state or blocks runs when asked, not when the bean is made. Changing
+;; it (assoc, dissoc, conj) gives a plain map of every property read once.
+;; java.util.Map + MapEquivalence: a map compares equal to it, as to the JVM's
+;; APersistentMap proxy. The type and its factory are private, the JVM's bean
+;; class being an anonymous proxy.
+(deftype BeanMap [getters]
+  clojure.lang.ILookup
+  (valAt [_ k] (when-let [g (get getters k)] (g)))
+  (valAt [_ k d] (if-let [g (get getters k)] (g) d))
+  clojure.lang.Associative
+  (containsKey [_ k] (contains? getters k))
+  (entryAt [_ k] (when-let [g (get getters k)] (clojure.lang.MapEntry/create k (g))))
+  (assoc [this k v] (assoc (into {} (seq this)) k v))
+  clojure.lang.IPersistentMap
+  (without [this k] (dissoc (into {} (seq this)) k))
+  clojure.lang.IPersistentCollection
+  (count [_] (count getters))
+  (cons [this x] (conj (into {} (seq this)) x))
+  (empty [_] {})
+  (equiv [this o] (= (into {} (seq this)) o))
+  clojure.lang.Counted
+  clojure.lang.MapEquivalence
+  java.util.Map
+  (size [_] (count getters))
+  (get [this k] (.valAt this k))
+  clojure.lang.IHashEq
+  (hasheq [this] (hash (into {} (seq this))))
+  clojure.lang.Seqable
+  (seq [_]
+    ((fn step [ks]
+       (lazy-seq
+        (when-let [s (seq ks)]
+          (cons (clojure.lang.MapEntry/create (first s) ((get getters (first s))))
+                (step (rest s))))))
+     (keys getters)))
+  clojure.lang.IFn
+  (invoke [this k] (.valAt this k))
+  (invoke [this k d] (.valAt this k d)))
+(alter-meta! #'BeanMap assoc :private true)
+(alter-meta! #'->BeanMap assoc :private true)
+
+;; A map is its own bean (a documented divergence: the JVM answers the map
+;; class's properties, :empty and :class).
+(defn bean [x]
+  (if (map? x) x (->BeanMap (jolt.host/bean-getters x))))

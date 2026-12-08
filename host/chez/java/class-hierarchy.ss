@@ -91,9 +91,14 @@
               (hashtable-set! t n #t)
               (hashtable-set! t (jch-last-segment n) #t))
             (cons name supers)))
+;; Both spellings map back to NAME: the JVM's (jch-munge-ns-part, a deftype's
+;; class name) and the fully munged one, which is what jolt printed a dashed
+;; type name as before 0.8.35 -- a record literal written then still reads.
 (define (jch-jvm-name-add! t name)
-  (let ((m (jch-munge-segments name)))
-    (unless (string=? m name) (hashtable-set! t m name))))
+  (let ((m (jch-munge-segments name))
+        (j (jch-munge-ns-part name)))
+    (unless (string=? m name) (hashtable-set! t m name))
+    (unless (string=? j name) (hashtable-set! t j name))))
 (define (jch-simple->fqn-add! t name supers)
   (for-each (lambda (n)
               (let ((seg (jch-last-segment n)))
@@ -254,6 +259,26 @@
 ;; (clojure.core-test.x -> clojure.core_test.x).
 (define (jch-munge-segments s)
   (list->string (map (lambda (c) (if (char=? c #\-) #\_ c)) (string->list s))))
+;; The JVM name of a deftype/defrecord class: the namespace munged and the type's
+;; own name as written. deftype names its class (str (namespace-munge *ns*) "."
+;; name), so (defrecord exception-record ...) in clj-commons.slingshot-test is
+;; clj_commons.slingshot_test.exception-record -- the dash in the type name stays.
+;; Munging it too printed a class the JVM's reader cannot find and spelled a
+;; syntax-quoted record name (`exception-record) as a symbol that resolved to
+;; nothing (slingshot's catch by record type).
+(define (jch-munge-ns-part s)
+  (let loop ((i (fx- (string-length s) 1)))
+    (cond ((fx<? i 0) s)
+          ((char=? (string-ref s i) #\.)
+           (string-append (jch-munge-segments (substring s 0 i)) (substring s i (string-length s))))
+          (else (loop (fx- i 1))))))
+;; The spelling a registered class name PRESENTS (getName, print, syntax-quote):
+;; a deftype tag keeps its type name (jch-munge-ns-part), every other class is
+;; munged throughout. chez-deftype-tag-set is records.ss's, read at call time.
+(define (jch-jvm-spelling name)
+  (if (hashtable-ref chez-deftype-tag-set name #f)
+      (jch-munge-ns-part name)
+      (jch-munge-segments name)))
 
 (define (jch-last-segment s)
   (let loop ((i (- (string-length s) 1)))

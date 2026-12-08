@@ -759,6 +759,14 @@
   (or (not (hc-compiling-to-run))
       (string=? target "jolt.host")))
 
+;; The deftype tag a dotted name spells -- the tag itself (my-ns.t.rec-x), the
+;; JVM's class name (my_ns.t.rec-x) or the fully munged one -- else #f.
+(define (hc-deftype-dotted-tag nm)
+  (and (let loop ((i (fx- (string-length nm) 1)))
+         (and (fx>=? i 0) (or (char=? (string-ref nm i) #\.) (loop (fx- i 1)))))
+       (let ((c (if (hashtable-ref chez-deftype-tag-set nm #f) nm (jch-registered-name nm))))
+         (and c (hashtable-ref chez-deftype-tag-set c #f) c))))
+
 (define (hc-resolve-global ctx sym)
   (let* ((nm (symbol-t-name sym))
          (cell (hc-resolve-cell ctx sym)))
@@ -783,6 +791,11 @@
         (cond
           ;; java.util.Map / clojure.lang.Named — a dotted class name.
           ((hc-fq-class-name? nm) (jolt-hash-map hc-kw-kind hc-kw-class hc-kw-name nm))
+          ;; a dotted name that names a deftype/defrecord whatever its case: a
+          ;; lowercase type name has no Capitalized last segment to go by, and
+          ;; `exception-record in a macro is clj_commons.slingshot_test.exception-record
+          ((hc-deftype-dotted-tag nm)
+           => (lambda (dtag) (jolt-hash-map hc-kw-kind hc-kw-class hc-kw-name dtag)))
           ;; a bare Capitalized name that names a registered host class — an
           ;; imported short name (`(:import [java.time ZonedDateTime])` then
           ;; `(. ZonedDateTime parse s)`). Only when otherwise unresolved, so a

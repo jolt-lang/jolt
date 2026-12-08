@@ -382,8 +382,6 @@
 (defn promise [] (atom nil))
 (defn deliver [p v] (reset! p v) p)
 
-(defn bean [x] (if (map? x) x {}))
-
 (defn uri? [x] false)
 
 ;; An EVALUATED set of quoted symbols — a quoted set literal ('#{if ...})

@@ -60,29 +60,60 @@
   ([separator coll] (str-join coll separator)))
 
 ;; The reference dispatches on the match's type: a char, a CharSequence or a
-;; Pattern, anything else "Invalid match arg"; a string match casts its
-;; replacement to CharSequence (nil is a NullPointerException, a number a
-;; ClassCastException), a regex match with a nil replacement dies applying it.
-(defn- check-match [match replacement]
-  (cond
-    (nil? match) (throw (IllegalArgumentException. (str "Invalid match arg: " match)))
-    (or (char? match) (string? match))
-    (cond (nil? replacement) (throw (NullPointerException. "replacement"))
-          (not (or (string? replacement) (char? replacement)))
-          (throw (ClassCastException. (str "class " (.getName (class replacement)) " cannot be cast to class java.lang.CharSequence"))))
-    (and (instance? java.util.regex.Pattern match) (nil? replacement)) (throw (NullPointerException. "replacement"))))
+;; Pattern, anything else "Invalid match arg". replace casts a char match's
+;; replacement to Character (taking a string too, a jolt superset) and a string
+;; match's to CharSequence; replace-first
+;; concatenates either replacement as given (str of nil is ""), though a string
+;; match with a nil replacement still dies on its toString. A regex match takes
+;; a string as the replacement text and calls anything else as a fn of the
+;; match (a map or keyword included), so a char or number is a cast to IFn.
+(defn- cast-error [x to]
+  (ClassCastException. (str "class " (.getName (class x)) " cannot be cast to class " to)))
+
+(defn- invalid-match [match]
+  (IllegalArgumentException. (str "Invalid match arg: " match)))
+
+;; A fn's result is quoted as replacement text, so a nil result is the
+;; reference's NullPointerException, not an empty string.
+(defn- regex-replacement [r]
+  (cond (nil? r) (throw (NullPointerException. "replacement"))
+        (string? r) r
+        (ifn? r) (fn [g] (let [v (r g)]
+                           (if (nil? v) (throw (NullPointerException. "replacement result")) v)))
+        :else (throw (cast-error r "clojure.lang.IFn"))))
 
 (defn replace
   [s match replacement]
   (when-not (nil? s)
-    (check-match match replacement)
-    (str-replace-all match replacement (to-str s))))
+    (let [s (to-str s)]
+      (cond
+        (char? match)
+        (cond (nil? replacement) (throw (NullPointerException. "replacement"))
+              ;; a string replacement too: a documented superset (the JVM casts
+              ;; it to Character; known-divergences.edn :permissive)
+              (or (char? replacement) (string? replacement)) (str-replace-all match replacement s)
+              :else (throw (cast-error replacement "java.lang.Character")))
+        (string? match)
+        (cond (nil? replacement) (throw (NullPointerException. "replacement"))
+              (string? replacement) (str-replace-all match replacement s)
+              :else (throw (cast-error replacement "java.lang.CharSequence")))
+        (instance? java.util.regex.Pattern match)
+        (str-replace-all match (regex-replacement replacement) s)
+        :else (throw (invalid-match match))))))
 
 (defn replace-first
   [s match replacement]
   (when-not (nil? s)
-    (check-match match replacement)
-    (str-replace match replacement (to-str s))))
+    (let [s (to-str s)]
+      (cond
+        (char? match) (str-replace match (str replacement) s)
+        (string? match)
+        (if (nil? replacement)
+          (throw (NullPointerException. "replacement"))
+          (str-replace match (str replacement) s))
+        (instance? java.util.regex.Pattern match)
+        (str-replace match (regex-replacement replacement) s)
+        :else (throw (invalid-match match))))))
 
 (defn reverse
   [s]

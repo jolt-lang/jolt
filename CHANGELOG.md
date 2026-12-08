@@ -88,6 +88,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A record or type with a lowercase name has the JVM's class name, and that
+  name resolves.** `(defrecord exception-record ...)` in `my-app.core` is the
+  class `my_app.core.exception-record` on the JVM: only the namespace is
+  munged. jolt munged the type's name too, and a dotted class name whose last
+  segment wasn't capitalized never resolved, so a macro that syntax-quoted a
+  lowercase record name (slingshot's `(catch exception-record e ...)` in
+  `try+`) failed with "Unable to resolve symbol". The class name now prints,
+  syntax-quotes and resolves as on the JVM, in code, through `resolve` and as a
+  hint. The fully munged spelling jolt printed before still reads back.
+
+- **`Throwable.setStackTrace` exists.** `getStackTrace` returns the elements
+  that were set, including after a rethrow, and a nil array throws
+  `NullPointerException`. slingshot's `throw+` calls it on every throw of a
+  non-throwable value.
+
+- **`bean` reads a host object's properties.** It returned `{}` for anything
+  that wasn't a map. Now it returns each no-arg `getX`/`isX` getter as a key
+  (`:stackTrace`, `:message`, `:className`), plus `:class`, for a
+  StackTraceElement, a Throwable and its subclasses' own getters, and any host
+  object jolt models. As on the JVM, a property is read when it's looked up, a
+  map of the same properties compares equal to the bean, and `assoc` returns a
+  plain map. slingshot's suite now passes in full.
+
+- **`count` works on a `reify` or `proxy` that declares `count`.** It threw
+  "count not supported on this type". A `deftype` already worked.
+
+- **`clojure.string/replace` and `replace-first` dispatch on the match as the
+  JVM does.** A match that isn't a char, string or regex throws "Invalid match
+  arg" instead of returning the input unchanged. With a regex match, a map or
+  keyword replacement is called as a function of the match, and a char or
+  number replacement throws `ClassCastException`. Before, all of them were
+  turned into strings. `replace` casts a string match's replacement to
+  CharSequence and refuses a number for a char match. `replace-first`
+  concatenates either replacement as given.
+
 - **`into` takes zero and one arguments.** `(into)` is `[]` and `(into to)` is
   `to`, as on the JVM; both used to throw an ArityException.
 

@@ -130,7 +130,7 @@
 ;; must print in for the JVM's reader to find the class. Every other name is
 ;; already its JVM spelling (jch-munge-segments is the identity on it). Lookups
 ;; keep asking jclass-name: the registered name is the identity.
-(define (jclass-jvm-name x) (jch-munge-segments (jclass-name x)))
+(define (jclass-jvm-name x) (jch-jvm-spelling (jclass-name x)))
 
 ;; Global interner: class tokens resolve to the same eq? object per name, so
 ;; identity, =, and defmethod table keys are stable. Called by the analyzer for
@@ -266,14 +266,17 @@
 ;; graph. Runs outside the graph's mutex (class-hierarchy.ss), so the
 ;; hsc-mu -> jch-cache-mutex order jolt-class-for takes is never inverted.
 (set! jch-class-registered-hook
+  ;; both spellings the JVM-name table maps back to NAME (jch-jvm-name-add!)
   (lambda (name)
-    (let ((m (jch-munge-segments name)))
-      (unless (string=? m name)
-        (jolt-with-mutex hsc-mu
-          (let ((tok (hashtable-ref jolt-class-for-tbl m #f)))
-            (when (and tok (not (string=? (jclass-name tok) name)))
-              (hashtable-delete! jolt-class-for-tbl m)
-              (set! jolt-class-for-drop-epoch (fx+ jolt-class-for-drop-epoch 1)))))))))
+    (for-each
+     (lambda (m)
+       (unless (string=? m name)
+         (jolt-with-mutex hsc-mu
+           (let ((tok (hashtable-ref jolt-class-for-tbl m #f)))
+             (when (and tok (not (string=? (jclass-name tok) name)))
+               (hashtable-delete! jolt-class-for-tbl m)
+               (set! jolt-class-for-drop-epoch (fx+ jolt-class-for-drop-epoch 1)))))))
+     (list (jch-munge-segments name) (jch-munge-ns-part name)))))
 
 (define (class-key x)
   (cond ((jclass? x) (jclass-name x))
