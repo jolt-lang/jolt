@@ -420,8 +420,9 @@ expect_no_match "--no-trace: no history frames" "$out_nt" 'app\.tail/boom'
 echo "trace smoke: the AOT cache does not share artifacts across trace modes"
 cache="$work/tracecache"
 rm -rf "$cache"
-# cold, tracing OFF: compiles and caches untraced fasls
-run_app app.tail "JOLT_CACHE_DIR=$cache JOLT_TRACE=0" > /dev/null
+# cold, tracing OFF: compiles and caches untraced fasls (on this first miss:
+# JOLT_AOT_TWO_STAGE=0, or there would be no artifact to wrongly serve)
+run_app app.tail "JOLT_CACHE_DIR=$cache JOLT_TRACE=0 JOLT_AOT_TWO_STAGE=0" > /dev/null
 # warm, tracing ON, same cache: must NOT serve the untraced artifacts
 out_flip="$(run_app app.tail "JOLT_CACHE_DIR=$cache")"
 expect_match "tracing on after an untraced run still names the throwing fn" "$out_flip" 'app\.tail/boom (.*src/app/tail\.clj:4)'
@@ -429,7 +430,7 @@ expect_match "...and its caller" "$out_flip" 'app\.tail/-main (.*src/app/tail\.c
 # and the other direction: a traced generation must not be served to an opted-out run
 cache2="$work/tracecache2"
 rm -rf "$cache2"
-run_app app.tail "JOLT_CACHE_DIR=$cache2" > /dev/null
+run_app app.tail "JOLT_CACHE_DIR=$cache2 JOLT_AOT_TWO_STAGE=0" > /dev/null
 out_flip2="$(run_app app.tail "JOLT_CACHE_DIR=$cache2 JOLT_TRACE=0")"
 expect_no_match "JOLT_TRACE=0 after a traced run has no history frames" "$out_flip2" 'app\.tail/boom'
 
