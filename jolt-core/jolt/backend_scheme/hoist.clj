@@ -35,6 +35,11 @@
 ;; The gensym counter deliberately stays shared on the unit: swap! is atomic, and one
 ;; counter per process is what keeps a registered anon-fn name globally unique.
 (def ^:dynamic *cache-cells* nil)
+;; True while compiling a unit already known to run hot: Tier-0's tier-up of a fn
+;; it has run past its threshold (compile-eval.ss ce-compile-fn-form). Such a fn
+;; is a bare top-level form, which emit-top-cells gives no cache cells -- and
+;; without them each of its protocol sites resolves on every call.
+(def ^:dynamic *hot-unit* false)
 
 (def ^:dynamic *const-pool* nil)
 ;; Whether the innermost constant pool is evaluated as the unit loads: opened
@@ -372,7 +377,7 @@
     ;; never a def: the :def cases already wrap their INIT, which is the part
     ;; that repeats. A def's remaining pieces run once.
     (or (not (var-cache?)) (= :def (:op node))) (emit-thunk)
-    (top-form-repeats? node) (emit-with-cells emit-thunk)
+    (or *hot-unit* (top-form-repeats? node)) (emit-with-cells emit-thunk)
     (top-form-has-fn? node) (emit-with-scope false emit-thunk nil)
     :else (emit-thunk)))
 
