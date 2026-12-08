@@ -25,6 +25,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- **Hot code loaded from source runs compiled.** A namespace the AOT cache
+  misses runs on Tier-0, the closure interpreter; a fn that gets hot there is
+  now compiled and swapped in whatever it captures (closures, `letfn`
+  siblings, `lazy-seq` bodies), and a loop that runs long inside one call moves
+  to compiled code at its next `recur`. A 20M-iteration loop went from 1.25 s
+  to 0.075 s on a cold run. What sites keep for this is bounded by
+  `JOLT_TIERUP_BUDGET_MB` (default 64); a 10,000-fn project keeps about 13 MB.
+  A site made before a macro, protocol, type or refer it names is redefined
+  stays interpreted.
+
 - **Compiled namespaces take about a third less memory and load faster.**
   Chez's inspector information, which jolt keeps for the source position of
   every frame, also held an s-expression printed from the expanded code for
@@ -73,6 +83,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   slot no longer ends a fused chain, which takes a three-clause
   bookkeeping `cond->` from 237 ns to 157. `bench/cond_edits.clj`
   measures these shapes.
+
+### Fixed
+
+- **`jolt watch` no longer misses an edit saved just after a scan.** jolt.reload
+  counted a file as changed only when its mtime was later than the last scan's
+  wall-clock time, but the kernel stamps mtimes from a coarser clock that can
+  run a few milliseconds behind. An edit saved in that gap was skipped until
+  the file changed again. A file is now changed when its mtime differs from the
+  one it was last read at.
 
 ## [0.8.34] - 2026-12-06
 

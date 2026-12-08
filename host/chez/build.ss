@@ -797,7 +797,8 @@
 ;; --- runtime manifest (mirrors host/chez/cli.ss's load order) ---------------
 ;; A line is either literal Scheme text to inline, or a tag whose emission the build
 ;; controls: 'prelude (the clojure.core blob, replaced by the shaken core under
-;; tree-shake), 'image + 'compile-eval (the compiler, dropped for a no-eval app).
+;; tree-shake), 'image + 'interp + 'compile-eval (the compiler & Tier-0 interpreter,
+;; dropped for a no-eval app).
 ;; Tagging keeps the splice/drop decisions off fragile substring matching.
 (define bld-runtime-manifest
   (list
@@ -814,6 +815,7 @@
     "(set-chez-ns! \"user\")"
     "(load \"host/chez/host-contract.ss\")"
     'image
+    'interp
     'compile-eval
     "(load \"host/chez/cli-core.ss\")"
     "(load \"host/chez/png.ss\")"
@@ -826,6 +828,7 @@
 (define bld-tagged-loads
   '((prelude . "(load \"host/chez/seed/prelude.ss\")")
     (image . "(load \"host/chez/seed/image.ss\")")
+    (interp . "(load \"host/chez/interp.ss\")")
     (compile-eval . "(load \"host/chez/compile-eval.ss\")")))
 
 ;; A single-line top-level `(load "PATH")` -> PATH, else #f. Only STRING-LITERAL
@@ -1085,8 +1088,8 @@
 
 ;; Inline the runtime manifest, dispatching on the manifest tags. core-strs (the
 ;; shaken clojure.core defs, or #f) replaces the 'prelude blob; drop-compiler? (a
-;; closed AOT app that never compiles from source) omits 'image + 'compile-eval —
-;; the analyzer/back end are dead weight in the binary (~0.8MB).
+;; closed AOT app that never compiles from source) omits 'image + 'interp +
+;; 'compile-eval — the analyzer/back end/interpreter are dead weight in the binary.
 (define (bld-emit-runtime out drop-compiler? core-strs)
   (set! bld-segment-out out)
   (set! bld-segment-pending 0)
@@ -1108,7 +1111,7 @@
                      (begin
                        (bld-inline-line (cdr (assq 'prelude bld-tagged-loads)) out 0)
                        #t)))
-                ((memq entry '(image compile-eval))
+                ((memq entry '(image interp compile-eval))
                  (if drop-compiler?
                      #f
                      (begin

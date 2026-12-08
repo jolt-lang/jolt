@@ -130,6 +130,8 @@
 (define (retire-class-token! tag old-desc) (retire-class-token-hook tag old-desc))
 (define (retire-type-desc! tag old-desc)
   (retire-class-token! tag old-desc)
+  ;; source analyzed before now names the old class (rt.ss jolt-resolve-epoch)
+  (jolt-resolve-epoch-bump!)
   (jolt-with-mutex rec-tbl-mu
     (set! jolt-proto-epoch (fx+ jolt-proto-epoch 1))
     (let ((rtag (retire-desc! old-desc))
@@ -915,7 +917,10 @@
                    (let ((g (hashtable-ref defined-protocols proto-name #f)))
                      (hashtable-set! defined-protocols proto-name (if g (fx+ g 1) 0))
                      g))))
-    (when old-gen (forget-protocol-declarations! proto-name old-gen)))
+    (when old-gen
+      ;; source analyzed before now names the old protocol
+      (jolt-resolve-epoch-bump!)
+      (forget-protocol-declarations! proto-name old-gen)))
   (let ((ns (chez-current-ns)))
     (for-each (lambda (mn)
                 (let ((m (if (symbol-t? mn) (symbol-t-name mn) mn)))

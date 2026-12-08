@@ -368,6 +368,12 @@
 (ok "7c. :default registered nothing on b" (null? (async-chan-alt-takers (jv-nth r7c 2))))
 
 (printf "\nfibers-go-test: ~a checks, ~a failure(s)\n" total fails)
-(if (= fails 0)
+(define t0-census-fails
+  (not (t0-check-punt-census 100
+                             '((unsupported-op . 10)
+                               (direct-linking . 10)
+                               (compile-files . 10))
+                             #f)))
+(if (and (= fails 0) (not t0-census-fails))
     (begin (printf "fibers-go-test: PASS — go on fibers, alts! wait set\n") (exit 0))
     (exit 1))
