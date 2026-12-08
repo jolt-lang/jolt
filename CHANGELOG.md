@@ -88,6 +88,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`defmacro` returns its var, `require :verbose` writes what the JVM writes,
+  and a future's `pop-thread-bindings` without a push throws** (#2173).
+  `(defmacro m [] 1)` evaluated to `nil`; it is now `#'user/m`, as `defn` and
+  `def` already were. `:verbose` printed "Loading x from path" to stderr; it
+  now writes clojure.core's `(clojure.core/load "/clojure/walk")` line for
+  each load to `*out*`, followed by the `in-ns`, `alias` and `refer` lines
+  `load-lib` prints for a libspec. A future starts from the conveyed bindings
+  as a floor, as the JVM's cloned frame does, so `@(future
+  (pop-thread-bindings))` throws IllegalStateException "Pop without matching
+  push" instead of quietly popping the caller's frame. So does a pop on an
+  empty binding stack.
+
 - **A record or type with a lowercase name has the JVM's class name, and that
   name resolves.** `(defrecord exception-record ...)` in `my-app.core` is the
   class `my_app.core.exception-record` on the JVM: only the namespace is
