@@ -1633,11 +1633,11 @@ fi
 # JOLT_PROFILE instruments the whole run and prints the report on stderr at exit:
 # fib(10) is 177 calls, so the fixture's fn row carries that count. The fixture
 # is required, and a first run without the profiler leaves its fasl in the AOT
-# cache (synchronously, so it is there): the profiled run has to compile it
+# cache (synchronously and on its first miss, so it is there): the profiled run has to compile it
 # again with counters instead of loading that.
 profile_cache="$(mktemp -d)"
 profile_roots='{:paths ["test/chez/fixtures"]}'
-JOLT_CACHE_DIR="$profile_cache" JOLT_AOT_ASYNC=0 \
+JOLT_CACHE_DIR="$profile_cache" JOLT_AOT_ASYNC=0 JOLT_AOT_TWO_STAGE=0 \
   $jolt -Sdeps "$profile_roots" run test/chez/fixtures/profile_env_main.clj >/dev/null 2>&1
 profile_env_err="$(JOLT_CACHE_DIR="$profile_cache" JOLT_PROFILE=1 \
   $jolt -Sdeps "$profile_roots" run test/chez/fixtures/profile_env_main.clj 2>&1 >/dev/null)"
@@ -1665,7 +1665,7 @@ fi
 # a fasl of the fixture an earlier plain run left in the AOT cache must not stand
 # in for the debug compile, or the throwing frame has no locals.
 debug_cache="$(mktemp -d)"
-JOLT_CACHE_DIR="$debug_cache" JOLT_AOT_ASYNC=0 \
+JOLT_CACHE_DIR="$debug_cache" JOLT_AOT_ASYNC=0 JOLT_AOT_TWO_STAGE=0 \
   $jolt -Sdeps "$profile_roots" run test/chez/fixtures/debug_env_main.clj >/dev/null 2>&1
 debug_env_out="$(JOLT_CACHE_DIR="$debug_cache" JOLT_PROFILE=debug \
   $jolt -Sdeps "$profile_roots" run test/chez/fixtures/debug_env_main.clj 2>&1)"
