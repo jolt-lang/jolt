@@ -464,6 +464,9 @@
                   ;; alength compiles to it, so an image needs its name
                   (cons "alength" jolt-alength)
                   (cons "get" jolt-get)
+                  ;; a proxy over APersistentMap answers dissoc through its own
+                  ;; without (java/apersistent-map.ss)
+                  (cons "dissoc" jolt-dissoc)
                   (cons "nth" jolt-nth)
                   (cons "sequential?" jolt-sequential?)
                   (cons "seq?" jolt-seq?)

@@ -126,6 +126,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`into` takes zero and one arguments.** `(into)` is `[]` and `(into to)` is
   `to`, as on the JVM; both used to throw an ArityException.
 
+- **`proxy` over `clojure.lang.APersistentMap` is a map.** Such a proxy now
+  inherits what `APersistentMap` itself implements: equality and hashing over
+  `seq`, `conj` through `assoc`, calling it through `valAt`, printing as a map,
+  and the read-only `java.util.Map` methods. `count`, `contains?`, `assoc`,
+  `dissoc`, `conj`, `empty`, `=`, `hash`, `str`, `pr` and `map?` reach the
+  methods the proxy writes, and one it leaves out raises
+  UnsupportedOperationException as on the JVM. Before, only what goes through
+  the proxy's `seq` and `valAt` (`seq`, `get`, `keys`, `reduce-kv`) worked.
+
+- **Destructuring rejects a binding after the rest parameter.** `[a & b c]`
+  used to bind `c` to the first element of the rest, where Clojure throws
+  "Unsupported binding form, only :as can follow & parameter". jolt now throws
+  the same error; `[a & b :as all]` still binds as before.
+
+- **Four small differences from the JVM are gone.** `nth` on a `Matcher`
+  reads its last match's groups, as `.group` does. The `partition-all`
+  transducer takes a double `n` as its long value and refuses a negative one
+  with `Illegal Capacity`. `refer :only` and `require :refer` refuse a set of
+  names instead of ignoring it. A bounded quantifier stacked on another one, as
+  in `#"a{2}{3}"`, is ignored, as Java ignores it.
+
 - **A stale cache entry no longer breaks the recompile that replaces it.** When
   a cached namespace turned out to be built against an older dependency, jolt
   reset the vars it had defined to unbound and recompiled it from source. What
@@ -160,6 +181,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   until the fn was compiled, and a `RuntimeException` quoting Chez's
   `$record-oops` after. It is a `NullPointerException` for `nil` and a
   `ClassCastException` for any other value either way.
+
+- **Radix literals from base 24 up read a trailing `N` as a digit.** jolt
+  dropped a trailing `N` from every `NrDDD` literal as a bigint suffix, so
+  `36rN` failed to read and `36r1N` read as 1 where the JVM reads 59. `N` is
+  digit 23 from base 24 up, and it now stays part of the number there. Below
+  base 24, `2r1010N` still reads as 10.
+
+- **An `#inst` offset can follow a date with no time.** `#inst
+  "2020-01-01-05:00"`, `#inst "2020-01-01Z"` and `#inst "2020Z"` threw
+  `Unrecognized date/time syntax`, because jolt read an offset only after a
+  time. They now read as `clojure.instant` reads them, including `#inst
+  "2020-05:00"`, which is 2020 at offset -05:00 and not May.
 
 ## [0.8.34] - 2026-12-06
 
