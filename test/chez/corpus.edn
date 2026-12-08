@@ -5045,6 +5045,11 @@
   {:suite "host-interop / proven keyword target" :label "^Keyword param hint routes to the direct arm" :expected "['x/y \"y\" \"x\"]" :actual "((fn [^clojure.lang.Keyword k] [(.sym k) (.getName k) (.getNamespace k)]) :x/y)" :portability :common}
   {:suite "host-interop / proven keyword target" :label "call-site ^Keyword tag on a local" :expected "'a/b" :actual "(let [k :a/b] (.sym ^clojure.lang.Keyword k))" :portability :common}
   {:suite "host-interop / proven keyword target" :label "lying ^Keyword hint on .getName throws" :expected :throws :actual "(let [^clojure.lang.Keyword k (identity \"x\")] (.getName k))" :portability :jvm}
+  ;; A wrong receiver fails in the keyword's accessor as the same exception
+  ;; whether the fn is still interpreted or has been compiled (the second row
+  ;; calls it past the tier-up threshold first).
+  {:suite "host-interop / proven keyword target" :label "a nil receiver is a NullPointerException, a symbol a ClassCastException" :expected "[:npe :cce]" :actual "(let [f (fn [^clojure.lang.Keyword k] [(.getName k) (.sym k) (.hashCode k)])] [(try (f nil) (catch NullPointerException _ :npe)) (try (f (quote x/y)) (catch ClassCastException _ :cce))])" :portability :jvm}
+  {:suite "host-interop / proven keyword target" :label "...and once the fn has been compiled" :expected "[:npe :cce]" :actual "(let [f (fn [^clojure.lang.Keyword k] [(.getName k) (.sym k) (.hashCode k)])] (dotimes [_ 2000] (f :a)) [(try (f nil) (catch NullPointerException _ :npe)) (try (f (quote x/y)) (catch ClassCastException _ :cce))])" :portability :jvm}
   ;; (.m sb …) with a proven StringBuilder target (a local bound to
   ;; (StringBuilder.), or a ^StringBuilder hint) emits the accessor inline.
   {:suite "host-interop / proven StringBuilder target" :label "unhinted let-bound builder" :expected "\"ab\"" :actual "(let [sb (StringBuilder.)] (.append sb \"a\") (.append sb \"b\") (.toString sb))" :portability :common}

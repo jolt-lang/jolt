@@ -114,6 +114,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   primitive, had: long, needed: double") where the JVM gives the fn primitive
   parameters: at most four, with no rest parameter.
 
+- **A wrong receiver for a hinted keyword call throws the same exception
+  compiled as interpreted.** `(.getName k)`, `(.sym k)` or `(.hashCode k)` on a
+  `^clojure.lang.Keyword` local holding `nil` threw a `NullPointerException`
+  until the fn was compiled, and a `RuntimeException` quoting Chez's
+  `$record-oops` after. It is a `NullPointerException` for `nil` and a
+  `ClassCastException` for any other value either way.
+
 ## [0.8.34] - 2026-12-06
 
 The zip filesystem, `java.util.Scanner`, `FileChannel.map` and `WatchService`
