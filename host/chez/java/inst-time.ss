@@ -66,6 +66,7 @@
   (define ts (if neg-year (substring ts0 1 (string-length ts0)) ts0))
   (define len (string-length ts))
   (define (fail) (throw-jvm (quote RuntimeException) (string-append "Unrecognized #inst timestamp: " ts0)))
+  (define (colon-at? j) (and (< j len) (char=? (string-ref ts j) #\:)))
   (define (read-year)
     ;; >=4 digits up to a non-digit; java.time uses min-4 but allows more.
     (let loop ((j 0) (acc 0) (n 0))
@@ -75,11 +76,14 @@
   (let* ((yr (or (read-year) (fail)))
          (year (if neg-year (- (car yr)) (car yr)))
          (i (cdr yr)) (month 1) (day 1) (hh 0) (mm 0) (ss 0) (frac-ms 0) (off-s 0))
-    ;; -MM
-    (when (and (< i len) (char=? (string-ref ts i) #\-) (digits-at ts (+ i 1) 2))
+    ;; -MM, then -dd. A '-' with two digits and a ':' after them is a -hh:mm
+    ;; offset, not a field: clojure.instant's regex backtracks to read
+    ;; "2020-05:00" as 2020 at -05:00, and no field is ever followed by ':'.
+    (when (and (< i len) (char=? (string-ref ts i) #\-) (digits-at ts (+ i 1) 2)
+               (not (colon-at? (+ i 3))))
       (set! month (digits-at ts (+ i 1) 2)) (set! i (+ i 3)))
-    ;; -dd
-    (when (and (< i len) (char=? (string-ref ts i) #\-) (digits-at ts (+ i 1) 2))
+    (when (and (< i len) (char=? (string-ref ts i) #\-) (digits-at ts (+ i 1) 2)
+               (not (colon-at? (+ i 3))))
       (set! day (digits-at ts (+ i 1) 2)) (set! i (+ i 3)))
     ;; Thh
     (when (and (< i len) (or (char=? (string-ref ts i) #\T) (char=? (string-ref ts i) #\t))
