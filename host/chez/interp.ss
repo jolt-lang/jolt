@@ -460,7 +460,9 @@
           (mutable sw-slot) (mutable sw-used)
           (mutable callsites) (mutable fn-classes)
           (mutable known-procs) (mutable cur-line) (mutable node-line)
-          (mutable fn-def-site) (mutable fn-ln-site-ln) (mutable fn-ln-site))
+          (mutable fn-def-site) (mutable fn-ln-site-ln) (mutable fn-ln-site)
+          ;; inside some fn's body: a literal there is not its form's outermost
+          (mutable in-fn?))
   ;; A compile starts from the top-level inputs below; every other field is
   ;; per-scope state the compile fills in as it descends, so it starts empty.
   (protocol
@@ -475,7 +477,8 @@
              #f #f                      ; sw-slot sw-used
              #f '()                     ; callsites fn-classes
              '() #f #f                  ; known-procs cur-line node-line
-             #f #f #f))))               ; fn-def-site fn-ln-site-ln fn-ln-site
+             #f #f #f                   ; fn-def-site fn-ln-site-ln fn-ln-site
+             #f))))                     ; in-fn?
   (nongenerative jolt-t0-cctx-v9))
 
 (define-record-type t0-recur-target
@@ -1496,8 +1499,10 @@
           (mutable packed) (mutable size)
           file ns def-name renv rdef lbase free-names boxed once? self shared?
           epoch                         ; jolt-resolve-epoch when the site was made
-          dyn)                          ; t0-site-dyn when the site was made
-  (nongenerative jolt-t0-tier-v5))
+          dyn                           ; t0-site-dyn when the site was made
+          owner)                        ; its fn registry name when it can own
+                                        ; protocol sites the specializer counts, else #f
+  (nongenerative jolt-t0-tier-v6))
 
 ;; The dynamic bindings the compiler reads, as they were when a site was made:
 ;; its source was analyzed under them, and a tier-up analyzes it again under the
@@ -1734,7 +1739,7 @@
 ;; when the fn is its direct init (emitted as that def emits it), else the
 ;; source's namespace and #f. BOXED: the :letrec captures, by caps index, or #f.
 ;; SELF: the fn's own name when it escapes as a value (t0-fn-uses-self?).
-(define (t0-make-tier node ns def-name free-names boxed once? self)
+(define (t0-make-tier node ns def-name free-names boxed once? self owner)
   (let ((form (t0-ir-get node t0-kw-src-form))
         (reenv (t0-ir-get node t0-kw-reenv))
         (nc (pvec-count free-names)))
@@ -1755,7 +1760,8 @@
                                     (unbox fbox) ns def-name (t0-intern-renv reenv)
                                     (t0-ir-get reenv t0-kw-def-name*) (t0-ir-get reenv t0-kw-line-base)
                                     free-names boxed once? self (and (fxzero? nc) (not self))
-                                    jolt-resolve-epoch (t0-site-dyn))))
+                                    jolt-resolve-epoch (t0-site-dyn)
+                                    (and (not self) owner))))
            (jolt-with-mutex t0-tierup-mu
              (set! t0-retained (+ t0-retained size)))
            (t0-tier-guardian tier)
@@ -1883,7 +1889,7 @@
                            (parameterize ((hc-expansion-replay (make-eq-hashtable)))
                              (let ((v (cmp (t0-tier-source tier) (t0-tier-ns tier) (t0-tier-def-name tier)
                                            (t0-tier-reenv tier) (t0-tier-locals tier) #f
-                                           (t0-tier-dyn tier))))
+                                           (t0-tier-dyn tier) (t0-tier-owner tier))))
                                (and (procedure? v) v))))))))
            (p (and maker
                    (if (t0-tier-shared? tier)
@@ -2093,6 +2099,7 @@
                                           (t0-ir-get reenv t0-kw-line-base)
                                           (apply jolt-vector (append (car outer) own))
                                           #f #f #f #f jolt-resolve-epoch (t0-site-dyn)
+                                          #f    ; owner: a loop's code replaces no impl
                                           (list->vector (cdr outer)) base (length own)
                                           (t0-cctx-fn-frame cctx) (t0-cctx-fn-rec cctx))))
                   (jolt-with-mutex t0-tierup-mu
@@ -5320,7 +5327,9 @@
            (prev-def-site (t0-cctx-fn-def-site cctx))
            (prev-ln-ln (t0-cctx-fn-ln-site-ln cctx))
            (prev-ln-site (t0-cctx-fn-ln-site cctx))
+           (prev-in-fn (t0-cctx-in-fn? cctx))
            (_ (begin
+                (t0-cctx-in-fn?-set! cctx #t)
                 ;; Analyzer never stamps :eval-site inside a :fn body (:here is :fn).
                 (t0-cctx-armed-set! cctx #f)
                 (t0-cctx-fn-site-set! cctx fn-site)
@@ -5359,7 +5368,8 @@
                 (t0-cctx-cur-line-set! cctx prev-line)
                 (t0-cctx-fn-def-site-set! cctx prev-def-site)
                 (t0-cctx-fn-ln-site-ln-set! cctx prev-ln-ln)
-                (t0-cctx-fn-ln-site-set! cctx prev-ln-site)))
+                (t0-cctx-fn-ln-site-set! cctx prev-ln-site)
+                (t0-cctx-in-fn?-set! cctx prev-in-fn)))
            ;; compiled once hot (t0-tierup!)
            (tier (let ((def? (and def-init? fn-def-fqn #t))
                        (boxed (let ((v (make-vector nc #f)))
@@ -5376,7 +5386,12 @@
                                        (if (string? sn) sn (t0-cctx-ns cctx))))
                                  (and def? (cdr fn-def-fqn))
                                  free-names boxed once?
-                                 (and uses-self? (t0-fn-uses-self? arities fn-name #t) fn-name)))))
+                                 (and uses-self? (t0-fn-uses-self? arities fn-name #t) fn-name)
+                                 ;; the specializer's owner rule (lambda.clj
+                                 ;; psite-owner-for): a form's outermost literal,
+                                 ;; closed over nothing, not a def's own init
+                                 (and fnsrc-nm (not prev-in-fn) (fxzero? nc) (not def-init?)
+                                      fnsrc-nm)))))
            (specs (if tier (map (lambda (a) (t0-heat-arity tier a)) specs) specs))
            (_ (when (and tier (not once?) (or self-slot (not (t0-tier-self tier))))
                 (for-each (lambda (c)

@@ -1672,6 +1672,11 @@
 ;; name: a Tier-0 closure shares the interpreter's code, and its frames are named
 ;; by the t0-frame-site it keeps live (interp.ss sets this). #f otherwise.
 (define jolt-proc-frame-name-hook (lambda (p) #f))
+;; The name a procedure answers to in the fn registry (fn-form-registry.ss) and in
+;; its frames: its code's name, or a Tier-0 closure's, whose code is the
+;; interpreter's ("arity-wrapper-apply") and whose name its spec carries.
+(define (jolt-proc-registry-name p)
+  (or (jolt-proc-frame-name-hook p) (sa-procedure-code-name p)))
 ;; A protocol method's impls by procedure name: "jfn$ns/$n" -> the method vars
 ;; ("ns/m") it implements. A call site registers the protocol fn as its callee,
 ;; but the frame that runs is the impl's (a deftype's, a defrecord's, a reify's or
@@ -1695,7 +1700,7 @@
                             (hashtable-ref chez-protocol-methods-tbl fqn #f))))
            (nm (and decl (equal? (car decl) proto)
                     (guard (e (#t #f))
-                      (or (jolt-proc-frame-name-hook fn) (sa-procedure-code-name fn))))))
+                      (jolt-proc-registry-name fn)))))
       (when (string? nm)
         (jolt-with-mutex jolt-proto-impl-mu
           (let ((cur (hashtable-ref jolt-proto-impl-names nm '())))

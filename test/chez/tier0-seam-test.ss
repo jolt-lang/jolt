@@ -296,5 +296,27 @@
   (ok "ltv: its value is still the one load-time value"
       (eq? (ev "(first (t0-mk-ltv 1))") (ev "(first (t0-mk-ltv 2))"))))
 
+;; --- the specializer reaches code Tier-0 ran -------------------------------------
+;; A deftype method Tier-0 made tiers up counting its protocol sites under its
+;; own registry name, so the specializer recompiles it from the source its
+;; tier-up registered and installs it where the Tier-0 closure was. Its guard
+;; still takes another type's impl.
+(set-guarded-inline-flag! #t)
+(set-specialize-flag! #t)
+(ev "(defprotocol SpIn (sp-in [x]))")
+(ev "(deftype SpB [v] SpIn (sp-in [_] v))")
+(ev "(deftype SpC [v] SpIn (sp-in [_] (* 2 v)))")
+(ev "(defprotocol SpOut (sp-out [x]))")
+(ev "(deftype SpA [b] SpOut (sp-out [_] (sp-in b)))")
+(ev "(def sp-a (->SpA (->SpB 7)))")
+(let ((before (hashtable-size spec-proc-owner)))
+  (ev "(dotimes [_ 200000] (sp-out sp-a))")
+  (ok (format "spec: a Tier-0 deftype method is recompiled (~a owner(s))"
+              (- (hashtable-size spec-proc-owner) before))
+      (> (hashtable-size spec-proc-owner) before))
+  (ok "spec: the recompiled method answers as before" (equal? 7 (ev "(sp-out sp-a)")))
+  (ok "spec: its guard takes another type's impl" (equal? 14 (ev "(sp-out (->SpA (->SpC 7)))"))))
+(set-specialize-flag! #f)
+
 (printf "tier0-seam: ~a checks, ~a failure(s)\n" total fails)
 (exit (if (= fails 0) 0 1))
