@@ -616,6 +616,24 @@
           (if s s jolt-nil))
         (jolt-matcher-no-match))))
 (define (jolt-matcher-group-count m) (irregex-num-submatches (matcher-t-irx m)))
+;; RT.nth reads a Matcher as its last match: (nth m i) is (.group m i), with
+;; .group's own errors ("No match found", "No group 3"). With notFound, an index
+;; past the pattern's last group answers notFound, and so does a negative one,
+;; which RT.nthFrom tests before it looks at the type.
+(define %rx-nth jolt-nth)
+(set! jolt-nth
+  (case-lambda
+    ((coll i) (if (matcher-t? coll)
+                  (begin (jolt-nth-nil-idx! i) (jolt-matcher-group coll (->idx i)))
+                  (%rx-nth coll i)))
+    ((coll i d) (if (matcher-t? coll)
+                    (begin
+                      (jolt-nth-nil-idx! i)
+                      (let ((i (->idx i)))
+                        (if (and (fixnum? i) (fx>=? i 0) (fx<=? i (jolt-matcher-group-count coll)))
+                            (jolt-matcher-group coll i)
+                            d)))
+                    (%rx-nth coll i d)))))
 ;; The submatch index a Matcher group argument names: a String is a group NAME
 ;; (name-only, as on the JVM: an unknown one is IllegalArgumentException even
 ;; when it looks like a number, and nil is the NPE Objects.requireNonNull

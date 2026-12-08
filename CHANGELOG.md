@@ -140,6 +140,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "Unsupported binding form, only :as can follow & parameter". jolt now throws
   the same error; `[a & b :as all]` still binds as before.
 
+- **Four small differences from the JVM are gone.** `nth` on a `Matcher`
+  reads its last match's groups, as `.group` does. The `partition-all`
+  transducer takes a double `n` as its long value and refuses a negative one
+  with `Illegal Capacity`. `refer :only` and `require :refer` refuse a set of
+  names instead of ignoring it. A bounded quantifier stacked on another one, as
+  in `#"a{2}{3}"`, is ignored, as Java ignores it.
+
 - **A stale cache entry no longer breaks the recompile that replaces it.** When
   a cached namespace turned out to be built against an older dependency, jolt
   reset the vars it had defined to unbound and recompiled it from source. What
