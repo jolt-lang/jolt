@@ -67,11 +67,14 @@
 ;; one that does (register-class-arm-checked!), which also covers its
 ;; value-host-tags half since that reuses the predicate, and the runtime's own
 ;; arms are held to it by class-arms-claiming-fast-types below.
+;; The scalars, collections and seqs among them are also never handed to a
+;; library's instance check (records-interop.ss library-instance-exempt?).
+(define (class-fast-value? x)
+  (or (jolt-nil? x) (boolean? x) (number? x) (string? x) (keyword? x)
+      (symbol-t? x) (char? x) (pvec? x) (pmap? x) (pset? x) (cseq? x)
+      (empty-list-t? x) (jolt-lazyseq? x)))
 (define (class-fast-name x)
-  (cond ((or (jolt-nil? x) (boolean? x) (number? x) (string? x) (keyword? x)
-             (symbol-t? x) (char? x) (pvec? x) (pmap? x) (pset? x) (cseq? x)
-             (empty-list-t? x) (jolt-lazyseq? x))
-         (jolt-class-base x))
+  (cond ((class-fast-value? x) (jolt-class-base x))
         ((jrec? x) (jrec-tag x))
         ((and (jreify? x) (not (jreify-delegate x)))
          (or (reify-class-name x) "clojure.lang.IObj$reify__0"))
@@ -102,7 +105,8 @@
           (probe-if-available (lambda () (jolt-ref-new 0)))
           (probe-if-available (lambda () (make-jvol 0)))
           (probe-if-available (lambda () (jolt-var "clojure.core" "*ns*")))
-          (ref-kind-extra-probes)))
+          (ref-kind-extra-probes)
+          (instance-kind-extra-probes)))
 
 ;; ---- seq flavor -> JVM class --------------------------------------------------
 ;; The one place the sk-* tags a cseq cell carries (seq.ss) become clojure.lang.*

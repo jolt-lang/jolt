@@ -25,6 +25,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- **An `instance?` miss stays cheap once a library registers an instance
+  check.** Loading `jolt.socket`, `jolt.time` or core.async registers a library
+  instance check, and every `instance?` miss then called into it and skipped
+  the call site's cache: `(instance? String 1)` cost ~0.4 µs and 32 B instead
+  of ~0.01 µs. A library can't make a number, string, collection, seq, array or
+  bare `Object` an instance of its classes, so those are no longer handed to
+  library checks, and the site caches their answer again. Arrays and a bare
+  `(Object.)` now also have a per-kind memo key, so a miss on one no longer
+  walks every instance arm: ~0.65-0.94 µs and 128 B down to ~0.08 µs and 0 B
+  (#2175).
+
+- **`^:const` values are inlined.** As on the JVM, a reference to a `^:const`
+  var holding a number, character, string, keyword, boolean or nil compiles to
+  the value itself, so `(= CR x)` takes the same typed fast path as `(= 13 x)`
+  (a byte scan was ~25% slower). Altering such a var's root, or binding a
+  dynamic one, no longer reaches code compiled before, matching the JVM. A namespace holding one
+  counts as compile-time relevant to the AOT cache, so its consumers recompile
+  when the value changes (#2176).
+
+- **`aget` on an unhinted array is about twice as fast.** An untyped
+  `(aget a i)` on a byte or long array at an in-range index is read in
+  `nth`'s array arm instead of through three more calls; a 115-byte scan
+  without a `^bytes` hint went from ~2.1x the hinted scan to ~1.25x (#2177).
+
 - **Hot code loaded from source runs compiled.** A namespace the AOT cache
   misses runs on Tier-0, the closure interpreter; a fn that gets hot there is
   now compiled and swapped in whatever it captures (closures, `letfn`
