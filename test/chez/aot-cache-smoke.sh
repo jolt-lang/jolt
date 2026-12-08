@@ -20,6 +20,9 @@ root="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
 cd "$root"
 
 jolt="bin/jolt"
+# A miss runs on Tier-0 and tees the compiled path's Scheme into the artifact,
+# so cases (a)-(ak) see the same cold->warm behavior; Phase 9 below covers the
+# Tier-0 edge cases.
 cache="$(mktemp -d)"
 tmp="$(mktemp -d)"
 mkdir -p "$tmp/src/mylib"
@@ -1323,6 +1326,266 @@ rm -rf "$al"
 
 # Phase 4 (cold-vs-warm speedup) lives in aot-cache-perf.sh — a timing
 # measurement doesn't belong in this deterministic correctness gate.
+
+# --- Phase 9: Tier-0 cache admission & edge cases -----------------------------
+# A miss runs its forms on Tier-0 while the
+# Scheme the compiled path would have run is teed into the artifact, so it
+# publishes on the run that missed and the next run hits:
+#   (t0-a) lifecycle + indistinguishability across uncached / miss / warm .so
+#          hit (results, var meta, protocol/record identity,
+#          load-order side effects = 1, error reports)
+#   (t0-b) namespace load throwing part-way admits nothing
+#   (t0-c) corrupt .so heals on the next run
+#   (t0-d) source edited after a hit misses, republishes, then hits
+#   (t0-e) :reload and :reload-all bypass the cache and see edits
+#   (t0-f) concurrent processes racing on one miss all succeed, then hit
+#   (t0-g) namespace with FFI forms (permanently punting on Tier-0) caches & hits
+#   (t0-h) dependency narrowing survives Tier-0 misses: an inert body edit to a
+#          dep misses only the dep; a macro edit misses its consumer too
+#   (t0-i) a miss on a read-only cache runs on Tier-0 alone (no tee)
+t0_root="$(mktemp -d)"
+# t0_run DIR LIB PROG [env...]: one jolt run against DIR's cache with JOLT_DEBUG
+# so the [jolt.aot] hit/miss lines land in the output.
+t0_run() {
+  _d="$1"; _lib="$2"; _prog="$3"; shift 3
+  env JOLT_AOT_CACHE=1 JOLT_AOT_ASYNC=0 JOLT_CACHE_DIR="$_d/cache" \
+    JOLT_QUIET=1 JOLT_DEBUG=1 "$@" "$jolt" -e "
+    (require 'jolt.deps) (jolt.deps/add-deps {:deps {'$_lib/$_lib {:local/root \"$_d\"}}})
+    $_prog" 2>&1
+}
+t0_count() { find "$1/cache" -name "$2" | wc -l | tr -d ' '; }
+
+# (t0-a) Lifecycle + full semantic indistinguishability
+t0a="$t0_root/t0a"; mkdir -p "$t0a/src/t0a" "$t0a/cache"
+printf '{:paths ["src"]}\n' > "$t0a/deps.edn"
+cat > "$t0a/src/t0a/core.clj" <<'CLJ'
+(ns t0a.core)
+(def side-effects (atom 0))
+(swap! side-effects inc)
+(defprotocol PTag (tag-of [this]))
+(defrecord Box [v] PTag (tag-of [this] [:box v]))
+(defn ^{:doc "adds one" :custom-k :yes} add1 [x] (+ x 1))
+(defn boom [x] (+ 1 (throw (ex-info "t0a-boom" {:x x}))))
+(defn probe []
+(let [b (->Box (add1 41))
+      m (meta #'add1)
+      err (try (boom 9)
+               (catch Exception e
+                 [(ex-message e) (ex-data e)]))]
+  {:val (tag-of b)
+   :rec (record? b)
+   :inst (instance? Box b)
+   :sat (satisfies? PTag b)
+   :se @side-effects
+   :doc (:doc m)
+   :args (:arglists m)
+   :file (:file m)
+   :line (:line m)
+   :custom (:custom-k m)
+   :err err}))
+CLJ
+t0a_prog="(require 't0a.core) (prn (t0a.core/probe))"
+t0a_ref_t0="$(t0_run "$t0a" t0a "$t0a_prog" JOLT_AOT_CACHE=0 | tail -1)"
+t0a_r1_all="$(t0_run "$t0a" t0a "$t0a_prog")"
+t0a_r1="$(printf '%s\n' "$t0a_r1_all" | tail -1)"
+t0a_r1_so="$(t0_count "$t0a" 't0a.core-*.so')"
+t0a_r2_all="$(t0_run "$t0a" t0a "$t0a_prog")"
+t0a_r2="$(printf '%s\n' "$t0a_r2_all" | tail -1)"
+if [ "$t0a_r1" = "$t0a_ref_t0" ] && [ "$t0a_r2" = "$t0a_ref_t0" ] \
+   && [ "$t0a_r1_so" -ge 1 ] \
+   && printf '%s\n' "$t0a_r1_all" | grep -q 'miss t0a.core' \
+   && printf '%s\n' "$t0a_r2_all" | grep -q 'hit t0a.core'; then
+  echo "PASS: (t0-a) Tier-0 miss publishes; parity uncached == miss == warm (compiled) hit"; pass=$((pass+1)); : > "$errlog"
+else
+  echo "FAIL: (t0-a) r1_so=$t0a_r1_so hit=$(printf '%s\n' "$t0a_r2_all" | grep -c 'hit t0a.core')"
+  echo "  t0=$t0a_ref_t0"
+  echo "  r1=$t0a_r1"
+  echo "  r2=$t0a_r2"
+  fails=$((fails+1)); show_stderr
+fi
+
+# (t0-b) Namespace whose load throws part-way admits nothing
+t0b="$t0_root/t0b"; mkdir -p "$t0b/src/t0b" "$t0b/cache"
+printf '{:paths ["src"]}\n' > "$t0b/deps.edn"
+cat > "$t0b/src/t0b/bad.clj" <<'CLJ'
+(ns t0b.bad)
+(def before-throw 1)
+(throw (ex-info "partial-load-fail" {:step :mid}))
+(def after-throw 2)
+CLJ
+t0b_out="$(t0_run "$t0b" t0b "(require 't0b.bad)" || true)"
+t0b_n="$(t0_count "$t0b" 't0b.bad-*')"
+if printf '%s\n' "$t0b_out" | grep -q 'partial-load-fail' && [ "$t0b_n" -eq 0 ]; then
+  echo "PASS: (t0-b) throwing namespace admits nothing"; pass=$((pass+1)); : > "$errlog"
+else
+  echo "FAIL: (t0-b) files after miss=$t0b_n (want 0)"; fails=$((fails+1)); show_stderr
+fi
+
+# (t0-c) Corrupt .so heals
+t0c="$t0_root/t0c"; mkdir -p "$t0c/src/t0c" "$t0c/cache"
+printf '{:paths ["src"]}\n' > "$t0c/deps.edn"
+printf '(ns t0c.core)\n(defn v [] 77)\n' > "$t0c/src/t0c/core.clj"
+t0c_prog="(require 't0c.core) (println (t0c.core/v))"
+t0_run "$t0c" t0c "$t0c_prog" >/dev/null
+t0c_so="$(find "$t0c/cache" -name 't0c.core-*.so' | head -1)"
+[ -n "$t0c_so" ] && printf 'GARBAGE-SO' > "$t0c_so"
+t0c_rec="$(t0_run "$t0c" t0c "$t0c_prog")"
+t0c_heal="$(t0_run "$t0c" t0c "$t0c_prog")"
+if [ -n "$t0c_so" ] \
+   && printf '%s\n' "$t0c_rec" | grep -q '^77$' && printf '%s\n' "$t0c_rec" | grep -q 'corrupt cache for t0c.core' \
+   && printf '%s\n' "$t0c_heal" | grep -q '^77$' && printf '%s\n' "$t0c_heal" | grep -q 'hit t0c.core'; then
+  echo "PASS: (t0-c) corrupt .so heals on the next run"; pass=$((pass+1)); : > "$errlog"
+else
+  echo "FAIL: (t0-c) so='$t0c_so' heal_hit=$(printf '%s\n' "$t0c_heal" | grep -c 'hit t0c.core')"
+  fails=$((fails+1)); show_stderr
+fi
+
+# (t0-d) Source edited after a hit
+t0d="$t0_root/t0d"; mkdir -p "$t0d/src/t0d" "$t0d/cache"
+printf '{:paths ["src"]}\n' > "$t0d/deps.edn"
+printf '(ns t0d.core)\n(defn v [] :v1)\n' > "$t0d/src/t0d/core.clj"
+t0d_prog="(require 't0d.core) (println (t0d.core/v))"
+t0d_1="$(t0_run "$t0d" t0d "$t0d_prog")"
+t0d_2="$(t0_run "$t0d" t0d "$t0d_prog")"
+sleep 1
+printf '(ns t0d.core)\n(defn v [] :v2)\n' > "$t0d/src/t0d/core.clj"
+t0d_3="$(t0_run "$t0d" t0d "$t0d_prog")"
+t0d_4="$(t0_run "$t0d" t0d "$t0d_prog")"
+if printf '%s\n' "$t0d_1" | grep -q '^:v1$' \
+   && printf '%s\n' "$t0d_2" | grep -q '^:v1$' && printf '%s\n' "$t0d_2" | grep -q 'hit t0d.core' \
+   && printf '%s\n' "$t0d_3" | grep -q '^:v2$' && printf '%s\n' "$t0d_3" | grep -q 'miss t0d.core' \
+   && printf '%s\n' "$t0d_4" | grep -q '^:v2$' && printf '%s\n' "$t0d_4" | grep -q 'hit t0d.core'; then
+  echo "PASS: (t0-d) source edit after a hit misses, republishes and hits"; pass=$((pass+1)); : > "$errlog"
+else
+  echo "FAIL: (t0-d) r3_miss=$(printf '%s\n' "$t0d_3" | grep -c 'miss t0d.core') r4_hit=$(printf '%s\n' "$t0d_4" | grep -c 'hit t0d.core')"; fails=$((fails+1)); show_stderr
+fi
+
+# (t0-e) :reload and :reload-all bypass the cache and see edits
+t0e="$t0_root/t0e"; mkdir -p "$t0e/src/t0e" "$t0e/cache"
+printf '{:paths ["src"]}\n' > "$t0e/deps.edn"
+printf '(ns t0e.dep)\n(defn d [] 1)\n' > "$t0e/src/t0e/dep.clj"
+printf '(ns t0e.top (:require [t0e.dep :as d]))\n(defn t [] (+ 10 (d/d)))\n' > "$t0e/src/t0e/top.clj"
+t0e_out1="$(t0_run "$t0e" t0e "(require 't0e.top :reload-all) (println (t0e.top/t))" JOLT_DEBUG= 2>>"$errlog" | tail -1)"
+t0e_files1="$(t0_count "$t0e" 't0e.*')"
+t0_run "$t0e" t0e "(require 't0e.top)" >/dev/null
+t0e_out2="$(t0_run "$t0e" t0e "
+  (require 't0e.top)
+  (let [a (t0e.top/t)]
+    (spit \"$t0e/src/t0e/dep.clj\" \"(ns t0e.dep)\n(defn d [] 2)\n\")
+    (spit \"$t0e/src/t0e/top.clj\" \"(ns t0e.top (:require [t0e.dep :as d]))\n(defn t [] (+ 20 (d/d)))\n\")
+    (require 't0e.top :reload)
+    (let [b (t0e.top/t)]
+      (require 't0e.top :reload-all)
+      (println a b (t0e.top/t))))" JOLT_DEBUG= 2>>"$errlog" | tail -1)"
+if [ "$t0e_out1" = "11" ] && [ "$t0e_files1" -eq 0 ] && [ "$t0e_out2" = "11 21 22" ]; then
+  echo "PASS: (t0-e) :reload and :reload-all bypass the cache and reflect edits"; pass=$((pass+1)); : > "$errlog"
+else
+  echo "FAIL: (t0-e) out1='$t0e_out1' files1=$t0e_files1 out2='$t0e_out2' (want '11', 0, '11 21 22')"; fails=$((fails+1)); show_stderr
+fi
+
+# (t0-f) Concurrent processes racing on one miss
+t0f="$t0_root/t0f"; mkdir -p "$t0f/src/t0f" "$t0f/cache"
+printf '{:paths ["src"]}\n' > "$t0f/deps.edn"
+printf '(ns t0f.core)\n(defn answer [] 42)\n' > "$t0f/src/t0f/core.clj"
+t0f_prog="(require 't0f.core) (println (t0f.core/answer))"
+t0f_ok=1
+pids=""
+for w in 1 2 3 4; do
+  ( t0_run "$t0f" t0f "$t0f_prog" JOLT_DEBUG= >"$t0f/w_$w.out" 2>&1 ) &
+  pids="$pids $!"
+done
+for p in $pids; do wait "$p" || t0f_ok=0; done
+for w in 1 2 3 4; do
+  [ "$(tail -1 "$t0f/w_$w.out" 2>/dev/null)" = "42" ] || t0f_ok=0
+done
+t0f_hit="$(t0_run "$t0f" t0f "$t0f_prog")"
+if [ "$t0f_ok" = 1 ] && printf '%s\n' "$t0f_hit" | grep -q '^42$' && printf '%s\n' "$t0f_hit" | grep -q 'hit t0f.core'; then
+  echo "PASS: (t0-f) concurrent processes racing on one miss all succeed and then hit"; pass=$((pass+1)); : > "$errlog"
+else
+  echo "FAIL: (t0-f) ok=$t0f_ok hit=$(printf '%s\n' "$t0f_hit" | grep -c 'hit t0f.core')"; fails=$((fails+1)); show_stderr
+fi
+
+# (t0-g) Namespace mixing Tier-0 forms and FFI forms (permanently punting)
+t0g="$t0_root/t0g"; mkdir -p "$t0g/src/t0g" "$t0g/cache"
+printf '{:paths ["src"]}\n' > "$t0g/deps.edn"
+cat > "$t0g/src/t0g/core.clj" <<'CLJ'
+(ns t0g.core (:require [jolt.ffi :as ffi]))
+(ffi/defcfn c-abs "abs" [:int] :int)
+(defn compute [x] (+ (c-abs x) 2))
+CLJ
+t0g_prog="(require 't0g.core) (println (t0g.core/compute -40))"
+t0g_1="$(t0_run "$t0g" t0g "$t0g_prog")"
+t0g_1_so="$(t0_count "$t0g" 't0g.core-*.so')"
+t0g_2="$(t0_run "$t0g" t0g "$t0g_prog")"
+if printf '%s\n' "$t0g_1" | grep -q '^42$' && printf '%s\n' "$t0g_1" | grep -q 'miss t0g.core' && [ "$t0g_1_so" -ge 1 ] \
+   && printf '%s\n' "$t0g_2" | grep -q '^42$' && printf '%s\n' "$t0g_2" | grep -q 'hit t0g.core'; then
+  echo "PASS: (t0-g) namespace with FFI forms caches via Tier-0 + compiler punt and hits .so"; pass=$((pass+1)); : > "$errlog"
+else
+  echo "FAIL: (t0-g) r1_so=$t0g_1_so r2_hit=$(printf '%s\n' "$t0g_2" | grep -c 'hit t0g.core')"
+  fails=$((fails+1)); show_stderr
+fi
+
+# (t0-h) Dependency narrowing survives Tier-0 misses. An inert dep's body edit
+# (no macro/record/protocol, same var names) misses the dep alone; its
+# consumer keeps its key and hits. A dep that defines a macro is not inert,
+# so editing it misses the consumer as well.
+t0h="$t0_root/t0h"; mkdir -p "$t0h/src/t0h" "$t0h/cache"
+printf '{:paths ["src"]}\n' > "$t0h/deps.edn"
+printf '(ns t0h.dep)\n(defn d [] 10)\n' > "$t0h/src/t0h/dep.clj"
+printf '(ns t0h.mac)\n(defmacro m [] 1)\n' > "$t0h/src/t0h/mac.clj"
+printf '(ns t0h.top (:require [t0h.dep :as d] [t0h.mac :as k]))\n(defn t [] (+ (d/d) (k/m) 31))\n' > "$t0h/src/t0h/top.clj"
+t0h_prog="(require 't0h.top) (println (t0h.top/t))"
+t0_run "$t0h" t0h "$t0h_prog" >/dev/null
+t0h_warm="$(t0_run "$t0h" t0h "$t0h_prog")"
+sleep 1
+printf '(ns t0h.dep)\n(defn d [] 20)\n' > "$t0h/src/t0h/dep.clj"
+t0h_inert="$(t0_run "$t0h" t0h "$t0h_prog")"
+t0h_inert2="$(t0_run "$t0h" t0h "$t0h_prog")"
+sleep 1
+printf '(ns t0h.mac)\n(defmacro m [] 2)\n' > "$t0h/src/t0h/mac.clj"
+t0h_macro="$(t0_run "$t0h" t0h "$t0h_prog")"
+if printf '%s\n' "$t0h_warm" | grep -q '^42$' && printf '%s\n' "$t0h_warm" | grep -q 'hit t0h.top' \
+   && printf '%s\n' "$t0h_inert" | grep -q '^52$' \
+   && printf '%s\n' "$t0h_inert" | grep -q 'miss t0h.dep' \
+   && printf '%s\n' "$t0h_inert" | grep -q 'hit t0h.top' \
+   && printf '%s\n' "$t0h_inert2" | grep -q 'hit t0h.dep' \
+   && printf '%s\n' "$t0h_macro" | grep -q '^53$' \
+   && printf '%s\n' "$t0h_macro" | grep -q 'miss t0h.mac' \
+   && printf '%s\n' "$t0h_macro" | grep -q 'miss t0h.top'; then
+  echo "PASS: (t0-h) narrowing: inert dep edit misses the dep alone; macro dep edit misses its consumer"; pass=$((pass+1)); : > "$errlog"
+else
+  echo "FAIL: (t0-h) narrowing under Tier-0 misses"
+  printf '  inert:\n%s\n  inert2:\n%s\n  macro:\n%s\n' "$t0h_inert" "$t0h_inert2" "$t0h_macro" | grep -E 'hit|miss|^[0-9]|^  ' | sed 's/^/    /'
+  fails=$((fails+1)); show_stderr
+fi
+
+# (t0-i) A miss on a read-only cache runs on Tier-0 alone
+t0i="$t0_root/t0i"; mkdir -p "$t0i/src/t0i" "$t0i/cache"
+printf '{:paths ["src"]}\n' > "$t0i/deps.edn"
+printf '(ns t0i.core)\n(defn v [] 98)\n' > "$t0i/src/t0i/core.clj"
+t0i_prog="(require 't0i.core) (println (t0i.core/v))"
+t0_run "$t0i" t0i "$t0i_prog" >/dev/null
+sleep 1
+printf '(ns t0i.core)\n(defn v [] 99)\n' > "$t0i/src/t0i/core.clj"
+chmod -R a-w "$t0i/cache"
+if [ -w "$t0i/cache" ]; then
+  echo "SKIP: (t0-i) chmod does not restrict this user (root?)"
+else
+  t0i_ro="$(t0_run "$t0i" t0i "$t0i_prog")"
+  if printf '%s\n' "$t0i_ro" | grep -q '^99$' \
+     && printf '%s\n' "$t0i_ro" | grep -q 'miss-readonly t0i.core' \
+     && ! printf '%s\n' "$t0i_ro" | grep -q 'could not cache t0i.core' \
+     && ! printf '%s\n' "$t0i_ro" | grep -q '\[jolt\.aot\] miss t0i\.core'; then
+    echo "PASS: (t0-i) read-only cache miss runs on Tier-0 alone (miss-readonly)"; pass=$((pass+1)); : > "$errlog"
+  else
+    echo "FAIL: (t0-i) ro_skip=$(printf '%s\n' "$t0i_ro" | grep -c 'miss-readonly t0i.core') could_not=$(printf '%s\n' "$t0i_ro" | grep -c 'could not cache')"
+    printf '%s\n' "$t0i_ro" | tail -6 | sed 's/^/    /'
+    fails=$((fails+1)); show_stderr
+  fi
+fi
+chmod -R u+w "$t0i/cache"
+
+rm -rf "$t0_root"
 
 echo ""
 echo "aot-cache smoke: $pass passed, $fails failed"

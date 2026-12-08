@@ -6,7 +6,8 @@ buildsmoke 723
 fibers 437
 devbootsmoke 376
 ffi 306
-unit 295
+unit 150
+unitcompiled 295
 shakelocal 278
 profilebuildsmoke 277
 filelock 274
@@ -23,7 +24,7 @@ zlibregistersmoke 157
 lazyshims 141
 embeddedresources 134
 staticnativesmoke 121
-corpus 119
+corpus 120
 cts 113
 devboot 95
 taskssmoke 93
@@ -76,6 +77,12 @@ inline-body 21
 regexanchorprims 21
 zlibunit 21
 deferredfn 20
+tier0seam 20
+tier0 20
+tier0census 20
+corpustraced 130
+unittraced 165
+tier0parity 240
 guardedinline 20
 hostnilprim 20
 numwp 20

@@ -10,6 +10,9 @@
 ;;   chez --script test/chez/deferred-fn-test.ss
 (import (chezscheme))
 (load "host/chez/gate-boot.ss")
+;; These rows pin what the compiled back end emits (the code a cache hit or a
+;; tier-up runs), so their evals run on it rather than on Tier-0.
+(t0-compiled-only #t)
 
 (define total 0) (define fails 0)
 (define (ok name pred) (set! total (+ total 1)) (unless pred (set! fails (+ fails 1)) (printf "FAIL: ~a\n" name)))

@@ -473,6 +473,7 @@
   (check "sa-block-profile-load-unit! -> #f" (sa-block-profile-load-unit! '() "x.ss") #f)
   (check "sa-stack-walk -> #f" (sa-stack-walk #f 1 (lambda (c o f) #t)) #f)
   (check "sa-frame-source-pair -> #f" (sa-frame-source-pair #f) #f)
+  (check "sa-frame-inspector -> #f" (sa-frame-inspector #f) #f)
   (check "sa-code-name -> #f" (sa-code-name #f) #f)
   (check "sa-procedure-code -> #f" (sa-procedure-code car) #f)
   (check "sa-thread-cpu-nanos -> 0" (sa-thread-cpu-nanos) 0)

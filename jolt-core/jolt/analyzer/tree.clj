@@ -1,8 +1,10 @@
 (ns jolt.analyzer.tree
   "Walks the analyzer makes over its own analyzed IR: the recur tail-position
-  check, a fn literal's free names, and the multi-arity clause rules."
+  check, a fn literal's free names, and the multi-arity clause rules; and a
+  defmacro's arity lowering (its clauses with &form/&env in front)."
   (:require [jolt.ir :refer [reduce-ir-children]]
-            [jolt.host :refer [form-position]]
+            [jolt.host :refer [form-position form-list? form-map? form-elements
+                               form-coll-meta form-vec-items]]
             [jolt.analyzer.diagnostics :refer [diagnostic-data current-form-position]]))
 
 ;; `recur` rebinds and jumps, so it may only appear where its value IS the value
@@ -212,3 +214,48 @@
                            :else (recur (inc j))))]
           (recur (inc i) (conj out (if dup? (gen-name (str nm "_")) nm))))
         out))))
+
+;; ---- defmacro arities (analyzer analyze-defmacro, defmacro-expansion) -------
+;; The JVM's macro calling convention: an expander fn's parameters are
+;; [&form &env & declared], so (apply macro-fn form env args) is a legal call.
+;; That shape is not decoration — every tools.analyzer-style macroexpand-1
+;; (typedclojure's included) expands a macro by applying its fn that way, and a
+;; declared-params-only fn answers those with an ArityException. Inside the body
+;; &form/&env are then ordinary lexical params, so a closure over them works
+;; where a dynamically-bound var would already have been popped. The DECLARED
+;; params are what :arglists keeps, as on the JVM.
+(defn- macro-arity-params [pvec]
+  (let [m (form-coll-meta pvec)
+        v (vec (concat [(symbol "&form") (symbol "&env")] (form-vec-items pvec)))]
+    (if m (with-meta v m) v)))
+
+;; Split a defmacro's forms after the docstring and leading attr-map into
+;; [arity-forms trailing-attr-map]. defmacro takes a trailing attr-map exactly as
+;; defn does (the JVM's hands the whole fdecl, that map included, straight to
+;; defn); jolt used to run it through the arity lowering, which made it a bogus
+;; ([&form &env]) clause and lost it from the var's metadata. Only a MULTI-arity
+;; body can carry one — a single `[params] body` is one clause already, so its
+;; last form is a map-returning body, not an attr-map (the same rule defn states).
+(defn macro-trail-attr [after]
+  (if (and (form-list? (first after)) (> (count after) 1))
+    (let [lst (last after)]
+      (if (form-map? lst) [(butlast after) lst] [after nil]))
+    [after nil]))
+
+;; The arity CLAUSES, each with the two implicit params in front. `after` here is
+;; already past the docstring, the leading attr-map and the trailing one.
+;; Always a list of clauses, never a spliced single arity — the reference
+;; normalizes a lone `[params] body` into one clause before it prepends anything
+;; ((if (vector? (first fdecl)) (list fdecl) fdecl)), and both readers of this
+;; want that shape: `fn` accepts either, and the macroexpand-1 answer has to BE
+;; the JVM's. Empty when the form declares no arity at all: (defmacro m) is a defn
+;; with no body, not one taking [&form &env].
+(defn macro-fn-arities [after]
+  (cond
+    (empty? after) after
+    (form-list? (first after))
+    (map (fn [clause]
+           (let [es (vec (form-elements clause))]
+             (cons (macro-arity-params (first es)) (rest es))))
+         after)
+    :else (list (cons (macro-arity-params (first after)) (rest after)))))

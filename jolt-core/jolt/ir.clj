@@ -250,6 +250,8 @@
 ;;   :jvm-long-ret           every arglist tagged ^long, on a :var node: the JVM
 ;;                           types a call primitive (jolt.passes.numeric)
 ;;                           (:float for a jolt.ffi :float result).
+;;   :jvm-long-splice        on the node an inlined call of a :jvm-long-ret var
+;;                           became: still a primitive long call to the JVM.
 ;;   :div-prim               per-step flags on a (/ ...) :invoke: a true step has a
 ;;                           primitive double/float operand (jolt-div2-prim).
 ;;   :num-ret-guard          :double/:float on an :invoke typed from its var's
@@ -270,6 +272,16 @@
 ;;                           replaced the param (a spliced body has no arity).
 ;;   :src-form :free-names   a :fn literal's source and captured names, the pair
 ;;                           the state image rebuilds a closure from (analyzer).
+;;   :reenv                  the env a :fn literal (or :loop) was analyzed in,
+;;                           trimmed to what analyzing its :src-form again needs
+;;                           (Tier-0 tier-up and loop OSR; analyzer analyze-in).
+;;                           A :loop carries :src-form too; a spliced one neither.
+;;   :lit-form               on a :vector/:map/:set/:regex literal, the form it
+;;                           was analyzed from: a constant one's key to the object
+;;                           Tier-0 built for it (hoist.clj *live-const*).
+;;   :loop-kinds             on a :loop, each binding's settled kind (:long,
+;;                           :double or nil) after the fixpoint
+;;                           (jolt.passes.numeric an-loop; Tier-0 loop OSR).
 ;;   :live-names :src-ns     what a SPLICED copy of that literal actually
 ;;                           captures, and the namespace its form was written in
 ;;                           (jolt.passes.inline).

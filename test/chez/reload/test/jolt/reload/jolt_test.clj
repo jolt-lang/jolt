@@ -42,6 +42,21 @@
   (tu/reload)
   (is (= [] (tu/trace))))
 
+;; An edit right after a scan can carry an mtime at or before that scan's wall
+;; clock (the kernel stamps from a coarse clock that runs behind it). It has to
+;; reload all the same: a file is changed when its mtime is not the one it was
+;; read at, whichever side of the last scan that falls.
+(deftest edit-stamped-before-the-scan-test
+  (tu/init 'shadow-ext)
+  (let [f     (io/file tu/*dir* "shadow_ext.jolt")
+        since (:since @@#'reload/*state)]
+    (util/set-last-modified f (- since 500))
+    (tu/reload)
+    (is (= 2 (get (frequencies (tu/trace)) 'shadow-ext)))
+    ;; ...and once: the mtime it was read at is now the one it has
+    (tu/reload)
+    (is (= [] (tu/trace)))))
+
 (deftest shadowed-source-test
   (is (util/shadowed-source? (io/file tu/*dir* "shadow_ext.clj")))
   (is (not (util/shadowed-source? (io/file tu/*dir* "shadow_ext.jolt"))))

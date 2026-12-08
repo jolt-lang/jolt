@@ -203,6 +203,7 @@
 ;;   sa-stack-walk          UNIMPLEMENTED  ?? Guile's stack API (make-stack) walks
 ;;                                        frames, and setitimer could drive it; degrade (#f).
 ;;   sa-frame-source-pair   UNIMPLEMENTED  #f.
+;;   sa-frame-inspector     UNIMPLEMENTED  #f.
 ;;   sa-code-name           UNIMPLEMENTED  #f.
 ;;   sa-procedure-code      UNIMPLEMENTED  #f.
 ;;   sa-thread-cpu-nanos    UNIMPLEMENTED  0.

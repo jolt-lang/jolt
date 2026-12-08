@@ -51,29 +51,49 @@ check() {   # $1 label, $2 condition result (0 = pass), $3 detail
 for mode in traced untraced; do
   c="$tmp/cache-$mode"; mkdir -p "$c"
   flag=; [ "$mode" = untraced ] && flag=--no-trace
-  out="$(JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$(native "$c")" "$jolt" $flag -e "
-    $(load_stats "(load-file \"$f\") (load-file \"$f\")")" 2>&1)"
-  set -- $(printf '%s\n' "$out" | grep '^STATS')
-  check "$mode 1. two loads queue their forms" "$( [ "${5:-0}" -gt 0 ]; echo $?)" "$out"
-  check "$mode 1. and store none in process" "$( [ "${4:-x}" = 0 ]; echo $?)" "$out"
-
-  await_clean "$c"
-  out="$(JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$(native "$c")" "$jolt" $flag -e "
-    $(load_stats "(load-file \"$f\")")
+  # Tier-0 compiles IR directly to closures without emitting Scheme text, so
+  # ordinary forms bypass the text-keyed per-form compile cache (0 hits, 0
+  # misses, 0 stores, 0 queued). Punted forms (e.g. direct-linking) still flow
+  # through it:
+  #   1. ordinary forms bypass it, with exact values and a traced line
+  #   2. a punted form (direct-linking) queues, and the next run hits it
+  out_t0a="$(JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$(native "$c")" "$jolt" $flag -e "
+    $(load_stats "(load-file \"$f\") (load-file \"$f\")")
     (println \"VALUES\" (fcw.core/total) (fcw.core/pt-sum) (fcw.core/scale 5))
     (println \"LINE\" (try (fcw.core/boom)
                          (catch Exception e
                            (some (fn [el] (when (= \"fcw.core\$boom\" (.getClassName el)) (.getLineNumber el)))
                                  (.getStackTrace e)))))" 2>&1)"
-  set -- $(printf '%s\n' "$out" | grep '^STATS')
-  check "$mode 2. a new run hits" "$( [ "${2:-0}" -gt 0 ]; echo $?)" "$out"
-  check "$mode 2. and misses nothing" "$( [ "${3:-x}" = 0 ]; echo $?)" "$out"
-  check "$mode 2. cached code computes the same values" \
-    "$(printf '%s\n' "$out" | grep -qx 'VALUES 30 7 10'; echo $?)" "$out"
+  set -- $(printf '%s\n' "$out_t0a" | grep '^STATS')
+  check "$mode (t0) 1. Tier-0 bypasses text-keyed form cache" \
+    "$( [ "${2:-x}" = 0 ] && [ "${3:-x}" = 0 ] && [ "${4:-x}" = 0 ] && [ "${5:-x}" = 0 ]; echo $?)" "$out_t0a"
+  check "$mode (t0) 1. Tier-0 computes exact values" \
+    "$(printf '%s\n' "$out_t0a" | grep -qx 'VALUES 30 7 10'; echo $?)" "$out_t0a"
   if [ "$mode" = traced ]; then
-    check "$mode 2. a throw from cached code names its line" \
-      "$(printf '%s\n' "$out" | grep -qx 'LINE 8'; echo $?)" "$out"
+    check "$mode (t0) 1. Tier-0 traced throw names its line" \
+      "$(printf '%s\n' "$out_t0a" | grep -qx 'LINE 8'; echo $?)" "$out_t0a"
   fi
+
+  # A punted form still flows through jolt-form-cache-run
+  dlsrc="$tmp/fcw-dl-$mode.clj"
+  cat > "$dlsrc" <<'DLEOF'
+(ns fcw.dl)
+(def scale (let [k 3] (fn [x] (* k x))))
+DLEOF
+  dlf="$(native "$dlsrc")"
+  out_p1="$(JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$(native "$c")" "$jolt" $flag -e "
+    (binding [*compiler-options* {:direct-linking true}]
+      $(load_stats "(load-file \"$dlf\") (load-file \"$dlf\")"))" 2>&1)"
+  set -- $(printf '%s\n' "$out_p1" | grep '^STATS')
+  check "$mode (t0 punt) 2. punted form under Tier-0 queues to form cache" "$( [ "${5:-0}" -gt 0 ]; echo $?)" "$out_p1"
+  await_clean "$c"
+  out_p2="$(JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$(native "$c")" "$jolt" $flag -e "
+    (binding [*compiler-options* {:direct-linking true}]
+      $(load_stats "(load-file \"$dlf\")"))
+    (println \"DLVAL\" ((resolve 'fcw.dl/scale) 7))" 2>&1)"
+  set -- $(printf '%s\n' "$out_p2" | grep '^STATS')
+  check "$mode (t0 punt) 2. next run hits punted form cache entry" "$( [ "${2:-0}" -gt 0 ] && [ "${3:-x}" = 0 ]; echo $?)" "$out_p2"
+  check "$mode (t0 punt) 2. punted form computes exact value" "$(printf '%s\n' "$out_p2" | grep -qx 'DLVAL 21'; echo $?)" "$out_p2"
 done
 
 [ "$fails" -eq 0 ] && echo "form-cache worker smoke: passed" || { echo "form-cache worker smoke: $fails failure(s)"; exit 1; }

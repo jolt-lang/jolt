@@ -17,6 +17,8 @@
 (import (chezscheme))
 
 (load "host/chez/run-gate-harness.ss")
+(when (equal? (getenv "JOLT_TRACE") "1")
+  (jolt-enable-trace!))
 (load "host/chez/gate-private-tmpdir.ss")
 
 (define (slurp path)
@@ -139,6 +141,11 @@
         ((has? "not seqable") "runtime: not seqable")
         (else (substring m 0 (min 56 (string-length m))))))
 
+;; --compiled runs every row on the compiled back end (interp.ss
+;; t0-compiled-only) instead of Tier-0. The punt census below is Tier-0's alone.
+(define t0-on? (not (member "--compiled" (cdr (command-line)))))
+(unless t0-on? (t0-compiled-only #t))
+
 ;; --- run ------------------------------------------------------------------------
 (define limit (let ((s (getenv "JOLT_CORPUS_LIMIT")))
                 (and s (string->number s))))
@@ -173,9 +180,11 @@
                            'returned)))
            (if (eq? outcome 'raised)
                (set! throws (+ throws 1))
-               (if (hashtable-ref known-fail label #f)
-                   (set! known-hit (cons label known-hit))
-                   (set! diverged (cons (cons label "expected :throws, returned a value") diverged)))))
+               (cond
+                 ((hashtable-ref known-fail label #f)
+                  (set! known-hit (cons label known-hit)))
+                 (else
+                  (set! diverged (cons (cons label "expected :throws, returned a value") diverged))))))
          (zj-reset!))
         (else
          (guard (e (#t (let ((r (crash-reason (zj-clean (zj-err->str e)))))
@@ -267,8 +276,59 @@
                      (if s (string->number s) 4590)))
 (define floor (if limit 0 base-floor))
 (define crash-gate-fails (and (not limit) (or (pair? crash-new) (pair? crash-stale))))
-(when (or (> (length diverged) 0) (< pass floor) crash-gate-fails)
+(define t0-census-fails #f)
+(when t0-on?
+  (let* ((s (jolt-tier0-stats))
+         (att (cdr (assq 'attempts s)))
+         (exe (cdr (assq 'executed s)))
+         (pun (cdr (assq 'punted s)))
+         (pct (if (> att 0) (inexact->exact (round (* 100.0 (/ exe att)))) 0))
+         (by-reason (list-sort (lambda (a b) (> (cdr a) (cdr b))) (cdr (assq 'by-reason s))))
+         (by-op (list-sort (lambda (a b) (> (cdr a) (cdr b))) (cdr (assq 'by-op s))))
+         ;; Per-reason ceilings based on clean-cache tier0corpus run
+         ;; (direct-linking=1, others=0) with modest headroom so a partial
+         ;; punt regression cannot pass silently.
+         (allowed-reason-caps '((unsupported-op . 25)
+                                (direct-linking . 10)
+                                (compile-files . 10)))
+         (allowed-ops '(ffi-layout ffi-fn ffi-callable native-region host
+                        let-values inline-guard proto-guard letrec-shape))
+         (unexpected-reasons (filter (lambda (p) (not (assq (car p) allowed-reason-caps))) by-reason))
+         (over-cap-reasons (filter (lambda (p)
+                                     (let ((cap (assq (car p) allowed-reason-caps)))
+                                       (and cap (> (cdr p) (cdr cap)))))
+                                   by-reason))
+         (unexpected-ops (filter (lambda (p) (not (memq (car p) allowed-ops))) by-op))
+         (vacuous? (or (<= att 0) (< (* exe 100) (* att 95)))))
+    (printf "\ntier0-punt-census: forms=~a executed=~a (~a%) punted=~a\n" att exe pct pun)
+    (printf "  by-reason:")
+    (for-each (lambda (p) (printf " ~a=~a" (car p) (cdr p))) by-reason)
+    (newline)
+    (printf "  by-op:")
+    (for-each (lambda (p) (printf " ~a=~a" (car p) (cdr p))) by-op)
+    (newline)
+    (when vacuous?
+      (set! t0-census-fails #t)
+      (printf "TIER0-CENSUS FAIL: vacuous execution (~a/~a forms on Tier-0, < 95%)\n" exe att))
+    (when (pair? unexpected-reasons)
+      (set! t0-census-fails #t)
+      (printf "TIER0-CENSUS FAIL: unexpected punt reason(s):")
+      (for-each (lambda (p) (printf " ~a=~a" (car p) (cdr p))) unexpected-reasons)
+      (newline))
+    (when (pair? over-cap-reasons)
+      (set! t0-census-fails #t)
+      (printf "TIER0-CENSUS FAIL: punt reason cap exceeded:")
+      (for-each (lambda (p)
+                  (printf " ~a=~a(cap ~a)" (car p) (cdr p) (cdr (assq (car p) allowed-reason-caps))))
+                over-cap-reasons)
+      (newline))
+    (when (pair? unexpected-ops)
+      (set! t0-census-fails #t)
+      (printf "TIER0-CENSUS FAIL: unexpected punted op(s):")
+      (for-each (lambda (p) (printf " ~a=~a" (car p) (cdr p))) unexpected-ops)
+      (newline))))
+(when (or (> (length diverged) 0) (< pass floor) crash-gate-fails t0-census-fails)
   (printf "REGRESSION: pass ~a < floor ~a, ~a new divergence(s), ~a new / ~a stale crash(es)\n"
           pass floor (length diverged) (length crash-new) (length crash-stale)))
 (flush-output-port)
-(exit (if (or (> (length diverged) 0) (< pass floor) crash-gate-fails) 1 0))
+(exit (if (or (> (length diverged) 0) (< pass floor) crash-gate-fails t0-census-fails) 1 0))

@@ -458,4 +458,10 @@
   (ok "frequencies over repeated keys allocates near zero per element (<= 8 bytes/element)" (<= per 8)))
 
 (printf "~a/~a passed~n" (- total fails) total)
-(exit (if (zero? fails) 0 1))
+(define t0-census-fails
+  (not (t0-check-punt-census 50
+                             '((unsupported-op . 10)
+                               (direct-linking . 10)
+                               (compile-files . 10))
+                             #f)))
+(exit (if (and (zero? fails) (not t0-census-fails)) 0 1))
