@@ -25,6 +25,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- **A first run loads as fast as one with the cache off.** On an AOT cache
+  miss, emitting each form's Scheme for the cache took longer than analysing
+  and running it, and that Scheme only serves later runs. A namespace's first
+  miss under a key now writes only the small sidecar files its key needs, and
+  its second miss emits and publishes the artifact, as every miss did before.
+  On a generated 5,216-line project the first run loads in 3.8 s (3.8 s with
+  the cache off, 10.6 s before); the second still takes 10.6 s, and the third
+  is a hit. This covers a fresh checkout, a CI job and every consumer of an
+  edited macro namespace. `JOLT_AOT_TWO_STAGE=0` publishes on the first miss
+  (#2167).
+
 - **Hot code loaded from source runs compiled.** A namespace the AOT cache
   misses runs on Tier-0, the closure interpreter; a fn that gets hot there is
   now compiled and swapped in whatever it captures (closures, `letfn`

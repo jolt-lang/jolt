@@ -6,6 +6,10 @@
 # Not part of the default ci gate (it needs Maven jars locally and a timing
 # budget). Run by hand or via: make aotcacheperf
 
+# A miss publishes on the FIRST run here: what this checks is the artifact a
+# miss writes and the hit that follows it (loader.ss aot-two-stage? defers
+# publishing to a namespace's second miss).
+export JOLT_AOT_TWO_STAGE=0
 root="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
 cd "$root"
 jolt="bin/jolt"

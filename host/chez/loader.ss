@@ -2134,6 +2134,36 @@
                    (jolt-aot-tier0-tee #t))
       (load-jolt-file* file src)
       (get-output-string cap))))
+;; --- a first miss: sidecars now, the artifact next time (#2167) ---------------
+;; The tee above is most of what a miss costs: emitting each form's Scheme takes
+;; longer than analysing and running it on Tier-0, and the process never runs
+;; that Scheme -- only a later run's hit does. So a namespace's FIRST miss under
+;; a key loads on Tier-0 alone and writes only what that key needs to be
+;; computed again (the .deps/.res/.ct/.cti sidecars, none of which read the
+;; captured text) plus a marker, <base>.t0. A miss that finds the marker is the
+;; second under the same key and tees and publishes as before. A first run, a
+;; CI job and every consumer of an edited macro namespace then load at cache-off
+;; speed; what it costs is one more run before a namespace hits, and that run
+;; pays the emit. The marker lives under the full key, so any change that moves
+;; the key starts over at a first miss. JOLT_AOT_TWO_STAGE=0 publishes on the
+;; first miss.
+(define (aot-two-stage?)
+  (and (not (aot-env-off? "JOLT_AOT_TWO_STAGE"))
+       (aot-tier0-cache-mode?)))
+(define (aot-first-miss-marker base) (string-append base ".t0"))
+(define (aot-load-uncaptured file src)
+  (ldr-need-compiler! file)
+  (parameterize ((jolt-aot-capture #f)
+                 (jolt-aot-tier0-tee #f))
+    (load-jolt-file* file src)))
+;; best effort, as every other cache write: a marker that cannot be written only
+;; means the next run is a first miss again
+(define (aot-mark-first-miss! name own deps res)
+  (let ((marker (aot-first-miss-marker (aot-base-full name own deps res))))
+    (guard (e (else (aot-info (string-append "could not mark " name (ldr-condition-suffix e)))))
+      (aot-mkdir-p (path-parent marker))
+      (let ((out (open-output-file marker 'replace)))
+        (close-output-port out)))))
 ;; On a miss: run the capture load (which also evals the ns into the running
 ;; image), then fasl the captured Scheme. A compile-file failure is non-fatal —
 ;; the ns is already loaded; we just skip caching this run and miss again next.
@@ -2300,8 +2330,11 @@
     (if open
         (aot-info (string-append "deferred " name " until " open " settles"))
         (publish!))))
-(define (aot-compile-and-cache name file src own)
-  (let ((sink (aot-new-dep-sink))
+;; FIRST?: a first miss under this key (aot-two-stage?): load without the tee
+;; and write the sidecars and the first-miss marker, no artifact.
+(define (aot-compile-and-cache name file src own . first?)
+  (let ((first? (and (pair? first?) (car first?)))
+        (sink (aot-new-dep-sink))
         ;; the files this compile reads, collected the same way and for the same
         ;; reason (io.ss io-file-read-sink). A nested require binds its own, so a
         ;; dependency's reads are recorded against the dependency.
@@ -2315,16 +2348,20 @@
       (lambda ()
         (let ((captured (parameterize ((aot-dep-sink sink) (io-file-read-sink res-sink)
                                        (jolt-def-ordinal-sink stamps))
-                          (if (aot-tier0-cache-mode?)
-                              (aot-capture-load-tier0 file src)
-                              (aot-capture-load file src)))))
-          (if (and (string? captured) (fx>? (string-length captured) 0))
+                          (cond (first? (aot-load-uncaptured file src) #f)
+                                ((aot-tier0-cache-mode?) (aot-capture-load-tier0 file src))
+                                (else (aot-capture-load file src))))))
+          (if (or first? (and (string? captured) (fx>? (string-length captured) 0)))
               (let* ((deps (filter aot-cacheable-file (vector-ref sink 0)))
                      (res (vector-ref res-sink 0))
                      (obase (aot-base-for-own name own)))
                 (aot-write-sidecars! name own obase deps res)
+                ;; the marker's key folds the readers digest as the artifact's
+                ;; does, so it waits for the readers to settle the same way
                 (aot-publish-when-readers-settle!
-                  name (lambda () (aot-publish-artifact! name own deps res captured stamps))))
+                  name (if first?
+                           (lambda () (aot-mark-first-miss! name own deps res))
+                           (lambda () (aot-publish-artifact! name own deps res captured stamps)))))
               (aot-info (string-append "nothing captured for " name ", not caching")))
           ;; with or without sidecars this namespace's digest is final now, so
           ;; what waited on it goes ahead either way
@@ -2630,9 +2667,11 @@
                            (jolt-aot-capture #f) (jolt-aot-tier0-tee #f))
               (ldr-wrapping (lambda () (load-jolt-file* file (cdr ks)))))))
          (else
-          (aot-info (string-append "miss " name))
-          (let ((ks (force source)))
-            (ldr-wrapping (lambda () (aot-compile-and-cache name file (cdr ks) (car ks))))))))))
+          (let ((first? (and (aot-two-stage?)
+                             (not (file-exists? (aot-first-miss-marker base))))))
+            (aot-info (string-append (if first? "first-miss " "miss ") name))
+            (let ((ks (force source)))
+              (ldr-wrapping (lambda () (aot-compile-and-cache name file (cdr ks) (car ks) first?))))))))))
     (else
      ;; a reload bypasses the cache, and whatever key this process read for the
      ;; namespace before may no longer describe its source
