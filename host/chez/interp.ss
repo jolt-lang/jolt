@@ -451,7 +451,8 @@
 
 (define-record-type t0-cctx
   (fields punt-k (mutable armed) ns trace? source-reg? num?
-          (mutable ltvs) (mutable site-at) (mutable site-used) (mutable site-init)
+          (mutable ltvs) (mutable pinned-ltvs)
+          (mutable site-at) (mutable site-used) (mutable site-init)
           (mutable linfo) (mutable def-info)
           (mutable fnsrc-ns) (mutable fnsrc-def) (mutable fnsrc-cnt)
           (mutable fn-site) (mutable fn-frame) (mutable fn-rec)
@@ -466,7 +467,7 @@
     (lambda (new)
       (lambda (punt-k armed ns trace? source-reg? num? linfo fnsrc-ns)
         (new punt-k armed ns trace? source-reg? num?
-             '() 0 #f #f                ; ltvs site-at site-used site-init
+             '() '() 0 #f #f            ; ltvs pinned-ltvs site-at site-used site-init
              linfo #f                   ; linfo def-info
              fnsrc-ns #f #f             ; fnsrc-ns fnsrc-def fnsrc-cnt
              #f #f #f                   ; fn-site fn-frame fn-rec
@@ -475,7 +476,7 @@
              #f '()                     ; callsites fn-classes
              '() #f #f                  ; known-procs cur-line node-line
              #f #f #f))))               ; fn-def-site fn-ln-site-ln fn-ln-site
-  (nongenerative jolt-t0-cctx-v8))
+  (nongenerative jolt-t0-cctx-v9))
 
 (define-record-type t0-recur-target
   ;; unused: a mask of the target's own slots its body never reads (a loop
@@ -4246,12 +4247,12 @@
       (let* ((k (vector-length inits))
              (body-cell (box #f))
              (target (make-t0-recur-target next-slot k body-cell end-slot unused))
-             (ltvs0 (t0-cctx-ltvs cctx))
+             (ltvs0 (t0-cctx-pinned-ltvs cctx))
              (body-fn (t0-compile-node (t0-ir-get node t0-kw-body)
                                        cctx env* end-slot max-box target tail?))
              ;; a loop is compiled mid-run from its slots, and an unused one
              ;; holds nothing of its own
-             (osr (and (eq? ltvs0 (t0-cctx-ltvs cctx)) (zero? unused)
+             (osr (and (eq? ltvs0 (t0-cctx-pinned-ltvs cctx)) (zero? unused)
                        (t0-make-osr node env next-slot cctx))))
         ;; the first pass runs the body directly; only back-edges count
         (set-box! body-cell (if osr (t0-osr-wrap osr body-fn) body-fn))
@@ -4584,6 +4585,58 @@
                    (t (t0-resolve-target vf (car vs))))
               (if (procedure? t) (apply t vs) (apply jolt-invoke t vs))))))))))
 
+;; (proto . method) when this call is a protocol fn's dispatch with its names as
+;; constants (backend_scheme.clj protocol-shim-call?), else #f.
+(define (t0-protocol-dispatch-site fop fnode args)
+  (and (eq? fop t0-kw-var)
+       (pvec? args)
+       (equal? (t0-ir-get fnode t0-kw-ns) "clojure.core")
+       (let ((nm (t0-ir-get fnode t0-kw-name))
+             (n (pvec-count args)))
+         (and (or (and (equal? nm "protocol-dispatch1") (fx=? n 3))
+                  (and (equal? nm "protocol-dispatch2") (fx=? n 4))
+                  (and (equal? nm "protocol-dispatch3") (fx=? n 5)))
+              (let ((p (pvec-nth-d args 0 jolt-nil)) (m (pvec-nth-d args 1 jolt-nil)))
+                (and (pmap? p) (eq? (t0-ir-get p t0-kw-op) t0-kw-const)
+                     (pmap? m) (eq? (t0-ir-get m t0-kw-op) t0-kw-const)
+                     (string? (t0-ir-get p t0-kw-val)) (string? (t0-ir-get m t0-kw-val))
+                     (cons (t0-ir-get p t0-kw-val) (t0-ir-get m t0-kw-val))))))))
+
+;; The site's procedure, taking the call's own arguments (the two names first).
+;; A record receiver reads its type's impl from its descriptor's dispatch
+;; vector; anything else keys the site's cache by its descriptor, or by its type
+;; when that alone decides the impl (rt.ss jolt-pic-host-key/i); a receiver with
+;; neither resolves uncached. The cache is protocols.ss's: a vector published
+;; whole and replaced on a miss (jolt-pic-add), stale once jolt-proto-epoch moves.
+(define (t0-pic-dispatch-proc proto method nargs)
+  (let ((id (intern-pm-key proto method))
+        (cell (box jolt-pic-empty))
+        (top (fx* 2 jolt-pic-n)))
+    (define (scan v k)
+      (let loop ((i 0))
+        (and (fx<? i top)
+             (if (eq? (vector-ref v i) k)
+                 (vector-ref v (fx+ i 1))
+                 (loop (fx+ i 2))))))
+    (define (miss v k r)
+      (let ((nv (jolt-pic-add v k proto method r)))
+        (if (procedure? nv)
+            nv
+            (begin (set-box! cell nv) (vector-ref nv 1)))))
+    (define (impl r)
+      (let* ((d (jrec-pic-desc/i r))
+             (f (and d (jrdesc-vtable-ref d id))))
+        (or f
+            (let ((v (unbox cell))
+                  (k (or d (jolt-pic-host-key/i r))))
+              (cond ((not k) (protocol-resolve proto method r))
+                    ((fx=? (vector-ref v top) jolt-proto-epoch) (or (scan v k) (miss v k r)))
+                    (else (miss v k r)))))))
+    (case nargs
+      ((3) (lambda (p m r) ((impl r) r)))
+      ((4) (lambda (p m r a) ((impl r) r a)))
+      (else (lambda (p m r a b) ((impl r) r a b))))))
+
 (define (t0-compile-invoke node cctx env next-slot max-box tail?)
   (let* ((fnode (t0-ir-get node t0-kw-fn))
          (fop   (and (pmap? fnode) (t0-ir-get fnode t0-kw-op)))
@@ -4652,6 +4705,19 @@
       ;; 6. Static host method call (Class/method args*)
       ((eq? fop t0-kw-host-static)
        (t0-compile-host-static-call node fnode cctx env next-slot max-box tail?))
+      ;; 6b. A protocol fn's own dispatch, (protocol-dispatchN "ns/P" "m" x args*),
+      ;;     the body defprotocol gives each method: a per-site cache, as the
+      ;;     compiled path's (calls.clj emit-pic-call). Every protocol fn a file
+      ;;     defines is made here, so as a plain call each one resolved on every
+      ;;     call a receiver that is not a record with its own impl. Ahead of
+      ;;     7: protocol-dispatchN is a native op there too, cacheless.
+      ((t0-protocol-dispatch-site fop fnode args)
+       => (lambda (pm)
+            (let* ((avec (t0-compile-args args cctx env next-slot max-box))
+                   (restore? (and (not tail?) (t0-cctx-trace? cctx)))
+                   (sw-slot (and restore? (t0-note-sw! cctx))))
+              (t0-apply-proc (t0-pic-dispatch-proc (car pm) (cdr pm) (pvec-count args))
+                             avec tail-site site sw-slot restore?))))
       ;; 7. clojure.core native op from jolt.op-registry
       ((and (eq? fop t0-kw-var)
             (let ((ns (t0-ir-get fnode t0-kw-ns))
@@ -5269,7 +5335,7 @@
                 (t0-cctx-fn-ln-site-set! cctx #f)
                 (when (and has-self? fn-site)
                   (t0-cctx-known-procs-set! cctx (cons (cons fn-name fn-site) prev-kp)))))
-           (ltvs0 (t0-cctx-ltvs cctx))
+           (ltvs0 (t0-cctx-pinned-ltvs cctx))
            (rcells (box '()))
            (specs
             (parameterize ((t0-recur-cells rcells))
@@ -5300,8 +5366,9 @@
                                 (for-each (lambda (e) (when (pair? (cdr e)) (vector-set! v (cadr e) #t)))
                                           cap-env)
                                 (and (exists (lambda (b) b) (vector->list v)) v))))
-                   ;; a load-time-value ran once, here: compiled, it would run again
-                   (and (eq? ltvs0 (t0-cctx-ltvs cctx))
+                   ;; a load-time-value ran once, here: compiled, it would run
+                   ;; again (one a tier-up may repeat pins nothing, t0-repeatable-ltv?)
+                   (and (eq? ltvs0 (t0-cctx-pinned-ltvs cctx))
                    (t0-make-tier node
                                  (if def?
                                      (car fn-def-fqn)
@@ -5733,6 +5800,29 @@
           (mark-macro! ns nm)
           jolt-nil)))))
 
+;; A load-time-value a tier-up may run again: a reify site's layout,
+;; (jolt.host/reify-site-shape <shape literal>). It is a function of the literal
+;; and of the protocols of the moment, and a tier-up compiles only while nothing
+;; the source names has been redefined since the site was made
+;; (t0-tier-faithful?), so the compiled code lays out the same shape. Any other
+;; load-time-value pins the fn and loop holding it to Tier-0: compiled, it would
+;; run a second time. Pinned, every fn that builds a reify stayed interpreted,
+;; ~4x the compiled cost of building one.
+(define (t0-repeatable-ltv? nd)
+  (and (pmap? nd)
+       (eq? (t0-ir-get nd t0-kw-op) t0-kw-invoke)
+       (let ((f (t0-ir-get nd t0-kw-fn))
+             (args (t0-ir-get nd t0-kw-args)))
+         (and (pmap? f)
+              (eq? (t0-ir-get f t0-kw-op) t0-kw-var)
+              (equal? (t0-ir-get f t0-kw-ns) "jolt.host")
+              (equal? (t0-ir-get f t0-kw-name) "reify-site-shape")
+              (pvec? args) (fx=? (pvec-count args) 1)
+              (let ((a (pvec-nth-d args 0 jolt-nil)))
+                (and (pmap? a)
+                     (let ((op (t0-ir-get a t0-kw-op)))
+                       (or (eq? op t0-kw-const) (eq? op t0-kw-vector)))))))))
+
 ;; Matches backend_scheme.clj emit-load-time-value / hoist-load-time:
 ;; `:expr` sees no enclosing locals and runs once at the start of the enclosing
 ;; top-level form's execution (never during compilation, so a punted form has
@@ -5809,6 +5899,8 @@
                            (lambda () (expr-fn (make-vector slots #!bwp)))))
              (val-box (box jolt-nil)))
         (t0-cctx-ltvs-set! cctx (cons (cons val-box t0-thunk) (t0-cctx-ltvs cctx)))
+        (unless (t0-repeatable-ltv? expr-nd)
+          (t0-cctx-pinned-ltvs-set! cctx (cons val-box (t0-cctx-pinned-ltvs cctx))))
         (lambda (frame) (unbox val-box))))))
 
 ;; Fiber-safe, interrupt-masked finally matching backend_scheme.clj emit-finally-wind.

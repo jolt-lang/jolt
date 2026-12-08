@@ -250,5 +250,51 @@
   (ok (format "every Tier-0 handled op is a jolt.ir/node-ops op (stale: ~s)" stale)
       (null? stale)))
 
+;; --- a protocol fn's dispatch keeps a site cache --------------------------------
+;; defprotocol's method body, (protocol-dispatch1 "ns/P" "m" x), runs on Tier-0
+;; through a per-site cache (t0-pic-dispatch-proc): a host value is keyed by its
+;; type, a record without its own impl by its descriptor, and an extension after
+;; the cache filled (a jolt-proto-epoch bump) is the impl the next call takes.
+(define (ev s) (jolt-compile-eval s "user"))
+(ev "(defprotocol T0Pic (t0pic [x]))")
+(ev "(extend-protocol T0Pic String (t0pic [_] :string) nil (t0pic [_] :nil) Long (t0pic [_] :long) Object (t0pic [_] :object))")
+(ev "(defrecord T0PicR [a])")
+(ok "pic: a string, nil, a long, a record through the Object default"
+    (equal? (ev "(pr-str (vec (for [x [\"a\" nil 1 (->T0PicR 1) \"b\" nil 2]] (t0pic x))))")
+            "[:string :nil :long :object :string :nil :long]"))
+(ok "pic: a warm site takes the impl extended after it filled"
+    (equal? (ev "(do (dotimes [_ 3000] (t0pic \"a\")) (extend-protocol T0Pic String (t0pic [_] :string2)) (t0pic \"a\"))")
+            (ev ":string2")))
+(ok "pic: a record extended after the site filled"
+    (equal? (ev "(do (dotimes [_ 3000] (t0pic (->T0PicR 1))) (extend-protocol T0Pic T0PicR (t0pic [_] :rec)) (t0pic (->T0PicR 1)))")
+            (ev ":rec")))
+(ok "pic: more types than the cache holds still answer each"
+    (equal? (ev "(pr-str (vec (for [_ (range 3) x [\"a\" nil 1 (->T0PicR 1) 1.5 :k true]] (t0pic x))))")
+            (ev "(pr-str (vec (apply concat (repeat 3 [:string2 :nil :long :rec :object :object :object]))))")))
+
+;; --- a fn that builds a reify tiers up --------------------------------------------
+;; The reify's layout is a load-time-value a tier-up may run again
+;; (t0-repeatable-ltv?); any other load-time-value keeps its fn on Tier-0.
+(ev "(defprotocol T0RA (t0ra [x]))")
+(ev "(defprotocol T0RB (t0rb [x]))")
+(ev "(defn t0-mk-reify [a] (reify T0RA (t0ra [_] a) T0RB (t0rb [_] (inc a))))")
+(ev "(defn t0-mk-ltv [a] [(jolt.host/load-time-value (atom 0)) a])")
+;; Each loop's own tier-up counts as in the control; the fn it calls adds one more.
+(define (tiered-by src)
+  (let ((before t0-stat-tiered)) (ev src) (- t0-stat-tiered before)))
+(ev "(defn t0-mk-plain [a] [a])")
+(let ((control (tiered-by "(dotimes [i 3000] (t0-mk-plain i))"))
+      (reify-d (tiered-by "(dotimes [i 3000] (t0-mk-reify i))"))
+      (ltv-d (tiered-by "(dotimes [i 3000] (t0-mk-ltv i))")))
+  (ok (format "control: a plain fn tiers up (~a)" control) (>= control 1))
+  (ok (format "reify: a fn building one tiers up (~a vs control ~a)" reify-d control) (= reify-d control))
+  (ok (format "ltv: a fn holding another load-time-value stays on Tier-0 (~a vs control ~a)" ltv-d control)
+      (= ltv-d (- control 1)))
+  (ok "reify: its instances answer after the tier-up"
+      (equal? (ev "(pr-str [(t0ra (t0-mk-reify 1)) (t0rb (t0-mk-reify 1)) (satisfies? T0RA (t0-mk-reify 2))])")
+              "[1 2 true]"))
+  (ok "ltv: its value is still the one load-time value"
+      (eq? (ev "(first (t0-mk-ltv 1))") (ev "(first (t0-mk-ltv 2))"))))
+
 (printf "tier0-seam: ~a checks, ~a failure(s)\n" total fails)
 (exit (if (= fails 0) 0 1))
