@@ -1413,6 +1413,18 @@
   (let [r (when opn (rewrite opn n))]
     (when (and r (core-head? ctx head)) r)))
 
+;; Core fns whose body at one arity is a native op, written out at the call so
+;; it takes that op's inline lowering and typed fast paths instead of a var call
+;; (jolt#2180). Each form is the fn's own body at that arity, qualified so a
+;; local named = or not at the call site can't capture it. A rewrite must keep
+;; the JVM type hints.clj infers for the call: (not ...) is a var invoke, an
+;; Object, as (not= a b) is. true?/false?/boolean are NOT here for that reason:
+;; their bodies (identical?, an if) type as a primitive boolean, the calls don't.
+;; (core-rewrite ctx head opn core-inline n) => a fn of the call's arg forms.
+(defn- core-inline [opn n]
+  (when (and (= 3 n) (#{"not=" "distinct?"} opn))
+    (fn [[a b]] (list (symbol "clojure.core" "not") (list (symbol "clojure.core" "=") a b)))))
+
 ;; Stamp a def's source offset so the back end can register it for native stack
 ;; traces. A def nested in a macro expansion (deftest's do) inherits the nearest
 ;; positioned source form, just as a generated invocation does.
@@ -1628,13 +1640,10 @@
                   (core-rewrite ctx head opn unchecked-arith (count items)))
             ;; a clojure.core numeric cast becomes a checked :coerce node.
             cast (core-rewrite ctx head opn num-cast (count items))
-            ;; a two-argument core not= is (not (= a b)): = is a native op with
-            ;; typed fast paths, not= is a variadic fn call (jolt#2180).
-            neq (and (= "not=" opn) (= 3 (count items)) (core-head? ctx head))]
+            ;; a core fn whose body at this arity is a native op (not=, true?, ...)
+            inl (core-rewrite ctx head opn core-inline (count items))]
         (cond
-          neq (analyze ctx (list (symbol "clojure.core" "not")
-                                 (list (symbol "clojure.core" "=") (nth items 1) (nth items 2)))
-                       env)
+          inl (analyze ctx (inl (subvec items 1)) env)
           ;; *unchecked-math* rewrite, before macro/special dispatch (these are
           ;; ordinary core fns). The unchecked-* form re-analyzes normally.
           unm (analyze ctx (unchecked-form unm (rest items)) env)

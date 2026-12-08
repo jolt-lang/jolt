@@ -1017,9 +1017,6 @@
 ;; two paths cannot drift.
 (define (jolt-str-equals-ci? s o)
   (and (not (jolt-nil? o)) (jvm-string-ci=? s (jolt-need-str o))))
-;; String.compareTo(String): another class is refused by the reflector's cast,
-;; since a resolved call casts the argument before it gets here (records-interop.ss
-;; jolt-checkcast); nil is the method's own NullPointerException.
 ;; String.regionMatches, both overloads. The JDK's bounds test, then a compare in
 ;; place: no copy of either region, and a negative len matches (no char can
 ;; differ), as on the JVM. The 5-arg form leads with ignoreCase.
@@ -1044,6 +1041,9 @@
   (if (boolean? ic)
       (jolt-str-region-matches s ic toff other ooff len)
       (jolt-str-region-matches s #f ic toff other ooff)))
+;; String.compareTo(String): another class is refused by the reflector's cast,
+;; since a resolved call casts the argument before it gets here (records-interop.ss
+;; jolt-checkcast); nil is the method's own NullPointerException.
 (define (jolt-str-compare s o)
   (jvm-string-compare s (if (string? o) o (jolt-compare-to-fail o "java.lang.String"))))
 (define (jolt-str-compare-ci s o)
