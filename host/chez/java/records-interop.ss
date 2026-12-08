@@ -229,15 +229,18 @@
   (set! instance-kind-extra-key key-fn)
   (set! instance-kind-extra? kind?))
 ;; A value no library's instance check is asked about. A library models its
-;; classes with tagged tables, records or reifies; none can make a number, a
-;; string, a persistent collection, a seq, an array or a bare Object an instance
-;; of a class it defines, just as no library class arm may claim one (host-
-;; class.ss class-fast-value?, register-class-arm-checked!). Asking anyway cost
-;; every instance? miss on such a value a call into library code once any
-;; library had registered a check (jolt.socket, jolt.time, core.async): ~0.4 us
-;; and 32 B where the site cache answers in ~10 ns (#2175).
+;; classes with tagged tables, records or reifies; none makes a number, a
+;; string, a character, a boolean, nil, a persistent collection, a seq, an array
+;; or a bare Object an instance of a class it defines, just as no library class
+;; arm may claim one (host-class.ss class-fast-value?, register-class-arm-
+;; checked!). Asking anyway cost every instance? miss on such a value a call into
+;; library code once any library had registered a check (jolt.socket, jolt.time,
+;; core.async): ~0.4 us and 32 B where the site cache answers in ~10 ns (#2175).
+;; Keywords and symbols still reach the checks: a library may use one as a
+;; token of its class, and the seam's contract lets it claim one.
 (define (library-instance-exempt? val)
-  (or (class-fast-value? val) (instance-kind-extra? val)))
+  (or (and (class-fast-value? val) (not (keyword? val)) (not (symbol-t? val)))
+      (instance-kind-extra? val)))
 ;; Without a key every (instance? IRef an-atom) walked the arms and the taxonomy,
 ;; 20-45x a record's check (#1299). future / promise / agent / delay live in
 ;; java/concurrency.ss, which loads long after this file and is no part of the

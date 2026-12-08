@@ -67,8 +67,9 @@
 ;; one that does (register-class-arm-checked!), which also covers its
 ;; value-host-tags half since that reuses the predicate, and the runtime's own
 ;; arms are held to it by class-arms-claiming-fast-types below.
-;; The scalars, collections and seqs among them are also never handed to a
-;; library's instance check (records-interop.ss library-instance-exempt?).
+;; The scalars (but keywords and symbols), collections and seqs among them are
+;; also never handed to a library's instance check (records-interop.ss
+;; library-instance-exempt?).
 (define (class-fast-value? x)
   (or (jolt-nil? x) (boolean? x) (number? x) (string? x) (keyword? x)
       (symbol-t? x) (char? x) (pvec? x) (pmap? x) (pset? x) (cseq? x)

@@ -6,9 +6,11 @@
 ;; jolt.socket (or jolt.time, or core.async) loaded, every miss on a number, a
 ;; string or a map paid a call into library code: ~0.4 us and 32 B, where the
 ;; site cache answers in ~10 ns. A library can't make one of the runtime's own
-;; scalars, collections, seqs, arrays or a bare Object an instance of a class it
-;; defines (no library class arm may claim one either), so none of those is
-;; handed to a library check, and the site caches their answers again. Arrays
+;; numbers, strings, characters, collections, seqs, arrays or a bare Object an
+;; instance of a class it defines (no library class arm may claim one either),
+;; so none of those is handed to a library check, and the site caches their
+;; answers again. Keywords and symbols still are: the seam lets a library claim
+;; one, and a unit row (uis2.Thing) does. Arrays
 ;; and a bare Object also had no per-kind key, so each miss on one walked every
 ;; arm and the taxonomy: 0.65-0.94 us and 128 B.
 ;;
@@ -56,10 +58,13 @@
 (for-each
   (lambda (v)
     (ask "gate.Thing" v) (ask "java.lang.String" v) (ask "java.io.Serializable" v))
-  (list 1 1.5 "s" #\a (keyword #f "k") (evv "m") (evv "[1]") (evv "#{1}") (evv "(list 1)")
+  (list 1 1.5 "s" #\a (evv "m") (evv "[1]") (evv "#{1}") (evv "(list 1)")
         (evv "(map inc [1])") jolt-nil #t (evv "o") (evv "ba") (evv "la") (evv "oa")
         (evv "(into-array String [\"a\"])")))
 (is "no library check is asked about a scalar, collection, seq, array or Object" "@asked" "0")
+;; ...but it is about a keyword or a symbol, which the seam lets a library claim
+(ask "gate.Thing" (keyword #f "k")) (ask "gate.Thing" (jolt-symbol #f "s"))
+(is "a library check is still asked about a keyword and a symbol" "@asked" "2")
 
 ;; --- answers unchanged -------------------------------------------------------
 (is "misses still miss" "[(miss-long) (miss-map) (miss-file) (miss-object) (miss-bytes) (miss-longs)]"
