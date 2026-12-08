@@ -335,7 +335,13 @@ SHARD-SET ?= test
 # SHARD-TIER=pr leaves out PR-SKIP-GATES: what a pull request runs (ci/plan.sh
 # decides). full, the default, is what a push to main and a merge group run.
 SHARD-TIER ?= full
-SHARD-POOL = $(sort $(filter-out ci $(if $(filter pr,$(SHARD-TIER)),$(PR-SKIP-GATES)),$(if $(filter ci,$(SHARD-SET)),$(CI-GATES),$(TEST-GATES) $(CI-GATES))))
+# SHARD-PR-KEEP: comma-separated PR-SKIP-GATES the pr tier runs anyway, because
+# the PR touches what they measure (ci/plan.sh prgates). Commas, so the list
+# passes through the Termux harness's sh -c as one word.
+SHARD-PR-KEEP ?=
+shard-comma := ,
+SHARD-PR-SKIP = $(filter-out $(subst $(shard-comma), ,$(SHARD-PR-KEEP)),$(PR-SKIP-GATES))
+SHARD-POOL = $(sort $(filter-out ci $(if $(filter pr,$(SHARD-TIER)),$(SHARD-PR-SKIP)),$(if $(filter ci,$(SHARD-SET)),$(CI-GATES),$(TEST-GATES) $(CI-GATES))))
 SHARD-GATES = $(shell printf '%s\n' $(SHARD-POOL) | sh tools/shard-gates.sh '$(SHARD)' '$(SHARDS)' '$(SHARD-WEIGHTS)' '$(QUIET-GATES)' 4)
 # What each gate cost in CI, seconds, for the deal above. The deal used to be
 # every SHARDS-th name of the sorted list, which put selfhost, certify, cts and
