@@ -86,6 +86,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`into` takes zero and one arguments.** `(into)` is `[]` and `(into to)` is
+  `to`, as on the JVM; both used to throw an ArityException.
+
 - **A stale cache entry no longer breaks the recompile that replaces it.** When
   a cached namespace turned out to be built against an older dependency, jolt
   reset the vars it had defined to unbound and recompiled it from source. What
