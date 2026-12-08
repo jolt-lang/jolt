@@ -54,6 +54,11 @@ hits() {
   jolt_with "$1" env JOLT_DEBUG=1 2>&1 >/dev/null \
     | grep -c "\[jolt.aot\] hit probe\.$2\$" || true
 }
+# 1 when namespace probe.$2 was compiled (a cache miss), else 0
+misses() {
+  jolt_with "$1" env JOLT_DEBUG=1 2>&1 >/dev/null \
+    | grep -c "\[jolt.aot\] miss probe\.$2\$" || true
+}
 
 check() {
   label="$1"; got="$2"; want="$3"
@@ -69,10 +74,20 @@ check b "$(hits one envns)" 1          # same value: a hit
 check c "$(run two)" "two two"         # changed: the expansion follows
 check d "$(run -)" "unset unset"       # unset is a value of its own
 check e "$(run one)" "one one"         # and back
+# each value keys its own artifact, so going back to one is a hit, not a compile
+check e2 "$(hits one envns)" 1
 # the consumer folds the reader's key, so it recompiles with it
 check f "$(hits three user)" 0
 # a namespace that never read the variable while compiling keeps its artifact
 check g "$(hits three plain)" 1
+
+# (h) alternating one, two, one, two from an empty cache compiles each value
+# once: the first two runs miss, the next two hit.
+rm -rf "$cache"; cache="$(mktemp -d)"
+alt="$(misses one envns)$(misses two envns)$(misses one envns)$(misses two envns)"
+check h "$alt" "1100"
+alt="$(hits one envns)$(hits two envns)"
+check h2 "$alt" "11"
 
 echo
 echo "aot-cache-env smoke: $pass passed, $fails failed"
