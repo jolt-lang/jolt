@@ -53,7 +53,7 @@
                                          sym-tag-class init-jclass add-jclass
                                          binding-jlocal add-jlocal loop-body note-recur! *jmemo* jmemo
                                          host-call-arg-casts host-call-entry static-invoke host-call-target-class stamp-prim-ret
-                                         with-ret-nhint with-def-ret-nhint site-reenv with-local-info
+                                         with-ret-nhint with-def-ret-nhint site-reenv with-local-info drop-local-kinds with-param-kinds
                                          fi-tag-class fi-adapt-form
                                          parse-params strip-arglist-meta arglist-ret-nkind arglist-type-method? arglist-meta
                                          host-call-node
@@ -242,8 +242,7 @@
       (update :jclasses #(reduce dissoc % names))
       (update :jlocals #(reduce dissoc % names))
       (update :jprims #(reduce dissoc % names))
-      (cond-> (:nkinds env) (update :nkinds #(reduce dissoc % names)))
-      (cond-> (:akinds env) (update :akinds #(reduce dissoc % names)))))
+      (drop-local-kinds names)))
 ;; &env value handed to a macro: a map of each in-scope local SYMBOL to nil
 ;; (Clojure's &env maps locals to compiler binding objects; consumers like
 ;; core.logic's matche only read its keys to tell locals from fresh pattern vars).
@@ -392,10 +391,7 @@
         env* (reduce (fn [e pr] (add-hint e (nth pr 0) (nth pr 1))) env0 (:hints pp))
         env* (reduce (fn [e pr] (add-jclass e (nth pr 0) (nth pr 1))) env* (:jclasses pp))
         env* (reduce (fn [e pr] (add-jlocal e (nth pr 0) (nth pr 1))) env* (:jlocals pp))
-        ;; the params' numeric and array kinds, for a site analyzed again with
-        ;; them as plain locals (Tier-0 loop OSR, interp.ss t0-osr-source)
-        env* (reduce (fn [e pr] (assoc-in e [:nkinds (nth pr 0)] (nth pr 1))) env* (:nhints pp))
-        env* (reduce (fn [e pr] (assoc-in e [:akinds (nth pr 0)] (nth pr 1))) env* (:ahints pp))
+        env* (with-param-kinds env* pp)
         ;; One of the two recur-target roots (the other is loop*): the body is
         ;; where a recur against THIS arity may legally sit, so it is where the
         ;; tail-position check starts.
@@ -1683,8 +1679,11 @@
 ;; The metadata is itself a form (its values may be expressions, ^{:a (f)}), so
 ;; analyze it. nil meta passes the node through. Arglist vectors never reach here —
 ;; analyze-arity reads their items directly — so a ^Type [args] hint is not wrapped.
+;; :lit-form, the literal's own form: what a constant one is keyed by when
+;; Tier-0's object is handed to its tier-up (hoist.clj *live-const*)
 (defn- with-coll-meta [ctx form env node]
-  (let [m (form-coll-meta form)]
+  (let [m (form-coll-meta form)
+        node (assoc node :lit-form form)]
     (if (nil? m)
       node
       (invoke (var-ref "clojure.core" "with-meta") [node (analyze ctx m env)]))))
@@ -1866,18 +1865,13 @@
      ;; level it is compiled as a fn, like any non-def form (child-env)
      (analyze ctx form (assoc (dissoc (if (:top? env) (top-eval-env ctx form env) env) :def-name)
                               :cx (if (and (not (:top? env)) (= :eval (:cx env))) :eval :expression)))
-     ;; :lit-form, the literal's own form: what a constant one is keyed by when
-     ;; Tier-0's object is handed to its tier-up (hoist.clj *live-const*)
      (form-vec? form) (with-coll-meta ctx form env
-                        (assoc (vector-node (mapv #(analyze ctx % env) (form-vec-items form)))
-                               :lit-form form))
+                        (vector-node (mapv #(analyze ctx % env) (form-vec-items form))))
      (form-map? form) (with-coll-meta ctx form env
-                        (assoc (map-node (mapv (fn [p] [(analyze ctx (first p) env)
-                                                        (analyze ctx (second p) env)])
-                                               (form-map-pairs form)))
-                               :lit-form form))
+                        (map-node (mapv (fn [p] [(analyze ctx (first p) env)
+                                                 (analyze ctx (second p) env)])
+                                        (form-map-pairs form))))
      (form-set? form) (with-coll-meta ctx form env
-                        (assoc (set-node (mapv #(analyze ctx % env) (form-set-items form)))
-                               :lit-form form))
+                        (set-node (mapv #(analyze ctx % env) (form-set-items form))))
      (form-list? form) (jtag-node (analyze-list ctx form env) (form-coll-meta form))
      :else (analyze-leaf ctx form env))))

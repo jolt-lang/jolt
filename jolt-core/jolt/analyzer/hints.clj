@@ -776,6 +776,16 @@
 (def ^:private local-info-keys [:hints :dcasts :pcasts :jclasses :jlocals :jprims :nkinds :akinds])
 ;; ENV with what ENV* (a loop's body env) knows about each local
 (defn with-local-info [env env*] (merge env (select-keys env* local-info-keys)))
+;; ENV with the numeric and array kinds of NAMES forgotten (a new binding
+;; shadows them)
+(defn drop-local-kinds [env names]
+  (reduce (fn [e k] (cond-> e (k e) (update k #(reduce dissoc % names)))) env [:nkinds :akinds]))
+;; ENV with the params' numeric and array kinds (PP: parse-params), for a site
+;; analyzed again with them as plain locals (Tier-0 loop OSR, interp.ss
+;; t0-osr-source)
+(defn with-param-kinds [env pp]
+  (let [put (fn [k] (fn [e pr] (assoc-in e [k (nth pr 0)] (nth pr 1))))]
+    (as-> env e (reduce (put :nkinds) e (:nhints pp)) (reduce (put :akinds) e (:ahints pp)))))
 ;; A :jlocals entry whose type was already asked for is kept as that type
 ;; (local-jtype answers either the same): not its init and the env it was bound
 ;; in, which the site would otherwise keep.
