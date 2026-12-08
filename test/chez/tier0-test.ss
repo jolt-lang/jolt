@@ -2272,6 +2272,54 @@
             (ev "(defn ^long tu-rl [x] x)")
             (ev "(dotimes [i 200] (tu-rl i))")
             (ok "tier-up: a def's ^long return hint" (eq? (ev "(= [3 Long/MAX_VALUE] [(tu-rl 7/2) (tu-rl 1e300)])") #t))
+            ;; a tier-up compiles under what the site was analyzed under: the
+            ;; load's *unchecked-math* and *ns*, and the expansions its macros
+            ;; made then (they do not run again)
+            (let ((n0 (tiered)))
+              (ev "(binding [*unchecked-math* true] (eval '(defn tu-uck [^long a] (+ a 1))))")
+              (ev "(dotimes [i 200] (tu-uck 1))")
+              (ok "tier-up: the load's *unchecked-math*"
+                  (eq? (ev "(= (tu-uck Long/MAX_VALUE) Long/MIN_VALUE)") #t))
+              (ok "tier-up: ...compiled" (> (tiered) n0)))
+            (ev "(defmacro tu-nsm [] (str *ns*))")
+            (ev "(binding [*ns* (create-ns 'tu.oth)] (eval '(clojure.core/defn tu-which [] (user/tu-nsm))))")
+            (ev "(dotimes [i 200] (tu.oth/tu-which))")
+            (ok "tier-up: a macro reading *ns* keeps the load's" (equal? (ev "(tu.oth/tu-which)") "tu.oth"))
+            (ev "(def tu-xc (atom 0))")
+            (ev "(defmacro tu-cm [x] (swap! tu-xc inc) x)")
+            (ev "(defn tu-cmf [y] (when (pos? y) (tu-cm (+ y 1))))")
+            (ev "(dotimes [i 200] (tu-cmf 1))")
+            (ok "tier-up: a macro does not expand again" (eq? (ev "(= [@tu-xc (tu-cmf 1)] [1 2])") #t))
+            ;; nested macro calls share their kept expansions: unpacked as a
+            ;; tree, a doseq six deep was millions of forms and ran out of memory
+            (ev "(def tu-dc (atom 0))")
+            (ev "(defmacro tu-dd [n] (if (zero? n) `(swap! tu-dc inc) `(doseq [x# [1 2]] (tu-dd ~(dec n)))))")
+            (ev "(defn tu-ddf [] (tu-dd 6))")
+            (ev "(dotimes [i 200] (tu-ddf))")
+            (ok "tier-up: nested doseq expansions stay shared" (eqv? (ev "@tu-dc") 12800))
+            ;; the constants Tier-0 built are the compiled code's too
+            (ev "(defn tu-lq [] '(1 2 3))")
+            (ev "(defn tu-lv [] [1 2 3])")
+            (ev "(defn tu-lm [] {:a 1})")
+            (ev "(defn tu-ls [] #{:a})")
+            (ev "(defn tu-lr [] #\"a+\")")
+            (ev "(defrecord TuRec [a])")
+            (ev "(defn tu-lrec [] '#user.TuRec{:a 1})")
+            (ev "(def tu-l0 [(tu-lq) (tu-lv) (tu-lm) (tu-ls) (tu-lr) (tu-lrec)])")
+            (ev "(dotimes [i 200] (tu-lq) (tu-lv) (tu-lm) (tu-ls) (tu-lr) (tu-lrec))")
+            (ok "tier-up: literals stay identical?"
+                (eq? (ev "(every? true? (map identical? tu-l0 [(tu-lq) (tu-lv) (tu-lm) (tu-ls) (tu-lr) (tu-lrec)]))") #t))
+            ;; a letrec slot cleared at its last use, before the hot loop
+            (ok "osr: a letfn fn past its last use"
+                (equal? (ev "((fn [n] (letfn [(g [x] (inc x))] (let [a (g 1)] (loop [i 0 acc a] (if (< i n) (recur (inc i) (+ acc i)) acc))))) 20000)")
+                        199990002))
+            ;; the loop's bindings keep the kinds their inits gave them
+            (ok "osr: loop binding kinds"
+                (equal? (let ((k (ce-osr-loop-kinds
+                                  (jolt-ce-read "(loop* [i 0 acc 0.0 s nil] (if (< i 3) (recur (inc i) (+ acc 1.0) s) acc))")
+                                  "user" (jolt-hash-map) '())))
+                          (and (pvec? k) (map (lambda (i) (pvec-nth-d k i #f)) '(0 1 2))))
+                        (list (keyword #f "long") (keyword #f "double") jolt-nil)))
             ;; a long loop inside one call moves to compiled code mid-run (t0-osr)
             (let ((n0 (tiered)))
               (ev "(defn tu-sum [n] (loop [i 0 acc 0] (if (< i n) (recur (inc i) (+ acc i)) acc)))")

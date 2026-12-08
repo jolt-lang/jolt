@@ -731,7 +731,48 @@
           (var-cell-lookup "jolt.backend-scheme.session" "*qualifying-ns*")
           (if (jolt-truthy? src-reg?) ns jolt-nil))
         (lambda () (jolt-ce-emit node def-name))))))
-(define (ce-compile-fn-form form ns def-name reenv locals code-name)
+;; DYN: the dynamic bindings the site was analyzed under (interp.ss t0-site-dyn,
+;; #(*ns* *unchecked-math* *assert* *compiler-options*)), bound again around the
+;; analysis and emit, so (set! *unchecked-math* true) in the file that loaded the
+;; site still holds when a thread outside that load makes it hot.
+(define ce-dyn-vars '("*ns*" "*unchecked-math*" "*assert*" "*compiler-options*"))
+(define (ce-with-site-dyn dyn thunk)
+  (if (vector? dyn)
+      (let ((with-bindings (sa-baked-global 'jolt-with-thread-bindings)))
+        (with-bindings
+          (apply jolt-hash-map
+                 (let loop ((i 0) (nms ce-dyn-vars) (acc '()))
+                   (if (null? nms)
+                       acc
+                       (let ((v (vector-ref dyn i)))
+                         (loop (fx+ i 1) (cdr nms)
+                               (if (and (fx=? i 0) (jolt-nil? v))
+                                   acc
+                                   (cons* (var-cell-lookup "clojure.core" (car nms)) v acc)))))))
+          thunk))
+      (thunk)))
+(define (ce-compile-fn-form form ns def-name reenv locals code-name . dyn)
+  (ce-with-site-dyn (and (pair? dyn) (car dyn))
+    (lambda () (ce-compile-fn-form* form ns def-name reenv locals code-name))))
+;; The constants Tier-0 built for the site's literals (interp.ss t0-live-consts),
+;; handed to the compiled code: each becomes an entry of a pool vector the text
+;; is closed over (|t0$pool|), named where the back end would have rebuilt it
+;; (hoist.clj *live-const*). POOL is a box of the objects, in reverse.
+(define ce-live-ref (sa-baked-global 't0-live-const-ref))
+(define ce-kw-quote (keyword #f "quote"))
+(define ce-kw-form (keyword #f "form"))
+(define ce-kw-lit-form (keyword #f "lit-form"))
+(define (ce-live-const pool)
+  (lambda (node)
+    (let* ((f (jolt-get node (if (eq? (jolt-get node ce-kw-op jolt-nil) ce-kw-quote) ce-kw-form ce-kw-lit-form)
+                        jolt-nil))
+           (v (and (procedure? ce-live-ref) (not (jolt-nil? f)) (ce-live-ref f))))
+      (if v
+          (let ((k (length (unbox pool))))
+            (set-box! pool (cons v (unbox pool)))
+            (string-append "(#3%vector-ref |t0$pool| " (number->string k) ")"))
+          jolt-nil))))
+(define (ce-compile-fn-form* form ns def-name reenv locals code-name)
   (set! ce-tierup-count (+ ce-tierup-count 1))
   (let ((lb (jolt-get reenv ce-kw-line-base jolt-nil))
         (munge (var-deref "jolt.backend-scheme.names" "munge-name")))
@@ -746,26 +787,74 @@
                      ((var-deref "jolt.analyzer" "analyze-in")
                       ctx form reenv (apply jolt-vector locals))))
              (_ (jolt-check-node! node))
-             (scm (ce-emit-node-with node ctx
-                                     (if def-name (ce-def-init-emit ns def-name) jolt-ce-emit))))
+             (pool (box '()))
+             (scm ((sa-baked-global 'jolt-with-thread-bindings)
+                   (jolt-hash-map (var-cell-lookup "jolt.backend-scheme.hoist" "*live-const*")
+                                  (ce-live-const pool))
+                   (lambda ()
+                     (ce-emit-node-with node ctx
+                                        (if def-name (ce-def-init-emit ns def-name) jolt-ce-emit))))))
         (let ((lam (string-append "(lambda ("
                                   (apply string-append (map (lambda (nm) (string-append (munge nm) " ")) locals))
                                   ") " scm ")")))
-          (let ((text (if (string? code-name)
-                          (let ((s (ce-bar-symbol code-name)))
-                            (string-append "(let ((" s " " lam ")) " s ")"))
-                          lam)))
+          (let ((text (let ((t (if (string? code-name)
+                                   (let ((s (ce-bar-symbol code-name)))
+                                     (string-append "(let ((" s " " lam ")) " s ")"))
+                                   lam)))
+                        (if (null? (unbox pool))
+                            t
+                            (string-append "(lambda (|t0$pool|) " t ")")))))
             ;; with source annotations when the trace is on, as any eval is
             ;; (ce-run-emitted), so the compiled code's frames read at their
             ;; lines in a trace and in the sampler, not at the def's
             ;; FORM sits inside its unit, whose line (LB) the markers count from
-            (if (jolt-ce-trace-frames?)
-                (jolt-eval-with-source-at
-                  text
-                  (let ((pos (hc-form-position form)))
-                    (if (and (pmap? pos) (fixnum? lb)) (jolt-assoc pos hc-kw-line lb) pos))
-                  form ns)
-                (jolt-ce-run-datum text #f #f))))))))
+            (let ((v (if (jolt-ce-trace-frames?)
+                         (jolt-eval-with-source-at
+                           text
+                           (let ((pos (hc-form-position form)))
+                             (if (and (pmap? pos) (fixnum? lb)) (jolt-assoc pos hc-kw-line lb) pos))
+                           form ns)
+                         (jolt-ce-run-datum text #f #f))))
+              ;; closed over the pool, it answers what it would have
+              (if (null? (unbox pool))
+                  v
+                  (v (list->vector (reverse (unbox pool))))))))))))
+
+;; A hot loop's binding kinds (interp.ss t0-osr-compile!): its (loop* [b init …]
+;; …) FORM analyzed as it was, in REENV with the OUTER locals in scope, through
+;; the passes, as jolt.passes.numeric settled them (:loop-kinds) -- a vector of
+;; :long / :double / nil, or #f. The OSR source enters the loop from values, not
+;; from its inits, so these are what keeps a literal-init loop's arithmetic
+;; typed there. Analyzed, never run or emitted.
+(define ce-kw-loop-kinds (keyword #f "loop-kinds"))
+(define ce-kw-op (keyword #f "op"))
+(define ce-kw-loop (keyword #f "loop"))
+(define (ce-find-loop n)
+  (cond
+    ((pmap? n)
+     (if (eq? (jolt-get n ce-kw-op jolt-nil) ce-kw-loop)
+         n
+         (pmap-fold-fwd n (lambda (k v acc) (or acc (ce-find-loop v))) #f)))
+    ((pvec? n)
+     (let loop ((i 0))
+       (and (fx<? i (pvec-count n))
+            (or (ce-find-loop (pvec-nth-d n i jolt-nil)) (loop (fx+ i 1))))))
+    (else #f)))
+(define (ce-osr-loop-kinds form ns reenv locals . dyn)
+  (ce-with-site-dyn (and (pair? dyn) (car dyn))
+    (lambda ()
+      (guard (e (#t #f))
+        (parameterize ((jolt-aot-capture #f)
+                       (jolt-aot-tier0-tee #f)
+                       (jolt-eval-site-armed #f)
+                       (jolt-name-frame (make-jolt-name-frame (jolt-form-name-base 0 ns "k:"))))
+          (let* ((ctx (make-analyze-ctx ns))
+                 (node (parameterize ((hc-compiling-to-run #t))
+                         ((var-deref "jolt.analyzer" "analyze-in")
+                          ctx form reenv (apply jolt-vector locals))))
+                 (lp (ce-find-loop (jolt-ce-run-passes node ctx)))
+                 (k (and lp (jolt-get lp ce-kw-loop-kinds jolt-nil))))
+            (and (pvec? k) k)))))))
 
 (define (ce-analyze-form form ns armed)
   (let* ((ctx (make-analyze-ctx ns))
@@ -1160,15 +1249,21 @@
                          (jolt-analyze-emit-form form ns)))))
           ;; analyzed under the form's line base, as the compiled path is, so a
           ;; class is named the same whichever tier runs it (objx-pos-id)
-          (let-values (((node ctx)
-                        (parameterize ((hc-probe-expansions probe)
-                                       (jolt-emit-line-base base)
-                                       (jolt-name-frame frame)
-                                       (jolt-eval-site-armed #f))
-                          (ce-analyze-form form ns armed))))
+          ;; each macro expansion, logged for the sites Tier-0 makes from this
+          ;; form to keep (host-contract.ss hc-expansion-log): a tier-up analyzes
+          ;; their source again without running a macro a second time
+          (let*-values (((xlog) (make-eq-hashtable))
+                        ((node ctx)
+                         (parameterize ((hc-probe-expansions probe)
+                                        (hc-expansion-log xlog)
+                                        (jolt-emit-line-base base)
+                                        (jolt-name-frame frame)
+                                        (jolt-eval-site-armed #f))
+                           (ce-analyze-form form ns armed))))
             (let* ((saved5 (vector-ref frame 5))
                    (thunk-or-punt
-                    (parameterize ((jolt-name-frame frame))
+                    (parameterize ((jolt-name-frame frame)
+                                   (hc-expansion-log xlog))
                       (ce-tier0-try-eval node ctx ns armed form outer))))
               (if (eq? thunk-or-punt ce-tier0-punt)
                   (begin

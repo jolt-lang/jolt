@@ -794,8 +794,12 @@
         lk (loop-kinds names ik (get node :body) tenv)
         te (reduce (fn [t i] (rebind-boxed (assoc t (nth names i) (nth lk i)) (nth names i) false))
                    tenv (range (count names)))]
+    ;; :loop-kinds: what each binding settled as, for Tier-0's loop OSR to cast
+    ;; the values it enters the compiled loop with (interp.ss t0-osr-source),
+    ;; which a literal init would otherwise have typed
     [nil (assoc node
                 :bindings (nth inits 1)
+                :loop-kinds lk
                 :body (nth (an (get node :body) te) 1))]))
 
 (defn- an-if [node tenv]

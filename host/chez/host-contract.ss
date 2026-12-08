@@ -563,13 +563,29 @@
 (define hc-probe-expansions (make-thread-parameter '()))
 ;; The compiler's expansion: the call form's position carried onto the
 ;; expansion (hc-propagate-pos), so code a macro built names the call site.
+;; Tier-0 tier-up (interp.ss) analyzes a site's source a second time. A macro
+;; must not run again there: a second run repeats its side effects and expands
+;; under the bindings in force at tier-up, not at load (*ns*, *assert*). So
+;; while a form Tier-0 runs is analyzed, each expansion is logged (call form ->
+;; expansion, by identity); the site keeps it beside the call form it packs, and
+;; the tier-up's analysis is handed the same expansion back (replay). Both are
+;; eq-hashtables or #f.
+(define hc-expansion-log (make-thread-parameter #f))
+(define hc-expansion-replay (make-thread-parameter #f))
 (define (hc-expand-1 ctx form . maybe-env)
-  (let ((hit (and (pair? (hc-probe-expansions))
-                  (or (null? maybe-env) (eqv? 0 (jolt-count (car maybe-env))))
-                  (assq form (hc-probe-expansions)))))
-    (if hit
-        (cdr hit)
-        (hc-propagate-pos form (apply hc-expand-1-raw ctx form maybe-env)))))
+  (let* ((replay (hc-expansion-replay))
+         (again (and replay (hashtable-ref replay form #f))))
+    (if again
+        (car again)
+        (let* ((hit (and (pair? (hc-probe-expansions))
+                         (or (null? maybe-env) (eqv? 0 (jolt-count (car maybe-env))))
+                         (assq form (hc-probe-expansions))))
+               (x (if hit
+                      (cdr hit)
+                      (hc-propagate-pos form (apply hc-expand-1-raw ctx form maybe-env))))
+               (log (hc-expansion-log)))
+          (when log (hashtable-set! log form (list x)))
+          x))))
 ;; What the macro itself returned. clojure.core/macroexpand-1 answers this: the
 ;; reference's hands back the expander's value untouched, so (meta
 ;; (macroexpand-1 '(when x y))) is nil there -- the position the compiler gives

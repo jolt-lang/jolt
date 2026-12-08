@@ -276,6 +276,12 @@
 ;;                           trimmed to what analyzing its :src-form again needs
 ;;                           (Tier-0 tier-up and loop OSR; analyzer analyze-in).
 ;;                           A :loop carries :src-form too; a spliced one neither.
+;;   :lit-form               on a :vector/:map/:set/:regex literal, the form it
+;;                           was analyzed from: a constant one's key to the object
+;;                           Tier-0 built for it (hoist.clj *live-const*).
+;;   :loop-kinds             on a :loop, each binding's settled kind (:long,
+;;                           :double or nil) after the fixpoint
+;;                           (jolt.passes.numeric an-loop; Tier-0 loop OSR).
 ;;   :live-names :src-ns     what a SPLICED copy of that literal actually
 ;;                           captures, and the namespace its form was written in
 ;;                           (jolt.passes.inline).

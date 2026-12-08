@@ -773,7 +773,7 @@
 ;; captures -- but not the locals, nor (given NAMES) what is known about the
 ;; others, which would keep the enclosing scope's maps alive for as long as the
 ;; fn -- plus the FILE and LINE-BASE its classes are numbered from.
-(def ^:private local-info-keys [:hints :dcasts :pcasts :jclasses :jlocals :jprims])
+(def ^:private local-info-keys [:hints :dcasts :pcasts :jclasses :jlocals :jprims :nkinds :akinds])
 ;; ENV with what ENV* (a loop's body env) knows about each local
 (defn with-local-info [env env*] (merge env (select-keys env* local-info-keys)))
 ;; A :jlocals entry whose type was already asked for is kept as that type

@@ -168,10 +168,17 @@
 ;; stamp-site-consts) comes from the process-wide table, so every spliced copy
 ;; and the fn itself hand back one object; the hoist makes it one lookup per def
 ;; load. Unstamped, the construction is the site's own.
+;;
+;; *live-const*, when bound (a Tier-0 tier-up, compile-eval.ss ce-compile-fn-form):
+;; a fn of the node answering the text that names the object Tier-0 already made
+;; for it, or nil. The compiled code then hands back the object the interpreted
+;; site did, so a literal stays identical? across the tier-up.
+(def ^:dynamic *live-const* nil)
 (defn site-const [node s]
-  (if-let [id (:site-id node)]
-    (str "(jolt-site-const " (chez-str-lit id) " (lambda () " s "))")
-    s))
+  (or (when-let [live *live-const*] (live node))
+      (if-let [id (:site-id node)]
+        (str "(jolt-site-const " (chez-str-lit id) " (lambda () " s "))")
+        s)))
 
 (defn hoist-coll-literal [node expr]
   (if (ir/const-coll-node? node)

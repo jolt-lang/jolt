@@ -363,6 +363,26 @@
 (define t0-kw-items        (keyword #f "items"))
 (define t0-kw-pairs        (keyword #f "pairs"))
 (define t0-kw-source       (keyword #f "source"))
+(define t0-kw-lit-form     (keyword #f "lit-form"))
+
+;; The constants Tier-0 builds once per site -- a quoted form's value, a regex
+;; literal, a constant collection literal -- by the form they were built from
+;; (the quote's datum, the literal's :lit-form). A site packs such a form as it
+;; is (t0-pack), so its tier-up analyzes that very form, and the compiled code
+;; is handed this object for it (compile-eval.ss ce-live-const) instead of
+;; building its own: the literal stays identical? across the tier-up, as it is
+;; across calls on either tier. An entry lives as long as its form, which
+;; the site's packed source keeps.
+;; Ephemeron, not weak: a value built from its form may hold on to it.
+(define t0-live-consts (make-ephemeron-eq-hashtable))
+(define t0-live-mu (make-mutex))
+(define (t0-live-const! form val)
+  (when (and form (not (jolt-nil? form)))
+    (jolt-with-mutex t0-live-mu (hashtable-set! t0-live-consts form val))))
+(define (t0-live-const-ref form)
+  (jolt-with-mutex t0-live-mu (hashtable-ref t0-live-consts form #f)))
+(define (t0-live-const? form)
+  (jolt-with-mutex t0-live-mu (hashtable-contains? t0-live-consts form)))
 (define t0-kw-eval-site    (keyword #f "eval-site"))
 (define t0-kw-line         (keyword #f "line"))
 (define t0-kw-column       (keyword #f "column"))
@@ -1115,7 +1135,9 @@
       (let ((val (guard (e (#t t0-punt)) (build-fn t0-empty-frame))))
         (if (eq? val t0-punt)
             build-fn
-            (lambda (frame) val)))
+            (begin
+              (t0-live-const! (t0-ir-get node t0-kw-lit-form) val)
+              (lambda (frame) val))))
       build-fn))
 
 ;; --- flat frame & closure runtime helpers -----------------------------------
@@ -1472,8 +1494,25 @@
   (fields (mutable heat) (mutable state) (mutable proc) (mutable insts) (mutable ninsts)
           (mutable packed) (mutable size)
           file ns def-name renv rdef lbase free-names boxed once? self shared?
-          epoch)                        ; jolt-resolve-epoch when the site was made
-  (nongenerative jolt-t0-tier-v4))
+          epoch                         ; jolt-resolve-epoch when the site was made
+          dyn)                          ; t0-site-dyn when the site was made
+  (nongenerative jolt-t0-tier-v5))
+
+;; The dynamic bindings the compiler reads, as they were when a site was made:
+;; its source was analyzed under them, and a tier-up analyzes it again under the
+;; same (ce-compile-fn-form), not under whatever the thread that makes it hot
+;; has bound. #(*ns* *unchecked-math* *assert* *compiler-options*); a site made
+;; under the same values as the one before shares that one's vector.
+(define t0-dyn-last #f)
+(define (t0-site-dyn)
+  (let* ((rd (lambda (nm) (guard (e (#t jolt-nil)) (var-deref "clojure.core" nm))))
+         (v (vector (rd "*ns*") (rd "*unchecked-math*") (rd "*assert*") (rd "*compiler-options*")))
+         (last t0-dyn-last))
+    (if (and last
+             (eq? (vector-ref last 0) (vector-ref v 0)) (eq? (vector-ref last 1) (vector-ref v 1))
+             (eq? (vector-ref last 2) (vector-ref v 2)) (eq? (vector-ref last 3) (vector-ref v 3)))
+        last
+        (begin (set! t0-dyn-last v) v))))
 
 (define t0-tierup-threshold
   (let* ((s (getenv "JOLT_TIERUP_THRESHOLD"))
@@ -1500,7 +1539,9 @@
 ;; tag   0 list (any seq: a seq form is code either way), 1 vector, 2 map (k v …
 ;;       in iteration order), 3 set; +4 a reader ctor-call form, +8 a #= result,
 ;;       +16 a map whose source key order the reader recorded (its k v … are
-;;       that order). The marks are the reader's identity-keyed side tables
+;;       that order), +32 a macro call packed with its expansion, as item 0
+;;       ahead of its own items (hc-expansion-log: a tier-up replays it rather
+;;       than running the macro again). The marks are the reader's identity-keyed side tables
 ;;       (reader.ss rdr-map-order, rdr-ctor-forms, rdr-eval-results), which a
 ;;       rebuilt form would otherwise lose.
 ;; meta  #f, a fixnum for the position map the reader stamps on a list
@@ -1579,6 +1620,19 @@
            (jolt-hash-map-build (list t0-kw-line l t0-kw-column c t0-kw-file file)))))
     (else m)))
 
+;; about what a reader form keeps, for the budget: a node and a position map per
+;; collection, a symbol record per symbol
+(define (t0-form-size x)
+  (let walk ((x x) (n 0))
+    (cond ((fx>? n 1048576) n)
+          ((cseq? x) (fold-left (lambda (n e) (walk e n)) (fx+ n 160) (seq->list x)))
+          ((pvec? x) (let loop ((i 0) (n (fx+ n 160)))
+                       (if (fx<? i (pvec-count x)) (loop (fx+ i 1) (walk (pvec-nth-d x i jolt-nil) n)) n)))
+          ((pmap? x) (pmap-fold-fwd x (lambda (k v n) (walk v (walk k n))) (fx+ n 160)))
+          ((pset? x) (fold-left (lambda (n e) (walk e n)) (fx+ n 160) (seq->list x)))
+          ((symbol-t? x) (fx+ n 48))
+          (else (fx+ n 16)))))
+
 (define (t0-pack x fbox size)
   (let ((memo (let ((b (t0-pack-memo)))
                 (and b (or (unbox b) (let ((h (make-eq-hashtable))) (set-box! b h) h))))))
@@ -1590,7 +1644,20 @@
     (define (marks x) (fx+ (if (rdr-ctor-call? x) 4 0) (if (rdr-eval-result? x) 8 0)))
     (cond
       ((and memo (hashtable-ref memo x #f)) => (lambda (v) v))
-      ((cseq? x) (node (marks x) (jolt-meta x) (map (lambda (e) (t0-pack e fbox size)) (seq->list x))))
+      ;; a literal Tier-0 built a constant from is kept as the very form, for
+      ;; the tier-up to be handed that constant by it (t0-live-consts)
+      ((and (or (cseq? x) (pvec? x) (pmap? x) (pset? x) (symbol-t? x)) (t0-live-const? x))
+       (set-box! size (fx+ (unbox size) (t0-form-size x)))
+       (make-t0-pk-leaf x))
+      ((cseq? x)
+       ;; a macro call keeps its expansion (hc-expansion-log), packed ahead of
+       ;; its items, for the tier-up to replay instead of running the macro
+       (let* ((log (hc-expansion-log))
+              (ex (and log (hashtable-ref log x #f)))
+              (items (map (lambda (e) (t0-pack e fbox size)) (seq->list x))))
+         (if ex
+             (node (fx+ 32 (marks x)) (jolt-meta x) (cons (t0-pack (car ex) fbox size) items))
+             (node (marks x) (jolt-meta x) items))))
       ((pvec? x)
        (node (fx+ 1 (marks x)) (jolt-meta x)
              (let loop ((i (fx- (pvec-count x) 1)) (acc '()))
@@ -1605,13 +1672,24 @@
       ((or (vector? x) (t0-pk-leaf? x)) (make-t0-pk-leaf x))
       (else x))))
 
+;; A packed node shared by t0-pack-memo is unpacked once and shared again, as
+;; Tier-0 saw it. Unpacked as a tree instead, a macro call nested in macro calls
+;; comes back once per enclosing call's items AND once per its expansion: a
+;; doseq body under a few macro layers per doseq level grows exponentially in
+;; the nesting, where the shared form is linear.
 (define (t0-unpack v file)
+  (t0-unpack* v file (make-eq-hashtable)))
+
+(define (t0-unpack* v file memo)
   (cond
+    ((and (vector? v) (hashtable-ref memo v #f)) => (lambda (x) x))
     ((vector? v)
      (let* ((tag (vector-ref v 0))
             (meta (t0-unpack-meta (vector-ref v 1) file))
+            (ex? (fxlogtest tag 32))
+            (start (if ex? 3 2))
             (items (let loop ((i (fx- (vector-length v) 1)) (acc '()))
-                     (if (fx<? i 2) acc (loop (fx- i 1) (cons (t0-unpack (vector-ref v i) file) acc)))))
+                     (if (fx<? i start) acc (loop (fx- i 1) (cons (t0-unpack* (vector-ref v i) file memo) acc)))))
             (kind (fxlogand tag 3))
             (x (case kind
                  ((0) (apply jolt-list items))
@@ -1622,6 +1700,10 @@
        (when (fxlogtest tag 16) (rdr-map-order-set! x items))
        (when (fxlogtest tag 4) (rdr-mark-ctor-form x))
        (when (fxlogtest tag 8) (rdr-mark-eval-result x))
+       (when ex?
+         (let ((replay (hc-expansion-replay)))
+           (when replay (hashtable-set! replay x (list (t0-unpack* (vector-ref v 2) file memo))))))
+       (hashtable-set! memo v x)
        x))
     ((t0-pk-leaf? v) (t0-pk-leaf-v v))
     (else v)))
@@ -1660,8 +1742,10 @@
          (pmap? reenv)
          (or (fxzero? nc) (jolt-nil? (t0-ir-get node t0-kw-live-names)))
          (jolt-with-mutex t0-tierup-mu
-           (or (< t0-retained t0-tierup-budget)
-               (begin (t0-reclaim!) (< t0-retained t0-tierup-budget))))
+           ;; dead sites are returned as sites are made, not only once the
+           ;; budget is spent: one that tiered up keeps nothing in the count,
+           ;; but its record stays queued until the guardian is asked
+           (begin (t0-reclaim!) (< t0-retained t0-tierup-budget)))
          (let* ((fbox (box #f))
                 (size (box 0))
                 (packed (t0-pack form fbox size))
@@ -1670,7 +1754,7 @@
                                     (unbox fbox) ns def-name (t0-intern-renv reenv)
                                     (t0-ir-get reenv t0-kw-def-name*) (t0-ir-get reenv t0-kw-line-base)
                                     free-names boxed once? self (and (fxzero? nc) (not self))
-                                    jolt-resolve-epoch)))
+                                    jolt-resolve-epoch (t0-site-dyn))))
            (jolt-with-mutex t0-tierup-mu
              (set! t0-retained (+ t0-retained size)))
            (t0-tier-guardian tier)
@@ -1763,21 +1847,43 @@
         (when (and (string? raw) (not (string=? raw (vector-ref src 0))))
           (srcreg-alias-code-name! raw (vector-ref src 0)))))))
 
+;; A tier-up's compile, guarded: any failure leaves the site on Tier-0, but an
+;; interrupt that lands in it is the caller's, so it is raised again once the
+;; site is settled (t0-compile-rethrow), not swallowed with the failure.
+(define t0-compile-pending (make-thread-parameter #f))
+(define (t0-compile-interrupt? e)
+  (and (jolt-ex-info-record? e)
+       (member (jolt-ex-info-record-class-name e)
+               '("java.lang.InterruptedException" "java.lang.ThreadDeath"))
+       #t))
+(define (t0-guard-compile thunk)
+  (guard (e ((t0-compile-interrupt? e) (let ((b (t0-compile-pending))) (when b (set-box! b e))) #f)
+            (#t #f))
+    (thunk)))
+(define (t0-compile-rethrow b)
+  (let ((e (unbox b))) (when e (raise e))))
+
 (define (t0-tierup! tier)
   (when (jolt-with-mutex t0-tierup-mu
           (and (eq? (t0-tier-state tier) 'cold)
                (t0-tier-packed tier)
                (begin (t0-tier-state-set! tier 'compiling) #t)))
-    (let* ((cmp (or t0-ce-compile-fn
+    (let* ((pending (box #f))
+           (cmp (or t0-ce-compile-fn
                     (let ((f (sa-baked-global 'ce-compile-fn-form)))
                       (set! t0-ce-compile-fn f)
                       f)))
            (maker (and (procedure? cmp)
                        (t0-tier-faithful? tier)
-                       (guard (e (#t #f))
-                         (let ((v (cmp (t0-tier-source tier) (t0-tier-ns tier) (t0-tier-def-name tier)
-                                       (t0-tier-reenv tier) (t0-tier-locals tier) #f)))
-                           (and (procedure? v) v)))))
+                       (parameterize ((t0-compile-pending pending))
+                        (t0-guard-compile
+                         (lambda ()
+                           ;; the expansions unpacked with the source, replayed
+                           (parameterize ((hc-expansion-replay (make-eq-hashtable)))
+                             (let ((v (cmp (t0-tier-source tier) (t0-tier-ns tier) (t0-tier-def-name tier)
+                                           (t0-tier-reenv tier) (t0-tier-locals tier) #f
+                                           (t0-tier-dyn tier))))
+                               (and (procedure? v) v))))))))
            (p (and maker
                    (if (t0-tier-shared? tier)
                        (guard (e (#t #f)) (let ((v (maker))) (and (procedure? v) v)))
@@ -1801,7 +1907,8 @@
            (jolt-with-mutex t0-stats-mu (set! t0-stat-tiered (+ t0-stat-tiered 1))))
           (else
            (t0-tier-state-set! tier 'failed)
-           (jolt-with-mutex t0-stats-mu (set! t0-stat-tier-failed (+ t0-stat-tier-failed 1)))))))))
+           (jolt-with-mutex t0-stats-mu (set! t0-stat-tier-failed (+ t0-stat-tier-failed 1))))))
+      (t0-compile-rethrow pending))))
 
 ;; An arity entry that counts. Unsynchronized: a lost decrement only delays the
 ;; tier-up, and t0-tierup! runs once whoever reaches zero.
@@ -1913,13 +2020,13 @@
           ;; (#f when none): the compiled loop's code is named by it, so its
           ;; frames read as that fn's in a trace and in the sampler
           frame-name frame-rec)
-  (nongenerative jolt-t0-osr-v2))
+  (nongenerative jolt-t0-osr-v3))
 (define t0-osr-factor 10)
 
 ;; A loop's env keeps what the analyzer knew about every local in scope
 ;; (analyzer :reenv); the compiled loop binds only NAMES, so that is all it keeps.
 (define t0-local-info-kws
-  (map (lambda (k) (keyword #f k)) '("hints" "dcasts" "pcasts" "jclasses" "jlocals" "jprims")))
+  (map (lambda (k) (keyword #f k)) '("hints" "dcasts" "pcasts" "jclasses" "jlocals" "jprims" "nkinds" "akinds")))
 (define (t0-trim-renv reenv names)
   (fold-left
    (lambda (r k)
@@ -1973,8 +2080,7 @@
                 (outer (and own (t0-osr-outer env own))))
            (and outer
                 (jolt-with-mutex t0-tierup-mu
-                  (or (< t0-retained t0-tierup-budget)
-                      (begin (t0-reclaim!) (< t0-retained t0-tierup-budget))))
+                  (begin (t0-reclaim!) (< t0-retained t0-tierup-budget)))
                 (let* ((fbox (box #f))
                        (size (box 0))
                        (packed (t0-pack form fbox size))
@@ -1985,7 +2091,7 @@
                                           (t0-ir-get reenv t0-kw-def-name*)
                                           (t0-ir-get reenv t0-kw-line-base)
                                           (apply jolt-vector (append (car outer) own))
-                                          #f #f #f #f jolt-resolve-epoch
+                                          #f #f #f #f jolt-resolve-epoch (t0-site-dyn)
                                           (list->vector (cdr outer)) base (length own)
                                           (t0-cctx-fn-frame cctx) (t0-cctx-fn-rec cctx))))
                   (jolt-with-mutex t0-tierup-mu
@@ -1993,33 +2099,89 @@
                   (t0-tier-guardian tier)
                   tier))))))
 
-;; (loop* [b b …] body…): the loop entered again from its locals' values
-(define (t0-osr-source tier)
-  (let* ((form (t0-unpack (t0-tier-packed tier) (t0-tier-file tier)))
-         (items (seq->list form))
+;; (loop* [b b …] body…): the loop entered again from its locals' values, FORM
+;; being the loop's own source. KINDS (ce-osr-loop-kinds) casts each value to
+;; the kind its binding settled as, (long b) or (double b): the value already is
+;; one, and the cast is what types the binding as its literal init did, so the
+;; compiled loop's arithmetic is the one the compiled path gives it.
+(define t0-sym-long (jolt-symbol "clojure.core" "long"))
+(define t0-sym-double (jolt-symbol "clojure.core" "double"))
+(define t0-kw-long* (keyword #f "long"))
+(define t0-kw-double* (keyword #f "double"))
+;; OUTER are the locals in scope at the loop: one with a numeric or array kind
+;; in REENV (a ^long/^double param, a ^doubles/… param or let local, analyzer
+;; :nkinds / :akinds) is bound again around the loop as that kind, (long x) or
+;; ^doubles x, since the maker passes it in as a plain local.
+(define t0-kw-nkinds (keyword #f "nkinds"))
+(define t0-kw-akinds (keyword #f "akinds"))
+(define t0-kw-tag (keyword #f "tag"))
+(define (t0-osr-outer-binds reenv outer)
+  (let ((nk (t0-ir-get reenv t0-kw-nkinds))
+        (ak (t0-ir-get reenv t0-kw-akinds)))
+    (fold-right
+     (lambda (nm acc)
+       (let ((n (and (pmap? nk) (jolt-get nk nm #f)))
+             (a (and (pmap? ak) (jolt-get ak nm #f)))
+             (v (jolt-symbol #f nm)))
+         (cond
+           ((keyword-t? a)
+            (cons* (jolt-with-meta (jolt-symbol #f nm)
+                                   (jolt-hash-map t0-kw-tag (jolt-symbol #f (keyword-t-name a))))
+                   v acc))
+           ((eq? n t0-kw-long*) (cons* v (jolt-list t0-sym-long v) acc))
+           ((eq? n t0-kw-double*) (cons* v (jolt-list t0-sym-double v) acc))
+           (else acc))))
+     '() outer)))
+(define t0-sym-let* (jolt-symbol #f "let*"))
+(define (t0-osr-wrap-outer form reenv outer)
+  (let ((bs (t0-osr-outer-binds reenv outer)))
+    (if (null? bs) form (jolt-list t0-sym-let* (apply jolt-vector bs) form))))
+(define (t0-osr-source form kinds)
+  (let* ((items (seq->list form))
          (bv (cadr items))
          (nbv (let loop ((i (fx- (pvec-count bv) 2)) (acc '()))
                 (if (fx<? i 0)
                     (apply jolt-vector acc)
-                    (let ((s (pvec-nth-d bv i jolt-nil)))
-                      (loop (fx- i 2) (cons* s (jolt-symbol #f (symbol-t-name s)) acc))))))
+                    (let* ((s (pvec-nth-d bv i jolt-nil))
+                           (v (jolt-symbol #f (symbol-t-name s)))
+                           (k (and kinds (pvec-nth-d kinds (fxquotient i 2) jolt-nil)))
+                           (init (cond ((eq? k t0-kw-long*) (jolt-list t0-sym-long v))
+                                       ((eq? k t0-kw-double*) (jolt-list t0-sym-double v))
+                                       (else v))))
+                      (loop (fx- i 2) (cons* s init acc))))))
          (bm (jolt-meta bv))
          (x (apply jolt-list (car items) (if (jolt-nil? bm) nbv (jolt-with-meta nbv bm)) (cddr items)))
          (m (jolt-meta form)))
     (if (jolt-nil? m) x (jolt-with-meta x m))))
+
+;; the loop's binding kinds, from its source analyzed in the outer locals alone
+(define t0-ce-loop-kinds-fn #f)
+(define (t0-osr-kinds tier form locals)
+  (let ((f (or t0-ce-loop-kinds-fn
+               (let ((f (sa-baked-global 'ce-osr-loop-kinds)))
+                 (set! t0-ce-loop-kinds-fn f)
+                 f)))
+        (outer (list-head locals (fx- (length locals) (t0-osr-k tier)))))
+    ;; analyzed with the outer locals' kinds bound, as the loop source will be
+    (and (procedure? f)
+         (f (t0-osr-wrap-outer form (t0-tier-reenv tier) outer)
+            (t0-tier-ns tier) (t0-tier-reenv tier) outer (t0-tier-dyn tier)))))
 
 (define (t0-osr-compile! tier)
   (when (jolt-with-mutex t0-tierup-mu
           (and (eq? (t0-tier-state tier) 'cold)
                (t0-tier-packed tier)
                (begin (t0-tier-state-set! tier 'compiling) #t)))
-    (let* ((cmp (or t0-ce-compile-fn
+    (let* ((pending (box #f))
+           (cmp (or t0-ce-compile-fn
                     (let ((f (sa-baked-global 'ce-compile-fn-form)))
                       (set! t0-ce-compile-fn f)
                       f)))
            (maker (and (procedure? cmp)
                        (t0-tier-faithful? tier)
-                       (guard (e (#t #f))
+                       (parameterize ((t0-compile-pending pending))
+                        (t0-guard-compile
+                         (lambda ()
                          (let* ((nm (t0-osr-frame-name tier))
                                 (rec (t0-osr-frame-rec tier))
                                 (nm (and (string? nm) nm)))
@@ -2027,9 +2189,17 @@
                            ;; its frame name; the compiled loop's frames look it
                            ;; up there
                            (when (and nm (vector? rec)) (srcreg-note-record! nm rec))
-                           (let ((v (cmp (t0-osr-source tier) (t0-tier-ns tier) #f
-                                         (t0-tier-reenv tier) (t0-tier-locals tier) nm)))
-                             (and (procedure? v) v)))))))
+                           (parameterize ((hc-expansion-replay (make-eq-hashtable)))
+                             (let* ((form (t0-unpack (t0-tier-packed tier) (t0-tier-file tier)))
+                                    (locals (t0-tier-locals tier))
+                                    (kinds (t0-osr-kinds tier form locals))
+                                    (v (cmp (t0-osr-wrap-outer (t0-osr-source form kinds)
+                                                               (t0-tier-reenv tier)
+                                                               (list-head locals (fx- (length locals) (t0-osr-k tier))))
+                                            (t0-tier-ns tier) #f
+                                            (t0-tier-reenv tier) locals nm
+                                            (t0-tier-dyn tier))))
+                               (and (procedure? v) v))))))))))
       (jolt-with-mutex t0-tierup-mu
         (t0-release! tier)
         (t0-tier-proc-set! tier maker)
@@ -2037,7 +2207,8 @@
       (jolt-with-mutex t0-stats-mu
         (if maker
             (set! t0-stat-tiered (+ t0-stat-tiered 1))
-            (set! t0-stat-tier-failed (+ t0-stat-tier-failed 1)))))))
+            (set! t0-stat-tier-failed (+ t0-stat-tier-failed 1))))
+      (t0-compile-rethrow pending))))
 
 ;; run the compiled loop from FRAME's values
 (define (t0-osr-run tier maker frame)
@@ -2052,7 +2223,11 @@
                  acc
                  (loop (fx- i 1)
                        (cons (let ((x (vector-ref slots i)))
-                               (if (pair? x) (unbox (vector-ref frame (car x))) (vector-ref frame x)))
+                               ;; a letrec slot past its last use is cleared, not a
+                               ;; box: the loop does not read it, so pass it as is
+                               (if (pair? x)
+                                   (let ((b (vector-ref frame (car x)))) (if (box? b) (unbox b) b))
+                                   (vector-ref frame x)))
                              acc)))))))
 
 ;; the loop body a recur calls: counts, then runs the compiled loop once it is
@@ -5346,7 +5521,13 @@
                  (t0-materialize-quoted form #t cctx))))
       (if (eq? val t0-punt)
           (lambda (frame) (t0-materialize-quoted form #t #f))
-          (lambda (frame) val)))))
+          (begin
+            ;; any object with an identity: a reader-built record or type
+            ;; literal is one too, kept as itself by t0-pack
+            (unless (or (fixnum? form) (char? form) (boolean? form) (jolt-nil? form)
+                        (keyword-t? form))
+              (t0-live-const! form val))
+            (lambda (frame) val))))))
 
 (define (t0-compile-vector node cctx env next-slot max-box)
   (let* ((items (t0-ir-get node t0-kw-items))
@@ -5483,7 +5664,9 @@
          (val (guard (e (#t t0-punt)) (ctor src))))
     (if (eq? val t0-punt)
         (lambda (frame) (ctor src))
-        (lambda (frame) val))))
+        (begin
+          (t0-live-const! (t0-ir-get node t0-kw-lit-form) val)
+          (lambda (frame) val)))))
 
 (define (t0-compile-throw node cctx env next-slot max-box tail?)
   (let* ((expr-nd (t0-ir-get node t0-kw-expr))
