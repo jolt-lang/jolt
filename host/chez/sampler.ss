@@ -62,7 +62,7 @@
 (define (sample-rec-sites r) (vector-ref r 4))
 
 ;; A stack is a vector of sites, innermost first. A site is #(id name
-;; source-pair code-weak-pair), one per thread for each place a frame was seen stopped, so two
+;; source-pair code-weak-pair t0-weak-pair-or-#f), one per thread for each place a frame was seen stopped, so two
 ;; stacks are the same when their sites are the same objects, and the hash folds
 ;; the small fixnum ids.
 (define (sample-stack-hash v)
@@ -81,19 +81,36 @@
            (or (fx=? i n)
                (and (eq? (vector-ref a i) (vector-ref b i)) (loop (fx+ i 1))))))))
 
+;; A Tier-0 call-site helper's code (interp.ss, every one named "t0-sf…") is
+;; shared by every interpreted fn; the fn is the t0-frame-site record the frame
+;; keeps live, so such a frame's site is keyed by that record instead, and
+;; resolves through it (srcreg-t0-site-frames). The codes seen, so the name is
+;; read once per code.
+(define sample-t0-codes (make-weak-eq-hashtable))
+(define (sample-t0-code? code)
+  (let ((hit (hashtable-ref sample-t0-codes code 'unseen)))
+    (if (eq? hit 'unseen)
+        (let* ((nm (sa-code-name code))
+               (t0? (and nm (fx>=? (string-length nm) 5) (string=? (substring nm 0 5) "t0-sf"))))
+          (hashtable-set! sample-t0-codes code t0?)
+          t0?)
+        hit)))
 (define (sample-site! r code offset frame)
   (let* ((sites (sample-rec-sites r))
-         (by-off (hashtable-ref sites code '()))
+         (t0 (and (sample-t0-code? code) (let ((io (sa-frame-inspector frame))) (and io (srcreg-t0-site-of io)))))
+         (key (or t0 code))
+         (by-off (hashtable-ref sites key '()))
          (hit (assv offset by-off)))
     (if hit
         (cdr hit)
         ;; the code only weakly: the site is the value of SITES, a weak table
         ;; keyed by that code, and a value holding its key strongly keeps the key,
-        ;; and every dead fn's code it reaches, for as long as the samples live
+        ;; and every dead fn's code it reaches, for as long as the samples live.
+        ;; A Tier-0 record is held weakly for the same reason.
         (let ((site (vector (vector-ref r 8) (sa-code-name code) (sa-frame-source-pair frame)
-                            (weak-cons code #f))))
+                            (weak-cons code #f) (and t0 (weak-cons t0 #f)))))
           (vector-set! r 8 (fx+ 1 (vector-ref r 8)))
-          (hashtable-set! sites code (cons (cons offset site) by-off))
+          (hashtable-set! sites key (cons (cons offset site) by-off))
           site))))
 
 ;; The scheduler's own frames sit above the interrupted call: this client, and
@@ -129,7 +146,7 @@
                 (begin (vector-set! cell 0 (fx+ 1 (vector-ref cell 0)))
                        (vector-set! cell 1 (+ weight (vector-ref cell 1))))
                 (hashtable-set! (sample-rec-stacks r) key (vector 1 weight)))))))))
-(define sample-truncated-site (vector -1 "[truncated]" #f #f))
+(define sample-truncated-site (vector -1 "[truncated]" #f #f #f))
 
 ;; The next tick demand, from the demand PREV just spent, the CPU nanoseconds
 ;; SPENT doing it and the nanoseconds REMAINING to the next sample: ticks per
@@ -209,11 +226,16 @@
 (define (sample-site-frames site cache)
   (or (hashtable-ref cache site #f)
       (let* ((nm (vector-ref site 1))
-             (fs (if (eq? site sample-truncated-site)
-                     (list (vector "[truncated]" #f #f #f))
-                     (map sample-frame-row
-                          (srcreg-logical-frames nm (lambda () (vector-ref site 2))
-                                                 (sample-site-code site))))))
+             (t0 (let ((w (vector-ref site 4)))
+                   (and (weak-pair? w) (not (bwp-object? (car w))) (car w))))
+             (fs (cond
+                   ((eq? site sample-truncated-site)
+                    (list (vector "[truncated]" #f #f #f)))
+                   (t0 (map sample-frame-row (srcreg-t0-site-frames t0)))
+                   (else
+                    (map sample-frame-row
+                         (srcreg-logical-frames nm (lambda () (vector-ref site 2))
+                                                (sample-site-code site)))))))
         (hashtable-set! cache site fs)
         fs)))
 (define (sample-frame-row f)

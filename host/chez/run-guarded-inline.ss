@@ -12,6 +12,9 @@
 ;;   chez --script host/chez/run-guarded-inline.ss
 (import (chezscheme))
 (load "host/chez/run-gate-harness.ss")
+;; These rows pin what the compiled back end emits (the code a cache hit or a
+;; tier-up runs), so their evals run on it rather than on Tier-0.
+(t0-compiled-only #t)
 
 (define (emit-src src) (jolt-analyze-emit-form (jolt-ce-read src) "user"))
 (define (run-scm scm) (eval (read (open-input-string scm)) (interaction-environment)))
