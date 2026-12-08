@@ -2423,6 +2423,13 @@
   {:suite "inst / partial timestamps & offsets" :label "negative offset" :expected "true" :actual "(= #inst \"2019-12-31T23:00:00-01:00\" #inst \"2020-01-01T00:00:00Z\")" :portability :common}
   {:suite "inst / partial timestamps & offsets" :label "-00:00 offset" :expected "true" :actual "(= #inst \"2020-01-01T00:00:00-00:00\" #inst \"2020-01-01T00:00:00Z\")" :portability :common}
   {:suite "inst / partial timestamps & offsets" :label "bad timestamp throws" :expected :throws :actual "#inst \"garbage\"" :portability :common}
+  {:suite "inst / partial timestamps & offsets" :label "date with a negative offset and no time" :expected "true" :actual "(= #inst \"2020-01-01-05:00\" #inst \"2020-01-01T05:00:00Z\")" :portability :common}
+  {:suite "inst / partial timestamps & offsets" :label "date with a positive offset and no time" :expected "true" :actual "(= #inst \"2020-01-01+05:00\" #inst \"2019-12-31T19:00:00Z\")" :portability :common}
+  {:suite "inst / partial timestamps & offsets" :label "date with Z and no time" :expected "true" :actual "(= #inst \"2020-01-01Z\" #inst \"2020-01-01T00:00:00Z\")" :portability :common}
+  {:suite "inst / partial timestamps & offsets" :label "year-month with Z" :expected "true" :actual "(= #inst \"2020-01Z\" #inst \"2020-01-01T00:00:00Z\")" :portability :common}
+  {:suite "inst / partial timestamps & offsets" :label "year with Z" :expected "true" :actual "(= #inst \"2020Z\" #inst \"2020-01-01T00:00:00Z\")" :portability :common}
+  {:suite "inst / partial timestamps & offsets" :label "year then -05:00 is an offset, not May" :expected "true" :actual "(= #inst \"2020-05:00\" #inst \"2020-01-01T05:00:00Z\")" :portability :common}
+  {:suite "inst / partial timestamps & offsets" :label "year-month then -05:00 is an offset, not day 5" :expected "true" :actual "(= #inst \"2020-01-05:00\" #inst \"2020-01-01T05:00:00Z\")" :portability :common}
   {:suite "inst / value semantics & printing" :label "equal by instant" :expected "true" :actual "(= #inst \"2020-01-01T00:00:00Z\" #inst \"2020-01-01T00:00:00.000Z\")" :portability :common}
   {:suite "inst / value semantics & printing" :label "unequal instants" :expected "false" :actual "(= #inst \"2020-01-01T00:00:00Z\" #inst \"2020-01-01T00:00:01Z\")" :portability :common}
   {:suite "inst / value semantics & printing" :label "works as map key" :expected ":v" :actual "(get {#inst \"2020-01-01T00:00:00Z\" :v} #inst \"2020-01-01T00:00:00.000Z\")" :portability :common}
@@ -7545,6 +7552,11 @@
   {:suite "regex / possessive {n,m}+" :label "bounded possessive {n,m}+" :expected "\"aaa\"" :actual "(re-find #\"a{2,3}+\" \"aaaa\")" :portability :common}
   {:suite "reader / hex N suffix" :label "0xFFN reads as integer 255" :expected "255" :actual "(read-string \"0xFFN\")" :portability :common}
   {:suite "reader / radix N suffix" :label "2r1010N reads as integer 10" :expected "10" :actual "(read-string \"2r1010N\")" :portability :common}
+  {:suite "reader / radix N suffix" :label "36rN reads as 23: N is a digit from base 24 up" :expected "23" :actual "(read-string \"36rN\")" :portability :common}
+  {:suite "reader / radix N suffix" :label "36r1N reads as 59, not 1" :expected "59" :actual "36r1N" :portability :common}
+  {:suite "reader / radix N suffix" :label "36rNN reads as 851" :expected "851" :actual "36rNN" :portability :common}
+  {:suite "reader / radix N suffix" :label "-36rN reads as -23" :expected "-23" :actual "-36rN" :portability :common}
+  {:suite "reader / radix N suffix" :label "upper-case R: 36RN reads as 23" :expected "23" :actual "36RN" :portability :common}
   {:suite "ns / refer-all in ns-refers" :label ":refer :all names appear in ns-refers" :expected "true" :actual "(do (require '[clojure.set :refer :all]) (contains? (ns-refers *ns*) 'union))" :portability :common}
   {:suite "io / binary copy File→File" :label "io/copy preserves raw bytes when both sides are files" :expected "[255 254 0 65]" :actual "(do (require '[clojure.java.io :as io]) (let [f1 (java.io.File/createTempFile \"jcp\" \".bin\") f2 (java.io.File/createTempFile \"jcp\" \".bin\")] (io/copy (byte-array [255 254 0 65]) f1) (io/copy f1 f2) (let [in (java.io.FileInputStream. f2) ba (byte-array 4) _ (.read in ba) result (mapv #(bit-and % 0xFF) (vec ba))] (.close in) (.delete f1) (.delete f2) result)))" :portability :jvm}
   ;; A File source is a BYTE source for EVERY byte destination, not only for another

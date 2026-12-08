@@ -175,6 +175,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `$record-oops` after. It is a `NullPointerException` for `nil` and a
   `ClassCastException` for any other value either way.
 
+- **Radix literals from base 24 up read a trailing `N` as a digit.** jolt
+  dropped a trailing `N` from every `NrDDD` literal as a bigint suffix, so
+  `36rN` failed to read and `36r1N` read as 1 where the JVM reads 59. `N` is
+  digit 23 from base 24 up, and it now stays part of the number there. Below
+  base 24, `2r1010N` still reads as 10.
+
+- **An `#inst` offset can follow a date with no time.** `#inst
+  "2020-01-01-05:00"`, `#inst "2020-01-01Z"` and `#inst "2020Z"` threw
+  `Unrecognized date/time syntax`, because jolt read an offset only after a
+  time. They now read as `clojure.instant` reads them, including `#inst
+  "2020-05:00"`, which is 2020 at offset -05:00 and not May.
+
 ## [0.8.34] - 2026-12-06
 
 The zip filesystem, `java.util.Scanner`, `FileChannel.map` and `WatchService`
