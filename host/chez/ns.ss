@@ -325,6 +325,12 @@
                       (chez-register-refer-all-excludes! cns target (append excl renamed))
                       (for-each (lambda (nm) (chez-register-refer! cns (local nm) target nm))
                                 renamed)))
+                   ;; A set, map, string or other keyword is clojure.core/refer's
+                   ;; refusal, raised before anything is referred: :refer #{a}
+                   ;; reads like a list of names but is not Sequential.
+                   ((not (or (jolt-nil? v) (jolt-sequential? v)))
+                    (throw-jvm (quote Exception)
+                               ":only/:refer value must be a sequential collection of symbols"))
                    ;; :refer [a b] or :refer (a b) — both forms list names to bring in.
                    ((or (pvec? v) (cseq? v) (empty-list-t? v))
                     (for-each (lambda (nm)

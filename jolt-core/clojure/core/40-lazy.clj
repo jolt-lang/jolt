@@ -170,21 +170,26 @@
 ;; minimally — the laziness counters depend on this.
 ;; (A take/nthrest form is correct but over-realizes.)
 (defn partition-all
+  ;; The JVM's transducer arity takes ^long n and sizes an ArrayList by it: 2.0
+  ;; chunks by 2, and a negative n is refused once the transducer is applied.
   ([n]
-   (fn [rf]
-     (let [a (volatile! [])]
-       (fn
-         ([] (rf))
-         ([result]
-          (let [result (if (zero? (count @a))
-                         result
-                         (let [v @a] (vreset! a []) (unreduced (rf result v))))]
-            (rf result)))
-         ([result input]
-          (vswap! a conj input)
-          (if (= n (count @a))
-            (let [v @a] (vreset! a []) (rf result v))
-            result))))))
+   (let [n (long n)]
+     (fn [rf]
+       (when (neg? n)
+         (throw (new IllegalArgumentException (str "Illegal Capacity: " n))))
+       (let [a (volatile! [])]
+         (fn
+           ([] (rf))
+           ([result]
+            (let [result (if (zero? (count @a))
+                           result
+                           (let [v @a] (vreset! a []) (unreduced (rf result v))))]
+              (rf result)))
+           ([result input]
+            (vswap! a conj input)
+            (if (= n (count @a))
+              (let [v @a] (vreset! a []) (rf result v))
+              result)))))))
   ([n coll]
    (letfn [(go [s]
              (lazy-seq

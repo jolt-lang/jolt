@@ -88,6 +88,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Five small differences from the JVM are gone.** `nth` on a `Matcher`
+  reads its last match's groups, as `.group` does. The `partition-all`
+  transducer takes a double `n` as its long value and refuses a negative one
+  with `Illegal Capacity`. `pop-thread-bindings` without a matching push throws
+  `Pop without matching push`, including in a future that only holds its
+  parent's frames. `refer :only` and `require :refer` refuse a set of names
+  instead of ignoring it. A bounded quantifier stacked on another one, as in
+  `#"a{2}{3}"`, is ignored, as Java ignores it.
+
 - **A stale cache entry no longer breaks the recompile that replaces it.** When
   a cached namespace turned out to be built against an older dependency, jolt
   reset the vars it had defined to unbound and recompiled it from source. What
