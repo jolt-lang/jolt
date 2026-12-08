@@ -126,6 +126,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`into` takes zero and one arguments.** `(into)` is `[]` and `(into to)` is
   `to`, as on the JVM; both used to throw an ArityException.
 
+- **`proxy` over `clojure.lang.APersistentMap` is a map.** Such a proxy now
+  inherits what `APersistentMap` itself implements: equality and hashing over
+  `seq`, `conj` through `assoc`, calling it through `valAt`, printing as a map,
+  and the read-only `java.util.Map` methods. `count`, `contains?`, `assoc`,
+  `dissoc`, `conj`, `empty`, `=`, `hash`, `str`, `pr` and `map?` reach the
+  methods the proxy writes, and one it leaves out raises
+  UnsupportedOperationException as on the JVM. Before, only what goes through
+  the proxy's `seq` and `valAt` (`seq`, `get`, `keys`, `reduce-kv`) worked.
+
 - **A stale cache entry no longer breaks the recompile that replaces it.** When
   a cached namespace turned out to be built against an older dependency, jolt
   reset the vars it had defined to unbound and recompiled it from source. What
