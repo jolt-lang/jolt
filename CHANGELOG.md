@@ -88,6 +88,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The AOT cache recompiles a namespace when an environment variable its
+  compile read changes.** A macro that expanded `(System/getenv "MODE")` kept
+  the value from the run that filled the cache, so a later run with another
+  `MODE` loaded the old expansion without a warning (#2178). A
+  `System/getenv` read during a namespace's load is now recorded with the files
+  it read, and its value, set or unset, is part of the cache key for that
+  namespace and every namespace that requires it. `jolt --help` and the README
+  now describe the cache and `JOLT_AOT_CACHE=0`.
+
 - **A record or type with a lowercase name has the JVM's class name, and that
   name resolves.** `(defrecord exception-record ...)` in `my-app.core` is the
   class `my_app.core.exception-record` on the JVM: only the namespace is

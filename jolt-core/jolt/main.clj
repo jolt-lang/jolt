@@ -1425,7 +1425,13 @@
   (println)
   (println "-e and - resolve deps.edn when the project has one, so the expression")
   (println "can require the project's namespaces and its dependencies. Combine them")
-  (println "with -Sdeps/-A to add paths or deps for a one-off evaluation."))
+  (println "with -Sdeps/-A to add paths or deps for a one-off evaluation.")
+  (println)
+  (println "A required namespace is compiled once and kept in a cache under")
+  (println "$JOLT_CACHE_DIR (default ~/.jolt/aot-cache). It recompiles when its source,")
+  (println "a namespace it requires, a file its compile read, or an environment")
+  (println "variable its compile read through System/getenv changes.")
+  (println "JOLT_AOT_CACHE=0 turns the cache off."))
 
 ;; Argv forms that only add resolution context — which files to read, which
 ;; aliases to select, what to merge in — rather than doing something. A report

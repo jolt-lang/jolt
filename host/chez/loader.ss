@@ -1754,6 +1754,28 @@
 ;; file has to move the key. An empty file hashes to something else (the fold of a
 ;; zero length with FNV's basis), so the two never collide.
 (define (aot-file-digest path)
+  (if (aot-env-read? path)
+      (aot-env-digest (substring path (string-length io-env-read-prefix) (string-length path)))
+      (aot-path-digest path)))
+;; A recorded environment read (io.ss io-note-env-read!): the variable's value as
+;; System/getenv serves it now. Unset is a value of its own, as an absent file is:
+;; a macro that answered "unset" has to recompile once the variable is set.
+(define (aot-env-read? s)
+  (let ((n (string-length io-env-read-prefix)))
+    (and (fx>=? (string-length s) n)
+         (string=? (substring s 0 n) io-env-read-prefix))))
+(define (aot-env-value-hash v)
+  (if (string? v) (aot-hash-mix 1 (aot-content-hash v)) 0))
+(define (aot-env-digest name)
+  (guard (e (else 0))
+    (if (string=? name "\x0;*")
+        ;; (System/getenv) with no argument read every variable
+        (fold-left (lambda (h p)
+                     (aot-hash-mix (aot-hash-mix h (aot-content-hash (car p)))
+                                   (aot-env-value-hash (cdr p))))
+                   17 (sort (lambda (a b) (string<? (car a) (car b))) (env-served-pairs)))
+        (aot-env-value-hash (env-served name)))))
+(define (aot-path-digest path)
   (guard (e (else 0))
     (if (if (jar-path? path) (jar-path-exists? path) (file-exists? path))
         (let ((lh (aot-content-of path)))
