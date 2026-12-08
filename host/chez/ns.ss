@@ -1085,7 +1085,13 @@
             (let ((names (lambda () (let ((xs (seq->list v)))
                                       (map symbol-t-name (filter symbol-t? xs))))))
               (cond
-                ((string=? (keyword-t-name k) "only")    (set! only (names)))
+                ;; refer's own check, before anything is referred: a set of
+                ;; names reads like a list but is not Sequential
+                ((string=? (keyword-t-name k) "only")
+                 (unless (or (jolt-nil? v) (jolt-sequential? v))
+                   (throw-jvm (quote Exception)
+                              ":only/:refer value must be a sequential collection of symbols"))
+                 (set! only (names)))
                 ((string=? (keyword-t-name k) "exclude") (set! excl (names)))
                 ((string=? (keyword-t-name k) "rename")  (set! rename v))))))
         (loop (cddr a))))

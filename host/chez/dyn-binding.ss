@@ -250,15 +250,9 @@
   jolt-nil)
 (def-var! "jolt.host" "push-binding1!" jolt-push-binding1!)
 
-;; Pops only a frame this thread (or fiber) pushed. A future starts on its
-;; parent's frames, and on the JVM those arrive as one cloned frame with no
-;; prev, so a pop there without a push of its own is Var.popThreadBindings'
-;; "Pop without matching push". So is a pop on an empty stack.
 (define (jolt-pop-thread-bindings)
-  (let ((s (dyn-binding-stack)))
-    (if (and (pair? s) (eqv? (dyn-frame-owner (car s)) (dyn-owner)))
-        (dyn-binding-stack (cdr s))
-        (throw-jvm (quote IllegalStateException) "Pop without matching push")))
+  (when (pair? (dyn-binding-stack))
+    (dyn-binding-stack (cdr (dyn-binding-stack))))
   jolt-nil)
 
 ;; RT.load parity for BUILT binaries. An AOT'd namespace's top-level forms
