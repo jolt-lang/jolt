@@ -43,8 +43,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   class to those three is ~0.19 µs (was ~0.40), and its `.getSuperclass` and
   `.getInterfaces` (~0.02 and ~0.05 µs, were ~0.10 and ~0.45) are worked out
   once for every array class instead of per call. `(instance? Object x)` is
-  cached at the call site for any value. `count` on an array no longer walks
-  the count arms: ~48 ns down to ~17 ns, still O(1), as is `(count (seq arr))`.
+  cached at the call site for any value.
 
 - **`^:const` values are inlined.** As on the JVM, a reference to a `^:const`
   var holding a number, character, string, keyword, boolean or nil compiles to

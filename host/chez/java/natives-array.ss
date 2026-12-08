@@ -989,8 +989,6 @@
 
 ;; --- extend the collection dispatchers to see a jolt-array ------------------
 (register-count-arm! jolt-array? (lambda (c) (ja-len c)))
-;; ...answered ahead of the arm walk (collections.ss jolt-count)
-(set-jolt-count-array! jolt-array? ja-len)
 ;; An array's seq is clojure.lang.ArraySeq: O(1) to make, each element read on
 ;; demand, counted from its index. Walking the whole backing into a list first
 ;; made (first big-array) or (take 4 bytes) allocate ~100 bytes per element of
