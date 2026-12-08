@@ -790,7 +790,10 @@
              (pool (box '()))
              (scm ((sa-baked-global 'jolt-with-thread-bindings)
                    (jolt-hash-map (var-cell-lookup "jolt.backend-scheme.hoist" "*live-const*")
-                                  (ce-live-const pool))
+                                  (ce-live-const pool)
+                                  ;; hot by construction: its sites get cache cells
+                                  (var-cell-lookup "jolt.backend-scheme.hoist" "*hot-unit*")
+                                  #t)
                    (lambda ()
                      (ce-emit-node-with node ctx
                                         (if def-name (ce-def-init-emit ns def-name) jolt-ce-emit))))))
