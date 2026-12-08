@@ -1420,10 +1420,8 @@
 ;; the JVM type hints.clj infers for the call: (not ...) is a var invoke, an
 ;; Object, as (not= a b) is. true?/false?/boolean are NOT here for that reason:
 ;; their bodies (identical?, an if) type as a primitive boolean, the calls don't.
-;; (core-rewrite ctx head opn core-inline n) => a fn of the call's arg forms.
 (defn- core-inline [opn n]
-  (when (and (= 3 n) (#{"not=" "distinct?"} opn))
-    (fn [[a b]] (list (symbol "clojure.core" "not") (list (symbol "clojure.core" "=") a b)))))
+  (and (= 3 n) (#{"not=" "distinct?"} opn)))
 
 ;; Stamp a def's source offset so the back end can register it for native stack
 ;; traces. A def nested in a macro expansion (deftest's do) inherits the nearest
@@ -1640,10 +1638,10 @@
                   (core-rewrite ctx head opn unchecked-arith (count items)))
             ;; a clojure.core numeric cast becomes a checked :coerce node.
             cast (core-rewrite ctx head opn num-cast (count items))
-            ;; a core fn whose body at this arity is a native op (not=, true?, ...)
+            ;; a two-argument core not= or distinct? is (not (= a b))
             inl (core-rewrite ctx head opn core-inline (count items))]
         (cond
-          inl (analyze ctx (inl (subvec items 1)) env)
+          inl (analyze ctx (list (symbol "clojure.core" "not") (cons (symbol "clojure.core" "=") (rest items))) env)
           ;; *unchecked-math* rewrite, before macro/special dispatch (these are
           ;; ordinary core fns). The unchecked-* form re-analyzes normally.
           unm (analyze ctx (unchecked-form unm (rest items)) env)
