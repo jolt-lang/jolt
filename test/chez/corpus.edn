@@ -1610,6 +1610,20 @@
   {:suite "loop / primitive boolean local" :label "an inlined predicate recurs into it" :expected ":done" :actual "(loop [x (nil? nil)] (if x (recur (nil? 1)) :done))" :portability :jvm}
   {:suite "loop / primitive boolean local" :label "so does = beside a long local" :expected "1" :actual "(loop [x (nil? nil) n 0] (if x (recur (= n 5) (inc n)) n))" :portability :jvm}
   {:suite "loop / primitive boolean local" :label "and instance? with a class as written" :expected ":done" :actual "(loop [x (instance? String \"a\")] (if x (recur (instance? String 1)) :done))" :portability :jvm}
+  ;; A ^long or ^double fn param is a primitive local on the JVM, and unlike a loop
+  ;; local it is not re-analyzed boxed: a recur must pass that primitive (an int or
+  ;; a float widens), or the fn does not compile.
+  {:suite "fn / primitive param recur" :label "a long literal into a ^double param does not compile" :expected :throws :actual "((fn [^double x] (if (> x 10) x (recur 20))) 1)" :portability :common}
+  {:suite "fn / primitive param recur" :label "...with the reference's message" :expected "\" recur arg for primitive local: x is not matching primitive, had: long, needed: double\"" :actual "(try (eval (quote ((fn [^double x] (if (> x 10) x (recur 20))) 1))) (catch Exception e ((fn root [t] (if (ex-cause t) (root (ex-cause t)) (ex-message t))) e)))" :portability :jvm}
+  {:suite "fn / primitive param recur" :label "a double literal into a ^long param names its class" :expected "\" recur arg for primitive local: x is not matching primitive, had: double, needed: long\"" :actual "(try (eval (quote ((fn [^long x] (if (> x 10) x (recur 20.5))) 1))) (catch Exception e ((fn root [t] (if (ex-cause t) (root (ex-cause t)) (ex-message t))) e)))" :portability :jvm}
+  {:suite "fn / primitive param recur" :label "a string names its class" :expected "\" recur arg for primitive local: x is not matching primitive, had: java.lang.String, needed: double\"" :actual "(try (eval (quote ((fn [^double x] (if (> x 10) x (recur \"bad\"))) 1))) (catch Exception e ((fn root [t] (if (ex-cause t) (root (ex-cause t)) (ex-message t))) e)))" :portability :jvm}
+  {:suite "fn / primitive param recur" :label "one arity of several is checked the same" :expected :throws :actual "((fn ([^double x] (if (> x 10) x (recur 20))) ([^double x y] x)) 1)" :portability :common}
+  {:suite "fn / primitive param recur" :label "a double literal recurs into a ^double param" :expected "20.0" :actual "((fn [^double x] (if (> x 10) x (recur 20.0))) 1)" :portability :common}
+  {:suite "fn / primitive param recur" :label "a float widens to it" :expected "20.0" :actual "((fn [^double x] (if (> x 10) x (recur (float 20)))) 1)" :portability :common}
+  {:suite "fn / primitive param recur" :label "an int widens to a ^long param" :expected "20" :actual "((fn [^long x] (if (> x 10) x (recur (int 20)))) 1)" :portability :common}
+  {:suite "fn / primitive param recur" :label "arithmetic over the param recurs into it" :expected "[11.5 11]" :actual "[((fn [^double x] (if (> x 10) x (recur (+ x 1.5)))) 1) ((fn [^long x] (if (> x 10) x (recur (inc x)))) 1)]" :portability :common}
+  {:suite "fn / primitive param recur" :label "a boxed ^Double hint is not a primitive" :expected "[20 20.5]" :actual "[((fn [^Double x] (if (> x 10) x (recur 20))) 1) ((fn [^Long x] (if (> x 10) x (recur 20.5))) 1)]" :portability :jvm}
+  {:suite "fn / primitive param recur" :label "nor is a loop local or an inner fn's param inside the fn" :expected "[20 20]" :actual "[((fn [^double x] (loop [y 1] (if (> y 10) y (recur 20)))) 1) ((fn [^double x] (let [f (fn [y] (if (> y 10) y (recur 20)))] (f 1))) 1)]" :portability :common}
   {:suite "var meta / core :tag" :label "core fns carry the reference's :tag, a class" :expected "[true true true]" :actual "[(= Boolean (:tag (meta (var not)))) (= Boolean (:tag (meta (var nil?)))) (= String (:tag (meta (var str))))]" :portability :jvm}
   {:suite "let / shadowed hint" :label "an inner unhinted binding does not keep the outer one's hint" :expected "3" :actual "(let [^String s \"abc\"] (let [s [1 2 3]] (count s)))" :portability :jvm}
   {:suite "exceptions / recur across try" :label "loop inside try recurs to itself" :expected "3" :actual "(try (loop [i 0 acc 0] (if (< i 3) (recur (inc i) (+ acc i)) acc)) (catch Exception e :err))" :portability :common}
@@ -5045,12 +5059,22 @@
   {:suite "host-interop / proven string target" :label "literal target methods" :expected "[5 true \"AB\" 99162322]" :actual "[(.length \"hello\") (.isEmpty \"\") (.toUpperCase \"ab\") (.hashCode \"hello\")]" :portability :common}
   {:suite "host-interop / proven string target" :label "^String param hint routes to the direct natives" :expected "[1 \"-b\" true]" :actual "((fn [^String s] [(.indexOf s 45) (.substring s 1 3) (.endsWith s \"-c\")]) \"a-b-c\")" :portability :common}
   {:suite "host-interop / proven string target" :label "call-site ^String tag on a local" :expected "3" :actual "(let [s \"abc\"] (.length ^String s))" :portability :common}
+  {:suite "host-interop / proven string target" :label "lying ^String hint on .toString returns receiver" :expected "42" :actual "((fn [^String s] (.toString s)) 42)" :portability :jvm}
+  {:suite "host-interop / proven string target" :label "lying ^String hint on .length throws" :expected :throws :actual "((fn [^String s] (.length s)) 42)" :portability :jvm}
+  {:suite "host-interop / proven string target" :label "literal .startsWith nil throws" :expected :throws :actual "(.startsWith \"abc\" nil)" :portability :jvm}
+  {:suite "host-interop / proven string target" :label "literal .endsWith non-string throws" :expected :throws :actual "(.endsWith \"abc\" 5)" :portability :jvm}
   ;; (.m keyword-target …) with a proven-keyword target (literal or ^Keyword
   ;; hint) emits the keyword arm inline — the honeysql kw->sym shape. :expected is
   ;; evaluated as code (corpus convention), so symbol results carry '.
   {:suite "host-interop / proven keyword target" :label "literal .sym keeps the ns" :expected "'ns/qual" :actual "(.sym :ns/qual)" :portability :common}
   {:suite "host-interop / proven keyword target" :label "^Keyword param hint routes to the direct arm" :expected "['x/y \"y\" \"x\"]" :actual "((fn [^clojure.lang.Keyword k] [(.sym k) (.getName k) (.getNamespace k)]) :x/y)" :portability :common}
   {:suite "host-interop / proven keyword target" :label "call-site ^Keyword tag on a local" :expected "'a/b" :actual "(let [k :a/b] (.sym ^clojure.lang.Keyword k))" :portability :common}
+  {:suite "host-interop / proven keyword target" :label "lying ^Keyword hint on .getName throws" :expected :throws :actual "(let [^clojure.lang.Keyword k (identity \"x\")] (.getName k))" :portability :jvm}
+  ;; A wrong receiver fails in the keyword's accessor as the same exception
+  ;; whether the fn is still interpreted or has been compiled (the second row
+  ;; calls it past the tier-up threshold first).
+  {:suite "host-interop / proven keyword target" :label "a nil receiver is a NullPointerException, a symbol a ClassCastException" :expected "[:npe :cce]" :actual "(let [f (fn [^clojure.lang.Keyword k] [(.getName k) (.sym k) (.hashCode k)])] [(try (f nil) (catch NullPointerException _ :npe)) (try (f (quote x/y)) (catch ClassCastException _ :cce))])" :portability :jvm}
+  {:suite "host-interop / proven keyword target" :label "...and once the fn has been compiled" :expected "[:npe :cce]" :actual "(let [f (fn [^clojure.lang.Keyword k] [(.getName k) (.sym k) (.hashCode k)])] (dotimes [_ 2000] (f :a)) [(try (f nil) (catch NullPointerException _ :npe)) (try (f (quote x/y)) (catch ClassCastException _ :cce))])" :portability :jvm}
   ;; (.m sb …) with a proven StringBuilder target (a local bound to
   ;; (StringBuilder.), or a ^StringBuilder hint) emits the accessor inline.
   {:suite "host-interop / proven StringBuilder target" :label "unhinted let-bound builder" :expected "\"ab\"" :actual "(let [sb (StringBuilder.)] (.append sb \"a\") (.append sb \"b\") (.toString sb))" :portability :common}
@@ -5059,6 +5083,7 @@
   ;; JVM and here; an untyped nil renders "null" (unit.edn).
   {:suite "host-interop / proven StringBuilder target" :label "append is fluent and renders numbers and chars" :expected "[\"a1c\" 3]" :actual "(let [sb (StringBuilder.)] (.append (.append (.append sb \"a\") 1) \\c) [(.toString sb) (.length sb)])" :portability :common}
   {:suite "host-interop / proven StringBuilder target" :label "^StringBuilder param hint" :expected "\"p-x\"" :actual "((fn [^StringBuilder b] (.append b \"x\") (.toString b)) (StringBuilder. \"p-\"))" :portability :common}
+  {:suite "host-interop / proven StringBuilder target" :label "lying ^StringBuilder hint on .append throws" :expected :throws :actual "((fn [^StringBuilder sb] (.append sb \"x\")) \"notsb\")" :portability :jvm}
   {:suite "clojure.string" :label "reverse" :expected "\"cba\"" :actual "(do (require (quote [clojure.string :as s])) (s/reverse \"abc\"))" :portability :common}
   {:suite "clojure.string" :label "index-of" :expected "2" :actual "(do (require (quote [clojure.string :as s])) (s/index-of \"hello\" \"l\"))" :portability :common}
   {:suite "string / subs strictness" :label "subs basic" :expected "\"bcd\"" :actual "(subs \"abcde\" 1 4)" :portability :common}

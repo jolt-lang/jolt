@@ -7,6 +7,7 @@
 #   android  true | false  the bionic gate
 #   windows  true | false  the Windows dependency/path job
 #   macos    true | false  the provisioned-Chez macOS build
+#   prgates  a,b | empty   PR-SKIP-GATES (Makefile) a pr-tier run keeps
 #
 # Everything but a pull request is full: a push to main, a merge-queue group
 # and a manual run each check the whole of what main will hold. A pull request
@@ -27,6 +28,7 @@ emit() { printf '%s=%s\n' "$1" "$2" >> "$out"; }
 full() {
   echo "plan: full ($1)"
   emit tier full; emit gate true; emit android true; emit windows true; emit macos true
+  emit prgates ''
   exit 0
 }
 
@@ -67,12 +69,26 @@ if only '*.md' 'docs/*' 'LICENSE*' 'NOTICE*' '.github/ISSUE_TEMPLATE/*' \
         'bench/*' 'ci/metrics-allow.edn'; then
   echo "plan: pr, prose and other workflows only: no gate"
   emit tier pr; emit gate false; emit android false; emit windows false; emit macos false
+  emit prgates ''
   exit 0
 fi
 
 echo "plan: pr tier for:"; printf '  %s\n' $CHANGED | head -20
 emit tier pr
 emit gate true
+
+# The ratio gates a pull request skips (Makefile PR-SKIP-GATES), kept when it
+# touches what they measure: the eval tiers, the back end and its passes,
+# protocol dispatch and the specializer. Tier-0 (#2158) made three of them fail
+# on main with every PR green, because no PR ran them.
+if touches 'host/chez/interp.ss' 'host/chez/compile-eval.ss' 'host/chez/specialize.ss' \
+           'host/chez/protocols.ss' 'host/chez/records*.ss' 'host/chez/rt.ss' \
+           'jolt-core/jolt/backend_scheme*' 'jolt-core/jolt/passes*' 'jolt-core/jolt/analyzer*' \
+           'test/fastpath_ratio_test.clj' 'test/specialize_ratio_test.clj'; then
+  emit prgates fastpathratio,specializeratio
+else
+  emit prgates ''
+fi
 
 # The platform jobs, by what each is there to see. A file outside these lists
 # can still break a platform; main's full run is where that shows.

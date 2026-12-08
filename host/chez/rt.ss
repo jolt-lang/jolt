@@ -1043,8 +1043,8 @@
     (jolt-stack-overflowing #t)
     (call/cc
       (lambda (k)
-        (jolt-ex-info-record-capture-set!
-          t (cons 'resolved (guard (e (#t '())) (jolt-continuation-recs/site k #f site))))))
+        (let ((recs (guard (e (#t '())) (jolt-continuation-recs/site k #f site))))
+          (jolt-ex-info-record-capture-set! t (cons 'resolved recs)))))
     (jolt-stack-overflowing #f)
     (jolt-throw t)))
 
@@ -2694,10 +2694,11 @@
 (define (set-var-root-write-hook! f) (set! var-root-write-hook f))
 ;; Bumped when what a symbol in already-compiled source would expand or resolve
 ;; to changes: a macro's expander is replaced, a name is unmapped, a refer
-;; points a name at another var. The JVM expands and resolves a form once, when
-;; it compiles it, so a later recompile from the stored source (the runtime
-;; specializer, specialize.ss spec-owner-reg) is only faithful while this has
-;; not moved since the source was registered.
+;; points a name at another var or a def replaces one, a protocol or a type is
+;; defined again. The JVM expands and resolves a form once, when it compiles
+;; it, so a later recompile from the stored source (the runtime specializer,
+;; specialize.ss spec-owner-reg; Tier-0's tier-up, interp.ss t0-tierup!) is
+;; only faithful while this has not moved since the source was registered.
 (define jolt-resolve-epoch 0)
 (define (jolt-resolve-epoch-bump!) (set! jolt-resolve-epoch (fx+ jolt-resolve-epoch 1)))
 (define (var-root-set! c v)

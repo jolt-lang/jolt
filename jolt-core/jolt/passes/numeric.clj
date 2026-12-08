@@ -361,17 +361,31 @@
 (defn- jvm-long-expr?
   "Whether the JVM compiler would type the (annotated) node a primitive long or int."
   [node tenv]
-  (case (get node :op)
-    :const (jvm-long-const? node)
-    :local (let [nm (get node :name)]
-             (or (= :long (get tenv nm))
-                 (contains? (or (get tenv :jvm-long-locals) #{}) nm)))
-    :coerce (contains? jvm-long-casts (get node :cast-fn))
-    :if (and (jvm-long-expr? (get node :then) tenv) (jvm-long-expr? (get node :else) tenv))
-    :do (jvm-long-expr? (get node :ret) tenv)
-    :host-call (= :long (interop-fx-kind (get node :target-type) (get node :method)))
-    :invoke (jvm-long-invoke? node tenv)
-    false))
+  ;; a spliced call of a ^long var (inline.clj long-splice) whatever its body
+  (or (true? (get node :jvm-long-splice))
+      (case (get node :op)
+        :const (jvm-long-const? node)
+        :local (let [nm (get node :name)]
+                 (or (= :long (get tenv nm))
+                     (contains? (or (get tenv :jvm-long-locals) #{}) nm)))
+        ;; a ^long RETURN coercion (an inlined fn's body, ir/coerce-node with no
+        ;; cast-fn) answers a primitive long too
+        :coerce (let [cf (get node :cast-fn)]
+                  (or (contains? jvm-long-casts cf)
+                      (and (nil? cf) (= :long (get node :kind)))))
+        :if (and (jvm-long-expr? (get node :then) tenv) (jvm-long-expr? (get node :else) tenv))
+        :do (jvm-long-expr? (get node :ret) tenv)
+        ;; a spliced call is a :let around its body (inline.clj splice-call,
+        ;; guarded-splice); its binders shadow whatever the env knew of their names
+        :let (jvm-long-expr? (get node :body)
+                             (reduce (fn [e b]
+                                       (let [nm (nth b 0)]
+                                         (assoc (assoc e nm nil) :jvm-long-locals
+                                                (disj (or (get e :jvm-long-locals) #{}) nm))))
+                                     tenv (get node :bindings)))
+        :host-call (= :long (interop-fx-kind (get node :target-type) (get node :method)))
+        :invoke (jvm-long-invoke? node tenv)
+        false)))
 
 (defn- arity-env [tenv a]
   (let [nh (into {} (get a :nhints))
@@ -780,8 +794,12 @@
         lk (loop-kinds names ik (get node :body) tenv)
         te (reduce (fn [t i] (rebind-boxed (assoc t (nth names i) (nth lk i)) (nth names i) false))
                    tenv (range (count names)))]
+    ;; :loop-kinds: what each binding settled as, for Tier-0's loop OSR to cast
+    ;; the values it enters the compiled loop with (interp.ss t0-osr-source),
+    ;; which a literal init would otherwise have typed
     [nil (assoc node
                 :bindings (nth inits 1)
+                :loop-kinds lk
                 :body (nth (an (get node :body) te) 1))]))
 
 (defn- an-if [node tenv]

@@ -560,8 +560,11 @@
 (set! jolt-drop (case-lambda ((n) (td-drop n))
                              ((n coll) (%prev-jolt-drop n coll))))
 ;; into: add the 3-arg (into to xform from). The 2-arg stays the seq.ss fold.
+;; (into) is [] and (into to) is to, as on the JVM.
 (define %prev-jolt-into jolt-into)
-(set! jolt-into (case-lambda ((to from) (%prev-jolt-into to from))
+(set! jolt-into (case-lambda (() empty-pvec)
+                             ((to) to)
+                             ((to from) (%prev-jolt-into to from))
                              ((to xform from) (into-xform to xform from))))
 
 (def-var! "clojure.core" "reduced" jolt-reduced-new)

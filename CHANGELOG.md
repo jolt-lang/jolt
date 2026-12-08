@@ -62,6 +62,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- **Hot code loaded from source runs compiled.** A namespace the AOT cache
+  misses runs on Tier-0, the closure interpreter; a fn that gets hot there is
+  now compiled and swapped in whatever it captures (closures, `letfn`
+  siblings, `lazy-seq` bodies), and a loop that runs long inside one call moves
+  to compiled code at its next `recur`. A 20M-iteration loop went from 1.25 s
+  to 0.075 s on a cold run. What sites keep for this is bounded by
+  `JOLT_TIERUP_BUDGET_MB` (default 64); a 10,000-fn project keeps about 13 MB.
+  A site made before a macro, protocol, type or refer it names is redefined
+  stays interpreted. The runtime specializer reaches that code too: a hot,
+  monomorphic protocol site in it is recompiled with the impl inlined, as in a
+  namespace loaded from the cache.
+
 - **Compiled namespaces take about a third less memory and load faster.**
   Chez's inspector information, which jolt keeps for the source position of
   every frame, also held an s-expression printed from the expanded code for
@@ -110,6 +122,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   slot no longer ends a fused chain, which takes a three-clause
   bookkeeping `cond->` from 237 ns to 157. `bench/cond_edits.clj`
   measures these shapes.
+
+### Fixed
+
+- **`into` takes zero and one arguments.** `(into)` is `[]` and `(into to)` is
+  `to`, as on the JVM; both used to throw an ArityException.
+
+- **A stale cache entry no longer breaks the recompile that replaces it.** When
+  a cached namespace turned out to be built against an older dependency, jolt
+  reset the vars it had defined to unbound and recompiled it from source. What
+  the cached load registered elsewhere stayed registered, so a hook it had
+  handed to another namespace, or to the host as jolt-lang/http-client does with
+  its instance checks, could run before the recompile reached the defs and throw
+  `Attempting to call unbound fn`. The vars keep their values now while the
+  recompile can't see them, and each def replaces its own.
+
+- **`jolt watch` no longer misses an edit saved just after a scan.** jolt.reload
+  counted a file as changed only when its mtime was later than the last scan's
+  wall-clock time, but the kernel stamps mtimes from a coarser clock that can
+  run a few milliseconds behind. An edit saved in that gap was skipped until
+  the file changed again. A file is now changed when its mtime differs from the
+  one it was last read at.
+
+- **A `recur` into a `^double` or `^long` fn parameter is safe.** The body's
+  arithmetic over such a parameter is unchecked, on the strength of the
+  coercion at fn entry, but a `recur` rebound the parameter without it:
+  `((fn [^double x y] (if (> x 10) x (recur y y))) 1 20)` threw a
+  `ClassCastException` while interpreted and crashed with an invalid memory
+  reference once the fn was compiled, and `(recur (float 20))` threw where the
+  JVM answers `20.0`. The recur's value is now coerced as the parameter is on
+  entry. A literal of the wrong primitive, as in `(recur 20)` into a `^double`,
+  is the JVM's compile error ("recur arg for primitive local: x is not matching
+  primitive, had: long, needed: double") where the JVM gives the fn primitive
+  parameters: at most four, with no rest parameter.
+
+- **A wrong receiver for a hinted keyword call throws the same exception
+  compiled as interpreted.** `(.getName k)`, `(.sym k)` or `(.hashCode k)` on a
+  `^clojure.lang.Keyword` local holding `nil` threw a `NullPointerException`
+  until the fn was compiled, and a `RuntimeException` quoting Chez's
+  `$record-oops` after. It is a `NullPointerException` for `nil` and a
+  `ClassCastException` for any other value either way.
 
 ## [0.8.34] - 2026-12-06
 

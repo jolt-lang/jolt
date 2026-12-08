@@ -35,6 +35,11 @@
 ;; The gensym counter deliberately stays shared on the unit: swap! is atomic, and one
 ;; counter per process is what keeps a registered anon-fn name globally unique.
 (def ^:dynamic *cache-cells* nil)
+;; True while compiling a unit already known to run hot: Tier-0's tier-up of a fn
+;; it has run past its threshold (compile-eval.ss ce-compile-fn-form). Such a fn
+;; is a bare top-level form, which emit-top-cells gives no cache cells -- and
+;; without them each of its protocol sites resolves on every call.
+(def ^:dynamic *hot-unit* false)
 
 (def ^:dynamic *const-pool* nil)
 ;; Whether the innermost constant pool is evaluated as the unit loads: opened
@@ -168,10 +173,17 @@
 ;; stamp-site-consts) comes from the process-wide table, so every spliced copy
 ;; and the fn itself hand back one object; the hoist makes it one lookup per def
 ;; load. Unstamped, the construction is the site's own.
+;;
+;; *live-const*, when bound (a Tier-0 tier-up, compile-eval.ss ce-compile-fn-form):
+;; a fn of the node answering the text that names the object Tier-0 already made
+;; for it, or nil. The compiled code then hands back the object the interpreted
+;; site did, so a literal stays identical? across the tier-up.
+(def ^:dynamic *live-const* nil)
 (defn site-const [node s]
-  (if-let [id (:site-id node)]
-    (str "(jolt-site-const " (chez-str-lit id) " (lambda () " s "))")
-    s))
+  (or (when-let [live *live-const*] (live node))
+      (if-let [id (:site-id node)]
+        (str "(jolt-site-const " (chez-str-lit id) " (lambda () " s "))")
+        s)))
 
 (defn hoist-coll-literal [node expr]
   (if (ir/const-coll-node? node)
@@ -322,7 +334,7 @@
 ;; not use; nothing reads the cells that is not also emitted by the same pass. A
 ;; quoted {:op :recur} still answers true, through the :quote node rather than
 ;; through :src-form — pre-existing, equally harmless, and left alone.
-(def ^:private node-payload-keys #{:src-form :free-names :live-names})
+(def ^:private node-payload-keys #{:src-form :free-names :live-names :reenv})
 
 (defn- node-tree-any?
   "Does any node in this tree satisfy pred? Walks map values and sequential
@@ -365,7 +377,7 @@
     ;; never a def: the :def cases already wrap their INIT, which is the part
     ;; that repeats. A def's remaining pieces run once.
     (or (not (var-cache?)) (= :def (:op node))) (emit-thunk)
-    (top-form-repeats? node) (emit-with-cells emit-thunk)
+    (or *hot-unit* (top-form-repeats? node)) (emit-with-cells emit-thunk)
     (top-form-has-fn? node) (emit-with-scope false emit-thunk nil)
     :else (emit-thunk)))
 

@@ -1943,6 +1943,7 @@
 
 (define (retire-type-desc! tag old-desc)
   (retire-class-token! tag old-desc)
+  (jolt-resolve-epoch-bump!)
   (jolt-with-mutex rec-tbl-mu (set! jolt-proto-epoch (fx+ jolt-proto-epoch 1))
     (let ((rtag (retire-desc! old-desc))
           (ti (hashtable-ref type-registry tag #f))
@@ -2555,6 +2556,7 @@
                        (if g (fx+ g 1) 0))
                      g))))
     (when old-gen
+      (jolt-resolve-epoch-bump!)
       (forget-protocol-declarations! proto-name old-gen)))
   (let ((ns (chez-current-ns)))
     (for-each

@@ -75,5 +75,5 @@
     (let [f (unquote-form (nth items 1))]
       (when-not (defines? f)
         (try (analyze f (-> env (merge fresh-env)
-                            (dissoc :recur :recur-arity :recur-prims :recur-blocked :recur-casts)))
+                            (dissoc :recur :recur-arity :recur-prims :recur-blocked :recur-casts :recur-nkinds)))
              (catch :default _ nil))))))

@@ -1245,6 +1245,17 @@
            :jvm "[\"BigInt\" 3N]"
            :jolt "[\"Long\" 3]"}
    :note "Same one-exact-integer model as (class 1N); (unchecked-add 9223372036854775808N 1) is 9223372036854775809N on both."}
+;; The same collapse in the bit ops: the JVM's bitOpsCast refuses any
+;; clojure.lang.BigInt whatever its size, but a BigInt inside the long range is
+;; the fixnum a Long is here, so there is no BigInt left to refuse.
+  {:category :integer-box-model
+   :behavior "(bit-and 1N 3)"
+   :jvm "throws IllegalArgumentException \"bit operation not supported for: class clojure.lang.BigInt\""
+   :jolt "1: 1N is the fixnum 1"
+   :check {:expr "(try (bit-and 1N 3) (catch IllegalArgumentException e (ex-message e)))"
+           :jvm "\"bit operation not supported for: class clojure.lang.BigInt\""
+           :jolt "1"}
+   :note "Same one-exact-integer model as (class 1N), and every bit op shares it: (bit-shift-left 1N 100) is 68719476736, what (bit-shift-left 1 100) is on both (the count is masked to 6 bits). A BigInt past the long range is refused on both with the JVM's message."}
 ;; The same collapse at the Reflector: a BigInt inside the long range is the
 ;; fixnum a Long is, so an untyped Long/valueOf takes it as valueOf(long) where
 ;; the JVM's Reflector finds no overload for a BigInt.
@@ -2517,4 +2528,9 @@
    ;; and libraries name unmodelled interfaces routinely, so a dotted head is
    ;; accepted and its methods answer by name. A bare or alias-qualified head that
    ;; names nothing is refused as on the JVM (jolt-cad).
-   {:suite "protocols / unresolvable impl heads", :label "a dotted class name jolt cannot find is still accepted", :category :host-model}]}
+   {:suite "protocols / unresolvable impl heads", :label "a dotted class name jolt cannot find is still accepted", :category :host-model}
+
+   ;; interop.clj open-codes (.toString ^String s) to s directly, without a
+   ;; runtime checkcast, so a lying ^String hint returns the receiver where the
+   ;; JVM raises ClassCastException.
+   {:suite "host-interop / proven string target", :label "lying ^String hint on .toString returns receiver", :category :type-hint-model}]}
