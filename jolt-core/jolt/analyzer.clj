@@ -1627,8 +1627,14 @@
             unm (when (unchecked-math?)
                   (core-rewrite ctx head opn unchecked-arith (count items)))
             ;; a clojure.core numeric cast becomes a checked :coerce node.
-            cast (core-rewrite ctx head opn num-cast (count items))]
+            cast (core-rewrite ctx head opn num-cast (count items))
+            ;; a two-argument core not= is (not (= a b)): = is a native op with
+            ;; typed fast paths, not= is a variadic fn call (jolt#2180).
+            neq (and (= "not=" opn) (= 3 (count items)) (core-head? ctx head))]
         (cond
+          neq (analyze ctx (list (symbol "clojure.core" "not")
+                                 (list (symbol "clojure.core" "=") (nth items 1) (nth items 2)))
+                       env)
           ;; *unchecked-math* rewrite, before macro/special dispatch (these are
           ;; ordinary core fns). The unchecked-* form re-analyzes normally.
           unm (analyze ctx (unchecked-form unm (rest items)) env)
