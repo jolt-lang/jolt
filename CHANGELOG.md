@@ -86,6 +86,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A stale cache entry no longer breaks the recompile that replaces it.** When
+  a cached namespace turned out to be built against an older dependency, jolt
+  reset the vars it had defined to unbound and recompiled it from source. What
+  the cached load registered elsewhere stayed registered, so a hook it had
+  handed to another namespace, or to the host as jolt-lang/http-client does with
+  its instance checks, could run before the recompile reached the defs and throw
+  `Attempting to call unbound fn`. The vars keep their values now while the
+  recompile can't see them, and each def replaces its own.
+
 - **`jolt watch` no longer misses an edit saved just after a scan.** jolt.reload
   counted a file as changed only when its mtime was later than the last scan's
   wall-clock time, but the kernel stamps mtimes from a coarser clock that can

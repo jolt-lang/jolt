@@ -1292,6 +1292,38 @@ else
 fi
 rm -rf "$ak"
 
+# --- (al) a recovery recompile can call what the failed load registered ------
+# recover! takes back the defs a cached load made, but not what else it did: a
+# fn it handed to another namespace (or to a host hook, as jolt-lang/http-client
+# does with __register-instance-check!) stays registered and calls through this
+# namespace's vars. The recompile can reach it before it reaches their defs,
+# here by firing the hooks at the top of the file; in the wild, a deref the
+# compiler makes, routed through a library's protocol check. With the roots
+# reset to unbound, that call threw and the recompile died.
+al="$(mktemp -d)"; mkdir -p "$al/src/allib" "$al/src/alreg" "$al/src/alapp"
+printf '{:paths ["src"]}\n' > "$al/deps.edn"
+printf '(ns allib.core)\n(defn v [] 1)\n' > "$al/src/allib/core.clj"
+printf '(ns alreg.core)\n(def hooks (atom []))\n(defn register! [f] (swap! hooks conj f))\n(defn fire! [] (doseq [f @hooks] (f)))\n' > "$al/src/alreg/core.clj"
+printf '(ns alapp.core (:require [alreg.core :as r] [allib.core]))\n(r/fire!)\n(defn helper [] (allib.core/v))\n(r/register! (fn [] (helper)))\n(defn run [] (helper))\n' > "$al/src/alapp/core.clj"
+alrun() {
+  JOLT_AOT_NARROW=1 JOLT_AOT_CACHE=1 JOLT_AOT_ASYNC=0 JOLT_CACHE_DIR="$al/cache" JOLT_QUIET=1 JOLT_DEBUG=1 "$jolt" -e "
+    (require 'jolt.deps) (jolt.deps/add-deps {:deps {'alapp/alapp {:local/root \"$al\"}}})
+    (require 'alapp.core) (println :al (alapp.core/run))" 2>&1
+}
+al_cold="$(alrun || true)"; al_warm="$(alrun || true)"
+# the dep gains a macro, so the consumer's cached artifact is stale once loaded
+printf '(ns allib.core)\n(defn v [] 2)\n(defmacro m [] :x)\n' > "$al/src/allib/core.clj"
+al_gain="$(alrun || true)"
+if echo "$al_cold" | grep -q '^:al 1$' && echo "$al_warm" | grep -q 'hit alapp.core' \
+   && echo "$al_gain" | grep -q 'stale-assumption cache for alapp.core, recompiling' \
+   && echo "$al_gain" | grep -q '^:al 2$'; then
+  echo "PASS: (al) a recovery recompile survives a hook its failed load registered"; pass=$((pass+1)); : > "$errlog"
+else
+  echo "FAIL: (al) cold=$(echo "$al_cold" | tail -1) warm-hit=$(echo "$al_warm" | grep -c 'hit alapp.core') stale=$(echo "$al_gain" | grep -c 'stale-assumption cache for alapp.core') gain=$(echo "$al_gain" | tail -1)"
+  fails=$((fails+1)); show_stderr
+fi
+rm -rf "$al"
+
 # Phase 4 (cold-vs-warm speedup) lives in aot-cache-perf.sh — a timing
 # measurement doesn't belong in this deterministic correctness gate.
 

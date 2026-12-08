@@ -2466,11 +2466,18 @@
 
 ;; Take back the defs a cached load made (rt.ss jolt-def-capture): every var the
 ;; load defined that was not defined before it goes back to undefined, as a
-;; fresh process has it — unbound root, not a macro, not dynamic — so the
-;; analyzer resolves past it (hc-resolve-cell skips an undefined cell) until the
-;; recompile reaches its def. The cell itself stays, since nothing may be holding
-;; a different one. A var defined before the load keeps its value: a fresh
-;; process has it too.
+;; fresh process has it — not a macro, not dynamic — so the analyzer resolves
+;; past it (hc-resolve-cell skips an undefined cell) until the recompile reaches
+;; its def. The cell itself stays, since nothing may be holding a different one.
+;; A var defined before the load keeps its value: a fresh process has it too.
+;;
+;; The root is kept. What the load did besides its defs isn't taken back: a fn
+;; it registered with another namespace, or with a host hook, still calls
+;; through these vars, and it can run while the recompile is still above their
+;; defs (a protocol check the compiler makes, a hook the namespace fires before
+;; it defines anything). An unbound root there throws, and the recompile dies.
+;; Nothing reads a root to resolve a name, so keeping it hides nothing from the
+;; recompile, and its def replaces the root in the same cell.
 (define (aot-undo-captured-defs! defs)
   (let-values (((ks was) (hashtable-entries (vector-ref defs 1))))
     (vector-for-each
@@ -2480,8 +2487,7 @@
             (when c
               (var-cell-defined?-set! c #f)
               (var-cell-macro?-set! c #f)
-              (var-cell-dynamic?-set! c #f)
-              (var-root-set! c (make-jolt-var-unbound (var-cell-ns c) (var-cell-name c)))))))
+              (var-cell-dynamic?-set! c #f)))))
       ks was)))
 ;; A namespace load from source is RT.load, which is Compiler.load: what a
 ;; top-level form's run throws leaves it as a CompilerException naming the file
