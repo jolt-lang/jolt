@@ -352,6 +352,12 @@
 ;; frames here, and a break handler is never called (the body just runs).
 (def-var! "jolt.host" "debug-frames" (lambda (t) (jolt-vector)))
 (def-var! "jolt.host" "debug-call-with-break" (lambda (handler thunk) (jolt-invoke thunk)))
+;; bean's getters (Chez: java/host-static.ss). No host object jolt models with
+;; getters exists in this boot, so a value's only property is its class.
+(def-var! "jolt.host" "bean-getters"
+  (lambda (x)
+    (jolt-hash-map (keyword #f "class")
+                   (lambda () (jolt-invoke (var-deref "clojure.core" "class") x)))))
 (def-var! "jolt.host" "profile-clear!" (lambda () (sa-profile-clear!) jolt-nil))
 (def-var! "jolt.host" "profile-sites" (lambda () (jolt-vector)))
 (def-var! "jolt.host" "profile-retired" (lambda () (jolt-vector)))
