@@ -47,7 +47,32 @@
           (if (and (>= cp 32) (< cp 127) (not= cp 34) (not= cp 92))
             (recur (inc i))
             false))))))
+;; A bounded memo of a pure string -> string spelling (chez-str-lit,
+;; munge-name). The back end spells the same few names over and over -- every
+;; call site of a var munges its ns and name, every traced site quotes the same
+;; site and callee strings -- and the spelling walked the string a char at a time
+;; each time (#2167: ~15% of emitting a namespace on an AOT cache miss). Cleared
+;; whole when full, so a long REPL session's gensym'd names cannot grow it
+;; without bound. A lost race between two threads drops an entry, nothing else:
+;; the value is the same whichever thread computed it.
+(def ^:private spelling-memo-limit 16384)
+(defn- spelling-memo [memo k compute]
+  (let [m @memo]
+    (or (get m k)
+        (let [v (compute)]
+          (if (< (count m) spelling-memo-limit)
+            (swap! memo assoc k v)
+            (reset! memo {k v}))
+          v))))
+(declare chez-str-lit*)
+(def ^:private str-lit-memo (atom {}))
+;; a literal long enough to be text rather than a name is spelled each time:
+;; keeping it would hold a docstring per entry
 (defn chez-str-lit [s]
+  (if (< (count s) 128)
+    (spelling-memo str-lit-memo s (fn [] (chez-str-lit* s)))
+    (chez-str-lit* s)))
+(defn- chez-str-lit* [s]
   (if (str-lit-plain? s)
     (str "\"" s "\"")
     (str "\"" (apply str (map (fn [c] (char-escape (int c))) s)) "\"")))
@@ -91,10 +116,15 @@
         (= cp 124) "$V"
         :else (str "$U" (format "%x" cp) "$")))
 (defn munge-chars [s]
-  ;; a name with nothing to escape (nearly all of them) is returned as-is
-  (if (some (fn [c] (munge-unsafe? (int c))) s)
-    (apply str (map (fn [c] (let [cp (int c)] (if (munge-unsafe? cp) (munge-char cp) c))) s))
-    s))
+  ;; a name with nothing to escape (nearly all of them) is returned as-is,
+  ;; found by an index walk rather than a seq over the string's chars
+  (let [n (count s)]
+    (loop [i 0]
+      (cond
+        (= i n) s
+        (munge-unsafe? (int (nth s i)))
+        (apply str (map (fn [c] (let [cp (int c)] (if (munge-unsafe? cp) (munge-char cp) c))) s))
+        :else (recur (inc i))))))
 ;; Scheme syntactic keywords. A jolt local with one of these names would, when
 ;; emitted verbatim, shadow the Scheme form in operator position (a local named
 ;; `if` would turn the special form (if …) the back end emits into a call), so
@@ -347,9 +377,9 @@
   ;; means the default a new one gets
   (let [u @jolt.op-registry/current-unit-box]
     (if (some? u) @(:target u) :chez)))
-(defn munge-name [s]
+(defn- munge-name* [s target]
   (let [s (munge-chars s)]
-    (if (or (get-in target-prims [(unit-target) :unhygienic-syntax-rules?])
+    (if (or (get-in target-prims [target :unhygienic-syntax-rules?])
             (zero? (count s))
             (contains? scheme-reserved s)
             (contains? bare-native-names s)
@@ -358,6 +388,14 @@
             (.startsWith ^String s "jv$")
             (number-lookalike? s))
       (str "$R" s) s)))
+;; per target: Gambit prefixes every local, Chez only the ones that collide
+(def ^:private munge-memo {:chez (atom {}) :gambit (atom {})})
+(defn munge-name [s]
+  (let [t (unit-target)
+        memo (get munge-memo t)]
+    (if memo
+      (spelling-memo memo s (fn [] (munge-name* s t)))
+      (munge-name* s t))))
 
 ;; A direct-link Scheme binding name for a var: jv$ + the munged fqn (ns/name),
 ;; the same identity the direct-link registry keys on (dl-fqn), so two distinct
