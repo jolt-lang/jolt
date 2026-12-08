@@ -1175,11 +1175,12 @@ fi
 # stops the require where it failed, and a target that requires a namespace the
 # caller is loading, or another target, is re-entry. Two passes over one AOT
 # cache and one set of files: the second loads from the cache what the first
-# compiled (once its worker is done), and must leave what the first left.
+# compiled (once its worker is done; JOLT_AOT_TWO_STAGE=0 so the first miss
+# publishes), and must leave what the first left.
 mr_cache="$(mktemp -d)"
 mr_root="$(mktemp -d)"
 for mr_pass in cold warm; do
-  mr_out="$(JOLT_CACHE_DIR="$mr_cache" MULTIREQ_ROOT="$mr_root" $jolt run test/chez/multi-require.clj 2>&1)"
+  mr_out="$(JOLT_CACHE_DIR="$mr_cache" JOLT_AOT_TWO_STAGE=0 MULTIREQ_ROOT="$mr_root" $jolt run test/chez/multi-require.clj 2>&1)"
   if printf '%s' "$mr_out" | grep -q 'MULTI-REQUIRE OK'; then
     pass=$((pass + 1))
   else
@@ -2726,7 +2727,7 @@ jx_check "a nested require's wrapper passes through" '"Syntax error macroexpandi
 printf '(ns rqa.env)\n\n(when (System/getenv "RQ_BOOM") (/ 1 0))\n' > "$rq/src/rqa/env.clj"
 printf '%s\n' '(ns rqa.envm)' '(defn -main [& _] (let [e (try (require (quote rqa.env)) :ok (catch Throwable e e))] (prn (if (keyword? e) e [(ex-message e) (str (class (ex-cause e)))]))))' > "$rq/src/rqa/envm.clj"
 jx_check "a clean load fills the cache" ':ok' \
-         "$(JOLT_CACHE_DIR="$rq/cache" JOLT_PWD="$rq" $jolt run -m rqa.envm 2>/dev/null | tail -1)"
+         "$(JOLT_CACHE_DIR="$rq/cache" JOLT_AOT_TWO_STAGE=0 JOLT_AOT_ASYNC=0 JOLT_PWD="$rq" $jolt run -m rqa.envm 2>/dev/null | tail -1)"
 jx_check "a warm hit that throws still wraps" '["Syntax error macroexpanding at (rqa/env.clj:3:1)." "class java.lang.ArithmeticException"]' \
          "$(RQ_BOOM=1 JOLT_CACHE_DIR="$rq/cache" JOLT_PWD="$rq" $jolt run -m rqa.envm 2>/dev/null | tail -1)"
 rm -rf "$rq"
