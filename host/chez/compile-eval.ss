@@ -751,9 +751,12 @@
                                    (cons* (var-cell-lookup "clojure.core" (car nms)) v acc)))))))
           thunk))
       (thunk)))
-(define (ce-compile-fn-form form ns def-name reenv locals code-name . dyn)
-  (ce-with-site-dyn (and (pair? dyn) (car dyn))
-    (lambda () (ce-compile-fn-form* form ns def-name reenv locals code-name))))
+;; OPT: the site's DYN, then its OWNER -- the fn registry name a Tier-0 literal
+;; that can own specializer sites answers to (interp.ss t0-make-tier), or #f.
+(define (ce-compile-fn-form form ns def-name reenv locals code-name . opt)
+  (ce-with-site-dyn (and (pair? opt) (car opt))
+    (lambda () (ce-compile-fn-form* form ns def-name reenv locals code-name
+                                    (and (pair? opt) (pair? (cdr opt)) (cadr opt))))))
 ;; The constants Tier-0 built for the site's literals (interp.ss t0-live-consts),
 ;; handed to the compiled code: each becomes an entry of a pool vector the text
 ;; is closed over (|t0$pool|), named where the back end would have rebuilt it
@@ -772,8 +775,13 @@
             (set-box! pool (cons v (unbox pool)))
             (string-append "(#3%vector-ref |t0$pool| " (number->string k) ")"))
           jolt-nil))))
-(define (ce-compile-fn-form* form ns def-name reenv locals code-name)
+(define ce-kw-none (keyword #f "none"))
+(define (ce-compile-fn-form* form ns def-name reenv locals code-name owner)
   (set! ce-tierup-count (+ ce-tierup-count 1))
+  ;; the source a specializer recompile reads (spec-owner-reg): Tier-0 keeps a
+  ;; literal's source only until it is hot, and registers none, so an owner's is
+  ;; registered as it tiers up, under the flags the site was compiled with
+  (when (string? owner) (image-register-fn-form! owner form ns (jolt-vector)))
   (let ((lb (jolt-get reenv ce-kw-line-base jolt-nil))
         (munge (var-deref "jolt.backend-scheme.names" "munge-name")))
     (parameterize ((jolt-aot-capture #f)
@@ -793,7 +801,15 @@
                                   (ce-live-const pool)
                                   ;; hot by construction: its sites get cache cells
                                   (var-cell-lookup "jolt.backend-scheme.hoist" "*hot-unit*")
-                                  #t)
+                                  #t
+                                  ;; an owner's sites count for the specializer under
+                                  ;; the name the procedure the specializer replaces
+                                  ;; answers to (specialize.ss); any other tier-up
+                                  ;; counts none: the name the back end would pick
+                                  ;; here is minted for this compile, and no dispatch
+                                  ;; vector holds a procedure by it
+                                  (var-cell-lookup "jolt.backend-scheme.session" "*psite-owner*")
+                                  (if (string? owner) owner ce-kw-none))
                    (lambda ()
                      (ce-emit-node-with node ctx
                                         (if def-name (ce-def-init-emit ns def-name) jolt-ce-emit))))))

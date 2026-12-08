@@ -41,6 +41,7 @@ jobs:
       android: ${{ steps.plan.outputs.android }}
       windows: ${{ steps.plan.outputs.windows }}
       macos: ${{ steps.plan.outputs.macos }}
+      prgates: ${{ steps.plan.outputs.prgates }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -126,7 +127,7 @@ jobs:
         # TMPDIR on the runner's disk: from ubuntu-26.04, /tmp is a tmpfs with a
         # size limit, and the build gates' mktemp dirs (shakelocal keeps two
         # binaries per app until it exits) ran it out with EDQUOT.
-        run: TMPDIR="$RUNNER_TEMP" make CHEZ=/opt/chez/bin/chez GAMBIT_PREFIX=/opt/gambit -j"$(nproc)" -Oline ci-shard SHARD-SET=test SHARD-TIER=${{ needs.plan.outputs.tier }} SHARD=${{ matrix.shard }} SHARDS=4
+        run: TMPDIR="$RUNNER_TEMP" make CHEZ=/opt/chez/bin/chez GAMBIT_PREFIX=/opt/gambit -j"$(nproc)" -Oline ci-shard SHARD-SET=test SHARD-TIER=${{ needs.plan.outputs.tier }} SHARD-PR-KEEP=${{ needs.plan.outputs.prgates }} SHARD=${{ matrix.shard }} SHARDS=4
 
   # The check that says the whole gate passed, under the name the single job
   # had, so anything that waits on "test" (a required status check, a person)
@@ -212,7 +213,7 @@ jobs:
           chmod 777 target target/release
           docker run --rm --entrypoint /system/bin/sh -v "$PWD":/src \
             termux/termux-docker:aarch64 \
-            -c 'mkdir -p /tmp && chmod 1777 /tmp && exec /entrypoint.sh sh /src/ci/termux-build.sh ci-shard SHARD-SET=ci SHARD-TIER=${{ needs.plan.outputs.tier }} SHARD=${{ matrix.shard }} SHARDS=3'
+            -c 'mkdir -p /tmp && chmod 1777 /tmp && exec /entrypoint.sh sh /src/ci/termux-build.sh ci-shard SHARD-SET=ci SHARD-TIER=${{ needs.plan.outputs.tier }} SHARD-PR-KEEP=${{ needs.plan.outputs.prgates }} SHARD=${{ matrix.shard }} SHARDS=3'
       - name: Stage bionic Chez for the cache
         if: steps.bionic-chez-cache.outputs.cache-hit != 'true'
         run: |

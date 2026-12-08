@@ -20,14 +20,8 @@
 ;; ratio.
 (ns specialize-ratio-test
   (:require [clojure.string :as str]
+            [clojure.tools.reader.reader-types :as rt]
             [jolt.scheme :as scheme]))
-
-;; The specializer recompiles compiled code: the protocol sites the back end
-;; numbers and counts (specialize.ss). A cache hit runs reader-types compiled; a
-;; miss runs it on Tier-0, which has no such sites. So both arms load compiled,
-;; whatever the cache holds, as a hit would run them.
-(scheme/eval-string "(t0-compiled-only #t)")
-(require 'clojure.tools.reader.reader-types)
 
 (def ^:private ceiling 0.9)
 (def ^:private samples 7)

@@ -128,7 +128,7 @@
 ;; samples it inlines its owner's source.
 (define spec-proc-owner (make-weak-eq-hashtable))
 (define (spec-impl-owner f)
-  (or (hashtable-ref spec-proc-owner f #f) (sa-procedure-code-name f)))
+  (or (hashtable-ref spec-proc-owner f #f) (jolt-proc-registry-name f)))
 ;; The version of impl F the dispatch vectors hold now: a sample may predate the
 ;; recompile of F's owner, which replaced F where it was installed.
 (define (spec-current-impl f)
@@ -200,7 +200,7 @@
                   (let-values (((ms fs) (hashtable-entries pi)))
                     (vector-for-each
                       (lambda (m f)
-                        (when (and (procedure? f) (equal? (sa-procedure-code-name f) owner))
+                        (when (and (procedure? f) (equal? (jolt-proc-registry-name f) owner))
                           (set! acc (cons (list tag proto m f) acc))))
                       ms fs)))
                 protos pis)))

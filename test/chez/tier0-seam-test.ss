@@ -296,5 +296,62 @@
   (ok "ltv: its value is still the one load-time value"
       (eq? (ev "(first (t0-mk-ltv 1))") (ev "(first (t0-mk-ltv 2))"))))
 
+;; --- the specializer reaches code Tier-0 ran -------------------------------------
+;; A deftype method Tier-0 made tiers up counting its protocol sites under its
+;; own registry name, so the specializer recompiles it from the source its
+;; tier-up registered and installs it where the Tier-0 closure was. Its guard
+;; still takes another type's impl.
+(set-guarded-inline-flag! #t)
+(set-specialize-flag! #t)
+(ev "(defprotocol SpIn (sp-in [x]))")
+(ev "(deftype SpB [v] SpIn (sp-in [_] v))")
+(ev "(deftype SpC [v] SpIn (sp-in [_] (* 2 v)))")
+(ev "(defprotocol SpOut (sp-out [x]))")
+(ev "(deftype SpA [b] SpOut (sp-out [_] (sp-in b)))")
+(ev "(def sp-a (->SpA (->SpB 7)))")
+(let ((before (hashtable-size spec-proc-owner)))
+  (ev "(dotimes [_ 200000] (sp-out sp-a))")
+  (ok (format "spec: a Tier-0 deftype method is recompiled (~a owner(s))"
+              (- (hashtable-size spec-proc-owner) before))
+      (> (hashtable-size spec-proc-owner) before))
+  (ok "spec: the recompiled method answers as before" (equal? 7 (ev "(sp-out sp-a)")))
+  (ok "spec: its guard takes another type's impl" (equal? 14 (ev "(sp-out (->SpA (->SpC 7)))"))))
+(set-specialize-flag! #f)
+
+;; --- a warm protocol site makes no full lookups ------------------------------------
+;; protocol-resolve walks the registry by name; a site's cache (Tier-0's
+;; t0-pic-dispatch-proc, and the compiled emit-pic-call a tier-up keeps the cells
+;; for: hoist.clj *hot-unit*) answers a warm call on a string without it. Counted,
+;; so it holds whatever the machine's speed.
+(define pr-orig protocol-resolve)
+(define pr-count 0)
+(set! protocol-resolve (lambda (p m o) (set! pr-count (+ pr-count 1)) (pr-orig p m o)))
+(define (resolves-in src)
+  (set! pr-count 0) (ev src) pr-count)
+(ev "(defprotocol PicH (pich [x]))")
+(ev "(extend-protocol PicH String (pich [_] 1))")
+(ev "(defn pic-call [s] (pich s))")
+(resolves-in "(dotimes [_ 50] (pic-call \"a\"))")
+(let ((n (resolves-in "(dotimes [_ 200] (pic-call \"a\"))")))
+  (ok (format "pic: a warm Tier-0 site on a string makes no full lookups (~a)" n) (= n 0)))
+(resolves-in "(dotimes [_ 5000] (pic-call \"a\"))")
+(let ((n (resolves-in "(dotimes [_ 5000] (pic-call \"a\"))")))
+  (ok (format "pic: the same site tiered up makes none either (~a)" n) (= n 0)))
+(set! protocol-resolve pr-orig)
+
+;; --- a hot loop on Tier-0 runs there and tiers up --------------------------------
+;; A failed tier-up is guarded (t0-guard-compile) and a Tier-0 compile error punts
+;; to the compiler, so either leaves the right answer and only the counters show
+;; it: a t0-osr built with the wrong arity once failed every loop OSR silently.
+(let* ((s0 (jolt-tier0-stats))
+       (failed0 t0-stat-tier-failed)
+       (tiered0 t0-stat-tiered)
+       (v (ev "(loop [i 0 acc 0] (if (< i 200000) (recur (inc i) (+ acc i)) acc))"))
+       (s1 (jolt-tier0-stats)))
+  (ok "osr: the loop answers" (equal? v 19999900000))
+  (ok "osr: it ran on Tier-0" (= (stat-ref s1 'punted) (stat-ref s0 'punted)))
+  (ok (format "osr: it tiered up (~a)" (- t0-stat-tiered tiered0)) (> t0-stat-tiered tiered0))
+  (ok "osr: no tier-up failed" (= t0-stat-tier-failed failed0)))
+
 (printf "tier0-seam: ~a checks, ~a failure(s)\n" total fails)
 (exit (if (= fails 0) 0 1))
