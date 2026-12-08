@@ -3603,6 +3603,12 @@
        (ldr-natives-for-file! (or file art) name)
        (when (ldr-verbose?)
          (ldr-verbose-line (string-append "(clojure.core/load \"/" (ns-name->rel name) "\")")))
+       ;; which file a load took — the artifact or the source — is jolt's to
+       ;; report, not :verbose's (the JVM names only the resource), so it is
+       ;; JOLT_TRACE_LOAD's, on stderr with the per-form trace
+       (when (getenv "JOLT_TRACE_LOAD")
+         (display (string-append "Loading " name " from " (or art file) "\n")
+                  (current-error-port)))
        (ldr-mark-loaded! name)            ; mark before load so a cycle terminates
        (let ((saved (chez-current-ns)))
          ;; the ns restore is on the way out, not written twice on the two paths
@@ -3724,12 +3730,19 @@
 ;; (clojure.core/load "/clojure/walk"), and after it a libspec's
 ;; (clojure.core/in-ns 'user), (clojure.core/alias 's 'clojure.set) and
 ;; (clojure.core/refer 'clojure.set :refer '[union]).
+;; Written and flushed through the host, not clojure.core's flush/print-str: a
+;; var the loader dereferences by name is one a tree-shaken app can't prune
+;; (dce.ss dce-runtime-core-roots), and these are only ever symbols, keywords,
+;; vectors and maps, which print and print-str alike.
 (define (ldr-verbose-line s)
   (jolt-write (string-append s "\n"))
-  (jolt-invoke (var-deref "clojure.core" "flush")))
+  (let ((w (var-cell-deref (jolt-var "clojure.core" "*out*"))))
+    (cond ((and (jhost? w) (out-port-writer? w))
+           (flush-output-port (current-output-port)))
+          ((if (jhost? w) (host-method-ref (jhost-tag w) "flush") (iface-method w "flush" #f))
+           (record-method-dispatch w "flush" (jolt-list))))))
 
-(define (ldr-print-str v)
-  (jolt-invoke (var-deref "clojure.core" "print-str") v))
+(define (ldr-print-str v) (jolt-pr-str v))
 
 ;; load-lib's lines for one libspec, in its order. need-ns is (or as use): only
 ;; then does it name the namespace it is in. The refer lists the filters in

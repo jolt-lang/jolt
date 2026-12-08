@@ -63,7 +63,9 @@ fi
 # --- (b) a later process loads the artifact, not the source -------------------
 out_b="$(run "(require 'cpsmoke.core :verbose) (println (cpsmoke.core/v))" | tail -1)"
 check "(b) later process gets the compiled value" "42" "$out_b"
-loaded_from="$(run "(require 'cpsmoke.core :verbose)" | grep 'Loading cpsmoke.core' || true)"
+# JOLT_TRACE_LOAD names the file each load took (on stderr, which run merges);
+# :verbose prints only clojure.core's (clojure.core/load "/cpsmoke/core").
+loaded_from="$(JOLT_TRACE_LOAD=1 run "(require 'cpsmoke.core)" | grep 'Loading cpsmoke.core' || true)"
 case "$loaded_from" in
   *out/src/cpsmoke/core) echo "PASS: (b2) loaded from the artifact"; pass=$((pass+1)) ;;
   *) echo "FAIL: (b2) expected a load from out/src, got '$loaded_from'"; fails=$((fails+1)) ;;
