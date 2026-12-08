@@ -107,6 +107,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the file changed again. A file is now changed when its mtime differs from the
   one it was last read at.
 
+- **A `recur` into a `^double` or `^long` fn parameter is safe.** The body's
+  arithmetic over such a parameter is unchecked, on the strength of the
+  coercion at fn entry, but a `recur` rebound the parameter without it:
+  `((fn [^double x y] (if (> x 10) x (recur y y))) 1 20)` threw a
+  `ClassCastException` while interpreted and crashed with an invalid memory
+  reference once the fn was compiled, and `(recur (float 20))` threw where the
+  JVM answers `20.0`. The recur's value is now coerced as the parameter is on
+  entry. A literal of the wrong primitive, as in `(recur 20)` into a `^double`,
+  is the JVM's compile error ("recur arg for primitive local: x is not matching
+  primitive, had: long, needed: double") where the JVM gives the fn primitive
+  parameters: at most four, with no rest parameter.
+
+- **A wrong receiver for a hinted keyword call throws the same exception
+  compiled as interpreted.** `(.getName k)`, `(.sym k)` or `(.hashCode k)` on a
+  `^clojure.lang.Keyword` local holding `nil` threw a `NullPointerException`
+  until the fn was compiled, and a `RuntimeException` quoting Chez's
+  `$record-oops` after. It is a `NullPointerException` for `nil` and a
+  `ClassCastException` for any other value either way.
+
 ## [0.8.34] - 2026-12-06
 
 The zip filesystem, `java.util.Scanner`, `FileChannel.map` and `WatchService`
