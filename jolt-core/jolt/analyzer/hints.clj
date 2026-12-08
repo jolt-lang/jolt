@@ -90,9 +90,56 @@
 ;; The class the reference reports for an argument that is certainly NOT a
 ;; primitive boolean, or nil when it is one or cannot be typed as the JVM would.
 ;; A nil literal is left alone: the reference's own message has no class for it.
-(defn jvm-non-boolean-class [node env]
+(defn- jvm-non-boolean-class [node env]
   (let [c (jvm-class node env)]
     (when (and (string? c) (not= c "boolean")) c)))
+
+;; A ^long or ^double fn parameter is a primitive local on the JVM too, and a
+;; recur into it must pass that primitive (an int or a float widens): anything
+;; else is the same compile error. Unlike a loop local it is not re-analyzed
+;; boxed. Only a literal is judged, the one argument jolt certainly types as the
+;; reference does. A nil literal is left to the coercion below: the reference
+;; has no class to report for it.
+(defn- jvm-non-prim-class [node kind]
+  (when (= :const (:op node))
+    (let [c (const-jvm-class (:val node))]
+      (when (and (string? c) (not= c (name kind))) c))))
+
+;; A recur onto a ^boolean loop local must pass something that can be a boolean,
+;; and one onto a ^long or ^double fn parameter that primitive; the reference
+;; rejects an argument that provably is not at compile time. :recur-prims holds
+;; each recur slot's primitive, :recur-locals its name.
+(defn- check-recur-prims! [env args]
+  (doseq [[i prim] (map-indexed vector (:recur-prims env))
+          :when prim
+          :let [had (if (= :boolean prim)
+                      (jvm-non-boolean-class (nth args i) env)
+                      (jvm-non-prim-class (nth args i) prim))]
+          :when had]
+    (analysis-error :analyze/invalid-recur
+                    (str " recur arg for primitive local: "
+                         (nth (:recur-locals env) i)
+                         " is not matching primitive, had: " had
+                         ", needed: " (name prim)))))
+
+;; The recur's arguments, checked, and each one bound for a ^long/^double fn
+;; parameter (:recur-nkinds) coerced as the parameter was on entry (the bare
+;; :coerce an inlined typed param gets: a test and no call for a value already
+;; of the kind). The body's arithmetic over the param is unchecked on the
+;; strength of that entry coercion, so a recur that rebound it to anything else
+;; ran fl ops on a fixnum: a ClassCastException on Tier-0, an invalid memory
+;; reference once the fn was compiled. A literal of the kind needs no test.
+(defn recur-prim-args [env args]
+  (check-recur-prims! env args)
+  (let [nkinds (:recur-nkinds env)]
+    (if (some some? nkinds)
+      (mapv (fn [k arg]
+              (if (and k (not (and (= :const (:op arg))
+                                   (= (name k) (const-jvm-class (:val arg))))))
+                (coerce-node k arg)
+                arg))
+            nkinds args)
+      args)))
 
 ;; Type hints. The reader keeps ^hint metadata on the binding symbol.
 ;; Two hints resolve to the :struct fast path (a constant-keyword lookup skips
@@ -800,7 +847,7 @@
                         (assoc e k (if (= k :jlocals) (settled-jlocals m) m)))
                       e))
           (assoc (apply dissoc env :locals :recur :recur-arity :recur-prims :recur-blocked
-                        :recur-casts local-info-keys)
+                        :recur-casts :recur-nkinds local-info-keys)
                  :jolt.analyzer/file file :jolt.analyzer/line-base line-base)
           local-info-keys))
 

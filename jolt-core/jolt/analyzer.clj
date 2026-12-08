@@ -48,7 +48,7 @@
                                                *macro-run-box* analysis-error
                                                resolve-error as-analysis-diagnostic
                                                current-form-position]]
-            [jolt.analyzer.hints :refer [jvm-boolean-prim? jvm-non-boolean-class hint-of
+            [jolt.analyzer.hints :refer [jvm-boolean-prim? recur-prim-args hint-of
                                          init-proves-hint add-hint tag->nkind ahint-of
                                          sym-tag-class init-jclass add-jclass
                                          binding-jlocal add-jlocal loop-body note-recur! *jmemo* jmemo
@@ -268,7 +268,8 @@
 (defn- with-recur
   ([env name arity] (with-recur env name arity nil))
   ([env name arity prims]
-   (-> env (assoc :recur name :recur-arity arity :recur-prims prims) (dissoc :recur-blocked :recur-casts))))
+   (-> env (assoc :recur name :recur-arity arity :recur-prims prims)
+       (dissoc :recur-blocked :recur-casts :recur-nkinds))))
 
 
 
@@ -387,7 +388,15 @@
         names (cond-> (vec fixed) rst (conj rst) fn-name (conj fn-name))
         ;; recur arity: fixed params, +1 for a rest param (it takes the collected
         ;; seq as one positional slot). fn-name is the self-ref, not a param.
-        env0 (-> (add-locals env names) (with-recur rname (+ (count fixed) (if rst 1 0))))
+        ;; each recur slot's ^long/^double kind: a recur value is coerced as the
+        ;; param was on entry. On the JVM such a param is a primitive local the
+        ;; value must match, where the fn can take primitives at all: at most
+        ;; four params, none of them a rest (hints.clj recur-prim-args).
+        nkinds (let [nk (into {} (:nhints pp))] (cond-> (mapv #(get nk %) fixed) rst (conj nil)))
+        jprim? (and (not rst) (not type-method?) (<= (count fixed) 4))
+        env0 (-> (add-locals env names)
+                 (with-recur rname (count nkinds) (when jprim? nkinds))
+                 (assoc :recur-nkinds nkinds :recur-locals (cond-> (vec fixed) rst (conj rst))))
         env* (reduce (fn [e pr] (add-hint e (nth pr 0) (nth pr 1))) env0 (:hints pp))
         env* (reduce (fn [e pr] (add-jclass e (nth pr 0) (nth pr 1))) env* (:jclasses pp))
         env* (reduce (fn [e pr] (add-jlocal e (nth pr 0) (nth pr 1))) env* (:jlocals pp))
@@ -881,19 +890,6 @@
     {:op :loop :bindings pairs :body body-node :src-form form
      :reenv (site-reenv (with-local-info env0 env*) nil *file* (unit-line-base))}))
 
-;; A recur onto a ^boolean loop local must pass something that can be a boolean;
-;; the reference rejects a provably non-boolean argument at compile time.
-(defn- check-recur-prims! [env args]
-  (doseq [[i prim] (map-indexed vector (:recur-prims env))
-          :when (= :boolean prim)
-          :let [had (jvm-non-boolean-class (nth args i) env)]
-          :when had]
-    (analysis-error :analyze/invalid-recur
-                    (str " recur arg for primitive local: "
-                         (nth (:recur-locals env) i)
-                         " is not matching primitive, had: " had
-                         ", needed: boolean"))))
-
 (defn- analyze-recur [ctx form items env]
   (let [arity (:recur-arity env)
         n (dec (count items))]
@@ -924,7 +920,9 @@
           args (if-let [cs (:recur-casts env)]
                  (mapv (fn [a k] (if k (prim-cast-node k a) a)) args cs)
                  args)
-          _ (do (check-recur-prims! env args) (note-recur! ctx env args))
+          ;; a ^long/^double fn parameter takes each recur value coerced too
+          args (recur-prim-args env args)
+          _ (note-recur! ctx env args)
           node {:op :recur :args args}
           p (form-position form)]
       (if p (assoc node :pos p) node))))
