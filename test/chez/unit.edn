@@ -1755,6 +1755,14 @@
   ;; the leading-boolean ignore-case overload, and an out-of-range region (false, not a throw)
   {:suite "str" :expr "[(.regionMatches \"abcd\" true 1 \"BC\" 0 2) (.regionMatches \"abcd\" false 1 \"BC\" 0 2)]" :expected "[true false]"}
   {:suite "str" :expr "(.regionMatches \"ab\" 1 \"bc\" 0 5)" :expected "false"}
+  ;; the JDK's bounds test: a negative len matches (no char can differ), even
+  ;; past the end; a negative offset doesn't, even with len 0
+  {:suite "str" :expr "[(.regionMatches \"abcd\" 1 \"bc\" 0 -1) (.regionMatches \"abcd\" 5 \"bc\" 0 -1) (.regionMatches \"abcd\" -1 \"bc\" 0 0) (.regionMatches \"abcd\" 4 \"bc\" 2 0)]" :expected "[true true false true]"}
+  ;; a non-boolean first arg is no ignoreCase: a proven receiver fails as an
+  ;; unproven one does, rather than reading it as false
+  {:suite "str" :expr "(let [^String s \"abcd\" u (identity \"abcd\") c (fn [f] (try (f) :no-throw (catch Throwable e (.getSimpleName (class e)))))] [(c #(.regionMatches s 1 1 \"bc\" 0 1)) (c #(.regionMatches u 1 1 \"bc\" 0 1)) (c #(.regionMatches s nil 1 \"bc\" 0 1)) (c #(.regionMatches u nil 1 \"bc\" 0 1))])" :expected "[\"ClassCastException\" \"ClassCastException\" \"NullPointerException\" \"NullPointerException\"]"}
+  ;; a proven String receiver takes the direct form, both overloads
+  {:suite "str" :expr "(let [^String s \"aIcd\"] [(.regionMatches s true 1 \"ı\" 0 1) (.regionMatches s 1 \"Ic\" 0 2) (.regionMatches s false 1 \"ic\" 0 2) (.regionMatches s 1 \"bc\" 0 -1)])" :expected "[true true false true]"}
   ;; strip is Character.isWhitespace where trim cuts at <= U+0020: the ideographic
   ;; space goes, the NON-BREAKING space stays (Java excludes it from isWhitespace).
   {:suite "str" :expr "[(.strip \"  a  \") (.stripLeading \"  a  \") (.stripTrailing \"  a  \")]" :expected "[\"a\" \"a  \" \"  a\"]"}

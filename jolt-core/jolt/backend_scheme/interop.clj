@@ -69,7 +69,9 @@
    "split"               {1 (fn [t a] (str "(jolt-str-split " t " " a " 0)"))
                           2 (fn [t a b] (str "(jolt-str-split " t " " a " " b ")"))}
    "subSequence"         {2 (fn [t a b] (str "(jolt-str-sub-sequence " t " " a " " b ")"))}
-   "intern"              {0 (fn [t] (str "(jolt-str-intern " t ")"))}})
+   "intern"              {0 (fn [t] (str "(jolt-str-intern " t ")"))}
+   "regionMatches"       {4 (fn [t a b c d] (str "(jolt-str-region-matches4 " t " " a " " b " " c " " d ")"))
+                          5 (fn [t a b c d e] (str "(jolt-str-region-matches5 " t " " a " " b " " c " " d " " e ")"))}})
 
 ;; The emitted form for method m applied to target t and the emitted args, from
 ;; one of the tables above; nil when the table has no form for that arity.

@@ -2662,6 +2662,14 @@
        ((string=? m "split")        jolt-str-split)
        ((string=? m "subSequence")  jolt-str-sub-sequence)
        (else #f)))
+    ((4)
+     (cond
+       ((string=? m "regionMatches") jolt-str-region-matches4)
+       (else #f)))
+    ((5)
+     (cond
+       ((string=? m "regionMatches") jolt-str-region-matches5)
+       (else #f)))
     (else #f)))
 
 (define (t0-keyword-direct-proc m n)

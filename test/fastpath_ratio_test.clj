@@ -320,6 +320,12 @@
 ;;                      parse-next*) missed every call and hashed into the methods
 ;;                      table; it keeps eight (multimethods.ss mm-resolve).
 ;;
+;;   region-matches     (.regionMatches ^String s true 0 o 0 n) went through the
+;;                      generic string-method dispatch and copied both regions
+;;                      with substring before comparing (~0.4 us, 336 B), against
+;;                      ~0.07 us for .equalsIgnoreCase on the same chars; it has a
+;;                      direct form now and compares in place.
+;;
 (ns fastpath-ratio-test
   (:require [clojure.string :as str]))
 
@@ -657,6 +663,7 @@
 (def ^:private gate-sb (doto (StringBuilder.) (.append "token")))
 (def ^:private gate-str "abcdefgh")
 (def ^:private gate-n 1000000)
+(def ^:private gate-region "Keep-Alive")
 (defrecord GateMetaRec [a b])
 (def ^:private gate-meta-rec (->GateMetaRec 1 2))
 (def ^:private gate-meta-vec [1 2])
@@ -997,6 +1004,12 @@
     (check! "char-at-inline" (and (zero? in-range) (pos? coerced))
             (format "jolt-char-at-coerced calls: %d for 10 in-range reads (want 0), %d for a double index (want >0)"
                     in-range coerced)))
+  ;; the same ten chars, ignoring case, by the method made for it and by a region
+  ;; compare: about 1.0 with the direct form, ~5 through the generic dispatch
+  (judge! "region-matches"
+          #(let [^String x gate-region] (dotimes [_ gate-n] (.equalsIgnoreCase x "keep-alive")))
+          #(let [^String x gate-region] (dotimes [_ gate-n] (.regionMatches x true 0 "keep-alive" 0 10)))
+          2.5)
   ;; A record's metadata is a slot of its own, like a vector's: with-meta on a
   ;; record costs about what it costs on a vector. It was a weak identity-table
   ;; insert under a lock, ~14x the vector's (rewrite-clj attaches position meta
