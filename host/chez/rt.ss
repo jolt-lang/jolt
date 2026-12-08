@@ -4432,6 +4432,9 @@
 ;; The views and spliterators the boot's own collections answer through: HashMap's
 ;; keySet / values / entrySet, List.reversed(), SequencedMap's views, Spliterator.
 (load "host/chez/java/jutil-coll-views.ss")
+;; (proxy [clojure.lang.APersistentMap] …): what the class writes over its
+;; abstract methods, and the arms that make such a proxy a map to clojure.core
+(load "host/chez/java/apersistent-map.ss")
 ;; Vector, Stack, Hashtable, BitSet, PriorityQueue and the java.util.concurrent
 ;; collections, over the jx registry jutil-views.ss keeps.
 (lazy-load "host/chez/java/jutil-concurrent.ss")
