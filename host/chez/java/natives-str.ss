@@ -1017,6 +1017,30 @@
 ;; two paths cannot drift.
 (define (jolt-str-equals-ci? s o)
   (and (not (jolt-nil? o)) (jvm-string-ci=? s (jolt-need-str o))))
+;; String.regionMatches, both overloads. The JDK's bounds test, then a compare in
+;; place: no copy of either region, and a negative len matches (no char can
+;; differ), as on the JVM. The 5-arg form leads with ignoreCase.
+(define (jolt-str-region-matches s ic? toff other ooff len)
+  ;; let*: converted in argument order, so a bad argument fails as it always did
+  (let* ((toff (jolt->idx toff)) (other (jolt-need-str other))
+         (ooff (jolt->idx ooff)) (len (jolt->idx len)))
+    (and (fx>=? toff 0) (fx>=? ooff 0)
+         (fx<=? toff (fx- (string-length s) len))
+         (fx<=? ooff (fx- (string-length other) len))
+         (let loop ((k 0))
+           (or (fx>=? k len)
+               (let ((ca (string-ref s (fx+ toff k)))
+                     (cb (string-ref other (fx+ ooff k))))
+                 (and (if ic? (fx=? 0 (jvm-char-ci-diff ca cb)) (char=? ca cb))
+                      (loop (fx+ k 1)))))))))
+(define (jolt-str-region-matches4 s toff other ooff len)
+  (jolt-str-region-matches s #f toff other ooff len))
+(define (jolt-str-region-matches5 s ic toff other ooff len)
+  ;; a non-boolean first arg takes the generic dispatch's 4-arg reading, so a
+  ;; proven receiver fails the way an unproven one does
+  (if (boolean? ic)
+      (jolt-str-region-matches s ic toff other ooff len)
+      (jolt-str-region-matches s #f ic toff other ooff)))
 ;; String.compareTo(String): another class is refused by the reflector's cast,
 ;; since a resolved call casts the argument before it gets here (records-interop.ss
 ;; jolt-checkcast); nil is the method's own NullPointerException.
@@ -1231,18 +1255,10 @@
     ;; (.regionMatches s toffset other ooffset len), plus the leading-boolean
     ;; ignore-case overload the JVM also has.
     ((string=? method "regionMatches")
-     (let* ((ic? (and (boolean? (arg 0)) (arg 0)))
-            (base (if (boolean? (arg 0)) 1 0))
-            (toff (jolt->idx (arg base)))
-            (other (jolt-need-str (arg (fx+ base 1))))
-            (ooff (jolt->idx (arg (fx+ base 2))))
-            (len (jolt->idx (arg (fx+ base 3)))))
-       (and (fx>=? toff 0) (fx>=? ooff 0)
-            (fx<=? (fx+ toff len) (string-length s))
-            (fx<=? (fx+ ooff len) (string-length other))
-            (let ((a (substring s toff (fx+ toff len)))
-                  (b (substring other ooff (fx+ ooff len))))
-              (if ic? (jvm-string-ci=? a b) (string=? a b))))))
+     (let ((base (if (boolean? (arg 0)) 1 0)))
+       (jolt-str-region-matches s (and (fx=? base 1) (arg 0))
+                                (arg base) (arg (fx+ base 1))
+                                (arg (fx+ base 2)) (arg (fx+ base 3)))))
     ;; char[] of the string's characters — a real 'char array, the same value
     ;; (char-array s) builds and (String. ca) reads back.
     ((string=? method "toCharArray") (jolt-str-to-char-array s))
