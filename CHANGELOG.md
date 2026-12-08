@@ -88,6 +88,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Destructuring rejects a binding after the rest parameter.** `[a & b c]`
+  used to bind `c` to the first element of the rest, where Clojure throws
+  "Unsupported binding form, only :as can follow & parameter". jolt now throws
+  the same error; `[a & b :as all]` still binds as before.
+
 - **A stale cache entry no longer breaks the recompile that replaces it.** When
   a cached namespace turned out to be built against an older dependency, jolt
   reset the vars it had defined to unbound and recompiled it from source. What

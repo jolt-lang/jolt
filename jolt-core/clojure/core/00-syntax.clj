@@ -276,20 +276,24 @@
 ;; JVM, so a map (or any non-indexed seqable) destructures
 ;; positionally through its seq — nth on it would not.
 ;; gs holds the seq still to walk; & binds it whole.
+;; rest? is set once & is bound: after it only :as may follow, as on
+;; the JVM ([a & b c] throws rather than binding c to the rest's head).
 (def ^:private destructure-seq-walk
-  (fn* destructure-seq-walk [pat g gs i a]
+  (fn* destructure-seq-walk [pat g gs i rest? a]
     (if (< i (count pat))
       (let* [elem (nth pat i)]
         (cond
           (destructure-amp? elem)
-            (destructure-seq-walk pat g gs (+ i 2) (destructure-binding (nth pat (inc i)) gs a))
+            (destructure-seq-walk pat g gs (+ i 2) true (destructure-binding (nth pat (inc i)) gs a))
           (= elem :as)
-            (destructure-seq-walk pat g gs (+ i 2) (destructure-binding (nth pat (inc i)) g a))
+            (destructure-seq-walk pat g gs (+ i 2) rest? (destructure-binding (nth pat (inc i)) g a))
+          rest?
+            (throw (new Exception "Unsupported binding form, only :as can follow & parameter"))
           :else
             (let* [gf (symbol (str (gensym)))
                    a2 (conj (conj a gf) `(first ~gs))
                    a3 (conj (conj a2 gs) `(next ~gs))]
-              (destructure-seq-walk pat g gs (inc i) (destructure-binding elem gf a3)))))
+              (destructure-seq-walk pat g gs (inc i) rest? (destructure-binding elem gf a3)))))
       a)))
 
 (def ^:private destructure-vector
@@ -298,7 +302,7 @@
            has-amp (reduce (fn* [st x] (if st st (destructure-amp? x))) false pat)
            gs (symbol (str (gensym)))]
       (if has-amp
-        (destructure-seq-walk pat g gs 0 (conj (conj (conj (conj acc g) init) gs) `(seq ~g)))
+        (destructure-seq-walk pat g gs 0 false (conj (conj (conj (conj acc g) init) gs) `(seq ~g)))
         (destructure-indexed pat g 0 0 (conj (conj acc g) init))))))
 
 ;; kwargs: a map pattern may bind against the seq rest of a fn
