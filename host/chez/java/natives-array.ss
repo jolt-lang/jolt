@@ -989,6 +989,8 @@
 
 ;; --- extend the collection dispatchers to see a jolt-array ------------------
 (register-count-arm! jolt-array? (lambda (c) (ja-len c)))
+;; ...answered ahead of the arm walk (collections.ss jolt-count)
+(set-jolt-count-array! jolt-array? ja-len)
 ;; An array's seq is clojure.lang.ArraySeq: O(1) to make, each element read on
 ;; demand, counted from its index. Walking the whole backing into a list first
 ;; made (first big-array) or (take 4 bytes) allocate ~100 bytes per element of
@@ -1445,8 +1447,9 @@
       (cond ((and tname (> (string-length tname) 0) (char=? (string-ref tname 0) #\[))
              (and (jolt-array? val) (jclass-name-assignable? tname (na-array-class-name val))))
             ;; ...and an array is a Cloneable and a Serializable, as on the JVM
-            ;; (class-hierarchy.ss jch-array-supers)
-            ((and tname (jolt-array? val) (jch-isa? (na-array-class-name val) tname)) #t)
+            ;; (class-model.ss array-super-names): a constant test, with no
+            ;; array class name built and no graph walked
+            ((and tname (jolt-array? val) (member tname array-super-names)) #t)
             (else 'pass)))))
 
 ;; instance?'s per-kind memo for an array and a bare (Object.) (records-interop.ss

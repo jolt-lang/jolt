@@ -36,6 +36,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   walks every instance arm: ~0.65-0.94 µs and 128 B down to ~0.08 µs and 0 B
   (#2175).
 
+- **An array's class checks cost what a String's do.** `(instance?
+  java.io.Serializable bytes)`, `Cloneable` and `Object` on an array, or a miss
+  such as `(instance? java.util.List bytes)`, are answered at the call site as
+  a String's are, ~0.07-0.18 µs down to ~0.02 µs and 0 B. `isa?` from an array
+  class to those three is ~0.19 µs (was ~0.40), and its `.getSuperclass` and
+  `.getInterfaces` (~0.02 and ~0.05 µs, were ~0.10 and ~0.45) are worked out
+  once for every array class instead of per call. `(instance? Object x)` is
+  cached at the call site for any value. `count` on an array no longer walks
+  the count arms: ~48 ns down to ~17 ns, still O(1), as is `(count (seq arr))`.
+
 - **`^:const` values are inlined.** As on the JVM, a reference to a `^:const`
   var holding a number, character, string, keyword, boolean or nil compiles to
   the value itself, so `(= CR x)` takes the same typed fast path as `(= 13 x)`

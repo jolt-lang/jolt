@@ -2532,6 +2532,9 @@
   ;; arms exhausted: a deftype/record counts through its declared method.
   (cond ((rec-coll-method coll "count") => (lambda (m) (jolt-invoke m coll)))
         (else (unsupported-on-type "count" coll))))
+(define count-array? (lambda (x) #f))
+(define count-array-len #f)
+(define (set-jolt-count-array! pred len) (set! count-array-len len) (set! count-array? pred))
 (define (jolt-count coll)
   (cond ((pvec? coll) (pvec-count coll))
         ((pmap? coll) (pmap-cnt coll))
@@ -2573,6 +2576,10 @@
                           (if k (+ m k) (loop (jolt-seq cr) m)))
                         m)))
                  (else (loop (jolt-seq (seq-more s)) (fx+ n 1))))))
+        ;; an array answers from its length ahead of the arm walk, which cost it
+        ;; ~5x a vector's count. natives-array.ss, loaded later and only on Chez,
+        ;; installs the test (set-jolt-count-array!).
+        ((count-array? coll) (count-array-len coll))
         ;; a plain defrecord answers from its slots ahead of the arm walk
         ;; (records-coll.ss jrec-plain?, loaded later — resolved at call time;
         ;; jrec? first so nothing reaches it before a record can exist)
