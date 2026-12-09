@@ -121,6 +121,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The AOT cache recompiles a namespace when an environment variable its
+  compile read changes.** A macro that expanded `(System/getenv "MODE")` kept
+  the value from the run that filled the cache, so a later run with another
+  `MODE` loaded the old expansion without a warning (#2178). A
+  `System/getenv` read during a namespace's load is now recorded with the files
+  it read, and its value, set or unset, is part of the cache key for that
+  namespace and every namespace that requires it. `jolt --help` and the README
+  now describe the cache and `JOLT_AOT_CACHE=0`.
+
 - **Arrays are `Cloneable` and `Serializable`.** Every array, of any element
   type or dimension, now answers `instance?` and `isa?` for
   `java.io.Serializable` and `java.lang.Cloneable` as on the JVM, and its class
