@@ -515,6 +515,11 @@
       (loop (cdr forms) (fx+ ord 1)))))
 
 (define (ei-for-each-form ns-name src proc)
+  ;; Register the namespace before walking its forms: pass 1 of a seed remint
+  ;; runs on the previous seed where a newly-added compiler namespace does not
+  ;; exist yet, and analyzer/hints.clj calls find-var on local-binding inits
+  ;; (such as when-let / if-let) which raises "No such namespace" otherwise.
+  (intern-ns! ns-name)
   (set-chez-ns! ns-name)               ; ::kw resolves against this ns
   (let ((hook (ei-emit-form-hook)))
     ;; The same thread binding the loader and a built binary use, so a flag set!
@@ -716,6 +721,7 @@
         (cons "jolt.backend-scheme.fused" "jolt-core/jolt/backend_scheme/fused.clj")
         (cons "jolt.backend-scheme.slots" "jolt-core/jolt/backend_scheme/slots.clj")
         (cons "jolt.backend-scheme.specialize" "jolt-core/jolt/backend_scheme/specialize.clj")
+        (cons "jolt.backend-scheme.sentinel" "jolt-core/jolt/backend_scheme/sentinel.clj")
         (cons "jolt.backend-scheme" "jolt-core/jolt/backend_scheme.clj")))
 
 ;; The clojure.core tiers + stdlib namespaces, in load order.

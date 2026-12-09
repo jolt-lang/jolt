@@ -3895,6 +3895,17 @@
 ;; caught value travels back in a record of its own type, which the body can
 ;; never return.
 (define-record-type jolt-caught (fields val) (nongenerative jolt-caught-v1) (sealed #t))
+;; Fast lexical sentinel-throw lowering (backend_scheme emit-try / emit-throw-node).
+;; jolt-lex-bt is a private pair a lexical sentinel throw hands to an enclosing
+;; try's call/1cc escape continuation; jolt-sentinel-exception? checks the fast
+;; path for `(catch Exception ...)` without full instance? dispatch.
+(define jolt-lex-bt (list 'jolt-lex-bt))
+(define (jolt-sentinel-exception? v)
+  (and (jolt-ex-info-record? v)
+       (let ((cn (jolt-ex-info-record-class-name v)))
+         (or (equal? cn "java.lang.Exception")
+             (eq? cn jolt-ex-info-class-name)
+             (exception-isa? cn "java.lang.Exception")))))
 ;; (jolt-guard-body k body): BODY run with a handler installed that escapes to
 ;; the one-shot continuation K with the raised value in a jolt-caught; BODY's
 ;; value otherwise. The back end writes the rest around it -- (call/1cc (lambda
