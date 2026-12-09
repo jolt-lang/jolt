@@ -1480,6 +1480,8 @@
 ;; and no graph row — so it was not a known class, and the statics process.ss
 ;; now registers had nothing to hang an (instance? ProcessHandle …) off
 (jch-register-supers! "java.lang.ProcessHandle" '("java.lang.Comparable"))
+;; ProcessHandle.info()'s snapshot (process.ss)
+(jch-register-supers! "java.lang.ProcessHandle$Info" '())
 ;; Runtime.version()'s class (zip-file.ss) and a file's time stamp (nio-file.ss):
 ;; both Comparable, so the default comparator takes them
 (jch-register-supers! "java.lang.Runtime$Version" '("java.lang.Comparable"))
@@ -1955,6 +1957,7 @@
     ("process" . "java.lang.Process")
     ("process-redirect" . "java.lang.ProcessBuilder$Redirect")
     ("process-handle" . "java.lang.ProcessHandle")
+    ("process-handle-info" . "java.lang.ProcessHandle$Info")
     ;; java.lang.reflect member objects (java/natives-array.ss,
     ;; java/host-static-classes.ss). Two field tags share one FQN: a deftype's
     ;; declared field and a registered host static are both a java.lang.reflect.Field

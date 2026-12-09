@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`ProcessHandle.parent` and `ProcessHandle.info`.** `(.parent
+  (ProcessHandle/current))` answers an `Optional` of the parent's handle, empty
+  when the parent is unknown or gone, and `(.info h)` a `ProcessHandle$Info`
+  whose `startInstant`, `command`, `arguments`, `commandLine`, `user` and
+  `totalCpuDuration` are each an `Optional`, empty when the OS won't say. The
+  start instant has the JVM's millisecond resolution, where `ps` gives whole
+  seconds. Read from libproc and `sysctl` on macOS and from `/proc` on Linux;
+  other hosts answer empty. Handles from `Process.toHandle` get the same
+  methods.
+
 ### Changed
 
 - **The browser bundle boots faster.** Gambit's JavaScript backend scans every

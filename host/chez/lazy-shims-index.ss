@@ -104,7 +104,7 @@
      (classes "ProcessBuilder" "ProcessBuilder$Redirect" "ProcessBuilder$Redirect$Type" "ProcessHandle" "java.lang.ProcessBuilder" "java.lang.ProcessBuilder$Redirect" "java.lang.ProcessBuilder$Redirect$Type" "java.lang.ProcessHandle")
      (statics ("Runtime" "getRuntime") ("java.lang.Runtime" "getRuntime"))
      (methods)
-     (tags "jolt-env-map" "jolt-runtime" "process" "process-builder" "process-handle" "process-redirect" "process-redirect-type")
+     (tags "jolt-env-map" "jolt-runtime" "process" "process-builder" "process-handle" "process-handle-info" "process-redirect" "process-redirect-type")
      (supers))
     ("host/chez/java/scanner.ss"
      (deps)
