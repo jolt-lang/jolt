@@ -138,5 +138,11 @@
 (define floor (let ((s (getenv "JOLT_SCI_FLOOR"))) (if s (string->number s) 411)))
 (when (< total-ok floor)
   (printf "REGRESSION: ~a forms loaded < floor ~a\n" total-ok floor))
+(define t0-census-fails
+  (not (t0-check-punt-census 400
+                             '((unsupported-op . 25)
+                               (direct-linking . 10)
+                               (compile-files . 10))
+                             #t)))
 (flush-output-port)
-(exit (if (< total-ok floor) 1 0))
+(exit (if (or (< total-ok floor) t0-census-fails) 1 0))

@@ -200,7 +200,7 @@
          (let ((own (current-os-thread-box))
                (own-ns (chez-current-ns-param)))
            (adopt-interrupt-box! ibox)
-           (dyn-binding-stack snap)
+           (dyn-binding-stack (dyn-conveyed snap))
            (chez-current-ns-param ns)
            ;; who is running the body, for a load's cycle walk (locks.ss
            ;; jolt-blocked-on): until it settles the payload holds the runner

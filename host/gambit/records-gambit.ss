@@ -1033,7 +1033,7 @@
 (define (jrec-field-pr r)
   (string-append
     "#"
-    (jch-munge-segments (jrec-tag r))
+    (jch-jvm-spelling (jrec-tag r))
     (if (jolt-print-hash?)
         "#"
         (with-deeper-print (jrec-field-body r)))))
@@ -1943,6 +1943,7 @@
 
 (define (retire-type-desc! tag old-desc)
   (retire-class-token! tag old-desc)
+  (jolt-resolve-epoch-bump!)
   (jolt-with-mutex rec-tbl-mu (set! jolt-proto-epoch (fx+ jolt-proto-epoch 1))
     (let ((rtag (retire-desc! old-desc))
           (ti (hashtable-ref type-registry tag #f))
@@ -2555,6 +2556,7 @@
                        (if g (fx+ g 1) 0))
                      g))))
     (when old-gen
+      (jolt-resolve-epoch-bump!)
       (forget-protocol-declarations! proto-name old-gen)))
   (let ((ns (chez-current-ns)))
     (for-each
@@ -3465,7 +3467,7 @@
                   (rd-class-method-hook tag method-name rest))))
     (if (pair? hit)
         (car hit)
-        (let ((jvm (jch-munge-segments tag)))
+        (let ((jvm (jch-jvm-spelling tag)))
           (cond
             ((or (string=? method-name "getName")
                  (string=? method-name "getCanonicalName")
@@ -4786,6 +4788,12 @@
 (register-seq-arm!
   (lambda (x) (and (jreify? x) (reify-method-ref x "seq") #t))
   self-seq-arm)
+
+(register-count-arm!
+  (lambda (x)
+    (and (jreify? x) (reify-method-ref x "count") #t))
+  (lambda (x)
+    (jnum->exact (jolt-invoke (reify-method-ref x "count") x))))
 
 (register-seq-arm!
   iface-iterator-cursor

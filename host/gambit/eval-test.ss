@@ -125,7 +125,7 @@
 (check "(str \"jolt on \" \"gambit\")" "\"jolt on gambit\"")
 (check "(re-seq #\"[a-z]+\" \"jolt on gambit js\")" "(\"jolt\" \"on\" \"gambit\" \"js\")")
 ;; defmacro then use in a later row
-(check "(defmacro unless2 [c a b] (list 'if c b a))" "nil")
+(check "(defmacro unless2 [c a b] (list 'if c b a))" "#'user/unless2")
 (check "(unless2 false :yes :no)" ":yes")
 ;; try/catch
 (check "(try (/ 1 0) (catch Exception e :caught))" ":caught")

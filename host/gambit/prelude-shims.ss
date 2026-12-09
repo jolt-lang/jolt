@@ -946,7 +946,14 @@
 ;; A throwable's own frames (source-registry.ss on Chez, which this boot does not
 ;; load): the degraded introspection mode -- no frames, and printStackTrace
 ;; prints the throwable line alone.
-(define (jolt-throwable-stack-trace v) (jolt-vector))
+;; A throwable record here has no capture slot (rt-core.ss), so the one capture
+;; that exists without frames -- the elements setStackTrace installed
+;; (records-interop.ss), ('elements . vec) -- is kept beside it, weakly.
+(define throwable-capture-tbl (make-weak-eq-hashtable))
+(define (jolt-ex-info-record-capture-set! v cap) (table-set! throwable-capture-tbl v cap))
+(define (jolt-throwable-stack-trace v)
+  (let ((cap (table-ref throwable-capture-tbl v #f)))
+    (if (and (pair? cap) (eq? (car cap) 'elements)) (cdr cap) (jolt-vector))))
 (define (jolt-throwable-backtrace-string v) #f)
 
 ;; locks.ss's explicit acquire/release pair, for the paths that hold a mutex

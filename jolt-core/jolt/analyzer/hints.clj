@@ -90,9 +90,56 @@
 ;; The class the reference reports for an argument that is certainly NOT a
 ;; primitive boolean, or nil when it is one or cannot be typed as the JVM would.
 ;; A nil literal is left alone: the reference's own message has no class for it.
-(defn jvm-non-boolean-class [node env]
+(defn- jvm-non-boolean-class [node env]
   (let [c (jvm-class node env)]
     (when (and (string? c) (not= c "boolean")) c)))
+
+;; A ^long or ^double fn parameter is a primitive local on the JVM too, and a
+;; recur into it must pass that primitive (an int or a float widens): anything
+;; else is the same compile error. Unlike a loop local it is not re-analyzed
+;; boxed. Only a literal is judged, the one argument jolt certainly types as the
+;; reference does. A nil literal is left to the coercion below: the reference
+;; has no class to report for it.
+(defn- jvm-non-prim-class [node kind]
+  (when (= :const (:op node))
+    (let [c (const-jvm-class (:val node))]
+      (when (and (string? c) (not= c (name kind))) c))))
+
+;; A recur onto a ^boolean loop local must pass something that can be a boolean,
+;; and one onto a ^long or ^double fn parameter that primitive; the reference
+;; rejects an argument that provably is not at compile time. :recur-prims holds
+;; each recur slot's primitive, :recur-locals its name.
+(defn- check-recur-prims! [env args]
+  (doseq [[i prim] (map-indexed vector (:recur-prims env))
+          :when prim
+          :let [had (if (= :boolean prim)
+                      (jvm-non-boolean-class (nth args i) env)
+                      (jvm-non-prim-class (nth args i) prim))]
+          :when had]
+    (analysis-error :analyze/invalid-recur
+                    (str " recur arg for primitive local: "
+                         (nth (:recur-locals env) i)
+                         " is not matching primitive, had: " had
+                         ", needed: " (name prim)))))
+
+;; The recur's arguments, checked, and each one bound for a ^long/^double fn
+;; parameter (:recur-nkinds) coerced as the parameter was on entry (the bare
+;; :coerce an inlined typed param gets: a test and no call for a value already
+;; of the kind). The body's arithmetic over the param is unchecked on the
+;; strength of that entry coercion, so a recur that rebound it to anything else
+;; ran fl ops on a fixnum: a ClassCastException on Tier-0, an invalid memory
+;; reference once the fn was compiled. A literal of the kind needs no test.
+(defn recur-prim-args [env args]
+  (check-recur-prims! env args)
+  (let [nkinds (:recur-nkinds env)]
+    (if (some some? nkinds)
+      (mapv (fn [k arg]
+              (if (and k (not (and (= :const (:op arg))
+                                   (= (name k) (const-jvm-class (:val arg))))))
+                (coerce-node k arg)
+                arg))
+            nkinds args)
+      args)))
 
 ;; Type hints. The reader keeps ^hint metadata on the binding symbol.
 ;; Two hints resolve to the :struct fast path (a constant-keyword lookup skips
@@ -717,17 +764,20 @@
 ;;   :floats   the same flvector path, but an element is a Float: it reads back
 ;;             :float (the double an fl op takes, a jfloat anywhere else) and a
 ;;             store rounds to single precision.
-;;   :longs :ints :bytes :objects
-;;             the kind's own backing (fxvector/bytevector/vector) read direct, but
+;;   :longs :ints :bytes :objects :chars :shorts :booleans
+;;             the kind's own backing (fxvector/bytevector/vector/string) read direct, but
 ;;             no result type (it can widen past a fixnum) and no jolt-nth walk.
+;; the JVM's own class-name spellings too: ^"[Ljava.lang.Object;" is how
+;; tools.reader hints its pushback buffer, ^"[D" a double array
+(def ^:private akind-of-tag
+  {"doubles" :doubles "[D" :doubles "floats" :floats "[F" :floats
+   "longs" :longs "[J" :longs "ints" :ints "[I" :ints
+   "bytes" :bytes "[B" :bytes "objects" :objects "[Ljava.lang.Object;" :objects
+   "chars" :chars "[C" :chars "shorts" :shorts "[S" :shorts
+   "booleans" :booleans "[Z" :booleans})
 (defn- tag->akind [t]
   (let [s (cond (form-sym? t) (form-sym-name t) (string? t) t :else nil)]
-    ;; the JVM's own class-name spellings too: ^"[Ljava.lang.Object;" is how
-    ;; tools.reader hints its pushback buffer, ^"[D" a double array
-    (cond (or (= s "doubles") (= s "[D")) :doubles (or (= s "floats") (= s "[F")) :floats
-          (or (= s "longs") (= s "[J")) :longs (or (= s "ints") (= s "[I")) :ints
-          (or (= s "bytes") (= s "[B")) :bytes (or (= s "objects") (= s "[Ljava.lang.Object;")) :objects
-          :else nil)))
+    (when s (get akind-of-tag s))))
 (defn ahint-of [ctx sym]
   (let [m (form-sym-meta sym)] (when m (tag->akind (get m :tag)))))
 
@@ -758,6 +808,51 @@
     (assoc node :arities (mapv (fn [a] (if (:ret-nhint a) a (assoc a :ret-nhint kind)))
                                (:arities node)))
     node))
+
+;; A def's ^long/^double name hint on its init, given also to the init's
+;; :reenv, so analyzer analyze-in gives a recompiled init the same.
+(defn with-def-ret-nhint [node kind]
+  (let [node (with-ret-nhint node kind)]
+    (if (and kind (= :fn (:op node)) (:reenv node))
+      (assoc-in node [:reenv :jolt.analyzer/ret-nhint] kind)
+      node)))
+
+;; ---- the env a :fn's or :loop's source is analyzed in again -----------------
+;; When Tier-0 compiles it hot (analyzer analyze-in): the env it sat in, so it
+;; names the classes it named and knows what was known about each local it
+;; captures -- but not the locals, nor (given NAMES) what is known about the
+;; others, which would keep the enclosing scope's maps alive for as long as the
+;; fn -- plus the FILE and LINE-BASE its classes are numbered from.
+(def ^:private local-info-keys [:hints :dcasts :pcasts :jclasses :jlocals :jprims :nkinds :akinds])
+;; ENV with what ENV* (a loop's body env) knows about each local
+(defn with-local-info [env env*] (merge env (select-keys env* local-info-keys)))
+;; ENV with the numeric and array kinds of NAMES forgotten (a new binding
+;; shadows them)
+(defn drop-local-kinds [env names]
+  (reduce (fn [e k] (cond-> e (k e) (update k #(reduce dissoc % names)))) env [:nkinds :akinds]))
+;; ENV with the params' numeric and array kinds (PP: parse-params), for a site
+;; analyzed again with them as plain locals (Tier-0 loop OSR, interp.ss
+;; t0-osr-source)
+(defn with-param-kinds [env pp]
+  (let [put (fn [k] (fn [e pr] (assoc-in e [k (nth pr 0)] (nth pr 1))))]
+    (as-> env e (reduce (put :nkinds) e (:nhints pp)) (reduce (put :akinds) e (:ahints pp)))))
+;; A :jlocals entry whose type was already asked for is kept as that type
+;; (local-jtype answers either the same): not its init and the env it was bound
+;; in, which the site would otherwise keep.
+(defn- settled-jlocals [m]
+  (reduce-kv (fn [acc nm j]
+               (let [v (when (and (map? j) (not (:tag j)) (:memo j)) @(:memo j))]
+                 (if (some? v) (assoc acc nm v) acc)))
+             m m))
+(defn site-reenv [env names file line-base]
+  (reduce (fn [e k] (if-let [m (get env k)]
+                      (let [m (if names (select-keys m names) m)]
+                        (assoc e k (if (= k :jlocals) (settled-jlocals m) m)))
+                      e))
+          (assoc (apply dissoc env :locals :recur :recur-arity :recur-prims :recur-blocked
+                        :recur-casts :recur-nkinds local-info-keys)
+                 :jolt.analyzer/file file :jolt.analyzer/line-base line-base)
+          local-info-keys))
 
 ;; ---- functional-interface coercion of a hinted let binding (Clojure 1.12) ---
 ;; (let [^java.util.function.Predicate p even?] (.test p 2)): a binding hinted

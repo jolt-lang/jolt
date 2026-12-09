@@ -9,6 +9,9 @@
 
 (import (chezscheme))
 (load "host/chez/gate-boot.ss")
+;; These rows pin what the compiled back end emits (the code a cache hit or a
+;; tier-up runs), so their evals run on it rather than on Tier-0.
+(t0-compiled-only #t)
 
 (define total 0) (define fails 0)
 (define (ok name pred) (set! total (+ total 1)) (unless pred (set! fails (+ fails 1)) (printf "FAIL: ~a\n" name)))
@@ -1294,6 +1297,17 @@
 ;; Reachability & allocation checks: compiled direct multi-key dissoc bypasses
 ;; both variadic wrappers (host-table.ss and records-coll.ss) and allocates a
 ;; single output slot vector (and 0 extra bytes when all keys are absent).
+;; Each figure is the least of several bytes-of samples: a collection that
+;; starts inside one sample charges that sample for whatever the collect
+;; request does, which showed up as an all-absent dissoc measuring 105 bytes
+;; against a base of 16 (#2170). The fn's own allocation is the same in every
+;; sample, so the minimum is still exact.
+(define (bytes-of-min thunk)
+  (let loop ((i 0) (best #f))
+    (if (fx= i 5)
+        best
+        (let ((b (bytes-of thunk)))
+          (loop (fx+ i 1) (if (or (not best) (< b best)) b best))))))
 (let* ((m24 (evv "(reduce (fn [m i] (assoc m (keyword (str \"k\" i)) i)) {} (range 24))"))
        (fd2 (evv "(fn [m] (dissoc m :k1 :k12))"))
        (fd3 (evv "(fn [m] (dissoc m :k1 :k10 :k20))"))
@@ -1302,16 +1316,16 @@
        (fd3-abs (evv "(fn [m] (dissoc m :abs1 :abs2 :abs3))"))
        (fd4-abs (evv "(fn [m] (dissoc m :abs1 :abs2 :abs3 :abs4))"))
        (k1 (kw "k1")) (k6 (kw "k6")) (k10 (kw "k10")) (k12 (kw "k12")) (k18 (kw "k18")) (k20 (kw "k20"))
-       (bd2-clj  (bytes-of (lambda () (jolt-invoke1 fd2 m24))))
-       (bd3-clj  (bytes-of (lambda () (jolt-invoke1 fd3 m24))))
-       (bd4-clj  (bytes-of (lambda () (jolt-invoke1 fd4 m24))))
-       (bd2-fold (bytes-of (lambda () (jolt-dissoc2 (jolt-dissoc2 m24 k1) k12))))
-       (bd3-fold (bytes-of (lambda () (jolt-dissoc2 (jolt-dissoc2 (jolt-dissoc2 m24 k1) k10) k20))))
-       (bd4-fold (bytes-of (lambda () (jolt-dissoc2 (jolt-dissoc2 (jolt-dissoc2 (jolt-dissoc2 m24 k1) k6) k12) k18))))
-       (bd-base  (bytes-of (lambda () m24)))
-       (bd2-abs  (bytes-of (lambda () (jolt-invoke1 fd2-abs m24))))
-       (bd3-abs  (bytes-of (lambda () (jolt-invoke1 fd3-abs m24))))
-       (bd4-abs  (bytes-of (lambda () (jolt-invoke1 fd4-abs m24)))))
+       (bd2-clj  (bytes-of-min (lambda () (jolt-invoke1 fd2 m24))))
+       (bd3-clj  (bytes-of-min (lambda () (jolt-invoke1 fd3 m24))))
+       (bd4-clj  (bytes-of-min (lambda () (jolt-invoke1 fd4 m24))))
+       (bd2-fold (bytes-of-min (lambda () (jolt-dissoc2 (jolt-dissoc2 m24 k1) k12))))
+       (bd3-fold (bytes-of-min (lambda () (jolt-dissoc2 (jolt-dissoc2 (jolt-dissoc2 m24 k1) k10) k20))))
+       (bd4-fold (bytes-of-min (lambda () (jolt-dissoc2 (jolt-dissoc2 (jolt-dissoc2 (jolt-dissoc2 m24 k1) k6) k12) k18))))
+       (bd-base  (bytes-of-min (lambda () m24)))
+       (bd2-abs  (bytes-of-min (lambda () (jolt-invoke1 fd2-abs m24))))
+       (bd3-abs  (bytes-of-min (lambda () (jolt-invoke1 fd3-abs m24))))
+       (bd4-abs  (bytes-of-min (lambda () (jolt-invoke1 fd4-abs m24)))))
   (printf "  compiled multi-key dissoc bytes on 24-kw map: 2k ~a vs ~a, 3k ~a vs ~a, 4k ~a vs ~a; absent ~a/~a/~a (base ~a)\n"
           bd2-clj bd2-fold bd3-clj bd3-fold bd4-clj bd4-fold bd2-abs bd3-abs bd4-abs bd-base)
   (ok "compiled (fn [m] (dissoc m :k1 :k12)) reaches single-allocation fast path"

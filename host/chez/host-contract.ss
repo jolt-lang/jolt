@@ -41,6 +41,8 @@
 (define hc-kw-jolt-num-ret (keyword "jolt" "num-ret"))
 (define hc-kw-jvm-long-ret (keyword #f "jvm-long-ret"))
 (define hc-kw-arglists (keyword #f "arglists"))
+(define hc-kw-const (keyword #f "const"))
+(define hc-kw-const-val (keyword #f "const-val"))
 (define hc-kw-inst  (keyword #f "#inst"))
 (define hc-kw-uuid  (keyword #f "#uuid"))
 (define hc-kw-bigdec (keyword #f "bigdec"))
@@ -563,13 +565,29 @@
 (define hc-probe-expansions (make-thread-parameter '()))
 ;; The compiler's expansion: the call form's position carried onto the
 ;; expansion (hc-propagate-pos), so code a macro built names the call site.
+;; Tier-0 tier-up (interp.ss) analyzes a site's source a second time. A macro
+;; must not run again there: a second run repeats its side effects and expands
+;; under the bindings in force at tier-up, not at load (*ns*, *assert*). So
+;; while a form Tier-0 runs is analyzed, each expansion is logged (call form ->
+;; expansion, by identity); the site keeps it beside the call form it packs, and
+;; the tier-up's analysis is handed the same expansion back (replay). Both are
+;; eq-hashtables or #f.
+(define hc-expansion-log (make-thread-parameter #f))
+(define hc-expansion-replay (make-thread-parameter #f))
 (define (hc-expand-1 ctx form . maybe-env)
-  (let ((hit (and (pair? (hc-probe-expansions))
-                  (or (null? maybe-env) (eqv? 0 (jolt-count (car maybe-env))))
-                  (assq form (hc-probe-expansions)))))
-    (if hit
-        (cdr hit)
-        (hc-propagate-pos form (apply hc-expand-1-raw ctx form maybe-env)))))
+  (let* ((replay (hc-expansion-replay))
+         (again (and replay (hashtable-ref replay form #f))))
+    (if again
+        (car again)
+        (let* ((hit (and (pair? (hc-probe-expansions))
+                         (or (null? maybe-env) (eqv? 0 (jolt-count (car maybe-env))))
+                         (assq form (hc-probe-expansions))))
+               (x (if hit
+                      (cdr hit)
+                      (hc-propagate-pos form (apply hc-expand-1-raw ctx form maybe-env))))
+               (log (hc-expansion-log)))
+          (when log (hashtable-set! log form (list x)))
+          x))))
 ;; What the macro itself returned. clojure.core/macroexpand-1 answers this: the
 ;; reference's hands back the expander's value untouched, so (meta
 ;; (macroexpand-1 '(when x y))) is nil there -- the position the compiler gives
@@ -654,6 +672,24 @@
                          ((equal? s "long") hc-kw-long)
                          ((hc-cell-arglists-ret? cell "double") hc-kw-double)
                          (else #f))))))))
+
+;; A ^:const var whose value the analyzer writes in at each reference, as the
+;; JVM's Compiler does: (= CR x) then takes ='s typed fast path, as (= 13 x)
+;; does, instead of reading the var (#2176). Only a scalar a :const node can
+;; hold, and only once the def has run: a reference analyzed before that, or in
+;; a walk that never runs the def (the seed mint), stays a var read. A dynamic
+;; one is written in too, as on the JVM, where a binding never reaches it. A
+;; collection is not: the JVM quotes it, and jolt keeps the var read, which
+;; differs only if the root is altered after the reference compiles. The loader
+;; counts a namespace holding one as compile-time relevant
+;; (aot-ns-has-macro-var?), so a cached consumer misses when the value changes.
+(define (hc-cell-inline-const? cell)
+  (and (var-cell-defined? cell)
+       (let ((m (var-cell-meta cell)))
+         (and m (not (jolt-nil? m)) (jolt-truthy? (jolt-get m hc-kw-const))))
+       (let ((v (var-cell-root cell)))
+         (or (fixnum? v) (flonum? v) (char? v) (string? v) (keyword? v)
+             (boolean? v) (jolt-nil? v)))))
 
 ;; A slash-free dotted symbol whose final segment is Capitalized is a class
 ;; reference (java.util.Map, clojure.lang.Named) — Clojure has no such vars. With
@@ -743,6 +779,14 @@
   (or (not (hc-compiling-to-run))
       (string=? target "jolt.host")))
 
+;; The deftype tag a dotted name spells -- the tag itself (my-ns.t.rec-x), the
+;; JVM's class name (my_ns.t.rec-x) or the fully munged one -- else #f.
+(define (hc-deftype-dotted-tag nm)
+  (and (let loop ((i (fx- (string-length nm) 1)))
+         (and (fx>=? i 0) (or (char=? (string-ref nm i) #\.) (loop (fx- i 1)))))
+       (let ((c (if (hashtable-ref chez-deftype-tag-set nm #f) nm (jch-registered-name nm))))
+         (and c (hashtable-ref chez-deftype-tag-set c #f) c))))
+
 (define (hc-resolve-global ctx sym)
   (let* ((nm (symbol-t-name sym))
          (cell (hc-resolve-cell ctx sym)))
@@ -754,6 +798,9 @@
                (base (if nr (jolt-assoc base hc-kw-num-ret nr) base))
                (base (if (and (not nr) (hc-cell-jvm-long-ret? cell))
                          (jolt-assoc base hc-kw-jvm-long-ret #t)
+                         base))
+               (base (if (hc-cell-inline-const? cell)
+                         (jolt-assoc base hc-kw-const-val (var-cell-root cell))
                          base)))
           ;; :private — a ^:private var of ANOTHER namespace, which the analyzer
           ;; refuses to reference ("var: a/hidden is not public"), as the JVM's
@@ -767,6 +814,11 @@
         (cond
           ;; java.util.Map / clojure.lang.Named — a dotted class name.
           ((hc-fq-class-name? nm) (jolt-hash-map hc-kw-kind hc-kw-class hc-kw-name nm))
+          ;; a dotted name that names a deftype/defrecord whatever its case: a
+          ;; lowercase type name has no Capitalized last segment to go by, and
+          ;; `exception-record in a macro is clj_commons.slingshot_test.exception-record
+          ((hc-deftype-dotted-tag nm)
+           => (lambda (dtag) (jolt-hash-map hc-kw-kind hc-kw-class hc-kw-name dtag)))
           ;; a bare Capitalized name that names a registered host class — an
           ;; imported short name (`(:import [java.time ZonedDateTime])` then
           ;; `(. ZonedDateTime parse s)`). Only when otherwise unresolved, so a

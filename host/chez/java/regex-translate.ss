@@ -1240,7 +1240,21 @@
 
 ;; ── Quantifiers ───────────────────────────────────────────────────────────────
 
+;; Java ignores a bounded quantifier stacked on a quantified atom: a{2}{3}
+;; matches "aa" in "aaaaaa", a*{2} is a*, and (ab){1}{2} matches one "ab". The
+;; {3} quantifies nothing. Only a well-formed bound is skipped (parse-bounded
+;; consumes it); anything else after the quantifier is left to the next atom.
 (define (maybe-quantifier atom src i end flags depth)
+  (let-values (((q j) (maybe-quantifier-1 atom src i end flags depth)))
+    (if (= j i)
+        (values q j)
+        (let skip ((j j))
+          (if (and (< j end) (char=? (string-ref src j) #\{))
+              (let-values (((_ k) (parse-bounded 'any src j end flags depth)))
+                (if (= k j) (values q j) (skip k)))
+              (values q j))))))
+
+(define (maybe-quantifier-1 atom src i end flags depth)
   (if (>= i end)
       (values atom i)
       (let ((c (string-ref src i)))

@@ -14,6 +14,7 @@
 #   JOLT_CTS_TIMEOUT=SECS      per-namespace timeout (default 120)
 #   JOLT_CTS_WRITE_BASELINE=1  regenerate the baseline file instead of gating
 #   JOLT_CTS_NS=ns1,ns2        run only these namespaces, verbose, no gating
+#   JOLT_CTS_STRICT=1          with JOLT_CTS_NS, gate the slice against baseline
 set -u
 root="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
 cd "$root"
@@ -55,7 +56,7 @@ run_chunk() {
     line=$(echo "$res" | grep '^CTS-RESULT' | head -1)
     if [ -n "$line" ]; then
       echo "$line" | awk '{print $2, $3, $4, $5}' >> "$out"
-      if [ -n "${JOLT_CTS_NS:-}" ]; then
+      if [ -n "${JOLT_CTS_NS:-}" ] && [ "${JOLT_CTS_STRICT:-0}" != "1" ]; then
         echo "$res" | grep -E 'FAIL:|ERROR:|LOAD:' | sed 's/^/    /' >> "$out"
       fi
     elif [ $rc -ge 128 ]; then
@@ -71,7 +72,7 @@ done
 wait
 cat "$work"/chunk.*.res 2>/dev/null | sort > "$work/results"
 
-if [ -n "${JOLT_CTS_NS:-}" ]; then
+if [ -n "${JOLT_CTS_NS:-}" ] && [ "${JOLT_CTS_STRICT:-0}" != "1" ]; then
   cat "$work/results"
   exit 0
 fi
@@ -136,10 +137,12 @@ while read -r ns p f e; do
   fi
 done < "$work/results"
 
-# a baseline entry whose namespace no longer reports is stale too
-while read -r ns bf be; do
-  grep -q "^$ns " "$work/results" || { echo "cts: STALE baseline entry $ns (namespace gone)"; status=1; }
-done < <(grep -v '^#' "$baseline")
+# a baseline entry whose namespace no longer reports is stale too (full runs only)
+if [ -z "${JOLT_CTS_NS:-}" ]; then
+  while read -r ns bf be; do
+    grep -q "^$ns " "$work/results" || { echo "cts: STALE baseline entry $ns (namespace gone)"; status=1; }
+  done < <(grep -v '^#' "$baseline")
+fi
 
 echo "cts: $summary"
 if [ $status -eq 0 ]; then echo "cts: passed (matches baseline)"; else echo "cts: FAILED"; fi

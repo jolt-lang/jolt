@@ -169,6 +169,27 @@
         (unbound-variable-fault-message c)
         (condition->message-string c))))
 
+;; A record accessor Chez inlines into compiled code (cp0, through the
+;; top-level inline info) reports a wrong receiver with the enclosing procedure
+;; as its `who`, where the accessor called out of line passes #f. Chez's
+;; error-help takes only #f, a string or a symbol there, so what is raised is
+;; its complaint about the who, "invalid who argument ~s (message = ~s,
+;; irritants = ~s)", with the real message and irritants as the last two
+;; irritants: (.getName ^Keyword k) on nil was a NullPointerException on Tier-0
+;; and a RuntimeException quoting $record-oops once the fn was compiled. The
+;; fault is the one the accessor meant, so it is classified and worded as that.
+(define fault-invalid-who-template
+  "invalid who argument ~s (message = ~s, irritants = ~s)")
+(define (fault-meant c)
+  (let ((m (and (message-condition? c) (condition-message c)))
+        (irr (and (irritants-condition? c) (condition-irritants c))))
+    (if (and (string? m) (string=? m fault-invalid-who-template)
+             (list? irr) (= (length irr) 3)
+             (string? (cadr irr)) (list? (caddr irr)))
+        (condition (make-message-condition (cadr irr))
+                   (make-irritants-condition (caddr irr)))
+        c)))
+
 ;; First sight of a condition is also where its throw site is stashed, unless
 ;; the uncaught-path handler (jolt-capture-fault!, which runs before the stack
 ;; unwinds) already did for this very condition. A catch's guard handler is
@@ -182,7 +203,8 @@
         (begin
           (unless (eq? (jolt-fault-captured) c)
             (jolt-throw-sitep (jolt-live-site)))
-          (let ((t (jolt-host-throwable (fault-class c) (fault-message c))))
+          (let* ((m (fault-meant c))
+                 (t (jolt-host-throwable (fault-class m) (fault-message m))))
             (hashtable-set! fault-throwables c t)
             (hashtable-set! fault-conditions t c)
             ;; The thread is now handling t, raised where c was: a catch that

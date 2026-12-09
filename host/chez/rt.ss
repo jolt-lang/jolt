@@ -1043,8 +1043,8 @@
     (jolt-stack-overflowing #t)
     (call/cc
       (lambda (k)
-        (jolt-ex-info-record-capture-set!
-          t (cons 'resolved (guard (e (#t '())) (jolt-continuation-recs/site k #f site))))))
+        (let ((recs (guard (e (#t '())) (jolt-continuation-recs/site k #f site))))
+          (jolt-ex-info-record-capture-set! t (cons 'resolved recs)))))
     (jolt-stack-overflowing #f)
     (jolt-throw t)))
 
@@ -2694,10 +2694,11 @@
 (define (set-var-root-write-hook! f) (set! var-root-write-hook f))
 ;; Bumped when what a symbol in already-compiled source would expand or resolve
 ;; to changes: a macro's expander is replaced, a name is unmapped, a refer
-;; points a name at another var. The JVM expands and resolves a form once, when
-;; it compiles it, so a later recompile from the stored source (the runtime
-;; specializer, specialize.ss spec-owner-reg) is only faithful while this has
-;; not moved since the source was registered.
+;; points a name at another var or a def replaces one, a protocol or a type is
+;; defined again. The JVM expands and resolves a form once, when it compiles
+;; it, so a later recompile from the stored source (the runtime specializer,
+;; specialize.ss spec-owner-reg; Tier-0's tier-up, interp.ss t0-tierup!) is
+;; only faithful while this has not moved since the source was registered.
 (define jolt-resolve-epoch 0)
 (define (jolt-resolve-epoch-bump!) (set! jolt-resolve-epoch (fx+ jolt-resolve-epoch 1)))
 (define (var-root-set! c v)
@@ -4049,8 +4050,10 @@
 ;; case on strings expands to) is a string? test and a string=?. Any other
 ;; operand may be a collection whose own equiv Util.equiv asks whatever the
 ;; other side is (#1769), so the pair goes to jolt=2. Two eq? flonums still
-;; compare by =, so NaN stays unequal to itself.
-(define-syntax jolt=2/i
+;; compare by =, so NaN stays unequal to itself. Sourced, as the numeric ops
+;; are: under (not ...), which a two-argument not= compiles to, its jolt=2 call
+;; is a return point and needs the use's position (make arithsource).
+(sa-define-sourced-syntax jolt=2/i
   (lambda (x)
     (syntax-case x ()
       ((_ a0 b0)
@@ -4192,6 +4195,10 @@
              ((boolean? x) (vector-ref instance-fast-key 4))
              ((keyword-t? x) (vector-ref instance-fast-key 5))
              ((eq? x jolt-nil) (vector-ref instance-fast-key 6))
+             ;; a primitive array's kind is its element symbol, as
+             ;; instance-kind-key answers (natives-array.ss set-instance-kind-extra!),
+             ;; so (instance? Serializable bytes) hits here as a String does
+             ((jolt-array? x) (let ((k (jolt-array-kind x))) (and (symbol? k) k)))
              (else #f))))))
 (define-syntax jolt-instance-site/i
   (syntax-rules ()
@@ -4431,6 +4438,9 @@
 ;; The views and spliterators the boot's own collections answer through: HashMap's
 ;; keySet / values / entrySet, List.reversed(), SequencedMap's views, Spliterator.
 (load "host/chez/java/jutil-coll-views.ss")
+;; (proxy [clojure.lang.APersistentMap] …): what the class writes over its
+;; abstract methods, and the arms that make such a proxy a map to clojure.core
+(load "host/chez/java/apersistent-map.ss")
 ;; Vector, Stack, Hashtable, BitSet, PriorityQueue and the java.util.concurrent
 ;; collections, over the jx registry jutil-views.ss keeps.
 (lazy-load "host/chez/java/jutil-concurrent.ss")

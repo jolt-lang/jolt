@@ -283,6 +283,16 @@
        ["stack_trace_test$os_boom" "stack_trace_test$os_callee"
         "stack_trace_test$os_caller" "stack_trace_test$os_top"]
        "a running tail call's erased caller lands below its callee"))
+;; A loop that runs long in one call is compiled while it runs (Tier-0's loop
+;; tier-up, 10000 trips at the default threshold); its frames still read as the
+;; fn the loop sits in.
+(defn- osr-spinner [n]
+  (loop [i 0] (if (< i n) (recur (inc i)) (throw (ex-info "boom" {})))))
+(defn- osr-caller [] (let [r (osr-spinner 100000)] r))
+(let [e (try (osr-caller) (catch Exception x x))]
+  (ok= (vec (take 2 (frame-names e)))
+       ["stack_trace_test$osr_spinner" "stack_trace_test$osr_caller"]
+       "a loop compiled while it runs keeps its fn's frame"))
 ;; ...and when the tail call is to a protocol method: the site names the
 ;; protocol fn, the live frame is the impl's, from each way an impl is made.
 (defprotocol OsP (os-m [this x]) (os-m2 [this] [this x]))

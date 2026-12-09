@@ -26,11 +26,12 @@ sed -n '/(load "host\/chez\/scheme-adapter-runtime.ss")/,/(load "host\/chez\/cli
   | grep -oE 'host/chez/[a-zA-Z0-9_/.-]+\.ss' \
   | grep -v '^host/chez/cli-tail\.ss$' > "$tmp/cli"
 
-# build.ss's bld-runtime-manifest loads, in order, with the three tags resolved
-# to the concrete seed/compile-eval loads they stand for (via bld-tagged-loads).
+# build.ss's bld-runtime-manifest loads, in order, with the tagged loads resolved
+# to the concrete seed/interp/compile-eval loads they stand for (via bld-tagged-loads).
 sed -n '/define bld-runtime-manifest/,/define bld-tagged-loads/p' host/chez/build.ss \
   | sed -e "s/'prelude/host\/chez\/seed\/prelude.ss/" \
         -e "s/'image/host\/chez\/seed\/image.ss/" \
+        -e "s/'interp/host\/chez\/interp.ss/" \
         -e "s/'compile-eval/host\/chez\/compile-eval.ss/" \
   | grep -oE 'host/chez/[a-zA-Z0-9_/.-]+\.ss' > "$tmp/manifest"
 
@@ -78,7 +79,7 @@ done
 # build-jolt boots through build-boot.ss, in its own process and in the stdlib
 # compile script it writes; a literal runtime load creeping back into it would be
 # a fourth, unpinned mirror.
-if grep -qE 'host/chez/(scheme-adapter-runtime|rt|compile-eval|seed/prelude|seed/image|post-prelude[a-z-]*)\.ss' host/chez/build-jolt.ss; then
+if grep -qE 'host/chez/(scheme-adapter-runtime|rt|interp|compile-eval|seed/prelude|seed/image|post-prelude[a-z-]*)\.ss' host/chez/build-jolt.ss; then
   echo "  FAIL: build-jolt.ss loads the runtime itself; it boots through build-boot.ss"
   fail=1
 fi

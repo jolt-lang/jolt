@@ -78,8 +78,11 @@
          (get (:locals (frame fs 'debug-fixture/with-fn)) 'x) 1))
 
 ;; code compiled without the mode: only what Chez kept live, y here, since the
-;; frame reads it after the call that threw
+;; frame reads it after the call that threw. A script's fns start on Tier-0,
+;; whose frames hold no named locals; past the tier-up threshold (1000 calls)
+;; plain runs compiled, which is what this asks about.
 (defn plain [x] (let [y (inc x)] (+ y (/ x 0) y)))
+(dotimes [_ 1100] (try (plain 1) (catch Exception _)))
 (check "uninstrumented frame keeps a live local"
        (get (:locals (frame (frames-of #(plain 1)) 'debug-test/plain)) 'y) 2)
 

@@ -51,6 +51,18 @@
          (hashtable-set! source-registry procname 'ambiguous)))))
   jolt-nil)
 (def-var! "jolt.host" "register-source!" jolt-register-source!)
+;; REC, a record registered already (its line absolute), under one more
+;; procedure name: a Tier-0 loop compiled under its fn's frame name (interp.ss
+;; t0-osr-compile!). The same clash rule as above.
+(define (srcreg-note-record! procname rec)
+  (jolt-with-mutex source-registry-mu
+    (let ((existing (hashtable-ref source-registry procname #f)))
+      (cond
+        ((not existing) (hashtable-set! source-registry procname rec))
+        ((and (vector? existing)
+              (or (not (equal? (vector-ref existing 0) (vector-ref rec 0)))
+                  (not (equal? (vector-ref existing 1) (vector-ref rec 1)))))
+         (hashtable-set! source-registry procname 'ambiguous))))))
 
 ;; The continuation to walk for an uncaught value: the one jolt-throw captured for
 ;; THIS value (identity-tagged via jolt-throw-cont, so a stale entry from an
@@ -153,7 +165,8 @@
   (or (hashtable-ref srcreg-plumbing-names nm #f)
       (and (fx>? (string-length nm) 0) (char=? (string-ref nm 0) #\$))
       (and (fx>=? (string-length nm) 5) (string=? (substring nm 0 5) "jolt-"))
-      (and (fx>=? (string-length nm) 4) (string=? (substring nm 0 4) "rdr-"))))
+      (and (fx>=? (string-length nm) 4) (string=? (substring nm 0 4) "rdr-"))
+      (and (fx>=? (string-length nm) 3) (string=? (substring nm 0 3) "t0-"))))
 
 ;; An inspector message that may return ZERO values (e.g. 'source-path when a
 ;; frame carries no source) — read it as one value or #f. `guard` alone cannot
@@ -269,11 +282,27 @@
 
 ;; NM's logical frames. CODE, when the walk has it, names a runtime procedure
 ;; that is a clojure.core fn (srcreg-core-name) when nothing registered NM.
+;; Code names that stand for another fn's: a fn literal Tier-0 compiled when it
+;; got hot (interp.ss t0-tierup!) is named by the compile, uniquely, while the
+;; literal's own name, jfn$ns/def$n, is what resolves to ns/def/fn--n at its
+;; def's file and line. One entry per tier-up, so the table is bounded by them.
+(define srcreg-code-aliases (make-hashtable string-hash string=?))
+(define srcreg-code-aliases-mu (make-mutex))
+(define (srcreg-alias-code-name! raw nm)
+  (jolt-with-mutex srcreg-code-aliases-mu
+    (hashtable-set! srcreg-code-aliases raw nm)))
+(define (srcreg-dealias nm)
+  (if (and (string? nm) (fx>? (hashtable-size srcreg-code-aliases) 0))
+      (or (jolt-with-mutex srcreg-code-aliases-mu
+            (hashtable-ref srcreg-code-aliases nm #f))
+          nm)
+      nm))
 (define srcreg-logical-frames
   (case-lambda
     ((nm source-pair) (srcreg-logical-frames nm source-pair #f))
-    ((nm source-pair code)
-     (let ((src (and nm (hashtable-ref source-registry nm #f))))
+    ((nm0 source-pair code)
+     (let* ((nm (srcreg-dealias nm0))
+            (src (and nm (hashtable-ref source-registry nm #f))))
        (if (not (and nm (or src (not (srcreg-plumbing-name? nm)))))
            '()
            (let* ((parts (and (not src) (srcreg-jfn-parts nm)))
@@ -459,6 +488,16 @@
           (d (jolt-dbg-locals d))
           (else (jolt-frame-io-live io)))))
 
+;; Tier-0 call-site frames carry a t0-frame-site record in one of their live
+;; continuation slots (host/chez/interp.ss). Consulted only for frames whose
+;; procedure name starts with "t0-sf" (dedicated call-site helpers).
+(define srcreg-t0-frame-hook (lambda (io) #f))
+;; The same in two steps, for a reader that caches by site (sampler.ss): the
+;; t0-frame-site record a frame's inspector object IO holds, or #f; and the
+;; logical frames that record stands for.
+(define srcreg-t0-site-of (lambda (io) #f))
+(define srcreg-t0-site-frames (lambda (site) '()))
+
 (define (jolt-frame-records k)
   ;; read the env at call time, not load time: a built binary runs top-level forms
   ;; at heap-build time, where this would always be unset.
@@ -469,8 +508,13 @@
           (reverse acc)
           (let* ((io (car ios))
                  (nm (srcreg-frame-name io))
-                 (fs (srcreg-logical-frames nm (lambda () (srcreg-frame-source-pair io))
-                                            (srcreg-frame-code io))))
+                 (fs (let ((f0 (srcreg-logical-frames nm (lambda () (srcreg-frame-source-pair io))
+                                                      (srcreg-frame-code io))))
+                       (if (and (null? f0) (string? nm)
+                                (fx>=? (string-length nm) 5)
+                                (string=? (substring nm 0 5) "t0-sf"))
+                           (or (srcreg-t0-frame-hook io) '())
+                           f0))))
             (when (and debug? nm)
               (display (string-append "  [frame] " nm
                                       (cond ((hashtable-ref source-registry nm #f) " *MAPPED*")
@@ -1624,6 +1668,15 @@
                   (else body))))
             body)))))
 
+;; The frame name a procedure's own frames carry, when that is not its code's
+;; name: a Tier-0 closure shares the interpreter's code, and its frames are named
+;; by the t0-frame-site it keeps live (interp.ss sets this). #f otherwise.
+(define jolt-proc-frame-name-hook (lambda (p) #f))
+;; The name a procedure answers to in the fn registry (fn-form-registry.ss) and in
+;; its frames: its code's name, or a Tier-0 closure's, whose code is the
+;; interpreter's ("arity-wrapper-apply") and whose name its spec carries.
+(define (jolt-proc-registry-name p)
+  (or (jolt-proc-frame-name-hook p) (sa-procedure-code-name p)))
 ;; A protocol method's impls by procedure name: "jfn$ns/$n" -> the method vars
 ;; ("ns/m") it implements. A call site registers the protocol fn as its callee,
 ;; but the frame that runs is the impl's (a deftype's, a defrecord's, a reify's or
@@ -1646,7 +1699,8 @@
            (decl (and fqn (jolt-with-mutex rec-tbl-mu
                             (hashtable-ref chez-protocol-methods-tbl fqn #f))))
            (nm (and decl (equal? (car decl) proto)
-                    (guard (e (#t #f)) (sa-procedure-code-name fn)))))
+                    (guard (e (#t #f))
+                      (jolt-proc-registry-name fn)))))
       (when (string? nm)
         (jolt-with-mutex jolt-proto-impl-mu
           (let ((cur (hashtable-ref jolt-proto-impl-names nm '())))
@@ -1754,15 +1808,21 @@
 ;; thread's site snapshot, which belong to whatever threw last on this thread.
 ;; A capture of ('resolved . recs) was resolved at the throw, because keeping
 ;; its continuation would keep the stack it was thrown from (rt.ss
-;; jolt-stack-overflow!).
+;; jolt-stack-overflow!). A capture of ('elements . vec) is what setStackTrace
+;; installed: elements, not frames, so it has no recs and getStackTrace hands
+;; the elements back as given.
 (define (jolt-throwable-recs v)
   (let ((cap (jolt-thrown-cont (jolt-unwrap-throw v))))
     (cond ((not cap) #f)
           ((eq? (car cap) 'resolved) (cdr cap))
+          ((eq? (car cap) 'elements) #f)
           (else (guard (e (#t #f)) (jolt-continuation-recs/site (car cap) #f (cdr cap)))))))
 (define (jolt-throwable-stack-trace v)
-  (let ((recs (jolt-throwable-recs v)))
-    (if recs (apply jolt-vector (jolt-recs->stack-trace recs)) (jolt-vector))))
+  (let ((cap (jolt-thrown-cont (jolt-unwrap-throw v))))
+    (if (and cap (eq? (car cap) 'elements))
+        (cdr cap)
+        (let ((recs (jolt-throwable-recs v)))
+          (if recs (apply jolt-vector (jolt-recs->stack-trace recs)) (jolt-vector))))))
 ;; printStackTrace's frame lines: the same capture, rendered like a report.
 (define (jolt-throwable-backtrace-string v)
   (let ((recs (jolt-throwable-recs v)))
@@ -1823,6 +1883,7 @@
            (let ((k (jolt-error-continuation raw)))
              (if k (jolt-debug-continuation-rows k (jolt-throw-site)) '())))
           ((eq? (car cap) 'resolved) (jolt-debug-recs->rows (cdr cap) #f))
+          ((eq? (car cap) 'elements) '())
           (else (jolt-debug-continuation-rows (car cap) (cdr cap))))))
 ;; Rows as jolt data: [fn file line [[name value] ...]], nil for what is missing.
 (define (jolt-debug-rows->jolt rows)
@@ -1892,6 +1953,10 @@
         (cons "getFileName"   (lambda (self) (ste-field self 2)))
         (cons "getLineNumber" (lambda (self) (ste-field self 3)))
         (cons "isNativeMethod" (lambda (self) #f))
+        ;; Java 9's: a jolt frame belongs to no module and no named class loader
+        (cons "getModuleName" (lambda (self) jolt-nil))
+        (cons "getModuleVersion" (lambda (self) jolt-nil))
+        (cons "getClassLoaderName" (lambda (self) jolt-nil))
         (cons "toString"      (lambda (self) (ste-string self)))
         (cons "hashCode"      (lambda (self) (equal-hash (jhost-state self))))
         (cons "equals"        (lambda (self o) (and (ste? o) (equal? (jhost-state self) (jhost-state o)))))))

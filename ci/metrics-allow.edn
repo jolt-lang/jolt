@@ -56,6 +56,8 @@
  :unused-public
  [{:path "jolt-core/jolt/passes/types.clj" :name "raise-check-errors!"
    :why "var-deref'd from host/chez/compile-eval.ss as the check's raise hook"}
+  {:path "jolt-core/jolt/analyzer.clj" :name "analyze-in"
+   :why "var-deref'd from host/chez/compile-eval.ss ce-compile-fn-form by Tier-0's tier-up"}
   {:path "jolt-core/jolt/passes/inline.clj" :name "specialize-sites"
    :why "var-deref'd from host/chez/specialize.ss by the runtime specializer's recompile"}
   ;; Named by excluded vendor/ code jolt-metrics doesn't read; to come off once
@@ -80,8 +82,6 @@
    :why "var-deref from host/chez (the seed mint)"}
   {:path "jolt-core/jolt/backend_scheme.clj" :name "set-var-cache!"
    :why "var-deref from host/chez and the gate harnesses"}
-  {:path "jolt-core/jolt/backend_scheme.clj" :name "set-target!"
-   :why "var-deref from host/chez (build targets)"}
   {:path "jolt-core/jolt/backend_scheme.clj" :name "set-source-reg!"
    :why "var-deref from host/chez"}
   {:path "jolt-core/jolt/backend_scheme.clj" :name "set-keep-frames!"

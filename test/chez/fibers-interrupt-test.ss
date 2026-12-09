@@ -311,4 +311,10 @@
 (ok "21. a kill waits for a masked region, then the fiber dies" (died? r21 "after mask"))
 
 (printf "~a/~a passed\n" (- total fails) total)
-(exit (if (zero? fails) 0 1))
+(define t0-census-fails
+  (not (t0-check-punt-census 100
+                             '((unsupported-op . 10)
+                               (direct-linking . 10)
+                               (compile-files . 10))
+                             #f)))
+(exit (if (and (zero? fails) (not t0-census-fails)) 0 1))

@@ -323,9 +323,14 @@
         => (lambda (ri)
              (let* ((raw (substring body (+ ri 1) blen))
                     (raw-len (string-length raw))
-                    (has-bigint (and (> raw-len 0) (char=? (string-ref raw (- raw-len 1)) #\N)))
-                    (digits (if has-bigint (substring raw 0 (- raw-len 1)) raw))
-                    (radix (string->number (substring body 0 ri))))
+                    (radix (string->number (substring body 0 ri)))
+                    ;; A trailing N is jolt's no-op bigint suffix (2r1010N, a
+                    ;; superset: the JVM raises) only where N is not a digit. From
+                    ;; base 24 up it is digit 23, and the JVM reads 36rN as 23 and
+                    ;; 36r1N as 59, so it stays part of the number there.
+                    (has-bigint (and (> raw-len 0) (char=? (string-ref raw (- raw-len 1)) #\N)
+                                     (integer? radix) (< radix 24)))
+                    (digits (if has-bigint (substring raw 0 (- raw-len 1)) raw)))
                (and radix (integer? radix) (>= radix 2) (<= radix 36)
                     (let ((v (rdr-parse-radix digits radix)))
                       (and v (* sign v)))))))
@@ -2038,18 +2043,30 @@
 (define (rdr-inst-throw s)
   (jolt-throw (jolt-host-throwable "java.lang.RuntimeException"
                                    (string-append "Unrecognized date/time syntax: " s))))
+;; An offset (Z or ±hh:mm) starts at I. clojure.instant's regex lets one follow
+;; ANY prefix, so "2020Z", "2020-01-01-05:00" and even "2020-05:00" (2020 at
+;; -05:00, not May) read; the ':' is what tells "-05:00" from a "-05" field.
+(define (rdr-inst-offset-at? s i)
+  (let ((len (string-length s)))
+    (and (< i len)
+         (let ((c (string-ref s i)))
+           (or (char=? c #\Z)
+               (and (or (char=? c #\+) (char=? c #\-))
+                    (rdr-2dig s (+ i 1))
+                    (< (+ i 3) len) (char=? (string-ref s (+ i 3)) #\:)))))))
 (define (rdr-validate-inst! s)
   ;; progressive RFC-3339 like clojure.instant: yyyy[-MM[-dd[Thh[:mm[:ss[.f]]]]]]
-  ;; with an optional Z/±hh:mm offset; each present field must be in range
-  ;; (months 1-12, day valid for the month incl. leap years, hour < 24, min < 60).
+  ;; with an optional Z/±hh:mm offset after any of them; each present field must
+  ;; be in range (months 1-12, day valid for the month incl. leap years, hour <
+  ;; 24, min < 60).
   (let* ((len (string-length s))
          (y (and (>= len 4) (rdr-all-digits? s 0 4) (string->number (substring s 0 4)))))
     (unless y (rdr-inst-throw s))
-    (when (>= len 5)
+    (when (and (>= len 5) (not (rdr-inst-offset-at? s 4)))
       (unless (char=? (string-ref s 4) #\-) (rdr-inst-throw s))
       (let ((mo (rdr-2dig s 5)))
         (unless (and mo (>= mo 1) (<= mo 12)) (rdr-inst-throw s))
-        (when (>= len 8)
+        (when (and (>= len 8) (not (rdr-inst-offset-at? s 7)))
           (unless (char=? (string-ref s 7) #\-) (rdr-inst-throw s))
           (let ((d (rdr-2dig s 8)))
             (unless (and d (>= d 1)
@@ -2058,7 +2075,7 @@
                                                '#(31 28 31 30 31 30 31 31 30 31 30 31))
                                            (- mo 1))))
               (rdr-inst-throw s))
-            (when (>= len 11)
+            (when (and (>= len 11) (not (rdr-inst-offset-at? s 10)))
               (unless (char=? (string-ref s 10) #\T) (rdr-inst-throw s))
               (let ((h (rdr-2dig s 11)))
                 (unless (and h (<= h 23)) (rdr-inst-throw s))

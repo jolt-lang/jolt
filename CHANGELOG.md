@@ -25,6 +25,62 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- **An `instance?` miss stays cheap once a library registers an instance
+  check.** Loading `jolt.socket`, `jolt.time` or core.async registers a library
+  instance check, and every `instance?` miss then called into it and skipped
+  the call site's cache: `(instance? String 1)` cost ~0.4 µs and 32 B instead
+  of ~0.01 µs. A library can't make a number, string, collection, seq, array or
+  bare `Object` an instance of its classes, so those are no longer handed to
+  library checks, and the site caches their answer again. Arrays and a bare
+  `(Object.)` now also have a per-kind memo key, so a miss on one no longer
+  walks every instance arm: ~0.65-0.94 µs and 128 B down to ~0.08 µs and 0 B
+  (#2175).
+
+- **An array's class checks cost what a String's do.** `(instance?
+  java.io.Serializable bytes)`, `Cloneable` and `Object` on an array, or a miss
+  such as `(instance? java.util.List bytes)`, are answered at the call site as
+  a String's are, ~0.07-0.18 µs down to ~0.02 µs and 0 B. `isa?` from an array
+  class to those three is ~0.19 µs (was ~0.40), and its `.getSuperclass` and
+  `.getInterfaces` (~0.02 and ~0.05 µs, were ~0.10 and ~0.45) are worked out
+  once for every array class instead of per call. `(instance? Object x)` is
+  cached at the call site for any value.
+
+- **`^:const` values are inlined.** As on the JVM, a reference to a `^:const`
+  var holding a number, character, string, keyword, boolean or nil compiles to
+  the value itself, so `(= CR x)` takes the same typed fast path as `(= 13 x)`
+  (a byte scan was ~25% slower). Altering such a var's root, or binding a
+  dynamic one, no longer reaches code compiled before, matching the JVM. A namespace holding one
+  counts as compile-time relevant to the AOT cache, so its consumers recompile
+  when the value changes (#2176).
+
+- **`aget` on an unhinted array is about twice as fast.** An untyped
+  `(aget a i)` on a byte or long array at an in-range index is read in
+  `nth`'s array arm instead of through three more calls; a 115-byte scan
+  without a `^bytes` hint went from ~2.1x the hinted scan to ~1.25x (#2177).
+
+- **A first run loads as fast as one with the cache off.** On an AOT cache
+  miss, emitting each form's Scheme for the cache took longer than analysing
+  and running it, and that Scheme only serves later runs. A namespace's first
+  miss under a key now writes only the small sidecar files its key needs, and
+  its second miss emits and publishes the artifact, as every miss did before.
+  On a generated 5,216-line project the first run loads in 3.8 s (3.8 s with
+  the cache off, 10.6 s before); the second still takes 10.6 s, and the third
+  is a hit. This covers a fresh checkout, a CI job and every consumer of an
+  edited macro namespace. `JOLT_AOT_TWO_STAGE=0` publishes on the first miss
+  (#2167).
+
+- **Hot code loaded from source runs compiled.** A namespace the AOT cache
+  misses runs on Tier-0, the closure interpreter; a fn that gets hot there is
+  now compiled and swapped in whatever it captures (closures, `letfn`
+  siblings, `lazy-seq` bodies), and a loop that runs long inside one call moves
+  to compiled code at its next `recur`. A 20M-iteration loop went from 1.25 s
+  to 0.075 s on a cold run. What sites keep for this is bounded by
+  `JOLT_TIERUP_BUDGET_MB` (default 64); a 10,000-fn project keeps about 13 MB.
+  A site made before a macro, protocol, type or refer it names is redefined
+  stays interpreted. The runtime specializer reaches that code too: a hot,
+  monomorphic protocol site in it is recompiled with the impl inlined, as in a
+  namespace loaded from the cache.
+
 - **Compiled namespaces take about a third less memory and load faster.**
   Chez's inspector information, which jolt keeps for the source position of
   every frame, also held an s-expression printed from the expanded code for
@@ -73,6 +129,141 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   slot no longer ends a fused chain, which takes a three-clause
   bookkeeping `cond->` from 237 ns to 157. `bench/cond_edits.clj`
   measures these shapes.
+
+### Fixed
+
+- **`defmacro` returns its var, `require :verbose` writes what the JVM writes,
+  and a future's `pop-thread-bindings` without a push throws** (#2173).
+  `(defmacro m [] 1)` evaluated to `nil`; it is now `#'user/m`, as `defn` and
+  `def` already were. `:verbose` printed "Loading x from path" to stderr; it
+  now writes clojure.core's `(clojure.core/load "/clojure/walk")` line for
+  each load to `*out*`, followed by the `in-ns`, `alias` and `refer` lines
+  `load-lib` prints for a libspec. A future starts from the conveyed bindings
+  as a floor, as the JVM's cloned frame does, so `@(future
+  (pop-thread-bindings))` throws IllegalStateException "Pop without matching
+  push" instead of quietly popping the caller's frame. So does a pop on an
+  empty binding stack.
+
+- **The AOT cache recompiles a namespace when an environment variable its
+  compile read changes.** A macro that expanded `(System/getenv "MODE")` kept
+  the value from the run that filled the cache, so a later run with another
+  `MODE` loaded the old expansion without a warning (#2178). A
+  `System/getenv` read during a namespace's load is now recorded with the files
+  it read, and its value, set or unset, is part of the cache key for that
+  namespace and every namespace that requires it. `jolt --help` and the README
+  now describe the cache and `JOLT_AOT_CACHE=0`.
+
+- **Arrays are `Cloneable` and `Serializable`.** Every array, of any element
+  type or dimension, now answers `instance?` and `isa?` for
+  `java.io.Serializable` and `java.lang.Cloneable` as on the JVM, and its class
+  reports `java.lang.Object` as its superclass, those two as its interfaces, and
+  all three as its `supers`. They answered false, nil and empty before.
+
+- **A record or type with a lowercase name has the JVM's class name, and that
+  name resolves.** `(defrecord exception-record ...)` in `my-app.core` is the
+  class `my_app.core.exception-record` on the JVM: only the namespace is
+  munged. jolt munged the type's name too, and a dotted class name whose last
+  segment wasn't capitalized never resolved, so a macro that syntax-quoted a
+  lowercase record name (slingshot's `(catch exception-record e ...)` in
+  `try+`) failed with "Unable to resolve symbol". The class name now prints,
+  syntax-quotes and resolves as on the JVM, in code, through `resolve` and as a
+  hint. The fully munged spelling jolt printed before still reads back.
+
+- **`Throwable.setStackTrace` exists.** `getStackTrace` returns the elements
+  that were set, including after a rethrow, and a nil array throws
+  `NullPointerException`. slingshot's `throw+` calls it on every throw of a
+  non-throwable value.
+
+- **`bean` reads a host object's properties.** It returned `{}` for anything
+  that wasn't a map. Now it returns each no-arg `getX`/`isX` getter as a key
+  (`:stackTrace`, `:message`, `:className`), plus `:class`, for a
+  StackTraceElement, a Throwable and its subclasses' own getters, and any host
+  object jolt models. As on the JVM, a property is read when it's looked up, a
+  map of the same properties compares equal to the bean, and `assoc` returns a
+  plain map. slingshot's suite now passes in full.
+
+- **`count` works on a `reify` or `proxy` that declares `count`.** It threw
+  "count not supported on this type". A `deftype` already worked.
+
+- **`clojure.string/replace` and `replace-first` dispatch on the match as the
+  JVM does.** A match that isn't a char, string or regex throws "Invalid match
+  arg" instead of returning the input unchanged. With a regex match, a map or
+  keyword replacement is called as a function of the match, and a char or
+  number replacement throws `ClassCastException`. Before, all of them were
+  turned into strings. `replace` casts a string match's replacement to
+  CharSequence and refuses a number for a char match. `replace-first`
+  concatenates either replacement as given.
+
+- **`into` takes zero and one arguments.** `(into)` is `[]` and `(into to)` is
+  `to`, as on the JVM; both used to throw an ArityException.
+
+- **`proxy` over `clojure.lang.APersistentMap` is a map.** Such a proxy now
+  inherits what `APersistentMap` itself implements: equality and hashing over
+  `seq`, `conj` through `assoc`, calling it through `valAt`, printing as a map,
+  and the read-only `java.util.Map` methods. `count`, `contains?`, `assoc`,
+  `dissoc`, `conj`, `empty`, `=`, `hash`, `str`, `pr` and `map?` reach the
+  methods the proxy writes, and one it leaves out raises
+  UnsupportedOperationException as on the JVM. Before, only what goes through
+  the proxy's `seq` and `valAt` (`seq`, `get`, `keys`, `reduce-kv`) worked.
+
+- **Destructuring rejects a binding after the rest parameter.** `[a & b c]`
+  used to bind `c` to the first element of the rest, where Clojure throws
+  "Unsupported binding form, only :as can follow & parameter". jolt now throws
+  the same error; `[a & b :as all]` still binds as before.
+
+- **Four small differences from the JVM are gone.** `nth` on a `Matcher`
+  reads its last match's groups, as `.group` does. The `partition-all`
+  transducer takes a double `n` as its long value and refuses a negative one
+  with `Illegal Capacity`. `refer :only` and `require :refer` refuse a set of
+  names instead of ignoring it. A bounded quantifier stacked on another one, as
+  in `#"a{2}{3}"`, is ignored, as Java ignores it.
+
+- **A stale cache entry no longer breaks the recompile that replaces it.** When
+  a cached namespace turned out to be built against an older dependency, jolt
+  reset the vars it had defined to unbound and recompiled it from source. What
+  the cached load registered elsewhere stayed registered, so a hook it had
+  handed to another namespace, or to the host as jolt-lang/http-client does with
+  its instance checks, could run before the recompile reached the defs and throw
+  `Attempting to call unbound fn`. The vars keep their values now while the
+  recompile can't see them, and each def replaces its own.
+
+- **`jolt watch` no longer misses an edit saved just after a scan.** jolt.reload
+  counted a file as changed only when its mtime was later than the last scan's
+  wall-clock time, but the kernel stamps mtimes from a coarser clock that can
+  run a few milliseconds behind. An edit saved in that gap was skipped until
+  the file changed again. A file is now changed when its mtime differs from the
+  one it was last read at.
+
+- **A `recur` into a `^double` or `^long` fn parameter is safe.** The body's
+  arithmetic over such a parameter is unchecked, on the strength of the
+  coercion at fn entry, but a `recur` rebound the parameter without it:
+  `((fn [^double x y] (if (> x 10) x (recur y y))) 1 20)` threw a
+  `ClassCastException` while interpreted and crashed with an invalid memory
+  reference once the fn was compiled, and `(recur (float 20))` threw where the
+  JVM answers `20.0`. The recur's value is now coerced as the parameter is on
+  entry. A literal of the wrong primitive, as in `(recur 20)` into a `^double`,
+  is the JVM's compile error ("recur arg for primitive local: x is not matching
+  primitive, had: long, needed: double") where the JVM gives the fn primitive
+  parameters: at most four, with no rest parameter.
+
+- **A wrong receiver for a hinted keyword call throws the same exception
+  compiled as interpreted.** `(.getName k)`, `(.sym k)` or `(.hashCode k)` on a
+  `^clojure.lang.Keyword` local holding `nil` threw a `NullPointerException`
+  until the fn was compiled, and a `RuntimeException` quoting Chez's
+  `$record-oops` after. It is a `NullPointerException` for `nil` and a
+  `ClassCastException` for any other value either way.
+
+- **Radix literals from base 24 up read a trailing `N` as a digit.** jolt
+  dropped a trailing `N` from every `NrDDD` literal as a bigint suffix, so
+  `36rN` failed to read and `36r1N` read as 1 where the JVM reads 59. `N` is
+  digit 23 from base 24 up, and it now stays part of the number there. Below
+  base 24, `2r1010N` still reads as 10.
+
+- **An `#inst` offset can follow a date with no time.** `#inst
+  "2020-01-01-05:00"`, `#inst "2020-01-01Z"` and `#inst "2020Z"` threw
+  `Unrecognized date/time syntax`, because jolt read an offset only after a
+  time. They now read as `clojure.instant` reads them, including `#inst
+  "2020-05:00"`, which is 2020 at offset -05:00 and not May.
 
 ## [0.8.34] - 2026-12-06
 

@@ -129,10 +129,25 @@
                            ;; foo.jolt) is not that namespace's source
                            (remove util/shadowed-source?))
 
+        ;; jolt: a file read before is changed when its mtime is not the one it
+        ;; was read at. Against SINCE, the wall clock at the scan before, an edit
+        ;; just after that scan was missed for good: the kernel stamps an mtime
+        ;; from a coarse clock that runs up to a tick behind the wall clock, so
+        ;; the edit's mtime could read as at or before the scan that preceded
+        ;; it (jolt watch dropped the edit, now and then, under load). A new
+        ;; file, or a scan from 0 (everything), still goes by SINCE.
+        ;; Each mtime is read once, before the file is: what is recorded is
+        ;; the one compared, so an edit landing between the read and a second
+        ;; look is seen at the next scan rather than recorded as already read.
+        mtimes           (into {} (map (fn [f] [f (util/last-modified f)])) files-now)
+        unchanged?       (fn [file]
+                           (let [m    (get mtimes file)
+                                 prev (get-in files-before [file :modified])]
+                             (if (and prev (pos? since)) (= m prev) (<= m since))))
         [files-modified
          files-broken]   (reduce
                            (fn [[modified broken] file]
-                             (if (<= (util/last-modified file) since)
+                             (if (unchanged? file)
                                [modified broken]
                                (let [res (parse/read-file file)]
                                  (if (util/throwable? res)
@@ -160,7 +175,12 @@
                            (merge %
                              (util/for-map [[file namespaces] files-modified]
                                [file {:namespaces (set (keys namespaces))
-                                      :modified   (util/last-modified file)}])))
+                                      :modified   (get mtimes file)}])
+                             ;; jolt: a broken file keeps its namespaces but not
+                             ;; its old mtime, or every later scan reads it again
+                             (util/for-map [[file _] files-broken
+                                            :when (contains? files-before file)]
+                               [file (assoc (get files-before file) :modified (get mtimes file))])))
         
         already-read     (merge
                            (util/for-map [[file {:keys [namespaces]}] files-before]

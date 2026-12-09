@@ -2909,6 +2909,15 @@
     (cond ((not (jolt-array? v)) v)
           ((string=? name "getLargeUpdateCounts") (make-jolt-array (ja-copy v) 'long))
           (else (make-jolt-array (ja-copy v) (jolt-array-kind v))))))
+;; The getters bean reads off a throwable. throwable-method is a dispatch over
+;; the receiver, so they are declared by class (host-static.ss
+;; register-bean-getters!): Throwable's own, ExceptionInfo's data, and each
+;; exception class's detail accessors from the table that already lists them.
+(register-bean-getters! "java.lang.Throwable"
+  '("getMessage" "getLocalizedMessage" "getCause" "getStackTrace" "getSuppressed"))
+(register-bean-getters! "clojure.lang.ExceptionInfo" '("getData"))
+(for-each (lambda (row) (register-bean-getters! (car row) (map car (cdr row))))
+          throwable-detail-accessors)
 (let-values (((keys vals) (hashtable-entries jvm-class-parents)))
   (vector-for-each
     (lambda (canonical supers)
@@ -3564,9 +3573,10 @@
 (register-instance-check-user-arm!
   ;; the type arg can be any value (an unbound class var's marker reaches here
   ;; from pprint's write hook when the type failed to load): only a class NAME
-  ;; is the library seam's business
+  ;; is the library seam's business, and only a value a library can model
+  ;; (records-interop.ss library-instance-exempt?)
   (lambda (type-sym val)
-    (if (not (symbol-t? type-sym))
+    (if (or (not (symbol-t? type-sym)) (library-instance-exempt? val))
         'pass
         (let ((tname (symbol-t-name type-sym)))
           (let loop ((fs user-instance-checks))
@@ -5171,6 +5181,11 @@
   ;; segment, so fake.pkg.String answered java.lang.String's registration and
   ;; resolve handed back a token for a class that exists nowhere — the opposite
   ;; of the feature-detection answer this is here to give.
+  ;; a deftype/defrecord by any dotted spelling, a lowercase type name included
+  ;; (my_ns.t.exception-record): the case of the last segment says nothing there.
+  (cond
+   ((hc-deftype-dotted-tag nm) => jolt-class-for)
+   (else
   (and (hc-fq-class-name? nm)
        (let ((c (if (or (jch-known-exact? nm) (host-class-registered? nm))
                     nm
@@ -5178,7 +5193,7 @@
                     ;; (rf.def_two.R3), what a library builds from
                     ;; (namespace-munge *ns*) — the same class, one token
                     (jch-registered-name nm))))
-         (and c (jolt-class-for c)))))
+         (and c (jolt-class-for c)))))))
 (define (rsv-through v sym ns)
   (cond ((jolt-nil? v)
          (or (and (symbol-t? sym) (not (string? (symbol-t-ns sym)))

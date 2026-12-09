@@ -5,6 +5,9 @@
 ;;
 ;;   chez --script host/chez/run-traceeval.ss
 (load "host/chez/run-gate-harness.ss")
+;; These rows pin what the compiled back end emits (the code a cache hit or a
+;; tier-up runs), so their evals run on it rather than on Tier-0.
+(t0-compiled-only #t)
 
 ;; The emitter must put #|L<line>|# markers in the emitted text, or there is
 ;; nothing for the registry to resolve against — tracing ON throughout.

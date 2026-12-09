@@ -325,6 +325,12 @@
                       (chez-register-refer-all-excludes! cns target (append excl renamed))
                       (for-each (lambda (nm) (chez-register-refer! cns (local nm) target nm))
                                 renamed)))
+                   ;; A set, map, string or other keyword is clojure.core/refer's
+                   ;; refusal, raised before anything is referred: :refer #{a}
+                   ;; reads like a list of names but is not Sequential.
+                   ((not (or (jolt-nil? v) (jolt-sequential? v)))
+                    (throw-jvm (quote Exception)
+                               ":only/:refer value must be a sequential collection of symbols"))
                    ;; :refer [a b] or :refer (a b) — both forms list names to bring in.
                    ((or (pvec? v) (cseq? v) (empty-list-t? v))
                     (for-each (lambda (nm)
@@ -354,6 +360,12 @@
 (define (set-ns-load-target! f) (set! ns-load-target! f))
 (define ns-with-load-opts #f)
 (define (set-ns-with-load-opts! f) (set! ns-with-load-opts f))
+;;   ns-verbose-libspec (target opts use?)     :verbose's report of what a
+;;                                            libspec does after its load: the
+;;                                            in-ns / alias / refer lines
+;;                                            clojure.core's load-lib prints
+(define ns-verbose-libspec #f)
+(define (set-ns-verbose-libspec! f) (set! ns-verbose-libspec f))
 
 ;; The keyword flags clojure.core's load-libs collects out of the arg list before
 ;; the libspecs. Their meaning belongs to the load step, so the names travel to
@@ -393,6 +405,8 @@
               (alias-only? (intern-ns! target))   ; create-ns, without loading
               ((not ns-load-target!) #f)          ; no loader here — aliases only
               (else (ns-load-target! target force-named?)))
+            (when (and target ns-verbose-libspec)
+              (ns-verbose-libspec target (cdr parsed) use?))
             (chez-register-spec! (chez-current-ns) s)
             (when (and use? target
                        (not (or (member "only" opt-names) (member "refer" opt-names))))
@@ -895,6 +909,8 @@
 (define (ns-check-replacement! cns nm)
   (let ((old (ns-replaced-refer cns nm)))
     (and old
+         ;; the name now resolves to another var (rt.ss jolt-resolve-epoch)
+         (begin (jolt-resolve-epoch-bump!) #t)
          (let ((msg (ns-refer-replace-message cns nm old)))
            (ns-err-println msg)
            msg))))
@@ -1077,7 +1093,13 @@
             (let ((names (lambda () (let ((xs (seq->list v)))
                                       (map symbol-t-name (filter symbol-t? xs))))))
               (cond
-                ((string=? (keyword-t-name k) "only")    (set! only (names)))
+                ;; refer's own check, before anything is referred: a set of
+                ;; names reads like a list but is not Sequential
+                ((string=? (keyword-t-name k) "only")
+                 (unless (or (jolt-nil? v) (jolt-sequential? v))
+                   (throw-jvm (quote Exception)
+                              ":only/:refer value must be a sequential collection of symbols"))
+                 (set! only (names)))
                 ((string=? (keyword-t-name k) "exclude") (set! excl (names)))
                 ((string=? (keyword-t-name k) "rename")  (set! rename v))))))
         (loop (cddr a))))

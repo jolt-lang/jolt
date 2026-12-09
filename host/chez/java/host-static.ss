@@ -1255,6 +1255,67 @@
                             (walk (fx+ i 1) (cons n seen)
                                   (cons (cons n (vector-ref procs i)) acc))))))))))))
 
+;; ---- bean properties ---------------------------------------------------------
+;; clojure.core/bean reads a value's JavaBean properties: each no-arg getX/isX
+;; method, keyed by the decapitalized rest (getStackTrace -> :stackTrace), plus
+;; :class. A jhost's members are data already (host-method-entries); a value
+;; whose methods are a dispatch over the receiver (a throwable) declares its
+;; getters by class name here instead, and every class on its ancestry
+;; contributes, as a superclass's getters are the subclass's properties.
+(define bean-getter-tbl (make-hashtable string-hash string=?))   ; fqn -> names
+(define (register-bean-getters! fqn names)
+  (host-registry-write!
+   (lambda () (hashtable-set! bean-getter-tbl fqn
+                              (append names (hashtable-ref bean-getter-tbl fqn '()))))))
+;; java.beans.Introspector's rule: getX or isX, X starting uppercase; getClass is
+;; the :class property, read separately.
+(define (bean-getter-property name)
+  (let ((n (string-length name)))
+    (define (prop i)
+      (and (fx<? i n) (char-upper-case? (string-ref name i))
+           (let ((rest (substring name i n)))
+             ;; Introspector.decapitalize: URL stays URL, Message becomes message
+             (if (and (fx>? (string-length rest) 1) (char-upper-case? (string-ref rest 1)))
+                 rest
+                 (string-append (string (char-downcase (string-ref rest 0)))
+                                (substring rest 1 (string-length rest)))))))
+    (cond ((string=? name "getClass") #f)
+          ((and (fx>? n 3) (string=? (substring name 0 3) "get")) (prop 3))
+          ((and (fx>? n 2) (string=? (substring name 0 2) "is")) (prop 2))
+          (else #f))))
+;; {property-keyword -> no-arg fn reading it from X}. The fns are called only when
+;; a property is read: bean is lazy on the JVM, and some getters change state
+;; (getAndIncrement) or block.
+(define (jolt-bean-getters x)
+  (let ((acc (make-hashtable string-hash string=?)))
+    (define (add! name thunk)
+      (let ((p (bean-getter-property name)))
+        (when (and p (not (hashtable-ref acc p #f))) (hashtable-set! acc p thunk))))
+    (when (jhost? x)
+      (for-each (lambda (e)
+                  (let ((f (cdr e)))
+                    ;; a getter takes the receiver alone
+                    (when (and (procedure? f) (logbit? 1 (procedure-arity-mask f)))
+                      (add! (car e) (lambda () (f x))))))
+                (host-method-entries (jhost-tag x))))
+    (let ((c (jolt-class x)))
+      (when (jclass? c)
+        (for-each (lambda (cn)
+                    ;; registered by full name or simple name
+                    (for-each (lambda (m)
+                                (add! m (lambda () (record-method-dispatch x m jolt-nil))))
+                              (append (hashtable-ref bean-getter-tbl cn '())
+                                      (let ((sn (jch-last-segment cn)))
+                                        (if (string=? sn cn) '()
+                                            (hashtable-ref bean-getter-tbl sn '()))))))
+                  (cons (jclass-name c) (jch-closure (jclass-name c))))))
+    (hashtable-set! acc "class" (lambda () (jolt-class x)))
+    (let-values (((ks vs) (hashtable-entries acc)))
+      (let loop ((i 0) (m (jolt-hash-map)))
+        (if (fx=? i (vector-length ks)) m
+            (loop (fx+ i 1) (jolt-assoc m (keyword #f (vector-ref ks i)) (vector-ref vs i))))))))
+(def-var! "jolt.host" "bean-getters" jolt-bean-getters)
+
 (define (lookup-class h-tbl name)
   (or (hashtable-ref h-tbl name #f)
       ;; the exact name of a class a host shim registers when it loads

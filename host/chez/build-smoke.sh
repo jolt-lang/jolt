@@ -106,6 +106,9 @@ fi
 if ! grep -Eq 'def-var[a-z!-]*! "jolt.analyzer"' "$out.build/runtime.ss"; then
   echo "  FAIL: the default build of an image-reading app dropped the compiler"; exit 1
 fi
+if ! grep -qF '(define (jolt-tier0-try-eval ' "$out.build/runtime.ss"; then
+  echo "  FAIL: the compiler-keeping build dropped interp.ss definitions"; exit 1
+fi
 
 # Startup profiling is one opt-in switch on the same binary. The ordinary run
 # above is exact-output proof that it stays silent by default; an enabled run
@@ -577,7 +580,8 @@ fwd_cache="$(dirname "$out")/aot-cache"
 warm_out="$(dirname "$out")/app-warm"
 # JOLT_AOT_ASYNC=0: the check below reads the artifact as soon as the run exits,
 # and a built jolt otherwise hands the compile to a worker that may still be at it.
-(cd "$app" && JOLT_PWD="$app" JOLT_AOT_CACHE=1 JOLT_AOT_ASYNC=0 JOLT_CACHE_DIR="$fwd_cache" \
+# JOLT_AOT_TWO_STAGE=0: one run publishes (a miss otherwise publishes on its second).
+(cd "$app" && JOLT_PWD="$app" JOLT_AOT_CACHE=1 JOLT_AOT_ASYNC=0 JOLT_AOT_TWO_STAGE=0 JOLT_CACHE_DIR="$fwd_cache" \
    "$joltabs" run -m app.core --fwdref >/dev/null 2>&1)
 # ...and the run has to have actually cached something, or this case proves
 # nothing while still passing — the failure mode a warm-cache gate is most
@@ -1265,6 +1269,10 @@ fi
 if grep -Eq 'def-var[a-z!-]*! "jolt.analyzer"' "$doout.build/runtime.ss"; then
   echo "  FAIL: --tree-shake kept the compiler image in a no-eval app"; exit 1
 fi
+if grep -Eq '\(define (\()?(jolt-tier0-(try-eval|stats)|t0-)' "$doout.build/runtime.ss" || \
+   appsrc "$doout.build" | grep -Eq '\(define (\()?(jolt-tier0-(try-eval|stats)|t0-)'; then
+  echo "  FAIL: --tree-shake kept interp.ss definitions in a compiler-dropped app"; exit 1
+fi
 # A shaken app that KEEPS the compiler without bailing — it writes an image
 # (jolt.image/dump! needs the fasl writer and the backend's munge-name) or
 # evaluates Scheme text (jolt.scheme/eval-string) but never restores or evals
@@ -1319,6 +1327,10 @@ fi
 # would be; the scheme.boot compiler kernel goes with it (petite-only boot).
 if grep -Eq 'def-var[a-z!-]*! "jolt.analyzer"' "$drout.build/runtime.ss"; then
   echo "  FAIL: the default build of a no-eval app kept the compiler image"; exit 1
+fi
+if grep -Eq '\(define (\()?(jolt-tier0-(try-eval|stats)|t0-)' "$drout.build/runtime.ss" || \
+   appsrc "$drout.build" | grep -Eq '\(define (\()?(jolt-tier0-(try-eval|stats)|t0-)'; then
+  echo "  FAIL: the default build of a no-eval app kept interp.ss definitions"; exit 1
 fi
 got_dr="$(cd / && "$drout" 2>&1)"
 dr_want='42

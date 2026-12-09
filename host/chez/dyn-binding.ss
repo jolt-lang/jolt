@@ -250,9 +250,22 @@
   jolt-nil)
 (def-var! "jolt.host" "push-binding1!" jolt-push-binding1!)
 
+;; A stack conveyed to a future starts at a FLOOR: an empty frame marking where
+;; the conveyed frames begin, as binding-conveyor-fn hands the worker
+;; Frame.clone(), a frame with no prev. Popping at the floor, or on an empty
+;; stack (Frame.TOP), is the JVM's "Pop without matching push". The floor is a
+;; frame of its own per conveyance, never shared: a frame's lookup cache speaks
+;; for the frames under it. Ownership can't stand in for it: a fiber's frames
+;; are pushed and popped across carriers, so who pushed the head is not who
+;; pops it (#2174).
+(define (dyn-conveyed snap)
+  (cons (make-dyn-frame 'conveyed '() dyn-cache-empty) snap))
+
 (define (jolt-pop-thread-bindings)
-  (when (pair? (dyn-binding-stack))
-    (dyn-binding-stack (cdr (dyn-binding-stack))))
+  (let ((s (dyn-binding-stack)))
+    (when (or (null? s) (eq? (dyn-frame-owner (car s)) 'conveyed))
+      (throw-jvm (quote IllegalStateException) "Pop without matching push"))
+    (dyn-binding-stack (cdr s)))
   jolt-nil)
 
 ;; RT.load parity for BUILT binaries. An AOT'd namespace's top-level forms
