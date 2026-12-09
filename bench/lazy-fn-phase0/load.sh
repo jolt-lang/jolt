@@ -18,11 +18,13 @@ case "$corpus" in
     NS="${NS:-80}" FNS="${FNS:-60}" sh "$script_dir/gen.sh" "$work/project"
     cd "$work/project"
     requires="(require 'workload.main)"
+    checksum="(workload.main/run 42)"
     set -- "$jolt"
     ;;
   sci)
     cd "$root"
     requires="(require 'sci.core 'clojure.tools.reader)"
+    checksum="(+ (count (ns-publics 'sci.core)) (count (pr-str (clojure.tools.reader/read-string \"(+ 1 2)\"))))"
     set -- "$jolt" -Sdeps '{:paths ["vendor/tools.reader/src/main/clojure"] :deps {borkdude/sci {:local/root "vendor/sci"}}}'
     ;;
   *) echo "usage: $0 [bench|sci]" >&2; exit 2 ;;
@@ -32,7 +34,9 @@ expr="(when-let [reset (resolve 'jolt.host/phase0-reset!)] (reset))
 (def phase0-t0 (System/nanoTime))
 $requires
 (def phase0-t1 (System/nanoTime))
-(printf \"PHASE0-LOAD corpus=$corpus seconds=%.3f\\n\" (/ (- phase0-t1 phase0-t0) 1e9))
-(when-let [report (resolve 'jolt.analyzer/phase0-report)] (report))"
+(printf \"PHASE0-LOAD corpus=$corpus seconds=%.6f\\n\" (/ (- phase0-t1 phase0-t0) 1e9))
+(when-let [report (resolve 'jolt.analyzer/phase0-report)] (report))
+(def phase0-checksum $checksum)
+(printf \"PHASE0-CHK corpus=$corpus checksum=%s\\n\" phase0-checksum)"
 
 "$@" -e "$expr"
