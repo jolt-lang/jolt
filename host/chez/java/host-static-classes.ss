@@ -4741,13 +4741,18 @@
 ;; Bounded draws go through the same RandomSupport rejection sampling as
 ;; SplittableRandom, in exact integers, so a nextLong range past 2^53 is drawn
 ;; exactly. setSeed is UnsupportedOperationException, as on the JDK.
-(define tlr-thread-state (make-thread-parameter #f))
+;; The state lives in this thread's ThreadLocal table (tl-table, vreg slot 10)
+;; under a key of its own, NOT in a thread parameter: a forked thread inherits a
+;; parameter's value, so a thread started after its parent drew would share the
+;; parent's state vector and both would advance it unsynchronized.
+(define tlr-state-key (list 'tlr-state))
 (define (tlr-st)
-  (or (tlr-thread-state)
-      (let* ((s (jolt-random #x10000000000000000))
-             (st (vector (sr-u64 (sr-mix64 s)) (sr-mix-gamma (sr-u64 (+ s sr-golden))))))
-        (tlr-thread-state st)
-        st)))
+  (let ((tbl (tl-table)))
+    (or (hashtable-ref tbl tlr-state-key #f)
+        (let* ((s (jolt-random #x10000000000000000))
+               (st (vector (sr-u64 (sr-mix64 s)) (sr-mix-gamma (sr-u64 (+ s sr-golden))))))
+          (hashtable-set! tbl tlr-state-key st)
+          st))))
 (define tlr-instance (make-jhost "thread-local-random" #f))
 ;; Math.nextDown for a float
 (define (tlr-float-next-down f)
