@@ -520,7 +520,7 @@
 
 (define-record-type t0-lazy-site
   (fields (mutable state) (mutable wrapper) packed file ns reenv bindings def-info
-          trace? source-reg? fnsrc-ns)
+          trace? source-reg? fnsrc-ns fnsrc-def)
   (nongenerative jolt-t0-lazy-site-v1))
 
 (define-record-type t0-frame-site
@@ -5546,6 +5546,7 @@
          (trace? (t0-cctx-trace? cctx))
          (source-reg? (t0-cctx-source-reg? cctx))
          (fnsrc-ns (t0-cctx-fnsrc-ns cctx))
+         (fnsrc-def (t0-cctx-fnsrc-def cctx))
          (fbox (box #f))
          (size (box 0))
          (packed (t0-pack form fbox size))
@@ -5573,7 +5574,7 @@
     (lambda (frame)
       (let* ((fspec (make-t0-fn-spec mask vfixed #f #f #f #f #f #f cls #f #f #f))
              (site (make-t0-lazy-site 'cold #f packed (unbox fbox) ns reenv bindings def-info
-                                      trace? source-reg? fnsrc-ns))
+                                      trace? source-reg? fnsrc-ns fnsrc-def))
              (w (make-arity-wrapper-procedure
                   (lambda args (apply (t0-materialize-lazy! site) args))
                   mask (make-t0-fn-data fspec t0-empty-frame))))
@@ -6637,10 +6638,13 @@
                               top-li (t0-lazy-site-fnsrc-ns site))))
                  (t0-analyze-liveness prepared '() 0 0 top-li)
                  (t0-cctx-def-info-set! cctx (t0-lazy-site-def-info site))
+                 (t0-cctx-fnsrc-def-set! cctx (t0-lazy-site-fnsrc-def site))
+                 (t0-cctx-fnsrc-cnt-set! cctx (box 0))
+                 (t0-cctx-callsites-set! cctx (and (t0-lazy-site-trace? site) '()))
                  (let ((factory (t0-compile-fn prepared cctx '())))
                    (for-each (lambda (p) (image-register-fn-class! (car p) (cdr p)))
                              (t0-cctx-fn-classes cctx))
-                   factory))))))))))
+                   (cons factory (t0-cctx-callsites cctx))))))))))))
 
 (define (t0-materialize-lazy! site)
   (let ((w (t0-lazy-site-wrapper site)))
@@ -6657,18 +6661,21 @@
                    (unless (eq? (t0-lazy-site-state site) 'done)
                      (t0-lazy-site-state-set! site 'cold)))
                  (raise e)))
-        (let* ((factory (t0-compile-lazy-site site))
-               (probe (factory t0-empty-frame))
-               (fspec (and (wrapper-procedure? probe)
-                           (let ((d (wrapper-procedure-data probe)))
-                             (and (t0-fn-data? d) (t0-fn-data-spec d))))))
-          (unless fspec (error 't0-lazy-fn "materialization did not make a Tier-0 fn"))
-          (jolt-with-mutex t0-lazy-mu
-            (unless (eq? (t0-lazy-site-state site) 'done)
-              (t0-instantiate-lazy-fn! fspec w)
-              (t0-lazy-site-state-set! site 'done)
-              (jolt-with-mutex t0-stats-mu
-                (set! t0-stat-lazy-materialized (+ t0-stat-lazy-materialized 1))))))))
+        (let* ((compiled (t0-compile-lazy-site site))
+               (factory (car compiled))
+               (callsites (cdr compiled)))
+          (let* ((probe (factory t0-empty-frame))
+                 (fspec (and (wrapper-procedure? probe)
+                             (let ((d (wrapper-procedure-data probe)))
+                               (and (t0-fn-data? d) (t0-fn-data-spec d))))))
+            (unless fspec (error 't0-lazy-fn "materialization did not make a Tier-0 fn"))
+            (jolt-with-mutex t0-lazy-mu
+              (unless (eq? (t0-lazy-site-state site) 'done)
+                (t0-instantiate-lazy-fn! fspec w)
+                (when (pair? callsites) (t0-enqueue-callsites! callsites))
+                (t0-lazy-site-state-set! site 'done)
+                (jolt-with-mutex t0-stats-mu
+                  (set! t0-stat-lazy-materialized (+ t0-stat-lazy-materialized 1)))))))))
     (jolt-with-mutex t0-lazy-mu (wrapper-procedure-procedure w))))
 
 ;; --- Tier-0 entry point -----------------------------------------------------

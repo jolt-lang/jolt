@@ -209,6 +209,21 @@
 (chk "concurrent first calls do not repeat macro execution"
      (= 1 @concurrent-runs))
 
+(defn nested-factory [] (fn [x] (inc x)))
+(def nested-value (nested-factory))
+(chk "a lazy definition returns a working nested function"
+     (= 42 (nested-value 41)))
+(def nested-source-name
+  (jolt.scheme/eval-string
+    "(let ((r (image-fnsrc-hook (var-deref \"lazy-fn-test\" \"nested-value\")))) (and r (car r)))"))
+(chk "a nested function keeps its per-definition source/class name"
+     (= "jfn$lazy-fn-test/nested-factory$0" nested-source-name))
+
+(defn escaping-self [] escaping-self)
+(def original-escaping-wrapper escaping-self)
+(chk "an escaping self-reference returns the original lazy wrapper"
+     (identical? original-escaping-wrapper (escaping-self)))
+
 (defn bad [x] (+ 1 (recur 0)))
 (def bad-error (try (bad 0) nil (catch Throwable e e)))
 (chk "first-call full analysis rejects a non-tail recur"
@@ -219,6 +234,8 @@
 
 (jolt.scheme/eval-string "(t0-stats-reset!)")
 (defn uncalled-f [x] (inc x))
+(chk "a cold wrong-arity call is rejected"
+     (try (uncalled-f) false (catch clojure.lang.ArityException _ true)))
 (def uncalled-cold-stats
   (jolt.scheme/eval-string
     "(let ((s (jolt-tier0-stats))) (jolt-vector (cdr (assq 'lazy-created s)) (cdr (assq 'lazy-materialized s))))"))
@@ -233,6 +250,19 @@
 (chk "first call balances the lazy creation and materialization counters"
      (and (= (first uncalled-hot-stats) (second uncalled-hot-stats))
           (= [1 1] uncalled-hot-stats)))
+
+(jolt.scheme/eval-string
+  "(let ((set-tf (var-deref \"jolt.backend-scheme\" \"set-trace-frames!\")))
+     (dynamic-wind
+       (lambda () (set-tf #t))
+       (lambda () (jolt-compile-eval \"(do (defn traced-lazy-leaf [] 42) (defn traced-lazy-caller [] (traced-lazy-leaf)))\" \"lazy-fn-test\"))
+       (lambda () (set-tf #f))))")
+(chk "a traced lazy definition still executes its body"
+     (= 42 (traced-lazy-caller)))
+(chk "first-call materialization publishes traced body call sites"
+     (true?
+       (jolt.scheme/eval-string
+         "(let ((cs (jolt-callsite-fn-callees \"lazy-fn-test/traced-lazy-caller\"))) (and cs (member \"lazy-fn-test/traced-lazy-leaf\" cs) #t))")))
 
 (if (empty? @failures)
   (println "LAZY-FN OK")
