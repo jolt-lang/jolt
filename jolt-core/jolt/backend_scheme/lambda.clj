@@ -8,7 +8,7 @@
             [jolt.backend-scheme.names :refer [munge-chars munge-name]]
             [jolt.ir :refer [reduce-ir-children]]
             [jolt.backend-scheme.session
-             :refer [*array-vecs* *self-recs* *dbg-scope* *known-procs* *letrec-binders*
+             :refer [*array-vecs* *self-recs* *dbg-scope* *known-procs* *letrec-binders* *defn-self*
                      *psite-owner* *qualifying-ns* *recur-target* *self-wrap* *site-call* *tail?*
                      *trace-frame* *trace-self* *trace-site* *variadic-reg-suppressed?* dbg-record
                      debug-locals? defer-fns? *top-level-node* *in-fn?* fresh-label seed-mint? target trace-frames?]]
@@ -760,10 +760,13 @@
         variant (claim-step-variant)
         once (fn-once-box node arities)
         owner (psite-owner-for node def-init? fnsrc-nm)
-        clauses (binding [*psite-owner* owner]
+        ds (if-let [dv (and self (:defn-var node))]
+             {:ns (nth dv 0) :name (nth dv 1) :proc self :arities arities}
+             *defn-self*)
+        clauses (binding [*psite-owner* owner *defn-self* ds]
                   (emit-fn-clauses emit (or (:marked once) arities) self site frame (:clears once) self-wrap))
         clauses (fill-self-wrap clauses self-wrap)
-        _ (binding [*psite-owner* owner]
+        _ (binding [*psite-owner* owner *defn-self* ds]
             (maybe-emit-step-variant variant once emit arities self info))
         lambda (fn-lambda clauses arities id-nm once)]
     (bind-fn-lambda node lambda qname fnsrc-nm src-ns arities)))

@@ -132,6 +132,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A `defn` calls itself through its var, as on the JVM.** `defn` named its
+  fn so a self-call went straight to the local, past the var: `with-redefs`
+  of a recursive fn, `(alter-var-root #'fib memoize)` and a re-def never
+  reached the recursion, and memoized recursion stayed exponential. The
+  reference's `defn` leaves the fn unnamed. The name now only labels the
+  class and trace frames; a self-call reads the var and, while it still holds
+  this fn, calls it directly, so recursion keeps most of its speed (fib 30:
+  8 ms before, 12 ms now, 17 ms through a plain var call). Direct-linked
+  builds are unchanged.
+
 - **`defmacro` returns its var, `require :verbose` writes what the JVM writes,
   and a future's `pop-thread-bindings` without a push throws** (#2173).
   `(defmacro m [] 1)` evaluated to `nil`; it is now `#'user/m`, as `defn` and

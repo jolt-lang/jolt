@@ -238,6 +238,12 @@
 ;; this fn yet while it compiles (unbound, or the previous definition), so a
 ;; call to it from its body is checked against the arities it declares.
 (def ^:dynamic *dl-self* nil)
+;; While a defn's fn emits: {:ns :name :proc :arities}, the var it is the root
+;; of and the Scheme name its letrec binds it under. A call through that var
+;; tests the var's value against :proc and calls :proc directly when they are
+;; the same procedure, so self-recursion keeps a direct call and still sees
+;; with-redefs, alter-var-root and a re-def.
+(def ^:dynamic *defn-self* nil)
 (defn direct-linkable? [ns nm]
   (and (direct-link?) (contains? @(:direct-link-defined (cur)) (dl-fqn ns nm))
        ;; A form the runtime spine compiles direct-linked (the unit flag is off)
