@@ -875,13 +875,25 @@
                  (k (and lp (jolt-get lp ce-kw-loop-kinds jolt-nil))))
             (and (pvec? k) k)))))))
 
-(define (ce-analyze-form form ns armed)
+(define (ce-analyze-form* form ns armed)
   (let* ((ctx (make-analyze-ctx ns))
          ;; the form runs as soon as it compiles (hc-late-bound-namespace?)
          (node (parameterize ((hc-compiling-to-run #t)) (jolt-ce-analyze ctx form))))
     (jolt-check-node! node)
     (when armed (ce-form-site (ce-def-site node)))
     (values node ctx)))
+
+(define (ce-analyze-form form ns armed)
+  (if (not phase0-enabled?)
+      (ce-analyze-form* form ns armed)
+      (let ((start (sa-thread-cpu-nanos)))
+        (call-with-values
+          (lambda () (ce-analyze-form* form ns armed))
+          (lambda (node ctx)
+            (set! phase0-analysis-nanos
+                  (+ phase0-analysis-nanos (- (sa-thread-cpu-nanos) start)))
+            (set! phase0-analysis-count (+ phase0-analysis-count 1))
+            (values node ctx))))))
 
 (define (jolt-analyze-emit-form form ns)
   (let* ((slot (ce-preanalyzed))

@@ -243,6 +243,9 @@ ns-shaped-name?
 ns-source
 park-until-interrupt
 pending-native-roots
+phase0-reset!
+phase0-stats
+phase0-track-fn
 pop
 profile-clear!
 profile-defs

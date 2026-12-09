@@ -479,7 +479,7 @@
          (= "fn*" (form-sym-name h))
          (let [m (form-sym-meta h)] (or (nil? m) (zero? (count m)))))))
 
-(defn- analyze-fn [ctx form items env]
+(defn- analyze-fn* [ctx form items env]
   (let [env0 env
         named (form-sym? (nth items 1))
         fn-name (when named (form-sym-name (nth items 1)))
@@ -534,6 +534,16 @@
         hm (form-sym-meta (first items))
         node (if (and (map? hm) (get hm :once)) (assoc node :once true) node)]
     node))
+
+(def ^:private phase0? (jolt.host/getenv "JOLT_PHASE0"))
+(defn- analyze-fn [ctx form items env]
+  (if phase0?
+    (jolt.host/phase0-track-fn (fn [] (analyze-fn* ctx form items env)))
+    (analyze-fn* ctx form items env)))
+
+(defn phase0-report []
+  (println (str "PHASE0-STATS "
+                (into (sorted-map) (into {} (jolt.host/phase0-stats))))))
 
 
 ;; Fold one try clause into {:body :catches :finally :finally?}.
