@@ -288,6 +288,12 @@
 ;; how many times the poller entered its blocking wait — the R8 gate-3 handle
 (def waits (atom 0))
 
+;; How many edges reached the poller with nobody waiting and became a ready token
+;; (persistent registration only). epoll's edge-triggered mode reports an edge even
+;; when the fd's owner has since read the data without waiting; kqueue checks the
+;; filter again before it reports one, so there it stays near zero.
+(def idle-edges (atom 0))
+
 (defn- pipe-read! [] (first (:pipe @state)))
 ;; The "pipe" is a loopback socket pair, as WSAPoll accepts only sockets, read and
 ;; written with recv/send; both ends are non-blocking, so a full wake channel drops
@@ -361,7 +367,8 @@
                             ;; nobody waits: keep the edge for the next wait, unless
                             ;; the fd has been forgotten since the kernel queued it
                             (and persistent? (contains? (get-in @state [:registered fd]) filt))
-                            (swap! state assoc-in [:fds fd filt :ready?] true))
+                            (do (swap! idle-edges inc)
+                                (swap! state assoc-in [:fds fd filt :ready?] true)))
                           (recur (rest evs) (into woken ws)))))))]
       (when-not (or macos? poll-backend? persistent?)
         (doseq [fd (distinct (map first evs))]
