@@ -151,6 +151,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Threads draw their own `rand` streams.** A thread started after its parent
+  had called `rand`, `rand-int` or `Math/random` inherited the parent's
+  generator state and never reseeded, so every such thread drew the same
+  values. Each thread now seeds on its first draw.
+
 - **`java.util.Random` has `nextGaussian` and `setSeed`.** Both threw "No
   matching method". `nextGaussian` is the JDK's polar method, caching the
   second value of each pair, so a seeded Random consumes the same draws as on
