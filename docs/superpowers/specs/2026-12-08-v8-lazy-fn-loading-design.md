@@ -72,7 +72,7 @@ Add an explicit validation mode to `jolt.analyzer`, rather than a second macroex
 
 Validation traverses the body but does not construct full body IR, run recur/IR post-processing, compute free-name trees, or run optimization passes. Parents that currently inspect a complete child node receive a small summary containing only information still required for macro expansion, hints, and resolution. Full analysis mode remains the existing behavior.
 
-Every macro expansion performed during validation is retained in `hc-expansion-log`. First-call analysis replays those expansions by form identity, so a macro executes exactly once, at load, and sees its original namespace, locals, and dynamic bindings.
+Every macro expansion performed during validation is retained in `hc-expansion-log`, and every symbol-resolution answer is retained by source-occurrence identity. First-call analysis replays both, so a macro executes exactly once at load and a later definition cannot change an earlier reference's resolved var. Macros and references see their original namespace, locals, and dynamic bindings.
 
 Validation is a feasibility checkpoint, not a license to duplicate full analysis. If the summary mode cannot be made substantially cheaper than full body analysis while producing identical expansions and errors, stop this design and use the passes/Tier-0-only fallback instead.
 
@@ -96,7 +96,7 @@ Use the existing Tier-0 source packing (`t0-pack`) and its identity-preserving m
 Tier-0 builds an arity-correct stub wrapper for the lazy node. On its first call it:
 
 1. claims the site's cold-to-compiling transition;
-2. restores the saved namespace, line base, dynamic bindings, and expansion replay;
+2. restores the saved namespace, line base, dynamic bindings, and expansion/resolution replay;
 3. runs full `analyze-in` on the saved `fn*` source;
 4. runs the normal Tier-0 preparation passes;
 5. builds the real Tier-0 function specification and procedure;

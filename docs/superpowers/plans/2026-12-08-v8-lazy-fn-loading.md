@@ -122,7 +122,7 @@ Expected: unresolved `validate-in` and failing validation assertions.
 
 - [ ] **Step 3: Implement validation summaries**
 
-Add an explicit validation mode to the existing recursive analyzer. Reuse its macro dispatch, expansion log, `&env`, local/hint propagation, resolver, and diagnostics. Return only summaries required by parent validation; skip full body-IR assembly, free-name computation, recur/IR post-processing, and passes. Implement `validate-in` with the same file/line/dynamic bindings as `analyze-in` and retain every expansion for replay.
+Add an explicit validation mode to the existing recursive analyzer. Reuse its macro dispatch, expansion log, `&env`, local/hint propagation, resolver, and diagnostics. Return only summaries required by parent validation; skip full body-IR assembly, free-name computation, recur/IR post-processing, and passes. Implement `validate-in` with the same file/line/dynamic bindings as `analyze-in`; retain every expansion by form identity and every resolution by source-occurrence identity for replay.
 
 - [ ] **Step 4: Run the focused test and remint**
 
@@ -203,7 +203,7 @@ Expected: lazy IR reaches Tier-0 and is rejected as an unsupported op.
 
 - [ ] **Step 3: Implement lazy wrappers and materialization**
 
-Add `t0-compile-lazy-fn` and `t0-materialize-lazy!`. Build the wrapper from parsed arity metadata. On first call, claim the cold transition, restore source/dynamic context and expansion replay, run `analyze-in` with lazy construction disabled, run normal Tier-0 preparation, construct the ordinary function specification/procedure, publish it, and tail-continue with the original arguments. Reuse source packing and wrapper replacement; do not use tier-up's silent-failure or resolve-epoch fallback policies. Publication is idempotent and wrapper identity/variadic registration survive. Expose the two counters through `t0-stats`.
+Add `t0-compile-lazy-fn` and `t0-materialize-lazy!`. Build the wrapper from parsed arity metadata. On first call, claim the cold transition, restore source/dynamic context and expansion/resolution replay, run `analyze-in` with lazy construction disabled, run normal Tier-0 preparation, construct the ordinary function specification/procedure, publish it, and tail-continue with the original arguments. Reuse source packing and wrapper replacement; do not use tier-up's silent-failure or resolve-epoch fallback policies. Publication is idempotent and wrapper identity/variadic registration survive. Expose the two counters through `t0-stats`.
 
 - [ ] **Step 4: Run focused and CLI smoke tests**
 
