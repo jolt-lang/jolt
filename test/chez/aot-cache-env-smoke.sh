@@ -45,7 +45,7 @@ jolt_with() {
   probe="$1"; shift
   (cd "$tmp/proj"
    if [ "$probe" = "-" ]; then unset PROBE; else PROBE="$probe"; export PROBE; fi
-   JOLT_AOT_CACHE=1 JOLT_AOT_ASYNC=0 JOLT_CACHE_DIR="$cache" JOLT_QUIET=1 \
+   JOLT_AOT_CACHE=1 JOLT_AOT_TWO_STAGE=0 JOLT_AOT_ASYNC=0 JOLT_CACHE_DIR="$cache" JOLT_QUIET=1 \
      "$@" "$jolt" q.clj)
 }
 run() { jolt_with "$1" env 2>&1 || true; }

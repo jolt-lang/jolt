@@ -23,6 +23,10 @@
 # this far. The runtime's own report is also what the trace actually resolves
 # offsets against, so it is the right thing to assert on.
 
+# A miss publishes on the FIRST run here: what this checks is the artifact a
+# miss writes and the hit that follows it (loader.ss aot-two-stage? defers
+# publishing to a namespace's second miss).
+export JOLT_AOT_TWO_STAGE=0
 set -e
 
 pass=0

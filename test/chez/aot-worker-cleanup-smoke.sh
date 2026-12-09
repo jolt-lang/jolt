@@ -14,6 +14,10 @@
 #      worker compiles the text the cold run evaluated, and nothing else
 #
 # JOLT_BIN is the jolt under test (a built binary: source mode has no worker).
+# A miss publishes on the FIRST run here: what this checks is the artifact a
+# miss writes and the hit that follows it (loader.ss aot-two-stage? defers
+# publishing to a namespace's second miss).
+export JOLT_AOT_TWO_STAGE=0
 jolt="${JOLT_BIN:-target/release/jolt}"
 case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) windows=1 ;; *) windows= ;; esac
 

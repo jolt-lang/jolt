@@ -1,0 +1,96 @@
+#!/bin/sh
+# aot-two-stage smoke: a namespace's first miss under a key loads without
+# emitting its Scheme and writes only the sidecars and a first-miss marker; the
+# second miss under the same key publishes the artifact; the third run hits
+# (loader.ss aot-two-stage?, #2167).
+#
+# The property that makes this work is that the key a run computes BEFORE it
+# loads a namespace (from the sidecars) is the key the previous run wrote the
+# marker under AFTER loading it. A dependency chain checks that for a namespace
+# whose key folds its deps, and an edit checks that a moved key starts over.
+set -e
+
+pass=0
+fails=0
+root="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
+jolt="${JOLT_BIN:-$root/target/release/jolt}"
+cache="$(mktemp -d)"
+tmp="$(cd "$(mktemp -d)" && pwd -P)"
+trap 'rm -rf "$cache" "$tmp"' EXIT
+mkdir -p "$tmp/proj/src/ts"
+
+cat > "$tmp/proj/src/ts/macros.clj" <<'EOF'
+(ns ts.macros)
+(defmacro twice [x] `(* 2 ~x))
+EOF
+cat > "$tmp/proj/src/ts/util.clj" <<'EOF'
+(ns ts.util (:require [ts.macros :refer [twice]]))
+(defn f [n] (twice (inc n)))
+EOF
+cat > "$tmp/proj/src/ts/main.clj" <<'EOF'
+(ns ts.main (:require [ts.util :as u]))
+(defn run [] (u/f 20))
+EOF
+echo '{:paths ["src"]}' > "$tmp/proj/deps.edn"
+expr='(require (quote ts.main)) (println (ts.main/run))'
+
+# JOLT_AOT_ASYNC=0: a publishing miss compiles its .so in-process, so the run
+# after it is a hit rather than racing a detached worker.
+run() {
+  (cd "$tmp/proj" && JOLT_AOT_ASYNC=0 JOLT_CACHE_DIR="$cache" JOLT_DEBUG=1 \
+     JOLT_QUIET=1 "$jolt" -e "$expr" 2>"$tmp/log") || true
+}
+count() { find "$cache" -name "*.$1" | wc -l | tr -d ' '; }
+logged() { grep -c "\[jolt.aot\] $1 ts\." "$tmp/log" || true; }
+
+ok() { echo "PASS: $1"; pass=$((pass+1)); }
+bad() { echo "FAIL: $1"; sed 's/^/    /' "$tmp/log" | grep 'jolt.aot' | head -12; fails=$((fails+1)); }
+
+# (a) the first run: every namespace is a first miss, nothing is published
+out="$(run)"
+if [ "$out" = 42 ] && [ "$(logged first-miss)" = 3 ] && [ "$(count so)" = 0 ] \
+   && [ "$(count scm)" = 0 ] && [ "$(count t0)" = 3 ] && [ "$(count deps)" -ge 3 ]; then
+  ok "(a) a first miss runs, writes sidecars and a marker, publishes nothing"
+else
+  bad "(a) out=$out first-miss=$(logged first-miss) so=$(count so) scm=$(count scm) t0=$(count t0) deps=$(count deps)"
+fi
+
+# (b) the second run finds each marker under the key it computes, and publishes
+out="$(run)"
+if [ "$out" = 42 ] && [ "$(logged miss)" = 3 ] && [ "$(logged first-miss)" = 0 ] \
+   && [ "$(count so)" = 3 ]; then
+  ok "(b) the second miss under the same key publishes"
+else
+  bad "(b) out=$out miss=$(logged miss) first-miss=$(logged first-miss) so=$(count so)"
+fi
+
+# (c) the third run is served from the cache
+out="$(run)"
+if [ "$out" = 42 ] && [ "$(logged hit)" = 3 ]; then
+  ok "(c) the third run hits"
+else
+  bad "(c) out=$out hit=$(logged hit)"
+fi
+
+# (d) an edited macro namespace moves its key and every consumer's: each is a
+# first miss again, and the answer follows the edit
+sed -i.bak 's/(\* 2 ~x)/(* 3 ~x)/' "$tmp/proj/src/ts/macros.clj"
+out="$(run)"
+if [ "$out" = 63 ] && [ "$(logged first-miss)" -ge 2 ] && [ "$(logged hit)" = 0 ]; then
+  ok "(d) a moved key starts over at a first miss"
+else
+  bad "(d) out=$out first-miss=$(logged first-miss) hit=$(logged hit)"
+fi
+
+# (e) JOLT_AOT_TWO_STAGE=0 publishes on the first miss (the edited source: 63)
+rm -rf "$cache"; mkdir -p "$cache"
+out="$(cd "$tmp/proj" && JOLT_AOT_TWO_STAGE=0 JOLT_AOT_ASYNC=0 JOLT_CACHE_DIR="$cache" \
+         JOLT_QUIET=1 "$jolt" -e "$expr" 2>/dev/null || true)"
+if [ "$out" = 63 ] && [ "$(count so)" = 3 ] && [ "$(count t0)" = 0 ]; then
+  ok "(e) JOLT_AOT_TWO_STAGE=0 publishes on the first miss"
+else
+  echo "FAIL: (e) out=$out so=$(count so) t0=$(count t0)"; fails=$((fails+1))
+fi
+
+echo "aot-two-stage smoke: $pass passed, $fails failed"
+[ "$fails" = 0 ]
