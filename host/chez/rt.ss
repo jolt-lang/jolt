@@ -3641,6 +3641,13 @@
 ;; clock (as the JVM does) mixed with pid and thread id so two threads starting
 ;; inside the same nanosecond still diverge, and a counter so that even a
 ;; coarse clock cannot hand out one seed twice.
+;;
+;; The flag holds the id of the thread that seeded, not #t: a forked thread
+;; inherits a thread parameter's value AND Chez copies the parent's random state
+;; into it, so a #t flag made every thread forked after its parent drew replay
+;; the parent's stream from the same point, all of them alike. A thread id is
+;; unique among live threads, and the parent is alive while it forks, so an
+;; inherited id never names the child.
 (define random-seeded? (make-thread-parameter #f))
 (define random-seed-counter 0)
 (define random-seed-mutex (make-mutex))
@@ -3657,11 +3664,11 @@
                            (* 2246822519 n))))
     ;; random-seed's domain is 1 .. 2^32-1
     (random-seed (+ 1 (modulo mix 4294967294)))
-    (random-seeded? #t)))
+    (random-seeded? (get-thread-id))))
 
 ;; Every jolt-level draw goes through this, never `random` directly.
 (define (jolt-random n)
-  (unless (random-seeded?) (seed-random!))
+  (unless (eqv? (random-seeded?) (get-thread-id)) (seed-random!))
   (random n))
 
 ;; --- OS entropy ---------------------------------------------------------------
@@ -4456,6 +4463,7 @@
 ;; collections, over the jx registry jutil-views.ss keeps.
 (lazy-load "host/chez/java/jutil-concurrent.ss")
 (lazy-load "host/chez/java/array-deque.ss")        ; java.util.ArrayDeque, a ring buffer
+(lazy-load "host/chez/java/hex-format.ss")         ; java.util.HexFormat
 
 ;; java.io byte/char streams (FileInputStream/…/ByteArrayOutputStream/Buffered*)
 ;; over Chez ports. After io.ss (extends its slurp/__close/reader-jhost?) and

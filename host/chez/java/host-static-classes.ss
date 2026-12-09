@@ -2665,6 +2665,33 @@
             ;; a surrogate is no Chez char: the lone UTF-16 unit reads as U+FFFD
             (string-set! out i (if (and (fx>=? c #xD800) (fx<=? c #xDFFF)) #\xFFFD (integer->char c)))
             (loop (fx+ i 1)))))))
+;; String(int[] codePoints, int offset, int count). The range check is the JDK's
+;; checkBoundsOffCount, then every element must be a code point (0..0x10FFFF) or
+;; it is IllegalArgumentException naming the value. A surrogate is a valid code
+;; point there; as in the other joiners, a high unit followed by a low one pairs
+;; into the code point and a lone unit is U+FFFD.
+(define (string-from-code-points a off cnt)
+  (let ((n (ja-len a)))
+    (unless (and (fixnum? off) (fixnum? cnt) (fx>=? off 0) (fx>=? cnt 0) (fx<=? (fx+ off cnt) n))
+      (throw-jvm 'StringIndexOutOfBoundsException
+                 (string-append "Range [" (number->string off) ", " (number->string off)
+                                " + " (number->string cnt) ") out of bounds for length "
+                                (number->string n))))
+    (let ((end (fx+ off cnt)))
+      (do ((i off (fx+ i 1))) ((fx=? i end))
+        (let ((c (ja-ref a i)))
+          (unless (and (>= c 0) (<= c #x10FFFF))
+            (throw-jvm 'IllegalArgumentException (number->string c)))))
+      (let loop ((i off) (acc '()))
+        (if (fx>=? i end)
+            (list->string (reverse acc))
+            (let ((c (ja-ref a i))
+                  (d (if (fx<? (fx+ i 1) end) (ja-ref a (fx+ i 1)) -1)))
+              (cond
+                ((and (<= #xD800 c #xDBFF) (<= #xDC00 d #xDFFF))
+                 (loop (fx+ i 2) (cons (integer->char (+ #x10000 (* (- c #xD800) #x400) (- d #xDC00))) acc)))
+                ((<= #xD800 c #xDFFF) (loop (fx+ i 1) (cons #\xFFFD acc)))
+                (else (loop (fx+ i 1) (cons (integer->char c) acc))))))))))
 (define (jolt-new-string x . rest)
     (cond ;; every String constructor that takes an argument throws on a null one.
           ;; The JDK's message names the overload, which we can't tell here.
@@ -2741,6 +2768,12 @@
                     (if (fx=? i cnt) out
                         (begin (string-set! out i (ja-ref x (fx+ off i)))
                                (loop (fx+ i 1))))))))))
+          ;; (String. int[] offset count): code points. The JDK has no int[]-only
+          ;; overload, so the bare array is no match rather than its toString.
+          ((and (jolt-array? x) (eq? (jolt-array-kind x) 'int))
+           (if (and (pair? rest) (pair? (cdr rest)) (null? (cddr rest)))
+               (string-from-code-points x (jnum->exact (car rest)) (jnum->exact (cadr rest)))
+               (throw-jvm 'IllegalArgumentException "No matching ctor found for class java.lang.String")))
           ;; new String(s) is a new object, never s itself (identical? tells them
           ;; apart, and a WeakHashMap keyed by it must not be kept by a literal)
           ((string? x) (string-copy x))
@@ -4454,10 +4487,41 @@
         ;; uniquifier; jolt-random is already seeded per process and per thread, so
         ;; drawing the 48-bit seed from it gives distinct instances the same way.
         (let ((given (if (pair? args) (car args) (jolt-random 281474976710656))))
-          (make-jhost "random" (vector (random-init-seed given)))))))
+          ;; #(seed have-next-next-gaussian? next-next-gaussian)
+          (make-jhost "random" (vector (random-init-seed given) #f 0.0))))))
   '("Random" "java.util.Random"))
+;; Random.nextGaussian: the JDK's polar method, which draws a pair and caches the
+;; second for the next call; setSeed drops the cached one. A state written
+;; before the cache slots (one slot) gains them on first use.
+(define (random-gaussian-state self)
+  (let ((st (jhost-state self)))
+    (if (fx=? (vector-length st) 3)
+        st
+        (let ((nst (vector (vector-ref st 0) #f 0.0))) (jhost-state-set! self nst) nst))))
+(define (random-next-double st)
+  (* (+ (* (random-next 26 st) (expt 2 27)) (random-next 27 st)) (/ 1.0 (expt 2 53))))
 (register-host-methods! "random"
   (list
+    (cons "setSeed" (lambda (self seed)
+                      (let ((st (random-gaussian-state self)))
+                        (vector-set! st 0 (random-init-seed (jnum->exact seed)))
+                        (vector-set! st 1 #f)
+                        jolt-nil)))
+    (cons "nextGaussian"
+          (lambda (self)
+            (let ((st (random-gaussian-state self)))
+              (if (vector-ref st 1)
+                  (begin (vector-set! st 1 #f) (vector-ref st 2))
+                  (let loop ()
+                    (let* ((v1 (- (* 2.0 (random-next-double st)) 1.0))
+                           (v2 (- (* 2.0 (random-next-double st)) 1.0))
+                           (s (+ (* v1 v1) (* v2 v2))))
+                      (if (or (>= s 1.0) (= s 0.0))
+                          (loop)
+                          (let ((m (sqrt (/ (* -2.0 (log s)) s))))
+                            (vector-set! st 1 #t)
+                            (vector-set! st 2 (* v2 m))
+                            (* v1 m)))))))))
     ;; nextBytes draws one nextInt() per FOUR bytes, taking them low-to-high — it
     ;; does not draw 8 bits per byte, which consumed the LCG four times as fast and
     ;; produced a different stream from the JVM's for the same seed. Elements are
@@ -4670,6 +4734,142 @@
                                                 (* (+ (* d (- (* 0.5 b) ho)) ho) 2.0)))))
                                   (if (>= r b) (sr-next-down b) r))))))))
     (cons "nextBoolean" (lambda (self) (< (sr-next-int (jhost-state self)) 0)))))
+
+;; --- java.util.concurrent.ThreadLocalRandom ------------------------------------
+;; One shared instance, as on the JDK, whose draws come from the calling thread's
+;; own SplitMix64 state (the generator above), seeded on the thread's first draw.
+;; Bounded draws go through the same RandomSupport rejection sampling as
+;; SplittableRandom, in exact integers, so a nextLong range past 2^53 is drawn
+;; exactly. setSeed is UnsupportedOperationException, as on the JDK.
+;; The state lives in this thread's ThreadLocal table (tl-table, vreg slot 10)
+;; under a key of its own, NOT in a thread parameter: a forked thread inherits a
+;; parameter's value, so a thread started after its parent drew would share the
+;; parent's state vector and both would advance it unsynchronized.
+(define tlr-state-key (list 'tlr-state))
+(define (tlr-st)
+  (let ((tbl (tl-table)))
+    (or (hashtable-ref tbl tlr-state-key #f)
+        (let* ((s (jolt-random #x10000000000000000))
+               (st (vector (sr-u64 (sr-mix64 s)) (sr-mix-gamma (sr-u64 (+ s sr-golden))))))
+          (hashtable-set! tbl tlr-state-key st)
+          st))))
+(define tlr-instance (make-jhost "thread-local-random" #f))
+;; Math.nextDown for a float
+(define (tlr-float-next-down f)
+  (if (= f 0.0)
+      (- (expt 2.0 -149))
+      (let ((bv (make-bytevector 4)))
+        (bytevector-ieee-single-set! bv 0 f (endianness little))
+        (let ((bits (bytevector-s32-ref bv 0 (endianness little))))
+          (bytevector-s32-set! bv 0 (if (> f 0.0) (- bits 1) (+ bits 1)) (endianness little))
+          (bytevector-ieee-single-ref bv 0 (endianness little))))))
+(define (tlr-next-float st)
+  (* (bitwise-arithmetic-shift-right (bitwise-and (sr-next-int st) #xFFFFFFFF) 8) (expt 2.0 -24)))
+;; the polar method over the thread's doubles: one value per call
+(define (tlr-next-gaussian st)
+  (let loop ()
+    (let* ((v1 (- (* 2.0 (sr-next-double st)) 1.0))
+           (v2 (- (* 2.0 (sr-next-double st)) 1.0))
+           (s (+ (* v1 v1) (* v2 v2))))
+      (if (or (>= s 1.0) (= s 0.0))
+          (loop)
+          (* v1 (sqrt (/ (* -2.0 (log s)) s)))))))
+(define (tlr-stream kind draw args)
+  ;; ints/longs/doubles: () unlimited, (size), (origin bound), (size origin bound)
+  (let* ((cls (case kind
+                ((int) "java.util.stream.IntStream")
+                ((long) "java.util.stream.LongStream")
+                (else "java.util.stream.DoubleStream")))
+         (n (length args))
+         (size (and (odd? n) (sr-long-arg (car args))))
+         (range (cond ((= n 2) args) ((= n 3) (cdr args)) (else '()))))
+    (when (and size (< size 0))
+      (throw-jvm 'IllegalArgumentException "size must be non-negative"))
+    (unless (null? range)
+      ;; the range is checked when the stream is made, not on its first draw
+      (draw range))
+    (let ((s (host-static-call cls "generate" (lambda () (draw range)))))
+      (if size (record-method-dispatch s "limit" (list->cseq (list size))) s))))
+(define (tlr-next-int . a)
+  (let ((st (tlr-st)))
+    (cond ((null? a) (sr-next-int st))
+          ((null? (cdr a)) (let ((b (sr-int-arg (car a)))) (sr-check-bound b) (sr-bounded-int st 0 b)))
+          (else (let ((o (sr-int-arg (car a))) (b (sr-int-arg (cadr a))))
+                  (sr-check-range o b) (sr-bounded-int st o b))))))
+(define (tlr-next-long . a)
+  (let ((st (tlr-st)))
+    (cond ((null? a) (sr-next-long st))
+          ((null? (cdr a)) (let ((b (sr-long-arg (car a)))) (sr-check-bound b) (sr-bounded-long st 0 b)))
+          (else (let ((o (sr-long-arg (car a))) (b (sr-long-arg (cadr a))))
+                  (sr-check-range o b) (sr-bounded-long st o b))))))
+(define (tlr-next-double . a)
+  (let ((st (tlr-st)))
+    (cond
+      ((null? a) (sr-next-double st))
+      ((null? (cdr a))
+       (let ((b (inexact (car a))))
+         (unless (and (> b 0.0) (< b +inf.0))
+           (throw-jvm 'IllegalArgumentException "bound must be finite and positive"))
+         (let ((r (* (sr-next-double st) b))) (if (>= r b) (sr-next-down b) r))))
+      (else
+       (let ((o (inexact (car a))) (b (inexact (cadr a))))
+         (unless (and (finite? o) (finite? b) (< o b))
+           (throw-jvm 'IllegalArgumentException "bound must be greater than origin"))
+         (let* ((d (sr-next-double st))
+                (r (if (< (- b o) +inf.0)
+                       (+ (* d (- b o)) o)
+                       (let ((ho (* 0.5 o))) (* (+ (* d (- (* 0.5 b) ho)) ho) 2.0)))))
+           (if (>= r b) (sr-next-down b) r)))))))
+(register-class-statics! "java.util.concurrent.ThreadLocalRandom"
+  (list (cons "current" (lambda () tlr-instance))))
+(register-host-methods! "thread-local-random"
+  (list
+    (cons "nextInt" (lambda (self . a) (apply tlr-next-int a)))
+    (cons "nextLong" (lambda (self . a) (apply tlr-next-long a)))
+    (cons "nextDouble" (lambda (self . a) (apply tlr-next-double a)))
+    (cons "nextBoolean" (lambda (self) (< (sr-next-int (tlr-st)) 0)))
+    (cons "nextFloat"
+          (lambda (self . a)
+            (let ((st (tlr-st)))
+              (make-jfloat
+                (cond
+                  ((null? a) (tlr-next-float st))
+                  ((null? (cdr a))
+                   (let ((b (flsingle (inexact (jfloat-unbox (car a))))))
+                     (unless (and (> b 0.0) (< b +inf.0))
+                       (throw-jvm 'IllegalArgumentException "bound must be finite and positive"))
+                     (let ((r (flsingle (* (tlr-next-float st) b))))
+                       (if (>= r b) (tlr-float-next-down b) r))))
+                  (else
+                   (let ((o (flsingle (inexact (jfloat-unbox (car a)))))
+                         (b (flsingle (inexact (jfloat-unbox (cadr a))))))
+                     (unless (and (finite? o) (finite? b) (< o b))
+                       (throw-jvm 'IllegalArgumentException "bound must be greater than origin"))
+                     (let ((r (flsingle (+ (flsingle (* (tlr-next-float st) (flsingle (- b o)))) o))))
+                       (if (>= r b) (tlr-float-next-down b) r)))))))))
+    (cons "nextGaussian"
+          (lambda (self . a)
+            (let ((g (tlr-next-gaussian (tlr-st))))
+              (if (null? a)
+                  g
+                  (let ((mean (inexact (jfloat-unbox (car a)))) (sd (inexact (jfloat-unbox (cadr a)))))
+                    (when (< sd 0.0)
+                      (throw-jvm 'IllegalArgumentException "standard deviation must be non-negative"))
+                    (+ mean (* sd g)))))))
+    (cons "nextBytes"
+          (lambda (self ba)
+            (let ((n (ja-len ba)) (st (tlr-st)))
+              (let loop ((i 0))
+                (when (fx<? i n)
+                  (let inner ((rnd (sr-next-int st)) (k (min (fx- n i) 4)) (i i))
+                    (if (fx=? k 0) (loop i)
+                        (begin (ja-set! ba i (na-byte-of (bitwise-and rnd #xff)))
+                               (inner (bitwise-arithmetic-shift-right rnd 8) (fx- k 1) (fx+ i 1)))))))
+              jolt-nil)))
+    (cons "ints" (lambda (self . a) (tlr-stream 'int (lambda (r) (apply tlr-next-int r)) a)))
+    (cons "longs" (lambda (self . a) (tlr-stream 'long (lambda (r) (apply tlr-next-long r)) a)))
+    (cons "doubles" (lambda (self . a) (tlr-stream 'double (lambda (r) (apply tlr-next-double r)) a)))
+    (cons "setSeed" (lambda (self seed) (throw-jvm 'UnsupportedOperationException jolt-nil)))))
 
 ;; --- java.security.SecureRandom ----------------------------------------------
 ;; Every draw comes straight from the OS CSPRNG (jolt-random-bytes), so there is
