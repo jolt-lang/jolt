@@ -41,6 +41,8 @@
 (define hc-kw-jolt-num-ret (keyword "jolt" "num-ret"))
 (define hc-kw-jvm-long-ret (keyword #f "jvm-long-ret"))
 (define hc-kw-arglists (keyword #f "arglists"))
+(define hc-kw-const (keyword #f "const"))
+(define hc-kw-const-val (keyword #f "const-val"))
 (define hc-kw-inst  (keyword #f "#inst"))
 (define hc-kw-uuid  (keyword #f "#uuid"))
 (define hc-kw-bigdec (keyword #f "bigdec"))
@@ -671,6 +673,24 @@
                          ((hc-cell-arglists-ret? cell "double") hc-kw-double)
                          (else #f))))))))
 
+;; A ^:const var whose value the analyzer writes in at each reference, as the
+;; JVM's Compiler does: (= CR x) then takes ='s typed fast path, as (= 13 x)
+;; does, instead of reading the var (#2176). Only a scalar a :const node can
+;; hold, and only once the def has run: a reference analyzed before that, or in
+;; a walk that never runs the def (the seed mint), stays a var read. A dynamic
+;; one is written in too, as on the JVM, where a binding never reaches it. A
+;; collection is not: the JVM quotes it, and jolt keeps the var read, which
+;; differs only if the root is altered after the reference compiles. The loader
+;; counts a namespace holding one as compile-time relevant
+;; (aot-ns-has-macro-var?), so a cached consumer misses when the value changes.
+(define (hc-cell-inline-const? cell)
+  (and (var-cell-defined? cell)
+       (let ((m (var-cell-meta cell)))
+         (and m (not (jolt-nil? m)) (jolt-truthy? (jolt-get m hc-kw-const))))
+       (let ((v (var-cell-root cell)))
+         (or (fixnum? v) (flonum? v) (char? v) (string? v) (keyword? v)
+             (boolean? v) (jolt-nil? v)))))
+
 ;; A slash-free dotted symbol whose final segment is Capitalized is a class
 ;; reference (java.util.Map, clojure.lang.Named) — Clojure has no such vars. With
 ;; no JVM classes, jolt models a class as its name string, so the symbol
@@ -778,6 +798,9 @@
                (base (if nr (jolt-assoc base hc-kw-num-ret nr) base))
                (base (if (and (not nr) (hc-cell-jvm-long-ret? cell))
                          (jolt-assoc base hc-kw-jvm-long-ret #t)
+                         base))
+               (base (if (hc-cell-inline-const? cell)
+                         (jolt-assoc base hc-kw-const-val (var-cell-root cell))
                          base)))
           ;; :private — a ^:private var of ANOTHER namespace, which the analyzer
           ;; refuses to reference ("var: a/hidden is not public"), as the JVM's
