@@ -26,13 +26,17 @@ EOF
 cat > "$tmp/proj/src/ts/util.clj" <<'EOF'
 (ns ts.util (:require [ts.macros :refer [twice]]))
 (defn f [n] (twice (inc n)))
+(defn unused [n] (* n 10))
 EOF
 cat > "$tmp/proj/src/ts/main.clj" <<'EOF'
 (ns ts.main (:require [ts.util :as u]))
 (defn run [] (u/f 20))
 EOF
 echo '{:paths ["src"]}' > "$tmp/proj/deps.edn"
-expr='(require (quote ts.main)) (println (ts.main/run))'
+expr='(require (quote jolt.scheme))
+(require (quote ts.main))
+(println (ts.main/run))
+(println "T0STATS" (jolt.scheme/eval-string "(let ((s (jolt-tier0-stats))) (jolt-vector (cdr (assq (quote lazy-created) s)) (cdr (assq (quote lazy-materialized) s))))"))'
 
 # JOLT_AOT_ASYNC=0: a publishing miss compiles its .so in-process, so the run
 # after it is a hit rather than racing a detached worker.
@@ -42,54 +46,67 @@ run() {
 }
 count() { find "$cache" -name "*.$1" | wc -l | tr -d ' '; }
 logged() { grep -c "\[jolt.aot\] $1 ts\." "$tmp/log" || true; }
+answer() { printf '%s\n' "$out" | sed -n '1p'; }
+created() { printf '%s\n' "$out" | awk '/^T0STATS / { gsub(/\[/, "", $2); print $2 }'; }
+materialized() { printf '%s\n' "$out" | awk '/^T0STATS / { gsub(/\]/, "", $3); print $3 }'; }
+first_miss_counters() {
+  if [ "${JOLT_LAZY_FN:-0}" = 1 ]; then
+    [ "$(created)" -gt "$(materialized)" ] && [ "$(created)/$(materialized)" = 3/2 ]
+  else
+    [ "$(created)/$(materialized)" = 0/0 ]
+  fi
+}
 
 ok() { echo "PASS: $1"; pass=$((pass+1)); }
 bad() { echo "FAIL: $1"; sed 's/^/    /' "$tmp/log" | grep 'jolt.aot' | head -12; fails=$((fails+1)); }
 
 # (a) the first run: every namespace is a first miss, nothing is published
 out="$(run)"
-if [ "$out" = 42 ] && [ "$(logged first-miss)" = 3 ] && [ "$(count so)" = 0 ] \
-   && [ "$(count scm)" = 0 ] && [ "$(count t0)" = 3 ] && [ "$(count deps)" -ge 3 ]; then
-  ok "(a) a first miss runs, writes sidecars and a marker, publishes nothing"
+if [ "$(answer)" = 42 ] && [ "$(logged first-miss)" = 3 ] && [ "$(count so)" = 0 ] \
+   && [ "$(count scm)" = 0 ] && [ "$(count t0)" = 3 ] && [ "$(count deps)" -ge 3 ] \
+   && first_miss_counters; then
+  ok "(a) a first miss has the requested lazy/eager behavior and publishes nothing"
 else
-  bad "(a) out=$out first-miss=$(logged first-miss) so=$(count so) scm=$(count scm) t0=$(count t0) deps=$(count deps)"
+  bad "(a) out=$out first-miss=$(logged first-miss) so=$(count so) scm=$(count scm) t0=$(count t0) deps=$(count deps) lazy=$(created)/$(materialized)"
 fi
 
 # (b) the second run finds each marker under the key it computes, and publishes
 out="$(run)"
-if [ "$out" = 42 ] && [ "$(logged miss)" = 3 ] && [ "$(logged first-miss)" = 0 ] \
-   && [ "$(count so)" = 3 ]; then
-  ok "(b) the second miss under the same key publishes"
+if [ "$(answer)" = 42 ] && [ "$(logged miss)" = 3 ] && [ "$(logged first-miss)" = 0 ] \
+   && [ "$(count so)" = 3 ] && [ "$(created)/$(materialized)" = 0/0 ]; then
+  ok "(b) the second miss analyzes every definition eagerly and publishes"
 else
-  bad "(b) out=$out miss=$(logged miss) first-miss=$(logged first-miss) so=$(count so)"
+  bad "(b) out=$out miss=$(logged miss) first-miss=$(logged first-miss) so=$(count so) lazy=$(created)/$(materialized)"
 fi
 
 # (c) the third run is served from the cache
 out="$(run)"
-if [ "$out" = 42 ] && [ "$(logged hit)" = 3 ]; then
-  ok "(c) the third run hits"
+if [ "$(answer)" = 42 ] && [ "$(logged hit)" = 3 ] && [ "$(created)/$(materialized)" = 0/0 ]; then
+  ok "(c) the third run hits without lazy execution"
 else
-  bad "(c) out=$out hit=$(logged hit)"
+  bad "(c) out=$out hit=$(logged hit) lazy=$(created)/$(materialized)"
 fi
 
 # (d) an edited macro namespace moves its key and every consumer's: each is a
 # first miss again, and the answer follows the edit
 sed -i.bak 's/(\* 2 ~x)/(* 3 ~x)/' "$tmp/proj/src/ts/macros.clj"
 out="$(run)"
-if [ "$out" = 63 ] && [ "$(logged first-miss)" -ge 2 ] && [ "$(logged hit)" = 0 ]; then
+if [ "$(answer)" = 63 ] && [ "$(logged first-miss)" -ge 2 ] && [ "$(logged hit)" = 0 ] \
+   && first_miss_counters; then
   ok "(d) a moved key starts over at a first miss"
 else
-  bad "(d) out=$out first-miss=$(logged first-miss) hit=$(logged hit)"
+  bad "(d) out=$out first-miss=$(logged first-miss) hit=$(logged hit) lazy=$(created)/$(materialized)"
 fi
 
 # (e) JOLT_AOT_TWO_STAGE=0 publishes on the first miss (the edited source: 63)
 rm -rf "$cache"; mkdir -p "$cache"
 out="$(cd "$tmp/proj" && JOLT_AOT_TWO_STAGE=0 JOLT_AOT_ASYNC=0 JOLT_CACHE_DIR="$cache" \
          JOLT_QUIET=1 "$jolt" -e "$expr" 2>/dev/null || true)"
-if [ "$out" = 63 ] && [ "$(count so)" = 3 ] && [ "$(count t0)" = 0 ]; then
-  ok "(e) JOLT_AOT_TWO_STAGE=0 publishes on the first miss"
+if [ "$(answer)" = 63 ] && [ "$(count so)" = 3 ] && [ "$(count t0)" = 0 ] \
+   && [ "$(created)/$(materialized)" = 0/0 ]; then
+  ok "(e) JOLT_AOT_TWO_STAGE=0 analyzes eagerly and publishes on the first miss"
 else
-  echo "FAIL: (e) out=$out so=$(count so) t0=$(count t0)"; fails=$((fails+1))
+  echo "FAIL: (e) out=$out so=$(count so) t0=$(count t0) lazy=$(created)/$(materialized)"; fails=$((fails+1))
 fi
 
 echo "aot-two-stage smoke: $pass passed, $fails failed"

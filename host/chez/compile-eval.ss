@@ -896,7 +896,7 @@
 (define (ce-analyze-runtime ctx form lazy?)
   ((sa-baked-global 'jolt-with-thread-bindings)
    (jolt-hash-map (var-cell-lookup "jolt.analyzer" "*lazy-fn-analysis*")
-                  (and lazy? (lazy-fn-enabled?) #t))
+                  (and lazy? (lazy-fn-enabled?) (not (jolt-aot-tier0-tee)) #t))
    (lambda () (jolt-ce-analyze ctx form))))
 
 (define (ce-analyze-form* form ns armed lazy?)
