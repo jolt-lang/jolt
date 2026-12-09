@@ -112,7 +112,7 @@
 (defn- empty-env [] {:locals #{} :hints {}})
 
 (def ^:dynamic *validation-mode* false)
-(def ^:dynamic *lazy-fn-analysis* true)
+(def ^:dynamic *lazy-fn-analysis* false)
 (def ^:private validation-summary-keys
   {:const [:val]
    :local [:name :hint :dcast]
@@ -220,7 +220,7 @@
                      (= sf-name "do") [env :return]
                      (le/def-head? form) [(dissoc env :top?) :eval]
                      :else [(top-eval-env ctx form env) :return])
-        env (if (= sf-name "fn*") env (dissoc env :def-name))]
+        env (if (= sf-name "fn*") env (dissoc env :def-name ::top-level-def))]
     ;; a part is an expression, or analyzed in :eval under :eval (Compiler's
     ;; context == C.EVAL ? context : C.EXPRESSION). :up-here is the context of
     ;; the form this one is a part of, which a ^:jolt/same-objx fn takes.
@@ -471,7 +471,7 @@
         pm (arglist-meta (if (form-list? p1) (first (form-elements p1)) p1))
         hm (form-sym-meta (first items))
         dn (:def-name env)
-        env (dissoc env :def-name)]
+        env (dissoc env :def-name ::top-level-def)]
     (cond
       (and (map? pm) (string? (get pm :jolt/objx))) (assoc env :objx [{:class (get pm :jolt/objx)}] :deferred? true)
       (or (and (map? hm) (get hm :jolt/same-objx)) (and (map? pm) (get pm :jolt/same-objx)))
@@ -571,6 +571,7 @@
          (not *validation-mode*)
          (jolt.host/lazy-fn-enabled?)
          (::top-level-def env)
+         (:def-name env)
          (empty? (:locals env))
          (nil? (:objx env))
          (not (:direct-linking *compiler-options*))

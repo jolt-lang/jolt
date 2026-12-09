@@ -875,10 +875,17 @@
                  (k (and lp (jolt-get lp ce-kw-loop-kinds jolt-nil))))
             (and (pvec? k) k)))))))
 
+(define (ce-analyze-runtime ctx form)
+  ((sa-baked-global 'jolt-with-thread-bindings)
+   (jolt-hash-map (var-cell-lookup "jolt.analyzer" "*lazy-fn-analysis*")
+                  (and (lazy-fn-enabled?) (not (jolt-aot-capture))
+                       (not (jolt-aot-capture-file)) #t))
+   (lambda () (jolt-ce-analyze ctx form))))
+
 (define (ce-analyze-form* form ns armed)
   (let* ((ctx (make-analyze-ctx ns))
          ;; the form runs as soon as it compiles (hc-late-bound-namespace?)
-         (node (parameterize ((hc-compiling-to-run #t)) (jolt-ce-analyze ctx form))))
+         (node (parameterize ((hc-compiling-to-run #t)) (ce-analyze-runtime ctx form))))
     (jolt-check-node! node)
     (when armed (ce-form-site (ce-def-site node)))
     (values node ctx)))
