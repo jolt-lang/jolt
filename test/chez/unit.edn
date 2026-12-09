@@ -3615,6 +3615,10 @@
   {:suite "r3-math-stable" :expr "(clojure.math/expm1 0.0)" :expected "0.0"}
   {:suite "r3-math-stable" :expr "(Math/expm1 0.0)" :expected "0.0"}
   {:suite "r3-math-stable" :expr "(clojure.math/log1p 0.0)" :expected "0.0"}
+  {:suite "r3-math-stable" :label "log1p within an ulp: mid range" :expr "[(Math/log1p 0.035) (Math/log1p 0.25) (Math/log1p -0.2) (Math/log1p 0.64)]" :expected "[0.0344014267173324 0.22314355131420976 -0.22314355131420976 0.49469624183610705]"}
+  {:suite "r3-math-stable" :label "log1p within an ulp: small and large" :expr "[(Math/log1p -7.235767736640807E-9) (Math/log1p 1.0E-4) (Math/log1p -0.9) (Math/log1p 1.0E300) (Math/log1p ##Inf)]" :expected "[-7.235767762818975E-9 9.999500033330834E-5 -2.302585092994046 690.7755278982137 ##Inf]"}
+  {:suite "r3-math-stable" :label "expm1 matches fdlibm: mid range" :expr "[(Math/expm1 -0.49720288464023576) (Math/expm1 0.1) (Math/expm1 -0.3) (Math/expm1 0.6704268851183586)]" :expected "[-0.39177042914536064 0.10517091807564763 -0.2591817793182821 0.9550717335524169]"}
+  {:suite "r3-math-stable" :label "expm1 matches fdlibm: edges" :expr "[(Math/expm1 30.0) (Math/expm1 709.78) (Math/expm1 -40.0) (Math/expm1 -0.0) (Math/expm1 ##-Inf)]" :expected "[1.0686474581523463E13 1.7928227943945155E308 -1.0 -0.0 -1.0]"}
   {:suite "r3-math-stable" :expr "(clojure.math/hypot 3.0 4.0)" :expected "5.0"}
   {:suite "r3-math-stable" :expr "(clojure.math/hypot 5.0 12.0)" :expected "13.0"}
   {:suite "r3-math-stable" :expr "(< (clojure.math/hypot 1.0E300 1.0E300) ##Inf)" :expected "true"}
