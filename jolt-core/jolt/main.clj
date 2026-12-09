@@ -1376,6 +1376,21 @@
   (println "usage:")
   (doseq [[k ls] command-docs :when (= k cmd), l ls] (println l)))
 
+(def ^:private usage-notes
+  "The prose that closes `jolt --help`, one string per line (\"\" for a blank)."
+  ["The first standalone -- ends option parsing; everything after it is"
+   "passed to the program as *command-line-args*."
+   ""
+   "-e and - resolve deps.edn when the project has one, so the expression"
+   "can require the project's namespaces and its dependencies. Combine them"
+   "with -Sdeps/-A to add paths or deps for a one-off evaluation."
+   ""
+   "A required namespace is compiled once and kept in a cache under"
+   "$JOLT_CACHE_DIR (default ~/.jolt/aot-cache). It recompiles when its source,"
+   "a namespace it requires, a file its compile read, or an environment"
+   "variable its compile read through System/getenv changes."
+   "JOLT_AOT_CACHE=0 turns the cache off."])
+
 (defn- usage []
   (println (str "jolt " (version)))
   (println "usage: jolt [command] [args]")
@@ -1420,12 +1435,7 @@
   (println "  -Sforce, -Sthreads N, -Jopt   accepted and ignored: jolt resolves on")
   (println "                         every run, fetches serially, and has no JVM")
   (println)
-  (println "The first standalone -- ends option parsing; everything after it is")
-  (println "passed to the program as *command-line-args*.")
-  (println)
-  (println "-e and - resolve deps.edn when the project has one, so the expression")
-  (println "can require the project's namespaces and its dependencies. Combine them")
-  (println "with -Sdeps/-A to add paths or deps for a one-off evaluation."))
+  (doseq [l usage-notes] (println l)))
 
 ;; Argv forms that only add resolution context — which files to read, which
 ;; aliases to select, what to merge in — rather than doing something. A report

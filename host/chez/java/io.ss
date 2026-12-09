@@ -2615,6 +2615,17 @@
     (when (and (vector? sink) (string? path)
                (not (member path (vector-ref sink 0))))
       (vector-set! sink 0 (cons path (vector-ref sink 0))))))
+;; An environment variable read is a compile-time answer the same way (#2178): a
+;; macro that expands (System/getenv "MODE") bakes the value in, and the next run
+;; with MODE set otherwise loaded the old expansion. It goes into the same list,
+;; under a name no path can spell (a NUL can't occur in one), and the loader's
+;; fold (aot-file-digest) digests the variable's value instead of a file. NAME
+;; #f stands for the whole environment, (System/getenv) with no argument.
+(define io-env-read-prefix "\x0;env:")
+(define (io-note-env-read! name)
+  (when (vector? (io-file-read-sink))
+    (io-note-file-read! (if name (string-append io-env-read-prefix name)
+                            (string-append io-env-read-prefix "\x0;*")))))
 
 ;; --- slurp / spit / flush ---------------------------------------------------
 ;; NOT announced: the loader reads namespace SOURCE through this too, and those

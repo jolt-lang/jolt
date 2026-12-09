@@ -137,6 +137,11 @@ on the docs site.
   does the same around a REPL.
 - Projects can define babashka-style tasks in `bb.edn` or `deps.edn` can be run with
   `jolt task-name`.
+- A namespace that a program requires is compiled once and cached in
+  `~/.jolt/aot-cache` (`JOLT_CACHE_DIR` moves it). The cached copy is used
+  until the namespace's source changes, or one of the namespaces it requires,
+  the files its compile read, or the environment variables its compile read
+  through `System/getenv`. `JOLT_AOT_CACHE=0` turns the cache off.
 
 ## Documentation
 

@@ -360,6 +360,12 @@
 (define (set-ns-load-target! f) (set! ns-load-target! f))
 (define ns-with-load-opts #f)
 (define (set-ns-with-load-opts! f) (set! ns-with-load-opts f))
+;;   ns-verbose-libspec (target opts use?)     :verbose's report of what a
+;;                                            libspec does after its load: the
+;;                                            in-ns / alias / refer lines
+;;                                            clojure.core's load-lib prints
+(define ns-verbose-libspec #f)
+(define (set-ns-verbose-libspec! f) (set! ns-verbose-libspec f))
 
 ;; The keyword flags clojure.core's load-libs collects out of the arg list before
 ;; the libspecs. Their meaning belongs to the load step, so the names travel to
@@ -399,6 +405,8 @@
               (alias-only? (intern-ns! target))   ; create-ns, without loading
               ((not ns-load-target!) #f)          ; no loader here — aliases only
               (else (ns-load-target! target force-named?)))
+            (when (and target ns-verbose-libspec)
+              (ns-verbose-libspec target (cdr parsed) use?))
             (chez-register-spec! (chez-current-ns) s)
             (when (and use? target
                        (not (or (member "only" opt-names) (member "refer" opt-names))))

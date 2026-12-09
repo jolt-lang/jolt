@@ -339,7 +339,14 @@
 ;;                      hit, and a miss on a byte array or (Object.), which had no
 ;;                      per-kind key either, ~90x and 128-160 B. The runtime's own
 ;;                      values are never a library's now, and arrays and a bare
-;;                      Object are keyed (1.0 and ~5).
+;;                      Object are keyed (1.0, and ~1.2 now that a primitive
+;;                      array's kind is read at the site).
+;;
+;;   array-instance-hit (instance? java.io.Serializable bytes) built the array's
+;;                      class name and walked the class graph on every call,
+;;                      ~4x a String hit. The site reads a primitive array's kind
+;;                      inline, as it does a String's, so the two cost the same
+;;                      (~1.3).
 ;;
 (ns fastpath-ratio-test
   (:require [clojure.string :as str]))
@@ -1213,6 +1220,11 @@
           #(dotimes [_ 200000] (instance? String gate-inst-bytes))
           ;; 5.0 after, 89 before
           15.0)
+  (judge! "array-instance-hit"
+          #(dotimes [_ 200000] (instance? String gate-inst-s))
+          #(dotimes [_ 200000] (instance? java.io.Serializable gate-inst-bytes))
+          ;; ~1.3 after, ~4 before
+          2.5)
 
   (.delete (java.io.File. src-path))
   (.delete (java.io.File. data-path))

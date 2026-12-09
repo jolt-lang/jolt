@@ -581,7 +581,7 @@
    :check {:expr "(let [n (identity nil)] (mapv (fn [f] (try (f) (catch Throwable e (keyword (.getSimpleName (class e)))))) [#(aget n 0) #(aget n 0 0) #(alength n) #(aclone n)]))"
            :jvm "[:NullPointerException :NullPointerException :NullPointerException :NullPointerException]"
            :jolt "[nil nil 0 nil]"}
-   :note "RT/aget and RT/alength are the same reads; areduce and amap over nil follow from alength. A read through an array type hint (^longs, ^doubles, ^objects) does not pun: the hint is a contract (:type-hint-model) and nil there is the NPE. alength nil was an NPE until jolt-gcce6 (#1677 kept it)."}
+   :note "RT/aget and RT/alength are the same reads; areduce and amap over nil follow from alength. A read through any array type hint (^longs, ^doubles, ^objects, ^chars, ^shorts, ^booleans...) does not pun: the hint is a contract (:type-hint-model) and nil there is the NPE. alength nil was an NPE until jolt-gcce6 (#1677 kept it)."}
   {:category :permissive
    :behavior "clojure.string transforms and subs of a nil string"
    :jvm "throws NullPointerException"

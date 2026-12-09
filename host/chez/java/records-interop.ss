@@ -359,7 +359,10 @@
          ;; a retired class's answer is a function of the token and the
          ;; receiver's descriptor alone, so it caches like any other
          (ans (cond ((and k (retired-class-arg? t)) (retired-class-instance? t val))
-                    ((or (not k) (not tname) (root-object-type? ts)) 'uncached)
+                    ((or (not k) (not tname)) 'uncached)
+                    ;; everything but nil is an Object, ahead of every arm, as
+                    ;; instance-check answers it: a function of the kind alone
+                    ((root-object-type? ts) (not (jolt-nil? val)))
                     ((retired-own-class? tname val) #f)
                     ((own-type-declares? tname val) #t)
                     (else

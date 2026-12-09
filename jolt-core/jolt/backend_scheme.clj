@@ -362,7 +362,9 @@
     (if (:meta-expr node)
       (binding [*fnsrc-def-init?* false]
         (let [mexpr (cond-> (:meta-expr node) lt (set-line-pairs lt))]
-          (if (var-cache?)
+          ;; a constant map -- every defn's {:arglists '(...) :line ...} --
+          ;; reads no var and holds no fn, so there is no cell to scope
+          (if (and (var-cache?) (not (ir/const-coll-node? mexpr)))
             (emit-with-cells #(emit mexpr))
             (emit mexpr))))
       (emit-quoted (cond-> (:meta node) lt (assoc :line lt))))))
@@ -1405,12 +1407,13 @@
                         (emit (:obj node)) " " kw " " (emit (:val node)) ")")
                    (str "(jolt-set-field! " (emit (:obj node)) " " kw " " (emit (:val node)) ")")))
     ;; a non-top-level defmacro -> def the expander fn + mark the var a macro at
-    ;; runtime (the spine does the same for top-level forms).
+    ;; runtime (the spine does the same for top-level forms). mark-macro! answers
+    ;; the var, which is the form's value, as defmacro's defn is on the JVM.
     :defmacro (str "(begin (def-var-with-meta! " (chez-str-lit (:ns node)) " " (chez-str-lit (:name node)) " "
                    (emit (:fn node)) " "
                    (emit-def-meta node)
                    ") (mark-macro! " (chez-str-lit (:ns node)) " "
-                   (chez-str-lit (:name node)) ") jolt-nil)")))
+                   (chez-str-lit (:name node)) "))")))
 
 ;; Host references and constructions.
 (defn- emit-host-node [node]

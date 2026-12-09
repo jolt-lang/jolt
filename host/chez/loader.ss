@@ -1754,6 +1754,28 @@
 ;; file has to move the key. An empty file hashes to something else (the fold of a
 ;; zero length with FNV's basis), so the two never collide.
 (define (aot-file-digest path)
+  (if (aot-env-read? path)
+      (aot-env-digest (substring path (string-length io-env-read-prefix) (string-length path)))
+      (aot-path-digest path)))
+;; A recorded environment read (io.ss io-note-env-read!): the variable's value as
+;; System/getenv serves it now. Unset is a value of its own, as an absent file is:
+;; a macro that answered "unset" has to recompile once the variable is set.
+(define (aot-env-read? s)
+  (let ((n (string-length io-env-read-prefix)))
+    (and (fx>=? (string-length s) n)
+         (string=? (substring s 0 n) io-env-read-prefix))))
+(define (aot-env-value-hash v)
+  (if (string? v) (aot-hash-mix 1 (aot-content-hash v)) 0))
+(define (aot-env-digest name)
+  (guard (e (else 0))
+    (if (string=? name "\x0;*")
+        ;; (System/getenv) with no argument read every variable
+        (fold-left (lambda (h p)
+                     (aot-hash-mix (aot-hash-mix h (aot-content-hash (car p)))
+                                   (aot-env-value-hash (cdr p))))
+                   17 (sort (lambda (a b) (string<? (car a) (car b))) (env-served-pairs)))
+        (aot-env-value-hash (env-served name)))))
+(define (aot-path-digest path)
   (guard (e (else 0))
     (if (if (jar-path? path) (jar-path-exists? path) (file-exists? path))
         (let ((lh (aot-content-of path)))
@@ -2134,6 +2156,36 @@
                    (jolt-aot-tier0-tee #t))
       (load-jolt-file* file src)
       (get-output-string cap))))
+;; --- a first miss: sidecars now, the artifact next time (#2167) ---------------
+;; The tee above is most of what a miss costs: emitting each form's Scheme takes
+;; longer than analysing and running it on Tier-0, and the process never runs
+;; that Scheme -- only a later run's hit does. So a namespace's FIRST miss under
+;; a key loads on Tier-0 alone and writes only what that key needs to be
+;; computed again (the .deps/.res/.ct/.cti sidecars, none of which read the
+;; captured text) plus a marker, <base>.t0. A miss that finds the marker is the
+;; second under the same key and tees and publishes as before. A first run, a
+;; CI job and every consumer of an edited macro namespace then load at cache-off
+;; speed; what it costs is one more run before a namespace hits, and that run
+;; pays the emit. The marker lives under the full key, so any change that moves
+;; the key starts over at a first miss. JOLT_AOT_TWO_STAGE=0 publishes on the
+;; first miss.
+(define (aot-two-stage?)
+  (and (not (aot-env-off? "JOLT_AOT_TWO_STAGE"))
+       (aot-tier0-cache-mode?)))
+(define (aot-first-miss-marker base) (string-append base ".t0"))
+(define (aot-load-uncaptured file src)
+  (ldr-need-compiler! file)
+  (parameterize ((jolt-aot-capture #f)
+                 (jolt-aot-tier0-tee #f))
+    (load-jolt-file* file src)))
+;; best effort, as every other cache write: a marker that cannot be written only
+;; means the next run is a first miss again
+(define (aot-mark-first-miss! name own deps res)
+  (let ((marker (aot-first-miss-marker (aot-base-full name own deps res))))
+    (guard (e (else (aot-info (string-append "could not mark " name (ldr-condition-suffix e)))))
+      (aot-mkdir-p (path-parent marker))
+      (let ((out (open-output-file marker 'replace)))
+        (close-output-port out)))))
 ;; On a miss: run the capture load (which also evals the ns into the running
 ;; image), then fasl the captured Scheme. A compile-file failure is non-fatal —
 ;; the ns is already loaded; we just skip caching this run and miss again next.
@@ -2303,8 +2355,11 @@
     (if open
         (aot-info (string-append "deferred " name " until " open " settles"))
         (publish!))))
-(define (aot-compile-and-cache name file src own)
-  (let ((sink (aot-new-dep-sink))
+;; FIRST?: a first miss under this key (aot-two-stage?): load without the tee
+;; and write the sidecars and the first-miss marker, no artifact.
+(define (aot-compile-and-cache name file src own . first?)
+  (let ((first? (and (pair? first?) (car first?)))
+        (sink (aot-new-dep-sink))
         ;; the files this compile reads, collected the same way and for the same
         ;; reason (io.ss io-file-read-sink). A nested require binds its own, so a
         ;; dependency's reads are recorded against the dependency.
@@ -2318,16 +2373,20 @@
       (lambda ()
         (let ((captured (parameterize ((aot-dep-sink sink) (io-file-read-sink res-sink)
                                        (jolt-def-ordinal-sink stamps))
-                          (if (aot-tier0-cache-mode?)
-                              (aot-capture-load-tier0 file src)
-                              (aot-capture-load file src)))))
-          (if (and (string? captured) (fx>? (string-length captured) 0))
+                          (cond (first? (aot-load-uncaptured file src) #f)
+                                ((aot-tier0-cache-mode?) (aot-capture-load-tier0 file src))
+                                (else (aot-capture-load file src))))))
+          (if (or first? (and (string? captured) (fx>? (string-length captured) 0)))
               (let* ((deps (filter aot-cacheable-file (vector-ref sink 0)))
                      (res (vector-ref res-sink 0))
                      (obase (aot-base-for-own name own)))
                 (aot-write-sidecars! name own obase deps res)
+                ;; the marker's key folds the readers digest as the artifact's
+                ;; does, so it waits for the readers to settle the same way
                 (aot-publish-when-readers-settle!
-                  name (lambda () (aot-publish-artifact! name own deps res captured stamps))))
+                  name (if first?
+                           (lambda () (aot-mark-first-miss! name own deps res))
+                           (lambda () (aot-publish-artifact! name own deps res captured stamps)))))
               (aot-info (string-append "nothing captured for " name ", not caching")))
           ;; with or without sidecars this namespace's digest is final now, so
           ;; what waited on it goes ahead either way
@@ -2633,9 +2692,11 @@
                            (jolt-aot-capture #f) (jolt-aot-tier0-tee #f))
               (ldr-wrapping (lambda () (load-jolt-file* file (cdr ks)))))))
          (else
-          (aot-info (string-append "miss " name))
-          (let ((ks (force source)))
-            (ldr-wrapping (lambda () (aot-compile-and-cache name file (cdr ks) (car ks))))))))))
+          (let ((first? (and (aot-two-stage?)
+                             (not (file-exists? (aot-first-miss-marker base))))))
+            (aot-info (string-append (if first? "first-miss " "miss ") name))
+            (let ((ks (force source)))
+              (ldr-wrapping (lambda () (aot-compile-and-cache name file (cdr ks) (car ks) first?))))))))))
     (else
      ;; a reload bypasses the cache, and whatever key this process read for the
      ;; namespace before may no longer describe its source
@@ -3605,6 +3666,11 @@
        ;; a dependency's natives, before any of its code runs
        (ldr-natives-for-file! (or file art) name)
        (when (ldr-verbose?)
+         (ldr-verbose-line (string-append "(clojure.core/load \"/" (ns-name->rel name) "\")")))
+       ;; which file a load took — the artifact or the source — is jolt's to
+       ;; report, not :verbose's (the JVM names only the resource), so it is
+       ;; JOLT_TRACE_LOAD's, on stderr with the per-form trace
+       (when (getenv "JOLT_TRACE_LOAD")
          (display (string-append "Loading " name " from " (or art file) "\n")
                   (current-error-port)))
        (ldr-mark-loaded! name)            ; mark before load so a cycle terminates
@@ -3723,6 +3789,56 @@
     (aot-record-dep! target)
     (load-namespace* target force-named?)))
 
+;; :verbose writes what load-lib would have done as the forms that do it, to
+;; *out* and flushed, in clojure.core's own words: a load is
+;; (clojure.core/load "/clojure/walk"), and after it a libspec's
+;; (clojure.core/in-ns 'user), (clojure.core/alias 's 'clojure.set) and
+;; (clojure.core/refer 'clojure.set :refer '[union]).
+;; Written and flushed through the host, not clojure.core's flush/print-str: a
+;; var the loader dereferences by name is one a tree-shaken app can't prune
+;; (dce.ss dce-runtime-core-roots), and these are only ever symbols, keywords,
+;; vectors and maps, which print and print-str alike.
+(define (ldr-verbose-line s)
+  (jolt-write (string-append s "\n"))
+  (let ((w (var-cell-deref (jolt-var "clojure.core" "*out*"))))
+    (cond ((and (jhost? w) (out-port-writer? w))
+           (flush-output-port (current-output-port)))
+          ((if (jhost? w) (host-method-ref (jhost-tag w) "flush") (iface-method w "flush" #f))
+           (record-method-dispatch w "flush" (jolt-list))))))
+
+(define (ldr-print-str v) (jolt-pr-str v))
+
+;; load-lib's lines for one libspec, in its order. need-ns is (or as use): only
+;; then does it name the namespace it is in. The refer lists the filters in
+;; select-keys' order, :exclude :only :rename :refer, each value print-str'd.
+(set-ns-verbose-libspec!
+  (lambda (target opts use?)
+    (when (ldr-verbose?)
+      (let ((opt (lambda (k) (let ((e (assoc k opts))) (and e (jolt-truthy? (cdr e)) (cdr e))))))
+        (when (or (opt "as") use?)
+          (ldr-verbose-line (string-append "(clojure.core/in-ns '"
+                                           (chez-current-ns) ")")))
+        (let ((as (opt "as")))
+          (when as
+            (ldr-verbose-line (string-append "(clojure.core/alias '" (ldr-print-str as)
+                                             " '" target ")"))))
+        (let ((as-alias (opt "as-alias")))
+          (when as-alias
+            (ldr-verbose-line (string-append "(clojure.core/alias '" (ldr-print-str as-alias)
+                                             " '" target ")"))))
+        (when (or use? (assoc "refer" opts))
+          (ldr-verbose-line
+            (apply string-append "(clojure.core/refer '" target
+                   (append
+                     (apply append
+                            (map (lambda (k)
+                                   (let ((e (assoc k opts)))
+                                     (if e
+                                         (list " :" k " '" (ldr-print-str (cdr e)))
+                                         '())))
+                                 '("exclude" "only" "rename" "refer")))
+                     (list ")")))))))))
+
 ;; ns-with-load-opts interprets the keyword flags clojure.core's load-libs
 ;; collects, once for the whole call: :reload forces the NAMED libs past the
 ;; dedup, :reload-all forces it off for the whole load (so transitively-required
@@ -3730,7 +3846,9 @@
 (set-ns-with-load-opts!
   (lambda (flags k)
     (let ((reload-all? (and (member "reload-all" flags) #t))
-          (verbose? (and (member "verbose" flags) #t)))
+          ;; (or *loading-verbosely* verbose), as load-lib binds it: a require
+          ;; inside a verbose load (its ns form's) reports too
+          (verbose? (or (ldr-verbose?) (and (member "verbose" flags) #t))))
       (if reload-all?
           (parameterize ((ldr-reload-all? (make-hashtable string-hash string=?))
                          (ldr-verbose? verbose?))

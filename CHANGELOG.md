@@ -43,6 +43,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   walks every instance arm: ~0.65-0.94 µs and 128 B down to ~0.08 µs and 0 B
   (#2175).
 
+- **An array's class checks cost what a String's do.** `(instance?
+  java.io.Serializable bytes)`, `Cloneable` and `Object` on an array, or a miss
+  such as `(instance? java.util.List bytes)`, are answered at the call site as
+  a String's are, ~0.07-0.18 µs down to ~0.02 µs and 0 B. `isa?` from an array
+  class to those three is ~0.19 µs (was ~0.40), and its `.getSuperclass` and
+  `.getInterfaces` (~0.02 and ~0.05 µs, were ~0.10 and ~0.45) are worked out
+  once for every array class instead of per call. `(instance? Object x)` is
+  cached at the call site for any value.
+
 - **`^:const` values are inlined.** As on the JVM, a reference to a `^:const`
   var holding a number, character, string, keyword, boolean or nil compiles to
   the value itself, so `(= CR x)` takes the same typed fast path as `(= 13 x)`
@@ -55,6 +64,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `(aget a i)` on a byte or long array at an in-range index is read in
   `nth`'s array arm instead of through three more calls; a 115-byte scan
   without a `^bytes` hint went from ~2.1x the hinted scan to ~1.25x (#2177).
+
+- **A first run loads as fast as one with the cache off.** On an AOT cache
+  miss, emitting each form's Scheme for the cache took longer than analysing
+  and running it, and that Scheme only serves later runs. A namespace's first
+  miss under a key now writes only the small sidecar files its key needs, and
+  its second miss emits and publishes the artifact, as every miss did before.
+  On a generated 5,216-line project the first run loads in 3.8 s (3.8 s with
+  the cache off, 10.6 s before); the second still takes 10.6 s, and the third
+  is a hit. This covers a fresh checkout, a CI job and every consumer of an
+  edited macro namespace. `JOLT_AOT_TWO_STAGE=0` publishes on the first miss
+  (#2167).
 
 - **Hot code loaded from source runs compiled.** A namespace the AOT cache
   misses runs on Tier-0, the closure interpreter; a fn that gets hot there is
@@ -118,6 +138,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   measures these shapes.
 
 ### Fixed
+
+- **`defmacro` returns its var, `require :verbose` writes what the JVM writes,
+  and a future's `pop-thread-bindings` without a push throws** (#2173).
+  `(defmacro m [] 1)` evaluated to `nil`; it is now `#'user/m`, as `defn` and
+  `def` already were. `:verbose` printed "Loading x from path" to stderr; it
+  now writes clojure.core's `(clojure.core/load "/clojure/walk")` line for
+  each load to `*out*`, followed by the `in-ns`, `alias` and `refer` lines
+  `load-lib` prints for a libspec. A future starts from the conveyed bindings
+  as a floor, as the JVM's cloned frame does, so `@(future
+  (pop-thread-bindings))` throws IllegalStateException "Pop without matching
+  push" instead of quietly popping the caller's frame. So does a pop on an
+  empty binding stack.
+
+- **The AOT cache recompiles a namespace when an environment variable its
+  compile read changes.** A macro that expanded `(System/getenv "MODE")` kept
+  the value from the run that filled the cache, so a later run with another
+  `MODE` loaded the old expansion without a warning (#2178). A
+  `System/getenv` read during a namespace's load is now recorded with the files
+  it read, and its value, set or unset, is part of the cache key for that
+  namespace and every namespace that requires it. `jolt --help` and the README
+  now describe the cache and `JOLT_AOT_CACHE=0`.
+
+- **Arrays are `Cloneable` and `Serializable`.** Every array, of any element
+  type or dimension, now answers `instance?` and `isa?` for
+  `java.io.Serializable` and `java.lang.Cloneable` as on the JVM, and its class
+  reports `java.lang.Object` as its superclass, those two as its interfaces, and
+  all three as its `supers`. They answered false, nil and empty before.
 
 - **A record or type with a lowercase name has the JVM's class name, and that
   name resolves.** `(defrecord exception-record ...)` in `my-app.core` is the

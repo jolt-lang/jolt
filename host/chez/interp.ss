@@ -5820,8 +5820,8 @@
         (let* ((m (t0-meta-fn frame))
                (f (fn-fn frame)))
           (def-var-with-meta! ns nm f m)
-          (mark-macro! ns nm)
-          jolt-nil)))))
+          ;; the var, as defn's is: (defmacro m [] 1) => #'user/m on the JVM.
+          (mark-macro! ns nm))))))
 
 ;; A load-time-value a tier-up may run again: a reify site's layout,
 ;; (jolt.host/reify-site-shape <shape literal>). It is a function of the literal
