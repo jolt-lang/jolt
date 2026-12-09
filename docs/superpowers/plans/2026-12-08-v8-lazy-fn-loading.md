@@ -357,3 +357,7 @@ Repeat Task 6 with default-on versus `JOLT_LAZY_FN=0`, plus Task 7 first-miss/se
 git add host/chez jolt-core/jolt/analyzer.clj jolt-core/jolt/ir.clj test bench CHANGELOG.md
 git commit -m "feat: enable lazy defn loading by default"
 ```
+
+## Final outcome
+
+The implementation shipped the passes/Tier-0-only fallback, not the original validation mode, which was rejected by Task 6's correctness and performance results. Task 8 therefore kept the feature opt-in rather than enabling it by default: the fallback retains an additional 22.516 MiB per 2,000 uncalled generated functions. `JOLT_LAZY_FN=1` opts in, an unset variable stays eager, and `JOLT_LAZY_FN=0` remains the explicit escape hatch.

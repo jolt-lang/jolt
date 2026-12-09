@@ -224,6 +224,37 @@
 (chk "a macro redefinition leaves the load-time result and wrapper intact"
      (and (identical? original-wrapper f) (= 42 (f 41)) (= 1 @macro-runs)))
 
+(defn registry-source-record []
+  (jolt.scheme/eval-string
+    "(let ((r (srcreg-record-for-fqn \"lazy-fn-test/registry-source-f\")))
+       (and r (jolt-vector (vector-ref r 0) (vector-ref r 1))))"))
+(defn registry-source-tier []
+  (jolt.scheme/eval-string
+    "(let* ((v (var-deref \"lazy-fn-test\" \"registry-source-f\"))
+            (s (and (wrapper-procedure? v) (t0-fn-data-spec (wrapper-procedure-data v))))
+            (tier (and s (t0-fn-spec-tier s))))
+       (and tier (jolt-vector (t0-tier-ns tier) (t0-tier-def-name tier))))"))
+(defn registry-source-tiered? []
+  (jolt.scheme/eval-string
+    "(let* ((v (var-deref \"lazy-fn-test\" \"registry-source-f\"))
+            (s (and (wrapper-procedure? v) (t0-fn-data-spec (wrapper-procedure-data v))))
+            (tier (and s (t0-fn-spec-tier s))))
+       (and tier (t0-tier-proc tier) #t))"))
+(defn registry-source-f [x] (inc x))
+(chk "a lazy direct def registers its fully qualified source before its first call"
+     (= ["lazy-fn-test" "registry-source-f"] (registry-source-record)))
+(chk "the source-registry fixture materializes correctly"
+     (= 42 (registry-source-f 41)))
+(chk "lazy materialization retains direct-definition tier metadata"
+     (= ["lazy-fn-test" "registry-source-f"] (registry-source-tier)))
+(chk "a lazy direct def retains its source registration after materialization"
+     (= ["lazy-fn-test" "registry-source-f"] (registry-source-record)))
+(dotimes [_ 1001] (registry-source-f 41))
+(chk "the source-registry fixture tiers up"
+     (true? (registry-source-tiered?)))
+(chk "a lazy direct def retains its source registration after tier-up"
+     (= ["lazy-fn-test" "registry-source-f"] (registry-source-record)))
+
 (def concurrent-runs (atom 0))
 (defmacro concurrent-counted [x]
   (swap! concurrent-runs inc)

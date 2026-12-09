@@ -77,7 +77,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   miss is the only lazy cache path. The default remains eager, and
   `JOLT_LAZY_FN=0` is an explicit eager escape hatch. This is opt-in because
   the retained full-IR representation measured 22.516 MiB per 2,000 uncalled
-  generated functions, with 44/72 µs median first calls on the
+  generated functions, with 44/73 µs median first calls on the
   load-string/REPL paths. The experiment's Phase 0-only timers and host API
   have been removed; the small lazy-created/materialized Tier-0 counters stay
   available for diagnostics (#2167).

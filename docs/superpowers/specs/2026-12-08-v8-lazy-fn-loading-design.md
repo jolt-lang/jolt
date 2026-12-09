@@ -156,3 +156,7 @@ Record validation cost separately from deferred analysis. The design proceeds on
 ## Builder discretion
 
 The builder may choose the concrete summary representation and how to factor existing Tier-0 arity-wrapper construction, provided there is one shared implementation for lazy and eager functions. The builder may also make eligibility more conservative when a semantic interaction is not yet covered. Broadening to nested/capturing functions, changing macro timing, and designing a new AOT lazy-stub format are outside this document.
+
+## Final outcome
+
+The passes/Tier-0-only fallback was selected; the original validation/lazy-analysis mode was rejected by its correctness and performance gates. The fallback remains opt-in with `JOLT_LAZY_FN=1` (unset stays eager and `0` is the explicit escape hatch) because it retains an additional 22.516 MiB per 2,000 uncalled generated functions. No validation mode was shipped, and default enablement was not approved.
