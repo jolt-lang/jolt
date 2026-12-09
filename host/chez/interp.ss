@@ -1980,7 +1980,7 @@
          (self-box (and (not done?) (t0-fn-spec-self-slot fspec) (box #f)))
          (w (make-arity-wrapper-procedure
              (if done? values
-                 (phase0-wrap-fn-proc fspec (t0-make-fn-proc fspec caps self-box)))
+                 (t0-make-fn-proc fspec caps self-box))
              (t0-fn-spec-mask fspec)
              ;; a compiled ^:once instance holds its captures in the compiled
              ;; closure, which lets them go as it runs; the data must not keep them
@@ -2010,7 +2010,7 @@
         (set-wrapper-procedure-procedure! w (t0-tier-proc-for tier w caps))
         (begin
           (set-wrapper-procedure-procedure!
-            w (phase0-wrap-fn-proc fspec (t0-make-fn-proc fspec caps self-box)))
+            w (t0-make-fn-proc fspec caps self-box))
           (when self-box (set-box! self-box w))
           (when tier (t0-track! tier w))))
     w))
@@ -5278,7 +5278,7 @@
               (set-box! rc (cons (vector body-cell pbase n-params) (unbox rc)))))
           (make-t0-arity-spec nf variadic? pbase (unbox max-box) t0-entry-fn)))))
 
-(define (t0-compile-fn* node cctx env)
+(define (t0-compile-fn node cctx env)
   (let* ((free-names (t0-ir-get node t0-kw-free-names))
          (arities (t0-ir-get node t0-kw-arities))
          (fn-name (t0-ir-get node t0-kw-name))
@@ -5527,9 +5527,6 @@
                                  (t0-linfo-once-mask enclosing-li)
                                  (t0-linfo-once-slot enclosing-li)
                                  t0-base-fn))))))
-
-(define (t0-compile-fn node cctx env)
-  (phase0-time 'closure (lambda () (t0-compile-fn* node cctx env))))
 
 (define t0-lazy-mu (make-mutex))
 (define t0-ce-with-lazy-preparation #f)
@@ -6598,7 +6595,7 @@
 ;;   'fold — const-fold alone (dead-branch :load-time-value elimination)
 ;;   'all  — const-fold + numeric/annotate (numeric/array kind source + consumer)
 ;; Returns `t0-punt` if a required pass var is missing.
-(define (t0-prepare-ir* node pass-mode)
+(define (t0-prepare-ir node pass-mode)
   (cond
     ((not pass-mode) node)
     ((eq? pass-mode 'fold)
@@ -6609,9 +6606,6 @@
      (if (and (procedure? t0-const-fold-fn) (procedure? t0-numeric-annotate-fn))
          (t0-numeric-annotate-fn (t0-const-fold-fn node))
          t0-punt))))
-
-(define (t0-prepare-ir node pass-mode)
-  (phase0-time 'passes (lambda () (t0-prepare-ir* node pass-mode))))
 
 (define (t0-lazy-preparation)
   (or t0-ce-with-lazy-preparation
@@ -6690,7 +6684,7 @@
 ;; Returns either a zero-arg thunk (executed by compile-eval.ss's `ce-run-thunk`)
 ;; or `t0-punt` to fall back to the native compiler pipeline. `form` and `outer`
 ;; are forwarded for later trace/profile pellets.
-(define (jolt-tier0-try-eval* node ctx ns armed form outer)
+(define (jolt-tier0-try-eval node ctx ns armed form outer)
   (if (not (t0-enabled?))
       t0-punt
       (let ((reason (t0-mode-punt-reason)))
@@ -6768,7 +6762,3 @@
                                                   (image-register-fn-class! (car p) (cdr p)))
                                                 (t0-loop (fx+ i 1))))
                                             (run-body)))))))))))))))))
-
-(define (jolt-tier0-try-eval node ctx ns armed form outer)
-  (phase0-time 'tier0
-               (lambda () (jolt-tier0-try-eval* node ctx ns armed form outer))))

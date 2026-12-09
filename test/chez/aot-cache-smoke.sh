@@ -1600,35 +1600,45 @@ lazy_aot="$tmp/lazy-aot"; mkdir -p "$lazy_aot/src/lazy_aot"
 printf '{:paths ["src"]}\n' > "$lazy_aot/deps.edn"
 cat > "$lazy_aot/src/lazy_aot/core.clj" <<'CLJ'
 (ns lazy-aot.core)
-(defmacro retained [x] x)
+(def expansion-count (atom 0))
+(defmacro retained [x] (swap! expansion-count inc) x)
 (defn answer [] (retained 42))
 CLJ
 lazy_aot_run() {  # $1: cache dir; $2: JOLT_LAZY_FN value
   env JOLT_AOT_CACHE=1 JOLT_AOT_ASYNC=0 JOLT_AOT_TWO_STAGE=0 \
     JOLT_CACHE_DIR="$1" JOLT_LAZY_FN="$2" JOLT_QUIET=1 JOLT_DEBUG=1 \
-    "$jolt" -e "(require 'jolt.deps) (jolt.deps/add-deps {:deps {'lazy-aot/lazy-aot {:local/root \"$lazy_aot\"}}}) (require 'lazy-aot.core) (println (lazy-aot.core/answer))" 2>&1
+    "$jolt" -e "(require 'jolt.deps) (jolt.deps/add-deps {:deps {'lazy-aot/lazy-aot {:local/root \"$lazy_aot\"}}}) (require 'lazy-aot.core) (println (lazy-aot.core/answer)) (println \"EXPANSIONS\" @lazy-aot.core/expansion-count)" 2>&1
 }
-lazy_aot_ref="$(lazy_aot_run "$lazy_aot/cache" 0 || true)"
+lazy_aot_ref_status=0
+lazy_aot_ref="$(lazy_aot_run "$lazy_aot/cache" 0)" || lazy_aot_ref_status=$?
 cp -R "$lazy_aot/cache" "$lazy_aot/ref-snapshot"
 rm -rf "$lazy_aot/cache"
-lazy_aot_cold="$(lazy_aot_run "$lazy_aot/cache" 1 || true)"
-lazy_aot_warm="$(lazy_aot_run "$lazy_aot/cache" 1 || true)"
+lazy_aot_cold_status=0
+lazy_aot_cold="$(lazy_aot_run "$lazy_aot/cache" 1)" || lazy_aot_cold_status=$?
+lazy_aot_warm_status=0
+lazy_aot_warm="$(lazy_aot_run "$lazy_aot/cache" 1)" || lazy_aot_warm_status=$?
 ( cd "$lazy_aot/ref-snapshot" && find . -type f \( -name '*.scm' -o -name '*.so' \) | sort ) > "$lazy_aot/ref-files"
 ( cd "$lazy_aot/cache" && find . -type f \( -name '*.scm' -o -name '*.so' \) | sort ) > "$lazy_aot/lazy-files"
 lazy_aot_same=1
 while IFS= read -r artifact; do
   cmp -s "$lazy_aot/ref-snapshot/$artifact" "$lazy_aot/cache/$artifact" || lazy_aot_same=0
 done < "$lazy_aot/ref-files"
-if printf '%s\n' "$lazy_aot_ref" | grep -q '^42$' \
+if [ "$lazy_aot_ref_status" -eq 0 ] \
+   && [ "$lazy_aot_cold_status" -eq 0 ] \
+   && [ "$lazy_aot_warm_status" -eq 0 ] \
+   && printf '%s\n' "$lazy_aot_ref" | grep -q '^42$' \
    && printf '%s\n' "$lazy_aot_cold" | grep -q '^42$' \
    && printf '%s\n' "$lazy_aot_warm" | grep -q '^42$' \
+   && printf '%s\n' "$lazy_aot_ref" | grep -q '^EXPANSIONS 1$' \
+   && printf '%s\n' "$lazy_aot_cold" | grep -q '^EXPANSIONS 1$' \
+   && printf '%s\n' "$lazy_aot_warm" | grep -q '^EXPANSIONS 0$' \
    && printf '%s\n' "$lazy_aot_warm" | grep -q 'hit lazy-aot.core' \
    && [ -s "$lazy_aot/ref-files" ] \
    && cmp -s "$lazy_aot/ref-files" "$lazy_aot/lazy-files" \
    && [ "$lazy_aot_same" -eq 1 ]; then
-  echo "PASS: (lazy-aot) opt-in single-stage miss publishes the unmodified path's artifacts"; pass=$((pass+1)); : > "$errlog"
+  echo "PASS: (lazy-aot) opt-in single-stage miss expands once and publishes the unmodified path's artifacts"; pass=$((pass+1)); : > "$errlog"
 else
-  echo "FAIL: (lazy-aot) identical=$lazy_aot_same ref=$(printf '%s\n' "$lazy_aot_ref" | tail -1) cold=$(printf '%s\n' "$lazy_aot_cold" | tail -1) warm=$(printf '%s\n' "$lazy_aot_warm" | tail -1)"
+  echo "FAIL: (lazy-aot) statuses=$lazy_aot_ref_status/$lazy_aot_cold_status/$lazy_aot_warm_status identical=$lazy_aot_same ref=$(printf '%s\n' "$lazy_aot_ref" | tail -1) cold=$(printf '%s\n' "$lazy_aot_cold" | tail -1) warm=$(printf '%s\n' "$lazy_aot_warm" | tail -1)"
   fails=$((fails+1)); show_stderr
 fi
 

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Load-only Phase 0 measurement for lazy fn-body analysis (#2167).
+# Load-only measurement for lazy fn loading (#2167).
 set -eu
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -30,12 +30,10 @@ case "$corpus" in
   *) echo "usage: $0 [bench|sci]" >&2; exit 2 ;;
 esac
 
-expr="(when-let [reset (resolve 'jolt.host/phase0-reset!)] (reset))
-(def phase0-t0 (System/nanoTime))
+expr="(def phase0-t0 (System/nanoTime))
 $requires
 (def phase0-t1 (System/nanoTime))
 (printf \"PHASE0-LOAD corpus=$corpus seconds=%.6f\\n\" (/ (- phase0-t1 phase0-t0) 1e9))
-(when-let [report (resolve 'jolt.analyzer/phase0-report)] (report))
 (def phase0-checksum $checksum)
 (printf \"PHASE0-CHK corpus=$corpus checksum=%s\\n\" phase0-checksum)"
 

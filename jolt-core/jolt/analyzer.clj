@@ -554,12 +554,6 @@
          (not (same-objx? items))
          (not (and (map? pm) (or (:jolt/objx pm) (:jolt/same-objx pm)))))))
 
-(def ^:private phase0? (jolt.host/getenv "JOLT_PHASE0"))
-(defn- analyze-fn-full [ctx form items env]
-  (if phase0?
-    (jolt.host/phase0-track-fn (fn [] (analyze-fn* ctx form items env)))
-    (analyze-fn* ctx form items env)))
-
 (defn- lazy-fn-body? [node]
   ;; A load-time value must still be initialized as the definition loads. Leave
   ;; the whole fn on ordinary eager Tier-0 rather than moving that work to a call.
@@ -568,14 +562,10 @@
          (fn [eligible child] (and eligible (lazy-fn-body? child))) true node)))
 
 (defn- analyze-fn [ctx form items env]
-  (let [node (analyze-fn-full ctx form items env)]
+  (let [node (analyze-fn* ctx form items env)]
     (if (and (lazy-fn-candidate? ctx form items env) (lazy-fn-body? node))
       {:op :lazy-fn :fn node}
       node)))
-
-(defn phase0-report []
-  (println (str "PHASE0-STATS "
-                (into (sorted-map) (into {} (jolt.host/phase0-stats))))))
 
 
 ;; Fold one try clause into {:body :catches :finally :finally?}.

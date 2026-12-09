@@ -69,6 +69,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   edited macro namespace. `JOLT_AOT_TWO_STAGE=0` publishes on the first miss
   (#2167).
 
+- **Lazy fn loading is available as an opt-in.** With `JOLT_LAZY_FN=1`, an
+  eligible ordinary top-level `defn` still receives full IR analysis as it
+  loads, but defers optimization passes and Tier-0 closure construction until
+  its first call. Load-time-value/`reify` bodies, unsupported Tier-0 bodies,
+  whole-program builds, and emitting AOT passes stay eager; a two-stage first
+  miss is the only lazy cache path. The default remains eager, and
+  `JOLT_LAZY_FN=0` is an explicit eager escape hatch. This is opt-in because
+  the retained full-IR representation measured 22.516 MiB per 2,000 uncalled
+  generated functions, with 44/72 µs median first calls on the
+  load-string/REPL paths. The experiment's Phase 0-only timers and host API
+  have been removed; the small lazy-created/materialized Tier-0 counters stay
+  available for diagnostics (#2167).
+
 - **Hot code loaded from source runs compiled.** A namespace the AOT cache
   misses runs on Tier-0, the closure interpreter; a fn that gets hot there is
   now compiled and swapped in whatever it captures (closures, `letfn`

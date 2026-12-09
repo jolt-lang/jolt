@@ -575,145 +575,6 @@
 (define hc-expansion-log (make-thread-parameter #f))
 (define hc-expansion-replay (make-thread-parameter #f))
 
-;; Opt-in direct CPU counters for the lazy-fn-body feasibility measurement (#2167).
-(define phase0-enabled? (and (getenv "JOLT_PHASE0") #t))
-(define phase0-fn-depth (make-thread-parameter 0))
-(define phase0-closure-depth (make-thread-parameter 0))
-(define phase0-analysis-nanos 0)
-(define phase0-analysis-count 0)
-(define phase0-fn-nanos 0)
-(define phase0-fn-count 0)
-(define phase0-outer-fn-nanos 0)
-(define phase0-outer-fn-count 0)
-(define phase0-macro-nanos 0)
-(define phase0-macro-count 0)
-(define phase0-macro-in-fn-nanos 0)
-(define phase0-resolve-nanos 0)
-(define phase0-resolve-count 0)
-(define phase0-resolve-in-fn-nanos 0)
-(define phase0-tier0-nanos 0)
-(define phase0-tier0-count 0)
-(define phase0-passes-nanos 0)
-(define phase0-passes-count 0)
-(define phase0-closure-nanos 0)
-(define phase0-closure-count 0)
-(define phase0-fn-calls 0)
-(define phase0-fn-sites-called 0)
-(define phase0-called-sites (make-eq-hashtable))
-
-(define (phase0-record! kind dt outer?)
-  (case kind
-    ((macro)
-     (set! phase0-macro-nanos (+ phase0-macro-nanos dt))
-     (set! phase0-macro-count (+ phase0-macro-count 1))
-     (when (fx>? (phase0-fn-depth) 0)
-       (set! phase0-macro-in-fn-nanos (+ phase0-macro-in-fn-nanos dt))))
-    ((resolve)
-     (set! phase0-resolve-nanos (+ phase0-resolve-nanos dt))
-     (set! phase0-resolve-count (+ phase0-resolve-count 1))
-     (when (fx>? (phase0-fn-depth) 0)
-       (set! phase0-resolve-in-fn-nanos (+ phase0-resolve-in-fn-nanos dt))))
-    ((tier0)
-     (set! phase0-tier0-nanos (+ phase0-tier0-nanos dt))
-     (set! phase0-tier0-count (+ phase0-tier0-count 1)))
-    ((passes)
-     (set! phase0-passes-nanos (+ phase0-passes-nanos dt))
-     (set! phase0-passes-count (+ phase0-passes-count 1)))
-    ((closure)
-     (when outer?
-       (set! phase0-closure-nanos (+ phase0-closure-nanos dt))
-       (set! phase0-closure-count (+ phase0-closure-count 1))))))
-
-(define (phase0-time kind thunk)
-  (if (not phase0-enabled?)
-      (thunk)
-      (let* ((closure? (eq? kind 'closure))
-             (outer? (or (not closure?) (fxzero? (phase0-closure-depth))))
-             (start (sa-thread-cpu-nanos)))
-        (let ((v (if closure?
-                     (parameterize ((phase0-closure-depth (+ (phase0-closure-depth) 1)))
-                       (thunk))
-                     (thunk))))
-          (phase0-record! kind (- (sa-thread-cpu-nanos) start) outer?)
-          v))))
-
-(define (phase0-track-fn thunk)
-  (if (not phase0-enabled?)
-      (thunk)
-      (let ((start (sa-thread-cpu-nanos))
-            (outer? (fxzero? (phase0-fn-depth))))
-        (parameterize ((phase0-fn-depth (+ (phase0-fn-depth) 1)))
-          (let ((v (thunk)))
-            (let ((dt (- (sa-thread-cpu-nanos) start)))
-              (set! phase0-fn-nanos (+ phase0-fn-nanos dt))
-              (set! phase0-fn-count (+ phase0-fn-count 1))
-              (when outer?
-                (set! phase0-outer-fn-nanos (+ phase0-outer-fn-nanos dt))
-                (set! phase0-outer-fn-count (+ phase0-outer-fn-count 1))))
-            v)))))
-
-(define (phase0-mark-call! site)
-  (set! phase0-fn-calls (+ phase0-fn-calls 1))
-  (unless (hashtable-ref phase0-called-sites site #f)
-    (hashtable-set! phase0-called-sites site #t)
-    (set! phase0-fn-sites-called (+ phase0-fn-sites-called 1))))
-
-(define (phase0-wrap-fn-proc site proc)
-  (if (not phase0-enabled?)
-      proc
-      (lambda args
-        (phase0-mark-call! site)
-        (apply proc args))))
-
-(define (phase0-reset!)
-  (set! phase0-analysis-nanos 0)
-  (set! phase0-analysis-count 0)
-  (set! phase0-fn-nanos 0)
-  (set! phase0-fn-count 0)
-  (set! phase0-outer-fn-nanos 0)
-  (set! phase0-outer-fn-count 0)
-  (set! phase0-macro-nanos 0)
-  (set! phase0-macro-count 0)
-  (set! phase0-macro-in-fn-nanos 0)
-  (set! phase0-resolve-nanos 0)
-  (set! phase0-resolve-count 0)
-  (set! phase0-resolve-in-fn-nanos 0)
-  (set! phase0-tier0-nanos 0)
-  (set! phase0-tier0-count 0)
-  (set! phase0-passes-nanos 0)
-  (set! phase0-passes-count 0)
-  (set! phase0-closure-nanos 0)
-  (set! phase0-closure-count 0)
-  (set! phase0-fn-calls 0)
-  (set! phase0-fn-sites-called 0)
-  (hashtable-clear! phase0-called-sites)
-  jolt-nil)
-
-(define (phase0-stat name value)
-  (jolt-vector (keyword #f name) value))
-(define (phase0-stats)
-  (jolt-vector
-    (phase0-stat "analysis-nanos" phase0-analysis-nanos)
-    (phase0-stat "analysis-count" phase0-analysis-count)
-    (phase0-stat "fn-nanos" phase0-fn-nanos)
-    (phase0-stat "fn-count" phase0-fn-count)
-    (phase0-stat "outer-fn-nanos" phase0-outer-fn-nanos)
-    (phase0-stat "outer-fn-count" phase0-outer-fn-count)
-    (phase0-stat "macro-nanos" phase0-macro-nanos)
-    (phase0-stat "macro-count" phase0-macro-count)
-    (phase0-stat "macro-in-fn-nanos" phase0-macro-in-fn-nanos)
-    (phase0-stat "resolve-nanos" phase0-resolve-nanos)
-    (phase0-stat "resolve-count" phase0-resolve-count)
-    (phase0-stat "resolve-in-fn-nanos" phase0-resolve-in-fn-nanos)
-    (phase0-stat "tier0-nanos" phase0-tier0-nanos)
-    (phase0-stat "tier0-count" phase0-tier0-count)
-    (phase0-stat "passes-nanos" phase0-passes-nanos)
-    (phase0-stat "passes-count" phase0-passes-count)
-    (phase0-stat "closure-nanos" phase0-closure-nanos)
-    (phase0-stat "closure-count" phase0-closure-count)
-    (phase0-stat "fn-calls" phase0-fn-calls)
-    (phase0-stat "fn-sites-called" phase0-fn-sites-called)))
-
 (define (hc-expand-1 ctx form . maybe-env)
   (let* ((replay (hc-expansion-replay))
          (again (and replay (hashtable-ref replay form #f))))
@@ -732,7 +593,7 @@
 ;; reference's hands back the expander's value untouched, so (meta
 ;; (macroexpand-1 '(when x y))) is nil there -- the position the compiler gives
 ;; an expansion comes from its LINE, not from the form.
-(define (hc-expand-1-raw* ctx form . maybe-env)
+(define (hc-expand-1-raw ctx form . maybe-env)
   ;; Normalize the WHOLE call form once, then take both the arguments and &form
   ;; out of the result. Walking each argument separately left &form holding the
   ;; raw shapes — a macro reading (nth &form 1) rather than its parameter still
@@ -758,9 +619,6 @@
                (not (proc-accepts? expander (fx+ 2 (length args)))))
       (jolt-arity-error-name (jolt-proc-arity-name expander) (length args)))
     (apply jolt-invoke expander (hc-form-sans-file nform) amp-env args)))
-
-(define (hc-expand-1-raw ctx form . maybe-env)
-  (phase0-time 'macro (lambda () (apply hc-expand-1-raw* ctx form maybe-env))))
 
 ;; Classify a global (non-local) symbol reference against the var registry:
 ;;   {:kind :var :ns NS :name NAME}   — a defined var (compile ns / clojure.core)
@@ -930,7 +788,7 @@
        (let ((c (if (hashtable-ref chez-deftype-tag-set nm #f) nm (jch-registered-name nm))))
          (and c (hashtable-ref chez-deftype-tag-set c #f) c))))
 
-(define (hc-resolve-global* ctx sym)
+(define (hc-resolve-global ctx sym)
   (let* ((nm (symbol-t-name sym))
          (cell (hc-resolve-cell ctx sym)))
     (if (and cell (var-cell-defined? cell))
@@ -980,9 +838,6 @@
                 (chez-deftype-simple->tag nm))
            => (lambda (dtag) (jolt-hash-map hc-kw-kind hc-kw-class hc-kw-name dtag)))
           (else (jolt-hash-map hc-kw-kind hc-kw-unresolved hc-kw-name nm))))))
-
-(define (hc-resolve-global ctx sym)
-  (phase0-time 'resolve (lambda () (hc-resolve-global* ctx sym))))
 
 ;; Every unqualified var name resolvable from the compile ns — the current ns's
 ;; own interns plus clojure.core's publics (referred into every namespace). The
@@ -1731,10 +1586,7 @@
   (def-var! "jolt.host" "var-redefined?" hc-var-redefined?)
   (def-var! "jolt.host" "seed-callable?" hc-seed-callable?)
   (def-var! "jolt.host" "protocol-call-key" hc-protocol-call-key)
-  (def-var! "jolt.host" "mark-spliced!" hc-mark-spliced!)
-  (def-var! "jolt.host" "phase0-track-fn" phase0-track-fn)
-  (def-var! "jolt.host" "phase0-stats" phase0-stats)
-  (def-var! "jolt.host" "phase0-reset!" phase0-reset!))
+  (def-var! "jolt.host" "mark-spliced!" hc-mark-spliced!))
 
 (hc-install!)
 

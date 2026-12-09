@@ -125,7 +125,11 @@
           (= "Unable to resolve symbol: missing-lazy-forward in this context"
              (ex-message forward-error))))
 
-(load-string "(ns lazy-shadow-test) (defn f [] (get {:a 1} :a)) (defn get [url opts] [:shadow url opts])")
+(def shadow-warning (java.io.StringWriter.))
+(binding [*err* shadow-warning]
+  (load-string "(ns lazy-shadow-test) (defn f [] (get {:a 1} :a)) (defn get [url opts] [:shadow url opts])"))
+(chk "the intentional shadowing warning is captured"
+     (= 1 (count (re-seq #"WARNING: get already refers to:" (str shadow-warning)))))
 (chk "retained IR preserves load-time symbol resolution"
      (= 1 (lazy-shadow-test/f)))
 (dotimes [_ 1001] (lazy-shadow-test/f))
@@ -187,9 +191,25 @@
 (chk "eager compiled fallback expands the body macro exactly once"
      (= 1 @lazy-host-runs))
 
+(def reify-analysis
+  (:init (analyze-top '(defn lazy-reify-analysis []
+                         (reify Object (toString [_] "ok"))))))
+(chk "a load-time-value body is not eligible for lazy loading"
+     (and (= :fn (:op reify-analysis))
+          (letfn [(has-ltv? [node]
+                    (or (= :load-time-value (:op node))
+                        (jolt.ir/reduce-ir-children
+                          (fn [found child] (or found (has-ltv? child)))
+                          false node)))]
+            (has-ltv? reify-analysis))))
+(jolt.scheme/eval-string "(t0-stats-reset!)")
 (defn lazy-reify-f [] (reify Object (toString [_] "ok")))
-(chk "a load-time reify layout stays on ordinary eager Tier-0"
-     (= "ok" (str (lazy-reify-f))))
+(def reify-tier0-stats
+  (jolt.scheme/eval-string
+    "(let ((s (jolt-tier0-stats))) (jolt-vector (cdr (assq 'lazy-created s)) (cdr (assq 'lazy-materialized s)) (cdr (assq 'punted s))))"))
+(chk "a load-time reify layout executes on ordinary eager Tier-0"
+     (and (= "ok" (str (lazy-reify-f)))
+          (= [0 0 0] reify-tier0-stats)))
 
 (def original-multi-wrapper multi-f)
 (def tiered-before
@@ -238,11 +258,14 @@
 
 (def bad-error
   (try
-    (load-string "(ns lazy-bad-test)\n(defn bad [x] (+ 1 (recur 0)))")
+    (jolt.host/load-string "(ns lazy-bad-test)\n(defn bad [x] (+ 1 (recur 0)))"
+                           "lazy-bad-test.clj")
     nil
     (catch Throwable e e)))
 (chk "full lazy analysis rejects a non-tail recur at load"
      (= :analyze/invalid-recur (:jolt.error/kind (ex-data bad-error))))
+(chk "the load-time analysis error retains its original source file"
+     (= "lazy-bad-test.clj" (:jolt.error/file (ex-data bad-error))))
 (chk "the load-time analysis error retains its original line"
      (= 2 (:jolt.error/line (ex-data bad-error))))
 

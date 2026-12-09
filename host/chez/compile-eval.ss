@@ -894,7 +894,7 @@
             (and (pvec? k) k)))))))
 
 (define (ce-analyze-runtime ctx form lazy?)
-  ((sa-baked-global 'jolt-with-thread-bindings)
+  (jolt-with-thread-bindings
    (jolt-hash-map (var-cell-lookup "jolt.analyzer" "*lazy-fn-analysis*")
                   (and lazy? (lazy-fn-enabled?) (not (jolt-aot-tier0-tee)) #t))
    (lambda () (jolt-ce-analyze ctx form))))
@@ -908,17 +908,7 @@
     (values node ctx)))
 
 (define (ce-analyze-form form ns armed . lazy)
-  (let ((lazy? (and (pair? lazy) (car lazy))))
-    (if (not phase0-enabled?)
-        (ce-analyze-form* form ns armed lazy?)
-        (let ((start (sa-thread-cpu-nanos)))
-          (call-with-values
-            (lambda () (ce-analyze-form* form ns armed lazy?))
-            (lambda (node ctx)
-              (set! phase0-analysis-nanos
-                    (+ phase0-analysis-nanos (- (sa-thread-cpu-nanos) start)))
-              (set! phase0-analysis-count (+ phase0-analysis-count 1))
-              (values node ctx)))))))
+  (ce-analyze-form* form ns armed (and (pair? lazy) (car lazy))))
 
 (define (jolt-analyze-emit-form form ns)
   (let* ((slot (ce-preanalyzed))

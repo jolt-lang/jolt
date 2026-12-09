@@ -39,13 +39,14 @@ cat > "$tmp/proj/q.clj" <<'EOF'
 (println (probe.user/via) (probe.plain/runtime))
 EOF
 
-# JOLT_AOT_ASYNC=0: the miss compiles in-process, so the next run is a hit
-# rather than racing a detached worker. $1 is PROBE, "-" for unset.
+# JOLT_AOT_TWO_STAGE=0 publishes on the first miss, and JOLT_AOT_ASYNC=0 compiles
+# in-process, so the next run is a hit rather than waiting for another miss or a
+# detached worker. $1 is PROBE, "-" for unset.
 jolt_with() {
   probe="$1"; shift
   (cd "$tmp/proj"
    if [ "$probe" = "-" ]; then unset PROBE; else PROBE="$probe"; export PROBE; fi
-   JOLT_AOT_CACHE=1 JOLT_AOT_ASYNC=0 JOLT_CACHE_DIR="$cache" JOLT_QUIET=1 \
+   JOLT_AOT_CACHE=1 JOLT_AOT_TWO_STAGE=0 JOLT_AOT_ASYNC=0 JOLT_CACHE_DIR="$cache" JOLT_QUIET=1 \
      "$@" "$jolt" q.clj)
 }
 run() { jolt_with "$1" env 2>&1 || true; }

@@ -109,5 +109,25 @@ else
   echo "FAIL: (e) out=$out so=$(count so) t0=$(count t0) lazy=$(created)/$(materialized)"; fails=$((fails+1))
 fi
 
+# (f) the rollout default stays eager independently of the caller's environment
+rm -rf "$cache"; mkdir -p "$cache"
+out="$(cd "$tmp/proj" && unset JOLT_LAZY_FN && JOLT_AOT_ASYNC=0 JOLT_CACHE_DIR="$cache" \
+         JOLT_QUIET=1 "$jolt" -e "$expr" 2>/dev/null || true)"
+if [ "$(answer)" = 63 ] && [ "$(created)/$(materialized)" = 0/0 ]; then
+  ok "(f) an ordinary default run creates no lazy sites"
+else
+  echo "FAIL: (f) out=$out lazy=$(created)/$(materialized)"; fails=$((fails+1))
+fi
+
+# (g) the explicit eager escape hatch also wins over an inherited opt-in
+rm -rf "$cache"; mkdir -p "$cache"
+out="$(cd "$tmp/proj" && JOLT_LAZY_FN=0 JOLT_AOT_ASYNC=0 JOLT_CACHE_DIR="$cache" \
+         JOLT_QUIET=1 "$jolt" -e "$expr" 2>/dev/null || true)"
+if [ "$(answer)" = 63 ] && [ "$(created)/$(materialized)" = 0/0 ]; then
+  ok "(g) JOLT_LAZY_FN=0 keeps every definition eager"
+else
+  echo "FAIL: (g) out=$out lazy=$(created)/$(materialized)"; fails=$((fails+1))
+fi
+
 echo "aot-two-stage smoke: $pass passed, $fails failed"
 [ "$fails" = 0 ]
