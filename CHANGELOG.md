@@ -132,6 +132,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`SQLException` chains.** `setNextException` appends at the end of the
+  chain and `getNextException` reads it back, as on the JDK. `getNextException`
+  always answered nil and `setNextException` was missing, so code that walks a
+  driver error's chain (a lost connection with the lock error behind it) saw
+  only the first link.
+
 - **`defmacro` returns its var, `require :verbose` writes what the JVM writes,
   and a future's `pop-thread-bindings` without a push throws** (#2173).
   `(defmacro m [] 1)` evaluated to `nil`; it is now `#'user/m`, as `defn` and

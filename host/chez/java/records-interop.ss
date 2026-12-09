@@ -1294,6 +1294,30 @@
                    (throwable-detail-default name obj)))))
            (else (loop (cdr cs)))))))
 
+;; SQLException.getNextException: the detail vector's fourth slot, nil when
+;; nothing was chained (or the exception has no detail vector).
+(define (sql-exception-next obj)
+  (let ((d (and (jolt-ex-info-record? obj) (jolt-ex-info-record-error-offset obj))))
+    (if (and (vector? d) (fx>= (vector-length d) 4) (vector-ref d 3))
+        (vector-ref d 3)
+        jolt-nil)))
+;; SQLException.setNextException adds ex at the end of the chain, as the JDK
+;; does. An exception raised without a detail vector gets one, with the
+;; defaults its accessors answered (no SQLState, vendor code 0).
+(define (sql-exception-append-next! obj ex)
+  (let loop ((cur obj))
+    (let ((n (sql-exception-next cur)))
+      (if (jolt-nil? n)
+          (let ((d (jolt-ex-info-record-error-offset cur)))
+            (cond ((and (vector? d) (fx>= (vector-length d) 4)) (vector-set! d 3 ex))
+                  ((vector? d)
+                   (let ((v (make-vector 4 jolt-nil)))
+                     (do ((i 0 (fx+ i 1))) ((fx= i (vector-length d))) (vector-set! v i (vector-ref d i)))
+                     (vector-set! v 3 ex)
+                     (jolt-ex-info-record-error-offset-set! cur v)))
+                  (else (jolt-ex-info-record-error-offset-set! cur (vector jolt-nil 0 jolt-nil ex)))))
+          (loop n)))))
+
 (define (throwable-method obj name args)
   (cond
     ((or (string=? name "getMessage") (string=? name "getLocalizedMessage"))
@@ -1306,8 +1330,14 @@
      (list (jolt-ex-info-record-data obj)))
     ((and (string=? name "initCause") (pair? args) (null? (cdr args)))
      (list (throwable-init-cause! obj (car args))))
-    ;; java.sql.SQLException chaining — jolt throwables don't chain.
-    ((string=? name "getNextException") (list jolt-nil))
+    ;; java.sql.SQLException chaining: the next exception is the detail
+    ;; vector's fourth slot (host-static-classes.ss make-sql-exc-ctor).
+    ((string=? name "getNextException") (list (sql-exception-next obj)))
+    ((and (string=? name "setNextException") (pair? args) (null? (cdr args))
+          (jolt-ex-info-record? obj)
+          (exception-isa? (jolt-ex-info-record-class-name obj) "java.sql.SQLException"))
+     (sql-exception-append-next! obj (car args))
+     (list jolt-nil))
     ;; java.text.ParseException.getErrorOffset — the int its ctor stashed.
     ((string=? name "getErrorOffset")
      (list (if (and (jolt-ex-info-record? obj) (fixnum? (jolt-ex-info-record-error-offset obj)))

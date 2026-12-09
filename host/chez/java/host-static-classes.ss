@@ -2871,7 +2871,7 @@
 ;; keeps a copy of them, as the JDK does. A ctor given only a cause takes the
 ;; cause's toString as its message. The detail vector is what
 ;; throwable-detail-accessors (records-interop.ss) reads: SQLState, vendor
-;; code, counts.
+;; code, counts; then the next exception setNextException chains on.
 (define (make-sql-exc-ctor canonical)
   (let ((batch? (jch-isa? canonical "java.sql.BatchUpdateException")))
     (lambda args
@@ -2900,7 +2900,8 @@
           (jolt-ex-info-record-error-offset-set! t
             (vector state code (if counts
                                    (make-jolt-array (ja-copy counts) (jolt-array-kind counts))
-                                   jolt-nil)))
+                                   jolt-nil)
+                    jolt-nil))
           t)))))
 ;; getUpdateCounts hands out a copy of the stored counts each call, and
 ;; getLargeUpdateCounts the same counts widened to a long[].
