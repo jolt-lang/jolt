@@ -151,6 +151,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`(.findInternedVar ns sym)` answers.** It threw "No matching method".
+  It now returns the var the namespace interns under the symbol, a declared
+  one included, and nil for a referred var, a class or a qualified symbol, as
+  on the JVM.
+
 - **`(String. int[] offset count)` builds a string from code points.** It
   rendered the array as `"[I@…"`. It now takes the code points in the range,
   throws IllegalArgumentException naming an element outside 0..0x10FFFF and
