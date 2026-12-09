@@ -40,7 +40,7 @@
                      emit-devirt-call emit-fl-aget emit-fl-aset
                      emit-host-static-call emit-numeric emit-pic-call
                      emit-rec-type-check emit-record-ctor emit-seed-callable-invoke
-                     ifn-kind lookup-restore native-op node-inline-chain ordered-call
+                     ifn-kind lookup-restore native-op node-inline-chain ordered-call host-call-order?
                      plain-call record-ctor-shape site-literal site-restore
                      sited-tail-call stdlib-var? struct-field-index kw-site-head]]
             [jolt.backend-scheme.literals :as literals :refer [emit-const]]
@@ -1451,19 +1451,8 @@
       ;; non-tail call restores the slot like any other
       ;; (returning-call?) -- unless the receiver is proven a
       ;; string, keyword or string builder, a host method.
-      ;; Clojure evaluates the target, then each arg, left to right, and a
-      ;; hinted arg is cast as soon as it is evaluated; Chez applies operands
-      ;; in no fixed order (right to left at optimize-level 3), so
-      ;; (.put m (f) (g)) ran (g) first. :order? asks cast-call to bind the
-      ;; target and each cast arg in sequence when that order is observable.
-      (let [operands (cons (:target node) (:args node))
-            casts? (some (fn [p] (and p (not= p "java.lang.Object"))) (:arg-casts node))
-            ;; through the vars: both are private to calls, and the seed
-            ;; minting this file links against the previous seed's calls
-            order? (or (#'jolt.backend-scheme.calls/needs-order? operands)
-                       (and casts? (some (fn [n] (not (#'jolt.backend-scheme.calls/side-effect-free? n)))
-                                         operands)))
-            call (host-call-emit emit (if order? (assoc node :order? true) node))]
+      ;; operands bound in source order when that shows (host-call-order?)
+      (let [call (host-call-emit emit (cond-> node (host-call-order? node) (assoc :order? true)))]
         (note-tail-call! tail?)
         (if (and (trace-frames?) (not tail?)
                  (not (contains? #{:str :kw :sb :sbuf} (:target-type node))))
