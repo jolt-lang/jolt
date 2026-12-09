@@ -25,6 +25,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- **An `instance?` miss stays cheap once a library registers an instance
+  check.** Loading `jolt.socket`, `jolt.time` or core.async registers a library
+  instance check, and every `instance?` miss then called into it and skipped
+  the call site's cache: `(instance? String 1)` cost ~0.4 µs and 32 B instead
+  of ~0.01 µs. A library can't make a number, string, collection, seq, array or
+  bare `Object` an instance of its classes, so those are no longer handed to
+  library checks, and the site caches their answer again. Arrays and a bare
+  `(Object.)` now also have a per-kind memo key, so a miss on one no longer
+  walks every instance arm: ~0.65-0.94 µs and 128 B down to ~0.08 µs and 0 B
+  (#2175).
+
+- **An array's class checks cost what a String's do.** `(instance?
+  java.io.Serializable bytes)`, `Cloneable` and `Object` on an array, or a miss
+  such as `(instance? java.util.List bytes)`, are answered at the call site as
+  a String's are, ~0.07-0.18 µs down to ~0.02 µs and 0 B. `isa?` from an array
+  class to those three is ~0.19 µs (was ~0.40), and its `.getSuperclass` and
+  `.getInterfaces` (~0.02 and ~0.05 µs, were ~0.10 and ~0.45) are worked out
+  once for every array class instead of per call. `(instance? Object x)` is
+  cached at the call site for any value.
+
+- **`^:const` values are inlined.** As on the JVM, a reference to a `^:const`
+  var holding a number, character, string, keyword, boolean or nil compiles to
+  the value itself, so `(= CR x)` takes the same typed fast path as `(= 13 x)`
+  (a byte scan was ~25% slower). Altering such a var's root, or binding a
+  dynamic one, no longer reaches code compiled before, matching the JVM. A namespace holding one
+  counts as compile-time relevant to the AOT cache, so its consumers recompile
+  when the value changes (#2176).
+
+- **`aget` on an unhinted array is about twice as fast.** An untyped
+  `(aget a i)` on a byte or long array at an in-range index is read in
+  `nth`'s array arm instead of through three more calls; a 115-byte scan
+  without a `^bytes` hint went from ~2.1x the hinted scan to ~1.25x (#2177).
+
 - **Hot code loaded from source runs compiled.** A namespace the AOT cache
   misses runs on Tier-0, the closure interpreter; a fn that gets hot there is
   now compiled and swapped in whatever it captures (closures, `letfn`
@@ -96,6 +129,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it read, and its value, set or unset, is part of the cache key for that
   namespace and every namespace that requires it. `jolt --help` and the README
   now describe the cache and `JOLT_AOT_CACHE=0`.
+
+- **Arrays are `Cloneable` and `Serializable`.** Every array, of any element
+  type or dimension, now answers `instance?` and `isa?` for
+  `java.io.Serializable` and `java.lang.Cloneable` as on the JVM, and its class
+  reports `java.lang.Object` as its superclass, those two as its interfaces, and
+  all three as its `supers`. They answered false, nil and empty before.
 
 - **A record or type with a lowercase name has the JVM's class name, and that
   name resolves.** `(defrecord exception-record ...)` in `my-app.core` is the

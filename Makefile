@@ -180,7 +180,7 @@ install: build
 CI-GATES := submodules values flonumprint recordinline corpus corpustraced nsaudit unit unittraced unitcompiled documented grenadine clishim mvnhttp readscaling gcpolicy stacklimit footprint lazyretain iridentity compilescaling nsscaling applyscaling lazyscaling vecscaling pipescaling chunkscaling printscaling pmoverhead complexity ioscaling hotscaling fastpathratio stdlibratio depssmoke taskssmoke scriptsmoke exitwait watchsmoke fifofallback completionssmoke depscpcache depsunit \
   smoke tracesmoke errorreport errorkinds buildsmoke embeddedresources reprobuildsmoke profilebuildsmoke buildlibsmoke staticnativesmoke zlibregistersmoke sci scifunctional cts loaderconf loadercache ffi ffidupsym ffiloadfail continuations stdlibfasl zlibunit depsnounzip zlibnativesmoke zipmemory noexecsmoke \
   transient sortedcoll rrbprop rrbscaling stateimage infer inferscaling wp devirt fieldread numwp fieldnum fieldjoin contagion \
-  hasheq narrowhash \
+  hasheq narrowhash instancemiss constinline \
   protoret accfix pic narrow directlink linkedrace mintgate directcall defmetacells staticsite arraymap hamt recfast recfold arraybacking largebytesgc largefxgc unitcontext numeric oparity arithsource loopsource inspectorsexpr rettype s64wrap toplevelinline mathfl flonumdisp flarr \
   fnform deferredfn tier0seam tier0 tier0census tier0parity expandpreempt poolshape coreproc traceemit traceeval tracecompilecost degradedbacktrace \
   inline inline-body guardedinline specialize specializeratio dcerefs hostdce shakelocal manifestcheck readmecheck portcheck mirrordrift regexdfacheck regexdfa regexanchor regexanchorprims regexanchorcheck regexreplace regexsyntax regexbacktrack deadhost recordshadow emittedheads adaptercheck hostprops normalizecheck hostregistry loadtables hostarity hostnilprim enummodel comparablemodel imagecoverage lazyshims foreignhandles dispatchalloc hostsite regexmatcher winpath winplatform winparity statlayout lockcheck mmepochcheck parkcheck shelloutcheck errnocheck irvalidate seeddefs devbootsmoke \
@@ -1620,6 +1620,17 @@ defmetacells:
 # Class/member sites are emitted with a per-site cache (host-static.ss).
 staticsite:
 	@$(CHEZ) --script host/chez/run-staticsite.ss
+
+# instance? misses on the runtime's own values stay on the site cache once a
+# library has registered an instance check, and an array or a bare Object has a
+# per-kind memo key (#2175; test/chez/instance-miss-test.ss).
+instancemiss:
+	@$(CHEZ) --script test/chez/instance-miss-test.ss
+
+# A scalar ^:const is written in at each reference, as the JVM does (#2176;
+# test/chez/const-inline-test.ss).
+constinline:
+	@$(CHEZ) --script test/chez/const-inline-test.ss
 
 # Array-mode maps are one flat k/v slot vector (PersistentArrayMap), their
 # transients a slot buffer, their seq views vector-backed; a hash map's seq view

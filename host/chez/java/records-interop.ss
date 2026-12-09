@@ -211,7 +211,36 @@
                             (or (not (unbox reify-retired-box)) (null? (reify-retired-protos val)))
                             (jreify-protos val)))
         ((class-fast-name val))
-        (else (ref-kind-key val))))
+        ((ref-kind-key val))
+        (else (instance-kind-extra-key val))))
+;; Arrays and a bare (Object.) live in Chez-only files that load after this one,
+;; so natives-array.ss keys them through this hook: a primitive array by its
+;; element kind (a symbol), a bare Object by one shared key. Every builtin arm
+;; decides for them from the kind alone. Without a key each miss walked every
+;; arm and the taxonomy, 0.65-0.94 us and 128 B (#2175). A reference array has
+;; no key (its component class name is a string, which could be the very object
+;; another kind is keyed by) but is still one of the extra kinds no library
+;; check is asked about.
+(define instance-kind-extra-key (lambda (x) #f))
+(define instance-kind-extra? (lambda (x) #f))
+(define instance-kind-extra-probes (lambda () '()))
+(define (set-instance-kind-extra! key-fn kind? probes)
+  (set! instance-kind-extra-probes probes)
+  (set! instance-kind-extra-key key-fn)
+  (set! instance-kind-extra? kind?))
+;; A value no library's instance check is asked about. A library models its
+;; classes with tagged tables, records or reifies; none makes a number, a
+;; string, a character, a boolean, nil, a persistent collection, a seq, an array
+;; or a bare Object an instance of a class it defines, just as no library class
+;; arm may claim one (host-class.ss class-fast-value?, register-class-arm-
+;; checked!). Asking anyway cost every instance? miss on such a value a call into
+;; library code once any library had registered a check (jolt.socket, jolt.time,
+;; core.async): ~0.4 us and 32 B where the site cache answers in ~10 ns (#2175).
+;; Keywords and symbols still reach the checks: a library may use one as a
+;; token of its class, and the seam's contract lets it claim one.
+(define (library-instance-exempt? val)
+  (or (and (class-fast-value? val) (not (keyword? val)) (not (symbol-t? val)))
+      (instance-kind-extra? val)))
 ;; Without a key every (instance? IRef an-atom) walked the arms and the taxonomy,
 ;; 20-45x a record's check (#1299). future / promise / agent / delay live in
 ;; java/concurrency.ss, which loads long after this file and is no part of the
@@ -270,7 +299,9 @@
          (before (vector-ref e 1)))
     (if (not (eq? before 'pass))
         before
-        (let ((r (if instance-check-user-arm (instance-check-user-arm ts val) 'pass)))
+        (let ((r (if (and instance-check-user-arm (not (library-instance-exempt? val)))
+                     (instance-check-user-arm ts val)
+                     'pass)))
           (if (eq? r 'pass) (vector-ref e 2) r)))))
 
 ;; ---- the (instance? T x) call site's inline cache -----------------------------
@@ -289,7 +320,8 @@
 ;; type-argument cascade and two memo tables of the full path (37-54 ns, where the
 ;; JVM inlines instanceof). An answer is cached only when the LIBRARY arm cannot
 ;; have changed it: the value's own type declared the class, or the builtin arms
-;; ahead of it decided, or no library arm is registered — and a library arm
+;; ahead of it decided, or no library arm is registered, or the value is one no
+;; library check is asked about (library-instance-exempt?) — and a library arm
 ;; registering bumps instance-arms-epoch (host-static-classes.ss), retiring an
 ;; answer cached before it existed. Anything else takes the full path.
 (define (instance-type-arg t)
@@ -327,14 +359,18 @@
          ;; a retired class's answer is a function of the token and the
          ;; receiver's descriptor alone, so it caches like any other
          (ans (cond ((and k (retired-class-arg? t)) (retired-class-instance? t val))
-                    ((or (not k) (not tname) (root-object-type? ts)) 'uncached)
+                    ((or (not k) (not tname)) 'uncached)
+                    ;; everything but nil is an Object, ahead of every arm, as
+                    ;; instance-check answers it: a function of the kind alone
+                    ((root-object-type? ts) (not (jolt-nil? val)))
                     ((retired-own-class? tname val) #f)
                     ((own-type-declares? tname val) #t)
                     (else
                      (let* ((e (instance-kind-entry k tname ts val))
                             (before (vector-ref e 1)))
                        (cond ((not (eq? before 'pass)) (if before #t #f))
-                             ((user-instance-checks-empty?) (if (vector-ref e 2) #t #f))
+                             ((or (user-instance-checks-empty?) (library-instance-exempt? val))
+                              (if (vector-ref e 2) #t #f))
                              (else 'uncached)))))))
     ;; each entry is published behind a release: on a weakly ordered machine
     ;; (ARM64) another thread could otherwise see the new entry before its slots

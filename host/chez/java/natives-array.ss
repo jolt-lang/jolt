@@ -1043,11 +1043,25 @@
     ((_ s0 i0 miss)
      (let ((s s0) (i i0))
        (if (and (fixnum? i) (fx>=? i 0) (fx<? i (string-length s))) (string-ref s i) miss)))))
+;; An untyped (aget a i) is this call (op registry aget -> jolt-nth), so a byte
+;; or long array at an in-range fixnum index is read right here, as jolt-vaget
+;; reads a hinted one, rather than through na-idx, ja-ref and ja-check: three
+;; calls a byte scan paid per element (#2177). Anything else -- another
+;; backing, a flonum index, an index out of range -- still takes ja-ref, which
+;; owns the coercion and the exceptions.
+(define-syntax ja-ref-fx-or
+  (syntax-rules ()
+    ((_ a0 i0 miss)
+     (let* ((a a0) (i i0) (v (jolt-array-vec a)))
+       (cond ((bytevector? v) (if (fx<? -1 i (bytevector-length v)) (bytevector-s8-ref v i) miss))
+             ((fxvector? v) (if (fx<? -1 i (fxvector-length v)) (fxvector-ref v i) miss))
+             (else miss))))))
 (set! jolt-nth
   (case-lambda
     ((c i)   (cond ((pvec? c) (pvec-ref-or c i (pvec-nth! c i)))
                    ((string? c) (string-ref-or c i (jolt-nth-base c i)))
-                   ((jolt-array? c) (ja-ref c (exact (na-idx i))))
+                   ((jolt-array? c)
+                    (if (fixnum? i) (ja-ref-fx-or c i (ja-ref c i)) (ja-ref c (exact (na-idx i)))))
                    (else (%na-nth c i))))
     ((c i d) (if (pvec? c)
                  (pvec-ref-or c i (begin (jolt-nth-nil-idx! i) (pvec-nth-cast-d c i d)))
@@ -1428,9 +1442,29 @@
                        ((symbol-t? type-sym) (symbol-t-name type-sym))
                        ((jclass? type-sym) (jclass-name type-sym))
                        (else #f))))
-      (if (and tname (> (string-length tname) 0) (char=? (string-ref tname 0) #\[))
-          (and (jolt-array? val) (jclass-name-assignable? tname (na-array-class-name val)))
-          'pass))))
+      (cond ((and tname (> (string-length tname) 0) (char=? (string-ref tname 0) #\[))
+             (and (jolt-array? val) (jclass-name-assignable? tname (na-array-class-name val))))
+            ;; ...and an array is a Cloneable and a Serializable, as on the JVM
+            ;; (class-model.ss array-super-names): a constant test, with no
+            ;; array class name built and no graph walked
+            ((and tname (jolt-array? val) (member tname array-super-names)) #t)
+            (else 'pass)))))
+
+;; instance?'s per-kind memo for an array and a bare (Object.) (records-interop.ss
+;; set-instance-kind-extra!): a primitive or Object[] array by its kind symbol, a
+;; bare Object by one key of its own. A reference array of another component
+;; is no library's either, but goes unkeyed: its kind is a class-name string.
+(define na-plain-object-kind (string-copy "java.lang.Object (bare)"))
+(define (na-plain-object? x) (and (jhost? x) (string=? (jhost-tag x) "object")))
+(set-instance-kind-extra!
+  (lambda (x)
+    (cond ((jolt-array? x) (let ((k (jolt-array-kind x))) (and (symbol? k) k)))
+          ((na-plain-object? x) na-plain-object-kind)
+          (else #f)))
+  (lambda (x) (or (jolt-array? x) (na-plain-object? x)))
+  ;; a library class arm claiming one would change what the memo keeps
+  ;; (host-class.ss ref-kind-probes)
+  (lambda () (list (make-jolt-array (make-bytevector 1 0) 'byte) (make-jhost "object" (vector)))))
 
 ;; clojure.java.io/reader over a char-array reads its chars (the JVM char[] branch).
 ;; Only a CHAR array: this used to take every array, so a byte[] — a

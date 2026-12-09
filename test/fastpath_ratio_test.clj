@@ -326,6 +326,28 @@
 ;;                      ~0.07 us for .equalsIgnoreCase on the same chars; it has a
 ;;                      direct form now and compares in place.
 ;;
+;;   aget-untyped       (aget a i) on an unhinted byte array reached the element
+;;                      through jolt-nth's array arm, then na-idx, ja-ref and
+;;                      ja-check: three calls per element, 2.1-2.45x the ^bytes
+;;                      scan. jolt-nth reads a byte or long array at an in-range
+;;                      fixnum index itself now (~1.25x; the hinted loop reads
+;;                      the backing with no call at all).
+;;
+;;   lib-instance-miss  once any library registered an instance check (jolt.socket,
+;;   array-instance-miss jolt.time, core.async), every instance? miss called into
+;;                      it, so the site never cached: (instance? String 1) 18x a
+;;                      hit, and a miss on a byte array or (Object.), which had no
+;;                      per-kind key either, ~90x and 128-160 B. The runtime's own
+;;                      values are never a library's now, and arrays and a bare
+;;                      Object are keyed (1.0, and ~1.2 now that a primitive
+;;                      array's kind is read at the site).
+;;
+;;   array-instance-hit (instance? java.io.Serializable bytes) built the array's
+;;                      class name and walked the class graph on every call,
+;;                      ~4x a String hit. The site reads a primitive array's kind
+;;                      inline, as it does a String's, so the two cost the same
+;;                      (~1.3).
+;;
 (ns fastpath-ratio-test
   (:require [clojure.string :as str]))
 
@@ -673,6 +695,17 @@
 (defmethod gate-mm :d [_] 4) (defmethod gate-mm :e [_] 5) (defmethod gate-mm :f [_] 6)
 (def ^:private gate-mm-one [:a :a :a :a :a :a])
 (def ^:private gate-mm-six [:a :b :c :d :e :f])
+
+;; aget-untyped's two scans of one byte array, and lib-instance-miss's receivers
+(def ^:private ^bytes gate-scan-bytes (.getBytes (apply str (repeat 115 "a")) "UTF-8"))
+(def ^:private gate-scan-untyped gate-scan-bytes)
+(defn- gate-scan-hinted [^bytes b]
+  (loop [i 0 c 0] (if (< i (alength b)) (recur (inc i) (if (= 13 (aget b i)) (inc c) c)) c)))
+(defn- gate-scan-unhinted [b]
+  (loop [i 0 c 0] (if (< i (alength b)) (recur (inc i) (if (= 13 (aget b i)) (inc c) c)) c)))
+(def ^:private gate-inst-s "x")
+(def ^:private gate-inst-n 1)
+(def ^:private gate-inst-bytes (byte-array 1))
 
 (defn -main [& _]
   (spit src-path source-text)
@@ -1168,6 +1201,30 @@
             ;; 4.2 after: the clause still compares two ns and two name strings
             ;; behind the earlier type tests; 44 without it
             8.0))
+
+  (judge! "aget-untyped"
+          #(dotimes [_ 2000] (gate-scan-hinted gate-scan-bytes))
+          #(dotimes [_ 2000] (gate-scan-unhinted gate-scan-untyped))
+          ;; 1.24 after, 2.1-2.45 before
+          1.8)
+
+  ;; Last, since the library check it registers stays for the rest of the process.
+  (clojure.core/__register-instance-check! (fn [_ _] nil))
+  (judge! "lib-instance-miss"
+          #(dotimes [_ 200000] (instance? String gate-inst-s))
+          #(dotimes [_ 200000] (instance? String gate-inst-n))
+          ;; 1.0 after, 18 before
+          3.0)
+  (judge! "array-instance-miss"
+          #(dotimes [_ 200000] (instance? String gate-inst-s))
+          #(dotimes [_ 200000] (instance? String gate-inst-bytes))
+          ;; 5.0 after, 89 before
+          15.0)
+  (judge! "array-instance-hit"
+          #(dotimes [_ 200000] (instance? String gate-inst-s))
+          #(dotimes [_ 200000] (instance? java.io.Serializable gate-inst-bytes))
+          ;; ~1.3 after, ~4 before
+          2.5)
 
   (.delete (java.io.File. src-path))
   (.delete (java.io.File. data-path))
