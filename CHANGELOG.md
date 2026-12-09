@@ -37,6 +37,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- **Sentinel-exception backtracking is about 4x faster.** A `try` whose catch
+  only tests `(identical? e SENTINEL)` and rethrows otherwise, the pattern
+  `core.match` uses to backtrack, now compiles a `(throw SENTINEL)` written in
+  its own body to a direct jump to the handler, skipping the backtrace capture
+  and catch dispatch of a full throw. Throws from called functions, lazy seqs
+  and closures still go through the ordinary catch.
+
 - **An `instance?` miss stays cheap once a library registers an instance
   check.** Loading `jolt.socket`, `jolt.time` or core.async registers a library
   instance check, and every `instance?` miss then called into it and skipped
@@ -143,6 +150,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   measures these shapes.
 
 ### Fixed
+
+- **`Math/log1p` gives the JVM's bits on every platform.** It went through the
+  host's `log`, which on Android (bionic) is an ulp from glibc's and macOS's,
+  so `(Math/log1p 0.64)` came out one ulp off there. It is now fdlibm's
+  `log1p`, the code `StrictMath` runs, and matches it on 50k random inputs.
+
+- **Dependency downloads find Git for Windows' OpenSSL 4.** Git for Windows
+  2.56.1(2) ships `libcrypto-4-x64.dll` and `libssl-4-x64.dll`, and jolt only
+  looked for OpenSSL 3 and 1.1 names, so its HTTPS transport skipped Git's
+  directory and loaded whatever OpenSSL was first on `PATH`, if any. OpenSSL
+  4's names are now tried on every platform (`.so.4` on Linux, `.4.dylib` and
+  Homebrew's `openssl@4` on macOS).
 
 - **`defmacro` returns its var, `require :verbose` writes what the JVM writes,
   and a future's `pop-thread-bindings` without a push throws** (#2173).
