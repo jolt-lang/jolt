@@ -273,6 +273,10 @@
 ;; carries: ns/name for a def's direct init, the registry label for a nested
 ;; literal), so a call site inside it records the same name the frame reports.
 (def ^:dynamic *recur-target* nil)
+;; Lexical sentinel-catch targets (jolt.backend-scheme.sentinel): maps
+;; [:var ns name] or [:local name] -> {:k scheme-cont :catch-class class-or-nil}.
+;; Cleared on entering a fn boundary (lambda.clj) or an opaque catch block.
+(def ^:dynamic *sentinel-catches* {})
 (def ^:dynamic *known-procs* {})
 ;; munged local name -> the Scheme name holding its backing flvector, for the
 ;; ^doubles PARAMS of the arities being emitted. emit-arity-clause binds one per
