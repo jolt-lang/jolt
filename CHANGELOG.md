@@ -151,6 +151,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`java.util.Random` has `nextGaussian` and `setSeed`.** Both threw "No
+  matching method". `nextGaussian` is the JDK's polar method, caching the
+  second value of each pair, so a seeded Random consumes the same draws as on
+  the JVM; its last digit follows the platform's `log`. `setSeed` reseeds and
+  drops the cached gaussian.
+
 - **`(.findInternedVar ns sym)` answers.** It threw "No matching method".
   It now returns the var the namespace interns under the symbol, a declared
   one included, and nil for a referred var, a class or a qualified symbol, as

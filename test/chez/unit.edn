@@ -5069,4 +5069,9 @@
   ;; declared ones included; nil for a referred var, a class, a qualified
   ;; symbol or no mapping (JVM-verified).
   {:suite "namespace / findInternedVar" :expr "(do (load-string \"(ns fiv.a) (def f 1) (declare g)\") (let [n (the-ns 'fiv.a)] [(= (resolve 'fiv.a/f) (.findInternedVar n 'f)) (= (resolve 'fiv.a/g) (.findInternedVar n 'g)) (.findInternedVar n 'map) (.findInternedVar n 'String) (.findInternedVar n 'nope) (.findInternedVar n 'fiv.a/f) (.findInternedVar n nil) (.findInternedVar (the-ns 'clojure.core) 'map)]))" :expected "[true true nil nil nil nil nil #'clojure.core/map]"}
+  ;; java.util.Random.nextGaussian is the JDK's polar method with its cached
+  ;; second value, so a seeded stream draws what the JVM's does; setSeed reseeds
+  ;; and drops that cached value (JVM-verified). The gaussians go through log, so
+  ;; they are compared to the last digit or so (known-divergences: libm digits).
+  {:suite "random / nextGaussian" :expr "(let [near (fn [xs ys] (every? true? (map #(< (abs (- %1 %2)) 1e-12) xs ys))) a (let [r (java.util.Random. 42)] [(.nextGaussian r) (.nextGaussian r) (.nextGaussian r) (.nextInt r)]) b (let [r (java.util.Random. 1)] (.nextGaussian r) (.setSeed r 42) [(.nextGaussian r) (.nextGaussian r) (.nextInt r)])] [(near a [1.1419053154730547 0.9194079489827879 -0.9498666368908959]) (peek a) (near b [1.1419053154730547 0.9194079489827879]) (peek b)])" :expected "[true -1436456258 true 1325939940]"}
 ]

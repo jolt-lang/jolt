@@ -4487,10 +4487,41 @@
         ;; uniquifier; jolt-random is already seeded per process and per thread, so
         ;; drawing the 48-bit seed from it gives distinct instances the same way.
         (let ((given (if (pair? args) (car args) (jolt-random 281474976710656))))
-          (make-jhost "random" (vector (random-init-seed given)))))))
+          ;; #(seed have-next-next-gaussian? next-next-gaussian)
+          (make-jhost "random" (vector (random-init-seed given) #f 0.0))))))
   '("Random" "java.util.Random"))
+;; Random.nextGaussian: the JDK's polar method, which draws a pair and caches the
+;; second for the next call; setSeed drops the cached one. A state written
+;; before the cache slots (one slot) gains them on first use.
+(define (random-gaussian-state self)
+  (let ((st (jhost-state self)))
+    (if (fx=? (vector-length st) 3)
+        st
+        (let ((nst (vector (vector-ref st 0) #f 0.0))) (jhost-state-set! self nst) nst))))
+(define (random-next-double st)
+  (* (+ (* (random-next 26 st) (expt 2 27)) (random-next 27 st)) (/ 1.0 (expt 2 53))))
 (register-host-methods! "random"
   (list
+    (cons "setSeed" (lambda (self seed)
+                      (let ((st (random-gaussian-state self)))
+                        (vector-set! st 0 (random-init-seed (jnum->exact seed)))
+                        (vector-set! st 1 #f)
+                        jolt-nil)))
+    (cons "nextGaussian"
+          (lambda (self)
+            (let ((st (random-gaussian-state self)))
+              (if (vector-ref st 1)
+                  (begin (vector-set! st 1 #f) (vector-ref st 2))
+                  (let loop ()
+                    (let* ((v1 (- (* 2.0 (random-next-double st)) 1.0))
+                           (v2 (- (* 2.0 (random-next-double st)) 1.0))
+                           (s (+ (* v1 v1) (* v2 v2))))
+                      (if (or (>= s 1.0) (= s 0.0))
+                          (loop)
+                          (let ((m (sqrt (/ (* -2.0 (log s)) s))))
+                            (vector-set! st 1 #t)
+                            (vector-set! st 2 (* v2 m))
+                            (* v1 m)))))))))
     ;; nextBytes draws one nextInt() per FOUR bytes, taking them low-to-high — it
     ;; does not draw 8 bits per byte, which consumed the LCG four times as fast and
     ;; produced a different stream from the JVM's for the same seed. Elements are

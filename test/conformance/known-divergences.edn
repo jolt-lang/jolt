@@ -2177,7 +2177,7 @@
    :jolt "the platform libm's digits, e.g. (Math/sinh 2.0) is 3.6268604078470186 with macOS's libm"
    :check :prose
    :why "the jolt side is the host libm's answer, which differs between macOS, glibc, musl and Windows; the JVM side differs between CPUs for the intrinsics"
-   :note "Chosen for speed: an fdlibm port in Scheme made Math calls 1.3x to 20x slower. sqrt, cbrt, log10, IEEEremainder, toRadians and toDegrees match JDK 21 bit for bit."}
+   :note "Chosen for speed: an fdlibm port in Scheme made Math calls 1.3x to 20x slower. sqrt, cbrt, log10, IEEEremainder, toRadians and toDegrees match JDK 21 bit for bit. java.util.Random.nextGaussian takes StrictMath.log, so a seeded Random's gaussians can differ in the last digit the same way; the draws it consumes, and so every later value, are the JVM's."}
   ;; double? is a native op (op_registry.clj), so a direct call compiles to the
   ;; flonum test rather than a load of the var: the numeric pass reads it as a
   ;; type test that narrows its operand to :double, which is what lets a
