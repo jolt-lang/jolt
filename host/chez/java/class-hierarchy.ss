@@ -2011,6 +2011,7 @@
     ("seq-enumeration" . "java.util.Collections$3")
     ("b64-encoder" . "java.util.Base64$Encoder")
     ("b64-decoder" . "java.util.Base64$Decoder")
+    ("hex-format" . "java.util.HexFormat")
     ("jolt-runtime" . "java.lang.Runtime")
     ;; NumberFormat/getInstance hands back a DecimalFormat on the JVM, and the one
     ;; numberformat shim is only ever built by those statics (host-static-methods.ss),

@@ -54,6 +54,13 @@
      (methods)
      (tags "enum-map" "enum-map-entry" "enum-map-entryset" "enum-map-entryset-iterator" "enum-map-keyset" "enum-map-keyset-iterator" "enum-map-values" "enum-map-values-iterator" "enum-set-jumbo" "enum-set-jumbo-iterator" "enum-set-regular" "enum-set-regular-iterator")
      (supers))
+    ("host/chez/java/hex-format.ss"
+     (deps)
+     (classes "HexFormat" "java.util.HexFormat")
+     (statics)
+     (methods)
+     (tags "hex-format")
+     (supers))
     ("host/chez/java/jutil-concurrent.ss"
      (deps)
      (classes "BitSet" "ConcurrentLinkedDeque" "ConcurrentLinkedQueue" "ConcurrentSkipListMap" "ConcurrentSkipListSet" "CopyOnWriteArrayList" "CopyOnWriteArraySet" "Hashtable" "PriorityQueue" "Stack" "Vector" "java.util.BitSet" "java.util.Hashtable" "java.util.PriorityQueue" "java.util.Stack" "java.util.Vector" "java.util.concurrent.ConcurrentLinkedDeque" "java.util.concurrent.ConcurrentLinkedQueue" "java.util.concurrent.ConcurrentSkipListMap" "java.util.concurrent.ConcurrentSkipListSet" "java.util.concurrent.CopyOnWriteArrayList" "java.util.concurrent.CopyOnWriteArraySet")

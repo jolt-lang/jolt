@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`java.util.HexFormat`.** `of`, `ofDelimiter`, the `with*` builders and
+  their accessors, `formatHex` (whole array, a range, or into an Appendable),
+  `parseHex` (from a CharSequence, a range or a char array), `toHexDigits`,
+  `fromHexDigits`, `fromHexDigitsToLong`, `isHexDigit` and `fromHexDigit`, with
+  the JDK's exceptions and messages. jolt integers carry no byte, short or int
+  width, so `toHexDigits` of any number takes the long overload and gives 16
+  digits; `(.toHexDigits f x 2)` asks for fewer. The shim loads on first use.
+
 ### Changed
 
 - **The browser bundle boots faster.** Gambit's JavaScript backend scans every
