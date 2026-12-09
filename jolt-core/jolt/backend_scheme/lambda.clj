@@ -641,9 +641,10 @@
 ;;   - the def is the root of its top-level form: nothing lexical encloses it;
 ;;   - nothing it emitted went into the form's load-time scope, which is bound
 ;;     OUTSIDE the def (hoist-load-time);
-;;   - the fn never hands out its own name. The var holds the stand-in and the
-;;     body's self-name is the compiled procedure, so (identical? (f) f) would
-;;     tell them apart (fn-self-ref-escapes? above).
+;;   - the fn never hands out its own name. The var holds the stand-in and a
+;;     named fn's self-name is the compiled procedure, so (identical? (f) f)
+;;     would tell them apart (fn-self-ref-escapes? above). A defn's name reads
+;;     its var, so it never counts.
 (defn emit-def-fn-init [node emit-init]
   (let [init (:init node)
         pool jolt.backend-scheme.hoist/*load-time-pool*

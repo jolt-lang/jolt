@@ -474,6 +474,13 @@
            generic)
          ")")))
 
+;; A defn's call to itself whose fn position is its var's cell (backend
+;; emit-jolt-invoke): the open call with the self-call guard, or nil. Neither a
+;; spec fallback site nor a protocol site is one.
+(defn defn-self-call [c pcell via pk fsrc args callee]
+  (when (and pcell (not via) (not pk) (defn-self-proc (:fnode c) (count args)))
+    (emit-open-call c (str "(jolt-var-fn " pcell ")") (cons fsrc args) callee)))
+
 ;; A record's positional constructor, inlined: the native per-arity ctor
 ;; (make-jrecN) applied to the descriptor (a per-site cell after warmup), no
 ;; extension map, and one inline slot per field — no var deref, no rest list, no

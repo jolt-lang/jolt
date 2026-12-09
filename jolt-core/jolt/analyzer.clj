@@ -48,7 +48,7 @@
                                                *macro-run-box* analysis-error
                                                resolve-error as-analysis-diagnostic
                                                current-form-position]]
-            [jolt.analyzer.hints :refer [jvm-boolean-prim? recur-prim-args hint-of
+            [jolt.analyzer.hints :refer [fn-name+defn-var jvm-boolean-prim? recur-prim-args hint-of
                                          init-proves-hint add-hint tag->nkind ahint-of
                                          sym-tag-class init-jclass add-jclass
                                          binding-jlocal add-jlocal loop-body note-recur! *jmemo* jmemo
@@ -385,13 +385,7 @@
         ;; prefix is only for readability). The back end labels the emitted frame
         ;; itself, so rname isn't carried on the node.
         rname (gen-name (str (compile-ns ctx) "/" (or fn-name "fn") "--"))
-        ;; defn's fn carries the var's name for its class and trace frames
-        ;; only. The reference's defn leaves its fn unnamed, so a self-call
-        ;; resolves through the var: with-redefs, alter-var-root (memoize)
-        ;; and a re-def all reach the recursion. A named fn's own name is a
-        ;; local as before.
-        self (when-not (:defn-self? env) fn-name)
-        names (cond-> (vec fixed) rst (conj rst) self (conj self))
+        names (cond-> (vec fixed) rst (conj rst) fn-name (conj fn-name))
         ;; recur arity: fixed params, +1 for a rest param (it takes the collected
         ;; seq as one positional slot). fn-name is the self-ref, not a param.
         ;; each recur slot's ^long/^double kind: a recur value is coerced as the
@@ -488,18 +482,18 @@
 (defn- analyze-fn [ctx form items env]
   (let [env0 env
         named (form-sym? (nth items 1))
-        fn-name (when named (form-sym-name (nth items 1)))
+        ;; a defn's fn: its name labels the class and trace frames only, and a
+        ;; self-call goes through defn-var, as the reference's unnamed fn's does
+        [fn-name defn-var self] (fn-name+defn-var (compile-ns ctx) items named)
         rest-items (if named (drop 2 items) (drop 1 items))
         env (fn-objx-env ctx form items env named fn-name rest-items)
-        defn-self? (and named (let [m (form-sym-meta (nth items 1))] (and (map? m) (get m :jolt/defn))))
-        env (if defn-self? (assoc env :defn-self? true) (dissoc env :defn-self?))
         fn-class (:fn-class env)
         env (dissoc env :fn-class)
         first* (strip-arglist-meta (first rest-items))
         node (cond
                (form-vec? first*)
                (fn-node fn-name [(analyze-arity-with-ret ctx (first rest-items) (rest rest-items)
-                                                         env fn-name)])
+                                                         env self)])
                (form-list? first*)
                (fn-node fn-name
                         (check-fn-arities
@@ -510,7 +504,7 @@
                                                    (str "fn* clause " (pr-str clause)
                                                         " should be a list of a parameter vector and a body")))
                                  (let [cl (vec (form-elements clause))]
-                                   (analyze-arity-with-ret ctx (first cl) (rest cl) env fn-name)))
+                                   (analyze-arity-with-ret ctx (first cl) (rest cl) env self)))
                                rest-items)))
                :else (analysis-error :analyze/invalid-fn-parameters
                                      "Parameter declaration should be a vector"))
@@ -535,11 +529,7 @@
                     :src-form (if (fn-head-canonical? items) form (cons 'fn* (rest items)))
                     :free-names free-names
                     :reenv (site-reenv env0 free-names *file* (unit-line-base)))
-        node (if fn-class (assoc node :class fn-class) node)
-        ;; the var a defn's fn is the root of: a self-call reaches it through
-        ;; the var, and the back end calls this fn's own procedure directly
-        ;; while the var still holds it (backend emit-open-call)
-        node (if defn-self? (assoc node :defn-var [(compile-ns ctx) fn-name]) node)
+        node (cond-> node fn-class (assoc :class fn-class) defn-var (assoc :defn-var defn-var))
         ;; ^{:once true} on the fn* symbol, as the reference's lazy-seq writes it:
         ;; the fn runs at most once, so its captures may be let go as it runs
         ;; (backend_scheme.clj emit-fn)
