@@ -169,6 +169,14 @@
 
 (define (hexf-to-digits f v . digits)
   (cond
+    ;; toHexDigits(Appendable, byte): the byte's two digits appended, and the
+    ;; Appendable returned. Anything that is not a number or char is the
+    ;; Appendable; the value form's first argument always is one.
+    ((and (pair? digits) (not (number? v)) (not (char? v)) (not (jfloat? v)))
+     (when (jolt-nil? v) (throw-jvm 'NullPointerException jolt-nil))
+     (record-method-dispatch v "append"
+       (list->cseq (list (hexf-digits f (jnum->exact (car digits)) 2))))
+     v)
     ((pair? digits)
      (let ((n (jnum->exact (car digits))))
        (unless (and (<= 0 n) (<= n 16))
