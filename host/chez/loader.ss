@@ -2193,10 +2193,13 @@
 ;; var-meta-sync-macro!), which no emitted-text scan would catch. ns-cells-list is
 ;; the namespace's own bucket in rt.ss's ns-cells-index: O(vars in ns), where the
 ;; var-table prefix scan this replaced was O(every var in the image) per compile.
+;; A ^:const var the analyzer writes in at each reference (host-contract.ss
+;; hc-cell-inline-const?) is baked into its consumers the same way.
 (define (aot-ns-has-macro-var? ns)
   (let loop ((cs (ns-cells-list ns)))
     (cond ((null? cs) #f)
           ((macro-var? (car cs)) #t)
+          ((hc-cell-inline-const? (car cs)) #t)
           (else (loop (cdr cs))))))
 
 ;; The namespace part of a "<ns>/<name>" table key: ns names hold no '/', so the

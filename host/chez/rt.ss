@@ -4050,8 +4050,10 @@
 ;; case on strings expands to) is a string? test and a string=?. Any other
 ;; operand may be a collection whose own equiv Util.equiv asks whatever the
 ;; other side is (#1769), so the pair goes to jolt=2. Two eq? flonums still
-;; compare by =, so NaN stays unequal to itself.
-(define-syntax jolt=2/i
+;; compare by =, so NaN stays unequal to itself. Sourced, as the numeric ops
+;; are: under (not ...), which a two-argument not= compiles to, its jolt=2 call
+;; is a return point and needs the use's position (make arithsource).
+(sa-define-sourced-syntax jolt=2/i
   (lambda (x)
     (syntax-case x ()
       ((_ a0 b0)
@@ -4193,6 +4195,10 @@
              ((boolean? x) (vector-ref instance-fast-key 4))
              ((keyword-t? x) (vector-ref instance-fast-key 5))
              ((eq? x jolt-nil) (vector-ref instance-fast-key 6))
+             ;; a primitive array's kind is its element symbol, as
+             ;; instance-kind-key answers (natives-array.ss set-instance-kind-extra!),
+             ;; so (instance? Serializable bytes) hits here as a String does
+             ((jolt-array? x) (let ((k (jolt-array-kind x))) (and (symbol? k) k)))
              (else #f))))))
 (define-syntax jolt-instance-site/i
   (syntax-rules ()
