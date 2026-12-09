@@ -95,12 +95,14 @@ fi
 #
 # bionic: libc, the kernel build, process/terminal/charset/ffi seams, and the
 # Termux harness. thread-probe.ss calls sysconf, whose names bionic numbers
-# differently.
+# differently. java/math.ss wraps the host libm, whose last-ulp answers bionic's
+# differs on (#2199 went red there and nothing ran it).
 if touches '*.c' '*.h' 'build/*' 'host/chez/provision-chez.sh' 'host/chez/chez-patches/*' \
            'host/chez/build*.ss' 'host/chez/cap.sh' 'host/chez/spawn.ss' 'host/chez/thread-probe.ss' \
            'host/chez/terminal.ss' 'host/chez/java/ffi.ss' 'host/chez/java/process.ss' \
            'host/chez/java/charset*' 'host/chez/java/zlib.ss' 'host/chez/java/io*.ss' \
            'host/chez/java/nio-file.ss' 'host/chez/java/tz-*' 'host/chez/java/inst-time.ss' \
+           'host/chez/java/math.ss' \
            'ci/termux-build.sh' 'ci/pull-image.sh' 'tools/termux/*' 'Makefile'; then
   emit android true
 else
