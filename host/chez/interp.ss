@@ -445,7 +445,6 @@
 (define t0-kw-fnsrc-ns     (keyword #f "fnsrc-ns"))
 (define t0-kw-src-ns       (keyword #f "src-ns"))
 (define t0-kw-src-form     (keyword #f "src-form"))
-(define t0-kw-compiler-bindings (keyword #f "compiler-bindings"))
 
 (define (t0-op->symbol op)
   (if (keyword-t? op)
@@ -519,9 +518,9 @@
   (nongenerative jolt-t0-fn-data-v1))
 
 (define-record-type t0-lazy-site
-  (fields (mutable state) (mutable wrapper) packed file ns reenv bindings def-info
-          trace? source-reg? fnsrc-ns fnsrc-def)
-  (nongenerative jolt-t0-lazy-site-v1))
+  (fields (mutable state) (mutable wrapper) node ns dyn epoch def-info
+          trace? source-reg? fnsrc-ns fnsrc-def expansions)
+  (nongenerative jolt-t0-lazy-site-v3))
 
 (define-record-type t0-frame-site
   (fields name rec line tail aux)
@@ -1524,6 +1523,9 @@
 ;; has bound. #(*ns* *unchecked-math* *assert* *compiler-options*); a site made
 ;; under the same values as the one before shares that one's vector.
 (define t0-dyn-last #f)
+(define t0-site-epoch-override (make-thread-parameter #f))
+(define (t0-current-site-epoch)
+  (or (t0-site-epoch-override) jolt-resolve-epoch))
 (define (t0-site-dyn)
   (let* ((rd (lambda (nm) (guard (e (#t jolt-nil)) (var-deref "clojure.core" nm))))
          (v (vector (rd "*ns*") (rd "*unchecked-math*") (rd "*assert*") (rd "*compiler-options*")))
@@ -1570,18 +1572,15 @@
 ;; Anything else is kept as it is (shared); a leaf that is itself a Scheme
 ;; vector is boxed in a t0-pk-leaf. The reader makes a symbol record per
 ;; occurrence, a third of a packed form, so a symbol without metadata is kept as
-;; one shared record per name (t0-pk-sym). A resolved occurrence instead keeps its
-;; identity and load-time answer in t0-pk-resolved for analysis replay. A nested
-;; literal's :src-form is the very object inside its parent's, and a site is packed
-;; after the sites inside it, so a subtree is packed once per top-level form
-;; (t0-pack-memo) and shared.
+;; one shared record per name (t0-pk-sym). A nested literal's :src-form is the very
+;; object inside its parent's, and a site is packed after the sites inside it, so a
+;; subtree is packed once per top-level form (t0-pack-memo) and shared.
 ;;
 ;; t0-tierup-budget bounds what all sites keep together (JOLT_TIERUP_BUDGET_MB,
 ;; default 64): past it a new site is not tiered (it runs on Tier-0 as before).
 ;; A site's share is returned when it tiers up or fails to, and when the fn is
 ;; collected (t0-tier-guardian).
 (define-record-type t0-pk-leaf (fields v) (nongenerative jolt-t0-pk-leaf-v1))
-(define-record-type t0-pk-resolved (fields sym answer) (nongenerative jolt-t0-pk-resolved-v1))
 (define t0-pack-memo (make-thread-parameter #f))
 (define t0-kw-line (keyword #f "line"))
 (define t0-kw-column (keyword #f "column"))
@@ -1691,14 +1690,7 @@
                (map (lambda (e) (t0-pack e fbox size))
                     (or order (reverse (pmap-fold-fwd x (lambda (k v acc) (cons* v k acc)) '())))))))
       ((pset? x) (node 3 (jolt-meta x) (map (lambda (e) (t0-pack e fbox size)) (seq->list x))))
-      ((symbol-t? x)
-       (let* ((log (hc-resolution-log))
-              (r (and log (hashtable-ref log x #f))))
-         (if r
-             (begin
-               (set-box! size (fx+ (unbox size) 64))
-               (make-t0-pk-resolved x (car r)))
-             (t0-pk-sym x))))
+      ((symbol-t? x) (t0-pk-sym x))
       ((or (vector? x) (t0-pk-leaf? x)) (make-t0-pk-leaf x))
       (else x))))
 
@@ -1734,12 +1726,6 @@
          (let ((replay (hc-expansion-replay)))
            (when replay (hashtable-set! replay x (list (t0-unpack* (vector-ref v 2) file memo))))))
        (hashtable-set! memo v x)
-       x))
-    ((t0-pk-resolved? v)
-     (let ((x (t0-pk-resolved-sym v))
-           (replay (hc-resolution-replay)))
-       (when replay
-         (hashtable-set! replay x (list (t0-pk-resolved-answer v))))
        x))
     ((t0-pk-leaf? v) (t0-pk-leaf-v v))
     (else v)))
@@ -1790,7 +1776,7 @@
                                     (unbox fbox) ns def-name (t0-intern-renv reenv)
                                     (t0-ir-get reenv t0-kw-def-name*) (t0-ir-get reenv t0-kw-line-base)
                                     free-names boxed once? self (and (fxzero? nc) (not self))
-                                    jolt-resolve-epoch (t0-site-dyn)
+                                    (t0-current-site-epoch) (t0-site-dyn)
                                     (and (not self) owner))))
            (jolt-with-mutex t0-tierup-mu
              (set! t0-retained (+ t0-retained size)))
@@ -1916,8 +1902,7 @@
                         (t0-guard-compile
                          (lambda ()
                            ;; the expansions unpacked with the source, replayed
-                           (parameterize ((hc-expansion-replay (make-eq-hashtable))
-                                          (hc-resolution-replay (make-eq-hashtable)))
+                           (parameterize ((hc-expansion-replay (make-eq-hashtable)))
                              (let ((v (cmp (t0-tier-source tier) (t0-tier-ns tier) (t0-tier-def-name tier)
                                            (t0-tier-reenv tier) (t0-tier-locals tier) #f
                                            (t0-tier-dyn tier) (t0-tier-owner tier))))
@@ -2152,7 +2137,7 @@
                                           (t0-ir-get reenv t0-kw-def-name*)
                                           (t0-ir-get reenv t0-kw-line-base)
                                           (apply jolt-vector (append (car outer) own))
-                                          #f #f #f #f jolt-resolve-epoch (t0-site-dyn)
+                                          #f #f #f #f (t0-current-site-epoch) (t0-site-dyn)
                                           #f    ; owner: a loop's code replaces no impl
                                           (list->vector (cdr outer)) base (length own)
                                           (t0-cctx-fn-frame cctx) (t0-cctx-fn-rec cctx))))
@@ -2251,8 +2236,7 @@
                            ;; its frame name; the compiled loop's frames look it
                            ;; up there
                            (when (and nm (vector? rec)) (srcreg-note-record! nm rec))
-                           (parameterize ((hc-expansion-replay (make-eq-hashtable))
-                                          (hc-resolution-replay (make-eq-hashtable)))
+                           (parameterize ((hc-expansion-replay (make-eq-hashtable)))
                              (let* ((form (t0-unpack (t0-tier-packed tier) (t0-tier-file tier)))
                                     (locals (t0-tier-locals tier))
                                     (kinds (t0-osr-kinds tier form locals))
@@ -5548,30 +5532,29 @@
   (phase0-time 'closure (lambda () (t0-compile-fn* node cctx env))))
 
 (define t0-lazy-mu (make-mutex))
-(define t0-ce-with-lazy-compilation #f)
+(define t0-ce-with-lazy-preparation #f)
 
-;; A validated direct def init has enough parsed shape to publish its final
-;; wrapper now. The source and load-time compiler context move into a cold site;
-;; its first call installs an ordinary Tier-0 fspec without changing W.
+;; Full analysis has already resolved and checked the body. Only passes, Tier-0
+;; construction, and the ordinary hot-tier source pack wait for the first call.
 (define (t0-compile-lazy-fn node cctx env)
-  (let* ((arities (t0-ir-get node t0-kw-arities))
-         (form (t0-ir-get node t0-kw-src-form))
-         (reenv (t0-ir-get node t0-kw-reenv))
-         (bindings (t0-ir-get node t0-kw-compiler-bindings))
-         (cls (let ((c (t0-ir-get node t0-kw-class))) (and (string? c) c)))
+  (let* ((fn-node (t0-ir-get node t0-kw-fn))
+         (arities (and (pmap? fn-node) (t0-ir-get fn-node t0-kw-arities)))
+         (cls (let ((c (and (pmap? fn-node) (t0-ir-get fn-node t0-kw-class))))
+                (and (string? c) c)))
          (ns (t0-cctx-ns cctx))
          (def-info (t0-cctx-def-info cctx))
          (trace? (t0-cctx-trace? cctx))
          (source-reg? (t0-cctx-source-reg? cctx))
          (fnsrc-ns (t0-cctx-fnsrc-ns cctx))
          (fnsrc-def (t0-cctx-fnsrc-def cctx))
-         (fbox (box #f))
-         (size (box 0))
-         (packed (t0-pack form fbox size))
+         (dyn (t0-site-dyn))
+         (epoch jolt-resolve-epoch)
+         (expansions (hc-expansion-log))
          (mask 0)
          (vfixed #f))
-    (unless (and (pvec? arities) (fx>? (pvec-count arities) 0)
-                 (not (jolt-nil? form)) (pmap? reenv) (pmap? bindings))
+    (unless (and (pmap? fn-node)
+                 (eq? (t0-ir-get fn-node t0-kw-op) t0-kw-fn)
+                 (pvec? arities) (fx>? (pvec-count arities) 0))
       (t0-punt! cctx 'unsupported-op 'lazy-fn))
     (for-each
       (lambda (a)
@@ -5591,8 +5574,8 @@
           '()))
     (lambda (frame)
       (let* ((fspec (make-t0-fn-spec mask vfixed #f #f #f #f #f #f cls #f #f #f))
-             (site (make-t0-lazy-site 'cold #f packed (unbox fbox) ns reenv bindings def-info
-                                      trace? source-reg? fnsrc-ns fnsrc-def))
+             (site (make-t0-lazy-site 'cold #f fn-node ns dyn epoch def-info
+                                      trace? source-reg? fnsrc-ns fnsrc-def expansions))
              (w (make-arity-wrapper-procedure
                   (lambda args (apply (t0-materialize-lazy! site) args))
                   mask (make-t0-fn-data fspec t0-empty-frame))))
@@ -6455,7 +6438,16 @@
                  (when (flonum? (t0-ir-get nd t0-kw-val))
                    (set! has-source? #t)))
                 ((eq? op t0-kw-var) #f)
-                ((eq? op t0-kw-lazy-fn) #f)
+                ((eq? op t0-kw-lazy-fn)
+                 ;; Unsupported bodies must take compiled fallback now. Pass
+                 ;; discovery belongs to materialization, not the outer form.
+                 (let ((s0 has-source?) (c0 has-consumer?)
+                       (l0 has-ltv-in-if?) (i0 in-if-branch?))
+                   (walk (t0-ir-get nd t0-kw-fn))
+                   (set! has-source? s0)
+                   (set! has-consumer? c0)
+                   (set! has-ltv-in-if? l0)
+                   (set! in-if-branch? i0)))
                 ((eq? op t0-kw-invoke)
                  (unless (jolt-nil? (t0-ir-get nd t0-kw-jvm-prim-ret))
                    (set! has-source? #t)
@@ -6621,51 +6613,45 @@
 (define (t0-prepare-ir node pass-mode)
   (phase0-time 'passes (lambda () (t0-prepare-ir* node pass-mode))))
 
-(define (t0-lazy-compiler)
-  (or t0-ce-with-lazy-compilation
-      (let ((f (sa-baked-global 'ce-with-lazy-fn-compilation)))
+(define (t0-lazy-preparation)
+  (or t0-ce-with-lazy-preparation
+      (let ((f (sa-baked-global 'ce-with-lazy-fn-preparation)))
         (unless (procedure? f)
-          (error 't0-lazy-fn "first-call analyzer is unavailable"))
-        (set! t0-ce-with-lazy-compilation f)
+          (error 't0-lazy-fn "Tier-0 preparation is unavailable"))
+        (set! t0-ce-with-lazy-preparation f)
         f)))
 
 (define (t0-compile-lazy-site site)
-  (let ((replay (make-eq-hashtable))
-        (resolutions (make-eq-hashtable)))
-    ;; The same tables feed analysis (replay) and the ordinary hot tier's packed
-    ;; source (log), so neither first-call materialization nor tier-up reruns a
-    ;; macro or resolves a source occurrence against later namespace state.
-    (parameterize ((hc-expansion-replay replay)
-                   (hc-expansion-log replay)
-                   (hc-resolution-replay resolutions)
-                   (hc-resolution-log resolutions)
-                   (t0-pack-memo (box #f)))
-      (let ((form (t0-unpack (t0-lazy-site-packed site) (t0-lazy-site-file site))))
-        ((t0-lazy-compiler)
-         form (t0-lazy-site-ns site) (t0-lazy-site-reenv site)
-         (t0-lazy-site-bindings site)
-         (lambda (ctx node)
-           (let-values (((early-punt pass-mode) (t0-prescan node)))
-             (when early-punt
-               (error 't0-lazy-fn "unsupported op in lazy fn" early-punt))
-             (let ((prepared (t0-prepare-ir node pass-mode)))
-               (when (eq? prepared t0-punt)
-                 (error 't0-lazy-fn "Tier-0 preparation is unavailable"))
-               (let* ((top-li (make-t0-linfo #f 0 #f))
-                      (cctx (make-t0-cctx
-                              (lambda (p) (error 't0-lazy-fn "unsupported op in lazy fn" p))
-                              #f (t0-lazy-site-ns site) (t0-lazy-site-trace? site)
-                              (t0-lazy-site-source-reg? site) (eq? pass-mode 'all)
-                              top-li (t0-lazy-site-fnsrc-ns site))))
-                 (t0-analyze-liveness prepared '() 0 0 top-li)
-                 (t0-cctx-def-info-set! cctx (t0-lazy-site-def-info site))
-                 (t0-cctx-fnsrc-def-set! cctx (t0-lazy-site-fnsrc-def site))
-                 (t0-cctx-fnsrc-cnt-set! cctx (box 0))
-                 (t0-cctx-callsites-set! cctx (and (t0-lazy-site-trace? site) '()))
-                 (let ((factory (t0-compile-fn prepared cctx '())))
-                   (for-each (lambda (p) (image-register-fn-class! (car p) (cdr p)))
-                             (t0-cctx-fn-classes cctx))
-                   (cons factory (t0-cctx-callsites cctx))))))))))))
+  ((t0-lazy-preparation)
+   (t0-lazy-site-dyn site)
+   (lambda ()
+     ;; No analysis or replay: the retained node is complete. The load's
+     ;; expansion log is only for packing the ordinary hot tier's source.
+     (parameterize ((hc-expansion-log (t0-lazy-site-expansions site))
+                    (t0-site-epoch-override (t0-lazy-site-epoch site))
+                    (t0-pack-memo (box #f)))
+       (let ((node (t0-lazy-site-node site)))
+         (let-values (((early-punt pass-mode) (t0-prescan node)))
+           (when early-punt
+             (error 't0-lazy-fn "unsupported op in lazy fn" early-punt))
+           (let ((prepared (t0-prepare-ir node pass-mode)))
+             (when (eq? prepared t0-punt)
+               (error 't0-lazy-fn "Tier-0 preparation is unavailable"))
+             (let* ((top-li (make-t0-linfo #f 0 #f))
+                    (cctx (make-t0-cctx
+                            (lambda (p) (error 't0-lazy-fn "unsupported op in lazy fn" p))
+                            #f (t0-lazy-site-ns site) (t0-lazy-site-trace? site)
+                            (t0-lazy-site-source-reg? site) (eq? pass-mode 'all)
+                            top-li (t0-lazy-site-fnsrc-ns site))))
+               (t0-analyze-liveness prepared '() 0 0 top-li)
+               (t0-cctx-def-info-set! cctx (t0-lazy-site-def-info site))
+               (t0-cctx-fnsrc-def-set! cctx (t0-lazy-site-fnsrc-def site))
+               (t0-cctx-fnsrc-cnt-set! cctx (box 0))
+               (t0-cctx-callsites-set! cctx (and (t0-lazy-site-trace? site) '()))
+               (let ((factory (t0-compile-fn prepared cctx '())))
+                 (for-each (lambda (p) (image-register-fn-class! (car p) (cdr p)))
+                           (t0-cctx-fn-classes cctx))
+                 (cons factory (t0-cctx-callsites cctx)))))))))))
 
 (define (t0-materialize-lazy! site)
   (let ((w (t0-lazy-site-wrapper site)))

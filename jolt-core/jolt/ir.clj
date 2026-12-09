@@ -308,7 +308,7 @@
    :if [:test :then :else] :do [:statements :ret] :invoke [:fn :args]
    :def [:ns :name] :let [:bindings :body] :let-values [:names :init :body]
    :loop [:bindings :body] :recur [:args]
-   :fn [:arities] :lazy-fn [:arities :src-form :reenv]
+   :fn [:arities] :lazy-fn [:fn]
    :vector [:items] :map [:pairs] :set [:items] :quote [:form]
    :throw [:expr] :coerce [:kind :expr] :try [:body]
    :host-call [:target :method :args] :set-var [:the-var :val]

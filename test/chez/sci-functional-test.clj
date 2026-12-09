@@ -11,6 +11,9 @@
                          ", got " (pr-str actual))
                     {:label label :expected expected :actual actual}))))
 
+(check= "direct eval-string under lazy fn loading" 3
+        (sci/eval-string "(+ 1 2)"))
+
 (let [ctx (sci/init {})]
   (check= "basic evaluation" 3
           (sci/eval-string* ctx "(+ 1 2)"))

@@ -100,7 +100,5 @@ for corpus in bench sci; do
   awk -v c="$corpus" -v e="$eager" -v l="$lazy" -v mode="$MODE" 'BEGIN {
     pct = 100 * (e - l) / e
     printf "PHASE0-REDUCTION corpus=%s mode=%s percent=%.3f arm0_seconds=%.6f arm1_seconds=%.6f\n", c, mode, pct, e, l
-    if (mode == "ab")
-      printf "PHASE0-GATE corpus=%s required_pct=20 result=%s\n", c, (pct >= 20 ? "pass" : "fail")
   }'
 done

@@ -24,7 +24,7 @@ case "$corpus" in
   sci)
     cd "$root"
     requires="(require 'sci.core 'clojure.tools.reader)"
-    checksum="(+ (count (ns-publics 'sci.core)) (count (pr-str (clojure.tools.reader/read-string \"(+ 1 2)\"))))"
+    checksum="(+ (sci.core/eval-string \"(+ 1 2)\") (count (ns-publics 'sci.core)) (count (pr-str (clojure.tools.reader/read-string \"(+ 1 2)\"))))"
     set -- "$jolt" -Sdeps '{:paths ["vendor/tools.reader/src/main/clojure"] :deps {borkdude/sci {:local/root "vendor/sci"}}}'
     ;;
   *) echo "usage: $0 [bench|sci]" >&2; exit 2 ;;

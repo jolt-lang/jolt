@@ -752,28 +752,11 @@
           thunk))
       (thunk)))
 
-;; Full analysis of a validated lazy def runs on its first call, in the source
-;; and compiler-binding extent captured at load. THUNK receives the ordinary
-;; analysis context and full :fn node and performs Tier-0 preparation in that
-;; same extent. analyze-in itself keeps lazy construction disabled.
-(define (ce-with-lazy-fn-compilation form ns reenv bindings thunk)
-  ((sa-baked-global 'jolt-with-thread-bindings)
-   bindings
-   (lambda ()
-     (let ((lb (jolt-get reenv ce-kw-line-base jolt-nil)))
-       (parameterize ((jolt-aot-capture #f)
-                      (jolt-aot-tier0-tee #f)
-                      (jolt-eval-site-armed #f)
-                      (jolt-current-source (hc-form-position form))
-                      (jolt-emit-line-base (and (fixnum? lb) lb))
-                      (jolt-name-frame
-                        (make-jolt-name-frame (jolt-form-name-base (jolt-hash form) ns "l:"))))
-         (let* ((ctx (make-analyze-ctx ns))
-                (node (parameterize ((hc-compiling-to-run #t))
-                        ((var-deref "jolt.analyzer" "analyze-in")
-                         ctx form reenv (jolt-vector)))))
-           (jolt-check-node! node)
-           (thunk ctx node)))))))
+;; Deferred passes and Tier-0 construction retain the definition's dynamic
+;; compiler state for the hot-tier source they pack. The body IR itself is
+;; already complete and is not analyzed again.
+(define (ce-with-lazy-fn-preparation dyn thunk)
+  (ce-with-site-dyn dyn thunk))
 
 ;; OPT: the site's DYN, then its OWNER -- the fn registry name a Tier-0 literal
 ;; that can own specializer sites answers to (interp.ss t0-make-tier), or #f.
@@ -874,13 +857,15 @@
 (define ce-kw-loop (keyword #f "loop"))
 (define ce-kw-init (keyword #f "init"))
 (define ce-kw-lazy-fn (keyword #f "lazy-fn"))
-(define ce-kw-tier0-punt? (keyword #f "tier0-punt?"))
-(define (ce-lazy-punt? node)
-  (and (pmap? node)
-       (let ((init (jolt-get node ce-kw-init jolt-nil)))
-         (and (pmap? init)
-              (eq? (jolt-get init ce-kw-op jolt-nil) ce-kw-lazy-fn)
-              (jolt-truthy? (jolt-get init ce-kw-tier0-punt? jolt-nil))))))
+(define ce-kw-fn (keyword #f "fn"))
+(define (ce-eager-node node)
+  (if (pmap? node)
+      (let ((init (jolt-get node ce-kw-init jolt-nil)))
+        (if (and (pmap? init)
+                 (eq? (jolt-get init ce-kw-op jolt-nil) ce-kw-lazy-fn))
+            (jolt-assoc node ce-kw-init (jolt-get init ce-kw-fn jolt-nil))
+            node))
+      node))
 (define (ce-find-loop n)
   (cond
     ((pmap? n)
@@ -943,10 +928,8 @@
           (set-box! slot #f)
           (parameterize ((ce-preanalyzed #f)
                          (jolt-name-frame (vector-ref pre 2))
-                         (jolt-eval-site-armed #f)
-                         (hc-expansion-replay (hc-expansion-log))
-                         (hc-resolution-replay (hc-resolution-log)))
-            (jolt-analyze-emit-form* form ns)))
+                         (jolt-eval-site-armed #f))
+            (ce-emit-node (vector-ref pre 3) (vector-ref pre 4) (vector-ref pre 5))))
         (parameterize ((jolt-name-frame (make-jolt-name-frame (jolt-form-name-base (jolt-hash form) ns ""))))
           (jolt-analyze-emit-form* form ns)))))
 ;; Snapshot of the default jolt-analyze-emit-form so interp.ss can detect a
@@ -1315,55 +1298,43 @@
              (ce-tier0-enabled?))
         (let* ((armed (jolt-eval-site-armed))
                (frame (make-jolt-name-frame (jolt-form-name-base (jolt-hash form) ns "")))
-               ;; reanalyzed eagerly before emission, relative to the form's base
+               ;; Compiled fallback emits the same fully analyzed body, relative
+               ;; to the form's base, with only its lazy wrapper removed.
                (emit (lambda (node ctx)
-                       (parameterize ((ce-preanalyzed (box (vector form ns frame node ctx armed)))
-                                      (jolt-emit-line-base base))
-                         (jolt-analyze-emit-form form ns)))))
+                       (let ((node (ce-eager-node node)))
+                         (parameterize ((ce-preanalyzed (box (vector form ns frame node ctx armed)))
+                                        (jolt-emit-line-base base))
+                           (jolt-analyze-emit-form form ns))))))
           ;; analyzed under the form's line base, as the compiled path is, so a
           ;; class is named the same whichever tier runs it (objx-pos-id)
           ;; each macro expansion, logged for the sites Tier-0 makes from this
           ;; form to keep (host-contract.ss hc-expansion-log): a tier-up analyzes
           ;; their source again without running a macro a second time
           (let*-values (((xlog) (make-eq-hashtable))
-                        ((xres) (make-eq-hashtable))
                         ((node ctx)
                          (parameterize ((hc-probe-expansions probe)
                                         (hc-expansion-log xlog)
-                                        (hc-resolution-log xres)
                                         (jolt-emit-line-base base)
                                         (jolt-name-frame frame)
                                         (jolt-eval-site-armed #f))
                            (ce-analyze-form form ns armed #t))))
             (let* ((saved5 (vector-ref frame 5))
                    (thunk-or-punt
-                    (if (ce-lazy-punt? node)
-                        ce-tier0-punt
-                        (parameterize ((jolt-name-frame frame)
-                                       (hc-expansion-log xlog)
-                                       (hc-resolution-log xres))
-                          (ce-tier0-try-eval node ctx ns armed form outer)))))
+                    (parameterize ((jolt-name-frame frame)
+                                   (hc-expansion-log xlog))
+                      (ce-tier0-try-eval node ctx ns armed form outer))))
               (if (eq? thunk-or-punt ce-tier0-punt)
                   (begin
                     (vector-set! frame 5 saved5)
-                    (ce-run-emitted
-                      (parameterize ((hc-expansion-log xlog)
-                                     (hc-resolution-log xres))
-                        (emit node ctx))
-                      form ns outer base))
+                    (ce-run-emitted (emit node ctx) form ns outer base))
                   (let ((cap (jolt-aot-capture)))
-                    ;; Emit-only tee for Tier-0 AOT cache admission: reanalyze the
-                    ;; original form eagerly, emit Scheme into `cap` without calling
-                    ;; Chez eval, then run the Tier-0 thunk. Reset frame slot 5 first
-                    ;; so emitted jfn$ literal names match Tier-0 and compiled runs.
+                    ;; Emit-only tee for Tier-0 AOT cache admission: emit the
+                    ;; preanalyzed eager body into `cap` without calling Chez eval,
+                    ;; then run the Tier-0 thunk. Reset frame slot 5 first so emitted
+                    ;; jfn$ literal names match Tier-0 and compiled runs.
                     (when (and cap (jolt-aot-tier0-tee))
                       (vector-set! frame 5 saved5)
-                      (ce-capture-unit!
-                        cap
-                        (parameterize ((hc-expansion-log xlog)
-                                       (hc-resolution-log xres))
-                          (emit node ctx))
-                        base))
+                      (ce-capture-unit! cap (emit node ctx) base))
                     ;; the IR the thunk interprets carries absolute lines
                     (ce-run-thunk cap thunk-or-punt #f))))))
         (let ((scm (parameterize ((hc-probe-expansions probe) (jolt-emit-line-base base))

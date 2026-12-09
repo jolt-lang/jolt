@@ -4,19 +4,20 @@
 (def failures (atom []))
 (defn chk [label ok] (when-not ok (swap! failures conj label)))
 
-(chk "lazy IR is a source-carrying leaf"
+(chk "lazy IR retains a fully analyzed fn"
      (empty? (jolt.ir/node-problems
-               {:op :lazy-fn :arities [] :src-form '(fn* [x] x) :reenv {}})))
+               {:op :lazy-fn :fn {:op :fn :arities []}})))
 (chk "lazy loading is enabled by its opt-in flag"
      (true? (jolt.host/lazy-fn-enabled?)))
 
-(def validate-ctx (jolt.host/ctx-for-ns "lazy-fn-test"))
-(def validate-env (@#'jolt.analyzer/empty-env))
-(defn validate [form]
-  (@#'jolt.analyzer/validate-in validate-ctx form validate-env []))
+(def analyze-ctx (jolt.host/ctx-for-ns "lazy-fn-test"))
+(def analyze-env (@#'jolt.analyzer/empty-env))
+(defn analyze-top [form]
+  (binding [jolt.analyzer/*lazy-fn-analysis* true]
+    (jolt.analyzer/analyze analyze-ctx form)))
 (defn error-kind [form]
   (try
-    (validate form)
+    (analyze-top form)
     nil
     (catch Throwable _ :load-error)))
 
@@ -30,54 +31,38 @@
   x)
 (defmacro bad-macro [x]
   (throw (ex-info "bad macro" {:form x})))
-(def full-analysis-source (atom nil))
-(defmacro full-analysis-probe [x]
-  (reset! full-analysis-source
-          (:src-form (jolt.analyzer/analyze-in
-                       validate-ctx '(fn* [y] y) validate-env [])))
-  x)
-(def top-analysis-source (atom nil))
-(defmacro top-analysis-probe [x]
-  (reset! top-analysis-source
-          (:src-form (jolt.analyzer/analyze validate-ctx '(fn* [y] y))))
-  x)
 
-(chk "validation returns a lazy fn leaf"
-     (= :lazy-fn (:op (validate '(fn* [x] (inc x))))))
-(def counted-validation (validate '(fn* [x] (counted x))))
-(chk "validation expands a macro once"
+(chk "lazy analysis stores complete body IR"
+     (let [node (:init (analyze-top '(def f (fn* [x] (inc x)))))]
+       (and (= :lazy-fn (:op node))
+            (= :fn (get-in node [:fn :op]))
+            (= :invoke (get-in node [:fn :arities 0 :body :op])))))
+(def counted-analysis (analyze-top '(def counted-f (fn* [x] (counted x)))))
+(chk "full lazy analysis expands a macro once"
      (= 1 @macro-runs))
-(chk "reading a validation result does not expand its macro again"
-     (and (= :lazy-fn (:op counted-validation))
-          (= '(fn* [x] (counted x)) (:src-form counted-validation))
+(chk "reading retained full IR does not expand its macro again"
+     (and (= :lazy-fn (get-in counted-analysis [:init :op]))
+          (= '(fn* [x] (counted x)) (get-in counted-analysis [:init :fn :src-form]))
           (= 1 @macro-runs)))
-(chk "validation preserves lexical locals in macro env"
-     (do (validate '(fn* [x] (env-probe x)))
+(chk "full lazy analysis preserves lexical locals in macro env"
+     (do (analyze-top '(def env-f (fn* [x] (env-probe x))))
          (true? @macro-env-has-x)))
-(chk "validation rejects an unresolved symbol at load"
-     (= :load-error (error-kind '(fn* [] missing-forward-reference))))
-(chk "validation rejects a macro error at load"
-     (= :load-error (error-kind '(fn* [x] (bad-macro x)))))
-(chk "validation follows namespaced host interop"
-     (= :lazy-fn (:op (validate '(fn* [x] (java.lang.String/valueOf x))))))
-(chk "validation does not leak into reentrant full analysis"
-     (do (validate '(fn* [x] (full-analysis-probe x)))
-         (= '(fn* [y] y) @full-analysis-source)))
-(chk "validation does not leak into reentrant top-level analysis"
-     (do (validate '(fn* [x] (top-analysis-probe x)))
-         (= '(fn* [y] y) @top-analysis-source)))
+(chk "full lazy analysis rejects an unresolved symbol at load"
+     (= :load-error (error-kind '(def missing-f (fn* [] missing-forward-reference)))))
+(chk "full lazy analysis rejects a macro error at load"
+     (= :load-error (error-kind '(def bad-macro-f (fn* [x] (bad-macro x))))))
+(chk "full lazy analysis follows namespaced host interop"
+     (= :lazy-fn (:op (:init (analyze-top
+                               '(def host-f (fn* [x] (java.lang.String/valueOf x))))))))
 (chk "full analyze-in remains eager"
      (= :fn (:op (jolt.analyzer/analyze-in
-                   validate-ctx '(fn* [x] (inc x)) validate-env []))))
-
-(defn analyze-top [form]
-  (binding [jolt.analyzer/*lazy-fn-analysis* true]
-    (jolt.analyzer/analyze validate-ctx form)))
+                   analyze-ctx '(fn* [x] (inc x)) analyze-env []))))
 (def lazy-def-analysis (analyze-top '(def f (fn* [x] (inc x)))))
 (chk "a direct top-level def initializer is lazy"
      (= :lazy-fn (get-in lazy-def-analysis [:init :op])))
 
-(def retained-node (:init (analyze-top '(defn retained-f [x] (inc x)))))
+(def retained-lazy (:init (analyze-top '(defn retained-f [x] (inc x)))))
+(def retained-node (:fn retained-lazy))
 (chk "a lazy defn retains its self name"
      (= "retained-f" (:name retained-node)))
 (chk "a lazy defn retains its class"
@@ -89,21 +74,14 @@
        (and (= "retained-f" (:def-name reenv))
             (contains? reenv :jolt.analyzer/file)
             (contains? reenv :jolt.analyzer/line-base))))
-(def dynamic-binding-node
-  (:init (binding [*unchecked-math* true]
-           (analyze-top '(def dynamic-f (fn* [x] (inc x)))))))
-(chk "a lazy defn retains definition-time compiler bindings"
-     (and (true? (get (:compiler-bindings dynamic-binding-node) #'*unchecked-math*))
-          (identical? *ns* (get (:compiler-bindings dynamic-binding-node) #'*ns*))
-          (contains? (:compiler-bindings dynamic-binding-node) #'*assert*)
-          (contains? (:compiler-bindings dynamic-binding-node) #'*compiler-options*)))
 (chk "a lazy fn retains once metadata"
-     (true? (:once (:init (analyze-top '(def once-f (^{:once true} fn* [x] x)))))))
+     (true? (get-in (analyze-top '(def once-f (^{:once true} fn* [x] x)))
+                    [:init :fn :once])))
 (chk "a nested capturing fn remains eager"
      (= :fn (get-in (analyze-top '(let [n 1] (fn [x] (+ n x)))) [:body :op])))
 (chk "a nested non-capturing fn in a direct initializer remains eager"
      (= :fn (get-in (analyze-top '(def direct-nested (fn* [] (fn* [y] y))))
-                    [:init :arities 0 :body :op])))
+                    [:init :fn :arities 0 :body :op])))
 (chk "eager direct-initializer analysis does not leak eligibility into a nested fn"
      (= :fn (get-in (analyze-top '(def eager-direct-nested
                                     (^{:jolt/same-objx true} fn* [] (fn* [y] y))))
@@ -113,7 +91,7 @@
                     [:init :args 0 :op])))
 (chk "build and single-stage AOT analysis remain eager without the runtime gate"
      (= :fn (get-in (jolt.analyzer/analyze
-                      validate-ctx '(def build-aot-f (fn* [x] (inc x))))
+                      analyze-ctx '(def build-aot-f (fn* [x] (inc x))))
                     [:init :op])))
 (let [captured (jolt.host/call-with-capture
                  true
@@ -148,10 +126,10 @@
              (ex-message forward-error))))
 
 (load-string "(ns lazy-shadow-test) (defn f [] (get {:a 1} :a)) (defn get [url opts] [:shadow url opts])")
-(chk "first-call analysis preserves load-time symbol resolution"
+(chk "retained IR preserves load-time symbol resolution"
      (= 1 (lazy-shadow-test/f)))
 (dotimes [_ 1001] (lazy-shadow-test/f))
-(chk "hot-tier analysis preserves load-time symbol resolution"
+(chk "resolve-epoch fallback preserves the load-time result"
      (= 1 (lazy-shadow-test/f)))
 
 (reset! macro-runs 0)
@@ -159,8 +137,10 @@
 (def original-wrapper f)
 (defmacro counted [x]
   (throw (ex-info "counted was expanded again" {:form x})))
-(chk "a fixed-arity lazy defn materializes on its first call"
-     (= 42 (f 41)))
+(chk "first-call materialization uses retained IR without analyze-in"
+     (with-redefs [jolt.analyzer/analyze-in
+                   (fn [& _] (throw (ex-info "unexpected first-call analysis" {})))]
+       (= 42 (f 41))))
 (chk "a lazy defn preserves its wrapper identity"
      (identical? original-wrapper f))
 (chk "a lazy defn preserves its class"
@@ -190,20 +170,11 @@
 
 (binding [*unchecked-math* true]
   (eval '(defn dynamic-lazy-f [^long a] (+ a 1))))
-(def dynamic-analysis-bindings (atom nil))
 (def dynamic-result
-  (let [original-analyze-in jolt.analyzer/analyze-in]
-    (with-redefs [jolt.analyzer/analyze-in
-                  (fn [ctx form reenv locals]
-                    (reset! dynamic-analysis-bindings
-                            [(ns-name *ns*) *unchecked-math*])
-                    (original-analyze-in ctx form reenv locals))]
-      (binding [*ns* (the-ns 'user) *unchecked-math* false]
-        (dynamic-lazy-f Long/MAX_VALUE)))))
-(chk "first-call analysis restores definition-time dynamic compiler state"
+  (binding [*ns* (the-ns 'user) *unchecked-math* false]
+    (dynamic-lazy-f Long/MAX_VALUE)))
+(chk "retained IR preserves definition-time unchecked math"
      (= Long/MIN_VALUE dynamic-result))
-(chk "first-call analysis restores both namespace and unchecked-math bindings"
-     (= ['lazy-fn-test true] @dynamic-analysis-bindings))
 
 (def lazy-host-runs (atom 0))
 (defmacro lazy-host-counted [x]
@@ -213,17 +184,24 @@
   (lazy-host-counted (jolt.ffi/__layout [:struct [[:x :int32]]])))
 (chk "a Tier-0-punting host form falls back and runs correctly"
      (map? (lazy-host-f)))
-(chk "eager fallback replays the validation expansion exactly once"
+(chk "eager compiled fallback expands the body macro exactly once"
      (= 1 @lazy-host-runs))
 
+(defn lazy-reify-f [] (reify Object (toString [_] "ok")))
+(chk "a load-time reify layout stays on ordinary eager Tier-0"
+     (= "ok" (str (lazy-reify-f))))
+
+(def original-multi-wrapper multi-f)
 (def tiered-before
   (jolt.scheme/eval-string "(cdr (assq 'tiered-up (jolt-tier0-stats)))"))
-(dotimes [_ 1001] (f 41))
+(dotimes [_ 1001] (multi-f 41))
 (def tiered-after
   (jolt.scheme/eval-string "(cdr (assq 'tiered-up (jolt-tier0-stats)))"))
 (chk "a materialized lazy defn still tiers up when hot"
      (> tiered-after tiered-before))
-(chk "hot tier-up preserves the lazy wrapper and macro expansion"
+(chk "ordinary hot tier-up preserves the lazy wrapper"
+     (identical? original-multi-wrapper multi-f))
+(chk "a macro redefinition leaves the load-time result and wrapper intact"
      (and (identical? original-wrapper f) (= 42 (f 41)) (= 1 @macro-runs)))
 
 (def concurrent-runs (atom 0))
@@ -258,13 +236,15 @@
 (chk "an escaping self-reference returns the original lazy wrapper"
      (identical? original-escaping-wrapper (escaping-self)))
 
-(defn bad [x] (+ 1 (recur 0)))
-(def bad-error (try (bad 0) nil (catch Throwable e e)))
-(chk "first-call full analysis rejects a non-tail recur"
+(def bad-error
+  (try
+    (load-string "(ns lazy-bad-test)\n(defn bad [x] (+ 1 (recur 0)))")
+    nil
+    (catch Throwable e e)))
+(chk "full lazy analysis rejects a non-tail recur at load"
      (= :analyze/invalid-recur (:jolt.error/kind (ex-data bad-error))))
-(chk "a first-call analysis error names the defining file and original line"
-     (and (= (:file (meta #'bad)) (:jolt.error/file (ex-data bad-error)))
-          (= (:line (meta #'bad)) (:jolt.error/line (ex-data bad-error)))))
+(chk "the load-time analysis error retains its original line"
+     (= 2 (:jolt.error/line (ex-data bad-error))))
 
 (jolt.scheme/eval-string "(t0-stats-reset!)")
 (defn uncalled-f [x] (inc x))
