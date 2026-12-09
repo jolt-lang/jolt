@@ -132,6 +132,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **core.async has upstream's `Channel` protocol.**
+  `clojure.core.async.impl.protocols` now defines `Channel` (`close!`,
+  `closed?`), `Buffer`, `UnblockingBuffer` and `add!`, and every channel
+  (timeout and promise channels included) satisfies `Channel`, so
+  `(impl/closed? ch)` works without reaching into the runtime. `closed?` is a
+  field read and stays true while a closed channel still holds buffered
+  values. `async/close!` on anything that is not a native channel goes through
+  `impl/close!`, as on the JVM, so a `Channel` of your own closes the same
+  way. `clojure.core.async.impl.channels` loads and carries `chan`. A protocol
+  call on a channel (`closed?`, `take!`, `put!`) now finds the channel's
+  class tags first instead of at the end of the host-type chain, about 50 ns
+  a call down from about 270 ns.
+
 - **`defmacro` returns its var, `require :verbose` writes what the JVM writes,
   and a future's `pop-thread-bindings` without a push throws** (#2173).
   `(defmacro m [] 1)` evaluated to `nil`; it is now `#'user/m`, as `defn` and
