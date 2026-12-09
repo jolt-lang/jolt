@@ -3627,6 +3627,11 @@
        ;; a dependency's natives, before any of its code runs
        (ldr-natives-for-file! (or file art) name)
        (when (ldr-verbose?)
+         (ldr-verbose-line (string-append "(clojure.core/load \"/" (ns-name->rel name) "\")")))
+       ;; which file a load took — the artifact or the source — is jolt's to
+       ;; report, not :verbose's (the JVM names only the resource), so it is
+       ;; JOLT_TRACE_LOAD's, on stderr with the per-form trace
+       (when (getenv "JOLT_TRACE_LOAD")
          (display (string-append "Loading " name " from " (or art file) "\n")
                   (current-error-port)))
        (ldr-mark-loaded! name)            ; mark before load so a cycle terminates
@@ -3745,6 +3750,56 @@
     (aot-record-dep! target)
     (load-namespace* target force-named?)))
 
+;; :verbose writes what load-lib would have done as the forms that do it, to
+;; *out* and flushed, in clojure.core's own words: a load is
+;; (clojure.core/load "/clojure/walk"), and after it a libspec's
+;; (clojure.core/in-ns 'user), (clojure.core/alias 's 'clojure.set) and
+;; (clojure.core/refer 'clojure.set :refer '[union]).
+;; Written and flushed through the host, not clojure.core's flush/print-str: a
+;; var the loader dereferences by name is one a tree-shaken app can't prune
+;; (dce.ss dce-runtime-core-roots), and these are only ever symbols, keywords,
+;; vectors and maps, which print and print-str alike.
+(define (ldr-verbose-line s)
+  (jolt-write (string-append s "\n"))
+  (let ((w (var-cell-deref (jolt-var "clojure.core" "*out*"))))
+    (cond ((and (jhost? w) (out-port-writer? w))
+           (flush-output-port (current-output-port)))
+          ((if (jhost? w) (host-method-ref (jhost-tag w) "flush") (iface-method w "flush" #f))
+           (record-method-dispatch w "flush" (jolt-list))))))
+
+(define (ldr-print-str v) (jolt-pr-str v))
+
+;; load-lib's lines for one libspec, in its order. need-ns is (or as use): only
+;; then does it name the namespace it is in. The refer lists the filters in
+;; select-keys' order, :exclude :only :rename :refer, each value print-str'd.
+(set-ns-verbose-libspec!
+  (lambda (target opts use?)
+    (when (ldr-verbose?)
+      (let ((opt (lambda (k) (let ((e (assoc k opts))) (and e (jolt-truthy? (cdr e)) (cdr e))))))
+        (when (or (opt "as") use?)
+          (ldr-verbose-line (string-append "(clojure.core/in-ns '"
+                                           (chez-current-ns) ")")))
+        (let ((as (opt "as")))
+          (when as
+            (ldr-verbose-line (string-append "(clojure.core/alias '" (ldr-print-str as)
+                                             " '" target ")"))))
+        (let ((as-alias (opt "as-alias")))
+          (when as-alias
+            (ldr-verbose-line (string-append "(clojure.core/alias '" (ldr-print-str as-alias)
+                                             " '" target ")"))))
+        (when (or use? (assoc "refer" opts))
+          (ldr-verbose-line
+            (apply string-append "(clojure.core/refer '" target
+                   (append
+                     (apply append
+                            (map (lambda (k)
+                                   (let ((e (assoc k opts)))
+                                     (if e
+                                         (list " :" k " '" (ldr-print-str (cdr e)))
+                                         '())))
+                                 '("exclude" "only" "rename" "refer")))
+                     (list ")")))))))))
+
 ;; ns-with-load-opts interprets the keyword flags clojure.core's load-libs
 ;; collects, once for the whole call: :reload forces the NAMED libs past the
 ;; dedup, :reload-all forces it off for the whole load (so transitively-required
@@ -3752,7 +3807,9 @@
 (set-ns-with-load-opts!
   (lambda (flags k)
     (let ((reload-all? (and (member "reload-all" flags) #t))
-          (verbose? (and (member "verbose" flags) #t)))
+          ;; (or *loading-verbosely* verbose), as load-lib binds it: a require
+          ;; inside a verbose load (its ns form's) reports too
+          (verbose? (or (ldr-verbose?) (and (member "verbose" flags) #t))))
       (if reload-all?
           (parameterize ((ldr-reload-all? (make-hashtable string-hash string=?))
                          (ldr-verbose? verbose?))
