@@ -47,7 +47,7 @@
     false
     (case (:op node)
       :local (= nm (:name node))
-      (:const :quote :regex :var :the-var :host :host-static) false
+      (:const :quote :regex :var :the-var :host :host-static :load-time-value) false
       (:let :loop)
       (let [bs (:bindings node)]
         (or (boolean (some (fn [b] (node-refs-local? (nth b 1) nm)) bs))
@@ -135,11 +135,17 @@
           (let [[ue if-node] (unwrap-user-binding (:inner cls-info) evar)]
             (match-sentinel-if if-node ue evar cls-info)))))))
 
+;; Does BODY hold a throw of the sentinel that the try can jump for? Only a
+;; throw written in the try's own code counts: a fn body runs who knows when
+;; (lambda.clj clears the table at every fn boundary), and a load-time-value's
+;; expression is hoisted out to run as the unit loads, where the try's escape
+;; continuation does not exist. A nested try with a catch takes its body's
+;; throws itself; its handler and finally still run in this try's extent.
 (defn- has-lexical-throw? [node sk]
   (if-not (map? node)
     false
     (case (:op node)
-      (:const :quote :regex :local :var :the-var :host :host-static :fn) false
+      (:const :quote :regex :local :var :the-var :host :host-static :fn :load-time-value) false
       :throw (or (= sk (sentinel-key-of (:expr node)))
                  (has-lexical-throw? (:expr node) sk))
       (:let :loop)
@@ -162,7 +168,7 @@
   (if-not (map? node)
     false
     (case (:op node)
-      (:const :quote :regex :local :var :the-var :host :host-static :fn) false
+      (:const :quote :regex :local :var :the-var :host :host-static :fn :load-time-value) false
       :try (or (some? (:finally node))
                (body-has-finally? (:body node))
                (body-has-finally? (:catch-body node)))
@@ -174,12 +180,24 @@
 ;; ---------------------------------------------------------------------------
 ;; Standard try/catch/finally emission
 
+;; A try's body runs in a closure of guard's or dynamic-wind's. Under debug
+;; locals it is a tail region of its own, so its leaves keep the scope live there.
+;; On Chez a catch or a finally runs its body IN PLACE (rt.ss jolt-guard and
+;; jolt-wind-inline), so nothing erases the enclosing fn's frame and the body's
+;; last call is an ordinary non-tail call: it is emitted as one, restoring the
+;; site slot as it returns, or its stale tail pair would name the wrong frame
+;; and line in the next trace. (Under guard and dynamic-wind the call into them
+;; was the tail call, and the body's last call stood for the fn's exit.)
 (defn- emit-try-body [emit node]
   (let [in-place? (and (or (:catch-sym node) (:finally node))
                        (not= :gambit (session/target)))]
     (binding [*tail?* (or (some? *dbg-scope*) (and *tail?* (not in-place?)))]
       (emit (:body node)))))
 
+;; Chez names a lambda after its binding. These thunks contain the enclosing
+;; fn's code, so keep its name when dynamic-wind replaces its physical frame,
+;; or when a sentinel try's handler runs as a thunk of its own.
+;; A non-recursive let leaves self-calls in BODY bound to the original fn.
 (defn- emit-named-thunk [body]
   (let [f (str "(lambda () " body ")")]
     (if *trace-frame*
@@ -191,6 +209,9 @@
     (emit-named-thunk body)
     (str "(lambda () " body ")")))
 
+;; A catch's handler: binds the user's name to the unwrapped throwable, puts the
+;; trace slots back, runs the catch body. The same text under Chez's one-shot
+;; escape and Gambit's guard (emit-standard-try).
 (defn- emit-catch-handler [emit node {:keys [cs raw cl ts to chez-slot]}]
   (str "(let ((" (munge-name cs) " (jolt-unwrap-throw " raw "))) "
        (if cl (str "(let ((" cl " (jolt-catch-enter!))) ") "")
@@ -205,6 +226,9 @@
        (if cl ")" "")
        ")"))
 
+;; A finally around CORE: the counted-lock mask edges emit-standard-try
+;; describes, and on Chez the body run in place (rt.ss jolt-wind-inline) where
+;; Gambit hands a thunk to dynamic-wind (#1713).
 (defn- emit-finally-wind [emit core fin]
   (let [lv    (fresh-label "_wl$")
         r     (fresh-label "_wr$")
@@ -272,6 +296,52 @@
          "(if (eq? " gr " jolt-lex-bt) " fast-h
          " (if (jolt-caught? " gr ") (let ((" raw " (jolt-caught-val " gr "))) " full-h ") " gr "))))")))
 
+;; try/catch/finally. throw raises a Chez condition wrapping the jolt value
+;; (jolt-throw = Scheme `raise` of a &jolt-throw condition); catch lowers to
+;; `guard`, whose raw binding is unwrapped via jolt-unwrap-throw so the catch var
+;; receives the jolt value (preserving ex-data/ex-message and the backtrace
+;; identity tag). finally lowers to `dynamic-wind`'s after-thunk, and runs on
+;; success, on catch and on a real escape, but NOT while a fiber park is
+;; unwinding. A park is not an exit — the computation resumes — so running the
+;; finally there would close a file still in use. Every other escape, an
+;; interrupt abort included, is an exit and still runs it.
+;;
+;; The park case is handled by the BEFORE-thunk, which is the shared marker
+;; procedure jolt-finally-in (values.ss) rather than a fresh (lambda () #f) per
+;; site. A park drops exactly the winders carrying that marker before it escapes
+;; (fibers.ss jolt-park-winders), so the after-thunk below never runs on a park
+;; and needs no guard of its own. It used to ask jolt-park-unwinding?, which
+;; cost two procedure calls on every finally exit — and `binding` expands to a
+;; try/finally, so every binding form paid it too.
+;;
+;; This is why the marker must be emitted by NAME and not inlined: the filter
+;; recognises it with eq?.
+;;
+;; THIS IS ALSO THE ONLY dynamic-wind THE BACK END EMITS FOR A jolt FORM -- on
+;; Chez spelled jolt-wind-inline, the same winder with the body run in place, and
+;; a catch's jolt-guard pushes one too (rt.ss) -- and
+;; that fact is load-bearing elsewhere. The cheap park in host/chez/java/sm.ss
+;; escapes the whole winder chain above the carrier's base and resumes through
+;; the fiber thunk, so it does not rewind: any wind between the CPS driver and a
+;; rewritten park site would have its after-thunk fire mid-computation and its
+;; before-thunk never run again. clojure.core.async's pass keeps that from
+;; happening by treating `try` and `fn*` as opaque — `try` because of this clause,
+;; and `fn*` NOT because it winds. A bare fn* emits a plain lambda, which is what
+;; lets the pass wrap its own continuations around park sites; it is opaque because
+;; the pass cannot see what the thunk is handed to, and a host form that takes one
+;; winds around the call. Emitting a wind for anything else means adding that head
+;; to sm-opaque in the same change, and run-gosm.ss section 1c fails if it does
+;; not: it scans the emission for a rewritten park site inside a wind's extent. See
+;; the invariant note at jolt-sm-park!.
+;; Both keys optional.
+;;
+;; With tracing on, a catch also puts the site slots back as they were when the
+;; try began. A non-tail call restores them when it returns, but a throw does not
+;; return: what the throw and the calls it left behind stored would stay there, and
+;; the next host fault would report the thrower as its innermost frame. On Chez the
+;; slot holds the value the fn clause read at entry whenever the clause's own code
+;; runs (lambda.clj site-entry), so the handler stores that, or 0 outside any fn,
+;; with nothing read when the try begins; Gambit saves and restores both slots.
 (defn- emit-standard-try [emit node]
   (let [chez-slot (when (and (:catch-sym node) (trace-frames?) (= :chez (target)))
                     (if *site-call*
@@ -281,10 +351,24 @@
         to   (when ts (fresh-label "_to$"))
         core (if-let [cs (:catch-sym node)]
                (let [raw     (munge-name (:catch-raw-sym node))
+                     ;; Snapshot the throwing line BEFORE the handler body runs:
+                     ;; the body's own calls move the current line, so by the time
+                     ;; it reaches .printStackTrace the line would be the handler's
+                     ;; rather than the fault's. Saved and restored, so a nested
+                     ;; catch cannot leave its throw's line behind for an outer
+                     ;; handler that runs later. Only under tracing — with it off
+                     ;; there are no line stores to snapshot.
                      cl      (when (trace-frames?) (fresh-label "_cl$"))
                      handler (emit-catch-handler emit node {:cs cs :raw raw :cl cl
                                                             :ts ts :to to :chez-slot chez-slot})
                      b-str   (binding [*sentinel-catches* {}] (emit-try-body emit node))
+                     ;; On Chez a one-shot escape where guard takes a full
+                     ;; continuation, which costs in proportion to the stack
+                     ;; depth at the try, around a body run in place (rt.ss
+                     ;; jolt-guard-body, #1713); guard on Gambit. The call/1cc
+                     ;; call is written here, with the try's line marker, so the
+                     ;; fn's frame that returns to it while the body runs has
+                     ;; its line.
                      body    (if (= :gambit (session/target))
                                (str "(guard (" raw " (else " handler ")) " b-str ")")
                                (let [k (fresh-label "_gk$") gr (fresh-label "_gr$")]
@@ -295,6 +379,19 @@
                    body))
                (emit-try-body emit node))]
     (if-let [fin (:finally node)]
+      ;; The edges are masked against an interrupt's escape. run-interruptible
+      ;; leaves its body by jumping out of a timer interrupt, and Chez checks for
+      ;; one at the call into dynamic-wind (after binding's push-thread-bindings,
+      ;; before the winder is up) and between the body's return and the
+      ;; after-thunk (the winder already popped), so an escape there skipped the
+      ;; finally. The counted-lock depth (virtual register 7, host/chez/locks.ss)
+      ;; holds the escape off: raised before the wind, dropped as the body starts,
+      ;; raised again as it returns and dropped as the finally starts, which then
+      ;; runs unmasked and may park. The finally tells a normal exit from a raise
+      ;; or an escape by the depth: only the normal exit left it above the level
+      ;; at entry. Inline register ops and not the jolt-locks syntax, because the
+      ;; emission is also eval'd where only procedures are bound (Gambit's eval
+      ;; sees no shim macro, which is also why this says fx> and not fx>?).
       (emit-finally-wind emit core fin)
       core)))
 

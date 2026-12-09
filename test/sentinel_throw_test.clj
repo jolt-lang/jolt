@@ -202,6 +202,67 @@
           (assert (not (some #(.contains ^String % "_sh$") frames))
                   (str "Spurious _sh$ frame in stack trace: " (pr-str frames))))))))
 
+;; A nested catch whose name shadows the sentinel local: its throw is a
+;; different exception and must not take the outer try's fast path.
+(defn f-catch-rebinds-sentinel []
+  (let [s (Exception. "outer")]
+    (try
+      (try (throw (Exception. "inner"))
+           (catch Exception s (throw s)))
+      (catch Exception e
+        (if (identical? e s) :wrong (.getMessage e))))))
+
+;; reify and letfn bodies are fn boundaries: the try's continuation is gone
+;; by the time they run (reify) or they may run elsewhere (letfn).
+(defn f-reify-escapes []
+  (let [r (try (reify Object (toString [_] (throw my-sentinel)))
+               (catch Exception e (if (identical? e my-sentinel) :wrong (throw e))))]
+    (try (str r) (catch Exception e (if (identical? e my-sentinel) :escaped :other)))))
+
+(defn f-letfn [x]
+  (try
+    (letfn [(g [] (throw my-sentinel))] (if x (g) :no))
+    (catch Exception e (if (identical? e my-sentinel) :handled (throw e)))))
+
+;; The inner handler rethrows the sentinel: it runs inside the outer try.
+(defn f-handler-rethrows-outer [x]
+  (try
+    (try (if x (throw my-sentinel) :a)
+         (catch Exception e (if (identical? e my-sentinel) (throw my-sentinel) (throw e))))
+    (catch Exception e (if (identical? e my-sentinel) :outer (throw e)))))
+
+;; A local sentinel jumping out through a finally still runs the finally.
+(defn f-local-through-finally []
+  (let [s (Exception. "x") log (atom [])]
+    [(try
+       (try (throw s) (finally (swap! log conj :fin)))
+       (catch Exception e (if (identical? e s) :caught (throw e))))
+     @log]))
+
+;; load-time-value's expression is hoisted to run as the unit loads, outside
+;; the try: a throw in it is an ordinary throw, never a jump to the try's
+;; escape continuation, which does not exist there. The emission is checked
+;; because eval runs such a form in the tier-0 interpreter.
+(defn check-load-time-value! []
+  (let [ctx  (scm/call "make-analyze-ctx" "sentinel-throw-test")
+        s    ((scm/proc "jolt-ce-emit")
+              ((scm/proc "jolt-ce-run-passes")
+               ((scm/proc "jolt-ce-analyze") ctx
+                '(fn* [x]
+                   (try (if x
+                          (jolt.host/load-time-value (throw my-sentinel))
+                          (throw my-sentinel))
+                        (catch Exception e
+                          (if (identical? e my-sentinel) :caught (throw e))))))
+               ctx))
+        i    (.indexOf ^String s "(_ltv$")
+        ltv  (when (>= i 0) (subs s i (.indexOf ^String s "(letrec" (int i))))]
+    (assert ltv (str "expected a hoisted load-time-value in: " s))
+    (assert (.contains ^String s "jolt-lex-bt") "expected the direct throw to be lowered")
+    (assert (not (.contains ^String ltv "jolt-lex-bt"))
+            (str "load-time-value throw jumps to an out-of-scope continuation: " ltv))
+    (println "PASS load-time-value throw")))
+
 ;; 3. Emission & linear code-size checks
 (defn check-emission-and-linearity! []
   (let [ctx     (scm/call "make-analyze-ctx" "sentinel-throw-test")
@@ -250,6 +311,12 @@
 (check-many "opaque inner catch"   :inner-caught     #(f-opaque-inner))
 (check-many "nested fn boundary"   :escaped-fn       #(f-nested-fn-boundary))
 
+(check-many "catch rebinds sentinel" "inner"         #(f-catch-rebinds-sentinel))
+(check-many "reify escapes"          :escaped        #(f-reify-escapes))
+(check-many "letfn"                  :handled        #(f-letfn true))
+(check-many "handler rethrows outer" :outer          #(f-handler-rethrows-outer true))
+(check-many "local through finally"  [:caught [:fin]] #(f-local-through-finally))
+
 (let [bomb (Bomb.)]
   (check-many "adv lazy-seq first"    :handled #(adv-lazy-first (lazy-seq (throw my-sentinel))))
   (check-many "adv lazy-seq seq"      :handled #(adv-lazy-seq (lazy-seq (throw my-sentinel))))
@@ -262,5 +329,6 @@
   (check-many "adv finally var mut"   :rethrew-orig #(adv-finally-mutates-var)))
 
 (check-no-sh-frame!)
+(check-load-time-value!)
 (check-emission-and-linearity!)
 (println "ALL SENTINEL-THROW TESTS PASSED!")

@@ -25,6 +25,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- **Sentinel-exception backtracking is about 4x faster.** A `try` whose catch
+  only tests `(identical? e SENTINEL)` and rethrows otherwise, the pattern
+  `core.match` uses to backtrack, now compiles a `(throw SENTINEL)` written in
+  its own body to a direct jump to the handler, skipping the backtrace capture
+  and catch dispatch of a full throw. Throws from called functions, lazy seqs
+  and closures still go through the ordinary catch.
+
 - **An `instance?` miss stays cheap once a library registers an instance
   check.** Loading `jolt.socket`, `jolt.time` or core.async registers a library
   instance check, and every `instance?` miss then called into it and skipped

@@ -3895,7 +3895,7 @@
 ;; caught value travels back in a record of its own type, which the body can
 ;; never return.
 (define-record-type jolt-caught (fields val) (nongenerative jolt-caught-v1) (sealed #t))
-;; Fast lexical sentinel-throw lowering (backend_scheme emit-try / emit-throw-node).
+;; Fast lexical sentinel-throw lowering (backend_scheme/sentinel.clj).
 ;; jolt-lex-bt is a private pair a lexical sentinel throw hands to an enclosing
 ;; try's call/1cc escape continuation; jolt-sentinel-exception? checks the fast
 ;; path for `(catch Exception ...)` without full instance? dispatch.
@@ -3953,7 +3953,7 @@
 ;; (fibers.ss), an escape still runs AFTER, and a resume still rewinds through
 ;; IN. IN is not called on entry: a finally's is the marker, which does nothing.
 ;; AFTER is the emitted cleanup thunk; the back end masks both edges around this
-;; form with the counted-lock depth, as it masked dynamic-wind's (emit-try).
+;; form with the counted-lock depth, as it masked dynamic-wind's (sentinel.clj emit-standard-try).
 ;; The push and the pop are procedures for the compile-time reason jolt-guard-body
 ;; gives.
 (define (jolt-wind-enter! in after)

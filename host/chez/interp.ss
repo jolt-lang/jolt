@@ -5945,7 +5945,7 @@
             (set-virtual-register! 7 (fx- (virtual-register 7) 1)))
           (fin-fn frame))))))
 
-;; Fiber-safe try/catch/finally matching backend_scheme.clj emit-try.
+;; Fiber-safe try/catch/finally matching backend_scheme/sentinel.clj emit-standard-try.
 ;; Uses call/1cc + jolt-guard-body (never Scheme `guard`, which promotes one-shot
 ;; continuations to multi-shot and breaks call/1cc and fiber parking).
 ;; The try body runs non-tail whenever catch or finally is present.

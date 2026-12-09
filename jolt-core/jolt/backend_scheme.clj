@@ -1241,19 +1241,40 @@
                      (str "(let ((" v " " d "))" reg creg " " v ")")))]
       (str pre body post))))
 
-;; throw, with the site the reporter needs.
+;; throw, with the site the reporter needs. A throw of a sentinel an enclosing
+;; try in the same fn tests for jumps straight to that try (sentinel.clj).
 (defn- emit-throw-node [node]
   (or (sentinel/emit-sentinel-throw emit node)
       (let [line (or (node-line node) (node-line (:expr node)))
             ch (let [c (or (get node :inline-chain) (get (:expr node) :inline-chain))]
                  (when (and (seq c) (every? (fn [x] (marker-safe-fqn? (nth x 0))) c)) c))
             e (binding [*tail?* false] (emit (:expr node)))
+            ;; A throw never returns, so its site goes in the slot in any
+            ;; position, not only a tail one. What the slot holds otherwise is
+            ;; the tail call that reached this fn, and the reporter would take
+            ;; that caller for the innermost frame. Outside a named fn there
+            ;; is no pair to store, so the slot is emptied instead.
             call (cond
                    (not (trace-frames?)) (emit-call *tail?* "jolt-throw" [e] (or line 0) ch)
                    *trace-site* (sited-tail-call *trace-site* (or line 0) "jolt-throw" [e] ch)
                    :else (let [t (fresh-label "_tt$")]
                            (str "(let* ((" t " " e ")) (set-virtual-register! 2 0) "
                                 (plain-call "jolt-throw" [t]) ")")))]
+        ;; A macro-built throw has no :pos — `assert` expands to one, and the
+        ;; app.util fixture reaches it through a user macro besides — so a
+        ;; site with a chain but no line still emits a marker, with line 0.
+        ;; 0 is not a line: srcreg-entry-frames drops it and the renderer
+        ;; falls back to the callee's DEFINING line. That is close to, but
+        ;; not always identical to, what the un-inlined build reports — there
+        ;; the frame is located by the nearest marker inside the callee's own
+        ;; compiled body, which for the app.util fixture is the macro's line
+        ;; (64) rather than the defn's (66). The frame is named correctly
+        ;; either way; only a macro-generated site whose neighbours were
+        ;; const-folded away can differ, and it differs by pointing at the fn
+        ;; instead of into the macro that wrote it.
+        ;;
+        ;; Without a chain the lineless case still emits nothing, because
+        ;; there the nearest enclosing marker is a better answer than 0.
         (if (and (trace-frames?) (or line ch))
           (str "#|" (if line (marker-head line) "L0")
                (if ch (apply str (map (fn [x] (str "@" (nth x 0) "@" (nth x 1))) ch)) "")
@@ -1528,6 +1549,9 @@
              *recur-target* nil
              *known-procs* {}
              *array-vecs* {}
+             ;; a sentinel try's escape continuation does not exist where
+             ;; the hoisted expression runs
+             *sentinel-catches* {}
              *letrec-binders* #{}
              *dl-self* nil
              ;; per-fn emission state: the site-call helper and the frame names
