@@ -111,6 +111,28 @@
 
 (defn- empty-env [] {:locals #{} :hints {}})
 
+(def ^:dynamic *validation-mode* false)
+(def ^:private validation-summary-keys
+  {:const [:val]
+   :local [:name :hint :dcast]
+   :var [:ns :name :num-ret :jvm-long-ret]
+   :host-static [:class :member :entry]
+   :host-new [:class :args]
+   :if [:then :else]
+   :do [:ret]
+   :let [:bindings :body]
+   :fn [:name :arities :class :once]
+   :vector [:items]
+   :map [:pairs]
+   :set [:items]
+   :quote [:form]
+   :coerce [:kind :expr :cast-fn]
+   :invoke [:fn :args :arg-casts :jvm-prim-ret]
+   :host-call [:method :target :target-class :args :jvm-prim-ret]})
+
+(defn- validation-summary [node]
+  (select-keys node (conj (get validation-summary-keys (:op node) []) :op :jtag)))
+
 ;; ---- the JVM class each piece of code would compile into -------------------------
 ;; A reify names its class after the code it sits in, as Compiler does: the
 ;; enclosing fn's class (its trailing __N trimmed) or the namespace, then
@@ -217,10 +239,12 @@
         senv (assoc env :cx (if (= cx :eval) :eval :statement))
         lenv (assoc env :cx cx)
         v (mapv (fn [i] (analyze ctx (nth fs i) (if (= i (dec n)) lenv senv))) (range n))]
-    (cond
-      (zero? n) (const nil)
-      (= 1 n) (first v)
-      :else (do-node (subvec v 0 (dec n)) (peek v)))))
+    (if *validation-mode*
+      (if (zero? n) (const nil) (peek v))
+      (cond
+        (zero? n) (const nil)
+        (= 1 n) (first v)
+        :else (do-node (subvec v 0 (dec n)) (peek v))))))
 ;; The fn a try or loop is wrapped in when its context asks for one.
 (defn- wrapper-env [ctx form env]
   (assoc env :objx (objx-in ctx env [:fn nil (form-position form)]) :here :return
@@ -405,7 +429,7 @@
         ;; where a recur against THIS arity may legally sit, so it is where the
         ;; tail-position check starts.
         body-node (analyze-body ctx body (dissoc env* :body-cx) (or (:body-cx env*) :return))
-        _ (check-recur-tails! body-node)
+        _ (when-not *validation-mode* (check-recur-tails! body-node))
         arity {:params fixed
                :body body-node}
         ;; carry record param hints (name -> ctor-key) for the inference to seed
@@ -506,10 +530,10 @@
                                rest-items)))
                :else (analysis-error :analyze/invalid-fn-parameters
                                      "Parameter declaration should be a vector"))
-        ;; :src-form is the original post-expansion (fn* params body…) form —
-        ;; what the image rebuilds from; :free-names the original names of the
-        ;; locals it captures. Attached to named fns too (invisible to emission
-        ;; unless read; the prelude mint ignores them).
+        ;; In full analysis, :src-form is the original post-expansion
+        ;; (fn* params body…) form — what the image rebuilds from; :free-names
+        ;; the original names of the locals it captures. Attached to named fns
+        ;; too (invisible to emission unless read; the prelude mint ignores them).
         ;;
         ;; The rebuild exists to normalize a clojure.core-QUALIFIED head (a macro's
         ;; syntax-quote can produce one, and analyze-list* dispatches on either
@@ -522,11 +546,13 @@
         ;; the two are equal and not identical, and the back end has no cheap way to
         ;; discover the relationship — jolt seqs do not cache their hash, so testing
         ;; equality costs the subtree the sharing was meant to save.
-        free-names (fn-free-names (:arities node) fn-name)
-        node (assoc node
-                    :src-form (if (fn-head-canonical? items) form (cons 'fn* (rest items)))
-                    :free-names free-names
-                    :reenv (site-reenv env0 free-names *file* (unit-line-base)))
+        node (if *validation-mode*
+               node
+               (let [free-names (fn-free-names (:arities node) fn-name)]
+                 (assoc node
+                        :src-form (if (fn-head-canonical? items) form (cons 'fn* (rest items)))
+                        :free-names free-names
+                        :reenv (site-reenv env0 free-names *file* (unit-line-base)))))
         node (if fn-class (assoc node :class fn-class) node)
         ;; ^{:once true} on the fn* symbol, as the reference's lazy-seq writes it:
         ;; the fn runs at most once, so its captures may be let go as it runs
@@ -895,10 +921,12 @@
         ;; The other recur-target root (see analyze-arity): a recur
         ;; against THIS loop may only sit in tail position of its body.
         body-node (loop-body ctx (mapv first pairs) body-env #(analyze-body ctx (drop 2 items) % :return))]
-    (check-recur-tails! body-node)
-    ;; its source and env, for Tier-0 to compile it mid-run (interp.ss t0-osr)
-    {:op :loop :bindings pairs :body body-node :src-form form
-     :reenv (site-reenv (with-local-info env0 env*) nil *file* (unit-line-base))}))
+    (when-not *validation-mode* (check-recur-tails! body-node))
+    (if *validation-mode*
+      {:op :loop :bindings pairs :body body-node}
+      ;; its source and env, for Tier-0 to compile it mid-run (interp.ss t0-osr)
+      {:op :loop :bindings pairs :body body-node :src-form form
+       :reenv (site-reenv (with-local-info env0 env*) nil *file* (unit-line-base))})))
 
 (defn- analyze-recur [ctx form items env]
   (let [arity (:recur-arity env)
@@ -1838,6 +1866,24 @@
 (defn- jtag-node [node m]
   (if (and (map? m) (get m :tag)) (assoc node :jtag true) node))
 
+(defn- validate-in [ctx form reenv locals]
+  (binding [*file* (::file reenv)
+            *positioned-form-box* (atom nil) *expansion-box* (atom nil)
+            *macro-run-box* (atom nil) *jmemo* (or *jmemo* (jmemo))
+            *validation-mode* true]
+    (let [env (update (dissoc reenv ::file ::line-base ::ret-nhint) :locals (fnil into #{}) locals)
+          node (with-ret-nhint (analyze ctx form env) (::ret-nhint reenv))
+          items (vec (form-elements form))
+          lazy-reenv (site-reenv env #{} *file* (unit-line-base))
+          lazy-reenv (if-let [kind (::ret-nhint reenv)]
+                       (assoc lazy-reenv ::ret-nhint kind)
+                       lazy-reenv)]
+      (assoc node
+             :op :lazy-fn
+             :src-form (if (fn-head-canonical? items) form (cons 'fn* (rest items)))
+             :reenv lazy-reenv
+             :fnsrc-ns (compile-ns ctx)))))
+
 ;; FORM, a fn* (or loop*) literal whose node carried REENV, analyzed again in
 ;; that env with LOCALS (names) bound: how Tier-0 compiles a hot fn or loop
 ;; (interp.ss t0-tierup!, t0-osr). The caller binds the line base
@@ -1845,7 +1891,8 @@
 (defn analyze-in [ctx form reenv locals]
   (binding [*file* (::file reenv)
             *positioned-form-box* (atom nil) *expansion-box* (atom nil)
-            *macro-run-box* (atom nil) *jmemo* (or *jmemo* (jmemo))]
+            *macro-run-box* (atom nil) *jmemo* (or *jmemo* (jmemo))
+            *validation-mode* false]
     (-> (analyze ctx form (update (dissoc reenv ::file ::line-base ::ret-nhint) :locals (fnil into #{}) locals))
         (with-ret-nhint (::ret-nhint reenv)) ; a def's name hint (with-def-ret-nhint)
         (assoc :fnsrc-ns (compile-ns ctx)))))
@@ -1862,7 +1909,8 @@
    ;; :compile-syntax-check, not the outer macro's run.
    (binding [*positioned-form-box* (or *positioned-form-box* (atom nil))
              *expansion-box* (or *expansion-box* (atom nil))
-             *macro-run-box* (atom nil) *jmemo* (or *jmemo* (jmemo))]
+             *macro-run-box* (atom nil) *jmemo* (or *jmemo* (jmemo))
+             *validation-mode* false]
      (try
        ;; ` is a reader macro in Clojure, so a form is already past its backticks
        ;; by the time anything looks at it. jolt reads one to a marker and lowers
@@ -1878,22 +1926,23 @@
               :fnsrc-ns (compile-ns ctx))
        (catch Throwable e (throw (as-analysis-diagnostic e))))))
   ([ctx form env]
-   (cond
-     (form-literal? form) (const form)
-     (form-sym? form) (jtag-node (analyze-symbol ctx form env) (form-sym-meta form))
-     (and (or (:top? env) (:def-name env) (not (contains? #{:expression :eval} (:cx env))))
-          (or (form-vec? form) (form-map? form) (form-set? form)))
-     ;; a collection's elements are expressions (:eval under :eval); at top
-     ;; level it is compiled as a fn, like any non-def form (child-env)
-     (analyze ctx form (assoc (dissoc (if (:top? env) (top-eval-env ctx form env) env) :def-name)
-                              :cx (if (and (not (:top? env)) (= :eval (:cx env))) :eval :expression)))
-     (form-vec? form) (with-coll-meta ctx form env
-                        (vector-node (mapv #(analyze ctx % env) (form-vec-items form))))
-     (form-map? form) (with-coll-meta ctx form env
-                        (map-node (mapv (fn [p] [(analyze ctx (first p) env)
-                                                 (analyze ctx (second p) env)])
-                                        (form-map-pairs form))))
-     (form-set? form) (with-coll-meta ctx form env
-                        (set-node (mapv #(analyze ctx % env) (form-set-items form))))
-     (form-list? form) (jtag-node (analyze-list ctx form env) (form-coll-meta form))
-     :else (analyze-leaf ctx form env))))
+   (let [node (cond
+                (form-literal? form) (const form)
+                (form-sym? form) (jtag-node (analyze-symbol ctx form env) (form-sym-meta form))
+                (and (or (:top? env) (:def-name env) (not (contains? #{:expression :eval} (:cx env))))
+                     (or (form-vec? form) (form-map? form) (form-set? form)))
+                ;; a collection's elements are expressions (:eval under :eval); at top
+                ;; level it is compiled as a fn, like any non-def form (child-env)
+                (analyze ctx form (assoc (dissoc (if (:top? env) (top-eval-env ctx form env) env) :def-name)
+                                         :cx (if (and (not (:top? env)) (= :eval (:cx env))) :eval :expression)))
+                (form-vec? form) (with-coll-meta ctx form env
+                                   (vector-node (mapv #(analyze ctx % env) (form-vec-items form))))
+                (form-map? form) (with-coll-meta ctx form env
+                                   (map-node (mapv (fn [p] [(analyze ctx (first p) env)
+                                                            (analyze ctx (second p) env)])
+                                                   (form-map-pairs form))))
+                (form-set? form) (with-coll-meta ctx form env
+                                   (set-node (mapv #(analyze ctx % env) (form-set-items form))))
+                (form-list? form) (jtag-node (analyze-list ctx form env) (form-coll-meta form))
+                :else (analyze-leaf ctx form env))]
+     (if *validation-mode* (validation-summary node) node))))
