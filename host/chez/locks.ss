@@ -96,7 +96,7 @@
 ;; The depth is a counted lock and a park under one is refused, so these are for
 ;; the runtime's own winds, whose setup and after-thunk are short and never park.
 ;; A user `finally` is masked the same way but drops the depth before its body
-;; runs (the back end's emit-try). Every piece is inline register reads and
+;; runs (the back end's emit-standard-try). Every piece is inline register reads and
 ;; writes: a call is itself a place Chez checks for the interrupt.
 ;; The body, run unmasked, masked again as it returns (single value).
 (define-syntax jolt-masked-body

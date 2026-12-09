@@ -63,7 +63,7 @@
 ;;
 ;; What keeps it true is the pass, not this file, and the two heads it turns on
 ;; are opaque for DIFFERENT reasons. `try` is the only head the back end emits a
-;; dynamic-wind for, and only for its finally clause (backend_scheme emit-try).
+;; dynamic-wind for, and only for its finally clause (sentinel.clj emit-standard-try).
 ;; `fn*` emits a plain lambda and no wind at all; it is opaque because the pass
 ;; cannot see what the thunk is handed to, and a host form that takes one winds
 ;; around the call. That distinction is load-bearing and not pedantic: the pass

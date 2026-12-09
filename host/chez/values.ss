@@ -256,7 +256,7 @@
 ;; held.
 ;;
 ;; This procedure is the MARK that says so. The back end emits it as the `in`
-;; thunk of every finally's dynamic-wind (backend_scheme.clj emit-try), and a
+;; thunk of every finally's dynamic-wind (backend_scheme/sentinel.clj emit-standard-try), and a
 ;; park drops exactly the winders whose `in` is eq? to it before escaping
 ;; (fibers.ss jolt-park-winders), so those after-thunks never run on a park.
 ;; The identity is the whole mechanism, so it must stay ONE shared top-level
