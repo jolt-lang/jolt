@@ -42,6 +42,8 @@
 (define t0-stat-attempts 0)
 (define t0-stat-executed 0)
 (define t0-stat-punted 0)
+(define t0-stat-lazy-created 0)
+(define t0-stat-lazy-materialized 0)
 (define t0-stat-by-reason (make-eq-hashtable))
 (define t0-stat-by-op (make-eq-hashtable))
 
@@ -72,6 +74,8 @@
     (set! t0-stat-attempts 0)
     (set! t0-stat-executed 0)
     (set! t0-stat-punted 0)
+    (set! t0-stat-lazy-created 0)
+    (set! t0-stat-lazy-materialized 0)
     (hashtable-clear! t0-stat-by-reason)
     (hashtable-clear! t0-stat-by-op)
     (set! t0-stat-tiered 0)
@@ -79,6 +83,7 @@
 
 ;; Return a snapshot alist:
 ;;   ((attempts . N) (executed . N) (punted . N)
+;;    (lazy-created . N) (lazy-materialized . N)
 ;;    (by-reason . ((reason . N) ...))
 ;;    (by-op . ((op . N) ...)))
 (define (jolt-tier0-stats)
@@ -86,6 +91,8 @@
     (list (cons 'attempts  t0-stat-attempts)
           (cons 'executed  t0-stat-executed)
           (cons 'punted    t0-stat-punted)
+          (cons 'lazy-created t0-stat-lazy-created)
+          (cons 'lazy-materialized t0-stat-lazy-materialized)
           (cons 'by-reason (t0-hashtable->alist t0-stat-by-reason))
           (cons 'by-op     (t0-hashtable->alist t0-stat-by-op))
           (cons 'tiered-up t0-stat-tiered)
@@ -313,6 +320,7 @@
 (define t0-kw-recur        (keyword #f "recur"))
 (define t0-kw-invoke       (keyword #f "invoke"))
 (define t0-kw-fn           (keyword #f "fn"))
+(define t0-kw-lazy-fn      (keyword #f "lazy-fn"))
 (define t0-kw-def          (keyword #f "def"))
 (define t0-kw-quote        (keyword #f "quote"))
 (define t0-kw-vector       (keyword #f "vector"))
@@ -437,6 +445,7 @@
 (define t0-kw-fnsrc-ns     (keyword #f "fnsrc-ns"))
 (define t0-kw-src-ns       (keyword #f "src-ns"))
 (define t0-kw-src-form     (keyword #f "src-form"))
+(define t0-kw-compiler-bindings (keyword #f "compiler-bindings"))
 
 (define (t0-op->symbol op)
   (if (keyword-t? op)
@@ -506,8 +515,13 @@
   (nongenerative jolt-t0-fn-spec-v5))
 
 (define-record-type t0-fn-data
-  (fields spec caps)
+  (fields (mutable spec) caps)
   (nongenerative jolt-t0-fn-data-v1))
+
+(define-record-type t0-lazy-site
+  (fields (mutable state) (mutable wrapper) packed file ns reenv bindings def-info
+          trace? source-reg? fnsrc-ns)
+  (nongenerative jolt-t0-lazy-site-v1))
 
 (define-record-type t0-frame-site
   (fields name rec line tail aux)
@@ -1975,6 +1989,28 @@
       (self-box (set-box! self-box w)))
     (when (and tier (not done?)) (t0-track! tier w))
     (when vfixed (jolt-register-variadic! vfixed w))
+    w))
+
+;; Install a freshly compiled non-capturing fn into its existing lazy wrapper.
+;; Building the procedure here, rather than moving another wrapper's procedure,
+;; binds an escaping self name to W and lets the ordinary tier track W directly.
+(define (t0-instantiate-lazy-fn! fspec w)
+  (let* ((data (wrapper-procedure-data w))
+         (caps (t0-fn-data-caps data))
+         (tier (t0-fn-spec-tier fspec))
+         (done? (and tier (t0-tier-proc tier) #t))
+         (self-box (and (not done?) (t0-fn-spec-self-slot fspec) (box #f))))
+    (unless (and (= (procedure-arity-mask w) (t0-fn-spec-mask fspec))
+                 (eqv? (variadic-fixed-arity-of w) (t0-fn-spec-vfixed fspec)))
+      (error 't0-lazy-fn "materialized fn disagrees with its parsed arity"))
+    (t0-fn-data-spec-set! data fspec)
+    (if done?
+        (set-wrapper-procedure-procedure! w (t0-tier-proc-for tier w caps))
+        (begin
+          (set-wrapper-procedure-procedure!
+            w (phase0-wrap-fn-proc fspec (t0-make-fn-proc fspec caps self-box)))
+          (when self-box (set-box! self-box w))
+          (when tier (t0-track! tier w))))
     w))
 
 ;; --- fn-level recur -----------------------------------------------------------
@@ -5493,6 +5529,60 @@
 (define (t0-compile-fn node cctx env)
   (phase0-time 'closure (lambda () (t0-compile-fn* node cctx env))))
 
+(define t0-lazy-mu (make-mutex))
+(define t0-ce-with-lazy-compilation #f)
+
+;; A validated direct def init has enough parsed shape to publish its final
+;; wrapper now. The source and load-time compiler context move into a cold site;
+;; its first call installs an ordinary Tier-0 fspec without changing W.
+(define (t0-compile-lazy-fn node cctx env)
+  (let* ((arities (t0-ir-get node t0-kw-arities))
+         (form (t0-ir-get node t0-kw-src-form))
+         (reenv (t0-ir-get node t0-kw-reenv))
+         (bindings (t0-ir-get node t0-kw-compiler-bindings))
+         (cls (let ((c (t0-ir-get node t0-kw-class))) (and (string? c) c)))
+         (ns (t0-cctx-ns cctx))
+         (def-info (t0-cctx-def-info cctx))
+         (trace? (t0-cctx-trace? cctx))
+         (source-reg? (t0-cctx-source-reg? cctx))
+         (fnsrc-ns (t0-cctx-fnsrc-ns cctx))
+         (fbox (box #f))
+         (size (box 0))
+         (packed (t0-pack form fbox size))
+         (mask 0)
+         (vfixed #f))
+    (unless (and (pvec? arities) (fx>? (pvec-count arities) 0)
+                 (not (jolt-nil? form)) (pmap? reenv) (pmap? bindings))
+      (t0-punt! cctx 'unsupported-op 'lazy-fn))
+    (for-each
+      (lambda (a)
+        (let ((params (and (pmap? a) (t0-ir-get a t0-kw-params))))
+          (unless (pvec? params) (t0-punt! cctx 'unsupported-op 'lazy-fn))
+          (let ((nf (pvec-count params)))
+            (if (string? (t0-ir-get a t0-kw-rest))
+                (begin
+                  (set! mask (bitwise-ior mask (- (bitwise-arithmetic-shift-left 1 nf))))
+                  (set! vfixed nf))
+                (set! mask (bitwise-ior mask (bitwise-arithmetic-shift-left 1 nf)))))))
+      (if (pvec? arities)
+          (let loop ((i 0) (acc '()))
+            (if (fx<? i (pvec-count arities))
+                (loop (fx+ i 1) (cons (pvec-nth-d arities i jolt-nil) acc))
+                (reverse acc)))
+          '()))
+    (lambda (frame)
+      (let* ((fspec (make-t0-fn-spec mask vfixed #f #f #f #f #f #f cls #f #f #f))
+             (site (make-t0-lazy-site 'cold #f packed (unbox fbox) ns reenv bindings def-info
+                                      trace? source-reg? fnsrc-ns))
+             (w (make-arity-wrapper-procedure
+                  (lambda args (apply (t0-materialize-lazy! site) args))
+                  mask (make-t0-fn-data fspec t0-empty-frame))))
+        (t0-lazy-site-wrapper-set! site w)
+        (when vfixed (jolt-register-variadic! vfixed w))
+        (jolt-with-mutex t0-stats-mu
+          (set! t0-stat-lazy-created (+ t0-stat-lazy-created 1)))
+        w))))
+
 (define (t0-compile-def node cctx env next-slot max-box)
   (let* ((ns (t0-ir-get node t0-kw-ns))
          (nm (t0-ir-get node t0-kw-name))
@@ -5509,7 +5599,8 @@
          (pos (t0-ir-get node t0-kw-pos))
          (init-nd (and (not no-init?) (t0-ir-get node t0-kw-init)))
          (init-is-fn? (and (pmap? init-nd)
-                           (eq? (t0-ir-get init-nd t0-kw-op) t0-kw-fn)))
+                           (let ((op (t0-ir-get init-nd t0-kw-op)))
+                             (or (eq? op t0-kw-fn) (eq? op t0-kw-lazy-fn)))))
          (init-nm (and init-is-fn? (t0-ir-get init-nd t0-kw-name)))
          (def-init-match? (and init-is-fn?
                                (or (not (string? init-nm))
@@ -6119,7 +6210,7 @@
 ;; tier0-seam-test.ss checks both, so a new IR op is a decision for Tier-0 (handle
 ;; it or punt it), not a silent fall into the unsupported-op punt.
 (define t0-handled-ops
-  '(local const var invoke let if fn do def vector map quote loop recur
+  '(local const var invoke let if fn lazy-fn do def vector map quote loop recur
     host-call set throw try the-var the-ns host-static host-new coerce regex
     defmacro load-time-value set-field set-var inst uuid bigdec))
 
@@ -6179,6 +6270,7 @@
            ((eq? op t0-kw-let)         (t0-compile-let node cctx env next-slot max-box recur-target tail?))
            ((eq? op t0-kw-if)          (t0-compile-if node cctx env next-slot max-box recur-target tail?))
            ((eq? op t0-kw-fn)          (t0-compile-fn node cctx env))
+           ((eq? op t0-kw-lazy-fn)     (t0-compile-lazy-fn node cctx env))
            ((eq? op t0-kw-do)          (t0-compile-do node cctx env next-slot max-box recur-target tail?))
            ((eq? op t0-kw-def)         (t0-compile-def node cctx env next-slot max-box))
            ((eq? op t0-kw-vector)      (t0-compile-vector node cctx env next-slot max-box))
@@ -6234,6 +6326,7 @@
                                        (box (not (or (not init-nd) (jolt-nil? init-nd)
                                                      (eq? init-op t0-kw-const)
                                                      (eq? init-op t0-kw-fn)
+                                                     (eq? init-op t0-kw-lazy-fn)
                                                      (eq? init-op t0-kw-var)
                                                      (eq? init-op t0-kw-quote))))))
                             (fn #f))
@@ -6343,6 +6436,7 @@
                  (when (flonum? (t0-ir-get nd t0-kw-val))
                    (set! has-source? #t)))
                 ((eq? op t0-kw-var) #f)
+                ((eq? op t0-kw-lazy-fn) #f)
                 ((eq? op t0-kw-invoke)
                  (unless (jolt-nil? (t0-ir-get nd t0-kw-jvm-prim-ret))
                    (set! has-source? #t)
@@ -6507,6 +6601,75 @@
 
 (define (t0-prepare-ir node pass-mode)
   (phase0-time 'passes (lambda () (t0-prepare-ir* node pass-mode))))
+
+(define (t0-lazy-compiler)
+  (or t0-ce-with-lazy-compilation
+      (let ((f (sa-baked-global 'ce-with-lazy-fn-compilation)))
+        (unless (procedure? f)
+          (error 't0-lazy-fn "first-call analyzer is unavailable"))
+        (set! t0-ce-with-lazy-compilation f)
+        f)))
+
+(define (t0-compile-lazy-site site)
+  (let ((replay (make-eq-hashtable)))
+    ;; The same table feeds analysis (replay) and the ordinary hot tier's packed
+    ;; source (log), so neither first-call materialization nor tier-up reruns a
+    ;; macro that validation already ran.
+    (parameterize ((hc-expansion-replay replay)
+                   (hc-expansion-log replay)
+                   (t0-pack-memo (box #f)))
+      (let ((form (t0-unpack (t0-lazy-site-packed site) (t0-lazy-site-file site))))
+        ((t0-lazy-compiler)
+         form (t0-lazy-site-ns site) (t0-lazy-site-reenv site)
+         (t0-lazy-site-bindings site)
+         (lambda (ctx node)
+           (let-values (((early-punt pass-mode) (t0-prescan node)))
+             (when early-punt
+               (error 't0-lazy-fn "unsupported op in lazy fn" early-punt))
+             (let ((prepared (t0-prepare-ir node pass-mode)))
+               (when (eq? prepared t0-punt)
+                 (error 't0-lazy-fn "Tier-0 preparation is unavailable"))
+               (let* ((top-li (make-t0-linfo #f 0 #f))
+                      (cctx (make-t0-cctx
+                              (lambda (p) (error 't0-lazy-fn "unsupported op in lazy fn" p))
+                              #f (t0-lazy-site-ns site) (t0-lazy-site-trace? site)
+                              (t0-lazy-site-source-reg? site) (eq? pass-mode 'all)
+                              top-li (t0-lazy-site-fnsrc-ns site))))
+                 (t0-analyze-liveness prepared '() 0 0 top-li)
+                 (t0-cctx-def-info-set! cctx (t0-lazy-site-def-info site))
+                 (let ((factory (t0-compile-fn prepared cctx '())))
+                   (for-each (lambda (p) (image-register-fn-class! (car p) (cdr p)))
+                             (t0-cctx-fn-classes cctx))
+                   factory))))))))))
+
+(define (t0-materialize-lazy! site)
+  (let ((w (t0-lazy-site-wrapper site)))
+    (when (jolt-with-mutex t0-lazy-mu
+            (and (not (eq? (t0-lazy-site-state site) 'done))
+                 (begin
+                   (when (eq? (t0-lazy-site-state site) 'cold)
+                     (t0-lazy-site-state-set! site 'compiling))
+                   #t)))
+      ;; Compile outside the lock: peers may do equivalent work, but only the
+      ;; first publisher installs a procedure and counts a materialization.
+      (guard (e (#t
+                 (jolt-with-mutex t0-lazy-mu
+                   (unless (eq? (t0-lazy-site-state site) 'done)
+                     (t0-lazy-site-state-set! site 'cold)))
+                 (raise e)))
+        (let* ((factory (t0-compile-lazy-site site))
+               (probe (factory t0-empty-frame))
+               (fspec (and (wrapper-procedure? probe)
+                           (let ((d (wrapper-procedure-data probe)))
+                             (and (t0-fn-data? d) (t0-fn-data-spec d))))))
+          (unless fspec (error 't0-lazy-fn "materialization did not make a Tier-0 fn"))
+          (jolt-with-mutex t0-lazy-mu
+            (unless (eq? (t0-lazy-site-state site) 'done)
+              (t0-instantiate-lazy-fn! fspec w)
+              (t0-lazy-site-state-set! site 'done)
+              (jolt-with-mutex t0-stats-mu
+                (set! t0-stat-lazy-materialized (+ t0-stat-lazy-materialized 1))))))))
+    (jolt-with-mutex t0-lazy-mu (wrapper-procedure-procedure w))))
 
 ;; --- Tier-0 entry point -----------------------------------------------------
 ;; Probed by host/chez/compile-eval.ss via (sa-baked-global 'jolt-tier0-try-eval).

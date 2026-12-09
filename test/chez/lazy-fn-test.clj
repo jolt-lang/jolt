@@ -1,8 +1,8 @@
-(ns lazy-fn-test)
+(ns lazy-fn-test
+  (:require [jolt.scheme]))
 
 (def failures (atom []))
-(with-redefs [jolt.host/lazy-fn-enabled? (fn [] false)]
-  (defn chk [label ok] (when-not ok (swap! failures conj label))))
+(defn chk [label ok] (when-not ok (swap! failures conj label)))
 
 (chk "lazy IR is a source-carrying leaf"
      (empty? (jolt.ir/node-problems
@@ -12,15 +12,13 @@
 
 (def validate-ctx (jolt.host/ctx-for-ns "lazy-fn-test"))
 (def validate-env (@#'jolt.analyzer/empty-env))
-(with-redefs [jolt.host/lazy-fn-enabled? (fn [] false)]
-  (defn validate [form]
-    (@#'jolt.analyzer/validate-in validate-ctx form validate-env [])))
-(with-redefs [jolt.host/lazy-fn-enabled? (fn [] false)]
-  (defn error-kind [form]
-    (try
-      (validate form)
-      nil
-      (catch Throwable _ :load-error))))
+(defn validate [form]
+  (@#'jolt.analyzer/validate-in validate-ctx form validate-env []))
+(defn error-kind [form]
+  (try
+    (validate form)
+    nil
+    (catch Throwable _ :load-error)))
 
 (def macro-runs (atom 0))
 (def macro-env-has-x (atom false))
@@ -72,10 +70,9 @@
      (= :fn (:op (jolt.analyzer/analyze-in
                    validate-ctx '(fn* [x] (inc x)) validate-env []))))
 
-(with-redefs [jolt.host/lazy-fn-enabled? (fn [] false)]
-  (defn analyze-top [form]
-    (binding [jolt.analyzer/*lazy-fn-analysis* true]
-      (jolt.analyzer/analyze validate-ctx form))))
+(defn analyze-top [form]
+  (binding [jolt.analyzer/*lazy-fn-analysis* true]
+    (jolt.analyzer/analyze validate-ctx form)))
 (def lazy-def-analysis (analyze-top '(def f (fn* [x] (inc x)))))
 (chk "a direct top-level def initializer is lazy"
      (= :lazy-fn (get-in lazy-def-analysis [:init :op])))
@@ -145,6 +142,97 @@
      (and (= :analyze/unresolved-symbol (:jolt.error/kind (ex-data forward-error)))
           (= "Unable to resolve symbol: missing-lazy-forward in this context"
              (ex-message forward-error))))
+
+(reset! macro-runs 0)
+(defn ^{:custom 42} f [x] (counted (inc x)))
+(def original-wrapper f)
+(defmacro counted [x]
+  (throw (ex-info "counted was expanded again" {:form x})))
+(chk "a fixed-arity lazy defn materializes on its first call"
+     (= 42 (f 41)))
+(chk "a lazy defn preserves its wrapper identity"
+     (identical? original-wrapper f))
+(chk "a lazy defn preserves its class"
+     (= "lazy_fn_test$f" (.getName (class f))))
+(chk "a lazy defn preserves its var metadata"
+     (= 42 (:custom (meta #'f))))
+(chk "first and repeated calls share the load-time macro expansion"
+     (and (= 42 (f 41)) (= 1 @macro-runs)))
+
+(defn variadic-f [x & xs] (reduce + x xs))
+(chk "a variadic lazy defn materializes on its first call"
+     (= 42 (variadic-f 40 1 1)))
+(chk "a materialized variadic lazy defn retains apply registration"
+     (= 42 (apply variadic-f 40 [1 1])))
+
+(defn multi-f ([x] (inc x)) ([x y] (+ x y)))
+(chk "a multi-arity lazy defn dispatches to each fixed arity"
+     (= [42 42] [(multi-f 41) (multi-f 40 2)]))
+(chk "a lazy defn rejects a missing fixed arity"
+     (try (f) false (catch clojure.lang.ArityException _ true)))
+(chk "a multi-arity lazy defn rejects an unprovided arity"
+     (try (multi-f) false (catch clojure.lang.ArityException _ true)))
+
+(defn self-f [x] (if (zero? x) 42 (self-f (dec x))))
+(chk "a materialized lazy defn keeps its self-call binding"
+     (= 42 (self-f 3)))
+
+(binding [*unchecked-math* true]
+  (eval '(defn dynamic-lazy-f [^long a] (+ a 1))))
+(chk "first-call analysis restores definition-time dynamic compiler state"
+     (= Long/MIN_VALUE (dynamic-lazy-f Long/MAX_VALUE)))
+
+(def tiered-before
+  (jolt.scheme/eval-string "(cdr (assq 'tiered-up (jolt-tier0-stats)))"))
+(dotimes [_ 1001] (f 41))
+(def tiered-after
+  (jolt.scheme/eval-string "(cdr (assq 'tiered-up (jolt-tier0-stats)))"))
+(chk "a materialized lazy defn still tiers up when hot"
+     (> tiered-after tiered-before))
+(chk "hot tier-up preserves the lazy wrapper and macro expansion"
+     (and (identical? original-wrapper f) (= 42 (f 41)) (= 1 @macro-runs)))
+
+(def concurrent-runs (atom 0))
+(defmacro concurrent-counted [x]
+  (swap! concurrent-runs inc)
+  x)
+(defn concurrent-f [x] (concurrent-counted (inc x)))
+(def original-concurrent-wrapper concurrent-f)
+(def concurrent-start (promise))
+(def eight-first-call-futures
+  (mapv (fn [_] (future @concurrent-start (concurrent-f 41))) (range 8)))
+(deliver concurrent-start true)
+(chk "eight concurrent first calls all return the original arguments' result"
+     (= (repeat 8 42) (mapv deref eight-first-call-futures)))
+(chk "concurrent first calls publish one identity-preserving wrapper"
+     (identical? original-concurrent-wrapper concurrent-f))
+(chk "concurrent first calls do not repeat macro execution"
+     (= 1 @concurrent-runs))
+
+(defn bad [x] (+ 1 (recur 0)))
+(def bad-error (try (bad 0) nil (catch Throwable e e)))
+(chk "first-call full analysis rejects a non-tail recur"
+     (= :analyze/invalid-recur (:jolt.error/kind (ex-data bad-error))))
+(chk "a first-call analysis error names the defining file and original line"
+     (and (= (:file (meta #'bad)) (:jolt.error/file (ex-data bad-error)))
+          (= (:line (meta #'bad)) (:jolt.error/line (ex-data bad-error)))))
+
+(jolt.scheme/eval-string "(t0-stats-reset!)")
+(defn uncalled-f [x] (inc x))
+(def uncalled-cold-stats
+  (jolt.scheme/eval-string
+    "(let ((s (jolt-tier0-stats))) (jolt-vector (cdr (assq 'lazy-created s)) (cdr (assq 'lazy-materialized s))))"))
+(chk "an uncalled definition is created but not materialized"
+     (and (> (first uncalled-cold-stats) (second uncalled-cold-stats))
+          (= [1 0] uncalled-cold-stats)))
+(chk "the uncalled definition materializes"
+     (= 42 (uncalled-f 41)))
+(def uncalled-hot-stats
+  (jolt.scheme/eval-string
+    "(let ((s (jolt-tier0-stats))) (jolt-vector (cdr (assq 'lazy-created s)) (cdr (assq 'lazy-materialized s))))"))
+(chk "first call balances the lazy creation and materialization counters"
+     (and (= (first uncalled-hot-stats) (second uncalled-hot-stats))
+          (= [1 1] uncalled-hot-stats)))
 
 (if (empty? @failures)
   (println "LAZY-FN OK")

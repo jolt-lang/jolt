@@ -751,6 +751,30 @@
                                    (cons* (var-cell-lookup "clojure.core" (car nms)) v acc)))))))
           thunk))
       (thunk)))
+
+;; Full analysis of a validated lazy def runs on its first call, in the source
+;; and compiler-binding extent captured at load. THUNK receives the ordinary
+;; analysis context and full :fn node and performs Tier-0 preparation in that
+;; same extent. analyze-in itself keeps lazy construction disabled.
+(define (ce-with-lazy-fn-compilation form ns reenv bindings thunk)
+  ((sa-baked-global 'jolt-with-thread-bindings)
+   bindings
+   (lambda ()
+     (let ((lb (jolt-get reenv ce-kw-line-base jolt-nil)))
+       (parameterize ((jolt-aot-capture #f)
+                      (jolt-aot-tier0-tee #f)
+                      (jolt-eval-site-armed #f)
+                      (jolt-current-source (hc-form-position form))
+                      (jolt-emit-line-base (and (fixnum? lb) lb))
+                      (jolt-name-frame
+                        (make-jolt-name-frame (jolt-form-name-base (jolt-hash form) ns "l:"))))
+         (let* ((ctx (make-analyze-ctx ns))
+                (node (parameterize ((hc-compiling-to-run #t))
+                        ((var-deref "jolt.analyzer" "analyze-in")
+                         ctx form reenv (jolt-vector)))))
+           (jolt-check-node! node)
+           (thunk ctx node)))))))
+
 ;; OPT: the site's DYN, then its OWNER -- the fn registry name a Tier-0 literal
 ;; that can own specializer sites answers to (interp.ss t0-make-tier), or #f.
 (define (ce-compile-fn-form form ns def-name reenv locals code-name . opt)
