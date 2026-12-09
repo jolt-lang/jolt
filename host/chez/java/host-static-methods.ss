@@ -2302,16 +2302,26 @@
   (let ((a (getenv "JOLT_BAKE_ENV_ALLOWLIST")))
     (and a (map str-trim (str-literal-split a ",")))))
 (define (sys-getenv . k)
+  ;; announced to the AOT cache like a file read (io.ss io-note-env-read!)
+  (io-note-env-read! (if (null? k) #f (car k)))
+  (if (null? k)
+      (apply jolt-hash-map
+        (let loop ((ps (env-served-pairs)) (acc '()))
+          (if (null? ps)
+              (reverse acc)
+              (loop (cdr ps) (cons (cdar ps) (cons (caar ps) acc))))))
+      (or (env-served (car k)) jolt-nil)))
+;; What System/getenv serves, without announcing the read: the AOT cache's key
+;; walk asks through these, and a walk inside a compile must not record itself.
+(define (env-served-pairs)
   (let ((allow (env-allowlist)))
-    (if (null? k)
-        (apply jolt-hash-map
-          (let loop ((ps (all-env-pairs)) (acc '()))
-            (cond ((null? ps) (reverse acc))
-                  ((and allow (not (member (caar ps) allow))) (loop (cdr ps) acc))
-                  (else (loop (cdr ps) (cons (cdar ps) (cons (caar ps) acc)))))))
-        (let ((name (car k)))
-          (if (and allow (not (member name allow))) jolt-nil
-              (let ((v (getenv name))) (if v v jolt-nil)))))))
+    (if allow
+        (filter (lambda (p) (member (car p) allow)) (all-env-pairs))
+        (all-env-pairs))))
+(define (env-served name)
+  (let ((allow (env-allowlist)))
+    (and (or (not allow) (member name allow))
+         (getenv name))))
 
 ;; (Object.) — a fresh value with distinct identity (libraries use it as a lock
 ;; or a unique sentinel). Each call returns a new jhost so identical?/= separate.
