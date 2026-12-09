@@ -112,6 +112,7 @@
 (defn- empty-env [] {:locals #{} :hints {}})
 
 (def ^:dynamic *validation-mode* false)
+(def ^:dynamic *lazy-fn-analysis* true)
 (def ^:private validation-summary-keys
   {:const [:val]
    :local [:name :hint :dcast]
@@ -561,11 +562,51 @@
         node (if (and (map? hm) (get hm :once)) (assoc node :once true) node)]
     node))
 
+(defn- lazy-fn-candidate? [ctx _form items env]
+  (let [named (form-sym? (nth items 1))
+        rest-items (if named (drop 2 items) (drop 1 items))
+        p1 (first rest-items)
+        pm (arglist-meta (if (form-list? p1) (first (form-elements p1)) p1))]
+    (and *lazy-fn-analysis*
+         (not *validation-mode*)
+         (jolt.host/lazy-fn-enabled?)
+         (::top-level-def env)
+         (empty? (:locals env))
+         (nil? (:objx env))
+         (not (:direct-linking *compiler-options*))
+         (not (jolt.host/inline-enabled? ctx))
+         (not (jolt.host/inference-enabled? ctx))
+         (not (same-objx? items))
+         (not (and (map? pm) (or (:jolt/objx pm) (:jolt/same-objx pm)))))))
+
+(defn- validate-in [ctx form reenv locals]
+  (binding [*file* (::file reenv)
+            *positioned-form-box* (atom nil) *expansion-box* (atom nil)
+            *macro-run-box* (atom nil) *jmemo* (or *jmemo* (jmemo))
+            *validation-mode* true]
+    (let [env (update (dissoc reenv ::file ::line-base ::ret-nhint) :locals (fnil into #{}) locals)
+          node (with-ret-nhint (analyze ctx form env) (::ret-nhint reenv))
+          items (vec (form-elements form))
+          lazy-reenv (site-reenv env #{} *file* (unit-line-base))
+          lazy-reenv (if-let [kind (::ret-nhint reenv)]
+                       (assoc lazy-reenv ::ret-nhint kind)
+                       lazy-reenv)]
+      (assoc node
+             :op :lazy-fn
+             :src-form (if (fn-head-canonical? items) form (cons 'fn* (rest items)))
+             :reenv lazy-reenv
+             :fnsrc-ns (compile-ns ctx)
+             :compiler-bindings
+             (reduce (fn [m v] (assoc m v (deref v))) {}
+                     [#'*ns* #'*unchecked-math* #'*assert* #'*compiler-options*])))))
+
 (def ^:private phase0? (jolt.host/getenv "JOLT_PHASE0"))
 (defn- analyze-fn [ctx form items env]
-  (if phase0?
-    (jolt.host/phase0-track-fn (fn [] (analyze-fn* ctx form items env)))
-    (analyze-fn* ctx form items env)))
+  (if (lazy-fn-candidate? ctx form items env)
+    (validate-in ctx form env [])
+    (if phase0?
+      (jolt.host/phase0-track-fn (fn [] (analyze-fn* ctx form items env)))
+      (analyze-fn* ctx form items env))))
 
 (defn phase0-report []
   (println (str "PHASE0-STATS "
@@ -765,7 +806,12 @@
             node-meta (if has-doc (assoc base-meta :doc (nth items 2)) base-meta)]
         (host-intern! ctx cur nm)
         ;; a ^double/^long return hint on the name applies to all arities of the fn.
-        (let [node (def-node cur nm (with-def-ret-nhint (analyze ctx val-form (assoc env :def-name nm)) (tag->nkind tag)) node-meta)
+        (let [init-env (cond-> (assoc env :def-name nm)
+                         (and (= :eval (:cx env))
+                              (not (:macro node-meta))
+                              (not (:jolt.native/helper node-meta)))
+                         (assoc ::top-level-def true))
+              node (def-node cur nm (with-def-ret-nhint (analyze ctx val-form init-env) (tag->nkind tag)) node-meta)
               me (def-meta-expr ctx node-meta env)]
           (if me (assoc node :meta-expr me) node))))))
 
@@ -1866,24 +1912,6 @@
 (defn- jtag-node [node m]
   (if (and (map? m) (get m :tag)) (assoc node :jtag true) node))
 
-(defn- validate-in [ctx form reenv locals]
-  (binding [*file* (::file reenv)
-            *positioned-form-box* (atom nil) *expansion-box* (atom nil)
-            *macro-run-box* (atom nil) *jmemo* (or *jmemo* (jmemo))
-            *validation-mode* true]
-    (let [env (update (dissoc reenv ::file ::line-base ::ret-nhint) :locals (fnil into #{}) locals)
-          node (with-ret-nhint (analyze ctx form env) (::ret-nhint reenv))
-          items (vec (form-elements form))
-          lazy-reenv (site-reenv env #{} *file* (unit-line-base))
-          lazy-reenv (if-let [kind (::ret-nhint reenv)]
-                       (assoc lazy-reenv ::ret-nhint kind)
-                       lazy-reenv)]
-      (assoc node
-             :op :lazy-fn
-             :src-form (if (fn-head-canonical? items) form (cons 'fn* (rest items)))
-             :reenv lazy-reenv
-             :fnsrc-ns (compile-ns ctx)))))
-
 ;; FORM, a fn* (or loop*) literal whose node carried REENV, analyzed again in
 ;; that env with LOCALS (names) bound: how Tier-0 compiles a hot fn or loop
 ;; (interp.ss t0-tierup!, t0-osr). The caller binds the line base
@@ -1892,7 +1920,7 @@
   (binding [*file* (::file reenv)
             *positioned-form-box* (atom nil) *expansion-box* (atom nil)
             *macro-run-box* (atom nil) *jmemo* (or *jmemo* (jmemo))
-            *validation-mode* false]
+            *validation-mode* false *lazy-fn-analysis* false]
     (-> (analyze ctx form (update (dissoc reenv ::file ::line-base ::ret-nhint) :locals (fnil into #{}) locals))
         (with-ret-nhint (::ret-nhint reenv)) ; a def's name hint (with-def-ret-nhint)
         (assoc :fnsrc-ns (compile-ns ctx)))))

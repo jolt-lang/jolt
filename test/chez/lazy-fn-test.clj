@@ -1,7 +1,8 @@
 (ns lazy-fn-test)
 
 (def failures (atom []))
-(defn chk [label ok] (when-not ok (swap! failures conj label)))
+(with-redefs [jolt.host/lazy-fn-enabled? (fn [] false)]
+  (defn chk [label ok] (when-not ok (swap! failures conj label))))
 
 (chk "lazy IR is a source-carrying leaf"
      (empty? (jolt.ir/node-problems
@@ -11,13 +12,15 @@
 
 (def validate-ctx (jolt.host/ctx-for-ns "lazy-fn-test"))
 (def validate-env (@#'jolt.analyzer/empty-env))
-(defn validate [form]
-  (@#'jolt.analyzer/validate-in validate-ctx form validate-env []))
-(defn error-kind [form]
-  (try
-    (validate form)
-    nil
-    (catch Throwable _ :load-error)))
+(with-redefs [jolt.host/lazy-fn-enabled? (fn [] false)]
+  (defn validate [form]
+    (@#'jolt.analyzer/validate-in validate-ctx form validate-env [])))
+(with-redefs [jolt.host/lazy-fn-enabled? (fn [] false)]
+  (defn error-kind [form]
+    (try
+      (validate form)
+      nil
+      (catch Throwable _ :load-error))))
 
 (def macro-runs (atom 0))
 (def macro-env-has-x (atom false))
@@ -68,6 +71,33 @@
 (chk "full analyze-in remains eager"
      (= :fn (:op (jolt.analyzer/analyze-in
                    validate-ctx '(fn* [x] (inc x)) validate-env []))))
+
+(with-redefs [jolt.host/lazy-fn-enabled? (fn [] false)]
+  (defn analyze-top [form]
+    (jolt.analyzer/analyze validate-ctx form)))
+(def lazy-def-analysis (analyze-top '(def f (fn* [x] (inc x)))))
+(chk "a direct top-level def initializer is lazy"
+     (= :lazy-fn (get-in lazy-def-analysis [:init :op])))
+(chk "a nested capturing fn remains eager"
+     (= :fn (get-in (analyze-top '(let [n 1] (fn [x] (+ n x)))) [:body :op])))
+(chk "a defmacro expander remains eager"
+     (= :fn (:op (:fn (analyze-top '(defmacro expander [x] x))))))
+(chk "a metadata-marked macro definition remains eager"
+     (= :fn (get-in (analyze-top '(def ^:macro macro-f (fn* [x] x))) [:init :op])))
+(chk "a native helper definition remains eager"
+     (= :fn (get-in (analyze-top '(def ^{:jolt.native/helper true} native-f (fn* [x] x))) [:init :op])))
+(chk "the lazy fn opt-out remains eager"
+     (= :fn (with-redefs [jolt.host/lazy-fn-enabled? (fn [] false)]
+              (get-in (analyze-top '(def eager-f (fn* [x] (inc x)))) [:init :op]))))
+(chk "direct-linked definitions remain eager"
+     (= :fn (binding [*compiler-options* {:direct-linking true}]
+              (get-in (analyze-top '(def linked-f (fn* [x] (inc x)))) [:init :op]))))
+(chk "an uncalled lazy definition rejects a forward reference at load"
+     (= :load-error
+        (try
+          (analyze-top '(def uncalled-forward (fn* [] missing-lazy-forward)))
+          nil
+          (catch Throwable _ :load-error))))
 
 (if (empty? @failures)
   (println "LAZY-FN OK")
