@@ -1346,9 +1346,8 @@
                            (vector-ref v j)
                            (na-oob-throw j (vector-length v))))
           ((bytevector? v) (bytevector-s8-ref v j))
-          ;; A char array has a STRING backing and no hint of its own (:chars is
-          ;; not a boxed-akind), so reaching here means a LYING hint — ^objects
-          ;; on a char[]. Take the checked generic path rather than a raw
+          ;; A char array has a STRING backing (^chars, or a lying ^objects on
+          ;; a char[]). Take the checked generic path rather than a raw
           ;; string-ref, whose range condition host-faults.ss cannot tell from
           ;; any other string operation's.
           ((string? v) (ja-ref a j))

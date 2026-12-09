@@ -107,8 +107,9 @@
 ;; Array kinds read through jolt-vaget/jolt-vaset — everything but double/float,
 ;; whose flvector the :fl-aget/:fl-aset path unboxes AND types. :bytes reads here
 ;; but writes through jolt-baset, which owns the signed-8-bit narrowing (see the
-;; aset clauses in an-invoke).
-(def ^:private boxed-akinds #{:longs :ints :bytes :objects})
+;; aset clauses in an-invoke). :chars, :shorts and :booleans read here so a nil
+;; through their hint is the NPE every other hint's is; they write generically.
+(def ^:private boxed-akinds #{:longs :ints :bytes :objects :chars :shorts :booleans})
 (def ^:private boxed-aset-kinds #{:longs :ints :objects})
 ;; Kinds jolt-valength reads the length of
 (def ^:private length-akinds (conj boxed-akinds :doubles :floats))

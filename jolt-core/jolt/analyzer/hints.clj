@@ -764,8 +764,8 @@
 ;;   :floats   the same flvector path, but an element is a Float: it reads back
 ;;             :float (the double an fl op takes, a jfloat anywhere else) and a
 ;;             store rounds to single precision.
-;;   :longs :ints :bytes :objects
-;;             the kind's own backing (fxvector/bytevector/vector) read direct, but
+;;   :longs :ints :bytes :objects :chars :shorts :booleans
+;;             the kind's own backing (fxvector/bytevector/vector/string) read direct, but
 ;;             no result type (it can widen past a fixnum) and no jolt-nth walk.
 (defn- tag->akind [t]
   (let [s (cond (form-sym? t) (form-sym-name t) (string? t) t :else nil)]
@@ -774,6 +774,8 @@
     (cond (or (= s "doubles") (= s "[D")) :doubles (or (= s "floats") (= s "[F")) :floats
           (or (= s "longs") (= s "[J")) :longs (or (= s "ints") (= s "[I")) :ints
           (or (= s "bytes") (= s "[B")) :bytes (or (= s "objects") (= s "[Ljava.lang.Object;")) :objects
+          (or (= s "chars") (= s "[C")) :chars (or (= s "shorts") (= s "[S")) :shorts
+          (or (= s "booleans") (= s "[Z")) :booleans
           :else nil)))
 (defn ahint-of [ctx sym]
   (let [m (form-sym-meta sym)] (when m (tag->akind (get m :tag)))))
