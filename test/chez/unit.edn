@@ -5062,6 +5062,10 @@
   ;; Bounded longs are drawn exactly, never through a double: a range just past
   ;; 2^53 holds only its two values.
   {:suite "threadlocalrandom" :label "current is the one instance, a Random" :expr "(let [r (java.util.concurrent.ThreadLocalRandom/current)] [(identical? r (java.util.concurrent.ThreadLocalRandom/current)) (class r) (instance? java.util.Random r) (identical? r @(future (java.util.concurrent.ThreadLocalRandom/current)))])" :expected "[true java.util.concurrent.ThreadLocalRandom true true]"}
+  ;; rand draws per thread: a thread forked after its parent drew used to inherit
+  ;; the parent's "seeded" flag and its copied generator, so every such thread
+  ;; replayed one stream.
+  {:suite "threadlocalrandom" :label "two threads forked after the parent drew draw different rand streams" :expr "(do (rand-int 10) (let [draw (fn [] (let [p (promise)] (.start (Thread. #(deliver p (vec (repeatedly 8 (fn [] (rand-int 1000000000))))))) (deref p 2000 :timeout))) a (draw) b (draw)] [(count a) (count b) (= a b)]))" :expected "[8 8 false]"}
   ;; The per-thread state must not be inherited: a thread forked after its parent
   ;; drew would otherwise share the parent's SplitMix64 state, and both would
   ;; advance one generator without synchronization.
