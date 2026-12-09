@@ -17,6 +17,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   width, so `toHexDigits` of any number takes the long overload and gives 16
   digits; `(.toHexDigits f x 2)` asks for fewer. The shim loads on first use.
 
+- **`java.util.concurrent.ThreadLocalRandom`.** `current` answers one shared
+  instance whose draws come from the calling thread's own SplitMix64 state.
+  It has `nextInt`, `nextLong` and `nextDouble` with no bound, a bound, or an
+  origin and bound, plus `nextFloat`, `nextGaussian`, `nextBoolean`,
+  `nextBytes` and the `ints`, `longs` and `doubles` streams. Bounded longs are
+  drawn in exact integers, so a range past 2^53 is exact. Bad bounds throw the
+  JDK's IllegalArgumentException, and `setSeed` is
+  UnsupportedOperationException.
+
 ### Changed
 
 - **The browser bundle boots faster.** Gambit's JavaScript backend scans every

@@ -4704,6 +4704,137 @@
                                   (if (>= r b) (sr-next-down b) r))))))))
     (cons "nextBoolean" (lambda (self) (< (sr-next-int (jhost-state self)) 0)))))
 
+;; --- java.util.concurrent.ThreadLocalRandom ------------------------------------
+;; One shared instance, as on the JDK, whose draws come from the calling thread's
+;; own SplitMix64 state (the generator above), seeded on the thread's first draw.
+;; Bounded draws go through the same RandomSupport rejection sampling as
+;; SplittableRandom, in exact integers, so a nextLong range past 2^53 is drawn
+;; exactly. setSeed is UnsupportedOperationException, as on the JDK.
+(define tlr-thread-state (make-thread-parameter #f))
+(define (tlr-st)
+  (or (tlr-thread-state)
+      (let* ((s (jolt-random #x10000000000000000))
+             (st (vector (sr-u64 (sr-mix64 s)) (sr-mix-gamma (sr-u64 (+ s sr-golden))))))
+        (tlr-thread-state st)
+        st)))
+(define tlr-instance (make-jhost "thread-local-random" #f))
+;; Math.nextDown for a float
+(define (tlr-float-next-down f)
+  (if (= f 0.0)
+      (- (expt 2.0 -149))
+      (let ((bv (make-bytevector 4)))
+        (bytevector-ieee-single-set! bv 0 f (endianness little))
+        (let ((bits (bytevector-s32-ref bv 0 (endianness little))))
+          (bytevector-s32-set! bv 0 (if (> f 0.0) (- bits 1) (+ bits 1)) (endianness little))
+          (bytevector-ieee-single-ref bv 0 (endianness little))))))
+(define (tlr-next-float st)
+  (* (bitwise-arithmetic-shift-right (bitwise-and (sr-next-int st) #xFFFFFFFF) 8) (expt 2.0 -24)))
+;; the polar method over the thread's doubles: one value per call
+(define (tlr-next-gaussian st)
+  (let loop ()
+    (let* ((v1 (- (* 2.0 (sr-next-double st)) 1.0))
+           (v2 (- (* 2.0 (sr-next-double st)) 1.0))
+           (s (+ (* v1 v1) (* v2 v2))))
+      (if (or (>= s 1.0) (= s 0.0))
+          (loop)
+          (* v1 (sqrt (/ (* -2.0 (log s)) s)))))))
+(define (tlr-stream kind draw args)
+  ;; ints/longs/doubles: () unlimited, (size), (origin bound), (size origin bound)
+  (let* ((cls (case kind
+                ((int) "java.util.stream.IntStream")
+                ((long) "java.util.stream.LongStream")
+                (else "java.util.stream.DoubleStream")))
+         (n (length args))
+         (size (and (odd? n) (sr-long-arg (car args))))
+         (range (cond ((= n 2) args) ((= n 3) (cdr args)) (else '()))))
+    (when (and size (< size 0))
+      (throw-jvm 'IllegalArgumentException "size must be non-negative"))
+    (unless (null? range)
+      ;; the range is checked when the stream is made, not on its first draw
+      (draw range))
+    (let ((s (host-static-call cls "generate" (lambda () (draw range)))))
+      (if size (record-method-dispatch s "limit" (list->cseq (list size))) s))))
+(define (tlr-next-int . a)
+  (let ((st (tlr-st)))
+    (cond ((null? a) (sr-next-int st))
+          ((null? (cdr a)) (let ((b (sr-int-arg (car a)))) (sr-check-bound b) (sr-bounded-int st 0 b)))
+          (else (let ((o (sr-int-arg (car a))) (b (sr-int-arg (cadr a))))
+                  (sr-check-range o b) (sr-bounded-int st o b))))))
+(define (tlr-next-long . a)
+  (let ((st (tlr-st)))
+    (cond ((null? a) (sr-next-long st))
+          ((null? (cdr a)) (let ((b (sr-long-arg (car a)))) (sr-check-bound b) (sr-bounded-long st 0 b)))
+          (else (let ((o (sr-long-arg (car a))) (b (sr-long-arg (cadr a))))
+                  (sr-check-range o b) (sr-bounded-long st o b))))))
+(define (tlr-next-double . a)
+  (let ((st (tlr-st)))
+    (cond
+      ((null? a) (sr-next-double st))
+      ((null? (cdr a))
+       (let ((b (inexact (car a))))
+         (unless (and (> b 0.0) (< b +inf.0))
+           (throw-jvm 'IllegalArgumentException "bound must be finite and positive"))
+         (let ((r (* (sr-next-double st) b))) (if (>= r b) (sr-next-down b) r))))
+      (else
+       (let ((o (inexact (car a))) (b (inexact (cadr a))))
+         (unless (and (finite? o) (finite? b) (< o b))
+           (throw-jvm 'IllegalArgumentException "bound must be greater than origin"))
+         (let* ((d (sr-next-double st))
+                (r (if (< (- b o) +inf.0)
+                       (+ (* d (- b o)) o)
+                       (let ((ho (* 0.5 o))) (* (+ (* d (- (* 0.5 b) ho)) ho) 2.0)))))
+           (if (>= r b) (sr-next-down b) r)))))))
+(register-class-statics! "java.util.concurrent.ThreadLocalRandom"
+  (list (cons "current" (lambda () tlr-instance))))
+(register-host-methods! "thread-local-random"
+  (list
+    (cons "nextInt" (lambda (self . a) (apply tlr-next-int a)))
+    (cons "nextLong" (lambda (self . a) (apply tlr-next-long a)))
+    (cons "nextDouble" (lambda (self . a) (apply tlr-next-double a)))
+    (cons "nextBoolean" (lambda (self) (< (sr-next-int (tlr-st)) 0)))
+    (cons "nextFloat"
+          (lambda (self . a)
+            (let ((st (tlr-st)))
+              (make-jfloat
+                (cond
+                  ((null? a) (tlr-next-float st))
+                  ((null? (cdr a))
+                   (let ((b (flsingle (inexact (jfloat-unbox (car a))))))
+                     (unless (and (> b 0.0) (< b +inf.0))
+                       (throw-jvm 'IllegalArgumentException "bound must be finite and positive"))
+                     (let ((r (flsingle (* (tlr-next-float st) b))))
+                       (if (>= r b) (tlr-float-next-down b) r))))
+                  (else
+                   (let ((o (flsingle (inexact (jfloat-unbox (car a)))))
+                         (b (flsingle (inexact (jfloat-unbox (cadr a))))))
+                     (unless (and (finite? o) (finite? b) (< o b))
+                       (throw-jvm 'IllegalArgumentException "bound must be greater than origin"))
+                     (let ((r (flsingle (+ (flsingle (* (tlr-next-float st) (flsingle (- b o)))) o))))
+                       (if (>= r b) (tlr-float-next-down b) r)))))))))
+    (cons "nextGaussian"
+          (lambda (self . a)
+            (let ((g (tlr-next-gaussian (tlr-st))))
+              (if (null? a)
+                  g
+                  (let ((mean (inexact (jfloat-unbox (car a)))) (sd (inexact (jfloat-unbox (cadr a)))))
+                    (when (< sd 0.0)
+                      (throw-jvm 'IllegalArgumentException "standard deviation must be non-negative"))
+                    (+ mean (* sd g)))))))
+    (cons "nextBytes"
+          (lambda (self ba)
+            (let ((n (ja-len ba)) (st (tlr-st)))
+              (let loop ((i 0))
+                (when (fx<? i n)
+                  (let inner ((rnd (sr-next-int st)) (k (min (fx- n i) 4)) (i i))
+                    (if (fx=? k 0) (loop i)
+                        (begin (ja-set! ba i (na-byte-of (bitwise-and rnd #xff)))
+                               (inner (bitwise-arithmetic-shift-right rnd 8) (fx- k 1) (fx+ i 1)))))))
+              jolt-nil)))
+    (cons "ints" (lambda (self . a) (tlr-stream 'int (lambda (r) (apply tlr-next-int r)) a)))
+    (cons "longs" (lambda (self . a) (tlr-stream 'long (lambda (r) (apply tlr-next-long r)) a)))
+    (cons "doubles" (lambda (self . a) (tlr-stream 'double (lambda (r) (apply tlr-next-double r)) a)))
+    (cons "setSeed" (lambda (self seed) (throw-jvm 'UnsupportedOperationException jolt-nil)))))
+
 ;; --- java.security.SecureRandom ----------------------------------------------
 ;; Every draw comes straight from the OS CSPRNG (jolt-random-bytes), so there is
 ;; no seed and no internal state to carry: unlike java.util.Random above, two
