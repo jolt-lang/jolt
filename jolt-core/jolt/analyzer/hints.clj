@@ -767,16 +767,17 @@
 ;;   :longs :ints :bytes :objects :chars :shorts :booleans
 ;;             the kind's own backing (fxvector/bytevector/vector/string) read direct, but
 ;;             no result type (it can widen past a fixnum) and no jolt-nth walk.
+;; the JVM's own class-name spellings too: ^"[Ljava.lang.Object;" is how
+;; tools.reader hints its pushback buffer, ^"[D" a double array
+(def ^:private akind-of-tag
+  {"doubles" :doubles "[D" :doubles "floats" :floats "[F" :floats
+   "longs" :longs "[J" :longs "ints" :ints "[I" :ints
+   "bytes" :bytes "[B" :bytes "objects" :objects "[Ljava.lang.Object;" :objects
+   "chars" :chars "[C" :chars "shorts" :shorts "[S" :shorts
+   "booleans" :booleans "[Z" :booleans})
 (defn- tag->akind [t]
   (let [s (cond (form-sym? t) (form-sym-name t) (string? t) t :else nil)]
-    ;; the JVM's own class-name spellings too: ^"[Ljava.lang.Object;" is how
-    ;; tools.reader hints its pushback buffer, ^"[D" a double array
-    (cond (or (= s "doubles") (= s "[D")) :doubles (or (= s "floats") (= s "[F")) :floats
-          (or (= s "longs") (= s "[J")) :longs (or (= s "ints") (= s "[I")) :ints
-          (or (= s "bytes") (= s "[B")) :bytes (or (= s "objects") (= s "[Ljava.lang.Object;")) :objects
-          (or (= s "chars") (= s "[C")) :chars (or (= s "shorts") (= s "[S")) :shorts
-          (or (= s "booleans") (= s "[Z")) :booleans
-          :else nil)))
+    (when s (get akind-of-tag s))))
 (defn ahint-of [ctx sym]
   (let [m (form-sym-meta sym)] (when m (tag->akind (get m :tag)))))
 
