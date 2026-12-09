@@ -132,6 +132,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`(String. int[] offset count)` builds a string from code points.** It
+  rendered the array as `"[I@…"`. It now takes the code points in the range,
+  throws IllegalArgumentException naming an element outside 0..0x10FFFF and
+  StringIndexOutOfBoundsException for a bad range, as the JDK does. A
+  surrogate pair in the array joins into its code point and a lone surrogate
+  is U+FFFD, as in the other string joiners. An int array with no range is no
+  constructor match, since the JDK has no such overload.
+
 - **`defmacro` returns its var, `require :verbose` writes what the JVM writes,
   and a future's `pop-thread-bindings` without a push throws** (#2173).
   `(defmacro m [] 1)` evaluated to `nil`; it is now `#'user/m`, as `defn` and

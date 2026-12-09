@@ -2665,6 +2665,33 @@
             ;; a surrogate is no Chez char: the lone UTF-16 unit reads as U+FFFD
             (string-set! out i (if (and (fx>=? c #xD800) (fx<=? c #xDFFF)) #\xFFFD (integer->char c)))
             (loop (fx+ i 1)))))))
+;; String(int[] codePoints, int offset, int count). The range check is the JDK's
+;; checkBoundsOffCount, then every element must be a code point (0..0x10FFFF) or
+;; it is IllegalArgumentException naming the value. A surrogate is a valid code
+;; point there; as in the other joiners, a high unit followed by a low one pairs
+;; into the code point and a lone unit is U+FFFD.
+(define (string-from-code-points a off cnt)
+  (let ((n (ja-len a)))
+    (unless (and (fixnum? off) (fixnum? cnt) (fx>=? off 0) (fx>=? cnt 0) (fx<=? (fx+ off cnt) n))
+      (throw-jvm 'StringIndexOutOfBoundsException
+                 (string-append "Range [" (number->string off) ", " (number->string off)
+                                " + " (number->string cnt) ") out of bounds for length "
+                                (number->string n))))
+    (let ((end (fx+ off cnt)))
+      (do ((i off (fx+ i 1))) ((fx=? i end))
+        (let ((c (ja-ref a i)))
+          (unless (and (>= c 0) (<= c #x10FFFF))
+            (throw-jvm 'IllegalArgumentException (number->string c)))))
+      (let loop ((i off) (acc '()))
+        (if (fx>=? i end)
+            (list->string (reverse acc))
+            (let ((c (ja-ref a i))
+                  (d (if (fx<? (fx+ i 1) end) (ja-ref a (fx+ i 1)) -1)))
+              (cond
+                ((and (<= #xD800 c #xDBFF) (<= #xDC00 d #xDFFF))
+                 (loop (fx+ i 2) (cons (integer->char (+ #x10000 (* (- c #xD800) #x400) (- d #xDC00))) acc)))
+                ((<= #xD800 c #xDFFF) (loop (fx+ i 1) (cons #\xFFFD acc)))
+                (else (loop (fx+ i 1) (cons (integer->char c) acc))))))))))
 (define (jolt-new-string x . rest)
     (cond ;; every String constructor that takes an argument throws on a null one.
           ;; The JDK's message names the overload, which we can't tell here.
@@ -2741,6 +2768,12 @@
                     (if (fx=? i cnt) out
                         (begin (string-set! out i (ja-ref x (fx+ off i)))
                                (loop (fx+ i 1))))))))))
+          ;; (String. int[] offset count): code points. The JDK has no int[]-only
+          ;; overload, so the bare array is no match rather than its toString.
+          ((and (jolt-array? x) (eq? (jolt-array-kind x) 'int))
+           (if (and (pair? rest) (pair? (cdr rest)) (null? (cddr rest)))
+               (string-from-code-points x (jnum->exact (car rest)) (jnum->exact (cadr rest)))
+               (throw-jvm 'IllegalArgumentException "No matching ctor found for class java.lang.String")))
           ;; new String(s) is a new object, never s itself (identical? tells them
           ;; apart, and a WeakHashMap keyed by it must not be kept by a literal)
           ((string? x) (string-copy x))
