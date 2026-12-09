@@ -132,6 +132,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Constructor and instance-method arguments evaluate left to right in
+  compiled code.** `(UUID. (.getLong in) (.getLong in))`, `(Rec. a b)` and
+  `(.put m (f) (g))` ran their arguments right to left once compiled (Chez's
+  operand order at optimize-level 3), so the two reads above swapped halves.
+  Tier-0 already had the JVM's order. A hinted argument is still cast right
+  after it is evaluated.
+
 - **`defmacro` returns its var, `require :verbose` writes what the JVM writes,
   and a future's `pop-thread-bindings` without a push throws** (#2173).
   `(defmacro m [] 1)` evaluated to `nil`; it is now `#'user/m`, as `defn` and

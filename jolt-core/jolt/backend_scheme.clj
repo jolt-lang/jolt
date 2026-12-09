@@ -1451,7 +1451,19 @@
       ;; non-tail call restores the slot like any other
       ;; (returning-call?) -- unless the receiver is proven a
       ;; string, keyword or string builder, a host method.
-      (let [call (host-call-emit emit node)]
+      ;; Clojure evaluates the target, then each arg, left to right, and a
+      ;; hinted arg is cast as soon as it is evaluated; Chez applies operands
+      ;; in no fixed order (right to left at optimize-level 3), so
+      ;; (.put m (f) (g)) ran (g) first. :order? asks cast-call to bind the
+      ;; target and each cast arg in sequence when that order is observable.
+      (let [operands (cons (:target node) (:args node))
+            casts? (some (fn [p] (and p (not= p "java.lang.Object"))) (:arg-casts node))
+            ;; through the vars: both are private to calls, and the seed
+            ;; minting this file links against the previous seed's calls
+            order? (or (#'jolt.backend-scheme.calls/needs-order? operands)
+                       (and casts? (some (fn [n] (not (#'jolt.backend-scheme.calls/side-effect-free? n)))
+                                         operands)))
+            call (host-call-emit emit (if order? (assoc node :order? true) node))]
         (note-tail-call! tail?)
         (if (and (trace-frames?) (not tail?)
                  (not (contains? #{:str :kw :sb :sbuf} (:target-type node))))
@@ -1569,16 +1581,20 @@
     ;; class, the JVM's (R. f … meta ext) arity) is the runtime's class lookup.
     :host-new (let [arg-nodes (:args node)
                     s (record-shape-for-class (:class node))]
+                ;; Args bound in source order when ordering is observable:
+                ;; (UUID. (.getLong in) (.getLong in)) must read the high half
+                ;; first, as on the JVM.
+                (ordered-call arg-nodes (mapv emit arg-nodes)
+                 (fn [args]
                 (if (and s (= (count (get s :fields)) (count arg-nodes)) (<= (count arg-nodes) 6))
-                  (emit-record-ctor s arg-nodes (mapv emit arg-nodes))
-                  (let [args (map emit arg-nodes)
-                        tail (if (empty? args) "" (str " " (str/join " " args)))]
+                  (emit-record-ctor s arg-nodes args)
+                  (let [tail (if (empty? args) "" (str " " (str/join " " args)))]
                     ;; a per-site cache of the resolved ctor on Chez, in a pool
                     ;; (host-static.ss host-new-site/i)
                     (if (and (not= :gambit (session/target)) *const-pool* (var-cache?))
                       (str "(host-new-site/i " (hoist-const-per-site "(host-new-site-make)") " "
                            (chez-str-lit (:class node)) tail ")")
-                      (str "(host-new " (chez-str-lit (:class node)) tail ")")))))))
+                      (str "(host-new " (chez-str-lit (:class node)) tail ")")))))))))
 
 ;; if: the test is non-tail; then/else inherit the if's tail position.
 ;; do: non-last statements are non-tail; the ret inherits the do's tail position.
