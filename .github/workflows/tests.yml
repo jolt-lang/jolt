@@ -800,6 +800,16 @@ jobs:
       # about the discovery: the smoke asserts that both libraries came from
       # the Git directory. Both separator spellings of the download path reach
       # FileOutputStream as a user's environment would spell them.
+      # What this image's Git for Windows ships, so a discovery miss shows where
+      # the DLLs went instead of only that they were not found.
+      - name: Show Git for Windows OpenSSL layout
+        shell: pwsh
+        run: |
+          git --version
+          Get-ChildItem 'C:\Program Files\Git' -Directory | Select-Object -ExpandProperty Name
+          Get-ChildItem 'C:\Program Files\Git' -Recurse -Include 'libcrypto*.dll','libssl*.dll' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName
+          where.exe libcrypto-3-x64.dll 2>$null; exit 0
+
       - name: Fetch dependencies with forward-slash absolute paths
         env:
           JOLT_HTTPS_EXPECT_LIBDIR: Git/ucrt64/bin;Git/mingw64/bin
