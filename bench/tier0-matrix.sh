@@ -8,11 +8,17 @@
 #
 #   nocache   JOLT_AOT_CACHE=0: every form read, analyzed and run each start
 #   miss      an empty cache: the first run of the project
-#   hit       nothing changed since the miss
+#   miss2     the second run: a namespace's second miss under one key emits
+#             and publishes its artifact (loader.ss aot-two-stage?)
+#   hit       nothing changed since then
 #   leaf      one leaf's body edited
 #   common    the shared namespace's body edited (inert: narrowing keeps its
 #             consumers' entries)
 #   macro     the macro namespace edited (every consumer misses)
+#
+# Each edit is followed by a second run as well (leaf2, common2, macro2), where
+# what the edit made miss is published. With JOLT_AOT_TWO_STAGE=0 the first
+# miss publishes, and each *2 row is a hit.
 #
 # For each run it reports the process wall time, the time to require
 # workload.main (load), the time of a checksum over every leaf (run), and a
@@ -159,10 +165,11 @@ while [ "$rep" -le "$REPS" ]; do
   cp -R "$work/pristine" "$proj"; mkdir -p "$cache"
   rec nocache 1
   rec miss 0
+  rec miss2 0
   rec hit 0
-  edit_leaf "$proj";   rec leaf 0
-  edit_common "$proj"; rec common 0
-  edit_macro "$proj";  rec macro 0
+  edit_leaf "$proj";   rec leaf 0;   rec leaf2 0
+  edit_common "$proj"; rec common 0; rec common2 0
+  edit_macro "$proj";  rec macro 0;  rec macro2 0
   echo "rep $rep done" >&2
   rep=$((rep + 1))
 done
@@ -174,7 +181,7 @@ nchk=$(awk '{print $7}' "$results" | sort -u | wc -l | tr -d ' ')
 # medians per scenario
 printf "\n%-8s %8s %8s %8s %8s %8s\n" scenario wall load run compute settle
 med() { awk -v c="$1" '{print $c}' "$work/cell" | sort -n | awk '{a[NR]=$1} END {print a[int((NR+1)/2)]}'; }
-for sc in nocache miss hit leaf common macro; do
+for sc in nocache miss miss2 hit leaf leaf2 common common2 macro macro2; do
   awk -v s="$sc" '$1 == s' "$results" > "$work/cell"
   printf "%-8s %8s %8s %8s %8s %8s\n" "$sc" "$(med 2)" "$(med 3)" "$(med 4)" "$(med 5)" "$(med 6)"
 done

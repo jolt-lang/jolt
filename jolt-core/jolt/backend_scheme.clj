@@ -361,7 +361,9 @@
     (if (:meta-expr node)
       (binding [*fnsrc-def-init?* false]
         (let [mexpr (cond-> (:meta-expr node) lt (set-line-pairs lt))]
-          (if (var-cache?)
+          ;; a constant map -- every defn's {:arglists '(...) :line ...} --
+          ;; reads no var and holds no fn, so there is no cell to scope
+          (if (and (var-cache?) (not (ir/const-coll-node? mexpr)))
             (emit-with-cells #(emit mexpr))
             (emit mexpr))))
       (emit-quoted (cond-> (:meta node) lt (assoc :line lt))))))

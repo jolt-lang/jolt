@@ -1175,11 +1175,12 @@ fi
 # stops the require where it failed, and a target that requires a namespace the
 # caller is loading, or another target, is re-entry. Two passes over one AOT
 # cache and one set of files: the second loads from the cache what the first
-# compiled (once its worker is done), and must leave what the first left.
+# compiled (once its worker is done; JOLT_AOT_TWO_STAGE=0 so the first miss
+# publishes), and must leave what the first left.
 mr_cache="$(mktemp -d)"
 mr_root="$(mktemp -d)"
 for mr_pass in cold warm; do
-  mr_out="$(JOLT_CACHE_DIR="$mr_cache" MULTIREQ_ROOT="$mr_root" $jolt run test/chez/multi-require.clj 2>&1)"
+  mr_out="$(JOLT_CACHE_DIR="$mr_cache" JOLT_AOT_TWO_STAGE=0 MULTIREQ_ROOT="$mr_root" $jolt run test/chez/multi-require.clj 2>&1)"
   if printf '%s' "$mr_out" | grep -q 'MULTI-REQUIRE OK'; then
     pass=$((pass + 1))
   else
@@ -1633,11 +1634,11 @@ fi
 # JOLT_PROFILE instruments the whole run and prints the report on stderr at exit:
 # fib(10) is 177 calls, so the fixture's fn row carries that count. The fixture
 # is required, and a first run without the profiler leaves its fasl in the AOT
-# cache (synchronously, so it is there): the profiled run has to compile it
+# cache (synchronously and on its first miss, so it is there): the profiled run has to compile it
 # again with counters instead of loading that.
 profile_cache="$(mktemp -d)"
 profile_roots='{:paths ["test/chez/fixtures"]}'
-JOLT_CACHE_DIR="$profile_cache" JOLT_AOT_ASYNC=0 \
+JOLT_CACHE_DIR="$profile_cache" JOLT_AOT_ASYNC=0 JOLT_AOT_TWO_STAGE=0 \
   $jolt -Sdeps "$profile_roots" run test/chez/fixtures/profile_env_main.clj >/dev/null 2>&1
 profile_env_err="$(JOLT_CACHE_DIR="$profile_cache" JOLT_PROFILE=1 \
   $jolt -Sdeps "$profile_roots" run test/chez/fixtures/profile_env_main.clj 2>&1 >/dev/null)"
@@ -1665,7 +1666,7 @@ fi
 # a fasl of the fixture an earlier plain run left in the AOT cache must not stand
 # in for the debug compile, or the throwing frame has no locals.
 debug_cache="$(mktemp -d)"
-JOLT_CACHE_DIR="$debug_cache" JOLT_AOT_ASYNC=0 \
+JOLT_CACHE_DIR="$debug_cache" JOLT_AOT_ASYNC=0 JOLT_AOT_TWO_STAGE=0 \
   $jolt -Sdeps "$profile_roots" run test/chez/fixtures/debug_env_main.clj >/dev/null 2>&1
 debug_env_out="$(JOLT_CACHE_DIR="$debug_cache" JOLT_PROFILE=debug \
   $jolt -Sdeps "$profile_roots" run test/chez/fixtures/debug_env_main.clj 2>&1)"
@@ -2726,7 +2727,7 @@ jx_check "a nested require's wrapper passes through" '"Syntax error macroexpandi
 printf '(ns rqa.env)\n\n(when (System/getenv "RQ_BOOM") (/ 1 0))\n' > "$rq/src/rqa/env.clj"
 printf '%s\n' '(ns rqa.envm)' '(defn -main [& _] (let [e (try (require (quote rqa.env)) :ok (catch Throwable e e))] (prn (if (keyword? e) e [(ex-message e) (str (class (ex-cause e)))]))))' > "$rq/src/rqa/envm.clj"
 jx_check "a clean load fills the cache" ':ok' \
-         "$(JOLT_CACHE_DIR="$rq/cache" JOLT_PWD="$rq" $jolt run -m rqa.envm 2>/dev/null | tail -1)"
+         "$(JOLT_CACHE_DIR="$rq/cache" JOLT_AOT_TWO_STAGE=0 JOLT_AOT_ASYNC=0 JOLT_PWD="$rq" $jolt run -m rqa.envm 2>/dev/null | tail -1)"
 jx_check "a warm hit that throws still wraps" '["Syntax error macroexpanding at (rqa/env.clj:3:1)." "class java.lang.ArithmeticException"]' \
          "$(RQ_BOOM=1 JOLT_CACHE_DIR="$rq/cache" JOLT_PWD="$rq" $jolt run -m rqa.envm 2>/dev/null | tail -1)"
 rm -rf "$rq"
