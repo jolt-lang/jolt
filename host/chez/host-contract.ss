@@ -574,6 +574,11 @@
 ;; eq-hashtables or #f.
 (define hc-expansion-log (make-thread-parameter #f))
 (define hc-expansion-replay (make-thread-parameter #f))
+;; Global resolutions made while the same source is analyzed, keyed by each
+;; symbol occurrence. Packed source carries these answers so first-call and
+;; hot-tier analysis cannot resolve an occurrence against later namespace state.
+(define hc-resolution-log (make-thread-parameter #f))
+(define hc-resolution-replay (make-thread-parameter #f))
 
 ;; Opt-in direct CPU counters for the lazy-fn-body feasibility measurement (#2167).
 (define phase0-enabled? (and (getenv "JOLT_PHASE0") #t))
@@ -982,7 +987,14 @@
           (else (jolt-hash-map hc-kw-kind hc-kw-unresolved hc-kw-name nm))))))
 
 (define (hc-resolve-global ctx sym)
-  (phase0-time 'resolve (lambda () (hc-resolve-global* ctx sym))))
+  (let* ((replay (hc-resolution-replay))
+         (again (and replay (hashtable-ref replay sym #f))))
+    (if again
+        (car again)
+        (let ((r (phase0-time 'resolve (lambda () (hc-resolve-global* ctx sym))))
+              (log (hc-resolution-log)))
+          (when log (hashtable-set! log sym (list r)))
+          r))))
 
 ;; Every unqualified var name resolvable from the compile ns — the current ns's
 ;; own interns plus clojure.core's publics (referred into every namespace). The

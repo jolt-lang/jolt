@@ -1587,6 +1587,76 @@ chmod -R u+w "$t0i/cache"
 
 rm -rf "$t0_root"
 
+# --- Phase 10: lazy Tier-0 analysis never reaches compiled artifacts ----------
+# The reference and opt-in runs load identical source through the same cache path
+# (a snapshot preserves the reference), so fasl path embedding cannot differ.
+# Their emitted Scheme and fasl artifacts must be byte-identical; the opt-in run
+# still executes the miss on Tier-0 and serves the published artifact on a hit.
+lazy_aot="$tmp/lazy-aot"; mkdir -p "$lazy_aot/src/lazy_aot"
+printf '{:paths ["src"]}\n' > "$lazy_aot/deps.edn"
+cat > "$lazy_aot/src/lazy_aot/core.clj" <<'CLJ'
+(ns lazy-aot.core)
+(defmacro retained [x] x)
+(defn answer [] (retained 42))
+CLJ
+lazy_aot_run() {  # $1: cache dir; $2: JOLT_LAZY_FN value
+  env JOLT_AOT_CACHE=1 JOLT_AOT_ASYNC=0 JOLT_AOT_TWO_STAGE=0 \
+    JOLT_CACHE_DIR="$1" JOLT_LAZY_FN="$2" JOLT_QUIET=1 JOLT_DEBUG=1 \
+    "$jolt" -e "(require 'jolt.deps) (jolt.deps/add-deps {:deps {'lazy-aot/lazy-aot {:local/root \"$lazy_aot\"}}}) (require 'lazy-aot.core) (println (lazy-aot.core/answer))" 2>&1
+}
+lazy_aot_ref="$(lazy_aot_run "$lazy_aot/cache" 0 || true)"
+cp -R "$lazy_aot/cache" "$lazy_aot/ref-snapshot"
+rm -rf "$lazy_aot/cache"
+lazy_aot_cold="$(lazy_aot_run "$lazy_aot/cache" 1 || true)"
+lazy_aot_warm="$(lazy_aot_run "$lazy_aot/cache" 1 || true)"
+( cd "$lazy_aot/ref-snapshot" && find . -type f \( -name '*.scm' -o -name '*.so' \) | sort ) > "$lazy_aot/ref-files"
+( cd "$lazy_aot/cache" && find . -type f \( -name '*.scm' -o -name '*.so' \) | sort ) > "$lazy_aot/lazy-files"
+lazy_aot_same=1
+while IFS= read -r artifact; do
+  cmp -s "$lazy_aot/ref-snapshot/$artifact" "$lazy_aot/cache/$artifact" || lazy_aot_same=0
+done < "$lazy_aot/ref-files"
+if printf '%s\n' "$lazy_aot_ref" | grep -q '^42$' \
+   && printf '%s\n' "$lazy_aot_cold" | grep -q '^42$' \
+   && printf '%s\n' "$lazy_aot_warm" | grep -q '^42$' \
+   && printf '%s\n' "$lazy_aot_warm" | grep -q 'hit lazy-aot.core' \
+   && [ -s "$lazy_aot/ref-files" ] \
+   && cmp -s "$lazy_aot/ref-files" "$lazy_aot/lazy-files" \
+   && [ "$lazy_aot_same" -eq 1 ]; then
+  echo "PASS: (lazy-aot) opt-in single-stage miss publishes the unmodified path's artifacts"; pass=$((pass+1)); : > "$errlog"
+else
+  echo "FAIL: (lazy-aot) identical=$lazy_aot_same ref=$(printf '%s\n' "$lazy_aot_ref" | tail -1) cold=$(printf '%s\n' "$lazy_aot_cold" | tail -1) warm=$(printf '%s\n' "$lazy_aot_warm" | tail -1)"
+  fails=$((fails+1)); show_stderr
+fi
+
+# A whole-program build is always eager, even when its driver has lazy loading
+# enabled. Check the app units, not runtime.ss (which may retain the compiler).
+lazy_build="$tmp/lazy-build"; mkdir -p "$lazy_build/src/lazy_build"
+printf '{:paths ["src"]}\n' > "$lazy_build/deps.edn"
+cat > "$lazy_build/src/lazy_build/core.clj" <<'CLJ'
+(ns lazy-build.core)
+(defn answer [] 42)
+(defn -main [& _] (println (answer)))
+CLJ
+lazy_build_bin="target/release/jolt"
+if [ ! -x "$lazy_build_bin" ]; then
+  echo "SKIP: (lazy-build) needs $lazy_build_bin (make testbin)"
+elif ! JOLT_PWD="$lazy_build" JOLT_LAZY_FN=1 JOLT_AOT_TWO_STAGE=0 JOLT_BUILD_CACHE=0 \
+       "$lazy_build_bin" build -m lazy-build.core -o "$lazy_build/out" >"$lazy_build/build.log" 2>&1; then
+  echo "FAIL: (lazy-build) jolt build exited non-zero"
+  tail -12 "$lazy_build/build.log" | sed 's/^/    /'
+  fails=$((fails+1)); show_stderr
+else
+  lazy_build_out="$("$lazy_build/out")"
+  if [ "$lazy_build_out" = "42" ] \
+     && ! cat "$lazy_build/out.build/flat.ss" "$lazy_build/out.build"/app-[0-9]*.ss "$lazy_build/out.build/app-post.ss" 2>/dev/null \
+          | grep -Eq 't0-(materialize-lazy|lazy-site)|lazy-created'; then
+    echo "PASS: (lazy-build) jolt build emits no lazy stub and the binary runs"; pass=$((pass+1)); : > "$errlog"
+  else
+    echo "FAIL: (lazy-build) output='$lazy_build_out' (want 42) or an app unit contains a lazy stub"
+    fails=$((fails+1)); show_stderr
+  fi
+fi
+
 echo ""
 echo "aot-cache smoke: $pass passed, $fails failed"
 rm -rf "$cache" "$tmp" "$errlog"

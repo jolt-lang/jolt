@@ -872,6 +872,15 @@
 (define ce-kw-loop-kinds (keyword #f "loop-kinds"))
 (define ce-kw-op (keyword #f "op"))
 (define ce-kw-loop (keyword #f "loop"))
+(define ce-kw-init (keyword #f "init"))
+(define ce-kw-lazy-fn (keyword #f "lazy-fn"))
+(define ce-kw-tier0-punt? (keyword #f "tier0-punt?"))
+(define (ce-lazy-punt? node)
+  (and (pmap? node)
+       (let ((init (jolt-get node ce-kw-init jolt-nil)))
+         (and (pmap? init)
+              (eq? (jolt-get init ce-kw-op jolt-nil) ce-kw-lazy-fn)
+              (jolt-truthy? (jolt-get init ce-kw-tier0-punt? jolt-nil))))))
 (define (ce-find-loop n)
   (cond
     ((pmap? n)
@@ -899,32 +908,32 @@
                  (k (and lp (jolt-get lp ce-kw-loop-kinds jolt-nil))))
             (and (pvec? k) k)))))))
 
-(define (ce-analyze-runtime ctx form)
+(define (ce-analyze-runtime ctx form lazy?)
   ((sa-baked-global 'jolt-with-thread-bindings)
    (jolt-hash-map (var-cell-lookup "jolt.analyzer" "*lazy-fn-analysis*")
-                  (and (lazy-fn-enabled?) (not (jolt-aot-capture))
-                       (not (jolt-aot-capture-file)) #t))
+                  (and lazy? (lazy-fn-enabled?) #t))
    (lambda () (jolt-ce-analyze ctx form))))
 
-(define (ce-analyze-form* form ns armed)
+(define (ce-analyze-form* form ns armed lazy?)
   (let* ((ctx (make-analyze-ctx ns))
          ;; the form runs as soon as it compiles (hc-late-bound-namespace?)
-         (node (parameterize ((hc-compiling-to-run #t)) (ce-analyze-runtime ctx form))))
+         (node (parameterize ((hc-compiling-to-run #t)) (ce-analyze-runtime ctx form lazy?))))
     (jolt-check-node! node)
     (when armed (ce-form-site (ce-def-site node)))
     (values node ctx)))
 
-(define (ce-analyze-form form ns armed)
-  (if (not phase0-enabled?)
-      (ce-analyze-form* form ns armed)
-      (let ((start (sa-thread-cpu-nanos)))
-        (call-with-values
-          (lambda () (ce-analyze-form* form ns armed))
-          (lambda (node ctx)
-            (set! phase0-analysis-nanos
-                  (+ phase0-analysis-nanos (- (sa-thread-cpu-nanos) start)))
-            (set! phase0-analysis-count (+ phase0-analysis-count 1))
-            (values node ctx))))))
+(define (ce-analyze-form form ns armed . lazy)
+  (let ((lazy? (and (pair? lazy) (car lazy))))
+    (if (not phase0-enabled?)
+        (ce-analyze-form* form ns armed lazy?)
+        (let ((start (sa-thread-cpu-nanos)))
+          (call-with-values
+            (lambda () (ce-analyze-form* form ns armed lazy?))
+            (lambda (node ctx)
+              (set! phase0-analysis-nanos
+                    (+ phase0-analysis-nanos (- (sa-thread-cpu-nanos) start)))
+              (set! phase0-analysis-count (+ phase0-analysis-count 1))
+              (values node ctx)))))))
 
 (define (jolt-analyze-emit-form form ns)
   (let* ((slot (ce-preanalyzed))
@@ -934,8 +943,10 @@
           (set-box! slot #f)
           (parameterize ((ce-preanalyzed #f)
                          (jolt-name-frame (vector-ref pre 2))
-                         (jolt-eval-site-armed #f))
-            (ce-emit-node (vector-ref pre 3) (vector-ref pre 4) (vector-ref pre 5))))
+                         (jolt-eval-site-armed #f)
+                         (hc-expansion-replay (hc-expansion-log))
+                         (hc-resolution-replay (hc-resolution-log)))
+            (jolt-analyze-emit-form* form ns)))
         (parameterize ((jolt-name-frame (make-jolt-name-frame (jolt-form-name-base (jolt-hash form) ns ""))))
           (jolt-analyze-emit-form* form ns)))))
 ;; Snapshot of the default jolt-analyze-emit-form so interp.ss can detect a
@@ -1304,7 +1315,7 @@
              (ce-tier0-enabled?))
         (let* ((armed (jolt-eval-site-armed))
                (frame (make-jolt-name-frame (jolt-form-name-base (jolt-hash form) ns "")))
-               ;; emitted from the pre-analyzed IR, relative to the form's base
+               ;; reanalyzed eagerly before emission, relative to the form's base
                (emit (lambda (node ctx)
                        (parameterize ((ce-preanalyzed (box (vector form ns frame node ctx armed)))
                                       (jolt-emit-line-base base))
@@ -1315,30 +1326,44 @@
           ;; form to keep (host-contract.ss hc-expansion-log): a tier-up analyzes
           ;; their source again without running a macro a second time
           (let*-values (((xlog) (make-eq-hashtable))
+                        ((xres) (make-eq-hashtable))
                         ((node ctx)
                          (parameterize ((hc-probe-expansions probe)
                                         (hc-expansion-log xlog)
+                                        (hc-resolution-log xres)
                                         (jolt-emit-line-base base)
                                         (jolt-name-frame frame)
                                         (jolt-eval-site-armed #f))
-                           (ce-analyze-form form ns armed))))
+                           (ce-analyze-form form ns armed #t))))
             (let* ((saved5 (vector-ref frame 5))
                    (thunk-or-punt
-                    (parameterize ((jolt-name-frame frame)
-                                   (hc-expansion-log xlog))
-                      (ce-tier0-try-eval node ctx ns armed form outer))))
+                    (if (ce-lazy-punt? node)
+                        ce-tier0-punt
+                        (parameterize ((jolt-name-frame frame)
+                                       (hc-expansion-log xlog)
+                                       (hc-resolution-log xres))
+                          (ce-tier0-try-eval node ctx ns armed form outer)))))
               (if (eq? thunk-or-punt ce-tier0-punt)
                   (begin
                     (vector-set! frame 5 saved5)
-                    (ce-run-emitted (emit node ctx) form ns outer base))
+                    (ce-run-emitted
+                      (parameterize ((hc-expansion-log xlog)
+                                     (hc-resolution-log xres))
+                        (emit node ctx))
+                      form ns outer base))
                   (let ((cap (jolt-aot-capture)))
-                    ;; Emit-only tee for Tier-0 AOT cache admission: emit Scheme from
-                    ;; the pre-analyzed IR directly into `cap` without calling Chez
-                    ;; eval, then run the Tier-0 thunk. Reset frame slot 5 first so
-                    ;; emitted jfn$ literal names match Tier-0 and compiled runs.
+                    ;; Emit-only tee for Tier-0 AOT cache admission: reanalyze the
+                    ;; original form eagerly, emit Scheme into `cap` without calling
+                    ;; Chez eval, then run the Tier-0 thunk. Reset frame slot 5 first
+                    ;; so emitted jfn$ literal names match Tier-0 and compiled runs.
                     (when (and cap (jolt-aot-tier0-tee))
                       (vector-set! frame 5 saved5)
-                      (ce-capture-unit! cap (emit node ctx) base))
+                      (ce-capture-unit!
+                        cap
+                        (parameterize ((hc-expansion-log xlog)
+                                       (hc-resolution-log xres))
+                          (emit node ctx))
+                        base))
                     ;; the IR the thunk interprets carries absolute lines
                     (ce-run-thunk cap thunk-or-punt #f))))))
         (let ((scm (parameterize ((hc-probe-expansions probe) (jolt-emit-line-base base))

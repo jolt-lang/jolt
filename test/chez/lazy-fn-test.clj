@@ -121,6 +121,10 @@
   (chk "single-stage AOT capture analyzes and emits eagerly"
        (and (string? (first captured))
             (= 3 (eval '(captured-f 2))))))
+(jolt.scheme/eval-string
+  "(parameterize ((t0-compiled-only #t)) (jolt-compile-eval \"(defn compiled-lazy-f [x] (inc x))\" \"lazy-fn-test\"))")
+(chk "compiled-only emission never receives a lazy fn"
+     (= 42 (compiled-lazy-f 41)))
 (chk "a defmacro expander remains eager"
      (= :fn (:op (:fn (analyze-top '(defmacro expander [x] x))))))
 (chk "a metadata-marked macro definition remains eager"
@@ -142,6 +146,13 @@
      (and (= :analyze/unresolved-symbol (:jolt.error/kind (ex-data forward-error)))
           (= "Unable to resolve symbol: missing-lazy-forward in this context"
              (ex-message forward-error))))
+
+(load-string "(ns lazy-shadow-test) (defn f [] (get {:a 1} :a)) (defn get [url opts] [:shadow url opts])")
+(chk "first-call analysis preserves load-time symbol resolution"
+     (= 1 (lazy-shadow-test/f)))
+(dotimes [_ 1001] (lazy-shadow-test/f))
+(chk "hot-tier analysis preserves load-time symbol resolution"
+     (= 1 (lazy-shadow-test/f)))
 
 (reset! macro-runs 0)
 (defn ^{:custom 42} f [x] (counted (inc x)))
@@ -179,8 +190,31 @@
 
 (binding [*unchecked-math* true]
   (eval '(defn dynamic-lazy-f [^long a] (+ a 1))))
+(def dynamic-analysis-bindings (atom nil))
+(def dynamic-result
+  (let [original-analyze-in jolt.analyzer/analyze-in]
+    (with-redefs [jolt.analyzer/analyze-in
+                  (fn [ctx form reenv locals]
+                    (reset! dynamic-analysis-bindings
+                            [(ns-name *ns*) *unchecked-math*])
+                    (original-analyze-in ctx form reenv locals))]
+      (binding [*ns* (the-ns 'user) *unchecked-math* false]
+        (dynamic-lazy-f Long/MAX_VALUE)))))
 (chk "first-call analysis restores definition-time dynamic compiler state"
-     (= Long/MIN_VALUE (dynamic-lazy-f Long/MAX_VALUE)))
+     (= Long/MIN_VALUE dynamic-result))
+(chk "first-call analysis restores both namespace and unchecked-math bindings"
+     (= ['lazy-fn-test true] @dynamic-analysis-bindings))
+
+(def lazy-host-runs (atom 0))
+(defmacro lazy-host-counted [x]
+  (swap! lazy-host-runs inc)
+  x)
+(defn lazy-host-f []
+  (lazy-host-counted (jolt.ffi/__layout [:struct [[:x :int32]]])))
+(chk "a Tier-0-punting host form falls back and runs correctly"
+     (map? (lazy-host-f)))
+(chk "eager fallback replays the validation expansion exactly once"
+     (= 1 @lazy-host-runs))
 
 (def tiered-before
   (jolt.scheme/eval-string "(cdr (assq 'tiered-up (jolt-tier0-stats)))"))

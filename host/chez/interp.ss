@@ -1570,15 +1570,18 @@
 ;; Anything else is kept as it is (shared); a leaf that is itself a Scheme
 ;; vector is boxed in a t0-pk-leaf. The reader makes a symbol record per
 ;; occurrence, a third of a packed form, so a symbol without metadata is kept as
-;; one shared record per name (t0-pk-sym). A nested literal's :src-form is the very
-;; object inside its parent's, and a site is packed after the sites inside it,
-;; so a subtree is packed once per top-level form (t0-pack-memo) and shared.
+;; one shared record per name (t0-pk-sym). A resolved occurrence instead keeps its
+;; identity and load-time answer in t0-pk-resolved for analysis replay. A nested
+;; literal's :src-form is the very object inside its parent's, and a site is packed
+;; after the sites inside it, so a subtree is packed once per top-level form
+;; (t0-pack-memo) and shared.
 ;;
 ;; t0-tierup-budget bounds what all sites keep together (JOLT_TIERUP_BUDGET_MB,
 ;; default 64): past it a new site is not tiered (it runs on Tier-0 as before).
 ;; A site's share is returned when it tiers up or fails to, and when the fn is
 ;; collected (t0-tier-guardian).
 (define-record-type t0-pk-leaf (fields v) (nongenerative jolt-t0-pk-leaf-v1))
+(define-record-type t0-pk-resolved (fields sym answer) (nongenerative jolt-t0-pk-resolved-v1))
 (define t0-pack-memo (make-thread-parameter #f))
 (define t0-kw-line (keyword #f "line"))
 (define t0-kw-column (keyword #f "column"))
@@ -1688,7 +1691,14 @@
                (map (lambda (e) (t0-pack e fbox size))
                     (or order (reverse (pmap-fold-fwd x (lambda (k v acc) (cons* v k acc)) '())))))))
       ((pset? x) (node 3 (jolt-meta x) (map (lambda (e) (t0-pack e fbox size)) (seq->list x))))
-      ((symbol-t? x) (t0-pk-sym x))
+      ((symbol-t? x)
+       (let* ((log (hc-resolution-log))
+              (r (and log (hashtable-ref log x #f))))
+         (if r
+             (begin
+               (set-box! size (fx+ (unbox size) 64))
+               (make-t0-pk-resolved x (car r)))
+             (t0-pk-sym x))))
       ((or (vector? x) (t0-pk-leaf? x)) (make-t0-pk-leaf x))
       (else x))))
 
@@ -1724,6 +1734,12 @@
          (let ((replay (hc-expansion-replay)))
            (when replay (hashtable-set! replay x (list (t0-unpack* (vector-ref v 2) file memo))))))
        (hashtable-set! memo v x)
+       x))
+    ((t0-pk-resolved? v)
+     (let ((x (t0-pk-resolved-sym v))
+           (replay (hc-resolution-replay)))
+       (when replay
+         (hashtable-set! replay x (list (t0-pk-resolved-answer v))))
        x))
     ((t0-pk-leaf? v) (t0-pk-leaf-v v))
     (else v)))
@@ -1900,7 +1916,8 @@
                         (t0-guard-compile
                          (lambda ()
                            ;; the expansions unpacked with the source, replayed
-                           (parameterize ((hc-expansion-replay (make-eq-hashtable)))
+                           (parameterize ((hc-expansion-replay (make-eq-hashtable))
+                                          (hc-resolution-replay (make-eq-hashtable)))
                              (let ((v (cmp (t0-tier-source tier) (t0-tier-ns tier) (t0-tier-def-name tier)
                                            (t0-tier-reenv tier) (t0-tier-locals tier) #f
                                            (t0-tier-dyn tier) (t0-tier-owner tier))))
@@ -2234,7 +2251,8 @@
                            ;; its frame name; the compiled loop's frames look it
                            ;; up there
                            (when (and nm (vector? rec)) (srcreg-note-record! nm rec))
-                           (parameterize ((hc-expansion-replay (make-eq-hashtable)))
+                           (parameterize ((hc-expansion-replay (make-eq-hashtable))
+                                          (hc-resolution-replay (make-eq-hashtable)))
                              (let* ((form (t0-unpack (t0-tier-packed tier) (t0-tier-file tier)))
                                     (locals (t0-tier-locals tier))
                                     (kinds (t0-osr-kinds tier form locals))
@@ -6612,12 +6630,15 @@
         f)))
 
 (define (t0-compile-lazy-site site)
-  (let ((replay (make-eq-hashtable)))
-    ;; The same table feeds analysis (replay) and the ordinary hot tier's packed
+  (let ((replay (make-eq-hashtable))
+        (resolutions (make-eq-hashtable)))
+    ;; The same tables feed analysis (replay) and the ordinary hot tier's packed
     ;; source (log), so neither first-call materialization nor tier-up reruns a
-    ;; macro that validation already ran.
+    ;; macro or resolves a source occurrence against later namespace state.
     (parameterize ((hc-expansion-replay replay)
                    (hc-expansion-log replay)
+                   (hc-resolution-replay resolutions)
+                   (hc-resolution-log resolutions)
                    (t0-pack-memo (box #f)))
       (let ((form (t0-unpack (t0-lazy-site-packed site) (t0-lazy-site-file site))))
         ((t0-lazy-compiler)

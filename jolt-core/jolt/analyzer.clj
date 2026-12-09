@@ -113,6 +113,10 @@
 
 (def ^:dynamic *validation-mode* false)
 (def ^:dynamic *lazy-fn-analysis* false)
+(def ^:dynamic ^:private *lazy-tier0-unsupported* nil)
+(def ^:private lazy-tier0-unsupported-ops
+  #{:ffi-layout :ffi-fn :ffi-callable :native-region :host
+    :let-values :inline-guard :proto-guard :letrec-shape})
 (def ^:private validation-summary-keys
   {:const [:val]
    :local [:name :hint :dcast]
@@ -132,6 +136,9 @@
    :host-call [:method :target :target-class :args :jvm-prim-ret]})
 
 (defn- validation-summary [node]
+  (when (and *lazy-tier0-unsupported*
+             (contains? lazy-tier0-unsupported-ops (:op node)))
+    (reset! *lazy-tier0-unsupported* true))
   (select-keys node (conj (get validation-summary-keys (:op node) []) :op :jtag)))
 
 ;; ---- the JVM class each piece of code would compile into -------------------------
@@ -584,7 +591,7 @@
   (binding [*file* (::file reenv)
             *positioned-form-box* (atom nil) *expansion-box* (atom nil)
             *macro-run-box* (atom nil) *jmemo* (or *jmemo* (jmemo))
-            *validation-mode* true]
+            *validation-mode* true *lazy-tier0-unsupported* (atom false)]
     (let [env (update (dissoc reenv ::file ::line-base ::ret-nhint) :locals (fnil into #{}) locals)
           node (with-ret-nhint (analyze ctx form env) (::ret-nhint reenv))
           items (vec (form-elements form))
@@ -592,14 +599,15 @@
           lazy-reenv (if-let [kind (::ret-nhint reenv)]
                        (assoc lazy-reenv ::ret-nhint kind)
                        lazy-reenv)]
-      (assoc node
-             :op :lazy-fn
-             :src-form (if (fn-head-canonical? items) form (cons 'fn* (rest items)))
-             :reenv lazy-reenv
-             :fnsrc-ns (compile-ns ctx)
-             :compiler-bindings
-             (reduce (fn [m v] (assoc m v (deref v))) {}
-                     [#'*ns* #'*unchecked-math* #'*assert* #'*compiler-options*])))))
+      (cond-> (assoc node
+                     :op :lazy-fn
+                     :src-form (if (fn-head-canonical? items) form (cons 'fn* (rest items)))
+                     :reenv lazy-reenv
+                     :fnsrc-ns (compile-ns ctx)
+                     :compiler-bindings
+                     (reduce (fn [m v] (assoc m v (deref v))) {}
+                             [#'*ns* #'*unchecked-math* #'*assert* #'*compiler-options*]))
+        @*lazy-tier0-unsupported* (assoc :tier0-punt? true)))))
 
 (def ^:private phase0? (jolt.host/getenv "JOLT_PHASE0"))
 (defn- analyze-fn [ctx form items env]
