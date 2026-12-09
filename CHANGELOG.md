@@ -182,6 +182,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is U+FFFD, as in the other string joiners. An int array with no range is no
   constructor match, since the JDK has no such overload.
 
+- **core.async has upstream's `Channel` protocol.**
+  `clojure.core.async.impl.protocols` now defines `Channel` (`close!`,
+  `closed?`), `Buffer`, `UnblockingBuffer` and `add!`, and every channel
+  (timeout and promise channels included) satisfies `Channel`, so
+  `(impl/closed? ch)` works without reaching into the runtime. `closed?` is a
+  field read and stays true while a closed channel still holds buffered
+  values. `async/close!` on anything that is not a native channel goes through
+  `impl/close!`, as on the JVM, so a `Channel` of your own closes the same
+  way. `clojure.core.async.impl.channels` loads and carries `chan`. A protocol
+  call on a channel (`closed?`, `take!`, `put!`) now finds the channel's
+  class tags first instead of at the end of the host-type chain, about 50 ns
+  a call down from about 270 ns.
+
 - **`Math/log1p` gives the JVM's bits on every platform.** It went through the
   host's `log`, which on Android (bionic) is an ulp from glibc's and macOS's,
   so `(Math/log1p 0.64)` came out one ulp off there. It is now fdlibm's
