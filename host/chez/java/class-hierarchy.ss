@@ -219,9 +219,17 @@
 ;; still a row: only a name the table has never seen falls to the fn rule. It
 ;; used to read an empty row as absent, and a $ in the name then made the
 ;; interface a fn — (supers java.util.Map$Entry) answered the AFunction chain.
+;; An array class ([B, [Ljava.lang.String;, [[J) has no row: every one
+;; implements Cloneable and Serializable directly and extends Object, as the JVM's
+;; do (JLS 10.8), so (instance? java.io.Serializable (byte-array 1)), isa? and
+;; supers answer as they do there.
+(define jch-array-supers '("java.lang.Cloneable" "java.io.Serializable"))
+(define (jch-array-class-name? name)
+  (and (fx>? (string-length name) 1) (char=? (string-ref name 0) #\[)))
 (define (jch-direct-supers name)
   (let ((direct (hashtable-ref jvm-class-parents name #f)))
     (cond (direct direct)
+          ((jch-array-class-name? name) jch-array-supers)
           ((str-has-dollar? name) '("clojure.lang.AFunction"))
           (else '()))))
 
@@ -2061,6 +2069,7 @@
 (define (jch-superclass name)
   (cond
     ((string=? name "java.lang.Object") #f)
+    ((jch-array-class-name? name) "java.lang.Object")
     ((jch-interface? name) #f)
     ((not (jch-known? name)) #f)
     (else

@@ -434,15 +434,21 @@
         ;; interface (the JVM's null), and for a name the graph does not model
         ;; (statics-only shims like Math; recorded divergence).
         (cons "getSuperclass" (lambda (self)
-                                (let ((s (jch-superclass (jclass-name self))))
-                                  (if s (jolt-class-for s) jolt-nil))))
-        ;; getInterfaces: the DIRECT super-interfaces, as a Class[].
+                                (let ((name (jclass-name self)))
+                                  (if (jch-array-class-name? name)
+                                      (array-class-fact 2)
+                                      (let ((s (jch-superclass name)))
+                                        (if s (jolt-class-for s) jolt-nil))))))
+        ;; getInterfaces: the DIRECT super-interfaces, as a Class[] (a fresh one
+        ;; per call, as the JVM's is a copy).
         (cons "getInterfaces" (lambda (self)
-                                (jolt-ref-array
-                                 (map jolt-class-for
-                                      (filter jch-interface?
-                                              (jch-direct-supers (jclass-name self))))
-                                 "java.lang.Class")))
+                                (let ((name (jclass-name self)))
+                                  (jolt-ref-array
+                                   (if (jch-array-class-name? name)
+                                       (array-class-fact 1)
+                                       (map jolt-class-for
+                                            (filter jch-interface? (jch-direct-supers name))))
+                                   "java.lang.Class"))))
         (cons "isInterface" (lambda (self) (if (jch-interface? (jclass-name self)) #t #f)))
         (cons "isPrimitive" (lambda (self) (jclass-primitive? self)))
         ;; isAssignableFrom: the graph's isa?, JVM argument order — self is the
@@ -497,6 +503,9 @@
 ;; modeled ancestor of child. A last-segment match counts only when one side is a
 ;; simple name, as in jch-isa?: java.lang.Process is not babashka.process.Process.
 ;; nil for non-class args, so isa? falls through to its hierarchy/vector logic.
+(define array-super-names
+  '("java.io.Serializable" "Serializable" "java.lang.Cloneable" "Cloneable"
+    "java.lang.Object" "Object"))
 (def-var! "jolt.host" "class-isa?"
   (lambda (child parent)
     (let ((cc (class-key child)) (pp (class-key parent)))
@@ -507,6 +516,9 @@
         ((and cc pp (jclass? child) (jclass-retired? child)
               (or (string=? cc pp) (string=? (hsc-last-segment cc) (hsc-last-segment pp))))
          jolt-nil)
+        ;; an array class against the three supers every array has, with no
+        ;; walk (class-hierarchy.ss jch-array-supers)
+        ((and cc pp (jch-array-class-name? cc) (member pp array-super-names)) #t)
         ((and cc pp)
           (let ((pseg (hsc-last-segment pp))
                 (pdot? (memv #\. (string->list pp))))
@@ -535,10 +547,28 @@
 (def-var! "jolt.host" "class-supers"
   (lambda (x)
     (let ((name (class-key x)))
-      (if name
-          (let ((as (jch-ancestors-rooted name)))
-            (if (null? as) jolt-nil (list->cseq (map jolt-class-for as))))
-          jolt-nil))))
+      (cond ((not name) jolt-nil)
+            ((jch-array-class-name? name) (array-class-fact 0))
+            (else
+             (let ((as (jch-ancestors-rooted name)))
+               (if (null? as) jolt-nil (list->cseq (map jolt-class-for as)))))))))
+;; Every array class has the same supers (Cloneable, Serializable, Object;
+;; class-hierarchy.ss jch-array-supers), so its supers seq, interface list and
+;; superclass are worked out once, not per call: #(epoch supers interfaces
+;; superclass), rebuilt only when the class graph has changed since.
+(define array-class-facts #f)
+(define (array-class-fact i)
+  (let ((f array-class-facts))
+    (if (and f (fx= (vector-ref f 0) jch-graph-epoch))
+        (vector-ref f (fx+ i 1))
+        (let* ((epoch jch-graph-epoch)
+               (as (jch-ancestors-rooted "[Ljava.lang.Object;"))
+               (f (vector epoch
+                          (if (null? as) jolt-nil (list->cseq (map jolt-class-for as)))
+                          (map jolt-class-for (filter jch-interface? jch-array-supers))
+                          (jolt-class-for "java.lang.Object"))))
+          (set! array-class-facts f)
+          (vector-ref f (fx+ i 1))))))
 (def-var! "jolt.host" "class-ancestors"
   (lambda (x)
     (let ((name (class-key x)))

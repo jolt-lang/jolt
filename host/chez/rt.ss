@@ -4195,6 +4195,10 @@
              ((boolean? x) (vector-ref instance-fast-key 4))
              ((keyword-t? x) (vector-ref instance-fast-key 5))
              ((eq? x jolt-nil) (vector-ref instance-fast-key 6))
+             ;; a primitive array's kind is its element symbol, as
+             ;; instance-kind-key answers (natives-array.ss set-instance-kind-extra!),
+             ;; so (instance? Serializable bytes) hits here as a String does
+             ((jolt-array? x) (let ((k (jolt-array-kind x))) (and (symbol? k) k)))
              (else #f))))))
 (define-syntax jolt-instance-site/i
   (syntax-rules ()
