@@ -2380,6 +2380,16 @@ else
   fails=$((fails + 1))
 fi
 
+# Lazy IR schema and its explicit opt-in host flag.
+lazy_fn_out="$(JOLT_LAZY_FN=1 $jolt run test/chez/lazy-fn-test.clj 2>/dev/null)"
+if printf '%s' "$lazy_fn_out" | grep -q 'LAZY-FN OK'; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: lazy IR schema/opt-in flag"
+  printf '%s\n' "$lazy_fn_out" | grep FAIL | head -8 | sed 's/^/    /'
+  fails=$((fails + 1))
+fi
+
 # Static member sites (Class/member) cache their resolution; a member added or
 # replaced later, a mutable static set later, and the uncached path's errors must
 # all still come through a warm site.

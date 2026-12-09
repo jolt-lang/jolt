@@ -295,7 +295,7 @@
 ;;                           the numeric pass casts its arithmetic uses.
 (def node-ops
   #{:const :local :var :the-var :host :host-static :host-new :if :do :invoke :def
-    :let :let-values :loop :recur :fn :vector :map :set :quote :throw :coerce :try :host-call
+    :let :let-values :loop :recur :fn :lazy-fn :vector :map :set :quote :throw :coerce :try :host-call
     :set-var :set-field :defmacro :ffi-layout :ffi-fn :ffi-callable :regex :inst :uuid :bigdec
     :the-ns :load-time-value :inline-guard :proto-guard :native-region})
 
@@ -308,7 +308,8 @@
    :if [:test :then :else] :do [:statements :ret] :invoke [:fn :args]
    :def [:ns :name] :let [:bindings :body] :let-values [:names :init :body]
    :loop [:bindings :body] :recur [:args]
-   :fn [:arities] :vector [:items] :map [:pairs] :set [:items] :quote [:form]
+   :fn [:arities] :lazy-fn [:arities :src-form :reenv]
+   :vector [:items] :map [:pairs] :set [:items] :quote [:form]
    :throw [:expr] :coerce [:kind :expr] :try [:body]
    :host-call [:target :method :args] :set-var [:the-var :val]
    :set-field [:obj :field :val] :defmacro [:ns :name :fn]
