@@ -516,6 +516,14 @@
   (cond ((or (string=? method-name "name") (string=? method-name "getName"))
          (jolt-symbol #f (jns-name obj)))
         ((string=? method-name "toString") (jns-name obj))
+        ;; findInternedVar(Symbol): the var this namespace interns under the
+        ;; symbol (a declared one too), else nil — a referred var, a class
+        ;; mapping and a qualified symbol are not interns here.
+        ((and (string=? method-name "findInternedVar") (pair? rest) (null? (cdr rest)))
+         (let* ((sym (car rest))
+                (c (and (symbol-t? sym) (not (symbol-t-ns sym))
+                        (var-cell-lookup (jns-name obj) (symbol-t-name sym)))))
+           (if (and c (var-cell-defined? c) (not (ns-cell-class-mapping? c))) c jolt-nil)))
         (else (dispatch-miss obj method-name rest))))
 
 ;; clojure.lang.Var interop.
