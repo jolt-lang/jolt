@@ -3679,16 +3679,48 @@
 ;; and password-reset links, where guessable means forgeable. The bytes behind a
 ;; UUID therefore come from the OS, not from any seeded PRNG.
 ;;
-;; Resolved lazily on first use and cached, never at load time: in a built binary
-;; top-level forms run during heap build, so a port opened there would be baked
-;; into the image and be a stale descriptor — shared by every process started
-;; from it — by the time anything drew from it.
-(define entropy-source 'unset)      ; 'unset | #f | input port (posix) | procedure (windows)
+;; Resolved lazily on first use and cached per process (keyed by get-process-id),
+;; never at load time: in a built binary top-level forms run during heap build,
+;; so a descriptor or buffered bytes from build time would be stale or shared
+;; across every process started from the image.
+;;
+;; Each thread keeps a private 4 KiB CSPRNG refill buffer keyed by both
+;; get-thread-id (child threads inherit Chez thread-parameters) and
+;; get-process-id (guards heap images and POSIX fork). Fibers on one carrier
+;; share get-thread-id and entropy-buf-param, so fast-path draws run with
+;; interrupts disabled (preventing timer preemption mid-draw), while refills
+;; fill a fresh local bytevector outside disable-interrupts and publish it
+;; atomically. Consumed slices are zeroed immediately so issued tokens do not
+;; linger in the buffer. On POSIX, arc4random_buf (macOS/BSD/glibc>=2.36)
+;; refills without a file descriptor or mutex; hosts without it fall back to a
+;; mutex-guarded /dev/urandom read.
+(define entropy-buf-size 4096)
+(define entropy-source-mutex (make-mutex))
+(define entropy-source 'unset)      ; 'unset | #f | (lambda (bv n) -> boolean)
+(define entropy-source-pid #f)
+(define entropy-buf-param (make-thread-parameter #f)) ; #f | #(tid pid bv pos end)
+
+(define (entropy-open-arc4random)
+  (let ((f (jolt-foreign-proc-safe "arc4random_buf" '(u8* size_t) 'void)))
+    (and f (lambda (bv n) (f bv n) #t))))
 
 (define (entropy-open-urandom)
   (guard (e (#t #f))
     (and (file-exists? "/dev/urandom")
-         (open-file-input-port "/dev/urandom" (file-options) (buffer-mode none)))))
+         (let ((p (open-file-input-port "/dev/urandom" (file-options) (buffer-mode none))))
+           (and p
+                (lambda (bv n)
+                  ;; Serialize reads on the shared port across threads; short
+                  ;; reads are legal on a character device — loop to n.
+                  (jolt-with-mutex entropy-source-mutex
+                    (let loop ((got 0))
+                      (or (fx>=? got n)
+                          (let ((k (get-bytevector-n! p bv got (fx- n got))))
+                            (and (fixnum? k) (fx>? k 0) (loop (fx+ got k)))))))))))))
+
+(define (entropy-open-posix)
+  (or (entropy-open-arc4random)
+      (entropy-open-urandom)))
 
 ;; Windows has no /dev/urandom. BCryptGenRandom with a null algorithm handle and
 ;; BCRYPT_USE_SYSTEM_PREFERRED_RNG (2) is the documented system CSPRNG;
@@ -3712,47 +3744,139 @@
                (lambda (bv n) (f bv n)))))))
 
 (define (jolt-entropy-source)
-  (when (eq? entropy-source 'unset)
-    (set! entropy-source
-          (if (eq? (sa-os-family) 'windows)
-              (entropy-open-windows)
-              (entropy-open-urandom))))
-  entropy-source)
+  (let ((pid (get-process-id)))
+    (if (and (not (eq? entropy-source 'unset)) (eqv? entropy-source-pid pid))
+        entropy-source
+        (jolt-with-mutex entropy-source-mutex
+          (when (or (eq? entropy-source 'unset) (not (eqv? entropy-source-pid pid)))
+            (set! entropy-source
+                  (if (eq? (sa-os-family) 'windows)
+                      (entropy-open-windows)
+                      (entropy-open-posix)))
+            (set! entropy-source-pid pid))
+          entropy-source))))
 
 (define entropy-warned? #f)
 (define (entropy-warn-once!)
   (unless entropy-warned?
-    (set! entropy-warned? #t)
-    ;; Loud, once: silently degrading a CSPRNG to a clock-seeded PRNG is how
-    ;; guessable session ids ship. Uniqueness still holds; unpredictability does not.
-    ;; Not under JOLT_WARNINGS (#1292): it fires only when the process really
-    ;; has no entropy source, which no platform jolt ships lacks, so it is
-    ;; never noise, and opting in to a security downgrade's notice is wrong.
-    (display "jolt: no OS entropy source available -- random-uuid is falling back to the seeded PRNG\n"
-             (console-error-port))))
+    (let ((emit? (jolt-with-mutex entropy-source-mutex
+                   (if entropy-warned?
+                       #f
+                       (begin (set! entropy-warned? #t) #t)))))
+      (when emit?
+        ;; Loud, once: silently degrading a CSPRNG to a clock-seeded PRNG is how
+        ;; guessable session ids ship. Uniqueness still holds; unpredictability does not.
+        ;; Not under JOLT_WARNINGS (#1292): it fires only when the process really
+        ;; has no entropy source, which no platform jolt ships lacks, so it is
+        ;; never noise, and opting in to a security downgrade's notice is wrong.
+        (display "jolt: no OS entropy source available -- random-uuid is falling back to the seeded PRNG\n"
+                 (console-error-port))))))
 
-;; `n` bytes from the OS CSPRNG. Falls back to the seeded PRNG only if the host
-;; offers no entropy source at all, which on every platform jolt ships is never.
-(define (jolt-random-bytes n)
-  (let ((bv (make-bytevector n 0))
-        (src (jolt-entropy-source)))
+;; Refill a fresh 4 KiB bytevector from the OS CSPRNG outside
+;; disable-interrupts so a mutex-guarded /dev/urandom read or any guard never
+;; runs with interrupts disabled. Returns the filled bytevector or #f.
+(define (entropy-fill-fresh-buf)
+  (let ((src (jolt-entropy-source)))
+    (if (procedure? src)
+        (let ((bv (make-bytevector entropy-buf-size 0)))
+          (if (guard (e (#t #f)) (src bv entropy-buf-size))
+              bv
+              #f))
+        #f)))
+
+(define (entropy-clear-slice! bv off n)
+  (let loop ((i off) (end (fx+ off n)))
     (cond
-      ((and (port? src)
-            (guard (e (#t #f))
-              ;; short reads are legal on a character device — loop to n
-              (let loop ((got 0))
-                (or (fx>=? got n)
-                    (let ((k (get-bytevector-n! src bv got (fx- n got))))
-                      (and (fixnum? k) (fx>? k 0) (loop (fx+ got k))))))))
-       bv)
-      ((and (procedure? src) (guard (e (#t #f)) (src bv n))) bv)
+      ((fx<=? (fx+ i 8) end)
+       (bytevector-u64-set! bv i 0 (endianness little))
+       (loop (fx+ i 8) end))
+      ((fx<? i end)
+       (bytevector-u8-set! bv i 0)
+       (loop (fx+ i 1) end)))))
+
+;; Publish a freshly filled buffer (already consumed up to `used`) as the
+;; current carrier thread's buffer, unless another fiber on this carrier
+;; already installed a buffer with at least as many bytes remaining. Zeroes
+;; whichever remaining tail is discarded outside disable-interrupts.
+(define (entropy-publish-buf! new-bv used)
+  (let ((discard-bv #f) (discard-off 0) (discard-len 0))
+    (disable-interrupts)
+    (let* ((st (entropy-buf-param))
+           (tid (get-thread-id))
+           (pid (get-process-id))
+           (avail (fx- entropy-buf-size used)))
+      (if (and st
+               (eqv? (vector-ref st 0) tid)
+               (eqv? (vector-ref st 1) pid)
+               (fx>=? (fx- (vector-ref st 4) (vector-ref st 3)) avail))
+          (begin
+            (set! discard-bv new-bv)
+            (set! discard-off used)
+            (set! discard-len avail))
+          (begin
+            (when (and st
+                       (eqv? (vector-ref st 0) tid)
+                       (eqv? (vector-ref st 1) pid))
+              (let ((old-pos (vector-ref st 3))
+                    (old-end (vector-ref st 4)))
+                (when (fx<? old-pos old-end)
+                  (set! discard-bv (vector-ref st 2))
+                  (set! discard-off old-pos)
+                  (set! discard-len (fx- old-end old-pos)))))
+            (entropy-buf-param (vector tid pid new-bv used entropy-buf-size)))))
+    (enable-interrupts)
+    (when (and discard-bv (fx>? discard-len 0))
+      (entropy-clear-slice! discard-bv discard-off discard-len))))
+
+(define (entropy-fallback-fill! bv n)
+  (entropy-warn-once!)
+  (let loop ((i 0))
+    (if (fx=? i n)
+        bv
+        (begin (bytevector-u8-set! bv i (jolt-random 256))
+               (loop (fx+ i 1))))))
+
+;; `n` bytes from the OS CSPRNG. Small draws come from the calling carrier
+;; thread's 4 KiB CSPRNG buffer (zero locking on the hot path, interrupts
+;; disabled across check/copy/zero/advance so fibers sharing a carrier cannot
+;; preempt mid-draw); large draws go straight to the OS source. Falls back to
+;; the seeded PRNG only if the host offers no entropy source at all, which on
+;; every platform jolt ships is never.
+(define (jolt-random-bytes n)
+  (let ((bv (make-bytevector n 0)))
+    (cond
+      ((fx=? n 0) bv)
+      ((fx<=? n 1024)
+       (disable-interrupts)
+       (let ((st (entropy-buf-param))
+             (tid (get-thread-id))
+             (pid (get-process-id)))
+         (if (and st
+                  (eqv? (vector-ref st 0) tid)
+                  (eqv? (vector-ref st 1) pid)
+                  (fx<=? (fx+ (vector-ref st 3) n) (vector-ref st 4)))
+             (let ((src-bv (vector-ref st 2))
+                   (pos (vector-ref st 3)))
+               (bytevector-copy! src-bv pos bv 0 n)
+               (entropy-clear-slice! src-bv pos n)
+               (vector-set! st 3 (fx+ pos n))
+               (enable-interrupts)
+               bv)
+             (begin
+               (enable-interrupts)
+               (let ((fresh (entropy-fill-fresh-buf)))
+                 (if fresh
+                     (begin
+                       (bytevector-copy! fresh 0 bv 0 n)
+                       (entropy-clear-slice! fresh 0 n)
+                       (entropy-publish-buf! fresh n)
+                       bv)
+                     (entropy-fallback-fill! bv n)))))))
       (else
-       (entropy-warn-once!)
-       (let loop ((i 0))
-         (if (fx=? i n)
+       (let ((src (jolt-entropy-source)))
+         (if (and (procedure? src) (guard (e (#t #f)) (src bv n)))
              bv
-             (begin (bytevector-u8-set! bv i (jolt-random 256))
-                    (loop (fx+ i 1)))))))))
+             (entropy-fallback-fill! bv n)))))))
 
 ;; collection constructors + rand: bind the public
 ;; clojure.core names hash-map/hash-set/array-map/set/rand to the existing
@@ -3836,6 +3960,59 @@
 ;; a uuid). Overlay names (uuid?/random-uuid/parse-uuid/tagged-literal?) re-asserted
 ;; in post-prelude.ss.
 (load "host/chez/natives-misc.ss")
+
+;; Chez fast path for random-uuid: draw 16 bytes directly from the calling
+;; carrier thread's CSPRNG buffer into signed 64-bit (msb, lsb) without
+;; allocating a temporary bytevector or formatting a 36-char string. Interrupts
+;; stay disabled across the buffer read/zero/advance so fibers on the same
+;; carrier cannot preempt mid-draw; refills run outside disable-interrupts into
+;; a fresh local bytevector.
+(define (jolt-chez-random-uuid)
+  (disable-interrupts)
+  (let ((st (entropy-buf-param))
+        (tid (get-thread-id))
+        (pid (get-process-id)))
+    (if (and st
+             (eqv? (vector-ref st 0) tid)
+             (eqv? (vector-ref st 1) pid)
+             (fx<=? (fx+ (vector-ref st 3) 16) (vector-ref st 4)))
+        (let ((pos (vector-ref st 3))
+              (bv (vector-ref st 2)))
+          (bytevector-u8-set! bv (fx+ pos 6)
+            (fxior (fxand (bytevector-u8-ref bv (fx+ pos 6)) #x0f) #x40))
+          (bytevector-u8-set! bv (fx+ pos 8)
+            (fxior (fxand (bytevector-u8-ref bv (fx+ pos 8)) #x3f) #x80))
+          (let ((msb (bytevector-s64-ref bv pos (endianness big)))
+                (lsb (bytevector-s64-ref bv (fx+ pos 8) (endianness big))))
+            (bytevector-u64-set! bv pos 0 (endianness little))
+            (bytevector-u64-set! bv (fx+ pos 8) 0 (endianness little))
+            (vector-set! st 3 (fx+ pos 16))
+            (enable-interrupts)
+            (make-juuid msb lsb #f)))
+        (begin
+          (enable-interrupts)
+          (let ((fresh (entropy-fill-fresh-buf)))
+            (if fresh
+                (begin
+                  (bytevector-u8-set! fresh 6
+                    (fxior (fxand (bytevector-u8-ref fresh 6) #x0f) #x40))
+                  (bytevector-u8-set! fresh 8
+                    (fxior (fxand (bytevector-u8-ref fresh 8) #x3f) #x80))
+                  (let ((msb (bytevector-s64-ref fresh 0 (endianness big)))
+                        (lsb (bytevector-s64-ref fresh 8 (endianness big))))
+                    (bytevector-u64-set! fresh 0 0 (endianness little))
+                    (bytevector-u64-set! fresh 8 0 (endianness little))
+                    (entropy-publish-buf! fresh 16)
+                    (make-juuid msb lsb #f)))
+                (let ((bv (entropy-fallback-fill! (make-bytevector 16 0) 16)))
+                  (bytevector-u8-set! bv 6
+                    (fxior (fxand (bytevector-u8-ref bv 6) #x0f) #x40))
+                  (bytevector-u8-set! bv 8
+                    (fxior (fxand (bytevector-u8-ref bv 8) #x3f) #x80))
+                  (make-juuid (bytevector-s64-ref bv 0 (endianness big))
+                              (bytevector-s64-ref bv 8 (endianness big))
+                              #f))))))))
+(set! jolt-random-uuid jolt-chez-random-uuid)
 
 ;; format / printf: the %-directive engine. After natives-misc.ss + converters.ss
 ;; (jolt-str-render-one).

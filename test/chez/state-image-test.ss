@@ -1909,7 +1909,7 @@
       "   (identical? (:r g) (first (:shared g))) (mapv meta (:shared g)) (= (:r g) r)])")
     "[{:m :rec} nil {:m :spill} {:m :ext} 9 true [{:m :rec} {:m :rec}] true]")
 ;; A type wider than eight fields kept them in chez-jrecsp-v3's value vector
-;; through format 17, and its meta in the record's own slot; format 18 keeps them
+;; through format 18, and its meta in the record's own slot; format 19 keeps them
 ;; inline. Fixture written by the released v0.8.34 binary (ns imgspill: S9 with
 ;; meta, shared twice; S21 with an extension key; a 10-field deftype); permanent.
 (ok "v0.8.34 spill fixture present" (file-exists? "test/chez/fixtures/image-v0.8.34-spill.image"))
@@ -1921,7 +1921,7 @@
     "[{:m :s9} 9 1 20 99 22 true 9 10 true {:m :s9}]")
 (ev "(defrecord ImgW9 [a b c d e f g h i])")
 (ev "(defrecord ImgW33 [f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22 f23 f24 f25 f26 f27 f28 f29 f30 f31 f32])")
-(is "wide records round-trip inline (format 18), past the fixed-arity bound too"
+(is "wide records round-trip inline (format 19), past the fixed-arity bound too"
     (string-append
       "(let [w (with-meta (->ImgW9 1 2 3 4 5 6 7 8 9) {:m :w9})"
       "      v (assoc (apply ->ImgW33 (range 33)) :z 1)"
@@ -1943,6 +1943,42 @@
 (rtu "Tier-0: closures sharing an atom stay shared"
      "(let [a (atom 1)] {:f1 (fn [] (swap! a inc)) :f2 (fn [] @a) :a a})"
      "(do ((:f1 $rt)) [((:f2 $rt)) @(:a $rt)])" "[2 2]")
+
+;; --- legacy chez-juuid-v1 restore (format <= 17 -> 18) -------------------------
+;; Pre-format-18 images wrote UUIDs as raw chez-juuid-v1 records carrying only
+;; their 36-char string field. Restore converts them to live chez-juuid-v2
+;; records (standalone, as map keys, and as set members).
+(let* ((v1-rtd (make-record-type-descriptor 'juuid #f 'chez-juuid-v1 #f #f '#((immutable s))))
+       (v1-ctor (record-constructor (make-record-constructor-descriptor v1-rtd #f #f)))
+       (u1-str "b6883c0a-0342-4007-9966-bc2dfa6b109e")
+       (u2-str "00000000-0000-0000-0000-000000000001")
+       (u1-v1 (v1-ctor u1-str))
+       (u2-v1 (v1-ctor u2-str))
+       (payload (jolt-vector
+                  u1-v1
+                  (jolt-array-map u1-v1 10 u2-v1 20)
+                  (jolt-hash-map u1-v1 10 u2-v1 20)
+                  (jolt-hash-set u1-v1 u2-v1)))
+       (v1-tmp (string-append tmp ".juuid-v1")))
+  (let ((port (open-file-output-port v1-tmp (file-options no-fail))))
+    (fasl-write (vector 'jolt-image 17 (jolt-image-runtime-version) (sa-host-tag)) port)
+    (fasl-write '() port)
+    (fasl-write (vector payload '() '()) port)
+    (close-port port))
+  (let ((restored (jolt-image-read v1-tmp)))
+    (delete-file v1-tmp)
+    (def-var! "user" "legacy-juuid-res" restored)
+    (is "legacy chez-juuid-v1 restores as live juuid (value, array-map/hash-map key, set member)"
+        (string-append
+          "(let [[u am hm hs] legacy-juuid-res"
+          "      k1 (parse-uuid \"" u1-str "\")"
+          "      k2 (parse-uuid \"" u2-str "\")]"
+          "  [(uuid? u) (= u k1) (= (str u) \"" u1-str "\")"
+          "   (= (.getMostSignificantBits u) (.getMostSignificantBits k1))"
+          "   (= (.getLeastSignificantBits u) (.getLeastSignificantBits k1))"
+          "   (get am k1) (get am k2) (get hm k1) (get hm k2)"
+          "   (contains? hs k1) (contains? hs k2)])")
+        "[true true true true true 10 20 10 20 true true]")))
 
 (printf "~a/~a state-image assertions passed\n" (- total fails) total)
 (when (> fails 0) (exit 1))

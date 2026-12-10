@@ -76,7 +76,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `assoc` copied twice. Every width is now one record, like a JVM class:
   constructing a 24-field record drops from about 130 ns to 20 ns, and `assoc`
   on it from about 120 ns to 65 ns. Record `assoc` also skips the generic
-  dispatch wrappers, about 25% faster at any width. Images go to format 18;
+  dispatch wrappers, about 25% faster at any width. Images go to format 19;
   older images with wide records still restore. Gambit keeps the spill layout.
 
 - **Record `=` and `hash`, map and set `hash`, and `apply` are faster.** `=` on
@@ -89,6 +89,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   directly, and a variadic core fn such as `+` folds a vector rest a chunk at
   a time: `(apply ->R8 v)` drops from 168 ns to 83 and `(apply + v)` from 330
   ns to 123.
+
+- **Faster `random-uuid` and 128-bit `java.util.UUID` representation.** `juuid`
+  now stores its 128 bits directly as two signed 64-bit integers (`msb`, `lsb`)
+  with a lazily formatted and cached canonical string, eliminating hex
+  re-parsing in `getMostSignificantBits`, `getLeastSignificantBits`, `compare`,
+  `hash`, `version`, and `variant` and eager string formatting in `(UUID. msb
+  lsb)` and `(random-uuid)`. The Chez host CSPRNG (`jolt-random-bytes` and
+  `random-uuid`) now refills a per-carrier 4 KiB buffer via `arc4random_buf` on
+  POSIX hosts that provide it (falling back to mutex-guarded `/dev/urandom` on
+  other POSIX hosts and `BCryptGenRandom` on Windows), keying the buffer by
+  thread and process id, guarding fast-path slices against fiber preemption,
+  and zeroing consumed slices. Micro-benchmarks (500k ops, median of 5):
+  `(random-uuid)` 1941.2 → 42.7 ns/op (~45x), `(UUID. m l)` + `getMost`/`getLeast`
+  round-trip 1224.0 → 252.3 ns/op (~4.9x), `(compare u1 u2)` 897.0 → 55.7 ns/op
+  (~16x), `(hash u)` 487.0 → 122.9 ns/op (~4.0x). State-image format 18 reads
+  legacy `chez-juuid-v1` records from format 2–17 images transparently.
 
 - **Sentinel-exception backtracking is about 4x faster.** A `try` whose catch
   only tests `(identical? e SENTINEL)` and rethrows otherwise, the pattern

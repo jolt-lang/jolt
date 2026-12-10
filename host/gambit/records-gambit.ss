@@ -2149,10 +2149,12 @@
 
 (define jrdesc-class-hash-tbl (make-weak-eq-hashtable))
 
-(define jrdesc-class-hash-mu (make-mutex))
+(define jrdesc-class-hash-mu (box #f))
 
 (define (jrdesc-hash-parts d)
-  (or (hashtable-ref jrdesc-class-hash-tbl d #f)
+  (or (sa-with-spin-lock
+        jrdesc-class-hash-mu
+        (hashtable-ref jrdesc-class-hash-tbl d #f))
       (let* ((fkeys (jrdesc-fkeys d))
              (n (vector-length fkeys))
              (v (make-vector (fx+ n 1))))
@@ -2163,7 +2165,7 @@
             v
             (fx+ i 1)
             (entry-key-part (vector-ref fkeys i))))
-        (jolt-with-mutex
+        (sa-with-spin-lock
           jrdesc-class-hash-mu
           (hashtable-set! jrdesc-class-hash-tbl d v))
         v)))
@@ -2770,7 +2772,31 @@
 
 (define (jrec->map-without r drop-k)
   (let* ((fkeys (jrdesc-fkeys (jrec-desc r)))
-         (n (vector-length fkeys)))
+         (n (vector-length fkeys))
+         (ext (jrec-ext r))
+         (total (if (jolt-nil? ext) n (+ n (jolt-count ext)))))
+    (if (> total 8)
+        (jolt-hash-map-build
+          (let loop ((i (- n 1))
+                     (acc (if (jolt-nil? ext)
+                              '()
+                              (fold-right
+                                (lambda (p acc)
+                                  (cons (car p) (cons (cdr p) acc)))
+                                '()
+                                (jrec-ext-pairs ext)))))
+            (if (< i 0)
+                acc
+                (let ((fk (vector-ref fkeys i)))
+                  (loop
+                    (- i 1)
+                    (if (eq? fk drop-k)
+                        acc
+                        (cons fk (cons (jrec-field-ref r i) acc))))))))
+        (jrec->amap-without r drop-k fkeys n))))
+
+(define (jrec->amap-without r drop-k fkeys n)
+  (let ()
     (let loop ((i 0) (m empty-pmap))
       (if (= i n)
           (let ((ext (jrec-ext r)))
