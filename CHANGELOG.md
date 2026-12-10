@@ -46,7 +46,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   snapshot. Sequential uncached lookups no longer acquire `tzp-mutex` or
   mutate `TZ`/`tzset()`, cutting 1,000 distinct `America/New_York` offset
   lookups from ~215 ms to ~0.10 ms (>2,000× faster) while falling back to the
-  existing libc probe when no tzfile is available.
+  existing libc probe when no tzfile is available. On Android, where bionic
+  keeps every zone in one bundled `tzdata` file rather than a file per zone,
+  zones are read out of that bundle (the tzdata module's copy, then the system
+  image's).
 
 - **The browser bundle boots faster.** Gambit's JavaScript backend scans every
   key on a lookup into any table whose test isn't `eq?`, so interning the

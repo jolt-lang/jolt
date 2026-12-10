@@ -136,10 +136,20 @@
           [(jolt.host/tz-offset-seconds "Pacific/Chatham" 2525860800)
            (jolt.host/tz-offset-seconds "Pacific/Chatham" 2541585600)]
           [49500 45900])
-(check-eq "tzif: America/Nuuk negative transition hour (2050 winter/summer)"
-          [(jolt.host/tz-offset-seconds "America/Nuuk" 2525860800)
-           (jolt.host/tz-offset-seconds "America/Nuuk" 2541585600)]
-          [-7200 -3600])
+;; America/Nuuk is the one zone here whose answer depends on how new the
+;; machine's tzdata is: the name dates from 2020a and its -02/-01 rule from 2023.
+;; Where zones are a file each, the file says whether this machine has it. bionic
+;; has no file per zone, and the bundle Termux's image carries is 2018e, which
+;; has neither the name nor the rule, so there is nothing to ask there. The rule
+;; itself (a negative transition hour) is checked on every machine by the
+;; synthetic JoltTest/NegHour zone below.
+(let [nuuk (java.io.File. (or (c-getenv "TZDIR") "/usr/share/zoneinfo") "America/Nuuk")]
+  (if (.isFile nuuk)
+    (check-eq "tzif: America/Nuuk negative transition hour (2050 winter/summer)"
+              [(jolt.host/tz-offset-seconds "America/Nuuk" 2525860800)
+               (jolt.host/tz-offset-seconds "America/Nuuk" 2541585600)]
+              [-7200 -3600])
+    (println (str "  .. (skipped: no " (.getPath nuuk) " on this machine)"))))
 (check-eq "tzif: Asia/Jerusalem >24h transition hour (2050 winter/summer)"
           [(jolt.host/tz-offset-seconds "Asia/Jerusalem" 2525860800)
            (jolt.host/tz-offset-seconds "Asia/Jerusalem" 2541585600)]
@@ -257,6 +267,10 @@
     ;; Permanent DST across year boundary
     (write-bytes (java.io.File. sub-dir "PermDst")
                  (make-tzif2 3600 "+01" "<+01>-1<+02>,0/0,J365/25"))
+    ;; Negative transition hour (America/Nuuk's rule since 2023): DST starts at
+    ;; -1:00 on the last Sunday of March, i.e. 23:00 the Saturday before.
+    (write-bytes (java.io.File. sub-dir "NegHour")
+                 (make-tzif2 -7200 "-02" "<-02>2<-01>,M3.5.0/-1,M10.5.0/0"))
     ;; Corrupt/truncated file -> must fall back cleanly without throwing
     (write-bytes (java.io.File. sub-dir "Corrupt") (.getBytes "TZif2bad" "UTF-8"))
     (c-setenv "TZDIR" (.getAbsolutePath tmp-dir) 1)
@@ -281,13 +295,105 @@
                (jolt.host/tz-offset-seconds "JoltTest/PermDst" 2524608000) ; 2050-01-01T00:00:00Z
                (jolt.host/tz-offset-seconds "JoltTest/PermDst" 2541585600)]
               [7200 7200 7200 7200])
+    ;; 2050-03-27T01:00:00Z = 2531955600 (Sat 26th 23:00 at -02);
+    ;; 2050-10-30T01:00:00Z = 2550704400 (Sun 30th 00:00 at -01)
+    (check-eq "TZDIR: negative transition hour, either side of both transitions"
+              [(jolt.host/tz-offset-seconds "JoltTest/NegHour" 2525860800)  ; Jan 2050
+               (jolt.host/tz-offset-seconds "JoltTest/NegHour" 2531955599)
+               (jolt.host/tz-offset-seconds "JoltTest/NegHour" 2531955600)
+               (jolt.host/tz-offset-seconds "JoltTest/NegHour" 2550704399)
+               (jolt.host/tz-offset-seconds "JoltTest/NegHour" 2550704400)]
+              [-7200 -7200 -3600 -3600 -7200])
     (check-eq "TZDIR: corrupt TZif file falls back cleanly"
               (jolt.host/tz-offset-seconds "JoltTest/Corrupt" 1768478400) 0)
     (finally
       (c-unsetenv "TZDIR")
       (doseq [f (.listFiles sub-dir)] (.delete f))
       (.delete sub-dir)
-      (.delete tmp-dir))))
+      (.delete tmp-dir)))
+
+  ;; bionic's bundle: every zone's TZif bytes in one `tzdata` file behind an
+  ;; index, at $ANDROID_TZDATA_ROOT/etc/tz/tzdata and then
+  ;; $ANDROID_ROOT/usr/share/zoneinfo/tzdata. Two synthetic bundles, one at each
+  ;; root, prove the index walk (first, middle and last entry), the order of the
+  ;; two roots, the fall through to the second for a zone the first lacks, and
+  ;; that a zone in neither, or behind a damaged index, is an ordinary miss.
+  (let [root-a (java.io.File. (System/getProperty "java.io.tmpdir")
+                              (str "jolt-tzbundle-a-" (System/nanoTime)))
+        root-b (java.io.File. (System/getProperty "java.io.tmpdir")
+                              (str "jolt-tzbundle-b-" (System/nanoTime)))
+        dir-a  (java.io.File. root-a "etc/tz")
+        dir-b  (java.io.File. root-b "usr/share/zoneinfo")
+        put-u32 (fn [^bytes buf off v]
+                  (dotimes [i 4]
+                    (aset-byte buf (+ off i)
+                               (unchecked-byte (bit-and (unsigned-bit-shift-right v (* 8 (- 3 i))) 0xff)))))
+        ;; zones: [[name tzif-bytes] ...] -> the bundle's bytes
+        make-bundle (fn [zones]
+                      (let [index-off 24
+                            data-off  (+ index-off (* 52 (count zones)))
+                            total     (+ data-off (reduce + (map #(alength ^bytes (second %)) zones)))
+                            buf       (byte-array total)
+                            magic     (.getBytes "tzdata2026a" "UTF-8")]
+                        (dotimes [i (alength magic)] (aset-byte buf i (aget magic i)))
+                        (put-u32 buf 12 index-off)
+                        (put-u32 buf 16 data-off)
+                        (put-u32 buf 20 total)
+                        (loop [zs zones e index-off off 0]
+                          (when-let [[zname ^bytes bs] (first zs)]
+                            (let [nb (.getBytes ^String zname "UTF-8")]
+                              (dotimes [i (alength nb)] (aset-byte buf (+ e i) (aget nb i)))
+                              (put-u32 buf (+ e 40) off)
+                              (put-u32 buf (+ e 44) (alength bs))
+                              (dotimes [i (alength bs)] (aset-byte buf (+ data-off off i) (aget bs i)))
+                              (recur (rest zs) (+ e 52) (+ off (alength bs))))))
+                        buf))
+        saved-a (c-getenv "ANDROID_TZDATA_ROOT")
+        saved-b (c-getenv "ANDROID_ROOT")]
+    (try
+      (.mkdirs dir-a)
+      (.mkdirs dir-b)
+      (write-bytes (java.io.File. dir-a "tzdata")
+                   (make-bundle [["JoltBundle/First"  (make-tzif2 3600 "+01" "<+01>-1")]
+                                 ["JoltBundle/Dst"    (make-tzif2 -18000 "EST" "EST5EDT,M3.2.0,M11.1.0")]
+                                 ["JoltBundle/Both"   (make-tzif2 7200 "+02" "<+02>-2")]
+                                 ;; a name that another's is a prefix of
+                                 ["JoltBundle/FirstX" (make-tzif2 12600 "+0330" "<+0330>-3:30")]
+                                 ["JoltBundle/Bad"    (.getBytes "TZif2bad" "UTF-8")]]))
+      (write-bytes (java.io.File. dir-b "tzdata")
+                   (make-bundle [["JoltBundle/Both"   (make-tzif2 -7200 "-02" "<-02>2")]
+                                 ["JoltBundle/Second" (make-tzif2 19800 "+0530" "<+0530>-5:30")]
+                                 ["JoltBundle/Unasked" (make-tzif2 19800 "+0530" "<+0530>-5:30")]]))
+      (c-setenv "ANDROID_TZDATA_ROOT" (.getAbsolutePath root-a) 1)
+      (c-setenv "ANDROID_ROOT" (.getAbsolutePath root-b) 1)
+      (check-eq "bundle: first, middle and last index entries"
+                [(jolt.host/tz-offset-seconds "JoltBundle/First" 1768478400)
+                 (jolt.host/tz-offset-seconds "JoltBundle/Dst" 1768478400)
+                 (jolt.host/tz-offset-seconds "JoltBundle/Dst" 1784203200)
+                 (jolt.host/tz-offset-seconds "JoltBundle/FirstX" 1768478400)]
+                [3600 -18000 -14400 12600])
+      (check-eq "bundle: the tzdata module's copy wins over the system image's"
+                (jolt.host/tz-offset-seconds "JoltBundle/Both" 1768478400) 7200)
+      (check-eq "bundle: a zone only the system image has"
+                (jolt.host/tz-offset-seconds "JoltBundle/Second" 1768478400) 19800)
+      (check-eq "bundle: a zone in neither, a prefix of a name, and a damaged entry are misses"
+                [(jolt.host/tz-offset-seconds "JoltBundle/Nowhere" 1768478400)
+                 (jolt.host/tz-offset-seconds "JoltBundle/Fir" 1768478400)
+                 (jolt.host/tz-offset-seconds "JoltBundle/Bad" 1768478400)]
+                [0 0 0])
+      ;; TZDIR says where zones live, so with it set the bundles are not
+      ;; consulted (a zone not asked for above: those are cached by now).
+      (c-setenv "TZDIR" (.getAbsolutePath root-a) 1)
+      (check-eq "bundle: not consulted under TZDIR"
+                (jolt.host/tz-offset-seconds "JoltBundle/Unasked" 1768478400) 0)
+      (finally
+        (c-unsetenv "TZDIR")
+        (if saved-a (c-setenv "ANDROID_TZDATA_ROOT" saved-a 1) (c-unsetenv "ANDROID_TZDATA_ROOT"))
+        (if saved-b (c-setenv "ANDROID_ROOT" saved-b 1) (c-unsetenv "ANDROID_ROOT"))
+        (doseq [^java.io.File f [(java.io.File. dir-a "tzdata") dir-a (java.io.File. root-a "etc") root-a
+                                 (java.io.File. dir-b "tzdata") dir-b (java.io.File. root-b "usr/share")
+                                 (java.io.File. root-b "usr") root-b]]
+          (.delete f))))))
 
 ;; Concurrent lock-free reads across multiple threads.
 (let [zones ["America/New_York" "Australia/Sydney" "Europe/London" "UTC"]

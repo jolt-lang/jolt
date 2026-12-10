@@ -153,6 +153,8 @@
 ;; unavailable, malformed, uses leap seconds, or carries an unparseable POSIX
 ;; footer (e.g. Windows without TZDIR, custom POSIX TZ strings, missing zone
 ;; names), lookups fall through cleanly to the libc probe below.
+;; A zone's bytes come from a file of its own under the zoneinfo directory, or
+;; on bionic out of the one bundle that holds them all (tzp-bionic-read-zone).
 
 (define tzp-tzif-max-bytes 1048576)
 (define tzp-tzif-cache-cap 1024)
@@ -625,13 +627,100 @@
 (define tzp-tzif-loaded-dir #f)
 (define tzp-tzif-miss-count 0)
 
-(define (tzp-tzif-current-dir)
-  ;; Read TZDIR under tzp-mutex so getenv never races with setenv("TZ", ...) in
-  ;; the libc fallback path on another thread.
-  (let ((d (jolt-with-mutex tzp-mutex (getenv "TZDIR"))))
-    (if (and (string? d) (fx>? (string-length d) 0))
-        d
-        "/usr/share/zoneinfo")))
+;; A non-empty environment variable, or #f. Read under tzp-mutex so getenv never
+;; races with setenv("TZ", ...) in the libc fallback path on another thread.
+(define (tzp-tzif-env name)
+  (let ((v (jolt-with-mutex tzp-mutex (getenv name))))
+    (and (string? v) (fx>? (string-length v) 0) v)))
+
+(define tzp-tzif-default-dir "/usr/share/zoneinfo")
+
+;; bionic (Android) has no file per zone. Every zone's TZif bytes sit in one
+;; bundle, `tzdata`, behind an index (bionic libc/tzcode/bionic.cpp):
+;;
+;;   header, 24 bytes: "tzdataYYYYx\0" (12), then big-endian u32 index offset,
+;;                     data offset, and a third offset nothing here needs
+;;   index, 52 bytes an entry: NUL-padded zone name (40), then big-endian u32
+;;                     offset from the data offset, length, and one unused
+;;
+;; What an entry points at is an ordinary TZif file, so the parser above takes
+;; it as is. libc looks in the updatable tzdata module first and the copy on
+;; the system image second, moving on when a bundle lacks the zone; this reads
+;; them in the same order so it answers from the data libc would. The two roots
+;; are the conventional Android variables with bionic's own paths as defaults.
+(define (tzp-bionic-bundle-paths)
+  (list (string-append (or (tzp-tzif-env "ANDROID_TZDATA_ROOT") "/apex/com.android.tzdata")
+                       "/etc/tz/tzdata")
+        (string-append (or (tzp-tzif-env "ANDROID_ROOT") "/system")
+                       "/usr/share/zoneinfo/tzdata")))
+
+(define (tzp-bionic-get-exactly p n)
+  (let ((bv (get-bytevector-n p n)))
+    (and (bytevector? bv) (fx=? (bytevector-length bv) n) bv)))
+
+;; Does the index entry at `e` name `name`? The name field is NUL-padded and
+;; `name` is shorter than it, so the byte after a match must be the padding.
+(define (tzp-bionic-entry-named? idx e name)
+  (let ((n (bytevector-length name)))
+    (and (fx=? (bytevector-u8-ref idx (fx+ e n)) 0)
+         (let loop ((i 0))
+           (or (fx=? i n)
+               (and (fx=? (bytevector-u8-ref idx (fx+ e i)) (bytevector-u8-ref name i))
+                    (loop (fx+ i 1))))))))
+
+;; One zone's TZif bytes out of the bundle at `path`, or #f: no such bundle, not
+;; a bundle, or the zone is not in it.
+(define (tzp-bionic-read-zone path zone)
+  (guard (e (#t #f))
+    (let ((name (string->utf8 zone)))
+      (and (fx<? (bytevector-length name) 40)
+           (file-regular? path)
+           (call-with-port (open-file-input-port path)
+             (lambda (p)
+               (let ((hdr (tzp-bionic-get-exactly p 24)))
+                 (and hdr
+                      (fx=? (bytevector-u8-ref hdr 0) #x74)   ; "tzdata"
+                      (fx=? (bytevector-u8-ref hdr 1) #x7A)
+                      (fx=? (bytevector-u8-ref hdr 2) #x64)
+                      (fx=? (bytevector-u8-ref hdr 3) #x61)
+                      (fx=? (bytevector-u8-ref hdr 4) #x74)
+                      (fx=? (bytevector-u8-ref hdr 5) #x61)
+                      (fx=? (bytevector-u8-ref hdr 11) 0)
+                      (let* ((index-off (tzp-tzif-u32 hdr 12))
+                             (data-off  (tzp-tzif-u32 hdr 16))
+                             (index-len (- data-off index-off)))
+                        (and (>= index-off 24)
+                             (> index-len 0)
+                             (<= index-len tzp-tzif-max-bytes)
+                             (= (mod index-len 52) 0)
+                             (begin (set-port-position! p index-off) #t)
+                             (let ((idx (tzp-bionic-get-exactly p index-len)))
+                               (and idx
+                                    (let loop ((e 0))
+                                      (and (fx<? e index-len)
+                                           (if (tzp-bionic-entry-named? idx e name)
+                                               (let ((off (tzp-tzif-u32 idx (fx+ e 40)))
+                                                     (len (tzp-tzif-u32 idx (fx+ e 44))))
+                                                 (and (> len 0)
+                                                      (<= len tzp-tzif-max-bytes)
+                                                      (begin (set-port-position! p (+ data-off off)) #t)
+                                                      (tzp-bionic-get-exactly p len)))
+                                               (loop (fx+ e 52)))))))))))))))))
+
+(define (tzp-bionic-read-bundles zone)
+  (let loop ((paths (tzp-bionic-bundle-paths)))
+    (and (pair? paths)
+         (or (tzp-bionic-read-zone (car paths) zone)
+             (loop (cdr paths))))))
+
+;; A zone's TZif bytes. TZDIR, when set, is the only place looked: it is how a
+;; caller says where zones live. Otherwise the usual directory of one file per
+;; zone, and then bionic's bundles for a zone that directory does not have.
+(define (tzp-tzif-read-zone tzdir zone)
+  (if tzdir
+      (tzp-tzif-read-file (tzp-tzif-join-path tzdir zone))
+      (or (tzp-tzif-read-file (tzp-tzif-join-path tzp-tzif-default-dir zone))
+          (tzp-bionic-read-bundles zone))))
 
 (define (tzp-tzif-lookup-entry zone)
   (and (string? zone)
@@ -643,8 +732,9 @@
              ((eq? hit 'miss) #f)
              ((not (tzp-tzif-valid-zone? zone)) #f)
              (else
-              (let* ((dir (tzp-tzif-current-dir))
-                     (bv  (tzp-tzif-read-file (tzp-tzif-join-path dir zone)))
+              (let* ((tzdir (tzp-tzif-env "TZDIR"))
+                     (dir (or tzdir tzp-tzif-default-dir))
+                     (bv  (tzp-tzif-read-zone tzdir zone))
                      (parsed (and bv (guard (e (#t #f)) (tzp-tzif-parse-bytes bv)))))
                 (jolt-with-mutex tzp-tzif-mu
                   (when (and tzp-tzif-loaded-dir (not (string=? tzp-tzif-loaded-dir dir)))
