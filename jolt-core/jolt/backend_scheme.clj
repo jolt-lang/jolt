@@ -40,7 +40,7 @@
                      emit-devirt-call emit-fl-aget emit-fl-aset
                      emit-host-static-call emit-numeric emit-pic-call
                      emit-rec-type-check emit-record-ctor emit-seed-callable-invoke
-                     ifn-kind lookup-restore native-op node-inline-chain ordered-call host-call-order?
+                     ifn-kind lookup-restore native-op node-inline-chain ordered-call emit-open-call defn-self-call host-call-order?
                      plain-call record-ctor-shape site-literal site-restore
                      sited-tail-call stdlib-var? struct-field-index kw-site-head]]
             [jolt.backend-scheme.literals :as literals :refer [emit-const]]
@@ -583,23 +583,12 @@
 ;; entry check is the arity check. Anything else a var can hold takes
 ;; jolt-invoke-tN as before. Through jolt-invoke-tN of var-cell-deref this was
 ;; two calls into the runtime ahead of the one that does the work. The direct
-;; call is written out here, not left to a macro, so the call itself is in the
+;; call is written out (calls/emit-open-call), not left to a macro, so the call itself is in the
 ;; emitted text with its own line marker: a frame's line comes from the source
 ;; object of the call it returns to, which a macro's template does not carry.
 ;; Chez only: the Gambit back end evaluates emitted code that cannot see the
 ;; runtime's macros.
 (def ^:private var-cell-deref-re #"^\(var-cell-deref (_kc\$[0-9]+)\)$")
-
-(defn- emit-open-call [c fn-expr operands invoker]
-  (let [tail? (:tail? c)
-        vf (fresh-label "_vf$")
-        ts (mapv (fn [_] (fresh-label "_va$")) (rest operands))
-        binds (apply str (map (fn [t a] (str " (" t " " a ")")) ts (rest operands)))
-        direct (emit-call tail? vf ts (:tl c) (:ich c))
-        direct (if (or tail? (trace-frames?)) direct (str "(jolt-site-kept " direct ")"))]
-    (str "(let* ((" vf " " fn-expr ")" binds ")"
-         " (if (procedure? " vf ") " (with-site (:node c) direct)
-         " " (emit-call tail? invoker (cons vf ts) (:tl c) (:ich c)) "))")))
 
 ;; A call of more than four arguments has no fixed-arity entry: jolt-invoke takes
 ;; them as a rest list, measures it, checks the procedure's arity mask and
@@ -686,6 +675,7 @@
                 (or pooled? (nil? *const-pool*))
                 (let [pk (protocol-call-key nil (:ns (:fnode c)) (:name (:fnode c)) n)]
                   (when-not (nil? pk) pk)))]
+    (or (defn-self-call c pcell via pk fsrc args callee)
     (ordered-call (cons (:fnode c) (:arg-nodes c)) (cons fsrc args)
                   (fn [operands]
                     (let [cell (and chez? (second (re-find var-cell-deref-re (first operands))))]
@@ -697,7 +687,7 @@
                         (emit-proto-site-call c (if cell (str "(jolt-var-fn " cell ")") (first operands))
                                               operands callee pk pooled?)
                         cell (emit-open-call c (str "(jolt-var-fn " cell ")") operands callee)
-                        :else (emit-call (:tail? c) callee operands (:tl c) (:ich c))))))))
+                        :else (emit-call (:tail? c) callee operands (:tl c) (:ich c)))))))))
 
 ;; The default value of a lookup's optional third operand, as spliced text.
 (defn- default-arg-str [as] (if (> (count as) 1) (str " " (nth as 1)) ""))
