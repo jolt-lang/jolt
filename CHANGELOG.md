@@ -67,6 +67,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A refer or a `remove-ns` no longer stops other namespaces' functions from
   tiering up.** What a name means is tracked per namespace, so changing it in
   one namespace leaves every other namespace's Tier-0 code eligible to compile.
+- **Loading checks and packs each form for less.** The success-type check no
+  longer builds an `"ns/name"` key per call node for tables a load leaves
+  empty, `get` on a keyword or a number answers nil without walking the
+  registered lookup arms, Tier-0 takes its packing locks once per form instead
+  of per node, and whether an `eval` compiles in place is worked out only
+  when a form has one. Source loads are 10-13% faster than 0.8.34 in all.
 
 - **Sentinel-exception backtracking is about 4x faster.** A `try` whose catch
   only tests `(identical? e SENTINEL)` and rethrows otherwise, the pattern

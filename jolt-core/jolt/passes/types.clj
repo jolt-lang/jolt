@@ -195,12 +195,17 @@
 (declare inline-impl-receiver-type)
 
 (defn- var-key [fnode] (str (get fnode :ns) "/" (get fnode :name)))
+;; M's entry for fnode's var, or nil. A source load checks each form on a unit
+;; of its own, where these tables are empty: the key, a fresh string per call
+;; node, is built only for a table that has entries.
+(defn- var-entry [m fnode]
+  (when (and m (pos? (count m))) (get m (var-key fnode))))
 ;; The protocol-method registry entry for a call through fnode's var, or nil.
 ;; The registry records what defprotocol declared, but the var can since have
 ;; been redefined -- a defmulti or defn over the name, or a fresh var after
 ;; ns-unmap -- and a call through it is then no protocol call at all.
 (defn- protocol-method-of [env fnode]
-  (let [pm (get (get env :protocol-methods) (var-key fnode))]
+  (let [pm (var-entry (get env :protocol-methods) fnode)]
     (when (and pm (some? (protocol-method-var? nil (get fnode :ns) (get fnode :name))))
       pm)))
 
@@ -238,8 +243,8 @@
 ;; a user fn whose return type the fixpoint has estimated
 (defn- var-call-ret-type [fnode env]
   (let [shapes (get env :record-shapes)
-        rs (get shapes (var-key fnode))
-        r (when-not rs (get (get env :rtenv) (var-key fnode)))]
+        rs (var-entry shapes fnode)
+        r (when-not rs (var-entry (get env :rtenv) fnode))]
     (cond
       ;; record ctor -> struct of declared shape; :shape
       ;; is the DECLARED field order the back end indexes by, :type
@@ -328,13 +333,16 @@
 ;; is :double, and (* x y) with x:double y:num is :double (y coerced at emission).
 ;; A bare (* a b) with both :num stays :num (no flonum proof, no fl-op).
 (defn- dbl-arith? [ares argnodes]
-  (and (pos? (count ares))
-       (every? (fn [i]
-                 (let [t (ty (nth ares i))]
-                   (or (= :double t) (= :num t) (= :long t)
-                       (int-lit-node? (nth argnodes i)))))
-               (range (count ares)))
-       (some (fn [r] (= :double (ty r))) ares)))
+  ;; every operand numeric (or an int literal), and one a double: one pass,
+  ;; called on every arithmetic node the checker types
+  (let [n (count ares)]
+    (loop [i 0 dbl? false]
+      (if (< i n)
+        (let [t (ty (nth ares i))]
+          (if (or (= :double t) (= :num t) (= :long t) (int-lit-node? (nth argnodes i)))
+            (recur (inc i) (or dbl? (= :double t)))
+            false))
+        dbl?))))
 
 ;; HOFs that apply their fn arg to the ELEMENTS of a collection. :epos is which
 ;; param of the fn receives an element. reduce is
@@ -798,7 +806,7 @@
         fnode' (if iscall-var fnode (nd fr))
         ;; the callee's value type: a var's from vtypes (a fn is :truthy, a def
         ;; carries its inferred type), else the inferred type of the callee expr
-        callee-t (if iscall-var (get (get env :vtypes) (var-key fnode)) (ty fr))
+        callee-t (if iscall-var (var-entry (get env :vtypes) fnode) (ty fr))
         ares (mapv (fn [a] (infer a tenv (fn-arg-env a env))) args)]
     (when-not (get env :checking?) (collect-call-types! c ares env))
     ;; collect ctor-site arg types for field-type inference (wp fixpoint's final pass)
@@ -992,7 +1000,7 @@
 ;; they would only accumulate.
 (defn- infer-var-value [node env]
   (when-not (get env :checking?) (swap! (get env :escapes) conj (var-key node)))
-  [(let [vt (get (get env :vtypes) (var-key node))] (if vt vt :any)) node])
+  [(let [vt (var-entry (get env :vtypes) node)] (if vt vt :any)) node])
 
 (defn- infer-let [node tenv env]
   (let [res (thread-bindings node tenv identity

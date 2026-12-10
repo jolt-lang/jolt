@@ -2279,7 +2279,7 @@
   (probe-if-available (lambda () (jolt-transient-new empty-pmap))))
 
 (define (get-fast-probes)
-  (append (list (probe-pmap) (probe-pvec) (probe-pset) "s" jolt-nil)
+  (append (list (probe-pmap) (probe-pvec) (probe-pset) "s" jolt-nil (keyword #f "k") 1 1.5)
           (probe-jrecs)
           (probe-transients)))
 (define (get-arm-reject-fast-type! who pred)
@@ -2412,6 +2412,11 @@
         ;; transients (t-get in transients.ss, loaded later): answered here
         ;; instead of walking every registered arm (no arm may claim one).
         ((jolt-transient? coll) (t-get coll k d))
+        ;; a keyword or a number is not a lookup on either host (RT.getFrom
+        ;; answers null), and a type checker asks one for a field it lacks on
+        ;; every node ((get :long :vec), types/lattice.clj): answered here, not
+        ;; after every arm's predicate. No arm may claim one (get-fast-probes).
+        ((or (keyword? coll) (fixnum? coll) (flonum? coll)) d)
         (else (let loop ((as jolt-get-arms))
                 (cond ((null? as) (jolt-get-base coll k d))
                       (((caar as) coll) ((cdar as) coll k d))

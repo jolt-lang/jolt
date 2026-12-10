@@ -1543,6 +1543,9 @@
   ;; refer-clojure maps clojure.core's publics over names an earlier :require
   ;; referred, with the same warning, as the JVM's ns does in clause order.
   {:suite "refer-replaces-core" :expr "(binding [*ns* *ns*] (let [w (java.io.StringWriter.)] [(binding [*err* w] (load-string \"(ns rrc5 (:require [clojure.string :refer [replace join]]) (:refer-clojure :exclude [inc])) [(str (resolve 'replace)) (str (resolve 'join))]\")) (count (re-seq #\"WARNING: replace already refers to: #'clojure.string/replace in namespace: rrc5, being replaced by: #'clojure.core/replace\" (str w)))]))" :expected "[[\"#'clojure.core/replace\" \"#'clojure.string/join\"] 1]"}
+  ;; get on a keyword or a number answers the default without walking the
+  ;; registered lookup arms, as RT.getFrom answers null for either.
+  {:suite "get-scalar" :expr "[(get :k :a) (get :k :a 1) (get 5 :a) (get 5 0 2) (get 1.5 :a 3) (:a :k) (:a 7 8)]" :expected "[nil 1 nil 2 3 nil 8]"}
   ;; :refer :all and use copy the target's publics when they run, as the JVM's
   ;; refer does: a var the target defines afterwards is not referred.
   {:suite "refer-all-snapshot" :expr "(binding [*ns* *ns*] (load-string \"(ns ras1a) (defn early [] 1) (ns ras1b (:require [ras1a :refer :all])) (in-ns 'ras1a) (defn late [] 7) (in-ns 'ras1b) [(early) (some? (resolve 'late)) (contains? (ns-refers 'ras1b) 'late)]\"))" :expected "[1 false false]"}
