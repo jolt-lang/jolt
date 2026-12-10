@@ -54,6 +54,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- **Records and types with more than 8 fields keep their fields inline.** A
+  `defrecord` or `deftype` wider than 8 fields used to spill its fields into a
+  separate vector, so construction cost two allocations and a rest-list and
+  `assoc` copied twice. Every width is now one record, like a JVM class:
+  constructing a 24-field record drops from about 130 ns to 20 ns, and `assoc`
+  on it from about 120 ns to 65 ns. Record `assoc` also skips the generic
+  dispatch wrappers, about 25% faster at any width. Images go to format 18;
+  older images with wide records still restore. Gambit keeps the spill layout.
+
 - **Sentinel-exception backtracking is about 4x faster.** A `try` whose catch
   only tests `(identical? e SENTINEL)` and rethrows otherwise, the pattern
   `core.match` uses to backtrack, now compiles a `(throw SENTINEL)` written in

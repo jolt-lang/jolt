@@ -2432,6 +2432,16 @@
 (define-syntax sa-record-slot (syntax-rules () ((_ r i) (#3%$record-ref r i))))
 ;; (sa-record-slot-set! r i v): the store, under the same proof as the read.
 (define-syntax sa-record-slot-set! (syntax-rules () ((_ r i v) (#3%$record-set! r i v))))
+;; (sa-record rtd v ...) -> a fresh record of RTD with fields V..., inherited
+;; fields first, open-coded to one allocation at any width. A record type made at
+;; run time (make-record-type-descriptor) has only record-constructor otherwise,
+;; which takes its arguments through a rest list (~35 ns at nine fields against
+;; 5 ns here). Unchecked: the caller passes exactly RTD's field count.
+;; sa-record-proc is the same as a procedure, for apply. Chez-only, like the slot
+;; ops above: records.ss's wide family is the one user, and its Gambit expansion
+;; does not reach for them.
+(define-syntax sa-record (syntax-rules () ((_ rtd v ...) (#3%$record rtd v ...))))
+(define sa-record-proc #%$record)
 ;; (sa-define-inlinable! sym expr) -> the value. Defines SYM at top level to
 ;; EXPR's value, and on a kernel carrying chez-patches/0010 records EXPR's
 ;; inlining information as a library export's is recorded, so that code

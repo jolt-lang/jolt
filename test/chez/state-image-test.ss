@@ -1908,6 +1908,28 @@
       "  [(meta (:r g)) (meta (:plain g)) (meta (:spill g)) (meta (:ext g)) (:z (:ext g))"
       "   (identical? (:r g) (first (:shared g))) (mapv meta (:shared g)) (= (:r g) r)])")
     "[{:m :rec} nil {:m :spill} {:m :ext} 9 true [{:m :rec} {:m :rec}] true]")
+;; A type wider than eight fields kept them in chez-jrecsp-v3's value vector
+;; through format 17, and its meta in the record's own slot; format 18 keeps them
+;; inline. Fixture written by the released v0.8.34 binary (ns imgspill: S9 with
+;; meta, shared twice; S21 with an extension key; a 10-field deftype); permanent.
+(ok "v0.8.34 spill fixture present" (file-exists? "test/chez/fixtures/image-v0.8.34-spill.image"))
+(is "v0.8.34 fixture: spilled records restore inline, meta and sharing intact"
+    (string-append "(let [g (jolt.host/image-read \"test/chez/fixtures/image-v0.8.34-spill.image\")]"
+                   " [(meta (:s9 g)) (:i (:s9 g)) (:a (:s9 g)) (:u (:s21 g)) (:z (:s21 g)) (count (:s21 g))"
+                   "  (identical? (:s9 g) (first (:shared g))) (:i (assoc (:s9 g) :a 0)) (.-j (:dt g))"
+                   "  (= (:s9 g) (second (:shared g))) (meta (assoc (:s9 g) :b 0))])")
+    "[{:m :s9} 9 1 20 99 22 true 9 10 true {:m :s9}]")
+(ev "(defrecord ImgW9 [a b c d e f g h i])")
+(ev "(defrecord ImgW33 [f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22 f23 f24 f25 f26 f27 f28 f29 f30 f31 f32])")
+(is "wide records round-trip inline (format 18), past the fixed-arity bound too"
+    (string-append
+      "(let [w (with-meta (->ImgW9 1 2 3 4 5 6 7 8 9) {:m :w9})"
+      "      v (assoc (apply ->ImgW33 (range 33)) :z 1)"
+      "      _ (jolt.host/image-write! \"" tmp "\" {:w w :v v :shared [w w]})"
+      "      g (jolt.host/image-read \"" tmp "\")]"
+      "  [(meta (:w g)) (= (:w g) w) (:i (:w g)) (= (:v g) v) (:f32 (:v g)) (:z (:v g))"
+      "   (identical? (:w g) (first (:shared g))) (= (hash (:v g)) (hash v))])")
+    "[{:m :w9} true 9 true 32 1 true true]")
 
 ;; --- closures Tier-0 made -------------------------------------------------------
 ;; A Tier-0 closure has no code name to look its literal up by; it answers its

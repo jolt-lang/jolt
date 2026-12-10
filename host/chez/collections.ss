@@ -2690,12 +2690,17 @@
                ((null? (cdr kvs)) (throw-jvm (quote IllegalArgumentException) "assoc expects an even number of key/vals"))
                (else (loop (jolt-assoc1 coll (car kvs) (cadr kvs)) (cddr kvs)))))))))
 (define (jolt-assoc3 coll k v)
-  (if (pmap? coll)
-      (let ((r (pmap-assoc coll k v)) (mt (pmap-meta coll)))
-        (if (or (eq? mt jolt-nil) (eq? r coll))
-            r
-            (%mk-pmap (pmap-root r) (pmap-cnt r) 0 mt)))
-      (meta-carry coll (jolt-assoc1 coll k v))))
+  (cond
+    ((pmap? coll)
+     (let ((r (pmap-assoc coll k v)) (mt (pmap-meta coll)))
+       (if (or (eq? mt jolt-nil) (eq? r coll))
+           r
+           (%mk-pmap (pmap-root r) (pmap-cnt r) 0 mt))))
+    ;; a record's assoc keeps its meta in the copy, and a deftype's own assoc
+    ;; answers what it answers, as RT.assoc does on the JVM: no meta-carry, and
+    ;; none of the wrappers ahead of the record arm (records-coll.ss jrec-assoc1)
+    ((jrec? coll) (jrec-assoc1 coll k v))
+    (else (meta-carry coll (jolt-assoc1 coll k v)))))
 
 ;; The edits of a fused cond-> chain (jolt.passes.edit-chains), each behind
 ;; its clause's test: (jolt-assoc-when m t1 k1 v1 ...) and (jolt-dissoc-when

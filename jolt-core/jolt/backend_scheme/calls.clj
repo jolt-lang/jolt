@@ -273,8 +273,9 @@
             (= (nth shape i) kw) i
             :else (recur (inc i))))))
 ;; the direct per-arity slot accessor (jrecN-fI) for a field at idx in `shape`, or
-;; nil when there is no per-arity accessor (>8 fields spill into jrec*, which stores
-;; fields in a vector, not inline slots). Sound only for a proven-non-nil receiver.
+;; nil when there is no per-arity accessor (a type wider than 8 has none: its fields
+;; are slots of a record type made at run time, read through jrec-field-at; on
+;; Gambit, a value vector). Sound only for a proven-non-nil receiver.
 (defn direct-field-accessor [shape idx]
   (let [n (count shape)]
     (when (<= n 8)
@@ -492,9 +493,16 @@
     (ordered-call arg-nodes args (fn [as]
                   (let [n (count as)
                         as (vec (map coerce-arg arg-tags arg-nodes as))]
-                    (if (<= n 8)
+                    (cond
+                      (<= n 8)
                       (str "(make-jrec" n " " cached-desc " jolt-nil 0 jolt-nil"
                            (when (pos? n) (str " " (str/join " " as))) ")")
+                      ;; wider: Chez allocates the width's record type inline
+                      ;; (rt.ss jrec-wide/i); Gambit's wide layout is a value
+                      ;; vector, which make-jrec builds from one
+                      (not= :gambit (session/target))
+                      (str "(jrec-wide/i " n " " cached-desc " " (str/join " " as) ")")
+                      :else
                       (str "(let ((v (vector " (str/join " " as) "))) (make-jrec " cached-desc " v jolt-nil))")))))))
 
 ;; A protocol call devirtualized to one record type.

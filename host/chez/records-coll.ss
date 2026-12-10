@@ -586,11 +586,13 @@
                (if (tvec-in-bounds? coll idx) (tvec-ref coll idx) (begin (index-int-check! idx) d)))
              (%r-jolt-nth (jolt-transient-buf coll) i d))
          (%r-jolt-nth coll i d)))))
-;; assoc: replacing a declared field copies the value vector; any other key grows
-;; the extension map (the value vector is shared — fields are immutable).
+;; assoc: replacing a declared field copies the record with that one slot
+;; changed; any other key grows the extension map (the fields are shared).
+;; jrec-assoc1 is a record's whole assoc, meta kept by the copy itself, so
+;; collections.ss jolt-assoc3 calls it straight for a record (resolved at call
+;; time: this file loads after it), past the wrappers and meta-carry.
 (define %r-jolt-assoc1 jolt-assoc1)
-(set! jolt-assoc1 (lambda (coll k v)
-  (if (jrec? coll)
+(define (jrec-assoc1 coll k v)
       (let ((ifc (jrdesc-ifc-of coll)))
         (cond ((and (not (vector-ref ifc 14)) (jrec-cl coll "assoc"))
                => (lambda (m) (jolt-invoke m coll k v)))
@@ -604,8 +606,9 @@
                        (make-jrec-from-existing coll i v2 (jrec-ext coll)))
                      (let ((ext (jrec-ext coll)))
                        (make-jrec-from-existing coll #f #f
-                                  (%r-jolt-assoc1 (if (jolt-nil? ext) empty-pmap ext) k v))))))))
-      (%r-jolt-assoc1 coll k v))))
+                                  (%r-jolt-assoc1 (if (jolt-nil? ext) empty-pmap ext) k v)))))))))
+(set! jolt-assoc1 (lambda (coll k v)
+  (if (jrec? coll) (jrec-assoc1 coll k v) (%r-jolt-assoc1 coll k v))))
 ;; dissoc: a deftype implementing IPersistentMap/without answers through it.
 ;; Removing a declared field downgrades a plain record to a map (JVM parity); an
 ;; extension key drops from the ext map (normalized back to jolt-nil when empty).
