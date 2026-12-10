@@ -99,6 +99,17 @@
     (and (>= e 1)
          (>= (+ e (count (filter order-sensitive-read? nodes))) 2))))
 
+;; Does a host call's evaluation order show? Clojure evaluates the target, then
+;; each arg, left to right, and a hinted arg is cast as soon as it is evaluated;
+;; Chez applies operands in no fixed order (right to left at optimize-level 3),
+;; so (.put m (f) (g)) ran (g) first. The caller marks such a node :order? and
+;; cast-call binds the target and each (cast) arg in sequence.
+(defn host-call-order? [node]
+  (let [operands (cons (:target node) (:args node))]
+    (or (needs-order? operands)
+        (and (some (fn [p] (and p (not= p "java.lang.Object"))) (:arg-casts node))
+             (some (fn [n] (not (side-effect-free? n))) operands)))))
+
 ;; Build a call from operand strings, forcing left-to-right evaluation when
 ;; needed. `nodes`/`strs` are the operands (parallel); `build` receives the
 ;; operand strings to splice (temps when wrapped, raw otherwise) and returns the
