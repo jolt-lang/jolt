@@ -1032,6 +1032,18 @@
 ;; a reader that lowers ^meta on a collection to (with-meta <vec> <meta>) puts it
 ;; in the third element. A non-numeric tag (^String [x]) still yields nil, so
 ;; class hints on an arglist stay ignored exactly as before.
+;; A fn* form's name; for a defn's fn (^:jolt/defn on the name) the var
+;; [ns name dynamic?] it is the root of; and the name its arities bind to the fn
+;; itself, which a defn's do not. The reference's defn leaves its fn unnamed, so a
+;; self-call in the body resolves through the var: with-redefs, alter-var-root
+;; (memoize) and a re-def all reach the recursion.
+(defn fn-name+defn-var [ns items named dynamic?]
+  (let [s (when named (nth items 1))
+        nm (when named (form-sym-name s))
+        m (when named (form-sym-meta s))
+        dv (when (and (map? m) (get m :jolt/defn)) [ns nm (boolean dynamic?)])]
+    [nm dv (when-not dv nm)]))
+
 ;; An arglist's own metadata, written directly or as the (with-meta [...] m)
 ;; form a macro leaves when it attaches it.
 (defn arglist-meta [form]

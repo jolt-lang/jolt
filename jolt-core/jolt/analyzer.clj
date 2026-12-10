@@ -48,7 +48,7 @@
                                                *macro-run-box* analysis-error
                                                resolve-error as-analysis-diagnostic
                                                current-form-position]]
-            [jolt.analyzer.hints :refer [jvm-boolean-prim? recur-prim-args hint-of
+            [jolt.analyzer.hints :refer [fn-name+defn-var jvm-boolean-prim? recur-prim-args hint-of
                                          init-proves-hint add-hint tag->nkind ahint-of
                                          sym-tag-class init-jclass add-jclass
                                          binding-jlocal add-jlocal loop-body note-recur! *jmemo* jmemo
@@ -488,7 +488,9 @@
 (defn- analyze-fn* [ctx form items env]
   (let [env0 env
         named (form-sym? (nth items 1))
-        fn-name (when named (form-sym-name (nth items 1)))
+        ;; a defn's fn: its name labels the class and trace frames only, and a
+        ;; self-call goes through defn-var, as the reference's unnamed fn's does
+        [fn-name defn-var self] (fn-name+defn-var (compile-ns ctx) items named (:def-dynamic? env))
         rest-items (if named (drop 2 items) (drop 1 items))
         env (fn-objx-env ctx form items env named fn-name rest-items)
         fn-class (:fn-class env)
@@ -497,7 +499,7 @@
         node (cond
                (form-vec? first*)
                (fn-node fn-name [(analyze-arity-with-ret ctx (first rest-items) (rest rest-items)
-                                                         env fn-name)])
+                                                         env self)])
                (form-list? first*)
                (fn-node fn-name
                         (check-fn-arities
@@ -508,7 +510,7 @@
                                                    (str "fn* clause " (pr-str clause)
                                                         " should be a list of a parameter vector and a body")))
                                  (let [cl (vec (form-elements clause))]
-                                   (analyze-arity-with-ret ctx (first cl) (rest cl) env fn-name)))
+                                   (analyze-arity-with-ret ctx (first cl) (rest cl) env self)))
                                rest-items)))
                :else (analysis-error :analyze/invalid-fn-parameters
                                      "Parameter declaration should be a vector"))
@@ -533,7 +535,7 @@
                     :src-form (if (fn-head-canonical? items) form (cons 'fn* (rest items)))
                     :free-names free-names
                     :reenv (site-reenv env0 free-names *file* (unit-line-base)))
-        node (if fn-class (assoc node :class fn-class) node)
+        node (cond-> node fn-class (assoc :class fn-class) defn-var (assoc :defn-var defn-var))
         ;; ^{:once true} on the fn* symbol, as the reference's lazy-seq writes it:
         ;; the fn runs at most once, so its captures may be let go as it runs
         ;; (backend_scheme.clj emit-fn)
@@ -762,7 +764,7 @@
             node-meta (if has-doc (assoc base-meta :doc (nth items 2)) base-meta)]
         (host-intern! ctx cur nm)
         ;; a ^double/^long return hint on the name applies to all arities of the fn.
-        (let [init-env (cond-> (assoc env :def-name nm)
+        (let [init-env (cond-> (assoc env :def-name nm :def-dynamic? (boolean (get base0 :dynamic)))
                          (and (= :eval (:cx env))
                               (not (:macro node-meta))
                               (not (:jolt.native/helper node-meta)))

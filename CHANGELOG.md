@@ -179,6 +179,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A `defn` calls itself through its var, as on the JVM.** `defn` named its
+  fn so a self-call went straight to the local, past the var: `with-redefs`
+  of a recursive fn, `(alter-var-root #'fib memoize)` and a re-def never
+  reached the recursion, and memoized recursion stayed exponential. The
+  reference's `defn` leaves the fn unnamed. The name now only labels the
+  class and trace frames; a self-call reads the var's root and, while it still
+  holds this fn, calls it directly, so recursion costs about 10% (fib 30:
+  6.8 ms before, 7.7 ms now). A `^:dynamic` defn's self-call reads the var
+  as any call does, so it sees a `binding`. Direct-linked builds are
+  unchanged.
+
 - **`ns-unmap` takes the name, not the var.** A fn compiled against the var
   keeps calling it after the unmap, and a later `def` of the name makes a new
   var, as on the JVM. The unmap reset the var's root, so such a fn threw
