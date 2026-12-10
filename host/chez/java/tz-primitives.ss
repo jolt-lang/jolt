@@ -603,10 +603,20 @@
                                                (floop (fx+ i 1)))))))))))))
                   (else #f)))))))
 
+;; call-with-port closes the port only on a normal return; these reads run
+;; under a guard, so an error mid-read (EIO, a file swapped for a directory)
+;; would leak the fd. dynamic-wind closes it on the guard's escape too.
+(define (tzp-call-with-input-file path proc)
+  (let ((p (open-file-input-port path)))
+    (dynamic-wind
+      (lambda () #f)
+      (lambda () (proc p))
+      (lambda () (close-port p)))))
+
 (define (tzp-tzif-read-file path)
   (guard (e (#t #f))
     (and (file-regular? path)
-         (call-with-port (open-file-input-port path)
+         (tzp-call-with-input-file path
            (lambda (p)
              (let ((bv (get-bytevector-n p tzp-tzif-max-bytes)))
                (and (bytevector? bv)
@@ -675,7 +685,7 @@
     (let ((name (string->utf8 zone)))
       (and (fx<? (bytevector-length name) 40)
            (file-regular? path)
-           (call-with-port (open-file-input-port path)
+           (tzp-call-with-input-file path
              (lambda (p)
                (let ((hdr (tzp-bionic-get-exactly p 24)))
                  (and hdr
@@ -755,12 +765,22 @@
                          (set! tzp-tzif-snap next))
                        parsed)
                       (else
-                       (when (fx<? tzp-tzif-miss-count tzp-tzif-miss-cap)
-                         (set! tzp-tzif-miss-count (fx+ tzp-tzif-miss-count 1))
-                         (hashtable-set! tzp-tzif-backing zone 'miss)
-                         (let ((next (hashtable-copy tzp-tzif-backing #f)))
-                           (when jolt-mt? (memory-order-release))
-                           (set! tzp-tzif-snap next)))
+                       ;; full: drop the remembered misses, not the parsed
+                       ;; zones. Refusing to remember more made every new
+                       ;; miss past the cap read TZDIR and stat three paths
+                       ;; on each query, ahead of the libc memo.
+                       (when (fx>=? tzp-tzif-miss-count tzp-tzif-miss-cap)
+                         (vector-for-each
+                           (lambda (k)
+                             (when (eq? (hashtable-ref tzp-tzif-backing k #f) 'miss)
+                               (hashtable-delete! tzp-tzif-backing k)))
+                           (hashtable-keys tzp-tzif-backing))
+                         (set! tzp-tzif-miss-count 0))
+                       (set! tzp-tzif-miss-count (fx+ tzp-tzif-miss-count 1))
+                       (hashtable-set! tzp-tzif-backing zone 'miss)
+                       (let ((next (hashtable-copy tzp-tzif-backing #f)))
+                         (when jolt-mt? (memory-order-release))
+                         (set! tzp-tzif-snap next))
                        #f)))))))))))
 
 ;; Evaluate a parsed TZif entry at exact integer `epoch`.
@@ -939,6 +959,12 @@
 (define (tzp->jolt x) (if x x jolt-nil))
 (def-var! "jolt.host" "tz-offset-seconds"
   (lambda (zone epoch) (tzp->jolt (tzp-tz-offset (jolt-str-render-one zone) epoch))))
+;; The parsed-TZif answer alone, nil when the zone has no usable TZif data.
+;; Tests read it: glibc honours TZDIR and evaluates footers itself, so the
+;; tz-offset-seconds rows pass through the libc fallback as well and cannot
+;; tell whether the parser answered.
+(def-var! "jolt.host" "tz-tzif-offset-seconds"
+  (lambda (zone epoch) (tzp->jolt (tzp-tzif-offset (jolt-str-render-one zone) epoch))))
 (def-var! "jolt.host" "locale-name"
   (lambda (locale tm-mon tm-wday fmt)
     (tzp->jolt (tzp-locale-name (jolt-str-render-one locale) tm-mon tm-wday (jolt-str-render-one fmt)))))

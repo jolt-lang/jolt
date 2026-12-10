@@ -395,6 +395,130 @@
                                  (java.io.File. root-b "usr") root-b]]
           (.delete f))))))
 
+;; The TZif parser on its own, through jolt.host/tz-tzif-offset-seconds. glibc
+;; honours TZDIR and evaluates footers itself, so on Linux the tz-offset-seconds
+;; rows above would pass through the libc fallback if the parser stopped
+;; answering; these read only the parser, so they cannot.
+(def tzif jolt.host/tz-tzif-offset-seconds)
+
+(check-eq "tzif seam: real zones answer from the parser"
+          [(tzif "America/New_York" 1768478400)
+           (tzif "America/New_York" -3000000000)       ; before the first transition: LMT
+           (tzif "Australia/Sydney" 2556104400)        ; 2050-12-31T13:00Z, footer, start > end
+           (tzif "Australia/Sydney" 2556144000)        ; 2051-01-01T00:00Z
+           (tzif "UTC" 1768478400)]
+          [-18000 -17762 39600 39600 0])
+(check-eq "tzif seam: a POSIX TZ string and a traversal are not the parser's"
+          [(tzif "FOO3BAR,M3.2.0,M11.1.0" 1768478400) (tzif "../etc/passwd" 1768478400)]
+          [nil nil])
+
+;; A TZif file from parts: one block per version (v1 with 32-bit times, then
+;; for v2+ a 64-bit block and the footer). types: [[utoff isdst abbrev] ...],
+;; trans: [[time type-index] ...]. isstd and isut carry one entry per type, as
+;; zic writes them, so the v1 block is a full one the reader must step over.
+(defn- tzif-bytes [{:keys [version types trans footer leaps] :or {leaps 0}}]
+  (let [out (java.io.ByteArrayOutputStream.)
+        u8 (fn [v] (.write out (int (bit-and v 0xff))))
+        u32 (fn [v] (doseq [s [24 16 8 0]] (u8 (unsigned-bit-shift-right v s))))
+        u64 (fn [v] (u32 (bit-shift-right v 32)) (u32 (bit-and v 0xffffffff)))
+        chars (apply str (map #(str (nth % 2) "\u0000") types))
+        char-idx (reductions + 0 (map #(inc (count (nth % 2))) types))
+        block (fn [wide?]
+                (doseq [c "TZif"] (u8 (int c)))
+                (u8 (if (= version 0) 0 (int version)))
+                (dotimes [_ 15] (u8 0))
+                (doseq [n [(count types) (count types) leaps (count trans) (count types) (count chars)]]
+                  (u32 n))
+                (doseq [[t _] trans] (if wide? (u64 t) (u32 t)))
+                (doseq [[_ i] trans] (u8 i))
+                (doseq [[[off dst _] ci] (map vector types char-idx)]
+                  (u32 off) (u8 dst) (u8 ci))
+                (doseq [c chars] (u8 (int c)))
+                (dotimes [i leaps] (if wide? (u64 (+ 78796800 i)) (u32 (+ 78796800 i))) (u32 (inc i)))
+                (dotimes [_ (* 2 (count types))] (u8 0)))]
+    (block false)
+    (when-not (= version 0)
+      (block true)
+      (doseq [c (str "\n" footer "\n")] (u8 (int c))))
+    (.toByteArray out)))
+
+(let [dir (java.io.File. (System/getProperty "java.io.tmpdir") (str "jolt-tzif-seam-" (System/nanoTime)))
+      sub (java.io.File. dir "Seam")
+      put! (fn [nm ^bytes bs] (with-open [os (java.io.FileOutputStream. (java.io.File. sub ^String nm))] (.write os bs)))
+      ;; type 0 is DST on purpose: before the first transition a v2 file uses
+      ;; type 0 whatever it is (RFC 8536 3.2), a v1 file the first standard type
+      types [[3600 1 "AAA"] [0 0 "BBB"] [7200 0 "CCC"]]
+      trans [[1000000000 1] [1484000000 2]]                  ; 2001-09-09, 2017-01-09
+      footer "<CCC>-2<DDD>-3,M3.5.0,M10.5.0/3"
+      ny (java.io.File. "/usr/share/zoneinfo/America/New_York")
+      ny-bytes (when (.isFile ny) (java.nio.file.Files/readAllBytes (.toPath ny)))
+      cut (fn [^bytes bs n] (java.util.Arrays/copyOf bs (int n)))]
+  (try
+    (.mkdirs sub)
+    (put! "Trans" (tzif-bytes {:version \2 :types types :trans trans :footer footer}))
+    (put! "TransV1" (tzif-bytes {:version 0 :types types :trans trans}))
+    (put! "Leap" (tzif-bytes {:version \2 :types types :trans trans :footer footer :leaps 1}))
+    (when ny-bytes
+      (put! "Cut30" (cut ny-bytes 30))
+      (put! "CutHalf" (cut ny-bytes (quot (alength ny-bytes) 2)))
+      (put! "NoNewline" (cut ny-bytes (dec (alength ny-bytes)))))
+    (c-setenv "TZDIR" (.getAbsolutePath dir) 1)
+    (check-eq "tzif seam: v2 transitions, either side of each, then the footer"
+              (mapv #(tzif "Seam/Trans" %) [999999999 1000000000 1483999999 1484000000 1500000000])
+              [3600 0 0 7200 10800])
+    (check-eq "tzif seam: a v1-only file, no footer"
+              (mapv #(tzif "Seam/TransV1" %) [999999999 1000000000 1484000000 1500000000])
+              [0 0 7200 7200])
+    (check-eq "tzif seam: a file with leap seconds is left to libc"
+              [(tzif "Seam/Leap" 1500000000) (integer? (jolt.host/tz-offset-seconds "Seam/Leap" 1500000000))]
+              [nil true])
+    (when ny-bytes
+      (check-eq "tzif seam: truncated real files are refused, and the lookup still answers"
+                (vec (for [z ["Seam/Cut30" "Seam/CutHalf" "Seam/NoNewline"]]
+                       [(tzif z 1768478400) (integer? (jolt.host/tz-offset-seconds z 1768478400))]))
+                [[nil true] [nil true] [nil true]]))
+    ;; past the miss cap (256) the misses are dropped, not the parsed zones, and
+    ;; a name asked again still answers
+    (check-eq "tzif seam: past the miss cap, parsed zones and misses still answer"
+              (do (dotimes [i 300] (jolt.host/tz-offset-seconds (str "Seam/Missing" i) 1768478400))
+                  [(tzif "Seam/Trans" 1500000000) (tzif "Seam/Missing3" 1768478400)
+                   (integer? (jolt.host/tz-offset-seconds "Seam/Missing3" 1768478400))])
+              [10800 nil true])
+    (finally
+      (c-unsetenv "TZDIR")
+      (doseq [^java.io.File f (.listFiles sub)] (.delete f))
+      (.delete sub)
+      (.delete dir))))
+
+;; Concurrent first loads: each thread asks zones nobody has asked yet, so the
+;; lock, copy and publish run while other threads read the snapshot.
+(let [groups [["Asia/Tokyo" "Asia/Kolkata" "Asia/Shanghai" "Asia/Dubai"]
+              ["America/Chicago" "America/Denver" "America/Los_Angeles" "America/Halifax"]
+              ["Europe/Berlin" "Europe/Moscow" "Europe/Lisbon" "Europe/Athens"]
+              ["Africa/Cairo" "Africa/Lagos" "Pacific/Auckland" "Pacific/Honolulu"]]
+      want {"Asia/Tokyo" 32400 "Asia/Kolkata" 19800 "Asia/Shanghai" 28800 "Asia/Dubai" 14400
+            "America/Chicago" -21600 "America/Denver" -25200 "America/Los_Angeles" -28800
+            "America/Halifax" -14400 "Europe/Berlin" 3600 "Europe/Moscow" 10800
+            "Europe/Lisbon" 0 "Europe/Athens" 7200 "Africa/Cairo" 7200 "Africa/Lagos" 3600
+            "Pacific/Auckland" 46800 "Pacific/Honolulu" -36000}
+      bad (atom [])
+      start (java.util.concurrent.CountDownLatch. 1)
+      threads (mapv (fn [zs]
+                      (doto (Thread.
+                              (fn []
+                                (.await start)
+                                (dotimes [_ 50]
+                                  (doseq [z zs]
+                                    (let [g (tzif z 1768478400)]
+                                      (when-not (= g (want z)) (swap! bad conj [z g])))
+                                    (let [g (tzif "America/New_York" 1768478400)]
+                                      (when-not (= g -18000) (swap! bad conj ["America/New_York" g])))))))
+                        (.start)))
+                    groups)]
+  (.countDown start)
+  (doseq [^Thread t threads] (.join t))
+  (check-eq "concurrent first loads answer every zone right" (vec (distinct @bad)) []))
+
 ;; Concurrent lock-free reads across multiple threads.
 (let [zones ["America/New_York" "Australia/Sydney" "Europe/London" "UTC"]
       expected [(* 200 -18000) (* 200 39600) 0 0]
