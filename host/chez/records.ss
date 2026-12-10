@@ -1031,7 +1031,6 @@
           (vector-set! v (fx+ i 1) (entry-key-part (vector-ref fkeys i))))
         (sa-with-spin-lock jrdesc-class-hash-mu (hashtable-set! jrdesc-class-hash-tbl d v))
         v)))
-(define (jrdesc-class-hash d) (vector-ref (jrdesc-hash-parts d) 0))
 (define (jrec-hash r)
   ;; JVM defrecord hasheq: (bit-xor class-hash map-hasheq)
   ;; class-hash = (hash classname-symbol).

@@ -2170,9 +2170,6 @@
           (hashtable-set! jrdesc-class-hash-tbl d v))
         v)))
 
-(define (jrdesc-class-hash d)
-  (vector-ref (jrdesc-hash-parts d) 0))
-
 (define (jrec-hash r)
   (let* ((parts (jrdesc-hash-parts (jrec-desc r)))
          (n (jrec-nfields r))
