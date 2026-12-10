@@ -59,9 +59,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the REPL) is still analyzed and type-checked in full as it loads, so
   unresolved symbols, calls that can never succeed, macro errors and macro side
   effects are reported when they were; its optimization
-  passes and Tier-0 closures wait for its first call. Cache-off loads of a
-  generated corpus are 19% faster, sci 4%, `load-string` and REPL evaluation
-  7-8%. An uncalled `defn` holds its IR in a compact form and its source
+  passes and Tier-0 closures wait for its first call. Load time is about the
+  same as eager (a generated corpus 4% faster, sci and `load-string` 2-4%
+  slower). An uncalled `defn` holds its IR in a compact form and its source
   packed, about 740 bytes more than an eagerly loaded one, and its first call
   costs about 10 µs; calls after that run as before. A body Tier-0 cannot run is compiled from that IR on its first
   call. `jolt build`, direct linking and the AOT cache's emitting misses load
