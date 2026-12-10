@@ -65,14 +65,20 @@
 (ok "a fn made by a call" (not (marked? "dfa" "(def n2 (comp inc inc))")))
 (ok "a def under a let: its init closes over the local"
     (not (marked? "dfa" "(let [k 1] (defn n3 [] k))")))
-(ok "a fn that hands out its own name"
-    (not (marked? "dfa" "(defn n4 [] n4)")))
+(ok "a named fn that hands out its own name"
+    (not (marked? "dfa" "(def n4 (fn n4 [] n4))")))
 (ok "...including from a nested fn"
-    (not (marked? "dfa" "(defn n5 [] (fn [] n5))")))
+    (not (marked? "dfa" "(def n5 (fn n5 [] (fn [] n5)))")))
 (ok "...and as a call ARGUMENT, not the callee"
-    (not (marked? "dfa" "(defn n6 [x] (if x (n6 nil) (map n6 [])))")))
+    (not (marked? "dfa" "(def n6 (fn n6 [x] (if x (n6 nil) (map n6 []))))")))
 (ok "...and calling itself from a nested fn, which captures it"
-    (not (marked? "dfa" "(defn n9 [n] (lazy-seq (cons n (n9 (inc n)))))")))
+    (not (marked? "dfa" "(def n9 (fn n9 [n] (lazy-seq (cons n (n9 (inc n))))))")))
+;; A defn's name in its body is its var, as on the JVM, so handing it out hands
+;; out what the var holds: the stand-in, before and after it compiles.
+(ok "a defn that hands out its own name is marked: the name reads the var"
+    (marked? "dfa" "(defn d4 [] d4)"))
+(ok "...and so is one that calls itself from a nested fn"
+    (marked? "dfa" "(defn d9 [n] (lazy-seq (cons n (d9 (inc n)))))"))
 (ok "calling itself by name is fine" (marked? "dfa" "(defn y1 [n] (if (pos? n) (y1 (dec n)) n))"))
 (ok "a defmacro is not deferred" (not (marked? "dfa" "(defmacro n7 [x] x)")))
 (set-defer! #f)
@@ -91,6 +97,13 @@
 (ok "later calls answer" (eqv? (add1 1) 2))
 (ok "a compiled stand-in reports its body's code name"
     (equal? (sa-procedure-code-name add1) "dfr/add1"))
+(jolt-eval "(defn me [] me)" "dfr")
+(ok "a deferred defn's own name is the var's stand-in, before and after it compiles"
+    (let ((v (root "dfr" "me")))
+      (and (pending? v) (eq? (jolt-invoke v) v) (compiled? v) (eq? (jolt-invoke v) v))))
+(jolt-eval "(defn nat [n] (lazy-seq (cons n (nat (inc n)))))" "dfr")
+(ok "a deferred defn recurring from a nested fn"
+    (eq? #t (jolt-eval "(= [3 4 5 6] (vec (take 4 (nat 3))))" "dfr")))
 (jolt-eval "(defn never [x] (str \"never\" x))" "dfr")
 (ok "a def nothing calls is never compiled" (pending? (root "dfr" "never")))
 

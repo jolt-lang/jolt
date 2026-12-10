@@ -3997,6 +3997,14 @@
               (if (or (sa-record-slot c 6) (eq? c star-ns-cell))
                   (var-cell-deref-bound c)
                   (sa-record-slot c 2))))))
+;; A defn's self-call guard (calls.clj defn-self-call): its var's root, read
+;; raw as the JVM's getRawRoot reads a var that is not dynamic, and whether a
+;; root R is the defn's own procedure F or the stand-in or Tier-0 arity wrapper
+;; around it (rt.ss jolt-make-deferred-fn), which the guard then remembers.
+(sa-define-sourced-syntax jolt-var-root
+  (syntax-rules () ((_ c) (sa-record-slot c 2))))
+(define (jolt-self-root? r f)
+  (or (eq? r f) (and (wrapper-procedure? r) (eq? (wrapper-procedure-procedure r) f))))
 ;; Guarded inlining (host-contract.ss hc-guarded-inline?, #1713). A def whose
 ;; body a later caller may splice stamps its var with a token naming that
 ;; compilation of the body: jolt-inline-mark! records cell -> (root . token).
