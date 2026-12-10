@@ -88,7 +88,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   empty, `get` on a keyword or a number answers nil without walking the
   registered lookup arms, Tier-0 takes its packing locks once per form instead
   of per node, and whether an `eval` compiles in place is worked out only
-  when a form has one. Source loads are 10-13% faster than 0.8.34 in all.
+  when a form has one.
+- **The analyzer does less per form.** A macro's arguments are walked for
+  reader shapes and their names resolved once per top-level form instead of
+  at every expansion level; a top-level fn skips the free-local walk; a new
+  local rebuilds only the env tables that knew its name; and a fn body with
+  no `recur` skips the tail-position check. Source loads are 15-19% faster
+  than 0.8.34 in all.
 
 - **Sentinel-exception backtracking is about 4x faster.** A `try` whose catch
   only tests `(identical? e SENTINEL)` and rethrows otherwise, the pattern

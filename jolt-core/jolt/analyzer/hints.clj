@@ -829,7 +829,12 @@
 ;; ENV with the numeric and array kinds of NAMES forgotten (a new binding
 ;; shadows them)
 (defn drop-local-kinds [env names]
-  (reduce (fn [e k] (cond-> e (k e) (update k #(reduce dissoc % names)))) env [:nkinds :akinds]))
+  (reduce (fn [e k]
+            (let [m (get e k)]
+              (if (and m (some (fn [n] (contains? m n)) names))
+                (assoc e k (reduce dissoc m names))
+                e)))
+          env [:nkinds :akinds]))
 ;; ENV with the params' numeric and array kinds (PP: parse-params), for a site
 ;; analyzed again with them as plain locals (Tier-0 loop OSR, interp.ss
 ;; t0-osr-source)

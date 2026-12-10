@@ -233,15 +233,22 @@
 ;; A new binding of a name forgets what was known about the one it shadows: its
 ;; type hint and its JVM primitive type. An outer ^String s used to lend its hint
 ;; to an inner, unhinted s, since add-hint only ever adds.
+;; New locals shadow what the env knew about the same names. Each table is
+;; rebuilt only when it holds one of them: an update per table copied the whole
+;; env (and assoc'd an absent table as nil) at every binding.
+(defn- drop-names [env k names]
+  (let [m (get env k)]
+    (if (and m (some (fn [n] (contains? m n)) names))
+      (assoc env k (reduce dissoc m names))
+      env)))
 (defn- add-locals [env names]
-  (-> env
-      (update :locals #(reduce conj % names))
-      (update :hints #(reduce dissoc % names))
-      (update :dcasts #(reduce dissoc % names))
-      (update :pcasts #(reduce dissoc % names))
-      (update :jclasses #(reduce dissoc % names))
-      (update :jlocals #(reduce dissoc % names))
-      (update :jprims #(reduce dissoc % names))
+  (-> (assoc env :locals (reduce conj (:locals env) names))
+      (drop-names :hints names)
+      (drop-names :dcasts names)
+      (drop-names :pcasts names)
+      (drop-names :jclasses names)
+      (drop-names :jlocals names)
+      (drop-names :jprims names)
       (drop-local-kinds names)))
 ;; &env value handed to a macro: a map of each in-scope local SYMBOL to nil
 ;; (Clojure's &env maps locals to compiler binding objects; consumers like
@@ -265,6 +272,13 @@
 ;; Establishing a target also lifts any `try` boundary crossed to get here: the
 ;; boundary is about reaching an OUTER target, and a fn or loop written inside a
 ;; try recurs to itself normally, exactly as it does on the JVM.
+;; Recurs analyzed so far, on any thread. A recur target's tail-position check
+;; walks its finished body; one whose body analyzed no recur has nothing for it
+;; to find. Another thread's recur only makes a check run that need not.
+(def ^:private recurs-seen (atom 0))
+(defn- check-recur-tails-since! [seen body-node]
+  (when-not (= seen @recurs-seen) (check-recur-tails! body-node)))
+
 (defn- with-recur
   ([env name arity] (with-recur env name arity nil))
   ([env name arity prims]
@@ -404,8 +418,9 @@
         ;; One of the two recur-target roots (the other is loop*): the body is
         ;; where a recur against THIS arity may legally sit, so it is where the
         ;; tail-position check starts.
+        seen @recurs-seen
         body-node (analyze-body ctx body (dissoc env* :body-cx) (or (:body-cx env*) :return))
-        _ (check-recur-tails! body-node)
+        _ (check-recur-tails-since! seen body-node)
         arity {:params fixed
                :body body-node}
         ;; carry record param hints (name -> ctor-key) for the inference to seed
@@ -524,7 +539,9 @@
         ;; the two are equal and not identical, and the back end has no cheap way to
         ;; discover the relationship — jolt seqs do not cache their hash, so testing
         ;; equality costs the subtree the sharing was meant to save.
-        free-names (fn-free-names (:arities node) fn-name)
+        ;; a local the body names is free only if bound outside the literal:
+        ;; with none in scope (a top-level defn) there is nothing to walk for
+        free-names (if (empty? (:locals env0)) [] (fn-free-names (:arities node) fn-name))
         node (assoc node
                     :src-form (if (fn-head-canonical? items) form (cons 'fn* (rest items)))
                     :free-names free-names
@@ -893,6 +910,7 @@
      :reenv (site-reenv (with-local-info (le/site-env env0 false) env*) nil *file* (unit-line-base))}))
 
 (defn- analyze-recur [ctx form items env]
+  (swap! recurs-seen inc)
   (let [arity (:recur-arity env)
         n (dec (count items))]
     (when-not (:recur env)
