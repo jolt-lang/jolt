@@ -18,6 +18,27 @@
 (defprotocol ReadPort
   (take! [port handler] "derefable val if taken, nil if take was enqueued"))
 
+(defprotocol Channel
+  (close! [chan])
+  (closed? [chan]))
+
+;; Upstream's buffer protocols, so a buffer of your own written against them
+;; loads and its own callers work. A native channel does not take one: chan
+;; accepts only the native buffer, dropping-buffer and sliding-buffer.
+(defprotocol Buffer
+  (full? [b] "returns true if buffer cannot accept put")
+  (remove! [b] "remove and return next item from buffer, called under chan mutex")
+  (add!* [b itm] "if room, add item to the buffer, returns b, called under chan mutex")
+  (close-buf! [b] "called on chan closed under chan mutex, return ignored"))
+
+(defn add!
+  ([b] b)
+  ([b itm]
+   (assert (not (nil? itm)))
+   (add!* b itm)))
+
+(defprotocol UnblockingBuffer)
+
 (deftype FnHandler [f blockable]
   java.util.concurrent.locks.Lock
   (lock [_])
@@ -94,7 +115,9 @@
    (when (and (contains? #{"clojure.core.async.impl.protocols.ReadPort"
                            "clojure.core.async.impl.protocols/ReadPort"
                            "clojure.core.async.impl.protocols.WritePort"
-                           "clojure.core.async.impl.protocols/WritePort"}
+                           "clojure.core.async.impl.protocols/WritePort"
+                           "clojure.core.async.impl.protocols.Channel"
+                           "clojure.core.async.impl.protocols/Channel"}
                          class-name)
               (clojure.core.async/chan? val))
      true)))
@@ -112,4 +135,9 @@
   (put! [port val handler]
     (if-let [cb (fn-callback handler)]
       (clojure.core.async/__port-put! port val cb)
-      (clojure.core.async/__port-put-handler! port val handler))))
+      (clojure.core.async/__port-put-handler! port val handler)))
+  ;; Both straight to the channel record: closed? is a field read, unlocked, as
+  ;; upstream's is a read of its closed atom.
+  Channel
+  (close! [ch] (clojure.core.async/__chan-close! ch))
+  (closed? [ch] (clojure.core.async/__chan-closed? ch)))
