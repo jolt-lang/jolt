@@ -620,9 +620,14 @@
 (define (var-table-entries)
   (jolt-with-mutex var-table-mu
     (let-values (((ks vs) (hashtable-entries var-table))) (cons ks vs))))
+;; A compile that must resolve against the vars some earlier load saw binds a
+;; lookup here (chez interp.ss t0-var-cell; nothing binds it on this host yet):
+;; what it answers is taken over the table.
+(define jolt-var-pins (make-parameter #f))
 (define (jolt-var ns name)
   (let ((k (string-append ns "/" name)))
-    (or (hashtable-ref var-table k #f)
+    (or (let ((p (jolt-var-pins))) (and p (p ns name)))
+        (hashtable-ref var-table k #f)
         (jolt-with-mutex var-table-mu
           (or (hashtable-ref var-table k #f)
               (let ((c (make-var-cell ns name (make-jolt-var-unbound ns name) #f #f #f #f #f)))

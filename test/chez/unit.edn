@@ -1525,10 +1525,6 @@
   {:suite "ns" :expr "(str (in-ns 'jolt.test-ns-b))" :expected "\"jolt.test-ns-b\""}
   {:suite "ns" :expr "(do (in-ns 'jolt.test-ns-a) (str *ns*))" :expected "\"jolt.test-ns-a\""}
   {:suite "ns" :expr "(do (def nuv 1) (ns-unmap 'user 'nuv) (nil? (resolve 'nuv)))" :expected "true"}
-  ;; ns-unmap takes the name, not the var's value: code compiled against the var
-  ;; keeps calling it (JVM 1.12.7). A later def of the name is the documented
-  ;; divergence in known-divergences.edn.
-  {:suite "ns" :expr "(binding [*ns* *ns*] (load-string \"(ns unit.unmap.a) (defn- h [x] (* 10 x)) (defn u [x] (h x)) (ns-unmap 'unit.unmap.a 'h) [(u 2) (resolve 'unit.unmap.a/h)]\"))" :expected "[20 nil]"}
   {:suite "ns" :expr "(do (in-ns 'my.ns) (symbol? 'x))" :expected "true"}
   {:suite "ns" :expr "(str (ns-name *ns*))" :expected "\"user\""}
   {:suite "ns" :expr "(var? (find-var 'clojure.core/map))" :expected "true"}

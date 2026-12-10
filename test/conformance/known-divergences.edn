@@ -1016,6 +1016,19 @@
            :jvm "6"
            :jolt ":new"}
    :note "jolt-d6dti. The usual reason to unmap and redefine (a defmulti, a var turned into a macro) wants every caller to see the new definition, which jolt gives."}
+  ;; The same one-cell model, with no def after the unmap: ns-unmap clears the
+  ;; cell's value as well as its name, so code compiled against the var throws.
+  ;; Keeping the value would break what reads an unmapped name as absent (a
+  ;; defmulti or defonce redefining after an unmap, a defprotocol starting with
+  ;; no extensions: protocols.ss protocol-fresh-def!).
+  {:category :namespace-model
+   :behavior "(defn h [] 6) (defn c [] (h)) (ns-unmap *ns* 'h) (c)"
+   :jvm "6 — c holds the unmapped Var, value and all"
+   :jolt "throws: the unmapped cell is unbound"
+   :check {:expr "(do (defn kd-unmap-h [] 6) (defn kd-unmap-k [] (kd-unmap-h)) (ns-unmap *ns* 'kd-unmap-h) (kd-unmap-k))"
+           :jvm "6"
+           :jolt "throws IllegalStateException"}
+   :note "Found by the #2208 review; same model as jolt-d6dti above."}
   ;; A var read compiled while the var was not dynamic reads its root on the JVM
   ;; (getRawRoot), so .setDynamic and a binding afterwards do not reach it. jolt's
   ;; read honours a binding wherever one is in force.
