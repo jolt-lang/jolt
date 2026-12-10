@@ -1510,9 +1510,10 @@
 ;; has bound. #(*ns* *unchecked-math* *assert* *compiler-options*); a site made
 ;; under the same values as the one before shares that one's vector.
 (define t0-dyn-last #f)
+(define t0-read-ns (hc-var-reader "clojure.core" "*ns*"))
+(define t0-read-assert (hc-var-reader "clojure.core" "*assert*"))
 (define (t0-site-dyn)
-  (let* ((rd (lambda (nm) (guard (e (#t jolt-nil)) (var-deref "clojure.core" nm))))
-         (v (vector (rd "*ns*") (rd "*unchecked-math*") (rd "*assert*") (rd "*compiler-options*")))
+  (let* ((v (vector (t0-read-ns) (hc-read-unchecked-math) (t0-read-assert) (hc-read-compiler-options)))
          (last t0-dyn-last))
     (if (and last
              (eq? (vector-ref last 0) (vector-ref v 0)) (eq? (vector-ref last 1) (vector-ref v 1))

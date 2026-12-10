@@ -54,6 +54,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- **Source loads read the compiler's dynamic vars through their cells.**
+  `*unchecked-math*`, `*allow-unresolved-vars*`, `*compiler-options*`,
+  `*assert*`, `*ns*` and `jolt.host/*invoke-rewrite*` were looked up by name
+  for every node the analyzer and Tier-0 handled. Loading 2000 small `defn`s
+  is about 4% faster, cache-off library loads 2-3%.
+
 - **Sentinel-exception backtracking is about 4x faster.** A `try` whose catch
   only tests `(identical? e SENTINEL)` and rethrows otherwise, the pattern
   `core.match` uses to backtrack, now compiles a `(throw SENTINEL)` written in

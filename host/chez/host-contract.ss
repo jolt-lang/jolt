@@ -108,11 +108,22 @@
 (define (hc-class-value? x) (jclass? x))
 (define (hc-class-value-name x) (jclass-name x))
 
+;; A compile-time read of a dynamic var the host owns: its cell is found once,
+;; on the first read, and each read after is the one compiled code does on a
+;; cell it holds (dyn-binding.ss var-cell-deref) -- binding, set! and root alike.
+;; var-deref looked the cell up by its "ns/name" string on every read, and the
+;; analyzer reads these per node: ~15% of a source load.
+(define (hc-var-reader ns nm)
+  (let ((c #f))
+    (lambda ()
+      (unless c (set! c (jolt-var ns nm)))
+      (var-cell-deref c))))
+
 ;; *unchecked-math* read at compile time: when truthy (a file's (set!
 ;; *unchecked-math* …)), the analyzer rewrites +/-/*/inc/dec to their wrapping
 ;; unchecked-* forms for the rest of that file, like the JVM.
-(define (hc-unchecked-math?)
-  (jolt-truthy? (guard (e (#t #f)) (var-deref "clojure.core" "*unchecked-math*"))))
+(define hc-read-unchecked-math (hc-var-reader "clojure.core" "*unchecked-math*"))
+(define (hc-unchecked-math?) (jolt-truthy? (hc-read-unchecked-math)))
 
 ;; *allow-unresolved-vars* read at compile time — clojure.core's var, the same one
 ;; RT.ALLOW_UNRESOLVED_VARS is on the JVM. Default false: an unqualified symbol
@@ -120,8 +131,8 @@
 ;; var-ref in the compiling namespace instead, so a name that arrives in a later
 ;; eval still works (what nREPL binds it for). Only unqualified symbols consult it,
 ;; like Compiler.resolveIn's else branch.
-(define (hc-allow-unresolved-vars?)
-  (jolt-truthy? (guard (e (#t #f)) (var-deref "clojure.core" "*allow-unresolved-vars*"))))
+(define hc-read-allow-unresolved-vars (hc-var-reader "clojure.core" "*allow-unresolved-vars*"))
+(define (hc-allow-unresolved-vars?) (jolt-truthy? (hc-read-allow-unresolved-vars)))
 
 ;; jolt.host/*invoke-rewrite* read at compile time: a hook over calls through a
 ;; VAR. (f var-ns var-name form) answers a replacement form, or nil to leave the
@@ -132,9 +143,10 @@
 ;; hand-written one. nil (the default) costs one deref per var call analyzed.
 ;; jolt.loader binds it while evaluating a context's source, so `require` and
 ;; its kin carry the loader that owns the code, whoever calls the fn later.
+(define hc-read-invoke-rewrite (hc-var-reader "jolt.host" "*invoke-rewrite*"))
 (define (hc-invoke-rewriter)
-  (let ((f (guard (e (#t #f)) (var-deref "jolt.host" "*invoke-rewrite*"))))
-    (if (or (not f) (jolt-nil? f)) #f f)))
+  (let ((f (hc-read-invoke-rewrite)))
+    (if (or (not f) (jolt-nil? f) (jolt-var-unbound? f)) #f f)))
 
 ;; --- form accessors ---------------------------------------------------------
 (define (hc-char-code x) (char->integer x))  ; native Chez char -> codepoint
@@ -1129,8 +1141,9 @@
 (define hc-form-direct-link (make-thread-parameter #f))
 ;; Does the current thread's *compiler-options* ask for direct linking?
 (define hc-kw-direct-linking (keyword #f "direct-linking"))
+(define hc-read-compiler-options (hc-var-reader "clojure.core" "*compiler-options*"))
 (define (hc-compiler-direct-linking?)
-  (let ((o (guard (e (#t jolt-nil)) (var-deref "clojure.core" "*compiler-options*"))))
+  (let ((o (hc-read-compiler-options)))
     (and (pmap? o) (jolt-truthy? (jolt-get o hc-kw-direct-linking jolt-nil)))))
 (define (hc-inference-enabled? ctx) (or hc-optimize? (hc-form-direct-link)))
 ;; Inline requires direct-link, and that is the WHOLE condition: splicing a defn

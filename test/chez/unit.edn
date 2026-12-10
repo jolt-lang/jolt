@@ -1525,6 +1525,14 @@
   {:suite "ns" :expr "(str (in-ns 'jolt.test-ns-b))" :expected "\"jolt.test-ns-b\""}
   {:suite "ns" :expr "(do (in-ns 'jolt.test-ns-a) (str *ns*))" :expected "\"jolt.test-ns-a\""}
   {:suite "ns" :expr "(do (def nuv 1) (ns-unmap 'user 'nuv) (nil? (resolve 'nuv)))" :expected "true"}
+  ;; The compile-time dynamic vars the analyzer and Tier-0 read are read through
+  ;; their var, so a binding, a set! inside one, and the root all reach the next
+  ;; compile, and nothing outlives the binding.
+  {:suite "compile-dyn-vars" :expr "[(binding [jolt.host/*invoke-rewrite* (fn [ns nm form] (when (= nm \"inc\") (quote (quote rewritten))))] (eval (quote (inc 1)))) (eval (quote (inc 1)))]" :expected "[rewritten 2]"}
+  {:suite "compile-dyn-vars" :expr "[(binding [*unchecked-math* true] ((eval (quote (fn [a] (+ a 1)))) Long/MAX_VALUE)) ((eval (quote (fn [a] (+ a 1)))) Long/MAX_VALUE)]" :expected "[-9223372036854775808 9223372036854775808N]"}
+  {:suite "compile-dyn-vars" :expr "((binding [*unchecked-math* false] (set! *unchecked-math* true) (eval (quote (fn [a] (+ a 1))))) Long/MAX_VALUE)" :expected "-9223372036854775808"}
+  {:suite "compile-dyn-vars" :expr "(do (binding [*assert* false] (eval (quote (defn unit-asrt-off [] (assert false) :ok)))) ((resolve (quote unit-asrt-off))))" :expected ":ok"}
+  {:suite "compile-dyn-vars" :expr "[(fn? (binding [*allow-unresolved-vars* true] (eval (quote (fn [] unit-nowhere-yet))))) (try (eval (quote (fn [] unit-nowhere-yet))) (catch Exception e :unresolved))]" :expected "[true :unresolved]"}
   {:suite "ns" :expr "(do (in-ns 'my.ns) (symbol? 'x))" :expected "true"}
   {:suite "ns" :expr "(str (ns-name *ns*))" :expected "\"user\""}
   {:suite "ns" :expr "(var? (find-var 'clojure.core/map))" :expected "true"}
