@@ -59,6 +59,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `*assert*`, `*ns*` and `jolt.host/*invoke-rewrite*` were looked up by name
   for every node the analyzer and Tier-0 handled. Loading 2000 small `defn`s
   is about 4% faster, cache-off library loads 2-3%.
+- **The analyzer resolves a call's head once.** It asked about the same
+  symbol up to five times in a row, each a walk of the namespace, refer and
+  clojure.core tables by `"ns/name"` string, and `var-private?` interned
+  `:private` on every call. With the change above, source loads are 7-9%
+  faster than 0.8.34.
+- **A refer or a `remove-ns` no longer stops other namespaces' functions from
+  tiering up.** What a name means is tracked per namespace, so changing it in
+  one namespace leaves every other namespace's Tier-0 code eligible to compile.
 
 - **Sentinel-exception backtracking is about 4x faster.** A `try` whose catch
   only tests `(identical? e SENTINEL)` and rethrows otherwise, the pattern
@@ -173,6 +181,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   measures these shapes.
 
 ### Fixed
+
+- **A refer that takes a name over warns, and code compiled before it keeps
+  the old var.** `(refer 'clojure.string :only '[replace])`, a `use`, or an
+  `ns` that `:refer`s a clojure.core name now prints the JVM's `WARNING: …
+  already refers to` (and `REJECTED: …` for a name the namespace interned),
+  and a function compiled against `clojure.core/replace` no longer switches to
+  the new var when Tier-0 recompiles it hot. The same holds across `remove-ns`.
+  A `refer-clojure` that runs after a `:require` maps clojure.core's names
+  back over the referred ones, as on the JVM.
 
 - **A `defn` calls itself through its var, as on the JVM.** `defn` named its
   fn so a self-call went straight to the local, past the var: `with-redefs`

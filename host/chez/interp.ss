@@ -1498,7 +1498,7 @@
   (fields (mutable heat) (mutable state) (mutable proc) (mutable insts) (mutable ninsts)
           (mutable packed) (mutable size)
           file ns def-name renv rdef lbase free-names boxed once? self shared?
-          epoch                         ; jolt-resolve-epoch when the site was made
+          epoch                         ; jolt-resolve-epoch-in ns when the site was made
           dyn                           ; t0-site-dyn when the site was made
           owner)                        ; its fn registry name when it can own
                                         ; protocol sites the specializer counts, else #f
@@ -1761,7 +1761,7 @@
                                     (unbox fbox) ns def-name (t0-intern-renv reenv)
                                     (t0-ir-get reenv t0-kw-def-name*) (t0-ir-get reenv t0-kw-line-base)
                                     free-names boxed once? self (and (fxzero? nc) (not self))
-                                    jolt-resolve-epoch (t0-site-dyn)
+                                    (jolt-resolve-epoch-in ns) (t0-site-dyn)
                                     (and (not self) owner))))
            (jolt-with-mutex t0-tierup-mu
              (set! t0-retained (+ t0-retained size)))
@@ -1772,7 +1772,7 @@
 ;; names has been redefined since (rt.ss jolt-resolve-epoch): a macro, a refer,
 ;; a protocol or a type. Past that it stays on Tier-0.
 (define (t0-tier-faithful? tier)
-  (fx=? (t0-tier-epoch tier) jolt-resolve-epoch))
+  (fx=? (t0-tier-epoch tier) (jolt-resolve-epoch-in (t0-tier-ns tier))))
 
 ;; The source to compile: unpacked, with an escaping own name bound to the
 ;; wrapper in each arity whose params do not shadow it.
@@ -2099,7 +2099,7 @@
                                           (t0-ir-get reenv t0-kw-def-name*)
                                           (t0-ir-get reenv t0-kw-line-base)
                                           (apply jolt-vector (append (car outer) own))
-                                          #f #f #f #f jolt-resolve-epoch (t0-site-dyn)
+                                          #f #f #f #f (jolt-resolve-epoch-in (t0-cctx-ns cctx)) (t0-site-dyn)
                                           #f    ; owner: a loop's code replaces no impl
                                           (list->vector (cdr outer)) base (length own)
                                           (t0-cctx-fn-frame cctx) (t0-cctx-fn-rec cctx))))

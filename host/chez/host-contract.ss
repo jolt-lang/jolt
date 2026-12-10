@@ -17,8 +17,20 @@
 ;; ctx is opaque to the analyzer (only ever threaded to these contract fns); we
 ;; make it a box carrying the compile namespace. The var/ns registry it consults
 ;; is the global var-table (rt.ss).
-(define-record-type chez-actx (fields (mutable cns)) (nongenerative chez-actx-v1))
-(define (make-analyze-ctx ns) (make-chez-actx ns))
+;;
+;; It also remembers the last symbol hc-resolve-cell resolved to a var. The
+;; analyzer asks about a call's head several times in a row (analyze-list*,
+;; macro-symbol, analyze-macro-call, macro-value-fn, deny-macro-value), with
+;; nothing run in between, and each full resolution builds and hashes "ns/name"
+;; strings through the ns, refer and clojure.core tables: ~10% of a source load.
+;; The memo holds only for the same symbol object, compile ns and
+;; jolt-resolve-epoch-in that ns, which moves whenever a name there comes to
+;; resolve elsewhere. It keeps the ns's epoch box, so a hit hashes nothing.
+(define-record-type chez-actx
+  (fields (mutable cns) (mutable memo-sym) (mutable memo-cns) (mutable memo-cell)
+          (mutable memo-epoch) (mutable memo-nsbox))
+  (nongenerative chez-actx-v2))
+(define (make-analyze-ctx ns) (make-chez-actx ns #f #f #f -1 #f))
 
 ;; Interned keywords reused for form tags + resolve-global's result map.
 (define hc-kw-jolt-type (keyword "jolt" "type"))
@@ -320,6 +332,24 @@
 ;; Normalizes the reader's unqualified-ns sentinel (#f / '() / jolt-nil) like
 ;; hc-sym-ns, so an unqualified symbol never looks up a bogus "#f" namespace.
 (define (hc-resolve-cell ctx sym)
+  (if (and (eq? sym (chez-actx-memo-sym ctx))
+           (eq? (chez-actx-cns ctx) (chez-actx-memo-cns ctx))
+           (fx= (fx+ jolt-resolve-epoch (unbox (chez-actx-memo-nsbox ctx)))
+                (chez-actx-memo-epoch ctx)))
+      (chez-actx-memo-cell ctx)
+      (let ((c (hc-resolve-cell* ctx sym))
+            (cns (chez-actx-cns ctx)))
+        ;; not during a build's ordinal walk or the mint's: there visibility is
+        ;; per form (jolt-form-ordinal, hc-mint-unwalked), not per name
+        (when (and c (string? cns) (not hc-mint-unwalked) (not (jolt-form-ordinal)))
+          (let ((b (jolt-ns-epoch-box cns)))
+            (chez-actx-memo-nsbox-set! ctx b)
+            (chez-actx-memo-epoch-set! ctx (fx+ jolt-resolve-epoch (unbox b))))
+          (chez-actx-memo-cns-set! ctx cns)
+          (chez-actx-memo-cell-set! ctx c)
+          (chez-actx-memo-sym-set! ctx sym))
+        c)))
+(define (hc-resolve-cell* ctx sym)
   (let* ((nm (symbol-t-name sym))
          (sns (symbol-t-ns sym))
          (qualified (and sns (not (jolt-nil? sns)) (not (null? sns)) sns)))

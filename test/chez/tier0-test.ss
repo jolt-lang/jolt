@@ -2187,6 +2187,17 @@
               (ok "tier-up: identity is kept" (eq? (ev "(identical? tu-ref tu-fib)") #t))
               (ok "tier-up: class is kept" (equal? (ev "(str (class tu-fib))") cls0))
               (ok "tier-up: compiled answers the same" (equal? (ev "(tu-fib 20)") 6765)))
+            ;; a refer changing what a name means in ONE namespace leaves every
+            ;; other namespace's sites faithful (rt.ss jolt-resolve-epoch-in)
+            (let ((n0 (tiered)))
+              (ev "(create-ns 'tue.a)")
+              (ev "(create-ns 'tue.b)")
+              (jolt-compile-eval "(clojure.core/defn tue-f [x] (clojure.core/+ x 1))" "tue.a")
+              (jolt-compile-eval "(clojure.core/refer 'clojure.string :only '[join])" "tue.b")
+              (jolt-compile-eval "(clojure.core/refer 'clojure.set :only '[join])" "tue.b")
+              (jolt-compile-eval "(clojure.core/dotimes [i 200] (tue-f i))" "tue.a")
+              (ok "tier-up: a refer change in another namespace leaves a site faithful"
+                  (> (tiered) n0)))
             (ev "(defn tu-v [a & r] (+ a (count r)))")
             (ev "(dotimes [_ 100] (apply tu-v 1 [2 3]))")
             (ok "tier-up: variadic fn through apply"
