@@ -96,38 +96,129 @@
            0.0
            (let ((r (/ sm la)))
              (* la (sqrt (+ 1.0 (* r r))))))))))
-;; java.lang.Math.expm1 — Taylor series for |x|<0.5 (where exp(x)-1 cancels badly),
-;; else exp(x)-1. +Inf->+Inf, -Inf->-1.0, NaN->NaN.
+;; java.lang.Math.expm1, fdlibm's s_expm1.c (what StrictMath runs), so it
+;; answers the JVM's bits; the old Taylor series was up to 4 ulps off for
+;; |x| < 0.5. Reduce x = k*ln2 + r (hi - lo, c the rounding of that), take
+;; expm1(r) from a rational approximation, then scale by 2^k. The thresholds are
+;; fdlibm's high-word tests as doubles: 56*ln2 (below it, -1.0), 0.5*ln2 (k=0),
+;; 1.5*ln2 (k=±1), 2^-54 (x itself). +Inf->+Inf, -Inf->-1.0, NaN->NaN, a zero is
+;; itself.
 (define (jolt-math-expm1 x)
-  (let ((ax (abs x)))
+  (let* ((x (if (flonum? x) x (inexact x)))
+         (y (flabs x))
+         (neg (fl< x 0.0)))
     (cond
       ((nan? x) x)
-      ((infinite? x) (if (> x 0.0) x -1.0))
-      ((= x 0.0) x)                     ; expm1(0) = 0 (also ±0.0 passthrough)
-      ((< ax 0.5)
-       (let loop ((term x) (n 2) (acc x))
-         (let* ((nt (* term (/ x n))) (acc2 (+ acc nt)))
-           ;; terminate on a term that adds nothing, or is negligible relative to
-           ;; the accumulator. Guard the threshold with (max 1.0 …) so an acc that
-           ;; rounds toward 0 can't make the bound 0 and spin forever (expm1 0).
-           (if (or (= nt 0.0) (< (abs nt) (* 1e-18 (max 1.0 (abs acc2))))) acc2
-               (loop nt (+ n 1) acc2)))))
-      (else (- (exp x) 1.0)))))
-;; java.lang.Math.log1p — alternating series for |x|<0.3 (where 1+x rounds to 1),
-;; else log(1+x). log1p(-1)->-Inf, log1p(<-1)->NaN, and a zero is itself, so
-;; -0.0 keeps its sign (the series would sum it into 0.0).
+      ((fl= x +inf.0) x)
+      ((fl= x -inf.0) -1.0)
+      ((fl> x 709.782712893384) +inf.0)
+      ((and neg (fl>= y 38.81622314453125)) -1.0)
+      ((fl< y 5.551115123125783e-17) x)
+      (else
+       (let*-values
+           (((k hi lo)
+             (cond
+               ((fl< y 0.3465735912322998) (values 0 x 0.0))
+               ((fl< y 1.0397205352783203)
+                (if neg
+                    (values -1 (fl+ x 6.93147180369123816490e-01) -1.90821492927058770002e-10)
+                    (values 1 (fl- x 6.93147180369123816490e-01) 1.90821492927058770002e-10)))
+               (else
+                (let* ((k (exact (truncate (fl+ (fl* 1.44269504088896338700e+00 x) (if neg -0.5 0.5)))))
+                       (t (inexact k)))
+                  (values k (fl- x (fl* t 6.93147180369123816490e-01))
+                          (fl* t 1.90821492927058770002e-10))))))
+            ((r) (fl- hi lo))
+            ((c) (if (= k 0) 0.0 (fl- (fl- hi r) lo)))
+            ((hfx) (fl* 0.5 r))
+            ((hxs) (fl* r hfx))
+            ((r1) (fl+ 1.0 (fl* hxs (fl+ -3.33333333333331316428e-02
+                    (fl* hxs (fl+ 1.58730158725481460165e-03
+                      (fl* hxs (fl+ -7.93650757867487942473e-05
+                        (fl* hxs (fl+ 4.00821782732936239552e-06
+                          (fl* hxs -2.01099218183624371326e-07)))))))))))
+            ((t) (fl- 3.0 (fl* r1 hfx)))
+            ((e) (fl* hxs (fl/ (fl- r1 t) (fl- 6.0 (fl* r t))))))
+         (if (= k 0)
+             (fl- r (fl- (fl* r e) hxs))
+             (let ((e (fl- (fl- (fl* r (fl- e c)) c) hxs)))
+               (cond
+                 ((= k -1) (fl- (fl* 0.5 (fl- r e)) 0.5))
+                 ((= k 1) (if (fl< r -0.25)
+                              (fl* -2.0 (fl- e (fl+ r 0.5)))
+                              (fl+ 1.0 (fl* 2.0 (fl- r e)))))
+                 ((or (<= k -2) (> k 56))
+                  (let ((y (fl- 1.0 (fl- e r))))
+                    (fl- (if (= k 1024)
+                             (fl* (fl* y 2.0) (inexact (expt 2 1023)))
+                             (fl* y (inexact (expt 2 k))))
+                         1.0)))
+                 ((< k 20)
+                  (fl* (fl- (fl- 1.0 (inexact (expt 2 (- k)))) (fl- e r)) (inexact (expt 2 k))))
+                 (else
+                  (fl* (fl+ (fl- r (fl+ e (inexact (expt 2 (- k))))) 1.0) (inexact (expt 2 k))))))))))))
+;; java.lang.Math.log1p is fdlibm's s_log1p.c (StrictMath.log1p), ported over
+;; the high word like cbrt above so every host answers the JVM's bits. Going
+;; through the host's log did not: bionic's log is an ulp from glibc's and
+;; macOS's, so log1p 0.64 came out one ulp off on Android. Reduce 1+x to
+;; 2^k * (1+f) with sqrt(2)/2 < 1+f < sqrt(2), keep c, the rounding error of
+;; 1+x, then log(1+f) = f - s*(f - R) for s = f/(2+f) and R a polynomial in s^2.
+;; log1p(-1)->-Inf, log1p(<-1)->NaN, +Inf->+Inf, NaN->NaN, and a zero is itself,
+;; so -0.0 keeps its sign.
 (define (jolt-math-log1p x)
-  (cond
-    ((nan? x) x)
-    ((and (flonum? x) (fl= x 0.0)) x)
-    ((= x -1.0) -inf.0)
-    ((< x -1.0) +nan.0)
-    ((< (abs x) 0.3)
-     (let loop ((n 1) (xp x) (acc 0.0) (sign 1))
-       (let* ((term (* sign (/ xp n))) (acc2 (+ acc term)))
-         (if (< (abs term) (* 1e-18 (max 1.0 (abs acc2)))) acc2
-             (loop (+ n 1) (* xp x) acc2 (- sign))))))
-    (else (real-or-nan (log (+ 1.0 x))))))
+  (let* ((x (if (flonum? x) x (inexact x)))
+         (hxu (sa-flonum-hi32 x))
+         (hx (if (>= hxu #x80000000) (- hxu #x100000000) hxu))   ; fdlibm's signed int
+         (ax (bitwise-and hxu #x7fffffff)))
+    (cond
+      ((nan? x) x)
+      ((and (< hx #x3FDA827A) (>= ax #x3ff00000))               ; x <= -1
+       (if (fl= x -1.0) -inf.0 +nan.0))
+      ((and (< hx #x3FDA827A) (< ax #x3e200000))                ; |x| < 2^-29
+       (if (< ax #x3c900000) x (fl- x (fl* (fl* x x) 0.5))))
+      ((>= hx #x7ff00000) (fl+ x x))                            ; +Inf
+      (else
+       (let*-values
+           (((k f c hu)
+             (if (and (< hx #x3FDA827A) (or (> hx 0) (<= hx (- #xbfd2bec3 #x100000000))))
+                 (values 0 x 0.0 1)                             ; -0.2929 < x < 0.41422
+                 (let*-values
+                     (((u c) (if (< hx #x43400000)
+                                 (let* ((u (fl+ 1.0 x))
+                                        (k (- (bitwise-arithmetic-shift-right (sa-flonum-hi32 u) 20) 1023)))
+                                   (values u (fl/ (if (> k 0) (fl- 1.0 (fl- u x)) (fl- x (fl- u 1.0))) u)))
+                                 (values x 0.0)))
+                      ((hu0) (sa-flonum-hi32 u))
+                      ((k) (- (bitwise-arithmetic-shift-right hu0 20) 1023))
+                      ((hu) (bitwise-and hu0 #x000fffff)))
+                   (if (< hu #x6a09e)
+                       (values k (fl- (cbrt-with-hi u (bitwise-ior hu #x3ff00000)) 1.0) c hu)
+                       (values (+ k 1) (fl- (cbrt-with-hi u (bitwise-ior hu #x3fe00000)) 1.0) c
+                               (bitwise-arithmetic-shift-right (- #x00100000 hu) 2))))))
+            ((ln2-hi) 6.93147180369123816490e-01)
+            ((ln2-lo) 1.90821492927058770002e-10)
+            ((dk) (inexact k))
+            ((hfsq) (fl* (fl* 0.5 f) f)))
+         (if (= hu 0)                                           ; |f| < 2^-20
+             (if (fl= f 0.0)
+                 (if (= k 0) 0.0 (fl+ (fl* dk ln2-hi) (fl+ c (fl* dk ln2-lo))))
+                 (let ((r (fl* hfsq (fl- 1.0 (fl* 0.66666666666666666 f)))))
+                   (if (= k 0)
+                       (fl- f r)
+                       (fl- (fl* dk ln2-hi) (fl- (fl- r (fl+ (fl* dk ln2-lo) c)) f)))))
+             (let* ((s (fl/ f (fl+ 2.0 f)))
+                    (z (fl* s s))
+                    (r (fl* z (fl+ 6.666666666666735130e-01
+                               (fl* z (fl+ 3.999999999940941908e-01
+                                (fl* z (fl+ 2.857142874366239149e-01
+                                 (fl* z (fl+ 2.222219843214978396e-01
+                                  (fl* z (fl+ 1.818357216161805012e-01
+                                   (fl* z (fl+ 1.531383769920937332e-01
+                                    (fl* z 1.479819860511658591e-01)))))))))))))))
+               (if (= k 0)
+                   (fl- f (fl- hfsq (fl* s (fl+ hfsq r))))
+                   (fl- (fl* dk ln2-hi)
+                        (fl- (fl- hfsq (fl+ (fl* s (fl+ hfsq r)) (fl+ (fl* dk ln2-lo) c))) f))))))))))
 ;; floor-div/floor-mod take ^long args and return a long. Coerce each operand
 ;; toward zero (Java's ^long cast) so a double like 7.0 becomes 7, then compute
 ;; on exact integers so the result is a long, not a double.

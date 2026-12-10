@@ -476,20 +476,38 @@
 ;; reached only by an unresolved call and fails with jolt-reflect-cast-fail. A
 ;; method that casts INSIDE its body (Keyword.compareTo(Object)) raises the
 ;; checkcast wording whatever the call, with jolt-checkcast-fail.
-(define (jvm-base-class-name? n)
-  (and (fx>? (string-length n) 0)
-       (or (char=? (string-ref n 0) #\[)
-           (and (fx>? (string-length n) 5) (string=? (substring n 0 5) "java.")))))
+;; The module and loader a JDK class lives in (JDK 21), by package: most of
+;; java.* and javax.crypto/net/security are java.base, the rest name their own
+;; module, and java.sql and java.net.http load through the platform loader. A
+;; class outside the JDK is in the unnamed module of the app loader.
+(define jvm-package-modules
+  '(("java.sql." "java.sql" . "platform") ("javax.sql." "java.sql" . "platform")
+    ("java.net.http." "java.net.http" . "platform")
+    ("java.util.logging." "java.logging" . "bootstrap")
+    ("java.util.prefs." "java.prefs" . "bootstrap")
+    ("java.lang.management." "java.management" . "bootstrap")
+    ("java.awt." "java.desktop" . "bootstrap") ("java.beans." "java.desktop" . "bootstrap")
+    ("javax.swing." "java.desktop" . "bootstrap")
+    ("java.rmi." "java.rmi" . "bootstrap") ("javax.naming." "java.naming" . "bootstrap")
+    ("javax.xml." "java.xml" . "bootstrap")
+    ("javax.crypto." "java.base" . "bootstrap") ("javax.net." "java.base" . "bootstrap")
+    ("javax.security." "java.base" . "bootstrap")
+    ("java." "java.base" . "bootstrap") ("[" "java.base" . "bootstrap")))
+(define (jvm-class-module n)
+  (let loop ((ms jvm-package-modules))
+    (cond ((null? ms) "unnamed module of loader 'app'")
+          ((let ((p (caar ms)))
+             (and (fx>? (string-length n) (string-length p))
+                  (string=? (substring n 0 (string-length p)) p)))
+           (string-append "module " (cadar ms) " of loader '" (cddar ms) "'"))
+          (else (loop (cdr ms))))))
 (define (jvm-checkcast-message from to)
-  (let ((fb (jvm-base-class-name? from)) (tb (jvm-base-class-name? to)))
+  (let ((fm (jvm-class-module from)) (tm (jvm-class-module to)))
     (string-append
      "class " from " cannot be cast to class " to " ("
-     (cond ((and fb tb) (string-append from " and " to " are in module java.base of loader 'bootstrap'"))
-           ((and (not fb) (not tb)) (string-append from " and " to " are in unnamed module of loader 'app'"))
-           (else (string-append from (if fb " is in module java.base of loader 'bootstrap'; "
-                                         " is in unnamed module of loader 'app'; ")
-                                to (if tb " is in module java.base of loader 'bootstrap'"
-                                       " is in unnamed module of loader 'app'"))))
+     (if (string=? fm tm)
+         (string-append from " and " to " are in " fm)
+         (string-append from " is in " fm "; " to " is in " tm))
      ")")))
 (define (jolt-cast-class-name x)
   (let ((n (guard (e (#t #f)) (jolt-class-name x)))) (if (string? n) n "java.lang.Object")))
@@ -1294,6 +1312,42 @@
                    (throwable-detail-default name obj)))))
            (else (loop (cdr cs)))))))
 
+;; SQLException.getNextException: the detail vector's fourth slot, nil when
+;; nothing was chained (or the exception has no detail vector).
+(define (sql-exception-next obj)
+  (let ((d (and (jolt-ex-info-record? obj) (jolt-ex-info-record-error-offset obj))))
+    (if (and (vector? d) (fx>= (vector-length d) 4) (vector-ref d 3))
+        (vector-ref d 3)
+        jolt-nil)))
+;; SQLException.setNextException adds ex at the end of the chain, as the JDK
+;; does, after Class.cast's check of its argument (nil passes and chains
+;; nothing). An exception raised without a detail vector gets one, with the
+;; defaults its accessors answered (no SQLState, vendor code 0); an
+;; initCause(nil) mark the slot held moves to throwable-cause-tbl, where
+;; initCause looks for a cause set on a throwable with no room for the mark.
+(define (sql-exception? x)
+  (and (jolt-ex-info-record? x)
+       (exception-isa? (jolt-ex-info-record-class-name x) "java.sql.SQLException")))
+(define (sql-exception-append-next! obj ex)
+  (unless (or (jolt-nil? ex) (sql-exception? ex))
+    (jolt-reflect-cast-fail ex "java.sql.SQLException"))
+  (let loop ((cur obj))
+    (let ((n (sql-exception-next cur)))
+      (if (jolt-nil? n)
+          (let ((d (jolt-ex-info-record-error-offset cur)))
+            (cond ((and (vector? d) (fx>= (vector-length d) 4)) (vector-set! d 3 ex))
+                  ((vector? d)
+                   (let ((v (make-vector 4 jolt-nil)))
+                     (do ((i 0 (fx+ i 1))) ((fx= i (vector-length d))) (vector-set! v i (vector-ref d i)))
+                     (vector-set! v 3 ex)
+                     (jolt-ex-info-record-error-offset-set! cur v)))
+                  (else
+                   (when (eq? d jolt-cause-given-nil)
+                     (jolt-with-mutex throwable-suppressed-mu
+                       (hashtable-set! throwable-cause-tbl cur (list jolt-nil))))
+                   (jolt-ex-info-record-error-offset-set! cur (vector jolt-nil 0 jolt-nil ex)))))
+          (loop n)))))
+
 (define (throwable-method obj name args)
   (cond
     ((or (string=? name "getMessage") (string=? name "getLocalizedMessage"))
@@ -1306,8 +1360,12 @@
      (list (jolt-ex-info-record-data obj)))
     ((and (string=? name "initCause") (pair? args) (null? (cdr args)))
      (list (throwable-init-cause! obj (car args))))
-    ;; java.sql.SQLException chaining — jolt throwables don't chain.
-    ((string=? name "getNextException") (list jolt-nil))
+    ;; java.sql.SQLException chaining: the next exception is the detail
+    ;; vector's fourth slot (host-static-classes.ss make-sql-exc-ctor).
+    ((string=? name "getNextException") (list (sql-exception-next obj)))
+    ((and (string=? name "setNextException") (pair? args) (null? (cdr args)) (sql-exception? obj))
+     (sql-exception-append-next! obj (car args))
+     (list jolt-nil))
     ;; java.text.ParseException.getErrorOffset — the int its ctor stashed.
     ((string=? name "getErrorOffset")
      (list (if (and (jolt-ex-info-record? obj) (fixnum? (jolt-ex-info-record-error-offset obj)))
@@ -1388,6 +1446,9 @@
 (register-method-params! "java.lang.Throwable" "addSuppressed" '("java.lang.Throwable"))
 (register-method-params! "java.lang.Throwable" "initCause" '("java.lang.Throwable") "java.lang.Throwable")
 (register-method-params! "java.lang.Object" "toString" '() "java.lang.String")
+;; SQLException
+(register-method-params! "java.sql.SQLException" "setNextException" '("java.sql.SQLException"))
+(register-method-params! "java.sql.SQLException" "getNextException" '() "java.sql.SQLException")
 ;; StringBuilder/StringBuffer append, every overload JDK 21 has, so a call the
 ;; JVM compiler finds ambiguous ((.append sb (byte 97)) fits int and long) is
 ;; refused here too

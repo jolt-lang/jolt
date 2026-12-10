@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`ProcessHandle.parent` and `ProcessHandle.info`.** `(.parent
+  (ProcessHandle/current))` answers an `Optional` of the parent's handle, empty
+  when the parent is unknown or gone, and `(.info h)` a `ProcessHandle$Info`
+  whose `startInstant`, `command`, `arguments`, `commandLine`, `user` and
+  `totalCpuDuration` are each an `Optional`, empty when the OS won't say. The
+  start instant has the JVM's millisecond resolution, where `ps` gives whole
+  seconds. Read from libproc and `sysctl` on macOS and from `/proc` on Linux;
+  other hosts answer empty. Handles from `Process.toHandle` get the same
+  methods.
+
+- **`java.util.HexFormat`.** `of`, `ofDelimiter`, the `with*` builders and
+  their accessors, `formatHex` (whole array, a range, or into an Appendable),
+  `parseHex` (from a CharSequence, a range or a char array), `toHexDigits`,
+  `fromHexDigits`, `fromHexDigitsToLong`, `isHexDigit` and `fromHexDigit`, with
+  the JDK's exceptions and messages. jolt integers carry no byte, short or int
+  width, so `toHexDigits` of any number takes the long overload and gives 16
+  digits; `(.toHexDigits f x 2)` asks for fewer. The shim loads on first use.
+
+- **`java.util.concurrent.ThreadLocalRandom`.** `current` answers one shared
+  instance whose draws come from the calling thread's own SplitMix64 state.
+  It has `nextInt`, `nextLong` and `nextDouble` with no bound, a bound, or an
+  origin and bound, plus `nextFloat`, `nextGaussian`, `nextBoolean`,
+  `nextBytes` and the `ints`, `longs` and `doubles` streams. Bounded longs are
+  drawn in exact integers, so a range past 2^53 is exact. Bad bounds throw the
+  JDK's IllegalArgumentException, and `setSeed` is
+  UnsupportedOperationException.
+
 ### Changed
 
 - **The browser bundle boots faster.** Gambit's JavaScript backend scans every
@@ -24,6 +53,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Hash values are unchanged.
 
 ### Performance
+
+- **Sentinel-exception backtracking is about 4x faster.** A `try` whose catch
+  only tests `(identical? e SENTINEL)` and rethrows otherwise, the pattern
+  `core.match` uses to backtrack, now compiles a `(throw SENTINEL)` written in
+  its own body to a direct jump to the handler, skipping the backtrace capture
+  and catch dispatch of a full throw. Throws from called functions, lazy seqs
+  and closures still go through the ordinary catch.
 
 - **An `instance?` miss stays cheap once a library registers an instance
   check.** Loading `jolt.socket`, `jolt.time` or core.async registers a library
@@ -68,19 +104,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is a hit. This covers a fresh checkout, a CI job and every consumer of an
   edited macro namespace. `JOLT_AOT_TWO_STAGE=0` publishes on the first miss
   (#2167).
-
-- **Lazy fn loading is available as an opt-in.** With `JOLT_LAZY_FN=1`, an
-  eligible ordinary top-level `defn` still receives full IR analysis as it
-  loads, but defers optimization passes and Tier-0 closure construction until
-  its first call. Load-time-value/`reify` bodies, unsupported Tier-0 bodies,
-  whole-program builds, and emitting AOT passes stay eager; a two-stage first
-  miss is the only lazy cache path. The default remains eager, and
-  `JOLT_LAZY_FN=0` is an explicit eager escape hatch. This is opt-in because
-  the retained full-IR representation measured 22.516 MiB per 2,000 uncalled
-  generated functions, with 44/73 µs median first calls on the
-  load-string/REPL paths. The experiment's Phase 0-only timers and host API
-  have been removed; the small lazy-created/materialized Tier-0 counters stay
-  available for diagnostics (#2167).
 
 - **Hot code loaded from source runs compiled.** A namespace the AOT cache
   misses runs on Tier-0, the closure interpreter; a fn that gets hot there is
@@ -144,6 +167,74 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   measures these shapes.
 
 ### Fixed
+
+- **`SQLException` chains.** `setNextException` appends at the end of the
+  chain and `getNextException` reads it back, as on the JDK. `getNextException`
+  always answered nil and `setNextException` was missing, so code that walks a
+  driver error's chain (a lost connection with the lock error behind it) saw
+  only the first link. An argument that is not a `SQLException` is refused
+  with the JVM's `ClassCastException`.
+
+- **A checkcast message names the class's real JDK module.** Every `java.*`
+  class was said to be in `java.base`; `java.sql.SQLException` is in module
+  `java.sql` of loader `'platform'`, `java.util.logging` classes in
+  `java.logging`, and so on.
+
+- **Constructor and instance-method arguments evaluate left to right in
+  compiled code.** `(UUID. (.getLong in) (.getLong in))`, `(Rec. a b)` and
+  `(.put m (f) (g))` ran their arguments right to left once compiled (Chez's
+  operand order at optimize-level 3), so the two reads above swapped halves.
+  Tier-0 already had the JVM's order. A hinted argument is still cast right
+  after it is evaluated.
+
+- **Threads draw their own `rand` streams.** A thread started after its parent
+  had called `rand`, `rand-int` or `Math/random` inherited the parent's
+  generator state and never reseeded, so every such thread drew the same
+  values. Each thread now seeds on its first draw.
+
+- **`java.util.Random` has `nextGaussian` and `setSeed`.** Both threw "No
+  matching method". `nextGaussian` is the JDK's polar method, caching the
+  second value of each pair, so a seeded Random consumes the same draws as on
+  the JVM; its last digit follows the platform's `log`. `setSeed` reseeds and
+  drops the cached gaussian.
+
+- **`(.findInternedVar ns sym)` answers.** It threw "No matching method".
+  It now returns the var the namespace interns under the symbol, a declared
+  one included, and nil for a referred var, a class or a qualified symbol, as
+  on the JVM.
+
+- **`(String. int[] offset count)` builds a string from code points.** It
+  rendered the array as `"[I@…"`. It now takes the code points in the range,
+  throws IllegalArgumentException naming an element outside 0..0x10FFFF and
+  StringIndexOutOfBoundsException for a bad range, as the JDK does. A
+  surrogate pair in the array joins into its code point and a lone surrogate
+  is U+FFFD, as in the other string joiners. An int array with no range is no
+  constructor match, since the JDK has no such overload.
+
+- **core.async has upstream's `Channel` protocol.**
+  `clojure.core.async.impl.protocols` now defines `Channel` (`close!`,
+  `closed?`), `Buffer`, `UnblockingBuffer` and `add!`, and every channel
+  (timeout and promise channels included) satisfies `Channel`, so
+  `(impl/closed? ch)` works without reaching into the runtime. `closed?` is a
+  field read and stays true while a closed channel still holds buffered
+  values. `async/close!` on anything that is not a native channel goes through
+  `impl/close!`, as on the JVM, so a `Channel` of your own closes the same
+  way. `clojure.core.async.impl.channels` loads and carries `chan`. A protocol
+  call on a channel (`closed?`, `take!`, `put!`) now finds the channel's
+  class tags first instead of at the end of the host-type chain, about 50 ns
+  a call down from about 270 ns.
+
+- **`Math/log1p` gives the JVM's bits on every platform.** It went through the
+  host's `log`, which on Android (bionic) is an ulp from glibc's and macOS's,
+  so `(Math/log1p 0.64)` came out one ulp off there. It is now fdlibm's
+  `log1p`, the code `StrictMath` runs, and matches it on 50k random inputs.
+
+- **Dependency downloads find Git for Windows' OpenSSL 4.** Git for Windows
+  2.56.1(2) ships `libcrypto-4-x64.dll` and `libssl-4-x64.dll`, and jolt only
+  looked for OpenSSL 3 and 1.1 names, so its HTTPS transport skipped Git's
+  directory and loaded whatever OpenSSL was first on `PATH`, if any. OpenSSL
+  4's names are now tried on every platform (`.so.4` on Linux, `.4.dylib` and
+  Homebrew's `openssl@4` on macOS).
 
 - **`defmacro` returns its var, `require :verbose` writes what the JVM writes,
   and a future's `pop-thread-bindings` without a push throws** (#2173).

@@ -4,8 +4,8 @@
   in-memory BIOs over the system OpenSSL via jolt.ffi, so no raw fd reaches
   OpenSSL. libcrypto then libssl lazy-load on first use, from an ordered
   candidate list: a JOLT_OPENSSL_LIBDIR directory first when set, then on
-  macOS the Homebrew paths, on Windows the OpenSSL 3 that Git for Windows
-  ships (Git/mingw64/bin, tried BEFORE the bare DLL names so a PATH that
+  macOS the Homebrew paths, on Windows the OpenSSL that Git for Windows
+  ships (3, or 4 from 2.56.1(2); Git/ucrt64/bin or Git/mingw64/bin, tried BEFORE the bare DLL names so a PATH that
   happens to hold some other libcrypto does not decide), then the bare
   sonames the OS loader searches. fetch returns true on a 2xx, false on any
   failure, so jolt.deps falls through to the next repo. HTTPS only; the server
@@ -26,35 +26,49 @@
 ;; (an uncatchable SIGABRT, not a Scheme error) — so only explicit real-OpenSSL
 ;; paths are tried; the bare "libcrypto.dylib" name is deliberately NOT a
 ;; candidate. If none of these exist, fetch fails gracefully.
-(def ^:private crypto-names
-  (cond
-    macos?   ["libcrypto.3.dylib" "libcrypto.dylib"]
-    windows? ["libcrypto-3-x64.dll" "libcrypto-3.dll" "libcrypto-1_1-x64.dll"]
-    :else    ["libcrypto.so.3" "libcrypto.so.1.1" "libcrypto.so"]))
+;;
+;; Per OS, pure so the gate can pin every platform's list from any one. libssl's
+;; list pairs libcrypto's entry for entry, so the two load from the same release.
+(defn- crypto-names-for [os]
+  (case os
+    :macos   ["libcrypto.3.dylib" "libcrypto.4.dylib" "libcrypto.dylib"]
+    :windows ["libcrypto-3-x64.dll" "libcrypto-4-x64.dll" "libcrypto-3.dll" "libcrypto-4.dll"
+              "libcrypto-1_1-x64.dll"]
+    ["libcrypto.so.3" "libcrypto.so.4" "libcrypto.so.1.1" "libcrypto.so"]))
 
-(def ^:private ssl-names
-  (cond
-    macos?   ["libssl.3.dylib" "libssl.dylib"]
-    windows? ["libssl-3-x64.dll" "libssl-3.dll" "libssl-1_1-x64.dll"]
-    :else    ["libssl.so.3" "libssl.so.1.1" "libssl.so"]))
+(defn- ssl-names-for [os]
+  (case os
+    :macos   ["libssl.3.dylib" "libssl.4.dylib" "libssl.dylib"]
+    :windows ["libssl-3-x64.dll" "libssl-4-x64.dll" "libssl-3.dll" "libssl-4.dll"
+              "libssl-1_1-x64.dll"]
+    ["libssl.so.3" "libssl.so.4" "libssl.so.1.1" "libssl.so"]))
+
+(def ^:private host-os (cond macos? :macos windows? :windows :else :posix))
+(def ^:private crypto-names (crypto-names-for host-os))
+(def ^:private ssl-names (ssl-names-for host-os))
 
 ;; Everywhere but macOS the bare names double as the system candidates (the
 ;; dynamic loader owns the search); macOS gets the explicit real-OpenSSL paths.
 (def ^:private crypto-candidates
   (if macos?
     ["/opt/homebrew/opt/openssl@3/lib/libcrypto.dylib"
+     "/opt/homebrew/opt/openssl@4/lib/libcrypto.dylib"
      "/opt/homebrew/lib/libcrypto.dylib"
-     "/usr/local/opt/openssl@3/lib/libcrypto.dylib"]
+     "/usr/local/opt/openssl@3/lib/libcrypto.dylib"
+     "/usr/local/opt/openssl@4/lib/libcrypto.dylib"]
     crypto-names))
 
 (def ^:private ssl-candidates
   (if macos?
     ["/opt/homebrew/opt/openssl@3/lib/libssl.dylib"
+     "/opt/homebrew/opt/openssl@4/lib/libssl.dylib"
      "/opt/homebrew/lib/libssl.dylib"
-     "/usr/local/opt/openssl@3/lib/libssl.dylib"]
+     "/usr/local/opt/openssl@3/lib/libssl.dylib"
+     "/usr/local/opt/openssl@4/lib/libssl.dylib"]
     ssl-names))
 
-;; Windows has no OpenSSL of its own, but Git for Windows ships OpenSSL 3: under
+;; Windows has no OpenSSL of its own, but Git for Windows ships OpenSSL (3, and 4
+;; from 2.56.1(2), whose DLLs are libcrypto-4-x64.dll and libssl-4-x64.dll): under
 ;; ucrt64/bin from 2.56 (its MINGW64 -> UCRT64 move left no mingw64 directory),
 ;; under mingw64/bin before that. Both are tried, the current layout first, in
 ;; the machine-wide install under ProgramFiles (ProgramW6432 is the same

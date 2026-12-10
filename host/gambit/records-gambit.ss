@@ -3671,6 +3671,18 @@
          (string=? method-name "getName"))
      (jolt-symbol #f (jns-name obj)))
     ((string=? method-name "toString") (jns-name obj))
+    ((and (string=? method-name "findInternedVar")
+          (pair? rest)
+          (null? (cdr rest)))
+     (let* ((sym (car rest))
+            (c (and (symbol-t? sym)
+                    (not (symbol-t-ns sym))
+                    (var-cell-lookup (jns-name obj) (symbol-t-name sym)))))
+       (if (and c
+                (var-cell-defined? c)
+                (not (ns-cell-class-mapping? c)))
+           c
+           jolt-nil)))
     (else (dispatch-miss obj method-name rest))))
 
 (define (rd-var-method obj method-name rest)

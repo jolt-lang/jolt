@@ -21,6 +21,8 @@
 (def lib-candidates   (var jolt.mvn-http/lib-candidates))
 (def windows-libdirs  (var jolt.mvn-http/windows-openssl-libdirs-for))
 (def openssl-libdirs  (var jolt.mvn-http/openssl-libdirs-for))
+(def crypto-names-for (var jolt.mvn-http/crypto-names-for))
+(def ssl-names-for    (var jolt.mvn-http/ssl-names-for))
 (def transport-error  (var jolt.mvn-http/transport-load-error))
 (def connect-error-message (var jolt.mvn-http/connect-error-message))
 (def max-attempts     @(var jolt.mvn-http/max-attempts))
@@ -125,6 +127,29 @@
   (ok= ["/a/x" "/a/y" "/b/x" "/b/y" "z"]
        (lib-candidates ["/a" "/b"] ["x" "y"] ["z"])
        "lib-candidates: directory-major, so libcrypto and libssl come from one install")
+  ;; Git for Windows 2.56.1(2) moved to OpenSSL 4, whose DLLs are -4-x64: with
+  ;; only -3 names the Git directory matched nothing and a bare-name load took
+  ;; whatever OpenSSL the PATH had (the windows-latest image of 2026-12-07).
+  (ok= "C:\\Program Files\\Git\\ucrt64\\bin\\libcrypto-4-x64.dll"
+       (some #(when (str/ends-with? % "libcrypto-4-x64.dll") %)
+             (lib-candidates (windows-libdirs "C:\\Program Files" "" "")
+                             (crypto-names-for :windows) []))
+       "names: OpenSSL 4's libcrypto is tried in the Git for Windows directory")
+  (ok= true
+       (boolean (some #{"libssl-4-x64.dll"} (ssl-names-for :windows)))
+       "names: OpenSSL 4's libssl on Windows")
+  (ok= [true true true]
+       (mapv (fn [os] (boolean (some #(str/includes? % "4") (crypto-names-for os))))
+             [:windows :macos :posix])
+       "names: every platform tries OpenSSL 4")
+  ;; libssl must load from the release libcrypto did: the lists pair up entry
+  ;; for entry, the same version in the same place.
+  (ok= true
+       (every? (fn [os]
+                 (= (map #(str/replace % "crypto" "") (crypto-names-for os))
+                    (map #(str/replace % "ssl" "") (ssl-names-for os))))
+               [:windows :macos :posix])
+       "names: libcrypto and libssl lists pair up on every platform")
   (ok= true
        (try (lib-candidates "/nix/lib" ["x"] ["z"]) false (catch :default _ true))
        "lib-candidates: a directory STRING is refused, not walked character by character")

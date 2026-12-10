@@ -3641,6 +3641,13 @@
 ;; clock (as the JVM does) mixed with pid and thread id so two threads starting
 ;; inside the same nanosecond still diverge, and a counter so that even a
 ;; coarse clock cannot hand out one seed twice.
+;;
+;; The flag holds the id of the thread that seeded, not #t: a forked thread
+;; inherits a thread parameter's value AND Chez copies the parent's random state
+;; into it, so a #t flag made every thread forked after its parent drew replay
+;; the parent's stream from the same point, all of them alike. A thread id is
+;; unique among live threads, and the parent is alive while it forks, so an
+;; inherited id never names the child.
 (define random-seeded? (make-thread-parameter #f))
 (define random-seed-counter 0)
 (define random-seed-mutex (make-mutex))
@@ -3657,11 +3664,11 @@
                            (* 2246822519 n))))
     ;; random-seed's domain is 1 .. 2^32-1
     (random-seed (+ 1 (modulo mix 4294967294)))
-    (random-seeded? #t)))
+    (random-seeded? (get-thread-id))))
 
 ;; Every jolt-level draw goes through this, never `random` directly.
 (define (jolt-random n)
-  (unless (random-seeded?) (seed-random!))
+  (unless (eqv? (random-seeded?) (get-thread-id)) (seed-random!))
   (random n))
 
 ;; --- OS entropy ---------------------------------------------------------------
@@ -3895,6 +3902,17 @@
 ;; caught value travels back in a record of its own type, which the body can
 ;; never return.
 (define-record-type jolt-caught (fields val) (nongenerative jolt-caught-v1) (sealed #t))
+;; Fast lexical sentinel-throw lowering (backend_scheme/sentinel.clj).
+;; jolt-lex-bt is a private pair a lexical sentinel throw hands to an enclosing
+;; try's call/1cc escape continuation; jolt-sentinel-exception? checks the fast
+;; path for `(catch Exception ...)` without full instance? dispatch.
+(define jolt-lex-bt (list 'jolt-lex-bt))
+(define (jolt-sentinel-exception? v)
+  (and (jolt-ex-info-record? v)
+       (let ((cn (jolt-ex-info-record-class-name v)))
+         (or (equal? cn "java.lang.Exception")
+             (eq? cn jolt-ex-info-class-name)
+             (exception-isa? cn "java.lang.Exception")))))
 ;; (jolt-guard-body k body): BODY run with a handler installed that escapes to
 ;; the one-shot continuation K with the raised value in a jolt-caught; BODY's
 ;; value otherwise. The back end writes the rest around it -- (call/1cc (lambda
@@ -3942,7 +3960,7 @@
 ;; (fibers.ss), an escape still runs AFTER, and a resume still rewinds through
 ;; IN. IN is not called on entry: a finally's is the marker, which does nothing.
 ;; AFTER is the emitted cleanup thunk; the back end masks both edges around this
-;; form with the counted-lock depth, as it masked dynamic-wind's (emit-try).
+;; form with the counted-lock depth, as it masked dynamic-wind's (sentinel.clj emit-standard-try).
 ;; The push and the pop are procedures for the compile-time reason jolt-guard-body
 ;; gives.
 (define (jolt-wind-enter! in after)
@@ -4445,6 +4463,7 @@
 ;; collections, over the jx registry jutil-views.ss keeps.
 (lazy-load "host/chez/java/jutil-concurrent.ss")
 (lazy-load "host/chez/java/array-deque.ss")        ; java.util.ArrayDeque, a ring buffer
+(lazy-load "host/chez/java/hex-format.ss")         ; java.util.HexFormat
 
 ;; java.io byte/char streams (FileInputStream/…/ByteArrayOutputStream/Buffered*)
 ;; over Chez ports. After io.ss (extends its slurp/__close/reader-jhost?) and

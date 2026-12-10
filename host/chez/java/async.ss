@@ -1655,7 +1655,13 @@
 (cca-def! "sliding-buffer" jolt-async-sliding-buffer)
 (cca-def! "__promise-buffer" (lambda () (make-async-buffer 1 'promise)))
 (cca-def! "unblocking-buffer?" jolt-async-unblocking-buffer?)
-(cca-def! "close!" jolt-async-close!)
+;; close! on anything but a native channel goes through impl.protocols/close!,
+;; as upstream's async/close! does, so a Channel of your own closes the same way.
+(cca-def! "close!" (lambda (ch)
+  (if (async-chan? ch) (jolt-async-close! ch)
+      (jolt-invoke (var-deref "clojure.core.async.impl.protocols" "close!") ch))))
+(cca-def! "__chan-close!" jolt-async-close!)
+(cca-def! "__chan-closed?" (lambda (ch) (async-chan-closed? ch)))
 (cca-def! "<!" jolt-async-take)   (cca-def! "<!!" jolt-async-take!!)
 (cca-def! ">!" jolt-async-give)   (cca-def! ">!!" jolt-async-give!!)
 (cca-def! "timeout" jolt-async-timeout)
@@ -1727,3 +1733,25 @@
 (register-str-render! async-chan?
   (lambda (x) (string-append "clojure.core.async.impl.channels.ManyToManyChannel@"
                              (jolt-identity-hex x))))
+
+;; Protocol dispatch on a channel (impl.protocols ReadPort/WritePort/Channel are
+;; extended to ManyToManyChannel) reads value-host-tags, whose generic chain only
+;; reaches a channel at its class-name fallback: ~235ns a call, more than the
+;; closed? read it dispatches to. A channel answers first here, with the tags the
+;; fallback would give, kept until the class graph changes.
+(define ac-mmc-class "clojure.core.async.impl.channels.ManyToManyChannel")
+;; One pair, (epoch . tags), so a reader on another thread never pairs one
+;; epoch with another's tags.
+(define ac-mmc-tags (cons -1 '()))
+(define %ac-value-host-tags value-host-tags)
+(set! value-host-tags
+  (lambda (obj)
+    (if (async-chan? obj)
+        (let ((c ac-mmc-tags))
+          (if (fx= (car c) jch-graph-epoch)
+              (cdr c)
+              (let* ((e jch-graph-epoch)
+                     (ts (if (jch-known-exact? ac-mmc-class) (jch-tags ac-mmc-class) '("Object"))))
+                (set! ac-mmc-tags (cons e ts))
+                ts)))
+        (%ac-value-host-tags obj))))
