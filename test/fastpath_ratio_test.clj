@@ -145,6 +145,14 @@
 ;;                      vectors, and a small map keyed on records scans with =.
 ;;                      The reference is = on two equal vectors (6.8 -> 1.36).
 ;;
+;;   record-hash        hash of a fresh record mixed every entry's key and value
+;;                      hash per call, outside fixnums; the reference is the same
+;;                      sixteen keys and values hashed as a fresh vector.
+;;
+;;   apply-fixed        (apply f v) walked v as a seq and consed an argument
+;;   apply-variadic     list before calling f; a variadic got a copy as its rest.
+;;                      The references spread v by hand, and fold it with reduce.
+;;
 ;;   record-count       a plain defrecord (one declaring none of the collection
 ;;   record-contains    methods) against the array map holding the same three
 ;;   record-reduce-kv   entries. Every one of these walked the host's whole arm
@@ -648,6 +656,11 @@
 (def ^:private eq-rec-b (->EqRec 7))
 (def ^:private eq-vec-a [7])
 (def ^:private eq-vec-b [7])
+;; an eight-field record built fresh for each hash (a record keeps its hash once
+;; asked), and a fixed-arity fn and a vector of its arguments for the apply arms
+(defrecord HashRec [a b c d e f g h])
+(defn- apply-f8 [a b c d e f g h] a)
+(def ^:private apply-args [1 2 3 4 5 6 7 8])
 ;; a plain record and the map holding the same entries, for the record-* arms
 (defrecord PlainRec [x y z])
 (def ^:private plain-rec (->PlainRec 1 2 3))
@@ -884,6 +897,28 @@
   (judge! "record-eq"
           #(dotimes [_ dispatch-n] (= eq-vec-a eq-vec-b))
           #(dotimes [_ dispatch-n] (= eq-rec-a eq-rec-b))
+          2.5)
+
+  ;; Hashing a fresh record costs about what hashing a fresh vector of its keys
+  ;; and values does. 0.92 (macOS arm64), and 1.73 before a record type kept
+  ;; the key half of each entry's hash and the mix stayed in fixnums (v0.8.34).
+  (judge! "record-hash"
+          #(dotimes [i 20000] (hash [:a i :b 2 :c 3 :d 4 :e 5 :f 6 :g 7 :h 8]))
+          #(dotimes [i 20000] (hash (->HashRec i 2 3 4 5 6 7 8)))
+          1.3)
+  ;; (apply f v) of a fixed-arity f costs about what spreading v by hand does.
+  ;; 1.6, and 5.1 when apply walked v as a seq and built an argument list.
+  (judge! "apply-fixed"
+          #(dotimes [_ dispatch-n]
+             (let [v apply-args]
+               (apply-f8 (nth v 0) (nth v 1) (nth v 2) (nth v 3) (nth v 4) (nth v 5) (nth v 6) (nth v 7))))
+          #(dotimes [_ dispatch-n] (apply apply-f8 apply-args))
+          2.8)
+  ;; (apply + v) costs about what (reduce + v) does: a variadic gets v's seq as
+  ;; its rest, as RestFn.applyTo hands it. 1.5, and 4.0 with a copied list.
+  (judge! "apply-variadic"
+          #(dotimes [_ dispatch-n] (reduce + apply-args))
+          #(dotimes [_ dispatch-n] (apply + apply-args))
           2.5)
 
   ;; The core collection ops on a plain record cost about what they cost on the

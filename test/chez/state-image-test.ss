@@ -1930,6 +1930,77 @@
       "  [(meta (:w g)) (= (:w g) w) (:i (:w g)) (= (:v g) v) (:f32 (:v g)) (:z (:v g))"
       "   (identical? (:w g) (first (:shared g))) (= (hash (:v g)) (hash v))])")
     "[{:m :w9} true 9 true 32 1 true true]")
+;; Format 19 fixture, written by this format's own build (ns imgwide: W9 with
+;; meta, shared twice; W24 with an extension key; W33 past the fixed-arity
+;; bound; a 12-field deftype); permanent. A later change to the wide layout
+;; that keeps the chez-jrecw<N>-v1 uids fails to read it: the gate process
+;; already made those types, and fasl refuses a different type under a uid.
+(ok "format 19 wide fixture present" (file-exists? "test/chez/fixtures/image-format19-wide.image"))
+(is "format 19 fixture: wide records and types restore inline"
+    (string-append "(let [g (jolt.host/image-read \"test/chez/fixtures/image-format19-wide.image\")]"
+                   " [(meta (:w9 g)) (:i (:w9 g)) (identical? (:w9 g) (first (:shared g))) (:i (assoc (:w9 g) :a 0))"
+                   "  (:x (:w24 g)) (:z (:w24 g)) (count (:w24 g)) (:f32 (:w33 g)) (count (:w33 g))"
+                   "  (hash (:w24 g)) (hash (:w33 g)) (hash (:w9 g)) (.-l (:t12 g))"
+                   "  (pr-str (:w9 g))])")
+    "[{:m :w9} 9 true 9 23 1 25 32 33 858827425 -1545979265 736024035 11 #imgwide.W9{:a 1, :b 2, :c 3, :d 4, :e 5, :f 6, :g 7, :h 8, :i 9}]")
+;; ...and in a process that never made those record types. Reading the image
+;; makes each chez-jrecw<N>-v1 type from the fasl; a defrecord run afterwards
+;; asks for the same uid and must get a type its restored instances belong to.
+;; The probe defines the 24-field type BEFORE reading (the type exists, the fasl
+;; must match it) and the others AFTER (the fasl made it, the defrecord must
+;; match that), then compares restored instances against fresh ones.
+(ev "(defrecord ImgFW9 [a b c d e f g h i])")
+(ev "(defrecord ImgFW24 [a b c d e f g h i j k l m n o p q r s t u v w x])")
+(ev "(defrecord ImgFW33 [f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22 f23 f24 f25 f26 f27 f28 f29 f30 f31 f32])")
+(ev "(deftype ImgFT12 [a b c d e f g h i j k l])")
+(let* ((img (string-append tmp ".fresh"))
+       (probe (string-append tmp ".fresh-probe.ss"))
+       (out (string-append tmp ".fresh-out.txt"))
+       (chez-bin (or (getenv "JOLT_CHEZ") "chez"))
+       (w24-hash
+         (ev (string-append
+               "(let [w9 (with-meta (->ImgFW9 1 2 3 4 5 6 7 8 9) {:m :w9})"
+               "      w24 (assoc (apply ->ImgFW24 (range 24)) :z 1)]"
+               "  (jolt.host/image-write! \"" img "\" {:w9 w9 :w24 w24 :w33 (apply ->ImgFW33 (range 33))"
+               "                                       :t12 (ImgFT12. 0 1 2 3 4 5 6 7 8 9 10 11) :shared [w9 w9]})"
+               "  (hash w24))"))))
+  (call-with-output-file probe
+    (lambda (p)
+      (for-each (lambda (form) (write form p) (newline p))
+        `((import (chezscheme))
+          (load "host/chez/gate-boot.ss")
+          (define (ev s) (jolt-final-str (jolt-compile-eval (string-append "(do " s ")") "user")))
+          (ev "(defrecord ImgFW24 [a b c d e f g h i j k l m n o p q r s t u v w x])")
+          (display
+            (ev ,(string-append
+                   "(def g (jolt.host/image-read \"" img "\"))"
+                   "[(record? (:w9 g)) (:i (:w9 g)) (meta (:w9 g)) (identical? (:w9 g) (first (:shared g)))"
+                   " (:i (assoc (:w9 g) :a 0)) (:f32 (:w33 g)) (count (:w33 g))"
+                   " (= (:w24 g) (assoc (apply ->ImgFW24 (range 24)) :z 1)) (instance? ImgFW24 (:w24 g))"
+                   " (= (hash (:w24 g)) " w24-hash ") (:x (assoc (:w24 g) :a 9))]")))
+          (newline)
+          (ev "(defrecord ImgFW9 [a b c d e f g h i])")
+          (ev "(defrecord ImgFW33 [f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22 f23 f24 f25 f26 f27 f28 f29 f30 f31 f32])")
+          (ev "(deftype ImgFT12 [a b c d e f g h i j k l])")
+          (display
+            (ev ,(string-append
+                   "[(= (:w9 g) (->ImgFW9 1 2 3 4 5 6 7 8 9)) (= (->ImgFW9 1 2 3 4 5 6 7 8 9) (:w9 g))"
+                   " (instance? ImgFW9 (:w9 g)) (= (:w33 g) (apply ->ImgFW33 (range 33)))"
+                   " (= (hash (:w33 g)) (hash (apply ->ImgFW33 (range 33)))) (instance? ImgFW33 (:w33 g))"
+                   " (.-l ^ImgFT12 (:t12 g)) (instance? ImgFT12 (:t12 g)) (.-l (ImgFT12. 0 1 2 3 4 5 6 7 8 9 10 11))"
+                   " (pr-str (->ImgFW9 1 2 3 4 5 6 7 8 9))]")))
+          (newline))))
+    'replace)
+  (let* ((rc (system (string-append chez-bin " --script " probe " > " out " 2>&1")))
+         (got (read-file-string out))
+         (pass (and (fx=? rc 0)
+                    (string=? got
+                              (string-append
+                                "[true 9 {:m :w9} true 9 32 33 true true true 23]\n"
+                                "[true true true true true true 11 true 11 #user.ImgFW9{:a 1, :b 2, :c 3, :d 4, :e 5, :f 6, :g 7, :h 8, :i 9}]\n")))))
+    (ok "fresh process: wide records restore, then match types defined before and after the read" pass)
+    (unless pass (printf "  fresh-process probe rc ~a:\n~a" rc got))
+    (for-each (lambda (f) (when (file-exists? f) (delete-file f))) (list img probe out))))
 
 ;; --- closures Tier-0 made -------------------------------------------------------
 ;; A Tier-0 closure has no code name to look its literal up by; it answers its
