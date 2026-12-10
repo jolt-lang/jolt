@@ -484,7 +484,7 @@
         named (form-sym? (nth items 1))
         ;; a defn's fn: its name labels the class and trace frames only, and a
         ;; self-call goes through defn-var, as the reference's unnamed fn's does
-        [fn-name defn-var self] (fn-name+defn-var (compile-ns ctx) items named)
+        [fn-name defn-var self] (fn-name+defn-var (compile-ns ctx) items named (:def-dynamic? env))
         rest-items (if named (drop 2 items) (drop 1 items))
         env (fn-objx-env ctx form items env named fn-name rest-items)
         fn-class (:fn-class env)
@@ -731,7 +731,7 @@
             node-meta (if has-doc (assoc base-meta :doc (nth items 2)) base-meta)]
         (host-intern! ctx cur nm)
         ;; a ^double/^long return hint on the name applies to all arities of the fn.
-        (let [node (def-node cur nm (with-def-ret-nhint (analyze ctx val-form (assoc env :def-name nm)) (tag->nkind tag)) node-meta)
+        (let [node (def-node cur nm (with-def-ret-nhint (analyze ctx val-form (assoc env :def-name nm :def-dynamic? (boolean (get base0 :dynamic)))) (tag->nkind tag)) node-meta)
               me (def-meta-expr ctx node-meta env)]
           (if me (assoc node :meta-expr me) node))))))
 

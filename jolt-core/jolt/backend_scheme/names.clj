@@ -266,8 +266,8 @@
                   ;; (fx= fl+ fl- vector-ref) on a target with no unsafe prefix.
                   ;; (let [fx+ 1] (try 1 (finally nil))) called the local.
                   "+" "=" "not" "eq?" "null?" "procedure?" "string?"
-                  ;; a defn's self-call guard (calls/emit-open-call)
-                  "wrapper-procedure?" "wrapper-procedure-procedure"
+                  ;; a defn's self-call guard (calls/defn-self-call)
+                  "jolt-var-root" "jolt-self-root?"
                   "car" "cdr" "cons" "vector" "vector-ref" "vector-set!"
                   ;; debug locals (*dbg-scope*): every tail leaf and recur
                   "keep-live"

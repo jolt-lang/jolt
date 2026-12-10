@@ -99,15 +99,16 @@
     (and (>= e 1)
          (>= (+ e (count (filter order-sensitive-read? nodes))) 2))))
 
-;; The Scheme name of the enclosing defn's own procedure, when FNODE is that
-;; defn's var and one of its arities takes N args (a wrong count goes through
-;; the var, which raises the ArityException naming the fn).
-(defn defn-self-proc [fnode n]
+;; The enclosing defn's *defn-self*, when FNODE is that defn's var and one of
+;; its arities takes N args (a wrong count goes through the var, which raises
+;; the ArityException naming the fn). Marks it :used, so its :me is bound.
+(defn defn-self-of [fnode n]
   (let [ds session/*defn-self*]
     (when (and ds (= :var (:op fnode)) (= (:ns fnode) (:ns ds)) (= (:name fnode) (:name ds))
                (some (fn [a] (if (:rest a) (>= n (count (:params a))) (= n (count (:params a)))))
                      (:arities ds)))
-      (:proc ds))))
+      (reset! (:used ds) true)
+      ds)))
 
 ;; Build a call from operand strings, forcing left-to-right evaluation when
 ;; needed. `nodes`/`strs` are the operands (parallel); `build` receives the
@@ -450,36 +451,42 @@
        :else (plain-call callee operand-strs)))))
 
 ;; A call through a var, open-coded (#1713; why: backend_scheme, above
-;; var-cell-deref-re). A defn's call to itself also tests the var's value
-;; against the fn's own procedure and calls it directly while they agree.
+;; var-cell-deref-re).
 (defn emit-open-call [c fn-expr operands invoker]
   (let [tail? (:tail? c)
         vf (fresh-label "_vf$")
         ts (mapv (fn [_] (fresh-label "_va$")) (rest operands))
         binds (apply str (map (fn [t a] (str " (" t " " a ")")) ts (rest operands)))
         direct (emit-call tail? vf ts (:tl c) (:ich c))
-        direct (if (or tail? (trace-frames?)) direct (str "(jolt-site-kept " direct ")"))
-        generic (str "(if (procedure? " vf ") " (with-site (:node c) direct)
-                     " " (emit-call tail? invoker (cons vf ts) (:tl c) (:ich c)) ")")
-        self (defn-self-proc (:fnode c) (count ts))]
-    (str "(let* ((" vf " " fn-expr ")" binds ") "
-         (if self
-           ;; a defn calling itself through its var: while the var holds this
-           ;; very fn, the call is the direct self-call a named fn makes
-           ;; (A fn Tier-0 compiled while it ran sits in the var inside its
-           ;; arity wrapper, so the wrapper's procedure is checked too.)
-           (str "(if (or (eq? " vf " " self ") (and (wrapper-procedure? " vf ")"
-                " (eq? (wrapper-procedure-procedure " vf ") " self ")))"
-                " " (emit-call tail? self ts (:tl c) (:ich c)) " " generic ")")
-           generic)
-         ")")))
+        direct (if (or tail? (trace-frames?)) direct (str "(jolt-site-kept " direct ")"))]
+    (str "(let* ((" vf " " fn-expr ")" binds ")"
+         " (if (procedure? " vf ") " (with-site (:node c) direct)
+         " " (emit-call tail? invoker (cons vf ts) (:tl c) (:ich c)) "))")))
 
-;; A defn's call to itself whose fn position is its var's cell (backend
-;; emit-jolt-invoke): the open call with the self-call guard, or nil. Neither a
-;; spec fallback site nor a protocol site is one.
-(defn defn-self-call [c pcell via pk fsrc args callee]
-  (when (and pcell (not via) (not pk) (defn-self-proc (:fnode c) (count args)))
-    (emit-open-call c (str "(jolt-var-fn " pcell ")") (cons fsrc args) callee)))
+;; A defn's call to itself whose fn position is its var's cell PCELL (backend
+;; emit-jolt-invoke), or nil. Neither a spec fallback site nor a protocol site
+;; is one. The var's root is read raw, as the JVM's getRawRoot for a var that
+;; is not dynamic; while it is the fn's :me the call is the direct self-call a
+;; named fn makes, and otherwise it goes through the root, after learning :me
+;; when the root is this fn or the stand-in or Tier-0 arity wrapper around it
+;; (rt.ss jolt-self-root?). An eq? test on a variable: ~5% on fib, where
+;; comparing the root with the procedure and then looking inside a wrapper on
+;; every call cost 3.5x.
+(defn defn-self-call [c pcell via pk _fsrc args callee]
+  (when-let [ds (and pcell (not via) (not pk) (defn-self-of (:fnode c) (count args)))]
+    (let [tail? (:tail? c)
+          self (:proc ds)
+          me (:me ds)
+          vr (fresh-label "_vr$")
+          ts (mapv (fn [_] (fresh-label "_va$")) args)
+          binds (apply str (map (fn [t a] (str " (" t " " a ")")) ts args))
+          direct (emit-call tail? vr ts (:tl c) (:ich c))
+          direct (if (or tail? (trace-frames?)) direct (str "(jolt-site-kept " direct ")"))]
+      (str "(let* ((" vr " (jolt-var-root " pcell "))" binds ")"
+           " (if (eq? " vr " " me ") " (emit-call tail? self ts (:tl c) (:ich c))
+           " (begin (if (jolt-self-root? " vr " " self ") (set! " me " " vr "))"
+           " (if (procedure? " vr ") " (with-site (:node c) direct)
+           " " (emit-call tail? callee (cons vr ts) (:tl c) (:ich c)) "))))"))))
 
 ;; A record's positional constructor, inlined: the native per-arity ctor
 ;; (make-jrecN) applied to the descriptor (a per-site cell after warmup), no

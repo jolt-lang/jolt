@@ -514,18 +514,23 @@
 ;; initialised right after the lambda exists and long before any call.
 ;; the letrec BODY is where a variadic fn registers (REG, its fixed count), so
 ;; the binding still holds the bare lambda and Chez keeps the frame name.
-(defn- bind-named-fn [node lambda qname fnsrc-nm src-ns reg]
+;; ME, a defn's self-call guard variable (session *defn-self*), is bound last,
+;; in the same letrec*, so each fn the form makes has its own.
+(defn- bind-named-fn [node lambda qname fnsrc-nm src-ns reg me]
   (let [m (munge-name (:name node))
-        ret (if reg (str "(jolt-register-variadic! " reg " " m ")") m)]
+        ret (if reg (str "(jolt-register-variadic! " reg " " m ")") m)
+        mb (if me (str " (" me " #f)") "")]
     (cond
       qname
-      (str "(letrec* ((" qname " " lambda ") (" m " " qname ")) " ret ")")
+      (str "(letrec* ((" qname " " lambda ") (" m " " qname ")" mb ") " ret ")")
       ;; a registered inner literal: the lambda sits in the UNIQUE binding
       ;; (that is what names the procedure), the short name aliases it
       fnsrc-nm
       (register-fn-literal node fnsrc-nm src-ns
-                           (str "(letrec* ((" fnsrc-nm " " lambda ") (" m " " fnsrc-nm ")) "
+                           (str "(letrec* ((" fnsrc-nm " " lambda ") (" m " " fnsrc-nm ")" mb ") "
                                 ret ")"))
+      me
+      (str "(letrec* ((" m " " lambda ")" mb ") " ret ")")
       :else
       (str "(letrec ((" m " " lambda ")) " ret ")"))))
 
@@ -692,11 +697,11 @@
 ;; enclosing (define jv$ns/name …) names it — so its def registers the sibling
 ;; call instead (emit-def-cached), and *variadic-reg-suppressed?* tells this fn
 ;; to leave it alone.
-(defn- bind-fn-lambda [node lambda qname fnsrc-nm src-ns arities]
+(defn- bind-fn-lambda [node lambda qname fnsrc-nm src-ns arities me]
   (let [variadic-fixed (fn-variadic-fixed arities)
         reg-here? (and variadic-fixed (not *variadic-reg-suppressed?*))]
     (if (:name node)
-      (bind-named-fn node lambda qname fnsrc-nm src-ns (when reg-here? variadic-fixed))
+      (bind-named-fn node lambda qname fnsrc-nm src-ns (when reg-here? variadic-fixed) me)
       ;; a bare anonymous variadic fn still needs a binding to register through;
       ;; nothing maps its frame, so a fresh label costs no backtrace fidelity.
       (bind-anon-fn node lambda fnsrc-nm src-ns variadic-fixed
@@ -761,13 +766,18 @@
         variant (claim-step-variant)
         once (fn-once-box node arities)
         owner (psite-owner-for node def-init? fnsrc-nm)
-        ds (if-let [dv (and self (:defn-var node))]
-             {:ns (nth dv 0) :name (nth dv 1) :proc self :arities arities}
-             *defn-self*)
+        dv (and self (:defn-var node))
+        ;; a ^:dynamic defn's self-call reads the var like any call (nil)
+        ds (cond (nil? dv) *defn-self*
+                 (nth dv 2) nil
+                 :else {:ns (nth dv 0) :name (nth dv 1) :proc self :arities arities
+                        :me (fresh-label "_me$") :used (atom false)})
         clauses (binding [*psite-owner* owner *defn-self* ds]
                   (emit-fn-clauses emit (or (:marked once) arities) self site frame (:clears once) self-wrap))
         clauses (fill-self-wrap clauses self-wrap)
-        _ (binding [*psite-owner* owner *defn-self* ds]
+        ;; a step variant is bound away from the fn's letrec, where :me is not
+        _ (binding [*psite-owner* owner *defn-self* nil]
             (maybe-emit-step-variant variant once emit arities self info))
-        lambda (fn-lambda clauses arities id-nm once)]
-    (bind-fn-lambda node lambda qname fnsrc-nm src-ns arities)))
+        lambda (fn-lambda clauses arities id-nm once)
+        me (when (and dv ds @(:used ds)) (:me ds))]
+    (bind-fn-lambda node lambda qname fnsrc-nm src-ns arities me)))
