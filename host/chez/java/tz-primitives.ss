@@ -144,68 +144,739 @@
           (sa-foreign-free tp)
           (and tm (not (eq? tm 0)) (sa-foreign-ref 'long tm 40)))))))
 
-;; Memo over that probe. The offset of a zone at an instant is a pure function of
-;; the two, and the probe is expensive for a reason the restore above introduced:
-;; leaving TZ clobbered meant libc had already loaded that zone, so the NEXT
-;; call's tzset had nothing to re-read. Restoring TZ — which it must — means every
-;; call now performs two real zone loads instead of none. Measured on
-;; darwin-arm64, one probe call in a repeated same-zone loop:
+;; Direct IANA TZif (RFC 8536 / RFC 9636) binary parser + POSIX TZ rule
+;; evaluator, with a lock-free immutable snapshot cache per zone.
 ;;
-;;   leaving TZ clobbered   ~0.9-1.6 us
-;;   restoring TZ           ~1.1-2.4 ms      (~1000x, four runs)
+;; Answering tzp-tz-offset and tzp-tz-abbrev directly from parsed zoneinfo
+;; tables avoids acquiring tzp-mutex, mutating TZ, calling tzset() twice, and
+;; reading libc's static tm buffer on every uncached instant. When a tzfile is
+;; unavailable, malformed, uses leap seconds, or carries an unparseable POSIX
+;; footer (e.g. Windows without TZDIR, custom POSIX TZ strings, missing zone
+;; names), lookups fall through cleanly to the libc probe below.
+;; A zone's bytes come from a file of its own under the zoneinfo directory, or
+;; on bionic out of the one bundle that holds them all (tzp-bionic-read-zone).
+
+(define tzp-tzif-max-bytes 1048576)
+(define tzp-tzif-cache-cap 1024)
+(define tzp-tzif-miss-cap 256)
+
+;; Reject empty names, leading / : \, trailing /, empty segments (//),
+;; dot segments (. or ..), backslashes, and NUL bytes so a caller-supplied
+;; zone id can never escape the zoneinfo root.
+(define (tzp-tzif-valid-zone? zone)
+  (and (string? zone)
+       (let ((n (string-length zone)))
+         (and (fx>? n 0)
+              (let ((c0 (string-ref zone 0)))
+                (not (or (char=? c0 #\/) (char=? c0 #\:) (char=? c0 #\\))))
+              (not (char=? (string-ref zone (fx- n 1)) #\/))
+              (let loop ((i 0) (seg 0))
+                (cond
+                  ((fx=? i n)
+                   (let ((slen (fx- n seg)))
+                     (and (fx>? slen 0)
+                          (not (and (fx=? slen 1) (char=? (string-ref zone seg) #\.)))
+                          (not (and (fx=? slen 2)
+                                    (char=? (string-ref zone seg) #\.)
+                                    (char=? (string-ref zone (fx+ seg 1)) #\.))))))
+                  (else
+                   (let ((c (string-ref zone i)))
+                     (cond
+                       ((or (char=? c #\\) (fx=? (char->integer c) 0)) #f)
+                       ((char=? c #\/)
+                        (let ((slen (fx- i seg)))
+                          (and (fx>? slen 0)
+                               (not (and (fx=? slen 1) (char=? (string-ref zone seg) #\.)))
+                               (not (and (fx=? slen 2)
+                                         (char=? (string-ref zone seg) #\.)
+                                         (char=? (string-ref zone (fx+ seg 1)) #\.)))
+                               (loop (fx+ i 1) (fx+ i 1)))))
+                       (else (loop (fx+ i 1) seg)))))))))))
+
+;; Calendar helpers (Howard Hinnant's O(1) civil-from-days / days-from-civil).
+;; Exact for all proleptic Gregorian years, positive and negative.
+(define tzp-cum-days      '#(0 0 31 59 90 120 151 181 212 243 273 304 334))
+(define tzp-cum-days-leap '#(0 0 31 60 91 121 152 182 213 244 274 305 335))
+(define tzp-mdays         '#(0 31 28 31 30 31 30 31 31 30 31 30 31))
+(define tzp-mdays-leap    '#(0 31 29 31 30 31 30 31 31 30 31 30 31))
+
+(define (tzp-leap-year? y)
+  (and (= (mod y 4) 0)
+       (or (not (= (mod y 100) 0))
+           (= (mod y 400) 0))))
+
+(define (tzp-utc-year epoch)
+  (let* ((days (div epoch 86400))
+         (z (+ days 719468))
+         (era (div z 146097))
+         (doe (- z (* era 146097)))
+         (yoe (quotient (+ (- doe (quotient doe 1460))
+                           (quotient doe 36524)
+                           (- (quotient doe 146096)))
+                        365))
+         (y (+ yoe (* era 400)))
+         (doy (- doe (+ (* 365 yoe) (quotient yoe 4) (- (quotient yoe 100)))))
+         (mp (quotient (+ (* 5 doy) 2) 153))
+         (m (if (< mp 10) (+ mp 3) (- mp 9))))
+    (if (<= m 2) (+ y 1) y)))
+
+(define (tzp-days-from-year year)
+  (let* ((y (- year 1))
+         (era (div y 400))
+         (yoe (- y (* era 400)))
+         (doe (+ (* 365 yoe) (quotient yoe 4) (- (quotient yoe 100)) 306)))
+    (- (+ (* era 146097) doe) 719468)))
+
+;; POSIX TZ string parser (IEEE 1003.1 + RFC 8536 v3 extensions).
+;; Returns:
+;;   #f                                              when s is empty
+;;   'unsupported                                    when non-empty but unparseable
+;;   #('fixed std-off std-abbrev)                    fixed-offset rule
+;;   #('dst std-off std-ab dst-off dst-ab start end) DST rule
+(define (tzp-ascii-digit? c) (and (char>=? c #\0) (char<=? c #\9)))
+
+(define (tzp-posix-parse-uint s pos max-digits max-val)
+  (let ((n (string-length s)))
+    (let loop ((i pos) (k 0) (acc 0))
+      (if (and (fx<? i n) (fx<? k max-digits) (tzp-ascii-digit? (string-ref s i)))
+          (loop (fx+ i 1) (fx+ k 1)
+                (+ (* acc 10) (fx- (char->integer (string-ref s i)) 48)))
+          (if (and (fx>? k 0) (<= acc max-val))
+              (values acc i)
+              (values #f pos))))))
+
+(define (tzp-posix-parse-name s pos)
+  (let ((n (string-length s)))
+    (if (fx>=? pos n)
+        (values #f pos)
+        (if (char=? (string-ref s pos) #\<)
+            (let loop ((i (fx+ pos 1)))
+              (cond
+                ((fx>=? i n) (values #f pos))
+                ((char=? (string-ref s i) #\>)
+                 (if (fx>? i (fx+ pos 1))
+                     (values (substring s (fx+ pos 1) i) (fx+ i 1))
+                     (values #f pos)))
+                ((fx=? (char->integer (string-ref s i)) 0) (values #f pos))
+                (else (loop (fx+ i 1)))))
+            (let loop ((i pos))
+              (if (and (fx<? i n)
+                       (let ((c (string-ref s i)))
+                         (not (or (tzp-ascii-digit? c)
+                                  (char=? c #\+) (char=? c #\-)
+                                  (char=? c #\,) (char=? c #\<)
+                                  (char=? c #\>) (char=? c #\/)
+                                  (char=? c #\:) (fx=? (char->integer c) 0)))))
+                  (loop (fx+ i 1))
+                  (if (fx>? i pos)
+                      (values (substring s pos i) i)
+                      (values #f pos))))))))
+
+;; Parse [+|-]h[h[h]][:mm[:ss]] -> signed seconds (POSIX sign; caller negates
+;; for std/dst offsets, keeps sign for transition times).
+(define (tzp-posix-parse-hms s pos max-h)
+  (let ((n (string-length s)))
+    (if (fx>=? pos n)
+        (values #f pos)
+        (let* ((c0 (string-ref s pos))
+               (sign (cond ((char=? c0 #\-) -1) ((char=? c0 #\+) 1) (else 1)))
+               (p0 (if (or (char=? c0 #\-) (char=? c0 #\+)) (fx+ pos 1) pos)))
+          (call-with-values (lambda () (tzp-posix-parse-uint s p0 3 max-h))
+            (lambda (h p1)
+              (if (not h)
+                  (values #f pos)
+                  (if (and (fx<? p1 n) (char=? (string-ref s p1) #\:))
+                      (call-with-values (lambda () (tzp-posix-parse-uint s (fx+ p1 1) 2 59))
+                        (lambda (m p2)
+                          (if (not m)
+                              (values #f pos)
+                              (if (and (fx<? p2 n) (char=? (string-ref s p2) #\:))
+                                  (call-with-values (lambda () (tzp-posix-parse-uint s (fx+ p2 1) 2 59))
+                                    (lambda (sec p3)
+                                      (if (not sec)
+                                          (values #f pos)
+                                          (values (* sign (+ (* h 3600) (* m 60) sec)) p3))))
+                                  (values (* sign (+ (* h 3600) (* m 60))) p2)))))
+                      (values (* sign (* h 3600)) p1)))))))))
+
+(define (tzp-posix-parse-rule-spec s pos)
+  (let ((n (string-length s)))
+    (define (finish kind a b c p)
+      (if (and (fx<? p n) (char=? (string-ref s p) #\/))
+          (call-with-values (lambda () (tzp-posix-parse-hms s (fx+ p 1) 167))
+            (lambda (t p2)
+              (if t
+                  (values (vector kind a b c t) p2)
+                  (values #f pos))))
+          (values (vector kind a b c 7200) p)))
+    (if (fx>=? pos n)
+        (values #f pos)
+        (let ((c (string-ref s pos)))
+          (cond
+            ((or (char=? c #\M) (char=? c #\m))
+             (call-with-values (lambda () (tzp-posix-parse-uint s (fx+ pos 1) 2 12))
+               (lambda (m p1)
+                 (if (and m (fx>=? m 1) (fx<? p1 n) (char=? (string-ref s p1) #\.))
+                     (call-with-values (lambda () (tzp-posix-parse-uint s (fx+ p1 1) 1 5))
+                       (lambda (wk p2)
+                         (if (and wk (fx>=? wk 1) (fx<? p2 n) (char=? (string-ref s p2) #\.))
+                             (call-with-values (lambda () (tzp-posix-parse-uint s (fx+ p2 1) 1 6))
+                               (lambda (d p3)
+                                 (if d (finish 'm m wk d p3) (values #f pos))))
+                             (values #f pos))))
+                     (values #f pos)))))
+            ((char=? c #\J)
+             (call-with-values (lambda () (tzp-posix-parse-uint s (fx+ pos 1) 3 365))
+               (lambda (j p1)
+                 (if (and j (fx>=? j 1)) (finish 'J j 0 0 p1) (values #f pos)))))
+            ((tzp-ascii-digit? c)
+             (call-with-values (lambda () (tzp-posix-parse-uint s pos 3 365))
+               (lambda (d p1)
+                 (if d (finish 'n d 0 0 p1) (values #f pos)))))
+            (else (values #f pos)))))))
+
+(define (tzp-parse-posix-tz s)
+  (let ((n (string-length s)))
+    (if (fx=? n 0)
+        #f
+        (call-with-values (lambda () (tzp-posix-parse-name s 0))
+          (lambda (std-ab p1)
+            (if (not std-ab)
+                'unsupported
+                (call-with-values (lambda () (tzp-posix-parse-hms s p1 24))
+                  (lambda (std-raw p2)
+                    (if (not std-raw)
+                        'unsupported
+                        (let ((std-off (- std-raw)))
+                          (if (fx=? p2 n)
+                              (vector 'fixed std-off std-ab)
+                              (call-with-values (lambda () (tzp-posix-parse-name s p2))
+                                (lambda (dst-ab p3)
+                                  (if (not dst-ab)
+                                      'unsupported
+                                      (let ((parse-rules
+                                             (lambda (dst-off p4)
+                                               (if (and (fx<? p4 n) (char=? (string-ref s p4) #\,))
+                                                   (call-with-values (lambda () (tzp-posix-parse-rule-spec s (fx+ p4 1)))
+                                                     (lambda (start-spec p5)
+                                                       (if (and start-spec (fx<? p5 n) (char=? (string-ref s p5) #\,))
+                                                           (call-with-values (lambda () (tzp-posix-parse-rule-spec s (fx+ p5 1)))
+                                                             (lambda (end-spec p6)
+                                                               (if (and end-spec (fx=? p6 n))
+                                                                   (vector 'dst std-off std-ab dst-off dst-ab start-spec end-spec)
+                                                                   'unsupported)))
+                                                           'unsupported)))
+                                                   'unsupported))))
+                                        (if (and (fx<? p3 n) (not (char=? (string-ref s p3) #\,)))
+                                            (call-with-values (lambda () (tzp-posix-parse-hms s p3 24))
+                                              (lambda (dst-raw p4)
+                                                (if dst-raw (parse-rules (- dst-raw) p4) 'unsupported)))
+                                            (parse-rules (+ std-off 3600) p3)))))))))))))))))
+
+(define (tzp-posix-doy spec year-days leap?)
+  (let ((kind (vector-ref spec 0)))
+    (cond
+      ((eq? kind 'm)
+       (let* ((m (vector-ref spec 1))
+              (wk (vector-ref spec 2))
+              (d (vector-ref spec 3))
+              (mstart (vector-ref (if leap? tzp-cum-days-leap tzp-cum-days) m))
+              (mlen   (vector-ref (if leap? tzp-mdays-leap tzp-mdays) m))
+              ;; 1970-01-01 was Thursday (4)
+              (first-wday (mod (+ year-days mstart 4) 7))
+              (delta (mod (- d first-wday) 7))
+              (dom (+ delta (* (- wk 1) 7)))
+              (dom (if (>= dom mlen) (- dom 7) dom)))
+         (+ mstart dom)))
+      ((eq? kind 'J)
+       (let ((j (vector-ref spec 1)))
+         (if (and leap? (>= j 60)) j (- j 1))))
+      (else
+       (vector-ref spec 1)))))
+
+(define (tzp-posix-trans-utc spec year-days leap? offset-sec)
+  (+ (* (+ year-days (tzp-posix-doy spec year-days leap?)) 86400)
+     (vector-ref spec 4)
+     (- offset-sec)))
+
+(define (tzp-posix-is-dst? rule epoch)
+  (let* ((std-off (vector-ref rule 1))
+         (dst-off (vector-ref rule 3))
+         (s-spec  (vector-ref rule 5))
+         (e-spec  (vector-ref rule 6))
+         (year    (tzp-utc-year epoch))
+         (y-days  (tzp-days-from-year year))
+         (y-leap  (tzp-leap-year? year))
+         (y-start (* y-days 86400))
+         (y-end   (* (+ y-days (if y-leap 366 365)) 86400))
+         (s (tzp-posix-trans-utc s-spec y-days y-leap std-off))
+         (e (tzp-posix-trans-utc e-spec y-days y-leap dst-off)))
+    (cond
+      ((= s e) #f)
+      ;; Fast path: well away from Jan 1 / Dec 31 (>9 days) and both transitions
+      ;; sit inside `year` without spilling across a boundary.
+      ((and (>= epoch (+ y-start 777600))
+            (< epoch (- y-end 777600))
+            (>= s y-start) (< s y-end)
+            (>= e y-start) (< e y-end))
+       (if (< s e)
+           (and (>= epoch s) (< epoch e))
+           (or (< epoch e) (>= epoch s))))
+      ;; Boundary-safe path: evaluate transitions in year-1, year, year+1 and
+      ;; pick the latest active transition <= epoch.
+      (else
+       (let* ((y0 (- year 1)) (d0 (tzp-days-from-year y0)) (l0 (tzp-leap-year? y0))
+              (y2 (+ year 1)) (d2 (tzp-days-from-year y2)) (l2 (tzp-leap-year? y2))
+              (s0 (tzp-posix-trans-utc s-spec d0 l0 std-off))
+              (e0 (tzp-posix-trans-utc e-spec d0 l0 dst-off))
+              (s2 (tzp-posix-trans-utc s-spec d2 l2 std-off))
+              (e2 (tzp-posix-trans-utc e-spec d2 l2 dst-off))
+              (best-t #f)
+              (best-dst? #f))
+         (define (consider! t dst?)
+           (when (<= t epoch)
+             (when (or (not best-t) (>= t best-t))
+               (set! best-t t)
+               (set! best-dst? dst?))))
+         (if (< s e)
+             (begin
+               (consider! s0 #t)
+               (when (< e0 s) (consider! e0 #f))
+               (consider! s #t)
+               (when (< e s2) (consider! e #f))
+               (consider! s2 #t)
+               (consider! e2 #f))
+             (begin
+               (consider! e0 #f)
+               (when (< s0 e) (consider! s0 #t))
+               (consider! e #f)
+               (when (< s e2) (consider! s #t))
+               (consider! e2 #f)
+               (consider! s2 #t)))
+         best-dst?)))))
+
+(define (tzp-posix-eval rule epoch want-abbrev?)
+  (if (eq? (vector-ref rule 0) 'fixed)
+      (vector-ref rule (if want-abbrev? 2 1))
+      (if (tzp-posix-is-dst? rule epoch)
+          (vector-ref rule (if want-abbrev? 4 3))
+          (vector-ref rule (if want-abbrev? 2 1)))))
+
+;; Binary TZif parser. Returns #(trans t-offs t-abbrevs init-off init-abbrev posix-rule)
+;; or #f if the bytevector is not a supported, well-formed TZif file.
+(define (tzp-tzif-magic? bv off)
+  (and (fx=? (bytevector-u8-ref bv off) #x54)
+       (fx=? (bytevector-u8-ref bv (fx+ off 1)) #x5A)
+       (fx=? (bytevector-u8-ref bv (fx+ off 2)) #x69)
+       (fx=? (bytevector-u8-ref bv (fx+ off 3)) #x66)))
+
+(define (tzp-tzif-u32 bv off) (bytevector-u32-ref bv off (endianness big)))
+(define (tzp-tzif-s32 bv off) (bytevector-s32-ref bv off (endianness big)))
+(define (tzp-tzif-s64 bv off) (bytevector-s64-ref bv off (endianness big)))
+
+(define (tzp-tzif-parse-block bv off wide? footer-rule)
+  (let ((len (bytevector-length bv)))
+    (and (<= (+ off 44) len)
+         (tzp-tzif-magic? bv off)
+         (let* ((isut    (tzp-tzif-u32 bv (+ off 20)))
+                (isstd   (tzp-tzif-u32 bv (+ off 24)))
+                (leap    (tzp-tzif-u32 bv (+ off 28)))
+                (timecnt (tzp-tzif-u32 bv (+ off 32)))
+                (typecnt (tzp-tzif-u32 bv (+ off 36)))
+                (charcnt (tzp-tzif-u32 bv (+ off 40)))
+                (tsize   (if wide? 8 4))
+                (lsize   (if wide? 12 8))
+                (trans-off (+ off 44))
+                (idx-off   (+ trans-off (* timecnt tsize)))
+                (tt-off    (+ idx-off timecnt))
+                (char-off  (+ tt-off (* typecnt 6)))
+                (leap-off  (+ char-off charcnt))
+                (block-end (+ leap-off (* leap lsize) isstd isut)))
+           ;; Leap-second files (right/*) fall back to libc.
+           (and (= leap 0)
+                (>= typecnt 1)
+                (>= charcnt 1)
+                (or (= isstd 0) (= isstd typecnt))
+                (or (= isut 0) (= isut typecnt))
+                (<= block-end len)
+                (let ((type-offs   (make-vector typecnt 0))
+                      (type-abbrevs (make-vector typecnt ""))
+                      (first-std-idx #f))
+                  ;; Parse ttinfo table and NUL-terminated abbreviations.
+                  (let tloop ((k 0))
+                    (cond
+                      ((fx=? k typecnt)
+                       (let* ((init-idx (if (and (not wide?) first-std-idx) first-std-idx 0))
+                              (init-off (vector-ref type-offs init-idx))
+                              (init-ab  (vector-ref type-abbrevs init-idx))
+                              (trans    (make-vector timecnt 0))
+                              (t-offs   (make-vector timecnt 0))
+                              (t-abs    (make-vector timecnt "")))
+                         (let xloop ((i 0))
+                           (cond
+                             ((fx=? i timecnt)
+                              (vector trans t-offs t-abs init-off init-ab footer-rule))
+                             (else
+                              (let ((t (if wide?
+                                           (tzp-tzif-s64 bv (+ trans-off (* i 8)))
+                                           (tzp-tzif-s32 bv (+ trans-off (* i 4)))))
+                                    (ti (bytevector-u8-ref bv (+ idx-off i))))
+                                (and (fx<? ti typecnt)
+                                     (or (fx=? i 0) (< (vector-ref trans (fx- i 1)) t))
+                                     (begin
+                                       (vector-set! trans i t)
+                                       (vector-set! t-offs i (vector-ref type-offs ti))
+                                       (vector-set! t-abs i (vector-ref type-abbrevs ti))
+                                       (xloop (fx+ i 1))))))))))
+                      (else
+                       (let* ((base (+ tt-off (* k 6)))
+                              (utoff (tzp-tzif-s32 bv base))
+                              (isdst (bytevector-u8-ref bv (+ base 4)))
+                              (didx  (bytevector-u8-ref bv (+ base 5))))
+                         (and (fx<? didx charcnt)
+                              (let ((start (+ char-off didx))
+                                    (limit (+ char-off charcnt)))
+                                (let sloop ((j start))
+                                  (cond
+                                    ((fx>=? j limit) #f)
+                                    ((fx=? (bytevector-u8-ref bv j) 0)
+                                     (let* ((slen (fx- j start))
+                                            (sbv (make-bytevector slen)))
+                                       (bytevector-copy! bv start sbv 0 slen)
+                                       (vector-set! type-offs k utoff)
+                                       (vector-set! type-abbrevs k (utf8->string sbv))
+                                       (when (and (not first-std-idx) (fx=? isdst 0))
+                                         (set! first-std-idx k))
+                                       (tloop (fx+ k 1))))
+                                    (else (sloop (fx+ j 1)))))))))))))))))
+
+(define (tzp-tzif-parse-bytes bv)
+  (and (bytevector? bv)
+       (let ((len (bytevector-length bv)))
+         (and (>= len 44)
+              (tzp-tzif-magic? bv 0)
+              (let ((ver (bytevector-u8-ref bv 4)))
+                (cond
+                  ((fx=? ver 0)
+                   (tzp-tzif-parse-block bv 0 #f #f))
+                  ((or (fx=? ver 50) (fx=? ver 51) (fx=? ver 52)) ; '2', '3', '4'
+                   (let* ((isut1    (tzp-tzif-u32 bv 20))
+                          (isstd1   (tzp-tzif-u32 bv 24))
+                          (leap1    (tzp-tzif-u32 bv 28))
+                          (timecnt1 (tzp-tzif-u32 bv 32))
+                          (typecnt1 (tzp-tzif-u32 bv 36))
+                          (charcnt1 (tzp-tzif-u32 bv 40))
+                          (off2 (+ 44 (* timecnt1 4) timecnt1 (* typecnt1 6)
+                                   charcnt1 (* leap1 8) isstd1 isut1)))
+                     (and (>= typecnt1 1)
+                          (>= charcnt1 1)
+                          (or (= isstd1 0) (= isstd1 typecnt1))
+                          (or (= isut1 0) (= isut1 typecnt1))
+                          (<= (+ off2 44) len)
+                          (tzp-tzif-magic? bv off2)
+                          (let* ((isut2    (tzp-tzif-u32 bv (+ off2 20)))
+                                 (isstd2   (tzp-tzif-u32 bv (+ off2 24)))
+                                 (leap2    (tzp-tzif-u32 bv (+ off2 28)))
+                                 (timecnt2 (tzp-tzif-u32 bv (+ off2 32)))
+                                 (typecnt2 (tzp-tzif-u32 bv (+ off2 36)))
+                                 (charcnt2 (tzp-tzif-u32 bv (+ off2 40)))
+                                 (v2-end (+ off2 44 (* timecnt2 8) timecnt2 (* typecnt2 6)
+                                            charcnt2 (* leap2 12) isstd2 isut2)))
+                            (and (= leap2 0)
+                                 (<= (+ v2-end 2) len)
+                                 (fx=? (bytevector-u8-ref bv v2-end) 10)
+                                 (fx=? (bytevector-u8-ref bv (fx- len 1)) 10)
+                                 (let* ((fstart (fx+ v2-end 1))
+                                        (flen   (fx- (fx- len 1) fstart)))
+                                   ;; Footer must not contain embedded NUL or newline.
+                                   (let floop ((i fstart))
+                                     (cond
+                                       ((fx=? i (fx- len 1))
+                                        (let ((fbv (make-bytevector flen)))
+                                          (bytevector-copy! bv fstart fbv 0 flen)
+                                          (let ((rule (tzp-parse-posix-tz (utf8->string fbv))))
+                                            (tzp-tzif-parse-block bv off2 #t rule))))
+                                       (else
+                                        (let ((b (bytevector-u8-ref bv i)))
+                                          (and (not (fx=? b 0))
+                                               (not (fx=? b 10))
+                                               (floop (fx+ i 1)))))))))))))
+                  (else #f)))))))
+
+;; call-with-port closes the port only on a normal return; these reads run
+;; under a guard, so an error mid-read (EIO, a file swapped for a directory)
+;; would leak the fd. dynamic-wind closes it on the guard's escape too.
+(define (tzp-call-with-input-file path proc)
+  (let ((p (open-file-input-port path)))
+    (dynamic-wind
+      (lambda () #f)
+      (lambda () (proc p))
+      (lambda () (close-port p)))))
+
+(define (tzp-tzif-read-file path)
+  (guard (e (#t #f))
+    (and (file-regular? path)
+         (tzp-call-with-input-file path
+           (lambda (p)
+             (let ((bv (get-bytevector-n p tzp-tzif-max-bytes)))
+               (and (bytevector? bv)
+                    (eof-object? (get-u8 p))
+                    bv)))))))
+
+(define (tzp-tzif-join-path dir zone)
+  (let ((n (string-length dir)))
+    (if (and (fx>? n 0) (char=? (string-ref dir (fx- n 1)) #\/))
+        (string-append dir zone)
+        (string-append dir "/" zone))))
+
+;; Lock-free read cache: tzp-tzif-snap is an immutable Chez hashtable published
+;; under release ordering on miss. Readers never acquire a mutex.
+(define tzp-tzif-mu (make-mutex))
+(define tzp-tzif-backing (make-hashtable string-hash string=?))
+(define tzp-tzif-snap (hashtable-copy tzp-tzif-backing #f))
+(define tzp-tzif-loaded-dir #f)
+(define tzp-tzif-miss-count 0)
+
+;; A non-empty environment variable, or #f. Read under tzp-mutex so getenv never
+;; races with setenv("TZ", ...) in the libc fallback path on another thread.
+(define (tzp-tzif-env name)
+  (let ((v (jolt-with-mutex tzp-mutex (getenv name))))
+    (and (string? v) (fx>? (string-length v) 0) v)))
+
+(define tzp-tzif-default-dir "/usr/share/zoneinfo")
+
+;; bionic (Android) has no file per zone. Every zone's TZif bytes sit in one
+;; bundle, `tzdata`, behind an index (bionic libc/tzcode/bionic.cpp):
 ;;
-;; A tzset that re-reads is what costs: with TZ unchanged it is ~240ns, and even
-;; a fixed-offset TZ string with no tzfile to read is ~215us on this platform.
+;;   header, 24 bytes: "tzdataYYYYx\0" (12), then big-endian u32 index offset,
+;;                     data offset, and a third offset nothing here needs
+;;   index, 52 bytes an entry: NUL-padded zone name (40), then big-endian u32
+;;                     offset from the data offset, length, and one unused
 ;;
-;; This does not make a first lookup cheaper; it stops repeated ones paying again.
-;; That covers the common shape: jolt-lang/time's resolve-zone asks every named
-;; zone for its offset at epoch 0, so id -> offset resolution hit libc every time
-;; a ZoneId was built. A query about a LIVE instant still pays, since its epoch
-;; differs on every call — answering those from memory needs the zone's
-;; transition table (i.e. reading tzfiles directly), which is a bigger change
-;; than this one.
-;;
-;; Bounded and cleared wholesale on overflow rather than evicted one at a time:
-;; live-instant queries would otherwise grow it for the process's lifetime, and
-;; an LRU is not worth the code here. Inside the mutex because Chez hashtables
-;; are not thread-safe; the probe is called with it already held.
-;;
-;; A tzdata change mid-process is not picked up for an already-answered
-;; (zone, instant). The JVM caches zone rules per process too, and a running
-;; process seeing a tzdata upgrade is not a case worth the invalidation
-;; machinery.
+;; What an entry points at is an ordinary TZif file, so the parser above takes
+;; it as is. libc looks in the updatable tzdata module first and the copy on
+;; the system image second, moving on when a bundle lacks the zone; this reads
+;; them in the same order so it answers from the data libc would. The two roots
+;; are the conventional Android variables with bionic's own paths as defaults.
+(define (tzp-bionic-bundle-paths)
+  (list (string-append (or (tzp-tzif-env "ANDROID_TZDATA_ROOT") "/apex/com.android.tzdata")
+                       "/etc/tz/tzdata")
+        (string-append (or (tzp-tzif-env "ANDROID_ROOT") "/system")
+                       "/usr/share/zoneinfo/tzdata")))
+
+(define (tzp-bionic-get-exactly p n)
+  (let ((bv (get-bytevector-n p n)))
+    (and (bytevector? bv) (fx=? (bytevector-length bv) n) bv)))
+
+;; Does the index entry at `e` name `name`? The name field is NUL-padded and
+;; `name` is shorter than it, so the byte after a match must be the padding.
+(define (tzp-bionic-entry-named? idx e name)
+  (let ((n (bytevector-length name)))
+    (and (fx=? (bytevector-u8-ref idx (fx+ e n)) 0)
+         (let loop ((i 0))
+           (or (fx=? i n)
+               (and (fx=? (bytevector-u8-ref idx (fx+ e i)) (bytevector-u8-ref name i))
+                    (loop (fx+ i 1))))))))
+
+;; One zone's TZif bytes out of the bundle at `path`, or #f: no such bundle, not
+;; a bundle, or the zone is not in it.
+(define (tzp-bionic-read-zone path zone)
+  (guard (e (#t #f))
+    (let ((name (string->utf8 zone)))
+      (and (fx<? (bytevector-length name) 40)
+           (file-regular? path)
+           (tzp-call-with-input-file path
+             (lambda (p)
+               (let ((hdr (tzp-bionic-get-exactly p 24)))
+                 (and hdr
+                      (fx=? (bytevector-u8-ref hdr 0) #x74)   ; "tzdata"
+                      (fx=? (bytevector-u8-ref hdr 1) #x7A)
+                      (fx=? (bytevector-u8-ref hdr 2) #x64)
+                      (fx=? (bytevector-u8-ref hdr 3) #x61)
+                      (fx=? (bytevector-u8-ref hdr 4) #x74)
+                      (fx=? (bytevector-u8-ref hdr 5) #x61)
+                      (fx=? (bytevector-u8-ref hdr 11) 0)
+                      (let* ((index-off (tzp-tzif-u32 hdr 12))
+                             (data-off  (tzp-tzif-u32 hdr 16))
+                             (index-len (- data-off index-off)))
+                        (and (>= index-off 24)
+                             (> index-len 0)
+                             (<= index-len tzp-tzif-max-bytes)
+                             (= (mod index-len 52) 0)
+                             (begin (set-port-position! p index-off) #t)
+                             (let ((idx (tzp-bionic-get-exactly p index-len)))
+                               (and idx
+                                    (let loop ((e 0))
+                                      (and (fx<? e index-len)
+                                           (if (tzp-bionic-entry-named? idx e name)
+                                               (let ((off (tzp-tzif-u32 idx (fx+ e 40)))
+                                                     (len (tzp-tzif-u32 idx (fx+ e 44))))
+                                                 (and (> len 0)
+                                                      (<= len tzp-tzif-max-bytes)
+                                                      (begin (set-port-position! p (+ data-off off)) #t)
+                                                      (tzp-bionic-get-exactly p len)))
+                                               (loop (fx+ e 52)))))))))))))))))
+
+(define (tzp-bionic-read-bundles zone)
+  (let loop ((paths (tzp-bionic-bundle-paths)))
+    (and (pair? paths)
+         (or (tzp-bionic-read-zone (car paths) zone)
+             (loop (cdr paths))))))
+
+;; A zone's TZif bytes. TZDIR, when set, is the only place looked: it is how a
+;; caller says where zones live. Otherwise the usual directory of one file per
+;; zone, and then bionic's bundles for a zone that directory does not have.
+(define (tzp-tzif-read-zone tzdir zone)
+  (if tzdir
+      (tzp-tzif-read-file (tzp-tzif-join-path tzdir zone))
+      (or (tzp-tzif-read-file (tzp-tzif-join-path tzp-tzif-default-dir zone))
+          (tzp-bionic-read-bundles zone))))
+
+(define (tzp-tzif-lookup-entry zone)
+  (and (string? zone)
+       (let ((snap tzp-tzif-snap))
+         (when jolt-mt? (memory-order-acquire))
+         (let ((hit (hashtable-ref snap zone #f)))
+           (cond
+             ((vector? hit) hit)
+             ((eq? hit 'miss) #f)
+             ((not (tzp-tzif-valid-zone? zone)) #f)
+             (else
+              (let* ((tzdir (tzp-tzif-env "TZDIR"))
+                     (dir (or tzdir tzp-tzif-default-dir))
+                     (bv  (tzp-tzif-read-zone tzdir zone))
+                     (parsed (and bv (guard (e (#t #f)) (tzp-tzif-parse-bytes bv)))))
+                (jolt-with-mutex tzp-tzif-mu
+                  (when (and tzp-tzif-loaded-dir (not (string=? tzp-tzif-loaded-dir dir)))
+                    (hashtable-clear! tzp-tzif-backing)
+                    (set! tzp-tzif-miss-count 0))
+                  (set! tzp-tzif-loaded-dir dir)
+                  (let ((again (hashtable-ref tzp-tzif-backing zone #f)))
+                    (cond
+                      ((vector? again) again)
+                      ((eq? again 'miss) #f)
+                      (parsed
+                       (when (fx>=? (hashtable-size tzp-tzif-backing) tzp-tzif-cache-cap)
+                         (hashtable-clear! tzp-tzif-backing)
+                         (set! tzp-tzif-miss-count 0))
+                       (hashtable-set! tzp-tzif-backing zone parsed)
+                       (let ((next (hashtable-copy tzp-tzif-backing #f)))
+                         (when jolt-mt? (memory-order-release))
+                         (set! tzp-tzif-snap next))
+                       parsed)
+                      (else
+                       ;; full: drop the remembered misses, not the parsed
+                       ;; zones. Refusing to remember more made every new
+                       ;; miss past the cap read TZDIR and stat three paths
+                       ;; on each query, ahead of the libc memo.
+                       (when (fx>=? tzp-tzif-miss-count tzp-tzif-miss-cap)
+                         (vector-for-each
+                           (lambda (k)
+                             (when (eq? (hashtable-ref tzp-tzif-backing k #f) 'miss)
+                               (hashtable-delete! tzp-tzif-backing k)))
+                           (hashtable-keys tzp-tzif-backing))
+                         (set! tzp-tzif-miss-count 0))
+                       (set! tzp-tzif-miss-count (fx+ tzp-tzif-miss-count 1))
+                       (hashtable-set! tzp-tzif-backing zone 'miss)
+                       (let ((next (hashtable-copy tzp-tzif-backing #f)))
+                         (when jolt-mt? (memory-order-release))
+                         (set! tzp-tzif-snap next))
+                       #f)))))))))))
+
+;; Evaluate a parsed TZif entry at exact integer `epoch`.
+;; When want-abbrev? is #f, returns integer offset (seconds east of UTC) or #f.
+;; When want-abbrev? is #t, returns non-empty abbreviation string or #f.
+(define (tzp-tzif-query entry epoch want-abbrev?)
+  (let* ((trans (vector-ref entry 0))
+         (n     (vector-length trans))
+         (rule  (vector-ref entry 5)))
+    (define (post-result fallback-idx)
+      (cond
+        ((vector? rule)
+         (let ((res (tzp-posix-eval rule epoch want-abbrev?)))
+           (if want-abbrev?
+               (and (string? res) (fx>? (string-length res) 0) res)
+               res)))
+        ((eq? rule 'unsupported) #f)
+        (fallback-idx
+         (let ((res (vector-ref (vector-ref entry (if want-abbrev? 2 1)) fallback-idx)))
+           (if want-abbrev?
+               (and (string? res) (fx>? (string-length res) 0) res)
+               res)))
+        (else
+         (let ((res (vector-ref entry (if want-abbrev? 4 3))))
+           (if want-abbrev?
+               (and (string? res) (fx>? (string-length res) 0) res)
+               res)))))
+    (cond
+      ((fx=? n 0) (post-result #f))
+      ((< epoch (vector-ref trans 0))
+       (let ((res (vector-ref entry (if want-abbrev? 4 3))))
+         (if want-abbrev?
+             (and (string? res) (fx>? (string-length res) 0) res)
+             res)))
+      ((>= epoch (vector-ref trans (fx- n 1)))
+       (post-result (fx- n 1)))
+      (else
+       ;; Binary search: invariant trans[lo] <= epoch < trans[hi], lo < hi.
+       (let loop ((lo 0) (hi (fx- n 1)))
+         (if (fx=? (fx+ lo 1) hi)
+             (let ((res (vector-ref (vector-ref entry (if want-abbrev? 2 1)) lo)))
+               (if want-abbrev?
+                   (and (string? res) (fx>? (string-length res) 0) res)
+                   res))
+             (let ((mid (fxarithmetic-shift-right (fx+ lo hi) 1)))
+               (if (< epoch (vector-ref trans mid))
+                   (loop lo mid)
+                   (loop mid hi)))))))))
+
+(define (tzp-tzif-offset zone epoch)
+  (and (integer? epoch) (exact? epoch)
+       (let ((entry (tzp-tzif-lookup-entry zone)))
+         (and entry (tzp-tzif-query entry epoch #f)))))
+
+(define (tzp-tzif-abbrev zone epoch)
+  (and (integer? epoch) (exact? epoch)
+       (let ((entry (tzp-tzif-lookup-entry zone)))
+         (and entry (tzp-tzif-query entry epoch #t)))))
+
+;; Memo over the libc fallback probe (used only when no TZif file is available,
+;; e.g. custom POSIX TZ strings or systems without /usr/share/zoneinfo).
+;; Bounded and cleared wholesale on overflow; inside tzp-mutex because Chez
+;; hashtables are not thread-safe and the probe needs tzp-mutex anyway.
 (define tzp-offset-memo-cap 1024)
 (define tzp-offset-memo (make-hashtable equal-hash equal?))
 
 (define (tzp-offset-raw zone epoch)
-  (and tzp-tz-symbols?
-       (jolt-with-mutex tzp-mutex
-         (let* ((key (cons zone epoch))
-                (hit (hashtable-ref tzp-offset-memo key #f)))
-           ;; `or` is safe: a real offset of 0 (UTC) is not #f in Scheme.
-           (or hit
-               (let ((off (tzp-offset-probe zone epoch)))
-                 (when off
-                   (when (> (hashtable-size tzp-offset-memo) tzp-offset-memo-cap)
-                     (hashtable-clear! tzp-offset-memo))
-                   (hashtable-set! tzp-offset-memo key off))
-                 off))))))
+  ;; `or` is safe: a real offset of 0 (UTC) is not #f in Scheme.
+  (or (tzp-tzif-offset zone epoch)
+      (and tzp-tz-symbols?
+           (jolt-with-mutex tzp-mutex
+             (let* ((key (cons zone epoch))
+                    (hit (hashtable-ref tzp-offset-memo key #f)))
+               (or hit
+                   (let ((off (tzp-offset-probe zone epoch)))
+                     (when off
+                       (when (> (hashtable-size tzp-offset-memo) tzp-offset-memo-cap)
+                         (hashtable-clear! tzp-offset-memo))
+                       (hashtable-set! tzp-offset-memo key off))
+                     off)))))))
 
-;; Capability probe: trust libc only if it returns known-correct offsets for known
-;; zones/instants. Rejects Windows (garbage tm_gmtoff) and missing tzdata.
+;; Capability probe: trust the backend only if it returns known-correct offsets
+;; for known zones/instants. Rejects Windows without TZDIR (garbage tm_gmtoff)
+;; and missing tzdata.
 (define tzp-tz-usable?
-  (and tzp-tz-symbols?
-       (guard (e (#t #f))
-         (let ((jan 1768478400))  ; 2026-01-15T12:00:00Z
-           (and (eqv? (tzp-offset-raw "America/New_York" jan) -18000)
-                (eqv? (tzp-offset-raw "Australia/Sydney" jan) 39600)
-                (eqv? (tzp-offset-raw "UTC" jan) 0))))))
+  (guard (e (#t #f))
+    (let ((jan 1768478400))  ; 2026-01-15T12:00:00Z
+      (and (eqv? (tzp-offset-raw "America/New_York" jan) -18000)
+           (eqv? (tzp-offset-raw "Australia/Sydney" jan) 39600)
+           (eqv? (tzp-offset-raw "UTC" jan) 0)))))
 
 (define (tzp-tz-offset zone epoch)
   (and tzp-tz-usable? (tzp-offset-raw zone epoch)))
 
-;; The zone's abbreviation at an instant ("EST", "BST", "JST"): strftime %Z
-;; under the same TZ switch as the offset probe. #f when libc cannot say.
+;; The zone's abbreviation at an instant ("EST", "BST", "JST"): direct TZif
+;; lookup when available, falling back to strftime %Z under tzp-in-zone.
 (define (tzp-abbrev-probe zone epoch)   ; caller holds tzp-mutex
   (tzp-in-zone zone
     (lambda ()
@@ -220,7 +891,10 @@
                         (do ((i 0 (+ i 1))) ((= i n) (utf8->string bv))
                           (bytevector-u8-set! bv i (bytevector-u8-ref buf i))))))))))))
 (define (tzp-tz-abbrev zone epoch)
-  (and tzp-tz-usable? (jolt-with-mutex tzp-mutex (tzp-abbrev-probe zone epoch))))
+  (and tzp-tz-usable?
+       (or (tzp-tzif-abbrev zone epoch)
+           (and tzp-tz-symbols?
+                (jolt-with-mutex tzp-mutex (tzp-abbrev-probe zone epoch))))))
 
 ;; locale-id -> libc locale string.
 (define tzp-locale-table
@@ -285,6 +959,12 @@
 (define (tzp->jolt x) (if x x jolt-nil))
 (def-var! "jolt.host" "tz-offset-seconds"
   (lambda (zone epoch) (tzp->jolt (tzp-tz-offset (jolt-str-render-one zone) epoch))))
+;; The parsed-TZif answer alone, nil when the zone has no usable TZif data.
+;; Tests read it: glibc honours TZDIR and evaluates footers itself, so the
+;; tz-offset-seconds rows pass through the libc fallback as well and cannot
+;; tell whether the parser answered.
+(def-var! "jolt.host" "tz-tzif-offset-seconds"
+  (lambda (zone epoch) (tzp->jolt (tzp-tzif-offset (jolt-str-render-one zone) epoch))))
 (def-var! "jolt.host" "locale-name"
   (lambda (locale tm-mon tm-wday fmt)
     (tzp->jolt (tzp-locale-name (jolt-str-render-one locale) tm-mon tm-wday (jolt-str-render-one fmt)))))
