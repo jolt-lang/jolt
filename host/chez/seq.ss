@@ -648,28 +648,14 @@
 ;; up later as a SIGSEGV inside the collector or as a hang, never as an error
 ;; naming this table. Both sides take the lock.
 ;;
-;; The lock is a CAS word with interrupts off, hasheq.ss's proc-hasheq-lock
-;; pattern, not a mutex: the section is one table operation, and a mutex through
-;; jolt-with-mutex cost 35 ns of a 45 ns lookup, paid by every apply and every
-;; variadic closure made. Interrupts off means no fiber switch or collection lands
-;; inside, so a holder finishes promptly; a waiter retries with them on, so it
-;; still reaches a collection's rendezvous.
+;; The lock is sa-with-spin-lock, a CAS word with interrupts off (hasheq.ss's
+;; proc-hasheq-lock pattern), not a mutex: the section is one table operation,
+;; and a mutex through jolt-with-mutex cost 35 ns of a 45 ns lookup, paid by every
+;; apply and every variadic closure made.
 (define variadic-fixed-arity-tbl (make-weak-eq-hashtable))
 (define variadic-tbl-mu (box #f))
 (define-syntax with-variadic-tbl
-  (syntax-rules ()
-    ((_ e)
-     (let retry ()
-       (disable-interrupts)
-       (if (box-cas! variadic-tbl-mu #f #t)
-           (begin
-             (memory-order-acquire)
-             (let ((r e))
-               (memory-order-release)
-               (let rel () (unless (box-cas! variadic-tbl-mu #t #f) (rel)))
-               (enable-interrupts)
-               r))
-           (begin (enable-interrupts) (retry)))))))
+  (syntax-rules () ((_ e) (sa-with-spin-lock variadic-tbl-mu e))))
 (define (jolt-register-variadic! v proc)
   (with-variadic-tbl (hashtable-set! variadic-fixed-arity-tbl proc v))
   proc)

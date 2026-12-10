@@ -756,6 +756,16 @@
 ;; --- capability-unchecked ---------------------------------------------------
 ;; The unchecked fixnum / vector primitives (CONTRACT.txt): this target expands
 ;; them to the checked primitives — the permitted degradation.
+;; (sa-with-spin-lock b e): Gambit's threads are green threads on one OS thread,
+;; so the box's lock word is claimed through sa-box-cas! (itself under a mutex);
+;; a holder preempted mid-section resumes when the waiter's quantum ends.
+(define-syntax sa-with-spin-lock
+  (syntax-rules ()
+    ((_ b e)
+     (let retry ()
+       (if (sa-box-cas! b #f #t)
+           (let ((r e)) (set-box! b #f) r)
+           (begin (thread-yield!) (retry)))))))
 (define-syntax sa-ufx+ (syntax-rules () ((_ a b) (fx+ a b))))
 (define-syntax sa-ufx- (syntax-rules () ((_ a b) (fx- a b))))
 (define-syntax sa-ufx<? (syntax-rules () ((_ a b) (fx<? a b))))

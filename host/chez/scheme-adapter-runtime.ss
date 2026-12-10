@@ -2486,6 +2486,26 @@
   (let* ((b (#%$sgetprop sym '*clo* #f))
          (a (and (box? b) (assq (machine-type) (unbox b)))))
     (and a (vector? (cdr a)) (vector-ref (cdr a) 1) #t)))
+;; (sa-with-spin-lock b e) -> e's value, evaluated holding the lock word in box b
+;; (#f free, #t held). For a section that is one short table operation, where a
+;; mutex costs more than the work. Interrupts are off while it is held, so no
+;; fiber switch or collection lands inside and the holder finishes promptly; a
+;; waiter retries with them on, so it still reaches a collection's rendezvous.
+;; box-cas! may refuse spuriously on arm64, which only costs a retry here.
+(define-syntax sa-with-spin-lock
+  (syntax-rules ()
+    ((_ b e)
+     (let retry ()
+       (disable-interrupts)
+       (if (box-cas! b #f #t)
+           (begin
+             (memory-order-acquire)
+             (let ((r e))
+               (memory-order-release)
+               (let rel () (unless (box-cas! b #t #f) (rel)))
+               (enable-interrupts)
+               r))
+           (begin (enable-interrupts) (retry)))))))
 (define-syntax sa-ufx+ (syntax-rules () ((_ a b) (#3%fx+ a b))))
 (define-syntax sa-ufx- (syntax-rules () ((_ a b) (#3%fx- a b))))
 (define-syntax sa-ufx<? (syntax-rules () ((_ a b) (#3%fx<? a b))))
