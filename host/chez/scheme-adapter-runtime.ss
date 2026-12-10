@@ -2432,6 +2432,16 @@
 (define-syntax sa-record-slot (syntax-rules () ((_ r i) (#3%$record-ref r i))))
 ;; (sa-record-slot-set! r i v): the store, under the same proof as the read.
 (define-syntax sa-record-slot-set! (syntax-rules () ((_ r i v) (#3%$record-set! r i v))))
+;; (sa-record rtd v ...) -> a fresh record of RTD with fields V..., inherited
+;; fields first, open-coded to one allocation at any width. A record type made at
+;; run time (make-record-type-descriptor) has only record-constructor otherwise,
+;; which takes its arguments through a rest list (~35 ns at nine fields against
+;; 5 ns here). Unchecked: the caller passes exactly RTD's field count.
+;; sa-record-proc is the same as a procedure, for apply. Chez-only, like the slot
+;; ops above: records.ss's wide family is the one user, and its Gambit expansion
+;; does not reach for them.
+(define-syntax sa-record (syntax-rules () ((_ rtd v ...) (#3%$record rtd v ...))))
+(define sa-record-proc #%$record)
 ;; (sa-define-inlinable! sym expr) -> the value. Defines SYM at top level to
 ;; EXPR's value, and on a kernel carrying chez-patches/0010 records EXPR's
 ;; inlining information as a library export's is recorded, so that code
@@ -2476,6 +2486,29 @@
   (let* ((b (#%$sgetprop sym '*clo* #f))
          (a (and (box? b) (assq (machine-type) (unbox b)))))
     (and a (vector? (cdr a)) (vector-ref (cdr a) 1) #t)))
+;; (sa-with-spin-lock b e) -> e's value, evaluated holding the lock word in box b
+;; (#f free, #t held). For a section that is one short table operation, where a
+;; mutex costs more than the work. Interrupts are off while it is held, so no
+;; fiber switch or collection lands inside and the holder finishes promptly; a
+;; waiter retries with them on, so it still reaches a collection's rendezvous.
+;; box-cas! may refuse spuriously on arm64, which only costs a retry here.
+;; e must not raise, park or block: nothing releases the word on a non-local
+;; exit, so the lock would stay held and this thread's interrupts off. Keep it
+;; to one table operation on arguments known to be valid.
+(define-syntax sa-with-spin-lock
+  (syntax-rules ()
+    ((_ b e)
+     (let retry ()
+       (disable-interrupts)
+       (if (box-cas! b #f #t)
+           (begin
+             (memory-order-acquire)
+             (let ((r e))
+               (memory-order-release)
+               (let rel () (unless (box-cas! b #t #f) (rel)))
+               (enable-interrupts)
+               r))
+           (begin (enable-interrupts) (retry)))))))
 (define-syntax sa-ufx+ (syntax-rules () ((_ a b) (#3%fx+ a b))))
 (define-syntax sa-ufx- (syntax-rules () ((_ a b) (#3%fx- a b))))
 (define-syntax sa-ufx<? (syntax-rules () ((_ a b) (#3%fx<? a b))))

@@ -462,10 +462,20 @@
 ;; Collection hash mixers — exact ports of Murmur3 Java methods
 ;; ============================================================================
 
+;; Murmur3.mixCollHash. Every map entry's hash ends here (entry-hasheq, twice
+;; per entry counting the collection's own), so it runs in the unsigned domain
+;; murmur3-hash-fixnum-u32 uses: mixK1, mixH1 from seed 0 and fmix, with one
+;; sign conversion at the end instead of one around every step.
 (define (mix-coll-hash hash count)
-  (let* ((k1 (murmur3-mix-k1 hash))
-         (h1 (murmur3-mix-h1 murmur3-seed k1)))
-    (murmur3-fmix h1 count)))
+  (let* ((k1 (mulu32 (rotlu32 (mulu32 (u32 hash) murmur3-C1) 15) murmur3-C2))
+         (h1 (addu32 (mulu32 (rotlu32 k1 13) 5) #xe6546b64))
+         (h1 (hash-fxxor h1 (u32 count)))
+         (h1 (hash-fxxor h1 (hash-fxsrl h1 16)))
+         (h1 (mulu32 h1 #x85ebca6b))
+         (h1 (hash-fxxor h1 (hash-fxsrl h1 13)))
+         (h1 (mulu32 h1 #xc2b2ae35))
+         (h1 (hash-fxxor h1 (hash-fxsrl h1 16))))
+    (i32 h1)))
 
 ;; hash-ordered and hash-unordered operate over a Jolt seq (cseq/nil).
 ;; Called from seq.ss (seq-hash) and collections.ss (jolt-coll-hash).
@@ -478,12 +488,24 @@
               (hash-fx+ n 1)
               (i32 (hash-fx+ (hash-fx* 31 h) (jolt-hasheq (seq-first xs))))))))
 
+;; jolt-hasheq with its two commonest map keys and values answered inline: a
+;; keyword's cached hash and a fixnum's murmur, ahead of the dispatch cond.
+(define-syntax hasheq/inline
+  (syntax-rules ()
+    ((_ x) (let ((v x))
+             (cond ((fixnum? v) (i32 (murmur3-hash-fixnum-u32 v)))
+                   ((keyword? v) (keyword-t-khash v))
+                   (else (jolt-hasheq v)))))))
 ;; Compute hash-ordered of a 2-element sequence [k v] — exactly what
 ;; MapEntry-as-vector yields on the JVM. Inlined to avoid cseq allocs.
+;; entry-key-part is the key's half, which a record type computes once per
+;; field (records.ss jrdesc-hash-parts); entry-hasheq/kpart finishes from it.
+(define (entry-key-part k)
+  (hash-fx* 31 (i32 (hash-fx+ 31 (hasheq/inline k)))))
+(define (entry-hasheq/kpart kp v)
+  (mix-coll-hash (i32 (hash-fx+ kp (hasheq/inline v))) 2))
 (define (entry-hasheq k v)
-  (let* ((h1 (i32 (hash-fx+ 31 (jolt-hasheq k))))
-         (h2 (i32 (hash-fx+ (hash-fx* 31 h1) (jolt-hasheq v)))))
-    (mix-coll-hash h2 2)))
+  (entry-hasheq/kpart (entry-key-part k) v))
 
 (define (hash-unordered xs)
   (let loop ((xs xs) (n 0) (h 0))
@@ -890,20 +912,18 @@
     ;; Collections (map/set) → hashUnordered (Murmur3.hashUnordered)
     ((pmap? x)
      (or (and (not (= 0 (pmap-hasheq x))) (pmap-hasheq x))
-         (let* ((result (pmap-fold x
-                         (lambda (k v acc)
-                           (cons (add32 (car acc) (entry-hasheq k v))
-                                 (fx+ (cdr acc) 1)))
-                         (cons 0 0)))
-                (h (mix-coll-hash (car result) (cdr result))))
+         ;; the sum alone through the fold (the count is the map's own), so an
+         ;; entry costs its hash and no accumulator pair
+         (let ((h (mix-coll-hash
+                   (pmap-fold x (lambda (k v acc) (add32 acc (entry-hasheq k v))) 0)
+                   (pmap-cnt x))))
            (pmap-hasheq-set! x h)
            h)))
     ((pset? x)
      (or (and (not (= 0 (pset-hasheq x))) (pset-hasheq x))
-         (let* ((result (pset-fold x
-                         (lambda (e acc) (cons (+ (car acc) (jolt-hasheq e)) (fx+ (cdr acc) 1)))
-                         (cons 0 0)))
-                (h (mix-coll-hash (car result) (cdr result))))
+         (let ((h (mix-coll-hash
+                   (pset-fold x (lambda (e acc) (add32 acc (hasheq/inline e))) 0)
+                   (pset-count x))))
            (pset-hasheq-set! x h)
            h)))
     ((procedure? x) (procedure-hasheq x))   ; direct fallback callers too

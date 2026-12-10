@@ -815,7 +815,10 @@
                    ((6) (jrec-fixed-ctor make-jrec6 desc co slow (a0 a1 a2 a3 a4 a5) (0 1 2 3 4 5)))
                    ((7) (jrec-fixed-ctor make-jrec7 desc co slow (a0 a1 a2 a3 a4 a5 a6) (0 1 2 3 4 5 6)))
                    ((8) (jrec-fixed-ctor make-jrec8 desc co slow (a0 a1 a2 a3 a4 a5 a6 a7) (0 1 2 3 4 5 6 7)))
-                   (else (lambda args (slow args))))))
+                   ;; wider: the generated per-width positional ctor (records.ss
+                   ;; jrec-wide-ctor), the variadic path past its bound
+                   (else (or (jrec-wide-ctor nf desc co slow)
+                             (lambda args (slow args)))))))
     ;; Register the ctor under its fully-qualified tag ("ns.Name") — a bare
     ;; (Name. …) in the DEFINING ns is qualified to this by the analyzer, so a
     ;; deftype whose simple name collides with a built-in host class (tools.reader's

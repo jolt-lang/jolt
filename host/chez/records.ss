@@ -50,22 +50,37 @@
 ;; compiles the case to a jump/binary search instead of an arity-predicate chain.
 (define (jrdesc-nfields d) (vector-length (jrdesc-fkeys d)))
 ;; An instance: the shared descriptor + an extension map (jolt-nil unless
-;; non-field keys have been assoc'd on) + the field values INLINE in the record.
-;; Fields are flattened into per-field-count native record types jrec1..jrec8,
-;; each a child of jrec carrying desc+ext as inherited fields; a record with more
-;; than 8 fields spills into jrec* (desc+ext+ a vals vector). One heap object per
-;; record (two for spill), and a field read is a direct slot, not a vector
-;; indirection. jrec-desc/jrec-ext are inherited accessors, so every child (and
-;; spill) answers them — desc-keyed dispatch/PIC stays uniform.
+;; non-field keys have been assoc'd on) + the field values INLINE in the record,
+;; at any width, as a JVM deftype class holds one real field per declared field.
+;; Up to eight fields the types are declared here, jrec1..jrec8, each a child of
+;; jrec carrying desc+ext+hasheq+meta as inherited fields. A wider type's record
+;; type is made when the first type of that width is defined (jrec-wide-rtd), a
+;; child of jrec with the same four fields first, so field I of a record of any
+;; width is record slot 4 + I. One heap object per record, and a field read is a
+;; direct slot. jrec-desc/jrec-ext are inherited accessors, so every child
+;; answers them — desc-keyed dispatch/PIC stays uniform.
+;;
+;; The Gambit host (gen-records.ss expands this use with a trailing `gambit`)
+;; cannot make a record type at run time, so there a type wider than eight keeps
+;; its fields in a value vector, jrec* (desc+ext+hasheq+meta + vals): two heap
+;; objects, a vector indirection per read.
+;;
+;; WIDE-N bounds the fixed-arity code generated for wide types: the
+;; constructor's positional arity, assoc's copy, jrec-copy. A type wider than
+;; that still gets one inline record, built through apply over a list, as the
+;; JVM's positional factory takes a type past twenty fields through `& overage`.
 (define-syntax define-jrec-family
   (lambda (x)
     (syntax-case x ()
-      ((_ max-n)
-       (let ((tid (car (syntax->list x))) (mn (syntax->datum #'max-n)))
+      ((_ max-n wide-n . host-opt)
+       (let ((tid (car (syntax->list x))) (mn (syntax->datum #'max-n))
+             (wn (syntax->datum #'wide-n))
+             (gambit? (equal? (syntax->datum #'host-opt) '(gambit))))
          (define (range lo hi)
            (let loop ((i hi) (acc '())) (if (< i lo) acc (loop (- i 1) (cons i acc)))))
          (define (sym fmt . args) (string->symbol (apply format #f fmt args)))
          (define (fsym i) (sym "f~a" i))
+         (define (asym i) (sym "a~a" i))
          (define (pred k) (sym "jrec~a?" k))
          (define (rtname k) (sym "jrec~a" k))
          (define (mkname k) (sym "make-jrec~a" k))
@@ -73,6 +88,7 @@
          (define (acc k i) (sym "jrec~a-f~a" k i))
          (define (mut k i) (sym "jrec~a-f~a-set!" k i))
          (define (fsyms k) (map fsym (range 0 (- k 1))))
+         (define wide-ks (range (+ mn 1) wn))
          ;; The base type jrec (desc ext hasheq meta) is defined in values.ss,
          ;; ahead of the dispatchers that test jrec?; the children inherit its
          ;; four fields. make-jrecN is the raw ctor, so every call passes the
@@ -87,89 +103,227 @@
               (parent jrec)
               (fields ,@(map (lambda (f) `(mutable ,f)) (fsyms k)))
               (nongenerative ,(ngname k))))
-         (define spill-def
-           '(define-record-type (jrec* make-jrec* jrec*?)
-             (parent jrec) (fields (mutable vals)) (nongenerative chez-jrecsp-v3)))
+         ;; --- the wide layout, per host ---------------------------------------
+         ;; Chez: the record type of width N, made once per process under its
+         ;; nongenerative uid chez-jrecw<N>-v1 (so an image's records restore
+         ;; into it), parent jrec. Published copy-on-write in a vector the
+         ;; reader indexes without a lock; a miss takes the mutex and looks
+         ;; again. Those uids are image surface, like the declared family's.
+         (define wide-defs
+           (if gambit?
+               '((define-record-type (jrec* make-jrec* jrec*?)
+                   (parent jrec) (fields (mutable vals)) (nongenerative chez-jrecsp-v3)))
+               '((define jrec-wide-rtd-vec (make-vector 0 #f))
+                 (define jrec-wide-mu (make-mutex))
+                 (define (jrec-wide-rtd-make n)
+                   (make-record-type-descriptor
+                     (string->symbol (format "jrec~a" n)) (record-type-descriptor jrec)
+                     (string->symbol (format "chez-jrecw~a-v1" n)) #f #f
+                     (let ((v (make-vector n)))
+                       (do ((i 0 (fx+ i 1))) ((fx=? i n) v)
+                         (vector-set! v i (list 'mutable (string->symbol (format "f~a" i))))))))
+                 (define (jrec-wide-rtd n)
+                   (let ((v jrec-wide-rtd-vec))
+                     (or (and (fx<? n (vector-length v)) (vector-ref v n))
+                         (jolt-with-mutex jrec-wide-mu
+                           (let ((v jrec-wide-rtd-vec))
+                             (or (and (fx<? n (vector-length v)) (vector-ref v n))
+                                 (let ((r (jrec-wide-rtd-make n))
+                                       (nv (make-vector (fxmax (fx+ n 1) (vector-length v)) #f)))
+                                   (do ((i 0 (fx+ i 1))) ((fx=? i (vector-length v)))
+                                     (vector-set! nv i (vector-ref v i)))
+                                   (vector-set! nv n r)
+                                   (memory-order-release)
+                                   (set! jrec-wide-rtd-vec nv)
+                                   r)))))))
+                 ;; a wide record from its field values in a list, past WIDE-N
+                 (define (jrec-wide-make/list rtd desc ext hasheq meta fields)
+                   (apply sa-record-proc rtd desc ext hasheq meta fields))
+                 ;; RTD's own fields read back in order, for that same path
+                 (define (jrec-wide-fields/list src n ov ov-val)
+                   (let loop ((i (fx- n 1)) (acc '()))
+                     (if (fx<? i 0) acc
+                         (loop (fx- i 1)
+                               (cons (if (eqv? ov i) ov-val (sa-record-slot src (fx+ 4 i))) acc))))))))
+         ;; jrec-inline-max: the widest type whose fields sit in record slots
+         ;; (records-dispatch.ss jrec-field-place reads it)
+         (define inline-max-def
+           `(define jrec-inline-max ,(if gambit? mn (most-positive-fixnum))))
+         ;; On Chez every width sits in record slots 4.., so the field ops are
+         ;; one descriptor read and one slot access at any width, where a
+         ;; per-width cond of family predicates cost 6-8 ns a call (a record
+         ;; compare reads every field twice). A descriptor is only ever given to
+         ;; records of its own type's layout, so its field count bounds the
+         ;; slot. Gambit keeps the family accessors and the jrec* spill.
          (define nfields-def
-           `(define (jrec-nfields r)
-              (cond ,@(map (lambda (k) `((,(pred k) r) ,k)) (range 1 mn))
-                    ((jrec*? r) (vector-length (jrec*-vals r)))
-                    (else 0))))
+           (if gambit?
+               `(define (jrec-nfields r)
+                  (cond ,@(map (lambda (k) `((,(pred k) r) ,k)) (range 1 mn))
+                        ((jrec*? r) (vector-length (jrec*-vals r)))
+                        (else 0)))
+               '(define (jrec-nfields r)
+                  (if (jrec? r) (jrdesc-nfields (jrec-desc r)) 0))))
           (define (ref-case k)
             `((,k)
               (case i
                 ,@(map (lambda (i) `((,i) (,(acc k i) r))) (range 0 (- k 1)))
                 (else (error 'jrec-field-ref "index out of range" i)))))
           (define fieldref-def
-            `(define (jrec-field-ref r i)
-               (let ((n (jrdesc-nfields (jrec-desc r))))
-                 (case n
-                   ,@(map ref-case (range 1 mn))
-                   (else (if (jrec*? r) (vector-ref (jrec*-vals r) i)
-                             (error 'jrec-field-ref "not a fielded record" r)))))))
+            (if gambit?
+                `(define (jrec-field-ref r i)
+                   (case (jrdesc-nfields (jrec-desc r))
+                     ,@(map ref-case (range 1 mn))
+                     (else (if (jrec*? r) (vector-ref (jrec*-vals r) i)
+                               (error 'jrec-field-ref "not a fielded record" r)))))
+                '(define (jrec-field-ref r i)
+                   (if (and (fixnum? i) (fx<? -1 i (jrdesc-nfields (jrec-desc r))))
+                       (sa-record-slot r (fx+ 4 i))
+                       (error 'jrec-field-ref "index out of range" i)))))
+          ;; jrec-field-ref/u: field I of R where the caller has already bounded
+          ;; I by R's descriptor (a loop to its field count). Unchecked on Chez.
+          (define fieldref-u-def
+            (if gambit?
+                '(define (jrec-field-ref/u r i) (jrec-field-ref r i))
+                '(define-syntax jrec-field-ref/u
+                   (syntax-rules () ((_ r i) (sa-record-slot r (fx+ 4 i)))))))
          (define (set-branch k)
            `((,(pred k) r)
              (case i
                ,@(map (lambda (i) `((,i) (,(mut k i) r v))) (range 0 (- k 1)))
                (else (error 'jrec-field-set! "index out of range" i)))))
          (define fieldset-def
-           `(define (jrec-field-set! r i v)
-              (cond ,@(map set-branch (range 1 mn))
-                    ((jrec*? r) (vector-set! (jrec*-vals r) i v))
-                    (else (error 'jrec-field-set! "not a fielded record" r)))))
+           (if gambit?
+               `(define (jrec-field-set! r i v)
+                  (cond ,@(map set-branch (range 1 mn))
+                        ((jrec*? r) (vector-set! (jrec*-vals r) i v))
+                        (else (error 'jrec-field-set! "not a fielded record" r))))
+               '(define (jrec-field-set! r i v)
+                  (if (and (jrec? r) (fixnum? i) (fx<? -1 i (jrdesc-nfields (jrec-desc r))))
+                      (sa-record-slot-set! r (fx+ 4 i) v)
+                      (error 'jrec-field-set! "not a fielded record" r)))))
          (define (fieldat-branch k)
            `((,(pred k) r)
              (case i
                ,@(map (lambda (i) `((,i) (,(acc k i) r))) (range 0 (- k 1)))
                (else (jolt-get r k)))))
          (define fieldat-def
-           `(define (jrec-field-at r i k)
-              (cond ,@(map fieldat-branch (range 1 mn))
-                    ((jrec*? r) (if (fx< i (vector-length (jrec*-vals r)))
-                                    (vector-ref (jrec*-vals r) i) (jolt-get r k)))
-                    (else (jolt-get r k)))))
+           (if gambit?
+               `(define (jrec-field-at r i k)
+                  (cond ,@(map fieldat-branch (range 1 mn))
+                        ((jrec*? r) (if (fx< i (vector-length (jrec*-vals r)))
+                                        (vector-ref (jrec*-vals r) i) (jolt-get r k)))
+                        (else (jolt-get r k))))
+               '(define (jrec-field-at r i k)
+                  (if (and (jrec? r) (fixnum? i) (fx<? -1 i (jrdesc-nfields (jrec-desc r))))
+                      (sa-record-slot r (fx+ 4 i))
+                      (jolt-get r k)))))
           (define ctor-vec-def
             `(define jrec-ctor-vec (vector ,@(map mkname (range 0 mn)))))
+          ;; a wide record of K fields, field J from (FIELD J): Chez allocates the
+          ;; width's record type with $record, inline at any width; Gambit fills
+          ;; a jrec*'s value vector
+          (define (wide-alloc k rtd desc ext hasheq meta field)
+            (if gambit?
+                `(make-jrec* ,desc ,ext ,hasheq ,meta (vector ,@(map field (range 0 (- k 1)))))
+                `(sa-record ,rtd ,desc ,ext ,hasheq ,meta ,@(map field (range 0 (- k 1))))))
+          (define (wide-slot k src j)
+            (if gambit? `(vector-ref (jrec*-vals ,src) ,j) `(sa-record-slot ,src ,(+ 4 j))))
           ;; make-jrec-from-existing: build a fresh jrec of SRC's type sharing its
           ;; descriptor, with EXT and field values copied straight from SRC's inline
           ;; slots (direct reads — no intermediate field vector, no vector->list, no
           ;; rest-list allocation). When OV is a fixnum field index that one slot takes
           ;; OV-VAL instead (the assoc path's changed field); OV #f copies every field
-          ;; verbatim (dissoc / meta-copy). Spill (>8 fields) copies the backing vals
-          ;; vector. Replaces the old jrec-vals + jrec-vec-copy + make-jrec triple-copy.
+          ;; verbatim (dissoc / meta-copy). A wide record's type is SRC's own.
+          ;; A field of the declared family is read unchecked on Chez, as a wide
+          ;; one is: the descriptor's field count already fixed SRC's type, and
+          ;; at optimize-level 2 each jrecN-fI tests it again (eight tests in an
+          ;; eight-field copy, a third of an assoc).
+          (define (narrow-slot k src j)
+            (if gambit? `(,(acc k j) ,src) `(sa-record-slot ,src ,(+ 4 j))))
           (define (fromexisting-clause k)
             `((,k) (,(mkname k) desc ext 0 meta
-                    ,@(map (lambda (j) `(if (eq? ov ,j) ov-val (,(acc k j) src)))
+                    ,@(map (lambda (j) `(if (eq? ov ,j) ov-val ,(narrow-slot k 'src j)))
                            (range 0 (- k 1))))))
+          (define (fromexisting-wide k)
+            `((,k) ,(wide-alloc k '(record-rtd src) 'desc 'ext 0 'meta
+                                (lambda (j) `(if (eq? ov ,j) ov-val ,(wide-slot k 'src j))))))
           (define fromexisting-def
             `(define (make-jrec-from-existing src ov ov-val ext)
                (let ((desc (jrec-desc src)) (meta (jrec-meta src)))
                  (case (jrdesc-nfields desc)
                    ((0) (make-jrec0 desc ext 0 meta))
                    ,@(map fromexisting-clause (range 1 mn))
-                   (else (let ((nv (jrec-vec-copy (jrec*-vals src))))
-                           (when ov (vector-set! nv ov ov-val))
-                           (make-jrec* desc ext 0 meta nv)))))))
+                   ,@(map fromexisting-wide wide-ks)
+                   (else
+                    ,(if gambit?
+                         '(let ((nv (jrec-vec-copy (jrec*-vals src))))
+                            (when ov (vector-set! nv ov ov-val))
+                            (make-jrec* desc ext 0 meta nv))
+                         '(jrec-wide-make/list (record-rtd src) desc ext 0 meta
+                            (jrec-wide-fields/list src (jrdesc-nfields desc) ov ov-val))))))))
           ;; jrec-copy: a fresh record equal to SRC in every slot, its cached
           ;; hasheq included (equal contents hash alike). Only for a defrecord,
-          ;; whose fields never change: the spill copy shares the vals vector.
+          ;; whose fields never change: the Gambit spill copy shares the vals vector.
           (define (copy-clause k)
             `((,k) (,(mkname k) desc (jrec-ext src) (jrec-hasheq src) (jrec-meta src)
-                    ,@(map (lambda (j) `(,(acc k j) src)) (range 0 (- k 1))))))
+                    ,@(map (lambda (j) (narrow-slot k 'src j)) (range 0 (- k 1))))))
+          (define (copy-wide k)
+            `((,k) ,(wide-alloc k '(record-rtd src) 'desc '(jrec-ext src) '(jrec-hasheq src)
+                                '(jrec-meta src) (lambda (j) (wide-slot k 'src j)))))
           (define copy-def
             `(define (jrec-copy src)
                (let ((desc (jrec-desc src)))
                  (case (jrdesc-nfields desc)
                    ((0) (make-jrec0 desc (jrec-ext src) (jrec-hasheq src) (jrec-meta src)))
                    ,@(map copy-clause (range 1 mn))
-                   (else (make-jrec* desc (jrec-ext src) (jrec-hasheq src) (jrec-meta src)
-                                     (jrec*-vals src)))))))
+                   ,@(if gambit? '() (map copy-wide wide-ks))
+                   (else
+                    ,(if gambit?
+                         '(make-jrec* desc (jrec-ext src) (jrec-hasheq src) (jrec-meta src)
+                                      (jrec*-vals src))
+                         '(jrec-wide-make/list (record-rtd src) desc (jrec-ext src)
+                            (jrec-hasheq src) (jrec-meta src)
+                            (jrec-wide-fields/list src (jrdesc-nfields desc) #f #f))))))))
+          ;; make-jrec-wide: a record of more than MN fields from a field vector
+          ;; (make-jrec's wide arm)
+          (define (fromvec-wide k)
+            `((,k) ,(wide-alloc k '(jrec-wide-rtd n) 'desc 'ext 0 'jolt-nil
+                                (lambda (j) `(vector-ref vals ,j)))))
+          (define fromvec-def
+            `(define (make-jrec-wide desc vals ext)
+               (let ((n (vector-length vals)))
+                 ,(if gambit?
+                      '(make-jrec* desc ext 0 jolt-nil vals)
+                      `(case n
+                         ,@(map fromvec-wide wide-ks)
+                         (else (jrec-wide-make/list (jrec-wide-rtd n) desc ext 0 jolt-nil
+                                                    (vector->list vals))))))))
+          ;; jrec-wide-ctor: the positional constructor of a type of N > MN
+          ;; fields, as make-deftype-ctor's jrec-fixed-ctor is for the declared
+          ;; family: one allocation at the positional arity, a ^double field
+          ;; widened when CO flags it, every other arity to SLOW. #f past WIDE-N,
+          ;; where the variadic path builds the record.
+          (define (widector-clause k)
+            (let ((as (map asym (range 0 (- k 1)))))
+              `((,k)
+                (let ((rtd ,(if gambit? #f `(jrec-wide-rtd ,k))))
+                  (case-lambda
+                    (,as ,(wide-alloc k 'rtd 'desc 'jolt-nil 0 'jolt-nil
+                                      (lambda (j) `(if (and co (vector-ref co ,j))
+                                                       (jolt-rec-dbl ,(asym j)) ,(asym j)))))
+                    (args (slow args)))))))
+          (define widector-def
+            `(define (jrec-wide-ctor n desc co slow)
+               (case n
+                 ,@(map widector-clause wide-ks)
+                 (else #f))))
           (datum->syntax tid
             `(begin ,@(map child-def (range 1 mn))
-                    ,spill-def
-                    ,nfields-def ,fieldref-def ,fieldset-def ,fieldat-def
-                    ,ctor-vec-def ,fromexisting-def ,copy-def)))))))
-(define-jrec-family 8)
+                    ,@wide-defs
+                    ,inline-max-def
+                    ,nfields-def ,fieldref-def ,fieldref-u-def ,fieldset-def ,fieldat-def
+                    ,ctor-vec-def ,fromexisting-def ,copy-def ,fromvec-def ,widector-def)))))))
+(define-jrec-family 8 32)
 ;; compatibility ctor (desc vals-vector ext): dispatches to the native per-arity
 ;; ctor. The hot ctor paths (make-deftype-ctor / backend inline emission) build
 ;; the native ctor directly; this remains for meta-copy and callers still holding
@@ -178,7 +332,7 @@
   (let ((n (vector-length vals)))
     (if (fx<= n 8)
         (apply (vector-ref jrec-ctor-vec n) desc ext 0 jolt-nil (vector->list vals))
-        (make-jrec* desc ext 0 jolt-nil vals))))
+        (make-jrec-wide desc vals ext))))
 ;; One throwaway record, built here at load and reused, for the arm registries to
 ;; probe a candidate predicate against (reject-fast-type-claim!, values.ss).
 ;; Built ONCE rather than per registration: registrations also happen at runtime,
@@ -847,47 +1001,57 @@
            (and (or (eq? da db) (fx=? n (jrdesc-nfields db)))
                 (let loop ((i 0))
                   (or (fx=? i n)
-                      (and (jolt=2 (jrec-field-ref a i) (jrec-field-ref b i)) (loop (fx+ i 1)))))))
+                      (and (let ((x (jrec-field-ref/u a i)) (y (jrec-field-ref/u b i)))
+                             ;; the same fixnum, keyword or nil is equal without
+                             ;; the call (eq? alone is not =: a NaN is eq? to itself)
+                             (or (and (eq? x y) (or (fixnum? x) (keyword? x) (jolt-nil? x)))
+                                 (jolt=2 x y)))
+                           (loop (fx+ i 1)))))))
          (jrec-ext=? (jrec-ext a) (jrec-ext b)))))
-;; The class-hash half of a record's hash is a murmur over the type tag, so it
-;; is a per-TYPE constant — but it was recomputed on every hash of every
-;; instance, walking the tag's characters each time. A symbol's hasheq is cached
-;; by identity for exactly this reason (symbol-hasheq, hasheq.ss); this is the
-;; same cache keyed by descriptor. Weak, so a redefined type's descriptor stays
-;; collectable; no epoch guard because a descriptor's tag never changes.
+;; What a record's hash needs that depends only on its TYPE, computed once per
+;; descriptor: slot 0 the class-hash half (a murmur over the type tag, which
+;; every hash used to recompute by walking the tag's characters), slot 1+i the
+;; key half of field i's entry hash (hasheq.ss entry-key-part), so a field costs
+;; its value's hash and one mix. A symbol's hasheq is cached by identity for the
+;; same reason (symbol-hasheq, hasheq.ss). Weak, so a redefined type's descriptor
+;; stays collectable; no epoch guard because a descriptor's tag and fields never
+;; change.
 (define jrdesc-class-hash-tbl (make-weak-eq-hashtable))
-(define jrdesc-class-hash-mu (make-mutex))
-(define (jrdesc-class-hash d)
-  (or (hashtable-ref jrdesc-class-hash-tbl d #f)
-      (let ((h (compute-symbol-hasheq #f (jrdesc-tag d))))
-        (jolt-with-mutex jrdesc-class-hash-mu (hashtable-set! jrdesc-class-hash-tbl d h))
-        h)))
+;; Both the read and the write take the lock: a weak table's resize relinks the
+;; cells a reader is walking, so an unlocked read can fault (seq.ss's
+;; variadic-fixed-arity-tbl, same lock for the same reason).
+(define jrdesc-class-hash-mu (box #f))
+(define (jrdesc-hash-parts d)
+  (or (sa-with-spin-lock jrdesc-class-hash-mu (hashtable-ref jrdesc-class-hash-tbl d #f))
+      (let* ((fkeys (jrdesc-fkeys d))
+             (n (vector-length fkeys))
+             (v (make-vector (fx+ n 1))))
+        (vector-set! v 0 (compute-symbol-hasheq #f (jrdesc-tag d)))
+        (do ((i 0 (fx+ i 1))) ((fx=? i n))
+          (vector-set! v (fx+ i 1) (entry-key-part (vector-ref fkeys i))))
+        (sa-with-spin-lock jrdesc-class-hash-mu (hashtable-set! jrdesc-class-hash-tbl d v))
+        v)))
 (define (jrec-hash r)
   ;; JVM defrecord hasheq: (bit-xor class-hash map-hasheq)
   ;; class-hash = (hash classname-symbol).
   ;; Jolt symbols store qualified names as a single flat string (e.g. "user.Point")
   ;; with ns=#f, so class-hash = compute-symbol-hasheq(#f, tag).
   ;; map-hasheq = Murmur3.hashUnordered over fields+ext entries
-  (let* ((class-hash (jrdesc-class-hash (jrec-desc r)))
-         (fkeys (jrdesc-fkeys (jrec-desc r)))
+  (let* ((parts (jrdesc-hash-parts (jrec-desc r)))
          (n (jrec-nfields r))
-         (result (let loop ((i 0) (acc 0) (cnt 0))
-                   (if (= i n)
-                       (cons acc cnt)
-                       (loop (+ i 1)
-                             (add32 acc (entry-hasheq (vector-ref fkeys i)
-                                                      (jrec-field-ref r i)))
-                             (+ cnt 1)))))
+         (fsum (let loop ((i 0) (acc 0))
+                 (if (fx=? i n)
+                     acc
+                     (loop (fx+ i 1)
+                           (add32 acc (entry-hasheq/kpart (vector-ref parts (fx+ i 1))
+                                                          (jrec-field-ref/u r i)))))))
          (ext (jrec-ext r))
-         (total (if (jolt-nil? ext)
-                    result
-                    (pmap-fold ext
-                               (lambda (k v a)
-                                 (cons (add32 (car a) (entry-hasheq k v))
-                                       (+ (cdr a) 1)))
-                               result)))
-         (map-hash (mix-coll-hash (car total) (cdr total))))
-    (i32 (bitwise-xor class-hash map-hash))))
+         (map-hash (if (jolt-nil? ext)
+                       (mix-coll-hash fsum n)
+                       (mix-coll-hash
+                        (pmap-fold ext (lambda (k v a) (add32 a (entry-hasheq k v))) fsum)
+                        (fx+ n (pmap-cnt ext))))))
+    (i32 (bitwise-xor (vector-ref parts 0) map-hash))))
 ;; A non-record deftype that declares a collection interface prints in THAT
 ;; collection's shape, which is how print-method dispatches on the JVM: ISeq as
 ;; (…), IPersistentVector as […], IPersistentSet as #{…}, IPersistentMap as

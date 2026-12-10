@@ -883,7 +883,8 @@
 ;; accessor itself, guarded by the descriptor the site cached once it checked the
 ;; layout (records-dispatch.ss jrec-own-slot-miss) -- a field reference in a
 ;; method body is a getfield on the JVM, and through jrec-own-field it was three
-;; calls deep. A type of more than eight fields keeps them in jrec*'s vector.
+;; calls deep. On Chez a field of any width is the slot 4 + I; on Gambit a type of
+;; more than eight fields keeps them in jrec*'s vector.
 (defn- deftype-slot-call? [fnode arg-nodes nm n]
   (and *const-pool* (var-cache?)
        (= :var (:op fnode)) (= "clojure.core" (:ns fnode)) (= nm (:name fnode))
