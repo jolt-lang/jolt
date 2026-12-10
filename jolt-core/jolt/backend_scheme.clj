@@ -40,7 +40,7 @@
                      emit-devirt-call emit-fl-aget emit-fl-aset
                      emit-host-static-call emit-numeric emit-pic-call
                      emit-rec-type-check emit-record-ctor emit-seed-callable-invoke
-                     ifn-kind lookup-restore native-op node-inline-chain ordered-call emit-open-call defn-self-call
+                     ifn-kind lookup-restore native-op node-inline-chain ordered-call emit-open-call defn-self-call host-call-order?
                      plain-call record-ctor-shape site-literal site-restore
                      sited-tail-call stdlib-var? struct-field-index kw-site-head]]
             [jolt.backend-scheme.literals :as literals :refer [emit-const]]
@@ -1302,7 +1302,8 @@
       ;; non-tail call restores the slot like any other
       ;; (returning-call?) -- unless the receiver is proven a
       ;; string, keyword or string builder, a host method.
-      (let [call (host-call-emit emit node)]
+      ;; operands bound in source order when that shows (host-call-order?)
+      (let [call (host-call-emit emit (cond-> node (host-call-order? node) (assoc :order? true)))]
         (note-tail-call! tail?)
         (if (and (trace-frames?) (not tail?)
                  (not (contains? #{:str :kw :sb :sbuf} (:target-type node))))
@@ -1420,16 +1421,20 @@
     ;; class, the JVM's (R. f … meta ext) arity) is the runtime's class lookup.
     :host-new (let [arg-nodes (:args node)
                     s (record-shape-for-class (:class node))]
+                ;; Args bound in source order when ordering is observable:
+                ;; (UUID. (.getLong in) (.getLong in)) must read the high half
+                ;; first, as on the JVM.
+                (ordered-call arg-nodes (mapv emit arg-nodes)
+                 (fn [args]
                 (if (and s (= (count (get s :fields)) (count arg-nodes)) (<= (count arg-nodes) 6))
-                  (emit-record-ctor s arg-nodes (mapv emit arg-nodes))
-                  (let [args (map emit arg-nodes)
-                        tail (if (empty? args) "" (str " " (str/join " " args)))]
+                  (emit-record-ctor s arg-nodes args)
+                  (let [tail (if (empty? args) "" (str " " (str/join " " args)))]
                     ;; a per-site cache of the resolved ctor on Chez, in a pool
                     ;; (host-static.ss host-new-site/i)
                     (if (and (not= :gambit (session/target)) *const-pool* (var-cache?))
                       (str "(host-new-site/i " (hoist-const-per-site "(host-new-site-make)") " "
                            (chez-str-lit (:class node)) tail ")")
-                      (str "(host-new " (chez-str-lit (:class node)) tail ")")))))))
+                      (str "(host-new " (chez-str-lit (:class node)) tail ")")))))))))
 
 ;; if: the test is non-tail; then/else inherit the if's tail position.
 ;; do: non-last statements are non-tail; the ret inherits the do's tail position.

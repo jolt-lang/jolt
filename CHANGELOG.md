@@ -179,6 +179,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   as any call does, so it sees a `binding`. Direct-linked builds are
   unchanged.
 
+- **Constructor and instance-method arguments evaluate left to right in
+  compiled code.** `(UUID. (.getLong in) (.getLong in))`, `(Rec. a b)` and
+  `(.put m (f) (g))` ran their arguments right to left once compiled (Chez's
+  operand order at optimize-level 3), so the two reads above swapped halves.
+  Tier-0 already had the JVM's order. A hinted argument is still cast right
+  after it is evaluated.
+
 - **Threads draw their own `rand` streams.** A thread started after its parent
   had called `rand`, `rand-int` or `Math/random` inherited the parent's
   generator state and never reseeded, so every such thread drew the same
