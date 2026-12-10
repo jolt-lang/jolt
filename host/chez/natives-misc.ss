@@ -5,91 +5,167 @@
 ;; (jolt-str-render-one for %s / str of a uuid).
 
 ;; --- UUID --------------------------------------------------------------------
-;; A uuid is a record wrapping its canonical 36-char lowercase string. str -> the
+;; A uuid stores its 128 bits as two signed 64-bit exact integers (matching
+;; java.util.UUID's mostSigBits / leastSigBits), plus a lazily formatted and
+;; cached canonical 36-char lowercase string (#f until str/pr-str needs it, or
+;; reused on parse when the input is already canonical lowercase). str -> the
 ;; bare string; pr-str -> #uuid "…"; not map?/coll?.
-(define-record-type juuid (fields s) (nongenerative chez-juuid-v1))
+(define-record-type juuid (fields msb lsb (mutable str)) (nongenerative chez-juuid-v2))
 (define (jolt-uuid-pred? x) (juuid? x))
 
 (define hexd "0123456789abcdef")
-;; Position of hex digit j within the 8-4-4-4-12 layout: one extra character for
-;; each hyphen already passed (they sit after hex digits 8, 12, 16 and 20).
-(define (uuid-hex-pos j)
-  (fx+ j
-       (if (fx>=? j 8) 1 0) (if (fx>=? j 12) 1 0)
-       (if (fx>=? j 16) 1 0) (if (fx>=? j 20) 1 0)))
+
+(define (uuid-write-hex4! cs p w)
+  (string-set! cs p         (string-ref hexd (fxand (fxarithmetic-shift-right w 12) 15)))
+  (string-set! cs (fx+ p 1) (string-ref hexd (fxand (fxarithmetic-shift-right w 8) 15)))
+  (string-set! cs (fx+ p 2) (string-ref hexd (fxand (fxarithmetic-shift-right w 4) 15)))
+  (string-set! cs (fx+ p 3) (string-ref hexd (fxand w 15))))
+
+(define (uuid-format-halves msb lsb)
+  (let ((cs (make-string 36)))
+    (uuid-write-hex4! cs 0  (bitwise-and (bitwise-arithmetic-shift-right msb 48) #xFFFF))
+    (uuid-write-hex4! cs 4  (bitwise-and (bitwise-arithmetic-shift-right msb 32) #xFFFF))
+    (string-set! cs 8 #\-)
+    (uuid-write-hex4! cs 9  (bitwise-and (bitwise-arithmetic-shift-right msb 16) #xFFFF))
+    (string-set! cs 13 #\-)
+    (uuid-write-hex4! cs 14 (bitwise-and msb #xFFFF))
+    (string-set! cs 18 #\-)
+    (uuid-write-hex4! cs 19 (bitwise-and (bitwise-arithmetic-shift-right lsb 48) #xFFFF))
+    (string-set! cs 23 #\-)
+    (uuid-write-hex4! cs 24 (bitwise-and (bitwise-arithmetic-shift-right lsb 32) #xFFFF))
+    (uuid-write-hex4! cs 28 (bitwise-and (bitwise-arithmetic-shift-right lsb 16) #xFFFF))
+    (uuid-write-hex4! cs 32 (bitwise-and lsb #xFFFF))
+    cs))
+
+;; Canonical 36-char lowercase string, formatted lazily and cached on the record.
+;; Benign race under concurrent callers: uuid-format-halves is pure and produces
+;; an identical immutable string; a single slot store publishes it.
+(define (juuid-s u)
+  (or (juuid-str u)
+      (let ((s (uuid-format-halves (juuid-msb u) (juuid-lsb u))))
+        (juuid-str-set! u s)
+        s)))
+
+;; Pack four 16-bit unsigned chunks (most-significant first) into a signed 64-bit
+;; exact integer in [-2^63, 2^63 - 1]. Portable across 30-bit and 61-bit fixnums.
+(define (uuid-pack-s64 w0 w1 w2 w3)
+  (let ((hi (if (fx>=? w0 #x8000) (fx- w0 #x10000) w0)))
+    (bitwise-ior (bitwise-arithmetic-shift-left hi 48)
+                 (bitwise-arithmetic-shift-left w1 32)
+                 (bitwise-arithmetic-shift-left w2 16)
+                 w3)))
+
 ;; v4 from 16 bytes of OS entropy (jolt-random-bytes), NOT from the seeded PRNG:
 ;; v4 UUIDs get used as session ids and reset tokens, where a guessable value is a
 ;; forgeable one. RFC 4122 then overwrites 6 of the 128 bits — version 4 in the
 ;; high nibble of byte 6, variant 10 in the top two bits of byte 8 — leaving 122
-;; random bits.
-(define (random-uuid-str)
-  (let ((b (jolt-random-bytes 16))
-        (cs (make-string 36)))
-    (bytevector-u8-set! b 6 (fxior (fxand (bytevector-u8-ref b 6) #x0f) #x40))
-    (bytevector-u8-set! b 8 (fxior (fxand (bytevector-u8-ref b 8) #x3f) #x80))
-    (string-set! cs 8 #\-) (string-set! cs 13 #\-)
-    (string-set! cs 18 #\-) (string-set! cs 23 #\-)
-    (let loop ((i 0))
-      (if (fx=? i 16)
-          cs
-          (let ((v (bytevector-u8-ref b i)))
-            (string-set! cs (uuid-hex-pos (fx* i 2))
-                         (string-ref hexd (fxarithmetic-shift-right v 4)))
-            (string-set! cs (uuid-hex-pos (fx+ (fx* i 2) 1))
-                         (string-ref hexd (fxand v 15)))
-            (loop (fx+ i 1)))))))
-(define (jolt-random-uuid) (make-juuid (random-uuid-str)))
-
-;; #uuid literal -> a uuid value (the emitter lowers the :uuid node to this). The
-;; reader already validated the shape; lowercase for value equality.
-(define (jolt-uuid-from-string s) (make-juuid (string-downcase s)))
+;; random bits. Chez installs a zero-allocation buffered fast path over this
+;; binding in rt.ss; Gambit uses this portable definition directly.
+(define (jolt-random-uuid)
+  (let* ((b (jolt-random-bytes 16))
+         (b6 (fxior (fxand (bytevector-u8-ref b 6) #x0f) #x40))
+         (b8 (fxior (fxand (bytevector-u8-ref b 8) #x3f) #x80))
+         (msb (uuid-pack-s64
+                (fxior (fxarithmetic-shift-left (bytevector-u8-ref b 0) 8) (bytevector-u8-ref b 1))
+                (fxior (fxarithmetic-shift-left (bytevector-u8-ref b 2) 8) (bytevector-u8-ref b 3))
+                (fxior (fxarithmetic-shift-left (bytevector-u8-ref b 4) 8) (bytevector-u8-ref b 5))
+                (fxior (fxarithmetic-shift-left b6 8) (bytevector-u8-ref b 7))))
+         (lsb (uuid-pack-s64
+                (fxior (fxarithmetic-shift-left b8 8) (bytevector-u8-ref b 9))
+                (fxior (fxarithmetic-shift-left (bytevector-u8-ref b 10) 8) (bytevector-u8-ref b 11))
+                (fxior (fxarithmetic-shift-left (bytevector-u8-ref b 12) 8) (bytevector-u8-ref b 13))
+                (fxior (fxarithmetic-shift-left (bytevector-u8-ref b 14) 8) (bytevector-u8-ref b 15)))))
+    (make-juuid msb lsb #f)))
 
 ;; parse-uuid: validate the canonical shape (8-4-4-4-12 hex), lowercase, -> uuid;
 ;; nil if the string doesn't conform (Clojure parse-uuid), error on a non-string.
 (define (hex-char? c) (or (and (char>=? c #\0) (char<=? c #\9))
                           (and (char>=? c #\a) (char<=? c #\f))
                           (and (char>=? c #\A) (char<=? c #\F))))
-(define (uuid-shape? s)
+(define (uuid-hexv c)
+  (cond ((and (char>=? c #\0) (char<=? c #\9)) (fx- (char->integer c) 48))
+        ((and (char>=? c #\a) (char<=? c #\f)) (fx- (char->integer c) 87))
+        (else (fx- (char->integer c) 55))))
+
+;; ASCII 0..127 -> hex nibble 0..15, with bit 4 (#x10) set for uppercase A..F; -1 otherwise.
+(define uuid-hex-lut
+  (let ((v (make-vector 128 -1)))
+    (let loop ((i 0))
+      (when (fx<? i 10)
+        (vector-set! v (fx+ 48 i) i)
+        (loop (fx+ i 1))))
+    (let loop ((i 0))
+      (when (fx<? i 6)
+        (vector-set! v (fx+ 97 i) (fx+ 10 i))
+        (vector-set! v (fx+ 65 i) (fx+ 26 i))
+        (loop (fx+ i 1))))
+    v))
+
+(define (uuid-hex-at s i)
+  (let ((cp (char->integer (string-ref s i))))
+    (if (fx<? cp 128) (vector-ref uuid-hex-lut cp) -1)))
+
+;; Parse 4 hex chars at p..p+3 in one pass; returns -1 on any non-hex char,
+;; else a fixnum with bits 0..15 = 16-bit value and bit 16 = uppercase seen.
+(define (uuid-hex4-tagged s p)
+  (let* ((d0 (uuid-hex-at s p))
+         (d1 (uuid-hex-at s (fx+ p 1)))
+         (d2 (uuid-hex-at s (fx+ p 2)))
+         (d3 (uuid-hex-at s (fx+ p 3)))
+         (fl (fxior d0 d1 d2 d3)))
+    (if (fx<? fl 0)
+        -1
+        (fxior (if (fx=? (fxand fl 16) 0) 0 #x10000)
+               (fxarithmetic-shift-left (fxand d0 15) 12)
+               (fxarithmetic-shift-left (fxand d1 15) 8)
+               (fxarithmetic-shift-left (fxand d2 15) 4)
+               (fxand d3 15)))))
+
+;; Validate canonical 8-4-4-4-12 shape and build juuid in one pass, or #f.
+;; Already-lowercase inputs reuse s as the cached string slot (zero extra string
+;; allocation); uppercase inputs leave str #f so juuid-s lazily formats lowercase.
+(define (uuid-try-parse-canonical s)
   (and (string? s) (fx=? (string-length s) 36)
-       (let loop ((i 0))
-         (if (fx=? i 36) #t
-             (let ((c (string-ref s i)))
-               (cond ((or (fx=? i 8) (fx=? i 13) (fx=? i 18) (fx=? i 23)) (and (char=? c #\-) (loop (fx+ i 1))))
-                     ((hex-char? c) (loop (fx+ i 1)))
-                     (else #f)))))))
+       (char=? (string-ref s 8) #\-) (char=? (string-ref s 13) #\-)
+       (char=? (string-ref s 18) #\-) (char=? (string-ref s 23) #\-)
+       (let* ((t0 (uuid-hex4-tagged s 0))  (t1 (uuid-hex4-tagged s 4))
+              (t2 (uuid-hex4-tagged s 9))  (t3 (uuid-hex4-tagged s 14))
+              (t4 (uuid-hex4-tagged s 19)) (t5 (uuid-hex4-tagged s 24))
+              (t6 (uuid-hex4-tagged s 28)) (t7 (uuid-hex4-tagged s 32))
+              (all (fxior t0 t1 t2 t3 t4 t5 t6 t7)))
+         (and (fx>=? all 0)
+              (make-juuid
+                (uuid-pack-s64 (fxand t0 #xFFFF) (fxand t1 #xFFFF)
+                               (fxand t2 #xFFFF) (fxand t3 #xFFFF))
+                (uuid-pack-s64 (fxand t4 #xFFFF) (fxand t5 #xFFFF)
+                               (fxand t6 #xFFFF) (fxand t7 #xFFFF))
+                (if (fx=? (fxand all #x10000) 0) s #f))))))
+
+;; #uuid literal -> a uuid value (the emitter lowers the :uuid node to this). The
+;; reader already validated the shape; falls back to JVM parser for direct
+;; default-data-readers calls.
+(define (jolt-uuid-from-string s)
+  (or (uuid-try-parse-canonical s)
+      (uuid-from-string-jvm s)))
+
 (define (jolt-parse-uuid s)
   (cond ((jolt-nil? s) (throw-jvm (quote NullPointerException) jolt-nil))   ; parse-uuid's (.length s)
         ((not (string? s)) (throw-jvm (quote ClassCastException) (string-append (jolt-final-str s) " cannot be cast to java.lang.String")))
-        ((uuid-shape? s) (make-juuid (string-downcase s)))
+        ((uuid-try-parse-canonical s))
         (else jolt-nil)))
 
 ;; uuid? / random-uuid / parse-uuid are OVERLAY fns (they read :jolt/type), so
 ;; the prelude would clobber a def-var! here — they're asserted in post-prelude.ss.
 
 ;; --- java.util.UUID bit views ------------------------------------------------
-;; The canonical string is the stored representation; the JVM's two-long view is
-;; derived by parsing its 32 hex digits. The longs are SIGNED, and that is
-;; observable: compareTo orders by signed msb then lsb, so a uuid with the high
-;; bit set sorts FIRST — before the nil uuid (UUID.compareTo). The instance
-;; method surface over these lives with the ctors in java/io.ss.
-(define (uuid-hexv c)
-  (cond ((and (char>=? c #\0) (char<=? c #\9)) (fx- (char->integer c) 48))
-        ((and (char>=? c #\a) (char<=? c #\f)) (fx- (char->integer c) 87))
-        (else (fx- (char->integer c) 55))))
-;; unsigned value of the 16 hex digits starting at digit index `start` (0 = msb,
-;; 16 = lsb), mapped through the 8-4-4-4-12 layout by uuid-hex-pos.
-(define (uuid-half-u s start)
-  (let loop ((j start) (acc 0))
-    (if (fx=? j (fx+ start 16))
-        acc
-        (loop (fx+ j 1) (+ (* acc 16) (uuid-hexv (string-ref s (uuid-hex-pos j))))))))
-(define (uuid-msb-u u) (uuid-half-u (juuid-s u) 0))
-(define (uuid-lsb-u u) (uuid-half-u (juuid-s u) 16))
-(define (uuid-u64->s64 n) (if (>= n #x8000000000000000) (- n #x10000000000000000) n))
+;; msb and lsb are stored directly as SIGNED 64-bit exact integers, matching the
+;; JVM's two-long view: compareTo orders by signed msb then lsb, so a uuid with
+;; the high bit set sorts FIRST — before the nil uuid (UUID.compareTo). The
+;; instance method surface over these lives with the ctors in java/io.ss.
 (define (uuid-cmp a b)
-  (let ((ma (uuid-u64->s64 (uuid-msb-u a))) (mb (uuid-u64->s64 (uuid-msb-u b))))
+  (let ((ma (juuid-msb a)) (mb (juuid-msb b)))
     (cond ((< ma mb) -1) ((> ma mb) 1)
-          (else (let ((la (uuid-u64->s64 (uuid-lsb-u a))) (lb (uuid-u64->s64 (uuid-lsb-u b))))
+          (else (let ((la (juuid-lsb a)) (lb (juuid-lsb b)))
                   (cond ((< la lb) -1) ((> la lb) 1) (else 0)))))))
 ;; a uuid is Comparable — compare / sort / sorted colls agree with .compareTo.
 ;; java.util.UUID's own parse and 2-long construction (UUID/fromString, (UUID.
@@ -105,40 +181,42 @@
   (when (jolt-nil? s0)
     (throw-jvm (quote NullPointerException) "Cannot invoke \"String.length()\" because \"name\" is null"))
   (let ((s (jolt-str-render-one s0)))
-    (define (bad!)
-      (throw-jvm (quote IllegalArgumentException) (string-append "Invalid UUID string: " s)))
-    (define (part-u p)          ; unsigned hex value; JVM parses each group as a signed long
-      (let ((n (string-length p)))
-        (when (or (fx=? n 0) (fx>? n 16)) (bad!))
-        (let loop ((i 0) (acc 0))
-          (if (fx=? i n)
-              (if (> acc #x7FFFFFFFFFFFFFFF) (bad!) acc)
-              (let ((c (string-ref p i)))
-                (if (hex-char? c)
-                    (loop (fx+ i 1) (+ (* acc 16) (uuid-hexv (char-downcase c))))
-                    (bad!)))))))
-    (if (uuid-shape? s)
-        (make-juuid (string-downcase s))
-        (let ((parts (uuid-split-dashes s)))
-          (if (not (= (length parts) 5))
-              (bad!)
-              (let ((p0 (part-u (car parts)))    (p1 (part-u (cadr parts)))
-                    (p2 (part-u (caddr parts)))  (p3 (part-u (cadddr parts)))
-                    (p4 (part-u (car (cddddr parts)))))
-                (uuid-from-halves
-                 (bitwise-ior (bitwise-arithmetic-shift-left (bitwise-and p0 #xFFFFFFFF) 32)
-                              (bitwise-arithmetic-shift-left (bitwise-and p1 #xFFFF) 16)
-                              (bitwise-and p2 #xFFFF))
-                 (bitwise-ior (bitwise-arithmetic-shift-left (bitwise-and p3 #xFFFF) 48)
-                              (bitwise-and p4 #xFFFFFFFFFFFF)))))))))
-(define (uuid-long->hex16 n)
-  (let* ((u (bitwise-and (jnum->exact n) #xFFFFFFFFFFFFFFFF))
-         (s (string-downcase (number->string u 16))))   ; JVM UUIDs are lowercase
-    (string-append (make-string (- 16 (string-length s)) #\0) s)))
+    (or (uuid-try-parse-canonical s)
+        (let ()
+          (define (bad!)
+            (throw-jvm (quote IllegalArgumentException) (string-append "Invalid UUID string: " s)))
+          (define (part-u p)          ; unsigned hex value; JVM parses each group as a signed long
+            (let ((n (string-length p)))
+              (when (or (fx=? n 0) (fx>? n 16)) (bad!))
+              (let loop ((i 0) (acc 0))
+                (if (fx=? i n)
+                    (if (> acc #x7FFFFFFFFFFFFFFF) (bad!) acc)
+                    (let ((c (string-ref p i)))
+                      (if (hex-char? c)
+                          (loop (fx+ i 1) (+ (* acc 16) (uuid-hexv (char-downcase c))))
+                          (bad!)))))))
+          (let ((parts (uuid-split-dashes s)))
+            (if (not (= (length parts) 5))
+                (bad!)
+                (let ((p0 (part-u (car parts)))    (p1 (part-u (cadr parts)))
+                      (p2 (part-u (caddr parts)))  (p3 (part-u (cadddr parts)))
+                      (p4 (part-u (car (cddddr parts)))))
+                  (uuid-from-halves
+                   (bitwise-ior (bitwise-arithmetic-shift-left (bitwise-and p0 #xFFFFFFFF) 32)
+                                (bitwise-arithmetic-shift-left (bitwise-and p1 #xFFFF) 16)
+                                (bitwise-and p2 #xFFFF))
+                   (bitwise-ior (bitwise-arithmetic-shift-left (bitwise-and p3 #xFFFF) 48)
+                                (bitwise-and p4 #xFFFFFFFFFFFF))))))))))
+(define (uuid-norm-s64 n)
+  (if (fixnum? n)
+      n
+      (let ((e (if (and (integer? n) (exact? n)) n (jnum->exact n))))
+        (if (and (>= e -9223372036854775808) (<= e 9223372036854775807))
+            e
+            (let ((u (bitwise-and e #xFFFFFFFFFFFFFFFF)))
+              (if (>= u #x8000000000000000) (- u #x10000000000000000) u))))))
 (define (uuid-from-halves msb lsb)
-  (let ((h (uuid-long->hex16 msb)) (l (uuid-long->hex16 lsb)))
-    (make-juuid (string-append (substring h 0 8) "-" (substring h 8 12) "-" (substring h 12 16)
-                               "-" (substring l 0 4) "-" (substring l 4 16)))))
+  (make-juuid (uuid-norm-s64 msb) (uuid-norm-s64 lsb) #f))
 (register-compare-arm! (lambda (a b) (and (juuid? a) (juuid? b)))
                        (lambda (a b) (uuid-cmp a b)))
 
@@ -146,15 +224,18 @@
 (register-str-render! juuid? juuid-s)
 (define (juuid-pr u) (string-append "#uuid \"" (juuid-s u) "\""))
 (register-pr-arm! juuid? juuid-pr)
-;; two uuids are = iff same string.
+;; two uuids are = iff same 128 bits.
 (register-eq-arm! (lambda (a b) (or (juuid? a) (juuid? b)))
-                  (lambda (a b) (and (juuid? a) (juuid? b) (string=? (juuid-s a) (juuid-s b)))))
+                  (lambda (a b)
+                    (and (juuid? a) (juuid? b)
+                         (= (juuid-msb a) (juuid-msb b))
+                         (= (juuid-lsb a) (juuid-lsb b)))))
 ;; and hash as UUID.hashCode, which is what Util.hasheq answers for one: the
 ;; equal-hash fallback gave every uuid the same hash (#1313).
 (define (uuid-hashcode u)
-  (let* ((hilo (bitwise-xor (uuid-msb-u u) (uuid-lsb-u u)))
-         (x (bitwise-xor (bitwise-arithmetic-shift-right hilo 32)
-                         (bitwise-and hilo #xFFFFFFFF))))
+  (let* ((hilo (bitwise-xor (juuid-msb u) (juuid-lsb u)))
+         (x (bitwise-and (bitwise-xor (bitwise-arithmetic-shift-right hilo 32) hilo)
+                         #xFFFFFFFF)))
     (if (>= x #x80000000) (- x #x100000000) x)))
 (register-hash-arm! juuid? uuid-hashcode)
 
