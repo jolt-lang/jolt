@@ -136,14 +136,19 @@
 ;; or clojure.core's -- the one the compiler falls back on (CORE), or only one
 ;; the namespace map holds, as the JVM reports replacements (ns-core-mapped-cell).
 ;; #f if nothing.
+;; What NAME means in CNS now, as the compiler would resolve it: during the
+;; seed mint a var the walk has not reached is invisible (host-contract.ss
+;; hc-mint-visible), so a previous seed's interned var that the new source
+;; moved to another namespace and refers is no prior to refuse the refer over.
 (define (refer-prior-cell cns name core)
-  (let ((own (var-cell-lookup cns name)))
+  (let ((own (hc-mint-visible (var-cell-lookup cns name))))
     (if (and own (var-cell-defined? own))
         own
         (let ((r (chez-resolve-refer cns name)))
-          (if r
-              (var-cell-lookup (car r) (cdr r))
-              (core cns name))))))
+          (hc-mint-visible
+            (if r
+                (var-cell-lookup (car r) (cdr r))
+                (core cns name)))))))
 (define (var-cell-display c) (string-append "#'" (var-cell-ns c) "/" (var-cell-name c)))
 ;; Namespace.checkReplacement's report, for a refer of NEW over PRIOR: an interned
 ;; var is kept (REJECTED, silently when the newcomer is clojure.core's), anything
