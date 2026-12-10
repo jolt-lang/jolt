@@ -84,8 +84,15 @@
 ;;
 ;; Edge-triggered is sound here because every wait follows a syscall that answered
 ;; EAGAIN (or a connect in progress): the fd is drained, so the next edge is the
-;; next readiness. An edge that lands while nobody waits is kept as a ready token
-;; on the (fd, filter), and the next wait returns at once to retry its syscall.
+;; next readiness -- for the fiber whose syscall that was. A wait must also end
+;; at once when an edge was delivered after its syscall, whoever that edge woke:
+;; two fibers reading one socket, B's recv answers EAGAIN, the FIN's edge wakes A,
+;; A reads EOF and leaves, and B, committing only now, would park forever. So each
+;; (fd, filter) counts its edges, and the poller keeps the count each fiber last
+;; saw (when an edge woke it, or when a wait of its found the count moved). That
+;; count is never newer than the fiber's latest syscall, so a wait that finds the
+;; count unchanged since may park, and one that finds it moved retries. A fiber
+;; with no count reads 0: at worst one extra retry, so the table may drop entries.
 ;; Each direction is registered on its own first wait, not both up front: a write
 ;; registration fires whenever the send buffer drains, which on a socket that never
 ;; waits to write is a poller round per response for nothing.
@@ -261,8 +268,8 @@
 ;;   :cancelled #{fd ...}  ; closing: every wait on the fd returns at once
 ;;   :threads  {fd #{handle ...}}  ; thread waiters' wake handles (wait-thread)
 ;;   :registered {fd #{filt ...}}  ; persistent registrations held by the kernel
-;;   (persistent only: an (fd, filt) entry also carries :ready?, an edge that
-;;   arrived while nobody waited)
+;;   (persistent only: an (fd, filt) entry also carries :edges, the edges
+;;   delivered for it, and :seen {fiber n}, the count each fiber last saw)
 ;;
 ;; Both are keyed by (fd, FILTER), not by fd, because that is what a registration
 ;; actually is: kqueue keys a registration by (ident, filter), and the two
@@ -337,6 +344,18 @@
   (into #{} (keep (fn [[filt e]] (when (seq (:waiters e)) filt)))
         (get-in @state [:fds fd])))
 
+;; Persistent: an (fd, filt) entry after an edge -- one more edge, every waiter
+;; woken and recorded as having seen it. :seen is dropped when it grows past
+;; seen-cap (fibers that waited once and left); a fiber with no entry reads 0
+;; and at worst retries once.
+(def ^:private seen-cap 64)
+(defn- count-edge [e ws]
+  (let [n (inc (get e :edges 0))
+        seen (:seen e)
+        seen (if (or (nil? seen) (> (count seen) seen-cap)) {} seen)]
+    (assoc e :edges n :waiters []
+           :seen (if (== 1 (count ws)) (assoc seen (nth ws 0) n) (reduce (fn [m f] (assoc m f n)) seen ws)))))
+
 (defn- process-events! [evs]
   ;; under pm: for each (fd, filter) that fired, collect + clear THAT filter's
   ;; waiters; the control pipe just gets drained. Returns the woken fibers.
@@ -363,12 +382,13 @@
                         (do (drain-pipe!) (recur (rest evs) woken))
                         (let [ws (get-in @state [:fds fd filt :waiters])]
                           (cond
-                            (seq ws) (swap! state assoc-in [:fds fd filt :waiters] [])
-                            ;; nobody waits: keep the edge for the next wait, unless
-                            ;; the fd has been forgotten since the kernel queued it
-                            (and persistent? (contains? (get-in @state [:registered fd]) filt))
-                            (do (swap! idle-edges inc)
-                                (swap! state assoc-in [:fds fd filt :ready?] true)))
+                            ;; persistent: count the edge, and the fibers it wakes
+                            ;; have seen it. An fd forgotten since the kernel queued
+                            ;; the edge has nothing left to count it on.
+                            (and persistent? (or (seq ws) (contains? (get-in @state [:registered fd]) filt)))
+                            (do (when (empty? ws) (swap! idle-edges inc))
+                                (swap! state update-in [:fds fd filt] count-edge ws))
+                            (seq ws) (swap! state assoc-in [:fds fd filt :waiters] []))
                           (recur (rest evs) (into woken ws)))))))]
       (when-not (or macos? poll-backend? persistent?)
         (doseq [fd (distinct (map first evs))]
@@ -664,10 +684,13 @@
 (defn- commit-wait! [fd filt]
   (ensure-started!)
   (when-not (contains? (:cancelled @state) fd)
-    (let [ws (or (get-in @state [:fds fd filt :waiters]) [])]
-      (swap! state assoc-in [:fds fd filt :waiters] (conj ws (jolt.host/current-fiber)))
-      (if poll-backend?
+    (let [e (get-in @state [:fds fd filt])
+          ws (or (:waiters e) [])
+          f (jolt.host/current-fiber)]
+      (cond
+        poll-backend?
         (do
+          (swap! state assoc-in [:fds fd filt :waiters] (conj ws f))
           ;; The guard is per (fd, FILTER). Keyed by fd alone it skipped the wake
           ;; whenever the OTHER direction of the same fd was already queued.
           (when-not (contains? (get (:pending @state) fd #{}) filt)
@@ -675,16 +698,20 @@
             (pipe-write!))
           (jolt.host/fiber-park-commit!)
           true)
-        (if persistent?
-          (cond
-            ;; an edge came while nobody waited: the wait is over, retry the syscall
-            (get-in @state [:fds fd filt :ready?])
-            (do (swap! state assoc-in [:fds fd filt] {:waiters ws :ready? false}) false)
-            (or (contains? (get-in @state [:registered fd]) filt)
-                (register-persistent! fd filt))
-            (do (jolt.host/fiber-park-commit!) true)
-            :else (do (swap! state assoc-in [:fds fd filt :waiters] ws) false))
-          (if (register! fd filt)
+
+        ;; persistent: an edge was delivered since this fiber last looked, so maybe
+        ;; since its syscall. It has seen it now, and retries the syscall.
+        (and persistent? (not= (get e :edges 0) (get (:seen e) f 0)))
+        (do (swap! state assoc-in [:fds fd filt :seen] (assoc (or (:seen e) {}) f (get e :edges 0)))
+            false)
+
+        :else
+        (do
+          (swap! state assoc-in [:fds fd filt :waiters] (conj ws f))
+          (if (if persistent?
+                (or (contains? (get-in @state [:registered fd]) filt)
+                    (register-persistent! fd filt))
+                (register! fd filt))
             (do (jolt.host/fiber-park-commit!) true)
             (do (swap! state assoc-in [:fds fd filt :waiters] ws) false)))))))
 

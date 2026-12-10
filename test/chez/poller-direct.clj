@@ -179,7 +179,20 @@
   (reset! progress :stale)
   (let [[x y] (pair)
         b (doto (ffi/alloc 1) (ffi/write :uint8 1))
-        timed #(a/<!! (a/io-thread (p/wait-ready x :read (p/deadline-ms 30))))]
+        ;; a timed wait the way a socket read makes one: an early return means
+        ;; retry the syscall, and only EAGAIN waits again. (A fiber that has not
+        ;; seen the fd's latest edge returns once, io_poller.clj persistent?.)
+        timed #(a/<!! (a/io-thread
+                       (let [rb (ffi/alloc 1)]
+                         (try
+                           (loop [tries 0]
+                             (let [r (p/wait-ready x :read (p/deadline-ms 30))
+                                   [n e] (n/c-recv x rb 1 0)]
+                               (cond (some? r) r
+                                     (not (and (neg? n) (n/eagain? e))) :ready
+                                     (< tries 3) (recur (inc tries))
+                                     :else :spinning)))
+                           (finally (ffi/free rb))))))]
     (when-not (= :timeout (timed)) (fail! "a timed wait did not time out"))
     ;; the same direction again, on the registration it left behind
     (let [r (park-fiber x :read)]

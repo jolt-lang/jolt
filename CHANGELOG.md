@@ -168,6 +168,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Two fibers reading one socket could hang at EOF.** With the persistent
+  edge-triggered poller, a fiber whose read answered EAGAIN just before the
+  last edge arrived could park after that edge had already woken the other
+  reader, and nothing would wake it again. The poller now counts each fd's
+  edges and remembers the count each fiber last saw, so a wait that missed an
+  edge retries instead of parking.
+
 - **A `defn` calls itself through its var, as on the JVM.** `defn` named its
   fn so a self-call went straight to the local, past the var: `with-redefs`
   of a recursive fn, `(alter-var-root #'fib memoize)` and a re-def never
