@@ -38,6 +38,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Direct TZif zoneinfo parsing for timezone offsets and abbreviations.**
+  `jolt.host/tz-offset-seconds` and timezone abbreviation lookups now parse
+  standard IANA TZif binary files (v1–v4, honoring `TZDIR` and rejecting path
+  traversal) directly in Chez Scheme once per zone, caching transition tables
+  and trailing POSIX TZ rules (for post-2038 dates) in a lock-free immutable
+  snapshot. Sequential uncached lookups no longer acquire `tzp-mutex` or
+  mutate `TZ`/`tzset()`, cutting 1,000 distinct `America/New_York` offset
+  lookups from ~215 ms to ~0.10 ms (>2,000× faster) while falling back to the
+  existing libc probe when no tzfile is available.
+
 - **The browser bundle boots faster.** Gambit's JavaScript backend scans every
   key on a lookup into any table whose test isn't `eq?`, so interning the
   boot's ~4300 vars and its keywords took quadratic time. String- and
