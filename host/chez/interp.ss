@@ -522,9 +522,9 @@
 ;; A deferred fn body (t0-compile-lazy-fn): its analyzed IR, whose :src-forms
 ;; are t0-packed, and what the definition's compile was made under.
 (define-record-type t0-lazy-site
-  (fields (mutable state) (mutable wrapper) node ns dyn epoch def-info
+  (fields (mutable state) (mutable wrapper) node pass-mode cells ns dyn epoch def-info
           trace? source-reg? fnsrc-ns fnsrc-def)
-  (nongenerative jolt-t0-lazy-site-v4))
+  (nongenerative jolt-t0-lazy-site-v5))
 
 (define-record-type t0-frame-site
   (fields name rec line tail aux)
@@ -3201,6 +3201,51 @@
             avec tail-site site #f #f)))))
 
 ;; --- single-pass IR-to-closure compiler -------------------------------------
+;; The var a reference names. A deferred body is compiled after its namespace
+;; may have been removed or the var unmapped (remove-ns, ns-unmap); a fn the
+;; eager compile built kept the vars it resolved when it was loaded, so the
+;; deferred one resolves against the same: the cells its site pinned at load
+;; (t0-pin-var-cells) answer first.
+(define t0-pinned-cells (make-thread-parameter #f))
+(define (t0-var-cell ns nm)
+  (or (t0-pinned-ref ns nm) (var-cell-lookup ns nm)))
+(define (t0-pinned-ref ns nm)
+  (let ((pv (t0-pinned-cells)))
+    (cond ((not pv) #f)
+          ((vector? pv)
+           (let loop ((i 0))
+             (and (fx<? i (vector-length pv))
+                  (let ((c (vector-ref pv i)))
+                    (if (and (string=? (var-cell-name c) nm) (string=? (var-cell-ns c) ns))
+                        c
+                        (loop (fx+ i 1)))))))
+          (else (hashtable-ref pv (string-append ns "/" nm) #f)))))
+;; What a site's pinned cells are looked up in while it compiles: the vector
+;; itself when short, a table keyed as var-table is past that.
+(define (t0-pinned-lookup pv)
+  (if (and pv (fx>? (vector-length pv) 8))
+      (let ((t (make-hashtable string-hash string=?)))
+        (vector-for-each
+          (lambda (c) (hashtable-set! t (string-append (var-cell-ns c) "/" (var-cell-name c)) c))
+          pv)
+        t)
+      pv))
+;; The cells of every var a fn body names that exists now, or #f for none.
+(define t0-reduce-ir-children-fn (var-deref "jolt.ir" "reduce-ir-children"))
+(define (t0-pin-var-cells fn-node)
+  (let ((seen (make-eq-hashtable)) (acc '()))
+    (let walk ((nd fn-node))
+      (let ((op (t0-ir-get nd t0-kw-op)))
+        (when (or (eq? op t0-kw-var) (eq? op t0-kw-the-var))
+          (let ((ns (t0-ir-get nd t0-kw-ns)) (nm (t0-ir-get nd t0-kw-name)))
+            (when (and (string? ns) (string? nm))
+              (let ((c (var-cell-lookup ns nm)))
+                (when (and c (not (hashtable-contains? seen c)))
+                  (hashtable-set! seen c #t)
+                  (set! acc (cons c acc))))))))
+      (t0-reduce-ir-children-fn (lambda (a ch) (walk ch) a) #f nd))
+    (and (pair? acc) (list->vector acc))))
+
 (define (t0-compile-var node)
   (let* ((ns (t0-ir-get node t0-kw-ns))
          (nm (t0-ir-get node t0-kw-name))
@@ -3208,7 +3253,7 @@
                       (string? nm) (hashtable-ref t0-core-value-tbl nm #f))))
     (if core-p
         (lambda (frame) core-p)
-        (let ((cell (var-cell-lookup ns nm)))
+        (let ((cell (t0-var-cell ns nm)))
           (if cell
               (lambda (frame) (var-cell-deref cell))
               ;; Late-bound / not-yet-interned var: resolve lazily on first eval so a
@@ -3221,7 +3266,7 @@
 (define (t0-compile-the-var node)
   (let* ((ns (t0-ir-get node t0-kw-ns))
          (nm (t0-ir-get node t0-kw-name))
-         (cell (var-cell-lookup ns nm)))
+         (cell (t0-var-cell ns nm)))
     (if cell
         (lambda (frame) cell)
         (let ((c #f))
@@ -4864,7 +4909,7 @@
             (let* ((ns (car info))
                    (nm (cadr info))
                    (pk (caddr info))
-                   (cell (var-cell-lookup ns nm))
+                   (cell (t0-var-cell ns nm))
                    (avec (t0-compile-args args cctx env next-slot max-box))
                    (restore? (and (not tail?) (t0-cctx-trace? cctx)))
                    (sw-slot (and restore? (t0-note-sw! cctx))))
@@ -5558,6 +5603,9 @@
                                  t0-base-fn))))))
 
 (define t0-lazy-mu (make-mutex))
+;; :lazy-fn node -> the passes its body needs, as the load's prescan found
+;; them (t0-prescan), for its compile to keep (under t0-lazy-mu)
+(define t0-lazy-pass-modes (make-weak-eq-hashtable))
 
 ;; Full analysis has already resolved and checked the body. Only passes, Tier-0
 ;; construction, and the ordinary hot-tier source pack wait for the first call.
@@ -5596,10 +5644,15 @@
                 (loop (fx+ i 1) (cons (pvec-nth-d arities i jolt-nil) acc))
                 (reverse acc)))
           '()))
-    (let ((body (t0-pack-lazy-body fn-node)))
+    (let ((body (t0-pack-lazy-body fn-node))
+          (cells (t0-pin-var-cells fn-node))
+          (pass-mode (jolt-with-mutex t0-lazy-mu
+                       (let ((m (hashtable-ref t0-lazy-pass-modes node 'unknown)))
+                         (hashtable-delete! t0-lazy-pass-modes node)
+                         m))))
      (lambda (frame)
       (let* ((fspec (make-t0-fn-spec mask vfixed #f #f #f #f #f #f cls #f #f #f))
-             (site (make-t0-lazy-site 'cold #f body ns dyn epoch def-info
+             (site (make-t0-lazy-site 'cold #f body pass-mode cells ns dyn epoch def-info
                                       trace? source-reg? fnsrc-ns fnsrc-def))
              (w (make-arity-wrapper-procedure
                   (lambda args (apply (t0-materialize-lazy! site) args))
@@ -5660,40 +5713,51 @@
             (loop (fx+ i 1) (cdr c) c))))))
 
 (define (t0-encode-ir x)
-  (let ((memo (make-eq-hashtable)))
-    (let enc ((x x))
+  (let* ((memo (make-eq-hashtable))
+         (shared? #f))
+    (define (seen x build)
+      (let ((v (hashtable-ref memo x #f)))
+        (if v
+            (begin (set! shared? #t) v)
+            (let ((v (build)))
+              (hashtable-set! memo x v)
+              v))))
+    (define (enc x)
       (cond
-        ((hashtable-ref memo x #f) => (lambda (v) v))
         ((and (pmap? x) (vector? (pmap-root x)) (jolt-nil? (pmap-meta x))
               (fx>? (pmap-cnt x) 0))
-         (let* ((root (pmap-root x))
-                (n (pmap-cnt x))
-                (out (make-vector (fx+ n 1))))
-           (vector-set! out 0 (t0-ir-shape-of root n))
-           (do ((i 0 (fx+ i 1))) ((fx=? i n))
-             (let ((k (vector-ref root (fx* 2 i)))
-                   (v (vector-ref root (fx+ (fx* 2 i) 1))))
-               (vector-set! out (fx+ i 1) (if (memq k t0-ir-data-keys) v (enc v)))))
-           (hashtable-set! memo x out)
-           out))
+         (seen x
+           (lambda ()
+             (let* ((root (pmap-root x))
+                    (n (pmap-cnt x))
+                    (out (make-vector (fx+ n 1))))
+               (vector-set! out 0 (t0-ir-shape-of root n))
+               (do ((i 0 (fx+ i 1))) ((fx=? i n) out)
+                 (let ((k (vector-ref root (fx* 2 i)))
+                       (v (vector-ref root (fx+ (fx* 2 i) 1))))
+                   (vector-set! out (fx+ i 1) (if (memq k t0-ir-data-keys) v (enc v)))))))))
         ((and (pvec? x) (not (pvec-ent x)) (jolt-nil? (pvec-meta x)) (fx>? (pvec-cnt x) 0))
-         (let* ((v (pvec-v x))
-                (n (vector-length v))
-                (out (make-vector (fx+ n 1))))
-           (vector-set! out 0 t0-ir-vec-tag)
-           (do ((i 0 (fx+ i 1))) ((fx=? i n))
-             (vector-set! out (fx+ i 1) (enc (vector-ref v i))))
-           (hashtable-set! memo x out)
-           out))
-        (else x)))))
+         (seen x
+           (lambda ()
+             (let* ((v (pvec-v x))
+                    (n (vector-length v))
+                    (out (make-vector (fx+ n 1))))
+               (vector-set! out 0 t0-ir-vec-tag)
+               (do ((i 0 (fx+ i 1))) ((fx=? i n) out)
+                 (vector-set! out (fx+ i 1) (enc (vector-ref v i))))))))
+        (else x)))
+    (let ((out (enc x)))
+      ;; kept with whether any node is reached twice: one that is not is built
+      ;; back without a table to share by
+      (cons shared? out))))
 
-(define (t0-decode-ir x)
-  (let ((memo (make-eq-hashtable)))
-    (let dec ((x x))
+(define (t0-decode-ir enc)
+  (let ((memo (and (car enc) (make-eq-hashtable))))
+    (let dec ((x (cdr enc)))
       (if (and (vector? x) (fx>? (vector-length x) 0))
           (let ((h (vector-ref x 0)))
             (cond
-              ((hashtable-ref memo x #f) => (lambda (v) v))
+              ((and memo (hashtable-ref memo x #f)) => (lambda (v) v))
               ((t0-ir-shape? h)
                (let* ((keys (t0-ir-shape-keys h))
                       (n (vector-length keys))
@@ -5702,7 +5766,7 @@
                    (vector-set! slots (fx* 2 i) (vector-ref keys i))
                    (vector-set! slots (fx+ (fx* 2 i) 1) (dec (vector-ref x (fx+ i 1)))))
                  (let ((m (make-pmap slots n)))
-                   (hashtable-set! memo x m)
+                   (when memo (hashtable-set! memo x m))
                    m)))
               ((eq? h t0-ir-vec-tag)
                (let* ((n (fx- (vector-length x) 1))
@@ -5710,7 +5774,7 @@
                  (do ((i 0 (fx+ i 1))) ((fx=? i n))
                    (vector-set! v i (dec (vector-ref x (fx+ i 1)))))
                  (let ((p (make-pvec v)))
-                   (hashtable-set! memo x p)
+                   (when memo (hashtable-set! memo x p))
                    p)))
               (else x)))
           x))))
@@ -6571,11 +6635,19 @@
                    (set! has-source? #t)))
                 ((eq? op t0-kw-var) #f)
                 ((eq? op t0-kw-lazy-fn)
-                 ;; Unsupported bodies must take compiled fallback now. Pass
-                 ;; discovery belongs to materialization, not the outer form.
+                 ;; Unsupported bodies must take compiled fallback now. The
+                 ;; passes the body needs are its own, run on its first call:
+                 ;; noted for it (t0-lazy-pass-modes), not the outer form's.
                  (let ((s0 has-source?) (c0 has-consumer?)
                        (l0 has-ltv-in-if?) (i0 in-if-branch?))
+                   (set! has-source? #f)
+                   (set! has-consumer? #f)
+                   (set! has-ltv-in-if? #f)
+                   (set! in-if-branch? #f)
                    (walk (t0-ir-get nd t0-kw-fn))
+                   (unless punt
+                     (jolt-with-mutex t0-lazy-mu
+                       (hashtable-set! t0-lazy-pass-modes nd (pass-mode))))
                    (set! has-source? s0)
                    (set! has-consumer? c0)
                    (set! has-ltv-in-if? l0)
@@ -6718,12 +6790,13 @@
                  (set! has-source? #t))
                 (else
                  (set! punt (cons 'unsupported-op (t0-op->symbol op)))))))))
+    (define (pass-mode)
+      (cond
+        ((and has-source? has-consumer?) 'all)
+        (has-ltv-in-if? 'fold)
+        (else #f)))
     (walk node)
-    (values punt
-            (cond
-              ((and has-source? has-consumer?) 'all)
-              (has-ltv-in-if? 'fold)
-              (else #f)))))
+    (values punt (pass-mode))))
 
 ;; Run the pure dev passes matching compiled mode's run-passes:
 ;;   #f    — no passes needed
@@ -6759,9 +6832,12 @@
    (lambda ()
      ;; No analysis or replay: the retained node is complete, its source
      ;; packed already (t0-pack-lazy-body).
-     (parameterize ((t0-site-epoch-override (t0-lazy-site-epoch site)))
+     (parameterize ((t0-site-epoch-override (t0-lazy-site-epoch site))
+                    (t0-pinned-cells (t0-pinned-lookup (t0-lazy-site-cells site))))
        (let ((node (t0-decode-ir (t0-lazy-site-node site))))
-         (let-values (((early-punt pass-mode) (t0-prescan node)))
+         (let-values (((early-punt pass-mode)
+                       (let ((m (t0-lazy-site-pass-mode site)))
+                         (if (eq? m 'unknown) (t0-prescan node) (values #f m)))))
            (let ((prepared (if early-punt t0-punt (t0-prepare-ir node pass-mode))))
              (if (eq? prepared t0-punt)
                  (cons 'punt node)
@@ -6794,10 +6870,13 @@
   (let* ((di (t0-lazy-site-def-info site))
          (ns (if di (vector-ref di 0) (t0-lazy-site-ns site)))
          (nm (and di (vector-ref di 1))))
-    ;; the compile answers a maker of the fn's captures, none here
-    ((t0-ce-compile-fn-node (t0-map-src-forms-fn t0-src-form node)
-                            ns nm (t0-ir-get node t0-kw-reenv)
-                            (t0-lazy-site-dyn site)))))
+    ;; the compile answers a maker of the fn's captures, none here; the code it
+    ;; emits names its vars by (jolt-var ns name), held to the site's pins
+    (parameterize ((t0-pinned-cells (t0-pinned-lookup (t0-lazy-site-cells site)))
+                   (jolt-var-pins t0-pinned-ref))
+     ((t0-ce-compile-fn-node (t0-map-src-forms-fn t0-src-form node)
+                             ns nm (t0-ir-get node t0-kw-reenv)
+                             (t0-lazy-site-dyn site))))))
 
 (define (t0-materialize-lazy! site)
   (let ((w (t0-lazy-site-wrapper site)))

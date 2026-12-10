@@ -545,12 +545,19 @@
       (assoc node :src-form (f sf))
       node)))
 
-;; f over every literal's :lit-form under node, the forms Tier-0 may build a
-;; constant from (interp.ss t0-live-consts).
+;; f over the forms under node Tier-0 may build a constant from and keep it by
+;; (interp.ss t0-live-consts): every literal's :lit-form and quote's :form.
 (defn reduce-lit-forms [f acc node]
-  (let [lf (get node :lit-form)
+  (let [lf (if (= :quote (get node :op)) (get node :form) (get node :lit-form))
         acc (if (some? lf) (f acc lf) acc)]
     (reduce-ir-children #(reduce-lit-forms f %1 %2) acc node)))
+
+;; node with each deferred fn body (:lazy-fn) as the :fn it holds: what a back
+;; end that compiles the whole form now is given (compile-eval.ss ce-eager-node)
+(defn eager-ir [node]
+  (if (= :lazy-fn (get node :op))
+    (eager-ir (get node :fn))
+    (map-ir-children eager-ir node)))
 
 (defn reduce-ir-children-with-path
   "Fold f (acc child path) over the same children as reduce-ir-children.

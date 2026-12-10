@@ -54,6 +54,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- **Source loads defer each `defn` body to its first call.** A top-level
+  `defn` loaded from source (a cache-off or first-miss load, `load-string`,
+  the REPL) is still analyzed in full as it loads, so unresolved symbols,
+  macro errors and macro side effects happen when they did; its optimization
+  passes and Tier-0 closures wait for its first call. Loads get ~10% faster.
+  An uncalled `defn` holds its IR in a compact form and its source packed,
+  about 600 bytes more than an eagerly loaded one, and its first call costs
+  about 11 µs. A body Tier-0 cannot run is compiled from that IR on its first
+  call. `jolt build`, direct linking and the AOT cache's emitting misses load
+  eagerly, as before (#2167).
+
 - **Sentinel-exception backtracking is about 4x faster.** A `try` whose catch
   only tests `(identical? e SENTINEL)` and rethrows otherwise, the pattern
   `core.match` uses to backtrack, now compiles a `(throw SENTINEL)` written in

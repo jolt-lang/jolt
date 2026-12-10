@@ -2504,9 +2504,14 @@
     (hashtable-clear! ns-cells-index)
     (vector-for-each ns-cells-add! (hashtable-values var-table))))
 
+;; A compile that must resolve against the vars some earlier load saw (a
+;; deferred fn body, interp.ss t0-var-cell) binds a lookup here: what it answers
+;; is taken over the table, which may since have lost the var (remove-ns, ns-unmap).
+(define jolt-var-pins (make-thread-parameter #f))
 (define (jolt-var ns name)
   (let ((k (string-append ns "/" name)))
-    (or (hashtable-ref var-table k #f)
+    (or (let ((p (jolt-var-pins))) (and p (p ns name)))
+        (hashtable-ref var-table k #f)
         (jolt-with-mutex var-table-mu
           (or (hashtable-ref var-table k #f)
               (let ((c (make-var-cell ns name (make-jolt-var-unbound ns name) #f #f #f #f #f)))

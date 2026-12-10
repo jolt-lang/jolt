@@ -812,10 +812,12 @@
 ;; A def's ^long/^double name hint on its init, given also to the init's
 ;; :reenv, so analyzer analyze-in gives a recompiled init the same.
 (defn with-def-ret-nhint [node kind]
-  (let [node (with-ret-nhint node kind)]
-    (if (and kind (= :fn (:op node)) (:reenv node))
-      (assoc-in node [:reenv :jolt.analyzer/ret-nhint] kind)
-      node)))
+  (if (= :lazy-fn (:op node))
+    (update node :fn with-def-ret-nhint kind)
+    (let [node (with-ret-nhint node kind)]
+      (if (and kind (= :fn (:op node)) (:reenv node))
+        (assoc-in node [:reenv :jolt.analyzer/ret-nhint] kind)
+        node))))
 
 ;; ---- the env a :fn's or :loop's source is analyzed in again -----------------
 ;; When Tier-0 compiles it hot (analyzer analyze-in): the env it sat in, so it

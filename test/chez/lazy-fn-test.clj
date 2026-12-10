@@ -362,7 +362,8 @@
      (= [1 1] (lazy-site-stats)))
 
 ;; An uncalled lazy defn keeps its IR compact and its source packed, not the
-;; reader's forms: what it holds is a small fraction of what the forms cost.
+;; reader's forms: this one held ~8 KB with them and its expansion log, ~2.5 KB
+;; without (the shapes a first site makes count here too).
 (jolt.scheme/eval-string "(collect (collect-maximum-generation))")
 (defn compact-f [x] (let [y (+ x 7)] (if (pos? y) (* y 2) (- y))))
 (def compact-site-bytes
@@ -374,10 +375,27 @@
                       (if (t0-lazy-site? v) v (loop (+ i 1)))))))
        (compute-size (t0-lazy-site-node site) 0))"))
 (chk "an uncalled lazy defn keeps no reader forms nor expansion log"
-     (< compact-site-bytes 2500))
+     (< compact-site-bytes 4000))
 (chk "the compact body materializes correctly"
      (= [16 7] [(compact-f 1) (compact-f -14)]))
 
 (if (empty? @failures)
   (println "LAZY-FN OK")
   (doseq [f @failures] (println "FAIL:" f)))
+
+;; A deferred body resolves the vars its namespace had when it was loaded, as
+;; the eager compile did: removing the namespace before the first call leaves
+;; the fn calling what it named (JVM: the fn holds its vars).
+(load-string "(ns lazy-fn-test.gone) (defn- helper [x] (* 10 x)) (defn api [x] (helper x)) (defn hot [n] (loop [i 0 acc 0] (if (< i n) (recur (inc i) (+ acc (helper i))) acc)))")
+(in-ns 'lazy-fn-test)
+(def gone-api (resolve 'lazy-fn-test.gone/api))
+(def gone-hot (resolve 'lazy-fn-test.gone/hot))
+(def gone-api-fn @gone-api)
+(def gone-hot-fn @gone-hot)
+(remove-ns 'lazy-fn-test.gone)
+(create-ns 'lazy-fn-test.gone)
+(chk "a deferred body resolves the vars its namespace had at load"
+     (= [40 4950] [(gone-api-fn 4) (gone-hot-fn 100)]))
+
+;; the concurrent first calls ran on futures: let the process exit now
+(shutdown-agents)

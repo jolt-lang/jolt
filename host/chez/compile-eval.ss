@@ -738,19 +738,27 @@
 (define ce-dyn-vars '("*ns*" "*unchecked-math*" "*assert*" "*compiler-options*"))
 (define (ce-with-site-dyn dyn thunk)
   (if (vector? dyn)
-      (let ((with-bindings (sa-baked-global 'jolt-with-thread-bindings)))
-        (with-bindings
-          (apply jolt-hash-map
-                 (let loop ((i 0) (nms ce-dyn-vars) (acc '()))
-                   (if (null? nms)
-                       acc
-                       (let ((v (vector-ref dyn i)))
-                         (loop (fx+ i 1) (cdr nms)
-                               (if (and (fx=? i 0) (jolt-nil? v))
-                                   acc
-                                   (cons* (var-cell-lookup "clojure.core" (car nms)) v acc)))))))
-          thunk))
+      ((sa-baked-global 'jolt-with-thread-bindings) (ce-dyn-bindings dyn) thunk)
       (thunk)))
+;; DYN's binding map, made once: sites made under the same bindings share their
+;; vector (t0-site-dyn), and every first call of a lazy defn binds it
+;; (interp.ss t0-compile-lazy-site)
+(define ce-dyn-maps (make-weak-eq-hashtable))   ; under ce-dyn-mu
+(define ce-dyn-mu (make-mutex))
+(define (ce-dyn-bindings dyn)
+  (jolt-with-mutex ce-dyn-mu
+    (or (hashtable-ref ce-dyn-maps dyn #f)
+        (let ((m (apply jolt-hash-map
+                        (let loop ((i 0) (nms ce-dyn-vars) (acc '()))
+                          (if (null? nms)
+                              acc
+                              (let ((v (vector-ref dyn i)))
+                                (loop (fx+ i 1) (cdr nms)
+                                      (if (and (fx=? i 0) (jolt-nil? v))
+                                          acc
+                                          (cons* (var-cell-lookup "clojure.core" (car nms)) v acc)))))))))
+          (hashtable-set! ce-dyn-maps dyn m)
+          m))))
 
 ;; OPT: the site's DYN, then its OWNER -- the fn registry name a Tier-0 literal
 ;; that can own specializer sites answers to (interp.ss t0-make-tier), or #f.
@@ -873,17 +881,7 @@
 (define ce-kw-loop-kinds (keyword #f "loop-kinds"))
 (define ce-kw-op (keyword #f "op"))
 (define ce-kw-loop (keyword #f "loop"))
-(define ce-kw-init (keyword #f "init"))
-(define ce-kw-lazy-fn (keyword #f "lazy-fn"))
-(define ce-kw-fn (keyword #f "fn"))
-(define (ce-eager-node node)
-  (if (pmap? node)
-      (let ((init (jolt-get node ce-kw-init jolt-nil)))
-        (if (and (pmap? init)
-                 (eq? (jolt-get init ce-kw-op jolt-nil) ce-kw-lazy-fn))
-            (jolt-assoc node ce-kw-init (jolt-get init ce-kw-fn jolt-nil))
-            node))
-      node))
+(define ce-eager-node (var-deref "jolt.ir" "eager-ir"))
 (define (ce-find-loop n)
   (cond
     ((pmap? n)

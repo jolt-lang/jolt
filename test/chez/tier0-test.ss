@@ -1969,10 +1969,13 @@
 
               ;; --- jolt-71: lazy callsite queue & cached t0-frame-site edge cases ---
               ;; 1. Direct jolt-callsite-* reads before any exception flush pending entries.
+              ;; A defn's callsites are queued as its body is built: on its first call.
               (jolt-compile-eval
                 "(do (defn t0-q71-leaf [] 1)
                      (defn t0-q71-mid [] (t0-q71-leaf))
-                     (defn t0-q71-dyn [f] (f)))"
+                     (defn t0-q71-dyn [f] (f))
+                     (t0-q71-mid)
+                     (t0-q71-dyn t0-q71-leaf))"
                 "user")
               (let ((callees (jolt-callsite-fn-callees "user/t0-q71-mid"))
                     (exits   (jolt-callsite-tail-exits "user/t0-q71-mid"))
@@ -1987,10 +1990,12 @@
                          (pair? dynlns))))
 
               ;; 2. Def redefined before flush preserves both callsites and matches compiled backtrace.
+              ;; The first definition runs once, so its body is built and its callsites queued.
               (jolt-compile-eval
                 "(do (defn t0-rd71-old [] (throw (ex-info \"old\" {})))
                      (defn t0-rd71-new [] (throw (ex-info \"new\" {})))
                      (defn t0-rd71-fn [] (t0-rd71-old))
+                     (try (t0-rd71-fn) (catch Throwable _ nil))
                      (defn t0-rd71-fn [] (t0-rd71-new)))"
                 "user")
               (let* ((rd-frames
@@ -2120,7 +2125,8 @@
                     (let ((heap0 (bytes-allocated)))
                       (jolt-compile-eval
                         "(dotimes [i 120]
-                           (eval '(def t0-q71-eval-h (fn t0-q71-eval-hh [x] (inc (count (str x)))))))"
+                           (eval '(def t0-q71-eval-h (fn t0-q71-eval-hh [x] (inc (count (str x))))))
+                           ((resolve (quote t0-q71-eval-h)) i))"
                         "user")
                       (collect (collect-maximum-generation))
                       (let* ((heap1 (bytes-allocated))
@@ -2340,7 +2346,9 @@
             ;; kept is returned, and the next site gets a tier again
             (let ((b0 t0-tierup-budget)
                   (tier-of (lambda (v) (t0-fn-spec-tier (t0-fn-data-spec (wrapper-procedure-data (var-deref "user" v)))))))
+              ;; a defn's site is made by its first call
               (ev "(def tu-junk (fn [a b c] (let [x (+ a b)] [x c {:k a :j b}])))")
+              (ev "(tu-junk 1 2 3)")
               (ok "tier-up: a cold site keeps a packed source" (> (stat-ref (jolt-tier0-stats) 'tier-retained) 0))
               ;; earlier forms' dead sites returned first, so the budget is what
               ;; the live ones keep
@@ -2351,10 +2359,12 @@
                 (lambda () #f)
                 (lambda ()
                   (ev "(def tu-x (fn [] 1))")
+                  (ev "(tu-x)")
                   (ok "tier-up: past the budget a site is not tiered" (not (tier-of "tu-x")))
                   (ev "(def tu-junk nil)")
                   (collect (collect-maximum-generation))
                   (ev "(def tu-y (fn [] 2))")
+                  (ev "(tu-y)")
                   (ok "tier-up: a collected fn's share is returned" (and (tier-of "tu-y") #t))
                   (ok "tier-up: ...and the fns answer" (eq? (ev "(= [(tu-x) (tu-y)] [1 2])") #t)))
                 (lambda () (set! t0-tierup-budget b0)))))))
