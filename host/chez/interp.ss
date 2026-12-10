@@ -381,8 +381,6 @@
     (jolt-with-mutex t0-live-mu (hashtable-set! t0-live-consts form val))))
 (define (t0-live-const-ref form)
   (jolt-with-mutex t0-live-mu (hashtable-ref t0-live-consts form #f)))
-(define (t0-live-const? form)
-  (jolt-with-mutex t0-live-mu (hashtable-contains? t0-live-consts form)))
 (define t0-kw-eval-site    (keyword #f "eval-site"))
 (define t0-kw-line         (keyword #f "line"))
 (define t0-kw-column       (keyword #f "column"))
