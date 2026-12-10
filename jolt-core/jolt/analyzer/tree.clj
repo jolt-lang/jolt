@@ -259,3 +259,12 @@
              (cons (macro-arity-params (first es)) (rest es))))
          after)
     :else (list (cons (macro-arity-params (first after)) (rest after)))))
+
+;; Recurs analyzed so far, on any thread. A recur target's tail-position check
+;; walks its finished body; one whose body analyzed no recur has nothing for it
+;; to find. Another thread's recur only makes a check run that need not.
+(def ^:private recurs-seen (atom 0))
+(defn count-recur! [] (swap! recurs-seen inc))
+(defn recur-mark [] @recurs-seen)
+(defn check-recur-tails-since! [mark body-node]
+  (when-not (= mark @recurs-seen) (check-recur-tails! body-node)))

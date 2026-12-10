@@ -828,13 +828,16 @@
 (defn with-local-info [env env*] (merge env (select-keys env* local-info-keys)))
 ;; ENV with the numeric and array kinds of NAMES forgotten (a new binding
 ;; shadows them)
-(defn drop-local-kinds [env names]
+;; New locals shadow what the env knew about the same names. Each table is
+;; rebuilt only when it holds one of them: an update per table copied the whole
+;; env (and assoc'd an absent table as nil) at every binding.
+(defn drop-shadowed [env names]
   (reduce (fn [e k]
             (let [m (get e k)]
               (if (and m (some (fn [n] (contains? m n)) names))
                 (assoc e k (reduce dissoc m names))
                 e)))
-          env [:nkinds :akinds]))
+          env [:hints :dcasts :pcasts :jclasses :jlocals :jprims :nkinds :akinds]))
 ;; ENV with the params' numeric and array kinds (PP: parse-params), for a site
 ;; analyzed again with them as plain locals (Tier-0 loop OSR, interp.ss
 ;; t0-osr-source)

@@ -53,12 +53,12 @@
                                          sym-tag-class init-jclass add-jclass
                                          binding-jlocal add-jlocal loop-body note-recur! *jmemo* jmemo
                                          host-call-arg-casts host-call-entry static-invoke host-call-target-class stamp-prim-ret
-                                         with-ret-nhint with-def-ret-nhint site-reenv with-local-info drop-local-kinds with-param-kinds
+                                         with-ret-nhint with-def-ret-nhint site-reenv with-local-info drop-shadowed with-param-kinds
                                          fi-tag-class fi-adapt-form
                                          parse-params strip-arglist-meta arglist-ret-nkind arglist-type-method? arglist-meta
                                          host-call-node
                                          binding-unbox-kind prim-init-cast-kind prim-cast-node]]
-            [jolt.analyzer.tree :refer [check-recur-tails! fn-free-names check-fn-arities uniquify-params
+            [jolt.analyzer.tree :refer [check-recur-tails! check-recur-tails-since! recur-mark count-recur! fn-free-names check-fn-arities uniquify-params
                                         macro-trail-attr macro-fn-arities]]
             [jolt.analyzer.ffi :refer [analyze-ffi-layout analyze-ffi-fn analyze-ffi-pointer-fn
                                        analyze-ffi-signature-type]]
@@ -233,23 +233,8 @@
 ;; A new binding of a name forgets what was known about the one it shadows: its
 ;; type hint and its JVM primitive type. An outer ^String s used to lend its hint
 ;; to an inner, unhinted s, since add-hint only ever adds.
-;; New locals shadow what the env knew about the same names. Each table is
-;; rebuilt only when it holds one of them: an update per table copied the whole
-;; env (and assoc'd an absent table as nil) at every binding.
-(defn- drop-names [env k names]
-  (let [m (get env k)]
-    (if (and m (some (fn [n] (contains? m n)) names))
-      (assoc env k (reduce dissoc m names))
-      env)))
 (defn- add-locals [env names]
-  (-> (assoc env :locals (reduce conj (:locals env) names))
-      (drop-names :hints names)
-      (drop-names :dcasts names)
-      (drop-names :pcasts names)
-      (drop-names :jclasses names)
-      (drop-names :jlocals names)
-      (drop-names :jprims names)
-      (drop-local-kinds names)))
+  (drop-shadowed (assoc env :locals (reduce conj (:locals env) names)) names))
 ;; &env value handed to a macro: a map of each in-scope local SYMBOL to nil
 ;; (Clojure's &env maps locals to compiler binding objects; consumers like
 ;; core.logic's matche only read its keys to tell locals from fresh pattern vars).
@@ -272,13 +257,6 @@
 ;; Establishing a target also lifts any `try` boundary crossed to get here: the
 ;; boundary is about reaching an OUTER target, and a fn or loop written inside a
 ;; try recurs to itself normally, exactly as it does on the JVM.
-;; Recurs analyzed so far, on any thread. A recur target's tail-position check
-;; walks its finished body; one whose body analyzed no recur has nothing for it
-;; to find. Another thread's recur only makes a check run that need not.
-(def ^:private recurs-seen (atom 0))
-(defn- check-recur-tails-since! [seen body-node]
-  (when-not (= seen @recurs-seen) (check-recur-tails! body-node)))
-
 (defn- with-recur
   ([env name arity] (with-recur env name arity nil))
   ([env name arity prims]
@@ -418,7 +396,7 @@
         ;; One of the two recur-target roots (the other is loop*): the body is
         ;; where a recur against THIS arity may legally sit, so it is where the
         ;; tail-position check starts.
-        seen @recurs-seen
+        seen (recur-mark)
         body-node (analyze-body ctx body (dissoc env* :body-cx) (or (:body-cx env*) :return))
         _ (check-recur-tails-since! seen body-node)
         arity {:params fixed
@@ -910,7 +888,7 @@
      :reenv (site-reenv (with-local-info (le/site-env env0 false) env*) nil *file* (unit-line-base))}))
 
 (defn- analyze-recur [ctx form items env]
-  (swap! recurs-seen inc)
+  (count-recur!)
   (let [arity (:recur-arity env)
         n (dec (count items))]
     (when-not (:recur env)
