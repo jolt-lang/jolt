@@ -4267,51 +4267,54 @@
   (let ((h (md5-bytes (na-bytearray->bv arr))))
     (bytevector-u8-set! h 6 (bitwise-ior (bitwise-and (bytevector-u8-ref h 6) #x0f) #x30))
     (bytevector-u8-set! h 8 (bitwise-ior (bitwise-and (bytevector-u8-ref h 8) #x3f) #x80))
-    (uuid-from-halves (bytevector-u64-ref h 0 (endianness big)) (bytevector-u64-ref h 8 (endianness big)))))
+    (make-juuid (bytevector-s64-ref h 0 (endianness big))
+                (bytevector-s64-ref h 8 (endianness big))
+                #f)))
 (register-class-statics! "java.util.UUID"
   (list (cons "randomUUID" (lambda () (jolt-random-uuid)))
         (cons "fromString" uuid-from-string-jvm)
         (cons "nameUUIDFromBytes" uuid-name-from-bytes)))
 ;; (UUID. msb lsb): build from the most/least-significant 64-bit halves (the JVM's
 ;; 2-long ctor), the form test.check's uuid generator uses. (UUID. s) parses a
-;; string. The 128 bits format as the canonical 8-4-4-4-12 lowercase hex string.
-(define (uuid-ctor . args)
-  (if (= (length args) 2)
-      (uuid-from-halves (car args) (cadr args))
-      (uuid-from-string-jvm (car args))))
+;; string. The 128 bits format lazily to the canonical 8-4-4-4-12 lowercase hex string.
+(define uuid-ctor
+  (case-lambda
+    ((s) (uuid-from-string-jvm s))
+    ((msb lsb) (uuid-from-halves msb lsb))))
 (register-class-ctor! "UUID" uuid-ctor)
 (register-class-ctor! "java.util.UUID" uuid-ctor)
 ;; a uuid's java.util.UUID method surface (record-method-dispatch arm; shares
 ;; the date tier — disjoint receiver types). The bit accessors answer SIGNED
 ;; longs (natives-misc.ss); timestamp/clockSequence/node are v1-only, like the
 ;; JVM. Unknown names 'pass so the base still answers toString/equals/getClass.
-(define (uuid-version-of u) (uuid-hexv (string-ref (juuid-s u) 14)))
+(define (uuid-version-of u)
+  (bitwise-and (bitwise-arithmetic-shift-right (juuid-msb u) 12) #xF))
+(define (uuid-need-v1! u)
+  (unless (= 1 (uuid-version-of u))
+    (throw-jvm (quote UnsupportedOperationException) "Not a time-based UUID")))
 (define (uuid-method u m args)
-  (define (need-v1!)
-    (unless (= 1 (uuid-version-of u))
-      (throw-jvm (quote UnsupportedOperationException) "Not a time-based UUID")))
   (cond
-    ((string=? m "getMostSignificantBits") (uuid-u64->s64 (uuid-msb-u u)))
-    ((string=? m "getLeastSignificantBits") (uuid-u64->s64 (uuid-lsb-u u)))
+    ((string=? m "getMostSignificantBits") (juuid-msb u))
+    ((string=? m "getLeastSignificantBits") (juuid-lsb u))
     ((string=? m "version") (uuid-version-of u))
     ((string=? m "variant")
      ;; top 3 bits of the lsb: 0xx -> 0 (NCS), 10x -> 2 (RFC 4122), 110 -> 6
      ;; (Microsoft), 111 -> 7 (reserved) — UUID.variant's decoding.
-     (let ((top (fxarithmetic-shift-right (uuid-hexv (string-ref (juuid-s u) 19)) 1)))
+     (let ((top (bitwise-and (bitwise-arithmetic-shift-right (juuid-lsb u) 61) 7)))
        (cond ((fx<? top 4) 0) ((fx<? top 6) 2) ((fx=? top 6) 6) (else 7))))
     ((string=? m "timestamp")
-     (need-v1!)
-     (let ((msb (uuid-msb-u u)))
+     (uuid-need-v1! u)
+     (let ((msb (juuid-msb u)))
        (bitwise-ior (bitwise-arithmetic-shift-left (bitwise-and msb #xFFF) 48)
                     (bitwise-arithmetic-shift-left
                      (bitwise-and (bitwise-arithmetic-shift-right msb 16) #xFFFF) 32)
-                    (bitwise-arithmetic-shift-right msb 32))))
+                    (bitwise-and (bitwise-arithmetic-shift-right msb 32) #xFFFFFFFF))))
     ((string=? m "clockSequence")
-     (need-v1!)
-     (bitwise-and (bitwise-arithmetic-shift-right (uuid-lsb-u u) 48) #x3FFF))
+     (uuid-need-v1! u)
+     (bitwise-and (bitwise-arithmetic-shift-right (juuid-lsb u) 48) #x3FFF))
     ((string=? m "node")
-     (need-v1!)
-     (bitwise-and (uuid-lsb-u u) #xFFFFFFFFFFFF))
+     (uuid-need-v1! u)
+     (bitwise-and (juuid-lsb u) #xFFFFFFFFFFFF))
     ((string=? m "compareTo")
      (let ((o (if (pair? args) (car args) jolt-nil)))
        (if (juuid? o)
