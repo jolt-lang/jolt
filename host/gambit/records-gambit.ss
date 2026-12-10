@@ -86,72 +86,73 @@
     (else 0)))
 
 (define (jrec-field-ref r i)
-  (let ((n (jrdesc-nfields (jrec-desc r))))
-    (case n
-      ((1)
-       (case i
-         ((0) (jrec1-f0 r))
-         (else (error 'jrec-field-ref "index out of range" i))))
-      ((2)
-       (case i
-         ((0) (jrec2-f0 r))
-         ((1) (jrec2-f1 r))
-         (else (error 'jrec-field-ref "index out of range" i))))
-      ((3)
-       (case i
-         ((0) (jrec3-f0 r))
-         ((1) (jrec3-f1 r))
-         ((2) (jrec3-f2 r))
-         (else (error 'jrec-field-ref "index out of range" i))))
-      ((4)
-       (case i
-         ((0) (jrec4-f0 r))
-         ((1) (jrec4-f1 r))
-         ((2) (jrec4-f2 r))
-         ((3) (jrec4-f3 r))
-         (else (error 'jrec-field-ref "index out of range" i))))
-      ((5)
-       (case i
-         ((0) (jrec5-f0 r))
-         ((1) (jrec5-f1 r))
-         ((2) (jrec5-f2 r))
-         ((3) (jrec5-f3 r))
-         ((4) (jrec5-f4 r))
-         (else (error 'jrec-field-ref "index out of range" i))))
-      ((6)
-       (case i
-         ((0) (jrec6-f0 r))
-         ((1) (jrec6-f1 r))
-         ((2) (jrec6-f2 r))
-         ((3) (jrec6-f3 r))
-         ((4) (jrec6-f4 r))
-         ((5) (jrec6-f5 r))
-         (else (error 'jrec-field-ref "index out of range" i))))
-      ((7)
-       (case i
-         ((0) (jrec7-f0 r))
-         ((1) (jrec7-f1 r))
-         ((2) (jrec7-f2 r))
-         ((3) (jrec7-f3 r))
-         ((4) (jrec7-f4 r))
-         ((5) (jrec7-f5 r))
-         ((6) (jrec7-f6 r))
-         (else (error 'jrec-field-ref "index out of range" i))))
-      ((8)
-       (case i
-         ((0) (jrec8-f0 r))
-         ((1) (jrec8-f1 r))
-         ((2) (jrec8-f2 r))
-         ((3) (jrec8-f3 r))
-         ((4) (jrec8-f4 r))
-         ((5) (jrec8-f5 r))
-         ((6) (jrec8-f6 r))
-         ((7) (jrec8-f7 r))
-         (else (error 'jrec-field-ref "index out of range" i))))
-      (else
-       (if (jrec*? r)
-           (vector-ref (jrec*-vals r) i)
-           (error 'jrec-field-ref "not a fielded record" r))))))
+  (case (jrdesc-nfields (jrec-desc r))
+    ((1)
+     (case i
+       ((0) (jrec1-f0 r))
+       (else (error 'jrec-field-ref "index out of range" i))))
+    ((2)
+     (case i
+       ((0) (jrec2-f0 r))
+       ((1) (jrec2-f1 r))
+       (else (error 'jrec-field-ref "index out of range" i))))
+    ((3)
+     (case i
+       ((0) (jrec3-f0 r))
+       ((1) (jrec3-f1 r))
+       ((2) (jrec3-f2 r))
+       (else (error 'jrec-field-ref "index out of range" i))))
+    ((4)
+     (case i
+       ((0) (jrec4-f0 r))
+       ((1) (jrec4-f1 r))
+       ((2) (jrec4-f2 r))
+       ((3) (jrec4-f3 r))
+       (else (error 'jrec-field-ref "index out of range" i))))
+    ((5)
+     (case i
+       ((0) (jrec5-f0 r))
+       ((1) (jrec5-f1 r))
+       ((2) (jrec5-f2 r))
+       ((3) (jrec5-f3 r))
+       ((4) (jrec5-f4 r))
+       (else (error 'jrec-field-ref "index out of range" i))))
+    ((6)
+     (case i
+       ((0) (jrec6-f0 r))
+       ((1) (jrec6-f1 r))
+       ((2) (jrec6-f2 r))
+       ((3) (jrec6-f3 r))
+       ((4) (jrec6-f4 r))
+       ((5) (jrec6-f5 r))
+       (else (error 'jrec-field-ref "index out of range" i))))
+    ((7)
+     (case i
+       ((0) (jrec7-f0 r))
+       ((1) (jrec7-f1 r))
+       ((2) (jrec7-f2 r))
+       ((3) (jrec7-f3 r))
+       ((4) (jrec7-f4 r))
+       ((5) (jrec7-f5 r))
+       ((6) (jrec7-f6 r))
+       (else (error 'jrec-field-ref "index out of range" i))))
+    ((8)
+     (case i
+       ((0) (jrec8-f0 r))
+       ((1) (jrec8-f1 r))
+       ((2) (jrec8-f2 r))
+       ((3) (jrec8-f3 r))
+       ((4) (jrec8-f4 r))
+       ((5) (jrec8-f5 r))
+       ((6) (jrec8-f6 r))
+       ((7) (jrec8-f7 r))
+       (else (error 'jrec-field-ref "index out of range" i))))
+    (else
+     (if (jrec*? r)
+         (vector-ref (jrec*-vals r) i)
+         (error 'jrec-field-ref "not a fielded record" r)))))
+
+(define (jrec-field-ref/u r i) (jrec-field-ref r i))
 
 (define (jrec-field-set! r i v)
   (cond
@@ -2136,9 +2137,13 @@
            (and (or (eq? da db) (fx=? n (jrdesc-nfields db)))
                 (let loop ((i 0))
                   (or (fx=? i n)
-                      (and (jolt=2
-                             (jrec-field-ref a i)
-                             (jrec-field-ref b i))
+                      (and (let ((x (jrec-field-ref/u a i))
+                                 (y (jrec-field-ref/u b i)))
+                             (or (and (eq? x y)
+                                      (or (fixnum? x)
+                                          (keyword? x)
+                                          (jolt-nil? x)))
+                                 (jolt=2 x y)))
                            (loop (fx+ i 1)))))))
          (jrec-ext=? (jrec-ext a) (jrec-ext b)))))
 
@@ -2146,41 +2151,49 @@
 
 (define jrdesc-class-hash-mu (make-mutex))
 
-(define (jrdesc-class-hash d)
+(define (jrdesc-hash-parts d)
   (or (hashtable-ref jrdesc-class-hash-tbl d #f)
-      (let ((h (compute-symbol-hasheq #f (jrdesc-tag d))))
+      (let* ((fkeys (jrdesc-fkeys d))
+             (n (vector-length fkeys))
+             (v (make-vector (fx+ n 1))))
+        (vector-set! v 0 (compute-symbol-hasheq #f (jrdesc-tag d)))
+        (do ((i 0 (fx+ i 1)))
+            ((fx=? i n))
+          (vector-set!
+            v
+            (fx+ i 1)
+            (entry-key-part (vector-ref fkeys i))))
         (jolt-with-mutex
           jrdesc-class-hash-mu
-          (hashtable-set! jrdesc-class-hash-tbl d h))
-        h)))
+          (hashtable-set! jrdesc-class-hash-tbl d v))
+        v)))
+
+(define (jrdesc-class-hash d)
+  (vector-ref (jrdesc-hash-parts d) 0))
 
 (define (jrec-hash r)
-  (let* ((class-hash (jrdesc-class-hash (jrec-desc r)))
-         (fkeys (jrdesc-fkeys (jrec-desc r)))
+  (let* ((parts (jrdesc-hash-parts (jrec-desc r)))
          (n (jrec-nfields r))
-         (result (let loop ((i 0) (acc 0) (cnt 0))
-                   (if (= i n)
-                       (cons acc cnt)
-                       (loop
-                         (+ i 1)
-                         (add32
-                           acc
-                           (entry-hasheq
-                             (vector-ref fkeys i)
-                             (jrec-field-ref r i)))
-                         (+ cnt 1)))))
+         (fsum (let loop ((i 0) (acc 0))
+                 (if (fx=? i n)
+                     acc
+                     (loop
+                       (fx+ i 1)
+                       (add32
+                         acc
+                         (entry-hasheq/kpart
+                           (vector-ref parts (fx+ i 1))
+                           (jrec-field-ref/u r i)))))))
          (ext (jrec-ext r))
-         (total (if (jolt-nil? ext)
-                    result
-                    (pmap-fold
-                      ext
-                      (lambda (k v a)
-                        (cons
-                          (add32 (car a) (entry-hasheq k v))
-                          (+ (cdr a) 1)))
-                      result)))
-         (map-hash (mix-coll-hash (car total) (cdr total))))
-    (i32 (bitwise-xor class-hash map-hash))))
+         (map-hash (if (jolt-nil? ext)
+                       (mix-coll-hash fsum n)
+                       (mix-coll-hash
+                         (pmap-fold
+                           ext
+                           (lambda (k v a) (add32 a (entry-hasheq k v)))
+                           fsum)
+                         (fx+ n (pmap-cnt ext))))))
+    (i32 (bitwise-xor (vector-ref parts 0) map-hash))))
 
 (define (jrec-coll-print-shape r)
   (vector-ref (jrdesc-ifc-of r) 1))

@@ -149,59 +149,74 @@
          ;; (records-dispatch.ss jrec-field-place reads it)
          (define inline-max-def
            `(define jrec-inline-max ,(if gambit? mn (most-positive-fixnum))))
+         ;; On Chez every width sits in record slots 4.., so the field ops are
+         ;; one descriptor read and one slot access at any width, where a
+         ;; per-width cond of family predicates cost 6-8 ns a call (a record
+         ;; compare reads every field twice). A descriptor is only ever given to
+         ;; records of its own type's layout, so its field count bounds the
+         ;; slot. Gambit keeps the family accessors and the jrec* spill.
          (define nfields-def
-           `(define (jrec-nfields r)
-              (cond ,@(map (lambda (k) `((,(pred k) r) ,k)) (range 1 mn))
-                    ,(if gambit?
-                         '((jrec*? r) (vector-length (jrec*-vals r)))
-                         '((jrec? r) (jrdesc-nfields (jrec-desc r))))
-                    (else 0))))
+           (if gambit?
+               `(define (jrec-nfields r)
+                  (cond ,@(map (lambda (k) `((,(pred k) r) ,k)) (range 1 mn))
+                        ((jrec*? r) (vector-length (jrec*-vals r)))
+                        (else 0)))
+               '(define (jrec-nfields r)
+                  (if (jrec? r) (jrdesc-nfields (jrec-desc r)) 0))))
           (define (ref-case k)
             `((,k)
               (case i
                 ,@(map (lambda (i) `((,i) (,(acc k i) r))) (range 0 (- k 1)))
                 (else (error 'jrec-field-ref "index out of range" i)))))
-          ;; past MN the descriptor's field count is the record's width: a
-          ;; descriptor is only ever given to records of its own type's layout
           (define fieldref-def
-            `(define (jrec-field-ref r i)
-               (let ((n (jrdesc-nfields (jrec-desc r))))
-                 (case n
-                   ,@(map ref-case (range 1 mn))
-                   (else
-                    ,(if gambit?
-                         '(if (jrec*? r) (vector-ref (jrec*-vals r) i)
-                              (error 'jrec-field-ref "not a fielded record" r))
-                         '(if (and (fixnum? i) (fx<? -1 i n))
-                              (sa-record-slot r (fx+ 4 i))
-                              (error 'jrec-field-ref "index out of range" i))))))))
+            (if gambit?
+                `(define (jrec-field-ref r i)
+                   (case (jrdesc-nfields (jrec-desc r))
+                     ,@(map ref-case (range 1 mn))
+                     (else (if (jrec*? r) (vector-ref (jrec*-vals r) i)
+                               (error 'jrec-field-ref "not a fielded record" r)))))
+                '(define (jrec-field-ref r i)
+                   (if (and (fixnum? i) (fx<? -1 i (jrdesc-nfields (jrec-desc r))))
+                       (sa-record-slot r (fx+ 4 i))
+                       (error 'jrec-field-ref "index out of range" i)))))
+          ;; jrec-field-ref/u: field I of R where the caller has already bounded
+          ;; I by R's descriptor (a loop to its field count). Unchecked on Chez.
+          (define fieldref-u-def
+            (if gambit?
+                '(define (jrec-field-ref/u r i) (jrec-field-ref r i))
+                '(define-syntax jrec-field-ref/u
+                   (syntax-rules () ((_ r i) (sa-record-slot r (fx+ 4 i)))))))
          (define (set-branch k)
            `((,(pred k) r)
              (case i
                ,@(map (lambda (i) `((,i) (,(mut k i) r v))) (range 0 (- k 1)))
                (else (error 'jrec-field-set! "index out of range" i)))))
          (define fieldset-def
-           `(define (jrec-field-set! r i v)
-              (cond ,@(map set-branch (range 1 mn))
-                    ,(if gambit?
-                         '((jrec*? r) (vector-set! (jrec*-vals r) i v))
-                         '((and (jrec? r) (fixnum? i) (fx<? -1 i (jrdesc-nfields (jrec-desc r))))
-                           (sa-record-slot-set! r (fx+ 4 i) v)))
-                    (else (error 'jrec-field-set! "not a fielded record" r)))))
+           (if gambit?
+               `(define (jrec-field-set! r i v)
+                  (cond ,@(map set-branch (range 1 mn))
+                        ((jrec*? r) (vector-set! (jrec*-vals r) i v))
+                        (else (error 'jrec-field-set! "not a fielded record" r))))
+               '(define (jrec-field-set! r i v)
+                  (if (and (jrec? r) (fixnum? i) (fx<? -1 i (jrdesc-nfields (jrec-desc r))))
+                      (sa-record-slot-set! r (fx+ 4 i) v)
+                      (error 'jrec-field-set! "not a fielded record" r)))))
          (define (fieldat-branch k)
            `((,(pred k) r)
              (case i
                ,@(map (lambda (i) `((,i) (,(acc k i) r))) (range 0 (- k 1)))
                (else (jolt-get r k)))))
          (define fieldat-def
-           `(define (jrec-field-at r i k)
-              (cond ,@(map fieldat-branch (range 1 mn))
-                    ,(if gambit?
-                         '((jrec*? r) (if (fx< i (vector-length (jrec*-vals r)))
-                                          (vector-ref (jrec*-vals r) i) (jolt-get r k)))
-                         '((jrec? r) (if (and (fixnum? i) (fx<? -1 i (jrdesc-nfields (jrec-desc r))))
-                                         (sa-record-slot r (fx+ 4 i)) (jolt-get r k))))
-                    (else (jolt-get r k)))))
+           (if gambit?
+               `(define (jrec-field-at r i k)
+                  (cond ,@(map fieldat-branch (range 1 mn))
+                        ((jrec*? r) (if (fx< i (vector-length (jrec*-vals r)))
+                                        (vector-ref (jrec*-vals r) i) (jolt-get r k)))
+                        (else (jolt-get r k))))
+               '(define (jrec-field-at r i k)
+                  (if (and (jrec? r) (fixnum? i) (fx<? -1 i (jrdesc-nfields (jrec-desc r))))
+                      (sa-record-slot r (fx+ 4 i))
+                      (jolt-get r k)))))
           (define ctor-vec-def
             `(define jrec-ctor-vec (vector ,@(map mkname (range 0 mn)))))
           ;; a wide record of K fields, field J from (FIELD J): Chez allocates the
@@ -306,7 +321,7 @@
             `(begin ,@(map child-def (range 1 mn))
                     ,@wide-defs
                     ,inline-max-def
-                    ,nfields-def ,fieldref-def ,fieldset-def ,fieldat-def
+                    ,nfields-def ,fieldref-def ,fieldref-u-def ,fieldset-def ,fieldat-def
                     ,ctor-vec-def ,fromexisting-def ,copy-def ,fromvec-def ,widector-def)))))))
 (define-jrec-family 8 32)
 ;; compatibility ctor (desc vals-vector ext): dispatches to the native per-arity
@@ -986,47 +1001,55 @@
            (and (or (eq? da db) (fx=? n (jrdesc-nfields db)))
                 (let loop ((i 0))
                   (or (fx=? i n)
-                      (and (jolt=2 (jrec-field-ref a i) (jrec-field-ref b i)) (loop (fx+ i 1)))))))
+                      (and (let ((x (jrec-field-ref/u a i)) (y (jrec-field-ref/u b i)))
+                             ;; the same fixnum, keyword or nil is equal without
+                             ;; the call (eq? alone is not =: a NaN is eq? to itself)
+                             (or (and (eq? x y) (or (fixnum? x) (keyword? x) (jolt-nil? x)))
+                                 (jolt=2 x y)))
+                           (loop (fx+ i 1)))))))
          (jrec-ext=? (jrec-ext a) (jrec-ext b)))))
-;; The class-hash half of a record's hash is a murmur over the type tag, so it
-;; is a per-TYPE constant — but it was recomputed on every hash of every
-;; instance, walking the tag's characters each time. A symbol's hasheq is cached
-;; by identity for exactly this reason (symbol-hasheq, hasheq.ss); this is the
-;; same cache keyed by descriptor. Weak, so a redefined type's descriptor stays
-;; collectable; no epoch guard because a descriptor's tag never changes.
+;; What a record's hash needs that depends only on its TYPE, computed once per
+;; descriptor: slot 0 the class-hash half (a murmur over the type tag, which
+;; every hash used to recompute by walking the tag's characters), slot 1+i the
+;; key half of field i's entry hash (hasheq.ss entry-key-part), so a field costs
+;; its value's hash and one mix. A symbol's hasheq is cached by identity for the
+;; same reason (symbol-hasheq, hasheq.ss). Weak, so a redefined type's descriptor
+;; stays collectable; no epoch guard because a descriptor's tag and fields never
+;; change.
 (define jrdesc-class-hash-tbl (make-weak-eq-hashtable))
 (define jrdesc-class-hash-mu (make-mutex))
-(define (jrdesc-class-hash d)
+(define (jrdesc-hash-parts d)
   (or (hashtable-ref jrdesc-class-hash-tbl d #f)
-      (let ((h (compute-symbol-hasheq #f (jrdesc-tag d))))
-        (jolt-with-mutex jrdesc-class-hash-mu (hashtable-set! jrdesc-class-hash-tbl d h))
-        h)))
+      (let* ((fkeys (jrdesc-fkeys d))
+             (n (vector-length fkeys))
+             (v (make-vector (fx+ n 1))))
+        (vector-set! v 0 (compute-symbol-hasheq #f (jrdesc-tag d)))
+        (do ((i 0 (fx+ i 1))) ((fx=? i n))
+          (vector-set! v (fx+ i 1) (entry-key-part (vector-ref fkeys i))))
+        (jolt-with-mutex jrdesc-class-hash-mu (hashtable-set! jrdesc-class-hash-tbl d v))
+        v)))
+(define (jrdesc-class-hash d) (vector-ref (jrdesc-hash-parts d) 0))
 (define (jrec-hash r)
   ;; JVM defrecord hasheq: (bit-xor class-hash map-hasheq)
   ;; class-hash = (hash classname-symbol).
   ;; Jolt symbols store qualified names as a single flat string (e.g. "user.Point")
   ;; with ns=#f, so class-hash = compute-symbol-hasheq(#f, tag).
   ;; map-hasheq = Murmur3.hashUnordered over fields+ext entries
-  (let* ((class-hash (jrdesc-class-hash (jrec-desc r)))
-         (fkeys (jrdesc-fkeys (jrec-desc r)))
+  (let* ((parts (jrdesc-hash-parts (jrec-desc r)))
          (n (jrec-nfields r))
-         (result (let loop ((i 0) (acc 0) (cnt 0))
-                   (if (= i n)
-                       (cons acc cnt)
-                       (loop (+ i 1)
-                             (add32 acc (entry-hasheq (vector-ref fkeys i)
-                                                      (jrec-field-ref r i)))
-                             (+ cnt 1)))))
+         (fsum (let loop ((i 0) (acc 0))
+                 (if (fx=? i n)
+                     acc
+                     (loop (fx+ i 1)
+                           (add32 acc (entry-hasheq/kpart (vector-ref parts (fx+ i 1))
+                                                          (jrec-field-ref/u r i)))))))
          (ext (jrec-ext r))
-         (total (if (jolt-nil? ext)
-                    result
-                    (pmap-fold ext
-                               (lambda (k v a)
-                                 (cons (add32 (car a) (entry-hasheq k v))
-                                       (+ (cdr a) 1)))
-                               result)))
-         (map-hash (mix-coll-hash (car total) (cdr total))))
-    (i32 (bitwise-xor class-hash map-hash))))
+         (map-hash (if (jolt-nil? ext)
+                       (mix-coll-hash fsum n)
+                       (mix-coll-hash
+                        (pmap-fold ext (lambda (k v a) (add32 a (entry-hasheq k v))) fsum)
+                        (fx+ n (pmap-cnt ext))))))
+    (i32 (bitwise-xor (vector-ref parts 0) map-hash))))
 ;; A non-record deftype that declares a collection interface prints in THAT
 ;; collection's shape, which is how print-method dispatches on the JVM: ISeq as
 ;; (…), IPersistentVector as […], IPersistentSet as #{…}, IPersistentMap as

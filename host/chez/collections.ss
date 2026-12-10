@@ -3182,21 +3182,17 @@
     ;; (APersistentMap.mapHasheq = Murmur3.hashUnordered, MapEntry.hasheq = ordered [k v])
     ((pmap? x)
      (or (and (not (= 0 (pmap-hasheq x))) (pmap-hasheq x))
-         (let* ((result (pmap-fold x
-                        (lambda (k v acc)
-                          (cons (add32 (car acc) (entry-hasheq k v))
-                                (fx+ (cdr acc) 1)))
-                        (cons 0 0)))
-                (h (mix-coll-hash (car result) (cdr result))))
+         (let ((h (mix-coll-hash
+                   (pmap-fold x (lambda (k v acc) (add32 acc (entry-hasheq k v))) 0)
+                   (pmap-cnt x))))
            (pmap-hasheq-set! x h)
            h)))
     ;; sets hash as hashUnordered of elements
     ((pset? x)
      (or (and (not (= 0 (pset-hasheq x))) (pset-hasheq x))
-         (let* ((result (pset-fold x
-                        (lambda (e acc) (cons (+ (car acc) (jolt-hasheq e)) (fx+ (cdr acc) 1)))
-                        (cons 0 0)))
-                (h (mix-coll-hash (car result) (cdr result))))
+         (let ((h (mix-coll-hash
+                   (pset-fold x (lambda (e acc) (add32 acc (jolt-hasheq e))) 0)
+                   (pset-count x))))
            (pset-hasheq-set! x h)
            h)))
     (else (equal-hash x))))
