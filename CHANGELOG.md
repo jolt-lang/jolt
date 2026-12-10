@@ -168,6 +168,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`ns-unmap` takes the name, not the var.** A fn compiled against the var
+  keeps calling it after the unmap, and a later `def` of the name makes a new
+  var, as on the JVM. The unmap reset the var's root, so such a fn threw
+  "Attempting to call unbound fn".
+
 - **`SQLException` chains.** `setNextException` appends at the end of the
   chain and `getNextException` reads it back, as on the JDK. `getNextException`
   always answered nil and `setNextException` was missing, so code that walks a

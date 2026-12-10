@@ -1525,6 +1525,9 @@
   {:suite "ns" :expr "(str (in-ns 'jolt.test-ns-b))" :expected "\"jolt.test-ns-b\""}
   {:suite "ns" :expr "(do (in-ns 'jolt.test-ns-a) (str *ns*))" :expected "\"jolt.test-ns-a\""}
   {:suite "ns" :expr "(do (def nuv 1) (ns-unmap 'user 'nuv) (nil? (resolve 'nuv)))" :expected "true"}
+  ;; ns-unmap takes the name, not the var: code compiled against the var keeps
+  ;; calling it, and a later def of the name is a new var (JVM 1.12.7)
+  {:suite "ns" :expr "(binding [*ns* *ns*] (load-string \"(ns unit.unmap.a) (defn- h [x] (* 10 x)) (defn u [x] (h x)) (ns-unmap 'unit.unmap.a 'h) (def gone (resolve 'unit.unmap.a/h)) (def r1 (u 2)) (defn h [x] :new) [r1 gone (u 3) (h 3)]\"))" :expected "[20 nil 30 :new]"}
   {:suite "ns" :expr "(do (in-ns 'my.ns) (symbol? 'x))" :expected "true"}
   {:suite "ns" :expr "(str (ns-name *ns*))" :expected "\"user\""}
   {:suite "ns" :expr "(var? (find-var 'clojure.core/map))" :expected "true"}
