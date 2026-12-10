@@ -9,7 +9,7 @@
             [jolt.ir :refer [reduce-ir-children]]
             [jolt.backend-scheme.session
              :refer [*array-vecs* *self-recs* *dbg-scope* *known-procs* *letrec-binders* *defn-self*
-                     *psite-owner* *qualifying-ns* *recur-target* *self-wrap* *site-call* *tail?*
+                     *psite-owner* *qualifying-ns* *recur-target* *self-wrap* *sentinel-catches* *site-call* *tail?*
                      *trace-frame* *trace-self* *trace-site* *variadic-reg-suppressed?* dbg-record
                      debug-locals? defer-fns? *top-level-node* *in-fn?* fresh-label seed-mint? target trace-frames?]]
             [jolt.backend-scheme.hoist :refer [*cache-cells* *const-pool* emit-with-cells-wrapping hoist-const hoist-const-per-site]]
@@ -151,7 +151,7 @@
         self (self-receiver a)
         sr (if self (assoc *self-recs* (nth self 0) (nth self 1))
                (apply dissoc *self-recs* (concat params (when restp [restp]))))
-        body (binding [*recur-target* label *tail?* (or (some? dv) body-tail?) *array-vecs* av
+        body (binding [*recur-target* label *sentinel-catches* {} *tail?* (or (some? dv) body-tail?) *array-vecs* av
                        *dbg-scope* dv *self-recs* sr]
                (emit (:body a)))
         ;; the receiver test, inside the named let so a fn-level recur with

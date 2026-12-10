@@ -20,7 +20,7 @@
   :integer-box-model
   "jolt unifies every integer as one exact-integer type. A Chez fixnum is an immediate identical to the plain integer (no distinct identity to tag, no metadata on numbers), so (byte/short/int n) report Long, not Byte/Short/Integer. Value/arithmetic/equality are correct; a faithful narrow box would crash raw compiled (+ …) or de-optimize all arithmetic. jolt-k9sw",
   :string-model
-  "jolt strings are Chez strings: codepoint-indexed, no UTF-16 surrogate pairs. count/seq/subs/nth and String/StringBuilder/CharSequence index methods (.length .charAt .substring .indexOf, Matcher .start/.end) all count code points, so an astral character counts 1 where the JVM counts 2 surrogate units. A surrogate unit exists only as a value: (char 0xD83D), a char[] element, Character/toChars. The joiners (str, StringBuilder/StringBuffer append, Writers, (String. char[]), clojure.string/join) pair a high unit with the low unit after it into the code point; a lone unit in finished text is U+FFFD. Substrate-inherent.",
+  "jolt strings are Chez strings: codepoint-indexed, no UTF-16 surrogate pairs. count/seq/subs/nth and String/StringBuilder/CharSequence index methods (.length .charAt .substring .indexOf, Matcher .start/.end) all count code points, so an astral character counts 1 where the JVM counts 2 surrogate units. A surrogate unit exists only as a value: (char 0xD83D), a char[] element, Character/toChars. The joiners (str, StringBuilder/StringBuffer append, Writers, (String. char[]), (String. int[] offset count), clojure.string/join) pair a high unit with the low unit after it into the code point; a lone unit in finished text is U+FFFD. Substrate-inherent.",
   :concurrency-model
   "compare-and-set! uses Jolt identical?/Chez eq? identity. Reference values match the JVM, but Chez immediates such as fixnums and characters have no distinct boxes, so their CAS identity cannot reproduce JVM boxing allocation/cache boundaries",
   :upstream-quirk
@@ -1223,6 +1223,17 @@
    :check :prose
    :why "both runtimes agree here: the entry is guidance about which form to use, not a divergence"
    :note "Both agree here: Integer/toHexString is 32 bits wide on both, so a signed byte gives eight digits on both. Listed only to point at the portable forms — Byte/toUnsignedInt or (bit-and b 0xff) — since format's %x DOES infer its width and is the case that diverges (see the :entries row for numbers / unsigned string conversions)."}
+  ;; HexFormat.toHexDigits is overloaded by the argument's primitive type, and
+  ;; the JVM picks the overload at compile time from (byte x), (short x), (int x).
+  ;; jolt has one integer type, so every number takes toHexDigits(long).
+  {:category :integer-box-model
+   :behavior "(.toHexDigits (java.util.HexFormat/of) (byte 10)) — and (short x), (int x)"
+   :jvm "\"0a\" (2 digits for a byte, 4 for a short, 8 for an int)"
+   :jolt "\"000000000000000a\" — 16 digits, the long overload, for every integer"
+   :check {:expr "(.toHexDigits (java.util.HexFormat/of) (byte 10))"
+           :jvm "\"0a\""
+           :jolt "\"000000000000000a\""}
+   :note "An unhinted integer is a long on both runtimes and gives 16 digits on both, and a char takes toHexDigits(char) on both. For fewer digits use the (value, digits) overload, (.toHexDigits f x 2), which both runtimes answer alike."}
   ;; The same collapse on the int side: one fixnum type reported as Long, and
   ;; instance? answers to both Integer and Long so either check written against
   ;; the JVM keeps working.
@@ -2166,7 +2177,7 @@
    :jolt "the platform libm's digits, e.g. (Math/sinh 2.0) is 3.6268604078470186 with macOS's libm"
    :check :prose
    :why "the jolt side is the host libm's answer, which differs between macOS, glibc, musl and Windows; the JVM side differs between CPUs for the intrinsics"
-   :note "Chosen for speed: an fdlibm port in Scheme made Math calls 1.3x to 20x slower. sqrt, cbrt, log10, IEEEremainder, toRadians and toDegrees match JDK 21 bit for bit."}
+   :note "Chosen for speed: an fdlibm port in Scheme made Math calls 1.3x to 20x slower. sqrt, cbrt, log10, IEEEremainder, toRadians and toDegrees match JDK 21 bit for bit. java.util.Random.nextGaussian takes StrictMath.log, so a seeded Random's gaussians can differ in the last digit the same way; the draws it consumes, and so every later value, are the JVM's."}
   ;; double? is a native op (op_registry.clj), so a direct call compiles to the
   ;; flonum test rather than a load of the var: the numeric pass reads it as a
   ;; type test that narrows its operand to :double, which is what lets a

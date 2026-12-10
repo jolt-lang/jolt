@@ -57,6 +57,7 @@
     ("host/chez/ns.ss" "ProcessBuilder")               ; the default java.lang imports
     ("host/chez/spawn.ss" "java.lang.ProcessBuilder") ; loads process.ss (see ref-allow)
     ("host/chez/java/host-static.ss" "EnumSet")        ; an arity row: EnumSet/of
+    ("host/chez/java/host-static.ss" "HexFormat")      ; arity rows: HexFormat/fromHexDigits*
     ;; a ListIterator's class for a Vector or Stack it is handed
     ("host/chez/java/coll-defaults.ss" "java.util.Vector")
     ("host/chez/java/coll-defaults.ss" "java.util.Stack")))
