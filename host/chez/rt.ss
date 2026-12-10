@@ -4225,8 +4225,8 @@
 ;; fixes the field count, and so the exact child type and the slot, so the
 ;; per-arity accessor's own type test is redundant. A redefinition installs a
 ;; fresh descriptor (protocols.ss make-deftype-ctor), never a different layout
-;; under the same one. Field I sits after the base's four (desc ext hasheq meta);
-;; a type of more than eight keeps its fields in jrec*'s vector, the slot after.
+;; under the same one. Field I sits after the base's four (desc ext hasheq meta),
+;; at every width (records.ss define-jrec-family).
 ;; The test in front of an indexed vector read (backend_scheme.clj
 ;; emit-vec-idx-read): V a vector and K an index into it. pvec? and pvec-cnt
 ;; are a record predicate and accessor, each a call through its top-level
@@ -4242,8 +4242,13 @@
   (syntax-rules () ((_ o i) (sa-record-slot o (fx+ 4 i)))))
 (define-syntax jrec-slot-set!/u
   (syntax-rules () ((_ o i v) (sa-record-slot-set! o (fx+ 4 i) v))))
-(define-syntax jrec*-slot/u
-  (syntax-rules () ((_ o i) (sa-uvector-ref (sa-record-slot o 4) i))))
+;; (jrec-wide/i n desc a ...): a record of a type of N > 8 fields, built by the
+;; back end's inlined positional ctor (calls.clj emit-record-ctor): one
+;; allocation of the width's record type, as make-jrecN is for the declared
+;; family. N is a literal, so the rtd is one published-vector read.
+(define-syntax jrec-wide/i
+  (syntax-rules ()
+    ((_ n desc a ...) (sa-record (jrec-wide-rtd n) desc jolt-nil 0 jolt-nil a ...))))
 ;; (= a b) at two arguments, open-coded on Chez (calls.clj native-op). Clojure's
 ;; Util.equiv decides a pair of base scalars (nil, a number, a keyword, a
 ;; symbol, a string, a char, a boolean) by kind: a char, a boolean or a keyword
@@ -4368,9 +4373,7 @@
     ((_ m k site d ...)
      (let ((c (vector-ref site 1)))
        (if (and (pair? c) (eq? (car c) (jrec-pic-desc/i m)))
-           (if (record? m (record-type-descriptor jrec*))
-               (jrec*-slot/u m (cdr c))
-               (jrec-slot/u m (cdr c)))
+           (jrec-slot/u m (cdr c))
            (jolt-kw-get-site m k site d ...))))))
 ;; (instance? T x) on Chez (backend_scheme.clj emit-site-cache-invoke): the hit of
 ;; records-interop.ss's jolt-instance-site, open-coded. The site's state is
@@ -4508,20 +4511,15 @@
          (if (and c (record? o (record-type-descriptor jrec))
                   (eq? (sa-record-slot o 0) (car c))
                   (not (fx=? (caar method-dispatch-arms) arm-priority-user-override)))
-             (let ((p (cdr c)))
-               (if (fx<? p 0)
-                   (sa-uvector-ref (sa-record-slot o 4) (fx- -1 p))
-                   (sa-record-slot o p)))
+             (sa-record-slot o (cdr c))
              (jrec-field-site-ref site o name)))))))
-(define-syntax jrec*-slot-set!/u
-  (syntax-rules () ((_ o i v) (sa-uvector-set! (sa-record-slot o 4) i v))))
 ;; The unchecked loads above name record slots by number, so a field added to
 ;; var-cell or to the jrec base, or a reordered one, would read the wrong slot
 ;; with no type test to catch it. Check every number against a built instance
 ;; as the runtime loads, so a layout change fails the boot naming this place.
 (let ((c (make-var-cell 'ns 'name 'root #f #f #f 'dyn #f))
       (r (make-jrec2 'desc 'ext 0 'meta 'f0 'f1))
-      (s (make-jrec* 'desc 'ext 0 'meta (vector 'v0)))
+      (s (jrec-wide/i 9 'desc 'v0 'v1 'v2 'v3 'v4 'v5 'v6 'v7 'v8))
       (fail (lambda (what)
               (error 'rt.ss (string-append "record layout moved under an unchecked slot load: " what
                                            " (update the slot numbers in jolt-var-fn / jrec-*/u)")))))
@@ -4529,8 +4527,8 @@
     (fail "var-cell root / dyn-bound?"))
   (unless (and (eq? (jrec-pic-desc/i r) 'desc) (eq? (jrec-slot/u r 0) 'f0) (eq? (jrec-slot/u r 1) 'f1))
     (fail "jrec desc / inline fields"))
-  (unless (eq? (jrec*-slot/u s 0) 'v0)
-    (fail "jrec* value vector")))
+  (unless (and (eq? (jrec-pic-desc/i s) 'desc) (eq? (jrec-slot/u s 0) 'v0) (eq? (jrec-slot/u s 8) 'v8))
+    (fail "wide jrec inline fields")))
 
 ;; java.lang.String method interop: jolt-string-method, the
 ;; portable String/CharSequence surface record-method-dispatch falls through to on

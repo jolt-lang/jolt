@@ -70,7 +70,9 @@
        (write f port)
        (put-string port "\n")
        (for-each (lambda (g) (pretty-print g port) (newline port))
-                 (cdr (expand-use f))))   ; drop the begin head
+                 ;; drop the begin head; the trailing `gambit` selects the
+                 ;; host's wide layout (records.ss define-jrec-family)
+                 (cdr (expand-use (append f '(gambit))))))
       (else (pretty-print f port) (newline port))))
   forms)
 (close-port port)

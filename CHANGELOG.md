@@ -70,6 +70,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- **Records and types with more than 8 fields keep their fields inline.** A
+  `defrecord` or `deftype` wider than 8 fields used to spill its fields into a
+  separate vector, so construction cost two allocations and a rest-list and
+  `assoc` copied twice. Every width is now one record, like a JVM class:
+  constructing a 24-field record drops from about 130 ns to 20 ns, and `assoc`
+  on it from about 120 ns to 65 ns. Record `assoc` also skips the generic
+  dispatch wrappers, about 25% faster at any width. Images go to format 19;
+  older images with wide records still restore. Gambit keeps the spill layout.
+
+- **Record `=` and `hash`, map and set `hash`, and `apply` are faster.** `=` on
+  two records reads their fields straight from the record slots: 176 ns to 56
+  at 8 fields and 510 ns to 95 at 24. Hashing a record takes its key hashes
+  from the type and mixes in 32-bit arithmetic without per-step sign fixes,
+  and map and set hashing no longer allocate per entry: hashing a fresh
+  24-field record drops from 1.2 us to 0.52, a fresh 8-entry map from 395 ns
+  to 250. `apply` reads a vector of arguments by index and calls a fn
+  directly, and a variadic core fn such as `+` folds a vector rest a chunk at
+  a time: `(apply ->R8 v)` drops from 168 ns to 83 and `(apply + v)` from 330
+  ns to 123.
+
 - **Faster `random-uuid` and 128-bit `java.util.UUID` representation.** `juuid`
   now stores its 128 bits directly as two signed 64-bit integers (`msb`, `lsb`)
   with a lazily formatted and cached canonical string, eliminating hex
@@ -199,6 +219,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   measures these shapes.
 
 ### Fixed
+
+- **`apply` hands a variadic fn the argument seq itself as its rest.** As
+  `RestFn.applyTo` does on the JVM, `(apply (fn [& r] r) s)` answers `s`, and
+  `(apply f [1 2 3])` gives `f` the vector's `ChunkedSeq`, which is `counted?`.
+  The rest used to be rebuilt as a `Cons` cell in front of the remainder.
 
 - **Two fibers reading one socket could hang at EOF.** With the persistent
   edge-triggered poller, a fiber whose read answered EAGAIN just before the

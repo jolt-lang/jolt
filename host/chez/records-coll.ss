@@ -586,11 +586,13 @@
                (if (tvec-in-bounds? coll idx) (tvec-ref coll idx) (begin (index-int-check! idx) d)))
              (%r-jolt-nth (jolt-transient-buf coll) i d))
          (%r-jolt-nth coll i d)))))
-;; assoc: replacing a declared field copies the value vector; any other key grows
-;; the extension map (the value vector is shared — fields are immutable).
+;; assoc: replacing a declared field copies the record with that one slot
+;; changed; any other key grows the extension map (the fields are shared).
+;; jrec-assoc1 is a record's whole assoc, meta kept by the copy itself, so
+;; collections.ss jolt-assoc3 calls it straight for a record (resolved at call
+;; time: this file loads after it), past the wrappers and meta-carry.
 (define %r-jolt-assoc1 jolt-assoc1)
-(set! jolt-assoc1 (lambda (coll k v)
-  (if (jrec? coll)
+(define (jrec-assoc1 coll k v)
       (let ((ifc (jrdesc-ifc-of coll)))
         (cond ((and (not (vector-ref ifc 14)) (jrec-cl coll "assoc"))
                => (lambda (m) (jolt-invoke m coll k v)))
@@ -604,16 +606,37 @@
                        (make-jrec-from-existing coll i v2 (jrec-ext coll)))
                      (let ((ext (jrec-ext coll)))
                        (make-jrec-from-existing coll #f #f
-                                  (%r-jolt-assoc1 (if (jolt-nil? ext) empty-pmap ext) k v))))))))
-      (%r-jolt-assoc1 coll k v))))
+                                  (%r-jolt-assoc1 (if (jolt-nil? ext) empty-pmap ext) k v)))))))))
+(set! jolt-assoc1 (lambda (coll k v)
+  (if (jrec? coll) (jrec-assoc1 coll k v) (%r-jolt-assoc1 coll k v))))
 ;; dissoc: a deftype implementing IPersistentMap/without answers through it.
 ;; Removing a declared field downgrades a plain record to a map (JVM parity); an
 ;; extension key drops from the ext map (normalized back to jolt-nil when empty).
 ;; Any other key still answers a NEW record, as defrecord's without does
 ;; (new R(fields, __meta, not-empty(dissoc __extmap k))): (identical? r (dissoc
 ;; r :absent)) is false on the JVM.
+;; defrecord's without builds (into {} this) and then dissocs: into goes through a
+;; transient, so a record of more than 8 entries (fields plus ext keys) becomes a
+;; hash map, whatever its keys, on 1.12 and 1.13 alike. Fewer stay an array map.
 (define (jrec->map-without r drop-k)
-  (let* ((fkeys (jrdesc-fkeys (jrec-desc r))) (n (vector-length fkeys)))
+  (let* ((fkeys (jrdesc-fkeys (jrec-desc r))) (n (vector-length fkeys))
+         (ext (jrec-ext r))
+         (total (if (jolt-nil? ext) n (+ n (jolt-count ext)))))
+    (if (> total 8)
+        (jolt-hash-map-build
+          (let loop ((i (- n 1))
+                     (acc (if (jolt-nil? ext)
+                              '()
+                              (fold-right (lambda (p acc) (cons (car p) (cons (cdr p) acc)))
+                                          '() (jrec-ext-pairs ext)))))
+            (if (< i 0)
+                acc
+                (let ((fk (vector-ref fkeys i)))
+                  (loop (- i 1)
+                        (if (eq? fk drop-k) acc (cons fk (cons (jrec-field-ref r i) acc))))))))
+        (jrec->amap-without r drop-k fkeys n))))
+(define (jrec->amap-without r drop-k fkeys n)
+  (let ()
     (let loop ((i 0) (m empty-pmap))
       (if (= i n)
           (let ((ext (jrec-ext r)))
