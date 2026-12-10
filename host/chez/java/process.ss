@@ -3027,6 +3027,243 @@
                          ((= err proc-EAGAIN) 'held)   ; EWOULDBLOCK is EAGAIN on both
                          (else 'unknown))))))))))
 
+;; --- ProcessHandle.parent / ProcessHandle.info ----------------------------------
+;; What the OS says about a pid, read fresh on every call as the JVM's
+;; ProcessHandleImpl does. proc-os-info answers #f when nothing can be read (the
+;; pid is gone, or this OS has no arm), else
+;;   #(ppid uid start-ms cpu-nanos command args)
+;; where any field past ppid may be #f for unknown: another user's process
+;; answers its ppid and start time but not its arguments. start-ms is the JVM's
+;; resolution, milliseconds since the epoch.
+;;
+;; macOS (ProcessHandleImpl_macosx.c): proc_pidinfo PROC_PIDTBSDINFO for ppid,
+;; uid and start (struct proc_bsdinfo, 136 bytes: pbi_ppid u32@16, pbi_uid
+;; u32@20, pbi_start_tvsec u64@120, pbi_start_tvusec u64@128, offsets checked
+;; against <sys/proc_info.h> with cc), PROC_PIDTASKINFO for CPU time
+;; (pti_total_user u64@16, pti_total_system u64@24, in Mach absolute time units,
+;; scaled by mach_timebase_info: 125/3 on Apple silicon), and sysctl
+;; KERN_PROCARGS2 for the executable and argv (int argc, exec path, NUL
+;; padding, argv[0..argc-1]).
+(define proc-PIDTBSDINFO 3)
+(define proc-PIDTASKINFO 4)
+(define proc-pidinfo
+  (and (eq? (sa-os-family) 'macos)
+       (jolt-foreign-proc-safe "proc_pidinfo" '(int int unsigned-64 u8* int) 'int)))
+(define proc-c-sysctl
+  (and (eq? (sa-os-family) 'macos)
+       (jolt-foreign-proc-safe "sysctl" '(u8* unsigned-32 u8* u8* void* size_t) 'int)))
+(define proc-c-mach-timebase
+  (and (eq? (sa-os-family) 'macos)
+       (jolt-foreign-proc-safe "mach_timebase_info" '(u8*) 'int)))
+;; (numer . denom), asked once; 1/1 (Intel's) when it cannot be asked
+(define proc-mach-timebase
+  (let ((tb #f))
+    (lambda ()
+      (or tb
+          (let ((buf (make-bytevector 8 0)))
+            (set! tb (if (and proc-c-mach-timebase (= 0 (proc-c-mach-timebase buf))
+                              (> (bytevector-u32-native-ref buf 4) 0))
+                         (cons (bytevector-u32-native-ref buf 0) (bytevector-u32-native-ref buf 4))
+                         (cons 1 1)))
+            tb)))))
+
+;; the NUL-terminated UTF-8 string at START -> (values string index-after-NUL)
+(define (proc-bv-cstr bv start end)
+  (let scan ((i start))
+    (if (or (>= i end) (= 0 (bytevector-u8-ref bv i)))
+        (let ((out (make-bytevector (- i start))))
+          (bytevector-copy! bv start out 0 (- i start))
+          (values (utf8->string out) (+ i 1)))
+        (scan (+ i 1)))))
+
+;; sysctl on a two- or three-int MIB into BUF -> the byte count, or #f
+(define (proc-sysctl-mib a b c buf)
+  (let ((mib (make-bytevector 12 0)) (len (make-bytevector 8 0)))
+    (bytevector-s32-native-set! mib 0 a)
+    (bytevector-s32-native-set! mib 4 b)
+    (when c (bytevector-s32-native-set! mib 8 c))
+    (bytevector-u64-native-set! len 0 (bytevector-length buf))
+    (and (= 0 (proc-c-sysctl mib (if c 3 2) buf len 0 0))
+         (bytevector-u64-native-ref len 0))))
+
+;; (values command args) from KERN_PROCARGS2, or (values #f #f): the kernel
+;; answers it for this user's processes only. argv[0] is how the program was
+;; invoked, which the JVM drops from arguments().
+(define (proc-darwin-cmdline pid)
+  (guard (e (#t (values #f #f)))
+    (let* ((am (make-bytevector 4 0))
+           (argmax (if (proc-sysctl-mib 1 8 #f am)          ; CTL_KERN, KERN_ARGMAX
+                       (bytevector-s32-native-ref am 0)
+                       (* 1024 1024)))
+           (buf (make-bytevector (max argmax 4096) 0))
+           (n (proc-sysctl-mib 1 49 pid buf)))              ; KERN_PROCARGS2
+      (if (not (and n (> n 4)))
+          (values #f #f)
+          (let ((argc (bytevector-s32-native-ref buf 0)))
+            (let-values (((exe i) (proc-bv-cstr buf 4 n)))
+              (let skip ((i i))
+                (if (and (< i n) (= 0 (bytevector-u8-ref buf i)))
+                    (skip (+ i 1))
+                    (let gather ((k 0) (i i) (acc '()))
+                      (if (or (= k argc) (>= i n))
+                          (let ((argv (reverse acc)))
+                            (values exe (if (pair? argv) (cdr argv) '())))
+                          (let-values (((s j) (proc-bv-cstr buf i n)))
+                            (gather (+ k 1) j (cons s acc)))))))))))))
+
+(define (proc-info-darwin pid)
+  (let* ((b (make-bytevector 136 0))
+         (n (proc-pidinfo pid proc-PIDTBSDINFO 0 b 136)))
+    (and (fixnum? n) (= n 136)
+         (let* ((t (make-bytevector 96 0))
+                (cpu (and (eqv? 96 (proc-pidinfo pid proc-PIDTASKINFO 0 t 96))
+                          (let ((tb (proc-mach-timebase))
+                                (ticks (+ (bytevector-u64-native-ref t 16)
+                                          (bytevector-u64-native-ref t 24))))
+                            (quotient (* ticks (car tb)) (cdr tb))))))
+           (let-values (((cmd args) (proc-darwin-cmdline pid)))
+             (vector (bytevector-u32-native-ref b 16)
+                     (bytevector-u32-native-ref b 20)
+                     (+ (* 1000 (bytevector-u64-native-ref b 120))
+                        (quotient (bytevector-u64-native-ref b 128) 1000))
+                     cpu cmd args))))))
+
+;; Linux (ProcessHandleImpl_linux.c): /proc/<pid>/stat, parsed after the LAST
+;; ')' as proc-linux-ppid-map does: ppid is field 4, utime 14, stime 15 and
+;; starttime 22, in clock ticks (starttime since boot, put on the epoch with
+;; /proc/stat's btime). The real uid is /proc/<pid>/status's Uid: line; the
+;; command is the /proc/<pid>/exe link and the arguments /proc/<pid>/cmdline
+;; (NUL-separated, argv[0] dropped).
+;; ticks per second: sysconf's answer (thread-probe.ss), 100 when it has none
+(define proc-linux-clk-tck
+  (let ((tck #f))
+    (lambda ()
+      (or tck (let ((t (or (linux-sysconf-clk-tck) 100))) (set! tck t) t)))))
+(define (proc-file-line-value path prefix)   ; the rest of the first line with PREFIX, or #f
+  (guard (e (#t #f))
+    (call-with-input-file path
+      (lambda (port)
+        (let ((pl (string-length prefix)))
+          (let loop ()
+            (let ((line (get-line port)))
+              (cond ((eof-object? line) #f)
+                    ((and (>= (string-length line) pl) (string=? (substring line 0 pl) prefix))
+                     (substring line pl (string-length line)))
+                    (else (loop))))))))))
+(define (proc-words s)
+  (filter (lambda (t) (> (string-length t) 0))
+          (str-literal-split (list->string (map (lambda (c) (if (char=? c #\tab) #\space c))
+                                                (string->list s)))
+                             " ")))
+(define proc-linux-btime
+  (let ((bt #f))
+    (lambda ()
+      (or bt
+          (let* ((v (proc-file-line-value "/proc/stat" "btime "))
+                 (n (and v (string->number (car (proc-words v))))))
+            (set! bt n)
+            n)))))
+(define (proc-linux-uid pid)
+  (let ((v (proc-file-line-value (string-append "/proc/" (number->string pid) "/status") "Uid:")))
+    (and v (pair? (proc-words v)) (string->number (car (proc-words v))))))
+(define (proc-linux-cmdline pid)   ; -> (values command args)
+  (let* ((dir (string-append "/proc/" (number->string pid)))
+         (exe (guard (e (#t #f)) (nio-posix-readlink (string-append dir "/exe"))))
+         (bv (guard (e (#t #f))
+               (call-with-port (open-file-input-port (string-append dir "/cmdline"))
+                 get-bytevector-all)))
+         (argv (and (bytevector? bv)
+                    (let loop ((i 0) (acc '()))
+                      (if (>= i (bytevector-length bv))
+                          (reverse acc)
+                          (let-values (((s j) (proc-bv-cstr bv i (bytevector-length bv))))
+                            (loop j (cons s acc))))))))
+    (values exe (and exe argv (if (pair? argv) (cdr argv) '())))))
+(define (proc-info-linux pid)
+  (guard (e (#t #f))
+    (let* ((s (call-with-port (open-input-file (string-append "/proc/" (number->string pid) "/stat"))
+                get-string-all))
+           (rp (let scan ((i (- (string-length s) 1)))
+                 (cond ((< i 0) #f)
+                       ((char=? (string-ref s i) #\)) i)
+                       (else (scan (- i 1))))))
+           ;; the words after the comm: the first is field 3, the state
+           (f (proc-words (substring s (+ rp 1) (string-length s))))
+           (fld (lambda (n) (string->number (list-ref f (- n 3)))))
+           (tck (proc-linux-clk-tck))
+           (bt (proc-linux-btime)))
+      (let-values (((cmd args) (proc-linux-cmdline pid)))
+        (vector (fld 4)
+                (proc-linux-uid pid)
+                (and bt (+ (* 1000 bt) (quotient (* 1000 (fld 22)) tck)))
+                (quotient (* 1000000000 (+ (fld 14) (fld 15))) tck)
+                cmd args)))))
+
+(define (proc-os-info pid)
+  (and (> pid 0)
+       (cond (proc-pidinfo (proc-info-darwin pid))
+             ((eq? (sa-os-family) 'linux) (proc-info-linux pid))
+             (else #f))))
+
+;; ProcessHandle.parent: empty when the ppid is unknown or 0, or names nothing
+;; alive (the JVM's get(ppid)). A pid that is gone has no ppid to read.
+(define (proc-handle-parent pid)
+  (let* ((r (proc-os-info pid))
+         (pp (and r (vector-ref r 0))))
+    (if (and (fixnum? pp) (> pp 0) (proc-pid-alive? pp))
+        (jt-optional #t (make-proc-handle pp))
+        jt-optional-empty)))
+
+;; ProcessHandle.Info: a snapshot taken when info() is called, as on the JVM.
+;; State: #(user command args start-ms cpu-nanos), each #f when unknown.
+(define (make-proc-info pid)
+  (let ((r (proc-os-info pid)))
+    (make-jhost "process-handle-info"
+      (if r
+          (vector (let ((uid (vector-ref r 1)))
+                    (and uid (or (nio-uid->name uid) (number->string uid))))
+                  (vector-ref r 4) (vector-ref r 5) (vector-ref r 2) (vector-ref r 3))
+          (vector #f #f #f #f #f)))))
+(define (proc-info-field self i) (vector-ref (jhost-state self) i))
+(define (proc-opt x) (if x (jt-optional #t x) jt-optional-empty))
+(define (proc-info-start self)
+  (let ((ms (proc-info-field self 3)))
+    (and ms (> ms 0) (mk-instant ms))))
+(define (proc-info-cpu self)
+  (let ((ns (proc-info-field self 4)))
+    (and ns (host-static-call "java.time.Duration" "ofNanos" ns))))
+;; commandLine: the command and arguments joined with spaces when both are
+;; known (ProcessHandleImpl.Info.commandLine)
+(define (proc-info-cmdline self)
+  (let ((c (proc-info-field self 1)) (a (proc-info-field self 2)))
+    (and c a (string-append c " " (proc-join " " a)))))
+
+(register-host-methods! "process-handle-info"
+  (list (cons "user"             (lambda (self) (proc-opt (proc-info-field self 0))))
+        (cons "command"          (lambda (self) (proc-opt (proc-info-field self 1))))
+        (cons "arguments"        (lambda (self)
+                                   (let ((a (proc-info-field self 2)))
+                                     (if a
+                                         (jt-optional #t (make-jolt-array (list->vector a) na-string-kind))
+                                         jt-optional-empty))))
+        (cons "commandLine"      (lambda (self) (proc-opt (proc-info-cmdline self))))
+        (cons "startInstant"     (lambda (self) (proc-opt (proc-info-start self))))
+        (cons "totalCpuDuration" (lambda (self) (proc-opt (proc-info-cpu self))))
+        ;; ProcessHandleImpl.Info.toString: the fields it knows, bracketed
+        (cons "toString"
+          (lambda (self)
+            (let ((u (proc-info-field self 0)) (c (proc-info-field self 1))
+                  (a (proc-info-field self 2)) (i (proc-info-start self)) (d (proc-info-cpu self)))
+              (string-append "["
+                (proc-join ", "
+                  (filter values
+                    (list (and u (string-append "user: Optional[" u "]"))
+                          (and c (string-append "cmd: " c))
+                          (and a (pair? a) (string-append "args: [" (proc-join ", " a) "]"))
+                          (and i (string-append "startTime: Optional[" (jolt-str-render-one i) "]"))
+                          (and d (string-append "totalTime: Optional[" (jolt-str-render-one d) "]")))))
+                "]"))))))
+
 (define (proc-handle-destroy! pid sig)
   (cond (proc-win? (proc-win-pid-terminate! pid))
         (proc-kill (proc-kill pid sig) #t)
@@ -3046,7 +3283,9 @@
         ;; ProcessHandleImpl.toString is the pid and nothing else
         (cons "toString" (lambda (self) (number->string (jhost-state self))))
         (cons "descendants" (lambda (self)
-          (apply jolt-vector (map make-proc-handle (proc-descendants (jhost-state self))))))))
+          (apply jolt-vector (map make-proc-handle (proc-descendants (jhost-state self))))))
+        (cons "parent" (lambda (self) (proc-handle-parent (jhost-state self))))
+        (cons "info"   (lambda (self) (make-proc-info (jhost-state self))))))
 
 ;; ...and the CLASS. Everything above has answered since #600, and
 ;; Process.toHandle builds one, but java.lang.ProcessHandle had a tag row
