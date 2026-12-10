@@ -368,6 +368,7 @@ try-set-difference
 type-satisfies?
 tz-backend
 tz-offset-seconds
+tz-tzif-offset-seconds
 unchecked-math?
 unmark-loaded!
 var-dynamic?

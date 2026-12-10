@@ -15,9 +15,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   whose `startInstant`, `command`, `arguments`, `commandLine`, `user` and
   `totalCpuDuration` are each an `Optional`, empty when the OS won't say. The
   start instant has the JVM's millisecond resolution, where `ps` gives whole
-  seconds. Read from libproc and `sysctl` on macOS and from `/proc` on Linux;
-  other hosts answer empty. Handles from `Process.toHandle` get the same
-  methods.
+  seconds. Read from libproc and `sysctl` on macOS, from `/proc` on Linux,
+  and on Windows from a Toolhelp snapshot, `GetProcessTimes`,
+  `QueryFullProcessImageNameW` and the process token, where `user` is
+  `DOMAIN\name` and, as on the JVM, `arguments` and `commandLine` are empty.
+  Handles from `Process.toHandle` get the same methods.
 
 - **`java.util.HexFormat`.** `of`, `ofDelimiter`, the `with*` builders and
   their accessors, `formatHex` (whole array, a range, or into an Appendable),
@@ -37,6 +39,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   UnsupportedOperationException.
 
 ### Changed
+
+- **Direct TZif zoneinfo parsing for timezone offsets and abbreviations.**
+  `jolt.host/tz-offset-seconds` and timezone abbreviation lookups now parse
+  standard IANA TZif binary files (v1–v4, honoring `TZDIR` and rejecting path
+  traversal) directly in Chez Scheme once per zone, caching transition tables
+  and trailing POSIX TZ rules (for post-2038 dates) in a lock-free immutable
+  snapshot. Sequential uncached lookups no longer acquire `tzp-mutex` or
+  mutate `TZ`/`tzset()`, cutting 1,000 distinct `America/New_York` offset
+  lookups from ~215 ms to ~0.10 ms (>2,000× faster) while falling back to the
+  existing libc probe when no tzfile is available. On Android, where bionic
+  keeps every zone in one bundled `tzdata` file rather than a file per zone,
+  zones are read out of that bundle (the tzdata module's copy, then the system
+  image's). A zone is read once per process, so a tzdata update installed
+  while it runs is seen after a restart, as libc does with `TZ` unchanged.
 
 - **The browser bundle boots faster.** Gambit's JavaScript backend scans every
   key on a lookup into any table whose test isn't `eq?`, so interning the
@@ -192,6 +208,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `RestFn.applyTo` does on the JVM, `(apply (fn [& r] r) s)` answers `s`, and
   `(apply f [1 2 3])` gives `f` the vector's `ChunkedSeq`, which is `counted?`.
   The rest used to be rebuilt as a `Cons` cell in front of the remainder.
+
+- **Two fibers reading one socket could hang at EOF.** With the persistent
+  edge-triggered poller, a fiber whose read answered EAGAIN just before the
+  last edge arrived could park after that edge had already woken the other
+  reader, and nothing would wake it again. The poller now counts each fd's
+  edges and remembers the count each fiber last saw, so a wait that missed an
+  edge retries instead of parking.
+- **`ProcessHandle.descendants` lists processes on Windows.** It answered
+  none there. It now reads parents from a Toolhelp snapshot and, as the JVM
+  does, skips a process that started before its listed parent, whose pid was
+  reused.
+
+- **A `defn` calls itself through its var, as on the JVM.** `defn` named its
+  fn so a self-call went straight to the local, past the var: `with-redefs`
+  of a recursive fn, `(alter-var-root #'fib memoize)` and a re-def never
+  reached the recursion, and memoized recursion stayed exponential. The
+  reference's `defn` leaves the fn unnamed. The name now only labels the
+  class and trace frames; a self-call reads the var's root and, while it still
+  holds this fn, calls it directly, so recursion costs about 10% (fib 30:
+  6.8 ms before, 7.7 ms now). A `^:dynamic` defn's self-call reads the var
+  as any call does, so it sees a `binding`. Direct-linked builds are
+  unchanged.
+
+- **`SQLException` chains.** `setNextException` appends at the end of the
+  chain and `getNextException` reads it back, as on the JDK. `getNextException`
+  always answered nil and `setNextException` was missing, so code that walks a
+  driver error's chain (a lost connection with the lock error behind it) saw
+  only the first link. An argument that is not a `SQLException` is refused
+  with the JVM's `ClassCastException`.
+
+- **A checkcast message names the class's real JDK module.** Every `java.*`
+  class was said to be in `java.base`; `java.sql.SQLException` is in module
+  `java.sql` of loader `'platform'`, `java.util.logging` classes in
+  `java.logging`, and so on.
+
+- **Constructor and instance-method arguments evaluate left to right in
+  compiled code.** `(UUID. (.getLong in) (.getLong in))`, `(Rec. a b)` and
+  `(.put m (f) (g))` ran their arguments right to left once compiled (Chez's
+  operand order at optimize-level 3), so the two reads above swapped halves.
+  Tier-0 already had the JVM's order. A hinted argument is still cast right
+  after it is evaluated.
 
 - **Threads draw their own `rand` streams.** A thread started after its parent
   had called `rand`, `rand-int` or `Math/random` inherited the parent's
