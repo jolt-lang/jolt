@@ -436,9 +436,16 @@
       (check "child: parent is this process" (some-> (.orElse (.parent h) nil) .pid) (.pid me))
       (check "child: among this process's descendants"
              (boolean (some #(= (.pid h) (.pid %)) (seq (.descendants me)))) true)
+      ;; the OS answers the resolved executable: on Android and busybox
+      ;; systems cat is a link to a multicall binary (toybox, coreutils), so
+      ;; off Windows compare with the canonical path of the cat on PATH
       (check "child: command names its executable"
-             (boolean (some->> (.orElse (.command info) nil) str/lower-case
-                               (re-find (if windows? #"cmd\.exe$" #"/cat$"))))
+             (if windows?
+               (boolean (some->> (.orElse (.command info) nil) str/lower-case (re-find #"cmd\.exe$")))
+               (= (.orElse (.command info) nil)
+                  (some (fn [d] (let [f (io/file d "cat")]
+                                  (when (.canExecute f) (.getCanonicalPath f))))
+                        (str/split (System/getenv "PATH") #":"))))
              true)
       (check "child: started within 10s of now"
              (some-> (.orElse (.startInstant info) nil)
