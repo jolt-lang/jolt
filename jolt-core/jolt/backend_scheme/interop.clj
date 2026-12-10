@@ -254,10 +254,11 @@
 ;; the arguments cast. The JVM casts them left to right after evaluating the
 ;; receiver, so with two or more casts, which one fails first is fixed by binding
 ;; the receiver and the cast arguments in order rather than leaving them to
-;; operand order.
+;; operand order. A node marked :order? (its operands' effects are observable)
+;; is bound in order the same way, with or without casts.
 (defn cast-call [node t args k]
   (let [cs (cast-args node args)]
-    (if (< (count (filter true? (map not= cs args))) 2)
+    (if (and (not (:order? node)) (< (count (filter true? (map not= cs args))) 2))
       (k t cs)
       (let [tt (when t (fresh-label "_ct$"))
             as (mapv (fn [_] (fresh-label "_ca$")) cs)]
