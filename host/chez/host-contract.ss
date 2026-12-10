@@ -18,19 +18,15 @@
 ;; make it a box carrying the compile namespace. The var/ns registry it consults
 ;; is the global var-table (rt.ss).
 ;;
-;; It also remembers the last symbol hc-resolve-cell resolved to a var. The
-;; analyzer asks about a call's head several times in a row (analyze-list*,
-;; macro-symbol, analyze-macro-call, macro-value-fn, deny-macro-value), with
-;; nothing run in between, and each full resolution builds and hashes "ns/name"
-;; strings through the ns, refer and clojure.core tables: ~10% of a source load.
-;; The memo holds only for the same symbol object, compile ns and
-;; jolt-resolve-epoch-in that ns, which moves whenever a name there comes to
-;; resolve elsewhere. It keeps the ns's epoch box, so a hit hashes nothing.
+;; It also keeps, for the top-level form being analyzed, what each name
+;; resolved to (rtab, see hc-resolve-cell) and which of the form's collections
+;; the reader-shape walk found unchanged (clean, see hc-walk-form): a macro's
+;; expansion hands its arguments on, so a defn's body is otherwise walked and
+;; its names resolved again at every level.
 (define-record-type chez-actx
-  (fields (mutable cns) (mutable memo-sym) (mutable memo-cns) (mutable memo-cell)
-          (mutable memo-epoch) (mutable memo-nsbox))
-  (nongenerative chez-actx-v2))
-(define (make-analyze-ctx ns) (make-chez-actx ns #f #f #f -1 #f))
+  (fields (mutable cns) (mutable rtab) (mutable clean))
+  (nongenerative chez-actx-v3))
+(define (make-analyze-ctx ns) (make-chez-actx ns #f #f))
 
 ;; Interned keywords reused for form tags + resolve-global's result map.
 (define hc-kw-jolt-type (keyword "jolt" "type"))
@@ -332,23 +328,40 @@
 ;; Normalizes the reader's unqualified-ns sentinel (#f / '() / jolt-nil) like
 ;; hc-sym-ns, so an unqualified symbol never looks up a bogus "#f" namespace.
 (define (hc-resolve-cell ctx sym)
-  (if (and (eq? sym (chez-actx-memo-sym ctx))
-           (eq? (chez-actx-cns ctx) (chez-actx-memo-cns ctx))
-           (fx= (fx+ jolt-resolve-epoch (unbox (chez-actx-memo-nsbox ctx)))
-                (chez-actx-memo-epoch ctx)))
-      (chez-actx-memo-cell ctx)
-      (let ((c (hc-resolve-cell* ctx sym))
-            (cns (chez-actx-cns ctx)))
-        ;; not during a build's ordinal walk or the mint's: there visibility is
-        ;; per form (jolt-form-ordinal, hc-mint-unwalked), not per name
-        (when (and c (string? cns) (not hc-mint-unwalked) (not (jolt-form-ordinal)))
-          (let ((b (jolt-ns-epoch-box cns)))
-            (chez-actx-memo-nsbox-set! ctx b)
-            (chez-actx-memo-epoch-set! ctx (fx+ jolt-resolve-epoch (unbox b))))
-          (chez-actx-memo-cns-set! ctx cns)
-          (chez-actx-memo-cell-set! ctx c)
-          (chez-actx-memo-sym-set! ctx sym))
-        c)))
+  ;; Every name a top-level form's analysis resolves is kept on its ctx: one
+  ;; form asks about the same few (its macro heads, +, let*) many times, each
+  ;; a walk of the namespace, refer and clojure.core tables by string. An entry
+  ;; is keyed by the symbol's pooled name cell and its ns, and holds while the
+  ;; compile ns is the one it was resolved in and neither the global nor that
+  ;; ns's resolve epoch has moved (rt.ss jolt-resolve-epoch-in) -- the same
+  ;; test Tier-0 uses to trust what it compiled. Not during a mint's unwalked
+  ;; pass or a build's ordinal walk, which answer per position in the file.
+  (let ((nc (symbol-t-ncell sym))
+        (cns (chez-actx-cns ctx)))
+    (if (or (not nc) (not (string? cns)) hc-mint-unwalked (jolt-form-ordinal))
+        (hc-resolve-cell* ctx sym)
+        (let* ((tab (or (chez-actx-rtab ctx)
+                        (let ((h (make-eq-hashtable))) (chez-actx-rtab-set! ctx h) h)))
+               (sns (symbol-t-ns sym))
+               (sns (and (string? sns) sns))
+               (es (hashtable-ref tab nc '()))
+               (e (let find ((es es))
+                    (cond ((null? es) #f)
+                          ((let ((k (vector-ref (car es) 0)))
+                             (or (eq? k sns) (and k sns (string=? k sns))))
+                           (car es))
+                          (else (find (cdr es)))))))
+          (if (and e
+                   (eq? cns (vector-ref e 1))
+                   (fx= (fx+ jolt-resolve-epoch (unbox (vector-ref e 3))) (vector-ref e 2)))
+              (vector-ref e 4)
+              (let ((c (hc-resolve-cell* ctx sym)))
+                (when c
+                  (let ((b (jolt-ns-epoch-box cns)))
+                    (hashtable-set! tab nc
+                      (cons (vector sns cns (fx+ jolt-resolve-epoch (unbox b)) b c)
+                            (if e (remq e es) es)))))
+                c))))))
 (define (hc-resolve-cell* ctx sym)
   (let* ((nm (symbol-t-name sym))
          (sns (symbol-t-ns sym))
@@ -454,45 +467,45 @@
             (when order (rdr-map-order-set! c order)))
           c))))
 
-(define (hc-walk-items visit items)
+(define (hc-walk-items visit clean items)
   (let loop ((xs items) (acc '()) (changed #f))
     (if (null? xs)
         (values (reverse acc) changed)
-        (let ((y (hc-walk-form visit (car xs))))
+        (let ((y (hc-walk-form visit clean (car xs))))
           (loop (cdr xs) (cons y acc) (or changed (not (eq? y (car xs)))))))))
 
-(define (hc-walk-map visit form)
+(define (hc-walk-map visit clean form)
   (let ((ty (jolt-get form hc-kw-jolt-type)))
     (cond
       ;; the reader's set FORM: {:jolt/type :jolt/set :value <pvec>}
       ((eq? ty hc-kw-jolt-set)
        (let* ((v (jolt-get form hc-kw-value))
-              (nv (hc-walk-form visit v)))
+              (nv (hc-walk-form visit clean v)))
          (if (eq? nv v) form (hc-keep-identity form (jolt-assoc form hc-kw-value nv)))))
       ;; a tagged literal: {:jolt/type :jolt/tagged :tag t :form f}
       ((eq? ty hc-kw-jolt-tagged)
        (let* ((f (jolt-get form hc-kw-form))
-              (nf (hc-walk-form visit f)))
+              (nf (hc-walk-form visit clean f)))
          (if (eq? nf f) form (hc-keep-identity form (jolt-assoc form hc-kw-form nf)))))
       ((jolt-nil? ty)
        (let ((order (rdr-map-order-ref form)))
          (if order
              ;; rdr-make-map re-registers the source order for the rebuilt map
-             (let-values (((kvs changed) (hc-walk-items visit order)))
+             (let-values (((kvs changed) (hc-walk-items visit clean order)))
                (if changed (hc-keep-identity form (rdr-make-map kvs)) form))
              (let-values (((kvs changed)
                            (hc-walk-items
-                             visit (pmap-fold form (lambda (k v a) (cons k (cons v a))) '()))))
+                             visit clean (pmap-fold form (lambda (k v a) (cons k (cons v a))) '()))))
                (if changed (hc-keep-identity form (apply jolt-hash-map kvs)) form)))))
       (else form))))
 
 ;; A symbol's metadata map is walked too: a def evaluates its name's metadata, so
 ;; (def ^{:test (fn [] '`foo)} x …) — the shape clojure.test's deftest expands to
 ;; — must not keep a marker the same code in the init would have had lowered.
-(define (hc-walk-sym-meta visit form)
+(define (hc-walk-sym-meta visit clean form)
   (let ((m (symbol-t-meta form)))
     (if (pmap? m)
-        (let ((nm (hc-walk-map visit m)))
+        (let ((nm (hc-walk-map visit clean m)))
           (if (eq? nm m) form (jolt-with-meta form nm)))
         form)))
 
@@ -504,11 +517,11 @@
   (and (pmap? m)
        (pmap-fold m (lambda (k v acc) (or acc (hc-form-shape? k) (hc-form-shape? v))) #f)))
 ;; res is form or its rebuild (which already carries form's metadata as read).
-(define (hc-walk-coll-meta visit form res)
+(define (hc-walk-coll-meta visit clean form res)
   (let ((m (jolt-meta form)))
     (if (not (hc-deep-meta? m))
         res
-        (let ((nm (hc-walk-map visit m)))
+        (let ((nm (hc-walk-map visit clean m)))
           (if (eq? nm m)
               res
               (let ((c (jolt-with-meta res nm)))
@@ -517,29 +530,36 @@
                 (when (and (cseq? res) (rdr-ctor-call? res)) (rdr-mark-ctor-form c))
                 c))))))
 
-(define (hc-walk-form visit form)
+(define (hc-walk-form visit clean form)
   (cond
     ((visit form))
-    ((symbol-t? form) (hc-walk-sym-meta visit form))
+    ((symbol-t? form) (hc-walk-sym-meta visit clean form))
     ((or (hc-literal? form) (empty-list-t? form)) form)
-    (else (hc-walk-coll-meta visit form (hc-walk-coll visit form)))))
+    ;; a collection this top-level form's walk already found unchanged: a
+    ;; macro's expansion hands its arguments on, so each level of a defn would
+    ;; otherwise walk the same body again (CLEAN, per analysis ctx)
+    ((and clean (hashtable-contains? clean form)) form)
+    (else
+     (let ((r (hc-walk-coll-meta visit clean form (hc-walk-coll visit clean form))))
+       (when (and clean (eq? r form)) (hashtable-set! clean form #t))
+       r))))
 
-(define (hc-walk-coll visit form)
+(define (hc-walk-coll visit clean form)
   (cond
     ((cseq? form)
-     (let-values (((items changed) (hc-walk-items visit (seq->list form))))
+     (let-values (((items changed) (hc-walk-items visit clean (seq->list form))))
        (if (not changed)
            form
            (let ((new (hc-keep-identity form (apply jolt-list items))))
              (when (rdr-ctor-call? form) (rdr-mark-ctor-form new))
              new))))
     ((pvec? form)
-     (let-values (((items changed) (hc-walk-items visit (vector->list (pvec-v form)))))
+     (let-values (((items changed) (hc-walk-items visit clean (vector->list (pvec-v form)))))
        (if changed (hc-keep-identity form (apply jolt-vector items)) form)))
     ((pset? form)
-     (let-values (((items changed) (hc-walk-items visit (pset-fold form cons '()))))
+     (let-values (((items changed) (hc-walk-items visit clean (pset-fold form cons '()))))
        (if changed (hc-keep-identity form (apply jolt-hash-set items)) form)))
-    ((pmap? form) (hc-walk-map visit form))
+    ((pmap? form) (hc-walk-map visit clean form))
     (else form)))
 
 ;; A set literal reads as the tagged set-form {:jolt/type :jolt/set :value [...]}
@@ -555,8 +575,8 @@
        ;; the set-form is what carries the literal's metadata, so the set built
        ;; from it has to inherit that — reitit writes ^:replace #{...} in route
        ;; data and meta-merge unions instead of replacing without it.
-       (let ((items (hc-walk-form hc-macro-visit (jolt-get x rdr-kw-value))))
-         (hc-walk-coll-meta hc-macro-visit x
+       (let ((items (hc-walk-form hc-macro-visit #f (jolt-get x rdr-kw-value))))
+         (hc-walk-coll-meta hc-macro-visit #f x
            (hc-keep-identity x
              (let loop ((i 0) (s empty-pset))
                (if (fx>=? i (pvec-count items)) s
@@ -579,7 +599,14 @@
                   (and (eq? tag hc-kw-inst) jolt-host-inst?))
               (jolt-read-tagged tag f)))))
 (define (hc-macro-visit x) (or (hc-set-form->set x) (hc-literal-form->value x)))
-(define (hc-macro-arg x) (hc-walk-form hc-macro-visit x))
+(define (hc-macro-arg x) (hc-walk-form hc-macro-visit #f x))
+;; The same, remembering the collections found unchanged in CTX's table, which
+;; lives as long as the top-level form's analysis.
+(define (hc-macro-arg/ctx ctx x)
+  (hc-walk-form hc-macro-visit
+                (or (chez-actx-clean ctx)
+                    (let ((h (make-eq-hashtable))) (chez-actx-clean-set! ctx h) h))
+                x))
 ;; &form and &env are the expander fn's first two PARAMETERS, as on the JVM —
 ;; the lowering that adds them is analyzer.clj's macro-fn-arities (and its build
 ;; path twin, ce-macro-arities). They used to be dynamic vars bound around the
@@ -642,7 +669,7 @@
   ;; #762 hazard surviving in the one place the argument walk did not reach. One
   ;; walk is also less work than one per argument, and an unchanged form comes
   ;; back unallocated.
-  (let* ((nform (hc-macro-arg form))
+  (let* ((nform (hc-macro-arg/ctx ctx form))
          (items (seq->list nform))
          (head (car items))
          (args (cdr items))
@@ -1083,6 +1110,8 @@
   (hc-walk-form
     (lambda (f)
       (and (hc-syntax-quote-form? f) (hc-syntax-quote-lower ctx (hc-second f))))
+    ;; another visitor: what hc-macro-visit left alone may still need this one
+    #f
     form))
 ;; a ^Type param hint: name is the tag (a symbol, sometimes a string). Resolve it
 ;; against the record registry (records.ss) so the inference seeds the param as

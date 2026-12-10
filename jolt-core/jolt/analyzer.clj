@@ -528,7 +528,7 @@
         node (assoc node
                     :src-form (if (fn-head-canonical? items) form (cons 'fn* (rest items)))
                     :free-names free-names
-                    :reenv (site-reenv (le/site-env env0) free-names *file* (unit-line-base)))
+                    :reenv (site-reenv (le/site-env env0 (:deferred? env)) free-names *file* (unit-line-base)))
         node (cond-> node fn-class (assoc :class fn-class) defn-var (assoc :defn-var defn-var))
         ;; ^{:once true} on the fn* symbol, as the reference's lazy-seq writes it:
         ;; the fn runs at most once, so its captures may be let go as it runs
@@ -890,7 +890,7 @@
     (check-recur-tails! body-node)
     ;; its source and env, for Tier-0 to compile it mid-run (interp.ss t0-osr)
     {:op :loop :bindings pairs :body body-node :src-form form
-     :reenv (site-reenv (with-local-info (le/site-env env0) env*) nil *file* (unit-line-base))}))
+     :reenv (site-reenv (with-local-info (le/site-env env0 false) env*) nil *file* (unit-line-base))}))
 
 (defn- analyze-recur [ctx form items env]
   (let [arity (:recur-arity env)

@@ -55,14 +55,17 @@
 (defn- aot-eval? [env] (answer (get env :aot-eval false)))
 ;; ENV as a Tier-0 site keeps it to analyze its source again (site-reenv),
 ;; hashed to share it between equal sites: the answer goes in, not the chain
-;; (which holds the forms). Under a fn body (:deferred?) no eval compiles in
-;; place, so there is nothing to keep. A fn literal is not always such a body:
-;; the wrapper a let or try gets in :eval runs inline.
-(defn site-env [env]
-  (let [a (get env :aot-eval)]
-    (cond (not (vector? a)) env
-          (:deferred? env) (dissoc env :aot-eval)
-          :else (assoc env :aot-eval (boolean (answer a))))))
+;; (which holds the forms). In a fn body (:deferred?) no eval compiles in
+;; place, so there is nothing to keep: BODY-DEFERRED? says the site is a fn
+;; whose body is one (fn-objx-env). Not every fn literal's is: the wrapper a let
+;; or try gets in :eval runs inline, and keeps the answer.
+(defn site-env
+  ([env] (site-env env false))
+  ([env body-deferred?]
+   (let [a (get env :aot-eval)]
+     (cond (not (vector? a)) env
+           (or body-deferred? (:deferred? env)) (dissoc env :aot-eval)
+           :else (assoc env :aot-eval (boolean (answer a)))))))
 ;; A symbol naming a def* form: Compiler.eval's startsWith("def") test.
 (defn- def-sym? [h]
   (and (form-sym? h) (let [n (form-sym-name h)] (and (>= (count n) 3) (= "def" (subs n 0 3))))))
