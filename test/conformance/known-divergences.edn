@@ -1004,19 +1004,6 @@
    :check :prose
    :why "needs two source files on a root; the corpus evaluates single forms"
    :note "Deliberate (loader.ss step 3 of the JLS 12.4.2 procedure). The cross-thread case, which the JVM deadlocks on, raises here instead."}
-  ;; A :refer :all (and a bare use) is kept as "every public of the target",
-  ;; looked up when a name resolves, not copied when the refer runs as the JVM's
-  ;; refer copies ns-publics. So a public the target defines after the refer is
-  ;; visible in the referring namespace too. The pre-analysis scan registers the
-  ;; refer before the target loads, which a copy at refer time would miss.
-  {:category :namespace-model
-   :behavior "(ns b (:require [a :refer :all])), then a defines a new public var"
-   :jvm "the new var is not referred in b"
-   :jolt "the new var resolves in b"
-   :check {:expr "(binding [*ns* *ns*] (load-string \"(ns kd-rfa) (ns kd-rfb (:require [kd-rfa :refer :all])) (in-ns (quote kd-rfa)) (clojure.core/defn kd-late [] 7) (in-ns (quote kd-rfb)) (some? (clojure.core/resolve (quote kd-late)))\"))"
-           :jvm "false"
-           :jolt "true"}
-   :note "Names the target had when the refer ran agree on both, and a name taken over from clojure.core warns on both."}
   ;; Compiled code names a var through its cell, and the cell is the name's for
   ;; good: ns-unmap drops the mapping but a later def of the name reuses it. On
   ;; the JVM the def interns a NEW Var, and code compiled before the unmap keeps

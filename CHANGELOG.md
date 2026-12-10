@@ -190,6 +190,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the new var when Tier-0 recompiles it hot. The same holds across `remove-ns`.
   A `refer-clojure` that runs after a `:require` maps clojure.core's names
   back over the referred ones, as on the JVM.
+- **`:refer :all` and `use` copy the target's public vars when they run.**
+  A var the target namespace defines afterwards is no longer referred, as on
+  the JVM.
 
 - **A `defn` calls itself through its var, as on the JVM.** `defn` named its
   fn so a self-call went straight to the local, past the var: `with-redefs`

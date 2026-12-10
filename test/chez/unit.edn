@@ -1543,6 +1543,12 @@
   ;; refer-clojure maps clojure.core's publics over names an earlier :require
   ;; referred, with the same warning, as the JVM's ns does in clause order.
   {:suite "refer-replaces-core" :expr "(binding [*ns* *ns*] (let [w (java.io.StringWriter.)] [(binding [*err* w] (load-string \"(ns rrc5 (:require [clojure.string :refer [replace join]]) (:refer-clojure :exclude [inc])) [(str (resolve 'replace)) (str (resolve 'join))]\")) (count (re-seq #\"WARNING: replace already refers to: #'clojure.string/replace in namespace: rrc5, being replaced by: #'clojure.core/replace\" (str w)))]))" :expected "[[\"#'clojure.core/replace\" \"#'clojure.string/join\"] 1]"}
+  ;; :refer :all and use copy the target's publics when they run, as the JVM's
+  ;; refer does: a var the target defines afterwards is not referred.
+  {:suite "refer-all-snapshot" :expr "(binding [*ns* *ns*] (load-string \"(ns ras1a) (defn early [] 1) (ns ras1b (:require [ras1a :refer :all])) (in-ns 'ras1a) (defn late [] 7) (in-ns 'ras1b) [(early) (some? (resolve 'late)) (contains? (ns-refers 'ras1b) 'late)]\"))" :expected "[1 false false]"}
+  {:suite "refer-all-snapshot" :expr "(binding [*ns* *ns*] (load-string \"(ns ras2a) (defn early [] 1) (ns ras2b (:use [ras2a])) (in-ns 'ras2a) (defn late [] 7) (in-ns 'ras2b) [(early) (some? (resolve 'late))]\"))" :expected "[1 false]"}
+  {:suite "refer-all-snapshot" :expr "(binding [*ns* *ns*] (load-string \"(ns ras3a) (defn x [] 1) (defn y [] 2) (ns ras3b (:require [ras3a :refer :all :exclude [y]])) [(x) (some? (resolve 'y)) (str (get (ns-refers 'ras3b) 'x))]\"))" :expected "[1 false \"#'ras3a/x\"]"}
+  {:suite "refer-all-snapshot" :expr "(binding [*ns* *ns*] (load-string \"(ns ras4a) (defn x [] 1) (ns ras4b (:require [ras4a :refer :all])) (in-ns 'ras4a) (defn late [] 7) (in-ns 'ras4b) (require '[ras4a :refer :all]) (late)\"))" :expected "7"}
   {:suite "refer-replaces-core" :expr "(binding [*ns* *ns*] (load-string \"(ns rrc4a) (defn v [] 1) (ns rrc4b) (defn g [] (rrc4a/v)) (g) (remove-ns 'rrc4a) (ns rrc4a) (defn v [] 2) (ns rrc4b) (distinct (repeatedly 5000 g))\"))" :expected "(1)"}
   {:suite "ns" :expr "(do (in-ns 'my.ns) (symbol? 'x))" :expected "true"}
   {:suite "ns" :expr "(str (ns-name *ns*))" :expected "\"user\""}

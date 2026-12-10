@@ -181,10 +181,37 @@
 ;; not found per-name resolves to the first refer-all target that defines it.
 (define ns-refer-all-table (make-hashtable string-hash string=?))
 ;; A refer-all as require :refer :all and use make it: TARGET's publics, minus
-;; EXCL. A public that takes a name over is reported as a refer would be, and
-;; moves CNS's resolve epoch; the walk is before the registration, which makes
-;; every such name resolve to TARGET already.
+;; EXCL. The runtime require (QUIET? #f) runs after TARGET has loaded and does
+;; what the JVM's refer does: it copies the publics TARGET has NOW, one refer
+;; per name, so a var TARGET defines later is not referred. Each is reported
+;; and moves the resolve epoch as a refer does.
+;;
+;; The pre-analysis scan (QUIET? #t) runs before TARGET loads, so it can only
+;; record "every public of TARGET", looked up when a name resolves; that lets
+;; the rest of the form analyze. The runtime require that follows drops that
+;; record for its copy.
 (define (chez-refer-all! cns target excl quiet?)
+  (if quiet?
+      (chez-refer-all-live! cns target excl quiet?)
+      (begin
+        (chez-unregister-refer-all! cns target)
+        (for-each (lambda (c)
+                    (let ((nm (var-cell-name c)))
+                      (when (and (var-cell-defined? c) (not (var-private? c)) (not (member nm excl)))
+                        (chez-register-refer! cns nm target nm #f))))
+                  (ns-cells-list target)))))
+;; Drop TARGET from CNS's live refer-all set, with its excludes. Names it
+;; answered may change meaning, so CNS's resolve epoch moves.
+(define (chez-unregister-refer-all! cns target)
+  (when (jolt-with-mutex ns-map-mu
+          (let ((cur (hashtable-ref ns-refer-all-table cns '())))
+            (and (member target cur)
+                 (begin
+                   (hashtable-set! ns-refer-all-table cns (remove target cur))
+                   (hashtable-delete! ns-refer-all-exclude-table (cons cns target))
+                   #t))))
+    (jolt-ns-resolve-bump! cns)))
+(define (chez-refer-all-live! cns target excl quiet?)
   (let ((taken (filter (lambda (c)
                          (and (var-cell-defined? c) (not (var-private? c))
                               (not (member (var-cell-name c) excl))
