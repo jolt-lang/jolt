@@ -402,10 +402,11 @@ function joltSymbolHash(ns, name) { return joltHashCombine(joltM3Chars(name), jo
               (i32 (+ (* 31 h) (jolt-hasheq (seq-first xs))))))))
 
 ;; hash-ordered of a 2-element sequence [k v] — MapEntry-as-vector on the JVM.
-(define (entry-hasheq k v)
-  (let* ((h1 (i32 (+ 31 (jolt-hasheq k))))
-         (h2 (i32 (+ (* 31 h1) (jolt-hasheq v)))))
-    (mix-coll-hash h2 2)))
+;; entry-key-part is the key's half, which a record type computes once per field
+;; (records.ss jrdesc-hash-parts); entry-hasheq/kpart finishes from it.
+(define (entry-key-part k) (* 31 (i32 (+ 31 (jolt-hasheq k)))))
+(define (entry-hasheq/kpart kp v) (mix-coll-hash (i32 (+ kp (jolt-hasheq v))) 2))
+(define (entry-hasheq k v) (entry-hasheq/kpart (entry-key-part k) v))
 
 (define (hash-unordered xs)
   (let loop ((xs xs) (n 0) (h 0))

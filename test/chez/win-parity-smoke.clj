@@ -398,6 +398,68 @@
       (check "a long //?/ path: size" (fs/size p) 4)))
   (check "a long tree deletes" (do (fs/delete-tree (under "long")) (gone? (under "long"))) true))
 
+;; --- jolt-3ufbu: ProcessHandle.parent / info / descendants on every host -----
+;; Windows answered an empty parent, empty info fields and no descendants. The
+;; JVM fills parent, startInstant, totalCpuDuration, command and user there
+;; (DOMAIN\name), and no arguments, so arguments and commandLine are empty.
+(let [me (ProcessHandle/current)
+      info (.info me)
+      opt (fn [o] (.orElse o nil))
+      start (opt (.startInstant info))
+      now (java.time.Instant/now)]
+  ;; Windows: a process started from outside Windows (under Wine, from a Linux
+  ;; shell) has parent pid 0, so the parent may be empty there. The child rows
+  ;; below check the parent of a process this one started.
+  (check "current: parent present and alive"
+         (let [pp (opt (.parent me))] (if (and windows? (nil? pp)) true (some-> pp .isAlive)))
+         true)
+  (check "current: startInstant before now and within a day"
+         (and (some? start) (not (.isAfter start now))
+              (< (.toMillis (java.time.Duration/between start now)) 86400000))
+         true)
+  (check "current: totalCpuDuration present" (instance? java.time.Duration (opt (.totalCpuDuration info))) true)
+  (check "current: user present" (boolean (seq (opt (.user info)))) true)
+  (check "current: command is an absolute path"
+         (boolean (some->> (opt (.command info)) (re-find (if windows? #"^[A-Za-z]:\\" #"^/"))))
+         true)
+  (check "current: arguments read only off Windows"
+         [(.isPresent (.arguments info)) (.isPresent (.commandLine info))]
+         (if windows? [false false] [true true])))
+
+;; a child that waits on its stdin until it is killed
+(let [p (.start (ProcessBuilder. (if windows? ["cmd"] ["cat"])))]
+  (try
+    (Thread/sleep 200)
+    (let [h (.toHandle p)
+          info (.info h)
+          me (ProcessHandle/current)]
+      (check "child: parent is this process" (some-> (.orElse (.parent h) nil) .pid) (.pid me))
+      (check "child: among this process's descendants"
+             (boolean (some #(= (.pid h) (.pid %)) (seq (.descendants me)))) true)
+      ;; the OS answers the resolved executable: on Android and busybox
+      ;; systems cat is a link to a multicall binary (toybox, coreutils), so
+      ;; off Windows compare with the canonical path of the cat on PATH
+      (check "child: command names its executable"
+             (if windows?
+               (boolean (some->> (.orElse (.command info) nil) str/lower-case (re-find #"cmd\.exe$")))
+               (= (.orElse (.command info) nil)
+                  (some (fn [d] (let [f (io/file d "cat")]
+                                  (when (.canExecute f) (.getCanonicalPath f))))
+                        (str/split (System/getenv "PATH") #":"))))
+             true)
+      (check "child: started within 10s of now"
+             (some-> (.orElse (.startInstant info) nil)
+                     (java.time.Duration/between (java.time.Instant/now)) .toMillis Math/abs (< 10000))
+             true))
+    (finally (.destroyForcibly p) (.waitFor p))))
+
+(let [p (.start (ProcessBuilder. (if windows? ["cmd" "/c" "exit" "0"] ["true"])))
+      _ (.waitFor p)
+      h (.toHandle p)]
+  (check "a reaped child: empty info and parent"
+         [(.isPresent (.startInstant (.info h))) (.isPresent (.command (.info h))) (.isPresent (.parent h))]
+         [false false false]))
+
 ;; --- the tree the loader and the checks above used deletes cleanly -------------
 (let [src (under "src")]
   (fs/create-dirs src)

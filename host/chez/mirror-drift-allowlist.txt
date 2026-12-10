@@ -13,7 +13,8 @@ host/chez/hasheq.ss::compute-keyword-hasheq
 host/chez/hasheq.ss::compute-symbol-hasheq
 host/chez/hasheq.ss::double-hasheq
 host/chez/hasheq.ss::double-to-raw-bits
-host/chez/hasheq.ss::entry-hasheq
+host/chez/hasheq.ss::entry-hasheq/kpart
+host/chez/hasheq.ss::entry-key-part
 host/chez/hasheq.ss::hash-combine
 host/chez/hasheq.ss::hash-ordered
 host/chez/hasheq.ss::hash-unordered

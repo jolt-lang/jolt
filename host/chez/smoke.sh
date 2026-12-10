@@ -1007,6 +1007,18 @@ else
   fails=$((fails + 1))
 fi
 
+# A fiber wait registers its direction once, edge-triggered, until forget!: an edge
+# nobody heard ends the next wait once, forget! leaves the number clean, every
+# waiter on a direction hears the edge, and a busy run loses no wakeup.
+pp_out="$($jolt run test/chez/poller-persistent.clj 2>&1)"
+if printf '%s' "$pp_out" | grep -q 'POLLER-PERSISTENT OK'; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: poller-persistent"
+  printf '%s\n' "$pp_out" | grep "^POLLER" | sed "s/^/    /"
+  fails=$((fails + 1))
+fi
+
 pt_out="$($jolt run test/chez/poller-retirement.clj 2>&1)"
 if printf '%s' "$pt_out" | grep -q 'POLLER-RETIREMENT OK'; then
   pass=$((pass + 1))

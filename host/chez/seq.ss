@@ -643,14 +643,21 @@
 (define-record-type lazy-rest (fields seq) (nongenerative jolt-lazy-rest-v1))
 ;; Written on every variadic closure creation and read by jolt-apply, from
 ;; whatever threads the program runs — and a Chez hashtable is not thread-safe.
-;; An unsynchronized write racing a read corrupts the table's internals, and the
-;; damage shows up later as a SIGSEGV inside the collector or as a hang, never as
-;; an error naming this table. Both sides take the mutex; on the read side that is
-;; the apply path, where a mutex is noise next to the list building around it.
+;; An unsynchronized write racing a read corrupts the table's internals (a weak
+;; table's resize relinks the cells a reader is walking), and the damage shows
+;; up later as a SIGSEGV inside the collector or as a hang, never as an error
+;; naming this table. Both sides take the lock.
+;;
+;; The lock is sa-with-spin-lock, a CAS word with interrupts off (hasheq.ss's
+;; proc-hasheq-lock pattern), not a mutex: the section is one table operation,
+;; and a mutex through jolt-with-mutex cost 35 ns of a 45 ns lookup, paid by every
+;; apply and every variadic closure made.
 (define variadic-fixed-arity-tbl (make-weak-eq-hashtable))
-(define variadic-tbl-mu (make-mutex))
+(define variadic-tbl-mu (box #f))
+(define-syntax with-variadic-tbl
+  (syntax-rules () ((_ e) (sa-with-spin-lock variadic-tbl-mu e))))
 (define (jolt-register-variadic! v proc)
-  (jolt-with-mutex variadic-tbl-mu (hashtable-set! variadic-fixed-arity-tbl proc v))
+  (with-variadic-tbl (hashtable-set! variadic-fixed-arity-tbl proc v))
   proc)
 ;; A native factory that mints variadic closures in a hot loop (natives-seq.ss
 ;; jolt-fnil) registers its lambdas once at boot instead of each closure, by the
@@ -667,7 +674,7 @@
     (when (and nm (not (assq nm variadic-code-names)))
       (set! variadic-code-names (cons (cons nm v) variadic-code-names)))))
 (define (variadic-fixed-arity-of proc)
-  (or (jolt-with-mutex variadic-tbl-mu (hashtable-ref variadic-fixed-arity-tbl proc #f))
+  (or (with-variadic-tbl (hashtable-ref variadic-fixed-arity-tbl proc #f))
       (let ((e (assq (sa-procedure-code-name proc) variadic-code-names)))
         (and e (cdr e)))))
 ;; The rest binding emitted for every variadic arity. A boxed rest is the seq
@@ -687,9 +694,21 @@
 ;; the boxed rest through here makes (apply max (range)) run in constant space —
 ;; the reference's behaviour. Unregistered, jolt-apply must seq->list the whole
 ;; argument seq first, which on an unbounded one allocates until the process dies.
+;; A vector-backed cell (a vector's own seq, or a ChunkedCons) is folded across
+;; its remaining run v[ci..count) by index, as reduce1 folds a chunk on the JVM,
+;; rather than one fresh seq cell per element; an unbounded seq is never one.
 (define (fold-rest-seq op2 acc s)
   (let loop ((acc acc) (s (jolt-seq s)))
-    (if (jolt-nil? s) acc (loop (op2 acc (seq-first s)) (jolt-seq (seq-more s))))))
+    (cond
+      ((jolt-nil? s) acc)
+      ((and (cseqv? s) (cseqv-cvec s))
+       (let* ((v (cseqv-cvec s)) (n (pvec-count v)))
+         (let run ((i (cseqv-ci s)) (acc acc))
+           (if (fx<? i n)
+               (run (fx+ i 1) (op2 acc (pvec-nth-in-range v i)))
+               (let ((cr (cseqv-crest s)))
+                 (if cr (loop acc (jolt-seq cr)) acc))))))
+      (else (loop (op2 acc (seq-first s)) (jolt-seq (seq-more s)))))))
 ;; Is this seq's tail empty? One element of lookahead, so it is safe on an
 ;; unbounded seq — used only to tell the 1-argument arities apart.
 (define (rest-seq-empty? s) (jolt-nil? (jolt-seq (seq-more s))))
@@ -3136,9 +3155,22 @@
   (cond ((jrec? f) (find-method-any-protocol (jrec-rtag f) "applyTo"))
         ((jreify? f) (reify-method-ref f "applyTo"))
         (else #f)))
-(define (jolt-apply f . args)
-  (let* ((r (reverse args)) (tail (car r)) (fixed (reverse (cdr r)))
-         (v (and (procedure? f) (variadic-fixed-arity-of f))))
+;; The whole argument list of a call that takes every argument: fixed++tail. A
+;; vector tail is read by index, without the seq a seq->list walk would make.
+(define (apply-arg-list fixed tail)
+  (let ((t (if (pvec? tail)
+               (let loop ((i (fx- (pvec-cnt tail) 1)) (acc '()))
+                 (if (fx<? i 0) acc (loop (fx- i 1) (cons (pvec-nth-in-range tail i) acc))))
+               (seq->list (jolt-seq tail)))))
+    (if (null? fixed) t (append fixed t))))
+;; A procedure called with every argument, arity-checked as jolt-invoke does.
+(define (apply-proc-eager f fixed tail)
+  (let* ((args (apply-arg-list fixed tail)) (n (length args)))
+    (unless (fxlogbit? n (procedure-arity-mask f))
+      (jolt-proc-arity-error f n))
+    (apply f args)))
+(define (jolt-apply* f fixed tail)
+  (let ((v (and (procedure? f) (variadic-fixed-arity-of f))))
     (cond
       ((eq? f jolt-concat)
        ;; the reference's RestFn.applyTo first measures the args against concat's
@@ -3148,22 +3180,39 @@
          (let walk ((x s) (i 0))
            (when (and (fx<? i 3) (not (jolt-nil? x))) (walk (jolt-next x) (fx+ i 1))))
          (lazy-concat-seq s)))
-      ;; registered variadic: peel V+1 off fixed++tail, pass V + a boxed rest
-      ((and v (jolt-peel (fx+ v 1) (fold-right cseq-realized (jolt-seq tail) fixed)))
-       => (lambda (peeled)
-            (let ((head (list-head (car peeled) v))
-                  (spill (list-tail (car peeled) v)))   ; exactly one element
-              (apply jolt-invoke f
-                     (append head
-                             (list (make-lazy-rest
-                                    (fold-right cseq-realized (cdr peeled) spill))))))))
+      ;; registered variadic, RestFn.applyTo: with more than V arguments the
+      ;; variadic arity gets the first V and, as its rest, the argument seq
+      ;; past them — that seq itself, so (apply f [1 2 3]) hands f the vector's
+      ;; own ChunkedSeq and (apply f a-list) the list. V or fewer settle on a
+      ;; fixed arity (or an ArityException) through the eager call.
+      ;;
+      ;; RT.boundedLength(args, V) steps one past the rest's first element, so
+      ;; the JVM realizes V+2 arguments before the call: (apply (fn [& r]) s)
+      ;; realizes two of s. The look one past the rest matches that count.
+      (v
+       (let ((p (jolt-peel v (if (null? fixed)
+                                 (jolt-seq tail)
+                                 (fold-right cseq-realized (jolt-seq tail) fixed)))))
+         (if (and p (not (jolt-nil? (cdr p))))
+             (begin
+               (jolt-seq (seq-more (cdr p)))
+               (apply f (append (car p) (list (make-lazy-rest (cdr p))))))
+             (apply-proc-eager f fixed tail))))
+      ((procedure? f) (apply-proc-eager f fixed tail))
       ;; apply of nil reaches IFn.applyTo on a null reference
       ((jolt-nil? f) (jolt-nil-invoke-error "applyTo(clojure.lang.ISeq)"))
       ;; a type's own applyTo takes ONE seq of every argument (nil when there are
       ;; none), so the tail is not realized here either.
       ((jolt-apply-to-method f)
        => (lambda (m) (jolt-invoke m f (fold-right cseq-realized (jolt-seq tail) fixed))))
-      (else (apply jolt-invoke f (append fixed (seq->list (jolt-seq tail))))))))
+      (else (apply jolt-invoke f (apply-arg-list fixed tail))))))
+(define jolt-apply
+  (case-lambda
+    ((f tail) (jolt-apply* f '() tail))
+    ((f a tail) (jolt-apply* f (list a) tail))
+    ((f . args)
+     (let ((r (reverse args)))
+       (jolt-apply* f (reverse (cdr r)) (car r))))))
 
 ;; ============================================================================
 ;; assoc-in / update-in — direct pvec index walk + single-descent pmap update

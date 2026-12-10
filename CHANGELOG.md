@@ -15,9 +15,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   whose `startInstant`, `command`, `arguments`, `commandLine`, `user` and
   `totalCpuDuration` are each an `Optional`, empty when the OS won't say. The
   start instant has the JVM's millisecond resolution, where `ps` gives whole
-  seconds. Read from libproc and `sysctl` on macOS and from `/proc` on Linux;
-  other hosts answer empty. Handles from `Process.toHandle` get the same
-  methods.
+  seconds. Read from libproc and `sysctl` on macOS, from `/proc` on Linux,
+  and on Windows from a Toolhelp snapshot, `GetProcessTimes`,
+  `QueryFullProcessImageNameW` and the process token, where `user` is
+  `DOMAIN\name` and, as on the JVM, `arguments` and `commandLine` are empty.
+  Handles from `Process.toHandle` get the same methods.
 
 - **`java.util.HexFormat`.** `of`, `ofDelimiter`, the `with*` builders and
   their accessors, `formatHex` (whole array, a range, or into an Appendable),
@@ -37,6 +39,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   UnsupportedOperationException.
 
 ### Changed
+
+- **Direct TZif zoneinfo parsing for timezone offsets and abbreviations.**
+  `jolt.host/tz-offset-seconds` and timezone abbreviation lookups now parse
+  standard IANA TZif binary files (v1–v4, honoring `TZDIR` and rejecting path
+  traversal) directly in Chez Scheme once per zone, caching transition tables
+  and trailing POSIX TZ rules (for post-2038 dates) in a lock-free immutable
+  snapshot. Sequential uncached lookups no longer acquire `tzp-mutex` or
+  mutate `TZ`/`tzset()`, cutting 1,000 distinct `America/New_York` offset
+  lookups from ~215 ms to ~0.10 ms (>2,000× faster) while falling back to the
+  existing libc probe when no tzfile is available. On Android, where bionic
+  keeps every zone in one bundled `tzdata` file rather than a file per zone,
+  zones are read out of that bundle (the tzdata module's copy, then the system
+  image's). A zone is read once per process, so a tzdata update installed
+  while it runs is seen after a restart, as libc does with `TZ` unchanged.
 
 - **The browser bundle boots faster.** Gambit's JavaScript backend scans every
   key on a lookup into any table whose test isn't `eq?`, so interning the
@@ -66,6 +82,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   costs about 10 µs; calls after that run as before. A body Tier-0 cannot run is compiled from that IR on its first
   call. `jolt build`, direct linking and the AOT cache's emitting misses load
   eagerly, as before (#2167).
+- **Records and types with more than 8 fields keep their fields inline.** A
+  `defrecord` or `deftype` wider than 8 fields used to spill its fields into a
+  separate vector, so construction cost two allocations and a rest-list and
+  `assoc` copied twice. Every width is now one record, like a JVM class:
+  constructing a 24-field record drops from about 130 ns to 20 ns, and `assoc`
+  on it from about 120 ns to 65 ns. Record `assoc` also skips the generic
+  dispatch wrappers, about 25% faster at any width. Images go to format 19;
+  older images with wide records still restore. Gambit keeps the spill layout.
+
+- **Record `=` and `hash`, map and set `hash`, and `apply` are faster.** `=` on
+  two records reads their fields straight from the record slots: 176 ns to 56
+  at 8 fields and 510 ns to 95 at 24. Hashing a record takes its key hashes
+  from the type and mixes in 32-bit arithmetic without per-step sign fixes,
+  and map and set hashing no longer allocate per entry: hashing a fresh
+  24-field record drops from 1.2 us to 0.52, a fresh 8-entry map from 395 ns
+  to 250. `apply` reads a vector of arguments by index and calls a fn
+  directly, and a variadic core fn such as `+` folds a vector rest a chunk at
+  a time: `(apply ->R8 v)` drops from 168 ns to 83 and `(apply + v)` from 330
+  ns to 123.
+
+- **Faster `random-uuid` and 128-bit `java.util.UUID` representation.** `juuid`
+  now stores its 128 bits directly as two signed 64-bit integers (`msb`, `lsb`)
+  with a lazily formatted and cached canonical string, eliminating hex
+  re-parsing in `getMostSignificantBits`, `getLeastSignificantBits`, `compare`,
+  `hash`, `version`, and `variant` and eager string formatting in `(UUID. msb
+  lsb)` and `(random-uuid)`. The Chez host CSPRNG (`jolt-random-bytes` and
+  `random-uuid`) now refills a per-carrier 4 KiB buffer via `arc4random_buf` on
+  POSIX hosts that provide it (falling back to mutex-guarded `/dev/urandom` on
+  other POSIX hosts and `BCryptGenRandom` on Windows), keying the buffer by
+  thread and process id, guarding fast-path slices against fiber preemption,
+  and zeroing consumed slices. Micro-benchmarks (500k ops, median of 5):
+  `(random-uuid)` 1941.2 → 42.7 ns/op (~45x), `(UUID. m l)` + `getMost`/`getLeast`
+  round-trip 1224.0 → 252.3 ns/op (~4.9x), `(compare u1 u2)` 897.0 → 55.7 ns/op
+  (~16x), `(hash u)` 487.0 → 122.9 ns/op (~4.0x). State-image format 18 reads
+  legacy `chez-juuid-v1` records from format 2–17 images transparently.
 
 - **Sentinel-exception backtracking is about 4x faster.** A `try` whose catch
   only tests `(identical? e SENTINEL)` and rethrows otherwise, the pattern
@@ -180,6 +231,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   measures these shapes.
 
 ### Fixed
+
+- **`apply` hands a variadic fn the argument seq itself as its rest.** As
+  `RestFn.applyTo` does on the JVM, `(apply (fn [& r] r) s)` answers `s`, and
+  `(apply f [1 2 3])` gives `f` the vector's `ChunkedSeq`, which is `counted?`.
+  The rest used to be rebuilt as a `Cons` cell in front of the remainder.
+
+- **Two fibers reading one socket could hang at EOF.** With the persistent
+  edge-triggered poller, a fiber whose read answered EAGAIN just before the
+  last edge arrived could park after that edge had already woken the other
+  reader, and nothing would wake it again. The poller now counts each fd's
+  edges and remembers the count each fiber last saw, so a wait that missed an
+  edge retries instead of parking.
+- **`ProcessHandle.descendants` lists processes on Windows.** It answered
+  none there. It now reads parents from a Toolhelp snapshot and, as the JVM
+  does, skips a process that started before its listed parent, whose pid was
+  reused.
 
 - **A `defn` calls itself through its var, as on the JVM.** `defn` named its
   fn so a self-call went straight to the local, past the var: `with-redefs`
