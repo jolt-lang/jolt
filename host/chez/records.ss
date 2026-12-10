@@ -1017,16 +1017,19 @@
 ;; stays collectable; no epoch guard because a descriptor's tag and fields never
 ;; change.
 (define jrdesc-class-hash-tbl (make-weak-eq-hashtable))
-(define jrdesc-class-hash-mu (make-mutex))
+;; Both the read and the write take the lock: a weak table's resize relinks the
+;; cells a reader is walking, so an unlocked read can fault (seq.ss's
+;; variadic-fixed-arity-tbl, same lock for the same reason).
+(define jrdesc-class-hash-mu (box #f))
 (define (jrdesc-hash-parts d)
-  (or (hashtable-ref jrdesc-class-hash-tbl d #f)
+  (or (sa-with-spin-lock jrdesc-class-hash-mu (hashtable-ref jrdesc-class-hash-tbl d #f))
       (let* ((fkeys (jrdesc-fkeys d))
              (n (vector-length fkeys))
              (v (make-vector (fx+ n 1))))
         (vector-set! v 0 (compute-symbol-hasheq #f (jrdesc-tag d)))
         (do ((i 0 (fx+ i 1))) ((fx=? i n))
           (vector-set! v (fx+ i 1) (entry-key-part (vector-ref fkeys i))))
-        (jolt-with-mutex jrdesc-class-hash-mu (hashtable-set! jrdesc-class-hash-tbl d v))
+        (sa-with-spin-lock jrdesc-class-hash-mu (hashtable-set! jrdesc-class-hash-tbl d v))
         v)))
 (define (jrdesc-class-hash d) (vector-ref (jrdesc-hash-parts d) 0))
 (define (jrec-hash r)

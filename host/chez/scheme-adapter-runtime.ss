@@ -2492,6 +2492,9 @@
 ;; fiber switch or collection lands inside and the holder finishes promptly; a
 ;; waiter retries with them on, so it still reaches a collection's rendezvous.
 ;; box-cas! may refuse spuriously on arm64, which only costs a retry here.
+;; e must not raise, park or block: nothing releases the word on a non-local
+;; exit, so the lock would stay held and this thread's interrupts off. Keep it
+;; to one table operation on arguments known to be valid.
 (define-syntax sa-with-spin-lock
   (syntax-rules ()
     ((_ b e)

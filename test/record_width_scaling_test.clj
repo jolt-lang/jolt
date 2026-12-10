@@ -93,10 +93,12 @@
          #(T24. 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24))
   (judge "apply ->R 16" 1.8 #(apply ->R8 args8) #(apply ->R16 args16))
   (judge "assoc 16" 1.8 #(assoc r8 :a 0) #(assoc r16 :a 0))
-  (judge "assoc 24" 2.5 #(assoc r8 :a 0) #(assoc r24 :a 0))
+  ;; assoc and = read ~1.55 / ~1.66 at 24 fields inline, and 2.28 / 2.42 with
+  ;; the spill vector, so the ceiling sits between them; at 2.5 the spill passed
+  (judge "assoc 24" 2.0 #(assoc r8 :a 0) #(assoc r24 :a 0))
   ;; equality reads every field of both sides: a field read is a slot read at
   ;; any width, so three times the fields is well under three times the cost
-  (judge "= 24" 2.5 #(= r8 r8b) #(= r24 r24b))
+  (judge "= 24" 2.0 #(= r8 r8b) #(= r24 r24b))
   (judge "(:k r) 24" 1.5 #(:h r8) #(:x r24))
   (judge ".-f 24" 1.5 #(.-h ^T8 t8) #(.-x ^T24 t24))
   (if (seq @failed)

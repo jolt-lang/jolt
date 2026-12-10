@@ -3185,12 +3185,18 @@
       ;; past them — that seq itself, so (apply f [1 2 3]) hands f the vector's
       ;; own ChunkedSeq and (apply f a-list) the list. V or fewer settle on a
       ;; fixed arity (or an ArityException) through the eager call.
+      ;;
+      ;; RT.boundedLength(args, V) steps one past the rest's first element, so
+      ;; the JVM realizes V+2 arguments before the call: (apply (fn [& r]) s)
+      ;; realizes two of s. The look one past the rest matches that count.
       (v
        (let ((p (jolt-peel v (if (null? fixed)
                                  (jolt-seq tail)
                                  (fold-right cseq-realized (jolt-seq tail) fixed)))))
          (if (and p (not (jolt-nil? (cdr p))))
-             (apply f (append (car p) (list (make-lazy-rest (cdr p)))))
+             (begin
+               (jolt-seq (seq-more (cdr p)))
+               (apply f (append (car p) (list (make-lazy-rest (cdr p))))))
              (apply-proc-eager f fixed tail))))
       ((procedure? f) (apply-proc-eager f fixed tail))
       ;; apply of nil reaches IFn.applyTo on a null reference

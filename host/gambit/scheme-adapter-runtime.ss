@@ -759,6 +759,7 @@
 ;; (sa-with-spin-lock b e): Gambit's threads are green threads on one OS thread,
 ;; so the box's lock word is claimed through sa-box-cas! (itself under a mutex);
 ;; a holder preempted mid-section resumes when the waiter's quantum ends.
+;; As on Chez, e must not raise: nothing releases the word on a non-local exit.
 (define-syntax sa-with-spin-lock
   (syntax-rules ()
     ((_ b e)

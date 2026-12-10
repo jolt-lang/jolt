@@ -615,8 +615,28 @@
 ;; Any other key still answers a NEW record, as defrecord's without does
 ;; (new R(fields, __meta, not-empty(dissoc __extmap k))): (identical? r (dissoc
 ;; r :absent)) is false on the JVM.
+;; defrecord's without builds (into {} this) and then dissocs: into goes through a
+;; transient, so a record of more than 8 entries (fields plus ext keys) becomes a
+;; hash map, whatever its keys, on 1.12 and 1.13 alike. Fewer stay an array map.
 (define (jrec->map-without r drop-k)
-  (let* ((fkeys (jrdesc-fkeys (jrec-desc r))) (n (vector-length fkeys)))
+  (let* ((fkeys (jrdesc-fkeys (jrec-desc r))) (n (vector-length fkeys))
+         (ext (jrec-ext r))
+         (total (if (jolt-nil? ext) n (+ n (jolt-count ext)))))
+    (if (> total 8)
+        (jolt-hash-map-build
+          (let loop ((i (- n 1))
+                     (acc (if (jolt-nil? ext)
+                              '()
+                              (fold-right (lambda (p acc) (cons (car p) (cons (cdr p) acc)))
+                                          '() (jrec-ext-pairs ext)))))
+            (if (< i 0)
+                acc
+                (let ((fk (vector-ref fkeys i)))
+                  (loop (- i 1)
+                        (if (eq? fk drop-k) acc (cons fk (cons (jrec-field-ref r i) acc))))))))
+        (jrec->amap-without r drop-k fkeys n))))
+(define (jrec->amap-without r drop-k fkeys n)
+  (let ()
     (let loop ((i 0) (m empty-pmap))
       (if (= i n)
           (let ((ext (jrec-ext r)))
