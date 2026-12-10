@@ -1,5 +1,5 @@
 #!/bin/sh
-# Load-only measurement for lazy fn loading (#2167).
+# Cache-off load time of a corpus, for compare.sh (#2167).
 set -eu
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -30,11 +30,11 @@ case "$corpus" in
   *) echo "usage: $0 [bench|sci]" >&2; exit 2 ;;
 esac
 
-expr="(def phase0-t0 (System/nanoTime))
+expr="(def lazyfn-t0 (System/nanoTime))
 $requires
-(def phase0-t1 (System/nanoTime))
-(printf \"PHASE0-LOAD corpus=$corpus seconds=%.6f\\n\" (/ (- phase0-t1 phase0-t0) 1e9))
-(def phase0-checksum $checksum)
-(printf \"PHASE0-CHK corpus=$corpus checksum=%s\\n\" phase0-checksum)"
+(def lazyfn-t1 (System/nanoTime))
+(printf \"LAZYFN-LOAD corpus=$corpus seconds=%.6f\\n\" (/ (- lazyfn-t1 lazyfn-t0) 1e9))
+(def lazyfn-checksum $checksum)
+(printf \"LAZYFN-CHK corpus=$corpus checksum=%s\\n\" lazyfn-checksum)"
 
 "$@" -e "$expr"

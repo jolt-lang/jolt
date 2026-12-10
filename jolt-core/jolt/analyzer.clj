@@ -111,6 +111,10 @@
 
 (defn- empty-env [] {:locals #{} :hints {}})
 
+;; Bound true by the runtime compile spine for a form it runs on Tier-0 now
+;; (compile-eval.ss ce-analyze-runtime): a top-level defn's body may then be
+;; analyzed into a :lazy-fn, its passes and Tier-0 closures left for its first
+;; call. Builds, the AOT cache's emit and everything else analyze eagerly.
 (def ^:dynamic *lazy-fn-analysis* false)
 
 ;; ---- the JVM class each piece of code would compile into -------------------------
@@ -509,9 +513,9 @@
                :else (analysis-error :analyze/invalid-fn-parameters
                                      "Parameter declaration should be a vector"))
         ;; :src-form is the original post-expansion (fn* params body…) form —
-        ;; what the image rebuilds from; :free-names
-        ;; the original names of the locals it captures. Attached to named fns
-        ;; too (invisible to emission unless read; the prelude mint ignores them).
+        ;; what the image rebuilds from; :free-names the original names of the
+        ;; locals it captures. Attached to named fns too (invisible to emission
+        ;; unless read; the prelude mint ignores them).
         ;;
         ;; The rebuild exists to normalize a clojure.core-QUALIFIED head (a macro's
         ;; syntax-quote can produce one, and analyze-list* dispatches on either
@@ -524,11 +528,11 @@
         ;; the two are equal and not identical, and the back end has no cheap way to
         ;; discover the relationship — jolt seqs do not cache their hash, so testing
         ;; equality costs the subtree the sharing was meant to save.
-        node (let [free-names (fn-free-names (:arities node) fn-name)]
-               (assoc node
-                      :src-form (if (fn-head-canonical? items) form (cons 'fn* (rest items)))
-                      :free-names free-names
-                      :reenv (site-reenv env0 free-names *file* (unit-line-base))))
+        free-names (fn-free-names (:arities node) fn-name)
+        node (assoc node
+                    :src-form (if (fn-head-canonical? items) form (cons 'fn* (rest items)))
+                    :free-names free-names
+                    :reenv (site-reenv env0 free-names *file* (unit-line-base)))
         node (if fn-class (assoc node :class fn-class) node)
         ;; ^{:once true} on the fn* symbol, as the reference's lazy-seq writes it:
         ;; the fn runs at most once, so its captures may be let go as it runs
@@ -537,21 +541,18 @@
         node (if (and (map? hm) (get hm :once)) (assoc node :once true) node)]
     node))
 
-(defn- lazy-fn-candidate? [ctx _form items env]
-  (let [named (form-sym? (nth items 1))
-        rest-items (if named (drop 2 items) (drop 1 items))
-        p1 (first rest-items)
-        pm (arglist-meta (if (form-list? p1) (first (form-elements p1)) p1))]
-    (and *lazy-fn-analysis*
-         (jolt.host/lazy-fn-enabled?)
-         (::top-level-def env)
-         (:def-name env)
-         (empty? (:locals env))
-         (nil? (:objx env))
-         (not (:direct-linking *compiler-options*))
-         (not (jolt.host/inline-enabled? ctx))
-         (not (jolt.host/inference-enabled? ctx))
-         (not (same-objx? items))
+(defn- lazy-fn-candidate? [ctx items env]
+  (and *lazy-fn-analysis*
+       (::top-level-def env)
+       (:def-name env)
+       (empty? (:locals env))
+       (nil? (:objx env))
+       (not (:direct-linking *compiler-options*))
+       (not (jolt.host/inline-enabled? ctx))
+       (not (jolt.host/inference-enabled? ctx))
+       (not (same-objx? items))
+       (let [p1 (first (if (form-sym? (nth items 1)) (drop 2 items) (drop 1 items)))
+             pm (arglist-meta (if (form-list? p1) (first (form-elements p1)) p1))]
          (not (and (map? pm) (or (:jolt/objx pm) (:jolt/same-objx pm)))))))
 
 (defn- lazy-fn-body? [node]
@@ -563,7 +564,7 @@
 
 (defn- analyze-fn [ctx form items env]
   (let [node (analyze-fn* ctx form items env)]
-    (if (and (lazy-fn-candidate? ctx form items env) (lazy-fn-body? node))
+    (if (and (lazy-fn-candidate? ctx items env) (lazy-fn-body? node))
       {:op :lazy-fn :fn node}
       node)))
 
@@ -1906,23 +1907,22 @@
               :fnsrc-ns (compile-ns ctx))
        (catch Throwable e (throw (as-analysis-diagnostic e))))))
   ([ctx form env]
-   (let [node (cond
-                (form-literal? form) (const form)
-                (form-sym? form) (jtag-node (analyze-symbol ctx form env) (form-sym-meta form))
-                (and (or (:top? env) (:def-name env) (not (contains? #{:expression :eval} (:cx env))))
-                     (or (form-vec? form) (form-map? form) (form-set? form)))
-                ;; a collection's elements are expressions (:eval under :eval); at top
-                ;; level it is compiled as a fn, like any non-def form (child-env)
-                (analyze ctx form (assoc (dissoc (if (:top? env) (top-eval-env ctx form env) env) :def-name)
-                                         :cx (if (and (not (:top? env)) (= :eval (:cx env))) :eval :expression)))
-                (form-vec? form) (with-coll-meta ctx form env
-                                   (vector-node (mapv #(analyze ctx % env) (form-vec-items form))))
-                (form-map? form) (with-coll-meta ctx form env
-                                   (map-node (mapv (fn [p] [(analyze ctx (first p) env)
-                                                            (analyze ctx (second p) env)])
-                                                   (form-map-pairs form))))
-                (form-set? form) (with-coll-meta ctx form env
-                                   (set-node (mapv #(analyze ctx % env) (form-set-items form))))
-                (form-list? form) (jtag-node (analyze-list ctx form env) (form-coll-meta form))
-                :else (analyze-leaf ctx form env))]
-     node)))
+   (cond
+     (form-literal? form) (const form)
+     (form-sym? form) (jtag-node (analyze-symbol ctx form env) (form-sym-meta form))
+     (and (or (:top? env) (:def-name env) (not (contains? #{:expression :eval} (:cx env))))
+          (or (form-vec? form) (form-map? form) (form-set? form)))
+     ;; a collection's elements are expressions (:eval under :eval); at top
+     ;; level it is compiled as a fn, like any non-def form (child-env)
+     (analyze ctx form (assoc (dissoc (if (:top? env) (top-eval-env ctx form env) env) :def-name)
+                              :cx (if (and (not (:top? env)) (= :eval (:cx env))) :eval :expression)))
+     (form-vec? form) (with-coll-meta ctx form env
+                        (vector-node (mapv #(analyze ctx % env) (form-vec-items form))))
+     (form-map? form) (with-coll-meta ctx form env
+                        (map-node (mapv (fn [p] [(analyze ctx (first p) env)
+                                                 (analyze ctx (second p) env)])
+                                        (form-map-pairs form))))
+     (form-set? form) (with-coll-meta ctx form env
+                        (set-node (mapv #(analyze ctx % env) (form-set-items form))))
+     (form-list? form) (jtag-node (analyze-list ctx form env) (form-coll-meta form))
+     :else (analyze-leaf ctx form env))))

@@ -49,13 +49,9 @@ logged() { grep -c "\[jolt.aot\] $1 ts\." "$tmp/log" || true; }
 answer() { printf '%s\n' "$out" | sed -n '1p'; }
 created() { printf '%s\n' "$out" | awk '/^T0STATS / { gsub(/\[/, "", $2); print $2 }'; }
 materialized() { printf '%s\n' "$out" | awk '/^T0STATS / { gsub(/\]/, "", $3); print $3 }'; }
-first_miss_counters() {
-  if [ "${JOLT_LAZY_FN:-0}" = 1 ]; then
-    [ "$(created)" -gt "$(materialized)" ] && [ "$(created)/$(materialized)" = 3/2 ]
-  else
-    [ "$(created)/$(materialized)" = 0/0 ]
-  fi
-}
+# a first miss runs on Tier-0, so the three defns load lazily and the two the
+# run calls materialize; ts.util/unused stays uncalled
+first_miss_counters() { [ "$(created)/$(materialized)" = 3/2 ]; }
 
 ok() { echo "PASS: $1"; pass=$((pass+1)); }
 bad() { echo "FAIL: $1"; sed 's/^/    /' "$tmp/log" | grep 'jolt.aot' | head -12; fails=$((fails+1)); }
@@ -66,7 +62,7 @@ out="$(run)" || run_status=$?
 if [ "$run_status" -eq 0 ] && [ "$(answer)" = 42 ] && [ "$(logged first-miss)" = 3 ] && [ "$(count so)" = 0 ] \
    && [ "$(count scm)" = 0 ] && [ "$(count t0)" = 3 ] && [ "$(count deps)" -ge 3 ] \
    && first_miss_counters; then
-  ok "(a) a first miss has the requested lazy/eager behavior and publishes nothing"
+  ok "(a) a first miss loads its defns lazily and publishes nothing"
 else
   bad "(a) out=$out first-miss=$(logged first-miss) so=$(count so) scm=$(count scm) t0=$(count t0) deps=$(count deps) lazy=$(created)/$(materialized)"
 fi
@@ -112,28 +108,6 @@ if [ "$run_status" -eq 0 ] && [ "$(answer)" = 63 ] && [ "$(count so)" = 3 ] && [
   ok "(e) JOLT_AOT_TWO_STAGE=0 analyzes eagerly and publishes on the first miss"
 else
   echo "FAIL: (e) out=$out so=$(count so) t0=$(count t0) lazy=$(created)/$(materialized)"; fails=$((fails+1))
-fi
-
-# (f) the rollout default stays eager independently of the caller's environment
-rm -rf "$cache"; mkdir -p "$cache"
-run_status=0
-out="$(cd "$tmp/proj" && unset JOLT_LAZY_FN && JOLT_AOT_ASYNC=0 JOLT_CACHE_DIR="$cache" \
-         JOLT_QUIET=1 "$jolt" -e "$expr" 2>/dev/null)" || run_status=$?
-if [ "$run_status" -eq 0 ] && [ "$(answer)" = 63 ] && [ "$(created)/$(materialized)" = 0/0 ]; then
-  ok "(f) an ordinary default run creates no lazy sites"
-else
-  echo "FAIL: (f) out=$out lazy=$(created)/$(materialized)"; fails=$((fails+1))
-fi
-
-# (g) the explicit eager escape hatch also wins over an inherited opt-in
-rm -rf "$cache"; mkdir -p "$cache"
-run_status=0
-out="$(cd "$tmp/proj" && JOLT_LAZY_FN=0 JOLT_AOT_ASYNC=0 JOLT_CACHE_DIR="$cache" \
-         JOLT_QUIET=1 "$jolt" -e "$expr" 2>/dev/null)" || run_status=$?
-if [ "$run_status" -eq 0 ] && [ "$(answer)" = 63 ] && [ "$(created)/$(materialized)" = 0/0 ]; then
-  ok "(g) JOLT_LAZY_FN=0 keeps every definition eager"
-else
-  echo "FAIL: (g) out=$out lazy=$(created)/$(materialized)"; fails=$((fails+1))
 fi
 
 echo "aot-two-stage smoke: $pass passed, $fails failed"

@@ -535,6 +535,23 @@
                    acc
                    (reduce-ir-child f acc shape v))))))))
 
+;; A :fn's or :loop's :src-form, which Tier-0 keeps to compile the site again
+;; once it is hot, given to f innermost first: a deferred fn body keeps its
+;; source packed rather than as the reader's forms (interp.ss t0-compile-lazy-fn).
+(defn map-src-forms [f node]
+  (let [node (map-ir-children #(map-src-forms f %) node)
+        sf (get node :src-form)]
+    (if (and (some? sf) (contains? #{:fn :loop} (get node :op)))
+      (assoc node :src-form (f sf))
+      node)))
+
+;; f over every literal's :lit-form under node, the forms Tier-0 may build a
+;; constant from (interp.ss t0-live-consts).
+(defn reduce-lit-forms [f acc node]
+  (let [lf (get node :lit-form)
+        acc (if (some? lf) (f acc lf) acc)]
+    (reduce-ir-children #(reduce-lit-forms f %1 %2) acc node)))
+
 (defn reduce-ir-children-with-path
   "Fold f (acc child path) over the same children as reduce-ir-children.
   A path consists of map keys and vector indices relative to the walk root."

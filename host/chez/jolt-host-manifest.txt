@@ -206,7 +206,6 @@ json-generate-string
 json-parse-string
 late-bind?
 late-bound-namespace?
-lazy-fn-enabled?
 list-dir
 list?
 load-loader-artifact!

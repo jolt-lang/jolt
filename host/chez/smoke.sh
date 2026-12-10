@@ -2381,12 +2381,12 @@ else
   fails=$((fails + 1))
 fi
 
-# Lazy IR schema and its explicit opt-in host flag.
-lazy_fn_out="$(JOLT_LAZY_FN=1 $jolt run test/chez/lazy-fn-test.clj 2>/dev/null)"
+# Deferred defn bodies: the lazy IR, first-call materialization and its fallbacks.
+lazy_fn_out="$($jolt run test/chez/lazy-fn-test.clj 2>/dev/null)"
 if printf '%s' "$lazy_fn_out" | grep -q 'LAZY-FN OK'; then
   pass=$((pass + 1))
 else
-  echo "  FAIL: lazy IR schema/opt-in flag"
+  echo "  FAIL: lazy fn loading"
   printf '%s\n' "$lazy_fn_out" | grep FAIL | head -8 | sed 's/^/    /'
   fails=$((fails + 1))
 fi

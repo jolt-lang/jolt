@@ -7,8 +7,6 @@
 (chk "lazy IR retains a fully analyzed fn"
      (empty? (jolt.ir/node-problems
                {:op :lazy-fn :fn {:op :fn :arities []}})))
-(chk "lazy loading is enabled by its opt-in flag"
-     (true? (jolt.host/lazy-fn-enabled?)))
 
 (def analyze-ctx (jolt.host/ctx-for-ns "lazy-fn-test"))
 (def analyze-env (@#'jolt.analyzer/empty-env))
@@ -109,9 +107,9 @@
      (= :fn (get-in (analyze-top '(def ^:macro macro-f (fn* [x] x))) [:init :op])))
 (chk "a native helper definition remains eager"
      (= :fn (get-in (analyze-top '(def ^{:jolt.native/helper true} native-f (fn* [x] x))) [:init :op])))
-(chk "the lazy fn opt-out remains eager"
-     (= :fn (with-redefs [jolt.host/lazy-fn-enabled? (fn [] false)]
-              (get-in (analyze-top '(def eager-f (fn* [x] (inc x)))) [:init :op]))))
+(chk "a definition analyzed outside the runtime Tier-0 spine is eager"
+     (= :fn (get-in (jolt.analyzer/analyze analyze-ctx '(def eager-f (fn* [x] (inc x))))
+                    [:init :op])))
 (chk "direct-linked definitions remain eager"
      (= :fn (binding [*compiler-options* {:direct-linking true}]
               (get-in (analyze-top '(def linked-f (fn* [x] (inc x)))) [:init :op]))))
@@ -331,6 +329,54 @@
      (true?
        (jolt.scheme/eval-string
          "(let ((cs (jolt-callsite-fn-callees \"lazy-fn-test/traced-lazy-caller\"))) (and cs (member \"lazy-fn-test/traced-lazy-leaf\" cs) #t))")))
+
+(defn lazy-site-stats []
+  (jolt.scheme/eval-string
+    "(let ((s (jolt-tier0-stats))) (jolt-vector (cdr (assq 'lazy-created s)) (cdr (assq 'lazy-materialized s))))"))
+
+;; A body Tier-0 gives up on at its first call is compiled from the IR it was
+;; analyzed to: the macro in it ran once, at load, and runs no more. Without
+;; the fold pass, a body with a flonum literal is one Tier-0 cannot prepare.
+(def fallback-runs (atom 0))
+(defmacro fallback-counted [x]
+  (swap! fallback-runs inc)
+  x)
+(lazy-site-stats) ; materialized before the count starts
+(jolt.scheme/eval-string "(t0-stats-reset!)")
+(defn fallback-f [x] (fallback-counted (* x 1.5)))
+(def fallback-wrapper fallback-f)
+(def fallback-result
+  (try
+    (jolt.scheme/eval-string "(set! t0-const-fold-fn #f)")
+    (fallback-f 2)
+    (finally
+      (jolt.scheme/eval-string
+        "(set! t0-const-fold-fn (var-deref \"jolt.passes.fold\" \"const-fold\"))"))))
+(chk "a body Tier-0 punts on at its first call runs compiled"
+     (and (= 3.0 fallback-result) (= 4.5 (fallback-f 3))))
+(chk "the compiled fallback keeps the wrapper, its class and the load-time expansion"
+     (and (identical? fallback-wrapper fallback-f)
+          (= "lazy_fn_test$fallback_f" (.getName (class fallback-f)))
+          (= 1 @fallback-runs)))
+(chk "the compiled fallback counts as the site's materialization"
+     (= [1 1] (lazy-site-stats)))
+
+;; An uncalled lazy defn keeps its IR compact and its source packed, not the
+;; reader's forms: what it holds is a small fraction of what the forms cost.
+(jolt.scheme/eval-string "(collect (collect-maximum-generation))")
+(defn compact-f [x] (let [y (+ x 7)] (if (pos? y) (* y 2) (- y))))
+(def compact-site-bytes
+  (jolt.scheme/eval-string
+    "(let* ((p (wrapper-procedure-procedure (var-deref \"lazy-fn-test\" \"compact-f\")))
+            (ip (inspect/object p))
+            (site (let loop ((i 0))
+                    (let ((v (((ip 'ref i) 'ref) 'value)))
+                      (if (t0-lazy-site? v) v (loop (+ i 1)))))))
+       (compute-size (t0-lazy-site-node site) 0))"))
+(chk "an uncalled lazy defn keeps no reader forms nor expansion log"
+     (< compact-site-bytes 2500))
+(chk "the compact body materializes correctly"
+     (= [16 7] [(compact-f 1) (compact-f -14)]))
 
 (if (empty? @failures)
   (println "LAZY-FN OK")

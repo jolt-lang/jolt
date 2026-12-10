@@ -752,12 +752,6 @@
           thunk))
       (thunk)))
 
-;; Deferred passes and Tier-0 construction retain the definition's dynamic
-;; compiler state for the hot-tier source they pack. The body IR itself is
-;; already complete and is not analyzed again.
-(define (ce-with-lazy-fn-preparation dyn thunk)
-  (ce-with-site-dyn dyn thunk))
-
 ;; OPT: the site's DYN, then its OWNER -- the fn registry name a Tier-0 literal
 ;; that can own specializer sites answers to (interp.ss t0-make-tier), or #f.
 (define (ce-compile-fn-form form ns def-name reenv locals code-name . opt)
@@ -771,6 +765,7 @@
 (define ce-live-ref (sa-baked-global 't0-live-const-ref))
 (define ce-kw-quote (keyword #f "quote"))
 (define ce-kw-form (keyword #f "form"))
+(define ce-kw-src-form (keyword #f "src-form"))
 (define ce-kw-lit-form (keyword #f "lit-form"))
 (define (ce-live-const pool)
   (lambda (node)
@@ -784,67 +779,90 @@
           jolt-nil))))
 (define ce-kw-none (keyword #f "none"))
 (define (ce-compile-fn-form* form ns def-name reenv locals code-name owner)
-  (set! ce-tierup-count (+ ce-tierup-count 1))
   ;; the source a specializer recompile reads (spec-owner-reg): Tier-0 keeps a
   ;; literal's source only until it is hot, and registers none, so an owner's is
   ;; registered as it tiers up, under the flags the site was compiled with
   (when (string? owner) (image-register-fn-form! owner form ns (jolt-vector)))
-  (let ((lb (jolt-get reenv ce-kw-line-base jolt-nil))
-        (munge (var-deref "jolt.backend-scheme.names" "munge-name")))
+  (ce-with-fn-compile ns reenv
+    (lambda (lb)
+      (let* ((ctx (make-analyze-ctx ns))
+             (node (parameterize ((hc-compiling-to-run #t))
+                     ((var-deref "jolt.analyzer" "analyze-in")
+                      ctx form reenv (apply jolt-vector locals)))))
+        (jolt-check-node! node)
+        (ce-run-fn-node node ctx form ns def-name lb locals code-name owner)))))
+
+;; A deferred fn body Tier-0 could not compile on its first call (interp.ss
+;; t0-materialize-lazy!), compiled from the IR the definition was analyzed to,
+;; under the dynamic bindings it was analyzed under: not analyzed again, so no
+;; macro runs twice and every name means what it meant as the def loaded. NODE's
+;; :src-form is the source form, as the back end registers it.
+(define (ce-compile-fn-node node ns def-name reenv dyn)
+  (ce-with-site-dyn dyn
+    (lambda ()
+      (ce-with-fn-compile ns reenv
+        (lambda (lb)
+          (ce-run-fn-node node (make-analyze-ctx ns) (jolt-get node ce-kw-src-form jolt-nil)
+                          ns def-name lb '() #f #f))))))
+
+;; THUNK called with the line base, under what a fn compile at runtime binds
+(define (ce-with-fn-compile ns reenv thunk)
+  (set! ce-tierup-count (+ ce-tierup-count 1))
+  (let ((lb (jolt-get reenv ce-kw-line-base jolt-nil)))
     (parameterize ((jolt-aot-capture #f)
                    (jolt-aot-tier0-tee #f)
                    (jolt-eval-site-armed #f)
                    (jolt-emit-line-base (and (fixnum? lb) lb))
                    (jolt-name-frame
                     (make-jolt-name-frame (jolt-form-name-base ce-tierup-count ns "t:"))))
-      (let* ((ctx (make-analyze-ctx ns))
-             (node (parameterize ((hc-compiling-to-run #t))
-                     ((var-deref "jolt.analyzer" "analyze-in")
-                      ctx form reenv (apply jolt-vector locals))))
-             (_ (jolt-check-node! node))
-             (pool (box '()))
-             (scm ((sa-baked-global 'jolt-with-thread-bindings)
-                   (jolt-hash-map (var-cell-lookup "jolt.backend-scheme.hoist" "*live-const*")
-                                  (ce-live-const pool)
-                                  ;; hot by construction: its sites get cache cells
-                                  (var-cell-lookup "jolt.backend-scheme.hoist" "*hot-unit*")
-                                  #t
-                                  ;; an owner's sites count for the specializer under
-                                  ;; the name the procedure the specializer replaces
-                                  ;; answers to (specialize.ss); any other tier-up
-                                  ;; counts none: the name the back end would pick
-                                  ;; here is minted for this compile, and no dispatch
-                                  ;; vector holds a procedure by it
-                                  (var-cell-lookup "jolt.backend-scheme.session" "*psite-owner*")
-                                  (if (string? owner) owner ce-kw-none))
-                   (lambda ()
-                     (ce-emit-node-with node ctx
-                                        (if def-name (ce-def-init-emit ns def-name) jolt-ce-emit))))))
-        (let ((lam (string-append "(lambda ("
-                                  (apply string-append (map (lambda (nm) (string-append (munge nm) " ")) locals))
-                                  ") " scm ")")))
-          (let ((text (let ((t (if (string? code-name)
-                                   (let ((s (ce-bar-symbol code-name)))
-                                     (string-append "(let ((" s " " lam ")) " s ")"))
-                                   lam)))
-                        (if (null? (unbox pool))
-                            t
-                            (string-append "(lambda (|t0$pool|) " t ")")))))
-            ;; with source annotations when the trace is on, as any eval is
-            ;; (ce-run-emitted), so the compiled code's frames read at their
-            ;; lines in a trace and in the sampler, not at the def's
-            ;; FORM sits inside its unit, whose line (LB) the markers count from
-            (let ((v (if (jolt-ce-trace-frames?)
-                         (jolt-eval-with-source-at
-                           text
-                           (let ((pos (hc-form-position form)))
-                             (if (and (pmap? pos) (fixnum? lb)) (jolt-assoc pos hc-kw-line lb) pos))
-                           form ns)
-                         (jolt-ce-run-datum text #f #f))))
-              ;; closed over the pool, it answers what it would have
-              (if (null? (unbox pool))
-                  v
-                  (v (list->vector (reverse (unbox pool))))))))))))
+      (thunk lb))))
+
+;; The analyzed fn NODE emitted and run: the procedure (of LOCALS, when there are any)
+(define (ce-run-fn-node node ctx form ns def-name lb locals code-name owner)
+  (let* ((munge (var-deref "jolt.backend-scheme.names" "munge-name"))
+         (pool (box '()))
+         (scm ((sa-baked-global 'jolt-with-thread-bindings)
+               (jolt-hash-map (var-cell-lookup "jolt.backend-scheme.hoist" "*live-const*")
+                              (ce-live-const pool)
+                              ;; hot by construction: its sites get cache cells
+                              (var-cell-lookup "jolt.backend-scheme.hoist" "*hot-unit*")
+                              #t
+                              ;; an owner's sites count for the specializer under
+                              ;; the name the procedure the specializer replaces
+                              ;; answers to (specialize.ss); any other tier-up
+                              ;; counts none: the name the back end would pick
+                              ;; here is minted for this compile, and no dispatch
+                              ;; vector holds a procedure by it
+                              (var-cell-lookup "jolt.backend-scheme.session" "*psite-owner*")
+                              (if (string? owner) owner ce-kw-none))
+               (lambda ()
+                 (ce-emit-node-with node ctx
+                                    (if def-name (ce-def-init-emit ns def-name) jolt-ce-emit))))))
+    (let ((lam (string-append "(lambda ("
+                              (apply string-append (map (lambda (nm) (string-append (munge nm) " ")) locals))
+                              ") " scm ")")))
+      (let ((text (let ((t (if (string? code-name)
+                               (let ((s (ce-bar-symbol code-name)))
+                                 (string-append "(let ((" s " " lam ")) " s ")"))
+                               lam)))
+                    (if (null? (unbox pool))
+                        t
+                        (string-append "(lambda (|t0$pool|) " t ")")))))
+        ;; with source annotations when the trace is on, as any eval is
+        ;; (ce-run-emitted), so the compiled code's frames read at their
+        ;; lines in a trace and in the sampler, not at the def's
+        ;; FORM sits inside its unit, whose line (LB) the markers count from
+        (let ((v (if (jolt-ce-trace-frames?)
+                     (jolt-eval-with-source-at
+                       text
+                       (let ((pos (hc-form-position form)))
+                         (if (and (pmap? pos) (fixnum? lb)) (jolt-assoc pos hc-kw-line lb) pos))
+                       form ns)
+                     (jolt-ce-run-datum text #f #f))))
+          ;; closed over the pool, it answers what it would have
+          (if (null? (unbox pool))
+              v
+              (v (list->vector (reverse (unbox pool))))))))))
 
 ;; A hot loop's binding kinds (interp.ss t0-osr-compile!): its (loop* [b init …]
 ;; …) FORM analyzed as it was, in REENV with the OUTER locals in scope, through
@@ -893,13 +911,17 @@
                  (k (and lp (jolt-get lp ce-kw-loop-kinds jolt-nil))))
             (and (pvec? k) k)))))))
 
+;; LAZY?: the form runs on Tier-0 now, so a top-level defn's body may wait for
+;; its first call (analyzer *lazy-fn-analysis*): not when the Scheme it compiles
+;; to is captured for the AOT cache, which emits every body.
 (define (ce-analyze-runtime ctx form lazy?)
-  (jolt-with-thread-bindings
-   (jolt-hash-map (var-cell-lookup "jolt.analyzer" "*lazy-fn-analysis*")
-                  (and lazy? (lazy-fn-enabled?) (not (jolt-aot-tier0-tee)) #t))
-   (lambda () (jolt-ce-analyze ctx form))))
+  (if (and lazy? (not (jolt-aot-tier0-tee)))
+      (jolt-with-thread-bindings
+       (jolt-hash-map (var-cell-lookup "jolt.analyzer" "*lazy-fn-analysis*") #t)
+       (lambda () (jolt-ce-analyze ctx form)))
+      (jolt-ce-analyze ctx form)))
 
-(define (ce-analyze-form* form ns armed lazy?)
+(define (ce-analyze-form form ns armed lazy?)
   (let* ((ctx (make-analyze-ctx ns))
          ;; the form runs as soon as it compiles (hc-late-bound-namespace?)
          (node (parameterize ((hc-compiling-to-run #t)) (ce-analyze-runtime ctx form lazy?))))
@@ -907,8 +929,6 @@
     (when armed (ce-form-site (ce-def-site node)))
     (values node ctx)))
 
-(define (ce-analyze-form form ns armed . lazy)
-  (ce-analyze-form* form ns armed (and (pair? lazy) (car lazy))))
 
 (define (jolt-analyze-emit-form form ns)
   (let* ((slot (ce-preanalyzed))
@@ -928,7 +948,7 @@
 (define (jolt-analyze-emit-form* form ns)
   (let ((armed (jolt-eval-site-armed)))
     (parameterize ((jolt-eval-site-armed #f))
-      (let-values (((node ctx) (ce-analyze-form form ns armed)))
+      (let-values (((node ctx) (ce-analyze-form form ns armed #f)))
         (ce-emit-node node ctx armed)))))
 
 ;; A form compiled under (binding [*compiler-options* {:direct-linking true}] ...)

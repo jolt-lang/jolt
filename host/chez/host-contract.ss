@@ -1112,7 +1112,6 @@
 (define (hc-record-field-kw? kw) (chez-record-field-kw? kw))
 (define (hc-record-shapes ctx) (chez-record-shapes-map))
 (define (hc-protocol-methods ctx) (chez-protocol-methods-map))
-(define (lazy-fn-enabled?) (equal? (getenv "JOLT_LAZY_FN") "1"))
 ;; Do the optimizing passes run at all? On for every build that is not --dev,
 ;; and for nothing else: the runtime compile spine (REPL, load-string, runtime
 ;; require) leaves it off, because a form compiled there must stay redefinable.
@@ -1572,7 +1571,6 @@
   (def-var! "jolt.host" "record-field-kw?" hc-record-field-kw?)
   (def-var! "jolt.host" "record-shapes" hc-record-shapes)
   (def-var! "jolt.host" "protocol-methods" hc-protocol-methods)
-  (def-var! "jolt.host" "lazy-fn-enabled?" lazy-fn-enabled?)
   (def-var! "jolt.host" "inline-enabled?" hc-inline-enabled?)
   (def-var! "jolt.host" "guarded-inline?" hc-guarded-inline?)
   (def-var! "jolt.host" "inference-enabled?" hc-inference-enabled?)

@@ -1592,10 +1592,9 @@ chmod -R u+w "$t0i/cache"
 rm -rf "$t0_root"
 
 # --- Phase 10: lazy Tier-0 analysis never reaches compiled artifacts ----------
-# The reference and opt-in runs load identical source through the same cache path
-# (a snapshot preserves the reference), so fasl path embedding cannot differ.
-# Their emitted Scheme and fasl artifacts must be byte-identical; the opt-in run
-# still executes the miss on Tier-0 and serves the published artifact on a hit.
+# A single-stage miss emits every body for the artifact it publishes, so its
+# defns load eagerly and their macros expand once; the hit after it runs the
+# artifact and expands nothing.
 lazy_aot="$tmp/lazy-aot"; mkdir -p "$lazy_aot/src/lazy_aot"
 printf '{:paths ["src"]}\n' > "$lazy_aot/deps.edn"
 cat > "$lazy_aot/src/lazy_aot/core.clj" <<'CLJ'
@@ -1604,46 +1603,31 @@ cat > "$lazy_aot/src/lazy_aot/core.clj" <<'CLJ'
 (defmacro retained [x] (swap! expansion-count inc) x)
 (defn answer [] (retained 42))
 CLJ
-lazy_aot_run() {  # $1: cache dir; $2: JOLT_LAZY_FN value
+lazy_aot_run() {  # $1: cache dir
   env JOLT_AOT_CACHE=1 JOLT_AOT_ASYNC=0 JOLT_AOT_TWO_STAGE=0 \
-    JOLT_CACHE_DIR="$1" JOLT_LAZY_FN="$2" JOLT_QUIET=1 JOLT_DEBUG=1 \
+    JOLT_CACHE_DIR="$1" JOLT_QUIET=1 JOLT_DEBUG=1 \
     "$jolt" -e "(require 'jolt.deps) (jolt.deps/add-deps {:deps {'lazy-aot/lazy-aot {:local/root \"$lazy_aot\"}}}) (require 'lazy-aot.core) (println (lazy-aot.core/answer)) (println \"EXPANSIONS\" @lazy-aot.core/expansion-count)" 2>&1
 }
-lazy_aot_ref_status=0
-lazy_aot_ref="$(lazy_aot_run "$lazy_aot/cache" 0)" || lazy_aot_ref_status=$?
-cp -R "$lazy_aot/cache" "$lazy_aot/ref-snapshot"
-rm -rf "$lazy_aot/cache"
 lazy_aot_cold_status=0
-lazy_aot_cold="$(lazy_aot_run "$lazy_aot/cache" 1)" || lazy_aot_cold_status=$?
+lazy_aot_cold="$(lazy_aot_run "$lazy_aot/cache")" || lazy_aot_cold_status=$?
 lazy_aot_warm_status=0
-lazy_aot_warm="$(lazy_aot_run "$lazy_aot/cache" 1)" || lazy_aot_warm_status=$?
-( cd "$lazy_aot/ref-snapshot" && find . -type f \( -name '*.scm' -o -name '*.so' \) | sort ) > "$lazy_aot/ref-files"
-( cd "$lazy_aot/cache" && find . -type f \( -name '*.scm' -o -name '*.so' \) | sort ) > "$lazy_aot/lazy-files"
-lazy_aot_same=1
-while IFS= read -r artifact; do
-  cmp -s "$lazy_aot/ref-snapshot/$artifact" "$lazy_aot/cache/$artifact" || lazy_aot_same=0
-done < "$lazy_aot/ref-files"
-if [ "$lazy_aot_ref_status" -eq 0 ] \
-   && [ "$lazy_aot_cold_status" -eq 0 ] \
+lazy_aot_warm="$(lazy_aot_run "$lazy_aot/cache")" || lazy_aot_warm_status=$?
+if [ "$lazy_aot_cold_status" -eq 0 ] \
    && [ "$lazy_aot_warm_status" -eq 0 ] \
-   && printf '%s\n' "$lazy_aot_ref" | grep -q '^42$' \
    && printf '%s\n' "$lazy_aot_cold" | grep -q '^42$' \
    && printf '%s\n' "$lazy_aot_warm" | grep -q '^42$' \
-   && printf '%s\n' "$lazy_aot_ref" | grep -q '^EXPANSIONS 1$' \
    && printf '%s\n' "$lazy_aot_cold" | grep -q '^EXPANSIONS 1$' \
    && printf '%s\n' "$lazy_aot_warm" | grep -q '^EXPANSIONS 0$' \
    && printf '%s\n' "$lazy_aot_warm" | grep -q 'hit lazy-aot.core' \
-   && [ -s "$lazy_aot/ref-files" ] \
-   && cmp -s "$lazy_aot/ref-files" "$lazy_aot/lazy-files" \
-   && [ "$lazy_aot_same" -eq 1 ]; then
-  echo "PASS: (lazy-aot) opt-in single-stage miss expands once and publishes the unmodified path's artifacts"; pass=$((pass+1)); : > "$errlog"
+   && [ -n "$(find "$lazy_aot/cache" -name '*.so' | head -1)" ]; then
+  echo "PASS: (lazy-aot) a single-stage miss loads eagerly, expands once and publishes"; pass=$((pass+1)); : > "$errlog"
 else
-  echo "FAIL: (lazy-aot) statuses=$lazy_aot_ref_status/$lazy_aot_cold_status/$lazy_aot_warm_status identical=$lazy_aot_same ref=$(printf '%s\n' "$lazy_aot_ref" | tail -1) cold=$(printf '%s\n' "$lazy_aot_cold" | tail -1) warm=$(printf '%s\n' "$lazy_aot_warm" | tail -1)"
+  echo "FAIL: (lazy-aot) statuses=$lazy_aot_cold_status/$lazy_aot_warm_status cold=$(printf '%s\n' "$lazy_aot_cold" | tail -3 | tr '\n' ' ') warm=$(printf '%s\n' "$lazy_aot_warm" | tail -3 | tr '\n' ' ')"
   fails=$((fails+1)); show_stderr
 fi
 
-# A whole-program build is always eager, even when its driver has lazy loading
-# enabled. Check the app units, not runtime.ss (which may retain the compiler).
+# A whole-program build is always eager, though its driver loads lazily.
+# Check the app units, not runtime.ss (which may retain the compiler).
 lazy_build="$tmp/lazy-build"; mkdir -p "$lazy_build/src/lazy_build"
 printf '{:paths ["src"]}\n' > "$lazy_build/deps.edn"
 cat > "$lazy_build/src/lazy_build/core.clj" <<'CLJ'
@@ -1654,7 +1638,7 @@ CLJ
 lazy_build_bin="target/release/jolt"
 if [ ! -x "$lazy_build_bin" ]; then
   echo "SKIP: (lazy-build) needs $lazy_build_bin (make testbin)"
-elif ! JOLT_PWD="$lazy_build" JOLT_LAZY_FN=1 JOLT_AOT_TWO_STAGE=0 JOLT_BUILD_CACHE=0 \
+elif ! JOLT_PWD="$lazy_build" JOLT_AOT_TWO_STAGE=0 JOLT_BUILD_CACHE=0 \
        "$lazy_build_bin" build -m lazy-build.core -o "$lazy_build/out" >"$lazy_build/build.log" 2>&1; then
   echo "FAIL: (lazy-build) jolt build exited non-zero"
   tail -12 "$lazy_build/build.log" | sed 's/^/    /'
