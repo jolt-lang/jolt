@@ -910,12 +910,12 @@
             (and (pvec? k) k)))))))
 
 ;; LAZY?: the form runs on Tier-0 now, so a top-level defn's body may wait for
-;; its first call (analyzer *lazy-fn-analysis*): not when the Scheme it compiles
+;; its first call (jolt.analyzer.lazy-fn *lazy-fn-analysis*): not when the Scheme it compiles
 ;; to is captured for the AOT cache, which emits every body.
 (define (ce-analyze-runtime ctx form lazy?)
   (if (and lazy? (not (jolt-aot-tier0-tee)))
       (jolt-with-thread-bindings
-       (jolt-hash-map (var-cell-lookup "jolt.analyzer" "*lazy-fn-analysis*") #t)
+       (jolt-hash-map (var-cell-lookup "jolt.analyzer.lazy-fn" "*lazy-fn-analysis*") #t)
        (lambda () (jolt-ce-analyze ctx form)))
       (jolt-ce-analyze ctx form)))
 

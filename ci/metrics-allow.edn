@@ -56,8 +56,12 @@
  :unused-public
  [{:path "jolt-core/jolt/passes/types.clj" :name "raise-check-errors!"
    :why "var-deref'd from host/chez/compile-eval.ss as the check's raise hook"}
-  {:path "jolt-core/jolt/analyzer.clj" :name "analyze-in"
-   :why "var-deref'd from host/chez/compile-eval.ss ce-compile-fn-form by Tier-0's tier-up"}
+  {:path "jolt-core/jolt/ir.clj" :name "eager-ir"
+   :why "var-deref'd from host/chez/compile-eval.ss ce-eager-node for a whole-form compile of deferred fns"}
+  {:path "jolt-core/jolt/ir.clj" :name "map-src-forms"
+   :why "var-deref'd from host/chez/interp.ss to pack and unpack a deferred fn's source"}
+  {:path "jolt-core/jolt/ir.clj" :name "reduce-lit-forms"
+   :why "var-deref'd from host/chez/interp.ss t0-pack-lazy-body to keep literal identity"}
   {:path "jolt-core/jolt/passes/inline.clj" :name "specialize-sites"
    :why "var-deref'd from host/chez/specialize.ss by the runtime specializer's recompile"}
   ;; Named by excluded vendor/ code jolt-metrics doesn't read; to come off once

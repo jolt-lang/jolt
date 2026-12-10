@@ -1065,6 +1065,10 @@
 ;; Strict mode is the only reader of the user-fn registry, and the registry
 ;; lives on the unit: on the always-on compile check's long-lived unit,
 ;; registering every def would keep each fn body's IR for the process lifetime.
+;; A def's init; a deferred defn body (jolt.analyzer.lazy-fn) is checked as it loads.
+(defn- infer-init [init tenv env]
+  (if (= :lazy-fn (get init :op)) (assoc-ir init :fn (infer-init (get init :fn) tenv env)) (nth (infer init tenv env) 1)))
+
 (defn- infer-def [node tenv env]
   (when (get env :strict?) (register-user-fn! node env))
   (let [nm (get node :name)
@@ -1078,7 +1082,7 @@
                      shapes (get env :record-shapes)]
                  (if (contains? shapes ck) (assoc env :map->-ctor-key ck) env))
                env)]
-    [:any (let [n (assoc-ir node :init (nth (infer (get node :init) tenv env') 1))]
+    [:any (let [n (assoc-ir node :init (infer-init (get node :init) tenv env'))]
             ;; evaluated metadata is code too (a :test fn): infer it like the init
             (if-let [me (get node :meta-expr)]
               (assoc-ir n :meta-expr (nth (infer me tenv env) 1))

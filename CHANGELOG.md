@@ -56,8 +56,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Source loads defer each `defn` body to its first call.** A top-level
   `defn` loaded from source (a cache-off or first-miss load, `load-string`,
-  the REPL) is still analyzed in full as it loads, so unresolved symbols,
-  macro errors and macro side effects happen when they did; its optimization
+  the REPL) is still analyzed and type-checked in full as it loads, so
+  unresolved symbols, calls that can never succeed, macro errors and macro side
+  effects are reported when they were; its optimization
   passes and Tier-0 closures wait for its first call. Cache-off loads of a
   generated corpus are 19% faster, sci 4%, `load-string` and REPL evaluation
   7-8%. An uncalled `defn` holds its IR in a compact form and its source
@@ -191,10 +192,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   as any call does, so it sees a `binding`. Direct-linked builds are
   unchanged.
 
-- **`ns-unmap` takes the name, not the var.** A fn compiled against the var
-  keeps calling it after the unmap, and a later `def` of the name makes a new
-  var, as on the JVM. The unmap reset the var's root, so such a fn threw
-  "Attempting to call unbound fn".
+- **`ns-unmap` takes the name, not the var's value.** A fn compiled against
+  the var keeps calling it after the unmap, as on the JVM. The unmap reset the
+  var's root, so such a fn threw "Attempting to call unbound fn".
 
 - **`SQLException` chains.** `setNextException` appends at the end of the
   chain and `getNextException` reads it back, as on the JDK. `getNextException`

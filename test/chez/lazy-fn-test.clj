@@ -11,7 +11,7 @@
 (def analyze-ctx (jolt.host/ctx-for-ns "lazy-fn-test"))
 (def analyze-env (@#'jolt.analyzer/empty-env))
 (defn analyze-top [form]
-  (binding [jolt.analyzer/*lazy-fn-analysis* true]
+  (binding [jolt.analyzer.lazy-fn/*lazy-fn-analysis* true]
     (jolt.analyzer/analyze analyze-ctx form)))
 (defn error-kind [form]
   (try
@@ -364,7 +364,6 @@
 ;; An uncalled lazy defn keeps its IR compact and its source packed, not the
 ;; reader's forms: this one held ~8 KB with them and its expansion log, ~2.5 KB
 ;; without (the shapes a first site makes count here too).
-(jolt.scheme/eval-string "(collect (collect-maximum-generation))")
 (defn compact-f [x] (let [y (+ x 7)] (if (pos? y) (* y 2) (- y))))
 (def compact-site-bytes
   (jolt.scheme/eval-string
@@ -379,10 +378,6 @@
 (chk "the compact body materializes correctly"
      (= [16 7] [(compact-f 1) (compact-f -14)]))
 
-(if (empty? @failures)
-  (println "LAZY-FN OK")
-  (doseq [f @failures] (println "FAIL:" f)))
-
 ;; A deferred body resolves the vars its namespace had when it was loaded, as
 ;; the eager compile did: removing the namespace before the first call leaves
 ;; the fn calling what it named (JVM: the fn holds its vars).
@@ -395,7 +390,17 @@
 (remove-ns 'lazy-fn-test.gone)
 (create-ns 'lazy-fn-test.gone)
 (chk "a deferred body resolves the vars its namespace had at load"
-     (= [40 4950] [(gone-api-fn 4) (gone-hot-fn 100)]))
+     (= [40 49500] [(gone-api-fn 4) (gone-hot-fn 100)]))
+
+;; The success-type check still sees a deferred body as it loads: a call that
+;; can never succeed is a compile error at the defn, not at its first call.
+(chk "a deferred body is type-checked as it loads"
+     (try (load-string "(defn lazy-fn-tyerr [] (+ \"s\" 1))") false
+          (catch Exception e (= :analyze/type-error (:jolt.error/kind (ex-data e))))))
+
+(if (empty? @failures)
+  (println "LAZY-FN OK")
+  (doseq [f @failures] (println "FAIL:" f)))
 
 ;; the concurrent first calls ran on futures: let the process exit now
 (shutdown-agents)

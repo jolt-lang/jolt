@@ -779,22 +779,17 @@
           (else
            (let ((c (var-cell-lookup sns nm))) (if (and c (var-cell-defined? c)) c jolt-nil))))))
 
-;; ns-unmap: take the name out of the namespace, as the JVM does: the cell leaves
-;; the table, so a later resolve returns nil and a later def interns a fresh var,
-;; while code compiled against the old var keeps it, value and all (a fn defined
-;; over it still calls it). remove-ns drops its cells the same way. Also records an
-;; 'unmapped tombstone in the refer table so the name won't resolve through a
-;; refer/all mapping.
+;; ns-unmap: take the name out of the namespace — drop defined?, so a later resolve
+;; returns nil. The var keeps its value, as on the JVM: code compiled against it
+;; still calls it. The cell stays the name's, so a later def of the name writes
+;; it and every earlier caller sees the new value (a documented divergence,
+;; known-divergences.edn :namespace-model). Also records an 'unmapped tombstone in
+;; the refer table so the name won't resolve through a refer/all mapping.
 (define (jolt-ns-unmap ns-desig sym)
   (let* ((cns (jns-name (jolt-the-ns ns-desig)))   ; the-ns throws if the ns is missing (JVM parity)
-         (nm  (symbol-t-name sym)))
-    (jolt-with-mutex var-table-mu
-      (let ((c (var-cell-lookup cns nm)))
-        (when c
-          (hashtable-delete! var-table (string-append cns "/" nm))
-          (let ((b (hashtable-ref ns-cells-index cns #f)))
-            (when b (hashtable-delete! b nm)))
-          (jolt-with-mutex var-linked-mu (hashtable-delete! var-linked-tbl c)))))
+         (nm  (symbol-t-name sym))
+         (c   (var-cell-lookup cns nm)))
+    (when c (var-cell-defined?-set! c #f))
     (jolt-resolve-epoch-bump!)
     ;; tombstone: block resolution of this name in this ns via refers/all
     (jolt-with-mutex ns-map-mu

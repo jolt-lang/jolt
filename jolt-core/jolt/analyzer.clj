@@ -18,10 +18,10 @@
   declared — the bootstrap compiles forward refs through var cells, but keeping
   them to one keeps the compiled namespace simple."
   (:require [jolt.ir :refer [const local var-ref the-var host-ref if-node do-node invoke
-                             reduce-ir-children coerce-node
+                             coerce-node
                              def-node let-node fn-node vector-node map-node set-node
                              quote-node throw-node host-static host-new]]
-            [jolt.analyzer.load-eval :as le]
+            [jolt.analyzer.load-eval :as le] [jolt.analyzer.lazy-fn :as lazy]
             [jolt.host :refer [form-sym? form-sym-name form-sym-ns form-list?
                                form-vec? form-map? form-set?
                                form-literal? form-keyword? form-elements form-vec-items
@@ -111,12 +111,6 @@
 
 (defn- empty-env [] {:locals #{} :hints {}})
 
-;; Bound true by the runtime compile spine for a form it runs on Tier-0 now
-;; (compile-eval.ss ce-analyze-runtime): a top-level defn's body may then be
-;; analyzed into a :lazy-fn, its passes and Tier-0 closures left for its first
-;; call. Builds, the AOT cache's emit and everything else analyze eagerly.
-(def ^:dynamic *lazy-fn-analysis* false)
-
 ;; ---- the JVM class each piece of code would compile into -------------------------
 ;; A reify names its class after the code it sits in, as Compiler does: the
 ;; enclosing fn's class (its trailing __N trimmed) or the namespace, then
@@ -203,7 +197,7 @@
                      (= sf-name "do") [env :return]
                      (le/def-head? form) [(dissoc env :top?) :eval]
                      :else [(top-eval-env ctx form env) :return])
-        env (if (= sf-name "fn*") env (dissoc env :def-name ::top-level-def))]
+        env (if (= sf-name "fn*") env (lazy/inner-env (dissoc env :def-name)))]
     ;; a part is an expression, or analyzed in :eval under :eval (Compiler's
     ;; context == C.EVAL ? context : C.EXPRESSION). :up-here is the context of
     ;; the form this one is a part of, which a ^:jolt/same-objx fn takes.
@@ -452,7 +446,7 @@
         pm (arglist-meta (if (form-list? p1) (first (form-elements p1)) p1))
         hm (form-sym-meta (first items))
         dn (:def-name env)
-        env (dissoc env :def-name ::top-level-def)]
+        env (lazy/inner-env (dissoc env :def-name))]
     (cond
       (and (map? pm) (string? (get pm :jolt/objx))) (assoc env :objx [{:class (get pm :jolt/objx)}] :deferred? true)
       (or (and (map? hm) (get hm :jolt/same-objx)) (and (map? pm) (get pm :jolt/same-objx)))
@@ -485,7 +479,7 @@
          (= "fn*" (form-sym-name h))
          (let [m (form-sym-meta h)] (or (nil? m) (zero? (count m)))))))
 
-(defn- analyze-fn* [ctx form items env]
+(defn- analyze-fn [ctx form items env]
   (let [env0 env
         named (form-sym? (nth items 1))
         ;; a defn's fn: its name labels the class and trace frames only, and a
@@ -542,33 +536,6 @@
         hm (form-sym-meta (first items))
         node (if (and (map? hm) (get hm :once)) (assoc node :once true) node)]
     node))
-
-(defn- lazy-fn-candidate? [ctx items env]
-  (and *lazy-fn-analysis*
-       (::top-level-def env)
-       (:def-name env)
-       (empty? (:locals env))
-       (nil? (:objx env))
-       (not (:direct-linking *compiler-options*))
-       (not (jolt.host/inline-enabled? ctx))
-       (not (jolt.host/inference-enabled? ctx))
-       (not (same-objx? items))
-       (let [p1 (first (if (form-sym? (nth items 1)) (drop 2 items) (drop 1 items)))
-             pm (arglist-meta (if (form-list? p1) (first (form-elements p1)) p1))]
-         (not (and (map? pm) (or (:jolt/objx pm) (:jolt/same-objx pm)))))))
-
-(defn- lazy-fn-body? [node]
-  ;; A load-time value must still be initialized as the definition loads. Leave
-  ;; the whole fn on ordinary eager Tier-0 rather than moving that work to a call.
-  (and (not= :load-time-value (:op node))
-       (reduce-ir-children
-         (fn [eligible child] (and eligible (lazy-fn-body? child))) true node)))
-
-(defn- analyze-fn [ctx form items env]
-  (let [node (analyze-fn* ctx form items env)]
-    (if (and (lazy-fn-candidate? ctx items env) (lazy-fn-body? node))
-      {:op :lazy-fn :fn node}
-      node)))
 
 
 ;; Fold one try clause into {:body :catches :finally :finally?}.
@@ -764,12 +731,7 @@
             node-meta (if has-doc (assoc base-meta :doc (nth items 2)) base-meta)]
         (host-intern! ctx cur nm)
         ;; a ^double/^long return hint on the name applies to all arities of the fn.
-        (let [init-env (cond-> (assoc env :def-name nm :def-dynamic? (boolean (get base0 :dynamic)))
-                         (and (= :eval (:cx env))
-                              (not (:macro node-meta))
-                              (not (:jolt.native/helper node-meta)))
-                         (assoc ::top-level-def true))
-              node (def-node cur nm (with-def-ret-nhint (analyze ctx val-form init-env) (tag->nkind tag)) node-meta)
+        (let [node (def-node cur nm (with-def-ret-nhint (analyze ctx val-form (lazy/def-env (assoc env :def-name nm :def-dynamic? (boolean (get base0 :dynamic))) node-meta)) (tag->nkind tag)) node-meta)
               me (def-meta-expr ctx node-meta env)]
           (if me (assoc node :meta-expr me) node))))))
 
@@ -1081,7 +1043,7 @@
    "monitor-enter" (fn [ctx op _ items env] (analyze-monitor-op ctx items env op))
    "monitor-exit"  (fn [ctx op _ items env] (analyze-monitor-op ctx items env op))
    "letfn*"  (fn [ctx _ form items env] (analyze-letfn* ctx form items env))
-   "fn*"     (fn [ctx _ form items env] (analyze-fn ctx form items env))
+   "fn*"     (fn [ctx _ form items env] (lazy/wrap ctx items env (same-objx? items) (analyze-fn ctx form items env)))
    ;; Lower the backtick to construction code (zero runtime cost), then analyze
    ;; it — the macroexpand/compile-time step, per read -> macroexpand -> compile.
    "syntax-quote" (fn [ctx _ _ items env] (analyze ctx (form-syntax-quote-lower ctx (second items)) env))
@@ -1875,8 +1837,7 @@
 (defn analyze-in [ctx form reenv locals]
   (binding [*file* (::file reenv)
             *positioned-form-box* (atom nil) *expansion-box* (atom nil)
-            *macro-run-box* (atom nil) *jmemo* (or *jmemo* (jmemo))
-            *lazy-fn-analysis* false]
+            *macro-run-box* (atom nil) *jmemo* (or *jmemo* (jmemo))]
     (-> (analyze ctx form (update (dissoc reenv ::file ::line-base ::ret-nhint) :locals (fnil into #{}) locals))
         (with-ret-nhint (::ret-nhint reenv)) ; a def's name hint (with-def-ret-nhint)
         (assoc :fnsrc-ns (compile-ns ctx)))))
