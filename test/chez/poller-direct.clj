@@ -122,11 +122,16 @@
       ;; With persistent registration a round can also carry an edge nobody was
       ;; waiting for (epoll reports an edge for data its owner already read), so
       ;; those rounds are counted apart, and bounded on their own: they must stay
-      ;; a small share of the messages, not one per message.
+      ;; under one per two messages. What the bound catches is a registration
+      ;; that fires on every message (a write direction registered up front
+      ;; fires whenever the send buffer drains), about one per message. The
+      ;; share of epoll's edges for already-read data depends on how busy the
+      ;; machine is: about 4% on a quiet CI runner, 14.7% (590 of 4000) on a
+      ;; loaded one, which a tenth of the messages failed.
       (when (and kernel-backend? (> rounds (+ @parks idle slack)))
         (fail! "more than one poller round per wait: a registration is waking the poller"
                {:waits @parks :rounds rounds :idle-edges idle}))
-      (when (> idle (+ (quot msgs 10) slack))
+      (when (> idle (+ (quot msgs 2) slack))
         (fail! "edges nobody waited for are not rare: a registration fires for nothing"
                {:msgs msgs :idle-edges idle})))))
 
@@ -179,7 +184,20 @@
   (reset! progress :stale)
   (let [[x y] (pair)
         b (doto (ffi/alloc 1) (ffi/write :uint8 1))
-        timed #(a/<!! (a/io-thread (p/wait-ready x :read (p/deadline-ms 30))))]
+        ;; a timed wait the way a socket read makes one: an early return means
+        ;; retry the syscall, and only EAGAIN waits again. (A fiber that has not
+        ;; seen the fd's latest edge returns once, io_poller.clj persistent?.)
+        timed #(a/<!! (a/io-thread
+                       (let [rb (ffi/alloc 1)]
+                         (try
+                           (loop [tries 0]
+                             (let [r (p/wait-ready x :read (p/deadline-ms 30))
+                                   [n e] (n/c-recv x rb 1 0)]
+                               (cond (some? r) r
+                                     (not (and (neg? n) (n/eagain? e))) :ready
+                                     (< tries 3) (recur (inc tries))
+                                     :else :spinning)))
+                           (finally (ffi/free rb))))))]
     (when-not (= :timeout (timed)) (fail! "a timed wait did not time out"))
     ;; the same direction again, on the registration it left behind
     (let [r (park-fiber x :read)]
