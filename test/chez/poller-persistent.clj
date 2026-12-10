@@ -4,7 +4,7 @@
 ;;
 ;; An edge-triggered registration reports a change, not a state, so the cases pin
 ;; what that depends on. An edge that lands while nobody waits must be kept for the
-;; next wait (TOKEN), and spent once it is used. forget! must take the registration
+;; next wait (TOKEN), and a fiber that has seen it parks again. forget! must take the registration
 ;; away, so the next owner of the number starts clean (REUSE). Every waiter on a
 ;; direction hears an edge (SHARED). And a busy run must not lose a wakeup (SOAK).
 ;;
@@ -34,11 +34,16 @@
 (defn- fail! [what & detail]
   (throw (ex-info (str what) {:detail detail :table (p/debug-state)})))
 
+;; Both read under the poller's lock. commit-wait! publishes a waiter and then
+;; registers it in one critical section, so a lock-free read could see the
+;; waiter before its registration.
+(def ^:private pm @#'jolt.io-poller/pm)
+
 (defn- waiters [fd filt]
-  (or (get-in (p/debug-state) [:fds fd filt :waiters]) 0))
+  (locking pm (or (get-in (p/debug-state) [:fds fd filt :waiters]) 0)))
 
 ;; the registrations the kernel holds for fd, off the poller's own table
-(defn- registered [fd] (get-in @@#'jolt.io-poller/state [:registered fd] #{}))
+(defn- registered [fd] (locking pm (get-in @@#'jolt.io-poller/state [:registered fd] #{})))
 
 (defn- until-parked [fd filt k]
   (loop [i 0]
@@ -78,12 +83,18 @@
     ;; data arrives while nobody waits: the edge has to be kept
     (send1! y)
     (Thread/sleep 100)
-    (when-not (nil? (timed-wait x 2000))
-      (fail! "a wait after an edge nobody heard did not return at once"))
-    ;; the token is spent: drained again, the next wait parks and times out
-    (drain! x)
-    (when-not (= :timeout (timed-wait x 50))
-      (fail! "a spent token ended a second wait"))
+    ;; one fiber: the wait after the edge returns at once, and once that fiber
+    ;; has seen the edge, drained again, its next wait parks and times out. (A
+    ;; fiber that never waited on the fd may return once more: it reads count 0.)
+    (let [[first-wait second-wait]
+          (a/<!! (a/io-thread
+                  (let [w1 (p/wait-ready x :read (p/deadline-ms 2000))]
+                    (drain! x)
+                    [w1 (p/wait-ready x :read (p/deadline-ms 50))])))]
+      (when-not (nil? first-wait)
+        (fail! "a wait after an edge nobody heard did not return at once"))
+      (when-not (= :timeout second-wait)
+        (fail! "an edge already seen ended a second wait")))
     (close-pair x y)))
 
 ;; ---- REUSE: forget! drops the registration and the number starts clean -------
@@ -113,6 +124,45 @@
     (until-parked x :read 2)
     (send1! y)
     (when-not (and (woke? r1) (woke? r2)) (fail! "an edge woke only one of two waiters"))
+    (close-pair x y)))
+
+;; ---- LATE: an edge that woke another waiter still ends a wait whose syscall
+;; came before it. B's recv answers EAGAIN, then A parks and the edge wakes A;
+;; only now does B commit its wait. B must not park: nothing else will come.
+;; (The two-readers-at-EOF hang in socket-test: A read the FIN and finished, B
+;; parked behind it forever.) B first sits through one shared edge, so what it
+;; relies on is the edge it saw, not a fresh fiber's first wait.
+(defn- case-late []
+  (reset! progress :late)
+  (let [[x y] (pair)
+        a-woke (promise) a-go (promise) eagain (promise) b-go (promise)
+        ;; A and B each one fiber, so each has seen the first edge
+        a (a/io-thread
+           (p/wait-ready x :read)
+           (deliver a-woke true)
+           @a-go
+           (p/wait-ready x :read)
+           :woke)
+        b (a/io-thread
+           (p/wait-ready x :read)
+           (drain! x)
+           (let [buf (ffi/alloc 1)
+                 [r e] (try (n/c-recv x buf 1 0) (finally (ffi/free buf)))]
+             (deliver eagain (and (neg? r) (n/eagain? e))))
+           @b-go
+           (or (p/wait-ready x :read (p/deadline-ms 2000)) :returned))]
+    (until-parked x :read 2)
+    (send1! y)
+    (when-not (deref a-woke wake-ms false) (fail! "the shared edge did not wake A"))
+    (when-not (deref eagain wake-ms false) (fail! "B's recv did not answer EAGAIN"))
+    (deliver a-go true)
+    (until-parked x :read 1)
+    (send1! y)
+    (when-not (woke? a) (fail! "the edge did not wake A"))
+    (deliver b-go true)
+    (let [r (first (a/alts!! [b (a/timeout wake-ms)]))]
+      (when-not (= :returned r)
+        (fail! "a wait whose syscall came before the edge parked" {:result r})))
     (close-pair x y)))
 
 ;; ---- SOAK: many pairs ping-ponging, no wakeup lost ---------------------------
@@ -147,6 +197,7 @@
                                (case-token)
                                (case-reuse)
                                (case-shared)
+                               (case-late)
                                (case-soak))
                              :ok
                              (catch Throwable t

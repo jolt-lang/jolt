@@ -184,6 +184,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Two fibers reading one socket could hang at EOF.** With the persistent
+  edge-triggered poller, a fiber whose read answered EAGAIN just before the
+  last edge arrived could park after that edge had already woken the other
+  reader, and nothing would wake it again. The poller now counts each fd's
+  edges and remembers the count each fiber last saw, so a wait that missed an
+  edge retries instead of parking.
 - **`ProcessHandle.descendants` lists processes on Windows.** It answered
   none there. It now reads parents from a Toolhelp snapshot and, as the JVM
   does, skips a process that started before its listed parent, whose pid was
