@@ -122,11 +122,16 @@
       ;; With persistent registration a round can also carry an edge nobody was
       ;; waiting for (epoll reports an edge for data its owner already read), so
       ;; those rounds are counted apart, and bounded on their own: they must stay
-      ;; a small share of the messages, not one per message.
+      ;; under one per two messages. What the bound catches is a registration
+      ;; that fires on every message (a write direction registered up front
+      ;; fires whenever the send buffer drains), about one per message. The
+      ;; share of epoll's edges for already-read data depends on how busy the
+      ;; machine is: about 4% on a quiet CI runner, 14.7% (590 of 4000) on a
+      ;; loaded one, which a tenth of the messages failed.
       (when (and kernel-backend? (> rounds (+ @parks idle slack)))
         (fail! "more than one poller round per wait: a registration is waking the poller"
                {:waits @parks :rounds rounds :idle-edges idle}))
-      (when (> idle (+ (quot msgs 10) slack))
+      (when (> idle (+ (quot msgs 2) slack))
         (fail! "edges nobody waited for are not rare: a registration fires for nothing"
                {:msgs msgs :idle-edges idle})))))
 
