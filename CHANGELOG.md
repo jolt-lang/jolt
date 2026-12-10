@@ -15,9 +15,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   whose `startInstant`, `command`, `arguments`, `commandLine`, `user` and
   `totalCpuDuration` are each an `Optional`, empty when the OS won't say. The
   start instant has the JVM's millisecond resolution, where `ps` gives whole
-  seconds. Read from libproc and `sysctl` on macOS and from `/proc` on Linux;
-  other hosts answer empty. Handles from `Process.toHandle` get the same
-  methods.
+  seconds. Read from libproc and `sysctl` on macOS, from `/proc` on Linux,
+  and on Windows from a Toolhelp snapshot, `GetProcessTimes`,
+  `QueryFullProcessImageNameW` and the process token, where `user` is
+  `DOMAIN\name` and, as on the JVM, `arguments` and `commandLine` are empty.
+  Handles from `Process.toHandle` get the same methods.
 
 - **`java.util.HexFormat`.** `of`, `ofDelimiter`, the `with*` builders and
   their accessors, `formatHex` (whole array, a range, or into an Appendable),
@@ -167,6 +169,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   measures these shapes.
 
 ### Fixed
+
+- **`ProcessHandle.descendants` lists processes on Windows.** It answered
+  none there. It now reads parents from a Toolhelp snapshot and, as the JVM
+  does, skips a process that started before its listed parent, whose pid was
+  reused.
 
 - **Threads draw their own `rand` streams.** A thread started after its parent
   had called `rand`, `rand-int` or `Math/random` inherited the parent's

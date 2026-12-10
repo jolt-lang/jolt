@@ -2921,6 +2921,7 @@
                     ((eq? (sa-os-family) 'linux)
                      (let ((tbl (proc-linux-ppid-map)))
                        (lambda (p) (hashtable-ref tbl p '()))))
+                    (proc-win? (proc-win-children-map))
                     (else (lambda (p) '()))))
         (seen (make-eqv-hashtable)))
     (let walk ((frontier (kids pid)) (acc '()))
@@ -3199,17 +3200,181 @@
                 (quotient (* 1000000000 (+ (fld 14) (fld 15))) tck)
                 cmd args)))))
 
+;; Windows (ProcessHandleImpl_windows.c): a pid's times and image come from a
+;; handle opened for PROCESS_QUERY_LIMITED_INFORMATION, which any user's
+;; process grants; the user needs PROCESS_QUERY_INFORMATION's token, so another
+;; user's process answers its times and command but not its user. There is no
+;; parent pid on the handle: it is the th32ParentProcessID of a Toolhelp
+;; snapshot, which Windows does not clear when the parent exits, so a parent
+;; that started after the child is a reused pid and no parent (parent0's check).
+;; The JVM reads no arguments on Windows, so arguments and commandLine are empty.
+(define-win32-proc proc-win-toolhelp-snapshot
+  "kernel32.dll" "CreateToolhelp32Snapshot" (unsigned-32 unsigned-32) void*)
+(define-win32-proc proc-win-process32-first
+  "kernel32.dll" "Process32FirstW" (void* void*) int)
+(define-win32-proc proc-win-process32-next
+  "kernel32.dll" "Process32NextW" (void* void*) int)
+(define-win32-proc proc-win-get-process-times
+  "kernel32.dll" "GetProcessTimes" (void* void* void* void* void*) int)
+(define-win32-proc proc-win-query-image-name
+  "kernel32.dll" "QueryFullProcessImageNameW" (void* unsigned-32 u8* u8*) int)
+(define-win32-proc proc-win-open-process-token
+  "advapi32.dll" "OpenProcessToken" (void* unsigned-32 u8*) int)
+(define-win32-proc proc-win-get-token-information
+  "advapi32.dll" "GetTokenInformation" (void* int void* unsigned-32 u8*) int)
+(define proc-win-TH32CS-SNAPPROCESS 2)
+(define proc-win-TOKEN-QUERY 8)
+(define proc-win-TokenUser 1)
+(define proc-win-PROCESS-QUERY-INFORMATION #x0400)
+;; FILETIME is 100ns ticks since 1601-01-01; the epoch is 11644473600 s later
+(define proc-win-epoch-ticks 116444736000000000)
+
+;; PROCESSENTRY32W: DWORD dwSize, cntUsage, th32ProcessID; ULONG_PTR
+;; th32DefaultHeapID; DWORD th32ModuleID, cntThreads, th32ParentProcessID;
+;; LONG pcPriClassBase; DWORD dwFlags; WCHAR szExeFile[260] -- 568 bytes on
+;; x64 and arm64 (the heap id aligned to 16), 556 on x86.
+(define proc-win-pe-heap-off (if (eqv? proc-win-ptr-size 8) 16 12))
+(define proc-win-pe-ppid-off (+ proc-win-pe-heap-off proc-win-ptr-size 8))
+(define proc-win-pe-size
+  (let ((n (+ proc-win-pe-ppid-off 12 520)))
+    (* proc-win-ptr-size (quotient (+ n proc-win-ptr-size -1) proc-win-ptr-size))))
+
+;; every (pid . ppid) the system lists, or '() when nothing can be listed
+(define (proc-win-process-list)
+  (let ((snap (proc-win-toolhelp-snapshot)) (first (proc-win-process32-first))
+        (next (proc-win-process32-next)))
+    (if (not (and snap first next))
+        '()
+        (let ((h (snap proc-win-TH32CS-SNAPPROCESS 0)))
+          (if (not (proc-win-handle-ok? h))
+              '()
+              (let ((pe (sa-foreign-alloc proc-win-pe-size)))
+                (dynamic-wind
+                  (lambda () #f)
+                  (lambda ()
+                    (sa-foreign-set! 'unsigned-32 pe 0 proc-win-pe-size)
+                    (let loop ((ok (first h pe)) (acc '()))
+                      (if (= ok 0)
+                          acc
+                          (loop (next h pe)
+                                (cons (cons (sa-foreign-ref 'unsigned-32 pe 8)
+                                            (sa-foreign-ref 'unsigned-32 pe proc-win-pe-ppid-off))
+                                      acc)))))
+                  (lambda () (sa-foreign-free pe) ((proc-win-close-handle) h)))))))))
+
+;; GetProcessTimes on an open handle -> (values start-ms cpu-nanos), each #f
+;; when unknown
+(define (proc-win-times h)
+  (let ((gt (proc-win-get-process-times)) (ft (sa-foreign-alloc 32)))
+    (dynamic-wind
+      (lambda () #f)
+      (lambda ()
+        (if (and gt (not (= 0 (gt h ft (+ ft 8) (+ ft 16) (+ ft 24)))))
+            (let ((created (sa-foreign-ref 'unsigned-64 ft 0)))
+              (values (and (> created proc-win-epoch-ticks)
+                           (quotient (- created proc-win-epoch-ticks) 10000))
+                      (* 100 (+ (sa-foreign-ref 'unsigned-64 ft 16)
+                                (sa-foreign-ref 'unsigned-64 ft 24)))))
+            (values #f #f)))
+      (lambda () (sa-foreign-free ft)))))
+
+;; a pid's start in ms, or #f when it cannot be opened
+(define (proc-win-start-ms pid)
+  (proc-win-with-pid-handle pid proc-win-PROCESS-QUERY-LIMITED-INFORMATION
+    (lambda (hs) (let-values (((start cpu) (proc-win-times (car hs)))) start))))
+
+(define (proc-win-image-name h)
+  (let ((q (proc-win-query-image-name)) (buf (make-bytevector 2048 0)) (len (make-bytevector 4 0)))
+    (bytevector-u32-set! len 0 1024 (endianness little))
+    (and q (not (= 0 (q h 0 buf len)))
+         (win32-wide-bv->string buf (bytevector-u32-ref len 0 (endianness little))))))
+
+;; DOMAIN\name of the process's token user, as procToUser builds it. The
+;; TOKEN_USER goes in foreign memory: its first field points at the SID inside
+;; that same buffer, which a bytevector could move away from.
+(define (proc-win-user pid)
+  (let ((opt (proc-win-open-process-token)) (gti (proc-win-get-token-information))
+        (look (win32-lookup-account-sid-w)))
+    (and opt gti look
+         (proc-win-with-pid-handle pid proc-win-PROCESS-QUERY-INFORMATION
+           (lambda (hs)
+             (let ((tokp (make-bytevector 8 0)))
+               (and (not (= 0 (opt (car hs) proc-win-TOKEN-QUERY tokp)))
+                    (let ((tok (proc-win-bv-ptr tokp)) (tu (sa-foreign-alloc 512)))
+                      (dynamic-wind
+                        (lambda () #f)
+                        (lambda ()
+                          (and (not (= 0 (gti tok proc-win-TokenUser tu 512 (make-bytevector 4 0))))
+                               (proc-win-sid-name look (sa-foreign-ref 'uptr tu 0))))
+                        (lambda () (sa-foreign-free tu) ((proc-win-close-handle) tok)))))))))))
+(define (proc-win-bv-ptr bv)
+  (if (= proc-win-ptr-size 8)
+      (bytevector-u64-ref bv 0 (endianness little))
+      (bytevector-u32-ref bv 0 (endianness little))))
+(define (proc-win-sid-name look sid)
+  (let ((name (make-bytevector 1024 0)) (nlen (make-bytevector 4 0))
+        (dom (make-bytevector 1024 0)) (dlen (make-bytevector 4 0))
+        (use (make-bytevector 4 0)))
+    (bytevector-u32-set! nlen 0 512 (endianness little))
+    (bytevector-u32-set! dlen 0 512 (endianness little))
+    (and (not (= 0 (look 0 sid name nlen dom dlen use)))
+         (let ((d (win32-wide-bv->string dom 512)) (u (win32-wide-bv->string name 512)))
+           (if (string=? d "") u (string-append d "\\" u))))))
+
+;; #(ppid user start-ms cpu-nanos command args) for a running pid, ppid and args
+;; #f (parent reads the snapshot itself); #f when the pid cannot be opened or
+;; has exited, as a reaped pid answers on the other hosts
+(define (proc-info-windows pid)
+  (let ((w (proc-win-wait-single)))
+    (and w
+         (proc-win-with-pid-handle pid
+           (bitwise-ior proc-win-PROCESS-QUERY-LIMITED-INFORMATION proc-win-SYNCHRONIZE-ACCESS)
+           (lambda (hs)
+             (let ((h (car hs)))
+               (and (not (= (w h 0) proc-win-WAIT-OBJECT-0))
+                    (let-values (((start cpu) (proc-win-times h)))
+                      (vector #f (proc-win-user pid) start cpu (proc-win-image-name h) #f)))))))))
+
+;; the parent pid from a snapshot, or #f: the entry's ppid, unless that process
+;; started after this one (a reused pid)
+(define (proc-win-ppid pid)
+  (let ((e (assv pid (proc-win-process-list))))
+    (and e (> (cdr e) 0)
+         (let ((ps (proc-win-start-ms (cdr e))) (cs (proc-win-start-ms pid)))
+           (and (not (and ps cs (> ps cs))) (cdr e))))))
+
+;; children by parent from one snapshot, dropping a child that started before
+;; its listed parent (that parent's pid was reused)
+(define (proc-win-children-map)
+  (let ((tbl (make-eqv-hashtable)) (starts (make-eqv-hashtable)))
+    (define (start p)
+      (let ((v (hashtable-ref starts p 'none)))
+        (if (eq? v 'none)
+            (let ((s (proc-win-start-ms p))) (hashtable-set! starts p s) s)
+            v)))
+    (for-each
+      (lambda (e)
+        (let ((pid (car e)) (pp (cdr e)))
+          (when (and (> pp 0) (not (= pid pp)))
+            (hashtable-set! tbl pp (cons pid (hashtable-ref tbl pp '()))))))
+      (proc-win-process-list))
+    (lambda (p)
+      (let ((ps (start p)))
+        (filter (lambda (c) (let ((cs (start c))) (not (and ps cs (< cs ps)))))
+                (hashtable-ref tbl p '()))))))
 (define (proc-os-info pid)
   (and (> pid 0)
        (cond (proc-pidinfo (proc-info-darwin pid))
              ((eq? (sa-os-family) 'linux) (proc-info-linux pid))
+             (proc-win? (proc-info-windows pid))
              (else #f))))
 
 ;; ProcessHandle.parent: empty when the ppid is unknown or 0, or names nothing
 ;; alive (the JVM's get(ppid)). A pid that is gone has no ppid to read.
 (define (proc-handle-parent pid)
-  (let* ((r (proc-os-info pid))
-         (pp (and r (vector-ref r 0))))
+  (let ((pp (if proc-win?
+                (and (> pid 0) (proc-win-ppid pid))
+                (let ((r (proc-os-info pid))) (and r (vector-ref r 0))))))
     (if (and (fixnum? pp) (> pp 0) (proc-pid-alive? pp))
         (jt-optional #t (make-proc-handle pp))
         jt-optional-empty)))
@@ -3220,8 +3385,11 @@
   (let ((r (proc-os-info pid)))
     (make-jhost "process-handle-info"
       (if r
+          ;; a uid on POSIX, already the account name on Windows
           (vector (let ((uid (vector-ref r 1)))
-                    (and uid (or (nio-uid->name uid) (number->string uid))))
+                    (cond ((string? uid) uid)
+                          (uid (or (nio-uid->name uid) (number->string uid)))
+                          (else #f)))
                   (vector-ref r 4) (vector-ref r 5) (vector-ref r 2) (vector-ref r 3))
           (vector #f #f #f #f #f)))))
 (define (proc-info-field self i) (vector-ref (jhost-state self) i))
