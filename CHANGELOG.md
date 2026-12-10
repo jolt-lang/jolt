@@ -136,7 +136,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   chain and `getNextException` reads it back, as on the JDK. `getNextException`
   always answered nil and `setNextException` was missing, so code that walks a
   driver error's chain (a lost connection with the lock error behind it) saw
-  only the first link.
+  only the first link. An argument that is not a `SQLException` is refused
+  with the JVM's `ClassCastException`.
+
+- **A checkcast message names the class's real JDK module.** Every `java.*`
+  class was said to be in `java.base`; `java.sql.SQLException` is in module
+  `java.sql` of loader `'platform'`, `java.util.logging` classes in
+  `java.logging`, and so on.
 
 - **`defmacro` returns its var, `require :verbose` writes what the JVM writes,
   and a future's `pop-thread-bindings` without a push throws** (#2173).
