@@ -563,6 +563,7 @@
 ;; No engine timer per thread to drive a sampler from, so this tier degrades:
 ;; jolt.profile reports sampling as unsupported.
 (define (sa-stack-walk k cap proc) #f)
+(define (sa-continuation-frame-names) (quote ()))
 (define (sa-frame-source-pair frame) #f)
 (define (sa-frame-inspector frame) #f)
 (define (sa-code-name code) #f)

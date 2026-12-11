@@ -190,6 +190,7 @@ mvnhttp 3
 pmoverhead 3
 rettype 3
 stdlibfasl 3
+compilerback 3
 aotcachepathsmoke 2
 aotcachestarfilesmoke 2
 continuations 2

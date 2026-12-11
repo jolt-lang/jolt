@@ -539,8 +539,16 @@
                       (string-append "class " (jolt-class-name d)
                                      " cannot be cast to class clojure.lang.Symbol"))))))
 
+;; A namespace whose code is loaded on demand (the compiler's back half,
+;; compile-eval.ss jolt-ensure-compiler-back!) answers here once its unit loads:
+;; the hook loads it when NM is one of its namespaces and says whether it did.
+;; Only a miss pays for the hook, so a namespace that exists never reaches it.
+(define ns-lazy-unit-hook (lambda (nm) #f))
+(define (set-ns-lazy-unit-hook! f) (set! ns-lazy-unit-hook f))
 (define (ns-has-vars? nm)
-  (hashtable-ref ns-has-vars-set nm #f))
+  (or (hashtable-ref ns-has-vars-set nm #f)
+      (and (ns-lazy-unit-hook nm)
+           (hashtable-ref ns-has-vars-set nm #f))))
 
 ;; Does this NAME string denote a live namespace? Same rule find-ns uses (the
 ;; registry, or any var interned under the name), without the designator

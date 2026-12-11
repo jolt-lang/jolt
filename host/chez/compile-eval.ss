@@ -9,15 +9,130 @@
 ;;
 ;; Loaded after host-contract.ss + the compiler image.
 
+;; --- the compiler's back half, loaded on first compile (#2196) ---------------
+;; The image is two halves. The front (jolt.ir, jolt.analyzer.*, jolt.op-registry,
+;; jolt.passes.fold/numeric/types*, jolt.backend-scheme.names) is what evaluation
+;; needs: the analyzer makes IR, the checker vets it and Tier-0 (interp.ss) runs it. The back (the other
+;; passes and jolt.backend-scheme.*) only runs when something compiles: a Tier-0
+;; punt, a tier-up, a direct-linked or guarded form, an AOT or `jolt build`
+;; emit. It is about 60% of the image, so the jolt binary carries it as the fasl
+;; "lazy:compiler-back" in its embedded blob (build-jolt.ss) and loads it here on
+;; first use. A source boot (bin/jolt, the gates, the seed mint) loads the whole
+;; image, so the back is there from the start.
+;;
+;; Everything that reaches the back goes through jolt-ensure-compiler-back!:
+;; the compile entry points below, specialize.ss, a require / find-ns of one of
+;; its namespaces (ns.ss ns-has-vars?), `jolt build`. The setters the runtime calls
+;; to configure the emitter while it boots go through jolt-compiler-back-config!,
+;; which queues them until the back loads, and the few emitter flags evaluation
+;; reads (trace frames, source registration) have host mirrors, so a run that
+;; never compiles never loads the back. test/chez/compiler-back-test.sh checks
+;; both: an eval-only run leaves it unloaded, a compile loads it and works.
+;; The build that splits the image bakes the back's namespace names in as
+;; jolt-compiler-back-namespaces; everywhere else the image is whole.
+(define jolt-compiler-back-namespaces
+  (let ((v (sa-baked-global 'jolt-compiler-back-lazy-namespaces)))
+    (if (pair? v) v '())))
+(define jolt-compiler-back-state
+  (if (pair? jolt-compiler-back-namespaces) 'pending 'loaded))
+(define jolt-compiler-back-mu (make-mutex))
+(define jolt-compiler-back-queue '())   ; config thunks, newest first
+(define (jolt-compiler-back-loaded?)
+  (and (eq? jolt-compiler-back-state 'loaded) (begin (memory-order-acquire) #t)))
+(define (jolt-compiler-back-load-code!)
+  ;; Chez's fasl loader and io.ss's blob reader, both found by name: Gambit
+  ;; shares this file and never gets here (its state starts 'loaded)
+  (let* ((fetch (sa-baked-global 'jolt-embedded-fasl))
+         (bv (and (procedure? fetch) (fetch "lazy:compiler-back"))))
+    (unless bv
+      (error 'jolt "the compiler's back half (lazy:compiler-back) is not in this binary"))
+    (let ((dbg (getenv "JOLT_DEBUG_COMPILER_BACK")))
+      (when dbg
+        (display "jolt: loading the compiler back half\n" (current-error-port))
+        ;; =trace names who asked: the frames of the continuation, innermost first
+        (when (equal? dbg "trace")
+          (let ((frames (sa-baked-global 'sa-continuation-frame-names)))
+            (when (procedure? frames)
+              (for-each (lambda (n) (display "  " (current-error-port))
+                                    (display n (current-error-port))
+                                    (newline (current-error-port)))
+                        (frames)))))))
+    ((sa-baked-global 'load-compiled-from-port) (open-bytevector-input-port bv))
+    ;; its namespaces join the loaded set the way the boot's did (loader.ss)
+    (let ((mark (sa-baked-global 'ldr-mark-loaded!)))
+      (when (procedure? mark) (for-each mark jolt-compiler-back-namespaces)))))
+(define (jolt-ensure-compiler-back!)
+  (unless (jolt-compiler-back-loaded?)
+    ;; recursive: the back's own load may reach a trigger (a find-ns), which
+    ;; finds it 'loading on this thread and returns
+    (jolt-with-mutex jolt-compiler-back-mu
+      (when (eq? jolt-compiler-back-state 'pending)
+        (set! jolt-compiler-back-state 'loading)
+        (let ((ok #f))
+          (dynamic-wind
+            (lambda () #f)
+            (lambda ()
+              (jolt-compiler-back-load-code!)
+              (for-each (lambda (t) (t)) (reverse jolt-compiler-back-queue))
+              (set! jolt-compiler-back-queue '())
+              (set! ok #t))
+            (lambda ()
+              (if ok
+                  (begin (memory-order-release) (set! jolt-compiler-back-state 'loaded))
+                  (set! jolt-compiler-back-state 'pending)))))))))
+;; Run THUNK, which configures the back half, now if it is loaded and when it
+;; loads otherwise, in the order the calls were made.
+(define (jolt-compiler-back-config! thunk)
+  (if (jolt-compiler-back-loaded?)
+      (thunk)
+      (jolt-with-mutex jolt-compiler-back-mu
+        (if (eq? jolt-compiler-back-state 'loaded)
+            (thunk)
+            (set! jolt-compiler-back-queue (cons thunk jolt-compiler-back-queue))))))
+;; A procedure calling the back-half var NS/VAR, which it resolves on its first
+;; call, after loading the back.
+(define (compiler-back-fn ns var)
+  (let ((f #f))
+    (lambda args
+      (unless f
+        (jolt-ensure-compiler-back!)
+        (set! f (var-deref ns var)))
+      (apply f args))))
+;; Call the back-half setter NS/VAR with VAL, through the queue.
+(define (jolt-compiler-back-set! ns var val)
+  (jolt-compiler-back-config!
+    (lambda ()
+      (let ((f (var-deref ns var)))
+        (when (procedure? f) (f val))))))
+(def-var! "jolt.host" "compiler-back-loaded?" (lambda () (jolt-compiler-back-loaded?)))
+;; require / find-ns of a back namespace (ns.ss ns-has-vars?)
+(set-ns-lazy-unit-hook!
+  (lambda (nm)
+    (and (not (jolt-compiler-back-loaded?))
+         (member nm jolt-compiler-back-namespaces)
+         (begin (jolt-ensure-compiler-back!) (jolt-compiler-back-loaded?)))))
+;; The two emitter flags evaluation reads, mirrored on the host side while the
+;; back is not loaded (interp.ss t0-source-reg?, jolt-ce-trace-frames? below).
+;; Every setting made before it loads goes through these, so the mirror holds
+;; the value the queue will hand the back.
+(define jolt-ce-source-reg-mirror #f)
+(define jolt-ce-trace-frames-mirror #f)
+(define (jolt-ce-set-source-reg! on)
+  (set! jolt-ce-source-reg-mirror (and on #t))
+  (jolt-compiler-back-set! "jolt.backend-scheme" "set-source-reg!" on))
+(define (jolt-ce-set-trace-frames! on)
+  (set! jolt-ce-trace-frames-mirror (and on #t))
+  (jolt-compiler-back-set! "jolt.backend-scheme" "set-trace-frames!" on))
+
 (define jolt-ce-analyze (var-deref "jolt.analyzer" "analyze"))
-(define jolt-ce-emit (var-deref "jolt.backend-scheme" "emit-top-form"))
+(define jolt-ce-emit (compiler-back-fn "jolt.backend-scheme" "emit-top-form"))
 ;; jolt.passes/run-passes: const-fold every analyzed form, plus inline + type
 ;; inference when the unit opted into direct-linking (jolt build --opt). Off that
 ;; path it is a pure const-fold. Loaded from the compiler image (jolt.passes).
 ;; 2-arg run-passes makes its own fresh per-form inference context (this spine never
 ;; optimizes, so it's unused anyway); build/emit-image use the 3-arg form to share the
 ;; whole-program-seeded context across forms.
-(define jolt-ce-run-passes (var-deref "jolt.passes" "run-passes"))
+(define jolt-ce-run-passes (compiler-back-fn "jolt.passes" "run-passes"))
 ;; The compiler reads source as FORMS (set literals stay {:jolt/type :jolt/set},
 ;; which the analyzer lowers) — the raw reader, not clojure.core/read-string,
 ;; whose data conversion would turn those into real sets.
@@ -262,28 +377,25 @@
 ;; "unsupported stdlib fn (no core on Chez yet)" out-of-subset guard — that guard
 ;; is only for the bare -e subset with no prelude. Turn prelude mode on once, here,
 ;; so every analyze->emit on this spine sees the full core.
-((var-deref "jolt.backend-scheme" "set-prelude-mode!") #t)
+(jolt-compiler-back-set! "jolt.backend-scheme" "set-prelude-mode!" #t)
 ;; Cache resolved var cells per reference site in runtime-compiled code (the big
 ;; win for libraries / REPL code). emit-image.ss turns this back off so the seed
 ;; mint and AOT build stay byte-deterministic. Guarded: the flag is absent in an
 ;; older seed during the first re-mint pass.
-(let ((scv (var-deref "jolt.backend-scheme" "set-var-cache!")))
-  (when (procedure? scv) (scv #t)))
+(jolt-compiler-back-set! "jolt.backend-scheme" "set-var-cache!" #t)
 ;; Register each fn def's source, so an uncaught error's backtrace names frames
 ;; "ns/name (file:line)" the way an AOT build's does instead of falling back to
 ;; bare Chez procedure names. One hashtable insert per def at definition time, no
 ;; per-call cost — unlike the tail-frame history (JOLT_TRACE), which pays a push
 ;; per call and stays opt-in. emit-image.ss turns this back off for the seed mint,
 ;; whose emitted prelude must not carry this machine's absolute paths.
-(let ((ssr (var-deref "jolt.backend-scheme" "set-source-reg!")))
-  (when (procedure? ssr) (ssr #t)))
+(jolt-ce-set-source-reg! #t)
 ;; Compile a top-level fn def on its first call rather than as it loads (rt.ss
 ;; jolt-make-deferred-fn): the runtime pays only for the fns a run calls. The
 ;; emitter marks such a def only for a :chez target, so on Gambit, which shares
 ;; this file, nothing is marked and jolt-eval-top-form evaluates the form as it is.
 ;; emit-image.ss turns it back off for the seed mint.
-(let ((sdf (var-deref "jolt.backend-scheme" "set-defer-fns!")))
-  (when (procedure? sdf) (sdf #t)))
+(jolt-compiler-back-set! "jolt.backend-scheme" "set-defer-fns!" #t)
 ;; JOLT_TRACE is a falsey value (case-insensitive) — the single predicate both the
 ;; dev-mode enable and the whole-run enable consult, so "off" never accidentally
 ;; means "on". An empty / unset value is NOT falsey here — it carries no signal, so
@@ -308,8 +420,7 @@
 (def-var! "jolt.host" "set-trace-off!" (lambda () (jolt-trace-set-off!) jolt-nil))
 (define (jolt-enable-trace!)
   (unless (jolt-trace-off?)
-    (let ((stf (var-deref "jolt.backend-scheme" "set-trace-frames!")))
-      (when (procedure? stf) (stf #t)))
+    (jolt-ce-set-trace-frames! #t)
     (jolt-trace-enable!)))
 ;; Exposed so the REPL / nREPL entrypoints (jolt.main, jolt.nrepl) can turn tracing
 ;; on for REPL-driven development without the user setting JOLT_TRACE. Because the
@@ -348,9 +459,16 @@
 ;; two can never disagree about whether a form's text has markers. Resolved at
 ;; load time (the image is resident), read at eval time (the flag flips at
 ;; runtime via jolt-enable-trace! / emit-image).
-(define jolt-ce-trace-frames?-fn (var-deref "jolt.backend-scheme" "trace-frames?"))
+;; Until the back half loads, the flag is the last value set through
+;; jolt-ce-set-trace-frames! (the mirror); once it has, the emitter's own.
+(define jolt-ce-trace-frames?-fn #f)
 (define (jolt-ce-trace-frames?)
-  (and (procedure? jolt-ce-trace-frames?-fn) (jolt-ce-trace-frames?-fn)))
+  (if (jolt-compiler-back-loaded?)
+      (begin
+        (unless jolt-ce-trace-frames?-fn
+          (set! jolt-ce-trace-frames?-fn (var-deref "jolt.backend-scheme" "trace-frames?")))
+        (and (procedure? jolt-ce-trace-frames?-fn) (jolt-ce-trace-frames?-fn) #t))
+      jolt-ce-trace-frames-mirror))
 
 ;; One form's emitted text SCM as a datum: read from SCM, and when TRACED?
 ;; annotated with source objects under the marker table NAME. A function of its
@@ -508,6 +626,8 @@
 (define jolt-check-raise-fn #f)
 (define jolt-check-unit #f)
 (define (jolt-check-form node)
+  ;; jolt.passes.types is in the image's front half (build.ss
+  ;; bld-image-front-keep): every form evaluated is checked
   (unless jolt-check-form-fn
     (set! jolt-check-form-fn (var-deref "jolt.passes.types" "check-form"))
     (set! jolt-check-raise-fn (var-deref "jolt.passes.types" "raise-check-errors!"))
@@ -585,6 +705,7 @@
 (define jolt-ce-eval-sites-cell #f)
 (define (jolt-ce-emit-sited node)
   (unless jolt-ce-eval-sites-cell
+    (jolt-ensure-compiler-back!)
     (set! jolt-ce-eval-sites-cell
       (or (var-cell-lookup "jolt.backend-scheme" "*eval-sites?*") 'none)))
   (if (eq? jolt-ce-eval-sites-cell 'none)
@@ -725,6 +846,7 @@
 ;; tier-up is: the binding primitive is looked up, not referenced.
 (define (ce-def-init-emit ns def-name)
   (lambda (node)
+    (jolt-ensure-compiler-back!)
     (let ((with-bindings (sa-baked-global 'jolt-with-thread-bindings))
           (src-reg? ((var-deref "jolt.backend-scheme.session" "source-reg?"))))
       (with-bindings
@@ -780,6 +902,7 @@
           jolt-nil))))
 (define ce-kw-none (keyword #f "none"))
 (define (ce-compile-fn-form* form ns def-name reenv locals code-name owner)
+  (jolt-ensure-compiler-back!)
   (ce-with-fresh-emit-state
     (lambda () (ce-compile-fn-form/fresh form ns def-name reenv locals code-name owner))))
 (define (ce-compile-fn-form/fresh form ns def-name reenv locals code-name owner)
@@ -898,10 +1021,13 @@
 ;; cached only once found: a seed that predates them (a remint's first pass)
 ;; compiles as before.
 (define ce-in-emit-cell #f)
+;; While the back half is not loaded no compile is in progress, and the lookup
+;; is skipped: this runs for every form evaluated.
 (define (ce-in-emit-cell*)
   (or ce-in-emit-cell
-      (let ((c (var-cell-lookup "jolt.backend-scheme.session" "*in-emit?*")))
-        (and c (begin (set! ce-in-emit-cell c) c)))))
+      (and (jolt-compiler-back-loaded?)
+           (let ((c (var-cell-lookup "jolt.backend-scheme.session" "*in-emit?*")))
+             (and c (begin (set! ce-in-emit-cell c) c))))))
 (define ce-fresh-emit-fn #f)
 (define (ce-fresh-emit-fn*)
   (or ce-fresh-emit-fn
@@ -920,7 +1046,9 @@
         (thunk))))
 ;; THUNK with a compile marked in progress. The binding primitive is looked up,
 ;; as tier-up's is: Gambit has none, and there emit-top-form's own mark is all.
+;; A compile needs the back half, and loads it before it looks for the mark.
 (define (ce-marking-compile thunk)
+  (jolt-ensure-compiler-back!)
   (let ((c (ce-in-emit-cell*))
         (with-bindings (sa-baked-global 'jolt-with-thread-bindings)))
     (if (and c (procedure? with-bindings))
@@ -962,7 +1090,7 @@
 ;; invariant). The runtime spine's unit lives for the process, so the set of
 ;; direct-linked defs accumulates across forms the way a build's does across
 ;; namespaces.
-(define jolt-ce-current-unit (var-deref "jolt.backend-scheme" "current-unit"))
+(define jolt-ce-current-unit (compiler-back-fn "jolt.backend-scheme" "current-unit"))
 (define (jolt-direct-link-emit node ctx emit)
   (parameterize ((hc-form-direct-link #t))
     (emit (jolt-ce-run-passes node ctx (jolt-ce-current-unit)))))

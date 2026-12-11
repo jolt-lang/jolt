@@ -775,12 +775,12 @@
     (jolt-hash-map (jolt-keyword "direction")
                    (jolt-keyword (if (zstream-inflate? x) "inflate" "deflate")))))
 
-;; backend_scheme.clj's munge-name, exposed so the write side munges registered
-;; free names with EXACTLY the mapping the emitter used. Deref'd at dump time,
-;; when the compiler core is loaded; the stateimage gate pins agreement between
-;; this seam and the backend.
+;; The emitter's munge-name (jolt.backend-scheme.names, which backend_scheme.clj
+;; aliases), exposed so the write side munges registered free names with EXACTLY
+;; the mapping the emitter used. Deref'd at dump time; the stateimage gate pins
+;; agreement between this seam and the backend.
 (def-var! "jolt.host" "munge-name"
-  (lambda (s) (jolt-invoke1 (var-deref "jolt.backend-scheme" "munge-name") s)))
+  (lambda (s) (jolt-invoke1 (var-deref "jolt.backend-scheme.names" "munge-name") s)))
 
 (define (image-munge s) (jolt-invoke1 (var-deref "jolt.host" "munge-name") s))
 

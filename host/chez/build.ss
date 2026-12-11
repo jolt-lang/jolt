@@ -1086,6 +1086,100 @@
        (put-string out line) (put-string out "\n")
        (bld-segment-count! out (+ (string-length line) 1))))))
 
+;; --- the compiler image's back half (#2196) ----------------------------------
+;; The jolt binary inlines only the front of seed/image.ss: the namespaces
+;; evaluation needs (the analyzer and what Tier-0 calls). The back -- the other
+;; passes and the emitter -- goes to BLD-IMAGE-SPLIT-BACK, which build-jolt.ss
+;; compiles to the embedded fasl "lazy:compiler-back", and the binary loads it on
+;; its first compile (compile-eval.ss jolt-ensure-compiler-back!). #f, the
+;; default, inlines the whole image: an app build, the dev and gate boots.
+(define bld-image-split-back #f)
+;; Under the back's prefixes, the namespaces evaluation calls into all the same,
+;; each with its sub-namespaces: Tier-0's constant folding, numeric annotation
+;; and munging (interp.ss t0-const-fold-fn, t0-numeric-annotate-fn,
+;; t0-munge-name-fn), and the success-type checker every compiled form goes
+;; through, whose errors fail the form (compile-eval.ss jolt-check-run!).
+(define bld-image-front-keep
+  '("jolt.passes.fold" "jolt.passes.numeric" "jolt.backend-scheme.names"
+    "jolt.passes.types"))
+(define (bld-ns-under? prefix nm)
+  (let ((pn (string-length prefix)) (n (string-length nm)))
+    (or (string=? prefix nm)
+        (and (> n pn) (string=? (substring nm 0 pn) prefix)
+             (char=? (string-ref nm pn) #\.)))))
+(define (bld-image-back-ns? nm)
+  (and (not (exists (lambda (k) (bld-ns-under? k nm)) bld-image-front-keep))
+       (or (bld-ns-under? "jolt.passes" nm) (bld-ns-under? "jolt.backend-scheme" nm))))
+(define (bld-image-text-index hay needle)
+  (let ((hn (string-length hay)) (nn (string-length needle)))
+    (let loop ((i 0))
+      (cond ((> (+ i nn) hn) #f)
+            ((and (char=? (string-ref hay i) (string-ref needle 0))
+                  (string=? (substring hay i (+ i nn)) needle))
+             i)
+            (else (loop (+ i 1)))))))
+;; The namespace a top-level image form opens, or #f: each namespace's forms
+;; start with the (create-ns 'NAME) its ns form lowered to.
+(define bld-image-create-ns-mark
+  "(var-deref \"clojure.core\" \"create-ns\") (jolt-symbol #f \"")
+(define (bld-image-form-ns text)
+  (let ((i (bld-image-text-index text bld-image-create-ns-mark)))
+    (and i
+         (let* ((start (+ i (string-length bld-image-create-ns-mark)))
+                (end (let loop ((j start))
+                       (if (char=? (string-ref text j) #\") j (loop (+ j 1))))))
+           (substring text start end)))))
+;; Inline LINE's image front to OUT and write its back to bld-image-split-back,
+;; then bake the back's namespace names for compile-eval.ss. The front must not
+;; name the back: a reference would read a var the binary has not loaded, so the
+;; build stops on one instead of shipping it.
+(define (bld-emit-image-split! line out)
+  (let ((path (bld-load-path line))
+        (back (open-output-file bld-image-split-back 'replace))
+        (st (bld-make-form-state))
+        (cur #f) (form '()) (back-nses '()) (front-forms '()))
+    (for-each
+      (lambda (l)
+        (set! form (cons l form))
+        (when (bld-scan-line! st l)
+          (let* ((text (apply string-append (map (lambda (x) (string-append x "\n")) (reverse form))))
+                 (nm (bld-image-form-ns text)))
+            (set! form '())
+            (when nm (set! cur nm))
+            (if (and cur (bld-image-back-ns? cur))
+                (begin
+                  (unless (member cur back-nses) (set! back-nses (cons cur back-nses)))
+                  (put-string back text))
+                (begin
+                  (put-string out text)
+                  (bld-segment-count! out (string-length text))
+                  (bld-segment-break! out)
+                  (set! front-forms (cons text front-forms)))))))
+      (bld-file-lines path))
+    (close-port back)
+    (unless (and (null? form) (bld-form-state-clean? st))
+      (error 'jolt-build "lost track of top-level forms splitting" path))
+    (when (null? back-nses)
+      (error 'jolt-build "no compiler back half found in" path))
+    (for-each
+      (lambda (text)
+        (for-each
+          (lambda (nm)
+            (when (or (bld-image-text-index text (string-append "jv$" nm "/"))
+                      (bld-image-text-index text (string-append "\"" nm "\" \"")))
+              (error 'jolt-build
+                     (string-append "the image's front half names " nm
+                                    ", which the binary loads only on its first compile;"
+                                    " move what it uses into a front namespace or add the"
+                                    " namespace to bld-image-front-keep"))))
+          back-nses))
+      front-forms)
+    (let ((names (reverse back-nses)))
+      (put-string out "(define jolt-compiler-back-lazy-namespaces '(")
+      (for-each (lambda (nm) (put-string out (ei-str-lit nm)) (put-string out " ")) names)
+      (put-string out "))\n"))
+    (bld-segment-break! out)))
+
 ;; Inline the runtime manifest, dispatching on the manifest tags. core-strs (the
 ;; shaken clojure.core defs, or #f) replaces the 'prelude blob; drop-compiler? (a
 ;; closed AOT app that never compiles from source) omits 'image + 'interp +
@@ -1112,11 +1206,14 @@
                        (bld-inline-line (cdr (assq 'prelude bld-tagged-loads)) out 0)
                        #t)))
                 ((memq entry '(image interp compile-eval))
-                 (if drop-compiler?
-                     #f
-                     (begin
-                       (bld-inline-line (cdr (assq entry bld-tagged-loads)) out 0)
-                       #t)))
+                 (cond
+                   (drop-compiler? #f)
+                   ((and (eq? entry 'image) bld-image-split-back)
+                    (bld-emit-image-split! (cdr (assq entry bld-tagged-loads)) out)
+                    #t)
+                   (else
+                    (bld-inline-line (cdr (assq entry bld-tagged-loads)) out 0)
+                    #t)))
                 (else
                  (bld-inline-line entry out 0)
                  #t))))

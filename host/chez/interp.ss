@@ -211,20 +211,37 @@
   (and t0-ldr-build-aot-cache-param (t0-ldr-build-aot-cache-param) #t))
 
 (define t0-kw-gambit (keyword #f "gambit"))
-(define t0-backend-target-fn (var-deref "jolt.backend-scheme.session" "target"))
+;; Three answers come from the compiler's back half, which a jolt binary loads
+;; only when something compiles (compile-eval.ss jolt-ensure-compiler-back!).
+;; Evaluation must not load it to ask, so each is read from the back once it is
+;; there and otherwise is what the back would say before anyone configured it:
+;; the target is :chez (only the back's set-target! changes it), so no
+;; namespace but nil is a fnsrc system namespace; source registration is what
+;; the runtime asked for, which compile-eval.ss mirrors as it queues the setting.
+;; compile-eval.ss loads after this file, so its names are read inside lambdas.
+(define (t0-back-fn ns name)
+  (and (jolt-compiler-back-loaded?)
+       (let ((f (var-deref ns name))) (and (procedure? f) f))))
+(define t0-backend-target-fn #f)
 (define (t0-gambit-target?)
-  (and (procedure? t0-backend-target-fn)
+  (unless t0-backend-target-fn
+    (set! t0-backend-target-fn (t0-back-fn "jolt.backend-scheme.session" "target")))
+  (and t0-backend-target-fn
        (eq? (t0-backend-target-fn) t0-kw-gambit)))
 
 (define t0-const-fold-fn (var-deref "jolt.passes.fold" "const-fold"))
 (define t0-numeric-annotate-fn (var-deref "jolt.passes.numeric" "annotate"))
-(define t0-source-reg?-fn (var-deref "jolt.backend-scheme.session" "source-reg?"))
+(define t0-source-reg?-fn #f)
 (define t0-munge-name-fn (var-deref "jolt.backend-scheme.names" "munge-name"))
 (define t0-munge-chars-fn (var-deref "jolt.backend-scheme.names" "munge-chars"))
-(define t0-fnsrc-system-ns?-fn (var-deref "jolt.backend-scheme.fnsrc" "fnsrc-system-ns?"))
+(define t0-fnsrc-system-ns?-fn #f)
 
 (define (t0-source-reg?)
-  (and (procedure? t0-source-reg?-fn) (jolt-truthy? (t0-source-reg?-fn))))
+  (unless t0-source-reg?-fn
+    (set! t0-source-reg?-fn (t0-back-fn "jolt.backend-scheme.session" "source-reg?")))
+  (if t0-source-reg?-fn
+      (jolt-truthy? (t0-source-reg?-fn))
+      jolt-ce-source-reg-mirror))
 
 (define t0-munge-name-mu (make-mutex))
 (define t0-munge-name-cache (make-hashtable string-hash string=?))
@@ -258,8 +275,11 @@
       (if (procedure? t0-munge-chars-fn) (t0-munge-chars-fn s) s)))
 
 (define (t0-fnsrc-system-ns? ns)
-  (and (procedure? t0-fnsrc-system-ns?-fn)
-       (jolt-truthy? (t0-fnsrc-system-ns?-fn ns))))
+  (unless t0-fnsrc-system-ns?-fn
+    (set! t0-fnsrc-system-ns?-fn (t0-back-fn "jolt.backend-scheme.fnsrc" "fnsrc-system-ns?")))
+  (if t0-fnsrc-system-ns?-fn
+      (jolt-truthy? (t0-fnsrc-system-ns?-fn ns))
+      (jolt-nil? ns)))
 
 ;; Fast keyword lookup on IR pmap nodes (always pmap? + keyword-t?, default jolt-nil).
 ;; Bypasses jolt-get's case-lambda, pmap?, and keyword-t? checks on array-mode IR maps.

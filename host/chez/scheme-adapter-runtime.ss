@@ -918,6 +918,20 @@
               (loop (guard (e (#t #f)) (io 'link)) (fx+ n 1) (cons io acc))))
         '())))
 
+;; (sa-continuation-frame-names) -> list of strings
+;; The code names of the current continuation's frames, innermost first, at most
+;; 60; "?" for an unnamed one. A diagnostic for who called something in a
+;; release binary, which has no inspector information (compile-eval.ss
+;; JOLT_DEBUG_COMPILER_BACK=trace). Degradation: '() with no stack walk.
+(define (sa-continuation-frame-names)
+  (call/cc
+    (lambda (k)
+      (let ((acc '()))
+        (sa-stack-walk k 60
+          (lambda (code offset frame)
+            (set! acc (cons (or (guard (e (#t #f)) (#%$code-name code)) "?") acc))))
+        (reverse acc)))))
+
 ;; ---- stack sampling (capability: sample) -----------------------------------
 ;; (sa-stack-walk k cap proc) -> frames walked | #f
 ;; Calls (proc code offset frame) on each frame of continuation k, innermost
