@@ -1,8 +1,11 @@
 #!/bin/sh
 # aot-ir-cache smoke: verify single-file binary IR caching (.jirc) on Run 1
 # and immediate warm hits on Run 2, including invalidation, env/resource reads,
-# data readers, *file*/*source-path*, corrupt-file recovery, read-only cache,
-# refer-replacement warnings, :reload, and Tier-0 tier-up.
+# *file*, :reload, corrupt payload recovery, read-only cache, refer-replacement
+# warnings, Tier-0 tier-up, map mode/order and evaluation order across tier-up,
+# macro expansion replay across tier-up, legacy .t0/.so fallback, multi-variant
+# coexistence, :reenv user data round-trip, full-key mismatch safety, and
+# encoding-error fallback.
 set -e
 
 pass=0
@@ -89,26 +92,42 @@ else
   bad "(d) out=$out hit-ir=$(logged hit-ir) miss-ir=$(logged miss-ir)"
 fi
 
-# (e) Corrupt/truncated .jirc recovers cleanly and next run hits again
+# (e) Truncating a valid .jirc's payload passes header validation and triggers
+# corrupt-payload recovery ("corrupt ir-cache ... recompiling"), then hits again.
 f_jirc="$(find "$cache" -name '*ic.main*.jirc' | head -1)"
-printf 'JOLTIR01corrupt' > "$f_jirc"
+sz="$(wc -c < "$f_jirc" | tr -d ' ')"
+dd if="$f_jirc" of="$f_jirc.trunc" bs=1 count=$((sz - 1)) 2>/dev/null
+mv "$f_jirc.trunc" "$f_jirc"
 out="$(run_p1)"
-if [ "$out" = 66 ] && grep -q "corrupt ir-cache\|miss-ir ic.main" "$tmp/log"; then
+if [ "$out" = 66 ] && grep -q "\[jolt.aot\] corrupt ir-cache for ic\.main, recompiling" "$tmp/log"; then
   out2="$(run_p1)"
   if [ "$out2" = 66 ] && [ "$(logged hit-ir)" = 4 ]; then
-    ok "(e) corrupt .jirc recovers cleanly and repopulates valid cache"
+    ok "(e) corrupt .jirc payload triggers recovery and repopulates valid cache"
   else
     bad "(e) second run after recovery: out2=$out2 hit-ir=$(logged hit-ir)"
   fi
 else
-  bad "(e) corrupt recovery failed: out=$out"
+  bad "(e) corrupt payload recovery failed: out=$out"
 fi
 
-# (f) *file* inside .jirc-cached namespace names its own file, not the requirer
+# (f) *file* preserved on .jirc hit and :reload bypasses cache
 out="$(cd "$tmp/p1" && JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$cache" JOLT_QUIET=1 \
        "$jolt" -e '(require (quote ic.main)) (println ic.main/my-file)' 2>"$tmp/log" || true)"
+rel="$(cd "$tmp/p1" && JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$cache" JOLT_DEBUG=1 JOLT_QUIET=1 \
+       "$jolt" -e '(require (quote ic.leaf)) (let [a (ic.leaf/add1 1)] (spit "src/ic/leaf.clj" "(ns ic.leaf)\n(defn add1 [x] (+ x 10))\n") (require (quote ic.leaf) :reload) (println a (ic.leaf/add1 1)))' 2>"$tmp/log" || true)"
+# Restore ic.leaf to (+ x 2) and re-warm cache so subsequent p1 cases see 66
+cat > "$tmp/p1/src/ic/leaf.clj" <<'EOF'
+(ns ic.leaf)
+(defn add1 [x] (+ x 2))
+EOF
+run_p1 >/dev/null
 case "$out" in
-  *ic/main.clj) ok "(f) *file* preserved on .jirc hit ($out)" ;;
+  *ic/main.clj)
+    if [ "$rel" = "3 11" ]; then
+      ok "(f) *file* preserved on .jirc hit ($out) and :reload picks up source edit"
+    else
+      bad "(f) :reload failed: rel='$rel'"
+    fi ;;
   *) bad "(f) wrong *file* on .jirc hit: '$out'" ;;
 esac
 
@@ -147,16 +166,25 @@ else
   bad "(g) o1=$o1 o2=$o2 o3=$o3 o4=$o4 h4=$h4 o5=$o5 h5=$h5"
 fi
 
-# (h) Read-only cache directory fails gracefully without error
-ro="$(mktemp -d)"
-chmod 555 "$ro"
-out="$(cd "$tmp/p1" && JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$ro" JOLT_QUIET=1 \
-       "$jolt" -e "$p1_expr" 2>"$tmp/log" || true)"
-chmod 755 "$ro"; rm -rf "$ro"
-if [ "$out" = 66 ]; then
-  ok "(h) read-only cache dir falls back cleanly (out=66)"
+# (h) Populated read-only cache hits existing .jirc entries; empty read-only falls back cleanly
+ro_pop="$(mktemp -d)"
+cp -R "$cache"/. "$ro_pop"/
+chmod -R a-w "$ro_pop"
+out_ro="$(cd "$tmp/p1" && JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$ro_pop" JOLT_DEBUG=1 JOLT_QUIET=1 \
+          "$jolt" -e "$p1_expr" 2>"$tmp/log" || true)"
+h_ro="$(logged hit-ir)"
+m_ro="$(logged miss-ir)"
+chmod -R u+w "$ro_pop"; rm -rf "$ro_pop"
+
+ro_empty="$(mktemp -d)"
+chmod 555 "$ro_empty"
+out_empty="$(cd "$tmp/p1" && JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$ro_empty" JOLT_QUIET=1 \
+             "$jolt" -e "$p1_expr" 2>"$tmp/log" || true)"
+chmod 755 "$ro_empty"; rm -rf "$ro_empty"
+if [ "$out_ro" = 66 ] && [ "$h_ro" = 4 ] && [ "$m_ro" = 0 ] && [ "$out_empty" = 66 ]; then
+  ok "(h) populated read-only cache hits 4/4 .jirc and empty read-only falls back cleanly"
 else
-  bad "(h) read-only cache failed: out='$out'"
+  bad "(h) out_ro='$out_ro' h_ro=$h_ro m_ro=$m_ro out_empty='$out_empty'"
 fi
 
 # (i) Refer-replacement warning replays on .jirc hit
@@ -178,13 +206,291 @@ else
   bad "(i) w1='$w1' w2='$w2'"
 fi
 
-# (j) Hot-function Tier-0 tier-up still works after loading from .jirc
-out="$(cd "$tmp/p1" && JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$cache" JOLT_QUIET=1 \
-       "$jolt" -e '(require (quote ic.main)) (println (reduce + (map (fn [_] (ic.main/run)) (range 3000))))' 2>"$tmp/log" || true)"
-if [ "$out" = 198000 ]; then
-  ok "(j) hot function loaded from .jirc executes & tiers up accurately (198000)"
+# (j) Hot-function Tier-0 tier-up actually fires after loading from .jirc
+out="$(cd "$tmp/p1" && JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$cache" JOLT_DEBUG=1 JOLT_QUIET=1 \
+       "$jolt" -e '(require (quote ic.main) (quote jolt.scheme))
+                   (let [t0 (jolt.scheme/eval-string "(cdr (assq (quote tiered-up) (jolt-tier0-stats)))")
+                         s  (reduce + (map (fn [_] (ic.main/run)) (range 3000)))
+                         t1 (jolt.scheme/eval-string "(cdr (assq (quote tiered-up) (jolt-tier0-stats)))")
+                         tf (jolt.scheme/eval-string "(cdr (assq (quote tier-failed) (jolt-tier0-stats)))")]
+                     (println s (> t1 t0) (= tf 0)))' 2>"$tmp/log" || true)"
+if [ "$out" = "198000 true true" ] && [ "$(logged hit-ir)" = 4 ]; then
+  ok "(j) hot function loaded from .jirc tiers up (sum=198000, tiered-up>0, tier-failed=0)"
 else
-  bad "(j) hot function failed: out='$out'"
+  bad "(j) hot function tier-up failed: out='$out' hit-ir=$(logged hit-ir)"
+fi
+
+# (k) Map mode/order and t0-live-consts identity preserved cold vs warm
+mkdir -p "$tmp/p4/src/mo"
+cat > "$tmp/p4/src/mo/core.clj" <<'EOF'
+(ns mo.core)
+(def m1 (quote {:k1 1 :k2 2 :k3 3 :k4 4 :k5 5 :k6 6 :k7 7 :k8 8 :k9 9 :k10 10 :k11 11}))
+(defmacro qhmap [] (list (quote quote) (hash-map 0 0 1 1 2 2)))
+(def m-hm (qhmap))
+(defn mk [x] {:k1 x :k2 2 :k3 3 :k4 4 :k5 5 :k6 6 :k7 7 :k8 8 :k9 9 :k10 10 :k11 11})
+(defn eval-ord-kw [acc]
+  {:k1 (swap! acc conj 1) :k2 (swap! acc conj 2) :k3 (swap! acc conj 3)
+   :k4 (swap! acc conj 4) :k5 (swap! acc conj 5) :k6 (swap! acc conj 6)
+   :k7 (swap! acc conj 7) :k8 (swap! acc conj 8) :k9 (swap! acc conj 9)})
+(defn eval-ord-str [acc]
+  {"s1" (swap! acc conj 1) "s2" (swap! acc conj 2) "s3" (swap! acc conj 3)
+   "s4" (swap! acc conj 4) "s5" (swap! acc conj 5) "s6" (swap! acc conj 6)
+   "s7" (swap! acc conj 7) "s8" (swap! acc conj 8) "s9" (swap! acc conj 9)})
+(defn live-lit [] {:a 1 :b 2})
+(defn live-q [] (quote (1 2 3)))
+EOF
+echo '{:paths ["src"]}' > "$tmp/p4/deps.edn"
+c4="$(mktemp -d)"
+p4_expr='(require (quote mo.core) (quote jolt.scheme))
+         (let [t0 (jolt.scheme/eval-string "(cdr (assq (quote tiered-up) (jolt-tier0-stats)))")
+               r0 (pr-str (mo.core/mk 0))
+               _  (dotimes [_ 2000] (mo.core/mk 1))
+               r1 (pr-str (mo.core/mk 0))
+               a1 (atom []) _ (mo.core/eval-ord-kw a1)
+               _  (dotimes [_ 2000] (mo.core/eval-ord-kw (atom [])))
+               a2 (atom []) _ (mo.core/eval-ord-kw a2)
+               s1 (atom []) _ (mo.core/eval-ord-str s1)
+               _  (dotimes [_ 2000] (mo.core/eval-ord-str (atom [])))
+               s2 (atom []) _ (mo.core/eval-ord-str s2)
+               v0 (mo.core/live-lit) _ (dotimes [_ 2000] (mo.core/live-lit)) v1 (mo.core/live-lit)
+               q0 (mo.core/live-q)   _ (dotimes [_ 2000] (mo.core/live-q))   q1 (mo.core/live-q)
+               t1 (jolt.scheme/eval-string "(cdr (assq (quote tiered-up) (jolt-tier0-stats)))")]
+           (println (pr-str mo.core/m1))
+           (println (pr-str mo.core/m-hm))
+           (println (= r0 r1) r1)
+           (println @a1 @a2)
+           (println @s1 @s2)
+           (println (identical? v0 v1) (identical? q0 q1) (> t1 t0)))'
+mo1="$(cd "$tmp/p4" && JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$c4" JOLT_DEBUG=1 JOLT_QUIET=1 "$jolt" -e "$p4_expr" 2>"$tmp/log" || true)"
+mo2="$(cd "$tmp/p4" && JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$c4" JOLT_DEBUG=1 JOLT_QUIET=1 "$jolt" -e "$p4_expr" 2>"$tmp/log" || true)"
+h_mo="$(grep -c '\[jolt.aot\] hit-ir mo\.core' "$tmp/log" || true)"
+rm -rf "$c4"
+expected_m1='{:k1 1, :k2 2, :k3 3, :k4 4, :k5 5, :k6 6, :k7 7, :k8 8, :k9 9, :k10 10, :k11 11}'
+if [ "$mo1" = "$mo2" ] && [ "$h_mo" = 1 ] \
+   && echo "$mo2" | grep -Fq "$expected_m1" \
+   && echo "$mo2" | grep -Fq "{0 0, 1 1, 2 2}" \
+   && echo "$mo2" | grep -Fq "true {:k1 0, :k2 2, :k3 3, :k4 4, :k5 5, :k6 6, :k7 7, :k8 8, :k9 9, :k10 10, :k11 11}" \
+   && echo "$mo2" | grep -Fq "[1 2 3 4 5 6 7 8 9] [1 2 3 4 5 6 7 8 9]" \
+   && echo "$mo2" | grep -Fq "true true true"; then
+  ok "(k) map mode/order, map-literal eval order, and live-const identity preserved cold vs warm across tier-up"
+else
+  bad "(k) map order/tier-up mismatch: h_mo=$h_mo mo1='$mo1' mo2='$mo2'"
+fi
+
+# (l) Non-IR-cacheable namespaces (FFI, quoted sorted-map, quoted record instance)
+# fall back to legacy .t0 -> .scm -> .so and reach a cache hit on Run 3.
+mkdir -p "$tmp/p5/src/fb"
+cat > "$tmp/p5/src/fb/ffins.clj" <<'EOF'
+(ns fb.ffins (:require [jolt.ffi :as ffi]))
+(ffi/defcfn c-abs "abs" [:int] :int)
+(defn run [] (c-abs -7))
+EOF
+cat > "$tmp/p5/src/fb/sm.clj" <<'EOF'
+(ns fb.sm)
+(defmacro qsm [] (list (quote quote) (sorted-map :b 2 :a 1)))
+(def m (qsm))
+(defn run [] (vec (keys m)))
+EOF
+cat > "$tmp/p5/src/fb/rec.clj" <<'EOF'
+(ns fb.rec)
+(defrecord Pt [x y])
+(defmacro qpt [] (list (quote quote) (->Pt 3 4)))
+(def p (qpt))
+(defn run [] (+ (:x p) (:y p)))
+EOF
+echo '{:paths ["src"]}' > "$tmp/p5/deps.edn"
+c5="$(mktemp -d)"
+p5_expr='(require (quote fb.ffins) (quote fb.sm) (quote fb.rec)) (println (fb.ffins/run) (fb.sm/run) (fb.rec/run))'
+run_p5() {
+  (cd "$tmp/p5" && JOLT_AOT_CACHE=1 JOLT_AOT_ASYNC=0 JOLT_CACHE_DIR="$c5" JOLT_DEBUG=1 JOLT_QUIET=1 \
+     "$jolt" -e "$p5_expr" 2>"$tmp/log") || true
+}
+fb1="$(run_p5)"
+fb2="$(run_p5)"
+fb3="$(run_p5)"
+h_fb3="$(grep -c '\[jolt.aot\] hit fb\.' "$tmp/log" || true)"
+rm -rf "$c5"
+if [ "$fb1" = "7 [:a :b] 7" ] && [ "$fb2" = "7 [:a :b] 7" ] && [ "$fb3" = "7 [:a :b] 7" ] && [ "$h_fb3" = 3 ]; then
+  ok "(l) FFI, sorted-map, and record-instance namespaces fall back to .so and hit 3/3 by Run 3"
+else
+  bad "(l) fallback failed: fb1='$fb1' fb2='$fb2' fb3='$fb3' h_fb3=$h_fb3"
+fi
+
+# (m) Macro side effects do not re-run at tier-up on a warm .jirc load
+mkdir -p "$tmp/p6/src/mx"
+cat > "$tmp/p6/src/mx/core.clj" <<'EOF'
+(ns mx.core)
+(def expand-count (atom 0))
+(defmacro inner [x]
+  (swap! expand-count inc)
+  (println "EXPAND-INNER" @expand-count)
+  (list (quote +) x 1))
+(defmacro outer [x]
+  (swap! expand-count inc)
+  (println "EXPAND-OUTER" @expand-count)
+  (list (quote inner) x))
+(defn hot [x] (outer x))
+EOF
+echo '{:paths ["src"]}' > "$tmp/p6/deps.edn"
+c6="$(mktemp -d)"
+p6_expr='(require (quote mx.core) (quote jolt.scheme))
+         (let [t0 (jolt.scheme/eval-string "(cdr (assq (quote tiered-up) (jolt-tier0-stats)))")
+               c0 @mx.core/expand-count
+               _  (dotimes [i 2000] (mx.core/hot i))
+               c1 @mx.core/expand-count
+               t1 (jolt.scheme/eval-string "(cdr (assq (quote tiered-up) (jolt-tier0-stats)))")]
+           (println :res c0 c1 (mx.core/hot 41) (> t1 t0)))'
+mx1="$(cd "$tmp/p6" && JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$c6" JOLT_DEBUG=1 JOLT_QUIET=1 "$jolt" -e "$p6_expr" 2>"$tmp/log" || true)"
+mx2="$(cd "$tmp/p6" && JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$c6" JOLT_DEBUG=1 JOLT_QUIET=1 "$jolt" -e "$p6_expr" 2>"$tmp/log" || true)"
+h_mx="$(grep -c '\[jolt.aot\] hit-ir mx\.core' "$tmp/log" || true)"
+rm -rf "$c6"
+if [ "$mx2" = ":res 0 0 42 true" ] && [ "$h_mx" = 1 ] \
+   && echo "$mx1" | grep -q "EXPAND-OUTER 1" \
+   && ! echo "$mx2" | grep -q "EXPAND-"; then
+  ok "(m) macro expansions replay from .jirc at tier-up without re-running macro side effects"
+else
+  bad "(m) macro tier-up re-ran: h_mx=$h_mx mx1='$mx1' mx2='$mx2'"
+fi
+
+# (n) Multi-variant coexistence: ct-state variant (PROBE) and res-ctx variant (shared lib)
+# both settle to hit-ir without overwriting primary or thrashing.
+mkdir -p "$tmp/p7/src/vr"
+cat > "$tmp/p7/src/vr/m.clj" <<'EOF'
+(ns vr.m)
+(defmacro maybe-def []
+  (when (= "two" (System/getenv "PROBE"))
+    (list (quote def) (quote extra) 2)))
+EOF
+cat > "$tmp/p7/src/vr/x.clj" <<'EOF'
+(ns vr.x (:require [vr.m :as m]))
+(m/maybe-def)
+(defn has-extra? [] (some? (ns-resolve (quote vr.x) (quote extra))))
+EOF
+echo '{:paths ["src"]}' > "$tmp/p7/deps.edn"
+c7="$(mktemp -d)"
+run_vr() {
+  (cd "$tmp/p7" && PROBE="$1" JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$c7" JOLT_DEBUG=1 JOLT_QUIET=1 \
+     "$jolt" -e '(require (quote vr.x)) (println (vr.x/has-extra?))' 2>"$tmp/log") || true
+}
+v1="$(run_vr one)"
+v2="$(run_vr two)"
+v3="$(run_vr one)"; hv3="$(grep -c '\[jolt.aot\] hit-ir vr\.x' "$tmp/log" || true)"
+v4="$(run_vr two)"; hv4="$(grep -c '\[jolt.aot\] hit-ir vr\.x' "$tmp/log" || true)"
+
+mkdir -p "$tmp/shlib/src/shlib" "$tmp/shA/src-a" "$tmp/shB/src-b"
+cat > "$tmp/shlib/src/shlib/core.clj" <<'EOF'
+(ns shlib.core (:require [clojure.java.io :as io]))
+(defmacro read-cfg [] (clojure.string/trim (slurp (io/resource "cfg.txt"))))
+(defn cfg-val [] (read-cfg))
+EOF
+echo "alpha" > "$tmp/shA/src-a/cfg.txt"
+echo "beta"  > "$tmp/shB/src-b/cfg.txt"
+printf '{:paths ["src-a" "%s/shlib/src"]}\n' "$tmp" > "$tmp/shA/deps.edn"
+printf '{:paths ["src-b" "%s/shlib/src"]}\n' "$tmp" > "$tmp/shB/deps.edn"
+run_sh() {
+  (cd "$tmp/$1" && JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$c7" JOLT_DEBUG=1 JOLT_QUIET=1 \
+     "$jolt" -e '(require (quote shlib.core)) (println (shlib.core/cfg-val))' 2>"$tmp/log") || true
+}
+s1="$(run_sh shA)"
+s2="$(run_sh shB)"
+s3="$(run_sh shA)"; hs3="$(grep -c '\[jolt.aot\] hit-ir shlib\.core' "$tmp/log" || true)"
+s4="$(run_sh shB)"; hs4="$(grep -c '\[jolt.aot\] hit-ir shlib\.core' "$tmp/log" || true)"
+rm -rf "$c7"
+if [ "$v1" = false ] && [ "$v2" = true ] && [ "$v3" = false ] && [ "$hv3" = 1 ] \
+   && [ "$v4" = true ] && [ "$hv4" = 1 ] \
+   && [ "$s1" = alpha ] && [ "$s2" = beta ] && [ "$s3" = alpha ] && [ "$hs3" = 1 ] \
+   && [ "$s4" = beta ] && [ "$hs4" = 1 ]; then
+  ok "(n) ct-state and res-ctx variants coexist and settle to hit-ir for both"
+else
+  bad "(n) variants thrashed: v=$v1/$v2/$v3($hv3)/$v4($hv4) s=$s1/$s2/$s3($hs3)/$s4($hs4)"
+fi
+
+# (o) User data maps containing :reenv / :op :fn keys round-trip untouched
+mkdir -p "$tmp/p8/src/re"
+cat > "$tmp/p8/src/re/core.clj" <<'EOF'
+(ns re.core)
+(def m1 (quote {:reenv {:jloop 1 :aot-eval 2 :x 3}}))
+(def m2 (quote {:op :fn :reenv {:jloop 1 :aot-eval 2 :x 3}}))
+EOF
+echo '{:paths ["src"]}' > "$tmp/p8/deps.edn"
+c8="$(mktemp -d)"
+re_expr='(require (quote re.core)) (println (pr-str re.core/m1) "|" (pr-str re.core/m2))'
+re1="$(cd "$tmp/p8" && JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$c8" JOLT_DEBUG=1 JOLT_QUIET=1 "$jolt" -e "$re_expr" 2>"$tmp/log" || true)"
+re2="$(cd "$tmp/p8" && JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$c8" JOLT_DEBUG=1 JOLT_QUIET=1 "$jolt" -e "$re_expr" 2>"$tmp/log" || true)"
+h_re="$(grep -c '\[jolt.aot\] hit-ir re\.core' "$tmp/log" || true)"
+rm -rf "$c8"
+expected_re='{:reenv {:jloop 1, :aot-eval 2, :x 3}} | {:op :fn, :reenv {:jloop 1, :aot-eval 2, :x 3}}'
+if [ "$re1" = "$expected_re" ] && [ "$re2" = "$expected_re" ] && [ "$h_re" = 1 ]; then
+  ok "(o) user data with :reenv keys round-trips untouched on .jirc hit"
+else
+  bad "(o) :reenv user data corrupted: h_re=$h_re re1='$re1' re2='$re2'"
+fi
+
+# (p) Full-key mismatch on primary .jirc is a plain miss (does not log corrupt or delete primary)
+mkdir -p "$tmp/p9/src/rc"
+cat > "$tmp/p9/src/rc/b.clj" <<'EOF'
+(ns rc.b)
+(defmacro pb [] (or (System/getenv "PROBE") "unset"))
+(defn v [] (pb))
+EOF
+cat > "$tmp/p9/src/rc/a.clj" <<'EOF'
+(ns rc.a)
+(when-let [src (System/getenv "SWAP_FROM")]
+  (let [dst (System/getenv "SWAP_TO")]
+    (java.nio.file.Files/copy
+      (.toPath (java.io.File. src))
+      (.toPath (java.io.File. dst))
+      (into-array java.nio.file.CopyOption [java.nio.file.StandardCopyOption/REPLACE_EXISTING]))))
+(require (quote rc.b))
+(defn go [] (rc.b/v))
+EOF
+echo '{:paths ["src"]}' > "$tmp/p9/deps.edn"
+c9a="$(mktemp -d)"
+c9b="$(mktemp -d)"
+(cd "$tmp/p9" && PROBE=one JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$c9a" JOLT_QUIET=1 "$jolt" -e '(require (quote rc.a)) (rc.a/go)' >/dev/null 2>&1) || true
+(cd "$tmp/p9" && PROBE=two JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$c9b" JOLT_QUIET=1 "$jolt" -e '(require (quote rc.b)) (rc.b/v)' >/dev/null 2>&1) || true
+rp1="$(find "$c9a" -name '*rc.b*.jirc' | head -1)"
+rp2="$(find "$c9b" -name '*rc.b*.jirc' | head -1)"
+rc_out="$(cd "$tmp/p9" && PROBE=one SWAP_FROM="$rp2" SWAP_TO="$rp1" JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$c9a" JOLT_DEBUG=1 JOLT_QUIET=1 \
+          "$jolt" -e '(require (quote rc.a)) (println (rc.a/go))' 2>"$tmp/log" || true)"
+if [ "$rc_out" = one ] && cmp -s "$rp1" "$rp2" \
+   && ! grep -q "corrupt ir-cache for rc\.b" "$tmp/log"; then
+  ok "(p) full-key mismatch on primary degrades to plain miss without deleting valid artifact"
+else
+  bad "(p) full-key mismatch deleted/corrupted primary: rc_out='$rc_out'"
+fi
+rm -rf "$c9a" "$c9b"
+
+# (q) Unrealized/throwing lazy-seq in dead branch degrades to ir-fallback without failing require
+mkdir -p "$tmp/p10/src/lz"
+cat > "$tmp/p10/src/lz/core.clj" <<'EOF'
+(ns lz.core)
+(defmacro dead-lazy []
+  (list (quote if) false (list (quote quote) (lazy-seq (throw (ex-info "lazy-boom" {})))) :ok))
+(defn run [] (dead-lazy))
+EOF
+echo '{:paths ["src"]}' > "$tmp/p10/deps.edn"
+c10="$(mktemp -d)"
+lz_out="$(cd "$tmp/p10" && JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$c10" JOLT_DEBUG=1 JOLT_QUIET=1 \
+          "$jolt" -e '(require (quote lz.core)) (println (lz.core/run))' 2>"$tmp/log" || true)"
+rm -rf "$c10"
+if [ "$lz_out" = ":ok" ] && grep -q '\[jolt.aot\] ir-fallback lz\.core' "$tmp/log"; then
+  ok "(q) encoding bail on unrealized lazy-seq degrades to ir-fallback without failing require"
+else
+  bad "(q) encoding bail failed: lz_out='$lz_out'"
+fi
+
+# (r) Decoded element counts exceeding remaining payload bytes fail cleanly before allocating
+cnt_out="$(JOLT_AOT_CACHE=0 JOLT_QUIET=1 "$jolt" -e '
+  (require (quote jolt.scheme))
+  (println (jolt.scheme/eval-string
+    "(and (not (jirc-decode-payload (u8-list->bytevector (list #xFF #xFF #xFF #xFF #x07 #x00)) 0 6))
+          (not (jirc-decode-payload (u8-list->bytevector (list #x00 #xFF #xFF #xFF #xFF #x07 #x00)) 0 7))
+          (not (jirc-decode-payload (u8-list->bytevector (list #x00 #x00 #xFF #xFF #xFF #xFF #x07 #x00)) 0 8)))"))' 2>"$tmp/log" || true)"
+if [ "$cnt_out" = "true" ]; then
+  ok "(r) oversized element counts in payload reject cleanly before vector allocation"
+else
+  bad "(r) oversized count check failed: cnt_out='$cnt_out'"
 fi
 
 echo "aot-ir-cache smoke: $pass passed, $fails failed"
