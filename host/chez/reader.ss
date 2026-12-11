@@ -1081,7 +1081,17 @@
            (string->number (substring nm 1 n)))
           (else 'bad))))
 (define (rdr-anon-set? f) (and (pmap? f) (eq? (jolt-get f rdr-kw-jolt-type) rdr-kw-jolt-set)))
+;; ArgReader registers a % when it reads one, wherever that is, so the scan
+;; walks what the reader keeps beside the form as well: the metadata of a
+;; collection or symbol (^{:k %} []) and the form inside a preserved #?.
+;; Discarded #_ forms are scanned by rdr-read-anon-fn.
+(define (rdr-anon-scan-meta f max-box rest-box)
+  (let ((m (jolt-meta f)))
+    (when (pmap? m)
+      (pmap-fold-fwd m (lambda (k v acc) (rdr-anon-scan v max-box rest-box) acc) #f))))
 (define (rdr-anon-scan f max-box rest-box)
+  (when (or (symbol-t? f) (pvec? f) (cseq? f) (pmap? f))
+    (rdr-anon-scan-meta f max-box rest-box))
   (cond
     ((symbol-t? f)
      (let ((idx (and (not (symbol-t-ns f)) (rdr-pct-index (symbol-t-name f)))))
@@ -1093,7 +1103,9 @@
     ((rdr-anon-set? f)
      (for-each (lambda (x) (rdr-anon-scan x max-box rest-box)) (seq->list (jolt-get f rdr-kw-value))))
     ((pmap? f)
-     (for-each (lambda (x) (rdr-anon-scan x max-box rest-box)) (or (rdr-map-order-ref f) '())))))
+     (for-each (lambda (x) (rdr-anon-scan x max-box rest-box)) (or (rdr-map-order-ref f) '())))
+    ((jolt-reader-conditional-record? f)
+     (rdr-anon-scan (jolt-reader-conditional-record-form f) max-box rest-box))))
 ;; rdr-anon-replace REBUILDS every collection it walks, and a rebuilt collection
 ;; is a fresh object — so all reader metadata on a nested literal was dropped.
 ;; #() therefore stripped ^meta from every vector/map/set in its body at any
@@ -1105,8 +1117,8 @@
 ;; to data for a value position; here the body is still code to be analyzed. A
 ;; pmap copy loses its rdr-map-order side-table entry (source key order for
 ;; left-to-right literal eval), so carry that too, the way the ^meta reader does.
-(define (rdr-anon-keep-meta src dst)
-  (let ((m (jolt-meta src)))
+(define (rdr-anon-keep-meta src dst slots rest-sym)
+  (let ((m (rdr-anon-replace-meta (jolt-meta src) slots rest-sym)))
     (if (jolt-nil? m)
         dst
         (let ((c (jolt-with-meta dst m)))
@@ -1114,25 +1126,47 @@
             (when order (rdr-map-order-set! c order)))
           c))))
 
+;; The metadata with its values replaced; the same map when none held a %.
+(define (rdr-anon-replace-meta m slots rest-sym)
+  (if (pmap? m)
+      (pmap-fold-fwd m (lambda (k v acc)
+                         (let ((v2 (rdr-anon-replace v slots rest-sym)))
+                           (if (eq? v2 v) acc (jolt-assoc1 acc k v2))))
+                     m)
+      m))
 (define (rdr-anon-replace f slots rest-sym)
   (cond
     ((symbol-t? f)
      (let ((idx (and (not (symbol-t-ns f)) (rdr-pct-index (symbol-t-name f)))))
-       (cond ((eq? idx 'rest) rest-sym) (idx (vector-ref slots (- idx 1))) (else f))))
+       (cond ((eq? idx 'rest) rest-sym)
+             (idx (vector-ref slots (- idx 1)))
+             (else
+              (let* ((m (symbol-t-meta f)) (m2 (rdr-anon-replace-meta m slots rest-sym)))
+                (if (eq? m m2) f (symbol-t-with-meta f m2)))))))
     ((pvec? f)
-     (rdr-anon-keep-meta f (apply jolt-vector (map (lambda (x) (rdr-anon-replace x slots rest-sym)) (seq->list f)))))
+     (rdr-anon-keep-meta f (apply jolt-vector (map (lambda (x) (rdr-anon-replace x slots rest-sym)) (seq->list f))) slots rest-sym))
     ((or (cseq? f) (empty-list-t? f))
-     (rdr-anon-keep-meta f (apply jolt-list (map (lambda (x) (rdr-anon-replace x slots rest-sym)) (seq->list f)))))
+     (rdr-anon-keep-meta f (apply jolt-list (map (lambda (x) (rdr-anon-replace x slots rest-sym)) (seq->list f))) slots rest-sym))
     ((rdr-anon-set? f)
-     (rdr-anon-keep-meta f (rdr-make-set (map (lambda (x) (rdr-anon-replace x slots rest-sym)) (seq->list (jolt-get f rdr-kw-value))))))
+     (rdr-anon-keep-meta f (rdr-make-set (map (lambda (x) (rdr-anon-replace x slots rest-sym)) (seq->list (jolt-get f rdr-kw-value)))) slots rest-sym))
     ((pmap? f)
      (let ((kv (rdr-map-order-ref f)))
-       (if kv (rdr-anon-keep-meta f (rdr-make-map (map (lambda (x) (rdr-anon-replace x slots rest-sym)) kv))) f)))
+       (if kv (rdr-anon-keep-meta f (rdr-make-map (map (lambda (x) (rdr-anon-replace x slots rest-sym)) kv)) slots rest-sym) f)))
+    ((jolt-reader-conditional-record? f)
+     (make-jolt-reader-conditional-record
+      (rdr-anon-replace (jolt-reader-conditional-record-form f) slots rest-sym)
+      (jolt-reader-conditional-record-splicing? f)))
     (else f)))
+;; The forms #_ discards inside the #() body being read, newest first, or #f
+;; outside one. A discarded % still counts, as on the JVM: #(vector %1 #_%&)
+;; takes any number of args.
+(define rdr-anon-discards (make-thread-parameter #f))
 (define (rdr-read-anon-fn s i end)       ; i at the '(' after '#'
-  (let-values (((form j) (rdr-read-form s i end)))
+  (let*-values (((discards) (box '()))
+                ((form j) (parameterize ((rdr-anon-discards discards)) (rdr-read-form s i end))))
     (let ((max-box (box 0)) (rest-box (box #f)))
       (rdr-anon-scan form max-box rest-box)
+      (for-each (lambda (d) (rdr-anon-scan d max-box rest-box)) (unbox discards))
       (when (eq? (unbox rest-box) 'bad)
         (rdr-error-class s i "java.lang.IllegalStateException" (keyword "read" "invalid-syntax")
                          "arg literal must be %, %& or %integer"))
@@ -1713,6 +1747,8 @@
           ;; :readers/:default pipeline; an unreadable one throws)
           (let ((cb (rdr-discard-cb)))
             (when cb (jolt-invoke cb d)))
+          (let ((ds (rdr-anon-discards)))
+            (when ds (set-box! ds (cons d (unbox ds)))))
           (rdr-read-form s j end)))
        ((char=? c #\!)                    ; #! shebang line comment — skip to EOL
         ;; a clojure-reader extension only; the edn gate above rejects it there
