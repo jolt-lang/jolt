@@ -1289,6 +1289,10 @@
                                         (jolt-eval-site-armed #f))
                            (ce-analyze-form form ns armed))))
             (let* ((saved5 (vector-ref frame 5))
+                   ;; the frame as analysis left it, which is what Tier-0 and then
+                   ;; the emit draw from: an IR cache unit carries it so a replay
+                   ;; names what this run named (loader.ss aot-replay-ir-units!)
+                   (frame0 (and (vector? (jolt-ir-capture)) (vector-copy frame)))
                    (thunk-or-punt
                     (parameterize ((jolt-name-frame frame)
                                    (hc-expansion-log xlog))
@@ -1311,7 +1315,7 @@
                     ;; Binary IR cache capture: record analyzed IR node directly (zero Scheme emit).
                     (when (and (vector? ircap) (not (vector-ref ircap 1)))
                       (vector-set! ircap 0
-                                   (cons (vector ns base armed (vector-ref frame 0) node
+                                   (cons (vector ns base armed frame0 node
                                                  (and (fx>? (hashtable-size xlog) 0) xlog))
                                          (vector-ref ircap 0))))
                     ;; the IR the thunk interprets carries absolute lines
@@ -1322,6 +1326,19 @@
           (let ((scm (parameterize ((hc-probe-expansions probe) (jolt-emit-line-base base))
                        (jolt-analyze-emit-form form ns))))
             (ce-run-emitted scm form ns outer base))))))
+
+;; The Scheme of a unit replayed from the IR cache, as the Tier-0 tee above emits
+;; it on a source load: from the analyzed NODE, under the unit's name FRAME (slot
+;; 5 back where Tier-0 found it) and line BASE. The analysis context holds only
+;; the namespace and its resolution memos, so a fresh one stands in for the one
+;; the node was analyzed under. The aot worker turns a namespace's .jirc into its
+;; .scm with this (loader.ss aot-replay-ir-units!).
+(define (ce-emit-replayed-unit node ns frame armed base)
+  (when armed (ce-form-site (ce-def-site node)))
+  (parameterize ((jolt-name-frame frame)
+                 (jolt-emit-line-base base)
+                 (jolt-eval-site-armed #f))
+    (ce-emit-node node (make-analyze-ctx ns) armed)))
 
 ;; Source string -> value (read one form, compile + eval on Chez, in the
 ;; top-level environment where rt.ss's runtime procedures live).

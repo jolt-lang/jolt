@@ -4,12 +4,16 @@
 # *file*, :reload, corrupt payload recovery, read-only cache, refer-replacement
 # warnings, Tier-0 tier-up, map mode/order and evaluation order across tier-up,
 # macro expansion replay across tier-up, legacy .t0/.so fallback, multi-variant
-# coexistence, :reenv user data round-trip, full-key mismatch safety, and
-# encoding-error fallback.
+# coexistence, :reenv user data round-trip, full-key mismatch safety,
+# encoding-error fallback, and the worker taking a hit .jirc to the .scm/.so the
+# legacy path publishes.
 set -e
 
 pass=0
 fails=0
+# A .jirc hit queues the namespace for the worker, which publishes its .so some
+# time later; every case but the last asserts on the .jirc path alone.
+JOLT_AOT_IR_UPGRADE=0; export JOLT_AOT_IR_UPGRADE
 root="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
 jolt="${JOLT_BIN:-$root/target/release/jolt}"
 cache="$(mktemp -d)"
@@ -492,6 +496,66 @@ if [ "$cnt_out" = "true" ]; then
 else
   bad "(r) oversized count check failed: cnt_out='$cnt_out'"
 fi
+
+# --- Project 10: a hit .jirc becomes a .so in the worker ----------------------
+mkdir -p "$tmp/p10/src/up"
+cat > "$tmp/p10/src/up/macros.clj" <<'EOF'
+(ns up.macros)
+(defmacro defadder [nm n] `(defn ~nm [x#] (let [y# (+ x# ~n)] y#)))
+EOF
+cat > "$tmp/p10/src/up/util.clj" <<'EOF'
+(ns up.util (:require [up.macros :refer [defadder]] [clojure.string :as str]))
+(defadder add3 3)
+(defrecord Pt [x y])
+(defprotocol Shown (show [this]))
+(extend-type Pt Shown (show [p] (str "pt:" (:x p) "," (:y p))))
+(def table {:k1 1 :k2 2 :k3 3 :k4 4 :k5 5 :k6 6 :k7 7 :k8 8 :k9 9 :k10 10 :k11 11})
+(defn label [s] (str/upper-case (str s #"a+b")))
+EOF
+cat > "$tmp/p10/src/up/main.clj" <<'EOF'
+(ns up.main (:require [up.util :as u]))
+(println "loading up.main")
+(def here *file*)
+(defn run []
+  (println (u/add3 39) (u/show (u/->Pt 1 2)) (keys u/table) (u/label "x")
+           (reduce + (map (fn [i] (u/add3 i)) (range 5000)))))
+EOF
+echo '{:paths ["src"]}' > "$tmp/p10/deps.edn"
+c10="$(mktemp -d)"; c10l="$(mktemp -d)"
+p10_expr='(require (quote up.main)) (up.main/run)'
+run_p10() {
+  (unset JOLT_AOT_IR_UPGRADE
+   cd "$tmp/p10" && JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$c10" JOLT_DEBUG=1 JOLT_QUIET=1 \
+     "$jolt" -e "$p10_expr" 2>"$tmp/log") || true
+}
+up_logged() { grep -c "\[jolt.aot\] $1 up\." "$tmp/log" || true; }
+up_cnt() { find "$c10" -name "*.$1" | wc -l | tr -d ' '; }
+u1="$(run_p10)"; u1_queued="$(up_logged queued-ir)"
+u2="$(run_p10)"; u2_hit_ir="$(up_logged hit-ir)"; u2_queued="$(up_logged queued-ir)"
+# the worker outlives the run: wait for it to publish and clean up after itself
+i=0
+while [ "$i" -lt 240 ]; do
+  if [ "$(up_cnt so)" = 3 ] && [ "$(up_cnt up)" = 0 ] && [ "$(up_cnt edn)" = 0 ]; then break; fi
+  sleep 0.5; i=$((i+1))
+done
+u_so="$(up_cnt so)"; u_scm="$(up_cnt scm)"; u_up="$(up_cnt up)"; u_nobg="$(up_cnt nobg)"
+u3="$(run_p10)"; u3_hit="$(up_logged hit)"; u3_hit_ir="$(up_logged hit-ir)"; u3_queued="$(up_logged queued-ir)"
+# the same project through the legacy path, publishing on its first miss
+(cd "$tmp/p10" && JOLT_AOT_CACHE=1 JOLT_AOT_IR_CACHE=0 JOLT_AOT_TWO_STAGE=0 JOLT_AOT_ASYNC=0 \
+   JOLT_CACHE_DIR="$c10l" JOLT_QUIET=1 "$jolt" -e "$p10_expr" >/dev/null 2>&1) || true
+scm_of() { find "$1" -name '*.scm' | sort | while read -r f; do echo "== $(basename "$f")"; cat "$f"; done; }
+scm_of "$c10" > "$tmp/scm.up"; scm_of "$c10l" > "$tmp/scm.legacy"
+if [ -n "$u1" ] && [ "$u1" = "$u2" ] && [ "$u1" = "$u3" ] \
+   && [ "$u1_queued" = 0 ] && [ "$u2_hit_ir" = 3 ] && [ "$u2_queued" = 3 ] \
+   && [ "$u_so" = 3 ] && [ "$u_scm" = 3 ] && [ "$u_up" = 0 ] && [ "$u_nobg" = 0 ] \
+   && [ "$u3_hit" = 3 ] && [ "$u3_hit_ir" = 0 ] && [ "$u3_queued" = 0 ] \
+   && [ -s "$tmp/scm.legacy" ] && cmp -s "$tmp/scm.up" "$tmp/scm.legacy"; then
+  ok "(s) a hit .jirc is taken to the legacy path's .scm and .so by the worker, and the next run hits the .so"
+else
+  bad "(s) out1='$u1' out2='$u2' out3='$u3' queued1=$u1_queued hit-ir2=$u2_hit_ir queued2=$u2_queued so=$u_so scm=$u_scm up=$u_up nobg=$u_nobg hit3=$u3_hit hit-ir3=$u3_hit_ir queued3=$u3_queued scm-same=$(cmp -s "$tmp/scm.up" "$tmp/scm.legacy" && echo yes || echo no)"
+  diff "$tmp/scm.up" "$tmp/scm.legacy" | head -20
+fi
+rm -rf "$c10" "$c10l"
 
 echo "aot-ir-cache smoke: $pass passed, $fails failed"
 [ "$fails" = 0 ]

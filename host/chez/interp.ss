@@ -1525,6 +1525,9 @@
     (cond ((not n) 1000)
           ((and (fixnum? n) (fx>? n 0)) n)
           (else #f))))
+;; The aot worker (loader.ss aot-compile-worker) loads namespaces only to emit
+;; them: no fn there runs hot, and a site that can never tier up keeps no source.
+(define (t0-disable-tierup!) (set! t0-tierup-threshold #f))
 ;; instances tracked per site for the swap; past this, older instances stay
 ;; interpreted (new ones still start compiled)
 (define t0-tierup-max-insts 64)

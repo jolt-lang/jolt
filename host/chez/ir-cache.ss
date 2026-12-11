@@ -15,7 +15,7 @@
 ;; or Chez compile-file on the critical path.
 
 (define jirc-magic-bv (string->utf8 "JOLTIR01"))
-(define jirc-format-version 2)
+(define jirc-format-version 3)
 (define jirc-header-len 36)
 
 ;; --- 64-bit dual-lane fixnum checksum (zero allocation) -----------------------
@@ -54,12 +54,6 @@
   (let ((pos (vector-ref w 1)))
     (bytevector-u8-set! (vector-ref w 0) pos b)
     (vector-set! w 1 (fx+ pos 1))))
-
-(define (jirc-w-u32! w n)
-  (jirc-w-ensure! w 4)
-  (let ((bv (vector-ref w 0)) (pos (vector-ref w 1)))
-    (bytevector-u32-set! bv pos (bitwise-and n #xFFFFFFFF) (endianness little))
-    (vector-set! w 1 (fx+ pos 4))))
 
 (define (jirc-w-u64! w n)
   (jirc-w-ensure! w 8)
@@ -163,11 +157,6 @@
   (let ((pos (jirc-r-need! r 1)))
     (vector-set! r 1 (fx+ pos 1))
     (bytevector-u8-ref (vector-ref r 0) pos)))
-
-(define (jirc-r-u32! r)
-  (let ((pos (jirc-r-need! r 4)))
-    (vector-set! r 1 (fx+ pos 4))
-    (bytevector-u32-ref (vector-ref r 0) pos (endianness little))))
 
 (define (jirc-r-u64! r)
   (let ((pos (jirc-r-need! r 8)))
@@ -420,10 +409,6 @@
 (define (jirc-manifest-res m)         (vector-ref m 4))
 (define (jirc-manifest-ct-state m)    (vector-ref m 5))
 (define (jirc-manifest-cti m)         (vector-ref m 6))
-(define (jirc-manifest-payload-off m) (vector-ref m 7))
-(define (jirc-manifest-payload-len m) (vector-ref m 8))
-(define (jirc-manifest-ph1 m)         (vector-ref m 9))
-(define (jirc-manifest-ph2 m)         (vector-ref m 10))
 
 (define (jirc-encode-manifest runtime-fp kind full-key deps res-ctx res ct-state cti)
   (let ((w (jirc-make-writer 512)))
@@ -539,6 +524,28 @@
                                  #f))))))))))))
 
 ;; --- payload encoder ---------------------------------------------------------
+;; A unit's name frame (converters.ss make-jolt-name-frame) as analysis left it:
+;; the eight counters a replay draws from, so Tier-0 and an emit of the replayed
+;; node mint the names the source load minted. Slots 1-5 are seeded near slot 0,
+;; so they are written as their distance from it. Slot 8, the owning thread, is
+;; the replaying thread's.
+(define (jirc-w-name-frame! w f)
+  (let ((s0 (vector-ref f 0)))
+    (jirc-w-svarint! w s0)
+    (do ((i 1 (fx+ i 1))) ((fx=? i 6))
+      (jirc-w-svarint! w (- (vector-ref f i) s0)))
+    (jirc-w-svarint! w (vector-ref f 6))
+    (jirc-w-svarint! w (vector-ref f 7))))
+(define (jirc-r-name-frame! r)
+  (let* ((f (make-jolt-name-frame 0))
+         (s0 (jirc-r-svarint! r)))
+    (vector-set! f 0 s0)
+    (do ((i 1 (fx+ i 1))) ((fx=? i 6))
+      (vector-set! f i (+ s0 (jirc-r-svarint! r))))
+    (vector-set! f 6 (jirc-r-svarint! r))
+    (vector-set! f 7 (jirc-r-svarint! r))
+    f))
+
 ;; Encodes (stamps, units) into a single bytevector with per-file interned
 ;; string, keyword, and symbol tables. Calls bail-k with #f if any value is
 ;; unserializable (e.g. opaque runtime host object, lazy/unrealized seq).
@@ -1070,14 +1077,13 @@
                           (jirc-w-u8! bw 1)
                           (jirc-w-varint! bw (intern-str! (vector-ref u 1))))
                         (begin
-                          ;; u = #(unit-ns line-base armed? name-base node xlog)
+                          ;; u = #(unit-ns line-base armed? name-frame node xlog)
                           (jirc-w-u8! bw 0)
                           (jirc-w-varint! bw (intern-str! (vector-ref u 0)))
                           (let ((lb (vector-ref u 1)))
                             (jirc-w-varint! bw (if (fixnum? lb) lb 0)))
                           (jirc-w-u8! bw (if (vector-ref u 2) 1 0))
-                          (let ((nb (vector-ref u 3)))
-                            (jirc-w-svarint! bw (if (integer? nb) nb 0)))
+                          (jirc-w-name-frame! bw (vector-ref u 3))
                           (enc-unit-ir! (vector-ref u 0)
                                         (vector-ref u 4)
                                         (and (fx>? (vector-length u) 5) (vector-ref u 5))))))
@@ -1369,7 +1375,7 @@
                                             (lb0 (jirc-r-varint! r))
                                             (lb (if (fx=? lb0 0) #f lb0))
                                             (armed (fx=? (jirc-r-u8! r) 1))
-                                            (nb (jirc-r-svarint! r))
+                                            (nb (jirc-r-name-frame! r))
                                             (shn (jirc-r-varint! r)))
                                        (jirc-r-check-count! r shn 1)
                                        (set! cur-shared (if (fx=? shn 0) #f (make-vector shn #!bwp)))
