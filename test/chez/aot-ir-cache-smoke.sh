@@ -557,5 +557,53 @@ else
 fi
 rm -rf "$c10" "$c10l"
 
+# (t) Object identity of repeated meta-less symbols and strings preserved across
+# source, .jirc replay, and upgraded .so (and upgraded .scm matches legacy)
+mkdir -p "$tmp/p11/src/id"
+cat > "$tmp/p11/src/id/core.clj" <<'EOF'
+(ns id.core)
+(defn same-sym? [] (let [a (quote foo) b (quote foo)] (identical? a b)))
+(defn same-str? [] (let [a "foo" b "foo"] (identical? a b)))
+(defn same-qstr? [] (let [x (quote ("foo" "foo"))] (identical? (first x) (second x))))
+(defmacro dup-sym [] (let [s (quote bar)] `(let [a# '~s b# '~s] (identical? a# b#))))
+(defn shared-sym? [] (dup-sym))
+(defmacro dup-str [] (let [s "baz"] `(let [a# ~s b# ~s] (identical? a# b#))))
+(defn shared-str? [] (dup-str))
+(defn run [] [(same-sym?) (same-str?) (same-qstr?)])
+EOF
+echo '{:paths ["src"]}' > "$tmp/p11/deps.edn"
+c11="$(mktemp -d)"; c11l="$(mktemp -d)"
+p11_expr='(require (quote id.core)) (println (id.core/run) (id.core/shared-str?))'
+run_p11() {
+  (unset JOLT_AOT_IR_UPGRADE
+   cd "$tmp/p11" && JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$c11" JOLT_DEBUG=1 JOLT_QUIET=1 \
+     "$jolt" -e "$p11_expr" 2>"$tmp/log") || true
+}
+id_logged() { grep -c "\[jolt.aot\] $1 id\." "$tmp/log" || true; }
+id_cnt() { find "$c11" -name "*.$1" | wc -l | tr -d ' '; }
+t1="$(run_p11)"
+t2="$(run_p11)"; t2_hit_ir="$(id_logged hit-ir)"
+i=0
+while [ "$i" -lt 240 ]; do
+  if [ "$(id_cnt so)" = 1 ] && [ "$(id_cnt up)" = 0 ] && [ "$(id_cnt edn)" = 0 ]; then break; fi
+  sleep 0.5; i=$((i+1))
+done
+t3="$(cd "$tmp/p11" && JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$c11" JOLT_DEBUG=1 JOLT_QUIET=1 \
+      "$jolt" -e '(require (quote id.core)) (println (id.core/run) (id.core/shared-sym?))' 2>"$tmp/log" || true)"
+t3_hit="$(id_logged hit)"; t3_hit_ir="$(id_logged hit-ir)"
+(cd "$tmp/p11" && JOLT_AOT_CACHE=1 JOLT_AOT_IR_CACHE=0 JOLT_AOT_TWO_STAGE=0 JOLT_AOT_ASYNC=0 \
+   JOLT_CACHE_DIR="$c11l" JOLT_QUIET=1 "$jolt" -e "$p11_expr" >/dev/null 2>&1) || true
+scm_of "$c11" > "$tmp/id.scm.up"; scm_of "$c11l" > "$tmp/id.scm.legacy"
+if [ "$t1" = "[false false false] true" ] && [ "$t2" = "[false false false] true" ] \
+   && [ "$t2_hit_ir" = 1 ] && [ "$t3" = "[false false false] true" ] \
+   && [ "$t3_hit" = 1 ] && [ "$t3_hit_ir" = 0 ] \
+   && [ -s "$tmp/id.scm.legacy" ] && cmp -s "$tmp/id.scm.up" "$tmp/id.scm.legacy"; then
+  ok "(t) repeated symbol/string identity and macro-spliced sharing preserved across source, .jirc, and upgraded .so"
+else
+  bad "(t) t1='$t1' t2='$t2' hit-ir2=$t2_hit_ir t3='$t3' hit3=$t3_hit hit-ir3=$t3_hit_ir scm-same=$(cmp -s "$tmp/id.scm.up" "$tmp/id.scm.legacy" && echo yes || echo no)"
+  diff "$tmp/id.scm.up" "$tmp/id.scm.legacy" | head -20
+fi
+rm -rf "$c11" "$c11l"
+
 echo "aot-ir-cache smoke: $pass passed, $fails failed"
 [ "$fails" = 0 ]

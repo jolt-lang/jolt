@@ -15,7 +15,7 @@
 ;; or Chez compile-file on the critical path.
 
 (define jirc-magic-bv (string->utf8 "JOLTIR01"))
-(define jirc-format-version 3)
+(define jirc-format-version 4)
 (define jirc-header-len 36)
 
 ;; --- 64-bit dual-lane fixnum checksum (zero allocation) -----------------------
@@ -263,9 +263,11 @@
 (define jirc-tag-shared-def  33)
 (define jirc-tag-shared-ref  34)
 (define jirc-tag-form-annot  35)
+(define jirc-tag-form-str    36)
 
 ;; Interned keywords used for IR-aware walking and :reenv sanitization.
 (define jirc-kw-op         (keyword #f "op"))
+(define jirc-kw-def        (keyword #f "def"))
 (define jirc-kw-fn         (keyword #f "fn"))
 (define jirc-kw-loop       (keyword #f "loop"))
 (define jirc-kw-const      (keyword #f "const"))
@@ -341,7 +343,8 @@
       (pset? x)
       (jolt-lazyseq? x)
       (and (empty-list-t? x) (not (jolt-nil? (empty-list-t-meta x))))
-      (and (symbol-t? x) (not (jolt-nil? (symbol-t-meta x))))
+      (symbol-t? x)
+      (and (string? x) (fx>? (string-length x) 0))
       (regex-t? x)
       (and (jinst? x) (not (jts? x)))
       (juuid? x)
@@ -855,7 +858,8 @@
                          ((empty-list-t? x)
                           (prescan-form! (empty-list-t-meta x)))
                          ((symbol-t? x)
-                          (prescan-form! (symbol-t-meta x))))
+                          (let ((m (symbol-t-meta x)))
+                            (unless (jolt-nil? m) (prescan-form! m)))))
                        (when ex
                          (prescan-form! (car ex)))))))))
 
@@ -874,7 +878,9 @@
                             (or (eq? op jirc-kw-fn) (eq? op jirc-kw-loop)))
                        (prescan-form! v))
                       ((or (eq? k jirc-kw-lit-form)
-                           (and (eq? k jirc-kw-form) (eq? op jirc-kw-quote)))
+                           (and (eq? k jirc-kw-form) (eq? op jirc-kw-quote))
+                           (and (eq? k jirc-kw-val) (eq? op jirc-kw-const))
+                           (and (eq? k jirc-kw-meta) (eq? op jirc-kw-def)))
                        (prescan-form! v))
                       ((jirc-ir-single-child-key? op k)
                        (prescan-ir! v))
@@ -950,6 +956,9 @@
                    (jirc-w-u8! bw jirc-tag-form-annot)
                    (jirc-w-u8! bw 2))
                  (enc-pvec-with! x enc-form! enc-form!))
+                ((and (string? x) (fx>? (string-length x) 0))
+                 (jirc-w-u8! bw jirc-tag-form-str)
+                 (jirc-w-varint! bw (intern-str! x)))
                 (else
                  (enc-val-rec! x enc-form!))))
 
@@ -1030,7 +1039,9 @@
                                 (or (eq? op jirc-kw-fn) (eq? op jirc-kw-loop)))
                            (enc-form! v))
                           ((or (eq? k jirc-kw-lit-form)
-                               (and (eq? k jirc-kw-form) (eq? op jirc-kw-quote)))
+                               (and (eq? k jirc-kw-form) (eq? op jirc-kw-quote))
+                               (and (eq? k jirc-kw-val) (eq? op jirc-kw-const))
+                               (and (eq? k jirc-kw-meta) (eq? op jirc-kw-def)))
                            (enc-form! v))
                           ((jirc-ir-single-child-key? op k)
                            (enc-ir! v))
@@ -1139,10 +1150,13 @@
                    (nm (str-at (jirc-r-varint! r))))
               (vector-set! kws i (keyword ns nm))))
 
-          ;; 3. Symbol table (meta-free symbols constructed ONCE per distinct symbol!)
+          ;; 3. Symbol table (pooled ns/name/ncell entries; each decoded
+          ;;    occurrence allocates a fresh symbol-t unless shared via the DAG)
           (let* ((sym-n (jirc-r-varint! r))
                  (_ (jirc-r-check-count! r sym-n 2))
-                 (syms (make-vector sym-n)))
+                 (sym-ns (make-vector sym-n))
+                 (sym-nm (make-vector sym-n))
+                 (sym-nc (make-vector sym-n)))
             (define (kw-at i)
               (if (and (fx>=? i 0) (fx<? i kw-n))
                   (vector-ref kws i)
@@ -1150,7 +1164,10 @@
 
             (define (sym-at i)
               (if (and (fx>=? i 0) (fx<? i sym-n))
-                  (vector-ref syms i)
+                  (make-symbol-t (vector-ref sym-ns i)
+                                 (vector-ref sym-nm i)
+                                 jolt-nil #f
+                                 (vector-ref sym-nc i))
                   (fail-k #f)))
 
             (define cur-shared #f)
@@ -1184,6 +1201,9 @@
                    (kw-at (jirc-r-varint! r)))
                   ((fx=? tag jirc-tag-string)
                    (str-at (jirc-r-varint! r)))
+                  ((fx=? tag jirc-tag-form-str)
+                   (let ((s (str-at (jirc-r-varint! r))))
+                     (if (fx=? (string-length s) 0) s (string-copy s))))
                   ((fx=? tag jirc-tag-amap)
                    (dec-amap-body! (jirc-r-varint! r)))
                   ((fx=? tag jirc-tag-hmap)
@@ -1351,8 +1371,11 @@
             ;; 4. Stamps
             (do ((i 0 (fx+ i 1))) ((fx=? i sym-n))
               (let* ((ns (opt-str-at (jirc-r-varint! r)))
-                     (nm (str-at (jirc-r-varint! r))))
-                (vector-set! syms i (jolt-symbol ns nm))))
+                     (nm (str-at (jirc-r-varint! r)))
+                     (nc (intern-symbol-cell nm)))
+                (vector-set! sym-ns i (intern-symbol-string ns))
+                (vector-set! sym-nm i (symstr-str nc))
+                (vector-set! sym-nc i nc)))
             (let* ((ns (jirc-r-varint! r))
                    (_ (jirc-r-check-count! r ns 3))
                    (stamps (let loop ((i 0) (acc '()))
