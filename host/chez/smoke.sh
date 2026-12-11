@@ -1019,6 +1019,17 @@ else
   fails=$((fails + 1))
 fi
 
+# A compile that starts inside another form's emit (a tier-up, an eval) gets
+# emit state of its own: nothing it hoists lands in the outer form (#2193).
+nc_out="$($jolt run test/chez/nested-compile.clj 2>&1)"
+if printf '%s' "$nc_out" | grep -q 'NESTED-COMPILE OK'; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: nested-compile"
+  printf '%s\n' "$nc_out" | grep "^NESTED-COMPILE" | sed "s/^/    /"
+  fails=$((fails + 1))
+fi
+
 pt_out="$($jolt run test/chez/poller-retirement.clj 2>&1)"
 if printf '%s' "$pt_out" | grep -q 'POLLER-RETIREMENT OK'; then
   pass=$((pass + 1))

@@ -777,6 +777,9 @@
           jolt-nil))))
 (define ce-kw-none (keyword #f "none"))
 (define (ce-compile-fn-form* form ns def-name reenv locals code-name owner)
+  (ce-with-fresh-emit-state
+    (lambda () (ce-compile-fn-form/fresh form ns def-name reenv locals code-name owner))))
+(define (ce-compile-fn-form/fresh form ns def-name reenv locals code-name owner)
   (set! ce-tierup-count (+ ce-tierup-count 1))
   ;; the source a specializer recompile reads (spec-owner-reg): Tier-0 keeps a
   ;; literal's source only until it is hot, and registers none, so an owner's is
@@ -883,7 +886,19 @@
     (when armed (ce-form-site (ce-def-site node)))
     (values node ctx)))
 
+;; A compile that starts inside another form's emit runs with the emitter's
+;; state fresh (backend with-fresh-emit-state, #2193). Looked up on first use:
+;; a seed that predates it (a remint's first pass) compiles as before.
+(define ce-fresh-emit-state #f)
+(define (ce-with-fresh-emit-state thunk)
+  (unless ce-fresh-emit-state
+    (set! ce-fresh-emit-state
+      (let ((c (var-cell-lookup "jolt.backend-scheme" "with-fresh-emit-state")))
+        (if c (var-cell-root c) 'none))))
+  (if (procedure? ce-fresh-emit-state) (ce-fresh-emit-state thunk) (thunk)))
 (define (jolt-analyze-emit-form form ns)
+  (ce-with-fresh-emit-state (lambda () (jolt-analyze-emit-form/fresh form ns))))
+(define (jolt-analyze-emit-form/fresh form ns)
   (let* ((slot (ce-preanalyzed))
          (pre (and slot (unbox slot))))
     (if (and pre (eq? form (vector-ref pre 0)) (eq? ns (vector-ref pre 1)))

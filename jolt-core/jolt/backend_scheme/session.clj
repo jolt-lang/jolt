@@ -156,6 +156,10 @@
 ;; #|l<k>|# marker, which the marker table resolves against the base the unit
 ;; registered with (source-registry.ss).
 (def ^:dynamic *unit-line-base* nil)
+;; true while emit-top-form is on the stack: a compile that starts then is
+;; nested in another form's emit, and takes fresh emit state
+;; (jolt.backend-scheme with-fresh-emit-state).
+(def ^:dynamic *in-emit?* false)
 (def line-rel-flag 1099511627776)
 ;; true inside a fn body: code there runs when the fn is called, after the load
 ;; that supplied the base
