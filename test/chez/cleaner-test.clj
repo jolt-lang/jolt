@@ -44,22 +44,32 @@
   (System/gc)
   (assert (= true (deref cleaned 5000 :timeout))))
 
+(defn register-all! [cleaner referents action]
+  (doseq [referent referents]
+    (.register cleaner referent (runnable action))))
+
+(defn await-collection [result]
+  (loop [attempts 20]
+    (System/gc)
+    (let [value (deref result 100 ::pending)]
+      (if (and (= ::pending value) (pos? attempts))
+        (recur (dec attempts))
+        value))))
+
 ;; Retain the referents while discarding every Cleanable. Each action must
 ;; still be registered, and none may run until its referent is released.
 (let [cleaner (Cleaner/create)
       referents (atom (mapv (fn [_] (Object.)) (range 32)))
       calls (atom 0)
       all-cleaned (promise)]
-  (doseq [referent @referents]
-    (.register cleaner referent
-               (runnable #(when (= 32 (swap! calls inc))
-                            (deliver all-cleaned true)))))
+  (register-all! cleaner @referents
+                 #(when (= 32 (swap! calls inc))
+                    (deliver all-cleaned true)))
   (dotimes [_ 3] (System/gc) (Thread/sleep 25))
   (assert (= 32 (count @referents)))
   (assert (zero? @calls))
   (reset! referents nil)
-  (System/gc)
-  (assert (= true (deref all-cleaned 5000 :timeout))))
+  (assert (= true (await-collection all-cleaned))))
 
 ;; A blocked cleaning action must not stop the mutators or a later collection.
 (let [cleaner (Cleaner/create)
