@@ -789,10 +789,6 @@
 ;; intBitsToFloat (and a ByteBuffer or DataInput read) makes one.
 (define sig-float-bits (make-weak-eq-hashtable))
 (define sig-float-mu (make-mutex))
-(define (flt-signaling-nan-bits? b)
-  (and (= (bitwise-and b #x7f800000) #x7f800000)
-       (not (= (bitwise-and b #x7fffff) 0))
-       (= (bitwise-and b #x400000) 0)))
 ;; the Float an unsigned 32-bit pattern holds
 (define (flt-bits->jfloat b)
   (let ((r (fxand b #x7fffffff)))
