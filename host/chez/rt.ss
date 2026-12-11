@@ -2508,14 +2508,20 @@
     (hashtable-clear! ns-cells-index)
     (vector-for-each ns-cells-add! (hashtable-values var-table))))
 
-;; A namespace whose code loads on demand (ns.ss register-lazy-ns-unit!) has no
-;; vars until it does: a var looked up or interned in one loads it first. #f
-;; until the first unit registers, so a runtime with none tests one variable
-;; per miss. Called with no lock held.
+;; Code that loads on demand has no vars until it does: a namespace unit (ns.ss
+;; register-lazy-ns-unit!) or a lazy host file that defines vars (lazy-shims.ss,
+;; jolt.host/json-parse-string), so a var looked up or interned with no cell asks
+;; first. #f until one registers, so a runtime with none tests one variable per
+;; miss. Called with no lock held.
 (define var-table-miss-hook #f)
+;; F: (ns "ns/name") -> true when it loaded something, so the miss looks again.
+;; Hooks chain, newest first.
+(define (add-var-table-miss-hook! f)
+  (let ((prev var-table-miss-hook))
+    (set! var-table-miss-hook (if prev (lambda (ns k) (or (f ns k) (prev ns k))) f))))
 (define (var-table-miss! ns k)
   (and var-table-miss-hook
-       (var-table-miss-hook ns)
+       (var-table-miss-hook ns k)
        (hashtable-ref var-table k #f)))
 (define (jolt-var ns name)
   (let ((k (string-append ns "/" name)))
@@ -4608,7 +4614,7 @@
 (load "host/chez/java/linked-hash.ss")          ; LinkedHashMap / LinkedHashSet
 (load "host/chez/java/host-static-classes.ss")  ; instantiable host object classes
 ;; jolt.host/class-names and all-classes (#1663): reads the tables loaded above.
-(load "host/chez/java/class-enum.ss")
+(lazy-load "host/chez/java/class-enum.ss")
 ;; clojure.math and the IEEE 754 bit patterns (dbl->bits, flt->bits, ...).
 ;; Self-contained; ahead of byte-buffer.ss, which encodes floats with them.
 (load "host/chez/java/math.ss")
@@ -4774,7 +4780,7 @@
 ;; (overlay, over `future`) light up once future-call exists here.
 (load "host/chez/java/concurrency.ss")
 ;; After concurrency.ss: take and poll wait as BlockingQueue.take does (ms->timeout).
-(load "host/chez/java/nio-watch.ss")               ; java.nio.file.WatchService (polling)
+(lazy-load "host/chez/java/nio-watch.ss")          ; java.nio.file.WatchService (polling)
 (load "host/chez/thread-probe.ss")       ; OS thread state for the pinned-carrier sampler
 
 ;; Semaphore and ReentrantReadWriteLock on the same wait protocol (jolt-cv-wait),
@@ -4829,12 +4835,12 @@
 (load "host/chez/java/bigdec.ss")
 (load "host/chez/float.ss")                       ; java.lang.Float as a value (jfloat)
 (load "host/chez/surrogates.ss")                  ; a UTF-16 surrogate unit as a Character (jsurr)
-(load "host/chez/json.ss")                        ; native JSON parser/generator (jolt.host/json-*)
+(lazy-load "host/chez/json.ss")                   ; native JSON parser/generator (jolt.host/json-*)
 
 ;; The library seam for extending / overriding a class jolt already part-shims.
 ;; After every java shim and after bigdec.ss's class-arm wraps, so the class name
 ;; a lookup resolves against is the final one.
-(load "host/chez/java/class-extensions.ss")
+(lazy-load "host/chez/java/class-extensions.ss")
 
 ;; Native stack traces: jv$ns/name -> source registry + continuation frame walk +
 ;; uncaught-throwable renderer. After the printers/equality it relies on.

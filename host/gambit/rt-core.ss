@@ -620,12 +620,17 @@
 (define (var-table-entries)
   (jolt-with-mutex var-table-mu
     (let-values (((ks vs) (hashtable-entries var-table))) (cons ks vs))))
-;; The miss hook mirrors host/chez/rt.ss: ns.ss's lazy units set it. Gambit
-;; registers none, so it stays #f.
+;; The miss hook mirrors host/chez/rt.ss: lazy namespace units and lazy host
+;; files set it. Gambit registers neither, so it stays #f.
 (define var-table-miss-hook #f)
+;; F: (ns "ns/name") -> true when it loaded something, so the miss looks again.
+;; Hooks chain, newest first.
+(define (add-var-table-miss-hook! f)
+  (let ((prev var-table-miss-hook))
+    (set! var-table-miss-hook (if prev (lambda (ns k) (or (f ns k) (prev ns k))) f))))
 (define (var-table-miss! ns k)
   (and var-table-miss-hook
-       (var-table-miss-hook ns)
+       (var-table-miss-hook ns k)
        (hashtable-ref var-table k #f)))
 (define (jolt-var ns name)
   (let ((k (string-append ns "/" name)))

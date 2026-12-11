@@ -564,7 +564,8 @@
   (let ((u (vector name 'pending namespaces '() (chez-current-ns))))
     (set! lazy-ns-units (cons u lazy-ns-units))
     (for-each (lambda (nm) (hashtable-set! lazy-ns-unit-by-ns nm u)) namespaces)
-    (set! var-table-miss-hook ns-lazy-unit-hook)))
+    (when (null? (cdr lazy-ns-units))
+      (add-var-table-miss-hook! (lambda (ns k) (ns-lazy-unit-hook ns))))))
 ;; The unit NAME, or #f when this runtime registered none by that name.
 (define (lazy-ns-unit name)
   (let loop ((us lazy-ns-units))
