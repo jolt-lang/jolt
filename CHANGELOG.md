@@ -131,6 +131,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (~16x), `(hash u)` 487.0 → 122.9 ns/op (~4.0x). State-image format 18 reads
   legacy `chez-juuid-v1` records from format 2–17 images transparently.
 
+- **UUID, `java.util.Date`, and `java.sql.Timestamp` instance methods hit the
+  record call-site cache.** Registered `juuid`, `jinst`, and `jts` with
+  `register-record-method-resolver!` (`host/chez/java/io.ss`,
+  `host/chez/java/inst-time.ss`) so repeated `.method` calls resolve directly
+  from the per-site cache instead of walking `method-dispatch-arms` on every
+  invocation. Micro-benchmarks (1M calls, median of 5): `UUID.getMostSignificantBits`
+  118.9 → 24.2 ns (~4.9x), `UUID.getLeastSignificantBits` 126.0 → 23.7 ns
+  (~5.3x), `UUID.toString` 238.0 → 10.2 ns (~23x), `UUID.hashCode` 150.9 →
+  41.9 ns (~3.6x), `UUID.equals` 378.3 → 17.1 ns (~22x), `Date.getTime` 93.1 →
+  8.1 ns (~11.5x), `Date.equals` 195.8 → 9.5 ns (~21x), `Date.before`/`after`
+  161 → 10.0 ns (~16x), `Timestamp.getNanos` 136.9 → 14.3 ns (~9.6x);
+  `jolt-fressian` `encode-event` drops from 6.68 to 5.51 µs/op (-17.5%) and
+  `encode-bulk-100` from 397.11 to 298.92 µs/op (-24.7%).
+
 - **Sentinel-exception backtracking is about 4x faster.** A `try` whose catch
   only tests `(identical? e SENTINEL)` and rethrows otherwise, the pattern
   `core.match` uses to backtrack, now compiles a `(throw SENTINEL)` written in
