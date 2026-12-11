@@ -2495,39 +2495,41 @@
           (aot-settle! name)))
       (jolt-with-mutex ldr-tbl-mu (hashtable-delete! aot-open-compiles name)))))
 (define (aot-publish-ir-artifact! name own obase deps rctx res ct-state cti stamps units)
-  (let* ((fp (aot-runtime-fingerprint))
-         (full-key (aot-full-key-suffix name own deps res))
-         (primary (aot-jirc-primary-path obase))
-         (secondary (string-append obase "-" full-key ".jirc"))
-         (old-hdr (and fp (jirc-read-header primary fp)))
-         (use-secondary?
-          (and old-hdr
-               (not (string=? (jirc-manifest-full-key old-hdr) full-key))))
-         (target (if use-secondary? secondary primary))
-         (ok? (jirc-write-file! target fp 1 full-key deps rctx res ct-state cti stamps units)))
-    (if ok?
-        (begin
-          ;; When a variant comes from a different resource-read context (e.g.
-          ;; two projects sharing a library checkout), keep an rctx-keyed .res
-          ;; sidecar so later runs in that context reproduce its full-key.
-          (when (and old-hdr
-                     (not (eqv? (jirc-manifest-res-ctx old-hdr) rctx)))
-            (if use-secondary?
-                (aot-write-res-list! (aot-res-sidecar obase rctx) res)
-                (when (pair? (jirc-manifest-res old-hdr))
-                  (aot-write-res-list! (aot-res-sidecar obase (jirc-manifest-res-ctx old-hdr))
-                                       (jirc-manifest-res old-hdr)))))
-          (jolt-with-mutex ldr-tbl-mu
-            (if use-secondary?
-                (hashtable-set! aot-jirc-hdr-memo name old-hdr)
-                (hashtable-set! aot-jirc-hdr-memo name
-                                (vector 1 full-key deps rctx res ct-state cti 0 0 0 0))))
-          (aot-info (string-append "cached-ir " name)))
-        (begin
-          (aot-info (string-append "ir-fallback " name))
-          (jolt-with-mutex ldr-tbl-mu (hashtable-delete! aot-jirc-hdr-memo name))
-          (aot-write-sidecars! name own obase deps res)
-          (aot-mark-first-miss! name own deps res)))))
+  (define (fallback!)
+    (aot-info (string-append "ir-fallback " name))
+    (jolt-with-mutex ldr-tbl-mu (hashtable-delete! aot-jirc-hdr-memo name))
+    (aot-write-sidecars! name own obase deps res)
+    (aot-mark-first-miss! name own deps res))
+  (guard (e (else (guard (e2 (#t #f)) (fallback!))))
+    (let* ((fp (aot-runtime-fingerprint))
+           (full-key (aot-full-key-suffix name own deps res))
+           (primary (aot-jirc-primary-path obase))
+           (secondary (string-append obase "-" full-key ".jirc"))
+           (old-hdr (and fp (jirc-read-header primary fp)))
+           (use-secondary?
+            (and old-hdr
+                 (not (string=? (jirc-manifest-full-key old-hdr) full-key))))
+           (target (if use-secondary? secondary primary))
+           (ok? (jirc-write-file! target fp 1 full-key deps rctx res ct-state cti stamps units)))
+      (if ok?
+          (begin
+            ;; When a variant comes from a different resource-read context (e.g.
+            ;; two projects sharing a library checkout), keep an rctx-keyed .res
+            ;; sidecar so later runs in that context reproduce its full-key.
+            (when (and old-hdr
+                       (not (eqv? (jirc-manifest-res-ctx old-hdr) rctx)))
+              (if use-secondary?
+                  (aot-write-res-list! (aot-res-sidecar obase rctx) res)
+                  (when (pair? (jirc-manifest-res old-hdr))
+                    (aot-write-res-list! (aot-res-sidecar obase (jirc-manifest-res-ctx old-hdr))
+                                         (jirc-manifest-res old-hdr)))))
+            (jolt-with-mutex ldr-tbl-mu
+              (if use-secondary?
+                  (hashtable-set! aot-jirc-hdr-memo name old-hdr)
+                  (hashtable-set! aot-jirc-hdr-memo name
+                                  (vector 1 full-key deps rctx res ct-state cti 0 0 0 0))))
+            (aot-info (string-append "cached-ir " name)))
+          (fallback!)))))
 ;; Everything a later run reads back BEFORE it can compute the full key: the
 ;; sidecars are named by the own hash (and the .res by read context too).
 (define (aot-write-sidecars! name own obase deps res)
