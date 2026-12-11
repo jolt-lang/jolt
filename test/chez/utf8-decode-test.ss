@@ -197,6 +197,50 @@
     (equal? (cps (host-new "String" (bv 104 195 169 108 108 111) 1 3 "UTF-8")) '(233 108)))
 (ok "a bytevector slice past the end is refused"
     (guard (e (#t #t)) (host-new "String" (bv 104 195 169) 2 5 "UTF-8") #f))
+;; Every oracle row (including overlongs, surrogates, BOMs, and truncated
+;; sequences) embedded inside a larger bytevector flanked by continuation bytes
+;; (0x80) so an over-read past off+len would turn a truncated lead into a valid char.
+(let ((bad 0) (first-bad #f))
+  (for-each
+   (lambda (r)
+     (let* ((bytes (car r))
+            (n (length bytes))
+            (padded (u8-list->bytevector (append '(#xC3 #x80) bytes '(#x80 #x80 #x80))))
+            (want (utf8->string/java (u8-list->bytevector bytes)))
+            (got1 (host-new "String" padded 2 n "UTF-8"))
+            (got2 (host-new "String" padded 2 n)))
+       (unless (and (string=? got1 want) (string=? got2 want))
+         (set! bad (+ bad 1))
+         (unless first-bad (set! first-bad bytes)))))
+   oracle)
+  (when first-bad (printf "  first slice mismatch: ~a\n" first-bad))
+  (ok (format "~a oracle rows decode identically through String bytevector slices" (length oracle))
+      (= bad 0)))
+;; Large (>256B) UTF-8 slice crossing the fast/slow threshold: valid, BOM, malformed
+(let* ((pad-a (make-list 300 97))
+       (bom-big (u8-list->bytevector (append '(65 66) '(#xEF #xBB #xBF) pad-a '(#xC3 #xA9 67))))
+       (mal-big (u8-list->bytevector (append '(65 66) pad-a '(#xC0 #xAF) pad-a '(67)))))
+  (ok "large UTF-8 slice keeps leading BOM"
+      (string=? (host-new "String" bom-big 2 305 "UTF-8")
+                (utf8->string/java (u8-list->bytevector (append '(#xEF #xBB #xBF) pad-a '(#xC3 #xA9))))))
+  (ok "large UTF-8 slice matches Java on malformed run past ASCII prefix"
+      (string=? (host-new "String" mal-big 2 602 "UTF-8")
+                (utf8->string/java (u8-list->bytevector (append pad-a '(#xC0 #xAF) pad-a))))))
+;; Direct ISO-8859-1, US-ASCII, and hibyte slice paths
+(ok "ISO-8859-1 slice decodes bytes 0..255 without copying whole bv"
+    (equal? (cps (host-new "String" (bv 65 0 127 128 200 255 66) 1 5 "ISO-8859-1"))
+            '(0 127 128 200 255)))
+(ok "US-ASCII slice replaces bytes >= 128 with U+FFFD"
+    (equal? (cps (host-new "String" (bv 200 65 127 128 255 66) 1 4 "US-ASCII"))
+            '(65 127 65533 65533)))
+(ok "hibyte=0, non-zero, surrogate, and empty slices"
+    (and (equal? (cps (host-new "String" (bv 65 104 105 200 66) 0 1 3)) '(104 105 200))
+         (equal? (cps (host-new "String" (bv 65 1 2 66) 1 1 2)) '(257 258))
+         (equal? (cps (host-new "String" (bv 65 1 2 66) #xD8 1 2)) '(65533 65533))
+         (equal? (cps (host-new "String" (bv 65 1 2 66) #xDF 1 2)) '(65533 65533))
+         (equal? (cps (host-new "String" (bv 65 1 2 66) 256 1 2)) '(1 2))
+         (string=? (host-new "String" (bv 65 66) 0 2 0) "")
+         (guard (e (#t #t)) (host-new "String" (bv 65 66) 0 1 3) #f)))
 
 ;; --- the streaming decoder ---------------------------------------------------
 ;; io-streams.ss open-java-utf8-input-port is what every Reader decodes through.
