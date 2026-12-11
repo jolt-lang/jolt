@@ -2918,7 +2918,6 @@
          (tag (cond
                 (mine mine)
                 (host host)
-                ((hashtable-ref chez-deftype-tag-set local #f) local)
                 ((hashtable-ref chez-deftype-tag-set type-name #f)
                  type-name)
                 ((ns-mapped-class-tag type-name))

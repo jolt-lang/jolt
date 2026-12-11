@@ -1256,15 +1256,15 @@
          (local (string-append (chez-current-ns) "." type-name))
          (mine (ns-deftype-tag type-name local))
          (host (and (not mine) (canonical-host-tag type-name)))
-         ;; a host class -> its canonical tag; a deftype defined in THIS ns -> the
-         ;; local tag; a deftype the ns imported -> the class it maps; a deftype
-         ;; from another ns by simple name -> its tag via the simple-name index.
+         ;; a deftype this ns defined or imported -> its tag; a host class -> its
+         ;; canonical tag; a fully-qualified deftype name -> itself; another class
+         ;; the ns maps -> that class; a deftype from another ns by simple name ->
+         ;; its tag via the simple-name index.
          ;; Anything else is "Unable to resolve classname", as the JVM raises at
          ;; load time — never a registration under a tag no value carries, which
          ;; surfaced as a dispatch miss at the first call instead.
          (tag (cond (mine mine)
                     (host host)
-                    ((hashtable-ref chez-deftype-tag-set local #f) local)
                     ;; a deftype named by its FULLY-QUALIFIED name — the tag
                     ;; format itself, so it needs no ns prefix. schema does this:
                     ;; (extend-protocol Completer schema.spec.variant.VariantSpec
