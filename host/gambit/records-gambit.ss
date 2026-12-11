@@ -2899,15 +2899,25 @@
          (let ((v (var-cell-root cell)))
            (and (jclass? v) (jclass-name v))))))
 
+(define (ns-deftype-tag type-name local)
+  (and (not (dotted-name? type-name))
+       (or (and (hashtable-ref chez-deftype-tag-set local #f)
+                local)
+           (let ((mapped (ns-mapped-class-tag type-name)))
+             (and mapped
+                  (hashtable-ref chez-deftype-tag-set mapped #f)
+                  mapped)))))
+
 (define (register-method type-name proto-name method-name
          fn)
   (let* ((type-name (or (deftype-tag-for-jvm-name type-name)
                         type-name))
-         (host (canonical-host-tag type-name))
          (local (string-append (chez-current-ns) "." type-name))
+         (mine (ns-deftype-tag type-name local))
+         (host (and (not mine) (canonical-host-tag type-name)))
          (tag (cond
+                (mine mine)
                 (host host)
-                ((hashtable-ref chez-deftype-tag-set local #f) local)
                 ((hashtable-ref chez-deftype-tag-set type-name #f)
                  type-name)
                 ((ns-mapped-class-tag type-name))

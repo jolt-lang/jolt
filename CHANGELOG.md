@@ -245,6 +245,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`extend-protocol` and `extend-type` extend the record a bare name means,
+  not a host class with the same simple name.** A namespace that defines or
+  imports its own `Pattern`, `Date` or `Matcher` and extends a protocol to it
+  used to extend `java.util.regex.Pattern` (or the other host class) instead:
+  calling the method with a record threw "No implementation of method", and
+  the host value answered. The extending namespace's own types and imports
+  are now read first, as on the JVM. An import of the host class still names
+  the host class.
 - **A refer that takes a name over warns, and code compiled before it keeps
   the old var.** `(refer 'clojure.string :only '[replace])`, a `use`, or an
   `ns` that `:refer`s a clojure.core name now prints the JVM's `WARNING: …
