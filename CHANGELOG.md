@@ -486,6 +486,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   digit 23 from base 24 up, and it now stays part of the number there. Below
   base 24, `2r1010N` still reads as 10.
 
+- **Eight number and token spellings read as on the JVM (#2236).** A number
+  now ends at any macro character, so `1#` reads as `1` and `[1%]` as
+  `[1 %]`. `0x1F.`, `08N`, `0_x52` and a radix literal whose base isn't
+  `[1-9][0-9]?`, such as `010r10` or `1e1r1`, are invalid numbers where jolt
+  read a value. A character literal reads a whole token, so `\12` and `\a-b`
+  throw `Unsupported character` instead of reading as two forms. `:a/1` is an
+  invalid token, while the symbol `a/1` still reads, as Clojure 1.12's array
+  class syntax lets it.
+
 - **An `#inst` offset can follow a date with no time.** `#inst
   "2020-01-01-05:00"`, `#inst "2020-01-01Z"` and `#inst "2020Z"` threw
   `Unrecognized date/time syntax`, because jolt read an offset only after a
