@@ -680,6 +680,8 @@
 (define (ce-emit-node node ctx armed)
   (ce-emit-node-with node ctx (if armed jolt-ce-emit-sited jolt-ce-emit)))
 (define (ce-emit-node-with node ctx emit)
+  (ce-marking-compile (lambda () (ce-emit-node-with* node ctx emit))))
+(define (ce-emit-node-with* node ctx emit)
   (cond
     ((hc-compiler-direct-linking?) (jolt-direct-link-emit node ctx emit))
     ;; guarded inlining stashes and splices on the back end's unit, the one
@@ -708,6 +710,7 @@
 ;; names the maker's code: a loop runs in the maker's own frame, which a trace or
 ;; the sampler then names as the fn the loop sits in (Tier-0's frame name for it).
 (define ce-tierup-count 0)
+(def-var! "jolt.host" "tierup-count" (lambda () ce-tierup-count))
 ;; NM as a |symbol| in source text
 (define (ce-bar-symbol nm)
   (let loop ((cs (string->list nm)) (acc '(#\|)))
@@ -886,16 +889,41 @@
     (when armed (ce-form-site (ce-def-site node)))
     (values node ctx)))
 
-;; A compile that starts inside another form's emit runs with the emitter's
-;; state fresh (backend with-fresh-emit-state, #2193). Looked up on first use:
-;; a seed that predates it (a remint's first pass) compiles as before.
-(define ce-fresh-emit-state #f)
+;; A compile that starts inside another form's compile runs with the compiler's
+;; state fresh (#2193): the back end's dynamic vars (backend
+;; with-fresh-emit-state) and the per-form parameters set here, which would
+;; otherwise give a nested open-world eval a direct-linked form's inlining.
+;; session/*in-emit?* marks a compile in progress, from its passes through its
+;; emit (ce-emit-node-with, emit-top-form). Both are looked up on first use and
+;; cached only once found: a seed that predates them (a remint's first pass)
+;; compiles as before.
+(define ce-in-emit-cell #f)
+(define (ce-in-emit-cell*)
+  (or ce-in-emit-cell
+      (let ((c (var-cell-lookup "jolt.backend-scheme.session" "*in-emit?*")))
+        (and c (begin (set! ce-in-emit-cell c) c)))))
+(define ce-fresh-emit-fn #f)
+(define (ce-fresh-emit-fn*)
+  (or ce-fresh-emit-fn
+      (let* ((c (var-cell-lookup "jolt.backend-scheme" "with-fresh-emit-state"))
+             (f (and c (var-cell-root c))))
+        (and (procedure? f) (begin (set! ce-fresh-emit-fn f) f)))))
 (define (ce-with-fresh-emit-state thunk)
-  (unless ce-fresh-emit-state
-    (set! ce-fresh-emit-state
-      (let ((c (var-cell-lookup "jolt.backend-scheme" "with-fresh-emit-state")))
-        (if c (var-cell-root c) 'none))))
-  (if (procedure? ce-fresh-emit-state) (ce-fresh-emit-state thunk) (thunk)))
+  (let ((c (ce-in-emit-cell*)))
+    (if (and c (jolt-truthy? (jolt-var-get c)))
+        (parameterize ((hc-form-direct-link #f)
+                       (hc-form-guarded #f)
+                       (hc-expansion-log #f)
+                       (hc-expansion-replay #f))
+          (let ((f (ce-fresh-emit-fn*)))
+            (if f (f thunk) (thunk))))
+        (thunk))))
+;; THUNK with a compile marked in progress
+(define (ce-marking-compile thunk)
+  (let ((c (ce-in-emit-cell*)))
+    (if c
+        ((sa-baked-global 'jolt-with-thread-bindings) (jolt-hash-map c #t) thunk)
+        (thunk))))
 (define (jolt-analyze-emit-form form ns)
   (ce-with-fresh-emit-state (lambda () (jolt-analyze-emit-form/fresh form ns))))
 (define (jolt-analyze-emit-form/fresh form ns)
