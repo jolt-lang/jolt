@@ -492,6 +492,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   time. They now read as `clojure.instant` reads them, including `#inst
   "2020-05:00"`, which is 2020 at offset -05:00 and not May.
 
+- **`default-data-readers` and `*file*` agree with the reader (#2240).**
+  `((default-data-readers 'inst) "2020-02-30")` throws, as
+  `#inst "2020-02-30"` does, instead of rolling the date into March. A `def`
+  that `eval` compiles under a rebound `*file*` while a file loads takes its
+  `:file` from the binding.
+
 ## [0.8.34] - 2026-12-06
 
 The zip filesystem, `java.util.Scanner`, `FileChannel.map` and `WatchService`

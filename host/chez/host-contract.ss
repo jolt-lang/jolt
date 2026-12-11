@@ -227,18 +227,20 @@
 ;; A position with no :file -- a quoted list, which keeps its :line/:column as
 ;; the JVM's does, eval'd at runtime; a form eval compiled at the enclosing
 ;; position -- is in the file being compiled, as everything the reference's
-;; Compiler compiles is in SOURCE_PATH: the reader's file while a file is read,
-;; else *file* when something has bound it. *file*'s root ("NO_SOURCE_PATH", a
-;; -e or REPL entry) names no file, and leaves the position without one.
+;; Compiler compiles is in SOURCE_PATH: *file* when something has bound it, else
+;; the reader's file while a file is read. *file* comes first because the loader
+;; binds it to that same file, so it differs only where code rebound it, as in
+;; (binding [*file* "/x/y.clj"] (eval form)) inside a loaded file, and the JVM
+;; answers with the binding there. *file*'s root ("NO_SOURCE_PATH", a -e or REPL
+;; entry) names no file.
 (define hc-file-cell #f)
 (define (hc-enclosing-file)
-  (let ((p (rdr-source-file)))
-    (if p
-        (rdr-file-name-of p)
-        (begin
-          (unless hc-file-cell (set! hc-file-cell (var-cell-lookup "clojure.core" "*file*")))
-          (let ((f (and hc-file-cell (jolt-deref hc-file-cell))))
-            (and (string? f) (not (string=? f "NO_SOURCE_PATH")) f))))))
+  (unless hc-file-cell (set! hc-file-cell (var-cell-lookup "clojure.core" "*file*")))
+  (let ((f (and hc-file-cell (jolt-deref hc-file-cell))))
+    (if (and (string? f) (not (string=? f "NO_SOURCE_PATH")))
+        f
+        (let ((p (rdr-source-file)))
+          (and p (rdr-file-name-of p))))))
 (define (hc-form-position x)
   (let ((m (jolt-meta x)))
     (if (and (pmap? m) (not (jolt-nil? (jolt-get m hc-kw-line))))
