@@ -1251,13 +1251,13 @@
           hdr))))
 (define (aot-read-deps name own obase)
   (let ((hdr (aot-jirc-header name own)))
-    (if (and hdr (fx=? (jirc-manifest-kind hdr) 1))
+    (if hdr
         (jirc-manifest-deps hdr)
         (aot-read-dep-list (aot-dep-sidecar obase)))))
 (define (aot-read-res name own obase)
   (let ((hdr (aot-jirc-header name own))
         (rctx (aot-res-ctx name)))
-    (if (and hdr (fx=? (jirc-manifest-kind hdr) 1) (eqv? (jirc-manifest-res-ctx hdr) rctx))
+    (if (and hdr (eqv? (jirc-manifest-res-ctx hdr) rctx))
         (jirc-manifest-res hdr)
         (aot-read-dep-list (aot-res-sidecar obase rctx)))))
 
@@ -1270,8 +1270,7 @@
                (hdr (and own (aot-jirc-header name own)))
                (v (cond
                     ((not own) 'unknown)
-                    ((and hdr (fx=? (jirc-manifest-kind hdr) 1))
-                     (jirc-manifest-ct-state hdr))
+                    (hdr (jirc-manifest-ct-state hdr))
                     (else
                      (let ((p (aot-ct-sidecar (aot-base-for-own name own))))
                        ;; gone between the check and the read (another
@@ -1327,7 +1326,7 @@
 (define (aot-assumed-inert name own)
   (or (hashtable-ref aot-assumed-memo name #f)
       (let* ((hdr (aot-jirc-header name own))
-             (v (if (and hdr (fx=? (jirc-manifest-kind hdr) 1))
+             (v (if hdr
                     (jirc-manifest-cti hdr)
                     (aot-read-cti-sidecar (aot-base-for-own name own)))))
         (jolt-with-mutex ldr-tbl-mu (hashtable-set! aot-assumed-memo name v))
@@ -2621,7 +2620,7 @@
                      ;; before aot-publish-when-readers-settle! writes the .jirc file.
                      (jolt-with-mutex ldr-tbl-mu
                        (hashtable-set! aot-jirc-hdr-memo name
-                                       (vector 1 "" sorted-deps rctx sorted-res ct-state cti 0 0 0 0))
+                                       (vector "" sorted-deps rctx sorted-res ct-state cti 0 0 0 0))
                        (hashtable-delete! aot-dep-digest-memo name)
                        (hashtable-delete! aot-res-digest-memo name)
                        (hashtable-delete! aot-ct-state-memo name)
@@ -2671,7 +2670,7 @@
             (and old-hdr
                  (not (string=? (jirc-manifest-full-key old-hdr) full-key))))
            (target (if use-secondary? secondary primary))
-           (ok? (jirc-write-file! target fp 1 full-key deps rctx res ct-state cti stamps units)))
+           (ok? (jirc-write-file! target fp full-key deps rctx res ct-state cti stamps units)))
       (if ok?
           (begin
             ;; When a variant comes from a different resource-read context (e.g.
@@ -2688,7 +2687,7 @@
               (if use-secondary?
                   (hashtable-set! aot-jirc-hdr-memo name old-hdr)
                   (hashtable-set! aot-jirc-hdr-memo name
-                                  (vector 1 full-key deps rctx res ct-state cti 0 0 0 0))))
+                                  (vector full-key deps rctx res ct-state cti 0 0 0 0))))
             (aot-info (string-append "cached-ir " name)))
           (fallback!)))))
 ;; Everything a later run reads back BEFORE it can compute the full key: the
@@ -2883,7 +2882,7 @@
                         (cdr sc-res-box)))
          (check-hdr
           (lambda (path hdr)
-            (and hdr (fx=? (jirc-manifest-kind hdr) 1)
+            (and hdr
                  (let* ((cdeps (jirc-manifest-deps hdr))
                         (cres (if (eqv? (jirc-manifest-res-ctx hdr) rctx)
                                   (jirc-manifest-res hdr)

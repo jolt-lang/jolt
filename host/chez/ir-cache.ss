@@ -1,21 +1,23 @@
 ;; ir-cache.ss — Single-file binary IR artifact cache (.jirc) for Jolt.
 ;;
-;; Loaded by host/chez/loader.ss (Chez-only). Mirrors light-cljs's binary
-;; artifact design: on Run 1 (cache miss), captures the analyzed jolt.ir forms
-;; already produced in memory for Tier-0 execution and writes one atomic file
-;; per namespace containing:
-;;   [36-byte fixed header]
-;;   [manifest: runtime-fp, kind, full-key, deps, res-ctx, res, ct-state, cti]
-;;   [payload: interned string/keyword/symbol tables, def-ordinals, IR units]
+;; Loaded by host/chez/loader.ss (Chez-only). Each namespace's .jirc file holds
+;; its dependency manifest and analyzed jolt.ir units in one atomic file:
+;;   [36-byte fixed header: magic "JOLTIR01", format version, manifest/payload
+;;    byte lengths, and dual-lane 64-bit checksums for manifest and payload]
+;;   [manifest: runtime-fp, full-key, deps, res-ctx, res, ct-state, cti]
+;;   [payload: interned string/keyword/symbol tables, def-ordinals, and IR units
+;;    carrying per-unit name frames, form source/wrap positions, a per-unit
+;;    shared-form DAG preserving object identity (including per-occurrence
+;;    symbol and string identity), reader form annotations, and macro expansion
+;;    logs]
 ;;
-;; On Run 2 (cache hit), validates the manifest prefix without decoding the IR
-;; payload, verifies checksums, decodes interned keywords/symbols/IR maps in one
-;; pass, and replays directly into Tier-0 — skipping source read, macro probe,
-;; analysis, macroexpansion, and RFC 0006 type checking with zero Scheme emission
-;; or Chez compile-file on the critical path.
+;; Cache hits read and verify only the manifest prefix before deciding whether
+;; a candidate matches, then checksum-verify and decode the payload in one pass
+;; for Tier-0 replay without source reading, macroexpansion, analysis, or type
+;; checking.
 
 (define jirc-magic-bv (string->utf8 "JOLTIR01"))
-(define jirc-format-version 5)
+(define jirc-format-version 6)
 (define jirc-header-len 36)
 
 ;; --- 64-bit dual-lane fixnum checksum (zero allocation) -----------------------
@@ -403,42 +405,39 @@
 
 ;; --- manifest encode / decode ------------------------------------------------
 ;; Manifest record vector:
-;;   #(kind full-key deps res-ctx res ct-state cti payload-off payload-len ph1 ph2)
+;;   #(full-key deps res-ctx res ct-state cti payload-off payload-len ph1 ph2)
 ;; ct-state: 'unknown | 'relevant | <surface-string>
-(define (jirc-manifest-kind m)        (vector-ref m 0))
-(define (jirc-manifest-full-key m)    (vector-ref m 1))
-(define (jirc-manifest-deps m)        (vector-ref m 2))
-(define (jirc-manifest-res-ctx m)     (vector-ref m 3))
-(define (jirc-manifest-res m)         (vector-ref m 4))
-(define (jirc-manifest-ct-state m)    (vector-ref m 5))
-(define (jirc-manifest-cti m)         (vector-ref m 6))
+(define (jirc-manifest-full-key m)    (vector-ref m 0))
+(define (jirc-manifest-deps m)        (vector-ref m 1))
+(define (jirc-manifest-res-ctx m)     (vector-ref m 2))
+(define (jirc-manifest-res m)         (vector-ref m 3))
+(define (jirc-manifest-ct-state m)    (vector-ref m 4))
+(define (jirc-manifest-cti m)         (vector-ref m 5))
 
-(define (jirc-encode-manifest runtime-fp kind full-key deps res-ctx res ct-state cti)
+(define (jirc-encode-manifest runtime-fp full-key deps res-ctx res ct-state cti)
   (let ((w (jirc-make-writer 512)))
     (jirc-w-utf8! w runtime-fp)
-    (jirc-w-u8! w kind)
     (jirc-w-utf8! w full-key)
-    (when (fx=? kind 1)
-      ;; deps
-      (jirc-w-varint! w (length deps))
-      (for-each (lambda (d) (jirc-w-utf8! w d)) deps)
-      ;; res-ctx + res
-      (jirc-w-u64! w (or res-ctx 0))
-      (jirc-w-varint! w (length res))
-      (for-each (lambda (p) (jirc-w-utf8! w p)) res)
-      ;; ct-state: 0=unknown, 1=relevant, 2=inert+surface
-      (cond
-        ((eq? ct-state 'relevant) (jirc-w-u8! w 1))
-        ((string? ct-state)
-         (jirc-w-u8! w 2)
-         (jirc-w-utf8! w ct-state))
-        (else (jirc-w-u8! w 0)))
-      ;; cti pairs
-      (jirc-w-varint! w (length cti))
-      (for-each (lambda (pr)
-                  (jirc-w-utf8! w (car pr))
-                  (jirc-w-utf8! w (cdr pr)))
-                cti))
+    ;; deps
+    (jirc-w-varint! w (length deps))
+    (for-each (lambda (d) (jirc-w-utf8! w d)) deps)
+    ;; res-ctx + res
+    (jirc-w-u64! w (or res-ctx 0))
+    (jirc-w-varint! w (length res))
+    (for-each (lambda (p) (jirc-w-utf8! w p)) res)
+    ;; ct-state: 0=unknown, 1=relevant, 2=inert+surface
+    (cond
+      ((eq? ct-state 'relevant) (jirc-w-u8! w 1))
+      ((string? ct-state)
+       (jirc-w-u8! w 2)
+       (jirc-w-utf8! w ct-state))
+      (else (jirc-w-u8! w 0)))
+    ;; cti pairs
+    (jirc-w-varint! w (length cti))
+    (for-each (lambda (pr)
+                (jirc-w-utf8! w (car pr))
+                (jirc-w-utf8! w (cdr pr)))
+              cti)
     (jirc-w-slice w)))
 
 (define (jirc-decode-manifest bv start len runtime-fp payload-off payload-len ph1 ph2)
@@ -447,40 +446,33 @@
       (let* ((r (jirc-make-reader bv start (fx+ start len) fail-k))
              (fp (jirc-r-utf8! r)))
         (unless (string=? fp runtime-fp) (fail-k #f))
-        (let* ((kind (jirc-r-u8! r))
-               (full-key (jirc-r-utf8! r)))
-          (cond
-            ((fx=? kind 1)
-             (let* ((nd (jirc-r-varint! r))
-                    (_ (jirc-r-check-count! r nd 1))
-                    (deps (let loop ((i 0) (acc '()))
-                            (if (fx=? i nd) (reverse acc)
-                                (loop (fx+ i 1) (cons (jirc-r-utf8! r) acc)))))
-                    (res-ctx (jirc-r-u64! r))
-                    (nr (jirc-r-varint! r))
-                    (_ (jirc-r-check-count! r nr 1))
-                    (res (let loop ((i 0) (acc '()))
-                           (if (fx=? i nr) (reverse acc)
-                               (loop (fx+ i 1) (cons (jirc-r-utf8! r) acc)))))
-                    (ct-tag (jirc-r-u8! r))
-                    (ct-state (cond
-                                ((fx=? ct-tag 1) 'relevant)
-                                ((fx=? ct-tag 2) (jirc-r-utf8! r))
-                                ((fx=? ct-tag 0) 'unknown)
-                                (else (fail-k #f))))
-                    (nc (jirc-r-varint! r))
-                    (_ (jirc-r-check-count! r nc 2))
-                    (cti (let loop ((i 0) (acc '()))
-                           (if (fx=? i nc) (reverse acc)
-                               (let* ((d (jirc-r-utf8! r))
-                                      (sf (jirc-r-utf8! r)))
-                                 (loop (fx+ i 1) (cons (cons d sf) acc)))))))
-               (unless (fx=? (vector-ref r 1) (fx+ start len)) (fail-k #f))
-               (vector 1 full-key deps res-ctx res ct-state cti payload-off payload-len ph1 ph2)))
-            ((fx=? kind 2)
-             (unless (fx=? (vector-ref r 1) (fx+ start len)) (fail-k #f))
-             (vector 2 full-key '() 0 '() 'unknown '() payload-off payload-len ph1 ph2))
-            (else (fail-k #f))))))))
+        (let* ((full-key (jirc-r-utf8! r))
+               (nd (jirc-r-varint! r))
+               (_ (jirc-r-check-count! r nd 1))
+               (deps (let loop ((i 0) (acc '()))
+                       (if (fx=? i nd) (reverse acc)
+                           (loop (fx+ i 1) (cons (jirc-r-utf8! r) acc)))))
+               (res-ctx (jirc-r-u64! r))
+               (nr (jirc-r-varint! r))
+               (_ (jirc-r-check-count! r nr 1))
+               (res (let loop ((i 0) (acc '()))
+                      (if (fx=? i nr) (reverse acc)
+                          (loop (fx+ i 1) (cons (jirc-r-utf8! r) acc)))))
+               (ct-tag (jirc-r-u8! r))
+               (ct-state (cond
+                           ((fx=? ct-tag 1) 'relevant)
+                           ((fx=? ct-tag 2) (jirc-r-utf8! r))
+                           ((fx=? ct-tag 0) 'unknown)
+                           (else (fail-k #f))))
+               (nc (jirc-r-varint! r))
+               (_ (jirc-r-check-count! r nc 2))
+               (cti (let loop ((i 0) (acc '()))
+                      (if (fx=? i nc) (reverse acc)
+                          (let* ((d (jirc-r-utf8! r))
+                                 (sf (jirc-r-utf8! r)))
+                            (loop (fx+ i 1) (cons (cons d sf) acc)))))))
+          (unless (fx=? (vector-ref r 1) (fx+ start len)) (fail-k #f))
+          (vector full-key deps res-ctx res ct-state cti payload-off payload-len ph1 ph2))))))
 
 ;; Check 36-byte fixed header prefix in bv[0..36).
 ;; Returns (values mlen plen mh1 mh2 ph1 ph2) or (values #f #f #f #f #f #f).
@@ -1436,14 +1428,14 @@
               (cons stamps units))))))))
 
 ;; --- file I/O: atomic write & full-file verified read ------------------------
-(define (jirc-write-file! path runtime-fp kind full-key deps res-ctx res ct-state cti stamps units)
+(define (jirc-write-file! path runtime-fp full-key deps res-ctx res ct-state cti stamps units)
   (guard (e (else #f))
     (and (string? runtime-fp)
          (let ((pw (jirc-encode-payload stamps units)))
            (and pw
                 (let* ((pbv (vector-ref pw 0))
                        (plen (vector-ref pw 1))
-                       (mbv (jirc-encode-manifest runtime-fp kind full-key deps res-ctx res ct-state cti))
+                       (mbv (jirc-encode-manifest runtime-fp full-key deps res-ctx res ct-state cti))
                        (mlen (bytevector-length mbv))
                        (hdr (make-bytevector jirc-header-len))
                        (tmp (string-append path ".tmp" (number->string (get-process-id)))))

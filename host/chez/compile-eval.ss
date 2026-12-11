@@ -1345,10 +1345,10 @@
 ;; the node was analyzed under. The aot worker turns a namespace's .jirc into its
 ;; .scm with this (loader.ss aot-replay-ir-units!).
 (define (ce-emit-replayed-unit node ns frame armed base)
-  (when armed (ce-form-site (ce-def-site node)))
   (parameterize ((jolt-name-frame frame)
                  (jolt-emit-line-base base)
                  (jolt-eval-site-armed #f))
+    (when armed (ce-form-site (ce-def-site node)))
     (ce-emit-node node (make-analyze-ctx ns) armed)))
 
 ;; Source string -> value (read one form, compile + eval on Chez, in the
