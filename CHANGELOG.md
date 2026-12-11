@@ -70,6 +70,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- **AOT cache misses write a binary IR cache (`.jirc`) on the first run.**
+  By default when AOT caching is enabled, a namespace's first run captures its
+  analyzed `jolt.ir` units and dependency manifest into a single `.jirc` file
+  per namespace instead of emitting Scheme and running Chez `compile-file`.
+  The next run validates the manifest and replays the decoded IR directly on
+  Tier-0, skipping source reading, macroexpansion, analysis, and type checking;
+  namespaces whose IR cannot be serialized fall back to the `.t0`/`.so` path.
+  `JOLT_AOT_IR_CACHE=0` returns to the two-stage `.t0` → `.scm` → `.so` path.
+
 - **Source loads read the compiler's dynamic vars through their cells.**
   `*unchecked-math*`, `*allow-unresolved-vars*`, `*compiler-options*`,
   `*assert*`, `*ns*` and `jolt.host/*invoke-rewrite*` were looked up by name
