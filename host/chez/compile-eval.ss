@@ -1342,8 +1342,8 @@
 ;; it on a source load: from the analyzed NODE, under the unit's name FRAME (slot
 ;; 5 back where Tier-0 found it) and line BASE. The analysis context holds only
 ;; the namespace and its resolution memos, so a fresh one stands in for the one
-;; the node was analyzed under. The aot worker turns a namespace's .jirc into its
-;; .scm with this (loader.ss aot-replay-ir-units!).
+;; the node was analyzed under. A namespace's second .jirc hit builds its .scm
+;; with this (loader.ss aot-replay-ir-units!).
 (define (ce-emit-replayed-unit node ns frame armed base)
   (parameterize ((jolt-name-frame frame)
                  (jolt-emit-line-base base)

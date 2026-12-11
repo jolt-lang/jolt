@@ -77,6 +77,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The next run validates the manifest and replays the decoded IR directly on
   Tier-0, skipping source reading, macroexpansion, analysis, and type checking;
   namespaces whose IR cannot be serialized fall back to the `.t0`/`.so` path.
+  A namespace's second hit on its `.jirc` also emits its Scheme, in the
+  foreground, and hands the `.so` compile to the background worker; runs after
+  that load the `.so`. So the emit the two-stage path pays on a namespace's
+  second run is paid on its third, and only for a key that was hit twice.
+  `JOLT_AOT_IR_UPGRADE=0` keeps namespaces on their `.jirc`.
   `JOLT_AOT_IR_CACHE=0` returns to the two-stage `.t0` → `.scm` → `.so` path.
 
 - **Source loads read the compiler's dynamic vars through their cells.**

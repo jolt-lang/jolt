@@ -1413,12 +1413,8 @@
 ;; Every platform: the worker is spawned directly and watched by pid
 ;; (spawn.ss), and where aot-self-exe cannot name the
 ;; binary no worker starts and the caller compiles in process.
-;; Set for the life of a `jolt --aot-worker` process (aot-compile-worker): what
-;; it publishes it compiles itself, since it IS the worker.
-(define aot-in-worker #f)
 (define (aot-async?)
-  (and (not aot-in-worker)
-       (not (aot-env-off? "JOLT_AOT_ASYNC"))
+  (and (not (aot-env-off? "JOLT_AOT_ASYNC"))
        (not (ldr-build-aot-cache?))))
 ;; #(manifest out-port process owner-lock) once started
 (define aot-worker-state (vector #f #f #f #f))
@@ -1486,8 +1482,7 @@
            (vector-set! aot-worker-state 2 p)
            #t))))
 ;; #t when a worker owns the job, #f when the caller must compile it here.
-;; A job is one manifest line: (SCM-FILE SO-FILE) for a namespace, (jirc-so ...)
-;; for a namespace to take from its IR cache entry to a fasl (below), or a form
+;; A job is one manifest line: (SCM-FILE SO-FILE) for a namespace, or a form
 ;; job of the per-form compile cache (formc-job, at the end of this file).
 (define (aot-enqueue-job! job)
   (and (aot-async?)
@@ -1501,146 +1496,7 @@
                 #t)))))
 (define (aot-enqueue-compile! scm so) (aot-enqueue-job! (list scm so)))
 (define (aot-run-job! job)
-  (cond ((formc-job? job) (formc-run-job! job))
-        ((aot-jirc-so-job? job) (aot-run-jirc-so-job! job))
-        (else (aot-run-file-job! job))))
-
-;; --- from an IR cache entry to a fasl, in the worker --------------------------
-;; A .jirc hit replays analyzed IR on Tier-0: no read, analysis or expansion, but
-;; interpreted until a fn tiers up, where a .so hit loads native code. A second
-;; run under a key is the one the legacy path pays the Scheme emit on (#2167);
-;; here that run hits its .jirc and hands the emit to the worker instead. The
-;; worker is told what the parent resolved against (cwd, roots, replaced
-;; namespaces, class providers, compile settings), checks that the data readers
-;; and the source are still the ones the parent keyed, and requires the
-;; namespace: with no .so, each namespace that load reaches hits its .jirc, and
-;; in a worker the replay also emits each unit's Scheme (aot-replay-ir-units!)
-;; and publishes the .scm and .so the legacy path would have. The next run finds
-;; the .so first.
-;;
-;; The worker RUNS the namespace's top-level forms to do this, as the replay
-;; that feeds the emit: a form's emit reads what the forms above it defined.
-;; Its standard output is dropped. A namespace it cannot take there (it raises,
-;; or its key comes out different) gets <base>.nobg and stays on its .jirc.
-;; JOLT_AOT_IR_UPGRADE=0 keeps every namespace on its .jirc.
-;;
-;; Every hit before the .so lands would queue the namespace again, and a run
-;; started while an earlier run's worker is still emitting would start a second
-;; worker on the same work. So queueing leaves <base>.up, which the worker
-;; removes when it is done with the namespace either way, and a hit that finds a
-;; recent one queues nothing. One older than aot-upgrade-claim-seconds was left
-;; by a worker that died, and is taken over.
-(define aot-upgrade-claim-seconds 600)
-(define (aot-upgrade-marker base) (string-append base ".up"))
-(define (aot-upgrade-claimed? base)
-  (let ((m (aot-upgrade-marker base)))
-    (and (file-exists? m)
-         (guard (e (else #f))
-           (< (- (div (sa-epoch-ms) 1000) (aot-file-seconds m)) aot-upgrade-claim-seconds)))))
-(define (aot-upgrade-claim! base)
-  (guard (e (else #f))
-    (close-output-port (open-output-file (aot-upgrade-marker base) 'replace))))
-(define (aot-upgrade-release! base)
-  (guard (e (else #f)) (delete-file (aot-upgrade-marker base) #f)))
-(define (aot-nobg-marker base) (string-append base ".nobg"))
-(define (aot-mark-nobg! base)
-  (guard (e (else #f))
-    (let ((marker (aot-nobg-marker base)))
-      (aot-mkdir-p (path-parent marker))
-      (close-output-port (open-output-file marker 'replace)))))
-;; The compiler flags a namespace's forms can be compiled under are read from
-;; vars the worker does not have the parent's bindings of.
-(define (aot-default-compile-flags?)
-  (and (not (jolt-truthy? (guard (e (#t #f)) (var-deref "clojure.core" "*unchecked-math*"))))
-       (jolt-truthy? (guard (e (#t #t)) (var-deref "clojure.core" "*assert*")))
-       (not (jolt-truthy? (guard (e (#t #f)) (var-deref "clojure.core" "*warn-on-reflection*"))))
-       (let ((opts (guard (e (#t jolt-nil)) (var-deref "clojure.core" "*compiler-options*"))))
-         (or (jolt-nil? opts) (and (pmap? opts) (fx=? (pmap-count opts) 0))))))
-(define (aot-jirc-upgrade? base)
-  (and (not aot-in-worker)
-       (not (aot-env-off? "JOLT_AOT_IR_UPGRADE"))
-       (aot-async?)
-       (aot-worker-capable? (aot-self-exe))
-       (aot-cache-writable?)
-       (not (file-exists? (aot-nobg-marker base)))
-       (not (aot-upgrade-claimed? base))
-       (aot-default-compile-flags?)))
-(define (aot-worker-providers)
-  (let ((ps (jolt-with-mutex lib-claims-mu lib-class-providers)))
-    (fold-right
-      (lambda (p acc)
-        (if (lib-core-provider? p)
-            acc
-            (cons (list (vector-ref p 0)
-                        (let ((coord (vector-ref p 1)))
-                          (and coord (jolt-str-render-one coord)))
-                        (vector-ref p 2))
-                  acc)))
-      '() ps)))
-;; (jirc-so NAME FILE OWN BASE READERS-DIGEST CWD ROOTS REPLACEMENTS PROVIDERS SETTINGS)
-(define (aot-jirc-so-job? x)
-  (and (pair? x) (eq? (car x) 'jirc-so) (list? x) (fx=? (length x) 11)
-       (string? (list-ref x 1))
-       (string? (list-ref x 2))
-       (string? (list-ref x 3))
-       (string? (list-ref x 4))
-       (integer? (list-ref x 5))
-       (string? (list-ref x 6))
-       (list? (list-ref x 7))
-       (list? (list-ref x 8))
-       (list? (list-ref x 9))
-       (list? (list-ref x 10))))
-(define (aot-enqueue-jirc-so! name file own base)
-  (when (and (aot-jirc-upgrade? base)
-             (aot-enqueue-job!
-               (list 'jirc-so name file own base (aot-readers-digest)
-                     (current-directory) (get-source-roots) ldr-ns-replacements
-                     (aot-worker-providers) (sa-compile-settings))))
-    (aot-upgrade-claim! base)
-    (aot-info (string-append "queued-ir " name))))
-;; #(cwd roots replacements providers) as last set up in this worker: every job
-;; of one parent names the same ones.
-(define aot-worker-env (vector #f #f #f #f))
-(define (aot-worker-configure! cwd roots replacements providers)
-  (unless (equal? cwd (vector-ref aot-worker-env 0))
-    (current-directory cwd)
-    (vector-set! aot-worker-env 0 cwd))
-  (unless (equal? replacements (vector-ref aot-worker-env 2))
-    (for-each replace-builtin-ns! replacements)
-    (vector-set! aot-worker-env 2 replacements))
-  (unless (equal? providers (vector-ref aot-worker-env 3))
-    (for-each (lambda (p) (register-class-provider! (car p) (cadr p) (caddr p)))
-              providers)
-    (vector-set! aot-worker-env 3 providers))
-  (unless (equal? roots (vector-ref aot-worker-env 1))
-    (set-source-roots! roots)
-    (vector-set! aot-worker-env 1 roots)))
-(define (aot-run-jirc-so-job! job)
-  (let* ((name (list-ref job 1))
-         (own (list-ref job 3))
-         (base (list-ref job 4))
-         (so (string-append base ".so")))
-    (unless (file-exists? so)
-      (guard (e (else (aot-info (string-append "ir upgrade failed for " name (ldr-condition-suffix e)))
-                      (aot-mark-nobg! base)))
-        (parameterize ((current-output-port (open-output-string)))
-          (sa-call-with-compile-settings (list-ref job 10)
-            (lambda ()
-              (aot-worker-configure! (list-ref job 6) (list-ref job 7)
-                                     (list-ref job 8) (list-ref job 9))
-              (cond
-                ((not (= (aot-readers-digest) (list-ref job 5)))
-                 (aot-info (string-append "ir upgrade: readers moved for " name))
-                 (aot-mark-nobg! base))
-                ;; edited since the parent keyed it: the next run misses anyway
-                ((not (equal? (aot-own-key name) own))
-                 (aot-info (string-append "ir upgrade: source moved for " name)))
-                (else
-                 (load-namespace name)
-                 (unless (file-exists? so)
-                   (aot-info (string-append "ir upgrade: no fasl for " name))
-                   (aot-mark-nobg! base))))))))
-      (aot-upgrade-release! base))))
+  (if (formc-job? job) (formc-run-job! job) (aot-run-file-job! job)))
 (define (aot-run-file-job! job)
   (let* ((scm (car job))
          (so (cadr job))
@@ -1658,7 +1514,6 @@
     (let ((x (read (open-input-string line))))
       (and (pair? x)
            (or (formc-job? x)
-               (aot-jirc-so-job? x)
                (and (string? (car x)) (pair? (cdr x)) (string? (cadr x))))
            x))))
 (define (aot-manifest-jobs manifest)
@@ -1782,14 +1637,7 @@
                   (when w
                     (for-each (lambda (job)
                                 (guard (e (else #f))
-                                  (let ((ws (number->string w)))
-                                    (cond
-                                      ((aot-jirc-so-job? job)
-                                       (let ((base (list-ref job 4)))
-                                         (delete-file (string-append base ".tmp" ws ".scm") #f)
-                                         (delete-file (string-append base ".tmp" ws ".so") #f)))
-                                      ((string? (cadr job))
-                                       (delete-file (string-append (cadr job) ".part" ws) #f))))))
+                                  (delete-file (string-append (cadr job) ".part" (number->string w)) #f)))
                               (aot-manifest-jobs mf)))
                   (aot-worker-cleanup! mf #f))))))
         (directory-list dir)))))
@@ -1805,11 +1653,6 @@
         (when f (f 0 0 10))))))
 (define (aot-compile-worker manifest)
   (aot-worker-lower-priority!)
-  (set! aot-in-worker #t)
-  ;; nothing here runs long enough to earn a tier-up, and without one Tier-0
-  ;; keeps no fn's source
-  (let ((disable-tierup! (sa-baked-global 't0-disable-tierup!)))
-    (when (procedure? disable-tierup!) (disable-tierup!)))
   (let ((owner (aot-manifest-owner manifest))
         (lock (jolt-lock-hold! (aot-worker-lock manifest))))
     (define next-jobs (aot-manifest-tail manifest))
@@ -2915,15 +2758,51 @@
                                        (shdr (jirc-read-header p fp)))
                                   (check-hdr p shdr)))
                            (loop (cdr fs)))))))))))
+;; --- from an IR cache entry to a fasl ------------------------------------------
+;; A .jirc hit replays analyzed IR on Tier-0: no read, analysis or expansion, but
+;; interpreted until a fn tiers up, where a .so hit loads native code. So a
+;; namespace does not stay on its .jirc. Its first hit under a key leaves
+;; <base>.hit and nothing else: a key that is hit once and then moves (an edit
+;; loop, a CI job) never pays for Scheme it would not load. A hit that finds the
+;; marker is the second under the key, and its replay also emits each unit's
+;; Scheme (aot-replay-ir-units! with a capture) and publishes the .scm, and
+;; through the worker the .so, that the two-stage path publishes on its second
+;; miss (#2167). The run after that finds the .so first. The emit is this
+;; process's, in the foreground: it reads what the forms above each unit
+;; defined, which only a process that has run them has.
+;;
+;; A .scm younger than aot-scm-settle-seconds with no .so beside it is one a
+;; worker is still compiling, started by an earlier run: emitting it again would
+;; only start a second compile of the same text. Past that age the compile is
+;; taken to have died, and the hit emits again. JOLT_AOT_IR_UPGRADE=0 keeps
+;; every namespace on its .jirc.
+(define aot-scm-settle-seconds 600)
+(define (aot-ir-hit-marker base) (string-append base ".hit"))
+(define (aot-ir-upgrade?)
+  (and (not (aot-env-off? "JOLT_AOT_IR_UPGRADE"))
+       (aot-cache-writable?)))
+(define (aot-scm-settling? base)
+  (let ((scm (string-append base ".scm")))
+    (and (file-exists? scm)
+         (< (- (div (sa-epoch-ms) 1000) (aot-file-seconds scm)) aot-scm-settle-seconds))))
+(define (aot-ir-emit-on-hit? base)
+  (and (aot-ir-upgrade?)
+       (file-exists? (aot-ir-hit-marker base))
+       (not (aot-scm-settling? base))))
+;; best effort, as every other cache write: a marker that cannot be written only
+;; means the next hit is a first hit again
+(define (aot-ir-mark-hit! base)
+  (when (and (aot-ir-upgrade?) (not (file-exists? (aot-ir-hit-marker base))))
+    (guard (e (else #f))
+      (close-output-port (open-output-file (aot-ir-hit-marker base) 'replace)))))
 ;; Run a namespace's cached units in order, each as the source load ran it: on
 ;; Tier-0, under the name frame analysis left (ir-cache.ss jirc-r-name-frame!).
 ;; With CAP, a string port, each unit's Scheme is also emitted into it before the
 ;; unit runs, in the order and from the frame state the Tier-0 tee emits it on a
 ;; source load (compile-eval.ss jolt-compile-eval-form): the text of the
 ;; namespace's .scm. A refer-replacement warning belongs to the analysis this
-;; skips; without CAP it is printed again on replay, and with CAP it is written
-;; into CAP as (ns-err-println ...) at the same point in the unit order without
-;; printing in the emitting process.
+;; skips: it is printed again here, and with CAP also written into it as the
+;; (ns-err-println ...) the tee records at that point in the unit order.
 (define (aot-replay-ir-units! units cap file w fail-corrupt!)
   (let loop ((us units))
     (unless (null? us)
@@ -2931,12 +2810,11 @@
         (if (eq? (vector-ref u 0) 'warn)
             (guard (e (else (fail-corrupt!)))
               (let ((msg (vector-ref u 1)))
-                (if cap
-                    (begin
-                      (put-string cap "(ns-err-println ")
-                      (write msg cap)
-                      (put-string cap ")\n"))
-                    (ns-err-println msg))))
+                (when cap
+                  (put-string cap "(ns-err-println ")
+                  (write msg cap)
+                  (put-string cap ")\n"))
+                (ns-err-println msg)))
             (let-values (((thunk def-site sl sc wl wc)
                           (guard (e (else (fail-corrupt!)))
                             (let* ((uns (vector-ref u 0))
@@ -2983,12 +2861,10 @@
                           (ce-run-thunk #f thunk #f))))
                     (ce-run-thunk #f thunk #f))))))
       (loop (cdr us)))))
-;; OWN and BASE name the fasl this entry can become: a hit in the parent queues
-;; it for the worker, and a hit in the worker emits and publishes it
-;; (aot-run-jirc-so-job!).
-(define (aot-safe-load-ir-or-recompile name file source jirc-path full-key assumed-now own base)
+;; BASE names the fasl this entry becomes on its second hit (aot-ir-emit-on-hit?).
+(define (aot-safe-load-ir-or-recompile name file source jirc-path full-key assumed-now base)
   (let ((defs (vector name (make-hashtable string-hash string=?)))
-        (cap (and aot-in-worker (open-output-string))))
+        (cap (and (aot-ir-emit-on-hit? base) (open-output-string))))
     (define (recover! why)
       (aot-info (string-append why " ir-cache for " name ", recompiling"))
       (delete-file jirc-path #f)
@@ -3043,9 +2919,9 @@
            (cond
              ((not (eq? state 'ok)) (recover! "corrupt"))
              ((not (aot-assumptions-hold? assumed-now)) (recover! "stale-assumption"))
-             (cap (aot-publish-artifact-at! name base (get-output-string cap) (car decoded))
-                  (aot-upgrade-release! base))
-             (else (aot-enqueue-jirc-so! name file own base)))))))))
+             (cap (aot-info (string-append "emit-ir " name))
+                  (aot-publish-artifact-at! name base (get-output-string cap) (car decoded)))
+             (else (aot-ir-mark-hit! base)))))))))
 (define (aot-safe-load-or-recompile name file source base assumed-now)
   (let ((so (string-append base ".so"))
         (defs (vector name (make-hashtable string-hash string=?))))
@@ -3168,7 +3044,7 @@
           (parameterize ((aot-dep-sink #f) (io-file-read-sink #f))
             (aot-safe-load-ir-or-recompile name file source
                                            (vector-ref hit 1) (vector-ref hit 2)
-                                           (vector-ref hit 4) own (vector-ref hit 3))))
+                                           (vector-ref hit 4) (vector-ref hit 3))))
          (else
           ;; No .jirc candidate matched (or IR cache disabled): resolve from
           ;; on-disk sidecars directly so a primary .jirc from another variant

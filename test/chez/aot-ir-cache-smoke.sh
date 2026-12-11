@@ -5,14 +5,15 @@
 # warnings, Tier-0 tier-up, map mode/order and evaluation order across tier-up,
 # macro expansion replay across tier-up, legacy .t0/.so fallback, multi-variant
 # coexistence, :reenv user data round-trip, full-key mismatch safety,
-# encoding-error fallback, and the worker taking a hit .jirc to the .scm/.so the
+# encoding-error fallback, and a second .jirc hit publishing the .scm/.so the
 # legacy path publishes.
 set -e
 
 pass=0
 fails=0
-# A .jirc hit queues the namespace for the worker, which publishes its .so some
-# time later; every case but the last asserts on the .jirc path alone.
+# A namespace's second .jirc hit publishes its .scm and, through the worker some
+# time later, its .so. The cases that assert on the .jirc path alone turn that
+# off; the ones that follow a namespace to its .so unset it again.
 JOLT_AOT_IR_UPGRADE=0; export JOLT_AOT_IR_UPGRADE
 root="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
 jolt="${JOLT_BIN:-$root/target/release/jolt}"
@@ -497,7 +498,7 @@ else
   bad "(r) oversized count check failed: cnt_out='$cnt_out'"
 fi
 
-# --- Project 10: a hit .jirc becomes a .so in the worker ----------------------
+# --- Project 10: a second .jirc hit becomes a .so ------------------------------
 mkdir -p "$tmp/p10/src/up"
 cat > "$tmp/p10/src/up/macros.clj" <<'EOF'
 (ns up.macros)
@@ -510,7 +511,7 @@ cat > "$tmp/p10/src/up/util.clj" <<'EOF'
 (defprotocol Shown (show [this]))
 (extend-type Pt Shown (show [p] (str "pt:" (:x p) "," (:y p))))
 (def table {:k1 1 :k2 2 :k3 3 :k4 4 :k5 5 :k6 6 :k7 7 :k8 8 :k9 9 :k10 10 :k11 11})
-(defn label [s] (str/upper-case (str s #"a+b")))
+(defn label [s] (str/upper-case (str s "-ab")))
 EOF
 cat > "$tmp/p10/src/up/main.clj" <<'EOF'
 (ns up.main (:require [up.util :as u]))
@@ -530,32 +531,45 @@ run_p10() {
 }
 up_logged() { grep -c "\[jolt.aot\] $1 up\." "$tmp/log" || true; }
 up_cnt() { find "$c10" -name "*.$1" | wc -l | tr -d ' '; }
-u1="$(run_p10)"; u1_queued="$(up_logged queued-ir)"
-u2="$(run_p10)"; u2_hit_ir="$(up_logged hit-ir)"; u2_queued="$(up_logged queued-ir)"
+# run 1 misses, run 2 is the first hit and leaves a marker, run 3 is the second
+# hit and emits, run 4 comes while the .so may still be compiling and must not
+# emit again, and once the worker is done run 5 hits the .so
+u1="$(run_p10)"
+u2="$(run_p10)"; u2_hit_ir="$(up_logged hit-ir)"; u2_emit="$(up_logged emit-ir)"
+u2_marks="$(up_cnt hit)"; u2_scm="$(up_cnt scm)"
+u3="$(run_p10)"; u3_hit_ir="$(up_logged hit-ir)"; u3_emit="$(up_logged emit-ir)"; u3_scm="$(up_cnt scm)"
+u4="$(run_p10)"; u4_emit="$(up_logged emit-ir)"
 # the worker outlives the run: wait for it to publish and clean up after itself
 i=0
 while [ "$i" -lt 240 ]; do
-  if [ "$(up_cnt so)" = 3 ] && [ "$(up_cnt up)" = 0 ] && [ "$(up_cnt edn)" = 0 ]; then break; fi
+  if [ "$(up_cnt so)" = 3 ] && [ "$(up_cnt edn)" = 0 ]; then break; fi
   sleep 0.5; i=$((i+1))
 done
-u_so="$(up_cnt so)"; u_scm="$(up_cnt scm)"; u_up="$(up_cnt up)"; u_nobg="$(up_cnt nobg)"
-u3="$(run_p10)"; u3_hit="$(up_logged hit)"; u3_hit_ir="$(up_logged hit-ir)"; u3_queued="$(up_logged queued-ir)"
+u_so="$(up_cnt so)"
+u5="$(run_p10)"; u5_hit="$(up_logged hit)"; u5_hit_ir="$(up_logged hit-ir)"; u5_emit="$(up_logged emit-ir)"
+# with the upgrade off a namespace stays on its .jirc and leaves no marker
+c10o="$(mktemp -d)"
+for _ in 1 2 3; do
+  (cd "$tmp/p10" && JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$c10o" JOLT_QUIET=1 "$jolt" -e "$p10_expr" >/dev/null 2>&1) || true
+done
+u_off="$(find "$c10o" -name '*.hit' -o -name '*.scm' -o -name '*.so' | wc -l | tr -d ' ')"
 # the same project through the legacy path, publishing on its first miss
 (cd "$tmp/p10" && JOLT_AOT_CACHE=1 JOLT_AOT_IR_CACHE=0 JOLT_AOT_TWO_STAGE=0 JOLT_AOT_ASYNC=0 \
    JOLT_CACHE_DIR="$c10l" JOLT_QUIET=1 "$jolt" -e "$p10_expr" >/dev/null 2>&1) || true
 scm_of() { find "$1" -name '*.scm' | sort | while read -r f; do echo "== $(basename "$f")"; cat "$f"; done; }
 scm_of "$c10" > "$tmp/scm.up"; scm_of "$c10l" > "$tmp/scm.legacy"
-if [ -n "$u1" ] && [ "$u1" = "$u2" ] && [ "$u1" = "$u3" ] \
-   && [ "$u1_queued" = 0 ] && [ "$u2_hit_ir" = 3 ] && [ "$u2_queued" = 3 ] \
-   && [ "$u_so" = 3 ] && [ "$u_scm" = 3 ] && [ "$u_up" = 0 ] && [ "$u_nobg" = 0 ] \
-   && [ "$u3_hit" = 3 ] && [ "$u3_hit_ir" = 0 ] && [ "$u3_queued" = 0 ] \
+if [ -n "$u1" ] && [ "$u1" = "$u2" ] && [ "$u1" = "$u3" ] && [ "$u1" = "$u4" ] && [ "$u1" = "$u5" ] \
+   && [ "$u2_hit_ir" = 3 ] && [ "$u2_emit" = 0 ] && [ "$u2_marks" = 3 ] && [ "$u2_scm" = 0 ] \
+   && [ "$u3_hit_ir" = 3 ] && [ "$u3_emit" = 3 ] && [ "$u3_scm" = 3 ] \
+   && [ "$u4_emit" = 0 ] && [ "$u_so" = 3 ] \
+   && [ "$u5_hit" = 3 ] && [ "$u5_hit_ir" = 0 ] && [ "$u5_emit" = 0 ] && [ "$u_off" = 0 ] \
    && [ -s "$tmp/scm.legacy" ] && cmp -s "$tmp/scm.up" "$tmp/scm.legacy"; then
-  ok "(s) a hit .jirc is taken to the legacy path's .scm and .so by the worker, and the next run hits the .so"
+  ok "(s) a second .jirc hit publishes the legacy path's .scm and .so, once, and the run after the compile hits the .so"
 else
-  bad "(s) out1='$u1' out2='$u2' out3='$u3' queued1=$u1_queued hit-ir2=$u2_hit_ir queued2=$u2_queued so=$u_so scm=$u_scm up=$u_up nobg=$u_nobg hit3=$u3_hit hit-ir3=$u3_hit_ir queued3=$u3_queued scm-same=$(cmp -s "$tmp/scm.up" "$tmp/scm.legacy" && echo yes || echo no)"
+  bad "(s) out='$u1'/'$u2'/'$u3'/'$u4'/'$u5' hit-ir2=$u2_hit_ir emit2=$u2_emit marks2=$u2_marks scm2=$u2_scm hit-ir3=$u3_hit_ir emit3=$u3_emit scm3=$u3_scm emit4=$u4_emit so=$u_so hit5=$u5_hit hit-ir5=$u5_hit_ir emit5=$u5_emit off=$u_off scm-same=$(cmp -s "$tmp/scm.up" "$tmp/scm.legacy" && echo yes || echo no)"
   diff "$tmp/scm.up" "$tmp/scm.legacy" | head -20
 fi
-rm -rf "$c10" "$c10l"
+rm -rf "$c10" "$c10l" "$c10o"
 
 # (t) Object identity of repeated meta-less symbols and strings preserved across
 # source, .jirc replay, and upgraded .so (and upgraded .scm matches legacy)
@@ -583,9 +597,10 @@ id_logged() { grep -c "\[jolt.aot\] $1 id\." "$tmp/log" || true; }
 id_cnt() { find "$c11" -name "*.$1" | wc -l | tr -d ' '; }
 t1="$(run_p11)"
 t2="$(run_p11)"; t2_hit_ir="$(id_logged hit-ir)"
+t2b="$(run_p11)"; t2b_emit="$(id_logged emit-ir)"
 i=0
 while [ "$i" -lt 240 ]; do
-  if [ "$(id_cnt so)" = 1 ] && [ "$(id_cnt up)" = 0 ] && [ "$(id_cnt edn)" = 0 ]; then break; fi
+  if [ "$(id_cnt so)" = 1 ] && [ "$(id_cnt edn)" = 0 ]; then break; fi
   sleep 0.5; i=$((i+1))
 done
 t3="$(cd "$tmp/p11" && JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$c11" JOLT_DEBUG=1 JOLT_QUIET=1 \
@@ -595,12 +610,13 @@ t3_hit="$(id_logged hit)"; t3_hit_ir="$(id_logged hit-ir)"
    JOLT_CACHE_DIR="$c11l" JOLT_QUIET=1 "$jolt" -e "$p11_expr" >/dev/null 2>&1) || true
 scm_of "$c11" > "$tmp/id.scm.up"; scm_of "$c11l" > "$tmp/id.scm.legacy"
 if [ "$t1" = "[false false false] true" ] && [ "$t2" = "[false false false] true" ] \
-   && [ "$t2_hit_ir" = 1 ] && [ "$t3" = "[false false false] true" ] \
+   && [ "$t2_hit_ir" = 1 ] && [ "$t2b" = "$t2" ] && [ "$t2b_emit" = 1 ] \
+   && [ "$t3" = "[false false false] true" ] \
    && [ "$t3_hit" = 1 ] && [ "$t3_hit_ir" = 0 ] \
    && [ -s "$tmp/id.scm.legacy" ] && cmp -s "$tmp/id.scm.up" "$tmp/id.scm.legacy"; then
   ok "(t) repeated symbol/string identity and macro-spliced sharing preserved across source, .jirc, and upgraded .so"
 else
-  bad "(t) t1='$t1' t2='$t2' hit-ir2=$t2_hit_ir t3='$t3' hit3=$t3_hit hit-ir3=$t3_hit_ir scm-same=$(cmp -s "$tmp/id.scm.up" "$tmp/id.scm.legacy" && echo yes || echo no)"
+  bad "(t) t1='$t1' t2='$t2' hit-ir2=$t2_hit_ir t2b='$t2b' emit2b=$t2b_emit t3='$t3' hit3=$t3_hit hit-ir3=$t3_hit_ir scm-same=$(cmp -s "$tmp/id.scm.up" "$tmp/id.scm.legacy" && echo yes || echo no)"
   diff "$tmp/id.scm.up" "$tmp/id.scm.legacy" | head -20
 fi
 rm -rf "$c11" "$c11l"
@@ -624,9 +640,11 @@ rwu_cnt() { find "$c12" -name "*.$1" | wc -l | tr -d ' '; }
 rwu1="$(run_p12)"; rwu1_w="$(grep -c 'WARNING: map already refers' "$tmp/log" || true)"
 rwu2="$(run_p12)"; rwu2_w="$(grep -c 'WARNING: map already refers' "$tmp/log" || true)"
 rwu2_hi="$(grep -c '\[jolt.aot\] hit-ir rwu\.core' "$tmp/log" || true)"
+rwu2b="$(run_p12)"; rwu2b_w="$(grep -c 'WARNING: map already refers' "$tmp/log" || true)"
+rwu2b_e="$(grep -c '\[jolt.aot\] emit-ir rwu\.core' "$tmp/log" || true)"
 i=0
 while [ "$i" -lt 240 ]; do
-  if [ "$(rwu_cnt so)" = 1 ] && [ "$(rwu_cnt up)" = 0 ] && [ "$(rwu_cnt edn)" = 0 ]; then break; fi
+  if [ "$(rwu_cnt so)" = 1 ] && [ "$(rwu_cnt edn)" = 0 ]; then break; fi
   sleep 0.5; i=$((i+1))
 done
 rwu3="$(run_p12)"; rwu3_w="$(grep -c 'WARNING: map already refers' "$tmp/log" || true)"
@@ -637,11 +655,12 @@ rwu3_hi="$(grep -c '\[jolt.aot\] hit-ir rwu\.core' "$tmp/log" || true)"
 scm_of "$c12" > "$tmp/rwu.scm.up"; scm_of "$c12l" > "$tmp/rwu.scm.legacy"
 if [ "$rwu1" = 10 ] && [ "$rwu2" = 10 ] && [ "$rwu3" = 10 ] \
    && [ "$rwu1_w" = 1 ] && [ "$rwu2_w" = 1 ] && [ "$rwu2_hi" = 1 ] \
+   && [ "$rwu2b" = 10 ] && [ "$rwu2b_w" = 1 ] && [ "$rwu2b_e" = 1 ] \
    && [ "$rwu3_w" = 1 ] && [ "$rwu3_h" = 1 ] && [ "$rwu3_hi" = 0 ] \
    && [ -s "$tmp/rwu.scm.legacy" ] && cmp -s "$tmp/rwu.scm.up" "$tmp/rwu.scm.legacy"; then
   ok "(u) refer-replacement warning emitted into upgraded .scm/.so and prints on Run 1, Run 2, and .so hit"
 else
-  bad "(u) out=$rwu1/$rwu2/$rwu3 warn=$rwu1_w/$rwu2_w/$rwu3_w hit-ir2=$rwu2_hi hit3=$rwu3_h hit-ir3=$rwu3_hi scm-same=$(cmp -s "$tmp/rwu.scm.up" "$tmp/rwu.scm.legacy" && echo yes || echo no)"
+  bad "(u) out=$rwu1/$rwu2/$rwu2b/$rwu3 warn=$rwu1_w/$rwu2_w/$rwu2b_w/$rwu3_w emit2b=$rwu2b_e hit-ir2=$rwu2_hi hit3=$rwu3_h hit-ir3=$rwu3_hi scm-same=$(cmp -s "$tmp/rwu.scm.up" "$tmp/rwu.scm.legacy" && echo yes || echo no)"
   diff "$tmp/rwu.scm.up" "$tmp/rwu.scm.legacy" | head -20
 fi
 rm -rf "$c12" "$c12l"

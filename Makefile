@@ -2779,8 +2779,9 @@ aotcacheenvsmoke: testbin
 aottwostagesmoke: testbin
 	@sh test/chez/aot-two-stage-smoke.sh
 
-# Single-file binary IR cache (.jirc): Run 1 writes one .jirc per namespace and
-# Run 2 hits immediately without Scheme emission or Chez compile-file.
+# Single-file binary IR cache (.jirc): a namespace's first run writes one .jirc,
+# its next run hits it with no Scheme emit or Chez compile-file, and its second
+# hit publishes the .scm and .so the two-stage path publishes.
 aotircachesmoke: testbin
 	@sh test/chez/aot-ir-cache-smoke.sh
 
