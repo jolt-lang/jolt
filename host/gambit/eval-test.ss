@@ -143,6 +143,18 @@
 (check "(defprotocol Shape (perim [s]))" "Shape")
 (check "(defrecord Sq [w] Shape (perim [s] (* 4 (:w s))))" "user.Sq")
 (check "(perim (->Sq 5))" "20")
+;; wider than eight fields: the jrec* spill layout, through the generic copy,
+;; constructor and vector arms (records.ss generates no per-width code here)
+(check "(defrecord W9 [a b c d e f g h i])" "user.W9")
+(check "(defrecord W33 [f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22 f23 f24 f25 f26 f27 f28 f29 f30 f31 f32])" "user.W33")
+(check "(deftype T12 [a b c d e f g h i j k l])" "user.T12")
+(check (string-append "(let [w (->W9 1 2 3 4 5 6 7 8 9) v (apply ->W33 (range 33)) m (with-meta w {:m 1})]"
+                      " [(:i w) (:i (assoc w :a 0)) (:a (assoc w :a 0)) (= w (->W9 1 2 3 4 5 6 7 8 9))"
+                      "  (= (hash w) (hash (->W9 1 2 3 4 5 6 7 8 9))) (meta m) (= m w) (:i m)"
+                      "  (:f32 v) (:f0 (assoc v :f0 9)) (:f32 (assoc v :f0 9)) (count (assoc v :z 1))"
+                      "  (map? (dissoc w :a)) (:z (assoc w :z 1)) (.-l (T12. 0 1 2 3 4 5 6 7 8 9 10 11))"
+                      "  (:i (map->W9 {:a 1 :i 9}))])")
+       "[9 9 0 true true {:m 1} true 9 32 9 32 34 true 1 11 9]")
 ;; multimethods
 (check "(defmulti area :shape)" "#'user/area")
 (check "(area {:shape :circle :r 21})" "THREW")   ; no method yet -> throws

@@ -65,7 +65,7 @@
 ;; its fields in a value vector, jrec* (desc+ext+hasheq+meta + vals): two heap
 ;; objects, a vector indirection per read.
 ;;
-;; WIDE-N bounds the fixed-arity code generated for wide types: the
+;; WIDE-N bounds the fixed-arity code generated for wide types on Chez: the
 ;; constructor's positional arity, assoc's copy, jrec-copy. A type wider than
 ;; that still gets one inline record, built through apply over a list, as the
 ;; JVM's positional factory takes a type past twenty fields through `& overage`.
@@ -88,7 +88,10 @@
          (define (acc k i) (sym "jrec~a-f~a" k i))
          (define (mut k i) (sym "jrec~a-f~a-set!" k i))
          (define (fsyms k) (map fsym (range 0 (- k 1))))
-         (define wide-ks (range (+ mn 1) wn))
+         ;; the per-width clauses past MN: Chez only. Gambit's spill copy, ctor and
+         ;; vector build take a value vector at any width, so its wide types go
+         ;; through the else arms and the variadic ctor.
+         (define wide-ks (if gambit? '() (range (+ mn 1) wn)))
          ;; The base type jrec (desc ext hasheq meta) is defined in values.ss,
          ;; ahead of the dispatchers that test jrec?; the children inherit its
          ;; four fields. make-jrecN is the raw ctor, so every call passes the
@@ -276,7 +279,7 @@
                  (case (jrdesc-nfields desc)
                    ((0) (make-jrec0 desc (jrec-ext src) (jrec-hasheq src) (jrec-meta src)))
                    ,@(map copy-clause (range 1 mn))
-                   ,@(if gambit? '() (map copy-wide wide-ks))
+                   ,@(map copy-wide wide-ks)
                    (else
                     ,(if gambit?
                          '(make-jrec* desc (jrec-ext src) (jrec-hasheq src) (jrec-meta src)
