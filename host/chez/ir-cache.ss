@@ -15,7 +15,7 @@
 ;; or Chez compile-file on the critical path.
 
 (define jirc-magic-bv (string->utf8 "JOLTIR01"))
-(define jirc-format-version 4)
+(define jirc-format-version 5)
 (define jirc-header-len 36)
 
 ;; --- 64-bit dual-lane fixnum checksum (zero allocation) -----------------------
@@ -1088,13 +1088,18 @@
                           (jirc-w-u8! bw 1)
                           (jirc-w-varint! bw (intern-str! (vector-ref u 1))))
                         (begin
-                          ;; u = #(unit-ns line-base armed? name-frame node xlog)
+                          ;; u = #(unit-ns line-base armed? name-frame node xlog
+                          ;;       src-line src-col wrap-line wrap-col)
                           (jirc-w-u8! bw 0)
                           (jirc-w-varint! bw (intern-str! (vector-ref u 0)))
                           (let ((lb (vector-ref u 1)))
                             (jirc-w-varint! bw (if (fixnum? lb) lb 0)))
                           (jirc-w-u8! bw (if (vector-ref u 2) 1 0))
                           (jirc-w-name-frame! bw (vector-ref u 3))
+                          (jirc-w-varint! bw (if (fx>? (vector-length u) 6) (vector-ref u 6) 0))
+                          (jirc-w-varint! bw (if (fx>? (vector-length u) 7) (vector-ref u 7) 0))
+                          (jirc-w-varint! bw (if (fx>? (vector-length u) 8) (vector-ref u 8) 0))
+                          (jirc-w-varint! bw (if (fx>? (vector-length u) 9) (vector-ref u 9) 0))
                           (enc-unit-ir! (vector-ref u 0)
                                         (vector-ref u 4)
                                         (and (fx>? (vector-length u) 5) (vector-ref u 5))))))
@@ -1399,6 +1404,10 @@
                                             (lb (if (fx=? lb0 0) #f lb0))
                                             (armed (fx=? (jirc-r-u8! r) 1))
                                             (nb (jirc-r-name-frame! r))
+                                            (sl (jirc-r-varint! r))
+                                            (sc (jirc-r-varint! r))
+                                            (wl (jirc-r-varint! r))
+                                            (wc (jirc-r-varint! r))
                                             (shn (jirc-r-varint! r)))
                                        (jirc-r-check-count! r shn 1)
                                        (set! cur-shared (if (fx=? shn 0) #f (make-vector shn #!bwp)))
@@ -1416,7 +1425,7 @@
                                                    (hashtable-set! u-xlog cf (list (dec-val!)))))))
                                            (set! cur-shared #f)
                                            (loop (fx+ i 1)
-                                                 (cons (vector uns lb armed nb nd u-xlog) acc))))))
+                                                 (cons (vector uns lb armed nb nd u-xlog sl sc wl wc) acc))))))
                                     ((fx=? uk 1)
                                      (let ((msg (str-at (jirc-r-varint! r))))
                                        (loop (fx+ i 1)

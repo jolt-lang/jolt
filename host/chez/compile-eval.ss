@@ -52,6 +52,9 @@
 ;; loader.ss aot-capture-load-ir. Records each Tier-0-executed analyzed IR node
 ;; in order (plus refer-replacement warnings) with zero Scheme emission.
 (define jolt-ir-capture (make-thread-parameter #f))
+;; Reader (line . col) before the current top-level form in jolt-load-run-form,
+;; captured per IR unit so a .jirc replay wraps user exceptions at the same site.
+(define jolt-load-form-pos (make-thread-parameter #f))
 ;; A def that replaces a refer warns at analysis (host-contract.ss hc-intern!);
 ;; the captured Scheme carries the same line so a cached load prints it too.
 (set-hc-replacement-recorder!
@@ -1314,10 +1317,18 @@
                       (ce-capture-unit! cap (emit node ctx) base))
                     ;; Binary IR cache capture: record analyzed IR node directly (zero Scheme emit).
                     (when (and (vector? ircap) (not (vector-ref ircap 1)))
-                      (vector-set! ircap 0
-                                   (cons (vector ns base armed frame0 node
-                                                 (and (fx>? (hashtable-size xlog) 0) xlog))
-                                         (vector-ref ircap 0))))
+                      (let* ((cs (jolt-current-source))
+                             (sl (and (pmap? cs) (jolt-get cs hc-kw-line jolt-nil)))
+                             (sc (and (pmap? cs) (jolt-get cs hc-kw-column jolt-nil)))
+                             (wp (jolt-load-form-pos)))
+                        (vector-set! ircap 0
+                                     (cons (vector ns base armed frame0 node
+                                                   (and (fx>? (hashtable-size xlog) 0) xlog)
+                                                   (if (and (fixnum? sl) (fx>? sl 0)) sl 0)
+                                                   (if (and (fixnum? sc) (fx>? sc 0)) sc 0)
+                                                   (if (and (pair? wp) (fixnum? (car wp)) (fx>? (car wp) 0)) (car wp) 0)
+                                                   (if (and (pair? wp) (fixnum? (cdr wp)) (fx>? (cdr wp) 0)) (cdr wp) 0))
+                                           (vector-ref ircap 0)))))
                     ;; the IR the thunk interprets carries absolute lines
                     (ce-run-thunk cap thunk-or-punt #f))))))
         (begin
@@ -1530,12 +1541,13 @@
 (define (jolt-load-run-form w pos thunk)
   (if (not w)
       (thunk)
-      (ce-run-sited thunk
-        (lambda (raw)
-          (jolt-note-throw-source! raw)
-          (jolt-raise-thrown
-            (ce-load-exception raw (let ((s (vector-ref w 0))) (and (string? s) s))
-                               (car pos) (cdr pos)))))))
+      (parameterize ((jolt-load-form-pos pos))
+        (ce-run-sited thunk
+          (lambda (raw)
+            (jolt-note-throw-source! raw)
+            (jolt-raise-thrown
+              (ce-load-exception raw (let ((s (vector-ref w 0))) (and (string? s) s))
+                                 (car pos) (cdr pos))))))))
 
 ;; Compiler.eval: a call in an evaluated def's value that throws raises a
 ;; CompilerException at its own position, whether the eval is a REPL's, -e's,

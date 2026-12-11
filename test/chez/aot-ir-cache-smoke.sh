@@ -646,5 +646,48 @@ else
 fi
 rm -rf "$c12" "$c12l"
 
+# (v) User exception during .jirc replay is not treated as cache corruption:
+# .jirc stays intact, earlier top-level side effects run once, and the error
+# text matches a cache-off source load.
+mkdir -p "$tmp/p13/src/sx"
+cat > "$tmp/p13/src/sx/core.clj" <<'EOF'
+(ns sx.core)
+(println "BEFORE-THROW")
+(def line (or (read-line) (throw (ex-info "no input" {}))))
+EOF
+cat > "$tmp/p13/src/sx/expr.clj" <<'EOF'
+(ns sx.expr)
+(println "BEFORE-EXPR")
+(when-not (read-line) (throw (ex-info "no expr input" {})))
+EOF
+echo '{:paths ["src"]}' > "$tmp/p13/deps.edn"
+c13="$(mktemp -d)"
+# Cache-off baselines (empty stdin)
+sx_off_out="$(cd "$tmp/p13" && JOLT_AOT_CACHE=0 JOLT_QUIET=1 "$jolt" -e '(require (quote sx.core))' </dev/null 2>"$tmp/sx.off.err" || true)"
+sxe_off_err="$(cd "$tmp/p13" && JOLT_AOT_CACHE=0 JOLT_QUIET=1 "$jolt" -e '(require (quote sx.expr))' </dev/null 2>&1 >/dev/null || true)"
+# Warm both .jirc artifacts with non-empty stdin
+(cd "$tmp/p13" && printf 'ok\n' | JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$c13" JOLT_QUIET=1 "$jolt" -e '(require (quote sx.core))' >/dev/null 2>&1) || true
+(cd "$tmp/p13" && printf 'ok\n' | JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$c13" JOLT_QUIET=1 "$jolt" -e '(require (quote sx.expr))' >/dev/null 2>&1) || true
+# Warm .jirc hit with empty stdin
+sx_warm_out="$(cd "$tmp/p13" && JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$c13" JOLT_DEBUG=1 JOLT_QUIET=1 "$jolt" -e '(require (quote sx.core))' </dev/null 2>"$tmp/log" || true)"
+grep -v '^\[jolt\.' "$tmp/log" > "$tmp/sx.warm.err" || true
+sx_hi="$(grep -c '\[jolt.aot\] hit-ir sx\.core' "$tmp/log" || true)"
+sx_corrupt="$(grep -c 'corrupt ir-cache for sx\.core' "$tmp/log" || true)"
+sx_before="$(printf '%s\n' "$sx_warm_out" | grep -c '^BEFORE-THROW$' || true)"
+sx_jirc="$(find "$c13" -name '*sx.core*.jirc' | wc -l | tr -d ' ')"
+sxe_warm_err="$(cd "$tmp/p13" && JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$c13" JOLT_QUIET=1 "$jolt" -e '(require (quote sx.expr))' </dev/null 2>&1 >/dev/null || true)"
+sxe_jirc="$(find "$c13" -name '*sx.expr*.jirc' | wc -l | tr -d ' ')"
+if [ "$sx_hi" = 1 ] && [ "$sx_corrupt" = 0 ] && [ "$sx_before" = 1 ] \
+   && [ "$sx_jirc" = 1 ] && [ "$sxe_jirc" = 1 ] \
+   && [ "$sx_warm_out" = "$sx_off_out" ] \
+   && cmp -s "$tmp/sx.off.err" "$tmp/sx.warm.err" \
+   && [ "$sxe_warm_err" = "$sxe_off_err" ]; then
+  ok "(v) user throw during .jirc replay preserves artifact, runs side effects once, and matches cache-off error report"
+else
+  bad "(v) hi=$sx_hi corrupt=$sx_corrupt before=$sx_before jirc=$sx_jirc/$sxe_jirc out='$sx_warm_out' vs '$sx_off_out' err-same=$(cmp -s "$tmp/sx.off.err" "$tmp/sx.warm.err" && echo yes || echo no) expr-same=$([ "$sxe_warm_err" = "$sxe_off_err" ] && echo yes || echo no)"
+  diff -u "$tmp/sx.off.err" "$tmp/sx.warm.err" | head -20
+fi
+rm -rf "$c13"
+
 echo "aot-ir-cache smoke: $pass passed, $fails failed"
 [ "$fails" = 0 ]

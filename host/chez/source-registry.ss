@@ -139,7 +139,9 @@
                 ;; run-script! is the one that loads a FILE (a script, a `run
                 ;; FILE`, an alias's :main-opts), so it sits directly under the
                 ;; program's own frames on every script trace.
-                "cmd-run" "run-script!" "load-jolt-file*" "jolt-cli-run"))
+                "cmd-run" "run-script!" "load-jolt-file*"
+                "aot-replay-ir-units!" "aot-safe-load-ir-or-recompile"
+                "jolt-cli-run"))
     h))
 ;; The `jolt-` prefix rule is also what BOUNDS A FIBER BACKTRACE, which is not
 ;; obvious from here. A throw inside a go body has the whole scheduler below it

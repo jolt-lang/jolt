@@ -2874,36 +2874,64 @@
 ;; skips; without CAP it is printed again on replay, and with CAP it is written
 ;; into CAP as (ns-err-println ...) at the same point in the unit order without
 ;; printing in the emitting process.
-(define (aot-replay-ir-units! units cap)
+(define (aot-replay-ir-units! units cap file w fail-corrupt!)
   (let loop ((us units))
     (unless (null? us)
       (let ((u (car us)))
         (if (eq? (vector-ref u 0) 'warn)
-            (let ((msg (vector-ref u 1)))
-              (if cap
-                  (begin
-                    (put-string cap "(ns-err-println ")
-                    (write msg cap)
-                    (put-string cap ")\n"))
-                  (ns-err-println msg)))
-            (let* ((uns (vector-ref u 0))
-                   (lb  (vector-ref u 1))
-                   (armed (vector-ref u 2))
-                   (frame (vector-ref u 3))
-                   (nd  (vector-ref u 4))
-                   (xlog (vector-ref u 5))
-                   (saved5 (vector-ref frame 5)))
-              (unless (string=? uns (chez-current-ns)) (set-chez-ns! uns))
-              (let ((thunk (parameterize ((jolt-name-frame frame)
-                                          (jolt-emit-line-base lb)
-                                          (hc-expansion-log xlog))
-                             (ce-tier0-try-eval nd #f uns armed #f #f))))
-                (when (eq? thunk ce-tier0-punt)
-                  (error 'aot-replay-ir-units! "tier0 punted during IR cache replay"))
-                (when cap
-                  (vector-set! frame 5 saved5)
-                  (ce-capture-unit! cap (ce-emit-replayed-unit nd uns frame armed lb) lb))
-                (ce-run-thunk #f thunk #f)))))
+            (guard (e (else (fail-corrupt!)))
+              (let ((msg (vector-ref u 1)))
+                (if cap
+                    (begin
+                      (put-string cap "(ns-err-println ")
+                      (write msg cap)
+                      (put-string cap ")\n"))
+                    (ns-err-println msg))))
+            (let-values (((thunk def-site sl sc wl wc)
+                          (guard (e (else (fail-corrupt!)))
+                            (let* ((uns (vector-ref u 0))
+                                   (lb  (vector-ref u 1))
+                                   (armed (vector-ref u 2))
+                                   (frame (vector-ref u 3))
+                                   (nd  (vector-ref u 4))
+                                   (xlog (vector-ref u 5))
+                                   (sl  (vector-ref u 6))
+                                   (sc  (vector-ref u 7))
+                                   (wl  (vector-ref u 8))
+                                   (wc  (vector-ref u 9))
+                                   (saved5 (vector-ref frame 5)))
+                              (unless (string=? uns (chez-current-ns)) (set-chez-ns! uns))
+                              (let ((thunk (parameterize ((jolt-name-frame frame)
+                                                          (jolt-emit-line-base lb)
+                                                          (hc-expansion-log xlog))
+                                             (ce-tier0-try-eval nd #f uns armed #f #f))))
+                                (when (eq? thunk ce-tier0-punt)
+                                  (fail-corrupt!))
+                                (when cap
+                                  (vector-set! frame 5 saved5)
+                                  (ce-capture-unit! cap (ce-emit-replayed-unit nd uns frame armed lb) lb))
+                                (let ((ds (if armed
+                                              (parameterize ((jolt-emit-line-base #f))
+                                                (ce-def-site nd))
+                                              0)))
+                                  (values thunk ds sl sc wl wc)))))))
+              ;; User-code execution runs outside the corruption guard so a user
+              ;; exception propagates wrapped as a source load would, without
+              ;; deleting the .jirc artifact or re-running earlier forms.
+              (jolt-current-source
+                (cond ((and (fx>? sl 0) (fx>? sc 0))
+                       (jolt-hash-map hc-kw-line sl hc-kw-column sc hc-kw-file file))
+                      ((fx>? sl 0)
+                       (jolt-hash-map hc-kw-line sl hc-kw-file file))
+                      (else
+                       (jolt-hash-map hc-kw-file file))))
+              (let ((wrap-pos (and w (fx>? wl 0) (fx>? wc 0) (cons wl wc))))
+                (if wrap-pos
+                    (jolt-load-run-form w wrap-pos
+                      (lambda ()
+                        (parameterize ((ce-form-site def-site))
+                          (ce-run-thunk #f thunk #f))))
+                    (ce-run-thunk #f thunk #f))))))
       (loop (cdr us)))))
 ;; OWN and BASE name the fasl this entry can become: a hit in the parent queues
 ;; it for the worker, and a hit in the worker emits and publishes it
@@ -2940,18 +2968,28 @@
          (recover! "corrupt"))
         (else
          (when cap (ldr-need-compiler! file))
-         (let ((state (guard (e (else 'corrupt))
-                        (parameterize ((aot-loading-file file)
-                                       (jolt-def-capture defs)
-                                       (jolt-aot-capture #f)
-                                       (jolt-aot-tier0-tee #f)
-                                       (jolt-ir-capture #f))
-                          (ldr-with-compiled-ns-vars
-                            file
-                            (lambda ()
-                              (aot-replay-ir-units! (cdr decoded) cap)
-                              (aot-replay-def-ordinals! (car decoded)))))
-                        'ok)))
+         (let* ((w (vector (ldr-source-name file)))
+                (state
+                 (call/1cc
+                   (lambda (corrupt-k)
+                     (define (fail-corrupt!) (corrupt-k 'corrupt))
+                     (parameterize ((aot-loading-file file)
+                                    (jolt-def-capture defs)
+                                    (jolt-aot-capture #f)
+                                    (jolt-aot-tier0-tee #f)
+                                    (jolt-ir-capture #f)
+                                    (jolt-current-source (jolt-current-source))
+                                    (jolt-load-wrap #f))
+                       (ldr-with-compiled-ns-vars
+                         file
+                         (lambda ()
+                           (with-exception-handler
+                             (lambda (e) (jolt-note-throw-source! e) (raise-continuable e))
+                             (lambda ()
+                               (aot-replay-ir-units! (cdr decoded) cap file w fail-corrupt!)
+                               (guard (e (else (fail-corrupt!)))
+                                 (aot-replay-def-ordinals! (car decoded))))))))
+                     'ok))))
            (cond
              ((not (eq? state 'ok)) (recover! "corrupt"))
              ((not (aot-assumptions-hold? assumed-now)) (recover! "stale-assumption"))
