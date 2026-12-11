@@ -314,7 +314,8 @@
 ;;   :registered     the filters the kernel holds for the fd
 ;; fd-recs maps fd -> record and is read without a lock; a record is added on the
 ;; fd's first wait (or cancel!) and removed by forget!, which its owner calls only
-;; once nothing is using the fd, so no wait holds a record forget! has dropped.
+;; once nothing is using the fd. A straggler that still holds a dropped record
+;; finds it cancelled and empty, so it neither parks on it nor is resumed by it.
 (def ^:private fd-recs (atom {}))
 
 (defn- new-rec []
@@ -583,6 +584,11 @@
                   (let [st @(:st rec)]
                     (doseq [h (:threads st)] (thread-wake! h))
                     (unregister-persistent! rec fd)
+                    ;; the record is orphaned from here: anything still holding it
+                    ;; (a poller event read before the dissoc, a timer, a wait that
+                    ;; fetched it just before) finds no waiter to resume and returns
+                    ;; at once instead of registering under a record nobody reaches
+                    (vswap! (:st rec) assoc :read nil :write nil :threads #{} :cancelled? true)
                     (swap! fd-recs (fn [m] (if (identical? (get m fd) rec) (dissoc m fd) m)))
                     (into (vec (:waiters (:read st))) (:waiters (:write st)))))]
       (doseq [f woken] (jolt.host/fiber-resume f)))))
@@ -631,6 +637,11 @@
     (cond->
       {:pending (:pending s)
        :waits @waits
+       ;; the fds every wait returns from at once; one left for a number nobody
+       ;; owns would answer the next owner's waits
+       :cancelled (if persistent?
+                    (into #{} (keep (fn [[fd st]] (when (:cancelled? st) fd))) sts)
+                    (:cancelled s))
        ;; per fd, per filter — a loss is now attributable to a DIRECTION as well as
        ;; a stage, which is the whole point of printing this from a stress gate
        :fds (into {} (map (fn [[fd per-filt]]
