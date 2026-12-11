@@ -4756,6 +4756,7 @@
 ;; thread-local binding stack (dyn-binding.ss) into workers. pmap/pcalls/pvalues
 ;; (overlay, over `future`) light up once future-call exists here.
 (load "host/chez/java/concurrency.ss")
+(load "host/chez/java/cleaner.ss")
 ;; After concurrency.ss: take and poll wait as BlockingQueue.take does (ms->timeout).
 (load "host/chez/java/nio-watch.ss")               ; java.nio.file.WatchService (polling)
 (load "host/chez/thread-probe.ss")       ; OS thread state for the pinned-carrier sampler

@@ -1,0 +1,72 @@
+(ns cleaner-test
+  (:import [java.lang.ref Cleaner Cleaner$Cleanable]))
+
+(defn runnable [f]
+  (reify Runnable (run [_] (f))))
+
+(defn discard-referent! [cleaner action]
+  (.register cleaner (Object.) (runnable action)))
+
+(let [cleaner (Cleaner/create)
+      referent (Object.)
+      held (atom referent)
+      calls (atom 0)
+      cleanable (.register cleaner referent (runnable #(swap! calls inc)))]
+  (assert (instance? Cleaner$Cleanable cleanable))
+  (System/gc)
+  (assert (identical? referent @held))
+  (assert (zero? @calls))
+  (.clean cleanable)
+  (.clean cleanable)
+  (assert (= 1 @calls))
+  (assert (try (.register cleaner nil (runnable identity))
+               false (catch NullPointerException _ true)))
+  (assert (try (.register cleaner referent nil)
+               false (catch NullPointerException _ true))))
+
+(let [cleaner (Cleaner/create)
+      referent (Object.)
+      retained (atom referent)
+      throwing (.register cleaner referent (runnable #(throw (ex-info "explicit" {}))))]
+  (assert (= "explicit" (try (.clean throwing) (catch Exception e (ex-message e)))))
+  (assert (nil? (.clean throwing)))
+  (assert (identical? referent @retained)))
+
+;; Only the dispatcher can fulfil these promises. No subsequent Cleaner call
+;; or polling takes place while the test waits.
+(let [cleaner (Cleaner/create)
+      threw (promise)
+      cleaned (promise)]
+  (discard-referent! cleaner #(do (deliver threw true) (throw (ex-info "automatic" {}))))
+  (System/gc)
+  (assert (= true (deref threw 5000 :timeout)))
+  (discard-referent! cleaner #(deliver cleaned (.isDaemon (Thread/currentThread))))
+  (System/gc)
+  (assert (= true (deref cleaned 5000 :timeout))))
+
+;; A blocked cleaning action must not stop the mutators or a later collection.
+(let [cleaner (Cleaner/create)
+      entered (promise)
+      release (promise)
+      finished (promise)]
+  (discard-referent! cleaner #(do (deliver entered true) @release (deliver finished true)))
+  (System/gc)
+  (assert (= true (deref entered 5000 :timeout)))
+  (try
+    (System/gc)
+    (finally (deliver release true)))
+  (assert (= true (deref finished 5000 :timeout))))
+
+(let [cleaner (Cleaner/create)
+      total (atom 0)
+      cleanables (mapv (fn [_] (discard-referent! cleaner #(swap! total inc))) (range 100))
+      start (promise)
+      manual (future @start (doseq [c cleanables] (.clean c)))]
+  (deliver start true)
+  (System/gc)
+  (assert (nil? (deref manual 5000 :timeout)))
+  (doseq [c cleanables] (.clean c))
+  (assert (= 100 @total)))
+
+(shutdown-agents)
+(println "CLEANER-TEST OK")
