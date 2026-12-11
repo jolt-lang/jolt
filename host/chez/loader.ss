@@ -2502,25 +2502,21 @@
          (old-hdr (and fp (jirc-read-header primary fp)))
          (use-secondary?
           (and old-hdr
-               (fx=? (jirc-manifest-kind old-hdr) 1)
-               (equal? (jirc-manifest-deps old-hdr) deps)
-               (eqv? (jirc-manifest-res-ctx old-hdr) rctx)
-               (equal? (jirc-manifest-res old-hdr) res)
-               (equal? (jirc-manifest-ct-state old-hdr) ct-state)
-               (equal? (jirc-manifest-cti old-hdr) cti)
                (not (string=? (jirc-manifest-full-key old-hdr) full-key))))
-         (ok? (if use-secondary?
-                  (jirc-write-file! secondary fp 2 full-key '() 0 '() 'unknown '() stamps units)
-                  (jirc-write-file! primary fp 1 full-key deps rctx res ct-state cti stamps units))))
+         (target (if use-secondary? secondary primary))
+         (ok? (jirc-write-file! target fp 1 full-key deps rctx res ct-state cti stamps units)))
     (if ok?
         (begin
-          ;; If another checkout with a different res-ctx already owned primary,
-          ;; keep a separate .res sidecar for our res-ctx when non-empty.
-          (when (and old-hdr (not use-secondary?)
-                     (not (eqv? (jirc-manifest-res-ctx old-hdr) rctx))
-                     (pair? (jirc-manifest-res old-hdr)))
-            (aot-write-res-list! (aot-res-sidecar obase (jirc-manifest-res-ctx old-hdr))
-                                 (jirc-manifest-res old-hdr)))
+          ;; When a variant comes from a different resource-read context (e.g.
+          ;; two projects sharing a library checkout), keep an rctx-keyed .res
+          ;; sidecar so later runs in that context reproduce its full-key.
+          (when (and old-hdr
+                     (not (eqv? (jirc-manifest-res-ctx old-hdr) rctx)))
+            (if use-secondary?
+                (aot-write-res-list! (aot-res-sidecar obase rctx) res)
+                (when (pair? (jirc-manifest-res old-hdr))
+                  (aot-write-res-list! (aot-res-sidecar obase (jirc-manifest-res-ctx old-hdr))
+                                       (jirc-manifest-res old-hdr)))))
           (jolt-with-mutex ldr-tbl-mu
             (if use-secondary?
                 (hashtable-set! aot-jirc-hdr-memo name old-hdr)
