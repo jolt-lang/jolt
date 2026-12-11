@@ -2602,35 +2602,38 @@
               (else "UTF-8")))
       "UTF-8"))
 ;; Direct UTF-8 decode of bv[off .. off+len) matching Java's UTF-8 decoder:
-;; optimistically copies ASCII bytes straight into out (zero intermediate bv);
-;; on the first byte >= 128 (non-ASCII, BOM, or malformed), finishes in-place
-;; via %utf8-java-step when <= 256 bytes remain, or delegates large non-ASCII
-;; slices to utf8-bytes->string (Chez's C decoder behind %utf8-java-plain?).
+;; whole bytevectors and slices > 16 bytes go straight to utf8-bytes->string
+;; (4-byte-aligned %utf8-java-plain? + Chez's C utf8->string), avoiding both
+;; the byte-at-a-time loop cost at optimize-level 2 and discarding/re-decoding
+;; an ASCII prefix on non-ASCII buffers. Short proper slices (<= 16 bytes)
+;; decode directly into out without allocating a temporary slice bytevector,
+;; finishing any non-ASCII/BOM/malformed bytes in-place via %utf8-java-step.
 (define (decode-utf8-bv-slice bv off len)
-  (if (fx=? len 0)
-      (make-string 0)
-      (let ((out (make-string len))
-            (end (sa-ufx+ off len)))
-        (let loop ((i 0) (j off))
-          (if (sa-ufx<? j end)
-              (let ((b (bytevector-u8-ref bv j)))
-                (if (sa-ufx<? b 128)
-                    (begin
-                      (sa-ustring-set! out i (integer->char b))
-                      (loop (sa-ufx+ i 1) (sa-ufx+ j 1)))
-                    (if (fx<=? (sa-ufx- end j) 256)
-                        (let jloop ((j j) (o i))
-                          (if (sa-ufx>=? j end)
-                              (if (sa-ufx=? o len) out (substring out 0 o))
-                              (let-values (((c next) (%utf8-java-step bv j end #f)))
-                                (sa-ustring-set! out o (integer->char c))
-                                (jloop next (sa-ufx+ o 1)))))
-                        (if (and (fx=? off 0) (fx=? len (bytevector-length bv)))
-                            (utf8-bytes->string bv)
-                            (let ((slice (make-bytevector len)))
-                              (bytevector-copy! bv off slice 0 len)
-                              (utf8-bytes->string slice))))))
-              out)))))
+  (cond
+    ((fx=? len 0) (make-string 0))
+    ((and (fx=? off 0) (fx=? len (bytevector-length bv)))
+     (utf8-bytes->string bv))
+    ((fx>? len 16)
+     (let ((slice (make-bytevector len)))
+       (bytevector-copy! bv off slice 0 len)
+       (utf8-bytes->string slice)))
+    (else
+     (let ((out (make-string len))
+           (end (sa-ufx+ off len)))
+       (let loop ((i 0) (j off))
+         (if (sa-ufx<? j end)
+             (let ((b (bytevector-u8-ref bv j)))
+               (if (sa-ufx<? b 128)
+                   (begin
+                     (sa-ustring-set! out i (integer->char b))
+                     (loop (sa-ufx+ i 1) (sa-ufx+ j 1)))
+                   (let jloop ((j j) (o i))
+                     (if (sa-ufx>=? j end)
+                         (if (sa-ufx=? o len) out (substring out 0 o))
+                         (let-values (((c next) (%utf8-java-step bv j end #f)))
+                           (sa-ustring-set! out o (integer->char c))
+                           (jloop next (sa-ufx+ o 1)))))))
+             out))))))
 (define (decode-latin1-bv-slice bv off len)
   (let ((out (make-string len)))
     (let loop ((i 0) (j off))

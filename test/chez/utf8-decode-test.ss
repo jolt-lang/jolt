@@ -226,6 +226,43 @@
   (ok "large UTF-8 slice matches Java on malformed run past ASCII prefix"
       (string=? (host-new "String" mal-big 2 602 "UTF-8")
                 (utf8->string/java (u8-list->bytevector (append pad-a '(#xC0 #xAF) pad-a))))))
+;; Slice-threshold boundary coverage (0, 1, 15, 16, 17, 18, 32, 256, 257, 1024 bytes):
+;; whole bytevectors and flanked proper slices across pure ASCII, non-ASCII at
+;; start/middle/end, leading BOM, overlong, lone surrogate, and truncated tail.
+(let ((bad 0) (checked 0) (first-bad #f))
+  (define (check-payload tag bytes)
+    (let* ((n (length bytes))
+           (whole (u8-list->bytevector bytes))
+           (flanked (u8-list->bytevector (append '(#x80 #x80 #xC3) bytes '(#x80 #x80 #x80))))
+           (want (utf8->string/java whole)))
+      (set! checked (+ checked 1))
+      (unless (and (string=? (decode-bytevector whole '()) want)
+                   (string=? (decode-bytevector whole '("UTF-8")) want)
+                   (string=? (host-new "String" whole "UTF-8") want)
+                   (string=? (host-new "String" whole 0 n "UTF-8") want)
+                   (string=? (host-new "String" flanked 3 n "UTF-8") want)
+                   (string=? (host-new "String" flanked 3 n) want))
+        (set! bad (+ bad 1))
+        (unless first-bad (set! first-bad (list tag n))))))
+  (for-each
+   (lambda (n)
+     (check-payload 'ascii (make-list n 97))
+     (when (>= n 2)
+       (check-payload 'nonascii-start (append '(#xC3 #xA9) (make-list (- n 2) 97)))
+       (let ((m (quotient (- n 2) 2)))
+         (check-payload 'nonascii-mid (append (make-list m 97) '(#xC3 #xA9) (make-list (- n m 2) 97))))
+       (check-payload 'nonascii-end (append (make-list (- n 2) 97) '(#xC3 #xA9)))
+       (check-payload 'overlong-end (append (make-list (- n 2) 97) '(#xC0 #xAF)))
+       (check-payload 'trunc-tail (append (make-list (- n 1) 97) '(#xC3))))
+     (when (>= n 3)
+       (check-payload 'bom (append '(#xEF #xBB #xBF) (make-list (- n 3) 97)))
+       (check-payload 'surrogate-mid
+                      (let ((m (quotient (- n 3) 2)))
+                        (append (make-list m 97) '(#xED #xA0 #x80) (make-list (- n m 3) 97))))))
+   '(0 1 15 16 17 18 32 256 257 1024))
+  (when first-bad (printf "  first boundary mismatch: ~a\n" first-bad))
+  (ok (format "~a slice-threshold boundary payloads match Java whole and sliced" checked)
+      (= bad 0)))
 ;; Direct ISO-8859-1, US-ASCII, and hibyte slice paths
 (ok "ISO-8859-1 slice decodes bytes 0..255 without copying whole bv"
     (equal? (cps (host-new "String" (bv 65 0 127 128 200 255 66) 1 5 "ISO-8859-1"))
