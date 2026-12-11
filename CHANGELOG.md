@@ -253,6 +253,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the new var when Tier-0 recompiles it hot. The same holds across `remove-ns`.
   A `refer-clojure` that runs after a `:require` maps clojure.core's names
   back over the referred ones, as on the JVM.
+- **A `^long` or `^double` param no longer breaks a loop that Tier-0 moves to
+  compiled code.** When the param's last use was the loop's init, as in
+  `(defn f [^long start] (loop [i start] ...))`, the move cast the param's
+  cleared frame slot with `(long start)` and threw `ClassCastException` once
+  the loop got hot. That happened at the same call every run, a few hundred
+  calls in. The move now re-hints only the outer locals the loop names.
 - **`:refer :all` and `use` copy the target's public vars when they run.**
   A var the target namespace defines afterwards is no longer referred, as on
   the JVM.
