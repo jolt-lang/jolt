@@ -631,10 +631,16 @@
 
 ;; Lock-free read cache: tzp-tzif-snap is an immutable Chez hashtable published
 ;; under release ordering on miss. Readers never acquire a mutex.
+;;
+;; TZDIR is read once at startup and fixed for the process, matching the JVM
+;; and keeping cache hits free of locks, getenv(), and allocations. When TZDIR
+;; is set and non-empty at startup, TZif reads exclusively from that directory;
+;; when unset or empty, it reads from tzp-tzif-default-dir and falls back to
+;; bionic's tzdata bundles. Mid-process TZDIR changes do not alter TZif lookups
+;; or clear the cache.
 (define tzp-tzif-mu (make-mutex))
 (define tzp-tzif-backing (make-hashtable string-hash string=?))
 (define tzp-tzif-snap (hashtable-copy tzp-tzif-backing #f))
-(define tzp-tzif-loaded-dir #f)
 (define tzp-tzif-miss-count 0)
 
 ;; A non-empty environment variable, or #f. Read under tzp-mutex so getenv never
@@ -644,6 +650,7 @@
     (and (string? v) (fx>? (string-length v) 0) v)))
 
 (define tzp-tzif-default-dir "/usr/share/zoneinfo")
+(define tzp-tzif-dir (tzp-tzif-env "TZDIR"))
 
 ;; bionic (Android) has no file per zone. Every zone's TZif bytes sit in one
 ;; bundle, `tzdata`, behind an index (bionic libc/tzcode/bionic.cpp):
@@ -723,9 +730,10 @@
          (or (tzp-bionic-read-zone (car paths) zone)
              (loop (cdr paths))))))
 
-;; A zone's TZif bytes. TZDIR, when set, is the only place looked: it is how a
-;; caller says where zones live. Otherwise the usual directory of one file per
-;; zone, and then bionic's bundles for a zone that directory does not have.
+;; A zone's TZif bytes. TZDIR, when set at startup, is the only place looked:
+;; it is how a caller says where zones live. Otherwise the usual directory of
+;; one file per zone, and then bionic's bundles for a zone that directory does
+;; not have.
 (define (tzp-tzif-read-zone tzdir zone)
   (if tzdir
       (tzp-tzif-read-file (tzp-tzif-join-path tzdir zone))
@@ -742,15 +750,9 @@
              ((eq? hit 'miss) #f)
              ((not (tzp-tzif-valid-zone? zone)) #f)
              (else
-              (let* ((tzdir (tzp-tzif-env "TZDIR"))
-                     (dir (or tzdir tzp-tzif-default-dir))
-                     (bv  (tzp-tzif-read-zone tzdir zone))
+              (let* ((bv     (tzp-tzif-read-zone tzp-tzif-dir zone))
                      (parsed (and bv (guard (e (#t #f)) (tzp-tzif-parse-bytes bv)))))
                 (jolt-with-mutex tzp-tzif-mu
-                  (when (and tzp-tzif-loaded-dir (not (string=? tzp-tzif-loaded-dir dir)))
-                    (hashtable-clear! tzp-tzif-backing)
-                    (set! tzp-tzif-miss-count 0))
-                  (set! tzp-tzif-loaded-dir dir)
                   (let ((again (hashtable-ref tzp-tzif-backing zone #f)))
                     (cond
                       ((vector? again) again)
@@ -767,8 +769,8 @@
                       (else
                        ;; full: drop the remembered misses, not the parsed
                        ;; zones. Refusing to remember more made every new
-                       ;; miss past the cap read TZDIR and stat three paths
-                       ;; on each query, ahead of the libc memo.
+                       ;; miss past the cap stat up to three paths on each
+                       ;; query, ahead of the libc memo.
                        (when (fx>=? tzp-tzif-miss-count tzp-tzif-miss-cap)
                          (vector-for-each
                            (lambda (k)
