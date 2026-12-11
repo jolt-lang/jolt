@@ -12,87 +12,36 @@
 ;; --- the compiler's back half, loaded on first compile (#2196) ---------------
 ;; The image is two halves. The front (jolt.ir, jolt.analyzer.*, jolt.op-registry,
 ;; jolt.passes.fold/numeric/types*, jolt.backend-scheme.names) is what evaluation
-;; needs: the analyzer makes IR, the checker vets it and Tier-0 (interp.ss) runs it. The back (the other
-;; passes and jolt.backend-scheme.*) only runs when something compiles: a Tier-0
-;; punt, a tier-up, a direct-linked or guarded form, an AOT or `jolt build`
-;; emit. It is about 60% of the image, so the jolt binary carries it as the fasl
-;; "lazy:compiler-back" in its embedded blob (build-jolt.ss) and loads it here on
-;; first use. A source boot (bin/jolt, the gates, the seed mint) loads the whole
-;; image, so the back is there from the start.
+;; needs: the analyzer makes IR, the checker vets it and Tier-0 (interp.ss) runs
+;; it. The back (the other passes and jolt.backend-scheme.*) only runs when
+;; something compiles: a Tier-0 punt, a tier-up, a direct-linked or guarded form,
+;; an AOT or `jolt build` emit. It is about 60% of the image, so the jolt binary
+;; carries it as the lazy unit "compiler-back" (ns.ss register-lazy-ns-unit!),
+;; loaded on first use. A source boot (bin/jolt, the gates, the seed mint) loads
+;; the whole image, so the back is there from the start.
 ;;
-;; Everything that reaches the back goes through jolt-ensure-compiler-back!:
-;; the compile entry points below, specialize.ss, a require / find-ns of one of
-;; its namespaces (ns.ss ns-has-vars?), `jolt build`. The setters the runtime calls
-;; to configure the emitter while it boots go through jolt-compiler-back-config!,
-;; which queues them until the back loads, and the few emitter flags evaluation
-;; reads (trace frames, source registration) have host mirrors, so a run that
-;; never compiles never loads the back. test/chez/compiler-back-test.sh checks
+;; Everything that reaches the back loads it: the compile entry points below and
+;; specialize.ss through jolt-ensure-compiler-back!, `jolt build`, and a require,
+;; a namespace lookup or a var lookup in one of its namespaces (the triggers
+;; every lazy unit has). The setters the runtime calls to configure the emitter
+;; while it boots go through jolt-compiler-back-config!, which queues them until
+;; the back loads, and the few emitter flags evaluation reads (trace frames,
+;; source registration) have host mirrors, so a run that never compiles never
+;; loads the back. host/chez/lazy-units-smoke.sh (make lazyunits) checks
 ;; both: an eval-only run leaves it unloaded, a compile loads it and works.
-;; The build that splits the image bakes the back's namespace names in as
-;; jolt-compiler-back-namespaces; everywhere else the image is whole.
-(define jolt-compiler-back-namespaces
-  (let ((v (sa-baked-global 'jolt-compiler-back-lazy-namespaces)))
-    (if (pair? v) v '())))
-(define jolt-compiler-back-state
-  (if (pair? jolt-compiler-back-namespaces) 'pending 'loaded))
-(define jolt-compiler-back-mu (make-mutex))
-(define jolt-compiler-back-queue '())   ; config thunks, newest first
-(define (jolt-compiler-back-loaded?)
-  (and (eq? jolt-compiler-back-state 'loaded) (begin (memory-order-acquire) #t)))
-(define (jolt-compiler-back-load-code!)
-  ;; Chez's fasl loader and io.ss's blob reader, both found by name: Gambit
-  ;; shares this file and never gets here (its state starts 'loaded)
-  (let* ((fetch (sa-baked-global 'jolt-embedded-fasl))
-         (bv (and (procedure? fetch) (fetch "lazy:compiler-back"))))
-    (unless bv
-      (error 'jolt "the compiler's back half (lazy:compiler-back) is not in this binary"))
-    (let ((dbg (getenv "JOLT_DEBUG_COMPILER_BACK")))
-      (when dbg
-        (display "jolt: loading the compiler back half\n" (current-error-port))
-        ;; =trace names who asked: the frames of the continuation, innermost first
-        (when (equal? dbg "trace")
-          (let ((frames (sa-baked-global 'sa-continuation-frame-names)))
-            (when (procedure? frames)
-              (for-each (lambda (n) (display "  " (current-error-port))
-                                    (display n (current-error-port))
-                                    (newline (current-error-port)))
-                        (frames)))))))
-    ;; the loader counts its namespaces loaded from boot (loader.ss loaded-ns)
-    ((sa-baked-global 'load-compiled-from-port) (open-bytevector-input-port bv))))
+;;
+;; The unit is registered by the build that splits the image; everywhere else
+;; the image is whole and it is #f, which every operation below reads as loaded.
+(define jolt-compiler-back-unit (lazy-ns-unit "compiler-back"))
+(define (jolt-compiler-back-loaded?) (lazy-ns-unit-loaded? jolt-compiler-back-unit))
 (define (jolt-ensure-compiler-back!)
-  (unless (jolt-compiler-back-loaded?)
-    ;; recursive: the back's own load may reach a trigger (a find-ns), which
-    ;; finds it 'loading on this thread and returns
-    (jolt-with-mutex jolt-compiler-back-mu
-      (when (eq? jolt-compiler-back-state 'pending)
-        (set! jolt-compiler-back-state 'loading)
-        (let ((ok #f))
-          (dynamic-wind
-            (lambda () #f)
-            (lambda ()
-              ;; no collection mid-load (sa-call-deferring-collections): the
-              ;; load is a 27MB burst made while the program is paused
-              ;; wherever it first compiled (a tier-up inside a lazy seq walk),
-              ;; and collections inside it age the program's live objects
-              (sa-call-deferring-collections (* 64 1024 1024)
-                (lambda ()
-                  (jolt-compiler-back-load-code!)
-                  (for-each (lambda (t) (t)) (reverse jolt-compiler-back-queue))))
-              (set! jolt-compiler-back-queue '())
-              (set! ok #t))
-            (lambda ()
-              (if ok
-                  (begin (memory-order-release) (set! jolt-compiler-back-state 'loaded))
-                  (set! jolt-compiler-back-state 'pending)))))))))
+  (when jolt-compiler-back-unit (ensure-lazy-ns-unit! jolt-compiler-back-unit)))
 ;; Run THUNK, which configures the back half, now if it is loaded and when it
 ;; loads otherwise, in the order the calls were made.
 (define (jolt-compiler-back-config! thunk)
-  (if (jolt-compiler-back-loaded?)
-      (thunk)
-      (jolt-with-mutex jolt-compiler-back-mu
-        (if (eq? jolt-compiler-back-state 'loaded)
-            (thunk)
-            (set! jolt-compiler-back-queue (cons thunk jolt-compiler-back-queue))))))
+  (if jolt-compiler-back-unit
+      (lazy-ns-unit-config! jolt-compiler-back-unit thunk)
+      (thunk)))
 ;; A procedure calling the back-half var NS/VAR, which it resolves on its first
 ;; call, after loading the back.
 (define (compiler-back-fn ns var)
@@ -109,12 +58,6 @@
       (let ((f (var-deref ns var)))
         (when (procedure? f) (f val))))))
 (def-var! "jolt.host" "compiler-back-loaded?" (lambda () (jolt-compiler-back-loaded?)))
-;; require / find-ns of a back namespace (ns.ss ns-has-vars?)
-(set-ns-lazy-unit-hook!
-  (lambda (nm)
-    (and (not (jolt-compiler-back-loaded?))
-         (member nm jolt-compiler-back-namespaces)
-         (begin (jolt-ensure-compiler-back!) (jolt-compiler-back-loaded?)))))
 ;; The two emitter flags evaluation reads, mirrored on the host side while the
 ;; back is not loaded (interp.ss t0-source-reg?, jolt-ce-trace-frames? below).
 ;; Every setting made before it loads goes through these, so the mirror holds

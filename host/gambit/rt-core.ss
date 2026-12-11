@@ -620,8 +620,8 @@
 (define (var-table-entries)
   (jolt-with-mutex var-table-mu
     (let-values (((ks vs) (hashtable-entries var-table))) (cons ks vs))))
-;; The miss hook mirrors host/chez/rt.ss; Gambit loads nothing lazily, so it
-;; stays #f.
+;; The miss hook mirrors host/chez/rt.ss: ns.ss's lazy units set it. Gambit
+;; registers none, so it stays #f.
 (define var-table-miss-hook #f)
 (define (var-table-miss! ns k)
   (and var-table-miss-hook

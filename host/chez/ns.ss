@@ -539,15 +539,119 @@
                       (string-append "class " (jolt-class-name d)
                                      " cannot be cast to class clojure.lang.Symbol"))))))
 
-;; A namespace whose code is loaded on demand (the compiler's back half,
-;; compile-eval.ss jolt-ensure-compiler-back!) answers here once its unit loads:
-;; the hook loads it when NM is one of its namespaces and says whether it did.
-;; Only a miss pays for the hook, so a namespace that exists never reaches it.
-(define ns-lazy-unit-hook (lambda (nm) #f))
-(define (set-ns-lazy-unit-hook! f)
-  (set! ns-lazy-unit-hook f)
-  ;; a qualified var in one (jolt.backend-scheme/emit-top-form) loads it too
-  (set! var-table-miss-hook f))
+;; --- namespaces whose code loads on demand (#2196) --------------------------
+;; The jolt binary leaves parts of the seed out of its boot: the compiler's back
+;; half (unit "compiler-back", from the image) and pprint, clojure.repl and
+;; clojure.main ("prelude-tools", from the prelude). Each unit is the fasl
+;; "lazy:NAME" in the embedded blob, registered by the build at the point in the
+;; boot where its forms used to run (build.ss bld-emit-seed-split!). Its code
+;; loads the first time anything reaches one of its namespaces: a require
+;; (loader.ss load-namespace**), a namespace lookup (ns-has-vars? below), a var
+;; looked up or interned in it (rt.ss var-table-miss-hook), or a compile entry
+;; point (compile-eval.ss jolt-ensure-compiler-back!). A runtime with no units --
+;; a source boot, an app build, Gambit -- registers none, and a var-table miss
+;; pays one test of a #f hook.
+;;
+;; A unit: #(name state namespaces queue ns). STATE is pending, loading or
+;; loaded; QUEUE holds configuration thunks run once it loads (newest first);
+;; NS is the namespace current where the unit was registered, which its forms
+;; ran in when they were part of the boot (a defmulti interns into it).
+(define lazy-ns-unit-mu (make-mutex))
+(define lazy-ns-unit-by-ns (make-hashtable string-hash string=?))
+(define lazy-ns-units '())
+(define (lazy-ns-unit-namespaces u) (vector-ref u 2))
+(define (register-lazy-ns-unit! name namespaces)
+  (let ((u (vector name 'pending namespaces '() (chez-current-ns))))
+    (set! lazy-ns-units (cons u lazy-ns-units))
+    (for-each (lambda (nm) (hashtable-set! lazy-ns-unit-by-ns nm u)) namespaces)
+    (set! var-table-miss-hook ns-lazy-unit-hook)))
+;; The unit NAME, or #f when this runtime registered none by that name.
+(define (lazy-ns-unit name)
+  (let loop ((us lazy-ns-units))
+    (cond ((null? us) #f)
+          ((string=? (vector-ref (car us) 0) name) (car us))
+          (else (loop (cdr us))))))
+(define (lazy-ns-units-namespaces)
+  (apply append (map lazy-ns-unit-namespaces lazy-ns-units)))
+;; #f only for a registered unit whose code is not in yet.
+(define (lazy-ns-unit-loaded? u)
+  (or (not u)
+      (and (eq? (vector-ref u 1) 'loaded) (begin (memory-order-acquire) #t))))
+;; Chez's fasl loader and io.ss's blob reader, found by name: Gambit shares
+;; this file and registers no units.
+(define (lazy-ns-unit-load-code! u)
+  (let* ((name (vector-ref u 0))
+         (fetch (sa-baked-global 'jolt-embedded-fasl))
+         (bv (and (procedure? fetch) (fetch (string-append "lazy:" name))))
+         (dbg (getenv "JOLT_DEBUG_LAZY_UNITS")))
+    (unless bv
+      (error 'jolt (string-append "the lazy unit lazy:" name " is not in this binary")))
+    (when dbg
+      (display (string-append "jolt: loading lazy unit " name "\n") (current-error-port))
+      ;; =trace names who asked: the frames, innermost first
+      (when (equal? dbg "trace")
+        (let ((frames (sa-baked-global 'sa-continuation-frame-names)))
+          (when (procedure? frames)
+            (for-each (lambda (n)
+                        (display "  " (current-error-port))
+                        (display n (current-error-port))
+                        (newline (current-error-port)))
+                      (frames))))))
+    (let ((saved (chez-current-ns)))
+      (dynamic-wind
+        (lambda () (set-chez-ns! (vector-ref u 4)))
+        (lambda () ((sa-baked-global 'load-compiled-from-port) (open-bytevector-input-port bv)))
+        (lambda () (set-chez-ns! saved))))))
+;; Load U's code if it is not in. Another thread's load holds the mutex until it
+;; is done, so taking it waits for that load; this thread's own (a trigger from
+;; inside the unit's top level) re-enters the recursive mutex, finds it loading
+;; and returns. Answers #t when this call loaded U.
+(define (ensure-lazy-ns-unit! u)
+  (and
+    (not (lazy-ns-unit-loaded? u))
+    (jolt-with-mutex lazy-ns-unit-mu
+      ;; loading on this thread (a trigger from inside the unit) or loaded by
+      ;; the thread this one waited for: nothing to do here
+      (and
+        (eq? (vector-ref u 1) 'pending)
+        (begin
+        (vector-set! u 1 'loading)
+        (let ((ok #f))
+          (dynamic-wind
+            (lambda () #f)
+            (lambda ()
+              ;; no collection mid-load (sa-call-deferring-collections): the
+              ;; load is a 12-27MB burst made while the program is paused
+              ;; wherever it asked, and collections inside it age the
+              ;; program's live objects, not the load's
+              (sa-call-deferring-collections (* 64 1024 1024)
+                (lambda ()
+                  (lazy-ns-unit-load-code! u)
+                  (for-each (lambda (t) (t)) (reverse (vector-ref u 3)))))
+              (vector-set! u 3 '())
+              (set! ok #t))
+            (lambda ()
+              (if ok
+                  (begin (memory-order-release) (vector-set! u 1 'loaded))
+                  ;; a load that raised stays pending: the next use tries again
+                  (vector-set! u 1 'pending))))
+          ok))))))
+;; Run THUNK, which configures U's code, now if it is in and as it loads
+;; otherwise, in the order the calls were made.
+(define (lazy-ns-unit-config! u thunk)
+  (if (lazy-ns-unit-loaded? u)
+      (thunk)
+      (jolt-with-mutex lazy-ns-unit-mu
+        (if (eq? (vector-ref u 1) 'loaded)
+            (thunk)
+            (vector-set! u 3 (cons thunk (vector-ref u 3)))))))
+;; NM's unit, loaded if it is pending: #t when that made NM's code available.
+;; Only a miss pays for it, so a namespace that exists never reaches it.
+(define (ns-lazy-unit-hook nm)
+  (let ((u (hashtable-ref lazy-ns-unit-by-ns nm #f)))
+    (and u
+         (not (lazy-ns-unit-loaded? u))
+         (begin (ensure-lazy-ns-unit! u) (lazy-ns-unit-loaded? u)))))
 (define (ns-has-vars? nm)
   (or (hashtable-ref ns-has-vars-set nm #f)
       (and (ns-lazy-unit-hook nm)

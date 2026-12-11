@@ -82,7 +82,7 @@
 ;; Run THUNK with no collection until BUDGET more bytes are allocated, or the
 ;; cap the policy gave (sa-gc-defer-cap!), whichever comes first; past either,
 ;; collections run as ever. For a burst of allocation made while the program is
-;; paused in the middle of its own work, code loaded on first use (#2196): every
+;; paused in the middle of its own work, a lazy unit's load (ns.ss): every
 ;; collection inside it finds the program's current objects live and moves them
 ;; a generation older, where they outlive the moment they die in. The cell a
 ;; lazy seq walk was on then roots every cell realized after it until that
