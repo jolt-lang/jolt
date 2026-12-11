@@ -307,7 +307,10 @@
             (keyword (if (or (jolt-nil? ns) (not ns) (eq? ns '())) #f ns) (symbol-t-name a))))
          (else jolt-nil)))
     ((ns name)
-     (keyword (if (jolt-nil? ns) #f ns) (jolt-need-string name)))
+     (keyword (cond ((jolt-nil? ns) #f)
+                    ((string? ns) ns)
+                    (else (jolt-cast-throw ns "java.lang.String")))
+              (if (string? name) name (jolt-cast-throw name "java.lang.String"))))
     (args (throw-jvm (quote ArityException) "Wrong number of args passed to: keyword"))))
 
 ;; A case-lambda, not (. args): symbol is called per token by tools.reader and

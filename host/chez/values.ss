@@ -294,16 +294,10 @@
 
 ;; --- keywords: interned so identity works; optional namespace ----------------
 (define-record-type keyword-t (fields ns name khash) (nongenerative keyword-v1))
-(define keyword-table (make-hashtable string-hash string=?))
-;; The common no-ns keyword is interned in a table keyed by NAME directly, so a
-;; lookup of an already-interned :kw (the hot case — every (:kw x), map literal,
-;; keyword arg) is one hashtable-ref with NO allocation. The ns table keeps the
-;; combined key. Both share the keyword-t khash (equal-hash of the combined key),
-;; so hash values are unchanged.
-(define keyword-table-bare (make-hashtable string-hash string=?))
-;; NUL separator can't occur in a keyword ns/name, so the intern key is
-;; unambiguous (a "/" separator would collide ns="a" name="b/c" with ns="a/b").
-(define (keyword-intern-key ns name) (string-append (or ns "") "\x0;" name))
+;; Grow-only open-addressed tables holding keyword-t directly, split into bare
+;; (ns = #f) and namespaced (ns is a string) tables so neither hit path
+;; allocates (no combined "ns\0name" string-append) and neither takes a lock.
+;;
 ;; Interning has to be ATOMIC, and for a harder reason than the other side-tables
 ;; in the runtime: keyword equality IS identity (jolt=2-base answers keywords with
 ;; eq?, which is what makes (:k m) a pointer compare). Two threads racing the same
@@ -313,28 +307,207 @@
 ;; check and answered nil. 8 threads interning 4000 fresh names split 64 of them,
 ;; and (get {:kw-0 42} :kw-0) across the split came back nil.
 ;;
-;; Double-checked, exactly like rt.ss's jolt-var and for the same reasons. These
-;; are STRONG hashtables, so an unlocked single-key read walks consistent
-;; structure and the worst it can observe is a stale miss; the miss re-checks
-;; under the lock. So the hot path — every keyword after the first — is the same
-;; bare hashtable-ref it was, and only a first-ever intern pays the mutex.
+;; Concurrency: all writes (inserts and doublings) are serialized under
+;; keyword-table-mu, publish every new keyword-t or resized backing vector behind
+;; memory-order-release, and never delete or overwrite an occupied slot. Unlocked
+;; readers snapshot the current vector and walk linear probes: a hit returns the
+;; canonical keyword-t (valid even against an older snapshot, since keywords are
+;; immortal); a miss (#f slot) re-checks under keyword-table-mu against the
+;; current vector before creating and publishing a new keyword-t.
 ;; The lock is a leaf: compute-keyword-hasheq is pure arithmetic.
 (define keyword-table-mu (make-mutex))
+(define keyword-vec-bare (make-vector 1024 #f))
+(define keyword-cnt-bare 0)
+(define keyword-vec-ns (make-vector 256 #f))
+(define keyword-cnt-ns 0)
+
+;; Portable 28-bit string hash (stays inside 30-bit signed fixnums on 32-bit
+;; hosts: (h & #x3FFFFF) << 5 + h <= #x17FFFFDF < 2^29, and char <= #x10FFFF).
+;; Cold helpers (resize / lookup) share these; the hot path in `keyword`
+;; inlines the loop directly so neither bare nor namespaced hits pay any
+;; out-of-line Scheme calls.
+(define (kw-str-hash s seed)
+  (let ((n (string-length s)))
+    (let loop ((i 0) (h seed))
+      (if (sa-ufx<? i n)
+          (let ((h1 (sa-ufx+ (sa-ufxsll (sa-ufxand h #x3FFFFF) 5) h)))
+            (loop (sa-ufx+ i 1)
+                  (sa-ufxand (sa-ufxxor h1 (char->integer (sa-ustring-ref s i))) #x0FFFFFFF)))
+          h))))
+(define (kw-hash-bare name)
+  (let ((h (kw-str-hash name 5381)))
+    (sa-ufxxor h (sa-ufxsra h 14))))
+(define (kw-hash-ns ns name)
+  (let* ((h0 (kw-str-hash ns 5381))
+         (h (kw-str-hash name (sa-ufxand (sa-ufxxor (sa-ufx+ h0 1) #x5A5A5A5) #x0FFFFFFF))))
+    (sa-ufxxor h (sa-ufxsra h 14))))
+(define (kw-probe-bare vec name h)
+  (let ((mask (sa-ufx- (vector-length vec) 1))
+        (nlen (string-length name)))
+    (let loop ((idx (sa-ufxand h mask)))
+      (let ((kw (sa-uvector-ref vec idx)))
+        (cond ((not kw) #f)
+              ((let ((kn (keyword-t-name kw)))
+                 (or (eq? kn name)
+                     (and (sa-ufx=? (string-length kn) nlen) (string=? kn name))))
+               kw)
+              (else (loop (sa-ufxand (sa-ufx+ idx 1) mask))))))))
+(define (kw-probe-ns vec ns name h)
+  (let ((mask (sa-ufx- (vector-length vec) 1))
+        (nslen (string-length ns))
+        (nlen (string-length name)))
+    (let loop ((idx (sa-ufxand h mask)))
+      (let ((kw (sa-uvector-ref vec idx)))
+        (cond ((not kw) #f)
+              ((and (let ((kn (keyword-t-name kw)))
+                      (or (eq? kn name)
+                          (and (sa-ufx=? (string-length kn) nlen) (string=? kn name))))
+                    (let ((kns (keyword-t-ns kw)))
+                      (or (eq? kns ns)
+                          (and (sa-ufx=? (string-length kns) nslen) (string=? kns ns)))))
+               kw)
+              (else (loop (sa-ufxand (sa-ufx+ idx 1) mask))))))))
+(define (kw-table-put-bare! kw h)
+  (let* ((vec keyword-vec-bare)
+         (cap (vector-length vec))
+         (cnt (fx+ keyword-cnt-bare 1)))
+    (if (fx>=? (fx* cnt 2) cap)
+        (let* ((ncap (fx* cap 2))
+               (nmask (fx- ncap 1))
+               (nvec (make-vector ncap #f)))
+          (let copy ((i 0))
+            (when (fx<? i cap)
+              (let ((old (vector-ref vec i)))
+                (when old
+                  (let ins ((idx (fxand (kw-hash-bare (keyword-t-name old)) nmask)))
+                    (if (vector-ref nvec idx)
+                        (ins (fxand (fx+ idx 1) nmask))
+                        (vector-set! nvec idx old)))))
+              (copy (fx+ i 1))))
+          (let ins ((idx (fxand h nmask)))
+            (if (vector-ref nvec idx)
+                (ins (fxand (fx+ idx 1) nmask))
+                (vector-set! nvec idx kw)))
+          (set! keyword-cnt-bare cnt)
+          (memory-order-release)
+          (set! keyword-vec-bare nvec))
+        (let ((mask (fx- cap 1)))
+          (let ins ((idx (fxand h mask)))
+            (if (vector-ref vec idx)
+                (ins (fxand (fx+ idx 1) mask))
+                (begin
+                  (set! keyword-cnt-bare cnt)
+                  (memory-order-release)
+                  (vector-set! vec idx kw))))))))
+(define (kw-table-put-ns! kw h)
+  (let* ((vec keyword-vec-ns)
+         (cap (vector-length vec))
+         (cnt (fx+ keyword-cnt-ns 1)))
+    (if (fx>=? (fx* cnt 2) cap)
+        (let* ((ncap (fx* cap 2))
+               (nmask (fx- ncap 1))
+               (nvec (make-vector ncap #f)))
+          (let copy ((i 0))
+            (when (fx<? i cap)
+              (let ((old (vector-ref vec i)))
+                (when old
+                  (let ins ((idx (fxand (kw-hash-ns (keyword-t-ns old) (keyword-t-name old)) nmask)))
+                    (if (vector-ref nvec idx)
+                        (ins (fxand (fx+ idx 1) nmask))
+                        (vector-set! nvec idx old)))))
+              (copy (fx+ i 1))))
+          (let ins ((idx (fxand h nmask)))
+            (if (vector-ref nvec idx)
+                (ins (fxand (fx+ idx 1) nmask))
+                (vector-set! nvec idx kw)))
+          (set! keyword-cnt-ns cnt)
+          (memory-order-release)
+          (set! keyword-vec-ns nvec))
+        (let ((mask (fx- cap 1)))
+          (let ins ((idx (fxand h mask)))
+            (if (vector-ref vec idx)
+                (ins (fxand (fx+ idx 1) mask))
+                (begin
+                  (set! keyword-cnt-ns cnt)
+                  (memory-order-release)
+                  (vector-set! vec idx kw))))))))
+(define (keyword-intern-ns-slow ns name h)
+  (jolt-with-mutex keyword-table-mu
+    (or (kw-probe-ns keyword-vec-ns ns name h)
+        (let ((kw (make-keyword-t ns name (compute-keyword-hasheq ns name))))
+          (kw-table-put-ns! kw h)
+          kw))))
+(define (keyword-intern-bare-slow name h)
+  (jolt-with-mutex keyword-table-mu
+    (or (kw-probe-bare keyword-vec-bare name h)
+        (let ((kw (make-keyword-t #f name (compute-keyword-hasheq #f name))))
+          (kw-table-put-bare! kw h)
+          kw))))
+(define (keyword-lookup ns name)
+  (if ns
+      (kw-probe-ns keyword-vec-ns ns name (kw-hash-ns ns name))
+      (kw-probe-bare keyword-vec-bare name (kw-hash-bare name))))
+(define (keyword-intern-entries)
+  (jolt-with-mutex keyword-table-mu
+    (let ((acc '()))
+      (define (collect vec)
+        (let ((n (vector-length vec)))
+          (let loop ((i 0))
+            (when (fx<? i n)
+              (let ((kw (vector-ref vec i)))
+                (when kw (set! acc (cons kw acc))))
+              (loop (fx+ i 1))))))
+      (collect keyword-vec-bare)
+      (collect keyword-vec-ns)
+      acc)))
 (define (keyword ns name)
   (if ns
-      (let ((k (keyword-intern-key ns name)))
-        (or (hashtable-ref keyword-table k #f)
-            (jolt-with-mutex keyword-table-mu
-              (or (hashtable-ref keyword-table k #f)
-                  (let ((kw (make-keyword-t ns name (compute-keyword-hasheq ns name))))
-                    (hashtable-set! keyword-table k kw)
-                    kw)))))
-      (or (hashtable-ref keyword-table-bare name #f)
-          (jolt-with-mutex keyword-table-mu
-            (or (hashtable-ref keyword-table-bare name #f)
-                (let ((kw (make-keyword-t #f name (compute-keyword-hasheq #f name))))
-                  (hashtable-set! keyword-table-bare name kw)
-                  kw))))))
+      (let* ((nslen (string-length ns))
+             (nlen (string-length name))
+             (h (let loop ((i 0) (acc 5381))
+                  (if (sa-ufx<? i nslen)
+                      (loop (sa-ufx+ i 1)
+                            (sa-ufxand (sa-ufxxor (sa-ufx+ (sa-ufxsll (sa-ufxand acc #x3FFFFF) 5) acc)
+                                                  (char->integer (sa-ustring-ref ns i)))
+                                       #x0FFFFFFF))
+                      (let loop2 ((j 0) (acc (sa-ufxand (sa-ufxxor (sa-ufx+ acc 1) #x5A5A5A5) #x0FFFFFFF)))
+                        (if (sa-ufx<? j nlen)
+                            (loop2 (sa-ufx+ j 1)
+                                   (sa-ufxand (sa-ufxxor (sa-ufx+ (sa-ufxsll (sa-ufxand acc #x3FFFFF) 5) acc)
+                                                         (char->integer (sa-ustring-ref name j)))
+                                              #x0FFFFFFF))
+                            (sa-ufxxor acc (sa-ufxsra acc 14)))))))
+             (vec keyword-vec-ns)
+             (mask (sa-ufx- (vector-length vec) 1)))
+        (let probe ((idx (sa-ufxand h mask)))
+          (let ((kw (sa-uvector-ref vec idx)))
+            (cond ((not kw) (keyword-intern-ns-slow ns name h))
+                  ((and (let ((kn (keyword-t-name kw)))
+                          (or (eq? kn name)
+                              (and (sa-ufx=? (string-length kn) nlen) (string=? kn name))))
+                        (let ((kns (keyword-t-ns kw)))
+                          (or (eq? kns ns)
+                              (and (sa-ufx=? (string-length kns) nslen) (string=? kns ns)))))
+                   kw)
+                  (else (probe (sa-ufxand (sa-ufx+ idx 1) mask)))))))
+      (let* ((nlen (string-length name))
+             (h (let loop ((j 0) (acc 5381))
+                  (if (sa-ufx<? j nlen)
+                      (loop (sa-ufx+ j 1)
+                            (sa-ufxand (sa-ufxxor (sa-ufx+ (sa-ufxsll (sa-ufxand acc #x3FFFFF) 5) acc)
+                                                  (char->integer (sa-ustring-ref name j)))
+                                       #x0FFFFFFF))
+                      (sa-ufxxor acc (sa-ufxsra acc 14)))))
+             (vec keyword-vec-bare)
+             (mask (sa-ufx- (vector-length vec) 1)))
+        (let probe ((idx (sa-ufxand h mask)))
+          (let ((kw (sa-uvector-ref vec idx)))
+            (cond ((not kw) (keyword-intern-bare-slow name h))
+                  ((let ((kn (keyword-t-name kw)))
+                     (or (eq? kn name)
+                         (and (sa-ufx=? (string-length kn) nlen) (string=? kn name))))
+                   kw)
+                  (else (probe (sa-ufxand (sa-ufx+ idx 1) mask)))))))))
 (define (keyword? x) (keyword-t? x))
 
 ;; --- symbols: ns + name + meta; NOT interned (meta varies), = by ns/name ------

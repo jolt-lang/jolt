@@ -1971,6 +1971,10 @@
   ;; literal and a hinted receiver answer alike
   {:suite "kwdirect" :expr "(.compareTo :a :b)" :expected "-1"}
   {:suite "kwdirect" :expr "((fn [^clojure.lang.Keyword k] (.compareTo k :a)) :b)" :expected "1"}
+  ;; 2-arg keyword interning: identity across fresh string objects, nil vs empty
+  ;; ns, slash-bearing names, Keyword/find, and non-string ns rejection
+  {:suite "kwdirect" :expr "[(identical? (keyword (String. \"ns\") (String. \"a/b\")) (keyword \"ns\" \"a/b\")) (not (identical? (keyword \"a\" \"b/c\") (keyword \"a/b\" \"c\"))) (identical? (keyword nil (String. \"foo\")) :foo) (not (identical? (keyword nil \"a/b\") (keyword \"a\" \"b\"))) (not (identical? (keyword nil \"x\") (keyword \"\" \"x\")))]" :expected "[true true true true true]"}
+  {:suite "kwdirect" :expr "[(identical? (clojure.lang.Keyword/find (String. \"ns\") (String. \"a/b\")) (keyword \"ns\" \"a/b\")) (identical? (clojure.lang.Keyword/find nil (String. \"foo\")) :foo) (nil? (clojure.lang.Keyword/find \"no-such-ns-kw-unit\" \"nope\")) (try (keyword 123 \"a\") false (catch ClassCastException _ true))]" :expected "[true true true true]"}
   ;; (.m sb …) with a PROVEN StringBuilder target emits the accessor inline. Three
   ;; proof sources, all pinned below: a local bound to (StringBuilder.) with NO
   ;; hint in the source (init-proves-hint — the shape every string-building let

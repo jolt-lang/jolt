@@ -3946,12 +3946,10 @@
 (define (keyword-find . args)
   (let-values (((ns name)
                 (if (= (length args) 2)
-                    (values (let ((n (car args))) (if (jolt-nil? n) #f n)) (jolt-need-string (cadr args)))
+                    (values (let ((n (car args))) (if (jolt-nil? n) #f (jolt-need-string n))) (jolt-need-string (cadr args)))
                     (let ((s (jolt-symbol-new (car args))))   ; a symbol, or a string split at its first slash
                       (values (symbol-t-ns s) (symbol-t-name s))))))
-    (or (if ns
-            (hashtable-ref keyword-table (keyword-intern-key ns name) #f)
-            (hashtable-ref keyword-table-bare name #f))
+    (or (keyword-lookup ns name)
         jolt-nil)))
 (register-class-statics! "clojure.lang.Keyword"
   (list (cons "intern" (lambda args (apply jolt-keyword args)))
