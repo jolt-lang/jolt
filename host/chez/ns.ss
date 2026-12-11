@@ -559,7 +559,6 @@
 (define lazy-ns-unit-mu (make-mutex))
 (define lazy-ns-unit-by-ns (make-hashtable string-hash string=?))
 (define lazy-ns-units '())
-(define (lazy-ns-unit-name u) (vector-ref u 0))
 (define (lazy-ns-unit-namespaces u) (vector-ref u 2))
 (define (register-lazy-ns-unit! name namespaces)
   (let ((u (vector name 'pending namespaces '() (chez-current-ns))))
