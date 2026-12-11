@@ -36,8 +36,10 @@ expr='(require (quote ts.main)) (println (ts.main/run))'
 
 # JOLT_AOT_ASYNC=0: a publishing miss compiles its .so in-process, so the run
 # after it is a hit rather than racing a detached worker.
+# JOLT_AOT_IR_CACHE=0: opt out of Run-1 binary IR caching (.jirc) to exercise
+# the legacy two-stage .t0 -> .scm -> .so path (#2167).
 run() {
-  (cd "$tmp/proj" && JOLT_AOT_ASYNC=0 JOLT_CACHE_DIR="$cache" JOLT_DEBUG=1 \
+  (cd "$tmp/proj" && JOLT_AOT_IR_CACHE=0 JOLT_AOT_ASYNC=0 JOLT_CACHE_DIR="$cache" JOLT_DEBUG=1 \
      JOLT_QUIET=1 "$jolt" -e "$expr" 2>"$tmp/log") || true
 }
 count() { find "$cache" -name "*.$1" | wc -l | tr -d ' '; }

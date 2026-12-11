@@ -48,6 +48,10 @@
 ;; capture port (no in-process Chez eval/compile). Left #f for compiler-only
 ;; capture paths (clojure.core/compile, jolt.loader, jolt build, build-jolt).
 (define jolt-aot-tier0-tee (make-thread-parameter #f))
+;; Binary IR cache capture sink (#f or #(reversed-units aborted?)), set by
+;; loader.ss aot-capture-load-ir. Records each Tier-0-executed analyzed IR node
+;; in order (plus refer-replacement warnings) with zero Scheme emission.
+(define jolt-ir-capture (make-thread-parameter #f))
 ;; A def that replaces a refer warns at analysis (host-contract.ss hc-intern!);
 ;; the captured Scheme carries the same line so a cached load prints it too.
 (set-hc-replacement-recorder!
@@ -56,7 +60,10 @@
       (when cap
         (put-string cap "(ns-err-println ")
         (write msg cap)
-        (put-string cap ")\n")))))
+        (put-string cap ")\n")))
+    (let ((ircap (jolt-ir-capture)))
+      (when (and (vector? ircap) (not (vector-ref ircap 1)))
+        (vector-set! ircap 0 (cons (vector 'warn msg) (vector-ref ircap 0)))))))
 
 ;; clojure.lang.Compiler/LINE and /COLUMN — derefable cells (Vars on the JVM)
 ;; holding the line/column of the form being compiled. Macros read @Compiler/LINE
@@ -786,6 +793,7 @@
         (munge (var-deref "jolt.backend-scheme.names" "munge-name")))
     (parameterize ((jolt-aot-capture #f)
                    (jolt-aot-tier0-tee #f)
+                   (jolt-ir-capture #f)
                    (jolt-eval-site-armed #f)
                    (jolt-emit-line-base (and (fixnum? lb) lb))
                    (jolt-name-frame
@@ -865,6 +873,7 @@
       (guard (e (#t #f))
         (parameterize ((jolt-aot-capture #f)
                        (jolt-aot-tier0-tee #f)
+                       (jolt-ir-capture #f)
                        (jolt-eval-site-armed #f)
                        (jolt-name-frame (make-jolt-name-frame (jolt-form-name-base 0 ns "k:"))))
           (let* ((ctx (make-analyze-ctx ns))
@@ -1225,8 +1234,8 @@
                               (run0)))
                  run0)))
     (parameterize ((jolt-unit-line-base base))
-      (if cap
-          (parameterize ((jolt-aot-capture #f) (jolt-aot-tier0-tee #f)) (run))
+      (if (or cap (jolt-ir-capture))
+          (parameterize ((jolt-aot-capture #f) (jolt-aot-tier0-tee #f) (jolt-ir-capture #f)) (run))
           (run)))))
 
 ;; a cache file replays the units in order, each after its base
@@ -1286,9 +1295,12 @@
                       (ce-tier0-try-eval node ctx ns armed form outer))))
               (if (eq? thunk-or-punt ce-tier0-punt)
                   (begin
+                    (let ((ircap (jolt-ir-capture)))
+                      (when (vector? ircap) (vector-set! ircap 1 #t)))
                     (vector-set! frame 5 saved5)
                     (ce-run-emitted (emit node ctx) form ns outer base))
-                  (let ((cap (jolt-aot-capture)))
+                  (let ((cap (jolt-aot-capture))
+                        (ircap (jolt-ir-capture)))
                     ;; Emit-only tee for Tier-0 AOT cache admission: emit Scheme from
                     ;; the pre-analyzed IR directly into `cap` without calling Chez
                     ;; eval, then run the Tier-0 thunk. Reset frame slot 5 first so
@@ -1296,11 +1308,19 @@
                     (when (and cap (jolt-aot-tier0-tee))
                       (vector-set! frame 5 saved5)
                       (ce-capture-unit! cap (emit node ctx) base))
+                    ;; Binary IR cache capture: record analyzed IR node directly (zero Scheme emit).
+                    (when (and (vector? ircap) (not (vector-ref ircap 1)))
+                      (vector-set! ircap 0
+                                   (cons (vector ns base armed (vector-ref frame 0) node)
+                                         (vector-ref ircap 0))))
                     ;; the IR the thunk interprets carries absolute lines
                     (ce-run-thunk cap thunk-or-punt #f))))))
-        (let ((scm (parameterize ((hc-probe-expansions probe) (jolt-emit-line-base base))
-                     (jolt-analyze-emit-form form ns))))
-          (ce-run-emitted scm form ns outer base)))))
+        (begin
+          (let ((ircap (jolt-ir-capture)))
+            (when (vector? ircap) (vector-set! ircap 1 #t)))
+          (let ((scm (parameterize ((hc-probe-expansions probe) (jolt-emit-line-base base))
+                       (jolt-analyze-emit-form form ns))))
+            (ce-run-emitted scm form ns outer base))))))
 
 ;; Source string -> value (read one form, compile + eval on Chez, in the
 ;; top-level environment where rt.ss's runtime procedures live).

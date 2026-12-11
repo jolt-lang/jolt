@@ -9,6 +9,8 @@
 ;; gates load compile-eval.ss but NOT this file, so the corpus/unit/sci runners
 ;; keep their alias-only `require` and are unaffected.
 
+(load "host/chez/ir-cache.ss")
+
 ;; --- search roots -----------------------------------------------------------
 ;; An ordered list of directory strings. `require` searches them left to right.
 ;; The CLI seeds this with the project's resolved deps roots (jolt.deps) plus the
@@ -803,6 +805,8 @@
                                           (jolt-aot-capture)))
                    (jolt-aot-tier0-tee (and (equal? path (jolt-aot-capture-file))
                                             (jolt-aot-tier0-tee)))
+                   (jolt-ir-capture (and (equal? path (jolt-aot-capture-file))
+                                         (jolt-ir-capture)))
                    (jolt-load-wrap #f))
       (ldr-with-file-vars path
         (lambda ()
@@ -1232,26 +1236,55 @@
 ;;              bakes in beyond its var names; the string is their digest
 ;;   relevant — it defines (or may define) macros/records/protocols/forwarded vars
 ;;   unknown  — no artifact for this exact source (just edited, never compiled)
+;; Memoized .jirc manifest headers per namespace (vector or 'none when absent).
+(define aot-jirc-hdr-memo (make-hashtable string-hash string=?))
+(define (aot-jirc-primary-path obase) (string-append obase ".jirc"))
+(define (aot-jirc-header name own)
+  (let ((cached (hashtable-ref aot-jirc-hdr-memo name 'miss)))
+    (if (not (eq? cached 'miss))
+        (and (vector? cached) cached)
+        (let* ((fp (aot-runtime-fingerprint))
+               (hdr (and own fp
+                         (jirc-read-header (aot-jirc-primary-path (aot-base-for-own name own)) fp))))
+          (jolt-with-mutex ldr-tbl-mu
+            (hashtable-set! aot-jirc-hdr-memo name (or hdr 'none)))
+          hdr))))
+(define (aot-read-deps name own obase)
+  (let ((hdr (aot-jirc-header name own)))
+    (if (and hdr (fx=? (jirc-manifest-kind hdr) 1))
+        (jirc-manifest-deps hdr)
+        (aot-read-dep-list (aot-dep-sidecar obase)))))
+(define (aot-read-res name own obase)
+  (let ((hdr (aot-jirc-header name own))
+        (rctx (aot-res-ctx name)))
+    (if (and hdr (fx=? (jirc-manifest-kind hdr) 1) (eqv? (jirc-manifest-res-ctx hdr) rctx))
+        (jirc-manifest-res hdr)
+        (aot-read-dep-list (aot-res-sidecar obase rctx)))))
+
 (define aot-ct-state-memo (make-hashtable string-hash string=?))
 (define (aot-ct-state name)
   (let ((cached (hashtable-ref aot-ct-state-memo name 'miss)))
     (if (not (eq? cached 'miss))
         cached
         (let* ((own (aot-own-key name))
-               (v (if (not own)
-                      'unknown
-                      (let ((p (aot-ct-sidecar (aot-base-for-own name own))))
-                        ;; gone between the check and the read (another
-                        ;; process's cache upkeep): as if never written
-                        (if (not (file-exists? p))
-                            'unknown
-                            (let ((s (guard (e (else "")) (read-file-string p))))
-                              (cond
-                                ((and (fx>? (string-length s) 0)
-                                      (char=? #\1 (string-ref s 0)))
-                                 'relevant)
-                                ((aot-ct-inert-surface s))
-                                (else 'unknown))))))))
+               (hdr (and own (aot-jirc-header name own)))
+               (v (cond
+                    ((not own) 'unknown)
+                    ((and hdr (fx=? (jirc-manifest-kind hdr) 1))
+                     (jirc-manifest-ct-state hdr))
+                    (else
+                     (let ((p (aot-ct-sidecar (aot-base-for-own name own))))
+                       ;; gone between the check and the read (another
+                       ;; process's cache upkeep): as if never written
+                       (if (not (file-exists? p))
+                           'unknown
+                           (let ((s (guard (e (else "")) (read-file-string p))))
+                             (cond
+                               ((and (fx>? (string-length s) 0)
+                                     (char=? #\1 (string-ref s 0)))
+                                'relevant)
+                               ((aot-ct-inert-surface s))
+                               (else 'unknown)))))))))
           (jolt-with-mutex ldr-tbl-mu (hashtable-set! aot-ct-state-memo name v))
           v))))
 ;; "0 <surface>" → the surface string; anything else (an older "0" with no
@@ -1279,19 +1312,22 @@
 (define aot-assumed-memo (make-hashtable string-hash string=?))
 (define (aot-assumed-inert name own)
   (or (hashtable-ref aot-assumed-memo name #f)
-      (let ((v (fold-right
-                 (lambda (line acc)
-                   (let ((sp (let loop ((i 0))
-                               (cond ((fx=? i (string-length line)) #f)
-                                     ((char=? #\space (string-ref line i)) i)
-                                     (else (loop (fx+ i 1)))))))
-                     (if (and sp (fx>? sp 0) (fx<? (fx+ sp 1) (string-length line)))
-                         (cons (cons (substring line 0 sp)
-                                     (substring line (fx+ sp 1) (string-length line)))
-                               acc)
-                         acc)))
-                 '()
-                 (aot-read-dep-list (aot-cti-sidecar (aot-base-for-own name own))))))
+      (let* ((hdr (aot-jirc-header name own))
+             (v (if (and hdr (fx=? (jirc-manifest-kind hdr) 1))
+                    (jirc-manifest-cti hdr)
+                    (fold-right
+                      (lambda (line acc)
+                        (let ((sp (let loop ((i 0))
+                                    (cond ((fx=? i (string-length line)) #f)
+                                          ((char=? #\space (string-ref line i)) i)
+                                          (else (loop (fx+ i 1)))))))
+                          (if (and sp (fx>? sp 0) (fx<? (fx+ sp 1) (string-length line)))
+                              (cons (cons (substring line 0 sp)
+                                          (substring line (fx+ sp 1) (string-length line)))
+                                    acc)
+                              acc)))
+                      '()
+                      (aot-read-dep-list (aot-cti-sidecar (aot-base-for-own name own)))))))
         (jolt-with-mutex ldr-tbl-mu (hashtable-set! aot-assumed-memo name v))
         v)))
 ;; The surface DEP contributes to a key computed with ASSUMED (the recorded
@@ -1889,9 +1925,7 @@
 (define aot-res-digest-memo (make-hashtable string-hash string=?))
 (define (aot-res-digest name own)
   (or (hashtable-ref aot-res-digest-memo name #f)
-      (let ((d (aot-res-fold (aot-read-dep-list
-                               (aot-res-sidecar (aot-base-for-own name own)
-                                                (aot-res-ctx name))))))
+      (let ((d (aot-res-fold (aot-read-res name own (aot-base-for-own name own)))))
         (jolt-with-mutex ldr-tbl-mu (hashtable-set! aot-res-digest-memo name d))
         d)))
 
@@ -1980,6 +2014,7 @@
       (aot-drop-derived-memos!))))
 ;; caller holds ldr-tbl-mu
 (define (aot-drop-derived-memos!)
+  (hashtable-clear! aot-jirc-hdr-memo)
   (hashtable-clear! aot-dep-digest-memo)
   (hashtable-clear! aot-res-digest-memo)
   (hashtable-clear! aot-ct-state-memo)
@@ -2082,8 +2117,7 @@
             (begin
               (jolt-with-mutex ldr-tbl-mu (hashtable-set! aot-dep-inflight ik #t))
               (let* ((assumed (aot-assumed-inert name own))
-                     (deps (sort string<? (aot-read-dep-list
-                                            (aot-dep-sidecar (aot-base-for-own name own)))))
+                     (deps (sort string<? (aot-read-deps name own (aot-base-for-own name own))))
                      (d (fold-left (lambda (h dep) (aot-hash-mix h (aot-dep-contribution dep assumed))) 17 deps)))
                 (jolt-with-mutex ldr-tbl-mu
                   (hashtable-delete! aot-dep-inflight ik)
@@ -2093,17 +2127,18 @@
 ;; the files this compile read, then the data readers. A namespace with no
 ;; recorded deps or reads (or none cacheable) folds to the digest of the empty
 ;; list, so the suffix is constant for the whole leaf case rather than absent.
-(define (aot-base-full name own deps res)
+(define (aot-full-key-suffix name own deps res)
   (let ((assumed (aot-assumed-inert name own)))
-    (string-append (aot-base-for-own name own) "-"
-                   (number->string
-                     (aot-hash-mix
-                       (aot-hash-mix
-                         (fold-left (lambda (h dep) (aot-hash-mix h (aot-dep-contribution dep assumed))) 17
-                                    (sort string<? deps))
-                         (aot-res-fold res))
-                       (aot-readers-digest))
-                     16))))
+    (number->string
+      (aot-hash-mix
+        (aot-hash-mix
+          (fold-left (lambda (h dep) (aot-hash-mix h (aot-dep-contribution dep assumed))) 17
+                     (sort string<? deps))
+          (aot-res-fold res))
+        (aot-readers-digest))
+      16)))
+(define (aot-base-full name own deps res)
+  (string-append (aot-base-for-own name own) "-" (aot-full-key-suffix name own deps res)))
 ;; Tee the per-form emitted Scheme (compile-eval.ss jolt-aot-capture) while running
 ;; the normal load loop, so a cache miss reproduces the EXACT interleaved analyze
 ;; →eval semantics (forward macro refs and same-file requires expand correctly).
@@ -2172,11 +2207,31 @@
 (define (aot-two-stage?)
   (and (not (aot-env-off? "JOLT_AOT_TWO_STAGE"))
        (aot-tier0-cache-mode?)))
+;; Single-file binary IR cache (.jirc, ir-cache.ss): on by default when
+;; two-stage Tier-0 caching is active. Captures analyzed jolt.ir on Run 1 into
+;; one binary file per namespace so Run 2 hits immediately without emitting
+;; Scheme or invoking Chez compile-file. JOLT_AOT_IR_CACHE=0 opts back into the
+;; legacy two-stage .t0 -> .scm -> .so path; JOLT_AOT_TWO_STAGE=0 keeps direct
+;; Run-1 .so publishing.
+(define (aot-ir-cache-enabled?)
+  (and (not (aot-env-off? "JOLT_AOT_IR_CACHE"))
+       (aot-two-stage?)))
+(define (aot-capture-load-ir file src)
+  (ldr-need-compiler! file)
+  (let ((ircap (vector '() #f)))
+    (parameterize ((jolt-aot-capture #f)
+                   (jolt-aot-tier0-tee #f)
+                   (jolt-aot-capture-file file)
+                   (jolt-ir-capture ircap))
+      (load-jolt-file* file src)
+      (and (not (vector-ref ircap 1))
+           (reverse (vector-ref ircap 0))))))
 (define (aot-first-miss-marker base) (string-append base ".t0"))
 (define (aot-load-uncaptured file src)
   (ldr-need-compiler! file)
   (parameterize ((jolt-aot-capture #f)
-                 (jolt-aot-tier0-tee #f))
+                 (jolt-aot-tier0-tee #f)
+                 (jolt-ir-capture #f))
     (load-jolt-file* file src)))
 ;; best effort, as every other cache write: a marker that cannot be written only
 ;; means the next run is a first miss again
@@ -2355,16 +2410,19 @@
     (if open
         (aot-info (string-append "deferred " name " until " open " settles"))
         (publish!))))
-;; FIRST?: a first miss under this key (aot-two-stage?): load without the tee
-;; and write the sidecars and the first-miss marker, no artifact.
+;; MODE: 'ir (capture & publish single-file binary IR artifact on Run 1),
+;; #t (legacy first miss under aot-two-stage?: sidecars + .t0 marker only),
+;; or #f (full .scm -> .so publish).
 (define (aot-compile-and-cache name file src own . first?)
-  (let ((first? (and (pair? first?) (car first?)))
-        (sink (aot-new-dep-sink))
-        ;; the files this compile reads, collected the same way and for the same
-        ;; reason (io.ss io-file-read-sink). A nested require binds its own, so a
-        ;; dependency's reads are recorded against the dependency.
-        (res-sink (vector '()))
-        (stamps (vector file '())))
+  (let* ((mode (and (pair? first?) (car first?)))
+         (ir-mode? (eq? mode 'ir))
+         (first? (and mode (not ir-mode?)))
+         (sink (aot-new-dep-sink))
+         ;; the files this compile reads, collected the same way and for the same
+         ;; reason (io.ss io-file-read-sink). A nested require binds its own, so a
+         ;; dependency's reads are recorded against the dependency.
+         (res-sink (vector '()))
+         (stamps (vector file '())))
     ;; open until the sidecars are written; an unwind drops whatever was queued
     ;; on it, which then only misses next run
     (jolt-wind*
@@ -2373,25 +2431,107 @@
       (lambda ()
         (let ((captured (parameterize ((aot-dep-sink sink) (io-file-read-sink res-sink)
                                        (jolt-def-ordinal-sink stamps))
-                          (cond (first? (aot-load-uncaptured file src) #f)
+                          (cond (ir-mode? (aot-capture-load-ir file src))
+                                (first? (aot-load-uncaptured file src) #f)
                                 ((aot-tier0-cache-mode?) (aot-capture-load-tier0 file src))
                                 (else (aot-capture-load file src))))))
-          (if (or first? (and (string? captured) (fx>? (string-length captured) 0)))
-              (let* ((deps (filter aot-cacheable-file (vector-ref sink 0)))
-                     (res (vector-ref res-sink 0))
-                     (obase (aot-base-for-own name own)))
-                (aot-write-sidecars! name own obase deps res)
-                ;; the marker's key folds the readers digest as the artifact's
-                ;; does, so it waits for the readers to settle the same way
-                (aot-publish-when-readers-settle!
-                  name (if first?
-                           (lambda () (aot-mark-first-miss! name own deps res))
-                           (lambda () (aot-publish-artifact! name own deps res captured stamps)))))
-              (aot-info (string-append "nothing captured for " name ", not caching")))
+          (cond
+            (ir-mode?
+             (let* ((deps (filter aot-cacheable-file (vector-ref sink 0)))
+                    (res (vector-ref res-sink 0))
+                    (obase (aot-base-for-own name own)))
+               (if (pair? captured)
+                   (let* ((rctx (aot-res-ctx name))
+                          (assumed (aot-assumed-inert name own))
+                          (ct-state (if (aot-narrow?)
+                                        (if (aot-ct-relevant? name) 'relevant (aot-ns-surface name))
+                                        'unknown))
+                          (cti (if (aot-narrow?)
+                                   (sort (lambda (a b) (string<? (car a) (car b)))
+                                         (fold-right (lambda (d acc)
+                                                       (let ((sf (aot-dep-surface d assumed)))
+                                                         (if sf (cons (cons d sf) acc) acc)))
+                                                     '() deps))
+                                   '()))
+                          (sorted-deps (sort string<? deps))
+                          (sorted-res (sort string<? res)))
+                     ;; Install provisional in-memory own-manifest immediately so
+                     ;; aot-readers-digest and outer consumers see finalized deps/ct
+                     ;; before aot-publish-when-readers-settle! writes the .jirc file.
+                     (jolt-with-mutex ldr-tbl-mu
+                       (hashtable-set! aot-jirc-hdr-memo name
+                                       (vector 1 "" sorted-deps rctx sorted-res ct-state cti 0 0 0 0))
+                       (hashtable-delete! aot-dep-digest-memo name)
+                       (hashtable-delete! aot-res-digest-memo name)
+                       (hashtable-delete! aot-ct-state-memo name)
+                       (hashtable-delete! aot-assumed-memo name)
+                       (unless (eq? aot-readers-digest-memo 'computing)
+                         (set! aot-readers-digest-memo 'unset)))
+                     (aot-publish-when-readers-settle!
+                       name
+                       (lambda ()
+                         (aot-publish-ir-artifact! name own obase sorted-deps rctx sorted-res
+                                                   ct-state cti (reverse (vector-ref stamps 1))
+                                                   captured))))
+                   (begin
+                     (aot-write-sidecars! name own obase deps res)
+                     (aot-publish-when-readers-settle!
+                       name (lambda () (aot-mark-first-miss! name own deps res)))))))
+            ((or first? (and (string? captured) (fx>? (string-length captured) 0)))
+             (let* ((deps (filter aot-cacheable-file (vector-ref sink 0)))
+                    (res (vector-ref res-sink 0))
+                    (obase (aot-base-for-own name own)))
+               (aot-write-sidecars! name own obase deps res)
+               ;; the marker's key folds the readers digest as the artifact's
+               ;; does, so it waits for the readers to settle the same way
+               (aot-publish-when-readers-settle!
+                 name (if first?
+                          (lambda () (aot-mark-first-miss! name own deps res))
+                          (lambda () (aot-publish-artifact! name own deps res captured stamps))))))
+            (else
+             (aot-info (string-append "nothing captured for " name ", not caching"))))
           ;; with or without sidecars this namespace's digest is final now, so
           ;; what waited on it goes ahead either way
           (aot-settle! name)))
       (jolt-with-mutex ldr-tbl-mu (hashtable-delete! aot-open-compiles name)))))
+(define (aot-publish-ir-artifact! name own obase deps rctx res ct-state cti stamps units)
+  (let* ((fp (aot-runtime-fingerprint))
+         (full-key (aot-full-key-suffix name own deps res))
+         (primary (aot-jirc-primary-path obase))
+         (secondary (string-append obase "-" full-key ".jirc"))
+         (old-hdr (and fp (jirc-read-header primary fp)))
+         (use-secondary?
+          (and old-hdr
+               (fx=? (jirc-manifest-kind old-hdr) 1)
+               (equal? (jirc-manifest-deps old-hdr) deps)
+               (eqv? (jirc-manifest-res-ctx old-hdr) rctx)
+               (equal? (jirc-manifest-res old-hdr) res)
+               (equal? (jirc-manifest-ct-state old-hdr) ct-state)
+               (equal? (jirc-manifest-cti old-hdr) cti)
+               (not (string=? (jirc-manifest-full-key old-hdr) full-key))))
+         (ok? (if use-secondary?
+                  (jirc-write-file! secondary fp 2 full-key '() 0 '() 'unknown '() stamps units)
+                  (jirc-write-file! primary fp 1 full-key deps rctx res ct-state cti stamps units))))
+    (if ok?
+        (begin
+          ;; If another checkout with a different res-ctx already owned primary,
+          ;; keep a separate .res sidecar for our res-ctx when non-empty.
+          (when (and old-hdr (not use-secondary?)
+                     (not (eqv? (jirc-manifest-res-ctx old-hdr) rctx))
+                     (pair? (jirc-manifest-res old-hdr)))
+            (aot-write-res-list! (aot-res-sidecar obase (jirc-manifest-res-ctx old-hdr))
+                                 (jirc-manifest-res old-hdr)))
+          (jolt-with-mutex ldr-tbl-mu
+            (if use-secondary?
+                (hashtable-set! aot-jirc-hdr-memo name old-hdr)
+                (hashtable-set! aot-jirc-hdr-memo name
+                                (vector 1 full-key deps rctx res ct-state cti 0 0 0 0))))
+          (aot-info (string-append "cached-ir " name)))
+        (begin
+          (aot-info (string-append "ir-fallback " name))
+          (jolt-with-mutex ldr-tbl-mu (hashtable-delete! aot-jirc-hdr-memo name))
+          (aot-write-sidecars! name own obase deps res)
+          (aot-mark-first-miss! name own deps res)))))
 ;; Everything a later run reads back BEFORE it can compute the full key: the
 ;; sidecars are named by the own hash (and the .res by read context too).
 (define (aot-write-sidecars! name own obase deps res)
@@ -2423,6 +2563,7 @@
     ;; from before these sidecars existed, it keyed every artifact this run wrote
     ;; on a value the next run can't reproduce.
     (jolt-with-mutex ldr-tbl-mu
+      (hashtable-delete! aot-jirc-hdr-memo name)
       (hashtable-delete! aot-dep-digest-memo name)
       (hashtable-delete! aot-res-digest-memo name)
       (hashtable-delete! aot-ct-state-memo name)
@@ -2558,6 +2699,62 @@
 ;; namespace recompiles from source (aot-safe-load-or-recompile), which wraps.
 (define (ldr-wrapping thunk)
   (parameterize ((jolt-load-wrap (vector #t))) (thunk)))
+(define (aot-find-jirc name own obase base full-key)
+  (let ((hdr (aot-jirc-header name own)))
+    (cond
+      ((and hdr (string=? (jirc-manifest-full-key hdr) full-key))
+       (aot-jirc-primary-path obase))
+      (else
+       (let ((sec (string-append base ".jirc")))
+         (and (file-exists? sec) sec))))))
+(define (aot-replay-ir-units! units)
+  (let loop ((us units))
+    (unless (null? us)
+      (let ((u (car us)))
+        (if (eq? (vector-ref u 0) 'warn)
+            (ns-err-println (vector-ref u 1))
+            (let ((uns (vector-ref u 0))
+                  (lb  (vector-ref u 1))
+                  (armed (vector-ref u 2))
+                  (nb  (vector-ref u 3))
+                  (nd  (vector-ref u 4)))
+              (unless (string=? uns (chez-current-ns)) (set-chez-ns! uns))
+              (let ((thunk (parameterize ((jolt-name-frame (make-jolt-name-frame nb))
+                                          (jolt-emit-line-base lb)
+                                          (hc-expansion-log #f))
+                             (ce-tier0-try-eval nd #f uns armed #f #f))))
+                (when (eq? thunk ce-tier0-punt)
+                  (error 'aot-replay-ir-units! "tier0 punted during IR cache replay"))
+                (ce-run-thunk #f thunk #f)))))
+      (loop (cdr us)))))
+(define (aot-safe-load-ir-or-recompile name file source jirc-path full-key assumed-now)
+  (let ((defs (vector name (make-hashtable string-hash string=?))))
+    (define (recover! why)
+      (aot-info (string-append why " ir-cache for " name ", recompiling"))
+      (delete-file jirc-path #f)
+      (jolt-with-mutex ldr-tbl-mu (hashtable-delete! aot-jirc-hdr-memo name))
+      (aot-undo-captured-defs! defs)
+      (let ((ks (force source)))
+        (ldr-wrapping (lambda () (aot-compile-and-cache name file (cdr ks) (car ks) 'ir)))))
+    (let ((decoded (jirc-read-file jirc-path (aot-runtime-fingerprint) full-key)))
+      (if (not decoded)
+          (recover! "corrupt")
+          (let ((state (guard (e (else 'corrupt))
+                         (parameterize ((aot-loading-file file)
+                                        (jolt-def-capture defs)
+                                        (jolt-aot-capture #f)
+                                        (jolt-aot-tier0-tee #f)
+                                        (jolt-ir-capture #f))
+                           (ldr-with-compiled-ns-vars
+                             file
+                             (lambda ()
+                               (aot-replay-ir-units! (cdr decoded))
+                               (aot-replay-def-ordinals! (car decoded)))))
+                         'ok)))
+            (if (eq? state 'ok)
+                (unless (aot-assumptions-hold? assumed-now)
+                  (recover! "stale-assumption"))
+                (recover! "corrupt")))))))
 (define (aot-safe-load-or-recompile name file source base assumed-now)
   (let ((so (string-append base ".so"))
         (defs (vector name (make-hashtable string-hash string=?))))
@@ -2668,10 +2865,14 @@
      ;; this namespace's own sidecars.
      (let*-values (((own source) (aot-load-key name file)))
       (let* ((obase (aot-base-for-own name own))
-            (deps (aot-read-dep-list (aot-dep-sidecar obase)))
+            (deps (aot-read-deps name own obase))
             (assumed (aot-assumed-inert name own))
-            (base (aot-base-full name own deps (aot-read-dep-list (aot-res-sidecar obase (aot-res-ctx name)))))
+            (res (aot-read-res name own obase))
+            (full-key (aot-full-key-suffix name own deps res))
+            (base (string-append obase "-" full-key))
             (so (string-append base ".so"))
+            (ir-hit (and (aot-ir-cache-enabled?)
+                         (aot-find-jirc name own obase base full-key)))
             ;; deps the key is folding as a constant only because their current flag
             ;; is missing and the recorded assumption says inert — the ones a HIT
             ;; has to verify after the artifact's requires have loaded them.
@@ -2685,12 +2886,21 @@
           (aot-info (string-append "hit " name))
           (parameterize ((aot-dep-sink #f) (io-file-read-sink #f))
             (aot-safe-load-or-recompile name file source base assumed-now)))
+         (ir-hit
+          (aot-info (string-append "hit-ir " name))
+          (parameterize ((aot-dep-sink #f) (io-file-read-sink #f))
+            (aot-safe-load-ir-or-recompile name file source ir-hit full-key assumed-now)))
          ((and (aot-tier0-cache-mode?) (not (aot-cache-writable?)))
           (aot-info (string-append "miss-readonly " name))
           (let ((ks (force source)))
             (parameterize ((aot-dep-sink #f) (io-file-read-sink #f)
-                           (jolt-aot-capture #f) (jolt-aot-tier0-tee #f))
+                           (jolt-aot-capture #f) (jolt-aot-tier0-tee #f)
+                           (jolt-ir-capture #f))
               (ldr-wrapping (lambda () (load-jolt-file* file (cdr ks)))))))
+         ((aot-ir-cache-enabled?)
+          (aot-info (string-append "miss-ir " name))
+          (let ((ks (force source)))
+            (ldr-wrapping (lambda () (aot-compile-and-cache name file (cdr ks) (car ks) 'ir)))))
          (else
           (let ((first? (and (aot-two-stage?)
                              (not (file-exists? (aot-first-miss-marker base))))))

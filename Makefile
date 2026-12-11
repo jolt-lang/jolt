@@ -2779,6 +2779,11 @@ aotcacheenvsmoke: testbin
 aottwostagesmoke: testbin
 	@sh test/chez/aot-two-stage-smoke.sh
 
+# Single-file binary IR cache (.jirc): Run 1 writes one .jirc per namespace and
+# Run 2 hits immediately without Scheme emission or Chez compile-file.
+aotircachesmoke: testbin
+	@sh test/chez/aot-ir-cache-smoke.sh
+
 # Perf measurement: cold (recompile) vs warm (cache hit) for a multi-library
 # require. Needs Maven jars locally; NOT in the default ci gate (timing budget).
 aotcacheperf:
