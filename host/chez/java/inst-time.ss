@@ -1259,7 +1259,13 @@
 ;; Clojure's built-in data readers, so a library that merges default-data-readers
 ;; or binds *data-readers* (e.g. aero's reader opts) resolves #inst / #uuid.
 ;; Keyed by symbol, like Clojure. *data-readers* is the bindable user table.
+;; inst is the reader's own #inst path, validation first: the JVM's entry is
+;; clojure.instant/read-instant-date, which refuses 2020-02-30 where
+;; jolt-inst-from-string alone rolls it into March.
+(define (jolt-inst-data-reader s)
+  (when (string? s) (rdr-validate-inst! s))
+  (jolt-inst-from-string s))
 (def-var! "clojure.core" "default-data-readers"
-  (jolt-hash-map (jolt-symbol #f "inst") jolt-inst-from-string
+  (jolt-hash-map (jolt-symbol #f "inst") jolt-inst-data-reader
                  (jolt-symbol #f "uuid") jolt-uuid-from-string))
 (def-dynvar! "clojure.core" "*data-readers*" empty-pmap)

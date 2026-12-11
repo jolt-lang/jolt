@@ -829,6 +829,8 @@
   {:suite "ns-tl" :expr "(do (in-ns (quote foo.bar)) (str *ns*))" :expected "\"foo.bar\""}
   {:suite "ns-tl" :expr "(do (create-ns (quote my.ns)) (binding [*ns* (find-ns (quote my.ns))] (str *ns*)))" :expected "\"my.ns\""}
   {:suite "ns-tl" :expr "(do (in-ns (quote app.core)) (def sekret 42) (in-ns (quote user)) (binding [*ns* (find-ns (quote app.core))] (load-string \"sekret\")))" :expected "42"}
+  ;; eval under a rebound *file* inside a loaded file takes the binding, as on the JVM (#2240)
+  {:suite "ns-tl" :expr "(let [f (java.io.File/createTempFile \"f2240\" \".clj\")] (spit f \"(binding [*file* \\\"/x/y.clj\\\"] (eval (quote (defn f2240 []))))\") (load-file (str f)) (.delete f) (:file (meta (resolve (quote f2240)))))" :expected "\"/x/y.clj\""}
   {:suite "ns-tl" :expr "(do (create-ns (quote a.x)) (create-ns (quote b.y)) (let [fa (future (in-ns (quote a.x)) (Thread/sleep 80) (str *ns*)) fb (future (in-ns (quote b.y)) (Thread/sleep 80) (str *ns*))] [(deref fa) (deref fb) (str *ns*)]))" :expected "[\"a.x\" \"b.y\" \"user\"]"}
   {:suite "dotform" :expr "(.equals \"a\" \"a\")" :expected "true"}
   {:suite "dotform" :expr "(.equals \"a\" \"b\")" :expected "false"}
