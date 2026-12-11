@@ -57,10 +57,8 @@
                                     (display n (current-error-port))
                                     (newline (current-error-port)))
                         (frames)))))))
-    ((sa-baked-global 'load-compiled-from-port) (open-bytevector-input-port bv))
-    ;; its namespaces join the loaded set the way the boot's did (loader.ss)
-    (let ((mark (sa-baked-global 'ldr-mark-loaded!)))
-      (when (procedure? mark) (for-each mark jolt-compiler-back-namespaces)))))
+    ;; the loader counts its namespaces loaded from boot (loader.ss loaded-ns)
+    ((sa-baked-global 'load-compiled-from-port) (open-bytevector-input-port bv))))
 (define (jolt-ensure-compiler-back!)
   (unless (jolt-compiler-back-loaded?)
     ;; recursive: the back's own load may reach a trigger (a find-ns), which

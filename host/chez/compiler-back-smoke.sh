@@ -60,6 +60,11 @@ expr_d='(println (some? (find-ns (quote jolt.passes.inline))) (jolt.host/compile
 check "(d) find-ns of a back namespace loads it" "true true" "$("$jolt" -e "$expr_d" 2>&1)"
 expr_d2='(require (quote jolt.backend-scheme)) (println (fn? @(resolve (quote jolt.backend-scheme/emit-top-form))))'
 check "(d) require of a back namespace loads it" "true" "$("$jolt" -e "$expr_d2" 2>&1)"
+# the binary embeds jolt-core's source: a require must not compile a second
+# copy of a back namespace over the image's, and its alias must resolve
+expr_d3='(require (quote [jolt.backend-scheme.hoist :as h])) (println (var? (var h/*const-pool*)) (contains? (loaded-libs) (quote jolt.backend-scheme.hoist)))'
+check "(d) require of a back namespace and its alias work" "true true" "$("$jolt" -e "$expr_d3" 2>&1)"
+check "(d) and compile no source for it" "0" "$(JOLT_TRACE_LOAD=1 "$jolt" -e "$expr_d3" 2>&1 | grep -c 'Loading jolt.backend-scheme' || true)"
 
 # (e) concurrent first compiles
 expr_e='(let [fs (mapv (fn [i] (future (binding [*compiler-options* {:direct-linking true}] ((eval (list (quote fn) [] (list (quote +) i 100))))))) (range 8))] (println (mapv deref fs)) (shutdown-agents))'
