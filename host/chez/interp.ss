@@ -381,8 +381,6 @@
     (jolt-with-mutex t0-live-mu (hashtable-set! t0-live-consts form val))))
 (define (t0-live-const-ref form)
   (jolt-with-mutex t0-live-mu (hashtable-ref t0-live-consts form #f)))
-(define (t0-live-const? form)
-  (jolt-with-mutex t0-live-mu (hashtable-contains? t0-live-consts form)))
 (define t0-kw-eval-site    (keyword #f "eval-site"))
 (define t0-kw-line         (keyword #f "line"))
 (define t0-kw-column       (keyword #f "column"))
@@ -1498,7 +1496,7 @@
   (fields (mutable heat) (mutable state) (mutable proc) (mutable insts) (mutable ninsts)
           (mutable packed) (mutable size)
           file ns def-name renv rdef lbase free-names boxed once? self shared?
-          epoch                         ; jolt-resolve-epoch when the site was made
+          epoch                         ; jolt-resolve-epoch-in ns when the site was made
           dyn                           ; t0-site-dyn when the site was made
           owner)                        ; its fn registry name when it can own
                                         ; protocol sites the specializer counts, else #f
@@ -1510,9 +1508,10 @@
 ;; has bound. #(*ns* *unchecked-math* *assert* *compiler-options*); a site made
 ;; under the same values as the one before shares that one's vector.
 (define t0-dyn-last #f)
+(define t0-read-ns (hc-var-reader "clojure.core" "*ns*"))
+(define t0-read-assert (hc-var-reader "clojure.core" "*assert*"))
 (define (t0-site-dyn)
-  (let* ((rd (lambda (nm) (guard (e (#t jolt-nil)) (var-deref "clojure.core" nm))))
-         (v (vector (rd "*ns*") (rd "*unchecked-math*") (rd "*assert*") (rd "*compiler-options*")))
+  (let* ((v (vector (t0-read-ns) (hc-read-unchecked-math) (t0-read-assert) (hc-read-compiler-options)))
          (last t0-dyn-last))
     (if (and last
              (eq? (vector-ref last 0) (vector-ref v 0)) (eq? (vector-ref last 1) (vector-ref v 1))
@@ -1556,7 +1555,7 @@
 ;; Anything else is kept as it is (shared); a leaf that is itself a Scheme
 ;; vector is boxed in a t0-pk-leaf. The reader makes a symbol record per
 ;; occurrence, a third of a packed form, so a symbol without metadata is kept as
-;; one shared record per name (t0-pk-sym). A nested literal's :src-form is the very
+;; one shared record per name (t0-pk-sym/locked). A nested literal's :src-form is the very
 ;; object inside its parent's, and a site is packed after the sites inside it,
 ;; so a subtree is packed once per top-level form (t0-pack-memo) and shared.
 ;;
@@ -1572,17 +1571,17 @@
 
 ;; name cell (intern-symbol-cell) -> ((ns . symbol) …), under t0-tierup-mu
 (define t0-pk-syms (make-weak-eq-hashtable))
-(define (t0-pk-sym x)
+;; under t0-tierup-mu (t0-pack)
+(define (t0-pk-sym/locked x)
   (let ((nc (symbol-t-ncell x)))
     (if (or (not nc) (not (jolt-nil? (symbol-t-meta x))))
         x
-        (jolt-with-mutex t0-tierup-mu
-          (let* ((ns (symbol-t-ns x))
-                 (l (hashtable-ref t0-pk-syms nc '()))
-                 (e (find (lambda (p) (equal? (car p) ns)) l)))
-            (if e
-                (cdr e)
-                (begin (hashtable-set! t0-pk-syms nc (cons (cons ns x) l)) x)))))))
+        (let* ((ns (symbol-t-ns x))
+               (l (hashtable-ref t0-pk-syms nc '()))
+               (e (find (lambda (p) (equal? (car p) ns)) l)))
+          (if e
+              (cdr e)
+              (begin (hashtable-set! t0-pk-syms nc (cons (cons ns x) l)) x))))))
 
 ;; The env the source is analyzed in again (analyzer fn-reenv) differs between
 ;; sites mostly in the def it names and the line its top-level form starts on;
@@ -1639,7 +1638,18 @@
           ((symbol-t? x) (fx+ n 48))
           (else (fx+ n 16)))))
 
+;; Packing reads three side tables per node (Tier-0's live constants, the
+;; reader's ctor-call and #= marks and map order, the interned symbols), each
+;; under its own lock: taken here once for the form, not per node. Each is a
+;; leaf lock (nothing else is taken while one is held), and here they nest in
+;; one fixed order, so no other order exists to deadlock against.
 (define (t0-pack x fbox size)
+  (jolt-with-mutex t0-tierup-mu
+    (jolt-with-mutex t0-live-mu
+      (jolt-with-mutex rdr-side-mu
+        (t0-pack* x fbox size)))))
+
+(define (t0-pack* x fbox size)
   (let ((memo (let ((b (t0-pack-memo)))
                 (and b (or (unbox b) (let ((h (make-eq-hashtable))) (set-box! b h) h))))))
     (define (node tag meta items)
@@ -1647,12 +1657,14 @@
         (set-box! size (fx+ (unbox size) (fx* 8 (fx+ 1 (vector-length v)))))
         (when memo (hashtable-set! memo x v))
         v))
-    (define (marks x) (fx+ (if (rdr-ctor-call? x) 4 0) (if (rdr-eval-result? x) 8 0)))
+    (define (marks x)
+      (fx+ (if (and (cseq? x) (hashtable-ref rdr-ctor-forms x #f)) 4 0)
+           (if (hashtable-ref rdr-eval-results x #f) 8 0)))
     (cond
       ((and memo (hashtable-ref memo x #f)) => (lambda (v) v))
       ;; a literal Tier-0 built a constant from is kept as the very form, for
       ;; the tier-up to be handed that constant by it (t0-live-consts)
-      ((and (or (cseq? x) (pvec? x) (pmap? x) (pset? x) (symbol-t? x)) (t0-live-const? x))
+      ((and (or (cseq? x) (pvec? x) (pmap? x) (pset? x) (symbol-t? x)) (hashtable-contains? t0-live-consts x))
        (set-box! size (fx+ (unbox size) (t0-form-size x)))
        (make-t0-pk-leaf x))
       ((cseq? x)
@@ -1660,21 +1672,21 @@
        ;; its items, for the tier-up to replay instead of running the macro
        (let* ((log (hc-expansion-log))
               (ex (and log (hashtable-ref log x #f)))
-              (items (map (lambda (e) (t0-pack e fbox size)) (seq->list x))))
+              (items (map (lambda (e) (t0-pack* e fbox size)) (seq->list x))))
          (if ex
-             (node (fx+ 32 (marks x)) (jolt-meta x) (cons (t0-pack (car ex) fbox size) items))
+             (node (fx+ 32 (marks x)) (jolt-meta x) (cons (t0-pack* (car ex) fbox size) items))
              (node (marks x) (jolt-meta x) items))))
       ((pvec? x)
        (node (fx+ 1 (marks x)) (jolt-meta x)
              (let loop ((i (fx- (pvec-count x) 1)) (acc '()))
-               (if (fx<? i 0) acc (loop (fx- i 1) (cons (t0-pack (pvec-nth-d x i jolt-nil) fbox size) acc))))))
+               (if (fx<? i 0) acc (loop (fx- i 1) (cons (t0-pack* (pvec-nth-d x i jolt-nil) fbox size) acc))))))
       ((pmap? x)
-       (let ((order (rdr-map-order-ref x)))
+       (let ((order (hashtable-ref rdr-map-order x #f)))
          (node (fx+ (if order 18 2) (marks x)) (jolt-meta x)
-               (map (lambda (e) (t0-pack e fbox size))
+               (map (lambda (e) (t0-pack* e fbox size))
                     (or order (reverse (pmap-fold-fwd x (lambda (k v acc) (cons* v k acc)) '())))))))
-      ((pset? x) (node 3 (jolt-meta x) (map (lambda (e) (t0-pack e fbox size)) (seq->list x))))
-      ((symbol-t? x) (t0-pk-sym x))
+      ((pset? x) (node 3 (jolt-meta x) (map (lambda (e) (t0-pack* e fbox size)) (seq->list x))))
+      ((symbol-t? x) (t0-pk-sym/locked x))
       ((or (vector? x) (t0-pk-leaf? x)) (make-t0-pk-leaf x))
       (else x))))
 
@@ -1760,7 +1772,7 @@
                                     (unbox fbox) ns def-name (t0-intern-renv reenv)
                                     (t0-ir-get reenv t0-kw-def-name*) (t0-ir-get reenv t0-kw-line-base)
                                     free-names boxed once? self (and (fxzero? nc) (not self))
-                                    jolt-resolve-epoch (t0-site-dyn)
+                                    (jolt-resolve-epoch-in ns) (t0-site-dyn)
                                     (and (not self) owner))))
            (jolt-with-mutex t0-tierup-mu
              (set! t0-retained (+ t0-retained size)))
@@ -1771,7 +1783,7 @@
 ;; names has been redefined since (rt.ss jolt-resolve-epoch): a macro, a refer,
 ;; a protocol or a type. Past that it stays on Tier-0.
 (define (t0-tier-faithful? tier)
-  (fx=? (t0-tier-epoch tier) jolt-resolve-epoch))
+  (fx=? (t0-tier-epoch tier) (jolt-resolve-epoch-in (t0-tier-ns tier))))
 
 ;; The source to compile: unpacked, with an escaping own name bound to the
 ;; wrapper in each arity whose params do not shadow it.
@@ -2098,7 +2110,7 @@
                                           (t0-ir-get reenv t0-kw-def-name*)
                                           (t0-ir-get reenv t0-kw-line-base)
                                           (apply jolt-vector (append (car outer) own))
-                                          #f #f #f #f jolt-resolve-epoch (t0-site-dyn)
+                                          #f #f #f #f (jolt-resolve-epoch-in (t0-cctx-ns cctx)) (t0-site-dyn)
                                           #f    ; owner: a loop's code replaces no impl
                                           (list->vector (cdr outer)) base (length own)
                                           (t0-cctx-fn-frame cctx) (t0-cctx-fn-rec cctx))))

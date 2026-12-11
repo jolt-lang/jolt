@@ -70,6 +70,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- **Source loads read the compiler's dynamic vars through their cells.**
+  `*unchecked-math*`, `*allow-unresolved-vars*`, `*compiler-options*`,
+  `*assert*`, `*ns*` and `jolt.host/*invoke-rewrite*` were looked up by name
+  for every node the analyzer and Tier-0 handled. Loading 2000 small `defn`s
+  is about 4% faster, cache-off library loads 2-3%.
+- **The analyzer resolves a call's head once.** It asked about the same
+  symbol up to five times in a row, each a walk of the namespace, refer and
+  clojure.core tables by `"ns/name"` string, and `var-private?` interned
+  `:private` on every call. With the change above, source loads are 7-9%
+  faster than 0.8.34.
+- **A refer or a `remove-ns` no longer stops other namespaces' functions from
+  tiering up.** What a name means is tracked per namespace, so changing it in
+  one namespace leaves every other namespace's Tier-0 code eligible to compile.
+- **Loading checks and packs each form for less.** The success-type check no
+  longer builds an `"ns/name"` key per call node for tables a load leaves
+  empty, `get` on a keyword or a number answers nil without walking the
+  registered lookup arms, Tier-0 takes its packing locks once per form instead
+  of per node, and whether an `eval` compiles in place is worked out only
+  when a form has one.
+- **The analyzer does less per form.** A macro's arguments are walked for
+  reader shapes and their names resolved once per top-level form instead of
+  at every expansion level; a top-level fn skips the free-local walk; a new
+  local rebuilds only the env tables that knew its name; and a fn body with
+  no `recur` skips the tail-position check. Source loads are 15-19% faster
+  than 0.8.34 in all.
 - **Records and types with more than 8 fields keep their fields inline.** A
   `defrecord` or `deftype` wider than 8 fields used to spill its fields into a
   separate vector, so construction cost two allocations and a rest-list and
@@ -220,6 +245,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A refer that takes a name over warns, and code compiled before it keeps
+  the old var.** `(refer 'clojure.string :only '[replace])`, a `use`, or an
+  `ns` that `:refer`s a clojure.core name now prints the JVM's `WARNING: …
+  already refers to` (and `REJECTED: …` for a name the namespace interned),
+  and a function compiled against `clojure.core/replace` no longer switches to
+  the new var when Tier-0 recompiles it hot. The same holds across `remove-ns`.
+  A `refer-clojure` that runs after a `:require` maps clojure.core's names
+  back over the referred ones, as on the JVM.
+- **`:refer :all` and `use` copy the target's public vars when they run.**
+  A var the target namespace defines afterwards is no longer referred, as on
+  the JVM.
 - **`apply` hands a variadic fn the argument seq itself as its rest.** As
   `RestFn.applyTo` does on the JVM, `(apply (fn [& r] r) s)` answers `s`, and
   `(apply f [1 2 3])` gives `f` the vector's `ChunkedSeq`, which is `counted?`.

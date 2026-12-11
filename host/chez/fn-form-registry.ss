@@ -83,7 +83,7 @@
                          mk
                          #f
                          cls)))
-        (hashtable-set! fn-form-epoch-tbl reg jolt-resolve-epoch)
+        (hashtable-set! fn-form-epoch-tbl reg (jolt-resolve-epoch-in (vector-ref reg 1)))
         ;; one probe of fn-form-tbl for fn-name-note!'s question and the write:
         ;; this runs once per literal of every namespace loaded. A new name's
         ;; cell holds #f until the set-cdr!, which an unlocked lookup takes as
@@ -94,13 +94,13 @@
           (fn-flags-note! name)
           (set-cdr! cell reg)))))
   jolt-nil)
-;; registration vector -> jolt-resolve-epoch (rt.ss) when it was registered: a
+;; registration vector -> jolt-resolve-epoch-in its ns (rt.ss) when it was registered: a
 ;; recompile from the source is the load's own compile only while that epoch
 ;; has not moved (specialize.ss spec-owner-reg).
 (define fn-form-epoch-tbl (make-weak-eq-hashtable))
 (define (fn-form-resolves-as-loaded? reg)
   (let ((e (jolt-with-mutex fn-form-tbl-mu (hashtable-ref fn-form-epoch-tbl reg #f))))
-    (and e (fx= e jolt-resolve-epoch))))
+    (and e (fx= e (jolt-resolve-epoch-in (vector-ref reg 1))))))
 ;; The reader positions of a top-level literal's list forms, which its
 ;; registered text reads back without: name -> (file . table), the table the
 ;; back end's "line:column ..." (fnsrc.clj fnsrc-pos-table) as UTF-8 bytes until

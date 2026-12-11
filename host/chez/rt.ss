@@ -2699,8 +2699,34 @@
 ;; it, so a later recompile from the stored source (the runtime specializer,
 ;; specialize.ss spec-owner-reg; Tier-0's tier-up, interp.ss t0-tierup!) is
 ;; only faithful while this has not moved since the source was registered.
+;;
+;; Two counters. This one moves for what reaches every namespace: a macro, a
+;; protocol, a type, a namespace removed. A refer, an unmap, or a def taking a
+;; name over from a refer changes what the name means in ONE namespace, and
+;; moves only that namespace's (jolt-ns-resolve-bump!), so the sites of every
+;; other namespace stay faithful. A site keeps jolt-resolve-epoch-in its own
+;; namespace: the sum of both, which, as neither ever goes down, is the same
+;; only while neither has moved.
 (define jolt-resolve-epoch 0)
 (define (jolt-resolve-epoch-bump!) (set! jolt-resolve-epoch (fx+ jolt-resolve-epoch 1)))
+(define jolt-ns-epochs (make-hashtable string-hash string=?))
+(define jolt-ns-epochs-mu (make-mutex))
+(define (jolt-ns-epoch-box ns)
+  (or (hashtable-ref jolt-ns-epochs ns #f)
+      (jolt-with-mutex jolt-ns-epochs-mu
+        (or (hashtable-ref jolt-ns-epochs ns #f)
+            (let ((b (box 0)))
+              (hashtable-set! jolt-ns-epochs ns b)
+              b)))))
+(define (jolt-ns-resolve-bump! ns)
+  (if (string? ns)
+      (let ((b (jolt-ns-epoch-box ns)))
+        (jolt-with-mutex jolt-ns-epochs-mu (set-box! b (fx+ (unbox b) 1))))
+      (jolt-resolve-epoch-bump!)))
+(define (jolt-resolve-epoch-in ns)
+  (if (string? ns)
+      (fx+ jolt-resolve-epoch (unbox (jolt-ns-epoch-box ns)))
+      jolt-resolve-epoch))
 (define (var-root-set! c v)
   (when var-root-write-hook (var-root-write-hook c))
   (when (and (var-cell-macro? c) (procedure? (var-cell-root c))) (jolt-resolve-epoch-bump!))
@@ -3115,9 +3141,10 @@
     c))
 ;; Does this DECLARED metadata map ask for a dynamic var? Only a def consults it
 ;; — see def-var! on why the flag is not read back out of the metadata later.
+(define kw-dynamic (keyword #f "dynamic"))
 (define (var-meta-dynamic? m)
   (and m (not (jolt-nil? m))
-       (jolt-truthy? (jolt-get m (keyword #f "dynamic")))))
+       (jolt-truthy? (jolt-get m kw-dynamic))))
 ;; A runtime-defined DYNAMIC var (the *earmuffed* core vars): tagged :dynamic so
 ;; push-thread-bindings accepts it — with no meta entry a var is non-dynamic and
 ;; binding throws, like the JVM.

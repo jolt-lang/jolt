@@ -1535,6 +1535,34 @@
   {:suite "ns" :expr "(str (in-ns 'jolt.test-ns-b))" :expected "\"jolt.test-ns-b\""}
   {:suite "ns" :expr "(do (in-ns 'jolt.test-ns-a) (str *ns*))" :expected "\"jolt.test-ns-a\""}
   {:suite "ns" :expr "(do (def nuv 1) (ns-unmap 'user 'nuv) (nil? (resolve 'nuv)))" :expected "true"}
+  ;; The compile-time dynamic vars the analyzer and Tier-0 read are read through
+  ;; their var, so a binding, a set! inside one, and the root all reach the next
+  ;; compile, and nothing outlives the binding.
+  {:suite "compile-dyn-vars" :expr "[(binding [jolt.host/*invoke-rewrite* (fn [ns nm form] (when (= nm \"inc\") (quote (quote rewritten))))] (eval (quote (inc 1)))) (eval (quote (inc 1)))]" :expected "[rewritten 2]"}
+  {:suite "compile-dyn-vars" :expr "[(binding [*unchecked-math* true] ((eval (quote (fn [a] (+ a 1)))) Long/MAX_VALUE)) ((eval (quote (fn [a] (+ a 1)))) Long/MAX_VALUE)]" :expected "[-9223372036854775808 9223372036854775808N]"}
+  {:suite "compile-dyn-vars" :expr "((binding [*unchecked-math* false] (set! *unchecked-math* true) (eval (quote (fn [a] (+ a 1))))) Long/MAX_VALUE)" :expected "-9223372036854775808"}
+  {:suite "compile-dyn-vars" :expr "(do (binding [*assert* false] (eval (quote (defn unit-asrt-off [] (assert false) :ok)))) ((resolve (quote unit-asrt-off))))" :expected ":ok"}
+  {:suite "compile-dyn-vars" :expr "[(fn? (binding [*allow-unresolved-vars* true] (eval (quote (fn [] unit-nowhere-yet))))) (try (eval (quote (fn [] unit-nowhere-yet))) (catch Exception e :unresolved))]" :expected "[true :unresolved]"}
+  ;; A refer, or a use, that takes a name over from clojure.core warns as the
+  ;; JVM's Namespace.reference does, and code compiled before it keeps calling
+  ;; the var it was compiled against, also after Tier-0 recompiles it hot. So
+  ;; does code compiled against a namespace that remove-ns then took away.
+  {:suite "refer-replaces-core" :expr "(binding [*ns* *ns*] (let [w (java.io.StringWriter.)] [(binding [*err* w] (load-string \"(ns rrc1) (def a (replace {1 2} [1])) (refer 'clojure.string :only '[replace]) (def b (replace \\\"ab\\\" \\\"a\\\" \\\"c\\\")) [a b]\")) (count (re-seq #\"WARNING: replace already refers to: #'clojure.core/replace in namespace: rrc1, being replaced by: #'clojure.string/replace\" (str w)))]))" :expected "[[[2] \"cb\"] 1]"}
+  {:suite "refer-replaces-core" :expr "(binding [*ns* *ns*] (let [w (java.io.StringWriter.)] [(binding [*err* w] (load-string \"(ns rrc2) (use 'clojure.string) (replace \\\"ab\\\" \\\"a\\\" \\\"c\\\")\")) (count (re-seq #\"WARNING\" (str w)))]))" :expected "[\"cb\" 2]"}
+  {:suite "refer-replaces-core" :expr "(binding [*ns* *ns* *err* (java.io.StringWriter.)] (load-string \"(ns rrc3) (defn g [] (replace {1 2} [1])) (g) (refer 'clojure.string :only '[replace]) (distinct (repeatedly 5000 #(try (g) (catch Throwable e :threw))))\"))" :expected "([2])"}
+  ;; refer-clojure maps clojure.core's publics over names an earlier :require
+  ;; referred, with the same warning, as the JVM's ns does in clause order.
+  {:suite "refer-replaces-core" :expr "(binding [*ns* *ns*] (let [w (java.io.StringWriter.)] [(binding [*err* w] (load-string \"(ns rrc5 (:require [clojure.string :refer [replace join]]) (:refer-clojure :exclude [inc])) [(str (resolve 'replace)) (str (resolve 'join))]\")) (count (re-seq #\"WARNING: replace already refers to: #'clojure.string/replace in namespace: rrc5, being replaced by: #'clojure.core/replace\" (str w)))]))" :expected "[[\"#'clojure.core/replace\" \"#'clojure.string/join\"] 1]"}
+  ;; get on a keyword or a number answers the default without walking the
+  ;; registered lookup arms, as RT.getFrom answers null for either.
+  {:suite "get-scalar" :expr "[(get :k :a) (get :k :a 1) (get 5 :a) (get 5 0 2) (get 1.5 :a 3) (:a :k) (:a 7 8)]" :expected "[nil 1 nil 2 3 nil 8]"}
+  ;; :refer :all and use copy the target's publics when they run, as the JVM's
+  ;; refer does: a var the target defines afterwards is not referred.
+  {:suite "refer-all-snapshot" :expr "(binding [*ns* *ns*] (load-string \"(ns ras1a) (defn early [] 1) (ns ras1b (:require [ras1a :refer :all])) (in-ns 'ras1a) (defn late [] 7) (in-ns 'ras1b) [(early) (some? (resolve 'late)) (contains? (ns-refers 'ras1b) 'late)]\"))" :expected "[1 false false]"}
+  {:suite "refer-all-snapshot" :expr "(binding [*ns* *ns*] (load-string \"(ns ras2a) (defn early [] 1) (ns ras2b (:use [ras2a])) (in-ns 'ras2a) (defn late [] 7) (in-ns 'ras2b) [(early) (some? (resolve 'late))]\"))" :expected "[1 false]"}
+  {:suite "refer-all-snapshot" :expr "(binding [*ns* *ns*] (load-string \"(ns ras3a) (defn x [] 1) (defn y [] 2) (ns ras3b (:require [ras3a :refer :all :exclude [y]])) [(x) (some? (resolve 'y)) (str (get (ns-refers 'ras3b) 'x))]\"))" :expected "[1 false \"#'ras3a/x\"]"}
+  {:suite "refer-all-snapshot" :expr "(binding [*ns* *ns*] (load-string \"(ns ras4a) (defn x [] 1) (ns ras4b (:require [ras4a :refer :all])) (in-ns 'ras4a) (defn late [] 7) (in-ns 'ras4b) (require '[ras4a :refer :all]) (late)\"))" :expected "7"}
+  {:suite "refer-replaces-core" :expr "(binding [*ns* *ns*] (load-string \"(ns rrc4a) (defn v [] 1) (ns rrc4b) (defn g [] (rrc4a/v)) (g) (remove-ns 'rrc4a) (ns rrc4a) (defn v [] 2) (ns rrc4b) (distinct (repeatedly 5000 g))\"))" :expected "(1)"}
   {:suite "ns" :expr "(do (in-ns 'my.ns) (symbol? 'x))" :expected "true"}
   {:suite "ns" :expr "(str (ns-name *ns*))" :expected "\"user\""}
   {:suite "ns" :expr "(var? (find-var 'clojure.core/map))" :expected "true"}
