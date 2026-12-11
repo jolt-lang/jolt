@@ -90,8 +90,6 @@
    :why "compile-eval.ss turns it on for runtime loads; emit-image.ss and make-devboot.ss set it (var-deref)"}
   {:path "jolt-core/jolt/backend_scheme.clj" :name "seed-fnsrc-ns-counter!"
    :why "var-deref from host/chez/build.ss"}
-  {:path "jolt-core/jolt/backend_scheme.clj" :name "with-fresh-emit-state"
-   :why "var-cell-lookup from host/chez/compile-eval.ss (every compile entry)"}
   {:path "compatibility/cheshire/core.clj" :name "parse-string-strict"
    :why "cheshire's public API, for scripts that call it; nothing in jolt does"}
   {:path "compatibility/cheshire/core.clj" :name "parse-stream-strict"
