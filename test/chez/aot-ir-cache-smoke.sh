@@ -605,5 +605,46 @@ else
 fi
 rm -rf "$c11" "$c11l"
 
+# (u) Refer-replacement warning survives upgrade from .jirc to .so (and upgraded
+# .scm matches legacy)
+mkdir -p "$tmp/p12/src/rwu"
+cat > "$tmp/p12/src/rwu/core.clj" <<'EOF'
+(ns rwu.core)
+(defn map [x] (+ x 1))
+EOF
+echo '{:paths ["src"]}' > "$tmp/p12/deps.edn"
+c12="$(mktemp -d)"; c12l="$(mktemp -d)"
+p12_expr='(require (quote rwu.core)) (println (rwu.core/map 9))'
+run_p12() {
+  (unset JOLT_AOT_IR_UPGRADE
+   cd "$tmp/p12" && JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$c12" JOLT_DEBUG=1 JOLT_QUIET=1 \
+     "$jolt" -e "$p12_expr" 2>"$tmp/log") || true
+}
+rwu_cnt() { find "$c12" -name "*.$1" | wc -l | tr -d ' '; }
+rwu1="$(run_p12)"; rwu1_w="$(grep -c 'WARNING: map already refers' "$tmp/log" || true)"
+rwu2="$(run_p12)"; rwu2_w="$(grep -c 'WARNING: map already refers' "$tmp/log" || true)"
+rwu2_hi="$(grep -c '\[jolt.aot\] hit-ir rwu\.core' "$tmp/log" || true)"
+i=0
+while [ "$i" -lt 240 ]; do
+  if [ "$(rwu_cnt so)" = 1 ] && [ "$(rwu_cnt up)" = 0 ] && [ "$(rwu_cnt edn)" = 0 ]; then break; fi
+  sleep 0.5; i=$((i+1))
+done
+rwu3="$(run_p12)"; rwu3_w="$(grep -c 'WARNING: map already refers' "$tmp/log" || true)"
+rwu3_h="$(grep -c '\[jolt.aot\] hit rwu\.core' "$tmp/log" || true)"
+rwu3_hi="$(grep -c '\[jolt.aot\] hit-ir rwu\.core' "$tmp/log" || true)"
+(cd "$tmp/p12" && JOLT_AOT_CACHE=1 JOLT_AOT_IR_CACHE=0 JOLT_AOT_TWO_STAGE=0 JOLT_AOT_ASYNC=0 \
+   JOLT_CACHE_DIR="$c12l" JOLT_QUIET=1 "$jolt" -e "$p12_expr" >/dev/null 2>&1) || true
+scm_of "$c12" > "$tmp/rwu.scm.up"; scm_of "$c12l" > "$tmp/rwu.scm.legacy"
+if [ "$rwu1" = 10 ] && [ "$rwu2" = 10 ] && [ "$rwu3" = 10 ] \
+   && [ "$rwu1_w" = 1 ] && [ "$rwu2_w" = 1 ] && [ "$rwu2_hi" = 1 ] \
+   && [ "$rwu3_w" = 1 ] && [ "$rwu3_h" = 1 ] && [ "$rwu3_hi" = 0 ] \
+   && [ -s "$tmp/rwu.scm.legacy" ] && cmp -s "$tmp/rwu.scm.up" "$tmp/rwu.scm.legacy"; then
+  ok "(u) refer-replacement warning emitted into upgraded .scm/.so and prints on Run 1, Run 2, and .so hit"
+else
+  bad "(u) out=$rwu1/$rwu2/$rwu3 warn=$rwu1_w/$rwu2_w/$rwu3_w hit-ir2=$rwu2_hi hit3=$rwu3_h hit-ir3=$rwu3_hi scm-same=$(cmp -s "$tmp/rwu.scm.up" "$tmp/rwu.scm.legacy" && echo yes || echo no)"
+  diff "$tmp/rwu.scm.up" "$tmp/rwu.scm.legacy" | head -20
+fi
+rm -rf "$c12" "$c12l"
+
 echo "aot-ir-cache smoke: $pass passed, $fails failed"
 [ "$fails" = 0 ]

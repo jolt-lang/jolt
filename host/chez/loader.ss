@@ -2871,13 +2871,21 @@
 ;; unit runs, in the order and from the frame state the Tier-0 tee emits it on a
 ;; source load (compile-eval.ss jolt-compile-eval-form): the text of the
 ;; namespace's .scm. A refer-replacement warning belongs to the analysis this
-;; skips; it is printed again on a replay, and a load that only emits says nothing.
+;; skips; without CAP it is printed again on replay, and with CAP it is written
+;; into CAP as (ns-err-println ...) at the same point in the unit order without
+;; printing in the emitting process.
 (define (aot-replay-ir-units! units cap)
   (let loop ((us units))
     (unless (null? us)
       (let ((u (car us)))
         (if (eq? (vector-ref u 0) 'warn)
-            (unless cap (ns-err-println (vector-ref u 1)))
+            (let ((msg (vector-ref u 1)))
+              (if cap
+                  (begin
+                    (put-string cap "(ns-err-println ")
+                    (write msg cap)
+                    (put-string cap ")\n"))
+                  (ns-err-println msg)))
             (let* ((uns (vector-ref u 0))
                    (lb  (vector-ref u 1))
                    (armed (vector-ref u 2))
