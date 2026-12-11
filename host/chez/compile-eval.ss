@@ -918,11 +918,13 @@
           (let ((f (ce-fresh-emit-fn*)))
             (if f (f thunk) (thunk))))
         (thunk))))
-;; THUNK with a compile marked in progress
+;; THUNK with a compile marked in progress. The binding primitive is looked up,
+;; as tier-up's is: Gambit has none, and there emit-top-form's own mark is all.
 (define (ce-marking-compile thunk)
-  (let ((c (ce-in-emit-cell*)))
-    (if c
-        ((sa-baked-global 'jolt-with-thread-bindings) (jolt-hash-map c #t) thunk)
+  (let ((c (ce-in-emit-cell*))
+        (with-bindings (sa-baked-global 'jolt-with-thread-bindings)))
+    (if (and c (procedure? with-bindings))
+        (with-bindings (jolt-hash-map c #t) thunk)
         (thunk))))
 (define (jolt-analyze-emit-form form ns)
   (ce-with-fresh-emit-state (lambda () (jolt-analyze-emit-form/fresh form ns))))
