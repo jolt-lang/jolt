@@ -564,6 +564,9 @@
 ;; jolt.profile reports sampling as unsupported.
 (define (sa-stack-walk k cap proc) #f)
 (define (sa-continuation-frame-names) (quote ()))
+;; Gambit's collector is its own: no deferral, no cap
+(define (sa-call-deferring-collections budget thunk) (thunk))
+(define (sa-gc-defer-cap! bytes) (if #f #f))
 (define (sa-frame-source-pair frame) #f)
 (define (sa-frame-inspector frame) #f)
 (define (sa-code-name code) #f)

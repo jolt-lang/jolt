@@ -70,8 +70,14 @@
           (dynamic-wind
             (lambda () #f)
             (lambda ()
-              (jolt-compiler-back-load-code!)
-              (for-each (lambda (t) (t)) (reverse jolt-compiler-back-queue))
+              ;; no collection mid-load (sa-call-deferring-collections): the
+              ;; load is a 27MB burst made while the program is paused
+              ;; wherever it first compiled (a tier-up inside a lazy seq walk),
+              ;; and collections inside it age the program's live objects
+              (sa-call-deferring-collections (* 64 1024 1024)
+                (lambda ()
+                  (jolt-compiler-back-load-code!)
+                  (for-each (lambda (t) (t)) (reverse jolt-compiler-back-queue))))
               (set! jolt-compiler-back-queue '())
               (set! ok #t))
             (lambda ()
