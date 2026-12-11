@@ -99,7 +99,9 @@ fi
 
 # (e) Truncating a valid .jirc's payload passes header validation and triggers
 # corrupt-payload recovery ("corrupt ir-cache ... recompiling"), then hits again.
-f_jirc="$(find "$cache" -name '*ic.main*.jirc' | head -1)"
+# (d)'s macro edit left ic.main two entries, one per full key: the live one is
+# the one written last
+f_jirc="$(ls -t $(find "$cache" -name '*ic.main*.jirc') | head -1)"
 sz="$(wc -c < "$f_jirc" | tr -d ' ')"
 dd if="$f_jirc" of="$f_jirc.trunc" bs=1 count=$((sz - 1)) 2>/dev/null
 mv "$f_jirc.trunc" "$f_jirc"
