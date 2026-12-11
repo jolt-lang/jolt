@@ -1406,6 +1406,7 @@
 (jch-register-supers! "java.lang.ref.SoftReference" '("java.lang.ref.Reference"))
 (jch-register-supers! "java.lang.ref.WeakReference" '("java.lang.ref.Reference"))
 (jch-register-supers! "java.lang.ref.ReferenceQueue" '())
+(jch-register-supers! "java.lang.ref.Cleaner" '("java.lang.Object"))
 ;; String.CASE_INSENSITIVE_ORDER's own class: String's private nested comparator
 (jch-register-supers! "java.lang.String$CaseInsensitiveComparator"
                       '("java.util.Comparator" "java.io.Serializable"))
@@ -1974,6 +1975,8 @@
     ("soft-ref" . "java.lang.ref.SoftReference")
     ("weak-ref" . "java.lang.ref.WeakReference")
     ("ref-queue" . "java.lang.ref.ReferenceQueue")
+    ("cleaner" . "java.lang.ref.Cleaner")
+    ("cleanable" . "java.lang.ref.Cleaner$Cleanable")
     ;; String.CASE_INSENSITIVE_ORDER (host-static-methods.ss)
     ("string-ci-comparator" . "java.lang.String$CaseInsensitiveComparator")
     ;; the two java.lang.ThreadLocal storage shims (host-static-classes.ss). Two

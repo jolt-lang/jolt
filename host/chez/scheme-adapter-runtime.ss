@@ -54,10 +54,19 @@
 ;; sa-gc-install-after-collect! replaces that one with its own.
 (define sa-collect-handler-installed? #f)
 (define sa-gc-collect-guard (lambda (collect!) (collect!)))
+(define sa-gc-cleanup-wakeup #f)
+;; The collector may still own the rendezvous mutex here. The wakeup must
+;; neither acquire a Scheme lock nor run a user callback.
+(define (sa-gc-collect-and-notify! collect!)
+  (sa-gc-collect-guard collect!)
+  (when sa-gc-cleanup-wakeup (sa-gc-cleanup-wakeup)))
 (define (sa-gc-set-collect-guard! guard)
   (set! sa-gc-collect-guard guard)
   (unless sa-collect-handler-installed?
-    (collect-request-handler (lambda () (sa-gc-collect-guard collect)))))
+    (collect-request-handler (lambda () (sa-gc-collect-and-notify! collect)))))
+(define (sa-gc-set-cleanup-wakeup! wakeup)
+  (set! sa-gc-cleanup-wakeup wakeup)
+  (sa-gc-set-collect-guard! sa-gc-collect-guard))
 
 ;; (sa-gc-collect) -> void
 ;; A full collection hint (every generation) — what the Runtime.gc /
@@ -85,7 +94,7 @@
                                               "cannot collect when multiple threads are active"))
                                'busy
                                (raise e))))
-               (sa-gc-collect-guard (lambda () (collect (collect-maximum-generation))))
+               (sa-gc-collect-and-notify! (lambda () (collect (collect-maximum-generation))))
                'ok)))
       (case r
         ;; no collect-request-handler ran, so undo the pins of arrays this one
@@ -1677,7 +1686,7 @@
                  (collect (collect-maximum-generation)))))))
     (collect-request-handler
       (lambda ()
-        (sa-gc-collect-guard
+        (sa-gc-collect-and-notify!
           (lambda ()
             (if sa-full-collect-requested?
                 ;; sa-gc-collect's full collection, run here because another thread
