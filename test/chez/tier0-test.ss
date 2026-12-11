@@ -2324,6 +2324,16 @@
             (ok "osr: a letfn fn past its last use"
                 (equal? (ev "((fn [n] (letfn [(g [x] (inc x))] (let [a (g 1)] (loop [i 0 acc a] (if (< i n) (recur (inc i) (+ acc i)) acc))))) 20000)")
                         199990002))
+            ;; a ^long or ^double param past its last use, in the loop's init:
+            ;; its frame slot is cleared, so it is not bound again as (long x)
+            (ok "osr: a ^long param past its last use"
+                (equal? (guard (_ (#t 'threw))
+                          (ev "((fn [^long start] (loop [i start acc 0] (if (< i 20000) (recur (inc i) (+ acc i)) acc))) 0)"))
+                        199990000))
+            (ok "osr: a ^double param past its last use"
+                (equal? (guard (_ (#t 'threw))
+                          (ev "((fn [^double start] (loop [i (long start) acc 0] (if (< i 20000) (recur (inc i) (+ acc i)) acc))) 0.0)"))
+                        199990000))
             ;; the loop's bindings keep the kinds their inits gave them
             (ok "osr: loop binding kinds"
                 (equal? (let ((k (ce-osr-loop-kinds
