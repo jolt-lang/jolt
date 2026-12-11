@@ -2206,6 +2206,24 @@
       (let ((c (jsq-class-name cns base)))
         (if c (jolt-symbol #f (string-append c ".")) sym))))
 
+;; clojure.core's own var for NM, as the implicit fallback sees it from another
+;; namespace. jolt maps hundreds of JDK classes in clojure.core for its own code,
+;; but a namespace on the JVM imports only java.lang, so a class there counts
+;; only when it is java.lang.NM: `File and `Locale/x stay unresolved, as on the
+;; JVM, where `String still names java.lang.String.
+(define (jsq-core-cell nm)
+  (let ((cell (var-cell-lookup "clojure.core" nm)))
+    (and cell
+         (let ((v (var-cell-root cell)))
+           (or (not (jclass? v))
+               (string=? (jclass-jvm-name v) (string-append "java.lang." nm))))
+         cell)))
+;; LispReader's resolveSymbol returns a symbol whose name holds a '.' past its
+;; first character as written, namespace and all: foo.bar is taken for a class
+;; and s/String. is left alone rather than having its alias expanded.
+(define (jsq-dotted-name? nm)
+  (let ((d (rdr-string-index-char nm #\.))) (and d (fx>? d 0))))
+
 (define (jsq-resolve-symbol cns sym gsmap gensym-fn)
   (let ((sns (symbol-t-ns sym)) (nm (symbol-t-name sym)))
     (if (or (jolt-nil? sns) (null? sns) (not sns))
@@ -2226,7 +2244,7 @@
           ;; a .-leading name (.method, .-field, and the .. macro) is quoted
           ;; as written, never qualified
           ((char=? (string-ref nm 0) #\.) sym)
-          ((hc-fq-class-name? nm) sym)        ; a fully-qualified class token
+          ((jsq-dotted-name? nm) sym)         ; foo.bar, a class token as written
           ((var-cell-lookup cns nm)                              ; the ns's own var
            => (lambda (cell) (or (jsq-class-symbol cell) (jolt-symbol cns nm))))
           ((chez-resolve-refer cns nm)                             ; a :refer'd name
@@ -2236,13 +2254,14 @@
                       (jolt-symbol (car ref) (cdr ref))))))
           ((and (not (chez-core-excluded? cns nm))                 ; else clojure.core,
                 (not (chez-refer-unmapped? cns nm))
-                (var-cell-lookup "clojure.core" nm))               ; unless excluded/unmapped
+                (jsq-core-cell nm))                                ; unless excluded/unmapped
            => (lambda (cell) (or (jsq-class-symbol cell) (jolt-symbol "clojure.core" nm))))
           (else (jolt-symbol cns nm)))                             ; else the ns itself
         ;; qualified: a namespace part naming a class qualifies to the class's
         ;; FQN -- ahead of an alias of the same name, as in LispReader -- an :as
         ;; alias to its target ns, and anything else stays as written.
         (cond ((jsq-class-name cns sns) => (lambda (fqn) (jolt-symbol fqn nm)))
+              ((jsq-dotted-name? nm) sym)
               ((chez-resolve-alias cns sns) => (lambda (target) (jolt-symbol target nm)))
               (else sym)))))
 
@@ -2257,7 +2276,7 @@
                          => (lambda (ref) (jsq-class-symbol (var-cell-lookup (car ref) (cdr ref)))))
                         ((and (not (chez-core-excluded? cns name))
                               (not (chez-refer-unmapped? cns name)))
-                         (jsq-class-symbol (var-cell-lookup "clojure.core" name)))
+                         (let ((cell (jsq-core-cell name))) (and cell (jsq-class-symbol cell))))
                         (else #f))))
          (and sym (symbol-t-name sym)))))
 
@@ -2269,14 +2288,28 @@
                 (or (jolt-nil? ns) (null? ns) (not ns)
                     (and (string? ns) (string=? ns "clojure.core"))))))))
 
+;; What syntaxQuote passes through bare: keywords, numbers, characters and
+;; strings. nil, true and false are quoted, as LispReader quotes them.
 (define (rdr-sq-literal? x)
-  (or (jolt-nil? x) (boolean? x) (number? x) (string? x) (keyword? x) (char? x)))
+  (or (number? x) (string? x) (keyword? x) (char? x)))
 
 ;; data path: resolve against the current ns, via the shared resolver.
 (define (rdr-sq-symbol sym gsmap)
   (jsq-resolve-symbol (chez-current-ns) sym gsmap rdr-sq-gensym))
 
+;; Metadata of its own wraps the lowered form in with-meta, its map lowered as a
+;; template, exactly as the compile path's hc-sq-lower does (see there for why a
+;; position alone gets none): `(^:once fn* []) keeps the ^:once, as on the JVM.
 (define (rdr-sq-lower form gsmap)
+  (let* ((out (rdr-sq-lower-bare form gsmap))
+         (m (if (or (symbol-t? form) (cseq? form) (pvec? form) (pmap? form)) (jolt-meta form) jolt-nil))
+         (m (if (jolt-nil? m) m (jolt-dissoc m rdr-kw-file))))
+    (if (or (jolt-nil? m)
+            (zero? (jolt-count (jolt-dissoc m rdr-kw-line rdr-kw-column))))
+        out
+        (jolt-list (jolt-symbol "clojure.core" "with-meta") out (rdr-sq-lower m gsmap)))))
+
+(define (rdr-sq-lower-bare form gsmap)
   (cond
     ((rdr-sq-head-is? form "unquote")
      (seq-first (seq-more form)))

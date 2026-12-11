@@ -4109,6 +4109,12 @@
   {:suite "reader / syntax-quote" :label "splice values" :expected "(quote (clojure.core/str 1 2 3))" :actual "(let [a [1 2 3]] `(str ~@a))" :portability :common}
   {:suite "reader / syntax-quote" :label "splice in vector" :expected "[1 2 3 0 1 2 3]" :actual "(let [b [0] a [1 2 3] e []] `[~@e ~@a ~@b ~@a ~@e])" :portability :common}
   {:suite "reader / syntax-quote" :label "splice in set" :expected "#{0 1 3 2}" :actual "(let [b [0] a [1 2 3] e []] `#{~@e ~@a ~@b})" :portability :common}
+  {:suite "reader / syntax-quote" :label "a dotted name stays as written" :expected "true" :actual "(= (read-string \"`foo.bar\") (quote (quote foo.bar)))" :portability :common}
+  {:suite "reader / syntax-quote" :label "an aliased constructor name stays as written" :expected "true" :actual "(do (require (quote [clojure.string :as sq2237])) (= (read-string \"`sq2237/String.\") (quote (quote sq2237/String.))))" :portability :common}
+  {:suite "reader / syntax-quote" :label "a class outside java.lang is not imported" :expected "true" :actual "(= (read-string \"`File\") (list (quote quote) (symbol (str *ns*) \"File\")))" :portability :common}
+  {:suite "reader / syntax-quote" :label "an unimported class namespace stays as written" :expected "true" :actual "(= (read-string \"`Locale/getDefault\") (quote (quote Locale/getDefault)))" :portability :common}
+  {:suite "reader / syntax-quote" :label "read-string keeps metadata on a special form head" :expected "true" :actual "(boolean (some #{(quote clojure.core/with-meta)} (flatten (read-string \"`(^:once fn* [])\"))))" :portability :common}
+  {:suite "reader / syntax-quote" :label "true and nil inside a list are quoted" :expected "true" :actual "(= (read-string \"`(a true nil)\") (quote (clojure.core/seq (clojure.core/concat (clojure.core/list (quote user/a)) (clojure.core/list (quote true)) (clojure.core/list (quote nil))))))" :portability :common}
    {:suite "reader / syntax-quote" :label "unquote in set" :expected "#{9 5}" :actual "(let [x 5] `#{~x 9})" :portability :common}
    {:suite "reader / read-string backquote" :label "read (quote x)" :expected "true" :actual "(= (read-string \"`x\") '(quote user/x))" :portability :common}
    {:suite "reader / read-string backquote" :label "read (quote ~x)" :expected "true" :actual "(= (read-string \"`~x\") 'x)" :portability :common}
