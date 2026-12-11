@@ -1395,7 +1395,8 @@
                     #t)))))))
 
 ;; Read, checksum-verify, and decode a .jirc artifact.
-;; Returns (cons stamps units) or #f on any mismatch/corruption.
+;; Returns (cons stamps units) on success, 'mismatch when the artifact is valid
+;; for this runtime but has a different full-key, or #f on corruption/I/O error.
 (define (jirc-read-file path runtime-fp expected-full-key)
   (guard (e (else #f))
     (and (string? runtime-fp)
@@ -1414,8 +1415,9 @@
                               (let ((hdr (jirc-decode-manifest bv jirc-header-len mlen runtime-fp
                                                                (fx+ jirc-header-len mlen) plen ph1 ph2)))
                                 (and hdr
-                                     (string=? (jirc-manifest-full-key hdr) expected-full-key)
-                                     (let-values (((cph1 cph2)
-                                                   (jirc-bv-hash2 bv (fx+ jirc-header-len mlen) plen)))
-                                       (and (fx=? cph1 ph1) (fx=? cph2 ph2)
-                                            (jirc-decode-payload bv (fx+ jirc-header-len mlen) plen))))))))))))))
+                                     (if (not (string=? (jirc-manifest-full-key hdr) expected-full-key))
+                                         'mismatch
+                                         (let-values (((cph1 cph2)
+                                                       (jirc-bv-hash2 bv (fx+ jirc-header-len mlen) plen)))
+                                           (and (fx=? cph1 ph1) (fx=? cph2 ph2)
+                                                (jirc-decode-payload bv (fx+ jirc-header-len mlen) plen)))))))))))))))

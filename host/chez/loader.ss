@@ -2734,24 +2734,42 @@
       (let ((ks (force source)))
         (ldr-wrapping (lambda () (aot-compile-and-cache name file (cdr ks) (car ks) 'ir)))))
     (let ((decoded (jirc-read-file jirc-path (aot-runtime-fingerprint) full-key)))
-      (if (not decoded)
-          (recover! "corrupt")
-          (let ((state (guard (e (else 'corrupt))
-                         (parameterize ((aot-loading-file file)
-                                        (jolt-def-capture defs)
-                                        (jolt-aot-capture #f)
-                                        (jolt-aot-tier0-tee #f)
-                                        (jolt-ir-capture #f))
-                           (ldr-with-compiled-ns-vars
-                             file
-                             (lambda ()
-                               (aot-replay-ir-units! (cdr decoded))
-                               (aot-replay-def-ordinals! (car decoded)))))
-                         'ok)))
-            (if (eq? state 'ok)
-                (unless (aot-assumptions-hold? assumed-now)
-                  (recover! "stale-assumption"))
-                (recover! "corrupt")))))))
+      (cond
+        ((eq? decoded 'mismatch)
+         ;; Another process replaced primary with a valid artifact for another
+         ;; full-key after our header memo was populated: treat as a plain miss
+         ;; without deleting the other process's file.
+         (jolt-with-mutex ldr-tbl-mu (hashtable-delete! aot-jirc-hdr-memo name))
+         (let ((ks (force source)))
+           (if (aot-cache-writable?)
+               (begin
+                 (aot-info (string-append "miss-ir " name))
+                 (ldr-wrapping (lambda () (aot-compile-and-cache name file (cdr ks) (car ks) 'ir))))
+               (begin
+                 (aot-info (string-append "miss-readonly " name))
+                 (parameterize ((aot-dep-sink #f) (io-file-read-sink #f)
+                                (jolt-aot-capture #f) (jolt-aot-tier0-tee #f)
+                                (jolt-ir-capture #f))
+                   (ldr-wrapping (lambda () (load-jolt-file* file (cdr ks)))))))))
+        ((not decoded)
+         (recover! "corrupt"))
+        (else
+         (let ((state (guard (e (else 'corrupt))
+                        (parameterize ((aot-loading-file file)
+                                       (jolt-def-capture defs)
+                                       (jolt-aot-capture #f)
+                                       (jolt-aot-tier0-tee #f)
+                                       (jolt-ir-capture #f))
+                          (ldr-with-compiled-ns-vars
+                            file
+                            (lambda ()
+                              (aot-replay-ir-units! (cdr decoded))
+                              (aot-replay-def-ordinals! (car decoded)))))
+                        'ok)))
+           (if (eq? state 'ok)
+               (unless (aot-assumptions-hold? assumed-now)
+                 (recover! "stale-assumption"))
+               (recover! "corrupt"))))))))
 (define (aot-safe-load-or-recompile name file source base assumed-now)
   (let ((so (string-append base ".so"))
         (defs (vector name (make-hashtable string-hash string=?))))
