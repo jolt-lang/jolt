@@ -396,6 +396,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   syntax-quotes and resolves as on the JVM, in code, through `resolve` and as a
   hint. The fully munged spelling jolt printed before still reads back.
 
+- **`#Class[args]` calls any class's constructor, and a record literal takes
+  only keyword keys (#2239).** `#java.util.Date[0]` reads as a Date, where
+  jolt looked for a `java.util/->Date` fn and threw. `#user.R{"a" 1}` throws
+  `Unreadable defrecord form` instead of reading `"a"` as an extra key.
+
 - **`Throwable.setStackTrace` exists.** `getStackTrace` returns the elements
   that were set, including after a rethrow, and a nil array throws
   `NullPointerException`. slingshot's `throw+` calls it on every throw of a

@@ -1327,7 +1327,23 @@
                ((and ctor (pvec? form)
                      (hashtable-ref chez-deftype-tag-set (string-append ns "." simple) #f))
                 (list (apply ctor (map rdr-form->data (vector->list (pvec-v form))))))
+               ;; No record or deftype by that name, but a host class: CtorReader
+               ;; calls any class's constructor, so #java.util.Date[0] is a Date.
+               ((and (not ctor) (pvec? form) (host-class-known? (string-append ns "." simple)))
+                (list (apply host-new (string-append ns "." simple)
+                             (map rdr-form->data (vector->list (pvec-v form))))))
                (else #f)))))
+
+;; A record literal's keys are keywords: CtorReader refuses any other key
+;; before it builds anything, where map->T would take "a" as an extra key.
+(define (rdr-record-check-keys form)
+  (let loop ((kv (or (rdr-map-order-ref form) '())))
+    (when (pair? kv)
+      (unless (keyword? (car kv))
+        (jolt-throw (jolt-host-throwable "java.lang.RuntimeException"
+                     (string-append "Unreadable defrecord form: key must be of type clojure.lang.Keyword, got "
+                                    (jolt-str-piece (car kv))))))
+      (when (pair? (cdr kv)) (loop (cddr kv))))))
 
 ;; #a.b.C{..} -> (a.b/map->C {:keys (datafy vals)...})
 ;; #a.b.C[..] -> (a.b/->C  (datafy val)...).  The factory call compiles like any
@@ -1342,7 +1358,8 @@
          (di (rdr-string-rindex-char tok #\.))
          (ns (substring tok 0 di))
          (simple (substring tok (+ di 1) (string-length tok)))
-         (value (rdr-record-literal-value ns simple form)))
+         (value (begin (when (and (pmap? form) (not (rdr-scan-mode))) (rdr-record-check-keys form))
+                       (rdr-record-literal-value ns simple form))))
     (cond
       (value (car value))
       ((pmap? form)
