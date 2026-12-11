@@ -1086,14 +1086,20 @@
        (put-string out line) (put-string out "\n")
        (bld-segment-count! out (+ (string-length line) 1))))))
 
-;; --- the compiler image's back half (#2196) ----------------------------------
-;; The jolt binary inlines only the front of seed/image.ss: the namespaces
-;; evaluation needs (the analyzer and what Tier-0 calls). The back -- the other
-;; passes and the emitter -- goes to BLD-IMAGE-SPLIT-BACK, which build-jolt.ss
-;; compiles to the embedded fasl "lazy:compiler-back", and the binary loads it on
-;; its first compile (compile-eval.ss jolt-ensure-compiler-back!). #f, the
-;; default, inlines the whole image: an app build, the dev and gate boots.
-(define bld-image-split-back #f)
+;; --- lazy units of the seed (#2196) -------------------------------------------
+;; The jolt binary leaves two parts of the seed out of its boot and loads each
+;; the first time it is reached (ns.ss register-lazy-ns-unit!):
+;;
+;;   compiler-back  the image's back half: the passes and the emitter, which only
+;;                  a compile runs (compile-eval.ss)
+;;   prelude-tools  the prelude's clojure.pprint, clojure.repl and clojure.main,
+;;                  which a JVM does not load before they are required either
+;;
+;; BLD-SEED-SPLIT-DIR, when set, is where each unit's forms go, as NAME.scm;
+;; build-jolt.ss compiles them to the embedded fasls "lazy:NAME". #f, the default,
+;; inlines the whole seed: an app build, the dev and gate boots.
+(define bld-seed-split-dir #f)
+(define (bld-seed-unit-scm name) (string-append bld-seed-split-dir "/" name ".scm"))
 ;; Under the back's prefixes, the namespaces evaluation calls into all the same,
 ;; each with its sub-namespaces: Tier-0's constant folding, numeric annotation
 ;; and munging (interp.ss t0-const-fold-fn, t0-numeric-annotate-fn,
@@ -1110,6 +1116,8 @@
 (define (bld-image-back-ns? nm)
   (and (not (exists (lambda (k) (bld-ns-under? k nm)) bld-image-front-keep))
        (or (bld-ns-under? "jolt.passes" nm) (bld-ns-under? "jolt.backend-scheme" nm))))
+(define bld-prelude-tools-namespaces '("clojure.pprint" "clojure.repl" "clojure.main"))
+(define (bld-prelude-tools-ns? nm) (and (member nm bld-prelude-tools-namespaces) #t))
 (define (bld-image-text-index hay needle)
   (let ((hn (string-length hay)) (nn (string-length needle)))
     (let loop ((i 0))
@@ -1118,66 +1126,94 @@
                   (string=? (substring hay i (+ i nn)) needle))
              i)
             (else (loop (+ i 1)))))))
-;; The namespace a top-level image form opens, or #f: each namespace's forms
+;; The text of TEXT from START up to the first STOP character.
+(define (bld-text-until text start stop)
+  (let loop ((j start))
+    (if (or (>= j (string-length text)) (char=? (string-ref text j) stop))
+        (substring text start j)
+        (loop (+ j 1)))))
+;; Image: the namespace a top-level form opens, or #f. Each namespace's forms
 ;; start with the (create-ns 'NAME) its ns form lowered to.
 (define bld-image-create-ns-mark
   "(var-deref \"clojure.core\" \"create-ns\") (jolt-symbol #f \"")
 (define (bld-image-form-ns text)
   (let ((i (bld-image-text-index text bld-image-create-ns-mark)))
-    (and i
-         (let* ((start (+ i (string-length bld-image-create-ns-mark)))
-                (end (let loop ((j start))
-                       (if (char=? (string-ref text j) #\") j (loop (+ j 1))))))
-           (substring text start end)))))
-;; Inline LINE's image front to OUT and write its back to bld-image-split-back,
-;; then bake the back's namespace names for compile-eval.ss. The front must not
-;; name the back: a reference would read a var the binary has not loaded, so the
-;; build stops on one instead of shipping it.
-(define (bld-emit-image-split! line out)
+    (and i (bld-text-until text (+ i (string-length bld-image-create-ns-mark)) #\"))))
+;; Prelude: the namespace of the first thing a top-level form defines, or #f for
+;; a form that defines nothing. The prelude opens no namespaces; each definition
+;; names its own.
+(define bld-prelude-def-marks
+  '(("def-var-with-meta! \"" . #\") ("def-var! \"" . #\") ("declare-var! \"" . #\")
+    ("def-var-linked! \"" . #\") ("(define jv$" . #\/) ("\"jfn$" . #\/)))
+(define (bld-prelude-form-ns text)
+  (let loop ((ms bld-prelude-def-marks) (best #f) (best-ns #f))
+    (if (null? ms)
+        best-ns
+        (let ((i (bld-image-text-index text (caar ms))))
+          (if (and i (or (not best) (< i best)))
+              (loop (cdr ms) i (bld-text-until text (+ i (string-length (caar ms))) (cdar ms)))
+              (loop (cdr ms) best best-ns))))))
+;; Does TEXT name namespace NM: a direct-linked global, or NM as a string
+;; argument (a var by name, a doc attach)?
+(define (bld-text-names-ns? text nm)
+  (or (bld-image-text-index text (string-append "jv$" nm "/"))
+      (bld-image-text-index text (string-append "\"" nm "\" \""))
+      (bld-image-text-index text (string-append "\"" nm "\")"))))
+;; Inline LINE's seed file to OUT, except the forms of the unit NAME: those go to
+;; NAME.scm, and a registration of the unit is baked in after the rest. FORM-NS
+;; gives a form's namespace (#f: the previous form's); UNIT-NS? says whether a
+;; namespace is the unit's. ADOPT?: a form outside the unit that names one of its
+;; namespaces without defining anything (the prelude's doc attaches) moves into
+;; the unit, to run when it loads; without ADOPT? such a form stops the build.
+;; Either way no form left in the boot names the unit: its vars do not exist
+;; until the unit loads, and a reference made before that would see none.
+(define (bld-emit-seed-split! line out name form-ns unit-ns? adopt?)
   (let ((path (bld-load-path line))
-        (back (open-output-file bld-image-split-back 'replace))
+        (unit (open-output-file (bld-seed-unit-scm name) 'replace))
         (st (bld-make-form-state))
-        (cur #f) (form '()) (back-nses '()) (front-forms '()))
+        (cur #f) (form '()) (unit-nses '()) (eager '()) (adopted '()))
     (for-each
       (lambda (l)
         (set! form (cons l form))
         (when (bld-scan-line! st l)
           (let* ((text (apply string-append (map (lambda (x) (string-append x "\n")) (reverse form))))
-                 (nm (bld-image-form-ns text)))
+                 (nm (form-ns text)))
             (set! form '())
             (when nm (set! cur nm))
-            (if (and cur (bld-image-back-ns? cur))
+            (if (and cur (unit-ns? cur))
                 (begin
-                  (unless (member cur back-nses) (set! back-nses (cons cur back-nses)))
-                  (put-string back text))
-                (begin
-                  (put-string out text)
-                  (bld-segment-count! out (string-length text))
-                  (bld-segment-break! out)
-                  (set! front-forms (cons text front-forms)))))))
+                  (unless (member cur unit-nses) (set! unit-nses (cons cur unit-nses)))
+                  (put-string unit text))
+                (set! eager (cons (cons text nm) eager))))))
       (bld-file-lines path))
-    (close-port back)
     (unless (and (null? form) (bld-form-state-clean? st))
       (error 'jolt-build "lost track of top-level forms splitting" path))
-    (when (null? back-nses)
-      (error 'jolt-build "no compiler back half found in" path))
+    (when (null? unit-nses)
+      (error 'jolt-build (string-append "no forms of the lazy unit " name " in") path))
     (for-each
-      (lambda (text)
-        (for-each
-          (lambda (nm)
-            (when (or (bld-image-text-index text (string-append "jv$" nm "/"))
-                      (bld-image-text-index text (string-append "\"" nm "\" \"")))
-              (error 'jolt-build
-                     (string-append "the image's front half names " nm
-                                    ", which the binary loads only on its first compile;"
-                                    " move what it uses into a front namespace or add the"
-                                    " namespace to bld-image-front-keep"))))
-          back-nses))
-      front-forms)
-    (let ((names (reverse back-nses)))
-      (put-string out "(define jolt-compiler-back-lazy-namespaces '(")
-      (for-each (lambda (nm) (put-string out (ei-str-lit nm)) (put-string out " ")) names)
-      (put-string out "))\n"))
+      (lambda (e)
+        (let* ((text (car e))
+               (named (filter (lambda (nm) (bld-text-names-ns? text nm)) unit-nses)))
+          (cond
+            ((null? named)
+             (put-string out text)
+             (bld-segment-count! out (string-length text))
+             (bld-segment-break! out))
+            ((and adopt? (not (cdr e)))
+             (set! adopted (cons text adopted)))
+            (else
+             (error 'jolt-build
+                    (string-append "a form left in the boot names " (car named)
+                                   ", which the binary loads only with the lazy unit "
+                                   name "; move what it uses out of that namespace or"
+                                   " the form into the unit"))))))
+      (reverse eager))
+    (for-each (lambda (text) (put-string unit text)) (reverse adopted))
+    (close-port unit)
+    (put-string out (string-append "(register-lazy-ns-unit! " (ei-str-lit name) " '("))
+    (for-each (lambda (nm) (put-string out (ei-str-lit nm)) (put-string out " "))
+              (reverse unit-nses))
+    (put-string out "))\n")
     (bld-segment-break! out)))
 
 ;; Inline the runtime manifest, dispatching on the manifest tags. core-strs (the
@@ -1203,13 +1239,19 @@
                                  core-strs)
                        #t)
                      (begin
-                       (bld-inline-line (cdr (assq 'prelude bld-tagged-loads)) out 0)
+                       (if bld-seed-split-dir
+                           (bld-emit-seed-split! (cdr (assq 'prelude bld-tagged-loads)) out
+                                                 "prelude-tools" bld-prelude-form-ns
+                                                 bld-prelude-tools-ns? #t)
+                           (bld-inline-line (cdr (assq 'prelude bld-tagged-loads)) out 0))
                        #t)))
                 ((memq entry '(image interp compile-eval))
                  (cond
                    (drop-compiler? #f)
-                   ((and (eq? entry 'image) bld-image-split-back)
-                    (bld-emit-image-split! (cdr (assq entry bld-tagged-loads)) out)
+                   ((and (eq? entry 'image) bld-seed-split-dir)
+                    (bld-emit-seed-split! (cdr (assq entry bld-tagged-loads)) out
+                                          "compiler-back" bld-image-form-ns
+                                          bld-image-back-ns? #f)
                     #t)
                    (else
                     (bld-inline-line (cdr (assq entry bld-tagged-loads)) out 0)

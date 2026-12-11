@@ -2508,10 +2508,10 @@
     (hashtable-clear! ns-cells-index)
     (vector-for-each ns-cells-add! (hashtable-values var-table))))
 
-;; A namespace whose code loads on demand (the compiler's back half,
-;; compile-eval.ss) has no vars until it does: a var looked up or interned in
-;; one loads it first (ns.ss set-ns-lazy-unit-hook!). #f until a hook is set,
-;; so a runtime with none tests one variable per miss. Called with no lock held.
+;; A namespace whose code loads on demand (ns.ss register-lazy-ns-unit!) has no
+;; vars until it does: a var looked up or interned in one loads it first. #f
+;; until the first unit registers, so a runtime with none tests one variable
+;; per miss. Called with no lock held.
 (define var-table-miss-hook #f)
 (define (var-table-miss! ns k)
   (and var-table-miss-hook
