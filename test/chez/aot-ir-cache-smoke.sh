@@ -689,5 +689,107 @@ else
 fi
 rm -rf "$c13"
 
+# (w) Variants differing in deps or resources (including mixed .jirc + .t0/.so
+# fallback) settle to hits and keep hitting when alternating.
+mkdir -p "$tmp/p14/src/dv" "$tmp/p15/src/dr" "$tmp/p16/src/dm"
+cat > "$tmp/p14/src/dv/extra.clj" <<'EOF'
+(ns dv.extra)
+(def v 2)
+EOF
+cat > "$tmp/p14/src/dv/m.clj" <<'EOF'
+(ns dv.m)
+(defmacro maybe-req []
+  (when (= "two" (System/getenv "PROBE"))
+    (quote (require (quote dv.extra)))))
+EOF
+cat > "$tmp/p14/src/dv/x.clj" <<'EOF'
+(ns dv.x (:require [dv.m :as m]))
+(m/maybe-req)
+(defn out [] (if-let [n (find-ns (quote dv.extra))] @(ns-resolve n (quote v)) 1))
+EOF
+echo '{:paths ["src"]}' > "$tmp/p14/deps.edn"
+c14="$(mktemp -d)"
+run_dv() {
+  (cd "$tmp/p14" && PROBE="$1" JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$c14" JOLT_DEBUG=1 JOLT_QUIET=1 \
+     "$jolt" -e '(require (quote dv.x)) (println (dv.x/out))' 2>"$tmp/log") || true
+}
+dv1="$(run_dv one)"
+dv2="$(run_dv two)"
+dv3="$(run_dv two)"; h_dv3="$(grep -c '\[jolt.aot\] hit-ir dv\.x' "$tmp/log" || true)"
+dv4="$(run_dv two)"; h_dv4="$(grep -c '\[jolt.aot\] hit-ir dv\.x' "$tmp/log" || true)"
+dv5="$(run_dv one)"; h_dv5="$(grep -c '\[jolt.aot\] hit-ir dv\.x' "$tmp/log" || true)"
+dv6="$(run_dv two)"; h_dv6="$(grep -c '\[jolt.aot\] hit-ir dv\.x' "$tmp/log" || true)"
+rm -rf "$c14"
+
+# Resource-difference variant: PROBE=two reads extra.txt at compile time
+echo "res-v1" > "$tmp/p15/extra.txt"
+cat > "$tmp/p15/src/dr/core.clj" <<'EOF'
+(ns dr.core)
+(defmacro maybe-read []
+  (if (= "two" (System/getenv "PROBE"))
+    (clojure.string/trim (slurp "extra.txt"))
+    "one-val"))
+(defn out [] (maybe-read))
+EOF
+echo '{:paths ["src"]}' > "$tmp/p15/deps.edn"
+c15="$(mktemp -d)"
+run_dr() {
+  (cd "$tmp/p15" && PROBE="$1" JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$c15" JOLT_DEBUG=1 JOLT_QUIET=1 \
+     "$jolt" -e '(require (quote dr.core)) (println (dr.core/out))' 2>"$tmp/log") || true
+}
+dr1="$(run_dr one)"
+dr2="$(run_dr two)"
+dr3="$(run_dr two)"; h_dr3="$(grep -c '\[jolt.aot\] hit-ir dr\.core' "$tmp/log" || true)"
+dr4="$(run_dr one)"; h_dr4="$(grep -c '\[jolt.aot\] hit-ir dr\.core' "$tmp/log" || true)"
+dr5="$(run_dr two)"; h_dr5="$(grep -c '\[jolt.aot\] hit-ir dr\.core' "$tmp/log" || true)"
+echo "res-v2" > "$tmp/p15/extra.txt"
+dr6="$(run_dr two)"; m_dr6="$(grep -c '\[jolt.aot\] miss-ir dr\.core' "$tmp/log" || true)"
+rm -rf "$c15"
+
+# Mixed variant: PROBE=one is IR-cacheable (.jirc), PROBE=two adds dep + sorted-map (.t0/.so fallback)
+cat > "$tmp/p16/src/dm/extra.clj" <<'EOF'
+(ns dm.extra)
+(def v 2)
+EOF
+cat > "$tmp/p16/src/dm/m.clj" <<'EOF'
+(ns dm.m)
+(defmacro maybe-req []
+  (when (= "two" (System/getenv "PROBE"))
+    (list (quote do)
+          (quote (require (quote dm.extra)))
+          (list (quote def) (quote sm) (list (quote quote) (sorted-map :b 2 :a 1))))))
+EOF
+cat > "$tmp/p16/src/dm/x.clj" <<'EOF'
+(ns dm.x (:require [dm.m :as m]))
+(m/maybe-req)
+(defn out [] (if-let [n (find-ns (quote dm.extra))] @(ns-resolve n (quote v)) 1))
+EOF
+echo '{:paths ["src"]}' > "$tmp/p16/deps.edn"
+c16="$(mktemp -d)"
+run_dm() {
+  (cd "$tmp/p16" && PROBE="$1" JOLT_AOT_CACHE=1 JOLT_AOT_ASYNC=0 JOLT_CACHE_DIR="$c16" JOLT_DEBUG=1 JOLT_QUIET=1 \
+     "$jolt" -e '(require (quote dm.x)) (println (dm.x/out))' 2>"$tmp/log") || true
+}
+dm1="$(run_dm one)"
+dm2="$(run_dm two)"
+dm3="$(run_dm two)"
+dm4="$(run_dm two)"; h_dm4="$(grep -c '\[jolt.aot\] hit dm\.x' "$tmp/log" || true)"
+dm5="$(run_dm one)"; h_dm5="$(grep -c '\[jolt.aot\] hit-ir dm\.x' "$tmp/log" || true)"
+dm6="$(run_dm two)"; h_dm6="$(grep -c '\[jolt.aot\] hit dm\.x' "$tmp/log" || true)"
+rm -rf "$c16"
+
+if [ "$dv1" = 1 ] && [ "$dv2" = 2 ] && [ "$dv3" = 2 ] && [ "$h_dv3" = 1 ] \
+   && [ "$dv4" = 2 ] && [ "$h_dv4" = 1 ] && [ "$dv5" = 1 ] && [ "$h_dv5" = 1 ] \
+   && [ "$dv6" = 2 ] && [ "$h_dv6" = 1 ] \
+   && [ "$dr1" = one-val ] && [ "$dr2" = res-v1 ] && [ "$dr3" = res-v1 ] && [ "$h_dr3" = 1 ] \
+   && [ "$dr4" = one-val ] && [ "$h_dr4" = 1 ] && [ "$dr5" = res-v1 ] && [ "$h_dr5" = 1 ] \
+   && [ "$dr6" = res-v2 ] && [ "$m_dr6" = 1 ] \
+   && [ "$dm1" = 1 ] && [ "$dm2" = 2 ] && [ "$dm3" = 2 ] && [ "$dm4" = 2 ] && [ "$h_dm4" = 1 ] \
+   && [ "$dm5" = 1 ] && [ "$h_dm5" = 1 ] && [ "$dm6" = 2 ] && [ "$h_dm6" = 1 ]; then
+  ok "(w) variants differing in deps, resources, or IR/fallback mode settle to hits and alternate without thrashing"
+else
+  bad "(w) dv=$dv1/$dv2/$dv3($h_dv3)/$dv4($h_dv4)/$dv5($h_dv5)/$dv6($h_dv6) dr=$dr1/$dr2/$dr3($h_dr3)/$dr4($h_dr4)/$dr5($h_dr5)/$dr6($m_dr6) dm=$dm1/$dm2/$dm3/$dm4($h_dm4)/$dm5($h_dm5)/$dm6($h_dm6)"
+fi
+
 echo "aot-ir-cache smoke: $pass passed, $fails failed"
 [ "$fails" = 0 ]
