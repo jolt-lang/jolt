@@ -446,7 +446,7 @@
 ;; Two things have to happen to a form between the reader and the code that reads
 ;; it: a syntax-quote marker gets lowered (hc-sq-expand-all), and a set-form or a
 ;; literal the reader left as a tagged form (1M, #inst, #uuid) gets turned into
-;; the value the JVM's reader builds (hc-macro-arg). Both are "the reader's shape
+;; the value the JVM's reader builds (hc-macro-arg/ctx). Both are "the reader's shape
 ;; is not the language's shape", both walk the same eager reader shapes, so both
 ;; go through this one traversal. `visit` gets first refusal on each node and
 ;; answers a replacement, or #f to keep descending. A collection's metadata is
@@ -599,8 +599,7 @@
                   (and (eq? tag hc-kw-inst) jolt-host-inst?))
               (jolt-read-tagged tag f)))))
 (define (hc-macro-visit x) (or (hc-set-form->set x) (hc-literal-form->value x)))
-(define (hc-macro-arg x) (hc-walk-form hc-macro-visit #f x))
-;; The same, remembering the collections found unchanged in CTX's table, which
+;; Rewrite X, remembering the collections found unchanged in CTX's table, which
 ;; lives as long as the top-level form's analysis.
 (define (hc-macro-arg/ctx ctx x)
   (hc-walk-form hc-macro-visit
