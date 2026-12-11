@@ -310,6 +310,9 @@
 (define jirc-kw-memo       (keyword #f "memo"))
 (define jirc-kw-seen       (keyword #f "seen"))
 (define jirc-kw-tag        (keyword #f "tag"))
+(define jirc-kw-env        (keyword #f "env"))
+(define jirc-kw-object     (keyword #f "object"))
+(define jirc-kw-unknown    (keyword #f "unknown"))
 
 (define (jirc-ir-single-child-key? op k)
   (or (eq? k jirc-kw-test)
@@ -351,36 +354,51 @@
       (jfloat? x)
       (bytevector? x)))
 
-;; Sanitize a :fn node's :reenv map so transient analyzer scratch (Volatiles in
-;; :jloop / :jlocals :memo & :seen entries, Atoms in :aot-eval) is stripped
-;; before binary serialization while preserving settled hints/types/file/line-base.
-(define (jirc-clean-jlocals m)
+;; Sanitize a :fn or :loop IR node's :reenv map so transient analyzer scratch
+;; (Volatiles in :jloop and :jlocals :memo/:seen entries) is settled or stripped
+;; before binary serialization while preserving settled hints, types, :aot-eval
+;; booleans, file, and line-base.
+(define (jirc-settle-jlocal uns j)
+  (let* ((mem (jolt-get j jirc-kw-memo jolt-nil))
+         (v (guard (e (else jolt-nil)) (jolt-deref mem))))
+    (if (not (jolt-nil? v))
+        v
+        (let ((jvm-type (guard (e (else #f)) (var-deref "jolt.analyzer.hints" "jvm-type"))))
+          (if (procedure? jvm-type)
+              (let ((t (guard (e (else jirc-kw-unknown))
+                         (jvm-type (make-analyze-ctx uns)
+                                   (jolt-get j jirc-kw-init jolt-nil)
+                                   (jolt-get j jirc-kw-env jolt-nil)))))
+                (if (jolt-nil? t) jirc-kw-object t))
+              jirc-kw-unknown)))))
+
+(define (jirc-clean-jlocals uns m)
   (if (not (pmap? m))
       jolt-nil
-      (pmap-fold m
-                 (lambda (nm j acc)
-                   (cond
-                     ((not (pmap? j))
-                      (jolt-assoc acc nm j))
-                     ((and (jolt-nil? (jolt-get j jirc-kw-tag jolt-nil))
-                           (not (jolt-nil? (jolt-get j jirc-kw-memo jolt-nil))))
-                      (let* ((mem (jolt-get j jirc-kw-memo jolt-nil))
-                             (v (guard (e (else jolt-nil)) (jolt-deref mem))))
-                        (if (jolt-nil? v) acc (jolt-assoc acc nm v))))
-                     ((not (jolt-nil? (jolt-get j jirc-kw-seen jolt-nil)))
-                      (jolt-assoc acc nm (jolt-dissoc j jirc-kw-seen)))
-                     (else
-                      (jolt-assoc acc nm j))))
-                 empty-pmap)))
+      (pmap-fold-fwd m
+                     (lambda (nm j acc)
+                       (cond
+                         ((not (pmap? j))
+                          (jolt-assoc acc nm j))
+                         ((and (jolt-nil? (jolt-get j jirc-kw-tag jolt-nil))
+                               (not (jolt-nil? (jolt-get j jirc-kw-memo jolt-nil))))
+                          (jolt-assoc acc nm (jirc-settle-jlocal uns j)))
+                         ((not (jolt-nil? (jolt-get j jirc-kw-seen jolt-nil)))
+                          (jolt-assoc acc nm (jolt-dissoc j jirc-kw-seen)))
+                         (else
+                          (jolt-assoc acc nm j))))
+                     empty-pmap)))
 
-(define (jirc-clean-reenv reenv)
+(define (jirc-clean-reenv uns reenv)
   (if (not (pmap? reenv))
       reenv
-      (let* ((r (jolt-dissoc reenv jirc-kw-jloop jirc-kw-aot-eval))
+      (let* ((r (jolt-dissoc reenv jirc-kw-jloop))
+             (ae (jolt-get r jirc-kw-aot-eval jolt-nil))
+             (r (if (pvec? ae) (jolt-dissoc r jirc-kw-aot-eval) r))
              (jl (jolt-get r jirc-kw-jlocals jolt-nil)))
         (if (jolt-nil? jl)
             r
-            (let ((cjl (jirc-clean-jlocals jl)))
+            (let ((cjl (jirc-clean-jlocals uns jl)))
               (if (or (jolt-nil? cjl) (fx=? (pmap-cnt cjl) 0))
                   (jolt-dissoc r jirc-kw-jlocals)
                   (jolt-assoc r jirc-kw-jlocals cjl)))))))
@@ -675,7 +693,7 @@
              (enc-pmap-with! x
                              (lambda (k v)
                                (enc-sub! k)
-                               (enc-sub! (if (eq? k jirc-kw-reenv) (jirc-clean-reenv v) v)))
+                               (enc-sub! v))
                              enc-sub!))
             ((pvec? x)
              (enc-pvec-with! x enc-sub! enc-sub!))
@@ -756,7 +774,7 @@
         (define (enc-val! x)
           (enc-val-rec! x enc-val!))
 
-        (define (enc-unit-ir! node xlog)
+        (define (enc-unit-ir! uns node xlog)
           (let ((seen (make-eq-hashtable))
                 (shared-n 0)
                 (next-shared-id 0)
@@ -998,8 +1016,9 @@
                            (enc-ir-bindings! v))
                           ((eq? k jirc-kw-arities)
                            (enc-ir-arities! v))
-                          ((eq? k jirc-kw-reenv)
-                           (enc-val! (jirc-clean-reenv v)))
+                          ((and (eq? k jirc-kw-reenv)
+                                (or (eq? op jirc-kw-fn) (eq? op jirc-kw-loop)))
+                           (enc-val! (jirc-clean-reenv uns v)))
                           (else
                            (enc-val! v))))
                       enc-val!))))
@@ -1040,7 +1059,8 @@
                           (jirc-w-u8! bw (if (vector-ref u 2) 1 0))
                           (let ((nb (vector-ref u 3)))
                             (jirc-w-svarint! bw (if (integer? nb) nb 0)))
-                          (enc-unit-ir! (vector-ref u 4)
+                          (enc-unit-ir! (vector-ref u 0)
+                                        (vector-ref u 4)
                                         (and (fx>? (vector-length u) 5) (vector-ref u 5))))))
                   units)
 
