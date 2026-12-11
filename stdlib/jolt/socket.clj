@@ -330,16 +330,23 @@
 
 (declare drop-recv-buf!)
 
+;; The cancel counts as an operation: without it, the last operation out could
+;; claim the release and close the fd between marking the socket closed and the
+;; cancel, which would then cancel a number the next socket or pipe may hold.
 (defn- close-owner! [owner]
   (let [[first? fd] (locking owner
                       (if (jolt.host/ref-get owner :closed?)
                         [false nil]
                         (do (jolt.host/ref-put! owner :closed? true)
-                            [true (claim-release! owner)])))]
+                            (if-let [fd (claim-release! owner)]
+                              [true fd]
+                              (do (jolt.host/ref-put! owner :ops (inc (or (jolt.host/ref-get owner :ops) 0)))
+                                  [true nil])))))]
     (when first? (drop-recv-buf! owner))
     (cond
       fd (fd-release! fd)
-      first? (poller/cancel! (jolt.host/ref-get owner :fd))))
+      first? (do (poller/cancel! (jolt.host/ref-get owner :fd))
+                 (op-leave! owner))))
   nil)
 
 ;; An operation woken by close raises what the JVM's does: a read, accept or
