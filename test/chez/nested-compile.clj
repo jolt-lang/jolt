@@ -48,7 +48,7 @@
 ;; a fn Tier-0 runs, made hot inside the outer emit, tiers up there
 (def hot (eval '(fn [m] [(:zzhot m) [:k (count m)] (str (:zzhot m))])))
 (check :tier-up [1 [:k 1] "1"]
-       (fn [] (last (mapv (fn [_] (hot {:zzhot 1})) (range 3000)))))
+       (fn [] (peek (mapv (fn [_] (hot {:zzhot 1})) (range 3000)))))
 
 (if (empty? @failures)
   (println "NESTED-COMPILE OK")
