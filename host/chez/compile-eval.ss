@@ -1311,7 +1311,8 @@
                     ;; Binary IR cache capture: record analyzed IR node directly (zero Scheme emit).
                     (when (and (vector? ircap) (not (vector-ref ircap 1)))
                       (vector-set! ircap 0
-                                   (cons (vector ns base armed (vector-ref frame 0) node)
+                                   (cons (vector ns base armed (vector-ref frame 0) node
+                                                 (and (fx>? (hashtable-size xlog) 0) xlog))
                                          (vector-ref ircap 0))))
                     ;; the IR the thunk interprets carries absolute lines
                     (ce-run-thunk cap thunk-or-punt #f))))))
