@@ -34,16 +34,14 @@
 (defn- fail! [what & detail]
   (throw (ex-info (str what) {:detail detail :table (p/debug-state)})))
 
-;; Both read under the poller's lock. commit-wait! publishes a waiter and then
-;; registers it in one critical section, so a lock-free read could see the
-;; waiter before its registration.
-(def ^:private pm @#'jolt.io-poller/pm)
-
+;; Both read through debug-state, which reads each fd under its own lock: a park
+;; publishes its waiter and registers it in one critical section, so a lock-free
+;; read could see the waiter before its registration.
 (defn- waiters [fd filt]
-  (locking pm (or (get-in (p/debug-state) [:fds fd filt :waiters]) 0)))
+  (or (get-in (p/debug-state) [:fds fd filt :waiters]) 0))
 
 ;; the registrations the kernel holds for fd, off the poller's own table
-(defn- registered [fd] (locking pm (get-in @@#'jolt.io-poller/state [:registered fd] #{})))
+(defn- registered [fd] (get-in (p/debug-state) [:registered fd] #{}))
 
 (defn- until-parked [fd filt k]
   (loop [i 0]
