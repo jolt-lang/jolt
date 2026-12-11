@@ -2594,11 +2594,18 @@
         (put-string out (format "\n(aot-mark-complete! ~s)\n" name))
         (close-output-port out))
       (rename-replace! tmp-scm scm)
-      ;; The fasl is for FUTURE runs; with a worker (JOLT_AOT_ASYNC=1) it
-      ;; compiles there and this run starts without waiting. Otherwise the
-      ;; in-process compile: compile-file prints "compiling X with output to
-      ;; Y" per file to current-output-port by default — swallow it so a
-      ;; cache miss can't corrupt the running program's stdout.
+      (aot-compile-published! name base))))
+;; The fasl of the .scm published at BASE. It is for FUTURE runs; with a worker
+;; (JOLT_AOT_ASYNC=1) it compiles there and this run starts without waiting.
+;; Otherwise the in-process compile: compile-file prints "compiling X with
+;; output to Y" per file to current-output-port by default — swallow it so a
+;; cache miss can't corrupt the running program's stdout.
+(define (aot-compile-published! name base)
+  (let* ((scm (string-append base ".scm"))
+         (so  (string-append base ".so"))
+         (tmp-so (string-append base ".tmp" (number->string (get-process-id)) ".so")))
+    (guard (e (else (aot-info (string-append "could not cache " name (ldr-condition-suffix e)))
+                    (delete-file tmp-so #f) #f))
       (if (aot-enqueue-compile! scm so)
           (aot-info (string-append "queued " name))
           (begin
@@ -2771,30 +2778,52 @@
 ;; process's, in the foreground: it reads what the forms above each unit
 ;; defined, which only a process that has run them has.
 ;;
-;; A .scm younger than aot-scm-settle-seconds with no .so beside it is one a
-;; worker is still compiling, started by an earlier run: emitting it again would
-;; only start a second compile of the same text. Past that age the compile is
-;; taken to have died, and the hit emits again. JOLT_AOT_IR_UPGRADE=0 keeps
+;; A .scm with no .so beside it is text whose compile has not landed: one in
+;; flight (a worker an earlier run started, or this one's), or one that died.
+;; Its text is complete, since it is published by rename, and it is the text an
+;; emit under this key would write again. So a hit that finds one never emits:
+;; within aot-scm-settle-seconds of the last time the compile was started it
+;; does nothing, and past that it starts the compile again. That time is the
+;; later of the .scm's and the marker's, and starting the compile again rewrites
+;; the marker; a time in the future (a clock that moved, a shared cache) counts
+;; as past.
+;;
+;; An emit that raises is not a broken cache entry: the units above it have run,
+;; and the replay goes on without it. Nothing is published, and <base>.noemit
+;; keeps later hits from trying again. A namespace loaded a second time in the
+;; process that marked it has still been hit once. JOLT_AOT_IR_UPGRADE=0 keeps
 ;; every namespace on its .jirc.
 (define aot-scm-settle-seconds 600)
 (define (aot-ir-hit-marker base) (string-append base ".hit"))
+(define (aot-ir-noemit-marker base) (string-append base ".noemit"))
 (define (aot-ir-upgrade?)
   (and (not (aot-env-off? "JOLT_AOT_IR_UPGRADE"))
        (aot-cache-writable?)))
-(define (aot-scm-settling? base)
-  (let ((scm (string-append base ".scm")))
-    (and (file-exists? scm)
-         (< (- (div (sa-epoch-ms) 1000) (aot-file-seconds scm)) aot-scm-settle-seconds))))
-(define (aot-ir-emit-on-hit? base)
+;; bases this process marked: not yet a second hit, however often it loads them
+(define aot-ir-marked-here (make-hashtable string-hash string=?))
+(define (aot-ir-touch-marker! path)
+  (guard (e (else #f))
+    (close-output-port (open-output-file path 'replace))))
+;; 'emit, 'compile (a published .scm whose compile is to be started again), or #f
+(define (aot-ir-second-hit base)
   (and (aot-ir-upgrade?)
        (file-exists? (aot-ir-hit-marker base))
-       (not (aot-scm-settling? base))))
+       (not (jolt-with-mutex ldr-tbl-mu (hashtable-ref aot-ir-marked-here base #f)))
+       (not (file-exists? (aot-ir-noemit-marker base)))
+       (let ((scm (string-append base ".scm")))
+         (if (not (file-exists? scm))
+             'emit
+             (let ((age (- (div (sa-epoch-ms) 1000)
+                           (max (aot-file-seconds scm)
+                                (aot-file-seconds (aot-ir-hit-marker base))))))
+               (and (or (< age 0) (>= age aot-scm-settle-seconds))
+                    'compile))))))
 ;; best effort, as every other cache write: a marker that cannot be written only
 ;; means the next hit is a first hit again
 (define (aot-ir-mark-hit! base)
   (when (and (aot-ir-upgrade?) (not (file-exists? (aot-ir-hit-marker base))))
-    (guard (e (else #f))
-      (close-output-port (open-output-file (aot-ir-hit-marker base) 'replace)))))
+    (jolt-with-mutex ldr-tbl-mu (hashtable-set! aot-ir-marked-here base #t))
+    (aot-ir-touch-marker! (aot-ir-hit-marker base))))
 ;; Run a namespace's cached units in order, each as the source load ran it: on
 ;; Tier-0, under the name frame analysis left (ir-cache.ss jirc-r-name-frame!).
 ;; With CAP, a string port, each unit's Scheme is also emitted into it before the
@@ -2803,7 +2832,7 @@
 ;; namespace's .scm. A refer-replacement warning belongs to the analysis this
 ;; skips: it is printed again here, and with CAP also written into it as the
 ;; (ns-err-println ...) the tee records at that point in the unit order.
-(define (aot-replay-ir-units! units cap file w fail-corrupt!)
+(define (aot-replay-ir-units! units cap file w fail-corrupt! emit-failed!)
   (let loop ((us units))
     (unless (null? us)
       (let ((u (car us)))
@@ -2836,8 +2865,11 @@
                                 (when (eq? thunk ce-tier0-punt)
                                   (fail-corrupt!))
                                 (when cap
+                                  ;; the frame goes back first either way: the
+                                  ;; thunk below draws from it
                                   (vector-set! frame 5 saved5)
-                                  (ce-capture-unit! cap (ce-emit-replayed-unit nd uns frame armed lb) lb))
+                                  (guard (e (else (set! cap #f) (emit-failed! e)))
+                                    (ce-capture-unit! cap (ce-emit-replayed-unit nd uns frame armed lb) lb)))
                                 (let ((ds (if armed
                                               (parameterize ((jolt-emit-line-base #f))
                                                 (ce-def-site nd))
@@ -2861,10 +2893,12 @@
                           (ce-run-thunk #f thunk #f))))
                     (ce-run-thunk #f thunk #f))))))
       (loop (cdr us)))))
-;; BASE names the fasl this entry becomes on its second hit (aot-ir-emit-on-hit?).
+;; BASE names the fasl this entry becomes on its second hit (aot-ir-second-hit).
 (define (aot-safe-load-ir-or-recompile name file source jirc-path full-key assumed-now base)
-  (let ((defs (vector name (make-hashtable string-hash string=?)))
-        (cap (and (aot-ir-emit-on-hit? base) (open-output-string))))
+  (let* ((defs (vector name (make-hashtable string-hash string=?)))
+         (second (aot-ir-second-hit base))
+         (cap (and (eq? second 'emit) (open-output-string)))
+         (emit-ok? #t))
     (define (recover! why)
       (aot-info (string-append why " ir-cache for " name ", recompiling"))
       (delete-file jirc-path #f)
@@ -2912,15 +2946,26 @@
                            (with-exception-handler
                              (lambda (e) (jolt-note-throw-source! e) (raise-continuable e))
                              (lambda ()
-                               (aot-replay-ir-units! (cdr decoded) cap file w fail-corrupt!)
+                               (aot-replay-ir-units!
+                                 (cdr decoded) cap file w fail-corrupt!
+                                 (lambda (e)
+                                   (set! emit-ok? #f)
+                                   (aot-info (string-append "emit-ir failed for " name
+                                                            (ldr-condition-suffix e)))))
                                (guard (e (else (fail-corrupt!)))
                                  (aot-replay-def-ordinals! (car decoded))))))))
                      'ok))))
            (cond
              ((not (eq? state 'ok)) (recover! "corrupt"))
              ((not (aot-assumptions-hold? assumed-now)) (recover! "stale-assumption"))
-             (cap (aot-info (string-append "emit-ir " name))
-                  (aot-publish-artifact-at! name base (get-output-string cap) (car decoded)))
+             ((and cap emit-ok?)
+              (aot-info (string-append "emit-ir " name))
+              (aot-publish-artifact-at! name base (get-output-string cap) (car decoded)))
+             (cap (aot-ir-touch-marker! (aot-ir-noemit-marker base)))
+             ((eq? second 'compile)
+              (aot-info (string-append "recompile-ir " name))
+              (aot-ir-touch-marker! (aot-ir-hit-marker base))
+              (aot-compile-published! name base))
              (else (aot-ir-mark-hit! base)))))))))
 (define (aot-safe-load-or-recompile name file source base assumed-now)
   (let ((so (string-append base ".so"))

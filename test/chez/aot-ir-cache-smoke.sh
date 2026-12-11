@@ -513,7 +513,7 @@ cat > "$tmp/p10/src/up/util.clj" <<'EOF'
 (defprotocol Shown (show [this]))
 (extend-type Pt Shown (show [p] (str "pt:" (:x p) "," (:y p))))
 (def table {:k1 1 :k2 2 :k3 3 :k4 4 :k5 5 :k6 6 :k7 7 :k8 8 :k9 9 :k10 10 :k11 11})
-(defn label [s] (str/upper-case (str s "-ab")))
+(defn label [s] (str/upper-case (str s #"a+b")))
 EOF
 cat > "$tmp/p10/src/up/main.clj" <<'EOF'
 (ns up.main (:require [up.util :as u]))
@@ -549,26 +549,43 @@ while [ "$i" -lt 240 ]; do
 done
 u_so="$(up_cnt so)"
 u5="$(run_p10)"; u5_hit="$(up_logged hit)"; u5_hit_ir="$(up_logged hit-ir)"; u5_emit="$(up_logged emit-ir)"
+scm_of() { find "$1" -name '*.scm' | sort | while read -r f; do echo "== $(basename "$f")"; cat "$f"; done; }
 # with the upgrade off a namespace stays on its .jirc and leaves no marker
 c10o="$(mktemp -d)"
 for _ in 1 2 3; do
   (cd "$tmp/p10" && JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$c10o" JOLT_QUIET=1 "$jolt" -e "$p10_expr" >/dev/null 2>&1) || true
 done
 u_off="$(find "$c10o" -name '*.hit' -o -name '*.scm' -o -name '*.so' | wc -l | tr -d ' ')"
+u_off_jirc="$(find "$c10o" -name '*.jirc' | wc -l | tr -d ' ')"
+# a .scm whose compile never landed, found after the settle window, is compiled
+# again and not emitted again: take the .so away and age the .scm and marker
+scm_of "$c10" > "$tmp/scm.before"
+find "$c10" -name '*.so' -exec rm -f {} +
+find "$c10" \( -name '*.scm' -o -name '*.hit' \) -exec touch -t 202001010000 {} +
+u6="$(run_p10)"; u6_emit="$(up_logged emit-ir)"; u6_again="$(up_logged recompile-ir)"
+i=0
+while [ "$i" -lt 240 ]; do
+  if [ "$(up_cnt so)" = 3 ] && [ "$(up_cnt edn)" = 0 ]; then break; fi
+  sleep 0.5; i=$((i+1))
+done
+u6_so="$(up_cnt so)"
+u7="$(run_p10)"; u7_hit="$(up_logged hit)"
 # the same project through the legacy path, publishing on its first miss
 (cd "$tmp/p10" && JOLT_AOT_CACHE=1 JOLT_AOT_IR_CACHE=0 JOLT_AOT_TWO_STAGE=0 JOLT_AOT_ASYNC=0 \
    JOLT_CACHE_DIR="$c10l" JOLT_QUIET=1 "$jolt" -e "$p10_expr" >/dev/null 2>&1) || true
-scm_of() { find "$1" -name '*.scm' | sort | while read -r f; do echo "== $(basename "$f")"; cat "$f"; done; }
 scm_of "$c10" > "$tmp/scm.up"; scm_of "$c10l" > "$tmp/scm.legacy"
 if [ -n "$u1" ] && [ "$u1" = "$u2" ] && [ "$u1" = "$u3" ] && [ "$u1" = "$u4" ] && [ "$u1" = "$u5" ] \
    && [ "$u2_hit_ir" = 3 ] && [ "$u2_emit" = 0 ] && [ "$u2_marks" = 3 ] && [ "$u2_scm" = 0 ] \
    && [ "$u3_hit_ir" = 3 ] && [ "$u3_emit" = 3 ] && [ "$u3_scm" = 3 ] \
    && [ "$u4_emit" = 0 ] && [ "$u_so" = 3 ] \
-   && [ "$u5_hit" = 3 ] && [ "$u5_hit_ir" = 0 ] && [ "$u5_emit" = 0 ] && [ "$u_off" = 0 ] \
+   && [ "$u5_hit" = 3 ] && [ "$u5_hit_ir" = 0 ] && [ "$u5_emit" = 0 ] \
+   && [ "$u_off" = 0 ] && [ "$u_off_jirc" = 3 ] \
+   && [ "$u1" = "$u6" ] && [ "$u6_emit" = 0 ] && [ "$u6_again" = 3 ] && [ "$u6_so" = 3 ] \
+   && [ "$u1" = "$u7" ] && [ "$u7_hit" = 3 ] && cmp -s "$tmp/scm.before" "$tmp/scm.up" \
    && [ -s "$tmp/scm.legacy" ] && cmp -s "$tmp/scm.up" "$tmp/scm.legacy"; then
-  ok "(s) a second .jirc hit publishes the legacy path's .scm and .so, once, and the run after the compile hits the .so"
+  ok "(s) a second .jirc hit publishes the legacy path's .scm and .so once, a lost compile is started again without an emit, and the .so is hit"
 else
-  bad "(s) out='$u1'/'$u2'/'$u3'/'$u4'/'$u5' hit-ir2=$u2_hit_ir emit2=$u2_emit marks2=$u2_marks scm2=$u2_scm hit-ir3=$u3_hit_ir emit3=$u3_emit scm3=$u3_scm emit4=$u4_emit so=$u_so hit5=$u5_hit hit-ir5=$u5_hit_ir emit5=$u5_emit off=$u_off scm-same=$(cmp -s "$tmp/scm.up" "$tmp/scm.legacy" && echo yes || echo no)"
+  bad "(s) out='$u1'/'$u2'/'$u3'/'$u4'/'$u5' hit-ir2=$u2_hit_ir emit2=$u2_emit marks2=$u2_marks scm2=$u2_scm hit-ir3=$u3_hit_ir emit3=$u3_emit scm3=$u3_scm emit4=$u4_emit so=$u_so hit5=$u5_hit hit-ir5=$u5_hit_ir emit5=$u5_emit off=$u_off/$u_off_jirc emit6=$u6_emit again6=$u6_again so6=$u6_so hit7=$u7_hit scm-same=$(cmp -s "$tmp/scm.up" "$tmp/scm.legacy" && echo yes || echo no)"
   diff "$tmp/scm.up" "$tmp/scm.legacy" | head -20
 fi
 rm -rf "$c10" "$c10l" "$c10o"
@@ -660,7 +677,7 @@ if [ "$rwu1" = 10 ] && [ "$rwu2" = 10 ] && [ "$rwu3" = 10 ] \
    && [ "$rwu2b" = 10 ] && [ "$rwu2b_w" = 1 ] && [ "$rwu2b_e" = 1 ] \
    && [ "$rwu3_w" = 1 ] && [ "$rwu3_h" = 1 ] && [ "$rwu3_hi" = 0 ] \
    && [ -s "$tmp/rwu.scm.legacy" ] && cmp -s "$tmp/rwu.scm.up" "$tmp/rwu.scm.legacy"; then
-  ok "(u) refer-replacement warning emitted into upgraded .scm/.so and prints on Run 1, Run 2, and .so hit"
+  ok "(u) refer-replacement warning is in the published .scm and prints on the miss, both .jirc hits, and the .so hit"
 else
   bad "(u) out=$rwu1/$rwu2/$rwu2b/$rwu3 warn=$rwu1_w/$rwu2_w/$rwu2b_w/$rwu3_w emit2b=$rwu2b_e hit-ir2=$rwu2_hi hit3=$rwu3_h hit-ir3=$rwu3_hi scm-same=$(cmp -s "$tmp/rwu.scm.up" "$tmp/rwu.scm.legacy" && echo yes || echo no)"
   diff "$tmp/rwu.scm.up" "$tmp/rwu.scm.legacy" | head -20
