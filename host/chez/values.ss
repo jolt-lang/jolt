@@ -450,15 +450,15 @@
 (define (keyword-intern-entries)
   (jolt-with-mutex keyword-table-mu
     (let ((acc '()))
-      (define (collect vec)
+      (define (gather-vec vec)
         (let ((n (vector-length vec)))
           (let loop ((i 0))
             (when (fx<? i n)
               (let ((kw (vector-ref vec i)))
                 (when kw (set! acc (cons kw acc))))
               (loop (fx+ i 1))))))
-      (collect keyword-vec-bare)
-      (collect keyword-vec-ns)
+      (gather-vec keyword-vec-bare)
+      (gather-vec keyword-vec-ns)
       acc)))
 (define (keyword ns name)
   (if ns
