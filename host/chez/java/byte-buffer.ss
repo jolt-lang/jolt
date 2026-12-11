@@ -243,7 +243,7 @@
          (let ((d (jfloat-fl v)))
            (if (nan? d) (jolt-float-raw-bits v (lambda (x) d)) d)))
         ((flonum? v)
-         (if (nan? v) (flt->raw-bits v) v))
+         (if (nan? v) (flt->raw-bits (flsingle v)) v))
         (else
          (let ((d (jolt-unchecked-float->flonum (jolt-need-num v))))
            (if (nan? d) (flt->raw-bits d) d)))))
