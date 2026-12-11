@@ -544,7 +544,10 @@
 ;; the hook loads it when NM is one of its namespaces and says whether it did.
 ;; Only a miss pays for the hook, so a namespace that exists never reaches it.
 (define ns-lazy-unit-hook (lambda (nm) #f))
-(define (set-ns-lazy-unit-hook! f) (set! ns-lazy-unit-hook f))
+(define (set-ns-lazy-unit-hook! f)
+  (set! ns-lazy-unit-hook f)
+  ;; a qualified var in one (jolt.backend-scheme/emit-top-form) loads it too
+  (set! var-table-miss-hook f))
 (define (ns-has-vars? nm)
   (or (hashtable-ref ns-has-vars-set nm #f)
       (and (ns-lazy-unit-hook nm)

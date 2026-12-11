@@ -12,6 +12,7 @@
 #   (d) require / find-ns of one of its namespaces loads it
 #   (e) eight threads compiling at once all get it, loaded once
 #   (f) a profile switch made before the load reaches the emitter
+#   (g) a qualified var of a back namespace resolves without a require
 
 root="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
 cd "$root"
@@ -75,6 +76,10 @@ check "(e) and the back loads once" "1" "$(loads "$expr_e")"
 # on at start) reach the emitter: a compiled fn's error names its frame
 expr_f='(binding [*compiler-options* {:direct-linking true}] (eval (quote (defn boom [] (throw (ex-info "x" {})))))) (try (boom) (catch Exception e (println (boolean (some #(re-find #"boom" (str %)) (.getStackTrace e))))))'
 check "(f) the trace setting queued before the load reaches the emitter" "true" "$("$jolt" -e "$expr_f" 2>&1)"
+
+# (g) a qualified var of a back namespace, named with no require, resolves
+expr_g='(println (fn? jolt.backend-scheme/emit-top-form))'
+check "(g) a qualified back var with no require loads the back" "true" "$("$jolt" -e "$expr_g" 2>&1)"
 
 echo "compiler-back smoke: $pass passed, $fails failed"
 [ "$fails" -eq 0 ]
