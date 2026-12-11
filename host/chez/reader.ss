@@ -162,9 +162,14 @@
   ;; point, exponent marker, sign and slash are handled by the alphanumeric
   ;; test itself — none of them is alphanumeric except e/E, which is only a
   ;; marker when the token has no hex or radix prefix.
+  ;; The x is found past any underscores after the 0, so 0_x52 puts its
+  ;; underscore against the marker and is refused like 0x_52.
   (let* ((hex? (and (>= blen 2) (char=? (string-ref body 0) #\0)
-                    (let ((c (string-ref body 1)))
-                      (or (char=? c #\x) (char=? c #\X)))))
+                    (let skip ((k 1))
+                      (cond ((>= k blen) #f)
+                            ((char=? (string-ref body k) #\_) (skip (+ k 1)))
+                            ((let ((c (string-ref body k))) (or (char=? c #\x) (char=? c #\X))) k)
+                            (else #f)))))
          (ri (and (not hex?)
                   (let loop ((i 0))
                     (cond ((>= i blen) #f)
@@ -173,7 +178,7 @@
                            i)
                           (else (loop (+ i 1)))))))
          (acc '()))
-    (when hex? (set! acc (cons 1 acc)))
+    (when hex? (set! acc (cons hex? acc)))
     (when (and ri (> ri 0)) (set! acc (cons ri acc)))
     ;; A trailing N (bigint) or M (bigdecimal) is a suffix, not a digit.
     (when (> blen 0)
@@ -315,7 +320,14 @@
                (raw-len (string-length raw))
                (has-bigint (and (> raw-len 0) (char=? (string-ref raw (- raw-len 1)) #\N)))
                (digits (if has-bigint (substring raw 0 (- raw-len 1)) raw))
-               (h (string->number digits 16)))
+               ;; hex digits and nothing else: Chez's string->number would
+               ;; take 1F. as a double and a sign or slash as well (0x1F. is
+               ;; an invalid number on the JVM)
+               (h (and (fx>? (string-length digits) 0)
+                       (let loop ((k 0))
+                         (or (fx=? k (string-length digits))
+                             (and (rdr-hexdigit (string-ref digits k)) (loop (fx+ k 1)))))
+                       (string->number digits 16))))
           (and h (* sign h))))
       ;; radix NrDDD (Clojure 2r1010 / 16rFF / 36rZ): N in decimal, DDD in base N
        ((let ((ri (or (rdr-string-index-char body #\r) (rdr-string-index-char body #\R))))
@@ -323,7 +335,12 @@
         => (lambda (ri)
              (let* ((raw (substring body (+ ri 1) blen))
                     (raw-len (string-length raw))
-                    (radix (string->number (substring body 0 ri)))
+                    ;; the base is [1-9][0-9]? as in the JVM's intPat, so 010r10
+                    ;; and 1e1r1 are invalid numbers, not base 8 and 10.0
+                    (radix (and (<= ri 2)
+                                (not (char=? (string-ref body 0) #\0))
+                                (rdr-all-digits? body 0 ri)
+                                (string->number (substring body 0 ri))))
                     ;; A trailing N is jolt's no-op bigint suffix (2r1010N, a
                     ;; superset: the JVM raises) only where N is not a digit. From
                     ;; base 24 up it is digit 23, and the JVM reads 36rN as 23 and
@@ -346,7 +363,9 @@
       ;; a leading zero on a plain multi-digit integer is invalid (the octal
       ;; branch above accepted real octals; 08/09 match the JVM's trailing
       ;; "invalid number" alternative)
-      ((and (>= blen 2) (char=? (string-ref body 0) #\0) (rdr-all-digits? body 1 blen))
+      ;; 08N as well: intPat's 0[0-9]+ alternative takes the N suffix too
+      ((and (>= blen 2) (char=? (string-ref body 0) #\0)
+            (rdr-all-digits? body 1 (if (char=? (string-ref body (- blen 1)) #\N) (- blen 1) blen)))
        #f)
       ;; bigint suffix N — must be an exact integer (reject floats like 1e2N)
       ((and (> blen 1) (char=? (string-ref body (- blen 1)) #\N))
@@ -461,30 +480,28 @@
 ;; backslash already consumed; read a Clojure character literal.
 (define (rdr-read-char s i end start)
   (when (>= i end) (rdr-eof-error s i "EOF while reading character"))
+  ;; CharacterReader reads a whole token after the backslash: its first
+  ;; character whatever it is, then up to whitespace or a terminating macro. A
+  ;; one-character token is that character and a longer one must be a name, so
+  ;; \12 and \a-b are refused whole rather than read as \1 2 and \a -b.
   (let ((c0 (string-ref s i)))
-    (if (char-alphabetic? c0)
-        ;; named / unicode / single-letter: collect the alnum run
-        (let loop ((j (+ i 1)))
-          (if (and (< j end)
-                   (let ((c (string-ref s j)))
-                     (or (char-alphabetic? c) (char-numeric? c))))
-              (loop (+ j 1))
-              (let ((name (substring s i j)))
-                ;; The character name is a token too, so in edn it may not run
-                ;; into an @ ` or ~ — \a@ is a constituent error there, not the
-                ;; character \a with the rest of the input dropped. (A literal
-                ;; \@ is still fine: the reference checks the name's FIRST
-                ;; character only when a form starts there, never after \.)
-                (when (and (< j end) (rdr-nonconstituent? (string-ref s j)) (rdr-edn-mode))
-                  (rdr-error-class s j "java.lang.RuntimeException"
-                                   (keyword "read" "invalid-constituent")
-                                   (string-append "Invalid constituent character: "
-                                                  (string (string-ref s j)))))
-                (if (= (string-length name) 1)
-                    (values c0 j)
-                    (values (rdr-named-char name s start) j)))))
-        ;; any other single char (\(  \\  \;  \space-as-symbol handled above)
-        (values c0 (+ i 1)))))
+    (let loop ((j (+ i 1)))
+      (if (and (< j end) (not (rdr-terminator? (string-ref s j))))
+          (loop (+ j 1))
+          (begin
+            ;; The character name is a token too, so in edn it may not run
+            ;; into an @ ` or ~ — \a@ is a constituent error there, not the
+            ;; character \a with the rest of the input dropped. (A literal
+            ;; \@ is still fine: the reference checks the name's FIRST
+            ;; character only when a form starts there, never after \.)
+            (when (and (< j end) (rdr-nonconstituent? (string-ref s j)) (rdr-edn-mode))
+              (rdr-error-class s j "java.lang.RuntimeException"
+                               (keyword "read" "invalid-constituent")
+                               (string-append "Invalid constituent character: "
+                                              (string (string-ref s j)))))
+            (if (= j (+ i 1))
+                (values c0 j)
+                (values (rdr-named-char (substring s i j) s start) j)))))))
 
 ;; The digits of a \u / \o character name after its letter, in BASE; a
 ;; non-digit is the JVM's IllegalArgumentException, named by that character.
@@ -549,6 +566,28 @@
 (define (rdr-read-token-lead s i end) (rdr-read-token* s i end #t))
 
 (define (rdr-read-token* s i end numeric?)
+  (if (and numeric? (rdr-number-lead? s i end))
+      (rdr-read-number-token s i end)
+      (rdr-read-token-run s i end numeric?)))
+
+;; readNumber's own loop: a number ends at whitespace or at any macro character,
+;; where a symbol ends only at a terminating one. LispReader's macros add % # and
+;; ', so 1# reads as 1 and then a dispatch, and [1%] as [1 %]. EdnReader's table
+;; has # and neither of the others.
+(define (rdr-number-stop? c)
+  (or (char=? c #\#)
+      (and (or (char=? c #\%) (char=? c #\')) (not (rdr-edn-mode)))))
+(define (rdr-read-number-token s i end)
+  (let loop ((j i))
+    (if (and (< j end)
+             (let ((c (string-ref s j)))
+               (not (or (rdr-terminator? c) (rdr-number-stop? c)))))
+        (loop (+ j 1))
+        (if (and (< j end) (rdr-nonconstituent? (string-ref s j)) (rdr-edn-mode))
+            (rdr-token-nonconstituent s i j end #t)
+            (values (substring s i j) j)))))
+
+(define (rdr-read-token-run s i end numeric?)
   (let loop ((j i))
     (if (and (< j end) (not (rdr-terminator? (string-ref s j))))
         (loop (+ j 1))
@@ -631,6 +670,16 @@
                       (and (>= k 2) (char=? (string-ref t (- k 1)) #\/)
                            (char=? (string-ref t (- k 2)) #\:)))
                      (else (char=? (string-ref t (- k 1)) #\:))))))))
+;; symbolPat's name part is [\D&&[^/]][^/]*, so with a namespace in front a
+;; keyword's name after the last slash may not start with a digit: :a/1 is an
+;; invalid token, and :ns// keeps its name "/" and passes. A symbol is spared
+;; by 1.12's array class syntax, which reads String/1 and a/1 alike.
+(define (rdr-digit-name? t)
+  (let loop ((k (- (string-length t) 1)))
+    (cond ((< k 1) #f)
+          ((char=? (string-ref t k) #\/)
+           (and (< (+ k 1) (string-length t)) (rdr-digit? (string-ref t (+ k 1)))))
+          (else (loop (- k 1))))))
 (define (rdr-token->value tok s i)
   (let ((n (rdr-try-number tok)))
     (cond
@@ -1828,6 +1877,7 @@
           (when (or (= len 0)
                     (char=? (string-ref tok 0) #\:)
                     (rdr-colon-invalid? (string-append (if auto? "::" ":") tok))
+                    (rdr-digit-name? tok)
                     (and (> len 1) (char=? (string-ref tok 0) #\/))
                     (and (> len 1) (char=? (string-ref tok (- len 1)) #\/)
                          (not (and (> len 2) (char=? (string-ref tok (- len 2)) #\/)))))
