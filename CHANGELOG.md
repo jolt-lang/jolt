@@ -243,6 +243,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   bookkeeping `cond->` from 237 ns to 157. `bench/cond_edits.clj`
   measures these shapes.
 
+- **A traced tail call no longer calls a procedure to record its site.**
+  `jolt-site!` was a top-level procedure on Chez, so every tail call in code
+  compiled with tracing on (the default when running from source) paid a call
+  for one register store. It is now syntax that expands to the store.
+
 ### Fixed
 
 - **`extend-protocol` and `extend-type` extend the record a bare name means,

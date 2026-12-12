@@ -360,12 +360,20 @@
 (let ((e (emit-num "(def _ (fn rt14t [g x] (try (g x) (catch Exception e (g e)))))")))
   (gate-check "(14) a catch stores the entry value" (gate-sub? e site-store) #t)
   (gate-check "(14) ...and the fn reads the slot once" (count-sub e site-rd) 1))
-;; what Chez compiles: the entry read, a store per site, nothing per site to inline
+;; what Chez compiles: the entry read, a store per site, nothing per site to inline.
+;; Seven stores: the four non-tail sites' restores, the entry's unbox, and the two
+;; tail sites' jolt-site!, which is syntax (rt.ss) so its store is inline too.
 (let* ((e (emit-num rt14-src))
        (opt (format "~s" (expand/optimize (read (open-input-string e))))))
   (gate-check "(14) cp0 leaves no thunk" (gate-sub? opt "(lambda ()") #f)
   (gate-check "(14) ...one store per site plus the entry's unbox"
-              (count-sub opt "set-virtual-register!) 2") 5))
+              (count-sub opt "set-virtual-register!) 2") 7)
+  (gate-check "(14) no tail site calls a jolt-site! procedure" (gate-sub? opt "jolt-site!") #f))
+;; jolt-site! is the bare store: no procedure call per traced tail site
+(let ((s (format "~s" (expand/optimize '(jolt-site! x)))))
+  (gate-check "(14) jolt-site! expands to the slot store"
+              (count-sub s "set-virtual-register!) 2 x)") 1)
+  (gate-check "(14) ...and calls no jolt-site! procedure" (gate-sub? s "jolt-site!") #f))
 ;; and it runs
 (ev "(defn rt14d [g h m xs] (let [a (g m) b (h xs)] (if (g a) (h b) (g (h a)))))")
 (gate-check "(14) a fn with sites runs" (ev "(rt14d identity identity 3 7)") 7)
