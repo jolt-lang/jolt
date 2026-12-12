@@ -32,6 +32,10 @@
 (define pure-calls
   '(cons list list* vector append + - * / quotient remainder expt ash logor logand
     eq? eqv? equal? not and or if let let* cond case
+    ;; a cond / case clause's keyword, not a call
+    else
+    ;; interns a keyword: the same value whenever it is asked
+    keyword
     make-mutex make-condition make-hashtable make-eq-hashtable make-eqv-hashtable
     make-weak-eq-hashtable make-guardian box string-append string->symbol
     ;; foreign entry points and the adapter queries behind them: a lookup in

@@ -38,7 +38,10 @@
 ;; (1) var-table keys a case ADDS (its defs) are removed; (2) a base cell whose ROOT
 ;; a case mutated (e.g. in-ns rebinds clojure.core/*ns*) is restored; (3) the ns +
 ;; type registries are pruned to their base keys; (4) global-hierarchy's contents
-;; (mutated by derive) are reset to a fresh hierarchy.
+;; (mutated by derive) are reset to a fresh hierarchy. The lazy host files load
+;; first, so a var one defines is part of the base and not pruned as a case's own
+;; (run-case-isolation.ss).
+(lazy-shims-load-all!)
 (define zj-base (let ((h (make-hashtable string-hash string=?)))
   (vector-for-each (lambda (k) (hashtable-set! h k #t)) (hashtable-keys var-table)) h))
 (define zj-roots '())

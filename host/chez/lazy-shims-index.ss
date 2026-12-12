@@ -10,6 +10,7 @@
      (statics)
      (methods)
      (tags "arraydeque" "jx-arraydeque-desc-iterator" "jx-arraydeque-iterator" "jx-deq-spl" "jx-spl:java.util.ArrayDeque$DeqSpliterator")
+     (vars)
      (supers
        ("java.util.ArrayDeque" "java.util.AbstractCollection" "java.lang.Cloneable" "java.io.Serializable")
        ("java.util.ArrayDeque$DescendingIterator" "java.util.Iterator")))
@@ -19,6 +20,7 @@
      (statics)
      (methods)
      (tags "atomic-integer-array" "atomic-long-array")
+     (vars)
      (supers
        ("java.util.concurrent.atomic.AtomicIntegerArray" "java.io.Serializable")
        ("java.util.concurrent.atomic.AtomicLongArray" "java.io.Serializable")))
@@ -28,6 +30,7 @@
      (statics ("Character" "codePointOf") ("Character" "getName") ("java.lang.Character" "codePointOf") ("java.lang.Character" "getName"))
      (methods)
      (tags)
+     (vars)
      (supers))
     ("host/chez/java/char-props.ss"
      (deps)
@@ -35,6 +38,23 @@
      (statics ("Character" "DIRECTIONALITY_ARABIC_NUMBER") ("Character" "DIRECTIONALITY_BOUNDARY_NEUTRAL") ("Character" "DIRECTIONALITY_COMMON_NUMBER_SEPARATOR") ("Character" "DIRECTIONALITY_EUROPEAN_NUMBER") ("Character" "DIRECTIONALITY_EUROPEAN_NUMBER_SEPARATOR") ("Character" "DIRECTIONALITY_EUROPEAN_NUMBER_TERMINATOR") ("Character" "DIRECTIONALITY_FIRST_STRONG_ISOLATE") ("Character" "DIRECTIONALITY_LEFT_TO_RIGHT") ("Character" "DIRECTIONALITY_LEFT_TO_RIGHT_EMBEDDING") ("Character" "DIRECTIONALITY_LEFT_TO_RIGHT_ISOLATE") ("Character" "DIRECTIONALITY_LEFT_TO_RIGHT_OVERRIDE") ("Character" "DIRECTIONALITY_NONSPACING_MARK") ("Character" "DIRECTIONALITY_OTHER_NEUTRALS") ("Character" "DIRECTIONALITY_PARAGRAPH_SEPARATOR") ("Character" "DIRECTIONALITY_POP_DIRECTIONAL_FORMAT") ("Character" "DIRECTIONALITY_POP_DIRECTIONAL_ISOLATE") ("Character" "DIRECTIONALITY_RIGHT_TO_LEFT") ("Character" "DIRECTIONALITY_RIGHT_TO_LEFT_ARABIC") ("Character" "DIRECTIONALITY_RIGHT_TO_LEFT_EMBEDDING") ("Character" "DIRECTIONALITY_RIGHT_TO_LEFT_ISOLATE") ("Character" "DIRECTIONALITY_RIGHT_TO_LEFT_OVERRIDE") ("Character" "DIRECTIONALITY_SEGMENT_SEPARATOR") ("Character" "DIRECTIONALITY_UNDEFINED") ("Character" "DIRECTIONALITY_WHITESPACE") ("Character" "getDirectionality") ("Character" "isEmoji") ("Character" "isEmojiComponent") ("Character" "isEmojiModifier") ("Character" "isEmojiModifierBase") ("Character" "isEmojiPresentation") ("Character" "isExtendedPictographic") ("Character" "isIdentifierIgnorable") ("Character" "isIdeographic") ("Character" "isMirrored") ("Character" "isUnicodeIdentifierPart") ("Character" "isUnicodeIdentifierStart") ("java.lang.Character" "DIRECTIONALITY_ARABIC_NUMBER") ("java.lang.Character" "DIRECTIONALITY_BOUNDARY_NEUTRAL") ("java.lang.Character" "DIRECTIONALITY_COMMON_NUMBER_SEPARATOR") ("java.lang.Character" "DIRECTIONALITY_EUROPEAN_NUMBER") ("java.lang.Character" "DIRECTIONALITY_EUROPEAN_NUMBER_SEPARATOR") ("java.lang.Character" "DIRECTIONALITY_EUROPEAN_NUMBER_TERMINATOR") ("java.lang.Character" "DIRECTIONALITY_FIRST_STRONG_ISOLATE") ("java.lang.Character" "DIRECTIONALITY_LEFT_TO_RIGHT") ("java.lang.Character" "DIRECTIONALITY_LEFT_TO_RIGHT_EMBEDDING") ("java.lang.Character" "DIRECTIONALITY_LEFT_TO_RIGHT_ISOLATE") ("java.lang.Character" "DIRECTIONALITY_LEFT_TO_RIGHT_OVERRIDE") ("java.lang.Character" "DIRECTIONALITY_NONSPACING_MARK") ("java.lang.Character" "DIRECTIONALITY_OTHER_NEUTRALS") ("java.lang.Character" "DIRECTIONALITY_PARAGRAPH_SEPARATOR") ("java.lang.Character" "DIRECTIONALITY_POP_DIRECTIONAL_FORMAT") ("java.lang.Character" "DIRECTIONALITY_POP_DIRECTIONAL_ISOLATE") ("java.lang.Character" "DIRECTIONALITY_RIGHT_TO_LEFT") ("java.lang.Character" "DIRECTIONALITY_RIGHT_TO_LEFT_ARABIC") ("java.lang.Character" "DIRECTIONALITY_RIGHT_TO_LEFT_EMBEDDING") ("java.lang.Character" "DIRECTIONALITY_RIGHT_TO_LEFT_ISOLATE") ("java.lang.Character" "DIRECTIONALITY_RIGHT_TO_LEFT_OVERRIDE") ("java.lang.Character" "DIRECTIONALITY_SEGMENT_SEPARATOR") ("java.lang.Character" "DIRECTIONALITY_UNDEFINED") ("java.lang.Character" "DIRECTIONALITY_WHITESPACE") ("java.lang.Character" "getDirectionality") ("java.lang.Character" "isEmoji") ("java.lang.Character" "isEmojiComponent") ("java.lang.Character" "isEmojiModifier") ("java.lang.Character" "isEmojiModifierBase") ("java.lang.Character" "isEmojiPresentation") ("java.lang.Character" "isExtendedPictographic") ("java.lang.Character" "isIdentifierIgnorable") ("java.lang.Character" "isIdeographic") ("java.lang.Character" "isMirrored") ("java.lang.Character" "isUnicodeIdentifierPart") ("java.lang.Character" "isUnicodeIdentifierStart"))
      (methods)
      (tags)
+     (vars)
+     (supers))
+    ("host/chez/java/class-enum.ss"
+     (deps)
+     (classes)
+     (statics)
+     (methods)
+     (tags)
+     (vars "jolt.host/all-classes" "jolt.host/class-names")
+     (supers))
+    ("host/chez/java/class-extensions.ss"
+     (deps)
+     (classes)
+     (statics)
+     (methods)
+     (tags)
+     (vars "jolt.host/extend-class!")
      (supers))
     ("host/chez/java/concurrency-sync.ss"
      (deps)
@@ -42,6 +62,7 @@
      (statics)
      (methods)
      (tags "cyclic-barrier" "rw-lock" "rw-read-lock" "rw-write-lock" "semaphore")
+     (vars)
      (supers
        ("java.util.concurrent.Semaphore" "java.io.Serializable")
        ("java.util.concurrent.locks.ReentrantReadWriteLock" "java.util.concurrent.locks.ReadWriteLock" "java.io.Serializable")
@@ -53,6 +74,7 @@
      (statics ("PosixFilePermissions" "fromString") ("java.nio.file.attribute.PosixFilePermissions" "fromString"))
      (methods)
      (tags "enum-map" "enum-map-entry" "enum-map-entryset" "enum-map-entryset-iterator" "enum-map-keyset" "enum-map-keyset-iterator" "enum-map-values" "enum-map-values-iterator" "enum-set-jumbo" "enum-set-jumbo-iterator" "enum-set-regular" "enum-set-regular-iterator")
+     (vars)
      (supers))
     ("host/chez/java/hex-format.ss"
      (deps)
@@ -60,6 +82,7 @@
      (statics)
      (methods)
      (tags "hex-format")
+     (vars)
      (supers))
     ("host/chez/java/jutil-concurrent.ss"
      (deps)
@@ -67,6 +90,7 @@
      (statics)
      (methods)
      (tags "cd-vector-listitr" "jx-bitset" "jx-cld" "jx-cld-desc-itr" "jx-cld-itr" "jx-clq" "jx-clq-itr" "jx-cow-itr" "jx-cow-list" "jx-cow-reversed" "jx-cow-set" "jx-cow-sublist" "jx-cow-sublist-itr" "jx-cslm" "jx-cslm-dsub" "jx-cslm-dsub-entry-itr" "jx-cslm-dsub-key-itr" "jx-cslm-dsubentryset" "jx-cslm-entry-itr" "jx-cslm-entryset" "jx-cslm-key-itr" "jx-cslm-keyset" "jx-cslm-sub" "jx-cslm-sub-entry-itr" "jx-cslm-sub-key-itr" "jx-cslm-sub-value-itr" "jx-cslm-subentryset" "jx-cslm-subvalues" "jx-cslm-value-itr" "jx-cslm-values" "jx-csls" "jx-enum-iterator" "jx-hashtable" "jx-hashtable-entry" "jx-hashtable-entryset" "jx-hashtable-enumerator" "jx-hashtable-keyset" "jx-hashtable-values" "jx-pq-itr" "jx-priority-queue" "jx-reverse-deque" "jx-spl:java.util.PriorityQueue$PriorityQueueSpliterator" "jx-spl:java.util.Vector$VectorSpliterator" "jx-spl:java.util.concurrent.ConcurrentLinkedDeque$CLDSpliterator" "jx-spl:java.util.concurrent.ConcurrentLinkedQueue$CLQSpliterator" "jx-spl:java.util.concurrent.ConcurrentSkipListMap$EntrySpliterator" "jx-spl:java.util.concurrent.ConcurrentSkipListMap$KeySpliterator" "jx-spl:java.util.concurrent.ConcurrentSkipListMap$ValueSpliterator" "jx-stack" "jx-vector" "jx-vector-enum" "jx-vector-itr")
+     (vars)
      (supers
        ("java.util.BitSet" "java.lang.Cloneable" "java.io.Serializable")
        ("java.util.EmptyStackException" "java.lang.RuntimeException")
@@ -106,12 +130,27 @@
        ("java.util.concurrent.CopyOnWriteArrayList$COWSubList" "java.util.List" "java.util.RandomAccess")
        ("java.util.concurrent.CopyOnWriteArrayList$COWSubListIterator" "java.util.ListIterator")
        ("java.util.concurrent.CopyOnWriteArraySet" "java.util.AbstractSet" "java.io.Serializable")))
+    ("host/chez/java/nio-watch.ss"
+     (deps)
+     (classes "SensitivityWatchEventModifier" "StandardWatchEventKinds" "com.sun.nio.file.SensitivityWatchEventModifier" "java.nio.file.StandardWatchEventKinds")
+     (statics)
+     (methods "newWatchService")
+     (tags "watch-event" "watch-event-kind" "watch-key" "watch-sensitivity" "watch-service")
+     (vars)
+     (supers
+       ("com.sun.nio.file.SensitivityWatchEventModifier" "java.nio.file.WatchEvent$Modifier")
+       ("java.nio.file.StandardWatchEventKinds$StdWatchEventKind" "java.nio.file.WatchEvent$Kind")
+       ("java.nio.file.WatchService" "java.io.Closeable")
+       ("sun.nio.fs.AbstractWatchKey$Event" "java.nio.file.WatchEvent")
+       ("sun.nio.fs.PollingWatchService" "java.nio.file.WatchService")
+       ("sun.nio.fs.PollingWatchService$PollingWatchKey" "java.nio.file.WatchKey")))
     ("host/chez/java/process.ss"
      (deps)
      (classes "ProcessBuilder" "ProcessBuilder$Redirect" "ProcessBuilder$Redirect$Type" "ProcessHandle" "java.lang.ProcessBuilder" "java.lang.ProcessBuilder$Redirect" "java.lang.ProcessBuilder$Redirect$Type" "java.lang.ProcessHandle")
      (statics ("Runtime" "getRuntime") ("java.lang.Runtime" "getRuntime"))
      (methods)
      (tags "jolt-env-map" "jolt-runtime" "process" "process-builder" "process-handle" "process-handle-info" "process-redirect" "process-redirect-type")
+     (vars)
      (supers))
     ("host/chez/java/scanner.ss"
      (deps)
@@ -119,6 +158,7 @@
      (statics)
      (methods)
      (tags "scanner")
+     (vars)
      (supers
        ("java.util.Scanner" "java.util.Iterator" "java.io.Closeable")))
     ("host/chez/java/zip-gzip.ss"
@@ -127,4 +167,13 @@
      (statics)
      (methods)
      (tags)
+     (vars)
+     (supers))
+    ("host/chez/json.ss"
+     (deps)
+     (classes)
+     (statics)
+     (methods)
+     (tags)
+     (vars "jolt.host/json-generate-string" "jolt.host/json-parse-string")
      (supers))))

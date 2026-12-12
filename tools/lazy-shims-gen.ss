@@ -64,6 +64,11 @@
 (define (name-allowed? f name)
   (exists (lambda (a) (and (string=? (car a) f) (or (null? (cdr a)) (string=? (cadr a) name))))
           lazy-shims-name-allow))
+;; (lazy-file "ns/name"): a var the lazy file re-roots by wrapping the root it
+;; finds, answering only for its own values and handing everything else to that
+;; root. Before it loads no such value exists, so the old root answers the same.
+(define lazy-shims-var-wrap-allow
+  '(("host/chez/java/nio-watch.ss" "clojure.core/__close")))   ; (close a-watch-service)
 ;; (lazy-file chain later-file): the two files' arms on that chain may both answer
 ;; one value and their order is known not to matter. Each entry says why. Pairs the
 ;; sample pool (arm-samples below) shows disjoint need no entry.
@@ -107,7 +112,31 @@
   (vector (members-of 'class-statics-tbl) (flat-of 'class-ctors-tbl) (flat-of 'enum-class-tbl)
           (members-of 'host-methods-tbl) (flat-of 'jhost-tag->fqn) (flat-of 'cd-default-tbl)
           (flat-of 'jvm-class-parents) (chains) (bound-syms)
-          (keys-of 'class-statics-tbl) (keys-of 'host-methods-tbl)))
+          (keys-of 'class-statics-tbl) (keys-of 'host-methods-tbl)
+          (var-roots) (untracked-keys)))
+;; "ns/name" -> root, for every var with a value: a var a lazy file defines is a
+;; trigger (rt.ss var-table-miss!), one it redefines is an override
+(define (var-roots)
+  (if (top-level-bound? 'var-table-entries)
+      (let* ((e ((top-level-value 'var-table-entries))) (ks (car e)) (vs (cdr e)))
+        (let loop ((i 0) (acc '()))
+          (if (= i (vector-length ks)) acc
+              (loop (+ i 1)
+                    (let ((r ((var-root-reader) (vector-ref vs i))))
+                      (if ((var-unbound-test) r) acc (cons (cons (vector-ref ks i) r) acc)))))))
+      '()))
+;; var-cell-root is syntax (the adapter open-codes record accessors)
+(define var-root-reader
+  (let ((f #f)) (lambda () (or f (begin (set! f (eval '(lambda (c) (var-cell-root c)))) f)))))
+(define var-unbound-test
+  (let ((f #f)) (lambda () (or f (begin (set! f (eval '(lambda (r) (jolt-var-unbound? r)))) f)))))
+;; Registries no miss consults: an entry a lazy file adds there is never asked
+;; for before the file loads, so nothing would ever load it (rule "untracked").
+(define untracked-registries '(image-codec-by-kind nio-scheme-providers nio-fs-providers))
+(define (untracked-keys)
+  (apply append
+         (map (lambda (sym) (map (lambda (k) (format "~a ~a" sym k)) (keys-of sym)))
+              untracked-registries)))
 
 (define (pair-table alist eqv)   ; key -> value, with keys compared by equal?
   (let ((h (make-hashtable equal-hash equal?))) (for-each (lambda (p) (hashtable-set! h (car p) (cdr p))) alist) h))
@@ -158,7 +187,7 @@
      (guard (e (#t "proc"))
        (let* ((c ((inspect/object v) 'code)) (src (c 'source)))
          (format "proc:~a:~a" (or (c 'name) "") (if src (equal-hash (ungensym (src 'value))) "")))))
-    ((string? v) (string-append "str:" v))
+    ((string? v) (format "str:~s" v))
     ((symbol? v) (format "sym:~a" v))
     ((number? v) (format "num:~a" v))
     ((boolean? v) (format "bool:~a" v))
@@ -177,6 +206,8 @@
     (for-each (lambda (p) (emit! "method " (caar p) " " (cdar p) " " (value-sig (cdr p)))) (members-of 'host-methods-tbl))
     (for-each (lambda (p) (emit! "ctor " (car p) " " (value-sig (cdr p)))) (flat-of 'class-ctors-tbl))
     (for-each (lambda (p) (emit! "enum " (car p))) (flat-of 'enum-class-tbl))
+    (for-each (lambda (p) (emit! "var " (car p) " " (value-sig (cdr p)))) (var-roots))
+    (for-each (lambda (k) (emit! "registry " k)) (untracked-keys))
     (for-each (lambda (p) (emit! "fqn " (car p) " " (value-sig (cdr p)))) (flat-of 'jhost-tag->fqn))
     (for-each (lambda (p) (emit! "iface " (car p) " " (value-sig (cdr p)))) (flat-of 'cd-default-tbl))
     (for-each (lambda (p) (emit! "supers " (car p) (apply string-append (map (lambda (x) (string-append " " x)) (cdr p)))))
@@ -236,7 +267,8 @@
       (diff-alist 'enum path (vector-ref b 2) (vector-ref a 2))
       (diff-alist 'method path (vector-ref b 3) (vector-ref a 3))
       (diff-alist 'tag-fqn path (vector-ref b 4) (vector-ref a 4))
-      (diff-alist 'iface-default path (vector-ref b 5) (vector-ref a 5))))
+      (diff-alist 'iface-default path (vector-ref b 5) (vector-ref a 5))
+      (diff-alist 'var path (vector-ref b 11) (vector-ref a 11))))
   file-log)
 
 ;; the innermost entry for each lazy path
@@ -342,6 +374,8 @@
                (let ((old (hashtable-ref b (car p) '())))
                  (cons (car p) (filter (lambda (s) (not (member s old))) (cdr p)))))
              (vector-ref (vector-ref e 2) 6))))))
+(define (vars-of path)          ; the vars it gave a value first ("ns/name")
+  (sorted-strings (keys-owned-by 'var path)))
 (define (defs-of path)          ; the top-level names this file bound
   (let* ((e (entry-of path)) (b (vector-ref (vector-ref e 1) 8)) (a (vector-ref (vector-ref e 2) 8)))
     (filter (lambda (s) (not (hashtable-ref b s #f))) (vector->list (hashtable-keys a)))))
@@ -357,7 +391,8 @@
         (let* ((what (cdr k)) (kind (car what)) (key (cdr what))
                (lazy-one (if (lazy? (car v)) (car v) (cdr v))))
           ;; a lazy file replacing a member on one of its OWN tags is its own business
-          (unless (and (eq? kind 'method) (lazy? (car v)) (equal? (tag-owner (car key)) (car v)))
+          (unless (or (and (eq? kind 'method) (lazy? (car v)) (equal? (tag-owner (car key)) (car v)))
+                      (and (eq? kind 'var) (member (list lazy-one key) lazy-shims-var-wrap-allow)))
             (violate! "override" lazy-one
                       (format "~a ~s is registered by both ~a and ~a" kind key (or (cdr v) "an earlier file") (car v)))))))
     ks vs))
@@ -431,6 +466,22 @@
                                                 chain other v))))))))
                   (loop (cdr l)))))))
         chain-names)))
+  lazy-paths)
+
+;; ---- a lazy file nothing can load ---------------------------------------------------
+;; Its index row is every way a first reference finds it. A file that adds only to
+;; a registry no miss consults (an image codec, a filesystem provider) or nothing
+;; at all would be declared lazy and then never load.
+(for-each
+  (lambda (path)
+    (let* ((e (entry-of path))
+           (b (vector-ref (vector-ref e 1) 12)) (a (vector-ref (vector-ref e 2) 12)))
+      (for-each (lambda (k) (unless (member k b)
+                              (violate! "untracked" path (format "registers ~a, which no first reference looks up" k))))
+                a))
+    (when (and (null? (classes-of* path)) (null? (statics-of* path)) (null? (methods-of path))
+               (null? (tags-of path)) (null? (vars-of path)))
+      (violate! "unreachable" path "registers no class, static, method, tag or var, so nothing would load it")))
   lazy-paths)
 
 ;; ---- references from other files ---------------------------------------------------
@@ -614,6 +665,7 @@
           (put-string o (format "\n     (statics~{ ~s~})" (statics-of* path)))
           (put-string o (format "\n     (methods~{ ~s~})" (methods-of path)))
           (put-string o (format "\n     (tags~{ ~s~})" (tags-of path)))
+          (put-string o (format "\n     (vars~{ ~s~})" (vars-of path)))
           (put-string o "\n     (supers")
           (for-each (lambda (r) (put-string o (format "\n       ~s" r))) (supers-of path))
           (put-string o "))"))

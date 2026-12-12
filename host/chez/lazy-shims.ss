@@ -20,7 +20,9 @@
 ;;     (Runtime/getRuntime, whose Runtime is zip-file.ss's): host-static-ref's
 ;;     member miss;
 ;;   - an instance method it adds to a tag some other file owns: dispatch-miss
-;;     (records-dispatch.ss), the end of every method dispatch.
+;;     (records-dispatch.ss), the end of every method dispatch;
+;;   - a var it defines (jolt.host/json-parse-string): rt.ss var-table-miss!,
+;;     which every lookup or intern of a var with no cell takes.
 ;;
 ;; Its class-hierarchy rows (jch-register-supers!) are registered where the
 ;; (lazy-load …) form stands, so instance?, isa?, ancestors and Class/forName see
@@ -55,6 +57,7 @@
 (define lazy-shim-static-tbl (make-hashtable string-hash string=?))  ; "Class#member" -> path
 (define lazy-shim-method-tbl (make-hashtable string-hash string=?))  ; method name -> (path ...)
 (define lazy-shim-tag-tbl    (make-hashtable string-hash string=?))  ; host tag -> path
+(define lazy-shim-var-tbl    (make-hashtable string-hash string=?))  ; "ns/name" -> path
 (define lazy-shim-index-tbl  (make-hashtable string-hash string=?))  ; path -> its index row
 ;; How many declared units have not loaded, for lazy-shims-status's readers. The
 ;; triggers do not go by it: see lazy-shims-seen.
@@ -106,8 +109,14 @@
                     (hashtable-update! lazy-shim-method-tbl m (lambda (ps) (append ps (list path))) '()))
                   (lazy-shim-row-field row 'methods))
         (for-each (lambda (t) (hashtable-set! lazy-shim-tag-tbl t path))
-                  (lazy-shim-row-field row 'tags))))
-    rows))
+                  (lazy-shim-row-field row 'tags))
+        (for-each (lambda (v) (hashtable-set! lazy-shim-var-tbl v path))
+                  (lazy-shim-row-field row 'vars))))
+    rows)
+  (when (and (fx> (hashtable-size lazy-shim-var-tbl) 0) (not lazy-shims-var-hooked?))
+    (set! lazy-shims-var-hooked? #t)
+    (add-var-table-miss-hook! (lambda (ns k) (lazy-shims-var! k)))))
+(define lazy-shims-var-hooked? #f)
 (define (lazy-shim-row-field row key)
   (let ((f (assq key (cdr row)))) (if f (cdr f) '())))
 
@@ -288,6 +297,11 @@
 ;; through that file: an image read (state-image.ss), whose objects are rebuilt
 ;; from their tag and state with no constructor run. The file's read checks and
 ;; methods must be there before the object is.
+(define (lazy-shims-var! k)
+  (and (not (lazy-shims-all-seen?))
+       (let ((p (hashtable-ref lazy-shim-var-tbl k #f)))
+         (and p (lazy-shim-load! p k)))))
+
 (define (lazy-shims-tag! tag)
   (and (not (lazy-shims-all-seen?))
        (let ((p (hashtable-ref lazy-shim-tag-tbl tag #f)))
