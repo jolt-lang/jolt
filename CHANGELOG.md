@@ -115,6 +115,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a time: `(apply ->R8 v)` drops from 168 ns to 83 and `(apply + v)` from 330
   ns to 123.
 
+- **Faster keyword interning, `String`-from-bytes decoding, and transient
+  collection builds.** Two-arg `(keyword ns name)` now probes grow-only
+  open-addressed intern tables directly without allocating a combined
+  `"ns\0name"` key (namespaced hit drops from ~58 ns to 18–30 ns, bare hit
+  from 21 ns to 13 ns). `String` constructors over byte arrays and bytevectors
+  use fixed-arity `case-lambda` dispatch and decode slices directly from the
+  backing bytevector without intermediate slice copies (`hibyte` slices ~1.7–1.9x
+  faster, UTF-8 / ISO-8859-1 / US-ASCII slices ~2.5–3.9x faster). Editable HAMT
+  nodes track `dmap` and `nmap` separately so `enode-freeze` runs in a single
+  unchecked pass, empty hash transients materialize a 1-entry `hnode` directly,
+  and `conj!`/`persistent!` fast-path native transients (1-entry transient sets
+  ~2.0x faster, small transient vectors ~1.6–1.9x faster, 9-entry hash maps
+  ~1.13x faster).
+
 - **Faster `random-uuid` and 128-bit `java.util.UUID` representation.** `juuid`
   now stores its 128 bits directly as two signed 64-bit integers (`msb`, `lsb`)
   with a lazily formatted and cached canonical string, eliminating hex

@@ -1659,12 +1659,10 @@
 ;; irrelevant to consumers, which only iterate the keys).
 (define (keyword-intern-table-map)
   (let ((acc '()))
-    (let-values (((ks vs) (hashtable-entries keyword-table-bare)))
-      (vector-for-each (lambda (name kw) (set! acc (cons (jolt-symbol #f name) (cons kw acc)))) ks vs))
-    (let-values (((ks vs) (hashtable-entries keyword-table)))
-      (vector-for-each
-        (lambda (nk kw) (set! acc (cons (jolt-symbol (keyword-t-ns kw) (keyword-t-name kw)) (cons kw acc))))
-        ks vs))
+    (for-each
+      (lambda (kw)
+        (set! acc (cons (jolt-symbol (keyword-t-ns kw) (keyword-t-name kw)) (cons kw acc))))
+      (keyword-intern-entries))
     (apply jolt-hash-map acc)))
 ;; clojure.lang.Keyword.table — compliment's keyword source reads it reflectively.
 (register-static-field! "clojure.lang.Keyword" "table" keyword-intern-table-map)

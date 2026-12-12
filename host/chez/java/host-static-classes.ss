@@ -2601,70 +2601,181 @@
                (charset-arg-name c))
               (else "UTF-8")))
       "UTF-8"))
+;; Direct UTF-8 decode of bv[off .. off+len) matching Java's UTF-8 decoder:
+;; whole bytevectors and slices > 16 bytes go straight to utf8-bytes->string
+;; (4-byte-aligned %utf8-java-plain? + Chez's C utf8->string), avoiding both
+;; the byte-at-a-time loop cost at optimize-level 2 and discarding/re-decoding
+;; an ASCII prefix on non-ASCII buffers. Short proper slices (<= 16 bytes)
+;; decode directly into out without allocating a temporary slice bytevector,
+;; finishing any non-ASCII/BOM/malformed bytes in-place via %utf8-java-step.
+(define (decode-utf8-bv-slice bv off len)
+  (cond
+    ((fx=? len 0) (make-string 0))
+    ((and (fx=? off 0) (fx=? len (bytevector-length bv)))
+     (utf8-bytes->string bv))
+    ((fx>? len 16)
+     (let ((slice (make-bytevector len)))
+       (bytevector-copy! bv off slice 0 len)
+       (utf8-bytes->string slice)))
+    (else
+     (let ((out (make-string len))
+           (end (sa-ufx+ off len)))
+       (let loop ((i 0) (j off))
+         (if (sa-ufx<? j end)
+             (let ((b (bytevector-u8-ref bv j)))
+               (if (sa-ufx<? b 128)
+                   (begin
+                     (sa-ustring-set! out i (integer->char b))
+                     (loop (sa-ufx+ i 1) (sa-ufx+ j 1)))
+                   (let jloop ((j j) (o i))
+                     (if (sa-ufx>=? j end)
+                         (if (sa-ufx=? o len) out (substring out 0 o))
+                         (let-values (((c next) (%utf8-java-step bv j end #f)))
+                           (sa-ustring-set! out o (integer->char c))
+                           (jloop next (sa-ufx+ o 1)))))))
+             out))))))
+(define (decode-latin1-bv-slice bv off len)
+  (let ((out (make-string len)))
+    (let loop ((i 0) (j off))
+      (if (sa-ufx<? i len)
+          (begin
+            (sa-ustring-set! out i (integer->char (bytevector-u8-ref bv j)))
+            (loop (sa-ufx+ i 1) (sa-ufx+ j 1)))
+          out))))
+;; a byte past 127 is not ASCII, and the JVM's decoder replaces it with
+;; U+FFFD rather than reading it as Latin-1
+(define (decode-us-ascii-bv-slice bv off len)
+  (let ((out (make-string len)))
+    (let loop ((i 0) (j off))
+      (if (sa-ufx<? i len)
+          (let ((b (bytevector-u8-ref bv j)))
+            (sa-ustring-set! out i (if (sa-ufx<? b 128) (integer->char b) #\xFFFD))
+            (loop (sa-ufx+ i 1) (sa-ufx+ j 1)))
+          out))))
+;; Decode bv[off .. off+len) under cs-arg (string, Charset jhost, or #f for
+;; default UTF-8). Canonical names skip charset-lookup / ascii-string-down
+;; allocation; everything else falls through to charset-canonical-down and
+;; java-decode-all (preserving all aliases and UnsupportedEncodingException).
+(define (decode-bv-slice bv off len cs-arg)
+  (if (not cs-arg)
+      (decode-utf8-bv-slice bv off len)
+      (let ((name (cond ((string? cs-arg) cs-arg)
+                        ((and (jhost? cs-arg) (string=? (jhost-tag cs-arg) "charset"))
+                         (charset-name cs-arg))
+                        (else "UTF-8"))))
+        (cond
+          ((or (string=? name "UTF-8") (string=? name "utf-8"))
+           (decode-utf8-bv-slice bv off len))
+          ((or (string=? name "ISO-8859-1") (string=? name "iso-8859-1"))
+           (decode-latin1-bv-slice bv off len))
+          ((or (string=? name "US-ASCII") (string=? name "us-ascii"))
+           (decode-us-ascii-bv-slice bv off len))
+          (else
+           (let ((cs (charset-canonical-down name)))
+             (cond
+               ((string=? cs "utf-8") (decode-utf8-bv-slice bv off len))
+               ((string=? cs "iso-8859-1") (decode-latin1-bv-slice bv off len))
+               ((string=? cs "us-ascii") (decode-us-ascii-bv-slice bv off len))
+               ;; UTF-16, UTF-32 and everything iconv knows: the same incremental
+               ;; decoders an InputStreamReader streams through (natives-str.ss),
+               ;; run over the slice at once.
+               (else
+                (let ((slice (if (and (fx=? off 0) (fx=? len (bytevector-length bv)))
+                                 bv
+                                 (let ((out (make-bytevector len)))
+                                   (bytevector-copy! bv off out 0 len)
+                                   out))))
+                  (java-decode-all slice cs name))))))))))
+;; utf8-bytes->string, not utf8->string: Java's decoder replaces malformed
+;; input per RUN and Chez's per SEQUENCE, so the two differ on overlongs
+;; and on a leading BOM (natives-str.ss has the table). Every byte->text
+;; seam below this -- (String. bytes), slurp of a byte array or a byte
+;; stream, .readAllBytes, the CharsetDecoder, a zip entry name -- inherits
+;; this decoder (jolt-dta.13).
 (define (decode-bytevector bv rest)
-  (let* ((name (string-charset-name rest))
-         (cs (charset-canonical-down name)))
-    (cond
-      ;; utf8-bytes->string, not utf8->string: Java's decoder replaces malformed
-      ;; input per RUN and Chez's per SEQUENCE, so the two differ on overlongs
-      ;; and on a leading BOM (natives-str.ss has the table). Every byte->text
-      ;; seam below this -- (String. bytes), slurp of a byte array or a byte
-      ;; stream, .readAllBytes, the CharsetDecoder, a zip entry name -- inherits
-      ;; whichever one is named here, which is how (slurp (io/input-stream f))
-      ;; came to disagree with (slurp f) on the same bytes (jolt-dta.13).
-      ((string=? cs "utf-8") (utf8-bytes->string bv))
-      ((string=? cs "iso-8859-1")
-       (list->string (map integer->char (bytevector->u8-list bv))))
-      ;; a byte past 127 is not ASCII, and the JVM's decoder replaces it with
-      ;; U+FFFD rather than reading it as Latin-1
-      ((string=? cs "us-ascii")
-       (list->string (map (lambda (b) (if (fx<? b 128) (integer->char b) #\xFFFD))
-                          (bytevector->u8-list bv))))
-      ;; UTF-16, UTF-32 and everything iconv knows: the same incremental
-      ;; decoders an InputStreamReader streams through (natives-str.ss), run
-      ;; over the whole buffer at once. A charset the host does not have is the
-      ;; JVM's UnsupportedEncodingException rather than a silent
-      ;; reinterpretation of the bytes as UTF-8.
-      (else (java-decode-all bv cs name)))))
-;; (String. bytes offset length [charset]) — decode a SLICE. Returns (bv . rest')
-;; where rest' is the charset args; a plain (String. bytes [charset]) is unsliced.
-;; N is the source's length, COPY! copies a span of it into a fresh bytevector,
-;; WHOLE gives the unsliced bytes. Only the slice is copied: a jolt byte array
-;; used to become a bytevector in full before the slice was cut, so taking 30
-;; bytes out of a 1.5 MB array cost the 1.5 MB. The range is String's own check
-;; (checkBoundsOffCount), with its exception and message.
-(define (bytes-slice-for-string n copy! whole rest)
-  (if (and (pair? rest) (number? (car rest)) (pair? (cdr rest)) (number? (cadr rest)))
-      (let ((off (jnum->exact (car rest))) (len (jnum->exact (cadr rest))))
-        (unless (and (>= off 0) (>= len 0) (<= off (- n len)))
+  (decode-bv-slice bv 0 (bytevector-length bv) (if (pair? rest) (car rest) #f)))
+;; String's checkBoundsOffCount for byte[]/bytevector slices, with the JDK
+;; exception class and message.
+(define (string-slice-range n off len)
+  (if (and (fixnum? off) (fixnum? len))
+      (if (and (fx>=? off 0) (fx>=? len 0) (fx<=? off (fx- n len)))
+          (values off len)
           (throw-jvm 'StringIndexOutOfBoundsException
                      (string-append "Range [" (number->string off) ", " (number->string off)
                                     " + " (number->string len) ") out of bounds for length "
                                     (number->string n))))
+      (let ((eo (jnum->exact off)) (el (jnum->exact len)))
+        (unless (and (>= eo 0) (>= el 0) (<= eo (- n el)))
+          (throw-jvm 'StringIndexOutOfBoundsException
+                     (string-append "Range [" (number->string eo) ", " (number->string eo)
+                                    " + " (number->string el) ") out of bounds for length "
+                                    (number->string n))))
+        (values eo el))))
+;; Resolve a bytevector or byte jolt-array slice to (values bv off len) with
+;; zero copy for bytevector-backed byte arrays (only legacy boxed-vector byte
+;; arrays copy their slice into a temporary bytevector).
+(define (bytes-source-slice x off len)
+  (if (bytevector? x)
+      (let-values (((o l) (string-slice-range (bytevector-length x) off len)))
+        (values x o l))
+      (let ((v (jolt-array-vec x)))
+        (if (bytevector? v)
+            (let-values (((o l) (string-slice-range (bytevector-length v) off len)))
+              (values v o l))
+            (let-values (((o l) (string-slice-range (ja-len x) off len)))
+              (let ((tmp (make-bytevector l)))
+                (ja-bytes->bv! x o tmp 0 l)
+                (values tmp 0 l)))))))
+(define (bytes-source-whole x)
+  (if (bytevector? x)
+      x
+      (let ((v (jolt-array-vec x)))
+        (if (bytevector? v) v (na-bytearray->bv x)))))
+;; (String. bytes offset length [charset]) — fallback helper for variadic arities.
+(define (bytes-slice-for-string n copy! whole rest)
+  (if (and (pair? rest) (number? (car rest)) (pair? (cdr rest)) (number? (cadr rest)))
+      (let-values (((off len) (string-slice-range n (car rest) (cadr rest))))
         (let ((out (make-bytevector len)))
           (copy! off out len)
           (cons out (cddr rest))))
       (cons (whole) rest)))
 ;; The deprecated String(byte[] ascii, int hibyte [, int offset, int count]):
-;; each char is hibyte's low 8 bits over the byte's, no charset involved. A lone
-;; number after the bytes, or three of them, is this form; two are a slice.
+;; each char is hibyte's low 8 bits over the byte's, no charset involved.
+;; Because hi has its low 8 bits clear, either every byte lands in the UTF-16
+;; surrogate block (#xD800..#xDFFF -> all U+FFFD) or no byte ever can, so the
+;; inner loop needs no per-byte surrogate test.
+(define (string-from-hibyte-bv bv off len hibyte)
+  (if (fx=? len 0)
+      (make-string 0)
+      (let ((hi (fxsll (fxand (if (fixnum? hibyte) hibyte (jolt-unchecked-int hibyte)) #xff) 8)))
+        (cond
+          ((fx=? hi 0)
+           (let ((out (make-string len)))
+             (let loop ((i 0) (j off))
+               (if (sa-ufx<? i len)
+                   (begin
+                     (sa-ustring-set! out i (integer->char (bytevector-u8-ref bv j)))
+                     (loop (sa-ufx+ i 1) (sa-ufx+ j 1)))
+                   out))))
+          ((and (fx>=? hi #xD800) (fx<=? hi #xDF00))
+           (make-string len #\xFFFD))
+          (else
+           (let ((out (make-string len)))
+             (let loop ((i 0) (j off))
+               (if (sa-ufx<? i len)
+                   (begin
+                     (sa-ustring-set! out i (integer->char (sa-ufxior hi (bytevector-u8-ref bv j))))
+                     (loop (sa-ufx+ i 1) (sa-ufx+ j 1)))
+                   out))))))))
 (define (string-hibyte-form? rest)
   (and (pair? rest) (number? (car rest))
        (or (null? (cdr rest))
            (and (pair? (cdr rest)) (number? (cadr rest))
                 (pair? (cddr rest)) (number? (caddr rest)) (null? (cdddr rest))))))
 (define (string-from-hibyte n copy! whole rest)
-  (let* ((hi (fxsll (fxand (jolt-unchecked-int (car rest)) #xff) 8))
-         (p (bytes-slice-for-string n copy! whole (cdr rest)))
-         (bv (car p))
-         (out (make-string (bytevector-length bv))))
-    (let loop ((i 0))
-      (if (fx=? i (bytevector-length bv))
-          out
-          (let ((c (fxior hi (bytevector-u8-ref bv i))))
-            ;; a surrogate is no Chez char: the lone UTF-16 unit reads as U+FFFD
-            (string-set! out i (if (and (fx>=? c #xD800) (fx<=? c #xDFFF)) #\xFFFD (integer->char c)))
-            (loop (fx+ i 1)))))))
+  (let* ((p (bytes-slice-for-string n copy! whole (cdr rest)))
+         (bv (car p)))
+    (string-from-hibyte-bv bv 0 (bytevector-length bv) (car rest))))
 ;; String(int[] codePoints, int offset, int count). The range check is the JDK's
 ;; checkBoundsOffCount, then every element must be a code point (0..0x10FFFF) or
 ;; it is IllegalArgumentException naming the value. A surrogate is a valid code
@@ -2692,94 +2803,124 @@
                  (loop (fx+ i 2) (cons (integer->char (+ #x10000 (* (- c #xD800) #x400) (- d #xDC00))) acc)))
                 ((<= #xD800 c #xDFFF) (loop (fx+ i 1) (cons #\xFFFD acc)))
                 (else (loop (fx+ i 1) (cons (integer->char c) acc))))))))))
-(define (jolt-new-string x . rest)
-    (cond ;; every String constructor that takes an argument throws on a null one.
-          ;; The JDK's message names the overload, which we can't tell here.
-          ((jolt-nil? x) (throw-jvm 'NullPointerException "Cannot construct a String from null"))
-          ((and (string-hibyte-form? rest)
-                (or (bytevector? x) (and (jolt-array? x) (eq? (jolt-array-kind x) 'byte))))
-           (if (bytevector? x)
-               (string-from-hibyte (bytevector-length x)
-                                   (lambda (off out len) (bytevector-copy! x off out 0 len))
-                                   (lambda () x) rest)
-               (string-from-hibyte (ja-len x)
-                                   (lambda (off out len) (ja-bytes->bv! x off out 0 len))
-                                   (lambda () (na-bytearray->bv x)) rest)))
-          ((bytevector? x)
-           (let ((p (bytes-slice-for-string (bytevector-length x)
-                                            (lambda (off out len) (bytevector-copy! x off out 0 len))
-                                            (lambda () x) rest)))
-             (decode-bytevector (car p) (cdr p))))
-          ((and (jolt-array? x) (eq? (jolt-array-kind x) 'byte))
-           (let ((p (bytes-slice-for-string (ja-len x)
-                                            (lambda (off out len) (ja-bytes->bv! x off out 0 len))
-                                            (lambda () (na-bytearray->bv x)) rest)))
-             (decode-bytevector (car p) (cdr p))))
-          ;; (String. char[] [offset count]) — the whole array or a slice. Buffered
-          ;; readers (data.json) build a string from a fill buffer this way.
-          ;; The whole array went through (list->string (ja->list x)) — a cons per
-          ;; character, then a second walk to build the string — and the slice
-          ;; went through ja-ref, which re-reads the checked record accessor and
-          ;; re-tests the backing type on every index. Both showed up as ~21x
-          ;; babashka on the chunked-read path that feeds this (an 8.7 MB
-          ;; char[] cost 457 ms against bb's 22 ms), where a decode loop builds
-          ;; a string from its fill buffer once per chunk.
-          ;;
-          ;; A char array's backing IS a Chez string (natives-array.ss), so this
-          ;; whole constructor is one substring — the characters are already
-          ;; laid out the way the result needs them, and nothing is walked. The
-          ;; vector arm below it is the same copy against the older boxed
-          ;; backing (a promoted array, or one restored from an image written
-          ;; before the string backing). An out-of-range slice has already thrown, so
-          ;; the ja-ref loop at the end only sees in-range slices.
-          ((and (jolt-array? x) (eq? (jolt-array-kind x) 'char))
-           (let* ((v (jolt-array-vec x))
-                  (n (ja-len x))
-                  (off (if (pair? rest) (jnum->exact (car rest)) 0))
-                  (cnt (if (pair? rest) (jnum->exact (cadr rest)) n))
-                  (ok? (and (fixnum? off) (fixnum? cnt)
-                            (fx>=? off 0) (fx>=? cnt 0) (fx<=? (fx+ off cnt) n))))
-             ;; String's checkBoundsOffCount: same exception and message as the
-             ;; byte[] slice above, before any character is read.
-             (unless ok?
-               (throw-jvm 'StringIndexOutOfBoundsException
-                          (string-append "Range [" (number->string off) ", " (number->string off)
-                                         " + " (number->string cnt) ") out of bounds for length "
-                                         (number->string n))))
-             (cond
-               ;; NOT substring: Chez's substring is ~2.2x slower than an
-               ;; explicit copy of the same bytes (measured on 8.1M characters,
-               ;; x20: whole 1301ms vs 589ms for string-copy, half 831ms vs
-               ;; 374ms for make-string + string-copy!). Since the backing is
-               ;; already a string, the whole-array case — which is what
-               ;; (String. ca) means — is exactly string-copy.
-               ((and ok? (string? v))
-                (if (and (fx=? off 0) (fx=? cnt (string-length v)))
-                    (string-copy v)
-                    (let ((out (make-string cnt)))
-                      (sa-string-copy-range! out 0 v off (fx+ off cnt))
-                      out)))
-               ;; the boxed backing, which may hold surrogate units: the
-               ;; region joiner pairs them (natives-array.ss, #1455)
-               ((and ok? (vector? v)) (char-array-region x off cnt))
-               (else
-                (let ((out (make-string cnt)))
-                  (let loop ((i 0))
-                    (if (fx=? i cnt) out
-                        (begin (string-set! out i (ja-ref x (fx+ off i)))
-                               (loop (fx+ i 1))))))))))
-          ;; (String. int[] offset count): code points. The JDK has no int[]-only
-          ;; overload, so the bare array is no match rather than its toString.
-          ((and (jolt-array? x) (eq? (jolt-array-kind x) 'int))
-           (if (and (pair? rest) (pair? (cdr rest)) (null? (cddr rest)))
-               (string-from-code-points x (jnum->exact (car rest)) (jnum->exact (cadr rest)))
-               (throw-jvm 'IllegalArgumentException "No matching ctor found for class java.lang.String")))
-          ;; new String(s) is a new object, never s itself (identical? tells them
-          ;; apart, and a WeakHashMap keyed by it must not be kept by a literal)
-          ((string? x) (string-copy x))
-          (else (jolt-str-render-one x))))
+(define (string-from-char-array x off cnt)
+  (let* ((v (jolt-array-vec x))
+         (n (ja-len x))
+         (ok? (and (fixnum? off) (fixnum? cnt)
+                   (fx>=? off 0) (fx>=? cnt 0) (fx<=? (fx+ off cnt) n))))
+    ;; String's checkBoundsOffCount: same exception and message as the
+    ;; byte[] slice above, before any character is read.
+    (unless ok?
+      (throw-jvm 'StringIndexOutOfBoundsException
+                 (string-append "Range [" (number->string off) ", " (number->string off)
+                                " + " (number->string cnt) ") out of bounds for length "
+                                (number->string n))))
+    (cond
+      ;; NOT substring: Chez's substring is ~2.2x slower than an
+      ;; explicit copy of the same bytes (measured on 8.1M characters,
+      ;; x20: whole 1301ms vs 589ms for string-copy, half 831ms vs
+      ;; 374ms for make-string + string-copy!). Since the backing is
+      ;; already a string, the whole-array case — which is what
+      ;; (String. ca) means — is exactly string-copy.
+      ((and ok? (string? v))
+       (if (and (fx=? off 0) (fx=? cnt (string-length v)))
+           (string-copy v)
+           (let ((out (make-string cnt)))
+             (sa-string-copy-range! out 0 v off (fx+ off cnt))
+             out)))
+      ;; the boxed backing, which may hold surrogate units: the
+      ;; region joiner pairs them (natives-array.ss, #1455)
+      ((and ok? (vector? v)) (char-array-region x off cnt))
+      (else
+       (let ((out (make-string cnt)))
+         (let loop ((i 0))
+           (if (fx=? i cnt) out
+               (begin (string-set! out i (ja-ref x (fx+ off i)))
+                      (loop (fx+ i 1))))))))))
+(define (jolt-new-string-rest x rest)
+  (cond ((jolt-nil? x) (throw-jvm 'NullPointerException "Cannot construct a String from null"))
+        ((and (string-hibyte-form? rest)
+              (or (bytevector? x) (and (jolt-array? x) (eq? (jolt-array-kind x) 'byte))))
+         (if (bytevector? x)
+             (string-from-hibyte (bytevector-length x)
+                                 (lambda (off out len) (bytevector-copy! x off out 0 len))
+                                 (lambda () x) rest)
+             (string-from-hibyte (ja-len x)
+                                 (lambda (off out len) (ja-bytes->bv! x off out 0 len))
+                                 (lambda () (na-bytearray->bv x)) rest)))
+        ((bytevector? x)
+         (let ((p (bytes-slice-for-string (bytevector-length x)
+                                          (lambda (off out len) (bytevector-copy! x off out 0 len))
+                                          (lambda () x) rest)))
+           (decode-bytevector (car p) (cdr p))))
+        ((and (jolt-array? x) (eq? (jolt-array-kind x) 'byte))
+         (let ((p (bytes-slice-for-string (ja-len x)
+                                          (lambda (off out len) (ja-bytes->bv! x off out 0 len))
+                                          (lambda () (na-bytearray->bv x)) rest)))
+           (decode-bytevector (car p) (cdr p))))
+        ((and (jolt-array? x) (eq? (jolt-array-kind x) 'char))
+         (string-from-char-array x
+                                 (if (pair? rest) (jnum->exact (car rest)) 0)
+                                 (if (pair? rest) (jnum->exact (cadr rest)) (ja-len x))))
+        ((and (jolt-array? x) (eq? (jolt-array-kind x) 'int))
+         (if (and (pair? rest) (pair? (cdr rest)) (null? (cddr rest)))
+             (string-from-code-points x (jnum->exact (car rest)) (jnum->exact (cadr rest)))
+             (throw-jvm 'IllegalArgumentException "No matching ctor found for class java.lang.String")))
+        ((string? x) (string-copy x))
+        (else (jolt-str-render-one x))))
+;; Fixed-arity case-lambda avoids rest-list allocation and `apply` on every
+;; (String. ...) call, and decodes byte[]/bytevector slices directly from the
+;; backing bytevector with no intermediate bytevector copy.
+(define jolt-new-string
+  (case-lambda
+    (() (make-string 0))
+    ((x)
+     (cond ((jolt-nil? x) (throw-jvm 'NullPointerException "Cannot construct a String from null"))
+           ((string? x) (string-copy x))
+           ((bytevector? x) (decode-utf8-bv-slice x 0 (bytevector-length x)))
+           ((jolt-array? x)
+            (let ((k (jolt-array-kind x)))
+              (cond ((eq? k 'byte)
+                     (let ((bv (bytes-source-whole x)))
+                       (decode-utf8-bv-slice bv 0 (bytevector-length bv))))
+                    ((eq? k 'char) (string-from-char-array x 0 (ja-len x)))
+                    ((eq? k 'int)
+                     (throw-jvm 'IllegalArgumentException "No matching ctor found for class java.lang.String"))
+                    (else (jolt-str-render-one x)))))
+           (else (jolt-str-render-one x))))
+    ((x a)
+     (cond ((jolt-nil? x) (throw-jvm 'NullPointerException "Cannot construct a String from null"))
+           ((or (bytevector? x) (and (jolt-array? x) (eq? (jolt-array-kind x) 'byte)))
+            (let ((bv (bytes-source-whole x)))
+              (if (number? a)
+                  (string-from-hibyte-bv bv 0 (bytevector-length bv) a)
+                  (decode-bv-slice bv 0 (bytevector-length bv) a))))
+           (else (jolt-new-string-rest x (list a)))))
+    ((x a b)
+     (cond ((jolt-nil? x) (throw-jvm 'NullPointerException "Cannot construct a String from null"))
+           ((and (number? a) (number? b)
+                 (or (bytevector? x) (and (jolt-array? x) (eq? (jolt-array-kind x) 'byte))))
+            (let-values (((bv off len) (bytes-source-slice x a b)))
+              (decode-utf8-bv-slice bv off len)))
+           ((and (jolt-array? x) (eq? (jolt-array-kind x) 'char))
+            (string-from-char-array x (jnum->exact a) (jnum->exact b)))
+           ((and (jolt-array? x) (eq? (jolt-array-kind x) 'int))
+            (string-from-code-points x (jnum->exact a) (jnum->exact b)))
+           (else (jolt-new-string-rest x (list a b)))))
+    ((x a b c)
+     (cond ((jolt-nil? x) (throw-jvm 'NullPointerException "Cannot construct a String from null"))
+           ((or (bytevector? x) (and (jolt-array? x) (eq? (jolt-array-kind x) 'byte)))
+            (cond ((and (number? a) (number? b) (number? c))
+                   (let-values (((bv off len) (bytes-source-slice x b c)))
+                     (string-from-hibyte-bv bv off len a)))
+                  ((and (number? a) (number? b))
+                   (let-values (((bv off len) (bytes-source-slice x a b)))
+                     (decode-bv-slice bv off len c)))
+                  (else (jolt-new-string-rest x (list a b c)))))
+           (else (jolt-new-string-rest x (list a b c)))))
+    ((x . rest) (jolt-new-string-rest x rest))))
 ;; new String() is the empty string
-(register-class-ctor! "String" (case-lambda (() (make-string 0)) ((x . rest) (apply jolt-new-string x rest))))
+(register-class-ctor! "String" jolt-new-string)
 ;; (BigInteger. s) | (BigInteger. s radix) — parse a string in the given radix
 ;; (default 10). tools.reader's integer parser builds (BigInteger. digits radix).
 ;; (BigInteger. signum magnitude-bytes) is the other JVM constructor: an unsigned
@@ -3946,12 +4087,10 @@
 (define (keyword-find . args)
   (let-values (((ns name)
                 (if (= (length args) 2)
-                    (values (let ((n (car args))) (if (jolt-nil? n) #f n)) (jolt-need-string (cadr args)))
+                    (values (let ((n (car args))) (if (jolt-nil? n) #f (jolt-need-string n))) (jolt-need-string (cadr args)))
                     (let ((s (jolt-symbol-new (car args))))   ; a symbol, or a string split at its first slash
                       (values (symbol-t-ns s) (symbol-t-name s))))))
-    (or (if ns
-            (hashtable-ref keyword-table (keyword-intern-key ns name) #f)
-            (hashtable-ref keyword-table-bare name #f))
+    (or (keyword-lookup ns name)
         jolt-nil)))
 (register-class-statics! "clojure.lang.Keyword"
   (list (cons "intern" (lambda args (apply jolt-keyword args)))

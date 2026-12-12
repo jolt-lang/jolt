@@ -306,8 +306,13 @@
           (let ((ns (symbol-t-ns a)))
             (keyword (if (or (jolt-nil? ns) (not ns) (eq? ns '())) #f ns) (symbol-t-name a))))
          (else jolt-nil)))
+    ;; #f is the runtime's own "no namespace" (what keyword-t-ns and symbol-t-ns
+    ;; hold), so host callers pass it straight through, as the one-arg arm does.
     ((ns name)
-     (keyword (if (jolt-nil? ns) #f ns) (jolt-need-string name)))
+     (keyword (cond ((string? ns) ns)
+                    ((or (jolt-nil? ns) (not ns)) #f)
+                    (else (jolt-cast-throw ns "java.lang.String")))
+              (if (string? name) name (jolt-cast-throw name "java.lang.String"))))
     (args (throw-jvm (quote ArityException) "Wrong number of args passed to: keyword"))))
 
 ;; A case-lambda, not (. args): symbol is called per token by tools.reader and
