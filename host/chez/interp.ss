@@ -533,130 +533,6 @@
 
 (define t0-empty-frame (vector))
 
-;; --- fn class hooks & live frame recovery -----------------------------------
-;; Hook procedure-class-name-hook and procedure-class-token-hook so Tier-0
-;; arity-wrapper procedures report their analyzer-assigned JVM class name
-;; (fixing (class f), (str f), (pr-str f), seq on fn, protocol dispatch,
-;; instance?, and ArityException messages) with zero per-call cost.
-(define t0-prev-class-name-hook procedure-class-name-hook)
-(set! procedure-class-name-hook
-  (lambda (p)
-    (if (and (wrapper-procedure? p) (t0-fn-data? (wrapper-procedure-data p)))
-        (t0-fn-spec-class-name (t0-fn-data-spec (wrapper-procedure-data p)))
-        (t0-prev-class-name-hook p))))
-
-(define t0-prev-class-token-hook procedure-class-token-hook)
-(set! procedure-class-token-hook
-  (lambda (p)
-    (if (and (wrapper-procedure? p) (t0-fn-data? (wrapper-procedure-data p)))
-        (let* ((spec (t0-fn-data-spec (wrapper-procedure-data p)))
-               (tok (t0-fn-spec-class-token spec)))
-          (or tok
-              (let ((cls (t0-fn-spec-class-name spec)))
-                (and cls
-                     (let ((t (jolt-class-for cls)))
-                       (t0-fn-spec-class-token-set! spec t)
-                       t)))))
-        (t0-prev-class-token-hook p))))
-
-;; A macro that returns a live Tier-0 closure: the compiled path rebuilds such a
-;; value from its fn-form-registry row (state-image.ss image-embed-plan), keyed
-;; by the closure's code name. A Tier-0 closure has no code name of its own --
-;; every one shares interp.ss's lambdas -- so its spec carries the same row
-;; (form, ns, free names) and its caps vector holds the captured values in
-;; free-name order. Same plan shape as the registry arm.
-(set! image-embed-plan-hook
-  (lambda (p)
-    (and (wrapper-procedure? p)
-         (let ((d (wrapper-procedure-data p)))
-           (and (t0-fn-data? d)
-                (let ((src (t0-fn-spec-src (t0-fn-data-spec d))))
-                  (and src
-                       (not (t0-fn-spec-once-mode (t0-fn-data-spec d)))
-                       (let* ((frees (vector-ref src 3))
-                              (boxed (vector-ref src 4))
-                              (caps (t0-fn-data-caps d))
-                              (n (pvec-count frees)))
-                         ;; A :letrec capture (letfn) is refused: its value is a
-                         ;; closure that can capture this one back, and rebuilding
-                         ;; each capture as code would recurse round the cycle.
-                         (and (fx=? n (vector-length caps))
-                              (not (let any ((i 0))
-                                     (and (fx<? i n)
-                                          (or (vector-ref boxed i) (any (fx+ i 1))))))
-                              (jolt-hash-map
-                                (keyword #f "kind") (keyword #f "fnsrc")
-                                (keyword #f "form") (vector-ref src 1)
-                                (keyword #f "ns") (vector-ref src 2)
-                                (keyword #f "frees") frees
-                                (keyword #f "vals")
-                                (let loop ((i (fx- n 1)) (acc '()))
-                                  (if (fx<? i 0)
-                                      (apply jolt-vector acc)
-                                      (loop (fx- i 1) (cons (vector-ref caps i) acc))))))))))))))
-
-;; ...and a state image that holds one: the registration the compiled path's
-;; literal would have (fn-form-registry.ss), its captured values given as
-;; constant lives (state-image.ss image-recover-free-values). Not a :letrec
-;; capture (a letfn sibling captures this one back, and a restore rebuilds each
-;; capture from source first, round the cycle), nor a ^:once instance made
-;; compiled, whose data lets its captures go (t0-instantiate-fn).
-(set! image-fnsrc-hook
-  (lambda (p)
-    (and (wrapper-procedure? p)
-         (let ((d (wrapper-procedure-data p)))
-           (and (t0-fn-data? d)
-                (let ((src (t0-fn-spec-src (t0-fn-data-spec d)))
-                      (caps (t0-fn-data-caps d)))
-                  (and src
-                       (fx=? (pvec-count (vector-ref src 3)) (vector-length caps))
-                       (not (exists (lambda (b) b) (vector->list (vector-ref src 4))))
-                       (begin
-                         (cons (vector-ref src 0)
-                               (vector (vector-ref src 1) (vector-ref src 2) (vector-ref src 3)
-                                       (let loop ((i (fx- (vector-length caps) 1)) (acc '()))
-                                         (if (fx<? i 0)
-                                             (apply jolt-vector acc)
-                                             (loop (fx- i 1)
-                                                   (cons (jolt-vector (vector-ref caps i)) acc))))
-                                       #f #f #f))))))))))
-
-;; ...and the name its frames carry, for the trace's protocol-impl table
-;; (source-registry.ss jolt-note-proto-impl!): a tail call into a protocol method
-;; lands below the impl's live frame, which the table names by this.
-(set! jolt-proc-frame-name-hook
-  (lambda (p)
-    (and (wrapper-procedure? p)
-         (let ((d (wrapper-procedure-data p)))
-           (and (t0-fn-data? d)
-                (let ((src (t0-fn-spec-src (t0-fn-data-spec d))))
-                  (and src (string? (vector-ref src 0)) (vector-ref src 0))))))))
-
-;; Mutable always-#f sentinel: keeps `site` live in t0-sf* continuation frames
-;; across non-tail calls so Chez's continuation inspector recovers exact Tier-0
-;; frames on exceptions, Thread/getStackTrace, and StackOverflowError without
-;; any mutable shadow stack (100% safe across call/cc, fibers, and threads).
-(define t0-frame-keep #f)
-
-(set! srcreg-t0-site-of
-  (lambda (io)
-    (guard (e (#t #f))
-      (let ((n (io 'length)))
-        (let loop ((i 0))
-          (if (fx>=? i n)
-              #f
-              (let ((v (((io 'ref i) 'ref) 'value)))
-                (if (t0-frame-site? v) v (loop (fx+ i 1))))))))))
-(set! srcreg-t0-site-frames
-  (lambda (v)
-    (let* ((nm (t0-frame-site-name v))
-           (rec (or (t0-frame-site-rec v) (hashtable-ref source-registry nm #f))))
-      (list (srcreg-frame nm rec (t0-frame-site-line v))))))
-(set! srcreg-t0-frame-hook
-  (lambda (io)
-    (let ((v (srcreg-t0-site-of io)))
-      (and v (srcreg-t0-site-frames v)))))
-
 ;; Dedicated non-tail call-site frame helpers. Every procedure name starts with
 ;; "t0-sf" so source-registry.ss inspects ONLY these frames for t0-frame-site.
 ;; Plain (no vreg-2 restore): used when tracing is off or callee cannot run jolt code.
@@ -837,32 +713,6 @@
                   (reverse cs)))
               (reverse batches))
             (loop)))))))
-
-(let ((orig-callees jolt-callsite-callees)
-      (orig-exits   jolt-callsite-tail-exits)
-      (orig-entries jolt-callsite-tail-entries)
-      (orig-fncs    jolt-callsite-fn-callees)
-      (orig-dyn     jolt-callsite-dynamic-tail-lines))
-  (set! jolt-callsite-callees
-    (lambda (fqn line)
-      (t0-flush-callsites!)
-      (orig-callees fqn line)))
-  (set! jolt-callsite-tail-exits
-    (lambda (fqn)
-      (t0-flush-callsites!)
-      (orig-exits fqn)))
-  (set! jolt-callsite-tail-entries
-    (lambda (fqn)
-      (t0-flush-callsites!)
-      (orig-entries fqn)))
-  (set! jolt-callsite-fn-callees
-    (lambda (fqn)
-      (t0-flush-callsites!)
-      (orig-fncs fqn)))
-  (set! jolt-callsite-dynamic-tail-lines
-    (lambda (fqn)
-      (t0-flush-callsites!)
-      (orig-dyn fqn))))
 
 (define (t0-node-line node)
   (and (pmap? node)
@@ -2371,8 +2221,6 @@
                 (hashtable-set! t0-native-op-tbl nm (vector p ap-fn fixed is-cmp1?)))))
           acc)
         #f))))
-
-(t0-init-op-tables!)
 
 ;; Resolve call-position clojure.core native op NM at arity N.
 ;; Returns 'cmp1 for 1-arg vacuous comparisons, a Scheme procedure when NM
@@ -6616,3 +6464,162 @@
                                                   (image-register-fn-class! (car p) (cdr p)))
                                                 (t0-loop (fx+ i 1))))
                                             (run-body)))))))))))))))))
+
+
+;; ---- registrations -----------------------------------------------------------
+;; Everything above defines; these run last, so the file loads the same whole as
+;; definitions-first (lazy-shims.ss lazy-shim-hoist), the way a jolt binary loads
+;; it on the first form a run evaluates. Each hook answers only for Tier-0 values,
+;; which exist only once this file has loaded.
+
+(t0-init-op-tables!)
+
+;; --- fn class hooks & live frame recovery -----------------------------------
+;; Hook procedure-class-name-hook and procedure-class-token-hook so Tier-0
+;; arity-wrapper procedures report their analyzer-assigned JVM class name
+;; (fixing (class f), (str f), (pr-str f), seq on fn, protocol dispatch,
+;; instance?, and ArityException messages) with zero per-call cost.
+(define t0-prev-class-name-hook procedure-class-name-hook)
+(set! procedure-class-name-hook
+  (lambda (p)
+    (if (and (wrapper-procedure? p) (t0-fn-data? (wrapper-procedure-data p)))
+        (t0-fn-spec-class-name (t0-fn-data-spec (wrapper-procedure-data p)))
+        (t0-prev-class-name-hook p))))
+
+(define t0-prev-class-token-hook procedure-class-token-hook)
+(set! procedure-class-token-hook
+  (lambda (p)
+    (if (and (wrapper-procedure? p) (t0-fn-data? (wrapper-procedure-data p)))
+        (let* ((spec (t0-fn-data-spec (wrapper-procedure-data p)))
+               (tok (t0-fn-spec-class-token spec)))
+          (or tok
+              (let ((cls (t0-fn-spec-class-name spec)))
+                (and cls
+                     (let ((t (jolt-class-for cls)))
+                       (t0-fn-spec-class-token-set! spec t)
+                       t)))))
+        (t0-prev-class-token-hook p))))
+
+;; A macro that returns a live Tier-0 closure: the compiled path rebuilds such a
+;; value from its fn-form-registry row (state-image.ss image-embed-plan), keyed
+;; by the closure's code name. A Tier-0 closure has no code name of its own --
+;; every one shares interp.ss's lambdas -- so its spec carries the same row
+;; (form, ns, free names) and its caps vector holds the captured values in
+;; free-name order. Same plan shape as the registry arm.
+(set! image-embed-plan-hook
+  (lambda (p)
+    (and (wrapper-procedure? p)
+         (let ((d (wrapper-procedure-data p)))
+           (and (t0-fn-data? d)
+                (let ((src (t0-fn-spec-src (t0-fn-data-spec d))))
+                  (and src
+                       (not (t0-fn-spec-once-mode (t0-fn-data-spec d)))
+                       (let* ((frees (vector-ref src 3))
+                              (boxed (vector-ref src 4))
+                              (caps (t0-fn-data-caps d))
+                              (n (pvec-count frees)))
+                         ;; A :letrec capture (letfn) is refused: its value is a
+                         ;; closure that can capture this one back, and rebuilding
+                         ;; each capture as code would recurse round the cycle.
+                         (and (fx=? n (vector-length caps))
+                              (not (let any ((i 0))
+                                     (and (fx<? i n)
+                                          (or (vector-ref boxed i) (any (fx+ i 1))))))
+                              (jolt-hash-map
+                                (keyword #f "kind") (keyword #f "fnsrc")
+                                (keyword #f "form") (vector-ref src 1)
+                                (keyword #f "ns") (vector-ref src 2)
+                                (keyword #f "frees") frees
+                                (keyword #f "vals")
+                                (let loop ((i (fx- n 1)) (acc '()))
+                                  (if (fx<? i 0)
+                                      (apply jolt-vector acc)
+                                      (loop (fx- i 1) (cons (vector-ref caps i) acc))))))))))))))
+
+;; ...and a state image that holds one: the registration the compiled path's
+;; literal would have (fn-form-registry.ss), its captured values given as
+;; constant lives (state-image.ss image-recover-free-values). Not a :letrec
+;; capture (a letfn sibling captures this one back, and a restore rebuilds each
+;; capture from source first, round the cycle), nor a ^:once instance made
+;; compiled, whose data lets its captures go (t0-instantiate-fn).
+(set! image-fnsrc-hook
+  (lambda (p)
+    (and (wrapper-procedure? p)
+         (let ((d (wrapper-procedure-data p)))
+           (and (t0-fn-data? d)
+                (let ((src (t0-fn-spec-src (t0-fn-data-spec d)))
+                      (caps (t0-fn-data-caps d)))
+                  (and src
+                       (fx=? (pvec-count (vector-ref src 3)) (vector-length caps))
+                       (not (exists (lambda (b) b) (vector->list (vector-ref src 4))))
+                       (begin
+                         (cons (vector-ref src 0)
+                               (vector (vector-ref src 1) (vector-ref src 2) (vector-ref src 3)
+                                       (let loop ((i (fx- (vector-length caps) 1)) (acc '()))
+                                         (if (fx<? i 0)
+                                             (apply jolt-vector acc)
+                                             (loop (fx- i 1)
+                                                   (cons (jolt-vector (vector-ref caps i)) acc))))
+                                       #f #f #f))))))))))
+
+;; ...and the name its frames carry, for the trace's protocol-impl table
+;; (source-registry.ss jolt-note-proto-impl!): a tail call into a protocol method
+;; lands below the impl's live frame, which the table names by this.
+(set! jolt-proc-frame-name-hook
+  (lambda (p)
+    (and (wrapper-procedure? p)
+         (let ((d (wrapper-procedure-data p)))
+           (and (t0-fn-data? d)
+                (let ((src (t0-fn-spec-src (t0-fn-data-spec d))))
+                  (and src (string? (vector-ref src 0)) (vector-ref src 0))))))))
+
+;; Mutable always-#f sentinel: keeps `site` live in t0-sf* continuation frames
+;; across non-tail calls so Chez's continuation inspector recovers exact Tier-0
+;; frames on exceptions, Thread/getStackTrace, and StackOverflowError without
+;; any mutable shadow stack (100% safe across call/cc, fibers, and threads).
+(define t0-frame-keep #f)
+
+(set! srcreg-t0-site-of
+  (lambda (io)
+    (guard (e (#t #f))
+      (let ((n (io 'length)))
+        (let loop ((i 0))
+          (if (fx>=? i n)
+              #f
+              (let ((v (((io 'ref i) 'ref) 'value)))
+                (if (t0-frame-site? v) v (loop (fx+ i 1))))))))))
+(set! srcreg-t0-site-frames
+  (lambda (v)
+    (let* ((nm (t0-frame-site-name v))
+           (rec (or (t0-frame-site-rec v) (hashtable-ref source-registry nm #f))))
+      (list (srcreg-frame nm rec (t0-frame-site-line v))))))
+(set! srcreg-t0-frame-hook
+  (lambda (io)
+    (let ((v (srcreg-t0-site-of io)))
+      (and v (srcreg-t0-site-frames v)))))
+
+(let ((orig-callees jolt-callsite-callees)
+      (orig-exits   jolt-callsite-tail-exits)
+      (orig-entries jolt-callsite-tail-entries)
+      (orig-fncs    jolt-callsite-fn-callees)
+      (orig-dyn     jolt-callsite-dynamic-tail-lines))
+  (set! jolt-callsite-callees
+    (lambda (fqn line)
+      (t0-flush-callsites!)
+      (orig-callees fqn line)))
+  (set! jolt-callsite-tail-exits
+    (lambda (fqn)
+      (t0-flush-callsites!)
+      (orig-exits fqn)))
+  (set! jolt-callsite-tail-entries
+    (lambda (fqn)
+      (t0-flush-callsites!)
+      (orig-entries fqn)))
+  (set! jolt-callsite-fn-callees
+    (lambda (fqn)
+      (t0-flush-callsites!)
+      (orig-fncs fqn)))
+  (set! jolt-callsite-dynamic-tail-lines
+    (lambda (fqn)
+      (t0-flush-callsites!)
+      (orig-dyn fqn))))

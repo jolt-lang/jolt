@@ -828,7 +828,7 @@
 (define bld-tagged-loads
   '((prelude . "(load \"host/chez/seed/prelude.ss\")")
     (image . "(load \"host/chez/seed/image.ss\")")
-    (interp . "(load \"host/chez/interp.ss\")")
+    (interp . "(lazy-load \"host/chez/interp.ss\")")
     (compile-eval . "(load \"host/chez/compile-eval.ss\")")))
 
 ;; A single-line top-level `(load "PATH")` -> PATH, else #f. Only STRING-LITERAL

@@ -302,6 +302,15 @@
        (let ((p (hashtable-ref lazy-shim-var-tbl k #f)))
          (and p (lazy-shim-load! p k)))))
 
+;; A unit whose one trigger is a call: interp.ss, which compile-eval.ss loads at
+;; the first form a run evaluates (ce-tier0-ensure!). #t once PATH has loaded, or
+;; when this runtime declares no such unit (it was part of the boot, or left out).
+(define (lazy-shims-ensure! path)
+  (let ((u (hashtable-ref lazy-shim-units path #f)))
+    (or (not u)
+        (eq? (vector-ref u 0) 'loaded)
+        (begin (lazy-shim-load! path #f) (eq? (vector-ref u 0) 'loaded)))))
+
 (define (lazy-shims-tag! tag)
   (and (not (lazy-shims-all-seen?))
        (let ((p (hashtable-ref lazy-shim-tag-tbl tag #f)))

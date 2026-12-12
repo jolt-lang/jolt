@@ -47,6 +47,19 @@
 ;; which carries every lazy file; it loads process.ss by name and falls back to
 ;; compiling in process where the file is absent.
 (define lazy-shims-ref-allow '("host/chez/java/image-codecs.ss" "host/chez/spawn.ss"))
+;; (file lazy-file): FILE names LAZY-FILE's definitions only as symbols it looks
+;; up (sa-baked-global) after loading it. compile-eval.ss reads Tier-0's entry
+;; points in ce-tier0-ensure!, the loader asks it whether Tier-0 is on.
+(define lazy-shims-ref-allow-pairs
+  '(("host/chez/compile-eval.ss" "host/chez/interp.ss")
+    ("host/chez/loader.ss" "host/chez/interp.ss")))
+(define (ref-allowed? f lazy-file)
+  (or (member f lazy-shims-ref-allow) (member (list f lazy-file) lazy-shims-ref-allow-pairs)))
+;; (lazy-file . what loads it): a unit no first reference reaches, loaded by a
+;; call instead (lazy-shims.ss lazy-shims-ensure!). Rule "unreachable" does not
+;; apply to it.
+(define lazy-shims-explicit
+  '(("host/chez/interp.ss" . "compile-eval.ss ce-tier0-ensure!, at the first form a run evaluates")))
 ;; (file name): a lazy class's name in another file as data, not a use. A file
 ;; listed alone holds only such data.
 (define lazy-shims-name-allow
@@ -167,6 +180,7 @@
 (set-chez-ns! "user")
 (load "host/chez/host-contract.ss")
 (load "host/chez/seed/image.ss")
+(lazy-load "host/chez/interp.ss")
 (load "host/chez/compile-eval.ss")
 (load "host/chez/cli-core.ss")
 (load "host/chez/png.ss")
@@ -479,7 +493,8 @@
       (for-each (lambda (k) (unless (member k b)
                               (violate! "untracked" path (format "registers ~a, which no first reference looks up" k))))
                 a))
-    (when (and (null? (classes-of* path)) (null? (statics-of* path)) (null? (methods-of path))
+    (when (and (not (assoc path lazy-shims-explicit))
+               (null? (classes-of* path)) (null? (statics-of* path)) (null? (methods-of path))
                (null? (tags-of path)) (null? (vars-of path)))
       (violate! "unreachable" path "registers no class, static, method, tag or var, so nothing would load it")))
   lazy-paths)
@@ -521,7 +536,7 @@
                   ;; call of an unbound variable, and stays one. No file may.
                   ((pair? macros)
                    (violate! "macro" (car ld) (format "~a uses its macro(s) ~s" f macros)))
-                  ((member f lazy-shims-ref-allow) #f)
+                  ((ref-allowed? f (car ld)) #f)
                   (else
                    (violate! "eager-ref" (car ld)
                              (format "~a names ~s" f (list-head used (min 6 (length used)))))))))))
@@ -539,11 +554,27 @@
                                    (filter (lambda (x) (or (string-suffix? x ".clj") (string-suffix? x ".cljc"))) fs)))))))))
 (define (text-tokens text)
   (let ((h (make-hashtable string-hash string=?)) (n (string-length text)))
+    (define (end! start i) (when start (hashtable-set! h (substring text start i) #t)))
     (let loop ((i 0) (start #f))
       (cond
-        ((= i n) (when start (hashtable-set! h (substring text start n) #t)))
+        ((= i n) (end! start n))
         ((token-char? (string-ref text i)) (loop (+ i 1) (or start i)))
-        (else (when start (hashtable-set! h (substring text start i) #t)) (loop (+ i 1) #f))))
+        (else
+         (end! start i)
+         (case (string-ref text i)
+           ;; a comment names nothing: skip to the end of the line
+           ((#\;) (let skip ((j i)) (if (or (= j n) (char=? (string-ref text j) #\newline)) (loop j #f) (skip (+ j 1)))))
+           ;; a character literal (\; \") is not a delimiter
+           ((#\\) (loop (min n (+ i 2)) #f))
+           ;; a string's text is scanned as tokens too (a name built as a string),
+           ;; up to its closing quote
+           ((#\") (let str ((j (+ i 1)) (st #f))
+                    (cond ((= j n) (end! st n) (loop n #f))
+                          ((char=? (string-ref text j) #\\) (end! st j) (str (min n (+ j 2)) #f))
+                          ((char=? (string-ref text j) #\") (end! st j) (loop (+ j 1) #f))
+                          ((token-char? (string-ref text j)) (str (+ j 1) (or st j)))
+                          (else (end! st j) (str (+ j 1) #f)))))
+           (else (loop (+ i 1) #f))))))
     h))
 (define (token-char? c) (or (char-alphabetic? c) (char-numeric? c) (memv c '(#\- #\! #\? #\* #\> #\< #\= #\$))))
 (for-each

@@ -53,14 +53,18 @@
     jxc-to-array))
 
 (define (lazy-paths)
-  (call-with-input-file "host/chez/rt.ss"
-    (lambda (p)
-      (let loop ((acc '()))
-        (let ((f (read p)))
-          (cond ((eof-object? f) (reverse acc))
-                ((and (pair? f) (eq? (car f) 'lazy-load) (string? (cadr f)))
-                 (loop (cons (cadr f) acc)))
-                (else (loop acc))))))))
+  (apply append
+    (map (lambda (decl)
+           (call-with-input-file decl
+             (lambda (p)
+               (let loop ((acc '()))
+                 (let ((f (read p)))
+                   (cond ((eof-object? f) (reverse acc))
+                         ((and (pair? f) (eq? (car f) 'lazy-load) (string? (cadr f)))
+                          (loop (cons (cadr f) acc)))
+                         (else (loop acc))))))))
+         ;; the runtime's shims, and the CLI's interp.ss
+         '("host/chez/rt.ss" "host/chez/cli.ss"))))
 
 (define (procedure-definition? f)
   (or (memq (car f) '(define-syntax define-record-type define-ftype define-condition-type define-enumeration))

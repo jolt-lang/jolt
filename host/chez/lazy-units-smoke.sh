@@ -21,11 +21,18 @@
 #   (h) a require, and a qualified call with no require, both load it
 #   (i) the doc attaches that moved with it still land on its vars
 #   (j) loaded from inside another namespace, it interns nothing there
+#
+# interp.ss (Tier-0), a lazy host file the CLI declares (cli.ss), loaded by
+# compile-eval.ss ce-tier0-ensure! at the first form a run evaluates
+#   (k) an -e run loads it
+#   (l) a project run whose code all comes from the AOT cache never does, and a
+#       cold one (a cache miss compiles) does and answers the same
 
 root="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
 cd "$root"
 
 jolt="${JOLT_BIN:-target/release/jolt}"
+case "$jolt" in /*) jolt_abs="$jolt" ;; *) jolt_abs="$root/$jolt" ;; esac
 fails=0
 pass=0
 
@@ -108,6 +115,17 @@ check "(i) the moved doc attaches reach the unit's vars" "The base to use for pr
 expr_j='(ns zz.user) (clojure.pprint/pprint 1) (println (count (ns-interns (quote zz.user))) (str *ns*))'
 check "(j) loading from another namespace interns nothing there" "1
 0 zz.user" "$("$jolt" -e "$expr_j" 2>&1)"
+
+# (k) / (l): interp.ss's status, read without evaluating a Clojure form
+t0_status='(jolt.scheme/eval-string "(format \"~a\" (cdr (assoc \"host/chez/interp.ss\" (lazy-shims-status))))")'
+check "(k) an -e run loads interp.ss" "loaded" "$("$jolt" -e "(println $t0_status)" 2>&1)"
+proj="$(mktemp -d "${TMPDIR:-/tmp}/jolt-lazy-units.XXXXXX")"
+mkdir -p "$proj/src/lzu"
+printf '{:paths ["src"]}\n' > "$proj/deps.edn"
+printf '(ns lzu.core)\n(defn -main [& _] (println (reduce + (range 10)) %s))\n' "$t0_status" > "$proj/src/lzu/core.clj"
+check "(l) a cold project run (a cache miss) loads it" "45 loaded" "$(cd "$proj" && "$jolt_abs" run -m lzu.core 2>&1)"
+check "(l) a warm one, all from the AOT cache, never does" "45 pending" "$(cd "$proj" && "$jolt_abs" run -m lzu.core 2>&1)"
+rm -rf "$proj"
 
 echo "lazy-units smoke: $pass passed, $fails failed"
 [ "$fails" -eq 0 ]

@@ -172,7 +172,8 @@
                   (bld-file-lines path))))
     (for-each (lambda (entry) (when (string? entry) (walk (bld-load-path entry))))
               bld-runtime-manifest)
-    (for-each (lambda (kv) (walk (bld-load-path (cdr kv)))) bld-tagged-loads)
+    (for-each (lambda (kv) (walk (or (bld-load-path (cdr kv)) (bld-lazy-load-path (cdr kv)))))
+              bld-tagged-loads)
     (reverse order)))
 
 ;; The (lazy-load "…") files of the runtime, in the order rt.ss declares them.
@@ -182,7 +183,9 @@
   (let ((all (jb-collect-load-paths)))
     (let loop ((ps all) (acc '()))
       (if (null? ps)
-          (reverse acc)
+          ;; ...and the manifest's own: interp.ss (build.ss bld-tagged-loads)
+          (append (reverse acc)
+                  (filter values (map (lambda (kv) (bld-lazy-load-path (cdr kv))) bld-tagged-loads)))
           (loop (cdr ps)
                 (append (reverse (filter values (map bld-lazy-load-path (bld-file-lines (car ps))))) acc))))))
 ;; The seed's lazy units, split out of the inlined seed as flat.ss is emitted

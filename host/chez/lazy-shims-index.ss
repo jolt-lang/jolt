@@ -4,7 +4,15 @@
 ;; Regenerate with `chez --script tools/lazy-shims-gen.ss`; `make lazyshims`
 ;; fails while it is stale.
 (lazy-shims-index!
-  '(("host/chez/java/array-deque.ss"
+  '(("host/chez/interp.ss"
+     (deps)
+     (classes)
+     (statics)
+     (methods)
+     (tags)
+     (vars)
+     (supers))
+    ("host/chez/java/array-deque.ss"
      (deps)
      (classes "ArrayDeque" "java.util.ArrayDeque")
      (statics)

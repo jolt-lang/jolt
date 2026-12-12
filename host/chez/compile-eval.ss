@@ -833,7 +833,9 @@
 ;; handed to the compiled code: each becomes an entry of a pool vector the text
 ;; is closed over (|t0$pool|), named where the back end would have rebuilt it
 ;; (hoist.clj *live-const*). POOL is a box of the objects, in reverse.
-(define ce-live-ref (sa-baked-global 't0-live-const-ref))
+;; Read by ce-tier0-ensure! below: no Tier-0 value exists before interp.ss loads,
+;; so until then #f is also the answer it would give.
+(define ce-live-ref #f)
 (define ce-kw-quote (keyword #f "quote"))
 (define ce-kw-form (keyword #f "form"))
 (define ce-kw-lit-form (keyword #f "lit-form"))
@@ -1314,13 +1316,26 @@
                ns (or outer form)))
            (ce-compile-eval-one form ns outer probe))))))
 
-;; Tier-0 interpreter seam (host/chez/interp.ss, loaded immediately before this
-;; file on Chez; absent on Gambit, bootstrap/gen-seed, and compiler-dropped
-;; builds). Probed via sa-baked-global so Gambit (which ##includes this file
-;; without interp.ss) carries no unbound global references.
-(define ce-tier0-try-eval (sa-baked-global 'jolt-tier0-try-eval))
-(define ce-tier0-enabled? (sa-baked-global 't0-enabled?))
-(define ce-tier0-punt     (sa-baked-global 't0-punt))
+;; Tier-0 interpreter seam (host/chez/interp.ss; absent on Gambit,
+;; bootstrap/gen-seed, and compiler-dropped builds). The jolt binary and a source
+;; boot load it on the first form a run evaluates (lazy-shims.ss
+;; lazy-shims-ensure!): a run whose code all comes from the AOT cache never
+;; does. Probed via sa-baked-global so Gambit (which ##includes this file without
+;; interp.ss) carries no unbound global references. A thread that sees
+;; ce-tier0-read? before the entry points takes the compiled path for that form.
+(define ce-tier0-try-eval #f)
+(define ce-tier0-enabled? #f)
+(define ce-tier0-punt #f)
+(define ce-tier0-read? #f)
+(define (ce-tier0-ensure!)
+  (unless ce-tier0-read?
+    (let ((ensure (sa-baked-global 'lazy-shims-ensure!)))
+      (when (procedure? ensure) (ensure "host/chez/interp.ss")))
+    (set! ce-tier0-try-eval (sa-baked-global 'jolt-tier0-try-eval))
+    (set! ce-tier0-enabled? (sa-baked-global 't0-enabled?))
+    (set! ce-tier0-punt (sa-baked-global 't0-punt))
+    (set! ce-live-ref (sa-baked-global 't0-live-const-ref))
+    (set! ce-tier0-read? #t)))
 
 ;; BASE is the line the unit's lines are relative to (ce-unit-line-base), bound
 ;; as it runs; #f for a Tier-0 thunk, whose IR carries absolute lines.
@@ -1375,6 +1390,7 @@
          (let ((l (jolt-get p hc-kw-line)))
            (and (fixnum? l) (fx>? l 0) l)))))
 (define (ce-compile-eval-one form ns outer probe)
+  (ce-tier0-ensure!)
   (let ((base (ce-unit-line-base form)))
     (if (and (procedure? ce-tier0-try-eval)
              (procedure? ce-tier0-enabled?)

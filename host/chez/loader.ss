@@ -2141,6 +2141,8 @@
 (define aot-t0-enabled-fn 'unset)
 (define (aot-tier0-enabled?)
   (when (eq? aot-t0-enabled-fn 'unset)
+    ;; a miss compiles, so Tier-0 is wanted: load interp.ss if it is lazy
+    (let ((ensure (sa-baked-global 'ce-tier0-ensure!))) (when (procedure? ensure) (ensure)))
     (let ((f (sa-baked-global 't0-enabled?)))
       (set! aot-t0-enabled-fn (and (procedure? f) f))))
   (and aot-t0-enabled-fn (aot-t0-enabled-fn) #t))

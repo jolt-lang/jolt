@@ -38,7 +38,7 @@
 (set-chez-ns! "user")
 (load "host/chez/host-contract.ss")
 (load "host/chez/seed/image.ss")
-(load "host/chez/interp.ss")
+(lazy-load "host/chez/interp.ss")   ; Tier-0: on the first form evaluated (compile-eval.ss)
 (load "host/chez/compile-eval.ss")
 (load "host/chez/cli-core.ss")
 (load "host/chez/png.ss")          ; jolt.png — a baked namespace before the snapshot
