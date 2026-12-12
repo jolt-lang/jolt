@@ -632,12 +632,26 @@
 ;; Lock-free read cache: tzp-tzif-snap is an immutable Chez hashtable published
 ;; under release ordering on miss. Readers never acquire a mutex.
 ;;
-;; TZDIR is read once at startup and fixed for the process, matching the JVM
-;; and keeping cache hits free of locks, getenv(), and allocations. When TZDIR
-;; is set and non-empty at startup, TZif reads exclusively from that directory;
-;; when unset or empty, it reads from tzp-tzif-default-dir and falls back to
-;; bionic's tzdata bundles. Mid-process TZDIR changes do not alter TZif lookups
-;; or clear the cache.
+;; Environment handling — what is fixed at startup vs. read live:
+;; - Fixed at startup: TZDIR is read once when this file loads (tzp-tzif-dir)
+;;   and kept fixed for the process, matching the JVM and keeping TZif cache
+;;   hits free of locks, getenv(), and allocations. When TZDIR is set and
+;;   non-empty at startup, TZif reads exclusively from tzp-tzif-dir; when unset
+;;   or empty, it reads from tzp-tzif-default-dir and falls back to bionic's
+;;   tzdata bundles. Mid-process TZDIR changes do not alter TZif lookups or
+;;   clear tzp-tzif-snap.
+;; - Live on TZif miss (bionic bundles): when startup TZDIR is unset/empty and
+;;   tzp-tzif-default-dir lacks a zone, tzp-bionic-bundle-paths reads the live
+;;   ANDROID_TZDATA_ROOT and ANDROID_ROOT on every uncached miss. Zones already
+;;   cached in tzp-tzif-snap (hits and remembered misses) keep their cached
+;;   state, while new uncached misses consult the current ANDROID_* roots.
+;; - Live in libc fallback: lookups the TZif reader does not answer — zones
+;;   absent from the startup TZif source, rejected names, POSIX TZ strings,
+;;   leap-second/malformed/oversized files, or instants needing an unparseable
+;;   POSIX footer — fall back to the libc probe in tzp-offset-raw (memoized per
+;;   (zone, epoch) in tzp-offset-memo) and tzp-tz-abbrev. That path calls
+;;   setenv("TZ", ...) + tzset() and follows libc's own live TZDIR handling
+;;   (e.g. glibc honours mid-process TZDIR changes there).
 (define tzp-tzif-mu (make-mutex))
 (define tzp-tzif-backing (make-hashtable string-hash string=?))
 (define tzp-tzif-snap (hashtable-copy tzp-tzif-backing #f))

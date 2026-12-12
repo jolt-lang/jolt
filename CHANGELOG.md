@@ -51,11 +51,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   existing libc probe when no tzfile is available. On Android, where bionic
   keeps every zone in one bundled `tzdata` file rather than a file per zone,
   zones are read out of that bundle (the tzdata module's copy, then the system
-  image's). A zone is read once per process, and `TZDIR` is likewise read once
-  at startup and fixed for the process (when unset or empty, the default
-  zoneinfo directory and bionic's bundles are used), so mid-process `TZDIR`
-  changes and tzdata updates installed while it runs are seen after a restart,
-  as libc does with `TZ` unchanged.
+  image's). Each parsed zone is cached once per process, and `TZDIR` is read
+  once at startup and fixed for TZif lookups (using that directory exclusively
+  when set and non-empty, or `/usr/share/zoneinfo` and bionic's bundles when
+  unset or empty), so mid-process `TZDIR` changes and tzdata updates do not
+  affect zones served by the TZif reader until restart, as libc does with `TZ`
+  unchanged. Two paths still read the live environment: on uncached bundle
+  misses (when startup `TZDIR` is unset or empty and `/usr/share/zoneinfo`
+  lacks the zone), `ANDROID_TZDATA_ROOT` and `ANDROID_ROOT` are read live
+  while already-cached bundle zones keep their cached entries; and lookups
+  that fall back to the libc probe (zones absent from the startup TZif source,
+  leap-second or malformed files, unparseable POSIX footers, and POSIX `TZ`
+  strings) follow libc's own live `TZDIR` handling (e.g. glibc honours
+  mid-process `TZDIR` changes there).
 
 - **The browser bundle boots faster.** Gambit's JavaScript backend scans every
   key on a lookup into any table whose test isn't `eq?`, so interning the
