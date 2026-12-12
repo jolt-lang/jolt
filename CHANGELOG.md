@@ -70,6 +70,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- **Unhinted `<`, `>`, `<=` and `>=` compare fixnums and doubles inline.** Two
+  fixnums take an `fx` compare and two doubles an `fl` compare, on Chez and
+  Gambit, before the generic numeric path. A loop of fixnum compares is 20%
+  faster, doubles 43%, `(fib 30)` 8%; ratio and bigint compares pay for the
+  extra type tests, 5% and 3% slower.
 - **Source loads read the compiler's dynamic vars through their cells.**
   `*unchecked-math*`, `*allow-unresolved-vars*`, `*compiler-options*`,
   `*assert*`, `*ns*` and `jolt.host/*invoke-rewrite*` were looked up by name
