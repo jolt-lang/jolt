@@ -723,8 +723,10 @@
 ;; keeps a NaN's sign and payload.
 (define (unsigned->signed u width)
   (if (>= u (expt 2 (- width 1))) (- u (expt 2 width)) u))
+;; Convert an unsigned 32-bit pattern to signed 32-bit (Java's int). Generic
+;; ops keep 32-bit Chez targets (30-bit fixnums) exact without fx range errors.
 (define (u32->s32 u)
-  (if (fx<? u #x80000000) u (fx- u #x100000000)))
+  (if (< u #x80000000) u (- u #x100000000)))
 (define (jolt-double->long-bits x)
   (let ((d (if (flonum? x) x (exact->inexact (jolt-need-num x)))))
     (if (nan? d) #x7ff8000000000000 (sa-flonum->s64 d))))
@@ -770,12 +772,12 @@
         ;; pattern, which the sum already spells
         (round (* m (expt 2 149))))))
 (define (bits->flt b)
-  (let ((r (fxand b #x7fffffff)))
-    (if (fx>? r #x7f800000)
+  (let ((r (bitwise-and b #x7fffffff)))
+    (if (> r #x7f800000)
         ;; a NaN, built bit by bit so its sign and payload survive (a hardware
         ;; widening would quiet a signaling one)
-        (let ((mant (fxand r #x7fffff)))
-          (sa-bits->flonum (+ (if (fx>=? b #x80000000) dbl-sign-bit 0)
+        (let ((mant (bitwise-and r #x7fffff)))
+          (sa-bits->flonum (+ (if (>= b #x80000000) dbl-sign-bit 0)
                               #x7ff0000000000000
                               (* mant #x20000000))))
         (sa-f32-bits->flonum b))))
@@ -791,10 +793,10 @@
 (define sig-float-mu (make-mutex))
 ;; the Float an unsigned 32-bit pattern holds
 (define (flt-bits->jfloat b)
-  (let ((r (fxand b #x7fffffff)))
-    (if (fx>? r #x7f800000)
-        (if (fx=? (fxand r #x400000) 0)
-            (let ((f (make-jfloat (bits->flt (fxior b #x400000)))))
+  (let ((r (bitwise-and b #x7fffffff)))
+    (if (> r #x7f800000)
+        (if (= (bitwise-and r #x400000) 0)
+            (let ((f (make-jfloat (bits->flt (bitwise-ior b #x400000)))))
               (jolt-with-mutex sig-float-mu (hashtable-set! sig-float-bits f b))
               f)
             (make-jfloat (bits->flt b)))
@@ -816,8 +818,8 @@
             (sa-flonum->f32-bits d)))))
 (define (jolt-int-bits->float n)
   (flt-bits->jfloat
-    (if (fixnum? n)
-        (fxand n #xffffffff)
+    (if (or (fixnum? n) (bignum? n))
+        (bitwise-and n #xffffffff)
         (bitwise-and (exact (jolt-need-num n)) #xffffffff))))
 
 ;; Double.compare: numeric order, except that -0.0 sorts below 0.0 and NaN above
