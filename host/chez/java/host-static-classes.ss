@@ -1119,10 +1119,11 @@
   (if (eq? (hashtable-equivalence-function (hm-tbl self)) eq?) (eq? a b) (jolt=2 a b)))
 ;; an empty table of this map's kind (weak, identity, or equality-keyed)
 (define (hm-like-table self)
-  (let* ((t (hm-tbl self)) (id? (eq? (hashtable-equivalence-function t) eq?)))
-    (cond ((hashtable-weak? t) (if id? (make-weak-eq-hashtable) (make-weak-hashtable hm-hash jolt=2)))
-          (id? (make-eq-hashtable))
-          (else (make-hashtable hm-hash jolt=2)))))
+  (let* ((t (hm-tbl self)) (same-key? (hashtable-equivalence-function t)))
+    (cond ((hashtable-weak? t) (if (eq? same-key? eq?) (make-weak-eq-hashtable)
+                                                      (make-weak-hashtable hm-hash same-key?)))
+          ((eq? same-key? eq?) (make-eq-hashtable))
+          (else (make-hashtable hm-hash same-key?)))))
 ;; A removal detaches what was handed out for the key (an entrySet node keeps
 ;; the value it last saw, as the JDK's removed Node does); jutil-coll-views.ss
 ;; installs the hook once a map has handed one out.
@@ -1526,8 +1527,12 @@
 ;; bin's lock, which its own thread re-enters, so the function's own writes to
 ;; the key go through. Which OTHER keys share the bin is the JDK's table layout,
 ;; so only the claimed key itself is refused here (known-divergences).
+;; Chez passes the stored key first. ConcurrentHashMap calls equals on the
+;; probe, which also lets a transient strong probe match a stored weak key.
+(define (chm-key=? stored probe)
+  (or (eq? stored probe) (jolt=2 probe stored)))
 (define (make-chm-jhost . args)
-  (let ((self (make-jhost "chm" (chm-state (make-hashtable hm-hash jolt=2)))))
+  (let ((self (make-jhost "chm" (chm-state (make-hashtable hm-hash chm-key=?)))))
     (when (and (pair? args) (not (number? (car args))))
       (chm-put-all! self (car args)))
     self))
@@ -1546,7 +1551,7 @@
   (let ((st (jhost-state self)))
     (let loop ()
       (unless (null? (vector-ref st 3))
-        (let ((on-k (filter (lambda (c) (jolt=2 (chm-claim-key c) k)) (vector-ref st 3))))
+        (let ((on-k (filter (lambda (c) (chm-key=? (chm-claim-key c) k)) (vector-ref st 3))))
           (cond ((null? on-k))
                 ((not (eqv? (chm-claim-owner (car on-k)) (chm-owner)))
                  (vector-set! st 5 (fx+ (vector-ref st 5) 1))
