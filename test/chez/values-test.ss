@@ -33,6 +33,16 @@
 (ok "kw diff ns"        (not (eq? (keyword "a" "foo") (keyword #f "foo"))))
 (ok "kw nil vs empty ns" (not (eq? (keyword #f "foo") (keyword "" "foo"))))
 (ok "kw nil vs ns slash" (not (eq? (keyword #f "a/b") (keyword "a" "b"))))
+;; the two-arg host entry takes #f, the runtime's own "no namespace", as it
+;; takes nil: host code and the gates build bare keywords with (jolt-keyword #f
+;; name). Any other non-string still fails the String cast.
+(ok "jolt-keyword #f ns"  (eq? (jolt-keyword #f "foo") (keyword #f "foo")))
+(ok "jolt-keyword nil ns" (eq? (jolt-keyword jolt-nil (string-copy "foo")) (keyword #f "foo")))
+(ok "jolt-keyword str ns" (eq? (jolt-keyword (string-copy "a") "foo") (keyword "a" "foo")))
+(ok "jolt-keyword #t ns throws"
+    (guard (e (#t #t)) (jolt-keyword #t "foo") #f))
+(ok "jolt-keyword non-string name throws"
+    (guard (e (#t #t)) (jolt-keyword #f 1) #f))
 (ok "kw nul boundary"   (not (eq? (keyword "a" "\x0;b") (keyword "a\x0;" "b"))))
 (ok "kw lookup miss"    (and (not (keyword-lookup "vt-missing-ns" "vt-missing-name"))
                              (not (keyword-lookup #f "vt-missing-bare-name"))))
