@@ -8254,6 +8254,12 @@
   {:suite "vectors / subvec class" :label "a rebuild is a plain vector" :expected "\"clojure.lang.PersistentVector\"" :actual "(.getName (class (into [] (subvec [1 2 3] 0 2))))" :portability :jvm}
   {:suite "vectors / subvec class" :label "an empty range is RT.subvec's EMPTY" :expected "\"clojure.lang.PersistentVector\"" :actual "(.getName (class (subvec [1 2 3] 1 1)))" :portability :jvm}
   {:suite "vectors / subvec class" :label "a subvec equals the same plain vector" :expected "true" :actual "(= (subvec [1 2 3] 0 2) [1 2])" :portability :jvm}
+  {:suite "vectors / subvec class" :label "a range ending at the end is RT.subvec's shared EMPTY" :expected "[[] \"clojure.lang.PersistentVector\" true]" :actual "(let [r (subvec [1 2] 2)] [r (.getName (class r)) (identical? [] r)])" :portability :jvm}
+  {:suite "vectors / subvec class" :label "a full range is a SubVector" :expected "\"clojure.lang.APersistentVector$SubVector\"" :actual "(.getName (class (subvec [1 2] 0 2)))" :portability :jvm}
+  {:suite "vectors / subvec class" :label "a subvec of a subvec" :expected "[[2 3] \"clojure.lang.APersistentVector$SubVector\" [2]]" :actual "(let [r (subvec (subvec [0 1 2 3] 1) 1)] [r (.getName (class r)) (subvec (subvec [0 1 2 3] 1 3) 1)])" :portability :jvm}
+  {:suite "vectors / subvec class" :label "a NaN start is index 0" :expected "[1]" :actual "(subvec [1 2] ##NaN 1)" :portability :common}
+  {:suite "vectors / subvec class" :label "an end past the int range is ArithmeticException" :expected ":ae" :actual "(try (subvec [1 2] 0 2147483648) (catch ArithmeticException e :ae))" :portability :jvm}
+  {:suite "vectors / subvec class" :label "with-redefs on subvec reaches a compiled caller" :expected "[:r [2]]" :actual "(let [f (fn [v] (subvec v 1))] [(with-redefs [subvec (fn [& _] :r)] (f [1 2])) (f [1 2])])" :portability :jvm}
   ;; integer classes are value-sensitive (issue #627): a fixnum is a Long and
   ;; not a BigInt/BigInteger; a bignum is the JVM's BigInt and not a Long.
   {:suite "numbers / integer classes" :label "a small integer is not a BigInteger" :expected "false" :actual "(instance? java.math.BigInteger 21)" :portability :jvm}

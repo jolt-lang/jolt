@@ -22,6 +22,40 @@
 
 (define jolt-assoc-in-original
   (capture-optional-guard-procedure "clojure.core" "assoc-in"))
+
+;; Native subvec over the kernel's Clojure definition (00-kernel.clj), which
+;; stays the slow path: it owns every error (nil, a non-vector, a non-number
+;; index, int overflow, out of bounds), index coercion (NaN, floats, ratios)
+;; and the non-native IPersistentVector copy. A native vector with in-range
+;; fixnum indices is answered here: the Clojure path paid a coerce closure, two
+;; host var calls and a second record for the SubVector stamp, 68 ns and 192 B
+;; for (subvec ["a" "b"] 1); this is one record and the copied tail. Installed
+;; as a var root, not an op: with-redefs on subvec must still reach compiled
+;; callers.
+(define jolt-subvec-clojure
+  (capture-optional-guard-procedure "clojure.core" "subvec"))
+(define (jolt-subvec-native v s e)
+  (cond
+    ((fx=? s e) empty-pvec)                   ; RT.subvec's PersistentVector.EMPTY
+    ((and (fx=? s 0) (fx=? e (pvec-cnt v)))
+     ;; the full range is v as a fresh nil-meta SubVector
+     (if (and (eq? (pvec-ent v) 'subvec) (eq? (pvec-meta v) jolt-nil))
+         v
+         (%mk-pvec (pvec-cnt v) (pvec-shift v) (pvec-root v) (pvec-tail v)
+                   'subvec (pvec-hasheq v) jolt-nil)))
+    (else (pvec-slice/ent v s e 'subvec))))
+(define jolt-subvec
+  (case-lambda
+    ((v s)
+     (if (and (pvec? v) (fixnum? s) (fx<=? 0 s) (fx<=? s (pvec-cnt v)))
+         (jolt-subvec-native v s (pvec-cnt v))
+         (jolt-subvec-clojure v s)))
+    ((v s e)
+     (if (and (pvec? v) (fixnum? s) (fixnum? e)
+              (fx<=? 0 s) (fx<=? s e) (fx<=? e (pvec-cnt v)))
+         (jolt-subvec-native v s e)
+         (jolt-subvec-clojure v s e)))))
+(def-var! "clojure.core" "subvec" jolt-subvec)
 (define (jolt-assoc-in-root? f) (eq? f jolt-assoc-in-original))
 
 ;; Guard the linked root read at each scalar update site. The update guard
