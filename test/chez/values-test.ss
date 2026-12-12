@@ -257,6 +257,9 @@
 (ok "eq arm rejects vector pair"
     (raises? (lambda () (eq-arm-reject-fast-type!
                          'test (lambda (a b) (and (pvec? a) (pvec? b)))))))
+(ok "eq arm rejects lazy seq pair"
+    (raises? (lambda () (eq-arm-reject-fast-type!
+                         'test (lambda (a b) (and (jolt-lazyseq? a) (jolt-lazyseq? b)))))))
 (ok "eq arm rejects map pair"
     (raises? (lambda () (eq-arm-reject-fast-type!
                          'test (lambda (a b) (and (pmap? a) (pmap? b)))))))
