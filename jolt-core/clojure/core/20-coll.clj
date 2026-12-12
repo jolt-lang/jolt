@@ -18,11 +18,9 @@
 
 (defn constantly [x] (fn [& args] x))
 
-;; neg? throws on non-numbers via <, as Clojure's Numbers.isNeg does.
-(defn neg? [x] (< x 0))
-
-;; even?/odd? stay host primitives: (filter even? ...) is idiomatic-hot and the
-;; overlay versions cost an extra call layer per element (seq-pipe bench 4x).
+;; even?/odd?, like zero?/pos?/neg?, stay host primitives: (filter even? ...) is
+;; idiomatic-hot and the overlay versions cost an extra call layer per element
+;; (seq-pipe bench 4x).
 
 ;; Variadic bit ops — canonical Clojure arities folding the binary host op
 ;; (__bit-* seams). 2-arg call sites still compile to the native op via

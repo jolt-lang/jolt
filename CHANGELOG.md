@@ -438,6 +438,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "Unsupported binding form, only :as can follow & parameter". jolt now throws
   the same error; `[a & b :as all]` still binds as before.
 
+- **`zero?` through its var is right about `0.0`, and `zero?`, `pos?` and
+  `neg?` as values are faster.** `clojure.core` redefined the three over the
+  host's procedures in Clojure, and its `zero?` compared with `=`, so
+  `(@#'zero? 0.0)` and `((resolve 'zero?) -0.0)` were false, and its errors
+  weren't the JVM's. Compiled calls and values already used the host
+  procedures. The vars now hold them too, and the procedures answer a fixnum
+  first, so over ten million calls the var went from about 92 to 74 ms and a
+  value such as `(filter zero? xs)` from about 70 to 60.
+
 - **Four small differences from the JVM are gone.** `nth` on a `Matcher`
   reads its last match's groups, as `.group` does. The `partition-all`
   transducer takes a double `n` as its long value and refuses a negative one

@@ -3384,9 +3384,12 @@
                                 (guard (e (#t "?")) (jolt-str n)))))))
 (define (jolt-even? n) (jolt-parity-check n) (even? (parity-int n)))
 (define (jolt-odd? n) (jolt-parity-check n) (odd? (parity-int n)))
-(define (jolt-pos? n) (> (jolt-need-num n) 0))
-(define (jolt-neg? n) (< (jolt-need-num n) 0))
-(define (jolt-zero? n) (= (jolt-need-num n) 0))
+;; A fixnum answers first, as the /i forms (rt.ss jolt-zero?/i) open-code it at a
+;; call: passed as a value (filter zero? xs), the procedure is what runs, and
+;; jolt-need-num's checks and a generic compare cost it ~60% more per call.
+(define (jolt-pos? n) (if (fixnum? n) (fx>? n 0) (> (jolt-need-num n) 0)))
+(define (jolt-neg? n) (if (fixnum? n) (fx<? n 0) (< (jolt-need-num n) 0)))
+(define (jolt-zero? n) (if (fixnum? n) (fx=? n 0) (= (jolt-need-num n) 0)))
 ;; Spliced, like the predicates in values.ss (see jolt-nil? there for why). This
 ;; one is pure overhead when called: the whole body is the argument.
 (define (jolt-identity-fn x) x)
