@@ -162,7 +162,7 @@
 ;; clojure.lang.LazilyPersistentVector/createOwning: build a vector from an array
 ;; (malli's -vmap fills an object-array then hands it over). jolt has no array
 ;; ownership transfer, so copy the array's elements into a persistent vector.
-(define (lpv-create-owning arr) (apply jolt-vector (seq->list (jolt-seq arr))))
+(define (lpv-create-owning arr) (jolt-vec arr))
 (register-class-statics! "LazilyPersistentVector" (list (cons "createOwning" lpv-create-owning)))
 (register-class-statics! "clojure.lang.LazilyPersistentVector" (list (cons "createOwning" lpv-create-owning)))
 
