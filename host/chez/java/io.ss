@@ -3892,12 +3892,15 @@
 (define (next-java-thread-id!)
   (jolt-with-mutex java-thread-id-mu
     (let ((n java-thread-id-next)) (set! java-thread-id-next (+ n 1)) n)))
+(define jthread-proxy-slot 14)
+(define (jthread-visible-object t)
+  (or (vector-ref (jhost-state t) jthread-proxy-slot) t))
 (define (make-thread-object thunk name started? tid daemon priority ibox)
   (make-jhost "user-thread"
               (vector thunk #f (make-mutex) (jolt-make-cv) ibox started? (box name) tid
                       daemon priority
                       (if (eqv? tid jolt-boot-thread-id) 1 (next-java-thread-id!))
-                      #f #f #f)))
+                      #f #f #f #f)))
 ;; A fiber's Thread object: a JVM virtual thread's surface. Its flag is the fiber's
 ;; own box, it is a daemon, its name is the empty string a virtual thread gets when
 ;; none is given, and it has no runtime thread id (slot 7 #f), since the OS thread
@@ -4057,9 +4060,9 @@
     (cond ((null? ids) m)
           ((memv (car ids) seen) (loop (cdr ids) seen m))
           (else (loop (cdr ids) (cons (car ids) seen)
-                      (jolt-assoc m (thread-handle-for-id (car ids))
+                      (jolt-assoc m (jthread-visible-object (thread-handle-for-id (car ids)))
                                   (jolt-ref-array '() "java.lang.StackTraceElement")))))))
-(let ((statics (list (cons "currentThread" current-thread-handle)
+(let ((statics (list (cons "currentThread" (lambda () (jthread-visible-object (current-thread-handle))))
                      (cons "getAllStackTraces" all-stack-traces))))
   (register-class-statics! "Thread" statics)
   (register-class-statics! "java.lang.Thread" statics))

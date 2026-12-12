@@ -2575,6 +2575,11 @@
                          (if (jolt-nil? g) "" (vector-ref (jhost-state g) 0)) "]")))))
 (register-host-methods! "user-thread" (list (cons "toString" jthread-to-string)))
 
+;; The thread table keeps native delegates. Java callers see each Thread's
+;; public proxy so a call on currentThread can dispatch to its overrides.
+(proxy-attach-hook! "user-thread"
+  (lambda (base proxy) (vector-set! (jhost-state base) jthread-proxy-slot proxy)))
+
 ;; --- uncaught exceptions ---------------------------------------------------
 ;; A throw that ends a thread goes to that thread's handler if it has one, else
 ;; to the default handler (Thread/setDefaultUncaughtExceptionHandler), else it is
