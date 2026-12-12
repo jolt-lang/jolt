@@ -596,6 +596,8 @@
       (let ((ifc (jrdesc-ifc-of coll)))
         (cond ((and (not (vector-ref ifc 14)) (jrec-cl coll "assoc"))
                => (lambda (m) (jolt-invoke m coll k v)))
+              ;; Lookup on a deftype does not make it an Associative.
+              ((not (jrec-record? coll)) (%r-jolt-assoc1 coll k v))
               (else
                (let ((i (and (keyword? k) (jrec-field-index coll k))))
                  (if i
