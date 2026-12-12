@@ -1901,7 +1901,16 @@
 ;; tracing added (#1645). Consumers read the THROW-TIME snapshot
 ;; (jolt-throw-sitep), and the reporter still validates it against the callsite
 ;; table before splicing: code compiled untraced (the seed) restores nothing.
-(define (jolt-site! p) (set-virtual-register! jolt-vreg-site p))
+;; SYNTAX, not a procedure: every traced tail call runs it (naive fib 30 runs it
+;; 1.35M times), and as a top-level procedure each one paid a call through the
+;; variable for a ~1ns store. The literal 2 is jolt-vreg-site, as in
+;; jolt-site-kept above, so the expansion is the bare store. Only ever written in
+;; call position (the back end's sited-tail-call and the :throw case); code AOT-
+;; cached against the old procedure is in an older generation, since the runtime
+;; fingerprint hashes this file (loader.ss aot-source-fingerprint). The Gambit
+;; kernel keeps a procedure: its eval'd code cannot see unit macros (eval-fns.ss).
+(define-syntax jolt-site!
+  (syntax-rules () ((_ p) (set-virtual-register! 2 p))))
 ;; The snapshot a throw keeps: the innermost pair, else the outer pair wrapped as
 ;; an outer-site, which only the continuation walk unwraps and only as a gap
 ;; bridge: every other reader tests pair? and ignores it. The outer-site is

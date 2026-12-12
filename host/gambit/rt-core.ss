@@ -261,6 +261,9 @@
 ;; tail call whose chain is still running. Consumers read the THROW-TIME snapshot
 ;; (jolt-throw-sitep), and the reporter still validates it against the callsite
 ;; table before splicing: code compiled untraced (the seed) restores nothing.
+;; A procedure here, where rt.ss has syntax: code the Gambit boot evals at run
+;; time cannot see the unit's macros (eval-fns.ss), and the emitter writes this
+;; call into every traced tail site.
 (define (jolt-site! p) (set-virtual-register! jolt-vreg-site p))
 ;; A non-tail call moves the slot's pair to jolt-vreg-outer-site and clears the
 ;; slot while it runs (backend_scheme site-restore); a throw keeps the slot's
