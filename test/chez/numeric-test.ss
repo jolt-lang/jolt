@@ -182,6 +182,103 @@
 (let ((e (emitf "u" "(fn* ([^long a ^long b ^long c] (< a b c)))")))
   (ok "3-arg long < still expands to an and-chain" (has? e "(and (jolt-l< "))
   (ok "3-arg long < does NOT fold" (not (has? e "(jolt-l< (jolt-l< "))))
+;; UNHINTED < > <= >= (seq.ss define-n-cmp) test fixnum? first and compare with an
+;; inline fx op, then any number with the generic op, then the jolt-lt2 family.
+;; The emitted call is the macro; its expansion carries the fx compare.
+(let ((e (emitf "u" "(fn* ([n] (<= n 1)))")))
+  (ok "unhinted <= emits jolt-n<=" (has? e "(jolt-n<= "))
+  (ok "unhinted <= expands to an inline fx<=?"
+      (has? (format "~s" (expand (read (open-input-string e)))) "fx<=?")))
+;; every arm answers as the JVM does: [(< a b) (> a b) (<= a b) (>= a b)]
+(jolt-compile-eval "(def cmp4 (fn* ([a b] [(< a b) (> a b) (<= a b) (>= a b)])))" "u")
+(for-each
+  (lambda (c)
+    (ok (string-append "unhinted compare " (car c))
+        (jolt= (ev (string-append "(cmp4 " (car c) ")")) (ev (cadr c)))))
+  '(("1 2" "[true false true false]")
+    ("2 2" "[false false true true]")
+    ("-3 -7" "[false true false true]")
+    ;; Chez fixnum extremes, then the first bignums past them (still Longs on the JVM)
+    ("1152921504606846975 -1152921504606846976" "[false true false true]")
+    ("1152921504606846975 1152921504606846976" "[true false true false]")
+    ("-1152921504606846977 -1152921504606846976" "[true false true false]")
+    ("9223372036854775807 1267650600228229401496703205376N" "[true false true false]")
+    ("1267650600228229401496703205376N 1267650600228229401496703205376N" "[false false true true]")
+    ("1 1.0" "[false false true true]")
+    ("0.0 -0.0" "[false false true true]")
+    ("##NaN 1" "[false false false false]")
+    ("1 ##NaN" "[false false false false]")
+    ("##NaN ##NaN" "[false false false false]")
+    ("##Inf 9223372036854775807" "[false true false true]")
+    ("##-Inf -1267650600228229401496703205376N" "[true false true false]")
+    ("1/3 1/2" "[true false true false]")
+    ("1/2 0.5" "[false false true true]")
+    ("1.5M 2" "[true false true false]")
+    ("2.0M 2" "[false false true true]")
+    ("(float 1.5) 1.5" "[false false true true]")
+    ("(float 0.1) 0.1" "[false true false true]")
+    ("3 (float 2.5)" "[false true false true]")))
+;; the flonum arm (both operands doubles) answers as generic < does for every pair:
+;; NaN on either side is false for all four, -0.0 = 0.0, infinities are ordered.
+(ok "unhinted <= expands to an inline fl<=? arm"
+    (has? (format "~s" (expand (read (open-input-string (emitf "u" "(fn* ([x] (<= x 1.5)))"))))) "fl<=?"))
+(for-each
+  (lambda (c)
+    (ok (string-append "unhinted double compare " (car c))
+        (jolt= (ev (string-append "(cmp4 " (car c) ")")) (ev (cadr c)))))
+  '(("1.5 2.5" "[true false true false]")
+    ("2.5 2.5" "[false false true true]")
+    ("-1.5 -7.25" "[false true false true]")
+    ("##NaN 1.0" "[false false false false]")
+    ("1.0 ##NaN" "[false false false false]")
+    ("##NaN ##NaN" "[false false false false]")
+    ("##NaN ##Inf" "[false false false false]")
+    ("##-Inf ##NaN" "[false false false false]")
+    ("-0.0 0.0" "[false false true true]")
+    ("-0.0 -0.0" "[false false true true]")
+    ("0.0 0.0" "[false false true true]")
+    ("##Inf ##Inf" "[false false true true]")
+    ("##-Inf ##-Inf" "[false false true true]")
+    ("##-Inf ##Inf" "[true false true false]")
+    ("##Inf 1.7976931348623157E308" "[false true false true]")
+    ("##-Inf -1.7976931348623157E308" "[true false true false]")
+    ("4.9E-324 0.0" "[false true false true]")
+    ("2.5 3" "[true false true false]")
+    ("3 2.5" "[false true false true]")
+    ("3.0 3" "[false false true true]")
+    ("-0.0 0" "[false false true true]")
+    ("##NaN 0" "[false false false false]")
+    ("0 ##NaN" "[false false false false]")
+    ("(float 2.5) 2.5" "[false false true true]")))
+(ok "unhinted 3-arg compare chains stop at a NaN"
+    (jolt= (ev "(let [f (fn* ([a b c] [(< a b c) (<= a b c) (> c b a) (>= c b a)]))] (f 1.0 ##NaN 2.0))")
+           (ev "[false false false false]")))
+;; three-arg chains over the original operands, with a fixnum/bignum/double mix
+(ok "unhinted 3-arg compare chains"
+    (jolt= (ev "(let [f (fn* ([a b c] [(< a b c) (< a c b) (<= a a b) (> c b a) (>= b b c)]))] (f 1 2 1152921504606846976))")
+           (ev "[true false true true false]")))
+(ok "unhinted 3-arg compare chains over doubles"
+    (jolt= (ev "(let [f (fn* ([a b c] [(< a b c) (<= a b c) (> c b a)]))] (f -0.0 0.0 2.5))")
+           (ev "[false true false]")))
+;; non-numbers take the jolt-lt2 family's exceptions, in either position
+(for-each
+  (lambda (c)
+    (ok (string-append "unhinted compare throws " (car c))
+        (jolt= (ev (string-append "(let [f (fn* ([a b] " (car c) "))] (try (f " (cadr c) ") (catch "
+                                  (caddr c) " e :thrown)))"))
+               (keyword #f "thrown"))))
+  '(("(< a b)" "nil 1" "NullPointerException")
+    ("(> a b)" "1 nil" "NullPointerException")
+    ("(<= a b)" "nil 1.5" "NullPointerException")
+    ("(>= a b)" "2 nil" "NullPointerException")
+    ("(< a b)" "\"a\" 1" "ClassCastException")
+    ("(> a b)" "1 \"a\"" "ClassCastException")
+    ("(<= a b)" "\"a\" 1.5" "ClassCastException")
+    ("(>= a b)" "2 \"a\"" "ClassCastException")
+    ("(< a b)" "1.5 nil" "NullPointerException")
+    ("(> a b)" "nil 2.5" "NullPointerException")
+    ("(<= a b)" "1.5 \"a\"" "ClassCastException")
+    ("(>= a b)" "\"a\" 2.5" "ClassCastException")))
 ;; runtime: values, left-associativity, and per-step overflow checking
 (ok "3-arg long + runtime: 1+2+3 = 6"
     (= 6 (jnum->exact (ev "((fn* ([^long a ^long b ^long c] (+ a b c))) 1 2 3)"))))

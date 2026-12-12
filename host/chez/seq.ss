@@ -1534,21 +1534,35 @@
     ((_ a) (jolt-div a))
     ((_ a b) (jolt-div2 a b))
     ((_ a b c ...) (jolt-n-div (jolt-div2 a b) c ...))))
+;; Comparisons test fixnum? first, like jolt-n+ / jolt-n-: the fixnum arm is an inline
+;; fx compare, where number? plus generic < left Chez a second type dispatch inside <.
+;; Two flonums take an inline fl compare next, so a double does not pay the failed
+;; fixnum? test on top of generic <. fl<? and friends answer as < does for every pair
+;; of doubles (NaN on either side false, -0.0 = 0.0, infinities ordered); a Float is
+;; a jfloat record, not a flonum, and still goes to jolt-lt2.
 (define-syntax define-n-cmp
   (syntax-rules ()
-    ((_ name op op2)
+    ((_ name fxop flop op op2)
      (sa-define-sourced-syntax name
        (syntax-rules ()
          ((_) (op2))
          ((_ a) (begin a #t))
          ((_ ea eb) (let ((a ea) (b eb))
-                      (if (and (number? a) (number? b)) (op a b) (op2 a b))))
+                      (cond ((fixnum? a)
+                             (cond ((fixnum? b) (fxop a b))
+                                   ((number? b) (op a b))
+                                   (else (op2 a b))))
+                            ((number? a)
+                             (cond ((and (flonum? a) (flonum? b)) (flop a b))
+                                   ((number? b) (op a b))
+                                   (else (op2 a b))))
+                            (else (op2 a b)))))
          ((_ ea eb c (... ...)) (let ((a ea) (b eb))
                                   (and (name a b) (name b c (... ...))))))))))
-(define-n-cmp jolt-n<  <  jolt-lt2)
-(define-n-cmp jolt-n>  >  jolt-gt2)
-(define-n-cmp jolt-n<= <= jolt-le2)
-(define-n-cmp jolt-n>= >= jolt-ge2)
+(define-n-cmp jolt-n<  fx<?  fl<?  <  jolt-lt2)
+(define-n-cmp jolt-n>  fx>?  fl>?  >  jolt-gt2)
+(define-n-cmp jolt-n<= fx<=? fl<=? <= jolt-le2)
+(define-n-cmp jolt-n>= fx>=? fl>=? >= jolt-ge2)
 (sa-define-sourced-syntax jolt-n-min
   (syntax-rules ()
     ((_) (jolt-min))
