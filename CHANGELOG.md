@@ -131,6 +131,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (~16x), `(hash u)` 487.0 → 122.9 ns/op (~4.0x). State-image format 18 reads
   legacy `chez-juuid-v1` records from format 2–17 images transparently.
 
+- **Native bytevector accessors for `ByteBuffer` and zero-allocation
+  `Double`/`Float` raw-bit casts.** `java.nio.ByteBuffer` (`getLong`/`putLong`,
+  `getDouble`/`putDouble`, `getFloat`/`putFloat`, `getInt`/`putInt`,
+  `getShort`/`putShort`, `getChar`/`putChar`) and its typed buffer views now
+  read and write backing bytevectors directly through Chez's native endian-aware
+  `bytevector-*` accessors instead of byte-by-byte bignum loops, with NaN
+  payloads, `-0.0`, infinities, unaligned offsets and signaling float NaNs
+  preserved identically to the JVM. `sa-flonum->bits` / `sa-flonum->s64` read
+  the 64-bit payload straight from the flonum, and `sa-bits->flonum`,
+  `sa-s64->flonum`, `sa-flonum->f32-bits` and `sa-f32-bits->flonum` reuse a
+  per-thread 8-byte scratch buffer instead of allocating per call.
+  Micro-benchmarks (200k ops, median of 7): `ByteBuffer` `getLong` 61.0 → 21.2
+  ns/op (~2.9x), `putLong` 63.7 → 18.2 ns/op (~3.5x), `getDouble` 67.3 → 21.4
+  ns/op (~3.1x), `putDouble` 94.6 → 26.3 ns/op (~3.6x),
+  `Double/doubleToRawLongBits` 46.6 → 16.9 ns/op (~2.8x),
+  `Double/longBitsToDouble` 53.4 → 27.3 ns/op (~2.0x),
+  `Float/floatToRawIntBits` 148.4 → 11.9 ns/op (~12.5x),
+  `Float/intBitsToFloat` 79.2 → 13.5 ns/op (~5.9x); `jolt-fressian`
+  `encode-double-arr-1000` 100.4 → 30.8 µs/op (~3.3x) and
+  `decode-double-arr-1000` 74.4 → 28.3 µs/op (~2.6x).
+
 - **Sentinel-exception backtracking is about 4x faster.** A `try` whose catch
   only tests `(identical? e SENTINEL)` and rethrows otherwise, the pattern
   `core.match` uses to backtrack, now compiles a `(throw SENTINEL)` written in

@@ -278,6 +278,13 @@
 ;; 64-bit integer and back; the high-word pair is the upper 32 bits of it.
 (define (sa-flonum->bits x) (##flonum->ieee754-64 x))
 (define (sa-bits->flonum b) (##ieee754-64->flonum b))
+(define (sa-flonum->s64 x)
+  (let ((u (##flonum->ieee754-64 x)))
+    (if (>= u 9223372036854775808) (- u 18446744073709551616) u)))
+(define (sa-s64->flonum s)
+  (##ieee754-64->flonum (if (< s 0) (+ s 18446744073709551616) s)))
+(define (sa-flonum->f32-bits x) (##flonum->ieee754-32 x))
+(define (sa-f32-bits->flonum b) (##ieee754-32->flonum b))
 (define (sa-flonum-hi32 x) (quotient (##flonum->ieee754-64 x) 4294967296))
 (define (sa-flonum-lo32 x) (remainder (##flonum->ieee754-64 x) 4294967296))
 ;; (sa-bignum-s64? x): whether a bignum lies in signed 64 bits, [-2^63, 2^63).
@@ -807,6 +814,59 @@
   (syntax-rules () ((_ bv at) (##ieee754-64->flonum (sa-g-bv-uint bv at 8)))))
 (define-syntax sa-ubytevector-ieee-double-native-set!
   (syntax-rules () ((_ bv at x) (sa-g-bv-uint-set! bv at 8 (##flonum->ieee754-64 x)))))
+(define (sa-g-bv-uint-ord bv at width ord)
+  (if (eq? ord 'big)
+      (let loop ((k 0) (acc 0))
+        (if (= k width) acc (loop (+ k 1) (+ (* acc 256) (u8vector-ref bv (+ at k))))))
+      (let loop ((k (- width 1)) (acc 0))
+        (if (< k 0) acc (loop (- k 1) (+ (* acc 256) (u8vector-ref bv (+ at k))))))))
+(define (sa-g-bv-uint-ord-set! bv at width ord n)
+  (if (eq? ord 'big)
+      (let loop ((k (- width 1)) (n n))
+        (when (>= k 0)
+          (u8vector-set! bv (+ at k) (bitwise-and n 255))
+          (loop (- k 1) (arithmetic-shift n -8))))
+      (let loop ((k 0) (n n))
+        (when (< k width)
+          (u8vector-set! bv (+ at k) (bitwise-and n 255))
+          (loop (+ k 1) (arithmetic-shift n -8))))))
+(define-syntax sa-ubytevector-u16-ref
+  (syntax-rules () ((_ bv at ord) (sa-g-bv-uint-ord bv at 2 ord))))
+(define-syntax sa-ubytevector-s16-ref
+  (syntax-rules ()
+    ((_ bv at ord)
+     (let ((u (sa-g-bv-uint-ord bv at 2 ord)))
+       (if (< u 32768) u (- u 65536))))))
+(define-syntax sa-ubytevector-u16-set!
+  (syntax-rules () ((_ bv at v ord) (sa-g-bv-uint-ord-set! bv at 2 ord v))))
+(define-syntax sa-ubytevector-u32-ref
+  (syntax-rules () ((_ bv at ord) (sa-g-bv-uint-ord bv at 4 ord))))
+(define-syntax sa-ubytevector-s32-ref
+  (syntax-rules ()
+    ((_ bv at ord)
+     (let ((u (sa-g-bv-uint-ord bv at 4 ord)))
+       (if (< u 2147483648) u (- u 4294967296))))))
+(define-syntax sa-ubytevector-u32-set!
+  (syntax-rules () ((_ bv at v ord) (sa-g-bv-uint-ord-set! bv at 4 ord v))))
+(define-syntax sa-ubytevector-u64-ref
+  (syntax-rules () ((_ bv at ord) (sa-g-bv-uint-ord bv at 8 ord))))
+(define-syntax sa-ubytevector-s64-ref
+  (syntax-rules ()
+    ((_ bv at ord)
+     (let ((u (sa-g-bv-uint-ord bv at 8 ord)))
+       (if (< u 9223372036854775808) u (- u 18446744073709551616))))))
+(define-syntax sa-ubytevector-u64-set!
+  (syntax-rules () ((_ bv at v ord) (sa-g-bv-uint-ord-set! bv at 8 ord v))))
+(define-syntax sa-ubytevector-s64-set!
+  (syntax-rules () ((_ bv at v ord) (sa-g-bv-uint-ord-set! bv at 8 ord v))))
+(define-syntax sa-ubytevector-ieee-single-ref
+  (syntax-rules () ((_ bv at ord) (##ieee754-32->flonum (sa-g-bv-uint-ord bv at 4 ord)))))
+(define-syntax sa-ubytevector-ieee-single-set!
+  (syntax-rules () ((_ bv at x ord) (sa-g-bv-uint-ord-set! bv at 4 ord (##flonum->ieee754-32 x)))))
+(define-syntax sa-ubytevector-ieee-double-ref
+  (syntax-rules () ((_ bv at ord) (##ieee754-64->flonum (sa-g-bv-uint-ord bv at 8 ord)))))
+(define-syntax sa-ubytevector-ieee-double-set!
+  (syntax-rules () ((_ bv at x ord) (sa-g-bv-uint-ord-set! bv at 8 ord (##flonum->ieee754-64 x)))))
 ;; gambit's vector-copy! / string-copy! have the R7RS shape already
 (define (sa-vector-copy-range! to at from start end)
   (vector-copy! to at from start end))
