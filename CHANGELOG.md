@@ -171,6 +171,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `nth`'s array arm instead of through three more calls; a 115-byte scan
   without a `^bytes` hint went from ~2.1x the hinted scan to ~1.25x (#2177).
 
+- **An `if` on `zero?`, `pos?`, `neg?` or a two-argument `=` skips the
+  truthiness test.** Those calls compile to inline forms on Chez, and the
+  check that lets a test answering a real boolean skip `jolt-truthy?` didn't
+  know the inline names, so every such `if` paid for the extra call. A count-down loop on `(zero? j)` went from about 16 to 10 ms over ten
+  million steps, and one on `(= j 0)` from 36 to 32.
+
 - **A first run loads as fast as one with the cache off.** On an AOT cache
   miss, emitting each form's Scheme for the cache took longer than analysing
   and running it, and that Scheme only serves later runs. A namespace's first
