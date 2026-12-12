@@ -10,6 +10,10 @@
 ;; Shared by run-unit.ss and run-documented.ss. run-corpus.ss keeps its own,
 ;; narrower copy: it deliberately does not roll back the loader dedup.
 ;; --- per-case isolation (snapshot the world after setup, restore each case) -------
+;; The lazy host files first (lazy-shims.ss): one a row loads would otherwise have
+;; its vars pruned as that row's own, and stay marked loaded with them gone.
+;; Laziness itself is `make lazyshims`'s question, not this one's.
+(lazy-shims-load-all!)
 (define zj-base (let ((h (make-hashtable string-hash string=?)))
   (vector-for-each (lambda (k) (hashtable-set! h k #t)) (hashtable-keys var-table)) h))
 (define zj-roots '())
