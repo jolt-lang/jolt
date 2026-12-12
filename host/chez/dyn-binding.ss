@@ -91,6 +91,41 @@
   (let ((outer (dyn-binding-stack)))
     (jolt-wind* (lambda () #f) (dyn-push-frame! pairs) thunk (dyn-binding-stack outer))))
 
+;; A binding frame is an opaque stack snapshot. Its bindings retain their
+;; original owners and mutable cells, like Clojure's Var frames. This is for
+;; embedders that switch suspended computations on a host thread.
+(define (jolt-reset-thread-binding-frame! frames)
+  (unless (or (null? frames) (and (pair? frames) (dyn-frame? (car frames))))
+    (throw-jvm 'ClassCastException "Expected a thread binding frame"))
+  (dyn-binding-stack frames)
+  jolt-nil)
+
+(define (jolt-capture-binding-frame-without v)
+  ;; Keep only the visible binding of each other var, along with its owner.
+  ;; Copy frame spines, never the mutable (var . value) binding cells. Start
+  ;; with empty lookup caches, which might otherwise reference excluded cells.
+  (if (not (dyn-find-binding v))
+      (dyn-binding-stack)
+      (let ((seen (make-eq-hashtable)))
+        (hashtable-set! seen v #t)
+        (let loop ((frames (dyn-binding-stack)))
+          (if (null? frames)
+              '()
+              (let* ((frame (car frames))
+                     (bindings
+                       (filter (lambda (binding)
+                                 (let ((cell (car binding)))
+                                   (and (not (hashtable-contains? seen cell))
+                                        (begin (hashtable-set! seen cell #t) #t))))
+                               (dyn-frame-alist frame)))
+                     (rest (loop (cdr frames))))
+                (if (null? bindings)
+                    rest
+                    (cons (make-dyn-frame (dyn-frame-owner frame) bindings dyn-cache-empty)
+                          rest))))))))
+
+(def-var! "jolt.host" "capture-binding-frame-without" jolt-capture-binding-frame-without)
+
 ;; --- reading a var -----------------------------------------------------------
 ;; THE GATE, and why every read below opens with it.
 ;;
