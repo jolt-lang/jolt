@@ -2115,6 +2115,8 @@
 ;; Each reference class has its own tag (class-hierarchy.ss maps the tag to the
 ;; class), sharing one method table: the two differ only in the class they
 ;; report, and a WeakReference used to report as a SoftReference.
+(register-class-statics! "java.lang.ref.Reference"
+  (list (cons "reachabilityFence" (lambda (obj) (keep-live obj) jolt-nil))))
 (define (make-reference tag v rest)
   (let* ((rq (if (pair? rest) (car rest) jolt-nil))
          (ref (make-jhost tag (vector (weak-cons v #f) rq #f))))
@@ -3929,7 +3931,9 @@
 ;; splits the namespace); Keyword.intern is `keyword`; Keyword.find answers only
 ;; a keyword the intern table already holds, nil otherwise, as on the JVM.
 (register-class-statics! "clojure.lang.Var"
-  (list (cons "find" (lambda (sym) (jolt-find-var sym)))
+  (list (cons "getThreadBindingFrame" (lambda () (dyn-binding-stack)))
+        (cons "resetThreadBindingFrame" jolt-reset-thread-binding-frame!)
+        (cons "find" (lambda (sym) (jolt-find-var sym)))
         ;; Var.intern is NOT clojure.core/intern: the two-argument overload takes a
         ;; symbol and findOrCreates the namespace, where clojure.core/intern raises
         ;; on a missing one; and only the Namespace overload takes a root, so a
