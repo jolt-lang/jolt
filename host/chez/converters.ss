@@ -264,8 +264,9 @@
            ((eq? (pvec-meta coll) jolt-nil) coll)
            (else (coll-with-meta coll jolt-nil))))
     ((string? coll) (make-pvec (list->vector (string->list coll))))
-    ;; make-pvec keeps a short vector as its tail. Copy it so aset cannot
-    ;; change the result. For longer arrays pv-build-trie copies every chunk.
+    ;; JVM vec can share a short Object[] as its tail. Keep jolt's snapshot
+    ;; semantics by copying before make-pvec retains that tail. For longer
+    ;; arrays pv-build-trie already copies every chunk.
     ((ref-array-backing coll)
      => (lambda (v)
           (make-pvec (if (fx<=? (vector-length v) pv-width) (sa-vector-copy v) v))))
