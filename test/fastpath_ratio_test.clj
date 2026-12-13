@@ -406,9 +406,6 @@
 
 (def ^:private failures (atom []))
 
-;; Termux on Android, where the bionic CI shards run
-(def ^:private bionic? (boolean (or (System/getenv "TERMUX_VERSION") (System/getenv "ANDROID_ROOT"))))
-
 (defn- judge!
   "Measure SLOW-ARM against FAST-ARM and record a failure when the ratio exceeds
    CEILING. Over the ceiling it samples both arms again, up to twice, and judges
@@ -1003,29 +1000,31 @@
   (let [al (java.util.ArrayList. (range 64))
         hs (java.util.HashSet. (range 64))
         hm (java.util.HashMap. (zipmap (range 64) (range 64)))]
-    ;; Ceilings at 1.2x the highest x86 CI reading (2026-11: 3.52, 2.87, 3.83).
+    ;; Ceilings at 1.2x the highest CI reading (#2276). GitHub's x86 pool mixes
+    ;; CPUs, and the reading follows the machine: a Xeon 8370C or an EPYC
+    ;; 9V74/9V45 reads 3.50-3.87 / 3.22-3.30 / 3.76-3.87, an EPYC 7763 up to
+    ;; 4.47 / 4.01 / 4.69, steady across every resample and a fresh process.
+    ;; The bionic runners read in two levels, 3.86 / 3.13 / 3.72 and 4.40 /
+    ;; 3.62 / 4.56, for the same reason, so one ceiling covers both.
+    ;;
     ;; With the tag predicates unmemoized (define-jhost-tag-pred, the 0.8.24
     ;; slowdown) a Xeon 6975P-C read arraylist-count 4.7-5.5 and hashmap-count
-    ;; 5.4-5.7, over these; hashset-count read 2.7-3.0 and contains? on a
-    ;; HashMap 1.7, both inside main's own spread, so hashmap-contains is no
-    ;; longer a row and the memo is checked directly (tag-pred-memo below).
-    ;;
-    ;; The bionic runners read these higher and in two levels: 3.86 / 3.13 /
-    ;; 3.72 on some runs and 4.40 / 3.62 / 4.56 on others, the higher level
-    ;; holding across every resample and a fresh process, so it is the
-    ;; machine, not interference. On bionic the ceilings are 1.2x those.
+    ;; 5.4-5.7, which these ceilings catch only at the top; hashset-count read
+    ;; 2.7-3.0 and contains? on a HashMap 1.7, both inside main's own spread, so
+    ;; hashmap-contains is no longer a row. The memo is checked directly
+    ;; (tag-pred-memo below), which no CPU moves.
     (judge! "arraylist-count"
             #(dotimes [_ 200000] (.size al))
             #(dotimes [_ 200000] (count al))
-            (if bionic? 5.3 4.3))
+            5.4)
     (judge! "hashset-count"
             #(dotimes [_ 200000] (.size hs))
             #(dotimes [_ 200000] (count hs))
-            (if bionic? 4.4 3.5))
+            4.8)
     (judge! "hashmap-count"
             #(dotimes [_ 200000] (.size hm))
             #(dotimes [_ 200000] (count hm))
-            (if bionic? 5.5 4.6))
+            5.6)
     ;; The memo answers by the tag OBJECT, so a host object whose tag string is
     ;; changed after a first question keeps its first answer; an unmemoized
     ;; predicate re-reads the string and changes its answer.

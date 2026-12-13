@@ -649,7 +649,9 @@
          (else #f))))
 
 (define (na-from-seq x kind)
-  (make-jolt-array (or (na-from-indexed x kind)
+  ;; pvec-v returns a fresh flat copy, including for tail-only vectors.
+  (make-jolt-array (or (and (eq? kind 'object) (pvec? x) (pvec-v x))
+                       (na-from-indexed x kind)
                        (na-list->backing (seq->list (jolt-seq x)) kind))
                    kind))
 
@@ -914,8 +916,8 @@
   (if (and (jolt-array? coll) (na-ref-kind? (jolt-array-kind coll)))
       coll
       (na-from-seq coll 'object)))
-;; sort and sort-by order a reference array in place (natives-seq.ss).
-(set! sort-array-backing
+;; vec copies from this backing, sort and sort-by write back to it.
+(set! ref-array-backing
   (lambda (coll)
     (and (jolt-array? coll) (na-ref-kind? (jolt-array-kind coll))
          (let ((v (jolt-array-vec coll))) (and (vector? v) v)))))
@@ -1659,12 +1661,10 @@
 ;; irrelevant to consumers, which only iterate the keys).
 (define (keyword-intern-table-map)
   (let ((acc '()))
-    (let-values (((ks vs) (hashtable-entries keyword-table-bare)))
-      (vector-for-each (lambda (name kw) (set! acc (cons (jolt-symbol #f name) (cons kw acc)))) ks vs))
-    (let-values (((ks vs) (hashtable-entries keyword-table)))
-      (vector-for-each
-        (lambda (nk kw) (set! acc (cons (jolt-symbol (keyword-t-ns kw) (keyword-t-name kw)) (cons kw acc))))
-        ks vs))
+    (for-each
+      (lambda (kw)
+        (set! acc (cons (jolt-symbol (keyword-t-ns kw) (keyword-t-name kw)) (cons kw acc))))
+      (keyword-intern-entries))
     (apply jolt-hash-map acc)))
 ;; clojure.lang.Keyword.table — compliment's keyword source reads it reflectively.
 (register-static-field! "clojure.lang.Keyword" "table" keyword-intern-table-map)

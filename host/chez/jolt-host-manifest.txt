@@ -361,6 +361,7 @@ term-size
 term-write!
 thread-id
 throwable
+tierup-count
 timer-at!
 timer-cancel!
 transient-associative?

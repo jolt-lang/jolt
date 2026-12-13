@@ -465,7 +465,11 @@
 ;; literal named off it took the registry name of one already loaded, and the
 ;; next lookup of that name found this source instead of its own.
 (define spec-compile-count 0)
+;; a recompile can start under another form's compile (a sampled protocol call in
+;; a macro helper), so it gets compile state of its own (compile-eval.ss, #2193)
 (define (spec-compile-owner owner o)
+  (ce-with-fresh-emit-state (lambda () (spec-compile-owner/fresh owner o))))
+(define (spec-compile-owner/fresh owner o)
   (let ((reg (spec-owner-reg owner)))
     (if (not reg)
         (begin (spec-log "~a: no closed registered source" owner) #f)
