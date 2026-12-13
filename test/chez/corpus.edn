@@ -4085,6 +4085,9 @@
   {:suite "reader / anonymous fn #()" :label "%2 + rest" :expected "[3]" :actual "(#(do %2 %&) 1 2 3)" :portability :common}
   {:suite "reader / anonymous fn #()" :label "%2 only (placeholder p1)" :expected "20" :actual "(#(* %2 2) 1 10)" :portability :common}
   {:suite "reader / anonymous fn #()" :label "% and %1 same" :expected "10" :actual "(#(+ % %1) 5)" :portability :common}
+  {:suite "reader / anonymous fn #()" :label "a % in metadata is a parameter" :expected "{:k 5}" :actual "(meta (#(identity ^{:k %} []) 5))" :portability :common}
+  {:suite "reader / anonymous fn #()" :label "a discarded %& still takes the rest" :expected "[1]" :actual "(#(vector %1 #_%&) 1 2 3)" :portability :common}
+  {:suite "reader / anonymous fn #()" :label "a % in a preserved #? is a parameter" :expected "1" :actual "(count (second (read-string {:read-cond :preserve} \"#(#?(:clj (f %)))\")))" :portability :common}
   {:suite "reader / var-quote #'" :label "var-quote = var" :expected "true" :actual "(= (var str) #'str)" :portability :common}
   {:suite "reader / var-quote #'" :label "is a var" :expected "true" :actual "(var? #'str)" :portability :common}
   {:suite "reader / var-quote #'" :label "deref var-quote" :expected "5" :actual "(do (def w 5) (deref #'w))" :portability :common}
