@@ -51,8 +51,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   existing libc probe when no tzfile is available. On Android, where bionic
   keeps every zone in one bundled `tzdata` file rather than a file per zone,
   zones are read out of that bundle (the tzdata module's copy, then the system
-  image's). A zone is read once per process, so a tzdata update installed
-  while it runs is seen after a restart, as libc does with `TZ` unchanged.
+  image's). Each parsed zone is cached once per process, and `TZDIR` is read
+  once at startup and fixed for TZif lookups (using that directory exclusively
+  when set and non-empty, or `/usr/share/zoneinfo` and bionic's bundles when
+  unset or empty), so mid-process `TZDIR` changes and tzdata updates do not
+  affect zones served by the TZif reader until restart, as libc does with `TZ`
+  unchanged. Two paths still read the live environment: on uncached bundle
+  misses (when startup `TZDIR` is unset or empty and `/usr/share/zoneinfo`
+  lacks the zone), `ANDROID_TZDATA_ROOT` and `ANDROID_ROOT` are read live
+  while already-cached bundle zones keep their cached entries; and lookups
+  that fall back to the libc probe (zones absent from the startup TZif source,
+  leap-second or malformed files, unparseable POSIX footers, and POSIX `TZ`
+  strings) follow libc's own live `TZDIR` handling (e.g. glibc honours
+  mid-process `TZDIR` changes there).
 
 - **The browser bundle boots faster.** Gambit's JavaScript backend scans every
   key on a lookup into any table whose test isn't `eq?`, so interning the
@@ -130,6 +141,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   round-trip 1224.0 → 252.3 ns/op (~4.9x), `(compare u1 u2)` 897.0 → 55.7 ns/op
   (~16x), `(hash u)` 487.0 → 122.9 ns/op (~4.0x). State-image format 18 reads
   legacy `chez-juuid-v1` records from format 2–17 images transparently.
+
+- **UUID, `java.util.Date`, and `java.sql.Timestamp` instance methods hit the
+  record call-site cache.** Registered `juuid`, `jinst`, and `jts` with
+  `register-record-method-resolver!` (`host/chez/java/io.ss`,
+  `host/chez/java/inst-time.ss`) so repeated `.method` calls resolve directly
+  from the per-site cache instead of walking `method-dispatch-arms` on every
+  invocation. Micro-benchmarks (1M calls, median of 5): `UUID.getMostSignificantBits`
+  118.9 → 24.2 ns (~4.9x), `UUID.getLeastSignificantBits` 126.0 → 23.7 ns
+  (~5.3x), `UUID.toString` 238.0 → 10.2 ns (~23x), `UUID.hashCode` 150.9 →
+  41.9 ns (~3.6x), `UUID.equals` 378.3 → 17.1 ns (~22x), `Date.getTime` 93.1 →
+  8.1 ns (~11.5x), `Date.equals` 195.8 → 9.5 ns (~21x), `Date.before`/`after`
+  161 → 10.0 ns (~16x), `Timestamp.getNanos` 136.9 → 14.3 ns (~9.6x);
+  `jolt-fressian` `encode-event` drops from 6.68 to 5.51 µs/op (-17.5%) and
+  `encode-bulk-100` from 397.11 to 298.92 µs/op (-24.7%).
 
 - **Sentinel-exception backtracking is about 4x faster.** A `try` whose catch
   only tests `(identical? e SENTINEL)` and rethrows otherwise, the pattern
@@ -245,6 +270,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`jolt path` and `-Spath` print a classpath Windows can split, and
+  `-Scp` reads one.** Roots were joined with `:` on every platform, while
+  `java.class.path` in the same process used `;` on Windows. There every
+  drive-absolute root (`C:\...`) holds a `:`, so a program splitting the
+  printed classpath cut each root in two, and `-Scp "$(jolt -Spath)"` ran
+  against `C` and the rest of each path. Both now use the platform's path
+  separator, `;` on Windows and `:` elsewhere, as the clj CLI does.
 - **`extend-protocol` and `extend-type` extend the record a bare name means,
   not a host class with the same simple name.** A namespace that defines or
   imports its own `Pattern`, `Date` or `Matcher` and extends a protocol to it
@@ -261,6 +293,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the new var when Tier-0 recompiles it hot. The same holds across `remove-ns`.
   A `refer-clojure` that runs after a `:require` maps clojure.core's names
   back over the referred ones, as on the JVM.
+- **A `^long` or `^double` param no longer breaks a loop that Tier-0 moves to
+  compiled code.** When the param's last use was the loop's init, as in
+  `(defn f [^long start] (loop [i start] ...))`, the move cast the param's
+  cleared frame slot with `(long start)` and threw `ClassCastException` once
+  the loop got hot. That happened at the same call every run, a few hundred
+  calls in. The move now re-hints only the outer locals the loop names.
+- **Syntax-quote reads names as the JVM does (#2237).** A name with a `.`
+  past its first character stays as written, so `` `foo.bar `` isn't
+  qualified to the current namespace and `` `s/String. `` keeps its alias. A
+  class outside `java.lang` isn't resolved without an import: `` `File ``
+  reads as `user/File` and `` `Locale/getDefault `` as written. `read-string`
+  also keeps a form's own metadata through syntax-quote, so
+  `` `(^:once fn* []) `` holds the `^:once`, and it quotes `true`, `false` and
+  `nil` in a list template as the JVM's reader does.
+
 - **`:refer :all` and `use` copy the target's public vars when they run.**
   A var the target namespace defines afterwards is no longer referred, as on
   the JVM.
@@ -396,6 +443,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   syntax-quotes and resolves as on the JVM, in code, through `resolve` and as a
   hint. The fully munged spelling jolt printed before still reads back.
 
+- **`#Class[args]` calls any class's constructor, and a record literal takes
+  only keyword keys (#2239).** `#java.util.Date[0]` reads as a Date, where
+  jolt looked for a `java.util/->Date` fn and threw. `#user.R{"a" 1}` throws
+  `Unreadable defrecord form` instead of reading `"a"` as an extra key.
+
 - **`Throwable.setStackTrace` exists.** `getStackTrace` returns the elements
   that were set, including after a rethrow, and a nil array throws
   `NullPointerException`. slingshot's `throw+` calls it on every throw of a
@@ -447,6 +499,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   first, so over ten million calls the var went from about 92 to 74 ms and a
   value such as `(filter zero? xs)` from about 70 to 60.
 
+- **`#()` counts a `%` wherever the reader meets one (#2238).** A `%` in
+  metadata, as in `#(identity ^{:k %} [])`, one in a form `#_` discards, and
+  one inside a `#?` that `:read-cond :preserve` keeps each name a parameter
+  now, as on the JVM. So `#(vector %1 #_%&)` takes any number of arguments,
+  where it threw on more than one.
+
 - **Four small differences from the JVM are gone.** `nth` on a `Matcher`
   reads its last match's groups, as `.group` does. The `partition-all`
   transducer takes a double `n` as its long value and refuses a negative one
@@ -495,11 +553,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   digit 23 from base 24 up, and it now stays part of the number there. Below
   base 24, `2r1010N` still reads as 10.
 
+- **Eight number and token spellings read as on the JVM (#2236).** A number
+  now ends at any macro character, so `1#` reads as `1` and `[1%]` as
+  `[1 %]`. `0x1F.`, `08N`, `0_x52` and a radix literal whose base isn't
+  `[1-9][0-9]?`, such as `010r10` or `1e1r1`, are invalid numbers where jolt
+  read a value. A character literal reads a whole token, so `\12` and `\a-b`
+  throw `Unsupported character` instead of reading as two forms. `:a/1` is an
+  invalid token, while the symbol `a/1` still reads, as Clojure 1.12's array
+  class syntax lets it.
+
 - **An `#inst` offset can follow a date with no time.** `#inst
   "2020-01-01-05:00"`, `#inst "2020-01-01Z"` and `#inst "2020Z"` threw
   `Unrecognized date/time syntax`, because jolt read an offset only after a
   time. They now read as `clojure.instant` reads them, including `#inst
   "2020-05:00"`, which is 2020 at offset -05:00 and not May.
+
+- **`default-data-readers` and `*file*` agree with the reader (#2240).**
+  `((default-data-readers 'inst) "2020-02-30")` throws, as
+  `#inst "2020-02-30"` does, instead of rolling the date into March. A `def`
+  that `eval` compiles under a rebound `*file*` while a file loads takes its
+  `:file` from the binding.
 
 ## [0.8.34] - 2026-12-06
 

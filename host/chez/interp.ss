@@ -2131,11 +2131,29 @@
 ;; OUTER are the locals in scope at the loop: one with a numeric or array kind
 ;; in REENV (a ^long/^double param, a ^doubles/… param or let local, analyzer
 ;; :nkinds / :akinds) is bound again around the loop as that kind, (long x) or
-;; ^doubles x, since the maker passes it in as a plain local.
+;; ^doubles x, since the maker passes it in as a plain local. Only a local the
+;; loop's source names is bound again: one past its last use has a cleared
+;; frame slot (t0-osr-run passes it through as is), and (long x) of that throws.
+;; Leaving one out only drops its hint, since the maker passes it in anyway.
 (define t0-kw-nkinds (keyword #f "nkinds"))
 (define t0-kw-akinds (keyword #f "akinds"))
 (define t0-kw-tag (keyword #f "tag"))
-(define (t0-osr-outer-binds reenv outer)
+(define (t0-form-names? form nm)
+  (let walk ((x form))
+    (cond
+      ((symbol-t? x)
+       (let ((ns (symbol-t-ns x)))
+         (and (or (not ns) (jolt-nil? ns)) (string=? (symbol-t-name x) nm))))
+      ((cseq? x)
+       (let ((items (seq->list x)))
+         (and (pair? items)
+              ;; a quoted symbol names no local
+              (not (let ((h (car items)))
+                     (and (symbol-t? h) (string=? (symbol-t-name h) "quote"))))
+              (exists walk items))))
+      ((or (pvec? x) (pmap? x) (pset? x)) (exists walk (seq->list x)))
+      (else #f))))
+(define (t0-osr-outer-binds form reenv outer)
   (let ((nk (t0-ir-get reenv t0-kw-nkinds))
         (ak (t0-ir-get reenv t0-kw-akinds)))
     (fold-right
@@ -2144,6 +2162,7 @@
              (a (and (pmap? ak) (jolt-get ak nm #f)))
              (v (jolt-symbol #f nm)))
          (cond
+           ((not (t0-form-names? form nm)) acc)
            ((keyword-t? a)
             (cons* (jolt-with-meta (jolt-symbol #f nm)
                                    (jolt-hash-map t0-kw-tag (jolt-symbol #f (keyword-t-name a))))
@@ -2154,7 +2173,7 @@
      '() outer)))
 (define t0-sym-let* (jolt-symbol #f "let*"))
 (define (t0-osr-wrap-outer form reenv outer)
-  (let ((bs (t0-osr-outer-binds reenv outer)))
+  (let ((bs (t0-osr-outer-binds form reenv outer)))
     (if (null? bs) form (jolt-list t0-sym-let* (apply jolt-vector bs) form))))
 (define (t0-osr-source form kinds)
   (let* ((items (seq->list form))

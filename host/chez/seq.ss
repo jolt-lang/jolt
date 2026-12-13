@@ -1056,7 +1056,9 @@
   ;; nil. seq-more on a lazy seq (e.g. map's) forces to jolt-empty-list, which is
   ;; truthy — returning it raw made (next 1-elem-lazy-seq) non-nil, so butlast and
   ;; other (if (next s) ...) loops over a lazy seq ran one step too far.
-  (let ((s (jolt-seq x))) (if (jolt-nil? s) jolt-nil (jolt-seq (seq-more s)))))
+  ;; A vector's first cell would be allocated only to force and discard it.
+  (if (pvec? x) (vec->seq x 1)
+      (let ((s (jolt-seq x))) (if (jolt-nil? s) jolt-nil (jolt-seq (seq-more s))))))
 ;; EVERY cell of a list is a list cell, not just its head. PersistentList._rest is
 ;; itself a PersistentList on the JVM, so (rest '(1 2)) is a PersistentList and
 ;; (list? (rest '(1 2))) is true there; marking only the head made both answers
@@ -3165,10 +3167,15 @@
     (if (null? fixed) t (append fixed t))))
 ;; A procedure called with every argument, arity-checked as jolt-invoke does.
 (define (apply-proc-eager f fixed tail)
-  (let* ((args (apply-arg-list fixed tail)) (n (length args)))
-    (unless (fxlogbit? n (procedure-arity-mask f))
-      (jolt-proc-arity-error f n))
-    (apply f args)))
+  ;; Two arguments in a reference array are common for query predicates.
+  ;; Keep the arity check but skip the ArraySeq and argument list.
+  (let ((a (and (null? fixed) (ref-array-backing tail))))
+    (if (and a (fx=? (vector-length a) 2))
+        (jolt-invoke f (vector-ref a 0) (vector-ref a 1))
+        (let* ((args (apply-arg-list fixed tail)) (n (length args)))
+          (unless (fxlogbit? n (procedure-arity-mask f))
+            (jolt-proc-arity-error f n))
+          (apply f args)))))
 (define (jolt-apply* f fixed tail)
   (let ((v (and (procedure? f) (variadic-fixed-arity-of f))))
     (cond

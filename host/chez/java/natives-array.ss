@@ -649,7 +649,9 @@
          (else #f))))
 
 (define (na-from-seq x kind)
-  (make-jolt-array (or (na-from-indexed x kind)
+  ;; pvec-v returns a fresh flat copy, including for tail-only vectors.
+  (make-jolt-array (or (and (eq? kind 'object) (pvec? x) (pvec-v x))
+                       (na-from-indexed x kind)
                        (na-list->backing (seq->list (jolt-seq x)) kind))
                    kind))
 
@@ -914,8 +916,8 @@
   (if (and (jolt-array? coll) (na-ref-kind? (jolt-array-kind coll)))
       coll
       (na-from-seq coll 'object)))
-;; sort and sort-by order a reference array in place (natives-seq.ss).
-(set! sort-array-backing
+;; vec copies from this backing, sort and sort-by write back to it.
+(set! ref-array-backing
   (lambda (coll)
     (and (jolt-array? coll) (na-ref-kind? (jolt-array-kind coll))
          (let ((v (jolt-array-vec coll))) (and (vector? v) v)))))
