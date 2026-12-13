@@ -185,6 +185,9 @@
           (reverse acc)
           (loop (cdr ps)
                 (append (reverse (filter values (map bld-lazy-load-path (bld-file-lines (car ps))))) acc))))))
+;; The compiler image's back half, split out of the inlined image as flat.ss is
+;; emitted, compiled beside the lazy shims as "lazy:compiler-back".
+(define (jb-compiler-back-scm) (string-append jb-stdlib-dir "/compiler-back.scm"))
 (define (jb-lazy-fasl-name path) (string-append "lazy:" path))
 (define (jb-lazy-fasl-name? name)
   (and (> (string-length name) 5) (string=? (substring name 0 5) "lazy:")))
@@ -519,6 +522,9 @@
           (set! order (cons (cons (jb-lazy-fasl-name path) so) order))
           (set! to-compile (cons (cons (list 'lazy path) so) to-compile))))
       (jb-collect-lazy-paths))
+    (let ((so (string-append jb-stdlib-dir "/" (jb-sanitize "lazy:compiler-back") ".so")))
+      (set! order (cons (cons "lazy:compiler-back" so) order))
+      (set! to-compile (cons (cons (jb-compiler-back-scm) so) to-compile)))
     (jb-write-stdlib-compile-script! (reverse to-compile))
     (values (reverse order) (reverse skips)
             ;; the captured Scheme is what the fasls are compiled from, so its
@@ -626,7 +632,12 @@
   ;; full runtime + compiler image: keep the compiler (jolt evals at runtime).
   ;; Its lazy host shims stay lazy, read from the embedded fasls (lazy-shims.ss).
   (set! bld-lazy-shims-mode 'binary)
+  ;; and the compiler's back half is a fasl in the blob, loaded on the first
+  ;; compile (build.ss bld-emit-image-split!, compile-eval.ss)
+  (bld-system (string-append "mkdir -p '" jb-stdlib-dir "'"))
+  (set! bld-image-split-back (jb-compiler-back-scm))
   (bld-emit-runtime out #f #f)
+  (set! bld-image-split-back #f)
   (set! bld-lazy-shims-mode 'source)
   ;; The build subsystem (build.ss + emit-image.ss + dce.ss, fully inlined) and the
   ;; runtime .ss source embeds it reads are needed ONLY by `jolt build`. As eager
@@ -653,6 +664,8 @@
       "(define (jb-load-build-subsystem!)\n"
       "  (unless jb-build-subsystem-loaded\n"
       "    (set! jb-build-subsystem-loaded #t)\n"
+      ;; build.ss and emit-image.ss read the compiler's back half as they load
+      "    (jolt-ensure-compiler-back!)\n"
       ;; the subsystem source is a blob entry; everything it then reads (the
       ;; runtime .ss closure) is in the same blob, found through the same index.
       "    (let ((jb-build-subsystem-src\n"

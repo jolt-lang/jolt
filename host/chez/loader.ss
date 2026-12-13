@@ -575,6 +575,16 @@
 (define loaded-ns (make-hashtable string-hash string=?))
 (vector-for-each (lambda (c) (hashtable-set! loaded-ns (var-cell-ns c) #t))
                  (var-table-cells))
+;; So is the compiler image's back half, which a jolt binary loads on its first
+;; compile (compile-eval.ss): its namespaces are part of the image whether or not
+;; their code is in yet. A require of one finds no source to recompile (the binary
+;; embeds jolt-core's, which would run a second copy over the image's); its code
+;; arrives when the namespace is required (load-namespace**) or looked up (ns.ss
+;; ns-has-vars?).
+;; Looked up by name: an app built without the compiler has no compile-eval.ss.
+(let ((back (sa-baked-global 'jolt-compiler-back-namespaces)))
+  (when (pair? back)
+    (for-each (lambda (nm) (hashtable-set! loaded-ns nm #t)) back)))
 
 ;; clojure.core.async ships native channel primitives (async.ss) AND a Clojure
 ;; overlay (stdlib/clojure/core/async.clj) with the higher-level dataflow API
@@ -3475,6 +3485,10 @@
 ;; that failed does not run the failing namespace a second time.
 (define (load-namespace/when name run?) (load-namespace** name #f run?))
 (define (load-namespace** name force? run?)
+  ;; a back-half namespace is loaded (loaded-ns, above) but its code may not be
+  ;; in yet: bring it in before any loader lock is taken, as the require's alias
+  ;; and the vars named through it resolve straight from the var table
+  (ns-lazy-unit-hook name)
   ;; steps 1-6 above: 'loaded and 'recursive are both "complete normally, do
   ;; nothing"; only 'claimed means this thread owns the load and must run it.
   (when (eq? 'claimed (ldr-begin-load! name force?))
