@@ -3165,10 +3165,15 @@
     (if (null? fixed) t (append fixed t))))
 ;; A procedure called with every argument, arity-checked as jolt-invoke does.
 (define (apply-proc-eager f fixed tail)
-  (let* ((args (apply-arg-list fixed tail)) (n (length args)))
-    (unless (fxlogbit? n (procedure-arity-mask f))
-      (jolt-proc-arity-error f n))
-    (apply f args)))
+  ;; Two arguments in a reference array are common for query predicates.
+  ;; Keep the arity check but skip the ArraySeq and argument list.
+  (let ((a (and (null? fixed) (ref-array-backing tail))))
+    (if (and a (fx=? (vector-length a) 2))
+        (jolt-invoke f (vector-ref a 0) (vector-ref a 1))
+        (let* ((args (apply-arg-list fixed tail)) (n (length args)))
+          (unless (fxlogbit? n (procedure-arity-mask f))
+            (jolt-proc-arity-error f n))
+          (apply f args)))))
 (define (jolt-apply* f fixed tail)
   (let ((v (and (procedure? f) (variadic-fixed-arity-of f))))
     (cond
