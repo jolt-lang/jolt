@@ -349,6 +349,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Intermittent `invalid memory reference` in long runs** (#2266). A
+  collection that marked the referents of one card of old weak pairs into two
+  different generations recorded the older of them in the card's remembered-set
+  byte, where it must keep the younger. Collections of the younger generation
+  then skipped the card, so a weak pair's car was never updated when its object
+  moved or died, and was left pointing into memory already returned to the OS.
+  jolt's string hash cache keeps its candidates in such pairs: writ's suite
+  faulted in `string-hasheq` in about one CI job in six, and the process kept
+  faulting afterwards, because the bad car stayed in the cache. Chez Scheme 10.4.1 has the
+  bug (`resweep_dirty_weak_pairs`); jolt now carries a patch that keeps the
+  minimum, as the function's other cases already did.
+
 - **`jolt path` and `-Spath` print a classpath Windows can split, and
   `-Scp` reads one.** Roots were joined with `:` on every platform, while
   `java.class.path` in the same process used `;` on Windows. There every
