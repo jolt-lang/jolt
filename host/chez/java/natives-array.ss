@@ -649,7 +649,9 @@
          (else #f))))
 
 (define (na-from-seq x kind)
-  (make-jolt-array (or (na-from-indexed x kind)
+  ;; pvec-v returns a fresh flat copy, including for tail-only vectors.
+  (make-jolt-array (or (and (eq? kind 'object) (pvec? x) (pvec-v x))
+                       (na-from-indexed x kind)
                        (na-list->backing (seq->list (jolt-seq x)) kind))
                    kind))
 
