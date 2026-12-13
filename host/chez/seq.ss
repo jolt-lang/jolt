@@ -1056,7 +1056,9 @@
   ;; nil. seq-more on a lazy seq (e.g. map's) forces to jolt-empty-list, which is
   ;; truthy — returning it raw made (next 1-elem-lazy-seq) non-nil, so butlast and
   ;; other (if (next s) ...) loops over a lazy seq ran one step too far.
-  (let ((s (jolt-seq x))) (if (jolt-nil? s) jolt-nil (jolt-seq (seq-more s)))))
+  ;; A vector's first cell would be allocated only to force and discard it.
+  (if (pvec? x) (vec->seq x 1)
+      (let ((s (jolt-seq x))) (if (jolt-nil? s) jolt-nil (jolt-seq (seq-more s))))))
 ;; EVERY cell of a list is a list cell, not just its head. PersistentList._rest is
 ;; itself a PersistentList on the JVM, so (rest '(1 2)) is a PersistentList and
 ;; (list? (rest '(1 2))) is true there; marking only the head made both answers
