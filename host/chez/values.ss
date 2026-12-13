@@ -559,9 +559,11 @@
          (cons 1 2.5) (cons #t (keyword #f "a")) (cons #\a "a") (cons 0 #f)
          (cons (expt 2 70) (expt 2 71)) (cons 1/2 1/3) (cons #\a #\b) (cons #t #f)
          ;; jolt's own collection types, now answered ahead of the walk. All
-         ;; THREE that jolt=2 hoists must be probed — a hoisted type missing from
+         ;; pairs that jolt=2 hoists must be probed — a hoisted type missing from
          ;; here is one whose arms register happily and are then silently dead.
          (cons (jolt-vector 1) (jolt-vector 2))
+         (cons (make-jolt-lazyseq (lambda () jolt-nil) jolt-nil #f jolt-nil)
+               (make-jolt-lazyseq (lambda () jolt-nil) jolt-nil #f jolt-nil))
          (cons (jolt-hash-map (keyword #f "a") 1) (jolt-hash-map (keyword #f "a") 2))
          (cons (jolt-hash-set 1) (jolt-hash-set 2))
          ;; ...and each of the three against a base scalar, either order
@@ -730,6 +732,8 @@
         ((and (pvec? a) (pvec? b)) (jolt-coll=? a b))
         ((and (pmap? a) (pmap? b)) (jolt-coll=? a b))
         ((and (pset? a) (pset? b)) (jolt-coll=? a b))
+        ;; Lazy group keys compare by sequence contents (see eq-fast-probes).
+        ((and (jolt-lazyseq? a) (jolt-lazyseq? b)) (seq=? a b))
         ;; fn equality is identity (the eq? clause above already answered the
         ;; EQUAL case); answering the unequal case here keeps a fn-keyed map's
         ;; bucket scan off the arm walk. The pair is in eq-fast-probes.
