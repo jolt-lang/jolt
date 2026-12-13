@@ -543,9 +543,13 @@
 ;; compile-eval.ss jolt-ensure-compiler-back!) answers here once its unit loads:
 ;; the hook loads it when NM is one of its namespaces and says whether it did.
 ;; Only a miss pays for the hook, so a namespace that exists never reaches it.
+;; NAMES are its namespaces, which all-ns lists before their code is in: the
+;; same answer before the first compile as after it.
 (define ns-lazy-unit-hook (lambda (nm) #f))
-(define (set-ns-lazy-unit-hook! f)
+(define ns-lazy-unit-names '())
+(define (set-ns-lazy-unit-hook! f names)
   (set! ns-lazy-unit-hook f)
+  (set! ns-lazy-unit-names names)
   ;; a qualified var in one (jolt.backend-scheme/emit-top-form) loads it too
   (set! var-table-miss-hook f))
 (define (ns-has-vars? nm)
@@ -619,6 +623,9 @@
     ;; A deferred namespace is held back until its overlay interns it (above).
     (vector-for-each (lambda (k) (unless (ns-deferred? k) (hashtable-set! seen k #t)))
                      (ns-index-names))
+    ;; and the namespaces whose code loads on demand: listed without loading
+    ;; it, which reading one's vars does (rt.ss ns-cells-list)
+    (for-each (lambda (k) (hashtable-set! seen k #t)) ns-lazy-unit-names)
     (list->cseq (map intern-ns! (vector->list (hashtable-keys seen))))))
 
 ;; ns-publics / ns-map / ns-interns: a {sym -> var-cell} jolt map built by scanning

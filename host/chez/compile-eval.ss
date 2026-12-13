@@ -109,12 +109,14 @@
       (let ((f (var-deref ns var)))
         (when (procedure? f) (f val))))))
 (def-var! "jolt.host" "compiler-back-loaded?" (lambda () (jolt-compiler-back-loaded?)))
-;; require / find-ns of a back namespace (ns.ss ns-has-vars?)
+;; require / find-ns of a back namespace (ns.ss ns-has-vars?), a var in one,
+;; or reading its vars (rt.ss ns-cells-list); all-ns lists them unloaded
 (set-ns-lazy-unit-hook!
   (lambda (nm)
     (and (not (jolt-compiler-back-loaded?))
          (member nm jolt-compiler-back-namespaces)
-         (begin (jolt-ensure-compiler-back!) (jolt-compiler-back-loaded?)))))
+         (begin (jolt-ensure-compiler-back!) (jolt-compiler-back-loaded?))))
+  jolt-compiler-back-namespaces)
 ;; The two emitter flags evaluation reads, mirrored on the host side while the
 ;; back is not loaded (interp.ss t0-source-reg?, jolt-ce-trace-frames? below).
 ;; Every setting made before it loads goes through these, so the mirror holds
