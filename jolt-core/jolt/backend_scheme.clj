@@ -63,7 +63,15 @@
 ;; not :refer, so the seed mint can compile this ns before op-registry is loaded
 ;; into the running image — op-registry loads first at runtime.)
 (def ^:private core-value-procs op-registry/core-value-procs)
-(def ^:private bool-returning-ops op-registry/bool-returning-ops)
+;; A Scheme boolean comes back from NOP when the registry says so of it or, for
+;; the /i form native-op picks on Chez (jolt-zero?/i, jolt=2/i, ...), of the
+;; procedure it open-codes: each answers the fixnum or scalar case inline and
+;; hands every other value to that procedure (rt.ss), so it returns what that
+;; procedure returns. Missing this put (if (zero? j) ...) behind jolt-truthy?.
+(defn- bool-returning-op? [nop]
+  (boolean (or (op-registry/bool-returning-ops nop)
+               (and (str/ends-with? nop "/i")
+                    (op-registry/bool-returning-ops (subs nop 0 (- (count nop) 2)))))))
 (def ^:private cmp1-ops op-registry/cmp1-ops)
 
 ;; Vars the host reaches by name (var-deref "jolt.backend-scheme" …) whose code
@@ -1131,7 +1139,7 @@
      (and (= :invoke (:op node)) (some? (:rec-guard node))) true
      (= :invoke (:op node))
      (let [nop (native-op (:fn node) (count (:args node)))]
-       (boolean (and nop (bool-returning-ops nop))))
+       (boolean (and nop (bool-returning-op? nop))))
      (= :local (:op node)) (contains? bools (:name node))
      (= :if (:op node))
      (and (returns-scheme-bool? (:then node) bools)
