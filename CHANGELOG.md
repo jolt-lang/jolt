@@ -245,6 +245,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`jolt path` and `-Spath` print a classpath Windows can split, and
+  `-Scp` reads one.** Roots were joined with `:` on every platform, while
+  `java.class.path` in the same process used `;` on Windows. There every
+  drive-absolute root (`C:\...`) holds a `:`, so a program splitting the
+  printed classpath cut each root in two, and `-Scp "$(jolt -Spath)"` ran
+  against `C` and the rest of each path. Both now use the platform's path
+  separator, `;` on Windows and `:` elsewhere, as the clj CLI does.
+- **`extend-protocol` and `extend-type` extend the record a bare name means,
+  not a host class with the same simple name.** A namespace that defines or
+  imports its own `Pattern`, `Date` or `Matcher` and extends a protocol to it
+  used to extend `java.util.regex.Pattern` (or the other host class) instead:
+  calling the method with a record threw "No implementation of method", and
+  the host value answered. The extending namespace's own types and imports
+  are now read first, as on the JVM. An import of the host class still names
+  the host class.
 - **A refer that takes a name over warns, and code compiled before it keeps
   the old var.** `(refer 'clojure.string :only '[replace])`, a `use`, or an
   `ns` that `:refer`s a clojure.core name now prints the JVM's `WARNING: …
@@ -259,6 +274,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cleared frame slot with `(long start)` and threw `ClassCastException` once
   the loop got hot. That happened at the same call every run, a few hundred
   calls in. The move now re-hints only the outer locals the loop names.
+- **Syntax-quote reads names as the JVM does (#2237).** A name with a `.`
+  past its first character stays as written, so `` `foo.bar `` isn't
+  qualified to the current namespace and `` `s/String. `` keeps its alias. A
+  class outside `java.lang` isn't resolved without an import: `` `File ``
+  reads as `user/File` and `` `Locale/getDefault `` as written. `read-string`
+  also keeps a form's own metadata through syntax-quote, so
+  `` `(^:once fn* []) `` holds the `^:once`, and it quotes `true`, `false` and
+  `nil` in a list template as the JVM's reader does.
+
 - **`:refer :all` and `use` copy the target's public vars when they run.**
   A var the target namespace defines afterwards is no longer referred, as on
   the JVM.
@@ -394,6 +418,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   syntax-quotes and resolves as on the JVM, in code, through `resolve` and as a
   hint. The fully munged spelling jolt printed before still reads back.
 
+- **`#Class[args]` calls any class's constructor, and a record literal takes
+  only keyword keys (#2239).** `#java.util.Date[0]` reads as a Date, where
+  jolt looked for a `java.util/->Date` fn and threw. `#user.R{"a" 1}` throws
+  `Unreadable defrecord form` instead of reading `"a"` as an extra key.
+
 - **`Throwable.setStackTrace` exists.** `getStackTrace` returns the elements
   that were set, including after a rethrow, and a nil array throws
   `NullPointerException`. slingshot's `throw+` calls it on every throw of a
@@ -435,6 +464,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   used to bind `c` to the first element of the rest, where Clojure throws
   "Unsupported binding form, only :as can follow & parameter". jolt now throws
   the same error; `[a & b :as all]` still binds as before.
+
+- **`#()` counts a `%` wherever the reader meets one (#2238).** A `%` in
+  metadata, as in `#(identity ^{:k %} [])`, one in a form `#_` discards, and
+  one inside a `#?` that `:read-cond :preserve` keeps each name a parameter
+  now, as on the JVM. So `#(vector %1 #_%&)` takes any number of arguments,
+  where it threw on more than one.
 
 - **Four small differences from the JVM are gone.** `nth` on a `Matcher`
   reads its last match's groups, as `.group` does. The `partition-all`
@@ -484,11 +519,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   digit 23 from base 24 up, and it now stays part of the number there. Below
   base 24, `2r1010N` still reads as 10.
 
+- **Eight number and token spellings read as on the JVM (#2236).** A number
+  now ends at any macro character, so `1#` reads as `1` and `[1%]` as
+  `[1 %]`. `0x1F.`, `08N`, `0_x52` and a radix literal whose base isn't
+  `[1-9][0-9]?`, such as `010r10` or `1e1r1`, are invalid numbers where jolt
+  read a value. A character literal reads a whole token, so `\12` and `\a-b`
+  throw `Unsupported character` instead of reading as two forms. `:a/1` is an
+  invalid token, while the symbol `a/1` still reads, as Clojure 1.12's array
+  class syntax lets it.
+
 - **An `#inst` offset can follow a date with no time.** `#inst
   "2020-01-01-05:00"`, `#inst "2020-01-01Z"` and `#inst "2020Z"` threw
   `Unrecognized date/time syntax`, because jolt read an offset only after a
   time. They now read as `clojure.instant` reads them, including `#inst
   "2020-05:00"`, which is 2020 at offset -05:00 and not May.
+
+- **`default-data-readers` and `*file*` agree with the reader (#2240).**
+  `((default-data-readers 'inst) "2020-02-30")` throws, as
+  `#inst "2020-02-30"` does, instead of rolling the date into March. A `def`
+  that `eval` compiles under a rebound `*file*` while a file loads takes its
+  `:file` from the binding.
 
 ## [0.8.34] - 2026-12-06
 

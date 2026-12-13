@@ -680,6 +680,8 @@
 (define (ce-emit-node node ctx armed)
   (ce-emit-node-with node ctx (if armed jolt-ce-emit-sited jolt-ce-emit)))
 (define (ce-emit-node-with node ctx emit)
+  (ce-marking-compile (lambda () (ce-emit-node-with* node ctx emit))))
+(define (ce-emit-node-with* node ctx emit)
   (cond
     ((hc-compiler-direct-linking?) (jolt-direct-link-emit node ctx emit))
     ;; guarded inlining stashes and splices on the back end's unit, the one
@@ -708,6 +710,7 @@
 ;; names the maker's code: a loop runs in the maker's own frame, which a trace or
 ;; the sampler then names as the fn the loop sits in (Tier-0's frame name for it).
 (define ce-tierup-count 0)
+(def-var! "jolt.host" "tierup-count" (lambda () ce-tierup-count))
 ;; NM as a |symbol| in source text
 (define (ce-bar-symbol nm)
   (let loop ((cs (string->list nm)) (acc '(#\|)))
@@ -777,6 +780,9 @@
           jolt-nil))))
 (define ce-kw-none (keyword #f "none"))
 (define (ce-compile-fn-form* form ns def-name reenv locals code-name owner)
+  (ce-with-fresh-emit-state
+    (lambda () (ce-compile-fn-form/fresh form ns def-name reenv locals code-name owner))))
+(define (ce-compile-fn-form/fresh form ns def-name reenv locals code-name owner)
   (set! ce-tierup-count (+ ce-tierup-count 1))
   ;; the source a specializer recompile reads (spec-owner-reg): Tier-0 keeps a
   ;; literal's source only until it is hot, and registers none, so an owner's is
@@ -883,7 +889,46 @@
     (when armed (ce-form-site (ce-def-site node)))
     (values node ctx)))
 
+;; A compile that starts inside another form's compile runs with the compiler's
+;; state fresh (#2193): the back end's dynamic vars (backend
+;; with-fresh-emit-state) and the per-form parameters set here, which would
+;; otherwise give a nested open-world eval a direct-linked form's inlining.
+;; session/*in-emit?* marks a compile in progress, from its passes through its
+;; emit (ce-emit-node-with, emit-top-form). Both are looked up on first use and
+;; cached only once found: a seed that predates them (a remint's first pass)
+;; compiles as before.
+(define ce-in-emit-cell #f)
+(define (ce-in-emit-cell*)
+  (or ce-in-emit-cell
+      (let ((c (var-cell-lookup "jolt.backend-scheme.session" "*in-emit?*")))
+        (and c (begin (set! ce-in-emit-cell c) c)))))
+(define ce-fresh-emit-fn #f)
+(define (ce-fresh-emit-fn*)
+  (or ce-fresh-emit-fn
+      (let* ((c (var-cell-lookup "jolt.backend-scheme" "with-fresh-emit-state"))
+             (f (and c (var-cell-root c))))
+        (and (procedure? f) (begin (set! ce-fresh-emit-fn f) f)))))
+(define (ce-with-fresh-emit-state thunk)
+  (let ((c (ce-in-emit-cell*)))
+    (if (and c (jolt-truthy? (jolt-var-get c)))
+        (parameterize ((hc-form-direct-link #f)
+                       (hc-form-guarded #f)
+                       (hc-expansion-log #f)
+                       (hc-expansion-replay #f))
+          (let ((f (ce-fresh-emit-fn*)))
+            (if f (f thunk) (thunk))))
+        (thunk))))
+;; THUNK with a compile marked in progress. The binding primitive is looked up,
+;; as tier-up's is: Gambit has none, and there emit-top-form's own mark is all.
+(define (ce-marking-compile thunk)
+  (let ((c (ce-in-emit-cell*))
+        (with-bindings (sa-baked-global 'jolt-with-thread-bindings)))
+    (if (and c (procedure? with-bindings))
+        (with-bindings (jolt-hash-map c #t) thunk)
+        (thunk))))
 (define (jolt-analyze-emit-form form ns)
+  (ce-with-fresh-emit-state (lambda () (jolt-analyze-emit-form/fresh form ns))))
+(define (jolt-analyze-emit-form/fresh form ns)
   (let* ((slot (ce-preanalyzed))
          (pre (and slot (unbox slot))))
     (if (and pre (eq? form (vector-ref pre 0)) (eq? ns (vector-ref pre 1)))

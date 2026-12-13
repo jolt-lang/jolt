@@ -1240,18 +1240,31 @@
     (and cell
          (let ((v (var-cell-root cell)))
            (and (jclass? v) (jclass-name v))))))
+;; The deftype or defrecord a bare name means in the extending namespace: one it
+;; defined, or one it imported. The JVM reads the ns mapping before any other
+;; class (Compiler.maybeClass), so (defrecord Pattern ...) or an import of
+;; another namespace's Pattern makes the name that record, not
+;; java.util.regex.Pattern. An import of a host class maps to no deftype tag and
+;; falls through to canonical-host-tag.
+(define (ns-deftype-tag type-name local)
+  (and (not (dotted-name? type-name))
+       (or (and (hashtable-ref chez-deftype-tag-set local #f) local)
+           (let ((mapped (ns-mapped-class-tag type-name)))
+             (and mapped (hashtable-ref chez-deftype-tag-set mapped #f) mapped)))))
 (define (register-method type-name proto-name method-name fn)
   (let* ((type-name (or (deftype-tag-for-jvm-name type-name) type-name))
-         (host (canonical-host-tag type-name))
          (local (string-append (chez-current-ns) "." type-name))
-         ;; a host class -> its canonical tag; a deftype defined in THIS ns -> the
-         ;; local tag; a deftype the ns imported -> the class it maps; a deftype
-         ;; from another ns by simple name -> its tag via the simple-name index.
+         (mine (ns-deftype-tag type-name local))
+         (host (and (not mine) (canonical-host-tag type-name)))
+         ;; a deftype this ns defined or imported -> its tag; a host class -> its
+         ;; canonical tag; a fully-qualified deftype name -> itself; another class
+         ;; the ns maps -> that class; a deftype from another ns by simple name ->
+         ;; its tag via the simple-name index.
          ;; Anything else is "Unable to resolve classname", as the JVM raises at
          ;; load time — never a registration under a tag no value carries, which
          ;; surfaced as a dispatch miss at the first call instead.
-         (tag (cond (host host)
-                    ((hashtable-ref chez-deftype-tag-set local #f) local)
+         (tag (cond (mine mine)
+                    (host host)
                     ;; a deftype named by its FULLY-QUALIFIED name — the tag
                     ;; format itself, so it needs no ns prefix. schema does this:
                     ;; (extend-protocol Completer schema.spec.variant.VariantSpec

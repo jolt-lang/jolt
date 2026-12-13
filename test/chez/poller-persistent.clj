@@ -6,7 +6,11 @@
 ;; what that depends on. An edge that lands while nobody waits must be kept for the
 ;; next wait (TOKEN), and a fiber that has seen it parks again. forget! must take the registration
 ;; away, so the next owner of the number starts clean (REUSE). Every waiter on a
-;; direction hears an edge (SHARED). And a busy run must not lose a wakeup (SOAK).
+;; direction hears an edge (SHARED). cancel! with a crowd parked returns each
+;; waiter once (CANCEL-MANY), forget! with waiters and an edge in flight resumes
+;; nobody twice (FORGET-STRAGGLER), closing a socket under a leaving read leaves
+;; no cancelled mark behind (CLOSE-RACE, every mode). And a busy run must not
+;; lose a wakeup (SOAK).
 ;;
 ;; Same watchdog shape as poller-direct.clj: a lost wakeup is a hang, so the main
 ;; thread only watches a deadline and the workload runs on a spawned thread. With
@@ -34,16 +38,14 @@
 (defn- fail! [what & detail]
   (throw (ex-info (str what) {:detail detail :table (p/debug-state)})))
 
-;; Both read under the poller's lock. commit-wait! publishes a waiter and then
-;; registers it in one critical section, so a lock-free read could see the
-;; waiter before its registration.
-(def ^:private pm @#'jolt.io-poller/pm)
-
+;; Both read through debug-state, which reads each fd under its own lock: a park
+;; publishes its waiter and registers it in one critical section, so a lock-free
+;; read could see the waiter before its registration.
 (defn- waiters [fd filt]
-  (locking pm (or (get-in (p/debug-state) [:fds fd filt :waiters]) 0)))
+  (or (get-in (p/debug-state) [:fds fd filt :waiters]) 0))
 
 ;; the registrations the kernel holds for fd, off the poller's own table
-(defn- registered [fd] (locking pm (get-in @@#'jolt.io-poller/state [:registered fd] #{})))
+(defn- registered [fd] (get-in (p/debug-state) [:registered fd] #{}))
 
 (defn- until-parked [fd filt k]
   (loop [i 0]
@@ -165,6 +167,77 @@
         (fail! "a wait whose syscall came before the edge parked" {:result r})))
     (close-pair x y)))
 
+;; ---- CANCEL-MANY: cancel! with a crowd parked on one fd, under load -----------
+;; Fibers with and without deadlines and an OS thread wait on x while another pair
+;; keeps the poller delivering edges; cancel! must return each exactly once. A
+;; second resume would land on the fiber's next park, so each one parks next on a
+;; quiet fd z with a 300 ms deadline: a stray resume ends that wait early.
+(defn- after-wake-quiet [z]
+  (let [t0 (System/currentTimeMillis)
+        r (p/wait-ready z :read (p/deadline-ms 300))]
+    [r (- (System/currentTimeMillis) t0)]))
+
+(defn- check-quiet! [what results]
+  (doseq [[r ms] results]
+    (when-not (and (= :timeout r) (>= ms 280))
+      (fail! (str what ": a woken fiber was resumed again") {:result r :ms ms}))))
+
+(defn- churn! [stop]
+  (let [[u v] (pair)]
+    (future (while (not @stop) (send1! v) (drain! u) (Thread/sleep 1))
+            (close-pair u v))))
+
+(defn- collect [chans what]
+  (mapv (fn [c] (let [[v port] (a/alts!! [c (a/timeout (+ wake-ms 1000))])]
+                  (if (= port c) v (fail! (str what ": a waiter never returned")))))
+        chans))
+
+(defn- case-cancel-many []
+  (reset! progress :cancel-many)
+  (let [[x y] (pair) [z zz] (pair)
+        stop (atom false) churn (churn! stop)
+        plain (vec (repeatedly 24 #(a/io-thread (p/wait-ready x :read) (after-wake-quiet z))))
+        timed (vec (repeatedly 8 #(a/io-thread (p/wait-ready x :read (p/deadline-ms (+ 20 (rand-int 60))))
+                                               (after-wake-quiet z))))
+        th (future (p/wait-thread x :read) :thread)]
+    (until-parked x :read 24)
+    (Thread/sleep 100)
+    (p/cancel! x)
+    (check-quiet! "cancel-many" (collect (into plain timed) "cancel-many"))
+    (when-not (= :thread (deref th wake-ms nil)) (fail! "cancel! did not wake the thread waiter"))
+    (when-not (zero? (waiters x :read)) (fail! "cancel! left waiters" (waiters x :read)))
+    (when-not (nil? (timed-wait x 2000)) (fail! "a wait on a cancelled fd parked"))
+    (reset! stop true) @churn
+    (close-pair x y) (close-pair z zz)
+    (when (seq (:cancelled (p/debug-state))) (fail! "forget! left a cancelled mark"))))
+
+;; ---- FORGET-STRAGGLER: forget! with fibers still parked, then the number reused --
+;; An owner that skips cancel! leaves forget! to wake its waiters. The dropped
+;; record must not resume them a second time, and the next owner of the number
+;; must start clean.
+(defn- case-forget-straggler []
+  (reset! progress :forget-straggler)
+  (let [[z zz] (pair) stop (atom false) churn (churn! stop)]
+    (dotimes [i 200]
+      (let [[x y] (pair)
+            ws (vec (concat (repeatedly 6 #(a/io-thread (p/wait-ready x :read) (after-wake-quiet z)))
+                            (repeatedly 4 #(a/io-thread (p/wait-ready x :read (p/deadline-ms (+ 120 (rand-int 60))))
+                                                        (after-wake-quiet z)))))]
+        (until-parked x :read 10)
+        ;; an edge in flight as forget! runs: the poller can be holding the
+        ;; record, blocked on its lock, and must find no one left to resume
+        (send1! y)
+        (p/forget! x)
+        (n/c-close x) (p/forget! y) (n/c-close y)
+        (let [[x2 y2] (pair) r (park-fiber x2 :read)]
+          (until-parked x2 :read 1)
+          (send1! y2)
+          (when-not (woke? r) (fail! "a wait on a reused number was not woken" {:round i :old x :new x2}))
+          (check-quiet! "forget-straggler" (collect ws "forget-straggler"))
+          (close-pair x2 y2))))
+    (reset! stop true) @churn
+    (close-pair z zz)))
+
 ;; ---- SOAK: many pairs ping-ponging, no wakeup lost ---------------------------
 (defn- case-soak []
   (reset! progress :soak)
@@ -189,6 +262,32 @@
         (fail! "a ping-pong stalled" {:chan i})))
     (doseq [[x y] ps] (close-pair x y))))
 
+;; ---- CLOSE-RACE: closing a socket while its last read leaves (every mode) -----
+;; close marks the socket closed and then cancels its fd. If the read it raced
+;; left in between and released the fd, the cancel landed on a closed number and
+;; left a cancelled mark for whoever opened it next. With everything closed, no
+;; mark may remain.
+(defn- case-close-race []
+  (reset! progress :close-race)
+  (let [lo (java.net.InetAddress/getLoopbackAddress)
+        server (java.net.ServerSocket. 0 50 lo)]
+    (dotimes [i 300]
+      (let [client (java.net.Socket. lo (.getLocalPort server))
+            conn (.accept server)
+            rd (a/io-thread (try (.read (.getInputStream conn)) (catch Exception _ :closed)))
+            go (promise)
+            w (future @go (.write (.getOutputStream client) 1))
+            c (future @go (.close conn))]
+        (Thread/sleep (rand-int 3))
+        (deliver go true)
+        (deref w wake-ms nil) (deref c wake-ms nil)
+        (when (nil? (first (a/alts!! [rd (a/timeout wake-ms)]))) (fail! "close-race: the read never returned" i))
+        (.close client)))
+    (.close server)
+    (Thread/sleep 50)
+    (when (seq (:cancelled (p/debug-state)))
+      (fail! "close-race: a cancel landed on a released fd" (:cancelled (p/debug-state))))))
+
 (def outcome (atom nil))
 (.start (Thread. (fn []
                    (reset! outcome
@@ -198,7 +297,10 @@
                                (case-reuse)
                                (case-shared)
                                (case-late)
+                               (case-cancel-many)
+                               (case-forget-straggler)
                                (case-soak))
+                             (case-close-race)
                              :ok
                              (catch Throwable t
                                (str (ex-message t) " " (pr-str (ex-data t)))))))))

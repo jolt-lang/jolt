@@ -948,14 +948,18 @@
           (proc-fd-life-busy-set! l (fx- (proc-fd-life-busy l) 1))
           (proc-fd-claim-release! l))
     (proc-fd-release! l)))
+;; The wake counts as an operation: without it, the last operation out could
+;; claim the release and close the fd between the shut and the wake, and the
+;; wake would then cancel a number the next pipe or socket may already hold.
 (define (proc-fd-shut! l)
   (let ((first? (jolt-with-mutex (proc-fd-life-mutex l)
                   (and (not (proc-fd-life-shut? l))
-                       (begin (proc-fd-life-shut?-set! l #t) #t)))))
+                       (begin (proc-fd-life-shut?-set! l #t)
+                              (proc-fd-life-busy-set! l (fx+ (proc-fd-life-busy l) 1))
+                              #t)))))
     (when first?
       ((proc-fd-life-wake l))
-      (when (jolt-with-mutex (proc-fd-life-mutex l) (proc-fd-claim-release! l))
-        (proc-fd-release! l)))))
+      (proc-fd-leave! l))))
 ;; OP inside a counted operation; SHUT is the answer for a port already shut
 (define (proc-fd-op l shut op)
   (if (proc-fd-enter! l)
