@@ -25,6 +25,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   one var and leaves the installed stack alone.
   `Reference/reachabilityFence` keeps its argument reachable up to the call.
 
+- **Switches for hunting intermittent memory faults** (#2259, #2266). When
+  jolt hits an `invalid memory reference`, it now writes to stderr what it was
+  doing: the faulting address and pc, the thread, how many collections had
+  run, the procedure the pc is in (or the C library and symbol), and up to 40
+  Scheme frames under it. It also keeps the fault's frames, so a caught fault's
+  `.getStackTrace`, a `clojure.test` error and the uncaught-exception report
+  show the Clojure functions that were running. Before this they showed only
+  the catch, or nothing, because Chez resets the stack before it raises the
+  error. Set `JOLT_FAULT` to change this:
+  - `JOLT_FAULT=report` is the default. At most three reports are written per
+    process.
+  - `JOLT_FAULT=abort` writes the report, then lets the signal kill the
+    process, leaving a core dump to open in gdb where `ulimit -c` allows.
+  - `JOLT_FAULT=off` keeps Chez's own behaviour.
+
+  `JOLT_CHECK_HEAP=1` runs Chez's heap verifier before and after every
+  collection. It aborts at the first collection that finds a bad pointer or a
+  missing write-barrier mark, printing what it found on stdout. That catches
+  corruption at most one collection after it happens, not whenever the program
+  next trips over it. It is slow: about 9x on a small program. `JOLT_GC_POLICY=chez`
+  collects on Chez's own schedule instead of jolt's GC policy, to A/B whether a
+  fault depends on that policy. These combine with the existing switches:
+  `JOLT_GC_TRIP_BYTES` (a small value forces frequent collections),
+  `JOLT_GC_LOG=1`, `JOLT_SPECIALIZE=0` (the specializer only runs under
+  `JOLT_TRACE=0` anyway), `JOLT_TIERUP_THRESHOLD=0` and `JOLT_AOT_CACHE=0`.
+  The fault report and frames need jolt's patched Chez (chez-patches/0016). A
+  jolt built against a stock Chez behaves as before.
+
 - **`ProcessHandle.parent` and `ProcessHandle.info`.** `(.parent
   (ProcessHandle/current))` answers an `Optional` of the parent's handle, empty
   when the parent is unknown or gone, and `(.info h)` a `ProcessHandle$Info`
