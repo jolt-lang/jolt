@@ -1899,6 +1899,11 @@
     (cond ((string=? name "matcher") (and (fx=? n 1) jolt-re-matcher))
           ((string=? name "pattern") (and (fx=? n 0) regex-t-source))
           (else #f))))
+;; For a pmap, dot-coll-method answers (.valAt m k) with (jolt-get m k).
+;; Cache that procedure so repeated lookups skip the argument vector and arm walk.
+(register-record-method-resolver! (record-type-descriptor pmap)
+  (lambda (name n)
+    (and (fx=? n 1) (string=? name "valAt") jolt-get)))
 (define (jolt-host-site-call0 site obj name) (host-site-call site obj name ()))
 (define (jolt-host-site-call1 site obj name a) (host-site-call site obj name (a)))
 (define (jolt-host-site-call2 site obj name a b) (host-site-call site obj name (a b)))

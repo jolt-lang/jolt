@@ -22,12 +22,12 @@
 ;;
 ;; Everything that reaches the back loads it: the compile entry points below and
 ;; specialize.ss through jolt-ensure-compiler-back!, `jolt build`, and a require,
-;; a namespace lookup or a var lookup in one of its namespaces (the triggers
-;; every lazy unit has). The setters the runtime calls to configure the emitter
-;; while it boots go through jolt-compiler-back-config!, which queues them until
-;; the back loads, and the few emitter flags evaluation reads (trace frames,
-;; source registration) have host mirrors, so a run that never compiles never
-;; loads the back. host/chez/lazy-units-smoke.sh (make lazyunits) checks
+;; a namespace lookup, a var lookup or a read of the vars of one of its
+;; namespaces (the triggers every lazy unit has). The setters the runtime calls
+;; to configure the emitter while it boots go through jolt-compiler-back-config!,
+;; which queues them until the back loads, and the few emitter flags evaluation
+;; reads (trace frames, source registration) have host mirrors, so a run that
+;; never compiles never loads the back. host/chez/lazy-units-smoke.sh (make lazyunits) checks
 ;; both: an eval-only run leaves it unloaded, a compile loads it and works.
 ;;
 ;; The unit is registered by the build that splits the image; everywhere else

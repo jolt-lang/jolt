@@ -547,8 +547,9 @@
 ;; boot where its forms used to run (build.ss bld-emit-seed-split!). Its code
 ;; loads the first time anything reaches one of its namespaces: a require
 ;; (loader.ss load-namespace**), a namespace lookup (ns-has-vars? below), a var
-;; looked up or interned in it (rt.ss var-table-miss-hook), or a compile entry
-;; point (compile-eval.ss jolt-ensure-compiler-back!). A runtime with no units --
+;; looked up or interned in it, its vars read (rt.ss var-table-miss-hook,
+;; ns-cells-list), or a compile entry point (compile-eval.ss
+;; jolt-ensure-compiler-back!). A runtime with no units --
 ;; a source boot, an app build, Gambit -- registers none, and a var-table miss
 ;; pays one test of a #f hook.
 ;;
@@ -723,6 +724,9 @@
     ;; A deferred namespace is held back until its overlay interns it (above).
     (vector-for-each (lambda (k) (unless (ns-deferred? k) (hashtable-set! seen k #t)))
                      (ns-index-names))
+    ;; and the namespaces of lazy units: listed without loading their code,
+    ;; which reading one's vars does (rt.ss ns-cells-list)
+    (for-each (lambda (k) (hashtable-set! seen k #t)) (lazy-ns-units-namespaces))
     (list->cseq (map intern-ns! (vector->list (hashtable-keys seen))))))
 
 ;; ns-publics / ns-map / ns-interns: a {sym -> var-cell} jolt map built by scanning

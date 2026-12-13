@@ -440,6 +440,28 @@ sa-ubytevector-ieee-single-native-ref
 sa-ubytevector-ieee-single-native-set!
 sa-ubytevector-ieee-double-native-ref
 sa-ubytevector-ieee-double-native-set!
+#   Endian-aware bytevector accessors (java/byte-buffer.ss): read and write
+#   16/32/64-bit integers and IEEE 754 singles/doubles at a bounds-checked byte
+#   offset AT in byte order ORD ('big or 'little). Same contract: AT..AT+W-1
+#   lies inside BV, integer stores receive values in the target width's range
+#   (u16: [0, 2^16), u32: [0, 2^32), u64: [0, 2^64), s64: [-2^63, 2^63)), and
+#   ieee-double preserves NaN sign and payload across any offset (aligned or
+#   not). On Chez these lower to #3%bytevector-* with compile-time endianness;
+#   Gambit falls back to u8vector loops and ##flonum<->ieee754 conversions.
+sa-ubytevector-u16-ref
+sa-ubytevector-s16-ref
+sa-ubytevector-u16-set!
+sa-ubytevector-u32-ref
+sa-ubytevector-s32-ref
+sa-ubytevector-u32-set!
+sa-ubytevector-u64-ref
+sa-ubytevector-s64-ref
+sa-ubytevector-u64-set!
+sa-ubytevector-s64-set!
+sa-ubytevector-ieee-single-ref
+sa-ubytevector-ieee-single-set!
+sa-ubytevector-ieee-double-ref
+sa-ubytevector-ieee-double-set!
 #   (sa-vector-copy-range! to at from start end) -> unspecified: copy FROM's
 #     elements start..end-1 into TO at index at, the R7RS vector-copy! shape.
 #     Chez's vector-copy! takes (from from-start to to-start count), so its
@@ -508,14 +530,23 @@ hashtable-cells
 scheme-version
 # sa-flonum->bits / sa-bits->flonum (added for java.lang.Math): a flonum's IEEE
 # 754 binary64 pattern as an unsigned 64-bit integer, and back. Every bit is
-# kept, a NaN's payload and sign included. Math's bit-level ops read and build
-# doubles through them. sa-flonum-hi32 is the pattern's upper 32 bits (a fixnum
-# on any 64-bit host, where the full pattern is often a bignum) and
-# sa-hi32->flonum the double with those upper bits and zero lower ones: fdlibm's
-# cbrt works on the high word. sa-flonum-lo32 is the lower 32 bits: with the high
-# word, number-print.ss reads a double's significand without a bignum.
+# kept, a NaN's payload and sign included. sa-flonum->s64 / sa-s64->flonum are
+# the signed 64-bit [-2^63, 2^63) equivalents for Double/doubleToRawLongBits
+# and Double/longBitsToDouble. sa-flonum->f32-bits / sa-f32-bits->flonum convert
+# a non-NaN flonum to its unsigned 32-bit binary32 pattern (half-even) and back
+# (Float NaN payloads and signaling NaNs stay in math.ss). Math's bit-level ops
+# read and build doubles through them. sa-flonum-hi32 is the pattern's upper 32
+# bits (a fixnum on any 64-bit host, where the full pattern is often a bignum)
+# and sa-hi32->flonum the double with those upper bits and zero lower ones:
+# fdlibm's cbrt works on the high word. sa-flonum-lo32 is the lower 32 bits:
+# with the high word, number-print.ss reads a double's significand without a
+# bignum.
 sa-flonum->bits
 sa-bits->flonum
+sa-flonum->s64
+sa-s64->flonum
+sa-flonum->f32-bits
+sa-f32-bits->flonum
 sa-flonum-hi32
 sa-flonum-lo32
 sa-hi32->flonum
