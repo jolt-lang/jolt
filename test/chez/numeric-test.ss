@@ -40,6 +40,25 @@
 (ok "long inc lowers to jolt-l-inc" (has? (emitf "u" "(fn* ([^long n] (inc n)))") "(jolt-l-inc"))
 (ok "double inc lowers to fl+ 1.0" (has? (emitf "u" "(fn* ([^double x] (inc x)))") "(#3%fl+"))
 (ok "long dec lowers to jolt-l-dec" (has? (emitf "u" "(fn* ([^long n] (dec n)))") "(jolt-l-dec"))
+;; An :if test built from zero?/pos?/neg? or a two-argument = needs no
+;; jolt-truthy?: native-op picks their /i forms on Chez, which return what the
+;; registered procedure returns, a Scheme boolean. nth answers a value, so it
+;; keeps the wrapper.
+(for-each
+ (lambda (op)
+   (let ((e (emitf "u" (string-append "(fn* ([j] (if " (car op) " 1 2)))"))))
+     (ok (string-append (car op) " in an if test emits " (cdr op) " bare")
+         (and (has? e (string-append "(" (cdr op))) (not (has? e "(jolt-truthy?"))))))
+ '(("(zero? j)" . "jolt-zero?/i") ("(pos? j)" . "jolt-pos?/i")
+   ("(neg? j)" . "jolt-neg?/i") ("(= j 0)" . "jolt=2/i")))
+(ok "nth in an if test keeps jolt-truthy?"
+    (has? (emitf "u" "(fn* ([v j] (if (nth v j) 1 2)))") "(jolt-truthy?"))
+(ok "an unwrapped zero? test still answers past the fixnum path"
+    (jolt= ((ev "(fn* ([xs] (mapv (fn* ([j] (if (zero? j) :z :n))) xs)))") (ev "[0 0.0 1/2 100000000000000000000N -0.0]"))
+           (ev "[:z :z :n :n :z]")))
+(ok "an unwrapped = test compares a non-fixnum"
+    (jolt= ((ev "(fn* ([xs] (mapv (fn* ([j] (if (= j :k) 1 2))) xs)))") (ev "[:k \"k\" nil 0]"))
+           (ev "[1 2 2 2]")))
 ;; GENERIC (unproven) inc/dec open-code the number fast path like jolt-n+ —
 ;; not a jolt-inc procedure call. Value position keeps the (decorated) proc.
 (let ((e (emitf "u" "(fn* ([x] (inc x)))")))
