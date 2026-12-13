@@ -2112,6 +2112,12 @@
     (let ((l (vector-ref st 1)))
       (if (null? l) jolt-nil (begin (vector-set! st 1 (cdr l)) (car l))))))
 (define (a-ref-queue? x) (and (jhost? x) (string=? (jhost-tag x) "ref-queue")))
+;; Reference.reachabilityFence(obj): obj stays strongly reachable until the call,
+;; so a weak or soft reference to it (or a Cleaner watching it) cannot fire
+;; before the code ahead of the fence is done with it. Chez's keep-live is the
+;; same contract: the compiler may not drop obj before this point.
+(register-class-statics! "java.lang.ref.Reference"
+  (list (cons "reachabilityFence" (lambda (obj) (keep-live obj) jolt-nil))))
 ;; Each reference class has its own tag (class-hierarchy.ss maps the tag to the
 ;; class), sharing one method table: the two differ only in the class they
 ;; report, and a WeakReference used to report as a SoftReference.
@@ -4070,7 +4076,9 @@
 ;; splits the namespace); Keyword.intern is `keyword`; Keyword.find answers only
 ;; a keyword the intern table already holds, nil otherwise, as on the JVM.
 (register-class-statics! "clojure.lang.Var"
-  (list (cons "find" (lambda (sym) (jolt-find-var sym)))
+  (list (cons "getThreadBindingFrame" (lambda () (dyn-binding-stack)))
+        (cons "resetThreadBindingFrame" jolt-reset-thread-binding-frame!)
+        (cons "find" (lambda (sym) (jolt-find-var sym)))
         ;; Var.intern is NOT clojure.core/intern: the two-argument overload takes a
         ;; symbol and findOrCreates the namespace, where clojure.core/intern raises
         ;; on a missing one; and only the Namespace overload takes a root, so a
