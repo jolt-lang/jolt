@@ -16,6 +16,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   shares one daemon, so a blocked action delays the others;
   `Cleaner.create(ThreadFactory)` throws `UnsupportedOperationException`.
 
+- **Binding frames and reachability fences.**
+  `Var/getThreadBindingFrame` and `Var/resetThreadBindingFrame` save and
+  install a thread's whole binding stack. A restored stack shares its bindings
+  with the original, so a `set!` under it is visible in both. Writes are still
+  refused from any thread or fiber except the one that bound the var.
+  `jolt.host/capture-binding-frame-without` captures the visible bindings minus
+  one var and leaves the installed stack alone.
+  `Reference/reachabilityFence` keeps its argument reachable up to the call.
+
 - **`ProcessHandle.parent` and `ProcessHandle.info`.** `(.parent
   (ProcessHandle/current))` answers an `Optional` of the parent's handle, empty
   when the parent is unknown or gone, and `(.info h)` a `ProcessHandle$Info`

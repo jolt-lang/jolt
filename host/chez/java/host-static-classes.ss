@@ -2112,11 +2112,15 @@
     (let ((l (vector-ref st 1)))
       (if (null? l) jolt-nil (begin (vector-set! st 1 (cdr l)) (car l))))))
 (define (a-ref-queue? x) (and (jhost? x) (string=? (jhost-tag x) "ref-queue")))
+;; Reference.reachabilityFence(obj): obj stays strongly reachable until the call,
+;; so a weak or soft reference to it (or a Cleaner watching it) cannot fire
+;; before the code ahead of the fence is done with it. Chez's keep-live is the
+;; same contract: the compiler may not drop obj before this point.
+(register-class-statics! "java.lang.ref.Reference"
+  (list (cons "reachabilityFence" (lambda (obj) (keep-live obj) jolt-nil))))
 ;; Each reference class has its own tag (class-hierarchy.ss maps the tag to the
 ;; class), sharing one method table: the two differ only in the class they
 ;; report, and a WeakReference used to report as a SoftReference.
-(register-class-statics! "java.lang.ref.Reference"
-  (list (cons "reachabilityFence" (lambda (obj) (keep-live obj) jolt-nil))))
 (define (make-reference tag v rest)
   (let* ((rq (if (pair? rest) (car rest) jolt-nil))
          (ref (make-jhost tag (vector (weak-cons v #f) rq #f))))
