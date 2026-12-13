@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`java.lang.ref.Cleaner`.** `Cleaner/create`, `.register` and
+  `Cleanable.clean`. An action runs once, either from `clean` or on a daemon
+  thread after its referent is collected, and stays registered while the
+  referent is reachable even if the `Cleanable` is dropped. Every Cleaner
+  shares one daemon, so a blocked action delays the others;
+  `Cleaner.create(ThreadFactory)` throws `UnsupportedOperationException`.
+
 - **`ProcessHandle.parent` and `ProcessHandle.info`.** `(.parent
   (ProcessHandle/current))` answers an `Optional` of the parent's handle, empty
   when the parent is unknown or gone, and `(.info h)` a `ProcessHandle$Info`
