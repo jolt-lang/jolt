@@ -1,6 +1,7 @@
 #!/bin/sh
-# The compiler's back half loads on first compile (#2196).
+# The seed's lazy units load on first use (#2196, ns.ss register-lazy-ns-unit!).
 #
+# compiler-back:
 # The jolt binary inlines only the front of the compiler image (the analyzer and
 # what Tier-0 calls) and carries the rest -- the passes and the emitter -- as the
 # embedded fasl "lazy:compiler-back" (build.ss bld-emit-image-split!), loaded by
@@ -12,8 +13,15 @@
 #   (d) require / find-ns of one of its namespaces loads it
 #   (e) eight threads compiling at once all get it, loaded once
 #   (f) a profile switch made before the load reaches the emitter
-#   (g) a qualified var of a back namespace resolves without a require
-#   (h) all-ns lists the back's namespaces before it loads, and their vars load it
+#   (f2) a qualified var of a back namespace resolves without a require
+#
+# prelude-tools: clojure.pprint, clojure.repl and clojure.main, out of the
+# prelude (build.ss bld-emit-seed-split!)
+#   (g) a run that uses none of them loads no unit at all
+#   (h) a require, and a qualified call with no require, both load it
+#   (i) the doc attaches that moved with it still land on its vars
+#   (j) loaded from inside another namespace, it interns nothing there
+#   (k) all-ns lists a unit's namespaces before it loads, and their vars load it
 
 root="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
 cd "$root"
@@ -40,8 +48,8 @@ check() {
 }
 
 loads() {
-  # how many times the back half loaded in a run of EXPR
-  JOLT_DEBUG_COMPILER_BACK=1 "$jolt" -e "$1" 2>&1 >/dev/null | grep -c 'loading the compiler back half' || true
+  # how many times the unit $2 (default compiler-back) loaded in a run of EXPR
+  JOLT_DEBUG_LAZY_UNITS=1 "$jolt" -e "$1" 2>&1 >/dev/null | grep -c "loading lazy unit ${2:-compiler-back}" || true
 }
 
 # (a) eval only: defs, a closure, a loop, a map, printing
@@ -78,16 +86,39 @@ check "(e) and the back loads once" "1" "$(loads "$expr_e")"
 expr_f='(binding [*compiler-options* {:direct-linking true}] (eval (quote (defn boom [] (throw (ex-info "x" {})))))) (try (boom) (catch Exception e (println (boolean (some #(re-find #"boom" (str %)) (.getStackTrace e))))))'
 check "(f) the trace setting queued before the load reaches the emitter" "true" "$("$jolt" -e "$expr_f" 2>&1)"
 
-# (g) a qualified var of a back namespace, named with no require, resolves
-expr_g='(println (fn? jolt.backend-scheme/emit-top-form))'
-check "(g) a qualified back var with no require loads the back" "true" "$("$jolt" -e "$expr_g" 2>&1)"
+# (f2) a qualified var of a back namespace, named with no require, resolves
+expr_f2='(println (fn? jolt.backend-scheme/emit-top-form))'
+check "(f2) a qualified back var with no require loads the back" "true" "$("$jolt" -e "$expr_f2" 2>&1)"
 
-# (h) all-ns answers the same before the first compile as after it, without
-# loading the back; reading a listed namespace's vars loads it
-expr_h='(println (contains? (set (map ns-name (all-ns))) (quote jolt.passes.inline)) (jolt.host/compiler-back-loaded?))'
-check "(h) all-ns lists a back namespace without loading it" "true false" "$("$jolt" -e "$expr_h" 2>&1)"
-expr_h2='(let [n (first (filter #(= (quote jolt.passes.inline) (ns-name %)) (all-ns)))] (println (pos? (count (ns-publics n))) (jolt.host/compiler-back-loaded?)))'
-check "(h) ns-publics of a listed back namespace loads it" "true true" "$("$jolt" -e "$expr_h2" 2>&1)"
+# (g) no unit at all for a plain run
+check "(g) an eval-only run loads no lazy unit" "0" "$(JOLT_DEBUG_LAZY_UNITS=1 "$jolt" -e "$expr_a" 2>&1 >/dev/null | grep -c 'loading lazy unit' || true)"
 
-echo "compiler-back smoke: $pass passed, $fails failed"
+# (h) both ways in
+expr_h='(require (quote clojure.pprint)) (clojure.pprint/pprint {:a [1 2]})'
+check "(h) a require of clojure.pprint loads it" "{:a [1 2]}" "$("$jolt" -e "$expr_h" 2>&1)"
+expr_h2='(clojure.pprint/pprint {:b 2}) (println (clojure.repl/demunge "a_b"))'
+check "(h) a qualified call with no require loads it" "{:b 2}
+a-b" "$("$jolt" -e "$expr_h2" 2>&1)"
+check "(h) once" "1" "$(loads "$expr_h2" prelude-tools)"
+
+# (i) docs
+expr_i='(println (:doc (meta (resolve (quote clojure.pprint/*print-base*)))))'
+check "(i) the moved doc attaches reach the unit's vars" "The base to use for printing integers and rationals." "$("$jolt" -e "$expr_i" 2>&1)"
+
+# (j) the unit's forms run in the namespace they were part of the boot in
+expr_j='(ns zz.user) (clojure.pprint/pprint 1) (println (count (ns-interns (quote zz.user))) (str *ns*))'
+check "(j) loading from another namespace interns nothing there" "1
+0 zz.user" "$("$jolt" -e "$expr_j" 2>&1)"
+
+# (k) all-ns answers the same before a unit loads as after it, without loading
+# it; reading a listed namespace's vars loads it
+expr_k='(println (contains? (set (map ns-name (all-ns))) (quote jolt.passes.inline)) (contains? (set (map ns-name (all-ns))) (quote clojure.pprint)) (jolt.host/compiler-back-loaded?))'
+check "(k) all-ns lists units' namespaces without loading them" "true true false" "$("$jolt" -e "$expr_k" 2>&1)"
+check "(k) and loads no unit" "0" "$(JOLT_DEBUG_LAZY_UNITS=1 "$jolt" -e "$expr_k" 2>&1 >/dev/null | grep -c 'loading lazy unit' || true)"
+expr_k2='(let [n (first (filter #(= (quote jolt.passes.inline) (ns-name %)) (all-ns)))] (println (pos? (count (ns-publics n))) (jolt.host/compiler-back-loaded?)))'
+check "(k) ns-publics of a listed back namespace loads it" "true true" "$("$jolt" -e "$expr_k2" 2>&1)"
+expr_k3='(println (contains? (ns-publics (quote clojure.pprint)) (quote pprint)))'
+check "(k) ns-publics of clojure.pprint with no require loads it" "true" "$("$jolt" -e "$expr_k3" 2>&1)"
+
+echo "lazy-units smoke: $pass passed, $fails failed"
 [ "$fails" -eq 0 ]
