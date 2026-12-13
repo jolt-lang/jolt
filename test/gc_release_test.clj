@@ -31,9 +31,9 @@
 
 ;; Compile once before anything else, so the burst below meets the runtime
 ;; settled: in a jolt binary the first compile loads the compiler's back half
-;; and runs one full collection after it (ns.ss ensure-lazy-ns-unit!), which
-;; inside the burst would release it before this test can watch the young
-;; collections do so. A direct-linked eval always compiles; elsewhere it is a
+;; with collections held off over the load (compile-eval.ss
+;; jolt-ensure-compiler-back!), which inside the burst would move the young
+;; collections this test watches release it. A direct-linked eval always compiles; elsewhere it is a
 ;; trivial one.
 (binding [*compiler-options* {:direct-linking true}] (eval '(fn [] 1)))
 (burst)

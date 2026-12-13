@@ -26,7 +26,7 @@
 ;; to configure the emitter while it boots go through jolt-compiler-back-config!,
 ;; which queues them until the back loads, and the few emitter flags evaluation
 ;; reads (trace frames, source registration) have host mirrors, so a run that
-;; never compiles never loads the back. test/chez/compiler-back-test.sh checks
+;; never compiles never loads the back. host/chez/compiler-back-smoke.sh checks
 ;; both: an eval-only run leaves it unloaded, a compile loads it and works.
 ;; The build that splits the image bakes the back's namespace names in as
 ;; jolt-compiler-back-namespaces; everywhere else the image is whole.
