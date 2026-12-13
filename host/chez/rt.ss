@@ -848,6 +848,10 @@
     ;; than reported, keeping Runtime.maxMemory honest.
     (let* ((limit gc-heap-limit)
            (soft (and ceiling (+ gc-boot-bytes (exact (floor (* ceiling 3/4)))))))
+      ;; a burst that defers collection (sa-call-deferring-collections) stops
+      ;; at the ceiling's soft limit, where the policy starts collecting
+      ;; everything
+      (when soft (sa-gc-defer-cap! soft))
       ;; a placeholder until the first collection measures it (below)
       (set! gc-live-after-full (sa-bytes-allocated))
       (set! gc-log? (jolt-env-flag? "JOLT_GC_LOG"))
@@ -2492,6 +2496,9 @@
 ;; a LOCKED snapshot of one namespace's cells (like var-table-cells, the lock
 ;; covers only the snapshot — callers iterate outside it).
 (define (ns-cells-list ns)
+  ;; a namespace whose code loads on demand has no bucket until it does: load
+  ;; it first (var-table-miss-hook, below; no lock held here)
+  (when var-table-miss-hook (var-table-miss-hook ns))
   (jolt-with-mutex var-table-mu
     (let ((b (hashtable-ref ns-cells-index ns #f)))
       (if b (vector->list (hashtable-values b)) '()))))
@@ -2504,9 +2511,19 @@
     (hashtable-clear! ns-cells-index)
     (vector-for-each ns-cells-add! (hashtable-values var-table))))
 
+;; A namespace whose code loads on demand (ns.ss register-lazy-ns-unit!) has no
+;; vars until it does: a var looked up or interned in one loads it first. #f
+;; until the first unit registers, so a runtime with none tests one variable
+;; per miss. Called with no lock held.
+(define var-table-miss-hook #f)
+(define (var-table-miss! ns k)
+  (and var-table-miss-hook
+       (var-table-miss-hook ns)
+       (hashtable-ref var-table k #f)))
 (define (jolt-var ns name)
   (let ((k (string-append ns "/" name)))
     (or (hashtable-ref var-table k #f)
+        (var-table-miss! ns k)
         (jolt-with-mutex var-table-mu
           (or (hashtable-ref var-table k #f)
               (let ((c (make-var-cell ns name (make-jolt-var-unbound ns name) #f #f #f #f #f)))
@@ -2531,7 +2548,10 @@
     (let-values (((ks vs) (hashtable-entries var-table))) (cons ks vs))))
 ;; non-creating lookup (resolve / find-var / ns-unmap): #f when absent, so a
 ;; probe never interns an empty cell.
-(define (var-cell-lookup ns name) (hashtable-ref var-table (string-append ns "/" name) #f))
+(define (var-cell-lookup ns name)
+  (let ((k (string-append ns "/" name)))
+    (or (hashtable-ref var-table k #f)
+        (var-table-miss! ns k))))
 
 ;; Where the source a position NAMES can be opened. A namespace loaded off a
 ;; root is named by its classpath name ("mylib/where.clj", reader.ss

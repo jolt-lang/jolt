@@ -74,14 +74,65 @@
     (ok (format "the probe stays inside the flonum (answered ~a)" answer)
         (eqv? answer sa-flonum-disp))))
 
-;; The high word against the buffered bit cast.
+;; The high/low words and signed/unsigned 64-bit and 32-bit bit casts.
+(define (ref-flonum->bits x)
+  (let ((bv (make-bytevector 8)))
+    (bytevector-ieee-double-set! bv 0 x (endianness little))
+    (bytevector-u64-ref bv 0 (endianness little))))
 (for-each
   (lambda (x)
-    (ok (format "sa-flonum-hi32 ~s" x)
-        (= (sa-flonum-hi32 x) (quotient (sa-flonum->bits x) 4294967296)))
-    (ok (format "sa-flonum-lo32 ~s" x)
-        (= (sa-flonum-lo32 x) (remainder (sa-flonum->bits x) 4294967296))))
+    (let ((u (ref-flonum->bits x))
+          (s (let ((bv (make-bytevector 8)))
+               (bytevector-ieee-double-set! bv 0 x (endianness little))
+               (bytevector-s64-ref bv 0 (endianness little)))))
+      (ok (format "sa-flonum->bits ~s" x) (= (sa-flonum->bits x) u))
+      (ok (format "sa-flonum->s64 ~s" x) (= (sa-flonum->s64 x) s))
+      (ok (format "sa-bits->flonum ~s" x) (= (sa-flonum->bits (sa-bits->flonum u)) u))
+      (ok (format "sa-s64->flonum ~s" x) (= (sa-flonum->s64 (sa-s64->flonum s)) s))
+      (ok (format "sa-flonum-hi32 ~s" x)
+          (= (sa-flonum-hi32 x) (quotient u 4294967296)))
+      (ok (format "sa-flonum-lo32 ~s" x)
+          (= (sa-flonum-lo32 x) (remainder u 4294967296)))))
   (list 0.0 -0.0 1.0 2.5 -3.75 1e300 4.9e-324 +inf.0 -inf.0 0.1 (/ 1.0 3.0)))
+
+;; NaN payload preservation through sa-bits->flonum / sa-s64->flonum.
+(for-each
+  (lambda (u)
+    (let* ((d (sa-bits->flonum u))
+           (s (if (>= u #x8000000000000000) (- u #x10000000000000000) u)))
+      (ok (format "nan bits round-trip #x~x" u) (= (sa-flonum->bits d) u))
+      (ok (format "nan s64 round-trip #x~x" u) (= (sa-flonum->s64 (sa-s64->flonum s)) s))))
+  '(#x7ff8000000000000 #xfff8000000000000 #x7ff8000000000001 #xfff8000012345678
+    #x7ff0000000000001 #xfff0000000000001))
+
+;; Single-float bit casts (non-NaN).
+(for-each
+  (lambda (p)
+    (let ((x (car p)) (u (cdr p)))
+      (ok (format "sa-flonum->f32-bits ~s" x) (= (sa-flonum->f32-bits x) u))
+      (ok (format "sa-f32-bits->flonum #x~x" u)
+          (= (sa-flonum->bits (sa-f32-bits->flonum u))
+             (sa-flonum->bits (flsingle x))))))
+  (list (cons 0.0 #x00000000) (cons -0.0 #x80000000)
+        (cons 1.5 #x3fc00000) (cons -2.0 #xc0000000)
+        (cons +inf.0 #x7f800000) (cons -inf.0 #xff800000)
+        (cons 1.401298464324817e-45 #x00000001)))
+
+;; Thread-local scratch buffer isolation across forked threads.
+(let ((parent-bv (sa-bitcast-scratch-bv))
+      (child-bv (box #f))
+      (mu (make-mutex))
+      (cv (make-condition)))
+  (fork-thread
+    (lambda ()
+      (let ((bv (sa-bitcast-scratch-bv)))
+        (with-mutex mu
+          (set-box! child-bv bv)
+          (condition-signal cv)))))
+  (with-mutex mu
+    (let wait () (unless (unbox child-bv) (condition-wait cv mu) (wait))))
+  (ok "forked thread gets its own bitcast scratch bytevector"
+      (and (bytevector? (unbox child-bv)) (not (eq? parent-bv (unbox child-bv))))))
 
 (display (if (= fails 0) "flonum-disp: all " "flonum-disp: FAILED "))
 (display (- total fails)) (display "/") (display total) (newline)

@@ -44,6 +44,7 @@ class-supers
 class-value?
 comparator->cmp
 compile-ns
+compiler-back-loaded?
 condition-message
 content-key
 counted?

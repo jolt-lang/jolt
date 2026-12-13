@@ -1056,7 +1056,9 @@
   ;; nil. seq-more on a lazy seq (e.g. map's) forces to jolt-empty-list, which is
   ;; truthy — returning it raw made (next 1-elem-lazy-seq) non-nil, so butlast and
   ;; other (if (next s) ...) loops over a lazy seq ran one step too far.
-  (let ((s (jolt-seq x))) (if (jolt-nil? s) jolt-nil (jolt-seq (seq-more s)))))
+  ;; A vector's first cell would be allocated only to force and discard it.
+  (if (pvec? x) (vec->seq x 1)
+      (let ((s (jolt-seq x))) (if (jolt-nil? s) jolt-nil (jolt-seq (seq-more s))))))
 ;; EVERY cell of a list is a list cell, not just its head. PersistentList._rest is
 ;; itself a PersistentList on the JVM, so (rest '(1 2)) is a PersistentList and
 ;; (list? (rest '(1 2))) is true there; marking only the head made both answers
@@ -1534,21 +1536,35 @@
     ((_ a) (jolt-div a))
     ((_ a b) (jolt-div2 a b))
     ((_ a b c ...) (jolt-n-div (jolt-div2 a b) c ...))))
+;; Comparisons test fixnum? first, like jolt-n+ / jolt-n-: the fixnum arm is an inline
+;; fx compare, where number? plus generic < left Chez a second type dispatch inside <.
+;; Two flonums take an inline fl compare next, so a double does not pay the failed
+;; fixnum? test on top of generic <. fl<? and friends answer as < does for every pair
+;; of doubles (NaN on either side false, -0.0 = 0.0, infinities ordered); a Float is
+;; a jfloat record, not a flonum, and still goes to jolt-lt2.
 (define-syntax define-n-cmp
   (syntax-rules ()
-    ((_ name op op2)
+    ((_ name fxop flop op op2)
      (sa-define-sourced-syntax name
        (syntax-rules ()
          ((_) (op2))
          ((_ a) (begin a #t))
          ((_ ea eb) (let ((a ea) (b eb))
-                      (if (and (number? a) (number? b)) (op a b) (op2 a b))))
+                      (cond ((fixnum? a)
+                             (cond ((fixnum? b) (fxop a b))
+                                   ((number? b) (op a b))
+                                   (else (op2 a b))))
+                            ((number? a)
+                             (cond ((and (flonum? a) (flonum? b)) (flop a b))
+                                   ((number? b) (op a b))
+                                   (else (op2 a b))))
+                            (else (op2 a b)))))
          ((_ ea eb c (... ...)) (let ((a ea) (b eb))
                                   (and (name a b) (name b c (... ...))))))))))
-(define-n-cmp jolt-n<  <  jolt-lt2)
-(define-n-cmp jolt-n>  >  jolt-gt2)
-(define-n-cmp jolt-n<= <= jolt-le2)
-(define-n-cmp jolt-n>= >= jolt-ge2)
+(define-n-cmp jolt-n<  fx<?  fl<?  <  jolt-lt2)
+(define-n-cmp jolt-n>  fx>?  fl>?  >  jolt-gt2)
+(define-n-cmp jolt-n<= fx<=? fl<=? <= jolt-le2)
+(define-n-cmp jolt-n>= fx>=? fl>=? >= jolt-ge2)
 (sa-define-sourced-syntax jolt-n-min
   (syntax-rules ()
     ((_) (jolt-min))
@@ -3165,10 +3181,15 @@
     (if (null? fixed) t (append fixed t))))
 ;; A procedure called with every argument, arity-checked as jolt-invoke does.
 (define (apply-proc-eager f fixed tail)
-  (let* ((args (apply-arg-list fixed tail)) (n (length args)))
-    (unless (fxlogbit? n (procedure-arity-mask f))
-      (jolt-proc-arity-error f n))
-    (apply f args)))
+  ;; Two arguments in a reference array are common for query predicates.
+  ;; Keep the arity check but skip the ArraySeq and argument list.
+  (let ((a (and (null? fixed) (ref-array-backing tail))))
+    (if (and a (fx=? (vector-length a) 2))
+        (jolt-invoke f (vector-ref a 0) (vector-ref a 1))
+        (let* ((args (apply-arg-list fixed tail)) (n (length args)))
+          (unless (fxlogbit? n (procedure-arity-mask f))
+            (jolt-proc-arity-error f n))
+          (apply f args)))))
 (define (jolt-apply* f fixed tail)
   (let ((v (and (procedure? f) (variadic-fixed-arity-of f))))
     (cond
@@ -3384,9 +3405,12 @@
                                 (guard (e (#t "?")) (jolt-str n)))))))
 (define (jolt-even? n) (jolt-parity-check n) (even? (parity-int n)))
 (define (jolt-odd? n) (jolt-parity-check n) (odd? (parity-int n)))
-(define (jolt-pos? n) (> (jolt-need-num n) 0))
-(define (jolt-neg? n) (< (jolt-need-num n) 0))
-(define (jolt-zero? n) (= (jolt-need-num n) 0))
+;; A fixnum answers first, as the /i forms (rt.ss jolt-zero?/i) open-code it at a
+;; call: passed as a value (filter zero? xs), the procedure is what runs, and
+;; jolt-need-num's checks and a generic compare cost it ~60% more per call.
+(define (jolt-pos? n) (if (fixnum? n) (fx>? n 0) (> (jolt-need-num n) 0)))
+(define (jolt-neg? n) (if (fixnum? n) (fx<? n 0) (< (jolt-need-num n) 0)))
+(define (jolt-zero? n) (if (fixnum? n) (fx=? n 0) (= (jolt-need-num n) 0)))
 ;; Spliced, like the predicates in values.ss (see jolt-nil? there for why). This
 ;; one is pure overhead when called: the whole body is the argument.
 (define (jolt-identity-fn x) x)
