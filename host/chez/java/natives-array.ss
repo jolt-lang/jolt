@@ -914,8 +914,8 @@
   (if (and (jolt-array? coll) (na-ref-kind? (jolt-array-kind coll)))
       coll
       (na-from-seq coll 'object)))
-;; sort and sort-by order a reference array in place (natives-seq.ss).
-(set! sort-array-backing
+;; vec copies from this backing, sort and sort-by write back to it.
+(set! ref-array-backing
   (lambda (coll)
     (and (jolt-array? coll) (na-ref-kind? (jolt-array-kind coll))
          (let ((v (jolt-array-vec coll))) (and (vector? v) v)))))
