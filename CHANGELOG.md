@@ -328,17 +328,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **Intermittent `invalid memory reference` in long runs** (#2266). A
-  collection that marked the referents of one card of old weak pairs into two
-  different generations recorded the older of them in the card's remembered-set
-  byte, where it must keep the younger. Collections of the younger generation
-  then skipped the card, so a weak pair's car was never updated when its object
-  moved or died, and was left pointing into memory already returned to the OS.
-  jolt's string hash cache keeps its candidates in such pairs: writ's suite
-  faulted in `string-hasheq` in about one CI job in six, and the process kept
-  faulting afterwards, because the bad car stayed in the cache. Chez Scheme 10.4.1 has the
-  bug (`resweep_dirty_weak_pairs`); jolt now carries a patch that keeps the
-  minimum, as the function's other cases already did.
+- **Intermittent `invalid memory reference` in long runs** (#2266). After a
+  collection, each card of old objects records the youngest generation they
+  point to, so collections of younger generations know which cards to rescan.
+  Chez Scheme 10.4.1 under-recorded it for weak pairs and ephemerons. For a weak
+  pair whose object was promoted in place it kept the last generation instead
+  of the youngest, and for an ephemeron whose key was already reached it
+  counted only the value. A collection of the missed generation then skipped
+  the card, so the pair's car was never updated when its object moved or died,
+  and was left pointing into memory already returned to the OS. jolt's string
+  hash cache keeps its candidates in weak pairs: writ's suite faulted in
+  `string-hasheq` in about one CI job in six, and the process kept faulting
+  afterwards, because the bad car stayed in the cache. jolt now carries a Chez
+  patch for both, and a gate that runs each case under Chez's heap verifier.
 
 - **`jolt path` and `-Spath` print a classpath Windows can split, and
   `-Scp` reads one.** Roots were joined with `:` on every platform, while
