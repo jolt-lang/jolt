@@ -433,9 +433,9 @@
       ((fx>? (vector-length (pvec-tail p)) 1)
        (mk-pvec (fx- cnt 1) shift (pvec-root p) (vec-drop-last (pvec-tail p)) (pv-derived-ent p)))
       ((rrbnode? (pvec-root p))
-       ;; relaxed trie: pop is a slice — O(log n) via the take machinery;
-       ;; re-stamp the kind the slice result should carry (slice is unstamped)
-       (pvec-with-ent (pvec-slice p 0 (fx- cnt 1)) (pv-derived-ent p)))
+       ;; relaxed trie: pop is a slice — O(log n) via the take machinery —
+       ;; built with the kind the popped vector carries
+       (pvec-slice/ent p 0 (fx- cnt 1) (pv-derived-ent p)))
       (else
        (let* ((new-tail (pv-chunk-for p (fx- cnt 2)))
               (popped (pv-pop-tail cnt shift (pvec-root p)))
@@ -846,39 +846,13 @@
                      ((root level) (rrb-concat-subtree ra la rb lb)))
          (rrb-tree->pvec root level (fx+ ca cb)))))))
 
-;; O(log n) structural slice [start, end)
-(define (pvec-slice p start end)
-  (let ((start (->idx start)) (end (->idx end)) (cnt (pvec-cnt p)))
-    (cond
-      ((or (not (fixnum? start)) (not (fixnum? end))
-           (fx<? start 0) (fx>? end cnt) (fx>? start end))
-       (jolt-throw (jolt-host-throwable "java.lang.IndexOutOfBoundsException" jolt-nil)))
-      ((and (fx=? start 0) (fx=? end cnt)) p)
-      ((fx=? start end) empty-pvec)
-      ((fx<=? (fx- end start) pv-width)
-       ;; small windows flatten to a tail-only classic vector
-       (let* ((n (fx- end start)) (out (make-vector n)))
-         (let loop ((i start))
-           (when (fx<? i end)
-             (let-values (((chunk off) (pv-leaf-for p i)))
-               (let ((run (fxmin (fx- (vector-length chunk) off) (fx- end i))))
-                 (let cp ((j 0))
-                   (when (fx<? j run)
-                     (vector-set! out (fx+ (fx- i start) j) (vector-ref chunk (fx+ off j)))
-                     (cp (fx+ j 1))))
-                 (loop (fx+ i run))))))
-         (mk-pvec n pv-bits pv-empty-node out #f)))
-      (else
-       (let-values (((root level) (pvec->rrb-tree p)))
-         (let*-values (((root level) (if (fx=? end cnt)
-                                         (values root level)
-                                         (let ((r (rrb-take-node root level (fx- end 1))))
-                                           (rrb-squash r level))))
-                       ((root level) (if (fx=? start 0)
-                                         (values root level)
-                                         (let ((r (rrb-drop-node root level start)))
-                                           (rrb-squash r level)))))
-           (rrb-tree->pvec root level (fx- end start))))))))
+;; O(log n) structural slice [start, end), unstamped: a plain vector, the
+;; kind pop and the rrb-vector overlay want. pvec-slice/ent, after jolt-pop
+;; further down, builds the slice with a given kind. It sits there rather than
+;; here because the release build compiles everything as one file and code
+;; added here, ahead of jolt-count, moved the fastpathratio hashset-count row
+;; over its ceiling.
+(define (pvec-slice p start end) (pvec-slice/ent p start end #f))
 
 ;; ============================================================================
 ;; bitmap HAMT — keys hashed by jolt-hash, leaves compared by jolt=
@@ -3117,6 +3091,53 @@
          (let ((r (jolt-rest coll))) (if (empty-list-t? r) (meta-carry coll r) r)))
         ((empty-list-t? coll) (jolt-throw (jolt-host-throwable "java.lang.IllegalStateException" "Can't pop empty list")))
         (else (jolt-stack-throw coll))))
+
+;; O(log n) structural slice [start, end) whose result carries the kind `ent`
+;; (#f for a plain vector; pvec-slice, by the RRB concat code, passes #f). The
+;; kind is set in the same allocation, so subvec's 'subvec stamp no longer
+;; costs a second record (slice then as-subvec was 192 B for a one-element
+;; subvec of a two-element vector). The full range is p itself whatever ent
+;; asks for: the caller stamps that case.
+(define (pvec-slice/ent p start end ent)
+  (let ((start (->idx start)) (end (->idx end)) (cnt (pvec-cnt p)))
+    (cond
+      ((or (not (fixnum? start)) (not (fixnum? end))
+           (fx<? start 0) (fx>? end cnt) (fx>? start end))
+       (jolt-throw (jolt-host-throwable "java.lang.IndexOutOfBoundsException" jolt-nil)))
+      ((and (fx=? start 0) (fx=? end cnt)) p)
+      ((fx=? start end) empty-pvec)
+      ((fx>=? start (fx- cnt (vector-length (pvec-tail p))))
+       ;; the window lies in the tail (always, for 32 or fewer elements): one
+       ;; block copy instead of a leaf lookup and a checked store per element
+       (let ((toff (pv-tailoff-of p)))
+         (mk-pvec (fx- end start) pv-bits pv-empty-node
+                  (sa-subvector (pvec-tail p) (fx- start toff) (fx- end toff)) ent)))
+      ((fx<=? (fx- end start) pv-width)
+       ;; small windows flatten to a tail-only classic vector, a block copy
+       ;; per leaf run
+       (let* ((n (fx- end start)) (out (make-vector n)))
+         (let loop ((i start))
+           (when (fx<? i end)
+             (let-values (((chunk off) (pv-leaf-for p i)))
+               (let ((run (fxmin (fx- (vector-length chunk) off) (fx- end i))))
+                 (sa-vector-copy-range! out (fx- i start) chunk off (fx+ off run))
+                 (loop (fx+ i run))))))
+         (mk-pvec n pv-bits pv-empty-node out ent)))
+      (else
+       ;; past 32 elements the trie work dominates the one extra record a
+       ;; stamp costs, so the built vector is re-stamped rather than threading
+       ;; ent through every rrb-tree->pvec emitter
+       (let-values (((root level) (pvec->rrb-tree p)))
+         (let*-values (((root level) (if (fx=? end cnt)
+                                         (values root level)
+                                         (let ((r (rrb-take-node root level (fx- end 1))))
+                                           (rrb-squash r level))))
+                       ((root level) (if (fx=? start 0)
+                                         (values root level)
+                                         (let ((r (rrb-drop-node root level start)))
+                                           (rrb-squash r level)))))
+           (let ((r (rrb-tree->pvec root level (fx- end start))))
+             (if ent (pvec-with-ent r ent) r))))))))
 
 ;; ============================================================================
 ;; equality / hash hooks called from values.ss (jolt=2 / jolt-hash)
