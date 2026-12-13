@@ -2093,24 +2093,40 @@
 ;; pressure — its SoftCache evicts more eagerly than the JVM's, but it is genuine
 ;; GC eviction, not an unbounded strong cache. Immediates like fixnums/keywords
 ;; are never collected.)
-;; ref-queue state: #(guardian pending-front pending-rear) — the pending refs as
-;; a front/rear two-list queue (rq-add! is one cons; the old single list was
-;; re-copied per append, O(n^2) across a mass eviction's pump).
+;; ref-queue state: #(guardian pending-front pending-rear mutex) — the pending
+;; refs as a front/rear two-list queue (rq-add! is one cons; the old single list
+;; was re-copied per append, O(n^2) across a mass eviction's pump).
 ;; reference state: #(weak-pair queue enqueued?).
+;;
+;; Every read or write of a queue's state holds its mutex (slot 3). Taking one
+;; entry out of a Chez guardian is an unlocked read-modify-write of its queue
+;; (cp0's inline-make-guardian: read the head cell, set the head to the cell's
+;; cdr, then clear the cell to (#f . #f)). Two threads that drain one guardian
+;; at once can both take the same head cell. The slower one then stores the
+;; cleared cdr, #f, as the guardian's head, and every later drain runs an
+;; unchecked (car #f): SIGSEGV at address 0xd, in every poll from then on
+;; (#2259). A JVM ReferenceQueue may be polled from any thread, so the lock is
+;; here and not left to the caller. Registering a referent ((guardian v ref) in
+;; make-reference) needs no lock: it goes on the registering thread's own list.
 (define (rq-guardian-of q) (vector-ref (jhost-state q) 0))
+(define (rq-mutex-of q) (vector-ref (jhost-state q) 3))
+;; under the queue's mutex
 (define (rq-add! q ref)
   (let ((st (jhost-state q))) (vector-set! st 2 (cons ref (vector-ref st 2)))))
-(define (rq-pump! q)                                  ; drain GC-reclaimed refs onto the queue
+;; under the queue's mutex: move GC-reclaimed refs onto the queue
+(define (rq-pump! q)
   (let loop ()
     (let ((rep ((rq-guardian-of q)))) (when rep (rq-add! q rep) (loop)))))
 (define (rq-poll q)
-  (rq-pump! q)
-  (let ((st (jhost-state q)))
-    (when (and (null? (vector-ref st 1)) (pair? (vector-ref st 2)))
-      (vector-set! st 1 (reverse (vector-ref st 2)))
-      (vector-set! st 2 '()))
-    (let ((l (vector-ref st 1)))
-      (if (null? l) jolt-nil (begin (vector-set! st 1 (cdr l)) (car l))))))
+  (jolt-with-mutex (rq-mutex-of q)
+    (rq-pump! q)
+    (let ((st (jhost-state q)))
+      (when (and (null? (vector-ref st 1)) (pair? (vector-ref st 2)))
+        (vector-set! st 1 (reverse (vector-ref st 2)))
+        (vector-set! st 2 '()))
+      (let ((l (vector-ref st 1)))
+        (if (null? l) jolt-nil (begin (vector-set! st 1 (cdr l)) (car l)))))))
+(define (rq-enqueue! q ref) (jolt-with-mutex (rq-mutex-of q) (rq-add! q ref)))
 (define (a-ref-queue? x) (and (jhost? x) (string=? (jhost-tag x) "ref-queue")))
 ;; Each reference class has its own tag (class-hierarchy.ss maps the tag to the
 ;; class), sharing one method table: the two differ only in the class they
@@ -2139,9 +2155,9 @@
         (cons "enqueue" (lambda (self)
           (let* ((st (jhost-state self)) (rq (vector-ref st 1)))
             (if (vector-ref st 2) #f
-                (begin (vector-set! st 2 #t) (when (a-ref-queue? rq) (rq-add! rq self)) #t)))))))
+                (begin (vector-set! st 2 #t) (when (a-ref-queue? rq) (rq-enqueue! rq self)) #t)))))))
 (alias-host-methods! "soft-ref" "weak-ref")
-(for-each (lambda (nm) (register-class-ctor! nm (lambda _ (make-jhost "ref-queue" (vector (make-guardian) '() '())))))
+(for-each (lambda (nm) (register-class-ctor! nm (lambda _ (make-jhost "ref-queue" (vector (make-guardian) '() '() (make-mutex))))))
           '("ReferenceQueue" "java.lang.ref.ReferenceQueue"))
 (register-host-methods! "ref-queue"
   (list (cons "poll" (lambda (self . _) (rq-poll self)))

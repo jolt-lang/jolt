@@ -321,6 +321,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A `java.lang.ref.ReferenceQueue` polled from several threads no longer
+  crashes the process** (#2259). Each queue is backed by a Chez guardian, and
+  taking an entry out of a guardian is not thread-safe. When two threads
+  polled one queue at once, both could take the same entry. One of them then
+  left the guardian's internal list broken, and from then on every `poll`
+  failed with `invalid memory reference`. A program saw this as a native fault
+  on a worker thread that never went away, as in Spindel's savepoint stress
+  test. Two pollers could also get the same reference, or a reference could
+  be lost. A queue now holds a lock while it takes entries out, so each
+  reference comes off the queue exactly once.
+
 - **`jolt path` and `-Spath` print a classpath Windows can split, and
   `-Scp` reads one.** Roots were joined with `:` on every platform, while
   `java.class.path` in the same process used `;` on Windows. There every

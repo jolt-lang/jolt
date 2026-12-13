@@ -1030,6 +1030,18 @@ else
   fails=$((fails + 1))
 fi
 
+# A ReferenceQueue polled from four threads while its referents are collected
+# hands out every reference exactly once (#2259): its guardian is drained under
+# the queue's lock, where two unlocked drains could corrupt it for good.
+rq_out="$($jolt run test/chez/refqueue-pollers.clj 2>&1)"
+if printf '%s' "$rq_out" | grep -q 'REFQUEUE-POLLERS OK'; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: refqueue-pollers"
+  printf '%s\n' "$rq_out" | grep -m3 "REFQUEUE-POLLERS\|invalid memory" | sed "s/^/    /"
+  fails=$((fails + 1))
+fi
+
 pt_out="$($jolt run test/chez/poller-retirement.clj 2>&1)"
 if printf '%s' "$pt_out" | grep -q 'POLLER-RETIREMENT OK'; then
   pass=$((pass + 1))
