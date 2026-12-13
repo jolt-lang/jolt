@@ -27,7 +27,39 @@
 ;; keywords interned -> identity
 (ok "kw eq"             (eq? (keyword #f "foo") (keyword #f "foo")))
 (ok "kw ns eq"          (eq? (keyword "a" "foo") (keyword "a" "foo")))
+(ok "kw fresh str eq"   (eq? (keyword (string-copy "a") (string-copy "foo"))
+                             (keyword (string-copy "a") (string-copy "foo"))))
+(ok "kw bare fresh eq"  (eq? (keyword #f (string-copy "foo")) (keyword #f (string-copy "foo"))))
 (ok "kw diff ns"        (not (eq? (keyword "a" "foo") (keyword #f "foo"))))
+(ok "kw nil vs empty ns" (not (eq? (keyword #f "foo") (keyword "" "foo"))))
+(ok "kw nil vs ns slash" (not (eq? (keyword #f "a/b") (keyword "a" "b"))))
+;; the two-arg host entry takes #f, the runtime's own "no namespace", as it
+;; takes nil: host code and the gates build bare keywords with (jolt-keyword #f
+;; name). Any other non-string still fails the String cast.
+(ok "jolt-keyword #f ns"  (eq? (jolt-keyword #f "foo") (keyword #f "foo")))
+(ok "jolt-keyword nil ns" (eq? (jolt-keyword jolt-nil (string-copy "foo")) (keyword #f "foo")))
+(ok "jolt-keyword str ns" (eq? (jolt-keyword (string-copy "a") "foo") (keyword "a" "foo")))
+(ok "jolt-keyword #t ns throws"
+    (guard (e (#t #t)) (jolt-keyword #t "foo") #f))
+(ok "jolt-keyword non-string name throws"
+    (guard (e (#t #t)) (jolt-keyword #f 1) #f))
+(ok "kw nul boundary"   (not (eq? (keyword "a" "\x0;b") (keyword "a\x0;" "b"))))
+(ok "kw lookup miss"    (and (not (keyword-lookup "vt-missing-ns" "vt-missing-name"))
+                             (not (keyword-lookup #f "vt-missing-bare-name"))))
+(ok "kw ns resize"
+    (let ((kws (let lp ((i 0) (acc '()))
+                 (if (= i 600) acc
+                     (lp (+ i 1)
+                         (cons (keyword (string-append "vt-ns-" (number->string (modulo i 20)))
+                                        (string-append "k/" (number->string i)))
+                               acc))))))
+      (let lp ((i 599) (xs kws))
+        (cond ((null? xs) #t)
+              ((eq? (car xs)
+                    (keyword (string-append "vt-ns-" (number->string (modulo i 20)))
+                             (string-append "k/" (number->string i))))
+               (lp (- i 1) (cdr xs)))
+              (else #f)))))
 (ok "kw?"               (keyword? (keyword #f "x")))
 (ok "kw not sym"        (not (jolt-symbol? (keyword #f "x"))))
 
