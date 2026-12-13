@@ -1790,8 +1790,9 @@
            (when (and (rdr-record-tag? tok) (not (rdr-edn-mode)) (not (rdr-read-eval?))
                       (not (rdr-suppress-read?)))
              (rdr-error s i "Record construction syntax can only be used when *read-eval* == true"))
-           (if (and (rdr-record-tag? tok) (not (and (rdr-suppress-read?) (not (rdr-edn-mode)))))
-               ;; #ns.Type{..}/[..] record literal
+           (if (and (rdr-record-tag? tok) (not (rdr-edn-mode)) (not (rdr-suppress-read?)))
+               ;; #ns.Type{..}/[..] source record literal. EDN passes dotted
+               ;; tags to its data readers just like any other tag.
                (values (rdr-record-ctor-form tok form) k)
                (values (rdr-make-tagged (keyword #f (string-append "#" tok)) form) k))))))))
 
