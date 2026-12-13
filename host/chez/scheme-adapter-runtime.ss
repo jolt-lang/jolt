@@ -55,8 +55,11 @@
 (define sa-collect-handler-installed? #f)
 (define sa-gc-collect-guard (lambda (collect!) (collect!)))
 (define sa-gc-cleanup-wakeup #f)
-;; The collector may still own the rendezvous mutex here. The wakeup must
-;; neither acquire a Scheme lock nor run a user callback.
+;; (sa-gc-set-cleanup-wakeup! wakeup): WAKEUP, a thunk, is called after every
+;; collection jolt runs, with the world still stopped (java.lang.ref.Cleaner's
+;; daemon, cleaner.ss, drains its guardian when woken). The collector may still
+;; own the rendezvous mutex there, so WAKEUP must neither acquire a Scheme lock
+;; nor run a user callback.
 (define (sa-gc-collect-and-notify! collect!)
   (sa-gc-collect-guard collect!)
   (when sa-gc-cleanup-wakeup (sa-gc-cleanup-wakeup)))

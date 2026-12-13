@@ -141,6 +141,15 @@
     (keep-live referent)
     (make-jhost "cleanable" cell)))
 
-(register-class-statics! "java.lang.ref.Cleaner" (list (cons "create" cleaner-create)))
+;; Cleaner.create(ThreadFactory) would give each Cleaner its own thread; every
+;; Cleaner here shares the one daemon, so that overload says so rather than
+;; ignoring the factory.
+(register-class-statics! "java.lang.ref.Cleaner"
+  (list (cons "create"
+              (case-lambda
+                (() (cleaner-create))
+                ((factory)
+                 (throw-jvm 'UnsupportedOperationException
+                            "Cleaner.create(ThreadFactory) is not supported; use Cleaner.create()"))))))
 (register-host-methods! "cleaner" (list (cons "register" cleaner-register)))
 (register-host-methods! "cleanable" (list (cons "clean" (lambda (self) (cleaner-run-once! (jhost-state self))))))

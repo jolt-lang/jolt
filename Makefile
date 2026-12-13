@@ -854,6 +854,13 @@ stacklimit: testbin
 footprint: testbin
 	@sh test/chez/footprint-test.sh target/release/jolt "$(CHEZ)"
 
+# java.lang.ref.Cleaner (host/chez/java/cleaner.ss): a live referent keeps its
+# action registered even when the Cleanable is dropped, clean runs it once
+# however explicit and GC-driven cleaning race, and a throwing or blocked
+# action leaves the shared daemon and later collections working.
+cleaner:
+	@$(CHEZ) --script host/chez/cli.ss test/chez/cleaner-test.clj
+
 # The nursery follows the collector's time share, bounded by the live set
 # (rt.ss jolt-install-gc-policy!): a churning program grows it past the 16MB floor
 # and no further than one checked probe past its live-set bound, the bound and
@@ -880,9 +887,6 @@ footprint: testbin
 # meant to fail takes `|| true` and the check after it decides; without it the
 # recipe exits there with no FAIL line (macOS's make 3.81 ignores .SHELLFLAGS,
 # which is why it only showed on Linux).
-cleaner:
-	@$(CHEZ) --script host/chez/cli.ss test/chez/cleaner-test.clj
-
 gcpolicy: testbin
 	@floor=16777216; t=test/gc_policy_test.clj; j=target/release/jolt; \
 	 trip() { env JOLT_NO_USER_DEPS=1 "$$@" $$j run $$t churn 2>&1 | sed -n 's/^trip //p'; }; \
