@@ -111,7 +111,11 @@
      (resolve-current [] {:tasks? true}))))
 
 (defn- print-roots [{:keys [roots]}]
-  (println (str/join ":" roots)))
+  (println (str/join java.io.File/pathSeparator roots)))
+
+(defn- split-classpath [cp]
+  (vec (remove str/blank?
+               (str/split cp (re-pattern (java.util.regex.Pattern/quote java.io.File/pathSeparator))))))
 
 ;; -Sdescribe's answer: the environment as one readable EDN map. Rendered a key
 ;; per line, in a fixed order, so it stays diffable — a jolt map of this size is
@@ -1470,7 +1474,7 @@
     "-Scp"
     (let [[cp & rest-args] more]
       (when (nil? cp) (throw (ex-info "-Scp needs a classpath argument" {})))
-      (binding [*cli-cp* (vec (remove str/blank? (str/split cp #":")))]
+      (binding [*cli-cp* (split-classpath cp)]
         (apply -main rest-args)))
 
     ;; -Sverbose — say where the resolution reads from and fetches into, then

@@ -151,6 +151,11 @@
     sa-uflvector-ref sa-uflvector-set!
     sa-ubytevector-ieee-single-native-ref sa-ubytevector-ieee-single-native-set!
     sa-ubytevector-ieee-double-native-ref sa-ubytevector-ieee-double-native-set!
+    sa-ubytevector-u16-ref sa-ubytevector-s16-ref sa-ubytevector-u16-set!
+    sa-ubytevector-u32-ref sa-ubytevector-s32-ref sa-ubytevector-u32-set!
+    sa-ubytevector-u64-ref sa-ubytevector-s64-ref sa-ubytevector-u64-set! sa-ubytevector-s64-set!
+    sa-ubytevector-ieee-single-ref sa-ubytevector-ieee-single-set!
+    sa-ubytevector-ieee-double-ref sa-ubytevector-ieee-double-set!
     ;; define-syntax here: only Chez's annotations carry source positions
     sa-define-sourced-syntax))
 
@@ -303,6 +308,20 @@
          (let ((bv (make-u8vector 8 0))) (sa-ubytevector-ieee-double-native-set! bv 0 -0.1)
            (list (u8vector-ref bv 7) (sa-ubytevector-ieee-double-native-ref bv 0)))
          (list #xbf -0.1))
+  (check "sa-ubytevector endian s64/ieee-double round-trip"
+         (let ((bv (make-u8vector 20 0)))
+           (sa-ubytevector-s64-set! bv 1 -9223372036854775808 'big)
+           (sa-ubytevector-ieee-double-set! bv 9 -2.5 'little)
+           (list (u8vector-ref bv 1)
+                 (sa-ubytevector-s64-ref bv 1 'big)
+                 (sa-ubytevector-ieee-double-ref bv 9 'little)))
+         (list #x80 -9223372036854775808 -2.5))
+  (check "sa-flonum->s64 / sa-s64->flonum / f32-bits"
+         (list (sa-flonum->s64 -0.0)
+               (eqv? (sa-s64->flonum -9223372036854775808) -0.0)
+               (sa-flonum->f32-bits 1.5)
+               (sa-f32-bits->flonum #x3fc00000))
+         (list -9223372036854775808 #t #x3fc00000 1.5))
   (check "sa-vector-copy-range! (R7RS shape)"
          (let ((to (make-vector 5 0))) (sa-vector-copy-range! to 1 (vector 7 8 9) 1 3) to)
          (vector 0 8 9 0 0))
