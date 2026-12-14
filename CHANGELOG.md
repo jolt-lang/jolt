@@ -414,10 +414,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `(get t :jolt/deftype)` returned the type's tag. Now keyword and `get`
   return nil or the default, `contains?` throws `IllegalArgumentException`,
   and `count` throws `UnsupportedOperationException`, unless the type
-  implements `java.util.Collection` or `Map`, which count by `size`. Compiled
+  implements `java.util.Collection` or `Map`, which count by `size`, or
+  `Map$Entry`, which counts 2. Compiled
   code agrees: `(:a (->T 1))` no longer folds to the constructor argument.
   Defrecords, and deftypes that declare `valAt`, `containsKey` or `count`,
   are unaffected.
+
+- **Redefining a `defrecord` as a `deftype` makes a type that is not a
+  record.** Whether a type was a record was kept by its name, and a
+  redefinition never cleared it: `(deftype R [a])` after `(defrecord R [a])`
+  stayed `record?` and `map?` and kept its key lookup, and instances of a
+  `deftype` became records once a `defrecord` took the name. Each definition
+  now keeps its own answer, as each is its own class on the JVM.
 
 - **`assoc` and `conj` throw on a deftype that is not a collection.** A
   `deftype` with no `assoc` or `cons` method of its own, such as one that

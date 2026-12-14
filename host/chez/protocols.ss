@@ -133,16 +133,27 @@
   ;; source analyzed before now names the old class (rt.ss jolt-resolve-epoch)
   (jolt-resolve-epoch-bump!)
   (jolt-with-mutex rec-tbl-mu
-    (set! jolt-proto-epoch (fx+ jolt-proto-epoch 1))
     (let ((rtag (retire-desc! old-desc))
           (ti (hashtable-ref type-registry tag #f))
           (mi (hashtable-ref type-method-index tag #f)))
       (when ti (hashtable-set! type-registry rtag ti))
-      (when mi (hashtable-set! type-method-index rtag mi)))
+      (when mi (hashtable-set! type-method-index rtag mi))
+      ;; record-ness goes with the old class too (records.ss
+      ;; jrec-record?-uncached): a deftype redefining a defrecord's name is no
+      ;; record, and a defrecord redefinition sets the flag again when its
+      ;; register-record-type! runs.
+      (when (hashtable-ref chez-record-type-tbl tag #f)
+        (hashtable-set! chez-record-type-tbl rtag #t)
+        (hashtable-delete! chez-record-type-tbl tag)))
     (hashtable-delete! type-registry tag)
     (hashtable-delete! type-method-index tag)
     (hashtable-delete! type-class-memo tag)
-    (hashtable-delete! clone-registry tag))
+    (hashtable-delete! clone-registry tag)
+    ;; bumped AFTER the tables change: a derived vector (records-coll.ss
+    ;; jrdesc-derive-ifc) reads the epoch before it reads them, so one derived
+    ;; mid-retirement carries the old epoch and is re-derived, where bumping
+    ;; first let it stamp a half-moved answer with the new one
+    (set! jolt-proto-epoch (fx+ jolt-proto-epoch 1)))
   ;; the inference maps (records.ss chez-record-shapes-map, the protocol-methods
   ;; map) are built from these registries: dropping a type changes them.
   (chez-infer-registry-bump!))

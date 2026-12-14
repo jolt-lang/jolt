@@ -542,10 +542,12 @@
            ;; therefore outranks `length`, as it does on the JVM.
            ((vector-ref ifc 2) (jolt-invoke (jrec-charseq-length-method coll) coll))
            ;; then RT.countFrom's java.util.Collection and Map, by their size
-           ((and (or (jrec-type-isa? coll "java.util.Collection")
-                     (jrec-type-isa? coll "java.util.Map"))
-                 (jrec-cl coll "size"))
-            => (lambda (m) (jolt-invoke m coll)))
+           ;; (declared without one, the missing method), and a Map$Entry is 2
+           ((or (jrec-type-isa? coll "java.util.Collection")
+                (jrec-type-isa? coll "java.util.Map"))
+            (let ((m (jrec-cl coll "size")))
+              (if m (jolt-invoke m coll) (jrec-abstract-method-error coll "size"))))
+           ((jrec-type-isa? coll "java.util.Map$Entry") 2)
            ;; a deftype that is none of those has no count
            (else (throw-jvm 'UnsupportedOperationException
                             (string-append "count not supported on this type: "
@@ -884,10 +886,6 @@
   (register-pr-str-arm! pred (lambda (x) (jrec-pr x #f)))
   (register-pr-readable-arm! pred (lambda (x) (jrec-pr x #t))))
 
-;; records are map? and coll? (Clojure: a record IS an associative map). The
-;; predicates.ss vars hold a snapshot, so re-def-var! after extending. record? is
-;; the overlay's (some? (get x :jolt/deftype)) — works for free since the get
-;; override returns the tag for that key.
 ;; only a defrecord is a map (Clojure: a record IS an associative map); a bare
 ;; deftype is not. coll? additionally covers a deftype implementing a collection
 ;; interface. predicates.ss vars hold a snapshot, so re-def-var! after extending.

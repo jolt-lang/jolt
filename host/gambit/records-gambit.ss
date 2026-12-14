@@ -415,7 +415,7 @@
 
 (define (jrec-record?-uncached x)
   (and (jrec? x)
-       (hashtable-ref chez-record-type-tbl (jrec-tag x) #f)
+       (hashtable-ref chez-record-type-tbl (jrec-rtag x) #f)
        #t))
 
 (define (jrec-record? x)
@@ -1452,10 +1452,13 @@
             (jolt-count (jolt-seq coll)))
            ((vector-ref ifc 2)
             (jolt-invoke (jrec-charseq-length-method coll) coll))
-           ((and (or (jrec-type-isa? coll "java.util.Collection")
-                     (jrec-type-isa? coll "java.util.Map"))
-                 (jrec-cl coll "size")) =>
-            (lambda (m) (jolt-invoke m coll)))
+           ((or (jrec-type-isa? coll "java.util.Collection")
+                (jrec-type-isa? coll "java.util.Map"))
+            (let ((m (jrec-cl coll "size")))
+              (if m
+                  (jolt-invoke m coll)
+                  (jrec-abstract-method-error coll "size"))))
+           ((jrec-type-isa? coll "java.util.Map$Entry") 2)
            (else
             (throw-jvm
               'UnsupportedOperationException
@@ -1987,16 +1990,20 @@
 (define (retire-type-desc! tag old-desc)
   (retire-class-token! tag old-desc)
   (jolt-resolve-epoch-bump!)
-  (jolt-with-mutex rec-tbl-mu (set! jolt-proto-epoch (fx+ jolt-proto-epoch 1))
+  (jolt-with-mutex rec-tbl-mu
     (let ((rtag (retire-desc! old-desc))
           (ti (hashtable-ref type-registry tag #f))
           (mi (hashtable-ref type-method-index tag #f)))
       (when ti (hashtable-set! type-registry rtag ti))
-      (when mi (hashtable-set! type-method-index rtag mi)))
+      (when mi (hashtable-set! type-method-index rtag mi))
+      (when (hashtable-ref chez-record-type-tbl tag #f)
+        (hashtable-set! chez-record-type-tbl rtag #t)
+        (hashtable-delete! chez-record-type-tbl tag)))
     (hashtable-delete! type-registry tag)
     (hashtable-delete! type-method-index tag)
     (hashtable-delete! type-class-memo tag)
-    (hashtable-delete! clone-registry tag))
+    (hashtable-delete! clone-registry tag)
+    (set! jolt-proto-epoch (fx+ jolt-proto-epoch 1)))
   (chez-infer-registry-bump!))
 
 (define (prune-type-registry! keep?)

@@ -379,9 +379,12 @@
 (define chez-record-type-tbl (make-hashtable string-hash string=?))
 ;; The string-keyed lookup. jrec-record? answers from the per-type cache instead
 ;; (jrdesc-ifc-of), which is what derives its value; this is the one that reads the
-;; table, so nothing recurses.
+;; table, so nothing recurses. Keyed by the REGISTRY tag (jrec-rtag): a
+;; redefinition moves the flag to the retired descriptor's tag
+;; (protocols.ss retire-type-desc!), so a defrecord's old instances stay records
+;; and a deftype that takes the name over is not one.
 (define (jrec-record?-uncached x)
-  (and (jrec? x) (hashtable-ref chez-record-type-tbl (jrec-tag x) #f) #t))
+  (and (jrec? x) (hashtable-ref chez-record-type-tbl (jrec-rtag x) #f) #t))
 (define (jrec-record? x) (and (jrec? x) (vector-ref (jrdesc-ifc-of x) 3)))
 ;; every deftype/defrecord tag, and a simple-name -> tag index. An extend-protocol
 ;; in a DIFFERENT ns names the type bare (it is :import-ed), so register-method
@@ -860,8 +863,9 @@
            (jrdesc-ifc-of x))))))
 ;; The last descriptor jrec-ref found to be a defrecord's (slot 3 of the derived
 ;; vector). A descriptor only ever becomes a record's -- register-record-type!
-;; runs after the deftype ctor made it, and the defrecord-type table never drops
-;; a tag -- so a hit needs no epoch: one eq? where the derived vector's own hit
+;; runs after the deftype ctor made it, and a redefinition moves the flag to the
+;; old descriptor's registry tag rather than dropping it (jrec-record?-uncached)
+;; -- so a hit needs no epoch: one eq? where the derived vector's own hit
 ;; is three top-level reads and an add, ~4 ns on every (get rec k). Replaced
 ;; whole by a racing writer, so a reader sees one record's descriptor or another.
 ;; Slot 17 also keys an unknown type's fields (an image's instance whose code is
