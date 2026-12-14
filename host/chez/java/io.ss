@@ -3879,9 +3879,13 @@
 ;;
 ;; State (concurrency.ss reads the same slots):
 ;;   #(thunk done? mutex cond interrupt-box started? name-box thread-id daemon
-;;     priority java-id uncaught-handler thread-group fiber)
+;;     priority java-id uncaught-handler thread-group fiber proxy)
 ;; fiber is the fiber a VIRTUAL thread's object stands for, #f for a platform
-;; thread's (virtual-thread-object below).
+;; thread's (virtual-thread-object below). proxy is the (proxy [Thread] ...)
+;; standing over this object, #f when there is none: the tables below keep this
+;; object, and what Java code is handed (currentThread, getAllStackTraces, an
+;; uncaught handler's argument) is jthread-visible-object, the proxy when there
+;; is one, so a call on it reaches the proxy's overrides.
 ;; thread-id is the runtime's (get-thread-id) of the running thread, #f before
 ;; start; java-id is getId/threadId, assigned at construction as the JVM assigns
 ;; it, 1 for the boot thread as the JVM's main is. Once a thread runs, its name,
@@ -3892,12 +3896,15 @@
 (define (next-java-thread-id!)
   (jolt-with-mutex java-thread-id-mu
     (let ((n java-thread-id-next)) (set! java-thread-id-next (+ n 1)) n)))
+(define jthread-proxy-slot 14)
+(define (jthread-visible-object t)
+  (or (vector-ref (jhost-state t) jthread-proxy-slot) t))
 (define (make-thread-object thunk name started? tid daemon priority ibox)
   (make-jhost "user-thread"
               (vector thunk #f (make-mutex) (jolt-make-cv) ibox started? (box name) tid
                       daemon priority
                       (if (eqv? tid jolt-boot-thread-id) 1 (next-java-thread-id!))
-                      #f #f #f)))
+                      #f #f #f #f)))
 ;; A fiber's Thread object: a JVM virtual thread's surface. Its flag is the fiber's
 ;; own box, it is a daemon, its name is the empty string a virtual thread gets when
 ;; none is given, and it has no runtime thread id (slot 7 #f), since the OS thread
@@ -4057,9 +4064,9 @@
     (cond ((null? ids) m)
           ((memv (car ids) seen) (loop (cdr ids) seen m))
           (else (loop (cdr ids) (cons (car ids) seen)
-                      (jolt-assoc m (thread-handle-for-id (car ids))
+                      (jolt-assoc m (jthread-visible-object (thread-handle-for-id (car ids)))
                                   (jolt-ref-array '() "java.lang.StackTraceElement")))))))
-(let ((statics (list (cons "currentThread" current-thread-handle)
+(let ((statics (list (cons "currentThread" (lambda () (jthread-visible-object (current-thread-handle))))
                      (cons "getAllStackTraces" all-stack-traces))))
   (register-class-statics! "Thread" statics)
   (register-class-statics! "java.lang.Thread" statics))

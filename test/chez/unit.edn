@@ -2588,6 +2588,14 @@
   {:suite "core / StackTraceElement->vec" :expr "(StackTraceElement->vec (first (.getStackTrace (Thread/currentThread))))" :expected "[java.lang.Thread getStackTrace \"Thread.java\" -1]"}
   ;; an unbound var reads as a per-cell sentinel naming its var (JVM Var$Unbound
   ;; parity) on every read surface: a plain compiled read, var-get, and deref/@.
+  ;; Var.getThreadBindingFrame / resetThreadBindingFrame and jolt.host/capture-binding-frame-without
+  ;; (dyn-binding.ss): a capture keeps each visible pair, so a set! through it is seen by the stack
+  ;; it came from, drops the omitted var and every shadowed pair, and keeps a future's conveyed floor.
+  {:suite "vars / binding frames" :label "capture drops the omitted var and shadowed pairs and shares the kept ones" :expr "(do (def ^:dynamic kept-frame-v :root) (def ^:dynamic omitted-frame-v :root) (let [views (binding [kept-frame-v :outer omitted-frame-v :outer] (binding [kept-frame-v :inner omitted-frame-v :inner] (let [saved (clojure.lang.Var/getThreadBindingFrame) stripped ((requiring-resolve 'jolt.host/capture-binding-frame-without) #'omitted-frame-v) inner (try (clojure.lang.Var/resetThreadBindingFrame stripped) (let [visible [kept-frame-v omitted-frame-v]] (set! kept-frame-v :updated) visible) (finally (clojure.lang.Var/resetThreadBindingFrame saved)))] [inner kept-frame-v omitted-frame-v])))] (conj views kept-frame-v omitted-frame-v)))" :expected "[[:inner :root] :updated :inner :root :root]"}
+  {:suite "vars / binding frames" :label "a capture keeps a future's conveyed floor" :expr "(do (def ^:dynamic floor-a 1) (def ^:dynamic floor-b 2) (binding [floor-a 10 floor-b 20] @(future (let [saved (clojure.lang.Var/getThreadBindingFrame)] (try (clojure.lang.Var/resetThreadBindingFrame ((requiring-resolve 'jolt.host/capture-binding-frame-without) #'floor-b)) [floor-a floor-b (try (pop-thread-bindings) :popped (catch IllegalStateException _ :floor))] (finally (clojure.lang.Var/resetThreadBindingFrame saved)))))))" :expected "[10 2 :floor]"}
+  {:suite "vars / binding frames" :label "a var not bound captures the stack as it is" :expr "(do (def ^:dynamic unbound-frame-v 1) (binding [*print-length* 3] (identical? (clojure.lang.Var/getThreadBindingFrame) ((requiring-resolve 'jolt.host/capture-binding-frame-without) #'unbound-frame-v))))" :expected "true"}
+  {:suite "vars / binding frames" :label "capture refuses a non-var" :expr "((requiring-resolve 'jolt.host/capture-binding-frame-without) 42)" :expected :throws}
+  {:suite "vars / binding frames" :label "reset refuses what is not a frame" :expr "(clojure.lang.Var/resetThreadBindingFrame [1 2])" :expected :throws}
   {:suite "vars / unbound" :expr "(do (declare uv-a) (pr-str uv-a))" :expected "\"#object[clojure.lang.Var$Unbound 0 \\\"Unbound: #'user/uv-a\\\"]\""}
   {:suite "vars / unbound" :expr "(do (declare uv-b) (pr-str (var-get (var uv-b))))" :expected "\"#object[clojure.lang.Var$Unbound 0 \\\"Unbound: #'user/uv-b\\\"]\""}
   {:suite "vars / unbound" :expr "(do (declare uv-c) (pr-str (deref (var uv-c))))" :expected "\"#object[clojure.lang.Var$Unbound 0 \\\"Unbound: #'user/uv-c\\\"]\""}
@@ -2825,7 +2833,7 @@
  {:suite "records-ctor-arity" :expr "(do (defrecord ArC9b [x y]) (try (->ArC9b 1 2 3) (catch clojure.lang.ArityException e :arity-throw)))" :expected ":arity-throw"}
  {:suite "records-ctor-arity" :expr "(do (defrecord ArC9c [x y]) (->ArC9c 1 2))" :expected "#user.ArC9c{:x 1, :y 2}"}
  ;; Stage C — assoc applies ^double coercion on record fields
- {:suite "records-assoc-double" :expr "(do (deftype DblC10 [^double x]) (.getName (class (.-x (assoc (->DblC10 1) :x 2)))))" :expected "\"java.lang.Double\""}
+ {:suite "records-assoc-double" :expr "(do (defrecord DblC10 [^double x]) (.getName (class (.-x (assoc (->DblC10 1) :x 2)))))" :expected "\"java.lang.Double\""}
  ;; Stage D — range step 0 repeats start infinitely
  {:suite "seq-range-step-zero" :expr "(take 3 (range 5 10 0))" :expected "(5 5 5)"}
  ;; Stage D — binding does not auto-deref var-cell

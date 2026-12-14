@@ -125,7 +125,11 @@
       (let-values (((wake wait) (if (eq? (sa-os-family) 'windows)
                                     (cleaner-win-wakeup)
                                     (cleaner-posix-wakeup))))
-        (fork-thread/daemon #t (lambda () (cleaner-worker! wait)))
+        ;; Dormant: until something is registered the daemon only waits on the
+        ;; wakeup and drains an empty guardian, running no jolt code, so creating
+        ;; a Cleaner does not by itself put the process on the multi-threaded
+        ;; paths (lazy-bridge.ss fork-thread-dormant). cleaner-register marks it.
+        (fork-thread-dormant (lambda () (cleaner-worker! wait)))
         (sa-gc-set-cleanup-wakeup! wake)
         (set! cleaner-started? #t))))
   (make-jhost "cleaner" #f))
@@ -133,6 +137,12 @@
 (define (cleaner-register self referent action)
   (when (or (jolt-nil? referent) (jolt-nil? action))
     (throw-jvm 'NullPointerException jolt-nil))
+  ;; The action is a second mutator: the daemon runs it while the program's own
+  ;; threads run, and it can touch any jolt value they can. Flip before the
+  ;; registration exists, on the registering thread, for the reason
+  ;; jolt-register-shutdown-hook! does (concurrency.ss): flipping as the daemon
+  ;; wakes would let it force a cell published without a release fence.
+  (jolt-mark-mt!)
   (let* ((token (box #f))
          (cell (box (cons (ephemeron-cons referent token) (runnable->thunk action)))))
     (jolt-with-mutex cleaner-registrations-mutex

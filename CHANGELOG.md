@@ -16,6 +16,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   shares one daemon, so a blocked action delays the others;
   `Cleaner.create(ThreadFactory)` throws `UnsupportedOperationException`.
 
+- **Binding frames and reachability fences.**
+  `Var/getThreadBindingFrame` and `Var/resetThreadBindingFrame` save and
+  install a thread's whole binding stack. A restored stack shares its bindings
+  with the original, so a `set!` under it is visible in both. Writes are still
+  refused from any thread or fiber except the one that bound the var.
+  `jolt.host/capture-binding-frame-without` captures the visible bindings minus
+  one var and leaves the installed stack alone.
+  `Reference/reachabilityFence` keeps its argument reachable up to the call.
+
+- **Switches for hunting intermittent memory faults** (#2259, #2266). When
+  jolt hits an `invalid memory reference`, it now writes to stderr what it was
+  doing: the faulting address and pc, the thread, how many collections had
+  run, the procedure the pc is in (or the C library and symbol), and up to 40
+  Scheme frames under it. It also keeps the fault's frames, so a caught fault's
+  `.getStackTrace`, a `clojure.test` error and the uncaught-exception report
+  show the Clojure functions that were running. Before this they showed only
+  the catch, or nothing, because Chez resets the stack before it raises the
+  error. Set `JOLT_FAULT` to change this:
+  - `JOLT_FAULT=report` is the default. At most three reports are written per
+    process.
+  - `JOLT_FAULT=abort` writes the report, then lets the signal kill the
+    process, leaving a core dump to open in gdb where `ulimit -c` allows.
+  - `JOLT_FAULT=off` keeps Chez's own behaviour.
+
+  `JOLT_CHECK_HEAP=1` runs Chez's heap verifier before and after every
+  collection. It aborts at the first collection that finds a bad pointer or a
+  missing write-barrier mark, printing what it found on stdout. That catches
+  corruption at most one collection after it happens, not whenever the program
+  next trips over it. It is slow: about 9x on a small program. `JOLT_GC_POLICY=chez`
+  collects on Chez's own schedule instead of jolt's GC policy, to A/B whether a
+  fault depends on that policy. These combine with the existing switches:
+  `JOLT_GC_TRIP_BYTES` (a small value forces frequent collections),
+  `JOLT_GC_LOG=1`, `JOLT_SPECIALIZE=0` (the specializer only runs under
+  `JOLT_TRACE=0` anyway), `JOLT_TIERUP_THRESHOLD=0` and `JOLT_AOT_CACHE=0`.
+  The fault report and frames need jolt's patched Chez (chez-patches/0016). A
+  jolt built against a stock Chez behaves as before.
+
 - **`ProcessHandle.parent` and `ProcessHandle.info`.** `(.parent
   (ProcessHandle/current))` answers an `Optional` of the parent's handle, empty
   when the parent is unknown or gone, and `(.info h)` a `ProcessHandle$Info`
@@ -326,6 +363,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   two-element vector takes 18 ns and 80 bytes instead of 72 ns and 192, and
   an empty range returns the shared empty vector without allocating.
 
+- **A traced tail call no longer calls a procedure to record its site.**
+  `jolt-site!` was a top-level procedure on Chez, so every tail call in code
+  compiled with tracing on (the default when running from source) paid a call
+  for one register store. It is now syntax that expands to the store.
+
 ### Fixed
 
 - **Intermittent `invalid memory reference` in long runs** (#2266). After a
@@ -341,6 +383,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `string-hasheq` in about one CI job in six, and the process kept faulting
   afterwards, because the bad car stayed in the cache. jolt now carries a Chez
   patch for both, and a gate that runs each case under Chez's heap verifier.
+
+- **A `java.lang.ref.ReferenceQueue` polled from several threads no longer
+  crashes the process** (#2259). Each queue is backed by a Chez guardian, and
+  taking an entry out of a guardian is not thread-safe. When two threads
+  polled one queue at once, both could take the same entry. One of them then
+  left the guardian's internal list broken, and from then on every `poll`
+  failed with `invalid memory reference`. A program saw this as a native fault
+  on a worker thread that never went away, as in Spindel's savepoint stress
+  test. Two pollers could also get the same reference, or a reference could
+  be lost. A queue now holds a lock while it takes entries out, so each
+  reference comes off the queue exactly once.
+
+- **A `java.lang.ref.Reference` makes one trip through its queue, as on the
+  JVM.** A reference that `.enqueue` put on its queue was put there again when
+  its referent was collected, and so was one the program had `.clear`ed. Now a
+  reference is enqueued at most once and a cleared one is not enqueued by the
+  collector. `.enqueue` now clears the referent and answers false for a
+  reference with no queue. `.isEnqueued` is false once the reference is
+  polled. `ReferenceQueue.remove` used to answer nil at once, like `poll`, so a
+  cleaner thread's `(.remove q)` loop spun or died on the nil. It now waits for
+  a reference: for its timeout in ms, or with no timeout or 0, until one
+  arrives. It throws `InterruptedException` when the thread is interrupted
+  and `IllegalArgumentException` for a negative timeout.
+
+- **`assoc` and `conj` throw on a deftype that is not a collection.** A
+  `deftype` with no `assoc` or `cons` method of its own, such as one that
+  implements only `ILookup`, was handled like a record: `assoc` copied it with
+  the field changed or an extension map added, and `conj` of a map entry did the
+  same. Both now throw `ClassCastException`, naming `Associative` or
+  `IPersistentCollection`, as on the JVM. Records and deftypes that define
+  these methods are unaffected.
+
+- **The HashMap family looks a key up by calling `equals` on the lookup key,
+  as the JDK does.** Chez hands a table's comparator the stored key first, so
+  `HashMap`, `LinkedHashMap`, `WeakHashMap`, `Properties`, `ConcurrentHashMap`,
+  `HashSet`, `LinkedHashSet` and `Map.of`/`Set.of` asked the stored key.
+  When `equals` is asymmetric the answers differed: a strong probe written to
+  match a weakly held key missed it (replikativ/spindel#489).
+  `java.util.Hashtable` still asks the stored key, as the JDK's does.
 
 - **`jolt path` and `-Spath` print a classpath Windows can split, and
   `-Scp` reads one.** Roots were joined with `:` on every platform, while

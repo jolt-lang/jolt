@@ -32,6 +32,7 @@ call-on-main-thread-async
 call-with-capture
 call-with-read-opts
 callable-host?
+capture-binding-frame-without
 catvec
 chez-number-literal
 class-ancestors

@@ -1028,6 +1028,16 @@
 ;; (malli's fast-registry: (doto (HashMap. 1024 0.25) (.putAll m)) then .get).
 (define (hm-hash k) (let ((h (jolt-hash k)))
                       (bitwise-and (if (and (integer? h) (exact? h)) (abs h) 0) #x3FFFFFFF)))
+;; The family's key equality. Chez calls a table's equivalence with the STORED
+;; key first; the JDK's HashMap, LinkedHashMap, HashSet, WeakHashMap,
+;; ConcurrentHashMap and Map.of/Set.of all test `k == key || key.equals(k)`,
+;; calling equals on the lookup key (the probe). The two orders agree for any
+;; symmetric equals; they differ for one that is not, such as a transient strong
+;; probe that knows how to match a weakly held key that only matches its own kind
+;; (replikativ/spindel#489). java.util.Hashtable asks the stored key
+;; (e.key.equals(key)) and keeps its own table (jutil-concurrent.ss).
+(define (hm-key=? stored probe)
+  (or (eq? stored probe) (jolt=2 probe stored)))
 (define (hm-tbl self) (vector-ref (jhost-state self) 0))
 ;; insertion order for iteration (seq/keySet/values/entrySet render
 ;; deterministically; the JVM's hash order is arbitrary, insertion order is the
@@ -1119,10 +1129,11 @@
   (if (eq? (hashtable-equivalence-function (hm-tbl self)) eq?) (eq? a b) (jolt=2 a b)))
 ;; an empty table of this map's kind (weak, identity, or equality-keyed)
 (define (hm-like-table self)
-  (let* ((t (hm-tbl self)) (id? (eq? (hashtable-equivalence-function t) eq?)))
-    (cond ((hashtable-weak? t) (if id? (make-weak-eq-hashtable) (make-weak-hashtable hm-hash jolt=2)))
-          (id? (make-eq-hashtable))
-          (else (make-hashtable hm-hash jolt=2)))))
+  (let* ((t (hm-tbl self)) (same-key? (hashtable-equivalence-function t)))
+    (cond ((hashtable-weak? t) (if (eq? same-key? eq?) (make-weak-eq-hashtable)
+                                                      (make-weak-hashtable hm-hash same-key?)))
+          ((eq? same-key? eq?) (make-eq-hashtable))
+          (else (make-hashtable hm-hash same-key?)))))
 ;; A removal detaches what was handed out for the key (an entrySet node keeps
 ;; the value it last saw, as the JDK's removed Node does); jutil-coll-views.ss
 ;; installs the hook once a map has handed one out.
@@ -1220,7 +1231,7 @@
                 (seq->list (jolt-seq src)))))
 (register-class-ctor! "HashMap"
   (lambda args
-    (let* ((ht (make-hashtable hm-hash jolt=2))
+    (let* ((ht (make-hashtable hm-hash hm-key=?))
            (self (make-jhost "hashmap" (hm-state ht '()))))
       (when (and (pair? args) (not (number? (car args))))
         (hm-copy-into-ordered! self (car args)))
@@ -1382,7 +1393,7 @@
 (define (make-properties-jhost . defaults)
   (props-own-monitor!
     (make-jhost "properties"
-                (props-state (make-hashtable hm-hash jolt=2) (quote ())
+                (props-state (make-hashtable hm-hash hm-key=?) (quote ())
                              (if (pair? defaults) (car defaults) #f) #f))))
 (define (props-slot self i)
   (let ((st (jhost-state self)))
@@ -1495,7 +1506,7 @@
 ;; going through to the override store.
 (define (make-system-properties m override-tbl)
   (let ((self (props-own-monitor!
-                (make-jhost "properties" (props-state (make-hashtable hm-hash jolt=2) (quote ()) #f override-tbl)))))
+                (make-jhost "properties" (props-state (make-hashtable hm-hash hm-key=?) (quote ()) #f override-tbl)))))
     (for-each (lambda (e)
                 (hm-note-key! self (jolt-nth e 0))
                 (hashtable-set! (hm-tbl self) (jolt-nth e 0) (jolt-nth e 1)))
@@ -1527,7 +1538,7 @@
 ;; the key go through. Which OTHER keys share the bin is the JDK's table layout,
 ;; so only the claimed key itself is refused here (known-divergences).
 (define (make-chm-jhost . args)
-  (let ((self (make-jhost "chm" (chm-state (make-hashtable hm-hash jolt=2)))))
+  (let ((self (make-jhost "chm" (chm-state (make-hashtable hm-hash hm-key=?)))))
     (when (and (pair? args) (not (number? (car args))))
       (chm-put-all! self (car args)))
     self))
@@ -1546,7 +1557,7 @@
   (let ((st (jhost-state self)))
     (let loop ()
       (unless (null? (vector-ref st 3))
-        (let ((on-k (filter (lambda (c) (jolt=2 (chm-claim-key c) k)) (vector-ref st 3))))
+        (let ((on-k (filter (lambda (c) (hm-key=? (chm-claim-key c) k)) (vector-ref st 3))))
           (cond ((null? on-k))
                 ((not (eqv? (chm-claim-owner (car on-k)) (chm-owner)))
                  (vector-set! st 5 (fx+ (vector-ref st 5) 1))
@@ -1694,7 +1705,7 @@
 ;; hashtables hold their keys weakly under jolt's own hash and equality), so an
 ;; entry whose key nothing else holds goes at the next collection, as on the JDK.
 (define (make-weak-hashmap-jhost . args)
-  (let ((self (make-jhost "jx-weak-hashmap" (hm-state (make-weak-hashtable hm-hash jolt=2) (list 'v)))))
+  (let ((self (make-jhost "jx-weak-hashmap" (hm-state (make-weak-hashtable hm-hash hm-key=?) (list 'v)))))
     (when (and (pair? args) (not (number? (car args)))) (hm-copy-into-ordered! self (car args)))
     self))
 (register-class-ctor! "WeakHashMap" make-weak-hashmap-jhost)
@@ -1908,7 +1919,7 @@
 (define (hs->list self) (hm-keys-ordered self))
 (define (hs-ctor tag)
   (lambda args
-    (let* ((ht (make-hashtable hm-hash jolt=2))
+    (let* ((ht (make-hashtable hm-hash hm-key=?))
            (self (make-jhost tag (hm-state ht '()))))
       (when (and (pair? args) (not (number? (car args))))
         (for-each (lambda (e)
@@ -1927,7 +1938,7 @@
                  (string-append "Negative number of " what ": " (jolt-str-render-one n))))
     (make)))
 (register-class-statics! "java.util.HashMap"
-  (list (cons "newHashMap" (hm-sized-new "mappings" (lambda () (make-jhost "hashmap" (hm-state (make-hashtable hm-hash jolt=2) '())))))))
+  (list (cons "newHashMap" (hm-sized-new "mappings" (lambda () (make-jhost "hashmap" (hm-state (make-hashtable hm-hash hm-key=?) '())))))))
 (register-class-statics! "java.util.HashSet"
   (list (cons "newHashSet" (hm-sized-new "elements" (lambda () ((hs-ctor "hashset")))))))
 ;; the linked subclasses inherit them
@@ -2093,25 +2104,99 @@
 ;; pressure — its SoftCache evicts more eagerly than the JVM's, but it is genuine
 ;; GC eviction, not an unbounded strong cache. Immediates like fixnums/keywords
 ;; are never collected.)
-;; ref-queue state: #(guardian pending-front pending-rear) — the pending refs as
-;; a front/rear two-list queue (rq-add! is one cons; the old single list was
-;; re-copied per append, O(n^2) across a mass eviction's pump).
-;; reference state: #(weak-pair queue enqueued?).
+;; ref-queue state: #(guardian pending-front pending-rear mutex) — the pending
+;; refs as a front/rear two-list queue (rq-add! is one cons; the old single list
+;; was re-copied per append, O(n^2) across a mass eviction's pump).
+;; reference state: #(weak-pair queue status). The status is where the reference
+;; is on its one trip through its queue, the JVM's Reference.queue states:
+;;   #f        not enqueued yet: the collector enqueues it when its referent goes
+;;   cleared   cleared by the program (.clear) before that: the collector no
+;;             longer enqueues it, as on the JVM, where a cleared reference has no
+;;             referent left to discover; an explicit .enqueue still may
+;;   enqueued  on its queue, put there by the collector or by .enqueue
+;;   dequeued  taken off by poll or remove, and never enqueued again
+;; So a reference comes off its queue at most once. The guardian still holds a
+;; reference that was enqueued by hand or cleared until its referent goes, and
+;; rq-pump! then drops it rather than queueing it a second time.
+;;
+;; Every read or write of a queue's state, and every status change of a reference
+;; registered with it, holds the queue's mutex (slot 3). Taking one entry out of
+;; a Chez guardian is an unlocked read-modify-write of its queue (cp0's
+;; inline-make-guardian: read the head cell, set the head to the cell's cdr, then
+;; clear the cell to (#f . #f)). Two threads that drain one guardian at once can
+;; both take the same head cell. The slower one then stores the cleared cdr, #f,
+;; as the guardian's head, and every later drain runs an unchecked (car #f):
+;; SIGSEGV at address 0xd, in every poll from then on (#2259). A JVM
+;; ReferenceQueue may be polled from any thread, so the lock is here and not left
+;; to the caller. Registering a referent ((guardian v ref) in make-reference)
+;; needs no lock: it goes on the registering thread's own list.
 (define (rq-guardian-of q) (vector-ref (jhost-state q) 0))
+(define (rq-mutex-of q) (vector-ref (jhost-state q) 3))
+(define (reference-status r) (vector-ref (jhost-state r) 2))
+(define (reference-status-set! r s) (vector-set! (jhost-state r) 2 s))
+;; under the queue's mutex
 (define (rq-add! q ref)
+  (reference-status-set! ref 'enqueued)
   (let ((st (jhost-state q))) (vector-set! st 2 (cons ref (vector-ref st 2)))))
-(define (rq-pump! q)                                  ; drain GC-reclaimed refs onto the queue
+;; under the queue's mutex: move the references whose referents the collector
+;; reclaimed onto the queue, all but those already enqueued or cleared
+(define (rq-pump! q)
   (let loop ()
-    (let ((rep ((rq-guardian-of q)))) (when rep (rq-add! q rep) (loop)))))
+    (let ((rep ((rq-guardian-of q))))
+      (when rep
+        (unless (reference-status rep) (rq-add! q rep))
+        (loop)))))
 (define (rq-poll q)
-  (rq-pump! q)
-  (let ((st (jhost-state q)))
-    (when (and (null? (vector-ref st 1)) (pair? (vector-ref st 2)))
-      (vector-set! st 1 (reverse (vector-ref st 2)))
-      (vector-set! st 2 '()))
-    (let ((l (vector-ref st 1)))
-      (if (null? l) jolt-nil (begin (vector-set! st 1 (cdr l)) (car l))))))
+  (jolt-with-mutex (rq-mutex-of q)
+    (rq-pump! q)
+    (let ((st (jhost-state q)))
+      (when (and (null? (vector-ref st 1)) (pair? (vector-ref st 2)))
+        (vector-set! st 1 (reverse (vector-ref st 2)))
+        (vector-set! st 2 '()))
+      (let ((l (vector-ref st 1)))
+        (if (null? l)
+            jolt-nil
+            (let ((r (car l)))
+              (vector-set! st 1 (cdr l))
+              (reference-status-set! r 'dequeued)
+              r))))))
+;; ReferenceQueue.remove() and remove(timeout): wait for a reference, for at most
+;; timeout ms when it is positive, forever when it is 0 (the JDK's reading), and
+;; throw InterruptedException when the thread is interrupted while it waits.
+;; It used to be poll, answering nil at once, so a cleaner thread's
+;; (loop [] (let [r (.remove q)] ... (recur))) spun, or died on the nil.
+;;
+;; Polled, not a condition wait. Most references arrive from the collector, and
+;; nothing runs when it fills a guardian except the after-collect hook, which runs
+;; with the world stopped: taking the queue's mutex there to signal a waiter
+;; would deadlock on a thread stopped while holding it. So the wait naps and
+;; looks again, the nap growing from 1ms to 64ms so an idle cleaner thread wakes
+;; 16 times a second. jolt-pause-ms parks a fiber rather than its carrier. The
+;; interrupt is read between naps, so it lands within one nap, not at once.
+(define rq-remove-max-pause-ms 64)
+(define (rq-remove q timeout)
+  (let ((ms (jnum->exact timeout)))
+    (when (negative? ms)
+      (throw-jvm (quote IllegalArgumentException) "Negative timeout value"))
+    (let ((deadline (and (positive? ms) (mono-deadline ms))))
+      (let loop ((pause 1))
+        (let ((r (rq-poll q)))
+          (cond ((not (jolt-nil? r)) r)
+                ((and deadline (mono-due? deadline)) jolt-nil)
+                (else
+                  (jolt-interrupt-poll-check! "ReferenceQueue.remove")
+                  (jolt-pause-ms (if deadline (max 0 (min pause (mono-ms-until deadline))) pause))
+                  (loop (min rq-remove-max-pause-ms (* 2 pause))))))))))
 (define (a-ref-queue? x) (and (jhost? x) (string=? (jhost-tag x) "ref-queue")))
+;; the queue a reference was made with, or #f
+(define (reference-queue r)
+  (let ((rq (vector-ref (jhost-state r) 1))) (and (a-ref-queue? rq) rq)))
+;; Reference.reachabilityFence(obj): obj stays strongly reachable until the call,
+;; so a weak or soft reference to it (or a Cleaner watching it) cannot fire
+;; before the code ahead of the fence is done with it. Chez's keep-live is the
+;; same contract: the compiler may not drop obj before this point.
+(register-class-statics! "java.lang.ref.Reference"
+  (list (cons "reachabilityFence" (lambda (obj) (keep-live obj) jolt-nil))))
 ;; Each reference class has its own tag (class-hierarchy.ss maps the tag to the
 ;; class), sharing one method table: the two differ only in the class they
 ;; report, and a WeakReference used to report as a SoftReference.
@@ -2128,24 +2213,55 @@
 (define (reference-referent self)
   (let ((r (car (vector-ref (jhost-state self) 0))))
     (if (bwp-object? r) jolt-nil r)))
+(define (reference-forget-referent! self) (set-car! (vector-ref (jhost-state self) 0) jolt-nil))
+;; Reference.clear(): the referent goes, and the collector will not enqueue the
+;; reference for it. Unless the collector got there first: a referent already
+;; reclaimed (its weak car is the bwp object) has its reference waiting in the
+;; guardian, which on the JVM is already pending, and that enqueue still lands.
+(define (reference-clear! self)
+  (let ((rq (reference-queue self)))
+    (if rq
+        (jolt-with-mutex (rq-mutex-of rq)
+          (unless (or (reference-status self) (bwp-object? (car (vector-ref (jhost-state self) 0))))
+            (reference-status-set! self 'cleared))
+          (reference-forget-referent! self))
+        (reference-forget-referent! self))
+    jolt-nil))
+;; Reference.enqueue(): clears the referent, queue or not, then answers whether it
+;; put the reference on its queue: false with no queue, and false once it has
+;; been enqueued, by the collector or by hand, even after it was dequeued.
+(define (reference-enqueue! self)
+  (reference-forget-referent! self)
+  (let ((rq (reference-queue self)))
+    (and rq
+         (jolt-with-mutex (rq-mutex-of rq)
+           (and (memq (reference-status self) '(#f cleared))
+                (begin (rq-add! rq self) #t))))))
+;; Reference.isEnqueued(): on its queue now, by the collector included, so the
+;; guardian is drained first
+(define (reference-enqueued? self)
+  (let ((rq (reference-queue self)))
+    (and rq
+         (jolt-with-mutex (rq-mutex-of rq)
+           (rq-pump! rq)
+           (eq? (reference-status self) 'enqueued)))))
 (register-host-methods! "weak-ref"
   (list (cons "get" reference-referent)
-        (cons "clear" (lambda (self) (set-car! (vector-ref (jhost-state self) 0) jolt-nil) jolt-nil))
+        (cons "clear" reference-clear!)
         ;; Reference.refersTo(obj): identity against the referent, so a cleared
         ;; reference refers to null — the JDK 16 spelling of "is it still x"
         ;; that avoids strengthening the referent the way get() does.
         (cons "refersTo" (lambda (self x) (eq? (reference-referent self) x)))
-        (cons "isEnqueued" (lambda (self) (vector-ref (jhost-state self) 2)))
-        (cons "enqueue" (lambda (self)
-          (let* ((st (jhost-state self)) (rq (vector-ref st 1)))
-            (if (vector-ref st 2) #f
-                (begin (vector-set! st 2 #t) (when (a-ref-queue? rq) (rq-add! rq self)) #t)))))))
+        (cons "isEnqueued" reference-enqueued?)
+        (cons "enqueue" reference-enqueue!)))
 (alias-host-methods! "soft-ref" "weak-ref")
-(for-each (lambda (nm) (register-class-ctor! nm (lambda _ (make-jhost "ref-queue" (vector (make-guardian) '() '())))))
+(for-each (lambda (nm) (register-class-ctor! nm (lambda _ (make-jhost "ref-queue" (vector (make-guardian) '() '() (make-mutex))))))
           '("ReferenceQueue" "java.lang.ref.ReferenceQueue"))
 (register-host-methods! "ref-queue"
-  (list (cons "poll" (lambda (self . _) (rq-poll self)))
-        (cons "remove" (lambda (self . _) (rq-poll self)))))
+  (list (cons "poll" (lambda (self) (rq-poll self)))
+        (cons "remove" (case-lambda
+                         ((self) (rq-remove self 0))
+                         ((self timeout) (rq-remove self timeout))))))
 
 ;; ---- StringReader -----------------------------------------------------------
 ;; state: a vector #(string pos marked).
@@ -4070,7 +4186,9 @@
 ;; splits the namespace); Keyword.intern is `keyword`; Keyword.find answers only
 ;; a keyword the intern table already holds, nil otherwise, as on the JVM.
 (register-class-statics! "clojure.lang.Var"
-  (list (cons "find" (lambda (sym) (jolt-find-var sym)))
+  (list (cons "getThreadBindingFrame" (lambda () (dyn-binding-stack)))
+        (cons "resetThreadBindingFrame" jolt-reset-thread-binding-frame!)
+        (cons "find" (lambda (sym) (jolt-find-var sym)))
         ;; Var.intern is NOT clojure.core/intern: the two-argument overload takes a
         ;; symbol and findOrCreates the namespace, where clojure.core/intern raises
         ;; on a missing one; and only the Namespace overload takes a root, so a
