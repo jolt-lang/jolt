@@ -2347,8 +2347,8 @@
 ;; descriptor with another's slot; a racing writer can drop an entry, which is
 ;; one more miss. Only a defrecord's slot is cached: a record's field-first
 ;; lookup is fixed for the life of its descriptor (a redefinition makes a new
-;; descriptor, which misses), while a bare deftype's fields can be masked later
-;; by a valAt it gains (records.ss jrdesc-mask-fields!).
+;; descriptor, which misses), and a bare deftype has no field-first lookup at
+;; all (records.ss jrec-ref).
 (define jolt-kw-site-poly 3)
 (define (jolt-kw-site) (make-vector 3 0))
 (define (jolt-kw-entries-add x e)
@@ -2375,8 +2375,9 @@
               ;; megamorphic: the record's own lookup, nothing remembered
               ((eq? x #t) (jrec-ref m k d))
               (else
-               (let ((i (jrec-get-index m k)))
-                 (when (and (fx>? n 1) (jrec-record? m) (not (eq? k jolt-deftype-kw)))
+               (let* ((rec? (jrec-record? m))
+                      (i (and rec? (jrec-field-index m k))))
+                 (when (and (fx>? n 1) rec? (not (eq? k jolt-deftype-kw)))
                    (let ((e (if i (cons desc i) (vector desc))))
                      (cond ((eqv? c 0) (vector-set! site 1 e))
                            ((fx<=? n 2))
