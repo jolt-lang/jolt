@@ -42,6 +42,11 @@
    (load-shared-object #f)
    (catching (lambda () ((foreign-procedure "memset" (uptr int size_t) void) 16 0 8)))
    (printf "count ~a\n" (fault-count)))
+  ((string=? case "sent")
+   ;; a SIGSEGV sent with raise, not raised by a faulting instruction
+   (load-shared-object #f)
+   (catching (lambda () ((foreign-procedure "raise" (int) int) 11)))
+   (printf "survived\n"))
   ((string=? case "thread")
    (let ((m (make-mutex)) (c (make-condition)) (out #f))
      (fork-thread (lambda ()

@@ -857,9 +857,11 @@ footprint: testbin
 # java.lang.ref.Cleaner (host/chez/java/cleaner.ss): a live referent keeps its
 # action registered even when the Cleanable is dropped, clean runs it once
 # however explicit and GC-driven cleaning race, and a throwing or blocked
-# action leaves the shared daemon and later collections working.
+# action leaves the shared daemon and later collections working. Under
+# JOLT_GC_POLICY=chez too, whose collections wake it as the policy's do.
 cleaner:
 	@$(CHEZ) --script host/chez/cli.ss test/chez/cleaner-test.clj
+	@JOLT_GC_POLICY=chez $(CHEZ) --script host/chez/cli.ss test/chez/cleaner-stock-policy.clj
 
 # The nursery follows the collector's time share, bounded by the live set
 # (rt.ss jolt-install-gc-policy!): a churning program grows it past the 16MB floor

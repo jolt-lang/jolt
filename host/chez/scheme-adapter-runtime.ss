@@ -1806,12 +1806,15 @@
   (if (sa-gc-stock-policy?)
       (sa-gc-install-stock-collect!)
       (sa-gc-install-policy-collect! maintain observe)))
-;; JOLT_GC_POLICY=chez: Chez's own schedule, through the guard. Answers #f, as a
-;; target that cannot hook collection does, so rt.ss runs without a ceiling.
+;; JOLT_GC_POLICY=chez: Chez's own schedule, through the guard and with the
+;; Cleaner's wakeup after it, as every other handler here has: without the
+;; wakeup no Cleaner action ran until something called System/gc. Answers #f,
+;; as a target that cannot hook collection does, so rt.ss runs without a
+;; ceiling.
 (define (sa-gc-install-stock-collect!)
   (collect-request-handler
     (lambda ()
-      (sa-gc-collect-guard
+      (sa-gc-collect-and-notify!
         (lambda ()
           (if sa-full-collect-requested?
               (begin

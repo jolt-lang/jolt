@@ -101,10 +101,18 @@ check "h: report" '^jolt:   in inner\+0x' "$tmp/frames.err"
 check "h: abort noted" '^jolt: JOLT_FAULT=abort' "$tmp/frames.err"
 check_eq "h: killed by SIGSEGV" "$status" 139
 
-# i. saving frames never corrupts the heap (Chez's verifier aborts if it does)
+# i. a sent SIGSEGV (kill, raise) says so rather than naming a bogus address,
+#    and under JOLT_FAULT=abort still ends the process: returning from the
+#    handler does not fault again as a faulting instruction does
+run sent JOLT_FAULT=abort
+check "i: sent noted" '^jolt: invalid memory reference \(SIGSEGV\) #1 sent by kill or raise' "$tmp/sent.err"
+check_not "i: no survival" '^survived$' "$tmp/sent.out"
+check_eq "i: killed by SIGSEGV" "$status" 139
+
+# j. saving frames never corrupts the heap (Chez's verifier aborts if it does)
 run stress
-check "i: verified heap" '^stress kept 120 errors 0$' "$tmp/stress.out"
-check_eq "i: exit" "$status" 0
+check "j: verified heap" '^stress kept 120 errors 0$' "$tmp/stress.out"
+check_eq "j: exit" "$status" 0
 
 if [ "$fails" -eq 0 ]; then
   echo "fault-context: $total/$total passed"

@@ -12,7 +12,7 @@ diff --git a/c/schsig.c b/c/schsig.c
  #include "system.h"
  #include <setjmp.h>
  #include <errno.h>
-@@ -668,6 +672,16 @@ static void init_signal_handlers(void) {
+@@ -668,6 +672,16 @@
  
  #include <signal.h>
  #include <fcntl.h>
@@ -29,7 +29,7 @@ diff --git a/c/schsig.c b/c/schsig.c
  
  static void handle_signal(INT sig, siginfo_t *si, void *data);
  static IBOOL enqueue_scheme_signal(ptr tc, INT sig);
-@@ -778,6 +792,328 @@ void S_register_scheme_signal(iptr sig) {
+@@ -778,6 +792,357 @@
      sigaction(sig, &act, (struct sigaction *)0);
  }
  
@@ -102,10 +102,14 @@ diff --git a/c/schsig.c b/c/schsig.c
 +}
 +
 +/* The code object a return address is in, or 0: the entry's top link, read
-+   as mkgc.ss trace-return-code reads it. */
++   as mkgc.ss trace-return-code reads it. The return-point header under RET
++   (what ENTRYOFFSET and ENTRYFRAMESIZE read) has to be in code too: a stray
++   word that only lands in a code segment may sit at its start, with unmapped
++   memory under it, and a fault inside this handler kills the process. */
 +static ptr jolt_fault_ret_code(uptr ret) {
 +  uptr co, c;
-+  if (!jolt_fault_in_code(ret)) return (ptr)0;
++  if (ret < size_rp_header || !jolt_fault_in_code(ret)
++      || !jolt_fault_in_code(ret - size_rp_header)) return (ptr)0;
 +  co = ENTRYOFFSET(ret) + (ret - (uptr)TO_PTR(ENTRYOFFSETADDR(ret)));
 +  c = ret - co;
 +  if (co > ret || !jolt_fault_in_code(c)) return (ptr)0;
@@ -253,11 +257,25 @@ diff --git a/c/schsig.c b/c/schsig.c
 +#endif
 +}
 +
++/* The signal was sent (kill, raise, pthread_kill, sigqueue) rather than
++   raised by a faulting instruction: si_addr is not an address then, and
++   returning from the handler runs on rather than faulting again. */
++static IBOOL jolt_fault_sent(siginfo_t *si) {
++  if (si == NULL) return 1;
++  if (si->si_code == SI_USER || si->si_code == SI_QUEUE) return 1;
++#ifdef SI_TKILL
++  if (si->si_code == SI_TKILL) return 1;
++#endif
++  return 0;
++}
++
 +/* Report the fault. Answers #t when the fault is to take its default action
-+   (JOLT_FAULT=abort): the caller returns, and the instruction faults again. */
++   (JOLT_FAULT=abort): the caller returns, and the instruction faults again,
++   or, for a signal that was sent, the signal raised here again arrives. */
 +static IBOOL jolt_fault_report(INT sig, siginfo_t *si, void *data, ptr tc, jolt_fault_stack *fs) {
-+  char line[320];
++  char line[320], where[64];
 +  uptr pc, sfp, cp, nth;
++  IBOOL sent = jolt_fault_sent(si);
 +  ptr code = (ptr)0;
 +  nth = __sync_add_and_fetch(&fault_report_count, 1);
 +  fs->ok = 0;
@@ -277,10 +295,14 @@ diff --git a/c/schsig.c b/c/schsig.c
 +      jolt_fault_write("jolt: further memory faults are not reported (JOLT_FAULT=abort stops at the first)\n");
 +    return 0;
 +  }
++  if (sent)
++    snprintf(where, sizeof(where), "sent by kill or raise (si_code %d)", si ? si->si_code : 0);
++  else
++    snprintf(where, sizeof(where), "at address 0x%llx", (unsigned long long)(uptr)si->si_addr);
 +  snprintf(line, sizeof(line),
-+           "jolt: %s #%lu at address 0x%llx, pc 0x%llx, thread %s%s\n",
++           "jolt: %s #%lu %s, pc 0x%llx, thread %s%s\n",
 +           sig == SIGSEGV ? "invalid memory reference (SIGSEGV)" : "bus error (SIGBUS)",
-+           (unsigned long)nth, (unsigned long long)(uptr)(si ? si->si_addr : NULL), (unsigned long long)pc,
++           (unsigned long)nth, where, (unsigned long long)pc,
 +           tc == (ptr)0 ? "not a Scheme thread" : (tc == TO_PTR(S_G.thread_context) ? "main" : "other"),
 +           (tc != (ptr)0 && THREAD_GC(tc)->during_alloc) ? ", inside the allocator or collector" : "");
 +  jolt_fault_write(line);
@@ -318,7 +340,10 @@ diff --git a/c/schsig.c b/c/schsig.c
 +    } else
 +#endif
 +      jolt_fault_write("jolt:   in C code\n");
-+    /* a C call from Scheme left its frame pointer in the thread context */
++    /* a C call from Scheme left its frame pointer in the thread context. An
++       __atomic call does not write it there, so under one this is where Scheme
++       last saved it, an older frame: the walk only prints, and checks each
++       frame it reads, so the worst case is frames that were left earlier */
 +    if (tc != (ptr)0) sfp = (uptr)SFP(tc);
 +  }
 +  if (tc != (ptr)0 && sfp != 0) jolt_fault_frames(tc, sfp);
@@ -329,6 +354,10 @@ diff --git a/c/schsig.c b/c/schsig.c
 +    act.sa_flags = 0;
 +    act.sa_handler = SIG_DFL;
 +    sigaction(sig, &act, (struct sigaction *)0);
++    /* a faulting instruction faults again on return; a sent signal would not
++       come back, so send it again: blocked while this handler runs, it is
++       delivered, with the default action, as the handler returns */
++    if (sent) raise(sig);
 +    return 1;
 +  }
 +  jolt_fault_write("jolt: (JOLT_FAULT=abort dumps core here instead; JOLT_FAULT=off silences this)\n");
@@ -358,7 +387,7 @@ diff --git a/c/schsig.c b/c/schsig.c
  static void handle_signal(INT sig, UNUSED siginfo_t *si, UNUSED void *data) {
  /* printf("handle_signal(%d) for tc %x\n", sig, UNFIX(get_thread_context())); fflush(stdout); */
    /* check for particular signals */
-@@ -817,9 +1153,13 @@ static void handle_signal(INT sig, UNUSED siginfo_t *si, UNUSED void *data) {
+@@ -817,9 +1182,13 @@
  #endif /* SIGBUS */
          case SIGSEGV: {
              ptr tc = get_thread_context();
@@ -372,7 +401,7 @@ diff --git a/c/schsig.c b/c/schsig.c
              else
                  S_error_reset("invalid memory reference");
              break;
-@@ -1014,6 +1354,8 @@ void S_jolt_signal_relay_init(void) {
+@@ -1014,6 +1383,8 @@
    Sforeign_symbol("(cs)jolt_signal_relay_fd", (void *)s_jolt_signal_relay_fd);
    Sforeign_symbol("(cs)jolt_signal_relay_set", (void *)s_jolt_signal_relay_set);
    Sforeign_symbol("(cs)jolt_signal_interrupt_init", (void *)s_jolt_signal_interrupt_init);
