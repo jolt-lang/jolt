@@ -596,6 +596,8 @@
       (let ((ifc (jrdesc-ifc-of coll)))
         (cond ((and (not (vector-ref ifc 14)) (jrec-cl coll "assoc"))
                => (lambda (m) (jolt-invoke m coll k v)))
+              ;; Lookup on a deftype does not make it an Associative.
+              ((not (jrec-record? coll)) (%r-jolt-assoc1 coll k v))
               (else
                (let ((i (and (keyword? k) (jrec-field-index coll k))))
                  (if i
@@ -839,11 +841,12 @@
 
 (register-conj-arm! (lambda (coll) (jrec-cl coll "cons"))
   (lambda (coll x) (jolt-invoke (jrec-cl coll "cons") coll x)))
-;; A plain defrecord (no IPersistentCollection.cons of its own) conjs a [k v] pair
-;; or map. Guarded to skip a deftype that declares its own cons — that method wins
+;; A defrecord (no IPersistentCollection.cons of its own) conjs a [k v] pair or
+;; map. Guarded to skip a deftype that declares its own cons — that method wins
 ;; (registered above but checked after this newer arm), so the guard preserves the
 ;; deftype's collection semantics (flatland.ordered's OrderedSet conjs a scalar).
-(register-conj-arm! (lambda (coll) (and (jrec? coll) (not (jrec-plain? coll)) (not (jrec-cl coll "cons"))))
+;; A deftype with neither is no collection: conj throws, as on the JVM.
+(register-conj-arm! (lambda (coll) (and (jrec-record? coll) (not (jrec-plain? coll)) (not (jrec-cl coll "cons"))))
   jrec-plain-conj)
 ;; peek/pop on a deftype implementing IPersistentStack (data.priority-map, which
 ;; core.cache's LRU/LU caches lean on) dispatch to its methods.

@@ -2493,15 +2493,14 @@
                   (hashtable-set! ns-cells-index ns b)
                   b))))
     (hashtable-set! b (var-cell-name c) c)))
-;; Code that loads on demand can own vars in NS before it has run (a lazy host
-;; file, lazy-shims.ss: jolt.host/json-parse-string). A listing of NS loads it
-;; first, so refer, ns-publics and ns-interns see what an eager boot would. #f
-;; until one registers. Called with no lock held.
-(define ns-listing-hook #f)
 ;; a LOCKED snapshot of one namespace's cells (like var-table-cells, the lock
 ;; covers only the snapshot — callers iterate outside it).
 (define (ns-cells-list ns)
-  (when ns-listing-hook (ns-listing-hook ns))
+  ;; code that loads on demand may own vars here before it has run (a lazy
+  ;; namespace unit, a lazy host file): load it first, so refer, ns-publics and
+  ;; ns-interns see what an eager boot would (var-table-miss-hook, below; no lock
+  ;; held here)
+  (when var-table-miss-hook (var-table-miss-hook ns #f))
   (jolt-with-mutex var-table-mu
     (let ((b (hashtable-ref ns-cells-index ns #f)))
       (if b (vector->list (hashtable-values b)) '()))))
@@ -2520,11 +2519,16 @@
 ;; first. #f until one registers, so a runtime with none tests one variable per
 ;; miss. Called with no lock held.
 (define var-table-miss-hook #f)
-;; F: (ns "ns/name") -> true when it loaded something, so the miss looks again.
-;; Hooks chain, newest first.
+;; F: (ns "ns/name") -> true when it loaded something, so the miss looks again;
+;; (ns #f) is a listing of NS (ns-cells-list), which wants every var there.
+;; Hooks chain, newest first: a miss stops at the first that loads, a listing
+;; asks them all.
 (define (add-var-table-miss-hook! f)
   (let ((prev var-table-miss-hook))
-    (set! var-table-miss-hook (if prev (lambda (ns k) (or (f ns k) (prev ns k))) f))))
+    (set! var-table-miss-hook
+          (if prev
+              (lambda (ns k) (if k (or (f ns k) (prev ns k)) (begin (f ns k) (prev ns k))))
+              f))))
 (define (var-table-miss! ns k)
   (and var-table-miss-hook
        (var-table-miss-hook ns k)
@@ -4785,6 +4789,7 @@
 ;; thread-local binding stack (dyn-binding.ss) into workers. pmap/pcalls/pvalues
 ;; (overlay, over `future`) light up once future-call exists here.
 (load "host/chez/java/concurrency.ss")
+(load "host/chez/java/cleaner.ss")
 ;; After concurrency.ss: take and poll wait as BlockingQueue.take does (ms->timeout).
 (lazy-load "host/chez/java/nio-watch.ss")          ; java.nio.file.WatchService (polling)
 (load "host/chez/thread-probe.ss")       ; OS thread state for the pinned-carrier sampler

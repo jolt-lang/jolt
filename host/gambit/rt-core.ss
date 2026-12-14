@@ -607,6 +607,9 @@
                   b))))
     (hashtable-set! b (var-cell-name c) c)))
 (define (ns-cells-list ns)
+  ;; a namespace whose code loads on demand has no bucket until it does: load
+  ;; it first (var-table-miss-hook, below; no lock held here)
+  (when var-table-miss-hook (var-table-miss-hook ns #f))
   (jolt-with-mutex var-table-mu
     (let ((b (hashtable-ref ns-cells-index ns #f)))
       (if b (vector->list (hashtable-values b)) '()))))
@@ -623,11 +626,16 @@
 ;; The miss hook mirrors host/chez/rt.ss: lazy namespace units and lazy host
 ;; files set it. Gambit registers neither, so it stays #f.
 (define var-table-miss-hook #f)
-;; F: (ns "ns/name") -> true when it loaded something, so the miss looks again.
-;; Hooks chain, newest first.
+;; F: (ns "ns/name") -> true when it loaded something, so the miss looks again;
+;; (ns #f) is a listing of NS (ns-cells-list), which wants every var there.
+;; Hooks chain, newest first: a miss stops at the first that loads, a listing
+;; asks them all.
 (define (add-var-table-miss-hook! f)
   (let ((prev var-table-miss-hook))
-    (set! var-table-miss-hook (if prev (lambda (ns k) (or (f ns k) (prev ns k))) f))))
+    (set! var-table-miss-hook
+          (if prev
+              (lambda (ns k) (if k (or (f ns k) (prev ns k)) (begin (f ns k) (prev ns k))))
+              f))))
 (define (var-table-miss! ns k)
   (and var-table-miss-hook
        (var-table-miss-hook ns k)

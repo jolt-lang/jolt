@@ -645,7 +645,7 @@
 (define (jxs-list s) (vector->list (jxs-vec s)))
 (define (jxs-has? s x) (when (jolt-nil? x) (jx-npe)) (hashtable-contains? (vector-ref (jhost-state s) 1) x))
 (define (make-jx-imm-set xs dup-error?)
-  (let ((ht (make-hashtable hm-hash jolt=2)))
+  (let ((ht (make-hashtable hm-hash hm-key=?)))
     (let loop ((xs (jx-no-nulls! xs)) (acc '()))
       (cond ((null? xs)
              (let ((v (list->vector (reverse acc))))
@@ -690,7 +690,7 @@
 (register-host-methods! "jx-kvholder"
   (list (cons "setValue" (lambda (self v) (throw-jvm 'UnsupportedOperationException "not supported")))))
 (define (make-jx-imm-map pairs)
-  (let ((ht (make-hashtable hm-hash jolt=2)))
+  (let ((ht (make-hashtable hm-hash hm-key=?)))
     (let loop ((ps pairs) (acc '()))
       (cond ((null? ps)
              (let ((v (list->vector (reverse acc))))

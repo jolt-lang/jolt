@@ -21,6 +21,7 @@
 #   (h) a require, and a qualified call with no require, both load it
 #   (i) the doc attaches that moved with it still land on its vars
 #   (j) loaded from inside another namespace, it interns nothing there
+#   (k) all-ns lists a unit's namespaces before it loads, and their vars load it
 
 root="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
 cd "$root"
@@ -108,6 +109,16 @@ check "(i) the moved doc attaches reach the unit's vars" "The base to use for pr
 expr_j='(ns zz.user) (clojure.pprint/pprint 1) (println (count (ns-interns (quote zz.user))) (str *ns*))'
 check "(j) loading from another namespace interns nothing there" "1
 0 zz.user" "$("$jolt" -e "$expr_j" 2>&1)"
+
+# (k) all-ns answers the same before a unit loads as after it, without loading
+# it; reading a listed namespace's vars loads it
+expr_k='(println (contains? (set (map ns-name (all-ns))) (quote jolt.passes.inline)) (contains? (set (map ns-name (all-ns))) (quote clojure.pprint)) (jolt.host/compiler-back-loaded?))'
+check "(k) all-ns lists units' namespaces without loading them" "true true false" "$("$jolt" -e "$expr_k" 2>&1)"
+check "(k) and loads no unit" "0" "$(JOLT_DEBUG_LAZY_UNITS=1 "$jolt" -e "$expr_k" 2>&1 >/dev/null | grep -c 'loading lazy unit' || true)"
+expr_k2='(let [n (first (filter #(= (quote jolt.passes.inline) (ns-name %)) (all-ns)))] (println (pos? (count (ns-publics n))) (jolt.host/compiler-back-loaded?)))'
+check "(k) ns-publics of a listed back namespace loads it" "true true" "$("$jolt" -e "$expr_k2" 2>&1)"
+expr_k3='(println (contains? (ns-publics (quote clojure.pprint)) (quote pprint)))'
+check "(k) ns-publics of clojure.pprint with no require loads it" "true" "$("$jolt" -e "$expr_k3" 2>&1)"
 
 echo "lazy-units smoke: $pass passed, $fails failed"
 [ "$fails" -eq 0 ]

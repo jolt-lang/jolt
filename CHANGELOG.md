@@ -9,6 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`java.lang.ref.Cleaner`.** `Cleaner/create`, `.register` and
+  `Cleanable.clean`. An action runs once, either from `clean` or on a daemon
+  thread after its referent is collected, and stays registered while the
+  referent is reachable even if the `Cleanable` is dropped. Every Cleaner
+  shares one daemon, so a blocked action delays the others;
+  `Cleaner.create(ThreadFactory)` throws `UnsupportedOperationException`.
+
+- **Binding frames and reachability fences.**
+  `Var/getThreadBindingFrame` and `Var/resetThreadBindingFrame` save and
+  install a thread's whole binding stack. A restored stack shares its bindings
+  with the original, so a `set!` under it is visible in both. Writes are still
+  refused from any thread or fiber except the one that bound the var.
+  `jolt.host/capture-binding-frame-without` captures the visible bindings minus
+  one var and leaves the installed stack alone.
+  `Reference/reachabilityFence` keeps its argument reachable up to the call.
+
 - **`ProcessHandle.parent` and `ProcessHandle.info`.** `(.parent
   (ProcessHandle/current))` answers an `Optional` of the parent's handle, empty
   when the parent is unknown or gone, and `(.info h)` a `ProcessHandle$Info`
@@ -51,8 +67,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   existing libc probe when no tzfile is available. On Android, where bionic
   keeps every zone in one bundled `tzdata` file rather than a file per zone,
   zones are read out of that bundle (the tzdata module's copy, then the system
-  image's). A zone is read once per process, so a tzdata update installed
-  while it runs is seen after a restart, as libc does with `TZ` unchanged.
+  image's). Each parsed zone is cached once per process, and `TZDIR` is read
+  once at startup and fixed for TZif lookups (using that directory exclusively
+  when set and non-empty, or `/usr/share/zoneinfo` and bionic's bundles when
+  unset or empty), so mid-process `TZDIR` changes and tzdata updates do not
+  affect zones served by the TZif reader until restart, as libc does with `TZ`
+  unchanged. Two paths still read the live environment: on uncached bundle
+  misses (when startup `TZDIR` is unset or empty and `/usr/share/zoneinfo`
+  lacks the zone), `ANDROID_TZDATA_ROOT` and `ANDROID_ROOT` are read live
+  while already-cached bundle zones keep their cached entries; and lookups
+  that fall back to the libc probe (zones absent from the startup TZif source,
+  leap-second or malformed files, unparseable POSIX footers, and POSIX `TZ`
+  strings) follow libc's own live `TZDIR` handling (e.g. glibc honours
+  mid-process `TZDIR` changes there).
 
 - **The browser bundle boots faster.** Gambit's JavaScript backend scans every
   key on a lookup into any table whose test isn't `eq?`, so interning the
@@ -70,6 +97,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- **Unhinted `<`, `>`, `<=` and `>=` compare fixnums and doubles inline.** Two
+  fixnums take an `fx` compare and two doubles an `fl` compare, on Chez and
+  Gambit, before the generic numeric path. A loop of fixnum compares is 20%
+  faster, doubles 43%, `(fib 30)` 8%; ratio and bigint compares pay for the
+  extra type tests, 5% and 3% slower.
 - **Source loads read the compiler's dynamic vars through their cells.**
   `*unchecked-math*`, `*allow-unresolved-vars*`, `*compiler-options*`,
   `*assert*`, `*ns*` and `jolt.host/*invoke-rewrite*` were looked up by name
@@ -115,6 +147,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a time: `(apply ->R8 v)` drops from 168 ns to 83 and `(apply + v)` from 330
   ns to 123.
 
+- **Faster keyword interning, `String`-from-bytes decoding, and transient
+  collection builds.** Two-arg `(keyword ns name)` now probes grow-only
+  open-addressed intern tables directly without allocating a combined
+  `"ns\0name"` key (namespaced hit drops from ~58 ns to 18–30 ns, bare hit
+  from 21 ns to 13 ns). `String` constructors over byte arrays and bytevectors
+  use fixed-arity `case-lambda` dispatch and decode slices directly from the
+  backing bytevector without intermediate slice copies (`hibyte` slices ~1.7–1.9x
+  faster, UTF-8 / ISO-8859-1 / US-ASCII slices ~2.5–3.9x faster). Editable HAMT
+  nodes track `dmap` and `nmap` separately so `enode-freeze` runs in a single
+  unchecked pass, empty hash transients materialize a 1-entry `hnode` directly,
+  and `conj!`/`persistent!` fast-path native transients (1-entry transient sets
+  ~2.0x faster, small transient vectors ~1.6–1.9x faster, 9-entry hash maps
+  ~1.13x faster).
+
 - **Faster `random-uuid` and 128-bit `java.util.UUID` representation.** `juuid`
   now stores its 128 bits directly as two signed 64-bit integers (`msb`, `lsb`)
   with a lazily formatted and cached canonical string, eliminating hex
@@ -130,6 +176,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   round-trip 1224.0 → 252.3 ns/op (~4.9x), `(compare u1 u2)` 897.0 → 55.7 ns/op
   (~16x), `(hash u)` 487.0 → 122.9 ns/op (~4.0x). State-image format 18 reads
   legacy `chez-juuid-v1` records from format 2–17 images transparently.
+
+- **Native bytevector accessors for `ByteBuffer` and zero-allocation
+  `Double`/`Float` raw-bit casts.** `java.nio.ByteBuffer` (`getLong`/`putLong`,
+  `getDouble`/`putDouble`, `getFloat`/`putFloat`, `getInt`/`putInt`,
+  `getShort`/`putShort`, `getChar`/`putChar`) and its typed buffer views now
+  read and write backing bytevectors directly through Chez's native endian-aware
+  `bytevector-*` accessors instead of byte-by-byte bignum loops, with NaN
+  payloads, `-0.0`, infinities, unaligned offsets and signaling float NaNs
+  preserved identically to the JVM. `sa-flonum->bits` / `sa-flonum->s64` read
+  the 64-bit payload straight from the flonum, and `sa-bits->flonum`,
+  `sa-s64->flonum`, `sa-flonum->f32-bits` and `sa-f32-bits->flonum` reuse a
+  per-thread 8-byte scratch buffer instead of allocating per call.
+  Micro-benchmarks (200k ops, median of 7): `ByteBuffer` `getLong` 61.0 → 21.2
+  ns/op (~2.9x), `putLong` 63.7 → 18.2 ns/op (~3.5x), `getDouble` 67.3 → 21.4
+  ns/op (~3.1x), `putDouble` 94.6 → 26.3 ns/op (~3.6x),
+  `Double/doubleToRawLongBits` 46.6 → 16.9 ns/op (~2.8x),
+  `Double/longBitsToDouble` 53.4 → 27.3 ns/op (~2.0x),
+  `Float/floatToRawIntBits` 148.4 → 11.9 ns/op (~12.5x),
+  `Float/intBitsToFloat` 79.2 → 13.5 ns/op (~5.9x); `jolt-fressian`
+  `encode-double-arr-1000` 100.4 → 30.8 µs/op (~3.3x) and
+  `decode-double-arr-1000` 74.4 → 28.3 µs/op (~2.6x).
+
+- **UUID, `java.util.Date`, and `java.sql.Timestamp` instance methods hit the
+  record call-site cache.** Registered `juuid`, `jinst`, and `jts` with
+  `register-record-method-resolver!` (`host/chez/java/io.ss`,
+  `host/chez/java/inst-time.ss`) so repeated `.method` calls resolve directly
+  from the per-site cache instead of walking `method-dispatch-arms` on every
+  invocation. Micro-benchmarks (1M calls, median of 5): `UUID.getMostSignificantBits`
+  118.9 → 24.2 ns (~4.9x), `UUID.getLeastSignificantBits` 126.0 → 23.7 ns
+  (~5.3x), `UUID.toString` 238.0 → 10.2 ns (~23x), `UUID.hashCode` 150.9 →
+  41.9 ns (~3.6x), `UUID.equals` 378.3 → 17.1 ns (~22x), `Date.getTime` 93.1 →
+  8.1 ns (~11.5x), `Date.equals` 195.8 → 9.5 ns (~21x), `Date.before`/`after`
+  161 → 10.0 ns (~16x), `Timestamp.getNanos` 136.9 → 14.3 ns (~9.6x);
+  `jolt-fressian` `encode-event` drops from 6.68 to 5.51 µs/op (-17.5%) and
+  `encode-bulk-100` from 397.11 to 298.92 µs/op (-24.7%).
 
 - **Sentinel-exception backtracking is about 4x faster.** A `try` whose catch
   only tests `(identical? e SENTINEL)` and rethrows otherwise, the pattern
@@ -170,6 +251,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `(aget a i)` on a byte or long array at an in-range index is read in
   `nth`'s array arm instead of through three more calls; a 115-byte scan
   without a `^bytes` hint went from ~2.1x the hinted scan to ~1.25x (#2177).
+
+- **An `if` on `zero?`, `pos?`, `neg?` or a two-argument `=` skips the
+  truthiness test.** Those calls compile to inline forms on Chez, and the
+  check that lets a test answering a real boolean skip `jolt-truthy?` didn't
+  know the inline names, so every such `if` paid for the extra call. A count-down loop on `(zero? j)` went from about 16 to 10 ms over ten
+  million steps, and one on `(= j 0)` from 36 to 32.
 
 - **A first run loads as fast as one with the cache off.** On an AOT cache
   miss, emitting each form's Scheme for the cache took longer than analysing
@@ -243,8 +330,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   bookkeeping `cond->` from 237 ns to 157. `bench/cond_edits.clj`
   measures these shapes.
 
+- **`subvec` on a persistent vector is about 3-9x faster.** A native vector
+  with in-range indices is sliced in one allocation: `(subvec v 1)` on a
+  two-element vector takes 18 ns and 80 bytes instead of 72 ns and 192, and
+  an empty range returns the shared empty vector without allocating.
+
 ### Fixed
 
+- **`assoc` and `conj` throw on a deftype that is not a collection.** A
+  `deftype` with no `assoc` or `cons` method of its own, such as one that
+  implements only `ILookup`, was handled like a record: `assoc` copied it with
+  the field changed or an extension map added, and `conj` of a map entry did the
+  same. Both now throw `ClassCastException`, naming `Associative` or
+  `IPersistentCollection`, as on the JVM. Records and deftypes that define
+  these methods are unaffected.
+
+- **The HashMap family looks a key up by calling `equals` on the lookup key,
+  as the JDK does.** Chez hands a table's comparator the stored key first, so
+  `HashMap`, `LinkedHashMap`, `WeakHashMap`, `Properties`, `ConcurrentHashMap`,
+  `HashSet`, `LinkedHashSet` and `Map.of`/`Set.of` asked the stored key.
+  When `equals` is asymmetric the answers differed: a strong probe written to
+  match a weakly held key missed it (replikativ/spindel#489).
+  `java.util.Hashtable` still asks the stored key, as the JDK's does.
+
+- **`jolt path` and `-Spath` print a classpath Windows can split, and
+  `-Scp` reads one.** Roots were joined with `:` on every platform, while
+  `java.class.path` in the same process used `;` on Windows. There every
+  drive-absolute root (`C:\...`) holds a `:`, so a program splitting the
+  printed classpath cut each root in two, and `-Scp "$(jolt -Spath)"` ran
+  against `C` and the rest of each path. Both now use the platform's path
+  separator, `;` on Windows and `:` elsewhere, as the clj CLI does.
 - **`extend-protocol` and `extend-type` extend the record a bare name means,
   not a host class with the same simple name.** A namespace that defines or
   imports its own `Pattern`, `Date` or `Matcher` and extends a protocol to it
@@ -261,6 +376,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the new var when Tier-0 recompiles it hot. The same holds across `remove-ns`.
   A `refer-clojure` that runs after a `:require` maps clojure.core's names
   back over the referred ones, as on the JVM.
+- **A `^long` or `^double` param no longer breaks a loop that Tier-0 moves to
+  compiled code.** When the param's last use was the loop's init, as in
+  `(defn f [^long start] (loop [i start] ...))`, the move cast the param's
+  cleared frame slot with `(long start)` and threw `ClassCastException` once
+  the loop got hot. That happened at the same call every run, a few hundred
+  calls in. The move now re-hints only the outer locals the loop names.
+- **Syntax-quote reads names as the JVM does (#2237).** A name with a `.`
+  past its first character stays as written, so `` `foo.bar `` isn't
+  qualified to the current namespace and `` `s/String. `` keeps its alias. A
+  class outside `java.lang` isn't resolved without an import: `` `File ``
+  reads as `user/File` and `` `Locale/getDefault `` as written. `read-string`
+  also keeps a form's own metadata through syntax-quote, so
+  `` `(^:once fn* []) `` holds the `^:once`, and it quotes `true`, `false` and
+  `nil` in a list template as the JVM's reader does.
+
 - **`:refer :all` and `use` copy the target's public vars when they run.**
   A var the target namespace defines afterwards is no longer referred, as on
   the JVM.
@@ -396,6 +526,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   syntax-quotes and resolves as on the JVM, in code, through `resolve` and as a
   hint. The fully munged spelling jolt printed before still reads back.
 
+- **`#Class[args]` calls any class's constructor, and a record literal takes
+  only keyword keys (#2239).** `#java.util.Date[0]` reads as a Date, where
+  jolt looked for a `java.util/->Date` fn and threw. `#user.R{"a" 1}` throws
+  `Unreadable defrecord form` instead of reading `"a"` as an extra key.
+
 - **`Throwable.setStackTrace` exists.** `getStackTrace` returns the elements
   that were set, including after a rethrow, and a nil array throws
   `NullPointerException`. slingshot's `throw+` calls it on every throw of a
@@ -437,6 +572,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   used to bind `c` to the first element of the rest, where Clojure throws
   "Unsupported binding form, only :as can follow & parameter". jolt now throws
   the same error; `[a & b :as all]` still binds as before.
+
+- **`zero?` through its var is right about `0.0`, and `zero?`, `pos?` and
+  `neg?` as values are faster.** `clojure.core` redefined the three over the
+  host's procedures in Clojure, and its `zero?` compared with `=`, so
+  `(@#'zero? 0.0)` and `((resolve 'zero?) -0.0)` were false, and its errors
+  weren't the JVM's. Compiled calls and values already used the host
+  procedures. The vars now hold them too, and the procedures answer a fixnum
+  first, so over ten million calls the var went from about 92 to 74 ms and a
+  value such as `(filter zero? xs)` from about 70 to 60.
+
+- **`#()` counts a `%` wherever the reader meets one (#2238).** A `%` in
+  metadata, as in `#(identity ^{:k %} [])`, one in a form `#_` discards, and
+  one inside a `#?` that `:read-cond :preserve` keeps each name a parameter
+  now, as on the JVM. So `#(vector %1 #_%&)` takes any number of arguments,
+  where it threw on more than one.
 
 - **Four small differences from the JVM are gone.** `nth` on a `Matcher`
   reads its last match's groups, as `.group` does. The `partition-all`
@@ -486,11 +636,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   digit 23 from base 24 up, and it now stays part of the number there. Below
   base 24, `2r1010N` still reads as 10.
 
+- **Eight number and token spellings read as on the JVM (#2236).** A number
+  now ends at any macro character, so `1#` reads as `1` and `[1%]` as
+  `[1 %]`. `0x1F.`, `08N`, `0_x52` and a radix literal whose base isn't
+  `[1-9][0-9]?`, such as `010r10` or `1e1r1`, are invalid numbers where jolt
+  read a value. A character literal reads a whole token, so `\12` and `\a-b`
+  throw `Unsupported character` instead of reading as two forms. `:a/1` is an
+  invalid token, while the symbol `a/1` still reads, as Clojure 1.12's array
+  class syntax lets it.
+
 - **An `#inst` offset can follow a date with no time.** `#inst
   "2020-01-01-05:00"`, `#inst "2020-01-01Z"` and `#inst "2020Z"` threw
   `Unrecognized date/time syntax`, because jolt read an offset only after a
   time. They now read as `clojure.instant` reads them, including `#inst
   "2020-05:00"`, which is 2020 at offset -05:00 and not May.
+
+- **`default-data-readers` and `*file*` agree with the reader (#2240).**
+  `((default-data-readers 'inst) "2020-02-30")` throws, as
+  `#inst "2020-02-30"` does, instead of rolling the date into March. A `def`
+  that `eval` compiles under a rebound `*file*` while a file loads takes its
+  `:file` from the binding.
 
 ## [0.8.34] - 2026-12-06
 

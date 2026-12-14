@@ -2120,4 +2120,3 @@
     (jolt-throw (jolt-host-throwable "java.lang.UnsupportedOperationException"
                    (string-append "count not supported on this type: "
                                   (simple-class-name (jolt-ex-info-record-class-name coll)))))))
-
