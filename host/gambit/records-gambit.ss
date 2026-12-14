@@ -821,8 +821,10 @@
 (define (jrec-ref coll k d)
   (let ((desc (jrec-desc coll)))
     (if (or (eq? desc jrec-ref-rec-desc)
-            (and (vector-ref (jrdesc-ifc/i coll) 3)
-                 (begin (set! jrec-ref-rec-desc desc) #t)))
+            (let ((ifc (jrdesc-ifc/i coll)))
+              (if (vector-ref ifc 3)
+                  (begin (set! jrec-ref-rec-desc desc) #t)
+                  (vector-ref ifc 17))))
         (if (eq? k jolt-deftype-kw)
             (jrec-tag coll)
             (let ((i (jrec-field-index coll k)))
@@ -1238,7 +1240,9 @@
       (hashtable-ref chez-record-dbl-tbl tag #f)
       (let ((m (find-method-any-protocol rtag "meta"))
             (w (find-method-any-protocol rtag "withMeta")))
-        (and (or m w) (cons m w))))))
+        (and (or m w) (cons m w)))
+      (or record?
+          (not (hashtable-ref chez-deftype-tag-set tag #f))))))
 
 (define jrdesc-ifc-last (cons #f #f))
 
@@ -1437,7 +1441,7 @@
       (else
        (let ((ifc (jrdesc-ifc-of coll)))
          (cond
-           ((vector-ref ifc 3) (jrec-field-count coll))
+           ((vector-ref ifc 17) (jrec-field-count coll))
            ((and (vector-ref ifc 4)
                  (jrec-type-isa? coll "clojure.lang.Counted"))
             (jrec-abstract-method-error coll "count"))
@@ -1477,7 +1481,8 @@
 
 (register-contains-arm!
   (lambda (coll)
-    (and (jrec-record? coll)
+    (and (jrec? coll)
+         (vector-ref (jrdesc-ifc-of coll) 17)
          (not (jrec-plain? coll))
          (not (jrec-cl coll "containsKey"))
          (not (jrec-cl coll "contains"))))

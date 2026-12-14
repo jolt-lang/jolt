@@ -864,12 +864,16 @@
 ;; a tag -- so a hit needs no epoch: one eq? where the derived vector's own hit
 ;; is three top-level reads and an add, ~4 ns on every (get rec k). Replaced
 ;; whole by a racing writer, so a reader sees one record's descriptor or another.
+;; Slot 17 also keys an unknown type's fields (an image's instance whose code is
+;; not loaded); that is not cached, since loading the code can turn it off.
 (define jrec-ref-rec-desc #f)
 (define (jrec-ref coll k d)
   (let ((desc (jrec-desc coll)))
     (if (or (eq? desc jrec-ref-rec-desc)
-            (and (vector-ref (jrdesc-ifc/i coll) 3)
-                 (begin (set! jrec-ref-rec-desc desc) #t)))
+            (let ((ifc (jrdesc-ifc/i coll)))
+              (if (vector-ref ifc 3)
+                  (begin (set! jrec-ref-rec-desc desc) #t)
+                  (vector-ref ifc 17))))
         (if (eq? k jolt-deftype-kw)
             (jrec-tag coll)
             (let ((i (jrec-field-index coll k)))

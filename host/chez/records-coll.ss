@@ -290,7 +290,14 @@
             ;; declare a protocol method named length, which is CharSequence's).
             (let ((m (find-method-any-protocol rtag "meta"))
                   (w (find-method-any-protocol rtag "withMeta")))
-              (and (or m w) (cons m w))))))
+              (and (or m w) (cons m w)))
+            ;; slot 17: the fields are keys -- a defrecord, or a type this
+            ;; process never defined (an instance that came in through an
+            ;; image, its code not loaded), which cannot say which it was and
+            ;; keeps the field form, as jrec-pr prints it. A deftype has no key
+            ;; lookup of its own (records.ss jrec-ref). The deftype ctor indexes
+            ;; the tag just before jch-set-supers!, whose epoch bump re-derives.
+            (or record? (not (hashtable-ref chez-deftype-tag-set tag #f))))))
 ;; The derived vector of the descriptor asked last, as (desc . vector). Every
 ;; record op opens with jrdesc-ifc-of, and a weak-table probe is most of what a
 ;; plain record's count or contains? costs; a loop over one record type asks the
@@ -520,7 +527,8 @@
       (else
        (let ((ifc (jrdesc-ifc-of coll)))
          (cond
-           ((vector-ref ifc 3) (jrec-field-count coll))
+           ;; slot 17: a defrecord, or a type this process never defined
+           ((vector-ref ifc 17) (jrec-field-count coll))
            ;; A declared Counted without its count is the missing method; then
            ;; RT.countFrom: an IPersistentCollection is counted by walking its
            ;; seq. Any other declared interface (ILookup, Seqable) counts as
@@ -557,7 +565,8 @@
 ;; (OrderedSet: contains) deftype reads field presence, not the type's membership.
 ;; A deftype that declares neither is no Associative and no Set: contains? throws
 ;; IllegalArgumentException, as RT.contains does.
-(register-contains-arm! (lambda (coll) (and (jrec-record? coll)
+(register-contains-arm! (lambda (coll) (and (jrec? coll)
+                                            (vector-ref (jrdesc-ifc-of coll) 17)
                                             (not (jrec-plain? coll))
                                             (not (jrec-cl coll "containsKey"))
                                             (not (jrec-cl coll "contains"))))

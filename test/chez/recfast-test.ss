@@ -133,10 +133,10 @@
 
 ;; --- the keyword site's record cache ----------------------------------------
 ;; one compiled site, fed two record types, a map, a deftype and nil in turn. A
-;; deftype's field reads by keyword here (the JVM answers nil); the site keeps
-;; whatever jolt-get answers, and does not cache it — only a record's slot is.
+;; deftype has no key lookup of its own, so its field's key reads nil, as on the
+;; JVM; the site does not cache it — only a record's slot is.
 (evv "(defrecord Q [y x]) (defn kx [r] (:x r))")
-(is "kw site across receivers" "[1 2 3 4 nil 1 2]"
+(is "kw site across receivers" "[1 2 3 nil nil 1 2]"
     "[(kx (->P 1 0 0)) (kx (->Q 0 2)) (kx {:x 3}) (kx (->T 4)) (kx nil) (kx (->P 1 0 0)) (kx (->Q 0 2))]")
 (is "kw site ext key" "[5 nil]" "(do (defn kw [r] (:w r)) [(kw (assoc (->P 1 2 3) :w 5)) (kw (->P 1 2 3))])")
 (is "kw site after redefinition" "[1 2]"
