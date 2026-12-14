@@ -76,6 +76,50 @@
     (set! sa-gc-cleanup-wakeups (cons wakeup sa-gc-cleanup-wakeups)))
   (sa-gc-set-collect-guard! sa-gc-collect-guard))
 
+;; ---- collector debugging switches (Chez only) --------------------------------
+;; For hunting heap corruption (jolt-lang/jolt#2259, #2266): a fault that shows
+;; up as "invalid memory reference" long after whatever broke the heap. Both are
+;; read when the collector policy installs (sa-gc-install-after-collect!, at
+;; process start), never at image build.
+;;
+;; JOLT_CHECK_HEAP=1 turns on Chez's heap verifier: before and after every
+;; collection it walks the whole heap and checks that each pointer lands on a
+;; live object of the right space and generation, and that the write barrier's
+;; dirty cards cover every old-to-young pointer. At the first collection that
+;; finds anything, Chez prints what it found as "!!!" lines and "heap check
+;; failed" on stdout and aborts (SIGABRT: a core dump where ulimit -c allows,
+;; holding the heap as the check saw it). The corruption is then at most one
+;; collection old rather than however long it took a program to trip over it.
+;; C's stdout is made unbuffered here, or a piped stdout loses the report to the
+;; abort. Slow: two whole-heap walks per collection (about 9x on a small
+;; program), so leave JOLT_GC_TRIP_BYTES at its default or larger with it.
+;;
+;; JOLT_GC_POLICY=chez collects on Chez's own schedule (plain (collect)) instead
+;; of jolt's policy: no young schedule that takes generation 1 every time, no
+;; in-place marking, no heap ceiling (JOLT_MAX_HEAP is not enforced) and no
+;; JOLT_GC_LOG lines (the log is the policy's). For A/B-ing whether a fault
+;; needs jolt's policy to show up.
+(define sa-check-heap? #f)
+(define (sa-gc-debug-setup!)
+  (let ((v (getenv "JOLT_CHECK_HEAP")))
+    (when (and v (not (member v '("" "0" "false" "off"))) (not sa-check-heap?))
+      (set! sa-check-heap? #t)
+      (sa-c-stdout-unbuffered!)
+      (#%$enable-check-heap #t))))
+(define (sa-gc-stock-policy?)
+  (equal? (getenv "JOLT_GC_POLICY") "chez"))
+;; setvbuf(stdout, NULL, _IONBF, 0). glibc and musl export the FILE* as
+;; stdout, Darwin as __stdoutp; _IONBF is 2 on all of them.
+(define (sa-c-stdout-unbuffered!)
+  (guard (e (#t #f))
+    (sa-load-shared-object #f)
+    (let ((var (cond ((foreign-entry? "stdout") (foreign-entry "stdout"))
+                     ((foreign-entry? "__stdoutp") (foreign-entry "__stdoutp"))
+                     (else #f))))
+      (when (and var (foreign-entry? "setvbuf"))
+        ((foreign-procedure "setvbuf" (uptr uptr int size_t) int)
+         (foreign-ref 'uptr var 0) 0 2 0)))))
+
 ;; (sa-gc-collect) -> void
 ;; A full collection hint (every generation) — what the Runtime.gc /
 ;; System.gc callers mean: weak references clear and guardians fire.
@@ -1763,6 +1807,29 @@
 ;; nursery, and reports maxMemory as unbounded rather than promising a bound it
 ;; lacks.
 (define (sa-gc-install-after-collect! maintain observe)
+  (sa-gc-debug-setup!)
+  (if (sa-gc-stock-policy?)
+      (sa-gc-install-stock-collect!)
+      (sa-gc-install-policy-collect! maintain observe)))
+;; JOLT_GC_POLICY=chez: Chez's own schedule, through the guard and with the
+;; Cleaner's wakeup after it, as every other handler here has: without the
+;; wakeup no Cleaner action ran until something called System/gc. Answers #f,
+;; as a target that cannot hook collection does, so rt.ss runs without a
+;; ceiling.
+(define (sa-gc-install-stock-collect!)
+  (collect-request-handler
+    (lambda ()
+      (sa-gc-collect-and-notify!
+        (lambda ()
+          (if sa-full-collect-requested?
+              (begin
+                (set! sa-full-collect-requested? #f)
+                (collect (collect-maximum-generation)))
+              (collect))
+          (sa-pin-drain-after-collect!)))))
+  (set! sa-collect-handler-installed? #t)
+  #f)
+(define (sa-gc-install-policy-collect! maintain observe)
   (let ((last-end (sa-monotonic-ns))
         (collect-full!
           (case-lambda

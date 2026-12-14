@@ -193,7 +193,11 @@
   (jolt-with-mutex rq-handler-mutex
     (unless rq-handler-started?
       (let-values (((wake wait) (make-gc-wakeup "Reference Handler")))
-        (fork-thread/daemon #t
+        ;; Dormant, and for good: the handler only signals condition variables
+        ;; and never touches a jolt value, so it is no second mutator and must
+        ;; not put the process on the multi-threaded paths (lazy-bridge.ss
+        ;; fork-thread-dormant; the Cleaner daemon is forked the same way).
+        (fork-thread-dormant
           (lambda ()
             (let loop ()
               (wait)
