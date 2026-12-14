@@ -198,6 +198,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `encode-double-arr-1000` 100.4 → 30.8 µs/op (~3.3x) and
   `decode-double-arr-1000` 74.4 → 28.3 µs/op (~2.6x).
 
+- **`.compareTo` on a keyword or a symbol hits the record call-site cache.** A
+  comparator written for the JVM as `(.compareTo ^Comparable a b)` walked every
+  dispatch arm to the by-name method chain on every call. 3,000,000 calls on
+  two keywords take 94 ms, down from 626 ms (`compare` takes 65 ms), and the
+  same keyword twice is 35 ms, down from 700 ms. Results and the checkcast
+  errors are unchanged.
 - **UUID, `java.util.Date`, and `java.sql.Timestamp` instance methods hit the
   record call-site cache.** Registered `juuid`, `jinst`, and `jts` with
   `register-record-method-resolver!` (`host/chez/java/io.ss`,
