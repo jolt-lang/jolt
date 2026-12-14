@@ -423,8 +423,6 @@
 (define t0-kw-double       (keyword #f "double"))
 (define t0-kw-long         (keyword #f "long"))
 (define t0-kw-float        (keyword #f "float"))
-(define t0-kw-doubles      (keyword #f "doubles"))
-(define t0-kw-floats       (keyword #f "floats"))
 (define t0-kw-num-kind     (keyword #f "num-kind"))
 (define t0-kw-div-prim     (keyword #f "div-prim"))
 (define t0-kw-fl-op        (keyword #f "fl-op"))
@@ -5094,30 +5092,8 @@
                       (t0-loop (fx+ i 1))))
                   (inner-fn frame)))))))
 
-;; Validate ^doubles/^floats array-hinted params on arity entry & recur,
-;; matching backend_scheme/lambda.clj's jolt-array-vec-of binding.
-(define (t0-wrap-ahints ah-slots site body-fn)
-  (if (null? ah-slots)
-      body-fn
-      (let ((svec (list->vector ah-slots))
-            (n (length ah-slots)))
-        (if site
-            (lambda (frame)
-              (let t0-loop ((i 0))
-                (when (fx<? i n)
-                  (t0-sf-call1 site jolt-array-vec-of (vector-ref frame (vector-ref svec i)))
-                  (t0-loop (fx+ i 1))))
-              (body-fn frame))
-            (lambda (frame)
-              (let t0-loop ((i 0))
-                (when (fx<? i n)
-                  (jolt-array-vec-of (vector-ref frame (vector-ref svec i)))
-                  (t0-loop (fx+ i 1))))
-              (body-fn frame))))))
-
 (define (t0-compile-arity arity cctx cap-env fn-name self-slot pbase once-mask once-slot single? nc once?)
   (let* ((nh-alist (t0-hints->alist (t0-ir-get arity t0-kw-nhints)))
-         (ah-alist (t0-hints->alist (t0-ir-get arity t0-kw-ahints)))
          (rn       (t0-ir-get arity t0-kw-ret-nhint))
          (params   (t0-ir-get arity t0-kw-params))
          (nf       (if (pvec? params) (pvec-count params) 0))
@@ -5125,7 +5101,7 @@
          (variadic? (string? rest-nm))
          (body-nd (t0-ir-get arity t0-kw-body))
          (body-tail? (not (or (eq? rn t0-kw-double) (eq? rn t0-kw-long))))
-         (arity-site (and (or (pair? nh-alist) (pair? ah-alist) (not body-tail?))
+         (arity-site (and (or (pair? nh-alist) (not body-tail?))
                           (t0-make-site cctx arity)))
          (trace? (t0-cctx-trace? cctx))
          (self-rec? (t0-self-recur? body-nd))
@@ -5134,7 +5110,7 @@
          (scalar-frame?
           (and single? (not variadic?) (fx=? nf 1) (fxzero? nc)
                (not self-slot) (not once?)
-               (null? nh-alist) (null? ah-alist)
+               (null? nh-alist)
                (not self-rec?)
                (let ((p0 (pvec-nth-d params 0 jolt-nil)))
                  (and (string? p0)
@@ -5207,17 +5183,6 @@
                                 (loop (fx+ i 1) (cons (cons (fx+ pbase i) (cdr pr)) acc))
                                 (loop (fx+ i 1) acc)))
                           (reverse acc)))))
-               (ah-slots
-                (if (null? ah-alist)
-                    '()
-                    (let loop ((i 0) (acc '()))
-                      (if (fx<? i nf)
-                          (let* ((pnm (pvec-nth-d params i jolt-nil))
-                                 (pr (assoc pnm ah-alist)))
-                            (if (and pr (or (eq? (cdr pr) t0-kw-doubles) (eq? (cdr pr) t0-kw-floats)))
-                                (loop (fx+ i 1) (cons (fx+ pbase i) acc))
-                                (loop (fx+ i 1) acc)))
-                          (reverse acc)))))
                ;; Run backward liveness over this arity's body. If the arity self-recurs
                ;; (a :recur targeting its own params), outer capture/self slots < pbase
                ;; read anywhere in the body stay live across iterations.
@@ -5226,8 +5191,8 @@
                               0))
                (li (make-t0-linfo #f (if self-rec? 0 once-mask) (if self-rec? #f once-slot)))
                (live-entry (t0-analyze-liveness body-nd env2 body-slot body-live li))
-               ;; Clear any unused parameter slots right on entry (after nhints/ahints
-               ;; validation, before the body runs) so ignored args never stay pinned.
+               ;; Clear any unused parameter slots right on entry (after nhints
+               ;; coercion, before the body runs) so ignored args never stay pinned.
                (param-mask (t0-slot-range-mask pbase n-params))
                (unused-params (bitwise-and param-mask (bitwise-not live-entry)))
                (prev-li (t0-cctx-linfo cctx))
@@ -5245,7 +5210,7 @@
                (need-sw? (and sw-used (unbox sw-used)))
                (_ (when need-sw? (t0-bump-max! max-box (fx+ sw-slot 1))))
                (raw-body (t0-wrap-clear-before unused-params raw-body0))
-               (body-fn (t0-wrap-ahints ah-slots arity-site raw-body))
+               (body-fn raw-body)
                ;; Entry wrapper: first-entry :nhints coercions + outer :ret-nhint coercion.
                ;; `recur` jumps to body-cell (body-fn) directly, skipping entry coercions
                ;; and keeping tail recursion O(1) stack even with :ret-nhint.

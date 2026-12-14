@@ -1098,7 +1098,7 @@
                 (try (loop [i (+ 1 2)] (if (> i 0) (recur (* i 2)) i))
                   (catch ArithmeticException e [:overflow (ex-message e)]))
                 (loop [i 1 n 0] (if (< n 2) (recur (* i 10000000000000000000N) (inc n)) i))]")
-  (check-same "hinted array ops: ^doubles, ^floats, ^longs, ^bytes, aclone nil throws NPE"
+  (check-same "hinted array ops: ^doubles, ^floats, ^longs, ^bytes, aclone nil throws NPE, a non-array casts where read"
               "(let [da (double-array [1.0 2.0 3.0])
                      fa (float-array [1.5 2.5])
                      ba (byte-array [1 2])]
@@ -1106,7 +1106,8 @@
                   ((fn [^floats a] (aset a 0 3.5) [(class (aget a 0)) (+ (aget a 0) 1.0)]) fa)
                   ((fn [^bytes a] (aset a 0 255) (aget a 0)) ba)
                   (try ((fn [^doubles a] (aclone a)) nil) (catch NullPointerException _ :npe))
-                  (try ((fn [^doubles a] 1) \"not-arr\") (catch ClassCastException _ :cce))])")
+                  (try ((fn [^doubles a] 1) \"not-arr\") (catch ClassCastException _ :cce))
+                  (try ((fn [^doubles a ^long i] (aget a i)) \"not-arr\" 0) (catch ClassCastException _ :cce))])")
 
   ;; --- Core-op registry lowering & with-redefs parity ---
   (jolt-compile-eval "(defn t0-ordinary-fn [x] (+ x 10))" "user")

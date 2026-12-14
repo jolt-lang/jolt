@@ -107,11 +107,37 @@
 (gate-check "(6) aget fixnum index reads the stored double"
             (ev "(let [^doubles a (double-array 3)] (aset a 1 7.25) (aget a 1))") 7.25)
 ;; the hoisted vector follows a fn-level recur that passes a different array,
-;; and a non-array ^doubles argument raises the JVM's checkcast on entry.
+;; and a non-array ^doubles argument raises the JVM's checkcast where it is read.
 (ev "(defn flarr-recur [^doubles a ^long i] (if (< i 1) (recur (double-array 2 3.5) (inc i)) (aget a 0)))")
 (gate-check "(6a) fn-level recur rebinds the hoisted vector" (ev "(flarr-recur (double-array 2 1.0) 0)") 3.5)
-(gate-check "(6b) a non-array ^doubles arg raises ClassCastException on entry"
-            (ev "(try (flarr-recur [1.0 2.0] 5) (catch ClassCastException e :cce))") (keyword #f "cce"))
+(gate-check "(6b) a non-array ^doubles arg raises ClassCastException at the read"
+            (ev "(try (flarr-recur [1.0 2.0] 5) (catch ClassCastException e (.getMessage e)))")
+            "class clojure.lang.PersistentVector cannot be cast to class [D")
+(gate-check "(6b) ...as does an array of another element type"
+            (ev "(try (flarr-recur (long-array 2) 5) (catch ClassCastException e :cce))") (keyword #f "cce"))
+(ev "(defn flarr-cast-read [^doubles a ^long i] (aget a i))")
+(ev "(defn flarr-cast-write [^doubles a ^long i] (aset a i 2.0))")
+(gate-check "(6b) the hoisted read of a non-array names its class"
+            (ev "(try (flarr-cast-read \"x\" 0) (catch ClassCastException e (.getMessage e)))")
+            "class java.lang.String cannot be cast to class [D")
+(gate-check "(6b) ...and so does the hoisted write"
+            (ev "(try (flarr-cast-write [1.0] 0) (catch ClassCastException e (.getMessage e)))")
+            "class clojure.lang.PersistentVector cannot be cast to class [D")
+;; The JVM casts a hinted param where the body uses it as an array, not on entry
+;; (#108): a body that never reads it answers for nil or a non-array, and a read
+;; of nil raises NullPointerException.
+(ev "(defn flarr-unread [^doubles a] 1)")
+(gate-check "(6b) a non-array ^doubles arg the body never reads passes" (ev "(flarr-unread \"x\")") 1)
+(gate-check "(6b) ...under a recur that rebinds it to one too"
+            (ev "(flarr-recur [1.0] -1)") 3.5)
+(ev "(defn flarr-nil [^doubles a] 1)")
+(ev "(defn flarr-nil-f [^floats a] (nil? a))")
+(ev "(defn flarr-nil-read [^doubles a ^long i] (aget a i))")
+(gate-check "(6b) a nil ^doubles arg passes" (ev "(flarr-nil nil)") 1)
+(gate-check "(6b) a nil ^floats arg passes, and the body sees nil" (ev "(flarr-nil-f nil)") #t)
+(gate-check "(6b) a nil ^doubles arg to a fn literal passes" (ev "((fn [^doubles a] 1) nil)") 1)
+(gate-check "(6b) reading a nil ^doubles param raises NullPointerException"
+            (ev "(try (flarr-nil-read nil 0) (catch NullPointerException e :npe))") (keyword #f "npe"))
 (gate-check "(6c) a ^doubles param shadowed by a let reads the let's array"
             (ev "(let [f (fn [^doubles a ^long i] (let [^doubles a (double-array 2 9.0)] (aget a i)))] (f (double-array 2 1.0) 1))") 9.0)
 (gate-check "(6) aset returns the stored value"
