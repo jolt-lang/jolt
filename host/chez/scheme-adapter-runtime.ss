@@ -54,21 +54,26 @@
 ;; sa-gc-install-after-collect! replaces that one with its own.
 (define sa-collect-handler-installed? #f)
 (define sa-gc-collect-guard (lambda (collect!) (collect!)))
-(define sa-gc-cleanup-wakeup #f)
-;; (sa-gc-set-cleanup-wakeup! wakeup): WAKEUP, a thunk, is called after every
-;; collection jolt runs, with the world still stopped (java.lang.ref.Cleaner's
-;; daemon, cleaner.ss, drains its guardian when woken). The collector may still
-;; own the rendezvous mutex there, so WAKEUP must neither acquire a Scheme lock
-;; nor run a user callback.
+;; The cleanup wakeups, newest first. Read with the world stopped, so it is only
+;; ever replaced whole (one set! of a longer list), never changed in place.
+(define sa-gc-cleanup-wakeups '())
+(define sa-gc-cleanup-wakeups-mutex (make-mutex))
+;; (sa-gc-add-cleanup-wakeup! wakeup): WAKEUP, a thunk, is called after every
+;; collection jolt runs, with the world still stopped: java.lang.ref.Cleaner's
+;; daemon (cleaner.ss) drains its guardian when woken, and the reference
+;; handler (references.ss) wakes the ReferenceQueues a remove() is blocked on.
+;; The collector may still own the rendezvous mutex there, so WAKEUP must
+;; neither acquire a Scheme lock nor run a user callback.
 (define (sa-gc-collect-and-notify! collect!)
   (sa-gc-collect-guard collect!)
-  (when sa-gc-cleanup-wakeup (sa-gc-cleanup-wakeup)))
+  (for-each (lambda (wake) (wake)) sa-gc-cleanup-wakeups))
 (define (sa-gc-set-collect-guard! guard)
   (set! sa-gc-collect-guard guard)
   (unless sa-collect-handler-installed?
     (collect-request-handler (lambda () (sa-gc-collect-and-notify! collect)))))
-(define (sa-gc-set-cleanup-wakeup! wakeup)
-  (set! sa-gc-cleanup-wakeup wakeup)
+(define (sa-gc-add-cleanup-wakeup! wakeup)
+  (with-mutex sa-gc-cleanup-wakeups-mutex
+    (set! sa-gc-cleanup-wakeups (cons wakeup sa-gc-cleanup-wakeups)))
   (sa-gc-set-collect-guard! sa-gc-collect-guard))
 
 ;; (sa-gc-collect) -> void

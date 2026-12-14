@@ -163,9 +163,10 @@ system
 # and the caller then reports maxMemory as unbounded rather than promising a
 # bound it does not have. sa-gc-set-collect-guard! may do nothing where no
 # collection hook is installed or the collector starts no threads of its own.
-# sa-gc-set-cleanup-wakeup! may do nothing where no collection hook exists: a
+# sa-gc-add-cleanup-wakeup! may do nothing where no collection hook exists: a
 # java.lang.ref.Cleaner action then waits for a wakeup that never comes, so
-# its referent's cleanup runs only through an explicit Cleanable.clean.
+# its referent's cleanup runs only through an explicit Cleanable.clean, and a
+# ReferenceQueue.remove waits on only what Reference.enqueue puts there.
 # sa-gc-install-stall-watch! may likewise answer #f:
 # a target whose collector is not a rendezvous of active threads, or a Chez
 # whose rendezvous protocol the Chez copy has not been compared against,
@@ -197,7 +198,7 @@ sa-unpin-for-owner!
 sa-reset-max-memory-bytes!
 sa-gc-install-after-collect!
 sa-gc-set-collect-guard!
-sa-gc-set-cleanup-wakeup!
+sa-gc-add-cleanup-wakeup!
 sa-gc-install-stall-watch!
 sa-gc-install-after-rendezvous!
 sa-current-stack-bytes

@@ -363,7 +363,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cleaner thread's `(.remove q)` loop spun or died on the nil. It now waits for
   a reference: for its timeout in ms, or with no timeout or 0, until one
   arrives. It throws `InterruptedException` when the thread is interrupted
-  and `IllegalArgumentException` for a negative timeout.
+  and `IllegalArgumentException` for a negative timeout. A blocked `remove`
+  wakes about a millisecond after the collection that reclaims a referent, or
+  when another thread enqueues a reference, and an interrupt ends it at once.
+  A daemon thread like the JVM's Reference Handler does this waking. It starts
+  on the first `remove` that has to wait.
 
 - **`assoc` and `conj` throw on a deftype that is not a collection.** A
   `deftype` with no `assoc` or `cons` method of its own, such as one that
