@@ -738,10 +738,15 @@
       (let ((b (jolt-ns-epoch-box ns)))
         (jolt-with-mutex jolt-ns-epochs-mu (set-box! b (fx+ (unbox b) 1))))
       (jolt-resolve-epoch-bump!)))
-(define (jolt-resolve-epoch-in ns)
+;; chez rt.ss's macro counter, which Tier-0 leaves out (jolt-resolve-epoch-in/names);
+;; Gambit has no Tier-0 and never moves it
+(define jolt-macro-epoch 0)
+(define (jolt-resolve-epoch-in/names ns)
   (if (string? ns)
       (fx+ jolt-resolve-epoch (unbox (jolt-ns-epoch-box ns)))
       jolt-resolve-epoch))
+(define (jolt-resolve-epoch-in ns)
+  (fx+ jolt-macro-epoch (jolt-resolve-epoch-in/names ns)))
 (define (var-root-set! c v)
   (if var-root-write-hook (var-root-write-hook c))
   (var-cell-root-set! c v)
