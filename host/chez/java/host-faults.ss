@@ -202,12 +202,13 @@
   (and (message-condition? c) (irritants-condition? c)
        (equal? (condition-message c) "~?.  Some debugging context lost")
        (let ((irr (condition-irritants c)))
-         ;; Chez's own reset errors carry no arguments, so a continuation
-         ;; here is the patch's
+         ;; Chez's own reset errors carry no arguments, so a procedure here
+         ;; is the patch's continuation (#%$continuation? is not portable
+         ;; host code: portcheck)
          (and (pair? irr) (equal? (car irr) "invalid memory reference")
               (pair? (cdr irr)) (null? (cddr irr))
               (pair? (cadr irr)) (null? (cdadr irr))
-              (#%$continuation? (caadr irr))
+              (procedure? (caadr irr))
               (caadr irr)))))
 
 ;; First sight of a condition is also where its throw site is stashed, unless
