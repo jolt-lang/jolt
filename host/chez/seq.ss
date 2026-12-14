@@ -1287,14 +1287,25 @@
              (if (eqv? b 0) (jolt-div0-throw) (/ a b))))
         ((and (jolt-floating? a) (jolt-floating? b)) (fl/ (jfloat-unbox a) (jfloat-unbox b)))
         (else (jolt-div-slow a b))))
+;; A long, BigInt or Ratio meeting a double compares as two doubles on the JVM:
+;; Numbers takes DoubleOps for the pair and converts the exact one first. Chez
+;; compares an exact integer and a flonum exactly, which disagrees whenever the
+;; integer has no exact double -- (> 9007199254740993 9007199254740992.0) is
+;; false on the JVM, and so is (< Long/MAX_VALUE (double Long/MAX_VALUE)) --
+;; and left == (which converts) answering true for a pair < also called
+;; unequal (#2282). A and B are both numbers.
+(define (jolt-real-cmp-args a b k)
+  (cond ((flonum? a) (if (flonum? b) (k a b) (k a (real->flonum b))))
+        ((flonum? b) (k (real->flonum a) b))
+        (else (k a b))))
 (define (jolt-lt2 a b)
-  (if (and (number? a) (number? b)) (< a b) (< (jolt-num-cmp-slow a b) 0)))
+  (if (and (number? a) (number? b)) (jolt-real-cmp-args a b <) (< (jolt-num-cmp-slow a b) 0)))
 (define (jolt-gt2 a b)
-  (if (and (number? a) (number? b)) (> a b) (> (jolt-num-cmp-slow a b) 0)))
+  (if (and (number? a) (number? b)) (jolt-real-cmp-args a b >) (> (jolt-num-cmp-slow a b) 0)))
 (define (jolt-le2 a b)
-  (if (and (number? a) (number? b)) (<= a b) (<= (jolt-num-cmp-slow a b) 0)))
+  (if (and (number? a) (number? b)) (jolt-real-cmp-args a b <=) (<= (jolt-num-cmp-slow a b) 0)))
 (define (jolt-ge2 a b)
-  (if (and (number? a) (number? b)) (>= a b) (>= (jolt-num-cmp-slow a b) 0)))
+  (if (and (number? a) (number? b)) (jolt-real-cmp-args a b >=) (>= (jolt-num-cmp-slow a b) 0)))
 ;; min/max return the ORIGINAL operand (type and exactness kept, like
 ;; Numbers.min): (min 1 2.0) is 1, not 1.0. A NaN operand wins.
 (define (jolt-min2 a b)
@@ -1550,14 +1561,13 @@
          ((_) (op2))
          ((_ a) (begin a #t))
          ((_ ea eb) (let ((a ea) (b eb))
+                      ;; a mixed pair goes through op2, which converts an
+                      ;; exact operand meeting a double first (jolt-real-cmp-args)
                       (cond ((fixnum? a)
                              (cond ((fixnum? b) (fxop a b))
-                                   ((number? b) (op a b))
+                                   ((flonum? b) (flop (fixnum->flonum a) b))
                                    (else (op2 a b))))
-                            ((number? a)
-                             (cond ((and (flonum? a) (flonum? b)) (flop a b))
-                                   ((number? b) (op a b))
-                                   (else (op2 a b))))
+                            ((and (flonum? a) (flonum? b)) (flop a b))
                             (else (op2 a b)))))
          ((_ ea eb c (... ...)) (let ((a ea) (b eb))
                                   (and (name a b) (name b c (... ...))))))))))

@@ -79,8 +79,8 @@
                           (if (null? r) acc (loop (jolt-div2 acc (car r)) (cdr r))))))))
 
 ;; chained comparisons: (n< a b c) = (and (n< a b) (n< b c)); operands strict.
-;; Same arms as seq.ss define-n-cmp: fixnum, flonum, then any number, then the
-;; dispatch. Gambit spells the compares fx< and fl< etc.: prelude-shims.ss's fx<? and
+;; Same arms as seq.ss define-n-cmp: fixnum, flonum, then jolt-lt2 and its
+;; siblings, which convert an exact operand meeting a double as the JVM does. Gambit spells the compares fx< and fl< etc.: prelude-shims.ss's fx<? and
 ;; fl<? aliases are unit macros, which this eval'd code cannot see.
 (%eval-fn (define (jolt-n< . xs)
             (or (null? xs) (null? (cdr xs))
@@ -89,7 +89,6 @@
                       (and (let ((b (car r)))
                              (cond ((and (fixnum? a) (fixnum? b)) (fx< a b))
                                    ((and (flonum? a) (flonum? b)) (fl< a b))
-                                   ((and (number? a) (number? b)) (< a b))
                                    (else (jolt-lt2 a b))))
                            (loop (car r) (cdr r))))))))
 (%eval-fn (define (jolt-n> . xs)
@@ -99,7 +98,6 @@
                       (and (let ((b (car r)))
                              (cond ((and (fixnum? a) (fixnum? b)) (fx> a b))
                                    ((and (flonum? a) (flonum? b)) (fl> a b))
-                                   ((and (number? a) (number? b)) (> a b))
                                    (else (jolt-gt2 a b))))
                            (loop (car r) (cdr r))))))))
 (%eval-fn (define (jolt-n<= . xs)
@@ -109,7 +107,6 @@
                       (and (let ((b (car r)))
                              (cond ((and (fixnum? a) (fixnum? b)) (fx<= a b))
                                    ((and (flonum? a) (flonum? b)) (fl<= a b))
-                                   ((and (number? a) (number? b)) (<= a b))
                                    (else (jolt-le2 a b))))
                            (loop (car r) (cdr r))))))))
 (%eval-fn (define (jolt-n>= . xs)
@@ -119,7 +116,6 @@
                       (and (let ((b (car r)))
                              (cond ((and (fixnum? a) (fixnum? b)) (fx>= a b))
                                    ((and (flonum? a) (flonum? b)) (fl>= a b))
-                                   ((and (number? a) (number? b)) (>= a b))
                                    (else (jolt-ge2 a b))))
                            (loop (car r) (cdr r))))))))
 

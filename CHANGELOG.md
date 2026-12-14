@@ -370,6 +370,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A long meeting a double compares as a double** (#2282). `<`, `>`, `<=`,
+  `>=`, `compare`, `max` and `min` compared a long, BigInt or Ratio against a
+  double exactly, so `(> 9007199254740993 9007199254740992.0)` was true and
+  `(< Long/MAX_VALUE (double Long/MAX_VALUE))` was true, while `==` (which
+  converts) called both pairs equal. They now convert the exact operand to a
+  double first, as the JVM does, so `(max 9007199254740993 9007199254740992.0)`
+  answers the double.
+
 - **Intermittent `invalid memory reference` in long runs** (#2266). After a
   collection, each card of old objects records the youngest generation they
   point to, so collections of younger generations know which cards to rescan.
