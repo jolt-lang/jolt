@@ -2493,9 +2493,15 @@
                   (hashtable-set! ns-cells-index ns b)
                   b))))
     (hashtable-set! b (var-cell-name c) c)))
+;; Code that loads on demand can own vars in NS before it has run (a lazy host
+;; file, lazy-shims.ss: jolt.host/json-parse-string). A listing of NS loads it
+;; first, so refer, ns-publics and ns-interns see what an eager boot would. #f
+;; until one registers. Called with no lock held.
+(define ns-listing-hook #f)
 ;; a LOCKED snapshot of one namespace's cells (like var-table-cells, the lock
 ;; covers only the snapshot — callers iterate outside it).
 (define (ns-cells-list ns)
+  (when ns-listing-hook (ns-listing-hook ns))
   (jolt-with-mutex var-table-mu
     (let ((b (hashtable-ref ns-cells-index ns #f)))
       (if b (vector->list (hashtable-values b)) '()))))

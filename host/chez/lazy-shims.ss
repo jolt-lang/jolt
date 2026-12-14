@@ -22,7 +22,9 @@
 ;;   - an instance method it adds to a tag some other file owns: dispatch-miss
 ;;     (records-dispatch.ss), the end of every method dispatch;
 ;;   - a var it defines (jolt.host/json-parse-string): rt.ss var-table-miss!,
-;;     which every lookup or intern of a var with no cell takes.
+;;     which every lookup or intern of a var with no cell takes, and
+;;     ns-cells-list, which every listing of the var's namespace takes (refer,
+;;     ns-publics).
 ;;
 ;; Its class-hierarchy rows (jch-register-supers!) are registered where the
 ;; (lazy-load …) form stands, so instance?, isa?, ancestors and Class/forName see
@@ -58,6 +60,7 @@
 (define lazy-shim-method-tbl (make-hashtable string-hash string=?))  ; method name -> (path ...)
 (define lazy-shim-tag-tbl    (make-hashtable string-hash string=?))  ; host tag -> path
 (define lazy-shim-var-tbl    (make-hashtable string-hash string=?))  ; "ns/name" -> path
+(define lazy-shim-var-ns-tbl (make-hashtable string-hash string=?))  ; ns -> (path ...)
 (define lazy-shim-index-tbl  (make-hashtable string-hash string=?))  ; path -> its index row
 ;; How many declared units have not loaded, for lazy-shims-status's readers. The
 ;; triggers do not go by it: see lazy-shims-seen.
@@ -110,12 +113,23 @@
                   (lazy-shim-row-field row 'methods))
         (for-each (lambda (t) (hashtable-set! lazy-shim-tag-tbl t path))
                   (lazy-shim-row-field row 'tags))
-        (for-each (lambda (v) (hashtable-set! lazy-shim-var-tbl v path))
+        (for-each (lambda (v)
+                    (hashtable-set! lazy-shim-var-tbl v path)
+                    (hashtable-update! lazy-shim-var-ns-tbl (lazy-shim-var-ns v)
+                                       (lambda (ps) (if (member path ps) ps (append ps (list path))))
+                                       '()))
                   (lazy-shim-row-field row 'vars))))
     rows)
   (when (and (fx> (hashtable-size lazy-shim-var-tbl) 0) (not lazy-shims-var-hooked?))
     (set! lazy-shims-var-hooked? #t)
-    (add-var-table-miss-hook! (lambda (ns k) (lazy-shims-var! k)))))
+    (add-var-table-miss-hook! (lambda (ns k) (lazy-shims-var! k)))
+    (set! ns-listing-hook lazy-shims-ns!)))
+;; "ns/name" -> "ns": a namespace name has no slash, a var name may ("clojure.core//")
+(define (lazy-shim-var-ns k)
+  (let loop ((i 0))
+    (cond ((= i (string-length k)) k)
+          ((char=? (string-ref k i) #\/) (substring k 0 i))
+          (else (loop (+ i 1))))))
 (define lazy-shims-var-hooked? #f)
 (define (lazy-shim-row-field row key)
   (let ((f (assq key (cdr row)))) (if f (cdr f) '())))
@@ -187,7 +201,9 @@
                  (let ((ok #f))
                    (dynamic-wind
                      (lambda () #f)
-                     (lambda () (lazy-shim-load-code! path (vector-ref u 2) wanted kind) (set! ok #t))
+                     (lambda ()
+                       (unless (eq? (lazy-shim-load-code! path (vector-ref u 2) wanted kind) 'absent)
+                         (set! ok #t)))
                      (lambda ()
                        (if ok
                            (begin
@@ -196,7 +212,8 @@
                              (memory-order-release)
                              (vector-set! u 0 'loaded)
                              (set! lazy-shims-pending (fx- lazy-shims-pending 1)))
-                           ;; a load that raised leaves it pending: the next
+                           ;; a load that raised, or an 'optional one of a file the
+                           ;; program does not carry, leaves it pending: the next
                            ;; reference tries again and reports the same way
                            (vector-set! u 0 'pending))))))
                (and (eq? (vector-ref u 0) 'loaded)
@@ -245,8 +262,11 @@
 ;; A class the JVM cannot find at run time raises NoClassDefFoundError where code
 ;; was compiled against it (a constructor, a static call) and ClassNotFoundException
 ;; where it was looked up by name (Class/forName) — an Exception, which is what
-;; feature detection's (catch Exception _ fallback) expects.
+;; feature detection's (catch Exception _ fallback) expects. KIND 'optional (a
+;; namespace listing) answers 'absent instead: the program lists what it carries.
 (define (lazy-shim-absent! path wanted kind)
+  (if (memq 'optional kind) 'absent (lazy-shim-absent-raise! path wanted kind)))
+(define (lazy-shim-absent-raise! path wanted kind)
   (throw-jvm (if (memq 'forname kind) 'ClassNotFoundException 'NoClassDefFoundError)
     (string-append
       (if wanted (string-append wanted ": ") "")
@@ -301,6 +321,13 @@
   (and (not (lazy-shims-all-seen?))
        (let ((p (hashtable-ref lazy-shim-var-tbl k #f)))
          (and p (lazy-shim-load! p k)))))
+;; A listing of NS's vars (rt.ss ns-cells-list: refer, ns-publics, ns-interns)
+;; loads every lazy file that defines one there.
+(define (lazy-shims-ns! ns)
+  (unless (lazy-shims-all-seen?)
+    ;; 'optional: a file a built program left out holds no var it can list
+    (for-each (lambda (p) (lazy-shim-load! p ns 'optional))
+              (hashtable-ref lazy-shim-var-ns-tbl ns '()))))
 
 (define (lazy-shims-tag! tag)
   (and (not (lazy-shims-all-seen?))
