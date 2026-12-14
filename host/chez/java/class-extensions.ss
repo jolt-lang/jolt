@@ -36,9 +36,10 @@
 ;; becomes extensible: teach (class x) about it with clojure.core/__register-class!
 ;; and it is addressable here by that name like any modeled class.
 ;;
-;; Loaded LAST (after bigdec.ss): it only registers into existing registries, and
-;; loading last means every class-arm that decides a value's class name is in
-;; place before the first lookup can run.
+;; Declared LAST (after bigdec.ss) and loaded lazily, on the first reference to
+;; jolt.host/extend-class! (lazy-shims.ss): it only registers into existing
+;; registries, so by the time it loads every class-arm that decides a value's
+;; class name is in place.
 
 ;; ---- registries -------------------------------------------------------------
 ;; class name -> (method-name -> proc). Separate tables, not one table with a

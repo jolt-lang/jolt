@@ -23,7 +23,10 @@
 # polling (host/chez/java/nio-file.ss), records no inlining information for a
 # top-level definition (sa-define-inlinable! defines it, uninlined), and keeps
 # the s-expressions in what jolt compiles at run time's inspector information,
-# roughly doubling a compiled namespace's heap and .so.
+# roughly doubling a compiled namespace's heap and .so. It also writes nothing
+# when it hits a memory fault, and keeps none of the fault's frames: the error
+# is raised from a fresh stack, with a stack trace that has only the catch in it
+# (c/schsig.c, JOLT_FAULT).
 set -eu
 
 src=${1:?usage: apply-chez-patches.sh <chez-src>}

@@ -190,6 +190,27 @@
                    (make-irritants-condition (caddr irr)))
         c)))
 
+;; The continuation a condition's trace is read from. A memory fault is raised
+;; after Chez has reset the faulting thread's stack, so its raise-time
+;; continuation holds none of the program's frames; the patched kernel saves
+;; the frames under the faulting one and hands them over as the error's extra
+;; irritant, (msg (k)) (chez-patches/0016). Any other condition, and a fault on
+;; a kernel without the patch, reads its raise-time continuation as before.
+(define (jolt-condition-frames c)
+  (or (jolt-fault-saved-frames c) (condition-continuation c)))
+(define (jolt-fault-saved-frames c)
+  (and (message-condition? c) (irritants-condition? c)
+       (equal? (condition-message c) "~?.  Some debugging context lost")
+       (let ((irr (condition-irritants c)))
+         ;; Chez's own reset errors carry no arguments, so a procedure here
+         ;; is the patch's continuation (#%$continuation? is not portable
+         ;; host code: portcheck)
+         (and (pair? irr) (equal? (car irr) "invalid memory reference")
+              (pair? (cdr irr)) (null? (cddr irr))
+              (pair? (cadr irr)) (null? (cdadr irr))
+              (procedure? (caadr irr))
+              (caadr irr)))))
+
 ;; First sight of a condition is also where its throw site is stashed, unless
 ;; the uncaught-path handler (jolt-capture-fault!, which runs before the stack
 ;; unwinds) already did for this very condition. A catch's guard handler is
@@ -204,14 +225,20 @@
           (unless (eq? (jolt-fault-captured) c)
             (jolt-throw-sitep (jolt-live-site)))
           (let* ((m (fault-meant c))
-                 (t (jolt-host-throwable (fault-class m) (fault-message m))))
+                 (t (jolt-host-throwable (fault-class m) (fault-message m)))
+                 (saved (jolt-fault-saved-frames c)))
+            ;; A memory fault's own frames (chez-patches/0016) are its stack
+            ;; trace, not the catch's: the construction above captured the
+            ;; stack as the catch sees it, after the fault's frames are gone.
+            (when saved
+              (jolt-ex-info-record-capture-set! t (cons saved (jolt-throw-site))))
             (hashtable-set! fault-throwables c t)
             (hashtable-set! fault-conditions t c)
             ;; The thread is now handling t, raised where c was: a catch that
             ;; does not match rethrows it, and jolt-throw keeps this capture
             ;; for a rethrow rather than starting the trace at the catch.
             (when (continuation-condition? c)
-              (jolt-throw-cont (cons t (condition-continuation c))))
+              (jolt-throw-cont (cons t (jolt-condition-frames c))))
             t)))))
 
 (set! jolt-fault->throwable jolt-fault-throwable)
