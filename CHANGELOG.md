@@ -335,6 +335,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   two-element vector takes 18 ns and 80 bytes instead of 72 ns and 192, and
   an empty range returns the shared empty vector without allocating.
 
+- **A traced tail call no longer calls a procedure to record its site.**
+  `jolt-site!` was a top-level procedure on Chez, so every tail call in code
+  compiled with tracing on (the default when running from source) paid a call
+  for one register store. It is now syntax that expands to the store.
+
 ### Fixed
 
 - **`assoc` and `conj` throw on a deftype that is not a collection.** A
