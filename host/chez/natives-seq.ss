@@ -435,15 +435,13 @@
 
 ;; A reference array is sorted where it stands: RT.sort's to-array hands back
 ;; an Object[] itself, so the JVM sorts the caller's array in place (a
-;; primitive array is copied there too, and is here). natives-array.ss (not on
-;; every host) sets this to answer such an array's backing vector, else #f.
-(define sort-array-backing (lambda (coll) #f))
+;; primitive array is copied there too, and is here).
 ;; Sort COLL with ORDER!, which orders a fresh vector in place (and calls
 ;; nothing for fewer than two elements), and answer the sorted seq. A
 ;; reference array gets the order written back, from a copy, so a key fn or
 ;; comparator that throws leaves the array's elements as they were.
 (define (jolt-sort-coll coll order!)
-  (let ((arr (sort-array-backing coll)))
+  (let ((arr (ref-array-backing coll)))
     (if arr
         (let ((n (vector-length arr)))
           (if (fx=? n 0)
