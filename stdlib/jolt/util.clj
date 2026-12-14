@@ -4,7 +4,11 @@
 (defmacro import-vars
   "Re-export the public vars of `from-ns` into the current namespace as thin
   delegating definitions. A function becomes a fn that applies the source var,
-  and a macro becomes a macro that expands to a call of the source macro.
+  a macro becomes a macro that expands to a call of the source macro, and any
+  other value (a constant such as babashka.fs/path-separator) becomes a def of
+  that value. A dynamic var becomes a delegating fn whatever it holds, so a
+  call follows the original's bindings; the copy itself cannot be bound, so
+  bind the var in `from-ns`.
 
   Because the definitions are static and resolve the source at call time, they
   bake into an AOT-built binary and do not depend on load order — unlike a
@@ -28,6 +32,14 @@
           (for [[sym v] (ns-publics from-ns)
                 :when (not (contains? excl sym))
                 :let [target (symbol (name from-ns) (name sym))]]
-            (if (:macro (meta v))
+            (cond
+              (:macro (meta v))
               (list 'clojure.core/defmacro sym ['& 'args] (list 'clojure.core/cons (list 'quote target) 'args))
-              (list 'clojure.core/defn sym ['& 'args] (list 'clojure.core/apply target 'args)))))))
+
+              ;; a dynamic var stays a delegating fn whatever it holds: the call
+              ;; reads the original, so it follows the original's bindings
+              (or (:dynamic (meta v)) (fn? @v))
+              (list 'clojure.core/defn sym ['& 'args] (list 'clojure.core/apply target 'args))
+
+              :else
+              (list 'def sym target))))))
