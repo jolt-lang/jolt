@@ -896,9 +896,12 @@
 ;; compiler (it can eval anything), else those whose triggers — a class, a static
 ;; member, a method name (lazy-shims-index.ss) — appear as a string literal in the
 ;; program's emitted code, which is how the back end spells every class and member
-;; reference. The runtime's own code reaches no lazy class by name
-;; (tools/lazy-shims-gen.ss rule "eager-name"), so the program's code is the whole
-;; question.
+;; reference, and a var's name, which is how it spells a var reference. The
+;; runtime's own code reaches no lazy class by name (tools/lazy-shims-gen.ss rule
+;; "eager-name"), so the program's code is the whole question. A file kept here
+;; loads at its place in the boot, not on first use, so a var it re-roots
+;; (nio-watch.ss's __close) has its final root before any direct-linked site
+;; hoists it.
 (define (bld-lazy-shims-for-app app-strs keep-all?)
   (if keep-all?
       (lambda (path) #t)
@@ -910,7 +913,14 @@
                 (exists (lambda (n) (hashtable-ref lits n #f))
                         (append (lazy-shim-row-field row 'classes)
                                 (map cadr (lazy-shim-row-field row 'statics))
-                                (lazy-shim-row-field row 'methods)))))))))
+                                (lazy-shim-row-field row 'methods)
+                                ;; a var reference is emitted as its ns and name literals
+                                (map bld-var-key-name (lazy-shim-row-field row 'vars))))))))))
+(define (bld-var-key-name k)
+  (let loop ((i 0))
+    (cond ((= i (string-length k)) k)
+          ((char=? (string-ref k i) #\/) (substring k (+ i 1) (string-length k)))
+          (else (loop (+ i 1))))))
 ;; Every string literal in Scheme source text S, into table H. Enough of the
 ;; reader for emitted code: "…" with \ escapes, #\c characters skipped, ; comments.
 (define (bld-string-literals! s h)
