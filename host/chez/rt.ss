@@ -848,6 +848,10 @@
     ;; than reported, keeping Runtime.maxMemory honest.
     (let* ((limit gc-heap-limit)
            (soft (and ceiling (+ gc-boot-bytes (exact (floor (* ceiling 3/4)))))))
+      ;; a burst that defers collection (sa-call-deferring-collections) stops
+      ;; at the ceiling's soft limit, where the policy starts collecting
+      ;; everything
+      (when soft (sa-gc-defer-cap! soft))
       ;; a placeholder until the first collection measures it (below)
       (set! gc-live-after-full (sa-bytes-allocated))
       (set! gc-log? (jolt-env-flag? "JOLT_GC_LOG"))
@@ -1901,7 +1905,17 @@
 ;; tracing added (#1645). Consumers read the THROW-TIME snapshot
 ;; (jolt-throw-sitep), and the reporter still validates it against the callsite
 ;; table before splicing: code compiled untraced (the seed) restores nothing.
-(define (jolt-site! p) (set-virtual-register! jolt-vreg-site p))
+;; SYNTAX, not a procedure: every traced tail call runs it (naive fib 30 runs it
+;; 1.35M times), and as a top-level procedure each one paid a call through the
+;; variable for a ~1ns store. The literal 2 is jolt-vreg-site, as in
+;; jolt-site-kept above, so the expansion is the bare store (run-trace-emit.ss
+;; (14) runs both against jolt-vreg-site, so the literals cannot drift from it). Only ever written in
+;; call position (the back end's sited-tail-call and the :throw case); code AOT-
+;; cached against the old procedure is in an older generation, since the runtime
+;; fingerprint hashes this file (loader.ss aot-source-fingerprint). The Gambit
+;; kernel keeps a procedure: its eval'd code cannot see unit macros (eval-fns.ss).
+(define-syntax jolt-site!
+  (syntax-rules () ((_ p) (set-virtual-register! 2 p))))
 ;; The snapshot a throw keeps: the innermost pair, else the outer pair wrapped as
 ;; an outer-site, which only the continuation walk unwraps and only as a gap
 ;; bridge: every other reader tests pair? and ignores it. The outer-site is
@@ -2492,6 +2506,11 @@
 ;; a LOCKED snapshot of one namespace's cells (like var-table-cells, the lock
 ;; covers only the snapshot — callers iterate outside it).
 (define (ns-cells-list ns)
+  ;; code that loads on demand may own vars here before it has run (a lazy
+  ;; namespace unit, a lazy host file): load it first, so refer, ns-publics and
+  ;; ns-interns see what an eager boot would (var-table-miss-hook, below; no lock
+  ;; held here)
+  (when var-table-miss-hook (var-table-miss-hook ns #f))
   (jolt-with-mutex var-table-mu
     (let ((b (hashtable-ref ns-cells-index ns #f)))
       (if b (vector->list (hashtable-values b)) '()))))
@@ -2504,9 +2523,30 @@
     (hashtable-clear! ns-cells-index)
     (vector-for-each ns-cells-add! (hashtable-values var-table))))
 
+;; Code that loads on demand has no vars until it does: a namespace unit (ns.ss
+;; register-lazy-ns-unit!) or a lazy host file that defines vars (lazy-shims.ss,
+;; jolt.host/json-parse-string), so a var looked up or interned with no cell asks
+;; first. #f until one registers, so a runtime with none tests one variable per
+;; miss. Called with no lock held.
+(define var-table-miss-hook #f)
+;; F: (ns "ns/name") -> true when it loaded something, so the miss looks again;
+;; (ns #f) is a listing of NS (ns-cells-list), which wants every var there.
+;; Hooks chain, newest first: a miss stops at the first that loads, a listing
+;; asks them all.
+(define (add-var-table-miss-hook! f)
+  (let ((prev var-table-miss-hook))
+    (set! var-table-miss-hook
+          (if prev
+              (lambda (ns k) (if k (or (f ns k) (prev ns k)) (begin (f ns k) (prev ns k))))
+              f))))
+(define (var-table-miss! ns k)
+  (and var-table-miss-hook
+       (var-table-miss-hook ns k)
+       (hashtable-ref var-table k #f)))
 (define (jolt-var ns name)
   (let ((k (string-append ns "/" name)))
     (or (hashtable-ref var-table k #f)
+        (var-table-miss! ns k)
         (jolt-with-mutex var-table-mu
           (or (hashtable-ref var-table k #f)
               (let ((c (make-var-cell ns name (make-jolt-var-unbound ns name) #f #f #f #f #f)))
@@ -2531,7 +2571,10 @@
     (let-values (((ks vs) (hashtable-entries var-table))) (cons ks vs))))
 ;; non-creating lookup (resolve / find-var / ns-unmap): #f when absent, so a
 ;; probe never interns an empty cell.
-(define (var-cell-lookup ns name) (hashtable-ref var-table (string-append ns "/" name) #f))
+(define (var-cell-lookup ns name)
+  (let ((k (string-append ns "/" name)))
+    (or (hashtable-ref var-table k #f)
+        (var-table-miss! ns k))))
 
 ;; Where the source a position NAMES can be opened. A namespace loaded off a
 ;; root is named by its classpath name ("mylib/where.clj", reader.ss
@@ -4591,7 +4634,7 @@
 (load "host/chez/java/linked-hash.ss")          ; LinkedHashMap / LinkedHashSet
 (load "host/chez/java/host-static-classes.ss")  ; instantiable host object classes
 ;; jolt.host/class-names and all-classes (#1663): reads the tables loaded above.
-(load "host/chez/java/class-enum.ss")
+(lazy-load "host/chez/java/class-enum.ss")
 ;; clojure.math and the IEEE 754 bit patterns (dbl->bits, flt->bits, ...).
 ;; Self-contained; ahead of byte-buffer.ss, which encodes floats with them.
 (load "host/chez/java/math.ss")
@@ -4756,8 +4799,9 @@
 ;; thread-local binding stack (dyn-binding.ss) into workers. pmap/pcalls/pvalues
 ;; (overlay, over `future`) light up once future-call exists here.
 (load "host/chez/java/concurrency.ss")
+(load "host/chez/java/cleaner.ss")
 ;; After concurrency.ss: take and poll wait as BlockingQueue.take does (ms->timeout).
-(load "host/chez/java/nio-watch.ss")               ; java.nio.file.WatchService (polling)
+(lazy-load "host/chez/java/nio-watch.ss")          ; java.nio.file.WatchService (polling)
 (load "host/chez/thread-probe.ss")       ; OS thread state for the pinned-carrier sampler
 
 ;; Semaphore and ReentrantReadWriteLock on the same wait protocol (jolt-cv-wait),
@@ -4812,12 +4856,12 @@
 (load "host/chez/java/bigdec.ss")
 (load "host/chez/float.ss")                       ; java.lang.Float as a value (jfloat)
 (load "host/chez/surrogates.ss")                  ; a UTF-16 surrogate unit as a Character (jsurr)
-(load "host/chez/json.ss")                        ; native JSON parser/generator (jolt.host/json-*)
+(lazy-load "host/chez/json.ss")                   ; native JSON parser/generator (jolt.host/json-*)
 
 ;; The library seam for extending / overriding a class jolt already part-shims.
 ;; After every java shim and after bigdec.ss's class-arm wraps, so the class name
 ;; a lookup resolves against is the final one.
-(load "host/chez/java/class-extensions.ss")
+(lazy-load "host/chez/java/class-extensions.ss")
 
 ;; Native stack traces: jv$ns/name -> source registry + continuation frame walk +
 ;; uncaught-throwable renderer. After the printers/equality it relies on.

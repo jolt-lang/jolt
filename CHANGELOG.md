@@ -9,6 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`java.lang.ref.Cleaner`.** `Cleaner/create`, `.register` and
+  `Cleanable.clean`. An action runs once, either from `clean` or on a daemon
+  thread after its referent is collected, and stays registered while the
+  referent is reachable even if the `Cleanable` is dropped. Every Cleaner
+  shares one daemon, so a blocked action delays the others;
+  `Cleaner.create(ThreadFactory)` throws `UnsupportedOperationException`.
+
+- **Binding frames and reachability fences.**
+  `Var/getThreadBindingFrame` and `Var/resetThreadBindingFrame` save and
+  install a thread's whole binding stack. A restored stack shares its bindings
+  with the original, so a `set!` under it is visible in both. Writes are still
+  refused from any thread or fiber except the one that bound the var.
+  `jolt.host/capture-binding-frame-without` captures the visible bindings minus
+  one var and leaves the installed stack alone.
+  `Reference/reachabilityFence` keeps its argument reachable up to the call.
+
 - **`ProcessHandle.parent` and `ProcessHandle.info`.** `(.parent
   (ProcessHandle/current))` answers an `Optional` of the parent's handle, empty
   when the parent is unknown or gone, and `(.info h)` a `ProcessHandle$Info`
@@ -319,6 +335,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   two-element vector takes 18 ns and 80 bytes instead of 72 ns and 192, and
   an empty range returns the shared empty vector without allocating.
 
+- **A traced tail call no longer calls a procedure to record its site.**
+  `jolt-site!` was a top-level procedure on Chez, so every tail call in code
+  compiled with tracing on (the default when running from source) paid a call
+  for one register store. It is now syntax that expands to the store.
+
 ### Fixed
 
 - **A `java.lang.ref.ReferenceQueue` polled from several threads no longer
@@ -343,6 +364,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a reference: for its timeout in ms, or with no timeout or 0, until one
   arrives. It throws `InterruptedException` when the thread is interrupted
   and `IllegalArgumentException` for a negative timeout.
+
+- **`assoc` and `conj` throw on a deftype that is not a collection.** A
+  `deftype` with no `assoc` or `cons` method of its own, such as one that
+  implements only `ILookup`, was handled like a record: `assoc` copied it with
+  the field changed or an extension map added, and `conj` of a map entry did the
+  same. Both now throw `ClassCastException`, naming `Associative` or
+  `IPersistentCollection`, as on the JVM. Records and deftypes that define
+  these methods are unaffected.
+
+- **The HashMap family looks a key up by calling `equals` on the lookup key,
+  as the JDK does.** Chez hands a table's comparator the stored key first, so
+  `HashMap`, `LinkedHashMap`, `WeakHashMap`, `Properties`, `ConcurrentHashMap`,
+  `HashSet`, `LinkedHashSet` and `Map.of`/`Set.of` asked the stored key.
+  When `equals` is asymmetric the answers differed: a strong probe written to
+  match a weakly held key missed it (replikativ/spindel#489).
+  `java.util.Hashtable` still asks the stored key, as the JDK's does.
 
 - **`jolt path` and `-Spath` print a classpath Windows can split, and
   `-Scp` reads one.** Roots were joined with `:` on every platform, while

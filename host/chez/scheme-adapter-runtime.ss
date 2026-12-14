@@ -54,10 +54,22 @@
 ;; sa-gc-install-after-collect! replaces that one with its own.
 (define sa-collect-handler-installed? #f)
 (define sa-gc-collect-guard (lambda (collect!) (collect!)))
+(define sa-gc-cleanup-wakeup #f)
+;; (sa-gc-set-cleanup-wakeup! wakeup): WAKEUP, a thunk, is called after every
+;; collection jolt runs, with the world still stopped (java.lang.ref.Cleaner's
+;; daemon, cleaner.ss, drains its guardian when woken). The collector may still
+;; own the rendezvous mutex there, so WAKEUP must neither acquire a Scheme lock
+;; nor run a user callback.
+(define (sa-gc-collect-and-notify! collect!)
+  (sa-gc-collect-guard collect!)
+  (when sa-gc-cleanup-wakeup (sa-gc-cleanup-wakeup)))
 (define (sa-gc-set-collect-guard! guard)
   (set! sa-gc-collect-guard guard)
   (unless sa-collect-handler-installed?
-    (collect-request-handler (lambda () (sa-gc-collect-guard collect)))))
+    (collect-request-handler (lambda () (sa-gc-collect-and-notify! collect)))))
+(define (sa-gc-set-cleanup-wakeup! wakeup)
+  (set! sa-gc-cleanup-wakeup wakeup)
+  (sa-gc-set-collect-guard! sa-gc-collect-guard))
 
 ;; (sa-gc-collect) -> void
 ;; A full collection hint (every generation) — what the Runtime.gc /
@@ -78,6 +90,52 @@
 ;; handler, retry over a short window and degrade to a no-op, because
 ;; System.gc must hint, never throw. Any other collector error still raises.
 (define sa-full-collect-requested? #f)
+;; (sa-call-deferring-collections budget thunk) -> THUNK's values
+;; Run THUNK with no collection until BUDGET more bytes are allocated, or the
+;; cap the policy gave (sa-gc-defer-cap!), whichever comes first; past either,
+;; collections run as ever. For a burst of allocation made while the program is
+;; paused in the middle of its own work, a lazy unit's load (ns.ss): every
+;; collection inside it finds the program's current objects live and moves them
+;; a generation older, where they outlive the moment they die in. The cell a
+;; lazy seq walk was on then roots every cell realized after it until that
+;; generation is collected (the gcpolicy gate: a walk whose first tier-up loaded
+;; the compiler's back half held 65MB after each young collection, not 8MB).
+;; Deferred, the burst and the program's objects are still in generation 0 at
+;; the next collection, and whatever died by then is freed there. Nests.
+;; Degradation: run THUNK.
+(define sa-collect-defer-limit #f)
+(define sa-collect-defer-cap #f)
+(define (sa-gc-defer-cap! bytes) (set! sa-collect-defer-cap bytes))
+(define (sa-collect-deferred?)
+  (let ((lim sa-collect-defer-limit))
+    (and lim (< (bytes-allocated) lim))))
+(define (sa-call-deferring-collections budget thunk)
+  (let* ((saved sa-collect-defer-limit)
+         (cap sa-collect-defer-cap)
+         (lim (+ (bytes-allocated) budget))
+         (lim (if cap (min lim cap) lim))
+         (lim (if saved (max saved lim) lim)))
+    (dynamic-wind
+      (lambda () (set! sa-collect-defer-limit lim))
+      thunk
+      (lambda () (set! sa-collect-defer-limit saved)))))
+
+;; (sa-collect-full!) -> unspecified
+;; Every full collection: all generations, with each survivor moved only one
+;; generation older, so the oldest is collected and what died anywhere is freed.
+;; Chez's (collect max) moves every survivor into the oldest generation instead,
+;; and that includes whatever the program is in the middle of: the cell a lazy
+;; seq walk is on. Young collections never take the oldest generation, so that
+;; cell, dead a moment later, roots every cell realized after it through the
+;; write barrier until the next full collection -- which the heap growth it
+;; causes triggers, mid-walk again, so it never ends: a walk that met one
+;; System/gc held 58MB after each young collection instead of 1MB, until it
+;; finished (the gcpolicy gate, nepotism). Survivors one generation up are in
+;; generation 1 at most from the young generations, which every young collection
+;; takes (sa-collect-young!). Called with the world stopped or from one thread.
+(define (sa-collect-full!)
+  (let ((g (collect-maximum-generation))) (collect g 1 g)))
+
 (define (sa-gc-collect)
   (let loop ((tries (if sa-collect-handler-installed? 0 100)))
     (let ((r (guard (e (#t (if (and (message-condition? e)
@@ -85,7 +143,7 @@
                                               "cannot collect when multiple threads are active"))
                                'busy
                                (raise e))))
-               (sa-gc-collect-guard (lambda () (collect (collect-maximum-generation))))
+               (sa-gc-collect-and-notify! sa-collect-full!)
                'ok)))
       (case r
         ;; no collect-request-handler ran, so undo the pins of arrays this one
@@ -943,6 +1001,20 @@
               (loop (guard (e (#t #f)) (io 'link)) (fx+ n 1) (cons io acc))))
         '())))
 
+;; (sa-continuation-frame-names) -> list of strings
+;; The code names of the current continuation's frames, innermost first, at most
+;; 60; "?" for an unnamed one. A diagnostic for who called something in a
+;; release binary, which has no inspector information (compile-eval.ss
+;; JOLT_DEBUG_COMPILER_BACK=trace). Degradation: '() with no stack walk.
+(define (sa-continuation-frame-names)
+  (call/cc
+    (lambda (k)
+      (let ((acc '()))
+        (sa-stack-walk k 60
+          (lambda (code offset frame)
+            (set! acc (cons (or (guard (e (#t #f)) (#%$code-name code)) "?") acc))))
+        (reverse acc)))))
+
 ;; ---- stack sampling (capability: sample) -----------------------------------
 ;; (sa-stack-walk k cap proc) -> frames walked | #f
 ;; Calls (proc code offset frame) on each frame of continuation k, innermost
@@ -1689,7 +1761,7 @@
   (let ((last-end (sa-monotonic-ns))
         (collect-full!
           (case-lambda
-            (() (collect (collect-maximum-generation)))
+            (() (sa-collect-full!))
             ;; ROOM: #f for an ordinary full collection, else the free bytes the tight
             ;; one has to work in
             ((room)
@@ -1699,10 +1771,11 @@
                      (lambda () (in-place-minimum-generation 1))
                      (lambda () (sa-collect-tight room))
                      (lambda () (in-place-minimum-generation saved))))
-                 (collect (collect-maximum-generation)))))))
+                 (sa-collect-full!))))))
     (collect-request-handler
       (lambda ()
-        (sa-gc-collect-guard
+        (unless (and (not sa-full-collect-requested?) (sa-collect-deferred?))
+        (sa-gc-collect-and-notify!
           (lambda ()
             (if sa-full-collect-requested?
                 ;; sa-gc-collect's full collection, run here because another thread
@@ -1710,7 +1783,7 @@
                 ;; young collection for the nursery's time share to count
                 (begin
                   (set! sa-full-collect-requested? #f)
-                  (collect (collect-maximum-generation))
+                  (sa-collect-full!)
                   (sa-pin-drain-after-collect!))
                 (let ((t0 (sa-monotonic-ns)))
                   (sa-collect-young!)
@@ -1718,7 +1791,7 @@
                   (sa-pin-drain-after-collect!)
                   (let ((t1 (sa-monotonic-ns)))
                     (observe (- t1 t0) (- t1 last-end))
-                    (set! last-end t1)))))))))
+                    (set! last-end t1))))))))))
   (set! sa-collect-handler-installed? #t)
   #t)
 ;; A tight full collection within ROOM free bytes: every generation from 1 up

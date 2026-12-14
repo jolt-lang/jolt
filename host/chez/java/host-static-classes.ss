@@ -1028,6 +1028,16 @@
 ;; (malli's fast-registry: (doto (HashMap. 1024 0.25) (.putAll m)) then .get).
 (define (hm-hash k) (let ((h (jolt-hash k)))
                       (bitwise-and (if (and (integer? h) (exact? h)) (abs h) 0) #x3FFFFFFF)))
+;; The family's key equality. Chez calls a table's equivalence with the STORED
+;; key first; the JDK's HashMap, LinkedHashMap, HashSet, WeakHashMap,
+;; ConcurrentHashMap and Map.of/Set.of all test `k == key || key.equals(k)`,
+;; calling equals on the lookup key (the probe). The two orders agree for any
+;; symmetric equals; they differ for one that is not, such as a transient strong
+;; probe that knows how to match a weakly held key that only matches its own kind
+;; (replikativ/spindel#489). java.util.Hashtable asks the stored key
+;; (e.key.equals(key)) and keeps its own table (jutil-concurrent.ss).
+(define (hm-key=? stored probe)
+  (or (eq? stored probe) (jolt=2 probe stored)))
 (define (hm-tbl self) (vector-ref (jhost-state self) 0))
 ;; insertion order for iteration (seq/keySet/values/entrySet render
 ;; deterministically; the JVM's hash order is arbitrary, insertion order is the
@@ -1119,10 +1129,11 @@
   (if (eq? (hashtable-equivalence-function (hm-tbl self)) eq?) (eq? a b) (jolt=2 a b)))
 ;; an empty table of this map's kind (weak, identity, or equality-keyed)
 (define (hm-like-table self)
-  (let* ((t (hm-tbl self)) (id? (eq? (hashtable-equivalence-function t) eq?)))
-    (cond ((hashtable-weak? t) (if id? (make-weak-eq-hashtable) (make-weak-hashtable hm-hash jolt=2)))
-          (id? (make-eq-hashtable))
-          (else (make-hashtable hm-hash jolt=2)))))
+  (let* ((t (hm-tbl self)) (same-key? (hashtable-equivalence-function t)))
+    (cond ((hashtable-weak? t) (if (eq? same-key? eq?) (make-weak-eq-hashtable)
+                                                      (make-weak-hashtable hm-hash same-key?)))
+          ((eq? same-key? eq?) (make-eq-hashtable))
+          (else (make-hashtable hm-hash same-key?)))))
 ;; A removal detaches what was handed out for the key (an entrySet node keeps
 ;; the value it last saw, as the JDK's removed Node does); jutil-coll-views.ss
 ;; installs the hook once a map has handed one out.
@@ -1220,7 +1231,7 @@
                 (seq->list (jolt-seq src)))))
 (register-class-ctor! "HashMap"
   (lambda args
-    (let* ((ht (make-hashtable hm-hash jolt=2))
+    (let* ((ht (make-hashtable hm-hash hm-key=?))
            (self (make-jhost "hashmap" (hm-state ht '()))))
       (when (and (pair? args) (not (number? (car args))))
         (hm-copy-into-ordered! self (car args)))
@@ -1382,7 +1393,7 @@
 (define (make-properties-jhost . defaults)
   (props-own-monitor!
     (make-jhost "properties"
-                (props-state (make-hashtable hm-hash jolt=2) (quote ())
+                (props-state (make-hashtable hm-hash hm-key=?) (quote ())
                              (if (pair? defaults) (car defaults) #f) #f))))
 (define (props-slot self i)
   (let ((st (jhost-state self)))
@@ -1495,7 +1506,7 @@
 ;; going through to the override store.
 (define (make-system-properties m override-tbl)
   (let ((self (props-own-monitor!
-                (make-jhost "properties" (props-state (make-hashtable hm-hash jolt=2) (quote ()) #f override-tbl)))))
+                (make-jhost "properties" (props-state (make-hashtable hm-hash hm-key=?) (quote ()) #f override-tbl)))))
     (for-each (lambda (e)
                 (hm-note-key! self (jolt-nth e 0))
                 (hashtable-set! (hm-tbl self) (jolt-nth e 0) (jolt-nth e 1)))
@@ -1527,7 +1538,7 @@
 ;; the key go through. Which OTHER keys share the bin is the JDK's table layout,
 ;; so only the claimed key itself is refused here (known-divergences).
 (define (make-chm-jhost . args)
-  (let ((self (make-jhost "chm" (chm-state (make-hashtable hm-hash jolt=2)))))
+  (let ((self (make-jhost "chm" (chm-state (make-hashtable hm-hash hm-key=?)))))
     (when (and (pair? args) (not (number? (car args))))
       (chm-put-all! self (car args)))
     self))
@@ -1546,7 +1557,7 @@
   (let ((st (jhost-state self)))
     (let loop ()
       (unless (null? (vector-ref st 3))
-        (let ((on-k (filter (lambda (c) (jolt=2 (chm-claim-key c) k)) (vector-ref st 3))))
+        (let ((on-k (filter (lambda (c) (hm-key=? (chm-claim-key c) k)) (vector-ref st 3))))
           (cond ((null? on-k))
                 ((not (eqv? (chm-claim-owner (car on-k)) (chm-owner)))
                  (vector-set! st 5 (fx+ (vector-ref st 5) 1))
@@ -1694,7 +1705,7 @@
 ;; hashtables hold their keys weakly under jolt's own hash and equality), so an
 ;; entry whose key nothing else holds goes at the next collection, as on the JDK.
 (define (make-weak-hashmap-jhost . args)
-  (let ((self (make-jhost "jx-weak-hashmap" (hm-state (make-weak-hashtable hm-hash jolt=2) (list 'v)))))
+  (let ((self (make-jhost "jx-weak-hashmap" (hm-state (make-weak-hashtable hm-hash hm-key=?) (list 'v)))))
     (when (and (pair? args) (not (number? (car args)))) (hm-copy-into-ordered! self (car args)))
     self))
 (register-class-ctor! "WeakHashMap" make-weak-hashmap-jhost)
@@ -1908,7 +1919,7 @@
 (define (hs->list self) (hm-keys-ordered self))
 (define (hs-ctor tag)
   (lambda args
-    (let* ((ht (make-hashtable hm-hash jolt=2))
+    (let* ((ht (make-hashtable hm-hash hm-key=?))
            (self (make-jhost tag (hm-state ht '()))))
       (when (and (pair? args) (not (number? (car args))))
         (for-each (lambda (e)
@@ -1927,7 +1938,7 @@
                  (string-append "Negative number of " what ": " (jolt-str-render-one n))))
     (make)))
 (register-class-statics! "java.util.HashMap"
-  (list (cons "newHashMap" (hm-sized-new "mappings" (lambda () (make-jhost "hashmap" (hm-state (make-hashtable hm-hash jolt=2) '())))))))
+  (list (cons "newHashMap" (hm-sized-new "mappings" (lambda () (make-jhost "hashmap" (hm-state (make-hashtable hm-hash hm-key=?) '())))))))
 (register-class-statics! "java.util.HashSet"
   (list (cons "newHashSet" (hm-sized-new "elements" (lambda () ((hs-ctor "hashset")))))))
 ;; the linked subclasses inherit them
@@ -2180,6 +2191,12 @@
 ;; the queue a reference was made with, or #f
 (define (reference-queue r)
   (let ((rq (vector-ref (jhost-state r) 1))) (and (a-ref-queue? rq) rq)))
+;; Reference.reachabilityFence(obj): obj stays strongly reachable until the call,
+;; so a weak or soft reference to it (or a Cleaner watching it) cannot fire
+;; before the code ahead of the fence is done with it. Chez's keep-live is the
+;; same contract: the compiler may not drop obj before this point.
+(register-class-statics! "java.lang.ref.Reference"
+  (list (cons "reachabilityFence" (lambda (obj) (keep-live obj) jolt-nil))))
 ;; Each reference class has its own tag (class-hierarchy.ss maps the tag to the
 ;; class), sharing one method table: the two differ only in the class they
 ;; report, and a WeakReference used to report as a SoftReference.
@@ -4169,7 +4186,9 @@
 ;; splits the namespace); Keyword.intern is `keyword`; Keyword.find answers only
 ;; a keyword the intern table already holds, nil otherwise, as on the JVM.
 (register-class-statics! "clojure.lang.Var"
-  (list (cons "find" (lambda (sym) (jolt-find-var sym)))
+  (list (cons "getThreadBindingFrame" (lambda () (dyn-binding-stack)))
+        (cons "resetThreadBindingFrame" jolt-reset-thread-binding-frame!)
+        (cons "find" (lambda (sym) (jolt-find-var sym)))
         ;; Var.intern is NOT clojure.core/intern: the two-argument overload takes a
         ;; symbol and findOrCreates the namespace, where clojure.core/intern raises
         ;; on a missing one; and only the Namespace overload takes a root, so a
