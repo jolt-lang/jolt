@@ -3879,9 +3879,13 @@
 ;;
 ;; State (concurrency.ss reads the same slots):
 ;;   #(thunk done? mutex cond interrupt-box started? name-box thread-id daemon
-;;     priority java-id uncaught-handler thread-group fiber)
+;;     priority java-id uncaught-handler thread-group fiber proxy)
 ;; fiber is the fiber a VIRTUAL thread's object stands for, #f for a platform
-;; thread's (virtual-thread-object below).
+;; thread's (virtual-thread-object below). proxy is the (proxy [Thread] ...)
+;; standing over this object, #f when there is none: the tables below keep this
+;; object, and what Java code is handed (currentThread, getAllStackTraces, an
+;; uncaught handler's argument) is jthread-visible-object, the proxy when there
+;; is one, so a call on it reaches the proxy's overrides.
 ;; thread-id is the runtime's (get-thread-id) of the running thread, #f before
 ;; start; java-id is getId/threadId, assigned at construction as the JVM assigns
 ;; it, 1 for the boot thread as the JVM's main is. Once a thread runs, its name,
