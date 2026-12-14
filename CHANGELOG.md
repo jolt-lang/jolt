@@ -342,6 +342,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A `java.lang.ref.ReferenceQueue` polled from several threads no longer
+  crashes the process** (#2259). Each queue is backed by a Chez guardian, and
+  taking an entry out of a guardian is not thread-safe. When two threads
+  polled one queue at once, both could take the same entry. One of them then
+  left the guardian's internal list broken, and from then on every `poll`
+  failed with `invalid memory reference`. A program saw this as a native fault
+  on a worker thread that never went away, as in Spindel's savepoint stress
+  test. Two pollers could also get the same reference, or a reference could
+  be lost. A queue now holds a lock while it takes entries out, so each
+  reference comes off the queue exactly once.
+
+- **A `java.lang.ref.Reference` makes one trip through its queue, as on the
+  JVM.** A reference that `.enqueue` put on its queue was put there again when
+  its referent was collected, and so was one the program had `.clear`ed. Now a
+  reference is enqueued at most once and a cleared one is not enqueued by the
+  collector. `.enqueue` now clears the referent and answers false for a
+  reference with no queue. `.isEnqueued` is false once the reference is
+  polled. `ReferenceQueue.remove` used to answer nil at once, like `poll`, so a
+  cleaner thread's `(.remove q)` loop spun or died on the nil. It now waits for
+  a reference: for its timeout in ms, or with no timeout or 0, until one
+  arrives. It throws `InterruptedException` when the thread is interrupted
+  and `IllegalArgumentException` for a negative timeout.
+
 - **`assoc` and `conj` throw on a deftype that is not a collection.** A
   `deftype` with no `assoc` or `cons` method of its own, such as one that
   implements only `ILookup`, was handled like a record: `assoc` copied it with
