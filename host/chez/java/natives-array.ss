@@ -1288,15 +1288,18 @@
 ;; The backing flvector of a ^doubles PARAM, bound once at the arity's entry by
 ;; the back end so a loop over the array indexes the flvector directly instead
 ;; of re-reading the checked record accessor on every aget/aset (bench/arrays
-;; 225 -> 145 ms in a Chez probe of the emitted loop). Raising here is the JVM
-;; checkcast at the call boundary: a ^doubles parameter that is not a double[]
-;; raises on entry there too, whether or not the body ever reads it.
+;; 225 -> 145 ms in a Chez probe of the emitted loop). Raising here stands in
+;; for the JVM's checkcast at the call boundary. nil passes, as null passes a
+;; checkcast: the hoisted vector is then nil, and a read through it raises
+;; flvector-ref's NullPointerException, as a read of a nil array under any
+;; other hint does.
 (define (jolt-array-vec-of a)
-  (if (jolt-array? a)
-      (jolt-array-vec a)
-      (jolt-throw (jolt-host-throwable "java.lang.ClassCastException"
-                   (string-append "class " (guard (e (#t "?")) (jolt-class-name a))
-                                  " cannot be cast to class [D")))))
+  (cond ((jolt-array? a) (jolt-array-vec a))
+        ((jolt-nil? a) a)
+        (else
+         (jolt-throw (jolt-host-throwable "java.lang.ClassCastException"
+                      (string-append "class " (guard (e (#t "?")) (jolt-class-name a))
+                                     " cannot be cast to class [D"))))))
 (define (jolt-flaget a i)
   (flvector-ref (jolt-array-vec a) (if (fixnum? i) i (exact (na-idx i)))))
 ;; unboxed write target for (aset ^doubles a i v): direct flvector-set!, returning

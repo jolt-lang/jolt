@@ -554,6 +554,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is U+FFFD, as in the other string joiners. An int array with no range is no
   constructor match, since the JDK has no such overload.
 
+- **A `^doubles` or `^floats` parameter accepts `nil`.** Calling
+  `(defn f [^doubles a] 1)` with `nil` threw `NullPointerException:
+  string-append: nil is not a string` on entry. nil now passes, as null passes
+  the JVM's checkcast, and a read of the array throws its own
+  NullPointerException, as under the other array hints.
+
 - **core.async has upstream's `Channel` protocol.**
   `clojure.core.async.impl.protocols` now defines `Channel` (`close!`,
   `closed?`), `Buffer`, `UnblockingBuffer` and `add!`, and every channel
