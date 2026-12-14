@@ -636,7 +636,7 @@
 ;; Expansions recorded by an aborted on-demand compile attempt (ondemand.ss)
 ;; so its fallback compilation replays them once (in FIFO order, matched by eq?
 ;; on `form`, or by normalized form+meta when an enclosing core macro
-;; normalized a reader set/tagged literal via hc-macro-arg) instead of running
+;; normalized a reader set/tagged literal via hc-macro-visit) instead of running
 ;; side-effecting macro expanders a second time. Holds #f outside an on-demand
 ;; fallback (zero cost when JOLT_ON_DEMAND is unset) or a box containing a list
 ;; of #(raw-form norm-form-or-#f expansion) entries.
@@ -647,7 +647,7 @@
       (cond
         ((null? xs)
          ;; Second pass: only entries whose reader-tagged literals were
-         ;; normalized by hc-macro-arg (norm-form is non-#f).
+         ;; normalized by hc-macro-visit (norm-form is non-#f).
          (let loop2 ((xs xs0) (rev '()))
            (cond
              ((null? xs) #f)

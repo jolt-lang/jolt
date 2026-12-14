@@ -212,7 +212,7 @@
 ;; Record one macro expansion made by OD so a fallback compile replays it once.
 (define (od-record-expansion! exp-box form expanded)
   (when exp-box
-    (let* ((nf (hc-macro-arg form))
+    (let* ((nf (hc-walk-form hc-macro-visit (make-eq-hashtable) form))
            (nf* (if (eq? nf form) #f nf)))
       (set-box! exp-box (cons (vector form nf* expanded) (unbox exp-box))))))
 
