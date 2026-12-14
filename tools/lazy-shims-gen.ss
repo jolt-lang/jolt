@@ -67,6 +67,8 @@
 ;; (lazy-file "ns/name"): a var the lazy file re-roots by wrapping the root it
 ;; finds, answering only for its own values and handing everything else to that
 ;; root. Before it loads no such value exists, so the old root answers the same.
+;; A built app loads the files it keeps at boot (build.ss bld-lazy-shims-for-app),
+;; so its direct-linked sites never hoist the pre-wrap root.
 (define lazy-shims-var-wrap-allow
   '(("host/chez/java/nio-watch.ss" "clojure.core/__close")))   ; (close a-watch-service)
 ;; (lazy-file chain later-file): the two files' arms on that chain may both answer
