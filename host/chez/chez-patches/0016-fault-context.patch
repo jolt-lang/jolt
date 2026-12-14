@@ -29,7 +29,7 @@ diff --git a/c/schsig.c b/c/schsig.c
  
  static void handle_signal(INT sig, siginfo_t *si, void *data);
  static IBOOL enqueue_scheme_signal(ptr tc, INT sig);
-@@ -778,6 +792,357 @@
+@@ -778,6 +792,365 @@
      sigaction(sig, &act, (struct sigaction *)0);
  }
  
@@ -223,12 +223,20 @@ diff --git a/c/schsig.c b/c/schsig.c
 +  *pc = *sfp = *cp = 0;
 +#if !defined(PORTABLE_BYTECODE)
 +  if (data == NULL) return;
-+# if defined(__linux__) && defined(__x86_64__) && defined(REG_RIP)
++# if defined(__linux__) && defined(__x86_64__)
 +  {
 +    ucontext_t *uc = (ucontext_t *)data;
++#  if defined(REG_RIP)
 +    *pc = (uptr)uc->uc_mcontext.gregs[REG_RIP];
 +    *sfp = (uptr)uc->uc_mcontext.gregs[REG_R13];
 +    *cp = (uptr)uc->uc_mcontext.gregs[REG_R15];
++#  else
++    /* a libc that names the registers only in an enum, or not at all: the
++       kernel's order (asm/sigcontext.h), r8..r15 at 0..7 and rip at 16 */
++    *pc = (uptr)uc->uc_mcontext.gregs[16];
++    *sfp = (uptr)uc->uc_mcontext.gregs[5];
++    *cp = (uptr)uc->uc_mcontext.gregs[7];
++#  endif
 +  }
 +# elif defined(__linux__) && defined(__aarch64__)
 +  {
@@ -387,7 +395,7 @@ diff --git a/c/schsig.c b/c/schsig.c
  static void handle_signal(INT sig, UNUSED siginfo_t *si, UNUSED void *data) {
  /* printf("handle_signal(%d) for tc %x\n", sig, UNFIX(get_thread_context())); fflush(stdout); */
    /* check for particular signals */
-@@ -817,9 +1182,13 @@
+@@ -817,9 +1190,13 @@
  #endif /* SIGBUS */
          case SIGSEGV: {
              ptr tc = get_thread_context();
@@ -401,7 +409,7 @@ diff --git a/c/schsig.c b/c/schsig.c
              else
                  S_error_reset("invalid memory reference");
              break;
-@@ -1014,6 +1383,8 @@
+@@ -1014,6 +1391,8 @@
    Sforeign_symbol("(cs)jolt_signal_relay_fd", (void *)s_jolt_signal_relay_fd);
    Sforeign_symbol("(cs)jolt_signal_relay_set", (void *)s_jolt_signal_relay_set);
    Sforeign_symbol("(cs)jolt_signal_interrupt_init", (void *)s_jolt_signal_interrupt_init);
