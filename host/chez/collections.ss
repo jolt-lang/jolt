@@ -433,9 +433,9 @@
       ((fx>? (vector-length (pvec-tail p)) 1)
        (mk-pvec (fx- cnt 1) shift (pvec-root p) (vec-drop-last (pvec-tail p)) (pv-derived-ent p)))
       ((rrbnode? (pvec-root p))
-       ;; relaxed trie: pop is a slice — O(log n) via the take machinery;
-       ;; re-stamp the kind the slice result should carry (slice is unstamped)
-       (pvec-with-ent (pvec-slice p 0 (fx- cnt 1)) (pv-derived-ent p)))
+       ;; relaxed trie: pop is a slice — O(log n) via the take machinery —
+       ;; built with the kind the popped vector carries
+       (pvec-slice/ent p 0 (fx- cnt 1) (pv-derived-ent p)))
       (else
        (let* ((new-tail (pv-chunk-for p (fx- cnt 2)))
               (popped (pv-pop-tail cnt shift (pvec-root p)))
@@ -846,39 +846,13 @@
                      ((root level) (rrb-concat-subtree ra la rb lb)))
          (rrb-tree->pvec root level (fx+ ca cb)))))))
 
-;; O(log n) structural slice [start, end)
-(define (pvec-slice p start end)
-  (let ((start (->idx start)) (end (->idx end)) (cnt (pvec-cnt p)))
-    (cond
-      ((or (not (fixnum? start)) (not (fixnum? end))
-           (fx<? start 0) (fx>? end cnt) (fx>? start end))
-       (jolt-throw (jolt-host-throwable "java.lang.IndexOutOfBoundsException" jolt-nil)))
-      ((and (fx=? start 0) (fx=? end cnt)) p)
-      ((fx=? start end) empty-pvec)
-      ((fx<=? (fx- end start) pv-width)
-       ;; small windows flatten to a tail-only classic vector
-       (let* ((n (fx- end start)) (out (make-vector n)))
-         (let loop ((i start))
-           (when (fx<? i end)
-             (let-values (((chunk off) (pv-leaf-for p i)))
-               (let ((run (fxmin (fx- (vector-length chunk) off) (fx- end i))))
-                 (let cp ((j 0))
-                   (when (fx<? j run)
-                     (vector-set! out (fx+ (fx- i start) j) (vector-ref chunk (fx+ off j)))
-                     (cp (fx+ j 1))))
-                 (loop (fx+ i run))))))
-         (mk-pvec n pv-bits pv-empty-node out #f)))
-      (else
-       (let-values (((root level) (pvec->rrb-tree p)))
-         (let*-values (((root level) (if (fx=? end cnt)
-                                         (values root level)
-                                         (let ((r (rrb-take-node root level (fx- end 1))))
-                                           (rrb-squash r level))))
-                       ((root level) (if (fx=? start 0)
-                                         (values root level)
-                                         (let ((r (rrb-drop-node root level start)))
-                                           (rrb-squash r level)))))
-           (rrb-tree->pvec root level (fx- end start))))))))
+;; O(log n) structural slice [start, end), unstamped: a plain vector, the
+;; kind pop and the rrb-vector overlay want. pvec-slice/ent, after jolt-pop
+;; further down, builds the slice with a given kind. It sits there rather than
+;; here because the release build compiles everything as one file and code
+;; added here, ahead of jolt-count, moved the fastpathratio hashset-count row
+;; over its ceiling.
+(define (pvec-slice p start end) (pvec-slice/ent p start end #f))
 
 ;; ============================================================================
 ;; bitmap HAMT — keys hashed by jolt-hash, leaves compared by jolt=
@@ -1267,12 +1241,13 @@
 ;; including entries with false or nil keys and values -- the chez-hnode-v1
 ;; layout, which costs a pair per entry written but keeps an editable node at
 ;; 32 slots: a node of key/value slot pairs would be 64, and a build claims an
-;; editable node for every node it reaches. The bitmap is kept for the compact
-;; node produced at freeze, which splits it into dmap and nmap.
-(define-record-type enode (fields (mutable bm) arr) (nongenerative chez-enode-v3) (sealed #t))
+;; editable node for every node it reaches. Tracking dmap and nmap separately
+;; (matching hnode) lets enode-freeze skip its first bitmap-scanning pass and
+;; freeze leaf nodes in a single unchecked pass over dm.
+(define-record-type enode (fields (mutable dm) (mutable nm) arr) (nongenerative chez-enode-v4) (sealed #t))
 (define enode-width 32)
 
-(define (enode-empty) (make-enode 0 (make-vector enode-width #f)))
+(define (enode-empty) (make-enode 0 0 (make-vector enode-width #f)))
 
 ;; With low = bits - 1, (low & ~bits) has a one in every position
 ;; below the lowest occupied slot. Its population count is that slot's index.
@@ -1286,16 +1261,18 @@
 (define (hnode->enode nd)
   (let* ((dm (hnode-dmap nd)) (nm (hnode-nmap nd)) (src (hnode-arr nd))
          (out (make-vector enode-width #f)))
-    (let loop ((bits (hamt-ior dm nm)) (di 0) (ni (fx- (vector-length src) 1)))
-      (unless (hamt=? 0 bits)
-        (let* ((below (hamt-sub bits 1)) (s (hamt-lowest-slot bits below))
-               (low (hamt-and bits (hamt-not below))))
-          (if (hamt=? 0 (hamt-and dm low))
-              (begin (vector-set! out s (vector-ref src ni))
-                     (loop (hamt-and bits below) di (fx- ni 1)))
-              (begin (vector-set! out s (cons (vector-ref src di) (vector-ref src (fx+ di 1))))
-                     (loop (hamt-and bits below) (fx+ di 2) ni))))))
-    (make-enode (hamt-ior dm nm) out)))
+    (let dloop ((bits dm) (di 0))
+      (unless (hamt-u=? 0 bits)
+        (let ((below (hamt-usub bits 1)))
+          (sa-uvector-set! out (hamt-lowest-slot bits below)
+                           (cons (sa-uvector-ref src di) (sa-uvector-ref src (sa-ufx+ di 1))))
+          (dloop (hamt-uand bits below) (sa-ufx+ di 2)))))
+    (let nloop ((bits nm) (ni (sa-ufx- (vector-length src) 1)))
+      (unless (hamt-u=? 0 bits)
+        (let ((below (hamt-usub bits 1)))
+          (sa-uvector-set! out (hamt-lowest-slot bits below) (sa-uvector-ref src ni))
+          (nloop (hamt-uand bits below) (sa-ufx- ni 1)))))
+    (make-enode dm nm out)))
 (define (enode-claim nd) (if (enode? nd) nd (hnode->enode nd)))
 
 ;; Fast key equality for editable HAMT nodes: handles the scalar types whose
@@ -1320,26 +1297,30 @@
     (let* ((i (hamt-chunk h shift)) (arr (enode-arr nd)) (child (sa-uvector-ref arr i)))
       (cond
         ((not child)
-         (vector-set! arr i (cons k v))
-         (enode-bm-set! nd (hamt-ior (enode-bm nd) (hamt-sll 1 i)))
+         (sa-uvector-set! arr i (cons k v))
+         (enode-dm-set! nd (hamt-ior (enode-dm nd) (hamt-sll 1 i)))
          #t)
         ((pair? child)
          (let ((ck (car child)))
            (if (enode-key=? ck k)
                (begin (set-cdr! child v) #f)
-               (begin (vector-set! arr i (split-leaf (fx+ shift 5) ck (cdr child) h k v)) #t))))
+               (let ((bit (hamt-sll 1 i)))
+                 (sa-uvector-set! arr i (split-leaf (fx+ shift 5) ck (cdr child) h k v))
+                 (enode-dm-set! nd (hamt-and (enode-dm nd) (hamt-not bit)))
+                 (enode-nm-set! nd (hamt-ior (enode-nm nd) bit))
+                 #t))))
         ((enode? child) (loop child (fx+ shift 5)))
         ((hnode? child)
          (let ((c (hnode->enode child)))
-           (vector-set! arr i c)
+           (sa-uvector-set! arr i c)
            (loop c (fx+ shift 5))))
         ((not (hamt=? h (hcoll-hash child)))
-         (vector-set! arr i (nest-bucket (fx+ shift 5) child h k v))
+         (sa-uvector-set! arr i (nest-bucket (fx+ shift 5) child h k v))
          #t)
         ;; collisions are rare, so the bucket stays immutable and is replaced
         (else
          (let* ((al (hcoll-alist child)) (existing (assoc-jolt k al)))
-           (vector-set! arr i
+           (sa-uvector-set! arr i
              (make-hcoll (hcoll-hash child)
                (if existing (alist-replace existing v al) (bucket-add al k v))))
            (not existing)))))))
@@ -1364,29 +1345,33 @@
          (let ((ck (car child)))
            (if (enode-key=? ck k)
                (begin (set-cdr! child (freq-count-inc (cdr child))) #f)
-               (begin (vector-set! arr i (split-leaf (fx+ shift 5) ck (cdr child) h k 1)) #t))))
+               (let ((bit (hamt-sll 1 i)))
+                 (sa-uvector-set! arr i (split-leaf (fx+ shift 5) ck (cdr child) h k 1))
+                 (enode-dm-set! nd (hamt-and (enode-dm nd) (hamt-not bit)))
+                 (enode-nm-set! nd (hamt-ior (enode-nm nd) bit))
+                 #t))))
         ((enode? child) (loop child (fx+ shift 5)))
         ((not child)
-         (vector-set! arr i (cons k 1))
-         (enode-bm-set! nd (hamt-ior (enode-bm nd) (hamt-sll 1 i)))
+         (sa-uvector-set! arr i (cons k 1))
+         (enode-dm-set! nd (hamt-ior (enode-dm nd) (hamt-sll 1 i)))
          #t)
         ((hnode? child)
          (let ((c (hnode->enode child)))
-           (vector-set! arr i c)
+           (sa-uvector-set! arr i c)
            (loop c (fx+ shift 5))))
         ((not (hamt=? h (hcoll-hash child)))
-         (vector-set! arr i (nest-bucket (fx+ shift 5) child h k 1))
+         (sa-uvector-set! arr i (nest-bucket (fx+ shift 5) child h k 1))
          #t)
         (else
          (let* ((al (hcoll-alist child)) (existing (assoc-jolt k al)))
            (if existing
                (begin
-                 (vector-set! arr i
+                 (sa-uvector-set! arr i
                    (make-hcoll (hcoll-hash child)
                      (alist-replace existing (freq-count-inc (cdr existing)) al)))
                  #f)
                (begin
-                 (vector-set! arr i
+                 (sa-uvector-set! arr i
                    (make-hcoll (hcoll-hash child) (bucket-add al k 1)))
                  #t))))))))
 
@@ -1395,26 +1380,33 @@
 ;; (alist-remove-swap).
 (define (enode-dissoc! nd shift h k removed)
   (let* ((i (hamt-chunk h shift)) (arr (enode-arr nd)) (child (vector-ref arr i)))
-    (define (drop-slot!)
+    (define (drop-entry!)
       (vector-set! arr i #f)
-      (enode-bm-set! nd (hamt-and (enode-bm nd) (hamt-not (hamt-sll 1 i)))))
+      (enode-dm-set! nd (hamt-and (enode-dm nd) (hamt-not (hamt-sll 1 i)))))
+    (define (drop-branch!)
+      (vector-set! arr i #f)
+      (enode-nm-set! nd (hamt-and (enode-nm nd) (hamt-not (hamt-sll 1 i)))))
     (cond
       ((not child) #f)
-      ((pair? child) (when (jolt=2 (car child) k) (set-box! removed #t) (drop-slot!)))
+      ((pair? child) (when (jolt=2 (car child) k) (set-box! removed #t) (drop-entry!)))
       ((or (enode? child) (hnode? child))
        (let ((c (enode-claim child)))
          (vector-set! arr i c)
          (enode-dissoc! c (fx+ shift 5) h k removed)
-         (when (hamt=? 0 (enode-bm c)) (drop-slot!))))
+         (when (and (hamt=? 0 (enode-dm c)) (hamt=? 0 (enode-nm c))) (drop-branch!))))
       (else
        (let ((entry (assoc-jolt k (hcoll-alist child))))
          (when entry
            (set-box! removed #t)
            (let ((al (alist-remove-swap entry (hcoll-alist child))))
-             (cond ((null? al) (drop-slot!))
+             (cond ((null? al) (drop-branch!))
                    ;; Fresh pair: hcoll's pair may be shared with a persistent map,
                    ;; while every pair in an enode must be exclusively owned.
-                   ((null? (cdr al)) (vector-set! arr i (cons (caar al) (cdar al))))
+                   ((null? (cdr al))
+                    (let ((bit (hamt-sll 1 i)))
+                      (vector-set! arr i (cons (caar al) (cdar al)))
+                      (enode-nm-set! nd (hamt-and (enode-nm nd) (hamt-not bit)))
+                      (enode-dm-set! nd (hamt-ior (enode-dm nd) bit))))
                    (else (vector-set! arr i (make-hcoll (hcoll-hash child) al)))))))))))
 
 ;; Reads work over a MIXED tree: the part the transient has written to is
@@ -1441,26 +1433,49 @@
 ;; O(claimed nodes), not O(entries).
 (define (enode-freeze nd)
   (if (enode? nd)
-      (let* ((bm (enode-bm nd)) (arr (enode-arr nd))
-             ;; which fragments hold an entry: the pairs
-             (dm (let loop ((bits bm) (dm 0))
-                   (if (hamt=? 0 bits) dm
-                       (let* ((below (hamt-sub bits 1)))
-                         (loop (hamt-and bits below)
-                               (if (pair? (vector-ref arr (hamt-lowest-slot bits below)))
-                                   (hamt-ior dm (hamt-and bits (hamt-not below)))
-                                   dm))))))
-             (nm (hamt-and bm (hamt-not dm)))
-             (out (make-vector (fx+ (fx* 2 (hamt-popcount dm)) (hamt-popcount nm)))))
-        (let loop ((bits bm) (di 0) (ni (fx- (vector-length out) 1)))
-          (if (hamt=? 0 bits)
-              (make-hnode dm nm out)
-              (let* ((below (hamt-sub bits 1)) (x (vector-ref arr (hamt-lowest-slot bits below))))
-                (if (pair? x)
-                    (begin (vector-set! out di (car x)) (vector-set! out (fx+ di 1) (cdr x))
-                           (loop (hamt-and bits below) (fx+ di 2) ni))
-                    (begin (vector-set! out ni (enode-freeze x))
-                           (loop (hamt-and bits below) di (fx- ni 1))))))))
+      (let* ((dm (enode-dm nd)) (nm (enode-nm nd)) (arr (enode-arr nd)))
+        (cond
+          ((hamt-u=? 0 nm)
+           (if (hamt-u=? 0 dm)
+               empty-hnode
+               (let ((out (make-vector (sa-ufxsll (hamt-popcount dm) 1))))
+                 (let loop ((bits dm) (di 0))
+                   (if (hamt-u=? 0 bits)
+                       (make-hnode dm 0 out)
+                       (let* ((below (hamt-usub bits 1))
+                              (x (sa-uvector-ref arr (hamt-lowest-slot bits below))))
+                         (sa-uvector-set! out di (car x))
+                         (sa-uvector-set! out (sa-ufx+ di 1) (cdr x))
+                         (loop (hamt-uand bits below) (sa-ufx+ di 2))))))))
+          ((hamt-u=? 0 dm)
+           (let* ((cnt (hamt-popcount nm))
+                  (out (make-vector cnt)))
+             (let loop ((bits nm) (ni (sa-ufx- cnt 1)))
+               (if (hamt-u=? 0 bits)
+                   (make-hnode 0 nm out)
+                   (let* ((below (hamt-usub bits 1))
+                          (x (sa-uvector-ref arr (hamt-lowest-slot bits below))))
+                     (sa-uvector-set! out ni (enode-freeze x))
+                     (loop (hamt-uand bits below) (sa-ufx- ni 1)))))))
+          (else
+           (let* ((dc (hamt-popcount dm))
+                  (nc (hamt-popcount nm))
+                  (len (sa-ufx+ (sa-ufxsll dc 1) nc))
+                  (out (make-vector len)))
+             (let dloop ((bits dm) (di 0))
+               (unless (hamt-u=? 0 bits)
+                 (let* ((below (hamt-usub bits 1))
+                        (x (sa-uvector-ref arr (hamt-lowest-slot bits below))))
+                   (sa-uvector-set! out di (car x))
+                   (sa-uvector-set! out (sa-ufx+ di 1) (cdr x))
+                   (dloop (hamt-uand bits below) (sa-ufx+ di 2)))))
+             (let nloop ((bits nm) (ni (sa-ufx- len 1)))
+               (unless (hamt-u=? 0 bits)
+                 (let* ((below (hamt-usub bits 1))
+                        (x (sa-uvector-ref arr (hamt-lowest-slot bits below))))
+                   (sa-uvector-set! out ni (enode-freeze x))
+                   (nloop (hamt-uand bits below) (sa-ufx- ni 1)))))
+             (make-hnode dm nm out)))))
       nd))
 
 ;; ============================================================================
@@ -3117,6 +3132,53 @@
          (let ((r (jolt-rest coll))) (if (empty-list-t? r) (meta-carry coll r) r)))
         ((empty-list-t? coll) (jolt-throw (jolt-host-throwable "java.lang.IllegalStateException" "Can't pop empty list")))
         (else (jolt-stack-throw coll))))
+
+;; O(log n) structural slice [start, end) whose result carries the kind `ent`
+;; (#f for a plain vector; pvec-slice, by the RRB concat code, passes #f). The
+;; kind is set in the same allocation, so subvec's 'subvec stamp no longer
+;; costs a second record (slice then as-subvec was 192 B for a one-element
+;; subvec of a two-element vector). The full range is p itself whatever ent
+;; asks for: the caller stamps that case.
+(define (pvec-slice/ent p start end ent)
+  (let ((start (->idx start)) (end (->idx end)) (cnt (pvec-cnt p)))
+    (cond
+      ((or (not (fixnum? start)) (not (fixnum? end))
+           (fx<? start 0) (fx>? end cnt) (fx>? start end))
+       (jolt-throw (jolt-host-throwable "java.lang.IndexOutOfBoundsException" jolt-nil)))
+      ((and (fx=? start 0) (fx=? end cnt)) p)
+      ((fx=? start end) empty-pvec)
+      ((fx>=? start (fx- cnt (vector-length (pvec-tail p))))
+       ;; the window lies in the tail (always, for 32 or fewer elements): one
+       ;; block copy instead of a leaf lookup and a checked store per element
+       (let ((toff (pv-tailoff-of p)))
+         (mk-pvec (fx- end start) pv-bits pv-empty-node
+                  (sa-subvector (pvec-tail p) (fx- start toff) (fx- end toff)) ent)))
+      ((fx<=? (fx- end start) pv-width)
+       ;; small windows flatten to a tail-only classic vector, a block copy
+       ;; per leaf run
+       (let* ((n (fx- end start)) (out (make-vector n)))
+         (let loop ((i start))
+           (when (fx<? i end)
+             (let-values (((chunk off) (pv-leaf-for p i)))
+               (let ((run (fxmin (fx- (vector-length chunk) off) (fx- end i))))
+                 (sa-vector-copy-range! out (fx- i start) chunk off (fx+ off run))
+                 (loop (fx+ i run))))))
+         (mk-pvec n pv-bits pv-empty-node out ent)))
+      (else
+       ;; past 32 elements the trie work dominates the one extra record a
+       ;; stamp costs, so the built vector is re-stamped rather than threading
+       ;; ent through every rrb-tree->pvec emitter
+       (let-values (((root level) (pvec->rrb-tree p)))
+         (let*-values (((root level) (if (fx=? end cnt)
+                                         (values root level)
+                                         (let ((r (rrb-take-node root level (fx- end 1))))
+                                           (rrb-squash r level))))
+                       ((root level) (if (fx=? start 0)
+                                         (values root level)
+                                         (let ((r (rrb-drop-node root level start)))
+                                           (rrb-squash r level)))))
+           (let ((r (rrb-tree->pvec root level (fx- end start))))
+             (if ent (pvec-with-ent r ent) r))))))))
 
 ;; ============================================================================
 ;; equality / hash hooks called from values.ss (jolt=2 / jolt-hash)

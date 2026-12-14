@@ -243,6 +243,10 @@
          (let ((s (jolt-need-string s)))
            (jolt-substr s (jolt->idx start) (jolt->idx end)))))))
 
+;; natives-array.ss supplies the backing vector of a reference array for vec
+;; and sort. Hosts without that shim take the usual seq path.
+(define ref-array-backing (lambda (coll) #f))
+
 ;; vec: a pvec from any seqable. A vector comes back as itself minus its
 ;; metadata — clojure.core/vec's (with-meta coll nil) — so it is a copy only when
 ;; it carried some. A map entry is the exception: MapEntry is not IObj, so vec
@@ -260,6 +264,12 @@
            ((eq? (pvec-meta coll) jolt-nil) coll)
            (else (coll-with-meta coll jolt-nil))))
     ((string? coll) (make-pvec (list->vector (string->list coll))))
+    ;; JVM vec can share a short Object[] as its tail. Keep jolt's snapshot
+    ;; semantics by copying before make-pvec retains that tail. For longer
+    ;; arrays pv-build-trie already copies every chunk.
+    ((ref-array-backing coll)
+     => (lambda (v)
+          (make-pvec (if (fx<=? (vector-length v) pv-width) (sa-vector-copy v) v))))
     ;; a source that drives its own reduce (IReduce/IReduceInit deftype or
     ;; reify) builds the vector by reduction, like LazilyPersistentVector. As
     ;; PersistentVector.create(IReduceInit) does, the vector is the transient the
@@ -306,8 +316,13 @@
           (let ((ns (symbol-t-ns a)))
             (keyword (if (or (jolt-nil? ns) (not ns) (eq? ns '())) #f ns) (symbol-t-name a))))
          (else jolt-nil)))
+    ;; #f is the runtime's own "no namespace" (what keyword-t-ns and symbol-t-ns
+    ;; hold), so host callers pass it straight through, as the one-arg arm does.
     ((ns name)
-     (keyword (if (jolt-nil? ns) #f ns) (jolt-need-string name)))
+     (keyword (cond ((string? ns) ns)
+                    ((or (jolt-nil? ns) (not ns)) #f)
+                    (else (jolt-cast-throw ns "java.lang.String")))
+              (if (string? name) name (jolt-cast-throw name "java.lang.String"))))
     (args (throw-jvm (quote ArityException) "Wrong number of args passed to: keyword"))))
 
 ;; A case-lambda, not (. args): symbol is called per token by tools.reader and
