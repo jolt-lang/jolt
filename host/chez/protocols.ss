@@ -143,9 +143,8 @@
     (hashtable-delete! type-method-index tag)
     (hashtable-delete! type-class-memo tag)
     (hashtable-delete! clone-registry tag))
-  ;; find-method-any-protocol reads type-method-index, and
-  ;; chez-type-owns-lookup? (records.ss) consults it while the inference
-  ;; shapes map is built: dropping a type's valAt changes that map.
+  ;; the inference maps (records.ss chez-record-shapes-map, the protocol-methods
+  ;; map) are built from these registries: dropping a type changes them.
   (chez-infer-registry-bump!))
 
 (define (prune-type-registry! keep?)
@@ -153,9 +152,7 @@
   ;; PICs, satisfies?'s memo): a tag a later definition reuses must not find a
   ;; pruned type's answer
   (set! jolt-proto-epoch (fx+ jolt-proto-epoch 1))
-  ;; ...and to the inference shapes map, through the same
-  ;; find-method-any-protocol / chez-type-owns-lookup? path as
-  ;; retire-type-desc!.
+  ;; ...and to the inference maps, as retire-type-desc! is.
   (chez-infer-registry-bump!)
   (vector-for-each
     (lambda (k)
@@ -290,21 +287,13 @@
             (vector-for-each (let ((i 0)) (lambda (x) (vector-set! new i x) (set! i (fx+ i 1)))) old)
             (vector-set! new k fn)
             (when jolt-mt? (memory-order-release))
-            (jrdesc-ptable-set! desc new))))
-      ;; A type declaring its own clojure.lang.ILookup masks its fields from the
-      ;; get path (records.ss jrdesc-mask-fields!) — that valAt is the only key
-      ;; lookup the JVM gives a bare deftype, so it answers for a field-named key
-      ;; too. A defrecord keeps its generated field-first lookup, and its
-      ;; register-record-type! has already run by the time its methods register.
-      (when (and (string=? method "valAt") (chez-type-owns-lookup? type-tag))
-        (jrdesc-mask-fields! desc))))
+            (jrdesc-ptable-set! desc new))))))
   ;; a (re)registration of this impl invalidates any contagion clone built for it —
   ;; the clone captured the prior body. Keyed exactly (type/proto/method) so a
   ;; sibling type's clone survives; devirt-resolve-fl then falls back to devirt-resolve.
   (remove-clone! type-tag proto method)
-  ;; an impl can flip a type's owns-lookup reading (records.ss
-  ;; chez-type-owns-lookup?), which decides whether the shapes map carries the
-  ;; type at all — so the inference-registry cache has to rebuild.
+  ;; the protocol-methods map the passes read is built from this registry, so
+  ;; the inference-registry cache has to rebuild.
   (chez-infer-registry-bump!)
   (if #f #f))
 (define (find-protocol-method type-tag proto method)
@@ -759,11 +748,6 @@
                (when old-desc (retire-type-desc! tag old-desc))))
           (_ (jolt-with-mutex rec-tbl-mu
                (hashtable-set! chez-tag-desc tag desc)))
-          ;; A redefinition, or an extend-type that named this tag before the
-          ;; type existed, may already have registered a valAt for it: the fresh
-          ;; descriptor has to arrive masked, since register-protocol-method's
-          ;; mask ran against the descriptor that is now gone.
-          (_ (when (chez-type-owns-lookup? tag) (jrdesc-mask-fields! desc)))
          (nf (length kws))
          ;; the ctor var's name, baked at definition (the JVM ArityException
          ;; names the positional ctor: "… passed to: ns/->Name").

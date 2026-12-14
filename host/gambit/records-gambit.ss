@@ -653,16 +653,15 @@
                  (rtags (map (lambda (t)
                                (chez-resolve-field-tag t by-name owner-ns))
                              tags)))
-            (unless (chez-type-owns-lookup? type-tag)
-              (set! out
-                (jolt-assoc
-                  out
-                  k
-                  (let ((m (jolt-hash-map kw-fields (apply jolt-vector fields) kw-tags
-                             (apply jolt-vector rtags) kw-type type-tag)))
-                    (if (hashtable-ref chez-record-type-tbl type-tag #f)
-                        (jolt-assoc m kw-record #t)
-                        m)))))))
+            (set! out
+              (jolt-assoc
+                out
+                k
+                (let ((m (jolt-hash-map kw-fields (apply jolt-vector fields) kw-tags
+                           (apply jolt-vector rtags) kw-type type-tag)))
+                  (if (hashtable-ref chez-record-type-tbl type-tag #f)
+                      (jolt-assoc m kw-record #t)
+                      m))))))
         ks
         vs))
     out))
@@ -735,8 +734,7 @@
   (let* ((d (jrec-desc r)) (fk (jrdesc-fkeys d)))
     (if (fx<=? (vector-length fk) 8)
         (jrec-fkey-scan fk k)
-        (let ((i (hashtable-ref (jrdesc-index d) k #f)))
-          (and i (if (fx<? i 0) (fx- -1 i) i))))))
+        (hashtable-ref (jrdesc-index d) k #f))))
 
 (define (jrec-member-field r k)
   (if (jrec-field-index r k)
@@ -751,31 +749,6 @@
                m)
              (vector-ref fkeys i))
             (else (loop (fx+ i 1))))))))
-
-(define (jrec-get-index r k)
-  (let* ((d (jrec-desc r)) (fk (jrdesc-fkeys d)))
-    (if (and (not jrdesc-masked-any?)
-             (fx<=? (vector-length fk) 8))
-        (jrec-fkey-scan fk k)
-        (let ((i (hashtable-ref (jrdesc-index d) k #f)))
-          (and i (fx>=? i 0) i)))))
-
-(define (chez-type-owns-lookup? tag)
-  (and (find-method-any-protocol tag "valAt")
-       (not (hashtable-ref chez-record-type-tbl tag #f))
-       #t))
-
-(define jrdesc-masked-any? #f)
-
-(define (jrdesc-mask-fields! desc)
-  (set! jrdesc-masked-any? #t)
-  (let ((idx (jrdesc-index desc)))
-    (vector-for-each
-      (lambda (k)
-        (let ((i (hashtable-ref idx k #f)))
-          (when (and i (fx>=? i 0))
-            (hashtable-set! idx k (fx- -1 i)))))
-      (jrdesc-fkeys desc))))
 
 (define (jrec-vec-copy v)
   (let* ((n (vector-length v)) (out (make-vector n)))
@@ -826,20 +799,35 @@
              (and (not (jolt-nil? ext))
                   (not (eq? jrec-absent (jolt-get ext k jrec-absent))))))))
 
-(define (jrec-declared-valat r)
-  (vector-ref (jrdesc-ifc-of r) 6))
-
 (define (jrec-call-valat va coll k d)
   (let ((m3 (car va)) (m2 (cdr va)))
     (if (and m2 (jolt-nil? d))
         (jolt-invoke m2 coll k)
         (if m3 (jolt-invoke m3 coll k d) (jolt-invoke m2 coll k)))))
 
+(define-syntax jrdesc-ifc/i
+  (syntax-rules ()
+    ((_ x0)
+     (let* ((x x0) (l jrdesc-ifc-last))
+       (if (and (eq? (car l) (jrec-desc x))
+                (fx=?
+                  (vector-ref (cdr l) 0)
+                  (fx+ jch-graph-epoch jolt-proto-epoch)))
+           (cdr l)
+           (jrdesc-ifc-of x))))))
+
+(define jrec-ref-rec-desc #f)
+
 (define (jrec-ref coll k d)
-  (if (eq? k jolt-deftype-kw)
-      (jrec-tag coll)
-      (let ((i (jrec-get-index coll k)))
-        (if i (jrec-field-ref coll i) (jrec-ref-slow coll k d)))))
+  (let ((desc (jrec-desc coll)))
+    (if (or (eq? desc jrec-ref-rec-desc)
+            (and (vector-ref (jrdesc-ifc/i coll) 3)
+                 (begin (set! jrec-ref-rec-desc desc) #t)))
+        (if (eq? k jolt-deftype-kw)
+            (jrec-tag coll)
+            (let ((i (jrec-field-index coll k)))
+              (if i (jrec-field-ref coll i) (jrec-ref-slow coll k d))))
+        (jrec-ref-slow coll k d))))
 
 (define (jrec-ref-slow coll k d)
   (let* ((ext (jrec-ext coll))
@@ -847,16 +835,17 @@
                 jrec-absent
                 (jolt-get ext k jrec-absent))))
     (if (eq? v jrec-absent)
-        (cond
-          ((jrec-plain? coll) d)
-          ((jrec-declared-valat coll) =>
-           (lambda (va) (jrec-call-valat va coll k d)))
-          ((find-method-any-protocol (jrec-rtag coll) "valAt") =>
-           (lambda (m) (jolt-invoke m coll k d)))
-          ((find-method-any-protocol (jrec-rtag coll) "get") =>
-           (lambda (m)
-             (let ((r (jolt-invoke m coll k))) (if (jolt-nil? r) d r))))
-          (else d))
+        (let ((ifc (jrdesc-ifc/i coll)))
+          (cond
+            ((vector-ref ifc 14) d)
+            ((vector-ref ifc 6) =>
+             (lambda (va) (jrec-call-valat va coll k d)))
+            ((find-method-any-protocol (jrec-rtag coll) "valAt") =>
+             (lambda (m) (jolt-invoke m coll k d)))
+            ((find-method-any-protocol (jrec-rtag coll) "get") =>
+             (lambda (m)
+               (let ((r (jolt-invoke m coll k))) (if (jolt-nil? r) d r))))
+            (else d)))
         v)))
 
 (define (jrec-field r k) (jrec-lookup r k jolt-nil))
@@ -1281,16 +1270,7 @@
 
 (define-syntax jrec-iobj/i
   (syntax-rules ()
-    ((_ x0)
-     (let* ((x x0) (l jrdesc-ifc-last))
-       (vector-ref
-         (if (and (eq? (car l) (jrec-desc x))
-                  (fx=?
-                    (vector-ref (cdr l) 0)
-                    (fx+ jch-graph-epoch jolt-proto-epoch)))
-             (cdr l)
-             (jrdesc-ifc-of x))
-         16)))))
+    ((_ x0) (vector-ref (jrdesc-ifc/i x0) 16))))
 
 (define (jrec-method x method)
   (let* ((t (vector-ref (jrdesc-ifc-of x) 7))
@@ -1458,16 +1438,26 @@
        (let ((ifc (jrdesc-ifc-of coll)))
          (cond
            ((vector-ref ifc 3) (jrec-field-count coll))
-           ((vector-ref ifc 4)
-            (if (and (jrec-type-isa?
-                       coll
-                       "clojure.lang.IPersistentCollection")
-                     (not (jrec-type-isa? coll "clojure.lang.Counted")))
-                (jolt-count (jolt-seq coll))
-                (jrec-abstract-method-error coll "count")))
+           ((and (vector-ref ifc 4)
+                 (jrec-type-isa? coll "clojure.lang.Counted"))
+            (jrec-abstract-method-error coll "count"))
+           ((and (vector-ref ifc 4)
+                 (jrec-type-isa?
+                   coll
+                   "clojure.lang.IPersistentCollection"))
+            (jolt-count (jolt-seq coll)))
            ((vector-ref ifc 2)
             (jolt-invoke (jrec-charseq-length-method coll) coll))
-           (else (jrec-field-count coll))))))))
+           ((and (or (jrec-type-isa? coll "java.util.Collection")
+                     (jrec-type-isa? coll "java.util.Map"))
+                 (jrec-cl coll "size")) =>
+            (lambda (m) (jolt-invoke m coll)))
+           (else
+            (throw-jvm
+              'UnsupportedOperationException
+              (string-append
+                "count not supported on this type: "
+                (chez-shape-simple-name (jrec-rtag coll)))))))))))
 
 (register-contains-arm!
   (lambda (coll) (jrec-cl coll "containsKey"))
@@ -1487,7 +1477,7 @@
 
 (register-contains-arm!
   (lambda (coll)
-    (and (jrec? coll)
+    (and (jrec-record? coll)
          (not (jrec-plain? coll))
          (not (jrec-cl coll "containsKey"))
          (not (jrec-cl coll "contains"))))
@@ -2119,10 +2109,7 @@
               old)
             (vector-set! new k fn)
             (when jolt-mt? (memory-order-release))
-            (jrdesc-ptable-set! desc new))))
-      (when (and (string=? method "valAt")
-                 (chez-type-owns-lookup? type-tag))
-        (jrdesc-mask-fields! desc))))
+            (jrdesc-ptable-set! desc new))))))
   (remove-clone! type-tag proto method)
   (chez-infer-registry-bump!)
   (if #f #f))
@@ -2444,8 +2431,6 @@
          (_ (jolt-with-mutex
               rec-tbl-mu
               (hashtable-set! chez-tag-desc tag desc)))
-         (_ (when (chez-type-owns-lookup? tag)
-              (jrdesc-mask-fields! desc)))
          (nf (length kws))
          (ctor-name (string-append
                       (chez-current-ns)

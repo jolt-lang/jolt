@@ -2011,8 +2011,8 @@
       (hashtable-set! chez-record-type-tbl tag #t)
       (let ((fks (hashtable-ref chez-record-fields-tbl tag #f)))
         (when fks (chez-record-field-kws-add! fks))))
-    ;; chez-type-owns-lookup? reads this table while the shapes map is built, so
-    ;; the inference-registry cache has to rebuild after it changes.
+    ;; the shapes map's :record flag reads this table, so the
+    ;; inference-registry cache has to rebuild after it changes.
     (chez-infer-registry-bump!)
     ;; a defrecord's class ancestry: replace the deftype IType row with the
     ;; record interfaces (their closure supplies Associative/Seqable/ILookup/…),

@@ -337,18 +337,11 @@
     "length" "charAt" "size" "isEmpty" "containsValue" "keySet" "values" "entrySet"))
 (define (jrec-plain? x) (and (jrec? x) (vector-ref (jrdesc-ifc-of x) 14)))
 ;; A record's own IObj impls (slot 16): (meta . withMeta), either #f, or #f,
-;; with the last-descriptor hit open-coded (#1713): meta and with-meta ask it
-;; for every record, and through jrdesc-ifc-of -> jrdesc-ifc-epoch a hit was
-;; procedure calls (~7 ns). A miss is jrdesc-ifc-of's whole path.
+;; through records.ss jrdesc-ifc/i, the derived vector's open-coded
+;; last-descriptor hit (#1713): meta and with-meta ask it for every record.
 (define-syntax jrec-iobj/i
   (syntax-rules ()
-    ((_ x0)
-     (let* ((x x0) (l jrdesc-ifc-last))
-       (vector-ref (if (and (eq? (car l) (jrec-desc x))
-                            (fx=? (vector-ref (cdr l) 0) (fx+ jch-graph-epoch jolt-proto-epoch)))
-                       (cdr l)
-                       (jrdesc-ifc-of x))
-                   16)))))
+    ((_ x0) (vector-ref (jrdesc-ifc/i x0) 16))))
 ;; The impl a record type declares for METHOD (any protocol), or #f. Every
 ;; collection op on a record asks this first — equality asks it for equiv and
 ;; equals on both operands, hashing for hasheq and hashCode, meta/assoc/nth/count
@@ -528,19 +521,27 @@
        (let ((ifc (jrdesc-ifc-of coll)))
          (cond
            ((vector-ref ifc 3) (jrec-field-count coll))
-           ;; RT.countFrom: an IPersistentCollection that is not Counted is
-           ;; counted by walking its seq; only a declared Counted reaches the
-           ;; missing method
-           ((vector-ref ifc 4)
-            (if (and (jrec-type-isa? coll "clojure.lang.IPersistentCollection")
-                     (not (jrec-type-isa? coll "clojure.lang.Counted")))
-                (jolt-count (jolt-seq coll))
-                (jrec-abstract-method-error coll "count")))
+           ;; A declared Counted without its count is the missing method; then
+           ;; RT.countFrom: an IPersistentCollection is counted by walking its
+           ;; seq. Any other declared interface (ILookup, Seqable) counts as
+           ;; nothing below does.
+           ((and (vector-ref ifc 4) (jrec-type-isa? coll "clojure.lang.Counted"))
+            (jrec-abstract-method-error coll "count"))
+           ((and (vector-ref ifc 4) (jrec-type-isa? coll "clojure.lang.IPersistentCollection"))
+            (jolt-count (jolt-seq coll)))
            ;; RT.count reaches CharSequence.length once Counted and
            ;; IPersistentCollection have both missed — a declared `count` above
            ;; therefore outranks `length`, as it does on the JVM.
            ((vector-ref ifc 2) (jolt-invoke (jrec-charseq-length-method coll) coll))
-           (else (jrec-field-count coll))))))))
+           ;; then RT.countFrom's java.util.Collection and Map, by their size
+           ((and (or (jrec-type-isa? coll "java.util.Collection")
+                     (jrec-type-isa? coll "java.util.Map"))
+                 (jrec-cl coll "size"))
+            => (lambda (m) (jolt-invoke m coll)))
+           ;; a deftype that is none of those has no count
+           (else (throw-jvm 'UnsupportedOperationException
+                            (string-append "count not supported on this type: "
+                                           (chez-shape-simple-name (jrec-rtag coll)))))))))))
 ;; contains?: a deftype implementing Associative/containsKey (e.g. core.cache's
 ;; caches) answers through that; a plain defrecord checks its fields.
 (register-contains-arm! (lambda (coll) (jrec-cl coll "containsKey"))
@@ -549,12 +550,14 @@
 ;; has membership, not keys) — (contains? an-ordered-set k) routes to it.
 (register-contains-arm! (lambda (coll) (and (jrec? coll) (jrec-cl coll "contains")))
   (lambda (coll k) (if (jolt-truthy? (jolt-invoke (jrec-cl coll "contains") coll k)) #t #f)))
-;; a plain defrecord (no containsKey/contains of its own) checks its fields;
-;; guarded so the containsKey- and contains-method arms above (registered first,
-;; checked after this one in the newest-first walk) win for a deftype that declares
+;; a defrecord (no containsKey/contains of its own) checks its fields; guarded so
+;; the containsKey- and contains-method arms above (registered first, checked
+;; after this one in the newest-first walk) win for a deftype that declares
 ;; either — else contains?/find on a map-like (OrderedMap: containsKey) or set-like
 ;; (OrderedSet: contains) deftype reads field presence, not the type's membership.
-(register-contains-arm! (lambda (coll) (and (jrec? coll)
+;; A deftype that declares neither is no Associative and no Set: contains? throws
+;; IllegalArgumentException, as RT.contains does.
+(register-contains-arm! (lambda (coll) (and (jrec-record? coll)
                                             (not (jrec-plain? coll))
                                             (not (jrec-cl coll "containsKey"))
                                             (not (jrec-cl coll "contains"))))
