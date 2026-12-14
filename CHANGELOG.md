@@ -125,6 +125,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- **Redefining a macro no longer keeps earlier functions on Tier-0** (#2287).
+  Any macro defined a second time (loading `clojure.core.async` after your own
+  namespaces does this) stopped every function created before it, in every
+  namespace, from tiering up, so they ran about 3x slower for the rest of the
+  process. Tier-0 already replays the expansions a function's own analysis
+  made, so a redefinition now blocks a tier-up only when its compile would
+  have to expand a macro again. A function that gets hot while another form is
+  being compiled also replays its expansions now, instead of running its
+  macros a second time.
+
 - **Unhinted `<`, `>`, `<=` and `>=` compare fixnums and doubles inline.** Two
   fixnums take an `fx` compare and two doubles an `fl` compare, on Chez and
   Gambit, before the generic numeric path. A loop of fixnum compares is 20%

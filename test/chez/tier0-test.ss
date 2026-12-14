@@ -2261,8 +2261,31 @@
             (ev "(defmacro tu-mac [] 1)")
             (ev "(defn tu-um [] (tu-mac))")
             (ev "(defmacro tu-mac [] 2)")
-            (ev "(dotimes [i 200] (tu-um))")
-            (ok "tier-up: a later macro redefinition" (equal? (ev "(tu-um)") 1))
+            (let ((n0 (tiered)))
+              (ev "(dotimes [i 200] (tu-um))")
+              (ok "tier-up: a later macro redefinition" (equal? (ev "(tu-um)") 1))
+              ;; the kept expansion is replayed, so the site still compiles (#2287)
+              (ok "tier-up: ...and the site compiles with the old expansion" (> (tiered) n0)))
+            ;; a macro redefined anywhere left every earlier site on Tier-0 (#2287)
+            (let ((n0 (tiered)) (f0 (stat-ref (jolt-tier0-stats) 'tier-failed)))
+              (jolt-compile-eval "(clojure.core/defn tum-g [x] (clojure.core/inc x))" "tum.hot")
+              (jolt-compile-eval "(clojure.core/defn tum-f [x] (clojure.core/+ (tum-g x) 1))" "tum.hot")
+              (ev "(defmacro tu-unrelated [] 1)")
+              (ev "(defmacro tu-unrelated [] 2)")
+              (ev "(dotimes [i 200] (tum.hot/tum-f i))")
+              (ok "tier-up: an unrelated macro redefinition leaves earlier sites faithful"
+                  (and (>= (- (tiered) n0) 2)
+                       (= f0 (stat-ref (jolt-tier0-stats) 'tier-failed)))))
+            ;; a site that gets hot while another form's compile is in progress
+            ;; (session/*in-emit?*, which makes the tier-up's compile start from
+            ;; fresh state) still replays its kept expansions
+            (let ((n0 (tiered)))
+              (ev "(def tu-ec (atom 0))")
+              (ev "(defmacro tu-ecm [] (swap! tu-ec inc) 1)")
+              (ev "(defn tu-ech [x] (+ x (tu-ecm)))")
+              (ev "(binding [jolt.backend-scheme.session/*in-emit?* true] (dotimes [i 200] (tu-ech i)))")
+              (ok "tier-up: inside another form's compile, a macro does not expand again"
+                  (and (> (tiered) n0) (eq? (ev "(= [@tu-ec (tu-ech 1)] [1 2])") #t))))
             (ev "(defprotocol TuP (tu-pm [x]))")
             (ev "(defn tu-mk [] (reify TuP (tu-pm [_] :old)))")
             (ev "(defprotocol TuP (tu-pm [x]))")
