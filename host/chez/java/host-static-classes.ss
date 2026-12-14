@@ -2104,25 +2104,93 @@
 ;; pressure — its SoftCache evicts more eagerly than the JVM's, but it is genuine
 ;; GC eviction, not an unbounded strong cache. Immediates like fixnums/keywords
 ;; are never collected.)
-;; ref-queue state: #(guardian pending-front pending-rear) — the pending refs as
-;; a front/rear two-list queue (rq-add! is one cons; the old single list was
-;; re-copied per append, O(n^2) across a mass eviction's pump).
-;; reference state: #(weak-pair queue enqueued?).
+;; ref-queue state: #(guardian pending-front pending-rear mutex) — the pending
+;; refs as a front/rear two-list queue (rq-add! is one cons; the old single list
+;; was re-copied per append, O(n^2) across a mass eviction's pump).
+;; reference state: #(weak-pair queue status). The status is where the reference
+;; is on its one trip through its queue, the JVM's Reference.queue states:
+;;   #f        not enqueued yet: the collector enqueues it when its referent goes
+;;   cleared   cleared by the program (.clear) before that: the collector no
+;;             longer enqueues it, as on the JVM, where a cleared reference has no
+;;             referent left to discover; an explicit .enqueue still may
+;;   enqueued  on its queue, put there by the collector or by .enqueue
+;;   dequeued  taken off by poll or remove, and never enqueued again
+;; So a reference comes off its queue at most once. The guardian still holds a
+;; reference that was enqueued by hand or cleared until its referent goes, and
+;; rq-pump! then drops it rather than queueing it a second time.
+;;
+;; Every read or write of a queue's state, and every status change of a reference
+;; registered with it, holds the queue's mutex (slot 3). Taking one entry out of
+;; a Chez guardian is an unlocked read-modify-write of its queue (cp0's
+;; inline-make-guardian: read the head cell, set the head to the cell's cdr, then
+;; clear the cell to (#f . #f)). Two threads that drain one guardian at once can
+;; both take the same head cell. The slower one then stores the cleared cdr, #f,
+;; as the guardian's head, and every later drain runs an unchecked (car #f):
+;; SIGSEGV at address 0xd, in every poll from then on (#2259). A JVM
+;; ReferenceQueue may be polled from any thread, so the lock is here and not left
+;; to the caller. Registering a referent ((guardian v ref) in make-reference)
+;; needs no lock: it goes on the registering thread's own list.
 (define (rq-guardian-of q) (vector-ref (jhost-state q) 0))
+(define (rq-mutex-of q) (vector-ref (jhost-state q) 3))
+(define (reference-status r) (vector-ref (jhost-state r) 2))
+(define (reference-status-set! r s) (vector-set! (jhost-state r) 2 s))
+;; under the queue's mutex
 (define (rq-add! q ref)
+  (reference-status-set! ref 'enqueued)
   (let ((st (jhost-state q))) (vector-set! st 2 (cons ref (vector-ref st 2)))))
-(define (rq-pump! q)                                  ; drain GC-reclaimed refs onto the queue
+;; under the queue's mutex: move the references whose referents the collector
+;; reclaimed onto the queue, all but those already enqueued or cleared
+(define (rq-pump! q)
   (let loop ()
-    (let ((rep ((rq-guardian-of q)))) (when rep (rq-add! q rep) (loop)))))
+    (let ((rep ((rq-guardian-of q))))
+      (when rep
+        (unless (reference-status rep) (rq-add! q rep))
+        (loop)))))
 (define (rq-poll q)
-  (rq-pump! q)
-  (let ((st (jhost-state q)))
-    (when (and (null? (vector-ref st 1)) (pair? (vector-ref st 2)))
-      (vector-set! st 1 (reverse (vector-ref st 2)))
-      (vector-set! st 2 '()))
-    (let ((l (vector-ref st 1)))
-      (if (null? l) jolt-nil (begin (vector-set! st 1 (cdr l)) (car l))))))
+  (jolt-with-mutex (rq-mutex-of q)
+    (rq-pump! q)
+    (let ((st (jhost-state q)))
+      (when (and (null? (vector-ref st 1)) (pair? (vector-ref st 2)))
+        (vector-set! st 1 (reverse (vector-ref st 2)))
+        (vector-set! st 2 '()))
+      (let ((l (vector-ref st 1)))
+        (if (null? l)
+            jolt-nil
+            (let ((r (car l)))
+              (vector-set! st 1 (cdr l))
+              (reference-status-set! r 'dequeued)
+              r))))))
+;; ReferenceQueue.remove() and remove(timeout): wait for a reference, for at most
+;; timeout ms when it is positive, forever when it is 0 (the JDK's reading), and
+;; throw InterruptedException when the thread is interrupted while it waits.
+;; It used to be poll, answering nil at once, so a cleaner thread's
+;; (loop [] (let [r (.remove q)] ... (recur))) spun, or died on the nil.
+;;
+;; Polled, not a condition wait. Most references arrive from the collector, and
+;; nothing runs when it fills a guardian except the after-collect hook, which runs
+;; with the world stopped: taking the queue's mutex there to signal a waiter
+;; would deadlock on a thread stopped while holding it. So the wait naps and
+;; looks again, the nap growing from 1ms to 64ms so an idle cleaner thread wakes
+;; 16 times a second. jolt-pause-ms parks a fiber rather than its carrier. The
+;; interrupt is read between naps, so it lands within one nap, not at once.
+(define rq-remove-max-pause-ms 64)
+(define (rq-remove q timeout)
+  (let ((ms (jnum->exact timeout)))
+    (when (negative? ms)
+      (throw-jvm (quote IllegalArgumentException) "Negative timeout value"))
+    (let ((deadline (and (positive? ms) (mono-deadline ms))))
+      (let loop ((pause 1))
+        (let ((r (rq-poll q)))
+          (cond ((not (jolt-nil? r)) r)
+                ((and deadline (mono-due? deadline)) jolt-nil)
+                (else
+                  (jolt-interrupt-poll-check! "ReferenceQueue.remove")
+                  (jolt-pause-ms (if deadline (max 0 (min pause (mono-ms-until deadline))) pause))
+                  (loop (min rq-remove-max-pause-ms (* 2 pause))))))))))
 (define (a-ref-queue? x) (and (jhost? x) (string=? (jhost-tag x) "ref-queue")))
+;; the queue a reference was made with, or #f
+(define (reference-queue r)
+  (let ((rq (vector-ref (jhost-state r) 1))) (and (a-ref-queue? rq) rq)))
 ;; Reference.reachabilityFence(obj): obj stays strongly reachable until the call,
 ;; so a weak or soft reference to it (or a Cleaner watching it) cannot fire
 ;; before the code ahead of the fence is done with it. Chez's keep-live is the
@@ -2145,24 +2213,55 @@
 (define (reference-referent self)
   (let ((r (car (vector-ref (jhost-state self) 0))))
     (if (bwp-object? r) jolt-nil r)))
+(define (reference-forget-referent! self) (set-car! (vector-ref (jhost-state self) 0) jolt-nil))
+;; Reference.clear(): the referent goes, and the collector will not enqueue the
+;; reference for it. Unless the collector got there first: a referent already
+;; reclaimed (its weak car is the bwp object) has its reference waiting in the
+;; guardian, which on the JVM is already pending, and that enqueue still lands.
+(define (reference-clear! self)
+  (let ((rq (reference-queue self)))
+    (if rq
+        (jolt-with-mutex (rq-mutex-of rq)
+          (unless (or (reference-status self) (bwp-object? (car (vector-ref (jhost-state self) 0))))
+            (reference-status-set! self 'cleared))
+          (reference-forget-referent! self))
+        (reference-forget-referent! self))
+    jolt-nil))
+;; Reference.enqueue(): clears the referent, queue or not, then answers whether it
+;; put the reference on its queue: false with no queue, and false once it has
+;; been enqueued, by the collector or by hand, even after it was dequeued.
+(define (reference-enqueue! self)
+  (reference-forget-referent! self)
+  (let ((rq (reference-queue self)))
+    (and rq
+         (jolt-with-mutex (rq-mutex-of rq)
+           (and (memq (reference-status self) '(#f cleared))
+                (begin (rq-add! rq self) #t))))))
+;; Reference.isEnqueued(): on its queue now, by the collector included, so the
+;; guardian is drained first
+(define (reference-enqueued? self)
+  (let ((rq (reference-queue self)))
+    (and rq
+         (jolt-with-mutex (rq-mutex-of rq)
+           (rq-pump! rq)
+           (eq? (reference-status self) 'enqueued)))))
 (register-host-methods! "weak-ref"
   (list (cons "get" reference-referent)
-        (cons "clear" (lambda (self) (set-car! (vector-ref (jhost-state self) 0) jolt-nil) jolt-nil))
+        (cons "clear" reference-clear!)
         ;; Reference.refersTo(obj): identity against the referent, so a cleared
         ;; reference refers to null — the JDK 16 spelling of "is it still x"
         ;; that avoids strengthening the referent the way get() does.
         (cons "refersTo" (lambda (self x) (eq? (reference-referent self) x)))
-        (cons "isEnqueued" (lambda (self) (vector-ref (jhost-state self) 2)))
-        (cons "enqueue" (lambda (self)
-          (let* ((st (jhost-state self)) (rq (vector-ref st 1)))
-            (if (vector-ref st 2) #f
-                (begin (vector-set! st 2 #t) (when (a-ref-queue? rq) (rq-add! rq self)) #t)))))))
+        (cons "isEnqueued" reference-enqueued?)
+        (cons "enqueue" reference-enqueue!)))
 (alias-host-methods! "soft-ref" "weak-ref")
-(for-each (lambda (nm) (register-class-ctor! nm (lambda _ (make-jhost "ref-queue" (vector (make-guardian) '() '())))))
+(for-each (lambda (nm) (register-class-ctor! nm (lambda _ (make-jhost "ref-queue" (vector (make-guardian) '() '() (make-mutex))))))
           '("ReferenceQueue" "java.lang.ref.ReferenceQueue"))
 (register-host-methods! "ref-queue"
-  (list (cons "poll" (lambda (self . _) (rq-poll self)))
-        (cons "remove" (lambda (self . _) (rq-poll self)))))
+  (list (cons "poll" (lambda (self) (rq-poll self)))
+        (cons "remove" (case-lambda
+                         ((self) (rq-remove self 0))
+                         ((self timeout) (rq-remove self timeout))))))
 
 ;; ---- StringReader -----------------------------------------------------------
 ;; state: a vector #(string pos marked).
