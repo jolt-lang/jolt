@@ -191,6 +191,11 @@
   (lambda (p) (vector (pq-cmp-obj p) (pq-list p)))
   (lambda (cmp) (make-jx-pq cmp 1))
   (lambda (p items) (pq-fill! p items)))
+;; a PriorityBlockingQueue the same way, with a fresh mutex and condition
+(register-image-codec! "java.util.concurrent.PriorityBlockingQueue" '("jx-pbq")
+  (lambda (p) (vector (pq-cmp-obj p) (pbq-snapshot p)))
+  (lambda (cmp) (make-jx-pbq cmp 1))
+  (lambda (p items) (pq-fill! p items)))
 (register-image-codec! "java.util.concurrent.ConcurrentLinkedQueue" '("jx-clq" "jx-cld")
   (lambda (q) (vector (jhost-tag q) (cl-list q)))
   (lambda (tag) (make-jx-clq tag '()))

@@ -4802,6 +4802,9 @@
 (load "host/chez/java/cleaner.ss")
 ;; After concurrency.ss: take and poll wait as BlockingQueue.take does (ms->timeout).
 (lazy-load "host/chez/java/nio-watch.ss")          ; java.nio.file.WatchService (polling)
+;; After concurrency.ss and over jutil-concurrent.ss's heap: take waits as
+;; ArrayBlockingQueue's does.
+(lazy-load "host/chez/java/priority-blocking-queue.ss") ; java.util.concurrent.PriorityBlockingQueue
 (load "host/chez/thread-probe.ss")       ; OS thread state for the pinned-carrier sampler
 
 ;; Semaphore and ReentrantReadWriteLock on the same wait protocol (jolt-cv-wait),
