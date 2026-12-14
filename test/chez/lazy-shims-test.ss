@@ -98,6 +98,23 @@
     (same? (ev "(do (import '[java.util Vector]) (let [v (Vector.)] (.add v :a) (.addElement v :b) (vec v)))")
             (ev "[:a :b]")))
 (ok "2r. every lazy file has now loaded" (= (length (loaded)) (length units)))
+;; A var a lazy file defines: a call through it, or a lookup, loads the file.
+(define (st* path) (let ((p (assoc path (lazy-shims-status)))) (and p (cdr p))))
+(ok "2s. class-enum.ss and json.ss are still out" (and (eq? (st "class-enum") 'pending)
+                                                      (eq? (st* "host/chez/json.ss") 'pending)))
+(ok "2t. a call through a var it defines: jolt.host/class-names"
+    (eq? #t (ev "(pos? (count (jolt.host/class-names)))")))
+(ok "2u. ...loaded class-enum.ss, not json.ss" (and (eq? (st "class-enum") 'loaded)
+                                                    (eq? (st* "host/chez/json.ss") 'pending)))
+(ok "2v. resolving a var it defines: jolt.host/json-parse-string"
+    (eq? #t (ev "(fn? @(resolve 'jolt.host/json-parse-string))")))
+(ok "2w. ...loaded json.ss" (eq? (st* "host/chez/json.ss") 'loaded))
+;; A listing of the namespace a lazy file's vars live in: refer copies the
+;; publics there are NOW, so (:use jolt.host) must see extend-class!.
+(ok "2x. class-extensions.ss is still out" (eq? (st "class-extensions") 'pending))
+(ok "2y. ns-publics of its vars' namespace lists them"
+    (eq? #t (ev "(contains? (ns-publics 'jolt.host) 'extend-class!)")))
+(ok "2z. ...loaded class-extensions.ss" (eq? (st "class-extensions") 'loaded))
 
 ;; ---- 3. after the load, the class is what the boot used to make it -------------
 (ok "3a. a Vector's reversed() view (registered across the split views file)"

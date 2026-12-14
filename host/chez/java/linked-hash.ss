@@ -27,7 +27,7 @@
 ;; before host-static-classes.ss, so its arms are walked after the HashMap family's.
 
 ;; ---- the chain -------------------------------------------------------------------
-(define (lh-new access?) (vector (make-hashtable hm-hash jolt=2) #f #f access? #f 0))
+(define (lh-new access?) (vector (make-hashtable hm-hash hm-key=?) #f #f access? #f 0))
 (define (lh-mc c) (vector-ref c 5))
 (define (lh-bump! c) (vector-set! c 5 (fxand (fx+ (vector-ref c 5) 1) #x3fffffff)))
 (define (lh-tbl c) (vector-ref c 0))

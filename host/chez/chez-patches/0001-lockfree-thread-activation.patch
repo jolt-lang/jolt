@@ -117,10 +117,20 @@ index 638663a..b9c54f9 100644
      Sforeign_symbol("(cs)enable_check_heap", (void *)s_enable_check_heap);
      Sforeign_symbol("(cs)check_heap_errors", (void *)s_check_heap_errors);
 diff --git a/c/thread.c b/c/thread.c
-index bf11431..18bec33 100644
+index bf11431..3bdbce0 100644
 --- a/c/thread.c
 +++ b/c/thread.c
-@@ -67,6 +67,7 @@ ptr S_create_thread_object(const char *who, ptr p_tc) {
+@@ -15,6 +15,9 @@
+  */
+ 
+ #include "system.h"
++#if defined(PTHREADS) && defined(_MSC_VER) && !defined(__clang__)
++#include <intrin.h>
++#endif
+ 
+ static thread_gc *free_thread_gcs;
+ 
+@@ -67,6 +70,7 @@ ptr S_create_thread_object(const char *who, ptr p_tc) {
      tgc = &S_G.main_thread_gc;
      GCDATA(tc) = TO_PTR(tgc);
      tgc->tc = tc;
@@ -128,7 +138,7 @@ index bf11431..18bec33 100644
    } else { /* clone parent */
      ptr p_v = PARAMETERS(p_tc);
      iptr i, n = Svector_length(p_v);
-@@ -106,6 +107,7 @@ ptr S_create_thread_object(const char *who, ptr p_tc) {
+@@ -106,6 +110,7 @@ ptr S_create_thread_object(const char *who, ptr p_tc) {
        tgc->dirty_segments[i] = NULL;
      tgc->queued_fire = 0;
      tgc->preserve_ownership = 0;
@@ -136,7 +146,7 @@ index bf11431..18bec33 100644
  
      v = S_vector_in(tc, space_new, 0, n);
  
-@@ -188,6 +190,110 @@ ptr S_create_thread_object(const char *who, ptr p_tc) {
+@@ -188,6 +193,187 @@ ptr S_create_thread_object(const char *who, ptr p_tc) {
  }
  
  #ifdef PTHREADS
@@ -175,21 +185,95 @@ index bf11431..18bec33 100644
 +   The code a native thread returns into is locked by S_do_gc for the
 +   collection's length, as it is for every inactive thread. */
 +
-+/* A StoreLoad barrier. atomic.h's fences are store or acquire fences, and
-+   on some compilers (MSVC on x64) none at all, so this one is spelled out. */
-+#if defined(_MSC_VER)
++/* Atomic accessors for thread_gc.native_state and a StoreLoad barrier.
++   atomic.h's fences are store or acquire fences, and on some compilers
++   (MSVC on x64) none at all, and its arm64 COMPARE_AND_SWAP_PTR uses
++   relaxed ldxr/stxr without acquire/release semantics. Every concurrent
++   access to native_state goes through these helpers so Sdeactivate_thread's
++   mark publishes prior tc/heap writes with release semantics, converters
++   acquire them before clearing ACTIVE or running GC, and TSan sees the
++   synchronization cleanly. */
++#if defined(__clang__) || (defined(__GNUC__) && (__GNUC__ > 4 || (__GNUC__ == 4 && __GNUC_MINOR__ >= 7)))
++# define NATIVE_FULL_FENCE() __atomic_thread_fence(__ATOMIC_SEQ_CST)
++FORCEINLINE uptr native_state_load_relaxed(thread_gc *tgc) {
++  return __atomic_load_n(&tgc->native_state, __ATOMIC_RELAXED);
++}
++FORCEINLINE uptr native_state_load_acquire(thread_gc *tgc) {
++  return __atomic_load_n(&tgc->native_state, __ATOMIC_ACQUIRE);
++}
++FORCEINLINE void native_state_store_release(thread_gc *tgc, uptr v) {
++  __atomic_store_n(&tgc->native_state, v, __ATOMIC_RELEASE);
++}
++FORCEINLINE IBOOL native_state_cas_val(thread_gc *tgc, uptr *expected, uptr to) {
++  return __atomic_compare_exchange_n(&tgc->native_state, expected, to, 0,
++                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
++}
++#elif defined(_MSC_VER)
 +# define NATIVE_FULL_FENCE() MemoryBarrier()
++FORCEINLINE uptr native_state_load_relaxed(thread_gc *tgc) {
++  return *(volatile uptr *)&tgc->native_state;
++}
++FORCEINLINE uptr native_state_load_acquire(thread_gc *tgc) {
++  uptr v = *(volatile uptr *)&tgc->native_state;
++# if (defined(_M_IX86) || defined(_M_X64)) && !defined(_M_ARM64EC)
++  _ReadWriteBarrier();
++# else
++  MemoryBarrier();
++# endif
++  return v;
++}
++FORCEINLINE void native_state_store_release(thread_gc *tgc, uptr v) {
++# if (defined(_M_IX86) || defined(_M_X64)) && !defined(_M_ARM64EC)
++  _ReadWriteBarrier();
++# else
++  MemoryBarrier();
++# endif
++  *(volatile uptr *)&tgc->native_state = v;
++}
++FORCEINLINE IBOOL native_state_cas_val(thread_gc *tgc, uptr *expected, uptr to) {
++  uptr exp = *expected;
++# if ptr_bits == 64
++  uptr prev = (uptr)_InterlockedCompareExchange64((volatile __int64 *)&tgc->native_state, (__int64)to, (__int64)exp);
++# else
++  uptr prev = (uptr)_InterlockedCompareExchange((volatile long *)&tgc->native_state, (long)to, (long)exp);
++# endif
++  if (prev == exp) return 1;
++  *expected = prev;
++  return 0;
++}
 +#else
 +# define NATIVE_FULL_FENCE() __sync_synchronize()
++FORCEINLINE uptr native_state_load_relaxed(thread_gc *tgc) {
++  return *(volatile uptr *)&tgc->native_state;
++}
++FORCEINLINE uptr native_state_load_acquire(thread_gc *tgc) {
++  uptr v = *(volatile uptr *)&tgc->native_state;
++  NATIVE_FULL_FENCE();
++  return v;
++}
++FORCEINLINE void native_state_store_release(thread_gc *tgc, uptr v) {
++  NATIVE_FULL_FENCE();
++  *(volatile uptr *)&tgc->native_state = v;
++}
++FORCEINLINE IBOOL native_state_cas_val(thread_gc *tgc, uptr *expected, uptr to) {
++  uptr exp = *expected;
++  for (;;) {
++    uptr cur = native_state_load_acquire(tgc);
++    if (cur != exp) {
++      *expected = cur;
++      return 0;
++    }
++    NATIVE_FULL_FENCE();
++    if (COMPARE_AND_SWAP_PTR(&tgc->native_state, TO_VOIDP(exp), TO_VOIDP(to))) {
++      NATIVE_FULL_FENCE();
++      return 1;
++    }
++  }
++}
 +#endif
 +
-+static IBOOL native_state_cas(thread_gc *tgc, uptr from, uptr to) {
-+  /* the arm64 CAS can fail spuriously, so a failure only counts when the
-+     word really holds something else */
-+  for (;;) {
-+    if (tgc->native_state != from) return 0;
-+    if (COMPARE_AND_SWAP_PTR(&tgc->native_state, TO_VOIDP(from), TO_VOIDP(to))) return 1;
-+  }
++FORCEINLINE IBOOL native_state_cas(thread_gc *tgc, uptr from, uptr to) {
++  return native_state_cas_val(tgc, &from, to);
 +}
 +
 +/* With the tc mutex held: deactivate every thread sitting in C as
@@ -199,10 +283,12 @@ index bf11431..18bec33 100644
 +   reactivation on its way back. */
 +iptr S_convert_native_threads(void) {
 +  ptr ls; iptr n = 0;
++  NATIVE_FULL_FENCE(); /* collect-request-pending is visible before reading native_state */
 +  for (ls = S_threads; ls != Snil; ls = Scdr(ls)) {
 +    ptr t_tc = (ptr)THREADTC(Scar(ls));
 +    thread_gc *tgc = THREAD_GC(t_tc);
-+    if (native_state_cas(tgc, native_in_native, native_converted)) {
++    if (native_state_load_acquire(tgc) == native_in_native
++        && native_state_cas(tgc, native_in_native, native_converted)) {
 +      ACTIVE(t_tc) = 0;
 +      SETSYMVAL(S_G.active_threads_id,
 +       FIX(UNFIX(SYMVAL(S_G.active_threads_id)) - 1));
@@ -220,8 +306,9 @@ index bf11431..18bec33 100644
 +/* Back from C: claim the thread's place again. */
 +static void return_from_native(ptr tc) {
 +  thread_gc *tgc = THREAD_GC(tc);
-+  if (native_state_cas(tgc, native_in_native, native_running)) return;
-+  if (tgc->native_state == native_converted) {
++  uptr state = native_in_native;
++  if (native_state_cas_val(tgc, &state, native_running)) return;
++  if (state == native_converted) {
 +    /* The converter takes the word first and then, still under the tc
 +       mutex, clears ACTIVE and gives up the count; ACTIVE is only
 +       settled once that mutex is free, so read it under the mutex rather
@@ -233,7 +320,7 @@ index bf11431..18bec33 100644
 +       FIX(UNFIX(SYMVAL(S_G.active_threads_id)) + 1));
 +      ACTIVE(tc) = 1;
 +    }
-+    tgc->native_state = native_running;
++    native_state_store_release(tgc, native_running);
 +    tc_mutex_release();
 +  } else
 +    reactivate_thread(tc)
@@ -247,7 +334,7 @@ index bf11431..18bec33 100644
  IBOOL Sactivate_thread(void) { /* create or reactivate current thread */
    ptr tc = get_thread_context();
  
-@@ -199,7 +305,7 @@ IBOOL Sactivate_thread(void) { /* create or reactivate current thread */
+@@ -199,7 +385,7 @@ IBOOL Sactivate_thread(void) { /* create or reactivate current thread */
      s_thread_setspecific(S_tc_key, TO_VOIDP(THREADTC(thread)));
      return 1;
    } else {
@@ -256,29 +343,30 @@ index bf11431..18bec33 100644
      return 0;
    }
  }
-@@ -210,8 +316,8 @@ int S_activate_thread(void) { /* Like Sactivate_thread(), but returns a mode to
+@@ -210,8 +396,8 @@ int S_activate_thread(void) { /* Like Sactivate_thread(), but returns a mode to
    if (tc == (ptr)0) {
      Sactivate_thread();
      return unactivate_mode_destroy;
 -  } else if (!ACTIVE(tc)) {
 -    reactivate_thread(tc);
-+  } else if (THREAD_GC(tc)->native_state != native_running || !ACTIVE(tc)) {
++  } else if (native_state_load_relaxed(THREAD_GC(tc)) != native_running || !ACTIVE(tc)) {
 +    return_from_native(tc);
      return unactivate_mode_deactivate;
    } else
      return unactivate_mode_noop;
-@@ -233,7 +339,20 @@ void S_unactivate_thread(int mode) { /* Reverts a previous S_activate_thread() e
+@@ -233,7 +419,21 @@ void S_unactivate_thread(int mode) { /* Reverts a previous S_activate_thread() e
  
  void Sdeactivate_thread(void) { /* deactivate current thread */
    ptr tc = get_thread_context();
 -  if (tc != (ptr)0) deactivate_thread(tc)
 +  thread_gc *tgc;
-+  if (tc == (ptr)0 || !ACTIVE(tc)) return;
++  if (tc == (ptr)0) return;
 +  tgc = THREAD_GC(tc);
-+  if (tgc->native_state != native_running) return;
-+  tgc->native_state = native_in_native;
++  if (native_state_load_relaxed(tgc) != native_running) return;
++  if (!ACTIVE(tc)) return;
++  native_state_store_release(tgc, native_in_native);
 +  NATIVE_FULL_FENCE(); /* the mark is visible before the request is read */
-+  if (Sboolean_value(*(volatile ptr *)&SYMVAL(S_G.collect_request_pending_id))) {
++  if (Sboolean_value(S_symbol_racy_value(S_G.collect_request_pending_id))) {
 +    /* a collection is wanted: give up the thread's place now, as a
 +       deactivation always did, unless a waiter already has */
 +    tc_mutex_acquire();
@@ -289,7 +377,7 @@ index bf11431..18bec33 100644
  }
  
  int Sdestroy_thread(void) { /* destroy current thread */
-@@ -540,6 +659,17 @@ IBOOL S_condition_wait(s_thread_cond_t *c, scheme_mutex_t *m, ptr t) {
+@@ -540,6 +740,17 @@ IBOOL S_condition_wait(s_thread_cond_t *c, scheme_mutex_t *m, ptr t) {
  
    is_collect = (c == &S_collect_cond || c == &S_collect_thread0_cond);
  
@@ -307,7 +395,7 @@ index bf11431..18bec33 100644
    if (is_collect) {
      /* Remember the index where we record this tc, because a thread
         might temporarily wait for collection, but then get woken
-@@ -590,3 +720,9 @@ IBOOL S_condition_wait(s_thread_cond_t *c, scheme_mutex_t *m, ptr t) {
+@@ -590,3 +801,9 @@ IBOOL S_condition_wait(s_thread_cond_t *c, scheme_mutex_t *m, ptr t) {
    }
  }
  #endif /* PTHREADS */
@@ -318,7 +406,7 @@ index bf11431..18bec33 100644
 +iptr S_convert_native_threads(void) { return 0; }
 +#endif
 diff --git a/c/types.h b/c/types.h
-index 440bd68..f579b6b 100644
+index 440bd68..d7f4e48 100644
 --- a/c/types.h
 +++ b/c/types.h
 @@ -367,14 +367,14 @@ typedef struct {
@@ -363,7 +451,7 @@ index 440bd68..f579b6b 100644
  typedef struct thread_gc {
    ptr tc;
  
-+  volatile uptr native_state;
++  uptr native_state;
 +
    int during_alloc;
    IBOOL queued_fire;

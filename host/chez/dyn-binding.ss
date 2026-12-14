@@ -91,6 +91,64 @@
   (let ((outer (dyn-binding-stack)))
     (jolt-wind* (lambda () #f) (dyn-push-frame! pairs) thunk (dyn-binding-stack outer))))
 
+;; Var.getThreadBindingFrame / Var.resetThreadBindingFrame: the whole stack as
+;; an opaque value, and installing one. For embedders that suspend a computation
+;; on a host thread and resume it on another (or later on the same one): save the
+;; caller's stack, install the computation's, restore the caller's on the way out.
+;; The stack is handed out as it is, frames, pairs, owners and memos all shared,
+;; as the JVM hands out its Frame: a set! under a restored stack writes the same
+;; pair, and the owner check refuses it from any thread or fiber but the one that
+;; bound it, exactly as Var$TBox.thread does.
+;;
+;; Both invariants this file rests on survive the reinstall. The dyn-bound? flag
+;; (THE GATE below): every frame came from a push, which flagged its cells first,
+;; and a stack handed to another thread is published after those writes by
+;; whatever handoff carried it, as a conveyed one is. The memo: a frame heads the
+;; same tail it was pushed onto, since the whole list is reinstalled, never
+;; re-spliced. Only a list of frames is accepted; the head check is the cheap
+;; guard, and nothing but this file makes a dyn-frame.
+(define (jolt-reset-thread-binding-frame! frames)
+  (unless (or (null? frames) (and (pair? frames) (dyn-frame? (car frames))))
+    (throw-jvm 'ClassCastException "Expected a thread binding frame"))
+  (dyn-binding-stack frames)
+  jolt-nil)
+
+;; jolt.host/capture-binding-frame-without: the current stack as if V had never
+;; been bound, for an embedder recording a computation's bindings without one var
+;; that would retain more than it should. The installed stack is untouched.
+;;
+;; Only the VISIBLE binding of each other var is kept, in its original pair under
+;; its original owner, so a set! through the capture is seen by the stack it came
+;; from. V's pairs go, and so does every shadowed pair: none is visible, and any
+;; could retain what the embedder means to let go. The frame spines are new, so
+;; each starts with an empty memo (an old one may name a dropped pair, and speaks
+;; for a tail that no longer exists). A frame left with nothing is dropped,
+;; except a conveyed floor (dyn-conveyed): it is what makes a pop past the
+;; conveyance throw, and that must hold under the capture too.
+(define (jolt-capture-binding-frame-without v)
+  (unless (var-cell? v)
+    (throw-jvm 'ClassCastException "Expected a var"))
+  (if (not (dyn-find-binding v))
+      (dyn-binding-stack)
+      (let ((seen (make-eq-hashtable)))
+        (hashtable-set! seen v #t)
+        (let loop ((frames (dyn-binding-stack)))
+          (if (null? frames)
+              '()
+              (let* ((frame (car frames))
+                     (pairs (filter (lambda (pair)
+                                      (let ((cell (car pair)))
+                                        (and (not (hashtable-contains? seen cell))
+                                             (begin (hashtable-set! seen cell #t) #t))))
+                                    (dyn-frame-alist frame)))
+                     (rest (loop (cdr frames))))
+                (if (and (null? pairs) (not (eq? (dyn-frame-owner frame) 'conveyed)))
+                    rest
+                    (cons (make-dyn-frame (dyn-frame-owner frame) pairs dyn-cache-empty)
+                          rest))))))))
+
+(def-var! "jolt.host" "capture-binding-frame-without" jolt-capture-binding-frame-without)
+
 ;; --- reading a var -----------------------------------------------------------
 ;; THE GATE, and why every read below opens with it.
 ;;
@@ -114,7 +172,8 @@
 ;; THREAD's stack, its flag is set. Every way a stack comes to be preserves it —
 ;; a push flags the frame's cells before publishing it (dyn-push-frame!, the only
 ;; one), a pop only removes, and the future / agent / executor / fiber-slice paths
-;; install a stack some earlier push already built. The flag is never cleared, so
+;; and Var.resetThreadBindingFrame install a stack some earlier push already
+;; built (a capture-binding-frame-without only drops pairs from one). The flag is never cleared, so
 ;; nothing can un-flag a cell that is still bound somewhere.
 ;;
 ;; That is also why it needs no synchronisation. A binding is visible only to the

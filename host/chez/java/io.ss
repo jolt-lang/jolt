@@ -3879,9 +3879,13 @@
 ;;
 ;; State (concurrency.ss reads the same slots):
 ;;   #(thunk done? mutex cond interrupt-box started? name-box thread-id daemon
-;;     priority java-id uncaught-handler thread-group fiber)
+;;     priority java-id uncaught-handler thread-group fiber proxy)
 ;; fiber is the fiber a VIRTUAL thread's object stands for, #f for a platform
-;; thread's (virtual-thread-object below).
+;; thread's (virtual-thread-object below). proxy is the (proxy [Thread] ...)
+;; standing over this object, #f when there is none: the tables below keep this
+;; object, and what Java code is handed (currentThread, getAllStackTraces, an
+;; uncaught handler's argument) is jthread-visible-object, the proxy when there
+;; is one, so a call on it reaches the proxy's overrides.
 ;; thread-id is the runtime's (get-thread-id) of the running thread, #f before
 ;; start; java-id is getId/threadId, assigned at construction as the JVM assigns
 ;; it, 1 for the boot thread as the JVM's main is. Once a thread runs, its name,
@@ -3892,12 +3896,15 @@
 (define (next-java-thread-id!)
   (jolt-with-mutex java-thread-id-mu
     (let ((n java-thread-id-next)) (set! java-thread-id-next (+ n 1)) n)))
+(define jthread-proxy-slot 14)
+(define (jthread-visible-object t)
+  (or (vector-ref (jhost-state t) jthread-proxy-slot) t))
 (define (make-thread-object thunk name started? tid daemon priority ibox)
   (make-jhost "user-thread"
               (vector thunk #f (make-mutex) (jolt-make-cv) ibox started? (box name) tid
                       daemon priority
                       (if (eqv? tid jolt-boot-thread-id) 1 (next-java-thread-id!))
-                      #f #f #f)))
+                      #f #f #f #f)))
 ;; A fiber's Thread object: a JVM virtual thread's surface. Its flag is the fiber's
 ;; own box, it is a daemon, its name is the empty string a virtual thread gets when
 ;; none is given, and it has no runtime thread id (slot 7 #f), since the OS thread
@@ -4057,9 +4064,9 @@
     (cond ((null? ids) m)
           ((memv (car ids) seen) (loop (cdr ids) seen m))
           (else (loop (cdr ids) (cons (car ids) seen)
-                      (jolt-assoc m (thread-handle-for-id (car ids))
+                      (jolt-assoc m (jthread-visible-object (thread-handle-for-id (car ids)))
                                   (jolt-ref-array '() "java.lang.StackTraceElement")))))))
-(let ((statics (list (cons "currentThread" current-thread-handle)
+(let ((statics (list (cons "currentThread" (lambda () (jthread-visible-object (current-thread-handle))))
                      (cons "getAllStackTraces" all-stack-traces))))
   (register-class-statics! "Thread" statics)
   (register-class-statics! "java.lang.Thread" statics))
@@ -4292,34 +4299,43 @@
 (define (uuid-need-v1! u)
   (unless (= 1 (uuid-version-of u))
     (throw-jvm (quote UnsupportedOperationException) "Not a time-based UUID")))
+(define (uuid-variant-of u)
+  ;; top 3 bits of the lsb: 0xx -> 0 (NCS), 10x -> 2 (RFC 4122), 110 -> 6
+  ;; (Microsoft), 111 -> 7 (reserved) — UUID.variant's decoding.
+  (let ((top (bitwise-and (bitwise-arithmetic-shift-right (juuid-lsb u) 61) 7)))
+    (cond ((fx<? top 4) 0) ((fx<? top 6) 2) ((fx=? top 6) 6) (else 7))))
+(define (uuid-timestamp-of u)
+  (uuid-need-v1! u)
+  (let ((msb (juuid-msb u)))
+    (bitwise-ior (bitwise-arithmetic-shift-left (bitwise-and msb #xFFF) 48)
+                 (bitwise-arithmetic-shift-left
+                  (bitwise-and (bitwise-arithmetic-shift-right msb 16) #xFFFF) 32)
+                 (bitwise-and (bitwise-arithmetic-shift-right msb 32) #xFFFFFFFF))))
+(define (uuid-clock-sequence-of u)
+  (uuid-need-v1! u)
+  (bitwise-and (bitwise-arithmetic-shift-right (juuid-lsb u) 48) #x3FFF))
+(define (uuid-node-of u)
+  (uuid-need-v1! u)
+  (bitwise-and (juuid-lsb u) #xFFFFFFFFFFFF))
+(define (uuid-compare-to u o)
+  (if (juuid? o)
+      (uuid-cmp u o)
+      (jolt-compare-to-fail o "java.util.UUID")))
+(define (uuid-equals? u o)
+  (or (eq? u o)
+      (and (juuid? o)
+           (= (juuid-msb u) (juuid-msb o))
+           (= (juuid-lsb u) (juuid-lsb o)))))
 (define (uuid-method u m args)
   (cond
     ((string=? m "getMostSignificantBits") (juuid-msb u))
     ((string=? m "getLeastSignificantBits") (juuid-lsb u))
     ((string=? m "version") (uuid-version-of u))
-    ((string=? m "variant")
-     ;; top 3 bits of the lsb: 0xx -> 0 (NCS), 10x -> 2 (RFC 4122), 110 -> 6
-     ;; (Microsoft), 111 -> 7 (reserved) — UUID.variant's decoding.
-     (let ((top (bitwise-and (bitwise-arithmetic-shift-right (juuid-lsb u) 61) 7)))
-       (cond ((fx<? top 4) 0) ((fx<? top 6) 2) ((fx=? top 6) 6) (else 7))))
-    ((string=? m "timestamp")
-     (uuid-need-v1! u)
-     (let ((msb (juuid-msb u)))
-       (bitwise-ior (bitwise-arithmetic-shift-left (bitwise-and msb #xFFF) 48)
-                    (bitwise-arithmetic-shift-left
-                     (bitwise-and (bitwise-arithmetic-shift-right msb 16) #xFFFF) 32)
-                    (bitwise-and (bitwise-arithmetic-shift-right msb 32) #xFFFFFFFF))))
-    ((string=? m "clockSequence")
-     (uuid-need-v1! u)
-     (bitwise-and (bitwise-arithmetic-shift-right (juuid-lsb u) 48) #x3FFF))
-    ((string=? m "node")
-     (uuid-need-v1! u)
-     (bitwise-and (juuid-lsb u) #xFFFFFFFFFFFF))
-    ((string=? m "compareTo")
-     (let ((o (if (pair? args) (car args) jolt-nil)))
-       (if (juuid? o)
-           (uuid-cmp u o)
-           (jolt-compare-to-fail o "java.util.UUID"))))
+    ((string=? m "variant") (uuid-variant-of u))
+    ((string=? m "timestamp") (uuid-timestamp-of u))
+    ((string=? m "clockSequence") (uuid-clock-sequence-of u))
+    ((string=? m "node") (uuid-node-of u))
+    ((string=? m "compareTo") (uuid-compare-to u (if (pair? args) (car args) jolt-nil)))
     ;; (int)(hilo >> 32) ^ (int)hilo where hilo = msb ^ lsb — the JVM fold.
     ((string=? m "hashCode") (uuid-hashcode u))
     (else 'pass)))
@@ -4328,6 +4344,23 @@
     (if (juuid? obj)
         (uuid-method obj method-name (method-rest-args->list rest-args))
         'pass)))
+;; Record call-site resolver for java.util.UUID (host-static.ss rec-site-miss):
+;; no arm ahead of arm-priority-date claims a juuid, arm-priority-user-override
+;; disables the resolver, and toString/equals match record-method-dispatch-base.
+(register-record-method-resolver! (record-type-descriptor juuid)
+  (lambda (name n)
+    (cond ((string=? name "getMostSignificantBits")  (and (fx=? n 0) juuid-msb))
+          ((string=? name "getLeastSignificantBits") (and (fx=? n 0) juuid-lsb))
+          ((string=? name "toString")                (and (fx=? n 0) juuid-s))
+          ((string=? name "hashCode")                (and (fx=? n 0) uuid-hashcode))
+          ((string=? name "compareTo")               (and (fx=? n 1) uuid-compare-to))
+          ((string=? name "equals")                  (and (fx=? n 1) uuid-equals?))
+          ((string=? name "version")                 (and (fx=? n 0) uuid-version-of))
+          ((string=? name "variant")                 (and (fx=? n 0) uuid-variant-of))
+          ((string=? name "timestamp")               (and (fx=? n 0) uuid-timestamp-of))
+          ((string=? name "clockSequence")           (and (fx=? n 0) uuid-clock-sequence-of))
+          ((string=? name "node")                    (and (fx=? n 0) uuid-node-of))
+          (else #f))))
 ;; (Long. n) / (Long. "n"): a Long is just jolt's integer; return it (parse a string).
 (register-class-ctor! "Long" (lambda (x) (if (string? x) (parse-int-or-throw x 10 "long") (->num (jnum->exact x)))))
 (register-class-ctor! "java.lang.Long" (lambda (x) (if (string? x) (parse-int-or-throw x 10 "long") (->num (jnum->exact x)))))
