@@ -1042,6 +1042,19 @@ else
   fails=$((fails + 1))
 fi
 
+# A reference makes one trip through its queue with the collector in the loop:
+# a cleared one is not enqueued, a hand-enqueued one is not enqueued again when
+# its referent goes, and remove() blocks for the collector and ends on an
+# interrupt (#2259 follow-up).
+rl_out="$($jolt run test/chez/refqueue-lifecycle.clj 2>&1)"
+if printf '%s' "$rl_out" | grep -q 'REFQUEUE-LIFECYCLE OK'; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: refqueue-lifecycle"
+  printf '%s\n' "$rl_out" | grep -m3 "REFQUEUE-LIFECYCLE\|invalid memory" | sed "s/^/    /"
+  fails=$((fails + 1))
+fi
+
 pt_out="$($jolt run test/chez/poller-retirement.clj 2>&1)"
 if printf '%s' "$pt_out" | grep -q 'POLLER-RETIREMENT OK'; then
   pass=$((pass + 1))
