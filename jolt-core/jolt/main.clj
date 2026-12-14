@@ -439,6 +439,17 @@
 
       :else (throw (ex-info "run needs -m NS, a FILE, or a task name" {})))))
 
+;; script FILE|-m NS [args] — `run` with the on-demand analyzer: each fn compiles
+;; on its first call, each branch on first entry, so a script or a large program
+;; that calls little of its code starts in a fraction of the time. Its limits
+;; (errors surface when code runs, no frames for its fns) are ondemand.ss's.
+(defn- cmd-script [more]
+  (when-not (and (seq more)
+                 (or (#{"-m" "-f" "--file"} (first more)) (run-file-arg? (first more))))
+    (throw (ex-info "script needs a FILE or -m NS" {})))
+  (jolt.host/script-mode!)
+  (cmd-run more))
+
 ;; -M[:alias…] [main-opts…] — resolve with the aliases (plus any bound by a
 ;; leading -A), then run their :main-opts followed by the command-line ones. With
 ;; no :main-opts anywhere in the selected aliases the command line supplies them
@@ -1320,6 +1331,12 @@
    ["run"
     ["  run -m NS [args]       resolve deps.edn, load NS, call its -main"
      "  run FILE [args]        load a Clojure file"]]
+   ["script"
+    ["  script FILE [args]     like run, but each fn compiles on its first"
+     "  script -m NS [args]    call, not at load (JOLT_ON_DEMAND=1, AOT cache"
+     "                         off): a faster start for scripts and programs"
+     "                         that call little of their code; compile errors"
+     "                         show up only when the code runs"]]
    ["watch"
     ["  watch [--interval MS] [-m NS [args] | FILE [args]]"
      "                         run NS's -main or FILE, or with neither a REPL,"
@@ -1374,7 +1391,7 @@
 (def ^:private builtin-commands
   "The commands jolt dispatches itself, which a task may take over only with
   :override-builtin, and which answer -h/--help with their own usage."
-  #{"run" "repl" "nrepl-server" "path" "build" "tasks" "completions" "watch"})
+  #{"run" "script" "repl" "nrepl-server" "path" "build" "tasks" "completions" "watch"})
 
 (defn- command-usage [cmd]
   (println "usage:")
@@ -1517,6 +1534,7 @@
   [cmd more]
   (case cmd
     "run"          (cmd-run more)
+    "script"       (cmd-script more)
     "watch"        (cmd-watch more)
     "repl"         (repl)
     "nrepl-server" (nrepl more)

@@ -135,5 +135,29 @@ else
   fi
 fi
 
+# `jolt script FILE` turns the mode (and the AOT cache off) on for its own
+# process: on-demand runs with JOLT_ON_DEMAND unset, the args reach the script,
+# and neither switch is left in the environment a child process inherits.
+script_file="$tmp/script-cmd.clj"
+cat >"$script_file" <<'CLJ'
+(require 'jolt.scheme)
+(defn sq [x] (* x x))
+(println "SCRIPT" (pr-str *command-line-args*) (reduce + (map sq (range 10)))
+         (jolt.scheme/eval-string "(cdr (assq 'top-forms (jolt-ondemand-stats)))")
+         (pr-str (System/getenv "JOLT_ON_DEMAND")) (pr-str (System/getenv "JOLT_AOT_CACHE")))
+CLJ
+script_rc=0
+script_line="$( (unset JOLT_ON_DEMAND JOLT_AOT_CACHE; JOLT_NO_USER_DEPS=1 "$jolt" script "$script_file" a b) 2>"$tmp/script.err" | grep '^SCRIPT ' | tr -d '\r')" || script_rc=$?
+set -- $script_line
+if [ "$script_rc" -ne 0 ] || [ "$#" -ne 7 ] || [ "$2 $3 $4" != '("a" "b") 285' ] \
+   || ! [ "$5" -gt 0 ] 2>/dev/null || [ "$6 $7" != 'nil nil' ]; then
+  echo "FAIL: jolt script: got '$script_line', want 'SCRIPT (\"a\" \"b\") 285 <top-forms > 0> nil nil'" >&2
+  cat "$tmp/script.err" >&2
+  fails=$((fails + 1))
+else
+  echo "PASS: jolt script (top-forms=$5, environment untouched)"
+  pass=$((pass + 1))
+fi
+
 echo "ondemand-smoke: $pass passed, $fails failed"
 [ "$fails" -eq 0 ]

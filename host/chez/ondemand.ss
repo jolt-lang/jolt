@@ -62,6 +62,10 @@
           v)
         c)))
 
+;; `jolt script` turns the mode on for its own process whatever JOLT_ON_DEMAND
+;; says, without setting the variable a child process would inherit.
+(define (od-force-enable!) (set! od-enabled-cache #t))
+
 ;; --- stats & instrumentation ------------------------------------------------
 (define od-stats-mu (make-mutex))
 (define od-stat-top-forms 0)

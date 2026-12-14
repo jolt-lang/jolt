@@ -910,8 +910,14 @@
     (and (string? e) (fx>? (string-length e) 0)
          (or (string=? e "0") (string-ci=? e "false")
              (string-ci=? e "no") (string-ci=? e "off")))))
+;; Set by `jolt script` (aot-cache-off!), which needs the cache off for its
+;; on-demand loads: capturing a load makes every form take the full compiler.
+;; In-process rather than JOLT_AOT_CACHE=0, which a child jolt would inherit.
+(define aot-cache-forced-off #f)
+(define (aot-cache-off!) (set! aot-cache-forced-off #t))
 (define (aot-cache-enabled?)
-  (not (aot-env-off? "JOLT_AOT_CACHE")))   ; unset/empty → default ON
+  (and (not aot-cache-forced-off)
+       (not (aot-env-off? "JOLT_AOT_CACHE"))))   ; unset/empty → default ON
 ;; A cached fasl is only valid for the runtime that emitted it, and the version
 ;; string alone does not pin one: `git describe` reports the same "…-dirty" for
 ;; every edit in a working tree, so successive builds out of one checkout all

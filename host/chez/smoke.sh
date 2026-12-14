@@ -618,7 +618,7 @@ fi
 # server on the default port and repl --help a REPL (#1152).
 help_dir="$(mktemp -d)"
 help_jolt="$jolt_timeout $(cd "$(dirname "$jolt_bin")" && pwd)/$(basename "$jolt_bin")"
-for c in run repl nrepl-server path tasks completions build; do
+for c in run script repl nrepl-server path tasks completions build; do
   out="$(cd "$help_dir" && JOLT_PWD="$help_dir" JOLT_NREPL_PORT=45991 $help_jolt $c --help </dev/null 2>&1)"; rc=$?
   if [ $rc -eq 0 ] && printf '%s' "$out" | grep -q "^  $c " && [ ! -e "$help_dir/.nrepl-port" ]; then
     pass=$((pass + 1))
