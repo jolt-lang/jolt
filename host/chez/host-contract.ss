@@ -633,6 +633,33 @@
 ;; jolt-compile-eval-form* around one form's analysis, so a nested compile
 ;; shadows it; only a top-level expansion (no locals in &env) is ever in it.
 (define hc-probe-expansions (make-thread-parameter '()))
+;; Expansions recorded by an aborted on-demand compile attempt (ondemand.ss)
+;; so its fallback compilation replays them once (in FIFO order, matched by eq?
+;; on `form`, or by normalized form+meta when an enclosing core macro
+;; normalized a reader set/tagged literal via hc-macro-arg) instead of running
+;; side-effecting macro expanders a second time. Holds #f outside an on-demand
+;; fallback (zero cost when JOLT_ON_DEMAND is unset) or a box containing a list
+;; of #(raw-form norm-form-or-#f expansion) entries.
+(define hc-replay-expansions (make-thread-parameter #f))
+(define (hc-replay-pop! rb form)
+  (let ((xs0 (unbox rb)))
+    (let loop ((xs xs0) (rev '()))
+      (cond
+        ((null? xs)
+         ;; Second pass: only entries whose reader-tagged literals were
+         ;; normalized by hc-macro-arg (norm-form is non-#f).
+         (let loop2 ((xs xs0) (rev '()))
+           (cond
+             ((null? xs) #f)
+             ((let ((nf (vector-ref (car xs) 1)))
+                (and nf (jolt= nf form) (jolt= (jolt-meta nf) (jolt-meta form))))
+              (set-box! rb (append (reverse rev) (cdr xs)))
+              (car xs))
+             (else (loop2 (cdr xs) (cons (car xs) rev))))))
+        ((eq? (vector-ref (car xs) 0) form)
+         (set-box! rb (append (reverse rev) (cdr xs)))
+         (car xs))
+        (else (loop (cdr xs) (cons (car xs) rev)))))))
 ;; The compiler's expansion: the call form's position carried onto the
 ;; expansion (hc-propagate-pos), so code a macro built names the call site.
 ;; Tier-0 tier-up (interp.ss) analyzes a site's source a second time. A macro
@@ -652,9 +679,12 @@
         (let* ((hit (and (pair? (hc-probe-expansions))
                          (or (null? maybe-env) (eqv? 0 (jolt-count (car maybe-env))))
                          (assq form (hc-probe-expansions))))
-               (x (if hit
-                      (cdr hit)
-                      (hc-propagate-pos form (apply hc-expand-1-raw ctx form maybe-env))))
+               (rb (and (not hit) (hc-replay-expansions)))
+               (rhit (and rb (hc-replay-pop! rb form)))
+               (x (cond
+                    (hit (cdr hit))
+                    (rhit (vector-ref rhit 2))
+                    (else (hc-propagate-pos form (apply hc-expand-1-raw ctx form maybe-env)))))
                (log (hc-expansion-log)))
           (when log (hashtable-set! log form (list x)))
           x))))
