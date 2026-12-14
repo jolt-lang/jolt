@@ -171,6 +171,22 @@
     (let ((r (ev "(try (zz.lazy.Absent.) :no-error (catch Throwable e (.getName (class e))))")))
       (equal? r "java.lang.NoClassDefFoundError")))
 
+;; A var such a file defines. A listing of its namespace (refer, ns-publics) lists
+;; what the program carries, so it skips the file; a reference to the var itself
+;; still says the shim is not there.
+(lazy-shims-index! '(("lazy-shims-test/absent-var.ss" (vars "zz.lazy.absent/f"))))
+(lazy-load "lazy-shims-test/absent-var.ss")
+(ev "(create-ns 'zz.lazy.absent)")
+(ok "4i. a listing of the namespace of an absent file's var does not raise"
+    (eq? #t (ev "(map? (ns-publics 'zz.lazy.absent))")))
+(ok "4j. ...and leaves the file pending"
+    (eq? 'pending (cdr (assoc "lazy-shims-test/absent-var.ss" (lazy-shims-status)))))
+(ok "4k. a reference to the var raises NoClassDefFoundError naming the file"
+    (let ((r (ev "(try (resolve 'zz.lazy.absent/f) :no-error (catch Throwable e [(.getName (class e)) (.getMessage e)]))")))
+      (and (pvec? r)
+           (equal? (pvec-nth-d r 0 #f) "java.lang.NoClassDefFoundError")
+           (has-all? (pvec-nth-d r 1 "") '("zz.lazy.absent/f" "lazy-shims-test/absent-var.ss")))))
+
 ;; ---- 4'. a load another thread finished between a lookup and its trigger ---------
 ;; A lookup that misses and then finds the unit loaded may have looked before the
 ;; load landed (or, on arm64, before its writes were visible here): the first time
