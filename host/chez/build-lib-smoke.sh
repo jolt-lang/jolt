@@ -188,7 +188,10 @@ case "$(uname -s)" in
     if ! cc -O0 "$app/driver-signals.c" -ldl -lpthread -o "$work/driver-signals" 2>"$work/driver-signals.err"; then
       echo "  FAIL: signals driver compile failed"; cat "$work/driver-signals.err"; exit 1
     fi
-    got="$("$work/driver-signals" "$lib" 2>&1)"; rc=$?
+    # the deliberate Scheme faults write jolt's fault report (chez-patches/0016)
+    # to stderr; the protocol is stdout, and stderr may hold only report lines
+    got="$("$work/driver-signals" "$lib" 2>"$work/driver-signals.stderr")"; rc=$?
+    stray="$(grep -v '^jolt: ' "$work/driver-signals.stderr" || true)"
     # 11, or 10 where a null dereference raises SIGBUS
     sig="$(printf '%s\n' "$got" | sed -n 's/^before load: \([0-9]*\) .*/\1/p')"
     # macOS hides SA_RESETHAND from sigaction, and keeps a thread "on its
@@ -208,9 +211,10 @@ after shutdown: $sig 1 1
 signals after shutdown: host host dfl 1
 after reinit: $sig 1 1
 signals after reinit: host host ign 1"
-    if [ "$rc" != "0" ] || { [ "$sig" != "11" ] && [ "$sig" != "10" ]; } || [ "$got" != "$want" ]; then
-      echo "  FAIL: host fault handling, want rc 0 and:"; printf '%s\n' "$want"
-      echo "  got rc $rc:"; printf '%s\n' "$got"; exit 1
+    if [ "$rc" != "0" ] || { [ "$sig" != "11" ] && [ "$sig" != "10" ]; } || [ "$got" != "$want" ] || [ -n "$stray" ]; then
+      echo "  FAIL: host fault handling, want rc 0, only fault-report lines on stderr, and:"; printf '%s\n' "$want"
+      echo "  got rc $rc:"; printf '%s\n' "$got"
+      echo "  stderr:"; cat "$work/driver-signals.stderr"; exit 1
     fi ;;
 esac
 

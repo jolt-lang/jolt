@@ -102,9 +102,11 @@
 (define val-bytes (bytes-per (lambda () (lookup m k))))
 (printf "bytes per cached (.valAt m k): ~a\n" val-bytes)
 (ok "a cached keyword lookup allocates nothing" (= val-bytes 0))
-(jolt-extend-class! (jolt-class-name m)
-  (jolt-hash-map kw-ce-override #t
-                 kw-ce-methods (jolt-hash-map "valAt" (lambda (obj key) 'overridden))))
+;; through the var, as a program reaches it: class-extensions.ss loads on first
+;; use (lazy-shims.ss), so its own definitions are not there before this
+((var-deref "jolt.host" "extend-class!") (jolt-class-name m)
+  (jolt-hash-map (keyword #f "override") #t
+                 (keyword #f "methods") (jolt-hash-map "valAt" (lambda (obj key) 'overridden))))
 (ok "a later override wins at the filled site" (eq? 'overridden (lookup m k)))
 
 (printf "\n~a checks, ~a failed\n" total fails)
