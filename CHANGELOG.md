@@ -337,6 +337,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`assoc` and `conj` throw on a deftype that is not a collection.** A
+  `deftype` with no `assoc` or `cons` method of its own, such as one that
+  implements only `ILookup`, was handled like a record: `assoc` copied it with
+  the field changed or an extension map added, and `conj` of a map entry did the
+  same. Both now throw `ClassCastException`, naming `Associative` or
+  `IPersistentCollection`, as on the JVM. Records and deftypes that define
+  these methods are unaffected.
+
 - **The HashMap family looks a key up by calling `equals` on the lookup key,
   as the JDK does.** Chez hands a table's comparator the stored key first, so
   `HashMap`, `LinkedHashMap`, `WeakHashMap`, `Properties`, `ConcurrentHashMap`,

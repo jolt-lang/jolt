@@ -1533,6 +1533,7 @@
     (cond
       ((and (not (vector-ref ifc 14)) (jrec-cl coll "assoc")) =>
        (lambda (m) (jolt-invoke m coll k v)))
+      ((not (jrec-record? coll)) (%r-jolt-assoc1 coll k v))
       (else
        (let ((i (and (keyword? k) (jrec-field-index coll k))))
          (if i
@@ -1863,7 +1864,7 @@
 
 (register-conj-arm!
   (lambda (coll)
-    (and (jrec? coll)
+    (and (jrec-record? coll)
          (not (jrec-plain? coll))
          (not (jrec-cl coll "cons"))))
   jrec-plain-conj)
