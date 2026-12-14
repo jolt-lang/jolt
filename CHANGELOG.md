@@ -337,6 +337,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A bare `deftype` has no key lookup of its own, as on the JVM.** A
+  `deftype` declaring no lookup of its own was read like a map:
+  `(:a t)` and `(get t :a)` returned the field, `(get t :a :nf)` ignored the
+  default, `contains?` was `true`, `count` counted the fields, and
+  `(get t :jolt/deftype)` returned the type's tag. Now keyword and `get`
+  return nil or the default, `contains?` throws `IllegalArgumentException`,
+  and `count` throws `UnsupportedOperationException`, unless the type
+  implements `java.util.Collection` or `Map`, which count by `size`. Compiled
+  code agrees: `(:a (->T 1))` no longer folds to the constructor argument.
+  Defrecords, and deftypes that declare `valAt`, `containsKey` or `count`,
+  are unaffected.
+
 - **`assoc` and `conj` throw on a deftype that is not a collection.** A
   `deftype` with no `assoc` or `cons` method of its own, such as one that
   implements only `ILookup`, was handled like a record: `assoc` copied it with
