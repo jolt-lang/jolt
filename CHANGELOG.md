@@ -370,6 +370,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Intermittent `invalid memory reference` in long runs** (#2266). After a
+  collection, each card of old objects records the youngest generation they
+  point to, so collections of younger generations know which cards to rescan.
+  Chez Scheme 10.4.1 under-recorded it for weak pairs and ephemerons. For a weak
+  pair whose object was promoted in place it kept the last generation instead
+  of the youngest, and for an ephemeron whose key was already reached it
+  counted only the value. A collection of the missed generation then skipped
+  the card, so the pair's car was never updated when its object moved or died,
+  and was left pointing into memory already returned to the OS. jolt's string
+  hash cache keeps its candidates in weak pairs: writ's suite faulted in
+  `string-hasheq` in about one CI job in six, and the process kept faulting
+  afterwards, because the bad car stayed in the cache. jolt now carries a Chez
+  patch for both, and a gate that runs each case under Chez's heap verifier.
+
 - **A `java.lang.ref.ReferenceQueue` polled from several threads no longer
   crashes the process** (#2259). Each queue is backed by a Chez guardian, and
   taking an entry out of a guardian is not thread-safe. When two threads
