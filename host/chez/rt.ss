@@ -1908,7 +1908,8 @@
 ;; SYNTAX, not a procedure: every traced tail call runs it (naive fib 30 runs it
 ;; 1.35M times), and as a top-level procedure each one paid a call through the
 ;; variable for a ~1ns store. The literal 2 is jolt-vreg-site, as in
-;; jolt-site-kept above, so the expansion is the bare store. Only ever written in
+;; jolt-site-kept above, so the expansion is the bare store (run-trace-emit.ss
+;; (14) runs both against jolt-vreg-site, so the literals cannot drift from it). Only ever written in
 ;; call position (the back end's sited-tail-call and the :throw case); code AOT-
 ;; cached against the old procedure is in an older generation, since the runtime
 ;; fingerprint hashes this file (loader.ss aot-source-fingerprint). The Gambit

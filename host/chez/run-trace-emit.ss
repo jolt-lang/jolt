@@ -336,7 +336,7 @@
     (let loop ((i 0) (n 0))
       (let ((j (find-sub (substring s i (string-length s)) sub)))
         (if j (loop (+ i j m) (+ n 1)) n)))))
-(define site-store "(set-virtual-register! 2 _sw$)")
+(define site-store (string-append site-wr "_sw$)"))
 ;; four non-tail sites (g m) (h xs) (g a) (h a); (h b) and (g …) are tail calls
 (define rt14-src "(def _ (fn rt14 [g h m xs] (let [a (g m) b (h xs)] (if (g a) (h b) (g (h a))))))")
 (let ((e (emit-num rt14-src)))
@@ -354,7 +354,7 @@
 ;; outside any fn the slot is 0 when the form starts, so a site stores 0.
 ;; str at two arguments: at one it is open-coded on Chez (rt.ss jolt-str1/i)
 (let ((e (emit-num "(def x14 (str (identity 1) \"\"))")))
-  (gate-check "(14) a top-level site stores 0" (gate-sub? e "(set-virtual-register! 2 0)") #t)
+  (gate-check "(14) a top-level site stores 0" (gate-sub? e (string-append site-wr "0)")) #t)
   (gate-check "(14) ...and reads nothing" (gate-sub? e site-rd) #f))
 ;; a catch puts back the clause's entry value, with nothing read when the try begins
 (let ((e (emit-num "(def _ (fn rt14t [g x] (try (g x) (catch Exception e (g e)))))")))
@@ -367,13 +367,25 @@
        (opt (format "~s" (expand/optimize (read (open-input-string e))))))
   (gate-check "(14) cp0 leaves no thunk" (gate-sub? opt "(lambda ()") #f)
   (gate-check "(14) ...one store per site plus the entry's unbox"
-              (count-sub opt "set-virtual-register!) 2") 7)
+              (count-sub opt (string-append "set-virtual-register!) " (number->string jolt-vreg-site))) 7)
   (gate-check "(14) no tail site calls a jolt-site! procedure" (gate-sub? opt "jolt-site!") #f))
 ;; jolt-site! is the bare store: no procedure call per traced tail site
 (let ((s (format "~s" (expand/optimize '(jolt-site! x)))))
   (gate-check "(14) jolt-site! expands to the slot store"
-              (count-sub s "set-virtual-register!) 2 x)") 1)
+              (count-sub s (string-append "set-virtual-register!) " (number->string jolt-vreg-site) " x)")) 1)
   (gate-check "(14) ...and calls no jolt-site! procedure" (gate-sub? s "jolt-site!") #f))
+;; jolt-site! and jolt-site-kept spell the slot as a literal (rt.ss), so a cached
+;; fasl needs no runtime variable to expand them. Run them against the slot every
+;; reader uses: if jolt-vreg-site moves and a literal does not, these fail rather
+;; than a tail site silently clobbering another vreg.
+(jolt-site! 'site14)
+(gate-check "(14) jolt-site! writes the slot jolt-vreg-site reads"
+            (virtual-register jolt-vreg-site) 'site14)
+(gate-check "(14) jolt-site-kept puts that slot back after its call"
+            (begin (jolt-site-kept (set-virtual-register! jolt-vreg-site 'clobbered))
+                   (virtual-register jolt-vreg-site))
+            'site14)
+(jolt-site-reset!)
 ;; and it runs
 (ev "(defn rt14d [g h m xs] (let [a (g m) b (h xs)] (if (g a) (h b) (g (h a)))))")
 (gate-check "(14) a fn with sites runs" (ev "(rt14d identity identity 3 7)") 7)
