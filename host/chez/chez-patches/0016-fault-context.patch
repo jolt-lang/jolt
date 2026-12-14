@@ -68,17 +68,17 @@ diff --git a/c/schsig.c b/c/schsig.c
 +#define JOLT_FAULT_ABORT 2
 +#define JOLT_FAULT_REPORTS_MAX 3
 +#define JOLT_FAULT_FRAMES_MAX 40
-+static int jolt_fault_mode = JOLT_FAULT_REPORT;
-+static volatile uptr jolt_fault_count;
++static int fault_report_mode = JOLT_FAULT_REPORT;
++static volatile uptr fault_report_count;
 +
-+static uptr s_jolt_fault_count(void) { return jolt_fault_count; }
++static uptr s_jolt_fault_count(void) { return fault_report_count; }
 +
-+static void jolt_fault_mode_init(void) {
++static void fault_report_mode_init(void) {
 +  const char *m = getenv("JOLT_FAULT");
 +  if (m == NULL || *m == 0) return;
-+  if (strcmp(m, "off") == 0 || strcmp(m, "0") == 0) jolt_fault_mode = JOLT_FAULT_OFF;
-+  else if (strcmp(m, "abort") == 0 || strcmp(m, "core") == 0) jolt_fault_mode = JOLT_FAULT_ABORT;
-+  else jolt_fault_mode = JOLT_FAULT_REPORT;
++  if (strcmp(m, "off") == 0 || strcmp(m, "0") == 0) fault_report_mode = JOLT_FAULT_OFF;
++  else if (strcmp(m, "abort") == 0 || strcmp(m, "core") == 0) fault_report_mode = JOLT_FAULT_ABORT;
++  else fault_report_mode = JOLT_FAULT_REPORT;
 +}
 +
 +static void jolt_fault_write(const char *s) {
@@ -124,7 +124,7 @@ diff --git a/c/schsig.c b/c/schsig.c
 +    }
 +    out[k] = 0;
 +  } else
-+    snprintf(out, n, "#<code %p>", TO_VOIDP(code));
++    snprintf(out, n, "#<code 0x%llx>", (unsigned long long)(uptr)code);
 +}
 +
 +static void jolt_fault_frame_line(const char *label, uptr pc, ptr code) {
@@ -259,9 +259,9 @@ diff --git a/c/schsig.c b/c/schsig.c
 +  char line[320];
 +  uptr pc, sfp, cp, nth;
 +  ptr code = (ptr)0;
-+  nth = __sync_add_and_fetch(&jolt_fault_count, 1);
++  nth = __sync_add_and_fetch(&fault_report_count, 1);
 +  fs->ok = 0;
-+  if (jolt_fault_mode == JOLT_FAULT_OFF) return 0;
++  if (fault_report_mode == JOLT_FAULT_OFF) return 0;
 +  jolt_fault_regs(data, &pc, &sfp, &cp);
 +  /* the frames to save: only from Scheme code, whose frame pointer is live in
 +     its register, and only from a thread the error will be raised on */
@@ -272,15 +272,15 @@ diff --git a/c/schsig.c b/c/schsig.c
 +    fs->clength = sfp - fs->base;
 +    fs->ret = (uptr)*(ptr *)TO_VOIDP(sfp);
 +  }
-+  if (jolt_fault_mode == JOLT_FAULT_REPORT && nth > JOLT_FAULT_REPORTS_MAX) {
++  if (fault_report_mode == JOLT_FAULT_REPORT && nth > JOLT_FAULT_REPORTS_MAX) {
 +    if (nth == JOLT_FAULT_REPORTS_MAX + 1)
 +      jolt_fault_write("jolt: further memory faults are not reported (JOLT_FAULT=abort stops at the first)\n");
 +    return 0;
 +  }
 +  snprintf(line, sizeof(line),
-+           "jolt: %s #%lu at address %p, pc %p, thread %s%s\n",
++           "jolt: %s #%lu at address 0x%llx, pc 0x%llx, thread %s%s\n",
 +           sig == SIGSEGV ? "invalid memory reference (SIGSEGV)" : "bus error (SIGBUS)",
-+           (unsigned long)nth, si ? si->si_addr : NULL, TO_VOIDP(pc),
++           (unsigned long)nth, (unsigned long long)(uptr)(si ? si->si_addr : NULL), (unsigned long long)pc,
 +           tc == (ptr)0 ? "not a Scheme thread" : (tc == TO_PTR(S_G.thread_context) ? "main" : "other"),
 +           (tc != (ptr)0 && THREAD_GC(tc)->during_alloc) ? ", inside the allocator or collector" : "");
 +  jolt_fault_write(line);
@@ -322,7 +322,7 @@ diff --git a/c/schsig.c b/c/schsig.c
 +    if (tc != (ptr)0) sfp = (uptr)SFP(tc);
 +  }
 +  if (tc != (ptr)0 && sfp != 0) jolt_fault_frames(tc, sfp);
-+  if (jolt_fault_mode == JOLT_FAULT_ABORT) {
++  if (fault_report_mode == JOLT_FAULT_ABORT) {
 +    struct sigaction act;
 +    jolt_fault_write("jolt: JOLT_FAULT=abort: taking the signal's default action\n");
 +    sigemptyset(&act.sa_mask);
@@ -377,7 +377,7 @@ diff --git a/c/schsig.c b/c/schsig.c
    Sforeign_symbol("(cs)jolt_signal_relay_set", (void *)s_jolt_signal_relay_set);
    Sforeign_symbol("(cs)jolt_signal_interrupt_init", (void *)s_jolt_signal_interrupt_init);
 +  Sforeign_symbol("(cs)jolt_fault_count", (void *)s_jolt_fault_count);
-+  jolt_fault_mode_init();
++  fault_report_mode_init();
  }
  
  #endif /* WIN32 */
