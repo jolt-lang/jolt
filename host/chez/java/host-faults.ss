@@ -120,6 +120,39 @@
                               (else #f))))
                 (and n (string-append "Index " (number->string (car irr))
                                       " out of bounds for length " (number->string n))))))))
+;; A ^doubles or ^floats read or write of something that is not a double array
+;; is the JVM's checkcast to [D (or [F), and says so. Two faults stand for it:
+;; a parameter's hoisted backing (jolt-array-vec-of, natives-array.ss) is the
+;; argument itself when it has no flvector, so flvector-ref or flvector-set!
+;; raises "~s is not an flvector" on it; jolt-flaget and its writers raise the
+;; jolt-array accessor's "~s is not of type ~s" on a non-array. The accessor is
+;; inlined, so its who is the helper's own gensym, matched by name, and its
+;; record type is matched by name too: natives-array.ss defines it after this
+;; file loads. A hoisted ^floats backing is a flvector as well, so that read
+;; names [D. Not worded here: nil, which is the NullPointerException, and an
+;; array of another element type whose backing the helper reached, since a
+;; long[], an int[] and a short[] share one.
+(define (array-cast-fault-message c)
+  (and (who-condition? c) (message-condition? c) (irritants-condition? c)
+       (let ((who (condition-who c)) (m (condition-message c)) (irr (condition-irritants c)))
+         (and (symbol? who) (string? m) (list? irr) (pair? irr)
+              (let* ((x (car irr))
+                     (wn (symbol->string who))
+                     (to (cond ((or (jolt-nil? x) (fxvector? x) (bytevector? x) (vector? x)) #f)
+                               ((and (member wn '("flvector-ref" "flvector-set!"))
+                                     (fault-template-has? m "is not an flvector"))
+                                "[D")
+                               ((and (member wn '("jolt-flaget" "jolt-flaset" "jolt-flaset-float"))
+                                     (fault-template-has? m "is not of type")
+                                     (= (length irr) 2)
+                                     (record-type-descriptor? (cadr irr))
+                                     (eq? (record-type-name (cadr irr)) 'jolt-array))
+                                (if (string=? wn "jolt-flaset-float") "[F" "[D"))
+                               (else #f))))
+                (and to
+                     (string-append "class "
+                                    (if (jolt-array? x) (na-array-class-name x) (jolt-class-name x))
+                                    " cannot be cast to class " to)))))))
 ;; A read or write on a port that the OS refused: Chez raises "failed on ~s:
 ;; ~(~a~)" with the port and the errno's text, and the JDK's IOException message
 ;; is that text alone ("Invalid argument", "Is a directory"), with no port in it.
@@ -165,6 +198,7 @@
     (or (let ((r (array-index-int-refusal c))) (and r (cdr r)))
         (arity-fault-message c)
         (array-index-fault-message c)
+        (array-cast-fault-message c)
         (port-errno-fault-message c)
         (unbound-variable-fault-message c)
         (condition->message-string c))))

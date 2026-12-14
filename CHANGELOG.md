@@ -232,6 +232,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   two keywords take 94 ms, down from 626 ms (`compare` takes 65 ms), and the
   same keyword twice is 35 ms, down from 700 ms. Results and the checkcast
   errors are unchanged.
+
 - **UUID, `java.util.Date`, and `java.sql.Timestamp` instance methods hit the
   record call-site cache.** Registered `juuid`, `jinst`, and `jts` with
   `register-record-method-resolver!` (`host/chez/java/io.ss`,
@@ -560,11 +561,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is U+FFFD, as in the other string joiners. An int array with no range is no
   constructor match, since the JDK has no such overload.
 
-- **A `^doubles` or `^floats` parameter accepts `nil`.** Calling
-  `(defn f [^doubles a] 1)` with `nil` threw `NullPointerException:
-  string-append: nil is not a string` on entry. nil now passes, as null passes
-  the JVM's checkcast, and a read of the array throws its own
-  NullPointerException, as under the other array hints.
+- **A `^doubles` or `^floats` parameter is cast where it is read, not on
+  entry.** Calling `(defn f [^doubles a] 1)` with `nil` threw
+  `NullPointerException: string-append: nil is not a string` on entry, and with
+  any other non-array threw `ClassCastException` though the body never read it.
+  The JVM casts a hinted parameter only where the body uses it as an array, so
+  both now answer 1. A read of `nil` through the hint throws
+  `NullPointerException`, and a read of a non-array throws `ClassCastException`
+  with the JVM's message (`class java.lang.String cannot be cast to class
+  [D`), in compiled code and in the interpreter alike.
 
 - **core.async has upstream's `Channel` protocol.**
   `clojure.core.async.impl.protocols` now defines `Channel` (`close!`,
