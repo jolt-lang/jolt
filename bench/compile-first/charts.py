@@ -1,5 +1,7 @@
 """Rebuild the GitHub figures from the recorded logs with Python 3 and librsvg."""
+import csv
 import re
+import statistics
 import subprocess
 from html import escape
 from pathlib import Path
@@ -37,10 +39,10 @@ class Figure:
             f'rx="{radius}" fill="{color}"/>'
         )
 
-    def axis(self, ticks, top, bottom, unit):
-        self.scale = 488 / ticks[-1]
+    def axis(self, ticks, top, bottom, unit, start=0):
+        self.scale = 488 / (ticks[-1] - start)
         for tick in ticks:
-            x = 177 + tick * self.scale
+            x = 177 + (tick - start) * self.scale
             self.rect(x, top, 1, bottom - top, GRID)
             self.text(x, bottom + 20, f"{tick} {unit}", 13, MUTED, anchor="middle")
 
@@ -67,8 +69,34 @@ class Figure:
         )
 
 
+def script():
+    fig = Figure(263, "Cold jolt script · time to first result",
+                 "clj200k  /  Each dot is a fresh process with an empty Jolt cache. Lines mark medians.")
+    with (ROOT / "script-cold.csv").open() as f:
+        rows = list(csv.DictReader(f))
+    fig.axis([1.6, 1.8, 2.0, 2.2, 2.4], 84, 182, "s", start=1.6)
+    for i, (key, label, color) in enumerate([("baseline", "#2305", CURRENT),
+                                              ("lean", "Prototype", COMPILED)]):
+        times = [float(r["first_result_s"]) for r in rows if r["binary"] == key]
+        assert len(times) == 8
+        y = 106 + 54 * i
+        fig.text(24, y + 5, label, 16, bold=True)
+        fig.rect(177, y, 488, 1, GRID)
+        lanes = [-100, -100, -100, -100]
+        for t in sorted(times):
+            x = 177 + (t - 1.6) * fig.scale
+            j = next(j for j, prev in enumerate(lanes) if x - prev > 11)
+            lanes[j] = x
+            fig.rect(x - 5, y + [0, -12, 12, -23][j] - 5, 10, 10, color, 5)
+        med = statistics.median(times)
+        fig.rect(177 + (med - 1.6) * fig.scale - 1.5, y - 19, 3, 38, INK, 1)
+        fig.text(736, y + 5, f"{med:.2f} s", 16, bold=True, anchor="end")
+    fig.text(24, 240, "Eight alternating pairs · Same checksum in all 16 runs · No compiled namespace files written", 15, MUTED)
+    fig.save("script-cold")
+
+
 def launch():
-    fig = Figure(303, "First launch with an empty cache",
+    fig = Figure(303, "Cold jolt run · first launch with an empty cache",
                  "clj200k  /  Wall time for one process, including two workload calls")
     fig.axis([0, 15, 30, 45, 60], 86, 222, "s")
     rows = [("Current", "base", "baseline", CURRENT),
@@ -105,5 +133,6 @@ def watch():
 
 
 if __name__ == "__main__":
+    script()
     launch()
     watch()

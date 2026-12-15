@@ -2,7 +2,7 @@
 
 [PR #2305](https://github.com/jolt-lang/jolt/pull/2305) gives startup-sensitive programs an explicit `jolt script` command. It extracts the on-demand analyzer from [the #2155 spike](https://github.com/jolt-lang/jolt/pull/2155), which found that 70.4% of the `fn*` definitions in its generated workload went unused. That raises a question for the other commands. If users can choose fast startup, how much code do we still need to bridge interpretation and compilation?
 
-**The prototype removes 7,344 net lines across six runtime files.** It runs compiled code on the first invocation and can leave a populated namespace cache at exit. On a small CPU benchmark it cut the first kernel from 50 to 20 ms. The cost is substantial on a cold, sparse dependency graph and on repeated large edits. Those costs need a decision before changing defaults.
+**The prototype removes 7,344 net lines across six runtime files.** It runs compiled code on the first invocation and can leave a populated namespace cache at exit. On a small CPU benchmark it cut the first kernel from 50 to 20 ms. Cold `jolt script` stayed close at 1.82 vs 1.78 s to first result. Cold `jolt run` and repeated large edits were substantially slower. Those costs need a decision before changing defaults.
 
 This is a research branch based on [`19ef6c9af`](https://github.com/jolt-lang/jolt/commit/19ef6c9af8d7afaae0f48ddc6c891bc2daecc07a) from #2305. Measurements used macOS arm64 release binaries, the same generated seed and patched Chez 10.4.1. The [prototype commit](https://github.com/jolt-lang/jolt/commit/fcc4a51710b031b7a31423637911f29890c16df2) contains the six Scheme files as measured. The scripts and logs are separate.
 
@@ -38,7 +38,24 @@ Net reduction of **7,344 lines** in this experiment, including comments. The pro
 
 The compiled path analyzes each form in order, compiles to a byte buffer, appends those same bytes to the namespace artifact, and runs them immediately. It preserves the dynamic discovery of dependencies and resources, compiler flags, reference warnings, definition ordinals and completion markers. It stores trace lookup data with the compiled namespace. The runner compiles in process. Build packaging and build workers remain separate. File entry points still use load-file and bypass namespace caching for the entry file itself. Required namespaces can use the cache.
 
-## Startup and first use
+## Cold `jolt script` stayed close
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="script-cold-dark.png">
+  <img width="760" src="script-cold.png" alt="Cold jolt script on clj200k. Median to first result in eight fresh launches each was 1.82 s on #2305 and 1.78 s on the prototype.">
+</picture>
+
+The initial single empty-cache runs took 1.74 s and 2.29 s through two calls and exit. To check that difference, we rebuilt the prototype from this branch and ran [eight pairs](script-cold.csv), alternating which binary ran first. Each process had fresh Jolt cache directories. The OS file cache was left alone. We timed from launch to the readiness message, the first verified answer, and exit after two calls. Both calls returned 986453 every time. No run produced a cached `.so`.
+
+| Median elapsed time | #2305 | Prototype |
+|---|---:|---:|
+| Ready for input | 1.44 s | 1.39 s |
+| First result | 1.82 s | 1.78 s |
+| Two calls and exit | 1.86 s | 1.82 s |
+
+The single-run slowdown did not recur consistently. The difference between medians is small relative to run-to-run variation, so these samples support similar script performance on this workload. They do not establish a speedup or cover every fallback from the on-demand analyzer.
+
+## Cold `jolt run` paid for compilation up front
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="first-launch-dark.png">
@@ -53,7 +70,7 @@ The `clj200k` generator produced 199,111 lines across 414 workers. I used the lo
 | Current with JOLT_AOT_TWO_STAGE=0 | 21.04 s | already warm after worker | ~14 s after first | 1.80 s |
 | Compile-first prototype | 57.17 s isolated, 63.33 s with other tests | already warm | none | 2.23 s |
 
-Baseline and prototype warm medians use three alternating trials in [confirm.log](confirm.log), including a 4.59 s baseline outlier. Script medians were 1.80 s current and 1.73 s stripped. No meaningful advantage is established by that small difference. Cold trials are individual measurements. The prototype cached 521 artifacts using 133 MiB versus 210 MiB for the existing artifacts and emitted Scheme. See [base.log](base.log), [one.log](one.log), [lean2.log](lean2.log).
+Baseline and prototype warm medians use three alternating trials in [confirm.log](confirm.log), including a 4.59 s baseline outlier. Separate script measurements reusing the populated cache directories gave medians of 1.80 s current and 1.73 s stripped. No meaningful advantage is established by that small difference. Cold trials are individual measurements. The prototype cached 521 artifacts using 133 MiB versus 210 MiB for the existing artifacts and emitted Scheme. See [base.log](base.log), [one.log](one.log), [lean2.log](lean2.log).
 
 For SCI require plus one evaluation, the current sequence was 0.81 s, 1.54 s plus 4.51 s of worker time, then 0.25 s. One-stage asynchronous loading took 1.63 s plus 4.55 s after exit. With both warming and async disabled the existing binary took 7.29 s cold. That configuration still executes Tier-0 and writes code for later runs. The actual compile-first prototype took 7.21 s cold and 0.26 s warm. Both release builds passed SCI's functional test. Individual cold timings are indicative. Some shorter runs overlapped builds or other checks.
 
@@ -112,6 +129,7 @@ cd "$work"
 export JOLT_BUILD_CACHE_DIR="$work/build-cache" JOLT_CACHE_DIR="$work/default-cache"
 bash symbols.sh
 if [ -d clj200k ]; then
+  python3 script-cold.py "$work/clj200k"
   bash large.sh baseline script cold second warm
   bash large.sh lean script cold warm
   bash confirm.sh
