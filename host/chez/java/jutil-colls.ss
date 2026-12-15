@@ -95,6 +95,14 @@
          (jutil-entry-equals? a b))
         ((jolt=2 (jutil-plain a) (jutil-plain b)) #t)
         (else #f)))
+;; A shim's own .equals is Object.equals, not =: AbstractList/Set/Map.equals
+;; compare elements and values with Objects.equals, under which a Double equals
+;; another by bits. jolt-dot-equals (records-dispatch.ss) is that rule for the
+;; persistent collection with the shim's contents.
+(define (jutil-java-equals? a b)
+  (cond ((jutil-identity-map? a) (jolt=2 a b))
+        ((eq? (jutil-any-kind a) 'entry) (jutil-entry-java-equals? a b))
+        (else (and (jolt-dot-equals (jutil-plain a) b) #t))))
 ;; A shim is no IPersistentCollection, so Util.equiv asks a record, deftype or
 ;; reify opposite one for its answer when it is on the left (its equiv when it is
 ;; a collection, else its equals), and when it is a collection on the right
@@ -197,7 +205,7 @@
         (if (eq? kind 'coll)
             (list (cons "equals" (lambda (self o) (eq? self o)))
                   (cons "hashCode" (lambda (self) (jolt-identity-hasheq self))))
-            (list (cons "equals" (lambda (self o) (jutil-equals? self o)))
+            (list (cons "equals" (lambda (self o) (jutil-java-equals? self o)))
                   (cons "hashCode" (lambda (self) (jutil-hash-code self)))))))
 
 ;; ---- a proxy over a shim ---------------------------------------------------------
@@ -423,7 +431,7 @@
     (list (cons "getKey" (lambda (self) (car (kv self))))
           (cons "getValue" (lambda (self) (cdr (kv self))))
           (cons "toString" (lambda (self) (jutil-entry-string-of self)))
-          (cons "equals" (lambda (self o) (jutil-entry-equals? self o)))
+          (cons "equals" (lambda (self o) (jutil-entry-java-equals? self o)))
           (cons "hashCode" (lambda (self) (jutil-entry-hash self))))))
 (define (jutil-entry? x) (eq? (jutil-any-kind x) 'entry))
 (define (jutil-entry-kv x)
@@ -436,6 +444,14 @@
 (define (jutil-entry-equals? a b)
   (let ((ka (jutil-entry-kv a)) (kb (jutil-entry-kv b)))
     (and ka kb (jolt=2 (car ka) (car kb)) (jolt=2 (cdr ka) (cdr kb)) #t)))
+;; Map.Entry.equals: any Map.Entry (a persistent map entry included) whose key
+;; and value are Objects.equals to this one's
+(define (jutil-entry-java-equals? a b)
+  (let ((ka (jutil-entry-kv a))
+        (kb (cond ((jutil-entry-kv b))
+                  ((jolt-map-entry? b) (cons (jolt-nth b 0) (jolt-nth b 1)))
+                  (else #f))))
+    (and ka kb (objects-equals? (car ka) (car kb)) (objects-equals? (cdr ka) (cdr kb)) #t)))
 (define (jutil-entry-hash x)
   (let ((kv (jutil-entry-kv x)))
     (i32 (bitwise-xor (jolt-java-hashcode (car kv)) (jolt-java-hashcode (cdr kv))))))
