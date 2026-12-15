@@ -490,6 +490,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   re-exported as a `def` of that value. Dynamic vars are unchanged: they stay
   delegating fns, which follow the original's bindings when called.
 
+- **A fiber's first I/O wait on a reused descriptor number no longer wakes
+  for the previous owner's data.** The I/O poller reads an event from the
+  kernel before it looks the descriptor up. If the owner closed the
+  descriptor in between and a new socket got the same number, the old event
+  woke the new socket's wait. The caller retried and got `EAGAIN`, so no data
+  went to the wrong socket, but the wake was spurious. Each registration now
+  carries a generation, and the poller drops an event from an earlier
+  registration.
+
 - **A `java.lang.ref.ReferenceQueue` polled from several threads no longer
   crashes the process** (#2259). Each queue is backed by a Chez guardian, and
   taking an entry out of a guardian is not thread-safe. When two threads
