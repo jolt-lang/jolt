@@ -144,9 +144,9 @@
 ;; and Gambit's collector starts no threads of its own; nothing to do.
 (define (sa-gc-set-collect-guard! guard) (void))
 
-;; (sa-gc-set-cleanup-wakeup! wakeup): no collection hook to call it after
+;; (sa-gc-add-cleanup-wakeup! wakeup): no collection hook to call it after
 ;; (above); nothing to do.
-(define (sa-gc-set-cleanup-wakeup! wakeup) (void))
+(define (sa-gc-add-cleanup-wakeup! wakeup) (void))
 
 ;; (sa-gc-install-stall-watch! seconds on-stall) -> boolean
 ;; Permitted degradation: Gambit's collector is not a rendezvous of active

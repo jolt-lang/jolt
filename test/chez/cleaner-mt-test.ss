@@ -1,4 +1,4 @@
-;; Cleaner and the multi-threaded flag. Run:
+;; Cleaner (and the ReferenceQueue handler) and the multi-threaded flag. Run:
 ;;   chez --script test/chez/cleaner-mt-test.ss
 ;;
 ;; Cleaner.create forks its daemon dormant, so a program that only creates a
@@ -16,6 +16,10 @@
 (define (ev s) (jolt-compile-eval (string-append "(do " s ")") "user"))
 
 (ok "the gate starts single-threaded" (not jolt-mt?))
+;; ReferenceQueue.remove's handler (references.ss) is forked the same way and
+;; never runs jolt code, so a timed remove that starts it stays single-threaded.
+(ev "(.remove (java.lang.ref.ReferenceQueue.) 1)")
+(ok "a timed ReferenceQueue.remove leaves the process single-threaded" (not jolt-mt?))
 (ev "(def c (java.lang.ref.Cleaner/create))")
 (ok "Cleaner/create leaves the process single-threaded" (not jolt-mt?))
 (ev "(def held (Object.))
