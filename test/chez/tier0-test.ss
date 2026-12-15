@@ -1109,6 +1109,35 @@
                   (try ((fn [^doubles a] 1) \"not-arr\") (catch ClassCastException _ :cce))
                   (try ((fn [^doubles a ^long i] (aget a i)) \"not-arr\" 0) (catch ClassCastException _ :cce))])")
 
+  ;; A ^doubles/^floats access casts its array to [D/[F where the body uses it:
+  ;; a float[] under ^doubles (or the reverse), another array kind or a
+  ;; non-array is the JVM's ClassCastException naming both classes, nil the
+  ;; NPE -- through the hoisted param, the helper an unproven index takes, and
+  ;; a let-bound local's inline read and write, compiled and in Tier-0 alike.
+  (check-same "hinted double/float array casts: kind, class and nil at every access path"
+              "(let [m (fn [f] (try (f) (catch Throwable e [(.getSimpleName (class e)) (ex-message e)])))
+                     pd (fn [^doubles a ^long i] (aget a i))
+                     pf (fn [^floats a ^long i] (aget a i))
+                     pdu (fn [^doubles a i] (aget a i))
+                     pfu (fn [^floats a i] (aget a i))
+                     pdw (fn [^doubles a ^long i] (aset a i 2.0))
+                     pfw (fn [^floats a ^long i] (aset a i (float 2.0)))
+                     ld (fn [x] (let [^doubles a x] (aget a 0)))
+                     lf (fn [x] (let [^floats a x] (aget a 0)))
+                     ldw (fn [x] (let [^doubles a x] (aset a 0 1.0)))]
+                 [(m #(pd (float-array 2) 0)) (m #(pf (double-array 2) 0))
+                  (m #(pdu (float-array 2) 0)) (m #(pfu (double-array 2) 0))
+                  (m #(pdw (float-array 2) 0)) (m #(pfw (double-array 2) 0))
+                  (m #(pd (long-array 2) 0)) (m #(pd (int-array 2) 0)) (m #(pdu (long-array 2) 0))
+                  (m #(ld (float-array 2))) (m #(lf (double-array 2))) (m #(ld \"x\"))
+                  (m #(ld [1.0])) (m #(ldw \"x\")) (m #(ld nil)) (m #(ldw nil)) (m #(pd nil 0)) (m #(pdw nil 0))
+                  (pd (double-array 2 1.5) 1) (pf (float-array 2 2.5) 0) (pdu (double-array 2 1.5) 1.0)
+                  (pfw (float-array 1) 0) (ld (double-array 1 4.0)) (lf (float-array 1 3.0))
+                  ((fn [^doubles a ^long i] (let [^doubles a (double-array 2 9.0)] (aget a i))) (double-array 2 1.0) 1)
+                  ((fn [^long i] (let [a (double-array 2 1.0) b (float-array 2 2.0) a (double-array 2 3.0)]
+                                   (aset a i 5.0) [(aget a i) (aget b i) (aget a 0)])) 1)
+                  (m #((let [^doubles a (float-array 1)] (fn [] (aget a 0)))))])")
+
   ;; --- Core-op registry lowering & with-redefs parity ---
   (jolt-compile-eval "(defn t0-ordinary-fn [x] (+ x 10))" "user")
   (check-same "with-redefs parity: op-registry core ops ignore redef, ordinary vars honor redef"
