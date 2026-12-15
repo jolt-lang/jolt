@@ -315,6 +315,7 @@ sampling?
 scheme-eval-string
 scheme-proc
 scheme-version
+script-mode!
 seed-callable?
 self-exe
 set-default-zone-provider!

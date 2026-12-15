@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`jolt script` and the on-demand analyzer.** `jolt script FILE` (or `-m
+  NS`) runs like `jolt run`, but compiles each fn on its first call, each `if`
+  branch on first entry and each `catch` clause when it catches, instead of
+  everything at load. Code that never runs is never compiled, so a program
+  that calls little of what it loads starts several times faster: a cold
+  `(require 'sci.core)` drops from about 2 s to 0.3 s. `JOLT_ON_DEMAND=1` does
+  the same for any command. Either way the AOT cache is off. Compile errors in a fn
+  surface when it is first called, names resolve at that call, and its frames
+  are missing from stack traces. Analyzer by Isak Sky (#2155).
+
 - **`java.lang.ref.Cleaner`.** `Cleaner/create`, `.register` and
   `Cleanable.clean`. An action runs once, either from `clean` or on a daemon
   thread after its referent is collected, and stays registered while the
@@ -407,6 +417,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`jolt build --dynamic` builds with an `:optional` `:jolt/native` entry**
   (#2224). It failed with `Don't know how to create ISeq from:
   java.lang.Boolean`. The library stays optional at runtime.
+
+- **`jolt build` expands a redefined macro as `jolt run` does.** When a file
+  defined a macro more than once, a built binary used the last definition for
+  every use, including uses above it: `(defmacro v [] 1) (defn f [] (v))
+  (defmacro v [] 2)` ran with `(f)` answering 1 and built to one answering 2. A
+  fn the file later redefined as a macro was expanded as that macro, too. Each
+  use now takes the definition above it.
 
 - **A long meeting a double compares as a double** (#2282). `<`, `>`, `<=`,
   `>=`, `compare`, `max` and `min` compared a long, BigInt or Ratio against a
