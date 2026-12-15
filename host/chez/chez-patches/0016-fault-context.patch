@@ -29,7 +29,7 @@ diff --git a/c/schsig.c b/c/schsig.c
  
  static void handle_signal(INT sig, siginfo_t *si, void *data);
  static IBOOL enqueue_scheme_signal(ptr tc, INT sig);
-@@ -778,6 +792,385 @@
+@@ -778,6 +792,434 @@
      sigaction(sig, &act, (struct sigaction *)0);
  }
  
@@ -96,6 +96,17 @@ diff --git a/c/schsig.c b/c/schsig.c
 +  return MaybeSegInfo(addr_get_segment(p));
 +}
 +
++/* the same for a tagged pointer, which may lie just below its object: one to
++   an object at the start of a segment is an address in the segment before */
++static seginfo *jolt_fault_ptr_seg(ptr p) {
++  return MaybeSegInfo(ptr_get_segment(p));
++}
++
++static IBOOL jolt_fault_is_code(ptr p) {
++  seginfo *si = jolt_fault_ptr_seg(p);
++  return si != NULL && si->space == space_code;
++}
++
 +static IBOOL jolt_fault_in_code(uptr p) {
 +  seginfo *si = jolt_fault_seg(p);
 +  return si != NULL && si->space == space_code;
@@ -112,14 +123,14 @@ diff --git a/c/schsig.c b/c/schsig.c
 +      || !jolt_fault_in_code(ret - size_rp_header)) return (ptr)0;
 +  co = ENTRYOFFSET(ret) + (ret - (uptr)TO_PTR(ENTRYOFFSETADDR(ret)));
 +  c = ret - co;
-+  if (co > ret || !jolt_fault_in_code(c)) return (ptr)0;
++  if (co > ret || !jolt_fault_is_code((ptr)c)) return (ptr)0;
 +  return (ptr)c;
 +}
 +
 +/* A code object's name, ASCII, into OUT. */
 +static void jolt_fault_code_name(ptr code, char *out, size_t n) {
 +  ptr name = CODENAME(code);
-+  if (!FIXMEDIATE(name) && jolt_fault_seg((uptr)name) != NULL && Sstringp(name)) {
++  if (!FIXMEDIATE(name) && jolt_fault_ptr_seg(name) != NULL && Sstringp(name)) {
 +    iptr len = Sstring_length(name), i;
 +    size_t k = 0;
 +    for (i = 0; i < len && k + 1 < n; i += 1) {
@@ -205,7 +216,7 @@ diff --git a/c/schsig.c b/c/schsig.c
 +  left -= n;
 +  /* the stack segments under this one, as continuations */
 +  k = STACKLINK(tc);
-+  while (left > 0 && !FIXMEDIATE(k) && jolt_fault_seg((uptr)k) != NULL
++  while (left > 0 && !FIXMEDIATE(k) && jolt_fault_ptr_seg(k) != NULL
 +         && Sprocedurep(k) && CONTLENGTH(k) != scaled_shot_1_shot_flag) {
 +    uptr kb = (uptr)CONTSTACK(k);
 +    if (jolt_fault_seg(kb) == NULL) break;
@@ -260,35 +271,73 @@ diff --git a/c/schsig.c b/c/schsig.c
 +#endif
 +}
 +
++#if defined(__APPLE__) && defined(__aarch64__)
++/* Can INSN, at PC, have accessed FAR? It has to be a load or store, or dc zva
++   and its kind, whose base register is within an immediate offset of FAR. The
++   register still holds the base: an access that aborts writes nothing back. */
++static IBOOL jolt_fault_accesses(ucontext_t *uc, uptr pc, unsigned int insn, uptr far) {
++  unsigned int n = (insn >> 5) & 31;
++  uptr base, reach = 0x10000;                     /* the widest, 4095 * 16, and the access */
++  iptr d;
++  if ((insn & 0xfff80000) == 0xd5080000) n = insn & 31;                /* sys: dc zva, Xt */
++  else if ((insn & 0x0a000000) != 0x08000000) return 0;
++  else if ((insn & 0x3b200c00) == 0x38200800) return 1;                /* base + register: any */
++  if ((insn & 0x3b000000) == 0x18000000) { base = pc; reach = 0x100000; }  /* PC-relative */
++  else if (n < 29) base = (uptr)uc->uc_mcontext->__ss.__x[n];
++  else if (n == 29) base = (uptr)uc->uc_mcontext->__ss.__fp;
++  else if (n == 30) base = (uptr)uc->uc_mcontext->__ss.__lr;
++  else base = (uptr)uc->uc_mcontext->__ss.__sp;
++  d = (iptr)((far - base) << 8) >> 8;             /* the top byte is a tag, ignored */
++  return d <= (iptr)reach && -d <= (iptr)reach;
++}
++#endif
++
 +/* The signal was sent (kill, raise, pthread_kill, sigqueue) rather than
 +   raised by a faulting instruction: si_addr is not an address then, and
 +   returning from the handler runs on rather than faulting again. */
-+static IBOOL jolt_fault_sent(siginfo_t *si, uptr pc) {
++static IBOOL jolt_fault_sent(INT sig, siginfo_t *si, void *data, uptr pc) {
 +  if (si == NULL) return 1;
-+  if (si->si_code == SI_USER || si->si_code == SI_QUEUE) return 1;
-+#ifdef SI_TKILL
-+  if (si->si_code == SI_TKILL) return 1;
-+#endif
-+#ifdef __APPLE__
-+  /* Darwin gives a sent signal the si_code of a fault. One the thread sent
-+     itself stops it just past the system call instruction, which no fault
-+     does; one from elsewhere can land anywhere, and reads as a fault. PC is in
-+     a loaded image before the bytes behind it are read. */
-+  {
-+    Dl_info di;
-+    if (pc != 0 && dladdr(TO_VOIDP(pc), &di)) {
++#if defined(__APPLE__) && (defined(__aarch64__) || defined(__x86_64__))
++  /* Darwin gives a sent signal the si_code of a fault, so ask the thread's
++     exception state, saved beside its registers: what last took it into the
++     kernel. A sent signal is delivered on the way out of a system call or an
++     interrupt, a fault's on the way out of the fault. The state can be stale,
++     left by a page fault the kernel had already handled (and on arm64 an
++     interrupt clears the address but not the kind), so a fault has to fit the
++     instruction at PC as well. What is left reads as a fault: a signal from
++     elsewhere that stops an arm64 thread at the very access whose page fault
++     was handled, or a SIGBUS on x86_64 after one. */
++  (void)sig;
++  if (data == NULL) return 0;
 +# if defined(__aarch64__)
-+      if ((pc & 3) == 0 && *(unsigned int *)TO_VOIDP(pc - 4) == 0xd4001001) return 1; /* svc #0x80 */
-+# elif defined(__x86_64__)
-+      unsigned char *p = (unsigned char *)TO_VOIDP(pc);
-+      if (p[-2] == 0x0f && p[-1] == 0x05) return 1; /* syscall */
-+# endif
-+    }
++  {
++    ucontext_t *uc = (ucontext_t *)data;
++    uptr far = (uptr)uc->uc_mcontext->__es.__far;
++    unsigned int ec = uc->uc_mcontext->__es.__esr >> 26;
++    if (ec == 0x15) return 1;                                      /* svc */
++    if (ec == 0x20) return (far & ~(uptr)3) != (pc & ~(uptr)3);    /* instruction abort: at PC */
++    if (ec == 0x24)                                                /* data abort: PC was fetched, so it reads */
++      return !jolt_fault_accesses(uc, pc, *(unsigned int *)TO_VOIDP(pc), far);
++    return 0;
 +  }
++# else
++  {
++    ucontext_t *uc = (ucontext_t *)data;
++    unsigned int trap = uc->uc_mcontext->__es.__trapno;
++    (void)pc;
++    if (trap >= 32) return 1;                                      /* a system call or an interrupt */
++    /* a page fault that is refused names its kind in si_code */
++    return trap == 14 && sig == SIGSEGV && si->si_code == 0;
++  }
++# endif
 +#else
-+  (void)pc;
-+#endif
++  (void)sig; (void)data; (void)pc;
++  if (si->si_code == SI_USER || si->si_code == SI_QUEUE) return 1;
++# ifdef SI_TKILL
++  if (si->si_code == SI_TKILL) return 1;
++# endif
 +  return 0;
++#endif
 +}
 +
 +/* Report the fault. Answers #t when the fault is to take its default action
@@ -303,7 +352,7 @@ diff --git a/c/schsig.c b/c/schsig.c
 +  fs->ok = 0;
 +  if (fault_report_mode == JOLT_FAULT_OFF) return 0;
 +  jolt_fault_regs(data, &pc, &sfp, &cp);
-+  sent = jolt_fault_sent(si, pc);
++  sent = jolt_fault_sent(sig, si, data, pc);
 +  /* the frames to save: only from Scheme code, whose frame pointer is live in
 +     its register, and only from a thread the error will be raised on */
 +  if (tc != (ptr)0 && !THREAD_GC(tc)->during_alloc && pc != 0 && jolt_fault_in_code(pc)
@@ -336,9 +385,9 @@ diff --git a/c/schsig.c b/c/schsig.c
 +#endif
 +  if (pc != 0 && jolt_fault_in_code(pc)) {
 +    /* in Scheme code: the closure register usually holds the running procedure */
-+    if (cp != 0 && Sprocedurep((ptr)cp) && jolt_fault_seg(cp) != NULL) {
++    if (cp != 0 && Sprocedurep((ptr)cp) && jolt_fault_ptr_seg((ptr)cp) != NULL) {
 +      ptr c = CLOSCODE((ptr)cp);
-+      if (jolt_fault_in_code((uptr)c)) {
++      if (jolt_fault_is_code(c)) {
 +        uptr start = (uptr)TO_PTR(&CODEIT(c, 0));
 +        if (pc >= start && pc < start + (uptr)CODELEN(c)) code = c;
 +      }
@@ -380,7 +429,7 @@ diff --git a/c/schsig.c b/c/schsig.c
 +    /* a faulting instruction faults again on return; a sent signal would not
 +       come back, so send it again: blocked while this handler runs, it is
 +       delivered, with the default action, as the handler returns. Always on
-+       Darwin, where a signal from elsewhere cannot be told from a fault. */
++       Darwin, where one can still be taken for a fault (jolt_fault_sent). */
 +#ifdef __APPLE__
 +    raise(sig);
 +#else
@@ -415,7 +464,7 @@ diff --git a/c/schsig.c b/c/schsig.c
  static void handle_signal(INT sig, UNUSED siginfo_t *si, UNUSED void *data) {
  /* printf("handle_signal(%d) for tc %x\n", sig, UNFIX(get_thread_context())); fflush(stdout); */
    /* check for particular signals */
-@@ -817,9 +1210,13 @@
+@@ -817,9 +1259,13 @@
  #endif /* SIGBUS */
          case SIGSEGV: {
              ptr tc = get_thread_context();
@@ -429,7 +478,7 @@ diff --git a/c/schsig.c b/c/schsig.c
              else
                  S_error_reset("invalid memory reference");
              break;
-@@ -1014,6 +1411,8 @@
+@@ -1014,6 +1460,8 @@
    Sforeign_symbol("(cs)jolt_signal_relay_fd", (void *)s_jolt_signal_relay_fd);
    Sforeign_symbol("(cs)jolt_signal_relay_set", (void *)s_jolt_signal_relay_set);
    Sforeign_symbol("(cs)jolt_signal_interrupt_init", (void *)s_jolt_signal_interrupt_init);

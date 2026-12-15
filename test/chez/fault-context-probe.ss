@@ -5,6 +5,13 @@
 (define (middle x) (let ((r (inner x))) (list r 1)))
 (define (outer x) (let ((r (middle x))) (cons r 2)))
 (define (deep n x) (if (= n 0) (outer x) (let ((r (deep (- n 1) x))) (cons r n))))
+;; a newly compiled procedure that calls outer and goes on
+(define (new-caller i)
+  (compile `(lambda (x) (list ,i (outer x)))))
+;; F's code object is the first in a segment (16KB, segment-offset-bits), so the
+;; tagged pointer to it, one below its address, is in the segment before
+(define (starts-segment? f)
+  (= 0 (modulo (+ 1 (#%$object-address (#%$closure-code f) 0)) 16384)))
 (define (saved e)
   (let ((irr (condition-irritants e)))
     (and (pair? irr) (pair? (cdr irr)) (pair? (cadr irr))
@@ -35,6 +42,15 @@
    ;; frames spread over several stack segments
    (let ((k (catching (lambda () (deep 40000 64)))))
      (printf "depth ~a\n" (and k ((inspect/object k) 'depth)))))
+  ((string=? case "segment")
+   ;; frames that return into code at the start of a segment, which a collection
+   ;; packing a lot of new code leaves some of
+   (let ((fs (map new-caller (iota 400))))
+     (collect)
+     (let* ((firsts (filter starts-segment? fs))
+            (ks (map (lambda (f) (catching (lambda () (f 64)))) firsts)))
+       (printf "first-in-segment ~a\n" (if (null? firsts) "none" "some"))
+       (printf "saved ~a\n" (if (for-all values ks) "all" "not all")))))
   ((string=? case "many")
    (do ((i 0 (fx+ i 1))) ((fx= i 5)) (catching (lambda () (outer 64))))
    (printf "count ~a\n" (fault-count)))
@@ -48,6 +64,18 @@
    (catching (lambda () ((foreign-procedure "raise" (int) int)
                          (string->number (or (getenv "FAULT_SIG") "11")))))
    (printf "survived\n"))
+  ((or (string=? case "blocked") (string=? case "busy"))
+   ;; waits for a signal from another process: in a system call, or running and
+   ;; taking page faults, which are what an exception state can be left over from
+   (catching (lambda ()
+               (printf "ready\n") (flush-output-port)
+               (if (string=? case "blocked")
+                   (sleep (make-time 'time-duration 0 30))
+                   (let ((end (add-duration (current-time 'time-monotonic) (make-time 'time-duration 0 30))))
+                     (let loop ((i 0))
+                       (make-vector 5000 i)
+                       (when (time<? (current-time 'time-monotonic) end) (loop (fx+ i 1))))))))
+   (printf "survived ~a\n" (fault-count)))
   ((string=? case "thread")
    (let ((m (make-mutex)) (c (make-condition)) (out #f))
      (fork-thread (lambda ()

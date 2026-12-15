@@ -6,7 +6,9 @@
 ;; pq-offer!, pq-poll!, pq-remove-at! and the rest run on it as they are, and
 ;; iteration and toString come out in the heap order the JDK's do. One slot
 ;; follows: the monitor every operation holds, whose wait set is the JDK's
-;; notEmpty condition.
+;; notEmpty condition. After it, the wake procedures of the thread pools built
+;; over the queue (concurrency.ss executor-own-queue): an idle worker waits on its
+;; pool's condition and not in take, so an offer tells the pool.
 ;;
 ;; A MONITOR, and not the mutex and condition ArrayBlockingQueue has
 ;; (concurrency.ss), because what runs under it is user code: the comparator, an
@@ -34,14 +36,15 @@
   (make-jhost "jx-pbq"
               (vector (make-vector (fxmax cap 1) jolt-nil) 0 cmp-obj
                       (if (jolt-nil? cmp-obj) tm-natural-compare (tm-comparator->cmpf cmp-obj)) 0
-                      (make-monitor))))
+                      (make-monitor) '())))
 
 (define (pbq-snapshot q) (with-pbq q (pq-list q)))
 (define (pbq-offer! q x)
   (with-pbq q
     (pq-offer! q x)
-    (monitor-notify! (pbq-mon q) #f)
-    #t))
+    (monitor-notify! (pbq-mon q) #f))
+  (for-each (lambda (wake!) (wake!)) (vector-ref (jhost-state q) 6))   ; the lock released
+  #t)
 ;; take (MS #f), or poll with a timeout: (v . #t), or #f when the wait timed out.
 ;; A set interrupt flag throws even when an element is ready, as the JDK's
 ;; lockInterruptibly does. The clock is read only once there is a wait to make.
