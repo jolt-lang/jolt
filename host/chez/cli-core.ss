@@ -446,7 +446,8 @@
   (let ((e (getenv "JOLT_PROFILE")))
     (when (and (string? e) (not (string=? e "")) (not (jolt-trace-env-off? e))
                (not (and (pair? cli-args)
-                         (member (car cli-args) '("--aot-worker" "--build-worker")))))
+                         (member (car cli-args) '("--build-worker")))))
+
       (load-namespace "jolt.profile")
       (cond
         ((string=? e "sample") (jolt-sample-init-from-env!))
@@ -517,13 +518,6 @@
        (jolt-skip-exit-wait!)
        (prepare-build!)
        ((var-deref "jolt.host" "build-compile-worker") (cadr cli-args)))
-      ;; --aot-worker MANIFEST — internal: the run-path AOT cache compiling its
-      ;; misses off the startup path (loader.ss aot-enqueue-compile!), spawned by
-      ;; a run whose launcher set jolt-standalone-binary. Ahead of project
-      ;; resolution, like --build-worker.
-      ((and (pair? cli-args) (string=? (car cli-args) "--aot-worker") (pair? (cdr cli-args)))
-       (jolt-skip-exit-wait!)
-       ((var-deref "jolt.host" "aot-compile-worker") (cadr cli-args)))
       ;; -e EXPR [args…] — evaluate one expression and print it (blank for nil).
       ;; Each top-level form is read, compiled, and evaled in sequence so each
       ;; form is visible to the next, matching JVM load semantics. The argv after
