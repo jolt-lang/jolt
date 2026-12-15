@@ -850,8 +850,17 @@
 (define ce-kw-none (keyword #f "none"))
 (define (ce-compile-fn-form* form ns def-name reenv locals code-name owner)
   (jolt-ensure-compiler-back!)
-  (ce-with-fresh-emit-state
-    (lambda () (ce-compile-fn-form/fresh form ns def-name reenv locals code-name owner))))
+  ;; The expansions the tier-up handed in (interp.ss t0-tierup!) are THIS
+  ;; compile's, so they outlive the fresh emit state, which clears an enclosing
+  ;; emit's: a site that got hot while another form was being emitted (a hot fn
+  ;; a macro's expander calls) otherwise ran its macros a second time.
+  (let ((replay (hc-expansion-replay))
+        (miss (hc-expansion-miss)))
+    (ce-with-fresh-emit-state
+      (lambda ()
+        (parameterize ((hc-expansion-replay replay)
+                       (hc-expansion-miss miss))
+          (ce-compile-fn-form/fresh form ns def-name reenv locals code-name owner))))))
 (define (ce-compile-fn-form/fresh form ns def-name reenv locals code-name owner)
   (set! ce-tierup-count (+ ce-tierup-count 1))
   ;; the source a specializer recompile reads (spec-owner-reg): Tier-0 keeps a
@@ -987,7 +996,8 @@
         (parameterize ((hc-form-direct-link #f)
                        (hc-form-guarded #f)
                        (hc-expansion-log #f)
-                       (hc-expansion-replay #f))
+                       (hc-expansion-replay #f)
+                       (hc-expansion-miss #f))
           (let ((f (ce-fresh-emit-fn*)))
             (if f (f thunk) (thunk))))
         (thunk))))

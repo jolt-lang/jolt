@@ -135,6 +135,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- **Redefining a macro no longer keeps earlier functions on Tier-0** (#2287).
+  Any macro defined a second time (loading `clojure.core.async` after your own
+  namespaces does this) stopped every function created before it, in every
+  namespace, from tiering up, so they ran about 3x slower for the rest of the
+  process. Tier-0 already replays the expansions a function's own analysis
+  made, so a redefinition now blocks a tier-up only when its compile would
+  have to expand a macro again. A function that gets hot while another form is
+  being compiled also replays its expansions now, instead of running its
+  macros a second time. A function redefined as a macro, or a macro turned
+  back into a function with `.bindRoot`, now keeps earlier functions that call
+  it from tiering up; their tier-up used to expand where they had called it,
+  or call where they had expanded it.
+
 - **A `^doubles` or `^floats` `let` local reads its array without a check per
   access.** Its backing is bound once beside the local, as a parameter's
   already was, and a loop over it indexes that directly. `bench/arrays` 990 →
@@ -399,6 +412,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (defmacro v [] 2)` ran with `(f)` answering 1 and built to one answering 2. A
   fn the file later redefined as a macro was expanded as that macro, too. Each
   use now takes the definition above it.
+
+- **A long meeting a double compares as a double** (#2282). `<`, `>`, `<=`,
+  `>=`, `compare`, `max` and `min` compared a long, BigInt or Ratio against a
+  double exactly, so `(> 9007199254740993 9007199254740992.0)` was true and
+  `(< Long/MAX_VALUE (double Long/MAX_VALUE))` was true, while `==` (which
+  converts) called both pairs equal. They now convert the exact operand to a
+  double first, as the JVM does, so `(max 9007199254740993 9007199254740992.0)`
+  answers the double.
 
 - **JVM interop equality follows the JVM's rules, NaN and -0.0 included** (#2281).
   `java.util` collections (`HashMap`, `LinkedHashMap`, `ConcurrentHashMap`,

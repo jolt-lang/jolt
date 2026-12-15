@@ -677,12 +677,19 @@
 ;; eq-hashtables or #f.
 (define hc-expansion-log (make-thread-parameter #f))
 (define hc-expansion-replay (make-thread-parameter #f))
+;; A replay that misses runs the macro afresh, which is only the expansion the
+;; site had while no macro has been redefined since: a tier-up binds this to a
+;; procedure of the call form that refuses the compile when one has (interp.ss
+;; t0-expansion-miss). #f otherwise.
+(define hc-expansion-miss (make-thread-parameter #f))
 (define (hc-expand-1 ctx form . maybe-env)
   (let* ((replay (hc-expansion-replay))
          (again (and replay (hashtable-ref replay form #f))))
     (if again
         (car again)
-        (let* ((hit (and (pair? (hc-probe-expansions))
+        (let* ((miss (and replay (hc-expansion-miss)))
+               (_ (when miss (miss form)))
+               (hit (and (pair? (hc-probe-expansions))
                          (or (null? maybe-env) (eqv? 0 (jolt-count (car maybe-env))))
                          (assq form (hc-probe-expansions))))
                (rb (and (not hit) (hc-replay-expansions)))
