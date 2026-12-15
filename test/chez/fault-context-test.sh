@@ -15,6 +15,9 @@
 #
 #   JOLT_CHEZ=<scheme> sh test/chez/fault-context-test.sh
 set -u
+# A wild read is SIGSEGV on Linux; macOS raises SIGBUS for some (as
+# build-lib-smoke.sh notes), and the report names whichever arrived.
+fault='(invalid memory reference \(SIGSEGV\)|bus error \(SIGBUS\))'
 chez="${JOLT_CHEZ:-${CHEZ:-scheme}}"
 probe=test/chez/fault-context-probe.ss
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/fault-context.XXXXXX")
@@ -56,7 +59,7 @@ run() { # case, env..., writes $tmp/<case>.out/.err, sets $status
 # a. the report: address, the faulting procedure, the frames under it; the
 #    error is still raised (and caught) with Chez's own message
 run frames
-check "a: report header" '^jolt: invalid memory reference \(SIGSEGV\) #1 at address 0x[0-9a-f]+, pc 0x[0-9a-f]+, thread main' "$tmp/frames.err"
+check "a: report header" "^jolt: $fault #1 at"' address 0x[0-9a-f]+, pc 0x[0-9a-f]+, thread main' "$tmp/frames.err"
 check "a: collections" '^jolt:   after [0-9]+ collections' "$tmp/frames.err"
 check "a: faulting procedure" '^jolt:   in inner\+0x' "$tmp/frames.err"
 check "a: caller" '^jolt:   from middle\+0x' "$tmp/frames.err"
@@ -76,7 +79,7 @@ check "c: deep stack saved whole" '^depth [0-9]{5,}$' "$tmp/deep.out"
 
 # d. at most three reports a process; every fault counted
 run many
-check_eq "d: three reports" "$(grep -c '^jolt: invalid memory reference' "$tmp/many.err")" 3
+check_eq "d: three reports" "$(grep -Ec "^jolt: $fault" "$tmp/many.err")" 3
 check "d: cap noted" '^jolt: further memory faults are not reported' "$tmp/many.err"
 check "d: all counted" '^count 5$' "$tmp/many.out"
 
@@ -99,7 +102,8 @@ check "g: still counted" '^count 1$' "$tmp/frames.out"
 run frames JOLT_FAULT=abort
 check "h: report" '^jolt:   in inner\+0x' "$tmp/frames.err"
 check "h: abort noted" '^jolt: JOLT_FAULT=abort' "$tmp/frames.err"
-check_eq "h: killed by SIGSEGV" "$status" 139
+case "$status" in 138) status=139 ;; esac  # SIGBUS (10) on macOS
+check_eq "h: killed by the fault's signal" "$status" 139
 
 # i. a sent SIGSEGV (kill, raise) says so rather than naming a bogus address,
 #    and under JOLT_FAULT=abort still ends the process: returning from the
