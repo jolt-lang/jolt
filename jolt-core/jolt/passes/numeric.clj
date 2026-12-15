@@ -769,8 +769,16 @@
 
 (defn- an-let [node tenv]
   (let [res (let-scope node tenv)
-        br (an (get node :body) (nth res 0))]
-    [(nth br 0) (assoc node :bindings (nth res 1) :body (nth br 1))]))
+        br (an (get node :body) (nth res 0))
+        ;; :akinds, one per binding: :doubles or :floats when the local is
+        ;; that array kind (a hint, or a double-array/float-array init), for
+        ;; the back end to bind its backing flvector once beside it (emit-let),
+        ;; as it does a ^doubles param's
+        aks (mapv (fn [fact] (let [k (when fact (nth fact 0))]
+                               (when (or (= k :doubles) (= k :floats)) k)))
+                  (nth res 2))]
+    [(nth br 0) (cond-> (assoc node :bindings (nth res 1) :body (nth br 1))
+                  (some some? aks) (assoc :akinds aks))]))
 
 ;; inits evaluate in sequence, each seeing the loop vars bound before it (as a
 ;; let's do: jolt.ir/thread-bindings); loop vars get their fixpoint kinds for

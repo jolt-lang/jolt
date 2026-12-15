@@ -1285,33 +1285,56 @@
 ;; dominant per-access cost in the hot loop. Non-fixnum indices (flonum/bignum/
 ;; ratio) keep the coercing path unchanged; out-of-range still raises via
 ;; flvector-ref's range check (the array bounds contract).
-;; The backing flvector of a ^doubles PARAM, bound once at the arity's entry by
-;; the back end so a loop over the array indexes the flvector directly instead
-;; of re-reading the checked record accessor on every aget/aset (bench/arrays
-;; 225 -> 145 ms in a Chez probe of the emitted loop). Binding it checks nothing:
-;; the JVM casts a hinted parameter where the body uses it as an array, not on
-;; entry, so (defn f [^doubles a] 1) answers 1 for nil or "x". Anything without
-;; a flvector backing (nil, a non-array, a long[]) binds as itself, and a read
-;; through it faults where the JVM's checkcast would: flvector-ref on nil is a
-;; NullPointerException, on anything else a ClassCastException that names the
-;; value's class (host-faults.ss array-cast-fault-message).
-(define (jolt-array-vec-of a)
-  (if (jolt-array? a)
-      (let ((v (jolt-array-vec a))) (if (flvector? v) v a))
-      a))
+;; A ^doubles or ^floats access casts its array as the JVM's checkcast to [D or
+;; [F does, where the body uses it: a double[] and a float[] are both flvector
+;; backed here, so the test is the array's kind, not its backing. A value the
+;; hint does not fit raises the JVM's exception (host-faults.ss words it): a
+;; ClassCastException naming both classes, or for nil the NullPointerException.
+(define (jolt-array-cast-fail x kind store?)
+  (jolt-throw (jolt-host-throwable (fl-array-fault-class x)
+                                   (fl-array-fault-message x kind store?))))
+;; The backing flvector of A as an array of KIND ('double or 'float), for an
+;; inline flvector-ref / flvector-set! the back end emits (calls.clj
+;; emit-fl-aget / emit-fl-aset) and for the helpers below. The kind test is a
+;; field load and an eq? on the record the accessor tests anyway.
+(define-syntax jolt-fl-backing
+  (syntax-rules ()
+    ((_ a kind store?)
+     (let ((x a))
+       (if (and (jolt-array? x) (eq? (jolt-array-kind x) kind))
+           (jolt-array-vec x)
+           (jolt-array-cast-fail x kind store?))))))
+
+;; The backing flvector of a ^doubles or ^floats PARAM, bound once at the
+;; arity's entry by the back end so a loop over the array indexes the flvector
+;; directly instead of re-reading the checked record accessor on every
+;; aget/aset (bench/arrays 225 -> 145 ms in a Chez probe of the emitted loop).
+;; Binding it raises nothing: the JVM casts a hinted parameter where the body
+;; uses it as an array, not on entry, so (defn f [^doubles a] 1) answers 1 for
+;; nil or "x". A value the hint does not fit binds as an fl-cast-miss
+;; (host-faults.ss), which no flvector op takes, and the read through it faults
+;; as the cast would, worded from the miss.
+(define (jolt-array-vec-of a kind)
+  (if (and (jolt-array? a) (eq? (jolt-array-kind a) kind))
+      (jolt-array-vec a)
+      (make-fl-cast-miss a kind)))
 (define (jolt-flaget a i)
-  (flvector-ref (jolt-array-vec a) (if (fixnum? i) i (exact (na-idx i)))))
+  (flvector-ref (jolt-fl-backing a 'double #f) (if (fixnum? i) i (exact (na-idx i)))))
+;; The ^floats read: the same flvector read of a float[], the double it holds
+;; (the back end makes the Float when one is wanted).
+(define (jolt-flaget-float a i)
+  (flvector-ref (jolt-fl-backing a 'float #f) (if (fixnum? i) i (exact (na-idx i)))))
 ;; unboxed write target for (aset ^doubles a i v): direct flvector-set!, returning
 ;; the stored flonum (JVM aset returns the val). Same fixnum-first index path.
 (define (jolt-flaset a i v)
   (let ((fv (if (flonum? v) v (jolt-double v))))
-    (flvector-set! (jolt-array-vec a) (if (fixnum? i) i (exact (na-idx i))) fv) fv))
+    (flvector-set! (jolt-fl-backing a 'double #t) (if (fixnum? i) i (exact (na-idx i))) fv) fv))
 
 ;; The ^floats store: jolt-flaset rounded to single precision, answering the
 ;; double it stored (the back end makes the Float when one is wanted).
 (define (jolt-flaset-float a i v)
   (let ((fv (flsingle (if (flonum? v) v (jolt-double v)))))
-    (flvector-set! (jolt-array-vec a) (if (fixnum? i) i (exact (na-idx i))) fv) fv))
+    (flvector-set! (jolt-fl-backing a 'float #t) (if (fixnum? i) i (exact (na-idx i))) fv) fv))
 
 ;; The NON-flvector counterparts, for (aget ^longs a i) / (aset ^ints a i v) /
 ;; (aget ^bytes a i) / (aget ^objects a i). What they skip is the DISPATCH: an
