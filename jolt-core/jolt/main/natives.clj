@@ -38,10 +38,18 @@
       (str/starts-with? p "\\")
       (boolean (re-find #"^[A-Za-z]:" p))))
 
+;; dyld expands @executable_path/, @loader_path/ and @rpath/ itself, against the
+;; binary or library doing the loading, which is how an app bundle names a
+;; library it ships beside its executable. Joined to the project, the prefix is
+;; no longer at the start of the path and dyld reads it as a plain directory.
+(defn- dyld-prefixed? [c]
+  (boolean (re-find #"^@(executable_path|loader_path|rpath)/" c)))
+
 (defn- native-candidate [base c]
   (if (and base
            (or (str/includes? c "/") (str/includes? c "\\"))
-           (not (path-rooted? c)))
+           (not (path-rooted? c))
+           (not (dyld-prefixed? c)))
     (str base "/" c)
     c))
 

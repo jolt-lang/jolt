@@ -93,6 +93,18 @@
 (check "a current-drive-rooted candidate is left alone"
        (native-candidate "C:/proj" "\\Windows\\System32/libcrypto-3-x64.dll")
        "\\Windows\\System32/libcrypto-3-x64.dll")
+;; dyld expands these prefixes itself, from the binary or library doing the
+;; loading, so a library shipped in an app bundle is named this way. Joined, it
+;; became "./@executable_path/…", which dyld treats as a plain relative path.
+(check "an @executable_path candidate is left alone"
+       (native-candidate "/proj" "@executable_path/../Frameworks/libfoo.dylib")
+       "@executable_path/../Frameworks/libfoo.dylib")
+(check "an @loader_path candidate is left alone"
+       (native-candidate "/proj" "@loader_path/libfoo.dylib") "@loader_path/libfoo.dylib")
+(check "an @rpath candidate is left alone"
+       (native-candidate "/proj" "@rpath/libfoo.dylib") "@rpath/libfoo.dylib")
+(check "a directory that only starts with @ joins"
+       (native-candidate "/proj" "@vendor/libfoo.dylib") "/proj/@vendor/libfoo.dylib")
 ;; the build-time half draws the same line, and additionally joins a bare name:
 ;; the linker reads "libfoo.a" as a file here, not as a name to search for
 (def native-build-path @#'jolt.main.natives/native-build-path)
