@@ -104,15 +104,17 @@
             (and (= :kw tt) (= "hashCode" m)))
     :long))
 
-;; Array kinds read through jolt-vaget/jolt-vaset — everything but double/float,
-;; whose flvector the :fl-aget/:fl-aset path unboxes AND types. :bytes reads here
-;; but writes through jolt-baset, which owns the signed-8-bit narrowing (see the
-;; aset clauses in an-invoke). :chars, :shorts and :booleans read here so a nil
-;; through their hint is the NPE every other hint's is; they write generically.
+;; The array hints. Every aget/aset/alength/aclone through one is lowered to a
+;; helper (or an inline flvector access) that makes the hint's cast where the
+;; body uses the array, as the JVM's checkcast does (host/chez/java/
+;; array-hints.ss): the lowered node carries the hint as :akind, and the back
+;; end hands it to the helper. :doubles/:floats read and write their flvector
+;; unboxed AND typed (:fl-aget/:fl-aset); the rest read through jolt-vaget and
+;; write through jolt-vaset, except :bytes, whose store narrows to signed 8 bits
+;; and answers what it stored (jolt-baset).
+(def ^:private fl-akinds #{:doubles :floats})
 (def ^:private boxed-akinds #{:longs :ints :bytes :objects :chars :shorts :booleans})
-(def ^:private boxed-aset-kinds #{:longs :ints :objects})
-;; Kinds jolt-valength reads the length of
-(def ^:private length-akinds (conj boxed-akinds :doubles :floats))
+(def ^:private all-akinds (into fl-akinds boxed-akinds))
 ;; The array a core constructor answers is that kind of array, hint or not:
 ;; (let [a (double-array n)] (aget a i)) read through jolt-nth / jolt-aset3 and
 ;; generic arithmetic, 30 ns an access where ^doubles a costs 2. The kind is what
@@ -482,38 +484,32 @@
 (def ^:private array-rules
   "[op arity array-kinds lower] rows for array-invoke, tried in order: an
   aget/aset/alength/aclone of that arity on an array hinted one of those kinds
-  is lowered by (lower node1 ars)."
-  [["aget" 2 #{:doubles :floats} fl-aget]
-   ;; (aget ^longs/^ints/^bytes/^objects a i) -> the direct backing read
+  is lowered by (lower node1 ars). array-invoke adds the hint as :akind."
+  [["aget" 2 fl-akinds fl-aget]
+   ;; (aget ^longs/^ints/^bytes/^objects/... a i) -> the direct backing read
    ;; (jolt-vaget), skipping jolt-nth's index nil-check, coercion and
    ;; pvec/string/cseq/record dispatch walk. NO result kind: an int/long array
    ;; widens past the fixnum range, so an element is not provably a fixnum.
    ["aget" 2 boxed-akinds (fn [node1 _] [nil (assoc node1 :v-aget true)])]
-   ;; (alength a) -> jolt-valength, skipping jolt-count's dispatch walk. A real
+   ;; (alength a) -> jolt-valength, skipping jolt-count's dispatch walk. An
    ;; array's length is a fixnum, so the result is :long and a loop test stays
-   ;; unboxed. A lying hint still gets jolt-alength's answer.
-   ["alength" 1 length-akinds (fn [node1 _] [:long (assoc node1 :v-alength true)])]
-   ;; (aclone a) -> jolt-vaclone: a read through the hint, so nil is the
-   ;; JVM's NullPointerException as it is for alength and aget, where the
-   ;; unhinted aclone puns nil.
-   ["aclone" 1 length-akinds (fn [node1 _] [nil (assoc node1 :v-aclone true)])]
-   ;; (aset ^longs/^ints/^objects a i v) -> the direct backing write, returning
-   ;; the stored value (JVM contract). ^bytes has its own row below rather
-   ;; than joining this one: it is the one kind that NARROWS at the store, and
-   ;; jolt-vaset answers its argument, not what was stored.
-   ["aset" 3 boxed-aset-kinds (fn [node1 _] [nil (assoc node1 :v-aset true)])]
+   ;; unboxed.
+   ["alength" 1 all-akinds (fn [node1 _] [:long (assoc node1 :v-alength true)])]
+   ;; (aclone a) -> jolt-vaclone: nil is the JVM's NullPointerException, where
+   ;; the unhinted aclone puns nil.
+   ["aclone" 1 all-akinds (fn [node1 _] [nil (assoc node1 :v-aclone true)])]
    ;; (aset ^bytes a i v) -> jolt-baset, which stores an in-range fixnum into
    ;; the bytevector directly and hands everything else (a flonum, a bignum, an
-   ;; out-of-range value, a boxed backing, a lying hint) to the generic seam
-   ;; that narrows it.
+   ;; out-of-range value, a boxed backing) to the generic seam that narrows it.
    ;;
    ;; NO result kind, for the reason :v-aget has none: the stored byte IS a
-   ;; fixnum when the array really is one, but a lying ^bytes hint reaches the
-   ;; generic seam, which answers whatever that array's kind holds — so an
-   ;; element is not provably a fixnum and the surrounding arithmetic must not
-   ;; be told it is.
+   ;; fixnum, but the seam answers whatever it stored, so the surrounding
+   ;; arithmetic must not be told it is one.
    ["aset" 3 #{:bytes} (fn [node1 _] [nil (assoc node1 :b-aset true)])]
-   ["aset" 3 #{:doubles :floats} fl-aset]])
+   ["aset" 3 fl-akinds fl-aset]
+   ;; (aset ^longs/^ints/^objects/... a i v) -> the direct backing write,
+   ;; returning the stored value (JVM contract).
+   ["aset" 3 boxed-akinds (fn [node1 _] [nil (assoc node1 :v-aset true)])]])
 
 (defn- array-invoke
   "An aget/aset/alength/aclone on a hinted array, lowered to its direct read or
@@ -522,7 +518,7 @@
   (let [akind (when (pos? n) (nth (nth ars 0) 0))]
     (some (fn [[op arity kinds lower]]
             (when (and (= nm op) (= n arity) (contains? kinds akind))
-              (lower node1 ars)))
+              (lower (assoc node1 :akind akind) ars)))
           array-rules)))
 
 ;; (nth coll i) / (get coll i) with a proven-:long index (a loop counter, a
@@ -769,8 +765,16 @@
 
 (defn- an-let [node tenv]
   (let [res (let-scope node tenv)
-        br (an (get node :body) (nth res 0))]
-    [(nth br 0) (assoc node :bindings (nth res 1) :body (nth br 1))]))
+        br (an (get node :body) (nth res 0))
+        ;; :akinds, one per binding: :doubles or :floats when the local is
+        ;; that array kind (a hint, or a double-array/float-array init), for
+        ;; the back end to bind its backing flvector once beside it (emit-let),
+        ;; as it does a ^doubles param's
+        aks (mapv (fn [fact] (let [k (when fact (nth fact 0))]
+                               (when (or (= k :doubles) (= k :floats)) k)))
+                  (nth res 2))]
+    [(nth br 0) (cond-> (assoc node :bindings (nth res 1) :body (nth br 1))
+                  (some some? aks) (assoc :akinds aks))]))
 
 ;; inits evaluate in sequence, each seeing the loop vars bound before it (as a
 ;; let's do: jolt.ir/thread-bindings); loop vars get their fixpoint kinds for

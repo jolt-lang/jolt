@@ -1160,6 +1160,14 @@
           #(let [t gate-t] (dotimes [_ gate-n] (gate-pm t)))
           #(let [^GateT t gate-t] (dotimes [_ gate-n] (.gate-pm t)))
           3.0)
+  ;; (.compareTo ^Comparable a b) on two keywords costs about what (compare a b)
+  ;; does: the site keeps the keyword's compareTo (host-static.ss
+  ;; keyword-compare-to). It walked every dispatch arm to the base's by-name
+  ;; chain on every call, ~200 ns against compare's 20. Reads ~1.5.
+  (judge! "keyword-compareto"
+          #(let [a :gate/amount b :gate/account] (dotimes [_ gate-n] (compare a b)))
+          #(let [a :gate/amount b :gate/account] (dotimes [_ gate-n] (.compareTo ^Comparable a b)))
+          3.0)
   ;; (.-a t) costs about what a plain fn call does: the site's hit is open-coded
   ;; (rt.ss jrec-field-site-ref/i), a descriptor test and a load. It was a call
   ;; into the runtime and the checked per-arity accessor, ~15 ns. Reads ~1.2.

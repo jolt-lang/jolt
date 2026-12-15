@@ -125,6 +125,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- **A `^doubles` or `^floats` `let` local reads its array without a check per
+  access.** Its backing is bound once beside the local, as a parameter's
+  already was, and a loop over it indexes that directly. `bench/arrays` 990 →
+  865 ms. A loop summing a `let`-bound `double[]` runs 810 → 680 ms, and the
+  same loop over a `float[]` 810 → 680 ms.
+
 - **Unhinted `<`, `>`, `<=` and `>=` compare fixnums and doubles inline.** Two
   fixnums take an `fx` compare and two doubles an `fl` compare, on Chez and
   Gambit, before the generic numeric path. A loop of fixnum compares is 20%
@@ -225,6 +231,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Float/intBitsToFloat` 79.2 → 13.5 ns/op (~5.9x); `jolt-fressian`
   `encode-double-arr-1000` 100.4 → 30.8 µs/op (~3.3x) and
   `decode-double-arr-1000` 74.4 → 28.3 µs/op (~2.6x).
+
+- **`.compareTo` on a keyword or a symbol hits the record call-site cache.** A
+  comparator written for the JVM as `(.compareTo ^Comparable a b)` walked every
+  dispatch arm to the by-name method chain on every call. 3,000,000 calls on
+  two keywords take 94 ms, down from 626 ms (`compare` takes 65 ms), and the
+  same keyword twice is 35 ms, down from 700 ms. Results and the checkcast
+  errors are unchanged.
 
 - **UUID, `java.util.Date`, and `java.sql.Timestamp` instance methods hit the
   record call-site cache.** Registered `juuid`, `jinst`, and `jts` with
@@ -377,6 +390,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   converts) called both pairs equal. They now convert the exact operand to a
   double first, as the JVM does, so `(max 9007199254740993 9007199254740992.0)`
   answers the double.
+
+- **A `^doubles` read of a `float[]` (or a `^floats` read of a `double[]`)
+  throws `ClassCastException`.** Both arrays share one backing, so the read
+  answered the other array's elements. Every `^doubles`/`^floats` access now
+  checks the array's element type, as the JVM's checkcast does: parameters,
+  `let` locals, an unproven index, and the interpreter. The message names both
+  classes (`class [F cannot be cast to class [D`), also for a `long[]` or a
+  non-array read through a `let` local, which used to show Chez's accessor
+  error. A nil array is `Cannot load from double array because the array is
+  null`.
+
+- **Every array type hint casts where the array is used, as the JVM's
+  checkcast does.** `^longs`, `^ints`, `^shorts`, `^bytes`, `^chars`,
+  `^booleans` and `^objects` now check the array's element type on `aget`,
+  `aset`, `alength` and `aclone`, as `^doubles` and `^floats` already did.
+  A mismatched array used to be read or written through its real kind, so
+  `(aget ^longs (int-array 1) 0)` answered 0 and `(aset ^bytes (long-array 2)
+  0 1000)` stored 1000. Each now throws `ClassCastException` naming both
+  classes (`class [I cannot be cast to class [J`). `^objects` accepts any
+  reference array, such as `String[]` or `int[][]`, but no primitive array.
+  A nil array throws the JVM's `NullPointerException` for the operation, for
+  example `Cannot store to byte/boolean array because the array is null`.
+  Compiled code and the interpreter use one cast (`array-hints.ss`). For each
+  of the nine hints, over every array kind, a vector and nil, the results
+  match Clojure 1.12 exactly. `bench/arrays` 866 → 877 ms.
 
 - **Intermittent `invalid memory reference` in long runs** (#2266). After a
   collection, each card of old objects records the youngest generation they
@@ -561,6 +599,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   surrogate pair in the array joins into its code point and a lone surrogate
   is U+FFFD, as in the other string joiners. An int array with no range is no
   constructor match, since the JDK has no such overload.
+
+- **A `^doubles` or `^floats` parameter is cast where it is read, not on
+  entry.** Calling `(defn f [^doubles a] 1)` with `nil` threw
+  `NullPointerException: string-append: nil is not a string` on entry, and with
+  any other non-array threw `ClassCastException` though the body never read it.
+  The JVM casts a hinted parameter only where the body uses it as an array, so
+  both now answer 1. A read of `nil` through the hint throws
+  `NullPointerException`, and a read of a non-array throws `ClassCastException`
+  with the JVM's message (`class java.lang.String cannot be cast to class
+  [D`), in compiled code and in the interpreter alike.
 
 - **core.async has upstream's `Channel` protocol.**
   `clojure.core.async.impl.protocols` now defines `Channel` (`close!`,
