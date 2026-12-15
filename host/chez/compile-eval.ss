@@ -1287,6 +1287,15 @@
       (jolt-compile-eval-form* form ns outer)
       form))
 (define (jolt-compile-eval-form* form ns outer)
+  (if (and (procedure? ce-ondemand-try-eval)
+           (procedure? ce-ondemand-enabled?)
+           (ce-ondemand-enabled?))
+      (let ((r (ce-ondemand-try-eval form ns outer)))
+        (if (eq? r ce-ondemand-punt)
+            (jolt-compile-eval-form-fallback form ns outer)
+            r))
+      (jolt-compile-eval-form-fallback form ns outer)))
+(define (jolt-compile-eval-form-fallback form ns outer)
   ;; Written with set-chez-ns! and guarded by a difference test, so this is
   ;; exactly what an (in-ns …) in the form itself would do — including the one
   ;; case where it does nothing: under a (binding [*ns* …]) the current ns
@@ -1332,6 +1341,11 @@
 (define ce-tier0-enabled? (sa-baked-global 't0-enabled?))
 (define ce-tier0-punt     (sa-baked-global 't0-punt))
 
+;; The on-demand analyzer's seam (host/chez/ondemand.ss: JOLT_ON_DEMAND=1, `jolt script`).
+(define ce-ondemand-try-eval (sa-baked-global 'jolt-ondemand-try-eval))
+(define ce-ondemand-enabled? (sa-baked-global 'od-enabled?))
+(define ce-ondemand-punt     (sa-baked-global 'od-punt))
+
 ;; BASE is the line the unit's lines are relative to (ce-unit-line-base), bound
 ;; as it runs; #f for a Tier-0 thunk, whose IR carries absolute lines.
 (define (ce-run-thunk cap run0 base)
@@ -1354,7 +1368,8 @@
                               (let ((c (jolt-eval-site-cell))) (when c (set-box! c (ce-form-site))))
                               (run0)))
                  run0)))
-    (parameterize ((jolt-unit-line-base base))
+    (parameterize ((jolt-unit-line-base base)
+                   (hc-replay-expansions #f))
       (if cap
           (parameterize ((jolt-aot-capture #f) (jolt-aot-tier0-tee #f)) (run))
           (run)))))

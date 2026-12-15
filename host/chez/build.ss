@@ -816,6 +816,7 @@
     "(load \"host/chez/host-contract.ss\")"
     'image
     'interp
+    'ondemand
     'compile-eval
     "(load \"host/chez/cli-core.ss\")"
     "(load \"host/chez/png.ss\")"
@@ -829,6 +830,7 @@
   '((prelude . "(load \"host/chez/seed/prelude.ss\")")
     (image . "(load \"host/chez/seed/image.ss\")")
     (interp . "(load \"host/chez/interp.ss\")")
+    (ondemand . "(load \"host/chez/ondemand.ss\")")
     (compile-eval . "(load \"host/chez/compile-eval.ss\")")))
 
 ;; A single-line top-level `(load "PATH")` -> PATH, else #f. Only STRING-LITERAL
@@ -1255,7 +1257,7 @@
                                                  bld-prelude-tools-ns? #t)
                            (bld-inline-line (cdr (assq 'prelude bld-tagged-loads)) out 0))
                        #t)))
-                ((memq entry '(image interp compile-eval))
+                ((memq entry '(image interp ondemand compile-eval))
                  (cond
                    (drop-compiler? #f)
                    ((and (eq? entry 'image) bld-seed-split-dir)
@@ -3096,7 +3098,8 @@
                     (and drop-compiler? (not bld-nt?))))))
 
 (define (build-binary entry-ns out-path mode natives embed-dirs ext-roots direct-link? tree-shake? allow-dynamic library? includes)
-  (parameterize ((jolt-check-in-build #t))
+  (parameterize ((jolt-check-in-build #t)
+                 (jolt-macro-log (make-eq-hashtable)))
     (build-binary* entry-ns out-path mode natives embed-dirs ext-roots direct-link? tree-shake? allow-dynamic library? includes)))
 (define (build-binary* entry-ns out-path mode natives embed-dirs ext-roots direct-link? tree-shake? allow-dynamic library? includes)
   (ei-profile-init!)

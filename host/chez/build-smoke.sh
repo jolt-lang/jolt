@@ -741,7 +741,20 @@ cat > "$mfn_app/src/mf/util.clj" <<'MFN_EOF'
 ;; compiled BEFORE the (load) below, whose file redefines `second`
 (defn fwd-second [coll] (second coll))
 
+;; a macro defined more than once: each use expands with the version above it,
+;; in this file and in the one it loads; and a fn that becomes a macro is called
+;; as a fn until then
+(defmacro ver [] 1)
+(defn ver-first [] (ver))
+(defmacro ver [] 2)
+(defn turns-macro [] :fn)
+(def before-macro (turns-macro))
+(defmacro turns-macro [] :macro)
+
 (load "util_extra")
+
+(defmacro ver [] 3)
+(defn vers [] [(ver-first) (ver-loaded) (ver) before-macro (turns-macro)])
 
 ;; ...and after it: the ns-local redefinition and the loaded helper both win
 (defn after-load [req] [(second req) (extra-helper 4)])
@@ -750,18 +763,21 @@ cat > "$mfn_app/src/mf/util_extra.clj" <<'MFN_EOF'
 (in-ns 'mf.util)
 
 (defn extra-helper [n] (* n 10))
+(defn ver-loaded [] (ver))
 (defn second [req] (assoc req :seen-second true))
 MFN_EOF
 cat > "$mfn_app/src/mf/core.clj" <<'MFN_EOF'
 (ns mf.core (:require [mf.util :as u]))
 (defn -main [& _]
   (println "mfn-second:" (u/fwd-second [7 8]))
-  (println "mfn-after: " (u/after-load {:req "K"})))
+  (println "mfn-after: " (u/after-load {:req "K"}))
+  (println "mfn-macro: " (u/vers)))
 MFN_EOF
 mfn_out="$(dirname "$out")/mfn-bin"
 # twice over one private AOT cache: the second build's pass 1 loads mf.util from
 # the artifact the first one cached, so its outer-frame stamps (the loaded file's
-# defs, stamped against mf.util at the (load) form) come from the replay
+# defs, stamped against mf.util at the (load) form) come from the replay, and so
+# do its macros' versions
 mfn_cache="$(dirname "$out")/mfn-aot-cache"
 for mfn_i in 1 2; do
   if ! JOLT_PWD="$mfn_app" JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$mfn_cache" \
@@ -778,11 +794,12 @@ want_mfn="$(cd "$mfn_app" && JOLT_PWD="$mfn_app" "$joltabs" run -m mf.core 2>&1 
 for mfn_i in 1 2; do
   got_mfn="$(cd / && "$mfn_out.$mfn_i" 2>&1)"
   if [ "$got_mfn" != "$want_mfn" ]; then
-    echo "  FAIL: a (load)ed redefinition resolves differently in binary $mfn_i and under jolt run"
+    echo "  FAIL: a redefinition resolves differently in binary $mfn_i and under jolt run"
     echo "--- binary ----"; echo "$got_mfn"
     echo "--- jolt run --"; echo "$want_mfn"; exit 1
   fi
-  for line in 'mfn-second: 8' 'mfn-after:  [{:req K, :seen-second true} 40]'; do
+  for line in 'mfn-second: 8' 'mfn-after:  [{:req K, :seen-second true} 40]' \
+              'mfn-macro:  [1 2 3 :fn :macro]'; do
     if ! printf '%s' "$got_mfn" | grep -qF "$line"; then
       echo "  FAIL: (load)ed redefinition (build $mfn_i) — want '$line'"
       echo "--- got ----"; echo "$got_mfn"; exit 1

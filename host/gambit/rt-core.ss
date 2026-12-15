@@ -1613,6 +1613,9 @@
 (define jolt-form-ordinal (make-parameter #f))
 (define (var-def-ordinal ns name) 0)
 (define (var-def-visible-in-outer-frames? ns name) #t)
+;; The macro half (host/chez/rt.ss jolt-macro-log): no build walk, so a macro's
+;; expander is always the one its var holds.
+(define (var-macro-version c) 'live)
 
 ;; A file path the way a report shows it (compile-eval.ss's diagnostics);
 ;; mirrors host/chez/rt.ss jolt-display-path.
