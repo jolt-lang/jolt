@@ -454,7 +454,10 @@
         (else (jolt-double-slow x))))
 
 ;; compare: 3-way, returns an EXACT integer (= JVM compare -> int).
-(define (jolt-cmp3 x y) (cond ((< x y) -1) ((> x y) 1) (else 0)))
+;; A long, BigInt or Ratio meeting a double compares as two doubles, as
+;; Numbers.compare does (seq.ss jolt-real-cmp-args, #2282).
+(define (jolt-cmp3* x y) (cond ((< x y) -1) ((> x y) 1) (else 0)))
+(define (jolt-cmp3 x y) (jolt-real-cmp-args x y jolt-cmp3*))
 ;; String.compareTo: the difference of the first UTF-16 units that differ, else
 ;; the difference of the lengths in UTF-16 units -- a magnitude, which compare
 ;; hands back as is ((compare "ab" "abcd") is -2). A Chez char is a code point,

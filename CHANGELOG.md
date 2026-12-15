@@ -396,6 +396,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A long meeting a double compares as a double** (#2282). `<`, `>`, `<=`,
+  `>=`, `compare`, `max` and `min` compared a long, BigInt or Ratio against a
+  double exactly, so `(> 9007199254740993 9007199254740992.0)` was true and
+  `(< Long/MAX_VALUE (double Long/MAX_VALUE))` was true, while `==` (which
+  converts) called both pairs equal. They now convert the exact operand to a
+  double first, as the JVM does, so `(max 9007199254740993 9007199254740992.0)`
+  answers the double.
+
 - **JVM interop equality follows the JVM's rules, NaN and -0.0 included** (#2281).
   `java.util` collections (`HashMap`, `LinkedHashMap`, `ConcurrentHashMap`,
   `HashSet`, `ArrayList`, `EnumMap` and the views) compare keys and values with
