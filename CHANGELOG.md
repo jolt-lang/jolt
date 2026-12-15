@@ -19,6 +19,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   surface when it is first called, names resolve at that call, and its frames
   are missing from stack traces. Analyzer by Isak Sky (#2155).
 
+- **`java.util.concurrent.PriorityBlockingQueue`.** PriorityQueue's heap
+  under a lock, unbounded: `add`, `offer` and `put` never wait, and
+  `remainingCapacity` is `Integer.MAX_VALUE`. `take` and the timed `poll` wait
+  as ArrayBlockingQueue's do, so a fiber parks instead of pinning its carrier
+  and an interrupt throws `InterruptedException`. It orders by the comparator
+  given to `(PriorityBlockingQueue. n cmp)`, a Clojure fn or a `Comparator`,
+  or by natural ordering. It also has `peek`, `element`, `remove`, `contains`,
+  `clear`, `drainTo`, `toArray`, `comparator`, `addAll`, `forEach` and
+  `removeIf`, and `seq` and `count` work on it. Iteration, `toArray`, `seq` and
+  `str` read a snapshot taken under the lock, as the JDK's iterator does.
+
 - **`java.lang.ref.Cleaner`.** `Cleaner/create`, `.register` and
   `Cleanable.clean`. An action runs once, either from `clean` or on a daemon
   thread after its referent is collected, and stays registered while the
