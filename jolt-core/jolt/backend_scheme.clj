@@ -20,7 +20,7 @@
             [jolt.ir :as ir]
             [jolt.backend-scheme.names :as names :refer [chez-str-lit dl-fqn dl-name]]
             [jolt.backend-scheme.session :as session
-             :refer [*array-vecs* *callsites* *dbg-scope* *dl-self* *known-procs*
+             :refer [*array-vecs* *callsites* *dbg-scope* *dl-self* *known-procs* akind-lit
                      *letrec-binders* *qualifying-ns* *recur-target* *sentinel-catches* *site-call* *tail?*
                      *trace-frame* *trace-site* *variadic-reg-suppressed?* clone-site-key
                      cur dbg-hidden? dbg-record dbg-record1
@@ -402,8 +402,7 @@
                (cond-> (dissoc av nm) lbl (assoc nm lbl))
                (dissoc sc [:local (nth b 0)])
                (cond-> (conj acc s)
-                 lbl (conj (str "(" lbl " (jolt-array-vec-of " nm
-                                (if (= k :floats) " 'float" " 'double") "))"))))))))
+                 lbl (conj (str "(" lbl " (jolt-array-vec-of " nm " " (akind-lit k) "))"))))))))
 
 (defn- emit-let [node]
   (let [kw (if (:letrec node) "letrec*" "let*")
@@ -989,7 +988,8 @@
                      (fn [build] (ordered-call (vec (drop 2 arg-nodes)) (vec (drop 2 (:args c))) build))))))
 
 ;; The runtime helper a hinted-array access lowers to, by the flag
-;; jolt.passes.numeric set: [flag helper chez-only?].
+;; jolt.passes.numeric set: [flag helper chez-only?]. Each takes the node's
+;; :akind as its last argument and casts to it (host/chez/java/array-hints.ss).
 (def ^:private array-helper-calls
   [;; (aget ^longs/^ints/^bytes/^objects a i) and its aset twin. A boxed backing
    ;; cannot unbox, so there is no inline form and no hoisted vector — the win is
@@ -1060,7 +1060,7 @@
        ;; surrounding arithmetic unboxed.
        ;; (aget ^doubles a i): jolt.passes.numeric proved the array is a flvector. A
        ;; proven-:long (or fixnum-literal) index (:fl-idx-long) reads the backing
-       ;; flvector INLINE — (flvector-ref (jolt-array-vec A) I) — so a call-position
+       ;; flvector INLINE — (flvector-ref (jolt-fl-backing A 'double 'load) I) — so a call-position
        ;; flonum stays unboxed through the surrounding fl+ chain instead of being boxed
        ;; at a jolt-flaget procedure boundary. An unproven index keeps (jolt-flaget A I),
        ;; which owns the fixnum?/na-idx coercion; the inline flvector-ref's own range
@@ -1082,7 +1082,7 @@
        ;; a hinted-array read or write lowered to its runtime helper
        ;; (array-helper-calls)
        (array-helper-call node)
-       (order-args (fn [as] (emit-call tail? (array-helper-call node) as tl ich)))
+       (order-args (fn [as] (emit-call tail? (array-helper-call node) (conj (vec as) (akind-lit (:akind node))) tl ich)))
        ;; (nth coll i) / (get coll i) over a proven-:long index: a vector's
        ;; in-range element is read inline, anything else makes the call it
        ;; would have made. Chez only: the read is the runtime's

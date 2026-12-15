@@ -10,7 +10,7 @@
             [jolt.backend-scheme.session
              :refer [*array-vecs* *self-recs* *dbg-scope* *known-procs* *letrec-binders* *defn-self*
                      *psite-owner* *qualifying-ns* *recur-target* *self-wrap* *sentinel-catches* *site-call* *tail?*
-                     *trace-frame* *trace-self* *trace-site* *variadic-reg-suppressed?* dbg-record
+                     *trace-frame* *trace-self* *trace-site* *variadic-reg-suppressed?* akind-lit dbg-record
                      debug-locals? defer-fns? *top-level-node* *in-fn?* fresh-label seed-mint? target trace-frames?]]
             [jolt.backend-scheme.hoist :refer [*cache-cells* *const-pool* emit-with-cells-wrapping hoist-const hoist-const-per-site]]
             [jolt.backend-scheme.once :refer [*once-clears* once-last-uses]]
@@ -139,8 +139,9 @@
         ;; Each hoist names the kind its hint casts to, so a float[] under
         ;; ^doubles (or the reverse) is refused where the body reads it.
         ah (into {} (:ahints a))
-        ahoists (keep (fn [o] (when-let [k ({:doubles "double" :floats "float"} (get ah o))]
-                                [(munge-name o) (fresh-label "_av$") k]))
+        ahoists (keep (fn [o] (let [k (get ah o)]
+                                (when (contains? #{:doubles :floats} k)
+                                  [(munge-name o) (fresh-label "_av$") k])))
                       orig)
         avecs (into {} (map (fn [[p v _]] [p v])) ahoists)
         av (merge (apply dissoc *array-vecs* (concat params (when restp [restp]))) avecs)
@@ -166,7 +167,7 @@
                     body ")")
                body)
         body (if (seq avecs)
-               (str "(let (" (str/join " " (map (fn [[p v k]] (str "(" v " (jolt-array-vec-of " p " '" k "))")) ahoists))
+               (str "(let (" (str/join " " (map (fn [[p v k]] (str "(" v " (jolt-array-vec-of " p " " (akind-lit k) "))")) ahoists))
                     ") " body ")")
                body)
         paramlist (cond

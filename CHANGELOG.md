@@ -393,6 +393,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   error. A nil array is `Cannot load from double array because the array is
   null`.
 
+- **Every array type hint casts where the array is used, as the JVM's
+  checkcast does.** `^longs`, `^ints`, `^shorts`, `^bytes`, `^chars`,
+  `^booleans` and `^objects` now check the array's element type on `aget`,
+  `aset`, `alength` and `aclone`, as `^doubles` and `^floats` already did.
+  A mismatched array used to be read or written through its real kind, so
+  `(aget ^longs (int-array 1) 0)` answered 0 and `(aset ^bytes (long-array 2)
+  0 1000)` stored 1000. Each now throws `ClassCastException` naming both
+  classes (`class [I cannot be cast to class [J`). `^objects` accepts any
+  reference array, such as `String[]` or `int[][]`, but no primitive array.
+  A nil array throws the JVM's `NullPointerException` for the operation, for
+  example `Cannot store to byte/boolean array because the array is null`.
+  Compiled code and the interpreter use one cast (`array-hints.ss`). For each
+  of the nine hints, over every array kind, a vector and nil, the results
+  match Clojure 1.12 exactly. Boxed hinted reads cost about 0.6 ns more each:
+  `bench/arrays` 860 → 912 ms.
+
 - **Intermittent `invalid memory reference` in long runs** (#2266). After a
   collection, each card of old objects records the youngest generation they
   point to, so collections of younger generations know which cards to rescan.

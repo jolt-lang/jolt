@@ -413,10 +413,8 @@
 (define jolt-vaset (gambit-unsupported-fn "aset" "arrays are not wired up on this target (java/natives-array.ss)"))
 (define jolt-vaclone (gambit-unsupported-fn "aclone" "arrays are not wired up on this target (java/natives-array.ss)"))
 (define jolt-flaget (gambit-unsupported-fn "aget" "arrays are not wired up on this target (java/natives-array.ss)"))
-(define jolt-flaget-float (gambit-unsupported-fn "aget" "arrays are not wired up on this target (java/natives-array.ss)"))
 (define jolt-fl-backing (gambit-unsupported-fn "aget" "arrays are not wired up on this target (java/natives-array.ss)"))
 (define jolt-flaset (gambit-unsupported-fn "aset" "arrays are not wired up on this target (java/natives-array.ss)"))
-(define jolt-flaset-float (gambit-unsupported-fn "aset-float" "arrays are not wired up on this target (java/natives-array.ss)"))
 ;; The interop entry points (host-new, host-static-call / -ref, static-member)
 ;; and the shims behind them are host-statics.ss.
 (degrade-core-vars! '("make-proxy") "there are no JVM class shims on this target")

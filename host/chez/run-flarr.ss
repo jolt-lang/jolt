@@ -1,6 +1,6 @@
 ;; run-flarr.ss — (aget ^doubles a i) reads the array's backing flvector unboxed
 ;; and typed :double, so surrounding arithmetic unboxes to fl+. A PROVEN-:long (or
-;; fixnum-literal) index is emitted INLINE — (flvector-ref (jolt-fl-backing a 'double #f) i) —
+;; fixnum-literal) index is emitted INLINE — (flvector-ref (jolt-fl-backing a 'double 'load) i) —
 ;; so the value stays unboxed across the procedure boundary; an unproven index
 ;; keeps the (jolt-flaget a i) call, which owns the fixnum?/na-idx coercion. aset
 ;; mirrors it: a proven index AND a :double value inline (flvector-set! ... v),
@@ -242,10 +242,10 @@
 (set-optimize! #t)
 (set-direct-link-flag! #t)
 (let ((e (emit-opt "(def _ (fn [n i] (let [^longs a (let [b (long-array n)] (aset b 0 1) b)] (aget a i))))")))
-  (gate-check "(9) ^longs local over a let init, flattened: still jolt-vaget" (gate-sub? e "(jolt-vaget a i)") #t)
+  (gate-check "(9) ^longs local over a let init, flattened: still jolt-vaget" (gate-sub? e "(jolt-vaget a i 'long)") #t)
   (gate-check "(9) ...and no jolt-nth" (gate-sub? e "jolt-nth") #f))
 (let ((e (emit-opt "(def _ (fn [n i] (let [^objects a (let [b (object-array n)] b)] (fn [] (aget a i)))))")))
-  (gate-check "(9a) ^objects local captured by a closure, flattened: jolt-vaget" (gate-sub? e "(jolt-vaget a i)") #t))
+  (gate-check "(9a) ^objects local captured by a closure, flattened: jolt-vaget" (gate-sub? e "(jolt-vaget a i 'object)") #t))
 (let ((e (emit-opt "(def _ (fn [n ^long i] (let [^doubles a (let [b (double-array n)] b)] (+ 1.0 (aget a i)))))")))
   (gate-check "(9b) ^doubles local over a let init, flattened: unboxed read" (gate-sub? e "flvector-ref") #t))
 ;; A spliced callee takes its array params through the same carrier: the
@@ -277,11 +277,11 @@
 (let ((e (emit-num "(def _ (fn [^long n ^long i] (let [a (float-array n)] (aget a i))))")))
   (gate-check "(10a) float-array local: the flvector read" (gate-sub? e "flvector-ref") #t))
 (let ((e (emit-num "(def _ (fn [n i] (let [a (long-array n)] (aget a i))))")))
-  (gate-check "(10b) long-array local: jolt-vaget" (gate-sub? e "(jolt-vaget a i)") #t))
+  (gate-check "(10b) long-array local: jolt-vaget casting to ^longs" (gate-sub? e "(jolt-vaget a i 'long)") #t))
 (let ((e (emit-num "(def _ (fn [n i] (let [a (int-array n)] (aget a i))))")))
-  (gate-check "(10c) int-array local: jolt-vaget" (gate-sub? e "(jolt-vaget a i)") #t))
+  (gate-check "(10c) int-array local: jolt-vaget casting to ^ints" (gate-sub? e "(jolt-vaget a i 'int)") #t))
 (let ((e (emit-num "(def _ (fn [n i] (let [a (object-array n)] (aget a i))))")))
-  (gate-check "(10d) object-array local: jolt-vaget" (gate-sub? e "(jolt-vaget a i)") #t))
+  (gate-check "(10d) object-array local: jolt-vaget casting to ^objects" (gate-sub? e "(jolt-vaget a i 'object)") #t))
 (let ((e (emit-num "(def _ (fn [n i v] (let [a (byte-array n)] (aset a i v))))")))
   (gate-check "(10e) byte-array local: the narrowing store" (gate-sub? e "jolt-baset") #t))
 (let ((e (emit-num "(def _ (fn [xs i] (let [a (double-array xs)] (+ 1.0 (aget a i)))))")))
