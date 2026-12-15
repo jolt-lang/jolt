@@ -120,4 +120,6 @@
   {:path "test/chez/ondemand/def_prescan.clj" :rule :inline-def :count 10
    :why "fixture: a def inside a fn interns its var before the fn runs; those defs are what it tests"}
   {:path "test/chez/ondemand/punt-macro-expand-once.clj" :rule :inline-def :count 1
-   :why "fixture: a def as a macro's argument, expanded once when the form around it punts"}]}
+   :why "fixture: a def as a macro's argument, expanded once when the form around it punts"}
+  {:path "test/chez/ondemand/recur-hidden-or-invalid.clj" :rule :loop-without-recur :count 1
+   :why "fixture: the loop's recur is behind a macro, which is the case it tests"}]}
