@@ -662,23 +662,65 @@
       ((or (string=? method-name "replaceAll") (string=? method-name "sort")) jolt-nil)
       (else (throw-jvm 'UnsupportedOperationException "")))))
 
-;; x.equals(o) for a value with no equals of its own: =, except that a
-;; defrecord's, or a map's against one, is APersistentMap.mapEquals, the entries
-;; alone. So a record equals any java.util.Map holding them, another record
-;; type's included, where = also compares the record's type.
+;; x.equals(o) for a value with no equals of its own: the JVM's equals for a
+;; Clojure collection, which is not =. Its elements are compared by Util.equals,
+;; k1 == k2 || k1.equals(k2): by identity first, then Object.equals, under which a
+;; Double equals another by bits (NaN equals NaN, 0.0 does not equal -0.0). So
+;; (.equals [x] [x]) holds for a NaN x where (= [x] [x]) does not.
+;;  - a vector, seq or list (Sequential), or a java.util list such as an
+;;    ArrayList, equals any Sequential or java.util.List with Util.equals
+;;    elements, in order (APersistentVector.doEquals, ASeq.equals,
+;;    AbstractList.equals)
+;;  - a map, a defrecord or a java.util map equals any java.util.Map with the
+;;    same keys whose values are Util.equals (APersistentMap.mapEquals,
+;;    AbstractMap.equals); a record's type is not compared, where ='s is
+;;  - a set, or a java.util set, equals any java.util.Set of its size all of
+;;    whose members it holds (APersistentSet.setEquals, AbstractSet.equals)
+;; Anything else is =.
+(define (rd-util-equals? a b) (or (eq? a b) (objects-equals? a b)))
+(define (rd-java-sequential? x)
+  (or (pvec? x) (cseq? x) (empty-list-t? x) (jolt-lazyseq? x)
+      (rd-instance-of? "clojure.lang.Sequential" x)))
+(define (rd-java-list? x)
+  (or (rd-java-sequential? x) (rd-instance-of? "java.util.List" x)))
 (define (jolt-dot-equals obj o)
-  (if (and (or (jrec-record? obj) (jrec-record? o)) (rd-java-map? obj) (rd-java-map? o))
-      (rd-map-equals? obj o)
-      (if (jolt= obj o) #t #f)))
+  (cond ((or (jrec-record? obj) (pmap? obj) (htable-sorted-map? obj)
+             (and (jhost? obj) (rd-java-map? obj)))
+         (and (rd-java-map? o) (rd-map-equals? obj o)))
+        ((or (pset? obj) (htable-sorted-set? obj) (and (jhost? obj) (rd-java-set? obj)))
+         (and (rd-java-set? o) (= (jolt-count obj) (jolt-count o))
+              (let loop ((s (jolt-seq o)))
+                (or (jolt-nil? s)
+                    (and (rd-set-has? obj (jolt-first s)) (loop (jolt-next s)))))))
+        ((or (pvec? obj) (cseq? obj) (empty-list-t? obj) (jolt-lazyseq? obj)
+             (and (jhost? obj) (rd-instance-of? "java.util.List" obj)))
+         (and (rd-java-list? o)
+              (let loop ((a (jolt-seq obj)) (b (jolt-seq o)))
+                (cond ((jolt-nil? a) (jolt-nil? b))
+                      ((jolt-nil? b) #f)
+                      (else (and (rd-util-equals? (jolt-first a) (jolt-first b))
+                                 (loop (jolt-next a) (jolt-next b))))))))
+        (else (if (jolt= obj o) #t #f))))
 (define (rd-java-map? x)
   (jolt-truthy? (instance-check (jolt-symbol #f "java.util.Map") x)))
+(define (rd-java-set? x)
+  (or (pset? x) (htable-sorted-set? x) (jolt-truthy? (instance-check (jolt-symbol #f "java.util.Set") x))))
+;; Set.contains as a persistent set answers it: Util.equiv, identity first, so a
+;; NaN member is found by itself (contains? tests = alone). A NaN is the one
+;; value = calls unequal to itself, so only a NaN probe that = missed pays the
+;; walk.
+(define (rd-set-has? set x)
+  (or (jolt-truthy? (jolt-contains? set x))
+      (and (flonum? x) (not (= x x))
+           (let loop ((s (jolt-seq set)))
+             (and (not (jolt-nil? s)) (or (eq? (jolt-first s) x) (loop (jolt-next s))))))))
 (define (rd-map-equals? m o)
   (and (= (jolt-count m) (jolt-count o))
        (let loop ((s (jolt-seq m)))
          (or (jolt-nil? s)
              (let* ((e (jolt-first s)) (k (jolt-nth e 0 jolt-nil)))
                (and (jolt-truthy? (jolt-contains? o k))
-                    (jolt=2 (jolt-nth e 1 jolt-nil) (jolt-get o k jolt-nil))
+                    (rd-util-equals? (jolt-nth e 1 jolt-nil) (jolt-get o k jolt-nil))
                     (loop (jolt-next s))))))))
 (define (record-method-dispatch-base obj method-name rest-args)
   (let ((rest (method-rest-args->list rest-args)))
@@ -1138,15 +1180,16 @@
     ((string=? name "containsKey") (dot-coll-has! obj name args dck-assoc) (list (jolt-contains? obj (car args))))
     ;; java.util.Collection.contains(o): VALUE membership (a set is O(1) via
     ;; contains?; a list/vector/seq is a linear scan — contains? on a vector tests
-    ;; an index, so it is wrong here).
+    ;; an index, so it is wrong here). Both are Util.equiv, identity first, so a
+    ;; NaN is found by itself (rd-set-has?, dot-coll-index-of).
     ;; A deftype answers it here only when it is a java.util.Collection (a record
     ;; is a Map, so it gets the miss, as on the JVM).
     ((and (string=? name "contains")
           (or (dot-coll-kind-fast obj) (rd-instance-of? "java.util.Collection" obj)))
      (dot-coll-has! obj name args dck-coll)
-     (list (if (or (pset? obj) (htable-sorted-set? obj))
-               (jolt-contains? obj (car args))
-               (if (dot-coll-index-of obj (car args) #f) #t #f))))
+     (list (cond ((pset? obj) (rd-set-has? obj (car args)))
+                 ((htable-sorted-set? obj) (jolt-contains? obj (car args)))
+                 (else (if (dot-coll-index-of obj (car args) #f) #t #f)))))
     ((string=? name "size")    (list (jolt-count obj)))
     ((string=? name "isEmpty") (list (jolt-empty? obj)))
     ;; Iterable.forEach(Consumer): every element in seq order. A map is both an
@@ -1255,11 +1298,13 @@
     ((string=? name "more")    (and (dot-coll-builtin! obj name args dck-seq) (list (jolt-rest obj))))
     ((string=? name "rseq")    (and (dot-coll-builtin! obj name args '(vec sset smap)) (list (jolt-rseq obj))))
     (else #f)))
-;; index of the first (or, last?, the last) element = x in coll's seq order, or #f
+;; index of the first (or, last?, the last) element Util.equiv to x in coll's
+;; seq order, or #f: identity first, then =, as APersistentVector.indexOf and
+;; ASeq.contains test, so a NaN is found by itself.
 (define (dot-coll-index-of coll x last?)
   (let loop ((s (jolt-seq coll)) (i 0) (found #f))
     (cond ((jolt-nil? s) found)
-          ((jolt=2 (seq-first s) x)
+          ((let ((e (seq-first s))) (or (eq? e x) (jolt=2 e x)))
            (if last? (loop (jolt-seq (seq-more s)) (fx+ i 1) i) i))
           (else (loop (jolt-seq (seq-more s)) (fx+ i 1) found)))))
 

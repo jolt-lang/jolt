@@ -377,6 +377,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **JVM interop equality follows the JVM's rules, NaN and -0.0 included** (#2281).
+  `java.util` collections (`HashMap`, `LinkedHashMap`, `ConcurrentHashMap`,
+  `HashSet`, `ArrayList`, `EnumMap` and the views) compare keys and values with
+  `Object.equals`, under which a Double equals another by its bits. So a NaN key
+  is found again, two NaNs make one `HashSet` member, and `0.0` and `-0.0` stay
+  apart. On a persistent collection, `.contains`, `.indexOf` and `.lastIndexOf`
+  check identity first (`Util.equiv`), so `(.contains [x] x)` holds for a NaN
+  `x`. `.equals` compares elements with `Util.equals`. `ArrayList.contains` and
+  `.indexOf` used to disagree about the same element. `Double/valueOf`,
+  `Double/parseDouble` and `(Double. s)` now return a new box each time, as on
+  the JVM, so two of them are never `identical?`. `=` is unchanged.
+
 - **Intermittent `invalid memory reference` in long runs** (#2266). After a
   collection, each card of old objects records the youngest generation they
   point to, so collections of younger generations know which cards to rescan.

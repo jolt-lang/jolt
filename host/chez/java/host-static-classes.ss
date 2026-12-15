@@ -435,7 +435,7 @@
                                  ((objects-equals? i (al-ref self k)) (al-remove-at! self k) #t)
                                  (else (loop (fx+ k 1))))))))
     (cons "clear" (lambda (self) (al-clear! self) jolt-nil))
-    (cons "contains" (lambda (self x) (and (memp (lambda (e) (jolt=2 e x)) (al->list self)) #t)))
+    (cons "contains" (lambda (self x) (and (memp (lambda (e) (objects-equals? x e)) (al->list self)) #t)))
     (cons "toArray" (lambda (self . args) (jcoll-to-array (al->list self) args)))
     (cons "iterator" (lambda (self) (al-iterator self)))
     (cons "listIterator" (case-lambda ((self) (al-list-iterator self 0)) ((self i) (al-list-iterator self (jnum->exact i)))))))
@@ -1017,7 +1017,7 @@
 (def-var! "clojure.core" "PrintWriter-on" jolt-print-writer-on)
 
 ;; ---- java.util.HashMap ------------------------------------------------------
-;; A mutable map keyed by jolt values (jolt-hash / jolt=2). State
+;; A mutable map keyed by jolt values (jolt-hash / Object.equals). State
 ;; #(chez-hashtable key-order modcount) — a Properties adds its defaults and
 ;; writethrough after them. Slot 2 is HashMap's modCount: a new key, a removed
 ;; key and every clear (an empty map's too) bump it; a put over an existing key
@@ -1037,7 +1037,7 @@
 ;; (replikativ/spindel#489). java.util.Hashtable asks the stored key
 ;; (e.key.equals(key)) and keeps its own table (jutil-concurrent.ss).
 (define (hm-key=? stored probe)
-  (or (eq? stored probe) (jolt=2 probe stored)))
+  (or (eq? stored probe) (objects-equals? probe stored)))
 (define (hm-tbl self) (vector-ref (jhost-state self) 0))
 ;; insertion order for iteration (seq/keySet/values/entrySet render
 ;; deterministically; the JVM's hash order is arbitrary, insertion order is the
@@ -1126,7 +1126,7 @@
               (hm-ord! self (cons k o)))))))
 ;; values compare as the map's keys do: by identity in an IdentityHashMap
 (define (hm-veq? self a b)
-  (if (eq? (hashtable-equivalence-function (hm-tbl self)) eq?) (eq? a b) (jolt=2 a b)))
+  (if (eq? (hashtable-equivalence-function (hm-tbl self)) eq?) (eq? a b) (objects-equals? a b)))
 ;; an empty table of this map's kind (weak, identity, or equality-keyed)
 (define (hm-like-table self)
   (let* ((t (hm-tbl self)) (same-key? (hashtable-equivalence-function t)))
@@ -1461,7 +1461,7 @@
                                     ;; remove(key, value): only when mapped to exactly that
                                     ((self k v)
                                      (and (hashtable-contains? (hm-tbl self) k)
-                                          (jolt=2 v (hashtable-ref (hm-tbl self) k jolt-nil))
+                                          (objects-equals? v (hashtable-ref (hm-tbl self) k jolt-nil))
                                           (begin (rm self k) #t))))))
                        rm))
       (cons "clear" (lambda (self)
@@ -1635,7 +1635,7 @@
                   (cons "containsKey" (lambda (self k) (when (jolt-nil? k) (chm-npe!)) (if (hashtable-contains? (hm-tbl self) k) #t #f)))
                   (cons "containsValue" (lambda (self v)
                                           (when (jolt-nil? v) (chm-npe!))
-                                          (if (exists (lambda (kv) (jolt=2 v (cdr kv))) (hm-pairs-ordered self)) #t #f)))
+                                          (if (exists (lambda (kv) (objects-equals? v (cdr kv))) (hm-pairs-ordered self)) #t #f)))
                   (cons "mappingCount" (lambda (self) (hashtable-size (hm-tbl self))))
                   (cons "remove" (case-lambda
                                    ((self k) (when (jolt-nil? k) (chm-npe!))
@@ -1651,7 +1651,7 @@
                                      (with-chm self
                                        (chm-await-key! self k)
                                        (if (and (hashtable-contains? (hm-tbl self) k)
-                                                (jolt=2 old (hashtable-ref (hm-tbl self) k jolt-nil)))
+                                                (objects-equals? old (hashtable-ref (hm-tbl self) k jolt-nil)))
                                            (begin (hashtable-set! (hm-tbl self) k v) #t)
                                            #f)))))
                   (cons "merge" (lambda (self k v f)
@@ -1694,7 +1694,7 @@
                                                        (let ((cur (with-chm self
                                                                     (chm-await-key! self (car kv))
                                                                     (let ((cur (hashtable-ref (hm-tbl self) (car kv) jolt-nil)))
-                                                                      (if (or (eq? cur v) (jolt=2 cur v))
+                                                                      (if (objects-equals? v cur)
                                                                           (begin (hashtable-set! (hm-tbl self) (car kv) nv) jolt-nil)
                                                                           cur)))))
                                                          (unless (jolt-nil? cur) (loop cur))))))
@@ -1973,7 +1973,7 @@
         (cons "retainAll" (lambda (self c)
                             (let ((keep (seq->list (jolt-seq c))))
                               (fold-left (lambda (ch x)
-                                           (if (exists (lambda (k) (jolt=2 k x)) keep)
+                                           (if (exists (lambda (k) (objects-equals? k x)) keep)
                                                ch
                                                (begin (hashtable-delete! (hm-tbl self) x) (hm-drop-key! self x) #t)))
                                          #f (hs->list self)))))
