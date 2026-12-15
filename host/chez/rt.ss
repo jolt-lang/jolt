@@ -3381,10 +3381,28 @@
 ;; (host-contract.ss) expand it. The prelude emits each core/stdlib defmacro as a
 ;; def-var! of its (cross-compiled) expander followed by (mark-macro! ns name).
 ;; Kept in the cell, like meta — survives a later (def name ...) that
-;; replaces the expander but keeps the same cell, matching Clojure (a defmacro IS a
-;; def whose var carries :macro).
+;; replaces the expander but keeps the same cell. The JVM's bindRoot clears it
+;; there instead, so a defn over a macro is a fn on the JVM (jolt-sn8l).
 (define (mark-macro! ns name)
-  (let ((c (jolt-var ns name))) (var-cell-macro?-set! c #t) c))
+  (let ((c (jolt-var ns name))) (var-cell-macro-flag! c #t) c))
+;; The macro flag's writer for everything that turns a var into a macro or back
+;; (mark-macro!, alter-meta! :macro, .setMacro, .bindRoot). A flip on a var that
+;; already held a value changes what a call to it compiles to, an invoke or an
+;; expansion, in every namespace that names it, and a site compiled before it
+;; holds the old answer: a Tier-0 tier-up or a specializer recompile from that
+;; site's source would expand where the site called, or call where it expanded.
+;; So such a flip moves the global resolve epoch. A defmacro's FIRST definition
+;; flips its var right after the def binds it, before any site can have named
+;; it as a fn, which is what var-redefined? (set by def-var! when a def replaces
+;; a value) tells apart; a macro turned back into a fn always held one.
+(define (var-cell-macro-flag! c on?)
+  (let ((on? (and on? #t)))
+    (unless (eq? on? (and (var-cell-macro? c) #t))
+      (var-cell-macro?-set! c on?)
+      (when (if on?
+                (var-redefined? (var-cell-ns c) (var-cell-name c))
+                (not (jolt-var-unbound? (var-cell-root c))))
+        (jolt-resolve-epoch-bump!)))))
 (define (macro-var? cell) (and cell (var-cell-macro? cell) #t))
 ;; declare / (def name) with no init: reserve the cell ONLY if absent. An
 ;; existing root is left intact — Clojure's (def x) with no init does not clobber

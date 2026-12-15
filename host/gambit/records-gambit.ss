@@ -3786,7 +3786,7 @@
        (if (pair? rest) (jolt-truthy? (car rest)) #t))
      obj)
     ((string=? method-name "setMacro")
-     (var-cell-macro?-set! obj #t)
+     (var-cell-macro-flag! obj #t)
      (var-cell-meta-set!
        obj
        (jolt-assoc
@@ -3796,7 +3796,7 @@
      jolt-nil)
     ((string=? method-name "bindRoot")
      (jolt-alter-var-root obj (lambda (_) (car rest)))
-     (var-cell-macro?-set! obj #f)
+     (var-cell-macro-flag! obj #f)
      (let ((m (rd-var-meta obj)))
        (when m
          (var-cell-meta-set!

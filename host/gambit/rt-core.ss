@@ -863,9 +863,14 @@
 ;; followed by (mark-macro! ns name). The flag is the cell's macro? FIELD —
 ;; shared ns.ss (alter-meta! :macro sync) writes it directly, so a side table
 ;; here would miss those writes. The field survives a later (def name ...) that
-;; replaces the expander but keeps the same cell, matching Clojure.
+;; replaces the expander but keeps the same cell; the JVM's bindRoot clears it
+;; there instead (jolt-sn8l).
 (define (mark-macro! ns name)
-  (let ((c (jolt-var ns name))) (var-cell-macro?-set! c #t) c))
+  (let ((c (jolt-var ns name))) (var-cell-macro-flag! c #t) c))
+;; chez rt.ss's one writer of the flag, which moves the resolve epoch when a var
+;; that held a value turns into a macro or back; Gambit has no recompile from
+;; source to protect, so here it only writes the flag
+(define (var-cell-macro-flag! c on?) (var-cell-macro?-set! c (and on? #t)))
 (define (macro-var? cell) (and cell (var-cell-macro? cell) #t))
 ;; declare / (def name) with no init: reserve the cell ONLY if absent. An
 ;; existing root is left intact — Clojure's (def x) with no init does not clobber

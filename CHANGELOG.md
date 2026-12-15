@@ -133,7 +133,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   made, so a redefinition now blocks a tier-up only when its compile would
   have to expand a macro again. A function that gets hot while another form is
   being compiled also replays its expansions now, instead of running its
-  macros a second time.
+  macros a second time. A function redefined as a macro, or a macro turned
+  back into a function with `.bindRoot`, now keeps earlier functions that call
+  it from tiering up; their tier-up used to expand where they had called it,
+  or call where they had expanded it.
 
 - **A `^doubles` or `^floats` `let` local reads its array without a check per
   access.** Its backing is bound once beside the local, as a parameter's
