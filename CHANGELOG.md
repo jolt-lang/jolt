@@ -391,7 +391,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   afterwards, because the bad car stayed in the cache. jolt now carries a Chez
   patch for both, and a gate that runs each case under Chez's heap verifier.
 
-- **`jolt.fs/path-separator` and `jolt.fs/file-separator` are strings.
+- **`jolt.fs/path-separator` and `jolt.fs/file-separator` are strings.**
   `jolt.util/import-vars` wrapped every var that wasn't a macro as a
   delegating fn, so these two babashka.fs constants came through as fns that
   threw `ClassCastException` when called. A var whose value is not a fn is now

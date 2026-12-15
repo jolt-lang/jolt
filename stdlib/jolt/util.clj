@@ -10,8 +10,9 @@
   call follows the original's bindings; the copy itself cannot be bound, so
   bind the var in `from-ns`.
 
-  Because the definitions are static and resolve the source at call time, they
-  bake into an AOT-built binary and do not depend on load order — unlike a
+  A constant's def takes the source's value when the importing namespace
+  loads; the fns and macros resolve the source at call time. The definitions
+  are static, so they bake into an AOT-built binary — unlike a
   runtime `intern` over `ns-publics`, which an AOT build cannot reproduce. This
   is the tool for putting a public face on a vendored library (see how jolt.fs
   wraps babashka.fs).
@@ -38,7 +39,8 @@
 
               ;; a dynamic var stays a delegating fn whatever it holds: the call
               ;; reads the original, so it follows the original's bindings
-              (or (:dynamic (meta v)) (fn? @v))
+              ;; and one with no root yet has no value to copy
+              (or (:dynamic (meta v)) (not (bound? v)) (fn? @v))
               (list 'clojure.core/defn sym ['& 'args] (list 'clojure.core/apply target 'args))
 
               :else
