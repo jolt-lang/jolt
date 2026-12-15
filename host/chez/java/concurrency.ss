@@ -2008,10 +2008,14 @@
 ;; release and each re-acquire run masked (see monitor-enter-masked!) up to the point
 ;; where `saved` says which state this is in, so no escape lands between the two
 ;; (test/chez/monitor-escape-test.ss). A park unwinds the wind too, and is not an exit.
+;;
+;; DEADLINE is mono-deadline's, or #f to wait for a notify however long it takes.
+;; A caller that waits again for the same condition passes the same deadline.
 (define (monitor-object-wait! m ms)
+  (monitor-wait-until! m (and ms (mono-deadline ms))))
+(define (monitor-wait-until! m deadline)
   (let* ((me (monitor-self))
          (w (box #f))
-         (deadline (and ms (mono-deadline ms)))
          (saved #f))
     (define (retake! threw?)
       (monitor-wait-exit! m saved w threw?)
@@ -4093,6 +4097,8 @@
     (when (and (null? (car q)) (pair? (cdr q)))
       (set-car! q (reverse (cdr q)))
       (set-cdr! q '()))))
+;; BlockingQueues take no nil: poll's nil means empty.
+(define (bq-null-check v) (when (jolt-nil? v) (throw-jvm (quote NullPointerException) jolt-nil)))
 ;; the elements head-first, copied out under the mutex
 (define (abq-snapshot self)
   (let ((st (jhost-state self)))
@@ -4106,6 +4112,51 @@
     (vector-set! st 4 (fx- (vector-ref st 4) 1))
     (jolt-cv-wake! (vector-ref st 2))
     v))
+;; a constructor's elements, before anything else can see the queue
+(define (abq-fill! q xs)
+  (for-each (lambda (v) (bq-null-check v) (abq-enq! (jhost-state q) v)) xs)
+  q)
+;; put V back at the head, for a drainTo whose target refused it
+(define (abq-push-front! st v)
+  (let ((q (vector-ref st 3)))
+    (set-car! q (cons v (car q)))
+    (vector-set! st 4 (fx+ (vector-ref st 4) 1))
+    (jolt-cv-wake! (vector-ref st 2))))
+;; Take out the first element that is V itself; #f when it has already gone. The
+;; members that pick by equals or a predicate choose from a snapshot and then
+;; remove this way, since user code may park and so cannot run under the mutex.
+(define (abq-remove-eq! self v)
+  (let ((st (jhost-state self)))
+    (jolt-with-mutex (vector-ref st 1)
+      (let* ((q (vector-ref st 3)) (xs (append (car q) (reverse (cdr q)))))
+        (and (memq v xs)
+             (begin
+               (set-car! q (let drop ((xs xs)) (if (eq? (car xs) v) (cdr xs) (cons (car xs) (drop (cdr xs))))))
+               (set-cdr! q '())
+               (vector-set! st 4 (fx- (vector-ref st 4) 1))
+               (jolt-cv-wake! (vector-ref st 2))
+               #t))))))
+(define (abq-remove-equal! self v)
+  (let loop ()
+    (let ((hit (memp (lambda (a) (objects-equals? v a)) (abq-snapshot self))))
+      ;; gone since the snapshot: another remover had it, so look again
+      (and hit (or (abq-remove-eq! self (car hit)) (loop))))))
+;; drainTo: one at a time, each added outside the mutex. One the target refuses
+;; goes back to the head, so it is not lost.
+(define (abq-drain! self c max)
+  (bq-null-check c)
+  (when (eq? c self) (throw-jvm (quote IllegalArgumentException) jolt-nil))
+  (let* ((st (jhost-state self)) (n (min max (vector-ref st 4))))
+    (let loop ((k 0))
+      (let ((r (and (< k n)
+                    (jolt-with-mutex (vector-ref st 1)
+                      (and (fx>? (vector-ref st 4) 0) (cons (abq-deq! st) #t))))))
+        (if r
+            (begin
+              (guard (e (#t (jolt-with-mutex (vector-ref st 1) (abq-push-front! st (car r))) (raise e)))
+                (cd-call c "add" (car r)))
+              (loop (+ k 1)))
+            k)))))
 ;; blocking take/put; timeout is the (n unit) argument list, or #f to wait
 ;; forever. take answers (v . #t) so a #f ELEMENT stays distinct from a timeout's
 ;; #f.
@@ -4136,6 +4187,7 @@
                   (timed-out? #f)
                   (else jolt-cv-again)))))))
 (define (abq-put-wait self v timeout)
+  (bq-null-check v)
   (let ((st (jhost-state self)))
     (or (abq-put-now st v)
         (jolt-cv-wait-interruptibly "BlockingQueue.put"
@@ -4146,8 +4198,18 @@
                   (timed-out? #f)
                   (else jolt-cv-again)))))))
 (for-each (lambda (nm) (register-class-ctor! nm
-            ;; (cap) / (cap fair) — fairness is accepted and ignored
-            (lambda (cap . _) (make-abq (jnum->exact cap)))))
+            ;; (cap) / (cap fair) / (cap fair coll): fairness is accepted and
+            ;; ignored; a collection that does not fit is IllegalArgumentException
+            (case-lambda
+              ((cap) (make-abq (jnum->exact cap)))
+              ((cap fair) (make-abq (jnum->exact cap)))
+              ((cap fair c)
+               (bq-null-check c)
+               (let ((q (make-abq (jnum->exact cap))) (xs (seq->list (jolt-seq c))))
+                 (abq-fill! q xs)
+                 (when (> (length xs) (vector-ref (jhost-state q) 0))
+                   (throw-jvm (quote IllegalArgumentException) jolt-nil))
+                 q)))))
           '("ArrayBlockingQueue" "java.util.concurrent.ArrayBlockingQueue"))
 ;; LinkedBlockingQueue is the same queue with a different bound: its no-arg ctor
 ;; is unbounded (Integer.MAX_VALUE capacity, which is literally what the JDK
@@ -4158,18 +4220,54 @@
 ;; ArrayBlockingQueue. The methods themselves are identical, so the tag aliases
 ;; abq's table instead of copying it (jolt#951).
 (define lbq-unbounded-capacity 2147483647)   ; Integer.MAX_VALUE, as the JDK stores it
-(define (lbq-fill! q xs) (for-each (lambda (v) (abq-enq! (jhost-state q) v)) xs) q)
+;; A blocking queue's iterator: over a snapshot, weakly consistent as the JDK's
+;; are. Its remove takes the element it last returned out of the queue through
+;; REMOVE-EQ!, by identity; one already gone is left alone.
+;; State #(queue remove-eq! remaining last has-last?).
+(define (make-bq-itr tag q xs remove-eq!) (make-jhost tag (vector q remove-eq! xs jolt-nil #f)))
+(define (bqi-left it) (vector-ref (jhost-state it) 2))
+(define (bqi-next! it)
+  (let ((st (jhost-state it)) (xs (bqi-left it)))
+    (when (null? xs) (throw-jvm (quote NoSuchElementException) jolt-nil))
+    (vector-set! st 2 (cdr xs))
+    (vector-set! st 3 (car xs))
+    (vector-set! st 4 #t)
+    (car xs)))
+(define bq-itr-methods
+  (list (cons "hasNext" (lambda (self) (pair? (bqi-left self))))
+        (cons "next" bqi-next!)
+        (cons "remove" (lambda (self)
+          (let ((st (jhost-state self)))
+            (unless (vector-ref st 4) (throw-jvm (quote IllegalStateException) jolt-nil))
+            (let ((x (vector-ref st 3)))
+              (vector-set! st 3 jolt-nil)
+              (vector-set! st 4 #f)
+              ((vector-ref st 1) (vector-ref st 0) x)
+              jolt-nil))))
+        (cons "forEachRemaining" (lambda (self f)
+          (let loop ()
+            (when (pair? (bqi-left self))
+              (jolt-fi-call f "accept" (bqi-next! self))
+              (loop)))
+          jolt-nil))))
+(define (register-bq-itr! tag class)
+  (jx-class! tag class '("java.util.Iterator"))
+  (jx-register! tag 'iter bqi-left #f #f #f)
+  (register-host-methods! tag bq-itr-methods))
+(register-bq-itr! "jx-abq-itr" "java.util.concurrent.ArrayBlockingQueue$Itr")
+(register-bq-itr! "jx-lbq-itr" "java.util.concurrent.LinkedBlockingQueue$Itr")
 (for-each (lambda (nm) (register-class-ctor! nm
             (lambda args
               (cond ((null? args) (make-abq* "lbq" lbq-unbounded-capacity))
                     ((number? (car args)) (make-abq* "lbq" (jnum->exact (car args))))
                     ;; (LinkedBlockingQueue. coll) — seeded and unbounded
-                    (else (lbq-fill! (make-abq* "lbq" lbq-unbounded-capacity)
+                    (else (abq-fill! (make-abq* "lbq" lbq-unbounded-capacity)
                                      (let ((s (jolt-seq (car args))))
                                        (if (jolt-nil? s) '() (seq->list s)))))))))
           '("LinkedBlockingQueue" "java.util.concurrent.LinkedBlockingQueue"))
 (register-host-methods! "abq"
   (list (cons "offer" (lambda (self v . args)
+          (bq-null-check v)
           (if (null? args)
               (let ((st (jhost-state self)))
                 (jolt-with-mutex (vector-ref st 1)
@@ -4209,6 +4307,7 @@
         ;; take a SNAPSHOT under the mutex — the JVM's iterators are weakly
         ;; consistent too, so a walk never sees a half-moved element.
         (cons "add" (lambda (self v)
+          (bq-null-check v)
           (let ((st (jhost-state self)))
             (jolt-with-mutex (vector-ref st 1)
               (if (fx<? (vector-ref st 4) (vector-ref st 0))
@@ -4216,7 +4315,19 @@
                   (throw-jvm (quote IllegalStateException) "Queue full"))))))
         (cons "contains" (lambda (self v)
           (and (memp (lambda (a) (objects-equals? v a)) (abq-snapshot self)) #t)))
-        (cons "iterator" (lambda (self) (make-jiterator (list->cseq (abq-snapshot self)))))
+        (cons "remove" (case-lambda
+                         ((self) (let ((st (jhost-state self)))
+                                   (jolt-with-mutex (vector-ref st 1)
+                                     (if (fx>? (vector-ref st 4) 0)
+                                         (abq-deq! st)
+                                         (throw-jvm (quote NoSuchElementException) jolt-nil)))))
+                         ((self v) (abq-remove-equal! self v))))
+        (cons "drainTo" (case-lambda
+                          ((self c) (abq-drain! self c lbq-unbounded-capacity))
+                          ((self c n) (abq-drain! self c (jnum->exact n)))))
+        (cons "iterator" (lambda (self)
+          (make-bq-itr (if (string=? (jhost-tag self) "abq") "jx-abq-itr" "jx-lbq-itr")
+                       self (abq-snapshot self) abq-remove-eq!)))
         (cons "toArray" (lambda (self . _) (na-to-array (list->cseq (abq-snapshot self)))))
         ;; the tag, not a literal: "lbq" shares this table and must not print as
         ;; an ArrayBlockingQueue.
@@ -4310,14 +4421,13 @@
 (define (sq-offer-now self v)
   (let ((st (jhost-state self)))
     (jolt-with-mutex (vector-ref st 0) (sq-fill-taker! st v))))
-(define (sq-null-check v) (when (jolt-nil? v) (throw-jvm (quote NullPointerException) jolt-nil)))
 (register-host-methods! "sync-queue"
   (list (cons "offer" (lambda (self v . args)
-          (sq-null-check v)
+          (bq-null-check v)
           (if (null? args) (sq-offer-now self v) (sq-put-wait self v args))))
-        (cons "put" (lambda (self v) (sq-null-check v) (sq-put-wait self v #f) jolt-nil))
+        (cons "put" (lambda (self v) (bq-null-check v) (sq-put-wait self v #f) jolt-nil))
         (cons "add" (lambda (self v)
-          (sq-null-check v)
+          (bq-null-check v)
           (or (sq-offer-now self v) (throw-jvm (quote IllegalStateException) "Queue full"))))
         (cons "take" (lambda (self) (car (sq-take-wait self #f))))
         (cons "poll" (lambda (self . args)

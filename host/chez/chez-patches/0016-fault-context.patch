@@ -6,7 +6,7 @@ diff --git a/c/schsig.c b/c/schsig.c
   */
  
 +#if defined(__linux__) && !defined(_GNU_SOURCE)
-+/* jolt (chez-patches/0016): REG_RIP in ucontext.h and dladdr in dlfcn.h */
++/* jolt (chez-patches/0016): gregs in ucontext.h and dladdr in dlfcn.h */
 +#define _GNU_SOURCE
 +#endif
  #include "system.h"
@@ -226,17 +226,12 @@ diff --git a/c/schsig.c b/c/schsig.c
 +# if defined(__linux__) && defined(__x86_64__)
 +  {
 +    ucontext_t *uc = (ucontext_t *)data;
-+#  if defined(REG_RIP)
-+    *pc = (uptr)uc->uc_mcontext.gregs[REG_RIP];
-+    *sfp = (uptr)uc->uc_mcontext.gregs[REG_R13];
-+    *cp = (uptr)uc->uc_mcontext.gregs[REG_R15];
-+#  else
-+    /* a libc that names the registers only in an enum, or not at all: the
-+       kernel's order (asm/sigcontext.h), r8..r15 at 0..7 and rip at 16 */
++    /* by number, the kernel's order (asm/sigcontext.h): r8..r15 at 0..7, rip
++       at 16. Each libc names them its own way (REG_RIP is a macro in glibc,
++       only an enum in bionic), so there is no one test for the names. */
 +    *pc = (uptr)uc->uc_mcontext.gregs[16];
 +    *sfp = (uptr)uc->uc_mcontext.gregs[5];
 +    *cp = (uptr)uc->uc_mcontext.gregs[7];
-+#  endif
 +  }
 +# elif defined(__linux__) && defined(__aarch64__)
 +  {
@@ -273,6 +268,11 @@ diff --git a/c/schsig.c b/c/schsig.c
 +  if (si->si_code == SI_USER || si->si_code == SI_QUEUE) return 1;
 +#ifdef SI_TKILL
 +  if (si->si_code == SI_TKILL) return 1;
++#endif
++#ifdef __APPLE__
++  /* Darwin fills si_code from the fault, so a sent signal has no SI_USER, only
++     the 0 (SEGV_NOOP, BUS_NOOP) of no fault at all */
++  if (si->si_code == 0) return 1;
 +#endif
 +  return 0;
 +}

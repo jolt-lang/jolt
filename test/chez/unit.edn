@@ -680,6 +680,9 @@
   ;; ...and a take on a fiber parks rather than pinning its carrier: on a one-carrier
   ;; pool, the fiber that puts runs while the one that takes waits.
   {:suite "interrupt / blocking" :expr "(let [pool (jolt.host/fiber-pool-make \"pbq-1c\" 1) q (java.util.concurrent.PriorityBlockingQueue.) out (promise)] (try (jolt.host/fiber-pool-spawn pool (fn [] (deliver out (sort [(.take q) (.take q) (.take q)])))) (Thread/sleep 50) (jolt.host/fiber-pool-spawn pool (fn [] (doseq [x [3 1 2]] (.put q x)))) (deref out 5000 :hung) (finally (jolt.host/fiber-pool-shutdown! pool))))" :expected "(1 2 3)"}
+  ;; ...and so does a comparator that waits: it runs under the queue's monitor,
+  ;; which a fiber may hold across a park, where a mutex would refuse the park.
+  {:suite "interrupt / blocking" :expr "(let [pool (jolt.host/fiber-pool-make \"pbq-cmp\" 1) go (promise) out (promise) q (java.util.concurrent.PriorityBlockingQueue. 4 (comparator (fn [a b] @go (< a b))))] (try (jolt.host/fiber-pool-spawn pool (fn [] (deliver out (try (doseq [x [3 1 2]] (.put q x)) (vec (repeatedly 3 (fn [] (.take q)))) (catch Throwable e (str e)))))) (Thread/sleep 50) (jolt.host/fiber-pool-spawn pool (fn [] (deliver go true))) (deref out 5000 :hung) (finally (jolt.host/fiber-pool-shutdown! pool))))" :expected "[1 2 3]"}
   ;; Deadlines are on the monotonic clock (System/nanoTime's), not the wall clock,
   ;; so a clock step cannot fire a wait early or hold it late (#1303). A deadline
   ;; 300ms out on that clock must not fire within 100ms — read as epoch millis it

@@ -18,6 +18,8 @@ set -u
 # A wild read is SIGSEGV on Linux; macOS raises SIGBUS for some (as
 # build-lib-smoke.sh notes), and the report names whichever arrived.
 fault='(invalid memory reference \(SIGSEGV\)|bus error \(SIGBUS\))'
+# the exit status of a process SIGBUS killed: 128 + 10 on macOS, + 7 on Linux
+case "$(uname -s)" in Darwin) bus=138 ;; *) bus=135 ;; esac
 chez="${JOLT_CHEZ:-${CHEZ:-scheme}}"
 probe=test/chez/fault-context-probe.ss
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/fault-context.XXXXXX")
@@ -37,7 +39,8 @@ total=0; fails=0
 check() { # name, grep -E pattern, file
   total=$((total + 1))
   if ! grep -Eq -- "$2" "$3"; then
-    fails=$((fails + 1)); echo "FAIL: $1 (no /$2/ in $(basename "$3"))"
+    fails=$((fails + 1)); echo "FAIL: $1 (no /$2/ in $(basename "$3"), which starts:)"
+    head -n 5 "$3" | sed 's/^/    /'
   fi
 }
 check_not() {
@@ -102,16 +105,20 @@ check "g: still counted" '^count 1$' "$tmp/frames.out"
 run frames JOLT_FAULT=abort
 check "h: report" '^jolt:   in inner\+0x' "$tmp/frames.err"
 check "h: abort noted" '^jolt: JOLT_FAULT=abort' "$tmp/frames.err"
-case "$status" in 138) status=139 ;; esac  # SIGBUS (10) on macOS
+case "$status" in "$bus") status=139 ;; esac
 check_eq "h: killed by the fault's signal" "$status" 139
 
-# i. a sent SIGSEGV (kill, raise) says so rather than naming a bogus address,
+# i. a sent signal (kill, raise) says so rather than naming a bogus address,
 #    and under JOLT_FAULT=abort still ends the process: returning from the
 #    handler does not fault again as a faulting instruction does
 run sent JOLT_FAULT=abort
 check "i: sent noted" '^jolt: invalid memory reference \(SIGSEGV\) #1 sent by kill or raise' "$tmp/sent.err"
 check_not "i: no survival" '^survived$' "$tmp/sent.out"
 check_eq "i: killed by SIGSEGV" "$status" 139
+run sent JOLT_FAULT=abort FAULT_SIG=$((bus - 128))
+check "i: sent SIGBUS noted" '^jolt: bus error \(SIGBUS\) #1 sent by kill or raise' "$tmp/sent.err"
+check_not "i: no survival of SIGBUS" '^survived$' "$tmp/sent.out"
+check_eq "i: killed by SIGBUS" "$status" "$bus"
 
 # j. saving frames never corrupts the heap (Chez's verifier aborts if it does)
 run stress

@@ -314,8 +314,8 @@
 ;; -- per-fd records (persistent registration) ----------------------------------
 ;; Persistent mode keeps an fd's whole wait state on a record of its own, so a
 ;; park and a wake contend only when they are on the same fd (#2209). The record
-;; is {:lock monitor :st (volatile! {...})}, its state read and written only under
-;; :lock:
+;; is {:lock monitor :gen n :st (volatile! {...})}, its state read and written only
+;; under :lock (:gen never changes):
 ;;   :read / :write  a slot: {:waiters [fiber ...] :edges n :seen {fiber n}}
 ;;   :cancelled?     closing: every wait on the fd returns at once
 ;;   :threads        thread waiters' wake handles (wait-thread)
@@ -342,6 +342,11 @@
    :st (volatile! {:read nil :write nil :cancelled? false :threads #{} :registered #{}})})
 
 (defn- rec-of [fd] (get @fd-recs fd))
+
+;; the record an event of generation GEN was registered for, or nil once forgotten
+(defn- rec-of-event [fd gen]
+  (let [rec (rec-of fd)]
+    (when (and rec (== gen (:gen rec))) rec)))
 
 (defn- rec-for! [fd]
   (or (rec-of fd)
@@ -408,7 +413,7 @@
 ;; nothing to count the edge on.
 (defn- process-events-persistent! [evs]
   (reduce (fn [woken [fd filt gen]]
-            (if-let [rec (let [rec (rec-of fd)] (when (and rec (== gen (:gen rec))) rec))]
+            (if-let [rec (rec-of-event fd gen)]
               (locking (:lock rec)
                 (let [st @(:st rec)
                       ws (get-in st [filt :waiters])]

@@ -191,7 +191,7 @@
   (lambda (p) (vector (pq-cmp-obj p) (pq-list p)))
   (lambda (cmp) (make-jx-pq cmp 1))
   (lambda (p items) (pq-fill! p items)))
-;; a PriorityBlockingQueue the same way, with a fresh mutex and condition
+;; a PriorityBlockingQueue the same way, with a fresh monitor
 (register-image-codec! "java.util.concurrent.PriorityBlockingQueue" '("jx-pbq")
   (lambda (p) (vector (pq-cmp-obj p) (pbq-snapshot p)))
   (lambda (cmp) (make-jx-pbq cmp 1))
@@ -222,7 +222,7 @@
   "it is a view of another collection, which the image would have to share; write the collection itself")
 (register-image-refusal!
   '("jx-vector-itr" "jx-vector-enum" "jx-enum-iterator" "jx-reverse-list-itr" "jx-hashtable-enumerator"
-    "jx-pq-itr" "jx-clq-itr" "jx-cld-itr" "jx-cld-desc-itr" "jx-cow-itr" "jx-cow-sublist-itr"
+    "jx-pq-itr" "jx-pbq-itr" "jx-abq-itr" "jx-lbq-itr" "jx-clq-itr" "jx-cld-itr" "jx-cld-desc-itr" "jx-cow-itr" "jx-cow-sublist-itr"
     "jx-cslm-entry-itr" "jx-cslm-key-itr" "jx-cslm-value-itr" "jx-cslm-sub-entry-itr" "jx-cslm-sub-key-itr"
     "jx-cslm-dsub-entry-itr" "jx-cslm-dsub-key-itr" "jx-cslm-sub-value-itr"
     "jx-hm-key-itr" "jx-hm-value-itr" "jx-hm-entry-itr")
