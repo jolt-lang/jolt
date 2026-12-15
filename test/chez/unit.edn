@@ -1472,6 +1472,9 @@
   {:suite "embedded-value" :expr "(do (defn ev-mk [] (fn [x] (+ x 100))) (defmacro ev-d [] (ev-mk)) ((ev-d) 5))" :expected "105"}
   {:suite "embedded-value" :expr "(do (defn ev-clo [n] (fn [x] (+ x n))) (defmacro ev-e [] (ev-clo 7)) ((ev-e) 5))" :expected "12"}
   {:suite "embedded-value" :expr "(do (defmacro ev-f [] (list (quote quote) inc)) (fn? (ev-f)))" :expected "true"}
+  ;; ...and a java.util map keeps its insertion order past the size where a
+  ;; persistent map hashes (the JVM reads it back through one and loses it).
+  {:suite "embedded-value" :expr "(let [m (java.util.LinkedHashMap.)] (dotimes [i 40] (.put m (- 40 i) i)) (= (vec (keys m)) (vec (keys (eval (list (quote quote) m))))))" :expected "true"}
   ;; ...and a value nothing can rebuild reports what it is, rather than
   ;; \"Unsupported form\" at a line the user never wrote.
   {:suite "embedded-value" :expr "(do (defmacro ev-g [] (java.lang.StringBuilder.)) (try (eval (quote (ev-g))) :no-throw (catch Throwable t (boolean (re-find #\"Cannot compile this value into code\" (or (.getMessage t) \"\"))))))" :expected "true"}

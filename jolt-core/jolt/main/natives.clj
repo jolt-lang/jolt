@@ -645,7 +645,7 @@
 (defn- encode-natives [natives dynamic? base target target-pack]
   (let [plat (current-platform)]
     (vec (for [spec natives]
-           (let [static (and (not dynamic?) (static-link-spec spec plat base))
+           (let [static (when-not dynamic? (static-link-spec spec plat base))
                  static (when-not (unlinkable-optional-static? spec static target target-pack)
                           static)]
              (cond

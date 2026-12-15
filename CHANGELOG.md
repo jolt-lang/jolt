@@ -396,6 +396,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A `java.util` collection can be embedded in code** (#2240).
+  `(eval (list 'quote (java.util.ArrayList. [1 2])))` threw
+  `emit-quoted: unsupported quoted form`, and a macro or `eval` form holding one
+  unquoted threw `Cannot compile this value into code`. Both now compile to a
+  constant rebuilt through the collection's own class, as on the JVM: an equal
+  copy, not the object itself. A class with no such constructor
+  (`Arrays/asList`, an unmodifiable wrapper) is refused, as it is there.
+
+- **`jolt build --dynamic` builds with an `:optional` `:jolt/native` entry**
+  (#2224). It failed with `Don't know how to create ISeq from:
+  java.lang.Boolean`. The library stays optional at runtime.
+
 - **A long meeting a double compares as a double** (#2282). `<`, `>`, `<=`,
   `>=`, `compare`, `max` and `min` compared a long, BigInt or Ratio against a
   double exactly, so `(> 9007199254740993 9007199254740992.0)` was true and

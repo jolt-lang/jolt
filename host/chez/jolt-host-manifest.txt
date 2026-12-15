@@ -200,6 +200,9 @@ interrupt-on-sigint!
 interrupted?
 invoke-rewriter
 jar-entry-string
+java-coll-value-class
+java-coll-value-items
+java-coll-value-map?
 java-hashcode
 jolt-class-for
 jolt-version
