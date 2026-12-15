@@ -3033,6 +3033,75 @@
                              (or (not (exists stamped? (vector-ref fr 3)))
                                  (exists stamped? (vector-ref fr 2))))))
                      frames))))))
+;; The macro half of the same replay. A var keeps one cell however often it is
+;; defined, so a build's walks found the LAST expander for every use in the file,
+;; and flagged a macro a name its file still had as a fn:
+;;   (defmacro v [] 1) (defn f [] (v)) (defmacro v [] 2)
+;; built to an f answering 2, where the in-order load answers 1. So while a build
+;; runs, each defmacro logs its expander and the (file . ordinal) of every load
+;; frame it is visible from, and the walks expand with the version current at the
+;; form they are on (host-contract.ss hc-macro-root).
+;; #f outside a build, else: var cell -> its defmacros, newest first, each
+;; #(expander stamps).
+(define jolt-macro-log (make-parameter #f))
+(define (var-macro-note! c)
+  (let* ((ns (var-cell-ns c)) (nm (var-cell-name c))
+         (log (jolt-macro-log)) (sink (jolt-def-ordinal-sink))
+         (stamps (let loop ((fs (jolt-load-frames)) (inner #t))
+                   (cond ((null? fs) '())
+                         ((or inner (equal? (load-frame-ns (car fs)) ns))
+                          (cons (cons (load-frame-file (car fs)) (load-frame-ord (car fs)))
+                                (loop (cdr fs) #f)))
+                         (else (loop (cdr fs) #f))))))
+    (when log
+      (jolt-with-mutex var-table-mu
+        (hashtable-set! log c (cons (vector (var-cell-root c) stamps)
+                                    (hashtable-ref log c '())))))
+    ;; for a build that loads this file from the AOT cache
+    (when sink
+      (let ((s (assoc (vector-ref sink 0) stamps)))
+        (when s
+          (vector-set! sink 1 (cons (list ns nm (cdr s) 'macro) (vector-ref sink 1))))))))
+;; A cached load runs its defmacros outside the reader walk, so they log without
+;; FILE's ordinals; ORDS, in load order, are the ones its source load recorded for
+;; this macro. The load has only just finished, so its defmacros are the newest.
+(define (var-macro-replay! file ns name ords)
+  (let ((log (jolt-macro-log)))
+    (when log
+      (let ((c (jolt-var ns name)))
+        (jolt-with-mutex var-table-mu
+          (let loop ((es (hashtable-ref log c '())) (os (reverse ords)))
+            (when (and (pair? es) (pair? os))
+              (vector-set! (car es) 1 (cons (cons file (car os)) (vector-ref (car es) 1)))
+              (loop (cdr es) (cdr os)))))))))
+;; What C expands with at the form a build walk is on: an expander, #f where the
+;; file had not made it a macro yet, or 'live for the cell as it stands (no log,
+;; a macro this file doesn't define, or its last definition, which a later
+;; alter-var-root may have replaced).
+(define (var-macro-version c)
+  (let* ((log (jolt-macro-log)) (ord (jolt-form-ordinal))
+         (es (if (and log ord)
+                 (jolt-with-mutex var-table-mu (hashtable-ref log c '()))
+                 '())))
+    (if (null? es)
+        'live
+        (let ((newest (car es)))
+          ;; the walked file at its own ordinal, then each file that loaded it, up
+          ;; to (not including) the form that did
+          (let frame ((file (jolt-ordinal-source-file)) (ord ord)
+                      (outer (jolt-form-outer-frames)) (stamped? #f))
+            (let scan ((xs es) (stamped? stamped?))
+              (if (pair? xs)
+                  (let ((s (assoc file (vector-ref (car xs) 1))))
+                    (cond ((not s) (scan (cdr xs) stamped?))
+                          ((fx<=? (cdr s) ord)
+                           (if (eq? (car xs) newest) 'live (vector-ref (car xs) 0)))
+                          (else (scan (cdr xs) #t))))
+                  (cond ((pair? outer)
+                         (frame (vector-ref (car outer) 0) (fx- (vector-ref (car outer) 1) 1)
+                                (cdr outer) stamped?))
+                        (stamped? #f)
+                        (else 'live)))))))))
 ;; Value-position comparison references compile to the seq.ss chain singletons
 ;; (jolt-lt/gt/le/ge), not to the clojure.core var roots — the roots were later
 ;; re-bound by the checked numeric layer, so def-var! never saw these procs.
@@ -3368,7 +3437,10 @@
 ;; replaces the expander but keeps the same cell, matching Clojure (a defmacro IS a
 ;; def whose var carries :macro).
 (define (mark-macro! ns name)
-  (let ((c (jolt-var ns name))) (var-cell-macro?-set! c #t) c))
+  (let ((c (jolt-var ns name)))
+    (var-cell-macro?-set! c #t)
+    (when (or (jolt-macro-log) (jolt-def-ordinal-sink)) (var-macro-note! c))
+    c))
 (define (macro-var? cell) (and cell (var-cell-macro? cell) #t))
 ;; declare / (def name) with no init: reserve the cell ONLY if absent. An
 ;; existing root is left intact — Clojure's (def x) with no init does not clobber

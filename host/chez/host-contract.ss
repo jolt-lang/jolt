@@ -424,7 +424,13 @@
 ;; flag; form-expand-1 applies the expander to the unevaluated arg forms (the rest
 ;; of the list), and the analyzer re-analyzes the returned form.
 (define (hc-macro? ctx sym)
-  (macro-var? (hc-resolve-cell ctx sym)))
+  (let ((c (hc-resolve-cell ctx sym)))
+    (and (macro-var? c) (var-macro-version c) #t)))
+;; The expander a macro's uses take: the var's root, or during a build's walks the
+;; version current at the form being walked (rt.ss jolt-macro-log).
+(define (hc-macro-root c)
+  (let ((v (if (macro-var? c) (var-macro-version c) 'live)))
+    (if (procedure? v) v (var-cell-root c))))
 ;; Clojure parity: a macro expansion inherits the call form's source position, so
 ;; errors/traces in macro-generated code point at the macro call site. Carry it
 ;; onto the top of a LIST expansion (code) that has none of its own — merged under
@@ -704,7 +710,7 @@
          (items (seq->list nform))
          (head (car items))
          (args (cdr items))
-         (expander (var-cell-root (hc-resolve-cell ctx head)))
+         (expander (hc-macro-root (hc-resolve-cell ctx head)))
          (amp-env (if (pair? maybe-env) (car maybe-env) (jolt-hash-map))))
     ;; A macro's two implicit parameters are invisible to its caller, so an arity
     ;; error names the DECLARED count: (m 1 2) on a one-param macro is (2), not

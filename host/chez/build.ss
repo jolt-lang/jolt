@@ -3098,7 +3098,8 @@
                     (and drop-compiler? (not bld-nt?))))))
 
 (define (build-binary entry-ns out-path mode natives embed-dirs ext-roots direct-link? tree-shake? allow-dynamic library? includes)
-  (parameterize ((jolt-check-in-build #t))
+  (parameterize ((jolt-check-in-build #t)
+                 (jolt-macro-log (make-eq-hashtable)))
     (build-binary* entry-ns out-path mode natives embed-dirs ext-roots direct-link? tree-shake? allow-dynamic library? includes)))
 (define (build-binary* entry-ns out-path mode natives embed-dirs ext-roots direct-link? tree-shake? allow-dynamic library? includes)
   (ei-profile-init!)

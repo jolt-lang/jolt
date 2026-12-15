@@ -352,6 +352,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`jolt build` expands a redefined macro as `jolt run` does.** When a file
+  defined a macro more than once, a built binary used the last definition for
+  every use, including uses above it: `(defmacro v [] 1) (defn f [] (v))
+  (defmacro v [] 2)` ran with `(f)` answering 1 and built to one answering 2. A
+  fn the file later redefined as a macro was expanded as that macro, too. Each
+  use now takes the definition above it.
+
 - **A `java.lang.ref.ReferenceQueue` polled from several threads no longer
   crashes the process** (#2259). Each queue is backed by a Chez guardian, and
   taking an entry out of a guardian is not thread-safe. When two threads

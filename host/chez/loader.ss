@@ -2539,8 +2539,18 @@
 (define (aot-replay-def-ordinals! stamps)
   (let ((file (aot-loading-file)))
     (when file
-      (for-each (lambda (s) (var-def-ordinal-stamp1! file (car s) (cadr s) (caddr s)))
-                stamps))))
+      (let ((macros (make-hashtable equal-hash equal?)))   ; (ns . name) -> ordinals
+        (for-each
+          (lambda (s)
+            (if (pair? (cdddr s))          ; a defmacro's (rt.ss var-macro-note!)
+                (hashtable-update! macros (cons (car s) (cadr s))
+                                   (lambda (os) (cons (caddr s) os)) '())
+                (var-def-ordinal-stamp1! file (car s) (cadr s) (caddr s))))
+          stamps)
+        (let-values (((ks oss) (hashtable-entries macros)))
+          (vector-for-each
+            (lambda (k os) (var-macro-replay! file (car k) (cdr k) (reverse os)))
+            ks oss))))))
 
 ;; Take back the defs a cached load made (rt.ss jolt-def-capture): every var the
 ;; load defined that was not defined before it goes back to undefined, as a
