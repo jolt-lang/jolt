@@ -52,7 +52,6 @@
            (procedure? x) (htable-sorted? x) (jutil-coll-kind x)
            (not (or (number? x) (string? x) (keyword? x) (jolt-symbol? x) (pvec? x)
                     (char? x) (boolean? x)
-                    (jolt-ref? x)   ; Comparable on the JVM, not yet by instance?
                     (instance-check tm-comparable-sym x))))))
 (define tm-comparable-sym (jolt-symbol #f "java.lang.Comparable"))
 (define (tm-number-class x)

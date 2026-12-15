@@ -12,7 +12,7 @@ diff --git a/c/schsig.c b/c/schsig.c
  #include "system.h"
  #include <setjmp.h>
  #include <errno.h>
-@@ -668,6 +672,16 @@
+@@ -668,6 +672,17 @@
  
  #include <signal.h>
  #include <fcntl.h>
@@ -22,6 +22,7 @@ diff --git a/c/schsig.c b/c/schsig.c
 +#include <dlfcn.h>
 +#endif
 +#if defined(__APPLE__)
++#include <pthread.h>
 +#include <sys/ucontext.h>
 +#else
 +#include <ucontext.h>
@@ -29,7 +30,7 @@ diff --git a/c/schsig.c b/c/schsig.c
  
  static void handle_signal(INT sig, siginfo_t *si, void *data);
  static IBOOL enqueue_scheme_signal(ptr tc, INT sig);
-@@ -778,6 +792,434 @@
+@@ -778,6 +793,492 @@
      sigaction(sig, &act, (struct sigaction *)0);
  }
  
@@ -271,6 +272,55 @@ diff --git a/c/schsig.c b/c/schsig.c
 +#endif
 +}
 +
++#if defined(__APPLE__) && (defined(__aarch64__) || defined(__x86_64__))
++/* Would the access to A fault now? Makes it: a read, or a write that leaves the
++   byte as it is, on this thread, so that whatever refuses the program's access
++   refuses this one (a protection, a file's end, the thread's W^X state). The
++   nested fault comes back through jolt_fault_again_hit, at the top of the
++   handler. One thread at a time; another's fault meanwhile is taken as one. */
++static volatile int jolt_fault_again_busy, jolt_fault_again_on;
++static pthread_t jolt_fault_again_thread;
++static sigjmp_buf jolt_fault_again_jmp;
++
++static void jolt_fault_again_hit(void) {
++  if (jolt_fault_again_on && pthread_equal(jolt_fault_again_thread, pthread_self()))
++    siglongjmp(jolt_fault_again_jmp, 1);
++}
++
++static IBOOL jolt_fault_again(uptr a, IBOOL write) {
++  sigset_t both, old;
++  volatile IBOOL faults = 1;
++  if (__sync_lock_test_and_set(&jolt_fault_again_busy, 1)) return 1;
++  jolt_fault_again_thread = pthread_self();
++  sigemptyset(&both);
++  sigaddset(&both, SIGSEGV);
++  sigaddset(&both, SIGBUS);
++  pthread_sigmask(SIG_BLOCK, &both, &old);
++  if (sigsetjmp(jolt_fault_again_jmp, 0) == 0) {
++    jolt_fault_again_on = 1;
++    pthread_sigmask(SIG_UNBLOCK, &both, (sigset_t *)0);
++    /* in assembly: a compiler may drop a read it does not use, and turns an
++       atomic or with 0 into one */
++# if defined(__aarch64__)
++    if (write)
++      __asm__ volatile("1: ldxrb w9, [%0]\n stxrb w10, w9, [%0]\n cbnz w10, 1b" : : "r"(a) : "w9", "w10", "memory");
++    else
++      __asm__ volatile("ldrb w9, [%0]" : : "r"(a) : "w9", "memory");
++# else
++    if (write)
++      __asm__ volatile("lock; orb $0, (%0)" : : "r"(a) : "cc", "memory");
++    else
++      __asm__ volatile("movb (%0), %%al" : : "r"(a) : "al", "memory");
++# endif
++    faults = 0;
++  }
++  jolt_fault_again_on = 0;
++  pthread_sigmask(SIG_SETMASK, &old, (sigset_t *)0);
++  __sync_lock_release(&jolt_fault_again_busy);
++  return faults;
++}
++#endif
++
 +#if defined(__APPLE__) && defined(__aarch64__)
 +/* Can INSN, at PC, have accessed FAR? It has to be a load or store, or dc zva
 +   and its kind, whose base register is within an immediate offset of FAR. The
@@ -303,31 +353,37 @@ diff --git a/c/schsig.c b/c/schsig.c
 +     kernel. A sent signal is delivered on the way out of a system call or an
 +     interrupt, a fault's on the way out of the fault. The state can be stale,
 +     left by a page fault the kernel had already handled (and on arm64 an
-+     interrupt clears the address but not the kind), so a fault has to fit the
-+     instruction at PC as well. What is left reads as a fault: a signal from
-+     elsewhere that stops an arm64 thread at the very access whose page fault
-+     was handled, or a SIGBUS on x86_64 after one. */
-+  (void)sig;
++     interrupt clears the address but not the kind). So a fault has to fit the
++     instruction at PC as well, and then to happen again: an access whose page
++     fault was handled goes through now. Left out is an instruction fetch,
++     which is taken as a fault when its address is PC. */
 +  if (data == NULL) return 0;
 +# if defined(__aarch64__)
++  (void)sig; (void)si;
 +  {
 +    ucontext_t *uc = (ucontext_t *)data;
 +    uptr far = (uptr)uc->uc_mcontext->__es.__far;
-+    unsigned int ec = uc->uc_mcontext->__es.__esr >> 26;
++    unsigned int esr = uc->uc_mcontext->__es.__esr, ec = esr >> 26, kind = esr & 0x3f;
 +    if (ec == 0x15) return 1;                                      /* svc */
 +    if (ec == 0x20) return (far & ~(uptr)3) != (pc & ~(uptr)3);    /* instruction abort: at PC */
-+    if (ec == 0x24)                                                /* data abort: PC was fetched, so it reads */
-+      return !jolt_fault_accesses(uc, pc, *(unsigned int *)TO_VOIDP(pc), far);
-+    return 0;
++    if (ec != 0x24) return 0;
++    /* data abort. PC was fetched, so it reads */
++    if (!jolt_fault_accesses(uc, pc, *(unsigned int *)TO_VOIDP(pc), far)) return 1;
++    /* no translation, access flag or permission: what a page fault is */
++    if (kind < 0x04 || kind > 0x0f) return 0;
++    return !jolt_fault_again(far, (esr & 0x40) != 0);
 +  }
 +# else
 +  {
 +    ucontext_t *uc = (ucontext_t *)data;
-+    unsigned int trap = uc->uc_mcontext->__es.__trapno;
-+    (void)pc;
++    uptr far = (uptr)uc->uc_mcontext->__es.__faultvaddr;
++    unsigned int trap = uc->uc_mcontext->__es.__trapno, err = uc->uc_mcontext->__es.__err;
 +    if (trap >= 32) return 1;                                      /* a system call or an interrupt */
++    if (trap != 14) return 0;
 +    /* a page fault that is refused names its kind in si_code */
-+    return trap == 14 && sig == SIGSEGV && si->si_code == 0;
++    if (sig == SIGSEGV && si->si_code == 0) return 1;
++    if (err & 0x10) return far != pc;                              /* an instruction fetch */
++    return !jolt_fault_again(far, (err & 2) != 0);
 +  }
 +# endif
 +#else
@@ -348,6 +404,9 @@ diff --git a/c/schsig.c b/c/schsig.c
 +  uptr pc, sfp, cp, nth;
 +  IBOOL sent;
 +  ptr code = (ptr)0;
++#if defined(__APPLE__) && (defined(__aarch64__) || defined(__x86_64__))
++  jolt_fault_again_hit();    /* returns, unless jolt_fault_again is making this one */
++#endif
 +  nth = __sync_add_and_fetch(&fault_report_count, 1);
 +  fs->ok = 0;
 +  if (fault_report_mode == JOLT_FAULT_OFF) return 0;
@@ -464,7 +523,7 @@ diff --git a/c/schsig.c b/c/schsig.c
  static void handle_signal(INT sig, UNUSED siginfo_t *si, UNUSED void *data) {
  /* printf("handle_signal(%d) for tc %x\n", sig, UNFIX(get_thread_context())); fflush(stdout); */
    /* check for particular signals */
-@@ -817,9 +1259,13 @@
+@@ -817,9 +1318,13 @@
  #endif /* SIGBUS */
          case SIGSEGV: {
              ptr tc = get_thread_context();
@@ -478,7 +537,7 @@ diff --git a/c/schsig.c b/c/schsig.c
              else
                  S_error_reset("invalid memory reference");
              break;
-@@ -1014,6 +1460,8 @@
+@@ -1014,6 +1519,8 @@
    Sforeign_symbol("(cs)jolt_signal_relay_fd", (void *)s_jolt_signal_relay_fd);
    Sforeign_symbol("(cs)jolt_signal_relay_set", (void *)s_jolt_signal_relay_set);
    Sforeign_symbol("(cs)jolt_signal_interrupt_init", (void *)s_jolt_signal_interrupt_init);

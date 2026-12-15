@@ -3491,6 +3491,11 @@
 (define (rd-ref-method name argc)
   (cond
     ((string=? name "set") (and (fx=? argc 1) jolt-ref-set))
+    ((string=? name "compareTo")
+     (and (fx=? argc 1) rd-ref-compare-to))
+    ((string=? name "invoke") rd-ref-invoke)
+    ((or (string=? name "call") (string=? name "run"))
+     (and (fx=? argc 0) rd-ref-invoke))
     ((string=? name "alter") (and (fx=? argc 2) rd-ref-alter))
     ((string=? name "commute")
      (and (fx=? argc 2) rd-ref-commute))
@@ -3514,6 +3519,18 @@
 
 (define (rd-ref-commute r f args)
   (apply jolt-commute r f (rd-args->list args)))
+
+(define (rd-ref-invoke r . args) (apply jolt-invoke r args))
+
+(define (rd-ref-compare-to r x)
+  (cond
+    ((jolt-ref? x) (jolt-ref-compare r x))
+    ((jolt-nil? x)
+     (jolt-throw
+       (jolt-host-throwable
+         "java.lang.NullPointerException"
+         jolt-nil)))
+    (else (jolt-cast-throw x "clojure.lang.Ref"))))
 
 (define (rd-ref-touch r) (jolt-ensure r) jolt-nil)
 

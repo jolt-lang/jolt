@@ -418,6 +418,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Refs are `Comparable` and callable.** `compare`, `sort`, sorted collections
+  and `.compareTo` order refs by creation; they threw
+  `IllegalArgumentException`. A ref holding a fn can be called as one, which
+  threw `ClassCastException`. `instance?` answers true for a ref against
+  `Comparable`, `ARef`, `AReference`, `IReference`, `IMeta`, `Runnable` and
+  `Callable`, and for a var against `Settable`.
+
 - **A `ThreadPoolExecutor` over a `PriorityBlockingQueue` runs tasks in the
   queue's order.** It ran them first in, first out. The pool now uses the
   queue it was given, as the JVM does: `getQueue` answers it, a task offered
@@ -437,9 +444,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The memory fault report keeps the stack through code at the start of a heap
   segment.** A procedure that a collection had put there ended the frame walk,
   and the error lost its saved frames. On macOS a fault signal sent from another
-  process is now reported as sent, not as a fault at some address. One that
-  arrives just as the thread returns from a page fault the kernel handled can
-  still read as a fault.
+  process is now reported as sent, not as a fault at some address: the handler
+  reads what last took the thread into the kernel, and when that is ambiguous
+  makes the access again to see whether it faults.
 
 - **`jolt build` expands a redefined macro as `jolt run` does.** When a file
   defined a macro more than once, a built binary used the last definition for
