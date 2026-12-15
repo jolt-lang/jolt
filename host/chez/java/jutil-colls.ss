@@ -192,37 +192,23 @@
 (register-pr-readable-arm! jutil-equiv-coll? jutil-pr)
 
 ;; ---- rebuilding one as code ----------------------------------------------------
-;; The classes a collection embedded in code (eval of a form holding one, or a
-;; macro returning one) is rebuilt through: those with a public constructor
-;; taking a Collection or Map, the ones the JVM can embed. A view, an
+;; The shims a collection embedded in code (eval of a form holding one, or a
+;; macro returning one) is rebuilt through: those whose class has a public
+;; constructor taking a Collection or Map, the ones the JVM can embed. A view, an
 ;; Arrays/asList or an unmodifiable wrapper has no such constructor and is
 ;; refused there too. A sorted one comes back in natural order, as on the JVM.
-(define jutil-rebuild-classes
-  '(("arraylist" . "java.util.ArrayList")
-    ("linkedlist" . "java.util.LinkedList")
-    ("arraydeque" . "java.util.ArrayDeque")
-    ("jx-vector" . "java.util.Vector")
-    ("jx-priority-queue" . "java.util.PriorityQueue")
-    ("jx-clq" . "java.util.concurrent.ConcurrentLinkedQueue")
-    ("jx-cld" . "java.util.concurrent.ConcurrentLinkedDeque")
-    ("lbq" . "java.util.concurrent.LinkedBlockingQueue")
-    ("jx-cow-list" . "java.util.concurrent.CopyOnWriteArrayList")
-    ("jx-cow-set" . "java.util.concurrent.CopyOnWriteArraySet")
-    ("hashset" . "java.util.HashSet")
-    ("linkedhashset" . "java.util.LinkedHashSet")
-    ("treeset" . "java.util.TreeSet")
-    ("jx-csls" . "java.util.concurrent.ConcurrentSkipListSet")
-    ("hashmap" . "java.util.HashMap")
-    ("linkedhashmap" . "java.util.LinkedHashMap")
-    ("treemap" . "java.util.TreeMap")
-    ("jx-cslm" . "java.util.concurrent.ConcurrentSkipListMap")
-    ("jx-hashtable" . "java.util.Hashtable")
-    ("jx-weak-hashmap" . "java.util.WeakHashMap")
-    ("jx-identity-hashmap" . "java.util.IdentityHashMap")
-    ("chm" . "java.util.concurrent.ConcurrentHashMap")))
+;; Tags, not classes: naming the class of a shim that loads on first reference
+;; here would count as a use of it (tools/lazy-shims-gen.ss, rule eager-name).
+(define jutil-rebuild-tags
+  '("arraylist" "linkedlist" "arraydeque" "jx-vector" "jx-priority-queue"
+    "jx-clq" "jx-cld" "lbq" "jx-cow-list" "jx-cow-set"
+    "hashset" "linkedhashset" "treeset" "jx-csls"
+    "hashmap" "linkedhashmap" "treemap" "jx-cslm" "jx-hashtable"
+    "jx-weak-hashmap" "jx-identity-hashmap" "chm"))
 (define (jutil-rebuild-class x)
   (and (jutil-coll-kind x)
-       (let ((e (assoc (jhost-tag x) jutil-rebuild-classes))) (and e (cdr e)))))
+       (member (jhost-tag x) jutil-rebuild-tags)
+       (hashtable-ref jhost-tag->fqn (jhost-tag x) #f)))
 ;; the elements to rebuild it from, a map's entries flattened to k v k v
 (define (jutil-rebuild-items x)
   (let ((xs (jutil-coll-elems x)))
