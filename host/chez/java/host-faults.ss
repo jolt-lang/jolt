@@ -75,7 +75,9 @@
                                (string-append "Value out of range for long: " (number->string i))))))))))
 (define (fault-class c)
   (let ((r (array-index-int-refusal c)))
-    (if r (car r) (fault-class-of c))))
+    (cond (r (car r))
+          ((array-cast-miss-of c) => (lambda (miss) (array-cast-fault-class (array-cast-miss-value miss))))
+          (else (fault-class-of c)))))
 (define (fault-class-of c)
   (let* ((m (if (message-condition? c) (condition-message c) ""))
          (m (if (string? m) m ""))
@@ -120,6 +122,19 @@
                               (else #f))))
                 (and n (string-append "Index " (number->string (car irr))
                                       " out of bounds for length " (number->string n))))))))
+;; A ^doubles or ^floats binding that does not fit its hint binds as an
+;; array-cast-miss (array-hints.ss), and the flvector-ref or flvector-set! the
+;; body then makes on it is the cast failing: the exception is the one
+;; array-hints.ss words for that hint and operation.
+(define (array-cast-miss-of c)
+  (and (who-condition? c) (memq (condition-who c) '(flvector-ref flvector-set!))
+       (irritants-condition? c)
+       (let ((irr (condition-irritants c)))
+         (and (pair? irr) (array-cast-miss? (car irr)) (car irr)))))
+(define (array-cast-miss-fault-message c)
+  (let ((miss (array-cast-miss-of c)))
+    (and miss (array-cast-fault-message (array-cast-miss-value miss) (array-cast-miss-hint miss)
+                                        (if (eq? (condition-who c) 'flvector-set!) 'store 'load)))))
 ;; A read or write on a port that the OS refused: Chez raises "failed on ~s:
 ;; ~(~a~)" with the port and the errno's text, and the JDK's IOException message
 ;; is that text alone ("Invalid argument", "Is a directory"), with no port in it.
@@ -165,6 +180,7 @@
     (or (let ((r (array-index-int-refusal c))) (and r (cdr r)))
         (arity-fault-message c)
         (array-index-fault-message c)
+        (array-cast-miss-fault-message c)
         (port-errno-fault-message c)
         (unbound-variable-fault-message c)
         (condition->message-string c))))

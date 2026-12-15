@@ -300,6 +300,17 @@
 ;; nested arity's params, a catch binding) drops the name for its scope, so an
 ;; inner `a` bound to some other array never reads the outer one's vector.
 (def ^:dynamic *array-vecs* {})
+;; An array hint as the runtime takes it: the element kind it fits, spelled as
+;; an array's kind is, quoted: :doubles -> 'double, :objects -> 'object. Every
+;; hinted array access hands its hint to the runtime this way
+;; (host/chez/java/array-hints.ss), which casts to it where the body uses the
+;; array: the helpers' last argument, an inline read's jolt-fl-backing, and a
+;; hoisted backing's jolt-array-vec-of. Tier-0 spells it the same
+;; (array-hints.ss array-hint-of-akind).
+(def ^:private akind-elems
+  {:doubles "double" :floats "float" :longs "long" :ints "int" :shorts "short"
+   :bytes "byte" :chars "char" :booleans "boolean" :objects "object"})
+(defn akind-lit [akind] (str "'" (akind-elems akind)))
 ;; A deftype method's receiver, checked once (lambda.clj self-receiver): the
 ;; munged param name -> the Scheme local holding whether it is a record of the
 ;; type the method's field reads were written for. Each read of a field off it is
