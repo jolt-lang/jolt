@@ -70,8 +70,8 @@
                    (loop (+ k 1)))
             k)))))
 
-;; the iterator is the other blocking queues' (concurrency.ss make-bq-itr)
-(register-bq-itr! "jx-pbq-itr" "java.util.concurrent.PriorityBlockingQueue$Itr")
+;; what the iterator (concurrency.ss make-bq-itr, the other blocking queues' too)
+;; removes with
 (define (pbq-remove-eq! q x)
   (with-pbq q
     (let ((i (pq-index-of q x eq?)))
@@ -81,12 +81,14 @@
 (define pbq-plain
   '(("peek" 0) ("element" 0) ("remove" 0 1) ("size" 0) ("isEmpty" 0) ("clear" 0)
     ("contains" 1) ("removeIf" 1) ("removeAll" 1) ("retainAll" 1)))
-(define (pbq-locked name arities)
-  (let ((m (cdr (assoc name priority-queue-methods))))
-    (host-arity-of arities #t (lambda (self . args) (with-pbq self (apply m self args))))))
+(define (pbq-locked name+arities)
+  (let ((m (cdr (assoc (car name+arities) priority-queue-methods))))
+    (cons (car name+arities)
+          (host-arity-of (cdr name+arities) #t
+            (lambda (self . args) (with-pbq self (apply m self args)))))))
 (define priority-blocking-queue-methods
   (append
-    (map (lambda (m) (cons (car m) (pbq-locked (car m) (cdr m)))) pbq-plain)
+    (map pbq-locked pbq-plain)
     (list
       (cons "add" (lambda (self x) (pbq-offer! self x)))
       ;; offer(e, timeout, unit): the queue is never full, so it never waits
@@ -117,6 +119,7 @@
 (jx-class! "jx-pbq" "java.util.concurrent.PriorityBlockingQueue"
            '("java.util.AbstractQueue" "java.util.concurrent.BlockingQueue" "java.io.Serializable"))
 (register-host-methods! "jx-pbq" priority-blocking-queue-methods)
+(register-bq-itr! "jx-pbq-itr" "java.util.concurrent.PriorityBlockingQueue$Itr")
 ;; seq, count, reduce, str and the image see the snapshot (jutil-views.ss)
 (jx-register! "jx-pbq" 'coll pbq-snapshot (lambda (q) (pq-n q)) #f #f)
 
