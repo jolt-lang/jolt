@@ -35,6 +35,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   one var and leaves the installed stack alone.
   `Reference/reachabilityFence` keeps its argument reachable up to the call.
 
+- **Switches for hunting intermittent memory faults** (#2259, #2266). When
+  jolt hits an `invalid memory reference`, it now writes to stderr what it was
+  doing: the faulting address and pc, the thread, how many collections had
+  run, the procedure the pc is in (or the C library and symbol), and up to 40
+  Scheme frames under it. It also keeps the fault's frames, so a caught fault's
+  `.getStackTrace`, a `clojure.test` error and the uncaught-exception report
+  show the Clojure functions that were running. Before this they showed only
+  the catch, or nothing, because Chez resets the stack before it raises the
+  error. Set `JOLT_FAULT` to change this:
+  - `JOLT_FAULT=report` is the default. At most three reports are written per
+    process.
+  - `JOLT_FAULT=abort` writes the report, then lets the signal kill the
+    process, leaving a core dump to open in gdb where `ulimit -c` allows.
+  - `JOLT_FAULT=off` keeps Chez's own behaviour.
+
+  `JOLT_CHECK_HEAP=1` runs Chez's heap verifier before and after every
+  collection. It aborts at the first collection that finds a bad pointer or a
+  missing write-barrier mark, printing what it found on stdout. That catches
+  corruption at most one collection after it happens, not whenever the program
+  next trips over it. It is slow: about 9x on a small program. `JOLT_GC_POLICY=chez`
+  collects on Chez's own schedule instead of jolt's GC policy, to A/B whether a
+  fault depends on that policy. These combine with the existing switches:
+  `JOLT_GC_TRIP_BYTES` (a small value forces frequent collections),
+  `JOLT_GC_LOG=1`, `JOLT_SPECIALIZE=0` (the specializer only runs under
+  `JOLT_TRACE=0` anyway), `JOLT_TIERUP_THRESHOLD=0` and `JOLT_AOT_CACHE=0`.
+  The fault report and frames need jolt's patched Chez (chez-patches/0016). A
+  jolt built against a stock Chez behaves as before.
+
 - **`ProcessHandle.parent` and `ProcessHandle.info`.** `(.parent
   (ProcessHandle/current))` answers an `Optional` of the parent's handle, empty
   when the parent is unknown or gone, and `(.info h)` a `ProcessHandle$Info`
@@ -106,6 +134,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Hash values are unchanged.
 
 ### Performance
+
+- **A `^doubles` or `^floats` `let` local reads its array without a check per
+  access.** Its backing is bound once beside the local, as a parameter's
+  already was, and a loop over it indexes that directly. `bench/arrays` 990 →
+  865 ms. A loop summing a `let`-bound `double[]` runs 810 → 680 ms, and the
+  same loop over a `float[]` 810 → 680 ms.
 
 - **Unhinted `<`, `>`, `<=` and `>=` compare fixnums and doubles inline.** Two
   fixnums take an `fx` compare and two doubles an `fl` compare, on Chez and
@@ -207,6 +241,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Float/intBitsToFloat` 79.2 → 13.5 ns/op (~5.9x); `jolt-fressian`
   `encode-double-arr-1000` 100.4 → 30.8 µs/op (~3.3x) and
   `decode-double-arr-1000` 74.4 → 28.3 µs/op (~2.6x).
+
+- **`.compareTo` on a keyword or a symbol hits the record call-site cache.** A
+  comparator written for the JVM as `(.compareTo ^Comparable a b)` walked every
+  dispatch arm to the by-name method chain on every call. 3,000,000 calls on
+  two keywords take 94 ms, down from 626 ms (`compare` takes 65 ms), and the
+  same keyword twice is 35 ms, down from 700 ms. Results and the checkcast
+  errors are unchanged.
 
 - **UUID, `java.util.Date`, and `java.sql.Timestamp` instance methods hit the
   record call-site cache.** Registered `juuid`, `jinst`, and `jts` with
@@ -359,6 +400,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   fn the file later redefined as a macro was expanded as that macro, too. Each
   use now takes the definition above it.
 
+- **A `^doubles` read of a `float[]` (or a `^floats` read of a `double[]`)
+  throws `ClassCastException`.** Both arrays share one backing, so the read
+  answered the other array's elements. Every `^doubles`/`^floats` access now
+  checks the array's element type, as the JVM's checkcast does: parameters,
+  `let` locals, an unproven index, and the interpreter. The message names both
+  classes (`class [F cannot be cast to class [D`), also for a `long[]` or a
+  non-array read through a `let` local, which used to show Chez's accessor
+  error. A nil array is `Cannot load from double array because the array is
+  null`.
+
+- **Every array type hint casts where the array is used, as the JVM's
+  checkcast does.** `^longs`, `^ints`, `^shorts`, `^bytes`, `^chars`,
+  `^booleans` and `^objects` now check the array's element type on `aget`,
+  `aset`, `alength` and `aclone`, as `^doubles` and `^floats` already did.
+  A mismatched array used to be read or written through its real kind, so
+  `(aget ^longs (int-array 1) 0)` answered 0 and `(aset ^bytes (long-array 2)
+  0 1000)` stored 1000. Each now throws `ClassCastException` naming both
+  classes (`class [I cannot be cast to class [J`). `^objects` accepts any
+  reference array, such as `String[]` or `int[][]`, but no primitive array.
+  A nil array throws the JVM's `NullPointerException` for the operation, for
+  example `Cannot store to byte/boolean array because the array is null`.
+  Compiled code and the interpreter use one cast (`array-hints.ss`). For each
+  of the nine hints, over every array kind, a vector and nil, the results
+  match Clojure 1.12 exactly. `bench/arrays` 866 → 877 ms.
+
+- **Intermittent `invalid memory reference` in long runs** (#2266). After a
+  collection, each card of old objects records the youngest generation they
+  point to, so collections of younger generations know which cards to rescan.
+  Chez Scheme 10.4.1 under-recorded it for weak pairs and ephemerons. For a weak
+  pair whose object was promoted in place it kept the last generation instead
+  of the youngest, and for an ephemeron whose key was already reached it
+  counted only the value. A collection of the missed generation then skipped
+  the card, so the pair's car was never updated when its object moved or died,
+  and was left pointing into memory already returned to the OS. jolt's string
+  hash cache keeps its candidates in weak pairs: writ's suite faulted in
+  `string-hasheq` in about one CI job in six, and the process kept faulting
+  afterwards, because the bad car stayed in the cache. jolt now carries a Chez
+  patch for both, and a gate that runs each case under Chez's heap verifier.
+
 - **A `java.lang.ref.ReferenceQueue` polled from several threads no longer
   crashes the process** (#2259). Each queue is backed by a Chez guardian, and
   taking an entry out of a guardian is not thread-safe. When two threads
@@ -381,6 +461,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a reference: for its timeout in ms, or with no timeout or 0, until one
   arrives. It throws `InterruptedException` when the thread is interrupted
   and `IllegalArgumentException` for a negative timeout.
+
+- **A bare `deftype` has no key lookup of its own, as on the JVM.** A
+  `deftype` declaring no lookup of its own was read like a map:
+  `(:a t)` and `(get t :a)` returned the field, `(get t :a :nf)` ignored the
+  default, `contains?` was `true`, `count` counted the fields, and
+  `(get t :jolt/deftype)` returned the type's tag. Now keyword and `get`
+  return nil or the default, `contains?` throws `IllegalArgumentException`,
+  and `count` throws `UnsupportedOperationException`, unless the type
+  implements `java.util.Collection` or `Map`, which count by `size`, or
+  `Map$Entry`, which counts 2. Compiled
+  code agrees: `(:a (->T 1))` no longer folds to the constructor argument.
+  Defrecords, and deftypes that declare `valAt`, `containsKey` or `count`,
+  are unaffected.
+
+- **Redefining a `defrecord` as a `deftype` makes a type that is not a
+  record.** Whether a type was a record was kept by its name, and a
+  redefinition never cleared it: `(deftype R [a])` after `(defrecord R [a])`
+  stayed `record?` and `map?` and kept its key lookup, and instances of a
+  `deftype` became records once a `defrecord` took the name. Each definition
+  now keeps its own answer, as each is its own class on the JVM.
 
 - **`assoc` and `conj` throw on a deftype that is not a collection.** A
   `deftype` with no `assoc` or `cons` method of its own, such as one that
@@ -508,6 +608,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   surrogate pair in the array joins into its code point and a lone surrogate
   is U+FFFD, as in the other string joiners. An int array with no range is no
   constructor match, since the JDK has no such overload.
+
+- **A `^doubles` or `^floats` parameter is cast where it is read, not on
+  entry.** Calling `(defn f [^doubles a] 1)` with `nil` threw
+  `NullPointerException: string-append: nil is not a string` on entry, and with
+  any other non-array threw `ClassCastException` though the body never read it.
+  The JVM casts a hinted parameter only where the body uses it as an array, so
+  both now answer 1. A read of `nil` through the hint throws
+  `NullPointerException`, and a read of a non-array throws `ClassCastException`
+  with the JVM's message (`class java.lang.String cannot be cast to class
+  [D`), in compiled code and in the interpreter alike.
 
 - **core.async has upstream's `Channel` protocol.**
   `clojure.core.async.impl.protocols` now defines `Channel` (`close!`,

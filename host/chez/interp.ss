@@ -423,8 +423,6 @@
 (define t0-kw-double       (keyword #f "double"))
 (define t0-kw-long         (keyword #f "long"))
 (define t0-kw-float        (keyword #f "float"))
-(define t0-kw-doubles      (keyword #f "doubles"))
-(define t0-kw-floats       (keyword #f "floats"))
 (define t0-kw-num-kind     (keyword #f "num-kind"))
 (define t0-kw-div-prim     (keyword #f "div-prim"))
 (define t0-kw-fl-op        (keyword #f "fl-op"))
@@ -433,6 +431,7 @@
 (define t0-kw-fl-unbox     (keyword #f "fl-unbox"))
 (define t0-kw-fl-prim      (keyword #f "fl-prim"))
 (define t0-kw-fl-aget      (keyword #f "fl-aget"))
+(define t0-kw-akind        (keyword #f "akind"))
 (define t0-kw-fl-aset      (keyword #f "fl-aset"))
 (define t0-kw-fl-float     (keyword #f "fl-float"))
 (define t0-kw-v-aget       (keyword #f "v-aget"))
@@ -4719,34 +4718,33 @@
                    (nkind  (t0-ir-get node t0-kw-num-kind))
                    (dprim  (t0-ir-get node t0-kw-div-prim)))
                (cond
-                 ;; 1. Hint-lowered flonum/float array reads & writes
+                 ;; 1. Hint-lowered array accesses: each helper casts to the
+                 ;; node's :akind (array-hints.ss), as the compiled code does
                  ((jolt-truthy? (t0-ir-get node t0-kw-fl-aget))
                   (let* ((avec (t0-compile-args args cctx env next-slot max-box))
+                         (h (t0-akind node))
                          (wrap? (and (jolt-truthy? (t0-ir-get node t0-kw-fl-float))
                                      (not (jolt-truthy? (t0-ir-get node t0-kw-fl-unbox))))))
                     (t0-apply-proc
-                      (if wrap? (lambda (v0 v1) (make-jfloat (jolt-flaget v0 v1))) jolt-flaget)
+                      (if wrap?
+                          (lambda (a i) (make-jfloat (jolt-flaget a i h)))
+                          (lambda (a i) (jolt-flaget a i h)))
                       avec tail-site site #f #f)))
                  ((jolt-truthy? (t0-ir-get node t0-kw-fl-aset))
                   (let* ((avec (t0-compile-args args cctx env next-slot max-box))
-                         (fl? (jolt-truthy? (t0-ir-get node t0-kw-fl-float)))
-                         (wrap? (and fl? (not (jolt-truthy? (t0-ir-get node t0-kw-fl-unbox))))))
+                         (h (t0-akind node))
+                         (wrap? (and (jolt-truthy? (t0-ir-get node t0-kw-fl-float))
+                                     (not (jolt-truthy? (t0-ir-get node t0-kw-fl-unbox))))))
                     (t0-apply-proc
-                      (cond (wrap? (lambda (v0 v1 v2) (make-jfloat (jolt-flaset-float v0 v1 v2))))
-                            (fl?   jolt-flaset-float)
-                            (else  jolt-flaset))
+                      (if wrap?
+                          (lambda (a i v) (make-jfloat (jolt-flaset a i v h)))
+                          (lambda (a i v) (jolt-flaset a i v h)))
                       avec tail-site site #f #f)))
-                 ;; 2. Hint-lowered boxed/byte array helpers
-                 ((jolt-truthy? (t0-ir-get node t0-kw-v-aget))
-                  (t0-apply-proc jolt-vaget (t0-compile-args args cctx env next-slot max-box) tail-site site #f #f))
-                 ((jolt-truthy? (t0-ir-get node t0-kw-v-aset))
-                  (t0-apply-proc jolt-vaset (t0-compile-args args cctx env next-slot max-box) tail-site site #f #f))
-                 ((jolt-truthy? (t0-ir-get node t0-kw-v-alength))
-                  (t0-apply-proc jolt-valength (t0-compile-args args cctx env next-slot max-box) tail-site site #f #f))
-                 ((jolt-truthy? (t0-ir-get node t0-kw-v-aclone))
-                  (t0-apply-proc jolt-vaclone (t0-compile-args args cctx env next-slot max-box) tail-site site #f #f))
-                 ((jolt-truthy? (t0-ir-get node t0-kw-b-aset))
-                  (t0-apply-proc jolt-baset (t0-compile-args args cctx env next-slot max-box) tail-site site #f #f))
+                 ;; 2. The boxed/byte array helpers
+                 ((t0-array-call node)
+                  => (lambda (call)
+                       (t0-apply-proc call (t0-compile-args args cctx env next-slot max-box)
+                                      tail-site site #f #f)))
                  ;; 3. Math flonum / fixnum & primitive quot/rem ops
                  ((string? fl-op)
                   (let ((p (t0-fl-op-proc fl-op)))
@@ -5094,30 +5092,23 @@
                       (t0-loop (fx+ i 1))))
                   (inner-fn frame)))))))
 
-;; Validate ^doubles/^floats array-hinted params on arity entry & recur,
-;; matching backend_scheme/lambda.clj's jolt-array-vec-of binding.
-(define (t0-wrap-ahints ah-slots site body-fn)
-  (if (null? ah-slots)
-      body-fn
-      (let ((svec (list->vector ah-slots))
-            (n (length ah-slots)))
-        (if site
-            (lambda (frame)
-              (let t0-loop ((i 0))
-                (when (fx<? i n)
-                  (t0-sf-call1 site jolt-array-vec-of (vector-ref frame (vector-ref svec i)))
-                  (t0-loop (fx+ i 1))))
-              (body-fn frame))
-            (lambda (frame)
-              (let t0-loop ((i 0))
-                (when (fx<? i n)
-                  (jolt-array-vec-of (vector-ref frame (vector-ref svec i)))
-                  (t0-loop (fx+ i 1))))
-              (body-fn frame))))))
+;; The array hint a hint-lowered access casts to (jolt.passes.numeric :akind),
+;; as the runtime takes it: :longs -> 'long (array-hints.ss).
+(define (t0-akind node)
+  (array-hint-of-akind (keyword-t-name (t0-ir-get node t0-kw-akind))))
+;; The call a hint-lowered boxed/byte array access makes, over its operands,
+;; with the hint the helper casts to; #f for any other node.
+(define (t0-array-call node)
+  (let ((on? (lambda (kw) (jolt-truthy? (t0-ir-get node kw)))))
+    (cond ((on? t0-kw-v-aget)    (let ((h (t0-akind node))) (lambda (a i) (jolt-vaget a i h))))
+          ((on? t0-kw-v-aset)    (let ((h (t0-akind node))) (lambda (a i v) (jolt-vaset a i v h))))
+          ((on? t0-kw-b-aset)    (let ((h (t0-akind node))) (lambda (a i v) (jolt-baset a i v h))))
+          ((on? t0-kw-v-alength) (let ((h (t0-akind node))) (lambda (a) (jolt-valength a h))))
+          ((on? t0-kw-v-aclone)  (let ((h (t0-akind node))) (lambda (a) (jolt-vaclone a h))))
+          (else #f))))
 
 (define (t0-compile-arity arity cctx cap-env fn-name self-slot pbase once-mask once-slot single? nc once?)
   (let* ((nh-alist (t0-hints->alist (t0-ir-get arity t0-kw-nhints)))
-         (ah-alist (t0-hints->alist (t0-ir-get arity t0-kw-ahints)))
          (rn       (t0-ir-get arity t0-kw-ret-nhint))
          (params   (t0-ir-get arity t0-kw-params))
          (nf       (if (pvec? params) (pvec-count params) 0))
@@ -5125,7 +5116,7 @@
          (variadic? (string? rest-nm))
          (body-nd (t0-ir-get arity t0-kw-body))
          (body-tail? (not (or (eq? rn t0-kw-double) (eq? rn t0-kw-long))))
-         (arity-site (and (or (pair? nh-alist) (pair? ah-alist) (not body-tail?))
+         (arity-site (and (or (pair? nh-alist) (not body-tail?))
                           (t0-make-site cctx arity)))
          (trace? (t0-cctx-trace? cctx))
          (self-rec? (t0-self-recur? body-nd))
@@ -5134,7 +5125,7 @@
          (scalar-frame?
           (and single? (not variadic?) (fx=? nf 1) (fxzero? nc)
                (not self-slot) (not once?)
-               (null? nh-alist) (null? ah-alist)
+               (null? nh-alist)
                (not self-rec?)
                (let ((p0 (pvec-nth-d params 0 jolt-nil)))
                  (and (string? p0)
@@ -5207,17 +5198,6 @@
                                 (loop (fx+ i 1) (cons (cons (fx+ pbase i) (cdr pr)) acc))
                                 (loop (fx+ i 1) acc)))
                           (reverse acc)))))
-               (ah-slots
-                (if (null? ah-alist)
-                    '()
-                    (let loop ((i 0) (acc '()))
-                      (if (fx<? i nf)
-                          (let* ((pnm (pvec-nth-d params i jolt-nil))
-                                 (pr (assoc pnm ah-alist)))
-                            (if (and pr (or (eq? (cdr pr) t0-kw-doubles) (eq? (cdr pr) t0-kw-floats)))
-                                (loop (fx+ i 1) (cons (fx+ pbase i) acc))
-                                (loop (fx+ i 1) acc)))
-                          (reverse acc)))))
                ;; Run backward liveness over this arity's body. If the arity self-recurs
                ;; (a :recur targeting its own params), outer capture/self slots < pbase
                ;; read anywhere in the body stay live across iterations.
@@ -5226,8 +5206,8 @@
                               0))
                (li (make-t0-linfo #f (if self-rec? 0 once-mask) (if self-rec? #f once-slot)))
                (live-entry (t0-analyze-liveness body-nd env2 body-slot body-live li))
-               ;; Clear any unused parameter slots right on entry (after nhints/ahints
-               ;; validation, before the body runs) so ignored args never stay pinned.
+               ;; Clear any unused parameter slots right on entry (after nhints
+               ;; coercion, before the body runs) so ignored args never stay pinned.
                (param-mask (t0-slot-range-mask pbase n-params))
                (unused-params (bitwise-and param-mask (bitwise-not live-entry)))
                (prev-li (t0-cctx-linfo cctx))
@@ -5245,7 +5225,7 @@
                (need-sw? (and sw-used (unbox sw-used)))
                (_ (when need-sw? (t0-bump-max! max-box (fx+ sw-slot 1))))
                (raw-body (t0-wrap-clear-before unused-params raw-body0))
-               (body-fn (t0-wrap-ahints ah-slots arity-site raw-body))
+               (body-fn raw-body)
                ;; Entry wrapper: first-entry :nhints coercions + outer :ret-nhint coercion.
                ;; `recur` jumps to body-cell (body-fn) directly, skipping entry coercions
                ;; and keeping tail recursion O(1) stack even with :ret-nhint.

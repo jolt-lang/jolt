@@ -69,15 +69,24 @@
     :else (let [box *field-type-box*
                 inf (when box (get-in @box [ctor-key field-kw]))]
             (if inf inf :any))))
+;;
+;; A deftype's entry (no :record) types its value by tag alone: :type still
+;; drives devirtualization and instance? narrowing, but a deftype has no key
+;; lookup of its own (records.ss jrec-ref), so (:field t) is not a read of the
+;; field. Its struct type therefore carries no field types and no :shape — the
+;; back end bare-indexes a keyword lookup only through a :shape, and field-type
+;; answers :any for a key the struct does not list.
 (defn record-type-from-entry [rs ctor-key depth shapes]
-  (let [fields (get rs :fields)
-        tags (get rs :tags)
-        fmap (reduce (fn [m i]
-                       (let [fw (nth fields i)]
-                         (assoc m fw (field-type-from-tag (when tags (nth tags i))
-                                                           (dec depth) shapes ctor-key fw))))
-                     {} (range (count fields)))]
-    (assoc (mk-struct fmap) :shape (vec fields) :type (get rs :type))))
+  (if-not (get rs :record)
+    (assoc (mk-struct {}) :type (get rs :type))
+    (let [fields (get rs :fields)
+          tags (get rs :tags)
+          fmap (reduce (fn [m i]
+                         (let [fw (nth fields i)]
+                           (assoc m fw (field-type-from-tag (when tags (nth tags i))
+                                                             (dec depth) shapes ctor-key fw))))
+                       {} (range (count fields)))]
+      (assoc (mk-struct fmap) :shape (vec fields) :type (get rs :type)))))
 
 ;; a struct type carrying a defrecord/deftype :type tag
 (defn record-t? [t] (and (struct-type? t) (some? (get t :type))))

@@ -1083,8 +1083,9 @@
 ;; Chez): the count of any array-like, nil 0 as on Chez — post-prelude names it.
 (define (jolt-alength a)
   (if (jolt-nil? a) 0 (jolt-count a)))
-;; the hinted alength the numeric pass emits (natives-array.ss)
-(define (jolt-valength a) (jolt-alength a))
+;; the hinted alength the numeric pass emits (natives-array.ss), with the hint
+;; it casts to on Chez (array-hints.ss). Gambit has no arrays to cast.
+(define (jolt-valength a h) (jolt-alength a))
 ;; natives-array.ss's typed reference array, for the shared interop files that
 ;; answer one (records-interop, dot-forms, class-model). No arrays on this
 ;; target, so it is the vector those answered before.

@@ -1030,6 +1030,20 @@ else
   fails=$((fails + 1))
 fi
 
+# A memory fault's stack trace is the program's frames where it faulted, not the
+# catch's (chez-patches/0016; #2259, #2266). The fault's own report goes to
+# stderr; only the verdict line is read. A kernel without the patch skips,
+# unless JOLT_REQUIRE_LOCKFREE_CHEZ=1 says it must carry the patches (CI).
+ft_out="$($jolt run test/chez/fault-trace.clj 2>/dev/null)"
+if printf '%s' "$ft_out" | grep -q 'FAULT-TRACE OK' \
+   || { printf '%s' "$ft_out" | grep -q 'FAULT-TRACE SKIP' && [ "${JOLT_REQUIRE_LOCKFREE_CHEZ:-}" != "1" ]; }; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: fault-trace"
+  printf '%s\n' "$ft_out" | grep "^FAULT-TRACE" | sed "s/^/    /"
+  fails=$((fails + 1))
+fi
+
 # A ReferenceQueue polled from four threads while its referents are collected
 # hands out every reference exactly once (#2259): its guardian is drained under
 # the queue's lock, where two unlocked drains could corrupt it for good.

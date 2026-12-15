@@ -7,8 +7,9 @@
 ;; native struct: construction allocates one heap object, and a field read is a
 ;; direct slot, not a list scan. It is map?/coll?, equal to another jrec of the
 ;; same type with equal fields (never equal to a plain map), and prints as
-;; #ns.Name{...}. (get r :jolt/deftype) returns the tag, so the overlay record?
-;; predicate works unchanged.
+;; #ns.Name{...}. (get r :jolt/deftype) on a defrecord returns the tag, so the
+;; overlay record? predicate works unchanged. Only a defrecord is a map: a bare
+;; deftype has no key lookup but the one it declares (jrec-ref).
 ;;
 ;; The deftype/defrecord + defprotocol/extend-type subsystem spans four files,
 ;; loaded in this order (rt.ss) — form order across them is load-bearing:
@@ -378,9 +379,12 @@
 (define chez-record-type-tbl (make-hashtable string-hash string=?))
 ;; The string-keyed lookup. jrec-record? answers from the per-type cache instead
 ;; (jrdesc-ifc-of), which is what derives its value; this is the one that reads the
-;; table, so nothing recurses.
+;; table, so nothing recurses. Keyed by the REGISTRY tag (jrec-rtag): a
+;; redefinition moves the flag to the retired descriptor's tag
+;; (protocols.ss retire-type-desc!), so a defrecord's old instances stay records
+;; and a deftype that takes the name over is not one.
 (define (jrec-record?-uncached x)
-  (and (jrec? x) (hashtable-ref chez-record-type-tbl (jrec-tag x) #f) #t))
+  (and (jrec? x) (hashtable-ref chez-record-type-tbl (jrec-rtag x) #f) #t))
 (define (jrec-record? x) (and (jrec? x) (vector-ref (jrdesc-ifc-of x) 3)))
 ;; every deftype/defrecord tag, and a simple-name -> tag index. An extend-protocol
 ;; in a DIFFERENT ns names the type bare (it is :import-ed), so register-method
@@ -578,10 +582,9 @@
 ;; chez-infer-map-mu while scanning the tables, so a writer holding rec-tbl-mu
 ;; can take chez-infer-map-mu without a lock-order cycle. A miss on the race just
 ;; rebuilds next call — the same work the uncached version did every call.
-;; register-record-type! and register-protocol-method bump too, though they
-;; mutate other tables: chez-type-owns-lookup? (consulted per record while
-;; building the shapes map) reads the defrecord-type and protocol-method
-;; registries, so a change there changes the materialized map.
+;; register-record-type! bumps too, though it mutates another table: the shapes
+;; map's :record flag reads the defrecord-type registry, so a change there
+;; changes the materialized map.
 (define chez-infer-map-mu (make-mutex))
 (define chez-infer-registry-gen 0)
 (define chez-record-shapes-memo #f)      ; (generation . map) or #f
@@ -652,7 +655,11 @@
 ;; materialize chez-record-shapes-tbl into "ns/->Name" -> {:fields :tags :type},
 ;; the shape record-type-from-entry consumes, plus :record true for a defrecord:
 ;; a deftype has a shape too, and what a record? or seq? on one answers depends
-;; on which it is (the passes fold both — types.clj pred-on). Built fresh; chez-record-shapes-map
+;; on which it is (the passes fold both — types.clj pred-on). :record is also
+;; what makes (:field x) a slot read to the passes: a deftype has no key lookup
+;; of its own (jrec-ref), so its struct type carries no keyword-visible fields
+;; (jolt.passes.types.records record-type-from-entry) and the (:k (->T …)) fold
+;; and the let-struct elimination skip it (jolt.passes.inline). Built fresh; chez-record-shapes-map
 ;; below serves it from the generation cache.
 (define (chez-record-shapes-map-build)
   (let ((by-name (make-hashtable string-hash string=?))
@@ -671,25 +678,18 @@
             (hashtable-set! by-name type-tag k)
             (hashtable-set! by-name (chez-shape-simple-name type-tag) k)))
         ks vs)
-      ;; A type that owns its lookup is left OUT: the passes read this map to
-      ;; decide that (:field x) is a slot read — the (:k (->T …)) fold and the
-      ;; proven-struct guard drop both do — and for such a type it is not one.
-      ;; Omitting the entry, rather than flagging it, is what keeps a consumer
-      ;; from forgetting to ask: an absent ctor-key already means "not a shape I
-      ;; know", which every reader handles (a nested field tag reads :any).
       (vector-for-each
         (lambda (k v)
           (let* ((fields (vector-ref v 0)) (tags (vector-ref v 1)) (type-tag (vector-ref v 2))
                  (owner-ns (chez-ctor-key-ns k))
                  (rtags (map (lambda (t) (chez-resolve-field-tag t by-name owner-ns)) tags)))
-            (unless (chez-type-owns-lookup? type-tag)
-              (set! out (jolt-assoc out k
-                                    (let ((m (jolt-hash-map kw-fields (apply jolt-vector fields)
-                                                            kw-tags   (apply jolt-vector rtags)
-                                                            kw-type   type-tag)))
-                                      (if (hashtable-ref chez-record-type-tbl type-tag #f)
-                                          (jolt-assoc m kw-record #t)
-                                          m)))))))
+            (set! out (jolt-assoc out k
+                                  (let ((m (jolt-hash-map kw-fields (apply jolt-vector fields)
+                                                          kw-tags   (apply jolt-vector rtags)
+                                                          kw-type   type-tag)))
+                                    (if (hashtable-ref chez-record-type-tbl type-tag #f)
+                                        (jolt-assoc m kw-record #t)
+                                        m))))))
         ks vs))
     out))
 
@@ -748,23 +748,11 @@
                 (set! chez-protocol-methods-memo (cons gen m))))
             m)))))
 
-;; A type that declares its own clojure.lang.ILookup has its fields MASKED from
-;; the get path: on the JVM a bare deftype has no key lookup but the one it
-;; declares, so its valAt answers for a field-named key too, and reading the slot
-;; first handed back whatever the slot held where valAt was there to transform it.
-;; The slot stays in the index, biased negative, because every OTHER read still
-;; wants it — .-field, the deftype macro's own field bindings, (set! (.-f x) v).
-;; Encoding the mask in the value the get path already reads is what keeps
-;; (:field r) on a defrecord at exactly the cost it had: a per-type flag
-;; consulted ahead of the index measured 1.27x on that path.
-;;
 ;; Field keys are interned keywords, so for a record of up to 8 fields an eq?
 ;; scan of the declared key vector finds the slot faster than the eq-hashtable
 ;; probe does (the vector is in slot order, so the position IS the index) —
 ;; Clojure's valAt is the same idea, a case on keyword identity. The table stays
-;; the answer for a wider record, and for the get path once any type in the
-;; process has had its fields masked (jrdesc-masked-any?, below): the mask lives
-;; only in the table.
+;; the answer for a wider record.
 (define (jrec-fkey-scan fk k)
   (let ((n (vector-length fk)))
     (let loop ((i 0))
@@ -776,8 +764,7 @@
   (let* ((d (jrec-desc r)) (fk (jrdesc-fkeys d)))
     (if (fx<=? (vector-length fk) 8)
         (jrec-fkey-scan fk k)
-        (let ((i (hashtable-ref (jrdesc-index d) k #f)))
-          (and i (if (fx<? i 0) (fx- -1 i) i))))))
+        (hashtable-ref (jrdesc-index d) k #f))))
 ;; The declared slot an interop member name K (a keyword) reads or sets, as its
 ;; keyword, or #f. The JVM compiler munges a member name before the reflector
 ;; looks, and a slot's Java field is its own munged name, so two spellings that
@@ -797,41 +784,6 @@
                 ((string=? (class-munge-name (keyword-t-name (vector-ref fkeys i))) m)
                  (vector-ref fkeys i))
                 (else (loop (fx+ i 1))))))))
-;; the slot the GET path may read — #f for a masked type, so get falls through to
-;; the valAt that type declares.
-(define (jrec-get-index r k)
-  (let* ((d (jrec-desc r)) (fk (jrdesc-fkeys d)))
-    (if (and (not jrdesc-masked-any?) (fx<=? (vector-length fk) 8))
-        (jrec-fkey-scan fk k)
-        (let ((i (hashtable-ref (jrdesc-index d) k #f)))
-          (and i (fx>=? i 0) i)))))
-;; #t when TAG answers every key through a valAt IT declares — a bare deftype
-;; implementing clojure.lang.ILookup. Such a type has no field-first lookup at
-;; all, so three things have to agree about it: the get path (which reads the
-;; masked index below), the mask itself, and the record-shapes registry the
-;; optimizing passes read. One predicate is what makes them agree — the passes
-;; used to see such a type as an ordinary record shape and fold (:field (->T …))
-;; straight to the ctor argument in a built binary, past the valAt (jolt-fpp3.1).
-;; A defrecord is never one: its generated field-first lookup stands, and the JVM
-;; will not compile one declaring another valAt.
-(define (chez-type-owns-lookup? tag)
-  (and (find-method-any-protocol tag "valAt")
-       (not (hashtable-ref chez-record-type-tbl tag #f))
-       #t))
-;; Bias every field of DESC negative. Driven by register-protocol-method the
-;; moment a non-record type registers a valAt; fkeys is walked (not the table's
-;; keys) so nothing scans a hashtable another thread may be writing.
-;; jrdesc-masked-any? turns jrec-get-index's key scan off for good, before the
-;; first mask lands: from then on the get path reads the table, where the mask is.
-(define jrdesc-masked-any? #f)
-(define (jrdesc-mask-fields! desc)
-  (set! jrdesc-masked-any? #t)
-  (let ((idx (jrdesc-index desc)))
-    (vector-for-each
-      (lambda (k)
-        (let ((i (hashtable-ref idx k #f)))
-          (when (and i (fx>=? i 0)) (hashtable-set! idx k (fx- -1 i)))))
-      (jrdesc-fkeys desc))))
 ;; a vector-copy that doesn't depend on the optional rnrs vector-copy being present.
 (define (jrec-vec-copy v)
   (let* ((n (vector-length v)) (out (make-vector n)))
@@ -869,29 +821,21 @@
            (let ((ext (jrec-ext r)))
              (and (not (jolt-nil? ext))
                   (not (eq? jrec-absent (jolt-get ext k jrec-absent))))))))
-;; The get path. A bare deftype that DECLARES clojure.lang.ILookup answers every
-;; key through its own valAt, field-named keys included: the JVM gives such a
-;; type no key lookup at all, so a declared valAt is the only lookup there is and
-;; cannot lose to a slot. Reading the slot first handed back whatever the slot
-;; held where valAt was there to transform it — typed.clojure keeps a lazy thunk
-;; in one and forces it in valAt, so (:variances tfn) came back as the raw thunk.
-;; A defrecord is unaffected (its generated field-first lookup stands; the JVM
-;; will not compile one declaring another valAt), and so is a deftype with no
-;; valAt — for both, slot 6 of the per-type cache is #f and this costs the
-;; vector-ref that cache already answers the other flags with.
-;;
-;; Which arity: the JVM's RT.get calls valAt(k) for (get x k) and valAt(k, nf)
-;; for (get x k nf), but jolt's get seam hands 2-arg get a nil default and cannot
-;; tell the two apart. A nil default picks the 2-arity when the type declares
-;; one, which is right for every (get x k) and for (:k x); only an explicit
-;; (get x k nil) reaches the 3-arity where the JVM would have called the 2-arity,
-;; and a valAt pair that answers those two differently for a nil not-found is
-;; answering the same question twice.
+;; The get path. Only a defrecord has a field-first key lookup: the JVM gives a
+;; bare deftype none, so a deftype answers every key -- a field's name, and
+;; :jolt/deftype, included -- through what it declares (a valAt, a set's get), and
+;; a key it declares nothing for is the default: (:f t) is nil, (get t :f :nf)
+;; :nf. Reading the slot first handed back whatever the slot held where valAt was
+;; there to transform it -- typed.clojure keeps a lazy thunk in one and forces it
+;; in valAt, so (:variances tfn) came back as the raw thunk -- and gave a type
+;; that declares nothing a map's reads its fields were never published through.
+;; A defrecord declaring a valAt anyway (the JVM will not compile one) keeps its
+;; fields first. The record test costs a defrecord's get one eq? (jrec-ref).
 ;;
 ;; jrec-lookup, NOT this, is the declared-slot read: it is what .-field and the
 ;; deftype macro's own field bindings go through, so a valAt body reading its
 ;; fields does not re-enter itself.
-(define (jrec-declared-valat r) (vector-ref (jrdesc-ifc-of r) 6))
+;;
 ;; Which arity: the JVM's RT.get calls valAt(k) for (get x k) and valAt(k, nf)
 ;; for (get x k nf), but jolt's get seam hands 2-arg get a nil default and cannot
 ;; tell the two apart. A nil default picks the 2-arity when the type declares one,
@@ -904,36 +848,69 @@
     (if (and m2 (jolt-nil? d))
         (jolt-invoke m2 coll k)
         (if m3 (jolt-invoke m3 coll k d) (jolt-invoke m2 coll k)))))
+;; A jrec's derived vector (records-coll.ss jrdesc-ifc-of) with that procedure's
+;; last-descriptor hit open-coded: through jrdesc-ifc-of a hit is two procedure
+;; calls (~5 ns), which the get path below would pay on every record read
+;; (#1713). The epoch is records-coll.ss jrdesc-ifc-epoch, spelled out because
+;; that syntax is defined after this file. A miss is jrdesc-ifc-of's whole path.
+(define-syntax jrdesc-ifc/i
+  (syntax-rules ()
+    ((_ x0)
+     (let* ((x x0) (l jrdesc-ifc-last))
+       (if (and (eq? (car l) (jrec-desc x))
+                (fx=? (vector-ref (cdr l) 0) (fx+ jch-graph-epoch jolt-proto-epoch)))
+           (cdr l)
+           (jrdesc-ifc-of x))))))
+;; The last descriptor jrec-ref found to be a defrecord's (slot 3 of the derived
+;; vector). A descriptor only ever becomes a record's -- register-record-type!
+;; runs after the deftype ctor made it, and a redefinition moves the flag to the
+;; old descriptor's registry tag rather than dropping it (jrec-record?-uncached)
+;; -- so a hit needs no epoch: one eq? where the derived vector's own hit
+;; is three top-level reads and an add, ~4 ns on every (get rec k). Replaced
+;; whole by a racing writer, so a reader sees one record's descriptor or another.
+;; Slot 17 also keys an unknown type's fields (an image's instance whose code is
+;; not loaded); that is not cached, since loading the code can turn it off.
+(define jrec-ref-rec-desc #f)
 (define (jrec-ref coll k d)
-  (if (eq? k jolt-deftype-kw)
-      (jrec-tag coll)
-      (let ((i (jrec-get-index coll k)))
-        (if i (jrec-field-ref coll i) (jrec-ref-slow coll k d)))))
+  (let ((desc (jrec-desc coll)))
+    (if (or (eq? desc jrec-ref-rec-desc)
+            (let ((ifc (jrdesc-ifc/i coll)))
+              (if (vector-ref ifc 3)
+                  (begin (set! jrec-ref-rec-desc desc) #t)
+                  (vector-ref ifc 17))))
+        (if (eq? k jolt-deftype-kw)
+            (jrec-tag coll)
+            (let ((i (jrec-field-index coll k)))
+              (if i (jrec-field-ref coll i) (jrec-ref-slow coll k d))))
+        (jrec-ref-slow coll k d))))
 ;; Everything the field slots did not answer: the extension map, then the type's
-;; own lookup. A masked type arrives here for its OWN field keys too, which is
-;; the point.
+;; own lookup. A deftype arrives here for every key, its own field names too,
+;; which is the point.
 (define (jrec-ref-slow coll k d)
   (let* ((ext (jrec-ext coll))
          (v (if (jolt-nil? ext) jrec-absent (jolt-get ext k jrec-absent))))
     (if (eq? v jrec-absent)
-        (cond ;; a plain defrecord (records-coll.ss jrec-plain?) declares no
-              ;; valAt and no get, so a key its fields and extension map miss
-              ;; is the default: (:missing rec) asked the type's method table
-              ;; for both by name on every call, 155 ns against the JVM's 14
-              ((jrec-plain? coll) d)
-              ((jrec-declared-valat coll)
-                => (lambda (va) (jrec-call-valat va coll k d)))
-              ;; a defrecord that declares a valAt anyway (the JVM refuses to
-              ;; compile one, but jolt has always allowed it): its fields are not
-              ;; masked, so this only answers keys they miss.
-              ((find-method-any-protocol (jrec-rtag coll) "valAt")
-                => (lambda (m) (jolt-invoke m coll k d)))
-              ;; a deftype implementing clojure.lang.IPersistentSet.get
-              ;; (get returns the element when present, else nil) — a
-              ;; membership lookup, so (get an-ordered-set k) works.
-              ((find-method-any-protocol (jrec-rtag coll) "get")
-                => (lambda (m) (let ((r (jolt-invoke m coll k))) (if (jolt-nil? r) d r))))
-              (else d))
+        (let ((ifc (jrdesc-ifc/i coll)))
+          (cond ;; a plain defrecord (records-coll.ss jrec-plain?, slot 14)
+                ;; declares no valAt and no get, so a key its fields and
+                ;; extension map miss is the default: (:missing rec) asked the
+                ;; type's method table for both by name on every call, 155 ns
+                ;; against the JVM's 14
+                ((vector-ref ifc 14) d)
+                ;; slot 6: a declared valAt, as (3-arity . 2-arity)
+                ((vector-ref ifc 6)
+                 => (lambda (va) (jrec-call-valat va coll k d)))
+                ;; a defrecord that declares a valAt anyway (the JVM refuses to
+                ;; compile one, but jolt has always allowed it): its fields come
+                ;; first (jrec-ref), so this only answers keys they miss.
+                ((find-method-any-protocol (jrec-rtag coll) "valAt")
+                 => (lambda (m) (jolt-invoke m coll k d)))
+                ;; a deftype implementing clojure.lang.IPersistentSet.get
+                ;; (get returns the element when present, else nil) — a
+                ;; membership lookup, so (get an-ordered-set k) works.
+                ((find-method-any-protocol (jrec-rtag coll) "get")
+                 => (lambda (m) (let ((r (jolt-invoke m coll k))) (if (jolt-nil? r) d r))))
+                (else d)))
         v)))
 
 ;; The declared-slot read the deftype macro binds each immutable field with, and

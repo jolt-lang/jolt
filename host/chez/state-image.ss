@@ -198,7 +198,7 @@
 ;; substitutes a ptable-less copy, one per descriptor so the instances still
 ;; share it, and the read side relinks to the live descriptor for the tag when
 ;; the type is defined with the same fields, restoring the fast path and every
-;; descriptor-identity property (field masking, jrdesc-ifc-of) along with it.
+;; descriptor-identity property (jrdesc-ifc-of) along with it.
 (define (image-desc-for-write d memo)
   (if (not (jrdesc-ptable d))
       d

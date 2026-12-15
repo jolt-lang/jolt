@@ -7,12 +7,12 @@
 ;; wrapped the branches that lower to a single Chez primitive and can never enter
 ;; a jolt fn prologue at all:
 ;;
-;;   (aget ^doubles a ^long i)  ->  (flvector-ref (jolt-array-vec a) i)
+;;   (aget ^doubles a ^long i)  ->  (flvector-ref (jolt-fl-backing a 'double 'load) i)
 ;;
 ;; became
 ;;
 ;;   (let ((_tu$ (jolt-trace-save)))
-;;     (let ((_tr$ (flvector-ref (jolt-array-vec a) i))) (jolt-trace-unwind! _tu$) _tr$))
+;;     (let ((_tr$ (flvector-ref (jolt-fl-backing a 'double 'load) i))) (jolt-trace-unwind! _tu$) _tr$))
 ;;
 ;; — two procedure calls and a let-bound flonum around one machine instruction. The
 ;; let binding was the expensive half: holding a flonum across a call forces it onto

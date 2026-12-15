@@ -76,11 +76,11 @@
          (tc (jolt-throw-cont)))
     (cond
       ((and (pair? tc) (eq? (car tc) v)) (cdr tc))
-      ((and (condition? v) (continuation-condition? v)) (condition-continuation v))
+      ((and (condition? v) (continuation-condition? v)) (jolt-condition-frames v))
       ;; a host fault the catch boundary turned into a throwable: the raise-time
       ;; continuation is on the condition it came from (java/host-faults.ss)
       ((jolt-fault-condition-of v)
-       => (lambda (c) (and (continuation-condition? c) (condition-continuation c))))
+       => (lambda (c) (and (continuation-condition? c) (jolt-condition-frames c))))
       (else #f))))
 
 ;; An anonymous fn inside a def is emitted as jfn$<ns>/<def>$<n>: (ns def n) when
