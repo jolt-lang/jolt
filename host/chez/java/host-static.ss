@@ -769,6 +769,7 @@
     ("Arrays" "copyOfRange" 3 (1 int) (2 int))
     ("Arrays" "fill" 4 (1 int) (2 int))
     ("Arrays" "mismatch" 6 (1 int) (2 int) (4 int) (5 int))
+    ("Arrays" "parallelSort" 3 (1 int) (2 int))
     ("Arrays" "sort" 3 (1 int) (2 int))
     ("Arrays" "stream" 3 (1 int) (2 int))
     ("BigDecimal" "valueOf" 1 (0 long double))

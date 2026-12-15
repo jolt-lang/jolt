@@ -4420,6 +4420,9 @@
                                    (sys-arraycopy a f out 0 (min len (- alen f)))
                                    out))))
          (cons "sort" arrays-sort)
+         ;; parallelSort has sort's overloads and result; jolt sorts on the
+         ;; calling thread, which a JVM also does below its parallel threshold.
+         (cons "parallelSort" arrays-sort)
          (cons "compare" arrays-compare)
          (cons "compareUnsigned" arrays-compare-unsigned)
          (cons "mismatch" arrays-mismatch)

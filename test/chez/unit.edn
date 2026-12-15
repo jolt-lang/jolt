@@ -1317,6 +1317,7 @@
   {:suite "javastatic / Numbers" :expr "[(clojure.lang.Numbers/add 1 1/2) (clojure.lang.Numbers/multiply 3 1/2) (clojure.lang.Numbers/add 100000000000000000000 1)]" :expected "[3/2 3/2 100000000000000000001N]"}
   {:suite "javastatic / Numbers" :expr "[(clojure.lang.Numbers/unchecked_inc Long/MAX_VALUE) (clojure.lang.Numbers/unchecked_dec Long/MIN_VALUE) (clojure.lang.Numbers/unchecked_add Long/MAX_VALUE 1) (clojure.lang.Numbers/unchecked_minus Long/MIN_VALUE 1) (clojure.lang.Numbers/unchecked_multiply Long/MAX_VALUE 2)]" :expected "[-9223372036854775808 9223372036854775807 -9223372036854775808 9223372036854775807 -2]"}
   {:suite "javastatic / Numbers" :expr "[(clojure.lang.Numbers/lt 1 2) (clojure.lang.Numbers/gt 2.0 1) (clojure.lang.Numbers/lte 2 2) (clojure.lang.Numbers/gte 3/2 1) (clojure.lang.Numbers/equiv 3 3.0) (clojure.lang.Numbers/equiv 3 4)]" :expected "[true true true true true false]"}
+  {:suite "javastatic / Numbers" :expr "[(clojure.lang.Numbers/compare 1 2) (clojure.lang.Numbers/compare 2 1) (clojure.lang.Numbers/compare 2 2) (clojure.lang.Numbers/compare 1.5 1) (clojure.lang.Numbers/compare 1/2 1) (clojure.lang.Numbers/compare ##NaN 1) (try (clojure.lang.Numbers/compare nil 1) (catch NullPointerException e :npe))]" :expected "[-1 1 0 1 -1 0 :npe]"}
   {:suite "javastatic" :expr "(pos? Long/MAX_VALUE)" :expected "true"}
   {:suite "javastatic" :expr "(String/valueOf 42)" :expected "\"42\""}
   {:suite "javastatic" :expr "(String/valueOf \"hi\")" :expected "\"hi\""}
