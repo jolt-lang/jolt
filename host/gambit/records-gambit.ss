@@ -3875,16 +3875,75 @@
        jolt-nil)
       (else (throw-jvm 'UnsupportedOperationException "")))))
 
+(define (rd-util-equals? a b)
+  (or (eq? a b) (objects-equals? a b)))
+
+(define (rd-java-sequential? x)
+  (or (pvec? x)
+      (cseq? x)
+      (empty-list-t? x)
+      (jolt-lazyseq? x)
+      (rd-instance-of? "clojure.lang.Sequential" x)))
+
+(define (rd-java-list? x)
+  (or (rd-java-sequential? x)
+      (rd-instance-of? "java.util.List" x)))
+
 (define (jolt-dot-equals obj o)
-  (if (and (or (jrec-record? obj) (jrec-record? o))
-           (rd-java-map? obj)
-           (rd-java-map? o))
-      (rd-map-equals? obj o)
-      (if (jolt= obj o) #t #f)))
+  (cond
+    ((or (jrec-record? obj)
+         (pmap? obj)
+         (htable-sorted-map? obj)
+         (and (jhost? obj) (rd-java-map? obj)))
+     (and (rd-java-map? o) (rd-map-equals? obj o)))
+    ((or (pset? obj)
+         (htable-sorted-set? obj)
+         (and (jhost? obj) (rd-java-set? obj)))
+     (and (rd-java-set? o)
+          (= (jolt-count obj) (jolt-count o))
+          (let loop ((s (jolt-seq o)))
+            (or (jolt-nil? s)
+                (and (rd-set-has? obj (jolt-first s))
+                     (loop (jolt-next s)))))))
+    ((and (pvec? obj) (pvec? o))
+     (let ((n (jolt-count obj)))
+       (and (= n (jolt-count o))
+            (let loop ((i 0))
+              (or (= i n)
+                  (and (rd-util-equals? (jolt-nth obj i) (jolt-nth o i))
+                       (loop (+ i 1))))))))
+    ((or (pvec? obj)
+         (cseq? obj)
+         (empty-list-t? obj)
+         (jolt-lazyseq? obj)
+         (and (jhost? obj) (rd-instance-of? "java.util.List" obj)))
+     (and (rd-java-list? o)
+          (let loop ((a (jolt-seq obj)) (b (jolt-seq o)))
+            (cond
+              ((jolt-nil? a) (jolt-nil? b))
+              ((jolt-nil? b) #f)
+              (else
+               (and (rd-util-equals? (jolt-first a) (jolt-first b))
+                    (loop (jolt-next a) (jolt-next b))))))))
+    (else (if (jolt= obj o) #t #f))))
 
 (define (rd-java-map? x)
   (jolt-truthy?
     (instance-check (jolt-symbol #f "java.util.Map") x)))
+
+(define (rd-java-set? x)
+  (or (pset? x)
+      (htable-sorted-set? x)
+      (jolt-truthy?
+        (instance-check (jolt-symbol #f "java.util.Set") x))))
+
+(define (rd-set-has? set x)
+  (or (jolt-truthy? (jolt-contains? set x))
+      (and (flonum? x)
+           (not (= x x))
+           (let loop ((s (jolt-seq set)))
+             (and (not (jolt-nil? s))
+                  (or (eq? (jolt-first s) x) (loop (jolt-next s))))))))
 
 (define (rd-map-equals? m o)
   (and (= (jolt-count m) (jolt-count o))
@@ -3892,7 +3951,7 @@
          (or (jolt-nil? s)
              (let* ((e (jolt-first s)) (k (jolt-nth e 0 jolt-nil)))
                (and (jolt-truthy? (jolt-contains? o k))
-                    (jolt=2
+                    (rd-util-equals?
                       (jolt-nth e 1 jolt-nil)
                       (jolt-get o k jolt-nil))
                     (loop (jolt-next s))))))))
@@ -4254,9 +4313,10 @@
               (rd-instance-of? "java.util.Collection" obj)))
      (dot-coll-has! obj name args dck-coll)
      (list
-       (if (or (pset? obj) (htable-sorted-set? obj))
-           (jolt-contains? obj (car args))
-           (if (dot-coll-index-of obj (car args) #f) #t #f))))
+       (cond
+         ((pset? obj) (rd-set-has? obj (car args)))
+         ((htable-sorted-set? obj) (jolt-contains? obj (car args)))
+         (else (if (dot-coll-index-of obj (car args) #f) #t #f)))))
     ((string=? name "size") (list (jolt-count obj)))
     ((string=? name "isEmpty") (list (jolt-empty? obj)))
     ((string=? name "forEach")
@@ -4382,7 +4442,7 @@
   (let loop ((s (jolt-seq coll)) (i 0) (found #f))
     (cond
       ((jolt-nil? s) found)
-      ((jolt=2 (seq-first s) x)
+      ((let ((e (seq-first s))) (or (eq? e x) (jolt=2 e x)))
        (if last? (loop (jolt-seq (seq-more s)) (fx+ i 1) i) i))
       (else (loop (jolt-seq (seq-more s)) (fx+ i 1) found)))))
 

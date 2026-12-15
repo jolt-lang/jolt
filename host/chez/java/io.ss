@@ -4372,8 +4372,9 @@
 ;; (Double. x) / (Double. "x"): jolt's double. The string arity is
 ;; Double.parseDouble, so it takes that grammar rather than a string->number of
 ;; its own — which read (Double. "#xff") as 255.0 and (Double. "1/2") as 0.5.
+;; A new box each time, as on the JVM (jvm-new-double, host-static-methods.ss).
 (define (double-ctor x)
-  (if (string? x) (parse-double-or-throw x) (jolt-double x)))
+  (jvm-new-double (if (string? x) (parse-double-or-throw x) (jolt-double x))))
 (register-class-ctor! "Double" double-ctor)
 (register-class-ctor! "java.lang.Double" double-ctor)
 
