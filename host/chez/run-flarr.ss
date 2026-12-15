@@ -1,6 +1,6 @@
 ;; run-flarr.ss — (aget ^doubles a i) reads the array's backing flvector unboxed
 ;; and typed :double, so surrounding arithmetic unboxes to fl+. A PROVEN-:long (or
-;; fixnum-literal) index is emitted INLINE — (flvector-ref (jolt-array-vec a) i) —
+;; fixnum-literal) index is emitted INLINE — (flvector-ref (jolt-fl-backing a 'double 'load) i) —
 ;; so the value stays unboxed across the procedure boundary; an unproven index
 ;; keeps the (jolt-flaget a i) call, which owns the fixnum?/na-idx coercion. aset
 ;; mirrors it: a proven index AND a :double value inline (flvector-set! ... v),
@@ -28,45 +28,55 @@
             ((string=? (substring s i (+ i m)) sub) (loop (+ i m) (+ c 1)))
             (else (loop (+ i 1) c))))))
 ;; A ^doubles PARAM's backing flvector is bound once at the arity's entry
-;; ((_av$N (jolt-array-vec-of a)), inside the named let so a fn-level recur
+;; ((_av$N (jolt-array-vec-of a 'double)), inside the named let so a fn-level recur
 ;; rebinds it) and every proven read/write indexes THAT — the accessor is not
-;; re-read per access. A ^doubles LET binding (row 4) keeps the accessor.
+;; re-read per access. A ^doubles or ^floats LET binding (rows 4, 4b) binds its
+;; vector the same way, right after the binding (emit-let, :akinds); an array
+;; that is no local reads through jolt-fl-backing, which tests its kind (4c).
 (let ((e (emit-num "(def _ (fn [^doubles a ^long i] (aget a i)))")))
   (gate-check "(1) aget ^doubles,^long idx -> inline flvector-ref on the hoisted vector" (gate-sub? e "(flvector-ref _av$") #t)
-  (gate-check "(1) ...the vector is bound at entry from the param" (gate-sub? e "(jolt-array-vec-of a)") #t)
-  (gate-check "(1) ...and not re-read per access" (gate-sub? e "(flvector-ref (jolt-array-vec") #f)
+  (gate-check "(1) ...the vector is bound at entry from the param" (gate-sub? e "(jolt-array-vec-of a 'double)") #t)
+  (gate-check "(1) ...and not re-read per access" (gate-sub? e "(flvector-ref (jolt-fl-backing") #f)
   (gate-check "(1) ...proven idx NOT the jolt-flaget call" (gate-sub? e "jolt-flaget") #f)
   (gate-check "(1) ...not the generic jolt-nth" (gate-sub? e "jolt-nth") #f))
 (let ((e (emit-num "(def _ (fn [^doubles a ^long i] (+ (aget a i) (aget a i))))")))
   (gate-check "(2) arithmetic over ^doubles param reads -> fl+" (gate-sub? e "fl+") #t)
   (gate-check "(2) ...reading via the hoisted vector" (gate-sub? e "(flvector-ref _av$") #t))
 ;; shadowing: a let, a loop var or a nested fn param reusing the name reads ITS
-;; array through the accessor, never the outer param's hoisted vector.
+;; array, never the outer param's hoisted vector.
 (let ((e (emit-num "(def _ (fn [^doubles a ^long i] (let [^doubles a (double-array 4)] (aget a i))))")))
-  (gate-check "(2a) a ^doubles let shadowing the param reads its own array" (gate-sub? e "(flvector-ref (jolt-array-vec a)") #t)
-  (gate-check "(2a) ...and not the hoisted vector" (gate-sub? e "(flvector-ref _av$") #f))
+  (gate-check "(2a) a ^doubles let shadowing the param gets its own hoist" (gate-count e "(jolt-array-vec-of a 'double)") 2)
+  (gate-check "(2a) ...and the one read is through a hoisted vector" (gate-count e "(flvector-ref _av$") 1))
 (let ((e (emit-num "(def _ (fn [^doubles a ^long i] (loop [^doubles a (double-array 4) j 0] (if (< j 1) (recur a (inc j)) (aget a i)))))")))
   ;; the numeric pass does not type a ^doubles LOOP var, so this read is the
   ;; generic one; the property is that it never reaches the hoisted vector.
   (gate-check "(2b) a loop var shadowing the param never reads the hoisted vector" (gate-sub? e "(flvector-ref _av$") #f))
 (let ((e (emit-num "(def _ (fn [^doubles a ^long i] ((fn [^doubles a] (aget a i)) (double-array 4))))")))
   (gate-check "(2c) a nested fn's own ^doubles param gets its own hoist" (gate-sub? e "(flvector-ref _av$") #t)
-  (gate-check "(2c) ...bound from ITS param, twice in all" (gate-count e "(jolt-array-vec-of a)") 2))
+  (gate-check "(2c) ...bound from ITS param, twice in all" (gate-count e "(jolt-array-vec-of a 'double)") 2))
 (let ((e (emit-num "(def _ (fn [a i] (aget a i)))")))
   (gate-check "(3) untyped aget stays native jolt-nth (not flaget)" (gate-sub? e "jolt-flaget") #f)
   (gate-check "(3) ...uses jolt-nth" (gate-sub? e "jolt-nth") #t))
 (let ((e (emit-num "(def _ (fn [^doubles a i] (aget a i)))")))
   (gate-check "(3b) ^doubles aget, UNTYPED idx keeps jolt-flaget call" (gate-sub? e "jolt-flaget") #t)
-  (gate-check "(3b) ...untyped idx NOT inlined to flvector-ref" (gate-sub? e "(flvector-ref (jolt-array-vec") #f))
+  (gate-check "(3b) ...untyped idx NOT inlined to flvector-ref" (gate-sub? e "(flvector-ref (jolt-fl-backing") #f))
 (let ((e (emit-num "(def _ (fn [m ^long i] (let [^doubles a (:pixels m)] (aget a i))))")))
-  (gate-check "(4) ^doubles LET-binding aget,^long idx -> inline flvector-ref" (gate-sub? e "(flvector-ref (jolt-array-vec") #t))
+  (gate-check "(4) ^doubles LET-binding aget,^long idx -> inline flvector-ref on its hoisted vector" (gate-sub? e "(flvector-ref _av$") #t)
+  (gate-check "(4) ...bound beside the local, as a double[]" (gate-sub? e "(jolt-array-vec-of a 'double)") #t)
+  (gate-check "(4) ...and not re-tested per access" (gate-sub? e "jolt-fl-backing") #f))
+(let ((e (emit-num "(def _ (fn [m ^long i] (let [^floats a (:pixels m)] (aget a i))))")))
+  (gate-check "(4b) a ^floats LET binding hoists as a float[]" (gate-sub? e "(jolt-array-vec-of a 'float)") #t))
+(let ((e (emit-num "(def _ (fn [n ^long i] (let [a (double-array n)] (aget a i))))")))
+  (gate-check "(4b) ...and so does an unhinted local a double-array init types" (gate-sub? e "(jolt-array-vec-of a 'double)") #t))
+(let ((e (emit-num "(def _ (fn [^long i] (aget (double-array 4) i)))")))
+  (gate-check "(4c) an array that is no local reads through jolt-fl-backing" (gate-sub? e "(flvector-ref (jolt-fl-backing (") #t))
 (let ((e (emit-num "(def _ (fn [m ^long i] (let [^doubles a (:pixels m)] (+ (aget a i) (aget a i)))))")))
   (gate-check "(5) arithmetic over ^doubles let read -> fl+" (gate-sub? e "fl+") #t))
 (let ((e (emit-num "(def _ (fn [^doubles a ^long i] (aset a i 7.25)))")))
   (gate-check "(5a) aset ^doubles,^long idx,double val -> inline flvector-set! on the hoisted vector" (gate-sub? e "(flvector-set! _av$") #t)
   (gate-check "(5a) ...NOT the jolt-flaset call" (gate-sub? e "jolt-flaset") #f))
 (let ((e (emit-num "(def _ (fn [m ^long i] (let [^doubles a (:pixels m)] (aset a i 7.25))))")))
-  (gate-check "(5a-let) aset on a ^doubles LET binding keeps the accessor" (gate-sub? e "(flvector-set! (jolt-array-vec") #t))
+  (gate-check "(5a-let) aset on a ^doubles LET binding writes its hoisted vector" (gate-sub? e "(flvector-set! _av$") #t))
 (let ((e (emit-num "(def _ (fn [^doubles a ^long i] (aset a i 4)))")))
   (gate-check "(5b) aset ^doubles,int val keeps jolt-flaset (exact->inexact)" (gate-sub? e "jolt-flaset") #t))
 
@@ -232,10 +242,10 @@
 (set-optimize! #t)
 (set-direct-link-flag! #t)
 (let ((e (emit-opt "(def _ (fn [n i] (let [^longs a (let [b (long-array n)] (aset b 0 1) b)] (aget a i))))")))
-  (gate-check "(9) ^longs local over a let init, flattened: still jolt-vaget" (gate-sub? e "(jolt-vaget a i)") #t)
+  (gate-check "(9) ^longs local over a let init, flattened: still jolt-vaget" (gate-sub? e "(jolt-vaget a i 'long)") #t)
   (gate-check "(9) ...and no jolt-nth" (gate-sub? e "jolt-nth") #f))
 (let ((e (emit-opt "(def _ (fn [n i] (let [^objects a (let [b (object-array n)] b)] (fn [] (aget a i)))))")))
-  (gate-check "(9a) ^objects local captured by a closure, flattened: jolt-vaget" (gate-sub? e "(jolt-vaget a i)") #t))
+  (gate-check "(9a) ^objects local captured by a closure, flattened: jolt-vaget" (gate-sub? e "(jolt-vaget a i 'object)") #t))
 (let ((e (emit-opt "(def _ (fn [n ^long i] (let [^doubles a (let [b (double-array n)] b)] (+ 1.0 (aget a i)))))")))
   (gate-check "(9b) ^doubles local over a let init, flattened: unboxed read" (gate-sub? e "flvector-ref") #t))
 ;; A spliced callee takes its array params through the same carrier: the
@@ -267,11 +277,11 @@
 (let ((e (emit-num "(def _ (fn [^long n ^long i] (let [a (float-array n)] (aget a i))))")))
   (gate-check "(10a) float-array local: the flvector read" (gate-sub? e "flvector-ref") #t))
 (let ((e (emit-num "(def _ (fn [n i] (let [a (long-array n)] (aget a i))))")))
-  (gate-check "(10b) long-array local: jolt-vaget" (gate-sub? e "(jolt-vaget a i)") #t))
+  (gate-check "(10b) long-array local: jolt-vaget casting to ^longs" (gate-sub? e "(jolt-vaget a i 'long)") #t))
 (let ((e (emit-num "(def _ (fn [n i] (let [a (int-array n)] (aget a i))))")))
-  (gate-check "(10c) int-array local: jolt-vaget" (gate-sub? e "(jolt-vaget a i)") #t))
+  (gate-check "(10c) int-array local: jolt-vaget casting to ^ints" (gate-sub? e "(jolt-vaget a i 'int)") #t))
 (let ((e (emit-num "(def _ (fn [n i] (let [a (object-array n)] (aget a i))))")))
-  (gate-check "(10d) object-array local: jolt-vaget" (gate-sub? e "(jolt-vaget a i)") #t))
+  (gate-check "(10d) object-array local: jolt-vaget casting to ^objects" (gate-sub? e "(jolt-vaget a i 'object)") #t))
 (let ((e (emit-num "(def _ (fn [n i v] (let [a (byte-array n)] (aset a i v))))")))
   (gate-check "(10e) byte-array local: the narrowing store" (gate-sub? e "jolt-baset") #t))
 (let ((e (emit-num "(def _ (fn [xs i] (let [a (double-array xs)] (+ 1.0 (aget a i)))))")))

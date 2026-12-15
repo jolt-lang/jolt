@@ -3988,6 +3988,7 @@
 (def-var! "jolt.host" "name-frame-next!" (lambda (slot) (or (jolt-name-frame-next! slot) jolt-nil)))
 (def-var! "jolt.host" "emit-line-base" (lambda () (or (jolt-emit-line-base) jolt-nil)))
 (load "host/chez/java/records-interop.ss")   ; exception hierarchy + instance-check taxonomy
+(load "host/chez/java/array-hints.ss")       ; the cast an array type hint makes
 (load "host/chez/java/host-faults.ss")       ; a raw host fault caught = a typed throwable
 
 ;; metadata: meta / with-meta over an identity-keyed

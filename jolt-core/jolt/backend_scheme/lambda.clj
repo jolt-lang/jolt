@@ -10,7 +10,7 @@
             [jolt.backend-scheme.session
              :refer [*array-vecs* *self-recs* *dbg-scope* *known-procs* *letrec-binders* *defn-self*
                      *psite-owner* *qualifying-ns* *recur-target* *self-wrap* *sentinel-catches* *site-call* *tail?*
-                     *trace-frame* *trace-self* *trace-site* *variadic-reg-suppressed?* dbg-record
+                     *trace-frame* *trace-self* *trace-site* *variadic-reg-suppressed?* akind-lit dbg-record
                      debug-locals? defer-fns? *top-level-node* *in-fn?* fresh-label seed-mint? target trace-frames?]]
             [jolt.backend-scheme.hoist :refer [*cache-cells* *const-pool* emit-with-cells-wrapping hoist-const hoist-const-per-site]]
             [jolt.backend-scheme.once :refer [*once-clears* once-last-uses]]
@@ -136,10 +136,14 @@
         ;; named let, so a fn-level recur that passes a DIFFERENT array rebinds
         ;; it — and every proven aget/aset on that param indexes it directly
         ;; (*array-vecs*). The params themselves shadow any outer hoist.
+        ;; Each hoist names the kind its hint casts to, so a float[] under
+        ;; ^doubles (or the reverse) is refused where the body reads it.
         ah (into {} (:ahints a))
-        avecs (into {} (keep (fn [o] (when (contains? #{:doubles :floats} (get ah o))
-                                       [(munge-name o) (fresh-label "_av$")]))
-                             orig))
+        ahoists (keep (fn [o] (let [k (get ah o)]
+                                (when (contains? #{:doubles :floats} k)
+                                  [(munge-name o) (fresh-label "_av$") k])))
+                      orig)
+        avecs (into {} (map (fn [[p v _]] [p v])) ahoists)
         av (merge (apply dissoc *array-vecs* (concat params (when restp [restp]))) avecs)
         ;; the body is the fn's tail position — UNLESS a ^double/^long return hint
         ;; wraps it in a coercion below, which puts the body back in non-tail.
@@ -163,7 +167,7 @@
                     body ")")
                body)
         body (if (seq avecs)
-               (str "(let (" (str/join " " (map (fn [[p v]] (str "(" v " (jolt-array-vec-of " p "))")) avecs))
+               (str "(let (" (str/join " " (map (fn [[p v k]] (str "(" v " (jolt-array-vec-of " p " " (akind-lit k) "))")) ahoists))
                     ") " body ")")
                body)
         paramlist (cond
