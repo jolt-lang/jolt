@@ -41,7 +41,7 @@
                 "chunked-seq?" "identity"}]
     ;; the array access helpers: each coerces a number or throws, and reads or
     ;; writes the backing -- nothing a jolt fn can run under
-    (into #{"jolt-throw" "jolt-flaget" "jolt-flaset" "jolt-flaset-float"
+    (into #{"jolt-throw" "jolt-flaget" "jolt-flaget-float" "jolt-flaset" "jolt-flaset-float"
             "jolt-vaget" "jolt-vaset" "jolt-baset"
             ;; native-op's Chez spellings of zero?/pos?/neg? (rt.ss jolt-zero?/i)
             "jolt-zero?/i" "jolt-pos?/i" "jolt-neg?/i"}
@@ -664,6 +664,12 @@
                    (str "(let* ((" r " " (first as) "))"
                         " ((protocol-resolve " proto " " method " " r ") " apply-args "))"))))))
 
+;; The backing flvector of the array A names, read as the kind its hint casts
+;; to (natives-array.ss jolt-fl-backing): a double[] and a float[] share a
+;; backing, so the kind is what refuses one under the other's hint.
+(defn- fl-backing [a float? store?]
+  (str "(jolt-fl-backing " a (if float? " 'float " " 'double ") (if store? "#t" "#f") ")"))
+
 ;; (aget ^doubles a i), read inline when the index is a proven long.
 (defn emit-fl-aget [node tail? arg-nodes tl ich order-args]
   (let [an (first arg-nodes)
@@ -672,10 +678,11 @@
      (fn [as]
        (let [wrap? (and (:fl-float node) (not (:fl-unbox node)))
              r (if (:fl-idx-long node)
-                 (str "(flvector-ref " (or hv (str "(jolt-array-vec " (first as) ")")) " " (second as) ")")
+                 (str "(flvector-ref " (or hv (fl-backing (first as) (:fl-float node) false)) " " (second as) ")")
                  ;; a call, sited like any other: in tail position its frame
                  ;; is gone, and a bad index faults inside the helper
-                 (emit-call (and tail? (not wrap?)) "jolt-flaget" as tl ich))]
+                 (emit-call (and tail? (not wrap?)) (if (:fl-float node) "jolt-flaget-float" "jolt-flaget")
+                            as tl ich))]
          (if wrap? (str "(make-jfloat " r ")") r))))))
 
 ;; (aset ^doubles a i v), written inline when the index is a proven long.
@@ -689,7 +696,7 @@
              r (if (and (:fl-idx-long node) (:fl-val-double node))
                  (let [v (fresh-label "_v$")]
                    (str "(let ((" v " " (if fl? (str "(flsingle " (nth as 2) ")") (nth as 2)) ")) (flvector-set! "
-                        (or hv (str "(jolt-array-vec " (first as) ")"))
+                        (or hv (fl-backing (first as) fl? true))
                         " " (second as) " " v ") " v ")"))
                  (emit-call (and tail? (not wrap?)) (if fl? "jolt-flaset-float" "jolt-flaset") as tl ich))]
          (if wrap? (str "(make-jfloat " r ")") r))))))

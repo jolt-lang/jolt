@@ -392,29 +392,40 @@
         ;; each init is emitted under the names bound BEFORE it; letrec* binds
         ;; every name up front.
         av-body (apply dissoc *array-vecs* names)
-        sc-body (sentinel/dissoc-locals *sentinel-catches* bs)]
+        sc-body (sentinel/dissoc-locals *sentinel-catches* bs)
+        ;; a ^doubles/^floats local (jolt.passes.numeric :akinds) binds its
+        ;; backing flvector once, right after it (natives-array.ss
+        ;; jolt-array-vec-of), and a proven aget/aset on it indexes that, as on
+        ;; a hoisted param: the kind is tested once per binding, not per access
+        aks (when-not (:letrec node) (:akinds node))]
     (if *dbg-scope*
       (emit-let-dbg node kw names av-body)
       ;; bindings are non-tail; the body inherits the let's tail position
-      (let [binds (binding [*tail?* false
-                            *letrec-binders* (if (:letrec node)
-                                               (into *letrec-binders*
-                                                     (map #(nth % 0) bs))
-                                               *letrec-binders*)]
-                    (cond
-                      (and (empty? *array-vecs*) (empty? *sentinel-catches*))
-                      (str/join " " (mapv emit-binding bs))
-                      (:letrec node) (binding [*array-vecs* av-body *sentinel-catches* sc-body]
-                                       (str/join " " (mapv emit-binding bs)))
-                      :else (loop [bs bs av *array-vecs* sc *sentinel-catches* acc []]
-                              (if (empty? bs)
-                                (str/join " " acc)
-                                (let [b (first bs)
-                                      s (binding [*array-vecs* av *sentinel-catches* sc] (emit-binding b))]
-                                  (recur (rest bs)
-                                         (dissoc av (munge-name (nth b 0)))
-                                         (dissoc sc [:local (nth b 0)])
-                                         (conj acc s)))))))]
+      (let [[binds av-body]
+            (binding [*tail?* false
+                      *letrec-binders* (if (:letrec node)
+                                         (into *letrec-binders*
+                                               (map #(nth % 0) bs))
+                                         *letrec-binders*)]
+              (cond
+                (and (empty? *array-vecs*) (empty? *sentinel-catches*) (empty? aks))
+                [(str/join " " (mapv emit-binding bs)) av-body]
+                (:letrec node) (binding [*array-vecs* av-body *sentinel-catches* sc-body]
+                                 [(str/join " " (mapv emit-binding bs)) av-body])
+                :else (loop [bs bs ks (or aks (repeat nil)) av *array-vecs* sc *sentinel-catches* acc []]
+                        (if (empty? bs)
+                          [(str/join " " acc) av]
+                          (let [b (first bs)
+                                nm (munge-name (nth b 0))
+                                s (binding [*array-vecs* av *sentinel-catches* sc] (emit-binding b))
+                                k (first ks)
+                                lbl (when k (fresh-label "_av$"))]
+                            (recur (rest bs) (rest ks)
+                                   (cond-> (dissoc av nm) lbl (assoc nm lbl))
+                                   (dissoc sc [:local (nth b 0)])
+                                   (cond-> (conj acc s)
+                                     lbl (conj (str "(" lbl " (jolt-array-vec-of " nm
+                                                    (if (= k :floats) " 'float" " 'double") "))")))))))))]
         (str "(" kw " (" binds ") " (binding [*array-vecs* av-body *sentinel-catches* sc-body] (emit (:body node))) ")")))))
 
 ;; emit-let under debug locals (*dbg-scope*): each binding is followed by a scope

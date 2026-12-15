@@ -75,7 +75,9 @@
                                (string-append "Value out of range for long: " (number->string i))))))))))
 (define (fault-class c)
   (let ((r (array-index-int-refusal c)))
-    (if r (car r) (fault-class-of c))))
+    (cond (r (car r))
+          ((fl-cast-miss-of c) => (lambda (miss) (fl-array-fault-class (fl-cast-miss-value miss))))
+          (else (fault-class-of c)))))
 (define (fault-class-of c)
   (let* ((m (if (message-condition? c) (condition-message c) ""))
          (m (if (string? m) m ""))
@@ -120,39 +122,34 @@
                               (else #f))))
                 (and n (string-append "Index " (number->string (car irr))
                                       " out of bounds for length " (number->string n))))))))
-;; A ^doubles or ^floats read or write of something that is not a double array
-;; is the JVM's checkcast to [D (or [F), and says so. Two faults stand for it:
-;; a parameter's hoisted backing (jolt-array-vec-of, natives-array.ss) is the
-;; argument itself when it has no flvector, so flvector-ref or flvector-set!
-;; raises "~s is not an flvector" on it; jolt-flaget and its writers raise the
-;; jolt-array accessor's "~s is not of type ~s" on a non-array. The accessor is
-;; inlined, so its who is the helper's own gensym, matched by name, and its
-;; record type is matched by name too: natives-array.ss defines it after this
-;; file loads. A hoisted ^floats backing is a flvector as well, so that read
-;; names [D. Not worded here: nil, which is the NullPointerException, and an
-;; array of another element type whose backing the helper reached, since a
-;; long[], an int[] and a short[] share one.
-(define (array-cast-fault-message c)
-  (and (who-condition? c) (message-condition? c) (irritants-condition? c)
-       (let ((who (condition-who c)) (m (condition-message c)) (irr (condition-irritants c)))
-         (and (symbol? who) (string? m) (list? irr) (pair? irr)
-              (let* ((x (car irr))
-                     (wn (symbol->string who))
-                     (to (cond ((or (jolt-nil? x) (fxvector? x) (bytevector? x) (vector? x)) #f)
-                               ((and (member wn '("flvector-ref" "flvector-set!"))
-                                     (fault-template-has? m "is not an flvector"))
-                                "[D")
-                               ((and (member wn '("jolt-flaget" "jolt-flaset" "jolt-flaset-float"))
-                                     (fault-template-has? m "is not of type")
-                                     (= (length irr) 2)
-                                     (record-type-descriptor? (cadr irr))
-                                     (eq? (record-type-name (cadr irr)) 'jolt-array))
-                                (if (string=? wn "jolt-flaset-float") "[F" "[D"))
-                               (else #f))))
-                (and to
-                     (string-append "class "
-                                    (if (jolt-array? x) (na-array-class-name x) (jolt-class-name x))
-                                    " cannot be cast to class " to)))))))
+;; A ^doubles or ^floats access of a value the hint does not fit: the JVM's
+;; checkcast to [D or [F where the body uses it, a ClassCastException naming
+;; both classes, or for nil the NullPointerException. jolt-fl-backing and the
+;; helpers in natives-array.ss raise these words themselves (jolt-array-cast-fail).
+;; A ^doubles PARAMETER's backing is hoisted to the arity's entry
+;; (jolt-array-vec-of), where nothing may raise yet: a value the hint does not
+;; fit hoists as an fl-cast-miss, and the flvector-ref or flvector-set! the body
+;; makes on it faults with the miss as its irritant. That fault is worded here,
+;; by the same two procedures, so the hot read pays nothing for it.
+(define-record-type (fl-cast-miss make-fl-cast-miss fl-cast-miss?)
+  (fields value kind) (nongenerative jolt-fl-cast-miss-v1))
+(define (fl-array-fault-class x)
+  (if (jolt-nil? x) "java.lang.NullPointerException" "java.lang.ClassCastException"))
+(define (fl-array-fault-message x kind store?)
+  (if (jolt-nil? x)
+      (string-append (if store? "Cannot store to " "Cannot load from ")
+                     (symbol->string kind) " array because the array is null")
+      (string-append "class " (if (jolt-array? x) (na-array-class-name x) (jolt-class-name x))
+                     " cannot be cast to class " (if (eq? kind 'float) "[F" "[D"))))
+(define (fl-cast-miss-of c)
+  (and (who-condition? c) (memq (condition-who c) '(flvector-ref flvector-set!))
+       (irritants-condition? c)
+       (let ((irr (condition-irritants c)))
+         (and (pair? irr) (fl-cast-miss? (car irr)) (car irr)))))
+(define (fl-cast-miss-fault-message c)
+  (let ((miss (fl-cast-miss-of c)))
+    (and miss (fl-array-fault-message (fl-cast-miss-value miss) (fl-cast-miss-kind miss)
+                                      (eq? (condition-who c) 'flvector-set!)))))
 ;; A read or write on a port that the OS refused: Chez raises "failed on ~s:
 ;; ~(~a~)" with the port and the errno's text, and the JDK's IOException message
 ;; is that text alone ("Invalid argument", "Is a directory"), with no port in it.
@@ -198,7 +195,7 @@
     (or (let ((r (array-index-int-refusal c))) (and r (cdr r)))
         (arity-fault-message c)
         (array-index-fault-message c)
-        (array-cast-fault-message c)
+        (fl-cast-miss-fault-message c)
         (port-errno-fault-message c)
         (unbound-variable-fault-message c)
         (condition->message-string c))))

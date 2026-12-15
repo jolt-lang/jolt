@@ -4720,10 +4720,12 @@
                  ;; 1. Hint-lowered flonum/float array reads & writes
                  ((jolt-truthy? (t0-ir-get node t0-kw-fl-aget))
                   (let* ((avec (t0-compile-args args cctx env next-slot max-box))
-                         (wrap? (and (jolt-truthy? (t0-ir-get node t0-kw-fl-float))
-                                     (not (jolt-truthy? (t0-ir-get node t0-kw-fl-unbox))))))
+                         (fl? (jolt-truthy? (t0-ir-get node t0-kw-fl-float)))
+                         (wrap? (and fl? (not (jolt-truthy? (t0-ir-get node t0-kw-fl-unbox))))))
                     (t0-apply-proc
-                      (if wrap? (lambda (v0 v1) (make-jfloat (jolt-flaget v0 v1))) jolt-flaget)
+                      (cond (wrap? (lambda (v0 v1) (make-jfloat (jolt-flaget-float v0 v1))))
+                            (fl?   jolt-flaget-float)
+                            (else  jolt-flaget))
                       avec tail-site site #f #f)))
                  ((jolt-truthy? (t0-ir-get node t0-kw-fl-aset))
                   (let* ((avec (t0-compile-args args cctx env next-slot max-box))

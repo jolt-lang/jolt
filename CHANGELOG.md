@@ -125,6 +125,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
+- **A `^doubles` or `^floats` `let` local reads its array without a check per
+  access.** Its backing is bound once beside the local, as a parameter's
+  already was, and a loop over it indexes that directly. `bench/arrays` 990 →
+  865 ms. A loop summing a `let`-bound `double[]` runs 810 → 680 ms, and the
+  same loop over a `float[]` 810 → 680 ms.
+
 - **Unhinted `<`, `>`, `<=` and `>=` compare fixnums and doubles inline.** Two
   fixnums take an `fx` compare and two doubles an `fl` compare, on Chez and
   Gambit, before the generic numeric path. A loop of fixnum compares is 20%
@@ -376,6 +382,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   for one register store. It is now syntax that expands to the store.
 
 ### Fixed
+
+- **A `^doubles` read of a `float[]` (or a `^floats` read of a `double[]`)
+  throws `ClassCastException`.** Both arrays share one backing, so the read
+  answered the other array's elements. Every `^doubles`/`^floats` access now
+  checks the array's element type, as the JVM's checkcast does: parameters,
+  `let` locals, an unproven index, and the interpreter. The message names both
+  classes (`class [F cannot be cast to class [D`), also for a `long[]` or a
+  non-array read through a `let` local, which used to show Chez's accessor
+  error. A nil array is `Cannot load from double array because the array is
+  null`.
 
 - **Intermittent `invalid memory reference` in long runs** (#2266). After a
   collection, each card of old objects records the youngest generation they
