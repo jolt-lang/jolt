@@ -1875,6 +1875,8 @@
 ;; the table lookup is the same monitor either way.
 (define (jolt-with-monitor obj thunk) (jolt-call-with-monitor (object-monitor obj) thunk))
 (def-var! "jolt.host" "with-monitor" jolt-with-monitor)
+;; alter-meta! and reset-meta! hold the reference's monitor (ns.ss).
+(set-box! jolt-meta-monitor jolt-with-monitor)
 
 ;; The bare halves of the same monitor, for the (monitor-enter x) /
 ;; (monitor-exit x) special forms. Code that expands its own locking macro

@@ -1544,29 +1544,46 @@
 ;; the interface is the JVM's failed cast, not a write `meta` never reads back.
 (define (jolt-builtin-ireference? ref)
   (or (jolt-atom? ref) (jns? ref) (jolt-ref? ref) (jolt-agent? ref)))
+;; alterMeta and resetMeta are synchronized on the JVM, so an alter-meta! reads,
+;; applies f and writes while it holds the reference's own monitor, the one
+;; `locking` takes. Without it two threads read the same metadata and one write
+;; replaced the other. java/concurrency.ss loads after this file and puts
+;; jolt-with-monitor in the box; until a second thread starts there is nobody to
+;; race, so boot's alter-meta! calls on core vars don't make a monitor each.
+(define jolt-meta-monitor (box #f))
+(define (jolt-with-meta-monitor ref thunk)
+  (let ((with (unbox jolt-meta-monitor)))
+    (if (and jolt-mt? with) (with ref thunk) (thunk))))
 (define (jolt-alter-meta! ref f . args)
   (cond
     ((var-cell? ref)
-     (let* ((cur (or (var-cell-meta ref) (jolt-hash-map)))
-            (new (apply jolt-invoke f cur args)))
-       (var-cell-meta-set! ref new)
-       (var-meta-sync-macro! ref new)
-       new))
+     (jolt-with-meta-monitor ref
+       (lambda ()
+         (let* ((cur (or (var-cell-meta ref) (jolt-hash-map)))
+                (new (apply jolt-invoke f cur args)))
+           (var-cell-meta-set! ref new)
+           (var-meta-sync-macro! ref new)
+           new))))
     ((jolt-builtin-ireference? ref)
-     (let* ((cur (let ((m (jolt-meta ref))) (if (jolt-nil? m) (jolt-hash-map) m)))
-            (new (apply jolt-invoke f cur args)))
-       (meta-table-set! ref new)
-       new))
+     (jolt-with-meta-monitor ref
+       (lambda ()
+         (let* ((cur (let ((m (jolt-meta ref))) (if (jolt-nil? m) (jolt-hash-map) m)))
+                (new (apply jolt-invoke f cur args)))
+           (meta-table-set! ref new)
+           new))))
     (else
      (jolt-invoke (jolt-ref-iface-method ref "clojure.lang.IReference" "alterMeta" 3)
                   ref f (list->cseq args)))))
 (define (jolt-reset-meta! ref m)
   (cond
     ((var-cell? ref)
-     (var-cell-meta-set! ref m)
-     (var-meta-sync-macro! ref m)
-     m)
-    ((jolt-builtin-ireference? ref) (meta-table-set! ref m) m)
+     (jolt-with-meta-monitor ref
+       (lambda ()
+         (var-cell-meta-set! ref m)
+         (var-meta-sync-macro! ref m)
+         m)))
+    ((jolt-builtin-ireference? ref)
+     (jolt-with-meta-monitor ref (lambda () (meta-table-set! ref m) m)))
     (else
      (jolt-invoke (jolt-ref-iface-method ref "clojure.lang.IReference" "resetMeta" 2) ref m))))
 
