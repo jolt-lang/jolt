@@ -601,6 +601,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   printed classpath cut each root in two, and `-Scp "$(jolt -Spath)"` ran
   against `C` and the rest of each path. Both now use the platform's path
   separator, `;` on Windows and `:` elsewhere, as the clj CLI does.
+- **A `:jolt/native` path starting with `@executable_path/`, `@loader_path/`
+  or `@rpath/` reaches dyld as written.** A candidate with a `/` in it is
+  joined to the declaring project's directory unless it is rooted, and these
+  were joined too, so `jolt build` baked
+  `"./@executable_path/../Frameworks/libfoo.dylib"`. dyld only expands the
+  prefix at the start of a path, so a macOS app bundle couldn't load a library
+  it ships in `Contents/Frameworks` unless it started from a directory where
+  the relative path happened to work. These three prefixes are now left alone,
+  like a rooted path.
 - **`extend-protocol` and `extend-type` extend the record a bare name means,
   not a host class with the same simple name.** A namespace that defines or
   imports its own `Pattern`, `Date` or `Matcher` and extends a protocol to it
