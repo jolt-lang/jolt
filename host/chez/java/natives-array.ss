@@ -8,19 +8,6 @@
 
 (define-record-type (jolt-array %make-jolt-array jolt-array?)
   (fields (mutable vec) kind) (nongenerative jolt-array-v1))
-;; One type test and two unchecked field reads, for the cast every hinted array
-;; access makes (array-hints.ss array-cast-fits?). jolt-array? and each accessor
-;; check the record type on their own, the predicate out of line, since a record
-;; type can have subtypes: on a boxed hinted read those checks were ~5ns of the
-;; ~8ns call (bench/arrays 868 -> 980 ms). jolt-array has no subtype and is
-;; nongenerative, so its rtd is the same object in every image, and eq? on it is
-;; the whole test; the reads are reached only past it. Field 0 is vec, 1 kind.
-(define jolt-array-rtd (record-type-descriptor jolt-array))
-(define-syntax ja-exact?
-  (syntax-rules ()
-    ((_ x) (let ((y x)) (and (#3%$record? y) (eq? (#3%$record-type-descriptor y) jolt-array-rtd))))))
-(define-syntax ja-vec/unchecked (syntax-rules () ((_ x) (#3%$record-ref x 0))))
-(define-syntax ja-kind/unchecked (syntax-rules () ((_ x) (#3%$record-ref x 1))))
 ;; Every array is built here, so this is where a large long or double backing is
 ;; pinned (na-pin-large!). The size test is inline rather than a record protocol
 ;; or a call: either made building a small array ~15% dearer.
@@ -940,7 +927,7 @@
 ;; cast, then the copy.
 (define (jolt-vaclone a h)
   (with-array-cast (a h 'clone)
-    (make-jolt-array (ja-copy a) (ja-kind/unchecked a))))
+    (make-jolt-array (ja-copy a) (jolt-array-kind a))))
 
 ;; --- typed aset (return the stored value) -----------------------------------
 ;; Through na-array-set! (below), so a byte array narrows what it is handed rather
@@ -1303,14 +1290,14 @@
 ;; takes, and the read through it faults, worded from the miss.
 (define (jolt-array-vec-of a h)
   (if (array-cast-fits? a h)
-      (ja-vec/unchecked a)
+      (jolt-array-vec a)
       (make-array-cast-miss a h)))
 ;; (aget ^doubles a i) / (aget ^floats a i) where the index is not proven a
 ;; long, and Tier-0's every hinted flvector read: the double the array holds
 ;; (the back end makes a ^floats read's Float when one is wanted).
 (define (jolt-flaget a i h)
   (with-array-cast (a h 'load)
-    (flvector-ref (ja-vec/unchecked a) (if (fixnum? i) i (exact (na-idx i))))))
+    (flvector-ref (jolt-array-vec a) (if (fixnum? i) i (exact (na-idx i))))))
 ;; (aset ^doubles a i v) / (aset ^floats a i v) where the inline store does not
 ;; apply: the value as a double, single precision for a float[], stored and
 ;; answered (the JVM's aset answers what it stored). Same fixnum-first index.
@@ -1318,7 +1305,7 @@
   (with-array-cast (a h 'store)
     (let* ((d (if (flonum? v) v (jolt-double v)))
            (fv (if (eq? h 'float) (flsingle d) d)))
-      (flvector-set! (ja-vec/unchecked a) (if (fixnum? i) i (exact (na-idx i))) fv) fv)))
+      (flvector-set! (jolt-array-vec a) (if (fixnum? i) i (exact (na-idx i))) fv) fv)))
 
 ;; The NON-flvector counterparts, for (aget ^longs a i) / (aset ^ints a i v) /
 ;; (aget ^bytes a i) / (aget ^objects a i). What they skip is the DISPATCH: an
@@ -1352,7 +1339,7 @@
 ;; trade. It is on the boxed arm only, so ^longs/^bytes/^doubles pay nothing.
 (define (jolt-vaget a i h)
   (with-array-cast (a h 'load)
-    (let ((v (ja-vec/unchecked a)) (j (if (fixnum? i) i (exact (na-idx i)))))
+    (let ((v (jolt-array-vec a)) (j (if (fixnum? i) i (exact (na-idx i)))))
       (cond ((fxvector? v) (fxvector-ref v j))
             ((vector? v) (if (and (fixnum? j) (fx<? -1 j (vector-length v)))
                              (vector-ref v j)
@@ -1371,9 +1358,9 @@
 ;; in; an fxvector backs only long, int and short.
 (define (jolt-vaset a i v h)
   (with-array-cast (a h 'store)
-    (let ((bk (ja-vec/unchecked a)))
+    (let ((bk (jolt-array-vec a)))
       (if (and (fixnum? v) (fxvector? bk) (fixnum? i)
-               (let ((k (ja-kind/unchecked a)))
+               (let ((k (jolt-array-kind a)))
                  (or (eq? k 'long)
                      (if (eq? k 'int) (fx<=? -2147483648 v 2147483647) (fx<=? -32768 v 32767)))))
           (begin (fxvector-set! bk i v) v)
@@ -1423,7 +1410,7 @@
 ;; as in jolt-vaget/jolt-vaset.
 (define (jolt-baset a i v h)
   (with-array-cast (a h 'store)
-    (let ((bk (ja-vec/unchecked a)))
+    (let ((bk (jolt-array-vec a)))
       (if (and (bytevector? bk) (fixnum? i) (fixnum? v) (fx<=? -128 v 127))
           (begin (bytevector-s8-set! bk i v) v)
           (na-array-set! a i v)))))

@@ -27,9 +27,10 @@
 ;; fault from the miss, with the same procedures.
 ;;
 ;; Loaded before host-faults.ss, which reads array-cast-miss? on any fault.
-;; The cast's type test and field reads (ja-exact?, ja-kind/unchecked,
-;; ja-vec/unchecked) are natives-array.ss's, beside the record they read, and
-;; loaded later: the macros here expand only where a cast is used.
+;; jolt-array?, jolt-array-kind and jolt-array-vec are natives-array.ss's,
+;; loaded later: the macros here expand only where a cast is used, and there
+;; the adapter's define-record-type open-codes the test and the reads that
+;; follow it as one type test (scheme-adapter-runtime.ss).
 
 ;; The runtime takes a hint as the element kind it fits, spelled as
 ;; jolt-array-kind spells an array's: ^doubles is 'double, ^longs 'long, ...,
@@ -74,11 +75,11 @@
 ;; Whether X is an array hint H fits: the cast's whole test.
 (define-syntax array-cast-fits?
   (syntax-rules ()
-    ((_ x h) (let ((y x)) (and (ja-exact? y) (array-hint-fits? (ja-kind/unchecked y) h))))))
+    ((_ x h) (let ((y x)) (and (jolt-array? y) (array-hint-fits? (jolt-array-kind y) h))))))
 ;; BODY with the variable A cast to hint H for operation OP, else the raise. The
 ;; raise is in tail position, so a helper whose cast succeeds takes no frame for
 ;; it: binding the cast's value (let* ((a (cast a ...))) ...) made each boxed
-;; hinted read ~1ns dearer (bench/arrays +9%).
+;; hinted read ~1ns dearer (bench/arrays 877 -> 940 ms).
 (define-syntax with-array-cast
   (syntax-rules ()
     ((_ (a h op) body ...)
@@ -92,7 +93,7 @@
 ;; flvector-ref / flvector-set! (calls.clj emit-fl-aget / emit-fl-aset).
 (define-syntax jolt-fl-backing
   (syntax-rules ()
-    ((_ a h op) (let ((x (jolt-array-cast a h op))) (ja-vec/unchecked x)))))
+    ((_ a h op) (jolt-array-vec (jolt-array-cast a h op)))))
 
 ;; What a ^doubles/^floats binding casts to when the value does not fit: the
 ;; value and the hint, for the read through it to fault on and be worded from.

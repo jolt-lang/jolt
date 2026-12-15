@@ -406,8 +406,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   example `Cannot store to byte/boolean array because the array is null`.
   Compiled code and the interpreter use one cast (`array-hints.ss`). For each
   of the nine hints, over every array kind, a vector and nil, the results
-  match Clojure 1.12 exactly. Boxed hinted reads cost about 0.6 ns more each:
-  `bench/arrays` 860 → 912 ms.
+  match Clojure 1.12 exactly. `bench/arrays` 866 → 877 ms.
 
 - **Intermittent `invalid memory reference` in long runs** (#2266). After a
   collection, each card of old objects records the youngest generation they
