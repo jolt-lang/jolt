@@ -1341,7 +1341,7 @@
 (define ce-tier0-enabled? (sa-baked-global 't0-enabled?))
 (define ce-tier0-punt     (sa-baked-global 't0-punt))
 
-;; On-demand analyzer spike seam (host/chez/ondemand.ss, gated by JOLT_ON_DEMAND=1).
+;; The on-demand analyzer's seam (host/chez/ondemand.ss: JOLT_ON_DEMAND=1, `jolt script`).
 (define ce-ondemand-try-eval (sa-baked-global 'jolt-ondemand-try-eval))
 (define ce-ondemand-enabled? (sa-baked-global 'od-enabled?))
 (define ce-ondemand-punt     (sa-baked-global 'od-punt))

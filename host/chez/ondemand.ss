@@ -1,11 +1,13 @@
-;; ondemand.ss — Spike: Direct On-Demand Scheme Analyzer + Lazy Tier-0 Evaluator.
+;; ondemand.ss — the on-demand analyzer: raw Clojure forms straight to Tier-0
+;; closures, compiled as execution reaches them.
 ;;
 ;; Loaded on Chez immediately after host/chez/interp.ss and before
-;; host/chez/compile-eval.ss. Gated by JOLT_ON_DEMAND=1 (off by default).
+;; host/chez/compile-eval.ss. Off by default; on with JOLT_ON_DEMAND=1 or for a
+;; `jolt script` process (od-force-enable!).
 ;;
 ;; Instead of running the whole-form Clojure AOT analyzer (jolt.analyzer),
 ;; soft-type checker (jolt.passes.types/check-form), and IR passes eagerly on
-;; every top-level form during `require`, this spike compiles raw Clojure forms
+;; every top-level form during `require`, this compiles raw Clojure forms
 ;; directly in Chez Scheme to flat-frame Tier-0 closures, strictly ON DEMAND:
 ;;   1. `fn*` and `fn` (and top-level `defn`/`defn-`/`defmacro`) skip full body
 ;;      macroexpansion and analysis at definition time — only parameter arities
@@ -39,6 +41,11 @@
 ;;   - The definition-time `def` pre-scan interns literal `(def name ...)` /
 ;;     `(defmacro name ...)` forms outside `quote` / `syntax-quote` template data
 ;;     (and `comment`), not `def`s that would only appear after macroexpansion.
+;;   - No numeric kind inference (jolt.passes.numeric). A call whose operand is
+;;     typed by its own form punts (od-numeric-kind-call?), but a local the pass
+;;     would type from its init keeps the generic semantics: a literal-init loop
+;;     counter promotes past the long range instead of raising, and a let-bound
+;;     double divided by zero raises instead of answering an infinity.
 
 (define od-punt (list 'od-punt))
 
@@ -120,6 +127,8 @@
 (define od-sym-core-fn  (jolt-symbol "clojure.core" "fn"))
 (define od-sym-fn*      (jolt-symbol #f "fn*"))
 (define od-sym-do       (jolt-symbol #f "do"))
+(define od-sym-let*     (jolt-symbol #f "let*"))
+(define od-sym-fallback-result (jolt-symbol #f "od-fallback-result"))
 
 (define od-lazy-mu (make-mutex))
 
@@ -509,31 +518,41 @@
                (or (od-prim-hinted-sym? (pvec-nth-d pvec i jolt-nil))
                    (loop (fx+ i 1))))))))
 
-;; Does FORM mention `recur` outside a quote or a nested loop/fn (whose recur is
-;; its own)? A branch that does is compiled with its `if`, not lazily: a punt
-;; found only once the loop is running could not be handed to the compiler,
-;; which has no way to recur into this frame.
-(define (od-mentions-recur? form)
-  (cond
-    ((symbol-t? form)
-     (and (jolt-nil? (hc-sym-ns form)) (string=? (symbol-t-name form) "recur")))
-    ((pvec? form)
-     (let ((n (pvec-count form)))
-       (let loop ((i 0))
-         (and (fx<? i n)
-              (or (od-mentions-recur? (pvec-nth-d form i jolt-nil))
-                  (loop (fx+ i 1)))))))
-    ((or (cseq? form) (jolt-lazyseq? form))
-     (let ((items (seq->list form)))
-       (and (pair? items)
-            (let ((h (car items)))
-              (if (and (symbol-t? h) (jolt-nil? (hc-sym-ns h))
-                       (member (symbol-t-name h) '("quote" "loop" "loop*" "fn" "fn*")))
-                  #f
-                  (let loop ((xs items))
-                    (and (pair? xs)
-                         (or (od-mentions-recur? (car xs)) (loop (cdr xs))))))))))
-    (else #f)))
+;; Could FORM recur onto the enclosing loop or arity: does it mention `recur`
+;; outside a quote or a nested loop/fn (whose recur is its own), or call a macro
+;; from outside clojure.core, whose expansion may hold a recur its call doesn't
+;; show? A branch that could is compiled with its `if`, not lazily: a punt found
+;; only once the loop is running could not be handed to the compiler, which has
+;; no way to recur into this frame. clojure.core's macros only recur in a loop
+;; of their own, so their calls are scanned like any other list.
+(define (od-foreign-macro? actx h)
+  (let ((c (hc-resolve-cell actx h)))
+    (and c (macro-var? c) (not (string=? (var-cell-ns c) "clojure.core")))))
+(define (od-mentions-recur? actx form)
+  (let scan ((form form))
+    (cond
+      ((symbol-t? form)
+       (and (jolt-nil? (hc-sym-ns form)) (string=? (symbol-t-name form) "recur")))
+      ((pvec? form)
+       (let ((n (pvec-count form)))
+         (let loop ((i 0))
+           (and (fx<? i n)
+                (or (scan (pvec-nth-d form i jolt-nil))
+                    (loop (fx+ i 1)))))))
+      ((or (cseq? form) (jolt-lazyseq? form))
+       (let ((items (seq->list form)))
+         (and (pair? items)
+              (let ((h (car items)))
+                (cond
+                  ((and (symbol-t? h) (jolt-nil? (hc-sym-ns h))
+                        (member (symbol-t-name h) '("quote" "loop" "loop*" "fn" "fn*")))
+                   #f)
+                  ((and (symbol-t? h) (od-foreign-macro? actx h)) #t)
+                  (else
+                   (let loop ((xs items))
+                     (and (pair? xs)
+                          (or (scan (car xs)) (loop (cdr xs)))))))))))
+      (else #f))))
 
 (define (od-scan-params pvec)
   (let ((n (pvec-count pvec)))
@@ -1136,10 +1155,15 @@
 (define (od-fallback-compile-expr cenv form env exp-box)
   (let* ((ns (od-compile-env-ns cenv))
          (dedup (od-dedup-env env))
+         ;; FORM is a branch or catch body, never the wrapper's tail: a recur in it
+         ;; would otherwise recur onto the wrapper. Bound in a let*, it is the
+         ;; compiler's "can only recur from tail position" error.
+         (body (jolt-list od-sym-let* (jolt-vector od-sym-fallback-result form)
+                          od-sym-fallback-result))
          (wrapped (if (null? dedup)
-                      (jolt-list od-sym-fn* empty-pvec form)
+                      (jolt-list od-sym-fn* empty-pvec body)
                       (let ((cnames (map (lambda (e) (jolt-symbol #f (car e))) dedup)))
-                        (jolt-list od-sym-fn* (make-pvec (list->vector cnames)) form))))
+                        (jolt-list od-sym-fn* (make-pvec (list->vector cnames)) body))))
          (proc (od-fallback-eval wrapped ns #f exp-box)))
     (if (null? dedup)
         (lambda (fr) (proc))
@@ -1205,7 +1229,7 @@
          (branch (lambda (form)
                    (cond
                      ((hc-literal? form) (lambda (frame) form))
-                     ((and recur-target (od-mentions-recur? form))
+                     ((and recur-target (od-mentions-recur? (od-cctx-actx cctx) form))
                       (od-compile form cctx env next-slot max-box recur-target tail?))
                      (else (od-make-lazy-branch cenv form env next-slot recur-target tail?)))))
          (then-fn (branch then-form))
@@ -2029,6 +2053,50 @@
                         s)))))))
     (od-wrap-coll-meta form base-fn cctx env next-slot max-box)))
 
+;; --- numeric kinds the compiler would prove ----------------------------------
+;; The compiler's numeric pass (jolt.passes.numeric) types an operand from its
+;; form and then takes the JVM's primitive overload: (/ 1.0 0.0) is ##Inf where
+;; the boxed division raises, (byte 127.000001) is out of range where a boxed
+;; double truncates first, and (* (long x) 3) overflows where jolt's integers
+;; promote. This evaluator has no such pass, so a call with an operand whose
+;; FORM is typed goes to the compiler. A local typed by its init (a let-bound
+;; double, a literal-init loop counter) is not seen here and keeps the generic
+;; semantics.
+(define od-long-cast-names
+  '("long" "int" "short" "byte" "char" "unchecked-long" "unchecked-int"
+    "unchecked-short" "unchecked-byte" "unchecked-char"))
+(define od-cast-names
+  (append '("double" "float" "unchecked-double" "unchecked-float") od-long-cast-names))
+(define od-long-arith-names
+  '("inc" "dec" "+" "-" "*" "min" "max" "quot" "rem" "bit-and" "bit-or" "bit-xor"
+    "bit-not" "bit-shift-left" "bit-shift-right" "unsigned-bit-shift-right"
+    "unchecked-inc" "unchecked-dec" "unchecked-negate" "unchecked-add"
+    "unchecked-subtract" "unchecked-multiply"))
+;; Is FORM a call to one of the clojure.core fns NAMES?
+(define (od-core-call-of? actx form names)
+  (and (cseq? form) (not (empty-list-t? form))
+       (let ((h (seq-first form)))
+         (and (symbol-t? h) (member (symbol-t-name h) names)
+              (od-core-sym? actx h (symbol-t-name h))))))
+;; A double the compiler proves from the form alone: a float literal, a cast, a
+;; java.lang.Math call (most answer a primitive double there).
+(define (od-double-form? actx form)
+  (or (flonum? form)
+      (od-core-call-of? actx form od-cast-names)
+      (and (cseq? form) (not (empty-list-t? form))
+           (let ((h (seq-first form)))
+             (and (symbol-t? h)
+                  (let ((sns (hc-sym-ns h)))
+                    (and (string? sns)
+                         (or (string=? sns "Math") (string=? sns "java.lang.Math")))))))))
+(define (od-numeric-kind-call? actx hname args)
+  (cond
+    ((or (string=? hname "/") (member hname od-cast-names))
+     (exists (lambda (a) (od-double-form? actx a)) args))
+    ((member hname od-long-arith-names)
+     (exists (lambda (a) (od-core-call-of? actx a od-long-cast-names)) args))
+    (else #f)))
+
 ;; --- main expression compiler -----------------------------------------------
 (define (od-special-name head hname hns)
   (cond
@@ -2070,6 +2138,10 @@
                                      "unchecked-remainder-int" "unchecked-inc-int"
                                      "unchecked-dec-int" "unchecked-negate-int")))
             (od-punt! cctx 'unchecked-math))
+          (when (and is-sym? (not shadowed?) (pair? args)
+                     (od-numeric-kind-call? actx hname args)
+                     (od-core-sym? actx head hname))
+            (od-punt! cctx 'numeric-kind))
           (cond
             ;; 1. Special forms (never shadowed by locals or macros)
             (sf
