@@ -43,13 +43,18 @@
     (if (string? n) n "java.lang.Object")))
 ;; Values that are not java.lang.Comparable on the JVM: the persistent maps,
 ;; sets and seqs, fns, the sorted colls and the java.util shims. Anything else
-;; is left to jolt-compare, which raises ClassCastException for a pair it cannot
-;; order.
+;; answers as (instance? Comparable x) does, the kinds a sorted map is usually
+;; keyed by first. jolt-compare refuses a pair it cannot order, but a lone element
+;; is compared with itself, and it answers 0 to that whatever the value is: a
+;; Future queued on an empty PriorityBlockingQueue has to be refused here.
 (define (tm-comparable? x)
   (not (or (pmap? x) (pset? x) (cseq? x) (empty-list-t? x) (jolt-lazyseq? x)
            (procedure? x) (htable-sorted? x) (jutil-coll-kind x)
-           ;; a bare (Object.), which is no Comparable
-           (and (jhost? x) (string=? (jhost-tag x) "object")))))
+           (not (or (number? x) (string? x) (keyword? x) (jolt-symbol? x) (pvec? x)
+                    (char? x) (boolean? x)
+                    (jolt-ref? x)   ; Comparable on the JVM, not yet by instance?
+                    (instance-check tm-comparable-sym x))))))
+(define tm-comparable-sym (jolt-symbol #f "java.lang.Comparable"))
 (define (tm-number-class x)
   (cond ((flonum? x) "java.lang.Double")
         ((and (exact? x) (integer? x)) "java.lang.Long")

@@ -418,6 +418,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A `ThreadPoolExecutor` over a `PriorityBlockingQueue` runs tasks in the
+  queue's order.** It ran them first in, first out. The pool now uses the
+  queue it was given, as the JVM does: `getQueue` answers it, a task offered
+  to it directly runs, the pool stays at its core size, and a task the ordering
+  cannot compare is refused with `ClassCastException`, a `submit` under natural
+  ordering included.
+
+- **A Future `shutdownNow` handed back runs when another pool executes it.** If
+  that pool dropped or rejected it in turn, its task was lost and `.get` waited
+  forever.
+
+- **A value that is not `Comparable` is refused as the first element too.** An
+  empty `TreeSet`, `TreeMap`, `PriorityQueue` or `PriorityBlockingQueue` took an
+  atom, a Thread or a Future. `(PriorityQueue. coll)` no longer refuses a lone
+  element that is not `Comparable`, which the JDK accepts.
+
+- **The memory fault report keeps the stack through code at the start of a heap
+  segment.** A procedure that a collection had put there ended the frame walk,
+  and the error lost its saved frames. On macOS a fault signal sent from another
+  process is now reported as sent in all but one case: on arm64 (or for SIGBUS
+  on Intel) it can still read as a fault when the last exception was a page
+  fault.
+
 - **`jolt build` expands a redefined macro as `jolt run` does.** When a file
   defined a macro more than once, a built binary used the last definition for
   every use, including uses above it: `(defmacro v [] 1) (defn f [] (v))

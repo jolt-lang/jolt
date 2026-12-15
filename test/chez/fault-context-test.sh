@@ -80,6 +80,11 @@ check "b: counted" '^count 1$' "$tmp/frames.out"
 run deep
 check "c: deep stack saved whole" '^depth [0-9]{5,}$' "$tmp/deep.out"
 
+#    and through code that lies at the start of a heap segment
+run segment
+check "c: the layout was made" '^first-in-segment some$' "$tmp/segment.out"
+check "c: frames saved through it" '^saved all$' "$tmp/segment.out"
+
 # d. at most three reports a process; every fault counted
 run many
 check_eq "d: three reports" "$(grep -Ec "^jolt: $fault" "$tmp/many.err")" 3
@@ -119,6 +124,37 @@ run sent JOLT_FAULT=abort FAULT_SIG=$((bus - 128))
 check "i: sent SIGBUS noted" '^jolt: bus error \(SIGBUS\) #1 sent by kill or raise' "$tmp/sent.err"
 check_not "i: no survival of SIGBUS" '^survived$' "$tmp/sent.out"
 check_eq "i: killed by SIGBUS" "$status" "$bus"
+
+# k. the same from another process, where the signal stops the thread anywhere.
+#    Blocked in a system call it is always told from a fault. A busy thread on
+#    macOS can still read as faulting at the load or store it was stopped at
+#    (jolt_fault_sent), so only the report and the death are asked of it there.
+sent_to() { # case, signal number, env...; as run, and kills the child itself
+  c=$1; n=$2; shift 2
+  : >"$tmp/$c.out"
+  env "$@" FAULT_CASE="$c" "$chez" --script "$probe" >"$tmp/$c.out" 2>"$tmp/$c.err" &
+  pid=$!
+  tries=0
+  until grep -q '^ready$' "$tmp/$c.out" || [ "$tries" -ge 100 ]; do sleep 0.1; tries=$((tries + 1)); done
+  sleep 0.3
+  kill -"$n" "$pid"
+  wait "$pid" 2>/dev/null
+  status=$?
+}
+for n in 11 $((bus - 128)); do
+  if [ "$n" = 11 ]; then name='invalid memory reference \(SIGSEGV\)'; else name='bus error \(SIGBUS\)'; fi
+  sent_to blocked "$n" JOLT_FAULT=abort
+  check "k: signal $n to a blocked process" "^jolt: $name #1 sent by kill or raise" "$tmp/blocked.err"
+  check_eq "k: blocked process killed by signal $n" "$status" $((128 + n))
+  sent_to busy "$n" JOLT_FAULT=abort
+  case "$(uname -s)" in Darwin) how='(sent by kill or raise|at address)' ;; *) how='sent by kill or raise' ;; esac
+  check "k: signal $n to a busy process" "^jolt: $name #1 $how" "$tmp/busy.err"
+  check_eq "k: busy process killed by signal $n" "$status" $((128 + n))
+done
+#    without abort it is Chez's error, as any other
+sent_to blocked 11
+check "k: reported" '^jolt: .* sent by kill or raise' "$tmp/blocked.err"
+check "k: raised as an error" '^survived 1$' "$tmp/blocked.out"
 
 # j. saving frames never corrupts the heap (Chez's verifier aborts if it does)
 run stress
