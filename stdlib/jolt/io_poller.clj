@@ -203,6 +203,13 @@
     (ffi/read buf :uptr (* i KEVENT-SIZE))
     (ffi/read buf :uint (+ (* i EPOLL-EVENT-SIZE) EPOLL-DATA-OFFSET))))
 
+;; The generation of the record that registered the event (persistent mode): the
+;; kevent's udata, or the high half of epoll_data. 0 from a one-shot registration.
+(defn- ev-gen [buf i]
+  (if macos?
+    (ffi/read buf :uptr (+ (* i KEVENT-SIZE) 24))
+    (ffi/read buf :uint (+ (* i EPOLL-EVENT-SIZE) EPOLL-DATA-OFFSET 4))))
+
 ;; WHICH filter fired. Read it back off the event: the u32 at offset 8 is filter in
 ;; the low half, flags in the high half (see kevent-put!). epoll reports a mask
 ;; instead, at offset 0.
@@ -228,14 +235,15 @@
             :else [:read :write]))))
 
 (defn- kevent-put!
-  ([buf i fd filt flags] (kevent-put! buf i fd filt flags 0))
-  ([buf i fd filt flags fflags]
+  ([buf i fd filt flags] (kevent-put! buf i fd filt flags 0 0))
+  ([buf i fd filt flags fflags] (kevent-put! buf i fd filt flags fflags 0))
+  ([buf i fd filt flags fflags udata]
    (let [o (* i KEVENT-SIZE)]
      (ffi/write buf :uptr fd o)
      (ffi/write buf :int (bit-or (bit-and filt 0xffff) (bit-shift-left flags 16)) (+ o 8))
      (ffi/write buf :uint fflags (+ o 12))
      (ffi/write buf :int64 0 (+ o 16))
-     (ffi/write buf :uptr 0 (+ o 24)))))
+     (ffi/write buf :uptr udata (+ o 24)))))
 
 (defn- ep-ctl! [ep op fd filt]
   (let [ev (ffi/alloc EPOLL-EVENT-SIZE)]
@@ -306,8 +314,8 @@
 ;; -- per-fd records (persistent registration) ----------------------------------
 ;; Persistent mode keeps an fd's whole wait state on a record of its own, so a
 ;; park and a wake contend only when they are on the same fd (#2209). The record
-;; is {:lock monitor :st (volatile! {...})}, its state read and written only under
-;; :lock:
+;; is {:lock monitor :gen n :st (volatile! {...})}, its state read and written only
+;; under :lock (:gen never changes):
 ;;   :read / :write  a slot: {:waiters [fiber ...] :edges n :seen {fiber n}}
 ;;   :cancelled?     closing: every wait on the fd returns at once
 ;;   :threads        thread waiters' wake handles (wait-thread)
@@ -316,13 +324,29 @@
 ;; fd's first wait (or cancel!) and removed by forget!, which its owner calls only
 ;; once nothing is using the fd. A straggler that still holds a dropped record
 ;; finds it cancelled and empty, so it neither parks on it nor is resumed by it.
+;;
+;; :gen tells a record from the next one on the same number. The kernel hands the
+;; poller an event before the poller looks its fd up, and in between the owner can
+;; forget! the fd and a new owner of the number park on a fresh record: looked up
+;; by fd alone, the old edge would wake a wait it was never for. So a registration
+;; carries its record's :gen (kevent udata, the high half of epoll_data), and an
+;; event whose :gen is not the current record's is dropped. 32 bits: epoll_data
+;; has room for no more beside the fd, and a wrap would need 2^32 records made
+;; between an event's read and its lookup.
 (def ^:private fd-recs (atom {}))
+(def ^:private rec-gen (atom 0))
 
 (defn- new-rec []
   {:lock (Object.)
+   :gen (bit-and (swap! rec-gen inc) 0xffffffff)
    :st (volatile! {:read nil :write nil :cancelled? false :threads #{} :registered #{}})})
 
 (defn- rec-of [fd] (get @fd-recs fd))
+
+;; the record an event of generation GEN was registered for, or nil once forgotten
+(defn- rec-of-event [fd gen]
+  (let [rec (rec-of fd)]
+    (when (and rec (== gen (:gen rec))) rec)))
 
 (defn- rec-for! [fd]
   (or (rec-of fd)
@@ -385,10 +409,11 @@
            :seen (if (== 1 (count ws)) (assoc seen (nth ws 0) n) (reduce (fn [m f] (assoc m f n)) seen ws)))))
 
 ;; Persistent: each event takes only its own fd's lock. An fd forgotten since the
-;; kernel queued the edge has no record, and nothing to count the edge on.
+;; kernel queued the edge has no record, or a newer one (another :gen), and
+;; nothing to count the edge on.
 (defn- process-events-persistent! [evs]
-  (reduce (fn [woken [fd filt]]
-            (if-let [rec (rec-of fd)]
+  (reduce (fn [woken [fd filt gen]]
+            (if-let [rec (rec-of-event fd gen)]
               (locking (:lock rec)
                 (let [st @(:st rec)
                       ws (get-in st [filt :waiters])]
@@ -497,8 +522,8 @@
 (defn- event-list [evbuf n]
   (loop [i 0 acc []]
     (if (< i n)
-      (let [fd (ev-fd evbuf i)]
-        (recur (inc i) (into acc (map (fn [f] [fd f]) (ev-filts evbuf i)))))
+      (let [fd (ev-fd evbuf i) gen (ev-gen evbuf i)]
+        (recur (inc i) (into acc (map (fn [f] [fd f gen]) (ev-filts evbuf i)))))
       acc)))
 
 ;; One thread blocks in the ONE collect-safe wait, and wakes whoever fired. 256 is
@@ -721,7 +746,7 @@
               (let [ch (ffi/alloc KEVENT-SIZE)]
                 (try
                   (kevent-put! ch 0 fd (if (= filt :read) EVFILT-READ EVFILT-WRITE)
-                               (bit-or EV-ADD EV-CLEAR))
+                               (bit-or EV-ADD EV-CLEAR) 0 (:gen rec))
                   (loop []
                     (let [[r e] (c-kevent-change (:kq @state) ch 1 ffi/null 0 ffi/null)]
                       (cond (not (neg? r)) true
@@ -734,7 +759,7 @@
                   (ffi/write ev :uint (reduce (fn [m f] (bit-or m (if (= f :read) EPOLLIN EPOLLOUT)))
                                               EPOLLET (conj held filt)) 0)
                   (ffi/write ev :uint fd EPOLL-DATA-OFFSET)
-                  (ffi/write ev :uint 0 (+ EPOLL-DATA-OFFSET 4))
+                  (ffi/write ev :uint (:gen rec) (+ EPOLL-DATA-OFFSET 4))
                   (not (neg? (if (empty? held)
                                (let [r (c-epoll-ctl kq EPOLL-ADD fd ev)]
                                  (if (neg? r) (c-epoll-ctl kq EPOLL-MOD fd ev) r))

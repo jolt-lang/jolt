@@ -325,6 +325,10 @@
     ("abq" "offer" 1 3)
     ("abq" "poll" 0 2)
     ("abq" "toArray" 0 1)
+    ;; PriorityBlockingQueue (priority-blocking-queue.ss): offer(e) / offer(e,
+    ;; timeout, unit), poll() / poll(timeout, unit)
+    ("jx-pbq" "offer" 1 3)
+    ("jx-pbq" "poll" 0 2)
     ("arraydeque" "add" 1)
     ("arraydeque" "addAll" 1)
     ("arraydeque" "toArray" 0 1)

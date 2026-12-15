@@ -227,20 +227,82 @@ jobs:
           path: .cache/local
           key: ${{ steps.bionic-chez.outputs.key }}
 
+  # The memory-fault report on bionic x86_64 (chez-patches/0016), whose ucontext
+  # the arm64 shards above don't read: bionic names the x86_64 registers in an
+  # enum, not as macros. Only the provisioned Chez is built (termux-build.sh
+  # --chez-only), on a native x86_64 runner, and cached as the arm64 one is.
+  android-x86_64-faultcontext:
+    name: Android x86_64 (bionic) faultcontext
+    needs: plan
+    if: needs.plan.outputs.android == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+      - name: Month (Termux image cache key)
+        id: month
+        run: echo "month=$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
+      - name: Restore Termux image
+        id: termux-image
+        uses: actions/cache/restore@v5
+        with:
+          path: ~/termux-image.tar
+          key: termux-docker-x86_64-${{ steps.month.outputs.month }}
+      - name: Pull Termux image
+        run: sh ci/pull-image.sh termux/termux-docker:x86_64 "$HOME/termux-image.tar"
+      - name: Save Termux image
+        if: steps.termux-image.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: ~/termux-image.tar
+          key: termux-docker-x86_64-${{ steps.month.outputs.month }}
+      - name: Bionic Chez cache key
+        id: bionic-chez
+        run: echo "key=bionic-chez-x86_64-$(sed -n 's/^V := //p' Makefile)-${{ hashFiles('host/chez/provision-chez.sh', 'host/chez/chez-patches/*.patch') }}" >> "$GITHUB_OUTPUT"
+      - name: Restore bionic Chez
+        id: bionic-chez-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: .cache/local
+          key: ${{ steps.bionic-chez.outputs.key }}
+      - name: Provision Chez and run faultcontext in Termux
+        run: |
+          mkdir -p target/release
+          chmod 777 target target/release
+          docker run --rm --entrypoint /system/bin/sh -v "$PWD":/src \
+            termux/termux-docker:x86_64 \
+            -c 'mkdir -p /tmp && chmod 1777 /tmp && exec /entrypoint.sh sh /src/ci/termux-build.sh --chez-only faultcontext JOLT_REQUIRE_LOCKFREE_CHEZ=1'
+      - name: Stage bionic Chez for the cache
+        if: always() && steps.bionic-chez-cache.outputs.cache-hit != 'true' && hashFiles('target/bionic-chez/**') != ''
+        run: |
+          rm -rf .cache/local
+          mkdir -p .cache
+          cp -R target/bionic-chez .cache/local
+      - name: Save bionic Chez
+        if: always() && steps.bionic-chez-cache.outputs.cache-hit != 'true' && hashFiles('target/bionic-chez/**') != ''
+        uses: actions/cache/save@v5
+        with:
+          path: .cache/local
+          key: ${{ steps.bionic-chez.outputs.key }}
+
   android:
     name: Android (bionic)
-    needs: [plan, android-gate]
+    needs: [plan, android-gate, android-x86_64-faultcontext]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - run: |
           test "${{ needs.plan.result }}" = success
-          case "${{ needs.android-gate.result }}" in
-            success) ;;
-            skipped) test "${{ needs.plan.outputs.android }}" = false ;;
-            *) exit 1 ;;
-          esac
+          for r in "${{ needs.android-gate.result }}" "${{ needs.android-x86_64-faultcontext.result }}"; do
+            case "$r" in
+              success) ;;
+              skipped) test "${{ needs.plan.outputs.android }}" = false ;;
+              *) exit 1 ;;
+            esac
+          done
 
   # `make build` on a Mac with no Chez on PATH, so makes provisions Chez 10.4.1
   # and the Makefile builds it with the host cc (#1601: xPack GCC 14.2.0-1's
@@ -264,6 +326,12 @@ jobs:
         run: make build
       - name: Run
         run: ./target/release/jolt -e '(println (+ 1 2))'
+      # The memory-fault report reads macOS's arm64 ucontext (chez-patches/0016);
+      # no other job runs it on a Mac. Needs only the Chez the build provisioned.
+      - name: Memory-fault report (faultcontext)
+        env:
+          JOLT_REQUIRE_LOCKFREE_CHEZ: "1"
+        run: make faultcontext
 
   # No AI-assistant attribution in what a push or PR adds: tools/attributioncheck.sh
   # over the pushed range (push) or the PR's commits and its description (PR).

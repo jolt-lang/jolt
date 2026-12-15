@@ -144,6 +144,16 @@
        ("sun.nio.fs.AbstractWatchKey$Event" "java.nio.file.WatchEvent")
        ("sun.nio.fs.PollingWatchService" "java.nio.file.WatchService")
        ("sun.nio.fs.PollingWatchService$PollingWatchKey" "java.nio.file.WatchKey")))
+    ("host/chez/java/priority-blocking-queue.ss"
+     (deps "host/chez/java/jutil-concurrent.ss")
+     (classes "PriorityBlockingQueue" "java.util.concurrent.PriorityBlockingQueue")
+     (statics)
+     (methods)
+     (tags "jx-pbq" "jx-pbq-itr")
+     (vars)
+     (supers
+       ("java.util.concurrent.PriorityBlockingQueue" "java.util.AbstractQueue" "java.util.concurrent.BlockingQueue" "java.io.Serializable")
+       ("java.util.concurrent.PriorityBlockingQueue$Itr" "java.util.Iterator")))
     ("host/chez/java/process.ss"
      (deps)
      (classes "ProcessBuilder" "ProcessBuilder$Redirect" "ProcessBuilder$Redirect$Type" "ProcessHandle" "java.lang.ProcessBuilder" "java.lang.ProcessBuilder$Redirect" "java.lang.ProcessBuilder$Redirect$Type" "java.lang.ProcessHandle")

@@ -18,7 +18,14 @@
 # shard of the CI gate, `ci-shard SHARD-SET=ci SHARD=i SHARDS=n`; the release
 # passes none). Every check here runs in the container,
 # since the host cannot execute a bionic binary.
+#
+# With --chez-only first, the GATES run without building jolt or running its
+# smokes: for gates that need only the provisioned Chez (tests.yml's x86_64
+# job runs faultcontext this way). make provisions the Chez they depend on.
 set -eu
+
+chez_only=
+if [ "${1:-}" = "--chez-only" ]; then chez_only=1; shift; fi
 
 # The Termux app starts every shell with termux-exec preloaded, which is what
 # makes a `#!/bin/sh` script run on a system with no /bin (Chez's configure is
@@ -63,16 +70,28 @@ cp -R /src "$work"
 cd "$work"
 rm -rf target
 
-make jolt-release
-
 # The Chez that make provisioned, handed back for tests.yml to cache: only the
 # installed prefix, not the tarball and build tree beside it. Skipped when the
 # host didn't open target/ to this user (release.yml doesn't cache it).
-if [ -w /src/target ]; then
-  rm -rf /src/target/bionic-chez
-  mkdir -p /src/target/bionic-chez
-  cp -R .cache/local/chezscheme-* /src/target/bionic-chez/
+hand_back_chez() {
+  if [ -w /src/target ] && ls -d .cache/local/chezscheme-* >/dev/null 2>&1; then
+    rm -rf /src/target/bionic-chez
+    mkdir -p /src/target/bionic-chez
+    cp -R .cache/local/chezscheme-* /src/target/bionic-chez/
+  fi
+}
+
+if [ -n "$chez_only" ]; then
+  [ "$#" -gt 0 ] || { echo "termux-build: --chez-only needs gates to run"; exit 1; }
+  # handed back even when a gate fails, so the next run starts from it
+  status=0
+  make -j"$(nproc)" "$@" || status=$?
+  hand_back_chez
+  exit "$status"
 fi
+
+make jolt-release
+hand_back_chez
 
 b=target/release/jolt
 {

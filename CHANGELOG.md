@@ -19,6 +19,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   surface when it is first called, names resolve at that call, and its frames
   are missing from stack traces. Analyzer by Isak Sky (#2155).
 
+- **`java.util.concurrent.PriorityBlockingQueue`.** PriorityQueue's heap
+  under a lock, unbounded: `add`, `offer` and `put` never wait, and
+  `remainingCapacity` is `Integer.MAX_VALUE`. `take` and the timed `poll` wait
+  as ArrayBlockingQueue's do, so a fiber parks instead of pinning its carrier
+  and an interrupt throws `InterruptedException`. It orders by the comparator
+  given to `(PriorityBlockingQueue. n cmp)`, a Clojure fn or a `Comparator`,
+  or by natural ordering. The comparator may park a fiber or call the queue
+  back. It also has `peek`, `element`, `remove`, `contains`,
+  `clear`, `drainTo`, `toArray`, `comparator`, `addAll`, `forEach` and
+  `removeIf`, and `seq` and `count` work on it. Iteration, `toArray`, `seq` and
+  `str` read a snapshot taken under the lock, as the JDK's iterator does.
+
 - **`java.lang.ref.Cleaner`.** `Cleaner/create`, `.register` and
   `Cleanable.clean`. An action runs once, either from `clean` or on a daemon
   thread after its referent is collected, and stays registered while the
@@ -478,6 +490,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   threw `ClassCastException` when called. A var whose value is not a fn is now
   re-exported as a `def` of that value. Dynamic vars are unchanged: they stay
   delegating fns, which follow the original's bindings when called.
+
+- **`LinkedBlockingQueue` and `ArrayBlockingQueue` refuse nil and fill their
+  API.** Inserting nil, or building one from a collection holding nil, throws
+  `NullPointerException`. It used to be stored, and then `poll` answered nil
+  for a queue that was not empty. `drainTo`, `remove(Object)`, `removeIf`,
+  `removeAll`, `retainAll` and the iterator's `remove` now work, where each
+  threw `IllegalArgumentException`. `(ArrayBlockingQueue. n fair coll)` used to
+  drop the collection, and now holds its elements.
+
+- **A fiber's first I/O wait on a reused descriptor number no longer wakes
+  for the previous owner's data.** The I/O poller reads an event from the
+  kernel before it looks the descriptor up. If the owner closed the
+  descriptor in between and a new socket got the same number, the old event
+  woke the new socket's wait. The caller retried and got `EAGAIN`, so no data
+  went to the wrong socket, but the wake was spurious. Each registration now
+  carries a generation, and the poller drops an event from an earlier
+  registration.
 
 - **A `java.lang.ref.ReferenceQueue` polled from several threads no longer
   crashes the process** (#2259). Each queue is backed by a Chez guardian, and

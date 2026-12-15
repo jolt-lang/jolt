@@ -1240,19 +1240,6 @@
   (list (cons "getBoolean"
               (lambda (k) (let ((v (sys-prop-value k))) (and v (jvm-string-ci=? v "true") #t))))))
 
-;; Double.valueOf, Double.parseDouble (as the Object it is once held) and new
-;; Double (io.ss's double-ctor) each hand back a NEW box on the JVM, so two of them are never
-;; identical?, a NaN included. jolt's reader, and a numeric literal, share one
-;; flonum per value (every NaN parsed from text is the same object), so these
-;; copy the result. It matters for a NaN: the JVM collections' Util.equiv and
-;; Util.equals test identity before anything else, and a NaN equals only itself.
-(define (jvm-new-double d)
-  (if (flonum? d)
-      (let ((b (make-bytevector 8)))
-        (bytevector-ieee-double-native-set! b 0 d)
-        (bytevector-ieee-double-native-ref b 0))
-      d))
-
 (register-class-ctor! "Float" (lambda (x) (jolt-parse-float x)))
 (register-class-statics! "Double"
   (list (cons "TYPE" "double")

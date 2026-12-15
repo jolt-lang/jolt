@@ -6,7 +6,7 @@ diff --git a/c/schsig.c b/c/schsig.c
   */
  
 +#if defined(__linux__) && !defined(_GNU_SOURCE)
-+/* jolt (chez-patches/0016): REG_RIP in ucontext.h and dladdr in dlfcn.h */
++/* jolt (chez-patches/0016): gregs in ucontext.h and dladdr in dlfcn.h */
 +#define _GNU_SOURCE
 +#endif
  #include "system.h"
@@ -29,7 +29,7 @@ diff --git a/c/schsig.c b/c/schsig.c
  
  static void handle_signal(INT sig, siginfo_t *si, void *data);
  static IBOOL enqueue_scheme_signal(ptr tc, INT sig);
-@@ -778,6 +792,357 @@
+@@ -778,6 +792,385 @@
      sigaction(sig, &act, (struct sigaction *)0);
  }
  
@@ -223,12 +223,15 @@ diff --git a/c/schsig.c b/c/schsig.c
 +  *pc = *sfp = *cp = 0;
 +#if !defined(PORTABLE_BYTECODE)
 +  if (data == NULL) return;
-+# if defined(__linux__) && defined(__x86_64__) && defined(REG_RIP)
++# if defined(__linux__) && defined(__x86_64__)
 +  {
 +    ucontext_t *uc = (ucontext_t *)data;
-+    *pc = (uptr)uc->uc_mcontext.gregs[REG_RIP];
-+    *sfp = (uptr)uc->uc_mcontext.gregs[REG_R13];
-+    *cp = (uptr)uc->uc_mcontext.gregs[REG_R15];
++    /* by number, the kernel's order (asm/sigcontext.h): r8..r15 at 0..7, rip
++       at 16. Each libc names them its own way (REG_RIP is a macro in glibc,
++       only an enum in bionic), so there is no one test for the names. */
++    *pc = (uptr)uc->uc_mcontext.gregs[16];
++    *sfp = (uptr)uc->uc_mcontext.gregs[5];
++    *cp = (uptr)uc->uc_mcontext.gregs[7];
 +  }
 +# elif defined(__linux__) && defined(__aarch64__)
 +  {
@@ -260,11 +263,30 @@ diff --git a/c/schsig.c b/c/schsig.c
 +/* The signal was sent (kill, raise, pthread_kill, sigqueue) rather than
 +   raised by a faulting instruction: si_addr is not an address then, and
 +   returning from the handler runs on rather than faulting again. */
-+static IBOOL jolt_fault_sent(siginfo_t *si) {
++static IBOOL jolt_fault_sent(siginfo_t *si, uptr pc) {
 +  if (si == NULL) return 1;
 +  if (si->si_code == SI_USER || si->si_code == SI_QUEUE) return 1;
 +#ifdef SI_TKILL
 +  if (si->si_code == SI_TKILL) return 1;
++#endif
++#ifdef __APPLE__
++  /* Darwin gives a sent signal the si_code of a fault. One the thread sent
++     itself stops it just past the system call instruction, which no fault
++     does; one from elsewhere can land anywhere, and reads as a fault. PC is in
++     a loaded image before the bytes behind it are read. */
++  {
++    Dl_info di;
++    if (pc != 0 && dladdr(TO_VOIDP(pc), &di)) {
++# if defined(__aarch64__)
++      if ((pc & 3) == 0 && *(unsigned int *)TO_VOIDP(pc - 4) == 0xd4001001) return 1; /* svc #0x80 */
++# elif defined(__x86_64__)
++      unsigned char *p = (unsigned char *)TO_VOIDP(pc);
++      if (p[-2] == 0x0f && p[-1] == 0x05) return 1; /* syscall */
++# endif
++    }
++  }
++#else
++  (void)pc;
 +#endif
 +  return 0;
 +}
@@ -275,12 +297,13 @@ diff --git a/c/schsig.c b/c/schsig.c
 +static IBOOL jolt_fault_report(INT sig, siginfo_t *si, void *data, ptr tc, jolt_fault_stack *fs) {
 +  char line[320], where[64];
 +  uptr pc, sfp, cp, nth;
-+  IBOOL sent = jolt_fault_sent(si);
++  IBOOL sent;
 +  ptr code = (ptr)0;
 +  nth = __sync_add_and_fetch(&fault_report_count, 1);
 +  fs->ok = 0;
 +  if (fault_report_mode == JOLT_FAULT_OFF) return 0;
 +  jolt_fault_regs(data, &pc, &sfp, &cp);
++  sent = jolt_fault_sent(si, pc);
 +  /* the frames to save: only from Scheme code, whose frame pointer is live in
 +     its register, and only from a thread the error will be raised on */
 +  if (tc != (ptr)0 && !THREAD_GC(tc)->during_alloc && pc != 0 && jolt_fault_in_code(pc)
@@ -356,8 +379,13 @@ diff --git a/c/schsig.c b/c/schsig.c
 +    sigaction(sig, &act, (struct sigaction *)0);
 +    /* a faulting instruction faults again on return; a sent signal would not
 +       come back, so send it again: blocked while this handler runs, it is
-+       delivered, with the default action, as the handler returns */
++       delivered, with the default action, as the handler returns. Always on
++       Darwin, where a signal from elsewhere cannot be told from a fault. */
++#ifdef __APPLE__
++    raise(sig);
++#else
 +    if (sent) raise(sig);
++#endif
 +    return 1;
 +  }
 +  jolt_fault_write("jolt: (JOLT_FAULT=abort dumps core here instead; JOLT_FAULT=off silences this)\n");
@@ -387,7 +415,7 @@ diff --git a/c/schsig.c b/c/schsig.c
  static void handle_signal(INT sig, UNUSED siginfo_t *si, UNUSED void *data) {
  /* printf("handle_signal(%d) for tc %x\n", sig, UNFIX(get_thread_context())); fflush(stdout); */
    /* check for particular signals */
-@@ -817,9 +1182,13 @@
+@@ -817,9 +1210,13 @@
  #endif /* SIGBUS */
          case SIGSEGV: {
              ptr tc = get_thread_context();
@@ -401,7 +429,7 @@ diff --git a/c/schsig.c b/c/schsig.c
              else
                  S_error_reset("invalid memory reference");
              break;
-@@ -1014,6 +1383,8 @@
+@@ -1014,6 +1411,8 @@
    Sforeign_symbol("(cs)jolt_signal_relay_fd", (void *)s_jolt_signal_relay_fd);
    Sforeign_symbol("(cs)jolt_signal_relay_set", (void *)s_jolt_signal_relay_set);
    Sforeign_symbol("(cs)jolt_signal_interrupt_init", (void *)s_jolt_signal_interrupt_init);
