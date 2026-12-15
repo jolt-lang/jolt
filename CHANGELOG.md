@@ -15,7 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   everything at load. Code that never runs is never compiled, so a program
   that calls little of what it loads starts several times faster: a cold
   `(require 'sci.core)` drops from about 2 s to 0.3 s. `JOLT_ON_DEMAND=1` does
-  the same for any command (with `JOLT_AOT_CACHE=0`). Compile errors in a fn
+  the same for any command. Either way the AOT cache is off. Compile errors in a fn
   surface when it is first called, names resolve at that call, and its frames
   are missing from stack traces. Analyzer by Isak Sky (#2155).
 

@@ -393,15 +393,13 @@
     (jolt-run-expr-string expr (seq->list app-args) (jolt-truthy? print?))
     jolt-nil))
 (def-var! "jolt.host" "read-all-stdin" (lambda () (jolt-read-all-stdin)))
-;; `jolt script` (jolt.main): load with the on-demand analyzer and the AOT cache
-;; off, for this process only. Both are probed by name: an app image built
-;; without the compiler has no ondemand.ss.
+;; `jolt script` (jolt.main): load with the on-demand analyzer, for this process
+;; only; the AOT cache is off with it (loader.ss aot-cache-enabled?). Probed by
+;; name: an app image built without the compiler has no ondemand.ss.
 (def-var! "jolt.host" "script-mode!"
   (lambda ()
-    (let ((od (sa-baked-global 'od-force-enable!))
-          (aot (sa-baked-global 'aot-cache-off!)))
+    (let ((od (sa-baked-global 'od-force-enable!)))
       (when (procedure? od) (od))
-      (when (procedure? aot) (aot))
       jolt-nil)))
 
 ;; Does the project dir have a config file — a deps.edn, or a bb.edn, which

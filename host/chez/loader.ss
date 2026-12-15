@@ -910,14 +910,17 @@
     (and (string? e) (fx>? (string-length e) 0)
          (or (string=? e "0") (string-ci=? e "false")
              (string-ci=? e "no") (string-ci=? e "off")))))
-;; Set by `jolt script` (aot-cache-off!), which needs the cache off for its
-;; on-demand loads: capturing a load makes every form take the full compiler.
-;; In-process rather than JOLT_AOT_CACHE=0, which a child jolt would inherit.
-(define aot-cache-forced-off #f)
-(define (aot-cache-off!) (set! aot-cache-forced-off #t))
+;; The on-demand analyzer (ondemand.ss: JOLT_ON_DEMAND=1, `jolt script`) turns the
+;; cache off whatever JOLT_AOT_CACHE says. It resolves a fn's names and macros at
+;; the first call, while capturing a load compiles every form eagerly, so a program
+;; could answer differently on a miss, on the capturing run and on a hit. Looked up
+;; by name: an app image built without the compiler has no ondemand.ss.
+(define (aot-on-demand?)
+  (let ((p (sa-baked-global 'od-enabled?)))
+    (and (procedure? p) (p))))
 (define (aot-cache-enabled?)
-  (and (not aot-cache-forced-off)
-       (not (aot-env-off? "JOLT_AOT_CACHE"))))   ; unset/empty → default ON
+  (and (not (aot-env-off? "JOLT_AOT_CACHE"))   ; unset/empty → default ON
+       (not (aot-on-demand?))))
 ;; A cached fasl is only valid for the runtime that emitted it, and the version
 ;; string alone does not pin one: `git describe` reports the same "…-dirty" for
 ;; every edit in a working tree, so successive builds out of one checkout all

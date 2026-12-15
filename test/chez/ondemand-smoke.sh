@@ -159,5 +159,40 @@ else
   pass=$((pass + 1))
 fi
 
+# On-demand keeps the AOT cache off, even with JOLT_AOT_CACHE=1: a load the cache
+# captures compiles eagerly, so a macro redefined before a fn's first call would
+# answer 2 on the first run and 1 once cached. Three runs of unchanged source must
+# agree and write no namespace artifact. The plain runs after them show that the
+# same project does fill the cache, so the empty-cache check is not vacuous.
+proj="$tmp/cacheproj"
+mkdir -p "$proj/src"
+echo '{:paths ["src"]}' >"$proj/deps.edn"
+cat >"$proj/src/odcache.clj" <<'CLJ'
+(ns odcache)
+(defmacro version [] 1)
+(defn answer [] (version))
+(defmacro version [] 2)
+(defn -main [& _] (println (answer)))
+CLJ
+case "$jolt" in /*) jolt_abs="$jolt" ;; *) jolt_abs="$root/$jolt" ;; esac
+run_cacheproj() {
+  (cd "$proj" && JOLT_NO_USER_DEPS=1 JOLT_AOT_ASYNC=0 JOLT_AOT_CACHE=1 \
+    JOLT_CACHE_DIR="$tmp/aot" "$jolt_abs" run -m odcache) 2>>"$tmp/cacheproj.err" | tr -d '\r'
+}
+cached_artifacts() { find "$tmp/aot" -name 'odcache*' 2>/dev/null | wc -l | tr -d ' '; }
+od_runs="$(export JOLT_ON_DEMAND=1; for _ in 1 2 3; do run_cacheproj; done | tr '\n' ' ')"
+od_artifacts="$(cached_artifacts)"
+plain_runs="$(unset JOLT_ON_DEMAND; for _ in 1 2 3; do run_cacheproj; done | tr '\n' ' ')"
+plain_artifacts="$(cached_artifacts)"
+if [ "$od_runs" != '2 2 2 ' ] || [ "$od_artifacts" -ne 0 ] \
+   || [ "$plain_runs" != '1 1 1 ' ] || [ "$plain_artifacts" -eq 0 ]; then
+  echo "FAIL: on-demand with the AOT cache: got '$od_runs' ($od_artifacts cached), plain '$plain_runs' ($plain_artifacts cached); want '2 2 2 ' (0), '1 1 1 ' (> 0)" >&2
+  cat "$tmp/cacheproj.err" >&2
+  fails=$((fails + 1))
+else
+  echo "PASS: on-demand keeps the AOT cache off (3 runs agree)"
+  pass=$((pass + 1))
+fi
+
 echo "ondemand-smoke: $pass passed, $fails failed"
 [ "$fails" -eq 0 ]
