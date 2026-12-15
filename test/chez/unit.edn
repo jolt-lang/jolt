@@ -2559,6 +2559,10 @@
   ;; yamlscript ys.v0 re-export idiom: intern a wrapper fn, merge the source
   ;; macro's meta onto it.
   {:suite "intern" :expr "(do (defmacro am-src [x] (list (quote +) x 1)) (def am-tgt @#'am-src) (alter-meta! #'am-tgt merge (meta #'am-src)) (load-string \"(am-tgt 5)\"))" :expected "6"}
+  ;; alter-meta! holds the reference's monitor, as the JVM's synchronized alterMeta
+  ;; does, so no update from another thread is lost (an atom, a var, a ref, an
+  ;; agent and a namespace each count every call)
+  {:suite "intern" :expr "(do (def amr-v 0) (create-ns 'amr-ns) (let [refs [(atom 0) #'amr-v (ref 0) (agent 0) (the-ns 'amr-ns)]] (doseq [x refs] (run! deref (doall (for [_ (range 8)] (future (dotimes [_ 250] (alter-meta! x update :amr (fnil inc 0)))))))) (mapv #(:amr (meta %)) refs)))" :expected "[2000 2000 2000 2000 2000]"}
   {:suite "instance? / bound-class" :expr "(let [c java.util.Map] (instance? c {:a 1}))" :expected "true"}
   {:suite "instance? / bound-class" :expr "(let [c java.util.Map] (instance? c 42))" :expected "false"}
   {:suite "instance? / bound-class" :expr "(instance? (class \"hello\") \"hello\")" :expected "true"}

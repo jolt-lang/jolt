@@ -472,6 +472,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   test. Two pollers could also get the same reference, or a reference could
   be lost. A queue now holds a lock while it takes entries out, so each
   reference comes off the queue exactly once.
+- **`alter-meta!` keeps every update when several threads change one
+  reference's metadata.** It read the metadata, applied the function and wrote
+  the result without holding anything across the three, so two threads could
+  read the same map and one write replaced the other: 8 futures × 1000 calls
+  on one atom kept between about 1,700 and 4,200 of the 8,000. `alter-meta!`
+  and `reset-meta!` now hold the reference's own monitor, the one `locking`
+  takes, as the JVM's synchronized `alterMeta` and `resetMeta` do. That covers a var, an atom, a
+  ref, an agent and a namespace. A process that hasn't started a second
+  thread doesn't take the monitor.
 
 - **A `java.lang.ref.Reference` makes one trip through its queue, as on the
   JVM.** A reference that `.enqueue` put on its queue was put there again when
