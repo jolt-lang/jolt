@@ -14,9 +14,10 @@
 
 ;; ---- the collection wakeup ----
 ;; A persistent wakeup is needed because a collector cannot take the mutex of
-;; a thread it has stopped: a daemon waits on one, and the collection wakes it. Use an auto-reset event on Windows and a pipe with
-;; at most one outstanding byte on POSIX. All foreign symbols and storage are
-;; resolved before the wakeup is installed.
+;; a thread it has stopped: a daemon waits on one, and the collection wakes it.
+;; Use an auto-reset event on Windows and a pipe with at most one outstanding
+;; byte on POSIX. All foreign symbols and storage are resolved before the wakeup
+;; is installed.
 (define-win32-proc gc-wakeup-win-create
   "kernel32.dll" "CreateEventW" (void* int int void*) void*)
 (define-win32-proc gc-wakeup-win-set
@@ -176,10 +177,13 @@
 ;; queue's costs its waiters one spurious wake.
 ;;
 ;; rq-waiting counts the remove() calls waiting per queue. A waiter is counted
-;; BEFORE its first look at the queue, so a collection after that look always
-;; reaches it: the daemon takes the queue's mutex to wake it, and the waiter holds
-;; that mutex from its look until it is parked. Started on the first remove()
-;; that has to wait, so a program that never blocks on a queue has no daemon.
+;; BEFORE the look at the queue that decides whether it parks (the fast-path
+;; poll ahead of that only answers a reference already there), so a collection
+;; after that look always reaches it: the daemon takes the queue's mutex to wake
+;; it, and the waiter holds that mutex from its look until it is parked. It
+;; stays counted while a virtual thread is parked (rq-remove). Started on the
+;; first remove() that has to wait, so a program that never blocks on a queue
+;; has no daemon.
 (define rq-waiting (make-eq-hashtable))   ; queue -> waiting remove() calls
 (define rq-waiting-mutex (make-mutex))
 (define rq-handler-mutex (make-mutex))
@@ -225,10 +229,18 @@
     (let ((r (rq-poll q)))
       (if (not (jolt-nil? r))
           r
-          (begin
+          (let ((counted? #f))
             (rq-handler-ensure-started!)
+            ;; A virtual thread's park leaves this dynamic-wind and its resume
+            ;; re-enters it. The waiter stays counted across the park, which is
+            ;; when it most needs the handler, so it is counted once and given
+            ;; back only on a real exit (jolt-park-unwinding?, as
+            ;; jolt-call-blocked-on does).
             (dynamic-wind
-              (lambda () (rq-waiting-update! q 1))
+              (lambda ()
+                (unless counted?
+                  (set! counted? #t)
+                  (rq-waiting-update! q 1)))
               (lambda ()
                 (jolt-cv-wait-interruptibly "ReferenceQueue.remove"
                   (rq-mutex-of q) (rq-cv-of q) (and (positive? ms) (jolt-timeout ms))
@@ -237,7 +249,10 @@
                       (cond ((not (jolt-nil? r)) r)
                             (timed-out? jolt-nil)
                             (else jolt-cv-again))))))
-              (lambda () (rq-waiting-update! q -1))))))))
+              (lambda ()
+                (when (and counted? (not (jolt-park-unwinding?)))
+                  (set! counted? #f)
+                  (rq-waiting-update! q -1)))))))))
 (define (a-ref-queue? x) (and (jhost? x) (string=? (jhost-tag x) "ref-queue")))
 ;; the queue a reference was made with, or #f
 (define (reference-queue r)

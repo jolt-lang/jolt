@@ -5,7 +5,8 @@
 ;; - a reference cleared by the program is not enqueued when its referent goes
 ;; - a reference enqueued by hand comes off once, not again when its referent goes
 ;; - blocked remove() calls are each handed a reference the collector enqueued,
-;;   several waiters on one queue included; a virtual thread's remove() too
+;;   several waiters on one queue included; a virtual thread's remove() too,
+;;   woken by an enqueue and by the collection
 ;; - a thread blocked in remove() is thrown out by an interrupt
 (import '[java.lang.ref ReferenceQueue WeakReference])
 
@@ -82,6 +83,21 @@
   (Thread/sleep 50)
   (.enqueue r)
   (check "remove on a virtual thread" (identical? r (deref out 3000 :timeout))))
+
+;; a virtual thread's remove() is woken by the collection too: the fiber parks,
+;; and the park must not take it off the handler's list of waiting queues. The
+;; wait is untimed, so nothing but the collection can end it: a timed park's
+;; deadline poke would hide a waiter the handler has lost.
+(let [q (ReferenceQueue.)
+      holder (atom (object-array 1))
+      r (WeakReference. @holder q)
+      out (promise)]
+  (Thread/startVirtualThread (fn [] (deliver out (.remove q))))
+  (Thread/sleep 100)
+  (reset! holder nil)
+  (collect-until #(realized? out))
+  (check "a virtual thread's remove is woken by the collection"
+         (identical? r (deref out 0 :timeout))))
 
 ;; an interrupt ends a blocked remove()
 (let [q (ReferenceQueue.)

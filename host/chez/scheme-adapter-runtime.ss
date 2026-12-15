@@ -54,10 +54,12 @@
 ;; sa-gc-install-after-collect! replaces that one with its own.
 (define sa-collect-handler-installed? #f)
 (define sa-gc-collect-guard (lambda (collect!) (collect!)))
-;; The cleanup wakeups, newest first. Read with the world stopped, so it is only
-;; ever replaced whole (one set! of a longer list), never changed in place.
-(define sa-gc-cleanup-wakeups '())
-(define sa-gc-cleanup-wakeups-mutex (make-mutex))
+;; The cleanup wakeups, newest first, in a box. Read with the world stopped, so
+;; the list is only ever replaced whole, never changed in place. Added by a CAS
+;; rather than under a lock: a lock taken here would be a bare one outside
+;; locks.ss (host/chez/lock-check.sh), and the adds come from daemons started
+;; under their own, different mutexes, so nothing else serializes them.
+(define sa-gc-cleanup-wakeups (box '()))
 ;; (sa-gc-add-cleanup-wakeup! wakeup): WAKEUP, a thunk, is called after every
 ;; collection jolt runs, with the world still stopped: java.lang.ref.Cleaner's
 ;; daemon (cleaner.ss) drains its guardian when woken, and the reference
@@ -66,14 +68,16 @@
 ;; neither acquire a Scheme lock nor run a user callback.
 (define (sa-gc-collect-and-notify! collect!)
   (sa-gc-collect-guard collect!)
-  (for-each (lambda (wake) (wake)) sa-gc-cleanup-wakeups))
+  (for-each (lambda (wake) (wake)) (unbox sa-gc-cleanup-wakeups)))
 (define (sa-gc-set-collect-guard! guard)
   (set! sa-gc-collect-guard guard)
   (unless sa-collect-handler-installed?
     (collect-request-handler (lambda () (sa-gc-collect-and-notify! collect)))))
 (define (sa-gc-add-cleanup-wakeup! wakeup)
-  (with-mutex sa-gc-cleanup-wakeups-mutex
-    (set! sa-gc-cleanup-wakeups (cons wakeup sa-gc-cleanup-wakeups)))
+  (let retry ()
+    (let ((old (unbox sa-gc-cleanup-wakeups)))
+      (unless (sa-box-cas! sa-gc-cleanup-wakeups old (cons wakeup old))
+        (retry))))
   (sa-gc-set-collect-guard! sa-gc-collect-guard))
 
 ;; ---- collector debugging switches (Chez only) --------------------------------
