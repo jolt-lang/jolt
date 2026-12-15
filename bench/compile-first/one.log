@@ -1,0 +1,46 @@
+once cold
+workload-ready
+[986453 61899000]
+[986453 60192000]
+real 21.04
+user 20.19
+sys 0.74
+           778764288  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+               55315  page reclaims
+                   1  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                  99  voluntary context switches
+                 291  involuntary context switches
+           748587136  peak memory footprint
+settle=14 files=     521 size=210M	./cache-once-large
+once warm
+workload-ready
+[986453 36221000]
+[986453 15970000]
+real 1.80
+user 1.45
+sys 0.34
+           607584256  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+               44991  page reclaims
+                   1  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                   1  voluntary context switches
+                  19  involuntary context switches
+           581814080  peak memory footprint
+settle=0 files=     521 size=210M	./cache-once-large

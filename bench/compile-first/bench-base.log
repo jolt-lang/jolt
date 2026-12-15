@@ -1,0 +1,53 @@
+baseline cpu run file40.clj 114.1 2.4 0 42
+baseline cpu run file400.clj 167.7 0.1 0 42
+baseline cpu run file40.clj 108.5 0.1 0 42
+baseline cpu run file400.clj 161.3 0.1 0 42
+baseline cpu run file40.clj 114.7 0.1 0 42
+baseline cpu run file400.clj 168.9 0.1 0 42
+baseline cpu run -m 196.9 0.2 0 2000001178309 2000001178309 69 20
+baseline cpu run -m 195.7 70.8 1 2000001178309 2000001178309 26 20
+baseline cpu run -m 151.3 0.4 1 2000001178309 2000001178309 20 20
+baseline cpu run -m 179.5 0.2 0 2000001178309 2000001178309 50 20
+baseline cpu run -m 181.3 0.2 0 2000001178309 2000001178309 48 19
+baseline sci run check.clj 806.0 0.5 0 42
+baseline sci run check.clj 1543.1 4506.9 52 42
+baseline sci run check.clj 251.2 0.6 52 42
+baseline sci run nal-test.clj 272.5 0.7 52 SCI-FUNCTIONAL-TEST OK
+baseline sci script check.clj 206.8 0.7 52 42
+one cpu run file40.clj 106.7 0.2 0 42
+one cpu run file400.clj 163.2 0.1 0 42
+one cpu run file40.clj 109.1 0.1 0 42
+one cpu run file400.clj 164.8 0.1 0 42
+one cpu run file40.clj 110.5 0.1 0 42
+one cpu run file400.clj 162.8 0.1 0 42
+one cpu run -m 178.2 70.7 1 2000001178309 2000001178309 24 20
+one cpu run -m 144.1 0.3 1 2000001178309 2000001178309 20 20
+one cpu run -m 142.2 0.2 1 2000001178309 2000001178309 21 20
+one cpu run -m 181.7 67.4 1 2000001178309 2000001178309 24 20
+one cpu run -m 182.4 71.2 1 2000001178309 2000001178309 24 20
+one sci run check.clj 1627.7 4549.5 52 42
+one sci run check.clj 245.1 0.6 52 42
+sync cpu run file40.clj 111.3 0.1 0 42
+sync cpu run file400.clj 167.2 0.1 0 42
+sync cpu run file40.clj 109.2 0.1 0 42
+sync cpu run file400.clj 165.7 0.1 0 42
+sync cpu run file40.clj 104.1 0.1 0 42
+sync cpu run file400.clj 164.8 0.1 0 42
+sync cpu run -m 184.9 0.2 1 2000001178309 2000001178309 27 20
+sync cpu run -m 146.9 0.2 1 2000001178309 2000001178309 21 20
+sync cpu run -m 146.0 0.2 1 2000001178309 2000001178309 20 20
+sync cpu run -m 183.9 0.2 1 2000001178309 2000001178309 26 20
+sync cpu run -m 182.8 0.2 1 2000001178309 2000001178309 26 20
+sync sci run check.clj 7288.4 0.6 52 42
+sync sci run check.clj 212.4 0.6 52 42
+notierup cpu run file40.clj 105.5 0.1 0 42
+notierup cpu run file400.clj 153.3 0.1 0 42
+notierup cpu run file40.clj 105.3 0.1 0 42
+notierup cpu run file400.clj 153.8 0.1 0 42
+notierup cpu run file40.clj 106.4 0.1 0 42
+notierup cpu run file400.clj 157.2 0.1 0 42
+notierup cpu run -m 416.0 0.2 0 2000001178309 2000001178309 156 155
+notierup cpu run -m 453.9 114.4 1 2000001178309 2000001178309 156 154
+notierup cpu run -m 141.7 0.2 1 2000001178309 2000001178309 20 20
+notierup cpu run -m 420.7 0.4 0 2000001178309 2000001178309 154 155
+notierup cpu run -m 413.8 0.2 0 2000001178309 2000001178309 155 156

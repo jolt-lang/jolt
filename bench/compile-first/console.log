@@ -1,0 +1,19 @@
+baseline
+;; jolt v0.8.34-390-g19ef6c9af repl — :repl/quit or ^D to exit
+user=> #'user/value
+user=> #'user/caller
+user=> 1
+user=> #'user/value
+user=> 2
+user=> error: Unable to resolve symbol: missing in this context (did you mean binding?)
+user=> 42
+user=> lean
+;; jolt v0.8.34-experiment repl — :repl/quit or ^D to exit
+user=> #'user/value
+user=> #'user/caller
+user=> 1
+user=> #'user/value
+user=> 2
+user=> error: Unable to resolve symbol: missing in this context (did you mean binding?)
+user=> 42
+user=>

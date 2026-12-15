@@ -1,0 +1,92 @@
+baseline script
+workload-ready
+[986453 354930000]
+[986453 28939000]
+real 1.74
+user 1.64
+sys 0.08
+           392642560  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+               30896  page reclaims
+                   1  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                   9  voluntary context switches
+                  10  involuntary context switches
+           366757248  peak memory footprint
+settle=0 files=       0 size=  0B	./cache-baseline-large
+baseline cold
+workload-ready
+[986453 88245000]
+[986453 26194000]
+real 9.84
+user 9.10
+sys 0.51
+           688242688  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+               48682  page reclaims
+                   1  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                  24  voluntary context switches
+                 362  involuntary context switches
+           658638784  peak memory footprint
+settle=0 files=       0 size=5.5M	./cache-baseline-large
+baseline second
+workload-ready
+[986453 57253000]
+[986453 40380000]
+real 22.63
+user 21.06
+sys 1.18
+           775110656  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+               55097  page reclaims
+                   1  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                  44  voluntary context switches
+                 881  involuntary context switches
+           744917056  peak memory footprint
+settle=15 files=     521 size=210M	./cache-baseline-large
+baseline warm
+workload-ready
+[986453 41264000]
+[986453 17280000]
+real 1.84
+user 1.48
+sys 0.34
+           607240192  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+               44967  page reclaims
+                   1  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                   2  voluntary context switches
+                  33  involuntary context switches
+           581453568  peak memory footprint
+settle=0 files=     521 size=210M	./cache-baseline-large

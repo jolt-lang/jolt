@@ -1,0 +1,25 @@
+PASS: (a) cold load output=42, cache files=1
+PASS: (b) warm load output=42
+PASS: (c) after edit output=99
+PASS: (c2) large-fixture edit invalidated, output=99
+PASS: (d) cold='macro-42' warm='macro-42'
+PASS: (e) cold='7' warm='7'
+PASS: (f) cold='got-hi' warm='got-hi'
+PASS: (g) cold=':subval' warm=':subval'
+PASS: (h) warm=42, :reload-after-edit=99
+PASS: (i) install-owned clojure.set produced 0 cache files
+PASS: (j) corrupt cache recovered, output=42, rebuilt .so
+PASS: (k) source and binary runtimes keyed separately under one version
+PASS: (l) macro-ns edit invalidated its consumer (v1 -> v2)
+PASS: (m) transitive dep edit invalidated the chain (v1 -> v2)
+PASS: (n) pruned 6 generations to 3, current one live
+FAIL: (o) cold=':overridden' warm=':overridden' (both want :overridden), artifact defines '' (want 'olib.top')
+PASS: (p) slurped file edit invalidated its reader (v1 -> v2)
+PASS: (p-load) a macro edited in a loaded file invalidated the namespace
+PASS: (q) io/resource edit invalidated its reader (r1 -> r2)
+PASS: (q2) an added resource invalidated the ns that probed for it
+PASS: (q3) an added resource invalidated the ns that probed the loader
+PASS: (r) cross-namespace macro read invalidated the consumer (w1 -> w2)
+PASS: (s) a required ns's resource edit reached the chain (d1 -> d2)
+PASS: (t) resource sidecars are per-namespace (2 for readers, 0 for mylib.core)
+tail: : No such file or directory

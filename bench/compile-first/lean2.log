@@ -1,0 +1,69 @@
+lean script
+workload-ready
+[986453 381205000]
+[986453 29132000]
+real 2.29
+user 1.85
+sys 0.14
+           391905280  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+               30945  page reclaims
+                   1  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                 524  voluntary context switches
+                 131  involuntary context switches
+           366380416  peak memory footprint
+settle=0 files=       0 size=4.0K	./cache-lean-large
+lean cold
+workload-ready
+[986453 40802000]
+[986453 17484000]
+real 63.33
+user 61.57
+sys 0.98
+           673660928  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+               49640  page reclaims
+                   1  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                 384  voluntary context switches
+                1037  involuntary context switches
+           667454848  peak memory footprint
+settle=0 files=     521 size=133M	./cache-lean-large
+lean warm
+workload-ready
+[986453 38081000]
+[986453 17117000]
+real 2.68
+user 1.71
+sys 0.67
+           604831744  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+               45014  page reclaims
+                   1  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                1389  voluntary context switches
+                 206  involuntary context switches
+           575588160  peak memory footprint
+settle=0 files=     521 size=133M	./cache-lean-large

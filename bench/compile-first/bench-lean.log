@@ -1,0 +1,37 @@
+baseline first eval (3.881334327161312, ['3']) startup 152.8
+baseline nrepl-value 30 0.14 ms range 0.11 0.21
+baseline nrepl-defn 30 0.27 ms range 0.24 0.63
+baseline nrepl-reload-40 7 6.64 ms range 6.01 7.68
+baseline nrepl-reload-400 7 58.74 ms range 57.46 62.96
+baseline watch-40 7 19.88 ms range 9.25 33.03
+baseline watch-400 7 67.2 ms range 59.75 84.77
+lean first eval (24.94470775127411, ['3']) startup 137.01
+lean nrepl-value 30 0.14 ms range 0.12 0.26
+lean nrepl-defn 30 0.94 ms range 0.81 3.6
+lean nrepl-reload-40 7 28.88 ms range 27.29 31.62
+lean nrepl-reload-400 7 278.7 ms range 271.08 287.8
+lean watch-40 7 37.16 ms range 31.6 51.91
+lean watch-400 7 297.8 ms range 280.11 319.67
+memo first eval (25.937332771718502, ['3']) startup 138.44
+memo nrepl-value 30 0.22 ms range 0.18 0.61
+memo nrepl-defn 30 0.66 ms range 0.55 3.88
+memo nrepl-reload-40 7 13.87 ms range 12.93 14.6
+memo nrepl-reload-400 7 112.87 ms range 110.22 118.66
+memo watch-40 7 17.12 ms range 15.32 52.73
+memo watch-400 7 128.19 ms range 116.95 358.05
+lean cpu run file40.clj 157.1 1.9 0 42
+lean cpu run file400.clj 412.6 0.1 0 42
+lean cpu run file40.clj 151.1 0.1 0 42
+lean cpu run file400.clj 416.5 0.1 0 42
+lean cpu run file40.clj 152.5 0.1 0 42
+lean cpu run file400.clj 415.6 0.1 0 42
+lean cpu run -m 169.4 0.2 1 2000001178309 2000001178309 20 20
+lean cpu run -m 139.3 0.2 1 2000001178309 2000001178309 21 21
+lean cpu run -m 144.5 0.2 1 2000001178309 2000001178309 21 21
+lean cpu run -m 168.6 0.2 1 2000001178309 2000001178309 20 20
+lean cpu run -m 167.1 0.2 1 2000001178309 2000001178309 20 20
+lean sci run check.clj 7205.8 0.5 52 42
+lean sci run check.clj 255.4 0.5 52 42
+lean sci run check.clj 253.0 0.5 52 42
+lean sci run nal-test.clj 336.2 0.6 52 SCI-FUNCTIONAL-TEST OK
+lean sci script check.clj 244.3 0.5 52 42

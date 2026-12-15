@@ -1,0 +1,83 @@
+===== test/chez/ondemand-smoke.sh =====
+PASS: test/chez/ondemand/arities_and_destructuring.clj
+PASS: test/chez/ondemand/catch-punt-fallback.clj
+PASS: test/chez/ondemand/compile-settings-capture.clj
+PASS: test/chez/ondemand/def_prescan.clj
+PASS: test/chez/ondemand/defs_and_meta.clj
+PASS: test/chez/ondemand/fallback-ns-isolation.clj
+PASS: test/chez/ondemand/loop_closures_letfn.clj
+PASS: test/chez/ondemand/multi-arity-self-punt.clj
+PASS: test/chez/ondemand/prim-hints.clj
+PASS: test/chez/ondemand/punt-macro-expand-once.clj
+PASS: test/chez/ondemand/punted-branch-compile-once.clj
+PASS: test/chez/ondemand/recur-in-punted-branch.clj
+PASS: test/chez/ondemand/toplevel_unchecked_math.clj
+PASS: test/chez/ondemand/try_binding_macros.clj
+PASS: ondemand-stats (unset: top-forms=0)
+PASS: ondemand-stats (enabled: top-forms=22 fns=8 arities=11 punts=0)
+PASS: jolt script (top-forms=3, environment untouched)
+ondemand-smoke: 17 passed, 0 failed
+exit=0
+
+===== test/chez/compile-path-smoke.sh =====
+PASS: (a) compile returns the lib symbol
+PASS: (a2) .so and .meta written under *compile-path*
+PASS: (b) later process gets the compiled value
+PASS: (b2) loaded from the artifact
+PASS: (c) artifact loads with the source removed
+PASS: (d) edited source wins over the stale artifact
+PASS: (e) edited dependency invalidates the artifact
+PASS: (f) refused artifact falls back to source
+PASS: (f2) source-less refused artifact explains itself
+PASS: (g) nil *compile-path* reports it
+PASS: (h0) compile reached the dynamically required ns
+PASS: (h) built binary is standalone
+PASS: (i) source-less compiled dep fails the build with a clear message
+
+compile-path smoke: 13 passed, 0 failed
+exit=0
+
+===== test/chez/aot-cache-env-smoke.sh =====
+PASS: (a) one one
+PASS: (b) 1
+PASS: (c) two two
+PASS: (d) unset unset
+PASS: (e) one one
+PASS: (e2) 1
+PASS: (f) 0
+PASS: (g) 1
+PASS: (h) 1100
+PASS: (h2) 11
+
+aot-cache-env smoke: 10 passed, 0 failed
+exit=0
+
+===== test/chez/aot-cache-source-path-smoke.sh =====
+PASS: (a) the classpath name, and io/resource opens it
+PASS: (b) the classpath name, and io/resource opens it
+PASS: (c) the classpath name, and io/resource opens it
+PASS: (c) a cache hit
+PASS: (d) the classpath name, and io/resource opens it
+PASS: (d) a cache hit
+PASS: (e) load-file names the file by its absolute path
+PASS: (f) load-file keeps a leading ./
+
+aot-cache-source-path smoke: 8 passed, 0 failed
+exit=0
+
+===== test/chez/aot-cache-star-file-smoke.sh =====
+PASS: (a) *file* and *source-path* name the namespace's source
+PASS: (b) *file* and *source-path* name the namespace's source
+PASS: (c) the warm run is a cache hit
+PASS: (c) *file* and *source-path* name the namespace's source
+
+aot-cache-star-file smoke: 4 passed, 0 failed
+exit=0
+
+===== host/chez/watch-smoke.sh =====
+watch smoke: 13 passed, 0 failed
+exit=0
+
+===== host/chez/loaderconf.sh =====
+loaderconf: 43/43 passing, 0 baselined
+exit=0

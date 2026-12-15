@@ -1,0 +1,4 @@
+baseline
+((jolt-tier0-try-eval . #t) (t0-tierup! . #t) (t0-osr-compile! . #t) (jolt-form-cache-run . #t) (aot-compile-worker . #t) (jolt-make-deferred-fn . #t) (jolt-ondemand-try-eval . #t))
+lean
+((jolt-tier0-try-eval . #f) (t0-tierup! . #f) (t0-osr-compile! . #f) (jolt-form-cache-run . #f) (aot-compile-worker . #f) (jolt-make-deferred-fn . #f) (jolt-ondemand-try-eval . #t))

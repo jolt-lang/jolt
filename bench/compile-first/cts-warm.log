@@ -1,0 +1,2 @@
+cts: 243 namespaces: pass 6086, fail 134, error 0, hung 0, crash 0
+cts: passed (matches baseline)

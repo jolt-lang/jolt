@@ -1,0 +1,40 @@
+STACK-TRACE-RESULT pass 64 fail 0
+STACK-TRACE OK
+STACKTRACE-RESULT pass 8 fail 0
+STACKTRACE OK
+PASS: (u) form-boundary-truncated fasl detected, recompiled, healed
+PASS: (v) compiler-flag set! namespace hits its cache, set! stays in its own load
+PASS: (w) an embedded live value round-trips through the fasl
+PASS: (x) inert dep edit recompiles only the dep, consumer hits and sees v2
+PASS: (y) a dep that gained a macro invalidated the assumed-inert consumer
+PASS: (x2) a var an inert dep gains or drops reaches its consumer
+PASS: (aa) warm run from aa hashes each source once
+PASS: (aa) warm run from exp.jar hashes each source once
+PASS: (aa2) a warm require from a jar opens it once and closes it
+PASS: (aa3) a thread forked inside a jar require has no reader scope of its own
+PASS: (ad) a release jar warm-starts on stat alone; a SNAPSHOT still hashes
+PASS: (ad2) a release jar rewritten in place is read again
+PASS: (ab) an in-process reload after an edit loads the edit
+PASS: (ac) a project with data readers hits on its second run
+PASS: (ac2) nested reader namespaces (a) hit on the second run
+PASS: (ac2) nested reader namespaces (z) hit on the second run
+PASS: (ae) truncate: recovery recompile resolves get to clojure.core, cache not poisoned
+PASS: (ae) unmark: recovery recompile resolves get to clojure.core, cache not poisoned
+PASS: (af) uncreatable cache root: output=42, cache off
+PASS: (ag) read-only cache: hit served, a miss and an empty generation still run
+PASS: (ah) refer-replacement warning on a cold load and on a hit
+PASS: (ai) an eval'd def warns once on a cold load and on a hit
+PASS: (aj) two copies of one source keep their own resource reads
+PASS: (ak) one checkout under two classpaths keeps each one's resource
+PASS: (al) a recovery recompile survives a hook its failed load registered
+PASS: (t0-a) Tier-0 miss publishes; parity uncached == miss == warm (compiled) hit
+PASS: (t0-b) throwing namespace admits nothing
+PASS: (t0-c) corrupt .so heals on the next run
+PASS: (t0-d) source edit after a hit misses, republishes and hits
+PASS: (t0-e) :reload and :reload-all bypass the cache and reflect edits
+PASS: (t0-f) concurrent processes racing on one miss all succeed and then hit
+PASS: (t0-g) namespace with FFI forms caches via Tier-0 + compiler punt and hits .so
+PASS: (t0-h) narrowing: inert dep edit misses the dep alone; macro dep edit misses its consumer
+PASS: (t0-i) read-only cache miss runs on Tier-0 alone (miss-readonly)
+
+aot-cache smoke: 34 passed, 0 failed

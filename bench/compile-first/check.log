@@ -1,0 +1,28 @@
+[jolt.aot] hash app
+[jolt.aot] miss app
+[jolt.aot] hash helper
+[jolt.aot] miss helper
+side
+42 13
+[jolt.aot] hash app
+[jolt.aot] hash helper
+[jolt.aot] hit app
+[jolt.aot] hit helper
+side
+42 13
+[jolt.aot] hash app
+[jolt.aot] hash helper
+[jolt.aot] miss app
+[jolt.aot] miss helper
+[jolt.aot] hash helper
+side
+43 13
+side
+43 13
+Unhandled exception: expected
+  trace:
+    app/boom (./src/app.clj:3)
+    app/-main (./src/app.clj:6)
+    with-entry-bindings
+    run-ns
+       4
