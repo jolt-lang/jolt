@@ -1245,6 +1245,15 @@
 (define (date-equals? obj o) (and (jinst? o) (= (jinst-ms obj) (jinst-ms o))))
 (define (date-before? obj o) (< (jinst-ms obj) (ms-of o)))
 (define (date-after? obj o) (> (jinst-ms obj) (ms-of o)))
+;; Date.compareTo(Date): by epoch ms, as compare on two dates. A nil argument is
+;; the JVM's NullPointerException, and anything else fails the cast to Date.
+(define (date-compare-to obj o)
+  (cond ((jinst? o) (let ((x (jinst-ms obj)) (y (jinst-ms o)))
+                      (cond ((< x y) -1) ((> x y) 1) (else 0))))
+        ((jolt-nil? o) (throw-jvm 'NullPointerException jolt-nil))
+        (else (throw-jvm 'ClassCastException
+                         (string-append "class " (jolt-class-name o)
+                                        " cannot be cast to class java.util.Date")))))
 (define (jts-get-nanos obj)
   (* 1000000 (inst-floor-mod (exact (truncate (jinst-ms obj))) 1000)))
 (register-method-arm! arm-priority-date
@@ -1269,6 +1278,7 @@
                 (and (pair? args) (date-equals? obj (car args)))))
              ((string=? method-name "before") (date-before? obj (car (seq->list rest-args))))
              ((string=? method-name "after") (date-after? obj (car (seq->list rest-args))))
+             ((string=? method-name "compareTo") (date-compare-to obj (car (seq->list rest-args))))
              (else (dispatch-miss obj method-name (if (jolt-nil? rest-args) '() (seq->list rest-args))))))
       (else 'pass))))
 ;; Record call-site resolvers for java.util.Date (jinst) and java.sql.Timestamp
@@ -1281,6 +1291,7 @@
         ((string=? name "equals")            (and (fx=? n 1) date-equals?))
         ((string=? name "before")            (and (fx=? n 1) date-before?))
         ((string=? name "after")             (and (fx=? n 1) date-after?))
+        ((string=? name "compareTo")         (and (fx=? n 1) date-compare-to))
         ((string=? name "toInstant")         (and (fx=? n 0) date-to-instant))
         ((string=? name "getYear")           (and (fx=? n 0) date-get-year))
         ((string=? name "getMonth")          (and (fx=? n 0) date-get-month))

@@ -630,7 +630,10 @@
         (cons "unchecked_multiply" jolt-uncmul2) (cons "remainder" jolt-rem)
         (cons "lt" jolt-lt2) (cons "gt" jolt-gt2)
         (cons "lte" jolt-le2) (cons "gte" jolt-ge2)
-        (cons "equiv" jolt-num-equiv)))
+        (cons "equiv" jolt-num-equiv)
+        ;; Numbers.compare(x, y): -1 when x < y, 1 when y < x, else 0, by lt both
+        ;; ways as the JVM does, so a NaN on either side answers 0.
+        (cons "compare" (lambda (x y) (cond ((jolt-lt2 x y) -1) ((jolt-lt2 y x) 1) (else 0))))))
 
 (define (now-millis)
   (let ((t (current-time 'time-utc)))
