@@ -313,7 +313,6 @@
 
 (define (od-mode-punt-reason)
   (cond
-    ((t0-compiled-only) 'compiled-only)
     ((t0-compile-files?) 'compile-files)
     ((t0-build-aot-cache?) 'aot-cache)
     ((t0-gambit-target?) 'gambit)
