@@ -127,7 +127,7 @@ check_eq "i: killed by SIGBUS" "$status" "$bus"
 
 # k. the same from another process, where the signal stops the thread anywhere.
 #    Blocked in a system call it is always told from a fault. A busy thread on
-#    macOS can still read as faulting at the load or store it was stopped at
+#    macOS can still read as faulting at an access whose page fault was handled
 #    (jolt_fault_sent), so only the report and the death are asked of it there.
 sent_to() { # case, signal number, env...; as run, and kills the child itself
   c=$1; n=$2; shift 2

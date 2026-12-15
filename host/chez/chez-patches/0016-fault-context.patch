@@ -29,7 +29,7 @@ diff --git a/c/schsig.c b/c/schsig.c
  
  static void handle_signal(INT sig, siginfo_t *si, void *data);
  static IBOOL enqueue_scheme_signal(ptr tc, INT sig);
-@@ -778,6 +792,415 @@
+@@ -778,6 +792,434 @@
      sigaction(sig, &act, (struct sigaction *)0);
  }
  
@@ -271,6 +271,27 @@ diff --git a/c/schsig.c b/c/schsig.c
 +#endif
 +}
 +
++#if defined(__APPLE__) && defined(__aarch64__)
++/* Can INSN, at PC, have accessed FAR? It has to be a load or store, or dc zva
++   and its kind, whose base register is within an immediate offset of FAR. The
++   register still holds the base: an access that aborts writes nothing back. */
++static IBOOL jolt_fault_accesses(ucontext_t *uc, uptr pc, unsigned int insn, uptr far) {
++  unsigned int n = (insn >> 5) & 31;
++  uptr base, reach = 0x10000;                     /* the widest, 4095 * 16, and the access */
++  iptr d;
++  if ((insn & 0xfff80000) == 0xd5080000) n = insn & 31;                /* sys: dc zva, Xt */
++  else if ((insn & 0x0a000000) != 0x08000000) return 0;
++  else if ((insn & 0x3b200c00) == 0x38200800) return 1;                /* base + register: any */
++  if ((insn & 0x3b000000) == 0x18000000) { base = pc; reach = 0x100000; }  /* PC-relative */
++  else if (n < 29) base = (uptr)uc->uc_mcontext->__ss.__x[n];
++  else if (n == 29) base = (uptr)uc->uc_mcontext->__ss.__fp;
++  else if (n == 30) base = (uptr)uc->uc_mcontext->__ss.__lr;
++  else base = (uptr)uc->uc_mcontext->__ss.__sp;
++  d = (iptr)((far - base) << 8) >> 8;             /* the top byte is a tag, ignored */
++  return d <= (iptr)reach && -d <= (iptr)reach;
++}
++#endif
++
 +/* The signal was sent (kill, raise, pthread_kill, sigqueue) rather than
 +   raised by a faulting instruction: si_addr is not an address then, and
 +   returning from the handler runs on rather than faulting again. */
@@ -281,10 +302,11 @@ diff --git a/c/schsig.c b/c/schsig.c
 +     exception state, saved beside its registers: what last took it into the
 +     kernel. A sent signal is delivered on the way out of a system call or an
 +     interrupt, a fault's on the way out of the fault. The state can be stale,
-+     left by a page fault the kernel had already handled, so a fault has to fit
-+     the instruction at PC as well. One case is left: a signal from elsewhere
-+     that stops an arm64 thread, its last exception such a page fault, at a
-+     load or store reads as a fault there. So does a SIGBUS on x86_64. */
++     left by a page fault the kernel had already handled (and on arm64 an
++     interrupt clears the address but not the kind), so a fault has to fit the
++     instruction at PC as well. What is left reads as a fault: a signal from
++     elsewhere that stops an arm64 thread at the very access whose page fault
++     was handled, or a SIGBUS on x86_64 after one. */
 +  (void)sig;
 +  if (data == NULL) return 0;
 +# if defined(__aarch64__)
@@ -294,11 +316,8 @@ diff --git a/c/schsig.c b/c/schsig.c
 +    unsigned int ec = uc->uc_mcontext->__es.__esr >> 26;
 +    if (ec == 0x15) return 1;                                      /* svc */
 +    if (ec == 0x20) return (far & ~(uptr)3) != (pc & ~(uptr)3);    /* instruction abort: at PC */
-+    if (ec == 0x24) {                                              /* data abort: PC was fetched, so it reads */
-+      unsigned int insn = *(unsigned int *)TO_VOIDP(pc);
-+      return (insn & 0x0a000000) != 0x08000000                     /* no load or store, */
-+             && (insn & 0xfff80000) != 0xd5080000;                 /* nor dc zva and its kind */
-+    }
++    if (ec == 0x24)                                                /* data abort: PC was fetched, so it reads */
++      return !jolt_fault_accesses(uc, pc, *(unsigned int *)TO_VOIDP(pc), far);
 +    return 0;
 +  }
 +# else
@@ -445,7 +464,7 @@ diff --git a/c/schsig.c b/c/schsig.c
  static void handle_signal(INT sig, UNUSED siginfo_t *si, UNUSED void *data) {
  /* printf("handle_signal(%d) for tc %x\n", sig, UNFIX(get_thread_context())); fflush(stdout); */
    /* check for particular signals */
-@@ -817,9 +1240,13 @@
+@@ -817,9 +1259,13 @@
  #endif /* SIGBUS */
          case SIGSEGV: {
              ptr tc = get_thread_context();
@@ -459,7 +478,7 @@ diff --git a/c/schsig.c b/c/schsig.c
              else
                  S_error_reset("invalid memory reference");
              break;
-@@ -1014,6 +1441,8 @@
+@@ -1014,6 +1460,8 @@
    Sforeign_symbol("(cs)jolt_signal_relay_fd", (void *)s_jolt_signal_relay_fd);
    Sforeign_symbol("(cs)jolt_signal_relay_set", (void *)s_jolt_signal_relay_set);
    Sforeign_symbol("(cs)jolt_signal_interrupt_init", (void *)s_jolt_signal_interrupt_init);

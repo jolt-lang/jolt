@@ -437,9 +437,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The memory fault report keeps the stack through code at the start of a heap
   segment.** A procedure that a collection had put there ended the frame walk,
   and the error lost its saved frames. On macOS a fault signal sent from another
-  process is now reported as sent in all but one case: on arm64 (or for SIGBUS
-  on Intel) it can still read as a fault when the last exception was a page
-  fault.
+  process is now reported as sent, not as a fault at some address. One that
+  arrives just as the thread returns from a page fault the kernel handled can
+  still read as a fault.
 
 - **`jolt build` expands a redefined macro as `jolt run` does.** When a file
   defined a macro more than once, a built binary used the last definition for
