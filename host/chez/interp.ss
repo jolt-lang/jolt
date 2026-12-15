@@ -1515,11 +1515,12 @@
   (fields (mutable heat) (mutable state) (mutable proc) (mutable insts) (mutable ninsts)
           (mutable packed) (mutable size)
           file ns def-name renv rdef lbase free-names boxed once? self shared?
-          epoch                         ; jolt-resolve-epoch-in ns when the site was made
+          epoch                         ; jolt-resolve-epoch-in/names ns when the site was made
+          mepoch                        ; jolt-macro-epoch then (t0-expansion-miss)
           dyn                           ; t0-site-dyn when the site was made
           owner)                        ; its fn registry name when it can own
                                         ; protocol sites the specializer counts, else #f
-  (nongenerative jolt-t0-tier-v6))
+  (nongenerative jolt-t0-tier-v7))
 
 ;; The dynamic bindings the compiler reads, as they were when a site was made:
 ;; its source was analyzed under them, and a tier-up analyzes it again under the
@@ -1791,7 +1792,7 @@
                                     (unbox fbox) ns def-name (t0-intern-renv reenv)
                                     (t0-ir-get reenv t0-kw-def-name*) (t0-ir-get reenv t0-kw-line-base)
                                     free-names boxed once? self (and (fxzero? nc) (not self))
-                                    (jolt-resolve-epoch-in ns) (t0-site-dyn)
+                                    (jolt-resolve-epoch-in/names ns) jolt-macro-epoch (t0-site-dyn)
                                     (and (not self) owner))))
            (jolt-with-mutex t0-tierup-mu
              (set! t0-retained (+ t0-retained size)))
@@ -1799,10 +1800,21 @@
            tier))))
 
 ;; Analyzing the source again is the compile the site had only while nothing it
-;; names has been redefined since (rt.ss jolt-resolve-epoch): a macro, a refer,
-;; a protocol or a type. Past that it stays on Tier-0.
+;; names has been redefined since (rt.ss jolt-resolve-epoch): a refer, a
+;; protocol or a type. Past that it stays on Tier-0. A macro redefined is not
+;; one of them: the analysis is handed the expansions the site's own made
+;; (hc-expansion-replay), so a redefinition reaches it only where it would have
+;; to run a macro afresh -- and then t0-expansion-miss refuses the compile.
 (define (t0-tier-faithful? tier)
-  (fx=? (t0-tier-epoch tier) (jolt-resolve-epoch-in (t0-tier-ns tier))))
+  (fx=? (t0-tier-epoch tier) (jolt-resolve-epoch-in/names (t0-tier-ns tier))))
+;; hc-expansion-miss for TIER's tier-up: a macro call the kept expansions do not
+;; cover expands as the macro stands now, which is the site's expansion only if
+;; no macro has been redefined since the site was made.
+(define (t0-expansion-miss tier)
+  (and (not (fx=? (t0-tier-mepoch tier) jolt-macro-epoch))
+       (lambda (form)
+         (jolt-throw (jolt-ex-info "Tier-0: a macro was redefined since the site was made"
+                                   (jolt-hash-map))))))
 
 ;; The source to compile: unpacked, with an escaping own name bound to the
 ;; wrapper in each arity whose params do not shadow it.
@@ -1917,7 +1929,8 @@
                         (t0-guard-compile
                          (lambda ()
                            ;; the expansions unpacked with the source, replayed
-                           (parameterize ((hc-expansion-replay (make-eq-hashtable)))
+                           (parameterize ((hc-expansion-replay (make-eq-hashtable))
+                                          (hc-expansion-miss (t0-expansion-miss tier)))
                              (let ((v (cmp (t0-tier-source tier) (t0-tier-ns tier) (t0-tier-def-name tier)
                                            (t0-tier-reenv tier) (t0-tier-locals tier) #f
                                            (t0-tier-dyn tier) (t0-tier-owner tier))))
@@ -2058,7 +2071,7 @@
           ;; (#f when none): the compiled loop's code is named by it, so its
           ;; frames read as that fn's in a trace and in the sampler
           frame-name frame-rec)
-  (nongenerative jolt-t0-osr-v3))
+  (nongenerative jolt-t0-osr-v4))
 (define t0-osr-factor 10)
 
 ;; A loop's env keeps what the analyzer knew about every local in scope
@@ -2129,7 +2142,7 @@
                                           (t0-ir-get reenv t0-kw-def-name*)
                                           (t0-ir-get reenv t0-kw-line-base)
                                           (apply jolt-vector (append (car outer) own))
-                                          #f #f #f #f (jolt-resolve-epoch-in (t0-cctx-ns cctx)) (t0-site-dyn)
+                                          #f #f #f #f (jolt-resolve-epoch-in/names (t0-cctx-ns cctx)) jolt-macro-epoch (t0-site-dyn)
                                           #f    ; owner: a loop's code replaces no impl
                                           (list->vector (cdr outer)) base (length own)
                                           (t0-cctx-fn-frame cctx) (t0-cctx-fn-rec cctx))))
@@ -2247,7 +2260,8 @@
                            ;; its frame name; the compiled loop's frames look it
                            ;; up there
                            (when (and nm (vector? rec)) (srcreg-note-record! nm rec))
-                           (parameterize ((hc-expansion-replay (make-eq-hashtable)))
+                           (parameterize ((hc-expansion-replay (make-eq-hashtable))
+                                          (hc-expansion-miss (t0-expansion-miss tier)))
                              (let* ((form (t0-unpack (t0-tier-packed tier) (t0-tier-file tier)))
                                     (locals (t0-tier-locals tier))
                                     (kinds (t0-osr-kinds tier form locals))

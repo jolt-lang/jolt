@@ -2743,13 +2743,26 @@
 ;; specialize.ss spec-owner-reg; Tier-0's tier-up, interp.ss t0-tierup!) is
 ;; only faithful while this has not moved since the source was registered.
 ;;
-;; Two counters. This one moves for what reaches every namespace: a macro, a
+;; Three counters. This one moves for what reaches every namespace: a
 ;; protocol, a type, a namespace removed. A refer, an unmap, or a def taking a
 ;; name over from a refer changes what the name means in ONE namespace, and
 ;; moves only that namespace's (jolt-ns-resolve-bump!), so the sites of every
 ;; other namespace stay faithful. A site keeps jolt-resolve-epoch-in its own
 ;; namespace: the sum of both, which, as neither ever goes down, is the same
 ;; only while neither has moved.
+;;
+;; A macro's expander replaced moves the third, jolt-macro-epoch. It changes no
+;; name's resolution, only what a call to that macro expands to, and Tier-0
+;; keeps every expansion a site's analysis made and replays it on tier-up
+;; (host-contract.ss hc-expansion-log), so a site made before the redefinition
+;; tiers up as faithfully as one made after: jolt-resolve-epoch-in/names leaves
+;; this counter out, and a tier-up only fails when its analysis has to run a
+;; macro afresh after one was redefined (interp.ss t0-expansion-miss). Folded
+;; into the global counter, one defmacro run twice (loading core.async does it)
+;; kept every earlier fn in the process on Tier-0 for good (#2287). Readers that
+;; recompile from source without the expansions (the specializer's
+;; spec-owner-reg) still see it through jolt-resolve-epoch-in.
+(define jolt-macro-epoch 0)
 (define jolt-resolve-epoch 0)
 (define (jolt-resolve-epoch-bump!) (set! jolt-resolve-epoch (fx+ jolt-resolve-epoch 1)))
 (define jolt-ns-epochs (make-hashtable string-hash string=?))
@@ -2766,13 +2779,16 @@
       (let ((b (jolt-ns-epoch-box ns)))
         (jolt-with-mutex jolt-ns-epochs-mu (set-box! b (fx+ (unbox b) 1))))
       (jolt-resolve-epoch-bump!)))
-(define (jolt-resolve-epoch-in ns)
+(define (jolt-resolve-epoch-in/names ns)
   (if (string? ns)
       (fx+ jolt-resolve-epoch (unbox (jolt-ns-epoch-box ns)))
       jolt-resolve-epoch))
+(define (jolt-resolve-epoch-in ns)
+  (fx+ jolt-macro-epoch (jolt-resolve-epoch-in/names ns)))
 (define (var-root-set! c v)
   (when var-root-write-hook (var-root-write-hook c))
-  (when (and (var-cell-macro? c) (procedure? (var-cell-root c))) (jolt-resolve-epoch-bump!))
+  (when (and (var-cell-macro? c) (procedure? (var-cell-root c)))
+    (set! jolt-macro-epoch (fx+ jolt-macro-epoch 1)))
   (let ((l (hashtable-ref var-linked-tbl c #f)))
     (if l
         ;; The cell and the binding are ONE value, so the two writes are one
@@ -3365,10 +3381,28 @@
 ;; (host-contract.ss) expand it. The prelude emits each core/stdlib defmacro as a
 ;; def-var! of its (cross-compiled) expander followed by (mark-macro! ns name).
 ;; Kept in the cell, like meta — survives a later (def name ...) that
-;; replaces the expander but keeps the same cell, matching Clojure (a defmacro IS a
-;; def whose var carries :macro).
+;; replaces the expander but keeps the same cell. The JVM's bindRoot clears it
+;; there instead, so a defn over a macro is a fn on the JVM (jolt-sn8l).
 (define (mark-macro! ns name)
-  (let ((c (jolt-var ns name))) (var-cell-macro?-set! c #t) c))
+  (let ((c (jolt-var ns name))) (var-cell-macro-flag! c #t) c))
+;; The macro flag's writer for everything that turns a var into a macro or back
+;; (mark-macro!, alter-meta! :macro, .setMacro, .bindRoot). A flip on a var that
+;; already held a value changes what a call to it compiles to, an invoke or an
+;; expansion, in every namespace that names it, and a site compiled before it
+;; holds the old answer: a Tier-0 tier-up or a specializer recompile from that
+;; site's source would expand where the site called, or call where it expanded.
+;; So such a flip moves the global resolve epoch. A defmacro's FIRST definition
+;; flips its var right after the def binds it, before any site can have named
+;; it as a fn, which is what var-redefined? (set by def-var! when a def replaces
+;; a value) tells apart; a macro turned back into a fn always held one.
+(define (var-cell-macro-flag! c on?)
+  (let ((on? (and on? #t)))
+    (unless (eq? on? (and (var-cell-macro? c) #t))
+      (var-cell-macro?-set! c on?)
+      (when (if on?
+                (var-redefined? (var-cell-ns c) (var-cell-name c))
+                (not (jolt-var-unbound? (var-cell-root c))))
+        (jolt-resolve-epoch-bump!)))))
 (define (macro-var? cell) (and cell (var-cell-macro? cell) #t))
 ;; declare / (def name) with no init: reserve the cell ONLY if absent. An
 ;; existing root is left intact — Clojure's (def x) with no init does not clobber

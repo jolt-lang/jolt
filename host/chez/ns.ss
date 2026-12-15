@@ -1527,7 +1527,7 @@
 ;; defmacro vars derive :macro rather than storing it.
 (define (var-meta-sync-macro! cell m)
   (when (jolt-truthy? (jolt-get m jolt-kw-var-macro))
-    (var-cell-macro?-set! cell #t)))
+    (var-cell-macro-flag! cell #t)))
 ;; A deftype/reify declaring clojure.lang.IReference keeps its metadata in its
 ;; OWN field — its IMeta arm reads that field, never jolt's identity side table —
 ;; so writing the side table for such a value puts the metadata somewhere `meta`

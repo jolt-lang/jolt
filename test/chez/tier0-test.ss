@@ -2291,8 +2291,48 @@
             (ev "(defmacro tu-mac [] 1)")
             (ev "(defn tu-um [] (tu-mac))")
             (ev "(defmacro tu-mac [] 2)")
-            (ev "(dotimes [i 200] (tu-um))")
-            (ok "tier-up: a later macro redefinition" (equal? (ev "(tu-um)") 1))
+            (let ((n0 (tiered)))
+              (ev "(dotimes [i 200] (tu-um))")
+              (ok "tier-up: a later macro redefinition" (equal? (ev "(tu-um)") 1))
+              ;; the kept expansion is replayed, so the site still compiles (#2287)
+              (ok "tier-up: ...and the site compiles with the old expansion" (> (tiered) n0)))
+            ;; a macro redefined anywhere left every earlier site on Tier-0 (#2287)
+            (let ((n0 (tiered)) (f0 (stat-ref (jolt-tier0-stats) 'tier-failed)))
+              (jolt-compile-eval "(clojure.core/defn tum-g [x] (clojure.core/inc x))" "tum.hot")
+              (jolt-compile-eval "(clojure.core/defn tum-f [x] (clojure.core/+ (tum-g x) 1))" "tum.hot")
+              (ev "(defmacro tu-unrelated [] 1)")
+              (ev "(defmacro tu-unrelated [] 2)")
+              (ev "(dotimes [i 200] (tum.hot/tum-f i))")
+              (ok "tier-up: an unrelated macro redefinition leaves earlier sites faithful"
+                  (and (>= (- (tiered) n0) 2)
+                       (= f0 (stat-ref (jolt-tier0-stats) 'tier-failed)))))
+            ;; a site that gets hot while another form's compile is in progress
+            ;; (session/*in-emit?*, which makes the tier-up's compile start from
+            ;; fresh state) still replays its kept expansions
+            (let ((n0 (tiered)))
+              (ev "(def tu-ec (atom 0))")
+              (ev "(defmacro tu-ecm [] (swap! tu-ec inc) 1)")
+              (ev "(defn tu-ech [x] (+ x (tu-ecm)))")
+              (ev "(binding [jolt.backend-scheme.session/*in-emit?* true] (dotimes [i 200] (tu-ech i)))")
+              (ok "tier-up: inside another form's compile, a macro does not expand again"
+                  (and (> (tiered) n0) (eq? (ev "(= [@tu-ec (tu-ech 1)] [1 2])") #t))))
+            ;; a fn turned into a macro: a site compiled before calls the var (the
+            ;; expander, so the call throws, as on the JVM), and a tier-up that
+            ;; analyzed its source afresh expanded the call instead
+            (ev "(defn tu-fm [x] (* 2 x))")
+            (ev "(defn tu-fms [x] (try (tu-fm x) (catch Throwable _ :threw)))")
+            (ev "(defmacro tu-fm [x] (list 'clojure.core/+ 100 x))")
+            (ev "(dotimes [i 200] (tu-fms i))")
+            (ok "tier-up: a fn redefined as a macro does not change a site made before"
+                (eq? (ev "(= (tu-fms 1) :threw)") #t))
+            ;; and back: .bindRoot over a macro leaves a fn, and a site made
+            ;; before keeps the expansion it was compiled with
+            (ev "(defmacro tu-mf2 [x] (list 'clojure.core/+ 100 x))")
+            (ev "(defn tu-mf2s [x] (tu-mf2 x))")
+            (ev "(.bindRoot #'tu-mf2 (fn [x] (* 2 x)))")
+            (ev "(dotimes [i 200] (tu-mf2s i))")
+            (ok "tier-up: a macro turned into a fn does not change a site made before"
+                (eq? (ev "(= [(tu-mf2s 1) (tu-mf2 1)] [101 2])") #t))
             (ev "(defprotocol TuP (tu-pm [x]))")
             (ev "(defn tu-mk [] (reify TuP (tu-pm [_] :old)))")
             (ev "(defprotocol TuP (tu-pm [x]))")
