@@ -133,6 +133,11 @@
 (fs/delete-tree root)
 (check "delete-tree" (fs/exists? root) false)
 
+;; constants: babashka.fs's separators are strings, re-exported as values
+;; rather than wrapped as fns
+(check "path-separator" fs/path-separator (System/getProperty "path.separator"))
+(check "file-separator" fs/file-separator (System/getProperty "file.separator"))
+
 (if (empty? @failures)
   (println "FS-TEST OK")
   (do (doseq [f @failures] (println "FAIL:" f))

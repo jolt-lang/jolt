@@ -4215,7 +4215,7 @@
                   (begin (abq-enq! st v) #t)
                   (throw-jvm (quote IllegalStateException) "Queue full"))))))
         (cons "contains" (lambda (self v)
-          (and (memp (lambda (a) (jolt=2 a v)) (abq-snapshot self)) #t)))
+          (and (memp (lambda (a) (objects-equals? v a)) (abq-snapshot self)) #t)))
         (cons "iterator" (lambda (self) (make-jiterator (list->cseq (abq-snapshot self)))))
         (cons "toArray" (lambda (self . _) (na-to-array (list->cseq (abq-snapshot self)))))
         ;; the tag, not a literal: "lbq" shares this table and must not print as

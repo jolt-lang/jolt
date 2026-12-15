@@ -400,6 +400,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   fn the file later redefined as a macro was expanded as that macro, too. Each
   use now takes the definition above it.
 
+- **JVM interop equality follows the JVM's rules, NaN and -0.0 included** (#2281).
+  `java.util` collections (`HashMap`, `LinkedHashMap`, `ConcurrentHashMap`,
+  `HashSet`, `ArrayList`, `EnumMap` and the views) compare keys and values with
+  `Object.equals`, under which a Double equals another by its bits. So a NaN key
+  is found again, two NaNs make one `HashSet` member, and `0.0` and `-0.0` stay
+  apart. On a persistent collection, `.contains`, `.indexOf` and `.lastIndexOf`
+  check identity first (`Util.equiv`), so `(.contains [x] x)` holds for a NaN
+  `x`. `.equals` compares elements with `Util.equals`. `ArrayList.contains` and
+  `.indexOf` used to disagree about the same element. `Double/valueOf`,
+  `Double/parseDouble` and `(Double. s)` now return a new box each time, as on
+  the JVM, so two of them are never `identical?`. `=` is unchanged.
+
 - **A `^doubles` read of a `float[]` (or a `^floats` read of a `double[]`)
   throws `ClassCastException`.** Both arrays share one backing, so the read
   answered the other array's elements. Every `^doubles`/`^floats` access now
@@ -438,6 +450,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `string-hasheq` in about one CI job in six, and the process kept faulting
   afterwards, because the bad car stayed in the cache. jolt now carries a Chez
   patch for both, and a gate that runs each case under Chez's heap verifier.
+
+- **`jolt.fs/path-separator` and `jolt.fs/file-separator` are strings.**
+  `jolt.util/import-vars` wrapped every var that wasn't a macro as a
+  delegating fn, so these two babashka.fs constants came through as fns that
+  threw `ClassCastException` when called. A var whose value is not a fn is now
+  re-exported as a `def` of that value. Dynamic vars are unchanged: they stay
+  delegating fns, which follow the original's bindings when called.
 
 - **A `java.lang.ref.ReferenceQueue` polled from several threads no longer
   crashes the process** (#2259). Each queue is backed by a Chez guardian, and
