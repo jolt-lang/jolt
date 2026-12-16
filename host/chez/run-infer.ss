@@ -242,6 +242,20 @@
        (diags "(let [f (fn [x] (+ x 1))] (f :k))" #f) 1)
 (gate-check "local numeric fn accepts an unknown argument"
        (diags "(fn [x] (let [f (fn [y] (+ y 1))] (f x)))" #f) 0)
+(gate-check "negative predicate narrows a union"
+       (ret-of "(let [x (if c 1 \"s\")] (if (string? x) 0 x))") (kw "num"))
+(gate-check "negative predicate exposes a definite error"
+       (diags "(fn [c] (let [x (if c 1 (if d \"s\" :k))] (if (number? x) 0 (+ x 1))))" #f) 1)
+(gate-check "not narrows by the inverse predicate"
+       (ret-of "(let [x (if c 1 \"s\")] (if (not (string? x)) x 0))") (kw "num"))
+(gate-check "not dead branch does not report an error"
+       (diags "(let [x \"s\"] (if (not (string? x)) (+ x 1) 0))" #f) 0)
+(gate-check "false or subtracts both alternatives"
+       (ret-of "(let [x (if c :k (if d \"s\" 1))] (if (or (string? x) (keyword? x)) 0 x))") (kw "num"))
+(gate-check "true and keeps positive narrowing"
+       (ret-of "(let [x (if c 1 \"s\")] (if (and (number? x) (pos? x)) x 0))") (kw "num"))
+(gate-check "false and stays ambiguous"
+       (diags "(fn [c] (let [x (if c 1 \"s\")] (if (and (number? x) (pos? x)) 0 (+ x 1))))" #f) 0)
 (gate-check "keyword nil returns nil type" (ret-of "(keyword nil)") (kw "nil"))
 (gate-check "string? narrows the then-branch" (ret-of "(if (string? x) x \"\")") (kw "str"))
 (gate-check "keyword? narrows the then-branch" (ret-of "(if (keyword? x) x :k)") (kw "kw"))
