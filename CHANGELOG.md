@@ -1037,6 +1037,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`quot`, `rem` and `mod` by zero throw `ArithmeticException` for any
   dividend.** `(quot nil 0)` threw `NullPointerException`.
 
+- **`subvec` with a nil index throws `NullPointerException`, and with a
+  non-number `ClassCastException`.** Both were `IllegalArgumentException`.
+
 ## [0.8.34] - 2026-12-06
 
 The zip filesystem, `java.util.Scanner`, `FileChannel.map` and `WatchService`
