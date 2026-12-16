@@ -337,6 +337,11 @@ if [ -d "$wpdead" ]; then
   done
 fi
 
+# Macro/definline expander vars retained through #' are runtime-callable defs.
+# Their alien string calls must join hot's numeric caller, in the initial WP
+# universe and after any all-nodes retry, or the emitted hot fl* rejects them.
+run_local_case wp-macro-app app.main "" ""
+
 # …and a WRONG vouch fails by name. allow-dynamic-wrong-app vouches for a
 # dynaload whose computed require RUNS at -main and names a namespace the build
 # never baked, with its source on the roots. The vouch lets every build drop
