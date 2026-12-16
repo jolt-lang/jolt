@@ -619,9 +619,8 @@
                (let ((i (and (keyword? k) (jrec-field-index coll k))))
                  (if i
                      (let ((v2 (let ((flags (vector-ref ifc 15)))
-                                 (if (and flags (fx< i (vector-length flags)) (vector-ref flags i)
-                                          (number? v) (not (flonum? v)))
-                                     (exact->inexact v) v))))
+                                 (if (and flags (fx< i (vector-length flags)) (vector-ref flags i))
+                                     (jolt-rec-dbl v) v))))
                        (make-jrec-from-existing coll i v2 (jrec-ext coll)))
                      (let ((ext (jrec-ext coll)))
                        (make-jrec-from-existing coll #f #f

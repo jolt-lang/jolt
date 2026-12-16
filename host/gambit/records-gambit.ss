@@ -570,10 +570,7 @@
 (define (chez-final-field? cls nm)
   (let ((e (chez-type-field cls nm))) (and e (cadddr e))))
 
-(define (jolt-rec-dbl a)
-  (if (and (number? a) (not (flonum? a)))
-      (exact->inexact a)
-      a))
+(define (jolt-rec-dbl a) (if (flonum? a) a (jolt->fl a)))
 
 (define chez-record-fields-tbl
   (make-hashtable string-hash string=?))
@@ -945,10 +942,8 @@
             (let* ((flags (vector-ref (jrdesc-ifc-of inst) 15))
                    (v2 (if (and flags
                                 (fx< i (vector-length flags))
-                                (vector-ref flags i)
-                                (number? v)
-                                (not (flonum? v)))
-                           (exact->inexact v)
+                                (vector-ref flags i))
+                           (jolt-rec-dbl v)
                            v)))
               (jrec-field-set! inst i v2)
               v2)
@@ -974,10 +969,8 @@
                (flags (vector-ref (jrdesc-ifc-of inst) 15))
                (v2 (if (and flags
                             (fx< i (vector-length flags))
-                            (vector-ref flags i)
-                            (number? v)
-                            (not (flonum? v)))
-                       (exact->inexact v)
+                            (vector-ref flags i))
+                       (jolt-rec-dbl v)
                        v)))
           (jrec-field-set! inst i v2)
           v2)
@@ -1623,10 +1616,8 @@
              (let ((v2 (let ((flags (vector-ref ifc 15)))
                          (if (and flags
                                   (fx< i (vector-length flags))
-                                  (vector-ref flags i)
-                                  (number? v)
-                                  (not (flonum? v)))
-                             (exact->inexact v)
+                                  (vector-ref flags i))
+                             (jolt-rec-dbl v)
                              v))))
                (make-jrec-from-existing coll i v2 (jrec-ext coll)))
              (let ((ext (jrec-ext coll)))
@@ -4724,9 +4715,7 @@
       (else (jolt-set-field! obj k v)))))
 
 (define (jrec-own-slot-store! obj i dbl? v)
-  (let ((v2 (if (and dbl? (number? v) (not (flonum? v)))
-                (exact->inexact v)
-                v)))
+  (let ((v2 (if dbl? (jolt-rec-dbl v) v)))
     (jrec-field-set! obj i v2)
     v2))
 

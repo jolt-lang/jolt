@@ -1019,6 +1019,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   BigDecimal `x` threw `ClassCastException`. They take its `doubleValue`, and a
   `^long` return takes the `longValue` of one past the long range.
 
+- **A `^double` record field holds only doubles.** A constructor, `map->R`,
+  `assoc` and `set!` stored nil or any other value as it was, and a built
+  program then read it as a double: `(+ 1.0 (:x r))` answered 1.0 for a nil
+  field and could crash for a character. They now throw `NullPointerException`
+  or `ClassCastException` as on the JVM, also when `map->R` is given no value
+  for the field, and store a BigDecimal as its double value.
+
 ## [0.8.34] - 2026-12-06
 
 The zip filesystem, `java.util.Scanner`, `FileChannel.map` and `WatchService`

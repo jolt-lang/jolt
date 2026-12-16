@@ -1519,7 +1519,7 @@
          (jrec-own-slot-store! obj i dbl? v)))
       (else (jolt-set-field! obj k v)))))
 (define (jrec-own-slot-store! obj i dbl? v)
-  (let ((v2 (if (and dbl? (number? v) (not (flonum? v))) (exact->inexact v) v)))
+  (let ((v2 (if dbl? (jolt-rec-dbl v) v)))
     (jrec-field-set! obj i v2)
     v2))
 ;; What clojure.core/__deftype-slot, __deftype-mutable-slot and

@@ -570,18 +570,19 @@
          (cadr e))))
 (define (chez-final-field? cls nm)
   (let ((e (chez-type-field cls nm))) (and e (cadddr e))))
-;; The ^double field coercion, as one procedure. A NUMBER is widened to a flonum
-;; (JVM primitive-field parity, and what makes reading the field back as :double
-;; sound for the fl-ops); anything else passes through unchanged, which is the
-;; hint-as-contract behaviour the field read already has.
+;; The ^double field coercion, as one procedure: the JVM's field is a primitive
+;; double, so a Number is stored as its doubleValue, nil is a
+;; NullPointerException and anything else a ClassCastException. A compiled read
+;; of the field is typed :double and runs unchecked fl ops on it, so every write
+;; has to come through here: a nil or a string let through used to make
+;; (+ 1.0 (:x r)) answer garbage or read wild memory in a built binary.
 ;;
-;; It is a named procedure because there are two callers: make-deftype-ctor's
-;; `build` (protocols.ss) on the dispatched path, and the back end's inlined
-;; make-jrecN emission, which splices it by name. Two transcriptions of the rule
-;; would let the fast ctor and the slow one disagree about a field's value.
+;; It is a named procedure because it has several callers: make-deftype-ctor
+;; (protocols.ss), assoc and set!, and the back end's inlined make-jrecN
+;; emission, which splices it by name.
 ;; The "jolt-" prefix keeps munge-name from letting a user local shadow it.
 (define (jolt-rec-dbl a)
-  (if (and (number? a) (not (flonum? a))) (exact->inexact a) a))
+  (if (flonum? a) a (jolt->fl a)))
 
 ;; type-tag "ns.Name" -> the declared field keywords, in order. The shapes table
 ;; above is keyed by ctor-key, which the reflection surface does not have: it is
@@ -993,9 +994,8 @@
         (if i (let* ((flags (vector-ref (jrdesc-ifc-of inst) 15))
                      ;; a ^double field stays a flonum across set!, like the ctor —
                      ;; keeps a later field read sound to unbox.
-                     (v2 (if (and flags (fx< i (vector-length flags)) (vector-ref flags i)
-                                  (number? v) (not (flonum? v)))
-                             (exact->inexact v) v)))
+                     (v2 (if (and flags (fx< i (vector-length flags)) (vector-ref flags i))
+                             (jolt-rec-dbl v) v)))
                 (jrec-field-set! inst i v2) v2)
             (throw-jvm (quote IllegalArgumentException) (string-append "set! of an unknown field: " (jolt-final-str k)))))
       ;; (set! (.__methodImplCache f) …) on a plain fn: jolt has no protocol-method
@@ -1014,9 +1014,8 @@
     (if (and c (jrec? inst) (eq? (jrec-desc inst) (car c)))
         (let* ((i (cdr c))
                (flags (vector-ref (jrdesc-ifc-of inst) 15))
-               (v2 (if (and flags (fx< i (vector-length flags)) (vector-ref flags i)
-                            (number? v) (not (flonum? v)))
-                       (exact->inexact v) v)))
+               (v2 (if (and flags (fx< i (vector-length flags)) (vector-ref flags i))
+                             (jolt-rec-dbl v) v)))
           (jrec-field-set! inst i v2) v2)
         (let ((r (jolt-set-field! inst k v)))
           ;; it returned, so inst is a jrec and k named a slot
