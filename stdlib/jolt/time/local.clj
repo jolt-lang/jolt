@@ -86,21 +86,35 @@
        (u/hmsn->nano ~hs ~ms ~ss ~ns))))
 (defn- ld-from-ms [ms] (local-date (u/floor-div ms 86400000)))
 
+(defn ld-of-year-day [y doy]
+  (u/check-year-day y doy)
+  (local-date (+ (days-from-civil y 1 1) (dec doy))))
+
+;; A year past the JDK's is refused wherever arithmetic can reach one; a day count
+;; names the field LocalDate.plusDays does, the year when it only steps into January.
+(defn- check-year [y] (if (and (<= -999999999 y) (<= y 999999999)) y (u/check-field "Year" -999999999 999999999 y)))
+(defn ld-plus-days [d n]
+  (let [ed (ld-epoch-day d) v (+ ed n)]
+    (when-not (and (<= -365243219162 v) (<= v 365241780471))
+      (let [[y _ dom] (civil-from-days ed)]
+        (when (<= 1 (+ dom n) 59) (check-year (inc y)))
+        (u/check-field "EpochDay" -365243219162 365241780471 v)))
+    (local-date v)))
 (defn ld-plus-months [d n]
   (let [[y m dom] (civil-from-days (ld-epoch-day d))
         ym (+ (* y 12) (dec m) n)
-        y2 (u/floor-div ym 12) m2 (inc (u/floor-mod ym 12))]
+        y2 (check-year (u/floor-div ym 12)) m2 (inc (u/floor-mod ym 12))]
     (local-date (days-from-civil y2 m2 (min dom (u/len-of-month y2 m2))))))
 (defn ld-plus-years [d n]
-  (let [[y m dom] (civil-from-days (ld-epoch-day d))]
-    (local-date (days-from-civil (+ y n) m (min dom (u/len-of-month (+ y n) m))))))
+  (let [[y m dom] (civil-from-days (ld-epoch-day d)) y (check-year (+ y n))]
+    (local-date (days-from-civil y m (min dom (u/len-of-month y m))))))
 (defn ld-with [d which v]
   (let [[y m dom] (civil-from-days (ld-epoch-day d))]
     (case which
-      :year  (local-date (days-from-civil v m (min dom (u/len-of-month v m))))
-      :month (local-date (days-from-civil y v (min dom (u/len-of-month y v))))
-      :day   (local-date (days-from-civil y m v))
-      :doy   (local-date (+ (days-from-civil y 1 1) (dec v))))))
+      :year  (do (check-year v) (local-date (days-from-civil v m (min dom (u/len-of-month v m)))))
+      :month (do (u/check-field "MonthOfYear" 1 12 v) (local-date (days-from-civil y v (min dom (u/len-of-month y v)))))
+      :day   (do (u/check-date y m v) (local-date (days-from-civil y m v)))
+      :doy   (ld-of-year-day y v))))
 
 ;; LocalDate.compareTo0: the year difference, then the month's, then the day's
 (defn ld-cmp [ea eb]
@@ -133,10 +147,10 @@
    "lengthOfMonth"  (fn [d] (let [[y m _] (civil-from-days (ld-epoch-day d))] (u/len-of-month y m)))
    "lengthOfYear"   (fn [d] (let [[y _ _] (civil-from-days (ld-epoch-day d))] (if (u/leap? y) 366 365)))
    "isLeapYear"     (fn [d] (u/leap? (first (civil-from-days (ld-epoch-day d)))))
-   "plusDays"       (fn [d n] (local-date (+ (ld-epoch-day d) (u/->long n))))
-   "minusDays"      (fn [d n] (local-date (- (ld-epoch-day d) (u/->long n))))
-   "plusWeeks"      (fn [d n] (local-date (+ (ld-epoch-day d) (* 7 (u/->long n)))))
-   "minusWeeks"     (fn [d n] (local-date (- (ld-epoch-day d) (* 7 (u/->long n)))))
+   "plusDays"       (fn [d n] (ld-plus-days d (u/->long n)))
+   "minusDays"      (fn [d n] (ld-plus-days d (- (u/->long n))))
+   "plusWeeks"      (fn [d n] (ld-plus-days d (* 7 (u/->long n))))
+   "minusWeeks"     (fn [d n] (ld-plus-days d (* -7 (u/->long n))))
    "plusMonths"     (fn [d n] (ld-plus-months d (u/->long n)))
    "minusMonths"    (fn [d n] (ld-plus-months d (- (u/->long n))))
    "plusYears"      (fn [d n] (ld-plus-years d (u/->long n)))
@@ -175,8 +189,8 @@
 
 (statics! ["LocalDate" "java.time.LocalDate"]
   {"of"         ld-of-checked
-   "ofEpochDay" (fn [n] (local-date (u/->long n)))
-   "ofYearDay"  (fn [y doy] (local-date (+ (days-from-civil (u/->long y) 1 1) (dec (u/->long doy)))))
+   "ofEpochDay" (fn [n] (local-date (e/check-value "EPOCH_DAY" (u/->long n))))
+   "ofYearDay"  (fn [y doy] (ld-of-year-day (u/->long y) (u/->long doy)))
    "parse"      (fn [s & _] (local-date (parse-iso-date (str s))))
    "from"       (fn [x] (cond (ld? x) x
                               (ldt? x) (local-date (ldt-epoch-day x))
@@ -194,21 +208,28 @@
 (defn lt-plus [t nanos] (local-time (u/floor-mod (+ (lt-nano-of-day t) nanos) npd)))
 (defn lt-with [t which v]
   (let [nod (lt-nano-of-day t) h (lt-hour nod) mi (lt-minute nod) s (lt-second nod) nano (lt-nano nod)]
+    (when-not (and (<= 0 v) (<= v (case which :hour 23 :nano 999999999 59)))
+      (e/check-value (case which :hour "HOUR_OF_DAY" :minute "MINUTE_OF_HOUR" :second "SECOND_OF_MINUTE" "NANO_OF_SECOND") v))
     (case which
       :hour   (local-time (u/hmsn->nano v mi s nano))
       :minute (local-time (u/hmsn->nano h v s nano))
       :second (local-time (u/hmsn->nano h mi v nano))
       :nano   (local-time (u/hmsn->nano h mi s v)))))
 
-(def ^:private trunc-div
-  {"NANOS" 1 "MICROS" 1000 "MILLIS" 1000000 "SECONDS" u/nanos-per-sec
-   "MINUTES" (* 60 u/nanos-per-sec) "HOURS" (* 3600 u/nanos-per-sec) "DAYS" u/nanos-per-day})
-
 (defn unit-name [u]
   (cond (and (impl/jt? u) (= :jolt.time/chrono-unit (impl/type-of u))) (e/cu-name u)
         (string? u) u
-        (keyword? u) (name u)))
-(defn lt-truncate [nod u] (let [div (get trunc-div (unit-name u) 1)] (* (quot nod div) div)))
+        (keyword? u) (name u)
+        (impl/jt? u) (impl/field u :name)))
+(defn truncation-nanos
+  "The length truncatedTo cuts to, for a unit no longer than a day."
+  [u]
+  (let [div (u/chrono-unit-nanos (unit-name u))]
+    (when (or (nil? div) (> div npd))
+      (throw (jolt.host/throwable "java.time.temporal.UnsupportedTemporalTypeException"
+                                  "Unit is too large to be used for truncation")))
+    div))
+(defn lt-truncate [nod u] (let [div (truncation-nanos u)] (* (quot nod div) div)))
 
 (impl/register-type! :jolt.time/local-time
   {:eq   (fn [a b] (= (lt-nano-of-day a) (lt-nano-of-day b)))
@@ -253,8 +274,8 @@
   {"of"           (fn ([h m] (local-time (nod-of-checked h m 0 0)))
                       ([h m s] (local-time (nod-of-checked h m s 0)))
                       ([h m s nano] (local-time (nod-of-checked h m s nano))))
-   "ofNanoOfDay"  (fn [n] (local-time (u/->long n)))
-   "ofSecondOfDay" (fn [n] (local-time (* (u/->long n) nps)))
+   "ofNanoOfDay"  (fn [n] (local-time (e/check-value "NANO_OF_DAY" (u/->long n))))
+   "ofSecondOfDay" (fn [n] (local-time (* (e/check-value "SECOND_OF_DAY" (u/->long n)) nps)))
    "parse"        (fn [s & _] (local-time (parse-iso-time (str s))))
    "from"         (fn [x] (cond (lt? x) x
                                 (ldt? x) (local-time (ldt-nod x))
@@ -279,9 +300,11 @@
 (defn ldt-date [x] (local-date (ldt-epoch-day x)))
 (defn ldt-time [x] (local-time (ldt-nod x)))
 (defn ldt-combine [d t] (local-dt (ld-epoch-day d) (lt-nano-of-day t)))
+(defn ldt-plus-days [x n] (local-dt (ld-epoch-day (ld-plus-days (ldt-date x) n)) (ldt-nod x)))
 (defn ldt-plus-nanos [x nanos]
-  (let [total (+ (ldt-nod x) nanos)]
-    (local-dt (+ (ldt-epoch-day x) (u/floor-div total npd)) (u/floor-mod total npd))))
+  (let [total (+ (ldt-nod x) nanos) days (u/floor-div total npd)]
+    (local-dt (if (zero? days) (ldt-epoch-day x) (ld-epoch-day (ld-plus-days (ldt-date x) days)))
+              (u/floor-mod total npd))))
 (defn ldt->ms [x] (+ (* (ldt-epoch-day x) 86400000) (quot (ldt-nod x) 1000000)))
 (defn ldt->epoch-second [x] (+ (* (ldt-epoch-day x) 86400) (quot (ldt-nod x) nps)))
 
@@ -311,10 +334,10 @@
    "toLocalDate"   (fn [x] (ldt-date x))
    "toLocalTime"   (fn [x] (ldt-time x))
    "toEpochSecond" (fn [x & _] (ldt->epoch-second x))
-   "plusDays"      (fn [x n] (local-dt (+ (ldt-epoch-day x) (u/->long n)) (ldt-nod x)))
-   "minusDays"     (fn [x n] (local-dt (- (ldt-epoch-day x) (u/->long n)) (ldt-nod x)))
-   "plusWeeks"     (fn [x n] (local-dt (+ (ldt-epoch-day x) (* 7 (u/->long n))) (ldt-nod x)))
-   "minusWeeks"    (fn [x n] (local-dt (- (ldt-epoch-day x) (* 7 (u/->long n))) (ldt-nod x)))
+   "plusDays"      (fn [x n] (ldt-plus-days x (u/->long n)))
+   "minusDays"     (fn [x n] (ldt-plus-days x (- (u/->long n))))
+   "plusWeeks"     (fn [x n] (ldt-plus-days x (* 7 (u/->long n))))
+   "minusWeeks"    (fn [x n] (ldt-plus-days x (* -7 (u/->long n))))
    "plusMonths"    (fn [x n] (ldt-combine (ld-plus-months (ldt-date x) (u/->long n)) (ldt-time x)))
    "minusMonths"   (fn [x n] (ldt-combine (ld-plus-months (ldt-date x) (- (u/->long n))) (ldt-time x)))
    "plusYears"     (fn [x n] (ldt-combine (ld-plus-years (ldt-date x) (u/->long n)) (ldt-time x)))
