@@ -33,6 +33,7 @@
   [["repl"         "start a REPL"]
    ["nrepl-server" "start an nREPL server (default 7888) for editors"]
    ["run"          "load a file, or run -m NS"]
+   ["script"       "run a file or -m NS, compiling code as it runs"]
    ["watch"        "run a program or REPL, reloading what changes"]
    ["build"        "compile a standalone binary or shared library"]
    ["path"         "print the resolved source roots"]
@@ -68,7 +69,7 @@
 ;; this set has to be the one main checks — a name here that main does not guard
 ;; would hide a task that actually runs.
 (def ^:private overridable
-  #{"run" "repl" "nrepl-server" "path" "build" "tasks" "completions" "watch"})
+  #{"run" "script" "repl" "nrepl-server" "path" "build" "tasks" "completions" "watch"})
 
 (defn task-lines
   "One line per listable task: `name<TAB>doc`, or the bare name when it has no

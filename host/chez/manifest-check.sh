@@ -32,6 +32,7 @@ sed -n '/define bld-runtime-manifest/,/define bld-tagged-loads/p' host/chez/buil
   | sed -e "s/'prelude/host\/chez\/seed\/prelude.ss/" \
         -e "s/'image/host\/chez\/seed\/image.ss/" \
         -e "s/'interp/host\/chez\/interp.ss/" \
+        -e "s/'ondemand/host\/chez\/ondemand.ss/" \
         -e "s/'compile-eval/host\/chez\/compile-eval.ss/" \
   | grep -oE 'host/chez/[a-zA-Z0-9_/.-]+\.ss' > "$tmp/manifest"
 

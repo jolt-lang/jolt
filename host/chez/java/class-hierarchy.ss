@@ -855,7 +855,7 @@
 (jch-register-supers! "clojure.lang.IAtom2" '("clojure.lang.IAtom"))
 (jch-register-supers! "clojure.lang.Atom" '("clojure.lang.ARef" "clojure.lang.IAtom2"))
 (jch-register-supers! "clojure.lang.Ref" '("clojure.lang.ARef" "clojure.lang.IRef" "clojure.lang.IFn" "java.lang.Comparable"))
-(jch-register-supers! "clojure.lang.Var" '("clojure.lang.ARef" "clojure.lang.IRef" "clojure.lang.IFn" "java.io.Serializable"))
+(jch-register-supers! "clojure.lang.Var" '("clojure.lang.ARef" "clojure.lang.IRef" "clojure.lang.IFn" "clojure.lang.Settable" "java.io.Serializable"))
 (jch-register-supers! "clojure.lang.Agent" '("clojure.lang.ARef"))
 ;; the boxes: Volatile and Reduced are plain derefs, a Delay is a pending one.
 ;; IBlockingDeref is the timed deref a promise or future answers (their reify
@@ -1052,7 +1052,7 @@
 (jch-register-supers! "java.lang.IllegalAccessException" '("java.lang.ReflectiveOperationException"))
 (jch-register-supers! "java.lang.CloneNotSupportedException" '("java.lang.Exception"))
 (jch-register-supers! "java.util.concurrent.CancellationException" '("java.lang.IllegalStateException"))
-(jch-register-supers! "java.sql.SQLException" '("java.lang.Exception"))
+(jch-register-supers! "java.sql.SQLException" '("java.lang.Exception" "java.lang.Iterable"))
 (jch-register-supers! "java.sql.BatchUpdateException" '("java.sql.SQLException"))
 ;; The rest of the java.sql.SQLException family JDBC drivers throw (next.jdbc
 ;; code catches these by name). Every one takes SQLException's
@@ -1406,6 +1406,7 @@
 (jch-register-supers! "java.lang.ref.SoftReference" '("java.lang.ref.Reference"))
 (jch-register-supers! "java.lang.ref.WeakReference" '("java.lang.ref.Reference"))
 (jch-register-supers! "java.lang.ref.ReferenceQueue" '())
+(jch-register-supers! "java.lang.ref.Cleaner" '("java.lang.Object"))
 ;; String.CASE_INSENSITIVE_ORDER's own class: String's private nested comparator
 (jch-register-supers! "java.lang.String$CaseInsensitiveComparator"
                       '("java.util.Comparator" "java.io.Serializable"))
@@ -1974,6 +1975,8 @@
     ("soft-ref" . "java.lang.ref.SoftReference")
     ("weak-ref" . "java.lang.ref.WeakReference")
     ("ref-queue" . "java.lang.ref.ReferenceQueue")
+    ("cleaner" . "java.lang.ref.Cleaner")
+    ("cleanable" . "java.lang.ref.Cleaner$Cleanable")
     ;; String.CASE_INSENSITIVE_ORDER (host-static-methods.ss)
     ("string-ci-comparator" . "java.lang.String$CaseInsensitiveComparator")
     ;; the two java.lang.ThreadLocal storage shims (host-static-classes.ss). Two

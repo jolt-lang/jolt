@@ -116,11 +116,11 @@ JOLT-TARGETS-NEEDING-DEPS := \
   aotcacheperf aotcachesmoke aotfingerprint asynctimer buildlibsmoke buildsmoke reprobuildsmoke profilebuildsmoke embeddedresources \
   aotcachepathsmoke aotcachesourcepathsmoke aotcachestarfilesmoke aotcacheenvsmoke aottwostagesmoke compilepathsmoke contagion corpus cts dcerefs depssmoke depsunit devboot \
   corpustraced unittraced unitcompiled readscaling vecscaling recwidth pipescaling chunkscaling printscaling pmoverhead complexity ioscaling hotscaling applyscaling zipmemory lazyscaling \
-  devbootsmoke devirt directlink linkedrace mintgate ffi fibers fiberspoll fieldjoin fieldnum fieldread flarr fnform emitstable formcache deferredfn tier0seam tier0 tier0census tier0parity expandpreempt poolshape coreproc grenadine sentinelthrow \
+  devbootsmoke devirt directlink linkedrace mintgate ffi fibers fiberspoll fieldjoin fieldnum fieldread flarr fnform emitstable formcache deferredfn tier0seam tier0 tier0census tier0parity ondemand expandpreempt poolshape coreproc grenadine sentinelthrow \
   gateboot gatebootsmoke gosm hasheq httpsfetch infer inferscaling inline inline-body guardedinline specialize specializeratio irvalidate statlayout \
-  jolt jolt-debug jolt-release joltsmoke libconformance libperf mandelbrot-num mathfl mvnhttp defmetacells staticsite gcpolicy stacklimit lazyretain \
+  jolt jolt-debug jolt-release joltsmoke lazyunits libconformance libperf mandelbrot-num mathfl mvnhttp defmetacells staticsite gcpolicy cleaner stacklimit lazyretain \
   deadhost recordshadow emittedheads mirrordrift mirrordrift-regen regexdfacheck regexdfacheck-regen regexdfa regexanchor regexanchorprims regexanchorcheck regexsyntax regexbacktrack \
-  hostarity hostnilprim enummodel comparablemodel enumregistrymodel cowpublishmodel doseqperf failfastmodel imagecoverage lazyshims narrow narrowhash numeric numwp oparity arithsource loopsource inspectorsexpr rettype s64wrap toplevelinline pic protoret printperf remint sbperf sci selfhost shakelocal \
+  hostarity hostnilprim enummodel comparablemodel enumregistrymodel cowpublishmodel doseqperf failfastmodel imagecoverage lazyshims narrow narrowhash numeric numwp oparity arithsource loopsource faultcontext dirtycard inspectorsexpr rettype s64wrap toplevelinline pic protoret printperf remint sbperf sci selfhost shakelocal \
   traceemit tracecompilecost vfaslceiling \
   shakesmoke smoke sortedcoll staticnativesmoke stateimage test testbin transient unit unitcontext zlibregistersmoke zlibnativesmoke noexecsmoke \
   threadsafety maskedacquire ioerrno values wp ci
@@ -177,14 +177,14 @@ install: build
 # naming the covered tree is written ONLY on a complete pass. `make gate-status`
 # answers "is this working tree gated?" — which is not something to remember.
 
-CI-GATES := submodules values flonumprint recordinline corpus corpustraced nsaudit unit unittraced unitcompiled documented grenadine clishim sentinelthrow mvnhttp readscaling gcpolicy stacklimit footprint lazyretain iridentity compilescaling nsscaling applyscaling lazyscaling vecscaling recwidth pipescaling chunkscaling printscaling pmoverhead complexity ioscaling hotscaling fastpathratio stdlibratio depssmoke taskssmoke scriptsmoke exitwait watchsmoke fifofallback completionssmoke depscpcache depsunit \
-  smoke tracesmoke errorreport errorkinds buildsmoke embeddedresources reprobuildsmoke profilebuildsmoke buildlibsmoke staticnativesmoke zlibregistersmoke sci scifunctional cts loaderconf loadercache ffi ffidupsym ffiloadfail continuations stdlibfasl zlibunit depsnounzip zlibnativesmoke zipmemory noexecsmoke \
+CI-GATES := submodules values flonumprint recordinline corpus corpustraced nsaudit unit unittraced unitcompiled documented grenadine clishim sentinelthrow mvnhttp readscaling gcpolicy cleaner stacklimit footprint lazyretain iridentity compilescaling nsscaling applyscaling lazyscaling vecscaling recwidth pipescaling chunkscaling printscaling pmoverhead complexity ioscaling hotscaling fastpathratio stdlibratio depssmoke taskssmoke scriptsmoke exitwait watchsmoke fifofallback completionssmoke depscpcache depsunit \
+  smoke tracesmoke errorreport errorkinds buildsmoke embeddedresources reprobuildsmoke profilebuildsmoke buildlibsmoke staticnativesmoke zlibregistersmoke sci scifunctional cts loaderconf loadercache ffi ffidupsym ffiloadfail continuations stdlibfasl lazyunits zlibunit depsnounzip zlibnativesmoke zipmemory noexecsmoke \
   transient sortedcoll rrbprop rrbscaling stateimage infer inferscaling wp devirt fieldread numwp fieldnum fieldjoin contagion \
   hasheq narrowhash instancemiss constinline \
-  protoret accfix pic narrow directlink linkedrace mintgate directcall defmetacells staticsite arraymap hamt recfast recfold arraybacking largebytesgc largefxgc unitcontext numeric oparity arithsource loopsource inspectorsexpr rettype s64wrap toplevelinline mathfl flonumdisp flarr \
-  fnform deferredfn tier0seam tier0 tier0census tier0parity expandpreempt poolshape coreproc traceemit traceeval tracecompilecost degradedbacktrace \
+  protoret accfix pic narrow directlink linkedrace mintgate directcall defmetacells staticsite arraymap hamt recfast recfold arraybacking largebytesgc largefxgc unitcontext numeric oparity arithsource loopsource faultcontext dirtycard inspectorsexpr rettype s64wrap toplevelinline mathfl flonumdisp flarr \
+  fnform deferredfn tier0seam tier0 tier0census tier0parity ondemand expandpreempt poolshape coreproc traceemit traceeval tracecompilecost degradedbacktrace \
   inline inline-body guardedinline specialize specializeratio dcerefs hostdce shakelocal manifestcheck readmecheck portcheck mirrordrift regexdfacheck regexdfa regexanchor regexanchorprims regexanchorcheck regexreplace regexsyntax regexbacktrack deadhost recordshadow emittedheads adaptercheck hostprops normalizecheck hostregistry loadtables hostarity hostnilprim enummodel comparablemodel imagecoverage lazyshims foreignhandles dispatchalloc hostsite regexmatcher winpath winplatform winparity statlayout lockcheck mmepochcheck parkcheck shelloutcheck errnocheck irvalidate seeddefs devbootsmoke \
-  gatebootsmoke aotcachesmoke aotworkersmoke formcacheworker aotcachepathsmoke aotcachesourcepathsmoke aotcachestarfilesmoke aotcacheenvsmoke aottwostagesmoke aotfingerprint vfaslceiling vfaslstrings vfaslbignums buildscaling buildnatives buildsegments compilepathsmoke makefilesmoke versionsmoke attributioncheck noticecheck \
+  gatebootsmoke aotcachesmoke aotworkersmoke formcacheworker aotcachepathsmoke aotcachesourcepathsmoke aotcachestarfilesmoke aotcacheenvsmoke aottwostagesmoke aotfingerprint vfaslceiling vfaslstrings vfaslbignums vfaslselfclosure buildscaling buildnatives buildsegments compilepathsmoke makefilesmoke versionsmoke attributioncheck noticecheck \
   systemstreams closedstdout stderrsplit filelock deleteonclose userdirpaths mimetypes utf8decode \
   certify gambitcheck gambitkernel gambitgencheck gambitseedcheck gambitboot gambiteval gambitunbound gambitvars gambitstatics gambittwins gambitprofile grenadinecheck fibers fiberspoll gosm asynctimer ticks interruptnest monitorescape windescape threadsafety maskedacquire ioerrno cas flow native nativesan nativebuild
 TEST-GATES := submodules selfhost ci
@@ -854,6 +854,18 @@ stacklimit: testbin
 footprint: testbin
 	@sh test/chez/footprint-test.sh target/release/jolt "$(CHEZ)"
 
+# java.lang.ref.Cleaner (host/chez/java/cleaner.ss): a live referent keeps its
+# action registered even when the Cleanable is dropped, clean runs it once
+# however explicit and GC-driven cleaning race, and a throwing or blocked
+# action leaves the shared daemon and later collections working. Under
+# JOLT_GC_POLICY=chez too, whose collections wake it as the policy's do. The
+# daemon is forked dormant: only register puts the process on its
+# multi-threaded path.
+cleaner:
+	@$(CHEZ) --script host/chez/cli.ss test/chez/cleaner-test.clj
+	@JOLT_GC_POLICY=chez $(CHEZ) --script host/chez/cli.ss test/chez/cleaner-stock-policy.clj
+	@$(CHEZ) --script test/chez/cleaner-mt-test.ss
+
 # The nursery follows the collector's time share, bounded by the live set
 # (rt.ss jolt-install-gc-policy!): a churning program grows it past the 16MB floor
 # and no further than one checked probe past its live-set bound, the bound and
@@ -1204,6 +1216,13 @@ joltsmoke:
 # jolt-release having run.
 stdlibfasl: testbin
 	@sh host/chez/stdlib-fasl-smoke.sh
+
+# The seed's lazy units (#2196): the compiler's back half, which the binary
+# loads on its first compile, and pprint/clojure.repl/clojure.main, loaded on
+# first use. An eval-only run loads neither; tier-up, direct-linked eval, a
+# require, a qualified call and concurrent first uses all load them, once.
+lazyunits: testbin
+	@sh host/chez/lazy-units-smoke.sh
 
 # SCI conformance: load borkdude/sci's source through jolt (floor-gated).
 sci:
@@ -1781,6 +1800,12 @@ tier0parity: testbin
 	  else printf '%s\n' "$$out" | tail -20; echo "tier0parity: async-executor-factory-test FAILED (rc=$$rc)"; exit 1; fi
 	@JOLT_TIER0_CENSUS=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0 JOLT_BIN="$${JOLT_BIN:-target/release/jolt}" JOLT_CTS_NS="$(TIER0-CTS-SLICE)" JOLT_CTS_STRICT=1 bash host/chez/cts.sh
 
+# Tier-0 on-demand analyzer smoke gate: runs every test/chez/ondemand/*.clj
+# plain and under JOLT_ON_DEMAND=1, requiring byte-identical
+# stdout and verifying via jolt-ondemand-stats that on-demand executed.
+ondemand: testbin
+	@JOLT_BIN="$${JOLT_BIN:-target/release/jolt}" sh test/chez/ondemand-smoke.sh
+
 # A fiber is not preempted while Chez expands code (rt.ss sa-expand-around!):
 # 200 fibers at the tightest quantum each compile code that uses jolt's macros,
 # by a plain eval and by a deferred fn's first call, each case in its own process.
@@ -1827,6 +1852,23 @@ arithsource:
 # JOLT_REQUIRE_LOCKFREE_CHEZ=1 (CI).
 loopsource:
 	@$(CHEZ) --script test/chez/loop-source-test.ss
+
+# A memory fault writes its context to stderr (the address, the procedure the pc
+# is in, the Scheme frames under it) and the error it raises carries those
+# frames as a continuation, which is what a jolt stack trace is read from
+# (chez-patches/0016; #2259, #2266). JOLT_FAULT=abort and =off. Each case faults
+# in a child process. Skips on a stock Chez unless JOLT_REQUIRE_LOCKFREE_CHEZ=1 (CI).
+faultcontext:
+	@sh test/chez/fault-context-test.sh
+
+# A dirty card of old weak pairs or ephemerons records the youngest generation
+# its cars reach after a collection (chez-patches/0017; #2266). Stock Chez
+# under-recorded both (a weak car marked in place, an ephemeron's reached key),
+# the card read clean, and a car was left pointing into a freed segment. The
+# probe runs under Chez's heap verifier. Skips on a stock Chez unless
+# JOLT_REQUIRE_LOCKFREE_CHEZ=1 (CI).
+dirtycard:
+	@sh test/chez/dirty-card-youngest-test.sh
 
 # Inspector information asked for with procedure source information keeps the
 # source positions and drops the s-expressions Chez prints from the expanded
@@ -2193,6 +2235,12 @@ vfaslstrings:
 # magnitude, so a built binary printed -2^60-1 as -17293822569102704639.
 vfaslbignums:
 	@$(CHEZ) --script test/chez/vfasl-negative-bignum-test.ss
+
+# A procedure that refers to itself is eq? to itself in a vfasl image (chez-patches
+# 0018): stock Chez copied its closure twice, so in a built binary a map keyed by
+# a fn missed the fn the fn itself returned.
+vfaslselfclosure:
+	@$(CHEZ) --script test/chez/vfasl-self-closure-test.ss
 
 # The build-side shapes `jolt build`'s back-end cost depends on (#1059): small
 # init procedures, the back end's collect trip, a failed vfasl that says so, and

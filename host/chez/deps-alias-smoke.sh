@@ -57,6 +57,9 @@ rundebug() { JOLT_PWD="$APP" JOLT_QUIET=1 JOLT_DEBUG=1 "$JOLT" "$@" 2>&1; }
 # stdout+stderr with the runtime's warnings on: they are opt-in (#1292), and
 # runfull above runs without them.
 runwarn() { JOLT_PWD="$APP" JOLT_QUIET=1 JOLT_WARNINGS=1 "$JOLT" "$@" 2>&1; }
+# The separator a printed classpath (path, -Spath) is joined with and -Scp is
+# split on: the platform's, as java.class.path uses — `;` on Windows.
+SEP="$(JOLT_QUIET=1 "$JOLT" -e '(print java.io.File/pathSeparator)' 2>/dev/null | tail -1)"
 
 # baseline: project deps only
 check "project dep resolves (liba)" "liba A" "$(run run -m appver)"
@@ -102,14 +105,14 @@ esac
 
 # multi-alias :extra-paths append distinct (dev listed once)
 out="$(run -A:dev:dev2 path)"
-n="$(printf '%s' "$out" | tr ':' '\n' | grep -c "^$APP/dev$")"
+n="$(printf '%s' "$out" | tr "$SEP" '\n' | grep -c "^$APP/dev$")"
 check "multi-alias extra-paths distinct" "1" "$n"
 
 # Path order matches `clojure -Spath`: the aliases' :extra-paths (in selection
 # order), then the project's :paths — or an alias's :replace-paths, which
 # :extra-paths still precedes — then the dep roots. own_paths keeps only the
 # project's own directories; a :local/root dep root is under "$APP/../".
-own_paths() { run "$@" path | tr ':' '\n' | grep -E "^$APP/[a-z0-9]+\$" | tr '\n' ' ' | sed 's/ $//'; }
+own_paths() { run "$@" path | tr "$SEP" '\n' | grep -E "^$APP/[a-z0-9]+\$" | tr '\n' ' ' | sed 's/ $//'; }
 check "extra-paths precede the project paths" "$APP/dev $APP/extra $APP/src" \
       "$(own_paths -A:dev2)"
 check "extra-paths follow alias selection order" "$APP/shadow $APP/dev $APP/src" \
@@ -292,9 +295,17 @@ check "-Sdescribe resolves no dependencies" "0" "$?"
 
 # -Scp — these roots, no expansion. The unfetchable dep above proves the
 # expansion is skipped rather than merely overridden.
-check "-Scp replaces the roots" "/a:/b" "$(runout -Scp /a:/b -Spath)"
+check "-Scp replaces the roots" "/a$SEP/b" "$(runout -Scp "/a$SEP/b" -Spath)"
 check "-Scp round-trips a recorded classpath" "$(runout -A:dev path)" \
       "$(runout -Scp "$(runout -A:dev path)" -Spath)"
+# A printed classpath is joined as java.class.path is, which lists the same
+# roots and then jolt's own: on Windows `:` would cut every C:\ root in two.
+out="$(runout -A:dev path)"
+case "$(runout -A:dev -e '(print (System/getProperty "java.class.path"))')" in
+  "$out$SEP"*) check "path is joined as java.class.path is" ok ok ;;
+  *) check "path is joined as java.class.path is" "java.class.path starting $out$SEP" \
+           "$(runout -A:dev -e '(print (System/getProperty "java.class.path"))')" ;;
+esac
 check "-Scp expands no dependencies" "/a" \
       "$(JOLT_PWD="$tmp/baddep" JOLT_QUIET=1 "$JOLT" -Scp /a -Spath 2>/dev/null)"
 # …and the deps.edn is still read, so an alias's :main-opts still run — against

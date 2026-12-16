@@ -186,7 +186,10 @@
   {:name "rewrite-clj"
    :paths ["src" "resources" "test"]
    :deps ["@tools.reader/src/main/clojure" "@test.check/src/main/clojure"]
-   :expect {:tests 163 :pass 3381 :fail 0 :error 0}}
+   ;; test-helper/jdk-major parses java.version, which jolt leaves nil; the shim
+   ;; answers it from Runtime/version (see the shim's header).
+   :shims ["!test/conformance/libs/shims/rewrite-clj"]
+   :expect {:tests 164 :pass 3383 :fail 0 :error 0}}
   ;; Upstream runs test-isolated/ as its own kaocha profile, and the isolation is
   ;; the point: the test asserts a coercion works when rewrite-clj.zip is the ONLY
   ;; namespace required, so requiring any other test namespace pulls in

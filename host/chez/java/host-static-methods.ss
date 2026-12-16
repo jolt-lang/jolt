@@ -162,7 +162,7 @@
 ;; clojure.lang.LazilyPersistentVector/createOwning: build a vector from an array
 ;; (malli's -vmap fills an object-array then hands it over). jolt has no array
 ;; ownership transfer, so copy the array's elements into a persistent vector.
-(define (lpv-create-owning arr) (apply jolt-vector (seq->list (jolt-seq arr))))
+(define (lpv-create-owning arr) (jolt-vec arr))
 (register-class-statics! "LazilyPersistentVector" (list (cons "createOwning" lpv-create-owning)))
 (register-class-statics! "clojure.lang.LazilyPersistentVector" (list (cons "createOwning" lpv-create-owning)))
 
@@ -630,7 +630,10 @@
         (cons "unchecked_multiply" jolt-uncmul2) (cons "remainder" jolt-rem)
         (cons "lt" jolt-lt2) (cons "gt" jolt-gt2)
         (cons "lte" jolt-le2) (cons "gte" jolt-ge2)
-        (cons "equiv" jolt-num-equiv)))
+        (cons "equiv" jolt-num-equiv)
+        ;; Numbers.compare(x, y): -1 when x < y, 1 when y < x, else 0, by lt both
+        ;; ways as the JVM does, so a NaN on either side answers 0.
+        (cons "compare" (lambda (x y) (cond ((jolt-lt2 x y) -1) ((jolt-lt2 y x) 1) (else 0))))))
 
 (define (now-millis)
   (let ((t (current-time 'time-utc)))
@@ -1240,12 +1243,11 @@
   (list (cons "getBoolean"
               (lambda (k) (let ((v (sys-prop-value k))) (and v (jvm-string-ci=? v "true") #t))))))
 
-(register-class-ctor! "Double" ->double)
 (register-class-ctor! "Float" (lambda (x) (jolt-parse-float x)))
 (register-class-statics! "Double"
   (list (cons "TYPE" "double")
-        (cons "parseDouble" parse-double-or-throw)
-        (cons "valueOf" ->double)
+        (cons "parseDouble" (lambda (x) (jvm-new-double (parse-double-or-throw x))))
+        (cons "valueOf" (lambda (x) (jvm-new-double (->double x))))
         (cons "valueOf(reflect)" jolt-reflect-double-value-of)
         ;; a Float argument widens, as the double parameter takes it:
         ;; (Double/toString (float 0.1)) is "0.10000000149011612"

@@ -479,7 +479,7 @@
 ;; natural order or a Comparator (a Clojure fn is one, as on the JVM).
 (define (jx-collections-pick coll cmp better?)
   (let ((xs (jx-seq-list coll))
-        (f (if (jolt-nil? cmp) jolt-compare (tm-comparator->cmpf cmp))))
+        (f (if (jolt-nil? cmp) tm-natural-compare (tm-comparator->cmpf cmp))))
     (when (null? xs) (throw-jvm 'NoSuchElementException jolt-nil))
     (fold-left (lambda (best x) (if (better? (f x best)) x best)) (car xs) (cdr xs))))
 (define (jx-collections-reverse! l)
@@ -645,7 +645,7 @@
 (define (jxs-list s) (vector->list (jxs-vec s)))
 (define (jxs-has? s x) (when (jolt-nil? x) (jx-npe)) (hashtable-contains? (vector-ref (jhost-state s) 1) x))
 (define (make-jx-imm-set xs dup-error?)
-  (let ((ht (make-hashtable hm-hash jolt=2)))
+  (let ((ht (make-hashtable hm-hash hm-key=?)))
     (let loop ((xs (jx-no-nulls! xs)) (acc '()))
       (cond ((null? xs)
              (let ((v (list->vector (reverse acc))))
@@ -690,7 +690,7 @@
 (register-host-methods! "jx-kvholder"
   (list (cons "setValue" (lambda (self v) (throw-jvm 'UnsupportedOperationException "not supported")))))
 (define (make-jx-imm-map pairs)
-  (let ((ht (make-hashtable hm-hash jolt=2)))
+  (let ((ht (make-hashtable hm-hash hm-key=?)))
     (let loop ((ps pairs) (acc '()))
       (cond ((null? ps)
              (let ((v (list->vector (reverse acc))))

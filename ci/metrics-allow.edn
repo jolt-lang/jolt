@@ -116,4 +116,10 @@
   {:path "test/errors/macro/synthetic-expansion/input.clj" :rule :redundant-let :count 2
    :why "error-report fixture; its golden output pins these lines"}
   {:path "test/print_method_overhead_test.clj" :rule :inline-def :count 2
-   :why "install! adds a print-method arm at run time through defmethod (defmethod-setup, not a bare addMethod); that path is what it measures"}]}
+   :why "install! adds a print-method arm at run time through defmethod (defmethod-setup, not a bare addMethod); that path is what it measures"}
+  {:path "test/chez/ondemand/def_prescan.clj" :rule :inline-def :count 10
+   :why "fixture: a def inside a fn interns its var before the fn runs; those defs are what it tests"}
+  {:path "test/chez/ondemand/punt-macro-expand-once.clj" :rule :inline-def :count 1
+   :why "fixture: a def as a macro's argument, expanded once when the form around it punts"}
+  {:path "test/chez/ondemand/recur-hidden-or-invalid.clj" :rule :loop-without-recur :count 1
+   :why "fixture: the loop's recur is behind a macro, which is the case it tests"}]}

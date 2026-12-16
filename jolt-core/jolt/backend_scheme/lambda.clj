@@ -9,8 +9,8 @@
             [jolt.ir :refer [reduce-ir-children]]
             [jolt.backend-scheme.session
              :refer [*array-vecs* *self-recs* *dbg-scope* *known-procs* *letrec-binders* *defn-self*
-                     *psite-owner* *qualifying-ns* *recur-target* *self-wrap* *sentinel-catches* *site-call* *tail?*
-                     *trace-frame* *trace-self* *trace-site* *variadic-reg-suppressed?* dbg-record
+                     *psite-owner* *qualifying-ns* *recur-target* *self-wrap* *sentinel-catches* *site-call* *tail?* site-entry
+                     *trace-frame* *trace-self* *trace-site* *variadic-reg-suppressed?* akind-lit dbg-record
                      debug-locals? defer-fns? *top-level-node* *in-fn?* fresh-label seed-mint? target trace-frames?]]
             [jolt.backend-scheme.hoist :refer [*cache-cells* *const-pool* emit-with-cells-wrapping hoist-const hoist-const-per-site]]
             [jolt.backend-scheme.once :refer [*once-clears* once-last-uses]]
@@ -136,10 +136,14 @@
         ;; named let, so a fn-level recur that passes a DIFFERENT array rebinds
         ;; it — and every proven aget/aset on that param indexes it directly
         ;; (*array-vecs*). The params themselves shadow any outer hoist.
+        ;; Each hoist names the kind its hint casts to, so a float[] under
+        ;; ^doubles (or the reverse) is refused where the body reads it.
         ah (into {} (:ahints a))
-        avecs (into {} (keep (fn [o] (when (contains? #{:doubles :floats} (get ah o))
-                                       [(munge-name o) (fresh-label "_av$")]))
-                             orig))
+        ahoists (keep (fn [o] (let [k (get ah o)]
+                                (when (contains? #{:doubles :floats} k)
+                                  [(munge-name o) (fresh-label "_av$") k])))
+                      orig)
+        avecs (into {} (map (fn [[p v _]] [p v])) ahoists)
         av (merge (apply dissoc *array-vecs* (concat params (when restp [restp]))) avecs)
         ;; the body is the fn's tail position — UNLESS a ^double/^long return hint
         ;; wraps it in a coercion below, which puts the body back in non-tail.
@@ -163,7 +167,7 @@
                     body ")")
                body)
         body (if (seq avecs)
-               (str "(let (" (str/join " " (map (fn [[p v]] (str "(" v " (jolt-array-vec-of " p "))")) avecs))
+               (str "(let (" (str/join " " (map (fn [[p v k]] (str "(" v " (jolt-array-vec-of " p " " (akind-lit k) "))")) ahoists))
                     ") " body ")")
                body)
         paramlist (cond
@@ -242,27 +246,6 @@
                             (fn [i nm] [nm (str "(vector-set! " env " " (inc i) " " cleared ")")])
                             (:free-names node))))})))
 
-;; The site slot (vreg 2, rt.ss jolt-vreg-site) holds a tail site's BOXED pair,
-;; #&(fn . line), while the call that site made is the innermost erased frame,
-;; and the bare pair once that pair is only the nearest erased caller further
-;; out (rt.ss jolt-site-snapshot). A fn clause with sites reads the slot ONCE,
-;; at entry, and unboxes it there: from then on nothing the clause runs is the
-;; tail call the pair describes. Each non-tail site then costs one store after
-;; it returns, of that entry value, and a nested call in another call's
-;; arguments restores to the same value, so the order the operands run in does
-;; not matter.
-;;
-;; This replaced a save and restore of two slots at every site (#1645): with
-;; 20k sites in honeysql's suite Chez spent 40% longer compiling traced code
-;; than untraced, most of it there. Spelled in Chez primitives so a cached fasl
-;; compiles from text that needs nothing of the runtime (the AOT cache gate
-;; recompiles one with a bare Chez); small, since with inspector information
-;; on (jolt build's release mode) Chez keeps every lambda's expanded body as
-;; data, and a large inline restore made a 4,000-fn app's binary 32% bigger
-;; (#1423).
-(def ^:private site-entry
-  (str "(let ((_s$ (virtual-register 2)))"
-       " (if (box? _s$) (let ((_p$ (unbox _s$))) (set-virtual-register! 2 _p$) _p$) _s$))"))
 ;; One arity clause [params body]. Each clause that has a site reads the site
 ;; slot once at entry into _sw$, the value its sites restore (site-restore,
 ;; site-entry above); a nested fn's clauses read their own. A clause whose

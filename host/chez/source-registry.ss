@@ -76,11 +76,11 @@
          (tc (jolt-throw-cont)))
     (cond
       ((and (pair? tc) (eq? (car tc) v)) (cdr tc))
-      ((and (condition? v) (continuation-condition? v)) (condition-continuation v))
+      ((and (condition? v) (continuation-condition? v)) (jolt-condition-frames v))
       ;; a host fault the catch boundary turned into a throwable: the raise-time
       ;; continuation is on the condition it came from (java/host-faults.ss)
       ((jolt-fault-condition-of v)
-       => (lambda (c) (and (continuation-condition? c) (condition-continuation c))))
+       => (lambda (c) (and (continuation-condition? c) (jolt-condition-frames c))))
       (else #f))))
 
 ;; An anonymous fn inside a def is emitted as jfn$<ns>/<def>$<n>: (ns def n) when
@@ -1085,23 +1085,22 @@
   (let* ((debug? (jolt-profile-debug-mode? mode))
          (frames? (jolt-profile-mode? mode "frames"))
          (on? (and (not debug?) (not frames?) (jolt-truthy? mode)))
-         (any? (or on? debug? frames?))
-         (stf (var-deref "jolt.backend-scheme" "set-trace-frames!"))
-         (sdl (var-deref "jolt.backend-scheme" "set-debug-locals!"))
-         (skf (var-deref "jolt.backend-scheme" "set-keep-frames!")))
+         (any? (or on? debug? frames?)))
+    ;; the emitter's switches go through compile-eval.ss's queue: the back half
+    ;; may not be loaded yet, and is told when it is
     (and (sa-profile-instrument! on?)
          (begin
            (jolt-debug-locals-set! debug?)
-           (when (procedure? sdl) (sdl debug?))
+           (jolt-compiler-back-set! "jolt.backend-scheme" "set-debug-locals!" debug?)
            (jolt-keep-frames-set! frames?)
-           (when (procedure? skf) (skf frames?))
+           (jolt-compiler-back-set! "jolt.backend-scheme" "set-keep-frames!" frames?)
            (cond
              ((and any? (not jolt-profile-trace-before))
               (set! jolt-profile-trace-before (cons (jolt-ce-trace-frames?) jolt-trace-on?))
-              (when (procedure? stf) (stf #t))
+              (jolt-ce-set-trace-frames! #t)
               (jolt-trace-enable!))
              ((and (not any?) jolt-profile-trace-before)
-              (when (procedure? stf) (stf (car jolt-profile-trace-before)))
+              (jolt-ce-set-trace-frames! (car jolt-profile-trace-before))
               (set! jolt-trace-on? (cdr jolt-profile-trace-before))
               (set! jolt-profile-trace-before #f)))
            #t))))

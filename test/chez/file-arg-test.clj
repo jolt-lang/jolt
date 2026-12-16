@@ -93,12 +93,45 @@
 (check "a current-drive-rooted candidate is left alone"
        (native-candidate "C:/proj" "\\Windows\\System32/libcrypto-3-x64.dll")
        "\\Windows\\System32/libcrypto-3-x64.dll")
+;; dyld expands these prefixes itself, from the binary or library doing the
+;; loading, so a library shipped in an app bundle is named this way. Joined, it
+;; became "./@executable_path/…", which dyld treats as a plain relative path.
+(check "an @executable_path candidate is left alone"
+       (native-candidate "/proj" "@executable_path/../Frameworks/libfoo.dylib")
+       "@executable_path/../Frameworks/libfoo.dylib")
+(check "an @loader_path candidate is left alone"
+       (native-candidate "/proj" "@loader_path/libfoo.dylib") "@loader_path/libfoo.dylib")
+(check "an @rpath candidate is left alone"
+       (native-candidate "/proj" "@rpath/libfoo.dylib") "@rpath/libfoo.dylib")
+(check "a directory that only starts with @ joins"
+       (native-candidate "/proj" "@vendor/libfoo.dylib") "/proj/@vendor/libfoo.dylib")
+;; `jolt build` looks a dependency's library up on disk to decide whether its
+;; :build task has to run. A bare name is the loader's to find and a dyld prefix
+;; means nothing until the binary is linked, so neither is looked up.
+(check "only a candidate naming a file is looked up on disk"
+       (filterv @#'jolt.main.natives/names-file?
+                ["libfoo.dylib" "@rpath/libfoo.dylib" "@executable_path/../Frameworks/libfoo.dylib"
+                 "/proj/native/libfoo.dylib" "/proj/@vendor/libfoo.dylib"])
+       ["/proj/native/libfoo.dylib" "/proj/@vendor/libfoo.dylib"])
 ;; the build-time half draws the same line, and additionally joins a bare name:
 ;; the linker reads "libfoo.a" as a file here, not as a name to search for
 (def native-build-path @#'jolt.main.natives/native-build-path)
 (check "a bare archive joins" (native-build-path "/dep" "libfoo.a") "/dep/libfoo.a")
 (check "a UNC libdir is left alone"
        (native-build-path "C:/proj" "\\\\srv\\share\\lib") "\\\\srv\\share\\lib")
+
+;; --dynamic links no archive, so an :optional entry has no static spec to
+;; probe; asking anyway failed the build with "Don't know how to create ISeq
+;; from: java.lang.Boolean" (#2224). Its library stays an optional load.
+(def encode-natives @#'jolt.main.natives/encode-natives)
+(doseq [[label static] [["with no :static" nil]
+                        ["with a :static" {:archive "native/libdemo.a"}]]]
+  (check (str "an optional native " label " encodes under --dynamic")
+         (let [libs ["demo-optional"]
+               spec (cond-> {:name "demo" :optional true :linux libs :darwin libs :windows libs}
+                      static (assoc :static {:linux static :darwin static :windows static}))]
+           (mapv #(vec (take 2 %)) (encode-natives [spec] true "/proj" nil nil)))
+         [["opt" "demo-optional"]]))
 
 (if (seq @failures)
   (do (println "FILE-ARG FAILURES:")

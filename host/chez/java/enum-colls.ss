@@ -232,7 +232,7 @@
 (register-class-ctor! "java.util.EnumMap" emap-ctor)
 (register-class-ctor! "EnumMap" emap-ctor)
 
-(define (emap-has-value? m v) (and (exists (lambda (p) (jolt=2 v (cdr p))) (emap-slots m)) #t))
+(define (emap-has-value? m v) (and (exists (lambda (p) (objects-equals? v (cdr p))) (emap-slots m)) #t))
 (register-host-methods! "enum-map"
   (list (cons "put" (lambda (self k v) (emap-put! self k v)))
         (cons "get" (lambda (self k) (emap-get self k)))
@@ -242,7 +242,7 @@
         (cons "remove" (case-lambda
                          ((self k) (emap-remove! self k))
                          ((self k v) (let ((old (emap-ref self k)))
-                                       (and (not (eq? old emap-absent)) (jolt=2 v old)
+                                       (and (not (eq? old emap-absent)) (objects-equals? old v)
                                             (begin (emap-remove! self k) #t))))))
         ;; Map's defaults over the slots; a key mapped to nil counts as absent
         (cons "computeIfAbsent" (lambda (self k f)
@@ -272,7 +272,7 @@
         (cons "replace" (case-lambda
                           ((self k v) (if (eq? (emap-ref self k) emap-absent) jolt-nil (emap-put! self k v)))
                           ((self k old v) (let ((cur (emap-ref self k)))
-                                            (and (not (eq? cur emap-absent)) (jolt=2 old cur)
+                                            (and (not (eq? cur emap-absent)) (objects-equals? cur old)
                                                  (begin (emap-put! self k v) #t))))))
         (cons "replaceAll" (lambda (self f)
                              (for-each (lambda (p)
@@ -317,7 +317,7 @@
 ;; on the JDK. State: the map.
 (define (emap-view-entry-in? m e)
   (and (or (jolt-map-entry? e) (jutil-entry? e))
-       (let ((v (emap-ref m (jolt-nth e 0)))) (and (not (eq? v emap-absent)) (jolt=2 v (jolt-nth e 1))))))
+       (let ((v (emap-ref m (jolt-nth e 0)))) (and (not (eq? v emap-absent)) (objects-equals? v (jolt-nth e 1))))))
 ;; ITEM projects a slot (index . value) to what the view's iterator hands out
 (define (emap-view tag elems contains? remove! item)
   (hashtable-set! jhost-tag->fqn tag
@@ -356,7 +356,7 @@
 (emap-view "enum-map-values" emap-values
            emap-has-value?
            (lambda (m v)
-             (let ((p (find (lambda (p) (jolt=2 v (cdr p))) (emap-slots m))))
+             (let ((p (find (lambda (p) (objects-equals? v (cdr p))) (emap-slots m))))
                (and p (begin (emap-remove! m (emap-key m (car p))) #t))))
            (lambda (m p) (cdr p)))
 (emap-view "enum-map-entryset" emap-entries

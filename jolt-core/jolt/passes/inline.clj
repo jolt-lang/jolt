@@ -1023,7 +1023,10 @@
 ;;     vals), and the arg count must equal the field count (a positional call);
 ;;   - a record answers the virtual :jolt/deftype key with its type tag and any
 ;;     other non-field key with nil — neither is a positional arg, so we only
-;;     fold DECLARED-field reads and keep the allocation otherwise.
+;;     fold DECLARED-field reads and keep the allocation otherwise;
+;;   - only a defrecord: a bare deftype has no key lookup of its own, so
+;;     (:k (->T a)) is not a read of a (rec-ctor-shape). Its ctor is still a
+;;     pure, allocating call (ctor-shape).
 
 (defn- ctor-shape
   "If node is a record-constructor :invoke (its :fn a :var whose ns/name is a
@@ -1039,6 +1042,13 @@
             nil))
         nil))
     nil))
+
+(defn- rec-ctor-shape
+  "ctor-shape, for a defrecord's ctor only: what a keyword lookup on the value
+  may fold through."
+  [node]
+  (let [rs (ctor-shape node)]
+    (if (get rs :record) rs nil)))
 
 (defn- ctor-all-args-pure? [node] (every? pure? (get node :args)))
 ;; total variant — for the (:k (->Rec …)) fold, where every arg EXCEPT the one at k
@@ -1201,7 +1211,7 @@
       (let [m (nth args 0) k (get f :val)]
         (if (and (= :map (get m :op)) (const-key-map? m) (all-vals-total? m))
           (do (mark!) (map-val m k))
-          (let [rs (ctor-shape m)]
+          (let [rs (rec-ctor-shape m)]
             (if (and rs (ctor-all-args-total? m) (field-index (get rs :fields) k))
               (do (mark!) (ctor-val m rs k))
               node))))
@@ -1226,7 +1236,7 @@
         ;; be total); a record requires every field be read (lookups-all-fields?
         ;; below), so its args are all relocated, not discarded — pure is enough.
         ismap (and (= :map (get init :op)) (const-key-map? init) (all-vals-total? init))
-        rs (when (not ismap) (ctor-shape init))
+        rs (when (not ismap) (rec-ctor-shape init))
         isrec (and rs (ctor-all-args-pure? init))]
     (and (or ismap isrec)
          (not (any-binding-named? tail nm))
