@@ -619,6 +619,9 @@
     (cond (nil? v) :unknown
           (nil? tag) nil
           :else (let [t (tag-jtype ctx tag)] (when-not (jvm-prims t) t)))))
+(defn- const-jtype [v]
+  (let [c (const-jvm-class v)]
+    (cond (= :null c) "null" (string? c) c :else (const-jclass v))))
 (defn jvm-type [ctx node env]
   (if (:jtag node)
     :unknown
@@ -627,8 +630,7 @@
       ;; VarExpr: an Object, or the var's class :tag. Never a primitive: a var
       ;; holds a boxed value, so a ^double var still reaches a call boxed.
       :var (var-ref-jtype ctx node)
-      :const (let [v (:val node) c (const-jvm-class v)]
-               (cond (= :null c) "null" (string? c) c :else (const-jclass v)))
+      :const (const-jtype (:val node))
       :if (if-jtype (jvm-type ctx (:then node) env) (jvm-type ctx (:else node) env))
       :do (jvm-type ctx (:ret node) env)
       :let (jvm-type ctx (:body node)

@@ -29,7 +29,6 @@ clojure.core-test.not-eq 2 0
 # clojure.lang.BigInt. jolt has one integer type and no primitive-overload
 # dispatch, so all three miss (:integer-box-model).
 clojure.core-test.num 3 0
-clojure.core-test.parse-uuid 3 0
 clojure.core-test.plus 11 0
 clojure.core-test.plus-squote 9 0
 clojure.core-test.pos-int-qmark 1 0
