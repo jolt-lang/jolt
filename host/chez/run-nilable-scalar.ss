@@ -183,4 +183,23 @@
 (gate-check "conflicting field string value still throws"
             (guard (e (#t #t)) (jolt-invoke f-m-use3 mixbox0) #f) #t)
 
+;; --- capping a container must not erase a nested record's nil arm --------------
+(evals "(defrecord CapRecord [x])")
+(set-record-shapes! U (chez-record-shapes-map))
+(define capdef (anode "(defrecord CapRecord [x])"))
+(define cap-mk (anode "(def cap-mk (fn [b] [(if b (->CapRecord 1.5) nil)]))"))
+(define cap-read (anode "(def cap-read (fn [b] (:x (first (cap-mk b)))))"))
+(wp-infer! U (jolt-vector capdef cap-mk cap-read))
+(define cap-e (emit (run-passes cap-read (make-analyze-ctx "user") U)))
+(gate-check "nested nilable record keeps the nil-safe field read"
+            (gate-sub? cap-e "jrec-field-at") #t)
+(gate-check "capping does not narrow a nested nilable record to non-nil"
+            (gate-sub? cap-e "jrec1-f0") #f)
+(built cap-e)
+(define cap-mk-e (emit (run-passes cap-mk (make-analyze-ctx "user") U)))
+(built cap-mk-e)
+(gate-check "nil inside a capped vector still produces a nil field lookup"
+            (jolt-invoke (var-deref "user" "cap-read") #f)
+            jolt-nil)
+
 (gate-summary "nilable-scalar")
