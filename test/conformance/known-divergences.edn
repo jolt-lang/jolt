@@ -1395,6 +1395,18 @@
            :jvm "123456789"
            :jolt "123000000"}
    :note "One instant representation, millisecond-based. read-instant-date and read-instant-calendar are exact."}
+  ;; LocalDateTime.plus(n, HALF_DAYS) is plusDays(n / 256).plusHours((n % 256) * 12)
+  ;; in the JDK: 256 half days count as one day, not 128. The other units divide
+  ;; by the right amount, and Duration arithmetic over the same span is correct.
+  {:category :host-model
+   :behavior "(.plus (LocalDateTime/of 2026 1 1 0 0) 1000 ChronoUnit/HALF_DAYS)"
+   :jvm "119 days later"
+   :jolt "500 days later"
+   :check {:expr "(str (.plus (java.time.LocalDateTime/of 2026 1 1 0 0) 1000 java.time.temporal.ChronoUnit/HALF_DAYS))"
+           :jvm "\"2026-04-30T00:00\""
+           :jolt "\"2027-05-16T00:00\""}
+   :why "a JDK bug for 256 half days or more; jolt adds what was asked"
+   :note "Under 256 half days both agree."}
   ;; No classloaders. This is not a shim gap that could be filled — a classloader
   ;; is a JVM linkage concept, and jolt compiles ahead of time to native code with
   ;; no class-loading step to intercept. Surfaced running kaocha, whose dynapath

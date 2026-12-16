@@ -7,14 +7,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`IsoFields`, `JulianFields` and `java.sql.Timestamp/from`.** The quarter,
+  week-based-year and Julian day fields and units work with `get`, `with`,
+  `plus`, `until` and `range` on every java.time type that has them, so
+  clojure.java-time loads (#2359).
+- `clojure.instant` has the `thread-local-utc-date-format` and
+  `thread-local-utc-timestamp-format` vars that puget reads.
+- `Year` takes `plus`, `minus`, `until`, `with` and `range`. `ChronoField` has
+  `range`, `getBaseUnit`, `getRangeUnit`, `checkValidValue` and
+  `rangeRefinedBy`, `ChronoUnit` has `getDuration`, and `Month` has
+  `firstDayOfYear`.
+
 ### Changed
 
+- **java.time values print as on the JVM.** `(pr-str (LocalDate/now))` is
+  `#object[java.time.LocalDate 0x… "2026-12-16"]` where it was the bare
+  `2026-12-16`. `str` is unchanged. Code that read dates back from `pr` output
+  should use `str`, or time-literals for a readable form.
+- **java.time refuses out-of-range values.** `(YearMonth/of 2026 13)`,
+  `(.withDayOfMonth d 32)`, `(.atDay ym 31)` in a short month, and arithmetic
+  past a type's limits throw the JDK's `DateTimeException`. They used to roll
+  over into the next month or year.
 - A `--tree-shake` build infers param and record field types from the code the
   binary keeps. A call in a dropped def no longer keeps a live fn's arithmetic
   generic (#2331).
 
 ### Fixed
 
+- `.with` accepts every `ChronoField` of its type and any adjuster: a `Month`,
+  `DayOfWeek`, `Year`, `YearMonth`, `MonthDay` or `LocalDate`. Many threw a plain
+  `ExceptionInfo`.
+- `.range` answers the JDK's range. Fields it did not know answered
+  `0 - 999999999999`, and a `LocalDateTime`'s `DAY_OF_MONTH` did too.
+- `.until` and `between` convert the end to the start's type, count
+  millennia and eras, and no longer count a day or month whose time of day is
+  not reached.
+- A unit or field a type lacks throws `UnsupportedTemporalTypeException` from
+  `plus`, `get`, `with` and `truncatedTo`, with the JDK's message. `truncatedTo` a
+  week or more returned the value untouched.
+- `ValueRange` checks its bounds and has `isValidIntValue`,
+  `checkValidValue` and `checkValidIntValue`. `Instant/MIN` and `Instant/MAX`
+  are the JDK's.
+- `SimpleDateFormat` formats milliseconds (`S`).
 - In a release build, redefining a `^:redef` fn (or binding a `^:dynamic` one)
   to return another type could crash its callers, which had been compiled for
   the original's inferred return type (#2331).
