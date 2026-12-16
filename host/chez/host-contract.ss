@@ -227,18 +227,20 @@
 ;; A position with no :file -- a quoted list, which keeps its :line/:column as
 ;; the JVM's does, eval'd at runtime; a form eval compiled at the enclosing
 ;; position -- is in the file being compiled, as everything the reference's
-;; Compiler compiles is in SOURCE_PATH: the reader's file while a file is read,
-;; else *file* when something has bound it. *file*'s root ("NO_SOURCE_PATH", a
-;; -e or REPL entry) names no file, and leaves the position without one.
+;; Compiler compiles is in SOURCE_PATH: *file* when something has bound it, else
+;; the reader's file while a file is read. *file* comes first because the loader
+;; binds it to that same file, so it differs only where code rebound it, as in
+;; (binding [*file* "/x/y.clj"] (eval form)) inside a loaded file, and the JVM
+;; answers with the binding there. *file*'s root ("NO_SOURCE_PATH", a -e or REPL
+;; entry) names no file.
 (define hc-file-cell #f)
 (define (hc-enclosing-file)
-  (let ((p (rdr-source-file)))
-    (if p
-        (rdr-file-name-of p)
-        (begin
-          (unless hc-file-cell (set! hc-file-cell (var-cell-lookup "clojure.core" "*file*")))
-          (let ((f (and hc-file-cell (jolt-deref hc-file-cell))))
-            (and (string? f) (not (string=? f "NO_SOURCE_PATH")) f))))))
+  (unless hc-file-cell (set! hc-file-cell (var-cell-lookup "clojure.core" "*file*")))
+  (let ((f (and hc-file-cell (jolt-deref hc-file-cell))))
+    (if (and (string? f) (not (string=? f "NO_SOURCE_PATH")))
+        f
+        (let ((p (rdr-source-file)))
+          (and p (rdr-file-name-of p))))))
 (define (hc-form-position x)
   (let ((m (jolt-meta x)))
     (if (and (pmap? m) (not (jolt-nil? (jolt-get m hc-kw-line))))
@@ -422,7 +424,13 @@
 ;; flag; form-expand-1 applies the expander to the unevaluated arg forms (the rest
 ;; of the list), and the analyzer re-analyzes the returned form.
 (define (hc-macro? ctx sym)
-  (macro-var? (hc-resolve-cell ctx sym)))
+  (let ((c (hc-resolve-cell ctx sym)))
+    (and (macro-var? c) (var-macro-version c) #t)))
+;; The expander a macro's uses take: the var's root, or during a build's walks the
+;; version current at the form being walked (rt.ss jolt-macro-log).
+(define (hc-macro-root c)
+  (let ((v (if (macro-var? c) (var-macro-version c) 'live)))
+    (if (procedure? v) v (var-cell-root c))))
 ;; Clojure parity: a macro expansion inherits the call form's source position, so
 ;; errors/traces in macro-generated code point at the macro call site. Carry it
 ;; onto the top of a LIST expansion (code) that has none of its own — merged under
@@ -631,6 +639,33 @@
 ;; jolt-compile-eval-form* around one form's analysis, so a nested compile
 ;; shadows it; only a top-level expansion (no locals in &env) is ever in it.
 (define hc-probe-expansions (make-thread-parameter '()))
+;; Expansions recorded by an aborted on-demand compile attempt (ondemand.ss)
+;; so its fallback compilation replays them once (in FIFO order, matched by eq?
+;; on `form`, or by normalized form+meta when an enclosing core macro
+;; normalized a reader set/tagged literal via hc-macro-visit) instead of running
+;; side-effecting macro expanders a second time. Holds #f outside an on-demand
+;; fallback (zero cost when JOLT_ON_DEMAND is unset) or a box containing a list
+;; of #(raw-form norm-form-or-#f expansion) entries.
+(define hc-replay-expansions (make-thread-parameter #f))
+(define (hc-replay-pop! rb form)
+  (let ((xs0 (unbox rb)))
+    (let loop ((xs xs0) (rev '()))
+      (cond
+        ((null? xs)
+         ;; Second pass: only entries whose reader-tagged literals were
+         ;; normalized by hc-macro-visit (norm-form is non-#f).
+         (let loop2 ((xs xs0) (rev '()))
+           (cond
+             ((null? xs) #f)
+             ((let ((nf (vector-ref (car xs) 1)))
+                (and nf (jolt= nf form) (jolt= (jolt-meta nf) (jolt-meta form))))
+              (set-box! rb (append (reverse rev) (cdr xs)))
+              (car xs))
+             (else (loop2 (cdr xs) (cons (car xs) rev))))))
+        ((eq? (vector-ref (car xs) 0) form)
+         (set-box! rb (append (reverse rev) (cdr xs)))
+         (car xs))
+        (else (loop (cdr xs) (cons (car xs) rev)))))))
 ;; The compiler's expansion: the call form's position carried onto the
 ;; expansion (hc-propagate-pos), so code a macro built names the call site.
 ;; Tier-0 tier-up (interp.ss) analyzes a site's source a second time. A macro
@@ -642,17 +677,27 @@
 ;; eq-hashtables or #f.
 (define hc-expansion-log (make-thread-parameter #f))
 (define hc-expansion-replay (make-thread-parameter #f))
+;; A replay that misses runs the macro afresh, which is only the expansion the
+;; site had while no macro has been redefined since: a tier-up binds this to a
+;; procedure of the call form that refuses the compile when one has (interp.ss
+;; t0-expansion-miss). #f otherwise.
+(define hc-expansion-miss (make-thread-parameter #f))
 (define (hc-expand-1 ctx form . maybe-env)
   (let* ((replay (hc-expansion-replay))
          (again (and replay (hashtable-ref replay form #f))))
     (if again
         (car again)
-        (let* ((hit (and (pair? (hc-probe-expansions))
+        (let* ((miss (and replay (hc-expansion-miss)))
+               (_ (when miss (miss form)))
+               (hit (and (pair? (hc-probe-expansions))
                          (or (null? maybe-env) (eqv? 0 (jolt-count (car maybe-env))))
                          (assq form (hc-probe-expansions))))
-               (x (if hit
-                      (cdr hit)
-                      (hc-propagate-pos form (apply hc-expand-1-raw ctx form maybe-env))))
+               (rb (and (not hit) (hc-replay-expansions)))
+               (rhit (and rb (hc-replay-pop! rb form)))
+               (x (cond
+                    (hit (cdr hit))
+                    (rhit (vector-ref rhit 2))
+                    (else (hc-propagate-pos form (apply hc-expand-1-raw ctx form maybe-env)))))
                (log (hc-expansion-log)))
           (when log (hashtable-set! log form (list x)))
           x))))
@@ -672,7 +717,7 @@
          (items (seq->list nform))
          (head (car items))
          (args (cdr items))
-         (expander (var-cell-root (hc-resolve-cell ctx head)))
+         (expander (hc-macro-root (hc-resolve-cell ctx head)))
          (amp-env (if (pair? maybe-env) (car maybe-env) (jolt-hash-map))))
     ;; A macro's two implicit parameters are invisible to its caller, so an arity
     ;; error names the DECLARED count: (m 1 2) on a one-param macro is (2), not
@@ -1139,6 +1184,12 @@
                   jolt-nil))
             jolt-nil))
       jolt-nil))
+;; A java.util collection in a form, embedded by eval or a macro, answers the
+;; class whose constructor rebuilds it (java/jutil-colls.ss); anything else nil.
+(define (hc-java-coll-value-class x) (or (jutil-rebuild-class x) jolt-nil))
+(define (hc-java-coll-value-map? x) (eq? (jutil-coll-kind x) 'map))
+;; Its elements in iteration order, a map's as key, value, key, value.
+(define (hc-java-coll-value-items x) (apply jolt-vector (jutil-rebuild-items x)))
 ;; The field values of a deftype instance, in declaration order, as a vector.
 (define (hc-deftype-value-fields x)
   (let ((n (jrdesc-nfields (jrec-desc x))))
@@ -1176,6 +1227,18 @@
     (if (hashtable-ref chez-record-shapes-tbl key #f)
         (string-append rns "." base)
         jolt-nil)))
+;; The deftype tag NS's var NAME names: the type's own var (its constructor), or an
+;; import of it (its class); anything else is nil. How a hint written with the
+;; type's simple name finds its class.
+(define (hc-deftype-var-class ns name)
+  (cond
+    ((hashtable-ref chez-record-shapes-tbl (string-append ns "/->" name) #f)
+     (string-append ns "." name))
+    ((var-cell-lookup ns name)
+     => (lambda (cell)
+          (let ((v (var-cell-root cell)))
+            (or (and (jclass? v) (hc-deftype-dotted-tag (jclass-name v))) jolt-nil))))
+    (else jolt-nil)))
 ;; record + protocol-method shapes for the inference, from the runtime registries
 ;; (records.ss) populated as deftype/defprotocol forms load.
 (define (hc-record-field-kw? kw) (chez-record-field-kw? kw))
@@ -1636,8 +1699,12 @@
   (def-var! "jolt.host" "record-value-tag" hc-record-value-tag)
   (def-var! "jolt.host" "deftype-value-tag" hc-deftype-value-tag)
   (def-var! "jolt.host" "deftype-value-fields" hc-deftype-value-fields)
+  (def-var! "jolt.host" "java-coll-value-class" hc-java-coll-value-class)
+  (def-var! "jolt.host" "java-coll-value-map?" hc-java-coll-value-map?)
+  (def-var! "jolt.host" "java-coll-value-items" hc-java-coll-value-items)
   (def-var! "jolt.host" "record-ctor-key" hc-record-ctor-key)
   (def-var! "jolt.host" "deftype-ctor-class" hc-deftype-ctor-class)
+  (def-var! "jolt.host" "deftype-var-class" hc-deftype-var-class)
   (def-var! "jolt.host" "record-field-kw?" hc-record-field-kw?)
   (def-var! "jolt.host" "record-shapes" hc-record-shapes)
   (def-var! "jolt.host" "protocol-methods" hc-protocol-methods)

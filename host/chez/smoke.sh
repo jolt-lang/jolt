@@ -618,7 +618,7 @@ fi
 # server on the default port and repl --help a REPL (#1152).
 help_dir="$(mktemp -d)"
 help_jolt="$jolt_timeout $(cd "$(dirname "$jolt_bin")" && pwd)/$(basename "$jolt_bin")"
-for c in run repl nrepl-server path tasks completions build; do
+for c in run script repl nrepl-server path tasks completions build; do
   out="$(cd "$help_dir" && JOLT_PWD="$help_dir" JOLT_NREPL_PORT=45991 $help_jolt $c --help </dev/null 2>&1)"; rc=$?
   if [ $rc -eq 0 ] && printf '%s' "$out" | grep -q "^  $c " && [ ! -e "$help_dir/.nrepl-port" ]; then
     pass=$((pass + 1))
@@ -1027,6 +1027,45 @@ if printf '%s' "$nc_out" | grep -q 'NESTED-COMPILE OK'; then
 else
   echo "  FAIL: nested-compile"
   printf '%s\n' "$nc_out" | grep "^NESTED-COMPILE" | sed "s/^/    /"
+  fails=$((fails + 1))
+fi
+
+# A memory fault's stack trace is the program's frames where it faulted, not the
+# catch's (chez-patches/0016; #2259, #2266). The fault's own report goes to
+# stderr; only the verdict line is read. A kernel without the patch skips,
+# unless JOLT_REQUIRE_LOCKFREE_CHEZ=1 says it must carry the patches (CI).
+ft_out="$($jolt run test/chez/fault-trace.clj 2>/dev/null)"
+if printf '%s' "$ft_out" | grep -q 'FAULT-TRACE OK' \
+   || { printf '%s' "$ft_out" | grep -q 'FAULT-TRACE SKIP' && [ "${JOLT_REQUIRE_LOCKFREE_CHEZ:-}" != "1" ]; }; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: fault-trace"
+  printf '%s\n' "$ft_out" | grep "^FAULT-TRACE" | sed "s/^/    /"
+  fails=$((fails + 1))
+fi
+
+# A ReferenceQueue polled from four threads while its referents are collected
+# hands out every reference exactly once (#2259): its guardian is drained under
+# the queue's lock, where two unlocked drains could corrupt it for good.
+rq_out="$($jolt run test/chez/refqueue-pollers.clj 2>&1)"
+if printf '%s' "$rq_out" | grep -q 'REFQUEUE-POLLERS OK'; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: refqueue-pollers"
+  printf '%s\n' "$rq_out" | grep -m3 "REFQUEUE-POLLERS\|invalid memory" | sed "s/^/    /"
+  fails=$((fails + 1))
+fi
+
+# A reference makes one trip through its queue with the collector in the loop:
+# a cleared one is not enqueued, a hand-enqueued one is not enqueued again when
+# its referent goes, and remove() blocks for the collector and ends on an
+# interrupt (#2259 follow-up).
+rl_out="$($jolt run test/chez/refqueue-lifecycle.clj 2>&1)"
+if printf '%s' "$rl_out" | grep -q 'REFQUEUE-LIFECYCLE OK'; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: refqueue-lifecycle"
+  printf '%s\n' "$rl_out" | grep -m3 "REFQUEUE-LIFECYCLE\|invalid memory" | sed "s/^/    /"
   fails=$((fails + 1))
 fi
 

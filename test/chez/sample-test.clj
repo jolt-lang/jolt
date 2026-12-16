@@ -21,6 +21,10 @@
 (defn row [rows sym] (first (filter #(= sym (:fn %)) rows)))
 
 (check "not sampling at start" (prof/sampling?) false)
+;; A first run before sampling: it is what makes jolt compile hot, cold and spin
+;; with the optimizer, and that compile (with the load of the optimizer's own
+;; code) was 12-15% of the samples, close to the fifth the loop's share allows.
+(driver (quot n 10))
 (check "sample! starts" (prof/sample! {:interval-ms 1}) true)
 (check "sampling after sample!" (prof/sampling?) true)
 (driver (* 2 n))

@@ -261,6 +261,9 @@
 ;; tail call whose chain is still running. Consumers read the THROW-TIME snapshot
 ;; (jolt-throw-sitep), and the reporter still validates it against the callsite
 ;; table before splicing: code compiled untraced (the seed) restores nothing.
+;; A procedure here, where rt.ss has syntax: code the Gambit boot evals at run
+;; time cannot see the unit's macros (eval-fns.ss), and the emitter writes this
+;; call into every traced tail site.
 (define (jolt-site! p) (set-virtual-register! jolt-vreg-site p))
 ;; A non-tail call moves the slot's pair to jolt-vreg-outer-site and clears the
 ;; slot while it runs (backend_scheme site-restore); a throw keeps the slot's
@@ -607,6 +610,9 @@
                   b))))
     (hashtable-set! b (var-cell-name c) c)))
 (define (ns-cells-list ns)
+  ;; a namespace whose code loads on demand has no bucket until it does: load
+  ;; it first (var-table-miss-hook, below; no lock held here)
+  (when var-table-miss-hook (var-table-miss-hook ns #f))
   (jolt-with-mutex var-table-mu
     (let ((b (hashtable-ref ns-cells-index ns #f)))
       (if b (vector->list (hashtable-values b)) '()))))
@@ -620,9 +626,27 @@
 (define (var-table-entries)
   (jolt-with-mutex var-table-mu
     (let-values (((ks vs) (hashtable-entries var-table))) (cons ks vs))))
+;; The miss hook mirrors host/chez/rt.ss: lazy namespace units and lazy host
+;; files set it. Gambit registers neither, so it stays #f.
+(define var-table-miss-hook #f)
+;; F: (ns "ns/name") -> true when it loaded something, so the miss looks again;
+;; (ns #f) is a listing of NS (ns-cells-list), which wants every var there.
+;; Hooks chain, newest first: a miss stops at the first that loads, a listing
+;; asks them all.
+(define (add-var-table-miss-hook! f)
+  (let ((prev var-table-miss-hook))
+    (set! var-table-miss-hook
+          (if prev
+              (lambda (ns k) (if k (or (f ns k) (prev ns k)) (begin (f ns k) (prev ns k))))
+              f))))
+(define (var-table-miss! ns k)
+  (and var-table-miss-hook
+       (var-table-miss-hook ns k)
+       (hashtable-ref var-table k #f)))
 (define (jolt-var ns name)
   (let ((k (string-append ns "/" name)))
     (or (hashtable-ref var-table k #f)
+        (var-table-miss! ns k)
         (jolt-with-mutex var-table-mu
           (or (hashtable-ref var-table k #f)
               (let ((c (make-var-cell ns name (make-jolt-var-unbound ns name) #f #f #f #f #f)))
@@ -631,7 +655,10 @@
                 c))))))
 ;; non-creating lookup (resolve / find-var / ns-unmap): #f when absent, so a
 ;; probe never interns an empty cell.
-(define (var-cell-lookup ns name) (hashtable-ref var-table (string-append ns "/" name) #f))
+(define (var-cell-lookup ns name)
+  (let ((k (string-append ns "/" name)))
+    (or (hashtable-ref var-table k #f)
+        (var-table-miss! ns k))))
 (define (var-deref ns name) (var-cell-root (jolt-var ns name)))
 ;; def-var! / declare-var! return the VAR CELL, not the value — Clojure's `def`
 ;; evaluates to #'ns/name (a first-class var), so (var? (def x 1)) is true and
@@ -711,10 +738,15 @@
       (let ((b (jolt-ns-epoch-box ns)))
         (jolt-with-mutex jolt-ns-epochs-mu (set-box! b (fx+ (unbox b) 1))))
       (jolt-resolve-epoch-bump!)))
-(define (jolt-resolve-epoch-in ns)
+;; chez rt.ss's macro counter, which Tier-0 leaves out (jolt-resolve-epoch-in/names);
+;; Gambit has no Tier-0 and never moves it
+(define jolt-macro-epoch 0)
+(define (jolt-resolve-epoch-in/names ns)
   (if (string? ns)
       (fx+ jolt-resolve-epoch (unbox (jolt-ns-epoch-box ns)))
       jolt-resolve-epoch))
+(define (jolt-resolve-epoch-in ns)
+  (fx+ jolt-macro-epoch (jolt-resolve-epoch-in/names ns)))
 (define (var-root-set! c v)
   (if var-root-write-hook (var-root-write-hook c))
   (var-cell-root-set! c v)
@@ -831,9 +863,14 @@
 ;; followed by (mark-macro! ns name). The flag is the cell's macro? FIELD —
 ;; shared ns.ss (alter-meta! :macro sync) writes it directly, so a side table
 ;; here would miss those writes. The field survives a later (def name ...) that
-;; replaces the expander but keeps the same cell, matching Clojure.
+;; replaces the expander but keeps the same cell; the JVM's bindRoot clears it
+;; there instead (jolt-sn8l).
 (define (mark-macro! ns name)
-  (let ((c (jolt-var ns name))) (var-cell-macro?-set! c #t) c))
+  (let ((c (jolt-var ns name))) (var-cell-macro-flag! c #t) c))
+;; chez rt.ss's one writer of the flag, which moves the resolve epoch when a var
+;; that held a value turns into a macro or back; Gambit has no recompile from
+;; source to protect, so here it only writes the flag
+(define (var-cell-macro-flag! c on?) (var-cell-macro?-set! c (and on? #t)))
 (define (macro-var? cell) (and cell (var-cell-macro? cell) #t))
 ;; declare / (def name) with no init: reserve the cell ONLY if absent. An
 ;; existing root is left intact — Clojure's (def x) with no init does not clobber
@@ -1056,8 +1093,9 @@
 ;; Chez): the count of any array-like, nil 0 as on Chez — post-prelude names it.
 (define (jolt-alength a)
   (if (jolt-nil? a) 0 (jolt-count a)))
-;; the hinted alength the numeric pass emits (natives-array.ss)
-(define (jolt-valength a) (jolt-alength a))
+;; the hinted alength the numeric pass emits (natives-array.ss), with the hint
+;; it casts to on Chez (array-hints.ss). Gambit has no arrays to cast.
+(define (jolt-valength a h) (jolt-alength a))
 ;; natives-array.ss's typed reference array, for the shared interop files that
 ;; answer one (records-interop, dot-forms, class-model). No arrays on this
 ;; target, so it is the vector those answered before.
@@ -1575,6 +1613,9 @@
 (define jolt-form-ordinal (make-parameter #f))
 (define (var-def-ordinal ns name) 0)
 (define (var-def-visible-in-outer-frames? ns name) #t)
+;; The macro half (host/chez/rt.ss jolt-macro-log): no build walk, so a macro's
+;; expander is always the one its var holds.
+(define (var-macro-version c) 'live)
 
 ;; A file path the way a report shows it (compile-eval.ss's diagnostics);
 ;; mirrors host/chez/rt.ss jolt-display-path.

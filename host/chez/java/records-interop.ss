@@ -778,8 +778,8 @@
          x)
         (else (jolt-reflect-no-method "valueOf" 1))))
 (define (jolt-reflect-double-value-of x)
-  (cond ((or (string? x) (jolt-nil? x)) (->double x))
-        ((flonum? x) x)
+  (cond ((or (string? x) (jolt-nil? x)) (jvm-new-double (->double x)))
+        ((flonum? x) (jvm-new-double x))
         ((jfloat? x) (jfloat-fl x))
         (else (jolt-reflect-no-method "valueOf" 1))))
 (def-var! "jolt.host" "method-overload-entry" method-overload-entry)
@@ -996,6 +996,30 @@
   (let ((m (method-sig-pick cls method (jolt-truthy? static?) arg-classes)))
     (if (and (vector? m) (vector-ref m 3)) (vector-ref m 3) jolt-nil)))
 (def-var! "jolt.host" "method-return-class" method-return-class)
+;; The public no-arg methods every class has, whether or not the signature table
+;; lists them.
+(define object-nullary-methods '("getClass" "hashCode" "notify" "notifyAll" "toString" "wait"))
+(define (class-nullary-method? cls nm)
+  (or (and (member nm object-nullary-methods) #t)
+      (method-sig-registered? cls nm #f 0)))
+;; The primitive a (.f x) or (.-f x) read of a deftype's or defrecord's own field
+;; is typed as, or nil. A no-arg method the class has wins over the field in (.f x),
+;; one it inherits (java.util.Map.size) included.
+(define (field-read-prim cls member)
+  (let* ((cls (or (hc-deftype-dotted-tag cls) cls)) ; my_ns.T, as the JVM spells it
+         (p (chez-field-read-prim cls member)))
+    (if (and p (or (char=? (string-ref member 0) #\-)
+                   (not (class-nullary-method? cls member))))
+        p jolt-nil)))
+(def-var! "jolt.host" "field-read-prim" field-read-prim)
+;; Is MEMBER a field of CLS that set! refuses?
+(define (final-field? cls member)
+  (chez-final-field? (or (hc-deftype-dotted-tag cls) cls) member))
+(def-var! "jolt.host" "final-field?" final-field?)
+(def-var! "jolt.host" "declare-type-fields!"
+  (lambda (tag kws tags muts methods)
+    (declare-type-fields! tag (seq->list kws) (seq->list tags) (seq->list muts) (seq->list methods))
+    jolt-nil))
 
 ;; Comparable.compareTo on a number: -1/0/1, a double by Double.compare (NaN
 ;; above everything, -0.0 below 0.0). Long, Double and Float compare only to

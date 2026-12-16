@@ -283,13 +283,22 @@
              ((exact? n) (and (exact? o) (eq? (integer? n) (integer? o)) (= n o)))
              (else (eqv? n o)))))
 ;; Objects.equals: a's own .equals, null-safe — the seam java.util.Objects, an
-;; Optional's and a tagged literal's equality share. Numbers and strings answer
-;; here directly so the test needs no host method table.
+;; Optional's and a tagged literal's equality share, and the key test of every
+;; java.util map and set. The common keys answer here directly, without the host
+;; method table, whose by-name walk made a HashMap of keyword or vector keys
+;; several times slower: a keyword's .equals is identity, a boolean's is too
+;; here, a symbol's and a character's are =, and a persistent collection's is
+;; records-dispatch.ss jolt-dot-equals (no deftype can stand in for one).
 (define (objects-equals? a b)
   (cond ((eq? a b) #t)
         ((jolt-nil? a) #f)
         ((number? a) (java-number-equals? a b))
         ((string? a) (and (string? b) (string=? a b)))
+        ((or (keyword-t? a) (boolean? a)) #f)
+        ((symbol-t? a) (jolt=2 a b))
+        ((char? a) (and (char? b) (char=? a b)))
+        ((or (pvec? a) (pmap? a) (pset? a) (cseq? a) (empty-list-t? a))
+         (jolt-dot-equals a b))
         (else (jolt-truthy? (record-method-dispatch a "equals" (jolt-list b))))))
 ;; two tagged literals are = iff tag and form are .equals, as TaggedLiteral.equals
 ;; is (so 1.0 and (float 1.0) forms differ, where = would call them equal) — they

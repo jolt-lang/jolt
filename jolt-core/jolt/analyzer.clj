@@ -51,8 +51,8 @@
             [jolt.analyzer.hints :refer [fn-name+defn-var jvm-boolean-prim? recur-prim-args hint-of
                                          init-proves-hint add-hint tag->nkind ahint-of
                                          sym-tag-class init-jclass add-jclass
-                                         binding-jlocal add-jlocal loop-body note-recur! *jmemo* jmemo
-                                         host-call-arg-casts host-call-entry static-invoke host-call-target-class stamp-prim-ret
+                                         binding-jlocal binding-pcast loop-boolean-prims set-field-node add-jlocal loop-body note-recur! *jmemo* jmemo
+                                         host-call-arg-casts host-call-entry field-read-member static-invoke host-call-target-class stamp-prim-ret
                                          with-ret-nhint with-def-ret-nhint site-reenv with-local-info drop-shadowed with-param-kinds
                                          fi-tag-class fi-adapt-form
                                          parse-params strip-arglist-meta arglist-ret-nkind arglist-type-method? arglist-meta
@@ -311,12 +311,13 @@
               ;; a let nested in an argument types its locals from their inits,
               ;; not seeing the tag that types this one (hints.clj jvm-type)
               init (if (get (form-sym-meta bsym) :tag) (assoc init :jtag true) init)
-              uk (binding-unbox-kind ctx bsym init)]
+              uk (binding-unbox-kind ctx bsym init)
+              pc (binding-pcast bsym pk)]
           ;; an explicit hint wins; init-proves-hint only fills in where the
           ;; programmer wrote nothing.
           (recur (+ i 2) (let [e (-> (add-locals env [nm])
                                      (cond-> uk (assoc-in [:dcasts nm] uk))
-                                     (cond-> pk (assoc-in [:pcasts nm] pk))
+                                     (cond-> (some? pc) (assoc-in [:pcasts nm] pc))
                                      (cond-> ak (assoc-in [:akinds nm] ak))
                                      (add-hint nm (or (hint-of ctx bsym) (init-proves-hint init)))
                                      (add-jclass nm (or (sym-tag-class ctx bsym) (init-jclass ctx init env)))
@@ -749,8 +750,7 @@
     ;; field in Clojure; accept either. The "." static-field head is handled
     ;; by the next arm (it isn't a .-/.name field head).
     (and (> (count thead) 1) (= \. (first thead)))
-    {:op :set-field :obj (analyze ctx (nth ti 1) env)
-     :field (if (field-head? thead) (subs thead 2) (subs thead 1)) :val val-node}
+    (set-field-node ctx (nth ti 1) (analyze ctx (nth ti 1) env) (subs thead 1) val-node env)
     ;; (set! (. Class member) val) — a host static-field set. clojure.spec.alpha
     ;; toggles clojure.lang.RT/checkSpecAsserts this way. Lowered to a runtime
     ;; jolt.host/set-static-field! call (the read side is a :host-static ref).
@@ -764,9 +764,7 @@
     ;; mutable fields as (set! (. this -field) v). After the static arm, so a
     ;; class name in the object position still means a static field.
     (and (= thead ".") (= 3 (count ti)) (form-sym? (nth ti 2)))
-    (let [mname (form-sym-name (nth ti 2))]
-      {:op :set-field :obj (analyze ctx (nth ti 1) env)
-       :field (if (= \- (first mname)) (subs mname 1) mname) :val val-node})
+    (set-field-node ctx (nth ti 1) (analyze ctx (nth ti 1) env) (form-sym-name (nth ti 2)) val-node env)
     :else (analysis-error :analyze/invalid-set "Invalid assignment target")))
 
 (defn- analyze-set-var [ctx target val-node env]
@@ -874,9 +872,9 @@
         bvec (binding-vector items)
         rname (gen-name "loop")
         [pairs env*] (analyze-bindings ctx bvec env)
-        casts (mapv (fn [[nm _]] (get (:pcasts env*) nm)) pairs)
+        casts (mapv (fn [[nm _]] (or (get (:pcasts env*) nm) nil)) pairs)
         body-env (cond-> (assoc (with-recur env* rname (quot (count bvec) 2)
-                                            (mapv (fn [[nm _]] (get (:jprims env*) nm)) pairs))
+                                            (loop-boolean-prims ctx (mapv first pairs) env*))
                                 :recur-locals (mapv first pairs))
                    (some some? casts) (assoc :recur-casts casts))
         ;; The other recur-target root (see analyze-arity): a recur
@@ -919,7 +917,7 @@
                  (mapv (fn [a k] (if k (prim-cast-node k a) a)) args cs)
                  args)
           ;; a ^long/^double fn parameter takes each recur value coerced too
-          args (recur-prim-args env args)
+          args (recur-prim-args ctx env args)
           _ (note-recur! ctx env args)
           node {:op :recur :args args}
           p (form-position form)]
@@ -1081,7 +1079,8 @@
       (invoke (var-ref "jolt.host" entry) (into [target] args))
       ;; a receiver of a known class resolves the method, and its primitive
       ;; double or float result types the call: (.doubleValue ^Long x)
-      (let [node (host-call-node hname raw target cls args casts)]
+      (let [hname (str "." (field-read-member cls (subs hname 1) args))
+            node (host-call-node hname raw target cls args casts)]
         (if cls (stamp-prim-ret ctx node env) node)))))
 
 ;; `(Class. args*)` and `(new Class args*)` -> a :host-new node carrying the class
@@ -1190,10 +1189,14 @@
   ;; method whose name genuinely begins with a dash gets invoked, e.g.
   ;; cognitect aws-api's (.-invoke-async client op-map). Dropping those args
   ;; silently read the field instead and then called it one argument short.
-  {:op :host-call
-   :method (subs hname 1)        ; ".-field" -> "-field"
-   :target (analyze ctx (nth items 1) env)
-   :args (mapv #(analyze ctx % env) (drop 2 items))})
+  (let [raw (nth items 1)
+        target (analyze ctx raw env)
+        cls (host-call-target-class ctx raw target env)
+        node {:op :host-call
+              :method (subs hname 1)        ; ".-field" -> "-field"
+              :target target
+              :args (mapv #(analyze ctx % env) (drop 2 items))}]
+    (if cls (stamp-prim-ret ctx (assoc node :target-class cls) env) node)))
 
 ;; A macro referenced in VALUE position — a bare reference or an argument, never
 ;; the head of a call (a macro head macroexpands in analyze-list before this is
@@ -1803,6 +1806,8 @@
     (jolt.host/record-value-tag form) (quote-node form)
     ;; ...and a deftype instance likewise, rebuilt through its ->T
     (jolt.host/deftype-value-tag form) (quote-node form)
+    ;; ...and a java.util collection, through its class's constructor
+    (jolt.host/java-coll-value-class form) (quote-node form)
     ;; ...and anything else is a live VALUE a macro put in the form it returned,
     ;; not a syntax error: every shape the reader can produce is handled above,
     ;; so what is left came from evaluation. Clojure's compiler falls through to

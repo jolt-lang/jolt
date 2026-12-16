@@ -391,6 +391,48 @@
        [(get tm 7) (get tm 99 :miss) (get tv 1) (get tv 9 :miss) (get ts :k) (get ts :no :miss)
         (try (get r :a) :ok (catch IllegalAccessError _ :retired))])"
     "[70 :miss :y :miss :k :miss :retired]")
+(is "1-entry hash transient set/map fast path: equality, hash, overwrite, empty, grow"
+    "(let [s1 (persistent! (conj! (transient #{}) [:item 1]))
+           s1-dup (persistent! (-> (transient #{}) (conj! (with-meta [:item 1] {:a 1})) (conj! (with-meta [:item 1] {:a 2}))))
+           s0 (persistent! (-> (transient #{}) (conj! :x) (disj! :x)))
+           m1 (persistent! (assoc! (transient clojure.lang.PersistentHashMap/EMPTY) :k 1))
+           m1-ov (persistent! (-> (transient clojure.lang.PersistentHashMap/EMPTY)
+                                  (assoc! (with-meta [1] {:tag :orig}) :v1)
+                                  (assoc! (with-meta [1] {:tag :new}) :v2)))
+           m0 (persistent! (-> (transient clojure.lang.PersistentHashMap/EMPTY) (assoc! :k 1) (dissoc! :k)))
+           ks (mapv #(keyword \"ns\" (str \"k\" %)) (range 40))
+           m-tr (persistent! (reduce (fn [t i] (assoc! t (nth ks i) i))
+                                     (transient clojure.lang.PersistentHashMap/EMPTY) (range 40)))
+           m-pr (reduce (fn [m i] (assoc m (nth ks i) i)) clojure.lang.PersistentHashMap/EMPTY (range 40))
+           s-tr (persistent! (reduce conj! (transient #{}) ks))
+           s-pr (reduce conj #{} ks)]
+       [(= s1 #{[:item 1]}) (= (hash s1) (hash #{[:item 1]}))
+        (= (count s1-dup) 1) (= (meta (first s1-dup)) {:a 1})
+        (= s0 #{}) (zero? (count s0))
+        (= m1 {:k 1}) (= (hash m1) (hash {:k 1}))
+        (= (count m1-ov) 1) (= (get m1-ov [1]) :v2) (= (meta (first (keys m1-ov))) {:tag :orig})
+        (= m0 {}) (zero? (count m0))
+        (= m-tr m-pr) (= (hash m-tr) (hash m-pr)) (= (seq m-tr) (seq m-pr))
+        (= s-tr s-pr) (= (hash s-tr) (hash s-pr)) (= (seq s-tr) (seq s-pr))])"
+    "[true true true true true true true true true true true true true true true true true true true]")
+(is "enode-freeze branch-only (dm=0, nm!=0), mixed (dm!=0, nm!=0), and collision bucket collapse"
+    "(let [;; \"Aa\" and \"BB\" collide into an hcoll -> root enode has dm=0, nm!=0
+           m-br-only (persistent! (-> (transient clojure.lang.PersistentHashMap/EMPTY)
+                                      (assoc! \"Aa\" 1) (assoc! \"BB\" 2)))
+           ;; collapsing the bucket back to 1 entry moves bit from nm back to dm
+           m-collapse (persistent! (-> (transient clojure.lang.PersistentHashMap/EMPTY)
+                                       (assoc! \"Aa\" 1) (assoc! \"BB\" 2) (dissoc! \"Aa\")))
+           ;; dropping both empties the node completely -> empty-hnode
+           m-empty (persistent! (-> (transient clojure.lang.PersistentHashMap/EMPTY)
+                                    (assoc! \"Aa\" 1) (assoc! \"BB\" 2) (dissoc! \"Aa\") (dissoc! \"BB\")))
+           ;; small vectors across 0, 1, 2, 8, 9, 32, 33 boundaries
+           vs (mapv (fn [n] (persistent! (reduce conj! (transient []) (range n)))) [0 1 2 8 9 32 33])]
+       [(= m-br-only {\"Aa\" 1 \"BB\" 2}) (= (hash m-br-only) (hash {\"Aa\" 1 \"BB\" 2}))
+        (= m-collapse {\"BB\" 2}) (= (hash m-collapse) (hash {\"BB\" 2}))
+        (= m-empty {}) (= (count m-empty) 0)
+        (= vs (mapv #(vec (range %)) [0 1 2 8 9 32 33]))
+        (= (mapv hash vs) (mapv #(hash (vec (range %))) [0 1 2 8 9 32 33]))])"
+    "[true true true true true true true true]")
 
 ;; --- single-pass native frequencies ------------------------------------------
 (is "frequencies empty and nil"

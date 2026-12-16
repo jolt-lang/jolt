@@ -224,6 +224,9 @@
 ;;   sa-ubytevector-ieee-{single,double}-native-{ref,set!}
 ;;                                        UNIMPLEMENTED  Guile: the R6RS
 ;;                                        bytevector-ieee-*-native accessors.
+;;   sa-ubytevector-{u16,s16,u32,s32,u64,s64,ieee-single,ieee-double}-{ref,set!}
+;;                                        UNIMPLEMENTED  Guile: the R6RS
+;;                                        bytevector-* accessors over 'big/'little.
 ;;   sa-vector-copy-range!                UNIMPLEMENTED  Guile: R7RS vector-copy!
 ;;                                        has the contract's argument order.
 ;;   sa-vector-copy                       UNIMPLEMENTED  Guile: vector-copy.
@@ -240,6 +243,10 @@
 ;; ---------------------------------------------------------------------------
 ;;   sa-flonum->bits        UNIMPLEMENTED  Guile: bytevector-ieee-double-set! + bytevector-u64-ref.
 ;;   sa-bits->flonum        UNIMPLEMENTED  Guile: bytevector-u64-set! + bytevector-ieee-double-ref.
+;;   sa-flonum->s64         UNIMPLEMENTED  Guile: bytevector-ieee-double-set! + bytevector-s64-ref.
+;;   sa-s64->flonum         UNIMPLEMENTED  Guile: bytevector-s64-set! + bytevector-ieee-double-ref.
+;;   sa-flonum->f32-bits    UNIMPLEMENTED  Guile: bytevector-ieee-single-set! + bytevector-u32-ref.
+;;   sa-f32-bits->flonum    UNIMPLEMENTED  Guile: bytevector-u32-set! + bytevector-ieee-single-ref.
 ;;   sa-flonum-hi32         UNIMPLEMENTED  Guile: as sa-flonum->bits, the upper u32.
 ;;   sa-flonum-lo32         UNIMPLEMENTED  Guile: as sa-flonum->bits, the lower u32.
 ;;   sa-hi32->flonum        UNIMPLEMENTED  Guile: as sa-bits->flonum over a zero lower u32.

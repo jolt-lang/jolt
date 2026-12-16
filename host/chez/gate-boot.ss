@@ -70,6 +70,7 @@
       (load "host/chez/host-contract.ss")
       (load "host/chez/seed/image.ss")
       (load "host/chez/interp.ss")
+      (load "host/chez/ondemand.ss")
       (load "host/chez/compile-eval.ss")))  ; manifest prefix ends here
 ;; The seed-var direct-link check (host-contract.ss hc-seed-ns?) needs the set
 ;; of namespaces the image booted with; the CLI gets it from loader.ss, which a

@@ -214,12 +214,25 @@
                    (apply str (map #(str " " (emit-quoted %)) (jolt.host/deftype-value-fields form)))
                    ")"))))
 
+;; A java.util collection is a new one of its class holding the same elements,
+;; which is what the JVM compiler makes of one: it embeds the object as its
+;; print-dup text, #=(java.util.ArrayList. [1 2]). The text names no live object,
+;; so it caches and builds like any other constant. Not interned: two of these in
+;; one form are two mutable objects. A map is filled by put, which keeps a
+;; LinkedHashMap's order.
+(defn- emit-quoted-java-coll [form class]
+  (let [items (str/join " " (map emit-quoted (jolt.host/java-coll-value-items form)))]
+    (if (jolt.host/java-coll-value-map? form)
+      (str "(jolt-java-map-fill! (host-new " (chez-str-lit class) ") " items ")")
+      (str "(host-new " (chez-str-lit class) " (jolt-vector " items "))"))))
+
 ;; plain jolt VALUES (metadata maps and anything nested in them), after the
 ;; reader forms: a record and a tagged literal first, since both are maps too.
 (defn- emit-quoted-value [form]
   (cond
     (jolt.host/record-value-tag form) (emit-quoted-record form (jolt.host/record-value-tag form))
     (jolt.host/deftype-value-tag form) (emit-quoted-deftype form (jolt.host/deftype-value-tag form))
+    (jolt.host/java-coll-value-class form) (emit-quoted-java-coll form (jolt.host/java-coll-value-class form))
     (and (map? form) (= :jolt/tagged (get form :jolt/type))) (emit-quoted-tagged form)
     (map? form) (emit-quoted-map-value form)
     (vector? form) (q-intern (str "(jolt-vector " (str/join " " (map emit-quoted form)) ")"))

@@ -14,8 +14,12 @@
        (when-not (= g# w#)
          (swap! failures conj (str ~label ": want " (pr-str w#) " got " (pr-str g#)))))))
 
-;; which lazy shims have loaded, before anything here lists a class
-(defn- lazy-status [] (scheme/eval-string "(format \"~s\" (lazy-shims-status))"))
+;; which lazy shims have loaded, before anything here lists a class. Not
+;; class-enum.ss itself, which is lazy too: the first listing loads it, and
+;; only it.
+(defn- lazy-status []
+  (clojure.string/replace (scheme/eval-string "(format \"~s\" (lazy-shims-status))")
+                          #"\(\"host/chez/java/class-enum\.ss\" \. \w+\) ?" ""))
 (def lazy-before (lazy-status))
 
 (def names (h/class-names))

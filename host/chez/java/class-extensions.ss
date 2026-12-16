@@ -36,9 +36,10 @@
 ;; becomes extensible: teach (class x) about it with clojure.core/__register-class!
 ;; and it is addressable here by that name like any modeled class.
 ;;
-;; Loaded LAST (after bigdec.ss): it only registers into existing registries, and
-;; loading last means every class-arm that decides a value's class name is in
-;; place before the first lookup can run.
+;; Declared LAST (after bigdec.ss) and loaded lazily, on the first reference to
+;; jolt.host/extend-class! (lazy-shims.ss): it only registers into existing
+;; registries, so by the time it loads every class-arm that decides a value's
+;; class name is in place.
 
 ;; ---- registries -------------------------------------------------------------
 ;; class name -> (method-name -> proc). Separate tables, not one table with a
@@ -121,30 +122,9 @@
     (unless class-ext-fallback-installed?
       (set! class-ext-fallback-installed? #t))))
 
-;; Every value is a java.lang.Object, so the methods every class inherits from
-;; it answer for a value no tier claimed, after the extend tier: hashCode and
-;; equals by identity, toString as Class@hash, getClass. Without this a host
-;; value with no method table of its own -- a java.util.regex.Pattern -- refused
-;; (.hashCode p) with "No matching field found", and so did the str of a record
-;; holding one, whose hash asks each field for its hashCode. A value whose class
-;; overrides one of these answers through its own table before this is reached.
-(define (object-method-fallback method-name)
-  (define (miss name)
-    (lambda (o . args) (no-method-throw name o (length args))))
-  (cond ((string=? method-name "hashCode")
-         (case-lambda ((o) (->num (jolt-identity-hasheq o))) ((o . r) (apply (miss "hashCode") o r))))
-        ((string=? method-name "equals")
-         (case-lambda ((o x) (eq? o x)) ((o . r) (apply (miss "equals") o r))))
-        ((string=? method-name "toString")
-         (case-lambda ((o) (string-append (jolt-class-name o) "@" (jolt-identity-hex o)))
-                      ((o . r) (apply (miss "toString") o r))))
-        ((string=? method-name "getClass")
-         (case-lambda ((o) (jolt-class o)) ((o . r) (apply (miss "getClass") o r))))
-        (else #f)))
 (set-class-ext-fallback-hook!
   (lambda (obj method-name)
-    (or (and class-ext-fallback-installed? (class-ext-fallback-lookup obj method-name))
-        (object-method-fallback method-name))))
+    (and class-ext-fallback-installed? (class-ext-fallback-lookup obj method-name))))
 
 ;; ---- the Clojure-facing seam -------------------------------------------------
 ;; (jolt.host/extend-class! class spec)

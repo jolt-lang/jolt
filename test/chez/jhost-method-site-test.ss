@@ -78,5 +78,36 @@
 (printf "bytes per cached (.size q): ~a\n" size-bytes)
 (ok "a cached 0-arg call allocates nothing beyond the method" (= size-bytes 0))
 
+(printf "\n== persistent map valAt ==\n")
+(define s-val (jolt-host-site-make))
+(define k (keyword #f "k"))
+(define m (jolt-hash-map k 42 jolt-nil #f "nil" jolt-nil))
+(define (lookup obj key) (jolt-host-site-call1 s-val obj "valAt" key))
+(ok "a map lookup fills the site" (and (= 42 (lookup m k)) (unbox s-val)))
+(ok "a missing key returns nil" (jolt-nil? (lookup m "missing")))
+(ok "a stored nil returns nil" (jolt-nil? (lookup m "nil")))
+(ok "a nil key can map to false" (eq? #f (lookup m jolt-nil)))
+(ok "a different map supplies its own value" (= 7 (lookup (jolt-hash-map k 7) k)))
+(ok "a vector at the same site still indexes" (= 9 (lookup (jolt-vector 9) 0)))
+(ok "a set at the same site still rejects valAt"
+    (let* ((s (jolt-hash-set k)) (msg (failure (lambda () (lookup s k)))))
+      (and msg (equal? msg (failure (lambda () (record-method-dispatch s "valAt" (jolt-vector k))))))))
+(ok "a different one-argument map method still dispatches"
+    (eq? #t (jolt-host-site-call1 (jolt-host-site-make) m "containsKey" k)))
+(define s-default (jolt-host-site-make))
+(ok "the default arity stays on ordinary dispatch"
+    (and (= 8 (jolt-host-site-call2 s-default m "valAt" "missing" 8))
+         (jolt-nil? (jolt-host-site-call2 s-default m "valAt" "nil" 8))
+         (not (unbox s-default))))
+(define val-bytes (bytes-per (lambda () (lookup m k))))
+(printf "bytes per cached (.valAt m k): ~a\n" val-bytes)
+(ok "a cached keyword lookup allocates nothing" (= val-bytes 0))
+;; through the var, as a program reaches it: class-extensions.ss loads on first
+;; use (lazy-shims.ss), so its own definitions are not there before this
+((var-deref "jolt.host" "extend-class!") (jolt-class-name m)
+  (jolt-hash-map (keyword #f "override") #t
+                 (keyword #f "methods") (jolt-hash-map "valAt" (lambda (obj key) 'overridden))))
+(ok "a later override wins at the filled site" (eq? 'overridden (lookup m k)))
+
 (printf "\n~a checks, ~a failed\n" total fails)
 (exit (if (zero? fails) 0 1))

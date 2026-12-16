@@ -22,6 +22,40 @@
 
 (define jolt-assoc-in-original
   (capture-optional-guard-procedure "clojure.core" "assoc-in"))
+
+;; Native subvec over the kernel's Clojure definition (00-kernel.clj), which
+;; stays the slow path: it owns every error (nil, a non-vector, a non-number
+;; index, int overflow, out of bounds), index coercion (NaN, floats, ratios)
+;; and the non-native IPersistentVector copy. A native vector with in-range
+;; fixnum indices is answered here: the Clojure path paid a coerce closure, two
+;; host var calls and a second record for the SubVector stamp, 68 ns and 192 B
+;; for (subvec ["a" "b"] 1); this is one record and the copied tail. Installed
+;; as a var root, not an op: with-redefs on subvec must still reach compiled
+;; callers.
+(define jolt-subvec-clojure
+  (capture-optional-guard-procedure "clojure.core" "subvec"))
+(define (jolt-subvec-native v s e)
+  (cond
+    ((fx=? s e) empty-pvec)                   ; RT.subvec's PersistentVector.EMPTY
+    ((and (fx=? s 0) (fx=? e (pvec-cnt v)))
+     ;; the full range is v as a fresh nil-meta SubVector
+     (if (and (eq? (pvec-ent v) 'subvec) (eq? (pvec-meta v) jolt-nil))
+         v
+         (%mk-pvec (pvec-cnt v) (pvec-shift v) (pvec-root v) (pvec-tail v)
+                   'subvec (pvec-hasheq v) jolt-nil)))
+    (else (pvec-slice/ent v s e 'subvec))))
+(define jolt-subvec
+  (case-lambda
+    ((v s)
+     (if (and (pvec? v) (fixnum? s) (fx<=? 0 s) (fx<=? s (pvec-cnt v)))
+         (jolt-subvec-native v s (pvec-cnt v))
+         (jolt-subvec-clojure v s)))
+    ((v s e)
+     (if (and (pvec? v) (fixnum? s) (fixnum? e)
+              (fx<=? 0 s) (fx<=? s e) (fx<=? e (pvec-cnt v)))
+         (jolt-subvec-native v s e)
+         (jolt-subvec-clojure v s e)))))
+(def-var! "clojure.core" "subvec" jolt-subvec)
 (define (jolt-assoc-in-root? f) (eq? f jolt-assoc-in-original))
 
 ;; Guard the linked root read at each scalar update site. The update guard
@@ -175,23 +209,19 @@
 (def-var! "clojure.core" "__sync-call" jolt-sync)
 (def-var! "clojure.core" "__txn-running?" jolt-txn-running?)
 (def-var! "clojure.core" "loaded-libs" (lambda () (jolt-deref (var-deref "clojure.core" "*loaded-libs*"))))
-;; re-assert refs instance? arms after records-interop.ss registers instance-check.
+;; A ref is an instance of what clojure.lang.Ref is in the class graph. A bare
+;; name is one the ns did not resolve: the simple names of the Clojure types.
 (register-instance-check-arm!
   (lambda (type-sym val)
     (if (and (symbol-t? type-sym) (jolt-ref? val))
-        (let* ((tname (symbol-t-name type-sym))
-               (tl (string-length tname))
-               (dot (let loop ((i (- tl 1)))
-                      (if (< i 0) -1
-                          (if (char=? (string-ref tname i) #\.) i
-                              (loop (- i 1))))))
-               (short (if (< dot 0) tname (substring tname (+ dot 1) tl))))
-          (or (string=? short "Ref")
-              (string=? short "IRef")
-              (string=? short "IDeref")
-              ;; clojure.lang.Ref implements IFn (invoke derefs)
-              (string=? short "IFn")))
+        (let ((tname (symbol-t-name type-sym)))
+          (or (jch-isa? "clojure.lang.Ref" tname)
+              (and (member tname '("Ref" "ARef" "IRef" "IDeref" "IFn")) #t)))
         'pass)))
+;; compare orders refs by creation, and a ref is called as the fn it holds, read
+;; as deref reads it (Ref.fn)
+(register-compare-arm! (lambda (a b) (and (jolt-ref? a) (jolt-ref? b))) jolt-ref-compare)
+(register-invoke-arm! jolt-ref? (lambda (f args) (apply jolt-invoke (jolt-deref f) args)))
 ;; record? is a host type check — true only for a defrecord, not a bare deftype
 ;; (jrec-record?), matching the JVM (instance? IRecord). The overlay's
 ;; (some? (get x :jolt/deftype)) get-trick would invoke a sorted-map comparator.

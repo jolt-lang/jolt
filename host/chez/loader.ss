@@ -575,6 +575,13 @@
 (define loaded-ns (make-hashtable string-hash string=?))
 (vector-for-each (lambda (c) (hashtable-set! loaded-ns (var-cell-ns c) #t))
                  (var-table-cells))
+;; So is every namespace of a lazy unit (ns.ss register-lazy-ns-unit!), which a
+;; jolt binary loads on first use: they are part of the seed whether or not their
+;; code is in yet. A require of one finds no source to recompile (the binary
+;; embeds jolt-core's, which would run a second copy over the image's); its code
+;; arrives when the namespace is required (load-namespace**) or looked up (ns.ss
+;; ns-has-vars?).
+(for-each (lambda (nm) (hashtable-set! loaded-ns nm #t)) (lazy-ns-units-namespaces))
 
 ;; clojure.core.async ships native channel primitives (async.ss) AND a Clojure
 ;; overlay (stdlib/clojure/core/async.clj) with the higher-level dataflow API
@@ -903,8 +910,17 @@
     (and (string? e) (fx>? (string-length e) 0)
          (or (string=? e "0") (string-ci=? e "false")
              (string-ci=? e "no") (string-ci=? e "off")))))
+;; The on-demand analyzer (ondemand.ss: JOLT_ON_DEMAND=1, `jolt script`) turns the
+;; cache off whatever JOLT_AOT_CACHE says. It resolves a fn's names and macros at
+;; the first call, while capturing a load compiles every form eagerly, so a program
+;; could answer differently on a miss, on the capturing run and on a hit. Looked up
+;; by name: an app image built without the compiler has no ondemand.ss.
+(define (aot-on-demand?)
+  (let ((p (sa-baked-global 'od-enabled?)))
+    (and (procedure? p) (p))))
 (define (aot-cache-enabled?)
-  (not (aot-env-off? "JOLT_AOT_CACHE")))   ; unset/empty → default ON
+  (and (not (aot-env-off? "JOLT_AOT_CACHE"))   ; unset/empty → default ON
+       (not (aot-on-demand?))))
 ;; A cached fasl is only valid for the runtime that emitted it, and the version
 ;; string alone does not pin one: `git describe` reports the same "…-dirty" for
 ;; every edit in a working tree, so successive builds out of one checkout all
@@ -2523,8 +2539,18 @@
 (define (aot-replay-def-ordinals! stamps)
   (let ((file (aot-loading-file)))
     (when file
-      (for-each (lambda (s) (var-def-ordinal-stamp1! file (car s) (cadr s) (caddr s)))
-                stamps))))
+      (let ((macros (make-hashtable equal-hash equal?)))   ; (ns . name) -> ordinals
+        (for-each
+          (lambda (s)
+            (if (pair? (cdddr s))          ; a defmacro's (rt.ss var-macro-note!)
+                (hashtable-update! macros (cons (car s) (cadr s))
+                                   (lambda (os) (cons (caddr s) os)) '())
+                (var-def-ordinal-stamp1! file (car s) (cadr s) (caddr s))))
+          stamps)
+        (let-values (((ks oss) (hashtable-entries macros)))
+          (vector-for-each
+            (lambda (k os) (var-macro-replay! file (car k) (cdr k) (reverse os)))
+            ks oss))))))
 
 ;; Take back the defs a cached load made (rt.ss jolt-def-capture): every var the
 ;; load defined that was not defined before it goes back to undefined, as a
@@ -3475,6 +3501,10 @@
 ;; that failed does not run the failing namespace a second time.
 (define (load-namespace/when name run?) (load-namespace** name #f run?))
 (define (load-namespace** name force? run?)
+  ;; a lazy unit's namespace is loaded (loaded-ns, above) but its code may not be
+  ;; in yet: bring it in before any loader lock is taken, as the require's alias
+  ;; and the vars named through it resolve straight from the var table
+  (ns-lazy-unit-hook name)
   ;; steps 1-6 above: 'loaded and 'recursive are both "complete normally, do
   ;; nothing"; only 'claimed means this thread owns the load and must run it.
   (when (eq? 'claimed (ldr-begin-load! name force?))

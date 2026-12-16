@@ -325,6 +325,10 @@
     ("abq" "offer" 1 3)
     ("abq" "poll" 0 2)
     ("abq" "toArray" 0 1)
+    ;; PriorityBlockingQueue (priority-blocking-queue.ss): offer(e) / offer(e,
+    ;; timeout, unit), poll() / poll(timeout, unit)
+    ("jx-pbq" "offer" 1 3)
+    ("jx-pbq" "poll" 0 2)
     ("arraydeque" "add" 1)
     ("arraydeque" "addAll" 1)
     ("arraydeque" "toArray" 0 1)
@@ -765,6 +769,7 @@
     ("Arrays" "copyOfRange" 3 (1 int) (2 int))
     ("Arrays" "fill" 4 (1 int) (2 int))
     ("Arrays" "mismatch" 6 (1 int) (2 int) (4 int) (5 int))
+    ("Arrays" "parallelSort" 3 (1 int) (2 int))
     ("Arrays" "sort" 3 (1 int) (2 int))
     ("Arrays" "stream" 3 (1 int) (2 int))
     ("BigDecimal" "valueOf" 1 (0 long double))
@@ -1899,6 +1904,24 @@
     (cond ((string=? name "matcher") (and (fx=? n 1) jolt-re-matcher))
           ((string=? name "pattern") (and (fx=? n 0) regex-t-source))
           (else #f))))
+;; For a pmap, dot-coll-method answers (.valAt m k) with (jolt-get m k).
+;; Cache that procedure so repeated lookups skip the argument vector and arm walk.
+(register-record-method-resolver! (record-type-descriptor pmap)
+  (lambda (name n)
+    (and (fx=? n 1) (string=? name "valAt") jolt-get)))
+;; Keyword and Symbol compareTo, which comparators written for the JVM call
+;; under a ^Comparable hint: the site keeps rd-own-kind-compare instead of
+;; walking every arm to record-method-dispatch-base on each call. No arm ahead of
+;; the base answers a keyword or a symbol. An interned keyword compared with
+;; itself is 0 without comparing names.
+(define (keyword-compare-to k o)
+  (if (eq? k o) 0 (rd-own-kind-compare k o keyword-t? "clojure.lang.Keyword")))
+(define (symbol-compare-to s o)
+  (rd-own-kind-compare s o symbol-t? "clojure.lang.Symbol"))
+(register-record-method-resolver! (record-type-descriptor keyword-t)
+  (lambda (name n) (and (fx=? n 1) (string=? name "compareTo") keyword-compare-to)))
+(register-record-method-resolver! (record-type-descriptor symbol-t)
+  (lambda (name n) (and (fx=? n 1) (string=? name "compareTo") symbol-compare-to)))
 (define (jolt-host-site-call0 site obj name) (host-site-call site obj name ()))
 (define (jolt-host-site-call1 site obj name a) (host-site-call site obj name (a)))
 (define (jolt-host-site-call2 site obj name a b) (host-site-call site obj name (a b)))

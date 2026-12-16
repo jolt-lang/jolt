@@ -83,6 +83,7 @@ tier0census 20
 corpustraced 130
 unittraced 165
 tier0parity 240
+ondemand 20
 guardedinline 20
 hostnilprim 20
 numwp 20
@@ -190,6 +191,7 @@ mvnhttp 3
 pmoverhead 3
 rettype 3
 stdlibfasl 3
+lazyunits 3
 aotcachepathsmoke 2
 aotcachestarfilesmoke 2
 continuations 2

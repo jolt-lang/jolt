@@ -1098,7 +1098,7 @@
                 (try (loop [i (+ 1 2)] (if (> i 0) (recur (* i 2)) i))
                   (catch ArithmeticException e [:overflow (ex-message e)]))
                 (loop [i 1 n 0] (if (< n 2) (recur (* i 10000000000000000000N) (inc n)) i))]")
-  (check-same "hinted array ops: ^doubles, ^floats, ^longs, ^bytes, aclone nil throws NPE"
+  (check-same "hinted array ops: ^doubles, ^floats, ^longs, ^bytes, aclone nil throws NPE, a non-array casts where read"
               "(let [da (double-array [1.0 2.0 3.0])
                      fa (float-array [1.5 2.5])
                      ba (byte-array [1 2])]
@@ -1106,7 +1106,37 @@
                   ((fn [^floats a] (aset a 0 3.5) [(class (aget a 0)) (+ (aget a 0) 1.0)]) fa)
                   ((fn [^bytes a] (aset a 0 255) (aget a 0)) ba)
                   (try ((fn [^doubles a] (aclone a)) nil) (catch NullPointerException _ :npe))
-                  (try ((fn [^doubles a] 1) \"not-arr\") (catch ClassCastException _ :cce))])")
+                  (try ((fn [^doubles a] 1) \"not-arr\") (catch ClassCastException _ :cce))
+                  (try ((fn [^doubles a ^long i] (aget a i)) \"not-arr\" 0) (catch ClassCastException _ :cce))])")
+
+  ;; A ^doubles/^floats access casts its array to [D/[F where the body uses it:
+  ;; a float[] under ^doubles (or the reverse), another array kind or a
+  ;; non-array is the JVM's ClassCastException naming both classes, nil the
+  ;; NPE -- through the hoisted param, the helper an unproven index takes, and
+  ;; a let-bound local's inline read and write, compiled and in Tier-0 alike.
+  (check-same "hinted double/float array casts: kind, class and nil at every access path"
+              "(let [m (fn [f] (try (f) (catch Throwable e [(.getSimpleName (class e)) (ex-message e)])))
+                     pd (fn [^doubles a ^long i] (aget a i))
+                     pf (fn [^floats a ^long i] (aget a i))
+                     pdu (fn [^doubles a i] (aget a i))
+                     pfu (fn [^floats a i] (aget a i))
+                     pdw (fn [^doubles a ^long i] (aset a i 2.0))
+                     pfw (fn [^floats a ^long i] (aset a i (float 2.0)))
+                     ld (fn [x] (let [^doubles a x] (aget a 0)))
+                     lf (fn [x] (let [^floats a x] (aget a 0)))
+                     ldw (fn [x] (let [^doubles a x] (aset a 0 1.0)))]
+                 [(m #(pd (float-array 2) 0)) (m #(pf (double-array 2) 0))
+                  (m #(pdu (float-array 2) 0)) (m #(pfu (double-array 2) 0))
+                  (m #(pdw (float-array 2) 0)) (m #(pfw (double-array 2) 0))
+                  (m #(pd (long-array 2) 0)) (m #(pd (int-array 2) 0)) (m #(pdu (long-array 2) 0))
+                  (m #(ld (float-array 2))) (m #(lf (double-array 2))) (m #(ld \"x\"))
+                  (m #(ld [1.0])) (m #(ldw \"x\")) (m #(ld nil)) (m #(ldw nil)) (m #(pd nil 0)) (m #(pdw nil 0))
+                  (pd (double-array 2 1.5) 1) (pf (float-array 2 2.5) 0) (pdu (double-array 2 1.5) 1.0)
+                  (pfw (float-array 1) 0) (ld (double-array 1 4.0)) (lf (float-array 1 3.0))
+                  ((fn [^doubles a ^long i] (let [^doubles a (double-array 2 9.0)] (aget a i))) (double-array 2 1.0) 1)
+                  ((fn [^long i] (let [a (double-array 2 1.0) b (float-array 2 2.0) a (double-array 2 3.0)]
+                                   (aset a i 5.0) [(aget a i) (aget b i) (aget a 0)])) 1)
+                  (m #((let [^doubles a (float-array 1)] (fn [] (aget a 0)))))])")
 
   ;; --- Core-op registry lowering & with-redefs parity ---
   (jolt-compile-eval "(defn t0-ordinary-fn [x] (+ x 10))" "user")
@@ -2261,8 +2291,48 @@
             (ev "(defmacro tu-mac [] 1)")
             (ev "(defn tu-um [] (tu-mac))")
             (ev "(defmacro tu-mac [] 2)")
-            (ev "(dotimes [i 200] (tu-um))")
-            (ok "tier-up: a later macro redefinition" (equal? (ev "(tu-um)") 1))
+            (let ((n0 (tiered)))
+              (ev "(dotimes [i 200] (tu-um))")
+              (ok "tier-up: a later macro redefinition" (equal? (ev "(tu-um)") 1))
+              ;; the kept expansion is replayed, so the site still compiles (#2287)
+              (ok "tier-up: ...and the site compiles with the old expansion" (> (tiered) n0)))
+            ;; a macro redefined anywhere left every earlier site on Tier-0 (#2287)
+            (let ((n0 (tiered)) (f0 (stat-ref (jolt-tier0-stats) 'tier-failed)))
+              (jolt-compile-eval "(clojure.core/defn tum-g [x] (clojure.core/inc x))" "tum.hot")
+              (jolt-compile-eval "(clojure.core/defn tum-f [x] (clojure.core/+ (tum-g x) 1))" "tum.hot")
+              (ev "(defmacro tu-unrelated [] 1)")
+              (ev "(defmacro tu-unrelated [] 2)")
+              (ev "(dotimes [i 200] (tum.hot/tum-f i))")
+              (ok "tier-up: an unrelated macro redefinition leaves earlier sites faithful"
+                  (and (>= (- (tiered) n0) 2)
+                       (= f0 (stat-ref (jolt-tier0-stats) 'tier-failed)))))
+            ;; a site that gets hot while another form's compile is in progress
+            ;; (session/*in-emit?*, which makes the tier-up's compile start from
+            ;; fresh state) still replays its kept expansions
+            (let ((n0 (tiered)))
+              (ev "(def tu-ec (atom 0))")
+              (ev "(defmacro tu-ecm [] (swap! tu-ec inc) 1)")
+              (ev "(defn tu-ech [x] (+ x (tu-ecm)))")
+              (ev "(binding [jolt.backend-scheme.session/*in-emit?* true] (dotimes [i 200] (tu-ech i)))")
+              (ok "tier-up: inside another form's compile, a macro does not expand again"
+                  (and (> (tiered) n0) (eq? (ev "(= [@tu-ec (tu-ech 1)] [1 2])") #t))))
+            ;; a fn turned into a macro: a site compiled before calls the var (the
+            ;; expander, so the call throws, as on the JVM), and a tier-up that
+            ;; analyzed its source afresh expanded the call instead
+            (ev "(defn tu-fm [x] (* 2 x))")
+            (ev "(defn tu-fms [x] (try (tu-fm x) (catch Throwable _ :threw)))")
+            (ev "(defmacro tu-fm [x] (list 'clojure.core/+ 100 x))")
+            (ev "(dotimes [i 200] (tu-fms i))")
+            (ok "tier-up: a fn redefined as a macro does not change a site made before"
+                (eq? (ev "(= (tu-fms 1) :threw)") #t))
+            ;; and back: .bindRoot over a macro leaves a fn, and a site made
+            ;; before keeps the expansion it was compiled with
+            (ev "(defmacro tu-mf2 [x] (list 'clojure.core/+ 100 x))")
+            (ev "(defn tu-mf2s [x] (tu-mf2 x))")
+            (ev "(.bindRoot #'tu-mf2 (fn [x] (* 2 x)))")
+            (ev "(dotimes [i 200] (tu-mf2s i))")
+            (ok "tier-up: a macro turned into a fn does not change a site made before"
+                (eq? (ev "(= [(tu-mf2s 1) (tu-mf2 1)] [101 2])") #t))
             (ev "(defprotocol TuP (tu-pm [x]))")
             (ev "(defn tu-mk [] (reify TuP (tu-pm [_] :old)))")
             (ev "(defprotocol TuP (tu-pm [x]))")
@@ -2324,6 +2394,16 @@
             (ok "osr: a letfn fn past its last use"
                 (equal? (ev "((fn [n] (letfn [(g [x] (inc x))] (let [a (g 1)] (loop [i 0 acc a] (if (< i n) (recur (inc i) (+ acc i)) acc))))) 20000)")
                         199990002))
+            ;; a ^long or ^double param past its last use, in the loop's init:
+            ;; its frame slot is cleared, so it is not bound again as (long x)
+            (ok "osr: a ^long param past its last use"
+                (equal? (guard (_ (#t 'threw))
+                          (ev "((fn [^long start] (loop [i start acc 0] (if (< i 20000) (recur (inc i) (+ acc i)) acc))) 0)"))
+                        199990000))
+            (ok "osr: a ^double param past its last use"
+                (equal? (guard (_ (#t 'threw))
+                          (ev "((fn [^double start] (loop [i (long start) acc 0] (if (< i 20000) (recur (inc i) (+ acc i)) acc))) 0.0)"))
+                        199990000))
             ;; the loop's bindings keep the kinds their inits gave them
             (ok "osr: loop binding kinds"
                 (equal? (let ((k (ce-osr-loop-kinds

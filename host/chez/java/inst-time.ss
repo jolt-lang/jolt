@@ -368,10 +368,11 @@
     (int32-low (bitwise-xor t (bitwise-arithmetic-shift-right t 32)))))
 (register-hash-arm! jinst? (lambda (x) (date-hashcode (jinst-ms x))))
 
-;; a java.util.Date is Comparable (compareTo / clojure.core compare), by epoch ms.
-(register-compare-arm! (lambda (a b) (and (jinst? a) (jinst? b)))
-                       (lambda (a b) (let ((x (jinst-ms a)) (y (jinst-ms b)))
-                                       (cond ((< x y) -1) ((> x y) 1) (else 0)))))
+;; a java.util.Date is Comparable (compareTo / clojure.core compare), by epoch
+;; ms, and any Date kind compares with any other.
+(define (date-ms-compare x y) (cond ((< x y) -1) ((> x y) 1) (else 0)))
+(register-compare-arm! (lambda (a b) (and (date-value? a) (date-value? b)))
+                       (lambda (a b) (date-ms-compare (date-value-ms a) (date-value-ms b))))
 
 ;; #inst is a java.util.Date — (class x) / (type x) report that, not the internal
 ;; :jolt/inst tag (which print-method still dispatches on via __type-tag).
@@ -510,14 +511,6 @@
     ((y m d) (sql-date-midnight (+ 1900 (jnum->exact y)) (+ 1 (jnum->exact m)) (jnum->exact d)))))
 (register-class-statics! "java.sql.Date"
   (list (cons "valueOf" (lambda (s) (mk-sql-date (jinst-ms (parse-ms "yyyy-MM-dd" (if (string? s) s (jolt-str-render-one s)) (default-timezone))))))))
-(register-host-methods! "sql-date"
-  (list (cons "getTime" (lambda (self) (ms-of self)))
-        (cons "hashCode" (lambda (self) (date-hashcode (ms-of self))))
-        (cons "toInstant" (lambda (self) (mk-instant (ms-of self))))
-        (cons "toLocalDate" (lambda (self)
-                              (let ((f (date-local-fields (ms-of self))))
-                                (host-static-call "java.time.LocalDate" "of" (list-ref f 0) (list-ref f 1) (list-ref f 2)))))
-        (cons "toString" (lambda (self) (sql-date-string (ms-of self))))))
 ;; A java.sql.Date prints as the #inst it is (it is a java.util.Date).
 (register-pr-arm! (lambda (x) (and (jhost? x) (string=? (jhost-tag x) "sql-date")))
                   (lambda (x) (inst-pr (make-jinst (ms-of x)))))
@@ -1226,40 +1219,104 @@
 (define (sql-date-string ms)
   (let ((f (date-local-fields ms)))
     (string-append (pad4 (list-ref f 0)) "-" (pad2 (list-ref f 1)) "-" (pad2 (list-ref f 2)))))
-;; a jinst's java.util.Date method surface (record-method-dispatch arm).
+;; The java.util.Date method surface, over any Date kind (date-value?): a jinst,
+;; its Timestamp child, and the java.sql.Date jhost.
+(define (date-hashcode-of obj) (date-hashcode (date-value-ms obj)))
+;; deprecated java.util.Date accessors: the default zone's clock.
+(define (date-get-year obj) (- (list-ref (date-local-fields (date-value-ms obj)) 0) 1900))
+(define (date-get-month obj) (- (list-ref (date-local-fields (date-value-ms obj)) 1) 1))
+(define (date-get-date obj) (list-ref (date-local-fields (date-value-ms obj)) 2))
+(define (date-get-hours obj) (list-ref (date-local-fields (date-value-ms obj)) 3))
+(define (date-get-minutes obj) (list-ref (date-local-fields (date-value-ms obj)) 4))
+(define (date-get-seconds obj) (list-ref (date-local-fields (date-value-ms obj)) 5))
+(define (date-get-day obj) (list-ref (date-local-fields (date-value-ms obj)) 7))
+;; minutes WEST of UTC, as the JVM signs it
+(define (date-get-timezone-offset obj)
+  (- (quotient (tz-offset-ms (default-timezone) (date-value-ms obj)) 60000)))
+(define (date-to-instant obj) (mk-instant (date-value-ms obj)))
+(define (date-to-string obj) (date-string (jinst-ms obj)))
+;; The argument of before / after / compareTo is declared Date: nil is the JVM's
+;; NullPointerException and anything else, a number or a Calendar included, fails
+;; the cast.
+(define (date-arg-ms o)
+  (if (date-value? o) (date-value-ms o) (jolt-cast-throw o "java.util.Date")))
+(define (date-before? obj o) (< (date-value-ms obj) (date-arg-ms o)))
+(define (date-after? obj o) (> (date-value-ms obj) (date-arg-ms o)))
+;; by epoch ms, as compare on two dates
+(define (date-compare-to obj o) (date-ms-compare (date-value-ms obj) (date-arg-ms o)))
+(define (jts-get-nanos obj)
+  (* 1000000 (inst-floor-mod (exact (truncate (jinst-ms obj))) 1000)))
+;; Resolvers by method name and argument count for java.util.Date (jinst) and
+;; java.sql.Timestamp (jts, its child record type — distinct RTDs, with getNanos
+;; and toString differing). The record call sites cache what they answer, and the
+;; dispatch arm below asks the same ones, so the two cannot list different methods.
+;; No arm ahead of arm-priority-date claims a jinst/jts, and
+;; arm-priority-user-override disables the resolver in rec-site-miss.
+(define (date-shared-method-resolve name n)
+  (cond ((string=? name "getTime")           (and (fx=? n 0) jinst-ms))
+        ((string=? name "hashCode")          (and (fx=? n 0) date-hashcode-of))
+        ((string=? name "equals")            (and (fx=? n 1) date-values=?))
+        ((string=? name "before")            (and (fx=? n 1) date-before?))
+        ((string=? name "after")             (and (fx=? n 1) date-after?))
+        ((string=? name "compareTo")         (and (fx=? n 1) date-compare-to))
+        ((string=? name "toInstant")         (and (fx=? n 0) date-to-instant))
+        ((string=? name "getYear")           (and (fx=? n 0) date-get-year))
+        ((string=? name "getMonth")          (and (fx=? n 0) date-get-month))
+        ((string=? name "getDate")           (and (fx=? n 0) date-get-date))
+        ((string=? name "getHours")          (and (fx=? n 0) date-get-hours))
+        ((string=? name "getMinutes")        (and (fx=? n 0) date-get-minutes))
+        ((string=? name "getSeconds")        (and (fx=? n 0) date-get-seconds))
+        ((string=? name "getDay")            (and (fx=? n 0) date-get-day))
+        ((string=? name "getTimezoneOffset") (and (fx=? n 0) date-get-timezone-offset))
+        (else #f)))
+(define (date-method-resolve name n)
+  (if (string=? name "toString")
+      (and (fx=? n 0) date-to-string)
+      (date-shared-method-resolve name n)))
+(define (timestamp-method-resolve name n)
+  (cond ((string=? name "toString") (and (fx=? n 0) timestamp-string))
+        ((string=? name "getNanos") (and (fx=? n 0) jts-get-nanos))
+        (else (date-shared-method-resolve name n))))
+(register-record-method-resolver! (record-type-descriptor jinst) date-method-resolve)
+(register-record-method-resolver! (record-type-descriptor jts) timestamp-method-resolve)
 (register-method-arm! arm-priority-date
   (lambda (obj method-name rest-args)
-    (cond
-      ((jinst? obj)
-       (cond ((string=? method-name "getTime") (jinst-ms obj))
-             ((string=? method-name "hashCode") (date-hashcode (jinst-ms obj)))
-             ;; deprecated java.util.Date accessors: the default zone's clock.
-             ((string=? method-name "getYear") (- (list-ref (date-local-fields (jinst-ms obj)) 0) 1900))
-             ((string=? method-name "getMonth") (- (list-ref (date-local-fields (jinst-ms obj)) 1) 1))
-             ((string=? method-name "getDate") (list-ref (date-local-fields (jinst-ms obj)) 2))
-             ((string=? method-name "getHours") (list-ref (date-local-fields (jinst-ms obj)) 3))
-             ((string=? method-name "getMinutes") (list-ref (date-local-fields (jinst-ms obj)) 4))
-             ((string=? method-name "getSeconds") (list-ref (date-local-fields (jinst-ms obj)) 5))
-             ((string=? method-name "getDay") (list-ref (date-local-fields (jinst-ms obj)) 7))
-             ;; minutes WEST of UTC, as the JVM signs it
-             ((string=? method-name "getTimezoneOffset")
-              (- (quotient (tz-offset-ms (default-timezone) (jinst-ms obj)) 60000)))
-             ((string=? method-name "toInstant") (mk-instant (jinst-ms obj)))
-             ((and (string=? method-name "getNanos") (jts? obj))
-              (* 1000000 (inst-floor-mod (exact (truncate (jinst-ms obj))) 1000)))
-             ((string=? method-name "toString") (if (jts? obj) (timestamp-string obj) (date-string (jinst-ms obj))))
-             ((string=? method-name "equals") (and (pair? (if (jolt-nil? rest-args) '() (seq->list rest-args)))
-                                                   (jinst? (car (seq->list rest-args)))
-                                                   (= (jinst-ms obj) (jinst-ms (car (seq->list rest-args))))))
-             ((string=? method-name "before") (< (jinst-ms obj) (ms-of (car (seq->list rest-args)))))
-             ((string=? method-name "after") (> (jinst-ms obj) (ms-of (car (seq->list rest-args)))))
-             (else (dispatch-miss obj method-name (if (jolt-nil? rest-args) '() (seq->list rest-args))))))
-      (else 'pass))))
+    (if (jinst? obj)
+        (let* ((args (if (jolt-nil? rest-args) '() (seq->list rest-args)))
+               (m ((if (jts? obj) timestamp-method-resolve date-method-resolve)
+                   method-name (length args))))
+          (if m (apply m obj args) (dispatch-miss obj method-name args)))
+        'pass)))
+;; java.sql.Date has the day accessors and refuses the time ones, so it lists its
+;; own.
+(register-host-methods! "sql-date"
+  (list (cons "getTime" date-value-ms)
+        (cons "hashCode" date-hashcode-of)
+        (cons "equals" date-values=?)
+        (cons "before" date-before?)
+        (cons "after" date-after?)
+        (cons "compareTo" date-compare-to)
+        (cons "getYear" date-get-year)
+        (cons "getMonth" date-get-month)
+        (cons "getDate" date-get-date)
+        (cons "getDay" date-get-day)
+        (cons "getTimezoneOffset" date-get-timezone-offset)
+        (cons "toInstant" date-to-instant)
+        (cons "toLocalDate" (lambda (self)
+                              (let ((f (date-local-fields (date-value-ms self))))
+                                (host-static-call "java.time.LocalDate" "of" (list-ref f 0) (list-ref f 1) (list-ref f 2)))))
+        (cons "toString" (lambda (self) (sql-date-string (date-value-ms self))))))
 
 ;; Clojure's built-in data readers, so a library that merges default-data-readers
 ;; or binds *data-readers* (e.g. aero's reader opts) resolves #inst / #uuid.
 ;; Keyed by symbol, like Clojure. *data-readers* is the bindable user table.
+;; inst is the reader's own #inst path, validation first: the JVM's entry is
+;; clojure.instant/read-instant-date, which refuses 2020-02-30 where
+;; jolt-inst-from-string alone rolls it into March.
+(define (jolt-inst-data-reader s)
+  (when (string? s) (rdr-validate-inst! s))
+  (jolt-inst-from-string s))
 (def-var! "clojure.core" "default-data-readers"
-  (jolt-hash-map (jolt-symbol #f "inst") jolt-inst-from-string
+  (jolt-hash-map (jolt-symbol #f "inst") jolt-inst-data-reader
                  (jolt-symbol #f "uuid") jolt-uuid-from-string))
 (def-dynvar! "clojure.core" "*data-readers*" empty-pmap)
