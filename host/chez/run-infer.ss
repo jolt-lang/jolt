@@ -234,6 +234,14 @@
 ;; in the guarded branch, and every conjunct of an and-chain does.
 (define (ret-of s)
   (jolt-nth (infer-body U (anode (string-append "(let [x (first q) y (second q)] " s ")")) (jolt-hash-map)) 0))
+(gate-check "local identity returns a number at a number call" (ret-of "(let [id (fn [x] x)] (id 1))") (kw "num"))
+(gate-check "local identity returns a string at a string call" (ret-of "(let [id (fn [x] x)] (id \"s\"))") (kw "str"))
+(gate-check "local identity is polymorphic across calls"
+       (diags "(let [id (fn [x] x)] (do (id 1) (id \"s\") (id :k)))" #f) 0)
+(gate-check "local numeric fn rejects a keyword argument"
+       (diags "(let [f (fn [x] (+ x 1))] (f :k))" #f) 1)
+(gate-check "local numeric fn accepts an unknown argument"
+       (diags "(fn [x] (let [f (fn [y] (+ y 1))] (f x)))" #f) 0)
 (gate-check "keyword nil returns nil type" (ret-of "(keyword nil)") (kw "nil"))
 (gate-check "string? narrows the then-branch" (ret-of "(if (string? x) x \"\")") (kw "str"))
 (gate-check "keyword? narrows the then-branch" (ret-of "(if (keyword? x) x :k)") (kw "kw"))

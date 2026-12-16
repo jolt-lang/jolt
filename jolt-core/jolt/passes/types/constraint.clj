@@ -20,6 +20,9 @@
 (defn- arrow-type? [t]
   (and (map? t) (vector? (:arrow t)) (contains? t :ret)))
 
+(defn- map-requirements [f requirements]
+  (mapv (fn [[t domain argpos]] [(f t) domain argpos]) requirements))
+
 (declare resolve-type*)
 
 (defn- resolution-exhausted? []
@@ -49,7 +52,8 @@
       (union-type? t) (union-of (map #(resolve-type* state %) (umembers t)))
       (arrow-type? t)
       (assoc t :arrow (mapv #(resolve-type* state %) (:arrow t))
-               :ret (resolve-type* state (:ret t)))
+               :ret (resolve-type* state (:ret t))
+               :requires (map-requirements #(resolve-type* state %) (:requires t)))
       :else t)))
 
 (defn resolve-type [state t]
@@ -70,7 +74,8 @@
       (struct-type? t) (free-vars-union state (vals (sfields t)))
       (union-type? t) (free-vars-union state (umembers t))
       (arrow-type? t)
-      (into (free-vars-union state (:arrow t)) (free-vars state (:ret t)))
+      (into (free-vars-union state (concat (:arrow t) (map first (:requires t))))
+            (free-vars state (:ret t)))
       :else #{})))
 
 (defn- bind-var [state variable t]
@@ -105,6 +110,22 @@
             (if (= :none ret) :none (assoc left :arrow params :ret ret)))))
       :else :none)))
 
+(defn ground [state t]
+  (let [t (resolve-type state t)]
+    (cond
+      (var-type? t) :any
+      (vec-type? t) (mk-vec (ground state (velem t)))
+      (set-type? t) (mk-set (ground state (selem t)))
+      (struct-type? t)
+      (assoc t :struct
+             (reduce-kv (fn [m k v] (assoc m k (ground state v))) {} (sfields t)))
+      (union-type? t) (union-of (map #(ground state %) (umembers t)))
+      (arrow-type? t)
+      (assoc t :arrow (mapv #(ground state %) (:arrow t))
+               :ret (ground state (:ret t))
+               :requires (map-requirements #(ground state %) (:requires t)))
+      :else t)))
+
 (defn generalize [state env t]
   (let [env-vars (free-vars-union state (vals env))
         ids (free-vars state t)
@@ -124,6 +145,7 @@
                        (reduce-kv (fn [m k v] (assoc m k (walk v))) {} (sfields t)))
                 (union-type? t) (union-of (map walk (umembers t)))
                 (arrow-type? t)
-                (assoc t :arrow (mapv walk (:arrow t)) :ret (walk (:ret t)))
+                (assoc t :arrow (mapv walk (:arrow t)) :ret (walk (:ret t))
+                         :requires (map-requirements walk (:requires t)))
                 :else t))]
       (walk (:type scheme)))))
