@@ -428,6 +428,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A `%` in the metadata of an empty map inside `#()`** is an argument; it was
   an unresolved symbol.
 
+- **`(proxy [Thread] [] (run [] ...))` runs its `run` when started**, and as a
+  shutdown hook; nothing ran. `Thread.run` also accepts a target that is a
+  `Runnable` but not a fn (a `reify`, a `FutureTask`).
+
 
 - **Refs are `Comparable` and callable.** `compare`, `sort`, sorted collections
   and `.compareTo` order refs by creation; they threw
