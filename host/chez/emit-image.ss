@@ -703,6 +703,7 @@
         (cons "jolt.passes.loop-maps" "jolt-core/jolt/passes/loop_maps.clj")
         (cons "jolt.passes.edit-chains" "jolt-core/jolt/passes/edit_chains.clj")
         (cons "jolt.passes.types.lattice" "jolt-core/jolt/passes/types/lattice.clj")
+        (cons "jolt.passes.types.constraint" "jolt-core/jolt/passes/types/constraint.clj")
         (cons "jolt.passes.types.check" "jolt-core/jolt/passes/types/check.clj")
         (cons "jolt.passes.types.records" "jolt-core/jolt/passes/types/records.clj")
         (cons "jolt.passes.types.narrow" "jolt-core/jolt/passes/types/narrow.clj")
