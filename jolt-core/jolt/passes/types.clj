@@ -64,7 +64,8 @@
 ;;   :pm-rets          "Proto/method"->join of its impls' return types, so a protocol-
 ;;                     method call types as that record when every impl returns the same
 ;;                     one (monomorphic). A disagreeing impl widens it to :any.
-;;   :collecting-fields? gate: only the wp fixpoint's final pass collects ctor sites.
+;;   :collecting-fields? gate: wp-infer! enables ctor-site capture; each walk records
+;;                     its own ops, replayed from the final memo records.
 ;;   :wp-field-joins   ctor-key->[field-type-or-nil ..] positional arg joins per wp pass.
 ;;   :wp-field-demote  ctor-keys whose join can't be closed (escape/map->/opaque assoc).
 ;;   :wp-seeds         per-def structural param seeds param-seeds-for reads.
@@ -621,7 +622,7 @@
     [rt (assoc-ir node :args (nds args ares))]))
 
 ;; record a ctor site's contribution to field-type inference. Called from infer-call
-;; only while collecting-fields? is set (the wp fixpoint's final pass). A direct
+;; while collecting-fields? is set; each WP walk records into its node's cells. A direct
 ;; (->Name ...) with matching arity joins each arg's type into its field slot; the
 ;; map->Name body's ->Name call is excluded (a map->Name CALL demotes instead). A
 ;; (map->Name m) site demotes (its arg is an untyped map). A (assoc c :k v) the WP
@@ -1650,7 +1651,7 @@
       (swap! (:wp-demote-info unit) merge (:demote-info m)))))
 
 ;; iterate ptypes/rets to a fixpoint with back-edge collection on or off. Returns
-;; [converged? ptypes rets] so the caller can chain one phase into the next.
+;; [converged? ptypes rets memo] so the caller can chain phases and replay evidence.
 ;; JOLT_WP_TRACE=1 prints one line per fixpoint iteration and field round, so a
 ;; build's whole-program cost can be read as walk counts rather than guessed.
 ;; jolt.host/getenv is referenced fully-qualified rather than :refer'd, and is
