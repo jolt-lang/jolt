@@ -1350,6 +1350,15 @@ else
   fails=$((fails + 1))
 fi
 
+# The same data.json reader cases run unchanged on JVM Clojure with data.json 2.5.2.
+if json_read_out="$($jolt run test/chez/data-json-read-test.clj 2>&1)"; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: data.json read-str callbacks"
+  printf '%s\n' "$json_read_out" | sed 's/^/    /'
+  fails=$((fails + 1))
+fi
+
 # Protocol identity across namespaces. Two namespaces each define a protocol named
 # Greet and extend it to Object; they are distinct interfaces, so each namespace
 # keeps its own impl, and a record in one namespace does not answer instance? for
