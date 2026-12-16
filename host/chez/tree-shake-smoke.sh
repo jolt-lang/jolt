@@ -277,7 +277,7 @@ if [ -d "$wpdead" ]; then
   fi
   # A forced-low cap must warn, explain non-convergence, still emit, and run.
   wd2="$tmp/wp-dead-warn"
-  if JOLT_PWD="$wpdead" JOLT_WP_MAX_ROUNDS=0 JOLT_WP_EXPLAIN=1 "$jolt" build -m app.core -o "$wd2" --tree-shake >"$tmp/wpd2-out" 2>"$tmp/wpd2-err"; then
+  if env -u JOLT_WP_REQUIRE_CONVERGENCE JOLT_PWD="$wpdead" JOLT_WP_MAX_ROUNDS=0 JOLT_WP_EXPLAIN=1 "$jolt" build -m app.core -o "$wd2" --tree-shake >"$tmp/wpd2-out" 2>"$tmp/wpd2-err"; then
     wdo2="$(cd "$wpdead" && "$wd2" 2>&1)"
     if ! grep -q 'warning: whole-program inference did not converge' "$tmp/wpd2-err"; then
       echo "  - wp-dead-app: FAIL (non-convergence did not warn on stderr)"; fail=1
@@ -291,6 +291,50 @@ if [ -d "$wpdead" ]; then
   else
     echo "  - wp-dead-app: FAIL (non-converged build failed to compile)"; fail=1
   fi
+
+  # Only the exact string 1 requires convergence. Every other value warns and
+  # emits; strict mode still honors a requested explanation before failing.
+  for wn_mode in 0 empty; do
+    wn_value="$wn_mode"; [ "$wn_mode" = empty ] && wn_value=""
+    wn_bin="$tmp/wp-dead-strict-$wn_mode"
+    if JOLT_PWD="$wpdead" JOLT_WP_MAX_ROUNDS=0 JOLT_WP_REQUIRE_CONVERGENCE="$wn_value" \
+         "$jolt" build -m app.core -o "$wn_bin" --tree-shake >"$tmp/wn-$wn_mode-out" 2>"$tmp/wn-$wn_mode-err"; then
+      wn_output="$(cd "$wpdead" && "$wn_bin" 2>&1)"
+      if ! grep -q 'warning: whole-program inference did not converge' "$tmp/wn-$wn_mode-err"; then
+        echo "  - wp-dead-app: FAIL (strict=$wn_mode did not warn)"; fail=1
+      elif [ "$wn_output" != "9.0" ]; then
+        echo "  - wp-dead-app: FAIL (strict=$wn_mode output '$wn_output', want 9.0)"; fail=1
+      else
+        echo "  - wp-dead-app: ok (strict=$wn_mode warns and emits)"
+      fi
+    else
+      echo "  - wp-dead-app: FAIL (strict=$wn_mode rejected a non-strict build)"; fail=1
+    fi
+  done
+  if JOLT_PWD="$wpdead" JOLT_WP_MAX_ROUNDS=0 JOLT_WP_EXPLAIN=1 JOLT_WP_REQUIRE_CONVERGENCE=1 \
+       "$jolt" build -m app.core -o "$tmp/wp-dead-strict" --tree-shake >"$tmp/wps-out" 2>"$tmp/wps-err"; then
+    echo "  - wp-dead-app: FAIL (strict=1 emitted a non-converged build)"; fail=1
+  elif ! grep -q 'warning: whole-program inference did not converge' "$tmp/wps-err"; then
+    echo "  - wp-dead-app: FAIL (strict=1 did not warn)"; fail=1
+  elif ! grep -q 'converged: false' "$tmp/wps-err"; then
+    echo "  - wp-dead-app: FAIL (strict=1 failed before the requested explanation)"; fail=1
+  else
+    echo "  - wp-dead-app: ok (strict=1 warns, explains, and fails)"
+  fi
+
+  wn_bad_index=0
+  for wn_bad in bogus 1.5 2.0 -1 +inf.0 +nan.0 1+2i ""; do
+    wn_bad_index=$((wn_bad_index + 1))
+    wn_err="$tmp/wn-bad-$wn_bad_index-err"
+    if env -u JOLT_WP_REQUIRE_CONVERGENCE JOLT_PWD="$wpdead" JOLT_WP_MAX_ROUNDS="$wn_bad" \
+         "$jolt" build -m app.core -o "$tmp/wn-bad-$wn_bad_index" --tree-shake >"$tmp/wn-bad-$wn_bad_index-out" 2>"$wn_err"; then
+      echo "  - wp-dead-app: FAIL (invalid max-rounds '$wn_bad' was accepted)"; fail=1
+    elif ! grep -q 'JOLT_WP_MAX_ROUNDS must be a finite exact non-negative integer' "$wn_err"; then
+      echo "  - wp-dead-app: FAIL (invalid max-rounds '$wn_bad' lacked a clear diagnostic)"; fail=1
+    else
+      echo "  - wp-dead-app: ok (invalid max-rounds '$wn_bad' rejected)"
+    fi
+  done
 fi
 
 # …and a WRONG vouch fails by name. allow-dynamic-wrong-app vouches for a
