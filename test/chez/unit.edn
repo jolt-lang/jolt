@@ -5339,4 +5339,36 @@
    :label "Instant reads a year past LocalDate's, up to its own limits"
    :expr "(let [m (fn [s] (try (str (java.time.Instant/parse s)) (catch java.time.DateTimeException e (clojure.string/replace (.getMessage e) #\"\\{.*\\}\" \"\"))))] (mapv m [\"-1000000000-01-01T00:00:00Z\" \"+1000000000-12-31T23:59:59.999999999Z\" \"-1000000001-01-01T00:00:00Z\" \"+1000000000-02-30T00:00:00Z\"]))"
    :expected "[\"-1000000000-01-01T00:00:00Z\" \"+1000000000-12-31T23:59:59.999999999Z\" \"Text '-1000000001-01-01T00:00:00Z' could not be parsed: Unable to obtain Instant from TemporalAccessor: ,ISO of type java.time.format.Parsed\" \"Text '+1000000000-02-30T00:00:00Z' could not be parsed at index 0\"]"}
+  {:suite "class names / hyphenated ns"
+   :label "str, pr, toString and format spell a deftype's class as the JVM munges it"
+   :expr "(do (ns unit-hy-ns.core) (deftype T [a]) (defrecord R [a]) (let [h (fn [s] (clojure.string/replace (str s) #\"(0x|@)[0-9a-f]+\" \"$1H\")) t (->T 1) r (->R 1)] (mapv h [(str t) (.toString t) (str [t]) (pr-str t) (print-str t) (format \"%s\" t) (String/valueOf t) (.toString r) (pr-str r)])))"
+   :expected "[\"unit_hy_ns.core.T@H\" \"unit_hy_ns.core.T@H\" \"[#object[unit_hy_ns.core.T 0xH \\\"unit_hy_ns.core.T@H\\\"]]\" \"#object[unit_hy_ns.core.T 0xH \\\"unit_hy_ns.core.T@H\\\"]\" \"#object[unit_hy_ns.core.T 0xH unit_hy_ns.core.T@H]\" \"unit_hy_ns.core.T@H\" \"unit_hy_ns.core.T@H\" \"unit_hy_ns.core.R@H\" \"#unit_hy_ns.core.R{:a 1}\"]"}
+  {:suite "class names / hyphenated ns"
+   :label "a message names the munged class"
+   :expr "(do (ns unit-hy-ns.core) (deftype T [a]) (defprotocol P (p [x])) (let [t (->T 1) m (fn [f] (try (f) (catch Exception e (clojure.string/replace (ex-message e) #\" \\([^()]* (is|are) in .*\\)$\" \"\"))))] (mapv m [(fn* [] (.foo t)) (fn* [] (+ 1 t)) (fn* [] (t 1)) (fn* [] (nth t 0)) (fn* [] (seq t)) (fn* [] (deref t)) (fn* [] (p t)) (fn* [] (cast Long t)) (fn* [] (name t)) (fn* [] (key t)) (fn* [] (format \"%d\" t)) (fn* [] (.put (java.util.TreeMap.) t 1)) (fn* [] (aset (into-array String [\"a\"]) 0 t))])))"
+   :expected "[\"No matching field found: foo for class unit_hy_ns.core.T\" \"class unit_hy_ns.core.T cannot be cast to class java.lang.Number\" \"class unit_hy_ns.core.T cannot be cast to class clojure.lang.IFn\" \"nth not supported on this type: T\" \"Don't know how to create ISeq from: unit_hy_ns.core.T\" \"class unit_hy_ns.core.T cannot be cast to class java.util.concurrent.Future\" \"No implementation of method: :p of protocol: #'unit-hy-ns.core/P found for class: unit_hy_ns.core.T\" \"Cannot cast unit_hy_ns.core.T to java.lang.Long\" \"class unit_hy_ns.core.T cannot be cast to class clojure.lang.Named\" \"class unit_hy_ns.core.T cannot be cast to class java.util.Map$Entry\" \"d != unit_hy_ns.core.T\" \"class unit_hy_ns.core.T cannot be cast to class java.lang.Comparable\" \"unit_hy_ns.core.T\"]"}
+  {:suite "class names / hyphenated ns"
+   :label "a lookup still finds the class under either spelling"
+   :expr "(do (ns unit-hy-ns.core) (deftype F [] clojure.lang.IFn (invoke [_] 1) Comparable (compareTo [_ _] 0)) (let [f (->F)] [(f) (ifn? f) (instance? Comparable f) (instance? F f) (compare f (->F)) (.getName (class f)) (count (sorted-set f (->F))) (alength (into-array F [f]))]))"
+   :expected "[1 true true true 0 \"unit_hy_ns.core.F\" 1 1]"}
+  {:suite "class names / Clock kinds"
+   :label "each Clock kind is a private class under Clock"
+   :expr "(mapv (fn [k] (let [c (Class/forName (str \"java.time.Clock$\" k))] [(.getName c) (.getSimpleName c) (.getName (.getSuperclass c)) (sort (map (fn* [p__2#] (.getName p__2#)) (supers c)))])) [\"SystemClock\" \"FixedClock\" \"OffsetClock\" \"TickClock\"])"
+   :expected "[[\"java.time.Clock$SystemClock\" \"SystemClock\" \"java.time.Clock\" (\"java.io.Serializable\" \"java.lang.Object\" \"java.time.Clock\" \"java.time.InstantSource\")] [\"java.time.Clock$FixedClock\" \"FixedClock\" \"java.time.Clock\" (\"java.io.Serializable\" \"java.lang.Object\" \"java.time.Clock\" \"java.time.InstantSource\")] [\"java.time.Clock$OffsetClock\" \"OffsetClock\" \"java.time.Clock\" (\"java.io.Serializable\" \"java.lang.Object\" \"java.time.Clock\" \"java.time.InstantSource\")] [\"java.time.Clock$TickClock\" \"TickClock\" \"java.time.Clock\" (\"java.io.Serializable\" \"java.lang.Object\" \"java.time.Clock\" \"java.time.InstantSource\")]]"}
+  {:suite "class names / Clock kinds"
+   :label "ZoneRegion is a ZoneId, and Clock an InstantSource"
+   :expr "[(mapv (fn* [p__3#] (.getName p__3#)) (sort-by str (supers (Class/forName \"java.time.ZoneRegion\")))) (isa? java.time.Clock java.time.InstantSource) (.isInterface java.time.InstantSource)]"
+   :expected "[[\"java.lang.Object\" \"java.time.ZoneId\" \"java.io.Serializable\"] true true]"}
+  {:suite "class names / Clock kinds"
+   :label "a clock's class is its kind's"
+   :expr "(do (require (quote [jolt.time.impl :as i])) (i/register-type! :jolt.time/clock {:eq =, :hash hash, :str str, :classes #{\"java.time.Clock\"}}) (mapv (fn [k] (.getName (class (i/value :jolt.time/clock {:kind k})))) [:system :fixed :offset :tick]))"
+   :expected "[\"java.time.Clock$SystemClock\" \"java.time.Clock$FixedClock\" \"java.time.Clock$OffsetClock\" \"java.time.Clock$TickClock\"]"}
+  {:suite "TimeZone ids"
+   :label "a short id is its region, a custom id is normalized, anything else is GMT"
+   :expr "(mapv (fn [i] (let [z (java.util.TimeZone/getTimeZone i)] [(.getID z) (.getRawOffset z)])) [\"PST\" \"CST\" \"JST\" \"IST\" \"MIT\" \"EST\" \"UTC\" \"Asia/Tokyo\" \"GMT+5\" \"GMT-0330\" \"GMT+123\" \"GMT+12:34\" \"GMT+12:34:56\" \"GMT-0\" \"GMT+24\" \"GMT+1:2\" \"GMT+\" \"UTC+3\" \"+03:00\" \"Z\" \"utc\" \"Bogus\" \"America\" \"\"])"
+   :expected "[[\"PST\" -28800000] [\"CST\" -21600000] [\"JST\" 32400000] [\"IST\" 19800000] [\"MIT\" 46800000] [\"EST\" -18000000] [\"UTC\" 0] [\"Asia/Tokyo\" 32400000] [\"GMT+05:00\" 18000000] [\"GMT-03:30\" -12600000] [\"GMT+01:23\" 4980000] [\"GMT+12:34\" 45240000] [\"GMT+12:34:56\" 45296000] [\"GMT-00:00\" 0] [\"GMT\" 0] [\"GMT\" 0] [\"GMT\" 0] [\"GMT\" 0] [\"GMT\" 0] [\"GMT\" 0] [\"GMT\" 0] [\"GMT\" 0] [\"GMT\" 0] [\"GMT\" 0]]"}
+  {:suite "TimeZone ids"
+   :label "a short id keeps daylight time and the abbreviation"
+   :expr "(let [f (doto (java.text.SimpleDateFormat. \"yyyy-MM-dd HH:mm z\") (.setTimeZone (java.util.TimeZone/getTimeZone \"PST\")))] [(.format f (java.util.Date. 1768478400000)) (.format f (java.util.Date. 1784116800000)) (.useDaylightTime (java.util.TimeZone/getTimeZone \"PST\")) java.util.TimeZone/SHORT java.util.TimeZone/LONG])"
+   :expected "[\"2026-01-15 04:00 PST\" \"2026-07-15 05:00 PDT\" true 0 1]"}
 ]

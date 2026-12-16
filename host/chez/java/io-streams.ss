@@ -4225,7 +4225,7 @@
 ;; is its print form. (Its metadata would print first only readably.)
 (define (pm-print-object-to! p x)
   (put-string p "#object[")
-  (put-string p (jolt-class-name x))
+  (put-string p (jolt-class-label x))
   (put-string p " 0x")
   (put-string p (jolt-identity-hex x))
   (put-string p " ")

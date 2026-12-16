@@ -39,7 +39,7 @@
 
 ;; ---- natural ordering ---------------------------------------------------------
 (define (tm-class-name x)
-  (let ((n (guard (e (#t #f)) (jolt-class-name x))))
+  (let ((n (guard (e (#t #f)) (jolt-class-label x))))
     (if (string? n) n "java.lang.Object")))
 ;; Values that are not java.lang.Comparable on the JVM: the persistent maps,
 ;; sets and seqs, fns, the sorted colls and the java.util shims. Anything else

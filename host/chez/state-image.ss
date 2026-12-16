@@ -1215,7 +1215,7 @@
                                  (when why
                                    (jolt-throw
                                      (jolt-ex-info
-                                       (string-append "image: cannot read a " (jolt-class-name x) " at "
+                                       (string-append "image: cannot read a " (jolt-class-label x) " at "
                                                       (image-path->string path) ": " why)
                                        empty-pmap))))
                                (walk-body x path))))
@@ -1331,7 +1331,7 @@
                           (rebuild?
                            (jolt-throw
                              (jolt-ex-info
-                               (string-append "image: cannot write a " (jolt-class-name x) " at "
+                               (string-append "image: cannot write a " (jolt-class-label x) " at "
                                               (image-path->string path) ": " why)
                                empty-pmap)))
                           (else (hashtable-set! memo x #t)
@@ -2216,7 +2216,7 @@
              (walk-hosted
               (lambda (x c path)
                 (let ((data ((image-codec-dump c) x))
-                      (p (cons (jolt-class-name x) path)))
+                      (p (cons (jolt-class-label x) path)))
                   (if rebuild?
                       (let ((r (make-image-hosted (image-codec-kind c) #f)))
                         (hashtable-set! memo x r)

@@ -371,7 +371,7 @@
      (sc-stream-reader (host-new "FileInputStream" (record-method-dispatch x "toFile" jolt-nil)) rest))
     (else (throw-jvm 'IllegalArgumentException
                      (string-append "No matching java.util.Scanner constructor for "
-                                    (jolt-str-render-one (jolt-class-name x)))))))
+                                    (jolt-str-render-one (jolt-class-label x)))))))
 (define (make-scanner x . rest)
   (make-jhost "scanner"
               (vector (if (string? x) (string-copy x) "") 0 (sc-source x rest) (string? x)

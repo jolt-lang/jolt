@@ -376,6 +376,12 @@
               (let ((m (class-name-memo-cons x n)))
                 (when m (set! jolt-class-name-last m)))
               n)))))
+;; The class name a person reads -- toString, #object[...], an error message -- in
+;; the JVM's spelling. jolt-class-name answers a deftype's registry tag, whose
+;; namespace is spelled as written (my-ns.core.T); the JVM's is my_ns.core.T.
+(define (jolt-class-label x)
+  (let ((n (jolt-class-name x)))
+    (if (and (jrec? x) (string? n)) (jch-munge-ns-part n) n)))
 ;; A Class is ONE object per class, as on the JVM: (class 1) and (class 2) hand
 ;; back the same token, and it is the same token the class-name symbol Long
 ;; evaluates to. That makes identical? on two Class values a class-equality test,
@@ -514,7 +520,7 @@
 ;; class name instead of a raw Chez #<procedure> form.
 (register-str-render!
   (lambda (x) (procedure? x))
-  (lambda (x) (string-append (jolt-class-name x) "@" (jolt-identity-hex x))))
+  (lambda (x) (string-append (jolt-class-label x) "@" (jolt-identity-hex x))))
 ;; str of a reify or a proxy that declares no toString is Object.toString,
 ;; Class@hash, as on the JVM (a proxy over a java.util collection renders as the
 ;; collection through its own arm). Without this it fell through to the printer
@@ -529,7 +535,7 @@
   (let ((d (jreify-delegate x)))
     (and d
          (let ((s (jolt-str-render-one d))
-               (cn (jolt-class-name d)))
+               (cn (jolt-class-label d)))
            (define (starts? p)
              (and (>= (string-length s) (string-length p))
                   (string=? (substring s 0 (string-length p)) p)))
@@ -546,14 +552,14 @@
         ;; getLocalizedMessage is getMessage unless the proxy writes its own, so
         ;; an overridden getMessage shows through
         (let ((m (record-method-dispatch x (if (reify-method-ref x "getLocalizedMessage") "getLocalizedMessage" "getMessage") jolt-nil)))
-          (if (jolt-nil? m) (jolt-class-name x) (string-append (jolt-class-name x) ": " (jolt-str-render-one m))))
+          (if (jolt-nil? m) (jolt-class-label x) (string-append (jolt-class-label x) ": " (jolt-str-render-one m))))
         (or (proxy-base-str x)
-            (string-append (jolt-class-name x) "@" (jolt-identity-hex x))))))
+            (string-append (jolt-class-label x) "@" (jolt-identity-hex x))))))
 ;; pr/print of a fn uses the JVM object form — #object[ns$name 0xHASH
 ;; "ns$name@HASH"] — which fn-identity parsers (lasertag's resolve-fn-name)
 ;; read the class name out of.
 (define (jolt-fn-object-form x)
-  (let ((cn (jolt-class-name x))
+  (let ((cn (jolt-class-label x))
         (h (jolt-identity-hex x)))
     (string-append "#object[" cn " 0x" h " \"" cn "@" h "\"]")))
 (register-pr-arm! (lambda (x) (procedure? x)) jolt-fn-object-form)

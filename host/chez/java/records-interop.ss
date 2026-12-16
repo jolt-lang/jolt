@@ -511,15 +511,17 @@
      ")")))
 (define (jolt-cast-class-name x)
   (let ((n (guard (e (#t #f)) (jolt-class-name x)))) (if (string? n) n "java.lang.Object")))
+(define (jolt-cast-class-label x) ; as a message spells it (jolt-class-label)
+  (let ((n (guard (e (#t #f)) (jolt-class-label x)))) (if (string? n) n "java.lang.Object")))
 (define (jvm-cast-fail-named from to)
   (throw-jvm 'ClassCastException (jvm-checkcast-message from to)))
 (define (jolt-checkcast-fail x to)
-  (throw-jvm 'ClassCastException (jvm-checkcast-message (jolt-cast-class-name x) to)))
+  (throw-jvm 'ClassCastException (jvm-checkcast-message (jolt-cast-class-label x) to)))
 (define (jolt-reflect-cast-fail x to . npe)
   (if (and (pair? npe) (jolt-nil? x))
       (throw-jvm 'NullPointerException (car npe))
       (throw-jvm 'ClassCastException
-                 (string-append "Cannot cast " (jolt-cast-class-name x) " to " to))))
+                 (string-append "Cannot cast " (jolt-cast-class-label x) " to " to))))
 ;; ...and the NullPointerException a nil argument gets instead: Class.cast lets
 ;; nil through, so it is the method body that fails, in the JDK's helpful-NPE
 ;; words (JDK 21). The compareTo of each Comparable here reads a field of its
@@ -646,7 +648,7 @@
         ((or (number? x) (jfloat? x) (jbigdec? x)) (jvm-number-value x bits))
         (else (throw-jvm 'IllegalArgumentException
                          (string-append "Unexpected param type, expected: " kind
-                                        ", given: " (jolt-cast-class-name x))))))
+                                        ", given: " (jolt-cast-class-label x))))))
 (define (jolt-box-int x) (jolt-box-arg x "int" 32))
 (define (jolt-box-long x) (jolt-box-arg x "long" 64))
 

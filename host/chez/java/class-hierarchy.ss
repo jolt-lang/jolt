@@ -615,8 +615,8 @@
             "java.time.Clock" "java.time.ZoneId" "java.util.TimeZone"
             ))
 ;; the ENUM bit is set by java/enums.ss as each enum is declared
-;; the package-private classes the graph models (all nested; probed): the four
-;; transient classes and three of clojure.lang's seq classes
+;; the package-private classes the graph models (probed): the four transient
+;; classes, three of clojure.lang's seq classes, Clock's kinds and ZoneRegion
 (for-each jch-mark-package-private!
           '(
             "clojure.lang.PersistentHashMap$TransientHashMap"
@@ -625,6 +625,8 @@
             "clojure.lang.PersistentVector$TransientVector"
             "clojure.lang.PersistentArrayMap$Seq" "clojure.lang.PersistentHashMap$NodeSeq"
             "clojure.lang.PersistentList$EmptyList"
+            "java.time.Clock$SystemClock" "java.time.Clock$FixedClock" "java.time.Clock$OffsetClock"
+            "java.time.Clock$TickClock" "java.time.ZoneRegion"
             ))
 (for-each jch-mark-private!
           '("java.lang.String$CaseInsensitiveComparator"))
@@ -1684,7 +1686,14 @@
 (jch-register-supers! "java.time.Month" '("java.time.temporal.TemporalAccessor" "java.time.temporal.TemporalAdjuster"))
 (jch-register-supers! "java.time.DayOfWeek" '("java.time.temporal.TemporalAccessor" "java.time.temporal.TemporalAdjuster"))
 (jch-register-supers! "java.time.MonthDay" '("java.time.temporal.TemporalAccessor" "java.time.temporal.TemporalAdjuster" "java.lang.Comparable" "java.io.Serializable"))
-(jch-register-supers! "java.time.Clock" '())
+(jch-register-supers! "java.time.ZoneRegion" '("java.time.ZoneId" "java.io.Serializable"))
+(jch-register-supers! "java.time.InstantSource" '())
+(jch-mark-interface! "java.time.InstantSource")
+(jch-register-supers! "java.time.Clock" '("java.time.InstantSource"))
+(jch-register-supers! "java.time.Clock$SystemClock" '("java.time.Clock" "java.io.Serializable"))
+(jch-register-supers! "java.time.Clock$FixedClock" '("java.time.Clock" "java.io.Serializable"))
+(jch-register-supers! "java.time.Clock$OffsetClock" '("java.time.Clock" "java.io.Serializable"))
+(jch-register-supers! "java.time.Clock$TickClock" '("java.time.Clock" "java.io.Serializable"))
 (jch-register-supers! "java.time.format.DateTimeFormatter" '())
 ;; text / util classes with host shims
 (jch-register-supers! "java.text.SimpleDateFormat" '())

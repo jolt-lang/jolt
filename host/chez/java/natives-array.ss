@@ -1105,7 +1105,7 @@
         (let ((j (num-key-index k))) (and (fx>=? j 0) (fx<? j (ja-len c))))
         (throw-jvm 'IllegalArgumentException
                    (string-append "contains? not supported on type: "
-                                  (guard (e (#t "?")) (jolt-class-name c)))))))
+                                  (guard (e (#t "?")) (jolt-class-label c)))))))
 ;; aset (overlay) writes through jolt.host/ref-put! — mutate the slot, return arr.
 ;; count/nth/seq/get above are NATIVE-OPS (inlined at call sites), so aget/alength/
 ;; array-seq/vec already use the set!-extended globals; ref-put! is a host var
@@ -1193,7 +1193,7 @@
 (define (na-ref-store-check! a j kind v)
   (unless (na-ref-storable? kind v)
     (ja-check (jolt-array-vec a) j)
-    (throw-jvm 'ArrayStoreException (jolt-class-name v))))
+    (throw-jvm 'ArrayStoreException (jolt-class-label v))))
 (define (na-ref-storable-slow? kind v)
   (if (char=? (string-ref kind 0) #\[)
       ;; an array of arrays: only an array, and one whose class is assignable
@@ -1956,7 +1956,7 @@
 (define (jolt-native-arg-double x) (if (flonum? x) x (jolt-double x)))
 ;; What a refused argument is, for the message: its class, or nil.
 (define (jolt-native-arg-what x)
-  (if (jolt-nil? x) "nil" (jolt-class-name x)))
+  (if (jolt-nil? x) "nil" (jolt-class-label x)))
 (define (jolt-native-arg-bool x)
   (if (boolean? x)
       x

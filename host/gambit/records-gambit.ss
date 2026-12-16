@@ -935,9 +935,9 @@
               (or (cadr
                     (chez-type-field (jrec-rtag inst) (keyword-t-name k)))
                   "java.lang.Object")
-              " field " (jolt-class-name inst) "."
+              " field " (jolt-class-label inst) "."
               (class-munge-name (keyword-t-name k)) " to "
-              (if (jolt-nil? v) "null value" (jolt-class-name v)))))
+              (if (jolt-nil? v) "null value" (jolt-class-label v)))))
         (if i
             (let* ((flags (vector-ref (jrdesc-ifc-of inst) 15))
                    (v2 (if (and flags
@@ -1823,7 +1823,7 @@
          "java.lang.ClassCastException"
          (string-append
            "class "
-           (guard (x (#t "?")) (jolt-class-name e))
+           (guard (x (#t "?")) (jolt-class-label e))
            " cannot be cast to class java.util.Map$Entry"))))))
 
 (define (jrec-plain-conj coll x)
@@ -3082,7 +3082,7 @@
       " of protocol: #'" proto-name " found for class: "
       (if (jolt-nil? obj)
           "nil"
-          (let ((n (guard (e (#t #f)) (jolt-class-name obj))))
+          (let ((n (guard (e (#t #f)) (jolt-class-label obj))))
             (if (string? n) n "?"))))))
 
 (define resolve-memo (make-eq-hashtable))
@@ -3733,7 +3733,7 @@
       (f (invoke-declared-method f obj method-name rest))
       ((and d (null? rest) (string=? method-name "toString"))
        (let* ((s (record-method-dispatch d method-name rest-args))
-              (cn (jolt-class-name d))
+              (cn (jolt-class-label d))
               (generic (and (string? cn) (string-append cn "@"))))
          (if (and generic
                   (string? s)
@@ -3742,7 +3742,7 @@
                     (substring s 0 (string-length generic))
                     generic))
              (string-append
-               (jolt-class-name obj)
+               (jolt-class-label obj)
                "@"
                (jolt-identity-hex obj))
              s)))
@@ -3947,7 +3947,7 @@
                "java.lang.ClassCastException"
                (string-append
                  "class "
-                 (guard (c (#t "?")) (jolt-class-name v))
+                 (guard (c (#t "?")) (jolt-class-label v))
                  " cannot be cast to class clojure.lang.IFn"))))))
     (else (dispatch-miss obj method-name rest))))
 
@@ -4199,7 +4199,7 @@
        0
        (lambda (o)
          (string-append
-           (jolt-class-name o)
+           (jolt-class-label o)
            "@"
            (jolt-identity-hex o)))))
     ((string=? method-name "getClass")
@@ -4251,13 +4251,13 @@
            "No matching field found: "
            (class-munge-name bare)
            " for class "
-           (guard (e (#t "?")) (jolt-class-name obj)))))
+           (guard (e (#t "?")) (jolt-class-label obj)))))
       (else
        (throw-jvm
          'IllegalArgumentException
          (string-append "No matching method " (class-munge-name method-name)
            " found taking " (number->string argc) " args for class "
-           (guard (e (#t "?")) (jolt-class-name obj))))))))
+           (guard (e (#t "?")) (jolt-class-label obj))))))))
 
 (define (fi-lambda? f)
   (and (jhost? f)
@@ -5257,7 +5257,7 @@
       (if f
           (jolt-invoke f v)
           (string-append
-            (jolt-class-name v)
+            (jolt-class-label v)
             "@"
             (jolt-hex32 (jolt-java-hashcode v)))))))
 

@@ -992,8 +992,8 @@
           (throw-jvm (quote IllegalAccessException)
             (string-append "Can not set final "
                            (or (cadr (chez-type-field (jrec-rtag inst) (keyword-t-name k))) "java.lang.Object")
-                           " field " (jolt-class-name inst) "." (class-munge-name (keyword-t-name k)) " to "
-                           (if (jolt-nil? v) "null value" (jolt-class-name v)))))
+                           " field " (jolt-class-label inst) "." (class-munge-name (keyword-t-name k)) " to "
+                           (if (jolt-nil? v) "null value" (jolt-class-label v)))))
         ;; slot 15 of the descriptor's derived vector caches the chez-record-dbl-tbl entry
         (if i (let* ((flags (vector-ref (jrdesc-ifc-of inst) 15))
                      ;; a ^double field stays a flonum across set!, like the ctor —

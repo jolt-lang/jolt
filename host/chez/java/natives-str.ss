@@ -1371,7 +1371,7 @@
   (cond ((string? p) p)
         ((jolt-nil? p) (throw-jvm 'NullPointerException "substr"))
         (else (throw-jvm 'ClassCastException
-                         (string-append "class " (jolt-class-name p)
+                         (string-append "class " (jolt-class-label p)
                                         " cannot be cast to class java.lang.String")))))
 (define (str-starts-with? s p)
   (let ((p (str-need-substr p))

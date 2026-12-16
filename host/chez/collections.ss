@@ -2157,7 +2157,7 @@
               (jolt-throw
                (jolt-host-throwable
                 "java.lang.ClassCastException"
-                (string-append "class " (guard (c (#t "?")) (jolt-class-name e))
+                (string-append "class " (guard (c (#t "?")) (jolt-class-label e))
                                " cannot be cast to class java.util.Map$Entry")))))))))
 (define (conj-map-entries m x) (fold-map-entries x (lambda (k v acc) (pmap-assoc acc k v)) m))
 
@@ -2210,7 +2210,7 @@
                 (cond ((null? as)
                        (cond ((rec-coll-method coll "cons") => (lambda (m) (jolt-invoke m coll x)))
                              (else (jolt-throw (jolt-host-throwable "java.lang.ClassCastException"
-                                                (string-append "class " (guard (e (#t "?")) (jolt-class-name coll))
+                                                (string-append "class " (guard (e (#t "?")) (jolt-class-label coll))
                                                                " cannot be cast to class clojure.lang.IPersistentCollection"))))))
                       (((caar as) coll) ((cdar as) coll x))
                       (else (loop (cdr as))))))))
@@ -2464,7 +2464,7 @@
 (define (unsupported-on-type who coll)
   (throw-jvm (quote UnsupportedOperationException)
              (string-append who " not supported on this type: "
-                            (simple-class-name (jolt-class-name coll)))))
+                            (simple-class-name (jolt-class-label coll)))))
 (define jolt-nth
   (case-lambda
      ((coll i0)
@@ -2609,7 +2609,7 @@
         ((jolt-nil? coll) (pmap-assoc empty-pmap k v))
         ((rec-coll-method coll "assoc") => (lambda (m) (jolt-invoke m coll k v)))
         (else (jolt-throw (jolt-host-throwable "java.lang.ClassCastException"
-                           (string-append "class " (guard (e (#t "?")) (jolt-class-name coll))
+                           (string-append "class " (guard (e (#t "?")) (jolt-class-label coll))
                                           " cannot be cast to class clojure.lang.Associative"))))))
 (define (jolt-assoc-fb2 coll k1 v1 k2 v2)
   (meta-carry coll (jolt-assoc1 (jolt-assoc1 coll k1 v1) k2 v2)))
@@ -2922,7 +2922,7 @@
 
 (define (jolt-dissoc-throw coll)
   (jolt-throw (jolt-host-throwable "java.lang.ClassCastException"
-                (string-append "class " (guard (e (#t "?")) (jolt-class-name coll))
+                (string-append "class " (guard (e (#t "?")) (jolt-class-label coll))
                                " cannot be cast to class clojure.lang.IPersistentMap"))))
 ;; Multi-key dissoc (2..4 keys, the common multi-key call shapes) takes
 ;; a single-allocation order-preserving block-copy fast path on array-mode pmaps
@@ -3046,7 +3046,7 @@
          (jolt-throw (jolt-host-throwable
                       "java.lang.IllegalArgumentException"
                       (string-append "contains? not supported on type: "
-                                     (guard (e (#t "?")) (jolt-class-name coll))))))
+                                     (guard (e (#t "?")) (jolt-class-label coll))))))
         ;; any type with no contains arm (lazy seqs, fns, atoms, …) is not
         ;; associative: throw like the eager-seq branch above, not a silent false.
         (else (let loop ((as jolt-contains-arms))
@@ -3054,7 +3054,7 @@
                        (jolt-throw (jolt-host-throwable
                          "java.lang.IllegalArgumentException"
                          (string-append "contains? not supported on type: "
-                                        (guard (e (#t "?")) (jolt-class-name coll))))))
+                                        (guard (e (#t "?")) (jolt-class-label coll))))))
                       (((caar as) coll) ((cdar as) coll k))
                       (else (loop (cdr as))))))))
 
@@ -3113,7 +3113,7 @@
 (define (jolt-stack-throw coll)
   (jolt-throw (jolt-host-throwable
                "java.lang.ClassCastException"
-               (string-append "class " (guard (e (#t "?")) (jolt-class-name coll))
+               (string-append "class " (guard (e (#t "?")) (jolt-class-label coll))
                               " cannot be cast to class clojure.lang.IPersistentStack"))))
 (define (jolt-peek coll)
   (cond ((pvec? coll) (pvec-peek coll))

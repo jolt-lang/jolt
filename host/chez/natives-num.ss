@@ -38,7 +38,7 @@
                  (string-append "bit operation not supported for: class "
                                 (if (and (number? x) (exact? x) (integer? x))
                                     "clojure.lang.BigInt"
-                                    (jolt-class-name x))))))
+                                    (jolt-class-label x))))))
 (define (->int x)
   (if (fixnum? x)
       x

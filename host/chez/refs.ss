@@ -471,7 +471,7 @@
            (unless (jolt-map? m)
              (jolt-throw (jolt-host-throwable
                           "java.lang.ClassCastException"
-                          (string-append "class " (jolt-class-name m)
+                          (string-append "class " (jolt-class-label m)
                                          " cannot be cast to class clojure.lang.IPersistentMap"))))
            (meta-table-set! r m))
          r))
@@ -603,7 +603,7 @@
     (else
      (jolt-throw (jolt-host-throwable
                   "java.lang.ClassCastException"
-                  (string-append "class " (jolt-class-name ref)
+                  (string-append "class " (jolt-class-label ref)
                                  " cannot be cast to class clojure.lang.Ref"))))))
 (define (jolt-ref-history-count ref)
   (ref-history-arg-check ref)

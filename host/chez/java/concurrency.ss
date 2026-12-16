@@ -385,7 +385,7 @@
 (define (future-cast-error x)
   (jolt-throw
    (jolt-host-throwable "java.lang.ClassCastException"
-     (string-append "class " (guard (e (#t "?")) (jolt-class-name x))
+     (string-append "class " (guard (e (#t "?")) (jolt-class-label x))
                     " cannot be cast to class java.util.concurrent.Future"))))
 (define (future-method x name . args)
   (record-method-dispatch x name (if (null? args) jolt-nil (list->cseq args))))
@@ -642,7 +642,7 @@
            (unless (jolt-map? m)
              (jolt-throw (jolt-host-throwable
                           "java.lang.ClassCastException"
-                          (string-append "class " (jolt-class-name m)
+                          (string-append "class " (jolt-class-label m)
                                          " cannot be cast to class clojure.lang.IPersistentMap"))))
            (meta-table-set! a m))
          a))
@@ -1296,7 +1296,7 @@
 (define (deref-cast-error x opts)
   (jolt-host-throwable
    "java.lang.ClassCastException"
-   (string-append "class " (guard (e (#t "?")) (jolt-class-name x))
+   (string-append "class " (guard (e (#t "?")) (jolt-class-label x))
                   " cannot be cast to class java.util.concurrent.Future")))
 
 ;; realized? for a future/promise/delay. Wrapped over the overlay version in
@@ -5403,7 +5403,7 @@
         ((iface-method x "toCompletableFuture" 1)
          (cf-as-cf (record-method-dispatch x "toCompletableFuture" jolt-nil)))
         (else (throw-jvm 'ClassCastException
-                         (string-append "class " (guard (e (#t "?")) (jolt-class-name x))
+                         (string-append "class " (guard (e (#t "?")) (jolt-class-label x))
                                         " cannot be cast to class java.util.concurrent.CompletionStage")))))
 
 ;; reportGet / reportJoin: a settled result as get and join answer it.
@@ -7011,14 +7011,14 @@
     (throw-jvm 'NullPointerException "Cannot read field \"iSignal\" because \"sig\" is null"))
   (unless (jolt-signal? sig)
     (throw-jvm 'ClassCastException
-               (string-append "class " (jolt-class-name sig) " cannot be cast to class sun.misc.Signal")))
+               (string-append "class " (jolt-class-label sig) " cannot be cast to class sun.misc.Signal")))
   (let ((h (if (jolt-nil? handler) jolt-sig-dfl handler))
         (name (jolt-signal-name-of sig))
         (n (jolt-signal-number-of sig)))
     (unless (or (jolt-signal-native-handler? h)
                 (instance-check (jolt-symbol #f "sun.misc.SignalHandler") h))
       (throw-jvm 'ClassCastException
-                 (string-append "class " (jolt-class-name h)
+                 (string-append "class " (jolt-class-label h)
                                 " cannot be cast to class sun.misc.SignalHandler")))
     (when (member name jolt-signals-used-by-vm)
       (throw-jvm 'IllegalArgumentException
