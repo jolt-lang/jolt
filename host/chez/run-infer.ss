@@ -29,6 +29,7 @@
 (define run-inference      (var-deref "jolt.passes.types" "run-inference"))
 (define take-diags!        (var-deref "jolt.passes.types" "take-diags!"))
 (define reinfer-def        (var-deref "jolt.passes.types" "reinfer-def"))
+(define pr-str             (var-deref "clojure.core" "pr-str"))
 ;; one compilation-unit context threaded through the pass API (was module-global state).
 (define U ((var-deref "jolt.passes.types" "new-unit")))
 
@@ -242,6 +243,20 @@
        (diags "(let [f (fn [x] (+ x 1))] (f :k))" #f) 1)
 (gate-check "local numeric fn accepts an unknown argument"
        (diags "(fn [x] (let [f (fn [y] (+ y 1))] (f x)))" #f) 0)
+(gate-check "unresolved number predicate does not fold"
+       (gate-sub? (pr-str (ret-of "(let [f (fn [x] (if (number? x) x :bad))] (f 1))")) ":union") #t)
+(gate-check "unresolved string predicate does not fold"
+       (gate-sub? (pr-str (ret-of "(let [f (fn [x] (if (string? x) x :bad))] (f \"s\"))")) ":union") #t)
+(gate-check "unresolved keyword predicate does not fold"
+       (gate-sub? (pr-str (ret-of "(let [f (fn [x] (if (keyword? x) x 0))] (f :k))")) ":union") #t)
+(gate-check "unresolved nil predicate does not fold"
+       (gate-sub? (pr-str (ret-of "(let [f (fn [x] (if (nil? x) :nil-branch 0))] (f nil))")) ":union") #t)
+(gate-check "unresolved some predicate does not fold"
+       (gate-sub? (pr-str (ret-of "(let [f (fn [x] (if (some? x) 0 :nil-branch))] (f nil))")) ":union") #t)
+(gate-check "conditional numeric path accepts a valid constant branch"
+       (diags "(let [f (fn [x c] (if c 0 (+ x 1)))] (f \"s\" true))" #f) 0)
+(gate-check "type guarded numeric path accepts a valid call"
+       (diags "(let [f (fn [x] (if (string? x) 0 (+ x 1)))] (f \"s\"))" #f) 0)
 (gate-check "negative predicate narrows a union"
        (ret-of "(let [x (if c 1 \"s\")] (if (string? x) 0 x))") (kw "num"))
 (gate-check "negative predicate exposes a definite error"

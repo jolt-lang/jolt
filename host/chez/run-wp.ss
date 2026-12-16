@@ -129,11 +129,24 @@
 (define dyn-use (anode "(def dyn-use (fn [] (dyn-id 1)))"))
 (wp-infer! U (jolt-vector dyn-id dyn-use))
 (gate-check "dynamic var has no summary" (jolt-nil? (fn-summary-for U "user/dyn-id")) #t)
+(gate-check "dynamic caller return widens to any" (def-body-ret dyn-use) (keyword #f "any"))
 
 (define redef-id-1 (anode "(def redef-id (fn [x] x))"))
 (define redef-id-2 (anode "(def redef-id (fn [x] x))"))
 (define redef-use (anode "(def redef-use (fn [] (redef-id 1)))"))
 (wp-infer! U (jolt-vector redef-id-1 redef-id-2 redef-use))
 (gate-check "redefined var has no summary" (jolt-nil? (fn-summary-for U "user/redef-id")) #t)
+
+(define idiomatic-id (anode "(defn idiomatic-id [x] x)"))
+(define idiomatic-use (anode "(defn idiomatic-use [] (idiomatic-id 1))"))
+(wp-infer! U (jolt-vector idiomatic-id idiomatic-use))
+(gate-check "idiomatic defn receives a summary"
+       (jolt-truthy? (fn-summary-for U "user/idiomatic-id")) #t)
+(gate-check "idiomatic defn summary preserves return" (def-body-ret idiomatic-use) (keyword #f "num"))
+
+(wp-infer! U (jolt-vector id id-num)
+           (jolt-hash-map (keyword #f "force-nonconvergence") #t))
+(gate-check "failed convergence clears summaries" (jolt-nil? (fn-summary-for U "user/id")) #t)
+(gate-check "failed convergence clears return estimates" (def-body-ret id-num) (keyword #f "any"))
 
 (gate-summary "wp")

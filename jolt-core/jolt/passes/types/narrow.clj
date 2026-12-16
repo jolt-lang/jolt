@@ -33,8 +33,12 @@
 ;; DECLARED ^String/^Keyword (the value may be anything), or a nilable struct (it
 ;; might be nil — nil?/some?/record? can't be proven, so the runtime guard must
 ;; stay; this is what makes the narrowing sound).
+(defn- constraint-var? [t]
+  (and (map? t) (some? (:var t))))
+
 (defn- unprovable-type? [t]
-  (or (= t :any) (= t :truthy) (some? (decl-of t)) (nilable? t)))
+  (or (= t :any) (= t :truthy) (some? (decl-of t)) (nilable? t)
+      (constraint-var? t)))
 ;; a bounded scalar union folds only when every member agrees
 (defn- pred-on-union [pname t defrec?]
   (let [vs (map (fn [m] (pred-on pname m defrec?)) (umembers t))]
@@ -90,6 +94,7 @@
 ;; structural info, a declared hint, a scalar union, or :num tested by double?
 (defn- narrowable? [cur t]
   (or (nil? cur) (= cur :any) (= cur :truthy) (some? (decl-of cur)) (union-type? cur)
+      (constraint-var? cur)
       (and (= cur :num) (= t :double))))
 (defn- positive-type [cur target]
   (if (union-type? cur)

@@ -29,6 +29,7 @@
 ((var-deref "jolt.backend-scheme" "set-prelude-mode!") #t)
 
 (define (anode src) (analyze (make-analyze-ctx "user") (jolt-ce-read src)))
+(define (built scm) (eval (read (open-input-string scm)) (interaction-environment)))
 
 (set-record-shapes! U (jolt-hash-map))
 (set-protocol-methods! U (jolt-hash-map))
@@ -102,5 +103,18 @@
 (wp-infer! U (jolt-vector id-int int-use))
 (gate-check "generic integer summary does not become a long hint"
        (gate-sub? (emit (run-passes int-use (make-analyze-ctx "user") U)) "jolt-l+") #f)
+
+(define dyn-mag (anode "(def ^:dynamic dyn-mag (fn [a] (* a 2.0)))"))
+(define dyn-mag-use (anode "(def dyn-mag-use (fn [] (+ (dyn-mag 3.0) 1.0)))"))
+(wp-infer! U (jolt-vector dyn-mag dyn-mag-use))
+(gate-check "dynamic return cannot feed fl arithmetic"
+       (gate-sub? (emit (run-passes dyn-mag-use (make-analyze-ctx "user") U)) "fl+") #f)
+
+(define predicate-summary
+  (anode "(def predicate-summary (fn [] (let [f (fn [x] (if (number? x) x :bad))] (let [y (f 1)] (keyword? y)))))"))
+(define predicate-summary-em (emit (run-passes predicate-summary (make-analyze-ctx "user") U)))
+(built predicate-summary-em)
+(gate-check "unresolved predicate does not change optimized runtime"
+       (jolt-truthy? (jolt-invoke0 (var-deref "user" "predicate-summary"))) #f)
 
 (gate-summary "numwp")
