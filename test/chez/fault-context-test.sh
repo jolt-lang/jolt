@@ -126,9 +126,9 @@ check_not "i: no survival of SIGBUS" '^survived$' "$tmp/sent.out"
 check_eq "i: killed by SIGBUS" "$status" "$bus"
 
 # k. the same from another process, where the signal stops the thread anywhere.
-#    Blocked in a system call it is always told from a fault. A busy thread on
-#    macOS can still read as faulting at an access whose page fault was handled
-#    (jolt_fault_sent), so only the report and the death are asked of it there.
+#    macOS names a sent signal no differently: the report tells one by what
+#    last took the thread into the kernel, and a busy thread's page faults leave
+#    that stale, so it makes the access again (jolt_fault_again).
 sent_to() { # case, signal number, env...; as run, and kills the child itself
   c=$1; n=$2; shift 2
   : >"$tmp/$c.out"
@@ -147,8 +147,7 @@ for n in 11 $((bus - 128)); do
   check "k: signal $n to a blocked process" "^jolt: $name #1 sent by kill or raise" "$tmp/blocked.err"
   check_eq "k: blocked process killed by signal $n" "$status" $((128 + n))
   sent_to busy "$n" JOLT_FAULT=abort
-  case "$(uname -s)" in Darwin) how='(sent by kill or raise|at address)' ;; *) how='sent by kill or raise' ;; esac
-  check "k: signal $n to a busy process" "^jolt: $name #1 $how" "$tmp/busy.err"
+  check "k: signal $n to a busy process" "^jolt: $name #1 sent by kill or raise" "$tmp/busy.err"
   check_eq "k: busy process killed by signal $n" "$status" $((128 + n))
 done
 #    without abort it is Chez's error, as any other
