@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.35] - 2026-12-16
+
+`jolt script` is new: it compiles code as it is first run, so a short program
+that loads a lot starts several times faster. `ProcessHandle`, `HexFormat`,
+`Cleaner`, `PriorityBlockingQueue` and `ThreadLocalRandom` are new too. A name,
+a hint or a literal that the JVM refuses is more often refused here. A
+`^double` record field now throws when given nil or a non-number, where it
+stored the value.
+
 ### Added
 
 - **`jolt script` and the on-demand analyzer.** `jolt script FILE` (or `-m
