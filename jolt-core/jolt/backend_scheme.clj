@@ -27,7 +27,7 @@
                      direct-link-callable? direct-link-fn?
                      direct-link? direct-linkable? fresh-label marker-safe-fqn?
                      node-line note-tail-call! prelude-mode? record-shape-for-class
-                     register-callsite! seed-mint? source-reg? *top-level-node* static-callee
+                     register-callsite! seed-mint? source-reg? static-callee
                      target trace-callsite-reg unsafe-prefix var-cache? with-site marker-head]]
             [jolt.backend-scheme.hoist
              :refer [*const-pool* hoist-coll-literal
@@ -51,7 +51,7 @@
             [jolt.backend-scheme.ffi :as ffi :refer [emit-ffi-node]]
             [jolt.backend-scheme.interop :refer [host-call-emit cast-call]]
             [jolt.backend-scheme.lambda
-             :refer [emit-def-fn-init emit-fn emit-nhint-coerce]]
+             :refer [emit-fn emit-nhint-coerce]]
             [jolt.backend-scheme.fused :refer [emit-fused-invoke]]
             [jolt.backend-scheme.specialize :as spec :refer [psite-ticked]]
             [jolt.backend-scheme.sentinel :as sentinel]
@@ -111,7 +111,6 @@
 (defn set-target! [t] (reset! (:target (cur)) t))
 (defn set-trace-frames! [on] (reset! (:trace-frames? (cur)) (boolean on)))
 (defn set-source-reg! [on] (reset! (:source-reg? (cur)) (boolean on)))
-(defn set-defer-fns! [on] (reset! (:defer-fns? (cur)) (boolean on)))
 (defn set-debug-locals! [on] (reset! (:debug-locals? (cur)) (boolean on)))
 (defn set-keep-frames! [on] (reset! (:keep-frames? (cur)) (boolean on)))
 
@@ -1244,10 +1243,10 @@
                 (str "(declare-var! " (chez-str-lit (:ns node)) " " (chez-str-lit (:name node)) ")"))
               (jmeta-nonempty? (:meta node))
               (str "(def-var-with-meta! " (chez-str-lit (:ns node)) " " (chez-str-lit (:name node)) " "
-                   (emit-def-fn-init node #(emit (:init node))) " " (emit-def-meta node) ")")
+                   (emit-with-cells #(emit (:init node))) " " (emit-def-meta node) ")")
               :else
               (str "(def-var-plain! " (chez-str-lit (:ns node)) " " (chez-str-lit (:name node)) " "
-                   (emit-def-fn-init node #(emit (:init node))) ")"))
+                   (emit-with-cells #(emit (:init node))) ")"))
             ;; a def a guarded splice may copy (jolt.passes prepare-node)
             ;; stamps its var with the splice's token once the root is set
             ;; (rt.ss jolt-inline-mark!, which answers the var)
@@ -1834,8 +1833,7 @@
                 ;; (define …)/(begin …), which no let may wrap: a spliced do
                 ;; re-enters here per statement, and a direct-linked def opens
                 ;; the scope around its init (emit-def-init).
-                (not (direct-link?)) (binding [*top-level-node* node]
-                                       (with-load-time-scope (fn [] (emit-top-cells node #(emit node)))))
+                (not (direct-link?)) (with-load-time-scope (fn [] (emit-top-cells node #(emit node))))
                 ;; top-level do splices: each statement/ret is itself a top-level form.
                 (= :do (:op node))
                 (str "(begin " (str/join " " (map emit-top-form (:statements node)))
@@ -1853,28 +1851,27 @@
         :else (str "(begin" freg " " scm ")"))))))
 
 
-;; A compile can start while another form is being emitted: Tier-0 tiers up a
-;; hot fn the emitter's own work called into, or code run during an emit calls
-;; eval. The emitter keeps its whole state in the thread-bound vars below, so
+;; A macro can call eval while another form is being emitted. The emitter
+;; keeps its state in the thread-bound vars below, so
 ;; such a compile used to inherit the outer form's: its hoisted constants went
 ;; into the outer form's pool (the let that binds them is the outer's, so the
 ;; inner text read an unbound _kc$<n>), its callsite rows into the outer's
 ;; table, and its lines counted from the outer's base (#2193). Each compile
 ;; entry runs under with-fresh-emit-state instead (compile-eval.ss
-;; jolt-analyze-emit-form and the tier-up), which rebinds to its root every
+;; jolt-analyze-emit-form), which rebinds to its root every
 ;; one of these the thread has bound away from it. Only a compile that starts
 ;; under emit-top-form (session/*in-emit?*) looks: reading every var costs
 ;; about 2 us, and the eval path compiles every form a program evaluates.
 (def ^:private emit-state-vars
   [#'*eval-sites?* #'*eval-site-at* #'*eval-site-used* #'*eval-site-init*
    #'jolt.backend-scheme.lambda/*step-variant*
-   #'jolt.backend-scheme.hoist/*cache-cells* #'jolt.backend-scheme.hoist/*hot-unit*
+   #'jolt.backend-scheme.hoist/*cache-cells*
    #'jolt.backend-scheme.hoist/*const-pool* #'jolt.backend-scheme.hoist/*pool-at-load?*
-   #'jolt.backend-scheme.hoist/*const-ids* #'jolt.backend-scheme.hoist/*live-const*
+   #'jolt.backend-scheme.hoist/*const-ids*
    #'jolt.backend-scheme.hoist/*load-time-pool*
    #'jolt.backend-scheme.once/*once-clears*
    #'session/*in-emit?* #'session/*unit-line-base* #'session/*in-fn?* #'session/*callsites-at-load?*
-   #'session/*site-bases* #'session/*top-level-node* #'session/*dbg-scope*
+   #'session/*site-bases* #'session/*dbg-scope*
    #'session/*dl-self* #'session/*defn-self* #'session/*recur-target*
    #'session/*sentinel-catches* #'session/*known-procs* #'session/*array-vecs*
    #'session/*self-recs* #'session/*psite-owner* #'session/*proven-recs*

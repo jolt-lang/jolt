@@ -218,9 +218,7 @@
   (let [res (thread-bindings node env fresh
                              (fn [e nm f _] (assoc e nm {:op :local :name f}))
                              (fn [e init] [(subst init e cns) nil]))]
-    ;; a spliced :loop's names are renamed: its source no longer names them
-    (-> (assoc node :bindings (nth res 1) :body (subst (get node :body) (nth res 0) cns))
-        (dissoc :src-form :reenv))))
+    (assoc node :bindings (nth res 1) :body (subst (get node :body) (nth res 0) cns))))
 
 (defn- renamed [e nm] (get (get e nm) :name))
 
@@ -307,9 +305,7 @@
         arities (mapv (fn [a] (subst-arity a env cns)) (get node :arities))
         node (assoc node :arities arities)
         node (if self (assoc node :name (renamed env self)) node)]
-    ;; a copy's binders are renamed, so its :reenv no longer describes the env
-    ;; its source analyzes in: Tier-0 leaves a spliced fn interpreted
-    (dissoc (respliced-registration node outer cns) :reenv)))
+    (respliced-registration node outer cns)))
 
 (defn- subst
   "Substitute locals in node per env (a map name -> replacement IR node), and

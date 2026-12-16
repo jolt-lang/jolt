@@ -1106,10 +1106,8 @@
              (_ #f))))))
 
 ;; (sa-frame-inspector frame) -> inspector object | #f
-;; A frame from sa-stack-walk as an inspector object, the kind
-;; sa-continuation-frames lists (messages 'length, 'ref …): the sampler reads a
-;; Tier-0 call-site frame's live site record from it. Contract: the inspector.
-;; Degradation: #f — such a frame then reads as the interpreter's own.
+;; A frame from sa-stack-walk as the same inspector object returned by
+;; sa-continuation-frames. Degradation: #f.
 (define (sa-frame-inspector frame)
   (guard (e (#t #f))
     (and (sa-introspect-enabled?) (inspect/object frame))))
@@ -1138,11 +1136,6 @@
   (let ((t (current-time 'time-thread)))
     (+ (* 1000000000 (time-second t)) (time-nanosecond t))))
 
-;; The three procedure-introspection entry points below look at the procedure
-;; a fn value RUNS (rt.ss jolt-procedure-body): a top-level fn def compiled on
-;; its first call is a stand-in until then, and looking inside it compiles it,
-;; so what they answer is what the eagerly compiled def would have answered.
-;; Called, not expanded, so rt.ss loading after this file is no matter.
 ;; (sa-procedure-info x) -> (name . ((free-name . value) ...)) | #f
 ;; A procedure's inspector name and live free-variable captures, in
 ;; registration order — what the image graph needs to serialize closures
@@ -1156,7 +1149,7 @@
 ;; see image-fnsrc-layout, which learns it per site from a probe.
 (define (sa-procedure-free-values x)
   (guard (e (#t #f))
-    (let* ((io (inspect/object (jolt-procedure-body x)))
+    (let* ((io (inspect/object x))
            (n  (io 'length)))
       (and n
            (let loop ((i 0) (acc '()))
@@ -1172,13 +1165,13 @@
 ;; it an identity for a wrapper kind (continuations.ss jolt-escape-fn?). #f
 ;; for a procedure whose code carries no name.
 (define (sa-procedure-code-name p)
-  (let ((n (#%$code-name (#%$closure-code (jolt-procedure-body p)))))
+  (let ((n (#%$code-name (#%$closure-code p))))
     (and (string? n) n)))
 
 (define (sa-procedure-info x)
   (guard (e (#t #f))
     (if (sa-introspect-enabled?)
-        (let* ((io (inspect/object (jolt-procedure-body x)))
+        (let* ((io (inspect/object x))
                (code (io 'code))
                (nm0 (and code (code 'name)))
                (nm (cond ((string? nm0) nm0)

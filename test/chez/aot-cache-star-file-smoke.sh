@@ -12,10 +12,6 @@
 # The value is the classpath name, as on the JVM (Compiler.load gets RT.load's
 # resource name): "mylib/here.clj", not the path on disk.
 
-# A miss publishes on the FIRST run here: what this checks is the artifact a
-# miss writes and the hit that follows it (loader.ss aot-two-stage? defers
-# publishing to a namespace's second miss).
-export JOLT_AOT_TWO_STAGE=0
 set -e
 
 pass=0
@@ -39,14 +35,12 @@ cat > "$tmp/proj/q.clj" <<'EOF'
 (println mylib.here/spath)
 EOF
 
-# JOLT_AOT_ASYNC=0: the miss compiles in-process, so the next run is a hit
-# rather than racing a detached worker.
 run() {
-  (cd "$tmp/proj" && JOLT_AOT_CACHE="$1" JOLT_AOT_ASYNC=0 JOLT_CACHE_DIR="$cache" \
+  (cd "$tmp/proj" && JOLT_AOT_CACHE="$1" JOLT_CACHE_DIR="$cache" \
      JOLT_QUIET=1 "$jolt" q.clj 2>&1) || true
 }
 hits() {
-  (cd "$tmp/proj" && JOLT_AOT_CACHE=1 JOLT_AOT_ASYNC=0 JOLT_CACHE_DIR="$cache" \
+  (cd "$tmp/proj" && JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$cache" \
      JOLT_QUIET=1 JOLT_DEBUG=1 "$jolt" q.clj 2>&1 >/dev/null) \
     | grep -c '\[jolt.aot\] hit mylib.here' || true
 }

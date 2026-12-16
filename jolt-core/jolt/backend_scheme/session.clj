@@ -187,19 +187,6 @@
 ;; baking this machine's paths into prelude.ss would break the byte-fixpoint
 ;; everywhere else.
 (defn source-reg? [] @(:source-reg? (cur)))
-;; Deferred compilation of top-level fn defs. Most fns a cold load compiles are
-;; never called in that run, yet each one costs Chez a full compile as it loads.
-;; With this on, a top-level def whose init is a fn literal wraps that init in
-;; (jolt-deferrable-fn MASK VFIXED INIT): an identity macro (rt.ss) wherever the
-;; text is compiled as a file, and to the runtime's in-process eval a mark that
-;; INIT may be compiled on its first call instead (rt.ss jolt-eval-top-form).
-;; On for runtime eval (compile-eval.ss). Off for the seed mint (emit-image.ss)
-;; and for `jolt build`, whose fresh unit starts with it off. See lambda.clj emit-def-fn-init.
-(defn defer-fns? [] @(:defer-fns? (cur)))
-;; The node emit-top-form is emitting, so a def can tell it is the ROOT of its
-;; top-level form — nothing lexical encloses it — rather than one nested in a
-;; let or a fn body. Only a root def's init can be deferred (defer-fns?).
-(def ^:dynamic *top-level-node* nil)
 ;; Debug locals (jolt.profile/instrument! :debug, #1464). Code compiled while it
 ;; is on keeps every fn's params and let-locals visible to its frame, so
 ;; jolt.debug/frames can read them off a throwable's captured continuation. Chez
@@ -305,8 +292,7 @@
 ;; hinted array access hands its hint to the runtime this way
 ;; (host/chez/java/array-hints.ss), which casts to it where the body uses the
 ;; array: the helpers' last argument, an inline read's jolt-fl-backing, and a
-;; hoisted backing's jolt-array-vec-of. Tier-0 spells it the same
-;; (array-hints.ss array-hint-of-akind).
+;; hoisted backing's jolt-array-vec-of.
 (def ^:private akind-elems
   {:doubles "double" :floats "float" :longs "long" :ints "int" :shorts "short"
    :bytes "byte" :chars "char" :booleans "boolean" :objects "object"})

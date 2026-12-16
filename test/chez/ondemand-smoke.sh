@@ -176,7 +176,7 @@ cat >"$proj/src/odcache.clj" <<'CLJ'
 CLJ
 case "$jolt" in /*) jolt_abs="$jolt" ;; *) jolt_abs="$root/$jolt" ;; esac
 run_cacheproj() {
-  (cd "$proj" && JOLT_NO_USER_DEPS=1 JOLT_AOT_ASYNC=0 JOLT_AOT_CACHE=1 \
+  (cd "$proj" && JOLT_NO_USER_DEPS=1 JOLT_AOT_CACHE=1 \
     JOLT_CACHE_DIR="$tmp/aot" "$jolt_abs" run -m odcache) 2>>"$tmp/cacheproj.err" | tr -d '\r'
 }
 cached_artifacts() { find "$tmp/aot" -name 'odcache*' 2>/dev/null | wc -l | tr -d ' '; }

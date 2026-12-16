@@ -53,7 +53,7 @@
                                          sym-tag-class init-jclass add-jclass
                                          binding-jlocal add-jlocal loop-body note-recur! *jmemo* jmemo
                                          host-call-arg-casts host-call-entry static-invoke host-call-target-class stamp-prim-ret
-                                         with-ret-nhint with-def-ret-nhint site-reenv with-local-info drop-shadowed with-param-kinds
+                                         with-ret-nhint drop-shadowed
                                          fi-tag-class fi-adapt-form
                                          parse-params strip-arglist-meta arglist-ret-nkind arglist-type-method? arglist-meta
                                          host-call-node
@@ -317,7 +317,6 @@
           (recur (+ i 2) (let [e (-> (add-locals env [nm])
                                      (cond-> uk (assoc-in [:dcasts nm] uk))
                                      (cond-> pk (assoc-in [:pcasts nm] pk))
-                                     (cond-> ak (assoc-in [:akinds nm] ak))
                                      (add-hint nm (or (hint-of ctx bsym) (init-proves-hint init)))
                                      (add-jclass nm (or (sym-tag-class ctx bsym) (init-jclass ctx init env)))
                                      (add-jlocal nm (binding-jlocal ctx bsym init env)))]
@@ -392,7 +391,6 @@
         env* (reduce (fn [e pr] (add-hint e (nth pr 0) (nth pr 1))) env0 (:hints pp))
         env* (reduce (fn [e pr] (add-jclass e (nth pr 0) (nth pr 1))) env* (:jclasses pp))
         env* (reduce (fn [e pr] (add-jlocal e (nth pr 0) (nth pr 1))) env* (:jlocals pp))
-        env* (with-param-kinds env* pp)
         ;; One of the two recur-target roots (the other is loop*): the body is
         ;; where a recur against THIS arity may legally sit, so it is where the
         ;; tail-position check starts.
@@ -522,8 +520,7 @@
         free-names (if (empty? (:locals env0)) [] (fn-free-names (:arities node) fn-name))
         node (assoc node
                     :src-form (if (fn-head-canonical? items) form (cons 'fn* (rest items)))
-                    :free-names free-names
-                    :reenv (site-reenv (le/site-env env0 (:deferred? env)) free-names *file* (unit-line-base)))
+                    :free-names free-names)
         node (cond-> node fn-class (assoc :class fn-class) defn-var (assoc :defn-var defn-var))
         ;; ^{:once true} on the fn* symbol, as the reference's lazy-seq writes it:
         ;; the fn runs at most once, so its captures may be let go as it runs
@@ -726,7 +723,7 @@
             node-meta (if has-doc (assoc base-meta :doc (nth items 2)) base-meta)]
         (host-intern! ctx cur nm)
         ;; a ^double/^long return hint on the name applies to all arities of the fn.
-        (let [node (def-node cur nm (with-def-ret-nhint (analyze ctx val-form (assoc env :def-name nm :def-dynamic? (boolean (get base0 :dynamic)))) (tag->nkind tag)) node-meta)
+        (let [node (def-node cur nm (with-ret-nhint (analyze ctx val-form (assoc env :def-name nm :def-dynamic? (boolean (get base0 :dynamic)))) (tag->nkind tag)) node-meta)
               me (def-meta-expr ctx node-meta env)]
           (if me (assoc node :meta-expr me) node))))))
 
@@ -862,8 +859,7 @@
     node))
 
 (defn- analyze-loop* [ctx form items env]
-  (let [env0 env
-        hm (form-sym-meta (first items))
+  (let [hm (form-sym-meta (first items))
         ;; ^:jolt/up-context: the loop stands for the form it sits in (doseq's
         ;; (do loop nil) is the reference's bare loop)
         ;; (a form the loader runs on its own, a top-level do unrolled, has no
@@ -883,9 +879,7 @@
         ;; against THIS loop may only sit in tail position of its body.
         body-node (loop-body ctx (mapv first pairs) body-env #(analyze-body ctx (drop 2 items) % :return))]
     (check-recur-tails! body-node)
-    ;; its source and env, for Tier-0 to compile it mid-run (interp.ss t0-osr)
-    {:op :loop :bindings pairs :body body-node :src-form form
-     :reenv (site-reenv (with-local-info (le/site-env env0 false) env*) nil *file* (unit-line-base))}))
+    {:op :loop :bindings pairs :body body-node}))
 
 (defn- analyze-recur [ctx form items env]
   (count-recur!)
@@ -1689,11 +1683,8 @@
 ;; The metadata is itself a form (its values may be expressions, ^{:a (f)}), so
 ;; analyze it. nil meta passes the node through. Arglist vectors never reach here —
 ;; analyze-arity reads their items directly — so a ^Type [args] hint is not wrapped.
-;; :lit-form, the literal's own form: what a constant one is keyed by when
-;; Tier-0's object is handed to its tier-up (hoist.clj *live-const*)
 (defn- with-coll-meta [ctx form env node]
-  (let [m (form-coll-meta form)
-        node (assoc node :lit-form form)]
+  (let [m (form-coll-meta form)]
     (if (nil? m)
       node
       (invoke (var-ref "clojure.core" "with-meta") [node (analyze ctx m env)]))))
@@ -1758,7 +1749,7 @@
   (cond
     ;; regex literal #"…" -> a :regex IR node (leaf). The Chez back end emits a
     ;; jolt-regex value over the vendored irregex.
-    (form-regex? form) {:op :regex :source (form-regex-source form) :lit-form form}
+    (form-regex? form) {:op :regex :source (form-regex-source form)}
     ;; #inst / #uuid literals -> :inst / :uuid IR leaves. The Chez back
     ;; end emits a runtime inst/uuid value (host/chez/java/inst-time.ss).
     (form-inst? form) {:op :inst :source (form-inst-source form)}
@@ -1827,18 +1818,6 @@
 ;; :unknown).
 (defn- jtag-node [node m]
   (if (and (map? m) (get m :tag)) (assoc node :jtag true) node))
-
-;; FORM, a fn* (or loop*) literal whose node carried REENV, analyzed again in
-;; that env with LOCALS (names) bound: how Tier-0 compiles a hot fn or loop
-;; (interp.ss t0-tierup!, t0-osr). The caller binds the line base
-;; (jolt.host/emit-line-base).
-(defn analyze-in [ctx form reenv locals]
-  (binding [*file* (::file reenv)
-            *positioned-form-box* (atom nil) *expansion-box* (atom nil)
-            *macro-run-box* (atom nil) *jmemo* (or *jmemo* (jmemo))]
-    (-> (analyze ctx form (update (dissoc reenv ::file ::line-base ::ret-nhint) :locals (fnil into #{}) locals))
-        (with-ret-nhint (::ret-nhint reenv)) ; a def's name hint (with-def-ret-nhint)
-        (assoc :fnsrc-ns (compile-ns ctx)))))
 
 (defn analyze
   ([ctx form]

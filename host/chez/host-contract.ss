@@ -335,8 +335,7 @@
   ;; a walk of the namespace, refer and clojure.core tables by string. An entry
   ;; is keyed by the symbol's pooled name cell and its ns, and holds while the
   ;; compile ns is the one it was resolved in and neither the global nor that
-  ;; ns's resolve epoch has moved (rt.ss jolt-resolve-epoch-in) -- the same
-  ;; test Tier-0 uses to trust what it compiled. Not during a mint's unwalked
+  ;; ns's resolve epoch has moved (rt.ss jolt-resolve-epoch-in). Not during a mint's unwalked
   ;; pass or a build's ordinal walk, which answer per position in the file.
   (let ((nc (symbol-t-ncell sym))
         (cns (chez-actx-cns ctx)))
@@ -668,39 +667,16 @@
         (else (loop (cdr xs) (cons (car xs) rev)))))))
 ;; The compiler's expansion: the call form's position carried onto the
 ;; expansion (hc-propagate-pos), so code a macro built names the call site.
-;; Tier-0 tier-up (interp.ss) analyzes a site's source a second time. A macro
-;; must not run again there: a second run repeats its side effects and expands
-;; under the bindings in force at tier-up, not at load (*ns*, *assert*). So
-;; while a form Tier-0 runs is analyzed, each expansion is logged (call form ->
-;; expansion, by identity); the site keeps it beside the call form it packs, and
-;; the tier-up's analysis is handed the same expansion back (replay). Both are
-;; eq-hashtables or #f.
-(define hc-expansion-log (make-thread-parameter #f))
-(define hc-expansion-replay (make-thread-parameter #f))
-;; A replay that misses runs the macro afresh, which is only the expansion the
-;; site had while no macro has been redefined since: a tier-up binds this to a
-;; procedure of the call form that refuses the compile when one has (interp.ss
-;; t0-expansion-miss). #f otherwise.
-(define hc-expansion-miss (make-thread-parameter #f))
 (define (hc-expand-1 ctx form . maybe-env)
-  (let* ((replay (hc-expansion-replay))
-         (again (and replay (hashtable-ref replay form #f))))
-    (if again
-        (car again)
-        (let* ((miss (and replay (hc-expansion-miss)))
-               (_ (when miss (miss form)))
-               (hit (and (pair? (hc-probe-expansions))
-                         (or (null? maybe-env) (eqv? 0 (jolt-count (car maybe-env))))
-                         (assq form (hc-probe-expansions))))
-               (rb (and (not hit) (hc-replay-expansions)))
-               (rhit (and rb (hc-replay-pop! rb form)))
-               (x (cond
-                    (hit (cdr hit))
-                    (rhit (vector-ref rhit 2))
-                    (else (hc-propagate-pos form (apply hc-expand-1-raw ctx form maybe-env)))))
-               (log (hc-expansion-log)))
-          (when log (hashtable-set! log form (list x)))
-          x))))
+  (let* ((hit (and (pair? (hc-probe-expansions))
+                   (or (null? maybe-env) (eqv? 0 (jolt-count (car maybe-env))))
+                   (assq form (hc-probe-expansions))))
+         (rb (and (not hit) (hc-replay-expansions)))
+         (rhit (and rb (hc-replay-pop! rb form))))
+    (cond
+      (hit (cdr hit))
+      (rhit (vector-ref rhit 2))
+      (else (hc-propagate-pos form (apply hc-expand-1-raw ctx form maybe-env))))))
 ;; What the macro itself returned. clojure.core/macroexpand-1 answers this: the
 ;; reference's hands back the expander's value untouched, so (meta
 ;; (macroexpand-1 '(when x y))) is nil there -- the position the compiler gives

@@ -35,12 +35,6 @@
 ;; The gensym counter deliberately stays shared on the unit: swap! is atomic, and one
 ;; counter per process is what keeps a registered anon-fn name globally unique.
 (def ^:dynamic *cache-cells* nil)
-;; True while compiling a unit already known to run hot: Tier-0's tier-up of a fn
-;; it has run past its threshold (compile-eval.ss ce-compile-fn-form). Such a fn
-;; is a bare top-level form, which emit-top-cells gives no cache cells -- and
-;; without them each of its protocol sites resolves on every call.
-(def ^:dynamic *hot-unit* false)
-
 (def ^:dynamic *const-pool* nil)
 ;; Whether the innermost constant pool is evaluated as the unit loads: opened
 ;; outside any fn body (a root def's pool, a top-level expression's).
@@ -173,17 +167,10 @@
 ;; stamp-site-consts) comes from the process-wide table, so every spliced copy
 ;; and the fn itself hand back one object; the hoist makes it one lookup per def
 ;; load. Unstamped, the construction is the site's own.
-;;
-;; *live-const*, when bound (a Tier-0 tier-up, compile-eval.ss ce-compile-fn-form):
-;; a fn of the node answering the text that names the object Tier-0 already made
-;; for it, or nil. The compiled code then hands back the object the interpreted
-;; site did, so a literal stays identical? across the tier-up.
-(def ^:dynamic *live-const* nil)
 (defn site-const [node s]
-  (or (when-let [live *live-const*] (live node))
-      (if-let [id (:site-id node)]
-        (str "(jolt-site-const " (chez-str-lit id) " (lambda () " s "))")
-        s)))
+  (if-let [id (:site-id node)]
+    (str "(jolt-site-const " (chez-str-lit id) " (lambda () " s "))")
+    s))
 
 (defn hoist-coll-literal [node expr]
   (if (ir/const-coll-node? node)
@@ -249,7 +236,7 @@
             []
             consts)))
 
-(defn- emit-with-scope [cells? emit-thunk wrap-body]
+(defn- emit-with-scope [cells? emit-thunk]
   (let [cells (when cells? (atom []))
         pool (atom {})
         ids (atom {})
@@ -258,9 +245,6 @@
                       *const-ids* ids
                       *pool-at-load?* (not *in-fn?*)]
               (emit-thunk))
-        raw (if wrap-body
-              (wrap-body (concat (map first (vals @pool)) (when cells @cells)) raw)
-              raw)
         ;; constants bind eagerly (value first); lazy cache cells start #f. Walked
         ;; in INSERTION order, which is topological: a constant that references an
         ;; earlier one (a hoisted collection literal over its hoisted keywords) was
@@ -276,13 +260,7 @@
               raw
               (rseq layers))
       raw)))
-(defn emit-with-cells [emit-thunk] (emit-with-scope true emit-thunk nil))
-;; emit-with-cells, with the emitted text first passed through
-;; (wrap-body NAMES TEXT): NAMES are the constants and cells the scope binds
-;; around it, so a wrapper can name what the text closes over. Called once the
-;; text is emitted, so it sees everything the emit did.
-(defn emit-with-cells-wrapping [wrap-body emit-thunk] (emit-with-scope true emit-thunk wrap-body))
-
+(defn emit-with-cells [emit-thunk] (emit-with-scope true emit-thunk))
 ;; A cache-cell scope for a top-level EXPRESSION (jolt-g3u). Without it the
 ;; collector exists only inside a def, so every var / protocol / ctor site in a
 ;; bare top-level form resolves PER ACCESS. Measured: a var-ref call at such a
@@ -334,7 +312,7 @@
 ;; not use; nothing reads the cells that is not also emitted by the same pass. A
 ;; quoted {:op :recur} still answers true, through the :quote node rather than
 ;; through :src-form — pre-existing, equally harmless, and left alone.
-(def ^:private node-payload-keys #{:src-form :free-names :live-names :reenv})
+(def ^:private node-payload-keys #{:src-form :free-names :live-names})
 
 (defn- node-tree-any?
   "Does any node in this tree satisfy pred? Walks map values and sequential
@@ -377,8 +355,8 @@
     ;; never a def: the :def cases already wrap their INIT, which is the part
     ;; that repeats. A def's remaining pieces run once.
     (or (not (var-cache?)) (= :def (:op node))) (emit-thunk)
-    (or *hot-unit* (top-form-repeats? node)) (emit-with-cells emit-thunk)
-    (top-form-has-fn? node) (emit-with-scope false emit-thunk nil)
+    (top-form-repeats? node) (emit-with-cells emit-thunk)
+    (top-form-has-fn? node) (emit-with-scope false emit-thunk)
     :else (emit-thunk)))
 
 ;; Hoist the VAR CELL a late-bound reference reads through, so the name lookup

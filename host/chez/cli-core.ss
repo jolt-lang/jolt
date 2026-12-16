@@ -444,8 +444,7 @@
   (let ((e (getenv "JOLT_PROFILE")))
     (when (and (string? e) (not (string=? e "")) (not (jolt-trace-env-off? e))
                (not (and (pair? cli-args)
-                         (member (car cli-args) '("--build-worker")))))
-
+                         (string=? (car cli-args) "--build-worker"))))
       (load-namespace "jolt.profile")
       (cond
         ((string=? e "sample") (jolt-sample-init-from-env!))

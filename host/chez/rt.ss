@@ -2740,7 +2740,7 @@
 ;; points a name at another var or a def replaces one, a protocol or a type is
 ;; defined again. The JVM expands and resolves a form once, when it compiles
 ;; it, so a later recompile from the stored source (the runtime specializer,
-;; specialize.ss spec-owner-reg; Tier-0's tier-up, interp.ss t0-tierup!) is
+;; specialize.ss spec-owner-reg) is
 ;; only faithful while this has not moved since the source was registered.
 ;;
 ;; Three counters. This one moves for what reaches every namespace: a
@@ -2751,17 +2751,8 @@
 ;; namespace: the sum of both, which, as neither ever goes down, is the same
 ;; only while neither has moved.
 ;;
-;; A macro's expander replaced moves the third, jolt-macro-epoch. It changes no
-;; name's resolution, only what a call to that macro expands to, and Tier-0
-;; keeps every expansion a site's analysis made and replays it on tier-up
-;; (host-contract.ss hc-expansion-log), so a site made before the redefinition
-;; tiers up as faithfully as one made after: jolt-resolve-epoch-in/names leaves
-;; this counter out, and a tier-up only fails when its analysis has to run a
-;; macro afresh after one was redefined (interp.ss t0-expansion-miss). Folded
-;; into the global counter, one defmacro run twice (loading core.async does it)
-;; kept every earlier fn in the process on Tier-0 for good (#2287). Readers that
-;; recompile from source without the expansions (the specializer's
-;; spec-owner-reg) still see it through jolt-resolve-epoch-in.
+;; A macro redefinition changes the expansion even when the var resolves
+;; to the same cell. Include it in the specializer's invalidation check.
 (define jolt-macro-epoch 0)
 (define jolt-resolve-epoch 0)
 (define (jolt-resolve-epoch-bump!) (set! jolt-resolve-epoch (fx+ jolt-resolve-epoch 1)))
@@ -3279,9 +3270,6 @@
 (define (def-dynvar! ns name v)
   (def-var-with-meta! ns name v
     (jolt-hash-map (keyword #f "dynamic") #t)))
-(define-syntax jolt-deferrable-fn
-  (syntax-rules () ((_ mask vfixed (name ...) body) body)))
-(define (jolt-procedure-body p) p)
 (define (jolt-eval-top-form form) (eval form (interaction-environment)))
 
 ;; Attach meta to an already-interned var (the declare/no-init emission path:
@@ -3307,7 +3295,7 @@
 ;; (mark-macro!, alter-meta! :macro, .setMacro, .bindRoot). A flip on a var that
 ;; already held a value changes what a call to it compiles to, an invoke or an
 ;; expansion, in every namespace that names it, and a site compiled before it
-;; holds the old answer: a Tier-0 tier-up or a specializer recompile from that
+;; holds the old answer: a specializer recompile from that
 ;; site's source would expand where the site called, or call where it expanded.
 ;; So such a flip moves the global resolve epoch. A defmacro's FIRST definition
 ;; flips its var right after the def binds it, before any site can have named
@@ -4199,8 +4187,7 @@
                   (sa-record-slot c 2))))))
 ;; A defn's self-call guard (calls.clj defn-self-call): its var's root, read
 ;; raw as the JVM's getRawRoot reads a var that is not dynamic, and whether a
-;; root R is the defn's own procedure F or the stand-in or Tier-0 arity wrapper
-;; around it (rt.ss jolt-make-deferred-fn), which the guard then remembers.
+;; root R is the defn's own procedure F or a wrapper around it.
 (sa-define-sourced-syntax jolt-var-root
   (syntax-rules () ((_ c) (sa-record-slot c 2))))
 (define (jolt-self-root? r f)

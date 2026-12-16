@@ -1,4 +1,4 @@
-;; ondemand.ss — the on-demand analyzer: raw Clojure forms straight to Tier-0
+;; ondemand.ss — the on-demand analyzer: raw Clojure forms straight to
 ;; closures, compiled as execution reaches them.
 ;;
 ;; Loaded on Chez immediately after host/chez/interp.ss and before
@@ -8,7 +8,7 @@
 ;; Instead of running the whole-form Clojure AOT analyzer (jolt.analyzer),
 ;; soft-type checker (jolt.passes.types/check-form), and IR passes eagerly on
 ;; every top-level form during `require`, this compiles raw Clojure forms
-;; directly in Chez Scheme to flat-frame Tier-0 closures, strictly ON DEMAND:
+;; directly in Chez Scheme to flat-frame closures, strictly ON DEMAND:
 ;;   1. `fn*` and `fn` (and top-level `defn`/`defn-`/`defmacro`) skip full body
 ;;      macroexpansion and analysis at definition time — only parameter arities
 ;;      are scanned to mint an exact-arity wrapper procedure, plus a lightweight
@@ -102,7 +102,7 @@
           (cons 'catches-created od-stat-catches-created)
           (cons 'catches-compiled od-stat-catches-compiled)
           (cons 'punts od-stat-punts)
-          (cons 'punt-reasons (t0-hashtable->alist od-stat-punt-reasons))
+          (cons 'punt-reasons (od-hashtable->alist od-stat-punt-reasons))
           (cons 'top-ms (/ od-time-top-ns 1000000.0))
           (cons 'fn-compile-ms (/ od-time-fn-compile-ns 1000000.0))
           (cons 'branch-compile-ms (/ od-time-branch-compile-ns 1000000.0)))))
@@ -219,15 +219,13 @@
                     (cons (cons star-ns-cell (intern-ns! ns)) pairs)
                     pairs))
          (run (lambda ()
-                (if (procedure? t0-ldr-build-aot-cache-param)
+                (if (procedure? od-ldr-build-aot-cache-param)
                     (parameterize ((jolt-aot-capture #f)
-                                   (jolt-aot-tier0-tee #f)
                                    (jolt-eval-site-armed #f)
                                    (jolt-check-in-build #f)
-                                   (t0-ldr-build-aot-cache-param #f))
+                                   (od-ldr-build-aot-cache-param #f))
                       (thunk))
                     (parameterize ((jolt-aot-capture #f)
-                                   (jolt-aot-tier0-tee #f)
                                    (jolt-eval-site-armed #f)
                                    (jolt-check-in-build #f))
                       (thunk))))))
@@ -313,9 +311,9 @@
 
 (define (od-mode-punt-reason)
   (cond
-    ((t0-compile-files?) 'compile-files)
-    ((t0-build-aot-cache?) 'aot-cache)
-    ((t0-gambit-target?) 'gambit)
+    ((od-compile-files?) 'compile-files)
+    ((od-build-aot-cache?) 'aot-cache)
+    ((od-gambit-target?) 'gambit)
     ((jolt-check-in-build) 'in-build)
     ((jolt-aot-capture) 'aot-capture)
     ((hc-compiler-direct-linking?) 'direct-linking)
@@ -338,7 +336,7 @@
 ;; Copy live outer slots [0..k-1] into a fresh closure capture vector.
 (define (od-copy-caps frame k)
   (if (fxzero? k)
-      t0-empty-frame
+      od-empty-frame
       (let ((c (make-vector k #!bwp))
             (n (fxmin k (vector-length frame))))
         (let loop ((i 0))
@@ -627,7 +625,7 @@
           (mutable class-token))
   (nongenerative jolt-od-lazy-fn-spec-v3))
 
-;; Report a lazy fn's class name the way interp.ss does for a Tier-0 fn, so
+;; Report the class name of a lazy fn so
 ;; (class f), (str f) and ArityException messages name it as the compiled path
 ;; would rather than as the AFunction$fn__0 stand-in.
 (define (od-lazy-fn-proc-spec p)
@@ -808,7 +806,7 @@
                          (next-slot (fx+ pbase nparams))
                          (max-box (box next-slot))
                          (body-cell (box #f))
-                         (rtarget (make-t0-recur-target pbase nparams body-cell next-slot 0))
+                         (rtarget (make-od-recur-target pbase nparams body-cell))
                          (exp-box (box '()))
                          (res
                           (call/1cc
@@ -885,30 +883,30 @@
     (if variadic?
         (case nf
           ((0) (lambda r
-                 (let ((f (t0-make-frame fs caps self-slot self-box)))
+                 (let ((f (od-make-frame fs caps self-slot self-box)))
                    (vector-set! f pb (jolt-rest-seq r))
                    (body f))))
           ((1) (lambda (a0 . r)
-                 (let ((f (t0-make-frame fs caps self-slot self-box)))
+                 (let ((f (od-make-frame fs caps self-slot self-box)))
                    (vector-set! f pb a0)
                    (vector-set! f (fx+ pb 1) (jolt-rest-seq r))
                    (body f))))
           ((2) (lambda (a0 a1 . r)
-                 (let ((f (t0-make-frame fs caps self-slot self-box)))
+                 (let ((f (od-make-frame fs caps self-slot self-box)))
                    (vector-set! f pb a0)
                    (vector-set! f (fx+ pb 1) a1)
                    (vector-set! f (fx+ pb 2) (jolt-rest-seq r))
                    (body f))))
           (else (lambda args
-                  (let ((f (t0-make-frame fs caps self-slot self-box)))
-                    (t0-fill-variadic-args! f pb nf args)
+                  (let ((f (od-make-frame fs caps self-slot self-box)))
+                    (od-fill-variadic-args! f pb nf args)
                     (body f)))))
         (let ((plain0? (and (fxzero? (vector-length caps)) (not self-slot) (fxzero? pb))))
           (case nf
             ((0) (cond
-                   ((fxzero? fs) (lambda () (body t0-empty-frame)))
+                   ((fxzero? fs) (lambda () (body od-empty-frame)))
                    (plain0? (lambda () (body (make-vector fs #!bwp))))
-                   (else (lambda () (body (t0-make-frame fs caps self-slot self-box))))))
+                   (else (lambda () (body (od-make-frame fs caps self-slot self-box))))))
             ((1) (cond
                    ((and plain0? (fx=? fs 1)) (lambda (a0) (body (vector a0))))
                    (plain0? (lambda (a0)
@@ -916,7 +914,7 @@
                                 (vector-set! f 0 a0)
                                 (body f))))
                    (else (lambda (a0)
-                           (let ((f (t0-make-frame fs caps self-slot self-box)))
+                           (let ((f (od-make-frame fs caps self-slot self-box)))
                              (vector-set! f pb a0)
                              (body f))))))
             ((2) (cond
@@ -927,7 +925,7 @@
                                 (vector-set! f 1 a1)
                                 (body f))))
                    (else (lambda (a0 a1)
-                           (let ((f (t0-make-frame fs caps self-slot self-box)))
+                           (let ((f (od-make-frame fs caps self-slot self-box)))
                              (vector-set! f pb a0)
                              (vector-set! f (fx+ pb 1) a1)
                              (body f))))))
@@ -940,7 +938,7 @@
                                 (vector-set! f 2 a2)
                                 (body f))))
                    (else (lambda (a0 a1 a2)
-                           (let ((f (t0-make-frame fs caps self-slot self-box)))
+                           (let ((f (od-make-frame fs caps self-slot self-box)))
                              (vector-set! f pb a0)
                              (vector-set! f (fx+ pb 1) a1)
                              (vector-set! f (fx+ pb 2) a2)
@@ -955,15 +953,15 @@
                                 (vector-set! f 3 a3)
                                 (body f))))
                    (else (lambda (a0 a1 a2 a3)
-                           (let ((f (t0-make-frame fs caps self-slot self-box)))
+                           (let ((f (od-make-frame fs caps self-slot self-box)))
                              (vector-set! f pb a0)
                              (vector-set! f (fx+ pb 1) a1)
                              (vector-set! f (fx+ pb 2) a2)
                              (vector-set! f (fx+ pb 3) a3)
                              (body f))))))
             (else (lambda args
-                    (let ((f (t0-make-frame fs caps self-slot self-box)))
-                      (t0-fill-args! f pb args)
+                    (let ((f (od-make-frame fs caps self-slot self-box)))
+                      (od-fill-args! f pb args)
                       (body f)))))))))
 
 ;; Invoke one (possibly not yet compiled) multi-arity clause.
@@ -974,10 +972,10 @@
          (body (vector-ref compiled 1))
          (pb (vector-ref compiled 2))
          (self-slot (vector-ref compiled 3))
-         (f (t0-make-frame fs caps self-slot self-box)))
+         (f (od-make-frame fs caps self-slot self-box)))
     (if (od-lazy-arity-variadic? arity)
-        (t0-fill-variadic-args! f pb (od-lazy-arity-n-fixed arity) args)
-        (t0-fill-args! f pb args))
+        (od-fill-variadic-args! f pb (od-lazy-arity-n-fixed arity) args)
+        (od-fill-args! f pb args))
     (body f)))
 
 ;; Instantiate one lazy fn wrapper procedure for `spec` with captured outer `caps`.
@@ -1113,7 +1111,7 @@
                                      env next-slot is-fn-macro? cctx cls)))
     (od-prescan-spec-defs! (od-cctx-actx cctx) (od-cctx-ns cctx) spec)
     (if (fxzero? next-slot)
-        (lambda (frame) (od-instantiate-lazy-fn spec t0-empty-frame))
+        (lambda (frame) (od-instantiate-lazy-fn spec od-empty-frame))
         (lambda (frame) (od-instantiate-lazy-fn spec (od-copy-caps frame next-slot))))))
 
 ;; --- definition-time def pre-scan (interns unbound vars without analyzing) --
@@ -1420,7 +1418,7 @@
     (let-values (((inits env* end-slot) (od-compile-bindings bvec cctx env next-slot max-box #t)))
       (let* ((k (vector-length inits))
              (body-cell (box #f))
-             (target (make-t0-recur-target next-slot k body-cell end-slot 0))
+             (target (make-od-recur-target next-slot k body-cell))
              (body-fn (od-compile-body (cddr items) cctx env* end-slot max-box target tail?)))
         (set-box! body-cell body-fn)
         (od-wrap-bindings next-slot inits body-fn)))))
@@ -1429,9 +1427,9 @@
   (unless recur-target (od-punt! cctx 'invalid-recur))
   (let* ((arg-forms (cdr items))
          (n (length arg-forms))
-         (base (t0-recur-target-base recur-target))
-         (body-cell (t0-recur-target-body-cell recur-target)))
-    (unless (fx=? n (t0-recur-target-arity recur-target))
+         (base (od-recur-target-base recur-target))
+         (body-cell (od-recur-target-body-cell recur-target)))
+    (unless (fx=? n (od-recur-target-arity recur-target))
       (od-punt! cctx 'invalid-recur-arity))
     (let ((avec (make-vector n)))
       (let loop ((i 0) (xs arg-forms))
@@ -1635,7 +1633,7 @@
                     body-fn)))
           (if has-fin?
               (let ((fin-fn (od-compile-body fin cctx env next-slot max-box #f #f)))
-                (t0-wrap-finally core-fn fin-fn))
+                (od-wrap-finally core-fn fin-fn))
               core-fn))
         (let* ((x (car xs))
                (xl (and (cseq? x) (not (empty-list-t? x)) (seq->list x)))
@@ -1773,7 +1771,7 @@
                                        (od-fn-class-name (od-cctx-cenv cctx) form 'def nm)))
            (_ (od-prescan-spec-defs! actx ns spec))
            (fn-fn (if (fxzero? next-slot)
-                      (lambda (frame) (od-instantiate-lazy-fn spec t0-empty-frame))
+                      (lambda (frame) (od-instantiate-lazy-fn spec od-empty-frame))
                       (lambda (frame) (od-instantiate-lazy-fn spec (od-copy-caps frame next-slot)))))
            (mfn (od-compile-meta-map base4 form cctx env next-slot max-box)))
       (lambda (frame)
@@ -1821,10 +1819,10 @@
                                       (mfn (od-compile-meta-map base5 form cctx '() 0 max-box)))
                                  (hc-intern! actx ns nm)
                                  (od-prescan-spec-defs! actx ns spec)
-                                 (let* ((f (od-instantiate-lazy-fn spec t0-empty-frame))
+                                 (let* ((f (od-instantiate-lazy-fn spec od-empty-frame))
                                         (m (if mfn
                                                (let ((fr (if (fxzero? (unbox max-box))
-                                                             t0-empty-frame
+                                                             od-empty-frame
                                                              (make-vector (unbox max-box) #!bwp))))
                                                  (mfn fr))
                                                empty-pmap)))
@@ -1868,7 +1866,7 @@
   (let* ((target-fn (od-compile target-form cctx env next-slot max-box #f #f))
          (avec (od-compile-arg-list arg-forms cctx env next-slot max-box))
          (n (vector-length avec))
-         (all-args (t0-prepend-vec target-fn avec)))
+         (all-args (od-prepend-vec target-fn avec)))
     (cond
       ((or (string=? m "isDirectory") (string=? m "listFiles"))
        (od-apply-proc
@@ -1881,8 +1879,8 @@
          (od-apply-proc (lambda (t) (jrec-field-site-ref/i fsite t m)) all-args)))
       ((fx<=? n 3)
        (let ((hsite (jolt-host-site-make))
-             (sd (t0-string-direct-proc m n))
-             (kd (t0-keyword-direct-proc m n)))
+             (sd (od-string-direct-proc m n))
+             (kd (od-keyword-direct-proc m n)))
          (od-apply-proc
            (if (or sd kd)
                (case n
@@ -2088,7 +2086,7 @@
                       (lambda (frame) p))
                     (od-punt! cctx 'macro-value)))
                ((and (string=? (var-cell-ns cell) "clojure.core")
-                     (hashtable-ref t0-core-value-tbl (var-cell-name cell) #f))
+                     (hashtable-ref od-core-value-tbl (var-cell-name cell) #f))
                 => (lambda (core-p) (lambda (frame) core-p)))
                (else
                 (lambda (frame) (var-cell-deref cell))))
@@ -2119,7 +2117,7 @@
                       (lambda (frame) p))
                     (od-punt! cctx 'macro-value)))
                ((and (string=? (var-cell-ns cell) "clojure.core")
-                     (hashtable-ref t0-core-value-tbl (var-cell-name cell) #f))
+                     (hashtable-ref od-core-value-tbl (var-cell-name cell) #f))
                 => (lambda (core-p) (lambda (frame) core-p)))
                (else
                 (lambda (frame) (var-cell-deref cell))))
@@ -2496,7 +2494,7 @@
                        (efn (od-compile (cadr items) cctx '() 0 lmax #f #f))
                        (slots (unbox lmax))
                        (thunk (if (fxzero? slots)
-                                  (lambda () (efn t0-empty-frame))
+                                  (lambda () (efn od-empty-frame))
                                   (lambda () (efn (make-vector slots #!bwp)))))
                        (vbox (box jolt-nil)))
                   (od-cctx-ltvs-set! cctx (cons (cons vbox thunk) (od-cctx-ltvs cctx)))
@@ -2616,7 +2614,7 @@
                     (cond
                       ;; 8a. clojure.core native op fast path!
                       ((and (string=? vns "clojure.core")
-                            (t0-native-op-resolve vnm nargs))
+                            (od-native-op-resolve vnm nargs))
                        => (lambda (resolved)
                             (if (eq? resolved 'cmp1)
                                 (let ((a0 (od-compile (car args) cctx env next-slot max-box #f #f)))
@@ -2629,7 +2627,7 @@
                               (and (pvec? pk) pk)))
                        => (lambda (pk)
                             (let ((avec (od-compile-arg-list args cctx env next-slot max-box)))
-                              (t0-compile-proto-invoke cell vns vnm pk avec #f #f #f #f))))
+                              (od-compile-proto-invoke cell vns vnm pk avec))))
                       ;; 8c. Ordinary var call (cached var-cell!)
                       (else
                        (od-apply-var-cell cell (od-compile-arg-list args cctx env next-slot max-box))))))
@@ -2755,7 +2753,7 @@
                   (for-each (lambda (p) (set-box! (car p) ((cdr p)))) (unbox ltvs-box))
                   (let ((slots (unbox max-box)))
                     (if (fxzero? slots)
-                        (res t0-empty-frame)
+                        (res od-empty-frame)
                         (res (make-vector slots #!bwp)))))))))))))
 
 (define (jolt-ondemand-try-eval form ns . maybe-outer)
