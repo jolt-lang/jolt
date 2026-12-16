@@ -1014,6 +1014,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that `eval` compiles under a rebound `*file*` while a file loads takes its
   `:file` from the binding.
 
+- **A BigDecimal is a Number to a primitive hint.** `((fn [^double x] x) 1.5M)`,
+  a `^double` return and, in a built program, `(* 2.0 (+ 3 x))` with a
+  BigDecimal `x` threw `ClassCastException`. They take its `doubleValue`, and a
+  `^long` return takes the `longValue` of one past the long range.
+
 ## [0.8.34] - 2026-12-06
 
 The zip filesystem, `java.util.Scanner`, `FileChannel.map` and `WatchService`
