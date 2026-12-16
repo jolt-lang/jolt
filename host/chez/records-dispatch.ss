@@ -973,6 +973,26 @@
 ;; no such method (java/enums.ss installs it): (obj method-name argc) -> proc | #f.
 (define enum-method-hook #f)
 (define (set-enum-method-hook! f) (set! enum-method-hook f))
+;; Every value is a java.lang.Object, so the methods every class inherits from
+;; it answer for a value no tier claimed, last of all: hashCode and
+;; equals by identity, toString as Class@hash, getClass. Without this a host
+;; value with no method table of its own -- a java.util.regex.Pattern -- refused
+;; (.hashCode p) with "No matching field found", and so did the str of a record
+;; holding one, whose hash asks each field for its hashCode. A value whose class
+;; overrides one of these answers through its own table before this is reached.
+(define (object-method-fallback method-name)
+  (define (miss name)
+    (lambda (o . args) (no-method-throw name o (length args))))
+  (cond ((string=? method-name "hashCode")
+         (case-lambda ((o) (->num (jolt-identity-hasheq o))) ((o . r) (apply (miss "hashCode") o r))))
+        ((string=? method-name "equals")
+         (case-lambda ((o x) (eq? o x)) ((o . r) (apply (miss "equals") o r))))
+        ((string=? method-name "toString")
+         (case-lambda ((o) (string-append (jolt-class-name o) "@" (jolt-identity-hex o)))
+                      ((o . r) (apply (miss "toString") o r))))
+        ((string=? method-name "getClass")
+         (case-lambda ((o) (jolt-class o)) ((o . r) (apply (miss "getClass") o r))))
+        (else #f)))
 (define (dispatch-miss obj method-name args)
   (let ((d (or (and enum-method-hook (enum-method-hook obj method-name (length args)))
                (and iface-default-hook (iface-default-hook obj method-name (length args))))))
@@ -985,6 +1005,8 @@
             ;; already here (lazy-shims.ss): load it and dispatch again
             ((lazy-shims-method! method-name)
              (record-method-dispatch obj method-name (apply jolt-vector args)))
+            ((and (not (jolt-nil? obj)) (object-method-fallback method-name))
+             => (lambda (m) (apply m obj args)))
             (else (no-method-throw method-name obj (length args))))))))
 
 ;; The end of the dispatch chain. A method call on nil is the JVM's

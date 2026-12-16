@@ -4192,6 +4192,32 @@
 
 (define (set-enum-method-hook! f) (set! enum-method-hook f))
 
+(define (object-method-fallback method-name)
+  (define (miss name)
+    (lambda (o . args) (no-method-throw name o (length args))))
+  (cond
+    ((string=? method-name "hashCode")
+     (case-lambda
+       ((o) (->num (jolt-identity-hasheq o)))
+       ((o . r) (apply (miss "hashCode") o r))))
+    ((string=? method-name "equals")
+     (case-lambda
+       ((o x) (eq? o x))
+       ((o . r) (apply (miss "equals") o r))))
+    ((string=? method-name "toString")
+     (case-lambda
+       ((o)
+        (string-append
+          (jolt-class-name o)
+          "@"
+          (jolt-identity-hex o)))
+       ((o . r) (apply (miss "toString") o r))))
+    ((string=? method-name "getClass")
+     (case-lambda
+       ((o) (jolt-class o))
+       ((o . r) (apply (miss "getClass") o r))))
+    (else #f)))
+
 (define (dispatch-miss obj method-name args)
   (let ((d (or (and enum-method-hook
                     (enum-method-hook obj method-name (length args)))
@@ -4208,6 +4234,9 @@
                obj
                method-name
                (apply jolt-vector args)))
+            ((and (not (jolt-nil? obj))
+                  (object-method-fallback method-name)) =>
+             (lambda (m) (apply m obj args)))
             (else (no-method-throw method-name obj (length args))))))))
 
 (define (no-method-throw method-name obj . maybe-argc)

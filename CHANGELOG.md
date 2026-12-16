@@ -488,6 +488,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`(.x r)` reads field `x` after a protocol with a method `x` is extended to
   the type**, hinted or not: an extension adds no method to the class.
 
+- **Every host object has `equals`, `hashCode` and `toString` again.** A
+  `SoftReference`, an `AtomicLong` or a `Random` refused them until a library
+  registered a class extension, so one could not be a `java.util` map's key.
+
 - **A class tag on a var or on an arglist types what it names**: `(.x v)` for
   `(def ^R v ...)`, and `(.x (f))` for `(defn f ^R [] ...)`.
 
