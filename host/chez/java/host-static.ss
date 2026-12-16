@@ -1904,11 +1904,26 @@
     (cond ((string=? name "matcher") (and (fx=? n 1) jolt-re-matcher))
           ((string=? name "pattern") (and (fx=? n 0) regex-t-source))
           (else #f))))
-;; For a pmap, dot-coll-method answers (.valAt m k) with (jolt-get m k).
-;; Cache that procedure so repeated lookups skip the argument vector and arm walk.
+;; Cache the fixed-arity collection operations used by JVM-style transform
+;; loops. These are the same operations dot-coll-method and rd-iterator-method
+;; call. A different receiver (including a custom iterator or collection) is
+;; resolved separately by the site's record-type guard.
 (register-record-method-resolver! (record-type-descriptor pmap)
   (lambda (name n)
-    (and (fx=? n 1) (string=? name "valAt") jolt-get)))
+    (cond ((string=? name "valAt") (and (or (fx=? n 1) (fx=? n 2)) jolt-get))
+          ((string=? name "assoc") (and (fx=? n 2) jolt-assoc3))
+          (else #f))))
+(register-record-method-resolver! (record-type-descriptor pvec)
+  (lambda (name n)
+    (cond ((string=? name "iterator") (and (fx=? n 0) rd-collection-iterator))
+          ((string=? name "cons") (and (fx=? n 1) jolt-conj2))
+          (else #f))))
+(register-record-method-resolver! (record-type-descriptor jiterator)
+  (lambda (name n)
+    (and (fx=? n 0)
+         (cond ((string=? name "hasNext") rd-iterator-has-next?)
+               ((string=? name "next") rd-iterator-next)
+               (else #f)))))
 ;; Keyword and Symbol compareTo, which comparators written for the JVM call
 ;; under a ^Comparable hint: the site keeps rd-own-kind-compare instead of
 ;; walking every arm to record-method-dispatch-base on each call. No arm ahead of
