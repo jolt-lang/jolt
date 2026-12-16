@@ -192,18 +192,23 @@
 ;; or a splitter cuts. Measured on Chez 10.4.1 / x86_64, 2048 chars out of 4300:
 ;; `substring` 4.27us, `(make-string n)` + `string-copy!` 1.17us — and the
 ;; make-string alone is 1.29us of that, so the copy itself is free and what the
-;; primitive spends is the per-character loop. Out-of-range falls through to
-;; `substring` so the range error stays the one host-faults.ss classifies. The
-;; copy goes through the adapter's sa-string-copy-range! rather than a raw
-;; string-copy!: this file is shared with the Gambit host, whose R7RS
-;; string-copy! takes the same five arguments in the opposite direction.
-(define (jolt-substr s start end)
+;; primitive spends is the per-character loop. The adapter handles the
+;; different argument order of string-copy! on Chez and Gambit. Callers
+;; supply their existing range-error path.
+(define (copy-substring s start end on-invalid)
   (if (and (fixnum? start) (fixnum? end)
            (fx>=? start 0) (fx<=? start end) (fx<=? end (string-length s)))
       (let ((d (make-string (fx- end start))))
         (sa-string-copy-range! d 0 s start end)
         d)
-      (begin (index-int-check! start) (index-int-check! end) (substring s start end))))
+      (on-invalid s start end)))
+
+(define (jolt-substr s start end)
+  (copy-substring s start end
+    (lambda (s start end)
+      (index-int-check! start)
+      (index-int-check! end)
+      (substring s start end))))
 
 ;; clojure.string/escape. Invoke cmap once per character, but keep each run
 ;; of unchanged text as one piece. Joining the raw replacements with str's

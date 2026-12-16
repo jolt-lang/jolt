@@ -33,8 +33,9 @@
 ;; amortized O(1) instead of copying the whole text per read.
 ;;
 ;; toString hands out a fresh string, so no String a caller holds ever aliases the
-;; buffer, and it is cached until the next write clears it. Pending pieces are
-;; strings jolt treats as immutable; nothing here writes to one.
+;; buffer, and it is cached until the next write clears it. A range appended to
+;; an empty builder can fill that cache with the fresh copy made by append.
+;; Pending pieces are strings jolt treats as immutable; nothing here writes to one.
 ;;
 ;; A StringBuilder is unsynchronized, as on the JDK, which makes no promise to
 ;; threads that race one (its own can lose a racing append outright). A
@@ -249,7 +250,9 @@
 (define (append-text x rest)
   (if (null? rest)
       (if (jsurr? x) x (render-piece x))   ; a unit, for the sink to pair
-      (substring (render-piece x) (jnum->exact (car rest)) (jnum->exact (cadr rest)))))
+      (copy-substring (render-piece x)
+                      (jnum->exact (car rest)) (jnum->exact (cadr rest))
+                      substring)))
 
 ;; The bounds every (offset, len) region shares, reported the way the JVM reports
 ;; them: the half-open range that was asked for, against the length there was.
@@ -285,6 +288,14 @@
   (if (char-array-arg? x)
       (char-array-chunk x (jnum->exact a) (jnum->exact b) who)
       (append-text x (list a b))))
+
+;; Ranged append owns its piece. When it is the whole builder, toString can
+;; hand out that copy without allocating and copying the same range again.
+(define (%sb-append-range! st piece)
+  (let ((empty? (fx=? (vector-ref st 1) 0)))
+    (%sb-push! st piece)
+    (when (and empty? (fx>? (vector-ref st 1) 0))
+      (vector-set! st 3 piece))))
 
 ;; The JDK's checks, with its messages: an index is checkIndex's, a span is
 ;; checkRangeSIOOBE's (jvm-range-check above), and an insert offset reports the
@@ -342,7 +353,7 @@
               ((self x) (let ((p (sb-piece x))) (guard (st self) (%sb-append! st p))) self)
               ((self x a b)
                (let ((p (sb-piece-range x a b (quote IndexOutOfBoundsException))))
-                 (guard (st self) (%sb-append! st p)))
+                 (guard (st self) (%sb-append-range! st p)))
                self)))
       (cons "appendCodePoint"
             (lambda (self cp)
