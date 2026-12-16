@@ -217,8 +217,12 @@
                         ((jrec*? r) (if (fx< i (vector-length (jrec*-vals r)))
                                         (vector-ref (jrec*-vals r) i) (jolt-get r k)))
                         (else (jolt-get r k))))
+               ;; jrec? proves the descriptor slot, and a record's descriptor is
+               ;; always a jrdesc, so both are read in place: through the jrdesc-nfields
+               ;; call every (:f r) cost a frame and 60 instructions (binary-trees 1.2x)
                '(define (jrec-field-at r i k)
-                  (if (and (jrec? r) (fixnum? i) (fx<? -1 i (jrdesc-nfields (jrec-desc r))))
+                  (if (and (jrec? r) (fixnum? i)
+                           (fx<? -1 i (vector-length (sa-record-slot (sa-record-slot r 0) 1))))
                       (sa-record-slot r (fx+ 4 i))
                       (jolt-get r k)))))
           (define ctor-vec-def
