@@ -3778,7 +3778,6 @@
 ;; tags-fn returns the list of class/interface names the value satisfies (its own
 ;; plus supertypes), which value-host-tags (records.ss) feeds to protocol dispatch.
 ;; Without this, (class x) is :object and (extend-protocol P TheClass …) never fires.
-(define jt-user-value-tags-arms '())
 (let ((prev value-host-tags))
   (set! value-host-tags
     (lambda (obj)

@@ -178,7 +178,6 @@
 ;; (class x)/(type x) and protocol dispatch for a library's own values, the same
 ;; contract as Chez's host-static-classes.ss: class-fn names the class, tags-fn
 ;; lists the class/interface names value-host-tags feeds protocol dispatch.
-(define jt-user-value-tags-arms '())
 (let ((prev value-host-tags))
   (set! value-host-tags
     (lambda (obj)

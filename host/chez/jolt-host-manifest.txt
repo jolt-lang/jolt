@@ -371,6 +371,7 @@ tierup-count
 timer-at!
 timer-cancel!
 transient-associative?
+transient-map-find-fast?
 try-set-difference
 type-satisfies?
 tz-backend

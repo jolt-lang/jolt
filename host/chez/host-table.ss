@@ -110,6 +110,14 @@
 ;; map-entry constructor: a 2-elem entry-flagged pvec (map-entry? true, vector?
 ;; false), so sorted-map seq/first produce real map entries that key/val accept.
 (def-var! "jolt.host" "map-entry" make-map-entry)
+;; Native transient maps already qualify for find. Skip the Map check only
+;; when neither library seam can run a live predicate during that check.
+(def-var! "jolt.host" "transient-map-find-fast?"
+  (lambda (m)
+    (and (jolt-transient? m)
+         (eq? (jolt-transient-kind m) 'map)
+         (user-instance-checks-empty?)
+         (null? jt-user-value-tags-arms))))
 ;; O(log n) RRB concat / slice over pvec (collections.ss). The stdlib
 ;; clojure.core.rrb-vector ns is a thin Clojure layer over these two.
 (def-var! "jolt.host" "catvec" pvec-catvec)
