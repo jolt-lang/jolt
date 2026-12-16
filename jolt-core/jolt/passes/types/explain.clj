@@ -58,6 +58,7 @@
      :param-converged? (:param-converged? last)
      :ft-stable? (:ft-stable? last)
      :ptypes (:ptypes last)
+     :rets (:rets last)
      :field-types (:field-types last)
      :params (report-params (:spec last))
      :record-shapes (report-shapes last constructor-sites)

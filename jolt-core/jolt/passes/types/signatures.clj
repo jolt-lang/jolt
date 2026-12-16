@@ -177,8 +177,8 @@
               m))
           {} memo))
 
-(defn- var-signature [k spec ptypes rets shapes]
-  (let [ps (get (get spec k) :params)
+(defn- var-signature [k params ptypes rets shapes]
+  (let [ps (get params k)
         pts (get ptypes k)
         pout (mapv (fn [i] (signature-param-type (get pts i nil) shapes))
                    (range (count ps)))
@@ -199,18 +199,19 @@
   (let [last @(:wp-last unit)]
     (if (or (nil? last) (not (:sound? last)))
       {:version 1 :vars (sorted-map)}
-      (let [shapes (or (get @(:config unit) :record-shapes) {})
-            spec (or (:spec last) {})
+      (let [shapes (or (:record-shapes last) (get @(:config unit) :record-shapes) {})
+            params (or (:params last)
+                       (reduce-kv (fn [m k s] (assoc m k (:params s))) {} (:spec last)))
             ptypes (or (:ptypes last) {})
             rets (if (contains? last :rets) (:rets last) (memo-rets (or (:memo last) [])))
             rets (or rets {})]
         {:version 1
          :vars
          (reduce (fn [out k]
-                   (if-let [[fqn v] (var-signature k spec ptypes rets shapes)]
+                   (if-let [[fqn v] (var-signature k params ptypes rets shapes)]
                      (assoc out fqn v)
                      out))
-                 (sorted-map) (sort (keys spec)))}))))
+                 (sorted-map) (sort (keys params)))}))))
 
 (defn wp-signatures-edn
   "The canonical wp-signatures map as an EDN string."

@@ -1345,7 +1345,7 @@
         (when (and (not (jolt-truthy? res))
                    (equal? (getenv "JOLT_WP_REQUIRE_CONVERGENCE") "1"))
           (error 'jolt-build "whole-program inference did not converge"))
-        res)))
+        res))
     ;; contagion clone-site pre-pass: an impl worth a specialized clone is one that is
     ;; BOTH contagion-eligible (:num field beside a proven :double) AND reached by a
     ;; devirtualized call site. Run per-ns after wp-infer! (rich field types must be
