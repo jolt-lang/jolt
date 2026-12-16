@@ -771,7 +771,7 @@
 (define (jx-entry-kv e)
   (or (jolt-host-entry e)
       (and (jolt-map-entry? e) (cons (jolt-nth e 0) (jolt-nth e 1)))
-      (throw-jvm 'ClassCastException (string-append "class " (jolt-class-name e) " cannot be cast to class java.util.Map$Entry"))))
+      (throw-jvm 'ClassCastException (string-append "class " (jolt-class-label e) " cannot be cast to class java.util.Map$Entry"))))
 (define (jx-map-of args)
   (unless (even? (length args))
     (throw-jvm 'IllegalArgumentException "Map.of takes key, value pairs"))

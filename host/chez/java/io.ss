@@ -2155,7 +2155,7 @@
       (let* ((base (cond ((url-jhost? context) (url-spec context))
                          ((embedded-res? context) (embedded-res-url context))
                          (else (throw-jvm 'ClassCastException
-                                          (string-append "class " (jolt-class-name context)
+                                          (string-append "class " (jolt-class-label context)
                                                          " cannot be cast to class java.net.URL")))))
              (hash (url-char-index spec #\# 0))
              (ref (and hash (substring spec (+ hash 1) (string-length spec))))

@@ -383,7 +383,7 @@
                        "Cannot invoke \"java.lang.Number.intValue()\" because \"n\" is null")))
         (else
          (jolt-throw (jolt-host-throwable "java.lang.ClassCastException"
-                       (string-append "class " (guard (e (#t "?")) (jolt-class-name r))
+                       (string-append "class " (guard (e (#t "?")) (jolt-class-label r))
                                       " cannot be cast to class java.lang.Number"))))))
 ;; A comparator as a 3-way procedure, with AFunction.compare's reading of its
 ;; answer: a boolean is a less-than predicate (true is -1, else ask the other

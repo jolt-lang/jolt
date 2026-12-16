@@ -62,7 +62,7 @@
                      (vector-set! v i (cast (ja-ref x i))))))
                 (else
                  (throw-jvm 'ClassCastException
-                            (string-append "class " (jolt-class-name x) " cannot be cast to class "
+                            (string-append "class " (jolt-class-label x) " cannot be cast to class "
                                            (if (eq? kind 'long) "[J" "[I")))))))
       (make-jhost (atomic-array-tag kind) (vector v (make-mutex) kind)))))
 

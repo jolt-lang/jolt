@@ -1350,7 +1350,7 @@
                             " found for class: "
                             (if (jolt-nil? obj)
                                 "nil"
-                                (let ((n (guard (e (#t #f)) (jolt-class-name obj))))
+                                (let ((n (guard (e (#t #f)) (jolt-class-label obj))))
                                   (if (string? n) n "?"))))))
 
 ;; protocol-resolve's walk over a plain value's host tags, memoized per

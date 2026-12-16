@@ -48,6 +48,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `checkValidValue` and `checkValidIntValue`. `Instant/MIN` and `Instant/MAX`
   are the JDK's.
 - `SimpleDateFormat` formats milliseconds (`S`).
+- A deftype or record from a hyphenated namespace prints its class as the JVM
+  does, `my_ns.core.T`, in `str`, `pr`, `.toString` and error messages. They
+  said `my-ns.core.T`, though `(.getName (class x))` was right.
+- `(class (Clock/systemUTC))` is `java.time.Clock$SystemClock`, and the fixed,
+  offset and tick clocks have their classes too. All four answered
+  `java.time.Clock`. `Clock` is an `InstantSource`.
 
 ## [0.8.35] - 2026-12-16
 

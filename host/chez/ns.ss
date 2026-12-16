@@ -536,7 +536,7 @@
         (else
          (jolt-throw (jolt-host-throwable
                       "java.lang.ClassCastException"
-                      (string-append "class " (jolt-class-name d)
+                      (string-append "class " (jolt-class-label d)
                                      " cannot be cast to class clojure.lang.Symbol"))))))
 
 ;; --- namespaces whose code loads on demand (#2196) --------------------------

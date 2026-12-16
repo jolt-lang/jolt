@@ -71,7 +71,7 @@
            (unless (jolt-map? m)
              (jolt-throw (jolt-host-throwable
                           "java.lang.ClassCastException"
-                          (string-append "class " (jolt-class-name m)
+                          (string-append "class " (jolt-class-label m)
                                          " cannot be cast to class clojure.lang.IPersistentMap"))))
            (meta-table-set! a m))
          a))
@@ -103,7 +103,7 @@
           (if (jrec? a)
               (jrec-abstract-method-error a method)
               (jolt-throw (jolt-host-throwable "java.lang.AbstractMethodError"
-                            (string-append "Method " (jolt-class-name a) "/" method "() is abstract")))))
+                            (string-append "Method " (jolt-class-label a) "/" method "() is abstract")))))
       (jolt-cast-throw a iface)))
 ;; (.compareAndSet a o n) is a boolean method: an impl answering anything else is
 ;; the JVM's failed cast of its return value.

@@ -116,11 +116,16 @@
    :jolt.time/dt-formatter "java.time.format.DateTimeFormatter"
    :jolt.time/locale "java.util.Locale" :jolt.time/format-style "java.time.format.FormatStyle"
    :jolt.time/dtf-builder "java.time.format.DateTimeFormatterBuilder"
-   :jolt.time/clock "java.time.Clock"})
+   ;; each kind of Clock is a class of its own, a private one nested in Clock
+   :jolt.time/clock (fn [c]
+                      (case (host/ref-get c :kind)
+                        :system "java.time.Clock$SystemClock" :fixed "java.time.Clock$FixedClock"
+                        :offset "java.time.Clock$OffsetClock" :tick "java.time.Clock$TickClock"
+                        "java.time.Clock"))})
 
 (defn- class-name-of [x]
-  (let [c (:class (spec-of x))]
-    (cond (fn? c) (c x) c c :else (get type->class (type-of x) "java.lang.Object"))))
+  (let [c (or (:class (spec-of x)) (get type->class (type-of x) "java.lang.Object"))]
+    (if (fn? c) (c x) c)))
 
 (defn- install-seams! []
   (__register-eq!

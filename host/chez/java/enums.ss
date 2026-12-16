@@ -64,7 +64,7 @@
   (cond ((jolt-nil? nm) (throw-jvm 'NullPointerException "Name is null"))
         ((not (string? nm))
          (throw-jvm 'ClassCastException
-                    (string-append "class " (jolt-class-name nm)
+                    (string-append "class " (jolt-class-label nm)
                                    " cannot be cast to class java.lang.String")))
         ((hashtable-ref (enum-info-by-name info) nm #f))
         (else (throw-jvm 'IllegalArgumentException
@@ -86,7 +86,7 @@
 (define (enum-self-info self)
   (or (enum-of self)
       (throw-jvm 'IllegalArgumentException
-                 (string-append "not an enum constant: " (jolt-class-name self)))))
+                 (string-append "not an enum constant: " (jolt-class-label self)))))
 (define enum-instance-methods
   (list (cons "name" (lambda (self) (enum-entry-name (enum-self-info self))))
         (cons "ordinal" (lambda (self) (cdr (enum-self-info self))))
