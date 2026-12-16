@@ -432,6 +432,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   shutdown hook; nothing ran. `Thread.run` also accepts a target that is a
   `Runnable` but not a fn (a `reify`, a `FutureTask`).
 
+- **`ProcessHandle` identity.** Two handles on one pid are `=`, hash alike and
+  compare 0, and `.destroy` on the current process's own handle throws
+  `IllegalStateException` instead of killing the program. `Process` has `info`
+  and `supportsNormalTermination`.
 
 - **Refs are `Comparable` and callable.** `compare`, `sort`, sorted collections
   and `.compareTo` order refs by creation; they threw
