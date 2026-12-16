@@ -1369,15 +1369,19 @@
         protos (remove nil? (map first groups))
         specs (mapcat rest groups)
         methods (merge-method-specs cls specs)
-        order (distinct (map (fn [x] (name (first x))) specs))]
-    ;; the site's layout is built as its code LOADS, the JVM's compile of the
-    ;; reify class: a protocol redefined after that is not the one the site
-    ;; implements (records-dispatch.ss reify-site-shape)
-    `(make-reified-at
-       (jolt.host/load-time-value (jolt.host/reify-site-shape [[~@order] [~@(map checked-protocol-key protos)] ~cls]))
-       ~@(map (fn [k] `(fn ~@(map (fn [x] `(~(vary-meta (nth x 1) assoc :jolt/type-method true :jolt/objx cls) ~@(method-recur-body (nth x 1) (body-sym-names (drop 2 x)) (drop 2 x))))
-                                  (get methods k))))
-              order))))
+        order (distinct (map (fn [x] (name (first x))) specs))
+        ;; The layout is built when the code loads, before a protocol it
+        ;; implements can be redefined (records-dispatch.ss reify-site-shape).
+        instance `(make-reified-at
+                    (jolt.host/load-time-value (jolt.host/reify-site-shape [[~@order] [~@(map checked-protocol-key protos)] ~cls]))
+                    ~@(map (fn [k] `(fn ~@(map (fn [x] `(~(vary-meta (nth x 1) assoc :jolt/type-method true :jolt/objx cls) ~@(method-recur-body (nth x 1) (body-sym-names (drop 2 x)) (drop 2 x))))
+                                               (get methods k))))
+                           order))]
+    ;; The JVM drops source positions and evaluates the remaining metadata
+    ;; values in the enclosing scope when the instance is constructed.
+    (if-let [m (not-empty (dissoc (meta &form) :line :column :file))]
+      `(with-meta ~instance ~m)
+      instance)))
 
 (defmacro defrecord [name-sym fields & body]
   (let [tn (name name-sym)
