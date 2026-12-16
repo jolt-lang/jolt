@@ -6,9 +6,8 @@
   ;; where C is Exception or a catch-all Throwable/Object and `e` is unused in
   ;; HANDLER. Keeps `jolt-guard-body` intact so dynamic throws from callees,
   ;; lazy seqs, deftype methods, IIFEs, and non-throwable broad catches behave
-  ;; identically, while lowering lexical `(throw S)` inside BODY to a direct
-  ;; one-shot `call/1cc` escape `(_gk$ jolt-lex-bt)`, bypassing `jolt-throw`'s
-  ;; multi-shot `call/cc` backtrace capture.
+  ;; identically. A lexical `(throw S)` at the result of BODY returns the private
+  ;; marker directly. At other sites it takes a one-shot `call/1cc` escape.
   ;;
   ;; HANDLER is emitted once as a local thunk so nested tries stay O(N) in size.
   (:require [jolt.host :refer [var-dynamic?]]
@@ -245,6 +244,20 @@
 ;; ---------------------------------------------------------------------------
 ;; Deduplicated Path C sentinel-try emission
 
+;; A marker can travel only along the result of the guarded expression, never
+;; into a test, an initializer, a call or a discarded statement. A nested
+;; sentinel try forwards this position to its handler, which runs outside its
+;; own guard. Its body gets a fresh result position for its own sentinel.
+(defn- mark-sentinel-result [node]
+  (case (:op node)
+    :if (-> node
+            (update :then mark-sentinel-result)
+            (update :else mark-sentinel-result))
+    :do (update node :ret mark-sentinel-result)
+    :let (update node :body mark-sentinel-result)
+    (:try :throw) (assoc node :sentinel-result? true)
+    node))
+
 (defn- emit-catch-thunk-body
   [emit {:keys [evar user-e class-test class-else ident-test ident-else]} thunk-lbl]
   (let [ident-t (binding [*tail?* false] (emit ident-test))
@@ -283,14 +296,14 @@
         sh        (fresh-label "_sh$")
         k         (fresh-label "_gk$")
         gr        (fresh-label "_gr$")
-        h-str     (emit handler)
+        h-str     (emit (if (:sentinel-result? node) (mark-sentinel-result handler) handler))
         full-h    (emit-sentinel-full-handler emit node sc-match
                                               {:thunk-lbl sh :raw raw :cl cl :chez-slot chez-slot})
         fast-h    (str "(begin "
                        (if chez-slot (str "(set-virtual-register! 2 " chez-slot ") ") "")
                        "(jolt-catch-complete!) (" sh "))")
         b-str     (binding [*sentinel-catches* {sentinel-key {:k k :catch-class catch-class}}]
-                    (emit-try-body emit node))]
+                    (emit-try-body emit (update node :body mark-sentinel-result)))]
     (str "(let ((" sh " " (emit-named-thunk h-str) ")) "
          "(let ((" gr " " (with-site node (str "(call/1cc (lambda (" k ") (jolt-guard-body " k " " b-str ")))")) ")) "
          "(if (eq? " gr " jolt-lex-bt) " fast-h
@@ -410,8 +423,8 @@
                                           (get *sentinel-catches* (sentinel-key-of (:expr node))))]
     (let [sv   (fresh-label "_sv$")
           e    (binding [*tail?* false] (emit (:expr node)))
-          jump (str "(" k " jolt-lex-bt)")
+          miss (if (:sentinel-result? node) "jolt-lex-bt" (str "(" k " jolt-lex-bt)"))
           fall (plain-call "jolt-throw" [sv])]
       (if (nil? catch-class)
-        (str "(let ((" sv " " e ")) (if (eq? " sv " jolt-nil) " fall " " jump "))")
-        (str "(let ((" sv " " e ")) (if (jolt-sentinel-exception? " sv ") " jump " " fall "))")))))
+        (str "(let ((" sv " " e ")) (if (eq? " sv " jolt-nil) " fall " " miss "))")
+        (str "(let ((" sv " " e ")) (if (jolt-sentinel-exception? " sv ") " miss " " fall "))")))))
