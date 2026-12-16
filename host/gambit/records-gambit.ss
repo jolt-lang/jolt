@@ -4193,29 +4193,26 @@
 (define (set-enum-method-hook! f) (set! enum-method-hook f))
 
 (define (object-method-fallback method-name)
-  (define (miss name)
-    (lambda (o . args) (no-method-throw name o (length args))))
+  (define (of-arity argc f)
+    (lambda (o . args)
+      (if (fx=? (length args) argc)
+          (apply f o args)
+          (no-method-throw method-name o (length args)))))
   (cond
     ((string=? method-name "hashCode")
-     (case-lambda
-       ((o) (->num (jolt-identity-hasheq o)))
-       ((o . r) (apply (miss "hashCode") o r))))
+     (of-arity 0 (lambda (o) (->num (jolt-identity-hasheq o)))))
     ((string=? method-name "equals")
-     (case-lambda
-       ((o x) (eq? o x))
-       ((o . r) (apply (miss "equals") o r))))
+     (of-arity 1 (lambda (o x) (eq? o x))))
     ((string=? method-name "toString")
-     (case-lambda
-       ((o)
-        (string-append
-          (jolt-class-name o)
-          "@"
-          (jolt-identity-hex o)))
-       ((o . r) (apply (miss "toString") o r))))
+     (of-arity
+       0
+       (lambda (o)
+         (string-append
+           (jolt-class-name o)
+           "@"
+           (jolt-identity-hex o)))))
     ((string=? method-name "getClass")
-     (case-lambda
-       ((o) (jolt-class o))
-       ((o . r) (apply (miss "getClass") o r))))
+     (of-arity 0 (lambda (o) (jolt-class o))))
     (else #f)))
 
 (define (dispatch-miss obj method-name args)
