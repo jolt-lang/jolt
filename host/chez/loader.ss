@@ -876,10 +876,9 @@
                             (loop j (fx+ ord 1) v (if w (ce-advance src i j (car pos) (cdr pos)) pos)))))))))))))))))))
 
 ;; --- AOT / compile cache for required namespaces ----------------------------
-;; A disk-backed namespace is recompiled from source on EVERY run (load-jolt-file
-;; → analyze+emit+eval per form). This cache fasls the emitted Scheme on the first
-;; load of a namespace and `load`s the .so on subsequent loads, recovering most of
-;; that per-run compile cost. The cache FILENAME embeds a content hash of the
+;; A cacheable namespace compiles one form at a time on first load. A
+;; subsequent load checks the stored length before replaying the compiled
+;; forms. The cache filename embeds a content hash of the
 ;; source, so any edit (same path, different bytes) misses automatically — no
 ;; mtime tracking needed. Gated by JOLT_AOT_CACHE; OFF for install-owned source
 ;; (embedded in the binary) and bypassed on :reload / :reload-all (live editing).
@@ -1914,8 +1913,8 @@
     ;; tolerate the benign race (created concurrently); re-raise a real failure.
     (guard (e (#t (unless (file-exists? dir) (raise e))))
       (mkdir dir))))
-;; A fasl truncated at a form boundary loads successfully. Require the
-;; final marker for this namespace, even when a nested require set its own.
+;; Require the final marker for this namespace, even when a nested require
+;; set its own. The private loader also uses this check for plain fasls.
 (define aot-complete-tbl (make-hashtable string-hash string=?))
 (define (aot-mark-complete! name)
   (jolt-with-mutex ldr-tbl-mu (hashtable-set! aot-complete-tbl name #t)))
@@ -2123,12 +2122,20 @@
     (guard (e (else
                 (guard (_ (else #f)) (delete-file tmp #f))
                 (aot-info (string-append "could not cache " name (ldr-condition-suffix e)))))
-      (let ((out (open-file-output-port tmp (file-options no-fail))))
+      (let ((out (open-file-output-port tmp (file-options no-fail)))
+            (size (make-bytevector 8)))
         (guard (e (else (close-port out) (raise e)))
+          ;; Backpatch the length before the rename. A truncated fasl can
+          ;; still run a prefix of the file, including irreversible effects.
+          (put-bytevector out #vu8(74 79 76 84)) ; JOLT
+          (put-bytevector out size)
           (put-bytevector out captured)
           (compile-to-port
             (list (list 'aot-replay-def-ordinals! (list 'quote (reverse (vector-ref stamps 1))))
-                  (list 'aot-mark-complete! name)) out))
+                  (list 'aot-mark-complete! name)) out)
+          (bytevector-u64-set! size 0 (port-position out) (endianness little))
+          (set-port-position! out 4)
+          (put-bytevector out size))
         (close-port out))
       (rename-replace! tmp so))))
 ;; Evaluate a namespace's top-level forms from COMPILED code — an embedded fasl,
@@ -2175,13 +2182,6 @@
                (and (string? m) m)))))
     (if m (string-append " (" m ")") "")))
 
-;; A garbled .so makes `load` throw; one cut at a form boundary loads fine and
-;; just stops early, which the completion marker catches instead. Either way:
-;; delete the bad files and recompile from source. Recompiling after a partial
-;; load is safe — the prefix's defs are idempotent (def-var! replaces roots, a
-;; require dedups) and the fresh full load re-runs them; install-owned
-;; namespaces, whose defs DO get set!-overridden after load, never take this
-;; path at all. Non-fatal — a repeated failure just misses every run.
 ;; The file a cached artifact is being loaded for, while it loads.
 (define aot-loading-file (make-parameter #f))
 ;; Replay the first-def stamps a source load of the artifact's file made (rt.ss
@@ -2240,13 +2240,27 @@
     (jolt-current-source
       (jolt-hash-map hc-kw-file (aot-loading-file) hc-kw-line (or base 1) hc-kw-column col))))
 
+;; Check the length on the same open file we load, even if another process
+;; replaces the path. A short file never runs, leaving the completion marker
+;; unset so the usual recovery path recompiles it once.
 (define (aot-load-compiled file so)
+  (let ((in (open-file-input-port so)))
+    (dynamic-wind
+      (lambda () #f)
+      (lambda ()
+        (unless (equal? (get-bytevector-n in 4) #vu8(74 79 76 84))
+          (error 'jolt "invalid namespace cache header" so))
+        (when (= (port-length in) (bytevector-u64-ref (get-bytevector-n in 8) 0 (endianness little)))
+          (aot-replay-forms file in)))
+      (lambda () (close-port in)))))
+
+(define (aot-replay-forms file in)
   (parameterize ((aot-loading-file file) (jolt-current-source #f))
     ;; A primitive can raise a native condition, just as the fasl reader
     ;; can. Only faults inside a running form belong to its source site.
     (ce-run-sited/when
       (lambda (raw) (and (jolt-current-source) (ce-wraps? raw)))
-      (lambda () (parameterize ((jolt-eval-site-armed #f)) (load so)))
+      (lambda () (parameterize ((jolt-eval-site-armed #f)) (load-compiled-from-port in)))
       (lambda (raw)
         (let ((pos (jolt-current-source)))
           (if (pmap? pos)

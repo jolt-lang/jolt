@@ -232,8 +232,8 @@ fi
 # whatever Chez happens to be on PATH, independent of the one the rest of this
 # gate actually built with.
 chez_bin="${JOLT_CHEZ:-$(command -v chez || command -v scheme || command -v chezscheme)}"
-# Each compile-to-port chunk starts with a fasl header. Drop just the last
-# chunk (ordinals and completion marker) leaving a valid prefix.
+# After the 12-byte cache header, each compile-to-port chunk starts with
+# a fasl header. Drop the last chunk, leaving a valid prefix.
 cut_marker() {
   python3 - "$1" <<'CUT'
 from pathlib import Path
@@ -241,8 +241,9 @@ import sys
 
 path = Path(sys.argv[1])
 data = path.read_bytes()
-end = data.rfind(data[:12])
-assert end > 0, "missing final fasl chunk"
+assert data.startswith(b"JOLT")
+end = data.rfind(data[12:24])
+assert end > 12, "missing final fasl chunk"
 path.write_bytes(data[:end])
 CUT
 }
@@ -627,12 +628,10 @@ else
 fi
 
 # --- (u) a fasl cut at a form boundary is detected, not served ----------------
-# `load` of a .so truncated exactly at a compiled-form boundary SUCCEEDS — a
-# Chez fasl is a sequence of objects — so the raise-based guard in (j) never
-# fires and a partial namespace would be served on every run while a plain
-# source load works. Remove the completion marker at the last chunk boundary.
+# A valid prefix of a fasl can execute without raising. Recovery must
+# detect the truncation before even the first initializer runs.
 u="$tmp/u"; mkdir -p "$u/src/ulib"
-printf '(ns ulib.core)\n(defn answer [] 42)\n' > "$u/src/ulib/core.clj"
+printf '(ns ulib.core)\n(println :ulib-init)\n(defn answer [] 42)\n' > "$u/src/ulib/core.clj"
 cache_u="$(mktemp -d)"
 urun() {
   JOLT_DEBUG="${UDEBUG:-}" JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$cache_u" JOLT_QUIET=1 "$jolt" -e "
@@ -647,10 +646,11 @@ u_cut="$(UDEBUG=1 urun)"                                 # partial artifact plan
 u_heal="$(UDEBUG=1 urun)"                                # must be a clean hit again
 if echo "$u_warm" | grep -q '^42$' && echo "$u_warm" | grep -q 'hit ulib.core' \
    && ! echo "$u_warm" | grep -q 'incomplete cache' \
+   && [ "$(echo "$u_cut" | grep -c '^:ulib-init$')" = 1 ] \
    && echo "$u_cut" | grep -q '^42$' && echo "$u_cut" | grep -q 'incomplete cache for ulib.core' \
    && echo "$u_heal" | grep -q '^42$' && echo "$u_heal" | grep -q 'hit ulib.core' \
    && ! echo "$u_heal" | grep -q 'incomplete cache'; then
-  echo "PASS: (u) form-boundary-truncated fasl detected, recompiled, healed"; pass=$((pass+1)); : > "$errlog"
+  echo "PASS: (u) truncated fasl healed before any initializer ran twice"; pass=$((pass+1)); : > "$errlog"
 else
   echo "FAIL: (u) warm-hit=$(echo "$u_warm" | grep -c 'hit ulib.core') cut-detected=$(echo "$u_cut" | grep -c 'incomplete cache') cut-out=$(echo "$u_cut" | tail -1) heal-hit=$(echo "$u_heal" | grep -c 'hit ulib.core')"; fails=$((fails+1)); show_stderr
 fi
