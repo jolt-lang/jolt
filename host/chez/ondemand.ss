@@ -30,9 +30,10 @@
 ;;      see `od-make-lazy-catch`).
 ;;   5. A call jolt.passes.numeric would give primitive semantics (a typed
 ;;      operand at `/`, a cast or long arithmetic, the operand typed by its own
-;;      form or by a typed let/loop local) punts, so it is compiled with them
-;;      (od-numeric-kind-call?). Fns get the class names the analyzer gives them
-;;      (od-fn-class-name).
+;;      form or by a typed let/loop local) goes to the compiler via
+;;      od-numeric-kind-call?, except for checked loop counter steps handled
+;;      here (od-counter-step). Fns get the class names the analyzer gives
+;;      them (od-fn-class-name).
 ;;
 ;; Deliberate semantic differences of lazy resolution (inherent to on-demand):
 ;;   - quot and rem by zero say "Divide by zero" where compiled code that proves
@@ -809,7 +810,7 @@
                          (next-slot (fx+ pbase nparams))
                          (max-box (box next-slot))
                          (body-cell (box #f))
-                         (rtarget (make-od-recur-target pbase nparams body-cell))
+                         (rtarget (make-od-recur-target pbase nparams body-cell #f))
                          (exp-box (box '()))
                          (res
                           (call/1cc
@@ -1421,10 +1422,49 @@
     (let-values (((inits env* end-slot) (od-compile-bindings bvec cctx env next-slot max-box #t)))
       (let* ((k (vector-length inits))
              (body-cell (box #f))
-             (target (make-od-recur-target next-slot k body-cell))
+             (target (make-od-recur-target next-slot k body-cell (od-loop-counters bvec k)))
              (body-fn (od-compile-body (cddr items) cctx env* end-slot max-box target tail?)))
         (set-box! body-cell body-fn)
         (od-wrap-bindings next-slot inits body-fn)))))
+
+;; A fixnum-init loop slot stays a primitive long when every recur updates
+;; that same slot with inc or dec. Check the binding by slot, since a let may
+;; shadow it. A different update on any path can demote the slot, so a mix
+;; goes to the compiler for the full loop-kinds fixpoint. As with all recur
+;; forms, these are compiled before the loop body runs (od-compile-if).
+(define (od-loop-counters bvec k)
+  (let ((slots (make-vector k #f)))
+    (do ((i 0 (fx+ i 1))) ((fx=? i k) slots)
+      (when (fixnum? (pvec-nth-d bvec (fx+ (fx* 2 i) 1) jolt-nil))
+        (vector-set! slots i 'literal)))))
+
+(define (od-counter-step form cctx env slot)
+  (and (cseq? form) (not (empty-list-t? form))
+       (let ((xs (seq->list form)))
+         (and (fx=? (length xs) 2)
+              (symbol-t? (car xs)) (symbol-t? (cadr xs))
+              (jolt-nil? (hc-sym-ns (cadr xs)))
+              (eqv? (od-env-lookup env (symbol-t-name (cadr xs))) slot)
+              (not (and (jolt-nil? (hc-sym-ns (car xs)))
+                        (od-env-local env (symbol-t-name (car xs)))))
+              (not (od-unchecked-math? cctx))
+              (cond
+                ((od-core-sym? (od-cctx-actx cctx) (car xs) "inc")
+                 (lambda (frame) (jolt-l-inc (vector-ref frame slot))))
+                ((od-core-sym? (od-cctx-actx cctx) (car xs) "dec")
+                 (lambda (frame) (jolt-l-dec (vector-ref frame slot))))
+                (else #f))))))
+
+(define (od-recur-counter target i form cctx env)
+  (let* ((slots (od-recur-target-counters target))
+         (prior (and slots (vector-ref slots i))))
+    (and prior
+         (let* ((step (od-counter-step form cctx env (fx+ (od-recur-target-base target) i)))
+                (kind (if step 'step 'other)))
+           (unless (or (eq? prior 'literal) (eq? prior kind))
+             (od-punt! cctx 'numeric-kind))
+           (vector-set! slots i kind)
+           step))))
 
 (define (od-compile-recur items cctx env next-slot max-box recur-target)
   (unless recur-target (od-punt! cctx 'invalid-recur))
@@ -1437,7 +1477,9 @@
     (let ((avec (make-vector n)))
       (let loop ((i 0) (xs arg-forms))
         (when (pair? xs)
-          (vector-set! avec i (od-compile (car xs) cctx env next-slot max-box #f #f))
+          (vector-set! avec i
+                       (or (od-recur-counter recur-target i (car xs) cctx env)
+                           (od-compile (car xs) cctx env next-slot max-box #f #f)))
           (loop (fx+ i 1) (cdr xs))))
       (case n
         ((0) (lambda (frame) ((unbox body-cell) frame)))
@@ -2241,8 +2283,8 @@
 ;; form and then takes the JVM's primitive overload: (/ 1.0 0.0) is ##Inf where
 ;; the boxed division raises, (byte 127.000001) is out of range where a boxed
 ;; double truncates first, and (* (long x) 3) overflows where jolt's integers
-;; promote. This evaluator has no such pass, so a call with an operand whose
-;; FORM is typed goes to the compiler. A local is typed by its init (od-init-kind).
+;; promote. Apart from simple counter steps (od-counter-step), a call with
+;; a typed operand goes to the compiler. A local is typed by its init (od-init-kind).
 (define od-long-cast-names
   '("long" "int" "short" "byte" "char" "unchecked-long" "unchecked-int"
     "unchecked-short" "unchecked-byte" "unchecked-char"))
@@ -2417,10 +2459,6 @@
                                      "unchecked-remainder-int" "unchecked-inc-int"
                                      "unchecked-dec-int" "unchecked-negate-int")))
             (od-punt! cctx 'unchecked-math))
-          (when (and is-sym? (not shadowed?) (pair? args)
-                     (od-numeric-kind-call? cctx env hname args)
-                     (od-core-sym? actx head hname))
-            (od-punt! cctx 'numeric-kind))
           (cond
             ;; 1. Special forms (never shadowed by locals or macros)
             (sf
@@ -2614,26 +2652,29 @@
                                (not (and (string=? vns "clojure.core")
                                          (hashtable-ref hc-native-op-name-table vnm #f))))
                       (od-punt! cctx 'private-var))
-                    (cond
-                      ;; 8a. clojure.core native op fast path!
-                      ((and (string=? vns "clojure.core")
-                            (od-native-op-resolve vnm nargs))
-                       => (lambda (resolved)
-                            (if (eq? resolved 'cmp1)
-                                (let ((a0 (od-compile (car args) cctx env next-slot max-box #f #f)))
-                                  (lambda (frame) (a0 frame) #t))
-                                (od-apply-proc resolved
-                                               (od-compile-arg-list args cctx env next-slot max-box)))))
-                      ;; 8b. Protocol method call fast path!
-                      ((and (fx>=? nargs 1)
-                            (let ((pk (hc-protocol-call-key #f vns vnm nargs)))
-                              (and (pvec? pk) pk)))
-                       => (lambda (pk)
-                            (let ((avec (od-compile-arg-list args cctx env next-slot max-box)))
-                              (od-compile-proto-invoke cell vns vnm pk avec))))
-                      ;; 8c. Ordinary var call (cached var-cell!)
-                      (else
-                       (od-apply-var-cell cell (od-compile-arg-list args cctx env next-slot max-box))))))
+                    ;; Compile the operands before asking their kinds. That way
+                    ;; od-kinded? can read the recorded macro expansions, instead
+                    ;; of treating every unexpanded user macro as numeric.
+                    (let ((avec (od-compile-arg-list args cctx env next-slot max-box)))
+                      (when (and (string=? vns "clojure.core") (pair? args)
+                                 (od-numeric-kind-call? cctx env vnm args))
+                        (od-punt! cctx 'numeric-kind))
+                      (cond
+                        ;; 8a. clojure.core native op fast path!
+                        ((and (string=? vns "clojure.core")
+                              (od-native-op-resolve vnm nargs))
+                         => (lambda (resolved)
+                              (if (eq? resolved 'cmp1)
+                                  (let ((a0 (vector-ref avec 0)))
+                                    (lambda (frame) (a0 frame) #t))
+                                  (od-apply-proc resolved avec))))
+                        ;; 8b. Protocol method call fast path!
+                        ((and (fx>=? nargs 1)
+                              (let ((pk (hc-protocol-call-key #f vns vnm nargs)))
+                                (and (pvec? pk) pk)))
+                         => (lambda (pk) (od-compile-proto-invoke cell vns vnm pk avec)))
+                        ;; 8c. Ordinary var call (cached var-cell!)
+                        (else (od-apply-var-cell cell avec))))))
                  ;; 8d. Qualified non-var: (Class/new ...) or (Class/staticMethod ...)
                  ((not (jolt-nil? hns))
                   (if (string=? hname "new")

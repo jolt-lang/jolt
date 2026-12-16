@@ -29,8 +29,8 @@
        (eq? (od-backend-target-fn) od-kw-gambit)))
 
 (define-record-type od-recur-target
-  (fields base arity body-cell)
-  (nongenerative jolt-od-recur-target-v1))
+  (fields base arity body-cell counters)
+  (nongenerative jolt-od-recur-target-v2))
 
 (define od-empty-frame (vector))
 

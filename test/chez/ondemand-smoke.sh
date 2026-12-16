@@ -177,6 +177,29 @@ else
   fails=$((fails+1))
 fi
 
+# Parity alone cannot catch compiling a whole function just to step a
+# loop counter or add the result of a macro that expands to a literal.
+cat >"$tmp/counter.clj" <<'CLJ'
+(require 'jolt.scheme)
+(def expansions (atom 0))
+(defmacro value [x] (swap! expansions inc) x)
+(defn count-up [n]
+  (loop [i 0 j n]
+    (if (< i n) (recur (inc i) (+ j (value 2))) [i j])))
+(defn count-down []
+  (loop [i 3] (if (pos? i) (recur (clojure.core/dec i)) i)))
+(println (count-up 5) (count-down) @expansions
+         (jolt.scheme/eval-string "(let ((reasons (cdr (assq 'punt-reasons (jolt-ondemand-stats))))) (cond ((assq 'numeric-kind reasons) => cdr) (else 0)))"))
+CLJ
+counter="$(JOLT_NO_USER_DEPS=1 "$jolt" script "$tmp/counter.clj" 2>&1)"
+if [ "$counter" = "[5 15] 0 1 0" ]; then
+  echo "PASS: counter steps and macro operands stay on demand"
+  pass=$((pass+1))
+else
+  echo "FAIL: on-demand counters and macro operands: $counter" >&2
+  fails=$((fails+1))
+fi
+
 # On-demand keeps the AOT cache off, even with JOLT_AOT_CACHE=1: a load the cache
 # captures compiles eagerly, so a macro redefined before a fn's first call would
 # answer 2 on the first run and 1 once cached. Three runs of unchanged source must
