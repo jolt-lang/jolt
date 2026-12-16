@@ -186,6 +186,14 @@
         (set! seq-kind-counted-v v)
         v)))
 (define (cseq-counted? s) (vector-ref (seq-kind-counted-vec) (cseq-kind s)))
+(define (pvec-class-name x)
+  (case (pvec-ent x)
+    ((#t) "clojure.lang.MapEntry")
+    ((subvec) "clojure.lang.APersistentVector$SubVector")
+    (else "clojure.lang.PersistentVector")))
+(define (pmap-class-name x)
+  (if (pmap-array? x) "clojure.lang.PersistentArrayMap" "clojure.lang.PersistentHashMap"))
+
 (define (jolt-class-base x)
   (cond
     ((jolt-nil? x) jolt-nil)
@@ -226,16 +234,11 @@
     ;; internal :vector/:set/… type keyword), so class-based dispatch — e.g. a
     ;; defmulti on [(class a) (class b)] — sees a real clojure.lang.* class.
     ((jns? x) "clojure.lang.Namespace")
-    ;; a map entry is a pvec with the entry kind; the JVM class is MapEntry
-    ((jolt-map-entry? x) "clojure.lang.MapEntry")
-    ;; a subvec view is a pvec with the subvec kind (issue #629)
-    ((jolt-subvec-view? x) "clojure.lang.APersistentVector$SubVector")
-    ((pvec? x) "clojure.lang.PersistentVector")
+    ((pvec? x) (pvec-class-name x))
     ((pset? x) "clojure.lang.PersistentHashSet")
     ;; array mode (insertion-ordered, small literal maps) is PersistentArrayMap;
     ;; hash mode (hash-map, or grown past the array limit) is PersistentHashMap
-    ((pmap? x) (if (pmap-array? x) "clojure.lang.PersistentArrayMap"
-                   "clojure.lang.PersistentHashMap"))
+    ((pmap? x) (pmap-class-name x))
     ((jolt-lazyseq? x) "clojure.lang.LazySeq")
     ((empty-list-t? x) "clojure.lang.PersistentList$EmptyList")
     ;; …whichever concrete seq class this cell's flavor says it is
