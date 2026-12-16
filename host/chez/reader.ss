@@ -2479,10 +2479,8 @@
                                        (let loop ((ps pairs) (acc '()))
                                          (if (null? ps) (reverse acc)
                                              (loop (cdr ps)
-                                                   (cons (jolt-list (jolt-symbol "clojure.core" "list")
-                                                                    (rdr-sq-lower (cadar ps) gsmap))
-                                                         (cons (jolt-list (jolt-symbol "clojure.core" "list")
-                                                                          (rdr-sq-lower (caar ps) gsmap))
+                                                   (cons (rdr-sq-lower-part (cadar ps) gsmap)
+                                                         (cons (rdr-sq-lower-part (caar ps) gsmap)
                                                                acc)))))))))))
     (else
      (jolt-list (jolt-symbol #f "quote") form))))

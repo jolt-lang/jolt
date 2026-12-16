@@ -422,6 +422,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   as Clojure's reader does. It was put on the value, so a macro writing
   `` `(inc ^long ~x) `` threw `ClassCastException` when `x` was a number.
 
+- **`~@` inside a map template.** `` `{:a ~@v} `` and `` `{~@kv ~@more} ``
+  splice; they raised "~@ used outside of a list or vector".
+
 
 - **Refs are `Comparable` and callable.** `compare`, `sort`, sorted collections
   and `.compareTo` order refs by creation; they threw
