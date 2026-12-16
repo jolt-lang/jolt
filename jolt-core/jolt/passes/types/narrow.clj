@@ -76,8 +76,9 @@
 (defn pure-node? [n] (let [op (get n :op)] (or (= op :const) (= op :local))))
 
 ;; Flow-sensitive nil narrowing: in (if (some? x) ..) / (if x ..) / (if (nil? x) ..)
-;; a nilable-struct local x is proven non-nil in one branch, so its field reads
-;; bare-index and unbox there. Only a nilable local narrows — nothing else changes.
+;; a nilable local x is proven non-nil in one branch. Struct field reads then
+;; bare-index and unbox; scalar/container uses can specialize on the restored base.
+;; Only a nilable local narrows — nothing else changes.
 (defn- test-local [test pred-name]
   (when (= :invoke (get test :op))
     (let [f (get test :fn) args (get test :args)]
