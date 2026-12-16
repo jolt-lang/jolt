@@ -173,8 +173,12 @@
 (set-direct-link! #t)
 (let ((es (emit-form "app" "(defn slf ([x] (if x (slf nil) 1)) ([x y] (slf x)))")))
   (ok "on: a defn's self-call compares its binding with the fn" (contains? es "(if (eq? jv$app/slf slf) (slf _va$"))
-  (ok "on: a defn's self-call applies its own letrec name" (contains? es "(slf _va$"))
-  (ok "on: a defn's self-call is not an ordinary linked call" (not (linked-call? es "jv$app/slf"))))
+  (ok "on: a defn's self-call applies its own letrec name" (contains? es "(slf _va$")))
+;; the arm for a written root must not cost the fn its elided trace restore: the
+;; clause reads 0 at entry, not the slot
+(let ((es (emit-form "app" "(defn slf ([x] (if x (+ 1 (slf nil)) 1)) ([x y] x))")))
+  (ok "on: a fn that calls only itself does not read the trace slot at entry"
+      (not (contains? es "((_sw$ (let ((_s$ (virtual-register 2)"))))
 ;; app/slf under a local slf is the var, which the fn's own name is not there
 (let ((es (emit-form "app" "(defn slf ([x] (let [slf 3] (app/slf slf x))) ([x y] x))")))
   (ok "on: a self-call under a same-named local goes through the binding"

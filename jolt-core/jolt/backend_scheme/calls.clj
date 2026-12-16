@@ -12,7 +12,7 @@
             [jolt.op-registry :as op-registry]
             [jolt.backend-scheme.names :refer [chez-str-lit munge-name]]
             [jolt.backend-scheme.session :as session
-             :refer [*array-vecs* *self-wrap* *site-call* *trace-self* *trace-site* with-site akind-lit
+             :refer [*array-vecs* *self-wrap* *site-call* *trace-self* *trace-site* site-entry with-site akind-lit
                      clone-site? ctor-shapes direct-link? fresh-label marker-safe-fqn?
                      note-tail-call! seed-mint? target trace-frames? unsafe-prefix var-cache?]]
             [jolt.backend-scheme.hoist
@@ -503,15 +503,22 @@
 ;; The call in a direct-linked unit, through the var's jv$ BINDING, or nil. The
 ;; def stores the fn itself there, so the fn is its own :me; a root write
 ;; (alter-var-root, with-redefs) reaches the binding, and so the recursion.
-;; The binding is read after the arguments, where an ordinary linked call leaves
-;; the order to Chez: kept live across them it cost fib and tak 1.4x.
+;; The other arm runs only once the root was written, so it keeps the trace slot
+;; for itself: as ordinary sites, its calls cost the fn the elided restore of its
+;; own self-calls (*self-wrap*) on every call, which is 1.4x on fib and tak.
 (defn defn-linked-self-call [c binding args]
   (when-let [ds (defn-self-of (:fnode c) (count args))]
-    (let [ts (mapv (fn [_] (fresh-label "_va$")) args)
-          binds (str/join " " (map (fn [t a] (str "(" t " " a ")")) ts args))]
+    (let [{:keys [tail? tl ich]} c
+          ts (mapv (fn [_] (fresh-label "_va$")) args)
+          binds (str/join " " (map (fn [t a] (str "(" t " " a ")")) ts args))
+          other (cond
+                  (not (and (trace-frames?) (= :chez (target)))) (emit-call tail? binding ts tl ich)
+                  (not tail?) (str "(let* ((_sk$ " site-entry ") (_sr$ " (plain-call binding ts)
+                                   ")) (set-virtual-register! 2 _sk$) _sr$)")
+                  *trace-site* (sited-tail-call *trace-site* tl binding ts ich)
+                  :else (plain-call binding ts))]
       (str "(let* (" binds ") (if (eq? " binding " " (:proc ds) ") "
-           (emit-call (:tail? c) (:proc ds) ts (:tl c) (:ich c))
-           " " (emit-call (:tail? c) binding ts (:tl c) (:ich c)) "))"))))
+           (emit-call tail? (:proc ds) ts tl ich) " " other "))"))))
 
 ;; A record's positional constructor, inlined: the native per-arity ctor
 ;; (make-jrecN) applied to the descriptor (a per-site cell after warmup), no
