@@ -505,7 +505,9 @@
 ;; (alter-var-root, with-redefs) reaches the binding, and so the recursion.
 ;; The other arm runs only once the root was written, so it keeps the trace slot
 ;; for itself: as ordinary sites, its calls cost the fn the elided restore of its
-;; own self-calls (*self-wrap*) on every call, which is 1.4x on fib and tak.
+;; own self-calls (*self-wrap*) on every call. In a vfasl image the test needs
+;; chez-patches/0018: without it the fn is not eq? to its binding and every call
+;; takes the other arm.
 (defn defn-linked-self-call [c binding args]
   (when-let [ds (defn-self-of (:fnode c) (count args))]
     (let [{:keys [tail? tl ich]} c
