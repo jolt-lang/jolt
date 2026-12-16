@@ -4999,6 +4999,9 @@
 (load "host/chez/java/image-codecs.ss")         ; how the host's values travel in an image
 (load "host/chez/state-image.ss")
 
+;; Plain-record site resolvers bypass only this built-in dispatch list.
+(set! record-method-resolver-arms method-dispatch-arms)
+
 ;; The stall watch (see "a stalled collection says so" above): after every
 ;; load, so a rendezvous that times out finds the reporter's dependencies.
 (jolt-gc-stall-setup!)

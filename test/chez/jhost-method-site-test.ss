@@ -58,12 +58,6 @@
 (register-host-methods! "abq" (list (cons "isEmpty" (lambda (self) 'replaced))))
 (ok "a re-registered method answers at a filled site"
     (eq? 'replaced (jolt-host-site-call0 s-redef lbq "isEmpty")))
-(define s-arm (jolt-host-site-make))
-(jolt-host-site-call0 s-arm lbq "size")
-(register-method-arm! 3 (lambda (obj name rest)
-                          (if (and (eq? obj lbq) (string=? name "size")) 'from-arm 'pass)))
-(ok "an arm registered ahead of host-type answers at a filled site"
-    (eq? 'from-arm (jolt-host-site-call0 s-arm lbq "size")))
 
 (printf "\n== a hit allocates nothing ==\n")
 (define fresh (make-abq* "lbq" lbq-unbounded-capacity))
@@ -133,6 +127,31 @@
 (define val-bytes (bytes-per (lambda () (lookup m k))))
 (printf "bytes per cached (.valAt m k): ~a\n" val-bytes)
 (ok "a cached keyword lookup allocates nothing" (= val-bytes 0))
+
+(printf "\n== earlier dispatch arms keep precedence ==\n")
+(define original-method-arms method-dispatch-arms)
+(define s-arm (jolt-host-site-make))
+(jolt-host-site-call0 s-arm lbq "size")
+(register-method-arm! 3
+  (lambda (obj name rest)
+    (cond ((and (eq? obj lbq) (string=? name "size")) 'from-arm)
+          ((and (pvec? obj) (string=? name "cons") (eqv? (jolt-nth rest 0 #f) 5)) 'from-arm)
+          (else 'pass))))
+(ok "an arm registered ahead of host-type answers at a filled site"
+    (eq? 'from-arm (jolt-host-site-call0 s-arm lbq "size")))
+(ok "ordinary dispatch lets the earlier arm answer vector cons"
+    (eq? 'from-arm (record-method-dispatch v "cons" (jolt-vector 5))))
+(ok "the new arm answers at a previously filled vector site"
+    (eq? 'from-arm (jolt-host-site-call1 s-cons v "cons" 5)))
+(define s-cons-cold (jolt-host-site-make))
+(ok "the new arm answers at a cold vector site"
+    (eq? 'from-arm (jolt-host-site-call1 s-cons-cold v "cons" 5)))
+(ok "the arm can pass on another argument of the same type"
+    (jolt= (jolt-host-site-call1 s-cons-cold v "cons" 9) (jolt-vector jolt-nil #f 9)))
+(ok "a passed call does not bypass the arm on subsequent calls"
+    (eq? 'from-arm (jolt-host-site-call1 s-cons-cold v "cons" 5)))
+(set! method-dispatch-arms original-method-arms)
+
 ;; through the var, as a program reaches it: class-extensions.ss loads on first
 ;; use (lazy-shims.ss), so its own definitions are not there before this
 ((var-deref "jolt.host" "extend-class!") (jolt-class-name m)

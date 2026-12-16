@@ -1818,11 +1818,12 @@
 ;; a Matcher) can register a resolver, (name nargs) -> a procedure taking the
 ;; receiver and the arguments, or #f; the site then keeps the procedure for the
 ;; receiver's record type, #(rtd proc arms 0), hit on the same type and arm list.
-;; A resolver claims only names no arm ahead of its own answers. Without it a
-;; Matcher's .group walked the arms and the regex arm's string=? chain on every
-;; call (~175 ns, against the JVM's ~4) -- tools.reader reads a number's parts
-;; with six of them.
+;; A resolver claims only names no earlier built-in arm answers. An arm
+;; registered after boot may claim a call based on the receiver or arguments, so
+;; only the arm list from the end of runtime boot permits a resolver. An arm
+;; registration also invalidates any existing hit by replacing that list.
 (define record-method-resolvers '())   ; ((rtd . resolver) ...)
+(define record-method-resolver-arms #f) ; initialized by rt.ss after loading built-in arms
 (define (register-record-method-resolver! rtd resolver)
   (set! record-method-resolvers (cons (cons rtd resolver) record-method-resolvers)))
 (define-syntax rec-site-hit
@@ -1835,7 +1836,7 @@
             (vector-ref c 1))))))
 (define (rec-site-miss site obj name argl)
   (let* ((arms method-dispatch-arms)
-         (r (and (not (fx=? (caar arms) arm-priority-user-override))
+         (r (and (eq? arms record-method-resolver-arms)
                  (assq (record-rtd obj) record-method-resolvers)))
          (f (and r ((cdr r) name (length argl)))))
     (if (procedure? f)
