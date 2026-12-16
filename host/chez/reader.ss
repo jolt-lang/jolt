@@ -2312,15 +2312,21 @@
 
 ;; clojure.core's own var for NM, as the implicit fallback sees it from another
 ;; namespace. jolt maps hundreds of JDK classes in clojure.core for its own code,
-;; but a namespace on the JVM imports only java.lang, so a class there counts
-;; only when it is java.lang.NM: `File and `Locale/x stay unresolved, as on the
-;; JVM, where `String still names java.lang.String.
+;; but a namespace on the JVM imports only RT.DEFAULT_IMPORTS, java.lang and four
+;; classes outside it, so a class there counts only when it is one of those:
+;; `File and `Locale/x stay unresolved, as on the JVM, where `String still names
+;; java.lang.String and `BigDecimal java.math.BigDecimal.
+(define jsq-default-imports
+  '("java.math.BigInteger" "java.math.BigDecimal"
+    "java.util.concurrent.Callable" "clojure.lang.Compiler"))
 (define (jsq-core-cell nm)
   (let ((cell (var-cell-lookup "clojure.core" nm)))
     (and cell
          (let ((v (var-cell-root cell)))
            (or (not (jclass? v))
-               (string=? (jclass-jvm-name v) (string-append "java.lang." nm))))
+               (let ((jvm (jclass-jvm-name v)))
+                 (or (string=? jvm (string-append "java.lang." nm))
+                     (and (member jvm jsq-default-imports) #t)))))
          cell)))
 ;; LispReader's resolveSymbol returns a symbol whose name holds a '.' past its
 ;; first character as written, namespace and all: foo.bar is taken for a class
