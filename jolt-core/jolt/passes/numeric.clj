@@ -362,6 +362,7 @@
         (some? (get node :v-alength))
         (= :long (get fnode :num-ret))
         (true? (get fnode :jvm-long-ret))
+        (true? (get node :jvm-long-call))
         (and (= :var (get fnode :op)) (= "clojure.core" (get fnode :ns))
              (jvm-long-core? (get fnode :name) args tenv))
         (and (= :host-static (get fnode :op)) (jvm-long-static? fnode args tenv)))))
@@ -395,7 +396,8 @@
                                          (assoc (assoc e nm nil) :jvm-long-locals
                                                 (disj (or (get e :jvm-long-locals) #{}) nm))))
                                      tenv (get node :bindings)))
-        :host-call (= :long (interop-fx-kind (get node :target-type) (get node :method)))
+        :host-call (or (true? (get node :jvm-long-call))
+                       (= :long (interop-fx-kind (get node :target-type) (get node :method))))
         :invoke (jvm-long-invoke? node tenv)
         false)))
 
@@ -756,6 +758,8 @@
       (get fnode :num-ret)
       (let [k (get fnode :num-ret)]
         [k (if (or (= k :double) (= k :float)) (assoc node1 :num-ret-guard k) node1)])
+      ;; a deftype method's read of its own mutable ^double or ^float field
+      (= nm "__deftype-mutable-slot") (or (jvm-prim-ret-kind node1) [nil node1])
       (nil? nm) (or (math-invoke fnode node1 ars n) (jvm-prim-ret-kind node1) [nil node1])
       :else (or (array-invoke nm n node1 ars)
                 (indexed-invoke nm n node1 ars)

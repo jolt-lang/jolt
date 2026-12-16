@@ -260,20 +260,33 @@
 ;; A primitive numeric hint on a let or loop local whose init the JVM compiles
 ;; to a primitive (a literal, a primitive local, an inline with a primitive
 ;; result) is a compile error there: "Can't type hint a local with a primitive
-;; initializer". jolt does what the hint says instead: the init is cast once at
-;; the binding, as (long x) or (double x) casts it, and so is every recur value
-;; into such a loop local, so each use sees the same value. ^int, ^short and
-;; ^byte take the long cast (one integer type), ^float the double one. An Object
+;; initializer". jolt allows one that agrees with the init: an integer hint over
+;; an integer, ^double or ^float over a double or float. The init is cast once at
+;; the binding, and so is every recur value into such a loop local, so each use
+;; sees the same value. ^int, ^short and ^byte take the long cast (one integer
+;; type), ^float the double one. A hint of the other kind (^long over a double) or
+;; of any other type is wrong, and refused as on the JVM. An Object
 ;; init is not this case: it keeps its value and casts at arithmetic uses, as on
 ;; the JVM.
   {:category :type-hint-model
-   :behavior "(let [^long x 2.7] x)"
+   :behavior "(let [^long x 2] x)"
    :jvm "throws UnsupportedOperationException at compile time — Can't type hint a local with a primitive initializer"
-   :jolt "2 — the init cast at the binding"
-   :check {:expr "(let [^long x 2.7] [x (class x)])"
+   :jolt "2 — the hint agrees with the init"
+   :check {:expr "(let [^long x 2] [x (class x)])"
            :jvm "throws UnsupportedOperationException"
            :jolt "[2 java.lang.Long]"}
-   :note "(let [^double x 2] x) is 2.0, a Double. A cast that fails raises what the cast raises: (let [^long x 1e30] x) is IllegalArgumentException, at run time."}
+   :note "(let [^long x 2.7] x) and (let [^double x 2] x) are refused on both."}
+;; Assigning a final field. The JVM compiles it and the putfield fails to link
+;; when it runs; nothing the hint could mean makes it work, so jolt refuses it at
+;; compile time, as it refuses (set! a 5) of a method's own immutable field.
+  {:category :type-hint-model
+   :behavior "(set! (.a ^T t) 5) for a field a with no mutability hint"
+   :jvm "throws IllegalAccessError at run time"
+   :jolt "refused at compile time — Cannot assign to non-mutable: a"
+   :check {:expr "(do (deftype FinT [a]) (eval '(let [t (FinT. 1)] (set! (.a t) 5))))"
+           :jvm "throws IllegalAccessError"
+           :jolt "throws ExceptionInfo"}
+   :note "With no hint and no known class both raise IllegalAccessException at run time, Can not set final java.lang.Object field."}
 ;; The same cast at the binding, seen through a float parameter. The JVM
 ;; resolves (Float/isNaN x) against the hint, isNaN(float) by way of double, but
 ;; a local bound to an Object init is still emitted boxed, so RT.floatCast
