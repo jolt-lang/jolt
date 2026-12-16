@@ -2409,10 +2409,13 @@
 
 ;; Metadata of its own wraps the lowered form in with-meta, its map lowered as a
 ;; template, exactly as the compile path's hc-sq-lower does (see there for why a
-;; position alone gets none): `(^:once fn* []) keeps the ^:once, as on the JVM.
+;; position or an ~unquote gets none): `(^:once fn* []) keeps the ^:once, as on
+;; the JVM.
 (define (rdr-sq-lower form gsmap)
   (let* ((out (rdr-sq-lower-bare form gsmap))
-         (m (if (or (symbol-t? form) (cseq? form) (pvec? form) (pmap? form)) (jolt-meta form) jolt-nil))
+         (m (if (and (or (symbol-t? form) (cseq? form) (pvec? form) (pmap? form))
+                     (not (rdr-sq-head-is? form "unquote")))
+                (jolt-meta form) jolt-nil))
          (m (if (jolt-nil? m) m (jolt-dissoc m rdr-kw-file))))
     (if (or (jolt-nil? m)
             (zero? (jolt-count (jolt-dissoc m rdr-kw-line rdr-kw-column))))

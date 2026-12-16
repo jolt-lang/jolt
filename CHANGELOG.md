@@ -418,6 +418,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`^hint ~x` in a syntax-quote template.** The unquote's metadata is dropped,
+  as Clojure's reader does. It was put on the value, so a macro writing
+  `` `(inc ^long ~x) `` threw `ClassCastException` when `x` was a number.
+
+
 - **Refs are `Comparable` and callable.** `compare`, `sort`, sorted collections
   and `.compareTo` order refs by creation; they threw
   `IllegalArgumentException`. A ref holding a fn can be called as one, which

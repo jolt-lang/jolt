@@ -1052,8 +1052,10 @@
   ;; the position beside it, as LispReader's SyntaxQuoteReader does: it tests
   ;; the metadata without :line/:column for emptiness and then emits the whole
   ;; map, so (meta `^:foo (a b)) is {:line .. :column .. :foo true}.
+  ;; An ~unquote's metadata is dropped, as LispReader drops it: `^long ~x is the
+  ;; value of x, which need not take metadata at all.
   (let* ((out (hc-sq-lower-bare ctx form gsmap))
-         (m (jolt-meta form))
+         (m (if (hc-head-is? form "unquote") jolt-nil (jolt-meta form)))
          (m (if (jolt-nil? m) m (jolt-dissoc m rdr-kw-file))))
     (if (or (jolt-nil? m)
             (zero? (jolt-count (jolt-dissoc m rdr-kw-line rdr-kw-column))))
