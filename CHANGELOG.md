@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- A `--tree-shake` build infers param and record field types from the code the
+  binary keeps. A call in a dropped def no longer keeps a live fn's arithmetic
+  generic (#2331).
+
+### Fixed
+
+- In a release build, redefining a `^:redef` fn (or binding a `^:dynamic` one)
+  to return another type could crash its callers, which had been compiled for
+  the original's inferred return type (#2331).
+- A release build could answer a double for a long, or fail, when a fn its
+  plain calls pass doubles was also called through `#'f`, a resolved `'ns/f`, a
+  data reader's form, a macro's expander or namespace metadata (#2331).
+- A binary whose only `eval` was in a def's metadata, as in
+  `(def ^{:v (eval form)} x 1)`, was built without the compiler and died at
+  startup (#2331).
+
 ## [0.8.35] - 2026-12-16
 
 `jolt script` is new: it compiles code as it is first run, so a short program

@@ -1350,6 +1350,25 @@
   (jolt-with-mutex inline-stash-mu
     (hashtable-set! inline-spliced-set (string-append ns-name "/" nm) #t))
   jolt-nil)
+;; Start a build's emission from what its own forms stash and splice. An earlier
+;; emission of the same namespaces (a whole-program retry, the last in-process
+;; build) or the load phase leaves bodies a form emitted BEFORE the def would
+;; splice, so a call that has to fail on the unbound var would succeed.
+(define (inline-forget-namespaces! nss)
+  (let ((ht (make-hashtable string-hash string=?)))
+    (for-each (lambda (ns) (hashtable-set! ht ns #t)) nss)
+    (jolt-with-mutex inline-stash-mu
+      (hashtable-clear! inline-spliced-set)
+      (vector-for-each
+        (lambda (fqn)
+          (let ((ns (let loop ((i 0))
+                      (cond ((fx= i (string-length fqn)) fqn)
+                            ((char=? (string-ref fqn i) #\/) (substring fqn 0 i))
+                            (else (loop (fx+ i 1)))))))
+            (when (hashtable-contains? ht ns)
+              (hashtable-delete! inline-stash-table fqn)
+              (hashtable-delete! inline-stash-owner fqn))))
+        (hashtable-keys inline-stash-table)))))
 (define (inline-spliced-fqns)
   (jolt-with-mutex inline-stash-mu (vector->list (hashtable-keys inline-spliced-set))))
 ;; Is the var's live cell linked to its jv$ binding (rt.ss def-var-linked!)? A

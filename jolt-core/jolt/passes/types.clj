@@ -998,8 +998,11 @@
 ;; A checking run (check-form) records no escapes and no call types: only the
 ;; whole-program fixpoint reads them, and on the compile check's long-lived unit
 ;; they would only accumulate.
+(defn- note-escape! [env k]
+  (when-not (get env :checking?) (swap! (get env :escapes) conj k)))
+
 (defn- infer-var-value [node env]
-  (when-not (get env :checking?) (swap! (get env :escapes) conj (var-key node)))
+  (note-escape! env (var-key node))
   [(let [vt (var-entry (get env :vtypes) node)] (if vt vt :any)) node])
 
 (defn- infer-let [node tenv env]
@@ -1073,6 +1076,20 @@
 ;; Strict mode is the only reader of the user-fn registry, and the registry
 ;; lives on the unit: on the always-on compile check's long-lived unit,
 ;; registering every def would keep each fn body's IR for the process lifetime.
+;; #'f hands out the var, and whoever holds it can call the fn it names.
+(defn- infer-the-var [node env]
+  (note-escape! env (var-key node))
+  [:any node])
+
+;; A quoted qualified symbol can name a var: ((resolve 'app/f) 3). A name the
+;; program computes is not visible here.
+(defn- infer-quote [node env]
+  (when-not (get env :checking?)
+    (doseq [x (tree-seq coll? seq (get node :form))]
+      (when (and (symbol? x) (namespace x))
+        (note-escape! env (str (namespace x) "/" (name x))))))
+  [:any node])
+
 (defn- infer-def [node tenv env]
   (when (get env :strict?) (register-user-fn! node env))
   (let [nm (get node :name)
@@ -1177,6 +1194,8 @@
     :do (infer-do node tenv env)
     :throw [:any (assoc-ir node :expr (nth (infer (get node :expr) tenv env) 1))]
     :var (infer-var-value node env)
+    :the-var (infer-the-var node env)
+    :quote (infer-quote node env)
     :invoke (infer-invoke node tenv env)
     :let (infer-let node tenv env)
     :let-values
@@ -1574,16 +1593,31 @@
   "The param-name -> :double seed map for a def's hintless flonum params, or nil."
   [unit k] (get @(:wp-num-seeds unit) k))
 
+;; the keys more than one top-level def gives a value: which definition a call
+;; reaches depends on when it runs, so no one body types them.
+(defn- wp-redefined [nodes]
+  (second (reduce (fn [[seen dup] d]
+                    (if (and (= :def (get d :op)) (get d :init))
+                      (let [k (var-key d)]
+                        (if (contains? seen k) [seen (conj dup k)] [(conj seen k) dup]))
+                      [seen dup]))
+                  [#{} #{}] nodes)))
+
 ;; var-key -> {:params [names] :body ir} for each single-fixed-arity fn def.
+;; :rebindable? marks a ^:redef/^:dynamic one: its params are typed by its
+;; callers as any fn's are, but a call to it can reach another fn, so its return
+;; type says nothing about the call's.
 (defn- wp-specializable [nodes]
-  (reduce (fn [m d]
-            (let [f (get d :init)]
-              (if (jolt.ir/single-fixed-arity-fn-def? d)
-                (let [a (first (get f :arities))]
-                  (assoc m (str (get d :ns) "/" (get d :name))
-                         {:name (get d :name) :params (get a :params) :body (get a :body)}))
-                m)))
-          {} nodes))
+  (let [redefined (wp-redefined nodes)]
+    (reduce (fn [m d]
+              (if (and (jolt.ir/single-fixed-arity-fn-def? d)
+                       (not (contains? redefined (var-key d))))
+                (let [a (first (get (get d :init) :arities))]
+                  (assoc m (var-key d)
+                         {:name (get d :name) :params (get a :params) :body (get a :body)
+                          :rebindable? (jolt.ir/closed-world-opt-out? (get d :meta))}))
+                m))
+            {} nodes)))
 
 (defn- wp-empty-ptypes [spec ks]
   (reduce (fn [m k] (assoc m k (vec (repeat (count (:params (get spec k))) nil)))) {} ks))
@@ -1724,7 +1758,10 @@
   ;; must not drop the escapes that node's walk would have re-contributed.
   (reset-escapes! unit)
   (loop [iter 0 ptypes ptypes0 rets rets0 memo (vec (repeat (count nodes) nil))]
-    (set-rtenv! unit (reduce (fn [m k] (let [v (get rets k)] (if (some? v) (assoc m k v) m))) {} ks))
+    (set-rtenv! unit (reduce (fn [m k]
+                               (let [v (get rets k)]
+                                 (if (and (some? v) (not (:rebindable? (get spec k)))) (assoc m k v) m)))
+                             {} ks))
     (let [pass (binding [*collect-self-rec?* self-rec?]
                  (wp-pass unit nodes spec ks ptypes rets memo))
           escaped (set (collected-escapes unit))
