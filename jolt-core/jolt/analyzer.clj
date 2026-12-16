@@ -533,6 +533,15 @@
         node (if (and (map? hm) (get hm :once)) (assoc node :once true) node)]
     node))
 
+;; A fn literal's metadata is the fn's, as FnExpr's fmeta: the position the
+;; reader adds and :rettag are not. Nearly every literal has none.
+(defn- analyze-fn-form [ctx form items env]
+  (let [node (analyze-fn ctx form items env)
+        m (form-coll-meta form)
+        m (when m (dissoc m :line :column :file :rettag))]
+    (if (seq m)
+      (invoke (var-ref "clojure.core" "with-meta") [node (analyze ctx m (dissoc env :def-name))])
+      node)))
 
 ;; Fold one try clause into {:body :catches :finally :finally?}.
 ;; Clause ordering, like the JVM: body exprs, then catches, then at most one
@@ -1037,7 +1046,7 @@
    "monitor-enter" (fn [ctx op _ items env] (analyze-monitor-op ctx items env op))
    "monitor-exit"  (fn [ctx op _ items env] (analyze-monitor-op ctx items env op))
    "letfn*"  (fn [ctx _ form items env] (analyze-letfn* ctx form items env))
-   "fn*"     (fn [ctx _ form items env] (analyze-fn ctx form items env))
+   "fn*"     (fn [ctx _ form items env] (analyze-fn-form ctx form items env))
    ;; Lower the backtick to construction code (zero runtime cost), then analyze
    ;; it — the macroexpand/compile-time step, per read -> macroexpand -> compile.
    "syntax-quote" (fn [ctx _ _ items env] (analyze ctx (form-syntax-quote-lower ctx (second items)) env))

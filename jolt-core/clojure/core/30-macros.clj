@@ -1409,11 +1409,14 @@
     ;; the site's layout is built as its code LOADS, the JVM's compile of the
     ;; reify class: a protocol redefined after that is not the one the site
     ;; implements (records-dispatch.ss reify-site-shape)
-    `(make-reified-at
-       (jolt.host/load-time-value (jolt.host/reify-site-shape [[~@order] [~@(map checked-protocol-key protos)] ~cls]))
-       ~@(map (fn [k] `(fn ~@(map (fn [x] `(~(vary-meta (nth x 1) assoc :jolt/type-method true :jolt/objx cls) ~@(method-recur-body (nth x 1) (body-sym-names (drop 2 x)) (drop 2 x))))
-                                  (get methods k))))
-              order))))
+    (let [site `(make-reified-at
+                  (jolt.host/load-time-value (jolt.host/reify-site-shape [[~@order] [~@(map checked-protocol-key protos)] ~cls]))
+                  ~@(map (fn [k] `(fn ~@(map (fn [x] `(~(vary-meta (nth x 1) assoc :jolt/type-method true :jolt/objx cls) ~@(method-recur-body (nth x 1) (body-sym-names (drop 2 x)) (drop 2 x))))
+                                             (get methods k))))
+                         order))
+          ;; the form's metadata is the object's, without the reader's position
+          m (dissoc (meta &form) :line :column :file :rettag)]
+      (if (seq m) `(with-meta ~site ~m) site))))
 
 (defmacro defrecord [name-sym fields & body]
   (let [tn (name name-sym)

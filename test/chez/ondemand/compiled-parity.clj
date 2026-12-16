@@ -66,3 +66,7 @@
      ((fn [^long k] (+ k v1 v19 v20 v40)) 3)
      (try (throw (ex-info "m" {})) (catch Exception e (* (long v3) v39 (count (ex-message e)))))]))
 (println "many locals" (many 2))
+
+;; a fn literal's metadata is the fn's
+(defn tagged [y] ^{:y y} (fn [x] (+ x y)))
+(println "fn metadata" (meta (tagged 2)) ((tagged 2) 3) (meta ^:b #(inc %)) (meta (fn [] 1)))

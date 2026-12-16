@@ -446,6 +446,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Metadata on a fn literal or a `reify` form is on the object.**
+  `(meta ^{:a 1} (fn [x] x))`, `(meta ^:b #(inc %))` and
+  `(meta ^{:a 1} (reify Object))` were nil.
+
 - **In a built binary a fn is identical to its own reference to itself.**
   `(def g (fn self [x] (if x self 1)))` gave `(identical? g (g true))` false
   under `jolt build`, so a map or set keyed by `g` missed it. Chez's vfasl

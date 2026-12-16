@@ -1212,6 +1212,12 @@
                             (and single? (car arities)) fvec var-ar
                             is-fn-macro? class-name #f))))
 
+(define (od-own-meta? form)
+  (let ((m (hc-coll-meta form)))
+    (and (pmap? m)
+         (pmap-fold m (lambda (k v a)
+                        (or a (not (memv k (list hc-kw-line hc-kw-column hc-kw-file)))))
+                    #f))))
 (define (od-compile-fn form items cctx env next-slot is-fn-macro?)
   (let* ((rest0 (cdr items))
          (named? (and (pair? rest0) (symbol-t? (car rest0))))
@@ -1219,6 +1225,8 @@
          (rest-items (if named? (cdr rest0) rest0))
          (_ (when (od-mentions-kinded-local? env rest-items)
               (od-punt! cctx 'numeric-kind)))
+         ;; metadata of its own is the fn's: the compiler puts it there
+         (_ (when (od-own-meta? form) (od-punt! cctx 'fn-meta)))
          (cenv (od-cctx-cenv cctx))
          (pd (od-cctx-pending-def cctx))
          (def-name (and pd (eq? (car pd) form) (cdr pd)))
