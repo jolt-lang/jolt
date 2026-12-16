@@ -2329,6 +2329,12 @@
   {:suite "core / reify" :label "multi-arity method dispatches by arg count" :expected "[:z 9]" :actual "(do (defprotocol P (m [_] [_ a])) (let [r (reify P (m [_] :z) (m [_ x] x))] [(m r) (m r 9)]))" :portability :common}
   {:suite "core / reify" :label "reify implements IObj and carries metadata" :expected "[true 2]" :actual "(do (defprotocol Q (qq [_])) (let [r (reify Q (qq [_] 1))] [(instance? clojure.lang.IObj r) (:k (meta (with-meta r {:k 2})))]))" :portability :jvm}
   {:suite "core / reify" :label "with-meta leaves the original untouched and keeps dispatch" :expected "[nil {:k 2} 1]" :actual "(do (defprotocol Q (qq [_])) (let [r (reify Q (qq [_] 1)) r2 (with-meta r {:k 2})] [(meta r) (meta r2) (qq r2)]))" :portability :common}
+  {:suite "core / reify" :label "form metadata evaluates in the enclosing scope and dispatches type"
+   :actual "(let [n 7 r ^{:type :original :value (+ n 2)} (reify Object (toString [_] (str n))) r2 (with-meta r {:type :replacement})] [(select-keys (meta r) [:type :value]) (type r) (meta r2) (type r2) (str r2) (meta (with-meta r nil))])"
+   :expected "[{:type :original :value 9} :original {:type :replacement} :replacement \"7\" nil]" :portability :jvm}
+  {:suite "core / reify" :label "eval keeps user metadata supplied on the form"
+   :actual "(let [r (eval (with-meta '(reify Object) {:type :original :label \"eval\"}))] [(select-keys (meta r) [:type :label]) (type r)])"
+   :expected "[{:type :original :label \"eval\"} :original]" :portability :jvm}
   {:suite "host-interop / class tokens & readers" :label "class name evaluates to canonical string" :expected "String" :actual "String" :portability :common}
   {:suite "host-interop / class tokens & readers" :label "dispatch-only class name" :expected "InputStream" :actual "InputStream" :portability :common}
   {:suite "host-interop / class tokens & readers" :label "(class x) matches the token" :expected "true" :actual "(= String (class \"abc\"))" :portability :common}
