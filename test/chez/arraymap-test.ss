@@ -1566,8 +1566,8 @@
     checked-files)
   (ok "dissoc-override declares exactly jolt-dissoc's fixed arities"
       (equal? dissoc-override-arities (cdr (assq 'jolt-dissoc base-arities))))
-  (ok "base fixed arities in collections.ss match expected (assoc 3/5/7/9, conj 0..4, dissoc 1..5)"
-      (and (equal? (cdr (assq 'jolt-assoc base-arities)) '(3 5 7 9))
+  (ok "base fixed arities in collections.ss match expected (assoc 2/3/5/7/9, conj 0..4, dissoc 1..5)"
+      (and (equal? (cdr (assq 'jolt-assoc base-arities)) '(2 3 5 7 9))
            (equal? (cdr (assq 'jolt-conj base-arities)) '(0 1 2 3 4))
            (equal? (cdr (assq 'jolt-dissoc base-arities)) '(1 2 3 4 5))))
   (ok "every set! override of jolt-{assoc,conj,dissoc} across Chez and Gambit keeps all fixed arities without apply"

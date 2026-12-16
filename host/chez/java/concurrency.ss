@@ -790,7 +790,15 @@
 (define (jolt-agent-send-off a f . args)
   (apply jolt-agent-dispatch 'send-off a f args))
 ;; A send inside a transaction is held as a thunk the commit runs (refs.ss).
+;; The clojure.core agent fns hint their receiver ^clojure.lang.Agent.
+(define (agent-op-check a method)
+  (unless (jolt-agent? a)
+    (jolt-cast-throw a "clojure.lang.Agent"
+                     (jolt-null-invoke (string-append "clojure.lang.Agent." method) "a"))))
+(define agent-dispatch-method
+  "dispatch(clojure.lang.IFn, clojure.lang.ISeq, java.util.concurrent.Executor)")
 (define (jolt-agent-dispatch pool a f . args)
+  (agent-op-check a agent-dispatch-method)
   (cond
     ((jolt-agents-shutdown?)
      (let ((handler (jolt-agent-err-handler a)))
@@ -838,6 +846,7 @@
 ;; await and await-for dispatch their latch action with send on the JVM, so they
 ;; hold the process up as a send does.
 (define (jolt-agent-await . agents)
+  (for-each (lambda (a) (agent-op-check a agent-dispatch-method)) agents)
   (jolt-agent-await-check)
   (unless (null? agents) (exit-hold-pooled!))
   (for-each
@@ -879,8 +888,11 @@
       agents)
     ok))
 
-(define (jolt-agent-error a) (jolt-agent-err a))
+(define (jolt-agent-error a)
+  (agent-op-check a "getError()")
+  (jolt-agent-err a))
 (define (jolt-agent-get-error-mode a)
+  (agent-op-check a "getErrorMode()")
   (keyword #f (symbol->string (jolt-agent-err-mode a))))
 
 ;; Agent.setErrorMode and setErrorHandler are VOID, so set-error-mode! and
@@ -888,9 +900,13 @@
 ;; agent back, which threads but is not what (set-error-mode! a :continue)
 ;; evaluates to on the JVM.
 (define (jolt-agent-set-error-mode! a k)
+  (agent-op-check a "setErrorMode(clojure.lang.Keyword)")
   (jolt-agent-err-mode-set! a (kw->mode k)) jolt-nil)
-(define (jolt-agent-get-error-handler a) (jolt-agent-err-handler a))
+(define (jolt-agent-get-error-handler a)
+  (agent-op-check a "getErrorHandler()")
+  (jolt-agent-err-handler a))
 (define (jolt-agent-set-error-handler! a f)
+  (agent-op-check a "setErrorHandler(clojure.lang.IFn)")
   (jolt-agent-err-handler-set! a f) jolt-nil)
 
 ;; --- clojure.lang.Agent's own method surface --------------------------------
@@ -977,6 +993,7 @@
 ;; -errors restarts with the current state (so it throws on a healthy agent, as on
 ;; the JVM).
 (define (jolt-agent-errors a)
+  (agent-op-check a "getError()")
   (let ((e (jolt-agent-err a))) (if (jolt-nil? e) jolt-nil (list e))))
 (define (jolt-clear-agent-errors a) (jolt-agent-restart a (jolt-agent-state a)))
 
@@ -1008,6 +1025,7 @@
   (let ((clear? (and (pair? opts) (keyword-t? (car opts))
                      (string=? (keyword-t-name (car opts)) "clear-actions")
                      (pair? (cdr opts)) (eq? (cadr opts) #t))))
+    (agent-op-check a "restart(Object, boolean)")
     (jolt-with-monitor a
       (lambda ()
         (jolt-with-mutex (jolt-agent-mu a)
@@ -1294,10 +1312,14 @@
 ;; IBlockingDeref for the timed one) and falls through to deref-future for
 ;; anything that is not, so the cast that fails is always the Future one.
 (define (deref-cast-error x opts)
-  (jolt-host-throwable
-   "java.lang.ClassCastException"
-   (string-append "class " (guard (e (#t "?")) (jolt-class-label x))
-                  " cannot be cast to class java.util.concurrent.Future")))
+  (if (jolt-nil? x)
+      (jolt-host-throwable
+       "java.lang.NullPointerException"
+       (jolt-null-invoke "java.util.concurrent.Future.get(long, java.util.concurrent.TimeUnit)" "fut"))
+      (jolt-host-throwable
+       "java.lang.ClassCastException"
+       (string-append "class " (guard (e (#t "?")) (jolt-class-label x))
+                      " cannot be cast to class java.util.concurrent.Future"))))
 
 ;; realized? for a future/promise/delay. Wrapped over the overlay version in
 ;; post-prelude.ss.
@@ -2359,11 +2381,20 @@
 (define (thread-ctor-args args)            ; -> (group target name)
   (let* ((group (and (pair? args) (thread-group? (car args)) (car args)))
          (rest (if group (cdr args) args))
-         (str-arg (lambda (x) (if (jolt-nil? x) #f (jolt-final-str x)))))
+         (no-ctor (lambda () (throw-no-ctor "java.lang.Thread")))
+         (str-arg (lambda (x) (cond ((jolt-nil? x) #f) ((string? x) x) (else (no-ctor))))))
+    (unless (or (null? rest) (string? (car rest)) (jolt-nil? (car rest)) (thread-runnable? (car rest)))
+      (no-ctor))
     (cond ((null? rest) (list group #f #f))
           ((string? (car rest)) (list group #f (car rest)))           ; (name)
           (else (list group (if (jolt-nil? (car rest)) #f (car rest))
                       (if (pair? (cdr rest)) (str-arg (cadr rest)) #f))))))
+;; Does X fit Thread's Runnable parameter? A fn and any other IFn object do.
+(define (thread-runnable? x)
+  (or (procedure? x) (var-cell? x) (keyword? x) (jolt-symbol? x)
+      (jolt-truthy? (instance-check "java.lang.Runnable" x))
+      (jolt-truthy? (jolt-invoke1 (var-deref "clojure.core" "ifn?") x))
+      (and (iface-method x "run" #f) #t)))
 ;; What Thread.run calls: the target, or #f without one. runnable->thunk and not
 ;; the target itself, since Thread(Runnable) takes any Runnable on the JVM: a
 ;; FutureTask or a reify is no procedure.

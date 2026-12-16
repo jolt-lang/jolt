@@ -48,10 +48,16 @@
 ;; wrappers (split -> split* -> int -> str-split -> vec -> peek/pop, and
 ;; join -> str-join varargs) and go straight to the direct-pvec splitters and
 ;; pre-sized join in natives-str.ss.
+;; split takes a Pattern and nothing else; a string separator is the caller's bug.
+(define (str-split-checked s re limit)
+  (cond ((jolt-nil? s) jolt-nil)
+        ((jolt-regex? re) (str-split-pvec re s limit))
+        (else (jolt-cast-throw re "java.util.regex.Pattern"
+                               (jolt-null-invoke "java.util.regex.Pattern.split(java.lang.CharSequence)" "re")))))
 (def-var! "clojure.string" "split"
   (case-lambda
-    ((s re) (if (jolt-nil? s) jolt-nil (str-split-pvec re s 0)))
-    ((s re limit) (if (jolt-nil? s) jolt-nil (str-split-pvec re s (jolt-int-cast limit))))))
+    ((s re) (str-split-checked s re 0))
+    ((s re limit) (str-split-checked s re (jolt-int-cast limit)))))
 (def-var! "clojure.string" "split-lines"
   (lambda (s) (if (jolt-nil? s) jolt-nil (str-split-crlf-pvec s 0))))
 (def-var! "clojure.string" "join"

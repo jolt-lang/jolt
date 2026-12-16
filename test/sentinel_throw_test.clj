@@ -89,12 +89,15 @@
     (catch Throwable e
       (if (identical? e my-error) :caught-throwable (throw e)))))
 
+;; throwing nil raises a NullPointerException, so the sentinel nil never matches
 (defn f-throw-nil-under-throwable []
   (let [s nil]
     (try
-      (throw s)
-      (catch Throwable e
-        (if (identical? e s) :matched-nil (throw e))))))
+      (try
+        (throw s)
+        (catch Throwable e
+          (if (identical? e s) :matched-nil (throw e))))
+      (catch NullPointerException _ :npe))))
 
 (defn f-shadowed-local []
   (let [s (Exception. "outer")]
@@ -305,7 +308,7 @@
 (check-many "real OOB propagates"  :oob              #(f-real-oob))
 (check-many "Error not Exception"  :propagated-error #(f-error-not-exception))
 (check-many "Error as Throwable"   :caught-throwable #(f-error-as-throwable))
-(check-many "throw nil parity"     :matched-nil      #(f-throw-nil-under-throwable))
+(check-many "throw nil parity"     :npe      #(f-throw-nil-under-throwable))
 (check-many "shadowed local"       "inner-different" #(f-shadowed-local))
 (check-many "binding/finally"      [:outer true]     #(f-binding-finally))
 (check-many "opaque inner catch"   :inner-caught     #(f-opaque-inner))

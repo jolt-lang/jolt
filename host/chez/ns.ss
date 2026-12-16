@@ -532,7 +532,7 @@
         ((symbol-t? d) (symbol-t-name d))
         ((jolt-nil? d)
          (jolt-throw (jolt-host-throwable "java.lang.NullPointerException"
-                                          "namespace designator is nil")))
+                                          (jolt-null-invoke "Object.hashCode()" "key"))))
         (else
          (jolt-throw (jolt-host-throwable
                       "java.lang.ClassCastException"
@@ -951,6 +951,7 @@
 ;; (then a real ns); an unqualified name resolves in the current ns, its :refers,
 ;; then clojure.core. (ns-resolve does the same against an explicit ns.)
 (define (jolt-resolve-1 sym)
+  (check-var-symbol sym "sym")
   (let* ((cns (chez-current-ns))
          (sns (symbol-t-ns sym)) (nm (symbol-t-name sym))
          (c (if (string? sns)
@@ -977,7 +978,12 @@
 
 ;; find-var is Var.find: a namespace that does not exist is the JVM's
 ;; IllegalArgumentException, not a missing var.
+(define (check-var-symbol sym param)
+  (unless (symbol-t? sym)
+    (jolt-cast-throw sym "clojure.lang.Symbol"
+                     (string-append "Cannot read field \"ns\" because \"" param "\" is null"))))
 (define (jolt-find-var sym)
+  (check-var-symbol sym "nsQualifiedSym")
   (let ((sns (symbol-t-ns sym)) (nm (symbol-t-name sym)))
     (cond ((not (string? sns))
            (throw-jvm (quote IllegalArgumentException) "Symbol must be namespace-qualified"))
@@ -1558,6 +1564,7 @@
        (lambda ()
          (let* ((cur (or (var-cell-meta ref) (jolt-hash-map)))
                 (new (apply jolt-invoke f cur args)))
+           (check-meta-map new)
            (var-cell-meta-set! ref new)
            (var-meta-sync-macro! ref new)
            new))))
@@ -1566,12 +1573,14 @@
        (lambda ()
          (let* ((cur (let ((m (jolt-meta ref))) (if (jolt-nil? m) (jolt-hash-map) m)))
                 (new (apply jolt-invoke f cur args)))
+           (check-meta-map new)
            (meta-table-set! ref new)
            new))))
     (else
      (jolt-invoke (jolt-ref-iface-method ref "clojure.lang.IReference" "alterMeta" 3)
                   ref f (list->cseq args)))))
 (define (jolt-reset-meta! ref m)
+  (check-meta-map m)
   (cond
     ((var-cell? ref)
      (jolt-with-meta-monitor ref

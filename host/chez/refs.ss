@@ -495,10 +495,16 @@
                    "java.lang.IllegalStateException"
                    "No transaction running"))))
 
+(define (ref-op-check ref method)
+  (unless (jolt-ref? ref)
+    (jolt-cast-throw ref "clojure.lang.Ref"
+                     (jolt-null-invoke (string-append "clojure.lang.Ref." method) "ref"))))
 (define (jolt-ref-set ref v)
+  (ref-op-check ref "set(Object)")
   (txn-set! (jolt-ref-ensure-txn) ref v))
 
 (define (jolt-alter ref f . args)
+  (ref-op-check ref "alter(clojure.lang.IFn, clojure.lang.ISeq)")
   (let* ((txn (jolt-ref-ensure-txn))
          (v (apply jolt-invoke f (txn-get txn ref) args)))
     (txn-set! txn ref v)))
@@ -506,6 +512,7 @@
 ;; commute never conflicts: the in-txn value starts from the newest committed
 ;; one, and the commit applies the fns again to whatever is newest then.
 (define (jolt-commute ref f . args)
+  (ref-op-check ref "commute(clojure.lang.IFn, clojure.lang.ISeq)")
   (let ((txn (jolt-ref-ensure-txn)))
     (txn-check-running! txn)
     (let* ((vals (jolt-txn-vals txn))
@@ -524,6 +531,7 @@
 ;; ensure: holds other writers off the ref until this transaction finishes, as
 ;; the JVM's read lock does, and waits for a writer that already holds it.
 (define (jolt-ensure ref)
+  (ref-op-check ref "touch()")
   (let ((txn (jolt-ref-ensure-txn)))
     (txn-check-running! txn)
     (unless (memq ref (jolt-txn-ensures txn))
@@ -590,36 +598,21 @@
 ;; silently took the getter branch for 3+ (so (ref-min-history r 1 2) read the
 ;; value instead of raising), and (ref-min-history) died in `car` with a raw
 ;; host error that carried no class, so no catch clause could select it.
-;; nil and a wrong type are different answers on the JVM, because the ^Ref hint
-;; makes these an interface call: a null target is a NullPointerException, a
-;; non-Ref is the cast failure. jolt-class-name itself raises on nil, so the nil
-;; arm has to come first regardless.
-(define (ref-history-arg-check ref)
-  (cond
-    ((jolt-ref? ref) #t)
-    ((jolt-nil? ref)
-     (throw-jvm (quote NullPointerException)
-                "Cannot invoke \"clojure.lang.Ref\" method because \"ref\" is null"))
-    (else
-     (jolt-throw (jolt-host-throwable
-                  "java.lang.ClassCastException"
-                  (string-append "class " (jolt-class-label ref)
-                                 " cannot be cast to class clojure.lang.Ref"))))))
 (define (jolt-ref-history-count ref)
-  (ref-history-arg-check ref)
+  (ref-op-check ref "getHistoryCount()")
   (- (length (jolt-ref-tvals ref)) 1))
 
-(define (make-ref-history-op get set)
+(define (make-ref-history-op which get set)
   (case-lambda
     ((ref)
-     (ref-history-arg-check ref)
+     (ref-op-check ref (string-append "get" which "()"))
      (get ref))
     ((ref n)
-     (ref-history-arg-check ref)
+     (ref-op-check ref (string-append "set" which "(int)"))
      (set ref n)
      ref)))
-(define jolt-ref-min-history (make-ref-history-op jolt-ref-min-hist jolt-ref-min-hist-set!))
-(define jolt-ref-max-history (make-ref-history-op jolt-ref-max-hist jolt-ref-max-hist-set!))
+(define jolt-ref-min-history (make-ref-history-op "MinHistory" jolt-ref-min-hist jolt-ref-min-hist-set!))
+(define jolt-ref-max-history (make-ref-history-op "MaxHistory" jolt-ref-max-hist jolt-ref-max-hist-set!))
 
 ;; --- deref -------------------------------------------------------------------
 ;; Inside a transaction, the in-txn value or the version the read point sees.

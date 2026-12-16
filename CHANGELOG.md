@@ -31,8 +31,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   past a type's limits throw the JDK's `DateTimeException`. They used to roll
   over into the next month or year.
 
+- **Core functions refuse a wrong-type argument as the JVM does.** Several took
+  one and went on:
+  - `with-meta` on a deftype without `IObj`, a map entry or a proxy, and
+    metadata that is no map.
+  - `transient` on a list, a seq or a record, which had copy-on-write
+    transients of jolt's own.
+  - A string, keyword or char in a numeric array, a number in a `char-array` or
+    `boolean-array`, and `aset` of either.
+  - A string where `re-find`, `re-matches`, `re-seq`, `re-matcher` and
+    `clojure.string/split` take a pattern. Use `#","`, or `re-pattern`.
+  - `String.`, `StringBuilder.`, `ArrayList.`, `BigInteger.`, `File.`, `Date.`
+    and `Thread.` with an argument no constructor has.
+
 ### Fixed
 
+- A failed cast names the JVM's class and wording in `compare`, `nth`, `subvec`,
+  the ref, atom, agent and volatile functions, the array functions, `bigint`,
+  `bigdec`, `symbol`, `vec`, `shuffle`, `realized?`, `bases`, `supers` and the
+  struct functions. Some raised a plain `ExceptionInfo` or a Chez message such
+  as `x is not of type #<record type>`. A nil argument's
+  `NullPointerException` says which method was called on what.
+- `(throw nil)` is a `NullPointerException`; it threw nil, which no catch clause
+  could read. `(sort nil coll)` sorts in the natural order.
+- `slurp`, `spit` and `clojure.java.io` print the value they cannot open
+  readably, with its strings quoted.
+- `(seqable? x)` is true of a `StringBuilder` and a `DirectoryStream`.
 - `.with` accepts every `ChronoField` of its type and any adjuster: a `Month`,
   `DayOfWeek`, `Year`, `YearMonth`, `MonthDay` or `LocalDate`. Many threw a plain
   `ExceptionInfo`.

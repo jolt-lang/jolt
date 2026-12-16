@@ -41,10 +41,6 @@
    :label "mapcat is fully lazy at construction",
    :bucket :divergent,
    :features [:host/jvm-interop]}
-  {:suite "clojure.core / leaf batch (complement fnil munge etc.)",
-   :label "supers empty set",
-   :bucket :jvm-raises,
-   :features [:host/jvm-interop]}
   {:suite "clojure.math",
    :label "sqrt",
    :bucket :certified,

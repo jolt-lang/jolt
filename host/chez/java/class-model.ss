@@ -547,7 +547,7 @@
 (def-var! "jolt.host" "class-supers"
   (lambda (x)
     (let ((name (class-key x)))
-      (cond ((not name) jolt-nil)
+      (cond ((not name) (class-arg-check x) jolt-nil)
             ((jch-array-class-name? name) (array-class-fact 0))
             (else
              (let ((as (jch-ancestors-rooted name)))
@@ -596,9 +596,15 @@
                        (cons "java.lang.Object" ds)
                        ds)))
           (if (null? ds) jolt-nil (list->cseq (map jolt-class-for ds))))
-        jolt-nil)))
+        (begin (class-arg-check x) jolt-nil))))
+;; bases and supers hint their argument ^Class; nil is nil
+(define (class-arg-check x)
+  (unless (or (jolt-nil? x) (jclass? x) (procedure? x)) (jolt-cast-throw x "java.lang.Class")))
 (def-var! "jolt.host" "class-bases" jolt-class-bases)
-(def-var! "clojure.core" "bases" jolt-class-bases)
+(def-var! "clojure.core" "bases"
+  (lambda (c)
+    (when (string? c) (class-arg-check c))
+    (jolt-class-bases c)))
 ;; is X a class value — a jclass, a deftype ctor, or a name string the host
 ;; graph models?
 (def-var! "jolt.host" "class-value?"

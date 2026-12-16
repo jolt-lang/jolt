@@ -33,7 +33,7 @@
 (define (->int-throw x)
   (if (jolt-nil? x)
       (jolt-throw (jolt-host-throwable "java.lang.NullPointerException"
-                                       "bit operation not supported for: nil"))
+                                       "Cannot invoke \"Object.getClass()\" because \"x\" is null"))
       (throw-jvm (quote IllegalArgumentException)
                  (string-append "bit operation not supported for: class "
                                 (if (and (number? x) (exact? x) (integer? x))

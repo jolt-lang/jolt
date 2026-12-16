@@ -86,6 +86,8 @@
       (lambda () (set-virtual-register! jolt-vreg-print-readably #f))
       (jolt-masked-body (lambda () (jolt-pr-readable v)))
       (jolt-masked-after lv (set-virtual-register! jolt-vreg-print-readably prev)))))
+;; seq.ss jolt-cast-throw for core fns written in Clojure: (cast-throw x "java.lang.Class" npe).
+(def-var! "jolt.host" "cast-throw" jolt-cast-throw)
 (def-var! "clojure.core" "__print1" jolt-print-one)
 
 ;; str: a top-level string/scalar renders as jolt-str-render-one (raw string,
@@ -230,18 +232,23 @@
 ;; A nil s answers nil, as clojure.string's fns do (nil-punning; the JVM
 ;; throws NullPointerException, a :permissive divergence). The indices are not
 ;; looked at then, as (get nil k) does not look at k.
+;; An int parameter of a String method, which RT.intCast reads.
+(define (subs-idx n)
+  (cond ((fixnum? n) n)
+        ((or (number? n) (jfloat? n) (jolt-num-slow? n)) (jolt->idx n))
+        (else (jolt-nth-index-throw n))))
 (define jolt-subs
   (case-lambda
     ((s start)
      (if (jolt-nil? s)
          jolt-nil
          (let ((s (jolt-need-string s)))
-           (jolt-substr s (jolt->idx start) (string-length s)))))
+           (jolt-substr s (subs-idx start) (string-length s)))))
     ((s start end)
      (if (jolt-nil? s)
          jolt-nil
          (let ((s (jolt-need-string s)))
-           (jolt-substr s (jolt->idx start) (jolt->idx end)))))))
+           (jolt-substr s (subs-idx start) (subs-idx end)))))))
 
 ;; natives-array.ss supplies the backing vector of a reference array for vec
 ;; and sort. Hosts without that shim take the usual seq path.
@@ -279,7 +286,14 @@
      (let ((t (jolt-transient-new (make-pvec (vector)))))
        (into-fold (lambda (acc x) (jolt-conj! acc x)) t coll)
        (jolt-persistent! t)))
-    (else (make-pvec (list->vector (seq->list coll))))))
+    ((or (cseq? coll) (jolt-lazyseq? coll)) (make-pvec (list->vector (seq->list coll))))
+    (else (check-to-array coll) (make-pvec (list->vector (seq->list coll))))))
+;; RT.toArray's refusal, which vec and to-array make of a value they cannot walk.
+(define (check-to-array coll)
+  (unless (or (pvec? coll) (cseq? coll) (jolt-lazyseq? coll) (pmap? coll) (pset? coll) (string? coll)
+              (jolt-nil? coll) (jolt-truthy? (jolt-invoke1 (var-deref "clojure.core" "seqable?") coll)))
+    (throw-jvm (quote RuntimeException)
+               (string-append "Unable to convert: class " (jolt-class-label coll) " to Object[]"))))
 
 ;; The one-argument string spelling splits on the FIRST slash, except at
 ;; either end: this is that slash's index, or #f. A macro, and each caller
@@ -322,7 +336,8 @@
      (keyword (cond ((string? ns) ns)
                     ((or (jolt-nil? ns) (not ns)) #f)
                     (else (jolt-cast-throw ns "java.lang.String")))
-              (if (string? name) name (jolt-cast-throw name "java.lang.String"))))
+              (if (string? name) name
+                  (jolt-cast-throw name "java.lang.String" (jolt-null-invoke "String.hashCode()" "this.name")))))
     (args (throw-jvm (quote ArityException) "Wrong number of args passed to: keyword"))))
 
 ;; A case-lambda, not (. args): symbol is called per token by tools.reader and
@@ -351,18 +366,14 @@
          ((keyword? a) (jolt-symbol (keyword-t-ns a) (keyword-t-name a)))
          ;; (symbol a-var) -> the var's qualified symbol (clojure.spec.alpha/->sym).
          ((var-cell? a) (jolt-symbol (var-cell-ns a) (var-cell-name a)))
-         (else (throw-jvm (quote IllegalArgumentException) (string-append "no conversion to symbol: " (jolt-final-str a))))))
+         (else (throw-jvm (quote IllegalArgumentException) "no conversion to symbol"))))
     ;; (symbol ns name): a nil namespace is the no-ns sentinel #f (NOT jolt-nil),
     ;; so (symbol nil "x") equals (symbol "x") and the reader literal 'x — jolt=
     ;; compares ns with strict equal?, so a jolt-nil ns would differ from #f.
     ((ns nm)
      (begin
-       (unless (or (jolt-nil? ns) (string? ns))
-         (throw-jvm (quote ClassCastException)
-                    (string-append (jolt-final-str ns) " cannot be cast to java.lang.String")))
-       (unless (string? nm)
-         (throw-jvm (quote ClassCastException)
-                    (string-append (jolt-final-str nm) " cannot be cast to java.lang.String")))
+       (unless (or (jolt-nil? ns) (string? ns)) (jolt-cast-throw ns "java.lang.String"))
+       (unless (string? nm) (jolt-cast-throw nm "java.lang.String"))
        (jolt-symbol/unpooled (if (jolt-nil? ns) #f ns) nm)))
     (args (throw-jvm (quote ArityException) "Wrong number of args passed to: symbol"))))
 
@@ -451,6 +462,8 @@
         ((number? x) (exact->inexact x))
         ((jsurr? x) (exact->inexact (jsurr-unit x)))
         ((jfloat? x) (jfloat-fl x))
+        ((jolt-nil? x)
+         (jolt-cast-throw x "java.lang.Number" (jolt-null-invoke "java.lang.Number.doubleValue()" "x")))
         (else (jolt-double-slow x))))
 
 ;; compare: 3-way, returns an EXACT integer (= JVM compare -> int).
@@ -520,7 +533,20 @@
 ;; model whether the value is Comparable (it installs that answer here, over
 ;; jolt-compare-incomparable, which stays the refusal it falls back to).
 (define (jolt-compare-incomparable a b)
-  (throw-jvm (quote ClassCastException) (string-append (jolt-final-str a) " cannot be compared to " (jolt-final-str b))))
+  (cond
+    ;; Util.compare takes a Number pair through Numbers.compare, so the second
+    ;; is cast to Number; everything else is ((Comparable) a).compareTo(b),
+    ;; which casts b to the class a compares itself with
+    ((or (number? a) (jfloat? a) (jolt-num-slow? a)) (jolt-cast-throw b "java.lang.Number"))
+    ((pvec? a) (jolt-cast-throw b "clojure.lang.IPersistentVector"))
+    ((or (string? a) (keyword? a) (symbol-t? a) (char? a) (boolean? a) (comparable-class? a))
+     (jolt-cast-throw b (compare-to-class a)))
+    (else (jolt-cast-throw a "java.lang.Comparable"))))
+;; The same refusal for a comparison a library registers (jolt.time's).
+(def-var! "jolt.host" "compare-refuse" (lambda (a b) (jolt-compare-incomparable a b)))
+;; Both answered by the class model (java/host-class.ss).
+(define (comparable-class? x) #f)
+(define (compare-to-class x) (jolt-class-label x))
 (define jolt-compare-miss jolt-compare-incomparable)
 (define (register-compare-arm! pred handler)
   (compare-arm-reject-fast-type! 'register-compare-arm! pred)
@@ -689,6 +715,12 @@
                  ((char? x) (char->integer x))
                  ((jsurr? x) (jsurr-unit x))
                  ((and (number? x) (exact? x)) (truncate x))
+                 ((jolt-nil? x)
+                  (jolt-cast-throw x "java.lang.Number"
+                                   (jolt-null-invoke (if (string=? name "char")
+                                                         "java.lang.Number.longValue()"
+                                                         "java.lang.Number.doubleValue()")
+                                                     "x")))
                  (else (jolt-cast-truncate-slow x)))))
     (cond ((and (>= n lo) (<= n hi)) n)
           ;; RT.longCast takes a Ratio through its BigInteger, so the refusal
@@ -742,7 +774,10 @@
                     ((char? x) (char->integer x))
                     ((jsurr? x) (jsurr-unit x))
                     ((and (number? x) (exact? x)) (truncate x))
-                    (else (jolt-cast-truncate-slow x)))))
+                    ;; a number outside the tower has the hook; anything else is cast
+                    ;; to Character
+                    ((jolt-num-slow? x) (jolt-cast-truncate-slow x))
+                    (else (jolt-int-cast-throw x)))))
        ;; RT.intCast(Object) narrows through longCast first, so a value past
        ;; the long range (a BigInt, a ratio truncating past it) is longCast's
        ;; IllegalArgumentException naming the truncated value, not the overflow.
@@ -816,6 +851,8 @@
         ;; idiom, and it still works. jolt used to answer 97 here (found by the
         ;; JVM certification of the new corpus rows).
         ((char? x) (jolt-num-cast-throw x))
+        ((jolt-nil? x)
+         (jolt-cast-throw x "java.lang.Number" (jolt-null-invoke "java.lang.Number.longValue()" "x")))
         ;; an exact integer wraps (long narrowing); a double SATURATES (Java's
         ;; double->long conversion clamps at the bounds, NaN is 0).
         ((and (number? x) (exact? x)) (jolt-wrap64 (truncate x)))
@@ -851,6 +888,7 @@
              ((>= x 2147483648.0) 2147483647)
              ((<= x -2147483648.0) -2147483648)
              (else (jolt-flonum->integer x)))))
+    ((not (or (number? x) (jolt-num-slow? x))) (jolt-int-cast-throw x))
     (else
      (let ((i (bitwise-and (jolt-unchecked-long x) #xffffffff)))
        (if (>= i #x80000000) (- i #x100000000) i)))))
@@ -889,10 +927,8 @@
   (lambda (x)
     (if (and (number? x) (exact? x) (rational? x) (not (integer? x)))
         (f x)
-        (jolt-throw (jolt-host-throwable
-                     "java.lang.ClassCastException"
-                     (string-append "class " (guard (e (#t "?")) (jolt-class-label x))
-                                    " cannot be cast to class clojure.lang.Ratio"))))))
+        (jolt-cast-throw x "clojure.lang.Ratio"
+                         (string-append "Cannot read field \"" name "\" because \"r\" is null")))))
 (def-var! "clojure.core" "numerator" (jolt-ratio-part "numerator" numerator))
 (def-var! "clojure.core" "denominator" (jolt-ratio-part "denominator" denominator))
 (def-var! "clojure.core" "compare" jolt-compare)

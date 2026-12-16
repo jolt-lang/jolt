@@ -515,6 +515,8 @@
   (let ((n (guard (e (#t #f)) (jolt-class-label x)))) (if (string? n) n "java.lang.Object")))
 (define (jvm-cast-fail-named from to)
   (throw-jvm 'ClassCastException (jvm-checkcast-message from to)))
+(define (throw-no-ctor fqn)
+  (throw-jvm 'IllegalArgumentException (string-append "No matching ctor found for class " fqn)))
 (define (jolt-checkcast-fail x to)
   (throw-jvm 'ClassCastException (jvm-checkcast-message (jolt-cast-class-label x) to)))
 (define (jolt-reflect-cast-fail x to . npe)

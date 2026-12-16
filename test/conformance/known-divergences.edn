@@ -657,16 +657,56 @@
            :jvm "throws IllegalArgumentException"
            :jolt "[[1] (2)]"}
    :note "Found by make fuzz (jolt-xj4ka). A Float, Long, Double, String, Keyword, Symbol, Character or Boolean head is checked as the JVM checks it. Verified against Clojure 1.12.5."}
-  ;; transient on a record rides the copy-on-write transient that lists and seqs
-  ;; use (host/chez/transients.ss), the same superset as theirs.
+  ;; What jolt still takes where the JVM refuses an argument's type, found by
+  ;; calling core's functions with wrong-type arguments (jolt-9cm3d).
   {:category :permissive
-   :behavior "(transient (->R 1)) — a record"
-   :jvm "throws ClassCastException (a record is not IEditableCollection)"
-   :jolt "a copy-on-write transient over the record"
-   :check {:expr "(do (defrecord TrR [a]) (count (persistent! (conj! (transient (->TrR 1)) [:b 2]))))"
-           :jvm "throws ClassCastException"
-           :jolt "2"}
-   :note "Found by make fuzz (jolt-7tp73). Sorted colls are refused as on the JVM. Verified against Clojure 1.12.5."}
+   :behavior "(throw 1) — a value that is no Throwable"
+   :jvm "throws ClassCastException (Long cannot be cast to Throwable)"
+   :jolt "throws the value itself, which (catch :default e) and (catch Throwable e) bind"
+   :check {:expr "(try (throw (identity 1)) (catch Throwable e (if (number? e) e (keyword (.getSimpleName (class e))))))"
+           :jvm ":ClassCastException"
+           :jolt "1"}
+   :note "ClojureScript's rule, which the :default catch clause exists for. (throw nil) is the JVM's NullPointerException."}
+  {:category :permissive
+   :behavior "a struct map accessor over a map that is no struct map"
+   :jvm "throws ClassCastException (PersistentStructMap)"
+   :jolt "reads the key"
+   :check {:expr "(try ((accessor (create-struct :a) :a) {:a 1}) (catch ClassCastException _ :cce))"
+           :jvm ":cce"
+           :jolt "1"}
+   :note "A struct map is a plain map on jolt, so there is no class to tell the two apart by."}
+  {:category :permissive
+   :behavior "vec and to-array of a Seqable or CharSequence that is no Iterable"
+   :jvm "throws RuntimeException (Unable to convert: class X to Object[])"
+   :jolt "the vector of its seq"
+   :check {:expr "(try (vec (StringBuilder. \"ab\")) (catch RuntimeException _ :refused))"
+           :jvm ":refused"
+           :jolt "[\\a \\b]"}
+   :note "RT.toArray knows Iterable, Map, String and arrays, not Seqable, though seq takes the same value on both."}
+  {:category :host-model
+   :behavior "(aget 1 0) — aget of a value that is neither an array nor indexed"
+   :jvm "IllegalArgumentException (No matching method aget found taking 2 args)"
+   :jolt "UnsupportedOperationException (nth not supported on this type)"
+   :check {:expr "(try (aget (identity 1) 0) (catch RuntimeException e (keyword (.getSimpleName (class e)))))"
+           :jvm ":IllegalArgumentException"
+           :jolt ":UnsupportedOperationException"}
+   :note "aget reads a vector or a string on jolt (the entry above), so it compiles to nth and refuses in nth's words."}
+  {:category :strictness
+   :behavior "(symbol \"a\" nil)"
+   :jvm "a symbol whose name is null, printing as a/null"
+   :jolt "NullPointerException, as (keyword \"a\" nil) is on both"
+   :check {:expr "(try (str (symbol \"a\" (identity nil))) (catch NullPointerException _ :npe))"
+           :jvm "\"a/null\""
+           :jolt ":npe"}
+   :note "A symbol without a name breaks name, = and the printer; nothing can be done with one."}
+  {:category :host-model
+   :behavior "(with-meta (promise) m)"
+   :jvm "a copy of the promise's reify over the same latch"
+   :jolt "throws ClassCastException (IObj)"
+   :check {:expr "(try (meta (with-meta (promise) {:a 1})) (catch ClassCastException _ :cce))"
+           :jvm "{:a 1}"
+           :jolt ":cce"}
+   :note "A jolt promise is a record owning its lock and value, not a reify closing over them, so a copy would be a second promise."}
   ;; doseq with an unknown keyword among its bindings: the reference fails from
   ;; inside its own expansion (a NullPointerException, its "steppair" is null),
   ;; while for refuses the same keyword by name. jolt refuses both by name.
@@ -2458,7 +2498,6 @@
    {:suite "untested / protocols: extend + extends?", :label "extends? after extend", :category :host-model}
    {:suite "untested / protocols: extend + extends?", :label "extends? without", :category :host-model}
    {:suite "core / extenders", :label "extends? on inline defrecord impl", :category :host-model}
-   {:suite "clojure.core / leaf batch (complement fnil munge etc.)", :label "supers empty set", :category :host-model}
 
    ;; JVM-shape stubs: the typed coercion views are identity, and there are no
    ;; proxies and no Iterator/Enumeration, so the proxy fns answer for the nil
