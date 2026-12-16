@@ -204,14 +204,44 @@
 ;; The then-branch env of an `if`: a local the test proves (double? x) is a
 ;; flonum there, so its arithmetic takes the fl ops (case-based narrowing; see
 ;; jolt.passes.fold/truthy-type-tests, which also reads `and` chains).
-;; Only an untyped local narrows. It stays boxed: the JVM holds an Object there,
-;; so a cast over it answers what a boxed Double's does.
+;; Only an untyped local (or a maybe-double from a nilable field read) narrows.
+;; It stays boxed: the JVM holds an Object there, so a cast over it answers what
+;; a boxed Double's does.
+(defn- maybe-double-kind? [k] (or (= k :double) (= k :double?)))
+(defn- nonnil-local-names [test]
+  (case (get test :op)
+    :local [(get test :name)]
+    :invoke
+    (let [f (get test :fn) args (get test :args)]
+      (if (and (= :var (get f :op)) (= "clojure.core" (get f :ns))
+               (= "some?" (get f :name)) (= 1 (count args))
+               (= :local (get (nth args 0) :op)))
+        [(get (nth args 0) :name)]
+        []))
+    []))
+(defn- nil-test-local [test]
+  (when (= :invoke (get test :op))
+    (let [f (get test :fn) args (get test :args)]
+      (when (and (= :var (get f :op)) (= "clojure.core" (get f :ns))
+                 (= "nil?" (get f :name)) (= 1 (count args))
+                 (= :local (get (nth args 0) :op)))
+        (get (nth args 0) :name)))))
+(defn- narrow-maybe-double [tenv names]
+  (reduce (fn [te nm]
+            (if (= :double? (get te nm)) (assoc te nm :double) te))
+          tenv names))
 (defn- then-env [test tenv]
-  (reduce-kv (fn [te nm pred]
-               (if (and (= pred "double?") (nil? (get te nm)))
-                 (rebind-boxed (assoc te nm :double) nm true)
-                 te))
-             tenv (truthy-type-tests test)))
+  (let [te (reduce-kv (fn [te nm pred]
+                        (if (and (= pred "double?")
+                                 (let [cur (get te nm)] (or (nil? cur) (= cur :double?))))
+                          (rebind-boxed (assoc te nm :double) nm true)
+                          te))
+                      tenv (truthy-type-tests test))]
+    (narrow-maybe-double te (nonnil-local-names test))))
+(defn- else-env [test tenv]
+  (if-let [nm (nil-test-local test)]
+    (narrow-maybe-double tenv [nm])
+    tenv))
 
 ;; A let's bindings analyzed in its scope order (jolt.ir/thread-bindings): each
 ;; name gets its init's kind and boxedness. A letfn sibling is bound with no
@@ -240,7 +270,7 @@
       (= op :let) (recur-kinds (get node :body) (nth (let-scope node tenv) 0))
       (= op :let-values) (recur-kinds (:body node) (apply dissoc tenv (:names node)))
       (= op :if) (concat (recur-kinds (get node :then) (then-env (get node :test) tenv))
-                         (recur-kinds (get node :else) tenv))
+                         (recur-kinds (get node :else) (else-env (get node :test) tenv)))
       (= op :do) (recur-kinds (get node :ret) tenv)
       :else [])))
 
@@ -722,6 +752,9 @@
       ;; a field read the structural inference proved is a flonum (a ^double record
       ;; field) is a :double operand — so (* (:x v) (:x v)) unboxes. The read itself
       ;; isn't lowered here; it keeps its keyword/jrec-field-at emit.
+      ;; A nilable double read is maybe-double: it does not specialize arithmetic
+      ;; directly, and a non-nil guard narrows it to :double in the branch.
+      (and (= :double (get node :num-read)) (get node :num-nilable)) [:double? node1]
       (= :double (get node :num-read)) [:double node1]
       ;; a call to a var with a declared numeric return (^double/^long) yields that
       ;; kind, so an accumulator over the result types. The call itself isn't an
@@ -806,9 +839,11 @@
 (defn- an-if [node tenv]
   (let [tr (an (get node :test) tenv)
         thn (an (get node :then) (then-env (get node :test) tenv))
-        els (an (get node :else) tenv)
+        els (an (get node :else) (else-env (get node :test) tenv))
         tk (nth thn 0) ek (nth els 0)]
-    [(if (= tk ek) tk nil)
+    [(cond (= tk ek) tk
+           (and (maybe-double-kind? tk) (maybe-double-kind? ek)) :double?
+           :else nil)
      (assoc node :test (nth tr 1) :then (nth thn 1) :else (nth els 1))]))
 
 (defn- an-do [node tenv]

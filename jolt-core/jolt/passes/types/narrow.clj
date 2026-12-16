@@ -89,7 +89,10 @@
 ;; structural info, a declared hint, a scalar union, or :num tested by double?
 (defn- narrowable? [cur t]
   (or (nil? cur) (= cur :any) (= cur :truthy) (some? (decl-of cur)) (union-type? cur)
-      (and (= cur :num) (= t :double))))
+      (and (= cur :num) (= t :double))
+      ;; a type test on a nilable scalar/container proves the tested type (and
+      ;; non-nil) in the then branch, e.g. (if (string? s) ...) on str-or-nil.
+      (nilable? cur)))
 (defn- narrow-type-tests [tenv test]
   (reduce-kv (fn [te nm pred]
                (let [t (get type-test-preds pred)]

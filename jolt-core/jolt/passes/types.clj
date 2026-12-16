@@ -17,7 +17,7 @@
              [velem vec-type? mk-vec mk-set mk-struct
               join-t join type-depth cap struct-safe? field-type
               mark-struct truthy-type? num-ret-fns vector-ret-fns
-              str-ret-fns string-ns-ret-fns nilable?
+              str-ret-fns string-ns-ret-fns nilable? strip-nilable
               interop-ret-type decl decl-of erase-decl]]
             [jolt.passes.types.records :refer
              [*field-type-box* record-type-from-entry record-t? map->-self-for-record?
@@ -487,7 +487,12 @@
     ;; a flonum field read is a :double operand for the numeric pass (fl-ops); the
     ;; lookup itself still emits as a keyword/jrec-field-at read, this only feeds
     ;; its kind up so (* (:x v) (:x v)) over a ^double-fielded record unboxes.
-    [rt (if (= rt :double) (ann-ir node' :num-read :double) node')]))
+    ;; A nilable flonum read carries :num-nilable too: the numeric pass propagates
+    ;; it as maybe-double and only unboxes after a non-nil guard narrows it.
+    [rt (cond (= rt :double) (ann-ir node' :num-read :double)
+              (and (nilable? rt) (= :double (strip-nilable rt)))
+              (ann-ir node' :num-read :double :num-nilable true)
+              :else node')]))
 
 (defn- infer-get-lookup
   "(get m :k [default]): the keyword-lookup result type, when the key is a constant
@@ -501,7 +506,10 @@
         dr (when (= n 3) (infer (nth args 2) tenv env))
         rt (if dr (join ft (ty dr)) ft)
         node' (assoc-ir node :args (keep-mapped args (if dr [msub (nd kr) (nd dr)] [msub (nd kr)])))]
-    [rt (if (= rt :double) (ann-ir node' :num-read :double) node')]))
+    [rt (cond (= rt :double) (ann-ir node' :num-read :double)
+              (and (nilable? rt) (= :double (strip-nilable rt)))
+              (ann-ir node' :num-read :double :num-nilable true)
+              :else node')]))
 
 ;; The accumulator of a reduce closure is the init only on the FIRST call; on every
 ;; later one it is what the closure returned. Its type is therefore the least
@@ -778,8 +786,12 @@
 ;; stamp the rewritten call with what the back end reads: a :double read, the
 ;; devirt target, and the string primitive a proven-string call lowers to.
 (defn- annotate-call-node [c ares node rt maybe-dbl devirt]
-  (let [rt1 (if (and (= rt :double) (not maybe-dbl))
-              (ann-ir node :num-read :double) node)
+  (let [rt1 (cond
+              (and (= rt :double) (not maybe-dbl))
+              (ann-ir node :num-read :double)
+              (and (nilable? rt) (= :double (strip-nilable rt)) (not maybe-dbl))
+              (ann-ir node :num-read :double :num-nilable true)
+              :else node)
         rt2 (if devirt
               (ann-ir rt1 :devirt-type (nth devirt 0) :devirt-proto (nth devirt 1)
                         :devirt-method (nth devirt 2))

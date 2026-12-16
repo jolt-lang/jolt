@@ -1620,6 +1620,7 @@ degradedbacktrace:
 # the then-branch narrows x to non-nil, so its field reads bare-index and unbox.
 narrow:
 	@$(CHEZ) --script host/chez/run-narrow.ss
+	@$(CHEZ) --script host/chez/run-nilable-scalar.ss
 
 # The direct call shapes of a --direct-link build: seed vars called through a
 # load-bound root, the unhinted string/keyword interop guard, the unchecked

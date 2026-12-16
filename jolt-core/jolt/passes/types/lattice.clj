@@ -35,6 +35,20 @@
 (defn mk-vec [t] {:vec (if t t :any)})
 (defn mk-set [t] {:set (if t t :any)})
 (defn mk-struct [fs] {:struct fs})
+;; Nilability is orthogonal to the concrete type: a struct marks it with
+;; :nilable beside its :struct map, while a scalar/string/vector type is wrapped
+;; in {:nilable true :nilable-base T}. The wrapper is opaque to every type
+;; predicate (vec-type?/set-type?/struct-type? key on their own field), so an
+;; unguarded nilable value cannot take a specialization meant for the non-nil
+;; type; flow narrowing strips the wrapper in the branch a nil check proves.
+(defn nilable? [t] (and (map? t) (get t :nilable) true))
+(defn strip-nilable [t]
+  (if (nilable? t)
+    (if (contains? t :nilable-base) (get t :nilable-base) (dissoc t :nilable))
+    t))
+(defn nilable-wrappable? [t]
+  (or (= t :num) (= t :double) (= t :str) (= t :kw) (= t :phm) (= t :truthy)
+      (vec-type? t) (set-type? t)))
 
 ;; Bounded union types (RFC 0006). A union {:union #{T...}} records
 ;; that a value is provably one of a small, fixed set of SCALAR types — what
@@ -109,12 +123,15 @@
           {} (distinct (concat (keys fa) (keys fb)))))
 ;; :nil is the type of a literal nil. With a struct it forms a NILABLE struct —
 ;; field reads still bare-index (jrec-field-at falls back to jolt-get on nil), but
-;; some?/nil? won't fold and a guard narrows it back to non-nil. With anything
-;; else it widens to :any (nil is not a safe scalar/vec — no fl/fx, no bare elem).
+;; some?/nil? won't fold and a guard narrows it back to non-nil. With a concrete
+;; scalar/string/vector it forms a nilable wrapper whose base type flows through
+;; joins and a guard narrows back to the base; anything else still widens to :any.
 ;; `o` is the other (non-:nil) side of the join.
 (defn- join-with-nil [o]
   (cond (= o :nil) :nil
+        (nilable? o) o
         (struct-type? o) (assoc o :nilable true)
+        (nilable-wrappable? o) {:nilable true :nilable-base o}
         :else :any))
 (defn- join-structs [a b]
   (let [same-rec? (and (get a :type) (= (get a :type) (get b :type))
@@ -147,6 +164,12 @@
     (nil? a) b
     (nil? b) a
     (or (= a :nil) (= b :nil)) (join-with-nil (if (= a :nil) b a))
+    ;; a nilable side joins its base with the other side's base, then keeps the
+    ;; nil arm if the joined base is concrete. Joining through the wrapper this
+    ;; way preserves "double-or-nil" across if joins and repeated ctor sites.
+    (or (nilable? a) (nilable? b))
+      (let [j (join-t (strip-nilable a) (strip-nilable b))]
+        (if (or (= j :any) (= j :nil) (nilable? j)) j (join-with-nil j)))
     ;; :double is a flonum refinement of :num: two doubles stay :double (caught by
     ;; = above), but a double joined with anything else loses the flonum guarantee
     ;; and widens to :num before joining — so a param is :double only when EVERY
@@ -195,8 +218,6 @@
     (let [ft (get (sfields t) k :any)]
       (if (get t :nilable) (join-t :nil ft) ft))
     :any))
-(defn nilable? [t] (and (map? t) (get t :nilable) true))
-(defn strip-nilable [t] (if (and (map? t) (get t :nilable)) (dissoc t :nilable) t))
 ;; Shape (hidden class). A struct type for a RECORD carries its complete layout
 ;; — :shape, the declared field vector — so the back end represents it as a
 ;; tuple and reads a field by bare index. A struct type from a JOIN or from

@@ -6,7 +6,7 @@
   lattice — no inference walk — so jolt.passes.types and the narrowing rules
   (jolt.passes.types.narrow) both build on it."
   (:require [jolt.passes.types.lattice :refer
-             [struct-type? mk-struct join nilable? decl]]))
+             [struct-type? mk-struct join nilable? strip-nilable nilable-wrappable? decl]]))
 
 ;; inferred record field types: ctor-key "ns/->Name" -> {field-kw -> type}. Each
 ;; field's type is the CLOSED join of its ctor-argument types across every reachable
@@ -90,24 +90,30 @@
 ;; fixpoint round and never value-equaling, so the field-type loop wouldn't converge.
 ;; The shallow form is stable and all the read/mark machinery needs (it keys off
 ;; :type/:shape/:nilable, not nested fields — a nilable struct's subfields read :any).
-(defn shallow-field-type [t]
+(defn- shallow-field-type* [t rich?]
   (cond
     ;; Option B: only a genuine all-flonum ctor-arg join unboxes. A :num (integer/
     ;; mixed) join reads :any, so flonum arithmetic over it stays generic — dbl
     ;; contagion is reserved for :double fields (the all-flonum->:double spec).
     (= t :double) t
+    (nilable? t) (let [b (strip-nilable t)]
+                   (cond
+                     ;; a nilable scalar/string/vector keeps its base wrapper so a
+                     ;; guarded read narrows and specializes; unguarded reads stay
+                     ;; opaque (no fl op or string native on nil).
+                     (and (not (struct-type? b)) (nilable-wrappable? b)) t
+                     (struct-type? b) (let [base {:type (get b :type) :struct {} :shape (get b :shape)}]
+                                        (assoc base :nilable true))
+                     :else :any))
     (struct-type? t) (let [base {:type (get t :type) :struct {} :shape (get t :shape)}]
                        (if (nilable? t) (assoc base :nilable true) base))
+    (and rich? (= t :num)) t
     :else :any))
+(defn shallow-field-type [t] (shallow-field-type* t false))
 ;; the rich variant keeps :num, so a specialized clone's :num field reads type :num
 ;; and dbl-arith? contagions them beside a proven :double operand (the invariant).
 ;; Feeds the rich field types only; never the shared path.
-(defn shallow-field-type-rich [t]
-  (cond
-    (or (= t :double) (= t :num)) t
-    (struct-type? t) (let [base {:type (get t :type) :struct {} :shape (get t :shape)}]
-                       (if (nilable? t) (assoc base :nilable true) base))
-    :else :any))
+(defn shallow-field-type-rich [t] (shallow-field-type* t true))
 (defn derive-field-types [unit joins demoted escaped shallow]
   (reduce-kv
     (fn [m ctor-key argts]
