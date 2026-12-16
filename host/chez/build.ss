@@ -1216,7 +1216,7 @@
     ;; load left off unless seeded
     ((var-deref "jolt.backend-scheme" "seed-fnsrc-ns-counter!") ns bld-name-base)))
 
-(define (bld-wp-infer! ordered)
+(define (bld-wp-infer! ordered tree-shake? entry-ns)
   ;; the build's compilation unit (ei-unit) is created + published by the build setup
   ;; before any flag is set, so the whole-program seeds set here — and the mode flags —
   ;; land on the one unit the per-form emit reads.
@@ -1284,8 +1284,16 @@
              jolt-ns-load-vars-pop!)
           (set! ns-nodes (cons (cons (car nf) (reverse per-ns)) ns-nodes))))
       ordered)
-    (ei-timed "wp: fixpoint"
-      (lambda () (jolt-wp-infer! (ei-unit) (apply jolt-vector (reverse nodes)))))
+    (let* ((all-nodes (reverse nodes))
+           (wp-nodes (if tree-shake?
+                         (let ((kept (dce-wp-reachable-nodes all-nodes entry-ns)))
+                           (when (getenv "JOLT_WP_TRACE")
+                             (display (string-append "[wp] reachable nodes " (number->string (length kept))
+                                                     " of " (number->string (length all-nodes)) "\n")))
+                           kept)
+                         all-nodes)))
+      (ei-timed "wp: fixpoint"
+        (lambda () (jolt-wp-infer! (ei-unit) (apply jolt-vector wp-nodes)))))
     ;; contagion clone-site pre-pass: an impl worth a specialized clone is one that is
     ;; BOTH contagion-eligible (:num field beside a proven :double) AND reached by a
     ;; devirtualized call site. Run per-ns after wp-infer! (rich field types must be
@@ -3124,7 +3132,7 @@
                 ;; (run-passes still annotates from explicit ^double/^long hints).
                 (when (and (not (getenv "JOLT_NO_WP_INFER"))
                            (or (string=? mode "release") (string=? mode "optimized")))
-                  (let ((wp-cached (bld-wp-infer! ordered)))
+                  (let ((wp-cached (bld-wp-infer! ordered tree-shake? entry-ns)))
                     (for-each (lambda (p) (ei-set-cached! (car p) (cdr p))) wp-cached)))
                 (ei-mark! "whole-program inference")
                 (ei-acc-report!))

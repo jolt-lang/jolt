@@ -253,6 +253,30 @@ run_local_case allow-dynamic-partial-app app.core "" "" bail "" \
 run_local_case allow-dynamic-eval-app app.core "" "" bail "" \
   "  app.core/compute -> clojure.core/eval"
 
+# Whole-program inference ignores --tree-shake-dead defs: wp-dead-app has a live
+# hot fn called with a flonum from -main, and an unreachable dead def calling it
+# with a string. Before the wp input filter, dead's call site joined hot's param
+# to :any and the live body stayed generic; now dead is filtered out of the
+# fixpoint, so the shaken app unit unboxes hot to fl* while the output matches.
+wpdead="$root/test/chez/wp-dead-app"
+if [ -d "$wpdead" ]; then
+  wd0="$tmp/wp-dead-plain"; wd1="$tmp/wp-dead-shake"
+  if ! JOLT_PWD="$wpdead" "$jolt" build -m app.core -o "$wd0" >"$tmp/wpd0-out" 2>&1; then
+    echo "  - wp-dead-app: FAIL (default build)"; tail -5 "$tmp/wpd0-out" | sed 's/^/      /'; fail=1
+  elif ! JOLT_PWD="$wpdead" "$jolt" build -m app.core -o "$wd1" --tree-shake >"$tmp/wpd1-out" 2>&1; then
+    echo "  - wp-dead-app: FAIL (--tree-shake build)"; tail -5 "$tmp/wpd1-out" | sed 's/^/      /'; fail=1
+  else
+    wdo0="$(cd "$wpdead" && "$wd0" 2>&1)"; wdo1="$(cd "$wpdead" && "$wd1" 2>&1)"
+    if [ "$wdo0" != "$wdo1" ] || [ "$wdo1" != "9.0" ]; then
+      echo "  - wp-dead-app: FAIL (output differs: plain='$wdo0' shake='$wdo1')"; fail=1
+    elif ! grep -q 'fl\*' "$wd1.build"/app-[0-9]*.ss 2>/dev/null; then
+      echo "  - wp-dead-app: FAIL (dead caller still widened hot; shaken app unit lacks fl*)"; fail=1
+    else
+      echo "  - wp-dead-app: ok (dead def filtered; hot unboxes to fl*)"
+    fi
+  fi
+fi
+
 # …and a WRONG vouch fails by name. allow-dynamic-wrong-app vouches for a
 # dynaload whose computed require RUNS at -main and names a namespace the build
 # never baked, with its source on the roots. The vouch lets every build drop

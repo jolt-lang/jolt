@@ -715,6 +715,46 @@
           (loop (fold-left (lambda (rs ns) (append (hashtable-ref gated ns '()) rs)) roots new)
                 (append new live))))))
 
+;; --- whole-program inference input filtering ----------------------------------
+;; In a --tree-shake build an unreachable def is dropped from the binary, so it
+;; must not feed the whole-program param/field fixpoint either: its call-site
+;; arg types would widen a live param or field to :any. NODES are the analyzed
+;; top-level IR forms (no ns/macro placeholders). Return them minus defs
+;; unreachable from entry-main and the top-level non-def forms, over the same
+;; var-ref graph dce-shake walks. If any form resolves vars dynamically (eval,
+;; resolve, a computed require, …), the graph cannot tell what runs, so return
+;; NODES whole.
+(define (dce-wp-reachable-nodes nodes entry-ns)
+  (let ((edges (make-hashtable string-hash string=?))
+        (roots (append (dce-data-reader-roots)
+                       (cons (string-append entry-ns "/-main") dce-runtime-core-roots)))
+        (bail? #f)
+        (bail-ht (make-hashtable string-hash string=?)))
+    (for-each (lambda (b) (hashtable-set! bail-ht b #t)) dce-bail-refs)
+    (hashtable-set! bail-ht dce-dynamic-load-ref #t)
+    (for-each
+      (lambda (node)
+        (let ((refs (dce-collect-refs '() node))
+              (fqn (dce-def-fqn node)))
+          (for-each (lambda (r)
+                      (when (hashtable-ref bail-ht r #f) (set! bail? #t)))
+                    refs)
+          (if fqn
+              (hashtable-update! edges fqn (lambda (old) (append refs old)) '())
+              (set! roots (append refs roots)))))
+      nodes)
+    (if bail?
+        nodes
+        (let ((reached (dce-reachable edges roots)))
+          (let loop ((ns nodes) (acc '()))
+            (if (null? ns)
+                (reverse acc)
+                (let* ((node (car ns))
+                       (fqn (dce-def-fqn node)))
+                  (if (or (not fqn) (hashtable-ref reached fqn #f))
+                      (loop (cdr ns) (cons node acc))
+                      (loop (cdr ns) acc)))))))))
+
 (define (dce-rec-reached? r reached)
   (cond ((dce-rec-gate-ns r) => (lambda (ns) (hashtable-ref reached (dce-ns-ref ns) #f)))
         ((dce-rec-keep? r) #t)
