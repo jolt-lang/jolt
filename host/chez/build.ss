@@ -1293,8 +1293,16 @@
                                                      " of " (number->string (length all-nodes)) "\n")))
                            kept)
                          all-nodes)))
-      (let ((res (ei-timed "wp: fixpoint"
-                   (lambda () (jolt-wp-infer! (ei-unit) (apply jolt-vector wp-nodes))))))
+      (let* ((cap-str (getenv "JOLT_WP_MAX_ROUNDS"))
+             (cap-num (and cap-str (guard (_ (#t #f)) (string->number cap-str))))
+             (opts (and cap-num (jolt-hash-map (keyword #f "max-rounds") cap-num)))
+             (res (ei-timed "wp: fixpoint"
+                    (lambda () (jolt-wp-infer! (ei-unit) (apply jolt-vector wp-nodes) opts)))))
+        (unless (jolt-truthy? res)
+          (display "jolt build: warning: whole-program inference did not converge; dropping all param seeds and field types (JOLT_WP_TRACE=1 or JOLT_WP_EXPLAIN=1 for details)\n"
+                   (current-error-port))
+          (when (getenv "JOLT_WP_REQUIRE_CONVERGENCE")
+            (error 'jolt-build "whole-program inference did not converge")))
         (when (getenv "JOLT_WP_EXPLAIN")
           (let ((s (jolt-wp-explain (ei-unit))))
             (when s (display s (current-error-port)))))

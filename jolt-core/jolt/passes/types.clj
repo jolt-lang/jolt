@@ -1741,6 +1741,13 @@
 ;; defined in rt.ss so that it resolves here: this def runs as the seed image
 ;; loads, ahead of loader.ss. See the note on jolt.passes/ir-validate?.
 (def ^:private wp-trace? (jolt.host/getenv "JOLT_WP_TRACE"))
+;; A Jacobi pass moves one call-graph hop per round, so a chain of N fns needs
+;; up to N rounds. The old fixed cap of 16 stopped mid-chain and dropped every
+;; seed; scale the cap with the node count (still bounded) and let wp-infer!
+;; callers pass a lower one (tests, JOLT_WP_MAX_ROUNDS).
+(def ^:dynamic *wp-round-cap* nil)
+(defn- wp-round-cap [nodes]
+  (if *wp-round-cap* *wp-round-cap* (max 16 (count nodes))))
 (defn- wp-iterate [unit nodes spec ks ptypes0 rets0 self-rec?]
   ;; escapes accumulate across this fixpoint's passes. An escape is a static
   ;; property of the program (a var in value position, not a call head), so the
@@ -1763,7 +1770,7 @@
                       " nodes " (count nodes) " walked " (:walked pass) " skipped " (:skipped pass)
                       " specializable " (count ks)
                       (if converged? " converged" ""))))
-      (if (or converged? (>= iter 16))
+      (if (or converged? (>= iter (wp-round-cap nodes)))
         [converged? new-ptypes new-rets (:memo pass)]
         (recur (inc iter) new-ptypes new-rets (:memo pass))))))
 
@@ -1856,11 +1863,14 @@
   "Run the closed-world param-type fixpoint over the unit's analyzed top-level
   nodes and stash the resulting per-def seed maps (read via param-seeds-for).
   record-shapes / protocol-methods must already be installed. Idempotent — resets
-  the seed box; called once per build before per-form emit."
-  [unit nodes]
+  the seed box; called once per build before per-form emit. Optional opts:
+  :max-rounds overrides the fixpoint cap (tests / JOLT_WP_MAX_ROUNDS)."
+  ([unit nodes] (wp-infer! unit nodes nil))
+  ([unit nodes opts]
   ;; the walk reads the unit's lean field types (reset per round below) for untagged
   ;; record fields; the box is the atom, so a reset each round is seen by the reads.
-  (binding [*field-type-box* (:field-types unit)]
+  (binding [*field-type-box* (:field-types unit)
+            *wp-round-cap* (when opts (get opts :max-rounds))]
    (collect-pm-rets! unit nodes)
    (let [spec (wp-specializable nodes)
         ks (keys spec)]
@@ -1896,7 +1906,13 @@
                        :field-types (if sound? (:ftypes round) {})})
               sound?)
             (recur (inc ft-iter) (:ftypes round)))))
-      (finally (reset! (:collecting-fields? unit) false))))))
+      (finally (reset! (:collecting-fields? unit) false)))))))
+
+(defn wp-converged?
+  "Whether the last whole-program inference on UNIT converged with trusted seeds.
+  False when the last run hit its round cap and dropped every seed/field type."
+  [unit]
+  (boolean (:sound? @(:wp-last unit))))
 
 ;; --- why a slot stayed :any ------------------------------------------------
 ;; wp-infer! leaves its last round's seeds, call sites (owner/type/position),
