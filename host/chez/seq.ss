@@ -1332,9 +1332,13 @@
 ;; sign). A zero divisor throws ArithmeticException in both worlds (JVM double
 ;; quot/rem check the divisor before dividing). Non-tower operands hit the
 ;; set!-extensible slow hooks.
-(define (jolt-quot-slow a b) (jolt-num2-throw-divisor-first a b))
-(define (jolt-rem-slow a b) (jolt-num2-throw-divisor-first a b))
-(define (jolt-mod-slow a b) (jolt-num2-throw-divisor-first a b))
+;; the zero test comes before a non-number dividend is cast: (quot nil 0) is the
+;; ArithmeticException
+(define (jolt-quot-throw a b)
+  (if (jolt-zero-divisor? b) (jolt-div0-throw) (jolt-num2-throw-divisor-first a b)))
+(define (jolt-quot-slow a b) (jolt-quot-throw a b))
+(define (jolt-rem-slow a b) (jolt-quot-throw a b))
+(define (jolt-mod-slow a b) (jolt-quot-throw a b))
 ;; Numbers.quotient/remainder(double, double) truncate as (double)(long) q
 ;; below 2^63, and a long has no negative zero: (quot 0 -1.5) and (quot -0.5 1.0)
 ;; are 0.0, where fltruncate keeps q's sign (#2040). Past the long range q is

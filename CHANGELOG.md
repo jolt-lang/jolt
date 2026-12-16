@@ -1034,6 +1034,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`<=` and `>=` of a NaN and a BigDecimal or Float are false.** They were
   true.
 
+- **`quot`, `rem` and `mod` by zero throw `ArithmeticException` for any
+  dividend.** `(quot nil 0)` threw `NullPointerException`.
+
 ## [0.8.34] - 2026-12-06
 
 The zip filesystem, `java.util.Scanner`, `FileChannel.map` and `WatchService`
