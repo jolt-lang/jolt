@@ -855,7 +855,7 @@
 (jch-register-supers! "clojure.lang.IAtom2" '("clojure.lang.IAtom"))
 (jch-register-supers! "clojure.lang.Atom" '("clojure.lang.ARef" "clojure.lang.IAtom2"))
 (jch-register-supers! "clojure.lang.Ref" '("clojure.lang.ARef" "clojure.lang.IRef" "clojure.lang.IFn" "java.lang.Comparable"))
-(jch-register-supers! "clojure.lang.Var" '("clojure.lang.ARef" "clojure.lang.IRef" "clojure.lang.IFn" "java.io.Serializable"))
+(jch-register-supers! "clojure.lang.Var" '("clojure.lang.ARef" "clojure.lang.IRef" "clojure.lang.IFn" "clojure.lang.Settable" "java.io.Serializable"))
 (jch-register-supers! "clojure.lang.Agent" '("clojure.lang.ARef"))
 ;; the boxes: Volatile and Reduced are plain derefs, a Delay is a pending one.
 ;; IBlockingDeref is the timed deref a promise or future answers (their reify
