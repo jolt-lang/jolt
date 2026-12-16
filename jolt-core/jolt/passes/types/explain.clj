@@ -139,7 +139,8 @@
       (concat [(str "conflicting constructor-site arg types" (if any? " (and an untyped value):" ":\n"))]
               (map site-line sites))
       any?
-      (concat ["an untyped value reaches the field from:\n"] (map site-line sites))
+      (concat ["an untyped value reaches the field from:\n"]
+              (map site-line (filter (fn [s] (let [t (:type s)] (or (nil? t) (= t :any)))) sites)))
       :else
       (let [j (reduce (fn [a x] (join a x)) (first concrete) (rest concrete))]
         [(str "joined ctor-site type " (wp-type-str j)
