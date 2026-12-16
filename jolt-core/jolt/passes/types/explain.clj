@@ -193,6 +193,9 @@
        " (params=" (:param-converged? last)
        ", fields=" (:ft-stable? last) ")\n"))
 
+(defn converged? [unit]
+  (boolean (:sound? @(:wp-last unit))))
+
 (defn wp-explain
   "Render an immutable SNAPSHOT produced by snapshot; nil means inference has not run."
   [last]
@@ -205,3 +208,6 @@
                   (mapcat (fn [k] (fn-lines last k call-sites)) (keys (:params last)))
                   (mapcat (fn [k] (record-lines last k constructor-sites))
                           (keys (:record-shapes last))))))))
+
+(defn unit-report [unit]
+  (wp-explain @(:wp-last unit)))

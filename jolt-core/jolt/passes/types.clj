@@ -1835,17 +1835,10 @@
             (recur (inc ft-iter) (:ftypes round)))))
       (finally (reset! (:collecting-fields? unit) false)))))))
 
-(defn wp-converged?
-  "Whether the last whole-program inference on UNIT converged with trusted seeds.
-  False when the last run hit its round cap and dropped every seed/field type."
-  [unit]
-  (boolean (:sound? @(:wp-last unit))))
-
-(defn wp-explain
-  "Return a human-readable report of UNIT's immutable last inference snapshot.
-  Returns nil before wp-infer! has run."
-  [unit]
-  (explain/wp-explain @(:wp-last unit)))
+(def ^{:doc "Whether UNIT's last whole-program inference converged with trusted seeds."
+       :arglists '([unit])} wp-converged? explain/converged?)
+(def ^{:doc "Return UNIT's immutable last inference report, or nil before inference."
+       :arglists '([unit])} wp-explain explain/unit-report)
 
 ;; Piggyback checking (jolt audit). In direct-link mode infer-top already runs
 ;; one inference pass for specialization; turning checking? on during it makes
