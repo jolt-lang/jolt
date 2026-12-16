@@ -1273,7 +1273,10 @@
     :else
     (let [r (resolve-global ctx form)]
       (if (= :var (:kind r))
-        (var-symbol-node ctx form r)
+        ;; ns/f under a local f: the back end must not spell it as the
+        ;; enclosing defn's own name (calls.clj defn-self-of)
+        (cond-> (var-symbol-node ctx form r)
+          (local? env (:name r)) (assoc :shadowed true))
         ;; A non-var qualified ref `Class/member` is a host class static
         ;; (Math/sqrt, Long/MAX_VALUE, System/getenv). The Chez back end
         ;; lowers it to a runtime static dispatch.

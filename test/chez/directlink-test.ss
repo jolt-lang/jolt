@@ -165,6 +165,21 @@
   (ok "on: a map-valued def is NOT raw-applied as a procedure"
       (not (or (contains? eu "(jv$app/cfg") (linked-call? eu "jv$app/cfg")))))
 
+;; A defn's call to itself reads its binding, which a root write reaches, and
+;; while that is still the fn calls it inside the fn's own letrec, with no site
+;; to restore. Through the ordinary linked call it cost binary-trees 1.4x.
+(set-direct-link! #f)
+(jolt-compile-eval "(defn slf ([x] (if x (slf nil) 1)) ([x y] (slf x)))" "app")
+(set-direct-link! #t)
+(let ((es (emit-form "app" "(defn slf ([x] (if x (slf nil) 1)) ([x y] (slf x)))")))
+  (ok "on: a defn's self-call compares its binding with the fn" (contains? es " jv$app/slf) (_va$"))
+  (ok "on: a defn's self-call applies its own letrec name" (contains? es "(slf _va$"))
+  (ok "on: a defn's self-call is not an ordinary linked call" (not (linked-call? es "jv$app/slf"))))
+;; app/slf under a local slf is the var, which the fn's own name is not there
+(let ((es (emit-form "app" "(defn slf ([x] (let [slf 3] (app/slf slf x))) ([x y] x))")))
+  (ok "on: a self-call under a same-named local goes through the binding"
+      (and (linked-call? es "jv$app/slf") (not (contains? es "(slf _va$")))))
+
 ;; ^:dynamic opts out: no jv$ binding, callers stay indirect.
 (let ((ed (emit-form "app" "(def ^:dynamic d 5)")))
   (ok "on: ^:dynamic def gets no jv$ binding" (not (contains? ed "(define jv$app/d")))
