@@ -125,4 +125,21 @@
 (gate-check "non-convergence header shown" (gate-sub? nonconverged-report "converged: false (params=false") #t)
 (gate-check "non-convergence reason shown" (gate-sub? nonconverged-report "whole-program fixpoint did not converge") #t)
 
+;; An untyped constructor argument must not make concrete sites look untyped too.
+(evals "(defrecord FieldSites [v])")
+(define FSU ((var-deref "jolt.passes.types" "new-unit")))
+(set-record-shapes! FSU (chez-record-shapes-map))
+(set-protocol-methods! FSU (chez-protocol-methods-map))
+(define fsdef (anode "(defrecord FieldSites [v])"))
+(define fsmk-concrete (anode "(def fsmk-concrete (fn [] (->FieldSites 1.5)))"))
+(define fsmk-untyped (anode "(def fsmk-untyped (fn [x] (->FieldSites x)))"))
+(wp-infer! FSU (jolt-vector fsdef fsmk-concrete fsmk-untyped))
+(define field-sites-report (wp-explain FSU))
+(gate-check "untyped field site reason is present"
+            (gate-sub? field-sites-report "an untyped value reaches the field") #t)
+(gate-check "untyped field site names the untyped owner"
+            (gate-sub? field-sites-report "user/fsmk-untyped at") #t)
+(gate-check "untyped field site omits the concrete owner"
+            (gate-sub? field-sites-report "user/fsmk-concrete at") #f)
+
 (gate-summary "wp-explain")
