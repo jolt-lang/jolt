@@ -200,9 +200,11 @@
                  (display (if (= k 1) (number->string h12) (pad2 h12)) out)) (loop (+ i k)))
               ((char=? c #\m) (display (if (= k 1) (number->string mi) (pad2 mi)) out) (loop (+ i k)))
               ((char=? c #\s) (display (if (= k 1) (number->string se) (pad2 se)) out) (loop (+ i k)))
-              ;; fractional milliseconds; SimpleDateFormat's S run is zero-padded
-              ;; to three digits (clojure.instant's format uses SSS)
-              ((char=? c #\S) (display (pad3 (list-ref f 6)) out) (loop (+ i k)))
+              ;; milliseconds, a number zero-padded to the run's length: S is 5, SSS 005
+              ((char=? c #\S)
+               (let ((ms (number->string (list-ref f 6))))
+                 (display (string-append (make-string (max 0 (- k (string-length ms))) #\0) ms) out)
+                 (loop (+ i k))))
               ((char=? c #\a) (display (if (< hh 12) "AM" "PM") out) (loop (+ i k)))
               ;; timezone: with no zone format-ms renders UTC and the HTTP zone is
               ;; GMT (z/zzz -> GMT, Z -> +0000, X -> Z); with one, z is its short

@@ -38,7 +38,8 @@
 
 ;; type-kw -> {:eq (fn [a b]) :hash (fn [v]) :str (fn [v]) :cmp (fn [a b]|nil)
 ;;             :classes #{class-name-strings} :enum? true-for-an-enum-type
-;;             :class "the-class-name"}   ; optional: what (class v) answers
+;;             :class "the-class-name"}   ; optional: what (class v) answers, or a fn of v
+;;                                        ; for a type whose values have classes of their own
 (defonce ^:private registry (atom {}))
 
 (def ^:private type-key :jolt.time/type)
@@ -117,25 +118,19 @@
    :jolt.time/dtf-builder "java.time.format.DateTimeFormatterBuilder"
    :jolt.time/clock "java.time.Clock"})
 
+(defn- class-name-of [x]
+  (let [c (:class (spec-of x))]
+    (cond (fn? c) (c x) c c :else (get type->class (type-of x) "java.lang.Object"))))
+
 (defn- install-seams! []
   (__register-eq!
    (fn [a b] (or (jt? a) (jt? b)))
    (fn [a b] (boolean (and (same-type? a b) ((:eq (spec-of a)) a b)))))
   (__register-hash! jt? (fn [v] ((:hash (spec-of v)) v)))
-  ;; str renders the value's textual form (its toString); pr renders the JVM's
-  ;; default #object[class 0xhash "toString"] form for ordinary values, while
-  ;; enum constants print through the enum model's #object form instead.
-  ;; time-literals layers #time/… readable printing on top separately.
+  ;; str renders the value's toString. pr has no arm here: the host's default form,
+  ;; #object[class 0xhash "toString"], is the JVM's for these too, enum constants
+  ;; included. time-literals layers #time/… readable printing on top separately.
   (__register-str! jt? (fn [v] ((:str (spec-of v)) v)))
-  (__register-pr!  (fn [v] (and (jt? v) (not (:enum? (spec-of v)))))
-                   (fn [v]
-                     (let [s (spec-of v)
-                           cls (or (:class s) (get type->class (type-of v) "java.lang.Object"))
-                           content ((:str s) v)
-                           hex (Integer/toHexString (jolt.host/identity-hash v))]
-                       (if *print-readably*
-                         (str "#object[" cls " 0x" hex " \"" content "\"]")
-                         (str "#object[" cls " 0x" hex " " content "]")))))
   (__register-compare!
    (fn [a b] (or (jt? a) (jt? b)))
    (fn [a b]
@@ -164,7 +159,7 @@
   (__register-class!
    jt?
    ;; a type a library registers names its own class (:class); core's are here
-   (fn [x] (or (:class (spec-of x)) (get type->class (type-of x) "java.lang.Object")))
+   class-name-of
    (fn [x] (conj (vec (:classes (spec-of x))) "java.io.Serializable" "Serializable"))))
 
 (defonce ^:private installed (install-seams!))
