@@ -22,6 +22,9 @@
             [jolt.passes.types.records :refer
              [*field-type-box* record-type-from-entry record-t? map->-self-for-record?
               join-ctor-args derive-field-types shallow-field-type shallow-field-type-rich]]
+            [jolt.passes.types.program :refer
+             [var-key wp-specializable wp-empty-ptypes wp-memo-off? wp-skippable?
+              wp-contribute wp-memo-entry wp-pick-seeds]]
             [jolt.passes.types.narrow :refer
              [fold-preds defrec-tag-fn pure-node? if-narrow]]))
 
@@ -194,7 +197,6 @@
 (declare check-user-call)
 (declare inline-impl-receiver-type)
 
-(defn- var-key [fnode] (str (get fnode :ns) "/" (get fnode :name)))
 ;; M's entry for fnode's var, or nil. A source load checks each form on a unit
 ;; of its own, where these tables are empty: the key, a fresh string per call
 ;; node, is built only for a table that has entries.
@@ -1005,6 +1007,19 @@
   (note-escape! env (var-key node))
   [(let [vt (var-entry (get env :vtypes) node)] (if vt vt :any)) node])
 
+;; A node that names a var. #'f hands out the var, and whoever holds it can call
+;; the fn. A quoted qualified symbol can be resolved, ((resolve 'app/f) 3); a name
+;; the program computes is not visible here.
+(defn- infer-name [node env]
+  (case (get node :op)
+    :var (infer-var-value node env)
+    :the-var (do (note-escape! env (var-key node)) [:any node])
+    :quote (do (when-not (get env :checking?)
+                 (doseq [x (tree-seq coll? seq (get node :form))]
+                   (when (and (symbol? x) (namespace x))
+                     (note-escape! env (str (namespace x) "/" (name x))))))
+               [:any node])))
+
 (defn- infer-let [node tenv env]
   (let [res (thread-bindings node tenv identity
                              (fn [te nm _ t] (assoc te nm (if (nil? t) :any t)))
@@ -1076,20 +1091,6 @@
 ;; Strict mode is the only reader of the user-fn registry, and the registry
 ;; lives on the unit: on the always-on compile check's long-lived unit,
 ;; registering every def would keep each fn body's IR for the process lifetime.
-;; #'f hands out the var, and whoever holds it can call the fn it names.
-(defn- infer-the-var [node env]
-  (note-escape! env (var-key node))
-  [:any node])
-
-;; A quoted qualified symbol can name a var: ((resolve 'app/f) 3). A name the
-;; program computes is not visible here.
-(defn- infer-quote [node env]
-  (when-not (get env :checking?)
-    (doseq [x (tree-seq coll? seq (get node :form))]
-      (when (and (symbol? x) (namespace x))
-        (note-escape! env (str (namespace x) "/" (name x))))))
-  [:any node])
-
 (defn- infer-def [node tenv env]
   (when (get env :strict?) (register-user-fn! node env))
   (let [nm (get node :name)
@@ -1193,9 +1194,7 @@
     :if (infer-if node tenv env)
     :do (infer-do node tenv env)
     :throw [:any (assoc-ir node :expr (nth (infer (get node :expr) tenv env) 1))]
-    :var (infer-var-value node env)
-    :the-var (infer-the-var node env)
-    :quote (infer-quote node env)
+    (:var :the-var :quote) (infer-name node env)
     :invoke (infer-invoke node tenv env)
     :let (infer-let node tenv env)
     :let-values
@@ -1593,58 +1592,30 @@
   "The param-name -> :double seed map for a def's hintless flonum params, or nil."
   [unit k] (get @(:wp-num-seeds unit) k))
 
-;; the keys more than one top-level def gives a value: which definition a call
-;; reaches depends on when it runs, so no one body types them.
-(defn- wp-redefined [nodes]
-  (second (reduce (fn [[seen dup] d]
-                    (if (and (= :def (get d :op)) (get d :init))
-                      (let [k (var-key d)]
-                        (if (contains? seen k) [seen (conj dup k)] [(conj seen k) dup]))
-                      [seen dup]))
-                  [#{} #{}] nodes)))
+;; type one node: a specializable def `s` under its param seeds, anything else
+;; only to harvest its call sites and escapes. Its ctor-site ops land in `cells`.
+(defn- wp-walk-node [unit node s k seeds cells]
+  (binding [*wp-node-cells* cells]
+    (if s
+      (infer-body unit (:body s) (zipmap (:params s) seeds) (:name s) k (:params s))
+      (infer-body unit node {}))))
 
-;; var-key -> {:params [names] :body ir} for each single-fixed-arity fn def.
-;; :rebindable? marks a ^:redef/^:dynamic one: its params are typed by its
-;; callers as any fn's are, but a call to it can reach another fn, so its return
-;; type says nothing about the call's.
-(defn- wp-specializable [nodes]
-  (let [redefined (wp-redefined nodes)]
-    (reduce (fn [m d]
-              (if (and (jolt.ir/single-fixed-arity-fn-def? d)
-                       (not (contains? redefined (var-key d))))
-                (let [a (first (get (get d :init) :arities))]
-                  (assoc m (var-key d)
-                         {:name (get d :name) :params (get a :params) :body (get a :body)
-                          :rebindable? (jolt.ir/closed-world-opt-out? (get d :meta))}))
-                m))
-            {} nodes)))
-
-(defn- wp-empty-ptypes [spec ks]
-  (reduce (fn [m k] (assoc m k (vec (repeat (count (:params (get spec k))) nil)))) {} ks))
-
-;; join one call's arg types into its (specializable) callee's param slots.
-(defn- wp-accum [pt spec calls]
-  (reduce (fn [pt2 c]
-            (let [callee (nth c 0) args (nth c 1)]
-              (if (contains? spec callee)
-                (let [cur (get pt2 callee)]
-                  (assoc pt2 callee
-                         (vec (map-indexed
-                                (fn [i t] (if (< i (count args)) (join t (nth args i)) t)) cur))))
-                pt2)))
-          pt calls))
-
-;; JOLT_NO_WP_MEMO=1 disables the walk skip; the pass then walks every node
-;; every pass and folds ctor ops straight into the unit accumulator, i.e. the
-;; pre-memo pass. The memoized and unmemoized passes must produce identical
-;; seeds/field types, so an A/B of the two over the same program is the
-;; equivalence check.
-(def ^:private wp-memo-off? (jolt.host/getenv "JOLT_NO_WP_MEMO"))
-
-;; the keys whose current return types a walk can read (its collected call heads),
-;; as a stable set.
-(defn- wp-call-keys [calls]
-  (reduce (fn [s c] (conj s (nth c 0))) (sorted-set) calls))
+;; one node's step of wp-pass. ctx is {:unit :spec :ptypes :rets}.
+(defn- wp-pass-node [ctx acc i node]
+  (let [spec (:spec ctx) rets (:rets ctx)
+        k (when (= :def (get node :op)) (str (get node :ns) "/" (get node :name)))
+        s (and k (get spec k))
+        seeds (when s (get (:ptypes ctx) k))
+        rk (when s k)
+        old (nth (:memo acc) i)]
+    (if (wp-skippable? old seeds rets)
+      (wp-contribute acc spec rk (:ret old) (:calls old) :skipped)
+      (let [cells (when-not wp-memo-off? [(atom []) (atom [])])
+            r (wp-walk-node (:unit ctx) node s k seeds cells)
+            acc (wp-contribute acc spec rk (nth r 0) (nth r 2) :walked)]
+        (if wp-memo-off?
+          acc
+          (assoc-in acc [:memo i] (wp-memo-entry old rets rk seeds r cells)))))))
 
 ;; one fixpoint pass over every top-level node: a specializable def is typed
 ;; under the current param seeds (so a seeded record flows into the calls it
@@ -1664,57 +1635,6 @@
 ;; all-node pass's outputs; it just stops re-walking the part of the graph the
 ;; last pass already settled, which is where the Jacobi iteration's redundant
 ;; work lives (a change reaches one more level of the call graph per pass).
-(defn- wp-skippable?
-  "Whether a node whose last walk recorded `old` can skip this pass: its seeds and
-  every return type its walk read are unchanged since."
-  [old seeds rets]
-  (and (not wp-memo-off?) old (= seeds (:seeds old))
-       (every? (fn [d] (= (get rets d) (get (:vals old) d))) (:deps old))))
-
-;; fold one node's walk outputs (fresh or recorded) into the pass accumulator:
-;; its return type under its key `rk` (nil for a non-specializable node) and its
-;; calls' arg types into the callees' param slots. `counter` is :walked/:skipped.
-(defn- wp-contribute [acc spec rk ret calls counter]
-  (-> acc
-      (update counter inc)
-      (cond-> rk (assoc-in [:rets rk] ret))
-      (update :ptypes wp-accum spec calls)))
-
-;; type one node: a specializable def `s` under its param seeds, anything else
-;; only to harvest its call sites and escapes. Its ctor-site ops land in `cells`.
-(defn- wp-walk-node [unit node s k seeds cells]
-  (binding [*wp-node-cells* cells]
-    (if s
-      (infer-body unit (:body s) (zipmap (:params s) seeds) (:name s) k (:params s))
-      (infer-body unit node {}))))
-
-;; the memo entry a fresh walk `r` of a node leaves for the next pass.
-(defn- wp-memo-entry [old rets rk seeds r cells]
-  (let [calls (nth r 2)
-        deps (cond-> (into (or (:deps old) (sorted-set)) (wp-call-keys calls))
-               rk (conj rk))]
-    {:deps deps
-     :vals (reduce (fn [m d] (assoc m d (get rets d))) {} deps)
-     :seeds seeds :ret (when rk (nth r 0)) :calls calls
-     :join-ops @(nth cells 0) :demotes @(nth cells 1)}))
-
-;; one node's step of wp-pass. ctx is {:unit :spec :ptypes :rets}.
-(defn- wp-pass-node [ctx acc i node]
-  (let [spec (:spec ctx) rets (:rets ctx)
-        k (when (= :def (get node :op)) (str (get node :ns) "/" (get node :name)))
-        s (and k (get spec k))
-        seeds (when s (get (:ptypes ctx) k))
-        rk (when s k)
-        old (nth (:memo acc) i)]
-    (if (wp-skippable? old seeds rets)
-      (wp-contribute acc spec rk (:ret old) (:calls old) :skipped)
-      (let [cells (when-not wp-memo-off? [(atom []) (atom [])])
-            r (wp-walk-node (:unit ctx) node s k seeds cells)
-            acc (wp-contribute acc spec rk (nth r 0) (nth r 2) :walked)]
-        (if wp-memo-off?
-          acc
-          (assoc-in acc [:memo i] (wp-memo-entry old rets rk seeds r cells)))))))
-
 (defn- wp-pass [unit nodes spec ks ptypes rets memo]
   ;; the unmemoized pass writes the unit accumulator as it walks (the pre-memo
   ;; pas), so each pass starts it empty; the memoized pass leaves the accumulator
@@ -1803,19 +1723,6 @@
   (let [primed (wp-iterate unit nodes spec ks (wp-empty-ptypes spec ks) {} false)
         main (wp-iterate unit nodes spec ks (nth primed 1) (nth primed 2) true)]
     [(nth main 0) (nth main 1) (nth main 3)]))
-
-(defn- wp-pick-seeds
-  "def-key -> {param-name -> type} for each specializable def's params whose
-  converged type satisfies keep?."
-  [spec ks seed-ptypes keep?]
-  (reduce (fn [m k]
-            (let [s (get spec k)
-                  pm (reduce (fn [pm pr]
-                               (let [nm (nth pr 0) t (nth pr 1)]
-                                 (if (and t (keep? t)) (assoc pm nm t) pm)))
-                             {} (map vector (:params s) (get seed-ptypes k)))]
-              (if (seq pm) (assoc m k pm) m)))
-          {} ks))
 
 ;; One round of wp-infer!'s outer field-type loop: run the (converging) param
 ;; fixpoint with `ftypes` installed as the lean field types, then derive the field
