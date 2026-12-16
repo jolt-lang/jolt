@@ -5244,4 +5244,11 @@
   ;; and drops that cached value (JVM-verified). The gaussians go through log, so
   ;; they are compared to the last digit or so (known-divergences: libm digits).
   {:suite "random / nextGaussian" :expr "(let [near (fn [xs ys] (every? true? (map #(< (abs (- %1 %2)) 1e-12) xs ys))) a (let [r (java.util.Random. 42)] [(.nextGaussian r) (.nextGaussian r) (.nextGaussian r) (.nextInt r)]) b (let [r (java.util.Random. 1)] (.nextGaussian r) (.setSeed r 42) [(.nextGaussian r) (.nextGaussian r) (.nextInt r)])] [(near a [1.1419053154730547 0.9194079489827879 -0.9498666368908959]) (peek a) (near b [1.1419053154730547 0.9194079489827879]) (peek b)])" :expected "[true -1436456258 true 1325939940]"}
+  ;; A class the analyzer's table does not know (URL) gave its new expression the
+  ;; type false, and typing a hinted let init called on one raised "string-length:
+  ;; false is not a string" from the compiler (clj-http-lite's request).
+  {:suite "type hints / unknown class" :label "a hinted let over a method of an imported class the table lacks" :expr "(load-string \"(ns hint.unk (:import [java.net URL URLConnection])) (defn f [u] (let [^URLConnection c (.openConnection (URL. u)) ^String s (.getProtocol (URL. \\\"file:/p\\\"))] [(str (.getURL c)) s])) (f \\\"file:/x\\\")\")" :expected "[\"file:/x\" \"file\"]"}
+  ;; a defn's self-call is direct while its var holds the fn; a local of the
+  ;; fn's name must not stand in for it
+  {:suite "defn / self-call" :label "ns/f under a local f is the var" :expr "(do (defn shf [n] (let [shf 3] (if (pos? n) (user/shf (dec n)) shf))) (defn shg [shg] (if (pos? shg) (user/shg (dec shg)) :done)) [(shf 3) (shg 2)])" :expected "[3 :done]"}
 ]
