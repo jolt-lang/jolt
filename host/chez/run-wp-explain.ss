@@ -18,6 +18,13 @@
 ((var-deref "jolt.backend-scheme" "set-prelude-mode!") #t)
 (define (anode src) (analyze (make-analyze-ctx "user") (jolt-ce-read src)))
 (define (evals src) (jolt-compile-eval (string-append "(do " src ")") "user"))
+(define (kw n) (keyword #f n))
+(define (gate-sub-count s sub)
+  (let ((n (string-length s)) (m (string-length sub)))
+    (let loop ((i 0) (count 0))
+      (cond ((> (+ i m) n) count)
+            ((string=? (substring s i (+ i m)) sub) (loop (+ i m) (+ count 1)))
+            (else (loop (+ i 1) count))))))
 
 (set-record-shapes! U (jolt-hash-map))
 (set-protocol-methods! U (jolt-hash-map))
@@ -41,6 +48,25 @@
 (gate-check "source position shown" (gate-sub? e1 ":1:") #t)
 (gate-check "seeded numeric param shown" (gate-sub? e1 "param y: :double (seeded)") #t)
 
+;; --- every analyzed fn and param appears exactly once ------------------------
+(define CU ((var-deref "jolt.passes.types" "new-unit")))
+(set-record-shapes! CU (jolt-hash-map))
+(set-protocol-methods! CU (jolt-hash-map))
+(define complete-fn (anode "(def complete-fn (fn [alpha beta] [alpha beta]))"))
+(define complete-call (anode "(def complete-call (fn [] (complete-fn 1.5 \"s\")))"))
+(define complete-never (anode "(def complete-never (fn [gamma delta] [gamma delta]))"))
+(wp-infer! CU (jolt-vector complete-fn complete-call complete-never))
+(define complete-report (wp-explain CU))
+(gate-check "complete report has every def" (gate-sub-count complete-report "  def user/") 3)
+(gate-check "complete report has analyzed fn once" (gate-sub-count complete-report "  def user/complete-fn\n") 1)
+(gate-check "complete report has zero-param caller" (gate-sub-count complete-report "  def user/complete-call\n") 1)
+(gate-check "complete report has uncalled fn once" (gate-sub-count complete-report "  def user/complete-never\n") 1)
+(gate-check "complete report has every param" (gate-sub-count complete-report "    param ") 4)
+(gate-check "complete report has first seeded param" (gate-sub? complete-report "param alpha: :double (seeded)") #t)
+(gate-check "complete report has second seeded param" (gate-sub? complete-report "param beta: :str (seeded)") #t)
+(gate-check "complete report has first uncalled param" (gate-sub? complete-report "param gamma: :any (no seed)") #t)
+(gate-check "complete report has second uncalled param" (gate-sub? complete-report "param delta: :any (no seed)") #t)
+
 ;; --- escaped fn, no call sites, untyped argument ----------------------------
 (define esc (anode "(def esc (fn [x] x))"))
 (define use-esc (anode "(def use-esc (fn [h] (h 1)))"))
@@ -60,6 +86,8 @@
 (evals "(defrecord Dem [v])")
 (evals "(defrecord NC [v])")
 (evals "(defrecord EscR [v])")
+(evals "(defrecord AssocDem [assoced])")
+(evals "(defrecord Multi [left right])")
 (set-record-shapes! U (chez-record-shapes-map))
 (set-protocol-methods! U (chez-protocol-methods-map))
 (define gmk (anode "(def gmk (fn [] (->Good 1.5)))"))
@@ -68,7 +96,9 @@
 (define dmk (anode "(def dmk (fn [] (map->Dem {:v 1.5})))"))
 (define emk (anode "(def emk (fn [] (->EscR 1.5)))"))
 (define euse (anode "(def euse (fn [] (let [ctor ->EscR] (ctor 1.5))))"))
-(wp-infer! U (jolt-vector gmk bmk1 bmk2 dmk emk euse))
+(define amk (anode "(def amk (fn [m] (assoc m :assoced 1.5)))"))
+(define mmk (anode "(def mmk (fn [] (->Multi 1.5 \"s\")))"))
+(wp-infer! U (jolt-vector gmk bmk1 bmk2 dmk emk euse amk mmk))
 (define e3 (wp-explain U))
 (gate-check "inferred record field shown" (gate-sub? e3 "field :v: :double (inferred)") #t)
 (gate-check "conflicting record field named" (gate-sub? e3 "conflicting constructor-site arg types") #t)
@@ -76,5 +106,23 @@
 (gate-check "map-> demotion named" (gate-sub? e3 "demoted by map-> constructor") #t)
 (gate-check "escaped constructor named" (gate-sub? e3 "record constructor escapes") #t)
 (gate-check "no-ctor field reason named" (gate-sub? e3 "no constructor sites in the program") #t)
+(gate-check "assoc demotion named" (gate-sub? e3 "demoted by assoc on an untyped map") #t)
+(gate-check "all fields of a multi-field record shown"
+            (and (gate-sub? e3 "record user/->Multi\n    field :left: :double (inferred)")
+                 (gate-sub? e3 "record user/->Multi\n    field :right: :any / no field type")) #t)
+
+;; The report belongs to the completed round, not to mutable unit configuration.
+(set-record-shapes! U (jolt-hash-map))
+(gate-check "record-shape cleanup leaves the report unchanged" (string=? e3 (wp-explain U)) #t)
+
+;; Deterministically exercise the non-convergence rendering on the real last round.
+(define wp-last-box (jolt-get U (kw "wp-last")))
+(define last-good (jolt-deref wp-last-box))
+(jolt-reset! wp-last-box
+             (jolt-assoc (jolt-assoc last-good (kw "sound?") #f)
+                         (kw "param-converged?") #f))
+(define nonconverged-report (wp-explain U))
+(gate-check "non-convergence header shown" (gate-sub? nonconverged-report "converged: false (params=false") #t)
+(gate-check "non-convergence reason shown" (gate-sub? nonconverged-report "whole-program fixpoint did not converge") #t)
 
 (gate-summary "wp-explain")
