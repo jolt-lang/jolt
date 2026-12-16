@@ -533,15 +533,15 @@
         node (if (and (map? hm) (get hm :once)) (assoc node :once true) node)]
     node))
 
+;; NODE's value carrying the metadata form M, which is analyzed: its values may be
+;; expressions, ^{:a (f)}. nil M passes the node through.
+(defn- with-node-meta [ctx m env node]
+  (if (nil? m) node (invoke (var-ref "clojure.core" "with-meta") [node (analyze ctx m env)])))
 ;; A fn literal's metadata is the fn's, as FnExpr's fmeta: the position the
-;; reader adds and :rettag are not. Nearly every literal has none.
+;; reader adds and :rettag are not.
 (defn- analyze-fn-form [ctx form items env]
-  (let [node (analyze-fn ctx form items env)
-        m (form-coll-meta form)
-        m (when m (dissoc m :line :column :file :rettag))]
-    (if (seq m)
-      (invoke (var-ref "clojure.core" "with-meta") [node (analyze ctx m (dissoc env :def-name))])
-      node)))
+  (let [m (dissoc (form-coll-meta form) :line :column :file :rettag)]
+    (with-node-meta ctx (when (seq m) m) (dissoc env :def-name) (analyze-fn ctx form items env))))
 
 ;; Fold one try clause into {:body :catches :finally :finally?}.
 ;; Clause ordering, like the JVM: body exprs, then catches, then at most one
@@ -1700,18 +1700,12 @@
       (analyze-list* ctx form env))))
 
 ;; A vector/map/set literal carrying reader metadata (^:foo {…}, ^{:tag :int} [1])
-;; keeps it as a runtime value: wrap the collection node in (with-meta coll meta).
-;; The metadata is itself a form (its values may be expressions, ^{:a (f)}), so
-;; analyze it. nil meta passes the node through. Arglist vectors never reach here —
-;; analyze-arity reads their items directly — so a ^Type [args] hint is not wrapped.
+;; keeps it as a runtime value. Arglist vectors never reach here — analyze-arity
+;; reads their items directly — so a ^Type [args] hint is not wrapped.
 ;; :lit-form, the literal's own form: what a constant one is keyed by when
 ;; Tier-0's object is handed to its tier-up (hoist.clj *live-const*)
 (defn- with-coll-meta [ctx form env node]
-  (let [m (form-coll-meta form)
-        node (assoc node :lit-form form)]
-    (if (nil? m)
-      node
-      (invoke (var-ref "clojure.core" "with-meta") [node (analyze ctx m env)]))))
+  (with-node-meta ctx (form-coll-meta form) env (assoc node :lit-form form)))
 
 ;; A live value a macro put in its expansion, rendered as code that rebuilds it.
 ;; embed-plan (state-image.ss) answers with the image writer's verdict:
