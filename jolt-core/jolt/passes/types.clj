@@ -74,6 +74,7 @@
   {:config (atom {:rtenv {} :vtypes {} :record-shapes {} :protocol-methods {}})
    :escapes (atom #{})
    :user-sigs (atom {})
+   :fn-summaries (atom {})
    :last-diags (atom [])
    :check-mode (atom {:on false :strict false})
    :pm-rets (atom {})
@@ -202,6 +203,10 @@
 ;; node, is built only for a table that has entries.
 (defn- var-entry [m fnode]
   (when (and m (pos? (count m))) (get m (var-key fnode))))
+
+(defn- var-fn-summary [env fnode]
+  (when (= :var (get fnode :op))
+    (get @(:fn-summaries (:unit env)) (var-key fnode))))
 ;; The protocol-method registry entry for a call through fnode's var, or nil.
 ;; The registry records what defprotocol declared, but the var can since have
 ;; been redefined -- a defmulti or defn over the name, or a fresh var after
@@ -744,7 +749,7 @@
     (let [ats (mapv (fn [r] (ty r)) ares) pos (get (:node c) :pos) cn (:cn c)]
       (when cn (check-invoke cn (:args c) ats pos env))
       (check-callee (:fnode c) callee-t pos env)
-      (when (and (get env :strict?) (:var? c))
+      (when (and (get env :strict?) (:var? c) (not (var-fn-summary env (:fnode c))))
         (let [k (var-key (:fnode c)) usig (get @(get env :user-sigs) k)]
           (when usig (check-user-call k usig ats pos env)))))))
 
@@ -834,7 +839,15 @@
             :msg (str "argument " (inc argpos) " to a local function is "
                       (type-name t) ", which its body provably rejects")})))
 
-(defn- summary-call-result [summary ares env pos]
+(defn- precise-result [summary fallback]
+  (if (nil? fallback)
+    summary
+    (let [joined (join summary fallback)]
+      (cond (= joined fallback) summary
+            (= joined summary) fallback
+            :else summary))))
+
+(defn- summary-call-result [summary ares env pos fallback]
   (let [state (get env :cstate)
         instantiated (instantiate-summary state summary)
         params (:arrow instantiated)
@@ -852,7 +865,7 @@
                                (:requires instantiated))]
             (if rejected
               (do (report-summary-rejection! env pos (nth rejected 0) (nth rejected 1)) :none)
-              (c/ground state (:ret instantiated)))))))))
+              (precise-result (c/ground state (:ret instantiated)) fallback))))))))
 
 (defn- infer-call
   "Everything else: type the args, collect the call (var callee) for whole-program
@@ -876,9 +889,10 @@
     (when (and iscall-var @(:collecting-fields? (:unit env)))
       (record-ctor-site! fnode args ares env))
     (check-call! c ares callee-t env)
-    (let [summary (local-fn-summary tenv fnode)]
+    (let [summary (or (local-fn-summary tenv fnode) (var-fn-summary env fnode))]
       (if summary
-        [(summary-call-result summary ares env (get node :pos))
+        [(summary-call-result summary ares env (get node :pos)
+                              (call-result-type c ares false env))
          (assoc-ir node :fn fnode' :args (nds args ares))]
         (let [pm (and iscall-var (protocol-method-of env fnode))
               devirt (devirt-target pm (:n c) ares)
@@ -1678,6 +1692,11 @@
 ;; protocol call at those sites. Only single-fixed-arity fns are specialized;
 ;; anything called in value position (collected-escapes) keeps :any params —
 ;; its callers aren't all visible, so a concrete seed would be unsound.
+(defn fn-summary-for
+  "The closed-world constrained summary registered for a var key, or nil."
+  [unit k]
+  (get @(:fn-summaries unit) k))
+
 (defn param-seeds-for
   "The param-name -> type seed map a top-level def should be reinferred with, or
   nil. Set by wp-infer!, read by run-passes during the final per-def emit."
@@ -1944,6 +1963,22 @@
     (reset! (:wp-num-seeds unit) (wp-pick-seeds spec ks seed-ptypes (fn [t] (= t :double))))
     sound?))
 
+(defn- collect-fn-summaries! [unit nodes]
+  (reset! (:fn-summaries unit) {})
+  (let [counts (reduce (fn [m node]
+                         (if (= :def (get node :op))
+                           (update m (var-key node) (fnil inc 0))
+                           m))
+                       {} nodes)]
+    (doseq [node nodes
+            :when (and (= :def (get node :op))
+                       (= 1 (get counts (var-key node)))
+                       (not (get (get node :meta) :dynamic))
+                       (not (jolt.ir/closed-world-opt-out? (get node :meta))))]
+      (let [env (mk-env unit false false)]
+        (when-let [summary (build-local-summary (get node :init) {} env)]
+          (swap! (:fn-summaries unit) assoc (var-key node) summary))))))
+
 (defn wp-infer!
   "Run the closed-world param-type fixpoint over the unit's analyzed top-level
   nodes and stash the resulting per-def seed maps (read via param-seeds-for).
@@ -1953,29 +1988,35 @@
   ;; the walk reads the unit's lean field types (reset per round below) for untagged
   ;; record fields; the box is the atom, so a reset each round is seen by the reads.
   (binding [*field-type-box* (:field-types unit)]
+   (collect-fn-summaries! unit nodes)
    (collect-pm-rets! unit nodes)
    (let [spec (wp-specializable nodes)
-        ks (keys spec)]
-    (try
-      (reset! (:collecting-fields? unit) true)
-      ;; OUTER loop over field types: run the (converging) param fixpoint with the
-      ;; current field types installed, derive field types from the converged pass's
-      ;; ctor-site joins, repeat until field types stabilize. Separating the loops
-      ;; keeps the param fixpoint monotone (record-type-from-entry sees a fixed
-      ;; lean field types each round); field types converge in ~2 rounds because a
-      ;; record's ctor-arg join depends on the record TAG (intrinsic) not on field
-      ;; types. Only when BOTH the param fixpoint AND field types have converged do we
-      ;; trust the result — otherwise we widen every param to :any and drop field
-      ;; types (a pre-fixpoint is more specific than the truth, so unsound to seed).
-      (loop [ft-iter 0 ftypes {}]
-        (let [round (wp-field-round unit nodes spec ks ftypes)]
-          (when wp-trace?
-            (println (str "[wp] field round " ft-iter " params-converged? " (:param-converged? round)
-                          " fields-stable? " (:ft-stable? round) " field-types " (count (:ftypes round)))))
-          (if (or (:sound? round) (>= ft-iter 8))
-            (wp-install-result! unit nodes spec ks round)
-            (recur (inc ft-iter) (:ftypes round)))))
-      (finally (reset! (:collecting-fields? unit) false))))))
+         ks (keys spec)
+         sound? (try
+                  (reset! (:collecting-fields? unit) true)
+                  ;; OUTER loop over field types: run the (converging) param fixpoint with the
+                  ;; current field types installed, derive field types from the converged pass's
+                  ;; ctor-site joins, repeat until field types stabilize. Separating the loops
+                  ;; keeps the param fixpoint monotone (record-type-from-entry sees a fixed
+                  ;; lean field types each round); field types converge in ~2 rounds because a
+                  ;; record's ctor-arg join depends on the record TAG (intrinsic) not on field
+                  ;; types. Only when BOTH the param fixpoint AND field types have converged do we
+                  ;; trust the result — otherwise we widen every param to :any and drop field
+                  ;; types (a pre-fixpoint is more specific than the truth, so unsound to seed).
+                  (loop [ft-iter 0 ftypes {}]
+                    (let [round (wp-field-round unit nodes spec ks ftypes)]
+                      (when wp-trace?
+                        (println (str "[wp] field round " ft-iter " params-converged? " (:param-converged? round)
+                                      " fields-stable? " (:ft-stable? round) " field-types " (count (:ftypes round)))))
+                      (if (or (:sound? round) (>= ft-iter 8))
+                        (wp-install-result! unit nodes spec ks round)
+                        (recur (inc ft-iter) (:ftypes round)))))
+                  (finally (reset! (:collecting-fields? unit) false)))]
+     (if sound?
+       (doseq [k (collected-escapes unit)]
+         (swap! (:fn-summaries unit) dissoc k))
+       (reset! (:fn-summaries unit) {}))
+     sound?)))
 
 ;; Piggyback checking (jolt audit). In direct-link mode infer-top already runs
 ;; one inference pass for specialization; turning checking? on during it makes

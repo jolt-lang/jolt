@@ -16,6 +16,10 @@
 (define wp-infer!          (var-deref "jolt.passes.types" "wp-infer!"))
 (define param-seeds-for    (var-deref "jolt.passes.types" "param-seeds-for"))
 (define reinfer-def        (var-deref "jolt.passes.types" "reinfer-def"))
+(define infer-body         (var-deref "jolt.passes.types" "infer-body"))
+(define set-check-mode!    (var-deref "jolt.passes.types" "set-check-mode!"))
+(define take-diags!        (var-deref "jolt.passes.types" "take-diags!"))
+(define fn-summary-for     (var-deref "jolt.passes.types" "fn-summary-for"))
 (define pr-str             (var-deref "clojure.core" "pr-str"))
 (define U ((var-deref "jolt.passes.types" "new-unit")))
 
@@ -93,5 +97,43 @@
 (wp-infer! U (jolt-vector cwalk crec cdrv))
 (gate-check "recursion pass-through param keeps its vec element type"
        (gate-sub? (pr-str (param-seeds-for U "user/crec")) "user.Node") #t)
+
+;; constrained summaries preserve per-call result relationships across defs.
+(define (def-body-ret n)
+  (let* ((f (jolt-get n (keyword #f "init")))
+         (a (jolt-nth (jolt-get f (keyword #f "arities")) 0))
+         (b (jolt-get a (keyword #f "body"))))
+    (jolt-nth (infer-body U b (jolt-hash-map)) 0)))
+(define id (anode "(def id (fn [x] x))"))
+(define id-num (anode "(def id-num (fn [] (id 1)))"))
+(define id-str (anode "(def id-str (fn [] (id \"s\")))"))
+(wp-infer! U (jolt-vector id id-num id-str))
+(gate-check "wp summary preserves number return" (def-body-ret id-num) (keyword #f "num"))
+(gate-check "wp summary preserves string return" (def-body-ret id-str) (keyword #f "str"))
+(gate-check "wp summary is registered" (jolt-truthy? (fn-summary-for U "user/id")) #t)
+
+(define inc1 (anode "(def inc1 (fn [x] (+ x 1)))"))
+(define bad-inc (anode "(def bad-inc (fn [] (inc1 :k)))"))
+(wp-infer! U (jolt-vector inc1 bad-inc))
+(set-check-mode! U #t #f)
+(run-inference U bad-inc)
+(gate-check "wp summary reports definite argument misuse" (jolt-count (take-diags! U)) 1)
+(set-check-mode! U #f #f)
+
+(define escaped-id (anode "(def escaped-id (fn [f] (f 1)))"))
+(define escape-use (anode "(def escape-use (fn [] (escaped-id id)))"))
+(wp-infer! U (jolt-vector id id-num escaped-id escape-use))
+(gate-check "escaped var loses its summary" (jolt-nil? (fn-summary-for U "user/id")) #t)
+
+(define dyn-id (anode "(def ^:dynamic dyn-id (fn [x] x))"))
+(define dyn-use (anode "(def dyn-use (fn [] (dyn-id 1)))"))
+(wp-infer! U (jolt-vector dyn-id dyn-use))
+(gate-check "dynamic var has no summary" (jolt-nil? (fn-summary-for U "user/dyn-id")) #t)
+
+(define redef-id-1 (anode "(def redef-id (fn [x] x))"))
+(define redef-id-2 (anode "(def redef-id (fn [x] x))"))
+(define redef-use (anode "(def redef-use (fn [] (redef-id 1)))"))
+(wp-infer! U (jolt-vector redef-id-1 redef-id-2 redef-use))
+(gate-check "redefined var has no summary" (jolt-nil? (fn-summary-for U "user/redef-id")) #t)
 
 (gate-summary "wp")
