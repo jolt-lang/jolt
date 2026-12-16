@@ -878,6 +878,11 @@
 (defn- all-vals-total? [node]
   (every? (fn [pr] (total? (nth pr 1))) (get node :pairs)))
 
+;; The field value V standing where a lookup read it. The lookup answered an
+;; Object on the JVM, so a flonum there is a boxed one: (/ (:x (->P 1.5)) 0)
+;; raises (jolt.passes.numeric boxed-result?).
+(defn- read-val [v] (assoc v :boxed-param true))
+
 (defn- map-val
   "The value IR at scalar key k in a const-key map node, or a nil constant when k
   is absent (struct-eligible literal: a missing key reads nil, like the back end)."
@@ -886,7 +891,7 @@
     (loop [i 0]
       (if (< i n)
         (let [pr (nth prs i)]
-          (if (= (get (nth pr 0) :val) k) (nth pr 1) (recur (inc i))))
+          (if (= (get (nth pr 0) :val) k) (read-val (nth pr 1)) (recur (inc i))))
         {:op :const :val nil}))))
 
 (defn lookup-key
@@ -1066,9 +1071,14 @@
 
 (defn- ctor-val
   "The positional arg IR at declared field k of record ctor node (shape rs). Only
-  called for a key known to be a field, so the index is always present."
+  called for a key known to be a field, so the index is always present. A
+  ^double field holds what its constructor widened the argument to."
   [ctor rs k]
-  (nth (get ctor :args) (field-index (get rs :fields) k)))
+  (let [i (field-index (get rs :fields) k) v (nth (get ctor :args) i)]
+    (read-val (if (and (= "double" (nth (vec (get rs :tags)) i nil))
+                       (not (and (= :const (get v :op)) (float? (get v :val)))))
+                (coerce-node :double v)
+                v))))
 
 (defn- collect-keys!
   "Accumulate (into atom acc) every constant-keyword lookup key applied to local
@@ -1110,7 +1120,7 @@
   [node nm src hoisted]
   (let [k (lookup-key node nm)]
     (if k
-      (let [h (get hoisted k)] (if h h (src-val src k)))
+      (let [h (get hoisted k)] (if h (read-val h) (src-val src k)))
       ;; the caller's escape check guarantees nm is never rebound below, so we
       ;; recurse uniformly into every child — leaving any lookup of nm
       ;; un-substituted would dangle.

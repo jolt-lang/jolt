@@ -522,6 +522,18 @@
       (str "(let* (" binds ") (if (eq? " binding " " (:proc ds) ") "
            (emit-call tail? (:proc ds) ts tl ich) " " other "))"))))
 
+;; Does node emit an expression that can only answer a flonum? A literal one
+;; (double? is exact here — a bigdec and a ratio both answer false), or an fl op
+;; the numeric pass chose. Not a comparison: it takes fl operands and carries the
+;; same :num-kind, and answers a boolean. A :long is no flonum either, and may be
+;; a bignum.
+(def ^:private comparison-ops #{"<" ">" "<=" ">=" "=" "=="})
+(defn flonum-node? [node]
+  (and (map? node)
+       (or (and (= :const (:op node)) (double? (:val node)))
+           (and (= :double (:num-kind node))
+                (not (contains? comparison-ops (:name (:fn node))))))))
+
 ;; A record's positional constructor, inlined: the native per-arity ctor
 ;; (make-jrecN) applied to the descriptor (a per-site cell after warmup), no
 ;; extension map, and one inline slot per field — no var deref, no rest list, no
@@ -547,17 +559,6 @@
         ;; ^double than undeclared, all of it here. Extra static type
         ;; information must never make the emitted code slower than its
         ;; absence; where it cannot help it has to cost nothing.
-        ;;
-        ;; Proven means: a literal flonum (double? is exact here — a bigdec
-        ;; and a ratio both answer false, and both still need the coercion),
-        ;; or a node the numeric pass typed :double, whose emission is an fl
-        ;; op and so yields a flonum by construction. Anything else keeps the
-        ;; guard: a :long is 64-bit and may be a bignum at runtime, which is
-        ;; exactly what jolt-rec-dbl's exact->inexact handles.
-        proven-double? (fn [nd]
-                         (and (map? nd)
-                              (or (and (= :const (:op nd)) (double? (:val nd)))
-                                  (= :double (:num-kind nd)))))
         ;; One tag per ARGUMENT (a record may declare fewer tags than the
         ;; ctor takes), so the three vectors below are the same length and
         ;; map together. Mapping rather than indexing three vectors apart is
@@ -569,7 +570,7 @@
         ;; question about the value. Named field-tag, not tag, because `tag`
         ;; in this scope is the record's TYPE tag, bound above.
         coerce-arg (fn [field-tag nd a]
-                     (if (and (= "double" field-tag) (not (proven-double? nd)))
+                     (if (and (= "double" field-tag) (not (flonum-node? nd)))
                        (str "(jolt-rec-dbl " a ")") a))
         cached-desc (cached-tag-desc tag)]
     (ordered-call arg-nodes args (fn [as]

@@ -203,47 +203,37 @@
 
 (declare an rebind-boxed boxed-operand? jvm-long-expr? rebind-jvm-long)
 
-;; The then-branch env of an `if`: a local the test proves (double? x) is a
-;; flonum there, so its arithmetic takes the fl ops (case-based narrowing; see
-;; jolt.passes.fold/truthy-type-tests, which also reads `and` chains).
-;; Only an untyped local (or a maybe-double from a nilable field read) narrows.
-;; It stays boxed: the JVM holds an Object there, so a cast over it answers what
-;; a boxed Double's does.
-(defn- maybe-double-kind? [k] (or (= k :double) (= k :double?)))
-(defn- nonnil-local-names [test]
-  (case (get test :op)
-    :local [(get test :name)]
-    :invoke
-    (let [f (get test :fn) args (get test :args)]
-      (if (and (= :var (get f :op)) (= "clojure.core" (get f :ns))
-               (= "some?" (get f :name)) (= 1 (count args))
-               (= :local (get (nth args 0) :op)))
-        [(get (nth args 0) :name)]
-        []))
-    []))
-(defn- nil-test-local [test]
-  (when (= :invoke (get test :op))
-    (let [f (get test :fn) args (get test :args)]
-      (when (and (= :var (get f :op)) (= "clojure.core" (get f :ns))
-                 (= "nil?" (get f :name)) (= 1 (count args))
-                 (= :local (get (nth args 0) :op)))
-        (get (nth args 0) :name)))))
-(defn- narrow-maybe-double [tenv names]
-  (reduce (fn [te nm]
-            (if (= :double? (get te nm)) (assoc te nm :double) te))
-          tenv names))
+;; The envs of an `if`'s branches, with what the test proves of a local there
+;; (case-based narrowing; jolt.passes.fold/truthy-type-tests also reads `and`
+;; chains). (double? x) makes an untyped local a flonum, so its arithmetic takes
+;; the fl ops. A :double? local holds a flonum or nil (a read :num-nilable marks),
+;; so any test nil fails makes it one: (if x ..), some?, the else of nil?, or a
+;; type test. Until then it is no operand of a known kind.
+;; A narrowed local is boxed: the JVM holds an Object there, so a cast over it
+;; answers what a boxed Double's does, and division by zero raises.
+(defn- flonum-or-nil? [k] (or (= k :double) (= k :double?)))
+(defn- narrow-to-double [tenv nm]
+  (rebind-boxed (assoc tenv nm :double) nm true))
+(defn- narrow-nonnil [tenv nm]
+  (if (= :double? (get tenv nm)) (narrow-to-double tenv nm) tenv))
+(defn- tested-local
+  "The local `test` is a clojure.core/PRED call on, or nil."
+  [test pred]
+  (let [f (get test :fn) a (first (get test :args))]
+    (when (and (= :invoke (get test :op))
+               (= :var (get f :op)) (= "clojure.core" (get f :ns)) (= pred (get f :name))
+               (= 1 (count (get test :args))) (= :local (get a :op)))
+      (get a :name))))
 (defn- then-env [test tenv]
   (let [te (reduce-kv (fn [te nm pred]
-                        (if (and (= pred "double?")
-                                 (let [cur (get te nm)] (or (nil? cur) (= cur :double?))))
-                          (rebind-boxed (assoc te nm :double) nm true)
-                          te))
-                      tenv (truthy-type-tests test))]
-    (narrow-maybe-double te (nonnil-local-names test))))
+                        (if (and (= pred "double?") (nil? (get te nm)))
+                          (narrow-to-double te nm)
+                          (narrow-nonnil te nm)))
+                      tenv (truthy-type-tests test))
+        nm (if (= :local (get test :op)) (get test :name) (tested-local test "some?"))]
+    (if nm (narrow-nonnil te nm) te)))
 (defn- else-env [test tenv]
-  (if-let [nm (nil-test-local test)]
-    (narrow-maybe-double tenv [nm])
-    tenv))
+  (if-let [nm (tested-local test "nil?")] (narrow-nonnil tenv nm) tenv))
 
 ;; A let's bindings analyzed in its scope order (jolt.ir/thread-bindings): each
 ;; name gets its init's kind and boxedness. A letfn sibling is bound with no
@@ -323,7 +313,9 @@
 (defn- boxed-result? [n tenv]
   (or (get n :boxed-param)
       (case (get n :op)
-        :local (contains? (or (get tenv :boxed-locals) #{}) (get n :name))
+        ;; every primitive use of a ^double-hinted local unboxes it (dcast-use?)
+        :local (and (not= :double (get n :dcast))
+                    (contains? (or (get tenv :boxed-locals) #{}) (get n :name)))
         ;; a keyword read of a proven-flonum field answers an Object on the JVM,
         ;; and so does arithmetic with no primitive operand
         :invoke (or (= :double (get n :num-read)) (get n :boxed-arith))
@@ -747,9 +739,14 @@
 ;; The analyzer marks each read of such a binding :dcast <kind> (hints.clj
 ;; binding-unbox-kind), so the mark follows the binding, not its name: a later
 ;; rebinding of the name is not cast, and a later binding's init that reads it
-;; is. A use whose kind the init already proved needs no cast.
+;; is. A use whose kind the init already proved needs no cast (and boxed-result?
+;; reads it as the primitive the cast would answer).
 (defn- dcast-use? [a tenv]
-  (and (= :local (get a :op)) (get a :dcast) (nil? (get tenv (get a :name)))))
+  (and (= :local (get a :op)) (get a :dcast)
+       (let [k (get tenv (get a :name))]
+         (or (nil? k) (= k :double?)
+             ;; ^long over a proven flonum truncates it, RT.longCast of a Double
+             (and (= k :double) (= :long (get a :dcast)))))))
 ;; The JVM inlines these to a Numbers (or Util) method with a primitive overload,
 ;; so only at these arities does a hinted operand unbox: (+ x) and (* x) are the
 ;; argument itself. `=` unboxes a ^long operand (Util.equiv(long,long) and
@@ -891,7 +888,7 @@
     ;; which a literal init would otherwise have typed
     [nil (assoc node
                 :bindings (nth inits 1)
-                :loop-kinds lk
+                :loop-kinds (mapv (fn [k] (when-not (= k :double?) k)) lk)
                 :body (nth (an (get node :body) te) 1))]))
 
 (defn- an-if [node tenv]
@@ -900,7 +897,7 @@
         els (an (get node :else) (else-env (get node :test) tenv))
         tk (nth thn 0) ek (nth els 0)]
     [(cond (= tk ek) tk
-           (and (maybe-double-kind? tk) (maybe-double-kind? ek)) :double?
+           (and (flonum-or-nil? tk) (flonum-or-nil? ek)) :double?
            :else nil)
      (assoc node :test (nth tr 1) :then (nth thn 1) :else (nth els 1))]))
 

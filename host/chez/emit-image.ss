@@ -707,6 +707,7 @@
         (cons "jolt.passes.types.check" "jolt-core/jolt/passes/types/check.clj")
         (cons "jolt.passes.types.records" "jolt-core/jolt/passes/types/records.clj")
         (cons "jolt.passes.types.program" "jolt-core/jolt/passes/types/program.clj")
+        (cons "jolt.passes.types.fields" "jolt-core/jolt/passes/types/fields.clj")
         (cons "jolt.passes.types.narrow" "jolt-core/jolt/passes/types/narrow.clj")
         (cons "jolt.passes.types" "jolt-core/jolt/passes/types.clj")
         (cons "jolt.passes" "jolt-core/jolt/passes.clj")

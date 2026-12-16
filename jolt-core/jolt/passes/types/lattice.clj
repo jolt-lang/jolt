@@ -46,7 +46,7 @@
   (if (nilable? t)
     (if (contains? t :nilable-base) (get t :nilable-base) (dissoc t :nilable))
     t))
-(defn nilable-wrappable? [t]
+(defn- nilable-wrappable? [t]
   (or (= t :num) (= t :double) (= t :str) (= t :kw) (= t :phm) (= t :truthy)
       (vec-type? t) (set-type? t)))
 
