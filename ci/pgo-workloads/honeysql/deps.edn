@@ -5,4 +5,4 @@
          :git/sha "308d5a741825cb13ded6d4766041306a61181acb"}
         jolt-lang/time
         {:git/url "https://github.com/jolt-lang/time"
-         :git/sha "a28ab100111050356957eb42b7ec89a4065de754"}}}
+         :git/sha "f90889919c3f34539baa03bf191eb56d9f9eea52"}}}
