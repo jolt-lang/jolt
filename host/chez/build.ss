@@ -1294,18 +1294,25 @@
                            kept)
                          all-nodes)))
       (let* ((cap-str (getenv "JOLT_WP_MAX_ROUNDS"))
-             (cap-num (and cap-str (guard (_ (#t #f)) (string->number cap-str))))
+             (cap-num (and cap-str
+                           (let ((n (guard (_ (#t #f)) (string->number cap-str))))
+                             (if (and n (number? n) (exact? n) (integer? n) (>= n 0))
+                                 n
+                                 (error 'jolt-build
+                                        "JOLT_WP_MAX_ROUNDS must be a finite exact non-negative integer"
+                                        cap-str)))))
              (opts (and cap-num (jolt-hash-map (keyword #f "max-rounds") cap-num)))
              (res (ei-timed "wp: fixpoint"
                     (lambda () (jolt-wp-infer! (ei-unit) (apply jolt-vector wp-nodes) opts)))))
         (unless (jolt-truthy? res)
           (display "jolt build: warning: whole-program inference did not converge; dropping all param seeds and field types (JOLT_WP_TRACE=1 or JOLT_WP_EXPLAIN=1 for details)\n"
-                   (current-error-port))
-          (when (getenv "JOLT_WP_REQUIRE_CONVERGENCE")
-            (error 'jolt-build "whole-program inference did not converge")))
+                   (current-error-port)))
         (when (getenv "JOLT_WP_EXPLAIN")
           (let ((s (jolt-wp-explain (ei-unit))))
             (when s (display s (current-error-port)))))
+        (when (and (not (jolt-truthy? res))
+                   (equal? (getenv "JOLT_WP_REQUIRE_CONVERGENCE") "1"))
+          (error 'jolt-build "whole-program inference did not converge"))
         res))
     ;; contagion clone-site pre-pass: an impl worth a specialized clone is one that is
     ;; BOTH contagion-eligible (:num field beside a proven :double) AND reached by a
