@@ -769,9 +769,9 @@
   (mapv (fn [r a]
           (let [t (ty r)]
             (cond (int-lit-node? a)
-                  (assoc a :val (double (get a :val)))
-                  (= t :num) (coerce-node :double (nd r))
-                  (= t :long) (coerce-node :double (nd r))
+                  (assoc a :val (double (get a :val)) :dbl-widened true)
+                  (or (= t :num) (= t :long))
+                  (assoc (coerce-node :double (nd r)) :dbl-widened true)
                   :else (nd r))))
         ares args))
 

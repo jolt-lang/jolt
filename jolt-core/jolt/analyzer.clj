@@ -533,6 +533,15 @@
         node (if (and (map? hm) (get hm :once)) (assoc node :once true) node)]
     node))
 
+;; NODE's value carrying the metadata form M, which is analyzed: its values may be
+;; expressions, ^{:a (f)}. nil M passes the node through.
+(defn- with-node-meta [ctx m env node]
+  (if (nil? m) node (invoke (var-ref "clojure.core" "with-meta") [node (analyze ctx m env)])))
+;; A fn literal's metadata is the fn's, as FnExpr's fmeta: the position the
+;; reader adds and :rettag are not.
+(defn- analyze-fn-form [ctx form items env]
+  (let [m (dissoc (form-coll-meta form) :line :column :file :rettag)]
+    (with-node-meta ctx (when (seq m) m) (dissoc env :def-name) (analyze-fn ctx form items env))))
 
 ;; Fold one try clause into {:body :catches :finally :finally?}.
 ;; Clause ordering, like the JVM: body exprs, then catches, then at most one
@@ -1037,7 +1046,7 @@
    "monitor-enter" (fn [ctx op _ items env] (analyze-monitor-op ctx items env op))
    "monitor-exit"  (fn [ctx op _ items env] (analyze-monitor-op ctx items env op))
    "letfn*"  (fn [ctx _ form items env] (analyze-letfn* ctx form items env))
-   "fn*"     (fn [ctx _ form items env] (analyze-fn ctx form items env))
+   "fn*"     (fn [ctx _ form items env] (analyze-fn-form ctx form items env))
    ;; Lower the backtick to construction code (zero runtime cost), then analyze
    ;; it — the macroexpand/compile-time step, per read -> macroexpand -> compile.
    "syntax-quote" (fn [ctx _ _ items env] (analyze ctx (form-syntax-quote-lower ctx (second items)) env))
@@ -1273,7 +1282,10 @@
     :else
     (let [r (resolve-global ctx form)]
       (if (= :var (:kind r))
-        (var-symbol-node ctx form r)
+        ;; ns/f under a local f: the back end must not spell it as the
+        ;; enclosing defn's own name (calls.clj defn-self-of)
+        (cond-> (var-symbol-node ctx form r)
+          (local? env (:name r)) (assoc :shadowed true))
         ;; A non-var qualified ref `Class/member` is a host class static
         ;; (Math/sqrt, Long/MAX_VALUE, System/getenv). The Chez back end
         ;; lowers it to a runtime static dispatch.
@@ -1688,18 +1700,12 @@
       (analyze-list* ctx form env))))
 
 ;; A vector/map/set literal carrying reader metadata (^:foo {…}, ^{:tag :int} [1])
-;; keeps it as a runtime value: wrap the collection node in (with-meta coll meta).
-;; The metadata is itself a form (its values may be expressions, ^{:a (f)}), so
-;; analyze it. nil meta passes the node through. Arglist vectors never reach here —
-;; analyze-arity reads their items directly — so a ^Type [args] hint is not wrapped.
+;; keeps it as a runtime value. Arglist vectors never reach here — analyze-arity
+;; reads their items directly — so a ^Type [args] hint is not wrapped.
 ;; :lit-form, the literal's own form: what a constant one is keyed by when
 ;; Tier-0's object is handed to its tier-up (hoist.clj *live-const*)
 (defn- with-coll-meta [ctx form env node]
-  (let [m (form-coll-meta form)
-        node (assoc node :lit-form form)]
-    (if (nil? m)
-      node
-      (invoke (var-ref "clojure.core" "with-meta") [node (analyze ctx m env)]))))
+  (with-node-meta ctx (form-coll-meta form) env (assoc node :lit-form form)))
 
 ;; A live value a macro put in its expansion, rendered as code that rebuilds it.
 ;; embed-plan (state-image.ss) answers with the image writer's verdict:

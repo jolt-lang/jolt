@@ -286,7 +286,10 @@
 ;; (:div-boxed). :boxed-locals, in tenv beside the local kinds, is the set of names
 ;; holding one; `an` marks every :double or :float node whose value the JVM holds
 ;; boxed :boxed-num, afresh each time, and boxed-operand? reads an annotated node.
-(defn- boxed-operand? [n] (or (get n :boxed-param) (get n :boxed-num)))
+;; A literal or a long one of the passes widened beside a double (:dbl-widened)
+;; is no primitive double either: (/ 3 (:x r)) is divide(long, Object).
+(defn- boxed-operand? [n]
+  (or (get n :boxed-param) (get n :boxed-num) (get n :dbl-widened)))
 (defn- boxed-result? [n tenv]
   (or (get n :boxed-param)
       (case (get n :op)
@@ -601,8 +604,8 @@
 ;; is sound (the #3%fl per-site-unsafe proof obligation still holds).
 (defn- dbl-invoke [ds node1 cls argnodes]
   (let [boxed? (not-any? true? (map prim-flonum? cls argnodes))
-        args' (mapv (fn [[c nd]] (cond (int-lit? nd) (assoc nd :val (double (get nd :val)))
-                                       (bigdec-lit? nd) (bigdec-lit->flonum nd)
+        args' (mapv (fn [[c nd]] (cond (int-lit? nd) (assoc nd :val (double (get nd :val)) :dbl-widened true)
+                                       (bigdec-lit? nd) (assoc (bigdec-lit->flonum nd) :dbl-widened true)
                                        (= c :long) (assoc nd :fl-coerce true)
                                        (= c :float) (assoc nd :fl-unbox true)
                                        :else nd))
@@ -626,6 +629,12 @@
   (and (some (fn [c] (= c :bigdec)) cls)
        (every? (fn [c] (or (= c :wild) (= c :wild-big) (= c :bigdec))) cls)))
 
+;; + - * or / over a flonum and an operand of no known kind keeps the generic op,
+;; which answers a flonum whatever number that operand is. It is a primitive double
+;; to the JVM when one of the flonums is, so (/ 1 (* 1.0 x)) is ##Inf for a zero x.
+(defn- mixed-dbl-result [node1 cls argnodes]
+  [:double (if (some true? (map prim-flonum? cls argnodes)) node1 (assoc node1 :boxed-arith true))])
+
 ;; Division the fl op did not take still has to pick the JVM's overload
 ;; per step: a step with a primitive double or float operand divides as
 ;; IEEE does, where divide(Object, Object) raises on a zero divisor.
@@ -635,8 +644,10 @@
 ;; for a true step and jolt-div2 for the rest.
 (defn- div-prim-invoke [node1 cls argnodes]
   (let [prim (mapv prim-flonum? cls argnodes)]
-    [nil (assoc node1 :div-prim
-                (vec (rest (reductions (fn [acc p] (or acc p)) (first prim) (rest prim)))))]))
+    (mixed-dbl-result
+     (assoc node1 :div-prim
+            (vec (rest (reductions (fn [acc p] (or acc p)) (first prim) (rest prim)))))
+     cls argnodes)))
 
 ;; A division whose operands are all proven flonums (or literals) but whose first
 ;; step has no primitive one: divide(Object, Object) on the JVM, which raises on a
@@ -648,6 +659,18 @@
     (dbl-invoke ds (dissoc node1 :div-boxed) cls argnodes)
     (= 2 (count cls)) (dbl-invoke ds (assoc node1 :div-boxed true) cls argnodes)
     :else (div-prim-invoke (dissoc node1 :num-kind :div-boxed) cls argnodes)))
+
+(defn- mixed-dbl-invoke
+  "Arithmetic over a flonum that the fl op did not take, for an operand of no
+  known kind: the generic op, typed by what the JVM's overload answers."
+  [nm node1 cls argnodes]
+  (cond
+    (= nm "/") (div-prim-invoke node1 cls argnodes)
+    ;; quot and rem answer a primitive double only when neither operand is an
+    ;; Object: quotient(double, Object) is declared Number.
+    (and (contains? #{"quot" "rem"} nm) (some #{:no :bigdec :wild-big} cls))
+    [:double (assoc node1 :boxed-arith true)]
+    :else (mixed-dbl-result node1 cls argnodes)))
 
 (defn- arith-invoke
   "Specialize a clojure.core arithmetic/comparison call to the one kind every
@@ -669,8 +692,8 @@
       ;; through to the generic op.
       (and bs (pos? n) (bigdec-operands? cls))
       [(propagate bs) (assoc node1 :num-kind :bigdec)]
-      (and (= nm "/") (>= n 2) (some flonum-class? cls))
-      (div-prim-invoke node1 cls argnodes)
+      (and (>= n 2) (some flonum-class? cls) (contains? #{"+" "-" "*" "/" "quot" "rem"} nm))
+      (mixed-dbl-invoke nm node1 cls argnodes)
       ;; quot/rem the JVM compiles to its (long, long) overload: the generic op,
       ;; with Java's zero message (see jvm-long-expr?)
       (and (contains? #{"quot" "rem"} nm) (= n 2)

@@ -222,7 +222,8 @@
 ;; compiler's: a tag on the target or on the local it reads, the class of a let
 ;; or loop init (a constructor, a literal, another such local, a call to a var
 ;; tagged with a class), a catch binding's class. A tag naming no class jolt
-;; knows, or a primitive, gives nil.
+;; knows, or a primitive, gives nil (never resolve-class-hint's false, which
+;; reads as a type to a caller that asks nil?).
 (defn tag-class [ctx tag]
   (let [nm (cond (form-sym? tag) (if (form-sym-ns tag) nil (form-sym-name tag))
                  (string? tag) tag
@@ -232,8 +233,8 @@
         (cond (= :class (:kind r)) (:name r)
               ;; a deftype's name is a var here, and so is an import of it
               (= :var (:kind r)) (or (deftype-var-class (:ns r) (:name r))
-                                     (resolve-class-hint nm))
-              :else (resolve-class-hint nm))))))
+                                     (resolve-class-hint nm) nil)
+              :else (or (resolve-class-hint nm) nil))))))
 (defn sym-tag-class [ctx sym]
   (let [m (form-sym-meta sym)] (when m (tag-class ctx (get m :tag)))))
 (declare node-jclass reflect-arg-classes var-ref-jtype tag-jtype)
@@ -618,6 +619,9 @@
     (cond (nil? v) :unknown
           (nil? tag) nil
           :else (let [t (tag-jtype ctx tag)] (when-not (jvm-prims t) t)))))
+(defn- const-jtype [v]
+  (let [c (const-jvm-class v)]
+    (cond (= :null c) "null" (string? c) c :else (const-jclass v))))
 (defn jvm-type [ctx node env]
   (if (:jtag node)
     :unknown
@@ -626,8 +630,7 @@
       ;; VarExpr: an Object, or the var's class :tag. Never a primitive: a var
       ;; holds a boxed value, so a ^double var still reaches a call boxed.
       :var (var-ref-jtype ctx node)
-      :const (let [v (:val node) c (const-jvm-class v)]
-               (cond (= :null c) "null" (string? c) c :else (const-jclass v)))
+      :const (const-jtype (:val node))
       :if (if-jtype (jvm-type ctx (:then node) env) (jvm-type ctx (:else node) env))
       :do (jvm-type ctx (:ret node) env)
       :let (jvm-type ctx (:body node)
@@ -644,7 +647,9 @@
       :recur :recur
       ;; a loop or try as an argument compiles as a call to a fn: an Object
       (:loop :try :fn :throw) nil
-      (:vector :set :map :quote :bigdec :host-new) (node-jclass ctx node env)
+      (:vector :set :map :quote :bigdec) (node-jclass ctx node env)
+      ;; the JVM knows the class even when jolt's table does not
+      :host-new (or (node-jclass ctx node env) :unknown)
       :unknown)))
 ;; The classes a static call no overload fits reflects on, a primitive as its
 ;; box and an Object or a null as an Object, or nil when an argument's type is

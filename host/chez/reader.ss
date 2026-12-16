@@ -1200,7 +1200,7 @@
      (rdr-anon-keep-meta f (rdr-make-set (map (lambda (x) (rdr-anon-replace x slots rest-sym)) (seq->list (jolt-get f rdr-kw-value)))) slots rest-sym))
     ((pmap? f)
      (let ((kv (rdr-map-order-ref f)))
-       (if kv (rdr-anon-keep-meta f (rdr-make-map (map (lambda (x) (rdr-anon-replace x slots rest-sym)) kv)) slots rest-sym) f)))
+       (rdr-anon-keep-meta f (if kv (rdr-make-map (map (lambda (x) (rdr-anon-replace x slots rest-sym)) kv)) f) slots rest-sym)))
     ((jolt-reader-conditional-record? f)
      (make-jolt-reader-conditional-record
       (rdr-anon-replace (jolt-reader-conditional-record-form f) slots rest-sym)
@@ -2187,22 +2187,6 @@
                   (when (char=? (string-ref s 13) #\:)
                     (let ((mi (rdr-2dig s 14)))
                       (unless (and mi (<= mi 59)) (rdr-inst-throw s)))))))))))))
-;; strict #uuid: canonical 8-4-4-4-12 hex groups.
-(define (rdr-validate-uuid! s)
-  (define (hexrun? from to)
-    (let loop ((i from))
-      (cond ((>= i to) #t)
-            ((let ((c (char-downcase (string-ref s i))))
-               (or (rdr-digit? c) (and (char>=? c #\a) (char<=? c #\f))))
-             (loop (+ i 1)))
-            (else #f))))
-  (unless (and (= (string-length s) 36)
-               (char=? (string-ref s 8) #\-) (char=? (string-ref s 13) #\-)
-               (char=? (string-ref s 18) #\-) (char=? (string-ref s 23) #\-)
-               (hexrun? 0 8) (hexrun? 9 13) (hexrun? 14 18) (hexrun? 19 23) (hexrun? 24 36))
-    (jolt-throw (jolt-host-throwable "java.lang.IllegalArgumentException"
-                                     (string-append "Invalid UUID string: " s)))))
-
 ;; read-string / read data seam: construct the value for a #tag literal. #inst,
 ;; #uuid and #"regex" are built in; any other tag is applied from *data-readers*,
 ;; then *default-data-reader-fn*. An unregistered tag with no default handler stays
@@ -2220,7 +2204,6 @@
      (when (string? inner) (rdr-validate-inst! inner))
      (jolt-inst-from-string inner))
     ((eq? tag (keyword #f "#uuid"))
-     (when (string? inner) (rdr-validate-uuid! inner))
      (jolt-uuid-from-string inner))
     ((eq? tag (keyword #f "regex")) (jolt-re-pattern inner))
     ;; the M-literal form: construct the BigDecimal from its numeric text
@@ -2312,15 +2295,21 @@
 
 ;; clojure.core's own var for NM, as the implicit fallback sees it from another
 ;; namespace. jolt maps hundreds of JDK classes in clojure.core for its own code,
-;; but a namespace on the JVM imports only java.lang, so a class there counts
-;; only when it is java.lang.NM: `File and `Locale/x stay unresolved, as on the
-;; JVM, where `String still names java.lang.String.
+;; but a namespace on the JVM imports only RT.DEFAULT_IMPORTS, java.lang and four
+;; classes outside it, so a class there counts only when it is one of those:
+;; `File and `Locale/x stay unresolved, as on the JVM, where `String still names
+;; java.lang.String and `BigDecimal java.math.BigDecimal.
+(define jsq-default-imports
+  '("java.math.BigInteger" "java.math.BigDecimal"
+    "java.util.concurrent.Callable" "clojure.lang.Compiler"))
 (define (jsq-core-cell nm)
   (let ((cell (var-cell-lookup "clojure.core" nm)))
     (and cell
          (let ((v (var-cell-root cell)))
            (or (not (jclass? v))
-               (string=? (jclass-jvm-name v) (string-append "java.lang." nm))))
+               (let ((jvm (jclass-jvm-name v)))
+                 (or (string=? jvm (string-append "java.lang." nm))
+                     (and (member jvm jsq-default-imports) #t)))))
          cell)))
 ;; LispReader's resolveSymbol returns a symbol whose name holds a '.' past its
 ;; first character as written, namespace and all: foo.bar is taken for a class
@@ -2403,10 +2392,13 @@
 
 ;; Metadata of its own wraps the lowered form in with-meta, its map lowered as a
 ;; template, exactly as the compile path's hc-sq-lower does (see there for why a
-;; position alone gets none): `(^:once fn* []) keeps the ^:once, as on the JVM.
+;; position or an ~unquote gets none): `(^:once fn* []) keeps the ^:once, as on
+;; the JVM.
 (define (rdr-sq-lower form gsmap)
   (let* ((out (rdr-sq-lower-bare form gsmap))
-         (m (if (or (symbol-t? form) (cseq? form) (pvec? form) (pmap? form)) (jolt-meta form) jolt-nil))
+         (m (if (and (or (symbol-t? form) (cseq? form) (pvec? form) (pmap? form))
+                     (not (rdr-sq-head-is? form "unquote")))
+                (jolt-meta form) jolt-nil))
          (m (if (jolt-nil? m) m (jolt-dissoc m rdr-kw-file))))
     (if (or (jolt-nil? m)
             (zero? (jolt-count (jolt-dissoc m rdr-kw-line rdr-kw-column))))
@@ -2470,10 +2462,8 @@
                                        (let loop ((ps pairs) (acc '()))
                                          (if (null? ps) (reverse acc)
                                              (loop (cdr ps)
-                                                   (cons (jolt-list (jolt-symbol "clojure.core" "list")
-                                                                    (rdr-sq-lower (cadar ps) gsmap))
-                                                         (cons (jolt-list (jolt-symbol "clojure.core" "list")
-                                                                          (rdr-sq-lower (caar ps) gsmap))
+                                                   (cons (rdr-sq-lower-part (cadar ps) gsmap)
+                                                         (cons (rdr-sq-lower-part (caar ps) gsmap)
                                                                acc)))))))))))
     (else
      (jolt-list (jolt-symbol #f "quote") form))))
@@ -2897,7 +2887,6 @@
 (define (jolt-read-tagged tag form)
   (cond
     ((eq? tag (keyword #f "#uuid"))
-     (when (string? form) (rdr-validate-uuid! form))
      (jolt-uuid-from-string form))
     ((eq? tag (keyword #f "#inst"))
      (when (string? form) (rdr-validate-inst! form))

@@ -981,17 +981,21 @@
 ;; holding one, whose hash asks each field for its hashCode. A value whose class
 ;; overrides one of these answers through its own table before this is reached.
 (define (object-method-fallback method-name)
-  (define (miss name)
-    (lambda (o . args) (no-method-throw name o (length args))))
+  ;; A rest lambda rather than a case-lambda: Gambit's expander drops the rest
+  ;; parameter of a (o) / (o . r) pair (gambitunbound).
+  (define (of-arity argc f)
+    (lambda (o . args)
+      (if (fx=? (length args) argc)
+          (apply f o args)
+          (no-method-throw method-name o (length args)))))
   (cond ((string=? method-name "hashCode")
-         (case-lambda ((o) (->num (jolt-identity-hasheq o))) ((o . r) (apply (miss "hashCode") o r))))
+         (of-arity 0 (lambda (o) (->num (jolt-identity-hasheq o)))))
         ((string=? method-name "equals")
-         (case-lambda ((o x) (eq? o x)) ((o . r) (apply (miss "equals") o r))))
+         (of-arity 1 (lambda (o x) (eq? o x))))
         ((string=? method-name "toString")
-         (case-lambda ((o) (string-append (jolt-class-name o) "@" (jolt-identity-hex o)))
-                      ((o . r) (apply (miss "toString") o r))))
+         (of-arity 0 (lambda (o) (string-append (jolt-class-name o) "@" (jolt-identity-hex o)))))
         ((string=? method-name "getClass")
-         (case-lambda ((o) (jolt-class o)) ((o . r) (apply (miss "getClass") o r))))
+         (of-arity 0 (lambda (o) (jolt-class o))))
         (else #f)))
 (define (dispatch-miss obj method-name args)
   (let ((d (or (and enum-method-hook (enum-method-hook obj method-name (length args)))
@@ -1519,7 +1523,7 @@
          (jrec-own-slot-store! obj i dbl? v)))
       (else (jolt-set-field! obj k v)))))
 (define (jrec-own-slot-store! obj i dbl? v)
-  (let ((v2 (if (and dbl? (number? v) (not (flonum? v))) (exact->inexact v) v)))
+  (let ((v2 (if dbl? (jolt-rec-dbl v) v)))
     (jrec-field-set! obj i v2)
     v2))
 ;; What clojure.core/__deftype-slot, __deftype-mutable-slot and

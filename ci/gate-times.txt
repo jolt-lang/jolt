@@ -241,5 +241,6 @@ regexdfacheck 0
 shelloutcheck 0
 versionsmoke 0
 vfaslbignums 0
+vfaslselfclosure 0
 vfaslstrings 0
 iridentity 10

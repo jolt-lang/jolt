@@ -1303,9 +1303,19 @@
 (define (jolt-gt2 a b)
   (if (and (number? a) (number? b)) (jolt-real-cmp-args a b >) (> (jolt-num-cmp-slow a b) 0)))
 (define (jolt-le2 a b)
-  (if (and (number? a) (number? b)) (jolt-real-cmp-args a b <=) (<= (jolt-num-cmp-slow a b) 0)))
+  (if (and (number? a) (number? b))
+      (jolt-real-cmp-args a b <=)
+      (let ((c (jolt-num-cmp-slow a b))) (if (eqv? c 0) (jolt-cmp-ordered? a b) (< c 0)))))
 (define (jolt-ge2 a b)
-  (if (and (number? a) (number? b)) (jolt-real-cmp-args a b >=) (>= (jolt-num-cmp-slow a b) 0)))
+  (if (and (number? a) (number? b))
+      (jolt-real-cmp-args a b >=)
+      (let ((c (jolt-num-cmp-slow a b))) (if (eqv? c 0) (jolt-cmp-ordered? a b) (> c 0)))))
+;; jolt-num-cmp-slow answers as compare does, so 0 means equal or a NaN operand,
+;; and <= and >= are false for a NaN.
+(define (jolt-cmp-ordered? a b)
+  (let ((num? (lambda (x) (let ((d (if (jfloat? x) (jfloat-fl x) x)))
+                            (not (and (flonum? d) (nan? d)))))))
+    (and (num? a) (num? b))))
 ;; min/max return the ORIGINAL operand (type and exactness kept, like
 ;; Numbers.min): (min 1 2.0) is 1, not 1.0. A NaN operand wins.
 (define (jolt-min2 a b)
@@ -1322,9 +1332,13 @@
 ;; sign). A zero divisor throws ArithmeticException in both worlds (JVM double
 ;; quot/rem check the divisor before dividing). Non-tower operands hit the
 ;; set!-extensible slow hooks.
-(define (jolt-quot-slow a b) (jolt-num2-throw-divisor-first a b))
-(define (jolt-rem-slow a b) (jolt-num2-throw-divisor-first a b))
-(define (jolt-mod-slow a b) (jolt-num2-throw-divisor-first a b))
+;; the zero test comes before a non-number dividend is cast: (quot nil 0) is the
+;; ArithmeticException
+(define (jolt-quot-throw a b)
+  (if (jolt-zero-divisor? b) (jolt-div0-throw) (jolt-num2-throw-divisor-first a b)))
+(define (jolt-quot-slow a b) (jolt-quot-throw a b))
+(define (jolt-rem-slow a b) (jolt-quot-throw a b))
+(define (jolt-mod-slow a b) (jolt-quot-throw a b))
 ;; Numbers.quotient/remainder(double, double) truncate as (double)(long) q
 ;; below 2^63, and a long has no negative zero: (quot 0 -1.5) and (quot -0.5 1.0)
 ;; are 0.0, where fltruncate keeps q's sign (#2040). Past the long range q is

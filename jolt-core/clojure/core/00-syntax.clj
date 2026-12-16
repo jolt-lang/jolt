@@ -638,14 +638,17 @@
             `(~pv ~@body)
             `(~pv (let ~lv ~@body))))))))
 
+;; The literal's metadata goes to the fn* form, which puts it on the fn
+;; (jolt.analyzer analyze-fn-form).
 (defmacro fn [& raw]
   (let [nm (if (symbol? (first raw)) (first raw) nil)
-        aftn (if nm (next raw) raw)]
-    (if (vector? (fn-unhint (first aftn)))
-      (let [a (fn-arity aftn)]
-        (if nm `(fn* ~nm ~@a) `(fn* ~@a)))
-      (let [as (vec (map fn-arity aftn))]
-        (if nm `(fn* ~nm ~@as) `(fn* ~@as))))))
+        aftn (if nm (next raw) raw)
+        form (if (vector? (fn-unhint (first aftn)))
+               (let [a (fn-arity aftn)]
+                 (if nm `(fn* ~nm ~@a) `(fn* ~@a)))
+               (let [as (vec (map fn-arity aftn))]
+                 (if nm `(fn* ~nm ~@as) `(fn* ~@as))))]
+    (if (meta &form) (with-meta form (meta &form)) form)))
 
 ;; defn's helpers. defn lives in the earliest tier, so they (like its macro body)
 ;; may only use primitives available before the seq/coll tiers — conj (which

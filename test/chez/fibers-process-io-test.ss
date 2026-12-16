@@ -397,6 +397,12 @@
     "(define r1 (ev \"(let [b (byte-array 64) n (.read (:out np1) b 0 64)] (String. b 0 n \\\"UTF-8\\\"))\"))\n"
     "(define el1 (/ (exact->inexact (- (mono-nanos) t1)) 1000000.0))\n"
     "(define mid (poller-loaded?))\n"
+    ;; -- a port closed while another carrier is part way through the autoload:
+    ;; cancel! and forget! are bound before the fns they call are --
+    "(define (half-loaded . _) (error 'half-loaded \"called into a poller still loading\"))\n"
+    "(def-var! \"jolt.io-poller\" \"cancel!\" half-loaded)\n"
+    "(def-var! \"jolt.io-poller\" \"forget!\" half-loaded)\n"
+    "(define closed-midway (guard (e (#t #f)) (ev \"(.close (:out (jolt.process/process [\\\"true\\\"])))\") #t))\n"
     ;; -- on a fiber: the autoload, and real parking with a sibling progressing --
     ;; TWO carriers and TWO readers, not one of each, because the concurrent
     ;; autoload is the case with a wrong answer available: both readers reach
@@ -447,13 +453,13 @@
     "(ev \"(doseq [p np2s] (.close (:in p)))\")\n"
     "(define done2 (wait-until (all-state? 'done) 15.0))\n"
     "(define r2 (map jolt-fiber-result fs))\n"
-    "(if (and (not pre) (string? r1) (string=? r1 \"npo\") (>= el1 300.0) (not mid)\n"
+    "(if (and (not pre) (string? r1) (string=? r1 \"npo\") (>= el1 300.0) (not mid) closed-midway\n"
     "         parked2 sib-ran post done2 (equal? r2 (list \"npf\" \"npf\")))\n"
     "    (begin (printf \"NO-POLLER-PROBE OK thread-read=~,1fms\\n\" el1) (exit 0))\n"
-    "    (begin (printf (string-append \"NO-POLLER-PROBE FAIL pre=~a r1=~a el1=~,1fms mid=~a\"\n"
+    "    (begin (printf (string-append \"NO-POLLER-PROBE FAIL pre=~a r1=~a el1=~,1fms mid=~a closed-midway=~a\"\n"
     "                                  \" parked2=~a sib-ran=~a sib=~a/~s post=~a done2=~a r2=~s\"\n"
     "                                  \" states=~a\\n\")\n"
-    "                   pre r1 el1 mid parked2 sib-ran (jolt-fiber-state sib) (jolt-fiber-result sib)\n"
+    "                   pre r1 el1 mid closed-midway parked2 sib-ran (jolt-fiber-state sib) (jolt-fiber-result sib)\n"
     "                   post done2 r2 (map jolt-fiber-state fs))\n"
     "           (exit 1)))\n"))
   (set! no-poller-path

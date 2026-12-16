@@ -570,10 +570,7 @@
 (define (chez-final-field? cls nm)
   (let ((e (chez-type-field cls nm))) (and e (cadddr e))))
 
-(define (jolt-rec-dbl a)
-  (if (and (number? a) (not (flonum? a)))
-      (exact->inexact a)
-      a))
+(define (jolt-rec-dbl a) (if (flonum? a) a (jolt->fl a)))
 
 (define chez-record-fields-tbl
   (make-hashtable string-hash string=?))
@@ -945,10 +942,8 @@
             (let* ((flags (vector-ref (jrdesc-ifc-of inst) 15))
                    (v2 (if (and flags
                                 (fx< i (vector-length flags))
-                                (vector-ref flags i)
-                                (number? v)
-                                (not (flonum? v)))
-                           (exact->inexact v)
+                                (vector-ref flags i))
+                           (jolt-rec-dbl v)
                            v)))
               (jrec-field-set! inst i v2)
               v2)
@@ -974,10 +969,8 @@
                (flags (vector-ref (jrdesc-ifc-of inst) 15))
                (v2 (if (and flags
                             (fx< i (vector-length flags))
-                            (vector-ref flags i)
-                            (number? v)
-                            (not (flonum? v)))
-                       (exact->inexact v)
+                            (vector-ref flags i))
+                       (jolt-rec-dbl v)
                        v)))
           (jrec-field-set! inst i v2)
           v2)
@@ -1623,10 +1616,8 @@
              (let ((v2 (let ((flags (vector-ref ifc 15)))
                          (if (and flags
                                   (fx< i (vector-length flags))
-                                  (vector-ref flags i)
-                                  (number? v)
-                                  (not (flonum? v)))
-                             (exact->inexact v)
+                                  (vector-ref flags i))
+                             (jolt-rec-dbl v)
                              v))))
                (make-jrec-from-existing coll i v2 (jrec-ext coll)))
              (let ((ext (jrec-ext coll)))
@@ -4193,29 +4184,26 @@
 (define (set-enum-method-hook! f) (set! enum-method-hook f))
 
 (define (object-method-fallback method-name)
-  (define (miss name)
-    (lambda (o . args) (no-method-throw name o (length args))))
+  (define (of-arity argc f)
+    (lambda (o . args)
+      (if (fx=? (length args) argc)
+          (apply f o args)
+          (no-method-throw method-name o (length args)))))
   (cond
     ((string=? method-name "hashCode")
-     (case-lambda
-       ((o) (->num (jolt-identity-hasheq o)))
-       ((o . r) (apply (miss "hashCode") o r))))
+     (of-arity 0 (lambda (o) (->num (jolt-identity-hasheq o)))))
     ((string=? method-name "equals")
-     (case-lambda
-       ((o x) (eq? o x))
-       ((o . r) (apply (miss "equals") o r))))
+     (of-arity 1 (lambda (o x) (eq? o x))))
     ((string=? method-name "toString")
-     (case-lambda
-       ((o)
-        (string-append
-          (jolt-class-name o)
-          "@"
-          (jolt-identity-hex o)))
-       ((o . r) (apply (miss "toString") o r))))
+     (of-arity
+       0
+       (lambda (o)
+         (string-append
+           (jolt-class-name o)
+           "@"
+           (jolt-identity-hex o)))))
     ((string=? method-name "getClass")
-     (case-lambda
-       ((o) (jolt-class o))
-       ((o . r) (apply (miss "getClass") o r))))
+     (of-arity 0 (lambda (o) (jolt-class o))))
     (else #f)))
 
 (define (dispatch-miss obj method-name args)
@@ -4724,9 +4712,7 @@
       (else (jolt-set-field! obj k v)))))
 
 (define (jrec-own-slot-store! obj i dbl? v)
-  (let ((v2 (if (and dbl? (number? v) (not (flonum? v)))
-                (exact->inexact v)
-                v)))
+  (let ((v2 (if dbl? (jolt-rec-dbl v) v)))
     (jrec-field-set! obj i v2)
     v2))
 
