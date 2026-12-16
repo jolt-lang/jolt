@@ -29,6 +29,7 @@
 (define run-inference      (var-deref "jolt.passes.types" "run-inference"))
 (define take-diags!        (var-deref "jolt.passes.types" "take-diags!"))
 (define reinfer-def        (var-deref "jolt.passes.types" "reinfer-def"))
+(define pr-str             (var-deref "clojure.core" "pr-str"))
 ;; one compilation-unit context threaded through the pass API (was module-global state).
 (define U ((var-deref "jolt.passes.types" "new-unit")))
 
@@ -50,6 +51,20 @@
 (gate-check "lenient (:k 5)"           (diags "(:k 5)" #f) 0)
 (gate-check "call a number"            (diags "(5 1)" #f) 1)
 (gate-check "nested count return type" (diags "(+ 1 (count :k))" #f) 1)
+
+;; --- conditional core return types flow through lexical bindings --------------
+(gate-check "keyword result flows through let"
+       (diags "(let [x (keyword \"one\")] (+ 1 x))" #f) 1)
+(gate-check "keyword result flows through nested let"
+       (diags "(let [x (keyword \"one\")] (let [y x] (+ 1 y)))" #f) 1)
+(gate-check "keyword input result flows through let"
+       (diags "(let [x (keyword :already)] (+ 1 x))" #f) 1)
+(gate-check "two-arg keyword result flows through let"
+       (diags "(let [x (keyword nil \"one\")] (+ 1 x))" #f) 1)
+(gate-check "one-arg keyword nil stays nil"
+       (diags "(let [x (keyword nil)] (+ 1 x))" #f) 0)
+(gate-check "keyword or number remains ambiguous"
+       (diags "(fn [c] (let [x (if c (keyword \"one\") 1)] (+ 1 x)))" #f) 0)
 
 ;; --- walk arms thread the type env ------------------------------------------
 (gate-check "let binds kw"             (diags "(let [x :k] (+ x 1))" #f) 1)
@@ -222,6 +237,48 @@
 ;; in the guarded branch, and every conjunct of an and-chain does.
 (define (ret-of s)
   (jolt-nth (infer-body U (anode (string-append "(let [x (first q) y (second q)] " s ")")) (jolt-hash-map)) 0))
+(gate-check "local identity returns a number at a number call" (ret-of "(let [id (fn [x] x)] (id 1))") (kw "num"))
+(gate-check "local identity returns a string at a string call" (ret-of "(let [id (fn [x] x)] (id \"s\"))") (kw "str"))
+(gate-check "local identity is polymorphic across calls"
+       (diags "(let [id (fn [x] x)] (do (id 1) (id \"s\") (id :k)))" #f) 0)
+(gate-check "local numeric fn rejects a keyword argument"
+       (diags "(let [f (fn [x] (+ x 1))] (f :k))" #f) 1)
+(let ((ds (check-form U (anode "(let [f (fn [x] (+ x 1))] (f :k))") #f)))
+  (gate-check "local rejection keeps the local-call operation"
+         (jolt-get (jolt-nth ds 0) (kw "op")) (kw "local-call"))
+  (gate-check "local rejection keeps local-function wording"
+         (gate-sub? (jolt-get (jolt-nth ds 0) (kw "msg")) "local function") #t))
+(gate-check "local numeric fn accepts an unknown argument"
+       (diags "(fn [x] (let [f (fn [y] (+ y 1))] (f x)))" #f) 0)
+(gate-check "unresolved number predicate does not fold"
+       (gate-sub? (pr-str (ret-of "(let [f (fn [x] (if (number? x) x :bad))] (f 1))")) ":union") #t)
+(gate-check "unresolved string predicate does not fold"
+       (gate-sub? (pr-str (ret-of "(let [f (fn [x] (if (string? x) x :bad))] (f \"s\"))")) ":union") #t)
+(gate-check "unresolved keyword predicate does not fold"
+       (gate-sub? (pr-str (ret-of "(let [f (fn [x] (if (keyword? x) x 0))] (f :k))")) ":union") #t)
+(gate-check "unresolved nil predicate does not fold"
+       (gate-sub? (pr-str (ret-of "(let [f (fn [x] (if (nil? x) :nil-branch 0))] (f nil))")) ":union") #t)
+(gate-check "unresolved some predicate does not fold"
+       (gate-sub? (pr-str (ret-of "(let [f (fn [x] (if (some? x) 0 :nil-branch))] (f nil))")) ":union") #t)
+(gate-check "conditional numeric path accepts a valid constant branch"
+       (diags "(let [f (fn [x c] (if c 0 (+ x 1)))] (f \"s\" true))" #f) 0)
+(gate-check "type guarded numeric path accepts a valid call"
+       (diags "(let [f (fn [x] (if (string? x) 0 (+ x 1)))] (f \"s\"))" #f) 0)
+(gate-check "negative predicate narrows a union"
+       (ret-of "(let [x (if c 1 \"s\")] (if (string? x) 0 x))") (kw "num"))
+(gate-check "negative predicate exposes a definite error"
+       (diags "(fn [c] (let [x (if c 1 (if d \"s\" :k))] (if (number? x) 0 (+ x 1))))" #f) 1)
+(gate-check "not narrows by the inverse predicate"
+       (ret-of "(let [x (if c 1 \"s\")] (if (not (string? x)) x 0))") (kw "num"))
+(gate-check "not dead branch does not report an error"
+       (diags "(let [x \"s\"] (if (not (string? x)) (+ x 1) 0))" #f) 0)
+(gate-check "false or subtracts both alternatives"
+       (ret-of "(let [x (if c :k (if d \"s\" 1))] (if (or (string? x) (keyword? x)) 0 x))") (kw "num"))
+(gate-check "true and keeps positive narrowing"
+       (ret-of "(let [x (if c 1 \"s\")] (if (and (number? x) (pos? x)) x 0))") (kw "num"))
+(gate-check "false and stays ambiguous"
+       (diags "(fn [c] (let [x (if c 1 \"s\")] (if (and (number? x) (pos? x)) 0 (+ x 1))))" #f) 0)
+(gate-check "keyword nil returns nil type" (ret-of "(keyword nil)") (kw "nil"))
 (gate-check "string? narrows the then-branch" (ret-of "(if (string? x) x \"\")") (kw "str"))
 (gate-check "keyword? narrows the then-branch" (ret-of "(if (keyword? x) x :k)") (kw "kw"))
 (gate-check "number? narrows the then-branch" (ret-of "(if (number? x) x 0)") (kw "num"))

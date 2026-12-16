@@ -5,7 +5,8 @@
 ;; :num-result? op types its call :num, a :bool? op answers a boolean, a
 ;; :num-args? op rejects a non-number, a :dbl-contagion? op answers a flonum
 ;; over a flonum operand, and lattice's vector-/str-/string-ns-ret-fns type
-;; their calls :vec/:str. A wrong entry is a silent miscompile: (nil? (+ x))
+;; their calls :vec/:str. Conditional keyword results are checked against the
+;; runtime below. A wrong entry is a silent miscompile: (nil? (+ x))
 ;; folded to false, though (+ nil) is nil. So, after Baker's Nimble inferencer
 ;; (§6.4), each claim is tested the way it was meant: run the actual function on
 ;; representative values of every lattice class, at every arity the registry
@@ -83,6 +84,20 @@
         :let [r (call f args)]
         :when (and (contains? r :ok) (not (pred (:ok r))))]
     [claim (str ns-name "/" nm) args (:ok r)]))
+
+(def keyword-ret-cases
+  [[["one"] keyword?]
+   [[""] keyword?]
+   [[:already] keyword?]
+   [[nil] nil?]
+   [[nil "one"] keyword?]
+   [["ns" "one"] keyword?]])
+
+(defn keyword-ret-problems []
+  (for [[args pred] keyword-ret-cases
+        :let [r (call keyword args)]
+        :when (or (not (contains? r :ok)) (not (pred (:ok r))))]
+    [:keyword-ret args r]))
 
 (defrecord Rec [a])
 
@@ -178,7 +193,8 @@
           (registry-problems reg/op-registry)
           (set-problems :vec-ret vector? "clojure.core" lat/vector-ret-fns)
           (set-problems :str-ret string? "clojure.core" lat/str-ret-fns)
-          (set-problems :str-ret string? "clojure.string" lat/string-ns-ret-fns)))
+          (set-problems :str-ret string? "clojure.string" lat/string-ns-ret-fns)
+          (keyword-ret-problems)))
 
 (defn summary
   "One line per [claim op]: the count and the first offending call."

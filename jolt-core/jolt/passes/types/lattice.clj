@@ -69,6 +69,20 @@
       (> (count flat) union-cap) :any
       :else {:union flat})))
 
+(defn subtract-type
+  "Remove a predicate's proven type from a bounded union or concrete type."
+  [t excluded]
+  (letfn [(matches? [member]
+            (or (= member excluded)
+                (and (= excluded :num) (= member :double))))]
+    (cond
+      (union-type? t)
+      (let [remaining (reduce (fn [s member] (if (matches? member) s (conj s member)))
+                              #{} (umembers t))]
+        (if (empty? remaining) :none (union-of remaining)))
+      (matches? t) :none
+      :else t)))
+
 ;; Declared scalars. A ^String or ^Keyword hint, on a binding or a record field,
 ;; is a contract for interop, not a proof of the value: Clojure dispatches a
 ;; hinted .method on it, but string?, nil?, count and str still look at the value

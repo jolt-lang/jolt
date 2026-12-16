@@ -120,6 +120,25 @@
 (reduce-row "nested reduce closures" #f)
 (reduce-row "nested reduce closures over the outer accumulator" #t)
 
+;; --- nested local polymorphic summaries --------------------------------------
+(define (local-summary-src d)
+  (let build ((k 0))
+    (if (= k d)
+        "1"
+        (format "(let [f~a (fn [x~a] ~a)] (f~a ~a))"
+                k k (build (+ k 1)) k (if (zero? k) "1" (format "x~a" (- k 1)))))))
+(define local-summary-n 4)
+(define local-summary-small
+  (anode (string-append "(fn [] " (local-summary-src local-summary-n) ")")))
+(define local-summary-big
+  (anode (string-append "(fn [] " (local-summary-src (+ local-summary-n 3)) ")")))
+(gate-check "nested local summaries are polynomial in depth"
+  (< (report "nested local summaries: run-inference depth n+3 / n"
+             (ratio (lambda () (run-inference U local-summary-small))
+                    (lambda () (run-inference U local-summary-big)) 5))
+     3.5)
+  #t)
+
 ;; --- nested ^Record-hinted fns ----------------------------------------------
 (evals "(defrecord P [x y])")
 (set-record-shapes! U (chez-record-shapes-map))
