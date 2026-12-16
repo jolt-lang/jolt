@@ -109,6 +109,11 @@
                         ((self c n) (pbq-drain! self c (jnum->exact n)))))
       (cons "toArray" (jxc-to-array pbq-snapshot))
       (cons "iterator" (lambda (self) (make-bq-itr "jx-pbq-itr" self (pbq-snapshot self) pbq-remove-eq!)))
+      ;; a snapshot taken at first use, as the JDK's copies the array then
+      (cons "spliterator" (lambda (self)
+                            (make-spl "java.util.concurrent.PriorityBlockingQueue$PBQSpliterator" 'lazy
+                                      (lambda () (pbq-snapshot self)) 0 0
+                                      (fxior spl-SIZED spl-SUBSIZED spl-NONNULL) jolt-nil)))
       (cons "toString" (lambda (self) (host-elems-tostring self (pbq-snapshot self))))
       (cons "addAll" (lambda (self c)
                        (when (jolt-nil? c) (jx-npe))

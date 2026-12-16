@@ -201,7 +201,7 @@
 ;; here would count as a use of it (tools/lazy-shims-gen.ss, rule eager-name).
 (define jutil-rebuild-tags
   '("arraylist" "linkedlist" "arraydeque" "jx-vector" "jx-priority-queue"
-    "jx-clq" "jx-cld" "lbq" "jx-cow-list" "jx-cow-set"
+    "jx-pbq" "jx-clq" "jx-cld" "lbq" "jx-cow-list" "jx-cow-set"
     "hashset" "linkedhashset" "treeset" "jx-csls"
     "hashmap" "linkedhashmap" "treemap" "jx-cslm" "jx-hashtable"
     "jx-weak-hashmap" "jx-identity-hashmap" "chm"))

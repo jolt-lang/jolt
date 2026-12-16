@@ -73,7 +73,12 @@
 ;; The timeout of a (… timeout unit) argument tail, in ms, or #f when absent — the
 ;; untimed overload of the same method.
 (define (tu-args->ms args)
-  (if (null? args) #f (tu->ms (car args) (if (null? (cdr args)) #f (cadr args)))))
+  (cond ((null? args) #f)
+        ((null? (cdr args)) (tu->ms (car args) #f))
+        ((jolt-nil? (cadr args))
+         (throw-jvm 'NullPointerException
+                    "Cannot invoke \"java.util.concurrent.TimeUnit.toNanos(long)\" because \"unit\" is null"))
+        (else (tu->ms (car args) (cadr args)))))
 
 (define time-unit-constants
   (map (lambda (p) (cons (car p) (make-time-unit (car p) (cdr p)))) time-unit-nanos))
@@ -4004,8 +4009,8 @@
         ;; that threw is DONE with its failure held in its own future (.get raises
         ;; ExecutionException); invokeAll itself does not raise.
         (cons "invokeAll" (lambda (self tasks . timeout)
-          (let ((futs (executor-submit-all self (executor-task-list tasks)))
-                (deadline (let ((ms (tu-args->ms timeout))) (and ms (ms->deadline-millis ms)))))
+          (let* ((deadline (let ((ms (tu-args->ms timeout))) (and ms (ms->deadline-millis ms))))
+                 (futs (executor-submit-all self (executor-task-list tasks))))
             ;; ONE deadline for the whole call, not one per task, and a miss
             ;; cancels the rest rather than waiting them out — a caller that gave
             ;; a bound gets it. The deadline used to be discarded entirely.
@@ -4268,11 +4273,12 @@
                   (else jolt-cv-again)))))))
 (define (abq-put-wait self v timeout)
   (bq-null-check v)
-  (let ((st (jhost-state self)))
+  (let ((st (jhost-state self))
+        (ms (and timeout (tu-args->ms timeout))))   ; a nil unit throws even with room
     (or (abq-put-now st v)
         (jolt-cv-wait-interruptibly "BlockingQueue.put"
                                     (vector-ref st 1) (vector-ref st 2)
-                                    (and timeout (ms->timeout (tu-args->ms timeout)))
+                                    (and ms (ms->timeout ms))
           (lambda (timed-out?)
             (cond ((fx<? (vector-ref st 4) (vector-ref st 0)) (abq-enq! st v) #t)
                   (timed-out? #f)
@@ -4408,7 +4414,7 @@
         (cons "iterator" (lambda (self)
           (make-bq-itr (if (string=? (jhost-tag self) "abq") "jx-abq-itr" "jx-lbq-itr")
                        self (abq-snapshot self) abq-remove-eq!)))
-        (cons "toArray" (lambda (self . _) (na-to-array (list->cseq (abq-snapshot self)))))
+        (cons "toArray" (lambda (self . args) (cd-to-array (abq-snapshot self) args)))
         ;; the tag, not a literal: "lbq" shares this table and must not print as
         ;; an ArrayBlockingQueue.
         ;; AbstractCollection.toString: the elements, head first
@@ -4523,7 +4529,7 @@
         (cons "contains" (lambda (self v) #f))
         (cons "clear" (lambda (self) jolt-nil))
         (cons "iterator" (lambda (self) (make-jiterator (list->cseq '()))))
-        (cons "toArray" (lambda (self . _) (na-to-array (list->cseq '()))))
+        (cons "toArray" (lambda (self . args) (cd-to-array '() args)))
         (cons "toString" (lambda (self) "[]"))))
 (for-each (lambda (nm) (register-class-ctor! nm (lambda _ (make-sync-queue))))
           '("SynchronousQueue" "java.util.concurrent.SynchronousQueue"))
@@ -4795,7 +4801,7 @@
         ;; (executor-queued-tasks): a snapshot, as the JVM's weakly consistent
         ;; iterators are
         (cons "toString" (lambda (self) (host-elems-tostring self (queue-view-tasks self))))
-        (cons "toArray" (lambda (self . _) (na-to-array (list->cseq (queue-view-tasks self)))))
+        (cons "toArray" (lambda (self . args) (cd-to-array (queue-view-tasks self) args)))
         (cons "iterator" (lambda (self) (make-jiterator (list->cseq (queue-view-tasks self)))))
         (cons "contains" (lambda (self x) (and (memq x (queue-view-tasks self)) #t)))
         (cons "peek" (lambda (self) (let ((ts (queue-view-tasks self))) (if (pair? ts) (car ts) jolt-nil))))

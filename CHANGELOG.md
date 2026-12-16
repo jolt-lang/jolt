@@ -456,6 +456,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   copy, not the object itself. A class with no such constructor
   (`Arrays/asList`, an unmodifiable wrapper) is refused, as it is there.
 
+- **Dividing a double the JVM holds boxed by zero raises.** A local that only a
+  `double?` test, or a build's whole-program inference, proved a double was
+  divided as a primitive: `(if (double? x) (/ x 0) ...)` answered `##Inf`. It
+  throws `ArithmeticException`, as the JVM's `divide(Object, Object)` does.
+
+- **`toArray(T[])` checks what it stores**: an element the array's class cannot
+  hold is an `ArrayStoreException`, and `LinkedBlockingQueue`,
+  `ArrayBlockingQueue` and an executor's queue answer an array of the argument's
+  class. A timed `poll`, `offer`, `get` or `await` with a nil `TimeUnit` is a
+  `NullPointerException`. `PriorityBlockingQueue` has its own spliterator.
+
 - **`jolt build --dynamic` builds with an `:optional` `:jolt/native` entry**
   (#2224). It failed with `Don't know how to create ISeq from:
   java.lang.Boolean`. The library stays optional at runtime.

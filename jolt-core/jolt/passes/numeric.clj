@@ -229,7 +229,7 @@
                    ;; array kind, which answers that kind like any coerce
                    (fn [te init]
                      (let [ir (an init te)]
-                       [(nth ir 1) [(nth ir 0) (boxed-operand? init te)
+                       [(nth ir 1) [(nth ir 0) (boxed-operand? (nth ir 1))
                                     (jvm-long-expr? (nth ir 1) te)]]))))
 
 ;; The recur-arg kinds for the recurs targeting THIS loop level. recur only appears
@@ -281,14 +281,23 @@
 ;; boxed (converters.ss), and this pass can prove a double the JVM never unboxes: a
 ;; param typed by the whole-program seeds (:wp-seeded), or an untyped param after a
 ;; splice (:boxed-param on the substituted node). Such a value keeps the window's
-;; fast path, where the two agree, and the boxed cast outside it. :boxed-locals, in
-;; tenv beside the local kinds, is the set of names holding one.
-(defn- boxed-operand? [n tenv]
+;; fast path, where the two agree, and the boxed cast outside it. Division differs
+;; too: / of two boxed operands raises on a zero divisor, 0.0 included
+;; (:div-boxed). :boxed-locals, in tenv beside the local kinds, is the set of names
+;; holding one; `an` marks every :double or :float node whose value the JVM holds
+;; boxed :boxed-num, afresh each time, and boxed-operand? reads an annotated node.
+(defn- boxed-operand? [n] (or (get n :boxed-param) (get n :boxed-num)))
+(defn- boxed-result? [n tenv]
   (or (get n :boxed-param)
-      ;; a keyword read of a proven-flonum field answers an Object on the JVM
-      (= :double (get n :num-read))
-      (and (= :local (get n :op))
-           (contains? (or (get tenv :boxed-locals) #{}) (get n :name)))))
+      (case (get n :op)
+        :local (contains? (or (get tenv :boxed-locals) #{}) (get n :name))
+        ;; a keyword read of a proven-flonum field answers an Object on the JVM,
+        ;; and so does arithmetic with no primitive operand
+        :invoke (or (= :double (get n :num-read)) (get n :boxed-arith))
+        :if (or (boxed-operand? (get n :then)) (boxed-operand? (get n :else)))
+        :do (boxed-operand? (get n :ret))
+        (:let :let-values) (boxed-operand? (get n :body))
+        false)))
 
 (defn- rebind-boxed [tenv nm boxed?]
   (let [s (or (get tenv :boxed-locals) #{})
@@ -558,6 +567,8 @@
           :else :no)))
 
 (defn- flonum-class? [c] (or (= c :double) (= c :float)))
+;; ...one the JVM holds as a primitive, not in a box
+(defn- prim-flonum? [c nd] (and (flonum-class? c) (not (boxed-operand? nd))))
 
 ;; double specialization. Operands are :double, :long (a proven fixnum,
 ;; widened to flonum — JVM long->double widening == fixnum->flonum, so this
@@ -587,13 +598,14 @@
 ;; would crash fl+). The :long contract guarantees a fixnum, so the coercion
 ;; is sound (the #3%fl per-site-unsafe proof obligation still holds).
 (defn- dbl-invoke [ds node1 cls argnodes]
-  (let [args' (mapv (fn [[c nd]] (cond (int-lit? nd) (assoc nd :val (double (get nd :val)))
+  (let [boxed? (not-any? true? (map prim-flonum? cls argnodes))
+        args' (mapv (fn [[c nd]] (cond (int-lit? nd) (assoc nd :val (double (get nd :val)))
                                        (bigdec-lit? nd) (bigdec-lit->flonum nd)
                                        (= c :long) (assoc nd :fl-coerce true)
                                        (= c :float) (assoc nd :fl-unbox true)
                                        :else nd))
                     (map vector cls argnodes))]
-    [(propagate ds) (assoc node1 :args args' :num-kind :double)]))
+    [(propagate ds) (assoc node1 :args args' :num-kind :double :boxed-arith boxed?)]))
 
 ;; :long needs every operand a fixnum-range literal (:wild) or a :long
 ;; (the fx ops take only fixnums; a bignum literal would crash fx+).
@@ -619,10 +631,21 @@
 ;; double, so a step is primitive once any operand up to it is.
 ;; :div-prim is that per-step vector; the back end emits jolt-div2-prim
 ;; for a true step and jolt-div2 for the rest.
-(defn- div-prim-invoke [node1 cls]
-  (let [prim (mapv flonum-class? cls)]
+(defn- div-prim-invoke [node1 cls argnodes]
+  (let [prim (mapv prim-flonum? cls argnodes)]
     [nil (assoc node1 :div-prim
                 (vec (rest (reductions (fn [acc p] (or acc p)) (first prim) (rest prim)))))]))
+
+;; A division whose operands are all proven flonums (or literals) but whose first
+;; step has no primitive one: divide(Object, Object) on the JVM, which raises on a
+;; zero divisor. Two operands keep the fl op behind a test of the divisor
+;; (:div-boxed); more take the per-step division.
+(defn- dbl-div-invoke [ds node1 cls argnodes]
+  (cond
+    (some true? (map prim-flonum? (take 2 cls) argnodes))
+    (dbl-invoke ds (dissoc node1 :div-boxed) cls argnodes)
+    (= 2 (count cls)) (dbl-invoke ds (assoc node1 :div-boxed true) cls argnodes)
+    :else (div-prim-invoke (dissoc node1 :num-kind :div-boxed) cls argnodes)))
 
 (defn- arith-invoke
   "Specialize a clojure.core arithmetic/comparison call to the one kind every
@@ -634,7 +657,9 @@
         bs (bd-spec nm n)]
     (cond
       (and ds (pos? n) (dbl-operands? nm cls argnodes))
-      (dbl-invoke ds node1 cls argnodes)
+      (if (= nm "/")
+        (dbl-div-invoke ds node1 cls argnodes)
+        (dbl-invoke ds node1 cls argnodes))
       (and ls (pos? n) (or (long-operands? cls) (literal-long-division? nm cls)))
       [(propagate ls) (assoc node1 :num-kind :long)]
       ;; bigdec: every operand a bigdec (integer literals allowed, coerced at
@@ -643,7 +668,7 @@
       (and bs (pos? n) (bigdec-operands? cls))
       [(propagate bs) (assoc node1 :num-kind :bigdec)]
       (and (= nm "/") (>= n 2) (some flonum-class? cls))
-      (div-prim-invoke node1 cls)
+      (div-prim-invoke node1 cls argnodes)
       ;; quot/rem the JVM compiles to its (long, long) overload: the generic op,
       ;; with Java's zero message (see jvm-long-expr?)
       (and (contains? #{"quot" "rem"} nm) (= n 2)
@@ -759,7 +784,7 @@
         node1 (dissoc (assoc node :expr (nth ir 1)) :fl-arg :fl-prim)
         cast? (contains? lowered-cast-fns (get node :cast-fn))
         prim? (and cast? (or (= :double k) (= :float k))
-                   (not (boxed-operand? (get node :expr) tenv)))
+                   (not (boxed-operand? (nth ir 1))))
         node2 (if (and cast? (= :double k)) (assoc node1 :fl-arg true) node1)]
     [(get node :kind) (if prim? (assoc node2 :fl-prim true) node2)]))
 
@@ -797,7 +822,9 @@
         ;; drive the bounded fixpoint: each seed kind survives only if every
         ;; recur arg in its slot agrees, else the slot demotes to generic.
         lk (loop-kinds names ik (get node :body) tenv)
-        te (reduce (fn [t i] (rebind-boxed (assoc t (nth names i) (nth lk i)) (nth names i) false))
+        ;; a loop var is boxed when its init is, as the JVM's loop local is
+        te (reduce (fn [t i] (rebind-boxed (assoc t (nth names i) (nth lk i)) (nth names i)
+                                           (nth (nth (nth inits 2) i) 1)))
                    tenv (range (count names)))]
     ;; :loop-kinds: what each binding settled as, for Tier-0's loop OSR to cast
     ;; the values it enters the compiled loop with (interp.ss t0-osr-source),
@@ -840,8 +867,7 @@
            (assoc n :meta-expr (nth (an me tenv) 1))
            n))])
 
-;; Returns [kind node'] — kind is :double, :long, or nil.
-(defn- an [node tenv]
+(defn- an-node [node tenv]
   (let [op (get node :op)]
     (cond
       ;; Local storage does not make a source map lookup a primitive numeric
@@ -875,6 +901,15 @@
       ;; every other op introduces no bindings and isn't numeric: descend with the
       ;; same env to specialize nested arithmetic, no kind.
       :else [nil (map-ir-children (fn [c] (nth (an c tenv) 1)) node)])))
+
+;; Returns [kind node'] — kind is :double, :long, or nil.
+(defn- an [node tenv]
+  (let [[k n :as r] (an-node node tenv)]
+    (cond
+      (not (flonum-class? k)) r
+      (boxed-result? n tenv) [k (assoc n :boxed-num true)]
+      (get n :boxed-num) [k (dissoc n :boxed-num)]
+      :else r)))
 
 (defn annotate
   "Tag arithmetic nodes with :num-kind from local numeric type-flow. Returns the

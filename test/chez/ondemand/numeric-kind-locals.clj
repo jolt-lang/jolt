@@ -13,3 +13,21 @@
 (defn plain-max [] (let [d (max 1.0 5)] (e (/ d 0))))
 (println (let-double) (cast-of-local) (loop-counter) (in-branch true) (in-catch)
          (in-closure) (demoted) (plain-max))
+;; ...and so does one typed through a form around the double, by what the fn or
+;; host call it comes from answers, or read inside a set literal.
+(defn dret ^double [] 1.0)
+(def ^:const kd 1.0)
+(defmacro one [] 1.0)
+(def c true)
+(defn typed-inits []
+  [(e (let [d (if c 1.0 2.0)] (/ d 0))) (e (let [d (do 1.0)] (/ d 0)))
+   (e (let [d (let [y 1.0] y)] (/ d 0))) (e (let [d (dret)] (/ d 0)))
+   (e (let [d (Double/parseDouble "1.0")] (/ d 0))) (e (let [d (max 1.0 2.0)] (/ d 0)))
+   (e (let [a (double-array [1.0]) d (aget a 0)] (/ d 0))) (e (let [d kd] (/ d 0)))
+   (e (let [d (one)] (/ d 0))) (e (int (let [d 1e10] d)))])
+(defn typed-operands []
+  [(e (/ (if c 1.0 2.0) 0)) (e (/ (dret) 0)) (e (/ (Double/parseDouble "1.0") 0))
+   (e (/ kd 0)) (e (/ (one) 0)) (e (/ (max 1.0 2.0) 0))])
+(defn in-set [] (let [d 1.0] (if c #{(e (/ d 0))} :no)))
+(defn boxed [x] (if (double? x) (e (/ x 0)) :no))
+(println (typed-inits) (typed-operands) (in-set) (boxed 1.0))

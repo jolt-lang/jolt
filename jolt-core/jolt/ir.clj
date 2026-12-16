@@ -254,6 +254,10 @@
 ;;                           became: still a primitive long call to the JVM.
 ;;   :div-prim               per-step flags on a (/ ...) :invoke: a true step has a
 ;;                           primitive double/float operand (jolt-div2-prim).
+;;   :boxed-num :boxed-arith a node of a :double/:float kind whose value the JVM
+;;   :div-boxed              holds in a box / arithmetic with no primitive operand
+;;                           / a (/ a b) of two such, which raises on a zero
+;;                           divisor (jolt.passes.numeric).
 ;;   :num-ret-guard          :double/:float on an :invoke typed from its var's
 ;;                           :num-ret: the back end checks what the call answered.
 ;;   :phints :nhints         per-arity ^Record / ^double param hints (analyzer).

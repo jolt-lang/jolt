@@ -1095,6 +1095,13 @@
        (order-args (fn [as] (str "(" (direct-op-name node) " " (str/join " " as) ")")))
        ;; hint-directed fast arithmetic: jolt.passes.numeric proved every operand a
        ;; flonum (^double) or fixnum (^long), so emit the Chez fl*/fx* op.
+       ;; A division of two doubles the JVM would hold boxed (:div-boxed) raises on
+       ;; a zero divisor, which jolt-div2 does; any other takes the fl op.
+       (:div-boxed node)
+       (order-args (fn [[a b]]
+         (let [x (fresh-label "_dn$") y (fresh-label "_dd$")]
+           (str "(let* ((" x " " a ") (" y " " b ")) (if (" (unsafe-prefix) "fl= " y " 0.0) (jolt-div2 "
+                x " " y ") (" (unsafe-prefix) "fl/ " x " " y ")))"))))
        (:num-kind node) (emit-numeric (:num-kind node) (:name (:fnode c)) (:args c) order-args)
        ;; a (/ ...) with a primitive double or float operand (jolt.passes.numeric
        ;; :div-prim, one flag per step): a primitive step divides as IEEE does, the

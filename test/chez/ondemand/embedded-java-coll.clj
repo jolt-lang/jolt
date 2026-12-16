@@ -12,3 +12,6 @@
 (println (identical? (quoted) (quoted)) (identical? a (quoted)) (class (quoted)))
 (defmacro hm [] (java.util.LinkedHashMap. {:k 1}))
 (println (get (hm) :k) (class (hm)))
+;; what the compiler refuses to embed is refused here too
+(println (mapv (fn [x] (try (eval (list 'quote x)) :embedded (catch Throwable _ :refused)))
+               [(java.util.concurrent.PriorityBlockingQueue. [2 1]) (java.util.Stack.) (StringBuilder. "x")]))
