@@ -118,7 +118,13 @@
 (wp-infer! U (jolt-vector inc1 bad-inc))
 (set-check-mode! U #t #f)
 (run-inference U bad-inc)
-(gate-check "wp summary reports definite argument misuse" (jolt-count (take-diags! U)) 1)
+(define bad-diags (take-diags! U))
+(gate-check "wp summary reports definite argument misuse" (jolt-count bad-diags) 1)
+(define bad-diag (jolt-nth bad-diags 0))
+(gate-check "wp rejection uses the user-call operation"
+       (jolt-get bad-diag (keyword #f "op")) (keyword #f "user-call"))
+(gate-check "wp rejection names the qualified function"
+       (gate-sub? (jolt-get bad-diag (keyword #f "msg")) "user/inc1") #t)
 (set-check-mode! U #f #f)
 
 (define escaped-id (anode "(def escaped-id (fn [f] (f 1)))"))

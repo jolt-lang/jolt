@@ -797,8 +797,8 @@
   (when (= :local (get fnode :op))
     (:fn-scheme (get tenv (get fnode :name)))))
 
-(defn- summary-call-result [summary ares env pos fallback]
-  (summary/call-result summary (mapv ty ares) env pos fallback))
+(defn- summary-call-result [summary ares env pos fnode fallback]
+  (summary/call-result summary (mapv ty ares) env pos fnode fallback))
 
 (defn- infer-call
   "Everything else: type the args, collect the call (var callee) for whole-program
@@ -824,7 +824,7 @@
     (check-call! c ares callee-t env)
     (let [summary (or (local-fn-summary tenv fnode) (var-fn-summary env fnode))]
       (if summary
-        (let [rt (summary-call-result summary ares env (get node :pos)
+        (let [rt (summary-call-result summary ares env (get node :pos) fnode
                                       (call-result-type c ares false env))
               base (assoc-ir node :fn fnode' :args (nds args ares))]
           [rt (annotate-call-node c ares base rt false nil)])

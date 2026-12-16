@@ -79,13 +79,18 @@
                   :type {:arrow (:params summary) :ret (:ret summary)
                          :requires (:requires summary)}}))
 
-(defn- report-rejection! [env pos argpos t]
+(defn- report-rejection! [env pos argpos t fnode]
   (when (get env :checking?)
-    (swap! (get env :diags) conj
-           {:op :local-call :argpos argpos :type (type-name t)
-            :level (if (get env :caught?) :warn :error) :pos pos
-            :msg (str "argument " (inc argpos) " to a local function is "
-                      (type-name t) ", which its body provably rejects")})))
+    (let [var? (= :var (get fnode :op))
+          fname (str (get fnode :ns) "/" (get fnode :name))]
+      (swap! (get env :diags) conj
+             {:op (if var? :user-call :local-call) :argpos argpos :type (type-name t)
+              :level (if (get env :caught?) :warn :error) :pos pos
+              :msg (if var?
+                     (str "argument " (inc argpos) " to `" fname "` is "
+                          (type-name t) ", which its body provably rejects")
+                     (str "argument " (inc argpos) " to a local function is "
+                          (type-name t) ", which its body provably rejects"))}))))
 
 (defn- precise-result [summary fallback]
   (if (nil? fallback)
@@ -95,7 +100,7 @@
             (= joined summary) fallback
             :else summary))))
 
-(defn call-result [summary args env pos fallback]
+(defn call-result [summary args env pos fnode fallback]
   (let [state (get env :cstate)
         instantiated (instantiate-summary state summary)
         params (:arrow instantiated)]
@@ -104,14 +109,14 @@
       (let [unified (mapv (fn [p a] (c/unify state p a)) params args)
             conflict (first (keep-indexed (fn [i u] (when (= :none u) i)) unified))]
         (if (some? conflict)
-          (do (report-rejection! env pos conflict (nth args conflict)) :none)
+          (do (report-rejection! env pos conflict (nth args conflict) fnode) :none)
           (let [rejected (some (fn [[t domain argpos]]
                                  (let [actual (c/resolve-type state t)]
                                    (when (and (= :num domain) (not-number? actual))
                                      [argpos actual])))
                                (:requires instantiated))]
             (if rejected
-              (do (report-rejection! env pos (nth rejected 0) (nth rejected 1)) :none)
+              (do (report-rejection! env pos (nth rejected 0) (nth rejected 1) fnode) :none)
               (precise-result (c/ground state (:ret instantiated)) fallback))))))))
 
 (defn- eligible-fn? [node allow-named?]

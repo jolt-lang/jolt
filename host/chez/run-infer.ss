@@ -243,6 +243,11 @@
        (diags "(let [id (fn [x] x)] (do (id 1) (id \"s\") (id :k)))" #f) 0)
 (gate-check "local numeric fn rejects a keyword argument"
        (diags "(let [f (fn [x] (+ x 1))] (f :k))" #f) 1)
+(let ((ds (check-form U (anode "(let [f (fn [x] (+ x 1))] (f :k))") #f)))
+  (gate-check "local rejection keeps the local-call operation"
+         (jolt-get (jolt-nth ds 0) (kw "op")) (kw "local-call"))
+  (gate-check "local rejection keeps local-function wording"
+         (gate-sub? (jolt-get (jolt-nth ds 0) (kw "msg")) "local function") #t))
 (gate-check "local numeric fn accepts an unknown argument"
        (diags "(fn [x] (let [f (fn [y] (+ y 1))] (f x)))" #f) 0)
 (gate-check "unresolved number predicate does not fold"
