@@ -1303,9 +1303,19 @@
 (define (jolt-gt2 a b)
   (if (and (number? a) (number? b)) (jolt-real-cmp-args a b >) (> (jolt-num-cmp-slow a b) 0)))
 (define (jolt-le2 a b)
-  (if (and (number? a) (number? b)) (jolt-real-cmp-args a b <=) (<= (jolt-num-cmp-slow a b) 0)))
+  (if (and (number? a) (number? b))
+      (jolt-real-cmp-args a b <=)
+      (let ((c (jolt-num-cmp-slow a b))) (if (eqv? c 0) (jolt-cmp-ordered? a b) (< c 0)))))
 (define (jolt-ge2 a b)
-  (if (and (number? a) (number? b)) (jolt-real-cmp-args a b >=) (>= (jolt-num-cmp-slow a b) 0)))
+  (if (and (number? a) (number? b))
+      (jolt-real-cmp-args a b >=)
+      (let ((c (jolt-num-cmp-slow a b))) (if (eqv? c 0) (jolt-cmp-ordered? a b) (> c 0)))))
+;; jolt-num-cmp-slow answers as compare does, so 0 means equal or a NaN operand,
+;; and <= and >= are false for a NaN.
+(define (jolt-cmp-ordered? a b)
+  (let ((num? (lambda (x) (let ((d (if (jfloat? x) (jfloat-fl x) x)))
+                            (not (and (flonum? d) (nan? d)))))))
+    (and (num? a) (num? b))))
 ;; min/max return the ORIGINAL operand (type and exactness kept, like
 ;; Numbers.min): (min 1 2.0) is 1, not 1.0. A NaN operand wins.
 (define (jolt-min2 a b)
