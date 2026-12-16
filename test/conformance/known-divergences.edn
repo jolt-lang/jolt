@@ -368,6 +368,16 @@
    :check :prose
    :why "the JVM's answer is the machine's default locale, so there is no fixed value to record"
    :note "Core has no default locale. Explicit locale ids resolve through the :date-names extension point (:fallback :default): an unregistered id falls back to ROOT rather than throwing."}
+  ;; The full names of time zones are locale data too, so core prints zzzz as the
+  ;; abbreviation tzdata has until jolt-lang/time registers the names.
+  {:category :host-model
+   :behavior "(.format (java.text.SimpleDateFormat. \"zzzz\") some-date) with no library carrying zone names"
+   :jvm "the zone's full name, e.g. \"Eastern Daylight Time\""
+   :jolt "the abbreviation, \"EDT\""
+   :check {:expr "(.format (doto (java.text.SimpleDateFormat. \"zzzz\") (.setTimeZone (java.util.TimeZone/getTimeZone \"America/New_York\"))) (java.util.Date. 1784116800000))"
+           :jvm "\"Eastern Daylight Time\""
+           :jolt "\"EDT\""}
+   :note "jolt-lang/time registers English and Chinese names through the :zone-names extension point. Parsing reads the common abbreviations without it; a full name, or a name core does not know, is a ParseException."}
   ;; A def whose value throws at the REPL raises the same CompilerException on
   ;; both (:clojure.error/line and :column name the call that threw, #1937), but
   ;; the message line differs. clojure.main's ex-triage names the top stack frame

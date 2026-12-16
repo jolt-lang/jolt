@@ -31,6 +31,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   past a type's limits throw the JDK's `DateTimeException`. They used to roll
   over into the next month or year.
 
+- **`SimpleDateFormat` parses what the JVM's does, and refuses the rest.** A
+  text that does not match is a `java.text.ParseException` with its error
+  offset, where it was a `DateTimeParseException`. `setLenient` is honoured, a
+  pattern with a letter `SimpleDateFormat` has no field for is refused when it
+  is built, spaces and `[` in a pattern are literal, and a two-digit year falls
+  in the 80 years before now or the 20 after. `java.sql.Date/valueOf` throws
+  `IllegalArgumentException` for a text that is no date.
 - **Core functions refuse a wrong-type argument as the JVM does.** Several took
   one and went on:
   - `with-meta` on a deftype without `IObj`, a map entry or a proxy, and
@@ -46,6 +53,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`SimpleDateFormat` read a zone's name as UTC.** Parsing `PST`, `EST`, `CET`
+  or any other name ignored it, so the instant was hours off. The name now
+  decides the offset, and one it does not know is a `ParseException`.
+- **`SimpleDateFormat` formats every pattern letter.** `G`, `Y`, `L`, `w`, `W`,
+  `D`, `F`, `u`, `k` and `K` printed as themselves, `y` and `yyy` as two digits,
+  and `a` was English in every locale. `zzzz` prints the zone's full name in the
+  format's locale when a library registers names through the new `:zone-names`
+  extension point, as jolt-lang/time does; `:date-names` takes `:am-pm`, `:eras`
+  and `:week`.
+- A local time that a daylight-saving change skips or repeats is the instant the
+  JVM takes it for, in `SimpleDateFormat`, `GregorianCalendar` and `Date`: the
+  later one when the clock went back, and moved on when it went forward.
+- `Calendar/WEEK_OF_YEAR`, `WEEK_OF_MONTH` and `DAY_OF_WEEK_IN_MONTH` read as 0.
+- A zone that tzdata has no abbreviation for prints as `GMT+04:00`, not `+04`, in
+  `Date`'s string, `%tZ` and `z`.
 - A failed cast names the JVM's class and wording in `compare`, `nth`, `subvec`,
   the ref, atom, agent and volatile functions, the array functions, `bigint`,
   `bigdec`, `symbol`, `vec`, `shuffle`, `realized?`, `bases`, `supers` and the
