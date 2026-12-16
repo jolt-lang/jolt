@@ -448,7 +448,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Metadata on a fn literal or a `reify` form is on the object.**
   `(meta ^{:a 1} (fn [x] x))`, `(meta ^:b #(inc %))` and
-  `(meta ^{:a 1} (reify Object))` were nil.
+  `(meta ^{:a 1} (reify Object))` were nil. Malli dispatches
+  `print-method` on it, so its schemas print as data again. (#2338)
+
+- **A string of `-0` parses as `-0.0`.** `(Double/parseDouble "-0")`,
+  `parse-double` and `Float/parseFloat` answered `0.0`. The messages for an
+  empty string, a second point and surrounding blanks are Java's.
 
 - **In a built binary a fn is identical to its own reference to itself.**
   `(def g (fn self [x] (if x self 1)))` gave `(identical? g (g true))` false
