@@ -15,6 +15,7 @@
 (define set-record-shapes!   (var-deref "jolt.passes.types" "set-record-shapes!"))
 (define set-protocol-methods! (var-deref "jolt.passes.types" "set-protocol-methods!"))
 (define wp-infer!            (var-deref "jolt.passes.types" "wp-infer!"))
+(define param-num-seeds-for  (var-deref "jolt.passes.types" "param-num-seeds-for"))
 (define run-passes           (var-deref "jolt.passes" "run-passes"))
 (define emit                 (var-deref "jolt.backend-scheme" "emit"))
 (define U ((var-deref "jolt.passes.types" "new-unit")))
@@ -38,6 +39,31 @@
 (set-protocol-methods! U (chez-protocol-methods-map))
 (set-optimize! #t)
 
+;; --- recursive wrapper traversal --------------------------------------------
+(gate-check "cap traverses a nilable vector at the depth limit"
+            (jolt=2 (evals "(jolt.passes.types.lattice/cap (jolt.passes.types.lattice/join-t {:vec :double} :nil) 0)")
+                    (evals ":any"))
+            #t)
+(gate-check "erase-decl traverses a nilable vector"
+            (jolt=2 (evals "(jolt.passes.types.lattice/erase-decl (jolt.passes.types.lattice/join-t {:vec (jolt.passes.types.lattice/decl :str)} :nil))")
+                    (evals "{:nilable true :nilable-base {:vec :any}}"))
+            #t)
+
+;; A recursive nilable vector must still reach the bounded lattice fixpoint.
+;; The unrelated flonum fn makes erasing every seed on non-convergence observable.
+(define RU ((var-deref "jolt.passes.types" "new-unit")))
+(set-record-shapes! RU (jolt-hash-map))
+(set-protocol-methods! RU (jolt-hash-map))
+(define rec-vec (anode "(def rec-vec (fn [x] (if x [(rec-vec false)] nil)))"))
+(define unrelated (anode "(def unrelated (fn [x] (* x 2.0)))"))
+(define unrelated-use (anode "(def unrelated-use (fn [] (unrelated 1.5)))"))
+(gate-check "recursive nilable vector reaches a sound WP fixpoint"
+            (wp-infer! RU (jolt-vector rec-vec unrelated unrelated-use)) #t)
+(gate-check "recursive nilable vector preserves an unrelated numeric seed"
+            (jolt=2 (jolt-get (param-num-seeds-for RU "user/unrelated") "x")
+                    (evals ":double"))
+            #t)
+
 (define ndef (anode "(defrecord NBox [v])"))
 (define sdef (anode "(defrecord SBox [s])"))
 (define vdef (anode "(defrecord VBox [xs])"))
@@ -55,8 +81,10 @@
 (define n-truthy (anode "(def n-truthy (fn [b] (let [v (:v b)] (if v (* v 2.0) 0.0))))"))
 (define n-nil   (anode "(def n-nil (fn [b] (let [v (:v b)] (if (nil? v) 0.0 (* v 2.0)))))"))
 (define n-dbl   (anode "(def n-dbl (fn [b] (let [v (:v b)] (if (double? v) (* v 2.0) 0.0))))"))
+(define n-get   (anode "(def n-get (fn [b] (let [v (get b :v)] (if (some? v) (* v 2.0) 0.0))))"))
 (define n-unguarded (anode "(def n-unguarded (fn [b] (let [v (:v b)] (* v 2.0))))"))
 (define s-some  (anode "(def s-some (fn [b] (let [s (:s b)] (if (some? s) (count s) 0))))"))
+(define s-type  (anode "(def s-type (fn [b] (let [s (:s b)] (if (string? s) (count s) 0))))"))
 (define s-unguarded (anode "(def s-unguarded (fn [b] (count (:s b))))"))
 (define v-some  (anode "(def v-some (fn [b] (let [xs (:xs b)] (if (some? xs) (* (nth xs 0) 2.0) 0.0))))"))
 (define n-use1  (anode "(def n-use1 (fn [] (n-some (nmk1))))"))
@@ -65,14 +93,19 @@
 (define n-use4  (anode "(def n-use4 (fn [] (n-truthy (nmk2))))"))
 (define n-use5  (anode "(def n-use5 (fn [] (n-nil (nmk1))))"))
 (define n-use6  (anode "(def n-use6 (fn [] (n-nil (nmk2))))"))
+(define n-use7  (anode "(def n-use7 (fn [] (n-get (nmk1))))"))
+(define n-use8  (anode "(def n-use8 (fn [] (n-get (nmk2))))"))
 (define s-use1  (anode "(def s-use1 (fn [] (s-some (smk1))))"))
 (define s-use2  (anode "(def s-use2 (fn [] (s-some (smk2))))"))
+(define s-use3  (anode "(def s-use3 (fn [] (s-type (smk1))))"))
+(define s-use4  (anode "(def s-use4 (fn [] (s-type (smk2))))"))
 (define v-use1  (anode "(def v-use1 (fn [] (v-some (vmk1))))"))
 (define v-use2  (anode "(def v-use2 (fn [] (v-some (vmk2))))"))
 (define all-nodes
   (list ndef sdef vdef mdef nmk1 nmk2 smk1 smk2 vmk1 vmk2 mmk1 mmk2
-        n-some n-truthy n-nil n-dbl n-unguarded s-some s-unguarded v-some
-        n-use1 n-use2 n-use3 n-use4 n-use5 n-use6 s-use1 s-use2 v-use1 v-use2))
+        n-some n-truthy n-nil n-dbl n-get n-unguarded s-some s-type s-unguarded v-some
+        n-use1 n-use2 n-use3 n-use4 n-use5 n-use6 n-use7 n-use8
+        s-use1 s-use2 s-use3 s-use4 v-use1 v-use2))
 (wp-infer! U (apply jolt-vector all-nodes))
 
 ;; --- guarded reads unbox / specialize ----------------------------------------
@@ -84,9 +117,14 @@
 (gate-check "nil? else branch unboxes to fl*" (gate-sub? n-nil-e "fl*") #t)
 (define n-dbl-e (compiled-eval "(def n-dbl (fn [b] (let [v (:v b)] (if (double? v) (* v 2.0) 0.0))))"))
 (gate-check "double? test unboxes nilable double to fl*" (gate-sub? n-dbl-e "fl*") #t)
+(define n-get-e (compiled-eval "(def n-get (fn [b] (let [v (get b :v)] (if (some? v) (* v 2.0) 0.0))))"))
+(gate-check "get lookup of guarded nilable double unboxes to fl*" (gate-sub? n-get-e "fl*") #t)
 (define s-some-e (compiled-eval "(def s-some (fn [b] (let [s (:s b)] (if (some? s) (count s) 0))))"))
 (gate-check "some? guarded nilable string lowers count to jolt-str-count"
             (gate-sub? s-some-e "jolt-str-count") #t)
+(define s-type-e (compiled-eval "(def s-type (fn [b] (let [s (:s b)] (if (string? s) (count s) 0))))"))
+(gate-check "string? guarded nilable string lowers count to jolt-str-count"
+            (gate-sub? s-type-e "jolt-str-count") #t)
 (define v-some-e (compiled-eval "(def v-some (fn [b] (let [xs (:xs b)] (if (some? xs) (* (nth xs 0) 2.0) 0.0))))"))
 (gate-check "some? guarded nilable vector types nth and unboxes fl*"
             (gate-sub? v-some-e "fl*") #t)
@@ -113,6 +151,8 @@
 (define sbox0 (evals "(->SBox nil)"))
 (define vbox  (evals "(->VBox [1.5])"))
 (define vbox0 (evals "(->VBox nil)"))
+(define mixbox  (evals "(->MixBox 1.5)"))
+(define mixbox0 (evals "(->MixBox \"x\")"))
 (built n-some-e)
 (define f-n-some (var-deref "user" "n-some"))
 (gate-check "n-some non-nil -> 3.0" (jolt-invoke f-n-some nbox) 3.0)
@@ -121,13 +161,26 @@
 (define f-n-nil (var-deref "user" "n-nil"))
 (gate-check "n-nil non-nil -> 3.0" (jolt-invoke f-n-nil nbox) 3.0)
 (gate-check "n-nil nil -> 0.0" (jolt-invoke f-n-nil nbox0) 0.0)
+(built n-get-e)
+(define f-n-get (var-deref "user" "n-get"))
+(gate-check "n-get non-nil -> 3.0" (jolt-invoke f-n-get nbox) 3.0)
+(gate-check "n-get nil -> 0.0" (jolt-invoke f-n-get nbox0) 0.0)
 (built s-some-e)
 (define f-s-some (var-deref "user" "s-some"))
 (gate-check "s-some non-nil -> 3" (jolt-invoke f-s-some sbox) 3)
 (gate-check "s-some nil -> 0" (jolt-invoke f-s-some sbox0) 0)
+(built s-type-e)
+(define f-s-type (var-deref "user" "s-type"))
+(gate-check "s-type non-nil -> 3" (jolt-invoke f-s-type sbox) 3)
+(gate-check "s-type nil -> 0" (jolt-invoke f-s-type sbox0) 0)
 (built v-some-e)
 (define f-v-some (var-deref "user" "v-some"))
 (gate-check "v-some non-nil -> 3.0" (jolt-invoke f-v-some vbox) 3.0)
 (gate-check "v-some nil -> 0.0" (jolt-invoke f-v-some vbox0) 0.0)
+(built m-e)
+(define f-m-use3 (var-deref "user" "m-use3"))
+(gate-check "conflicting field numeric value -> 3.0" (jolt-invoke f-m-use3 mixbox) 3.0)
+(gate-check "conflicting field string value still throws"
+            (guard (e (#t #t)) (jolt-invoke f-m-use3 mixbox0) #f) #t)
 
 (gate-summary "nilable-scalar")
