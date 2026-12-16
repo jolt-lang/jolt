@@ -18,8 +18,10 @@
 ;;         a lookup answers with the stored element (which carries the metadata)
 ;;         and not the equal key it was probed with — the JVM's
 ;;         ITransientMap-of-val->val.
-;;   cow : fallback for a list, a seq or a record — copy-on-write over the
-;;         persistent ops, preserving jolt's superset of Clojure's transients.
+;;
+;; Those three are what is IEditableCollection on the JVM, with a deftype that
+;; declares it; anything else (a list, a seq, a record, a sorted collection) is
+;; refused as there.
 ;;
 ;; get/count/contains?/nth see THROUGH a transient (frequencies/group-by read a
 ;; transient map; a transient is callable). vector? on a transient is false (it's
@@ -57,7 +59,7 @@
 
 (define (jolt-transient-new coll)
   (cond
-    ((pvec? coll)
+    ((and (pvec? coll) (not (jolt-map-entry? coll)))
      (let ((cnt (pvec-cnt coll)))
        (if (fx<=? cnt pv-width)
            (let ((buf (make-vector (fxmax tvec-min-cap cnt) jolt-nil)))
@@ -92,17 +94,9 @@
     ;; find-method-any-protocol is a forward ref to records.ss (bound by call time).
     ((and (jrec? coll) (find-method-any-protocol (jrec-rtag coll) "asTransient"))
      => (lambda (m) (jolt-invoke m coll)))
-    ;; RFC 0003: a list or seq transients too (jolt's superset rides the
-    ;; copy-on-write fallback); anything else is the JVM's cast failure. That
-    ;; includes a sorted map or set: PersistentTreeMap/Set are not
-    ;; IEditableCollection, and the reference has no sorted transient.
-    ((or (cseq? coll) (empty-list-t? coll) (jolt-lazyseq? coll) (jrec? coll))
-     (make-jolt-transient 'cow coll 0 #t #f))
     (else
-     (jolt-throw (jolt-host-throwable
-                  "java.lang.ClassCastException"
-                  (string-append "class " (guard (e (#t "?")) (jolt-class-label coll))
-                                 " cannot be cast to class clojure.lang.IEditableCollection"))))))
+     (jolt-cast-throw coll "clojure.lang.IEditableCollection"
+                      (jolt-null-invoke "clojure.lang.IEditableCollection.asTransient()" "coll")))))
 
 (define-syntax thash-count-add!
   (syntax-rules ()
@@ -242,8 +236,20 @@
             (jolt-transient-n-set! t (fx- n 1)))))
       (thash-del! t k)))
 
+;; What each op casts its receiver to, and the method a nil one is asked for.
+(define trans-op-ifaces
+  '(("persistent!" "clojure.lang.ITransientCollection" "persistent()" "coll")
+    ("conj!" "clojure.lang.ITransientCollection" "conj(Object)" "coll")
+    ("assoc!" "clojure.lang.ITransientAssociative" "assoc(Object, Object)" "coll")
+    ("dissoc!" "clojure.lang.ITransientMap" "without(Object)" "map")
+    ("disj!" "clojure.lang.ITransientSet" "disjoin(Object)" "set")
+    ("pop!" "clojure.lang.ITransientVector" "pop()" "coll")))
+(define (jolt-trans-cast-throw t who)
+  (let ((e (assoc who trans-op-ifaces)))
+    (jolt-cast-throw t (cadr e)
+                     (jolt-null-invoke (string-append (cadr e) "." (caddr e)) (cadddr e)))))
 (define (jolt-trans-check t who)
-  (unless (jolt-transient? t) (throw-jvm (quote ClassCastException) (string-append who ": not a transient")))
+  (unless (jolt-transient? t) (jolt-trans-cast-throw t who))
   (unless (jolt-transient-active t)
     (jolt-throw (jolt-host-throwable "java.lang.IllegalAccessError"
                   (string-append who ": transient used after persistent!")))))
@@ -296,7 +302,7 @@
           (let ((buf (jolt-transient-buf t)))
             (make-proved-pset (make-pmap (if (enode? buf) (enode-freeze buf) buf) (jolt-transient-n t))
                               (eq? active stable-set-marker))))
-         (else (jolt-transient-buf t)))))
+         (else (jolt-transient-buf t)))))   ; a 'cow an older image holds
     ((jrec-trans-method t "persistent") => (lambda (m) (jolt-invoke m t)))
     (else (jolt-trans-check t "persistent!"))))
 
@@ -348,7 +354,7 @@
           (else (throw-jvm (quote IndexOutOfBoundsException) jolt-nil)))))
 (define (tvec-pop1! t)
   (let ((cnt (jolt-transient-n t)))
-    (cond ((fx=? cnt 0) (throw-jvm (quote IllegalStateException) "pop!: can't pop empty transient vector"))
+    (cond ((fx=? cnt 0) (throw-jvm (quote IllegalStateException) "Can't pop empty vector"))
           ;; nothing buffered: the last element is the base's
           ((fx=? cnt (tvec-off t)) (jolt-transient-ord-set! t (pvec-pop (jolt-transient-ord t))))
           (else (vector-set! (jolt-transient-buf t) (fx- (fx- cnt (tvec-off t)) 1) jolt-nil)))
@@ -458,7 +464,7 @@
      (case (jolt-transient-kind t)
        ((map) (tmap-put! t k v))
        ((vec) (tvec-assoc1! t k v))
-       (else (jolt-transient-buf-set! t (jolt-assoc (jolt-transient-buf t) k v))))
+       (else (jolt-trans-cast-throw t "assoc!")))
      t)
     ((jrec-trans-method t "assoc") => (lambda (m) (jolt-invoke m t k v)))
     (else (jolt-trans-check t "assoc!") t)))
@@ -479,11 +485,13 @@
         (jolt-trans-check t "assoc!")
         (let ((kvs (assoc-pad kvs0)))
           (when (odd? (length kvs))
-            (throw-jvm (quote IllegalArgumentException) "assoc!: no value supplied for key"))
+            (throw-jvm (quote ArityException)
+                       (string-append "Wrong number of args (" (jvm-arity-count (fx+ 1 (length kvs0)))
+                                      ") passed to: clojure.core/assoc!")))
           (case (jolt-transient-kind t)
             ((map) (let lp ((xs kvs)) (unless (null? xs) (tmap-put! t (car xs) (cadr xs)) (lp (cddr xs)))))
             ((vec) (let lp ((xs kvs)) (unless (null? xs) (tvec-assoc1! t (car xs) (cadr xs)) (lp (cddr xs)))))
-            (else (jolt-transient-buf-set! t (apply jolt-assoc (jolt-transient-buf t) kvs)))))
+            (else (jolt-trans-cast-throw t "assoc!"))))
         t)))))
 (define (jolt-dissoc! t . ks)
   (cond
@@ -493,7 +501,7 @@
   (jolt-trans-check t "dissoc!")
   (case (jolt-transient-kind t)
     ((map) (for-each (lambda (k) (tmap-del! t k)) ks))
-    (else (jolt-transient-buf-set! t (apply jolt-dissoc (jolt-transient-buf t) ks))))
+    (else (jolt-trans-cast-throw t "dissoc!")))
   t)))
 (define (jolt-disj! t . xs)
   (cond
@@ -503,7 +511,7 @@
   (jolt-trans-check t "disj!")
   (case (jolt-transient-kind t)
     ((set) (for-each (lambda (x) (thash-del! t x)) xs))
-    (else (jolt-transient-buf-set! t (apply jolt-disj (jolt-transient-buf t) xs))))
+    (else (jolt-trans-cast-throw t "disj!")))
   t)))
 (define (jolt-pop! t)
   (cond
@@ -512,7 +520,7 @@
   (jolt-trans-check t "pop!")
   (case (jolt-transient-kind t)
     ((vec) (tvec-pop1! t))
-    (else (jolt-transient-buf-set! t (jolt-pop (jolt-transient-buf t)))))
+    (else (jolt-trans-cast-throw t "pop!")))
   t)))
 
 ;; persistent disj over sets (pset-disj already exists in collections.ss).

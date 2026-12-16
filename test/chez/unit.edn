@@ -1951,7 +1951,7 @@
   {:suite "strns" :expr "(do (require (quote [clojure.string :as s])) (s/join [\"a\" \"b\" \"c\"]))" :expected "\"abc\""}
   {:suite "strns" :expr "(do (require (quote [clojure.string :as s])) (s/join \",\" [\"a\" \"b\" \"c\"]))" :expected "\"a,b,c\""}
   {:suite "strns" :expr "(do (require (quote [clojure.string :as s])) (s/join \"-\" [1 2 3]))" :expected "\"1-2-3\""}
-  {:suite "strns" :expr "(do (require (quote [clojure.string :as s])) (s/split \"a,b,c\" \",\"))" :expected "[\"a\" \"b\" \"c\"]"}
+  {:suite "strns" :expr "(do (require (quote [clojure.string :as s])) (s/split \"a,b,c\" #\",\"))" :expected "[\"a\" \"b\" \"c\"]"}
   {:suite "strns" :expr "(do (require (quote [clojure.string :as s])) (s/split \"a1b2c\" #\"[0-9]\"))" :expected "[\"a\" \"b\" \"c\"]"}
   {:suite "strns" :expr "(do (require (quote [clojure.string :as s])) (s/split-lines \"a\\nb\\nc\"))" :expected "[\"a\" \"b\" \"c\"]"}
   {:suite "strns" :expr "(do (require (quote [clojure.string :as s])) (s/replace \"a_b_c\" \"_\" \"-\"))" :expected "\"a-b-c\""}

@@ -299,13 +299,16 @@
 
 ;; A capacity argument that is negative is the array allocation's failure, as on
 ;; the JDK; content starts with room for 16 more.
-(define (sb-new-state args)
+(define (sb-new-state args class)
   (cond ((null? args) (make-sb-state "" 16))
-        ((jolt-nil? (car args)) (throw-jvm 'NullPointerException "str"))
-        ((number? (car args))
+        ((jolt-nil? (car args)) (throw-jvm 'NullPointerException (jolt-null-invoke "String.length()" "str")))
+        ((and (number? (car args)) (exact? (car args)))
          (let ((cap (jnum->exact (car args))))
            (when (< cap 0) (throw-jvm 'NegativeArraySizeException (number->string cap)))
            (make-sb-state "" cap)))
+        ;; StringBuilder(String) and StringBuilder(CharSequence)
+        ((not (or (string? (car args)) (sb-jhost? (car args))
+                  (jolt-truthy? (instance-check "java.lang.CharSequence" (car args))))) (throw-no-ctor class))
         (else (let ((s (render-piece (car args))))
                 (make-sb-state s (fx+ (string-length s) 16))))))
 ;; A synchronized builder locks on itself, which only exists once it is made.
@@ -520,7 +523,7 @@
                         self))))))
 
 (register-class-ctor! "StringBuilder"
-  (lambda args (make-jhost "string-builder" (sb-new-state args))))
+  (lambda args (make-jhost "string-builder" (sb-new-state args "java.lang.StringBuilder"))))
 (register-host-methods! "string-builder" (sb-methods sb-unguarded))
 
 ;; StringBuffer — the JDK's synchronized builder: the same store and the same
@@ -528,7 +531,7 @@
 ;; (class …) and instance? answer the class the caller wrote. rewrite-clj's reader
 ;; (cljfmt's parser) builds one per token.
 (register-class-ctor! "StringBuffer"
-  (lambda args (make-locked-sb "string-buffer" (sb-new-state args))))
+  (lambda args (make-locked-sb "string-buffer" (sb-new-state args "java.lang.StringBuffer"))))
 (register-host-methods! "string-buffer" (sb-methods sb-guarded))
 
 ;; (str sb) / print a StringBuilder -> its accumulated content, like the JVM

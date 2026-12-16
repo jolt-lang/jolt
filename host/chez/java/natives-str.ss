@@ -108,14 +108,14 @@
                             s
                             (substring s i (fx+ j 1))))))))))
 (define (str-triml s)
-  (let ((len (string-length s)))
+  (let ((len (string-length (jolt-need-str s))))
     (let loop ((i 0))
       (cond ((fx=? i len) "")
             ((java-whitespace? (string-ref s i)) (loop (fx+ i 1)))
             ((fx=? i 0) s)
             (else (substring s i len))))))
 (define (str-trimr s)
-  (let ((len (string-length s)))
+  (let ((len (string-length (jolt-need-str s))))
     (let loop ((j (fx- len 1)))
       (cond ((fx<? j 0) "")
             ((java-whitespace? (string-ref s j)) (loop (fx- j 1)))
@@ -129,7 +129,7 @@
 ;; ~15x babashka (183 ms vs 12 ms for 100k calls) almost entirely on those
 ;; copies, which is why the fix is the allocation and not the scan.
 (define (str-trim* s)
-  (let ((len (string-length s)))
+  (let ((len (string-length (jolt-need-str s))))
     (let scan-l ((i 0))
       (cond ((fx=? i len) "")
             ((java-whitespace? (string-ref s i)) (scan-l (fx+ i 1)))
@@ -299,7 +299,7 @@
 ;; String's own methods raise on null (they used to read as the empty string,
 ;; so (.indexOf "abc" nil) answered 0 and (.contains "a" nil) true).
 (define (str-arg x)
-  (if (jolt-nil? x) (throw-jvm 'NullPointerException "str") x))
+  (if (jolt-nil? x) (throw-jvm 'NullPointerException (jolt-null-invoke "String.length()" "str")) x))
 ;; A needle arg: a char value -> its 1-char string; a number -> the char at that
 ;; code point (JVM treats an int arg to indexOf as a char code); else a string.
 (define (str-needle x)
@@ -1335,7 +1335,7 @@
 ;; charset name, a header key) and must not fold a non-ASCII character.
 (define (str-upper s) (string-upcase s))
 (define (str-lower s) (string-downcase s))
-(define (str-reverse-b s) (list->string (reverse (string->list s))))
+(define (str-reverse-b s) (list->string (reverse (string->list (jolt-need-str s)))))
 
 ;; (str-find needle haystack) -> exact int index of first occurrence, or nil.
 ;; optional third arg: search from that index (the IReader cursors use it so a
@@ -1367,14 +1367,14 @@
         (else (record-method-dispatch s "toString" jolt-nil))))
 ;; JVM starts-with?/ends-with? pass substr straight to .startsWith/.endsWith —
 ;; anything but a String is a ClassCastException (nil is an NPE).
-(define (str-need-substr p)
+(define (str-need-substr p param)
   (cond ((string? p) p)
-        ((jolt-nil? p) (throw-jvm 'NullPointerException "substr"))
+        ((jolt-nil? p) (throw-jvm 'NullPointerException (jolt-null-invoke "String.length()" param)))
         (else (throw-jvm 'ClassCastException
                          (string-append "class " (jolt-class-label p)
                                         " cannot be cast to class java.lang.String")))))
 (define (str-starts-with? s p)
-  (let ((p (str-need-substr p))
+  (let ((p (str-need-substr p "prefix"))
         (s (str-coerce s)))
     (and (fx>=? (string-length s) (string-length p))
          (let loop ((i 0))
@@ -1382,7 +1382,7 @@
                (and (char=? (string-ref s i) (string-ref p i))
                     (loop (fx+ i 1))))))))
 (define (str-ends-with? s p)
-  (let* ((p (str-need-substr p))
+  (let* ((p (str-need-substr p "suffix"))
          (s (str-coerce s))
          (n (string-length s)))
     (let ((m (string-length p)))
@@ -1392,7 +1392,7 @@
                  (and (char=? (string-ref s (fx+ (fx- n m) i)) (string-ref p i))
                       (loop (fx+ i 1)))))))))
 (define (str-includes? s p)
-  (fx>=? (str-index-of-any (str-coerce s) (if (jolt-nil? p) (throw-jvm 'NullPointerException "value") p) 0) 0))
+  (fx>=? (str-index-of-any (str-coerce s) (if (jolt-nil? p) (throw-jvm 'NullPointerException (jolt-null-invoke "java.lang.CharSequence.toString()" "s")) p) 0) 0))
 (define (str-index-of* s v . opt)
   (let* ((s (str-coerce s))
          (n (string-length s))

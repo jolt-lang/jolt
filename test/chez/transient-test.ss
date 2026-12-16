@@ -360,7 +360,7 @@
         (catch-cls #(assoc! {} :a 1))
         (catch-cls #(assoc! {} :a 1 :b 2))
         (catch-cls #(assoc! (transient {}) :lone))])"
-    "[IllegalAccessError IllegalAccessError ClassCastException ClassCastException IllegalArgumentException]")
+    "[IllegalAccessError IllegalAccessError ClassCastException ClassCastException ArityException]")
 (is "assoc! custom ITransientAssociative on 3-arg, 5-arg, variadic"
     "(do (deftype CustomTAssoc [state]
            clojure.lang.ITransientAssociative

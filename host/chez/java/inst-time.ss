@@ -474,7 +474,12 @@
 (define (date-ctor . args)
   (cond
     ((null? args) (make-jinst (now-ms)))
-    ((null? (cdr args)) (make-jinst (ms->exact (ms-of (car args)))))
+    ((null? (cdr args))
+     ;; Date(long); Date(Date) is jolt's
+     (let ((x (car args)))
+       (unless (or (number? x) (string? x) (jolt-nil? x) (date-value? x) (jhost? x))
+         (throw-no-ctor "java.util.Date"))
+       (make-jinst (ms->exact (ms-of x)))))
     ;; deprecated (Date. year-1900 month0 date [hrs min sec]): civil fields on
     ;; the default zone's clock, as the JVM reads them.
     (else
