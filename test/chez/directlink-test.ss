@@ -172,7 +172,7 @@
 (jolt-compile-eval "(defn slf ([x] (if x (slf nil) 1)) ([x y] (slf x)))" "app")
 (set-direct-link! #t)
 (let ((es (emit-form "app" "(defn slf ([x] (if x (slf nil) 1)) ([x y] (slf x)))")))
-  (ok "on: a defn's self-call compares its binding with the fn" (contains? es " jv$app/slf) (_va$"))
+  (ok "on: a defn's self-call compares its binding with the fn" (contains? es "(if (eq? jv$app/slf slf) (slf _va$"))
   (ok "on: a defn's self-call applies its own letrec name" (contains? es "(slf _va$"))
   (ok "on: a defn's self-call is not an ordinary linked call" (not (linked-call? es "jv$app/slf"))))
 ;; app/slf under a local slf is the var, which the fn's own name is not there
