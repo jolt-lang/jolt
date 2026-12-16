@@ -972,8 +972,11 @@
 (defn- add-param [ctx acc p]
   (let [nm (form-sym-name p) h (hint-of ctx p) ph (phint-of ctx p)
         nh (nhint-of ctx p) ah (ahint-of ctx p) dh (dead-hint-of ctx p)
+        m (form-sym-meta p)
+        sh (when (and m (or (contains? m :tag) (contains? m :struct))) true)
         proven? (and ph (phint-proven? p))]
     (-> (update acc :fixed conj nm)
+        (conj-hint :source-hints nm sh)
         (conj-hint :hints nm h)
         (conj-hint :phints nm (when proven? ph))
         (conj-hint :uphints nm (when (and ph (not proven?)) ph))
@@ -998,7 +1001,7 @@
   ;; same for the hints a program wrote, which the optimizing passes turn into a
   ;; type test on the param (jolt.passes.types guard-declared-records).
   (loop [i 0 acc {:fixed [] :rest nil :hints [] :phints [] :uphints [] :nhints []
-                  :ahints [] :dhints [] :jclasses [] :jlocals []}]
+                  :ahints [] :dhints [] :jclasses [] :jlocals [] :source-hints []}]
     (if (< i (count pvec))
       (let [p (nth pvec i)]
         (when-not (form-sym? p)

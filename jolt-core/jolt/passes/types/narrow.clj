@@ -76,8 +76,9 @@
 (defn pure-node? [n] (let [op (get n :op)] (or (= op :const) (= op :local))))
 
 ;; Flow-sensitive nil narrowing: in (if (some? x) ..) / (if x ..) / (if (nil? x) ..)
-;; a nilable-struct local x is proven non-nil in one branch, so its field reads
-;; bare-index and unbox there. Only a nilable local narrows — nothing else changes.
+;; a nilable local x is proven non-nil in one branch. Struct field reads then
+;; bare-index and unbox; scalar/container uses can specialize on the restored base.
+;; Only a nilable local narrows — nothing else changes.
 (defn- test-local [test pred-name]
   (when (= :invoke (get test :op))
     (let [f (get test :fn) args (get test :args)]
@@ -102,7 +103,7 @@
 (defn- narrow-nonnil [tenv nm]
   (let [t (get tenv nm)] (if (nilable? t) (assoc tenv nm (strip-nilable t)) tenv)))
 ;; --- declared ^Record params ------------------------------------------------
-;; A ^Record hint the program wrote (:uphints) is a declaration, not a proof:
+;; A ^Record hint from source or a sidecar (:uphints) is a declaration, not a proof:
 ;; Clojure's (:x p), record? and nil? look at the value whatever p is hinted, and
 ;; a caller may pass a map, nil or another record. Seeding the param with the
 ;; record type made (:x p) a fixed-slot read with no check, which crashed the
@@ -126,8 +127,8 @@
       (mapv (fn [i] [(nth args (* 2 i)) (get (nth args (inc (* 2 i))) :val) (nth cks i)])
             (range (count cks))))))
 (defn- strip-uphints
-  "node with every arity's :uphints dropped: the body jolt run compiles, where a
-  declared hint types nothing."
+  "node with every arity's :uphints dropped: the generic body, where a source
+  or sidecar declaration types nothing."
   [node]
   (let [node (map-ir-children strip-uphints node)]
     (if (= :fn (get node :op))

@@ -169,7 +169,7 @@
   (run! (fn [p] (println (str "IR-VALIDATE [" phase "] " p)))
         (jolt.ir/tree-problems node)))
 
-;; A ^Record hint the program wrote becomes a type test around the hinted
+;; A ^Record hint from source or a sidecar becomes a type test around the hinted
 ;; body (types/narrow.clj guard-declared-records): the inference that follows trusts
 ;; only what the test proves. Before the stash, so a spliced copy carries the
 ;; test with it. The dev path never types a hint, so it keeps the plain body.
@@ -292,21 +292,27 @@
     spliced, but the type inference still holds.
 
   **Dev/normal** (passes off):
-    just const-fold + numeric annotate. --dev, and the runtime compile spine.
+    const-fold + string-loop lowering + numeric annotate. --dev, and the runtime
+    compile spine.
 
   numeric/annotate runs last in all branches (hint-directed fl*/fx* arithmetic);
   it benefits open builds too, so it is not gated on inlining.
 
   `unit` is the compilation-unit context (jolt.passes.types/new-unit): all inference/
   checking state is per-unit, not module-global. The 2-arg arity makes a fresh unit
-  per call (the runtime compile spine, which never optimizes, so it's unused there);
-  build/emit-image call the 3-arg arity with the whole-program-seeded unit they share
+  per call, inheriting the published backend's target and debug-locals policy;
+  compile-eval calls the 3-arg arity with its current unit so every emit-session
+  policy is shared. build/emit-image likewise share their whole-program-seeded unit
   across forms, so param-seeds-for reaches the seeds wp-infer! stashed."
-  ;; the 2-arg arity (the runtime compile spine) makes a fresh unit: it never
-  ;; optimizes (the const-fold :else branch), so it never installs record-shapes and
-  ;; the emit reads an empty registry either way. build/emit-image pass their published
-  ;; unit as the 3-arg arity, so the inference branches and the emit share ONE unit.
-  ([node ctx] (run-passes node ctx (jolt.passes.types/new-unit)))
+  ;; Non-backend callers get fresh inference state while inheriting the published
+  ;; target/debug policy. The backend passes its current unit explicitly, so all
+  ;; emit-session policy and whole-program state stay on one unit.
+  ([node ctx]
+   (let [unit (jolt.passes.types/new-unit)]
+     (when-some [current @jolt.op-registry/current-unit-box]
+       (reset! (:target unit) @(:target current))
+       (reset! (:debug-locals? unit) @(:debug-locals? current)))
+     (run-passes node ctx unit)))
   ([node ctx unit]
   ;; INVARIANT (optimize/inference branches): the caller must have published `unit`
   ;; to the back end (set-emit-unit!) so it is @jolt.op-registry/current-unit-box.

@@ -399,8 +399,11 @@
         seen (recur-mark)
         body-node (analyze-body ctx body (dissoc env* :body-cx) (or (:body-cx env*) :return))
         _ (check-recur-tails-since! seen body-node)
+        ;; Explicit tags occupy their param slots even when no code-gen pass reads
+        ;; the tag; apply-type-signatures must not replace them from a sidecar.
         arity {:params fixed
-               :body body-node}
+               :body body-node
+               :source-hints (:source-hints pp)}
         ;; carry record param hints (name -> ctor-key) for the inference to seed
         ;; the param type; only when present so a hintless arity stays a struct.
         arity (if (seq (:phints pp)) (assoc arity :phints (:phints pp)) arity)

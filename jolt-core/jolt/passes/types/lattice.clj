@@ -95,14 +95,24 @@
 ;; callee isn't bound by its caller's hint.
 (defn decl [t] {:decl t})
 (defn decl-of [t] (get t :decl))
+(declare join-with-nil)
+(defn- map-nilable-base
+  "Apply f to a wrapped nilable base and restore its nil arm; pass other types through."
+  [t f]
+  (if (and (nilable? t) (contains? t :nilable-base))
+    (join-with-nil (f (get t :nilable-base)))
+    (f t)))
 (defn erase-decl
   "`t` with a declared type, at the top or as a collection's elements, widened
   to :any. A record's declared field types are its own and stay."
   [t]
-  (cond (some? (decl-of t)) :any
-        (vec-type? t) (mk-vec (erase-decl (velem t)))
-        (set-type? t) (mk-set (erase-decl (selem t)))
-        :else t))
+  (map-nilable-base
+    t
+    (fn [base]
+      (cond (some? (decl-of base)) :any
+            (vec-type? base) (mk-vec (erase-decl (velem base)))
+            (set-type? base) (mk-set (erase-decl (selem base)))
+            :else base))))
 
 (declare join-t)
 (defn merge-fields
@@ -158,18 +168,19 @@
   (let [ma (scalar-members a)
         mb (scalar-members b)]
     (if (and ma mb) (union-of (reduce conj ma mb)) :any)))
+;; A nilable side joins its base with the other side's base, then keeps the nil arm
+;; if the joined base is concrete. Joining through the wrapper preserves
+;; "double-or-nil" across if joins and repeated ctor sites.
+(defn- join-nilable [a b]
+  (let [j (join-t (strip-nilable a) (strip-nilable b))]
+    (if (or (= j :any) (= j :nil) (nilable? j)) j (join-with-nil j))))
 (defn join-t [a b]
   (cond
     (= a b) a
     (nil? a) b
     (nil? b) a
     (or (= a :nil) (= b :nil)) (join-with-nil (if (= a :nil) b a))
-    ;; a nilable side joins its base with the other side's base, then keeps the
-    ;; nil arm if the joined base is concrete. Joining through the wrapper this
-    ;; way preserves "double-or-nil" across if joins and repeated ctor sites.
-    (or (nilable? a) (nilable? b))
-      (let [j (join-t (strip-nilable a) (strip-nilable b))]
-        (if (or (= j :any) (= j :nil) (nilable? j)) j (join-with-nil j)))
+    (or (nilable? a) (nilable? b)) (join-nilable a b)
     ;; :double is a flonum refinement of :num: two doubles stay :double (caught by
     ;; = above), but a double joined with anything else loses the flonum guarantee
     ;; and widens to :num before joining — so a param is :double only when EVERY
@@ -185,31 +196,34 @@
 ;; can't make an infinite type and the inter-procedural fixpoint stays finite.
 (def type-depth 4)
 (defn cap [t d]
-  (cond
-    (<= d 0) (if (or (struct-type? t) (vec-type? t) (set-type? t)) :any t)
-    (struct-type? t)
-      ;; capping truncates VALUES below depth d, but the KEY SET is unchanged, so
-      ;; a complete :shape survives — keep it so nested/container field reads can
-      ;; still bare-index. cap recurses into fields, so a nested
-      ;; shaped value (a vec3 inside a hit-info) keeps its own :shape too.
-      (let [capped (mk-struct (reduce (fn [m k] (assoc m k (cap (get (sfields t) k) (dec d))))
-                                      {} (keys (sfields t))))
-            ;; the record :type tag (and :shape) are independent of field-value
-            ;; depth, so they survive truncation — a record read from a deep
-            ;; container keeps its identity, so devirtualization, record? folding,
-            ;; and the record fast path still fire on it.
-            capped (if (get t :shape) (assoc capped :shape (get t :shape)) capped)
-            capped (if (get t :type) (assoc capped :type (get t :type)) capped)]
-        capped)
-    (vec-type? t) (mk-vec (cap (velem t) (dec d)))
-    (set-type? t) (mk-set (cap (selem t) (dec d)))
-    :else t))
+  (map-nilable-base
+    t
+    (fn [base]
+      (cond
+        (<= d 0) (if (or (struct-type? base) (vec-type? base) (set-type? base)) :any base)
+        (struct-type? base)
+          ;; capping truncates VALUES below depth d, but the KEY SET is unchanged, so
+          ;; a complete :shape survives — keep it so nested/container field reads can
+          ;; still bare-index. cap recurses into fields, so a nested
+          ;; shaped value (a vec3 inside a hit-info) keeps its own :shape too.
+          (let [capped (mk-struct (reduce (fn [m k] (assoc m k (cap (get (sfields base) k) (dec d))))
+                                          {} (keys (sfields base))))
+                ;; the record :type tag (and :shape) are independent of field-value
+                ;; depth, so they survive truncation — a record read from a deep
+                ;; container keeps its identity, so devirtualization, record? folding,
+                ;; and the record fast path still fire on it.
+                capped (if (get base :shape) (assoc capped :shape (get base :shape)) capped)
+                capped (if (get base :type) (assoc capped :type (get base :type)) capped)]
+            capped)
+        (vec-type? base) (mk-vec (cap (velem base) (dec d)))
+        (set-type? base) (mk-set (cap (selem base) (dec d)))
+        :else base))))
 ;; raw-get-safe (a struct / record): a struct type. The field type of key
 ;; k, if known, else :any.
 (defn struct-safe? [t] (struct-type? t))
 ;; A field read off a NILABLE struct may yield nil (the receiver itself might be
-;; nil), so the field's own type is joined with :nil. For a scalar field that widens
-;; to :any — nil is not a safe scalar; for a RECORD field it stays a nilable record,
+;; nil), so the field's own type is joined with :nil. Concrete scalar/container
+;; fields keep a nilable wrapper; a RECORD field likewise stays a nilable record,
 ;; which is what lets a recursive walker over a record-or-nil child (a tree walk)
 ;; keep proving its layout instead of falling off to :any. A guard narrows the
 ;; receiver to non-nil first (strip-nilable), after which the real field types flow.

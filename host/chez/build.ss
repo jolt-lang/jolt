@@ -1218,13 +1218,25 @@
     ;; load left off unless seeded
     ((var-deref "jolt.backend-scheme" "seed-fnsrc-ns-counter!") ns bld-name-base)))
 
+;; Publish a sidecar only after its temporary sibling is complete. POSIX rename
+;; replaces atomically; rename-replace! supplies the Windows replacement seam.
+(define (bld-write-signatures! path s)
+  (let ((tmp (string-append path ".tmp-" (number->string (get-process-id)))))
+    (guard (e (#t
+               (guard (e2 (#t #f)) (when (file-exists? tmp) (delete-file tmp)))
+               (raise e)))
+      (call-with-output-file tmp
+        (lambda (p) (display s p) (newline p))
+        'replace)
+      (rename-replace! tmp path))))
+
 (define (bld-wp-infer! ordered tree-shake? entry-ns)
   ;; the build's compilation unit (ei-unit) is created + published by the build setup
   ;; before any flag is set, so the whole-program seeds set here — and the mode flags —
   ;; land on the one unit the per-form emit reads.
   (jolt-wp-set-record-shapes! (ei-unit) (jolt-wp-host-record-shapes #f))
   (jolt-wp-set-proto-methods! (ei-unit) (jolt-wp-host-proto-methods #f))
-  (let ((nodes '()) (ns-nodes '()))
+  (let ((nodes '()) (ns-nodes '()) (wp-nodes '()))
     (for-each
       (lambda (nf)
         (set-chez-ns! (car nf))
@@ -1279,39 +1291,60 @@
                                                (car nf) "\n")
                                               (current-error-port))
                                      (set! per-ns (cons #f per-ns))))
-                         (let ((n (ei-timed "wp: analyze"
-                                    (lambda () (jolt-ce-analyze (make-analyze-ctx (car nf)) f)))))
+                         (let* ((ctx (make-analyze-ctx (car nf)))
+                               (n (ei-timed "wp: analyze"
+                                    (lambda () (jolt-ce-analyze ctx f))))
+                               (n (if tree-shake?
+                                    ;; Match dce-shake's post-pass IR + emitted
+                                    ;; Scheme refs. Final seeded emission is
+                                    ;; checked against this input below.
+                                    (let* ((ir (ei-timed "wp: reference run-passes"
+                                                 (lambda () (jolt-ce-run-passes n ctx (ei-unit)))))
+                                           (str (ei-timed "wp: reference emit"
+                                                  (lambda () (jolt-ce-emit-top ir)))))
+                                      (jolt-assoc n dce-kw-node-refs
+                                        (apply jolt-vector (dce-app-refs ir str))))
+                                    n)))
                            (set! nodes (cons n nodes))
                            (set! per-ns (cons n per-ns)))))))))))
              jolt-ns-load-vars-pop!)
           (set! ns-nodes (cons (cons (car nf) (reverse per-ns)) ns-nodes))))
       ordered)
-    (let* ((all-nodes (reverse nodes))
-           (wp-nodes (if tree-shake?
-                         (let ((kept (dce-wp-reachable-nodes all-nodes entry-ns)))
-                           (when (getenv "JOLT_WP_TRACE")
-                             (display (string-append "[wp] reachable nodes " (number->string (length kept))
-                                                     " of " (number->string (length all-nodes)) "\n")))
-                           kept)
-                         all-nodes)))
+    (let ((all-nodes (reverse nodes)))
+      (set! wp-nodes
+        (if tree-shake?
+            (let ((kept (dce-wp-reachable-nodes all-nodes entry-ns)))
+              (when (getenv "JOLT_WP_TRACE")
+                (display (string-append "[wp] reachable nodes " (number->string (length kept))
+                                        " of " (number->string (length all-nodes)) "\n")))
+              kept)
+            all-nodes))
       (let* ((cap-str (getenv "JOLT_WP_MAX_ROUNDS"))
-             (cap-num (and cap-str (guard (_ (#t #f)) (string->number cap-str))))
+             (cap-num (and cap-str
+                           (let ((n (guard (_ (#t #f)) (string->number cap-str))))
+                             (if (and n (number? n) (exact? n) (integer? n) (>= n 0))
+                                 n
+                                 (error 'jolt-build
+                                        "JOLT_WP_MAX_ROUNDS must be a finite exact non-negative integer"
+                                        cap-str)))))
              (opts (and cap-num (jolt-hash-map (keyword #f "max-rounds") cap-num)))
              (res (ei-timed "wp: fixpoint"
                     (lambda () (jolt-wp-infer! (ei-unit) (apply jolt-vector wp-nodes) opts)))))
         (unless (jolt-truthy? res)
           (display "jolt build: warning: whole-program inference did not converge; dropping all param seeds and field types (JOLT_WP_TRACE=1 or JOLT_WP_EXPLAIN=1 for details)\n"
-                   (current-error-port))
-          (when (getenv "JOLT_WP_REQUIRE_CONVERGENCE")
-            (error 'jolt-build "whole-program inference did not converge")))
+                   (current-error-port)))
         (when (getenv "JOLT_WP_EXPLAIN")
           (let ((s (jolt-wp-explain (ei-unit))))
             (when s (display s (current-error-port)))))
-        (when (getenv "JOLT_EMIT_SIGNATURES")
-          (let ((path (getenv "JOLT_EMIT_SIGNATURES"))
-                (s (jolt-wp-signatures-edn (ei-unit))))
-            (call-with-output-file path
-              (lambda (p) (display s p) (newline p)))))
+        (let ((path (bld-env-override "JOLT_EMIT_SIGNATURES")))
+          (when path
+            (unless (jolt-truthy? res)
+              (display "jolt build: warning: whole-program inference did not converge; writing empty type signature sidecar\n"
+                       (current-error-port)))
+            (bld-write-signatures! path (jolt-wp-signatures-edn (ei-unit)))))
+        (when (and (not (jolt-truthy? res))
+                   (equal? (getenv "JOLT_WP_REQUIRE_CONVERGENCE") "1"))
+          (error 'jolt-build "whole-program inference did not converge"))
         res))
     ;; contagion clone-site pre-pass: an impl worth a specialized clone is one that is
     ;; BOTH contagion-eligible (:num field beside a proven :double) AND reached by a
@@ -1325,7 +1358,7 @@
                                 (apply jolt-vector (filter (lambda (n) n) (cdr p))) (car p)))
                   ns-nodes)
         (jolt-contagion-prepass-done! (ei-unit))))
-    (reverse ns-nodes)))
+    (values (reverse ns-nodes) wp-nodes (reverse nodes))))
 
 ;; Strings emitted before each app ns's forms, replaying what the source loader
 ;; does per file: (1) set chez-current-ns so runtime ns-sensitive setup forms
@@ -2977,6 +3010,10 @@
   (parameterize ((jolt-check-in-build #t))
     (build-binary* entry-ns out-path mode natives embed-dirs ext-roots direct-link? tree-shake? allow-dynamic library? includes)))
 (define (build-binary* entry-ns out-path mode natives embed-dirs ext-roots direct-link? tree-shake? allow-dynamic library? includes)
+  (when (and (bld-env-override "JOLT_EMIT_SIGNATURES")
+             (or (string=? mode "dev") (getenv "JOLT_NO_WP_INFER")))
+    (error 'jolt-build
+           "JOLT_EMIT_SIGNATURES requires whole-program inference (release/optimized build, without JOLT_NO_WP_INFER)"))
   (ei-profile-init!)
   (bld-check-includes! includes)
   (let ((out-path (bld-output-path out-path library?)))
@@ -3092,7 +3129,9 @@
       ;; optimize/direct-link mode for a later caller.
       (let*-values
           (((core-strs app-strs drop-compiler?)
-            (let ((saved-unit (ei-save-unit)) (bld-guarded-inline-was hc-guarded-inline-on))
+            (let wp-retry ((wp-all? #f))
+              (let ((saved-unit (ei-save-unit)) (bld-guarded-inline-was hc-guarded-inline-on)
+                    (wp-nodes '()) (wp-all-nodes '()) (wp-active? #f))
             (dynamic-wind
               (lambda ()
                 ;; Create + publish this build's compilation unit FIRST, so every
@@ -3144,14 +3183,21 @@
                 ;; compiling itself) does NOT apply here, only to the seed mint,
                 ;; which keeps var-cache OFF (emit-image.ss). ON in both modes.
                 ((var-deref "jolt.backend-scheme" "set-var-cache!") #t)
-                ;; whole-program param-type fixpoint before per-form emit — runs in
-                ;; release and optimized (the inference modes). JOLT_NO_WP_INFER=1
+                ;; Whole-program param-type fixpoint before final per-form emit — runs in
+                ;; release and optimized (the inference modes). A filtered tree-shake
+                ;; first does a reference-only run-passes/emit walk, then validates the
+                ;; final graph and retries unfiltered if its coverage grew.
+                ;; JOLT_NO_WP_INFER=1
                 ;; skips it: a documented escape for very large apps where the
                 ;; fixpoint's cost matters; emit then falls back to per-ns inference
                 ;; (run-passes still annotates from explicit ^double/^long hints).
                 (when (and (not (getenv "JOLT_NO_WP_INFER"))
                            (or (string=? mode "release") (string=? mode "optimized")))
-                  (let ((wp-cached (bld-wp-infer! ordered tree-shake? entry-ns)))
+                  (set! wp-active? #t)
+                  (let-values (((wp-cached selected all)
+                                (bld-wp-infer! ordered (and tree-shake? (not wp-all?)) entry-ns)))
+                    (set! wp-nodes selected)
+                    (set! wp-all-nodes all)
                     (for-each (lambda (p) (ei-set-cached! (car p) (cdr p))) wp-cached)))
                 (ei-mark! "whole-program inference")
                 (ei-acc-report!))
@@ -3214,12 +3260,20 @@
                                    ordered (reverse per-ns)))
                             (apply append (reverse per-ns)))))
                         (entry-main (string-append entry-ns "/-main")))
-                    (if tree-shake?
-                        (dce-shake core-records app-records entry-main allow-dynamic)
+                    (cond
+                      ((and tree-shake? wp-active? (not wp-all?)
+                            (not (dce-wp-covers? wp-all-nodes wp-nodes
+                                                 core-records app-records entry-main allow-dynamic)))
+                       (when (getenv "JOLT_WP_TRACE")
+                         (display "[wp] final graph exceeded filtered input; retrying with every node\n"))
+                       (wp-retry #t))
+                      (tree-shake?
+                        (dce-shake core-records app-records entry-main allow-dynamic))
+                      (else
                         (values #f
                                 (map dce-rec-str app-records)
                                 (not (dce-needs-compiler? core-records app-records
-                                                          entry-main allow-dynamic)))))))
+                                                          entry-main allow-dynamic))))))))
               (lambda ()
                 (set-optimize! #f)
                 (set-guarded-inline-flag! bld-guarded-inline-was)
@@ -3250,7 +3304,7 @@
                 ;; put the caller's unit back: an in-process build (nREPL) must
                 ;; not leave the session compiling under this build's fresh unit,
                 ;; whose flags are all off (var-cache, source registration).
-                (ei-restore-unit! saved-unit))))))
+                (ei-restore-unit! saved-unit)))))))
         (when drop-compiler? (display "jolt build: dropping compiler image (no runtime eval)\n"))
       (ei-mark! "emit app namespaces")
       ;; The emit walk named each file it read (jolt-enter-file!) so a failure

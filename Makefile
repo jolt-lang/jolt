@@ -1435,6 +1435,7 @@ wp:
 	@$(CHEZ) --script host/chez/run-wp-dead.ss
 	@$(CHEZ) --script host/chez/run-wp-explain.ss
 	@$(CHEZ) --script host/chez/run-wp-converge.ss
+	@JOLT_BIN="$${JOLT_BIN:-bin/jolt}" sh test/chez/wp-explain-build-smoke.sh
 
 # Protocol-call devirtualization: a monomorphic call resolves its impl by the
 # inferred record tag (find-protocol-method) instead of routing through the
@@ -1635,6 +1636,7 @@ stringloops:
 # closed-world wp can emit the sidecar.
 typesigs:
 	@$(CHEZ) --script host/chez/run-type-signatures.ss
+	@JOLT_CHEZ="$(CHEZ)" JOLT_BIN="$${JOLT_BIN:-bin/jolt}" sh host/chez/type-signature-cli-smoke.sh
 
 # Consolidation of builtin result/type/error/nil facts in op-registry + their
 # decision-vs-emission check.

@@ -246,7 +246,9 @@
 ;;                           resolves to (the runtime's signature table), which
 ;;                           the back end casts or unboxes each argument to.
 ;;   :devirt-type :devirt-*  a monomorphic protocol call's resolved impl (backend).
-;;   :num-ret                a ^double/^long declared return, on a :var node
+;;   :num-ret                a source/sidecar ^double/^long declared return, on
+;;                           a :var node; sidecars attach it only to exact-arity
+;;                           direct calls
 ;;   :jvm-long-ret           every arglist tagged ^long, on a :var node: the JVM
 ;;                           types a call primitive (jolt.passes.numeric)
 ;;                           (:float for a jolt.ffi :float result).
@@ -258,9 +260,11 @@
 ;;                           :num-ret: the back end checks what the call answered.
 ;;   :phints :nhints         per-arity ^Record / ^double param hints (analyzer).
 ;;                           :phints are PROVEN record types (defrecord's `this`).
-;;   :uphints                per-arity ^Record hints the program wrote: declared,
-;;                           not proven. guard-declared-records (jolt.passes.types)
-;;                           replaces them with a type test around the body.
+;;   :uphints                per-arity ^Record declarations from source or a
+;;                           sidecar, not proven. guard-declared-records replaces
+;;                           them with a type test around the body.
+;;   :source-hints           per-arity [param true] entries for every explicit
+;;                           source tag; these suppress conflicting sidecar hints.
 ;;   :rec-guard              on that test's :invoke: [[local ctor-key] ...], what
 ;;                           its then-branch proves (if-narrow).
 ;;   :dead-hints             per-arity params carrying a primitive tag jolt acts
@@ -289,6 +293,8 @@
 ;;   :no-init                a :def with no initializer (declare).
 ;;   :meta-expr              a :def's evaluated metadata expression.
 ;;   :pos                    reader source position {:line :column :file}.
+;;   :runtime-ref            internal :host value reference emitted as the named
+;;                           runtime procedure (the string-loop canonical str).
 ;;   :letrec                 a :let that must lower to letrec* (mutual recursion).
 ;;   :dcast                  :double or :long on a :local that reads a
 ;;                           ^double/^long-hinted let/loop binding (analyzer);
