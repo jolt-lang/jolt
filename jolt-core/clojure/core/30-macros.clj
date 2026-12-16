@@ -875,6 +875,7 @@
     (list (list* 'clojure.core/loop (vec (mapcat (fn [p] [p p]) (rest argv))) body))
     body))
 
+(defn- this-typed [inst tname] (vary-meta inst assoc :jolt/this-type (str *ns* "." (name tname))))
 (defn- deftype-method-clause [tname fields mplace spec]
   ;; fresh-name each _ param so two _ params don't collide on the
   ;; field binds / live-read instance (see defrecord's mk-clause).
@@ -917,7 +918,7 @@
         ;; `this` is an instance of the type to the JVM compiler, which types a
         ;; read of one of its fields. Not a :tag: that would have the optimizing
         ;; passes test the receiver (jolt.analyzer.hints add-param).
-        typed (assoc argv 0 (vary-meta inst assoc :jolt/this-type (str *ns* "." (name tname))))]
+        typed (assoc argv 0 (this-typed inst tname))]
     (list* typed (method-recur-body argv used (list (list* 'clojure.core/let binds mbody))))))
 
 ;; A type's inline method clause, its arglist marked so the analyzer knows it is
@@ -1440,8 +1441,7 @@
                           argv (nth dp 0)
                           dlets (nth dp 1)
                           inst (first argv)
-                          hinted (assoc argv 0 (vary-meta inst assoc :tag (name name-sym) :jolt/proven true
-                                                                 :jolt/this-type (str *ns* "." (name name-sym))))
+                          hinted (assoc argv 0 (vary-meta (this-typed inst name-sym) assoc :tag (name name-sym) :jolt/proven true))
                           ;; a method param shadows a same-named field (Clojure
                           ;; semantics), so don't rebind a field the param provides —
                           ;; including a name a destructured param binds, whose let

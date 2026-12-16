@@ -10,7 +10,7 @@
                                resolve-class-hint method-return-class
                                method-param-classes method-overload-entry
                                method-instance-overload-entry method-sig-registered?
-                               field-read-prim deftype-var-class]]
+                               field-read-prim final-field? deftype-var-class]]
             [jolt.analyzer.diagnostics :refer [analysis-error analysis-error-iae]]
             [jolt.ir :refer [invoke const coerce-node]]))
 
@@ -52,11 +52,17 @@
         (char? v) "java.lang.Character"
         :else nil))
 
+;; The var a :var node names, or nil: a namespace a state image restored has vars
+;; and no registry entry, which find-var refuses.
+(defn- node-var [node]
+  (let [ns (symbol (str (:ns node)))]
+    (when (find-ns ns) (find-var (symbol (name ns) (str (:name node)))))))
+(defn- var-meta [node] (meta (node-var node)))
 ;; a call to a var that does not inline to a primitive: an Object, or the
 ;; var's :tag
 (defn- invoke-jvm-class [f]
   (when (= :var (:op f))
-    (let [tag (some-> (find-var (symbol (str (:ns f)) (str (:name f)))) meta :tag)]
+    (let [tag (:tag (var-meta f))]
       (cond (nil? tag) "Object"
             ;; the reference evaluates a tag written in a metadata
             ;; map, so core's are classes: (defn not {:tag Boolean})
@@ -348,7 +354,7 @@
 (defn- arglist-tag [f n]
   (when (= :var (:op f))
     (some #(when (and (vector? %) (= n (count %)) (not (some #{'&} %))) (:tag (meta %)))
-          (:arglists (meta (find-var (symbol (str (:ns f)) (str (:name f)))))))))
+          (:arglists (var-meta f)))))
 (defn- invoke-jclass [ctx node env]
   (let [f (:fn node)]
     (cond
@@ -422,6 +428,15 @@
     (if tag
       (tag-class ctx tag)
       (let [c (node-jclass ctx target env)] (when-not (= c "null") c)))))
+;; (set! (.f obj) v), RAW the target's form and OBJ its node, MEMBER "f" or "-f". A
+;; field the target's class declares without a mutability hint is final, and
+;; assigning it fails whenever it runs, so it is refused here.
+(defn set-field-node [ctx raw obj member val-node env]
+  (let [field (if (= \- (first member)) (subs member 1) member)
+        cls (host-call-target-class ctx raw obj env)]
+    (when (and cls (final-field? cls field))
+      (analysis-error :analyze/invalid-set (str "Cannot assign to non-mutable: " field)))
+    {:op :set-field :obj obj :field field :val val-node}))
 ;; A let or loop local's class from its init: a nil gives the local the null
 ;; type, which picks an overload as the literal would (String/valueOf of such a
 ;; local is the char[] one).
@@ -598,8 +613,8 @@
                                               (if (nil? t) :object t))))))]
     (if (= t :object) nil t)))
 (defn- var-ref-jtype [ctx node]
-  (let [v (find-var (symbol (str (:ns node)) (str (:name node))))
-        tag (some-> v meta :tag)]
+  (let [v (node-var node)
+        tag (:tag (meta v))]
     (cond (nil? v) :unknown
           (nil? tag) nil
           :else (let [t (tag-jtype ctx tag)] (when-not (jvm-prims t) t)))))
@@ -760,7 +775,7 @@
     (when (get m :tag) (or pk (true? (get m :jolt/prim-field))))))
 ;; Does the JVM emit NODE as a primitive boolean? As jvm-type, but a local only
 ;; when its init is one: a ^boolean hint does not unbox what it names.
-(defn emits-boolean? [ctx node env]
+(defn- emits-boolean? [ctx node env]
   (case (:op node)
     :local (or (= :boolean (get (:jprims env) (:name node)))
                (let [j (get (:jlocals env) (:name node))]
@@ -768,6 +783,9 @@
     :if (and (emits-boolean? ctx (:then node) env) (emits-boolean? ctx (:else node) env))
     (:invoke :host-call) (= "boolean" (jvm-type ctx node env))
     false))
+;; :boolean for each of a loop's locals NAMES that is a primitive boolean, else nil
+(defn loop-boolean-prims [ctx names env]
+  (mapv (fn [nm] (when (emits-boolean? ctx {:op :local :name nm} env) :boolean)) names))
 (defn prim-init-cast-kind [ctx bsym init env]
   (when (form-sym? bsym)
     (let [t (get (form-sym-meta bsym) :tag)
