@@ -1671,13 +1671,15 @@
 ;; defined in rt.ss so that it resolves here: this def runs as the seed image
 ;; loads, ahead of loader.ss. See the note on jolt.passes/ir-validate?.
 (def ^:private wp-trace? (jolt.host/getenv "JOLT_WP_TRACE"))
-;; A Jacobi pass moves one call-graph hop per round, so a chain of N fns needs
-;; up to N rounds. The old fixed cap of 16 stopped mid-chain and dropped every
-;; seed; scale the cap with the node count (still bounded) and let wp-infer!
-;; callers pass a lower one (tests, JOLT_WP_MAX_ROUNDS).
+;; A Jacobi pass moves one call-graph hop per round. A self-recursive change in
+;; the MAIN phase can travel down the chain through params and back through
+;; return types, so allow two hops per node. The post-pass cap check permits one
+;; further walk, which confirms stability. The floor covers bounded lattice
+;; widening in small graphs. Callers may pin a lower cap (tests,
+;; JOLT_WP_MAX_ROUNDS).
 (def ^:dynamic *wp-round-cap* nil)
 (defn- wp-round-cap [nodes]
-  (if *wp-round-cap* *wp-round-cap* (max 16 (count nodes))))
+  (if *wp-round-cap* *wp-round-cap* (max 16 (* 2 (count nodes)))))
 (defn- wp-iterate [unit nodes spec ks ptypes0 rets0 self-rec?]
   ;; escapes accumulate across this fixpoint's passes. An escape is a static
   ;; property of the program (a var in value position, not a call head), so the
@@ -1787,7 +1789,12 @@
   ;; the walk reads the unit's lean field types (reset per round below) for untagged
   ;; record fields; the box is the atom, so a reset each round is seen by the reads.
   (binding [*field-type-box* (:field-types unit)
-            *wp-round-cap* (when opts (get opts :max-rounds))]
+            *wp-round-cap* (let [cap (when opts (get opts :max-rounds))]
+                             (when-not (or (nil? cap)
+                                           (and (number? cap) (integer? cap) (>= cap 0)))
+                               (throw (ex-info ":max-rounds must be a finite exact non-negative integer"
+                                               {:max-rounds cap})))
+                             cap)]
    (collect-pm-rets! unit nodes)
    (let [spec (wp/specializable nodes)
         ks (keys spec)]

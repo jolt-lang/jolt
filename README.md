@@ -143,6 +143,21 @@ on the docs site.
   the files its compile read, or the environment variables its compile read
   through `System/getenv`. `JOLT_AOT_CACHE=0` turns the cache off.
 
+### Whole-program inference diagnostics
+
+Release and optimized builds run a whole-program type-inference fixpoint. If it
+does not converge, the build warns and falls back to generic parameter and record
+field types. `JOLT_WP_MAX_ROUNDS` overrides the iteration cap with a finite exact
+non-negative integer; malformed, fractional, negative, infinite, NaN, and complex
+values are rejected. The cap counts passes after the initial pass separately for
+each fixpoint phase, so `0` still runs that initial pass and can converge.
+
+`JOLT_WP_REQUIRE_CONVERGENCE=1` makes non-convergence a build error; unset or any
+other value retains the warning-and-build behavior. `JOLT_WP_EXPLAIN=1` reports
+parameter and field convergence plus the reasons slots were not specialized,
+including before a required-convergence failure. `JOLT_WP_TRACE=1` logs each
+fixpoint iteration and field round.
+
 ## Documentation
 
 Full documentation is at [jolt-lang.github.io](https://jolt-lang.github.io):
