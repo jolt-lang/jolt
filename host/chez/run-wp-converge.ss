@@ -18,6 +18,9 @@
 (define wp-explain           (var-deref "jolt.passes.types" "wp-explain"))
 (define param-num-seeds-for  (var-deref "jolt.passes.types" "param-num-seeds-for"))
 (define pr-str               (var-deref "clojure.core" "pr-str"))
+(define run-passes           (var-deref "jolt.passes" "run-passes"))
+(define emit                 (var-deref "jolt.backend-scheme" "emit"))
+(define (evals src) (jolt-compile-eval (string-append "(do " src ")") "user"))
 (define (condition-text e)
   (if (message-condition? e)
       (condition-message e)
@@ -131,5 +134,82 @@
         (list "infinite" +inf.0)
         (list "NaN" +nan.0)
         (list "complex" 1+2i)))
+
+;; --- failed inference must not leave return specializations behind ------------
+(set-optimize! #t)
+((var-deref "jolt.backend-scheme" "set-prelude-mode!") #t)
+(define numeric-consumer (anode "(def numeric-consumer (fn [] (* (f23 1.5) 2.0)))"))
+(define NC (new-u))
+(gate-check "numeric fixture reaches the forced cap"
+            (jolt-truthy?
+              (wp-infer! NC (apply jolt-vector (append nodes (list numeric-consumer)))
+                         (jolt-hash-map (keyword #f "max-rounds") 2)))
+            #f)
+((var-deref "jolt.backend-scheme" "set-emit-unit!") NC)
+(define numeric-consumer-e (emit (run-passes numeric-consumer (make-analyze-ctx "user") NC)))
+(gate-check "partial numeric return does not specialize after a forced cap"
+            (gate-sub? numeric-consumer-e "fl*") #f)
+
+(evals "(defrecord CappedReturn [v])")
+(declare-var! "user" "cr0")
+(declare-var! "user" "cr1")
+(define cr0 (anode "(def cr0 (fn [x] (cr1 x)))"))
+(define cr1 (anode "(def cr1 (fn [x] (->CappedReturn x)))"))
+(define cr-call (anode "(def cr-call (fn [] (cr0 1.5)))"))
+(define cr-consumer (anode "(def cr-consumer (fn [] (:v (cr1 1.5))))"))
+(define CR (new-u))
+(set-record-shapes! CR (chez-record-shapes-map))
+(gate-check "record fixture reaches the forced cap"
+            (jolt-truthy?
+              (wp-infer! CR (jolt-vector cr0 cr1 cr-call cr-consumer)
+                         (jolt-hash-map (keyword #f "max-rounds") 0)))
+            #f)
+((var-deref "jolt.backend-scheme" "set-emit-unit!") CR)
+(define cr-consumer-e (emit (run-passes cr-consumer (make-analyze-ctx "user") CR)))
+(gate-check "partial record return does not specialize after a forced cap"
+            (gate-sub? cr-consumer-e "jrec") #f)
+
+;; --- a new run starts without the preceding run's derived protocol state -------
+(evals "(defprotocol StableP (stable-m [x]))")
+(evals "(defrecord StableImpl [v] StableP (stable-m [x] (:v x)))")
+(define stable-def (anode "(defrecord StableImpl [v] StableP (stable-m [x] (:v x)))"))
+(define stable-mk-double (anode "(def stable-mk-double (fn [] (->StableImpl 1.5)))"))
+(define stable-mk-string (anode "(def stable-mk-string (fn [] (->StableImpl \"s\")))"))
+(define stable-hot (anode "(def stable-hot (fn [y] (* y 2.0)))"))
+(define stable-call (anode "(def stable-call (fn [a] (stable-hot (stable-m a))))"))
+(define PS (new-u))
+(set-record-shapes! PS (chez-record-shapes-map))
+(set-protocol-methods! PS (chez-protocol-methods-map))
+(gate-check "initial protocol field run converges"
+            (jolt-truthy?
+              (wp-infer! PS (jolt-vector stable-def stable-mk-double stable-hot stable-call)))
+            #t)
+(gate-check "string constructor run converges"
+            (jolt-truthy?
+              (wp-infer! PS (jolt-vector stable-def stable-mk-string stable-hot stable-call)))
+            #t)
+(gate-check "new run does not reuse stale protocol returns for a numeric seed"
+            (jolt-truthy? (param-num-seeds-for PS "user/stable-hot")) #f)
+((var-deref "jolt.backend-scheme" "set-emit-unit!") PS)
+(define stable-hot-e (emit (run-passes stable-hot (make-analyze-ctx "user") PS)))
+(gate-check "new run leaves the newly mixed protocol result generic"
+            (gate-sub? stable-hot-e "fl*") #f)
+
+;; Restore a precise derived protocol return, then fail a later run. It must not
+;; survive into the final emission merely because no final protocol recollect ran.
+(wp-infer! PS (jolt-vector stable-def stable-mk-double stable-hot stable-call))
+(define protocol-consumer
+  (anode "(def protocol-consumer (fn [] (* (stable-m (stable-mk-double)) 2.0)))"))
+(gate-check "protocol fixture reaches the forced cap"
+            (jolt-truthy?
+              (wp-infer! PS
+                         (apply jolt-vector
+                                (append (list stable-def stable-mk-double stable-hot stable-call protocol-consumer)
+                                        nodes))
+                         (jolt-hash-map (keyword #f "max-rounds") 2)))
+            #f)
+(define protocol-consumer-e (emit (run-passes protocol-consumer (make-analyze-ctx "user") PS)))
+(gate-check "derived protocol return does not specialize after a forced cap"
+            (gate-sub? protocol-consumer-e "fl*") #f)
 
 (gate-summary "wp-converge")

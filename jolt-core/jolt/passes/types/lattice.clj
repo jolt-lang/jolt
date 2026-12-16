@@ -213,7 +213,8 @@
                 ;; container keeps its identity, so devirtualization, record? folding,
                 ;; and the record fast path still fire on it.
                 capped (if (get base :shape) (assoc capped :shape (get base :shape)) capped)
-                capped (if (get base :type) (assoc capped :type (get base :type)) capped)]
+                capped (if (get base :type) (assoc capped :type (get base :type)) capped)
+                capped (if (nilable? base) (assoc capped :nilable true) capped)]
             capped)
         (vec-type? base) (mk-vec (cap (velem base) (dec d)))
         (set-type? base) (mk-set (cap (selem base) (dec d)))
