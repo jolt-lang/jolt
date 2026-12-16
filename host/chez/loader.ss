@@ -2007,9 +2007,14 @@
     (if m
         (vector-ref m 0)
         (let ((f (aot-cacheable-file name)))
-          (and f (let-values (((k bv stamp) (aot-read-own-key name f)))
-                   (aot-remember-own-key! name k f stamp)
-                   k))))))
+          (and f
+               ;; NAME can be a cached .deps entry, and a damaged one may name a
+               ;; path that cannot be read: no key, so the consumer recompiles
+               (let ((r (guard (e (else #f))
+                          (call-with-values (lambda () (aot-read-own-key name f)) list))))
+                 (and r
+                      (begin (aot-remember-own-key! name (car r) f (caddr r))
+                             (car r)))))))))
 ;; Namespaces whose first load has taken its key from the memo. Only a first load
 ;; may: the walk read the source moments earlier, in the same require. A later
 ;; load of the same namespace is a reload — its source may have been edited since

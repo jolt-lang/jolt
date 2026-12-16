@@ -418,6 +418,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A damaged dependency list in the AOT cache could name a path that cannot be
+  read, and then every run failed with `Invalid file path` until the cache was
+  deleted. The namespace recompiles instead.
+
 - **Refs are `Comparable` and callable.** `compare`, `sort`, sorted collections
   and `.compareTo` order refs by creation; they threw
   `IllegalArgumentException`. A ref holding a fn can be called as one, which
