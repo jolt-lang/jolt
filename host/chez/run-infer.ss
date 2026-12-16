@@ -51,6 +51,20 @@
 (gate-check "call a number"            (diags "(5 1)" #f) 1)
 (gate-check "nested count return type" (diags "(+ 1 (count :k))" #f) 1)
 
+;; --- conditional core return types flow through lexical bindings --------------
+(gate-check "keyword result flows through let"
+       (diags "(let [x (keyword \"one\")] (+ 1 x))" #f) 1)
+(gate-check "keyword result flows through nested let"
+       (diags "(let [x (keyword \"one\")] (let [y x] (+ 1 y)))" #f) 1)
+(gate-check "keyword input result flows through let"
+       (diags "(let [x (keyword :already)] (+ 1 x))" #f) 1)
+(gate-check "two-arg keyword result flows through let"
+       (diags "(let [x (keyword nil \"one\")] (+ 1 x))" #f) 1)
+(gate-check "one-arg keyword nil stays nil"
+       (diags "(let [x (keyword nil)] (+ 1 x))" #f) 0)
+(gate-check "keyword or number remains ambiguous"
+       (diags "(fn [c] (let [x (if c (keyword \"one\") 1)] (+ 1 x)))" #f) 0)
+
 ;; --- walk arms thread the type env ------------------------------------------
 (gate-check "let binds kw"             (diags "(let [x :k] (+ x 1))" #f) 1)
 (gate-check "let binds ok"             (diags "(let [x 1] (+ x 1))" #f) 0)
@@ -220,6 +234,7 @@
 ;; in the guarded branch, and every conjunct of an and-chain does.
 (define (ret-of s)
   (jolt-nth (infer-body U (anode (string-append "(let [x (first q) y (second q)] " s ")")) (jolt-hash-map)) 0))
+(gate-check "keyword nil returns nil type" (ret-of "(keyword nil)") (kw "nil"))
 (gate-check "string? narrows the then-branch" (ret-of "(if (string? x) x \"\")") (kw "str"))
 (gate-check "keyword? narrows the then-branch" (ret-of "(if (keyword? x) x :k)") (kw "kw"))
 (gate-check "number? narrows the then-branch" (ret-of "(if (number? x) x 0)") (kw "num"))

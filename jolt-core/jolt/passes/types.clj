@@ -748,9 +748,20 @@
                   (when-not (nilable? rt0) (get rt0 :type))))]
     (when rtype [rtype (nth pm 0) (nth pm 1)])))
 
+(defn- keyword-result-type [n ares]
+  (cond
+    (= n 1)
+    (let [t (ty (nth ares 0))]
+      (cond (= t :nil) :nil
+            (or (= t :str) (= t :kw)) :kw
+            :else :any))
+    (= n 2) (if (= :str (ty (nth ares 1))) :kw :any)
+    :else :any))
+
 (defn- call-result-type [c ares maybe-dbl env]
   (let [cn (:cn c)]
     (cond
+      (= cn "keyword") (keyword-result-type (:n c) ares)
       (= cn "range") (mk-vec :num)
       (and cn (contains? elem-fns cn) (> (:n c) 0))
       (let [a0 (ty (nth ares 0))] (if (vec-type? a0) (velem a0) :any))
