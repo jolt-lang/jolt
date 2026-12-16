@@ -32,11 +32,13 @@
      (throw (jolt.host/throwable "java.lang.ClassCastException"
                                   (str "subvec requires a vector: " v))))
    ;; Clojure coerces indices with (int ...): NaN -> 0, floats/ratios truncate
-   ;; toward zero; non-numbers throw. Only then range-check.
+   ;; toward zero; nil and non-numbers throw as the cast does. Only then range-check.
    (let [coerce (fn [x]
                   (cond
                     (not (number? x))
-                      (throw (jolt.host/throwable "java.lang.IllegalArgumentException"
+                      (throw (jolt.host/throwable (if (nil? x)
+                                                     "java.lang.NullPointerException"
+                                                     "java.lang.ClassCastException")
                                                    (str "subvec index must be a number: " x)))
                     (not= x x) 0
                     :else (long x)))

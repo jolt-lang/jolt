@@ -1114,6 +1114,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   regex, every def holding a regex literal failed to load, the pretty writer
   among them. The bundle is also about half the size.
 
+- **A BigDecimal is a Number to a primitive hint.** `((fn [^double x] x) 1.5M)`,
+  a `^double` return and, in a built program, `(* 2.0 (+ 3 x))` with a
+  BigDecimal `x` threw `ClassCastException`. They take its `doubleValue`, and a
+  `^long` return takes the `longValue` of one past the long range.
+
+- **A `^double` record field holds only doubles.** A constructor, `map->R`,
+  `assoc` and `set!` stored nil or any other value as it was, and a built
+  program then read it as a double: `(+ 1.0 (:x r))` answered 1.0 for a nil
+  field and could crash for a character. They now throw `NullPointerException`
+  or `ClassCastException` as on the JVM, also when `map->R` is given no value
+  for the field, and store a BigDecimal as its double value.
+
+- **Division by zero follows the JVM's overload through nested arithmetic.**
+  `(/ 1 (* 1.0 x))` with a zero `x` is `##Inf`, since the product is a primitive
+  double; it threw. In a built program `(/ 3 (:x r))` over a `^double` field
+  holding 0.0 answered `##Inf` where the JVM, and `jolt run`, throw.
+
+- **`<=` and `>=` of a NaN and a BigDecimal or Float are false.** They were
+  true.
+
+- **`quot`, `rem` and `mod` by zero throw `ArithmeticException` for any
+  dividend.** `(quot nil 0)` threw `NullPointerException`.
+
+- **`subvec` with a nil index throws `NullPointerException`, and with a
+  non-number `ClassCastException`.** Both were `IllegalArgumentException`.
+
 ## [0.8.34] - 2026-12-06
 
 The zip filesystem, `java.util.Scanner`, `FileChannel.map` and `WatchService`
