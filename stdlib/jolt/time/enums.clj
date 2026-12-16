@@ -225,23 +225,34 @@
 (defn value-range [smin lmin smax lmax]
   (impl/value :jolt.time/value-range {:smin smin :lmin lmin :smax smax :lmax lmax}))
 
+(defn- value-range->string [r]
+  (let [smin (impl/field r :smin) lmin (impl/field r :lmin)
+        smax (impl/field r :smax) lmax (impl/field r :lmax)]
+    (cond
+      (and (= smin lmin) (= smax lmax)) (str lmin " - " lmax)
+      (= smin lmin) (str lmin " - " smax "/" lmax)
+      (= smax lmax) (str smin "/" lmin " - " lmax)
+      :else (str smin "/" lmin " - " smax "/" lmax))))
 (impl/register-type! :jolt.time/value-range
-  {:eq   (fn [a b] (and (= (impl/field a :lmin) (impl/field b :lmin))
+  {:eq   (fn [a b] (and (= (impl/field a :smin) (impl/field b :smin))
+                        (= (impl/field a :lmin) (impl/field b :lmin))
+                        (= (impl/field a :smax) (impl/field b :smax))
                         (= (impl/field a :lmax) (impl/field b :lmax))))
-   :hash (fn [r] (hash [(impl/field r :lmin) (impl/field r :lmax)]))
-   :str  (fn [r] (str (impl/field r :lmin) " - " (impl/field r :lmax)))
+   :hash (fn [r] (hash [(impl/field r :smin) (impl/field r :lmin)
+                        (impl/field r :smax) (impl/field r :lmax)]))
+   :str  value-range->string
    :cmp  nil
    :classes #{"java.time.temporal.ValueRange" "ValueRange" "java.io.Serializable" "Serializable"}})
 
 (__register-class-methods! :jolt.time/value-range
-  {"getMinimum" (fn [r] (impl/field r :lmin))
+  {"getMinimum" (fn [r] (impl/field r :smin))
    "getLargestMinimum" (fn [r] (impl/field r :lmin))
    "getSmallestMaximum" (fn [r] (impl/field r :smax))
    "getMaximum" (fn [r] (impl/field r :lmax))
    "isFixed" (fn [r] (and (= (impl/field r :smin) (impl/field r :lmin))
                           (= (impl/field r :smax) (impl/field r :lmax))))
    "isValidValue" (fn [r v] (let [x (u/->long v)] (and (>= x (impl/field r :lmin)) (<= x (impl/field r :lmax)))))
-   "toString" (fn [r] (str (impl/field r :lmin) " - " (impl/field r :lmax)))})
+   "toString" value-range->string})
 
 (statics! ["ValueRange" "java.time.temporal.ValueRange"]
   {"of" (fn ([mn mx] (value-range (u/->long mn) (u/->long mn) (u/->long mx) (u/->long mx)))

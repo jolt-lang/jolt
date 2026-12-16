@@ -158,6 +158,11 @@
 ;; a Date via its core (#inst-layer) constructor from the instant's epoch millis.
 (statics! ["Date" "java.util.Date"]
   {"from" (fn [i] (java.util.Date. (u/floor-div (inst-nanos i) 1000000)))})
+;; java.sql.Timestamp/from(Instant), the SQL counterpart of Date/from. Timestamp is
+;; millisecond-resolution on jolt, so the sub-millisecond digits truncate as they
+;; do in clojure.instant's read-instant-timestamp.
+(statics! ["java.sql.Timestamp" "Timestamp"]
+  {"from" (fn [i] (java.sql.Timestamp. (u/floor-div (inst-nanos i) 1000000)))})
 
 ;; make the #inst/Date layer's Date.toInstant etc. yield THIS instant, so a Date
 ;; and a library instant compare and print as one representation. The hook is

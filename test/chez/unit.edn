@@ -5253,4 +5253,36 @@
   ;; a defn's self-call is direct while its var holds the fn; a local of the
   ;; fn's name must not stand in for it
   {:suite "defn / self-call" :label "ns/f under a local f is the var" :expr "(do (defn shf [n] (let [shf 3] (if (pos? n) (user/shf (dec n)) shf))) (defn shg [shg] (if (pos? shg) (user/shg (dec shg)) :done)) [(shf 3) (shg 2)])" :expected "[3 :done]"}
+
+  ;; java.time base additions: IsoFields/JulianFields, YearMonth temporal ops,
+  ;; java.sql.Timestamp/from, the clojure.instant thread-local vars, and the
+  ;; JVM's default #object print form for java.time values.
+  {:suite "insttime / IsoFields"
+   :label "IsoFields constants, fields, units, arithmetic and ranges match the JDK"
+   :expr "(let [d (java.time.LocalDate/of 2026 5 15) ed (java.time.LocalDate/of 2020 12 31)] [(mapv str [java.time.temporal.IsoFields/DAY_OF_QUARTER java.time.temporal.IsoFields/QUARTER_OF_YEAR java.time.temporal.IsoFields/WEEK_OF_WEEK_BASED_YEAR java.time.temporal.IsoFields/WEEK_BASED_YEAR java.time.temporal.IsoFields/QUARTER_YEARS java.time.temporal.IsoFields/WEEK_BASED_YEARS]) [(.get d java.time.temporal.IsoFields/DAY_OF_QUARTER) (.get d java.time.temporal.IsoFields/QUARTER_OF_YEAR) (.get d java.time.temporal.IsoFields/WEEK_BASED_YEAR) (.get d java.time.temporal.IsoFields/WEEK_OF_WEEK_BASED_YEAR) (.get ed java.time.temporal.IsoFields/WEEK_OF_WEEK_BASED_YEAR) (.get ed java.time.temporal.IsoFields/WEEK_BASED_YEAR)] (str (.plus (java.time.LocalDate/of 2020 1 1) 1 java.time.temporal.IsoFields/WEEK_BASED_YEARS)) (str (.plus (java.time.LocalDate/of 2020 12 31) 1 java.time.temporal.IsoFields/WEEK_BASED_YEARS)) (str (.plus d 1 java.time.temporal.IsoFields/QUARTER_YEARS)) (str (.with d java.time.temporal.IsoFields/DAY_OF_QUARTER 1)) (str (.with d java.time.temporal.IsoFields/QUARTER_OF_YEAR 3)) (.between java.time.temporal.IsoFields/QUARTER_YEARS (java.time.LocalDate/of 2026 1 1) d) [(str (.range java.time.temporal.IsoFields/DAY_OF_QUARTER)) (str (.rangeRefinedBy java.time.temporal.IsoFields/DAY_OF_QUARTER d)) (str (.rangeRefinedBy java.time.temporal.IsoFields/WEEK_OF_WEEK_BASED_YEAR (java.time.LocalDate/of 2020 5 15)))]] )"
+   :expected "[[\"DayOfQuarter\" \"QuarterOfYear\" \"WeekOfWeekBasedYear\" \"WeekBasedYear\" \"QuarterYears\" \"WeekBasedYears\"] [45 2 2026 20 53 2020] \"2021-01-06\" \"2021-12-30\" \"2026-08-15\" \"2026-04-01\" \"2026-08-15\" 1 [\"1 - 90/92\" \"1 - 91\" \"1 - 53\"]]"}
+  {:suite "insttime / JulianFields"
+   :label "JulianFields read and adjust dates"
+   :expr "(let [d (java.time.LocalDate/of 2026 5 15)] [(mapv str [java.time.temporal.JulianFields/JULIAN_DAY java.time.temporal.JulianFields/MODIFIED_JULIAN_DAY java.time.temporal.JulianFields/RATA_DIE]) (mapv (fn [f] (.getLong d f)) [java.time.temporal.JulianFields/JULIAN_DAY java.time.temporal.JulianFields/MODIFIED_JULIAN_DAY java.time.temporal.JulianFields/RATA_DIE]) (str (.with d java.time.temporal.JulianFields/JULIAN_DAY 2461176))])"
+   :expected "[[\"JulianDay\" \"ModifiedJulianDay\" \"RataDie\"] [2461176 61175 739751] \"2026-05-15\"]"}
+  {:suite "insttime / YearMonth temporal"
+   :label "YearMonth plus/minus by Period and ChronoUnit"
+   :expr "(let [ym (java.time.YearMonth/of 2026 3)] [(str (.plus ym (java.time.Period/ofMonths 2))) (str (.minus ym (java.time.Period/ofMonths 2))) (str (.plus ym 2 java.time.temporal.ChronoUnit/MONTHS)) (str (.minus ym 1 java.time.temporal.ChronoUnit/YEARS)) (str (.plus ym 1 java.time.temporal.IsoFields/QUARTER_YEARS)) (.until (java.time.YearMonth/of 2026 1) (java.time.YearMonth/of 2026 5) java.time.temporal.ChronoUnit/MONTHS) (str (.with ym java.time.temporal.IsoFields/QUARTER_OF_YEAR 4)) (try (.plus ym (java.time.Duration/ofDays 1)) (catch Throwable e (.getName (class e)))) (try (.plus ym (java.time.Period/ofDays 1)) (catch Throwable e (.getName (class e))))])"
+   :expected "[\"2026-05\" \"2026-01\" \"2026-05\" \"2025-03\" \"2026-06\" 4 \"2026-12\" \"java.time.temporal.UnsupportedTemporalTypeException\" \"java.time.temporal.UnsupportedTemporalTypeException\"]"}
+  {:suite "insttime / Timestamp from"
+   :label "java.sql.Timestamp/from(Instant) builds the SQL timestamp"
+   :expr "(let [ts (java.sql.Timestamp/from (java.time.Instant/ofEpochMilli 0))] [(class ts) (instance? java.util.Date ts) (.getTime ts) (pr-str ts)])"
+   :expected "[java.sql.Timestamp true 0 \"#inst \\\"1970-01-01T00:00:00.000000000-00:00\\\"\"]"}
+  {:suite "insttime / clojure.instant"
+   :label "the thread-local UTC date-format vars exist and yield SimpleDateFormat"
+   :expr "(do (require (quote clojure.instant)) [(some? (deref (var clojure.instant/thread-local-utc-date-format))) (some? (deref (var clojure.instant/thread-local-utc-timestamp-format))) (class (.get (deref (var clojure.instant/thread-local-utc-date-format))))])"
+   :expected "[true true java.text.SimpleDateFormat]"}
+  {:suite "insttime / print"
+   :label "java.time values print as the JVM's #object form"
+   :expr "[(clojure.string/replace (pr-str (java.time.LocalDate/of 2026 12 16)) #\"0x[0-9a-f]+\" \"0xH\") (str (java.time.LocalDate/of 2026 12 16))]"
+   :expected "[\"#object[java.time.LocalDate 0xH \\\"2026-12-16\\\"]\" \"2026-12-16\"]"}
+  {:suite "insttime / SimpleDateFormat"
+   :label "SimpleDateFormat formats fractional milliseconds with S"
+   :expr "(let [tz (java.util.TimeZone/getTimeZone \"GMT\") f (doto (java.text.SimpleDateFormat. \"yyyy-MM-dd'T'HH:mm:ss.SSS-00:00\") (.setTimeZone tz))] (.format f (java.util.Date. 123)))"
+   :expected "\"1970-01-01T00:00:00.123-00:00\""}
 ]

@@ -122,13 +122,20 @@
    (fn [a b] (or (jt? a) (jt? b)))
    (fn [a b] (boolean (and (same-type? a b) ((:eq (spec-of a)) a b)))))
   (__register-hash! jt? (fn [v] ((:hash (spec-of v)) v)))
-  ;; java.time values have no reader literal, so pr renders the same as str
-  ;; (time-literals layers #time/… readable printing on top separately).
+  ;; str renders the value's textual form (its toString); pr renders the JVM's
+  ;; default #object[class 0xhash "toString"] form for ordinary values, while
+  ;; enum constants print through the enum model's #object form instead.
+  ;; time-literals layers #time/… readable printing on top separately.
   (__register-str! jt? (fn [v] ((:str (spec-of v)) v)))
-  ;; an enum constant (:enum? in its spec) prints as the JVM's #object form,
-  ;; which the enum model renders over its str
   (__register-pr!  (fn [v] (and (jt? v) (not (:enum? (spec-of v)))))
-                   (fn [v] ((:str (spec-of v)) v)))
+                   (fn [v]
+                     (let [s (spec-of v)
+                           cls (or (:class s) (get type->class (type-of v) "java.lang.Object"))
+                           content ((:str s) v)
+                           hex (Integer/toHexString (jolt.host/identity-hash v))]
+                       (if *print-readably*
+                         (str "#object[" cls " 0x" hex " \"" content "\"]")
+                         (str "#object[" cls " 0x" hex " " content "]")))))
   (__register-compare!
    (fn [a b] (or (jt? a) (jt? b)))
    (fn [a b]

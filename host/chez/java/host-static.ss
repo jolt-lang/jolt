@@ -2137,7 +2137,8 @@
               "java.time.Year" "java.time.YearMonth" "java.time.MonthDay"
               "java.time.Month" "java.time.DayOfWeek"
               "java.time.temporal.ChronoUnit" "java.time.temporal.ChronoField"
-              "java.time.temporal.ValueRange" "java.time.temporal.TemporalAdjusters"))
+              "java.time.temporal.ValueRange" "java.time.temporal.TemporalAdjusters"
+              "java.time.temporal.IsoFields" "java.time.temporal.JulianFields"))
            (box #f))
    (vector "jolt.socket" #f
            (class-spellings
