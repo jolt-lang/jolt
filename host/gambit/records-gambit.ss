@@ -2211,12 +2211,6 @@
       ((jreify? v) (if (reify-method-ref v name) #t #f))
       (else #f))))
 
-(set-str-tostring-hook!
-  (lambda (v)
-    (and (jrec? v)
-         (find-method-any-protocol (jrec-rtag v) "toString")
-         (record-method-dispatch v "toString" jolt-nil))))
-
 (define jrec-record-iface-tags
   '("IRecord" "clojure.lang.IRecord" "IPersistentMap"
      "clojure.lang.IPersistentMap" "APersistentMap" "Associative"
@@ -4675,6 +4669,19 @@
            (or (string=? name "hashCode") (string=? name "hasheq")))
       (call-declared-hash f obj)
       (apply jolt-invoke f obj rest)))
+
+(set-str-tostring-hook!
+  (lambda (v)
+    (cond
+      ((and (jrec? v)
+            (find-method-any-protocol-arity (jrec-rtag v) "toString" 1)) =>
+       (lambda (f)
+         (if (fx=?
+               (caar method-dispatch-arms)
+               arm-priority-user-override)
+             (record-method-dispatch v "toString" jolt-nil)
+             (jolt-invoke f v))))
+      (else #f))))
 
 (define-record-type jreify
   (fields methods protos delegate (mutable cname))

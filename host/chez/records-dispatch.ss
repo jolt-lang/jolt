@@ -1580,6 +1580,19 @@
       (call-declared-hash f obj)
       (apply jolt-invoke f obj rest)))
 
+;; str gives a declared toString priority over collection rendering. For a
+;; record receiver this is the zero-argument method dot dispatch would pick
+;; (one argument including self). Only a user override can precede it.
+(set-str-tostring-hook!
+  (lambda (v)
+    (cond
+      ((and (jrec? v) (find-method-any-protocol-arity (jrec-rtag v) "toString" 1))
+       => (lambda (f)
+            (if (fx=? (caar method-dispatch-arms) arm-priority-user-override)
+                (record-method-dispatch v "toString" jolt-nil)
+                (jolt-invoke f v))))
+      (else #f))))
+
 ;; reify: instance-local method table. obj is a jreify carrying a method ht +
 ;; the protocol short-names it implements (for satisfies?/instance?).
 ;; A reify may carry a DELEGATE: an object that answers any method the reify's own

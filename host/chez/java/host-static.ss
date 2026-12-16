@@ -1562,7 +1562,12 @@
           v))))
 (set-print-arms-for!
   (lambda (which arms x)
-    (let ((k (print-arm-key x)))
+    ;; Reify instances from one site share their method names and interfaces.
+    ;; A proxy builds a private slot table, since its delegate can affect str.
+    ;; Cache the matching str arms on that table, then render the live receiver.
+    (let ((k (if (and (fx=? which 2) (jreify? x))
+                 (car (jreify-methods x))
+                 (print-arm-key x))))
       (if (not k)
           arms
           (let* ((slots (print-arms-slots k))
