@@ -448,6 +448,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reads what last took the thread into the kernel, and when that is ambiguous
   makes the access again to see whether it faults.
 
+- **A `java.util` collection can be embedded in code** (#2240).
+  `(eval (list 'quote (java.util.ArrayList. [1 2])))` threw
+  `emit-quoted: unsupported quoted form`, and a macro or `eval` form holding one
+  unquoted threw `Cannot compile this value into code`. Both now compile to a
+  constant rebuilt through the collection's own class, as on the JVM: an equal
+  copy, not the object itself. A class with no such constructor
+  (`Arrays/asList`, an unmodifiable wrapper) is refused, as it is there.
+
+- **Dividing a double the JVM holds boxed by zero raises.** A local that only a
+  `double?` test, or a build's whole-program inference, proved a double was
+  divided as a primitive: `(if (double? x) (/ x 0) ...)` answered `##Inf`. It
+  throws `ArithmeticException`, as the JVM's `divide(Object, Object)` does.
+
+- **`toArray(T[])` checks what it stores**: an element the array's class cannot
+  hold is an `ArrayStoreException`, and `LinkedBlockingQueue`,
+  `ArrayBlockingQueue` and an executor's queue answer an array of the argument's
+  class. A timed `poll`, `offer`, `get` or `await` with a nil `TimeUnit` is a
+  `NullPointerException`. `PriorityBlockingQueue` has its own spliterator.
+
+- **`jolt build --dynamic` builds with an `:optional` `:jolt/native` entry**
+  (#2224). It failed with `Don't know how to create ISeq from:
+  java.lang.Boolean`. The library stays optional at runtime.
+
 - **`jolt build` expands a redefined macro as `jolt run` does.** When a file
   defined a macro more than once, a built binary used the last definition for
   every use, including uses above it: `(defmacro v [] 1) (defn f [] (v))

@@ -425,6 +425,7 @@
 (define t0-kw-float        (keyword #f "float"))
 (define t0-kw-num-kind     (keyword #f "num-kind"))
 (define t0-kw-div-prim     (keyword #f "div-prim"))
+(define t0-kw-div-boxed    (keyword #f "div-boxed"))
 (define t0-kw-fl-op        (keyword #f "fl-op"))
 (define t0-kw-lng-op       (keyword #f "lng-op"))
 (define t0-kw-fl-coerce    (keyword #f "fl-coerce"))
@@ -1096,6 +1097,10 @@
        (jolt-tagged-literal (jolt-symbol tns tn) inner)))
     ((jrec-record? form) form)
     ((not (jolt-nil? (hc-deftype-value-tag form))) form)
+    ;; a copy, as the emitted constructor call makes: the constant must not
+    ;; follow later changes to the object that was embedded
+    ((jutil-rebuild-class form)
+     (jutil-rebuild form (lambda (x) (t0-materialize-quoted x keep-meta? cctx))))
     (else (if cctx
               (t0-punt! cctx 'unsupported-op 'quote)
               (error 't0-materialize-quoted "unsupported quoted form" form)))))
@@ -4768,14 +4773,18 @@
                   (let ((p (t0-lng-op-proc lng-op)))
                     (unless p (t0-punt! cctx 'unsupported-op 'lng-op))
                     (t0-apply-proc p (t0-compile-args args cctx env next-slot max-box) tail-site site #f #f)))
-                 ;; 4. Numeric-pass specialized arithmetic / comparison (:double, :long, :bigdec)
+                 ;; 4. A division of two boxed doubles raises on a zero divisor
+                 ((jolt-truthy? (t0-ir-get node t0-kw-div-boxed))
+                  (t0-apply-proc jolt-div2 (t0-compile-args args cctx env next-slot max-box)
+                                 tail-site site #f #f))
+                 ;; 5. Numeric-pass specialized arithmetic / comparison (:double, :long, :bigdec)
                  ((not (jolt-nil? nkind))
                   (let ((nm (and (eq? fop t0-kw-var) (t0-ir-get fnode t0-kw-name))))
                     (unless (string? nm) (t0-punt! cctx 'unsupported-op 'num-kind))
                     (t0-compile-num-kind-invoke nkind nm
                                                 (t0-compile-args args cctx env next-slot max-box)
                                                 cctx tail-site site)))
-                 ;; 5. Mixed primitive/boxed division chain (:div-prim)
+                 ;; 6. Mixed primitive/boxed division chain (:div-prim)
                  ((pvec? dprim)
                   (t0-compile-div-prim dprim (t0-compile-args args cctx env next-slot max-box) tail-site site))
                  (else #f))))

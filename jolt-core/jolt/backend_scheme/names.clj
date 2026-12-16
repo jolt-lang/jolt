@@ -272,7 +272,7 @@
                   ;; debug locals (*dbg-scope*): every tail leaf and recur
                   "keep-live"
                   "string-append" "string-length" "string-downcase" "string-upcase"
-                  "fx+" "fx-" "fx>" "fx=" "fx=?" "fx>=?" "fl+" "fl-"
+                  "fx+" "fx-" "fx>" "fx=" "fx=?" "fx>=?" "fl+" "fl-" "fl="
                   "flsingle" "flvector-ref" "flvector-set!"
                   ;; runtime helpers emitted bare at boxed-float, record-field,
                   ;; PIC, ffi, def, and image sites.

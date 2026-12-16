@@ -191,6 +191,46 @@
             (else (loop (cdr xs) (fx+ i 1) (cons (render (car xs)) acc)))))))
 (register-pr-readable-arm! jutil-equiv-coll? jutil-pr)
 
+;; ---- rebuilding one as code ----------------------------------------------------
+;; The shims a collection embedded in code (eval of a form holding one, or a
+;; macro returning one) is rebuilt through: those whose class has a public
+;; constructor taking a Collection or Map, the ones the JVM can embed. A view, an
+;; Arrays/asList or an unmodifiable wrapper has no such constructor and is
+;; refused there too. A sorted one comes back in natural order, as on the JVM.
+;; Tags, not classes: naming the class of a shim that loads on first reference
+;; here would count as a use of it (tools/lazy-shims-gen.ss, rule eager-name).
+(define jutil-rebuild-tags
+  '("arraylist" "linkedlist" "arraydeque" "jx-vector" "jx-priority-queue"
+    "jx-pbq" "jx-clq" "jx-cld" "lbq" "jx-cow-list" "jx-cow-set"
+    "hashset" "linkedhashset" "treeset" "jx-csls"
+    "hashmap" "linkedhashmap" "treemap" "jx-cslm" "jx-hashtable"
+    "jx-weak-hashmap" "jx-identity-hashmap" "chm"))
+(define (jutil-rebuild-class x)
+  (and (jutil-coll-kind x)
+       (member (jhost-tag x) jutil-rebuild-tags)
+       (hashtable-ref jhost-tag->fqn (jhost-tag x) #f)))
+;; the elements to rebuild it from, a map's entries flattened to k v k v
+(define (jutil-rebuild-items x)
+  (let ((xs (jutil-coll-elems x)))
+    (if (eq? (jutil-coll-kind x) 'map)
+        (let loop ((xs xs) (acc '()))
+          (if (null? xs) (reverse acc)
+              (loop (cdr xs) (cons (jutil-ev (car xs)) (cons (jutil-ek (car xs)) acc)))))
+        xs)))
+;; emitted by literals.clj emit-quoted-java-coll
+(define (jolt-java-map-fill! m . kvs)
+  (let loop ((kvs kvs))
+    (if (null? kvs) m
+        (begin (record-method-dispatch m "put" (jolt-list (car kvs) (cadr kvs)))
+               (loop (cddr kvs))))))
+;; what that emitted code answers, for the interpreters (interp.ss, ondemand.ss):
+;; a new collection of x's class, each element through quoted
+(define (jutil-rebuild x quoted)
+  (let ((class (jutil-rebuild-class x)) (items (map quoted (jutil-rebuild-items x))))
+    (if (eq? (jutil-coll-kind x) 'map)
+        (apply jolt-java-map-fill! (host-new class) items)
+        (host-new class (apply jolt-vector items)))))
+
 ;; ---- reduce-kv ----------------------------------------------------------------
 ;; IKVReduce is extended to java.util.Map: (reduce-kv f init a-HashMap) walks its
 ;; entries (seq.ss consults this hook before refusing the value).

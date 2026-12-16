@@ -123,11 +123,17 @@
          (unless (and (jolt-array? dst)
                       (na-ref-kind? (jolt-array-kind dst)))
            (jolt-cast-throw dst "[Ljava.lang.Object;"))
-         (let ((cap (ja-len dst)))
+         ;; an element the array's class cannot hold is ArrayStoreException
+         (let ((cap (ja-len dst)) (kind (jolt-array-kind dst)))
+           (when (string? kind)
+             (for-each (lambda (x)
+                         (unless (na-ref-storable? kind x)
+                           (throw-jvm 'ArrayStoreException (jolt-class-name x))))
+                       elems))
            (if (fx<? cap n)
                ;; toArray(T[]) answers an array of the argument's own runtime
                ;; type, so a too-small String[] is replaced by a String[].
-               (make-jolt-array (list->vector elems) (jolt-array-kind dst))
+               (make-jolt-array (list->vector elems) kind)
                (begin
                  (let fill ((i 0) (es elems))
                    (unless (null? es)

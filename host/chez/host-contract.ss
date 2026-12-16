@@ -1184,6 +1184,12 @@
                   jolt-nil))
             jolt-nil))
       jolt-nil))
+;; A java.util collection in a form, embedded by eval or a macro, answers the
+;; class whose constructor rebuilds it (java/jutil-colls.ss); anything else nil.
+(define (hc-java-coll-value-class x) (or (jutil-rebuild-class x) jolt-nil))
+(define (hc-java-coll-value-map? x) (eq? (jutil-coll-kind x) 'map))
+;; Its elements in iteration order, a map's as key, value, key, value.
+(define (hc-java-coll-value-items x) (apply jolt-vector (jutil-rebuild-items x)))
 ;; The field values of a deftype instance, in declaration order, as a vector.
 (define (hc-deftype-value-fields x)
   (let ((n (jrdesc-nfields (jrec-desc x))))
@@ -1681,6 +1687,9 @@
   (def-var! "jolt.host" "record-value-tag" hc-record-value-tag)
   (def-var! "jolt.host" "deftype-value-tag" hc-deftype-value-tag)
   (def-var! "jolt.host" "deftype-value-fields" hc-deftype-value-fields)
+  (def-var! "jolt.host" "java-coll-value-class" hc-java-coll-value-class)
+  (def-var! "jolt.host" "java-coll-value-map?" hc-java-coll-value-map?)
+  (def-var! "jolt.host" "java-coll-value-items" hc-java-coll-value-items)
   (def-var! "jolt.host" "record-ctor-key" hc-record-ctor-key)
   (def-var! "jolt.host" "deftype-ctor-class" hc-deftype-ctor-class)
   (def-var! "jolt.host" "record-field-kw?" hc-record-field-kw?)

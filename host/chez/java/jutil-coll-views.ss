@@ -796,7 +796,7 @@
     "java.util.AbstractList$RandomAccessSpliterator" "java.util.concurrent.ConcurrentLinkedQueue$CLQSpliterator"
     "java.util.concurrent.ConcurrentLinkedDeque$CLDSpliterator" "java.util.concurrent.ConcurrentSkipListMap$KeySpliterator"
     "java.util.concurrent.ConcurrentSkipListMap$ValueSpliterator" "java.util.concurrent.ConcurrentSkipListMap$EntrySpliterator"
-    "java.util.PriorityQueue$PriorityQueueSpliterator" "java.util.Vector$VectorSpliterator" "clojure.lang.PersistentVector$3"
+    "java.util.PriorityQueue$PriorityQueueSpliterator" "java.util.concurrent.PriorityBlockingQueue$PBQSpliterator" "java.util.Vector$VectorSpliterator" "clojure.lang.PersistentVector$3"
     "java.util.ArrayList$SubList$2" "java.util.Spliterators$EmptySpliterator$OfRef"
     "java.util.concurrent.ConcurrentHashMap$KeySpliterator" "java.util.concurrent.ConcurrentHashMap$ValueSpliterator"
     "java.util.concurrent.ConcurrentHashMap$EntrySpliterator"

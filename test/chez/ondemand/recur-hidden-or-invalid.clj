@@ -9,12 +9,13 @@
     (if (< i n) (let [^long x (* i i)] (again (inc i) (conj acc x))) acc)))
 (println (sum-down 10 0) (squares 5))
 
-;; A recur in a catch has no target. It is an error, never a recur onto the
-;; fn the punted catch body is compiled in (which looped forever).
+;; A recur in a catch has no target. It is the compiler's tail-position error,
+;; never a recur onto the fn the punted catch body is compiled in (which looped
+;; forever) nor a complaint about that fn's argument count.
 (println
   (try (eval '(do (defn retry [i]
                     (try (if (< i 3) (throw (Exception. "x")) i)
                          (catch Exception e (recur (inc i)))))
                   (retry 0)))
        :no-error
-       (catch Throwable _ :error)))
+       (catch Throwable t (or (ex-message (or (ex-cause t) t)) :error))))

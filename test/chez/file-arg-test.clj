@@ -120,6 +120,19 @@
 (check "a UNC libdir is left alone"
        (native-build-path "C:/proj" "\\\\srv\\share\\lib") "\\\\srv\\share\\lib")
 
+;; --dynamic links no archive, so an :optional entry has no static spec to
+;; probe; asking anyway failed the build with "Don't know how to create ISeq
+;; from: java.lang.Boolean" (#2224). Its library stays an optional load.
+(def encode-natives @#'jolt.main.natives/encode-natives)
+(doseq [[label static] [["with no :static" nil]
+                        ["with a :static" {:archive "native/libdemo.a"}]]]
+  (check (str "an optional native " label " encodes under --dynamic")
+         (let [libs ["demo-optional"]
+               spec (cond-> {:name "demo" :optional true :linux libs :darwin libs :windows libs}
+                      static (assoc :static {:linux static :darwin static :windows static}))]
+           (mapv #(vec (take 2 %)) (encode-natives [spec] true "/proj" nil nil)))
+         [["opt" "demo-optional"]]))
+
 (if (seq @failures)
   (do (println "FILE-ARG FAILURES:")
       (doseq [f @failures] (println " " f))
