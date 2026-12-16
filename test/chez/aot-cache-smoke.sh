@@ -12,10 +12,6 @@
 #   3 — bypass semantics                (:reload, install-owned never cached)
 #   4 — performance gate                (cold vs warm wall-clock)
 
-# A miss publishes on the FIRST run here: what this checks is the artifact a
-# miss writes and the hit that follows it (loader.ss aot-two-stage? defers
-# publishing to a namespace's second miss).
-export JOLT_AOT_TWO_STAGE=0
 set -e
 
 pass=0
@@ -24,9 +20,6 @@ root="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
 cd "$root"
 
 jolt="bin/jolt"
-# A miss runs on Tier-0 and tees the compiled path's Scheme into the artifact,
-# so cases (a)-(ak) see the same cold->warm behavior; Phase 9 below covers the
-# Tier-0 edge cases.
 cache="$(mktemp -d)"
 tmp="$(mktemp -d)"
 mkdir -p "$tmp/src/mylib"
@@ -239,12 +232,6 @@ fi
 # whatever Chez happens to be on PATH, independent of the one the rest of this
 # gate actually built with.
 chez_bin="${JOLT_CHEZ:-$(command -v chez || command -v scheme || command -v chezscheme)}"
-# Recompile a cached .scm into a .so the way the AOT worker does: compile-file
-# inside the runtime that wrote it, since the emitted text uses its macros (a
-# bare chez cannot expand them).
-recompile_scm() {  # SCM SO
-  "$jolt" -e "(jolt.host/scheme-eval-string \"(compile-file \\\"$1\\\" \\\"$2\\\")\")" >/dev/null 2>&1
-}
 n_i="(not cached)"
 if [ -n "$chez_bin" ]; then
   cache_i="$(mktemp -d)"
@@ -413,26 +400,17 @@ cat > "$o/src/olib/top.clj" <<'CLJ'
 CLJ
 cache_o="$(mktemp -d)"
 run_o() {
-  JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$cache_o" JOLT_QUIET=1 "$jolt" -e "
+  JOLT_DEBUG=1 JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$cache_o" JOLT_QUIET=1 "$jolt" -e "
     (require 'jolt.deps) (jolt.deps/add-deps {:deps {'olib/olib {:local/root \"$o\"}}})
     (require 'olib.top) (println (olib.top/probe))" 2>>"$errlog" | tail -1
 }
 o_cold="$(run_o)"
 o_warm="$(run_o)"
-o_scm="$(find "$cache_o" -name 'olib.top-*.scm' | head -1)"
-# Each in-ns reference followed by the namespace symbol it interns. Matched
-# through a window rather than adjacently, because the two are no longer
-# neighbours in the emitted text: a top-level var reference now resolves through
-# a per-form cache cell (jolt-g3u), so `in-ns` and its argument are separated by
-# the cell's (or … (set! …)) . The window is what this check actually wants —
-# which namespaces the artifact interns — independent of how a var ref is spelled.
-o_defines="$(grep -o 'in-ns.\{0,200\}' "$o_scm" 2>/dev/null \
-             | sed -n 's/.*jolt-symbol #f "\([^"]*\)".*/\1/p' | sort -u | tr '\n' ' ' | sed 's/ $//')"
-rm -rf "$cache_o"
-if [ "$o_cold" = ":overridden" ] && [ "$o_warm" = ":overridden" ] && [ "$o_defines" = "olib.top" ]; then
-  echo "PASS: (o) artifact defines only olib.top; override survives the hit"; pass=$((pass+1)); : > "$errlog"
+if [ "$o_cold" = ":overridden" ] && [ "$o_warm" = ":overridden" ] \
+   && grep -q 'hit olib.top' "$errlog" && ! grep -q 'recompiling' "$errlog"; then
+  echo "PASS: (o) override survives a hit on olib.top"; pass=$((pass+1)); : > "$errlog"
 else
-  echo "FAIL: (o) cold='$o_cold' warm='$o_warm' (both want :overridden), artifact defines '$o_defines' (want 'olib.top')"
+  echo "FAIL: (o) cold='$o_cold' warm='$o_warm' (expected :overridden on miss and hit)"
   fails=$((fails+1)); show_stderr
 fi
 
@@ -635,15 +613,23 @@ else
 fi
 
 # --- (u) a fasl cut at a form boundary is detected, not served ----------------
-# `load` of a .so truncated exactly at a compiled-form boundary SUCCEEDS — a
-# Chez fasl is a sequence of objects — so the raise-based guard in (j) never
-# fires and a partial namespace would be served on every run while a plain
-# source load works. Every published .scm ends with a completion marker the
-# loader checks after a hit-load. Simulate the partial artifact by stripping
-# the marker from the cached .scm, recompiling that in the runtime, and
-# planting the result as the .so.
+# A valid prefix of a fasl can execute without raising. Recovery must
+# detect the truncation before even the first initializer runs.
+# After the 12-byte cache header, each compile-to-port chunk starts with
+# a fasl header. Drop the last chunk, leaving a valid prefix.
+cut_marker() {
+  perl -e '
+    open my $file, "+<:raw", $ARGV[0] or die "$ARGV[0]: $!";
+    local $/;
+    my $data = <$file>;
+    die "missing cache header\n" unless $data =~ /^JOLT/;
+    my $end = rindex($data, substr($data, 12, 12));
+    die "missing final fasl chunk\n" unless $end > 12;
+    truncate $file, $end or die "truncate: $!";
+  ' "$1"
+}
 u="$tmp/u"; mkdir -p "$u/src/ulib"
-printf '(ns ulib.core)\n(defn answer [] 42)\n' > "$u/src/ulib/core.clj"
+printf '(ns ulib.core)\n(println :ulib-init)\n(defn answer [] 42)\n' > "$u/src/ulib/core.clj"
 cache_u="$(mktemp -d)"
 urun() {
   JOLT_DEBUG="${UDEBUG:-}" JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$cache_u" JOLT_QUIET=1 "$jolt" -e "
@@ -651,23 +637,20 @@ urun() {
     (require 'ulib.core) (println (ulib.core/answer))" 2>&1
 }
 urun >/dev/null 2>&1                                     # cold: populate
-u_scm="$(find "$cache_u" -name 'ulib.core-*.scm' | head -1)"
-u_so="${u_scm%.scm}.so"
-u_marked="$(tail -1 "$u_scm" | grep -c 'aot-mark-complete!')"
-u_warm="$(UDEBUG=1 urun)"                                # warm: real hit
-grep -v 'aot-mark-complete!' "$u_scm" > "$u_scm.cut"
-recompile_scm "$u_scm.cut" "$u_so"
+u_so="$(find "$cache_u" -name 'ulib.core-*.so' | head -1)"
+u_warm="$(UDEBUG=1 urun)"
+cut_marker "$u_so"
 u_cut="$(UDEBUG=1 urun)"                                 # partial artifact planted
 u_heal="$(UDEBUG=1 urun)"                                # must be a clean hit again
-if [ "$u_marked" = "1" ] \
-   && echo "$u_warm" | grep -q '^42$' && echo "$u_warm" | grep -q 'hit ulib.core' \
+if echo "$u_warm" | grep -q '^42$' && echo "$u_warm" | grep -q 'hit ulib.core' \
    && ! echo "$u_warm" | grep -q 'incomplete cache' \
+   && [ "$(echo "$u_cut" | grep -c '^:ulib-init$')" = 1 ] \
    && echo "$u_cut" | grep -q '^42$' && echo "$u_cut" | grep -q 'incomplete cache for ulib.core' \
    && echo "$u_heal" | grep -q '^42$' && echo "$u_heal" | grep -q 'hit ulib.core' \
    && ! echo "$u_heal" | grep -q 'incomplete cache'; then
-  echo "PASS: (u) form-boundary-truncated fasl detected, recompiled, healed"; pass=$((pass+1)); : > "$errlog"
+  echo "PASS: (u) truncated fasl healed before any initializer ran twice"; pass=$((pass+1)); : > "$errlog"
 else
-  echo "FAIL: (u) marker=$u_marked warm-hit=$(echo "$u_warm" | grep -c 'hit ulib.core') cut-detected=$(echo "$u_cut" | grep -c 'incomplete cache') cut-out=$(echo "$u_cut" | tail -1) heal-hit=$(echo "$u_heal" | grep -c 'hit ulib.core')"; fails=$((fails+1)); show_stderr
+  echo "FAIL: (u) warm-hit=$(echo "$u_warm" | grep -c 'hit ulib.core') cut-detected=$(echo "$u_cut" | grep -c 'incomplete cache') cut-out=$(echo "$u_cut" | tail -1) heal-hit=$(echo "$u_heal" | grep -c 'hit ulib.core')"; fails=$((fails+1)); show_stderr
 fi
 rm -rf "$cache_u"
 
@@ -692,10 +675,8 @@ CLJ
 # resolves only because the require evaluated in an earlier form. The || true
 # matters under set -e — a raising jolt otherwise kills the whole script before
 # the FAIL branch can say which case died.
-# In-process compile: the warm run checks for a hit, which a background worker
-# still compiling on a loaded machine would miss.
 vrun() {
-  JOLT_DEBUG=1 JOLT_AOT_CACHE=1 JOLT_AOT_ASYNC=0 JOLT_CACHE_DIR="$cache_v" JOLT_QUIET=1 "$jolt" -e "
+  JOLT_DEBUG=1 JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$cache_v" JOLT_QUIET=1 "$jolt" -e "
     (require 'jolt.deps) (jolt.deps/add-deps {:deps {'vlib/vlib {:local/root \"$v\"}}})
     (def b0 *warn-on-reflection*)
     (require 'vlib.core)
@@ -716,6 +697,96 @@ else
   echo "FAIL: (v) warm run: hit=$(echo "$v_warm" | grep -c 'hit vlib.core') corrupt=$(echo "$v_warm" | grep -c 'corrupt cache for vlib.core') out=$(echo "$v_warm" | grep -c '^42$') cold-leak=$(echo "$v_cold" | grep -c ':leak false') warm-leak=$(echo "$v_warm" | grep -c ':leak false')"; fails=$((fails+1)); show_stderr
 fi
 rm -rf "$cache_v"
+
+# The requiring file's compiler flags determine the generated code. A hit
+# must respect each inherited setting, even after a different one was cached.
+mkdir -p "$v/flags"
+cat > "$v/src/vlib/flags.clj" <<'CLJ'
+(ns vlib.flags)
+(println :initializing)
+(when (= "throw" (first *command-line-args*))
+  (throw (ex-info "init failed" {})))
+(when (= "bounds" (first *command-line-args*)) (subs "a" 11))
+(defn checked [] (try (assert false) :disabled (catch Throwable _ :enabled)))
+(defn add [x] (+ x 1))
+CLJ
+cat > "$v/check.clj" <<'CLJ'
+(set! *assert* (not= "off" (first *command-line-args*)))
+(set! *unchecked-math* (= "wrap" (first *command-line-args*)))
+(require 'vlib.flags)
+(println (vlib.flags/checked) (vlib.flags/add Long/MAX_VALUE))
+CLJ
+flags_run() {
+  JOLT_DEBUG=1 JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$v/flags" JOLT_QUIET=1 \
+    "$jolt" -Sdeps "{:paths [\"$v/src\"]}" run "$v/check.clj" "$1" 2>&1
+}
+off="$(flags_run off)"
+wrap="$(flags_run wrap)"
+normal="$(flags_run normal)"
+again="$(flags_run off)"
+if echo "$off" | grep -q '^:disabled 9223372036854775808N$' \
+   && echo "$wrap" | grep -q '^:enabled -9223372036854775808$' \
+   && echo "$normal" | grep -q '^:enabled 9223372036854775808N$' \
+   && echo "$again" | grep -q 'hit vlib.flags' \
+   && echo "$again" | grep -q '^:disabled 9223372036854775808N$'; then
+  echo "PASS: (v2) inherited assertion and arithmetic settings select distinct artifacts"
+  pass=$((pass+1))
+else
+  echo "FAIL: (v2) off=$off wrap=$wrap normal=$normal again=$again"
+  fails=$((fails+1))
+fi
+
+# A program failure on a hit must leave the artifact intact. Retrying the
+# source would run every earlier effect twice.
+status=0
+failure="$(flags_run throw)" || status=$?
+native_status=0
+native_failure="$(flags_run bounds)" || native_status=$?
+after="$(flags_run normal)"
+if [ "$status" -ne 0 ] && echo "$failure" | grep -q 'hit vlib.flags' \
+   && echo "$failure" | grep -q 'init failed' \
+   && echo "$failure" | grep -q 'flags.clj:3:1' \
+   && [ "$(echo "$failure" | grep -c '^:initializing$')" = 1 ] \
+   && [ "$native_status" -ne 0 ] && echo "$native_failure" | grep -q 'StringIndexOutOfBoundsException' \
+   && [ "$(echo "$native_failure" | grep -c '^:initializing$')" = 1 ] \
+   && echo "$after" | grep -q 'hit vlib.flags'; then
+  echo "PASS: (v3) a throwing initializer runs once and preserves the cache"
+  pass=$((pass+1))
+else
+  echo "FAIL: (v3) status=$status failure=$failure native=$native_failure after=$after"
+  fails=$((fails+1))
+fi
+
+# A require under new bindings still has to notice transitive macro edits.
+# The outer consumer exercises propagation through an ordinary require.
+cat > "$v/src/vlib/middle.clj" <<'CLJ'
+(ns vlib.middle (:require [vlib.deep :as d]))
+(defmacro result [] (d/number))
+CLJ
+cat > "$v/src/vlib/outer.clj" <<'CLJ'
+(ns vlib.outer)
+(set! *assert* false)
+(require '[vlib.middle :as m])
+(defmacro result [] (m/result))
+CLJ
+cat > "$v/src/vlib/app.clj" <<'CLJ'
+(ns vlib.app (:require [vlib.outer :as o]))
+(defn -main [] (println (o/result)))
+CLJ
+flags_graph() {
+  echo "(ns vlib.deep) (defmacro number [] $1)" > "$v/src/vlib/deep.clj"
+  JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$v/flags" JOLT_QUIET=1 \
+    "$jolt" -Sdeps "{:paths [\"$v/src\"]}" run -m vlib.app 2>>"$errlog"
+}
+first_graph="$(flags_graph 1)"
+edited_graph="$(flags_graph 2)"
+if [ "$first_graph" = 1 ] && [ "$edited_graph" = 2 ]; then
+  echo "PASS: (v4) transitive edits cross compiler bindings"
+  pass=$((pass+1))
+else
+  echo "FAIL: (v4) expected 1 then 2, got $first_graph then $edited_graph"
+  fails=$((fails+1)); show_stderr
+fi
 
 # (w) A live VALUE a macro put in its expansion has to survive the fasl. jolt
 # rebuilds one as CODE rather than stashing it in a process-local table
@@ -829,84 +900,6 @@ else
 fi
 rm -rf "$cache_s" "$slib"
 
-# --- Phase 7: async fasl compilation ------------------------------------------
-# A miss's fasl compiles in a background worker of the running binary; the run
-# itself must not wait. On by default, and JOLT_AOT_ASYNC=0 must put the compile
-# back in the run (the fasl is there when it exits). Needs a built jolt — source
-# mode's bin/jolt would spawn a plain Chez — so it skips without
-# target/release/jolt, like (k).
-async_bin="target/release/jolt"
-if [ ! -x "$async_bin" ]; then
-  echo "SKIP: (z) async worker needs $async_bin (make testbin)"
-else
-  alib="$(mktemp -d)"; mkdir -p "$alib/src/alib"; printf '{:paths ["src"]}\n' > "$alib/deps.edn"
-  printf '(ns alib.core)\n(defn val [] 7)\n' > "$alib/src/alib/core.clj"
-  zprog="(require 'jolt.deps) (jolt.deps/add-deps {:deps {'alib/alib {:local/root \"$alib\"}}}) (require 'alib.core) (println (alib.core/val))"
-  zrun() {  # $1: cache dir; worker on (the default)
-    env -u JOLT_AOT_ASYNC JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$1" JOLT_QUIET=1 JOLT_DEBUG=1 \
-      "$async_bin" -e "$zprog" 2>&1
-  }
-  zrun_off() {  # $1: cache dir; in-process compile
-    env -u JOLT_AOT_ASYNC JOLT_AOT_ASYNC=0 JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$1" JOLT_QUIET=1 JOLT_DEBUG=1 \
-      "$async_bin" -e "$zprog" 2>&1
-  }
-  cache_z="$(mktemp -d)"
-  z_cold="$(zrun "$cache_z" || true)"
-  # the worker is a separate process: wait for its artifact, then prove it is
-  # served. A crashed or mis-dispatched worker never writes one.
-  i=0
-  while [ "$i" -lt 40 ]; do
-    [ "$(find "$cache_z" -name '*.so' | wc -l | tr -d ' ')" -ge 1 ] && break
-    sleep 0.25; i=$((i+1))
-  done
-  z_so="$(find "$cache_z" -name '*.so' | wc -l | tr -d ' ')"
-  z_warm="$(zrun "$cache_z" || true)"
-  if echo "$z_cold" | grep -q '^7$' \
-     && echo "$z_cold" | grep -q 'queued alib.core' \
-     && [ "$z_so" -ge 1 ] \
-     && echo "$z_warm" | grep -q '^7$' \
-     && echo "$z_warm" | grep -q 'hit alib.core'; then
-    echo "PASS: (z) a default-run miss queued to a worker, later runs hit its fasl"; pass=$((pass+1)); : > "$errlog"
-  else
-    echo "FAIL: (z) cold=$(echo "$z_cold" | tail -1) queued=$(echo "$z_cold" | grep -c 'queued alib.core') so=$z_so warm=$(echo "$z_warm" | tail -1) hit=$(echo "$z_warm" | grep -c 'hit alib.core')"
-    fails=$((fails+1)); show_stderr
-  fi
-  cache_z2="$(mktemp -d)"
-  z_off="$(zrun_off "$cache_z2" || true)"
-  z_off_so="$(find "$cache_z2" -name '*.so' | wc -l | tr -d ' ')"
-  if echo "$z_off" | grep -q '^7$' \
-     && ! echo "$z_off" | grep -q 'queued' \
-     && [ "$z_off_so" -ge 1 ]; then
-    echo "PASS: (z2) JOLT_AOT_ASYNC=0 compiles in-process and leaves the fasl"; pass=$((pass+1)); : > "$errlog"
-  else
-    echo "FAIL: (z2) out=$(echo "$z_off" | tail -1) queued=$(echo "$z_off" | grep -c 'queued') so=$z_off_so"
-    fails=$((fails+1)); show_stderr
-  fi
-  # A long-running program that misses again after the worker has gone idle:
-  # the worker must still be there to take the job (it does not idle out while
-  # its parent lives), and it removes its manifest once the parent is gone.
-  printf '(ns alib.late)\n(defn val [] 8)\n' > "$alib/src/alib/late.clj"
-  cache_z3="$(mktemp -d)"
-  env -u JOLT_AOT_ASYNC JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$cache_z3" JOLT_QUIET=1 "$async_bin" -e "
-    (require 'jolt.deps) (jolt.deps/add-deps {:deps {'alib/alib {:local/root \"$alib\"}}})
-    (require 'alib.core) (Thread/sleep 12000) (require 'alib.late)" >/dev/null 2>&1 || true
-  i=0
-  while [ "$i" -lt 60 ]; do
-    [ "$(find "$cache_z3" -name 'alib.late-*.so' | wc -l | tr -d ' ')" -ge 1 ] \
-      && [ "$(find "$cache_z3" -name 'aot-jobs-*.edn' | wc -l | tr -d ' ')" -eq 0 ] && break
-    sleep 0.25; i=$((i+1))
-  done
-  z3_so="$(find "$cache_z3" -name 'alib.late-*.so' | wc -l | tr -d ' ')"
-  z3_mf="$(find "$cache_z3" -name 'aot-jobs-*.edn' | wc -l | tr -d ' ')"
-  if [ "$z3_so" -ge 1 ] && [ "$z3_mf" -eq 0 ]; then
-    echo "PASS: (z3) a miss after the worker idled still compiles; the manifest is removed"; pass=$((pass+1)); : > "$errlog"
-  else
-    echo "FAIL: (z3) late fasl=$z3_so manifests-left=$z3_mf log=$(cat "$cache_z3"/*/*/aot-jobs-*.log 2>/dev/null | head -3)"
-    fails=$((fails+1)); show_stderr
-  fi
-  rm -rf "$cache_z" "$cache_z2" "$cache_z3" "$alib"
-fi
-
 # --- (aa) a warm run reads and hashes each source once (#1161) ---------------
 # A dependency's own key is computed while its consumer folds the dep digest, and
 # again when the dependency itself loads. The second has to come from the first:
@@ -919,7 +912,7 @@ JOLT_PWD="$aa" JOLT_QUIET=1 "$jolt" run "$root/tools/mkjar.clj" "$aa/exp.jar" \
   "exp/dep.clj=$aa/src/exp/dep.clj" "exp/top.clj=$aa/src/exp/top.clj" >/dev/null 2>&1 || true
 cache_aa="$(mktemp -d)"
 aarun() {
-  JOLT_DEBUG=1 JOLT_AOT_CACHE=1 JOLT_AOT_ASYNC=0 JOLT_CACHE_DIR="$cache_aa" JOLT_QUIET=1 "$jolt" -e "
+  JOLT_DEBUG=1 JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$cache_aa" JOLT_QUIET=1 "$jolt" -e "
     (require 'jolt.deps) (jolt.deps/add-deps {:deps {'exp/exp {:local/root \"$1\"}}})
     (require 'exp.top) (println (exp.top/answer))" 2>&1
 }
@@ -982,7 +975,7 @@ for v in 1.0.0 1.1.0-SNAPSHOT; do
 done
 cache_ad="$(mktemp -d)"
 adrun() {
-  JOLT_MAVEN_REPOSITORY="$ad_m2" JOLT_DEBUG=1 JOLT_AOT_CACHE=1 JOLT_AOT_ASYNC=0 JOLT_CACHE_DIR="$cache_ad" JOLT_QUIET=1 "$jolt" -e "
+  JOLT_MAVEN_REPOSITORY="$ad_m2" JOLT_DEBUG=1 JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$cache_ad" JOLT_QUIET=1 "$jolt" -e "
     (require 'jolt.deps) (jolt.deps/add-deps {:deps {'exp/exp {:mvn/version \"$1\"}}})
     (require 'exp.top) (println (exp.top/answer))" 2>&1
 }
@@ -1019,7 +1012,7 @@ rm -rf "$cache_ad" "$ad_m2"
 ab="$tmp/ab"; mkdir -p "$ab/src/rl"
 printf '(ns rl.core)\n(defn v [] 11)\n' > "$ab/src/rl/core.clj"
 cache_ab="$(mktemp -d)"
-ab_out="$(JOLT_AOT_CACHE=1 JOLT_AOT_ASYNC=0 JOLT_CACHE_DIR="$cache_ab" JOLT_QUIET=1 "$jolt" -e "
+ab_out="$(JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$cache_ab" JOLT_QUIET=1 "$jolt" -e "
   (require 'jolt.deps) (jolt.deps/add-deps {:deps {'rl/rl {:local/root \"$ab\"}}})
   (require 'rl.core) (println (rl.core/v))
   (spit \"$ab/src/rl/core.clj\" \"(ns rl.core)\\n(defn v [] 22)\\n\")
@@ -1045,7 +1038,7 @@ printf '(ns rd.readers (:require [rd.util :as u]))\n(defn read-tag [x] (u/label 
 printf '(ns rd.plain)\n(defn v [] 7)\n' > "$ac/src/rd/plain.clj"
 cache_ac="$(mktemp -d)"
 acrun() {
-  JOLT_DEBUG=1 JOLT_AOT_CACHE=1 JOLT_AOT_ASYNC=0 JOLT_CACHE_DIR="$cache_ac" JOLT_QUIET=1 "$jolt" -e "
+  JOLT_DEBUG=1 JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$cache_ac" JOLT_QUIET=1 "$jolt" -e "
     (require 'jolt.deps) (jolt.deps/add-deps {:deps {'rd/rd {:local/root \"$ac\"}}})
     (require 'rd.plain) (println (rd.plain/v))" 2>&1
 }
@@ -1077,7 +1070,7 @@ for ac2_order in a z; do
   printf '(ns rn.plain)\n(defn v [] 7)\n' > "$ac2/src/rn/plain.clj"
   cache_ac2="$(mktemp -d)"
   ac2run() {
-    JOLT_DEBUG=1 JOLT_AOT_CACHE=1 JOLT_AOT_ASYNC=0 JOLT_CACHE_DIR="$cache_ac2" JOLT_QUIET=1 "$jolt" -e "
+    JOLT_DEBUG=1 JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$cache_ac2" JOLT_QUIET=1 "$jolt" -e "
       (require 'jolt.deps) (jolt.deps/add-deps {:deps {'rn/rn {:local/root \"$ac2\"}}})
       (require 'rn.plain) (println (rn.plain/v))" 2>&1
   }
@@ -1105,7 +1098,7 @@ printf '(ns shadow-ns)\n\n(defn f []\n  (get {:a 1} :a))\n\n(defn get\n  [url op
 for ae_mode in truncate unmark; do
   cache_ae="$(mktemp -d)"
   aerun() {
-    JOLT_AOT_CACHE=1 JOLT_AOT_ASYNC=0 JOLT_CACHE_DIR="$cache_ae" JOLT_QUIET=1 "$jolt" -e "
+    JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$cache_ae" JOLT_QUIET=1 "$jolt" -e "
       (require 'jolt.deps) (jolt.deps/add-deps {:deps {'ae/ae {:local/root \"$ae\"}}})
       (require 'shadow-ns) (println (shadow-ns/f))" 2>>"$errlog" | tail -1
   }
@@ -1116,9 +1109,7 @@ for ae_mode in truncate unmark; do
     ae_size="$(wc -c < "$ae_so" | tr -d ' ')"
     head -c $((ae_size - 16)) "$ae_so" > "$ae_so.t" && mv "$ae_so.t" "$ae_so" && ae_damaged=1
   elif [ "$ae_mode" = unmark ] && [ -n "$ae_so" ]; then
-    ae_scm="${ae_so%.so}.scm"
-    grep -v 'aot-mark-complete!' "$ae_scm" > "$ae_scm.cut"
-    recompile_scm "$ae_scm.cut" "$ae_so" && ae_damaged=1
+    cut_marker "$ae_so" && ae_damaged=1
   fi
   ae_recover="$(aerun)"
   ae_next="$(aerun)"
@@ -1148,7 +1139,7 @@ else
   roprog="(require 'jolt.deps) (jolt.deps/add-deps {:deps {'mylib/mylib {:local/root \"$ro/proj\"}}}) (require 'mylib.core) (println (mylib.core/answer))"
   rorun() {  # $1: cache dir. Prints the program's last line and its exit status.
     rc=0
-    o="$(JOLT_AOT_CACHE=1 JOLT_AOT_ASYNC=0 JOLT_CACHE_DIR="$1" JOLT_QUIET=1 JOLT_DEBUG=1 \
+    o="$(JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$1" JOLT_QUIET=1 JOLT_DEBUG=1 \
       "$ro_bin" -e "$roprog" 2>"$ro/err")" || rc=$?
     echo "$(echo "$o" | tail -1) $rc"
   }
@@ -1197,7 +1188,7 @@ rw="$(mktemp -d)"
 mkdir -p "$rw/src/mylib"
 printf '(ns mylib.core)\n(defn vals [] 7)\n(defn answer [] (vals))\n' > "$rw/src/mylib/core.clj"
 rwrun() {
-  JOLT_AOT_CACHE=1 JOLT_AOT_ASYNC=0 JOLT_CACHE_DIR="$rw/cache" JOLT_QUIET=1 "$jolt" -e "
+  JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$rw/cache" JOLT_QUIET=1 "$jolt" -e "
     (require 'jolt.deps)
     (jolt.deps/add-deps {:deps {'mylib/mylib {:local/root \"$rw\"}}})
     (require 'mylib.core)
@@ -1226,7 +1217,7 @@ re="$(mktemp -d)"
 mkdir -p "$re/src/mylib"
 printf '(ns mylib.core)\n(eval (quote (def keys 1)))\n(defmacro mk [] (eval (quote (def made 5))) nil)\n(mk)\n(defn answer [] 7)\n' > "$re/src/mylib/core.clj"
 rerun() {
-  JOLT_AOT_CACHE=1 JOLT_AOT_ASYNC=0 JOLT_CACHE_DIR="$re/cache" JOLT_QUIET=1 "$jolt" -e "
+  JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$re/cache" JOLT_QUIET=1 "$jolt" -e "
     (require 'jolt.deps)
     (jolt.deps/add-deps {:deps {'mylib/mylib {:local/root \"$re\"}}})
     (require 'mylib.core)
@@ -1259,7 +1250,7 @@ done
 printf 'b1' > "$aj/b/resources/twin.edn"
 printf 'c1' > "$aj/c/resources/twin.edn"
 ajrun() {
-  JOLT_AOT_CACHE=1 JOLT_AOT_ASYNC=0 JOLT_CACHE_DIR="$aj/cache" JOLT_QUIET=1 "$jolt" -e "
+  JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$aj/cache" JOLT_QUIET=1 "$jolt" -e "
     (require 'jolt.deps)
     (jolt.deps/add-deps {:deps {'twin/twin {:local/root \"$aj/$1\"}}})
     (require 'twin.core) (println twin.core/value)" 2>>"$errlog" | tail -1
@@ -1285,7 +1276,7 @@ echo '{:paths ["src"]}' > "$ak/lib/deps.edn"
 printf '(ns twin.core (:require [clojure.java.io :as io]))\n(defmacro baked [] (slurp (io/resource "twin.edn")))\n(def value (baked))\n' > "$ak/lib/src/twin/core.clj"
 for c in 1 2; do echo '{:paths ["."]}' > "$ak/cfg$c/deps.edn"; printf "c$c" > "$ak/cfg$c/twin.edn"; done
 akrun() {
-  JOLT_AOT_CACHE=1 JOLT_AOT_ASYNC=0 JOLT_CACHE_DIR="$ak/cache" JOLT_QUIET=1 "$jolt" -e "
+  JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$ak/cache" JOLT_QUIET=1 "$jolt" -e "
     (require 'jolt.deps)
     (jolt.deps/add-deps {:deps {'twin/cfg {:local/root \"$ak/cfg$1\"} 'twin/twin {:local/root \"$ak/lib\"}}})
     (require 'twin.core) (println twin.core/value)" 2>>"$errlog" | tail -1
@@ -1312,7 +1303,7 @@ printf '(ns allib.core)\n(defn v [] 1)\n' > "$al/src/allib/core.clj"
 printf '(ns alreg.core)\n(def hooks (atom []))\n(defn register! [f] (swap! hooks conj f))\n(defn fire! [] (doseq [f @hooks] (f)))\n' > "$al/src/alreg/core.clj"
 printf '(ns alapp.core (:require [alreg.core :as r] [allib.core]))\n(r/fire!)\n(defn helper [] (allib.core/v))\n(r/register! (fn [] (helper)))\n(defn run [] (helper))\n' > "$al/src/alapp/core.clj"
 alrun() {
-  JOLT_AOT_NARROW=1 JOLT_AOT_CACHE=1 JOLT_AOT_ASYNC=0 JOLT_CACHE_DIR="$al/cache" JOLT_QUIET=1 JOLT_DEBUG=1 "$jolt" -e "
+  JOLT_AOT_NARROW=1 JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$al/cache" JOLT_QUIET=1 JOLT_DEBUG=1 "$jolt" -e "
     (require 'jolt.deps) (jolt.deps/add-deps {:deps {'alapp/alapp {:local/root \"$al\"}}})
     (require 'alapp.core) (println :al (alapp.core/run))" 2>&1
 }
@@ -1333,10 +1324,7 @@ rm -rf "$al"
 # Phase 4 (cold-vs-warm speedup) lives in aot-cache-perf.sh — a timing
 # measurement doesn't belong in this deterministic correctness gate.
 
-# --- Phase 9: Tier-0 cache admission & edge cases -----------------------------
-# A miss runs its forms on Tier-0 while the
-# Scheme the compiled path would have run is teed into the artifact, so it
-# publishes on the run that missed and the next run hits:
+# --- Namespace cache admission and recovery -----------------------------------
 #   (t0-a) lifecycle + indistinguishability across uncached / miss / warm .so
 #          hit (results, var meta, protocol/record identity,
 #          load-order side effects = 1, error reports)
@@ -1345,16 +1333,16 @@ rm -rf "$al"
 #   (t0-d) source edited after a hit misses, republishes, then hits
 #   (t0-e) :reload and :reload-all bypass the cache and see edits
 #   (t0-f) concurrent processes racing on one miss all succeed, then hit
-#   (t0-g) namespace with FFI forms (permanently punting on Tier-0) caches & hits
-#   (t0-h) dependency narrowing survives Tier-0 misses: an inert body edit to a
+#   (t0-g) namespace with FFI forms caches & hits
+#   (t0-h) dependency narrowing survives cache misses: an inert body edit to a
 #          dep misses only the dep; a macro edit misses its consumer too
-#   (t0-i) a miss on a read-only cache runs on Tier-0 alone (no tee)
+#   (t0-i) a miss on a read-only cache skips publication
 t0_root="$(mktemp -d)"
 # t0_run DIR LIB PROG [env...]: one jolt run against DIR's cache with JOLT_DEBUG
 # so the [jolt.aot] hit/miss lines land in the output.
 t0_run() {
   _d="$1"; _lib="$2"; _prog="$3"; shift 3
-  env JOLT_AOT_CACHE=1 JOLT_AOT_ASYNC=0 JOLT_CACHE_DIR="$_d/cache" \
+  env JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$_d/cache" \
     JOLT_QUIET=1 JOLT_DEBUG=1 "$@" "$jolt" -e "
     (require 'jolt.deps) (jolt.deps/add-deps {:deps {'$_lib/$_lib {:local/root \"$_d\"}}})
     $_prog" 2>&1
@@ -1401,7 +1389,7 @@ if [ "$t0a_r1" = "$t0a_ref_t0" ] && [ "$t0a_r2" = "$t0a_ref_t0" ] \
    && [ "$t0a_r1_so" -ge 1 ] \
    && printf '%s\n' "$t0a_r1_all" | grep -q 'miss t0a.core' \
    && printf '%s\n' "$t0a_r2_all" | grep -q 'hit t0a.core'; then
-  echo "PASS: (t0-a) Tier-0 miss publishes; parity uncached == miss == warm (compiled) hit"; pass=$((pass+1)); : > "$errlog"
+  echo "PASS: (t0-a) first miss publishes; parity uncached == miss == warm (compiled) hit"; pass=$((pass+1)); : > "$errlog"
 else
   echo "FAIL: (t0-a) r1_so=$t0a_r1_so hit=$(printf '%s\n' "$t0a_r2_all" | grep -c 'hit t0a.core')"
   echo "  t0=$t0a_ref_t0"
@@ -1511,7 +1499,7 @@ else
   echo "FAIL: (t0-f) ok=$t0f_ok hit=$(printf '%s\n' "$t0f_hit" | grep -c 'hit t0f.core')"; fails=$((fails+1)); show_stderr
 fi
 
-# (t0-g) Namespace mixing Tier-0 forms and FFI forms (permanently punting)
+# (t0-g) Namespace mixing regular and FFI forms
 t0g="$t0_root/t0g"; mkdir -p "$t0g/src/t0g" "$t0g/cache"
 printf '{:paths ["src"]}\n' > "$t0g/deps.edn"
 cat > "$t0g/src/t0g/core.clj" <<'CLJ'
@@ -1525,13 +1513,13 @@ t0g_1_so="$(t0_count "$t0g" 't0g.core-*.so')"
 t0g_2="$(t0_run "$t0g" t0g "$t0g_prog")"
 if printf '%s\n' "$t0g_1" | grep -q '^42$' && printf '%s\n' "$t0g_1" | grep -q 'miss t0g.core' && [ "$t0g_1_so" -ge 1 ] \
    && printf '%s\n' "$t0g_2" | grep -q '^42$' && printf '%s\n' "$t0g_2" | grep -q 'hit t0g.core'; then
-  echo "PASS: (t0-g) namespace with FFI forms caches via Tier-0 + compiler punt and hits .so"; pass=$((pass+1)); : > "$errlog"
+  echo "PASS: (t0-g) namespace with FFI forms caches and hits .so"; pass=$((pass+1)); : > "$errlog"
 else
   echo "FAIL: (t0-g) r1_so=$t0g_1_so r2_hit=$(printf '%s\n' "$t0g_2" | grep -c 'hit t0g.core')"
   fails=$((fails+1)); show_stderr
 fi
 
-# (t0-h) Dependency narrowing survives Tier-0 misses. An inert dep's body edit
+# (t0-h) Dependency narrowing survives cache misses. An inert dep's body edit
 # (no macro/record/protocol, same var names) misses the dep alone; its
 # consumer keeps its key and hits. A dep that defines a macro is not inert,
 # so editing it misses the consumer as well.
@@ -1560,12 +1548,12 @@ if printf '%s\n' "$t0h_warm" | grep -q '^42$' && printf '%s\n' "$t0h_warm" | gre
    && printf '%s\n' "$t0h_macro" | grep -q 'miss t0h.top'; then
   echo "PASS: (t0-h) narrowing: inert dep edit misses the dep alone; macro dep edit misses its consumer"; pass=$((pass+1)); : > "$errlog"
 else
-  echo "FAIL: (t0-h) narrowing under Tier-0 misses"
+  echo "FAIL: (t0-h) narrowing under cache misses"
   printf '  inert:\n%s\n  inert2:\n%s\n  macro:\n%s\n' "$t0h_inert" "$t0h_inert2" "$t0h_macro" | grep -E 'hit|miss|^[0-9]|^  ' | sed 's/^/    /'
   fails=$((fails+1)); show_stderr
 fi
 
-# (t0-i) A miss on a read-only cache runs on Tier-0 alone
+# (t0-i) A miss on a read-only cache skips publication
 t0i="$t0_root/t0i"; mkdir -p "$t0i/src/t0i" "$t0i/cache"
 printf '{:paths ["src"]}\n' > "$t0i/deps.edn"
 printf '(ns t0i.core)\n(defn v [] 98)\n' > "$t0i/src/t0i/core.clj"
@@ -1582,7 +1570,7 @@ else
      && printf '%s\n' "$t0i_ro" | grep -q 'miss-readonly t0i.core' \
      && ! printf '%s\n' "$t0i_ro" | grep -q 'could not cache t0i.core' \
      && ! printf '%s\n' "$t0i_ro" | grep -q '\[jolt\.aot\] miss t0i\.core'; then
-    echo "PASS: (t0-i) read-only cache miss runs on Tier-0 alone (miss-readonly)"; pass=$((pass+1)); : > "$errlog"
+    echo "PASS: (t0-i) read-only cache miss skips publication (miss-readonly)"; pass=$((pass+1)); : > "$errlog"
   else
     echo "FAIL: (t0-i) ro_skip=$(printf '%s\n' "$t0i_ro" | grep -c 'miss-readonly t0i.core') could_not=$(printf '%s\n' "$t0i_ro" | grep -c 'could not cache')"
     printf '%s\n' "$t0i_ro" | tail -6 | sed 's/^/    /'

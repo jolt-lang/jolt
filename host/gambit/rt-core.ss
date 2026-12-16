@@ -738,8 +738,7 @@
       (let ((b (jolt-ns-epoch-box ns)))
         (jolt-with-mutex jolt-ns-epochs-mu (set-box! b (fx+ (unbox b) 1))))
       (jolt-resolve-epoch-bump!)))
-;; chez rt.ss's macro counter, which Tier-0 leaves out (jolt-resolve-epoch-in/names);
-;; Gambit has no Tier-0 and never moves it
+;; Mirror the Chez macro counter. Gambit never advances it.
 (define jolt-macro-epoch 0)
 (define (jolt-resolve-epoch-in/names ns)
   (if (string? ns)

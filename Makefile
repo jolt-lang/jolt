@@ -114,9 +114,9 @@ endif
 
 JOLT-TARGETS-NEEDING-DEPS := \
   aotcacheperf aotcachesmoke aotfingerprint asynctimer buildlibsmoke buildsmoke reprobuildsmoke profilebuildsmoke embeddedresources \
-  aotcachepathsmoke aotcachesourcepathsmoke aotcachestarfilesmoke aotcacheenvsmoke aottwostagesmoke compilepathsmoke contagion corpus cts dcerefs depssmoke depsunit devboot \
-  corpustraced unittraced unitcompiled readscaling vecscaling recwidth pipescaling chunkscaling printscaling pmoverhead complexity ioscaling hotscaling applyscaling zipmemory lazyscaling \
-  devbootsmoke devirt directlink linkedrace mintgate ffi fibers fiberspoll fieldjoin fieldnum fieldread flarr fnform emitstable formcache deferredfn tier0seam tier0 tier0census tier0parity ondemand expandpreempt poolshape coreproc grenadine sentinelthrow \
+  aotcachepathsmoke aotcachesourcepathsmoke aotcachestarfilesmoke aotcacheenvsmoke compilepathsmoke contagion corpus cts dcerefs depssmoke depsunit devboot \
+  corpustraced unittraced unituncached readscaling vecscaling recwidth pipescaling chunkscaling printscaling pmoverhead complexity ioscaling hotscaling applyscaling zipmemory lazyscaling \
+  devbootsmoke devirt directlink linkedrace mintgate ffi fibers fiberspoll fieldjoin fieldnum fieldread flarr fnform emitstable ondemand expandpreempt poolshape coreproc grenadine sentinelthrow \
   gateboot gatebootsmoke gosm hasheq httpsfetch infer inferscaling inline inline-body guardedinline specialize specializeratio irvalidate statlayout \
   jolt jolt-debug jolt-release joltsmoke lazyunits libconformance libperf mandelbrot-num mathfl mvnhttp defmetacells staticsite gcpolicy cleaner stacklimit lazyretain \
   deadhost recordshadow emittedheads mirrordrift mirrordrift-regen regexdfacheck regexdfacheck-regen regexdfa regexanchor regexanchorprims regexanchorcheck regexsyntax regexbacktrack \
@@ -177,14 +177,14 @@ install: build
 # naming the covered tree is written ONLY on a complete pass. `make gate-status`
 # answers "is this working tree gated?" — which is not something to remember.
 
-CI-GATES := submodules values flonumprint recordinline corpus corpustraced nsaudit unit unittraced unitcompiled documented grenadine clishim sentinelthrow mvnhttp readscaling gcpolicy cleaner stacklimit footprint lazyretain iridentity compilescaling nsscaling applyscaling lazyscaling vecscaling recwidth pipescaling chunkscaling printscaling pmoverhead complexity ioscaling hotscaling fastpathratio stdlibratio depssmoke taskssmoke scriptsmoke exitwait watchsmoke fifofallback completionssmoke depscpcache depsunit \
+CI-GATES := submodules values flonumprint recordinline corpus corpustraced nsaudit unit unittraced unituncached documented grenadine clishim sentinelthrow mvnhttp readscaling gcpolicy cleaner stacklimit footprint lazyretain iridentity compilescaling nsscaling applyscaling lazyscaling vecscaling recwidth pipescaling chunkscaling printscaling pmoverhead complexity ioscaling hotscaling fastpathratio stdlibratio depssmoke taskssmoke scriptsmoke exitwait watchsmoke fifofallback completionssmoke depscpcache depsunit \
   smoke tracesmoke errorreport errorkinds buildsmoke embeddedresources reprobuildsmoke profilebuildsmoke buildlibsmoke staticnativesmoke zlibregistersmoke sci scifunctional cts loaderconf loadercache ffi ffidupsym ffiloadfail continuations stdlibfasl lazyunits zlibunit depsnounzip zlibnativesmoke zipmemory noexecsmoke \
   transient sortedcoll rrbprop rrbscaling stateimage infer inferscaling wp devirt fieldread numwp fieldnum fieldjoin contagion \
   hasheq narrowhash instancemiss constinline \
   protoret accfix pic narrow directlink linkedrace mintgate directcall defmetacells staticsite arraymap hamt recfast recfold arraybacking largebytesgc largefxgc unitcontext numeric oparity arithsource loopsource faultcontext dirtycard inspectorsexpr rettype s64wrap toplevelinline mathfl flonumdisp flarr \
-  fnform deferredfn tier0seam tier0 tier0census tier0parity ondemand expandpreempt poolshape coreproc traceemit traceeval tracecompilecost degradedbacktrace \
+  fnform ondemand expandpreempt poolshape coreproc traceemit traceeval tracecompilecost degradedbacktrace \
   inline inline-body guardedinline specialize specializeratio dcerefs hostdce shakelocal manifestcheck readmecheck portcheck mirrordrift regexdfacheck regexdfa regexanchor regexanchorprims regexanchorcheck regexreplace regexsyntax regexbacktrack deadhost recordshadow emittedheads adaptercheck hostprops normalizecheck hostregistry loadtables hostarity hostnilprim enummodel comparablemodel imagecoverage lazyshims foreignhandles dispatchalloc hostsite regexmatcher winpath winplatform winparity statlayout lockcheck mmepochcheck parkcheck shelloutcheck errnocheck irvalidate seeddefs devbootsmoke \
-  gatebootsmoke aotcachesmoke aotworkersmoke formcacheworker aotcachepathsmoke aotcachesourcepathsmoke aotcachestarfilesmoke aotcacheenvsmoke aottwostagesmoke aotfingerprint vfaslceiling vfaslstrings vfaslbignums buildscaling buildnatives buildsegments compilepathsmoke makefilesmoke versionsmoke attributioncheck noticecheck \
+  gatebootsmoke aotcachesmoke aotcachepathsmoke aotcachesourcepathsmoke aotcachestarfilesmoke aotcacheenvsmoke aotfingerprint vfaslceiling vfaslstrings vfaslbignums buildscaling buildnatives buildsegments compilepathsmoke makefilesmoke versionsmoke attributioncheck noticecheck \
   systemstreams closedstdout stderrsplit filelock deleteonclose userdirpaths mimetypes utf8decode \
   certify gambitcheck gambitkernel gambitgencheck gambitseedcheck gambitboot gambiteval gambitunbound gambitvars gambitstatics gambittwins gambitprofile grenadinecheck fibers fiberspoll gosm asynctimer ticks interruptnest monitorescape windescape threadsafety maskedacquire ioerrno cas flow native nativesan nativebuild
 TEST-GATES := submodules selfhost ci
@@ -570,32 +570,26 @@ fibersresidue:
 	@$(CHEZ) --script bench/fibers/residue.ss
 	@$(CHEZ) --script bench/fibers/churn.ss
 
-# Corpus conformance vs JVM-sourced expecteds (allowlist + floor), run on
-# Tier-0 like every eval, with its punt census; corpustraced runs it traced
-# (JOLT_TRACE=1). Compiled-path parity on the corpus is tier0census's sample.
+# Corpus conformance vs JVM-sourced expecteds, with and without tracing.
 corpus:
 	@$(CHEZ) --script host/chez/run-corpus.ss
 
 corpustraced:
 	@JOLT_TRACE=1 $(CHEZ) --script host/chez/run-corpus.ss
 
-# Host-specific unit cases, on Tier-0 with its punt census. A private clean
-# cache, so every namespace a row requires misses and runs on Tier-0 with the
-# emit-only tee (a warm cache would only hit). unittraced: the same, traced.
-# unitcompiled runs the rows on the compiled back end instead (run-unit.ss
-# --compiled): the code a warm cache hit runs, which the Tier-0 run only emits.
+# Host-specific cases on fresh caches and with the cache disabled.
 unit:
 	@cache=$$(mktemp -d); rc=0; \
-	  JOLT_AOT_ASYNC=0 JOLT_CACHE_DIR="$$cache" $(CHEZ) --script host/chez/run-unit.ss || rc=$$?; \
+	  JOLT_CACHE_DIR="$$cache" $(CHEZ) --script host/chez/run-unit.ss || rc=$$?; \
 	  rm -rf "$$cache"; exit $$rc
 
 unittraced:
 	@cache=$$(mktemp -d); rc=0; \
-	  JOLT_TRACE=1 JOLT_AOT_ASYNC=0 JOLT_CACHE_DIR="$$cache" $(CHEZ) --script host/chez/run-unit.ss || rc=$$?; \
+	  JOLT_TRACE=1 JOLT_CACHE_DIR="$$cache" $(CHEZ) --script host/chez/run-unit.ss || rc=$$?; \
 	  rm -rf "$$cache"; exit $$rc
 
-unitcompiled:
-	@$(CHEZ) --script host/chez/run-unit.ss --compiled
+unituncached:
+	@JOLT_AOT_CACHE=0 $(CHEZ) --script host/chez/run-unit.ss
 
 # The jolt half of the known-divergences :documented gate: every entry's :check
 # must render exactly its recorded :jolt value, its :jvm and :jolt must differ,
@@ -680,18 +674,6 @@ seeddefs:
 # `jolt build` produces a working standalone binary.
 buildsmoke: testbin
 	@JOLT_BIN="$${JOLT_BIN:-target/release/jolt}" sh host/chez/build-smoke.sh
-
-# The AOT cache's worker removes everything it wrote once its run is gone: after
-# a cold run, after a ^C to the run's process group, and (swept by the next run)
-# after the worker itself was killed. Needs a built binary: source mode has no
-# worker to spawn.
-aotworkersmoke: testbin
-	@JOLT_BIN="$${JOLT_BIN:-target/release/jolt}" sh test/chez/aot-worker-cleanup-smoke.sh
-
-# The per-form compile cache's stores run in the AOT worker: two loads queue,
-# a new run then hits, traced and untraced. Needs a built binary.
-formcacheworker: testbin
-	@JOLT_BIN="$${JOLT_BIN:-target/release/jolt}" sh test/chez/form-cache-worker-smoke.sh
 
 embeddedresources: testbin
 	@JOLT_BIN="$${JOLT_BIN:-target/release/jolt}" sh host/chez/embedded-resource-smoke.sh
@@ -1180,11 +1162,11 @@ depsunit:
 clishim:
 	@JOLT_NO_USER_DEPS=1 bin/jolt run test/cli_shim_test.clj
 
-# Lexical sentinel-throw lowering: soundness, tier-up, trace frames, and linear
+# Lexical sentinel-throw lowering: soundness, trace frames, and linear
 # emitted code size under nesting. Offline.
 sentinelthrow:
-	@JOLT_NO_USER_DEPS=1 JOLT_TIERUP_THRESHOLD=1 bin/jolt run test/sentinel_throw_test.clj
-	@JOLT_NO_USER_DEPS=1 JOLT_TIERUP_THRESHOLD=1 JOLT_TRACE=1 bin/jolt run test/sentinel_throw_test.clj
+	@JOLT_NO_USER_DEPS=1 bin/jolt run test/sentinel_throw_test.clj
+	@JOLT_NO_USER_DEPS=1 JOLT_TRACE=1 bin/jolt run test/sentinel_throw_test.clj
 
 # Vendored Grenadine core plus Jolt's effective-POM adapter. Offline.
 grenadine:
@@ -1217,10 +1199,8 @@ joltsmoke:
 stdlibfasl: testbin
 	@sh host/chez/stdlib-fasl-smoke.sh
 
-# The seed's lazy units (#2196): the compiler's back half, which the binary
-# loads on its first compile, and pprint/clojure.repl/clojure.main, loaded on
-# first use. An eval-only run loads neither; tier-up, direct-linked eval, a
-# require, a qualified call and concurrent first uses all load them, once.
+# The compiler is booted. The prelude tools (#2196) still load on first
+# use through a require, qualified call or namespace inspection.
 lazyunits: testbin
 	@sh host/chez/lazy-units-smoke.sh
 
@@ -1503,10 +1483,6 @@ fieldread:
 emitstable:
 	@$(CHEZ) --script host/chez/run-emit-stable.ss
 
-# the per-form compile cache: hits, admission, forged entries, traced lines
-formcache:
-	@$(CHEZ) --script host/chez/run-form-cache.ss
-
 # Inline method body field-read gate: when the optimize pipeline re-infers
 # defrecord/deftype inline method bodies with the receiver typed, field reads
 # must emit jrec-field-at (bare index) instead of jolt-get.
@@ -1733,73 +1709,7 @@ mintgate:
 fnform:
 	@$(CHEZ) --script test/chez/fnform-test.ss
 
-# A top-level fn def compiled on its first call (#1820): which defs the back end
-# marks (jolt-deferrable-fn), that a marked def stays uncompiled until it is
-# called, and that nothing a caller can see differs — arity, apply over an
-# infinite seq, throws, identity, concurrent first calls.
-deferredfn:
-	@$(CHEZ) --script test/chez/deferred-fn-test.ss
-
-# Tier-0 Chez interpreter seam, its compiled-only switch, mandatory punt
-# predicates, and gate-boot + CLI routing.
-tier0seam:
-	@$(CHEZ) --script test/chez/tier0-seam-test.ss
-	@out=$$(JOLT_TRACE=0 bin/jolt -e '(require (quote jolt.scheme)) (println (+ 1 2) (jolt.scheme/eval-string "(let* ((s (jolt-tier0-stats)) (rs (cdr (assq (quote by-reason) s))) (tf (assq (quote trace-frames) rs))) (format \"~a ~a ~a ~a\" (cdr (assq (quote attempts) s)) (cdr (assq (quote executed) s)) (cdr (assq (quote punted) s)) (if tf (cdr tf) 0)))"))' | tr -d '\r'); \
-	  set -- $$out; \
-	  if [ "$$#" -ne 5 ] || [ "$$1" != "3" ] || [ "$$2" -le 0 ] 2>/dev/null || [ "$$3" -le 0 ] 2>/dev/null || [ "$$(($$3 + $$4))" != "$$2" ] || [ "$$5" != "0" ]; then \
-	    echo "FAIL: tier0seam CLI (JOLT_TRACE=0): got '$$out', want '3 <a >0> <e >0> <p> 0' with e+p=a" >&2; exit 1; \
-	  fi; \
-	  echo "tier0-seam CLI (JOLT_TRACE=0): attempts=$$2 executed=$$3 punted=$$4 trace-frames=$$5"
-	@out=$$( (unset JOLT_TRACE; JOLT_AOT_CACHE=0 bin/jolt -e '(require (quote jolt.scheme)) (println (+ 1 2) (jolt.scheme/eval-string "(let* ((s (jolt-tier0-stats)) (rs (cdr (assq (quote by-reason) s))) (tf (assq (quote trace-frames) rs))) (format \"~a ~a ~a ~a\" (cdr (assq (quote attempts) s)) (cdr (assq (quote executed) s)) (cdr (assq (quote punted) s)) (if tf (cdr tf) 0)))"))') | tr -d '\r'); \
-	  set -- $$out; \
-	  if [ "$$#" -ne 5 ] || [ "$$1" != "3" ] || [ "$$2" -le 0 ] 2>/dev/null || [ "$$3" -le 0 ] 2>/dev/null || [ "$$(($$3 + $$4))" != "$$2" ] || [ "$$5" != "0" ]; then \
-	    echo "FAIL: tier0seam CLI (default trace): got '$$out', want '3 <a >0> <e >0> <p> 0' with e+p=a" >&2; exit 1; \
-	  fi; \
-	  echo "tier0-seam CLI (default trace): attempts=$$2 executed=$$3 punted=$$4 trace-frames=$$5"
-
-# Tier-0 Chez Scheme IR closure evaluator conformance, frame capture, and
-# edge-case gate (supports `--census` for corpus punt census).
-tier0:
-	@$(CHEZ) --script test/chez/tier0-test.ss
-
-# Tier-0 strict corpus parity census against the compiled path (sampled via
-# JOLT_CORPUS_LIMIT for CI speed; expected out-of-scope divergences allowlisted).
-tier0census:
-	@JOLT_CORPUS_LIMIT=500 $(CHEZ) --script test/chez/tier0-test.ss --census --strict
-
-# Representative clojure-test-suite slice for Tier-0 parity across control flow,
-# functions, collections, protocols/records/hierarchies, exceptions, interop,
-# and vars/namespaces/atoms/bindings.
-TIER0-CTS-SLICE := clojure.core-test.and,clojure.core-test.or,clojure.core-test.case,clojure.core-test.doseq,clojure.core-test.when-let,clojure.core-test.apply,clojure.core-test.partial,clojure.core-test.juxt,clojure.core-test.fnil,clojure.core-test.bound-fn,clojure.core-test.eval,clojure.core-test.assoc,clojure.core-test.dissoc,clojure.core-test.conj,clojure.core-test.get-in,clojure.core-test.group-by,clojure.core-test.reduce,clojure.core-test.lazy-seq,clojure.core-test.subvec,clojure.core-test.persistent-bang,clojure.core-test.empty,clojure.core-test.ifn-qmark,clojure.core-test.ancestors,clojure.core-test.descendants,clojure.core-test.derive,clojure.core-test.nth,clojure.core-test.assoc-bang,clojure.core-test.pop,clojure.core-test.parse-long,clojure.core-test.aclone,clojure.core-test.compare,clojure.core-test.format,clojure.edn-test.read-string,clojure.string-test.blank-qmark,clojure.core-test.binding,clojure.core-test.intern,clojure.core-test.var-qmark,clojure.core-test.atom,clojure.core-test.add-watch,clojure.core-test.with-out-str,clojure.core-test.transient,clojure.core-test.mod,clojure.core-test.quot
-
-# Tier-0 ecosystem & subsystem parity gate: sci, scifunctional, continuations,
-# transient, all Jolt-booting fibers tests, and the targeted CTS slice under
-# JOLT_TRACE=0 JOLT_AOT_CACHE=0, with non-vacuous Tier-0 execution
-# verified on every suite.
-tier0parity: testbin
-	@JOLT_TRACE=0 JOLT_AOT_CACHE=0 $(CHEZ) --script host/chez/run-sci.ss
-	@JOLT_TIER0_CENSUS=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0 JOLT_NO_USER_DEPS=1 target/release/jolt -Sdeps '{:deps {borkdude/sci {:local/root "vendor/sci"}}}' run test/chez/sci-functional-test.clj
-	@JOLT_TIER0_CENSUS=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0 bin/jolt run test/chez/continuations-test.clj
-	@JOLT_TRACE=0 JOLT_AOT_CACHE=0 $(CHEZ) --script test/chez/transient-test.ss
-	@JOLT_TRACE=0 JOLT_AOT_CACHE=0 $(CHEZ) --script test/chez/fibers-go-test.ss
-	@JOLT_TRACE=0 JOLT_AOT_CACHE=0 JOLT_TIER0_EXIT_CENSUS=150 $(CHEZ) --script test/chez/go-backend-default-test.ss
-	@JOLT_TRACE=0 JOLT_AOT_CACHE=0 JOLT_TIER0_EXIT_CENSUS=150 $(CHEZ) --script test/chez/fibers-pool-test.ss
-	@JOLT_TRACE=0 JOLT_AOT_CACHE=0 JOLT_TIER0_EXIT_CENSUS=500:45 $(CHEZ) --script test/chez/fibers-io-test.ss
-	@JOLT_TRACE=0 JOLT_AOT_CACHE=0 JOLT_TIER0_EXIT_CENSUS=150 $(CHEZ) --script test/chez/fiber-force-test.ss
-	@JOLT_TRACE=0 JOLT_AOT_CACHE=0 JOLT_TIER0_EXIT_CENSUS=4 $(CHEZ) --script test/chez/collect-safe-syscall-test.ss
-	@JOLT_TRACE=0 JOLT_AOT_CACHE=0 JOLT_TIER0_EXIT_CENSUS=500:45:94 $(CHEZ) --script test/chez/fibers-process-io-test.ss
-	@JOLT_TRACE=0 JOLT_AOT_CACHE=0 JOLT_TIER0_EXIT_CENSUS=150 $(CHEZ) --script test/chez/fibers-monitor-test.ss
-	@JOLT_TRACE=0 JOLT_AOT_CACHE=0 $(CHEZ) --script test/chez/fibers-interrupt-test.ss
-	@JOLT_TRACE=0 JOLT_AOT_CACHE=0 JOLT_TIER0_EXIT_CENSUS=150 $(CHEZ) --script test/chez/async-io-thread-test.ss
-	@out="$$(JOLT_TRACE=0 JOLT_AOT_CACHE=0 $(CHEZ) --script host/chez/cli.ss test/chez/sync-classes-test.clj 2>&1)"; rc=$$?; \
-	  if [ "$$rc" -eq 0 ] && printf '%s' "$$out" | grep -q 'SYNC-CLASSES-TEST OK'; then echo "tier0parity: sync-classes-test OK"; \
-	  else printf '%s\n' "$$out" | tail -20; echo "tier0parity: sync-classes-test FAILED (rc=$$rc)"; exit 1; fi
-	@out="$$(JOLT_TRACE=0 JOLT_AOT_CACHE=0 $(CHEZ) --script host/chez/cli.ss test/chez/async-executor-factory-test.clj 2>&1)"; rc=$$?; \
-	  if [ "$$rc" -eq 0 ] && printf '%s' "$$out" | grep -q 'EXECUTOR-FACTORY-TEST OK'; then echo "tier0parity: async-executor-factory-test OK"; \
-	  else printf '%s\n' "$$out" | tail -20; echo "tier0parity: async-executor-factory-test FAILED (rc=$$rc)"; exit 1; fi
-	@JOLT_TIER0_CENSUS=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0 JOLT_BIN="$${JOLT_BIN:-target/release/jolt}" JOLT_CTS_NS="$(TIER0-CTS-SLICE)" JOLT_CTS_STRICT=1 bash host/chez/cts.sh
-
-# Tier-0 on-demand analyzer smoke gate: runs every test/chez/ondemand/*.clj
+# On-demand analyzer smoke gate: runs every test/chez/ondemand/*.clj
 # plain and under JOLT_ON_DEMAND=1, requiring byte-identical
 # stdout and verifying via jolt-ondemand-stats that on-demand executed.
 ondemand: testbin
@@ -1807,10 +1717,9 @@ ondemand: testbin
 
 # A fiber is not preempted while Chez expands code (rt.ss sa-expand-around!):
 # 200 fibers at the tightest quantum each compile code that uses jolt's macros,
-# by a plain eval and by a deferred fn's first call, each case in its own process.
+# exercising the same expansion path as strict evaluation.
 expandpreempt:
-	@bin/jolt run test/chez/expand-preempt-test.clj eval
-	@bin/jolt run test/chez/expand-preempt-test.clj deferred
+	@bin/jolt run test/chez/expand-preempt-test.clj
 
 # A constant pool's scope nesting does not grow with the pool (a let* pool is
 # quadratic in Chez's compile; see pool-layers in backend_scheme.clj).
@@ -2814,12 +2723,6 @@ aotcachestarfilesmoke: testbin
 # System/getenv) recompiles when the variable changes, set or unset (#2178).
 aotcacheenvsmoke: testbin
 	@sh test/chez/aot-cache-env-smoke.sh
-
-# A namespace's first miss under a key writes its sidecars and a marker and
-# publishes nothing; the second publishes; the third hits. A moved key starts
-# over, and JOLT_AOT_TWO_STAGE=0 publishes on the first miss (#2167).
-aottwostagesmoke: testbin
-	@sh test/chez/aot-two-stage-smoke.sh
 
 # Perf measurement: cold (recompile) vs warm (cache hit) for a multi-library
 # require. Needs Maven jars locally; NOT in the default ci gate (timing budget).

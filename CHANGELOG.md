@@ -106,6 +106,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Compile on first load ([#2313](https://github.com/jolt-lang/jolt/issues/2313)).**
+  `jolt run`, the REPL, nREPL and watch compile each form before running it.
+  The first cacheable require publishes its compiled namespace before exit.
+  The compiler now lives in the boot image, outside the user heap limit.
+  Cold loads and large reloads can take substantially longer. Use `jolt script`
+  for startup-sensitive programs that can defer analysis. The Tier-0 interpreter,
+  background cache worker and per-form disk cache have been removed.
+  `JOLT_AOT_TWO_STAGE`, `JOLT_AOT_ASYNC`, `JOLT_TIERUP_THRESHOLD` and
+  `JOLT_FORM_CACHE` no longer affect execution.
+
 - **Direct TZif zoneinfo parsing for timezone offsets and abbreviations.**
   `jolt.host/tz-offset-seconds` and timezone abbreviation lookups now parse
   standard IANA TZif binary files (v1–v4, honoring `TZDIR` and rejecting path

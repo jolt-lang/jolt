@@ -9,77 +9,26 @@
 ;;
 ;; Loaded after host-contract.ss + the compiler image.
 
-;; --- the compiler's back half, loaded on first compile (#2196) ---------------
-;; The image is two halves. The front (jolt.ir, jolt.analyzer.*, jolt.op-registry,
-;; jolt.passes.fold/numeric/types*, jolt.backend-scheme.names) is what evaluation
-;; needs: the analyzer makes IR, the checker vets it and Tier-0 (interp.ss) runs
-;; it. The back (the other passes and jolt.backend-scheme.*) only runs when
-;; something compiles: a Tier-0 punt, a tier-up, a direct-linked or guarded form,
-;; an AOT or `jolt build` emit. It is about 60% of the image, so the jolt binary
-;; carries it as the lazy unit "compiler-back" (ns.ss register-lazy-ns-unit!),
-;; loaded on first use. A source boot (bin/jolt, the gates, the seed mint) loads
-;; the whole image, so the back is there from the start.
-;;
-;; Everything that reaches the back loads it: the compile entry points below and
-;; specialize.ss through jolt-ensure-compiler-back!, `jolt build`, and a require,
-;; a namespace lookup, a var lookup or a read of the vars of one of its
-;; namespaces (the triggers every lazy unit has). The setters the runtime calls
-;; to configure the emitter while it boots go through jolt-compiler-back-config!,
-;; which queues them until the back loads, and the few emitter flags evaluation
-;; reads (trace frames, source registration) have host mirrors, so a run that
-;; never compiles never loads the back. host/chez/lazy-units-smoke.sh (make lazyunits) checks
-;; both: an eval-only run leaves it unloaded, a compile loads it and works.
-;;
-;; The unit is registered by the build that splits the image; everywhere else
-;; the image is whole and it is #f, which every operation below reads as loaded.
-(define jolt-compiler-back-unit (lazy-ns-unit "compiler-back"))
-(define (jolt-compiler-back-loaded?) (lazy-ns-unit-loaded? jolt-compiler-back-unit))
-(define (jolt-ensure-compiler-back!)
-  (when jolt-compiler-back-unit (ensure-lazy-ns-unit! jolt-compiler-back-unit)))
-;; Run THUNK, which configures the back half, now if it is loaded and when it
-;; loads otherwise, in the order the calls were made.
-(define (jolt-compiler-back-config! thunk)
-  (if jolt-compiler-back-unit
-      (lazy-ns-unit-config! jolt-compiler-back-unit thunk)
-      (thunk)))
-;; A procedure calling the back-half var NS/VAR, which it resolves on its first
-;; call, after loading the back.
-(define (compiler-back-fn ns var)
-  (let ((f #f))
-    (lambda args
-      (unless f
-        (jolt-ensure-compiler-back!)
-        (set! f (var-deref ns var)))
-      (apply f args))))
-;; Call the back-half setter NS/VAR with VAL, through the queue.
-(define (jolt-compiler-back-set! ns var val)
-  (jolt-compiler-back-config!
-    (lambda ()
-      (let ((f (var-deref ns var)))
-        (when (procedure? f) (f val))))))
-(def-var! "jolt.host" "compiler-back-loaded?" (lambda () (jolt-compiler-back-loaded?)))
-;; The two emitter flags evaluation reads, mirrored on the host side while the
-;; back is not loaded (interp.ss t0-source-reg?, jolt-ce-trace-frames? below).
-;; Every setting made before it loads goes through these, so the mirror holds
-;; the value the queue will hand the back.
-(define jolt-ce-source-reg-mirror #f)
-(define jolt-ce-trace-frames-mirror #f)
+;; The compiler is part of the boot image. A seed being reminted may predate
+;; an emitter setting, so only call setters it provides. Keep namespace and
+;; name together at each call so Gambit's browser profile retains the setter.
+(define (jolt-ce-configure! ns name val)
+  (let ((f (var-deref ns name)))
+    (when (procedure? f) (f val))))
 (define (jolt-ce-set-source-reg! on)
-  (set! jolt-ce-source-reg-mirror (and on #t))
-  (jolt-compiler-back-set! "jolt.backend-scheme" "set-source-reg!" on))
+  (jolt-ce-configure! "jolt.backend-scheme" "set-source-reg!" on))
 (define (jolt-ce-set-trace-frames! on)
-  (set! jolt-ce-trace-frames-mirror (and on #t))
-  (jolt-compiler-back-set! "jolt.backend-scheme" "set-trace-frames!" on))
+  (jolt-ce-configure! "jolt.backend-scheme" "set-trace-frames!" on))
 
 (define jolt-ce-analyze (var-deref "jolt.analyzer" "analyze"))
-(define jolt-ce-emit (compiler-back-fn "jolt.backend-scheme" "emit-top-form"))
+(define jolt-ce-emit (var-deref "jolt.backend-scheme" "emit-top-form"))
 ;; jolt.passes/run-passes: const-fold every analyzed form, plus inline + type
 ;; inference when the unit opted into direct-linking (jolt build --opt). Off that
 ;; path it is a pure const-fold. Loaded from the compiler image (jolt.passes).
 ;; 2-arg run-passes makes its own fresh per-form inference context (this spine never
 ;; optimizes, so it's unused anyway); build/emit-image use the 3-arg form to share the
 ;; whole-program-seeded context across forms.
-(define jolt-ce-run-passes (compiler-back-fn "jolt.passes" "run-passes"))
+(define jolt-ce-run-passes (var-deref "jolt.passes" "run-passes"))
 ;; The compiler reads source as FORMS (set literals stay {:jolt/type :jolt/set},
 ;; which the analyzer lowers) — the raw reader, not clojure.core/read-string,
 ;; whose data conversion would turn those into real sets.
@@ -95,30 +44,23 @@
 ;; {:line :column :file?} position map (jolt.host/form-position's shape).
 ;; Top-level granularity — one set per top-level form, nothing per call.
 (define jolt-current-source (make-thread-parameter #f))
-;; AOT compile-cache capture port (#f or an open output string port), set by
-;; loader.ss aot-capture-load. When set, jolt-compile-eval-form* tees each form's
-;; emitted Scheme here so a cache miss records exactly what was eval'd (preserving
-;; the interleaved analyze→eval semantics the cache later replays via `load`).
+;; A namespace load can capture emitted text for a build (an output port),
+;; or compile each form once for both execution and caching (a procedure).
 (define jolt-aot-capture (make-thread-parameter #f))
 ;; The file that capture port was opened FOR. load-jolt-file* tees only while
 ;; loading that file: a nested load must not append its forms to the requiring
 ;; namespace's artifact, because the artifact already re-runs the require that
 ;; pulls it in. See load-jolt-file* for what leaked before this existed.
 (define jolt-aot-capture-file (make-thread-parameter #f))
-;; When #t alongside jolt-aot-capture, Tier-0 executes top-level forms while
-;; compile-eval.ss emits Scheme text from the already-analyzed IR into the
-;; capture port (no in-process Chez eval/compile). Left #f for compiler-only
-;; capture paths (clojure.core/compile, jolt.loader, jolt build, build-jolt).
-(define jolt-aot-tier0-tee (make-thread-parameter #f))
 ;; A def that replaces a refer warns at analysis (host-contract.ss hc-intern!);
 ;; the captured Scheme carries the same line so a cached load prints it too.
 (set-hc-replacement-recorder!
   (lambda (msg)
     (let ((cap (jolt-aot-capture)))
       (when cap
-        (put-string cap "(ns-err-println ")
-        (write msg cap)
-        (put-string cap ")\n")))))
+        (if (procedure? cap)
+            (cap msg)
+            (begin (put-string cap "(ns-err-println ") (write msg cap) (put-string cap ")\n")))))))
 
 ;; clojure.lang.Compiler/LINE and /COLUMN — derefable cells (Vars on the JVM)
 ;; holding the line/column of the form being compiled. Macros read @Compiler/LINE
@@ -324,12 +266,12 @@
 ;; "unsupported stdlib fn (no core on Chez yet)" out-of-subset guard — that guard
 ;; is only for the bare -e subset with no prelude. Turn prelude mode on once, here,
 ;; so every analyze->emit on this spine sees the full core.
-(jolt-compiler-back-set! "jolt.backend-scheme" "set-prelude-mode!" #t)
+(jolt-ce-configure! "jolt.backend-scheme" "set-prelude-mode!" #t)
 ;; Cache resolved var cells per reference site in runtime-compiled code (the big
 ;; win for libraries / REPL code). emit-image.ss turns this back off so the seed
 ;; mint and AOT build stay byte-deterministic. Guarded: the flag is absent in an
 ;; older seed during the first re-mint pass.
-(jolt-compiler-back-set! "jolt.backend-scheme" "set-var-cache!" #t)
+(jolt-ce-configure! "jolt.backend-scheme" "set-var-cache!" #t)
 ;; Register each fn def's source, so an uncaught error's backtrace names frames
 ;; "ns/name (file:line)" the way an AOT build's does instead of falling back to
 ;; bare Chez procedure names. One hashtable insert per def at definition time, no
@@ -337,12 +279,6 @@
 ;; per call and stays opt-in. emit-image.ss turns this back off for the seed mint,
 ;; whose emitted prelude must not carry this machine's absolute paths.
 (jolt-ce-set-source-reg! #t)
-;; Compile a top-level fn def on its first call rather than as it loads (rt.ss
-;; jolt-make-deferred-fn): the runtime pays only for the fns a run calls. The
-;; emitter marks such a def only for a :chez target, so on Gambit, which shares
-;; this file, nothing is marked and jolt-eval-top-form evaluates the form as it is.
-;; emit-image.ss turns it back off for the seed mint.
-(jolt-compiler-back-set! "jolt.backend-scheme" "set-defer-fns!" #t)
 ;; JOLT_TRACE is a falsey value (case-insensitive) — the single predicate both the
 ;; dev-mode enable and the whole-run enable consult, so "off" never accidentally
 ;; means "on". An empty / unset value is NOT falsey here — it carries no signal, so
@@ -398,29 +334,13 @@
                   args)))
     (jolt-enable-trace!)
     args))
-;; Host-side mirror of the emitter's trace-frames? flag: whether the emitted
-;; text carries #|L<line>|# markers (backend_scheme.clj with-site). When it is
-;; off, no markers exist, so the annotated read below would attach source
-;; objects with nothing to resolve them against — the eval path then takes
-;; exactly today's plain-read route. The SAME flag the emitter consults, so the
-;; two can never disagree about whether a form's text has markers. Resolved at
-;; load time (the image is resident), read at eval time (the flag flips at
-;; runtime via jolt-enable-trace! / emit-image).
-;; Until the back half loads, the flag is the last value set through
-;; jolt-ce-set-trace-frames! (the mirror); once it has, the emitter's own.
-(define jolt-ce-trace-frames?-fn #f)
+;; Read the emitter's flag at eval time. It can change between forms.
+(define jolt-ce-trace-frames?-fn (var-deref "jolt.backend-scheme" "trace-frames?"))
 (define (jolt-ce-trace-frames?)
-  (if (jolt-compiler-back-loaded?)
-      (begin
-        (unless jolt-ce-trace-frames?-fn
-          (set! jolt-ce-trace-frames?-fn (var-deref "jolt.backend-scheme" "trace-frames?")))
-        (and (procedure? jolt-ce-trace-frames?-fn) (jolt-ce-trace-frames?-fn) #t))
-      jolt-ce-trace-frames-mirror))
+  (and (procedure? jolt-ce-trace-frames?-fn) (jolt-ce-trace-frames?-fn) #t))
 
 ;; One form's emitted text SCM as a datum: read from SCM, and when TRACED?
-;; annotated with source objects under the marker table NAME. A function of its
-;; arguments alone, so the per-form compile cache's worker process (loader.ss)
-;; rebuilds the same datum from a job line.
+;; annotated with source objects under the marker table NAME.
 (define (jolt-ce-scm-datum scm traced? name)
   (if traced?
       ;; The descriptor takes its checksum from bytes, so it gets the UTF-8 of
@@ -434,13 +354,8 @@
          (lambda () (get-datum/annotations (open-string-input-port scm) sfd 0))
          (lambda (a p) a)))
       (read (open-input-string scm))))
-;; Run one form's emitted text SCM (jolt-ce-scm-datum's arguments) through
-;; jolt-eval-top-form (rt.ss), which compiles or interprets it. On Chez the
-;; per-form compile cache (loader.ss jolt-form-cache-run) installs itself here,
-;; and may hand back code compiled from the same text earlier.
-(define jolt-ce-run-datum
-  (lambda (scm traced? name) (jolt-eval-top-form (jolt-ce-scm-datum scm traced? name))))
-(define (jolt-ce-run-datum-install! f) (set! jolt-ce-run-datum f))
+(define (jolt-ce-run-datum scm traced? name)
+  (jolt-eval-top-form (jolt-ce-scm-datum scm traced? name)))
 
 ;; Eval one emitted Scheme form WITH Chez source annotations, so a frame from
 ;; this code carries a source object whose name is a registry key and whose
@@ -652,7 +567,6 @@
 (define jolt-ce-eval-sites-cell #f)
 (define (jolt-ce-emit-sited node)
   (unless jolt-ce-eval-sites-cell
-    (jolt-ensure-compiler-back!)
     (set! jolt-ce-eval-sites-cell
       (or (var-cell-lookup "jolt.backend-scheme" "*eval-sites?*") 'none)))
   (if (eq? jolt-ce-eval-sites-cell 'none)
@@ -762,204 +676,6 @@
 
 (define ce-preanalyzed (make-thread-parameter #f))
 
-;; Tier-0 tier-up (interp.ss t0-tierup!): compile a hot fn's source -- the
-;; (fn* …) form the analyzer recorded for the :fn Tier-0 has been interpreting --
-;; through the compiled path, and return its MAKER: a procedure of the locals
-;; LOCALS (names: the fn's captures, and the wrapper its escaping own name binds
-;; to) returning the compiled fn. The form is analyzed again in REENV, the env
-;; it was analyzed in (analyzer analyze-in), so it names the classes it named and
-;; knows what was known about its captures; macros in its body expand a second
-;; time, as rebuilding a spliced closure does (image-embed-plan). Never teed into
-;; an AOT capture: the form that made the fn was captured when it ran. DEF-NAME
-;; is the def's name when the fn is a def's direct init, which is then emitted as
-;; that def emits it (ce-def-init-emit), else #f. A hot loop (interp.ss t0-osr)
-;; comes the same way: FORM is (loop* [b b …] …), LOCALS the locals in scope at
-;; it and then its bindings, and the maker runs the loop. CODE-NAME, when given,
-;; names the maker's code: a loop runs in the maker's own frame, which a trace or
-;; the sampler then names as the fn the loop sits in (Tier-0's frame name for it).
-(define ce-tierup-count 0)
-(def-var! "jolt.host" "tierup-count" (lambda () ce-tierup-count))
-;; NM as a |symbol| in source text
-(define (ce-bar-symbol nm)
-  (let loop ((cs (string->list nm)) (acc '(#\|)))
-    (cond ((null? cs) (list->string (reverse (cons #\| acc))))
-          ((memv (car cs) '(#\| #\\)) (loop (cdr cs) (cons (car cs) (cons #\\ acc))))
-          (else (loop (cdr cs) (cons (car cs) acc))))))
-(define ce-kw-line-base (keyword "jolt.analyzer" "line-base"))
-;; Emit a def's direct fn init as the def does, without the def: under the
-;; back end's bindings that emit-def-node makes, so the lambda is bound under
-;; the def's qualified name (what a backtrace and a StackOverflowError name the
-;; frame by) and its inner literals are named under the def. Chez-only, as
-;; tier-up is: the binding primitive is looked up, not referenced.
-(define (ce-def-init-emit ns def-name)
-  (lambda (node)
-    (jolt-ensure-compiler-back!)
-    (let ((with-bindings (sa-baked-global 'jolt-with-thread-bindings))
-          (src-reg? ((var-deref "jolt.backend-scheme.session" "source-reg?"))))
-      (with-bindings
-        (jolt-hash-map
-          (var-cell-lookup "jolt.backend-scheme.fnsrc" "*fnsrc-ns*") ns
-          (var-cell-lookup "jolt.backend-scheme.fnsrc" "*fnsrc-def-init?*") #t
-          (var-cell-lookup "jolt.backend-scheme.session" "*qualifying-ns*")
-          (if (jolt-truthy? src-reg?) ns jolt-nil))
-        (lambda () (jolt-ce-emit node def-name))))))
-;; DYN: the dynamic bindings the site was analyzed under (interp.ss t0-site-dyn,
-;; #(*ns* *unchecked-math* *assert* *compiler-options*)), bound again around the
-;; analysis and emit, so (set! *unchecked-math* true) in the file that loaded the
-;; site still holds when a thread outside that load makes it hot.
-(define ce-dyn-vars '("*ns*" "*unchecked-math*" "*assert*" "*compiler-options*"))
-(define (ce-with-site-dyn dyn thunk)
-  (if (vector? dyn)
-      (let ((with-bindings (sa-baked-global 'jolt-with-thread-bindings)))
-        (with-bindings
-          (apply jolt-hash-map
-                 (let loop ((i 0) (nms ce-dyn-vars) (acc '()))
-                   (if (null? nms)
-                       acc
-                       (let ((v (vector-ref dyn i)))
-                         (loop (fx+ i 1) (cdr nms)
-                               (if (and (fx=? i 0) (jolt-nil? v))
-                                   acc
-                                   (cons* (var-cell-lookup "clojure.core" (car nms)) v acc)))))))
-          thunk))
-      (thunk)))
-;; OPT: the site's DYN, then its OWNER -- the fn registry name a Tier-0 literal
-;; that can own specializer sites answers to (interp.ss t0-make-tier), or #f.
-(define (ce-compile-fn-form form ns def-name reenv locals code-name . opt)
-  (ce-with-site-dyn (and (pair? opt) (car opt))
-    (lambda () (ce-compile-fn-form* form ns def-name reenv locals code-name
-                                    (and (pair? opt) (pair? (cdr opt)) (cadr opt))))))
-;; The constants Tier-0 built for the site's literals (interp.ss t0-live-consts),
-;; handed to the compiled code: each becomes an entry of a pool vector the text
-;; is closed over (|t0$pool|), named where the back end would have rebuilt it
-;; (hoist.clj *live-const*). POOL is a box of the objects, in reverse.
-(define ce-live-ref (sa-baked-global 't0-live-const-ref))
-(define ce-kw-quote (keyword #f "quote"))
-(define ce-kw-form (keyword #f "form"))
-(define ce-kw-lit-form (keyword #f "lit-form"))
-(define (ce-live-const pool)
-  (lambda (node)
-    (let* ((f (jolt-get node (if (eq? (jolt-get node ce-kw-op jolt-nil) ce-kw-quote) ce-kw-form ce-kw-lit-form)
-                        jolt-nil))
-           (v (and (procedure? ce-live-ref) (not (jolt-nil? f)) (ce-live-ref f))))
-      (if v
-          (let ((k (length (unbox pool))))
-            (set-box! pool (cons v (unbox pool)))
-            (string-append "(#3%vector-ref |t0$pool| " (number->string k) ")"))
-          jolt-nil))))
-(define ce-kw-none (keyword #f "none"))
-(define (ce-compile-fn-form* form ns def-name reenv locals code-name owner)
-  (jolt-ensure-compiler-back!)
-  ;; The expansions the tier-up handed in (interp.ss t0-tierup!) are THIS
-  ;; compile's, so they outlive the fresh emit state, which clears an enclosing
-  ;; emit's: a site that got hot while another form was being emitted (a hot fn
-  ;; a macro's expander calls) otherwise ran its macros a second time.
-  (let ((replay (hc-expansion-replay))
-        (miss (hc-expansion-miss)))
-    (ce-with-fresh-emit-state
-      (lambda ()
-        (parameterize ((hc-expansion-replay replay)
-                       (hc-expansion-miss miss))
-          (ce-compile-fn-form/fresh form ns def-name reenv locals code-name owner))))))
-(define (ce-compile-fn-form/fresh form ns def-name reenv locals code-name owner)
-  (set! ce-tierup-count (+ ce-tierup-count 1))
-  ;; the source a specializer recompile reads (spec-owner-reg): Tier-0 keeps a
-  ;; literal's source only until it is hot, and registers none, so an owner's is
-  ;; registered as it tiers up, under the flags the site was compiled with
-  (when (string? owner) (image-register-fn-form! owner form ns (jolt-vector)))
-  (let ((lb (jolt-get reenv ce-kw-line-base jolt-nil))
-        (munge (var-deref "jolt.backend-scheme.names" "munge-name")))
-    (parameterize ((jolt-aot-capture #f)
-                   (jolt-aot-tier0-tee #f)
-                   (jolt-eval-site-armed #f)
-                   (jolt-emit-line-base (and (fixnum? lb) lb))
-                   (jolt-name-frame
-                    (make-jolt-name-frame (jolt-form-name-base ce-tierup-count ns "t:"))))
-      (let* ((ctx (make-analyze-ctx ns))
-             (node (parameterize ((hc-compiling-to-run #t))
-                     ((var-deref "jolt.analyzer" "analyze-in")
-                      ctx form reenv (apply jolt-vector locals))))
-             (_ (jolt-check-node! node))
-             (pool (box '()))
-             (scm ((sa-baked-global 'jolt-with-thread-bindings)
-                   (jolt-hash-map (var-cell-lookup "jolt.backend-scheme.hoist" "*live-const*")
-                                  (ce-live-const pool)
-                                  ;; hot by construction: its sites get cache cells
-                                  (var-cell-lookup "jolt.backend-scheme.hoist" "*hot-unit*")
-                                  #t
-                                  ;; an owner's sites count for the specializer under
-                                  ;; the name the procedure the specializer replaces
-                                  ;; answers to (specialize.ss); any other tier-up
-                                  ;; counts none: the name the back end would pick
-                                  ;; here is minted for this compile, and no dispatch
-                                  ;; vector holds a procedure by it
-                                  (var-cell-lookup "jolt.backend-scheme.session" "*psite-owner*")
-                                  (if (string? owner) owner ce-kw-none))
-                   (lambda ()
-                     (ce-emit-node-with node ctx
-                                        (if def-name (ce-def-init-emit ns def-name) jolt-ce-emit))))))
-        (let ((lam (string-append "(lambda ("
-                                  (apply string-append (map (lambda (nm) (string-append (munge nm) " ")) locals))
-                                  ") " scm ")")))
-          (let ((text (let ((t (if (string? code-name)
-                                   (let ((s (ce-bar-symbol code-name)))
-                                     (string-append "(let ((" s " " lam ")) " s ")"))
-                                   lam)))
-                        (if (null? (unbox pool))
-                            t
-                            (string-append "(lambda (|t0$pool|) " t ")")))))
-            ;; with source annotations when the trace is on, as any eval is
-            ;; (ce-run-emitted), so the compiled code's frames read at their
-            ;; lines in a trace and in the sampler, not at the def's
-            ;; FORM sits inside its unit, whose line (LB) the markers count from
-            (let ((v (if (jolt-ce-trace-frames?)
-                         (jolt-eval-with-source-at
-                           text
-                           (let ((pos (hc-form-position form)))
-                             (if (and (pmap? pos) (fixnum? lb)) (jolt-assoc pos hc-kw-line lb) pos))
-                           form ns)
-                         (jolt-ce-run-datum text #f #f))))
-              ;; closed over the pool, it answers what it would have
-              (if (null? (unbox pool))
-                  v
-                  (v (list->vector (reverse (unbox pool))))))))))))
-
-;; A hot loop's binding kinds (interp.ss t0-osr-compile!): its (loop* [b init …]
-;; …) FORM analyzed as it was, in REENV with the OUTER locals in scope, through
-;; the passes, as jolt.passes.numeric settled them (:loop-kinds) -- a vector of
-;; :long / :double / nil, or #f. The OSR source enters the loop from values, not
-;; from its inits, so these are what keeps a literal-init loop's arithmetic
-;; typed there. Analyzed, never run or emitted.
-(define ce-kw-loop-kinds (keyword #f "loop-kinds"))
-(define ce-kw-op (keyword #f "op"))
-(define ce-kw-loop (keyword #f "loop"))
-(define (ce-find-loop n)
-  (cond
-    ((pmap? n)
-     (if (eq? (jolt-get n ce-kw-op jolt-nil) ce-kw-loop)
-         n
-         (pmap-fold-fwd n (lambda (k v acc) (or acc (ce-find-loop v))) #f)))
-    ((pvec? n)
-     (let loop ((i 0))
-       (and (fx<? i (pvec-count n))
-            (or (ce-find-loop (pvec-nth-d n i jolt-nil)) (loop (fx+ i 1))))))
-    (else #f)))
-(define (ce-osr-loop-kinds form ns reenv locals . dyn)
-  (ce-with-site-dyn (and (pair? dyn) (car dyn))
-    (lambda ()
-      (guard (e (#t #f))
-        (parameterize ((jolt-aot-capture #f)
-                       (jolt-aot-tier0-tee #f)
-                       (jolt-eval-site-armed #f)
-                       (jolt-name-frame (make-jolt-name-frame (jolt-form-name-base 0 ns "k:"))))
-          (let* ((ctx (make-analyze-ctx ns))
-                 (node (parameterize ((hc-compiling-to-run #t))
-                         ((var-deref "jolt.analyzer" "analyze-in")
-                          ctx form reenv (apply jolt-vector locals))))
-                 (lp (ce-find-loop (jolt-ce-run-passes node ctx)))
-                 (k (and lp (jolt-get lp ce-kw-loop-kinds jolt-nil))))
-            (and (pvec? k) k)))))))
-
 (define (ce-analyze-form form ns armed)
   (let* ((ctx (make-analyze-ctx ns))
          ;; the form runs as soon as it compiles (hc-late-bound-namespace?)
@@ -977,13 +693,10 @@
 ;; cached only once found: a seed that predates them (a remint's first pass)
 ;; compiles as before.
 (define ce-in-emit-cell #f)
-;; While the back half is not loaded no compile is in progress, and the lookup
-;; is skipped: this runs for every form evaluated.
 (define (ce-in-emit-cell*)
   (or ce-in-emit-cell
-      (and (jolt-compiler-back-loaded?)
-           (let ((c (var-cell-lookup "jolt.backend-scheme.session" "*in-emit?*")))
-             (and c (begin (set! ce-in-emit-cell c) c))))))
+      (let ((c (var-cell-lookup "jolt.backend-scheme.session" "*in-emit?*")))
+        (and c (begin (set! ce-in-emit-cell c) c)))))
 (define ce-fresh-emit-fn #f)
 (define (ce-fresh-emit-fn*)
   (or ce-fresh-emit-fn
@@ -994,18 +707,13 @@
   (let ((c (ce-in-emit-cell*)))
     (if (and c (jolt-truthy? (jolt-var-get c)))
         (parameterize ((hc-form-direct-link #f)
-                       (hc-form-guarded #f)
-                       (hc-expansion-log #f)
-                       (hc-expansion-replay #f)
-                       (hc-expansion-miss #f))
+                       (hc-form-guarded #f))
           (let ((f (ce-fresh-emit-fn*)))
             (if f (f thunk) (thunk))))
         (thunk))))
 ;; THUNK with a compile marked in progress. The binding primitive is looked up,
-;; as tier-up's is: Gambit has none, and there emit-top-form's own mark is all.
-;; A compile needs the back half, and loads it before it looks for the mark.
+;; since Gambit relies on emit-top-form's own mark.
 (define (ce-marking-compile thunk)
-  (jolt-ensure-compiler-back!)
   (let ((c (ce-in-emit-cell*))
         (with-bindings (sa-baked-global 'jolt-with-thread-bindings)))
     (if (and c (procedure? with-bindings))
@@ -1025,7 +733,7 @@
             (ce-emit-node (vector-ref pre 3) (vector-ref pre 4) (vector-ref pre 5))))
         (parameterize ((jolt-name-frame (make-jolt-name-frame (jolt-form-name-base (jolt-hash form) ns ""))))
           (jolt-analyze-emit-form* form ns)))))
-;; Snapshot of the default jolt-analyze-emit-form so interp.ss can detect a
+;; Snapshot of the default jolt-analyze-emit-form so ondemand.ss can detect a
 ;; monkey-patched emit hook (e.g. run-emit-stable.ss) and punt cleanly to it.
 (define ce-default-analyze-emit-form jolt-analyze-emit-form)
 (define (jolt-analyze-emit-form* form ns)
@@ -1047,7 +755,7 @@
 ;; invariant). The runtime spine's unit lives for the process, so the set of
 ;; direct-linked defs accumulates across forms the way a build's does across
 ;; namespaces.
-(define jolt-ce-current-unit (compiler-back-fn "jolt.backend-scheme" "current-unit"))
+(define jolt-ce-current-unit (var-deref "jolt.backend-scheme" "current-unit"))
 (define (jolt-direct-link-emit node ctx emit)
   (parameterize ((hc-form-direct-link #t))
     (emit (jolt-ce-run-passes node ctx (jolt-ce-current-unit)))))
@@ -1333,21 +1041,13 @@
                ns (or outer form)))
            (ce-compile-eval-one form ns outer probe))))))
 
-;; Tier-0 interpreter seam (host/chez/interp.ss, loaded immediately before this
-;; file on Chez; absent on Gambit, bootstrap/gen-seed, and compiler-dropped
-;; builds). Probed via sa-baked-global so Gambit (which ##includes this file
-;; without interp.ss) carries no unbound global references.
-(define ce-tier0-try-eval (sa-baked-global 'jolt-tier0-try-eval))
-(define ce-tier0-enabled? (sa-baked-global 't0-enabled?))
-(define ce-tier0-punt     (sa-baked-global 't0-punt))
-
-;; The on-demand analyzer's seam (host/chez/ondemand.ss: JOLT_ON_DEMAND=1, `jolt script`).
+;; The on-demand analyzer handles scripts and JOLT_ON_DEMAND=1.
 (define ce-ondemand-try-eval (sa-baked-global 'jolt-ondemand-try-eval))
 (define ce-ondemand-enabled? (sa-baked-global 'od-enabled?))
 (define ce-ondemand-punt     (sa-baked-global 'od-punt))
 
 ;; BASE is the line the unit's lines are relative to (ce-unit-line-base), bound
-;; as it runs; #f for a Tier-0 thunk, whose IR carries absolute lines.
+;; as it runs, or #f when the form has no position.
 (define (ce-run-thunk cap run0 base)
   ;; the run is a root as much as the compile was: expanding the form ran
   ;; macros, whose tail sites would otherwise be what a throw here reports.
@@ -1371,7 +1071,7 @@
     (parameterize ((jolt-unit-line-base base)
                    (hc-replay-expansions #f))
       (if cap
-          (parameterize ((jolt-aot-capture #f) (jolt-aot-tier0-tee #f)) (run))
+          (parameterize ((jolt-aot-capture #f)) (run))
           (run)))))
 
 ;; a cache file replays the units in order, each after its base
@@ -1380,14 +1080,16 @@
   (put-string cap scm) (newline cap))
 
 (define (ce-run-emitted scm form ns outer base)
-  (let ((cap (jolt-aot-capture)))            ; tee for the AOT cache (loader.ss)
-    (when cap (ce-capture-unit! cap scm base))
-    (ce-run-thunk cap
-      (lambda ()
-        (if (jolt-ce-trace-frames?)
-            (jolt-eval-with-source scm form (or outer form) ns)
-            (jolt-ce-run-datum scm #f #f)))
-      base)))
+  (let ((cap (jolt-aot-capture)))
+    (if (procedure? cap)
+        (ce-run-thunk cap (cap scm base (ce-form-site)) base)
+        (begin
+          (when cap (ce-capture-unit! cap scm base))
+          (ce-run-thunk cap
+            (lambda ()
+              (if (jolt-ce-trace-frames?)
+                  (jolt-eval-with-source scm form (or outer form) ns)
+                  (jolt-ce-run-datum scm #f #f))) base)))))
 
 ;; defmacro is compiled like any other form — the analyzer lowers it to a def
 ;; of the expander fn + (mark-macro! …) so subsequent forms expand it. One
@@ -1401,51 +1103,9 @@
            (and (fixnum? l) (fx>? l 0) l)))))
 (define (ce-compile-eval-one form ns outer probe)
   (let ((base (ce-unit-line-base form)))
-    (if (and (procedure? ce-tier0-try-eval)
-             (procedure? ce-tier0-enabled?)
-             (ce-tier0-enabled?))
-        (let* ((armed (jolt-eval-site-armed))
-               (frame (make-jolt-name-frame (jolt-form-name-base (jolt-hash form) ns "")))
-               ;; emitted from the pre-analyzed IR, relative to the form's base
-               (emit (lambda (node ctx)
-                       (parameterize ((ce-preanalyzed (box (vector form ns frame node ctx armed)))
-                                      (jolt-emit-line-base base))
-                         (jolt-analyze-emit-form form ns)))))
-          ;; analyzed under the form's line base, as the compiled path is, so a
-          ;; class is named the same whichever tier runs it (objx-pos-id)
-          ;; each macro expansion, logged for the sites Tier-0 makes from this
-          ;; form to keep (host-contract.ss hc-expansion-log): a tier-up analyzes
-          ;; their source again without running a macro a second time
-          (let*-values (((xlog) (make-eq-hashtable))
-                        ((node ctx)
-                         (parameterize ((hc-probe-expansions probe)
-                                        (hc-expansion-log xlog)
-                                        (jolt-emit-line-base base)
-                                        (jolt-name-frame frame)
-                                        (jolt-eval-site-armed #f))
-                           (ce-analyze-form form ns armed))))
-            (let* ((saved5 (vector-ref frame 5))
-                   (thunk-or-punt
-                    (parameterize ((jolt-name-frame frame)
-                                   (hc-expansion-log xlog))
-                      (ce-tier0-try-eval node ctx ns armed form outer))))
-              (if (eq? thunk-or-punt ce-tier0-punt)
-                  (begin
-                    (vector-set! frame 5 saved5)
-                    (ce-run-emitted (emit node ctx) form ns outer base))
-                  (let ((cap (jolt-aot-capture)))
-                    ;; Emit-only tee for Tier-0 AOT cache admission: emit Scheme from
-                    ;; the pre-analyzed IR directly into `cap` without calling Chez
-                    ;; eval, then run the Tier-0 thunk. Reset frame slot 5 first so
-                    ;; emitted jfn$ literal names match Tier-0 and compiled runs.
-                    (when (and cap (jolt-aot-tier0-tee))
-                      (vector-set! frame 5 saved5)
-                      (ce-capture-unit! cap (emit node ctx) base))
-                    ;; the IR the thunk interprets carries absolute lines
-                    (ce-run-thunk cap thunk-or-punt #f))))))
-        (let ((scm (parameterize ((hc-probe-expansions probe) (jolt-emit-line-base base))
-                     (jolt-analyze-emit-form form ns))))
-          (ce-run-emitted scm form ns outer base)))))
+    (let ((scm (parameterize ((hc-probe-expansions probe) (jolt-emit-line-base base))
+                 (jolt-analyze-emit-form form ns))))
+      (ce-run-emitted scm form ns outer base))))
 
 ;; Source string -> value (read one form, compile + eval on Chez, in the
 ;; top-level environment where rt.ss's runtime procedures live).
@@ -1604,6 +1264,8 @@
 ;; the box is raised as the CompilerException that call raises; anything else is
 ;; handed to FALLBACK (raw), whose result is raised.
 (define (ce-run-sited thunk fallback)
+  (ce-run-sited/when ce-wraps? thunk fallback))
+(define (ce-run-sited/when wrap? thunk fallback)
   (let ((site (box 0)))
     ;; A handler, not a guard: it decides at the raise, before anything
     ;; unwinds. A guard whose clause declines re-raises by re-entering the
@@ -1617,7 +1279,7 @@
     (with-exception-handler
       (lambda (raw)
         (let ((at (unbox site)))
-          (cond ((not (ce-wraps? raw)) (raise-continuable raw))
+          (cond ((not (wrap? raw)) (raise-continuable raw))
                 ((and (fixnum? at) (not (fx=? at 0)))
                  ;; a negative site is a def's own: DefExpr's wrap, which names def
                  (let ((k (fxabs at)))

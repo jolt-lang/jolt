@@ -797,7 +797,7 @@
 ;; --- runtime manifest (mirrors host/chez/cli.ss's load order) ---------------
 ;; A line is either literal Scheme text to inline, or a tag whose emission the build
 ;; controls: 'prelude (the clojure.core blob, replaced by the shaken core under
-;; tree-shake), 'image + 'interp + 'compile-eval (the compiler & Tier-0 interpreter,
+;; tree-shake), 'image + 'interp + 'ondemand + 'compile-eval (the compiler and scripts,
 ;; dropped for a no-eval app).
 ;; Tagging keeps the splice/drop decisions off fragile substring matching.
 (define bld-runtime-manifest
@@ -1099,35 +1099,15 @@
        (bld-segment-count! out (+ (string-length line) 1))))))
 
 ;; --- lazy units of the seed (#2196) -------------------------------------------
-;; The jolt binary leaves two parts of the seed out of its boot and loads each
-;; the first time it is reached (ns.ss register-lazy-ns-unit!):
-;;
-;;   compiler-back  the image's back half: the passes and the emitter, which only
-;;                  a compile runs (compile-eval.ss)
-;;   prelude-tools  the prelude's clojure.pprint, clojure.repl and clojure.main,
-;;                  which a JVM does not load before they are required either
+;; Keep the compiler in the static boot image. Strict evaluation needs it even
+;; for a small -e, and loading it from a fasl would charge its code against the
+;; user's heap ceiling. Only the prelude tools load on demand (#2196).
 ;;
 ;; BLD-SEED-SPLIT-DIR, when set, is where each unit's forms go, as NAME.scm;
 ;; build-jolt.ss compiles them to the embedded fasls "lazy:NAME". #f, the default,
 ;; inlines the whole seed: an app build, the dev and gate boots.
 (define bld-seed-split-dir #f)
 (define (bld-seed-unit-scm name) (string-append bld-seed-split-dir "/" name ".scm"))
-;; Under the back's prefixes, the namespaces evaluation calls into all the same,
-;; each with its sub-namespaces: Tier-0's constant folding, numeric annotation
-;; and munging (interp.ss t0-const-fold-fn, t0-numeric-annotate-fn,
-;; t0-munge-name-fn), and the success-type checker every compiled form goes
-;; through, whose errors fail the form (compile-eval.ss jolt-check-run!).
-(define bld-image-front-keep
-  '("jolt.passes.fold" "jolt.passes.numeric" "jolt.backend-scheme.names"
-    "jolt.passes.types"))
-(define (bld-ns-under? prefix nm)
-  (let ((pn (string-length prefix)) (n (string-length nm)))
-    (or (string=? prefix nm)
-        (and (> n pn) (string=? (substring nm 0 pn) prefix)
-             (char=? (string-ref nm pn) #\.)))))
-(define (bld-image-back-ns? nm)
-  (and (not (exists (lambda (k) (bld-ns-under? k nm)) bld-image-front-keep))
-       (or (bld-ns-under? "jolt.passes" nm) (bld-ns-under? "jolt.backend-scheme" nm))))
 (define bld-prelude-tools-namespaces '("clojure.pprint" "clojure.repl" "clojure.main"))
 (define (bld-prelude-tools-ns? nm) (and (member nm bld-prelude-tools-namespaces) #t))
 (define (bld-image-text-index hay needle)
@@ -1144,13 +1124,6 @@
     (if (or (>= j (string-length text)) (char=? (string-ref text j) stop))
         (substring text start j)
         (loop (+ j 1)))))
-;; Image: the namespace a top-level form opens, or #f. Each namespace's forms
-;; start with the (create-ns 'NAME) its ns form lowered to.
-(define bld-image-create-ns-mark
-  "(var-deref \"clojure.core\" \"create-ns\") (jolt-symbol #f \"")
-(define (bld-image-form-ns text)
-  (let ((i (bld-image-text-index text bld-image-create-ns-mark)))
-    (and i (bld-text-until text (+ i (string-length bld-image-create-ns-mark)) #\"))))
 ;; Prelude: the namespace of the first thing a top-level form defines, or #f for
 ;; a form that defines nothing. The prelude opens no namespaces; each definition
 ;; names its own.
@@ -1171,15 +1144,9 @@
   (or (bld-image-text-index text (string-append "jv$" nm "/"))
       (bld-image-text-index text (string-append "\"" nm "\" \""))
       (bld-image-text-index text (string-append "\"" nm "\")"))))
-;; Inline LINE's seed file to OUT, except the forms of the unit NAME: those go to
-;; NAME.scm, and a registration of the unit is baked in after the rest. FORM-NS
-;; gives a form's namespace (#f: the previous form's); UNIT-NS? says whether a
-;; namespace is the unit's. ADOPT?: a form outside the unit that names one of its
-;; namespaces without defining anything (the prelude's doc attaches) moves into
-;; the unit, to run when it loads; without ADOPT? such a form stops the build.
-;; Either way no form left in the boot names the unit: its vars do not exist
-;; until the unit loads, and a reference made before that would see none.
-(define (bld-emit-seed-split! line out name form-ns unit-ns? adopt?)
+;; Keep the tools' definitions and doc attaches together. A boot form that
+;; defines something else must not refer to a var that has yet to load.
+(define (bld-emit-seed-split! line out name)
   (let ((path (bld-load-path line))
         (unit (open-output-file (bld-seed-unit-scm name) 'replace))
         (st (bld-make-form-state))
@@ -1189,10 +1156,10 @@
         (set! form (cons l form))
         (when (bld-scan-line! st l)
           (let* ((text (apply string-append (map (lambda (x) (string-append x "\n")) (reverse form))))
-                 (nm (form-ns text)))
+                 (nm (bld-prelude-form-ns text)))
             (set! form '())
             (when nm (set! cur nm))
-            (if (and cur (unit-ns? cur))
+            (if (and cur (bld-prelude-tools-ns? cur))
                 (begin
                   (unless (member cur unit-nses) (set! unit-nses (cons cur unit-nses)))
                   (put-string unit text))
@@ -1211,7 +1178,7 @@
              (put-string out text)
              (bld-segment-count! out (string-length text))
              (bld-segment-break! out))
-            ((and adopt? (not (cdr e)))
+            ((not (cdr e))
              (set! adopted (cons text adopted)))
             (else
              (error 'jolt-build
@@ -1231,7 +1198,7 @@
 ;; Inline the runtime manifest, dispatching on the manifest tags. core-strs (the
 ;; shaken clojure.core defs, or #f) replaces the 'prelude blob; drop-compiler? (a
 ;; closed AOT app that never compiles from source) omits 'image + 'interp +
-;; 'compile-eval — the analyzer/back end/interpreter are dead weight in the binary.
+;; 'ondemand + 'compile-eval, the compiler and script evaluator.
 (define (bld-emit-runtime out drop-compiler? core-strs)
   (set! bld-segment-out out)
   (set! bld-segment-pending 0)
@@ -1253,21 +1220,13 @@
                      (begin
                        (if bld-seed-split-dir
                            (bld-emit-seed-split! (cdr (assq 'prelude bld-tagged-loads)) out
-                                                 "prelude-tools" bld-prelude-form-ns
-                                                 bld-prelude-tools-ns? #t)
+                                                 "prelude-tools")
                            (bld-inline-line (cdr (assq 'prelude bld-tagged-loads)) out 0))
                        #t)))
                 ((memq entry '(image interp ondemand compile-eval))
-                 (cond
-                   (drop-compiler? #f)
-                   ((and (eq? entry 'image) bld-seed-split-dir)
-                    (bld-emit-seed-split! (cdr (assq entry bld-tagged-loads)) out
-                                          "compiler-back" bld-image-form-ns
-                                          bld-image-back-ns? #f)
-                    #t)
-                   (else
-                    (bld-inline-line (cdr (assq entry bld-tagged-loads)) out 0)
-                    #t)))
+                 (and (not drop-compiler?)
+                      (begin (bld-inline-line (cdr (assq entry bld-tagged-loads)) out 0)
+                             #t)))
                 (else
                  (bld-inline-line entry out 0)
                  #t))))

@@ -816,13 +816,6 @@
 ;; unregistered lambdas, no-inspector builds).
 (define (image-fnsrc-probe x)
   (guard (e (#t #f))
-    (or (image-fnsrc-hook x) (image-fnsrc-probe/registry x))))
-;; A procedure some other tier made answers its own (name . registration), or #f
-;; (interp.ss: a Tier-0 closure has no code name, but carries its literal's row
-;; and its captured values, given as constant lives).
-(define image-fnsrc-hook (lambda (x) #f))
-(define (image-fnsrc-probe/registry x)
-  (guard (e (#t #f))
     (let* ((info (sa-procedure-info x))
            (nm (and info (car info))))
       ;; No prefix test: a literal is bound under jfn$<ns>/<def>$<n>, a NAMED
@@ -874,13 +867,9 @@
   (if (not (or (procedure? x) (proc-name-of x)))
       jolt-nil
       (image-embed-plan* x)))
-;; Consulted before the registry: a procedure some other tier made (interp.ss
-;; Tier-0 closures) answers its own plan, or #f to fall through.
-(define image-embed-plan-hook (lambda (x) #f))
 (define (image-embed-plan* x)
   (let ((v (image-proc-verdict x)))
     (cond
-      ((and (eq? v 'refuse) (image-embed-plan-hook x)) => (lambda (plan) plan))
       ((eq? v 'refuse) jolt-nil)
       ((eq? v 'fn-ref)
        (let ((p (proc-name-of x)))
