@@ -20,7 +20,7 @@
 (defmacro one [] 1.0)
 (def c true)
 (defn typed-inits []
-  [(e (let [d (if c 1.0 2.0)] (/ d 0))) (e (let [d (do 1.0)] (/ d 0)))
+  [(e (let [d (if c 1.0 2.0)] (/ d 0))) (e (let [d (do (str c) 1.0)] (/ d 0)))
    (e (let [d (let [y 1.0] y)] (/ d 0))) (e (let [d (dret)] (/ d 0)))
    (e (let [d (Double/parseDouble "1.0")] (/ d 0))) (e (let [d (max 1.0 2.0)] (/ d 0)))
    (e (let [a (double-array [1.0]) d (aget a 0)] (/ d 0))) (e (let [d kd] (/ d 0)))
