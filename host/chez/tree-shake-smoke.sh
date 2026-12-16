@@ -253,6 +253,32 @@ run_local_case allow-dynamic-partial-app app.core "" "" bail "" \
 run_local_case allow-dynamic-eval-app app.core "" "" bail "" \
   "  app.core/compute -> clojure.core/eval"
 
+# Whole-program inference types a shaken program from the code it keeps:
+# wp-dead-app's dead def calls hot with a string, and hot unboxes to fl* only
+# when that call is left out.
+run_local_case wp-dead-app app.core "" '"app.core" "dead"'
+if [ -d "$tmp/wp-dead-app-shake.build" ] && ! grep -q 'fl\*' "$tmp/wp-dead-app-shake.build"/app-[0-9]*.ss; then
+  echo "  - wp-dead-app: FAIL (the dead caller still widened hot: no fl* in the shaken app)"; fail=1
+fi
+# Calls the fixpoint has to see or allow for, each of which gave a wrong answer
+# or crashed: from a macro's expander, ns metadata, a #tag's form, through #'f,
+# and to a ^:redef fn. The printed answers are the interpreter's.
+run_local_case wp-macro-app app.main "" ""
+run_local_case wp-open-calls-app app.core "" ""
+# A dead fn's inlined callee keeps a def whose init runs at load, which only the
+# emitted program shows: the build emits twice, the second time from clean
+# inline and link state, so the forward reference still fails.
+JOLT_WP_TRACE=1 run_local_case wp-retry-app app.core "" ""
+if [ -f "$tmp/wp-retry-app-shake-out" ] && ! grep -q 'emitting again' "$tmp/wp-retry-app-shake-out"; then
+  echo "  - wp-retry-app: FAIL (the fixture no longer makes the build emit again)"; fail=1
+fi
+for c in "wp-open-calls-app:9.0 9 [1 4] 16 3.0 6" "wp-retry-app:threw 3 9.0"; do
+  b="$tmp/${c%%:*}-shake"
+  if [ -x "$b" ] && [ "$("$b" 2>&1 | tr '\n' ' ' | sed 's/ $//')" != "${c#*:}" ]; then
+    echo "  - ${c%%:*}: FAIL (want '${c#*:}', got '$("$b" 2>&1 | head -5)')"; fail=1
+  fi
+done
+
 # …and a WRONG vouch fails by name. allow-dynamic-wrong-app vouches for a
 # dynaload whose computed require RUNS at -main and names a namespace the build
 # never baked, with its source on the roots. The vouch lets every build drop
