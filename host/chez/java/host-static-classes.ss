@@ -167,7 +167,7 @@
 ;; List.sort(Comparator): a nil comparator is the natural order; the sort is
 ;; stable, as the JDK's is.
 (define (jcoll-sorted elems cmp)
-  (list-sort (cmp->less (if (jolt-nil? cmp) jolt-compare cmp)) elems))
+  (list-sort (cmp->less (if (jolt-nil? cmp) tm-natural-compare cmp)) elems))
 ;; Replace the contents: a structural change (sort, removeIf); al-fill! writes
 ;; the same number of elements back in place, which is not one (a LinkedList's
 ;; sort and replaceAll go element by element through set on the JDK).
@@ -4140,11 +4140,20 @@
 ;; shared comparator seam, so a reify/deftype Comparator works here exactly as it
 ;; does in sort / sort-by.
 ;; JVM overloads: sort(a), sort(a, cmp), sort(a, from, to), sort(a, from, to, cmp).
-;; Two args means a comparator — sort(a, from) is not an overload.
+;; Two args means a comparator — sort(a, from) is not an overload. A nil one, or
+;; none, is the element type's own order: Double.compare over a double[] or
+;; float[], compareTo over a reference array.
+(define (arrays-natural-less? a)
+  (let ((kind (jolt-array-kind a)))
+    (cond ((memq kind '(double float))
+           (lambda (x y) (fx<? (jolt-double-compare x y) 0)))
+          ((na-ref-kind? kind) (cmp->less tm-natural-compare))
+          (else jolt-compare-less?))))
 (define (arrays-sort! a from to cmp)
+  (when (jolt-nil? a) (arrays-null-array "a"))
   (let* ((f (jnum->exact from))
          (t (if to (jnum->exact to) (ja-len a)))
-         (less? (cmp->less cmp))
+         (less? (if (jolt-nil? cmp) (arrays-natural-less? a) (cmp->less cmp)))
          (items (let loop ((i f) (acc '()))
                   (if (fx>=? i t) (reverse acc) (loop (fx+ i 1) (cons (ja-ref a i) acc))))))
     (let loop ((i f) (xs (list-sort less? items)))
@@ -4187,11 +4196,11 @@
              (string-append "Array index out of range: " (number->string i))))
 (define arrays-sort
   (case-lambda
-    ((a) (arrays-sort! a 0 #f jolt-compare))
+    ((a) (arrays-sort! a 0 #f jolt-nil))
     ((a cmp) (arrays-sort! a 0 #f cmp))
     ;; the range checked first, as Arrays.rangeCheck does
     ((a from to) (arrays-range-check! a (jnum->exact from) (jnum->exact to) "a")
-                 (arrays-sort! a from to jolt-compare))
+                 (arrays-sort! a from to jolt-nil))
     ((a from to cmp) (arrays-range-check! a (jnum->exact from) (jnum->exact to) "a")
                      (arrays-sort! a from to cmp))))
 
@@ -4420,6 +4429,9 @@
                                    (sys-arraycopy a f out 0 (min len (- alen f)))
                                    out))))
          (cons "sort" arrays-sort)
+         ;; parallelSort has sort's overloads and result; jolt sorts on the
+         ;; calling thread, which a JVM also does below its parallel threshold.
+         (cons "parallelSort" arrays-sort)
          (cons "compare" arrays-compare)
          (cons "compareUnsigned" arrays-compare-unsigned)
          (cons "mismatch" arrays-mismatch)

@@ -67,10 +67,14 @@
         ;; Comparable to their own class, so none of the checks below can fire
         ((and (fixnum? a) (fixnum? b)) (cond ((fx<? a b) -1) ((fx=? a b) 0) (else 1)))
         ((and (string? a) (string? b)) (jolt-compare a b))
-        ((and (flonum? a) (flonum? b)) (jolt-compare a b))
+        ;; Double.compareTo is Double.compare, not clojure.core/compare: NaN after
+        ;; everything and equal to itself, -0.0 before 0.0. compare answers 0 for
+        ;; a NaN on either side, which is no order to sort or key a tree by.
+        ((and (flonum? a) (flonum? b)) (jolt-double-compare a b))
         ((or (jolt-nil? a) (jolt-nil? b)) (throw-jvm 'NullPointerException jolt-nil))
         ((not (tm-comparable? a))
          (jolt-checkcast-fail a "java.lang.Comparable"))
+        ((and (jfloat? a) (jfloat? b)) (jolt-double-compare a b))
         ((and (number? a) (number? b))
          (let ((ca (tm-number-class a)) (cb (tm-number-class b)))
            (if (or (string=? ca cb) (string=? ca "clojure.lang.Ratio"))
