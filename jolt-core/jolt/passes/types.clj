@@ -79,8 +79,11 @@
    :collecting-fields? (atom false)
    :wp-field-joins (atom {})
    :wp-field-demote (atom #{})
+   :wp-demote-info (atom {})
    :wp-seeds (atom {})
    :wp-num-seeds (atom {})
+   ;; last whole-program round for wp-explain (no live IR nodes retained)
+   :wp-last (atom nil)
    ;; the contagion channel — inferred field types + the devirt-clone bookkeeping
    ;; the back-end emit path reads (via the back-end emit-unit pointer, since emit
    ;; threads no unit): the lean field-types the walk reads for an untagged record
@@ -173,13 +176,17 @@
 ;; order and per-node walk order, from the ops each node's LAST walk recorded —
 ;; the sequence an all-node pass would have written. nil outside a wp-pass walk
 ;; (the ops then fold into the unit accumulator directly, as before).
-(def ^:dynamic *wp-node-cells* nil) ; [join-ops-atom demote-keys-atom] or nil
-(defn- record-ctor-join! [env vk fields ats]
+(def ^:dynamic *wp-node-cells* nil) ; [join-ops-atom demote-keys-atom demote-info-atom] or nil
+(defn- record-ctor-join! [env vk fields ats pos]
   (if *wp-node-cells*
-    (swap! (nth *wp-node-cells* 0) conj [vk fields ats])
+    (swap! (nth *wp-node-cells* 0) conj [vk fields ats pos])
     (swap! (:wp-field-joins (:unit env)) join-ctor-args vk fields ats)))
-(defn- record-ctor-demote! [env ck]
-  (swap! (if *wp-node-cells* (nth *wp-node-cells* 1) (:wp-field-demote (:unit env))) conj ck))
+(defn- record-ctor-demote! [env ck reason pos]
+  (if *wp-node-cells*
+    (do (swap! (nth *wp-node-cells* 1) conj ck)
+        (swap! (nth *wp-node-cells* 2) assoc ck {:reason reason :pos pos}))
+    (do (swap! (:wp-field-demote (:unit env)) conj ck)
+        (swap! (:wp-demote-info (:unit env)) assoc ck {:reason reason :pos pos}))))
 
 ;; fns that RETURN an element of their (first) collection arg, so a lookup on the
 ;; result of (rand-nth coll-of-structs) etc. types as the element.
@@ -624,7 +631,7 @@
 ;; can't attribute to a proven record demotes every record declaring :k (sound: an
 ;; untyped c could be any of them). Escapes/apply are caught via the escapes box
 ;; (a ->Name in value position -> demote), handled in wp-infer!.
-(defn- record-ctor-site! [fnode args ares env]
+(defn- record-ctor-site! [fnode args ares env pos]
   (let [vk (var-key fnode)
         shapes (get env :record-shapes)
         entry (get shapes vk)
@@ -637,17 +644,17 @@
       (and entry (= n (count (get entry :fields)))
            (not (= (get env :map->-ctor-key) vk))
            (not (map->-self-for-record? (get env :self-name) vk)))
-      (record-ctor-join! env vk (get entry :fields) ats)
+      (record-ctor-join! env vk (get entry :fields) ats pos)
       (and (nil? entry) (.startsWith ^String (get fnode :name) "map->"))
       (let [ck (str (get fnode :ns) "/->" (.substring ^String (get fnode :name) 5))]
-        (when (contains? shapes ck) (record-ctor-demote! env ck)))
+        (when (contains? shapes ck) (record-ctor-demote! env ck "map-> constructor" pos)))
       (and (= "clojure.core" (get fnode :ns)) (= (get fnode :name) "assoc")
            (= n 3) (= :const (get (nth args 1) :op)) (keyword? (get (nth args 1) :val)))
       (let [coll-t (ty (nth ares 0)) kw (get (nth args 1) :val)]
         (when-not (record-t? coll-t)
           (doseq [[ck e] shapes]
             (when (contains? (into #{} (get e :fields)) kw)
-              (record-ctor-demote! env ck)))))
+              (record-ctor-demote! env ck "assoc on an untyped map" pos)))))
       :else nil)))
 
 ;; A parameter carrying a primitive tag jolt acts on nowhere (analyzer
@@ -708,7 +715,7 @@
 
 ;; Collect this call's arg types for whole-program param inference.
 (defn- collect-call-types! [c ares env]
-  (let [fnode (:fnode c) args (:args c)]
+  (let [fnode (:fnode c) args (:args c) pos (get (:node c) :pos)]
     (when (:var? c)
       ;; a `defn` recurses through its own VAR, so a self-recursion is a var-call
       ;; here (not the :local case below). When the callee is the enclosing def,
@@ -721,7 +728,8 @@
                  [(var-key fnode)
                   (if self?
                     (self-rec-argtys args ares (get env :self-params))
-                    (mapv (fn [r] (erase-decl (ty r))) ares))]))))
+                    (mapv (fn [r] (erase-decl (ty r))) ares))
+                  pos]))))
     ;; a named fn calling itself binds its name as a :local, so the recursion is
     ;; invisible to the var-call collection above — yet it constrains the fn's own
     ;; params. Collect it under the fn's var-key so the whole-program fixpoint joins
@@ -730,7 +738,7 @@
     (when (and *collect-self-rec?* (= :local (get fnode :op)) (get env :self-key)
                (= (get fnode :name) (get env :self-name)))
       (swap! (get env :calls) conj
-             [(get env :self-key) (self-rec-argtys args ares (get env :self-params))]))))
+             [(get env :self-key) (self-rec-argtys args ares (get env :self-params)) pos]))))
 
 ;; success-type check at this call, reusing the arg types just computed (jolt
 ;; audit): core error domains always, user-fn domains in strict mode.
@@ -823,7 +831,7 @@
     (when-not (get env :checking?) (collect-call-types! c ares env))
     ;; collect ctor-site arg types for field-type inference (wp fixpoint's final pass)
     (when (and iscall-var @(:collecting-fields? (:unit env)))
-      (record-ctor-site! fnode args ares env))
+      (record-ctor-site! fnode args ares env (get node :pos)))
     (check-call! c ares callee-t env)
     (let [pm (and iscall-var (protocol-method-of env fnode))
           devirt (devirt-target pm (:n c) ares)
@@ -1031,7 +1039,8 @@
     ;; so its args constrain them like a self-call — collect under the fn key.
     (when (and *collect-self-rec?* (not (get env :in-loop?)) (get env :self-key))
       (swap! (get env :calls) conj
-             [(get env :self-key) (self-rec-argtys (get node :args) ares (get env :self-params))]))
+             [(get env :self-key) (self-rec-argtys (get node :args) ares (get env :self-params))
+              (get node :pos)]))
     [:any (assoc-ir node :args (nds (get node :args) ares))]))
 
 ;; one arity of a fn literal: its params shadow the enclosing tenv (see infer-fn).
@@ -1667,14 +1676,14 @@
       (infer-body unit node {}))))
 
 ;; the memo entry a fresh walk `r` of a node leaves for the next pass.
-(defn- wp-memo-entry [old rets rk seeds r cells]
+(defn- wp-memo-entry [old rets rk seeds r cells owner]
   (let [calls (nth r 2)
         deps (cond-> (into (or (:deps old) (sorted-set)) (wp-call-keys calls))
                rk (conj rk))]
     {:deps deps
      :vals (reduce (fn [m d] (assoc m d (get rets d))) {} deps)
-     :seeds seeds :ret (when rk (nth r 0)) :calls calls
-     :join-ops @(nth cells 0) :demotes @(nth cells 1)}))
+     :seeds seeds :ret (when rk (nth r 0)) :calls calls :owner owner
+     :join-ops @(nth cells 0) :demotes @(nth cells 1) :demote-info @(nth cells 2)}))
 
 ;; one node's step of wp-pass. ctx is {:unit :spec :ptypes :rets}.
 (defn- wp-pass-node [ctx acc i node]
@@ -1686,12 +1695,12 @@
         old (nth (:memo acc) i)]
     (if (wp-skippable? old seeds rets)
       (wp-contribute acc spec rk (:ret old) (:calls old) :skipped)
-      (let [cells (when-not wp-memo-off? [(atom []) (atom [])])
+      (let [cells (when-not wp-memo-off? [(atom []) (atom []) (atom {})])
             r (wp-walk-node (:unit ctx) node s k seeds cells)
             acc (wp-contribute acc spec rk (nth r 0) (nth r 2) :walked)]
         (if wp-memo-off?
           acc
-          (assoc-in acc [:memo i] (wp-memo-entry old rets rk seeds r cells)))))))
+          (assoc-in acc [:memo i] (wp-memo-entry old rets rk seeds r cells k)))))))
 
 (defn- wp-pass [unit nodes spec ks ptypes rets memo]
   ;; the unmemoized pass writes the unit accumulator as it walks (the pre-memo
@@ -1699,7 +1708,8 @@
   ;; alone and wp-replay-ctor-ops! rebuilds it once after convergence.
   (when wp-memo-off?
     (reset! (:wp-field-joins unit) {})
-    (reset! (:wp-field-demote unit) #{}))
+    (reset! (:wp-field-demote unit) #{})
+    (reset! (:wp-demote-info unit) {}))
   (let [ctx {:unit unit :spec spec :ptypes ptypes :rets rets}]
     (reduce
       (fn [acc [i node]] (wp-pass-node ctx acc i node))
@@ -1715,11 +1725,13 @@
 (defn- wp-replay-ctor-ops! [unit memo]
   (reset! (:wp-field-joins unit) {})
   (reset! (:wp-field-demote unit) #{})
+  (reset! (:wp-demote-info unit) {})
   (doseq [m memo]
     (when m
-      (doseq [[vk fields ats] (:join-ops m)]
+      (doseq [[vk fields ats _pos] (:join-ops m)]
         (swap! (:wp-field-joins unit) join-ctor-args vk fields ats))
-      (doseq [ck (:demotes m)] (swap! (:wp-field-demote unit) conj ck)))))
+      (doseq [ck (:demotes m)] (swap! (:wp-field-demote unit) conj ck))
+      (swap! (:wp-demote-info unit) merge (:demote-info m)))))
 
 ;; iterate ptypes/rets to a fixpoint with back-edge collection on or off. Returns
 ;; [converged? ptypes rets] so the caller can chain one phase into the next.
@@ -1795,7 +1807,7 @@
 ;; One round of wp-infer!'s outer field-type loop: run the (converging) param
 ;; fixpoint with `ftypes` installed as the lean field types, then derive the field
 ;; types from the converged pass's ctor-site joins. Returns {:param-converged?
-;; :ft-stable? :sound? :ptypes :ftypes :rich-ftypes}.
+;; :ft-stable? :sound? :ptypes :ftypes :rich-ftypes :memo :demote-info}.
 (defn- wp-field-round [unit nodes spec ks ftypes]
   (reset! (:field-types unit) ftypes)
   (let [[param-converged? new-ptypes ctor-memo] (wp-param-fixpoint unit nodes spec ks)
@@ -1806,7 +1818,8 @@
         ft-stable? (= new-ftypes ftypes)]
     {:param-converged? param-converged? :ft-stable? ft-stable?
      :sound? (and param-converged? ft-stable?)
-     :ptypes new-ptypes :ftypes new-ftypes :rich-ftypes new-rich-ftypes}))
+     :ptypes new-ptypes :ftypes new-ftypes :rich-ftypes new-rich-ftypes
+     :memo ctor-memo :demote-info @(:wp-demote-info unit)}))
 
 ;; Install the outcome of the last field round on the unit; answers sound?.
 (defn- wp-install-result! [unit nodes spec ks round]
@@ -1868,9 +1881,199 @@
             (println (str "[wp] field round " ft-iter " params-converged? " (:param-converged? round)
                           " fields-stable? " (:ft-stable? round) " field-types " (count (:ftypes round)))))
           (if (or (:sound? round) (>= ft-iter 8))
-            (wp-install-result! unit nodes spec ks round)
+            (let [sound? (wp-install-result! unit nodes spec ks round)]
+              (reset! (:wp-last unit)
+                      {:sound? sound?
+                       :param-converged? (:param-converged? round)
+                       :ft-stable? (:ft-stable? round)
+                       :ptypes (:ptypes round)
+                       :ftypes (:ftypes round)
+                       :memo (:memo round)
+                       :escaped (set (collected-escapes unit))
+                       :demote-info (:demote-info round)
+                       :spec spec
+                       :namespaces (set (map (fn [n] (get n :ns)) nodes))
+                       :field-types (if sound? (:ftypes round) {})})
+              sound?)
             (recur (inc ft-iter) (:ftypes round)))))
       (finally (reset! (:collecting-fields? unit) false))))))
+
+;; --- why a slot stayed :any ------------------------------------------------
+;; wp-infer! leaves its last round's seeds, call sites (owner/type/position),
+;; ctor-site joins and demotion notes on the unit for wp-explain. The report is
+;; built on demand, so ordinary compiles pay only for keeping those records.
+(defn- wp-pos-str [pos]
+  (if (and (map? pos) (some? (:line pos)))
+    (str (or (:file pos) "<source>") ":" (:line pos) ":" (or (:column pos) 0))
+    "<unknown position>"))
+(defn- wp-type-str [t]
+  (if (nil? t) "unknown" (str t)))
+(defn- wp-fqn-ns [fqn]
+  (let [i (.indexOf ^String fqn "/")]
+    (if (>= i 0) (.substring ^String fqn 0 i) fqn)))
+(defn- wp-site-lines [sites]
+  (mapv (fn [s]
+          (str "- " (:owner s) " at " (wp-pos-str (:pos s))
+               (if (some? (:index s)) (str " arg " (inc (:index s))) "")
+               " passes " (wp-type-str (:type s))))
+        sites))
+(defn- wp-call-sites
+  [memo k]
+  (reduce
+    (fn [acc m]
+      (if (nil? m)
+        acc
+        (reduce
+          (fn [acc c]
+            (if (= (nth c 0) k)
+              (let [args (nth c 1)
+                    pos (get c 2 nil)
+                    owner (or (get m :owner) "<top-level>")]
+                (reduce
+                  (fn [acc i]
+                    (conj acc {:index i :type (nth args i nil) :pos pos :owner owner}))
+                  acc (range (count args))))
+              acc))
+          acc (or (get m :calls) []))))
+    [] memo))
+(defn- wp-field-sites
+  [memo ctor-key field-idx]
+  (reduce
+    (fn [acc m]
+      (if (nil? m)
+        acc
+        (reduce
+          (fn [acc op]
+            (let [ats (nth op 2)]
+              (if (and (= (nth op 0) ctor-key) (< field-idx (count ats)))
+                (conj acc {:type (nth ats field-idx nil) :pos (get op 3 nil)
+                           :owner (or (get m :owner) "<top-level>")})
+                acc)))
+          acc (or (get m :join-ops) []))))
+    [] memo))
+(defn- wp-param-reasons [last k _i t sites]
+  (let [types (distinct (map (fn [s] (:type s)) sites))
+        any? (boolean (some (fn [x] (or (nil? x) (= x :any))) types))
+        concrete (filter (fn [x] (and (some? x) (not= x :any))) types)]
+    (cond
+      (not (:sound? last))
+      [(str "whole-program fixpoint did not converge (params=" (:param-converged? last)
+            ", fields=" (:ft-stable? last) "); no seeds are trusted")]
+      (contains? (:escaped last) k)
+      ["the fn escapes (used as a value, not only called); its callers are unknown"]
+      (empty? sites)
+      ["no call site provides a type for this parameter"]
+      (> (count concrete) 1)
+      (concat [(str "conflicting call-site types" (if any? " (and an untyped value):" ":"))]
+              (wp-site-lines sites))
+      any?
+      (concat ["an untyped value reaches the parameter:"]
+              (wp-site-lines (filter (fn [s] (let [ty (:type s)] (or (nil? ty) (= ty :any)))) sites)))
+      :else
+      [(str "joined type " (wp-type-str t) " produced no seed")])))
+(defn- wp-field-reasons [last unit ctor-key field-idx sites]
+  (let [types (distinct (map (fn [s] (:type s)) sites))
+        any? (boolean (some (fn [x] (or (nil? x) (= x :any))) types))
+        concrete (filter (fn [x] (and (some? x) (not= x :any))) types)
+        demoted (get (:demote-info last) ctor-key)]
+    (cond
+      (not (:sound? last))
+      ["whole-program fixpoint did not converge; field types were dropped"]
+      (contains? (:escaped last) ctor-key)
+      ["record constructor escapes (used as a value); field types were dropped"]
+      (some? demoted)
+      [(str "field inference was demoted by " (:reason demoted)
+            " at " (wp-pos-str (:pos demoted)) ". "
+            "The record may be written through an untyped map.")]
+      (empty? sites)
+      ["no constructor sites in the program"]
+      (> (count concrete) 1)
+      (concat [(str "conflicting constructor-site arg types" (if any? " (and an untyped value):" ":"))]
+              (wp-site-lines sites))
+      any?
+      (concat ["an untyped value reaches the field from:"] (wp-site-lines sites))
+      :else
+      (let [j (reduce (fn [a x] (join a x)) (first concrete) (rest concrete))]
+        [(str "joined ctor-site type " (wp-type-str j)
+              " is not kept in shallow field types (only :double, records and nilable concrete types are)")]))))
+
+(defn wp-explain
+  "Return a human-readable report of the last whole-program inference run on
+  UNIT: seeded params and record fields, plus why each unseeded slot stayed
+  :any (escaping fn/constructor, conflicting call sites with positions, a
+  demoted constructor, no call sites, or a fixpoint that did not converge).
+  Returns nil before wp-infer! has run."
+  [unit]
+  (when-let [last @(:wp-last unit)]
+    (let [spec (or (:spec last) {})
+          ftypes (or (:field-types last) {})
+          memo (or (:memo last) [])
+          shapes0 (or (get @(:config unit) :record-shapes) {})
+          program-ns (or (:namespaces last) #{})
+          used-ctors (reduce
+                       (fn [acc m]
+                         (if (nil? m)
+                           acc
+                           (reduce (fn [acc op] (conj acc (nth op 0)))
+                                   acc (or (get m :join-ops) []))))
+                       (into (set (keys (:demote-info last))) (:escaped last))
+                       memo)
+          record-shape? (fn [k]
+                          (or (contains? program-ns (wp-fqn-ns k))
+                              (contains? used-ctors k)))
+          shapes (reduce-kv (fn [m k v] (if (record-shape? k) (assoc m k v) m))
+                            {} shapes0)
+          head (str "whole-program inference explain:\n"
+                    "  converged: " (:sound? last)
+                    " (params=" (:param-converged? last)
+                    ", fields=" (:ft-stable? last) ")\n")
+          lines (atom [head])]
+      (swap! lines into
+             (mapcat
+               (fn [k]
+                 (let [s (get spec k)
+                       params (get s :params)
+                       pv (get (:ptypes last) k)]
+                   (mapcat
+                     (fn [i]
+                       (let [nm (nth params i)
+                             t (get pv i nil)
+                             seeded-t (or (get (get @(:wp-seeds unit) k) nm)
+                                          (get (get @(:wp-num-seeds unit) k) nm))
+                             seeded? (some? seeded-t)
+                             sites (filter (fn [x] (= (:index x) i)) (wp-call-sites memo k))
+                             base [(str "  def " k "\n    param " nm ": "
+                                        (if seeded?
+                                          (str (wp-type-str seeded-t) " (seeded)")
+                                          ":any (no seed)")
+                                        "\n")]]
+                         (if seeded?
+                           base
+                           (into base
+                                 (map (fn [r] (str "      " r "\n"))
+                                      (wp-param-reasons last k i t sites))))))
+                     (range (count params)))))
+               (keys spec)))
+      (swap! lines into
+             (mapcat
+               (fn [ctor-key]
+                 (let [fields (get (get shapes ctor-key) :fields)
+                       fmap (get ftypes ctor-key)]
+                   (mapcat
+                     (fn [i]
+                       (let [fw (nth fields i)
+                             t (get fmap fw nil)
+                             sites (wp-field-sites memo ctor-key i)]
+                         (if (and (some? t) (not= t :any))
+                           [(str "  record " ctor-key "\n    field " fw ": "
+                                 (wp-type-str t) " (inferred)\n")]
+                           (into [(str "  record " ctor-key "\n    field " fw
+                                        ": :any / no field type\n")]
+                                 (map (fn [r] (str "      " r "\n"))
+                                      (wp-field-reasons last unit ctor-key i sites))))))
+                     (range (count fields)))))
+               (keys shapes)))
+      (reduce (fn [s line] (str s line)) "" @lines))))
 
 ;; Piggyback checking (jolt audit). In direct-link mode infer-top already runs
 ;; one inference pass for specialization; turning checking? on during it makes

@@ -1143,6 +1143,7 @@
 ;; :hint/:devirt annotations). Optimized builds only; registries come from the
 ;; runtime tables populated as the app loaded.
 (define jolt-wp-infer!             (var-deref "jolt.passes.types" "wp-infer!"))
+(define jolt-wp-explain            (var-deref "jolt.passes.types" "wp-explain"))
 (define jolt-wp-set-record-shapes! (var-deref "jolt.passes.types" "set-record-shapes!"))
 (define jolt-wp-set-proto-methods! (var-deref "jolt.passes.types" "set-protocol-methods!"))
 (define jolt-wp-host-record-shapes (var-deref "jolt.host" "record-shapes"))
@@ -1292,8 +1293,12 @@
                                                      " of " (number->string (length all-nodes)) "\n")))
                            kept)
                          all-nodes)))
-      (ei-timed "wp: fixpoint"
-        (lambda () (jolt-wp-infer! (ei-unit) (apply jolt-vector wp-nodes)))))
+      (let ((res (ei-timed "wp: fixpoint"
+                   (lambda () (jolt-wp-infer! (ei-unit) (apply jolt-vector wp-nodes))))))
+        (when (getenv "JOLT_WP_EXPLAIN")
+          (let ((s (jolt-wp-explain (ei-unit))))
+            (when s (display s (current-error-port)))))
+        res))
     ;; contagion clone-site pre-pass: an impl worth a specialized clone is one that is
     ;; BOTH contagion-eligible (:num field beside a proven :double) AND reached by a
     ;; devirtualized call site. Run per-ns after wp-infer! (rich field types must be
