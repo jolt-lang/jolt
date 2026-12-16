@@ -149,7 +149,7 @@
      (classes "PriorityBlockingQueue" "java.util.concurrent.PriorityBlockingQueue")
      (statics)
      (methods)
-     (tags "jx-pbq" "jx-pbq-itr")
+     (tags "jx-pbq" "jx-pbq-itr" "jx-spl:java.util.concurrent.PriorityBlockingQueue$PBQSpliterator")
      (vars)
      (supers
        ("java.util.concurrent.PriorityBlockingQueue" "java.util.AbstractQueue" "java.util.concurrent.BlockingQueue" "java.io.Serializable")
