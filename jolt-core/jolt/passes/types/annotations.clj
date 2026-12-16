@@ -1,6 +1,7 @@
 (ns jolt.passes.types.annotations
   "Pure IR annotations derived from inferred call and result types."
   (:require [jolt.ir :refer [ann-ir]]
+            [jolt.op-registry :as op-registry]
             [jolt.passes.types.lattice :refer [nilable? strip-nilable]]))
 
 (defn annotate-numeric-read [node rt maybe-dbl]
@@ -34,8 +35,5 @@
 ;; second emit path.
 (defn str-prim-op [cn n ares]
   (let [all-str? (and (pos? n) (every? (fn [r] (= :str (nth r 0))) ares))]
-    (cond
-      (and (= cn "count") (= n 1) all-str?) "jolt-str-count"
-      (and (= cn "str") (= n 2) all-str?) "jolt-str-cat2"
-      (and (= cn "str") (= n 3) all-str?) "jolt-str-cat3"
-      :else nil)))
+    (when all-str?
+      (get (get (get op-registry/op-registry cn) :str-prim) n nil))))

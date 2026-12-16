@@ -198,7 +198,7 @@
 
 ;; fns that RETURN an element of their (first) collection arg, so a lookup on the
 ;; result of (rand-nth coll-of-structs) etc. types as the element.
-(def ^:private elem-fns #{"rand-nth" "first" "peek" "last" "nth" "fnext" "second"})
+(def ^:private elem-fns op-registry/elem-fns)
 
 ;; Predicate folding lives in jolt.passes.types.narrow; the host's run-infer gate
 ;; still reaches pred-on by name in this namespace.
@@ -363,9 +363,7 @@
 ;; param of the fn receives an element. reduce is
 ;; handled separately (its arity changes the coll position, and its closure
 ;; also takes an accumulator).
-(def ^:private hof-table
-  {"map" {:epos 0} "mapv" {:epos 0} "filter" {:epos 0} "filterv" {:epos 0}
-   "keep" {:epos 0} "remove" {:epos 0} "run!" {:epos 0} "mapcat" {:epos 0}})
+(def ^:private hof-table op-registry/hof-table)
 
 (defn- infer-fn-seeded
   "Infer a fn-literal passed to a HOF, seeding the given params to element/accum
@@ -673,6 +671,7 @@
                             "` is ignored — jolt honours " honoured-prim-tags
                             " on a binding")}))
         (get a :dead-hints)))
+
 
 (defn- call-shape
   "An :invoke node split once into the parts the call patterns dispatch on: the
@@ -1847,17 +1846,10 @@
             (recur (inc ft-iter) (:ftypes round)))))
       (finally (reset! (:collecting-fields? unit) false)))))))
 
-(defn wp-converged?
-  "Whether the last whole-program inference on UNIT converged with trusted seeds.
-  False when the last run hit its round cap and dropped every seed/field type."
-  [unit]
-  (boolean (:sound? @(:wp-last unit))))
-
-(defn wp-explain
-  "Return a human-readable report of UNIT's immutable last inference snapshot.
-  Returns nil before wp-infer! has run."
-  [unit]
-  (explain/wp-explain @(:wp-last unit)))
+(def ^{:doc "Whether UNIT's last whole-program inference converged with trusted seeds."
+       :arglists '([unit])} wp-converged? explain/converged?)
+(def ^{:doc "Return UNIT's immutable last inference report, or nil before inference."
+       :arglists '([unit])} wp-explain explain/unit-report)
 
 ;; Piggyback checking (jolt audit). In direct-link mode infer-top already runs
 ;; one inference pass for specialization; turning checking? on during it makes

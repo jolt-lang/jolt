@@ -44,7 +44,25 @@
                      non-integer and are OUT.
     :foldable?       a seed-tier pure numeric fn that constant-folds at compile
                      time (fold/foldable's key set). min/max/abs are OUT: they live
-                     in a later core tier that isn't loaded when fold loads.")
+                     in a later core tier that isn't loaded when fold loads.
+    :ret             result type category for inference's result tables (:str,
+                     :vec); derived vector-ret-fns/str-ret-fns.
+    :elem?           result is an element of arg 0 (first/nth/peek/...); derived
+                     elem-fns.
+    :hof-pos         fn-arg index a HOF seeds with the collection's element type
+                     (map/mapv/filter/...); derived hof-table.
+    :arg0-seqable?   arg 0 must be seqable/countable; derived seq-ops for the
+                     success-type error domain.
+    :str-prim        {arity proc} friendly primitive a proven-string call lowers
+                     to (count -> jolt-str-count, str -> jolt-str-cat2/3).
+    :may-nil?        the result may be nil at a non-identity arity; derived
+                     may-nil-ops (nil contract). Unary :arg1-identity? ops carry
+                     their nilable arity through that field instead, so the two
+                     fields may coexist.
+
+  Non-core return facts use row registries in this same leaf namespace:
+    library-ret-registry  [namespace op] -> {:ret category}
+    interop-ret-registry  [receiver method] -> {:ret category}")
 
 (def op-registry
   ;; arithmetic
@@ -158,11 +176,24 @@
    "__unchecked-dec-int"       {:call "jolt-uncdeciw" :arity #(= % 1) :num-result? true}
    "__unchecked-negate-int"    {:call "jolt-uncnegiw" :arity #(= % 1) :num-result? true}
    ;; collections
-   "vector"      {:call "jolt-vector"}
+   "vector"      {:call "jolt-vector" :ret :vec}
+   ;; result-shape / type-inference facts (no native call of their own)
+   "vec"         {:ret :vec}
+   "mapv"        {:ret :vec :hof-pos 0}
+   "filterv"     {:ret :vec :hof-pos 0}
+   "subvec"      {:ret :vec}
+   "str"         {:ret :str :str-prim {2 "jolt-str-cat2" 3 "jolt-str-cat3"}}
+   "name"        {:ret :str}
+   "pr-str"      {:ret :str}
+   "format"      {:ret :str}
+   ;; element-returning reads (elem-fns) and nil contracts
+   "rand-nth"    {:elem? true :may-nil? true}
+   "fnext"       {:elem? true :may-nil? true}
+   "second"      {:elem? true :may-nil? true}
    "hash-map"    {:call "jolt-hash-map-fn"}
    "hash-set"    {:call "jolt-hash-set"}
    "conj"        {:call "jolt-conj"    :arity #(>= % 1) :fixed {2 "jolt-conj2"}}
-   "get"         {:call "jolt-get"     :arity #(or (= % 2) (= % 3)) :pure? true}
+   "get"         {:call "jolt-get"     :arity #(or (= % 2) (= % 3)) :pure? true :may-nil? true}
    ;; Reads a deftype/defrecord's DECLARED slot, bypassing the get path — the
    ;; deftype macro binds each immutable field with it. Not a public name: a
    ;; type declaring clojure.lang.ILookup answers get through its own valAt, and
@@ -178,8 +209,10 @@
    "__deftype-slot" {:call "jrec-slot-read" :arity #(= % 4) :pure? true}
    "__deftype-mutable-slot" {:call "jrec-slot-read" :arity #(= % 4)}
    "__deftype-slot-set!" {:call "jrec-slot-write!" :arity #(= % 5)}
-   "nth"         {:call "jolt-nth"     :arity #(or (= % 2) (= % 3))}
-   "count"       {:call "jolt-count"   :arity #(= % 1) :num-result? true}
+   "nth"         {:call "jolt-nth"     :arity #(or (= % 2) (= % 3))
+                  :elem? true :arg0-seqable? true :may-nil? true}
+   "count"       {:call "jolt-count"   :arity #(= % 1) :num-result? true
+                  :arg0-seqable? true :str-prim {1 "jolt-str-count"}}
    "assoc"       {:call "jolt-assoc"   :arity #(and (>= % 3) (odd? %))
                   :fixed {3 "jolt-assoc3"}}
    "dissoc"      {:call "jolt-dissoc"  :arity #(>= % 1) :fixed {2 "jolt-dissoc2"}}
@@ -187,7 +220,7 @@
    ;; :inline-only? — jolt-find2 answers for the native map and hands everything
    ;; else to clojure.core/find-other, so it is only the 2-arity call form; a
    ;; value-position `find` still resolves to the overlay var.
-   "find"        {:call "jolt-find2"  :arity #(= % 2) :inline-only? true}
+   "find"        {:call "jolt-find2"  :arity #(= % 2) :inline-only? true :may-nil? true}
    ;; The two halves of every `lazy-seq` form (00-syntax.clj): the node over the
    ;; thunk, and the body's answer as a seq. Not public names -- the macro's
    ;; expansion is their only caller -- so nothing rebinds them, and through their
@@ -209,7 +242,7 @@
    "__chunk-after" {:call "doseq-chunk-after" :arity #(= % 1)}
    "__chunk-nth"   {:call "doseq-chunk-nth" :arity #(= % 2)}
    "empty?"      {:call "jolt-empty?"   :arity #(= % 1) :bool? true}
-   "peek"        {:call "jolt-peek"    :arity #(= % 1)}
+   "peek"        {:call "jolt-peek"    :arity #(= % 1) :elem? true :may-nil? true}
    "pop"         {:call "jolt-pop"     :arity #(= % 1)}
    ;; deref is deliberately NOT here. A lowered op bypasses its var for good, and
    ;; clojure.core/deref is a var libraries rebind: glimmer.ratom replaces it so
@@ -233,17 +266,20 @@
    "aset"    {:call "jolt-aset3"  :arity #(= % 3) :inline-only? true}
    "alength" {:call "jolt-alength" :arity #(= % 1) :num-result? true}
    ;; seq
-   "first"   {:call "jolt-first"   :arity #(= % 1)}
-   "rest"    {:call "jolt-rest"    :arity #(= % 1)}
-   "next"    {:call "jolt-next"    :arity #(= % 1)}
-   "seq"     {:call "jolt-seq"     :arity #(= % 1)}
+   "first"   {:call "jolt-first"   :arity #(= % 1) :elem? true :arg0-seqable? true :may-nil? true}
+   "rest"    {:call "jolt-rest"    :arity #(= % 1) :arg0-seqable? true}
+   "next"    {:call "jolt-next"    :arity #(= % 1) :arg0-seqable? true :may-nil? true}
+   "seq"     {:call "jolt-seq"     :arity #(= % 1) :arg0-seqable? true :may-nil? true}
    "cons"    {:call "jolt-cons"    :arity #(= % 2)}
    "list"    {:call "jolt-list"}
    "reverse" {:call "jolt-reverse" :arity #(= % 1)}
-   "last"    {:call "jolt-last"    :arity #(= % 1)}
-   "map"     {:call "jolt-map"     :arity #(>= % 2)}
-   "filter"  {:call "jolt-filter"  :arity #(= % 2)}
-   "remove"  {:call "jolt-remove"  :arity #(= % 2)}
+   "last"    {:call "jolt-last"    :arity #(= % 1) :elem? true :may-nil? true}
+   "map"     {:call "jolt-map"     :arity #(>= % 2) :hof-pos 0}
+   "filter"  {:call "jolt-filter"  :arity #(= % 2) :hof-pos 0}
+   "remove"  {:call "jolt-remove"  :arity #(= % 2) :hof-pos 0}
+   "keep"    {:hof-pos 0}
+   "run!"    {:hof-pos 0}
+   "mapcat"  {:hof-pos 0}
    "reduce"  {:call "jolt-reduce"  :arity #(or (= % 2) (= % 3))}
    "reduce-kv" {:call "jolt-reduce-kv" :arity #(= % 3)}
    "into"    {:call "jolt-into"    :arity #(= % 2)}
@@ -337,15 +373,17 @@
         op-registry))
 
 ;; Every bare Scheme identifier the registry drives the back end to emit — each
-;; :call/:dbl/:lng/:value/:bd name plus each :fixed helper. The back end unions
-;; this with its own closed set of runtime helpers for the local-shadow guard.
+;; :call/:dbl/:lng/:value/:bd name plus each :fixed helper and :str-prim proc.
+;; The back end unions this with its own closed set of runtime helpers for the
+;; local-shadow guard.
 (def registry-emitted-names
   (into #{}
         (comp (mapcat (fn [[_ spec]]
                         (keep identity
                               (concat [(:call spec) (:dbl spec) (:lng spec)
                                        (:value spec) (:bd spec)]
-                                      (vals (:fixed spec))))))
+                                      (vals (:fixed spec))
+                                      (vals (:str-prim spec))))))
               (remove nil?))
         op-registry))
 
@@ -368,6 +406,94 @@
 (def pure-ops (keys-with :pure?))
 ;; fold/foldable's key set: seed-tier pure numeric fns that constant-fold.
 (def foldable-ops (keys-with :foldable?))
+;; result type categories (lattice/vector-ret-fns, str-ret-fns)
+(def vector-ret-fns
+  (into #{} (keep (fn [[op spec]] (when (= :vec (:ret spec)) op)) op-registry)))
+(def str-ret-fns
+  (into #{} (keep (fn [[op spec]] (when (= :str (:ret spec)) op)) op-registry)))
+;; Namespace-qualified library result rows. clojure.string transforms other than
+;; join nil-pun like core replace, so they have no row.
+(def library-ret-registry
+  {["clojure.string" "join"] {:ret :str}})
+(def string-ns-ret-fns
+  (into #{}
+        (keep (fn [[[ns op] spec]]
+                (when (and (= ns "clojure.string") (= :str (:ret spec))) op)))
+        library-ret-registry))
+;; an element of arg 0 (types/elem-fns)
+(def elem-fns (keys-with :elem?))
+;; HOF element-seeding positions (types/hof-table)
+(def hof-table
+  (into {} (keep (fn [[op spec]]
+                   (when (contains? spec :hof-pos)
+                     [op {:epos (get spec :hof-pos)}]))
+                 op-registry)))
+;; success-type error domain arg 0 (types.check/seq-ops)
+(def seq-ops (keys-with :arg0-seqable?))
+;; nil-result contracts (nil may flow out of these)
+(def may-nil-ops (keys-with :may-nil?))
+
+;; Interop method result rows (types/lattice/interop-ret-type), keyed by the
+;; proven receiver type and method name.
+(def interop-ret-registry
+  {[:str "length"] {:ret :num} [:str "indexOf"] {:ret :num}
+   [:str "lastIndexOf"] {:ret :num} [:str "hashCode"] {:ret :num}
+   [:str "compareTo"] {:ret :num} [:str "compareToIgnoreCase"] {:ret :num}
+   [:str "codePointAt"] {:ret :num} [:str "toString"] {:ret :str}
+   [:str "substring"] {:ret :str} [:str "subSequence"] {:ret :str}
+   [:str "concat"] {:ret :str} [:str "toUpperCase"] {:ret :str}
+   [:str "toLowerCase"] {:ret :str} [:str "trim"] {:ret :str}
+   [:str "strip"] {:ret :str} [:str "stripLeading"] {:ret :str}
+   [:str "stripTrailing"] {:ret :str} [:str "replace"] {:ret :str}
+   [:str "replaceAll"] {:ret :str} [:str "replaceFirst"] {:ret :str}
+   [:str "repeat"] {:ret :str} [:str "intern"] {:ret :str}
+   [:str "getName"] {:ret :str} [:str "getCanonicalName"] {:ret :str}
+   [:str "getSimpleName"] {:ret :str} [:str "getMessage"] {:ret :str}
+   [:str "getLocalizedMessage"] {:ret :str}
+   [:kw "getName"] {:ret :str} [:kw "toString"] {:ret :str}
+   [:kw "hashCode"] {:ret :num}
+   [:sb "toString"] {:ret :str} [:sb "length"] {:ret :num}})
+(defn- interop-method-rets [receiver]
+  (into {}
+        (keep (fn [[[r method] spec]]
+                (when (= receiver r) [method (:ret spec)])))
+        interop-ret-registry))
+(def str-method-ret (interop-method-rets :str))
+(def kw-method-ret (interop-method-rets :kw))
+(def sb-method-ret (interop-method-rets :sb))
+
+(defn- fact-row-label [op]
+  (if (vector? op) (str (nth op 0) "/" (nth op 1)) (str op)))
+
+(defn verify-op-facts
+  "Check the registry rows and derived tables for internal contradictions.
+  Returns a vector of problem strings (empty when consistent)."
+  []
+  (let [p1 (into [] (for [[op spec] op-registry
+                          proc (vals (:str-prim spec))
+                          :when (not (contains? registry-emitted-names proc))]
+                      (str op ": str-prim proc missing from registry-emitted-names: " proc)))
+        p2 (into [] (for [[op spec] (concat op-registry library-ret-registry interop-ret-registry)
+                          :when (and (:ret spec)
+                                     (not (contains? #{:str :vec :num} (:ret spec))))]
+                      (str (fact-row-label op) ": unsupported :ret category " (:ret spec))))
+        p3 (into [] (for [op (into #{} (concat vector-ret-fns str-ret-fns))
+                          :when (contains? may-nil-ops op)]
+                      (str op ": both a non-nil result table and :may-nil?")))
+        p4 (into [] (for [op num-result-ops
+                          :when (and (contains? may-nil-ops op)
+                                     (not (contains? arg1-identity-ops op)))]
+                      (str op ": both a non-nil result table and :may-nil?")))
+        p5 (into [] (for [[op spec] op-registry
+                          :when (and (contains? spec :hof-pos)
+                                     (not (and (integer? (:hof-pos spec))
+                                               (>= (:hof-pos spec) 0))))]
+                      (str op ": bad :hof-pos")))
+        p6 (into [] (for [[op spec] op-registry
+                          arity (keys (:str-prim spec))
+                          :when (not (and (integer? arity) (pos? arity)))]
+                      (str op ": :str-prim arity must be a positive integer: " arity)))]
+    (into [] (concat p1 p2 p3 p4 p5 p6))))
 
 ;; --- the current compilation unit ------------------------------------------
 ;; A pointer to the unit the back end is emitting with, held in this leaf so both
