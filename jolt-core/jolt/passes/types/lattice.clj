@@ -253,14 +253,14 @@
 ;; core fns whose result is a number (so it is non-nil/non-false and, for the
 ;; success-type checker, provably numeric) — the registry's :num-result? set.
 (def num-ret-fns op-registry/num-result-ops)
-(def vector-ret-fns #{"vec" "vector" "mapv" "filterv" "subvec"})
+(def vector-ret-fns op-registry/vector-ret-fns)
 ;; fns whose result is ALWAYS a string (they throw rather than return a
 ;; non-string), so a (.m f-expr …) interop target types :str and emits the
 ;; string native directly. Per-namespace: clojure.core/replace is polymorphic,
 ;; clojure.string/replace is always a string.
 ;; subs is not here: it answers nil for a nil string (nil-punning, a
 ;; :permissive divergence), so its result is not proven a string.
-(def str-ret-fns #{"str" "name" "pr-str" "format"})
+(def str-ret-fns op-registry/str-ret-fns)
 
 ;; --- interop return types ----------------------------------------------------
 ;; The type a `.method` call ANSWERS, keyed by the method name, per proven
@@ -280,19 +280,9 @@
 ;;
 ;; Methods answering a char, an array or a builder are absent for the plainer
 ;; reason that the lattice has no type for them.
-(def str-method-ret
-  {"length" :num "indexOf" :num "lastIndexOf" :num "hashCode" :num
-   "compareTo" :num "compareToIgnoreCase" :num "codePointAt" :num
-   "toString" :str "substring" :str "subSequence" :str "concat" :str
-   "toUpperCase" :str "toLowerCase" :str "trim" :str
-   "strip" :str "stripLeading" :str "stripTrailing" :str
-   "replace" :str "replaceAll" :str "replaceFirst" :str "repeat" :str
-   "intern" :str "getName" :str "getCanonicalName" :str "getSimpleName" :str
-   "getMessage" :str "getLocalizedMessage" :str})
-(def kw-method-ret
-  {"getName" :str "toString" :str "hashCode" :num})
-(def sb-method-ret
-  {"toString" :str "length" :num})
+(def str-method-ret op-registry/str-method-ret)
+(def kw-method-ret op-registry/kw-method-ret)
+(def sb-method-ret op-registry/sb-method-ret)
 ;; the type a `.method` on a receiver of proven type `tt` answers, or nil for
 ;; "nothing proven" (which the caller reads as :any).
 (defn interop-ret-type [tt m]
@@ -304,4 +294,4 @@
 ;; Only join: every other clojure.string transform answers nil for a nil s
 ;; (stdlib/clojure/string.clj), so typing it :str would let string? fold to
 ;; true and the all-string str path and the string interop natives take a nil.
-(def string-ns-ret-fns #{"join"})
+(def string-ns-ret-fns op-registry/string-ns-ret-fns)

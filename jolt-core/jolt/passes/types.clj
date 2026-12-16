@@ -194,7 +194,7 @@
 
 ;; fns that RETURN an element of their (first) collection arg, so a lookup on the
 ;; result of (rand-nth coll-of-structs) etc. types as the element.
-(def ^:private elem-fns #{"rand-nth" "first" "peek" "last" "nth" "fnext" "second"})
+(def ^:private elem-fns op-registry/elem-fns)
 
 ;; Predicate folding lives in jolt.passes.types.narrow; the host's run-infer gate
 ;; still reaches pred-on by name in this namespace.
@@ -359,9 +359,7 @@
 ;; param of the fn receives an element. reduce is
 ;; handled separately (its arity changes the coll position, and its closure
 ;; also takes an accumulator).
-(def ^:private hof-table
-  {"map" {:epos 0} "mapv" {:epos 0} "filter" {:epos 0} "filterv" {:epos 0}
-   "keep" {:epos 0} "remove" {:epos 0} "run!" {:epos 0} "mapcat" {:epos 0}})
+(def ^:private hof-table op-registry/hof-table)
 
 (defn- infer-fn-seeded
   "Infer a fn-literal passed to a HOF, seeding the given params to element/accum
@@ -699,11 +697,8 @@
 ;; second emit path.
 (defn- str-prim-op [cn n ares]
   (let [all-str? (and (pos? n) (every? (fn [r] (= :str (ty r))) ares))]
-    (cond
-      (and (= cn "count") (= n 1) all-str?) "jolt-str-count"
-      (and (= cn "str") (= n 2) all-str?) "jolt-str-cat2"
-      (and (= cn "str") (= n 3) all-str?) "jolt-str-cat3"
-      :else nil)))
+    (when all-str?
+      (get (get (get op-registry/op-registry cn) :str-prim) n nil))))
 
 (defn- call-shape
   "An :invoke node split once into the parts the call patterns dispatch on: the
