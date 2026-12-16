@@ -137,13 +137,29 @@
 ;; spelling for. #f on failure.
 (define (parse-double-str s)
   (java-double-parse (if (string? s) s (jolt-str-render-one s))))
+
+;; Java quotes the trimmed string, including any suffix, and reports a second
+;; point only while scanning the decimal significand.
+(define (parse-double-error-message s)
+  (let* ((t (pd-trim s))
+         (n (string-length t))
+         (i (skip-digits t (if (sign-at? t 0 n) 1 0) n)))
+    (cond
+      ((fx=? n 0) "empty String")
+      ((and (fx<? i n) (char=? (string-ref t i) #\.)
+            (let ((j (skip-digits t (fx+ i 1) n)))
+              (and (fx<? j n) (char=? (string-ref t j) #\.))))
+       "multiple points")
+      (else (string-append "For input string: \"" t "\"")))))
+
 (define (parse-double-or-throw s)
-  (when (jolt-nil? s)
-    (throw-jvm (quote NullPointerException) "Cannot invoke \"String.trim()\" because \"in\" is null"))
-  (or (parse-double-str s)
-      (jolt-throw (jolt-host-throwable "java.lang.NumberFormatException"
-                    (string-append "For input string: \""
-                                   (if (string? s) s (jolt-str-render-one s)) "\"")))))
+  (let ((s (cond
+             ((string? s) s)
+             ((jolt-nil? s)
+              (throw-jvm (quote NullPointerException) "Cannot invoke \"String.trim()\" because \"in\" is null"))
+             (else (jolt-str-render-one s)))))
+    (or (java-double-parse s)
+        (throw-jvm (quote NumberFormatException) (parse-double-error-message s)))))
 (define (->double x) (if (number? x) (exact->inexact x) (parse-double-or-throw x)))
 
 ;; Double.valueOf, Double.parseDouble (as the Object it is once held) and new
