@@ -931,8 +931,9 @@
     [t node']))
 
 ;; a vector or set literal: its element type is the join of its items' types.
-(defn- infer-items [node tenv env mk]
-  (let [irs (mapv (fn [x] (infer x tenv env)) (get node :items))
+(defn- infer-items [node tenv env]
+  (let [mk (if (= :set (get node :op)) mk-set mk-vec)
+        irs (mapv (fn [x] (infer x tenv env)) (get node :items))
         ets (mapv (fn [r] (nth r 0)) irs)
         el (if (empty? ets) :any (reduce join (first ets) (rest ets)))]
     [(cap (mk el) type-depth) (assoc-ir node :items (nds (get node :items) irs))]))
@@ -1170,8 +1171,7 @@
     :const [(const-type (get node :val)) node]
     :local (infer-local node tenv env)
     :map (infer-map node tenv env)
-    :vector (infer-items node tenv env mk-vec)
-    :set (infer-items node tenv env mk-set)
+    (:vector :set) (infer-items node tenv env)
     :if (infer-if node tenv env)
     :do (infer-do node tenv env)
     :throw [:any (assoc-ir node :expr (nth (infer (get node :expr) tenv env) 1))]
