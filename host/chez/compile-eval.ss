@@ -690,7 +690,7 @@
     ((and hc-guarded-inline-on (not (jolt-ce-trace-frames?)))
      (parameterize ((hc-form-guarded #t))
        (emit (jolt-ce-run-passes node ctx (jolt-ce-current-unit)))))
-    (else (emit (jolt-ce-run-passes node ctx)))))
+    (else (emit (jolt-ce-run-passes node ctx (jolt-ce-current-unit))))))
 
 (define ce-preanalyzed (make-thread-parameter #f))
 
