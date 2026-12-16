@@ -1026,6 +1026,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   or `ClassCastException` as on the JVM, also when `map->R` is given no value
   for the field, and store a BigDecimal as its double value.
 
+- **Division by zero follows the JVM's overload through nested arithmetic.**
+  `(/ 1 (* 1.0 x))` with a zero `x` is `##Inf`, since the product is a primitive
+  double; it threw. In a built program `(/ 3 (:x r))` over a `^double` field
+  holding 0.0 answered `##Inf` where the JVM, and `jolt run`, throw.
+
 ## [0.8.34] - 2026-12-06
 
 The zip filesystem, `java.util.Scanner`, `FileChannel.map` and `WatchService`
