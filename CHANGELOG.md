@@ -471,6 +471,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   divided as a primitive: `(if (double? x) (/ x 0) ...)` answered `##Inf`. It
   throws `ArithmeticException`, as the JVM's `divide(Object, Object)` does.
 
+- **A read of a deftype's or defrecord's primitive field is that primitive.**
+  With `(defrecord R [^double x])` and a receiver known to be an `R`,
+  `(/ (.x r) 0)` threw `Divide by zero`. It answers `##Inf`, as on the JVM, and
+  so do `.-x`, `(. r x)` and a method's read of its own mutable field. `quot`
+  and `rem` by zero of a `^long` field, or of any method answering a primitive
+  integer, say `/ by zero`. Hinting a local over such a read follows the rule
+  for primitive initializers: `(let [^String s (.x r)] ...)` is refused.
+
+- **More wrong hints are compile errors.** A numeric hint of the other kind than
+  its primitive initializer (`(let [^long n 2.7] ...)`, `(let [^double d 2] ...)`)
+  was cast; it is refused, as on the JVM. A `^long` over an integer or a
+  `^double` over a double is still allowed. A class hint over a primitive
+  boolean (`(nil? x)`) or over a deftype method's own typed field is refused too.
+
+- **A `recur` into a primitive boolean loop local is checked however the local
+  got it**: `(loop [a (.isEmpty s)] ... (recur false))` ran, and now is the JVM's
+  `recur arg for primitive local` error. So are a string returned by a method or
+  held by a local.
+
+- **`set!` no longer changes an immutable field.** `(set! (.y r) 99)` on a
+  defrecord, or a deftype field with no mutability hint, changed it in place. It
+  is a compile error when the type is known and an `IllegalAccessException`
+  otherwise.
+
+- **`(.x r)` reads field `x` after a protocol with a method `x` is extended to
+  the type**, hinted or not: an extension adds no method to the class.
+
+- **Every host object has `equals`, `hashCode` and `toString` again.** A
+  `SoftReference`, an `AtomicLong` or a `Random` refused them until a library
+  registered a class extension, so one could not be a `java.util` map's key.
+
+- **A class tag on a var or on an arglist types what it names**: `(.x v)` for
+  `(def ^R v ...)`, and `(.x (f))` for `(defn f ^R [] ...)`.
+
 - **`toArray(T[])` checks what it stores**: an element the array's class cannot
   hold is an `ArrayStoreException`, and `LinkedBlockingQueue`,
   `ArrayBlockingQueue` and an executor's queue answer an array of the argument's

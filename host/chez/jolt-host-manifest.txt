@@ -54,10 +54,12 @@ current-memory-bytes
 current-source-position
 debug-call-with-break
 debug-frames
+declare-type-fields!
 defer-natives!
 deftype-ctor-class
 deftype-value-fields
 deftype-value-tag
+deftype-var-class
 delete-file!
 delete-tree!
 directory?
@@ -104,9 +106,11 @@ fiber-to-scheduler!
 fiber-unmasked
 fiber-yield
 fiber?
+field-read-prim
 file-exists?
 file-mtime
 files-digest
+final-field?
 find-var
 fn-form-parse
 form-bigdec-source

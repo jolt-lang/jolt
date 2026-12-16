@@ -1203,6 +1203,18 @@
     (if (hashtable-ref chez-record-shapes-tbl key #f)
         (string-append rns "." base)
         jolt-nil)))
+;; The deftype tag NS's var NAME names: the type's own var (its constructor), or an
+;; import of it (its class); anything else is nil. How a hint written with the
+;; type's simple name finds its class.
+(define (hc-deftype-var-class ns name)
+  (cond
+    ((hashtable-ref chez-record-shapes-tbl (string-append ns "/->" name) #f)
+     (string-append ns "." name))
+    ((var-cell-lookup ns name)
+     => (lambda (cell)
+          (let ((v (var-cell-root cell)))
+            (or (and (jclass? v) (hc-deftype-dotted-tag (jclass-name v))) jolt-nil))))
+    (else jolt-nil)))
 ;; record + protocol-method shapes for the inference, from the runtime registries
 ;; (records.ss) populated as deftype/defprotocol forms load.
 (define (hc-record-field-kw? kw) (chez-record-field-kw? kw))
@@ -1668,6 +1680,7 @@
   (def-var! "jolt.host" "java-coll-value-items" hc-java-coll-value-items)
   (def-var! "jolt.host" "record-ctor-key" hc-record-ctor-key)
   (def-var! "jolt.host" "deftype-ctor-class" hc-deftype-ctor-class)
+  (def-var! "jolt.host" "deftype-var-class" hc-deftype-var-class)
   (def-var! "jolt.host" "record-field-kw?" hc-record-field-kw?)
   (def-var! "jolt.host" "record-shapes" hc-record-shapes)
   (def-var! "jolt.host" "protocol-methods" hc-protocol-methods)

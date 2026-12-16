@@ -8,4 +8,4 @@
 (def f (fn ^long [^long a] a))
 (defn g ([^long x] (g x 1)) ([x y] (+ x y)))
 (println (a 1.5 2) (b 1.5 2) (c 1 2) (d 1 2) (e 1.5 2) (f 2.7) (g 1.5))
-(println (let [^long x 2.5] x) ((fn [y] (let [^double z y] z)) 3))
+(println (let [^double x 2.5] x) ((fn [y] (let [^double z y] z)) 3))

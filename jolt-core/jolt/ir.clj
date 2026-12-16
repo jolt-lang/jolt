@@ -250,6 +250,11 @@
 ;;   :jvm-long-ret           every arglist tagged ^long, on a :var node: the JVM
 ;;                           types a call primitive (jolt.passes.numeric)
 ;;                           (:float for a jolt.ffi :float result).
+;;   :jvm-prim-ret           :double/:float on a host call, or a read of a
+;;                           deftype's field, the JVM types as that primitive
+;;                           (analyzer, hints.clj stamp-prim-ret).
+;;   :jvm-long-call          the same for a primitive integer; only picks how quot
+;;                           and rem by zero raise (jolt.passes.numeric).
 ;;   :jvm-long-splice        on the node an inlined call of a :jvm-long-ret var
 ;;                           became: still a primitive long call to the JVM.
 ;;   :div-prim               per-step flags on a (/ ...) :invoke: a true step has a

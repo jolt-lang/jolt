@@ -236,8 +236,8 @@
           (if (null? pairs) (run) (dyn-with-frame pairs run))))))
 
 ;; A lexical env is a list of these, innermost first. slot is the local's frame
-;; slot, or (slot . #t) for a letfn* name, whose slot holds a box. kind is double
-;; or long for a local jolt.passes.numeric would type (od-init-kind), else #f.
+;; slot, or (slot . #t) for a letfn* name, whose slot holds a box. kind records
+;; a possible primitive type for numeric calls and boolean loop checks (od-init-kind).
 (define-record-type od-local
   (fields name slot (immutable kind od-local-kind-of))
   (nongenerative jolt-od-local-v1)
@@ -666,6 +666,32 @@
               #t))))
 (define (od-prim-hinted-sym? x)
   (and (symbol-t? x) (od-prim-tag? (hc-sym-meta x))))
+(define (od-tagged-sym? x)
+  (let ((m (hc-sym-meta x)))
+    (and (pmap? m) (not (jolt-nil? (jolt-get m od-kw-tag jolt-nil))))))
+;; Might the compiler type INIT as a primitive, which a class hint on its local
+;; contradicts (jolt.analyzer.hints/prim-init-cast-kind)? No for a value that is
+;; not a number, a var, a constructor call, and a call of a local or of a fn from
+;; outside clojure.core with no primitive return; anything else may be one.
+(define (od-maybe-prim-init? cctx env init)
+  (cond
+    ((number? init) #t)
+    ((symbol-t? init)
+     (and (jolt-nil? (hc-sym-ns init)) (od-env-local env (symbol-t-name init)) #t))
+    ((or (jolt-lazyseq? init) (and (cseq? init) (not (empty-list-t? init))))
+     (let ((h (jolt-first init)))
+       (if (symbol-t? h)
+           (let* ((nm (symbol-t-name h)) (n (string-length nm)))
+             (not (or (and (jolt-nil? (hc-sym-ns h)) (od-env-local env nm))
+                      (member nm '("new" "quote" "fn" "fn*"))
+                      (and (fx>? n 1) (char=? (string-ref nm (fx- n 1)) #\.))
+                      (let ((c (hc-resolve-cell (od-cctx-actx cctx) h)))
+                        (and c (not (macro-var? c))
+                             (not (string=? (var-cell-ns c) "clojure.core"))
+                             (not (od-kinded? cctx env 'double init))
+                             (not (od-kinded? cctx env 'long init)))))))
+           #t)))
+    (else #f)))
 (define (od-prim-hinted-params? pvec)
   (or (od-prim-tag? (hc-coll-meta pvec))
       (let ((n (pvec-count pvec)))
@@ -1267,6 +1293,9 @@
                  (_ (when (od-prim-hinted-sym? bsym) (od-punt! cctx 'prim-hint)))
                  (nm (symbol-t-name bsym))
                  (init-form (pvec-nth-d bvec (fx+ (fx* i 2) 1) jolt-nil))
+                 ;; only the compiler can say the hint is wrong
+                 (_ (when (and (od-tagged-sym? bsym) (od-maybe-prim-init? cctx e init-form))
+                      (od-punt! cctx 'prim-hint)))
                  ;; a fn bound here is named by the local, as a def's is
                  (init-fn (begin
                             (od-cctx-pending-def-set! cctx (cons init-form nm))
@@ -1274,6 +1303,10 @@
                               (od-cctx-pending-def-set! cctx #f)
                               f)))
                  (kind (od-init-kind cctx e init-form (pair? loop?))))
+            ;; A primitive boolean loop local rejects a boxed recur argument.
+            ;; Let the analyzer decide before a fast counter step bypasses it.
+            (when (and (pair? loop?) (eq? kind 'boolean))
+              (od-punt! cctx 'prim-hint))
             (vector-set! inits i init-fn)
             (loop (fx+ i 1) (fx+ slot 1) (cons (make-od-local nm slot kind) e)))))))
 
@@ -2311,7 +2344,7 @@
          (and l (od-local-kind-of l)))))
 
 (define od-arith-names (cons "/" od-long-arith-names))
-;; Might the pass give FORM the kind KIND, double or long? Asked of the form as
+;; Might FORM have primitive kind KIND (double, long or boolean)? Asked of the form as
 ;; written, so it errs towards yes, which only punts more: arithmetic has the kind
 ;; when an operand has, and a special form or a clojure.core macro when anything
 ;; in it has. Another macro is read through the expansion this compile made of it,
@@ -2326,7 +2359,7 @@
              (eq? (od-local-kind env form) kind)
              (and double? (od-double-const? (hc-resolve-cell actx form)))))
         ;; a let's binding vector, inside a form that is scanned whole
-        ((pvec? form) (exists kinded? (seq->list form)))
+        ((pvec? form) (and (not (eq? kind 'boolean)) (exists kinded? (seq->list form))))
         ((or (jolt-lazyseq? form) (and (cseq? form) (not (empty-list-t? form))))
          (let* ((items (seq->list form)) (h (and (pair? items) (car items))))
            (and (symbol-t? h) (od-call-kinded? cctx env kind form h (cdr items) kinded?))))
@@ -2338,6 +2371,17 @@
     (cond
       ((and bare? (od-env-local env nm)) #f)
       ((member nm '("quote" "fn" "fn*")) #f)
+      ;; A loop initializer can emit a primitive boolean through an inlined
+      ;; predicate, a host call or two boolean branches (hints.clj emits-boolean?).
+      ;; Only the compiler knows a host member's actual return type.
+      ((eq? kind 'boolean)
+       (or (and bare? (fx>? (string-length nm) 0) (char=? (string-ref nm 0) #\.))
+           (and (not bare?) (hc-host-class-name? ns))
+           (member nm '("boolean" "nil?" "zero?" "pos?" "neg?" "NaN?" "infinite?" "reduced?"
+                        "instance?" "instance-check" "identical?" "=" "==" "<" "<=" ">" ">="))
+           (and (string=? nm "if") (fx=? (length args) 3)
+                (kinded? (cadr args)) (kinded? (caddr args)))
+           (let ((x (od-recorded-expansion cctx form))) (and x (kinded? x)))))
       ((od-special-name h nm ns) (exists kinded? args))
       ((hc-resolve-cell actx h) =>
        (lambda (cell)
@@ -2353,22 +2397,38 @@
            ((member nm od-long-cast-names) #t)
            ((member nm od-cast-names) double?)
            ((member nm od-arith-names) (exists kinded? args))
+           ;; a deftype method's read of its own mutable field, (slot this :f i n)
+           ((string=? nm "__deftype-mutable-slot")
+            (and (pair? args) (pair? (cdr args)) (keyword-t? (cadr args))
+                 (od-prim-field? kind (keyword-t-name (cadr args)))))
            ((string=? nm "aget") double?)
            ((string=? nm "alength") (not double?))
            (else (and double? (eq? (hc-cell-num-ret cell) hc-kw-double))))))
-      ;; (. x doubleValue)
+      ;; (. x doubleValue), (. x field)
       ((and bare? (string=? nm "."))
-       (and double?
-            (exists (lambda (a)
-                      (let ((a (if (and (cseq? a) (not (empty-list-t? a))) (seq-first a) a)))
-                        (and (symbol-t? a)
-                             (member (string-append "." (symbol-t-name a)) od-double-methods))))
-                    args)
-            #t))
+       (exists (lambda (a)
+                 (let ((a (if (and (cseq? a) (not (empty-list-t? a))) (seq-first a) a)))
+                   (and (symbol-t? a)
+                        (or (and double? (member (string-append "." (symbol-t-name a)) od-double-methods) #t)
+                            (od-prim-field? kind (symbol-t-name a))))))
+               args))
+      ((and bare? (fx>? (string-length nm) 1) (char=? (string-ref nm 0) #\.)
+            (pair? args) (null? (cdr args))
+            (od-prim-field? kind (substring nm 1 (string-length nm))))
+       #t)
       (else (and double? (or (member nm od-double-methods)
                              (member ns '("Math" "java.lang.Math" "StrictMath" "java.lang.StrictMath"
                                           "Double" "java.lang.Double" "Float" "java.lang.Float")))
                  #t)))))
+;; Is MEMBER ("f" or "-f") a field some deftype declares with a primitive hint of
+;; KIND? The receiver's class is not known here, so any type's field counts.
+(define (od-prim-field? kind member-name)
+  (let ((nm (if (and (fx>? (string-length member-name) 1) (char=? (string-ref member-name 0) #\-))
+                (substring member-name 1 (string-length member-name))
+                member-name)))
+    (exists (lambda (p)
+              (and (member p (if (eq? kind 'double) '("double" "float") '("long" "int" "short" "byte"))) #t))
+            (chez-prim-field-name-prims nm))))
 ;; A method that answers a primitive double or float, as (.doubleValue x).
 (define od-double-methods
   '(".doubleValue" ".floatValue" ".nextDouble" ".nextFloat" ".nextGaussian"))
@@ -2385,6 +2445,7 @@
 (define (od-init-kind cctx env init loop?)
   (cond ((od-kinded? cctx env 'double init) 'double)
         ((or (and loop? (fixnum? init)) (od-kinded? cctx env 'long init)) 'long)
+        ((od-kinded? cctx env 'boolean init) 'boolean)
         (else #f)))
 
 ;; Code compiled apart from where its locals are bound (a lazy branch, a catch,
