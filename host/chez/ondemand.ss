@@ -254,6 +254,20 @@
     (if tag
         (jolt-symbol/meta #f (od-local-name l) (jolt-assoc1 empty-pmap od-kw-tag tag))
         (jolt-symbol #f (od-local-name l)))))
+;; BODY as a fn of LOCALS, and the call of one on their values in FRAME. A fn takes
+;; at most 20 params, so more captures than that nest.
+(define od-max-params 20)
+(define (od-split-at l n)
+  (let loop ((l l) (n n) (acc '()))
+    (if (or (null? l) (fx=? n 0)) (cons (reverse acc) l) (loop (cdr l) (fx- n 1) (cons (car l) acc)))))
+(define (od-capture-fn locals body)
+  (let ((p (od-split-at locals od-max-params)))
+    (jolt-list od-sym-fn* (make-pvec (list->vector (map od-local->param (car p))))
+               (if (null? (cdr p)) body (od-capture-fn (cdr p) body)))))
+(define (od-apply-captures proc locals frame)
+  (let loop ((proc proc) (vals (map (lambda (l) (od-local-value l frame)) locals)))
+    (let ((p (od-split-at vals od-max-params)))
+      (if (null? (cdr p)) (apply proc vals) (loop (apply proc (car p)) (cdr p))))))
 (define (od-sym-tag sym)
   (let* ((m (hc-sym-meta sym)) (t (if (pmap? m) (jolt-get m od-kw-tag jolt-nil) jolt-nil)))
     (and (or (symbol-t? t) (string? t)) t)))
@@ -904,8 +918,7 @@
                                (fn-form (apply jolt-list (cons od-sym-fn* (cons pvec raw-body))))
                                (wrapped (if (null? outer-env)
                                             fn-form
-                                            (let ((cnames (map od-local->param outer-env)))
-                                              (jolt-list od-sym-fn* (make-pvec (list->vector cnames)) fn-form))))
+                                            (od-capture-fn outer-env fn-form)))
                                (proc0 (od-fallback-eval wrapped ns #f exp-box)))
                           (let* ((fb-fn
                                   (if (null? outer-env)
@@ -919,8 +932,7 @@
                                                               (reverse acc))))))
                                           (apply proc0 args)))
                                       (lambda (frame)
-                                        (let* ((cvals (map (lambda (l) (od-local-value l frame)) outer-env))
-                                               (p (apply proc0 cvals))
+                                        (let* ((p (od-apply-captures proc0 outer-env frame))
                                                (args (let loop ((i 0) (acc '()))
                                                        (if (fx<? i nf)
                                                            (loop (fx+ i 1) (cons (vector-ref frame (fx+ pbase i)) acc))
@@ -1397,7 +1409,7 @@
                 (cond ((od-ctor-head? nm)
                        (jolt-symbol #f (substring nm 0 (fx- (string-length nm) 1))))
                       ((string=? nm "new")
-                       (let ((c (jolt-second form))) (and (symbol-t? c) c)))
+                       (let ((c (jolt-first (jolt-next form)))) (and (symbol-t? c) c)))
                       (else #f)))))))
 
 (define (od-wrap-bindings base inits body-fn)
@@ -1465,14 +1477,11 @@
                               od-sym-fallback-result)))
          (wrapped (if (null? dedup)
                       (jolt-list od-sym-fn* empty-pvec body)
-                      (let ((cnames (map od-local->param dedup)))
-                        (jolt-list od-sym-fn* (make-pvec (list->vector cnames)) body))))
+                      (od-capture-fn dedup body)))
          (proc (od-fallback-eval wrapped ns #f exp-box)))
     (if (null? dedup)
         (lambda (fr) (proc))
-        (lambda (fr)
-          (let ((cvals (map (lambda (l) (od-local-value l fr)) dedup)))
-            (apply proc cvals))))))
+        (lambda (fr) (od-apply-captures proc dedup fr)))))
 
 (define (od-make-lazy-branch cenv branch-form env parent-slots recur-target tail?)
   (jolt-with-mutex od-stats-mu

@@ -56,3 +56,13 @@
 (defn maker [] (fn [x] (+ x 100)))
 (defmacro live [] (maker))
 (println "live fn" ((live) 5))
+
+(println "new in a let" (let [e (new Exception "m")] (.getMessage e)))
+
+;; code the compiler takes may see more locals than a fn has params
+(defn many [x]
+  (let [v0 (+ x 0) v1 (+ x 1) v2 (+ x 2) v3 (+ x 3) v4 (+ x 4) v5 (+ x 5) v6 (+ x 6) v7 (+ x 7) v8 (+ x 8) v9 (+ x 9) v10 (+ x 10) v11 (+ x 11) v12 (+ x 12) v13 (+ x 13) v14 (+ x 14) v15 (+ x 15) v16 (+ x 16) v17 (+ x 17) v18 (+ x 18) v19 (+ x 19) v20 (+ x 20) v21 (+ x 21) v22 (+ x 22) v23 (+ x 23) v24 (+ x 24) v25 (+ x 25) v26 (+ x 26) v27 (+ x 27) v28 (+ x 28) v29 (+ x 29) v30 (+ x 30) v31 (+ x 31) v32 (+ x 32) v33 (+ x 33) v34 (+ x 34) v35 (+ x 35) v36 (+ x 36) v37 (+ x 37) v38 (+ x 38) v39 (+ x 39) v40 (+ x 40) v41 (+ x 41) v42 (+ x 42) v43 (+ x 43) v44 (+ x 44)]
+    [(if (pos? x) (* (long v0) 2 v44 v21) 0)
+     ((fn [^long k] (+ k v1 v19 v20 v40)) 3)
+     (try (throw (ex-info "m" {})) (catch Exception e (* (long v3) v39 (count (ex-message e)))))]))
+(println "many locals" (many 2))
