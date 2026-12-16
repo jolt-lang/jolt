@@ -275,6 +275,22 @@ if [ -d "$wpdead" ]; then
       echo "  - wp-dead-app: ok (dead def filtered; hot unboxes to fl*)"
     fi
   fi
+  # A forced-low cap must warn, explain non-convergence, still emit, and run.
+  wd2="$tmp/wp-dead-warn"
+  if JOLT_PWD="$wpdead" JOLT_WP_MAX_ROUNDS=0 JOLT_WP_EXPLAIN=1 "$jolt" build -m app.core -o "$wd2" --tree-shake >"$tmp/wpd2-out" 2>"$tmp/wpd2-err"; then
+    wdo2="$(cd "$wpdead" && "$wd2" 2>&1)"
+    if ! grep -q 'warning: whole-program inference did not converge' "$tmp/wpd2-err"; then
+      echo "  - wp-dead-app: FAIL (non-convergence did not warn on stderr)"; fail=1
+    elif ! grep -q 'converged: false' "$tmp/wpd2-err"; then
+      echo "  - wp-dead-app: FAIL (JOLT_WP_EXPLAIN did not report non-convergence)"; fail=1
+    elif [ "$wdo2" != "9.0" ]; then
+      echo "  - wp-dead-app: FAIL (non-converged build output '$wdo2', want 9.0)"; fail=1
+    else
+      echo "  - wp-dead-app: ok (non-convergence warns and explains; binary still runs)"
+    fi
+  else
+    echo "  - wp-dead-app: FAIL (non-converged build failed to compile)"; fail=1
+  fi
 fi
 
 # …and a WRONG vouch fails by name. allow-dynamic-wrong-app vouches for a
