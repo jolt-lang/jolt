@@ -37,7 +37,7 @@ JOLT_DEBUG=1 run >"$tmp/warm" 2>"$tmp/log" || { cat "$tmp/log" >&2; exit 1; }
 for i in 1 2 3; do
   grep -Fq "hit mylib.n$i" "$tmp/log" || { cat "$tmp/log" >&2; exit 1; }
 done
-if [ "$(tr -d '\r' <"$tmp/cold")" != 6 ] || ! cmp -s "$tmp/cold" "$tmp/warm"; then
+if [ "$(tr -d '\r' <"$tmp/cold")" != 6 ] || [ "$(tr -d '\r' <"$tmp/warm")" != 6 ]; then
   echo "FAIL: expected 6 on both cold and warm loads" >&2
   cat "$tmp/cold" "$tmp/warm" >&2
   exit 1

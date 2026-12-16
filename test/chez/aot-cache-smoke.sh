@@ -232,21 +232,6 @@ fi
 # whatever Chez happens to be on PATH, independent of the one the rest of this
 # gate actually built with.
 chez_bin="${JOLT_CHEZ:-$(command -v chez || command -v scheme || command -v chezscheme)}"
-# After the 12-byte cache header, each compile-to-port chunk starts with
-# a fasl header. Drop the last chunk, leaving a valid prefix.
-cut_marker() {
-  python3 - "$1" <<'CUT'
-from pathlib import Path
-import sys
-
-path = Path(sys.argv[1])
-data = path.read_bytes()
-assert data.startswith(b"JOLT")
-end = data.rfind(data[12:24])
-assert end > 12, "missing final fasl chunk"
-path.write_bytes(data[:end])
-CUT
-}
 n_i="(not cached)"
 if [ -n "$chez_bin" ]; then
   cache_i="$(mktemp -d)"
@@ -630,6 +615,19 @@ fi
 # --- (u) a fasl cut at a form boundary is detected, not served ----------------
 # A valid prefix of a fasl can execute without raising. Recovery must
 # detect the truncation before even the first initializer runs.
+# After the 12-byte cache header, each compile-to-port chunk starts with
+# a fasl header. Drop the last chunk, leaving a valid prefix.
+cut_marker() {
+  perl -e '
+    open my $file, "+<:raw", $ARGV[0] or die "$ARGV[0]: $!";
+    local $/;
+    my $data = <$file>;
+    die "missing cache header\n" unless $data =~ /^JOLT/;
+    my $end = rindex($data, substr($data, 12, 12));
+    die "missing final fasl chunk\n" unless $end > 12;
+    truncate $file, $end or die "truncate: $!";
+  ' "$1"
+}
 u="$tmp/u"; mkdir -p "$u/src/ulib"
 printf '(ns ulib.core)\n(println :ulib-init)\n(defn answer [] 42)\n' > "$u/src/ulib/core.clj"
 cache_u="$(mktemp -d)"
