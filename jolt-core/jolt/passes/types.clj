@@ -11,13 +11,14 @@
             [jolt.analyzer.diagnostics :refer [diagnostic-data]]
             [jolt.op-registry :as op-registry]
             [jolt.passes.fold :refer [scalar-const? kw-callee? get-callee?]]
+            [jolt.passes.types.annotations :refer [annotate-numeric-read str-prim-op]]
             [jolt.passes.types.check :refer
              [type-name check-invoke check-callee register-user-fn!]]
             [jolt.passes.types.lattice :refer
              [velem vec-type? mk-vec mk-set mk-struct
               join-t join type-depth cap struct-safe? field-type
               mark-struct truthy-type? num-ret-fns vector-ret-fns
-              str-ret-fns string-ns-ret-fns nilable? strip-nilable
+              str-ret-fns string-ns-ret-fns nilable?
               interop-ret-type decl decl-of erase-decl]]
             [jolt.passes.types.records :refer
              [*field-type-box* record-type-from-entry record-t? map->-self-for-record?
@@ -496,10 +497,7 @@
     ;; its kind up so (* (:x v) (:x v)) over a ^double-fielded record unboxes.
     ;; A nilable flonum read carries :num-nilable too: the numeric pass propagates
     ;; it as maybe-double and only unboxes after a non-nil guard narrows it.
-    [rt (cond (= rt :double) (ann-ir node' :num-read :double)
-              (and (nilable? rt) (= :double (strip-nilable rt)))
-              (ann-ir node' :num-read :double :num-nilable true)
-              :else node')]))
+    [rt (annotate-numeric-read node' rt false)]))
 
 (defn- infer-get-lookup
   "(get m :k [default]): the keyword-lookup result type, when the key is a constant
@@ -513,10 +511,7 @@
         dr (when (= n 3) (infer (nth args 2) tenv env))
         rt (if dr (join ft (ty dr)) ft)
         node' (assoc-ir node :args (keep-mapped args (if dr [msub (nd kr) (nd dr)] [msub (nd kr)])))]
-    [rt (cond (= rt :double) (ann-ir node' :num-read :double)
-              (and (nilable? rt) (= :double (strip-nilable rt)))
-              (ann-ir node' :num-read :double :num-nilable true)
-              :else node')]))
+    [rt (annotate-numeric-read node' rt false)]))
 
 ;; The accumulator of a reduce closure is the init only on the FIRST call; on every
 ;; later one it is what the closure returned. Its type is therefore the least
@@ -672,35 +667,6 @@
                             " on a binding")}))
         (get a :dead-hints)))
 
-;; The Chez primitive a clojure.core call over PROVEN-string operands lowers to,
-;; or nil for "keep the generic call". This is the collection lattice reaching an
-;; emit site: until now :str/:vec/:phm were computed and then read by nothing but
-;; the checker, and only :struct ever changed what was emitted.
-;;
-;; count on a string: jolt-count runs four failed type tests (pvec/pmap/pset)
-;; before it reaches its string? arm. str on strings: a var-deref, a jolt-invoke
-;; and str's own render loop, to concatenate.
-;;
-;; The targets are the nil-tolerant jolt-str-* natives, NOT string-length and
-;; string-append directly, because a :str can come from a DECLARED ^String hint and
-;; a hint is not a nil proof — while (count nil) is 0 and (str nil) is "". Same rule
-;; as :nilable on the struct path: where nil is possible, keep the nil-safe form.
-;;
-;; str needs EVERY argument proven, and stops at three arguments: past that the
-;; enumerated natives would be a family with no end, and str's own loop is fine. At
-;; ONE argument str is the identity on a string, which is const-fold's business.
-;;
-;; Deliberately NOT here: nth and get over a proven vector. pvec? is already the
-;; FIRST arm of jolt-nth, so a specialization would save one type test and cost a
-;; second emit path.
-(defn- str-prim-op [cn n ares]
-  (let [all-str? (and (pos? n) (every? (fn [r] (= :str (ty r))) ares))]
-    (cond
-      (and (= cn "count") (= n 1) all-str?) "jolt-str-count"
-      (and (= cn "str") (= n 2) all-str?) "jolt-str-cat2"
-      (and (= cn "str") (= n 3) all-str?) "jolt-str-cat3"
-      :else nil)))
-
 (defn- call-shape
   "An :invoke node split once into the parts the call patterns dispatch on: the
   callee node, whether it is a var (:var?), its clojure.core name (:cn, else nil),
@@ -794,12 +760,7 @@
 ;; stamp the rewritten call with what the back end reads: a :double read, the
 ;; devirt target, and the string primitive a proven-string call lowers to.
 (defn- annotate-call-node [c ares node rt maybe-dbl devirt]
-  (let [rt1 (cond
-              (and (= rt :double) (not maybe-dbl))
-              (ann-ir node :num-read :double)
-              (and (nilable? rt) (= :double (strip-nilable rt)) (not maybe-dbl))
-              (ann-ir node :num-read :double :num-nilable true)
-              :else node)
+  (let [rt1 (annotate-numeric-read node rt maybe-dbl)
         rt2 (if devirt
               (ann-ir rt1 :devirt-type (nth devirt 0) :devirt-proto (nth devirt 1)
                         :devirt-method (nth devirt 2))
