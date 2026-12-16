@@ -891,9 +891,10 @@
     (check-call! c ares callee-t env)
     (let [summary (or (local-fn-summary tenv fnode) (var-fn-summary env fnode))]
       (if summary
-        [(summary-call-result summary ares env (get node :pos)
-                              (call-result-type c ares false env))
-         (assoc-ir node :fn fnode' :args (nds args ares))]
+        (let [rt (summary-call-result summary ares env (get node :pos)
+                                      (call-result-type c ares false env))
+              base (assoc-ir node :fn fnode' :args (nds args ares))]
+          [rt (annotate-call-node c ares base rt false nil)])
         (let [pm (and iscall-var (protocol-method-of env fnode))
               devirt (devirt-target pm (:n c) ares)
               ;; Annotate EVERY recognized protocol call with :proto/:method so the back

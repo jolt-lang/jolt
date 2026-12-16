@@ -86,4 +86,21 @@
 (gate-check "run-passes unboxes a hintless double fn"
        (gate-sub? (emit (run-passes sq2 (make-analyze-ctx "user") U)) "fl*") #t)
 
+;; constrained summaries feed the existing numeric annotation channel only when
+;; their result is proven; unknown and generic-integer results stay generic.
+(define mag-use (anode "(def mag-use (fn [] (+ (mag 3.0) 1.0)))"))
+(wp-infer! U (jolt-vector mag mag-use))
+(gate-check "proven summary double feeds fl arithmetic"
+       (gate-sub? (emit (run-passes mag-use (make-analyze-ctx "user") U)) "fl+") #t)
+
+(define unknown-local (anode "(def unknown-local (fn [x] (let [f (fn [y] (+ y 1.0))] (f x))))"))
+(gate-check "unknown local summary argument stays generic"
+       (gate-sub? (emit (run-passes unknown-local (make-analyze-ctx "user") U)) "fl+") #f)
+
+(define id-int (anode "(def id-int (fn [x] x))"))
+(define int-use (anode "(def int-use (fn [] (+ (id-int 2) 3)))"))
+(wp-infer! U (jolt-vector id-int int-use))
+(gate-check "generic integer summary does not become a long hint"
+       (gate-sub? (emit (run-passes int-use (make-analyze-ctx "user") U)) "jolt-l+") #f)
+
 (gate-summary "numwp")
