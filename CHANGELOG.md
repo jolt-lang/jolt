@@ -425,6 +425,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`~@` inside a map template.** `` `{:a ~@v} `` and `` `{~@kv ~@more} ``
   splice; they raised "~@ used outside of a list or vector".
 
+- **A `%` in the metadata of an empty map inside `#()`** is an argument; it was
+  an unresolved symbol.
+
 
 - **Refs are `Comparable` and callable.** `compare`, `sort`, sorted collections
   and `.compareTo` order refs by creation; they threw

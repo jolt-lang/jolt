@@ -1200,7 +1200,7 @@
      (rdr-anon-keep-meta f (rdr-make-set (map (lambda (x) (rdr-anon-replace x slots rest-sym)) (seq->list (jolt-get f rdr-kw-value)))) slots rest-sym))
     ((pmap? f)
      (let ((kv (rdr-map-order-ref f)))
-       (if kv (rdr-anon-keep-meta f (rdr-make-map (map (lambda (x) (rdr-anon-replace x slots rest-sym)) kv)) slots rest-sym) f)))
+       (rdr-anon-keep-meta f (if kv (rdr-make-map (map (lambda (x) (rdr-anon-replace x slots rest-sym)) kv)) f) slots rest-sym)))
     ((jolt-reader-conditional-record? f)
      (make-jolt-reader-conditional-record
       (rdr-anon-replace (jolt-reader-conditional-record-form f) slots rest-sym)
