@@ -528,8 +528,19 @@
 (define (chez-double-tag? t)
   (and (string? t) (string=? t "double")))
 
-(define chez-record-prims-tbl
+(define chez-type-fields-tbl
   (make-hashtable string-hash string=?))
+
+(define (chez-type-field cls nm)
+  (let ((es (jolt-with-mutex
+              rec-tbl-mu
+              (hashtable-ref chez-type-fields-tbl cls '()))))
+    (or (assoc nm es)
+        (and (pair? es)
+             (let ((m (class-munge-name nm)))
+               (find
+                 (lambda (e) (string=? (class-munge-name (car e)) m))
+                 es))))))
 
 (define (chez-prim-tag? t)
   (and (string? t)
@@ -553,12 +564,11 @@
          (nm (if dash?
                  (substring member 1 (string-length member))
                  member))
-         (e (assoc
-              nm
-              (jolt-with-mutex
-                rec-tbl-mu
-                (hashtable-ref chez-record-prims-tbl cls '())))))
+         (e (chez-type-field cls nm)))
     (and e (or dash? (not (caddr e))) (cadr e))))
+
+(define (chez-final-field? cls nm)
+  (let ((e (chez-type-field cls nm))) (and e (cadddr e))))
 
 (define (jolt-rec-dbl a)
   (if (and (number? a) (not (flonum? a)))
@@ -597,37 +607,38 @@
     (set! chez-record-shapes-memo #f)
     (set! chez-protocol-methods-memo #f)))
 
-(define (chez-field-prims field-kws field-tags methods)
-  (let loop ((ks field-kws) (ts field-tags))
-    (cond
-      ((or (null? ks) (null? ts)) '())
-      ((chez-prim-tag? (car ts))
-       (let ((nm (keyword-t-name (car ks))))
-         (cons
-           (list nm (car ts) (and (member nm methods) #t))
-           (loop (cdr ks) (cdr ts)))))
-      (else (loop (cdr ks) (cdr ts))))))
-
-(define (register-record-shape! ctor-key field-kws
-         field-tags type-tag . methods)
-  (jolt-with-mutex rec-tbl-mu
-    (let ((prims (chez-field-prims
-                   field-kws
-                   field-tags
-                   (if (pair? methods) (car methods) '()))))
-      (hashtable-set! chez-record-prims-tbl type-tag prims)
+(define (declare-type-fields! type-tag field-kws field-tags
+         field-muts methods)
+  (let ((fields (map (lambda (k t m)
+                       (let ((nm (keyword-t-name k)))
+                         (list
+                           nm
+                           (and (chez-prim-tag? t) t)
+                           (and (member nm methods) #t)
+                           (not (jolt-truthy? m)))))
+                     field-kws
+                     field-tags
+                     field-muts)))
+    (jolt-with-mutex
+      rec-tbl-mu
+      (hashtable-set! chez-type-fields-tbl type-tag fields)
       (for-each
         (lambda (e)
-          (let ((seen (hashtable-ref
-                        chez-prim-field-names-tbl
-                        (car e)
-                        '())))
-            (unless (member (cadr e) seen)
-              (hashtable-set!
-                chez-prim-field-names-tbl
-                (car e)
-                (cons (cadr e) seen)))))
-        prims))
+          (when (cadr e)
+            (let ((seen (hashtable-ref
+                          chez-prim-field-names-tbl
+                          (car e)
+                          '())))
+              (unless (member (cadr e) seen)
+                (hashtable-set!
+                  chez-prim-field-names-tbl
+                  (car e)
+                  (cons (cadr e) seen))))))
+        fields))))
+
+(define (register-record-shape! ctor-key field-kws
+         field-tags type-tag)
+  (jolt-with-mutex rec-tbl-mu
     (hashtable-set!
       chez-record-shapes-tbl
       ctor-key
@@ -919,6 +930,17 @@
       (let ((i (let ((k2 (and (keyword-t? k)
                               (jrec-member-field inst k))))
                  (and k2 (jrec-field-index inst k2)))))
+        (when (and i
+                   (chez-final-field? (jrec-rtag inst) (keyword-t-name k)))
+          (throw-jvm
+            'IllegalAccessException
+            (string-append "Can not set final "
+              (or (cadr
+                    (chez-type-field (jrec-rtag inst) (keyword-t-name k)))
+                  "java.lang.Object")
+              " field " (jolt-class-name inst) "."
+              (class-munge-name (keyword-t-name k)) " to "
+              (if (jolt-nil? v) "null value" (jolt-class-name v)))))
         (if i
             (let* ((flags (vector-ref (jrdesc-ifc-of inst) 15))
                    (v2 (if (and flags
@@ -1383,10 +1405,13 @@
          (hit (assv nargs (hashtable-ref t method '()))))
     (if hit
         (cdr hit)
-        (let ((m (find-method-any-protocol-arity
-                   (jrec-rtag x)
-                   method
-                   nargs)))
+        (let ((m (if (and (fx=? nargs 1)
+                          (jrec-member-field x (keyword #f method)))
+                     (find-class-nullary-method (jrec-rtag x) method)
+                     (find-method-any-protocol-arity
+                       (jrec-rtag x)
+                       method
+                       nargs))))
           (jolt-with-mutex
             jrdesc-ifc-mutex
             (hashtable-set!
@@ -2202,6 +2227,18 @@
        (not (hashtable-ref pi inline-mark #f))
        #t))
 
+(define (find-class-nullary-method type-tag method)
+  (let ((ti (hashtable-ref type-registry type-tag #f)))
+    (let loop ((es (tmi-entries type-tag method)))
+      (cond
+        ((null? es) #f)
+        ((and (proc-accepts? (cdar es) 1)
+              (not (and ti
+                        (extend-impl-table?
+                          (hashtable-ref ti (caar es) #f)))))
+         (cdar es))
+        (else (loop (cdr es)))))))
+
 (define (find-method-any-protocol type-tag method)
   (let ((entries (tmi-entries type-tag method)))
     (and (pair? entries) (cdar entries))))
@@ -2623,10 +2660,21 @@
         (chez-current-ns)
         "/->"
         (symbol-t-name name-sym))
-      kws field-tags tag
-      (if (fx>? (length rest-args) 3)
-          (seq->list (list-ref rest-args 3))
-          '()))
+      kws
+      field-tags
+      tag)
+    (let ((arg (lambda (i)
+                 (if (fx>? (length rest-args) i)
+                     (seq->list (list-ref rest-args i))
+                     '())))
+          (pad (lambda (xs d)
+                 (let loop ((ks kws) (xs xs))
+                   (cond
+                     ((null? ks) '())
+                     ((null? xs) (cons d (loop (cdr ks) '())))
+                     (else (cons (car xs) (loop (cdr ks) (cdr xs)))))))))
+      (declare-type-fields! tag kws (pad field-tags jolt-nil)
+        (pad (arg 1) #t) (arg 3)))
     ctor))
 
 (define (make-protocol name-str methods . rest)
@@ -4174,8 +4222,10 @@
        (throw-jvm
          'NullPointerException
          (string-append
-           "Cannot invoke \""
-           method-name
+           (if (and dashed? (fx=? argc 0))
+               "Cannot read field \""
+               "Cannot invoke \"")
+           (if (fx=? argc 0) bare method-name)
            "\" because the target is null")))
       ((fx=? argc 0)
        (throw-jvm

@@ -56,6 +56,7 @@ current-memory-bytes
 current-source-position
 debug-call-with-break
 debug-frames
+declare-type-fields!
 defer-natives!
 deftype-ctor-class
 deftype-value-fields
@@ -111,6 +112,7 @@ field-read-prim
 file-exists?
 file-mtime
 files-digest
+final-field?
 find-var
 fn-form-parse
 form-bigdec-source

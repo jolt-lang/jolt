@@ -665,6 +665,32 @@
               #t))))
 (define (od-prim-hinted-sym? x)
   (and (symbol-t? x) (od-prim-tag? (hc-sym-meta x))))
+(define (od-tagged-sym? x)
+  (let ((m (hc-sym-meta x)))
+    (and (pmap? m) (not (jolt-nil? (jolt-get m od-kw-tag jolt-nil))))))
+;; Might the compiler type INIT as a primitive, which a class hint on its local
+;; contradicts (jolt.analyzer.hints/prim-init-cast-kind)? No for a value that is
+;; not a number, a var, a constructor call, and a call of a local or of a fn from
+;; outside clojure.core with no primitive return; anything else may be one.
+(define (od-maybe-prim-init? cctx env init)
+  (cond
+    ((number? init) #t)
+    ((symbol-t? init)
+     (and (jolt-nil? (hc-sym-ns init)) (od-env-local env (symbol-t-name init)) #t))
+    ((or (jolt-lazyseq? init) (and (cseq? init) (not (empty-list-t? init))))
+     (let ((h (jolt-first init)))
+       (if (symbol-t? h)
+           (let* ((nm (symbol-t-name h)) (n (string-length nm)))
+             (not (or (and (jolt-nil? (hc-sym-ns h)) (od-env-local env nm))
+                      (member nm '("new" "quote" "fn" "fn*"))
+                      (and (fx>? n 1) (char=? (string-ref nm (fx- n 1)) #\.))
+                      (let ((c (hc-resolve-cell (od-cctx-actx cctx) h)))
+                        (and c (not (macro-var? c))
+                             (not (string=? (var-cell-ns c) "clojure.core"))
+                             (not (od-kinded? cctx env 'double init))
+                             (not (od-kinded? cctx env 'long init)))))))
+           #t)))
+    (else #f)))
 (define (od-prim-hinted-params? pvec)
   (or (od-prim-tag? (hc-coll-meta pvec))
       (let ((n (pvec-count pvec)))
@@ -1266,6 +1292,9 @@
                  (_ (when (od-prim-hinted-sym? bsym) (od-punt! cctx 'prim-hint)))
                  (nm (symbol-t-name bsym))
                  (init-form (pvec-nth-d bvec (fx+ (fx* i 2) 1) jolt-nil))
+                 ;; only the compiler can say the hint is wrong
+                 (_ (when (and (od-tagged-sym? bsym) (od-maybe-prim-init? cctx e init-form))
+                      (od-punt! cctx 'prim-hint)))
                  ;; a fn bound here is named by the local, as a def's is
                  (init-fn (begin
                             (od-cctx-pending-def-set! cctx (cons init-form nm))

@@ -78,21 +78,26 @@
 
 ;; The JVM class of an expression as the reference compiler types it -- "boolean"
 ;; for a primitive boolean, :null for a nil literal (typed, but with no class) --
-;; or nil when jolt cannot type it the same way (a host call, a local it has no
-;; JVM type for). Only what decides a recur into a primitive boolean local.
-(defn- jvm-class [node env]
+;; or nil when jolt cannot type it the same way. Only what decides a recur into a
+;; primitive boolean local.
+(declare jvm-type)
+(defn- jvm-class [ctx node env]
   (if (jvm-boolean-prim? node env)
     "boolean"
     (case (:op node)
       :const (const-jvm-class (:val node))
-      :invoke (invoke-jvm-class (:fn node))
-      :if (if-jvm-class (jvm-class (:then node) env) (jvm-class (:else node) env))
-      nil)))
+      :if (if-jvm-class (jvm-class ctx (:then node) env) (jvm-class ctx (:else node) env))
+      ;; a method call, a field read, a local: what the JVM types it as, when
+      ;; jolt knows; a call it does not type is the var's tag
+      (let [t (jvm-type ctx node env)]
+        (cond (= t "null") :null
+              (string? t) t
+              (= :invoke (:op node)) (invoke-jvm-class (:fn node)))))))
 ;; The class the reference reports for an argument that is certainly NOT a
 ;; primitive boolean, or nil when it is one or cannot be typed as the JVM would.
 ;; A nil literal is left alone: the reference's own message has no class for it.
-(defn- jvm-non-boolean-class [node env]
-  (let [c (jvm-class node env)]
+(defn- jvm-non-boolean-class [ctx node env]
+  (let [c (jvm-class ctx node env)]
     (when (and (string? c) (not= c "boolean")) c)))
 
 ;; A ^long or ^double fn parameter is a primitive local on the JVM too, and a
@@ -110,11 +115,11 @@
 ;; and one onto a ^long or ^double fn parameter that primitive; the reference
 ;; rejects an argument that provably is not at compile time. :recur-prims holds
 ;; each recur slot's primitive, :recur-locals its name.
-(defn- check-recur-prims! [env args]
+(defn- check-recur-prims! [ctx env args]
   (doseq [[i prim] (map-indexed vector (:recur-prims env))
           :when prim
           :let [had (if (= :boolean prim)
-                      (jvm-non-boolean-class (nth args i) env)
+                      (jvm-non-boolean-class ctx (nth args i) env)
                       (jvm-non-prim-class (nth args i) prim))]
           :when had]
     (analysis-error :analyze/invalid-recur
@@ -130,8 +135,8 @@
 ;; strength of that entry coercion, so a recur that rebound it to anything else
 ;; ran fl ops on a fixnum: a ClassCastException on Tier-0, an invalid memory
 ;; reference once the fn was compiled. A literal of the kind needs no test.
-(defn recur-prim-args [env args]
-  (check-recur-prims! env args)
+(defn recur-prim-args [ctx env args]
+  (check-recur-prims! ctx env args)
   (let [nkinds (:recur-nkinds env)]
     (if (some some? nkinds)
       (mapv (fn [k arg]
@@ -225,7 +230,7 @@
               :else (resolve-class-hint nm))))))
 (defn sym-tag-class [ctx sym]
   (let [m (form-sym-meta sym)] (when m (tag-class ctx (get m :tag)))))
-(declare node-jclass jvm-type reflect-arg-classes)
+(declare node-jclass reflect-arg-classes var-ref-jtype tag-jtype)
 ;; A call's types, memoized by the node's identity for one top-level analysis
 ;; (analyzer.clj binds it): a call is typed from its arguments' types, asked
 ;; once per enclosing call each way (node-jclass, jvm-type, the reflect check),
@@ -339,6 +344,11 @@
 (defn- static-member-call? [f args]
   (and (= :var (:op f)) (= "jolt.host" (str (:ns f))) (= "static-member" (str (:name f)))
        (every? #(= :const (:op %)) args)))
+;; The :tag of the arglist a call of the var F with N arguments picks, or nil.
+(defn- arglist-tag [f n]
+  (when (= :var (:op f))
+    (some #(when (and (vector? %) (= n (count %)) (not (some #{'&} %))) (:tag (meta %)))
+          (:arglists (meta (find-var (symbol (str (:ns f)) (str (:name f)))))))))
 (defn- invoke-jclass [ctx node env]
   (let [f (:fn node)]
     (cond
@@ -350,8 +360,11 @@
       (let [[c m] (map :val (:args node))]
         (when (and (string? c) (string? m)) (call-return-class ctx (tag-class ctx c) m true [] env)))
       :else
-      (let [c (invoke-jvm-class f)]
-        (when (and (string? c) (not= c "Object")) (tag-class ctx c))))))
+      ;; the arglist's tag at this arity, else the var's
+      (if-let [t (arglist-tag f (count (:args node)))]
+        (let [j (tag-jtype ctx t)] (when (and (string? j) (not (jvm-prims j))) j))
+        (let [c (invoke-jvm-class f)]
+          (when (and (string? c) (not= c "Object")) (tag-class ctx c)))))))
 ;; IfExpr: both branches typed, and the same class, or one null and the other
 ;; not a primitive; the then branch's class unless it is null. A primitive
 ;; result is left untyped here, as node-jclass types no primitive.
@@ -382,6 +395,7 @@
   (case (:op node)
     :local (get (:jclasses env) (:name node))
     :host-new (tag-class ctx (:class node))
+    :var (let [t (var-ref-jtype ctx node)] (when (string? t) t))
     :const (if (nil? (:val node)) "null" (const-jclass (:val node)))
     ;; LetExpr is its body's class; the let's own locals are left untyped
     ;; rather than read from the outer env, where the same names may mean others
@@ -529,10 +543,7 @@
   (let [ns (str (:ns f))]
     (if (= "jolt." (subs ns 0 (min 5 (count ns))))
       :unknown
-      (let [m (meta (find-var (symbol ns (str (:name f)))))
-            al (some #(when (and (vector? %) (= n (count %)) (not (some #{'&} %))) %)
-                     (:arglists m))
-            st (some-> al meta :tag)
+      (let [st (arglist-tag f n)
             vt (invoke-jvm-class f)]
         (cond st (tag-jtype ctx st)
               (or (nil? vt) (= vt "Object")) nil
@@ -610,7 +621,10 @@
                                            {:init init :env e :memo (volatile! nil)}))
                              env (:bindings node)))
       :coerce (if-let [c (:cast-fn node)] (get cast-jtypes c :unknown) (jvm-type ctx (:expr node) env))
-      :invoke (memo :jt node #(or (node-jclass ctx node env) (invoke-jtype ctx node env)))
+      ;; an inline to a primitive boolean ahead of its var's ^Boolean tag
+      :invoke (memo :jt node #(if (jvm-boolean-prim? node env)
+                                "boolean"
+                                (or (node-jclass ctx node env) (invoke-jtype ctx node env))))
       :host-call (memo :jt node #(host-call-jtype ctx node env))
       :recur :recur
       ;; a loop or try as an argument compiles as a call to a fn: an Object
@@ -723,29 +737,44 @@
 ;; method with a primitive result -- answers the kind it is cast to at the
 ;; binding: :long for long/int/short/byte, :double for double/float. The JVM
 ;; refuses every such binding ("Can't type hint a local with a primitive
-;; initializer"); jolt does what the hint says, once, so every use of the local
-;; sees the cast value (known-divergences.edn). Only what jvm-type types as the
+;; initializer"); jolt allows a hint that agrees with the init, and casts once, so
+;; every use of the local sees the cast value (known-divergences.edn). Only what jvm-type types as the
 ;; reference does counts; an init it cannot type is an Object there, whose hint
 ;; casts at each arithmetic use instead (binding-unbox-kind).
 (def ^:private prim-tag-kinds
   {"long" :long "int" :long "short" :long "byte" :long "double" :double "float" :double})
-;; Any other tag over such an init -- a class, ^char, ^boolean, a name that
-;; resolves to nothing -- answers :refuse: there is no cast it could mean, and
-;; the analyzer refuses the binding as the JVM does.
-;; A let/loop local with a numeric hint over an Object init is not primitive
-;; there, though jvm-type answers its hint (it is the one :dcasts holds and
-;; :pcasts, the binding casts, does not).
+;; Any other tag over such an init -- the other kind (^long over a double), a
+;; class, ^char, ^boolean, a name that resolves to nothing -- answers :refuse: the
+;; hint is wrong, and the analyzer refuses the binding as the JVM does.
+;; A let/loop local with a primitive hint over an Object init is not primitive
+;; there, though jvm-type answers its hint: :pcasts holds false for it
+;; (binding-pcast).
 (defn- boxed-hinted-local? [init env]
-  (and (= :local (:op init))
-       (contains? (:dcasts env) (:name init))
-       (not (contains? (:pcasts env) (:name init)))))
+  (and (= :local (:op init)) (false? (get (:pcasts env) (:name init)))))
+;; What :pcasts holds for a tagged let/loop local: the kind its primitive init is
+;; cast to (PK: prim-init-cast-kind), true for a deftype method's local over a
+;; field declared primitive, which is one to the JVM, else false. An untagged
+;; local has none.
+(defn binding-pcast [bsym pk]
+  (let [m (form-sym-meta bsym)]
+    (when (get m :tag) (or pk (true? (get m :jolt/prim-field))))))
+;; Does the JVM emit NODE as a primitive boolean? As jvm-type, but a local only
+;; when its init is one: a ^boolean hint does not unbox what it names.
+(defn emits-boolean? [ctx node env]
+  (case (:op node)
+    :local (or (= :boolean (get (:jprims env) (:name node)))
+               (let [j (get (:jlocals env) (:name node))]
+                 (and (map? j) (contains? j :init) (emits-boolean? ctx (:init j) (:env j)))))
+    :if (and (emits-boolean? ctx (:then node) env) (emits-boolean? ctx (:else node) env))
+    (:invoke :host-call) (= "boolean" (jvm-type ctx node env))
+    false))
 (defn prim-init-cast-kind [ctx bsym init env]
   (when (form-sym? bsym)
-    (let [t (get (form-sym-meta bsym) :tag)]
-      (when (and (some? t) (not (boxed-hinted-local? init env))
-                 (contains? jvm-prims (jvm-type ctx init env)))
-        (or (get prim-tag-kinds (cond (form-sym? t) (form-sym-name t) (string? t) t :else nil))
-            :refuse)))))
+    (let [t (get (form-sym-meta bsym) :tag)
+          jt (when (and (some? t) (not (boxed-hinted-local? init env))) (jvm-type ctx init env))]
+      (when (contains? jvm-prims jt)
+        (let [k (get prim-tag-kinds (cond (form-sym? t) (form-sym-name t) (string? t) t :else nil))]
+          (if (and k (= k (get prim-tag-kinds jt))) k :refuse))))))
 
 ;; (long v) / (double v) of a primitive init: the cast's own value when the init
 ;; is a literal it accepts, else the cast, to run (and raise) as (long v) does.
@@ -1002,8 +1031,7 @@
         (conj-hint :nhints nm nh)
         (conj-hint :ahints nm ah)
         (conj-hint :dhints nm dh)
-        (conj-hint :jclasses nm (or (when-let [t (:jolt/this-type (form-sym-meta p))] (tag-class ctx t))
-                                    (sym-tag-class ctx p)))
+        (conj-hint :jclasses nm (or (:jolt/this-type (form-sym-meta p)) (sym-tag-class ctx p)))
         (conj-hint :jlocals nm (let [m (form-sym-meta p) t (when m (get m :tag))]
                                  (when t (tag-jtype ctx t)))))))
 

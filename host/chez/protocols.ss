@@ -331,6 +331,16 @@
        (hashtable-ref pi extend-mark #f)
        (not (hashtable-ref pi inline-mark #f))
        #t))
+;; ...and the impl of no-arg METHOD the type's class has, leaving out one only an
+;; extended protocol gives it: on the JVM that adds no method to the class.
+(define (find-class-nullary-method type-tag method)
+  (let ((ti (hashtable-ref type-registry type-tag #f)))
+    (let loop ((es (tmi-entries type-tag method)))
+      (cond ((null? es) #f)
+            ((and (proc-accepts? (cdar es) 1)
+                  (not (and ti (extend-impl-table? (hashtable-ref ti (caar es) #f)))))
+             (cdar es))
+            (else (loop (cdr es)))))))
 ;; The impl for METHOD under any protocol this type implements — one ref into
 ;; the by-method index, first registration wins. This is the hot one (every
 ;; record collection op asks it), so it neither locks nor allocates.
@@ -862,8 +872,14 @@
     ;; record the shape for whole-program inference, keyed by the positional
     ;; ctor var "ns/->Name" the analyzer resolves a (->Name …) call to.
     (register-record-shape! (string-append (chez-current-ns) "/->" (symbol-t-name name-sym))
-                            kws field-tags tag
-                            (if (fx>? (length rest-args) 3) (seq->list (list-ref rest-args 3)) '()))
+                            kws field-tags tag)
+    (let ((arg (lambda (i) (if (fx>? (length rest-args) i) (seq->list (list-ref rest-args i)) '())))
+          ;; a caller that says nothing of a field says nothing is wrong with it
+          (pad (lambda (xs d) (let loop ((ks kws) (xs xs))
+                                (cond ((null? ks) '())
+                                      ((null? xs) (cons d (loop (cdr ks) '())))
+                                      (else (cons (car xs) (loop (cdr ks) (cdr xs)))))))))
+      (declare-type-fields! tag kws (pad field-tags jolt-nil) (pad (arg 1) #t) (arg 3)))
     ctor))
 
 ;; make-protocol: a protocol value the overlay reads via (get p :name)/(get p :methods),

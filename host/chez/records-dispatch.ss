@@ -1015,7 +1015,8 @@
     (cond
       ((jolt-nil? obj)
        (throw-jvm (quote NullPointerException)
-                  (string-append "Cannot invoke \"" method-name "\" because the target is null")))
+                  (string-append (if (and dashed? (fx=? argc 0)) "Cannot read field \"" "Cannot invoke \"")
+                                 (if (fx=? argc 0) bare method-name) "\" because the target is null")))
       ((fx=? argc 0)
        (throw-jvm (quote IllegalArgumentException)
                   (string-append "No matching field found: " (class-munge-name bare) " for class "

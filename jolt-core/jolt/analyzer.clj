@@ -22,7 +22,7 @@
                              def-node let-node fn-node vector-node map-node set-node
                              quote-node throw-node host-static host-new]]
             [jolt.analyzer.load-eval :as le]
-            [jolt.host :refer [form-sym? form-sym-name form-sym-ns form-list?
+            [jolt.host :refer [form-sym? form-sym-name form-sym-ns form-list? final-field?
                                form-vec? form-map? form-set?
                                form-literal? form-keyword? form-elements form-vec-items
                                form-map-pairs form-set-items form-special? compile-ns
@@ -51,7 +51,7 @@
             [jolt.analyzer.hints :refer [fn-name+defn-var jvm-boolean-prim? recur-prim-args hint-of
                                          init-proves-hint add-hint tag->nkind ahint-of
                                          sym-tag-class init-jclass add-jclass
-                                         binding-jlocal add-jlocal loop-body note-recur! *jmemo* jmemo
+                                         binding-jlocal binding-pcast emits-boolean? add-jlocal loop-body note-recur! *jmemo* jmemo
                                          host-call-arg-casts host-call-entry field-read-member static-invoke host-call-target-class stamp-prim-ret
                                          with-ret-nhint with-def-ret-nhint site-reenv with-local-info drop-shadowed with-param-kinds
                                          fi-tag-class fi-adapt-form
@@ -311,12 +311,13 @@
               ;; a let nested in an argument types its locals from their inits,
               ;; not seeing the tag that types this one (hints.clj jvm-type)
               init (if (get (form-sym-meta bsym) :tag) (assoc init :jtag true) init)
-              uk (binding-unbox-kind ctx bsym init)]
+              uk (binding-unbox-kind ctx bsym init)
+              pc (binding-pcast bsym pk)]
           ;; an explicit hint wins; init-proves-hint only fills in where the
           ;; programmer wrote nothing.
           (recur (+ i 2) (let [e (-> (add-locals env [nm])
                                      (cond-> uk (assoc-in [:dcasts nm] uk))
-                                     (cond-> pk (assoc-in [:pcasts nm] pk))
+                                     (cond-> (some? pc) (assoc-in [:pcasts nm] pc))
                                      (cond-> ak (assoc-in [:akinds nm] ak))
                                      (add-hint nm (or (hint-of ctx bsym) (init-proves-hint init)))
                                      (add-jclass nm (or (sym-tag-class ctx bsym) (init-jclass ctx init env)))
@@ -740,6 +741,14 @@
        (let [r (resolve-global ctx (first ti))]
          (and (= :var (:kind r)) (= "clojure.core" (:ns r))))))
 
+;; (set! (.f obj) v): a field the target's class declares without a mutability hint
+;; is final, and assigning it fails whenever it runs, so it is refused here.
+(defn- set-field-node [ctx raw field val-node env]
+  (let [obj (analyze ctx raw env)
+        cls (host-call-target-class ctx raw obj env)]
+    (when (and cls (final-field? cls field))
+      (analysis-error :analyze/invalid-set (str "Cannot assign to non-mutable: " field)))
+    {:op :set-field :obj obj :field field :val val-node}))
 (defn- analyze-set-member [ctx ti thead val-node env]
   (cond
     (deftype-slot-place? ctx ti thead)
@@ -749,8 +758,7 @@
     ;; field in Clojure; accept either. The "." static-field head is handled
     ;; by the next arm (it isn't a .-/.name field head).
     (and (> (count thead) 1) (= \. (first thead)))
-    {:op :set-field :obj (analyze ctx (nth ti 1) env)
-     :field (if (field-head? thead) (subs thead 2) (subs thead 1)) :val val-node}
+    (set-field-node ctx (nth ti 1) (if (field-head? thead) (subs thead 2) (subs thead 1)) val-node env)
     ;; (set! (. Class member) val) — a host static-field set. clojure.spec.alpha
     ;; toggles clojure.lang.RT/checkSpecAsserts this way. Lowered to a runtime
     ;; jolt.host/set-static-field! call (the read side is a :host-static ref).
@@ -765,8 +773,7 @@
     ;; class name in the object position still means a static field.
     (and (= thead ".") (= 3 (count ti)) (form-sym? (nth ti 2)))
     (let [mname (form-sym-name (nth ti 2))]
-      {:op :set-field :obj (analyze ctx (nth ti 1) env)
-       :field (if (= \- (first mname)) (subs mname 1) mname) :val val-node})
+      (set-field-node ctx (nth ti 1) (if (= \- (first mname)) (subs mname 1) mname) val-node env))
     :else (analysis-error :analyze/invalid-set "Invalid assignment target")))
 
 (defn- analyze-set-var [ctx target val-node env]
@@ -874,9 +881,10 @@
         bvec (binding-vector items)
         rname (gen-name "loop")
         [pairs env*] (analyze-bindings ctx bvec env)
-        casts (mapv (fn [[nm _]] (get (:pcasts env*) nm)) pairs)
+        casts (mapv (fn [[nm _]] (or (get (:pcasts env*) nm) nil)) pairs)
+        prim (fn [[nm _]] (when (emits-boolean? ctx {:op :local :name nm} env*) :boolean))
         body-env (cond-> (assoc (with-recur env* rname (quot (count bvec) 2)
-                                            (mapv (fn [[nm _]] (get (:jprims env*) nm)) pairs))
+                                            (mapv prim pairs))
                                 :recur-locals (mapv first pairs))
                    (some some? casts) (assoc :recur-casts casts))
         ;; The other recur-target root (see analyze-arity): a recur
@@ -919,7 +927,7 @@
                  (mapv (fn [a k] (if k (prim-cast-node k a) a)) args cs)
                  args)
           ;; a ^long/^double fn parameter takes each recur value coerced too
-          args (recur-prim-args env args)
+          args (recur-prim-args ctx env args)
           _ (note-recur! ctx env args)
           node {:op :recur :args args}
           p (form-position form)]

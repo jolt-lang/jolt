@@ -409,7 +409,10 @@
          (hit (assv nargs (hashtable-ref t method '()))))
     (if hit
         (cdr hit)
-        (let ((m (find-method-any-protocol-arity (jrec-rtag x) method nargs)))
+        ;; (.f x) reads field f unless the class has a method f
+        (let ((m (if (and (fx=? nargs 1) (jrec-member-field x (keyword #f method)))
+                     (find-class-nullary-method (jrec-rtag x) method)
+                     (find-method-any-protocol-arity (jrec-rtag x) method nargs))))
           (jolt-with-mutex jrdesc-ifc-mutex
             (hashtable-set! t method (cons (cons nargs m) (hashtable-ref t method '()))))
           m))))

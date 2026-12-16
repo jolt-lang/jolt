@@ -536,12 +536,20 @@
 ;; reading the field back as :double sound for fl-ops).
 (define chez-record-dbl-tbl (make-hashtable string-hash string=?))
 (define (chez-double-tag? t) (and (string? t) (string=? t "double")))
-;; type-tag "ns.Name" -> a list of (field-name prim method?), one per field
-;; declared with a primitive hint. On the JVM such a field is a primitive field,
-;; so the compiler types a read of it that primitive. method? says the type also
-;; declares a no-arg method of that name, which is what (.f x) then calls;
-;; (.-f x) still reads the field.
-(define chez-record-prims-tbl (make-hashtable string-hash string=?))
+;; What the compiler knows of a type's fields, type-tag "ns.Name" -> a list of
+;; (field-name prim method? final?), one per field. prim is its primitive hint or
+;; #f: on the JVM such a field is a primitive field, so the compiler types a read
+;; of it that primitive. method? says the type also has a no-arg method of that
+;; name, which is what (.f x) then calls; (.-f x) still reads the field. final? is
+;; a field with no mutability hint, which set! refuses.
+(define chez-type-fields-tbl (make-hashtable string-hash string=?))
+(define (chez-type-field cls nm)
+  (let ((es (jolt-with-mutex rec-tbl-mu (hashtable-ref chez-type-fields-tbl cls '()))))
+    (or (assoc nm es)
+        ;; another spelling of it: (.my_field x), as jrec-member-field
+        (and (pair? es)
+             (let ((m (class-munge-name nm)))
+               (find (lambda (e) (string=? (class-munge-name (car e)) m)) es))))))
 (define (chez-prim-tag? t)
   (and (string? t)
        (member t '("double" "long" "float" "int" "short" "byte" "char" "boolean"))
@@ -556,10 +564,12 @@
 (define (chez-field-read-prim cls member)
   (let* ((dash? (and (fx>? (string-length member) 1) (char=? (string-ref member 0) #\-)))
          (nm (if dash? (substring member 1 (string-length member)) member))
-         (e (assoc nm (jolt-with-mutex rec-tbl-mu (hashtable-ref chez-record-prims-tbl cls '())))))
+         (e (chez-type-field cls nm)))
     (and e
          (or dash? (not (caddr e)))
          (cadr e))))
+(define (chez-final-field? cls nm)
+  (let ((e (chez-type-field cls nm))) (and e (cadddr e))))
 ;; The ^double field coercion, as one procedure. A NUMBER is widened to a flonum
 ;; (JVM primitive-field parity, and what makes reading the field back as :double
 ;; sound for the fl-ops); anything else passes through unchanged, which is the
@@ -619,23 +629,27 @@
     (set! chez-record-shapes-memo #f)
     (set! chez-protocol-methods-memo #f)))
 
-(define (chez-field-prims field-kws field-tags methods)
-  (let loop ((ks field-kws) (ts field-tags))
-    (cond ((or (null? ks) (null? ts)) '())
-          ((chez-prim-tag? (car ts))
-           (let ((nm (keyword-t-name (car ks))))
-             (cons (list nm (car ts) (and (member nm methods) #t))
-                   (loop (cdr ks) (cdr ts)))))
-          (else (loop (cdr ks) (cdr ts))))))
-(define (register-record-shape! ctor-key field-kws field-tags type-tag . methods)
-  (jolt-with-mutex rec-tbl-mu
-    (let ((prims (chez-field-prims field-kws field-tags (if (pair? methods) (car methods) '()))))
-      (hashtable-set! chez-record-prims-tbl type-tag prims)
+;; Record a type's fields (chez-type-fields-tbl): when its deftype is expanded, for
+;; the methods compiled with it, and when its constructor is made, for code
+;; compiled against a type that was loaded rather than expanded. The lists are
+;; parallel, a tag nil for an unhinted field; METHODS names the primitive fields the
+;; type has a no-arg method for.
+(define (declare-type-fields! type-tag field-kws field-tags field-muts methods)
+  (let ((fields (map (lambda (k t m)
+                       (let ((nm (keyword-t-name k)))
+                         (list nm (and (chez-prim-tag? t) t) (and (member nm methods) #t)
+                               (not (jolt-truthy? m)))))
+                     field-kws field-tags field-muts)))
+    (jolt-with-mutex rec-tbl-mu
+      (hashtable-set! chez-type-fields-tbl type-tag fields)
       (for-each (lambda (e)
-                  (let ((seen (hashtable-ref chez-prim-field-names-tbl (car e) '())))
-                    (unless (member (cadr e) seen)
-                      (hashtable-set! chez-prim-field-names-tbl (car e) (cons (cadr e) seen)))))
-                prims))
+                  (when (cadr e)
+                    (let ((seen (hashtable-ref chez-prim-field-names-tbl (car e) '())))
+                      (unless (member (cadr e) seen)
+                        (hashtable-set! chez-prim-field-names-tbl (car e) (cons (cadr e) seen))))))
+                fields))))
+(define (register-record-shape! ctor-key field-kws field-tags type-tag)
+  (jolt-with-mutex rec-tbl-mu
     (hashtable-set! chez-record-shapes-tbl ctor-key
                     (vector field-kws field-tags type-tag))
     (hashtable-set! chez-record-fields-tbl type-tag field-kws)
@@ -969,6 +983,12 @@
   (if (jrec? inst)
       (let ((i (let ((k2 (and (keyword-t? k) (jrec-member-field inst k))))
                  (and k2 (jrec-field-index inst k2)))))
+        (when (and i (chez-final-field? (jrec-rtag inst) (keyword-t-name k)))
+          (throw-jvm (quote IllegalAccessException)
+            (string-append "Can not set final "
+                           (or (cadr (chez-type-field (jrec-rtag inst) (keyword-t-name k))) "java.lang.Object")
+                           " field " (jolt-class-name inst) "." (class-munge-name (keyword-t-name k)) " to "
+                           (if (jolt-nil? v) "null value" (jolt-class-name v)))))
         ;; slot 15 of the descriptor's derived vector caches the chez-record-dbl-tbl entry
         (if i (let* ((flags (vector-ref (jrdesc-ifc-of inst) 15))
                      ;; a ^double field stays a flonum across set!, like the ctor —
