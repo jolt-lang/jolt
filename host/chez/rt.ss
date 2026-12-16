@@ -848,6 +848,10 @@
     ;; than reported, keeping Runtime.maxMemory honest.
     (let* ((limit gc-heap-limit)
            (soft (and ceiling (+ gc-boot-bytes (exact (floor (* ceiling 3/4)))))))
+      ;; a burst that defers collection (sa-call-deferring-collections) stops
+      ;; at the ceiling's soft limit, where the policy starts collecting
+      ;; everything
+      (when soft (sa-gc-defer-cap! soft))
       ;; a placeholder until the first collection measures it (below)
       (set! gc-live-after-full (sa-bytes-allocated))
       (set! gc-log? (jolt-env-flag? "JOLT_GC_LOG"))
@@ -1716,12 +1720,15 @@
         ((and (number? x) (exact? x) (rational? x)) (wrap64 (exact (truncate x))))
         ;; a char is not a Number here either -- see jolt->fx
         ((char? x) (jolt-num-cast-throw x))
-        (else (jolt-long-cast x))))
+        ;; a BigDecimal (jolt-unchecked-long is longValue too)
+        (else (jolt-unchecked-long x))))
+;; ((Number) x).doubleValue(). jolt-double-slow answers for a number outside
+;; Chez's tower, a BigDecimal, and throws for anything else.
 (define (jolt->fl x)
   (cond ((flonum? x) x)
         ((number? x) (exact->inexact x))
         ((jfloat? x) (jfloat-fl x))
-        (else (jolt-num-cast-throw x))))
+        (else (jolt-double-slow x))))
 ;; jolt `not`: only nil and false are falsey.
 ;; Spliced, like the predicates in values.ss (see jolt-nil? there for why).
 (define (jolt-not-fn x) (if (jolt-truthy? x) #f #t))
@@ -1901,7 +1908,17 @@
 ;; tracing added (#1645). Consumers read the THROW-TIME snapshot
 ;; (jolt-throw-sitep), and the reporter still validates it against the callsite
 ;; table before splicing: code compiled untraced (the seed) restores nothing.
-(define (jolt-site! p) (set-virtual-register! jolt-vreg-site p))
+;; SYNTAX, not a procedure: every traced tail call runs it (naive fib 30 runs it
+;; 1.35M times), and as a top-level procedure each one paid a call through the
+;; variable for a ~1ns store. The literal 2 is jolt-vreg-site, as in
+;; jolt-site-kept above, so the expansion is the bare store (run-trace-emit.ss
+;; (14) runs both against jolt-vreg-site, so the literals cannot drift from it). Only ever written in
+;; call position (the back end's sited-tail-call and the :throw case); code AOT-
+;; cached against the old procedure is in an older generation, since the runtime
+;; fingerprint hashes this file (loader.ss aot-source-fingerprint). The Gambit
+;; kernel keeps a procedure: its eval'd code cannot see unit macros (eval-fns.ss).
+(define-syntax jolt-site!
+  (syntax-rules () ((_ p) (set-virtual-register! 2 p))))
 ;; The snapshot a throw keeps: the innermost pair, else the outer pair wrapped as
 ;; an outer-site, which only the continuation walk unwraps and only as a gap
 ;; bridge: every other reader tests pair? and ignores it. The outer-site is
@@ -2492,6 +2509,11 @@
 ;; a LOCKED snapshot of one namespace's cells (like var-table-cells, the lock
 ;; covers only the snapshot — callers iterate outside it).
 (define (ns-cells-list ns)
+  ;; code that loads on demand may own vars here before it has run (a lazy
+  ;; namespace unit, a lazy host file): load it first, so refer, ns-publics and
+  ;; ns-interns see what an eager boot would (var-table-miss-hook, below; no lock
+  ;; held here)
+  (when var-table-miss-hook (var-table-miss-hook ns #f))
   (jolt-with-mutex var-table-mu
     (let ((b (hashtable-ref ns-cells-index ns #f)))
       (if b (vector->list (hashtable-values b)) '()))))
@@ -2504,9 +2526,30 @@
     (hashtable-clear! ns-cells-index)
     (vector-for-each ns-cells-add! (hashtable-values var-table))))
 
+;; Code that loads on demand has no vars until it does: a namespace unit (ns.ss
+;; register-lazy-ns-unit!) or a lazy host file that defines vars (lazy-shims.ss,
+;; jolt.host/json-parse-string), so a var looked up or interned with no cell asks
+;; first. #f until one registers, so a runtime with none tests one variable per
+;; miss. Called with no lock held.
+(define var-table-miss-hook #f)
+;; F: (ns "ns/name") -> true when it loaded something, so the miss looks again;
+;; (ns #f) is a listing of NS (ns-cells-list), which wants every var there.
+;; Hooks chain, newest first: a miss stops at the first that loads, a listing
+;; asks them all.
+(define (add-var-table-miss-hook! f)
+  (let ((prev var-table-miss-hook))
+    (set! var-table-miss-hook
+          (if prev
+              (lambda (ns k) (if k (or (f ns k) (prev ns k)) (begin (f ns k) (prev ns k))))
+              f))))
+(define (var-table-miss! ns k)
+  (and var-table-miss-hook
+       (var-table-miss-hook ns k)
+       (hashtable-ref var-table k #f)))
 (define (jolt-var ns name)
   (let ((k (string-append ns "/" name)))
     (or (hashtable-ref var-table k #f)
+        (var-table-miss! ns k)
         (jolt-with-mutex var-table-mu
           (or (hashtable-ref var-table k #f)
               (let ((c (make-var-cell ns name (make-jolt-var-unbound ns name) #f #f #f #f #f)))
@@ -2531,7 +2574,10 @@
     (let-values (((ks vs) (hashtable-entries var-table))) (cons ks vs))))
 ;; non-creating lookup (resolve / find-var / ns-unmap): #f when absent, so a
 ;; probe never interns an empty cell.
-(define (var-cell-lookup ns name) (hashtable-ref var-table (string-append ns "/" name) #f))
+(define (var-cell-lookup ns name)
+  (let ((k (string-append ns "/" name)))
+    (or (hashtable-ref var-table k #f)
+        (var-table-miss! ns k))))
 
 ;; Where the source a position NAMES can be opened. A namespace loaded off a
 ;; root is named by its classpath name ("mylib/where.clj", reader.ss
@@ -2700,13 +2746,26 @@
 ;; specialize.ss spec-owner-reg; Tier-0's tier-up, interp.ss t0-tierup!) is
 ;; only faithful while this has not moved since the source was registered.
 ;;
-;; Two counters. This one moves for what reaches every namespace: a macro, a
+;; Three counters. This one moves for what reaches every namespace: a
 ;; protocol, a type, a namespace removed. A refer, an unmap, or a def taking a
 ;; name over from a refer changes what the name means in ONE namespace, and
 ;; moves only that namespace's (jolt-ns-resolve-bump!), so the sites of every
 ;; other namespace stay faithful. A site keeps jolt-resolve-epoch-in its own
 ;; namespace: the sum of both, which, as neither ever goes down, is the same
 ;; only while neither has moved.
+;;
+;; A macro's expander replaced moves the third, jolt-macro-epoch. It changes no
+;; name's resolution, only what a call to that macro expands to, and Tier-0
+;; keeps every expansion a site's analysis made and replays it on tier-up
+;; (host-contract.ss hc-expansion-log), so a site made before the redefinition
+;; tiers up as faithfully as one made after: jolt-resolve-epoch-in/names leaves
+;; this counter out, and a tier-up only fails when its analysis has to run a
+;; macro afresh after one was redefined (interp.ss t0-expansion-miss). Folded
+;; into the global counter, one defmacro run twice (loading core.async does it)
+;; kept every earlier fn in the process on Tier-0 for good (#2287). Readers that
+;; recompile from source without the expansions (the specializer's
+;; spec-owner-reg) still see it through jolt-resolve-epoch-in.
+(define jolt-macro-epoch 0)
 (define jolt-resolve-epoch 0)
 (define (jolt-resolve-epoch-bump!) (set! jolt-resolve-epoch (fx+ jolt-resolve-epoch 1)))
 (define jolt-ns-epochs (make-hashtable string-hash string=?))
@@ -2723,13 +2782,16 @@
       (let ((b (jolt-ns-epoch-box ns)))
         (jolt-with-mutex jolt-ns-epochs-mu (set-box! b (fx+ (unbox b) 1))))
       (jolt-resolve-epoch-bump!)))
-(define (jolt-resolve-epoch-in ns)
+(define (jolt-resolve-epoch-in/names ns)
   (if (string? ns)
       (fx+ jolt-resolve-epoch (unbox (jolt-ns-epoch-box ns)))
       jolt-resolve-epoch))
+(define (jolt-resolve-epoch-in ns)
+  (fx+ jolt-macro-epoch (jolt-resolve-epoch-in/names ns)))
 (define (var-root-set! c v)
   (when var-root-write-hook (var-root-write-hook c))
-  (when (and (var-cell-macro? c) (procedure? (var-cell-root c))) (jolt-resolve-epoch-bump!))
+  (when (and (var-cell-macro? c) (procedure? (var-cell-root c)))
+    (set! jolt-macro-epoch (fx+ jolt-macro-epoch 1)))
   (let ((l (hashtable-ref var-linked-tbl c #f)))
     (if l
         ;; The cell and the binding are ONE value, so the two writes are one
@@ -2990,6 +3052,75 @@
                              (or (not (exists stamped? (vector-ref fr 3)))
                                  (exists stamped? (vector-ref fr 2))))))
                      frames))))))
+;; The macro half of the same replay. A var keeps one cell however often it is
+;; defined, so a build's walks found the LAST expander for every use in the file,
+;; and flagged a macro a name its file still had as a fn:
+;;   (defmacro v [] 1) (defn f [] (v)) (defmacro v [] 2)
+;; built to an f answering 2, where the in-order load answers 1. So while a build
+;; runs, each defmacro logs its expander and the (file . ordinal) of every load
+;; frame it is visible from, and the walks expand with the version current at the
+;; form they are on (host-contract.ss hc-macro-root).
+;; #f outside a build, else: var cell -> its defmacros, newest first, each
+;; #(expander stamps).
+(define jolt-macro-log (make-parameter #f))
+(define (var-macro-note! c)
+  (let* ((ns (var-cell-ns c)) (nm (var-cell-name c))
+         (log (jolt-macro-log)) (sink (jolt-def-ordinal-sink))
+         (stamps (let loop ((fs (jolt-load-frames)) (inner #t))
+                   (cond ((null? fs) '())
+                         ((or inner (equal? (load-frame-ns (car fs)) ns))
+                          (cons (cons (load-frame-file (car fs)) (load-frame-ord (car fs)))
+                                (loop (cdr fs) #f)))
+                         (else (loop (cdr fs) #f))))))
+    (when log
+      (jolt-with-mutex var-table-mu
+        (hashtable-set! log c (cons (vector (var-cell-root c) stamps)
+                                    (hashtable-ref log c '())))))
+    ;; for a build that loads this file from the AOT cache
+    (when sink
+      (let ((s (assoc (vector-ref sink 0) stamps)))
+        (when s
+          (vector-set! sink 1 (cons (list ns nm (cdr s) 'macro) (vector-ref sink 1))))))))
+;; A cached load runs its defmacros outside the reader walk, so they log without
+;; FILE's ordinals; ORDS, in load order, are the ones its source load recorded for
+;; this macro. The load has only just finished, so its defmacros are the newest.
+(define (var-macro-replay! file ns name ords)
+  (let ((log (jolt-macro-log)))
+    (when log
+      (let ((c (jolt-var ns name)))
+        (jolt-with-mutex var-table-mu
+          (let loop ((es (hashtable-ref log c '())) (os (reverse ords)))
+            (when (and (pair? es) (pair? os))
+              (vector-set! (car es) 1 (cons (cons file (car os)) (vector-ref (car es) 1)))
+              (loop (cdr es) (cdr os)))))))))
+;; What C expands with at the form a build walk is on: an expander, #f where the
+;; file had not made it a macro yet, or 'live for the cell as it stands (no log,
+;; a macro this file doesn't define, or its last definition, which a later
+;; alter-var-root may have replaced).
+(define (var-macro-version c)
+  (let* ((log (jolt-macro-log)) (ord (jolt-form-ordinal))
+         (es (if (and log ord)
+                 (jolt-with-mutex var-table-mu (hashtable-ref log c '()))
+                 '())))
+    (if (null? es)
+        'live
+        (let ((newest (car es)))
+          ;; the walked file at its own ordinal, then each file that loaded it, up
+          ;; to (not including) the form that did
+          (let frame ((file (jolt-ordinal-source-file)) (ord ord)
+                      (outer (jolt-form-outer-frames)) (stamped? #f))
+            (let scan ((xs es) (stamped? stamped?))
+              (if (pair? xs)
+                  (let ((s (assoc file (vector-ref (car xs) 1))))
+                    (cond ((not s) (scan (cdr xs) stamped?))
+                          ((fx<=? (cdr s) ord)
+                           (if (eq? (car xs) newest) 'live (vector-ref (car xs) 0)))
+                          (else (scan (cdr xs) #t))))
+                  (cond ((pair? outer)
+                         (frame (vector-ref (car outer) 0) (fx- (vector-ref (car outer) 1) 1)
+                                (cdr outer) stamped?))
+                        (stamped? #f)
+                        (else 'live)))))))))
 ;; Value-position comparison references compile to the seq.ss chain singletons
 ;; (jolt-lt/gt/le/ge), not to the clojure.core var roots — the roots were later
 ;; re-bound by the checked numeric layer, so def-var! never saw these procs.
@@ -3322,10 +3453,31 @@
 ;; (host-contract.ss) expand it. The prelude emits each core/stdlib defmacro as a
 ;; def-var! of its (cross-compiled) expander followed by (mark-macro! ns name).
 ;; Kept in the cell, like meta — survives a later (def name ...) that
-;; replaces the expander but keeps the same cell, matching Clojure (a defmacro IS a
-;; def whose var carries :macro).
+;; replaces the expander but keeps the same cell. The JVM's bindRoot clears it
+;; there instead, so a defn over a macro is a fn on the JVM (jolt-sn8l).
 (define (mark-macro! ns name)
-  (let ((c (jolt-var ns name))) (var-cell-macro?-set! c #t) c))
+  (let ((c (jolt-var ns name)))
+    (var-cell-macro-flag! c #t)
+    (when (or (jolt-macro-log) (jolt-def-ordinal-sink)) (var-macro-note! c))
+    c))
+;; The macro flag's writer for everything that turns a var into a macro or back
+;; (mark-macro!, alter-meta! :macro, .setMacro, .bindRoot). A flip on a var that
+;; already held a value changes what a call to it compiles to, an invoke or an
+;; expansion, in every namespace that names it, and a site compiled before it
+;; holds the old answer: a Tier-0 tier-up or a specializer recompile from that
+;; site's source would expand where the site called, or call where it expanded.
+;; So such a flip moves the global resolve epoch. A defmacro's FIRST definition
+;; flips its var right after the def binds it, before any site can have named
+;; it as a fn, which is what var-redefined? (set by def-var! when a def replaces
+;; a value) tells apart; a macro turned back into a fn always held one.
+(define (var-cell-macro-flag! c on?)
+  (let ((on? (and on? #t)))
+    (unless (eq? on? (and (var-cell-macro? c) #t))
+      (var-cell-macro?-set! c on?)
+      (when (if on?
+                (var-redefined? (var-cell-ns c) (var-cell-name c))
+                (not (jolt-var-unbound? (var-cell-root c))))
+        (jolt-resolve-epoch-bump!)))))
 (define (macro-var? cell) (and cell (var-cell-macro? cell) #t))
 ;; declare / (def name) with no init: reserve the cell ONLY if absent. An
 ;; existing root is left intact — Clojure's (def x) with no init does not clobber
@@ -3945,6 +4097,7 @@
 (def-var! "jolt.host" "name-frame-next!" (lambda (slot) (or (jolt-name-frame-next! slot) jolt-nil)))
 (def-var! "jolt.host" "emit-line-base" (lambda () (or (jolt-emit-line-base) jolt-nil)))
 (load "host/chez/java/records-interop.ss")   ; exception hierarchy + instance-check taxonomy
+(load "host/chez/java/array-hints.ss")       ; the cast an array type hint makes
 (load "host/chez/java/host-faults.ss")       ; a raw host fault caught = a typed throwable
 
 ;; metadata: meta / with-meta over an identity-keyed
@@ -4591,7 +4744,7 @@
 (load "host/chez/java/linked-hash.ss")          ; LinkedHashMap / LinkedHashSet
 (load "host/chez/java/host-static-classes.ss")  ; instantiable host object classes
 ;; jolt.host/class-names and all-classes (#1663): reads the tables loaded above.
-(load "host/chez/java/class-enum.ss")
+(lazy-load "host/chez/java/class-enum.ss")
 ;; clojure.math and the IEEE 754 bit patterns (dbl->bits, flt->bits, ...).
 ;; Self-contained; ahead of byte-buffer.ss, which encodes floats with them.
 (load "host/chez/java/math.ss")
@@ -4756,8 +4909,13 @@
 ;; thread-local binding stack (dyn-binding.ss) into workers. pmap/pcalls/pvalues
 ;; (overlay, over `future`) light up once future-call exists here.
 (load "host/chez/java/concurrency.ss")
+(load "host/chez/java/references.ss")  ; java.lang.ref references, queues, the collection wakeup
+(load "host/chez/java/cleaner.ss")
 ;; After concurrency.ss: take and poll wait as BlockingQueue.take does (ms->timeout).
-(load "host/chez/java/nio-watch.ss")               ; java.nio.file.WatchService (polling)
+(lazy-load "host/chez/java/nio-watch.ss")          ; java.nio.file.WatchService (polling)
+;; After concurrency.ss and over jutil-concurrent.ss's heap: take waits as
+;; ArrayBlockingQueue's does.
+(lazy-load "host/chez/java/priority-blocking-queue.ss") ; java.util.concurrent.PriorityBlockingQueue
 (load "host/chez/thread-probe.ss")       ; OS thread state for the pinned-carrier sampler
 
 ;; Semaphore and ReentrantReadWriteLock on the same wait protocol (jolt-cv-wait),
@@ -4812,12 +4970,12 @@
 (load "host/chez/java/bigdec.ss")
 (load "host/chez/float.ss")                       ; java.lang.Float as a value (jfloat)
 (load "host/chez/surrogates.ss")                  ; a UTF-16 surrogate unit as a Character (jsurr)
-(load "host/chez/json.ss")                        ; native JSON parser/generator (jolt.host/json-*)
+(lazy-load "host/chez/json.ss")                   ; native JSON parser/generator (jolt.host/json-*)
 
 ;; The library seam for extending / overriding a class jolt already part-shims.
 ;; After every java shim and after bigdec.ss's class-arm wraps, so the class name
 ;; a lookup resolves against is the final one.
-(load "host/chez/java/class-extensions.ss")
+(lazy-load "host/chez/java/class-extensions.ss")
 
 ;; Native stack traces: jv$ns/name -> source registry + continuation frame walk +
 ;; uncaught-throwable renderer. After the printers/equality it relies on.

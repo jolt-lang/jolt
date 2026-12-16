@@ -191,12 +191,14 @@
        (string=? (hexf-delim a) (hexf-delim b))
        (string=? (hexf-prefix a) (hexf-prefix b))
        (string=? (hexf-suffix a) (hexf-suffix b))))
+;; 31 * Objects.hash(delimiter, prefix, suffix) + Boolean.hashCode(ucase)
 (define (hexf-hash f)
   (hexf-s32 (bitwise-and #xFFFFFFFF
-              (+ (* 31 (+ (* 31 (+ (* 31 (if (hexf-upper? f) 1231 1237))
-                                    (java-string-hashcode (hexf-delim f))))
-                          (java-string-hashcode (hexf-prefix f))))
-                 (java-string-hashcode (hexf-suffix f))))))
+              (fold-left (lambda (h x) (+ (* 31 h) x)) 1
+                         (list (java-string-hashcode (hexf-delim f))
+                               (java-string-hashcode (hexf-prefix f))
+                               (java-string-hashcode (hexf-suffix f))
+                               (if (hexf-upper? f) 1231 1237))))))
 (define (hexf-to-string f)
   (string-append "uppercase: " (if (hexf-upper? f) "true" "false")
                  ", delimiter: \"" (hexf-delim f)

@@ -964,7 +964,6 @@
                   (let ((p (make-jx-pq (jx-call x "comparator" '()) 1))) (pq-fill! p (jxc-elems x)) p))
                  (else (let ((p (make-jx-pq jolt-nil 1)))
                          (pq-fill! p (jxc-elems x))
-                         (when (fx=? 1 (pq-n p)) (pq-check-elem! p (vector-ref (pq-q p) 0)))
                          (pq-heapify! p)
                          p)))))
         (else (make-jx-pq (cadr args) (cap! (car args))))))

@@ -224,16 +224,12 @@
 ;; host/gambit/rt-core.ss has its own, a vector: that host has no arrays.
 (define (jolt-ref-array xs cls)
   (make-jolt-array (list->vector (if (list? xs) xs (seq->list xs))) cls))
-;; (alength a) on a hinted array (the numeric pass's :v-alength). A hint is a
-;; contract (the :type-hint-model divergence), so nil here does not pun as the
-;; unhinted jolt-alength does: it is the JVM's NullPointerException, as every
-;; other read through an array hint is (the ^doubles param binding, jolt-vaget).
-;; A lying non-array hint keeps jolt-alength's IllegalArgumentException.
-(define (jolt-valength a)
-  (cond ((jolt-array? a) (ja-len a))
-        ((jolt-nil? a)
-         (throw-jvm 'NullPointerException "Cannot read the array length because the array is null"))
-        (else (jolt-alength a))))
+;; (alength a) through array hint H (the numeric pass's :v-alength): the cast
+;; the hint makes (array-hints.ss), so nil does not pun as the unhinted
+;; jolt-alength does, and an array of another kind or a non-array is the
+;; ClassCastException.
+(define (jolt-valength a h)
+  (with-array-cast (a h 'length) (ja-len a)))
 ;; An out-of-range index on the generic aget/aset path throws the typed JVM
 ;; exception with the JVM message. The proven ^doubles fast path (jolt-flaget/
 ;; jolt-flaset below) and the unboxed jolt-vaget/jolt-vaset skip this pre-check —
@@ -649,7 +645,9 @@
          (else #f))))
 
 (define (na-from-seq x kind)
-  (make-jolt-array (or (na-from-indexed x kind)
+  ;; pvec-v returns a fresh flat copy, including for tail-only vectors.
+  (make-jolt-array (or (and (eq? kind 'object) (pvec? x) (pvec-v x))
+                       (na-from-indexed x kind)
                        (na-list->backing (seq->list (jolt-seq x)) kind))
                    kind))
 
@@ -914,8 +912,8 @@
   (if (and (jolt-array? coll) (na-ref-kind? (jolt-array-kind coll)))
       coll
       (na-from-seq coll 'object)))
-;; sort and sort-by order a reference array in place (natives-seq.ss).
-(set! sort-array-backing
+;; vec copies from this backing, sort and sort-by write back to it.
+(set! ref-array-backing
   (lambda (coll)
     (and (jolt-array? coll) (na-ref-kind? (jolt-array-kind coll))
          (let ((v (jolt-array-vec coll))) (and (vector? v) v)))))
@@ -925,12 +923,11 @@
   (cond ((jolt-array? arr) (make-jolt-array (ja-copy arr) (jolt-array-kind arr)))
         ((jolt-nil? arr) jolt-nil)
         (else (na-from-seq arr 'object))))
-;; (aclone a) on a hinted array (the numeric pass's :v-aclone): a read through
-;; the hint, so nil is the JVM's NullPointerException, as jolt-valength's is.
-(define (jolt-vaclone arr)
-  (if (jolt-nil? arr)
-      (throw-jvm 'NullPointerException "Cannot invoke \"clone()\" because the array is null")
-      (na-aclone arr)))
+;; (aclone a) through array hint H (the numeric pass's :v-aclone): the hint's
+;; cast, then the copy.
+(define (jolt-vaclone a h)
+  (with-array-cast (a h 'clone)
+    (make-jolt-array (ja-copy a) (jolt-array-kind a))))
 
 ;; --- typed aset (return the stored value) -----------------------------------
 ;; Through na-array-set! (below), so a byte array narrows what it is handed rather
@@ -1283,31 +1280,32 @@
 ;; dominant per-access cost in the hot loop. Non-fixnum indices (flonum/bignum/
 ;; ratio) keep the coercing path unchanged; out-of-range still raises via
 ;; flvector-ref's range check (the array bounds contract).
-;; The backing flvector of a ^doubles PARAM, bound once at the arity's entry by
-;; the back end so a loop over the array indexes the flvector directly instead
-;; of re-reading the checked record accessor on every aget/aset (bench/arrays
-;; 225 -> 145 ms in a Chez probe of the emitted loop). Raising here is the JVM
-;; checkcast at the call boundary: a ^doubles parameter that is not a double[]
-;; raises on entry there too, whether or not the body ever reads it.
-(define (jolt-array-vec-of a)
-  (if (jolt-array? a)
+;; The backing flvector of a ^doubles or ^floats PARAM or let local, bound once
+;; where it is bound by the back end so a loop over the array indexes the
+;; flvector directly instead of casting on every aget/aset (bench/arrays
+;; 225 -> 145 ms in a Chez probe of the emitted loop). The cast is the hint's
+;; (array-hints.ss), but it may not raise here: the JVM casts where the body
+;; uses the array, so (defn f [^doubles a] 1) answers 1 for nil or "x". A value
+;; the hint does not fit binds as an array-cast-miss, which no flvector op
+;; takes, and the read through it faults, worded from the miss.
+(define (jolt-array-vec-of a h)
+  (if (array-cast-fits? a h)
       (jolt-array-vec a)
-      (jolt-throw (jolt-host-throwable "java.lang.ClassCastException"
-                   (string-append "class " (guard (e (#t "?")) (jolt-class-name a))
-                                  " cannot be cast to class [D")))))
-(define (jolt-flaget a i)
-  (flvector-ref (jolt-array-vec a) (if (fixnum? i) i (exact (na-idx i)))))
-;; unboxed write target for (aset ^doubles a i v): direct flvector-set!, returning
-;; the stored flonum (JVM aset returns the val). Same fixnum-first index path.
-(define (jolt-flaset a i v)
-  (let ((fv (if (flonum? v) v (jolt-double v))))
-    (flvector-set! (jolt-array-vec a) (if (fixnum? i) i (exact (na-idx i))) fv) fv))
-
-;; The ^floats store: jolt-flaset rounded to single precision, answering the
-;; double it stored (the back end makes the Float when one is wanted).
-(define (jolt-flaset-float a i v)
-  (let ((fv (flsingle (if (flonum? v) v (jolt-double v)))))
-    (flvector-set! (jolt-array-vec a) (if (fixnum? i) i (exact (na-idx i))) fv) fv))
+      (make-array-cast-miss a h)))
+;; (aget ^doubles a i) / (aget ^floats a i) where the index is not proven a
+;; long, and Tier-0's every hinted flvector read: the double the array holds
+;; (the back end makes a ^floats read's Float when one is wanted).
+(define (jolt-flaget a i h)
+  (with-array-cast (a h 'load)
+    (flvector-ref (jolt-array-vec a) (if (fixnum? i) i (exact (na-idx i))))))
+;; (aset ^doubles a i v) / (aset ^floats a i v) where the inline store does not
+;; apply: the value as a double, single precision for a float[], stored and
+;; answered (the JVM's aset answers what it stored). Same fixnum-first index.
+(define (jolt-flaset a i v h)
+  (with-array-cast (a h 'store)
+    (let* ((d (if (flonum? v) v (jolt-double v)))
+           (fv (if (eq? h 'float) (flsingle d) d)))
+      (flvector-set! (jolt-array-vec a) (if (fixnum? i) i (exact (na-idx i))) fv) fv)))
 
 ;; The NON-flvector counterparts, for (aget ^longs a i) / (aset ^ints a i v) /
 ;; (aget ^bytes a i) / (aget ^objects a i). What they skip is the DISPATCH: an
@@ -1339,33 +1337,34 @@
 ;; of a 5.6ns read: 4% of what the hint buys (an untyped read of the same loop is
 ;; 2.4x slower than the checked hinted one), which is the right side of that
 ;; trade. It is on the boxed arm only, so ^longs/^bytes/^doubles pay nothing.
-(define (jolt-vaget a i)
-  (let ((v (jolt-array-vec a)) (j (if (fixnum? i) i (exact (na-idx i)))))
-    (cond ((fxvector? v) (fxvector-ref v j))
-          ((vector? v) (if (and (fixnum? j) (fx<? -1 j (vector-length v)))
-                           (vector-ref v j)
-                           (na-oob-throw j (vector-length v))))
-          ((bytevector? v) (bytevector-s8-ref v j))
-          ;; A char array has a STRING backing (^chars, or a lying ^objects on
-          ;; a char[]). Take the checked generic path rather than a raw
-          ;; string-ref, whose range condition host-faults.ss cannot tell from
-          ;; any other string operation's.
-          ((string? v) (ja-ref a j))
-          (else (flvector-ref v j)))))
+(define (jolt-vaget a i h)
+  (with-array-cast (a h 'load)
+    (let ((v (jolt-array-vec a)) (j (if (fixnum? i) i (exact (na-idx i)))))
+      (cond ((fxvector? v) (fxvector-ref v j))
+            ((vector? v) (if (and (fixnum? j) (fx<? -1 j (vector-length v)))
+                             (vector-ref v j)
+                             (na-oob-throw j (vector-length v))))
+            ((bytevector? v) (bytevector-s8-ref v j))
+            ;; A char array has a STRING backing. Take the checked generic path
+            ;; rather than a raw string-ref, whose range condition host-faults.ss
+            ;; cannot tell from any other string operation's.
+            ((string? v) (ja-ref a j))
+            (else (flvector-ref v j))))))
 ;; The store narrows to the array's kind first, as the untyped aset does
 ;; (na-elem-of): an ^ints store of 3000000000 keeps its low 32 bits and an
 ;; ^longs store of 1.5 is 1, rather than the hint letting the raw value in. It
 ;; answers what it stored, as the JVM's aset does.
 ;; A fixnum already in the kind's range is the common store and goes straight
 ;; in; an fxvector backs only long, int and short.
-(define (jolt-vaset a i v)
-  (let ((bk (jolt-array-vec a)))
-    (if (and (fixnum? v) (fxvector? bk) (fixnum? i)
-             (let ((k (jolt-array-kind a)))
-               (or (eq? k 'long)
-                   (if (eq? k 'int) (fx<=? -2147483648 v 2147483647) (fx<=? -32768 v 32767)))))
-        (begin (fxvector-set! bk i v) v)
-        (jolt-vaset-coerce a bk i v))))
+(define (jolt-vaset a i v h)
+  (with-array-cast (a h 'store)
+    (let ((bk (jolt-array-vec a)))
+      (if (and (fixnum? v) (fxvector? bk) (fixnum? i)
+               (let ((k (jolt-array-kind a)))
+                 (or (eq? k 'long)
+                     (if (eq? k 'int) (fx<=? -2147483648 v 2147483647) (fx<=? -32768 v 32767)))))
+          (begin (fxvector-set! bk i v) v)
+          (jolt-vaset-coerce a bk i v)))))
 (define (jolt-vaset-coerce a bk i v)
   (let* ((j (if (fixnum? i) i (exact (na-idx i))))
          (kind (jolt-array-kind a))
@@ -1380,9 +1379,7 @@
            (if (and (fixnum? j) (fx<? -1 j (vector-length bk)))
                (vector-set! bk j x)
                (na-oob-throw j (vector-length bk))))
-          ;; a lying hint over a string-backed char array — see jolt-vaget. The
-          ;; else arm used to assume a boxed vector and would read
-          ;; (vector-length bk) off a string.
+          ;; a string-backed char array — see jolt-vaget
           (else (ja-set! a j x)))
     x))
 
@@ -1402,21 +1399,21 @@
 ;; na-byte-of answers for it (mask to 0..255, fold the high half back), so storing
 ;; it directly is the same value by a shorter route. Everything else — a flonum, a
 ;; bignum, a value out of range, a non-fixnum index, a byte array whose backing an
-;; older image left boxed, and a LYING ^bytes hint on an array of any other kind —
-;; falls to na-array-set!. That fallback is not a slow path bolted on for this
+;; older image left boxed — falls to na-array-set!. That fallback is not a slow path bolted on for this
 ;; helper; it is the generic seam every unhinted aset takes, which is why the
 ;; narrowing contract here is exactly the one it has always had.
 ;;
 ;; No index pre-check: bytevector-s8-set!'s own range check IS the array bounds
 ;; contract here, as on the ^longs and ^doubles paths, and host-faults.ss already
 ;; classifies a bytevector-s8-set! condition as an ArrayIndexOutOfBoundsException.
-;; A non-array receiver raises out of jolt-array-vec, exactly as it does for
-;; jolt-vaget/jolt-vaset.
-(define (jolt-baset a i v)
-  (let ((bk (jolt-array-vec a)))
-    (if (and (bytevector? bk) (fixnum? i) (fixnum? v) (fx<=? -128 v 127))
-        (begin (bytevector-s8-set! bk i v) v)
-        (na-array-set! a i v))))
+;; Anything but a byte[] is refused first by the hint's cast (array-hints.ss),
+;; as in jolt-vaget/jolt-vaset.
+(define (jolt-baset a i v h)
+  (with-array-cast (a h 'store)
+    (let ((bk (jolt-array-vec a)))
+      (if (and (bytevector? bk) (fixnum? i) (fixnum? v) (fx<=? -128 v 127))
+          (begin (bytevector-s8-set! bk i v) v)
+          (na-array-set! a i v)))))
 
 ;; A range condition escaping jolt-flaget/jolt-flaset IS the array bounds error
 ;; on the proven ^doubles path (a typed pre-check there costs ~1ns/access, ~11%
@@ -1659,12 +1656,10 @@
 ;; irrelevant to consumers, which only iterate the keys).
 (define (keyword-intern-table-map)
   (let ((acc '()))
-    (let-values (((ks vs) (hashtable-entries keyword-table-bare)))
-      (vector-for-each (lambda (name kw) (set! acc (cons (jolt-symbol #f name) (cons kw acc)))) ks vs))
-    (let-values (((ks vs) (hashtable-entries keyword-table)))
-      (vector-for-each
-        (lambda (nk kw) (set! acc (cons (jolt-symbol (keyword-t-ns kw) (keyword-t-name kw)) (cons kw acc))))
-        ks vs))
+    (for-each
+      (lambda (kw)
+        (set! acc (cons (jolt-symbol (keyword-t-ns kw) (keyword-t-name kw)) (cons kw acc))))
+      (keyword-intern-entries))
     (apply jolt-hash-map acc)))
 ;; clojure.lang.Keyword.table — compliment's keyword source reads it reflectively.
 (register-static-field! "clojure.lang.Keyword" "table" keyword-intern-table-map)

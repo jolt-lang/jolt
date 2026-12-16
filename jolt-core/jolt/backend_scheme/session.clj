@@ -300,6 +300,17 @@
 ;; nested arity's params, a catch binding) drops the name for its scope, so an
 ;; inner `a` bound to some other array never reads the outer one's vector.
 (def ^:dynamic *array-vecs* {})
+;; An array hint as the runtime takes it: the element kind it fits, spelled as
+;; an array's kind is, quoted: :doubles -> 'double, :objects -> 'object. Every
+;; hinted array access hands its hint to the runtime this way
+;; (host/chez/java/array-hints.ss), which casts to it where the body uses the
+;; array: the helpers' last argument, an inline read's jolt-fl-backing, and a
+;; hoisted backing's jolt-array-vec-of. Tier-0 spells it the same
+;; (array-hints.ss array-hint-of-akind).
+(def ^:private akind-elems
+  {:doubles "double" :floats "float" :longs "long" :ints "int" :shorts "short"
+   :bytes "byte" :chars "char" :booleans "boolean" :objects "object"})
+(defn akind-lit [akind] (str "'" (akind-elems akind)))
 ;; A deftype method's receiver, checked once (lambda.clj self-receiver): the
 ;; munged param name -> the Scheme local holding whether it is a record of the
 ;; type the method's field reads were written for. Each read of a field off it is
@@ -369,6 +380,27 @@
 ;; :self while only self-calls have (their restore is decided per fn, after the
 ;; body, see *self-wrap*).
 (def ^:dynamic *site-call* nil)
+;; The site slot (vreg 2, rt.ss jolt-vreg-site) holds a tail site's BOXED pair,
+;; #&(fn . line), while the call that site made is the innermost erased frame,
+;; and the bare pair once that pair is only the nearest erased caller further
+;; out (rt.ss jolt-site-snapshot). A fn clause with sites reads the slot ONCE,
+;; at entry, and unboxes it there: from then on nothing the clause runs is the
+;; tail call the pair describes. Each non-tail site then costs one store after
+;; it returns, of that entry value, and a nested call in another call's
+;; arguments restores to the same value, so the order the operands run in does
+;; not matter.
+;;
+;; This replaced a save and restore of two slots at every site (#1645): with
+;; 20k sites in honeysql's suite Chez spent 40% longer compiling traced code
+;; than untraced, most of it there. Spelled in Chez primitives so a cached fasl
+;; compiles from text that needs nothing of the runtime (the AOT cache gate
+;; recompiles one with a bare Chez); small, since with inspector information
+;; on (jolt build's release mode) Chez keeps every lambda's expanded body as
+;; data, and a large inline restore made a 4,000-fn app's binary 32% bigger
+;; (#1423).
+(def site-entry
+  (str "(let ((_s$ (virtual-register 2)))"
+       " (if (box? _s$) (let ((_p$ (unbox _s$))) (set-virtual-register! 2 _p$) _p$) _s$))"))
 ;; A tail call that may run a jolt fn disqualifies the enclosing fn.
 (defn note-tail-call! [tail?]
   (when (and tail? *self-wrap*) (reset! (:unsafe *self-wrap*) true)))

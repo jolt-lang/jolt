@@ -183,6 +183,12 @@
                  (string-append "(new " class ") is unsupported on the gambit target: "
                                 "no shim registers the class (host/gambit/host-statics.ss)")))))))))
 (def-var! "clojure.core" "host-new" (lambda (c . a) (apply host-new c a)))
+;; The reader's #Class[args] arm (reader.ss rdr-record-literal-value) asks this
+;; before it calls host-new. Chez answers from its class registries
+;; (java/host-static.ss); here a class is known when host-new above can build
+;; it, which is when a ctor is registered under the name.
+(define (host-class-known? class)
+  (and (lookup-class class-ctors-tbl class) #t))
 
 ;; ---- the statics the seed reaches -----------------------------------------------
 ;; Each is the member Chez registers in host-static-methods.ss, with the same

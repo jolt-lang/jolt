@@ -282,6 +282,21 @@ else
   echo "FAIL: (j) corrupt cache: output='$jout' .so-after=$jso_after (expected 42, >=1 rebuilt)"; fails=$((fails+1)); show_stderr
 fi
 
+# The same for the dependency list beside it: a damaged one can name a path the
+# OS refuses (a NUL in it), and reading that dependency's source raised on every
+# run until the cache was deleted.
+printf '(ns mylib.sub)\n(defn six [] 6)\n' > "$j/src/mylib/sub.clj"
+printf '(ns mylib.core (:require [mylib.sub :as s]))\n(defn answer [] (* 7 (s/six)))\n' > "$j/src/mylib/core.clj"
+jrun >/dev/null 2>&1
+jdeps="$(find "$cache" -name 'mylib.core-*.deps' | wc -l | tr -d ' ')"
+find "$cache" -name 'mylib.core-*.deps' -exec sh -c 'printf "myl\000/b\n" > "$1"' sh {} \;
+jout="$(jrun)"
+if [ "$jout" = "42" ] && [ "$jdeps" -ge 1 ]; then
+  echo "PASS: (j) corrupt dependency list recovered"; pass=$((pass+1)); : > "$errlog"
+else
+  echo "FAIL: (j) corrupt dependency list: output='$jout' lists=$jdeps (expected 42, >=1)"; fails=$((fails+1)); show_stderr
+fi
+
 # --- (k) two runtimes reporting one version don't share a cache namespace ----
 # The fasl a namespace compiles to is only valid for the runtime that emitted it,
 # and the version string does not pin one: `git describe` reports the same

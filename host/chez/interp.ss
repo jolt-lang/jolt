@@ -211,20 +211,37 @@
   (and t0-ldr-build-aot-cache-param (t0-ldr-build-aot-cache-param) #t))
 
 (define t0-kw-gambit (keyword #f "gambit"))
-(define t0-backend-target-fn (var-deref "jolt.backend-scheme.session" "target"))
+;; Three answers come from the compiler's back half, which a jolt binary loads
+;; only when something compiles (compile-eval.ss jolt-ensure-compiler-back!).
+;; Evaluation must not load it to ask, so each is read from the back once it is
+;; there and otherwise is what the back would say before anyone configured it:
+;; the target is :chez (only the back's set-target! changes it), so no
+;; namespace but nil is a fnsrc system namespace; source registration is what
+;; the runtime asked for, which compile-eval.ss mirrors as it queues the setting.
+;; compile-eval.ss loads after this file, so its names are read inside lambdas.
+(define (t0-back-fn ns name)
+  (and (jolt-compiler-back-loaded?)
+       (let ((f (var-deref ns name))) (and (procedure? f) f))))
+(define t0-backend-target-fn #f)
 (define (t0-gambit-target?)
-  (and (procedure? t0-backend-target-fn)
+  (unless t0-backend-target-fn
+    (set! t0-backend-target-fn (t0-back-fn "jolt.backend-scheme.session" "target")))
+  (and t0-backend-target-fn
        (eq? (t0-backend-target-fn) t0-kw-gambit)))
 
 (define t0-const-fold-fn (var-deref "jolt.passes.fold" "const-fold"))
 (define t0-numeric-annotate-fn (var-deref "jolt.passes.numeric" "annotate"))
-(define t0-source-reg?-fn (var-deref "jolt.backend-scheme.session" "source-reg?"))
+(define t0-source-reg?-fn #f)
 (define t0-munge-name-fn (var-deref "jolt.backend-scheme.names" "munge-name"))
 (define t0-munge-chars-fn (var-deref "jolt.backend-scheme.names" "munge-chars"))
-(define t0-fnsrc-system-ns?-fn (var-deref "jolt.backend-scheme.fnsrc" "fnsrc-system-ns?"))
+(define t0-fnsrc-system-ns?-fn #f)
 
 (define (t0-source-reg?)
-  (and (procedure? t0-source-reg?-fn) (jolt-truthy? (t0-source-reg?-fn))))
+  (unless t0-source-reg?-fn
+    (set! t0-source-reg?-fn (t0-back-fn "jolt.backend-scheme.session" "source-reg?")))
+  (if t0-source-reg?-fn
+      (jolt-truthy? (t0-source-reg?-fn))
+      jolt-ce-source-reg-mirror))
 
 (define t0-munge-name-mu (make-mutex))
 (define t0-munge-name-cache (make-hashtable string-hash string=?))
@@ -258,8 +275,11 @@
       (if (procedure? t0-munge-chars-fn) (t0-munge-chars-fn s) s)))
 
 (define (t0-fnsrc-system-ns? ns)
-  (and (procedure? t0-fnsrc-system-ns?-fn)
-       (jolt-truthy? (t0-fnsrc-system-ns?-fn ns))))
+  (unless t0-fnsrc-system-ns?-fn
+    (set! t0-fnsrc-system-ns?-fn (t0-back-fn "jolt.backend-scheme.fnsrc" "fnsrc-system-ns?")))
+  (if t0-fnsrc-system-ns?-fn
+      (jolt-truthy? (t0-fnsrc-system-ns?-fn ns))
+      (jolt-nil? ns)))
 
 ;; Fast keyword lookup on IR pmap nodes (always pmap? + keyword-t?, default jolt-nil).
 ;; Bypasses jolt-get's case-lambda, pmap?, and keyword-t? checks on array-mode IR maps.
@@ -403,16 +423,16 @@
 (define t0-kw-double       (keyword #f "double"))
 (define t0-kw-long         (keyword #f "long"))
 (define t0-kw-float        (keyword #f "float"))
-(define t0-kw-doubles      (keyword #f "doubles"))
-(define t0-kw-floats       (keyword #f "floats"))
 (define t0-kw-num-kind     (keyword #f "num-kind"))
 (define t0-kw-div-prim     (keyword #f "div-prim"))
+(define t0-kw-div-boxed    (keyword #f "div-boxed"))
 (define t0-kw-fl-op        (keyword #f "fl-op"))
 (define t0-kw-lng-op       (keyword #f "lng-op"))
 (define t0-kw-fl-coerce    (keyword #f "fl-coerce"))
 (define t0-kw-fl-unbox     (keyword #f "fl-unbox"))
 (define t0-kw-fl-prim      (keyword #f "fl-prim"))
 (define t0-kw-fl-aget      (keyword #f "fl-aget"))
+(define t0-kw-akind        (keyword #f "akind"))
 (define t0-kw-fl-aset      (keyword #f "fl-aset"))
 (define t0-kw-fl-float     (keyword #f "fl-float"))
 (define t0-kw-v-aget       (keyword #f "v-aget"))
@@ -1077,6 +1097,10 @@
        (jolt-tagged-literal (jolt-symbol tns tn) inner)))
     ((jrec-record? form) form)
     ((not (jolt-nil? (hc-deftype-value-tag form))) form)
+    ;; a copy, as the emitted constructor call makes: the constant must not
+    ;; follow later changes to the object that was embedded
+    ((jutil-rebuild-class form)
+     (jutil-rebuild form (lambda (x) (t0-materialize-quoted x keep-meta? cctx))))
     (else (if cctx
               (t0-punt! cctx 'unsupported-op 'quote)
               (error 't0-materialize-quoted "unsupported quoted form" form)))))
@@ -1496,11 +1520,12 @@
   (fields (mutable heat) (mutable state) (mutable proc) (mutable insts) (mutable ninsts)
           (mutable packed) (mutable size)
           file ns def-name renv rdef lbase free-names boxed once? self shared?
-          epoch                         ; jolt-resolve-epoch-in ns when the site was made
+          epoch                         ; jolt-resolve-epoch-in/names ns when the site was made
+          mepoch                        ; jolt-macro-epoch then (t0-expansion-miss)
           dyn                           ; t0-site-dyn when the site was made
           owner)                        ; its fn registry name when it can own
                                         ; protocol sites the specializer counts, else #f
-  (nongenerative jolt-t0-tier-v6))
+  (nongenerative jolt-t0-tier-v7))
 
 ;; The dynamic bindings the compiler reads, as they were when a site was made:
 ;; its source was analyzed under them, and a tier-up analyzes it again under the
@@ -1772,7 +1797,7 @@
                                     (unbox fbox) ns def-name (t0-intern-renv reenv)
                                     (t0-ir-get reenv t0-kw-def-name*) (t0-ir-get reenv t0-kw-line-base)
                                     free-names boxed once? self (and (fxzero? nc) (not self))
-                                    (jolt-resolve-epoch-in ns) (t0-site-dyn)
+                                    (jolt-resolve-epoch-in/names ns) jolt-macro-epoch (t0-site-dyn)
                                     (and (not self) owner))))
            (jolt-with-mutex t0-tierup-mu
              (set! t0-retained (+ t0-retained size)))
@@ -1780,10 +1805,21 @@
            tier))))
 
 ;; Analyzing the source again is the compile the site had only while nothing it
-;; names has been redefined since (rt.ss jolt-resolve-epoch): a macro, a refer,
-;; a protocol or a type. Past that it stays on Tier-0.
+;; names has been redefined since (rt.ss jolt-resolve-epoch): a refer, a
+;; protocol or a type. Past that it stays on Tier-0. A macro redefined is not
+;; one of them: the analysis is handed the expansions the site's own made
+;; (hc-expansion-replay), so a redefinition reaches it only where it would have
+;; to run a macro afresh -- and then t0-expansion-miss refuses the compile.
 (define (t0-tier-faithful? tier)
-  (fx=? (t0-tier-epoch tier) (jolt-resolve-epoch-in (t0-tier-ns tier))))
+  (fx=? (t0-tier-epoch tier) (jolt-resolve-epoch-in/names (t0-tier-ns tier))))
+;; hc-expansion-miss for TIER's tier-up: a macro call the kept expansions do not
+;; cover expands as the macro stands now, which is the site's expansion only if
+;; no macro has been redefined since the site was made.
+(define (t0-expansion-miss tier)
+  (and (not (fx=? (t0-tier-mepoch tier) jolt-macro-epoch))
+       (lambda (form)
+         (jolt-throw (jolt-ex-info "Tier-0: a macro was redefined since the site was made"
+                                   (jolt-hash-map))))))
 
 ;; The source to compile: unpacked, with an escaping own name bound to the
 ;; wrapper in each arity whose params do not shadow it.
@@ -1898,7 +1934,8 @@
                         (t0-guard-compile
                          (lambda ()
                            ;; the expansions unpacked with the source, replayed
-                           (parameterize ((hc-expansion-replay (make-eq-hashtable)))
+                           (parameterize ((hc-expansion-replay (make-eq-hashtable))
+                                          (hc-expansion-miss (t0-expansion-miss tier)))
                              (let ((v (cmp (t0-tier-source tier) (t0-tier-ns tier) (t0-tier-def-name tier)
                                            (t0-tier-reenv tier) (t0-tier-locals tier) #f
                                            (t0-tier-dyn tier) (t0-tier-owner tier))))
@@ -2039,7 +2076,7 @@
           ;; (#f when none): the compiled loop's code is named by it, so its
           ;; frames read as that fn's in a trace and in the sampler
           frame-name frame-rec)
-  (nongenerative jolt-t0-osr-v3))
+  (nongenerative jolt-t0-osr-v4))
 (define t0-osr-factor 10)
 
 ;; A loop's env keeps what the analyzer knew about every local in scope
@@ -2110,7 +2147,7 @@
                                           (t0-ir-get reenv t0-kw-def-name*)
                                           (t0-ir-get reenv t0-kw-line-base)
                                           (apply jolt-vector (append (car outer) own))
-                                          #f #f #f #f (jolt-resolve-epoch-in (t0-cctx-ns cctx)) (t0-site-dyn)
+                                          #f #f #f #f (jolt-resolve-epoch-in/names (t0-cctx-ns cctx)) jolt-macro-epoch (t0-site-dyn)
                                           #f    ; owner: a loop's code replaces no impl
                                           (list->vector (cdr outer)) base (length own)
                                           (t0-cctx-fn-frame cctx) (t0-cctx-fn-rec cctx))))
@@ -2131,11 +2168,29 @@
 ;; OUTER are the locals in scope at the loop: one with a numeric or array kind
 ;; in REENV (a ^long/^double param, a ^doubles/… param or let local, analyzer
 ;; :nkinds / :akinds) is bound again around the loop as that kind, (long x) or
-;; ^doubles x, since the maker passes it in as a plain local.
+;; ^doubles x, since the maker passes it in as a plain local. Only a local the
+;; loop's source names is bound again: one past its last use has a cleared
+;; frame slot (t0-osr-run passes it through as is), and (long x) of that throws.
+;; Leaving one out only drops its hint, since the maker passes it in anyway.
 (define t0-kw-nkinds (keyword #f "nkinds"))
 (define t0-kw-akinds (keyword #f "akinds"))
 (define t0-kw-tag (keyword #f "tag"))
-(define (t0-osr-outer-binds reenv outer)
+(define (t0-form-names? form nm)
+  (let walk ((x form))
+    (cond
+      ((symbol-t? x)
+       (let ((ns (symbol-t-ns x)))
+         (and (or (not ns) (jolt-nil? ns)) (string=? (symbol-t-name x) nm))))
+      ((cseq? x)
+       (let ((items (seq->list x)))
+         (and (pair? items)
+              ;; a quoted symbol names no local
+              (not (let ((h (car items)))
+                     (and (symbol-t? h) (string=? (symbol-t-name h) "quote"))))
+              (exists walk items))))
+      ((or (pvec? x) (pmap? x) (pset? x)) (exists walk (seq->list x)))
+      (else #f))))
+(define (t0-osr-outer-binds form reenv outer)
   (let ((nk (t0-ir-get reenv t0-kw-nkinds))
         (ak (t0-ir-get reenv t0-kw-akinds)))
     (fold-right
@@ -2144,6 +2199,7 @@
              (a (and (pmap? ak) (jolt-get ak nm #f)))
              (v (jolt-symbol #f nm)))
          (cond
+           ((not (t0-form-names? form nm)) acc)
            ((keyword-t? a)
             (cons* (jolt-with-meta (jolt-symbol #f nm)
                                    (jolt-hash-map t0-kw-tag (jolt-symbol #f (keyword-t-name a))))
@@ -2154,7 +2210,7 @@
      '() outer)))
 (define t0-sym-let* (jolt-symbol #f "let*"))
 (define (t0-osr-wrap-outer form reenv outer)
-  (let ((bs (t0-osr-outer-binds reenv outer)))
+  (let ((bs (t0-osr-outer-binds form reenv outer)))
     (if (null? bs) form (jolt-list t0-sym-let* (apply jolt-vector bs) form))))
 (define (t0-osr-source form kinds)
   (let* ((items (seq->list form))
@@ -2209,7 +2265,8 @@
                            ;; its frame name; the compiled loop's frames look it
                            ;; up there
                            (when (and nm (vector? rec)) (srcreg-note-record! nm rec))
-                           (parameterize ((hc-expansion-replay (make-eq-hashtable)))
+                           (parameterize ((hc-expansion-replay (make-eq-hashtable))
+                                          (hc-expansion-miss (t0-expansion-miss tier)))
                              (let* ((form (t0-unpack (t0-tier-packed tier) (t0-tier-file tier)))
                                     (locals (t0-tier-locals tier))
                                     (kinds (t0-osr-kinds tier form locals))
@@ -4680,34 +4737,33 @@
                    (nkind  (t0-ir-get node t0-kw-num-kind))
                    (dprim  (t0-ir-get node t0-kw-div-prim)))
                (cond
-                 ;; 1. Hint-lowered flonum/float array reads & writes
+                 ;; 1. Hint-lowered array accesses: each helper casts to the
+                 ;; node's :akind (array-hints.ss), as the compiled code does
                  ((jolt-truthy? (t0-ir-get node t0-kw-fl-aget))
                   (let* ((avec (t0-compile-args args cctx env next-slot max-box))
+                         (h (t0-akind node))
                          (wrap? (and (jolt-truthy? (t0-ir-get node t0-kw-fl-float))
                                      (not (jolt-truthy? (t0-ir-get node t0-kw-fl-unbox))))))
                     (t0-apply-proc
-                      (if wrap? (lambda (v0 v1) (make-jfloat (jolt-flaget v0 v1))) jolt-flaget)
+                      (if wrap?
+                          (lambda (a i) (make-jfloat (jolt-flaget a i h)))
+                          (lambda (a i) (jolt-flaget a i h)))
                       avec tail-site site #f #f)))
                  ((jolt-truthy? (t0-ir-get node t0-kw-fl-aset))
                   (let* ((avec (t0-compile-args args cctx env next-slot max-box))
-                         (fl? (jolt-truthy? (t0-ir-get node t0-kw-fl-float)))
-                         (wrap? (and fl? (not (jolt-truthy? (t0-ir-get node t0-kw-fl-unbox))))))
+                         (h (t0-akind node))
+                         (wrap? (and (jolt-truthy? (t0-ir-get node t0-kw-fl-float))
+                                     (not (jolt-truthy? (t0-ir-get node t0-kw-fl-unbox))))))
                     (t0-apply-proc
-                      (cond (wrap? (lambda (v0 v1 v2) (make-jfloat (jolt-flaset-float v0 v1 v2))))
-                            (fl?   jolt-flaset-float)
-                            (else  jolt-flaset))
+                      (if wrap?
+                          (lambda (a i v) (make-jfloat (jolt-flaset a i v h)))
+                          (lambda (a i v) (jolt-flaset a i v h)))
                       avec tail-site site #f #f)))
-                 ;; 2. Hint-lowered boxed/byte array helpers
-                 ((jolt-truthy? (t0-ir-get node t0-kw-v-aget))
-                  (t0-apply-proc jolt-vaget (t0-compile-args args cctx env next-slot max-box) tail-site site #f #f))
-                 ((jolt-truthy? (t0-ir-get node t0-kw-v-aset))
-                  (t0-apply-proc jolt-vaset (t0-compile-args args cctx env next-slot max-box) tail-site site #f #f))
-                 ((jolt-truthy? (t0-ir-get node t0-kw-v-alength))
-                  (t0-apply-proc jolt-valength (t0-compile-args args cctx env next-slot max-box) tail-site site #f #f))
-                 ((jolt-truthy? (t0-ir-get node t0-kw-v-aclone))
-                  (t0-apply-proc jolt-vaclone (t0-compile-args args cctx env next-slot max-box) tail-site site #f #f))
-                 ((jolt-truthy? (t0-ir-get node t0-kw-b-aset))
-                  (t0-apply-proc jolt-baset (t0-compile-args args cctx env next-slot max-box) tail-site site #f #f))
+                 ;; 2. The boxed/byte array helpers
+                 ((t0-array-call node)
+                  => (lambda (call)
+                       (t0-apply-proc call (t0-compile-args args cctx env next-slot max-box)
+                                      tail-site site #f #f)))
                  ;; 3. Math flonum / fixnum & primitive quot/rem ops
                  ((string? fl-op)
                   (let ((p (t0-fl-op-proc fl-op)))
@@ -4717,14 +4773,18 @@
                   (let ((p (t0-lng-op-proc lng-op)))
                     (unless p (t0-punt! cctx 'unsupported-op 'lng-op))
                     (t0-apply-proc p (t0-compile-args args cctx env next-slot max-box) tail-site site #f #f)))
-                 ;; 4. Numeric-pass specialized arithmetic / comparison (:double, :long, :bigdec)
+                 ;; 4. A division of two boxed doubles raises on a zero divisor
+                 ((jolt-truthy? (t0-ir-get node t0-kw-div-boxed))
+                  (t0-apply-proc jolt-div2 (t0-compile-args args cctx env next-slot max-box)
+                                 tail-site site #f #f))
+                 ;; 5. Numeric-pass specialized arithmetic / comparison (:double, :long, :bigdec)
                  ((not (jolt-nil? nkind))
                   (let ((nm (and (eq? fop t0-kw-var) (t0-ir-get fnode t0-kw-name))))
                     (unless (string? nm) (t0-punt! cctx 'unsupported-op 'num-kind))
                     (t0-compile-num-kind-invoke nkind nm
                                                 (t0-compile-args args cctx env next-slot max-box)
                                                 cctx tail-site site)))
-                 ;; 5. Mixed primitive/boxed division chain (:div-prim)
+                 ;; 6. Mixed primitive/boxed division chain (:div-prim)
                  ((pvec? dprim)
                   (t0-compile-div-prim dprim (t0-compile-args args cctx env next-slot max-box) tail-site site))
                  (else #f))))
@@ -5055,30 +5115,23 @@
                       (t0-loop (fx+ i 1))))
                   (inner-fn frame)))))))
 
-;; Validate ^doubles/^floats array-hinted params on arity entry & recur,
-;; matching backend_scheme/lambda.clj's jolt-array-vec-of binding.
-(define (t0-wrap-ahints ah-slots site body-fn)
-  (if (null? ah-slots)
-      body-fn
-      (let ((svec (list->vector ah-slots))
-            (n (length ah-slots)))
-        (if site
-            (lambda (frame)
-              (let t0-loop ((i 0))
-                (when (fx<? i n)
-                  (t0-sf-call1 site jolt-array-vec-of (vector-ref frame (vector-ref svec i)))
-                  (t0-loop (fx+ i 1))))
-              (body-fn frame))
-            (lambda (frame)
-              (let t0-loop ((i 0))
-                (when (fx<? i n)
-                  (jolt-array-vec-of (vector-ref frame (vector-ref svec i)))
-                  (t0-loop (fx+ i 1))))
-              (body-fn frame))))))
+;; The array hint a hint-lowered access casts to (jolt.passes.numeric :akind),
+;; as the runtime takes it: :longs -> 'long (array-hints.ss).
+(define (t0-akind node)
+  (array-hint-of-akind (keyword-t-name (t0-ir-get node t0-kw-akind))))
+;; The call a hint-lowered boxed/byte array access makes, over its operands,
+;; with the hint the helper casts to; #f for any other node.
+(define (t0-array-call node)
+  (let ((on? (lambda (kw) (jolt-truthy? (t0-ir-get node kw)))))
+    (cond ((on? t0-kw-v-aget)    (let ((h (t0-akind node))) (lambda (a i) (jolt-vaget a i h))))
+          ((on? t0-kw-v-aset)    (let ((h (t0-akind node))) (lambda (a i v) (jolt-vaset a i v h))))
+          ((on? t0-kw-b-aset)    (let ((h (t0-akind node))) (lambda (a i v) (jolt-baset a i v h))))
+          ((on? t0-kw-v-alength) (let ((h (t0-akind node))) (lambda (a) (jolt-valength a h))))
+          ((on? t0-kw-v-aclone)  (let ((h (t0-akind node))) (lambda (a) (jolt-vaclone a h))))
+          (else #f))))
 
 (define (t0-compile-arity arity cctx cap-env fn-name self-slot pbase once-mask once-slot single? nc once?)
   (let* ((nh-alist (t0-hints->alist (t0-ir-get arity t0-kw-nhints)))
-         (ah-alist (t0-hints->alist (t0-ir-get arity t0-kw-ahints)))
          (rn       (t0-ir-get arity t0-kw-ret-nhint))
          (params   (t0-ir-get arity t0-kw-params))
          (nf       (if (pvec? params) (pvec-count params) 0))
@@ -5086,7 +5139,7 @@
          (variadic? (string? rest-nm))
          (body-nd (t0-ir-get arity t0-kw-body))
          (body-tail? (not (or (eq? rn t0-kw-double) (eq? rn t0-kw-long))))
-         (arity-site (and (or (pair? nh-alist) (pair? ah-alist) (not body-tail?))
+         (arity-site (and (or (pair? nh-alist) (not body-tail?))
                           (t0-make-site cctx arity)))
          (trace? (t0-cctx-trace? cctx))
          (self-rec? (t0-self-recur? body-nd))
@@ -5095,7 +5148,7 @@
          (scalar-frame?
           (and single? (not variadic?) (fx=? nf 1) (fxzero? nc)
                (not self-slot) (not once?)
-               (null? nh-alist) (null? ah-alist)
+               (null? nh-alist)
                (not self-rec?)
                (let ((p0 (pvec-nth-d params 0 jolt-nil)))
                  (and (string? p0)
@@ -5168,17 +5221,6 @@
                                 (loop (fx+ i 1) (cons (cons (fx+ pbase i) (cdr pr)) acc))
                                 (loop (fx+ i 1) acc)))
                           (reverse acc)))))
-               (ah-slots
-                (if (null? ah-alist)
-                    '()
-                    (let loop ((i 0) (acc '()))
-                      (if (fx<? i nf)
-                          (let* ((pnm (pvec-nth-d params i jolt-nil))
-                                 (pr (assoc pnm ah-alist)))
-                            (if (and pr (or (eq? (cdr pr) t0-kw-doubles) (eq? (cdr pr) t0-kw-floats)))
-                                (loop (fx+ i 1) (cons (fx+ pbase i) acc))
-                                (loop (fx+ i 1) acc)))
-                          (reverse acc)))))
                ;; Run backward liveness over this arity's body. If the arity self-recurs
                ;; (a :recur targeting its own params), outer capture/self slots < pbase
                ;; read anywhere in the body stay live across iterations.
@@ -5187,8 +5229,8 @@
                               0))
                (li (make-t0-linfo #f (if self-rec? 0 once-mask) (if self-rec? #f once-slot)))
                (live-entry (t0-analyze-liveness body-nd env2 body-slot body-live li))
-               ;; Clear any unused parameter slots right on entry (after nhints/ahints
-               ;; validation, before the body runs) so ignored args never stay pinned.
+               ;; Clear any unused parameter slots right on entry (after nhints
+               ;; coercion, before the body runs) so ignored args never stay pinned.
                (param-mask (t0-slot-range-mask pbase n-params))
                (unused-params (bitwise-and param-mask (bitwise-not live-entry)))
                (prev-li (t0-cctx-linfo cctx))
@@ -5206,7 +5248,7 @@
                (need-sw? (and sw-used (unbox sw-used)))
                (_ (when need-sw? (t0-bump-max! max-box (fx+ sw-slot 1))))
                (raw-body (t0-wrap-clear-before unused-params raw-body0))
-               (body-fn (t0-wrap-ahints ah-slots arity-site raw-body))
+               (body-fn raw-body)
                ;; Entry wrapper: first-entry :nhints coercions + outer :ret-nhint coercion.
                ;; `recur` jumps to body-cell (body-fn) directly, skipping entry coercions
                ;; and keeping tail recursion O(1) stack even with :ret-nhint.

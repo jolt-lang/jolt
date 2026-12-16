@@ -198,7 +198,7 @@
 ;; substitutes a ptable-less copy, one per descriptor so the instances still
 ;; share it, and the read side relinks to the live descriptor for the tag when
 ;; the type is defined with the same fields, restoring the fast path and every
-;; descriptor-identity property (field masking, jrdesc-ifc-of) along with it.
+;; descriptor-identity property (jrdesc-ifc-of) along with it.
 (define (image-desc-for-write d memo)
   (if (not (jrdesc-ptable d))
       d
@@ -775,12 +775,12 @@
     (jolt-hash-map (jolt-keyword "direction")
                    (jolt-keyword (if (zstream-inflate? x) "inflate" "deflate")))))
 
-;; backend_scheme.clj's munge-name, exposed so the write side munges registered
-;; free names with EXACTLY the mapping the emitter used. Deref'd at dump time,
-;; when the compiler core is loaded; the stateimage gate pins agreement between
-;; this seam and the backend.
+;; The emitter's munge-name (jolt.backend-scheme.names, which backend_scheme.clj
+;; aliases), exposed so the write side munges registered free names with EXACTLY
+;; the mapping the emitter used. Deref'd at dump time; the stateimage gate pins
+;; agreement between this seam and the backend.
 (def-var! "jolt.host" "munge-name"
-  (lambda (s) (jolt-invoke1 (var-deref "jolt.backend-scheme" "munge-name") s)))
+  (lambda (s) (jolt-invoke1 (var-deref "jolt.backend-scheme.names" "munge-name") s)))
 
 (define (image-munge s) (jolt-invoke1 (var-deref "jolt.host" "munge-name") s))
 

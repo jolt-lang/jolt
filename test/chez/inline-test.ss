@@ -1537,9 +1537,16 @@
         (clj= (ev "(let [f (fn [a]
                            (loop* [again true m {:x 0.0}]
                              (if again (recur false (assoc m :x 0.0))
-                               (let [x (get m :x)] (/ a (+ x 0.0))))))]
+                               (let [x (get m :x)] (/ a (+ x x))))))]
                      (try (f 1.0) (catch ArithmeticException _ :arithmetic)))")
               (ev ":arithmetic")))
+    (ok "a projected get plus a double literal is a primitive double"
+        (clj= (ev "(let [f (fn [a]
+                           (loop* [again true m {:x 0.0}]
+                             (if again (recur false (assoc m :x 0.0))
+                               (let [x (get m :x)] (/ a (+ x 0.0))))))]
+                     (try (f 1.0) (catch ArithmeticException _ :arithmetic)))")
+              (ev "##Inf")))
     (ok "an explicit double cast of a projected field keeps primitive division"
         (clj= (ev "(let [f (fn [a]
                            (loop* [again true m {:x 0.0}]

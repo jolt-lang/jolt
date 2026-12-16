@@ -43,13 +43,17 @@
     (if (string? n) n "java.lang.Object")))
 ;; Values that are not java.lang.Comparable on the JVM: the persistent maps,
 ;; sets and seqs, fns, the sorted colls and the java.util shims. Anything else
-;; is left to jolt-compare, which raises ClassCastException for a pair it cannot
-;; order.
+;; answers as (instance? Comparable x) does, the kinds a sorted map is usually
+;; keyed by first. jolt-compare refuses a pair it cannot order, but a lone element
+;; is compared with itself, and it answers 0 to that whatever the value is: a
+;; Future queued on an empty PriorityBlockingQueue has to be refused here.
 (define (tm-comparable? x)
   (not (or (pmap? x) (pset? x) (cseq? x) (empty-list-t? x) (jolt-lazyseq? x)
            (procedure? x) (htable-sorted? x) (jutil-coll-kind x)
-           ;; a bare (Object.), which is no Comparable
-           (and (jhost? x) (string=? (jhost-tag x) "object")))))
+           (not (or (number? x) (string? x) (keyword? x) (jolt-symbol? x) (pvec? x)
+                    (char? x) (boolean? x)
+                    (instance-check tm-comparable-sym x))))))
+(define tm-comparable-sym (jolt-symbol #f "java.lang.Comparable"))
 (define (tm-number-class x)
   (cond ((flonum? x) "java.lang.Double")
         ((and (exact? x) (integer? x)) "java.lang.Long")
@@ -62,10 +66,14 @@
         ;; Comparable to their own class, so none of the checks below can fire
         ((and (fixnum? a) (fixnum? b)) (cond ((fx<? a b) -1) ((fx=? a b) 0) (else 1)))
         ((and (string? a) (string? b)) (jolt-compare a b))
-        ((and (flonum? a) (flonum? b)) (jolt-compare a b))
+        ;; Double.compareTo is Double.compare, not clojure.core/compare: NaN after
+        ;; everything and equal to itself, -0.0 before 0.0. compare answers 0 for
+        ;; a NaN on either side, which is no order to sort or key a tree by.
+        ((and (flonum? a) (flonum? b)) (jolt-double-compare a b))
         ((or (jolt-nil? a) (jolt-nil? b)) (throw-jvm 'NullPointerException jolt-nil))
         ((not (tm-comparable? a))
          (jolt-checkcast-fail a "java.lang.Comparable"))
+        ((and (jfloat? a) (jfloat? b)) (jolt-double-compare a b))
         ((and (number? a) (number? b))
          (let ((ca (tm-number-class a)) (cb (tm-number-class b)))
            (if (or (string=? ca cb) (string=? ca "clojure.lang.Ratio"))

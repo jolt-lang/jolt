@@ -260,20 +260,33 @@
 ;; A primitive numeric hint on a let or loop local whose init the JVM compiles
 ;; to a primitive (a literal, a primitive local, an inline with a primitive
 ;; result) is a compile error there: "Can't type hint a local with a primitive
-;; initializer". jolt does what the hint says instead: the init is cast once at
-;; the binding, as (long x) or (double x) casts it, and so is every recur value
-;; into such a loop local, so each use sees the same value. ^int, ^short and
-;; ^byte take the long cast (one integer type), ^float the double one. An Object
+;; initializer". jolt allows one that agrees with the init: an integer hint over
+;; an integer, ^double or ^float over a double or float. The init is cast once at
+;; the binding, and so is every recur value into such a loop local, so each use
+;; sees the same value. ^int, ^short and ^byte take the long cast (one integer
+;; type), ^float the double one. A hint of the other kind (^long over a double) or
+;; of any other type is wrong, and refused as on the JVM. An Object
 ;; init is not this case: it keeps its value and casts at arithmetic uses, as on
 ;; the JVM.
   {:category :type-hint-model
-   :behavior "(let [^long x 2.7] x)"
+   :behavior "(let [^long x 2] x)"
    :jvm "throws UnsupportedOperationException at compile time — Can't type hint a local with a primitive initializer"
-   :jolt "2 — the init cast at the binding"
-   :check {:expr "(let [^long x 2.7] [x (class x)])"
+   :jolt "2 — the hint agrees with the init"
+   :check {:expr "(let [^long x 2] [x (class x)])"
            :jvm "throws UnsupportedOperationException"
            :jolt "[2 java.lang.Long]"}
-   :note "(let [^double x 2] x) is 2.0, a Double. A cast that fails raises what the cast raises: (let [^long x 1e30] x) is IllegalArgumentException, at run time."}
+   :note "(let [^long x 2.7] x) and (let [^double x 2] x) are refused on both."}
+;; Assigning a final field. The JVM compiles it and the putfield fails to link
+;; when it runs; nothing the hint could mean makes it work, so jolt refuses it at
+;; compile time, as it refuses (set! a 5) of a method's own immutable field.
+  {:category :type-hint-model
+   :behavior "(set! (.a ^T t) 5) for a field a with no mutability hint"
+   :jvm "throws IllegalAccessError at run time"
+   :jolt "refused at compile time — Cannot assign to non-mutable: a"
+   :check {:expr "(do (deftype FinT [a]) (eval '(let [t (FinT. 1)] (set! (.a t) 5))))"
+           :jvm "throws IllegalAccessError"
+           :jolt "throws ExceptionInfo"}
+   :note "With no hint and no known class both raise IllegalAccessException at run time, Can not set final java.lang.Object field."}
 ;; The same cast at the binding, seen through a float parameter. The JVM
 ;; resolves (Float/isNaN x) against the hint, isNaN(float) by way of double, but
 ;; a local bound to an Object init is still emitted boxed, so RT.floatCast
@@ -737,21 +750,6 @@
            :jvm "throws IllegalArgumentException"
            :jolt "41"}
    :note "A key the map does not have throws on both. jolt's own values (deftype/defrecord slots) follow the JVM exactly: an undeclared slot is an error, not nil."}
-  ;; The same map-as-object reading, from the other side: a bare deftype has no
-  ;; key lookup at all on the JVM — only defrecord and a DECLARED ILookup give it
-  ;; one — so (:field t) is nil there and the field's value here. The declared
-  ;; case is NOT part of this entry any more: a type that declares its own valAt
-  ;; answers through it for every key, field-named ones included, exactly as on
-  ;; the JVM (corpus suite "deftype / ILookup valAt"). What remains a superset is
-  ;; only the type that declares nothing.
-  {:category :permissive
-   :behavior "(:a t) / (get t :a) on a bare deftype with a field named a and NO declared ILookup"
-   :jvm "nil — a bare deftype has no key lookup"
-   :jolt "the field's value — the map-as-object read"
-   :check {:expr "(do (ns dtl3.ns) (clojure.core/deftype T3 [a]) [(:a (dtl3.ns/->T3 1)) (clojure.core/get (dtl3.ns/->T3 1) :a)])"
-           :jvm "[nil nil]"
-           :jolt "[1 1]"}
-   :note "A key that names no field does reach a declared valAt, and reading a slot that was never declared raises, as on the JVM."}
   ;; A char reaches the reference's INTEGER casts through RT.intCast/longCast's
   ;; char overload — (int \\a) and (long \\a) are 97 on both — but `double` and
   ;; `float` are declared ^Number, so a Character is a ClassCastException there.
@@ -1397,6 +1395,18 @@
            :jvm "123456789"
            :jolt "123000000"}
    :note "One instant representation, millisecond-based. read-instant-date and read-instant-calendar are exact."}
+  ;; LocalDateTime.plus(n, HALF_DAYS) is plusDays(n / 256).plusHours((n % 256) * 12)
+  ;; in the JDK: 256 half days count as one day, not 128. The other units divide
+  ;; by the right amount, and Duration arithmetic over the same span is correct.
+  {:category :host-model
+   :behavior "(.plus (LocalDateTime/of 2026 1 1 0 0) 1000 ChronoUnit/HALF_DAYS)"
+   :jvm "119 days later"
+   :jolt "500 days later"
+   :check {:expr "(str (.plus (java.time.LocalDateTime/of 2026 1 1 0 0) 1000 java.time.temporal.ChronoUnit/HALF_DAYS))"
+           :jvm "\"2026-04-30T00:00\""
+           :jolt "\"2027-05-16T00:00\""}
+   :why "a JDK bug for 256 half days or more; jolt adds what was asked"
+   :note "Under 256 half days both agree."}
   ;; No classloaders. This is not a shim gap that could be filled — a classloader
   ;; is a JVM linkage concept, and jolt compiles ahead of time to native code with
   ;; no class-loading step to intercept. Surfaced running kaocha, whose dynapath
@@ -1771,20 +1781,6 @@
            :jvm ":threw"
            :jolt ":ok"}
    :note "A bare unresolvable name (NoSuchThing) throws on both, pinned in the corpus (protocols / extend-type resolution). The dotted leniency is the __register-class! contract."}
-  ;; contains? on a bare deftype answers what the field index holds, where the JVM
-  ;; refuses the question outright — the same map-as-object superset the deftype
-  ;; entry above describes for (:a t), one seam further along. It stays true for a
-  ;; field-named key even on a type that declares its own ILookup, where the get
-  ;; path goes through that valAt instead: contains? asks whether the KEY is
-  ;; declared, which is a fact about the type either way. jolt-fpp3.7
-  {:category :host-model
-   :behavior "(contains? t :a) on a bare deftype with a field named a"
-   :jvm "throws IllegalArgumentException — contains? not supported on type"
-   :jolt "true — the field index answers"
-   :check {:expr "(do (deftype KDT [a] clojure.lang.ILookup (valAt [_ k] :v) (valAt [_ k d] :v)) (try (contains? (->KDT 1) :a) (catch IllegalArgumentException e :threw)))"
-           :jvm ":threw"
-           :jolt "true"}
-   :note "A defrecord is a map and answers contains? on both."}
   ;; A leading &form is what `sigs` keys on to elide a macro's two implicit params
   ;; from the :arglists defn derives, and the reference reads the second element
   ;; without checking there is one: (defn f [&form] 1) is (subvec [&form] 2 1)

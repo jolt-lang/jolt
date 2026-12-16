@@ -32,6 +32,7 @@ call-on-main-thread-async
 call-with-capture
 call-with-read-opts
 callable-host?
+capture-binding-frame-without
 catvec
 chez-number-literal
 class-ancestors
@@ -44,6 +45,7 @@ class-supers
 class-value?
 comparator->cmp
 compile-ns
+compiler-back-loaded?
 condition-message
 content-key
 counted?
@@ -54,10 +56,12 @@ current-memory-bytes
 current-source-position
 debug-call-with-break
 debug-frames
+declare-type-fields!
 defer-natives!
 deftype-ctor-class
 deftype-value-fields
 deftype-value-tag
+deftype-var-class
 delete-file!
 delete-tree!
 directory?
@@ -104,9 +108,11 @@ fiber-to-scheduler!
 fiber-unmasked
 fiber-yield
 fiber?
+field-read-prim
 file-exists?
 file-mtime
 files-digest
+final-field?
 find-var
 fn-form-parse
 form-bigdec-source
@@ -198,6 +204,9 @@ interrupt-on-sigint!
 interrupted?
 invoke-rewriter
 jar-entry-string
+java-coll-value-class
+java-coll-value-items
+java-coll-value-map?
 java-hashcode
 jolt-class-for
 jolt-version
@@ -310,6 +319,7 @@ sampling?
 scheme-eval-string
 scheme-proc
 scheme-version
+script-mode!
 seed-callable?
 self-exe
 set-default-zone-provider!

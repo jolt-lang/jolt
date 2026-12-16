@@ -25,19 +25,19 @@
             (codec-kvs (hm-pairs-ordered m))))
   (lambda (h)
     (if (string=? (vector-ref h 0) "properties")
-        (props-own-monitor! (make-jhost "properties" (props-state (make-hashtable hm-hash jolt=2) '()
+        (props-own-monitor! (make-jhost "properties" (props-state (make-hashtable hm-hash hm-key=?) '()
                                                                   (if (jolt-nil? (vector-ref h 1)) #f (vector-ref h 1)) #f)))
         ;; each map's own kind of table: weak keys, identity keys, or equality
         (let ((tag (vector-ref h 0)))
-          (cond ((string=? tag "jx-weak-hashmap") (make-jhost tag (hm-state (make-weak-hashtable hm-hash jolt=2) (list 'v))))
+          (cond ((string=? tag "jx-weak-hashmap") (make-jhost tag (hm-state (make-weak-hashtable hm-hash hm-key=?) (list 'v))))
                 ((string=? tag "jx-identity-hashmap") (make-jhost tag (hm-state (make-eq-hashtable) '())))
                 ((string=? tag "chm") (make-chm-jhost))
-                (else (make-jhost tag (hm-state (make-hashtable hm-hash jolt=2) '())))))))
+                (else (make-jhost tag (hm-state (make-hashtable hm-hash hm-key=?) '())))))))
   (lambda (m items)
     (codec-each-kv! items (lambda (k v) (hm-note-key! m k) (hashtable-set! (hm-tbl m) k v)))))
 (register-image-codec! "java.util.HashSet" '("hashset")
   (lambda (s) (vector "hashset" (hs->list s)))
-  (lambda (h) (make-jhost h (hm-state (make-hashtable hm-hash jolt=2) '())))
+  (lambda (h) (make-jhost h (hm-state (make-hashtable hm-hash hm-key=?) '())))
   (lambda (s items) (for-each (lambda (x) (hm-note-key! s x) (hashtable-set! (hm-tbl s) x #t)) items)))
 
 ;; ---- LinkedHashMap / LinkedHashSet: encounter order and access order -------------
@@ -129,13 +129,13 @@
   (lambda (l items) (vector-set! (jhost-state l) 0 (list->vector items))))
 (register-image-codec! "java.util.ImmutableCollections$SetN" '("jx-setn" "jx-set12")
   (lambda (s) (vector (jhost-tag s) (jxs-list s)))
-  (lambda (tag) (make-jhost tag (vector (vector) (make-hashtable hm-hash jolt=2))))
+  (lambda (tag) (make-jhost tag (vector (vector) (make-hashtable hm-hash hm-key=?))))
   (lambda (s items)
     (vector-set! (jhost-state s) 0 (list->vector items))
     (for-each (lambda (x) (hashtable-set! (vector-ref (jhost-state s) 1) x #t)) items)))
 (register-image-codec! "java.util.ImmutableCollections$MapN" '("jx-mapn" "jx-map1")
   (lambda (m) (vector (jhost-tag m) (codec-kvs (map (lambda (k) (cons k (hashtable-ref (jxm-tbl m) k jolt-nil))) (jxm-keys m)))))
-  (lambda (tag) (make-jhost tag (vector (vector) (make-hashtable hm-hash jolt=2))))
+  (lambda (tag) (make-jhost tag (vector (vector) (make-hashtable hm-hash hm-key=?))))
   (lambda (m items)
     (let loop ((xs items) (ks '()))
       (if (null? xs)
@@ -191,6 +191,11 @@
   (lambda (p) (vector (pq-cmp-obj p) (pq-list p)))
   (lambda (cmp) (make-jx-pq cmp 1))
   (lambda (p items) (pq-fill! p items)))
+;; a PriorityBlockingQueue the same way, with a fresh monitor
+(register-image-codec! "java.util.concurrent.PriorityBlockingQueue" '("jx-pbq")
+  (lambda (p) (vector (pq-cmp-obj p) (pbq-snapshot p)))
+  (lambda (cmp) (make-jx-pbq cmp 1))
+  (lambda (p items) (pq-fill! p items)))
 (register-image-codec! "java.util.concurrent.ConcurrentLinkedQueue" '("jx-clq" "jx-cld")
   (lambda (q) (vector (jhost-tag q) (cl-list q)))
   (lambda (tag) (make-jx-clq tag '()))
@@ -217,7 +222,7 @@
   "it is a view of another collection, which the image would have to share; write the collection itself")
 (register-image-refusal!
   '("jx-vector-itr" "jx-vector-enum" "jx-enum-iterator" "jx-reverse-list-itr" "jx-hashtable-enumerator"
-    "jx-pq-itr" "jx-clq-itr" "jx-cld-itr" "jx-cld-desc-itr" "jx-cow-itr" "jx-cow-sublist-itr"
+    "jx-pq-itr" "jx-pbq-itr" "jx-abq-itr" "jx-lbq-itr" "jx-clq-itr" "jx-cld-itr" "jx-cld-desc-itr" "jx-cow-itr" "jx-cow-sublist-itr"
     "jx-cslm-entry-itr" "jx-cslm-key-itr" "jx-cslm-value-itr" "jx-cslm-sub-entry-itr" "jx-cslm-sub-key-itr"
     "jx-cslm-dsub-entry-itr" "jx-cslm-dsub-key-itr" "jx-cslm-sub-value-itr"
     "jx-hm-key-itr" "jx-hm-value-itr" "jx-hm-entry-itr")
