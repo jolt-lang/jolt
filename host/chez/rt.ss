@@ -4352,7 +4352,7 @@
                 (cond ((eq? f jolt-str) (jolt-str1/i-body v))
                       ((procedure? f) (f v))
                       (else (jolt-invoke f v)))))))
-(define-syntax jolt-str1/i-body
+(sa-define-sourced-syntax jolt-str1/i-body
   (syntax-rules ()
     ((_ v) (cond ((string? v) v)
                  ((sb-builder-jhost? v) (sb-str v))

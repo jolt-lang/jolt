@@ -144,8 +144,8 @@
   (set (keep (fn [[k v]] (when (= k v) k)) op-registry/native-ops)))
 
 ;; All Scheme identifiers the back end emits bare — every :call, :dbl, :lng,
-;; :fixed, :value, and :bd name from op-registry, plus a closed set of runtime
-;; helpers the registry doesn't enumerate (devirt dispatchers, jolt-invokeN,
+;; :fixed, :value, :bd, and :str-prim name from op-registry, plus a closed set of
+;; runtime helpers the registry doesn't enumerate (devirt dispatchers, jolt-invokeN,
 ;; var-deref, list->cseq, literal/interop heads, etc.). Derived from op-registry
 ;; so it stays in sync with per-op facts. A local whose munged name matches ANY
 ;; of these would shadow the emitted runtime procedure (e.g. (let [jolt-nil 5]

@@ -55,7 +55,14 @@
                      success-type error domain.
     :str-prim        {arity proc} friendly primitive a proven-string call lowers
                      to (count -> jolt-str-count, str -> jolt-str-cat2/3).
-    :may-nil?        the result may be nil; derived may-nil-ops (nil contract).")
+    :may-nil?        the result may be nil at a non-identity arity; derived
+                     may-nil-ops (nil contract). Unary :arg1-identity? ops carry
+                     their nilable arity through that field instead, so the two
+                     fields may coexist.
+
+  Non-core return facts use row registries in this same leaf namespace:
+    library-ret-registry  [namespace op] -> {:ret category}
+    interop-ret-registry  [receiver method] -> {:ret category}")
 
 (def op-registry
   ;; arithmetic
@@ -366,8 +373,9 @@
         op-registry))
 
 ;; Every bare Scheme identifier the registry drives the back end to emit — each
-;; :call/:dbl/:lng/:value/:bd name plus each :fixed helper. The back end unions
-;; this with its own closed set of runtime helpers for the local-shadow guard.
+;; :call/:dbl/:lng/:value/:bd name plus each :fixed helper and :str-prim proc.
+;; The back end unions this with its own closed set of runtime helpers for the
+;; local-shadow guard.
 (def registry-emitted-names
   (into #{}
         (comp (mapcat (fn [[_ spec]]
@@ -403,9 +411,15 @@
   (into #{} (keep (fn [[op spec]] (when (= :vec (:ret spec)) op)) op-registry)))
 (def str-ret-fns
   (into #{} (keep (fn [[op spec]] (when (= :str (:ret spec)) op)) op-registry)))
-;; clojure.string transforms that always answer a string (join only; the rest
-;; nil-pun like core replace).
-(def string-ns-ret-fns #{"join"})
+;; Namespace-qualified library result rows. clojure.string transforms other than
+;; join nil-pun like core replace, so they have no row.
+(def library-ret-registry
+  {["clojure.string" "join"] {:ret :str}})
+(def string-ns-ret-fns
+  (into #{}
+        (keep (fn [[[ns op] spec]]
+                (when (and (= ns "clojure.string") (= :str (:ret spec))) op)))
+        library-ret-registry))
 ;; an element of arg 0 (types/elem-fns)
 (def elem-fns (keys-with :elem?))
 ;; HOF element-seeding positions (types/hof-table)
@@ -419,45 +433,67 @@
 ;; nil-result contracts (nil may flow out of these)
 (def may-nil-ops (keys-with :may-nil?))
 
-;; interop method result types (types/lattice/interop-ret-type)
-(def str-method-ret
-  {"length" :num "indexOf" :num "lastIndexOf" :num "hashCode" :num
-   "compareTo" :num "compareToIgnoreCase" :num "codePointAt" :num
-   "toString" :str "substring" :str "subSequence" :str "concat" :str
-   "toUpperCase" :str "toLowerCase" :str "trim" :str
-   "strip" :str "stripLeading" :str "stripTrailing" :str
-   "replace" :str "replaceAll" :str "replaceFirst" :str "repeat" :str
-   "intern" :str "getName" :str "getCanonicalName" :str "getSimpleName" :str
-   "getMessage" :str "getLocalizedMessage" :str})
-(def kw-method-ret
-  {"getName" :str "toString" :str "hashCode" :num})
-(def sb-method-ret
-  {"toString" :str "length" :num})
+;; Interop method result rows (types/lattice/interop-ret-type), keyed by the
+;; proven receiver type and method name.
+(def interop-ret-registry
+  {[:str "length"] {:ret :num} [:str "indexOf"] {:ret :num}
+   [:str "lastIndexOf"] {:ret :num} [:str "hashCode"] {:ret :num}
+   [:str "compareTo"] {:ret :num} [:str "compareToIgnoreCase"] {:ret :num}
+   [:str "codePointAt"] {:ret :num} [:str "toString"] {:ret :str}
+   [:str "substring"] {:ret :str} [:str "subSequence"] {:ret :str}
+   [:str "concat"] {:ret :str} [:str "toUpperCase"] {:ret :str}
+   [:str "toLowerCase"] {:ret :str} [:str "trim"] {:ret :str}
+   [:str "strip"] {:ret :str} [:str "stripLeading"] {:ret :str}
+   [:str "stripTrailing"] {:ret :str} [:str "replace"] {:ret :str}
+   [:str "replaceAll"] {:ret :str} [:str "replaceFirst"] {:ret :str}
+   [:str "repeat"] {:ret :str} [:str "intern"] {:ret :str}
+   [:str "getName"] {:ret :str} [:str "getCanonicalName"] {:ret :str}
+   [:str "getSimpleName"] {:ret :str} [:str "getMessage"] {:ret :str}
+   [:str "getLocalizedMessage"] {:ret :str}
+   [:kw "getName"] {:ret :str} [:kw "toString"] {:ret :str}
+   [:kw "hashCode"] {:ret :num}
+   [:sb "toString"] {:ret :str} [:sb "length"] {:ret :num}})
+(defn- interop-method-rets [receiver]
+  (into {}
+        (keep (fn [[[r method] spec]]
+                (when (= receiver r) [method (:ret spec)])))
+        interop-ret-registry))
+(def str-method-ret (interop-method-rets :str))
+(def kw-method-ret (interop-method-rets :kw))
+(def sb-method-ret (interop-method-rets :sb))
+
+(defn- fact-row-label [op]
+  (if (vector? op) (str (nth op 0) "/" (nth op 1)) (str op)))
 
 (defn verify-op-facts
-  "Check the derived registry tables/fields for internal contradictions.
+  "Check the registry rows and derived tables for internal contradictions.
   Returns a vector of problem strings (empty when consistent)."
   []
   (let [p1 (into [] (for [[op spec] op-registry
                           proc (vals (:str-prim spec))
                           :when (not (contains? registry-emitted-names proc))]
                       (str op ": str-prim proc missing from registry-emitted-names: " proc)))
-        p2 (into [] (for [[op spec] op-registry
+        p2 (into [] (for [[op spec] (concat op-registry library-ret-registry interop-ret-registry)
                           :when (and (:ret spec)
-                                     (not (contains? #{:str :vec} (:ret spec))))]
-                      (str op ": unsupported :ret category " (:ret spec))))
-        p3 (into [] (for [op (into #{} (concat vector-ret-fns str-ret-fns num-result-ops))
+                                     (not (contains? #{:str :vec :num} (:ret spec))))]
+                      (str (fact-row-label op) ": unsupported :ret category " (:ret spec))))
+        p3 (into [] (for [op (into #{} (concat vector-ret-fns str-ret-fns))
                           :when (contains? may-nil-ops op)]
                       (str op ": both a non-nil result table and :may-nil?")))
-        p4 (into [] (for [[op spec] op-registry
+        p4 (into [] (for [op num-result-ops
+                          :when (and (contains? may-nil-ops op)
+                                     (not (contains? arg1-identity-ops op)))]
+                      (str op ": both a non-nil result table and :may-nil?")))
+        p5 (into [] (for [[op spec] op-registry
                           :when (and (contains? spec :hof-pos)
-                                     (not (and (number? (:hof-pos spec))
+                                     (not (and (integer? (:hof-pos spec))
                                                (>= (:hof-pos spec) 0))))]
                       (str op ": bad :hof-pos")))
-        p5 (into [] (for [op (into #{} (concat elem-fns seq-ops))
-                          :when (not (contains? op-registry op))]
-                      (str op ": derived from registry but missing entry")))]
-    (into [] (concat p1 p2 p3 p4 p5))))
+        p6 (into [] (for [[op spec] op-registry
+                          arity (keys (:str-prim spec))
+                          :when (not (and (integer? arity) (pos? arity)))]
+                      (str op ": :str-prim arity must be a positive integer: " arity)))]
+    (into [] (concat p1 p2 p3 p4 p5 p6))))
 
 ;; --- the current compilation unit ------------------------------------------
 ;; A pointer to the unit the back end is emitting with, held in this leaf so both
