@@ -206,7 +206,7 @@
 ;; (host-class.ss class-arm-reject-fast-type!). The kinds, and the key each is
 ;; memoized under:
 ;;   - a record: its descriptor (a redefinition is a new descriptor)
-;;   - a plain reify: its site's method-slot table, shared by every instance of
+;;   - a plain reify: its site's method layout, shared by every instance of
 ;;     the site. Different generated classes can declare the same protocol list.
 ;;   - a scalar, collection or seq: its class name — the fast path's own string
 ;;     constant for that class, so one object per class
