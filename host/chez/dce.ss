@@ -719,41 +719,49 @@
 ;; In a --tree-shake build an unreachable def is dropped from the binary, so it
 ;; must not feed the whole-program param/field fixpoint either: its call-site
 ;; arg types would widen a live param or field to :any. NODES are the analyzed
-;; top-level IR forms (no ns/macro placeholders). Return them minus defs
-;; unreachable from entry-main and the top-level non-def forms, over the same
-;; var-ref graph dce-shake walks. If any form resolves vars dynamically (eval,
-;; resolve, a computed require, …), the graph cannot tell what runs, so return
-;; NODES whole.
+;; top-level IR forms (no ns/macro placeholders). The build attaches :dce-refs
+;; from dce-app-refs after the optimization/emission reference walk; a gate or
+;; caller without that information gets the IR walk alone. Return them minus
+;; defs unreachable from entry-main and the top-level non-def forms, using the
+;; same graph builder and reachability fixpoint as dce-shake. If any form
+;; resolves vars dynamically (eval, resolve, a computed require, …), the graph
+;; cannot tell what runs, so return NODES whole.
+(define dce-kw-node-refs (keyword #f "dce-refs"))
+(define (dce-node-refs node)
+  (let ((refs (jolt-get node dce-kw-node-refs)))
+    (if (jolt-nil? refs)
+        (dce-collect-refs '() node)
+        (seq->list (jolt-seq refs)))))
+(define (dce-wp-node-record node)
+  (let ((refs (dce-node-refs node))
+        (fqn (dce-def-fqn node)))
+    (if fqn (dce-rec #f fqn refs "") (dce-rec #t #f refs ""))))
 (define (dce-wp-reachable-nodes nodes entry-ns)
-  (let ((edges (make-hashtable string-hash string=?))
-        (roots (append (dce-data-reader-roots)
-                       (cons (string-append entry-ns "/-main") dce-runtime-core-roots)))
+  (let ((records (map dce-wp-node-record nodes))
         (bail? #f)
         (bail-ht (make-hashtable string-hash string=?)))
     (for-each (lambda (b) (hashtable-set! bail-ht b #t)) dce-bail-refs)
     (hashtable-set! bail-ht dce-dynamic-load-ref #t)
     (for-each
-      (lambda (node)
-        (let ((refs (dce-collect-refs '() node))
-              (fqn (dce-def-fqn node)))
-          (for-each (lambda (r)
-                      (when (hashtable-ref bail-ht r #f) (set! bail? #t)))
-                    refs)
-          (if fqn
-              (hashtable-update! edges fqn (lambda (old) (append refs old)) '())
-              (set! roots (append refs roots)))))
-      nodes)
+      (lambda (r)
+        (for-each (lambda (ref)
+                    (when (hashtable-ref bail-ht ref #f) (set! bail? #t)))
+                  (dce-rec-refs r)))
+      records)
     (if bail?
         nodes
-        (let ((reached (dce-reachable edges roots)))
-          (let loop ((ns nodes) (acc '()))
-            (if (null? ns)
-                (reverse acc)
-                (let* ((node (car ns))
-                       (fqn (dce-def-fqn node)))
-                  (if (or (not fqn) (hashtable-ref reached fqn #f))
-                      (loop (cdr ns) (cons node acc))
-                      (loop (cdr ns) acc)))))))))
+        (let-values (((edges roots spliced gated)
+                      (dce-build-graph records (string-append entry-ns "/-main"))))
+          (let* ((reached (dce-reach edges roots gated))
+                 (kept (if (null? spliced)
+                           reached
+                           (dce-reach edges (append spliced roots) gated))))
+            (let loop ((ns nodes) (rs records) (acc '()))
+              (if (null? ns)
+                  (reverse acc)
+                  (if (dce-rec-reached? (car rs) kept)
+                      (loop (cdr ns) (cdr rs) (cons (car ns) acc))
+                      (loop (cdr ns) (cdr rs) acc)))))))))
 
 (define (dce-rec-reached? r reached)
   (cond ((dce-rec-gate-ns r) => (lambda (ns) (hashtable-ref reached (dce-ns-ref ns) #f)))
@@ -838,6 +846,34 @@
                         refs)))))
       records)
     (values bail (reverse why) (reverse hint) needs-compiler (reverse compile-why))))
+
+;; Does the wp input cover every app def the actual final records retain? The
+;; first emission used to choose that input runs before wp seeds exist; final
+;; emission can therefore have different refs. Check the real core+app graph,
+;; including its spliced keep set and dynamic bail, before accepting the seeds.
+(define (dce-wp-covers? all-nodes wp-nodes core-records app-records entry-main allow)
+  (let ((all-records (append core-records app-records))
+        (wp-fqns (make-hashtable string-hash string=?)))
+    (for-each
+      (lambda (node)
+        (let ((fqn (dce-def-fqn node)))
+          (when fqn (hashtable-set! wp-fqns fqn #t))))
+      wp-nodes)
+    (let-values (((edges roots spliced gated) (dce-build-graph all-records entry-main)))
+      (let* ((reached (dce-reach edges roots gated))
+             (kept (if (null? spliced)
+                       reached
+                       (dce-reach edges (append spliced roots) gated))))
+        (let-values (((bail why hint needs-compiler compile-why)
+                      (dce-bail-scan all-records reached allow)))
+          (and (or (not bail) (= (length all-nodes) (length wp-nodes)))
+               (for-all
+                 (lambda (r)
+                   (let ((fqn (dce-rec-fqn r)))
+                     (or (not fqn)
+                         (not (hashtable-ref kept fqn #f))
+                         (hashtable-ref wp-fqns fqn #f))))
+                 app-records)))))))
 
 ;; Kept records -> (values kept-strings n-defs n-kept-defs).
 (define (dce-partition records reached)
