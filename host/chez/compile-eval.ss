@@ -786,6 +786,7 @@
           ((memv (car cs) '(#\| #\\)) (loop (cdr cs) (cons (car cs) (cons #\\ acc))))
           (else (loop (cdr cs) (cons (car cs) acc))))))
 (define ce-kw-line-base (keyword "jolt.analyzer" "line-base"))
+(define ce-kw-reenv-file (keyword "jolt.analyzer" "file"))
 ;; Emit a def's direct fn init as the def does, without the def: under the
 ;; back end's bindings that emit-def-node makes, so the lambda is bound under
 ;; the def's qualified name (what a backtrace and a StackOverflowError name the
@@ -915,8 +916,14 @@
             (let ((v (if (jolt-ce-trace-frames?)
                          (jolt-eval-with-source-at
                            text
+                           ;; -- LB even when FORM, rebuilt from the retained
+                           ;; source, has no position of its own: without it
+                           ;; the markers read as lines of the file
                            (let ((pos (hc-form-position form)))
-                             (if (and (pmap? pos) (fixnum? lb)) (jolt-assoc pos hc-kw-line lb) pos))
+                             (cond ((not (fixnum? lb)) pos)
+                                   ((pmap? pos) (jolt-assoc pos hc-kw-line lb))
+                                   (else (jolt-hash-map hc-kw-line lb hc-kw-file
+                                           (jolt-get reenv ce-kw-reenv-file jolt-nil)))))
                            form ns)
                          (jolt-ce-run-datum text #f #f))))
               ;; closed over the pool, it answers what it would have

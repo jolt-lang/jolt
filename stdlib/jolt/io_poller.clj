@@ -1037,6 +1037,8 @@
              (finally (thread-leave! fd h))))
          (finally (ffi/free ev) (c-close efd) (c-close ep)))))))
 
+;; Keep this the file's last def: process.ss takes it being bound for the whole
+;; poller being loaded.
 (defn wait-ready
   ([fd filt]
    (if (jolt.host/fiber?)

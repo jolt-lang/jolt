@@ -160,35 +160,42 @@
 ;; there would misread as EOF, since the pipe fd is genuinely
 ;; non-blocking by then). On a fiber the same #f is only reachable when
 ;; the autoload itself failed.
+;;
+;; After an autoload it answers #t without waiting: the caller's retry looks at
+;; the port again, so a shut made while the poller was loading -- which had no
+;; poller to cancel with -- is seen before anything waits on the fd.
 (define (proc-poller-wait-ready fd filt-kw)
-  (let* ((f0 (var-deref "jolt.io-poller" "wait-ready"))
-         (f (if (and (jolt-var-unbound? f0) (jolt-current-fiber))
-                (begin (proc-poller-autoload!)
-                       (var-deref "jolt.io-poller" "wait-ready"))
-                f0)))
-    (if (jolt-var-unbound? f)
-        #f
-        (begin (jolt-invoke2 f fd filt-kw) #t))))
+  (let ((f (var-deref "jolt.io-poller" "wait-ready")))
+    (cond
+      ((not (jolt-var-unbound? f)) (jolt-invoke2 f fd filt-kw) #t)
+      ((jolt-current-fiber) (proc-poller-autoload!) (proc-poller-loaded?))
+      (else #f))))
+;; wait-ready is the last thing io_poller.clj defines, so it is bound once all of
+;; it is. cancel! and forget! are bound well before that, and one called by a
+;; second carrier mid-load reached a fn the file had only declared. Until it is
+;; loaded the poller holds no fd, so there is nothing to cancel or forget.
+(define (proc-poller-loaded?)
+  (not (jolt-var-unbound? (var-deref "jolt.io-poller" "wait-ready"))))
 
 ;; Bridge to jolt.io-poller/cancel!: a port being shut wakes every wait on its fd,
 ;; parked fiber or blocked thread, and makes any later wait return at once until
 ;; the release forgets the fd. Without it a thread blocked in the poller's private
 ;; wait never learned of the shut, and a fiber that registered just after the shut
-;; slept on a quiet pipe for good. Same unbound-var guard as proc-poller-forget!.
+;; slept on a quiet pipe for good. Same loaded check as proc-poller-forget!.
 (define (proc-poller-cancel! fd)
-  (let ((f (var-deref "jolt.io-poller" "cancel!")))
-    (unless (jolt-var-unbound? f) (jolt-invoke1 f fd))))
+  (when (proc-poller-loaded?)
+    (jolt-invoke1 (var-deref "jolt.io-poller" "cancel!") fd)))
 
 ;; Bridge to jolt.io-poller/forget!, same shape as proc-poller-wait-ready above.
 ;; Run by the release, just before the close: the poller's table is keyed by bare
 ;; fd number and shared with jolt.socket, so anything it still holds for this fd
 ;; -- a ready=true tombstone, the cancelled mark -- would otherwise answer the
 ;; first wait of whatever socket or pipe is handed the number next. jolt.socket's
-;; release does the same. Same unbound-var guard as proc-poller-wait-ready, and
+;; release does the same. Same loaded check as proc-poller-cancel!, and
 ;; no autoload: a poller that was never loaded holds nothing for this fd.
 (define (proc-poller-forget! fd)
-  (let ((f (var-deref "jolt.io-poller" "forget!")))
-    (unless (jolt-var-unbound? f) (jolt-invoke1 f fd))))
+  (when (proc-poller-loaded?)
+    (jolt-invoke1 (var-deref "jolt.io-poller" "forget!") fd)))
 
 ;; A jolt that spawns children has to be able to reap them, so SIGCHLD must not be
 ;; left at an INHERITED SIG_IGN: with that disposition the kernel reaps every child

@@ -480,6 +480,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `IllegalStateException` instead of killing the program. `Process` has `info`
   and `supportsNormalTermination`.
 
+- **A damaged dependency list in the AOT cache no longer fails every run.** One
+  naming a path that cannot be read gave `Invalid file path` until the cache
+  was deleted. The namespace recompiles instead.
+
 - **Refs are `Comparable` and callable.** `compare`, `sort`, sorted collections
   and `.compareTo` order refs by creation; they threw
   `IllegalArgumentException`. A ref holding a fn can be called as one, which
