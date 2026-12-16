@@ -2187,22 +2187,6 @@
                   (when (char=? (string-ref s 13) #\:)
                     (let ((mi (rdr-2dig s 14)))
                       (unless (and mi (<= mi 59)) (rdr-inst-throw s)))))))))))))
-;; strict #uuid: canonical 8-4-4-4-12 hex groups.
-(define (rdr-validate-uuid! s)
-  (define (hexrun? from to)
-    (let loop ((i from))
-      (cond ((>= i to) #t)
-            ((let ((c (char-downcase (string-ref s i))))
-               (or (rdr-digit? c) (and (char>=? c #\a) (char<=? c #\f))))
-             (loop (+ i 1)))
-            (else #f))))
-  (unless (and (= (string-length s) 36)
-               (char=? (string-ref s 8) #\-) (char=? (string-ref s 13) #\-)
-               (char=? (string-ref s 18) #\-) (char=? (string-ref s 23) #\-)
-               (hexrun? 0 8) (hexrun? 9 13) (hexrun? 14 18) (hexrun? 19 23) (hexrun? 24 36))
-    (jolt-throw (jolt-host-throwable "java.lang.IllegalArgumentException"
-                                     (string-append "Invalid UUID string: " s)))))
-
 ;; read-string / read data seam: construct the value for a #tag literal. #inst,
 ;; #uuid and #"regex" are built in; any other tag is applied from *data-readers*,
 ;; then *default-data-reader-fn*. An unregistered tag with no default handler stays
@@ -2220,7 +2204,6 @@
      (when (string? inner) (rdr-validate-inst! inner))
      (jolt-inst-from-string inner))
     ((eq? tag (keyword #f "#uuid"))
-     (when (string? inner) (rdr-validate-uuid! inner))
      (jolt-uuid-from-string inner))
     ((eq? tag (keyword #f "regex")) (jolt-re-pattern inner))
     ;; the M-literal form: construct the BigDecimal from its numeric text
@@ -2904,7 +2887,6 @@
 (define (jolt-read-tagged tag form)
   (cond
     ((eq? tag (keyword #f "#uuid"))
-     (when (string? form) (rdr-validate-uuid! form))
      (jolt-uuid-from-string form))
     ((eq? tag (keyword #f "#inst"))
      (when (string? form) (rdr-validate-inst! form))
