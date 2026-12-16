@@ -10,14 +10,15 @@
 ;; Loaded after host-contract.ss + the compiler image.
 
 ;; The compiler is part of the boot image. A seed being reminted may predate
-;; an emitter setting, so only call setters it provides.
-(define (jolt-ce-configure! name val)
-  (let ((f (var-deref "jolt.backend-scheme" name)))
+;; an emitter setting, so only call setters it provides. Keep namespace and
+;; name together at each call so Gambit's browser profile retains the setter.
+(define (jolt-ce-configure! ns name val)
+  (let ((f (var-deref ns name)))
     (when (procedure? f) (f val))))
 (define (jolt-ce-set-source-reg! on)
-  (jolt-ce-configure! "set-source-reg!" on))
+  (jolt-ce-configure! "jolt.backend-scheme" "set-source-reg!" on))
 (define (jolt-ce-set-trace-frames! on)
-  (jolt-ce-configure! "set-trace-frames!" on))
+  (jolt-ce-configure! "jolt.backend-scheme" "set-trace-frames!" on))
 
 (define jolt-ce-analyze (var-deref "jolt.analyzer" "analyze"))
 (define jolt-ce-emit (var-deref "jolt.backend-scheme" "emit-top-form"))
@@ -265,12 +266,12 @@
 ;; "unsupported stdlib fn (no core on Chez yet)" out-of-subset guard — that guard
 ;; is only for the bare -e subset with no prelude. Turn prelude mode on once, here,
 ;; so every analyze->emit on this spine sees the full core.
-(jolt-ce-configure! "set-prelude-mode!" #t)
+(jolt-ce-configure! "jolt.backend-scheme" "set-prelude-mode!" #t)
 ;; Cache resolved var cells per reference site in runtime-compiled code (the big
 ;; win for libraries / REPL code). emit-image.ss turns this back off so the seed
 ;; mint and AOT build stay byte-deterministic. Guarded: the flag is absent in an
 ;; older seed during the first re-mint pass.
-(jolt-ce-configure! "set-var-cache!" #t)
+(jolt-ce-configure! "jolt.backend-scheme" "set-var-cache!" #t)
 ;; Register each fn def's source, so an uncaught error's backtrace names frames
 ;; "ns/name (file:line)" the way an AOT build's does instead of falling back to
 ;; bare Chez procedure names. One hashtable insert per def at definition time, no

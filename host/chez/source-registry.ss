@@ -1042,9 +1042,9 @@
     (and (sa-profile-instrument! on?)
          (begin
            (jolt-debug-locals-set! debug?)
-           (jolt-ce-configure! "set-debug-locals!" debug?)
+           (jolt-ce-configure! "jolt.backend-scheme" "set-debug-locals!" debug?)
            (jolt-keep-frames-set! frames?)
-           (jolt-ce-configure! "set-keep-frames!" frames?)
+           (jolt-ce-configure! "jolt.backend-scheme" "set-keep-frames!" frames?)
            (cond
              ((and any? (not jolt-profile-trace-before))
               (set! jolt-profile-trace-before (cons (jolt-ce-trace-frames?) jolt-trace-on?))
