@@ -20,6 +20,7 @@
                                         begin-growth-budget! end-growth-budget! guarded-candidate?
                                         number-psites]]
             [jolt.passes.loop-maps :refer [lower-fixed-map-loops]]
+            [jolt.passes.string-loops :refer [lower-string-loops]]
             [jolt.passes.edit-chains :refer [fuse-edit-chains]]
             [jolt.passes.types :refer [run-inference reinfer-def
                                        set-record-shapes! set-protocol-methods!
@@ -216,7 +217,8 @@
   ;; a top-level def whose params the whole-program fixpoint typed gets
   ;; reinferred with those seeds (record types flow in from its callers);
   ;; everything else takes the ordinary per-form inference.
-  (let [seeds (when (= :def (:op opt)) (param-seeds-for unit (str (:ns opt) "/" (:name opt))))
+  (let [opt (pt :string-loops (fn [] (lower-string-loops opt unit)))
+        seeds (when (= :def (:op opt)) (param-seeds-for unit (str (:ns opt) "/" (:name opt))))
         ir1 (pt :pm-bodies (fn [] (reinfer-inline-method-bodies unit opt)))
         ir2 (pt :infer (fn [] (if seeds (reinfer-def unit ir1 seeds) (run-inference unit ir1))))]
     ;; a final const-fold after inference propagates any predicate folded to a
@@ -257,7 +259,7 @@
                   (recur (inc i) n2)
                   n2)))]
     (end-growth-budget!)
-    opt))
+    (pt :string-loops (fn [] (lower-string-loops opt unit)))))
 
 ;; Inference mode (release/optimize without direct-link): inference without
 ;; the inline fixpoint. Record shape + protocol caches are redefinition-safe.
@@ -318,8 +320,8 @@
                (inline-enabled? ctx) (optimize-inline node ctx unit)
                (inference-enabled? ctx) (optimize-inference node ctx unit)
                (guarded-inline? ctx) (pt :inline (fn [] (optimize-guarded node ctx unit)))
-               ;; Dev/normal: const-fold + numeric only
-               :else (pt :fold (fn [] (const-fold node))))
+               ;; Dev/normal: const-fold + string loops + numeric only
+               :else (pt :fold (fn [] (lower-string-loops (const-fold node) unit))))
           result (pt :numeric (fn [] (numeric/annotate ir)))
           ;; the open-world spine numbers protocol sites for the runtime
           ;; specializer (#1861, jolt.passes.inline number-psites); last, so
