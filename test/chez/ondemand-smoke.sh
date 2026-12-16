@@ -159,6 +159,24 @@ else
   pass=$((pass + 1))
 fi
 
+# SCI copies var metadata into large quoted maps. One Class in a macro's
+# expansion used to send the entire enclosing form to the full compiler.
+cat >"$tmp/class.clj" <<'CLJ'
+(require 'jolt.scheme)
+(defmacro tags [] (list 'quote [{:tag String} {:tag (class :k)}]))
+(defn read-tags [] (tags))
+(println (= (read-tags) [{:tag String} {:tag (class :k)}])
+         (jolt.scheme/eval-string "(let ((reasons (cdr (assq 'punt-reasons (jolt-ondemand-stats))))) (cond ((assq 'embedded-value reasons) => cdr) (else 0)))"))
+CLJ
+classes="$(JOLT_NO_USER_DEPS=1 "$jolt" script "$tmp/class.clj" 2>&1)"
+if [ "$classes" = "true 0" ]; then
+  echo "PASS: quoted class metadata stays on demand"
+  pass=$((pass+1))
+else
+  echo "FAIL: quoted class metadata: $classes" >&2
+  fails=$((fails+1))
+fi
+
 # On-demand keeps the AOT cache off, even with JOLT_AOT_CACHE=1: a load the cache
 # captures compiles eagerly, so a macro redefined before a fn's first call would
 # answer 2 on the first run and 1 once cached. Three runs of unchanged source must

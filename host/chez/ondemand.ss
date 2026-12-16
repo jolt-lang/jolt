@@ -393,6 +393,9 @@
 (define (od-quoted cctx form)
   (cond
     ((hc-literal? form) form)
+    ;; A macro can quote a Class in metadata. Resolve it like a class
+    ;; symbol so one type hint need not compile a whole table of vars (SCI).
+    ((hc-class-value? form) (jolt-class-for (hc-class-value-name form)))
     ((symbol-t? form)
      (let ((m (hc-sym-meta form))
            (sns (hc-sym-ns form))
