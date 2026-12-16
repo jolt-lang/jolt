@@ -54,6 +54,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `(class (Clock/systemUTC))` is `java.time.Clock$SystemClock`, and the fixed,
   offset and tick clocks have their classes too. All four answered
   `java.time.Clock`. `Clock` is an `InstantSource`.
+- `(TimeZone/getTimeZone "PST")` and the JDK's other three-letter ids are their
+  regions; they read as UTC. An id nobody knows is `GMT` and `GMT+5` is
+  `GMT+05:00`, as on the JVM, where the id was kept as written. `TimeZone/SHORT`
+  and `TimeZone/LONG` are defined.
 
 ## [0.8.35] - 2026-12-16
 

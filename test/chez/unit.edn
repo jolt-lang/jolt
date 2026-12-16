@@ -5363,4 +5363,12 @@
    :label "a clock's class is its kind's"
    :expr "(do (require (quote [jolt.time.impl :as i])) (i/register-type! :jolt.time/clock {:eq =, :hash hash, :str str, :classes #{\"java.time.Clock\"}}) (mapv (fn [k] (.getName (class (i/value :jolt.time/clock {:kind k})))) [:system :fixed :offset :tick]))"
    :expected "[\"java.time.Clock$SystemClock\" \"java.time.Clock$FixedClock\" \"java.time.Clock$OffsetClock\" \"java.time.Clock$TickClock\"]"}
+  {:suite "TimeZone ids"
+   :label "a short id is its region, a custom id is normalized, anything else is GMT"
+   :expr "(mapv (fn [i] (let [z (java.util.TimeZone/getTimeZone i)] [(.getID z) (.getRawOffset z)])) [\"PST\" \"CST\" \"JST\" \"IST\" \"MIT\" \"EST\" \"UTC\" \"Asia/Tokyo\" \"GMT+5\" \"GMT-0330\" \"GMT+123\" \"GMT+12:34\" \"GMT+12:34:56\" \"GMT-0\" \"GMT+24\" \"GMT+1:2\" \"GMT+\" \"UTC+3\" \"+03:00\" \"Z\" \"utc\" \"Bogus\" \"America\" \"\"])"
+   :expected "[[\"PST\" -28800000] [\"CST\" -21600000] [\"JST\" 32400000] [\"IST\" 19800000] [\"MIT\" 46800000] [\"EST\" -18000000] [\"UTC\" 0] [\"Asia/Tokyo\" 32400000] [\"GMT+05:00\" 18000000] [\"GMT-03:30\" -12600000] [\"GMT+01:23\" 4980000] [\"GMT+12:34\" 45240000] [\"GMT+12:34:56\" 45296000] [\"GMT-00:00\" 0] [\"GMT\" 0] [\"GMT\" 0] [\"GMT\" 0] [\"GMT\" 0] [\"GMT\" 0] [\"GMT\" 0] [\"GMT\" 0] [\"GMT\" 0] [\"GMT\" 0] [\"GMT\" 0]]"}
+  {:suite "TimeZone ids"
+   :label "a short id keeps daylight time and the abbreviation"
+   :expr "(let [f (doto (java.text.SimpleDateFormat. \"yyyy-MM-dd HH:mm z\") (.setTimeZone (java.util.TimeZone/getTimeZone \"PST\")))] [(.format f (java.util.Date. 1768478400000)) (.format f (java.util.Date. 1784116800000)) (.useDaylightTime (java.util.TimeZone/getTimeZone \"PST\")) java.util.TimeZone/SHORT java.util.TimeZone/LONG])"
+   :expected "[\"2026-01-15 04:00 PST\" \"2026-07-15 05:00 PDT\" true 0 1]"}
 ]
