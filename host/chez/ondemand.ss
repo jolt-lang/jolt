@@ -423,6 +423,8 @@
     ((hc-inst? form) (jolt-inst-from-string (hc-inst-source form)))
     ((hc-uuid? form) (jolt-uuid-from-string (hc-uuid-source form)))
     ((hc-bigdec? form) (jolt-bigdec-from-string (hc-bigdec-source form)))
+    ;; a copy, as compiled code makes: a constant does not follow the object
+    ((jutil-rebuild-class form) (jutil-rebuild form od-materialize-quoted))
     (else form)))
 
 ;; --- call / apply helpers ---------------------------------------------------
@@ -2641,6 +2643,8 @@
     ((hc-bigdec? form)
      (let ((v (jolt-bigdec-from-string (hc-bigdec-source form)))) (lambda (frame) v)))
     ((hc-tagged? form) (od-punt! cctx 'unknown-data-reader))
+    ((jutil-rebuild-class form)
+     (let ((v (od-materialize-quoted form))) (lambda (frame) v)))
     (else (lambda (frame) form))))
 
 ;; --- top-level entry point --------------------------------------------------

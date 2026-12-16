@@ -1096,6 +1096,10 @@
        (jolt-tagged-literal (jolt-symbol tns tn) inner)))
     ((jrec-record? form) form)
     ((not (jolt-nil? (hc-deftype-value-tag form))) form)
+    ;; a copy, as the emitted constructor call makes: the constant must not
+    ;; follow later changes to the object that was embedded
+    ((jutil-rebuild-class form)
+     (jutil-rebuild form (lambda (x) (t0-materialize-quoted x keep-meta? cctx))))
     (else (if cctx
               (t0-punt! cctx 'unsupported-op 'quote)
               (error 't0-materialize-quoted "unsupported quoted form" form)))))

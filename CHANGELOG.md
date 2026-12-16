@@ -448,6 +448,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reads what last took the thread into the kernel, and when that is ambiguous
   makes the access again to see whether it faults.
 
+- **A `java.util` collection can be embedded in code** (#2240).
+  `(eval (list 'quote (java.util.ArrayList. [1 2])))` threw
+  `emit-quoted: unsupported quoted form`, and a macro or `eval` form holding one
+  unquoted threw `Cannot compile this value into code`. Both now compile to a
+  constant rebuilt through the collection's own class, as on the JVM: an equal
+  copy, not the object itself. A class with no such constructor
+  (`Arrays/asList`, an unmodifiable wrapper) is refused, as it is there.
+
+- **`jolt build --dynamic` builds with an `:optional` `:jolt/native` entry**
+  (#2224). It failed with `Don't know how to create ISeq from:
+  java.lang.Boolean`. The library stays optional at runtime.
+
 - **`jolt build` expands a redefined macro as `jolt run` does.** When a file
   defined a macro more than once, a built binary used the last definition for
   every use, including uses above it: `(defmacro v [] 1) (defn f [] (v))
