@@ -446,6 +446,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **core.async `poll!` and `offer!` take a port of your own.** On a reified
+  `ReadPort` or `WritePort` they threw `ClassCastException`; they now call its
+  `take!` or `put!` with a handler that is not `blockable?`, as upstream does.
+  A native channel handed such a handler answers nil and registers nothing.
+
 - **Refs are `Comparable` and callable.** `compare`, `sort`, sorted collections
   and `.compareTo` order refs by creation; they threw
   `IllegalArgumentException`. A ref holding a fn can be called as one, which

@@ -4,13 +4,16 @@
 # foreign calls without the tc mutex. Invoke from the repo root:
 #   sh test/chez/collect-safe-activation-test.sh [chez]
 #
-# Two halves:
+# In parts:
 #   - collect-safe-stress.ss, on the Chez the gate runs: threads in
 #     collect-safe calls (sleeps, a qsort whose collect-safe callback
 #     allocates, freshly compiled foreign procedures whose code is young)
 #     while others allocate and request collections. It passes on a stock
 #     kernel too; on a patched one it is what pins the protocol (with the
 #     collector's lock of a native thread's return code removed it crashes).
+#   - collect-safe-declined.ss: the same Chez, a collection requested right after
+#     one its handler declined, with a thread in C: the rendezvous has to count
+#     that thread out again rather than wait for its call to return.
 #   - collect-safe-cost.clj, on jolt: what a :blocking call adds over a plain
 #     one, in uncontended mutex acquire/release pairs timed in the same rounds.
 #     On a patched kernel it must stay under 1.25 (about 0.25; a stock kernel,
@@ -36,6 +39,11 @@ esac
 
 if ! "$CHEZ" -q --script test/chez/collect-safe-stress.ss; then
   echo "FAIL: collect-safe-stress.ss" >&2
+  exit 1
+fi
+
+if ! "$CHEZ" -q --script test/chez/collect-safe-declined.ss; then
+  echo "FAIL: collect-safe-declined.ss" >&2
   exit 1
 fi
 

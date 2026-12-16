@@ -767,6 +767,14 @@
         box (impl/put! port v (fn-handler (fn [open?] (deliver p open?))))]
     (if box @box (deref p))))
 
+;; poll! and offer! on such a port, as upstream writes both: a handler that is not
+;; blockable, so the port completes at once or answers nil and keeps nothing.
+(defn ^:no-doc __custom-poll! [port]
+  (when-let [box (impl/take! port (fn-handler (fn [_]) false))] @box))
+
+(defn ^:no-doc __custom-offer! [port v]
+  (when-let [box (impl/put! port v (fn-handler (fn [_]) false))] @box))
+
 (defmacro io-thread
   "Executes body on a FIBER, returning a channel that receives the result then
   closes. For blocking-shaped I/O: a channel op or a jolt.socket read that would
