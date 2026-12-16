@@ -1144,6 +1144,7 @@
 ;; runtime tables populated as the app loaded.
 (define jolt-wp-infer!             (var-deref "jolt.passes.types" "wp-infer!"))
 (define jolt-wp-explain            (var-deref "jolt.passes.types" "wp-explain"))
+(define jolt-wp-signatures-edn     (var-deref "jolt.passes.types" "wp-signatures-edn"))
 (define jolt-wp-set-record-shapes! (var-deref "jolt.passes.types" "set-record-shapes!"))
 (define jolt-wp-set-proto-methods! (var-deref "jolt.passes.types" "set-protocol-methods!"))
 (define jolt-wp-host-record-shapes (var-deref "jolt.host" "record-shapes"))
@@ -1306,6 +1307,11 @@
         (when (getenv "JOLT_WP_EXPLAIN")
           (let ((s (jolt-wp-explain (ei-unit))))
             (when s (display s (current-error-port)))))
+        (when (getenv "JOLT_EMIT_SIGNATURES")
+          (let ((path (getenv "JOLT_EMIT_SIGNATURES"))
+                (s (jolt-wp-signatures-edn (ei-unit))))
+            (call-with-output-file path
+              (lambda (p) (display s p) (newline p)))))
         res))
     ;; contagion clone-site pre-pass: an impl worth a specialized clone is one that is
     ;; BOTH contagion-eligible (:num field beside a proven :double) AND reached by a

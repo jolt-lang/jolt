@@ -25,7 +25,8 @@
             [jolt.passes.types :refer [run-inference reinfer-def
                                        set-record-shapes! set-protocol-methods!
                                        param-seeds-for param-num-seeds-for
-                                       reinfer-inline-method-bodies]]
+                                       reinfer-inline-method-bodies
+                                       apply-type-signatures]]
             [jolt.passes.types.narrow :refer [guard-declared-records]]))
 
 ;; Cap on inline -> flatten -> scalar-replace -> const-fold iterations. Each pass
@@ -314,7 +315,7 @@
   ;; they must be the same object, or the record fold + inline fixpoint silently
   ;; degrade. build/emit-image and the gates all publish then pass the same unit.
   (when ir-validate? (report-ir! "analyze" node))
-  (let [node (prepare-node node ctx)]
+  (let [node (prepare-node (apply-type-signatures node unit) ctx)]
     (stash-def! ctx node)
     (let [ir (cond
                (inline-enabled? ctx) (optimize-inline node ctx unit)

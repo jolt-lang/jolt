@@ -66,11 +66,15 @@
 ;;   :wp-field-demote  ctor-keys whose join can't be closed (escape/map->/opaque assoc).
 ;;   :wp-seeds         per-def structural param seeds param-seeds-for reads.
 ;;   :wp-num-seeds     per-def :double param seeds param-num-seeds-for reads.
+;;   :type-signatures  external EDN sidecar map keyed by ns/var + fixed arity
+;;                     (see parse-type-signatures / set-type-signatures!).
+(declare env-type-signatures)
 (defn new-unit
   "A fresh compilation-unit context (see the block comment above). The back end
   creates one per compilation and threads it through the pass API."
   []
   {:config (atom {:rtenv {} :vtypes {} :record-shapes {} :protocol-methods {}})
+   :type-signatures (atom (env-type-signatures))
    :escapes (atom #{})
    :user-sigs (atom {})
    :last-diags (atom [])
@@ -1311,6 +1315,196 @@
 ;; install record-ctor shapes ("ns/->Name" -> [field-kw ...]), read by infer.
 (defn set-record-shapes! [unit m] (swap! (:config unit) assoc :record-shapes (or m {})))
 (defn set-protocol-methods! [unit m] (swap! (:config unit) assoc :protocol-methods (or m {})))
+
+;; --- external type signature sidecars ---------------------------------------
+;; An EDN file (JOLT_TYPE_SIGNATURES=path) can carry declarations for vars in
+;; another compilation unit:
+;;
+;;   {:version 1
+;;    :vars {"app.core/sq" {:arities {1 {:params [:double] :ret :double}}}
+;;           "app.core/dist2" {:arities {1 {:params ["app.core/->Point"]}}}}}
+;;
+;; A param is :double/:long (numeric hint, coerced at entry) or a record ctor
+;; key string (a declaration guarded by guard-declared-records, so a non-record
+;; argument takes the generic body); :ret is :double/:long (return coercion and
+;; a guarded call-site kind). Unsupported entries are ignored. The sidecar fills
+;; gaps only: a source hint on the same slot wins.
+(def ^:private signature-cache (atom nil))
+(defn- normalize-sig-type [t]
+  (cond (= t :double) :double (= t :long) :long (string? t) t :else nil))
+(defn parse-type-signatures
+  "Parse a sidecar EDN string into {\"ns/name\" {arity-count {:params [...] :ret ...}}}.
+  Throws on malformed EDN or a missing :vars map."
+  [s]
+  (let [m (try (clojure.edn/read-string s)
+               (catch :default e
+                 (throw (ex-info (str "type signature file is not valid EDN: " (ex-message e))
+                                 {:signatures-error true}))))]
+    (when-not (map? m)
+      (throw (ex-info "type signature file must be an EDN map with :vars" {:signatures-error true})))
+    (let [vars (get m :vars)]
+      (when-not (map? vars)
+        (throw (ex-info "type signature file is missing a :vars map" {:signatures-error true})))
+      (reduce (fn [out [k v]]
+                (let [fqn (cond (string? k) k (symbol? k) (str k) :else nil)
+                      arities (get v :arities)
+                      arities (if (map? arities) arities
+                                  (if (map? v) v {}))]
+                  (if (nil? fqn)
+                    out
+                    (assoc out fqn
+                           {:arities
+                            (reduce (fn [am [arity spec]]
+                                      (if (and (number? arity) (map? spec))
+                                        (let [ps (get spec :params)
+                                              ps (if (vector? ps)
+                                                   (mapv normalize-sig-type ps)
+                                                   nil)
+                                              ret0 (normalize-sig-type (get spec :ret))
+                                              ret (when (or (= ret0 :double) (= ret0 :long)) ret0)
+                                              entry (cond-> {}
+                                                      ps (assoc :params ps)
+                                                      ret (assoc :ret ret))]
+                                          (if (empty? entry) am (assoc am arity entry)))
+                                        am))
+                                    {} arities)}))))
+              {} vars))))
+(defn read-type-signature-file
+  "Read and parse a sidecar EDN file at PATH."
+  [path]
+  (parse-type-signatures (slurp path)))
+(defn- env-type-signatures []
+  (let [path (jolt.host/getenv "JOLT_TYPE_SIGNATURES")]
+    (if (or (nil? path) (= path "") (false? path))
+      {}
+      (let [c @signature-cache]
+        (if (and c (= path (get c :path)))
+          (get c :map)
+          (let [m (read-type-signature-file path)]
+            (reset! signature-cache {:path path :map m})
+            m))))))
+(defn set-type-signatures!
+  "Install an external signature map on UNIT (replaces any file/env sidecar)."
+  [unit m]
+  (reset! (:type-signatures unit) (or m {})))
+
+(defn- signature-record-type? [t]
+  (and (string? t) (not (nil? t))))
+(defn apply-type-signatures
+  "Apply UNIT's external signature sidecar to NODE: record param declarations
+  (:uphints, turned into guards by guard-declared-records), numeric param hints
+  (:nhints), numeric return hints (:ret-nhint), and :num-ret on matching var
+  refs so caller arithmetic gets the guarded return kind."
+  [node unit]
+  (let [sigs @(:type-signatures unit)]
+    (if (empty? sigs)
+      node
+      (let [walk-vars (fn walk [n]
+                        (let [n (map-ir-children walk n)]
+                          (if (= :var (get n :op))
+                            (let [k (str (get n :ns) "/" (get n :name))
+                                  ret (reduce (fn [r spec] (or r (get spec :ret))) nil
+                                              (vals (get (get sigs k) :arities)))]
+                              (if (and ret (nil? (get n :num-ret)))
+                                (assoc-ir n :num-ret ret)
+                                n))
+                            n)))
+            node (walk-vars node)]
+        (if (= :def (get node :op))
+          (let [fqn (str (get node :ns) "/" (get node :name))
+                arities (get (get sigs fqn) :arities)
+                init (get node :init)]
+            (if (and (map? arities) (= :fn (get init :op)))
+              (assoc node :init
+                     (assoc init :arities
+                            (mapv (fn [a]
+                                    (let [params (get a :params)
+                                          spec (when (nil? (get a :rest))
+                                                 (get arities (count params)))]
+                                      (if (nil? spec)
+                                        a
+                                        (let [ptypes (or (get spec :params) [])
+                                              nh0 (or (get a :nhints) [])
+                                              uph0 (or (get a :uphints) [])
+                                              ph0 (or (get a :phints) [])
+                                              have (into #{} (map (fn [p] (nth p 0)))
+                                                         (concat nh0 uph0 ph0))
+                                              step (reduce
+                                                     (fn [[nh uph] i]
+                                                       (if (>= i (count params))
+                                                         [nh uph]
+                                                         (let [p (nth params i)
+                                                               t (get ptypes i nil)
+                                                               have-name? (contains? have p)]
+                                                           (cond
+                                                             (or have-name? (nil? t)) [nh uph]
+                                                             (#{:double :long} t) [(conj nh [p t]) uph]
+                                                             (signature-record-type? t) [nh (conj uph [p t])]
+                                                             :else [nh uph]))))
+                                                     [nh0 uph0]
+                                                     (range (min (count params) (count ptypes))))
+                                              nh (nth step 0)
+                                              uph (nth step 1)
+                                              a1 (cond-> a
+                                                   (not= nh nh0) (assoc :nhints nh)
+                                                   (not= uph uph0) (assoc :uphints uph))
+                                              ret (get spec :ret)]
+                                          (if (and ret (nil? (get a1 :ret-nhint)))
+                                            (assoc a1 :ret-nhint ret)
+                                            a1)))))
+                                  (get init :arities))))
+              node))
+          node)))))
+
+;; --- emit an external sidecar from the last whole-program inference run ------
+(defn- signature-param-type [t shapes]
+  (cond
+    (= t :double) :double
+    (= t :long) :long
+    (and (map? t) (some? (get t :struct)) (not (nilable? t)) (some? (get t :type)))
+    (let [tag (get t :type)]
+      (reduce (fn [found k]
+                (if (and (nil? found) (= tag (get (get shapes k) :type))) k found))
+              nil (keys shapes)))
+    :else nil))
+(defn wp-signatures
+  "Build a sidecar map from the last whole-program inference run on UNIT.
+  Only concrete numeric/record param types and numeric return types are emitted;
+  empty entries are omitted."
+  [unit]
+  (let [last @(:wp-last unit)]
+    (if (nil? last)
+      {:version 1 :vars {}}
+      (let [sound? (:sound? last)
+            shapes (or (get @(:config unit) :record-shapes) {})
+            spec (if sound? (or (:spec last) {}) {})
+            ptypes (if sound? (or (:ptypes last) {}) {})
+            rets (reduce (fn [m e]
+                           (if (and e (some? (get e :owner)) (some? (get e :ret)))
+                             (assoc m (get e :owner) (get e :ret))
+                             m))
+                         {} (or (:memo last) []))
+            vars (reduce (fn [out k]
+                           (let [ps (get (get spec k) :params)
+                                 pts (get ptypes k)
+                                 pout (mapv (fn [i]
+                                              (signature-param-type (get pts i nil) shapes))
+                                            (range (count ps)))
+                                 ret (let [r (get rets k)]
+                                       (if (#{:double :long} r) r nil))
+                                 has-param? (reduce (fn [hit x] (or hit (some? x))) false pout)]
+                             (if (or has-param? (some? ret))
+                               (assoc out k
+                                      {:arities {(count ps)
+                                                 (cond-> {:params pout}
+                                                   ret (assoc :ret ret))}})
+                               out)))
+                         {} (keys spec))]
+        {:version 1 :vars vars}))))
+(defn wp-signatures-edn
+  "The wp-signatures map as an EDN string."
+  [unit]
+  (pr-str (wp-signatures unit)))
 
 (defn set-vtypes!
   "Install var VALUE types (a map \"ns/name\" -> type): fn vars are :truthy
