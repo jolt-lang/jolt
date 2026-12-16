@@ -1052,8 +1052,10 @@
   ;; the position beside it, as LispReader's SyntaxQuoteReader does: it tests
   ;; the metadata without :line/:column for emptiness and then emits the whole
   ;; map, so (meta `^:foo (a b)) is {:line .. :column .. :foo true}.
+  ;; An ~unquote's metadata is dropped, as LispReader drops it: `^long ~x is the
+  ;; value of x, which need not take metadata at all.
   (let* ((out (hc-sq-lower-bare ctx form gsmap))
-         (m (jolt-meta form))
+         (m (if (hc-head-is? form "unquote") jolt-nil (jolt-meta form)))
          (m (if (jolt-nil? m) m (jolt-dissoc m rdr-kw-file))))
     (if (or (jolt-nil? m)
             (zero? (jolt-count (jolt-dissoc m rdr-kw-line rdr-kw-column))))
@@ -1113,13 +1115,21 @@
      (apply jolt-list (hc-sym "__sqset")
             (map (lambda (it) (hc-sq-lower-part ctx it gsmap)) (seq->list (hc-set-items form)))))
     ((hc-map? form)
-     (apply jolt-list (hc-sym "__sqmap")
-            (let loop ((pairs (seq->list (hc-map-pairs form))) (acc '()))
-              (if (null? pairs) (reverse acc)
-                  (let ((p (seq->list (car pairs))))
-                    (loop (cdr pairs)
-                          (cons (hc-sq-lower ctx (cadr p) gsmap)
-                                (cons (hc-sq-lower ctx (car p) gsmap) acc))))))))
+     (let ((pairs (map (lambda (p) (seq->list p)) (seq->list (hc-map-pairs form)))))
+       (define (parts lower)
+         (let loop ((pairs pairs) (acc '()))
+           (if (null? pairs) (reverse acc)
+               (loop (cdr pairs)
+                     (cons (lower ctx (cadar pairs) gsmap)
+                           (cons (lower ctx (caar pairs) gsmap) acc))))))
+       ;; a ~@ among the keys and values splices its items in place, as in
+       ;; `{:a ~@xs}; the JVM applies hash-map to the concatenation for every map
+       (if (exists (lambda (p) (or (hc-head-is? (car p) "unquote-splicing")
+                                   (hc-head-is? (cadr p) "unquote-splicing")))
+                   pairs)
+           (jolt-list (jolt-symbol "clojure.core" "apply") (jolt-symbol "clojure.core" "hash-map")
+                      (apply jolt-list (hc-sym "__sqcat") (parts hc-sq-lower-part)))
+           (apply jolt-list (hc-sym "__sqmap") (parts hc-sq-lower)))))
     (else (jolt-list (hc-sym "quote") form))))            ; tagged (char/regex/...) etc.
 
 ;; a list/vector/set element: a ~@ splice passes through (its seq is spliced by

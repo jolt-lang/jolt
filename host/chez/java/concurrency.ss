@@ -2364,6 +2364,18 @@
           ((string? (car rest)) (list group #f (car rest)))           ; (name)
           (else (list group (if (jolt-nil? (car rest)) #f (car rest))
                       (if (pair? (cdr rest)) (str-arg (cadr rest)) #f))))))
+;; What Thread.run calls: the target, or #f without one. runnable->thunk and not
+;; the target itself, since Thread(Runnable) takes any Runnable on the JVM: a
+;; FutureTask or a reify is no procedure.
+(define (jthread-target st)
+  (let ((r (vector-ref st 0))) (and r (runnable->thunk r))))
+;; What a started thread calls: this.run(), so the run a (proxy [Thread] ...)
+;; declares, else Thread.run's own target.
+(define (jthread-body st)
+  (let ((p (vector-ref st jthread-proxy-slot)))
+    (if (and p (reify-method-ref p "run"))
+        (lambda () (record-method-dispatch p "run" jolt-nil))
+        (jthread-target st))))
 (for-each (lambda (nm)
             (register-class-ctor! nm
               (lambda args
@@ -2434,11 +2446,7 @@
               ;; exception handler; the thread still completes (isAlive/join
               ;; semantics unchanged). Reporting failures are swallowed.
               (guard (e (#t (jolt-thread-uncaught! self e "Exception in Thread body:\n")))
-                ;; runnable->thunk and not a bare jolt-invoke: Thread(Runnable)
-                ;; accepts any Runnable on the JVM, and a FutureTask is one (it is
-                ;; registered as such in the class graph). Invoking it directly
-                ;; hung — a FutureTask is a shim value, not a procedure.
-                (let ((th (vector-ref st 0))) (when th (jolt-invoke (runnable->thunk th)))))
+                (let ((body (jthread-body st))) (when body (jolt-invoke body))))
               (jolt-with-mutex (vector-ref st 2)
                  (jthread-finish! st (get-thread-id)))))))
               (let ((id (sa-thread-id-of t)))
@@ -2461,7 +2469,8 @@
                         (hashtable-set! thread-handles-by-id id self)))
                     (unless (vector-ref st 7) (vector-set! st 7 id)))))))
             jolt-nil)))
-        (cons "run" (lambda (self) (let ((th (vector-ref (jhost-state self) 0))) (when th (jolt-invoke th))) jolt-nil))
+        (cons "run" (lambda (self)
+          (let ((body (jthread-target (jhost-state self)))) (when body (jolt-invoke body))) jolt-nil))
         ;; join() and join(0) wait indefinitely; join(ms) waits at most ms and
         ;; returns whether or not the thread finished. The timeout used to be
         ;; discarded, which turned every bounded join into an unbounded one — a
@@ -6513,14 +6522,15 @@
 ;; rt.ss's jolt-exit-process is defined before this file loads
 (set-box! jolt-exit-shutdown-runner jolt-run-shutdown-hooks!)
 
-;; The Runnable a java.lang.Thread was constructed with, or #f (Thread() with no
-;; target is legal). A shutdown hook is registered AS a Thread — that is the JVM's
+;; What a java.lang.Thread runs (jthread-body), or #f (Thread() with no target is
+;; legal); TH may be a (proxy [Thread] ...). A shutdown hook is registered AS a Thread — that is the JVM's
 ;; API — and the runner invokes its body directly on the thread doing the
 ;; shutdown, rather than forking one thread per hook only to wait for it.
 (define (jolt-thread-body th)
-  (and (jhost? th)
-       (string=? (jhost-tag th) "user-thread")
-       (vector-ref (jhost-state th) 0)))
+  (let ((t (or (reify-delegate th) th)))
+    (and (jhost? t)
+         (string=? (jhost-tag t) "user-thread")
+         (jthread-body (jhost-state t)))))
 
 ;; Every exit runs the hooks first, then flushes — a hook that prints must reach
 ;; the console like any other output. Guarded: a hook that throws, or a broken

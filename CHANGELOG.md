@@ -451,6 +451,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `take!` or `put!` with a handler that is not `blockable?`, as upstream does.
   A native channel handed such a handler answers nil and registers nothing.
 
+- **`^hint ~x` in a syntax-quote template.** The unquote's metadata is dropped,
+  as Clojure's reader does. It was put on the value, so a macro writing
+  `` `(inc ^long ~x) `` threw `ClassCastException` when `x` was a number.
+
+- **`~@` inside a map template.** `` `{:a ~@v} `` and `` `{~@kv ~@more} ``
+  splice; they raised "~@ used outside of a list or vector".
+
+- **A `%` in the metadata of an empty map inside `#()`** is an argument; it was
+  an unresolved symbol.
+
+- **`(proxy [Thread] [] (run [] ...))` runs its `run` when started**, and as a
+  shutdown hook; nothing ran. `Thread.run` also accepts a target that is a
+  `Runnable` but not a fn (a `reify`, a `FutureTask`).
+
+- **UUID strings parse as `UUID/fromString` reads them.** `parse-uuid` and
+  `#uuid` accept short groups (`"1-2-3-4-5"`), and more than 36 characters is
+  refused; `UUID/fromString` returned a different UUID for a string with a
+  digit too many.
+
+- **`ProcessHandle` identity.** Two handles on one pid are `=`, hash alike and
+  compare 0, and `.destroy` on the current process's own handle throws
+  `IllegalStateException` instead of killing the program. `Process` has `info`
+  and `supportsNormalTermination`.
+
 - **Refs are `Comparable` and callable.** `compare`, `sort`, sorted collections
   and `.compareTo` order refs by creation; they threw
   `IllegalArgumentException`. A ref holding a fn can be called as one, which

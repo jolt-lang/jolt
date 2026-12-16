@@ -3044,6 +3044,17 @@
 (register-bean-getters! "java.lang.Throwable"
   '("getMessage" "getLocalizedMessage" "getCause" "getStackTrace" "getSuppressed"))
 (register-bean-getters! "clojure.lang.ExceptionInfo" '("getData"))
+;; ...and the other classes whose methods are a dispatch over the receiver.
+(register-bean-getters! "java.sql.SQLException" '("getNextException"))
+(register-bean-getters! "java.util.Date"
+  '("getTime" "getYear" "getMonth" "getDate" "getDay" "getHours" "getMinutes" "getSeconds"
+    "getTimezoneOffset"))
+(register-bean-getters! "java.sql.Timestamp" '("getNanos"))
+(register-bean-getters! "java.util.UUID" '("getMostSignificantBits" "getLeastSignificantBits"))
+(register-bean-getters! "java.io.File"
+  '("getPath" "getName" "getParent" "getParentFile" "getAbsolutePath" "getAbsoluteFile"
+    "getCanonicalPath" "getCanonicalFile"
+    "isAbsolute" "isDirectory" "isFile" "isHidden"))
 (for-each (lambda (row) (register-bean-getters! (car row) (map car (cdr row))))
           throwable-detail-accessors)
 (let-values (((keys vals) (hashtable-entries jvm-class-parents)))

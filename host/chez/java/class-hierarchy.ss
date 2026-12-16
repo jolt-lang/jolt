@@ -1052,7 +1052,7 @@
 (jch-register-supers! "java.lang.IllegalAccessException" '("java.lang.ReflectiveOperationException"))
 (jch-register-supers! "java.lang.CloneNotSupportedException" '("java.lang.Exception"))
 (jch-register-supers! "java.util.concurrent.CancellationException" '("java.lang.IllegalStateException"))
-(jch-register-supers! "java.sql.SQLException" '("java.lang.Exception"))
+(jch-register-supers! "java.sql.SQLException" '("java.lang.Exception" "java.lang.Iterable"))
 (jch-register-supers! "java.sql.BatchUpdateException" '("java.sql.SQLException"))
 ;; The rest of the java.sql.SQLException family JDBC drivers throw (next.jdbc
 ;; code catches these by name). Every one takes SQLException's

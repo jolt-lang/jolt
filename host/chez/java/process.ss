@@ -2839,6 +2839,8 @@
                              (proc-record-exit! self c) (->num c)))
                           (else (throw-jvm (quote IllegalThreadStateException) "process has not exited")))))))))
         (cons "toHandle" (lambda (self) (make-proc-handle (proc-p-pid self))))
+        (cons "info"     (lambda (self) (make-proc-info (proc-p-pid self))))
+        (cons "supportsNormalTermination" (lambda (self) (and proc-kill #t)))
         (cons "onExit"   (lambda (self) (make-proc-completable self)))
         (cons "toString"
               (lambda (self)
@@ -3436,7 +3438,11 @@
                           (and d (string-append "totalTime: Optional[" (jolt-str-render-one d) "]")))))
                 "]"))))))
 
+;; ProcessHandleImpl.destroyProcess refuses the caller's own process: a handle is
+;; not a way to exit, and the signal would skip the shutdown hooks' ordering.
 (define (proc-handle-destroy! pid sig)
+  (when (and proc-c-getpid (eqv? pid (proc-c-getpid)))
+    (throw-jvm (quote IllegalStateException) "destroy of current process not allowed"))
   (cond (proc-win? (proc-win-pid-terminate! pid))
         (proc-kill (proc-kill pid sig) #t)
         (else #t)))
@@ -3450,14 +3456,26 @@
         ;; binding and TerminateProcess is unconditional, which is exactly what
         ;; the JVM reports there.
         (cons "supportsNormalTermination" (lambda (self) (and proc-kill #t)))
-        (cons "equals"  (lambda (self o) (and (proc-handle? o) (eqv? (jhost-state self) (jhost-state o)))))
+        (cons "equals"  (lambda (self o) (and (proc-handle? o) (proc-handle=? self o))))
         (cons "hashCode" (lambda (self) (->num (jhost-state self))))
+        (cons "compareTo" (lambda (self o)
+          (unless (proc-handle? o) (jolt-compare-to-fail o "java.lang.ProcessHandleImpl"))
+          (proc-handle-compare self o)))
         ;; ProcessHandleImpl.toString is the pid and nothing else
         (cons "toString" (lambda (self) (number->string (jhost-state self))))
         (cons "descendants" (lambda (self)
           (apply jolt-vector (map make-proc-handle (proc-descendants (jhost-state self))))))
         (cons "parent" (lambda (self) (proc-handle-parent (jhost-state self))))
         (cons "info"   (lambda (self) (make-proc-info (jhost-state self))))))
+
+;; Two handles on one pid are the same handle: =, hash and compare go by it, as
+;; ProcessHandleImpl's equals, hashCode and compareTo do.
+(define (proc-handle=? a b) (eqv? (jhost-state a) (jhost-state b)))
+(define (proc-handle-compare a b)
+  (let ((x (jhost-state a)) (y (jhost-state b))) (cond ((< x y) -1) ((> x y) 1) (else 0))))
+(register-eq-arm! (lambda (a b) (and (proc-handle? a) (proc-handle? b))) proc-handle=?)
+(register-hash-arm! proc-handle? jhost-state)
+(register-compare-arm! (lambda (a b) (and (proc-handle? a) (proc-handle? b))) proc-handle-compare)
 
 ;; ...and the CLASS. Everything above has answered since #600, and
 ;; Process.toHandle builds one, but java.lang.ProcessHandle had a tag row
