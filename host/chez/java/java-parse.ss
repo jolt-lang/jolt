@@ -137,7 +137,6 @@
 ;; spelling for. #f on failure.
 (define (parse-double-str s)
   (java-double-parse (if (string? s) s (jolt-str-render-one s))))
-
 ;; Java quotes the trimmed string, including any suffix, and reports a second
 ;; point only while scanning the decimal significand.
 (define (parse-double-error-message s)

@@ -40,7 +40,7 @@
                      emit-devirt-call emit-fl-aget emit-fl-aset
                      emit-host-static-call emit-numeric emit-pic-call
                      emit-rec-type-check emit-record-ctor emit-seed-callable-invoke
-                     ifn-kind lookup-restore native-op node-inline-chain ordered-call emit-open-call defn-self-call host-call-order?
+                     ifn-kind lookup-restore native-op node-inline-chain ordered-call emit-open-call defn-self-call defn-linked-self-call host-call-order?
                      plain-call record-ctor-shape site-literal site-restore
                      sited-tail-call stdlib-var? struct-field-index kw-site-head]]
             [jolt.backend-scheme.literals :as literals :refer [emit-const]]
@@ -761,11 +761,14 @@
       ;; with a Scheme binding — apply it directly, no var lookup, no jolt-invoke.
       ;; Only fn-valued defs qualify; a non-fn invokable value (a map/set/keyword
       ;; held in a var) isn't a Scheme procedure, so it falls through to jolt-invoke
-      ;; below (which still uses the direct binding as the invoke target).
+      ;; below (which still uses the direct binding as the invoke target). A defn's
+      ;; call to itself is direct while the binding still holds the fn.
       (and (direct-linkable? (:ns fnode) (:name fnode))
            (direct-link-fn? (:ns fnode) (:name fnode))
            (direct-link-callable? (:ns fnode) (:name fnode) (count args)))
-      (order-args (fn [as] (emit-call tail? (dl-name (:ns fnode) (:name fnode)) as tl ich)))
+      (let [binding-nm (dl-name (:ns fnode) (:name fnode))]
+        (or (defn-linked-self-call c binding-nm args)
+            (order-args (fn [as] (emit-call tail? binding-nm as tl ich)))))
       :else
       ;; closed-world direct call to a seed var, or record ctor with matching
       ;; arity (make-jrecN), else late-bound dispatch via jolt-invoke.

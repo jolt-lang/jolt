@@ -12,7 +12,7 @@
             [jolt.op-registry :as op-registry]
             [jolt.backend-scheme.names :refer [chez-str-lit munge-name]]
             [jolt.backend-scheme.session :as session
-             :refer [*array-vecs* *self-wrap* *site-call* *trace-self* *trace-site* with-site akind-lit
+             :refer [*array-vecs* *self-wrap* *site-call* *trace-self* *trace-site* site-entry with-site akind-lit
                      clone-site? ctor-shapes direct-link? fresh-label marker-safe-fqn?
                      note-tail-call! seed-mint? target trace-frames? unsafe-prefix var-cache?]]
             [jolt.backend-scheme.hoist
@@ -112,13 +112,13 @@
 
 ;; The enclosing defn's *defn-self*, when FNODE is that defn's var and one of
 ;; its arities takes N args (a wrong count goes through the var, which raises
-;; the ArityException naming the fn). Marks it :used, so its :me is bound.
+;; the ArityException naming the fn), and no local in scope has its name (the
+;; analyzer's :shadowed), which the fn's own Scheme name would reach instead.
 (defn defn-self-of [fnode n]
   (let [ds session/*defn-self*]
-    (when (and ds (= :var (:op fnode)) (= (:ns fnode) (:ns ds)) (= (:name fnode) (:name ds))
+    (when (and ds (= :var (:op fnode)) (not (:shadowed fnode)) (= (:ns fnode) (:ns ds)) (= (:name fnode) (:name ds))
                (some (fn [a] (if (:rest a) (>= n (count (:params a))) (= n (count (:params a)))))
                      (:arities ds)))
-      (reset! (:used ds) true)
       ds)))
 
 ;; Build a call from operand strings, forcing left-to-right evaluation when
@@ -476,29 +476,51 @@
          " " (emit-call tail? invoker (cons vf ts) (:tl c) (:ich c)) "))")))
 
 ;; A defn's call to itself whose fn position is its var's cell PCELL (backend
-;; emit-jolt-invoke), or nil. Neither a spec fallback site nor a protocol site
+;; emit-jolt-invoke), or nil. The root is read first, as the JVM reads the var,
+;; then the arguments; while it is this fn the call is the direct self-call a
+;; named fn makes. Neither a spec fallback site nor a protocol site
 ;; is one. The var's root is read raw, as the JVM's getRawRoot for a var that
-;; is not dynamic; while it is the fn's :me the call is the direct self-call a
-;; named fn makes, and otherwise it goes through the root, after learning :me
-;; when the root is this fn or the stand-in or Tier-0 arity wrapper around it
-;; (rt.ss jolt-self-root?). An eq? test on a variable: ~5% on fib, where
-;; comparing the root with the procedure and then looking inside a wrapper on
-;; every call cost 3.5x.
+;; is not dynamic, and compared with the fn's :me, learned when the root is this
+;; fn or the stand-in or Tier-0 arity wrapper around it (rt.ss jolt-self-root?).
+;; An eq? test on a variable: ~5% on fib, where comparing the root with the
+;; procedure and then looking inside a wrapper on every call cost 3.5x.
 (defn defn-self-call [c pcell via pk _fsrc args callee]
   (when-let [ds (and pcell (not via) (not pk) (defn-self-of (:fnode c) (count args)))]
+    (reset! (:used ds) true) ; binds its :me
     (let [tail? (:tail? c)
-          self (:proc ds)
-          me (:me ds)
+          {:keys [proc me]} ds
           vr (fresh-label "_vr$")
           ts (mapv (fn [_] (fresh-label "_va$")) args)
           binds (apply str (map (fn [t a] (str " (" t " " a ")")) ts args))
           direct (emit-call tail? vr ts (:tl c) (:ich c))
           direct (if (or tail? (trace-frames?)) direct (str "(jolt-site-kept " direct ")"))]
       (str "(let* ((" vr " (jolt-var-root " pcell "))" binds ")"
-           " (if (eq? " vr " " me ") " (emit-call tail? self ts (:tl c) (:ich c))
-           " (begin (if (jolt-self-root? " vr " " self ") (set! " me " " vr "))"
+           " (if (eq? " vr " " me ") " (emit-call tail? proc ts (:tl c) (:ich c))
+           " (begin (if (jolt-self-root? " vr " " proc ") (set! " me " " vr "))"
            " (if (procedure? " vr ") " (with-site (:node c) direct)
            " " (emit-call tail? callee (cons vr ts) (:tl c) (:ich c)) "))))"))))
+
+;; The call in a direct-linked unit, through the var's jv$ BINDING, or nil. The
+;; def stores the fn itself there, so the fn is its own :me; a root write
+;; (alter-var-root, with-redefs) reaches the binding, and so the recursion.
+;; The other arm runs only once the root was written, so it keeps the trace slot
+;; for itself: as ordinary sites, its calls cost the fn the elided restore of its
+;; own self-calls (*self-wrap*) on every call. In a vfasl image the test needs
+;; chez-patches/0018: without it the fn is not eq? to its binding and every call
+;; takes the other arm.
+(defn defn-linked-self-call [c binding args]
+  (when-let [ds (defn-self-of (:fnode c) (count args))]
+    (let [{:keys [tail? tl ich]} c
+          ts (mapv (fn [_] (fresh-label "_va$")) args)
+          binds (str/join " " (map (fn [t a] (str "(" t " " a ")")) ts args))
+          other (cond
+                  (not (and (trace-frames?) (= :chez (target)))) (emit-call tail? binding ts tl ich)
+                  (not tail?) (str "(let* ((_sk$ " site-entry ") (_sr$ " (plain-call binding ts)
+                                   ")) (set-virtual-register! 2 _sk$) _sr$)")
+                  *trace-site* (sited-tail-call *trace-site* tl binding ts ich)
+                  :else (plain-call binding ts))]
+      (str "(let* (" binds ") (if (eq? " binding " " (:proc ds) ") "
+           (emit-call tail? (:proc ds) ts tl ich) " " other "))"))))
 
 ;; A record's positional constructor, inlined: the native per-arity ctor
 ;; (make-jrecN) applied to the descriptor (a per-site cell after warmup), no

@@ -909,15 +909,28 @@
       (lambda (path) #t)
       (let ((lits (make-hashtable string-hash string=?)))
         (for-each (lambda (s) (bld-string-literals! s lits)) app-strs)
-        (lambda (path)
-          (let ((row (hashtable-ref lazy-shim-index-tbl path #f)))
-            (or (not row)          ; a file the index does not know: keep it
-                (exists (lambda (n) (hashtable-ref lits n #f))
-                        (append (lazy-shim-row-field row 'classes)
-                                (map cadr (lazy-shim-row-field row 'statics))
-                                (lazy-shim-row-field row 'methods)
-                                ;; a var reference is emitted as its ns and name literals
-                                (map bld-var-key-name (lazy-shim-row-field row 'vars))))))))))
+        (let ((keep (make-hashtable string-hash string=?)))
+          (define (named? row)
+            (exists (lambda (n) (hashtable-ref lits n #f))
+                    (append (lazy-shim-row-field row 'classes)
+                            (map cadr (lazy-shim-row-field row 'statics))
+                            (lazy-shim-row-field row 'methods)
+                            ;; a var reference is emitted as its ns and name literals
+                            (map bld-var-key-name (lazy-shim-row-field row 'vars)))))
+          ;; a kept file's deps are kept with it: it names their definitions as it loads
+          (define (keep! path)
+            (unless (hashtable-ref keep path #f)
+              (hashtable-set! keep path #t)
+              (let ((row (hashtable-ref lazy-shim-index-tbl path #f)))
+                (when row (for-each keep! (lazy-shim-row-field row 'deps))))))
+          (vector-for-each
+            (lambda (path)
+              (when (named? (hashtable-ref lazy-shim-index-tbl path #f)) (keep! path)))
+            (hashtable-keys lazy-shim-index-tbl))
+          ;; a file the index does not know: keep it
+          (lambda (path)
+            (or (not (hashtable-ref lazy-shim-index-tbl path #f))
+                (hashtable-ref keep path #f)))))))
 (define (bld-var-key-name k)
   (let loop ((i 0))
     (cond ((= i (string-length k)) k)

@@ -9,7 +9,7 @@
             [jolt.ir :refer [reduce-ir-children]]
             [jolt.backend-scheme.session
              :refer [*array-vecs* *self-recs* *dbg-scope* *known-procs* *letrec-binders* *defn-self*
-                     *psite-owner* *qualifying-ns* *recur-target* *self-wrap* *sentinel-catches* *site-call* *tail?*
+                     *psite-owner* *qualifying-ns* *recur-target* *self-wrap* *sentinel-catches* *site-call* *tail?* site-entry
                      *trace-frame* *trace-self* *trace-site* *variadic-reg-suppressed?* akind-lit dbg-record
                      debug-locals? defer-fns? *top-level-node* *in-fn?* fresh-label seed-mint? target trace-frames?]]
             [jolt.backend-scheme.hoist :refer [*cache-cells* *const-pool* emit-with-cells-wrapping hoist-const hoist-const-per-site]]
@@ -246,27 +246,6 @@
                             (fn [i nm] [nm (str "(vector-set! " env " " (inc i) " " cleared ")")])
                             (:free-names node))))})))
 
-;; The site slot (vreg 2, rt.ss jolt-vreg-site) holds a tail site's BOXED pair,
-;; #&(fn . line), while the call that site made is the innermost erased frame,
-;; and the bare pair once that pair is only the nearest erased caller further
-;; out (rt.ss jolt-site-snapshot). A fn clause with sites reads the slot ONCE,
-;; at entry, and unboxes it there: from then on nothing the clause runs is the
-;; tail call the pair describes. Each non-tail site then costs one store after
-;; it returns, of that entry value, and a nested call in another call's
-;; arguments restores to the same value, so the order the operands run in does
-;; not matter.
-;;
-;; This replaced a save and restore of two slots at every site (#1645): with
-;; 20k sites in honeysql's suite Chez spent 40% longer compiling traced code
-;; than untraced, most of it there. Spelled in Chez primitives so a cached fasl
-;; compiles from text that needs nothing of the runtime (the AOT cache gate
-;; recompiles one with a bare Chez); small, since with inspector information
-;; on (jolt build's release mode) Chez keeps every lambda's expanded body as
-;; data, and a large inline restore made a 4,000-fn app's binary 32% bigger
-;; (#1423).
-(def ^:private site-entry
-  (str "(let ((_s$ (virtual-register 2)))"
-       " (if (box? _s$) (let ((_p$ (unbox _s$))) (set-virtual-register! 2 _p$) _p$) _s$))"))
 ;; One arity clause [params body]. Each clause that has a site reads the site
 ;; slot once at entry into _sw$, the value its sites restore (site-restore,
 ;; site-entry above); a nested fn's clauses read their own. A clause whose

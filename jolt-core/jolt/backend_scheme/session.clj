@@ -380,6 +380,27 @@
 ;; :self while only self-calls have (their restore is decided per fn, after the
 ;; body, see *self-wrap*).
 (def ^:dynamic *site-call* nil)
+;; The site slot (vreg 2, rt.ss jolt-vreg-site) holds a tail site's BOXED pair,
+;; #&(fn . line), while the call that site made is the innermost erased frame,
+;; and the bare pair once that pair is only the nearest erased caller further
+;; out (rt.ss jolt-site-snapshot). A fn clause with sites reads the slot ONCE,
+;; at entry, and unboxes it there: from then on nothing the clause runs is the
+;; tail call the pair describes. Each non-tail site then costs one store after
+;; it returns, of that entry value, and a nested call in another call's
+;; arguments restores to the same value, so the order the operands run in does
+;; not matter.
+;;
+;; This replaced a save and restore of two slots at every site (#1645): with
+;; 20k sites in honeysql's suite Chez spent 40% longer compiling traced code
+;; than untraced, most of it there. Spelled in Chez primitives so a cached fasl
+;; compiles from text that needs nothing of the runtime (the AOT cache gate
+;; recompiles one with a bare Chez); small, since with inspector information
+;; on (jolt build's release mode) Chez keeps every lambda's expanded body as
+;; data, and a large inline restore made a 4,000-fn app's binary 32% bigger
+;; (#1423).
+(def site-entry
+  (str "(let ((_s$ (virtual-register 2)))"
+       " (if (box? _s$) (let ((_p$ (unbox _s$))) (set-virtual-register! 2 _p$) _p$) _s$))"))
 ;; A tail call that may run a jolt fn disqualifies the enclosing fn.
 (defn note-tail-call! [tail?]
   (when (and tail? *self-wrap*) (reset! (:unsafe *self-wrap*) true)))

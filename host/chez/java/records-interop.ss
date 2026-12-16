@@ -1372,6 +1372,17 @@
                    (jolt-ex-info-record-error-offset-set! cur (vector jolt-nil 0 jolt-nil ex)))))
           (loop n)))))
 
+;; SQLException is Iterable: each exception of the next chain, followed by the
+;; causes under it.
+(define (sql-exception-throwables obj)
+  (let loop ((e obj) (acc '()))
+    (if (jolt-nil? e)
+        (reverse acc)
+        (loop (sql-exception-next e)
+              (let causes ((c (throwable-cause e)) (acc (cons e acc)))
+                (if (jolt-nil? c) acc (causes (throwable-cause c) (cons c acc))))))))
+(register-seq-arm-last! sql-exception? (lambda (x) (list->cseq (sql-exception-throwables x))))
+
 (define (throwable-method obj name args)
   (cond
     ((or (string=? name "getMessage") (string=? name "getLocalizedMessage"))

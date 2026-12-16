@@ -293,6 +293,24 @@
   (ok= (vec (take 2 (frame-names e)))
        ["stack_trace_test$osr_spinner" "stack_trace_test$osr_caller"]
        "a loop compiled while it runs keeps its fn's frame"))
+;; A fn that gets hot is compiled again from its kept source; the line of its
+;; frame is still the file's, whether it runs interpreted or compiled.
+(defn- hot-thrower [x]
+  (if (neg? x) (throw (ex-info "neg" {})) x))
+(defn- hot-caller [x]
+  (let [y (inc x)]
+    (vector
+      y
+      (hot-thrower x))))
+(let [line (fn [] (try (hot-caller -1)
+                       (catch Exception e
+                         (some (fn [^StackTraceElement f]
+                                 (when (re-find #"hot_caller" (.getClassName f)) (.getLineNumber f)))
+                               (.getStackTrace e)))))
+      cold (line)]
+  (dotimes [i 3000] (hot-caller i))
+  (ok= (- cold (:line (meta #'hot-caller))) 4 "a cold fn's frame line")
+  (ok= (line) cold "a tiered-up fn's frame keeps its line"))
 ;; ...and when the tail call is to a protocol method: the site names the
 ;; protocol fn, the live frame is the impl's, from each way an impl is made.
 (defprotocol OsP (os-m [this x]) (os-m2 [this] [this x]))

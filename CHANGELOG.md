@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.35] - 2026-12-16
+
+`jolt script` is new: it compiles code as it is first run, so a short program
+that loads a lot starts several times faster. `ProcessHandle`, `HexFormat`,
+`Cleaner`, `PriorityBlockingQueue` and `ThreadLocalRandom` are new too. A name,
+a hint or a literal that the JVM refuses is more often refused here. A
+`^double` record field now throws when given nil or a non-number, where it
+stored the value.
+
 ### Added
 
 - **`jolt script` and the on-demand analyzer.** `jolt script FILE` (or `-m
@@ -171,31 +180,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Gambit, before the generic numeric path. A loop of fixnum compares is 20%
   faster, doubles 43%, `(fib 30)` 8%; ratio and bigint compares pay for the
   extra type tests, 5% and 3% slower.
+
 - **Source loads read the compiler's dynamic vars through their cells.**
   `*unchecked-math*`, `*allow-unresolved-vars*`, `*compiler-options*`,
   `*assert*`, `*ns*` and `jolt.host/*invoke-rewrite*` were looked up by name
   for every node the analyzer and Tier-0 handled. Loading 2000 small `defn`s
   is about 4% faster, cache-off library loads 2-3%.
+
 - **The analyzer resolves a call's head once.** It asked about the same
   symbol up to five times in a row, each a walk of the namespace, refer and
   clojure.core tables by `"ns/name"` string, and `var-private?` interned
   `:private` on every call. With the change above, source loads are 7-9%
   faster than 0.8.34.
+
 - **A refer or a `remove-ns` no longer stops other namespaces' functions from
   tiering up.** What a name means is tracked per namespace, so changing it in
   one namespace leaves every other namespace's Tier-0 code eligible to compile.
+
 - **Loading checks and packs each form for less.** The success-type check no
   longer builds an `"ns/name"` key per call node for tables a load leaves
   empty, `get` on a keyword or a number answers nil without walking the
   registered lookup arms, Tier-0 takes its packing locks once per form instead
   of per node, and whether an `eval` compiles in place is worked out only
   when a form has one.
+
 - **The analyzer does less per form.** A macro's arguments are walked for
   reader shapes and their names resolved once per top-level form instead of
   at every expansion level; a top-level fn skips the free-local walk; a new
   local rebuilds only the env tables that knew its name; and a fn body with
   no `recur` skips the tail-position check. Source loads are 15-19% faster
   than 0.8.34 in all.
+
 - **Records and types with more than 8 fields keep their fields inline.** A
   `defrecord` or `deftype` wider than 8 fields used to spill its fields into a
   separate vector, so construction cost two allocations and a rest-list and
@@ -416,7 +431,76 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   compiled with tracing on (the default when running from source) paid a call
   for one register store. It is now syntax that expands to the store.
 
+- **A fiber's socket waits make fewer system calls** (#2209). The poller
+  registers each direction of a descriptor with the kernel once,
+  edge-triggered, instead of before every wait, and each descriptor has its
+  own lock. A minimal keep-alive server with 100 connections answers 25%
+  more requests on 4 carriers and 74% more on 10 from the first change
+  alone. `JOLT_IO_POLLER=oneshot` restores the old behaviour.
+
+- **`jolt` starts about 20 ms sooner when nothing needs compiling** (#2196).
+  The compiler's back half, `clojure.pprint`, `clojure.repl`, `clojure.main`
+  and some host files load on first use. `jolt -e 1` went from 156 ms to
+  137 ms. A run that does compile pays about 11 ms for the load. Apps built
+  with `jolt build` are unchanged.
+
+- **Faster conversions between arrays, vectors and argument lists.** `vec` on
+  an object array is about 3.7x faster, `LazilyPersistentVector/createOwning`
+  3.8x, `to-array` on a vector 1.7x, and `apply` with a two-element object
+  array about 2x. `=` on two lazy seqs is about 2x faster, and `next` on a
+  vector no longer allocates a cell for the first element.
+
+- **One-argument `.valAt` on a map hits the call-site cache.** A Meander
+  matcher that makes 16 such lookups per four events runs about 5x faster.
+
 ### Fixed
+
+- **Metadata on a fn literal or a `reify` form is on the object.**
+  `(meta ^{:a 1} (fn [x] x))`, `(meta ^:b #(inc %))` and
+  `(meta ^{:a 1} (reify Object))` were nil. Malli dispatches
+  `print-method` on it, so its schemas print as data again. (#2338)
+
+- **A string of `-0` parses as `-0.0`.** `(Double/parseDouble "-0")`,
+  `parse-double` and `Float/parseFloat` answered `0.0`. The messages for an
+  empty string, a second point and surrounding blanks are Java's.
+
+- **In a built binary a fn is identical to its own reference to itself.**
+  `(def g (fn self [x] (if x self 1)))` gave `(identical? g (g true))` false
+  under `jolt build`, so a map or set keyed by `g` missed it. Chez's vfasl
+  writer copied the closure twice. `jolt run` and `--no-vfasl` were right.
+
+- **core.async `poll!` and `offer!` take a port of your own.** On a reified
+  `ReadPort` or `WritePort` they threw `ClassCastException`; they now call its
+  `take!` or `put!` with a handler that is not `blockable?`, as upstream does.
+  A native channel handed such a handler answers nil and registers nothing.
+
+- **`^hint ~x` in a syntax-quote template.** The unquote's metadata is dropped,
+  as Clojure's reader does. It was put on the value, so a macro writing
+  `` `(inc ^long ~x) `` threw `ClassCastException` when `x` was a number.
+
+- **`~@` inside a map template.** `` `{:a ~@v} `` and `` `{~@kv ~@more} ``
+  splice; they raised "~@ used outside of a list or vector".
+
+- **A `%` in the metadata of an empty map inside `#()`** is an argument; it was
+  an unresolved symbol.
+
+- **`(proxy [Thread] [] (run [] ...))` runs its `run` when started**, and as a
+  shutdown hook; nothing ran. `Thread.run` also accepts a target that is a
+  `Runnable` but not a fn (a `reify`, a `FutureTask`).
+
+- **UUID strings parse as `UUID/fromString` reads them.** `parse-uuid` and
+  `#uuid` accept short groups (`"1-2-3-4-5"`), and more than 36 characters is
+  refused; `UUID/fromString` returned a different UUID for a string with a
+  digit too many.
+
+- **`ProcessHandle` identity.** Two handles on one pid are `=`, hash alike and
+  compare 0, and `.destroy` on the current process's own handle throws
+  `IllegalStateException` instead of killing the program. `Process` has `info`
+  and `supportsNormalTermination`.
+
+- **A damaged dependency list in the AOT cache no longer fails every run.** One
+  naming a path that cannot be read gave `Invalid file path` until the cache
+  was deleted. The namespace recompiles instead.
 
 - **Refs are `Comparable` and callable.** `compare`, `sort`, sorted collections
   and `.compareTo` order refs by creation; they threw
@@ -605,6 +689,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   test. Two pollers could also get the same reference, or a reference could
   be lost. A queue now holds a lock while it takes entries out, so each
   reference comes off the queue exactly once.
+
 - **`alter-meta!` keeps every update when several threads change one
   reference's metadata.** It read the metadata, applied the function and wrote
   the result without holding anything across the three, so two threads could
@@ -616,6 +701,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `.bindRoot`, which rewrite the same map. A process that hasn't started a
   second thread doesn't take the monitor. `.alterMeta` and `.resetMeta` can
   also be called directly on those five; they threw "No matching method".
+
 - **Doubles sort by `Double.compare` wherever Java's natural order applies.**
   `java.util.Arrays/sort` over a `double[]` or `float[]`, `Collections/sort`,
   `.sort`, `Collections/max` and `min`, a `TreeMap` and a `PriorityQueue`
@@ -624,6 +710,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with any other. NaN now sorts last and -0.0 before 0.0. `Arrays/sort` also
   takes a nil comparator as natural order, where it threw, and a nil element
   among others is a `NullPointerException`, as on the JVM.
+
 - **A `java.sql.Date` is compared as the `java.util.Date` it is.** It can be
   either side of `compare`, `.before`, `.after`, `.compareTo` and `.equals`,
   and has `.getYear`, `.getMonth`, `.getDate`, `.getDay` and
@@ -689,6 +776,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   printed classpath cut each root in two, and `-Scp "$(jolt -Spath)"` ran
   against `C` and the rest of each path. Both now use the platform's path
   separator, `;` on Windows and `:` elsewhere, as the clj CLI does.
+
 - **A `:jolt/native` path starting with `@executable_path/`, `@loader_path/`
   or `@rpath/` reaches dyld as written.** A candidate with a `/` in it is
   joined to the declaring project's directory unless it is rooted, and these
@@ -699,6 +787,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the relative path happened to work. These three prefixes are now left alone,
   like a rooted path, and `jolt build` doesn't look for one on disk to decide
   whether a dependency's `:build` task has to run.
+
 - **`extend-protocol` and `extend-type` extend the record a bare name means,
   not a host class with the same simple name.** A namespace that defines or
   imports its own `Pattern`, `Date` or `Matcher` and extends a protocol to it
@@ -707,6 +796,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the host value answered. The extending namespace's own types and imports
   are now read first, as on the JVM. An import of the host class still names
   the host class.
+
 - **A refer that takes a name over warns, and code compiled before it keeps
   the old var.** `(refer 'clojure.string :only '[replace])`, a `use`, or an
   `ns` that `:refer`s a clojure.core name now prints the JVM's `WARNING: …
@@ -715,12 +805,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the new var when Tier-0 recompiles it hot. The same holds across `remove-ns`.
   A `refer-clojure` that runs after a `:require` maps clojure.core's names
   back over the referred ones, as on the JVM.
+
 - **A `^long` or `^double` param no longer breaks a loop that Tier-0 moves to
   compiled code.** When the param's last use was the loop's init, as in
   `(defn f [^long start] (loop [i start] ...))`, the move cast the param's
   cleared frame slot with `(long start)` and threw `ClassCastException` once
   the loop got hot. That happened at the same call every run, a few hundred
   calls in. The move now re-hints only the outer locals the loop names.
+
 - **Syntax-quote reads names as the JVM does (#2237).** A name with a `.`
   past its first character stays as written, so `` `foo.bar `` isn't
   qualified to the current namespace and `` `s/String. `` keeps its alias. A
@@ -733,17 +825,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`:refer :all` and `use` copy the target's public vars when they run.**
   A var the target namespace defines afterwards is no longer referred, as on
   the JVM.
+
 - **`apply` hands a variadic fn the argument seq itself as its rest.** As
   `RestFn.applyTo` does on the JVM, `(apply (fn [& r] r) s)` answers `s`, and
   `(apply f [1 2 3])` gives `f` the vector's `ChunkedSeq`, which is `counted?`.
   The rest used to be rebuilt as a `Cons` cell in front of the remainder.
 
-- **Two fibers reading one socket could hang at EOF.** With the persistent
-  edge-triggered poller, a fiber whose read answered EAGAIN just before the
-  last edge arrived could park after that edge had already woken the other
-  reader, and nothing would wake it again. The poller now counts each fd's
-  edges and remembers the count each fiber last saw, so a wait that missed an
-  edge retries instead of parking.
 - **`ProcessHandle.descendants` lists processes on Windows.** It answered
   none there. It now reads parents from a Toolhelp snapshot and, as the JVM
   does, skips a process that started before its listed parent, whose pid was
@@ -757,8 +844,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   class and trace frames; a self-call reads the var's root and, while it still
   holds this fn, calls it directly, so recursion costs about 10% (fib 30:
   6.8 ms before, 7.7 ms now). A `^:dynamic` defn's self-call reads the var
-  as any call does, so it sees a `binding`. Direct-linked builds are
-  unchanged.
+  as any call does, so it sees a `binding`. A direct-linked build does the
+  same through the var's binding.
 
 - **`SQLException` chains.** `setNextException` appends at the end of the
   chain and `getNextException` reads it back, as on the JDK. `getNextException`
@@ -1013,6 +1100,59 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `#inst "2020-02-30"` does, instead of rolling the date into March. A `def`
   that `eval` compiles under a rebound `*file*` while a file loads takes its
   `:file` from the binding.
+
+- **`jolt watch FILE` runs the script again when it changes.** It ran the file
+  once and never picked up an edit. A run that throws is reported and the
+  watch goes on, and a script that is still running is not started a second
+  time.
+
+- **`^:jolt.reload/keep` works under `jolt watch`.** A namespace that is
+  reloaded without being unloaded evaluated its kept defs again and lost their
+  values.
+
+- **An `eval`, or a function that gets hot, in the middle of a compile gets its
+  own compile state** (#2193). It inherited the outer form's, and could fail
+  with `_kc$2 is not bound`.
+
+- **`clojure.edn` hands a dotted tag to `:readers` and `:default`** (#2246).
+  It tried to construct a record of that name.
+
+- **`Thread/currentThread` in a started `Thread` proxy answers the proxy**, so
+  overrides such as `interrupt` are called. The keys of `getAllStackTraces`
+  are the proxies too.
+
+- **Rewriting a zip through the zip filesystem keeps an entry's compression
+  level bits.** The data was never affected.
+
+- **`println` no longer hangs the browser REPL.** In a Gambit build without
+  regex, every def holding a regex literal failed to load, the pretty writer
+  among them. The bundle is also about half the size.
+
+- **A BigDecimal is a Number to a primitive hint.** `((fn [^double x] x) 1.5M)`,
+  a `^double` return and, in a built program, `(* 2.0 (+ 3 x))` with a
+  BigDecimal `x` threw `ClassCastException`. They take its `doubleValue`, and a
+  `^long` return takes the `longValue` of one past the long range.
+
+- **A `^double` record field holds only doubles.** A constructor, `map->R`,
+  `assoc` and `set!` stored nil or any other value as it was, and a built
+  program then read it as a double: `(+ 1.0 (:x r))` answered 1.0 for a nil
+  field and could crash for a character. They now throw `NullPointerException`
+  or `ClassCastException` as on the JVM, also when `map->R` is given no value
+  for the field, and store a BigDecimal as its double value.
+
+- **Division by zero follows the JVM's overload through nested arithmetic.**
+  `(/ 1 (* 1.0 x))` with a zero `x` is `##Inf`, since the product is a primitive
+  double; it threw. In a built program `(/ 3 (:x r))` over a `^double` field
+  holding 0.0 answered `##Inf` where the JVM, and `jolt run`, throw.
+
+- **`<=` and `>=` of a NaN and a BigDecimal or Float are false.** They were
+  true.
+
+- **`quot`, `rem` and `mod` by zero throw `ArithmeticException` for any
+  dividend.** `(quot nil 0)` threw `NullPointerException`.
+
+- **`subvec` with a nil index throws `NullPointerException`, and with a
+  non-number `ClassCastException`.** Both were `IllegalArgumentException`.
 
 ## [0.8.34] - 2026-12-06
 

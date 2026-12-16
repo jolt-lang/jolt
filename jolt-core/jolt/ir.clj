@@ -263,6 +263,8 @@
 ;;   :div-boxed              holds in a box / arithmetic with no primitive operand
 ;;                           / a (/ a b) of two such, which raises on a zero
 ;;                           divisor (jolt.passes.numeric).
+;;   :dbl-widened            a literal or :coerce operand a pass made a double
+;;                           beside one; the JVM holds no primitive double there.
 ;;   :num-ret-guard          :double/:float on an :invoke typed from its var's
 ;;                           :num-ret: the back end checks what the call answered.
 ;;   :phints :nhints         per-arity ^Record / ^double param hints (analyzer).

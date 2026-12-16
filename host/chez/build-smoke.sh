@@ -1475,6 +1475,19 @@ if [ "$got_nb_bin" != "$nbwant" ]; then
   echo "  FAIL: negative bignum constants in a built binary — want \`$nbwant\`, got \`$got_nb_bin\`"; exit 1
 fi
 
+# A fn's reference to itself is the fn: the vfasl writer gave it a copy, so a
+# built binary missed a map keyed by the fn (chez-patches/0018).
+scapp="$root/test/chez/self-closure-app"
+scwant="true :hit 6765 21"
+scout="$(dirname "$out")/self-closure-bin"
+if ! JOLT_PWD="$scapp" "$jolt" build -m scapp.main -o "$scout" >/dev/null 2>&1; then
+  echo "  FAIL: jolt build of the self-closure app exited non-zero"; exit 1
+fi
+got_sc_bin="$(cd / && "$scout" 2>&1 | tail -1)"
+if [ "$got_sc_bin" != "$scwant" ]; then
+  echo "  FAIL: a fn's identity in a built binary — want \`$scwant\`, got \`$got_sc_bin\`"; exit 1
+fi
+
 # -main is user code after the load, so both the CLI's `run -m` and a built
 # binary's launcher run it under clojure.main's compiler-flag frame: a set! in
 # -main is legal and reads back. Before the fix both threw "Can't
@@ -2410,6 +2423,21 @@ if [ "$got_ls" != "$want_ls" ]; then
   echo "--- got ----"; echo "$got_ls"
   exit 1
 fi
+# A shim the source names brings the shims it depends on, named or not:
+# PriorityBlockingQueue's is written over jutil-concurrent.ss.
+mkdir -p "$ls_d/src/lsdep"
+cat > "$ls_d/src/lsdep/core.clj" <<'LS_EOF'
+(ns lsdep.core)
+(defn -main [& _]
+  (println (.take (doto (java.util.concurrent.PriorityBlockingQueue.) (.add 2) (.add 1)))))
+LS_EOF
+if ! JOLT_PWD="$ls_d" "$jolt" build -m lsdep.core -o "$ls_d/depbin" >"$ls_d/build.log" 2>&1; then
+  echo "  FAIL: lazy-shim deps app build"; tail -5 "$ls_d/build.log"; exit 1
+fi
+got_ls="$("$ls_d/depbin" 2>&1)"
+if [ "$got_ls" != "1" ]; then
+  echo "  FAIL: a linked host shim without the shim it depends on (got: $got_ls)"; exit 1
+fi
 rm -rf "$ls_d"
 
-echo "build smoke: passed (release + optimized + direct-link + tree-shake + compiler+core shake + data-reader + no-main + optional-native + deps-opt + cljc-cond + jolt-ext + vendored-fs + petite-only-fs + vendored-process + petite-only-process + ffi-clj-layer + petite-only-ffi + declare-only-var + install-owned-order + split-provider-order + embedded-value + sdeps-before-build + source-mode-driver + build-error-location + type-check + compile-error-position + scan-alias-set + as-alias + flat-split + runtime-cache + unit-cache + boot-modes + compiler-verdict + gzip-round-trip + signable + include + dep-resources + emitted-head-defs + lazy-shim-absent)"
+echo "build smoke: passed (release + optimized + direct-link + tree-shake + compiler+core shake + data-reader + no-main + optional-native + deps-opt + cljc-cond + jolt-ext + vendored-fs + petite-only-fs + vendored-process + petite-only-process + ffi-clj-layer + petite-only-ffi + declare-only-var + install-owned-order + split-provider-order + embedded-value + sdeps-before-build + source-mode-driver + build-error-location + type-check + compile-error-position + scan-alias-set + as-alias + flat-split + runtime-cache + unit-cache + boot-modes + compiler-verdict + gzip-round-trip + signable + include + dep-resources + emitted-head-defs + lazy-shim-absent + lazy-shim-deps)"
