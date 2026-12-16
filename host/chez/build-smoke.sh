@@ -1475,6 +1475,19 @@ if [ "$got_nb_bin" != "$nbwant" ]; then
   echo "  FAIL: negative bignum constants in a built binary — want \`$nbwant\`, got \`$got_nb_bin\`"; exit 1
 fi
 
+# A fn's reference to itself is the fn: the vfasl writer gave it a copy, so a
+# built binary missed a map keyed by the fn (chez-patches/0018).
+scapp="$root/test/chez/self-closure-app"
+scwant="true :hit 6765 21"
+scout="$(dirname "$out")/self-closure-bin"
+if ! JOLT_PWD="$scapp" "$jolt" build -m scapp.main -o "$scout" >/dev/null 2>&1; then
+  echo "  FAIL: jolt build of the self-closure app exited non-zero"; exit 1
+fi
+got_sc_bin="$(cd / && "$scout" 2>&1 | tail -1)"
+if [ "$got_sc_bin" != "$scwant" ]; then
+  echo "  FAIL: a fn's identity in a built binary — want \`$scwant\`, got \`$got_sc_bin\`"; exit 1
+fi
+
 # -main is user code after the load, so both the CLI's `run -m` and a built
 # binary's launcher run it under clojure.main's compiler-flag frame: a set! in
 # -main is legal and reads back. Before the fix both threw "Can't

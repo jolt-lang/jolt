@@ -446,6 +446,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **In a built binary a fn is identical to its own reference to itself.**
+  `(def g (fn self [x] (if x self 1)))` gave `(identical? g (g true))` false
+  under `jolt build`, so a map or set keyed by `g` missed it. Chez's vfasl
+  writer copied the closure twice. `jolt run` and `--no-vfasl` were right.
+
 - **core.async `poll!` and `offer!` take a port of your own.** On a reified
   `ReadPort` or `WritePort` they threw `ClassCastException`; they now call its
   `take!` or `put!` with a handler that is not `blockable?`, as upstream does.
