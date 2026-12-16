@@ -536,6 +536,30 @@
 ;; reading the field back as :double sound for fl-ops).
 (define chez-record-dbl-tbl (make-hashtable string-hash string=?))
 (define (chez-double-tag? t) (and (string? t) (string=? t "double")))
+;; type-tag "ns.Name" -> a list of (field-name prim method?), one per field
+;; declared with a primitive hint. On the JVM such a field is a primitive field,
+;; so the compiler types a read of it that primitive. method? says the type also
+;; declares a no-arg method of that name, which is what (.f x) then calls;
+;; (.-f x) still reads the field.
+(define chez-record-prims-tbl (make-hashtable string-hash string=?))
+(define (chez-prim-tag? t)
+  (and (string? t)
+       (member t '("double" "long" "float" "int" "short" "byte" "char" "boolean"))
+       #t))
+;; field-name -> the primitives any type has declared a field of that name with:
+;; the on-demand compiler asks it of a read whose receiver it has not typed.
+(define chez-prim-field-names-tbl (make-hashtable string-hash string=?))
+(define (chez-prim-field-name-prims nm)
+  (jolt-with-mutex rec-tbl-mu (hashtable-ref chez-prim-field-names-tbl nm '())))
+;; The primitive type of CLS's field as MEMBER ("f", or "-f" as (.-f x) spells
+;; it) reads it, or #f: not such a field, or a method answers the read.
+(define (chez-field-read-prim cls member)
+  (let* ((dash? (and (fx>? (string-length member) 1) (char=? (string-ref member 0) #\-)))
+         (nm (if dash? (substring member 1 (string-length member)) member))
+         (e (assoc nm (jolt-with-mutex rec-tbl-mu (hashtable-ref chez-record-prims-tbl cls '())))))
+    (and e
+         (or dash? (not (caddr e)))
+         (cadr e))))
 ;; The ^double field coercion, as one procedure. A NUMBER is widened to a flonum
 ;; (JVM primitive-field parity, and what makes reading the field back as :double
 ;; sound for the fl-ops); anything else passes through unchanged, which is the
@@ -595,8 +619,23 @@
     (set! chez-record-shapes-memo #f)
     (set! chez-protocol-methods-memo #f)))
 
-(define (register-record-shape! ctor-key field-kws field-tags type-tag)
+(define (chez-field-prims field-kws field-tags methods)
+  (let loop ((ks field-kws) (ts field-tags))
+    (cond ((or (null? ks) (null? ts)) '())
+          ((chez-prim-tag? (car ts))
+           (let ((nm (keyword-t-name (car ks))))
+             (cons (list nm (car ts) (and (member nm methods) #t))
+                   (loop (cdr ks) (cdr ts)))))
+          (else (loop (cdr ks) (cdr ts))))))
+(define (register-record-shape! ctor-key field-kws field-tags type-tag . methods)
   (jolt-with-mutex rec-tbl-mu
+    (let ((prims (chez-field-prims field-kws field-tags (if (pair? methods) (car methods) '()))))
+      (hashtable-set! chez-record-prims-tbl type-tag prims)
+      (for-each (lambda (e)
+                  (let ((seen (hashtable-ref chez-prim-field-names-tbl (car e) '())))
+                    (unless (member (cadr e) seen)
+                      (hashtable-set! chez-prim-field-names-tbl (car e) (cons (cadr e) seen)))))
+                prims))
     (hashtable-set! chez-record-shapes-tbl ctor-key
                     (vector field-kws field-tags type-tag))
     (hashtable-set! chez-record-fields-tbl type-tag field-kws)

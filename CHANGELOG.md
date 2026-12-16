@@ -461,6 +461,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   divided as a primitive: `(if (double? x) (/ x 0) ...)` answered `##Inf`. It
   throws `ArithmeticException`, as the JVM's `divide(Object, Object)` does.
 
+- **A read of a deftype's or defrecord's primitive field is that primitive.**
+  With `(defrecord R [^double x])` and a receiver known to be an `R`,
+  `(/ (.x r) 0)` threw `Divide by zero`. It answers `##Inf`, as on the JVM, and
+  so do `.-x`, `(. r x)` and a method's read of its own mutable field. `quot`
+  and `rem` by zero of a `^long` field, or of any method answering a primitive
+  integer, say `/ by zero`. Hinting a local over such a read follows the rule
+  for primitive initializers: `(let [^String s (.x r)] ...)` is refused.
+
 - **`toArray(T[])` checks what it stores**: an element the array's class cannot
   hold is an `ArrayStoreException`, and `LinkedBlockingQueue`,
   `ArrayBlockingQueue` and an executor's queue answer an array of the argument's

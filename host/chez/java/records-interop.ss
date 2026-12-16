@@ -996,6 +996,26 @@
   (let ((m (method-sig-pick cls method (jolt-truthy? static?) arg-classes)))
     (if (and (vector? m) (vector-ref m 3)) (vector-ref m 3) jolt-nil)))
 (def-var! "jolt.host" "method-return-class" method-return-class)
+;; The public no-arg methods every class has, and those a defrecord's has besides,
+;; whether or not the signature table lists them.
+(define object-nullary-methods '("getClass" "hashCode" "notify" "notifyAll" "toString" "wait"))
+(define record-nullary-methods
+  '("clear" "count" "empty" "entrySet" "hasheq" "isEmpty" "iterator" "keySet" "meta"
+    "seq" "size" "spliterator" "values"))
+(define (class-nullary-method? cls nm)
+  (or (and (member nm object-nullary-methods) #t)
+      (and (hashtable-ref chez-record-type-tbl cls #f) (member nm record-nullary-methods) #t)
+      (method-sig-registered? cls nm #f 0)))
+;; The primitive a (.f x) or (.-f x) read of a deftype's or defrecord's own field
+;; is typed as, or nil. A no-arg method the class has wins over the field in (.f x),
+;; one it inherits (java.util.Map.size) included.
+(define (field-read-prim cls member)
+  (let* ((cls (or (hc-deftype-dotted-tag cls) cls)) ; my_ns.T, as the JVM spells it
+         (p (chez-field-read-prim cls member)))
+    (if (and p (or (char=? (string-ref member 0) #\-)
+                   (not (class-nullary-method? cls member))))
+        p jolt-nil)))
+(def-var! "jolt.host" "field-read-prim" field-read-prim)
 
 ;; Comparable.compareTo on a number: -1/0/1, a double by Double.compare (NaN
 ;; above everything, -0.0 below 0.0). Long, Double and Float compare only to

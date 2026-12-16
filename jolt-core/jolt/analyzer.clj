@@ -52,7 +52,7 @@
                                          init-proves-hint add-hint tag->nkind ahint-of
                                          sym-tag-class init-jclass add-jclass
                                          binding-jlocal add-jlocal loop-body note-recur! *jmemo* jmemo
-                                         host-call-arg-casts host-call-entry static-invoke host-call-target-class stamp-prim-ret
+                                         host-call-arg-casts host-call-entry field-read-member static-invoke host-call-target-class stamp-prim-ret
                                          with-ret-nhint with-def-ret-nhint site-reenv with-local-info drop-shadowed with-param-kinds
                                          fi-tag-class fi-adapt-form
                                          parse-params strip-arglist-meta arglist-ret-nkind arglist-type-method? arglist-meta
@@ -1081,7 +1081,8 @@
       (invoke (var-ref "jolt.host" entry) (into [target] args))
       ;; a receiver of a known class resolves the method, and its primitive
       ;; double or float result types the call: (.doubleValue ^Long x)
-      (let [node (host-call-node hname raw target cls args casts)]
+      (let [hname (str "." (field-read-member cls (subs hname 1) args))
+            node (host-call-node hname raw target cls args casts)]
         (if cls (stamp-prim-ret ctx node env) node)))))
 
 ;; `(Class. args*)` and `(new Class args*)` -> a :host-new node carrying the class
@@ -1190,10 +1191,14 @@
   ;; method whose name genuinely begins with a dash gets invoked, e.g.
   ;; cognitect aws-api's (.-invoke-async client op-map). Dropping those args
   ;; silently read the field instead and then called it one argument short.
-  {:op :host-call
-   :method (subs hname 1)        ; ".-field" -> "-field"
-   :target (analyze ctx (nth items 1) env)
-   :args (mapv #(analyze ctx % env) (drop 2 items))})
+  (let [raw (nth items 1)
+        target (analyze ctx raw env)
+        cls (host-call-target-class ctx raw target env)
+        node {:op :host-call
+              :method (subs hname 1)        ; ".-field" -> "-field"
+              :target target
+              :args (mapv #(analyze ctx % env) (drop 2 items))}]
+    (if cls (stamp-prim-ret ctx (assoc node :target-class cls) env) node)))
 
 ;; A macro referenced in VALUE position — a bare reference or an argument, never
 ;; the head of a call (a macro head macroexpands in analyze-list before this is

@@ -60,6 +60,7 @@ defer-natives!
 deftype-ctor-class
 deftype-value-fields
 deftype-value-tag
+deftype-var-class
 delete-file!
 delete-tree!
 directory?
@@ -106,6 +107,7 @@ fiber-to-scheduler!
 fiber-unmasked
 fiber-yield
 fiber?
+field-read-prim
 file-exists?
 file-mtime
 files-digest

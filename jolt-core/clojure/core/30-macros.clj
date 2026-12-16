@@ -689,6 +689,20 @@
           (and mt (:num mt)) "num"
           :else nil)))
 
+;; The names of the fields with a primitive hint that SPECS also declare a no-arg
+;; method for. (.f x) calls the method there, so its type is not the field's
+;; (jolt.host/field-read-prim).
+(defn- prim-field-methods [fields specs]
+  (let [nullary (set (map (fn [s] (name (first s)))
+                          (filter (fn [s] (= 1 (count (nth s 1)))) specs)))]
+    (vec (filter nullary (map name (filter deftype-field-tag fields))))))
+;; defrecord expands to a deftype without its methods, and hands it those names as
+;; an option.
+(defn- field-methods-opt [body]
+  (loop [b (seq body)]
+    (when (and b (keyword? (first b)))
+      (if (= :jolt/field-methods (first b)) (second b) (recur (nnext b))))))
+
 ;; per-field MUTABILITY: ^:unsynchronized-mutable / ^:volatile-
 ;; mutable marks a field set!-able. A type with any mutable field opts out
 ;; of the immutable shape-rec layout and uses the mutable table form, so
@@ -851,7 +865,7 @@
     (list (list* 'clojure.core/loop (vec (mapcat (fn [p] [p p]) (rest argv))) body))
     body))
 
-(defn- deftype-method-clause [fields mplace spec]
+(defn- deftype-method-clause [tname fields mplace spec]
   ;; fresh-name each _ param so two _ params don't collide on the
   ;; field binds / live-read instance (see defrecord's mk-clause).
   (let [raw (mapv (fn [p] (if (= p (quote _)) (gensym "_p") p)) (nth spec 1))
@@ -889,8 +903,12 @@
                   acc))
         mbody (map (fn [bf] (rewrite-field-access mplace inst shadowed bf)) (drop 2 spec))
         mbody (if (seq dlets) (list (list* 'clojure.core/let dlets mbody)) mbody)
-        mbody (underscore-rebind (nth spec 1) raw mbody)]
-    (list* argv (method-recur-body argv used (list (list* 'clojure.core/let binds mbody))))))
+        mbody (underscore-rebind (nth spec 1) raw mbody)
+        ;; `this` is an instance of the type to the JVM compiler, which types a
+        ;; read of one of its fields. Not a :tag: that would have the optimizing
+        ;; passes test the receiver (jolt.analyzer.hints add-param).
+        typed (assoc argv 0 (vary-meta inst assoc :jolt/this-type (name tname)))]
+    (list* typed (method-recur-body argv used (list (list* 'clojure.core/let binds mbody))))))
 
 ;; A type's inline method clause, its arglist marked so the analyzer knows it is
 ;; a method of the class rather than a fn: the reference's NewInstanceMethod has
@@ -950,6 +968,7 @@
                          (loop [i 0 fs (seq fields)]
                            (when fs (if (= (first fs) s) [i nf] (recur (inc i) (next fs)))))))
         groups (impl-groups (drop-type-opts body))
+        field-methods (or (field-methods-opt body) (prim-field-methods fields (mapcat rest groups)))
         ;; merge clauses by method NAME across ALL protocols into one multi-arity
         ;; fn, so a name appearing in two interfaces with different arities
         ;; (data.priority-map's seq is in Seqable [this] AND Sorted [this asc])
@@ -958,11 +977,12 @@
         ;; way.) Each (protocol, name) registers the merged fn, so dispatch by name
         ;; and satisfies? by protocol both hold.
         by-name (reduce-kv (fn [m nm specs]
-                             (assoc m nm (mapv (fn [spec] (deftype-method-clause fields mplace spec))
+                             (assoc m nm (mapv (fn [spec] (deftype-method-clause tname fields mplace spec))
                                                specs)))
                            {} (merge-method-specs (type-class-file tname) (mapcat rest groups)))]
     `(do
-       (def ~tname (make-deftype-ctor (quote ~tname) [~@field-kws] [~@field-tags] [~@field-muts] (quote ~(map meta fields))))
+       (def ~tname (make-deftype-ctor (quote ~tname) [~@field-kws] [~@field-tags] [~@field-muts] (quote ~(map meta fields))
+                                       ~@(when (seq field-methods) [field-methods])))
        (def ~arrow ~tname)
        ~@(inline-impl-registrations tname by-name groups)
        ~tname)))
@@ -1421,6 +1441,7 @@
                           mbody (underscore-rebind (nth spec 1) raw mbody)]
                       (list* hinted (method-recur-body argv used (list (list* 'clojure.core/let binds mbody))))))
         groups (impl-groups (drop-type-opts body))
+        field-methods (prim-field-methods (map strip-with-meta-form fields) (mapcat rest groups))
         ;; merge clauses by name across protocols into one multi-arity fn (see
         ;; deftype's by-name).
         by-name (reduce-kv (fn [m nm specs] (assoc m nm (mapv mk-clause specs)))
@@ -1428,7 +1449,7 @@
     `(do
        ;; deftype already defines ->name (= the ctor); no (name. …) interop needed,
        ;; so defrecord compiles too. map->name builds via that ctor.
-       (deftype ~name-sym ~fields)
+       (deftype ~name-sym ~fields ~@(when (seq field-methods) [:jolt/field-methods field-methods]))
        ;; mark the type a record (map?/record?/field-seq); a bare deftype is not.
        (register-record-type! (quote ~name-sym))
        ;; build via the positional ctor for declared fields, then carry any

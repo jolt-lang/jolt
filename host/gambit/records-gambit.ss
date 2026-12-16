@@ -528,6 +528,38 @@
 (define (chez-double-tag? t)
   (and (string? t) (string=? t "double")))
 
+(define chez-record-prims-tbl
+  (make-hashtable string-hash string=?))
+
+(define (chez-prim-tag? t)
+  (and (string? t)
+       (member
+         t
+         '("double" "long" "float" "int" "short" "byte" "char"
+            "boolean"))
+       #t))
+
+(define chez-prim-field-names-tbl
+  (make-hashtable string-hash string=?))
+
+(define (chez-prim-field-name-prims nm)
+  (jolt-with-mutex
+    rec-tbl-mu
+    (hashtable-ref chez-prim-field-names-tbl nm '())))
+
+(define (chez-field-read-prim cls member)
+  (let* ((dash? (and (fx>? (string-length member) 1)
+                     (char=? (string-ref member 0) #\-)))
+         (nm (if dash?
+                 (substring member 1 (string-length member))
+                 member))
+         (e (assoc
+              nm
+              (jolt-with-mutex
+                rec-tbl-mu
+                (hashtable-ref chez-record-prims-tbl cls '())))))
+    (and e (or dash? (not (caddr e))) (cadr e))))
+
 (define (jolt-rec-dbl a)
   (if (and (number? a) (not (flonum? a)))
       (exact->inexact a)
@@ -565,9 +597,37 @@
     (set! chez-record-shapes-memo #f)
     (set! chez-protocol-methods-memo #f)))
 
+(define (chez-field-prims field-kws field-tags methods)
+  (let loop ((ks field-kws) (ts field-tags))
+    (cond
+      ((or (null? ks) (null? ts)) '())
+      ((chez-prim-tag? (car ts))
+       (let ((nm (keyword-t-name (car ks))))
+         (cons
+           (list nm (car ts) (and (member nm methods) #t))
+           (loop (cdr ks) (cdr ts)))))
+      (else (loop (cdr ks) (cdr ts))))))
+
 (define (register-record-shape! ctor-key field-kws
-         field-tags type-tag)
+         field-tags type-tag . methods)
   (jolt-with-mutex rec-tbl-mu
+    (let ((prims (chez-field-prims
+                   field-kws
+                   field-tags
+                   (if (pair? methods) (car methods) '()))))
+      (hashtable-set! chez-record-prims-tbl type-tag prims)
+      (for-each
+        (lambda (e)
+          (let ((seen (hashtable-ref
+                        chez-prim-field-names-tbl
+                        (car e)
+                        '())))
+            (unless (member (cadr e) seen)
+              (hashtable-set!
+                chez-prim-field-names-tbl
+                (car e)
+                (cons (cadr e) seen)))))
+        prims))
     (hashtable-set!
       chez-record-shapes-tbl
       ctor-key
@@ -2563,9 +2623,10 @@
         (chez-current-ns)
         "/->"
         (symbol-t-name name-sym))
-      kws
-      field-tags
-      tag)
+      kws field-tags tag
+      (if (fx>? (length rest-args) 3)
+          (seq->list (list-ref rest-args 3))
+          '()))
     ctor))
 
 (define (make-protocol name-str methods . rest)

@@ -9,7 +9,8 @@
                                record-type? record-ctor-key resolve-global
                                resolve-class-hint method-return-class
                                method-param-classes method-overload-entry
-                               method-instance-overload-entry method-sig-registered?]]
+                               method-instance-overload-entry method-sig-registered?
+                               field-read-prim deftype-var-class]]
             [jolt.analyzer.diagnostics :refer [analysis-error analysis-error-iae]]
             [jolt.ir :refer [invoke const coerce-node]]))
 
@@ -217,7 +218,11 @@
                  :else nil)]
     (when nm
       (let [r (resolve-global ctx (symbol nm))]
-        (if (= :class (:kind r)) (:name r) (resolve-class-hint nm))))))
+        (cond (= :class (:kind r)) (:name r)
+              ;; a deftype's name is a var here, and so is an import of it
+              (= :var (:kind r)) (or (deftype-var-class (:ns r) (:name r))
+                                     (resolve-class-hint nm))
+              :else (resolve-class-hint nm))))))
 (defn sym-tag-class [ctx sym]
   (let [m (form-sym-meta sym)] (when m (tag-class ctx (get m :tag)))))
 (declare node-jclass jvm-type reflect-arg-classes)
@@ -274,10 +279,21 @@
 ;; A call the JVM compiler types as a primitive double or float, as the
 ;; signature table says (jvm-type): the call carries :jvm-prim-ret, and the
 ;; numeric pass gives it that kind, so (/ (Math/ulp x) 0) is the double division
-;; whatever the method. Asked only of a call whose class the table knows.
+;; whatever the method. Asked only of a call whose class the table knows, and of a
+;; read of a deftype's primitive field. One typed as a primitive integer carries
+;; :jvm-long-call, which only says how quot and rem by zero raise: jolt's
+;; integers promote, so its arithmetic stays generic.
 (defn stamp-prim-ret [ctx node env]
-  (let [k (case (jvm-type ctx node env) "double" :double "float" :float nil)]
-    (if k (assoc node :jvm-prim-ret k) node)))
+  (case (jvm-type ctx node env)
+    "double" (assoc node :jvm-prim-ret :double)
+    "float" (assoc node :jvm-prim-ret :float)
+    ("long" "int" "short" "byte") (assoc node :jvm-long-call true)
+    node))
+;; A deftype method's read of its own mutable field, (__deftype-mutable-slot this
+;; :f i n): a primitive local to the JVM when the field has a primitive hint. An
+;; immutable field's read is bound to a local carrying the hint instead.
+(defn- mutable-slot-read? [f]
+  (and (= :var (:op f)) (= "__deftype-mutable-slot" (:name f)) (= "clojure.core" (:ns f))))
 ;; HEAD is the call's head form (or "."), named by a refusal.
 (defn static-invoke [ctx f args env head]
   (let [cls (when (= :host-static (:op f)) (tag-class ctx (:class f)))
@@ -296,7 +312,8 @@
       ;; (records-interop.ss register-reflect-entry!)
       (let [rcs (when cls (reflect-arg-classes ctx args env))
             entry (when rcs (method-overload-entry cls (:member f) rcs))]
-        (invoke (if (string? entry) (assoc f :entry entry) f) args)))))
+        (cond-> (invoke (if (string? entry) (assoc f :entry entry) f) args)
+          (mutable-slot-read? f) (as-> n (stamp-prim-ret ctx n env)))))))
 ;; The jolt.host procedure a resolved instance call goes through instead of the
 ;; method by name, receiver first (records-interop.ss
 ;; method-instance-overload-entry), or nil.
@@ -498,6 +515,9 @@
       (and (= nm "aget") (= n 2))
       (let [a (jvm-type ctx (first args) env)]
         (if (keyword? a) :unknown (get array-components a)))
+      (= nm "__deftype-mutable-slot")
+      (let [cls (node-jclass ctx (first args) env) k (:val (second args))]
+        (or (when (and cls (keyword? k)) (field-read-prim cls (str "-" (name k)))) :unknown))
       ;; a helper jolt's own macros expand to has no JVM expansion to compare
       (or (= "__" (subs nm 0 (min 2 (count nm))))
           (:private (meta (find-var (symbol "clojure.core" nm)))))
@@ -537,7 +557,9 @@
     (cond (keyword? t) :unknown
           ;; untyped, null or primitive: reflective, an Object
           (or (nil? t) (= t "null") (jvm-prims t)) nil
-          :else (method-jtype t (:method node) false (args-jtypes ctx (:args node) env)))))
+          ;; a primitive field of a deftype is that primitive
+          :else (or (when (empty? (:args node)) (field-read-prim t (:method node)))
+                    (method-jtype t (:method node) false (args-jtypes ctx (:args node) env))))))
 ;; IfExpr: both branches typed, and the same, or one null and the other not a
 ;; primitive; a recur branch takes the other's type. Anything else is an Object.
 (defn- if-jtype [t e]
@@ -980,7 +1002,8 @@
         (conj-hint :nhints nm nh)
         (conj-hint :ahints nm ah)
         (conj-hint :dhints nm dh)
-        (conj-hint :jclasses nm (sym-tag-class ctx p))
+        (conj-hint :jclasses nm (or (when-let [t (:jolt/this-type (form-sym-meta p))] (tag-class ctx t))
+                                    (sym-tag-class ctx p)))
         (conj-hint :jlocals nm (let [m (form-sym-meta p) t (when m (get m :tag))]
                                  (when t (tag-jtype ctx t)))))))
 
@@ -1122,6 +1145,13 @@
     (cond (or (sb-tag? tag) (= :sb (:hint target))) :sb
           (or (sbuf-tag? tag) (= :sbuf (:hint target))) :sbuf)))
 
+;; The member (.m target) reads when it is a primitive field of the target's class
+;; CLS: "-m", so that it reads the field as the JVM's compiled read does, whatever
+;; a protocol was extended to the type since. Any other member as written.
+(defn field-read-member [cls member args]
+  (if (and cls (empty? args) (not= "-" (subs member 0 1)) (field-read-prim cls member))
+    (str "-" member)
+    member))
 ;; The :host-call node for (.m target args*), before stamp-prim-ret types it.
 (defn host-call-node [hname raw target cls args casts]
   (cond-> {:op :host-call

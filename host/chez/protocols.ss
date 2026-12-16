@@ -722,7 +722,9 @@
           (loop (jolt-seq (seq-more s)) (jolt-assoc r (jolt-nth e 0) (jolt-nth e 1)))))))
 
 ;; ---- the native that handles the analyzer/overlay call ----------------------
-;; make-deftype-ctor: (name-sym field-kws field-tags field-muts) -> ctor closure.
+;; make-deftype-ctor: (name-sym field-kws field-tags field-muts field-metas
+;; field-methods) -> ctor closure. field-methods, given only when there are any,
+;; names the primitive fields the type also declares a no-arg method for.
 ;; The tag is baked at definition time in the type's ns (chez-current-ns).
 ;; A record's constructor, at its positional arity: one native allocation
 ;; (make-jrecN — desc, no extension map, the hasheq slot unset, then the fields
@@ -860,7 +862,8 @@
     ;; record the shape for whole-program inference, keyed by the positional
     ;; ctor var "ns/->Name" the analyzer resolves a (->Name …) call to.
     (register-record-shape! (string-append (chez-current-ns) "/->" (symbol-t-name name-sym))
-                            kws field-tags tag)
+                            kws field-tags tag
+                            (if (fx>? (length rest-args) 3) (seq->list (list-ref rest-args 3)) '()))
     ctor))
 
 ;; make-protocol: a protocol value the overlay reads via (get p :name)/(get p :methods),
