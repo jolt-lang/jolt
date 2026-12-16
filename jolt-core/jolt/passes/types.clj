@@ -1,10 +1,11 @@
 (ns jolt.passes.types
   "Collection-type inference and success-type checking (RFC 0006).
-  A forward, soft-typing pass (simplified HM: monovariant, never-fails, lattice
-  top = :any) that types expressions and reuses the same walk as a loose success
-  checker. Also the inter-procedural driver API the back end calls to
-  propagate param types across a unit / the whole program. Weakly coupled to the
-  IR-rewriting passes — shares the const-shape predicates (jolt.passes.fold)."
+  A forward, never-fails soft-typing pass (lattice top = :any) with constrained
+  polymorphic summaries for local and closed-world direct calls. It types
+  expressions and reuses the same walk as a loose success checker. Also the
+  inter-procedural driver API the back end calls to propagate param types across
+  a unit / the whole program. Weakly coupled to the IR-rewriting passes — shares
+  the const-shape predicates (jolt.passes.fold)."
   (:require [jolt.ir :refer [reduce-ir-children map-ir-children coerce-node
                               assoc-ir ann-ir keep-mapped keep-bindings keep-pair]]
             [jolt.host :refer [protocol-method-var?]]
