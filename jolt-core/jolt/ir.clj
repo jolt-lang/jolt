@@ -221,6 +221,8 @@
 ;;   :num-kind :num-read     numeric pass (jolt.passes.numeric) — an :invoke's
 ;;                           proven :double/:long arithmetic kind, and a field
 ;;                           read's numeric kind.
+;;   :num-nilable            beside :num-read, when the read may answer nil
+;;                           (jolt.passes.types.annotations -> numeric).
 ;;   :boxed-map-read         scalarized map read with the source lookup's boxed
 ;;                           arithmetic semantics (inline -> numeric).
 ;;   :fl-aget :fl-aset       an aget/aset over a ^doubles array, lowered to the

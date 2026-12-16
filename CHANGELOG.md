@@ -33,9 +33,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A `--tree-shake` build infers param and record field types from the code the
   binary keeps. A call in a dropped def no longer keeps a live fn's arithmetic
   generic (#2331).
+- A built binary keeps the type of a record field that holds a value or nil. In
+  the branch of a nil check, `(if v (* v 2.0) 0.0)`, the arithmetic is unboxed
+  and `count` of a string is direct (#2332).
 
 ### Fixed
 
+- **A built binary no longer crashes or answers garbage when a record field is
+  written other than by `->R`.** Field types came from the constructor calls
+  alone, so `(assoc r :x "s")`, `update`, `merge`, `into`, `(R. ...)`, a `#R{...}`
+  literal or `map->R` passed as a value left a typed read over the wrong value
+  (#2332).
+- In a built binary, `first`, `second`, `last` and `peek` of a vector with no
+  such element, and `nth` with a default, are no longer taken for an element:
+  `nil?` on the result answered false and arithmetic on it read wild memory.
+- `(/ (:x r) 0)` in a built binary raises `ArithmeticException` as on the JVM when
+  the record or map is made in the same function. It answered `##Inf`.
+- A `^double` record field widens its value in a built binary when the record is
+  optimized away: `(:w (->R 1))` is `1.0`. It refuses the result of a comparison.
+- A `^long` local over a double is truncated at each use, and a `^double` one
+  divides as a primitive, after a type test or over a typed field.
 - `.with` accepts every `ChronoField` of its type and any adjuster: a `Month`,
   `DayOfWeek`, `Year`, `YearMonth`, `MonthDay` or `LocalDate`. Many threw a plain
   `ExceptionInfo`.

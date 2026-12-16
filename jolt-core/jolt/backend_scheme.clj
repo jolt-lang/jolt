@@ -39,7 +39,7 @@
              :refer [bit-fx-ops direct-field-accessor emit-bit-fx-call emit-call
                      emit-devirt-call emit-fl-aget emit-fl-aset
                      emit-host-static-call emit-numeric emit-pic-call
-                     emit-rec-type-check emit-record-ctor emit-seed-callable-invoke
+                     emit-rec-type-check emit-record-ctor flonum-node? emit-seed-callable-invoke
                      ifn-kind lookup-restore native-op node-inline-chain ordered-call emit-open-call defn-self-call defn-linked-self-call host-call-order?
                      plain-call record-ctor-shape site-literal site-restore
                      sited-tail-call stdlib-var? struct-field-index kw-site-head]]
@@ -1379,7 +1379,7 @@
       (and (:fl-unbox node) (contains? #{"jolt-float" "jolt-unchecked-float"} (:cast-fn node)))
       (str "(" (:cast-fn node) "->flonum " e ")")
       (:cast-fn node) (str "(" (cast-entry node) " " e ")")
-          (= :double (:kind node)) (emit-nhint-coerce :double e)
+          (= :double (:kind node)) (if (flonum-node? (:expr node)) e (emit-nhint-coerce :double e))
           (= :long (:kind node)) (emit-nhint-coerce :long e (boolean (:return? node)))
           :else e)))
 
