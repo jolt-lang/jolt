@@ -26,7 +26,14 @@
     (when registration ((cdr registration)))
     jolt-nil))
 
+;; The daemon is a thread of its own, as the JDK's is: an action sees the roots,
+;; not what was bound in the thread that happened to create the first Cleaner (a
+;; pool worker starts the same way, concurrency.ss executor-spawn-worker!), and
+;; an action that interrupts itself does not interrupt the next one.
 (define (cleaner-worker! wait)
+  (dyn-binding-stack '())
+  (chez-current-ns-param thread-root-ns)
+  (rdr-default-modes!)
   (let loop ()
     (wait)
     (let drain ()
@@ -34,6 +41,7 @@
         (when cell
           ;; An action that raises must not kill the shared daemon.
           (guard (e (#t jolt-nil)) (cleaner-run-once! cell))
+          (set-box! (current-interrupt-box) #f)
           (drain))))
     (loop)))
 
