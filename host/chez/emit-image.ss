@@ -707,6 +707,7 @@
         (cons "jolt.passes.types.check" "jolt-core/jolt/passes/types/check.clj")
         (cons "jolt.passes.types.records" "jolt-core/jolt/passes/types/records.clj")
         (cons "jolt.passes.types.narrow" "jolt-core/jolt/passes/types/narrow.clj")
+        (cons "jolt.passes.types.signatures" "jolt-core/jolt/passes/types/signatures.clj")
         (cons "jolt.passes.types" "jolt-core/jolt/passes/types.clj")
         (cons "jolt.passes" "jolt-core/jolt/passes.clj")
         (cons "jolt.backend-scheme.names" "jolt-core/jolt/backend_scheme/names.clj")

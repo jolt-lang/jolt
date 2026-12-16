@@ -1635,6 +1635,7 @@ stringloops:
 # closed-world wp can emit the sidecar.
 typesigs:
 	@$(CHEZ) --script host/chez/run-type-signatures.ss
+	@JOLT_CHEZ="$(CHEZ)" JOLT_BIN="$${JOLT_BIN:-bin/jolt}" sh host/chez/type-signature-cli-smoke.sh
 
 # The direct call shapes of a --direct-link build: seed vars called through a
 # load-bound root, the unhinted string/keyword interop guard, the unchecked

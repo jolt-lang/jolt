@@ -102,7 +102,7 @@
 (defn- narrow-nonnil [tenv nm]
   (let [t (get tenv nm)] (if (nilable? t) (assoc tenv nm (strip-nilable t)) tenv)))
 ;; --- declared ^Record params ------------------------------------------------
-;; A ^Record hint the program wrote (:uphints) is a declaration, not a proof:
+;; A ^Record hint from source or a sidecar (:uphints) is a declaration, not a proof:
 ;; Clojure's (:x p), record? and nil? look at the value whatever p is hinted, and
 ;; a caller may pass a map, nil or another record. Seeding the param with the
 ;; record type made (:x p) a fixed-slot read with no check, which crashed the
@@ -126,8 +126,8 @@
       (mapv (fn [i] [(nth args (* 2 i)) (get (nth args (inc (* 2 i))) :val) (nth cks i)])
             (range (count cks))))))
 (defn- strip-uphints
-  "node with every arity's :uphints dropped: the body jolt run compiles, where a
-  declared hint types nothing."
+  "node with every arity's :uphints dropped: the generic body, where a source
+  or sidecar declaration types nothing."
   [node]
   (let [node (map-ir-children strip-uphints node)]
     (if (= :fn (get node :op))

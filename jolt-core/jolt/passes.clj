@@ -169,7 +169,7 @@
   (run! (fn [p] (println (str "IR-VALIDATE [" phase "] " p)))
         (jolt.ir/tree-problems node)))
 
-;; A ^Record hint the program wrote becomes a type test around the hinted
+;; A ^Record hint from source or a sidecar becomes a type test around the hinted
 ;; body (types/narrow.clj guard-declared-records): the inference that follows trusts
 ;; only what the test proves. Before the stash, so a spliced copy carries the
 ;; test with it. The dev path never types a hint, so it keeps the plain body.

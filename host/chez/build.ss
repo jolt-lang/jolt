@@ -1218,6 +1218,18 @@
     ;; load left off unless seeded
     ((var-deref "jolt.backend-scheme" "seed-fnsrc-ns-counter!") ns bld-name-base)))
 
+;; Publish a sidecar only after its temporary sibling is complete. POSIX rename
+;; replaces atomically; rename-replace! supplies the Windows replacement seam.
+(define (bld-write-signatures! path s)
+  (let ((tmp (string-append path ".tmp-" (number->string (get-process-id)))))
+    (guard (e (#t
+               (guard (e2 (#t #f)) (when (file-exists? tmp) (delete-file tmp)))
+               (raise e)))
+      (call-with-output-file tmp
+        (lambda (p) (display s p) (newline p))
+        'replace)
+      (rename-replace! tmp path))))
+
 (define (bld-wp-infer! ordered tree-shake? entry-ns)
   ;; the build's compilation unit (ei-unit) is created + published by the build setup
   ;; before any flag is set, so the whole-program seeds set here — and the mode flags —
@@ -1307,11 +1319,12 @@
         (when (getenv "JOLT_WP_EXPLAIN")
           (let ((s (jolt-wp-explain (ei-unit))))
             (when s (display s (current-error-port)))))
-        (when (getenv "JOLT_EMIT_SIGNATURES")
-          (let ((path (getenv "JOLT_EMIT_SIGNATURES"))
-                (s (jolt-wp-signatures-edn (ei-unit))))
-            (call-with-output-file path
-              (lambda (p) (display s p) (newline p)))))
+        (let ((path (bld-env-override "JOLT_EMIT_SIGNATURES")))
+          (when path
+            (unless (jolt-truthy? res)
+              (display "jolt build: warning: whole-program inference did not converge; writing empty type signature sidecar\n"
+                       (current-error-port)))
+            (bld-write-signatures! path (jolt-wp-signatures-edn (ei-unit)))))
         res))
     ;; contagion clone-site pre-pass: an impl worth a specialized clone is one that is
     ;; BOTH contagion-eligible (:num field beside a proven :double) AND reached by a
@@ -2977,6 +2990,10 @@
   (parameterize ((jolt-check-in-build #t))
     (build-binary* entry-ns out-path mode natives embed-dirs ext-roots direct-link? tree-shake? allow-dynamic library? includes)))
 (define (build-binary* entry-ns out-path mode natives embed-dirs ext-roots direct-link? tree-shake? allow-dynamic library? includes)
+  (when (and (bld-env-override "JOLT_EMIT_SIGNATURES")
+             (or (string=? mode "dev") (getenv "JOLT_NO_WP_INFER")))
+    (error 'jolt-build
+           "JOLT_EMIT_SIGNATURES requires whole-program inference (release/optimized build, without JOLT_NO_WP_INFER)"))
   (ei-profile-init!)
   (bld-check-includes! includes)
   (let ((out-path (bld-output-path out-path library?)))

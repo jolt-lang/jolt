@@ -9,6 +9,7 @@
 ;;   chez --script host/chez/run-type-signatures.ss
 (import (chezscheme))
 (load "host/chez/run-gate-harness.ss")
+(load "host/chez/gate-private-tmpdir.ss")
 
 (define analyze (var-deref "jolt.analyzer" "analyze"))
 (define set-record-shapes! (var-deref "jolt.passes.types" "set-record-shapes!"))
@@ -23,6 +24,8 @@
 (define run-passes (var-deref "jolt.passes" "run-passes"))
 (define emit (var-deref "jolt.backend-scheme" "emit"))
 (define pr-str (var-deref "clojure.core" "pr-str"))
+(define clj-deref (var-deref "clojure.core" "deref"))
+(define clj-reset! (var-deref "clojure.core" "reset!"))
 (define U ((var-deref "jolt.passes.types" "new-unit")))
 ((var-deref "jolt.backend-scheme" "set-emit-unit!") U)
 ((var-deref "jolt.backend-scheme" "set-prelude-mode!") #t)
@@ -37,12 +40,30 @@
          (e (emit (run-passes ir (make-analyze-ctx "user") U))))
     (built e)
     e))
+(define (set-wp-last! u m)
+  (jolt-invoke clj-reset! (jolt-get u (keyword #f "wp-last")) m))
+(define sig-dir (or gate-private-tmpdir (host-temp-dir)))
+(define sig-path
+  (string-append sig-dir "/jolt-type-signatures-" (number->string (get-process-id)) ".edn"))
+(define (write-text path s)
+  (call-with-output-file path
+    (lambda (p) (put-string p s) (newline p))
+    'replace))
 
-;; --- sidecar EDN parses and rejects malformed shape --------------------------
+;; --- sidecar EDN parses and validates its version and fixed arities -----------
 (define sigs
   (parse-type-signatures
     "{:version 1 :vars {\"user/sq\" {:arities {1 {:params [:double] :ret :double}}}}}"))
 (gate-check "EDN sidecar parses vars" (gate-sub? (pr-str sigs) "user/sq") #t)
+(gate-check "unsupported sidecar version is rejected"
+            (evals "(try (jolt.passes.types/parse-type-signatures \"{:version 2 :vars {}}\") false (catch :default e (= 2 (:version (ex-data e)))))") #t)
+(gate-check "missing sidecar version is rejected"
+            (evals "(try (jolt.passes.types/parse-type-signatures \"{:vars {}}\") false (catch :default e (:signatures-error (ex-data e))))") #t)
+(define bad-arities
+  (parse-type-signatures
+    "{:version 1 :vars {\"user/bad\" {:arities {1.5 {:params [:double]} -1 {:params [:long]}}}}}"))
+(gate-check "fractional arity is ignored" (gate-sub? (pr-str bad-arities) "1.5") #f)
+(gate-check "negative arity is ignored" (gate-sub? (pr-str bad-arities) "-1") #f)
 (set-type-signatures! U sigs)
 
 ;; --- numeric param + return hints seed an open-world def and caller -----------
@@ -54,6 +75,36 @@
 (gate-check "signature return hint reaches caller (fl+)" (gate-sub? call-e "fl+") #t)
 (gate-check "caller guards a declared return" (or (gate-sub? call-e "flonum?") (gate-sub? call-e "jolt-double")) #t)
 (gate-check "call-sq value" (jolt-invoke (var-deref "user" "call-sq") 3.0) 10.0)
+
+;; --- returns belong to the exact fixed arity, never to a var in value position --
+(set-type-signatures! U
+  (parse-type-signatures
+    "{:version 1 :vars {\"user/multi\" {:arities {1 {:ret :double} 0 {:ret :long}}}}}"))
+(compiled "(def multi (fn ([] 1) ([x] 2.5)))")
+(define multi-call-e (compiled "(def multi-call (fn [] (+ (multi) 1)))"))
+(gate-check "zero-arity long return is not taken from the double arity"
+            (jolt-invoke (var-deref "user" "multi-call")) 2)
+(gate-check "zero-arity call uses the long arithmetic path"
+            (gate-sub? multi-call-e "fl+") #f)
+(define standalone-var
+  (apply-type-signatures (anode "(def multi-ref (fn [] multi))") U))
+(gate-check "sidecar does not annotate a standalone var with an arbitrary return"
+            (gate-sub? (pr-str standalone-var) ":num-ret") #f)
+
+;; --- every explicit source param hint wins over an external declaration -------
+(define (source-param-node src)
+  (set-type-signatures! U
+    (parse-type-signatures
+      "{:version 1 :vars {\"user/source-param\" {:arities {1 {:params [:double]}}}}}"))
+  (apply-type-signatures (anode src) U))
+(gate-check "source array hint suppresses numeric sidecar param"
+            (gate-sub? (pr-str (source-param-node "(def source-param (fn [^doubles xs] (aget xs 0)))")) ":nhints") #f)
+(gate-check "source class hint suppresses numeric sidecar param"
+            (gate-sub? (pr-str (source-param-node "(def source-param (fn [^String x] x))")) ":nhints") #f)
+(gate-check "source inert primitive hint suppresses numeric sidecar param"
+            (gate-sub? (pr-str (source-param-node "(def source-param (fn [^boolean x] x))")) ":nhints") #f)
+(gate-check "source numeric hint keeps its own kind"
+            (gate-sub? (pr-str (source-param-node "(def source-param (fn [^long x] x))")) ":double") #f)
 
 ;; --- record param declaration is guarded, not blindly trusted ----------------
 (evals "(defrecord Point [^double x ^double y])")
@@ -81,22 +132,85 @@
 (gate-check "emitted sidecar has an arity entry" (gate-sub? emitted-edn ":arities") #t)
 (gate-check "emitted sidecar round-trips through the parser"
             (gate-sub? (pr-str (parse-type-signatures emitted-edn)) "user/hot") #t)
+(gate-check "wp-last carries the final return map"
+            (gate-sub? (pr-str (jolt-invoke clj-deref (jolt-get U (keyword #f "wp-last")))) ":rets") #t)
 
-;; --- JOLT_TYPE_SIGNATURES env file loads into a fresh unit -------------------
-(define sig-path "/tmp/jolt-type-signatures-gate.edn")
-(when (file-exists? sig-path) (delete-file sig-path))
-(call-with-output-file sig-path
-  (lambda (p)
-    (put-string p "{:version 1 :vars {\"user/envsq\" {:arities {1 {:params [:double] :ret :double}}}}}")
-    (newline p)))
+;; The no-memo walk has no per-node memo returns; the final :rets map is the
+;; source of truth for both walks.
+(define Urets (new-unit))
+(set-wp-last! Urets
+  (evals "{:sound? true :spec {\"user/r\" {:params [\"x\"]}} :ptypes {\"user/r\" [:double]} :rets {\"user/r\" :double} :memo []}"))
+(gate-check "emission reads final rets without memo entries"
+            (gate-sub? (wp-signatures-edn Urets) ":ret :double") #t)
+
+(evals
+  "(defn signature-order-probe [flip]
+     (let [u (jolt.passes.types/new-unit)
+           ks (if flip [\"user/b\" \"user/a\"] [\"user/a\" \"user/b\"])
+           spec (reduce (fn [m k] (assoc m k {:params []})) {} ks)
+           rets (reduce (fn [m k] (assoc m k :double)) {} ks)
+           memo (mapv (fn [k] {:owner k :ret :double}) ks)]
+       (reset! (:wp-last u) {:sound? true :spec spec :ptypes {} :rets rets :memo memo})
+       (jolt.passes.types/wp-signatures-edn u)))")
+(gate-check "sidecar emission is canonical across insertion orders"
+            (equal? (jolt-invoke (var-deref "user" "signature-order-probe") #f)
+                    (jolt-invoke (var-deref "user" "signature-order-probe") #t))
+            #t)
+(evals
+  "(defn signature-record-order-probe [flip]
+     (let [u (jolt.passes.types/new-unit)
+           entries [[\"z/->Z\" {:type \"Same\"}] [\"a/->A\" {:type \"Same\"}]]
+           shapes (reduce (fn [m [k v]] (assoc m k v)) {} (if flip (reverse entries) entries))]
+       (jolt.passes.types/set-record-shapes! u shapes)
+       (reset! (:wp-last u)
+               {:sound? true
+                :spec {\"user/area\" {:params [\"p\"]}}
+                :ptypes {\"user/area\" [{:struct {} :type \"Same\"}]}
+                :rets {} :memo []})
+       (jolt.passes.types/wp-signatures-edn u)))")
+(gate-check "record ctor selection is canonical across shape insertion orders"
+            (equal? (jolt-invoke (var-deref "user" "signature-record-order-probe") #f)
+                    (jolt-invoke (var-deref "user" "signature-record-order-probe") #t))
+            #t)
+(gate-check "record ctor selection chooses the lexically first key"
+            (gate-sub? (jolt-invoke (var-deref "user" "signature-record-order-probe") #f) "a/->A") #t)
+
+;; --- JOLT_TYPE_SIGNATURES env file loads afresh into each new unit ------------
+(write-text sig-path "{:version 1 :vars {\"user/envsq\" {:arities {1 {:params [:double] :ret :double}}}}}")
 (gate-check "signature file reader parses vars"
             (gate-sub? (pr-str (read-type-signature-file sig-path)) "user/envsq") #t)
-(putenv "JOLT_TYPE_SIGNATURES" sig-path)
+(sa-setenv! "JOLT_TYPE_SIGNATURES" sig-path)
 (define Uenv (new-unit))
 (define env-node (apply-type-signatures (anode "(def envsq (fn [x] (* x x)))") Uenv))
 (gate-check "env sidecar installs numeric param hint"
             (gate-sub? (pr-str env-node) ":nhints") #t)
 (gate-check "env sidecar installs numeric return hint"
             (gate-sub? (pr-str env-node) ":ret-nhint") #t)
+
+(write-text sig-path "{:version 1 :vars {\"user/envsq\" {:arities {1 {:params [:long] :ret :long}}}}}")
+(define Ureplaced (new-unit))
+(define replaced-node (apply-type-signatures (anode "(def envsq (fn [x] (* x x)))") Ureplaced))
+(gate-check "same-path sidecar replacement is read by a new unit"
+            (gate-sub? (pr-str replaced-node) ":long") #t)
+(gate-check "same-path replacement does not retain the old double hint"
+            (gate-sub? (pr-str replaced-node) ":double") #f)
+(delete-file sig-path)
+(gate-check "same-path sidecar deletion is observed by a new unit"
+            (guard (e (#t #t)) (new-unit) #f) #t)
+(sa-setenv! "JOLT_TYPE_SIGNATURES" "")
+
+(evals
+  "(defn signature-error-probe [path]
+     (try
+       (jolt.passes.types/read-type-signature-file path)
+       false
+       (catch :default e
+         [(= path (:path (ex-data e))) (some? (ex-cause e))])))")
+(define signature-error-probe (var-deref "user" "signature-error-probe"))
+(gate-check "missing sidecar error carries path and cause"
+            (pr-str (jolt-invoke signature-error-probe sig-path)) "[true true]")
+(write-text sig-path "{")
+(gate-check "malformed sidecar error carries path and reader cause"
+            (pr-str (jolt-invoke signature-error-probe sig-path)) "[true true]")
 
 (gate-summary "type-signatures")
