@@ -859,6 +859,24 @@
           (loop (fx+ i 1)
                 (bitwise-ior (bitwise-arithmetic-shift-left r 1)
                              (bitwise-and (bitwise-arithmetic-shift-right v i) 1)))))))
+;; At most eight decimal digits fit a fixnum even on 32-bit Chez.
+;; Let the shared parser handle longer strings and report all failures.
+(define (parse-long-decimal s)
+  (or (and (string? s)
+           (let ((n (string-length s)))
+             (and (fx<=? 1 n 8)
+                  (let* ((c (string-ref s 0))
+                         (negative? (char=? c #\-))
+                         (start (if (or negative? (char=? c #\+)) 1 0)))
+                    (and (fx<? start n)
+                         (let loop ((i start) (acc 0))
+                           (if (fx=? i n)
+                               (if negative? (fx- 0 acc) acc)
+                               (let ((digit (fx- (char->integer (string-ref s i)) 48)))
+                                 (and (fx<=? 0 digit 9)
+                                      (loop (fx+ i 1) (fx+ (fx* acc 10) digit)))))))))))
+      (parse-int-or-throw s 10 "long")))
+
 (register-class-statics! "Long"
   (list (cons "TYPE" "long")
         (cons "MAX_VALUE" (->num 9223372036854775807))
@@ -887,7 +905,7 @@
         (cons "remainderUnsigned" (lambda (a b) (unsigned-divide remainder (jolt-unbox-long a) (jolt-unbox-long b) 64)))
         (cons "toUnsignedString" (case-lambda ((a) (unsigned-string (jolt-unbox-long a) '() 64)) ((a r) (unsigned-string (jolt-unbox-long a) (list r) 64))))
         (cons "parseLong" (case-lambda
-                            ((s) (parse-int-or-throw s 10 "long"))
+                            ((s) (parse-long-decimal s))
                             ((s r) (parse-int-or-throw s (jolt-unbox-int r) "long"))
                             ((s b e r) (parse-int-range s b e r "long"))))
         (cons "decode" (lambda (s) (decode-or-throw s "long")))
