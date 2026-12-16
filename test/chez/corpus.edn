@@ -4489,6 +4489,10 @@
   {:suite "seq / map filter reduce" :label "reduce" :expected "10" :actual "(reduce + [1 2 3 4])" :portability :common}
   {:suite "seq / map filter reduce" :label "reduce with init" :expected "20" :actual "(reduce + 10 [1 2 3 4])" :portability :common}
   {:suite "seq / map filter reduce" :label "reduce empty with init" :expected "0" :actual "(reduce + 0 [])" :portability :common}
+  {:suite "seq / map filter reduce" :label "mapv visits string characters in order" :expected "[65 233 955]" :actual "(mapv int \"Aéλ\")" :portability :common}
+  {:suite "seq / map filter reduce" :label "reduce over an empty string returns init without calling f" :expected ":init" :actual "(reduce (fn [] :called) :init \"\")" :portability :common}
+  {:suite "seq / map filter reduce" :label "reduce over a string accepts a map as the reducing IFn" :expected "\\c" :actual "(reduce {:start :seen, :seen :done} :start \"abc\")" :portability :common}
+  {:suite "seq / map filter reduce" :label "reduce over a string stops at a reduced step" :expected "[\"Aé\" [\\A \\é]]" :actual "(let [seen (volatile! []) result (reduce (fn [s c] (vswap! seen conj c) (let [s (str s c)] (if (= c \\é) (reduced s) s))) \"\" \"Aéλ\")] [result @seen])" :portability :common}
   {:suite "seq / map filter reduce" :label "reduce single no init" :expected "5" :actual "(reduce + [5])" :portability :common}
   {:suite "seq / map filter reduce" :label "reduced short-circuits" :expected "3" :actual "(reduce (fn [a x] (if (> a 2) (reduced a) (+ a x))) 0 [1 2 3 4 5])" :portability :common}
   {:suite "seq / map filter reduce" :label "reduce-kv" :expected "6" :actual "(reduce-kv (fn [a k v] (+ a v)) 0 {:a 1 :b 2 :c 3})" :portability :common}

@@ -2463,6 +2463,18 @@
       (cond ((jolt-reduced? acc) (jolt-reduced-val acc))
             ((null? xs) acc)
             (else (rec (if direct? (jolt-site-kept (f acc (car xs))) (jolt-invoke2 f acc (car xs))) (cdr xs)))))))
+
+;; Read the same characters as str->seq without allocating or forcing its cells.
+(define (reduce-string f init s)
+  (let ((n (string-length s)) (direct? (procedure? f)))
+    (let loop ((i 0) (acc init))
+      (cond ((jolt-reduced? acc) (jolt-reduced-val acc))
+            ((fx=? i n) acc)
+            (else
+             (let ((c (string-ref s i)))
+               (loop (fx+ i 1)
+                     (if direct? (jolt-site-kept (f acc c)) (jolt-invoke2 f acc c)))))))))
+
 (define jolt-reduce
   (case-lambda
     ((f coll)
@@ -2497,6 +2509,7 @@
      (cond
        ((and (pvec? coll) (eq? f jolt-conj!) (transient-pvec-inserter init))
         => (lambda (insert!) (insert! init coll)))
+       ((string? coll) (reduce-string f init coll))
        ((and (jrec? coll) (jrec-plain? coll)) (reduce-list f init (jrec-plain-entries coll)))
        ((iface-method coll "reduce" 3)
         => (lambda (m) (jolt-invoke m coll f init)))
