@@ -1249,51 +1249,51 @@
                  ;; there (or vice versa) is the exact divergence the replay
                  ;; exists to prevent.
                  (parameterize ((jolt-form-ordinal ord))
+                 (define (analyze-one! form cache?)
+                   ;; a form the analyzer rejects here only loses
+                   ;; whole-program type info (per-form emit still errors
+                   ;; the build if it's truly broken) — but say so, or an
+                   ;; optimized build silently loses inference for the ns.
+                   (guard (e (#t (display (string-append
+                                           "jolt build: note: whole-program inference skipped a form in "
+                                           (car nf) "\n")
+                                          (current-error-port))
+                                 (set! per-ns (cons #f per-ns))))
+                     (let* ((ctx (make-analyze-ctx (car nf)))
+                            (n (ei-timed "wp: analyze"
+                                 (lambda () (jolt-ce-analyze ctx form))))
+                            (n (if tree-shake?
+                                 ;; Match dce-shake's post-pass IR + emitted
+                                 ;; Scheme refs. Final seeded emission is
+                                 ;; checked against this input below.
+                                 (let* ((ir (ei-timed "wp: reference run-passes"
+                                              (lambda () (jolt-ce-run-passes n ctx (ei-unit)))))
+                                        (str (ei-timed "wp: reference emit"
+                                               (lambda () (jolt-ce-emit-top ir)))))
+                                   (jolt-assoc n dce-kw-node-refs
+                                     (apply jolt-vector (dce-app-refs ir str))))
+                                 n)))
+                       (set! nodes (cons n nodes))
+                       (set! per-ns (cons (and cache? n) per-ns)))))
                  (ce-scan-requires! f (car nf))
                  (when (ei-flag-set-form? f)
                    (jolt-compile-eval-form f (car nf)))
                  ;; per-ns is consumed POSITIONALLY by the emit walk
                  ;; (ei-next-cached, one pop per form ei-for-each-form
-                 ;; dispatches). The emit walk compiles MACRO forms too, and
-                 ;; keeps going past a form this analysis rejects — so both get
-                 ;; a #f placeholder (ei-compile-form falls back to a fresh
-                 ;; analysis on #f). Skipping them here shifted every later
-                 ;; form's cached IR by one: a macro's def-var! captured the
-                 ;; NEXT def's emission — invalid Scheme under direct-link, a
-                 ;; silently corrupted expander before it. Only the ns form is
-                 ;; skipped by BOTH walks, except for the metadata call the emit
-                 ;; walk compiles out of it (ei-ns-meta-forms), which gets a
-                 ;; placeholder too.
-                 (if (ei-ns-form? f)
-                   (for-each (lambda (_) (set! per-ns (cons #f per-ns)))
-                             (ei-ns-meta-forms f))
-                   (if (ce-macro-form? f)
-                       (set! per-ns (cons #f per-ns))
-                       ;; a form the analyzer rejects here only loses
-                       ;; whole-program type info (per-form emit still errors
-                       ;; the build if it's truly broken) — but say so, or an
-                       ;; optimized build silently loses inference for the ns.
-                       (guard (e (#t (display (string-append
-                                               "jolt build: note: whole-program inference skipped a form in "
-                                               (car nf) "\n")
-                                              (current-error-port))
-                                     (set! per-ns (cons #f per-ns))))
-                         (let* ((ctx (make-analyze-ctx (car nf)))
-                               (n (ei-timed "wp: analyze"
-                                    (lambda () (jolt-ce-analyze ctx f))))
-                               (n (if tree-shake?
-                                    ;; Match dce-shake's post-pass IR + emitted
-                                    ;; Scheme refs. Final seeded emission is
-                                    ;; checked against this input below.
-                                    (let* ((ir (ei-timed "wp: reference run-passes"
-                                                 (lambda () (jolt-ce-run-passes n ctx (ei-unit)))))
-                                           (str (ei-timed "wp: reference emit"
-                                                  (lambda () (jolt-ce-emit-top ir)))))
-                                      (jolt-assoc n dce-kw-node-refs
-                                        (apply jolt-vector (dce-app-refs ir str))))
-                                    n)))
-                           (set! nodes (cons n nodes))
-                           (set! per-ns (cons n per-ns)))))))))))
+                 ;; dispatches). A macro's final walk analyzes a bare fn, while
+                 ;; WP analyzes an equivalent synthetic def so its body constrains
+                 ;; the closed world; leave #f in the cache to select fresh analysis.
+                 (cond
+                   ((ei-ns-form? f)
+                    (for-each (lambda (m) (analyze-one! m #t))
+                              (ei-ns-meta-forms f)))
+                   ((ce-macro-form? f)
+                    (let-values (((nm fn-form _) (ce-defmacro->fn f)))
+                      (analyze-one!
+                        (jolt-list (jolt-symbol #f "def")
+                                   (jolt-symbol (car nf) nm) fn-form)
+                        #f)))
+                   (else (analyze-one! f #t))))))))
              jolt-ns-load-vars-pop!)
           (set! ns-nodes (cons (cons (car nf) (reverse per-ns)) ns-nodes))))
       ordered)
@@ -3091,7 +3091,7 @@
       ;; optimize/direct-link mode for a later caller.
       (let*-values
           (((core-strs app-strs drop-compiler?)
-            (let wp-retry ((wp-all? #f))
+            (let wp-retry ((wp-mode 'filtered))
               (let ((saved-unit (ei-save-unit)) (bld-guarded-inline-was hc-guarded-inline-on)
                     (wp-nodes '()) (wp-all-nodes '()) (wp-active? #f))
             (dynamic-wind
@@ -3148,16 +3148,19 @@
                 ;; Whole-program param-type fixpoint before final per-form emit — runs in
                 ;; release and optimized (the inference modes). A filtered tree-shake
                 ;; first does a reference-only run-passes/emit walk, then validates the
-                ;; final graph and retries unfiltered if its coverage grew.
+                ;; final graph and retries unfiltered if its coverage grew. If any
+                ;; retained form still has no WP representation, a final pass emits
+                ;; with WP disabled rather than trusting the uncovered seeds.
                 ;; JOLT_NO_WP_INFER=1
                 ;; skips it: a documented escape for very large apps where the
                 ;; fixpoint's cost matters; emit then falls back to per-ns inference
                 ;; (run-passes still annotates from explicit ^double/^long hints).
-                (when (and (not (getenv "JOLT_NO_WP_INFER"))
+                (when (and (not (eq? wp-mode 'off))
+                           (not (getenv "JOLT_NO_WP_INFER"))
                            (or (string=? mode "release") (string=? mode "optimized")))
                   (set! wp-active? #t)
                   (let-values (((wp-cached selected all)
-                                (bld-wp-infer! ordered (and tree-shake? (not wp-all?)) entry-ns)))
+                                (bld-wp-infer! ordered (and tree-shake? (eq? wp-mode 'filtered)) entry-ns)))
                     (set! wp-nodes selected)
                     (set! wp-all-nodes all)
                     (for-each (lambda (p) (ei-set-cached! (car p) (cdr p))) wp-cached)))
@@ -3223,12 +3226,18 @@
                             (apply append (reverse per-ns)))))
                         (entry-main (string-append entry-ns "/-main")))
                     (cond
-                      ((and tree-shake? wp-active? (not wp-all?)
+                      ((and tree-shake? wp-active?
                             (not (dce-wp-covers? wp-all-nodes wp-nodes
                                                  core-records app-records entry-main allow-dynamic)))
-                       (when (getenv "JOLT_WP_TRACE")
-                         (display "[wp] final graph exceeded filtered input; retrying with every node\n"))
-                       (wp-retry #t))
+                       (if (eq? wp-mode 'filtered)
+                           (begin
+                             (when (getenv "JOLT_WP_TRACE")
+                               (display "[wp] final graph exceeded filtered input; retrying with every node\n"))
+                             (wp-retry 'all))
+                           (begin
+                             (display "jolt build: warning: whole-program inference disabled; retained forms could not be represented\n"
+                                      (current-error-port))
+                             (wp-retry 'off))))
                       (tree-shake?
                         (dce-shake core-records app-records entry-main allow-dynamic))
                       (else
