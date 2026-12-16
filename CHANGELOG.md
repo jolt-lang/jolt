@@ -547,9 +547,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   read the same map and one write replaced the other: 8 futures × 1000 calls
   on one atom kept between about 1,700 and 4,200 of the 8,000. `alter-meta!`
   and `reset-meta!` now hold the reference's own monitor, the one `locking`
-  takes, as the JVM's synchronized `alterMeta` and `resetMeta` do. That covers a var, an atom, a
-  ref, an agent and a namespace. A process that hasn't started a second
-  thread doesn't take the monitor.
+  takes, as the JVM's synchronized `alterMeta` and `resetMeta` do. That covers
+  a var, an atom, a ref, an agent and a namespace, and a var's `.setMacro` and
+  `.bindRoot`, which rewrite the same map. A process that hasn't started a
+  second thread doesn't take the monitor. `.alterMeta` and `.resetMeta` can
+  also be called directly on those five; they threw "No matching method".
+- **Doubles sort by `Double.compare` wherever Java's natural order applies.**
+  `java.util.Arrays/sort` over a `double[]` or `float[]`, `Collections/sort`,
+  `.sort`, `Collections/max` and `min`, a `TreeMap` and a `PriorityQueue`
+  compared with `clojure.core/compare`, which answers 0 for a NaN on either
+  side: `[3.0 ##NaN 1.0]` stayed in that order, and a NaN key could collide
+  with any other. NaN now sorts last and -0.0 before 0.0. `Arrays/sort` also
+  takes a nil comparator as natural order, where it threw, and a nil element
+  among others is a `NullPointerException`, as on the JVM.
+- **A `java.sql.Date` is compared as the `java.util.Date` it is.** It can be
+  either side of `compare`, `.before`, `.after`, `.compareTo` and `.equals`,
+  and has `.getYear`, `.getMonth`, `.getDate`, `.getDay` and
+  `.getTimezoneOffset`. `.before` and `.after` no longer accept a number or a
+  `Calendar`, and throw `NullPointerException` for nil.
 
 - **A `java.lang.ref.Reference` makes one trip through its queue, as on the
   JVM.** A reference that `.enqueue` put on its queue was put there again when
@@ -618,7 +633,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   prefix at the start of a path, so a macOS app bundle couldn't load a library
   it ships in `Contents/Frameworks` unless it started from a directory where
   the relative path happened to work. These three prefixes are now left alone,
-  like a rooted path.
+  like a rooted path, and `jolt build` doesn't look for one on disk to decide
+  whether a dependency's `:build` task has to run.
 - **`extend-protocol` and `extend-type` extend the record a bare name means,
   not a host class with the same simple name.** A namespace that defines or
   imports its own `Pattern`, `Date` or `Matcher` and extends a protocol to it

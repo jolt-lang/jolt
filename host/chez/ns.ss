@@ -1262,9 +1262,7 @@
     (ns-check-replacement! nm s)
     (let ((cell (if (pair? vopt) (def-var! nm s (car vopt)) (declare-var! nm s)))
           (m (jolt-meta sym)))
-      (unless (jolt-nil? m)
-        (var-cell-meta-set! cell m)
-        (var-meta-sync-macro! cell m))
+      (unless (jolt-nil? m) (jolt-reset-meta! cell m))
       cell)))
 
 ;; alias / ns-unalias: register/drop an :as alias under the current (or given) ns.
@@ -1547,13 +1545,12 @@
 ;; alterMeta and resetMeta are synchronized on the JVM, so an alter-meta! reads,
 ;; applies f and writes while it holds the reference's own monitor, the one
 ;; `locking` takes. Without it two threads read the same metadata and one write
-;; replaced the other. java/concurrency.ss loads after this file and puts
-;; jolt-with-monitor in the box; until a second thread starts there is nobody to
-;; race, so boot's alter-meta! calls on core vars don't make a monitor each.
-(define jolt-meta-monitor (box #f))
+;; replaced the other. Until a second thread starts there is nobody to race, so
+;; boot's alter-meta! calls on core vars don't make a monitor each.
+;; jolt-with-monitor is in java/concurrency.ss, loaded after this file, and
+;; resolves at call time as it does for jolt-alter-var-root (dyn-binding.ss).
 (define (jolt-with-meta-monitor ref thunk)
-  (let ((with (unbox jolt-meta-monitor)))
-    (if (and jolt-mt? with) (with ref thunk) (thunk))))
+  (if jolt-mt? (jolt-with-monitor ref thunk) (thunk)))
 (define (jolt-alter-meta! ref f . args)
   (cond
     ((var-cell? ref)

@@ -105,6 +105,14 @@
        (native-candidate "/proj" "@rpath/libfoo.dylib") "@rpath/libfoo.dylib")
 (check "a directory that only starts with @ joins"
        (native-candidate "/proj" "@vendor/libfoo.dylib") "/proj/@vendor/libfoo.dylib")
+;; `jolt build` looks a dependency's library up on disk to decide whether its
+;; :build task has to run. A bare name is the loader's to find and a dyld prefix
+;; means nothing until the binary is linked, so neither is looked up.
+(check "only a candidate naming a file is looked up on disk"
+       (filterv @#'jolt.main.natives/names-file?
+                ["libfoo.dylib" "@rpath/libfoo.dylib" "@executable_path/../Frameworks/libfoo.dylib"
+                 "/proj/native/libfoo.dylib" "/proj/@vendor/libfoo.dylib"])
+       ["/proj/native/libfoo.dylib" "/proj/@vendor/libfoo.dylib"])
 ;; the build-time half draws the same line, and additionally joins a bare name:
 ;; the linker reads "libfoo.a" as a file here, not as a name to search for
 (def native-build-path @#'jolt.main.natives/native-build-path)

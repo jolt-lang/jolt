@@ -245,6 +245,15 @@
         ((string=? name "getValidator")  (and (fx=? argc 0) jolt-get-validator))
         (else #f)))
 
+;; clojure.lang.IReference, which a namespace has too though nothing watches it:
+;; the methods alter-meta! and reset-meta! are on the JVM, over the same natives.
+;; alterMeta takes its extra arguments as one seq.
+(define (rd-ireference-method name argc)
+  (cond ((string=? name "alterMeta") (and (fx=? argc 2) rd-alter-meta))
+        ((string=? name "resetMeta") (and (fx=? argc 1) jolt-reset-meta!))
+        (else #f)))
+(define (rd-alter-meta obj f args) (apply jolt-alter-meta! obj f (rd-args->list args)))
+
 ;; clojure.lang.IDeref, the root every reference shares. On the JVM it is one
 ;; real method plus five DEFAULT ones: get() is deref(), and getAsBoolean /
 ;; getAsInt / getAsLong / getAsDouble are the java.util.function bridges, each
@@ -574,9 +583,11 @@
         ((and (string=? method-name "getThreadBinding") (null? rest))
          (jolt-var-thread-binding obj))
         ;; setMacro sets the flag AND meta :macro, the pair alter-meta! keeps
-        ;; together. bindRoot / alterRoot go through alter-var-root so the
-        ;; validator and watches see the change; bindRoot also clears the
-        ;; macro flag, as Var.bindRoot does (a def over a macro un-macros it).
+        ;; together; that and bindRoot's dissoc go through it so they hold the
+        ;; var's monitor, as the JVM's alterMeta does. bindRoot / alterRoot go
+        ;; through alter-var-root so the validator and watches see the change;
+        ;; bindRoot also clears the macro flag, as Var.bindRoot does (a def over
+        ;; a macro un-macros it).
         ;; setDynamic writes the FLAG and leaves the metadata alone, as the
         ;; JVM does — the two are separate there, and (:dynamic (meta v))
         ;; after a bare .setDynamic is nil on both now. It answers the var,
@@ -585,14 +596,12 @@
          (var-cell-dynamic?-set! obj (if (pair? rest) (jolt-truthy? (car rest)) #t))
          obj)
         ((string=? method-name "setMacro")
-         (var-cell-macro-flag! obj #t)
-         (var-cell-meta-set! obj (jolt-assoc (or (rd-var-meta obj) (jolt-hash-map)) jolt-kw-var-macro #t))
+         (jolt-alter-meta! obj jolt-assoc jolt-kw-var-macro #t)
          jolt-nil)
         ((string=? method-name "bindRoot")
          (jolt-alter-var-root obj (lambda (_) (car rest)))
          (var-cell-macro-flag! obj #f)
-         (let ((m (rd-var-meta obj)))
-           (when m (var-cell-meta-set! obj (jolt-dissoc2 m jolt-kw-var-macro))))
+         (when (rd-var-meta obj) (jolt-alter-meta! obj jolt-dissoc2 jolt-kw-var-macro))
          jolt-nil)
         ((string=? method-name "alterRoot")
          (apply jolt-alter-var-root obj (car rest) (rd-args->list (cadr rest))))
@@ -786,6 +795,11 @@
       ;; clojure.lang.Symbol interop: the Named methods + getName/getNamespace.
       ((symbol-t? obj)
        (rd-symbol-method obj method-name rest))
+      ;; clojure.lang.IReference's two methods, for all five of its kinds at once.
+      ;; Above the Namespace and Var arms, which answer for their whole class.
+      ((and (or (var-cell? obj) (jolt-builtin-ireference? obj))
+            (rd-ireference-method method-name (length rest)))
+       => (lambda (f) (apply f obj rest)))
       ;; clojure.lang.Namespace: name/getName yield the ns name as a Symbol (JVM:
       ;; Namespace.name is a Symbol). clojure.spec.alpha reads (.name *ns*).
       ((jns? obj)

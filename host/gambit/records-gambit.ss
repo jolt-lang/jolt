@@ -3413,6 +3413,17 @@
      (and (fx=? argc 0) jolt-get-validator))
     (else #f)))
 
+(define (rd-ireference-method name argc)
+  (cond
+    ((string=? name "alterMeta")
+     (and (fx=? argc 2) rd-alter-meta))
+    ((string=? name "resetMeta")
+     (and (fx=? argc 1) jolt-reset-meta!))
+    (else #f)))
+
+(define (rd-alter-meta obj f args)
+  (apply jolt-alter-meta! obj f (rd-args->list args)))
+
 (define rd-extra-deref-hook #f)
 
 (define (set-rd-extra-deref-hook! f)
@@ -3786,22 +3797,13 @@
        (if (pair? rest) (jolt-truthy? (car rest)) #t))
      obj)
     ((string=? method-name "setMacro")
-     (var-cell-macro-flag! obj #t)
-     (var-cell-meta-set!
-       obj
-       (jolt-assoc
-         (or (rd-var-meta obj) (jolt-hash-map))
-         jolt-kw-var-macro
-         #t))
+     (jolt-alter-meta! obj jolt-assoc jolt-kw-var-macro #t)
      jolt-nil)
     ((string=? method-name "bindRoot")
      (jolt-alter-var-root obj (lambda (_) (car rest)))
      (var-cell-macro-flag! obj #f)
-     (let ((m (rd-var-meta obj)))
-       (when m
-         (var-cell-meta-set!
-           obj
-           (jolt-dissoc2 m jolt-kw-var-macro))))
+     (when (rd-var-meta obj)
+       (jolt-alter-meta! obj jolt-dissoc2 jolt-kw-var-macro))
      jolt-nil)
     ((string=? method-name "alterRoot")
      (apply
@@ -3988,6 +3990,9 @@
        (make-jiterator (jolt-seq obj)))
       ((keyword-t? obj) (rd-keyword-method obj method-name rest))
       ((symbol-t? obj) (rd-symbol-method obj method-name rest))
+      ((and (or (var-cell? obj) (jolt-builtin-ireference? obj))
+            (rd-ireference-method method-name (length rest))) =>
+       (lambda (f) (apply f obj rest)))
       ((jns? obj) (rd-namespace-method obj method-name rest))
       ((and (jolt-iref-watchable? obj)
             (rd-iref-method method-name (length rest))) =>

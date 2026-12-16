@@ -38,6 +38,9 @@
       (str/starts-with? p "\\")
       (boolean (re-find #"^[A-Za-z]:" p))))
 
+;; dlopen searches for a name with no separator; one with a separator is a place.
+(defn- bare-name? [c] (not (or (str/includes? c "/") (str/includes? c "\\"))))
+
 ;; dyld expands @executable_path/, @loader_path/ and @rpath/ itself, against the
 ;; binary or library doing the loading, which is how an app bundle names a
 ;; library it ships beside its executable. Joined to the project, the prefix is
@@ -45,11 +48,11 @@
 (defn- dyld-prefixed? [c]
   (boolean (re-find #"^@(executable_path|loader_path|rpath)/" c)))
 
+;; Does candidate C name a file the filesystem can be asked about?
+(defn- names-file? [c] (not (or (bare-name? c) (dyld-prefixed? c))))
+
 (defn- native-candidate [base c]
-  (if (and base
-           (or (str/includes? c "/") (str/includes? c "\\"))
-           (not (path-rooted? c))
-           (not (dyld-prefixed? c)))
+  (if (and base (names-file? c) (not (path-rooted? c)))
     (str base "/" c)
     c))
 
@@ -391,15 +394,13 @@
           (native-declared spec plat))
     (native-candidates spec plat base)))
 
-;; A required library none of whose candidates loaded: an error when strict?,
-;; otherwise a warning (or nothing, under the auto-build that is producing it).
-(defn- bare-name? [c] (not (or (str/includes? c "/") (str/includes? c "\\"))))
-
 (defn- discover-note [cands]
   (when (and (some bare-name? cands)
              (not= "0" (jolt.host/getenv "JOLT_NATIVE_DISCOVER")))
     "; autodiscovery found no other copy (set its path in deps.local.edn, or run a jolt.configure task)"))
 
+;; A required library none of whose candidates loaded: an error when strict?,
+;; otherwise a warning (or nothing, under the auto-build that is producing it).
 (defn- report-missing-native! [spec plat cands dir result buildable? strict?]
   (let [msg (str (native-missing-msg spec plat cands)
                  (when dir (native-build-note spec dir result cands))
@@ -602,13 +603,14 @@
 ;; binds is not known here, so every dependency library the binary may load at
 ;; runtime (an encoded "dep" entry) is built if its declared file is missing.
 ;; Only a candidate naming a path is looked for on disk: a bare soname is the
-;; system's to find, and a task cannot be said to have produced it.
+;; system's to find and an @rpath/ one is dyld's, relative to a binary that isn't
+;; linked yet, so a task cannot be said to have produced either.
 (defn- build-dependency-libraries! [encoded natives base]
   (let [plat (current-platform)]
     (doseq [[e spec] (map vector encoded
                           (map #(with-build-for % (native-root % plat base)) natives))
             :when (and (= "dep" (first e)) (:build spec) (not (:optional spec)))]
-      (let [cands (filterv #(or (str/includes? % "/") (str/includes? % "\\"))
+      (let [cands (filterv names-file?
                            (mapv #(native-candidate (native-root spec plat base) %)
                                  (native-declared spec plat)))
             present #(some (fn [c] (when (jolt.host/file-exists? c) c)) cands)]
