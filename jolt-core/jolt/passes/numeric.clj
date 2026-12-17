@@ -22,7 +22,7 @@
   Runs in every build and at `-e`/repl, but not the seed mint (which compiles with
   the passes off), so it stays out of the self-host fixpoint and benefits open and
   closed builds alike."
-  (:require [jolt.ir :refer [map-ir-children thread-bindings coerce-node]]
+  (:require [jolt.ir :refer [map-ir-children reduce-ir-children once-captures thread-bindings coerce-node]]
             [jolt.passes.fold :refer [truthy-type-tests]]))
 
 ;; java.lang.Math members that ALWAYS return a double on the JVM and have a native
@@ -909,8 +909,42 @@
 ;; bind the self-name too (a (fn f [] …) reference shadows any same-named
 ;; outer local), mirroring jolt.passes.types — else it inherits the outer
 ;; kind and arithmetic over the fn mis-specializes.
+(defn- boxed-read?
+  "Does NODE read the local NM as a spliced callee's untyped param? The JVM holds
+  an Object there, whatever the caller's local is."
+  [node nm]
+  (or (and (= :local (get node :op)) (= nm (get node :name)) (true? (get node :boxed-param)))
+      (reduce-ir-children (fn [hit c] (or hit (boxed-read? c nm))) false node)))
+
+(defn- prim-capture? [node tenv nm]
+  (and (or (contains? (or (get tenv :jvm-long-locals) #{}) nm)
+           (and (contains? #{:double :long :float} (get tenv nm))
+                (not (contains? (or (get tenv :boxed-locals) #{}) nm))))
+       (not (boxed-read? node nm))))
+
+;; A ^:once fn (a lazy-seq or delay body) gives up each capture at its last use, so
+;; a body that threw and runs again reads nil there. The JVM nulls only the ones it
+;; holds as objects: a primitive is kept (:prim-captures), and stays a flonum or a
+;; fixnum on the rerun. Any other loses its kind, or an fl op would take the nil; a
+;; boxed flonum is a flonum or nil. Answers [node' tenv'].
+(defn- once-scope [node tenv]
+  (if-not (get node :once)
+    [node tenv]
+    (let [caps (or (once-captures node) (filterv string? (keys tenv)))
+          prim (if (= 1 (count (get node :arities)))
+                 (filterv (fn [nm] (prim-capture? node tenv nm)) caps)
+                 [])
+          node (if (seq prim) (assoc node :prim-captures prim) (dissoc node :prim-captures))
+          kept (set prim)]
+      [node (reduce (fn [e nm]
+                      (if (or (contains? kept nm) (nil? (get e nm)))
+                        e
+                        (assoc e nm (when (flonum-or-nil? (get e nm)) :double?))))
+                    tenv caps)])))
+
 (defn- an-fn [node tenv]
-  (let [self (get node :name)]
+  (let [self (get node :name)
+        [node tenv] (once-scope node tenv)]
     [nil (assoc node :arities
                 (mapv (fn [a]
                         (let [e (arity-env tenv a)

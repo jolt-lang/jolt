@@ -39,6 +39,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A built binary no longer crashes or answers garbage after a record field is
+  written under a computed key** onto a value it can't tell is a record, as a
+  helper `(defn put [m k v] (assoc m k v))` does. A program with such a write (or
+  `eval`, `read-string` or `clojure.walk`) now infers no field types; `^double`
+  fields keep theirs (#2367).
+- A `lazy-seq` or `delay` body that threw and is run again sees what the JVM's
+  does: a captured primitive is kept and any other finished capture is nil. A built
+  binary could compute with a cleared double as `0.0`, and `jolt run` threw (#2367).
+- A built binary no longer holds the head of a seq passed to an inlined fn that
+  returns a `lazy-seq` (#2367).
 - **A built binary no longer crashes or answers garbage when a record field is
   written other than by `->R`.** Field types came from the constructor calls
   alone, so `(assoc r :x "s")`, `update`, `merge`, `into`, `(R. ...)`, a `#R{...}`

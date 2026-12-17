@@ -171,6 +171,11 @@
       :try (once-mark-try node caps live)
       (once-mark-children node caps live))))
 
+(defn captures-read
+  "The names in CAPS that the :fn NODE reads as captures, in CAPS' order."
+  [node caps]
+  (filterv (once-fn-cap-uses node (set caps)) caps))
+
 (defn once-last-uses [body cap-names]
   (let [caps (set cap-names)]
     (if (once-self-recur? body)
