@@ -93,4 +93,5 @@
   (cond
     (nil? coll) #{}
     (set? coll) (with-meta coll nil)
-    :else (persistent! (reduce conj! (transient #{}) coll))))
+    ;; the reference's reduce1, which asks an IReduceInit but no protocol
+    :else (persistent! (clojure.core/__reduce-native conj! (transient #{}) coll))))

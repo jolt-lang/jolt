@@ -271,6 +271,7 @@
 (define protocol-impl-hook (lambda (proto method fn) #f))
 (define (register-protocol-method type-tag proto method fn)
   (protocol-impl-hook proto method fn)
+  (note-reduce-impl! type-tag proto fn)
   ;; the epoch bump, the two check-then-creates and the impl write are ONE step:
   ;; split, two threads extending the same type each build their own inner table
   ;; and the second overwrite drops the first's impl entirely.
@@ -1418,6 +1419,101 @@
                       ((find-protocol-method (car tags) proto-name method-name))
                       (else (loop (cdr tags))))))))
     (else (resolve-by-host-tags proto-name method-name obj (value-host-tags obj)))))
+;; --- reduce over a type with its own CollReduce / InternalReduce / IKVReduce --
+;; clojure.core.protocols extends the three to everything core reduces itself,
+;; with fns that run core's native reduction. Until something else registers an
+;; impl there is none for reduce to find, so seq.ss's hooks stay #f; the first one
+;; sets the hook it concerns. What is registered before that namespace has loaded
+;; is core's, and kept here, so a resolved impl can be told from a program's: the CollReduce ones that
+;; reduce a seq (and so ask InternalReduce), and the rest.
+(define reduce-internal-ext? #f)
+;; has a program extended one of them to a class of the host's, rather than to
+;; types of its own? Only then can a value of core's have such an impl.
+(define reduce-host-ext? #f)
+(define reduce-core-loading? #t)
+(define reduce-seq-impls '())
+(define reduce-core-impls '())
+(define reduce-protocol-prefix "clojure.core.protocols/")
+(define (reduce-protocol? proto)
+  (let ((n (string-length reduce-protocol-prefix)))
+    (and (fx>? (string-length proto) n)
+         (char=? (string-ref proto (fx- n 1)) #\/)
+         (string=? (substring proto 0 n) reduce-protocol-prefix)
+         (member (substring proto n (string-length proto)) '("CollReduce" "InternalReduce" "IKVReduce"))
+         #t)))
+;; TYPE-TAG is #f for a reify's method
+(define (note-reduce-impl! type-tag proto fn)
+  (when (reduce-protocol? proto)
+    (cond
+      (reduce-core-loading?
+       (if (and (string=? proto "clojure.core.protocols/CollReduce")
+                (member type-tag '("Object" "ASeq" "LazySeq" "PersistentVector")))
+           (set! reduce-seq-impls (cons fn reduce-seq-impls))
+           (set! reduce-core-impls (cons fn reduce-core-impls))))
+      (else
+       (when (and type-tag (not (hashtable-ref chez-deftype-tag-set type-tag #f)))
+         (set! reduce-host-ext? #t))
+       (cond
+         ((string=? proto "clojure.core.protocols/IKVReduce") (set! jolt-reduce-kv-ext kv-reduce-ext))
+         (else
+          (when (string=? proto "clojure.core.protocols/InternalReduce") (set! reduce-internal-ext? #t))
+          (set! jolt-reduce-ext coll-reduce-ext)))))))
+(def-var! "clojure.core" "__core-reduce-impls-done!"
+  (lambda () (set! reduce-core-loading? #f) jolt-nil))
+;; The impl V's own type or reify gives PROTO's METHOD, without the search
+;; protocol-resolve goes on to over what else V is. jrec-method's cached answer
+;; settles a record with no method of that name at all.
+(define (reduce-own-impl proto method v)
+  (if (jrec? v)
+      (and (jrec-method v method)
+           (let ((desc (jrec-desc v)))
+             (or (find-protocol-method-desc desc proto method)
+                 (find-protocol-method (jrdesc-rtag desc) proto method))))
+      (and (not (reify-proto-retired? v proto)) (reify-method-ref v method))))
+;; As the JVM's reduce: a value with a reduce method of its own (IReduceInit, or
+;; IReduce where there is no init) is asked before the protocol is.
+(define (coll-reduce-ext coll init?)
+  (let ((own? (or (jrec? coll) (jreify? coll))))
+    (cond
+      ((pvec? coll) #f)
+      ((and own? (if init? (iface-method coll "reduce" 3) (declares-ireduce? coll))) #f)
+      ((and own? (reduce-own-impl "clojure.core.protocols/CollReduce" "coll-reduce" coll)))
+      ((or reduce-host-ext? (and own? reduce-internal-ext?))
+       (let ((m (protocol-resolve "clojure.core.protocols/CollReduce" "coll-reduce" coll)))
+         (cond ((memq m reduce-seq-impls) (and reduce-internal-ext? seq-reduce-internal))
+               ((memq m reduce-core-impls) #f)
+               (else m))))
+      (else #f))))
+;; coll-reduce over a seq: InternalReduce is asked once, of the seq the reduction
+;; starts from.
+(define seq-reduce-internal
+  (let ((run (lambda (s f init)
+               (jolt-invoke (protocol-resolve "clojure.core.protocols/InternalReduce" "internal-reduce" s) s f init))))
+    (case-lambda
+      ((coll f)
+       (let ((s (jolt-seq coll)))
+         (if (jolt-nil? s) (jolt-invoke f) (run (jolt-seq (seq-more s)) f (seq-first s)))))
+      ((coll f init) (run (jolt-seq coll) f init)))))
+(define (kv-reduce-ext coll)
+  (cond
+    ((or (pmap? coll) (pvec? coll)) #f)
+    ((and (or (jrec? coll) (jreify? coll))
+          (reduce-own-impl "clojure.core.protocols/IKVReduce" "kv-reduce" coll)))
+    (reduce-host-ext?
+     (let ((m (protocol-resolve "clojure.core.protocols/IKVReduce" "kv-reduce" coll)))
+       (and (not (memq m reduce-core-impls)) m)))
+    (else #f)))
+;; what the protocols' own impls for core's types run
+(def-var! "clojure.core" "__reduce-native" jolt-reduce-native)
+(def-var! "clojure.core" "__reduce-kv-native" jolt-reduce-kv-native)
+(def-var! "clojure.core" "__seq-reduce"
+  (case-lambda
+    ((coll f) (if reduce-internal-ext? (seq-reduce-internal coll f) (jolt-reduce-native f coll)))
+    ((coll f init) (if reduce-internal-ext? (seq-reduce-internal coll f init) (jolt-reduce-native f init coll)))))
+;; Does reduce hand COLL to an impl of its own type, rather than walk it?
+(def-var! "clojure.core" "__reduces-itself?"
+  (lambda (coll)
+    (and (or (iface-method coll "reduce" 3) (and jolt-reduce-ext (jolt-reduce-ext coll #t))) #t)))
 ;; Fixed-arity entry points the protocol-method shims call: no rest-list, no seq
 ;; round-trip — apply the resolved impl directly. defprotocol emits one clause per
 ;; declared arity that calls the matching dispatchN.

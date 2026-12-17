@@ -2488,9 +2488,16 @@
       (cond ((jolt-reduced? acc) (jolt-reduced-val acc))
             ((null? xs) acc)
             (else (rec (if direct? (jolt-site-kept (f acc (car xs))) (jolt-invoke2 f acc (car xs))) (cdr xs)))))))
-(define jolt-reduce
-  (case-lambda
-    ((f coll)
+;; A type a program extends clojure.core.protocols/CollReduce or IKVReduce to
+;; reduces through its own impl. These answer that impl for a collection (and, for
+;; CollReduce, whether there is an init), or #f where core's own reduction is the
+;; one to run; each stays #f, one test per
+;; reduce, until a program registers such an impl (protocols.ss note-reduce-impl!).
+(define jolt-reduce-ext #f)
+(define jolt-reduce-kv-ext #f)
+(define-syntax reduce-1-native
+  (syntax-rules ()
+    ((_ f coll)
      ;; IReduce first: a deftype/reify DECLARING clojure.lang.IReduce drives the
      ;; no-init reduction, like the JVM's instanceof-IReduce check. The check is
      ;; interface-scoped, not method-name-scoped: Eduction declares only
@@ -2513,8 +2520,10 @@
         => (lambda (xs) (if (null? xs) (jolt-invoke f) (reduce-list f (car xs) (cdr xs)))))
        (else (let ((s (jolt-seq coll)))
                (if (jolt-nil? s) (jolt-invoke f)          ; (reduce f []) -> (f)
-                   (reduce-seq f (seq-first s) (jolt-seq (seq-more s))))))))
-    ((f init coll)
+                   (reduce-seq f (seq-first s) (jolt-seq (seq-more s))))))))))
+(define-syntax reduce-2-native
+  (syntax-rules ()
+    ((_ f init coll)
      ;; IReduceInit: a deftype/record OR reify with its own `reduce` method drives
      ;; the reduction, e.g. (reduce f init (reify clojure.lang.IReduceInit
      ;; (reduce [_ f i] ...))) or the same on a deftype. Its answer, a Reduced
@@ -2528,6 +2537,22 @@
        ((and jolt-reduce-iter-hook (jolt-reduce-iter-hook coll)) => (lambda (it) (reduce-iterator f init it)))
        ((and jolt-reduce-elems-hook (jolt-reduce-elems-hook coll)) => (lambda (xs) (reduce-list f init xs)))
        (else (reduce-seq f init (jolt-seq coll)))))))
+(define jolt-reduce-native
+  (case-lambda
+    ((f coll) (reduce-1-native f coll))
+    ((f init coll) (reduce-2-native f init coll))))
+(define reduce-asking
+  (case-lambda
+    ((f coll)
+     (let ((m (jolt-reduce-ext coll #f)))
+       (if m (jolt-invoke m coll f) (jolt-reduce-native f coll))))
+    ((f init coll)
+     (let ((m (jolt-reduce-ext coll #t)))
+       (if m (jolt-invoke m coll f init) (jolt-reduce-native f init coll))))))
+(define jolt-reduce
+  (case-lambda
+    ((f coll) (if jolt-reduce-ext (reduce-asking f coll) (reduce-1-native f coll)))
+    ((f init coll) (if jolt-reduce-ext (reduce-asking f init coll) (reduce-2-native f init coll)))))
 
 ;; Fold through a transient so a pvec/pmap/pset target is built in O(n): a
 ;; persistent pvec-conj copies its whole backing vector each step, making a naive
@@ -2550,6 +2575,7 @@
 ;; like 3-arity reduce.
 (define (into-fold f acc from)
   (cond
+    ((and jolt-reduce-ext (jolt-reduce-ext from #t)) => (lambda (m) (jolt-invoke m from f acc)))
     ((and (jrec? from) (jrec-plain? from)) (reduce-list f acc (jrec-plain-entries from)))
     ((iface-method from "reduce" 3)
      => (lambda (m) (let ((r (jolt-invoke m from f acc)))
@@ -2583,7 +2609,7 @@
          (jolt-persistent! t))))
     ;; ...and a plain record into a map the same way: its slots and extension
     ;; map straight into the transient, no entry objects (records-coll.ss)
-    ((and (pmap? to) (jrec? from) (jrec-plain? from))
+    ((and (pmap? to) (jrec? from) (jrec-plain? from) (not jolt-reduce-ext))
      (meta-carry to
        (let ((t (jolt-transient-new to)))
          (jrec-plain-kv-reduce from (lambda (acc k v) (tmap-put! t k v) acc) #f)
@@ -2722,9 +2748,29 @@
       ((or (jrec? coll) (jolt-map? coll)) (walk-entries (jolt-seq coll) init))
       (else (jolt-reduce-kv-walk f init coll)))))
 (define (jolt-reduce-kv f init coll)
-  (if (jolt-reduced? init)
-      (reduce-kv-reduced-init f init coll)
-      (jolt-reduce-kv-walk f init coll)))
+  (cond
+    ((or jolt-reduce-kv-ext jolt-reduce-ext) (reduce-kv-asking f init coll))
+    ((jolt-reduced? init) (reduce-kv-reduced-init f init coll))
+    (else (jolt-reduce-kv-walk f init coll))))
+(define (reduce-kv-asking f init coll)
+  (cond
+    ((and jolt-reduce-kv-ext (jolt-reduce-kv-ext coll)) => (lambda (m) (jolt-invoke m coll f init)))
+    (else (jolt-reduce-kv-native f init coll))))
+;; IKVReduce's impl for Object reduces COLL's entries, so a type that is no
+;; IKVReduce goes through its CollReduce impl when it has one.
+(define (jolt-reduce-kv-native f init coll)
+  (cond
+    ((and jolt-reduce-ext (not (pmap? coll)) (not (pvec? coll)) (not (htable-sorted-map? coll))
+          (not (iface-method coll "kvreduce" 3))
+          (jolt-reduce-ext coll #t))
+     => (lambda (m)
+          (let ((step (kv-step f))) (jolt-invoke m coll (lambda (acc e) (kv-entry-step step acc e)) init))))
+    ((jolt-reduced? init) (reduce-kv-reduced-init f init coll))
+    (else (jolt-reduce-kv-walk f init coll))))
+(define (kv-entry-step step acc e)
+  (cond ((jolt-map-entry? e) (step acc (jolt-nth e 0) (jolt-nth e 1)))
+        ((jolt-host-entry e) => (lambda (kv) (step acc (car kv) (cdr kv))))
+        (else (jolt-cast-throw e "java.util.Map$Entry"))))
 (define (jolt-reduce-kv-walk f init coll)
   (cond
     ;; a type's own kvreduce answers as it returns — reduced or not, as the
@@ -2765,10 +2811,7 @@
              ;; vector included) is the ClassCastException of that cast
              (else
               (let ((step (kv-step f)))
-                (reduce-seq (lambda (acc e)
-                              (cond ((jolt-map-entry? e) (step acc (jolt-nth e 0) (jolt-nth e 1)))
-                                    ((jolt-host-entry e) => (lambda (kv) (step acc (car kv) (cdr kv))))
-                                    (else (jolt-cast-throw e "java.util.Map$Entry"))))
+                (reduce-seq (lambda (acc e) (kv-entry-step step acc e))
                             init (jolt-seq coll)))))))
     (if (jolt-reduced? r) (jolt-reduced-val r) r)))
 

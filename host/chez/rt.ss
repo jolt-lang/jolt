@@ -4782,6 +4782,7 @@
 ;; library's zone/localized layer.
 (load "host/chez/java/tz-primitives.ss")
 (load "host/chez/java/inst-time.ss")
+(load "host/chez/java/simple-date-format.ss")
 
 ;; java.time is split (RFC 0008): the base VALUE types (Instant, LocalDate/Time/
 ;; DateTime, Duration, Period, Year/YearMonth, enums) are portable Clojure under

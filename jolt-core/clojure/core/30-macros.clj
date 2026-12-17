@@ -1184,12 +1184,20 @@
 ;; record name matches its "ns.Name" tag, and a query for a qualified host class
 ;; (java.util.Map) matches the canonical short tag (Map) extend registered it as.
 (defn extends? [protocol atype]
-  (if (jolt.host/retired-class? atype)
+  (cond
+    ;; not a protocol: no type extends it, but a class is asked of its interface
+    (nil? (:name protocol))
+    (if (nil? atype)
+      false
+      (throw (NullPointerException.
+              "Cannot invoke \"java.lang.Class.isAssignableFrom(java.lang.Class)\"")))
     ;; a redefined type's OLD class, which extenders holds as itself (its name
     ;; is the new class's, so only identity tells them apart)
+    (jolt.host/retired-class? atype)
     (boolean (some (fn [t] (identical? t atype)) (extenders protocol)))
+    :else
     (let [want (if (nil? atype) "nil" (cond (jolt.host/class-object? atype) (.getName atype)
-                                             (or (symbol? atype) (string? atype) (keyword? atype)) (name atype)
+                                             (symbol? atype) (name atype)
                                              :else (jolt.host/cast-throw atype "java.lang.Class")))
           suffix? (fn [long short]
                     (let [d (str "." short)]
@@ -1224,7 +1232,9 @@
       (when s
         (let [proto (first s)
               mmap (second s)
-              pname (name (get proto :name))]
+              pname (if-let [n (:name proto)]
+                      (name n)
+                      (throw (IllegalArgumentException. (str proto " is not a protocol"))))]
           (doseq [[k f] mmap]
             (register-method tname pname (name k) f)))
         (recur (nnext s))))))

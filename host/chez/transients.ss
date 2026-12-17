@@ -659,6 +659,10 @@
                  (tmap-freq-inc! t (sa-ustring-ref coll i))
                  (loop (fx+ i 1)))))
            (jolt-persistent! t))
+          ((and jolt-reduce-ext (jolt-reduce-ext coll #t))
+           => (lambda (m)
+                (jolt-persistent!
+                  (jolt-invoke m coll (lambda (acc x) (jolt-assoc! acc x (jolt-n-inc (jolt-get acc x 0)))) t))))
           ((and (jrec? coll) (jrec-plain? coll))
            (let loop ((xs (jrec-plain-entries coll)))
              (unless (null? xs)

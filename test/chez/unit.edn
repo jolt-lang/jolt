@@ -4094,6 +4094,17 @@
   ;; still answers.
   {:suite "date names" :expr "(do (jolt.host/register-extension! :date-names \"de-test\" {:months [\"Januar\" \"Februar\" \"März\" \"April\" \"Mai\" \"Juni\" \"Juli\" \"August\" \"September\" \"Oktober\" \"November\" \"Dezember\"]}) (.format (doto (java.text.SimpleDateFormat. \"MMMM\" 'de-test) (.setTimeZone (java.util.TimeZone/getTimeZone \"GMT\"))) (java.util.Date. 1393632000000)))" :expected "\"März\""}
 
+  ;; Time-zone names in a locale arrive through :zone-names the same way: :name
+  ;; answers z and zzzz, :match reads them, and a locale with no provider, or one
+  ;; that answers nil, reads English's and then the abbreviation core knows.
+  {:suite "zone names" :expr "(let [f (fn [p l] (doto (java.text.SimpleDateFormat. p l) (.setTimeZone (java.util.TimeZone/getTimeZone \"America/New_York\")))) d (java.util.Date. 1784116800000) before (.format (f \"z|zzzz\" \"xx\") d)] (jolt.host/register-extension! :zone-names \"xx\" {:name (fn [id secs full?] (when (= id \"America/New_York\") (str (if full? \"NY full \" \"NY \") secs))) :match (fn [s i ids] (when (.startsWith (subs s i) \"Osaka\") [(+ i 5) \"Asia/Tokyo\" :either]))}) (let [g (f \"yyyy zzzz HH\" \"xx-YY\")] [before (.format (f \"z|zzzz\" \"xx\") d) (.getTime (.parse g \"2026 Osaka 09\")) (.getID (.getTimeZone g)) (.format (doto (f \"z\" \"xx\") (.setTimeZone (java.util.TimeZone/getTimeZone \"Asia/Tokyo\"))) d)]))" :expected "[\"EDT|EDT\" \"NY 1784116800|NY full 1784116800\" 1767225600000 \"Asia/Tokyo\" \"JST\"]"}
+  ;; a provider's answer is final: a name it does not have is not looked for in core's own
+  {:suite "zone names" :expr "(let [f (fn [] (java.text.SimpleDateFormat. \"yyyy z\" \"yy\")) t #(try (.getID (.getTimeZone (doto (f) (.parse %)))) (catch java.text.ParseException e (.getErrorOffset e))) before (t \"2026 HST\")] (jolt.host/register-extension! :zone-names \"yy\" {:name (fn [id secs full?] nil) :match (fn [s i ids] (when (.startsWith (subs s i) \"Osaka\") [(+ i 5) \"Asia/Tokyo\" :either]))}) [before (t \"2026 Osaka\") (t \"2026 HST\")])" :expected "[\"Pacific/Honolulu\" \"Asia/Tokyo\" 5]"}
+  ;; a zone tzdata has only a number for reads as an offset a format can parse
+  {:suite "zone names" :expr "(let [f (fn [z] (doto (java.text.SimpleDateFormat. \"yyyy z\") (.setTimeZone (java.util.TimeZone/getTimeZone z)))) d (java.util.Date. 1784116800000)] [(.format (f \"Asia/Dubai\") d) (.format (f \"Etc/GMT+3\") d) (.getTime (.parse (f \"UTC\") \"2026 GMT+04:00\"))])" :expected "[\"2026 GMT+04:00\" \"2026 GMT-03:00\" 1767211200000]"}
+  ;; :am-pm, :eras and :week ride on :date-names
+  {:suite "date names" :expr "(do (jolt.host/register-extension! :date-names \"mon-test\" {:am-pm [\"vm\" \"nm\"] :eras [\"v\" \"n\"] :week [2 4]}) (let [f (doto (java.text.SimpleDateFormat. \"G a w YYYY W\" \"mon-test\") (.setTimeZone (java.util.TimeZone/getTimeZone \"UTC\")))] [(.format f (java.util.Date. 1798718400000)) (.getTime (.parse (doto (java.text.SimpleDateFormat. \"h a\" \"mon-test\") (.setTimeZone (java.util.TimeZone/getTimeZone \"UTC\"))) \"3 NM\"))]))" :expected "[\"n nm 53 2026 5\" 54000000]"}
+
   ;; ---- java.lang.Throwable: one inherited surface -------------------------
   ;; These were split between the raw-condition arm and the ex-info arm, so a
   ;; method existed on one kind of throwable and not the other. .printStackTrace
