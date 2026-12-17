@@ -134,7 +134,9 @@
   (when (seq coll) coll))
 
 (defn filterv [pred coll]
-  (vec (filter pred coll)))
+  (if (clojure.core/__reduces-itself? coll)
+    (persistent! (reduce (fn [v o] (if (pred o) (conj! v o) v)) (transient []) coll))
+    (vec (filter pred coll))))
 
 ;; Greatest/least x by (k x). Canonical Clojure multi-arity: the first pair uses
 ;; strict < / > and the fold uses <= / >= — this exact ordering reproduces the

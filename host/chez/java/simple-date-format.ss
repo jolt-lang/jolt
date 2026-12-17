@@ -248,8 +248,8 @@
                       ((> m1 5) (+ j 1))
                       (else (cons (+ (* h 3600) (* 60 (+ (* 10 m1) m2))) (+ j 2)))))))))))))
 
-;; The abbreviations core reads on its own, each the zone the JVM takes it for.
-;; The rest, and every full name, come from the :zone-names point.
+;; The abbreviations core reads on its own, each the zone the JVM takes it for. With
+;; a provider at the :zone-names point that decides them all, full names included.
 (define sdf-zone-abbrevs
   (let ((e (lambda (name id kind) (cons (sdf-fold name) (cons id kind)))))
     (list (e "UTC" "UTC" 'either)
@@ -286,7 +286,8 @@
 (define (sdf-zone-name st text i)
   (let* ((zones (list (sdf-zone st) (default-timezone)))
          (found (zone-names-match text i (map tz-id zones) (sdf-locale st))))
-    (or found
+    (if (or found (zone-names-fn kw-zone-match (sdf-locale st)))
+        found
         (let loop ((l (list (sdf-own-abbrevs (car zones)) (sdf-own-abbrevs (cadr zones)) sdf-zone-abbrevs)))
           (and (pair? l) (or (sdf-match-name text i (car l)) (loop (cdr l))))))))
 

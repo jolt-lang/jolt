@@ -2170,6 +2170,7 @@
 
 (define (register-protocol-method type-tag proto method fn)
   (protocol-impl-hook proto method fn)
+  (note-reduce-impl! type-tag proto fn)
   (jolt-with-mutex
     rec-tbl-mu
     (set! jolt-proto-epoch (fx+ jolt-proto-epoch 1))
@@ -3148,6 +3149,159 @@
        method-name
        obj
        (value-host-tags obj)))))
+
+(define reduce-internal-ext? #f)
+
+(define reduce-host-ext? #f)
+
+(define reduce-core-loading? #t)
+
+(define reduce-seq-impls '())
+
+(define reduce-core-impls '())
+
+(define reduce-protocol-prefix "clojure.core.protocols/")
+
+(define (reduce-protocol? proto)
+  (let ((n (string-length reduce-protocol-prefix)))
+    (and (fx>? (string-length proto) n)
+         (char=? (string-ref proto (fx- n 1)) #\/)
+         (string=? (substring proto 0 n) reduce-protocol-prefix)
+         (member
+           (substring proto n (string-length proto))
+           '("CollReduce" "InternalReduce" "IKVReduce"))
+         #t)))
+
+(define (note-reduce-impl! type-tag proto fn)
+  (when (reduce-protocol? proto)
+    (cond
+      (reduce-core-loading?
+       (if (and (string=?
+                  proto
+                  "clojure.core.protocols/CollReduce")
+                (member
+                  type-tag
+                  '("Object" "ASeq" "LazySeq" "PersistentVector")))
+           (set! reduce-seq-impls (cons fn reduce-seq-impls))
+           (set! reduce-core-impls (cons fn reduce-core-impls))))
+      (else
+       (when (and type-tag
+                  (not (hashtable-ref chez-deftype-tag-set type-tag #f)))
+         (set! reduce-host-ext? #t))
+       (cond
+         ((string=? proto "clojure.core.protocols/IKVReduce")
+          (set! jolt-reduce-kv-ext kv-reduce-ext))
+         (else
+          (when (string=?
+                  proto
+                  "clojure.core.protocols/InternalReduce")
+            (set! reduce-internal-ext? #t))
+          (set! jolt-reduce-ext coll-reduce-ext)))))))
+
+(def-var!
+  "clojure.core"
+  "__core-reduce-impls-done!"
+  (lambda () (set! reduce-core-loading? #f) jolt-nil))
+
+(define (reduce-own-impl proto method v)
+  (if (jrec? v)
+      (and (jrec-method v method)
+           (let ((desc (jrec-desc v)))
+             (or (find-protocol-method-desc desc proto method)
+                 (find-protocol-method (jrdesc-rtag desc) proto method))))
+      (and (not (reify-proto-retired? v proto))
+           (reify-method-ref v method))))
+
+(define (coll-reduce-ext coll init?)
+  (let ((own? (or (jrec? coll) (jreify? coll))))
+    (cond
+      ((pvec? coll) #f)
+      ((and own?
+            (if init?
+                (iface-method coll "reduce" 3)
+                (declares-ireduce? coll)))
+       #f)
+      ((and own?
+            (reduce-own-impl
+              "clojure.core.protocols/CollReduce"
+              "coll-reduce"
+              coll)))
+      ((or reduce-host-ext? (and own? reduce-internal-ext?))
+       (let ((m (protocol-resolve
+                  "clojure.core.protocols/CollReduce"
+                  "coll-reduce"
+                  coll)))
+         (cond
+           ((memq m reduce-seq-impls)
+            (and reduce-internal-ext? seq-reduce-internal))
+           ((memq m reduce-core-impls) #f)
+           (else m))))
+      (else #f))))
+
+(define seq-reduce-internal
+  (let ((run (lambda (s f init)
+               (jolt-invoke
+                 (protocol-resolve
+                   "clojure.core.protocols/InternalReduce"
+                   "internal-reduce"
+                   s)
+                 s
+                 f
+                 init))))
+    (case-lambda
+      ((coll f)
+       (let ((s (jolt-seq coll)))
+         (if (jolt-nil? s)
+             (jolt-invoke f)
+             (run (jolt-seq (seq-more s)) f (seq-first s)))))
+      ((coll f init) (run (jolt-seq coll) f init)))))
+
+(define (kv-reduce-ext coll)
+  (cond
+    ((or (pmap? coll) (pvec? coll)) #f)
+    ((and (or (jrec? coll) (jreify? coll))
+          (reduce-own-impl
+            "clojure.core.protocols/IKVReduce"
+            "kv-reduce"
+            coll)))
+    (reduce-host-ext?
+     (let ((m (protocol-resolve
+                "clojure.core.protocols/IKVReduce"
+                "kv-reduce"
+                coll)))
+       (and (not (memq m reduce-core-impls)) m)))
+    (else #f)))
+
+(def-var!
+  "clojure.core"
+  "__reduce-native"
+  jolt-reduce-native)
+
+(def-var!
+  "clojure.core"
+  "__reduce-kv-native"
+  jolt-reduce-kv-native)
+
+(def-var!
+  "clojure.core"
+  "__seq-reduce"
+  (case-lambda
+    ((coll f)
+     (if reduce-internal-ext?
+         (seq-reduce-internal coll f)
+         (jolt-reduce-native f coll)))
+    ((coll f init)
+     (if reduce-internal-ext?
+         (seq-reduce-internal coll f init)
+         (jolt-reduce-native f init coll)))))
+
+(def-var!
+  "clojure.core"
+  "__reduces-itself?"
+  (lambda (coll)
+    (and (or (iface-method coll "reduce" 3)
+             (and jolt-reduce-ext (jolt-reduce-ext coll #t)))
+         #t)))
 
 (define (protocol-dispatch1 proto-name method-name obj)
   ((protocol-resolve proto-name method-name obj) obj))
@@ -5016,7 +5170,9 @@
       (for-each
         (lambda (m fn)
           (for-each
-            (lambda (p) (protocol-impl-hook p m fn))
+            (lambda (p)
+              (protocol-impl-hook p m fn)
+              (note-reduce-impl! #f p fn))
             (vector-ref layout 1)))
         (vector-ref layout 4)
         fns))
@@ -5231,7 +5387,7 @@
     (vector-for-each
       (lambda (tag)
         (let ((ti (hashtable-ref type-registry tag #f)))
-          (when ti
+          (when (and ti (string? pn-str))
             (let ((pi (hashtable-ref ti pn-str #f)))
               (when (and pi (hashtable-ref pi extend-mark #f))
                 (let ((r (let loop ((rs retired))

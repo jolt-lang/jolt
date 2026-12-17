@@ -20,6 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `rangeRefinedBy`, `ChronoUnit` has `getDuration`, and `Month` has
   `firstDayOfYear`.
 
+- `(TimeZone/getAvailableIDs)` lists the JDK's 632 ids, and with a raw offset the
+  ids that have it.
+
 ### Changed
 
 - **java.time values print as on the JVM.** `(pr-str (LocalDate/now))` is
@@ -51,8 +54,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `String.`, `StringBuilder.`, `ArrayList.`, `BigInteger.`, `File.`, `Date.`
     and `Thread.` with an argument no constructor has.
 
+- `satisfies?` aside, a value that is no protocol is refused as the JVM does:
+  `extend` throws `IllegalArgumentException`, `extends?` a
+  `NullPointerException`, and `extenders` answers nil. `extends?` takes no
+  string for a type.
+
 ### Fixed
 
+- **`reduce` uses a type's own `CollReduce` and `IKVReduce`.** A type extended to
+  either in `clojure.core.protocols`, or a deftype, reify or record declaring
+  one, was walked as a seq or refused. `reduce`, `reduce-kv`, `transduce`,
+  `into`, `mapv`, `filterv`, `group-by` and `frequencies` all go through it, and
+  `InternalReduce` is honoured for a seq type. `clojure.core.protocols` is loaded
+  from the start and extends its protocols to core's types, so `(extends?
+  clojure.core.protocols/CollReduce Object)` is true.
 - **`SimpleDateFormat` read a zone's name as UTC.** Parsing `PST`, `EST`, `CET`
   or any other name ignored it, so the instant was hours off. The name now
   decides the offset, and one it does not know is a `ParseException`.
@@ -104,6 +119,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   regions; they read as UTC. An id nobody knows is `GMT` and `GMT+5` is
   `GMT+05:00`, as on the JVM, where the id was kept as written. `TimeZone/SHORT`
   and `TimeZone/LONG` are defined.
+- `US/Pacific`, `NZ`, `CET` and the tz database's other older names are found
+  where the host ships without them, as Debian and Ubuntu do; they read as `GMT`
+  there. The JDK's `SystemV/` zones are known everywhere, and `EST`, `MST` and
+  `HST` have one offset for all dates.
+- `getRawOffset` and `useDaylightTime` read a zone's last rules, as the JDK does,
+  so British Columbia's move to one offset at the end of 2026 shows.
+- `filterv` takes an `IReduceInit` that is no seq.
+- `partition` looks at its size when a partition is asked for, and 2.0 or 1.5 is
+  never a partition's count, as on the JVM.
+- `vswap!` refuses a value that is no volatile, `(unchecked-char \a)` is `\a`,
+  and `(unchecked-float nil)` names the method the JVM does.
 
 ## [0.8.35] - 2026-12-16
 

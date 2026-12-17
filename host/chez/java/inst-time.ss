@@ -395,8 +395,11 @@
           ((string-ci=? body "Z") 0)
           (else (tz-parse-offset body)))))
 
-(define tz-probe-jan 1767225600)         ; 2026-01-01T00:00:00Z
-(define tz-probe-jul 1782864000)         ; 2026-07-01T00:00:00Z
+;; Far enough on that a change already decided has happened (British Columbia
+;; stays on daylight time from the end of 2026), as the JDK reads a zone's last
+;; rules, and still inside a 32-bit time.
+(define tz-probe-jan 2114380800)         ; 2037-01-01T00:00:00Z
+(define tz-probe-jul 2130019200)         ; 2037-07-01T00:00:00Z
 
 ;; The three-letter ids TimeZone knows besides the tz database's own, and the
 ;; region each stands for (ZoneId.SHORT_IDS; EST, MST and HST are zones already).
@@ -618,14 +621,18 @@
 (define kw-zone-names (keyword #f "zone-names"))
 (define kw-zone-name (keyword #f "name"))
 (define kw-zone-match (keyword #f "match"))
-;; what FIELD of the point answers for ARGS in a locale, English's answer standing
-;; in for a locale with none: #f when there is no provider or it has no answer.
+;; what FIELD of the point answers for ARGS in a locale, English's provider standing
+;; in for a locale with none: #f when there is no provider or it has no answer. A
+;; locale's own provider is not second-guessed, so a name it does not have is none.
 (define (zone-names-ask field loc args)
-  (define (ask loc)
+  (let* ((f (zone-names-fn field loc))
+         (r (if f (apply jolt-invoke f args) jolt-nil)))
+    (and (not (jolt-nil? r)) r)))
+(define (zone-names-fn field loc)         ; #f when no provider has one
+  (define (look loc)
     (let ((f (jolt-get-dispatch (jolt-extension-value kw-zone-names loc) field jolt-nil)))
-      (and (not (jolt-nil? f))
-           (let ((r (apply jolt-invoke f args))) (and (not (jolt-nil? r)) r)))))
-  (or (and loc (ask loc)) (ask "en")))
+      (and (not (jolt-nil? f)) f)))
+  (or (and loc (look loc)) (look "en")))
 (define (zone-names-match text i ids loc)     ; -> (end id . kind) | #f
   (let ((m (zone-names-ask kw-zone-match loc (list text i (apply jolt-vector ids)))))
     (and m (let ((l (seq->list (jolt-seq m))))
@@ -740,8 +747,9 @@
 (define (tz-known-id? id)
   (or (string=? id "GMT") (string=? id "UTC") (not (eq? id (tz-region id)))
       (and (tz-name-shape? id) (not (member id '("Factory" "ROC")))
-           ;; a host with no tz files cannot tell, and keeps the id
-           (or (tzp-tzif-lookup-entry id) (not (tzp-tzif-lookup-entry "America/New_York")))
+           ;; a host with no tz files cannot tell a newer id, and keeps it
+           (or (tzp-tzif-lookup-entry id) (tzp-listed-zone? id)
+               (not (tzp-tzif-lookup-entry "America/New_York")))
            #t)))
 ;; The last id asked for and what it came to, one immutable pair in one slot, so
 ;; a format in a loop does not work its zone's id out again each time.
@@ -760,10 +768,24 @@
          (or (tz-gmt-custom-id id) "GMT"))
         ((tz-known-id? id) id)
         (else "GMT")))
+;; getAvailableIDs: every id, or the ones whose raw offset is the one given, which
+;; the JDK answers sorted.
+(define tz-tz-database-short-ids '("EST" "HST" "MST"))
+(define (tz-available-ids)
+  (append (tzp-zone-ids) tz-tz-database-short-ids (map car tz-short-ids)))
+(define (tz-string-array ids) (make-jolt-array (list->vector ids) (na-name-kind "java.lang.String")))
+(define timezone-available-ids
+  (case-lambda
+    (() (tz-string-array (tz-available-ids)))
+    ((raw)
+     (let ((raw (->idx raw)))
+       (tz-string-array
+         (list-sort string<? (filter (lambda (id) (eqv? raw (* 1000 (tz-raw-offset-seconds id)))) (tz-available-ids))))))))
 (define timezone-statics
   (list (cons "SHORT" 0)
         (cons "LONG" 1)
         (cons "getTimeZone" timezone-get)
+        (cons "getAvailableIDs" timezone-available-ids)
         (cons "getDefault" (lambda () (timezone-of (system-tz-id))))
         (cons "setDefault" (lambda (tz) (set! tz-default-override (if (jolt-nil? tz) #f (tz-id tz))) jolt-nil))))
 (register-class-statics! "TimeZone" timezone-statics)

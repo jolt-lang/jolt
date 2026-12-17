@@ -17,7 +17,7 @@
 ;; so the swap is a direct call at its own arity, never a rest list and apply.
 ;; Like the reference it names vol twice.
 (defmacro vswap! [vol f & args]
-  `(vreset! ~vol (~f (deref ~vol) ~@args)))
+  `(vreset! ~vol (~f (jolt.host/volatile-deref ~vol) ~@args)))
 
 (defn ffirst [coll] (first (first coll)))
 (defn nfirst [coll] (next (first coll)))
