@@ -96,8 +96,15 @@
       (nilable? cur)))
 (defn- narrow-type-tests [tenv test]
   (reduce-kv (fn [te nm pred]
-               (let [t (get type-test-preds pred)]
-                 (if (narrowable? (get te nm) t) (assoc te nm t) te)))
+               (let [t (get type-test-preds pred)
+                     cur (get te nm)
+                     base (strip-nilable cur)]
+                 (cond
+                   ;; the test only ruled nil out: keep what the base knows, as
+                   ;; (number? x) on a double-or-nil leaves a double
+                   (and (nilable? cur) (pred-on pred base (constantly false))) (assoc te nm base)
+                   (narrowable? cur t) (assoc te nm t)
+                   :else te)))
              tenv (truthy-type-tests test)))
 
 (defn- narrow-nonnil [tenv nm]

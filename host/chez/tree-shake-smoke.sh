@@ -253,34 +253,35 @@ run_local_case allow-dynamic-partial-app app.core "" "" bail "" \
 run_local_case allow-dynamic-eval-app app.core "" "" bail "" \
   "  app.core/compute -> clojure.core/eval"
 
-# Whole-program inference ignores --tree-shake-dead defs: wp-dead-app has a live
-# hot fn called with a flonum from -main, and an unreachable dead def calling it
-# with a string. Before the wp input filter, dead's call site joined hot's param
-# to :any and the live body stayed generic; now dead is filtered out of the
-# fixpoint, so the shaken app unit unboxes hot to fl* while the output matches.
-wpdead="$root/test/chez/wp-dead-app"
-if [ -d "$wpdead" ]; then
-  wd0="$tmp/wp-dead-plain"; wd1="$tmp/wp-dead-shake"
-  if ! JOLT_PWD="$wpdead" "$jolt" build -m app.core -o "$wd0" >"$tmp/wpd0-out" 2>&1; then
-    echo "  - wp-dead-app: FAIL (default build)"; tail -5 "$tmp/wpd0-out" | sed 's/^/      /'; fail=1
-  elif ! JOLT_PWD="$wpdead" "$jolt" build -m app.core -o "$wd1" --tree-shake >"$tmp/wpd1-out" 2>&1; then
-    echo "  - wp-dead-app: FAIL (--tree-shake build)"; tail -5 "$tmp/wpd1-out" | sed 's/^/      /'; fail=1
-  else
-    wdo0="$(cd "$wpdead" && "$wd0" 2>&1)"; wdo1="$(cd "$wpdead" && "$wd1" 2>&1)"
-    if [ "$wdo0" != "$wdo1" ] || [ "$wdo1" != "9.0" ]; then
-      echo "  - wp-dead-app: FAIL (output differs: plain='$wdo0' shake='$wdo1')"; fail=1
-    elif ! grep -q 'fl\*' "$wd1.build"/app-[0-9]*.ss 2>/dev/null; then
-      echo "  - wp-dead-app: FAIL (dead caller still widened hot; shaken app unit lacks fl*)"; fail=1
-    else
-      echo "  - wp-dead-app: ok (dead def filtered; hot unboxes to fl*)"
-    fi
-  fi
+# Whole-program inference types a shaken program from the code it keeps:
+# wp-dead-app's dead def calls hot with a string, and hot unboxes to fl* only
+# when that call is left out.
+run_local_case wp-dead-app app.core "" '"app.core" "dead"'
+if [ -d "$tmp/wp-dead-app-shake.build" ] && ! grep -q 'fl\*' "$tmp/wp-dead-app-shake.build"/app-[0-9]*.ss; then
+  echo "  - wp-dead-app: FAIL (the dead caller still widened hot: no fl* in the shaken app)"; fail=1
 fi
-
-# Macro/definline expander vars retained through #' are runtime-callable defs.
-# Their alien string calls must join hot's numeric caller, in the initial WP
-# universe and after any all-nodes retry, or the emitted hot fl* rejects them.
+# Calls the fixpoint has to see or allow for, each of which gave a wrong answer
+# or crashed: from a macro's expander, ns metadata, a #tag's form, through #'f,
+# and to a ^:redef fn. The printed answers are the interpreter's.
 run_local_case wp-macro-app app.main "" ""
+run_local_case wp-open-calls-app app.core "" ""
+# Values the inference types: every way to write a record field, a field that
+# may be nil, an element that is not there. A wrong type crashes the binary.
+run_local_case wp-typed-values-app app.core "" ""
+# A dead fn's inlined callee keeps a def whose init runs at load, which only the
+# emitted program shows: the build emits twice, the second time from clean
+# inline and link state, so the forward reference still fails.
+JOLT_WP_TRACE=1 run_local_case wp-retry-app app.core "" ""
+if [ -f "$tmp/wp-retry-app-shake-out" ] && ! grep -q 'emitting again' "$tmp/wp-retry-app-shake-out"; then
+  echo "  - wp-retry-app: FAIL (the fixture no longer makes the build emit again)"; fail=1
+fi
+for c in "wp-open-calls-app:9.0 9 [1 4] 16 3.0 6" "wp-retry-app:threw 3 9.0" \
+         "wp-typed-values-app:ok"; do
+  b="$tmp/${c%%:*}-shake"
+  if [ -x "$b" ] && [ "$("$b" 2>&1 | tr '\n' ' ' | sed 's/ $//')" != "${c#*:}" ]; then
+    echo "  - ${c%%:*}: FAIL (want '${c#*:}', got '$("$b" 2>&1 | head -5)')"; fail=1
+  fi
+done
 
 # …and a WRONG vouch fails by name. allow-dynamic-wrong-app vouches for a
 # dynaload whose computed require RUNS at -main and names a namespace the build

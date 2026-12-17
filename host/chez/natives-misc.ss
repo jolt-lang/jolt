@@ -77,8 +77,6 @@
                 (fxior (fxarithmetic-shift-left (bytevector-u8-ref b 14) 8) (bytevector-u8-ref b 15)))))
     (make-juuid msb lsb #f)))
 
-;; parse-uuid: validate the canonical shape (8-4-4-4-12 hex), lowercase, -> uuid;
-;; nil if the string doesn't conform (Clojure parse-uuid), error on a non-string.
 (define (hex-char? c) (or (and (char>=? c #\0) (char<=? c #\9))
                           (and (char>=? c #\a) (char<=? c #\f))
                           (and (char>=? c #\A) (char<=? c #\F))))
@@ -141,18 +139,19 @@
                                (fxand t6 #xFFFF) (fxand t7 #xFFFF))
                 (if (fx=? (fxand all #x10000) 0) s #f))))))
 
-;; #uuid literal -> a uuid value (the emitter lowers the :uuid node to this). The
-;; reader already validated the shape; falls back to JVM parser for direct
-;; default-data-readers calls.
+;; #uuid literal -> a uuid value (the emitter lowers the :uuid node to this), and
+;; the uuid entry of default-data-readers: UUID/fromString of a string.
 (define (jolt-uuid-from-string s)
-  (or (uuid-try-parse-canonical s)
-      (uuid-from-string-jvm s)))
+  (unless (string? s)
+    (throw-jvm (quote IllegalArgumentException) "#uuid data reader expected string"))
+  (uuid-from-string-jvm s))
 
+;; parse-uuid: UUID/fromString, with nil for a string it refuses and an error on a
+;; non-string.
 (define (jolt-parse-uuid s)
   (cond ((jolt-nil? s) (throw-jvm (quote NullPointerException) jolt-nil))   ; parse-uuid's (.length s)
         ((not (string? s)) (throw-jvm (quote ClassCastException) (string-append (jolt-final-str s) " cannot be cast to java.lang.String")))
-        ((uuid-try-parse-canonical s))
-        (else jolt-nil)))
+        (else (let ((u (uuid-parse s))) (if (string? u) jolt-nil u)))))
 
 ;; uuid? / random-uuid / parse-uuid are OVERLAY fns (they read :jolt/type), so
 ;; the prelude would clobber a def-var! here — they're asserted in post-prelude.ss.
@@ -177,36 +176,38 @@
             ((char=? (string-ref s i) #\-)
              (loop (fx+ i 1) (fx+ i 1) (cons (substring s start i) acc)))
             (else (loop (fx+ i 1) start acc))))))
+;; UUID.fromString's grammar past the canonical shape: at most 36 characters, five
+;; groups of hex digits, each a non-negative long masked to its width. The uuid,
+;; or the message of the JDK's IllegalArgumentException.
+(define (uuid-parse s)
+  (define (part-u p)                    ; a group's value, or #f
+    (let ((n (string-length p)))
+      (and (fx<=? 1 n 36)
+           (let loop ((i 0) (acc 0))
+             (if (fx=? i n)
+                 (and (<= acc #x7FFFFFFFFFFFFFFF) acc)
+                 (let ((c (string-ref p i)))
+                   (and (hex-char? c)
+                        (loop (fx+ i 1) (+ (* acc 16) (uuid-hexv c))))))))))
+  (or (uuid-try-parse-canonical s)
+      (if (fx>? (string-length s) 36)
+          "UUID string too large"
+          (let ((ps (map part-u (uuid-split-dashes s))))
+            (if (and (= (length ps) 5) (for-all values ps))
+                (apply (lambda (p0 p1 p2 p3 p4)
+                         (uuid-from-halves
+                          (bitwise-ior (bitwise-arithmetic-shift-left (bitwise-and p0 #xFFFFFFFF) 32)
+                                       (bitwise-arithmetic-shift-left (bitwise-and p1 #xFFFF) 16)
+                                       (bitwise-and p2 #xFFFF))
+                          (bitwise-ior (bitwise-arithmetic-shift-left (bitwise-and p3 #xFFFF) 48)
+                                       (bitwise-and p4 #xFFFFFFFFFFFF))))
+                       ps)
+                (string-append "Invalid UUID string: " s))))))
 (define (uuid-from-string-jvm s0)
   (when (jolt-nil? s0)
     (throw-jvm (quote NullPointerException) "Cannot invoke \"String.length()\" because \"name\" is null"))
-  (let ((s (jolt-str-render-one s0)))
-    (or (uuid-try-parse-canonical s)
-        (let ()
-          (define (bad!)
-            (throw-jvm (quote IllegalArgumentException) (string-append "Invalid UUID string: " s)))
-          (define (part-u p)          ; unsigned hex value; JVM parses each group as a signed long
-            (let ((n (string-length p)))
-              (when (or (fx=? n 0) (fx>? n 16)) (bad!))
-              (let loop ((i 0) (acc 0))
-                (if (fx=? i n)
-                    (if (> acc #x7FFFFFFFFFFFFFFF) (bad!) acc)
-                    (let ((c (string-ref p i)))
-                      (if (hex-char? c)
-                          (loop (fx+ i 1) (+ (* acc 16) (uuid-hexv (char-downcase c))))
-                          (bad!)))))))
-          (let ((parts (uuid-split-dashes s)))
-            (if (not (= (length parts) 5))
-                (bad!)
-                (let ((p0 (part-u (car parts)))    (p1 (part-u (cadr parts)))
-                      (p2 (part-u (caddr parts)))  (p3 (part-u (cadddr parts)))
-                      (p4 (part-u (car (cddddr parts)))))
-                  (uuid-from-halves
-                   (bitwise-ior (bitwise-arithmetic-shift-left (bitwise-and p0 #xFFFFFFFF) 32)
-                                (bitwise-arithmetic-shift-left (bitwise-and p1 #xFFFF) 16)
-                                (bitwise-and p2 #xFFFF))
-                   (bitwise-ior (bitwise-arithmetic-shift-left (bitwise-and p3 #xFFFF) 48)
-                                (bitwise-and p4 #xFFFFFFFFFFFF))))))))))
+  (let ((u (uuid-parse (jolt-str-render-one s0))))
+    (if (string? u) (throw-jvm (quote IllegalArgumentException) u) u)))
 (define (uuid-norm-s64 n)
   (if (fixnum? n)
       n
@@ -283,13 +284,22 @@
              ((exact? n) (and (exact? o) (eq? (integer? n) (integer? o)) (= n o)))
              (else (eqv? n o)))))
 ;; Objects.equals: a's own .equals, null-safe — the seam java.util.Objects, an
-;; Optional's and a tagged literal's equality share. Numbers and strings answer
-;; here directly so the test needs no host method table.
+;; Optional's and a tagged literal's equality share, and the key test of every
+;; java.util map and set. The common keys answer here directly, without the host
+;; method table, whose by-name walk made a HashMap of keyword or vector keys
+;; several times slower: a keyword's .equals is identity, a boolean's is too
+;; here, a symbol's and a character's are =, and a persistent collection's is
+;; records-dispatch.ss jolt-dot-equals (no deftype can stand in for one).
 (define (objects-equals? a b)
   (cond ((eq? a b) #t)
         ((jolt-nil? a) #f)
         ((number? a) (java-number-equals? a b))
         ((string? a) (and (string? b) (string=? a b)))
+        ((or (keyword-t? a) (boolean? a)) #f)
+        ((symbol-t? a) (jolt=2 a b))
+        ((char? a) (and (char? b) (char=? a b)))
+        ((or (pvec? a) (pmap? a) (pset? a) (cseq? a) (empty-list-t? a))
+         (jolt-dot-equals a b))
         (else (jolt-truthy? (record-method-dispatch a "equals" (jolt-list b))))))
 ;; two tagged literals are = iff tag and form are .equals, as TaggedLiteral.equals
 ;; is (so 1.0 and (float 1.0) forms differ, where = would call them equal) — they

@@ -878,6 +878,11 @@
 (defn- all-vals-total? [node]
   (every? (fn [pr] (total? (nth pr 1))) (get node :pairs)))
 
+;; The field value V standing where a lookup read it. The lookup answered an
+;; Object on the JVM, so a flonum there is a boxed one: (/ (:x (->P 1.5)) 0)
+;; raises (jolt.passes.numeric boxed-result?).
+(defn- read-val [v] (assoc v :boxed-param true))
+
 (defn- map-val
   "The value IR at scalar key k in a const-key map node, or a nil constant when k
   is absent (struct-eligible literal: a missing key reads nil, like the back end)."
@@ -886,7 +891,7 @@
     (loop [i 0]
       (if (< i n)
         (let [pr (nth prs i)]
-          (if (= (get (nth pr 0) :val) k) (nth pr 1) (recur (inc i))))
+          (if (= (get (nth pr 0) :val) k) (read-val (nth pr 1)) (recur (inc i))))
         {:op :const :val nil}))))
 
 (defn lookup-key
@@ -1023,7 +1028,10 @@
 ;;     vals), and the arg count must equal the field count (a positional call);
 ;;   - a record answers the virtual :jolt/deftype key with its type tag and any
 ;;     other non-field key with nil — neither is a positional arg, so we only
-;;     fold DECLARED-field reads and keep the allocation otherwise.
+;;     fold DECLARED-field reads and keep the allocation otherwise;
+;;   - only a defrecord: a bare deftype has no key lookup of its own, so
+;;     (:k (->T a)) is not a read of a (rec-ctor-shape). Its ctor is still a
+;;     pure, allocating call (ctor-shape).
 
 (defn- ctor-shape
   "If node is a record-constructor :invoke (its :fn a :var whose ns/name is a
@@ -1039,6 +1047,13 @@
             nil))
         nil))
     nil))
+
+(defn- rec-ctor-shape
+  "ctor-shape, for a defrecord's ctor only: what a keyword lookup on the value
+  may fold through."
+  [node]
+  (let [rs (ctor-shape node)]
+    (if (get rs :record) rs nil)))
 
 (defn- ctor-all-args-pure? [node] (every? pure? (get node :args)))
 ;; total variant — for the (:k (->Rec …)) fold, where every arg EXCEPT the one at k
@@ -1056,9 +1071,14 @@
 
 (defn- ctor-val
   "The positional arg IR at declared field k of record ctor node (shape rs). Only
-  called for a key known to be a field, so the index is always present."
+  called for a key known to be a field, so the index is always present. A
+  ^double field holds what its constructor widened the argument to."
   [ctor rs k]
-  (nth (get ctor :args) (field-index (get rs :fields) k)))
+  (let [i (field-index (get rs :fields) k) v (nth (get ctor :args) i)]
+    (read-val (if (and (= "double" (nth (vec (get rs :tags)) i nil))
+                       (not (and (= :const (get v :op)) (float? (get v :val)))))
+                (coerce-node :double v)
+                v))))
 
 (defn- collect-keys!
   "Accumulate (into atom acc) every constant-keyword lookup key applied to local
@@ -1100,7 +1120,7 @@
   [node nm src hoisted]
   (let [k (lookup-key node nm)]
     (if k
-      (let [h (get hoisted k)] (if h h (src-val src k)))
+      (let [h (get hoisted k)] (if h (read-val h) (src-val src k)))
       ;; the caller's escape check guarantees nm is never rebound below, so we
       ;; recurse uniformly into every child — leaving any lookup of nm
       ;; un-substituted would dangle.
@@ -1201,7 +1221,7 @@
       (let [m (nth args 0) k (get f :val)]
         (if (and (= :map (get m :op)) (const-key-map? m) (all-vals-total? m))
           (do (mark!) (map-val m k))
-          (let [rs (ctor-shape m)]
+          (let [rs (rec-ctor-shape m)]
             (if (and rs (ctor-all-args-total? m) (field-index (get rs :fields) k))
               (do (mark!) (ctor-val m rs k))
               node))))
@@ -1226,7 +1246,7 @@
         ;; be total); a record requires every field be read (lookups-all-fields?
         ;; below), so its args are all relocated, not discarded — pure is enough.
         ismap (and (= :map (get init :op)) (const-key-map? init) (all-vals-total? init))
-        rs (when (not ismap) (ctor-shape init))
+        rs (when (not ismap) (rec-ctor-shape init))
         isrec (and rs (ctor-all-args-pure? init))]
     (and (or ismap isrec)
          (not (any-binding-named? tail nm))

@@ -5,7 +5,8 @@
 ;; An edge-triggered registration reports a change, not a state, so the cases pin
 ;; what that depends on. An edge that lands while nobody waits must be kept for the
 ;; next wait (TOKEN), and a fiber that has seen it parks again. forget! must take the registration
-;; away, so the next owner of the number starts clean (REUSE). Every waiter on a
+;; away, so the next owner of the number starts clean (REUSE), and an edge the
+;; poller read for the old owner must not wake the new one (STALE-EDGE). Every waiter on a
 ;; direction hears an edge (SHARED). cancel! with a crowd parked returns each
 ;; waiter once (CANCEL-MANY), forget! with waiters and an edge in flight resumes
 ;; nobody twice (FORGET-STRAGGLER), closing a socket under a leaving read leaves
@@ -117,6 +118,36 @@
       (when-not (woke? r2) (fail! "a wait on a reused fd number was not woken" {:old x :new x2}))
       (close-pair x2 y2))))
 
+;; ---- STALE-EDGE: an edge read for a forgotten record wakes nobody -------------
+;; The poller takes an event out of the kernel and only then looks its fd up. If
+;; the owner forgot the fd in between and the number has a new owner parked on
+;; it, the lookup finds the NEW record: the old edge woke a wait it was never for
+;; (FORGET-STRAGGLER's "never parked" on a slow runner). The race is replayed
+;; here by handing the poller's event step the old record's event directly.
+(def ^:private rec-of @#'jolt.io-poller/rec-of)
+(def ^:private process-events! @#'jolt.io-poller/process-events-persistent!)
+
+(defn- case-stale-edge []
+  (reset! progress :stale-edge)
+  (let [[x y] (pair)
+        r (park-fiber x :read)]
+    (until-parked x :read 1)
+    (let [old-ev [x :read (:gen (rec-of x))]]
+      ;; the owner skipped cancel!, so forget! wakes the wait
+      (p/forget! x)
+      (when-not (woke? r) (fail! "forget! did not wake the wait"))
+      ;; the fd's next owner (the same number, still open) parks
+      (let [r2 (park-fiber x :read)]
+        (until-parked x :read 1)
+        (let [woken (process-events! [old-ev])]
+          (doseq [f woken] (jolt.host/fiber-resume f))
+          (when (seq woken)
+            (fail! "an edge queued for a forgotten record woke the next owner's wait"
+                   {:event old-ev :gen (:gen (rec-of x))})))
+        (send1! y)
+        (when-not (woke? r2) (fail! "the next owner's wait was not woken by its own edge"))))
+    (close-pair x y)))
+
 ;; ---- SHARED: two waiters on one direction both hear the edge -----------------
 (defn- case-shared []
   (reset! progress :shared)
@@ -165,6 +196,20 @@
     (let [r (first (a/alts!! [b (a/timeout wake-ms)]))]
       (when-not (= :returned r)
         (fail! "a wait whose syscall came before the edge parked" {:result r})))
+    (close-pair x y)))
+
+;; ---- SEEN-CAP: fibers that each wait once on a quiet fd are not kept ----------
+;; Each reads a count of its own for the edge it missed, and holding every one of
+;; them until the next edge kept a finished fiber per timed accept.
+(defn- case-seen-cap []
+  (reset! progress :seen-cap)
+  (let [[x y] (pair) r (park-fiber x :read)]
+    (until-parked x :read 1)
+    (send1! y)
+    (when-not (woke? r) (fail! "the wait was not woken"))
+    (dotimes [_ 200] (timed-wait x 1))
+    (let [n (count (:seen (:read @(:st (rec-of x)))))]
+      (when (> n 66) (fail! "a quiet fd keeps every fiber that waited on it" n)))
     (close-pair x y)))
 
 ;; ---- CANCEL-MANY: cancel! with a crowd parked on one fd, under load -----------
@@ -295,8 +340,10 @@
                              (when persistent?
                                (case-token)
                                (case-reuse)
+                               (case-stale-edge)
                                (case-shared)
                                (case-late)
+                               (case-seen-cap)
                                (case-cancel-many)
                                (case-forget-straggler)
                                (case-soak))

@@ -1,0 +1,548 @@
+diff --git a/c/schsig.c b/c/schsig.c
+--- a/c/schsig.c
++++ b/c/schsig.c
+@@ -14,6 +14,10 @@
+  * limitations under the License.
+  */
+ 
++#if defined(__linux__) && !defined(_GNU_SOURCE)
++/* jolt (chez-patches/0016): gregs in ucontext.h and dladdr in dlfcn.h */
++#define _GNU_SOURCE
++#endif
+ #include "system.h"
+ #include <setjmp.h>
+ #include <errno.h>
+@@ -668,6 +672,17 @@
+ 
+ #include <signal.h>
+ #include <fcntl.h>
++#include <unistd.h>
++#include <string.h>
++#if defined(__linux__) || defined(__APPLE__)
++#include <dlfcn.h>
++#endif
++#if defined(__APPLE__)
++#include <pthread.h>
++#include <sys/ucontext.h>
++#else
++#include <ucontext.h>
++#endif
+ 
+ static void handle_signal(INT sig, siginfo_t *si, void *data);
+ static IBOOL enqueue_scheme_signal(ptr tc, INT sig);
+@@ -778,6 +793,492 @@
+     sigaction(sig, &act, (struct sigaction *)0);
+ }
+ 
++/* jolt (chez-patches/0016): what a memory fault was doing.
++
++   Chez answers SIGSEGV (and SIGBUS) by resetting the faulting thread's Scheme
++   stack and raising "invalid memory reference. Some debugging context lost":
++   the frames that faulted are gone before any Scheme code can look at them,
++   and a program that catches the error goes on running in whatever state the
++   fault left. In a memory-safe program a fault is always a runtime bug, and
++   all there is to go on is what the handler can see before the reset. So it
++   writes it to stderr first: the faulting address, the code the PC is in, and
++   the Scheme frames under it, walked the way the collector walks a stack
++   (mkgc.ss trace-stack), every pointer checked against the segment table
++   before it is read.
++
++   The frames under the faulting one are intact: they are suspended at calls,
++   and the reset gives the thread a fresh stack rather than reusing that one.
++   So when the fault was in Scheme code and the walk could read the whole
++   segment, those frames become a continuation (with the stack segments under
++   them), and the error carries it as an extra irritant: (msg (k)). Chez's own
++   message ignores it ("~?" takes msg's arguments from the list and msg has
++   none), and a runtime that knows to look reads the program's stack trace off
++   it as it would off any raise.
++
++   JOLT_FAULT picks what happens:
++     report (the default)  write the context, then raise as Chez always has;
++                           at most JOLT_FAULT_REPORTS_MAX reports a process
++     abort                 write the context, then let the fault take the
++                           default action (a core dump where ulimit -c allows)
++     off                   raise as Chez always has, writing nothing and
++                           saving no frames
++   A process asks (cs)jolt_fault_count how many faults it has taken. */
++#define JOLT_FAULT_OFF 0
++#define JOLT_FAULT_REPORT 1
++#define JOLT_FAULT_ABORT 2
++#define JOLT_FAULT_REPORTS_MAX 3
++#define JOLT_FAULT_FRAMES_MAX 40
++static int fault_report_mode = JOLT_FAULT_REPORT;
++static volatile uptr fault_report_count;
++
++static uptr s_jolt_fault_count(void) { return fault_report_count; }
++
++static void fault_report_mode_init(void) {
++  const char *m = getenv("JOLT_FAULT");
++  if (m == NULL || *m == 0) return;
++  if (strcmp(m, "off") == 0 || strcmp(m, "0") == 0) fault_report_mode = JOLT_FAULT_OFF;
++  else if (strcmp(m, "abort") == 0 || strcmp(m, "core") == 0) fault_report_mode = JOLT_FAULT_ABORT;
++  else fault_report_mode = JOLT_FAULT_REPORT;
++}
++
++static void jolt_fault_write(const char *s) {
++  size_t n = strlen(s);
++  while (n > 0) {
++    ssize_t w = write(2, s, n);
++    if (w <= 0) return;
++    s += w;
++    n -= (size_t)w;
++  }
++}
++
++/* the segment P is in, or NULL when P is not in the Scheme heap */
++static seginfo *jolt_fault_seg(uptr p) {
++  return MaybeSegInfo(addr_get_segment(p));
++}
++
++/* the same for a tagged pointer, which may lie just below its object: one to
++   an object at the start of a segment is an address in the segment before */
++static seginfo *jolt_fault_ptr_seg(ptr p) {
++  return MaybeSegInfo(ptr_get_segment(p));
++}
++
++static IBOOL jolt_fault_is_code(ptr p) {
++  seginfo *si = jolt_fault_ptr_seg(p);
++  return si != NULL && si->space == space_code;
++}
++
++static IBOOL jolt_fault_in_code(uptr p) {
++  seginfo *si = jolt_fault_seg(p);
++  return si != NULL && si->space == space_code;
++}
++
++/* The code object a return address is in, or 0: the entry's top link, read
++   as mkgc.ss trace-return-code reads it. The return-point header under RET
++   (what ENTRYOFFSET and ENTRYFRAMESIZE read) has to be in code too: a stray
++   word that only lands in a code segment may sit at its start, with unmapped
++   memory under it, and a fault inside this handler kills the process. */
++static ptr jolt_fault_ret_code(uptr ret) {
++  uptr co, c;
++  if (ret < size_rp_header || !jolt_fault_in_code(ret)
++      || !jolt_fault_in_code(ret - size_rp_header)) return (ptr)0;
++  co = ENTRYOFFSET(ret) + (ret - (uptr)TO_PTR(ENTRYOFFSETADDR(ret)));
++  c = ret - co;
++  if (co > ret || !jolt_fault_is_code((ptr)c)) return (ptr)0;
++  return (ptr)c;
++}
++
++/* A code object's name, ASCII, into OUT. */
++static void jolt_fault_code_name(ptr code, char *out, size_t n) {
++  ptr name = CODENAME(code);
++  if (!FIXMEDIATE(name) && jolt_fault_ptr_seg(name) != NULL && Sstringp(name)) {
++    iptr len = Sstring_length(name), i;
++    size_t k = 0;
++    for (i = 0; i < len && k + 1 < n; i += 1) {
++      string_char c = Sstring_ref(name, i);
++      out[k++] = (c >= 32 && c < 127) ? (char)c : '?';
++    }
++    out[k] = 0;
++  } else
++    snprintf(out, n, "#<code 0x%llx>", (unsigned long long)(uptr)code);
++}
++
++static void jolt_fault_frame_line(const char *label, uptr pc, ptr code) {
++  char name[160], line[256];
++  jolt_fault_code_name(code, name, sizeof(name));
++  snprintf(line, sizeof(line), "jolt:   %s %s+0x%lx\n", label, name,
++           (unsigned long)(pc - (uptr)TO_PTR(&CODEIT(code, 0))));
++  jolt_fault_write(line);
++}
++
++/* Write the frames of one stack: FP is a frame's base, whose slot 0 holds the
++   return address into the frame under it, down to BASE. Answers how many
++   frames were written, or -1 when the walk met something it could not read
++   (the rest is not trusted). */
++static iptr jolt_fault_walk(uptr base, uptr fp, uptr ret, iptr budget) {
++  iptr n = 0;
++  while (fp != base) {
++    uptr fs;
++    ptr code;
++    if (n >= budget) return n;
++    code = jolt_fault_ret_code(ret);
++    if (code == (ptr)0) return -1;
++    jolt_fault_frame_line("from", ret, code);
++    n += 1;
++    fs = ENTRYFRAMESIZE(ret);
++    if (fs == 0 || fs > fp - base) return -1;
++    fp -= fs;
++    ret = (uptr)*(ptr *)TO_VOIDP(fp);
++  }
++  return n;
++}
++
++/* The faulting thread's stack below the faulting frame, for the continuation
++   the error carries; ok is #f when it is not to be trusted. */
++typedef struct {
++  IBOOL ok;
++  uptr base;     /* the segment the frames are in */
++  uptr clength;  /* bytes of it they use: the faulting frame's base */
++  uptr ret;      /* the faulting frame's return address, into its caller */
++} jolt_fault_stack;
++
++/* Every frame of the current segment, from SFP down to its base, is readable:
++   a return address into code with a frame size that stays in the segment. */
++static IBOOL jolt_fault_segment_ok(ptr tc, uptr sfp) {
++  uptr base = (uptr)SCHEMESTACK(tc);
++  uptr top = base + (uptr)SCHEMESTACKSIZE(tc);
++  uptr fp = sfp, ret;
++  iptr n = 0;
++  if (sfp <= base || sfp >= top || ((sfp - base) & (ptr_bytes - 1)) != 0) return 0;
++  ret = (uptr)*(ptr *)TO_VOIDP(fp);
++  while (fp != base) {
++    uptr fs;
++    if (jolt_fault_ret_code(ret) == (ptr)0) return 0;
++    fs = ENTRYFRAMESIZE(ret);
++    if (fs == 0 || fs > fp - base || ((fs & (ptr_bytes - 1)) != 0)) return 0;
++    fp -= fs;
++    ret = (uptr)*(ptr *)TO_VOIDP(fp);
++    if (++n > 10000000) return 0;
++  }
++  return 1;
++}
++
++static void jolt_fault_frames(ptr tc, uptr sfp) {
++  uptr base = (uptr)SCHEMESTACK(tc);
++  uptr top = base + (uptr)SCHEMESTACKSIZE(tc);
++  iptr left = JOLT_FAULT_FRAMES_MAX, n;
++  ptr k;
++  if (sfp < base || sfp >= top || ((sfp - base) & (ptr_bytes - 1)) != 0) {
++    jolt_fault_write("jolt:   (the frame pointer is not in this thread's stack; no frames)\n");
++    return;
++  }
++  n = jolt_fault_walk(base, sfp, (uptr)*(ptr *)TO_VOIDP(sfp), left);
++  if (n < 0) { jolt_fault_write("jolt:   (unreadable frame; stopped)\n"); return; }
++  left -= n;
++  /* the stack segments under this one, as continuations */
++  k = STACKLINK(tc);
++  while (left > 0 && !FIXMEDIATE(k) && jolt_fault_ptr_seg(k) != NULL
++         && Sprocedurep(k) && CONTLENGTH(k) != scaled_shot_1_shot_flag) {
++    uptr kb = (uptr)CONTSTACK(k);
++    if (jolt_fault_seg(kb) == NULL) break;
++    n = jolt_fault_walk(kb, kb + (uptr)CONTCLENGTH(k), (uptr)CONTRET(k), left);
++    if (n < 0) { jolt_fault_write("jolt:   (unreadable frame; stopped)\n"); return; }
++    left -= n;
++    k = CONTLINK(k);
++  }
++  if (left <= 0) jolt_fault_write("jolt:   ...\n");
++}
++
++/* The PC, frame pointer and closure register at the fault, where this
++   platform's ucontext says; 0 where it does not. */
++static void jolt_fault_regs(void *data, uptr *pc, uptr *sfp, uptr *cp) {
++  *pc = *sfp = *cp = 0;
++#if !defined(PORTABLE_BYTECODE)
++  if (data == NULL) return;
++# if defined(__linux__) && defined(__x86_64__)
++  {
++    ucontext_t *uc = (ucontext_t *)data;
++    /* by number, the kernel's order (asm/sigcontext.h): r8..r15 at 0..7, rip
++       at 16. Each libc names them its own way (REG_RIP is a macro in glibc,
++       only an enum in bionic), so there is no one test for the names. */
++    *pc = (uptr)uc->uc_mcontext.gregs[16];
++    *sfp = (uptr)uc->uc_mcontext.gregs[5];
++    *cp = (uptr)uc->uc_mcontext.gregs[7];
++  }
++# elif defined(__linux__) && defined(__aarch64__)
++  {
++    ucontext_t *uc = (ucontext_t *)data;
++    *pc = (uptr)uc->uc_mcontext.pc;
++    *sfp = (uptr)uc->uc_mcontext.regs[20];
++    *cp = (uptr)uc->uc_mcontext.regs[26];
++  }
++# elif defined(__APPLE__) && defined(__x86_64__)
++  {
++    ucontext_t *uc = (ucontext_t *)data;
++    *pc = (uptr)uc->uc_mcontext->__ss.__rip;
++    *sfp = (uptr)uc->uc_mcontext->__ss.__r13;
++    *cp = (uptr)uc->uc_mcontext->__ss.__r15;
++  }
++# elif defined(__APPLE__) && defined(__aarch64__)
++  {
++    ucontext_t *uc = (ucontext_t *)data;
++    *pc = (uptr)uc->uc_mcontext->__ss.__pc;
++    *sfp = (uptr)uc->uc_mcontext->__ss.__x[20];
++    *cp = (uptr)uc->uc_mcontext->__ss.__x[26];
++  }
++# endif
++#else
++  (void)data;
++#endif
++}
++
++#if defined(__APPLE__) && (defined(__aarch64__) || defined(__x86_64__))
++/* Would the access to A fault now? Makes it: a read, or a write that leaves the
++   byte as it is, on this thread, so that whatever refuses the program's access
++   refuses this one (a protection, a file's end, the thread's W^X state). The
++   nested fault comes back through jolt_fault_again_hit, at the top of the
++   handler. One thread at a time; another's fault meanwhile is taken as one. */
++static volatile int jolt_fault_again_busy, jolt_fault_again_on;
++static pthread_t jolt_fault_again_thread;
++static sigjmp_buf jolt_fault_again_jmp;
++
++static void jolt_fault_again_hit(void) {
++  if (jolt_fault_again_on && pthread_equal(jolt_fault_again_thread, pthread_self()))
++    siglongjmp(jolt_fault_again_jmp, 1);
++}
++
++static IBOOL jolt_fault_again(uptr a, IBOOL write) {
++  sigset_t both, old;
++  volatile IBOOL faults = 1;
++  if (__sync_lock_test_and_set(&jolt_fault_again_busy, 1)) return 1;
++  jolt_fault_again_thread = pthread_self();
++  sigemptyset(&both);
++  sigaddset(&both, SIGSEGV);
++  sigaddset(&both, SIGBUS);
++  pthread_sigmask(SIG_BLOCK, &both, &old);
++  if (sigsetjmp(jolt_fault_again_jmp, 0) == 0) {
++    jolt_fault_again_on = 1;
++    pthread_sigmask(SIG_UNBLOCK, &both, (sigset_t *)0);
++    /* in assembly: a compiler may drop a read it does not use, and turns an
++       atomic or with 0 into one */
++# if defined(__aarch64__)
++    if (write)
++      __asm__ volatile("1: ldxrb w9, [%0]\n stxrb w10, w9, [%0]\n cbnz w10, 1b" : : "r"(a) : "w9", "w10", "memory");
++    else
++      __asm__ volatile("ldrb w9, [%0]" : : "r"(a) : "w9", "memory");
++# else
++    if (write)
++      __asm__ volatile("lock; orb $0, (%0)" : : "r"(a) : "cc", "memory");
++    else
++      __asm__ volatile("movb (%0), %%al" : : "r"(a) : "al", "memory");
++# endif
++    faults = 0;
++  }
++  jolt_fault_again_on = 0;
++  pthread_sigmask(SIG_SETMASK, &old, (sigset_t *)0);
++  __sync_lock_release(&jolt_fault_again_busy);
++  return faults;
++}
++#endif
++
++#if defined(__APPLE__) && defined(__aarch64__)
++/* Can INSN, at PC, have accessed FAR? It has to be a load or store, or dc zva
++   and its kind, whose base register is within an immediate offset of FAR. The
++   register still holds the base: an access that aborts writes nothing back. */
++static IBOOL jolt_fault_accesses(ucontext_t *uc, uptr pc, unsigned int insn, uptr far) {
++  unsigned int n = (insn >> 5) & 31;
++  uptr base, reach = 0x10000;                     /* the widest, 4095 * 16, and the access */
++  iptr d;
++  if ((insn & 0xfff80000) == 0xd5080000) n = insn & 31;                /* sys: dc zva, Xt */
++  else if ((insn & 0x0a000000) != 0x08000000) return 0;
++  else if ((insn & 0x3b200c00) == 0x38200800) return 1;                /* base + register: any */
++  if ((insn & 0x3b000000) == 0x18000000) { base = pc; reach = 0x100000; }  /* PC-relative */
++  else if (n < 29) base = (uptr)uc->uc_mcontext->__ss.__x[n];
++  else if (n == 29) base = (uptr)uc->uc_mcontext->__ss.__fp;
++  else if (n == 30) base = (uptr)uc->uc_mcontext->__ss.__lr;
++  else base = (uptr)uc->uc_mcontext->__ss.__sp;
++  d = (iptr)((far - base) << 8) >> 8;             /* the top byte is a tag, ignored */
++  return d <= (iptr)reach && -d <= (iptr)reach;
++}
++#endif
++
++/* The signal was sent (kill, raise, pthread_kill, sigqueue) rather than
++   raised by a faulting instruction: si_addr is not an address then, and
++   returning from the handler runs on rather than faulting again. */
++static IBOOL jolt_fault_sent(INT sig, siginfo_t *si, void *data, uptr pc) {
++  if (si == NULL) return 1;
++#if defined(__APPLE__) && (defined(__aarch64__) || defined(__x86_64__))
++  /* Darwin gives a sent signal the si_code of a fault, so ask the thread's
++     exception state, saved beside its registers: what last took it into the
++     kernel. A sent signal is delivered on the way out of a system call or an
++     interrupt, a fault's on the way out of the fault. The state can be stale,
++     left by a page fault the kernel had already handled (and on arm64 an
++     interrupt clears the address but not the kind). So a fault has to fit the
++     instruction at PC as well, and then to happen again: an access whose page
++     fault was handled goes through now. Left out is an instruction fetch,
++     which is taken as a fault when its address is PC. */
++  if (data == NULL) return 0;
++# if defined(__aarch64__)
++  (void)sig; (void)si;
++  {
++    ucontext_t *uc = (ucontext_t *)data;
++    uptr far = (uptr)uc->uc_mcontext->__es.__far;
++    unsigned int esr = uc->uc_mcontext->__es.__esr, ec = esr >> 26, kind = esr & 0x3f;
++    if (ec == 0x15) return 1;                                      /* svc */
++    if (ec == 0x20) return (far & ~(uptr)3) != (pc & ~(uptr)3);    /* instruction abort: at PC */
++    if (ec != 0x24) return 0;
++    /* data abort. PC was fetched, so it reads */
++    if (!jolt_fault_accesses(uc, pc, *(unsigned int *)TO_VOIDP(pc), far)) return 1;
++    /* no translation, access flag or permission: what a page fault is */
++    if (kind < 0x04 || kind > 0x0f) return 0;
++    return !jolt_fault_again(far, (esr & 0x40) != 0);
++  }
++# else
++  {
++    ucontext_t *uc = (ucontext_t *)data;
++    uptr far = (uptr)uc->uc_mcontext->__es.__faultvaddr;
++    unsigned int trap = uc->uc_mcontext->__es.__trapno, err = uc->uc_mcontext->__es.__err;
++    if (trap >= 32) return 1;                                      /* a system call or an interrupt */
++    if (trap != 14) return 0;
++    /* a page fault that is refused names its kind in si_code */
++    if (sig == SIGSEGV && si->si_code == 0) return 1;
++    if (err & 0x10) return far != pc;                              /* an instruction fetch */
++    return !jolt_fault_again(far, (err & 2) != 0);
++  }
++# endif
++#else
++  (void)sig; (void)data; (void)pc;
++  if (si->si_code == SI_USER || si->si_code == SI_QUEUE) return 1;
++# ifdef SI_TKILL
++  if (si->si_code == SI_TKILL) return 1;
++# endif
++  return 0;
++#endif
++}
++
++/* Report the fault. Answers #t when the fault is to take its default action
++   (JOLT_FAULT=abort): the caller returns, and the instruction faults again,
++   or, for a signal that was sent, the signal raised here again arrives. */
++static IBOOL jolt_fault_report(INT sig, siginfo_t *si, void *data, ptr tc, jolt_fault_stack *fs) {
++  char line[320], where[64];
++  uptr pc, sfp, cp, nth;
++  IBOOL sent;
++  ptr code = (ptr)0;
++#if defined(__APPLE__) && (defined(__aarch64__) || defined(__x86_64__))
++  jolt_fault_again_hit();    /* returns, unless jolt_fault_again is making this one */
++#endif
++  nth = __sync_add_and_fetch(&fault_report_count, 1);
++  fs->ok = 0;
++  if (fault_report_mode == JOLT_FAULT_OFF) return 0;
++  jolt_fault_regs(data, &pc, &sfp, &cp);
++  sent = jolt_fault_sent(sig, si, data, pc);
++  /* the frames to save: only from Scheme code, whose frame pointer is live in
++     its register, and only from a thread the error will be raised on */
++  if (tc != (ptr)0 && !THREAD_GC(tc)->during_alloc && pc != 0 && jolt_fault_in_code(pc)
++      && jolt_fault_segment_ok(tc, sfp)) {
++    fs->ok = 1;
++    fs->base = (uptr)SCHEMESTACK(tc);
++    fs->clength = sfp - fs->base;
++    fs->ret = (uptr)*(ptr *)TO_VOIDP(sfp);
++  }
++  if (fault_report_mode == JOLT_FAULT_REPORT && nth > JOLT_FAULT_REPORTS_MAX) {
++    if (nth == JOLT_FAULT_REPORTS_MAX + 1)
++      jolt_fault_write("jolt: further memory faults are not reported (JOLT_FAULT=abort stops at the first)\n");
++    return 0;
++  }
++  if (sent)
++    snprintf(where, sizeof(where), "sent by kill or raise (si_code %d)", si ? si->si_code : 0);
++  else
++    snprintf(where, sizeof(where), "at address 0x%llx", (unsigned long long)(uptr)si->si_addr);
++  snprintf(line, sizeof(line),
++           "jolt: %s #%lu %s, pc 0x%llx, thread %s%s\n",
++           sig == SIGSEGV ? "invalid memory reference (SIGSEGV)" : "bus error (SIGBUS)",
++           (unsigned long)nth, where, (unsigned long long)pc,
++           tc == (ptr)0 ? "not a Scheme thread" : (tc == TO_PTR(S_G.thread_context) ? "main" : "other"),
++           (tc != (ptr)0 && THREAD_GC(tc)->during_alloc) ? ", inside the allocator or collector" : "");
++  jolt_fault_write(line);
++#ifdef PTHREADS
++  /* to line the fault up with JOLT_GC_LOG's one line per collection */
++  snprintf(line, sizeof(line), "jolt:   after %lu collections\n", (unsigned long)S_collections_done);
++  jolt_fault_write(line);
++#endif
++  if (pc != 0 && jolt_fault_in_code(pc)) {
++    /* in Scheme code: the closure register usually holds the running procedure */
++    if (cp != 0 && Sprocedurep((ptr)cp) && jolt_fault_ptr_seg((ptr)cp) != NULL) {
++      ptr c = CLOSCODE((ptr)cp);
++      if (jolt_fault_is_code(c)) {
++        uptr start = (uptr)TO_PTR(&CODEIT(c, 0));
++        if (pc >= start && pc < start + (uptr)CODELEN(c)) code = c;
++      }
++    }
++    if (code != (ptr)0)
++      jolt_fault_frame_line("in", pc, code);
++    else
++      jolt_fault_write("jolt:   in Scheme code (its code object is not the closure register's)\n");
++  } else if (pc != 0) {
++#if defined(__linux__) || defined(__APPLE__)
++    Dl_info di;
++    if (dladdr(TO_VOIDP(pc), &di) && (di.dli_sname != NULL || di.dli_fname != NULL)) {
++      /* a symbol where one is exported; else the object and the offset in it,
++         which addr2line -e reads */
++      if (di.dli_sname != NULL)
++        snprintf(line, sizeof(line), "jolt:   in C %s+0x%lx (%s)\n", di.dli_sname,
++                 (unsigned long)(pc - (uptr)di.dli_saddr), di.dli_fname ? di.dli_fname : "?");
++      else
++        snprintf(line, sizeof(line), "jolt:   in C %s+0x%lx\n", di.dli_fname,
++                 (unsigned long)(pc - (uptr)di.dli_fbase));
++      jolt_fault_write(line);
++    } else
++#endif
++      jolt_fault_write("jolt:   in C code\n");
++    /* a C call from Scheme left its frame pointer in the thread context. An
++       __atomic call does not write it there, so under one this is where Scheme
++       last saved it, an older frame: the walk only prints, and checks each
++       frame it reads, so the worst case is frames that were left earlier */
++    if (tc != (ptr)0) sfp = (uptr)SFP(tc);
++  }
++  if (tc != (ptr)0 && sfp != 0) jolt_fault_frames(tc, sfp);
++  if (fault_report_mode == JOLT_FAULT_ABORT) {
++    struct sigaction act;
++    jolt_fault_write("jolt: JOLT_FAULT=abort: taking the signal's default action\n");
++    sigemptyset(&act.sa_mask);
++    act.sa_flags = 0;
++    act.sa_handler = SIG_DFL;
++    sigaction(sig, &act, (struct sigaction *)0);
++    /* a faulting instruction faults again on return; a sent signal would not
++       come back, so send it again: blocked while this handler runs, it is
++       delivered, with the default action, as the handler returns. Always on
++       Darwin, where one can still be taken for a fault (jolt_fault_sent). */
++#ifdef __APPLE__
++    raise(sig);
++#else
++    if (sent) raise(sig);
++#endif
++    return 1;
++  }
++  jolt_fault_write("jolt: (JOLT_FAULT=abort dumps core here instead; JOLT_FAULT=off silences this)\n");
++  return 0;
++}
++
++/* S_error_reset, with the frames under the fault saved as a continuation in
++   the error's irritants. Made after reset_scheme, which brings the allocation
++   pointer back in step with the thread context: the faulting code may have
++   held it in a register. */
++static NORETURN void jolt_fault_error_reset(ptr tc, const char *s, jolt_fault_stack *fs) {
++  ptr nuate, link, k;
++  if (S_errors_to_console) S_error_reset(s);
++  reset_scheme(tc);
++  nuate = SYMVAL(S_G.nuate_id);
++  if (!Scodep(nuate)) do_error(ERROR_RESET, "", s, Snil);
++  link = STACKLINK(tc);
++  /* shared now with the stack the error runs on, which may return into it:
++     multi-shot, as call/cc makes it */
++  S_promote_to_multishot(link);
++  k = S_mkcontinuation(space_new, 0, CODEENTRYPOINT(nuate), (ptr)fs->base,
++                       (iptr)fs->clength, (iptr)fs->clength, link, (ptr)fs->ret,
++                       WINDERS(tc), ATTACHMENTS(tc));
++  do_error(ERROR_RESET, "", s, LIST1(k));
++}
++
+ static void handle_signal(INT sig, UNUSED siginfo_t *si, UNUSED void *data) {
+ /* printf("handle_signal(%d) for tc %x\n", sig, UNFIX(get_thread_context())); fflush(stdout); */
+   /* check for particular signals */
+@@ -817,9 +1318,13 @@
+ #endif /* SIGBUS */
+         case SIGSEGV: {
+             ptr tc = get_thread_context();
++            jolt_fault_stack fs;
++            if (jolt_fault_report(sig, si, data, tc, &fs)) return;
+             RESET_SIGNAL
+             if ((tc == (ptr)0) || THREAD_GC(tc)->during_alloc)
+                 S_error_abort("nonrecoverable invalid memory reference");
++            else if (fs.ok)
++                jolt_fault_error_reset(tc, "invalid memory reference", &fs);
+             else
+                 S_error_reset("invalid memory reference");
+             break;
+@@ -1014,6 +1519,8 @@
+   Sforeign_symbol("(cs)jolt_signal_relay_fd", (void *)s_jolt_signal_relay_fd);
+   Sforeign_symbol("(cs)jolt_signal_relay_set", (void *)s_jolt_signal_relay_set);
+   Sforeign_symbol("(cs)jolt_signal_interrupt_init", (void *)s_jolt_signal_interrupt_init);
++  Sforeign_symbol("(cs)jolt_fault_count", (void *)s_jolt_fault_count);
++  fault_report_mode_init();
+ }
+ 
+ #endif /* WIN32 */

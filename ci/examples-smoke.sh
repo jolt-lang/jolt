@@ -34,6 +34,7 @@
 #                    repo CI runs it. The BUILD is the valuable half here anyway —
 #                    ebb + domino + glimmer-datastar + ring-chez-adapter is the
 #                    deepest dependency tree of any example.
+#   watch-example    a server to run under `jolt watch`; no test task.
 #   ffi-examples     its three programs call libffi and PortAudio, both declared
 #                    `:optional true` because neither is on every runner, and it
 #                    has no `test` task — `check` only reports what is present.
@@ -83,6 +84,7 @@ glimmer-tui-example tui-demo.core -
 todomvc-uikit    app.core       -   darwin
 image-dump-example app.core     -
 ffi-examples     app.check      -
+watch-example    app.system     -
 EOF
 
 fails=0
@@ -100,7 +102,9 @@ for d in "$root"/*/; do
   awk -v n="$name" '$1 == n { found = 1 } END { exit !found }' "$manifest" \
     || note_fail "$name is in the checkout but has no ci/examples-smoke.sh row"
 done
-[ "$fails" -eq 0 ] || { echo "examples-smoke: manifest is out of sync with the checkout"; exit 1; }
+# Fails the run at the end, but the rest still build: exiting here left every
+# example untested for as long as one row was missing.
+[ "$fails" -eq 0 ] || echo "examples-smoke: manifest is out of sync with the checkout"
 
 host_os="$(uname -s | tr '[:upper:]' '[:lower:]')"
 

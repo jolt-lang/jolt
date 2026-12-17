@@ -95,6 +95,14 @@
          (jutil-entry-equals? a b))
         ((jolt=2 (jutil-plain a) (jutil-plain b)) #t)
         (else #f)))
+;; A shim's own .equals is Object.equals, not =: AbstractList/Set/Map.equals
+;; compare elements and values with Objects.equals, under which a Double equals
+;; another by bits. jolt-dot-equals (records-dispatch.ss) is that rule for the
+;; persistent collection with the shim's contents.
+(define (jutil-java-equals? a b)
+  (cond ((jutil-identity-map? a) (jolt=2 a b))
+        ((eq? (jutil-any-kind a) 'entry) (jutil-entry-java-equals? a b))
+        (else (and (jolt-dot-equals (jutil-plain a) b) #t))))
 ;; A shim is no IPersistentCollection, so Util.equiv asks a record, deftype or
 ;; reify opposite one for its answer when it is on the left (its equiv when it is
 ;; a collection, else its equals), and when it is a collection on the right
@@ -183,6 +191,46 @@
             (else (loop (cdr xs) (fx+ i 1) (cons (render (car xs)) acc)))))))
 (register-pr-readable-arm! jutil-equiv-coll? jutil-pr)
 
+;; ---- rebuilding one as code ----------------------------------------------------
+;; The shims a collection embedded in code (eval of a form holding one, or a
+;; macro returning one) is rebuilt through: those whose class has a public
+;; constructor taking a Collection or Map, the ones the JVM can embed. A view, an
+;; Arrays/asList or an unmodifiable wrapper has no such constructor and is
+;; refused there too. A sorted one comes back in natural order, as on the JVM.
+;; Tags, not classes: naming the class of a shim that loads on first reference
+;; here would count as a use of it (tools/lazy-shims-gen.ss, rule eager-name).
+(define jutil-rebuild-tags
+  '("arraylist" "linkedlist" "arraydeque" "jx-vector" "jx-priority-queue"
+    "jx-pbq" "jx-clq" "jx-cld" "lbq" "jx-cow-list" "jx-cow-set"
+    "hashset" "linkedhashset" "treeset" "jx-csls"
+    "hashmap" "linkedhashmap" "treemap" "jx-cslm" "jx-hashtable"
+    "jx-weak-hashmap" "jx-identity-hashmap" "chm"))
+(define (jutil-rebuild-class x)
+  (and (jutil-coll-kind x)
+       (member (jhost-tag x) jutil-rebuild-tags)
+       (hashtable-ref jhost-tag->fqn (jhost-tag x) #f)))
+;; the elements to rebuild it from, a map's entries flattened to k v k v
+(define (jutil-rebuild-items x)
+  (let ((xs (jutil-coll-elems x)))
+    (if (eq? (jutil-coll-kind x) 'map)
+        (let loop ((xs xs) (acc '()))
+          (if (null? xs) (reverse acc)
+              (loop (cdr xs) (cons (jutil-ev (car xs)) (cons (jutil-ek (car xs)) acc)))))
+        xs)))
+;; emitted by literals.clj emit-quoted-java-coll
+(define (jolt-java-map-fill! m . kvs)
+  (let loop ((kvs kvs))
+    (if (null? kvs) m
+        (begin (record-method-dispatch m "put" (jolt-list (car kvs) (cadr kvs)))
+               (loop (cddr kvs))))))
+;; what that emitted code answers, for the interpreters (interp.ss, ondemand.ss):
+;; a new collection of x's class, each element through quoted
+(define (jutil-rebuild x quoted)
+  (let ((class (jutil-rebuild-class x)) (items (map quoted (jutil-rebuild-items x))))
+    (if (eq? (jutil-coll-kind x) 'map)
+        (apply jolt-java-map-fill! (host-new class) items)
+        (host-new class (apply jolt-vector items)))))
+
 ;; ---- reduce-kv ----------------------------------------------------------------
 ;; IKVReduce is extended to java.util.Map: (reduce-kv f init a-HashMap) walks its
 ;; entries (seq.ss consults this hook before refusing the value).
@@ -197,7 +245,7 @@
         (if (eq? kind 'coll)
             (list (cons "equals" (lambda (self o) (eq? self o)))
                   (cons "hashCode" (lambda (self) (jolt-identity-hasheq self))))
-            (list (cons "equals" (lambda (self o) (jutil-equals? self o)))
+            (list (cons "equals" (lambda (self o) (jutil-java-equals? self o)))
                   (cons "hashCode" (lambda (self) (jutil-hash-code self)))))))
 
 ;; ---- a proxy over a shim ---------------------------------------------------------
@@ -423,7 +471,7 @@
     (list (cons "getKey" (lambda (self) (car (kv self))))
           (cons "getValue" (lambda (self) (cdr (kv self))))
           (cons "toString" (lambda (self) (jutil-entry-string-of self)))
-          (cons "equals" (lambda (self o) (jutil-entry-equals? self o)))
+          (cons "equals" (lambda (self o) (jutil-entry-java-equals? self o)))
           (cons "hashCode" (lambda (self) (jutil-entry-hash self))))))
 (define (jutil-entry? x) (eq? (jutil-any-kind x) 'entry))
 (define (jutil-entry-kv x)
@@ -436,6 +484,14 @@
 (define (jutil-entry-equals? a b)
   (let ((ka (jutil-entry-kv a)) (kb (jutil-entry-kv b)))
     (and ka kb (jolt=2 (car ka) (car kb)) (jolt=2 (cdr ka) (cdr kb)) #t)))
+;; Map.Entry.equals: any Map.Entry (a persistent map entry included) whose key
+;; and value are Objects.equals to this one's
+(define (jutil-entry-java-equals? a b)
+  (let ((ka (jutil-entry-kv a))
+        (kb (cond ((jutil-entry-kv b))
+                  ((jolt-map-entry? b) (cons (jolt-nth b 0) (jolt-nth b 1)))
+                  (else #f))))
+    (and ka kb (objects-equals? (car ka) (car kb)) (objects-equals? (cdr ka) (cdr kb)) #t)))
 (define (jutil-entry-hash x)
   (let ((kv (jutil-entry-kv x)))
     (i32 (bitwise-xor (jolt-java-hashcode (car kv)) (jolt-java-hashcode (cdr kv))))))

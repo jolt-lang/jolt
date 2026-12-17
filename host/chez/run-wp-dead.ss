@@ -1,11 +1,8 @@
-;; run-wp-dead.ss — whole-program inference ignores closed-world-dead defs.
+;; run-wp-dead.ss — which forms whole-program inference types a program from.
 ;;
-;; In a --tree-shake build a def unreachable from -main (and from the top-level
-;; side-effecting forms) is dropped from the binary. It must not feed the
-;; whole-program param/field fixpoint either: its call-site arg types would
-;; otherwise widen a live param or field to :any. dce-wp-reachable-nodes filters
-;; the analyzed top-level nodes through the same ref graph dce-shake walks, and
-;; bails back to every node when code resolves vars dynamically.
+;; A --tree-shake build types it from the code the binary can run, so a dropped
+;; def's calls do not widen a live param (dce-wp-reachable-nodes), and checks
+;; that choice against the program it emitted (dce-wp-covers?).
 ;;
 ;;   chez --script host/chez/run-wp-dead.ss
 (import (chezscheme))
@@ -25,87 +22,80 @@
 ((var-deref "jolt.backend-scheme" "set-emit-unit!") U)
 
 (define (anode src) (analyze (make-analyze-ctx "user") (jolt-ce-read src)))
+(define (reachable nodes . opts)
+  (dce-wp-reachable-nodes nodes '() (if (pair? opts) (car opts) '()) "user/-main"
+                          (if (and (pair? opts) (pair? (cdr opts))) (cadr opts) '())))
+(define (hot-seeded? nodes)
+  (wp-infer! U (apply jolt-vector nodes))
+  (jolt-truthy? (param-num-seeds-for U "user/hot")))
 
 (set-record-shapes! U (jolt-hash-map))
 (set-protocol-methods! U (jolt-hash-map))
 
-;; --- a dead caller must not widen the live param ------------------------------
-;; hot is called with a flonum from -main and with a string from dead. The full
-;; node set joins :double with a string to :any (no numeric seed); the filtered
-;; set drops dead so hot's param is :double and its body unboxes to fl*.
+;; --- a dead caller does not widen the live param --------------------------------
 (define hot   (anode "(def hot (fn [x] (* x x)))"))
 (define dead  (anode "(def dead (fn [] (hot \"not-a-number\")))"))
 (define main1 (anode "(def -main (fn [] (hot 3.0)))"))
-(define all-nodes (list hot dead main1))
+(gate-check "typed from every form, the dead caller suppresses hot's seed"
+            (hot-seeded? (list hot dead main1)) #f)
+(define kept (reachable (list hot dead main1)))
+(gate-check "the dead def is left out" (equal? kept (list hot main1)) #t)
+(gate-check "hot's param is :double without it" (hot-seeded? kept) #t)
+(gate-check "hot's body unboxes to fl*" (gate-sub? (emit (annotate (inject-wp-nhints U hot))) "fl*") #t)
 
-(wp-infer! U (apply jolt-vector all-nodes))
-(gate-check "unfiltered dead caller suppresses hot's numeric seed"
-            (jolt-truthy? (param-num-seeds-for U "user/hot")) #f)
-
-(define kept (dce-wp-reachable-nodes all-nodes "user"))
-(gate-check "filter drops the dead def" (length kept) 2)
-(gate-check "filter keeps the live def and -main"
-            (jolt-truthy? (and (member hot kept) (member main1 kept) (not (member dead kept)))) #t)
-
-(wp-infer! U (apply jolt-vector kept))
-(gate-check "filtered wp seeds hot's param :double"
-            (gate-sub? ((var-deref "clojure.core" "pr-str") (param-num-seeds-for U "user/hot")) ":double") #t)
-(define hot-opt (annotate (inject-wp-nhints U hot)))
-(gate-check "filtered hot body unboxes to fl*" (gate-sub? (emit hot-opt) "fl*") #t)
-
-;; --- top-level side-effecting forms are roots ---------------------------------
-(define side  (anode "(hot 4.0)"))
-(define kept2 (dce-wp-reachable-nodes (list hot dead main1 side) "user"))
+(define side (anode "(hot 4.0)"))
 (gate-check "a top-level non-def form is a root"
-            (jolt-truthy? (and (member hot kept2) (member side kept2) (not (member dead kept2)))) #t)
+            (equal? (reachable (list hot dead main1 side)) (list hot main1 side)) #t)
 
-;; --- reachable dynamic resolution falls back to all nodes ---------------------
-;; A reachable def using resolve can name any var at run time, so the static
-;; graph cannot prune dead defs from inference.
-(define lookup (anode "(def lookup (fn [] (resolve (quote user/dead))))"))
-(define main2  (anode "(def -main (fn [] (lookup)))"))
+;; --- dynamic resolution -----------------------------------------------------------
+(define lookup (anode "(def lookup (fn [n] (resolve n)))"))
+(define main2  (anode "(def -main (fn [] (lookup (read-line)) (hot 3.0)))"))
 (define all2   (list hot dead lookup main2))
-(gate-check "dynamic resolution returns every node"
-            (length (dce-wp-reachable-nodes all2 "user"))
-            (length all2))
-
-;; --- emitted-only references belong to the same graph -------------------------
-;; dce-shake collects refs from post-pass IR unioned with the emitted Scheme.
-;; Model that handoff on the analyzed node: the emitted main below reaches dead
-;; through a literal var-deref that has no corresponding IR node.
-(define (with-dce-refs node str)
-  (jolt-assoc node (keyword #f "dce-refs")
-              (apply jolt-vector (dce-app-refs node str))))
-
-(define emitted-main
-  (with-dce-refs main1 "(begin (var-deref \"user\" \"dead\"))"))
-(define emitted-nodes (list hot dead emitted-main))
-(define kept3 (dce-wp-reachable-nodes emitted-nodes "user"))
-(gate-check "an emitted-only caller stays in wp inference"
-            (jolt-truthy? (and (member dead kept3) (member emitted-main kept3))) #t)
-(wp-infer! U (apply jolt-vector kept3))
-(gate-check "an emitted-only alien caller suppresses hot's numeric seed"
-            (jolt-truthy? (param-num-seeds-for U "user/hot")) #f)
-
-;; The same reference channel can reveal dynamic resolution. The shaker bails on
-;; this emitted var-deref; wp must return every node rather than pruning on the
-;; incomplete IR-only graph.
-(define dynamic-main
-  (with-dce-refs main1 "(begin (var-deref \"clojure.core\" \"resolve\"))"))
-(define dynamic-nodes (list hot dead dynamic-main))
-(gate-check "an emitted-only dynamic reference returns every node"
-            (length (dce-wp-reachable-nodes dynamic-nodes "user"))
-            (length dynamic-nodes))
-
-;; Final emission runs with wp seeds, so its graph can differ from the reference
-;; walk that chose the input. The build checks the actual shaker records before
-;; accepting the result, and retries with every node if coverage is incomplete.
-(define emitted-records (map dce-wp-node-record emitted-nodes))
-(gate-check "the final graph accepts a covering wp input"
-            (dce-wp-covers? emitted-nodes kept3 '() emitted-records "user/-main" '())
+(gate-check "reachable dynamic resolution keeps every form" (eq? (reachable all2) all2) #t)
+(gate-check "unreachable dynamic resolution does not"
+            (equal? (reachable (list hot dead lookup main1)) (list hot main1)) #t)
+(gate-check "nor does one :allow-dynamic vouches for"
+            (equal? (reachable all2 '() '("user/lookup")) (list hot lookup main2)) #t)
+(gate-check "a core fn that resolves keeps every form"
+            (let ((all (list hot dead main1)))
+              (eq? all (reachable all (list (dce-rec #f "clojure.core/*" '("clojure.core/resolve") "")))))
             #t)
-(gate-check "the final graph rejects an input missing a retained caller"
-            (dce-wp-covers? emitted-nodes kept '() emitted-records "user/-main" '())
-            #f)
+
+;; --- the emitted program is checked against the choice ------------------------------
+(define (rec fqn refs . runs) (apply dce-rec #f fqn refs "" runs))
+(define (covers? records) (dce-wp-covers? kept '() records "user/-main" '()))
+(gate-check "covered" (covers? (list (rec "user/-main" '("user/hot")) (rec "user/hot" '()) (rec "user/dead" '("user/hot")))) #t)
+(gate-check "a reference only the emitted code has is seen"
+            (covers? (list (rec "user/-main" '("user/dead")) (rec "user/dead" '("user/hot")))) #f)
+(gate-check "so is a dynamic resolution"
+            (covers? (list (rec "user/-main" '("clojure.core/resolve")))) #f)
+;; A spliced callee is kept for its frame, and never called; what it references is
+;; kept with it, and a def whose init runs code runs at load.
+(hc-mark-spliced! #f "user" "helper")
+(gate-check "a kept spliced callee does not run"
+            (covers? (list (rec "user/-main" '()) (rec "user/helper" '("user/t")) (rec "user/t" '()))) #t)
+(gate-check "the init of a def it references does"
+            (covers? (list (rec "user/-main" '()) (rec "user/helper" '("user/t")) (rec "user/t" '("user/hot") #t))) #f)
+(inline-forget-namespaces! '("user"))
+(gate-check "a new emission forgets the last one's splices" (inline-spliced-fqns) '())
+
+;; --- callers the fixpoint cannot see ---------------------------------------------------
+;; Each can pass hot anything, so no numeric seed.
+(for-each
+  (lambda (src) (gate-check (string-append "hot escapes through " src)
+                            (hot-seeded? (list hot main1 (anode src))) #f))
+  '("(def g (fn [] ((var hot) 3)))"
+    "(def g (fn [] ((resolve 'user/hot) 3)))"
+    "(def g (fn [] (map resolve '[user/hot])))"))
+(gate-check "hot defined twice is not typed"
+            (hot-seeded? (list hot (anode "(def hot (fn [y] (+ y y)))") main1)) #f)
+
+;; A ^:redef fn's return type says nothing about what a call to it returns.
+(define (use-seeded? r)
+  (let* ((r (anode r)) (main (anode "(def -main (fn [] (hot (r 1.0))))")))
+    (hot-seeded? (list r hot main))))
+(gate-check "a closed fn's return type reaches its callers" (use-seeded? "(def r (fn [x] (* x 1.5)))") #t)
+(gate-check "a ^:redef fn's does not" (use-seeded? "(def ^:redef r (fn [x] (* x 1.5)))") #f)
+(gate-check "a ^:dynamic fn's does not" (use-seeded? "(def ^:dynamic r (fn [x] (* x 1.5)))") #f)
 
 (gate-summary "wp-dead")

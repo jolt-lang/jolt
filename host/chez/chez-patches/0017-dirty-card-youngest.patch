@@ -1,0 +1,39 @@
+diff --git a/c/gc.c b/c/gc.c
+--- a/c/gc.c
++++ b/c/gc.c
+@@ -2619,7 +2619,14 @@
+                 if (!FIXMEDIATE(p) && (si = MaybeSegInfo(ptr_get_segment(p))) != NULL) {
+                   if (si->old_space) {
+                     if (new_marked(si, p)) {
+-                      youngest = TARGET_GENERATION(si);
++                      /* the youngest of the card's referents, as the other
++                         two arms keep it: assigning it let a later pair
++                         marked into an older generation hide an earlier
++                         pair's younger referent, so a collection of that
++                         generation skipped the card and left the car pointing
++                         into a freed segment */
++                      IGEN newpg = TARGET_GENERATION(si);
++                      if (newpg < youngest) youngest = newpg;
+                     } else if (FORWARDEDP(p, si)) {
+                       IGEN newpg;
+                       *pp = GET_FWDADDRESS(p);
+@@ -2789,10 +2796,19 @@
+   if (!FIXMEDIATE(p) && (si = MaybeSegInfo(ptr_get_segment(p))) != NULL) {
+     if (si->old_space) {
+       if (SEGMENT_IS_LOCAL(si, p)) {
++        /* a reached key's generation counts as well as the value's, as
++           check_ephemeron records it for a key it reaches: left out, a young
++           key behind an old or immediate value left the card clean, and a
++           collection of the key's generation skipped the card and never
++           redirected or broke the car */
+         if (new_marked(si, p)) {
++          if ((pg = TARGET_GENERATION(si)) < youngest)
++            youngest = pg;
+           relocate_dirty(&INITCDR(pe), youngest);
+         } else if (FORWARDEDP(p, si)) {
+           INITCAR(pe) = GET_FWDADDRESS(p);
++          if ((pg = TARGET_GENERATION(si)) < youngest)
++            youngest = pg;
+           relocate_dirty(&INITCDR(pe), youngest);
+         } else {
+           /* Not reached, so far; add to pending list */

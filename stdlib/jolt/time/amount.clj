@@ -14,7 +14,7 @@
 
 ;; --- Duration ----------------------------------------------------------------
 
-(defn- duration [secs nanos] (impl/value :jolt.time/duration {:secs secs :nanos nanos}))
+(defn duration [secs nanos] (impl/value :jolt.time/duration {:secs secs :nanos nanos}))
 (defn dur-secs [d] (impl/field d :secs))
 (defn dur-nanos [d] (impl/field d :nanos))
 (defn dur? [d] (= :jolt.time/duration (impl/type-of d)))
@@ -23,7 +23,7 @@
 (defn- normalize [secs nanos]
   (duration (+ secs (u/floor-div nanos nps)) (u/floor-mod nanos nps)))
 (defn dur-total-nanos [d] (+ (* (dur-secs d) nps) (dur-nanos d)))
-(defn- of-total-nanos [tn] (normalize (u/floor-div tn nps) (u/floor-mod tn nps)))
+(defn of-total-nanos [tn] (normalize (u/floor-div tn nps) (u/floor-mod tn nps)))
 
 ;; nanos of a temporal on its own timeline (local layer: date=day, time=nano-of-day).
 ;; instant/zoned/offset register their own nanos via register-nanos! (they load later).

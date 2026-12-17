@@ -221,6 +221,8 @@
 ;;   :num-kind :num-read     numeric pass (jolt.passes.numeric) — an :invoke's
 ;;                           proven :double/:long arithmetic kind, and a field
 ;;                           read's numeric kind.
+;;   :num-nilable            beside :num-read, when the read may answer nil
+;;                           (jolt.passes.types.annotations -> numeric).
 ;;   :boxed-map-read         scalarized map read with the source lookup's boxed
 ;;                           arithmetic semantics (inline -> numeric).
 ;;   :fl-aget :fl-aset       an aget/aset over a ^doubles array, lowered to the
@@ -250,10 +252,21 @@
 ;;   :jvm-long-ret           every arglist tagged ^long, on a :var node: the JVM
 ;;                           types a call primitive (jolt.passes.numeric)
 ;;                           (:float for a jolt.ffi :float result).
+;;   :jvm-prim-ret           :double/:float on a host call, or a read of a
+;;                           deftype's field, the JVM types as that primitive
+;;                           (analyzer, hints.clj stamp-prim-ret).
+;;   :jvm-long-call          the same for a primitive integer; only picks how quot
+;;                           and rem by zero raise (jolt.passes.numeric).
 ;;   :jvm-long-splice        on the node an inlined call of a :jvm-long-ret var
 ;;                           became: still a primitive long call to the JVM.
 ;;   :div-prim               per-step flags on a (/ ...) :invoke: a true step has a
 ;;                           primitive double/float operand (jolt-div2-prim).
+;;   :boxed-num :boxed-arith a node of a :double/:float kind whose value the JVM
+;;   :div-boxed              holds in a box / arithmetic with no primitive operand
+;;                           / a (/ a b) of two such, which raises on a zero
+;;                           divisor (jolt.passes.numeric).
+;;   :dbl-widened            a literal or :coerce operand a pass made a double
+;;                           beside one; the JVM holds no primitive double there.
 ;;   :num-ret-guard          :double/:float on an :invoke typed from its var's
 ;;                           :num-ret: the back end checks what the call answered.
 ;;   :phints :nhints         per-arity ^Record / ^double param hints (analyzer).

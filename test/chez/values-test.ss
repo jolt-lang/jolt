@@ -27,7 +27,39 @@
 ;; keywords interned -> identity
 (ok "kw eq"             (eq? (keyword #f "foo") (keyword #f "foo")))
 (ok "kw ns eq"          (eq? (keyword "a" "foo") (keyword "a" "foo")))
+(ok "kw fresh str eq"   (eq? (keyword (string-copy "a") (string-copy "foo"))
+                             (keyword (string-copy "a") (string-copy "foo"))))
+(ok "kw bare fresh eq"  (eq? (keyword #f (string-copy "foo")) (keyword #f (string-copy "foo"))))
 (ok "kw diff ns"        (not (eq? (keyword "a" "foo") (keyword #f "foo"))))
+(ok "kw nil vs empty ns" (not (eq? (keyword #f "foo") (keyword "" "foo"))))
+(ok "kw nil vs ns slash" (not (eq? (keyword #f "a/b") (keyword "a" "b"))))
+;; the two-arg host entry takes #f, the runtime's own "no namespace", as it
+;; takes nil: host code and the gates build bare keywords with (jolt-keyword #f
+;; name). Any other non-string still fails the String cast.
+(ok "jolt-keyword #f ns"  (eq? (jolt-keyword #f "foo") (keyword #f "foo")))
+(ok "jolt-keyword nil ns" (eq? (jolt-keyword jolt-nil (string-copy "foo")) (keyword #f "foo")))
+(ok "jolt-keyword str ns" (eq? (jolt-keyword (string-copy "a") "foo") (keyword "a" "foo")))
+(ok "jolt-keyword #t ns throws"
+    (guard (e (#t #t)) (jolt-keyword #t "foo") #f))
+(ok "jolt-keyword non-string name throws"
+    (guard (e (#t #t)) (jolt-keyword #f 1) #f))
+(ok "kw nul boundary"   (not (eq? (keyword "a" "\x0;b") (keyword "a\x0;" "b"))))
+(ok "kw lookup miss"    (and (not (keyword-lookup "vt-missing-ns" "vt-missing-name"))
+                             (not (keyword-lookup #f "vt-missing-bare-name"))))
+(ok "kw ns resize"
+    (let ((kws (let lp ((i 0) (acc '()))
+                 (if (= i 600) acc
+                     (lp (+ i 1)
+                         (cons (keyword (string-append "vt-ns-" (number->string (modulo i 20)))
+                                        (string-append "k/" (number->string i)))
+                               acc))))))
+      (let lp ((i 599) (xs kws))
+        (cond ((null? xs) #t)
+              ((eq? (car xs)
+                    (keyword (string-append "vt-ns-" (number->string (modulo i 20)))
+                             (string-append "k/" (number->string i))))
+               (lp (- i 1) (cdr xs)))
+              (else #f)))))
 (ok "kw?"               (keyword? (keyword #f "x")))
 (ok "kw not sym"        (not (jolt-symbol? (keyword #f "x"))))
 
@@ -257,6 +289,9 @@
 (ok "eq arm rejects vector pair"
     (raises? (lambda () (eq-arm-reject-fast-type!
                          'test (lambda (a b) (and (pvec? a) (pvec? b)))))))
+(ok "eq arm rejects lazy seq pair"
+    (raises? (lambda () (eq-arm-reject-fast-type!
+                         'test (lambda (a b) (and (jolt-lazyseq? a) (jolt-lazyseq? b)))))))
 (ok "eq arm rejects map pair"
     (raises? (lambda () (eq-arm-reject-fast-type!
                          'test (lambda (a b) (and (pmap? a) (pmap? b)))))))
@@ -441,6 +476,66 @@
 (ok "text hash: empty" (= (jolt-text-hash60* "") 20028090704986119))
 (ok "text hash: a form" (= (jolt-text-hash60* "(defn f [x] (+ x 1))") 903443841813755516))
 (ok "text hash: non-ASCII" (= (jolt-text-hash60* "\x3bb; unicode \x2603; text") 404745107626118361))
+
+;; Float bit-cast helpers on 30-bit fixnums (tpb32l/tpb32b): reload math.ss
+;; with every fixnum op trapped at the 30-bit signed range [-2^29, 2^29-1]
+;; so any fx op on a 32-bit bit pattern fails loudly.
+(let ((narrow-env (copy-environment (interaction-environment))))
+  (define (n30 x)
+    (if (and (#3%fixnum? x) (<= -536870912 x 536870911))
+        x
+        (error 'narrow "not a 30-bit fixnum" x)))
+  (eval `(define n30 ',n30) narrow-env)
+  (for-each
+    (lambda (pr)
+      (eval `(define-syntax ,(car pr) (syntax-rules () ((_ a ...) (n30 (,(cadr pr) (n30 a) ...)))))
+            narrow-env))
+    '((fx+ +) (fx- -) (fx* *) (fxquotient quotient) (fxremainder remainder)
+      (fxand bitwise-and) (fxior bitwise-ior) (fxxor bitwise-xor)
+      (fxsll bitwise-arithmetic-shift-left) (fxsra bitwise-arithmetic-shift-right)
+      (sa-ufx+ +) (sa-ufx- -) (sa-ufx* *) (sa-ufxand bitwise-and) (sa-ufxior bitwise-ior)
+      (sa-ufxxor bitwise-xor) (sa-ufxsll bitwise-arithmetic-shift-left)
+      (sa-ufxsra bitwise-arithmetic-shift-right)))
+  (for-each
+    (lambda (pr)
+      (eval `(define-syntax ,(car pr) (syntax-rules () ((_ a ...) (,(cadr pr) (n30 a) ...))))
+            narrow-env))
+    '((fx= =) (fx< <) (fx> >) (fx<= <=) (fx>= >=) (fx=? =) (fx<? <) (fx>? >) (fx<=? <=) (fx>=? >=)
+      (sa-ufx=? =) (sa-ufx<? <) (sa-ufx>=? >=)))
+  (eval '(define-syntax fixnum-width (syntax-rules () ((_) 30))) narrow-env)
+  (eval '(define-syntax most-positive-fixnum (syntax-rules () ((_) 536870911))) narrow-env)
+  (eval '(define (fixnum? x) (and (#3%fixnum? x) (<= -536870912 x 536870911))) narrow-env)
+  (eval '(define (bignum? x) (or (#3%bignum? x) (and (#3%fixnum? x) (not (<= -536870912 x 536870911))))) narrow-env)
+  (eval '(define (sa-bignum-s64? x) (<= -9223372036854775808 x 9223372036854775807)) narrow-env)
+  (parameterize ((interaction-environment narrow-env))
+    (load "host/chez/java/math.ss"))
+  (for-each
+    (lambda (p)
+      (ok (format "30-bit float bit-cast: ~s" (car p))
+          (equal? (eval (car p) narrow-env) (cdr p))))
+    '(((u32->s32 #x00000000) . 0)
+      ((u32->s32 #x3fc00000) . 1069547520)
+      ((u32->s32 #x7fffffff) . 2147483647)
+      ((u32->s32 #x80000000) . -2147483648)
+      ((u32->s32 #xbfc00000) . -1077936128)
+      ((u32->s32 #xffffffff) . -1)
+      ((bits->flt #x3fc00000) . 1.5)
+      ((bits->flt #xbfc00000) . -1.5)
+      ((sa-flonum->bits (bits->flt #x7fc00001)) . #x7ff8000020000000)
+      ((sa-flonum->bits (bits->flt #xffc01234)) . #xfff8024680000000)
+      ((jfloat-fl (flt-bits->jfloat #x3fc00000)) . 1.5)
+      ((u32->s32 (jolt-float-raw-bits (flt-bits->jfloat #x7f800001) jolt-unbox-float-slow)) . 2139095041)
+      ((sa-flonum->bits (jfloat-fl (flt-bits->jfloat #x7f800001))) . #x7ff8000020000000)
+      ((u32->s32 (jolt-float-raw-bits (flt-bits->jfloat #xff800003) jolt-unbox-float-slow)) . -8388605)
+      ((jfloat-fl (jolt-int-bits->float #x3fc00000)) . 1.5)
+      ((jfloat-fl (jolt-int-bits->float -1077936128)) . -1.5)
+      ((u32->s32 (jolt-float-raw-bits (jolt-int-bits->float -1) jolt-unbox-float-slow)) . -1)
+      ((jolt-float->int-bits (make-jfloat 1.5)) . 1069547520)
+      ((jolt-float->int-bits (make-jfloat -1.5)) . -1077936128)
+      ((jolt-float->int-bits (make-jfloat -0.0)) . -2147483648)
+      ((jolt-float->int-bits (make-jfloat +nan.0)) . 2143289344)
+      ((jolt-hasheq (make-jfloat 1.5)) . 1069547520)
+      ((jolt-hasheq (make-jfloat -1.5)) . -1077936128))))
 
 (printf "values-test: ~a/~a passed\n" (- total fails) total)
 (exit (if (> fails 0) 1 0))

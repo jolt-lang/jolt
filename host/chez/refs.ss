@@ -42,13 +42,23 @@
 ;;   min-hist / max-hist — the history the ref keeps (ref-min-history)
 ;;   owner       — #f, the transaction that claimed the ref for a write, or the
 ;;                 list of transactions that ensured it; changed only by a swap
+;;   id          — the ref's place in creation order, which is what compare
+;;                 orders refs by (Ref.compareTo)
 (define-record-type (jolt-ref %make-jolt-ref jolt-ref?)
   (fields (mutable tvals) (mutable faults) (mutable min-hist) (mutable max-hist)
-          (mutable owner))
-  (nongenerative jolt-ref-v3))
+          (mutable owner) id)
+  (nongenerative jolt-ref-v4))
 (define ref-owner-slot 4)
 
-(define (make-jolt-ref v) (%make-jolt-ref (list (cons 0 v)) 0 0 10 #f))
+(define ref-ids 0)
+(define ref-ids-mu (make-mutex))
+(define (next-ref-id!)
+  (jolt-with-mutex ref-ids-mu
+    (let ((id ref-ids)) (set! ref-ids (+ id 1)) id)))
+(define (make-jolt-ref v) (%make-jolt-ref (list (cons 0 v)) 0 0 10 #f (next-ref-id!)))
+(define (jolt-ref-compare a b)
+  (let ((x (jolt-ref-id a)) (y (jolt-ref-id b)))
+    (cond ((< x y) -1) ((> x y) 1) (else 0))))
 ;; the newest committed value
 (define (jolt-ref-val ref) (cdar (jolt-ref-tvals ref)))
 ;; A write outside any transaction (the loader's *loaded-libs* mark, an image

@@ -103,6 +103,7 @@
     ("jx-stack" . "(doto (java.util.Stack.) (.push 1) (.push :b))")
     ("jx-hashtable" . "(let [h (java.util.Hashtable. 5)] (doseq [i (range 12)] (.put h (str \"k\" i) i)) h)")
     ("jx-priority-queue" . "(doto (java.util.PriorityQueue. (java.util.Collections/reverseOrder)) (.addAll [3 9 1 4]))")
+    ("jx-pbq" . "(doto (java.util.concurrent.PriorityBlockingQueue. 4 (java.util.Collections/reverseOrder)) (.addAll [3 9 1 4]))")
     ("jx-clq" . "(java.util.concurrent.ConcurrentLinkedQueue. [1 :a 2])")
     ("jx-cld" . "(doto (java.util.concurrent.ConcurrentLinkedDeque. [2 3]) (.addFirst 1))")
     ("jx-cow-list" . "(java.util.concurrent.CopyOnWriteArrayList. [3 1 3])")

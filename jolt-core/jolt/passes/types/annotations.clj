@@ -3,11 +3,17 @@
   (:require [jolt.ir :refer [ann-ir]]
             [jolt.passes.types.lattice :refer [nilable? strip-nilable]]))
 
-(defn annotate-numeric-read [node rt maybe-dbl]
+(defn annotate-numeric-read
+  "NODE, a read or call of type RT, marked with what the numeric pass takes from
+  it: :num-read :double for a flonum, and :num-nilable beside it for a flonum or
+  nil. MAYBE-DBL is arithmetic, which that pass types on its own."
+  [node rt maybe-dbl]
   (cond
-    (and (= rt :double) (not maybe-dbl))
-    (ann-ir node :num-read :double)
-    (and (nilable? rt) (= :double (strip-nilable rt)) (not maybe-dbl))
+    maybe-dbl node
+    ;; an earlier pass may have proven less
+    (= rt :double) (ann-ir (if (get node :num-nilable) (dissoc node :num-nilable) node)
+                           :num-read :double)
+    (and (nilable? rt) (= :double (strip-nilable rt)))
     (ann-ir node :num-read :double :num-nilable true)
     :else node))
 

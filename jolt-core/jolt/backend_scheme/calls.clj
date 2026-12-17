@@ -12,7 +12,7 @@
             [jolt.op-registry :as op-registry]
             [jolt.backend-scheme.names :refer [chez-str-lit munge-name]]
             [jolt.backend-scheme.session :as session
-             :refer [*array-vecs* *self-wrap* *site-call* *trace-self* *trace-site* with-site
+             :refer [*array-vecs* *self-wrap* *site-call* *trace-self* *trace-site* site-entry with-site akind-lit
                      clone-site? ctor-shapes direct-link? fresh-label marker-safe-fqn?
                      note-tail-call! seed-mint? target trace-frames? unsafe-prefix var-cache?]]
             [jolt.backend-scheme.hoist
@@ -41,7 +41,7 @@
                 "chunked-seq?" "identity"}]
     ;; the array access helpers: each coerces a number or throws, and reads or
     ;; writes the backing -- nothing a jolt fn can run under
-    (into #{"jolt-throw" "jolt-flaget" "jolt-flaset" "jolt-flaset-float"
+    (into #{"jolt-throw" "jolt-flaget" "jolt-flaset"
             "jolt-vaget" "jolt-vaset" "jolt-baset"
             ;; native-op's Chez spellings of zero?/pos?/neg? (rt.ss jolt-zero?/i)
             "jolt-zero?/i" "jolt-pos?/i" "jolt-neg?/i"}
@@ -112,13 +112,13 @@
 
 ;; The enclosing defn's *defn-self*, when FNODE is that defn's var and one of
 ;; its arities takes N args (a wrong count goes through the var, which raises
-;; the ArityException naming the fn). Marks it :used, so its :me is bound.
+;; the ArityException naming the fn), and no local in scope has its name (the
+;; analyzer's :shadowed), which the fn's own Scheme name would reach instead.
 (defn defn-self-of [fnode n]
   (let [ds session/*defn-self*]
-    (when (and ds (= :var (:op fnode)) (= (:ns fnode) (:ns ds)) (= (:name fnode) (:name ds))
+    (when (and ds (= :var (:op fnode)) (not (:shadowed fnode)) (= (:ns fnode) (:ns ds)) (= (:name fnode) (:name ds))
                (some (fn [a] (if (:rest a) (>= n (count (:params a))) (= n (count (:params a)))))
                      (:arities ds)))
-      (reset! (:used ds) true)
       ds)))
 
 ;; Build a call from operand strings, forcing left-to-right evaluation when
@@ -476,29 +476,63 @@
          " " (emit-call tail? invoker (cons vf ts) (:tl c) (:ich c)) "))")))
 
 ;; A defn's call to itself whose fn position is its var's cell PCELL (backend
-;; emit-jolt-invoke), or nil. Neither a spec fallback site nor a protocol site
+;; emit-jolt-invoke), or nil. The root is read first, as the JVM reads the var,
+;; then the arguments; while it is this fn the call is the direct self-call a
+;; named fn makes. Neither a spec fallback site nor a protocol site
 ;; is one. The var's root is read raw, as the JVM's getRawRoot for a var that
-;; is not dynamic; while it is the fn's :me the call is the direct self-call a
-;; named fn makes, and otherwise it goes through the root, after learning :me
-;; when the root is this fn or the stand-in or Tier-0 arity wrapper around it
-;; (rt.ss jolt-self-root?). An eq? test on a variable: ~5% on fib, where
-;; comparing the root with the procedure and then looking inside a wrapper on
-;; every call cost 3.5x.
+;; is not dynamic, and compared with the fn's :me, learned when the root is this
+;; fn or the stand-in or Tier-0 arity wrapper around it (rt.ss jolt-self-root?).
+;; An eq? test on a variable: ~5% on fib, where comparing the root with the
+;; procedure and then looking inside a wrapper on every call cost 3.5x.
 (defn defn-self-call [c pcell via pk _fsrc args callee]
   (when-let [ds (and pcell (not via) (not pk) (defn-self-of (:fnode c) (count args)))]
+    (reset! (:used ds) true) ; binds its :me
     (let [tail? (:tail? c)
-          self (:proc ds)
-          me (:me ds)
+          {:keys [proc me]} ds
           vr (fresh-label "_vr$")
           ts (mapv (fn [_] (fresh-label "_va$")) args)
           binds (apply str (map (fn [t a] (str " (" t " " a ")")) ts args))
           direct (emit-call tail? vr ts (:tl c) (:ich c))
           direct (if (or tail? (trace-frames?)) direct (str "(jolt-site-kept " direct ")"))]
       (str "(let* ((" vr " (jolt-var-root " pcell "))" binds ")"
-           " (if (eq? " vr " " me ") " (emit-call tail? self ts (:tl c) (:ich c))
-           " (begin (if (jolt-self-root? " vr " " self ") (set! " me " " vr "))"
+           " (if (eq? " vr " " me ") " (emit-call tail? proc ts (:tl c) (:ich c))
+           " (begin (if (jolt-self-root? " vr " " proc ") (set! " me " " vr "))"
            " (if (procedure? " vr ") " (with-site (:node c) direct)
            " " (emit-call tail? callee (cons vr ts) (:tl c) (:ich c)) "))))"))))
+
+;; The call in a direct-linked unit, through the var's jv$ BINDING, or nil. The
+;; def stores the fn itself there, so the fn is its own :me; a root write
+;; (alter-var-root, with-redefs) reaches the binding, and so the recursion.
+;; The other arm runs only once the root was written, so it keeps the trace slot
+;; for itself: as ordinary sites, its calls cost the fn the elided restore of its
+;; own self-calls (*self-wrap*) on every call. In a vfasl image the test needs
+;; chez-patches/0018: without it the fn is not eq? to its binding and every call
+;; takes the other arm.
+(defn defn-linked-self-call [c binding args]
+  (when-let [ds (defn-self-of (:fnode c) (count args))]
+    (let [{:keys [tail? tl ich]} c
+          ts (mapv (fn [_] (fresh-label "_va$")) args)
+          binds (str/join " " (map (fn [t a] (str "(" t " " a ")")) ts args))
+          other (cond
+                  (not (and (trace-frames?) (= :chez (target)))) (emit-call tail? binding ts tl ich)
+                  (not tail?) (str "(let* ((_sk$ " site-entry ") (_sr$ " (plain-call binding ts)
+                                   ")) (set-virtual-register! 2 _sk$) _sr$)")
+                  *trace-site* (sited-tail-call *trace-site* tl binding ts ich)
+                  :else (plain-call binding ts))]
+      (str "(let* (" binds ") (if (eq? " binding " " (:proc ds) ") "
+           (emit-call tail? (:proc ds) ts tl ich) " " other "))"))))
+
+;; Does node emit an expression that can only answer a flonum? A literal one
+;; (double? is exact here — a bigdec and a ratio both answer false), or an fl op
+;; the numeric pass chose. Not a comparison: it takes fl operands and carries the
+;; same :num-kind, and answers a boolean. A :long is no flonum either, and may be
+;; a bignum.
+(def ^:private comparison-ops #{"<" ">" "<=" ">=" "=" "=="})
+(defn flonum-node? [node]
+  (and (map? node)
+       (or (and (= :const (:op node)) (double? (:val node)))
+           (and (= :double (:num-kind node))
+                (not (contains? comparison-ops (:name (:fn node))))))))
 
 ;; A record's positional constructor, inlined: the native per-arity ctor
 ;; (make-jrecN) applied to the descriptor (a per-site cell after warmup), no
@@ -525,17 +559,6 @@
         ;; ^double than undeclared, all of it here. Extra static type
         ;; information must never make the emitted code slower than its
         ;; absence; where it cannot help it has to cost nothing.
-        ;;
-        ;; Proven means: a literal flonum (double? is exact here — a bigdec
-        ;; and a ratio both answer false, and both still need the coercion),
-        ;; or a node the numeric pass typed :double, whose emission is an fl
-        ;; op and so yields a flonum by construction. Anything else keeps the
-        ;; guard: a :long is 64-bit and may be a bignum at runtime, which is
-        ;; exactly what jolt-rec-dbl's exact->inexact handles.
-        proven-double? (fn [nd]
-                         (and (map? nd)
-                              (or (and (= :const (:op nd)) (double? (:val nd)))
-                                  (= :double (:num-kind nd)))))
         ;; One tag per ARGUMENT (a record may declare fewer tags than the
         ;; ctor takes), so the three vectors below are the same length and
         ;; map together. Mapping rather than indexing three vectors apart is
@@ -547,7 +570,7 @@
         ;; question about the value. Named field-tag, not tag, because `tag`
         ;; in this scope is the record's TYPE tag, bound above.
         coerce-arg (fn [field-tag nd a]
-                     (if (and (= "double" field-tag) (not (proven-double? nd)))
+                     (if (and (= "double" field-tag) (not (flonum-node? nd)))
                        (str "(jolt-rec-dbl " a ")") a))
         cached-desc (cached-tag-desc tag)]
     (ordered-call arg-nodes args (fn [as]
@@ -664,6 +687,11 @@
                    (str "(let* ((" r " " (first as) "))"
                         " ((protocol-resolve " proto " " method " " r ") " apply-args "))"))))))
 
+;; The backing flvector of the array A names, cast to its hint for OP ('load
+;; or 'store) where it is used (array-hints.ss jolt-fl-backing).
+(defn- fl-backing [a akind op]
+  (str "(jolt-fl-backing " a " " (akind-lit akind) " '" op ")"))
+
 ;; (aget ^doubles a i), read inline when the index is a proven long.
 (defn emit-fl-aget [node tail? arg-nodes tl ich order-args]
   (let [an (first arg-nodes)
@@ -672,10 +700,10 @@
      (fn [as]
        (let [wrap? (and (:fl-float node) (not (:fl-unbox node)))
              r (if (:fl-idx-long node)
-                 (str "(flvector-ref " (or hv (str "(jolt-array-vec " (first as) ")")) " " (second as) ")")
+                 (str "(flvector-ref " (or hv (fl-backing (first as) (:akind node) "load")) " " (second as) ")")
                  ;; a call, sited like any other: in tail position its frame
                  ;; is gone, and a bad index faults inside the helper
-                 (emit-call (and tail? (not wrap?)) "jolt-flaget" as tl ich))]
+                 (emit-call (and tail? (not wrap?)) "jolt-flaget" (conj (vec as) (akind-lit (:akind node))) tl ich))]
          (if wrap? (str "(make-jfloat " r ")") r))))))
 
 ;; (aset ^doubles a i v), written inline when the index is a proven long.
@@ -689,9 +717,9 @@
              r (if (and (:fl-idx-long node) (:fl-val-double node))
                  (let [v (fresh-label "_v$")]
                    (str "(let ((" v " " (if fl? (str "(flsingle " (nth as 2) ")") (nth as 2)) ")) (flvector-set! "
-                        (or hv (str "(jolt-array-vec " (first as) ")"))
+                        (or hv (fl-backing (first as) (:akind node) "store"))
                         " " (second as) " " v ") " v ")"))
-                 (emit-call (and tail? (not wrap?)) (if fl? "jolt-flaset-float" "jolt-flaset") as tl ich))]
+                 (emit-call (and tail? (not wrap?)) "jolt-flaset" (conj (vec as) (akind-lit (:akind node))) tl ich))]
          (if wrap? (str "(make-jfloat " r ")") r))))))
 
 ;; A bit op on two fixnums, with the generic op as the fallback.

@@ -202,4 +202,26 @@
             (jolt-invoke (var-deref "user" "cap-read") #f)
             jolt-nil)
 
+;; --- a narrowed read is boxed, a type test keeps what the base knows ----------
+(wp-infer! U (apply jolt-vector all-nodes))
+(define (passed src) (emit (run-passes (anode src) (make-analyze-ctx "user") U)))
+;; divide(Object, Object) raises on a zero divisor, so the fl op is behind a test
+(define n-div-e (compiled-eval "(def n-div (fn [^NBox b] (let [v (:v b)] (if v (/ v v) :none))))"))
+(gate-check "a narrowed double divides as a boxed one"
+            (guard (e (#t 'threw)) (jolt-invoke (var-deref "user" "n-div") (evals "(->NBox 0.0)"))) 'threw)
+(gate-check "number? on a double-or-nil leaves a double"
+            (gate-sub? (passed "(def n-num (fn [^NBox b] (let [v (:v b)] (if (number? v) (* v 2.0) 0.0))))") "fl*") #t)
+
+;; --- a nilable field type is projected as its base would be -------------------
+(define shallow (var-deref "jolt.passes.types.records" "shallow-field-type"))
+(define rich (var-deref "jolt.passes.types.records" "shallow-field-type-rich"))
+(define (nilable src) (evals (string-append "(jolt.passes.types.lattice/join-t " src " :nil)")))
+(gate-check "a number-or-nil field stays generic, as a number field does"
+            (jolt=2 (shallow (nilable ":num")) (evals ":any")) #t)
+(gate-check "...and keeps its type for a contagion clone"
+            (jolt=2 (rich (nilable ":num")) (nilable ":num")) #t)
+(gate-check "a vector-or-nil field drops its element's own fields"
+            (jolt=2 (shallow (nilable "{:vec {:type \"T\" :shape [:a] :struct {:a :double}}}"))
+                    (nilable "{:vec {:type \"T\" :shape [:a] :struct {}}}")) #t)
+
 (gate-summary "nilable-scalar")

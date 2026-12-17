@@ -20,7 +20,7 @@
             [jolt.ir :as ir]
             [jolt.backend-scheme.names :as names :refer [chez-str-lit dl-fqn dl-name]]
             [jolt.backend-scheme.session :as session
-             :refer [*array-vecs* *callsites* *dbg-scope* *dl-self* *known-procs*
+             :refer [*array-vecs* *callsites* *dbg-scope* *dl-self* *known-procs* akind-lit
                      *letrec-binders* *qualifying-ns* *recur-target* *sentinel-catches* *site-call* *tail?*
                      *trace-frame* *trace-site* *variadic-reg-suppressed?* clone-site-key
                      cur dbg-hidden? dbg-record dbg-record1
@@ -39,8 +39,8 @@
              :refer [bit-fx-ops direct-field-accessor emit-bit-fx-call emit-call
                      emit-devirt-call emit-fl-aget emit-fl-aset
                      emit-host-static-call emit-numeric emit-pic-call
-                     emit-rec-type-check emit-record-ctor emit-seed-callable-invoke
-                     ifn-kind lookup-restore native-op node-inline-chain ordered-call emit-open-call defn-self-call host-call-order?
+                     emit-rec-type-check emit-record-ctor flonum-node? emit-seed-callable-invoke
+                     ifn-kind lookup-restore native-op node-inline-chain ordered-call emit-open-call defn-self-call defn-linked-self-call host-call-order?
                      plain-call record-ctor-shape site-literal site-restore
                      sited-tail-call stdlib-var? struct-field-index kw-site-head]]
             [jolt.backend-scheme.literals :as literals :refer [emit-const]]
@@ -63,7 +63,15 @@
 ;; not :refer, so the seed mint can compile this ns before op-registry is loaded
 ;; into the running image — op-registry loads first at runtime.)
 (def ^:private core-value-procs op-registry/core-value-procs)
-(def ^:private bool-returning-ops op-registry/bool-returning-ops)
+;; A Scheme boolean comes back from NOP when the registry says so of it or, for
+;; the /i form native-op picks on Chez (jolt-zero?/i, jolt=2/i, ...), of the
+;; procedure it open-codes: each answers the fixnum or scalar case inline and
+;; hands every other value to that procedure (rt.ss), so it returns what that
+;; procedure returns. Missing this put (if (zero? j) ...) behind jolt-truthy?.
+(defn- bool-returning-op? [nop]
+  (boolean (or (op-registry/bool-returning-ops nop)
+               (and (str/ends-with? nop "/i")
+                    (op-registry/bool-returning-ops (subs nop 0 (- (count nop) 2)))))))
 (def ^:private cmp1-ops op-registry/cmp1-ops)
 
 ;; Vars the host reaches by name (var-deref "jolt.backend-scheme" …) whose code
@@ -375,6 +383,27 @@
 ;; letfn lowers to a :let flagged :letrec (mutually-recursive named local fns):
 ;; Scheme `letrec*` binds them so each sees its siblings. A plain let uses let*.
 (declare emit-let-dbg)
+(defn- emit-let-bindings
+  "A plain let's bindings, in order, each init emitted under the *array-vecs*
+  and *sentinel-catches* its earlier bindings leave: a name bound here shadows
+  an outer entry from there on. A binding with an :akinds entry is followed by
+  its backing's own binding (jolt-array-vec-of), which goes into *array-vecs*.
+  Returns [binds-string array-vecs-for-the-body]."
+  [bs aks]
+  (loop [bs bs ks (or aks (repeat nil)) av *array-vecs* sc *sentinel-catches* acc []]
+    (if (empty? bs)
+      [(str/join " " acc) av]
+      (let [b (first bs)
+            nm (munge-name (nth b 0))
+            s (binding [*array-vecs* av *sentinel-catches* sc] (emit-binding b))
+            k (first ks)
+            lbl (when k (fresh-label "_av$"))]
+        (recur (rest bs) (rest ks)
+               (cond-> (dissoc av nm) lbl (assoc nm lbl))
+               (dissoc sc [:local (nth b 0)])
+               (cond-> (conj acc s)
+                 lbl (conj (str "(" lbl " (jolt-array-vec-of " nm " " (akind-lit k) "))"))))))))
+
 (defn- emit-let [node]
   (let [kw (if (:letrec node) "letrec*" "let*")
         bs (:bindings node)
@@ -384,29 +413,26 @@
         ;; each init is emitted under the names bound BEFORE it; letrec* binds
         ;; every name up front.
         av-body (apply dissoc *array-vecs* names)
-        sc-body (sentinel/dissoc-locals *sentinel-catches* bs)]
+        sc-body (sentinel/dissoc-locals *sentinel-catches* bs)
+        ;; a ^doubles/^floats local (jolt.passes.numeric :akinds) binds its
+        ;; backing flvector once, right after it (natives-array.ss
+        ;; jolt-array-vec-of), and a proven aget/aset on it indexes that, as on
+        ;; a hoisted param: the kind is tested once per binding, not per access
+        aks (when-not (:letrec node) (:akinds node))]
     (if *dbg-scope*
       (emit-let-dbg node kw names av-body)
       ;; bindings are non-tail; the body inherits the let's tail position
-      (let [binds (binding [*tail?* false
-                            *letrec-binders* (if (:letrec node)
-                                               (into *letrec-binders*
-                                                     (map #(nth % 0) bs))
-                                               *letrec-binders*)]
-                    (cond
-                      (and (empty? *array-vecs*) (empty? *sentinel-catches*))
-                      (str/join " " (mapv emit-binding bs))
-                      (:letrec node) (binding [*array-vecs* av-body *sentinel-catches* sc-body]
-                                       (str/join " " (mapv emit-binding bs)))
-                      :else (loop [bs bs av *array-vecs* sc *sentinel-catches* acc []]
-                              (if (empty? bs)
-                                (str/join " " acc)
-                                (let [b (first bs)
-                                      s (binding [*array-vecs* av *sentinel-catches* sc] (emit-binding b))]
-                                  (recur (rest bs)
-                                         (dissoc av (munge-name (nth b 0)))
-                                         (dissoc sc [:local (nth b 0)])
-                                         (conj acc s)))))))]
+      (let [[binds av-body]
+            (binding [*tail?* false
+                      *letrec-binders* (if (:letrec node)
+                                         (into *letrec-binders* (map #(nth % 0) bs))
+                                         *letrec-binders*)]
+              (cond
+                (and (empty? *array-vecs*) (empty? *sentinel-catches*) (empty? aks))
+                [(str/join " " (mapv emit-binding bs)) av-body]
+                (:letrec node) (binding [*array-vecs* av-body *sentinel-catches* sc-body]
+                                 [(str/join " " (mapv emit-binding bs)) av-body])
+                :else (emit-let-bindings bs aks)))]
         (str "(" kw " (" binds ") " (binding [*array-vecs* av-body *sentinel-catches* sc-body] (emit (:body node))) ")")))))
 
 ;; emit-let under debug locals (*dbg-scope*): each binding is followed by a scope
@@ -735,11 +761,14 @@
       ;; with a Scheme binding — apply it directly, no var lookup, no jolt-invoke.
       ;; Only fn-valued defs qualify; a non-fn invokable value (a map/set/keyword
       ;; held in a var) isn't a Scheme procedure, so it falls through to jolt-invoke
-      ;; below (which still uses the direct binding as the invoke target).
+      ;; below (which still uses the direct binding as the invoke target). A defn's
+      ;; call to itself is direct while the binding still holds the fn.
       (and (direct-linkable? (:ns fnode) (:name fnode))
            (direct-link-fn? (:ns fnode) (:name fnode))
            (direct-link-callable? (:ns fnode) (:name fnode) (count args)))
-      (order-args (fn [as] (emit-call tail? (dl-name (:ns fnode) (:name fnode)) as tl ich)))
+      (let [binding-nm (dl-name (:ns fnode) (:name fnode))]
+        (or (defn-linked-self-call c binding-nm args)
+            (order-args (fn [as] (emit-call tail? binding-nm as tl ich)))))
       :else
       ;; closed-world direct call to a seed var, or record ctor with matching
       ;; arity (make-jrecN), else late-bound dispatch via jolt-invoke.
@@ -962,7 +991,8 @@
                      (fn [build] (ordered-call (vec (drop 2 arg-nodes)) (vec (drop 2 (:args c))) build))))))
 
 ;; The runtime helper a hinted-array access lowers to, by the flag
-;; jolt.passes.numeric set: [flag helper chez-only?].
+;; jolt.passes.numeric set: [flag helper chez-only?]. Each takes the node's
+;; :akind as its last argument and casts to it (host/chez/java/array-hints.ss).
 (def ^:private array-helper-calls
   [;; (aget ^longs/^ints/^bytes/^objects a i) and its aset twin. A boxed backing
    ;; cannot unbox, so there is no inline form and no hoisted vector — the win is
@@ -1033,7 +1063,7 @@
        ;; surrounding arithmetic unboxed.
        ;; (aget ^doubles a i): jolt.passes.numeric proved the array is a flvector. A
        ;; proven-:long (or fixnum-literal) index (:fl-idx-long) reads the backing
-       ;; flvector INLINE — (flvector-ref (jolt-array-vec A) I) — so a call-position
+       ;; flvector INLINE — (flvector-ref (jolt-fl-backing A 'double 'load) I) — so a call-position
        ;; flonum stays unboxed through the surrounding fl+ chain instead of being boxed
        ;; at a jolt-flaget procedure boundary. An unproven index keeps (jolt-flaget A I),
        ;; which owns the fixnum?/na-idx coercion; the inline flvector-ref's own range
@@ -1055,7 +1085,7 @@
        ;; a hinted-array read or write lowered to its runtime helper
        ;; (array-helper-calls)
        (array-helper-call node)
-       (order-args (fn [as] (emit-call tail? (array-helper-call node) as tl ich)))
+       (order-args (fn [as] (emit-call tail? (array-helper-call node) (conj (vec as) (akind-lit (:akind node))) tl ich)))
        ;; (nth coll i) / (get coll i) over a proven-:long index: a vector's
        ;; in-range element is read inline, anything else makes the call it
        ;; would have made. Chez only: the read is the runtime's
@@ -1068,6 +1098,13 @@
        (order-args (fn [as] (str "(" (direct-op-name node) " " (str/join " " as) ")")))
        ;; hint-directed fast arithmetic: jolt.passes.numeric proved every operand a
        ;; flonum (^double) or fixnum (^long), so emit the Chez fl*/fx* op.
+       ;; A division of two doubles the JVM would hold boxed (:div-boxed) raises on
+       ;; a zero divisor, which jolt-div2 does; any other takes the fl op.
+       (:div-boxed node)
+       (order-args (fn [[a b]]
+         (let [x (fresh-label "_dn$") y (fresh-label "_dd$")]
+           (str "(let* ((" x " " a ") (" y " " b ")) (if (" (unsafe-prefix) "fl= " y " 0.0) (jolt-div2 "
+                x " " y ") (" (unsafe-prefix) "fl/ " x " " y ")))"))))
        (:num-kind node) (emit-numeric (:num-kind node) (:name (:fnode c)) (:args c) order-args)
        ;; a (/ ...) with a primitive double or float operand (jolt.passes.numeric
        ;; :div-prim, one flag per step): a primitive step divides as IEEE does, the
@@ -1131,7 +1168,7 @@
      (and (= :invoke (:op node)) (some? (:rec-guard node))) true
      (= :invoke (:op node))
      (let [nop (native-op (:fn node) (count (:args node)))]
-       (boolean (and nop (bool-returning-ops nop))))
+       (boolean (and nop (bool-returning-op? nop))))
      (= :local (:op node)) (contains? bools (:name node))
      (= :if (:op node))
      (and (returns-scheme-bool? (:then node) bools)
@@ -1342,7 +1379,7 @@
       (and (:fl-unbox node) (contains? #{"jolt-float" "jolt-unchecked-float"} (:cast-fn node)))
       (str "(" (:cast-fn node) "->flonum " e ")")
       (:cast-fn node) (str "(" (cast-entry node) " " e ")")
-          (= :double (:kind node)) (emit-nhint-coerce :double e)
+          (= :double (:kind node)) (if (flonum-node? (:expr node)) e (emit-nhint-coerce :double e))
           (= :long (:kind node)) (emit-nhint-coerce :long e (boolean (:return? node)))
           :else e)))
 

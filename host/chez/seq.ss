@@ -1056,7 +1056,9 @@
   ;; nil. seq-more on a lazy seq (e.g. map's) forces to jolt-empty-list, which is
   ;; truthy — returning it raw made (next 1-elem-lazy-seq) non-nil, so butlast and
   ;; other (if (next s) ...) loops over a lazy seq ran one step too far.
-  (let ((s (jolt-seq x))) (if (jolt-nil? s) jolt-nil (jolt-seq (seq-more s)))))
+  ;; A vector's first cell would be allocated only to force and discard it.
+  (if (pvec? x) (vec->seq x 1)
+      (let ((s (jolt-seq x))) (if (jolt-nil? s) jolt-nil (jolt-seq (seq-more s))))))
 ;; EVERY cell of a list is a list cell, not just its head. PersistentList._rest is
 ;; itself a PersistentList on the JVM, so (rest '(1 2)) is a PersistentList and
 ;; (list? (rest '(1 2))) is true there; marking only the head made both answers
@@ -1285,14 +1287,35 @@
              (if (eqv? b 0) (jolt-div0-throw) (/ a b))))
         ((and (jolt-floating? a) (jolt-floating? b)) (fl/ (jfloat-unbox a) (jfloat-unbox b)))
         (else (jolt-div-slow a b))))
+;; A long, BigInt or Ratio meeting a double compares as two doubles on the JVM:
+;; Numbers takes DoubleOps for the pair and converts the exact one first. Chez
+;; compares an exact integer and a flonum exactly, which disagrees whenever the
+;; integer has no exact double -- (> 9007199254740993 9007199254740992.0) is
+;; false on the JVM, and so is (< Long/MAX_VALUE (double Long/MAX_VALUE)) --
+;; and left == (which converts) answering true for a pair < also called
+;; unequal (#2282). A and B are both numbers.
+(define (jolt-real-cmp-args a b k)
+  (cond ((flonum? a) (if (flonum? b) (k a b) (k a (real->flonum b))))
+        ((flonum? b) (k (real->flonum a) b))
+        (else (k a b))))
 (define (jolt-lt2 a b)
-  (if (and (number? a) (number? b)) (< a b) (< (jolt-num-cmp-slow a b) 0)))
+  (if (and (number? a) (number? b)) (jolt-real-cmp-args a b <) (< (jolt-num-cmp-slow a b) 0)))
 (define (jolt-gt2 a b)
-  (if (and (number? a) (number? b)) (> a b) (> (jolt-num-cmp-slow a b) 0)))
+  (if (and (number? a) (number? b)) (jolt-real-cmp-args a b >) (> (jolt-num-cmp-slow a b) 0)))
 (define (jolt-le2 a b)
-  (if (and (number? a) (number? b)) (<= a b) (<= (jolt-num-cmp-slow a b) 0)))
+  (if (and (number? a) (number? b))
+      (jolt-real-cmp-args a b <=)
+      (let ((c (jolt-num-cmp-slow a b))) (if (eqv? c 0) (jolt-cmp-ordered? a b) (< c 0)))))
 (define (jolt-ge2 a b)
-  (if (and (number? a) (number? b)) (>= a b) (>= (jolt-num-cmp-slow a b) 0)))
+  (if (and (number? a) (number? b))
+      (jolt-real-cmp-args a b >=)
+      (let ((c (jolt-num-cmp-slow a b))) (if (eqv? c 0) (jolt-cmp-ordered? a b) (> c 0)))))
+;; jolt-num-cmp-slow answers as compare does, so 0 means equal or a NaN operand,
+;; and <= and >= are false for a NaN.
+(define (jolt-cmp-ordered? a b)
+  (let ((num? (lambda (x) (let ((d (if (jfloat? x) (jfloat-fl x) x)))
+                            (not (and (flonum? d) (nan? d)))))))
+    (and (num? a) (num? b))))
 ;; min/max return the ORIGINAL operand (type and exactness kept, like
 ;; Numbers.min): (min 1 2.0) is 1, not 1.0. A NaN operand wins.
 (define (jolt-min2 a b)
@@ -1309,9 +1332,13 @@
 ;; sign). A zero divisor throws ArithmeticException in both worlds (JVM double
 ;; quot/rem check the divisor before dividing). Non-tower operands hit the
 ;; set!-extensible slow hooks.
-(define (jolt-quot-slow a b) (jolt-num2-throw-divisor-first a b))
-(define (jolt-rem-slow a b) (jolt-num2-throw-divisor-first a b))
-(define (jolt-mod-slow a b) (jolt-num2-throw-divisor-first a b))
+;; the zero test comes before a non-number dividend is cast: (quot nil 0) is the
+;; ArithmeticException
+(define (jolt-quot-throw a b)
+  (if (jolt-zero-divisor? b) (jolt-div0-throw) (jolt-num2-throw-divisor-first a b)))
+(define (jolt-quot-slow a b) (jolt-quot-throw a b))
+(define (jolt-rem-slow a b) (jolt-quot-throw a b))
+(define (jolt-mod-slow a b) (jolt-quot-throw a b))
 ;; Numbers.quotient/remainder(double, double) truncate as (double)(long) q
 ;; below 2^63, and a long has no negative zero: (quot 0 -1.5) and (quot -0.5 1.0)
 ;; are 0.0, where fltruncate keeps q's sign (#2040). Past the long range q is
@@ -1534,21 +1561,34 @@
     ((_ a) (jolt-div a))
     ((_ a b) (jolt-div2 a b))
     ((_ a b c ...) (jolt-n-div (jolt-div2 a b) c ...))))
+;; Comparisons test fixnum? first, like jolt-n+ / jolt-n-: the fixnum arm is an inline
+;; fx compare, where number? plus generic < left Chez a second type dispatch inside <.
+;; Two flonums take an inline fl compare next, so a double does not pay the failed
+;; fixnum? test on top of generic <. fl<? and friends answer as < does for every pair
+;; of doubles (NaN on either side false, -0.0 = 0.0, infinities ordered); a Float is
+;; a jfloat record, not a flonum, and still goes to jolt-lt2.
 (define-syntax define-n-cmp
   (syntax-rules ()
-    ((_ name op op2)
+    ((_ name fxop flop op op2)
      (sa-define-sourced-syntax name
        (syntax-rules ()
          ((_) (op2))
          ((_ a) (begin a #t))
          ((_ ea eb) (let ((a ea) (b eb))
-                      (if (and (number? a) (number? b)) (op a b) (op2 a b))))
+                      ;; a mixed pair goes through op2, which converts an
+                      ;; exact operand meeting a double first (jolt-real-cmp-args)
+                      (cond ((fixnum? a)
+                             (cond ((fixnum? b) (fxop a b))
+                                   ((flonum? b) (flop (fixnum->flonum a) b))
+                                   (else (op2 a b))))
+                            ((and (flonum? a) (flonum? b)) (flop a b))
+                            (else (op2 a b)))))
          ((_ ea eb c (... ...)) (let ((a ea) (b eb))
                                   (and (name a b) (name b c (... ...))))))))))
-(define-n-cmp jolt-n<  <  jolt-lt2)
-(define-n-cmp jolt-n>  >  jolt-gt2)
-(define-n-cmp jolt-n<= <= jolt-le2)
-(define-n-cmp jolt-n>= >= jolt-ge2)
+(define-n-cmp jolt-n<  fx<?  fl<?  <  jolt-lt2)
+(define-n-cmp jolt-n>  fx>?  fl>?  >  jolt-gt2)
+(define-n-cmp jolt-n<= fx<=? fl<=? <= jolt-le2)
+(define-n-cmp jolt-n>= fx>=? fl>=? >= jolt-ge2)
 (sa-define-sourced-syntax jolt-n-min
   (syntax-rules ()
     ((_) (jolt-min))
@@ -3165,10 +3205,15 @@
     (if (null? fixed) t (append fixed t))))
 ;; A procedure called with every argument, arity-checked as jolt-invoke does.
 (define (apply-proc-eager f fixed tail)
-  (let* ((args (apply-arg-list fixed tail)) (n (length args)))
-    (unless (fxlogbit? n (procedure-arity-mask f))
-      (jolt-proc-arity-error f n))
-    (apply f args)))
+  ;; Two arguments in a reference array are common for query predicates.
+  ;; Keep the arity check but skip the ArraySeq and argument list.
+  (let ((a (and (null? fixed) (ref-array-backing tail))))
+    (if (and a (fx=? (vector-length a) 2))
+        (jolt-invoke f (vector-ref a 0) (vector-ref a 1))
+        (let* ((args (apply-arg-list fixed tail)) (n (length args)))
+          (unless (fxlogbit? n (procedure-arity-mask f))
+            (jolt-proc-arity-error f n))
+          (apply f args)))))
 (define (jolt-apply* f fixed tail)
   (let ((v (and (procedure? f) (variadic-fixed-arity-of f))))
     (cond
@@ -3384,9 +3429,12 @@
                                 (guard (e (#t "?")) (jolt-str n)))))))
 (define (jolt-even? n) (jolt-parity-check n) (even? (parity-int n)))
 (define (jolt-odd? n) (jolt-parity-check n) (odd? (parity-int n)))
-(define (jolt-pos? n) (> (jolt-need-num n) 0))
-(define (jolt-neg? n) (< (jolt-need-num n) 0))
-(define (jolt-zero? n) (= (jolt-need-num n) 0))
+;; A fixnum answers first, as the /i forms (rt.ss jolt-zero?/i) open-code it at a
+;; call: passed as a value (filter zero? xs), the procedure is what runs, and
+;; jolt-need-num's checks and a generic compare cost it ~60% more per call.
+(define (jolt-pos? n) (if (fixnum? n) (fx>? n 0) (> (jolt-need-num n) 0)))
+(define (jolt-neg? n) (if (fixnum? n) (fx<? n 0) (< (jolt-need-num n) 0)))
+(define (jolt-zero? n) (if (fixnum? n) (fx=? n 0) (= (jolt-need-num n) 0)))
 ;; Spliced, like the predicates in values.ss (see jolt-nil? there for why). This
 ;; one is pure overhead when called: the whole body is the argument.
 (define (jolt-identity-fn x) x)
