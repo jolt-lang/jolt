@@ -271,9 +271,16 @@ run_local_case wp-typed-values-app app.core "" ""
 # A dead fn's inlined callee keeps a def whose init runs at load, which only the
 # emitted program shows: the build emits twice, the second time from clean
 # inline and link state, so the forward reference still fails.
-JOLT_WP_TRACE=1 run_local_case wp-retry-app app.core "" ""
+JOLT_WP_TRACE=1 JOLT_WP_EXPLAIN=1 run_local_case wp-retry-app app.core "" ""
 if [ -f "$tmp/wp-retry-app-shake-out" ] && ! grep -q 'emitting again' "$tmp/wp-retry-app-shake-out"; then
   echo "  - wp-retry-app: FAIL (the fixture no longer makes the build emit again)"; fail=1
+fi
+# JOLT_WP_EXPLAIN reports on the emission the binary is made of: once, though this
+# build inferred twice.
+if [ -f "$tmp/wp-retry-app-shake-err" ] \
+   && [ "$(grep -c '^whole-program inference:$' "$tmp/wp-retry-app-shake-err")" != 1 ]; then
+  echo "  - wp-retry-app: FAIL (want one whole-program inference report on stderr)"; fail=1
+  head -20 "$tmp/wp-retry-app-shake-err" | sed 's/^/      /'
 fi
 for c in "wp-open-calls-app:9.0 9 [1 4] 16 3.0 6" "wp-retry-app:threw 3 9.0" \
          "wp-typed-values-app:ok"; do

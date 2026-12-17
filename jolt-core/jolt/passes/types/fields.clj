@@ -21,7 +21,7 @@
   (:require [jolt.ir :refer [reduce-ir-children]]
             [jolt.passes.fold :refer [kw-callee? get-callee?]]
             [jolt.passes.types.lattice :refer [union-type? umembers]]
-            [jolt.passes.types.records :refer [record-t?]]))
+            [jolt.passes.types.records :refer [record-t? join-ctor-args]]))
 
 (defn- const-kw? [n] (and (= :const (get n :op)) (keyword? (get n :val))))
 (defn- core-name [fnode]
@@ -161,3 +161,13 @@
   [class types shapes]
   (when-let [ck (class-ctor-key shapes class)]
     (ctor-writes ck (get shapes ck) types)))
+
+;; --- what the writes say together ---------------------------------------------
+(defn fold-writes
+  "{:joins {ctor-key -> [field type or nil ...]} :demotes #{x ...}} of WRITES."
+  [writes]
+  (reduce (fn [acc w]
+            (case (nth w 0)
+              :join (update acc :joins join-ctor-args (nth w 1) (nth w 2) (nth w 3))
+              :demote (update acc :demotes conj (nth w 1))))
+          {:joins {} :demotes #{}} writes))

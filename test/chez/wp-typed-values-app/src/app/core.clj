@@ -116,7 +116,27 @@
   (check :comparison 'ClassCastException (dbl-cmp @n))
   (check :nil 'NullPointerException (:w (->Dbl nil))))
 
+;; --- what a fn passes itself --------------------------------------------------
+;; Each is called with a flonum and then hands itself a string.
+(defn self-shadow [x n]
+  (if (string? x) (count x) (if (= n 0) (* x 2.0) (let [x (str "s" n)] (self-shadow x 0)))))
+(defn self-recur [x n]
+  (if (= n 0) (* x 2.0) (let [x (str "s" n)] (recur x 0))))
+(def self-named
+  (fn g [x n] (if (string? x) (count x) (if (= n 0) (* x 2.0) (g (str "s" n) 0)))))
+(def self-value
+  (fn g [x n] (if (string? x) (count x) (if (= n 0) (* x 2.0) (first (map g [(str "s" n)] [0]))))))
+(def self-nested
+  (fn g [x n] (if (string? x) (count x) (if (= n 0) (* x 2.0) ((fn [] (g (str "s" n) 0)))))))
+(defn self-calls []
+  (check :shadow [3.0 2] [(self-shadow 1.5 0) (self-shadow 1.5 1)])
+  (check :recur 'ClassCastException [(self-recur 1.5 0) (self-recur 1.5 1)])
+  (check :named [3.0 2] [(self-named 1.5 0) (self-named 1.5 1)])
+  (check :value [3.0 2] [(self-value 1.5 0) (self-value 1.5 1)])
+  (check :nested [3.0 2] [(self-nested 1.5 0) (self-nested 1.5 1)]))
+
 (defn -main [& _]
+  (self-calls)
   (field-writes)
   (nilable-reads)
   (elements)

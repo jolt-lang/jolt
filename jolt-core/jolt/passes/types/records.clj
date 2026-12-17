@@ -27,12 +27,12 @@
   (let [i (.indexOf ^String ctor-key "/->")]
     (if (>= i 0) (.substring ^String ctor-key (+ i 3)) ctor-key)))
 ;; "ns/->Name" -> "ns/map->Name", the record's other constructor fn.
-(defn- map-ctor-key [ctor-key]
+(defn map-ctor-key [ctor-key]
   (let [i (.indexOf ^String ctor-key "/->")]
     (str (.substring ^String ctor-key 0 (inc i)) "map" (.substring ^String ctor-key (inc i)))))
 ;; defrecord emits a map->Name fn whose body is the (->Name (get m :f) ...) site —
 ;; the untyped-map ctor path. Its positional ->Name call is excluded from the direct
-;; join (a map->Name call demotes the record instead, via wp-field-demote-box), so a
+;; join (a map->Name call demotes the record instead, see jolt.passes.types.fields), so a
 ;; never-called map->Name can't poison every field to :any.
 (defn map->-self-for-record? [self-name ctor-key]
   (and self-name (.startsWith ^String self-name "map->")
@@ -130,13 +130,13 @@
 ;; and dbl-arith? contagions them beside a proven :double operand (the invariant).
 ;; Feeds the rich field types only; never the shared path.
 (defn shallow-field-type-rich [t] (shallow-field-type* t true))
-(defn derive-field-types [unit joins demoted escaped shallow]
+(defn derive-field-types [shapes joins demoted escaped shallow]
   (reduce-kv
     (fn [m ctor-key argts]
       (if (or (contains? demoted ctor-key) (contains? escaped ctor-key)
               (contains? escaped (map-ctor-key ctor-key)))
         m
-        (let [fields (get-in @(:config unit) [:record-shapes ctor-key :fields])]
+        (let [fields (get-in shapes [ctor-key :fields])]
           (reduce (fn [m2 i]
                     (let [fw (nth fields i nil) t (nth argts i nil)]
                       (if (and fw t (not= t :any) (not (contains? demoted fw)))
