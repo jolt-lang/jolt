@@ -17,7 +17,8 @@
 ;; --- every way to store to a field ------------------------------------------
 ;; GO reads the field in a method body, typed from the constructor calls alone.
 ;; ->R is called with a flonum, so a write the inference misses leaves the read
-;; an fl op over whatever was written.
+;; an fl op over whatever was written. No write here may reach a record of unknown
+;; type: that drops every field's type (wp-open-writes-app) and tests nothing.
 (defmacro defboxed [r p go f]
   `(do (defprotocol ~p (~go [this#]))
        (defrecord ~r [~f] ~p (~go [this#] (* ~f 2.0)))))
@@ -31,7 +32,6 @@
 (defboxed RUpdateKey PUpdateKey go-update-key fuk)
 (defboxed RApply PApply go-apply fap)
 (defboxed RReduce PReduce go-reduce fr)
-(defboxed RReduceKv PReduceKv go-reduce-kv frk)
 (defboxed RMerge PMerge go-merge fm)
 (defboxed RMergeLit PMergeLit go-merge-lit fml)
 (defboxed RInto PInto go-into fin)
@@ -54,8 +54,6 @@
          (go-update-key (update (->RUpdateKey 1.5) (keyword "fuk") str)))
   (check :apply 6.0 (go-apply (apply assoc (->RApply 1.5) [(keyword "fap") 3])))
   (check :reduce 6.0 (go-reduce (reduce conj (->RReduce 1.5) [[(keyword "fr") 3]])))
-  (check :reduce-kv 'ClassCastException
-         (go-reduce-kv (reduce-kv (fn [m k v] (assoc m k (str v))) (->RReduceKv 1.5) (->RReduceKv 2.5))))
   (check :merge 6.0 (go-merge (merge (->RMerge 1.5) {(keyword "fm") 3})))
   (check :merge-literal 6.0 (go-merge-lit (merge (->RMergeLit 1.5) {:fml 3})))
   (check :into-nil 'NullPointerException (go-into (into (->RInto 1.5) {:fin nil})))
@@ -116,7 +114,44 @@
   (check :comparison 'ClassCastException (dbl-cmp @n))
   (check :nil 'NullPointerException (:w (->Dbl nil))))
 
+;; --- a lazy body that threw, forced again --------------------------------------
+;; The first run gives up each capture at its last use. The JVM nulls the ones it
+;; holds as objects and keeps the primitives.
+(def runs (atom 0))
+(defn boom! [] (when (odd? (swap! runs inc)) (throw (ex-info "x" {}))))
+(defmacro rerun [e]
+  `(let [s# ~e]
+     (reset! runs 0)
+     (try (first s#) (catch clojure.lang.ExceptionInfo _# nil))
+     (first s#)))
+(defn lazy-prim [] (let [v (* 1.5 @n)] (lazy-seq (let [r (* v 2.0)] (boom!) [r]))))
+(defn lazy-hinted [^double v] (lazy-seq (let [r (* v 2.0)] (boom!) [r])))
+(defn lazy-cast [o] (let [v (double (:v o))] (lazy-seq (let [r (* v 2.0)] (boom!) [r]))))
+(defn lazy-count [c] (let [k (count c)] (lazy-seq (let [r (inc k)] (boom!) [r]))))
+(defn lazy-boxed [o] (let [v (:v o)] (lazy-seq (let [r (* v 2.0)] (boom!) [r]))))
+(defn lazy-let [o] (let [^double v (:v o)] (lazy-seq (let [r (* v 2.0)] (boom!) [r]))))
+(defn lazy-obj [c] (lazy-seq (let [r (nil? c)] (boom!) [r])))
+(defn lazy-after [c] (lazy-seq (boom!) [(count c)]))
+(defn pick [f] (if (pos? @n) f nil))
+
+(defmacro check-rerun
+  "E's call inlined, and through a value, where it isn't."
+  [label want [f & args]]
+  `(do (check ~label ~want (rerun (~f ~@args)))
+       (check [~label :called] ~want (rerun ((pick ~f) ~@args)))))
+
+(defn reruns []
+  (check-rerun :lazy-prim 3.0 (lazy-prim))
+  (check-rerun :lazy-hinted 3.0 (lazy-hinted 1.5))
+  (check-rerun :lazy-cast 3.0 (lazy-cast (opt @n)))
+  (check-rerun :lazy-count 3 (lazy-count [1 2]))
+  (check-rerun :lazy-boxed 'NullPointerException (lazy-boxed (opt @n)))
+  (check-rerun :lazy-let 'NullPointerException (lazy-let (opt @n)))
+  (check-rerun :lazy-obj true (lazy-obj [1 2]))
+  (check-rerun :lazy-after 2 (lazy-after [1 2])))
+
 (defn -main [& _]
+  (reruns)
   (field-writes)
   (nilable-reads)
   (elements)

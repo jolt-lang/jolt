@@ -266,8 +266,13 @@ fi
 run_local_case wp-macro-app app.main "" ""
 run_local_case wp-open-calls-app app.core "" ""
 # Values the inference types: every way to write a record field, a field that
-# may be nil, an element that is not there. A wrong type crashes the binary.
-run_local_case wp-typed-values-app app.core "" ""
+# may be nil, an element that is not there, a lazy body run again. A wrong type
+# crashes the binary.
+JOLT_WP_TRACE=1 run_local_case wp-typed-values-app app.core "" ""
+if [ -f "$tmp/wp-typed-values-app-shake-out" ] && ! grep -q 'field-types [1-9]' "$tmp/wp-typed-values-app-shake-out"; then
+  echo "  - wp-typed-values-app: FAIL (the fixture no longer gives any field a type)"; fail=1
+fi
+run_local_case wp-open-writes-app app.core "" ""
 # A dead fn's inlined callee keeps a def whose init runs at load, which only the
 # emitted program shows: the build emits twice, the second time from clean
 # inline and link state, so the forward reference still fails.
@@ -276,7 +281,8 @@ if [ -f "$tmp/wp-retry-app-shake-out" ] && ! grep -q 'emitting again' "$tmp/wp-r
   echo "  - wp-retry-app: FAIL (the fixture no longer makes the build emit again)"; fail=1
 fi
 for c in "wp-open-calls-app:9.0 9 [1 4] 16 3.0 6" "wp-retry-app:threw 3 9.0" \
-         "wp-typed-values-app:ok"; do
+         "wp-typed-values-app:ok" \
+         "wp-open-writes-app:3.0 6.0 ClassCastException NullPointerException ClassCastException"; do
   b="$tmp/${c%%:*}-shake"
   if [ -x "$b" ] && [ "$("$b" 2>&1 | tr '\n' ' ' | sed 's/ $//')" != "${c#*:}" ]; then
     echo "  - ${c%%:*}: FAIL (want '${c#*:}', got '$("$b" 2>&1 | head -5)')"; fail=1

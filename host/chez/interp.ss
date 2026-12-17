@@ -451,6 +451,7 @@
 (define t0-kw-num-ret      (keyword #f "num-ret"))
 (define t0-kw-num-read     (keyword #f "num-read"))
 (define t0-kw-once         (keyword #f "once"))
+(define t0-kw-prim-captures (keyword #f "prim-captures"))
 (define t0-kw-pos          (keyword #f "pos"))
 (define t0-kw-fnsrc-ns     (keyword #f "fnsrc-ns"))
 (define t0-kw-src-ns       (keyword #f "src-ns"))
@@ -5371,7 +5372,17 @@
                         ((not single?) 'entry)
                         (single-self-rec? 'self-recur)
                         (else once-slot)))
-           (once-mask (if once-slot (t0-slot-range-mask 0 nc) 0))
+           ;; a capture the JVM holds primitive is kept (numeric.clj once-scope)
+           (prim-caps (let ((ps (t0-ir-get node t0-kw-prim-captures)))
+                        (if (pvec? ps) (seq->list ps) '())))
+           (once-mask (if once-slot
+                          (let loop ((i 0) (m 0))
+                            (cond ((fx=? i nc) m)
+                                  ((member (pvec-nth-d free-names i jolt-nil) prim-caps)
+                                   (loop (fx+ i 1) m))
+                                  (else (loop (fx+ i 1)
+                                              (bitwise-ior m (bitwise-arithmetic-shift-left 1 i))))))
+                          0))
            (pbase (if once-slot (fx+ after-self 1) after-self))
            (self-safe? (and (t0-cctx-trace? cctx)
                             (or has-self? def-init?)
@@ -6353,6 +6364,8 @@
 ;;      effects.
 ;;   2. Determines whether numeric/annotate can attach any annotation Tier-0
 ;;      observes (requires both a numeric/array kind source and a consumer).
+;;      A ^:once fn consumes one through a capture (:prim-captures), and there a
+;;      primitive long is a source too: a count, or a let-bound integer.
 ;; Returns (values early-punt-pair-or-#f pass-mode) where pass-mode is:
 ;;   #f    — no passes needed
 ;;   'fold — const-fold only (a :load-time-value sits inside an :if branch)
@@ -6360,6 +6373,8 @@
 (define (t0-prescan node)
   (let ((has-source? #f)
         (has-consumer? #f)
+        (has-long-source? #f)
+        (has-once? #f)
         (has-ltv-in-if? #f)
         (in-if-branch? #f)
         (punt #f))
@@ -6377,7 +6392,11 @@
             (when (and (not punt) (fx<? i n))
               (let ((b (pvec-nth-d bs i jolt-nil)))
                 (when (pvec? b)
-                  (walk (pvec-nth-d b 1 jolt-nil))))
+                  (let ((init (pvec-nth-d b 1 jolt-nil)))
+                    (when (and (pmap? init) (eq? (t0-ir-get init t0-kw-op) t0-kw-const)
+                               (fixnum? (t0-ir-get init t0-kw-val)))
+                      (set! has-long-source? #t))
+                    (walk init))))
               (loop (fx+ i 1)))))))
     (define (walk nd)
       (unless punt
@@ -6411,6 +6430,8 @@
                           (let ((ns (t0-ir-get fnode t0-kw-ns))
                                 (nm (t0-ir-get fnode t0-kw-name)))
                             (when (and (string? ns) (string=? ns "clojure.core") (string? nm))
+                              (when (or (string=? nm "count") (string=? nm "alength"))
+                                (set! has-long-source? #t))
                               (when (hashtable-ref t0-num-source-core-ops nm #f)
                                 (set! has-source? #t))
                               (when (hashtable-ref t0-num-consumer-core-ops nm #f)
@@ -6434,6 +6455,9 @@
                      (unless (jolt-nil? els) (walk els)))
                    (set! in-if-branch? prev-if)))
                 ((eq? op t0-kw-fn)
+                 (when (and (jolt-truthy? (t0-ir-get nd t0-kw-once))
+                            (t0-nonempty-hints? (t0-ir-get nd t0-kw-free-names)))
+                   (set! has-once? #t))
                  (let ((arities (t0-ir-get nd t0-kw-arities)))
                    (when (pvec? arities)
                      (let ((na (pvec-count arities)))
@@ -6534,7 +6558,8 @@
     (walk node)
     (values punt
             (cond
-              ((and has-source? has-consumer?) 'all)
+              ((and has-source? (or has-consumer? has-once?)) 'all)
+              ((and has-long-source? has-once?) 'all)
               (has-ltv-in-if? 'fold)
               (else #f)))))
 

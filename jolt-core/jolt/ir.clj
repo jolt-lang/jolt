@@ -117,6 +117,14 @@
 ;; success-checker's user-fn registry). Single-sourced here so those tests can't
 ;; drift apart. Callers that also require the def to be non-redefinable add that
 ;; check themselves.
+(defn once-captures
+  "The names a ^:once :fn NODE captures as live variables, or nil when nothing
+  recorded them (a node a pass built). A spliced copy's are its :live-names; an
+  entry there that is no string is a constant, not a capture."
+  [node]
+  (when-let [names (or (:live-names node) (:free-names node))]
+    (vec (distinct (filter string? names)))))
+
 (defn single-fixed-arity-fn? [f]
   (and (= :fn (get f :op))
        (= 1 (count (get f :arities)))
@@ -285,6 +293,10 @@
 ;;                           replaced the param (a spliced body has no arity).
 ;;   :src-form :free-names   a :fn literal's source and captured names, the pair
 ;;                           the state image rebuilds a closure from (analyzer).
+;;   :prim-captures          on a ^:once :fn, the captures the JVM holds as a
+;;                           primitive long/double. It never nulls those, so a
+;;                           rerun still reads them (jolt.passes.numeric an-fn ->
+;;                           backend_scheme/lambda fn-once-box, interp.ss).
 ;;   :reenv                  the env a :fn literal (or :loop) was analyzed in,
 ;;                           trimmed to what analyzing its :src-form again needs
 ;;                           (Tier-0 tier-up and loop OSR; analyzer analyze-in).
