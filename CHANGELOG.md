@@ -19,6 +19,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `range`, `getBaseUnit`, `getRangeUnit`, `checkValidValue` and
   `rangeRefinedBy`, `ChronoUnit` has `getDuration`, and `Month` has
   `firstDayOfYear`.
+- **`JOLT_WP_EXPLAIN=1 jolt build ...` says what whole-program inference typed.**
+  It lists each fn param and record field on stderr with its type, or with why it
+  has none: calls that pass conflicting types, each with its position, a fn used
+  as a value, or a write the inference cannot follow (#2333).
 
 ### Changed
 
@@ -39,6 +43,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A built binary could type a fn's param from its outside callers alone and then
+  run unboxed arithmetic on what the fn passed itself. Missed were a self-call or
+  `recur` of a local that shares the param's name, a `(fn g [x] ...)` that calls
+  `g` or uses it as a value, and calls in a def's own metadata (#2333).
 - **A built binary no longer crashes or answers garbage when a record field is
   written other than by `->R`.** Field types came from the constructor calls
   alone, so `(assoc r :x "s")`, `update`, `merge`, `into`, `(R. ...)`, a `#R{...}`

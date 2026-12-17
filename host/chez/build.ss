@@ -1307,6 +1307,7 @@
 ;; :hint/:devirt annotations). Optimized builds only; registries come from the
 ;; runtime tables populated as the app loaded.
 (define jolt-wp-infer!             (var-deref "jolt.passes.types" "wp-infer!"))
+(define jolt-wp-explain!           (var-deref "jolt.passes.types" "wp-explain!"))
 (define jolt-wp-set-record-shapes! (var-deref "jolt.passes.types" "set-record-shapes!"))
 (define jolt-wp-set-proto-methods! (var-deref "jolt.passes.types" "set-protocol-methods!"))
 (define jolt-wp-host-record-shapes (var-deref "jolt.host" "record-shapes"))
@@ -1381,8 +1382,9 @@
     ((var-deref "jolt.backend-scheme" "seed-fnsrc-ns-counter!") ns bld-name-base)))
 
 ;; SELECT answers the nodes to type the program from, given every analyzed one:
-;; all of them, or what a tree-shaken binary keeps.
-(define (bld-wp-infer! ordered select)
+;; all of them, or what a tree-shaken binary keeps. REPORT!, when not #f, takes the
+;; text saying how each param and field was typed (JOLT_WP_EXPLAIN).
+(define (bld-wp-infer! ordered select report!)
   ;; the build's compilation unit (ei-unit) is created + published by the build setup
   ;; before any flag is set, so the whole-program seeds set here — and the mode flags —
   ;; land on the one unit the per-form emit reads.
@@ -1464,7 +1466,11 @@
           (display (string-append "[wp] typing from " (number->string (length selected))
                                   " of " (number->string (length all)) " forms\n")))
         (ei-timed "wp: fixpoint"
-          (lambda () (jolt-wp-infer! (ei-unit) (apply jolt-vector selected))))))
+          (lambda ()
+            (let ((program (apply jolt-vector selected)))
+              (if report!
+                  (report! (jolt-wp-explain! (ei-unit) program))
+                  (jolt-wp-infer! (ei-unit) program)))))))
     ;; contagion clone-site pre-pass: an impl worth a specialized clone is one that is
     ;; BOTH contagion-eligible (:num field beside a proven :double) AND reached by a
     ;; devirtualized call site. Run per-ns after wp-infer! (rich field types must be
@@ -3247,7 +3253,10 @@
              (entry-main (string-append entry-ns "/-main"))
              ;; the nodes the last emission typed the program from, when a
              ;; tree-shake left some out; #f when it used them all
-             (wp-filtered #f))
+             (wp-filtered #f)
+             ;; JOLT_WP_EXPLAIN=1: what inference typed, for the last emission
+             (wp-explain? (getenv "JOLT_WP_EXPLAIN"))
+             (wp-report #f))
         ;; what loading NS requires, as roots
         (define (ns-require-refs ns)
           (map dce-ns-ref (hashtable-ref bld-ns-required ns '())))
@@ -3325,7 +3334,8 @@
                 ;; (run-passes still annotates from explicit ^double/^long hints).
                 (when (and (not (getenv "JOLT_NO_WP_INFER"))
                            (or (string=? mode "release") (string=? mode "optimized")))
-                  (let ((wp-cached (bld-wp-infer! ordered select)))
+                  (let ((wp-cached (bld-wp-infer! ordered select
+                                     (and wp-explain? (lambda (s) (set! wp-report s))))))
                     (for-each (lambda (p) (ei-set-cached! (car p) (cdr p))) wp-cached)))
                 (ei-mark! "whole-program inference")
                 (ei-acc-report!))
@@ -3422,6 +3432,8 @@
       (let-values
           (((core-strs app-strs drop-compiler?)
             (let ((records (app-records)))
+              (when wp-explain?
+                (display (or wp-report "whole-program inference did not run\n") (current-error-port)))
               (if tree-shake?
                   (dce-shake core-records records entry-main allow-dynamic)
                   (values #f

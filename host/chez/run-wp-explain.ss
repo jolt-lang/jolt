@@ -1,145 +1,144 @@
-;; run-wp-explain.ss — wp-explain report of whole-program inference decisions.
+;; run-wp-explain.ss — the report wp-explain! gives on whole-program inference.
 ;;
-;; wp-infer! keeps the last round's call/ctor sites (with positions) and
-;; wp-explain renders seeded params/fields and the reason an unseeded slot stayed
-;; :any: escaping fn/constructor, conflicting sites, demotion, no call sites, or
-;; a non-converged fixpoint.
+;; Every fn param and record field of the program is listed once, with its type or
+;; with the reason it has none.
 ;;
 ;;   chez --script host/chez/run-wp-explain.ss
 (import (chezscheme))
 (load "host/chez/run-gate-harness.ss")
 
-(define analyze              (var-deref "jolt.analyzer" "analyze"))
-(define set-record-shapes!   (var-deref "jolt.passes.types" "set-record-shapes!"))
-(define set-protocol-methods! (var-deref "jolt.passes.types" "set-protocol-methods!"))
-(define wp-infer!            (var-deref "jolt.passes.types" "wp-infer!"))
-(define wp-explain           (var-deref "jolt.passes.types" "wp-explain"))
-(define U ((var-deref "jolt.passes.types" "new-unit")))
-((var-deref "jolt.backend-scheme" "set-prelude-mode!") #t)
-(define (anode src) (analyze (make-analyze-ctx "user") (jolt-ce-read src)))
+(define analyze               (var-deref "jolt.analyzer" "analyze"))
+(define new-unit              (var-deref "jolt.passes.types" "new-unit"))
+(define set-record-shapes!    (var-deref "jolt.passes.types" "set-record-shapes!"))
+(define wp-infer!             (var-deref "jolt.passes.types" "wp-infer!"))
+(define wp-explain!           (var-deref "jolt.passes.types" "wp-explain!"))
+(define param-num-seeds-for   (var-deref "jolt.passes.types" "param-num-seeds-for"))
+(define report-of             (var-deref "jolt.passes.types.explain" "report"))
 (define (evals src) (jolt-compile-eval (string-append "(do " src ")") "user"))
-(define (kw n) (keyword #f n))
-(define (gate-sub-count s sub)
+;; analyzed in order, since a form may only name an earlier one
+(define (program srcs)
+  (let loop ((srcs srcs) (nodes '()))
+    (if (null? srcs)
+        (apply jolt-vector (reverse nodes))
+        (loop (cdr srcs)
+              (cons (analyze (make-analyze-ctx "user") (jolt-ce-read (car srcs))) nodes)))))
+(define (fresh-unit)
+  (let ((u (new-unit))) (set-record-shapes! u (chez-record-shapes-map)) u))
+(define (report . srcs) (wp-explain! (fresh-unit) (program srcs)))
+
+(define (lines . ls) (apply string-append (map (lambda (l) (string-append l "\n")) ls)))
+;; R holds the block LS, whole lines.
+(define (has r . ls) (gate-check (car ls) (gate-sub? r (apply lines ls)) #t)
+  (unless (gate-sub? r (apply lines ls)) (display r)))
+(define (count-sub s sub)
   (let ((n (string-length s)) (m (string-length sub)))
-    (let loop ((i 0) (count 0))
-      (cond ((> (+ i m) n) count)
-            ((string=? (substring s i (+ i m)) sub) (loop (+ i m) (+ count 1)))
-            (else (loop (+ i 1) count))))))
+    (let loop ((i 0) (c 0))
+      (cond ((> (+ i m) n) c)
+            ((string=? (substring s i (+ i m)) sub) (loop (+ i m) (+ c 1)))
+            (else (loop (+ i 1) c))))))
 
-(set-record-shapes! U (jolt-hash-map))
-(set-protocol-methods! U (jolt-hash-map))
-(gate-check "no report before wp-infer!" (jolt-truthy? (wp-explain U)) #f)
+;; --- params ---------------------------------------------------------------------
+(define e1
+  (report "(def typed (fn [a b] [a b]))"
+          "(def use-typed (fn [] (typed 1.5 \"s\")))"
+          "(def mixed (fn [x] x))"
+          "(def use-map (fn [] (mixed {:a 1})))"
+          "(def use-num (fn [] (mixed 1.5)))"
+          "(def fed (fn [x] x))"
+          "(def feed (fn [v] (fed v)))"
+          "(def feed2 (fn [] (fed 1.5)))"
+          "(def esc (fn [x] x))"
+          "(def use-esc (fn [] (map esc [1])))"
+          "(def two (fn ([a] a) ([a b] b)))"
+          "(def more (fn [a & r] a))"
+          "(def again (fn [a] a))"
+          "(def again (fn [b] b))"))
+(has e1 "  fn user/typed" "    param a: :double" "    param b: :str" "  fn user/use-typed")
+(gate-check "each fn is listed once" (count-sub e1 "  fn user/typed\n") 1)
+(has e1 "  fn user/mixed" "    param x: untyped" "      conflicting types reach it:")
+(gate-check "a conflict lists each call, its place and the type it passes"
+            (and (gate-sub? e1 "user/use-map at <source>:1:") (gate-sub? e1 "passes {:a :num}")
+                 (gate-sub? e1 "user/use-num at <source>:1:") (gate-sub? e1 "passes :double"))
+            #t)
+(has e1 "  fn user/fed" "    param x: untyped" "      an untyped value reaches it:")
+(gate-check "an untyped value is laid to the call that passes it"
+            (list (gate-sub? e1 "user/feed at") (gate-sub? e1 "user/feed2 at")) '(#t #f))
+(has e1 "  fn user/feed" "    param v: untyped" "      no call passes it")
+(has e1 "    param x: untyped" "      the fn is used as a value, so not every caller is known")
+(has e1 "  fn user/two: untyped, it has several arities")
+(has e1 "  fn user/more: untyped, it is variadic")
+(has e1 "  fn user/again: untyped, it is defined more than once")
 
-;; --- seeded param and conflicting call sites --------------------------------
-(define f (anode "(def f (fn [x] (* x x)))"))
-(define call-double (anode "(def call-double (fn [] (f 1.5)))"))
-(define call-map (anode "(def call-map (fn [] (f {:a 1})))"))
-(define g (anode "(def g (fn [y] (* y 2.0)))"))
-(define call-g (anode "(def call-g (fn [] (g 3.0)))"))
-(wp-infer! U (jolt-vector f call-double call-map g call-g))
-(define e1 (wp-explain U))
-(gate-check "report has header" (gate-sub? e1 "whole-program inference explain:") #t)
-(gate-check "report names conflicting param" (gate-sub? e1 "param x: :any (no seed)") #t)
-(gate-check "conflict reason named" (gate-sub? e1 "conflicting call-site types") #t)
-(gate-check "double call site named" (gate-sub? e1 "user/call-double") #t)
-(gate-check "double call site type named" (gate-sub? e1 "passes :double") #t)
-(gate-check "map call site named" (gate-sub? e1 "user/call-map") #t)
-(gate-check "map call site type named" (gate-sub? e1 "passes {:struct") #t)
-(gate-check "source position shown" (gate-sub? e1 ":1:") #t)
-(gate-check "seeded numeric param shown" (gate-sub? e1 "param y: :double (seeded)") #t)
+;; A param a fn hands itself unchanged is no untyped call; types that do join are no
+;; conflict when an untyped one beside them is what widens the slot.
+(define e2
+  (report "(def thru (fn [x n] (if (= n 0) x (thru x (dec n)))))"
+          "(def use-thru (fn [v] (thru v 1) (thru 1.5 1) (thru 2 1)))"))
+(has e2 "  fn user/thru" "    param x: untyped" "      an untyped value reaches it:")
+(gate-check "a pass-through self-call is not listed" (gate-sub? e2 "user/thru at") #f)
 
-;; --- every analyzed fn and param appears exactly once ------------------------
-(define CU ((var-deref "jolt.passes.types" "new-unit")))
-(set-record-shapes! CU (jolt-hash-map))
-(set-protocol-methods! CU (jolt-hash-map))
-(define complete-fn (anode "(def complete-fn (fn [alpha beta] [alpha beta]))"))
-(define complete-call (anode "(def complete-call (fn [] (complete-fn 1.5 \"s\")))"))
-(define complete-never (anode "(def complete-never (fn [gamma delta] [gamma delta]))"))
-(wp-infer! CU (jolt-vector complete-fn complete-call complete-never))
-(define complete-report (wp-explain CU))
-(gate-check "complete report has every def" (gate-sub-count complete-report "  def user/") 3)
-(gate-check "complete report has analyzed fn once" (gate-sub-count complete-report "  def user/complete-fn\n") 1)
-(gate-check "complete report has zero-param caller" (gate-sub-count complete-report "  def user/complete-call\n") 1)
-(gate-check "complete report has uncalled fn once" (gate-sub-count complete-report "  def user/complete-never\n") 1)
-(gate-check "complete report has every param" (gate-sub-count complete-report "    param ") 4)
-(gate-check "complete report has first seeded param" (gate-sub? complete-report "param alpha: :double (seeded)") #t)
-(gate-check "complete report has second seeded param" (gate-sub? complete-report "param beta: :str (seeded)") #t)
-(gate-check "complete report has first uncalled param" (gate-sub? complete-report "param gamma: :any (no seed)") #t)
-(gate-check "complete report has second uncalled param" (gate-sub? complete-report "param delta: :any (no seed)") #t)
-
-;; --- escaped fn, no call sites, untyped argument ----------------------------
-(define esc (anode "(def esc (fn [x] x))"))
-(define use-esc (anode "(def use-esc (fn [h] (h 1)))"))
-(define call-esc (anode "(def call-esc (fn [] (use-esc esc)))"))
-(define never (anode "(def never (fn [z] z))"))
-(define idfn (anode "(def idfn (fn [a] a))"))
-(define call-id (anode "(def call-id (fn [v] (idfn v)))"))
-(wp-infer! U (jolt-vector esc use-esc call-esc never idfn call-id))
-(define e2 (wp-explain U))
-(gate-check "escaped fn reason named" (gate-sub? e2 "the fn escapes") #t)
-(gate-check "no-call-site reason named" (gate-sub? e2 "no call site provides a type") #t)
-(gate-check "untyped argument reason named" (gate-sub? e2 "an untyped value reaches the parameter") #t)
-
-;; --- record fields: inferred, conflicting, demoted, escaped, no ctor --------
+;; --- record fields ----------------------------------------------------------------
 (evals "(defrecord Good [v])")
-(evals "(defrecord Box [v])")
-(evals "(defrecord Dem [v])")
-(evals "(defrecord NC [v])")
-(evals "(defrecord EscR [v])")
-(evals "(defrecord AssocDem [assoced])")
-(evals "(defrecord Multi [left right])")
-(set-record-shapes! U (chez-record-shapes-map))
-(set-protocol-methods! U (chez-protocol-methods-map))
-(define gmk (anode "(def gmk (fn [] (->Good 1.5)))"))
-(define bmk1 (anode "(def bmk1 (fn [] (->Box 1.5)))"))
-(define bmk2 (anode "(def bmk2 (fn [] (->Box \"s\")))"))
-(define dmk (anode "(def dmk (fn [] (map->Dem {:v 1.5})))"))
-(define emk (anode "(def emk (fn [] (->EscR 1.5)))"))
-(define euse (anode "(def euse (fn [] (let [ctor ->EscR] (ctor 1.5))))"))
-(define amk (anode "(def amk (fn [m] (assoc m :assoced 1.5)))"))
-(define mmk (anode "(def mmk (fn [] (->Multi 1.5 \"s\")))"))
-(wp-infer! U (jolt-vector gmk bmk1 bmk2 dmk emk euse amk mmk))
-(define e3 (wp-explain U))
-(gate-check "inferred record field shown" (gate-sub? e3 "field :v: :double (inferred)") #t)
-(gate-check "conflicting record field named" (gate-sub? e3 "conflicting constructor-site arg types") #t)
-(gate-check "conflicting ctor sites named" (and (gate-sub? e3 "user/bmk1") (gate-sub? e3 "user/bmk2")) #t)
-(gate-check "map-> demotion named" (gate-sub? e3 "demoted by map-> constructor") #t)
-(gate-check "escaped constructor named" (gate-sub? e3 "record constructor escapes") #t)
-(gate-check "no-ctor field reason named" (gate-sub? e3 "no constructor sites in the program") #t)
-(gate-check "assoc demotion named" (gate-sub? e3 "demoted by assoc on an untyped map") #t)
-(gate-check "all fields of a multi-field record shown"
-            (and (gate-sub? e3 "record user/->Multi\n    field :left: :double (inferred)")
-                 (gate-sub? e3 "record user/->Multi\n    field :right: :any / no field type")) #t)
+(evals "(defrecord Maybe [m])")
+(evals "(defrecord Mix [x])")
+(evals "(defrecord Int [i])")
+(evals "(defrecord Fed [f])")
+(evals "(defrecord Hint [^double h])")
+(evals "(defrecord FromMap [g])")
+(evals "(defrecord Esc [e])")
+(evals "(defrecord EscMap [em])")
+(evals "(defrecord Assoced [as])")
+(evals "(defrecord Used [us])")
+(evals "(defrecord None [no])")
+(evals "(deftype Typ [t])")
+(define e3
+  (report "(def good (fn [] (->Good 1.5)))"
+          "(def maybe (fn [b] (->Maybe (if b 1.5 nil))))"
+          "(def mix1 (fn [] (->Mix 1.5)))"
+          "(def mix2 (fn [] (->Mix {:a 1})))"
+          "(def int1 (fn [] (->Int 1)))"
+          "(def fed1 (fn [] (->Fed 1.5)))"
+          "(def fed2 (fn [x] (->Fed x)))"
+          "(def from-map (fn [m] (map->FromMap m)))"
+          "(def esc1 (fn [] (map ->Esc [1.5])))"
+          "(def esc2 (fn [] (->EscMap 1.5)))"
+          "(def esc3 (fn [] (map map->EscMap [{}])))"
+          "(def as1 (fn [] (->Assoced 1.5)))"
+          "(def as2 (fn [m] (assoc m :as 2)))"
+          "(def us1 (fn [] (->Used 1.5)))"
+          "(def us2 (fn [m] (update m :us str)))"
+          "(def typ (fn [] (->Typ 1.5)))"))
+(has e3 "  record user/->Good" "    field :v: :double")
+(has e3 "    field :m: :double or nil")
+(has e3 "    field :x: untyped" "      conflicting types reach it:")
+(has e3 "    field :i: untyped" "      its joined type, :num, is not one a field keeps:")
+(has e3 "    field :f: untyped" "      an untyped value reaches it:")
+(gate-check "only the untyped construction is listed"
+            (list (gate-sub? e3 "user/fed2 at") (gate-sub? e3 "user/fed1 at")) '(#t #f))
+(has e3 "    field :h: declared double")
+(gate-check "a map-> call names itself"
+            (gate-sub? e3 "    field :g: untyped\n      user/map->FromMap in user/from-map at <source>:1:") #t)
+(gate-check "an assoc on an unknown value names itself"
+            (gate-sub? e3 "    field :as: untyped\n      clojure.core/assoc in user/as2 at <source>:1:") #t)
+(has e3 "    field :e: untyped" "      a constructor fn is used as a value, so not every construction is known")
+(has e3 "    field :em: untyped" "      a constructor fn is used as a value, so not every construction is known")
+(has e3 "    field :us: untyped" "      the program uses :us as a value, which may be a key to write")
+(has e3 "    field :no: untyped" "      nothing constructs the record")
+(gate-check "a deftype has no field types to report" (gate-sub? e3 "->Typ") #f)
 
-;; The report belongs to the completed round, not to mutable unit configuration.
-(set-record-shapes! U (jolt-hash-map))
-(gate-check "record-shape cleanup leaves the report unchanged" (string=? e3 (wp-explain U)) #t)
-
-;; Deterministically exercise the non-convergence rendering on the real last round.
-(define wp-last-box (jolt-get U (kw "wp-last")))
-(define last-good (jolt-deref wp-last-box))
-(jolt-reset! wp-last-box
-             (jolt-assoc (jolt-assoc last-good (kw "sound?") #f)
-                         (kw "param-converged?") #f))
-(define nonconverged-report (wp-explain U))
-(gate-check "non-convergence header shown" (gate-sub? nonconverged-report "converged: false (params=false") #t)
-(gate-check "non-convergence reason shown" (gate-sub? nonconverged-report "whole-program fixpoint did not converge") #t)
-
-;; An untyped constructor argument must not make concrete sites look untyped too.
-(evals "(defrecord FieldSites [v])")
-(define FSU ((var-deref "jolt.passes.types" "new-unit")))
-(set-record-shapes! FSU (chez-record-shapes-map))
-(set-protocol-methods! FSU (chez-protocol-methods-map))
-(define fsdef (anode "(defrecord FieldSites [v])"))
-(define fsmk-concrete (anode "(def fsmk-concrete (fn [] (->FieldSites 1.5)))"))
-(define fsmk-untyped (anode "(def fsmk-untyped (fn [x] (->FieldSites x)))"))
-(wp-infer! FSU (jolt-vector fsdef fsmk-concrete fsmk-untyped))
-(define field-sites-report (wp-explain FSU))
-(gate-check "untyped field site reason is present"
-            (gate-sub? field-sites-report "an untyped value reaches the field") #t)
-(gate-check "untyped field site names the untyped owner"
-            (gate-sub? field-sites-report "user/fsmk-untyped at") #t)
-(gate-check "untyped field site omits the concrete owner"
-            (gate-sub? field-sites-report "user/fsmk-concrete at") #f)
+;; --- the whole ----------------------------------------------------------------------
+(define srcs '("(def sq (fn [x] (* x x)))" "(def use-sq (fn [] (sq 1.5)))"))
+(define U1 (fresh-unit))
+(define U2 (fresh-unit))
+(wp-infer! U1 (program srcs))
+(wp-explain! U2 (program srcs))
+(gate-check "explaining types the program as inferring does"
+            (jolt-pr-str (param-num-seeds-for U2 "user/sq"))
+            (jolt-pr-str (param-num-seeds-for U1 "user/sq")))
+(define (kw n) (keyword #f n))
+(gate-check "a fixpoint that did not settle types nothing, and the report says only that"
+            (report-of (jolt-hash-map (kw "sound?") #f (kw "param-converged?") #f (kw "ft-stable?") #t))
+            (lines "whole-program inference: nothing is typed, it did not converge"
+                   "  params converged: false, fields converged: true"))
 
 (gate-summary "wp-explain")

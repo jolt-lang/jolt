@@ -1,207 +1,157 @@
 (ns jolt.passes.types.explain
-  "Immutable whole-program inference snapshots and on-demand human-readable reports."
+  "The report JOLT_WP_EXPLAIN prints: the type whole-program inference gave each
+  fn param and record field, and why for each it left untyped. Pure over the
+  solution jolt.passes.types/wp-explain! hands it: the last field round and what
+  it was derived from."
   (:require [clojure.string :as str]
-            [jolt.passes.types.lattice :refer [join]]))
+            [jolt.passes.types.lattice :refer
+             [join nilable? strip-nilable union-type? umembers
+              vec-type? velem set-type? selem struct-type? sfields]]
+            [jolt.passes.types.program :refer [var-key fn-defs]]
+            [jolt.passes.types.records :refer [map-ctor-key record-t?]]))
 
-(defn- wp-pos-str [pos]
-  (if (and (map? pos) (some? (:line pos)))
-    (str (or (:file pos) "<source>") ":" (:line pos) ":" (or (:column pos) 0))
-    "<unknown position>"))
+;; --- rendering ----------------------------------------------------------------
+(defn- show-type [t]
+  (cond
+    (nilable? t) (str (show-type (strip-nilable t)) " or nil")
+    (union-type? t) (str/join " or " (sort (map show-type (umembers t))))
+    (record-t? t) (get t :type)
+    (vec-type? t) (str "[" (show-type (velem t)) "]")
+    (set-type? t) (str "#{" (show-type (selem t)) "}")
+    (struct-type? t) (str "{" (str/join ", " (sort (map (fn [[k v]] (str k " " (show-type v))) (sfields t)))) "}")
+    :else (str t)))
 
-(defn- wp-type-str [t]
-  (if (nil? t) "unknown" (str t)))
+(defn- show-pos [pos]
+  (if (get pos :line)
+    (str (or (get pos :file) "<source>") ":" (get pos :line) ":" (or (get pos :column) 0))
+    "an unknown position"))
 
-(defn- wp-fqn-ns [fqn]
-  (let [i (.indexOf ^String fqn "/")]
-    (if (>= i 0) (.substring ^String fqn 0 i) fqn)))
+;; a site is {:owner :pos}, and :type the type it passes or :call what it calls
+(defn- show-site [site] (str (:owner site) " at " (show-pos (:pos site))))
 
-(defn- call-sites-for-node [m]
-  (let [owner (or (:owner m) "<top-level>")]
-    (mapv (fn [c]
-            {:owner owner :callee (nth c 0) :types (nth c 1) :pos (get c 2 nil)})
-          (or (:calls m) []))))
+(defn- show-call [node]
+  (case (get node :op)
+    :var (var-key node)
+    :host-static (str (get node :class) "/" (get node :member))
+    :host-new (str "new " (get node :class))
+    "a call"))
 
-(defn- constructor-sites-for-node [m]
-  (let [owner (or (:owner m) "<top-level>")]
-    (mapv (fn [op]
-            {:owner owner :ctor-key (nth op 0) :types (nth op 2) :pos (get op 3 nil)})
-          (or (:join-ops m) []))))
+(defn- passes-lines [sites]
+  (distinct (map (fn [s] (str "  " (show-site s) " passes " (show-type (:type s)))) sites)))
 
-(defn- collect-sites [memo]
-  (reduce
-    (fn [acc m]
-      (if (nil? m)
-        acc
-        (-> acc
-            (update :call-sites into (call-sites-for-node m))
-            (update :constructor-sites into (constructor-sites-for-node m)))))
-    {:call-sites [] :constructor-sites []} memo))
+;; --- evidence -------------------------------------------------------------------
+(defn- owner [node] (if (= :def (get node :op)) (var-key node) "<top level>"))
 
-(defn- report-params [spec]
-  (reduce-kv (fn [m k s] (assoc m k (:params s))) {} spec))
+(defn- slot-sites
+  "{[key i] -> [site ...]} of ENTRIES, [key types site]: what reaches position i of
+  key. A nil type says nothing about its position."
+  [entries]
+  (reduce (fn [m [k types site]]
+            (reduce (fn [m i]
+                      (if-let [t (nth types i)]
+                        (update m [k i] (fnil conj []) (assoc site :type t))
+                        m))
+                    m (range (count types))))
+          {} entries))
 
-(defn- report-shapes [last constructor-sites]
-  (let [used (into (set (keys (:demote-info last)))
-                   (concat (:escaped last) (map :ctor-key constructor-sites)))
-        relevant? (fn [k]
-                    (or (contains? (:namespaces last) (wp-fqn-ns k))
-                        (contains? used k)))]
-    (reduce-kv (fn [m k v] (if (relevant? k) (assoc m k v) m))
-               {} (:record-shapes last))))
+(defn- evidence
+  "The solution with its recorded calls and field writes indexed by the slot they
+  reach."
+  [{:keys [nodes memo] :as sol}]
+  (let [per-node (fn [k f] (mapcat (fn [node m] (map (fn [x] (f (owner node) x)) (get m k))) nodes memo))]
+    (assoc sol
+           :param-sites (slot-sites (per-node :calls (fn [o [k types pos]] [k types {:owner o :pos pos}])))
+           :field-sites (slot-sites (keep identity
+                                          (per-node :writes
+                                            (fn [o [kind k _ types site]]
+                                              (when (= :join kind)
+                                                [k types {:owner o :pos (:pos site)}])))))
+           ;; x -> the first site that demotes x
+           :demote-sites (reduce (fn [m [x site]] (if (contains? m x) m (assoc m x site)))
+                                 {} (keep identity
+                                          (per-node :writes
+                                            (fn [o [kind x site]]
+                                              (when (= :demote kind) [x (assoc site :owner o)]))))))))
 
-(defn snapshot
-  "Retain only the immutable parameter, site, type, and shape data a report reads."
-  [last]
-  (let [sites (collect-sites (:memo last))
-        constructor-sites (:constructor-sites sites)]
-    {:sound? (:sound? last)
-     :param-converged? (:param-converged? last)
-     :ft-stable? (:ft-stable? last)
-     :ptypes (:ptypes last)
-     :field-types (:field-types last)
-     :params (report-params (:spec last))
-     :record-shapes (report-shapes last constructor-sites)
-     :wp-seeds (:wp-seeds last)
-     :wp-num-seeds (:wp-num-seeds last)
-     :escaped (:escaped last)
-     :demote-info (:demote-info last)
-     :call-sites (:call-sites sites)
-     :constructor-sites constructor-sites}))
-
-(defn- index-call-sites [sites]
-  (reduce
-    (fn [index site]
-      (reduce
-        (fn [idx i]
-          (let [slot [(:callee site) i]
-                entry (-> site (dissoc :types :callee)
-                          (assoc :index i :type (nth (:types site) i nil)))]
-            (update idx slot (fnil conj []) entry)))
-        index (range (count (:types site)))))
-    {} sites))
-
-(defn- index-constructor-sites [sites]
-  (reduce
-    (fn [index site]
-      (reduce
-        (fn [idx i]
-          (let [slot [(:ctor-key site) i]
-                entry (-> site (dissoc :types :ctor-key)
-                          (assoc :type (nth (:types site) i nil)))]
-            (update idx slot (fnil conj []) entry)))
-        index (range (count (:types site)))))
-    {} sites))
-
-(defn- site-line [site]
-  (str "- " (:owner site) " at " (wp-pos-str (:pos site))
-       (if (some? (:index site)) (str " arg " (inc (:index site))) "")
-       " passes " (wp-type-str (:type site)) "\n"))
-
-(defn- site-types [sites]
-  (let [types (distinct (map :type sites))]
-    {:any? (boolean (some (fn [t] (or (nil? t) (= t :any))) types))
-     :concrete (filter (fn [t] (and (some? t) (not= t :any))) types)}))
-
-(defn- param-reasons [last k t sites]
-  (let [{:keys [any? concrete]} (site-types sites)]
+;; --- reasons --------------------------------------------------------------------
+(defn- join-reason
+  "Why SITES, which all reach one slot, join to no type kept for it."
+  [sites]
+  (let [untyped? (fn [s] (= :any (:type s)))
+        typed (remove untyped? sites)
+        joined (reduce join nil (map :type typed))]
     (cond
-      (not (:sound? last))
-      [(str "whole-program fixpoint did not converge (params=" (:param-converged? last)
-            ", fields=" (:ft-stable? last) "); no seeds are trusted")]
-      (contains? (:escaped last) k)
-      ["the fn escapes (used as a value, not only called); its callers are unknown"]
-      (empty? sites)
-      ["no call site provides a type for this parameter"]
-      (> (count concrete) 1)
-      (concat [(str "conflicting call-site types" (if any? " (and an untyped value):" ":"))]
-              (map site-line sites))
-      any?
-      (concat ["an untyped value reaches the parameter:\n"]
-              (map site-line (filter (fn [s] (let [t (:type s)] (or (nil? t) (= t :any)))) sites)))
-      :else
-      [(str "joined type " (wp-type-str t) " produced no seed\n")])))
+      (= :any joined) (cons "conflicting types reach it:" (passes-lines sites))
+      (some untyped? sites) (cons "an untyped value reaches it:" (passes-lines (filter untyped? sites)))
+      :else (cons (str "its joined type, " (show-type joined) ", is not one a field keeps:") (passes-lines sites)))))
 
-(defn- field-reasons [last ctor-key sites]
-  (let [{:keys [any? concrete]} (site-types sites)
-        demoted (get (:demote-info last) ctor-key)]
+(defn- param-reason [sol k i]
+  (let [sites (get (:param-sites sol) [k i])]
     (cond
-      (not (:sound? last))
-      ["whole-program fixpoint did not converge; field types were dropped\n"]
-      (contains? (:escaped last) ctor-key)
-      ["record constructor escapes (used as a value); field types were dropped\n"]
-      (some? demoted)
-      [(str "field inference was demoted by " (:reason demoted)
-            " at " (wp-pos-str (:pos demoted)) ". "
-            "The record may be written through an untyped map.\n")]
-      (empty? sites)
-      ["no constructor sites in the program\n"]
-      (> (count concrete) 1)
-      (concat [(str "conflicting constructor-site arg types" (if any? " (and an untyped value):" ":\n"))]
-              (map site-line sites))
-      any?
-      (concat ["an untyped value reaches the field from:\n"]
-              (map site-line (filter (fn [s] (let [t (:type s)] (or (nil? t) (= t :any)))) sites)))
-      :else
-      (let [j (reduce (fn [a x] (join a x)) (first concrete) (rest concrete))]
-        [(str "joined ctor-site type " (wp-type-str j)
-              " is not kept in shallow field types (only :double, records and nilable concrete types are)\n")]))))
+      (contains? (:escaped sol) k) ["the fn is used as a value, so not every caller is known"]
+      (empty? sites) ["no call passes it"]
+      :else (join-reason sites))))
 
-(defn- reason-lines [reasons]
-  (map (fn [reason]
-         (if (str/ends-with? reason "\n")
-           (str "      " reason)
-           (str "      " reason "\n")))
-       reasons))
+(defn- demote-reason [site what]
+  [(str (show-call (:call site)) " in " (show-site site) " " what)])
 
-(defn- param-lines [last k sites]
-  (let [params (get (:params last) k)
-        ptypes (get (:ptypes last) k)]
-    (mapcat
-      (fn [i]
-        (let [nm (nth params i)
-              seeded-t (or (get (get (:wp-seeds last) k) nm)
-                           (get (get (:wp-num-seeds last) k) nm))
-              seeded? (some? seeded-t)
-              slot-sites (get sites [k i] [])]
-          (cons (str "    param " nm ": "
-                     (if seeded? (str (wp-type-str seeded-t) " (seeded)") ":any (no seed)") "\n")
-                (if seeded?
-                  []
-                  (reason-lines (param-reasons last k (get ptypes i) slot-sites))))))
-      (range (count params)))))
+(defn- field-reason [sol ck fw i]
+  (let [demotes (:demote-sites sol) sites (get (:field-sites sol) [ck i])]
+    (cond
+      (some (:escaped sol) [ck (map-ctor-key ck)])
+      ["a constructor fn is used as a value, so not every construction is known"]
+      (contains? demotes ck) (demote-reason (get demotes ck) "may write any field of the record")
+      (contains? demotes fw) (demote-reason (get demotes fw) "writes the key to a value not known to be a record")
+      (contains? (:written sol) fw) [(str "the program uses " fw " as a value, which may be a key to write")]
+      (empty? sites) ["nothing constructs the record"]
+      :else (join-reason sites))))
 
-(defn- fn-lines [last k sites]
-  (cons (str "  def " k "\n") (param-lines last k sites)))
+;; --- the report -------------------------------------------------------------------
+(defn- slot-lines [label t reason]
+  (if (and t (not= :any t))
+    [(str "    " label ": " (show-type t))]
+    (cons (str "    " label ": untyped") (map (fn [l] (str "      " l)) (reason)))))
 
-(defn- field-lines [last ctor-key i sites]
-  (let [fields (get-in (:record-shapes last) [ctor-key :fields])
-        fw (nth fields i)
-        t (get-in (:field-types last) [ctor-key fw])
-        slot-sites (get sites [ctor-key i] [])]
-    (if (and (some? t) (not= t :any))
-      [(str "  record " ctor-key "\n    field " fw ": " (wp-type-str t) " (inferred)\n")]
-      (cons (str "  record " ctor-key "\n    field " fw ": :any / no field type\n")
-            (reason-lines (field-reasons last ctor-key slot-sites))))))
+(defn- fn-lines [sol [node reason]]
+  (let [k (var-key node) types (get (:ptypes sol) k)]
+    (cons (str "  fn " k (when reason (str ": untyped, " reason)))
+          (when-not reason
+            (mapcat (fn [i p] (slot-lines (str "param " p) (nth types i) (fn [] (param-reason sol k i))))
+                    (range) (:params (get (:spec sol) k)))))))
 
-(defn- record-lines [last ctor-key sites]
-  (let [fields (get-in (:record-shapes last) [ctor-key :fields])]
-    (mapcat (fn [i] (field-lines last ctor-key i sites)) (range (count fields)))))
+(defn- record-lines [sol ck]
+  (let [{:keys [fields tags]} (get (:shapes sol) ck)]
+    (cons (str "  record " ck)
+          (mapcat (fn [i fw]
+                    (if-let [tag (nth tags i nil)]
+                      [(str "    field " fw ": declared " tag)]
+                      (slot-lines (str "field " fw) (get-in sol [:ftypes ck fw])
+                                  (fn [] (field-reason sol ck fw i)))))
+                  (range) fields))))
 
-(defn- report-head [last]
-  (str "whole-program inference explain:\n"
-       "  converged: " (:sound? last)
-       " (params=" (:param-converged? last)
-       ", fields=" (:ft-stable? last) ")\n"))
+(defn- program-records
+  "The ctor-keys of the defrecords the program defines or writes, sorted. The
+  registry also holds the runtime's own. A deftype's fields have no keyword read,
+  so inference keeps no type for one."
+  [sol]
+  (let [nses (into #{} (keep (fn [n] (get n :ns))) (:nodes sol))
+        used (into (set (map first (keys (:field-sites sol)))) (keys (:demote-sites sol)))]
+    (sort (keep (fn [[ck e]]
+                  (when (and (:record e)
+                             (or (contains? used ck)
+                                 (contains? nses (subs ck 0 (str/index-of ck "/->")))))
+                    ck))
+                (:shapes sol)))))
 
-(defn wp-explain
-  "Render an immutable SNAPSHOT produced by snapshot; nil means inference has not run."
-  [last]
-  (when last
-    (let [call-sites (index-call-sites (:call-sites last))
-          constructor-sites (index-constructor-sites (:constructor-sites last))]
-      (str/join ""
-                (concat
-                  [(report-head last)]
-                  (mapcat (fn [k] (fn-lines last k call-sites)) (keys (:params last)))
-                  (mapcat (fn [k] (record-lines last k constructor-sites))
-                          (keys (:record-shapes last))))))))
+(defn report
+  "The text of the report on SOLUTION."
+  [{:keys [sound? param-converged? ft-stable?] :as solution}]
+  (let [sol (evidence solution)]
+    (str (str/join "\n"
+           (if sound?
+             (concat ["whole-program inference:"]
+                     (mapcat (fn [d] (fn-lines sol d)) (fn-defs (:nodes sol)))
+                     (mapcat (fn [ck] (record-lines sol ck)) (program-records sol)))
+             ["whole-program inference: nothing is typed, it did not converge"
+              (str "  params converged: " param-converged? ", fields converged: " ft-stable?)]))
+         "\n")))

@@ -1452,6 +1452,7 @@ iridentity:
 wp:
 	@$(CHEZ) --script host/chez/run-wp.ss
 	@$(CHEZ) --script host/chez/run-wp-dead.ss
+	@$(CHEZ) --script host/chez/run-wp-explain.ss
 
 # Protocol-call devirtualization: a monomorphic call resolves its impl by the
 # inferred record tag (find-protocol-method) instead of routing through the
