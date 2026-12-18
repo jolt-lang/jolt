@@ -42,6 +42,7 @@
 (define hc-kw-private (keyword #f "private"))
 (define hc-kw-unresolved (keyword #f "unresolved"))
 (define hc-kw-class (keyword #f "class"))
+(define hc-kw-absent (keyword #f "absent"))
 (define hc-kw-num-ret (keyword #f "num-ret"))
 (define hc-kw-double (keyword #f "double"))
 (define hc-kw-long (keyword #f "long"))
@@ -808,7 +809,8 @@
 ;; reference (java.util.Map, clojure.lang.Named) — Clojure has no such vars.
 ;; Whether the runtime or a provider supplies the class is hc-class-provided?'s
 ;; answer: a supplied class symbol evaluates to its interned Class object, while
-;; an absent one throws ClassNotFoundException at analysis like eval on the JVM.
+;; evaluating an absent one throws ClassNotFoundException at analysis like eval
+;; on the JVM. A hint or catch clause naming an absent class still compiles.
 (define (hc-fq-class-name? nm)
   (let ((n (string-length nm)))
     (let loop ((i (fx- n 1)))
@@ -971,9 +973,13 @@
           ;; java.util.Map / clojure.lang.Named — a dotted class name; or an
           ;; array class token such as [Ljava.lang.Object;.
           ((or (hc-fq-class-name? nm) (hc-array-class-name? nm))
+           ;; A class nothing supplies is still :class, marked :absent: a hint
+           ;; (^org.foo.Bar x), a catch clause or an interop target naming it
+           ;; keeps compiling, and only evaluating the symbol as a value
+           ;; (analyze-global-symbol) throws ClassNotFoundException.
            (if (hc-class-provided? nm)
                (jolt-hash-map hc-kw-kind hc-kw-class hc-kw-name nm)
-               (jolt-throw (jolt-host-throwable "java.lang.ClassNotFoundException" nm))))
+               (jolt-hash-map hc-kw-kind hc-kw-class hc-kw-name nm hc-kw-absent #t)))
           ;; a dotted name that names a deftype/defrecord whatever its case: a
           ;; lowercase type name has no Capitalized last segment to go by, and
           ;; `exception-record in a macro is clj_commons.slingshot_test.exception-record
