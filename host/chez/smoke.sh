@@ -215,6 +215,24 @@ check '(try (java.time.LocalDate/from (java.time.Instant/parse "2020-01-01T00:00
 # Each check is its own process, so the deliberately-wrong arm below cannot leak.
 check '(let [d (java.time.LocalDate/of 2020 3 5)] [(instance? java.lang.Object d) (instance? Object d) (identical? d (.cast Object d))])' '[true true true]'
 check '(do (clojure.core/__register-instance-check! (fn [c v] false)) [(instance? java.lang.Object "x") (instance? Object 1) (instance? java.lang.Object nil)])' '[true true false]'
+# A library can inspect a transient during find or claim one as a Map. Warm the
+# call sites before registration and then change the registered check's answer.
+check '(let [m (transient {:a nil}) s (transient #{:a})
+             find-entry (fn [x] (find x :a))
+             unsupported (fn [] (try (find-entry s) (catch IllegalArgumentException _ :unsupported)))
+             seen (atom 0) accepts-set (atom false)
+             before [(find-entry m) (unsupported)]]
+         (clojure.core/__register-instance-check!
+           (fn [c v]
+             (when (= c "java.util.Map")
+               (cond (identical? v m) (do (swap! seen inc) false)
+                     (identical? v s) @accepts-set))))
+         [before (find-entry m) (apply find [m :a]) @seen (unsupported)
+          (do (reset! accepts-set true) (find-entry s))])' '[[[:a nil] :unsupported] [:a nil] [:a nil] 2 :unsupported [:a :a]]'
+check '(let [m (transient {:a nil}) seen (atom 0)]
+         (clojure.core/__register-class! #(identical? m %) (constantly "example.Transient")
+           (fn [_] (swap! seen inc) ["example.Transient"]))
+         [(find m :a) @seen])' '[[:a nil] 1]'
 # The source a binary serves for a namespace is jolt's own, not a same-named one
 # from a later install root — the vendored Grenadine ships a jolt.deps facade for
 # embedders. Roots are first-wins and the bake matches, but only for source: the

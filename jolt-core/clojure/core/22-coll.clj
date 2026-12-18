@@ -33,7 +33,9 @@
       (when (contains? m k) (jolt.host/map-entry k (get m k))))
     ;; a java.util.Map has no Clojure key object to preserve, and neither does a
     ;; transient (the JVM's TransientHashMap.entryAt mints from the probe key too)
-    (or (instance-check java.util.Map m) (jolt.host/transient-associative? m))
+    (or (jolt.host/transient-map-find-fast? m)
+        (instance-check java.util.Map m)
+        (jolt.host/transient-associative? m))
     (when (contains? m k) (jolt.host/map-entry k (get m k)))
     :else (throw (jolt.host/throwable
                   "java.lang.IllegalArgumentException"
