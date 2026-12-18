@@ -2319,7 +2319,9 @@
                 (lambda (frame) (var-cell-deref cell))))
              (cond
                ((hc-fq-class-name? nm)
-                (let ((c (jolt-class-for nm))) (lambda (frame) c)))
+                (if (hc-class-provided? nm)
+                    (let ((c (jolt-class-for nm))) (lambda (frame) c))
+                    (od-punt! cctx 'unresolved-class)))
                ((and (fx>? (string-length nm) 0) (char-upper-case? (string-ref nm 0))
                      (host-class-has-statics? nm))
                 (let ((c (jolt-class-for nm))) (lambda (frame) c)))

@@ -829,6 +829,8 @@
     ("Math" "subtractExact" 2 (0 int long) (1 int long))
     ("Math" "ulp" 1 (0 float double))
     ("Objects" "checkIndex" 2 (0 int long) (1 int long))
+    ("Objects" "checkFromToIndex" 3 (0 int long) (1 int long) (2 int long))
+    ("Objects" "checkFromIndexSize" 3 (0 int long) (1 int long) (2 int long))
     ("StrictMath" "abs" 1 (0 int long float double))
     ("StrictMath" "absExact" 1 (0 int long))
     ("StrictMath" "addExact" 2 (0 int long) (1 int long))
@@ -2370,6 +2372,9 @@
     (cond ((null? ps) #f)
           ((member class (vector-ref (car ps) 2)) (car ps))
           (else (loop (cdr ps))))))
+(define (lib-provider-loading? class)
+  (let ((p (lib-provider-for class)))
+    (and p (eq? p (lib-loading-provider)) #t)))
 ;; The latch holds #f (not attempted), 'ok, or 'failed — the install namespace was
 ;; on the source roots and raised while loading. 'failed is what separates a
 ;; dependency the caller forgot to declare from one that is declared and broken;

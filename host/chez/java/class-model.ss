@@ -259,9 +259,8 @@
         (let ((v (hashtable-ref h "TYPE" #f)))
           (when (string? v) (class-statics-replace! cls (list (cons "TYPE" (jolt-class-for v)))))))))
   '("Long" "Integer" "Short" "Byte" "Character" "Boolean" "Double" "Float" "Void"))
-;; A deftype registered AFTER its JVM spelling was interned — an :import or a
-;; class symbol compiled ahead of the defining namespace, which the JVM rejects
-;; but jolt's syntactic model lets through — left a token under that spelling
+;; A deftype registered AFTER its JVM spelling was interned — through resolve, an
+;; :import, or a direct jolt-class-for call — left a token under that spelling
 ;; that is not the type's. Drop it, so the next lookup re-interns through the
 ;; graph. Runs outside the graph's mutex (class-hierarchy.ss), so the
 ;; hsc-mu -> jch-cache-mutex order jolt-class-for takes is never inverted.

@@ -4515,6 +4515,21 @@
       i
       (throw-jvm 'IndexOutOfBoundsException
                  (string-append "Index " (number->string i) " out of bounds for length " (number->string n)))))
+;; Objects.checkFromToIndex(from, to, length): the JDK's inclusive-exclusive range.
+(define (objects-check-from-to-index from to length)
+  (if (and (>= from 0) (<= from to) (<= to length))
+      from
+      (throw-jvm 'IndexOutOfBoundsException
+                 (string-append "Range [" (number->string from) ", " (number->string to)
+                                ") out of bounds for length " (number->string length)))))
+;; Objects.checkFromIndexSize(from, size, length)
+(define (objects-check-from-index-size from size length)
+  (if (and (>= from 0) (>= size 0) (<= from length) (<= size (- length from)))
+      from
+      (throw-jvm 'IndexOutOfBoundsException
+                 (string-append "Range [" (number->string from) ", " (number->string from)
+                                " + " (number->string size) ") out of bounds for length "
+                                (number->string length)))))
 (let ((objects-statics
        (list
          (cons "equals" (lambda (a b) (objects-equals? a b)))
@@ -4561,7 +4576,25 @@
          ;; first in getMethods order), so a long wraps to its intValue
          (cons "checkIndex" (lambda (i n) (objects-check-index (jvm-wrap (jnum->exact i) 32)
                                                                (jvm-wrap (jnum->exact n) 32))))
-         (cons "checkIndex(long)" (lambda (i n) (objects-check-index (jnum->exact i) (jnum->exact n)))))))
+         (cons "checkIndex(long)" (lambda (i n) (objects-check-index (jnum->exact i) (jnum->exact n))))
+         ;; checkFromToIndex and checkFromIndexSize: the int overload wraps, the
+         ;; long one (records-interop.ss) does not, as checkIndex's two do
+         (cons "checkFromToIndex"
+               (lambda (from to length)
+                 (objects-check-from-to-index (jvm-wrap (jnum->exact from) 32)
+                                              (jvm-wrap (jnum->exact to) 32)
+                                              (jvm-wrap (jnum->exact length) 32))))
+         (cons "checkFromToIndex(long)"
+               (lambda (from to length)
+                 (objects-check-from-to-index (jnum->exact from) (jnum->exact to) (jnum->exact length))))
+         (cons "checkFromIndexSize"
+               (lambda (from size length)
+                 (objects-check-from-index-size (jvm-wrap (jnum->exact from) 32)
+                                                (jvm-wrap (jnum->exact size) 32)
+                                                (jvm-wrap (jnum->exact length) 32))))
+         (cons "checkFromIndexSize(long)"
+               (lambda (from size length)
+                 (objects-check-from-index-size (jnum->exact from) (jnum->exact size) (jnum->exact length)))))))
   (register-class-statics! "Objects" objects-statics)
   (register-class-statics! "java.util.Objects" objects-statics))
 
@@ -5491,7 +5524,8 @@
   ;; class" and emits it unquoted, so answering for an unbacked java.lang name
   ;; (ExceptionInInitializerError, which nothing registers) turns fipp's
   ;; (catch ExceptionInInitializerError _) into an unresolved symbol.
-  ;; A symbol in CODE keeps the wider syntactic model (hc-resolve-global).
+  ;; A symbol in CODE asks hc-resolve-global, which accepts a class the runtime
+  ;; or a provider supplies (and throws ClassNotFoundException otherwise).
   ;; A bare name needs no arm here: every one a namespace maps and jolt models is
   ;; a cell — an :import, a deftype, or the clojure.core token the class model
   ;; registers for each auto-import it knows — so jolt-resolve already found it.
