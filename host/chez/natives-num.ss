@@ -157,6 +157,41 @@
       (let ((v (java-int-parse s 10 ->int-long-min ->int-long-max)))
         (if (symbol? v) jolt-nil v))))
 
+;; Short, unadorned decimals need only an integer scan and one division. The
+;; length bound keeps the significand both a fixnum and an exact binary64
+;; integer. The powers of ten are also exact, so division rounds only once.
+;; Use the shorter bound on targets with narrow fixnums.
+(define java-short-decimal-limit (if (fixnum? 999999999999999) 15 8))
+(define java-short-decimal-divisors
+  '#(1.0 10.0 100.0 1000.0 10000.0 100000.0 1000000.0 10000000.0
+     100000000.0 1000000000.0 10000000000.0 100000000000.0
+     1000000000000.0 10000000000000.0 100000000000000.0))
+
+(define (java-short-decimal s)
+  (let ((n (string-length s)))
+    (and (fx>? n 0) (fx<=? n java-short-decimal-limit)
+         (let* ((first (string-ref s 0))
+                (neg? (char=? first #\-))
+                (start (if (or neg? (char=? first #\+)) 1 0)))
+           (let loop ((i start) (mantissa 0) (point -1))
+             (if (fx=? i n)
+                 (let ((decimal? (fx>=? point 0)))
+                   (and (fx>? (fx- n start) (if decimal? 1 0))
+                        (let* ((m (inexact mantissa))
+                               (v (if decimal?
+                                      (fl/ m (vector-ref java-short-decimal-divisors
+                                                         (fx- n (fx+ point 1))))
+                                      m)))
+                          (if neg? (fl* -1.0 v) v))))
+                 (let* ((c (string-ref s i))
+                        (d (fx- (char->integer c) 48)))
+                   (cond
+                     ((and (fx>=? d 0) (fx<=? d 9))
+                      (loop (fx+ i 1) (fx+ (fx* mantissa 10) d) point))
+                     ((and (char=? c #\.) (fx<? point 0))
+                      (loop (fx+ i 1) mantissa i))
+                     (else #f)))))))))
+
 ;; strict float shape: [+-]? ( D+ (. D*)? | . D+ ) ([eE][+-]? D+)?  fully anchored.
 (define (parse-double-shape? s)
   (let ((n (string-length s)))
@@ -255,7 +290,10 @@
 ;; (Double/parseDouble "#xff") as 255.0 and "1/2" as 0.5, neither of which is a
 ;; double on the JVM; and both doors were missing the hex form, "-NaN" and
 ;; "+Infinity". #f when the string is not a Java double.
-(define (java-double-parse s0)
+(define (java-double-parse s)
+  (or (java-short-decimal s) (java-double-parse-general s)))
+
+(define (java-double-parse-general s0)
   (let* ((s (pd-normalize s0))
          (n (string-length s))
          (neg? (and (> n 0) (char=? (string-ref s 0) #\-)))
