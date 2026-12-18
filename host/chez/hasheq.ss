@@ -842,6 +842,10 @@
     ;; hashLong→mixK1→mixH1→fmix). All fixnums use hashLong (count=8)
     ;; matching JVM's Long.hasheq.
     ((fixnum? x) (murmur3-hash-long-flat x))
+    ;; Boolean.hashCode. Down in the fallback a boolean paid for both arm walks
+    ;; first, ~8x a keyword's hash (#2370). In hash-fast-probes, so no arm may
+    ;; claim one.
+    ((boolean? x) (if x 1231 1237))
     ((string? x) (string-hasheq x))
     ;; A char is in hash-fast-probes, so no arm may claim one.
     ;; Character.hashCode = (int) charValue.
