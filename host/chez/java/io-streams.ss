@@ -510,12 +510,20 @@
 ;; accumulator bytevector (Chez's extract resets the port, so snapshot on demand,
 ;; not per write). Slot 8 is the stream's mutex: Chez ports are not safe for
 ;; concurrent writers, and ByteArrayOutputStream's methods are synchronized on
-;; the JVM, so every operation that touches the port or accumulator holds it.
+;; the JVM, so every BAOS operation that touches the port or accumulator holds
+;; it (out-stream-with-lock).
 (define out-stream-lock-slot 8)
 (define (out-stream-port self) (vector-ref (jhost-state self) 0))
 (define (out-stream? x) (and (jhost? x) (string=? (jhost-tag x) "out-stream")))
 (define (out-stream-lock self) (vector-ref (jhost-state self) out-stream-lock-slot))
-(define (out-stream-with-lock self thunk) (jolt-with-mutex (out-stream-lock self) (thunk)))
+;; Only a ByteArrayOutputStream (slot 1, its extract proc) takes the lock. Its
+;; port is in memory and never parks; a file, piped, buffered, data or zip
+;; stream may write through to a stream that parks a fiber (a socket, a proxy),
+;; and a fiber must not leave the CPU holding a counted lock (locks.ss).
+(define (out-stream-with-lock self thunk)
+  (if (vector-ref (jhost-state self) 1)
+      (jolt-with-mutex (out-stream-lock self) (thunk))
+      (thunk)))
 ;; The port to write, or the JVM's IOException once closed — the mirror of
 ;; in-stream-live-port: a closed Chez port raised a classless "put-u8: not
 ;; permitted on closed port" that no (catch java.io.IOException …) could see.
