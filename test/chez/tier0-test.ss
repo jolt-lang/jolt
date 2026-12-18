@@ -754,7 +754,10 @@
                    (equal? "raw-test" (jolt-ex-info-record-message unwrapped))))
           (ok "try :catch-raw-sym: catch-raw-sym received raw &jolt-throw condition"
               (and (jolt-throw-condition? raw)
-                   (eq? unwrapped (jolt-unwrap-throw raw))))))
+                   (eq? unwrapped (jolt-unwrap-throw raw))))
+          (ok "try :catch-raw-sym: raw condition carries the Scheme fallback message"
+              (and (message-condition? raw)
+                   (equal? "raw-test" (condition-message raw))))))
 
       ;; Load jolt.continuations and jolt.fibers for call-cc and fiber tests
       (jolt-invoke (var-deref "clojure.core" "load-string") (slurp-file "stdlib/jolt/continuations.clj"))
