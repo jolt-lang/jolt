@@ -1338,13 +1338,9 @@
       ;; a class-name symbol (java.util.Map) self-evaluates to an interned
       ;; Class object via the runtime interner, so (= (class x) java.util.Date),
       ;; identity, and defmethod dispatch keys are all stable.
-      :class (if (:absent r)
-               ;; a class the runtime and its providers do not supply: the
-               ;; JVM's ClassNotFoundException, so an optional-dependency
-               ;; probe (try (eval 'some.Class) (catch Throwable _ false))
-               ;; sees it as absent
-               (throw (ClassNotFoundException. (:name r)))
-               (invoke (var-ref "jolt.host" "jolt-class-for") [(const (:name r))]))
+      ;; one nothing supplies (:absent) is the JVM's ClassNotFoundException, so an
+      ;; optional-dependency probe (try (eval 'some.Class) ...) sees it as absent.
+      :class (if (:absent r) (throw (ClassNotFoundException. (:name r))) (invoke (var-ref "jolt.host" "jolt-class-for") [(const (:name r))]))
       ;; :unresolved — throw "Unable to resolve symbol", matching JVM
       ;; Clojure, wherever the symbol appears: at the compilation-unit
       ;; top level AND inside a scope (fn / loop / let body). The check
