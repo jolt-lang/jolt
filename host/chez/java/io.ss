@@ -1860,10 +1860,16 @@
                          jfile-realpath jfile-realpath-ancestor abs)))
 
 ;; --- file metadata over Chez filesystem ops ---------------------------------
-;; byte size of a regular file (0 for a directory or a missing file).
+;; File.length is a stat, installed by nio-file.ss once its struct-stat layout
+;; is available: it needs no read permission and does not open devices or FIFOs.
+;; Without it, fall back to an open (never throwing, answering 0 on failure).
+(define file-stat-size #f)
 (define (file-byte-size p)
-  (if (or (not (file-exists? p)) (file-directory? p)) 0
-      (let ((port (open-file-input-port p))) (let ((n (file-length port))) (close-port port) n))))
+  (if file-stat-size
+      (file-stat-size p)
+      (guard (e (#t 0))
+        (if (file-directory? p) 0
+            (let ((port (open-file-input-port p))) (let ((n (file-length port))) (close-port port) n))))))
 ;; last-modified as epoch milliseconds (0 if the file is absent).
 (define (file-mtime-millis p)
   (if (file-exists? p) (sa-file-mtime-ms p) 0))
@@ -2491,7 +2497,7 @@
        (list (hashtable-ref jfile-invalid-answers name #f)))
       ((string=? name "exists")         (list (if (file-exists? fp) #t #f)))
       ((string=? name "isDirectory")    (list (if (file-directory? fp) #t #f)))
-      ((string=? name "isFile")         (list (if (and (file-exists? fp) (not (file-directory? fp))) #t #f)))
+      ((string=? name "isFile")         (list (if (file-regular? fp) #t #f)))
       ;; listFiles builds each child from the path AS GIVEN (new File(this, name)
       ;; on the JVM), so a File made from a relative path lists relative children.
       ((string=? name "listFiles")

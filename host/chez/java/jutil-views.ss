@@ -491,8 +491,46 @@
           (jx-call l "set" (list (->num j) a))
           (loop (fx+ i 1) (fx- j 1)))))
     jolt-nil))
+;; Collections.newSetFromMap(Map): a Set backed by the map's keys, with
+;; Boolean/TRUE as the value. The map must be empty; its class is
+;; Collections$SetFromMap, an AbstractSet. State #(map).
+(define (jx-set-from-map-m self) (vector-ref (jhost-state self) 0))
+(define (jx-set-from-map-keys self)
+  (seq->list (jolt-seq (jx-call (jx-set-from-map-m self) "keySet" '()))))
+(define (jx-set-from-map-count self)
+  (jnum->exact (jx-call (jx-set-from-map-m self) "size" '())))
+(jx-class! "jx-set-from-map" "java.util.Collections$SetFromMap"
+           '("java.util.AbstractSet" "java.io.Serializable"))
+(register-host-methods! "jx-set-from-map"
+  (list (cons "size" (lambda (self) (->num (jx-set-from-map-count self))))
+        (cons "isEmpty" (lambda (self)
+                          (jolt-truthy? (jx-call (jx-set-from-map-m self) "isEmpty" '()))))
+        (cons "contains" (lambda (self x)
+                           (jolt-truthy? (jx-call (jx-set-from-map-m self) "containsKey" (list x)))))
+        (cons "add" (lambda (self x)
+                      (jolt-nil? (jx-call (jx-set-from-map-m self) "put" (list x #t)))))
+        (cons "remove" (lambda (self x)
+                         (not (jolt-nil? (jx-call (jx-set-from-map-m self) "remove" (list x))))))
+        (cons "clear" (lambda (self)
+                        (jx-call (jx-set-from-map-m self) "clear" '())
+                        jolt-nil))
+        (cons "iterator" (lambda (self)
+                           (jx-call (jx-call (jx-set-from-map-m self) "keySet" '())
+                                    "iterator" '())))))
+(jx-register! "jx-set-from-map" 'set jx-set-from-map-keys jx-set-from-map-count
+              (lambda (self x)
+                (jolt-truthy? (jx-call (jx-set-from-map-m self) "containsKey" (list x))))
+              #f)
+(define (jx-new-set-from-map m)
+  (when (jolt-nil? m)
+    (throw-jvm 'NullPointerException
+               "Cannot invoke \"java.util.Map.isEmpty()\" because \"map\" is null"))
+  (unless (jolt-truthy? (jx-call m "isEmpty" '()))
+    (throw-jvm 'IllegalArgumentException "Map is non-empty"))
+  (make-jhost "jx-set-from-map" (vector m)))
 (register-class-statics! "java.util.Collections"
-  (list (cons "emptyList" (lambda () jx-the-empty-list))
+  (list (cons "newSetFromMap" jx-new-set-from-map)
+        (cons "emptyList" (lambda () jx-the-empty-list))
         (cons "emptySet" (lambda () jx-the-empty-set))
         (cons "emptyMap" (lambda () jx-the-empty-map))
         (cons "emptyIterator" (lambda () jx-the-empty-iter))

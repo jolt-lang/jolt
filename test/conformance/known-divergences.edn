@@ -1087,7 +1087,7 @@
    :check {:expr "(pr-str (resolve 'java.lang.module.ModuleFinder))"
            :jvm "\"java.lang.module.ModuleFinder\""
            :jolt "\"nil\""}
-   :note "resolve answers the narrower \"does this class exist here\" for feature detection (compliment gates its JDK9 scanner on it); a class the host models resolves to the class. The bare symbol still evaluates through the syntactic class model."}
+   :note "resolve answers the narrower \"does this class exist here\" for feature detection (compliment gates its JDK9 scanner on it); a class the host models resolves to the class. Evaluating the bare symbol throws ClassNotFoundException for a class the runtime and its providers do not supply, so optional-dependency probes see it as absent."}
   ;; :jolt is a reader feature, ahead of :clj when the clause is listed first.
   {:category :reader-model
    :behavior "#?(:jolt 1 :clj 2)"

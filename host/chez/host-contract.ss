@@ -42,6 +42,7 @@
 (define hc-kw-private (keyword #f "private"))
 (define hc-kw-unresolved (keyword #f "unresolved"))
 (define hc-kw-class (keyword #f "class"))
+(define hc-kw-absent (keyword #f "absent"))
 (define hc-kw-num-ret (keyword #f "num-ret"))
 (define hc-kw-double (keyword #f "double"))
 (define hc-kw-long (keyword #f "long"))
@@ -805,10 +806,11 @@
              (boolean? v) (jolt-nil? v)))))
 
 ;; A slash-free dotted symbol whose final segment is Capitalized is a class
-;; reference (java.util.Map, clojure.lang.Named) — Clojure has no such vars. With
-;; no JVM classes, jolt models a class as its name string, so the symbol
-;; self-evaluates to that string (the analyzer emits a :const). This lets a lib
-;; extend a protocol to / instance?-check a host class jolt has no shim for.
+;; reference (java.util.Map, clojure.lang.Named) — Clojure has no such vars.
+;; Whether the runtime or a provider supplies the class is hc-class-provided?'s
+;; answer: a supplied class symbol evaluates to its interned Class object, while
+;; evaluating an absent one throws ClassNotFoundException at analysis like eval
+;; on the JVM. A hint or catch clause naming an absent class still compiles.
 (define (hc-fq-class-name? nm)
   (let ((n (string-length nm)))
     (let loop ((i (fx- n 1)))
@@ -900,6 +902,50 @@
        (let ((c (if (hashtable-ref chez-deftype-tag-set nm #f) nm (jch-registered-name nm))))
          (and c (hashtable-ref chez-deftype-tag-set c #f) c))))
 
+;; An array class token (including a JVM descriptor such as [Ljava.lang.String;
+;; or [I) is supplied when its component class is, primitives always being
+;; present. A malformed descriptor supplies no class, so resolving it fails.
+(define (hc-array-class-name? nm)
+  (and (fx>? (string-length nm) 0) (char=? (string-ref nm 0) #\[)))
+(define (hc-array-class-provided? nm)
+  (let ((n (string-length nm)))
+    (and (fx>? n 1)
+         (char=? (string-ref nm 0) #\[)
+         (let ((c (string-ref nm 1)))
+           (cond
+             ((and (fx=? n 2) (memv c '(#\Z #\B #\C #\S #\I #\J #\F #\D))) #t)
+             ((char=? c #\[) (hc-class-provided? (substring nm 1 n)))
+             ((and (char=? c #\L) (fx>? n 3) (char=? (string-ref nm (fx- n 1)) #\;))
+              (hc-class-provided? (substring nm 2 (fx- n 1))))
+             (else #f))))))
+
+;; Does the runtime or a provider supply class NM? Dotted class names in code
+;; are checked with this: an optional-dependency probe like
+;; (try (eval 'io.opentelemetry.context.Context) (catch Throwable _ false))
+;; must throw like Class/forName when the class is absent instead of returning
+;; the name string. A class a dependency declares counts as supplied without
+;; loading its provider here: the provider loads on first use, at run time, so
+;; code naming the class compiles even while that provider is loading or broken.
+;; Otherwise a lazy host shim is given its chance to load before answering.
+(define (hc-class-provided? nm)
+  (let* ((reg (jch-registered-name nm))
+         (reg (and reg (not (string=? reg nm)) reg)))
+    (define (known? n)
+      (or (hc-deftype-dotted-tag n)
+          (jch-known-exact? n)
+          (jch-interface? n)
+          (jch-jdk-class? n)
+          (host-class-registered? n)
+          (lib-provider-declares? n)
+          (and (hc-array-class-name? n) (hc-array-class-provided? n))))
+    (or (known? nm)
+        (and reg (known? reg))
+        (begin (lib-try-autoload! nm)
+               (or (known? nm) (and reg (known? reg))))
+        (and reg
+             (begin (lib-try-autoload! reg)
+                    (or (known? nm) (known? reg)))))))
+
 (define (hc-resolve-global ctx sym)
   (let* ((nm (symbol-t-name sym))
          (cell (hc-resolve-cell ctx sym)))
@@ -925,8 +971,16 @@
               (jolt-assoc base hc-kw-private #t)
               base))
         (cond
-          ;; java.util.Map / clojure.lang.Named — a dotted class name.
-          ((hc-fq-class-name? nm) (jolt-hash-map hc-kw-kind hc-kw-class hc-kw-name nm))
+          ;; java.util.Map / clojure.lang.Named — a dotted class name; or an
+          ;; array class token such as [Ljava.lang.Object;.
+          ((or (hc-fq-class-name? nm) (hc-array-class-name? nm))
+           ;; A class nothing supplies is still :class, marked :absent: a hint
+           ;; (^org.foo.Bar x), a catch clause or an interop target naming it
+           ;; keeps compiling, and only evaluating the symbol as a value
+           ;; (analyze-global-symbol) throws ClassNotFoundException.
+           (if (hc-class-provided? nm)
+               (jolt-hash-map hc-kw-kind hc-kw-class hc-kw-name nm)
+               (jolt-hash-map hc-kw-kind hc-kw-class hc-kw-name nm hc-kw-absent #t)))
           ;; a dotted name that names a deftype/defrecord whatever its case: a
           ;; lowercase type name has no Capitalized last segment to go by, and
           ;; `exception-record in a macro is clj_commons.slingshot_test.exception-record
