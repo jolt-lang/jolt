@@ -241,4 +241,16 @@
     (gate-check "...and answers the metadata impl"
                 (jolt-final-str (evals "(pr-str (mp-rec))")) ":meta")))
 
+;; A method lookup may reuse the site's slot, but each object supplies its own
+;; closure. A different layout can put the same method in a different slot.
+(evals "(defprotocol SlotOrder (forward [x]) (reverse-order [x]))
+        (defn reify-first [v]
+          (reify SlotOrder (forward [_] v) (reverse-order [_] :first)))
+        (defn reify-second [v]
+          (reify SlotOrder (reverse-order [_] :second) (forward [_] v)))")
+(gate-check "reify dispatch uses each instance's closure at its own layout's slot"
+            (jolt-final-str (evals "(mapv forward [(reify-first 1) (reify-first 2)
+                                                 (reify-second 3) (reify-first 4)])"))
+            "[1 2 3 4]")
+
 (gate-summary "pic")
