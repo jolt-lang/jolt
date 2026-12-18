@@ -82,6 +82,13 @@
 (defn- string-direct-emit [m t args]
   (direct-form string-direct-forms m t args))
 
+;; String's Locale overloads use the same Unicode mapping as the no-arg forms
+;; in the runtime. These forms run behind a string guard, after the receiver
+;; and the locale expression have both been evaluated.
+(def ^:private string-locale-direct-forms
+  {"toUpperCase" {1 (fn [t _] (str "(string-upcase " t ")"))}
+   "toLowerCase" {1 (fn [t _] (str "(string-downcase " t ")"))}})
+
 ;; Direct emission for (.m target …) whose target is PROVEN a keyword
 ;; (:target-type :kw, from a ^clojure.lang.Keyword hint or a keyword literal).
 ;; Mirrors the keyword arm of record-method-dispatch (records-dispatch.ss)
@@ -198,7 +205,8 @@
 (defn- unproven-receiver-emit [m t args]
   (let [tt (fresh-label "_ht$")
         as (mapv (fn [_] (fresh-label "_ha$")) args)
-        sd (string-direct-emit m tt as)
+        sd (or (string-direct-emit m tt as)
+               (direct-form string-locale-direct-forms m tt as))
         kd (keyword-direct-emit m tt as)
         generic (or (host-site-emit tt m as) (method-dispatch-emit tt m as))]
     (if (or sd kd)
