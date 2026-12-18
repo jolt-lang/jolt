@@ -565,12 +565,13 @@
           :or {eof-error? true}} options]
      (if (and (string? string)
               (not bigdec)
-              (nil? value-fn)
               (nil? extra-data-fn))
-       (let [kf (cond (or (nil? key-fn) (identical? key-fn identity)) false
-                      (identical? key-fn keyword) true
-                      :else key-fn)]
-         (jolt.host/json-parse-string string kf (boolean eof-error?) eof-value false false true))
+       (if value-fn
+         (jolt.host/json-parse-string string key-fn (boolean eof-error?) eof-value false false true value-fn)
+         (let [kf (cond (or (nil? key-fn) (identical? key-fn identity)) false
+                        (identical? key-fn keyword) true
+                        :else key-fn)]
+           (jolt.host/json-parse-string string kf (boolean eof-error?) eof-value false false true)))
        (->> options
             (merge default-read-options)
             (-read1 (string-pbr string) eof-error? eof-value))))))
