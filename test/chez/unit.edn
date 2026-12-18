@@ -5098,6 +5098,82 @@
   {:suite "native-json" :label "data.json write-str honours a JSONWriter extension on PersistentHashMap, Cons, MapEntry, LongRange, a map's KeySeq and SubVector"
    :expr "(do (require (quote [clojure.data.json :as j])) (doseq [[cls tag] [[clojure.lang.PersistentHashMap \"phm\"] [clojure.lang.Cons \"cons\"] [clojure.lang.MapEntry \"entry\"] [clojure.lang.LongRange \"range\"] [clojure.lang.APersistentMap$KeySeq \"keys\"] [clojure.lang.APersistentVector$SubVector \"subvec\"]]] (extend cls j/JSONWriter {:-write (fn [x out _] (.append ^Appendable out (str \"\\\"\" tag \"\\\"\")))})) (j/write-str [(hash-map :a 1) {:b 2} (cons 1 [2]) (list 3) (first {:c 4}) [5] (range 3) (keys {:d 6}) (subvec [7 8] 1) (seq [9])]))"
    :expected "\"[\\\"phm\\\",{\\\"b\\\":2},\\\"cons\\\",[3],\\\"entry\\\",[5],\\\"range\\\",\\\"keys\\\",\\\"subvec\\\",[9]]\""}
+  {:suite "native-json" :label "write-str visits key then value on the original key, recurses and omits entries"
+   :expr "(do (require '[clojure.data.json :as j])
+       (let [calls (atom [])
+          key-fn (fn [k] (swap! calls conj [:key k]) (name k))
+          value-fn (fn omit [k v]
+                     (swap! calls conj [:value k v])
+                     (case k :skip omit :nested [(array-map :inner 2 :skip 3)] v))
+          s (j/write-str [(array-map :ns/id 1 :skip 5 :nested nil :id false)
+                          {:skip 6} 7] :key-fn key-fn :value-fn value-fn)]
+      [(= s \"[{\\\"id\\\":1,\\\"nested\\\":[{\\\"inner\\\":2}],\\\"id\\\":false},{},7]\")
+       (= @calls [[:key :ns/id] [:value :ns/id 1] [:key :skip] [:value :skip 5]
+                  [:key :nested] [:value :nested nil] [:key :inner] [:value :inner 2]
+                  [:key :skip] [:value :skip 3] [:key :id] [:value :id false]
+                  [:key :skip] [:value :skip 6]])]))"
+   :expected "[true true]"}
+  {:suite "native-json" :label "write-str validates a renamed key even when omitted and preserves callback errors"
+   :expr "(do (require '[clojure.data.json :as j])
+       (let [calls (atom [])
+          marker (ex-info \"callback failed\" {:marker true})
+          error (fn [f] (try (f) (catch Exception e e)))
+          invalid (error #(j/write-str {:k 1} :key-fn (constantly :invalid)
+                                       :value-fn (fn omit [k v] (swap! calls conj [k v]) omit)))
+          key-error (error #(j/write-str {:k 2} :key-fn (fn [_] (throw marker))
+                                         :value-fn (fn [k v] (swap! calls conj [k v]) v)))
+          value-error (error #(j/write-str {:k 3} :key-fn (constantly :invalid)
+                                           :value-fn (fn [_ _] (throw marker))))]
+      [(ex-message invalid) @calls (identical? marker key-error) (identical? marker value-error)]))"
+   :expected "[\"JSON object keys must be strings\" [[:k 1]] true true]"}
+  {:suite "native-json" :label "write-str passes the original writer and options to custom writers reached after callbacks"
+   :expr "(do (require '[clojure.data.json :as j])
+       (do (deftype CallbackJsonBox [])
+        (extend-type CallbackJsonBox j/JSONWriter
+          (-write [_ out opts]
+            (assert (= \"{\\\"renamed\\\":[1,\" (str out)))
+            (assert (= \"again\" ((:key-fn opts) :again)))
+            (.append ^Appendable out \"\\\"box\\\"\")))
+        (let [calls (atom [])
+              result (j/write-str {:original nil}
+                                  :key-fn (fn [k] (if (= k :original) \"renamed\" (name k)))
+                                  :value-fn (fn [k _] (swap! calls conj k) [1 (->CallbackJsonBox) 2]))]
+          [result @calls])))"
+   :expected "[\"{\\\"renamed\\\":[1,\\\"box\\\",2]}\" [:original]]"}
+  {:suite "native-json" :label "write-str escapes callback output according to the write options"
+   :expr "(do (require '[clojure.data.json :as j])
+       (let [s (str \"a/\\\"\\\\\\n\" (char 0xe9) (char 0x2028) (char 0x1f600))
+          key-fn (constantly s)
+          value-fn (fn [_ _] s)
+          escaped \"\\\"a\\\\/\\\\\\\"\\\\\\\\\\\\n\\\\u00e9\\\\u2028\\\\ud83d\\\\ude00\\\"\"
+          write (fn [& opts] (apply j/write-str {:k nil} :key-fn key-fn :value-fn value-fn opts))]
+      [(= (str \"{\" escaped \":\" escaped \"}\") (write))
+       (= {s s} (j/read-str (write :escape-slash false :escape-unicode false :escape-js-separators false)))]))"
+   :expected "[true true]"}
+  {:suite "native-json" :label "write-str flushes the prefix before callbacks after a custom writer"
+   :expr "(do (require '[clojure.data.json :as j])
+       (let [writer (atom nil)
+          prefixes (atom [])
+          write-unknown (fn [_ out _]
+                          (reset! writer out)
+                          (.append ^Appendable out \"7\"))
+          s (j/write-str (array-map :x (Object.) :y {:z 2})
+                         :key-fn (fn [k] (swap! prefixes conj (when @writer (str @writer))) (name k))
+                         :default-write-fn write-unknown)]
+      [s @prefixes]))"
+   :expected "[\"{\\\"x\\\":7,\\\"y\\\":{\\\"z\\\":2}}\" [nil \"{\\\"x\\\":7\" \"{\\\"x\\\":7,\\\"y\\\":{\"]]"}
+  {:suite "native-json" :label "write-str observes a JSONWriter extension installed by a callback"
+   :expr "(do (require '[clojure.data.json :as j])
+       (let [calls (atom [])
+          change-writer (fn [k v]
+                          (swap! calls conj k)
+                          (when (= :first k)
+                            (extend Long j/JSONWriter
+                              {:-write (fn [_ out _] (.append ^Appendable out \"\\\"long\\\"\"))}))
+                          v)]
+      [(j/write-str (array-map :first 1 :nested {:second 2}) :value-fn change-writer)
+       @calls]))"
+   :expected "[\"{\\\"first\\\":\\\"long\\\",\\\"nested\\\":{\\\"second\\\":\\\"long\\\"}}\" [:first :nested :second]]"}
   ;; Fast split and join paths (cached regex split-plan, direct rev-list->pvec,
   ;; 2-pass pre-sized pvec/seq join).
   {:suite "str-split-fast" :label "ws+ and ws splitters cover Java \\s, empty, all-ws, leading/trailing, unicode, and limits" :expr "(do (require (quote [clojure.string :as str])) [(str/split \"a b\\tc\\nd\\r\\ne\\f\\u000Bf\" #\"\\s+\") (str/split \"\" #\"\\s+\") (str/split \"abc\" #\"\\s+\") (str/split \"   \" #\"\\s+\") (str/split \"   \" #\"\\s+\" -1) (str/split \"   \" #\"\\s+\" 1) (str/split \"   \" #\"\\s+\" 2) (str/split \"  a  b  \" #\"\\s+\") (str/split \"  a  b  \" #\"\\s+\" -1) (str/split \"  a  b  \" #\"\\s+\" 2) (str/split \"  a  b  \" #\"\\s+\" 3) (str/split \"  a  b  \" #\"\\s+\" 4) (= (str/split \"a\\u00A0b c\" #\"\\s+\") [\"a\\u00A0b\" \"c\"]) (str/split \"a  b \" #\"\\s\") (str/split \"a  b \" #\"\\s\" -1) (str/split \"a  b \" #\"\\s\" 2)])" :expected "[[\"a\" \"b\" \"c\" \"d\" \"e\" \"f\"] [\"\"] [\"abc\"] [] [\"\" \"\"] [\"   \"] [\"\" \"\"] [\"\" \"a\" \"b\"] [\"\" \"a\" \"b\" \"\"] [\"\" \"a  b  \"] [\"\" \"a\" \"b  \"] [\"\" \"a\" \"b\" \"\"] true [\"a\" \"\" \"b\"] [\"a\" \"\" \"b\" \"\"] [\"a\" \" b \"]]"}
