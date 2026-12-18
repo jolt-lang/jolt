@@ -134,6 +134,34 @@
 (eqv-ok "(hasheq a >64-bit bigint)"
         (jolt-hasheq 123456789012345678901234567890) 1915528825)
 
+;; --- 4c. booleans: Boolean.hashCode, answered ahead of the arm walks ---------
+;; A boolean used to reach the fallback only after walking both arm registries,
+;; ~8x the cost of a keyword in a vector of nine (#2370). The values must not
+;; move with the fast path: they are Boolean.hashCode, and the collection goldens
+;; below come from JVM Clojure 1.12.
+(printf "\n== 4c. booleans ==\n")
+(eqv-ok "(hasheq true)"  (jolt-hasheq #t) 1231)
+(eqv-ok "(hasheq false)" (jolt-hasheq #f) 1237)
+(eqv-ok "(hash true)"    (jolt-hash #t)   1231)
+(eqv-ok "(hash false)"   (jolt-hash #f)   1237)
+(eqv-ok "HAMT hash true" (key-hash #t)    1231)
+(eqv-ok "(hasheq [true false])" (jolt-hasheq (jolt-vector #t #f)) -1538342518)
+(eqv-ok "(hasheq #{true false})" (jolt-hasheq (jolt-hash-set #t #f)) -701850118)
+(eqv-ok "(hasheq {true false})" (jolt-hasheq (jolt-hash-map #t #f)) -913342013)
+(eqv-ok "(hasheq (vec (repeat 9 true)))"
+        (jolt-hasheq (jolt-vector #t #t #t #t #t #t #t #t #t)) -2088098409)
+;; the arms are never asked about a boolean
+(let* ((asked 0)
+       (probe (lambda (x) (when (boolean? x) (set! asked (+ asked 1))) #f))
+       (saved-eq jolt-hasheq-arms)
+       (saved jolt-hash-arms))
+  (set! jolt-hasheq-arms (cons (cons probe (lambda (x) 0)) saved-eq))
+  (set! jolt-hash-arms (cons (cons probe (lambda (x) 0)) saved))
+  (jolt-hasheq #t) (jolt-hasheq #f) (jolt-hash #t) (jolt-hash #f)
+  (set! jolt-hasheq-arms saved-eq)
+  (set! jolt-hash-arms saved)
+  (eqv-ok "boolean hash consults no arm" asked 0))
+
 ;; --- 5. flat (macro) vs layered (procedure) mixers --------------------------
 ;; hasheq.ss keeps BOTH forms: the -flat macros for the hot paths and the
 ;; procedures for the cold bignum ones. They must agree, and this is the property
