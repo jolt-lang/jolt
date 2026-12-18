@@ -2373,9 +2373,9 @@
     (cond ((null? ps) #f)
           ((member class (vector-ref (car ps) 2)) (car ps))
           (else (loop (cdr ps))))))
-(define (lib-provider-loading? class)
-  (let ((p (lib-provider-for class)))
-    (and p (eq? p (lib-loading-provider)) #t)))
+;; Does a dependency declare CLASS? Its provider loads on first use of the
+;; class, not when code naming it compiles (host-contract.ss hc-class-provided?).
+(define (lib-provider-declares? class) (and (lib-provider-for class) #t))
 ;; The latch holds #f (not attempted), 'ok, or 'failed — the install namespace was
 ;; on the source roots and raised while loading. 'failed is what separates a
 ;; dependency the caller forgot to declare from one that is declared and broken;

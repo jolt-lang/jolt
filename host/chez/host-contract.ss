@@ -923,9 +923,10 @@
 ;; are checked with this: an optional-dependency probe like
 ;; (try (eval 'io.opentelemetry.context.Context) (catch Throwable _ false))
 ;; must throw like Class/forName when the class is absent instead of returning
-;; the name string. A provider that declares NM is autoloaded before answering;
-;; while that provider is itself loading, its declared classes count as supplied
-;; instead of recursively trying to load it.
+;; the name string. A class a dependency declares counts as supplied without
+;; loading its provider here: the provider loads on first use, at run time, so
+;; code naming the class compiles even while that provider is loading or broken.
+;; Otherwise a lazy host shim is given its chance to load before answering.
 (define (hc-class-provided? nm)
   (let* ((reg (jch-registered-name nm))
          (reg (and reg (not (string=? reg nm)) reg)))
@@ -935,7 +936,7 @@
           (jch-interface? n)
           (jch-jdk-class? n)
           (host-class-registered? n)
-          (and (lib-provider-loading? n) #t)
+          (lib-provider-declares? n)
           (and (hc-array-class-name? n) (hc-array-class-provided? n))))
     (or (known? nm)
         (and reg (known? reg))

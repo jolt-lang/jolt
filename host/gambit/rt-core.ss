@@ -1777,7 +1777,7 @@
 ;; The Chez host autoloads a lazy class shim or library provider here
 ;; (host-static.ss); Gambit has neither, so an unknown class stays unknown.
 (define (lib-try-autoload! name) #f)
-(define (lib-provider-loading? name) #f)
+(define (lib-provider-declares? name) #f)
 ;; On Chez the two differ in whether the class is also recorded as one the host
 ;; provides (java/host-static.ss); there is no such registry here, so a deftype's
 ;; ctor takes the same write under the name protocols.ss calls.
