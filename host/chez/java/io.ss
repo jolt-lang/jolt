@@ -4156,7 +4156,8 @@
     (throw-jvm (quote IllegalArgumentException)
                (string-append "Prefix string \"" (jolt-str-render-one prefix)
                               "\" too short: length must be at least 3")))
-  (let* ((d (cond ((pair? dir) (file-path-of (car dir)))
+  ;; a nil directory is the default temporary directory, as on the JVM
+  (let* ((d (cond ((and (pair? dir) (not (jolt-nil? (car dir)))) (file-path-of (car dir)))
                   (else (host-temp-dir))))
          (sfx (if (or (null? (list suffix)) (jolt-nil? suffix)) ".tmp" (jolt-str-render-one suffix))))
     ;; an exclusive create: the truncating open this replaced handed two
