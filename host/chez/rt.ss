@@ -4556,19 +4556,19 @@
            (jrec-slot/u m (cdr c))
            (jolt-kw-get-site m k site d ...))))))
 ;; (instance? T x) on Chez (backend_scheme.clj emit-site-cache-invoke): the hit of
-;; records-interop.ss's jolt-instance-site, open-coded. The site's state is
-;; #(t ts tname kind answer epoch); a hit is the same T, a receiver of the cached
-;; kind and the current epoch. The procedure computed the receiver's kind through
+;; records-interop.ss's jolt-instance-site, open-coded. A hit is the same T,
+;; a receiver of one of the cached kinds and the current epoch. The procedure
+;; computes the receiver's kind through
 ;; instance-kind-key, whose cond reaches a string only after jrec?, jreify? and
 ;; class-fast-name's chain (21 ns of a 29 ns check; a deftype's took 16 ns, the
 ;; JVM's instanceof ~0). Here the kind of a record and of the scalar types is read
-;; inline: a record's is its descriptor, a scalar's the one class-name string
-;; instance-kind-key answers for every value of the type, captured below. A kind
-;; this cond does not know is #f, never a cached kind, so it takes the procedure.
+;; inline, along with common collections. A scalar's key is the same string
+;; instance-kind-key returns. Other kinds take the procedure.
 (define instance-fast-key
   (let ((stable (lambda (a b) (let ((ka (instance-kind-key a))) (and ka (eq? ka (instance-kind-key b)) ka)))))
     (vector (stable "" (string #\a)) (stable 1 -7) (stable 1.5 -2.0) (stable #\a #\b)
-            (stable #t #f) (stable (keyword #f "a") (keyword "x" "b")) (instance-kind-key jolt-nil))))
+            (stable #t #f) (stable (keyword #f "a") (keyword "x" "b")) (instance-kind-key jolt-nil)
+            (stable (jolt-symbol #f "a") (jolt-symbol "x" "b")))))
 (define-syntax instance-fast-kind
   (syntax-rules ()
     ((_ x0)
@@ -4581,6 +4581,10 @@
              ((boolean? x) (vector-ref instance-fast-key 4))
              ((keyword-t? x) (vector-ref instance-fast-key 5))
              ((eq? x jolt-nil) (vector-ref instance-fast-key 6))
+             ((symbol-t? x) (vector-ref instance-fast-key 7))
+             ((pvec? x) (pvec-class-name x))
+             ((cseq? x) (cseq-class-name x))
+             ((pmap? x) (pmap-class-name x))
              ;; a primitive array's kind is its element symbol, as
              ;; instance-kind-key answers (natives-array.ss set-instance-kind-extra!),
              ;; so (instance? Serializable bytes) hits here as a String does
@@ -4591,10 +4595,12 @@
     ((_ site0 t0 val0)
      (let* ((site site0) (t t0) (val val0) (st (vector-ref site 0)))
        (if (and st (eq? t (vector-ref st 0))
-                (let ((k (instance-fast-kind val))) (and k (eq? k (vector-ref st 3))))
                 (fx=? (vector-ref st 5)
                       (fx+ instance-arms-epoch (fx+ jch-graph-epoch jolt-proto-epoch))))
-           (vector-ref st 4)
+           (let ((k (instance-fast-kind val)))
+             (cond ((and k (eq? k (vector-ref st 3))) (vector-ref st 4))
+                   ((and k (assq k (vector-ref st 6))) => cdr)
+                   (else (jolt-instance-site site t val))))
            (jolt-instance-site site t val))))))
 ;; (.indexOf "literal" x) on Chez (interop.clj string-direct-forms): a literal of
 ;; up to 64 characters becomes a case over them, each to its first index, for a
