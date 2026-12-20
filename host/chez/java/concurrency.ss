@@ -3276,9 +3276,11 @@
     (guard (e (#t (finish!) (raise e)))
       (start-virtual-thread! t))))
 ;; Start JOB through FACTORY.newThread, as ThreadPerTaskExecutor.execute does.
-;; IB0X is the reservation made under the queue mutex; it becomes the started
+;; IBOX is the reservation made under the queue mutex; it becomes the started
 ;; thread's interrupt box, so shutdownNow sees the task as soon as submit
-;; returns. A factory returning nil is the JDK's NullPointerException.
+;; returns. A factory returning nil is a RejectedExecutionException with no
+;; message, as ThreadPerTaskExecutor.newThread throws it (JDK 21); the task is
+;; released first, so close still terminates.
 (define (executor-start-factory-task! st factory ibox job)
   (let ((finish! (lambda () (executor-finish-task! st ibox))))
     (let ((runnable (lambda ()
@@ -3287,7 +3289,9 @@
                       jolt-nil)))
       (let ((t (guard (e (#t (finish!) (raise e)))
                  (let ((t (record-method-dispatch factory "newThread" (jolt-list runnable))))
-                   (when (jolt-nil? t) (throw-jvm 'NullPointerException jolt-nil))
+                   (when (jolt-nil? t)
+                     (jolt-throw (jolt-host-throwable
+                                  "java.util.concurrent.RejectedExecutionException" jolt-nil)))
                    t))))
         (when (and (jhost? t) (jhost-state t))
           (vector-set! (jhost-state t) 4 ibox))
