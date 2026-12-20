@@ -1900,19 +1900,20 @@
          (reify-class-isa? x "clojure.lang.ISeq")))
     (else #f)))
 
+(define (self-iseq-abstract-first x)
+  (if (jrec? x)
+      (jrec-abstract-method-error x "first")
+      (jolt-throw
+        (jolt-host-throwable
+          "java.lang.AbstractMethodError"
+          (string-append
+            "Method "
+            (jolt-class-name x)
+            "/first() is abstract")))))
+
 (define (self-iseq-first x)
   (let ((m (self-iseq-method x "first")))
-    (if m
-        (jolt-invoke m x)
-        (if (jrec? x)
-            (jrec-abstract-method-error x "first")
-            (jolt-throw
-              (jolt-host-throwable
-                "java.lang.AbstractMethodError"
-                (string-append
-                  "Method "
-                  (jolt-class-name x)
-                  "/first() is abstract")))))))
+    (if m (jolt-invoke m x) (self-iseq-abstract-first x))))
 
 (define (self-iseq-rest x)
   (cond
@@ -1934,12 +1935,7 @@
            ((or (self-iseq? n) (cseq? n)) n)
            (else (jolt-seq n))))))
     ((self-iseq-method x "more") =>
-     (lambda (m)
-       (let ((n (jolt-invoke m x)))
-         (cond
-           ((or (jolt-nil? n) (empty-list-t? n)) jolt-nil)
-           ((or (self-iseq? n) (cseq? n)) n)
-           (else (jolt-seq n))))))
+     (lambda (m) (jolt-seq (jolt-invoke m x))))
     (else jolt-nil)))
 
 (define (jrec-iseq->cseq x)
@@ -1977,15 +1973,7 @@
             first-m
             (self-iseq-method x "next")
             (self-iseq-method x "more")))
-        (if (jrec? x)
-            (jrec-abstract-method-error x "first")
-            (jolt-throw
-              (jolt-host-throwable
-                "java.lang.AbstractMethodError"
-                (string-append
-                  "Method "
-                  (jolt-class-name x)
-                  "/first() is abstract")))))))
+        (self-iseq-abstract-first x))))
 
 (define (self-seq-arm x)
   (let ((r (jolt-invoke (self-iseq-method x "seq") x)))

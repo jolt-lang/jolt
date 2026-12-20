@@ -252,10 +252,11 @@
     (reverse catches)))
 
 (defn inline-expansion
-  "The expanded form of a direct call through a var carrying :inline metadata,
-  or nil when the call does not inline (Compiler.isInline parity); checks the
-  private-var rule before calling :inline-arities or the inline fn. When
-  :inline-arities is present it gates which argument counts inline."
+  "[form]: the expansion of a direct call through a var carrying :inline
+  metadata, boxed so a nil expansion still inlines (as Compiler.isInline's
+  does); nil when the call does not inline. Checks the private-var rule before
+  calling :inline-arities or the inline fn. When :inline-arities is present it
+  gates which argument counts inline."
   [ctx head items shadowed]
   (when (and (form-sym? head) (not shadowed))
     (let [r (resolve-global ctx head)]
@@ -265,4 +266,4 @@
           (let [arities (:inline-arities r)
                 nargs (dec (count items))]
             (when (or (nil? arities) (arities nargs))
-              (apply inline-fn (rest items)))))))))
+              [(apply inline-fn (rest items))])))))))

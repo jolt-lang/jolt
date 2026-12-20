@@ -1949,6 +1949,13 @@
               (make-static-deferred (lambda () (jolt-invoke (var-deref "clojure.core" "sorted-set")))))))
 (register-class-ctor! "SeqIterator" (lambda (s) (make-jiterator (jolt-seq s))))
 (register-class-ctor! "clojure.lang.SeqIterator" (lambda (s) (make-jiterator (jolt-seq s))))
+;; new Cons(first, more) / new Cons(meta, first, more): always a Cons cell,
+;; even over a nil rest (clojure.core/cons makes a PersistentList there). The
+;; constructor an ISeq deftype's cons method reaches for, as on the JVM.
+(register-class-ctor! "clojure.lang.Cons"
+  (case-lambda
+    ((x more) (make-cseq x (jolt-seq more) sk-cons jolt-nil))
+    ((m x more) (make-cseq x (jolt-seq more) sk-cons m))))
 (register-class-statics! "RT"
   (list (cons "classForName" class-for-name) (cons "classForNameNonLoading" class-for-name)))
 (register-class-statics! "clojure.lang.RT"

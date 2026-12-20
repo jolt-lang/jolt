@@ -836,14 +836,14 @@
          (or (reify-declares-class? (jreify-protos x) "clojure.lang.ISeq")
              (reify-class-isa? x "clojure.lang.ISeq")))
         (else #f)))
+(define (self-iseq-abstract-first x)
+  (if (jrec? x)
+      (jrec-abstract-method-error x "first")
+      (jolt-throw (jolt-host-throwable "java.lang.AbstractMethodError"
+                    (string-append "Method " (jolt-class-name x) "/first() is abstract")))))
 (define (self-iseq-first x)
   (let ((m (self-iseq-method x "first")))
-    (if m
-        (jolt-invoke m x)
-        (if (jrec? x)
-            (jrec-abstract-method-error x "first")
-            (jolt-throw (jolt-host-throwable "java.lang.AbstractMethodError"
-                          (string-append "Method " (jolt-class-name x) "/first() is abstract")))))))
+    (if m (jolt-invoke m x) (self-iseq-abstract-first x))))
 ;; more()/next(): prefer the type's own method, synthesize an empty rest / nil
 ;; from the other when only one is declared. An answer that is itself an ISeq
 ;; stays as it is (its class is observable); nil/() normalize for next.
@@ -859,12 +859,9 @@
                 (cond ((or (jolt-nil? n) (empty-list-t? n)) jolt-nil)
                       ((or (self-iseq? n) (cseq? n)) n)
                       (else (jolt-seq n))))))
-        ((self-iseq-method x "more")
-         => (lambda (m)
-              (let ((n (jolt-invoke m x)))
-                (cond ((or (jolt-nil? n) (empty-list-t? n)) jolt-nil)
-                      ((or (self-iseq? n) (cseq? n)) n)
-                      (else (jolt-seq n))))))
+        ;; next() synthesized from more() is (seq (more)): an empty ISeq answer
+        ;; must still end the walk, so it is asked for its seq, once.
+        ((self-iseq-method x "more") => (lambda (m) (jolt-seq (jolt-invoke m x))))
         (else jolt-nil)))
 ;; Convert to a cseq walk for operations that need a canonical cell (count,
 ;; reduce over a type without its own reduce, etc). A reify's methods are
@@ -890,10 +887,7 @@
   (let ((first-m (self-iseq-method x "first")))
     (if first-m
         (jolt-seq (step x first-m (self-iseq-method x "next") (self-iseq-method x "more")))
-        (if (jrec? x)
-            (jrec-abstract-method-error x "first")
-            (jolt-throw (jolt-host-throwable "java.lang.AbstractMethodError"
-                          (string-append "Method " (jolt-class-name x) "/first() is abstract")))))))
+        (self-iseq-abstract-first x))))
 ;; RT.seqFrom: one seq() call, then its answer as-is when it is already an
 ;; ISeq (a fresh view included); nil stays nil; any other seqable is coerced as
 ;; before. Asking jolt-seq on the answer here was the re-entry that hung #2385.

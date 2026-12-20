@@ -1587,7 +1587,7 @@
   (if-let [rw (and (form-sym? head) (not shadowed)
                    (invoke-rewrite ctx head form))]
     (analyze ctx rw env)
-    (if-let [iform (inline-expansion ctx head items shadowed)] (analyze ctx iform env)
+    (if-let [[iform] (inline-expansion ctx head items shadowed)] (analyze ctx iform env)
     ;; (eval 'FORM) at load time compiles in place (jolt.analyzer.load-eval)
     (if-let [node (when (and (form-sym? head) (not shadowed) (= "eval" (form-sym-name head)) (core-head? ctx head))
                     (le/analyze-in-place #(analyze ctx %1 %2) items env (empty-env)))]

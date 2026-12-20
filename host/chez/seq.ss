@@ -1034,12 +1034,14 @@
 ;; realized one element at a time. next = (seq (rest s)) still realizes one.
 ;; jolt-make-lazy-seq (lazy-bridge.ss) resolves at call time.
 (define (jolt-rest x)
-  (if (self-iseq? x)
+  (if (and (not (cseq? x)) (self-iseq? x))
       (self-iseq-rest x)
   (let ((s (jolt-seq x)))
     (cond
       ;; the empty list's more() is the list itself, so its meta stays
       ((jolt-nil? s) (if (empty-list-t? x) x jolt-empty-list))
+      ;; a Seqable whose seq() answered an ISeq deftype/reify: its own more()
+      ((not (cseq? s)) (self-iseq-rest s))
       ;; A cvec cell's tail is already realized, so rest hands it back directly
       ;; rather than wrapping a lazy-seq around a value that is simply present.
       ;; force? #f is the whole point: at a chunk boundary this returns the
@@ -1073,8 +1075,9 @@
   ;; truthy — returning it raw made (next 1-elem-lazy-seq) non-nil, so butlast and
   ;; other (if (next s) ...) loops over a lazy seq ran one step too far.
   ;; A vector's first cell would be allocated only to force and discard it.
-  (cond ((self-iseq? x) (self-iseq-next x))
+  (cond ((cseq? x) (seq-step x))
         ((pvec? x) (vec->seq x 1))
+        ((self-iseq? x) (self-iseq-next x))
         (else (let ((s (jolt-seq x))) (if (jolt-nil? s) jolt-nil (seq-step s))))))
 ;; EVERY cell of a list is a list cell, not just its head. PersistentList._rest is
 ;; itself a PersistentList on the JVM, so (rest '(1 2)) is a PersistentList and
@@ -3067,7 +3070,9 @@
             (if (jolt-nil? s) jolt-empty-list (drop-walk-count (take-drop-count n) s))))
       coll))
 (define (jolt-nthnext coll n)
-  (define (nil-if-empty r) (if (cseq? r) r jolt-nil))
+  ;; drop-walk answers a seq (a cseq, or an ISeq deftype/reify) or ()
+  (define (nil-if-empty r)
+    (cond ((cseq? r) r) ((self-iseq? r) r) (else (jolt-seq r))))
   (if (idrop-coll? coll)
       (if (jolt-pos? n)
           (let* ((k (idrop-count n)) (s (jolt-seq coll)))
