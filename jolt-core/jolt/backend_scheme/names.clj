@@ -157,7 +157,7 @@
 (def ^:private rt-emitted-names
   (let [from-registry op-registry/registry-emitted-names
         helpers #{"jolt-nil" "jolt-invoke" "jolt-invoke0" "jolt-invoke1"
-                  "jolt-loop-map-update?" "jolt-loop-map-standard-seq?"
+                  "jolt-loop-map-update?" "jolt-loop-map-standard-seq?" "jolt-str"
                   ;; the fused reduce-kv lowering (fused.clj); into/filter/map's
                   ;; heads are listed with the pvec helpers
                   "jolt-reduce-kv-builder-source?" "jolt-reduce-kv-build" "jolt-reduce-kv-collect"

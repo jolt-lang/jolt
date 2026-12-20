@@ -180,7 +180,7 @@ install: build
 CI-GATES := submodules values flonumprint recordinline corpus corpustraced nsaudit unit unittraced unitcompiled documented grenadine clishim sentinelthrow mvnhttp readscaling gcpolicy cleaner stacklimit footprint lazyretain iridentity compilescaling nsscaling applyscaling lazyscaling vecscaling recwidth pipescaling chunkscaling printscaling pmoverhead complexity ioscaling hotscaling fastpathratio stdlibratio depssmoke taskssmoke scriptsmoke exitwait watchsmoke fifofallback completionssmoke depscpcache depsunit \
   smoke tracesmoke errorreport errorkinds buildsmoke embeddedresources reprobuildsmoke profilebuildsmoke buildlibsmoke staticnativesmoke zlibregistersmoke sci scifunctional cts loaderconf loadercache ffi ffidupsym ffiloadfail continuations stdlibfasl lazyunits zlibunit depsnounzip zlibnativesmoke zipmemory noexecsmoke \
   transient sortedcoll rrbprop rrbscaling stateimage infer inferscaling wp devirt fieldread numwp fieldnum fieldjoin contagion \
-  hasheq narrowhash instancemiss constinline \
+  hasheq narrowhash stringloops instancemiss constinline \
   protoret accfix pic narrow directlink linkedrace mintgate directcall defmetacells staticsite arraymap hamt recfast recfold arraybacking largebytesgc largefxgc unitcontext numeric oparity arithsource loopsource faultcontext dirtycard inspectorsexpr rettype s64wrap toplevelinline mathfl flonumdisp flarr \
   fnform deferredfn tier0seam tier0 tier0census tier0parity ondemand expandpreempt poolshape coreproc traceemit traceeval tracecompilecost degradedbacktrace \
   inline inline-body guardedinline specialize specializeratio dcerefs hostdce shakelocal manifestcheck readmecheck portcheck mirrordrift regexdfacheck regexdfa regexanchor regexanchorprims regexanchorcheck regexreplace regexsyntax regexbacktrack deadhost recordshadow emittedheads adaptercheck hostprops normalizecheck hostregistry loadtables hostarity hostnilprim enummodel comparablemodel imagecoverage lazyshims foreignhandles dispatchalloc hostsite regexmatcher winpath winplatform winparity statlayout lockcheck mmepochcheck parkcheck shelloutcheck errnocheck irvalidate seeddefs devbootsmoke \
@@ -1642,6 +1642,12 @@ degradedbacktrace:
 narrow:
 	@$(CHEZ) --script host/chez/run-narrow.ss
 	@$(CHEZ) --script host/chez/run-nilable-scalar.ss
+
+# Loop-carried string accumulator lowering: (str acc ...) in a loop becomes
+# StringBuilder appends, materialized once at exit; observed/aliased or
+# non-bare exits decline the rewrite.
+stringloops:
+	@$(CHEZ) --script host/chez/run-string-loops.ss
 
 # The direct call shapes of a --direct-link build: seed vars called through a
 # load-bound root, the unhinted string/keyword interop guard, the unchecked

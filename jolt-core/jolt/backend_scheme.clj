@@ -1447,7 +1447,9 @@
 ;; Host references and constructions.
 (defn- emit-host-node [node]
   (case (:op node)
-    :host (throw (ex-info (str "emit: unsupported host ref `" (:name node) "`") {}))
+    :host (if (:runtime-ref node)
+            (:name node)
+            (throw (ex-info (str "emit: unsupported host ref `" (:name node) "`") {})))
     ;; a static field read (Long/MIN_VALUE); cached per site like the call above
     :host-static (if (and *const-pool* (var-cache?))
                    (str "(host-static-ref-site " (hoist-const-per-site "(host-static-site-make)") " "

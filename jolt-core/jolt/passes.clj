@@ -20,6 +20,7 @@
                                         begin-growth-budget! end-growth-budget! guarded-candidate?
                                         number-psites]]
             [jolt.passes.loop-maps :refer [lower-fixed-map-loops]]
+            [jolt.passes.string-loops :refer [lower-string-loops]]
             [jolt.passes.edit-chains :refer [fuse-edit-chains]]
             [jolt.passes.types :refer [run-inference reinfer-def
                                        set-record-shapes! set-protocol-methods!
@@ -216,7 +217,8 @@
   ;; a top-level def whose params the whole-program fixpoint typed gets
   ;; reinferred with those seeds (record types flow in from its callers);
   ;; everything else takes the ordinary per-form inference.
-  (let [seeds (when (= :def (:op opt)) (param-seeds-for unit (str (:ns opt) "/" (:name opt))))
+  (let [opt (pt :string-loops (fn [] (lower-string-loops opt unit)))
+        seeds (when (= :def (:op opt)) (param-seeds-for unit (str (:ns opt) "/" (:name opt))))
         ir1 (pt :pm-bodies (fn [] (reinfer-inline-method-bodies unit opt)))
         ir2 (pt :infer (fn [] (if seeds (reinfer-def unit ir1 seeds) (run-inference unit ir1))))]
     ;; a final const-fold after inference propagates any predicate folded to a
@@ -257,7 +259,7 @@
                   (recur (inc i) n2)
                   n2)))]
     (end-growth-budget!)
-    opt))
+    (pt :string-loops (fn [] (lower-string-loops opt unit)))))
 
 ;; Inference mode (release/optimize without direct-link): inference without
 ;; the inline fixpoint. Record shape + protocol caches are redefinition-safe.
@@ -289,21 +291,27 @@
     spliced, but the type inference still holds.
 
   **Dev/normal** (passes off):
-    just const-fold + numeric annotate. --dev, and the runtime compile spine.
+    const-fold + string-loop lowering + numeric annotate. --dev, and the runtime
+    compile spine.
 
   numeric/annotate runs last in all branches (hint-directed fl*/fx* arithmetic);
   it benefits open builds too, so it is not gated on inlining.
 
   `unit` is the compilation-unit context (jolt.passes.types/new-unit): all inference/
   checking state is per-unit, not module-global. The 2-arg arity makes a fresh unit
-  per call (the runtime compile spine, which never optimizes, so it's unused there);
-  build/emit-image call the 3-arg arity with the whole-program-seeded unit they share
+  per call, inheriting the published backend's target and debug-locals policy;
+  compile-eval calls the 3-arg arity with its current unit so every emit-session
+  policy is shared. build/emit-image likewise share their whole-program-seeded unit
   across forms, so param-seeds-for reaches the seeds wp-infer! stashed."
-  ;; the 2-arg arity (the runtime compile spine) makes a fresh unit: it never
-  ;; optimizes (the const-fold :else branch), so it never installs record-shapes and
-  ;; the emit reads an empty registry either way. build/emit-image pass their published
-  ;; unit as the 3-arg arity, so the inference branches and the emit share ONE unit.
-  ([node ctx] (run-passes node ctx (jolt.passes.types/new-unit)))
+  ;; Non-backend callers get fresh inference state while inheriting the published
+  ;; target/debug policy. The backend passes its current unit explicitly, so all
+  ;; emit-session policy and whole-program state stay on one unit.
+  ([node ctx]
+   (let [unit (jolt.passes.types/new-unit)]
+     (when-some [current @jolt.op-registry/current-unit-box]
+       (reset! (:target unit) @(:target current))
+       (reset! (:debug-locals? unit) @(:debug-locals? current)))
+     (run-passes node ctx unit)))
   ([node ctx unit]
   ;; INVARIANT (optimize/inference branches): the caller must have published `unit`
   ;; to the back end (set-emit-unit!) so it is @jolt.op-registry/current-unit-box.
@@ -318,8 +326,8 @@
                (inline-enabled? ctx) (optimize-inline node ctx unit)
                (inference-enabled? ctx) (optimize-inference node ctx unit)
                (guarded-inline? ctx) (pt :inline (fn [] (optimize-guarded node ctx unit)))
-               ;; Dev/normal: const-fold + numeric only
-               :else (pt :fold (fn [] (const-fold node))))
+               ;; Dev/normal: const-fold + string loops + numeric only
+               :else (pt :fold (fn [] (lower-string-loops (const-fold node) unit))))
           result (pt :numeric (fn [] (numeric/annotate ir)))
           ;; the open-world spine numbers protocol sites for the runtime
           ;; specializer (#1861, jolt.passes.inline number-psites); last, so
