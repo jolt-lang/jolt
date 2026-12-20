@@ -1308,6 +1308,7 @@
 ;; runtime tables populated as the app loaded.
 (define jolt-wp-infer!             (var-deref "jolt.passes.types" "wp-infer!"))
 (define jolt-wp-explain!           (var-deref "jolt.passes.types" "wp-explain!"))
+(define jolt-wp-converged?         (var-deref "jolt.passes.types" "wp-converged?"))
 (define jolt-wp-set-record-shapes! (var-deref "jolt.passes.types" "set-record-shapes!"))
 (define jolt-wp-set-proto-methods! (var-deref "jolt.passes.types" "set-protocol-methods!"))
 (define jolt-wp-host-record-shapes (var-deref "jolt.host" "record-shapes"))
@@ -1381,10 +1382,21 @@
     ;; load left off unless seeded
     ((var-deref "jolt.backend-scheme" "seed-fnsrc-ns-counter!") ns bld-name-base)))
 
+;; JOLT_WP_MAX_ROUNDS: the fixpoint's round cap, to exercise a build that does not
+;; converge. #f when unset; anything but a non-negative integer stops the build.
+(define (bld-wp-max-rounds)
+  (let ((s (getenv "JOLT_WP_MAX_ROUNDS")))
+    (and s
+         (let ((n (string->number s 10)))
+           (if (and n (exact? n) (integer? n) (>= n 0))
+               n
+               (error 'jolt-build "JOLT_WP_MAX_ROUNDS must be a non-negative integer" s))))))
+
 ;; SELECT answers the nodes to type the program from, given every analyzed one:
 ;; all of them, or what a tree-shaken binary keeps. REPORT!, when not #f, takes the
-;; text saying how each param and field was typed (JOLT_WP_EXPLAIN).
-(define (bld-wp-infer! ordered select report!)
+;; text saying how each param and field was typed (JOLT_WP_EXPLAIN). DONE! takes
+;; whether the fixpoint converged, each time it runs.
+(define (bld-wp-infer! ordered select report! done!)
   ;; the build's compilation unit (ei-unit) is created + published by the build setup
   ;; before any flag is set, so the whole-program seeds set here — and the mode flags —
   ;; land on the one unit the per-form emit reads.
@@ -1467,10 +1479,13 @@
                                   " of " (number->string (length all)) " forms\n")))
         (ei-timed "wp: fixpoint"
           (lambda ()
-            (let ((program (apply jolt-vector selected)))
+            (let* ((program (apply jolt-vector selected))
+                   (cap (bld-wp-max-rounds))
+                   (opts (and cap (jolt-hash-map (keyword #f "max-rounds") cap))))
               (if report!
-                  (report! (jolt-wp-explain! (ei-unit) program))
-                  (jolt-wp-infer! (ei-unit) program)))))))
+                  (report! (jolt-wp-explain! (ei-unit) program opts))
+                  (jolt-wp-infer! (ei-unit) program opts))
+              (done! (jolt-truthy? (jolt-wp-converged? (ei-unit)))))))))
     ;; contagion clone-site pre-pass: an impl worth a specialized clone is one that is
     ;; BOTH contagion-eligible (:num field beside a proven :double) AND reached by a
     ;; devirtualized call site. Run per-ns after wp-infer! (rich field types must be
@@ -3256,7 +3271,9 @@
              (wp-filtered #f)
              ;; JOLT_WP_EXPLAIN=1: what inference typed, for the last emission
              (wp-explain? (getenv "JOLT_WP_EXPLAIN"))
-             (wp-report #f))
+             (wp-report #f)
+             ;; whether the last emission's fixpoint converged; 'not-run when none ran
+             (wp-converged 'not-run))
         ;; what loading NS requires, as roots
         (define (ns-require-refs ns)
           (map dce-ns-ref (hashtable-ref bld-ns-required ns '())))
@@ -3270,6 +3287,7 @@
         (define (emit-app-records select)
             (let ((saved-unit (ei-save-unit)) (bld-guarded-inline-was hc-guarded-inline-on))
             (set! wp-filtered #f)
+            (set! wp-converged 'not-run)
             (inline-forget-namespaces! (map car ordered))
             ;; A #tag data-reader literal must compile in the binary the same as
             ;; it loads interpreted: both walks apply the reader rewrite to each
@@ -3335,7 +3353,8 @@
                 (when (and (not (getenv "JOLT_NO_WP_INFER"))
                            (or (string=? mode "release") (string=? mode "optimized")))
                   (let ((wp-cached (bld-wp-infer! ordered select
-                                     (and wp-explain? (lambda (s) (set! wp-report s))))))
+                                     (and wp-explain? (lambda (s) (set! wp-report s)))
+                                     (lambda (ok?) (set! wp-converged ok?)))))
                     (for-each (lambda (p) (ei-set-cached! (car p) (cdr p))) wp-cached)))
                 (ei-mark! "whole-program inference")
                 (ei-acc-report!))
@@ -3432,8 +3451,14 @@
       (let-values
           (((core-strs app-strs drop-compiler?)
             (let ((records (app-records)))
+              (unless wp-converged
+                (display "jolt build: warning: whole-program inference did not converge; no param or record field is typed from it (JOLT_WP_EXPLAIN=1 says why)\n"
+                         (current-error-port)))
               (when wp-explain?
                 (display (or wp-report "whole-program inference did not run\n") (current-error-port)))
+              ;; after the report, so a required-convergence failure still says why
+              (when (and (not wp-converged) (equal? (getenv "JOLT_WP_REQUIRE_CONVERGENCE") "1"))
+                (error 'jolt-build "whole-program inference did not converge"))
               (if tree-shake?
                   (dce-shake core-records records entry-main allow-dynamic)
                   (values #f

@@ -143,6 +143,15 @@ on the docs site.
   the files its compile read, or the environment variables its compile read
   through `System/getenv`. `JOLT_AOT_CACHE=0` turns the cache off.
 
+### Whole-program inference diagnostics
+
+Release and optimized builds type the program with a whole-program fixpoint. If
+it does not converge, the build warns and types no parameter or record field
+from it. `JOLT_WP_REQUIRE_CONVERGENCE=1` makes that a build error.
+`JOLT_WP_EXPLAIN=1` reports what each parameter and field was typed as, and why
+one was not. `JOLT_WP_MAX_ROUNDS=n` caps each fixpoint phase at `n` passes after
+its first (a non-negative integer), and `JOLT_WP_TRACE=1` logs every pass.
+
 ## Documentation
 
 Full documentation is at [jolt-lang.github.io](https://jolt-lang.github.io):
