@@ -2628,9 +2628,16 @@
 ;; returns for the argument forms (Compiler.isInline parity). Returns
 ;; (inline cell expanded) or #f; :inline-arities, when present, is an IFn over
 ;; the argument count (a set or predicate fn).
-(define (od-var-inline actx head args)
+(define (od-var-inline actx cctx head args)
   (let ((cell (hc-resolve-cell actx head)))
     (and cell (var-cell-defined? cell) (not (macro-var? cell))
+         ;; A private var of another ns is not this branch's to expand: let the
+         ;; direct-call arm punt before any inline metadata or predicate runs,
+         ;; as the analyzer's private check precedes the inline fn.
+         (not (and (not (string=? (var-cell-ns cell) (od-cctx-ns cctx)))
+                   (var-private? cell)
+                   (not (and (string=? (var-cell-ns cell) "clojure.core")
+                             (hashtable-ref hc-native-op-name-table (var-cell-name cell) #f)))))
          (let ((m (var-cell-meta cell)))
            (and m (not (jolt-nil? m))
                 (let ((inl (jolt-get m od-kw-inline jolt-nil)))
@@ -2847,7 +2854,7 @@
 
             ;; 7b. Direct call through a var carrying :inline metadata expands
             ;; to the form its inline fn returns (Compiler.isInline parity).
-            ((and is-sym? (not shadowed?) (od-var-inline actx head args))
+            ((and is-sym? (not shadowed?) (od-var-inline actx cctx head args))
              => (lambda (hit)
                   (let ((cell (cadr hit)))
                     (when (and (not (string=? (var-cell-ns cell) (od-cctx-ns cctx)))

@@ -1509,70 +1509,62 @@
     (props-put! self
                 (props-unescape (substring line 0 key-end))
                 (props-unescape (substring line value-start n)))))
-(define (props-load-text self text)
+;; One logical line from TEXT at START, as the JDK 21 LineReader.readLine:
+;; continuation, comment and blank-line rules included. Returns (values line
+;; next-index), line #f at EOF; a line reduced to empty by a trailing backslash
+;; is still a line (""), which load0 stores under the empty key.
+(define (props-next-line text start)
   (let ((n (string-length text)))
-    (let loop ((i 0) (line '()) (len 0) (skip-white #t) (is-comment #f)
-               (is-new #t) (appended-begin #f) (preceding-bs #f) (skip-lf #f))
-      (cond
-        ((fx>=? i n)
-         (when (and (> len 0) (not is-comment))
-           (when preceding-bs
-             (set! line (cdr line))
-             (set! len (fx- len 1)))
-           (when (> len 0)
-             (props-process-line self (list->string (reverse line))))))
-        ((and skip-lf (char=? (string-ref text i) #\newline))
-         (loop (fx+ i 1) line len skip-white is-comment is-new appended-begin preceding-bs #f))
-        (else
-         (let* ((c (string-ref text i))
-                (skip-lf #f))
-           (cond
-             (skip-white
-              (cond
-                ((props-ws-char? c)
-                 (loop (fx+ i 1) line len #t is-comment is-new appended-begin preceding-bs #f))
-                ((and (not appended-begin) (or (char=? c #\newline) (char=? c #\return)))
-                 (loop (fx+ i 1) line len #t is-comment is-new appended-begin preceding-bs #f))
-                (else
-                 (let ((is-comment (if (and is-new (or (char=? c #\#) (char=? c #\!)))
-                                       #t is-comment)))
-                   (cond
-                     ((and (not (char=? c #\newline)) (not (char=? c #\return)))
-                      (loop (fx+ i 1) (cons c line) (fx+ len 1) #f is-comment #f #f
-                            (if (char=? c #\\) (not preceding-bs) #f) #f))
-                     ((or is-comment (fx=? len 0))
-                      (loop (fx+ i 1) '() 0 #t #f #t #f #f #f))
-                     (preceding-bs
-                      (loop (fx+ i 1) (cdr line) (fx- len 1) #t #f #f #t #f
-                            (char=? c #\return)))
-                     (else
-                      (props-process-line self (list->string (reverse line)))
-                      (loop (fx+ i 1) '() 0 #t #f #t #f #f #f)))))))
-             (is-new
-              (let ((is-comment (or (char=? c #\#) (char=? c #\!))))
-                (cond
-                  ((and (not (char=? c #\newline)) (not (char=? c #\return)))
-                   (loop (fx+ i 1) (cons c line) (fx+ len 1) #f is-comment #f #f
-                         (char=? c #\\) #f))
-                  ((or is-comment (fx=? len 0))
-                   (loop (fx+ i 1) '() 0 #t #f #t #f #f #f))
-                  (preceding-bs
-                   (loop (fx+ i 1) (cdr line) (fx- len 1) #t #f #f #t #f
-                         (char=? c #\return)))
-                  (else
-                   (props-process-line self (list->string (reverse line)))
-                   (loop (fx+ i 1) '() 0 #t #f #t #f #f #f)))))
-             ((and (not (char=? c #\newline)) (not (char=? c #\return)))
-              (loop (fx+ i 1) (cons c line) (fx+ len 1) #f is-comment #f appended-begin
-                    (if (char=? c #\\) (not preceding-bs) #f) #f))
-             ((or is-comment (fx=? len 0))
-              (loop (fx+ i 1) '() 0 #t #f #t appended-begin #f #f))
-             (preceding-bs
-              (loop (fx+ i 1) (cdr line) (fx- len 1) #t is-comment #f #t #f
-                    (char=? c #\return)))
-             (else
-              (props-process-line self (list->string (reverse line)))
-              (loop (fx+ i 1) '() 0 #t #f #t #f #f #f)))))))))
+    (define (finish line len preceding-bs)
+      (let* ((line (if preceding-bs (cdr line) line))
+             (len (if preceding-bs (fx- len 1) len)))
+        (if (fx=? len 0) "" (list->string (reverse line)))))
+    (let loop ((i start) (line '()) (len 0) (skip-white #t)
+               (appended-begin #f) (preceding-bs #f))
+      (if (fx>=? i n)
+          (if (fx=? len 0)
+              (values #f i)
+              (values (finish line len preceding-bs) i))
+          (let* ((c (string-ref text i)) (i2 (fx+ i 1)))
+            (cond
+              ((and skip-white (props-ws-char? c))
+               (loop i2 line len #t appended-begin preceding-bs))
+              ((and skip-white (not appended-begin)
+                    (or (char=? c #\newline) (char=? c #\return)))
+               (loop i2 line len #t appended-begin preceding-bs))
+              ((and (fx=? len 0) (or (char=? c #\#) (char=? c #\!)))
+               ;; Comment: consume the rest of the physical line, newline too.
+               (let consume ((j i2))
+                 (cond
+                   ((fx>=? j n) (values #f j))
+                   ((let ((d (string-ref text j)))
+                      (or (char=? d #\newline) (char=? d #\return)))
+                    (loop (fx+ j 1) '() 0 #t #f #f))
+                   (else (consume (fx+ j 1))))))
+              (else
+               (cond
+                 ((and (not (char=? c #\newline)) (not (char=? c #\return)))
+                  (loop i2 (cons c line) (fx+ len 1) #f #f
+                        (if (char=? c #\\) (not preceding-bs) #f)))
+                 ((fx=? len 0)
+                  (loop i2 '() 0 #t #f #f))
+                 ;; JDK reads ahead at EOL before the continuation branch, so a
+                 ;; trailing backslash on the very last line returns len-1.
+                 ((fx>=? i2 n)
+                  (values (finish line len preceding-bs) i2))
+                 (preceding-bs
+                  (let ((i3 (if (and (char=? c #\return) (fx<? i2 n)
+                                     (char=? (string-ref text i2) #\newline))
+                                (fx+ i2 1) i2)))
+                    (loop i3 (cdr line) (fx- len 1) #t #t #f)))
+                 (else
+                  (values (list->string (reverse line)) i2))))))))))
+(define (props-load-text self text)
+  (let loop ((i 0))
+    (let-values (((line next) (props-next-line text i)))
+      (when line
+        (props-process-line self line)
+        (loop next)))))
 (define (props-load-stream in)
   (let loop ((chars '()))
     (let ((b (stream-read-byte in)))

@@ -36,14 +36,21 @@
                      (map (fn [[lib coord]]
                             [lib (assoc coord :paths (lib-paths lib coord))]))
                      (:libs resolved))
-          roots (vec (:roots resolved))]
+          roots (vec (:roots resolved))
+          project-roots (set (:project-roots resolved))
+          root->lib (into {} (for [[lib coord] libs, p (:paths coord)] [p lib]))]
       {:paths (vec (:project-paths resolved))
-       :deps {}
-       :aliases {}
+       :deps (or (:deps resolved) {})
+       :aliases (or (:aliases resolved) {})
        :argmap (or (:argmap resolved) {})
        :libs libs
        :classpath-roots roots
-       :classpath (into {} (map (fn [r] [r {:path-key :paths}]) roots))
+       :classpath (into {}
+                        (map (fn [r]
+                               [r (cond (contains? project-roots r) {:path-key :paths}
+                                        (get root->lib r) {:lib-name (get root->lib r)}
+                                        :else {:path-key :paths})]))
+                        roots)
        :basis-config {:project "deps.edn" :user nil :extra nil}})
     (catch Throwable _
       (fallback-basis))))

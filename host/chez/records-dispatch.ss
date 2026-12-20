@@ -1854,6 +1854,11 @@
 ;; RT.seqFrom asks a Seqable for its seq whatever made it, a reify included
 ;; (records-coll.ss self-seq-arm walks one that answers itself, an ISeq)
 (register-seq-arm! (lambda (x) (and (jreify? x) (reify-method-ref x "seq") #t)) self-seq-arm)
+;; A reify that IS a seq prints as a list through its own first/next/more, as
+;; print-method ISeq does on the JVM (str still routes through its own arm).
+(let ((pred (lambda (x) (and (jreify? x) (self-iseq? x)))))
+  (register-pr-str-arm! pred (lambda (x) (jrec-coll-pr x 'seq #f)))
+  (register-pr-readable-arm! pred (lambda (x) (jrec-coll-pr x 'seq #t))))
 ;; RT.count asks a Counted for its count, and a reify or proxy that declares
 ;; count (Counted, IPersistentCollection, APersistentMap) answers for itself, as
 ;; a deftype does through jolt-count-base. post-prelude.ss's last arm covers one

@@ -6,9 +6,9 @@
   (:require [jolt.host :refer [resolve-global resolve-class-hint host-class-name?
                                namespace-for ns-shaped-name? late-bound-namespace?
                                allow-unresolved-vars? compile-ns invoke-rewriter
-                               form-sym? form-sym-name form-sym-meta
+                               form-sym? form-sym-name form-sym-ns form-sym-meta
                                deftype-ctor-class]]
-            [jolt.analyzer.diagnostics :refer [analysis-error]]))
+            [jolt.analyzer.diagnostics :refer [analysis-error deny-private]]))
 
 ;; A `.-field` head: `(.-field target)` is field access (the dash signals field
 ;; access to the host-call dispatcher). analyze-set! and analyze-list both read
@@ -250,3 +250,19 @@
                 letform else))))
     (list 'throw evar)
     (reverse catches)))
+
+(defn inline-expansion
+  "The expanded form of a direct call through a var carrying :inline metadata,
+  or nil when the call does not inline (Compiler.isInline parity); checks the
+  private-var rule before calling :inline-arities or the inline fn. When
+  :inline-arities is present it gates which argument counts inline."
+  [ctx head items shadowed]
+  (when (and (form-sym? head) (not shadowed))
+    (let [r (resolve-global ctx head)]
+      (when (= :var (:kind r))
+        (when (form-sym-ns head) (deny-private head r true))
+        (when-let [inline-fn (:inline r)]
+          (let [arities (:inline-arities r)
+                nargs (dec (count items))]
+            (when (or (nil? arities) (arities nargs))
+              (apply inline-fn (rest items)))))))))

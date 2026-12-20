@@ -991,7 +991,7 @@
     (let loop ((s s) (i 0) (acc '()))
       (cond ((jolt-nil? s) (reverse acc))
             ((and lim (fx>=? i lim)) (reverse (cons "..." acc)))
-            (else (loop (jolt-seq (seq-more s)) (fx+ i 1) (cons (render-one (seq-first s)) acc)))))))
+            (else (loop (seq-step s) (fx+ i 1) (cons (render-one (seq-first s)) acc)))))))
 ;; Truncate an already-collected element-string list (set / map, finite) to
 ;; *print-length*, appending "..." when more remain.
 (define (jolt-limited-list-strs strs)
