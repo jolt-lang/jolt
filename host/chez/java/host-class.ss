@@ -17,8 +17,6 @@
 ;; register-class-arm! instead of set!-wrapping jolt-class (cf. register-hash-arm!).
 ;; The entry is stable, so the var cell bound below stays current as arms register.
 (define jolt-class-arms '())
-;; Libraries install class tags through __register-class! on either host.
-(define jt-user-value-tags-arms '())
 ;; the last class name the arm walk answered (jolt-class-name, below); a new arm
 ;; may change an answer, so it clears
 (define jolt-class-name-last (cons #f #f))
