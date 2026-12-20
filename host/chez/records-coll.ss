@@ -539,7 +539,7 @@
            ((and (vector-ref ifc 4) (jrec-type-isa? coll "clojure.lang.Counted"))
             (jrec-abstract-method-error coll "count"))
            ((and (vector-ref ifc 4) (jrec-type-isa? coll "clojure.lang.IPersistentCollection"))
-            (jolt-count (jolt-seq coll)))
+            (jolt-count (if (self-iseq? coll) (jrec-iseq->cseq coll) (jolt-seq coll))))
            ;; RT.count reaches CharSequence.length once Counted and
            ;; IPersistentCollection have both missed — a declared `count` above
            ;; therefore outranks `length`, as it does on the JVM.
@@ -719,7 +719,7 @@
 (define (jrec-seq-col m which)
   (let loop ((s (jolt-seq m)) (acc '()))
     (if (jolt-nil? s) (list->cseq (reverse acc))
-        (loop (jolt-seq (seq-more s)) (cons (jolt-nth (seq-first s) which) acc)))))
+        (loop (seq-step s) (cons (jolt-nth (seq-first s) which) acc)))))
 (define %r-jolt-keys jolt-keys)
 (set! jolt-keys (lambda (m) (cond ((jrec-plain? m) (list->cseq (jrec-plain-fold m (lambda (k v acc) (cons k acc)))))
                                    ((jrec? m) (jrec-seq-col m 0))
@@ -780,7 +780,7 @@
         (else (let loop ((s (jolt-seq x)) (c coll))
                 (if (jolt-nil? s)
                     c
-                    (loop (jolt-seq (seq-more s)) (jrec-conj-entry c (seq-first s))))))))
+                    (loop (seq-step s) (jrec-conj-entry c (seq-first s))))))))
 (define (jrec-plain-empty? r)
   (and (fx=? 0 (jrdesc-nfields (jrec-desc r)))
        (let ((ext (jrec-ext r))) (or (jolt-nil? ext) (fx=? 0 (jolt-count ext))))))
@@ -814,20 +814,58 @@
   (lambda (x) (jrec-charseq->seq x (jrec-charseq-length-method x) (jrec-cl x "charAt"))))
 (register-seq-arm! (lambda (x) (and (jrec-record? x) (not (jrec-plain? x))))
   (lambda (x) (list->cseq (jrec-entry-list x))))
-;; A deftype that IS a seq (clojure.lang.ISeq: its seq method answers itself)
-;; walks through its own first and next into a lazy cseq — nil from next ends
-;; it, and a `more` without a `next` ends on an empty rest. Re-asking the
-;; answer for its seq, as the general arm below does, would ask forever; and
-;; only the cseq shape gives count/nth/reduce and the printer their walk.
-;; A reify that is a seq walks the same way (its methods are read through
-;; reify-method-ref, records-dispatch.ss, resolved at call time; its seq arm is
-;; registered there, once jreify? exists).
-(define (self-seq-method x name)
+;; A deftype or reify that IS a seq (clojure.lang.ISeq) stays itself when seqed
+;; or walked, as on the JVM: RT.seq calls Seqable.seq() once and returns the
+;; ISeq answer as it is, and first/rest/next dispatch to the type's own first/
+;; more/next methods. A type whose seq method answers a fresh equivalent seq
+;; object (a view of itself) therefore terminates after one seq call, and
+;; (identical? s (seq s)) / (class (rest s)) hold for the type. The helpers
+;; below are shared with seq.ss (seq-first/seq-more/seq-step, jolt-first/rest/
+;; next); a reify's methods are read through reify-method-ref
+;; (records-dispatch.ss, resolved at call time).
+(define (self-iseq-method x name)
   (cond ((jrec? x) (jrec-cl x name))
         ((jreify? x) (reify-method-ref x name))
         (else #f)))
-;; A reify's methods are closures of the instance, so each cell of a reify seq
-;; reads its own; a deftype's are its type's, read once.
+(define (self-iseq? x)
+  (cond ((jrec? x)
+         (and (not (jrec-record? x))
+              (jrec-type-isa? x "clojure.lang.ISeq")
+              #t))
+        ((jreify? x)
+         (or (reify-declares-class? (jreify-protos x) "clojure.lang.ISeq")
+             (reify-class-isa? x "clojure.lang.ISeq")))
+        (else #f)))
+(define (self-iseq-abstract-first x)
+  (if (jrec? x)
+      (jrec-abstract-method-error x "first")
+      (jolt-throw (jolt-host-throwable "java.lang.AbstractMethodError"
+                    (string-append "Method " (jolt-class-name x) "/first() is abstract")))))
+(define (self-iseq-first x)
+  (let ((m (self-iseq-method x "first")))
+    (if m (jolt-invoke m x) (self-iseq-abstract-first x))))
+;; more()/next(): prefer the type's own method, synthesize an empty rest / nil
+;; from the other when only one is declared. An answer that is itself an ISeq
+;; stays as it is (its class is observable); nil/() normalize for next.
+(define (self-iseq-rest x)
+  (cond ((self-iseq-method x "more") => (lambda (m) (jolt-invoke m x)))
+        ((self-iseq-method x "next")
+         => (lambda (m) (let ((n (jolt-invoke m x))) (if (jolt-nil? n) jolt-empty-list n))))
+        (else jolt-empty-list)))
+(define (self-iseq-next x)
+  (cond ((self-iseq-method x "next")
+         => (lambda (m)
+              (let ((n (jolt-invoke m x)))
+                (cond ((or (jolt-nil? n) (empty-list-t? n)) jolt-nil)
+                      ((or (self-iseq? n) (cseq? n)) n)
+                      (else (jolt-seq n))))))
+        ;; next() synthesized from more() is (seq (more)): an empty ISeq answer
+        ;; must still end the walk, so it is asked for its seq, once.
+        ((self-iseq-method x "more") => (lambda (m) (jolt-seq (jolt-invoke m x))))
+        (else jolt-nil)))
+;; Convert to a cseq walk for operations that need a canonical cell (count,
+;; reduce over a type without its own reduce, etc). A reify's methods are
+;; closures of the instance, so each cell of a reify seq reads its own.
 (define (jrec-iseq->cseq x)
   (define (step s first-m next-m more-m)
     (jolt-make-lazy-seq
@@ -842,17 +880,22 @@
                             (step tail first-m next-m more-m))
                            ;; walked here, not through jolt-seq: that would force
                            ;; the tail's first cell, and its tail's, eagerly
-                           ((and (jreify? tail) (self-seq-method tail "first") (jolt-seq? tail))
-                            (step tail (self-seq-method tail "first")
-                                  (self-seq-method tail "next") (self-seq-method tail "more")))
+                           ((and (jreify? tail) (self-iseq-method tail "first") (jolt-seq? tail))
+                            (step tail (self-iseq-method tail "first")
+                                  (self-iseq-method tail "next") (self-iseq-method tail "more")))
                            (else (jolt-seq tail))))))))
-  (let ((first-m (self-seq-method x "first")))
+  (let ((first-m (self-iseq-method x "first")))
     (if first-m
-        (jolt-seq (step x first-m (self-seq-method x "next") (self-seq-method x "more")))
-        (jrec-abstract-method-error x "first"))))
+        (jolt-seq (step x first-m (self-iseq-method x "next") (self-iseq-method x "more")))
+        (self-iseq-abstract-first x))))
+;; RT.seqFrom: one seq() call, then its answer as-is when it is already an
+;; ISeq (a fresh view included); nil stays nil; any other seqable is coerced as
+;; before. Asking jolt-seq on the answer here was the re-entry that hung #2385.
 (define (self-seq-arm x)
-  (let ((r (jolt-invoke (self-seq-method x "seq") x)))
-    (if (eq? r x) (jrec-iseq->cseq x) (jolt-seq r))))
+  (let ((r (jolt-invoke (self-iseq-method x "seq") x)))
+    (cond ((jolt-nil? r) jolt-nil)
+          ((self-iseq? r) r)
+          (else (jolt-seq r)))))
 (register-seq-arm! (lambda (x) (jrec-cl x "seq")) self-seq-arm)
 
 (register-conj-arm! (lambda (coll) (jrec-cl coll "cons"))

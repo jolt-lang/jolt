@@ -47,7 +47,7 @@
             [jolt.analyzer.diagnostics :refer [*positioned-form-box* *expansion-box*
                                                *macro-run-box* analysis-error
                                                resolve-error as-analysis-diagnostic
-                                               current-form-position]]
+                                               current-form-position deny-private]]
             [jolt.analyzer.hints :refer [fn-name+defn-var jvm-boolean-prim? recur-prim-args hint-of
                                          init-proves-hint add-hint tag->nkind ahint-of
                                          sym-tag-class init-jclass add-jclass
@@ -66,7 +66,7 @@
             [jolt.analyzer.interop :refer [catch-dispatch-form field-head? method-head? ctor-head?
                                            array-class-dims array-class-name
                                            method-value-form static-class-ns
-                                           unchecked-arith unchecked-form num-cast invoke-rewrite]]))
+                                           unchecked-arith unchecked-form num-cast invoke-rewrite inline-expansion]]))
 
 (declare analyze)
 ;; the quote arm reaches it well before its definition (it needs analyze itself)
@@ -1218,22 +1218,6 @@
     (analysis-error :analyze/invalid-macro-value
            (str "Can't take value of a macro: #'" (:ns r) "/" (:name r)))))
 
-;; A ^:private var of another namespace cannot be referenced at all, as on the
-;; JVM (jolt#1095): resolve-global tags one :private, and this throws the
-;; reference's IllegalStateException wording. A call head or macro gets
-;; Compiler.isInline / isMacro's "var: #'a/hidden is not public"; a value gets
-;; resolveIn's, which prints the symbol as written. (var a/hidden) is exempt —
-;; analyze-special's "var" arm never calls this — so @#'a/hidden still works.
-(defn- deny-private [form r head?]
-  (when (:private r)
-    (analysis-error :analyze/private-var
-                    (str "var: "
-                         (if head?
-                           (str "#'" (:ns r) "/" (:name r))
-                           (str (if-let [ns (form-sym-ns form)] (str ns "/") "") (form-sym-name form)))
-                         " is not public")
-                    {:jolt.error/symbol (str (:ns r) "/" (:name r))})))
-
 ;; instance? is a macro on jolt (so it can quote a bare class name — the class
 ;; model has no evaluable Class for every name), but the JVM has it as a plain fn,
 ;; so a value-position reference — (partial instance? SomeClass), (map (partial
@@ -1426,8 +1410,7 @@
 ;; What `rewrite` (unchecked-arith or num-cast) answers for the call, or nil when
 ;; it names no such op at this arity or the head is not core's.
 (defn- core-rewrite [ctx head opn rewrite n]
-  (let [r (when opn (rewrite opn n))]
-    (when (and r (core-head? ctx head)) r)))
+  (let [r (when opn (rewrite opn n))] (when (and r (core-head? ctx head)) r)))
 
 ;; Core fns whose body at one arity is a native op, written out at the call so
 ;; it takes that op's inline lowering and typed fast paths instead of a var call
@@ -1588,6 +1571,12 @@
         p (form-position form)]
     (if p (assoc node :pos p) node)))
 
+;; :inline metadata on a var (alter-meta!/definline/defn attr-map): a direct
+;; call through the var is replaced by the form its inline fn returns for the
+;; argument forms, as the JVM compiler's Compiler.isInline does. Applies in
+;; every compilation mode (it is language semantics, not an optimization pass).
+;; :inline-arities, when present, is an IFn over the argument count (a set or
+;; predicate fn) gating which arities inline.
 (defn- analyze-invoke [ctx head form items env shadowed]
   ;; a call through a var the compile-time hook rewrites (jolt.host/
   ;; *invoke-rewrite*, bound by jolt.loader around a context's
@@ -1598,6 +1587,7 @@
   (if-let [rw (and (form-sym? head) (not shadowed)
                    (invoke-rewrite ctx head form))]
     (analyze ctx rw env)
+    (if-let [[iform] (inline-expansion ctx head items shadowed)] (analyze ctx iform env)
     ;; (eval 'FORM) at load time compiles in place (jolt.analyzer.load-eval)
     (if-let [node (when (and (form-sym? head) (not shadowed) (= "eval" (form-sym-name head)) (core-head? ctx head))
                     (le/analyze-in-place #(analyze ctx %1 %2) items env (empty-env)))]
@@ -1614,7 +1604,7 @@
           args (mapv #(analyze ctx % env) (rest items))
           n (static-invoke ctx f args env head)
           p (or (form-position form) (current-form-position))]
-      (if p (assoc n :pos p) n)))))
+      (if p (assoc n :pos p) n))))))
 
 ;; Interop by the head's shape, or nil when it is an ordinary call. Only for a
 ;; head no local shadows.

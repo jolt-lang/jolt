@@ -395,7 +395,7 @@
      (seq-hash-refuse-unbounded! (jolt-seq x))
      (let loop ((s (jolt-seq x)) (h 1))
        (if (jolt-nil? s) h
-           (loop (jolt-seq (seq-more s)) (i32 (+ (* 31 h) (jolt-java-hashcode (seq-first s))))))))
+           (loop (seq-step s) (i32 (+ (* 31 h) (jolt-java-hashcode (seq-first s))))))))
     ;; a jrec is jolt-map? (so dot-coll?) — route it here directly, NOT through
     ;; record-method-dispatch, which would re-enter the .hashCode arm and loop. A
     ;; declared hashCode governs (flatland's types via APersistentMap/mapHash);
@@ -414,7 +414,7 @@
     ((jolt-sequential? x)
      (let loop ((s (jolt-seq x)) (h 1))
        (if (jolt-nil? s) h
-           (loop (jolt-seq (seq-more s)) (i32 (+ (* 31 h) (jolt-java-hashcode (seq-first s))))))))
+           (loop (seq-step s) (i32 (+ (* 31 h) (jolt-java-hashcode (seq-first s))))))))
     (else (record-method-dispatch x "hashCode" jolt-nil))))
 (def-var! "jolt.host" "java-hashcode" jolt-java-hashcode)
 

@@ -625,7 +625,7 @@
                 (when (jolt-check-in-build) (hashtable-set! jolt-check-printed line #t))
                 (display line port)
                 (newline port)))))
-        (loop (jolt-seq (seq-more s)))))))
+        (loop (seq-step s))))))
 (define (jolt-check-run! node warn?)
   (unless jolt-check-off?
     (let ((diags (guard (_ (#t #f)) (jolt-check-form node))))

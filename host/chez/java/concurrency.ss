@@ -1729,6 +1729,14 @@
 (define (monitor-held-by-self? m)
   (jolt-with-mutex (vector-ref m monitor-i-bk)
     (eq? (monitor-owner-id m) (monitor-self))))
+;; Thread.holdsLock(obj): whether the invoking thread/fiber holds OBJ's object
+;; monitor. A nil object is the JVM's NullPointerException; an object that has
+;; never been locked has no monitor entry and answers false without creating one.
+(define (jolt-holds-lock obj)
+  (when (jolt-nil? obj) (throw-jvm 'NullPointerException jolt-nil))
+  (let ((m (jolt-with-mutex monitor-table-lock
+             (hashtable-ref monitor-table obj #f))))
+    (and m (monitor-held-by-self? m) #t)))
 ;; getHoldCount is "holds by the CURRENT thread" on the JVM — 0 for anyone else,
 ;; not the raw depth.
 (define (monitor-self-count m)
@@ -2618,7 +2626,8 @@
        (list (cons "setDefaultUncaughtExceptionHandler"
                    (lambda (h) (set! default-uncaught-handler (if (jolt-nil? h) #f h)) jolt-nil))
              (cons "getDefaultUncaughtExceptionHandler"
-                   (lambda () (or default-uncaught-handler jolt-nil))))))
+                   (lambda () (or default-uncaught-handler jolt-nil)))
+             (cons "holdsLock" jolt-holds-lock))))
   (register-class-statics! "Thread" statics)
   (register-class-statics! "java.lang.Thread" statics))
 
@@ -3226,16 +3235,28 @@
   (let ((ex (apply make-executor* "executor-service" 0 executor-unbounded-workers cached-pool-keep-alive-ms #f spec)))
     (vector-set! (jhost-state ex) 25 "executor-queue-view-sync")   ; a SynchronousQueue on the JVM
     ex))
-;; newVirtualThreadPerTaskExecutor: no pool at all, as on the JVM, where it is
-;; newThreadPerTaskExecutor over Thread.ofVirtual().factory(). Slot 22 set routes
-;; executor-enqueue! to executor-start-task-thread!, which starts a fresh virtual
-;; thread (a fiber) per task; live-workers (st 4) counts the tasks still running,
-;; so shutdown, isTerminated, awaitTermination and close read it as they read a
-;; pool's workers, and slot 18 holds their interrupt boxes for shutdownNow.
-(define (make-virtual-thread-executor)
-  (let ((ex (make-executor* "vthread-executor" 0 executor-unbounded-workers #f #f #t)))
+;; newVirtualThreadPerTaskExecutor / newThreadPerTaskExecutor: no pool at all, as
+;; on the JVM, where the first is newThreadPerTaskExecutor over
+;; Thread.ofVirtual().factory(). Slot 22 set routes executor-enqueue! to a fresh
+;; thread per task; live-workers (st 4) counts the tasks still running, so
+;; shutdown, isTerminated, awaitTermination and close read it as they read a
+;; pool's workers, and slot 18 holds their interrupt boxes for shutdownNow. Slot
+;; 17 holds the caller's ThreadFactory when one was given (#f means the default
+;; virtual factory, whose threads are unnamed), so each task's thread comes from
+;; it (name, daemon flag, virtual or platform).
+(define (make-thread-per-task-executor factory)
+  (let ((ex (make-executor* "vthread-executor" 0 executor-unbounded-workers #f #f #t factory)))
     (vector-set! (jhost-state ex) 22 #t)
     ex))
+(define (make-virtual-thread-executor)
+  (make-thread-per-task-executor #f))
+;; The task-finished bookkeeping shared by both thread-per-task paths.
+(define (executor-finish-task! st ibox)
+  (executor-task-done! st)
+  (jolt-with-mutex (vector-ref st 2)
+    (vector-set! st 18 (remq ibox (vector-ref st 18)))
+    (vector-set! st 4 (fx- (vector-ref st 4) 1))
+    (jolt-cv-wake! (vector-ref st 11))))
 ;; Start JOB on its own virtual thread. Called with the queue mutex RELEASED and
 ;; the task already counted in st 4, and its interrupt box already in st 18:
 ;; both under the hold that checked the shutdown flag, so a shutdownNow after the
@@ -3246,12 +3267,7 @@
   (let* ((tst (jhost-state t))
          (ibox (vector-ref tst 4))
          (job (vector-ref tst 0))
-         (finish! (lambda ()
-                    (executor-task-done! st)
-                    (jolt-with-mutex (vector-ref st 2)
-                      (vector-set! st 18 (remq ibox (vector-ref st 18)))
-                      (vector-set! st 4 (fx- (vector-ref st 4) 1))
-                      (jolt-cv-wake! (vector-ref st 11))))))
+         (finish! (lambda () (executor-finish-task! st ibox))))
     (vector-set! tst 0 (lambda ()
                          (guard (e (#t (finish!) (raise e))) (job))
                          (finish!)
@@ -3259,6 +3275,24 @@
     (vector-set! tst 5 #t)
     (guard (e (#t (finish!) (raise e)))
       (start-virtual-thread! t))))
+;; Start JOB through FACTORY.newThread, as ThreadPerTaskExecutor.execute does.
+;; IB0X is the reservation made under the queue mutex; it becomes the started
+;; thread's interrupt box, so shutdownNow sees the task as soon as submit
+;; returns. A factory returning nil is the JDK's NullPointerException.
+(define (executor-start-factory-task! st factory ibox job)
+  (let ((finish! (lambda () (executor-finish-task! st ibox))))
+    (let ((runnable (lambda ()
+                      (guard (e (#t (finish!) (raise e))) (job))
+                      (finish!)
+                      jolt-nil)))
+      (let ((t (guard (e (#t (finish!) (raise e)))
+                 (let ((t (record-method-dispatch factory "newThread" (jolt-list runnable))))
+                   (when (jolt-nil? t) (throw-jvm 'NullPointerException jolt-nil))
+                   t))))
+        (when (and (jhost? t) (jhost-state t))
+          (vector-set! (jhost-state t) 4 ibox))
+        (guard (e (#t (finish!) (raise e)))
+          (record-method-dispatch t "start" jolt-nil))))))
 ;; newScheduledThreadPool / newSingleThreadScheduledExecutor / the
 ;; ScheduledThreadPoolExecutor ctor: a fixed pool (the JVM's grows to
 ;; Integer.MAX_VALUE on paper and never does in practice, its queue being
@@ -3892,7 +3926,9 @@
 (define (executor-enqueue! self job . orig)
   (let* ((st (jhost-state self))
          (entry (executor-entry job (if (pair? orig) (car orig) job)))
-         (vt (and (vector-ref st 22) (unstarted-virtual-thread job "")))
+         (factory (and (vector-ref st 22) (vector-ref st 17)))
+         (vt (and (vector-ref st 22) (not factory) (unstarted-virtual-thread job "")))
+         (ibox (and factory (box #f)))
          (action (jolt-with-mutex (vector-ref st 2)
                    (cond
                      ((vector-ref st 0) 'reject)
@@ -3900,6 +3936,10 @@
                       (vector-set! st 4 (fx+ (vector-ref st 4) 1))
                       (vector-set! st 18 (cons (vector-ref (jhost-state vt) 4) (vector-ref st 18)))
                       'thread)
+                     (factory
+                      (vector-set! st 4 (fx+ (vector-ref st 4) 1))
+                      (vector-set! st 18 (cons ibox (vector-ref st 18)))
+                      'factory-thread)
                      (else
                       (let ((admit (executor-admit st)))
                         (cond ((eq? admit 'full) 'full)
@@ -3918,6 +3958,7 @@
       ((direct) (executor-spawn-worker! st entry))
       ((own) (executor-enqueue-own! self st entry))
       ((thread) (executor-start-task-thread! st vt))
+      ((factory-thread) (executor-start-factory-task! st factory ibox job))
       ((reject) (if (vector-ref st 23)
                     (executor-reject-to-handler! self (executor-entry-rejected entry))
                     (executor-reject-task! st)))
@@ -3949,6 +3990,9 @@
       ;; false and every blocked task held an OS thread. Fibers are daemons, so a
       ;; script that never closes the executor still exits when it returns.
       (vcached (lambda _ (make-virtual-thread-executor)))
+      (tpt (lambda (factory)
+             (when (jolt-nil? factory) (throw-jvm 'NullPointerException jolt-nil))
+             (make-thread-per-task-executor factory)))
       ;; newWorkStealingPool is NOT one of those and stays a fixed pool: a
       ;; ForkJoinPool is sized at availableProcessors, because work stealing is for
       ;; CPU-bound tasks that would only contend if there were more of them than
@@ -3962,6 +4006,7 @@
                     (cons "newSingleThreadScheduledExecutor" scheduled-single)
                     (cons "newFixedThreadPool" fixed) (cons "newScheduledThreadPool" scheduled-fixed)
                     (cons "newVirtualThreadPerTaskExecutor" vcached)
+                    (cons "newThreadPerTaskExecutor" tpt)
                     (cons "newCachedThreadPool" cached) (cons "newWorkStealingPool" stealing)
                     (cons "defaultThreadFactory" make-default-thread-factory)
                     ;; the JDK's subclass only adds security-manager context, which

@@ -60,18 +60,16 @@
            (jolt-invoke xrf jolt-nil)
            (loop src jolt-nil #t))
           ((not multi?)
-           (let ((s (jolt-seq src)))
-             (if (jolt-nil? s)
-                 (begin (jolt-invoke xrf acc) (loop src acc #t))   ; complete -> flush
-                 (loop (seq-more s) (jolt-invoke xrf acc (seq-first s)) completed))))
+           (if (jolt-nil? src)
+               (begin (jolt-invoke xrf acc) (loop src acc #t))   ; complete -> flush
+               (loop (seq-step src) (jolt-invoke xrf acc (seq-first src)) completed)))
           (else
            ;; lockstep: the first source to run dry completes the whole thing
-           (let ((ss (map jolt-seq src)))
-             (if (let any-dry ((l ss)) (and (pair? l) (or (jolt-nil? (car l)) (any-dry (cdr l)))))
-                 (begin (jolt-invoke xrf acc) (loop src acc #t))   ; complete -> flush
-                 (loop (map seq-more ss)
-                       (apply jolt-invoke xrf acc (map seq-first ss))
-                       completed)))))))
+           (if (let any-dry ((l src)) (and (pair? l) (or (jolt-nil? (car l)) (any-dry (cdr l)))))
+               (begin (jolt-invoke xrf acc) (loop src acc #t))   ; complete -> flush
+               (loop (map seq-step src)
+                     (apply jolt-invoke xrf acc (map seq-first src))
+                     completed))))))
     ;; Resolve the next chunk now (one fill pulls just enough input to emit or to
     ;; exhaust), so the result is a real cseq | empty — `empty` is jolt-empty-list
     ;; at the top (so an empty result still prints "()") and jolt-nil inside a tail
@@ -86,7 +84,10 @@
                 (if (null? (cdr o))
                     (cseq-lazy (car o) (lambda () (step src2 acc2 comp2 jolt-nil)))
                     (cseq-lazy (car o) (lambda () (build (cdr o))))))))))
-    (step src0 jolt-nil #f jolt-empty-list)))
+    ;; seq each source ONCE; the tails seq-step hands back are already ISeq or
+    ;; cseq, so a deftype ISeq is walked by its own methods, never re-seq'd.
+    (step (if multi? (map jolt-seq src0) (jolt-seq src0))
+          jolt-nil #f jolt-empty-list)))
 
 ;; The 1-arity is `seq` except that an empty source yields () rather than nil, and
 ;; an argument that is already a seq is handed back untouched.

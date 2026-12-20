@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`:inline` var metadata expands direct calls, as the JVM compiler does.**
+  `definline` stores it, `:inline-arities` gates it, and `apply` or a value
+  reference still calls the fn (#2391).
+- `AtomicReferenceArray`, `Thread/holdsLock`, `Executors/newThreadPerTaskExecutor`,
+  `Properties.load` from a Reader or an InputStream, and `new clojure.lang.Cons`
+  (#2386-#2389).
+- `clojure.java.basis` reports the basis jolt resolved from deps.edn, and
+  `clojure.repl.deps` loads, with `add-lib`/`add-libs`/`sync-deps` throwing that
+  runtime dependency addition is unsupported (#2390).
 - **`IsoFields`, `JulianFields` and `java.sql.Timestamp/from`.** The quarter,
   week-based-year and Julian day fields and units work with `get`, `with`,
   `plus`, `until` and `range` on every java.time type that has them, so
@@ -42,6 +51,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `count` of a string is direct (#2332).
 
 ### Fixed
+
+- **A deftype or reify that implements `ISeq` stays itself through `seq`, `rest`
+  and `next`.** Its own `first`/`next`/`more` drive every walk, so a type whose
+  `seq` answers a fresh view of itself no longer hangs (#2385, #2392).
 
 - A built binary could type a fn's param from its outside callers alone and then
   run unboxed arithmetic on what the fn passed itself. Missed were a self-call or

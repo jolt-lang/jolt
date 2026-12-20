@@ -52,6 +52,8 @@
 (define hc-kw-arglists (keyword #f "arglists"))
 (define hc-kw-const (keyword #f "const"))
 (define hc-kw-const-val (keyword #f "const-val"))
+(define hc-kw-inline (keyword #f "inline"))
+(define hc-kw-inline-arities (keyword #f "inline-arities"))
 (define hc-kw-inst  (keyword #f "#inst"))
 (define hc-kw-uuid  (keyword #f "#uuid"))
 (define hc-kw-bigdec (keyword #f "bigdec"))
@@ -770,7 +772,7 @@
                       (vm (jolt-meta v))
                       (t (and vm (not (jolt-nil? vm)) (jolt-get vm hc-kw-tag)))
                       (n (cond ((symbol-t? t) (symbol-t-name t)) ((string? t) t) (else #f))))
-                 (and (equal? n name) (loop (jolt-seq (seq-more s)) #t))))))))
+                 (and (equal? n name) (loop (seq-step s) #t))))))))
 (define (hc-cell-jvm-long-ret? cell) (hc-cell-arglists-ret? cell "long"))
 ;; A ^double/^long on the var, a :jolt/num-ret, or ^double on every arglist. The
 ;; numeric pass guards a :double call's answer (:num-ret-guard), so a stale
@@ -960,6 +962,17 @@
                          base))
                (base (if (hc-cell-inline-const? cell)
                          (jolt-assoc base hc-kw-const-val (var-cell-root cell))
+                         base))
+               ;; :inline / :inline-arities metadata, read live from the cell so
+               ;; alter-meta! applied before the next caller compiles reaches it.
+               (vm (var-cell-meta cell))
+               (inl (and vm (not (jolt-nil? vm)) (jolt-get vm hc-kw-inline jolt-nil)))
+               (base (if (not (jolt-nil? inl))
+                         (jolt-assoc base hc-kw-inline inl)
+                         base))
+               (iar (and vm (not (jolt-nil? vm)) (jolt-get vm hc-kw-inline-arities jolt-nil)))
+               (base (if (not (jolt-nil? iar))
+                         (jolt-assoc base hc-kw-inline-arities iar)
                          base)))
           ;; :private — a ^:private var of ANOTHER namespace, which the analyzer
           ;; refuses to reference ("var: a/hidden is not public"), as the JVM's
@@ -1087,7 +1100,7 @@
                      (let ((ns (hc-sym-ns h)))
                        (or (jolt-nil? ns)
                            (and (string? ns) (string=? ns "clojure.core"))))))))))
-(define (hc-second x) (seq-first (jolt-seq (seq-more (jolt-seq x)))))
+(define (hc-second x) (seq-first (seq-step (jolt-seq x))))
 
 ;; compile path: resolve against the compile ns, via the shared resolver
 ;; (reader.ss jsq-resolve-symbol). Same resolution the data path uses, so a

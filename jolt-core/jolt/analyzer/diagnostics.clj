@@ -5,7 +5,7 @@
   unresolved-symbol report, and the wrapper that turns any throw out of analysis
   into a positioned diagnostic. No analysis of its own — jolt.analyzer and its
   helper namespaces raise through it."
-  (:require [jolt.host :refer [form-position compile-ns resolvable-names]]))
+  (:require [jolt.host :refer [form-position form-sym-name form-sym-ns compile-ns resolvable-names]]))
 
 ;; The innermost list form currently being analyzed that carries reader position
 ;; metadata — what a diagnostic raised anywhere below it should name. Without it
@@ -322,3 +322,22 @@
                      (diagnostic-data :analyze/internal-failure pos
                                       (when (map? orig) orig) e)
                      (when (instance? Throwable e) e)))))
+
+;; A ^:private var of another namespace cannot be referenced at all, as on the
+;; JVM (jolt#1095): resolve-global tags one :private, and this throws the
+;; reference's IllegalStateException wording. A call head or macro gets
+;; Compiler.isInline / isMacro's "var: #'a/hidden is not public"; a value gets
+;; resolveIn's, which prints the symbol as written. (var a/hidden) is exempt —
+;; analyze-special's "var" arm never calls this — so @#'a/hidden still works.
+(defn deny-private
+  "Throw the JVM's privacy error when resolved var R is private to another
+  namespace; FORM and HEAD? pick the spelling the message names."
+  [form r head?]
+  (when (:private r)
+    (analysis-error :analyze/private-var
+                    (str "var: "
+                         (if head?
+                           (str "#'" (:ns r) "/" (:name r))
+                           (str (if-let [ns (form-sym-ns form)] (str ns "/") "") (form-sym-name form)))
+                         " is not public")
+                    {:jolt.error/symbol (str (:ns r) "/" (:name r))})))
