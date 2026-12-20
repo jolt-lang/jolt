@@ -850,9 +850,16 @@
     (if first-m
         (jolt-seq (step x first-m (self-seq-method x "next") (self-seq-method x "more")))
         (jrec-abstract-method-error x "first"))))
+;; What seq answers is already the seq: RT.seq returns Seqable.seq()'s ISeq as it
+;; is and does not ask it for its seq in turn. So an answer that is itself a
+;; deftype or reify seq walks the same way, even when it is a fresh object and
+;; not x: a type whose seq hands back a new view of itself on every call (sci's
+;; managed lazy seqs do) asked forever through jolt-seq.
 (define (self-seq-arm x)
   (let ((r (jolt-invoke (self-seq-method x "seq") x)))
-    (if (eq? r x) (jrec-iseq->cseq x) (jolt-seq r))))
+    (cond ((eq? r x) (jrec-iseq->cseq x))
+          ((self-seq-method r "first") (jrec-iseq->cseq r))
+          (else (jolt-seq r)))))
 (register-seq-arm! (lambda (x) (jrec-cl x "seq")) self-seq-arm)
 
 (register-conj-arm! (lambda (coll) (jrec-cl coll "cons"))

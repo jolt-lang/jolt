@@ -1532,6 +1532,9 @@
   ;; deftype with only hasNext/next answers false there even though jolt's seq
   ;; can walk it (a superset the predicate does not advertise).
   {:suite "seqable" :expr "(do (deftype SqD [] java.util.Iterator (hasNext [_] false) (next [_] nil)) [(seqable? (->SqD)) (seq (->SqD))])" :expected "[false nil]"}
+  ;; seq of a deftype or reify whose seq answers a fresh seq of its own kind.
+  {:suite "seq", :label "seq returns a deftype seq's answer as RT.seq does, even when it is a fresh object", :expr "(do (deftype FreshSq [xs n] clojure.lang.ISeq (seq [_] (swap! n inc) (when (seq xs) (FreshSq. xs n))) (first [_] (first xs)) (next [_] (when-let [r (next xs)] (FreshSq. r n))) (more [_] (if-let [r (next xs)] (FreshSq. r n) ())) (cons [this o] (clojure.lang.Cons. o this))) (let [n (atom 0) s (seq (FreshSq. [1 2 3] n))] [(first s) @n (vec (FreshSq. [1 2 3] (atom 0))) (seq (FreshSq. [] (atom 0)))]))", :expected "[1 1 [1 2 3] nil]"}
+  {:suite "seq", :label "seq of a reify whose seq answers a fresh reify seq", :expr "(letfn [(mk [xs] (reify clojure.lang.ISeq (seq [_] (when (seq xs) (mk xs))) (first [_] (first xs)) (next [_] (when-let [r (next xs)] (mk r))) (more [_] (if-let [r (next xs)] (mk r) ())) (cons [this o] (clojure.lang.Cons. o this))))] [(vec (mk [4 5])) (first (seq (mk [6]))) (seq (mk []))])", :expected "[[4 5] 6 nil]"}
   {:suite "reader-features" :expr "(pr-str (clojure.core/__reader-features))" :expected "\"(\\\"jolt\\\" \\\"clj\\\" \\\"default\\\")\""}
   ;; jolt.reader — the # dispatch table is open for punctuation. #$ is jolt's own
   ;; reader macro (clojure.core.strint's ~{}/~() grammar over a string literal),
