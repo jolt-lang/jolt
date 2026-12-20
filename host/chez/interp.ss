@@ -1672,9 +1672,16 @@
   (jolt-with-mutex t0-tierup-mu
     (jolt-with-mutex t0-live-mu
       (jolt-with-mutex rdr-side-mu
-        (t0-pack* x fbox size)))))
+        (t0-pack* x fbox size (make-eq-hashtable))))))
 
-(define (t0-pack* x fbox size)
+;; OPEN holds the macro calls whose expansion is being packed. An expansion can
+;; hold its own call form: (defmacro m ([x] (with-meta (list `m x nil) (meta
+;; &form))) ([x y] `(fail ~&form))) expands (m 1 nil) to (fail (m 1 nil)) with
+;; that very &form inside, which lazytest's expect does, and a call reached
+;; again from its own expansion is packed without one, or the walk never ends.
+;; The tier-up then runs that macro rather than replaying it, as it does for any
+;; call the log did not keep.
+(define (t0-pack* x fbox size open)
   (let ((memo (let ((b (t0-pack-memo)))
                 (and b (or (unbox b) (let ((h (make-eq-hashtable))) (set-box! b h) h))))))
     (define (node tag meta items)
@@ -1696,21 +1703,25 @@
        ;; a macro call keeps its expansion (hc-expansion-log), packed ahead of
        ;; its items, for the tier-up to replay instead of running the macro
        (let* ((log (hc-expansion-log))
-              (ex (and log (hashtable-ref log x #f)))
-              (items (map (lambda (e) (t0-pack* e fbox size)) (seq->list x))))
+              (ex (and log (not (hashtable-contains? open x)) (hashtable-ref log x #f)))
+              (items (map (lambda (e) (t0-pack* e fbox size open)) (seq->list x))))
          (if ex
-             (node (fx+ 32 (marks x)) (jolt-meta x) (cons (t0-pack* (car ex) fbox size) items))
+             (let ((pex (begin (hashtable-set! open x #t)
+                               (let ((p (t0-pack* (car ex) fbox size open)))
+                                 (hashtable-delete! open x)
+                                 p))))
+               (node (fx+ 32 (marks x)) (jolt-meta x) (cons pex items)))
              (node (marks x) (jolt-meta x) items))))
       ((pvec? x)
        (node (fx+ 1 (marks x)) (jolt-meta x)
              (let loop ((i (fx- (pvec-count x) 1)) (acc '()))
-               (if (fx<? i 0) acc (loop (fx- i 1) (cons (t0-pack* (pvec-nth-d x i jolt-nil) fbox size) acc))))))
+               (if (fx<? i 0) acc (loop (fx- i 1) (cons (t0-pack* (pvec-nth-d x i jolt-nil) fbox size open) acc))))))
       ((pmap? x)
        (let ((order (hashtable-ref rdr-map-order x #f)))
          (node (fx+ (if order 18 2) (marks x)) (jolt-meta x)
-               (map (lambda (e) (t0-pack* e fbox size))
+               (map (lambda (e) (t0-pack* e fbox size open))
                     (or order (reverse (pmap-fold-fwd x (lambda (k v acc) (cons* v k acc)) '())))))))
-      ((pset? x) (node 3 (jolt-meta x) (map (lambda (e) (t0-pack* e fbox size)) (seq->list x))))
+      ((pset? x) (node 3 (jolt-meta x) (map (lambda (e) (t0-pack* e fbox size open)) (seq->list x))))
       ((symbol-t? x) (t0-pk-sym/locked x))
       ((or (vector? x) (t0-pk-leaf? x)) (make-t0-pk-leaf x))
       (else x))))

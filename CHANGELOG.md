@@ -52,6 +52,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A fn whose body calls lazytest's `expect` with one argument no longer runs
+  out of memory as it loads** (a regression in 0.8.35). `(expect x)` expands to
+  `(expect x nil)`, which hands its own `&form` on, so the expansion holds the
+  call it came from, and keeping a fn's expansions for its tier-up followed
+  that cycle without end.
+
 - **A deftype or reify that implements `ISeq` stays itself through `seq`, `rest`
   and `next`.** Its own `first`/`next`/`more` drive every walk, so a type whose
   `seq` answers a fresh view of itself no longer hangs (#2385, #2392).

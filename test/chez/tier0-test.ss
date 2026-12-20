@@ -2378,6 +2378,17 @@
             (ev "(defn tu-ddf [] (tu-dd 6))")
             (ev "(dotimes [i 200] (tu-ddf))")
             (ok "tier-up: nested doseq expansions stay shared" (eqv? (ev "@tu-dc") 12800))
+            ;; an expansion that holds its own call form, as lazytest's expect
+            ;; does ((expect x) is (expect x nil), which hands its &form on):
+            ;; packing the site followed it around that cycle until it ran out
+            ;; of memory
+            (ev "(defmacro tu-cyf [form] (count form))")
+            (ev "(defmacro tu-cy ([x] (with-meta (list `tu-cy x nil) (meta &form))) ([x y] `(+ ~x (tu-cyf ~&form))))")
+            (ev "(def tu-cyfn (fn [] (tu-cy 1)))")
+            (ev "(defn tu-cyd [] (tu-cy 2))")
+            (ev "(dotimes [i 200] (tu-cyfn) (tu-cyd))")
+            (ok "tier-up: an expansion holding its own call form"
+                (eq? (ev "(= [4 5] [(tu-cyfn) (tu-cyd)])") #t))
             ;; the constants Tier-0 built are the compiled code's too
             (ev "(defn tu-lq [] '(1 2 3))")
             (ev "(defn tu-lv [] [1 2 3])")
