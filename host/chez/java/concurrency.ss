@@ -1898,6 +1898,19 @@
 (def-var! "jolt.host" "monitor-enter" jolt-monitor-enter)
 (def-var! "jolt.host" "monitor-exit" jolt-monitor-exit)
 
+;; Thread/holdsLock: does the CURRENT thread hold obj's monitor, the one `locking`,
+;; monitor-enter and a synchronized method take? An object that was never locked
+;; has no monitor in the table and is held by no one, so the question allocates
+;; none. Strict ownership, as ReentrantLock's isHeldByCurrentThread
+;; (monitor-held-by-self?). A null obj is the JDK's NullPointerException.
+(define (jolt-thread-holds-lock obj)
+  (when (jolt-nil? obj) (throw-jvm 'NullPointerException jolt-nil))
+  (let ((m (jolt-with-mutex monitor-table-lock (hashtable-ref monitor-table obj #f))))
+    (and m (monitor-held-by-self? m))))
+(let ((statics (list (cons "holdsLock" jolt-thread-holds-lock))))
+  (register-class-statics! "Thread" statics)
+  (register-class-statics! "java.lang.Thread" statics))
+
 ;; --- Object.wait / .notify / .notifyAll -------------------------------------
 ;; The condition-variable half of the object monitor. `locking` is the exclusion
 ;; half and was already here; this is the part that lets a holder GIVE THE MONITOR
