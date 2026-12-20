@@ -203,20 +203,20 @@
 
 ;; forced tail of a seq whose own tail was not yet realized (jolt-rest)
 (define lz-rest
-  (register-lazy-src! 'rest (lambda (s _b) (jolt-seq (seq-more s)))))
+  (register-lazy-src! 'rest (lambda (s _b) (seq-step s))))
 (define lz-map-more
   (register-lazy-src! 'map-more
-    (lambda (f s) (map-seq f (jolt-seq (seq-more s))))))
+    (lambda (f s) (map-seq f (seq-step s)))))
 (define lz-mapN-more
   (register-lazy-src! 'mapN-more
     (lambda (f seqs)
-      (map-seq* f (map (lambda (s) (jolt-seq (seq-more s))) seqs)))))
+      (map-seq* f (map (lambda (s) (seq-step s)) seqs)))))
 (define lz-filter-more
   (register-lazy-src! 'filter-more
-    (lambda (pred s) (filter-seq pred (jolt-seq (seq-more s)) #t))))
+    (lambda (pred s) (filter-seq pred (seq-step s) #t))))
 (define lz-remove-more
   (register-lazy-src! 'remove-more
-    (lambda (pred s) (filter-seq pred (jolt-seq (seq-more s)) #f))))
+    (lambda (pred s) (filter-seq pred (seq-step s) #f))))
 (define lz-str-seq
   (register-lazy-src! 'str-seq (lambda (s i) (str->seq s (fx+ i 1)))))
 (define lz-range-from
@@ -274,7 +274,7 @@
     ((fx=? n 1) (cseq-lazy (seq-first s) (make-lazy-src lz-empty #f #f)))
     (else (cseq-lazy (seq-first s) (make-lazy-src lz-take-walk (fx- n 1) s)))))
 (define lz-take-walk
-  (register-lazy-src! 'take-walk (lambda (n s) (take-walk n (jolt-seq (seq-more s))))))
+  (register-lazy-src! 'take-walk (lambda (n s) (take-walk n (seq-step s)))))
 ;; How many elements a take/drop count steps over. clojure.core counts down with
 ;; (dec n) while (pos? n), so a positive count is ceil(n) steps whatever its type:
 ;; (take 1.5 xs) is two elements, (take 1/2 xs) one. Answers a fixnum, or 'all for
@@ -394,7 +394,8 @@
              (if (array-cells-kind? (cseq-kind s))
                  (array-cells-read (cseq-head s) (cseqn-cnt s))
                  (cseq-head s))))))
-(define (seq-first s) (cseq-first s))
+(define (seq-first s)
+  (if (cseq? s) (cseq-first s) (self-iseq-first s)))
 ;; --- forcing once, without a mutex per cell -----------------------------------
 ;; Reading a cell needs no lock (seq-tail-realized?, above). What still needs
 ;; exclusion is running a tail thunk exactly once when two forcers (threads, or
@@ -516,11 +517,23 @@
   ;; jolt-next, the reduce loops), and it stops being inlined the moment the whole
   ;; pending test is spelled out here -- adding one type to that test made apply
   ;; over a range 1.10x slower. A realized cell, the answer on every step but the
-  ;; first, is the one check; the rest is out of line.
-  (let ((t (cseq-tail s)))
-    (if (cseq? t) t (seq-more-other s t))))
+  ;; first, is the one check; the rest is out of line. A self ISeq deftype/reify
+  ;; advances through its own next/more (records-coll.ss, resolved at call time).
+  (if (cseq? s)
+      (let ((t (cseq-tail s)))
+        (if (cseq? t) t (seq-more-other s t)))
+      (self-iseq-next s)))
 (define (seq-more-other s t)
   (if (seq-tail-pending? t) (seq-more-force s t) t))
+;; Advance one seq step for the internal walks: the tail as a seq/nil, without
+;; re-asking a self ISeq deftype/reify for its seq (it is already an ISeq; RT.seq
+;; would call its seq method again, as #2385/#2392 showed).
+(define (seq-step s)
+  (let ((m (seq-more s)))
+    (cond ((cseq? m) m)
+          ((jolt-nil? m) m)
+          ((self-iseq? m) m)
+          (else (jolt-seq m)))))
 ;; The tail is a thunk, a descriptor, or #f. A cvec cell (#f) has no thunk: its
 ;; tail follows from its own fields, so it is COMPUTED rather than run, and needs
 ;; no exclusion -- two threads racing here build two equal cells and the later
@@ -698,7 +711,7 @@
 ;; its remaining run v[ci..count) by index, as reduce1 folds a chunk on the JVM,
 ;; rather than one fresh seq cell per element; an unbounded seq is never one.
 (define (fold-rest-seq op2 acc s)
-  (let loop ((acc acc) (s (jolt-seq s)))
+  (let loop ((acc acc) (s (if (self-iseq? s) s (jolt-seq s))))
     (cond
       ((jolt-nil? s) acc)
       ((and (cseqv? s) (cseqv-cvec s))
@@ -708,10 +721,10 @@
                (run (fx+ i 1) (op2 acc (pvec-nth-in-range v i)))
                (let ((cr (cseqv-crest s)))
                  (if cr (loop acc (jolt-seq cr)) acc))))))
-      (else (loop (op2 acc (seq-first s)) (jolt-seq (seq-more s)))))))
+      (else (loop (op2 acc (seq-first s)) (seq-step s))))))
 ;; Is this seq's tail empty? One element of lookahead, so it is safe on an
 ;; unbounded seq — used only to tell the 1-argument arities apart.
-(define (rest-seq-empty? s) (jolt-nil? (jolt-seq (seq-more s))))
+(define (rest-seq-empty? s) (jolt-nil? (seq-step s)))
 (define (vec->seq v i)                 ; chunked index seq over a persistent vector
   (vec->seq/k v i sk-chunked-seq))
 ;; …as some other flavor that is nonetheless vector-backed (a sorted coll's seq,
@@ -983,7 +996,7 @@
                  (if (fx>=? i i0)
                      (copy (fx- i 1) (cons (pvec-nth-in-range v i) tail))
                      (if (null? acc) tail (append (reverse acc) tail))))))))
-      (else (loop (jolt-seq (seq-more s)) (cons (seq-first s) acc))))))
+      (else (loop (seq-step s) (cons (seq-first s) acc))))))
 
 ;; ============================================================================
 ;; the seq leaf ops the emitter lowers core fns to
@@ -1008,6 +1021,7 @@
     ((cseq? x) (cseq-first x))
     ((pvec? x) (if (fx>? (pvec-cnt x) 0) (pvec-nth-in-range x 0) jolt-nil))
     ((jolt-nil? x) jolt-nil)
+    ((self-iseq? x) (self-iseq-first x))
     (else (let loop ((as jolt-first-arms))
             (cond ((null? as) (let ((s (jolt-seq x))) (if (jolt-nil? s) jolt-nil (seq-first s))))
                   (((caar as) x) ((cdar as) x))
@@ -1020,6 +1034,8 @@
 ;; realized one element at a time. next = (seq (rest s)) still realizes one.
 ;; jolt-make-lazy-seq (lazy-bridge.ss) resolves at call time.
 (define (jolt-rest x)
+  (if (self-iseq? x)
+      (self-iseq-rest x)
   (let ((s (jolt-seq x)))
     (cond
       ;; the empty list's more() is the list itself, so its meta stays
@@ -1050,15 +1066,16 @@
       ;; result (which may be jolt-empty-list, e.g. map's tail) back to cseq | nil,
       ;; the contract force-lazyseq relies on — else (seq (rest s)) of an empty
       ;; tail yields a truthy empty-list and walkers (distinct, dedupe) overrun.
-      (else (jolt-make-lazy-src lz-rest s #f)))))
+      (else (jolt-make-lazy-src lz-rest s #f))))))
 (define (jolt-next x)                  ; nil when the rest is empty
   ;; next = (seq (rest x)): the rest must be RE-SEQ'd so an empty tail collapses to
   ;; nil. seq-more on a lazy seq (e.g. map's) forces to jolt-empty-list, which is
   ;; truthy — returning it raw made (next 1-elem-lazy-seq) non-nil, so butlast and
   ;; other (if (next s) ...) loops over a lazy seq ran one step too far.
   ;; A vector's first cell would be allocated only to force and discard it.
-  (if (pvec? x) (vec->seq x 1)
-      (let ((s (jolt-seq x))) (if (jolt-nil? s) jolt-nil (jolt-seq (seq-more s))))))
+  (cond ((self-iseq? x) (self-iseq-next x))
+        ((pvec? x) (vec->seq x 1))
+        (else (let ((s (jolt-seq x))) (if (jolt-nil? s) jolt-nil (seq-step s))))))
 ;; EVERY cell of a list is a list cell, not just its head. PersistentList._rest is
 ;; itself a PersistentList on the JVM, so (rest '(1 2)) is a PersistentList and
 ;; (list? (rest '(1 2))) is true there; marking only the head made both answers
@@ -1104,7 +1121,7 @@
   (let loop ((s (jolt-seq coll)) (acc jolt-empty-list))
     (if (jolt-nil? s)
         acc
-        (loop (jolt-seq (seq-more s))
+        (loop (seq-step s)
               (if (empty-list-t? acc)
                   (make-cseqn (seq-first s) jolt-nil sk-list jolt-nil 1)
                   (make-cseqn (seq-first s) acc sk-list jolt-nil (fx+ (cseqn-cnt acc) 1)))))))
@@ -1118,14 +1135,14 @@
        (if (fx>? n (cseqv-ci coll)) (pvec-nth-in-range v (fx- n 1)) jolt-nil)))
     (else
      (let loop ((s (jolt-seq coll)) (last jolt-nil))
-       (if (jolt-nil? s) last (loop (jolt-seq (seq-more s)) (seq-first s)))))))
+       (if (jolt-nil? s) last (loop (seq-step s) (seq-first s)))))))
 ;; nth over a seq (walks; forces lazily). default? selects the 3-arg behavior.
 (define (seq-nth coll i default? d)
   (if (fx<? i 0) (if default? d (jolt-throw (jolt-host-throwable "java.lang.IndexOutOfBoundsException" jolt-nil)))
       (let loop ((s (jolt-seq coll)) (i i))
         (cond ((jolt-nil? s) (if default? d (jolt-throw (jolt-host-throwable "java.lang.IndexOutOfBoundsException" jolt-nil))))
               ((fx=? i 0) (seq-first s))
-              (else (loop (jolt-seq (seq-more s)) (fx- i 1)))))))
+              (else (loop (seq-step s) (fx- i 1)))))))
 
 ;; --- checked arithmetic: JVM Numbers.ops-style category dispatch -------------
 ;; Every arithmetic/comparison site (the inlined jolt-n* macros in call position,
@@ -1509,7 +1526,7 @@
             ;; comparing stops walking — and one that never does still runs flat.
             (let loop ((a x) (s (jolt-seq bs)))
               (cond ((jolt-nil? s) #t)
-                    ((op2 a (seq-first s)) (loop (seq-first s) (jolt-seq (seq-more s))))
+                    ((op2 a (seq-first s)) (loop (seq-first s) (seq-step s)))
                     (else #f)))
             (let loop ((a x) (rest xs))
               (cond ((null? rest) #t)
@@ -2350,7 +2367,7 @@
                ((eq? keep (tp (seq-first s)))
                 (cseq-lazy (seq-first s)
                            (make-lazy-src (if keep lz-filter-more lz-remove-more) pred s)))
-               (else (walk (jolt-seq (seq-more s))))))))))
+               (else (walk (seq-step s)))))))))
 ;; filter/remove are fully lazy (LazySeq): defer the predicate and the source seq
 ;; until forced, like Clojure. (lazy-seq* = a 0-arg lazy node coercing to cseq|nil.)
 (define lz-filter
@@ -2438,7 +2455,7 @@
                      ((cseq-crest s) (rec acc2 (jolt-seq (cseq-crest s))))
                      (else acc2))))
             ;; an array's seq reduces the rest of its array in place (seq-first above)
-            ((array-cells-kind? (cseq-kind s))
+            ((and (cseq? s) (array-cells-kind? (cseq-kind s)))
              (array-cells-reduce f acc (cseq-head s) (cseqn-cnt s)))
             ;; Step first, and realize the rest only once the step is known not to
             ;; have stopped the reduction: the JVM's internal-reduce calls f, checks
@@ -2446,10 +2463,11 @@
             ;; further than the element f stopped on (or threw on). As rec's argument
             ;; the rest was realized before f even ran.
             (else
-             (let ((acc2 (if direct? (jolt-site-kept (f acc (cseq-head s))) (jolt-invoke2 f acc (cseq-head s)))))
-               (if (jolt-reduced? acc2)
-                   (jolt-reduced-val acc2)
-                   (rec acc2 (jolt-seq (seq-more s)))))))))))
+             (let ((x (if (cseq? s) (cseq-head s) (seq-first s))))
+               (let ((acc2 (if direct? (jolt-site-kept (f acc x)) (jolt-invoke2 f acc x))))
+                 (if (jolt-reduced? acc2)
+                     (jolt-reduced-val acc2)
+                     (rec acc2 (seq-step s)))))))))))
 ;; A host collection that hands its elements out as a list (the java.util views,
 ;; jutil-views.ss) reduces over that list directly rather than through a seq of
 ;; it, as a Java Iterable reduces over its iterator. #f until a host sets it.
@@ -2502,7 +2520,7 @@
         => (lambda (xs) (if (null? xs) (jolt-invoke f) (reduce-list f (car xs) (cdr xs)))))
        (else (let ((s (jolt-seq coll)))
                (if (jolt-nil? s) (jolt-invoke f)          ; (reduce f []) -> (f)
-                   (reduce-seq f (seq-first s) (jolt-seq (seq-more s))))))))
+                   (reduce-seq f (seq-first s) (seq-step s)))))))
     ((f init coll)
      ;; IReduceInit: a deftype/record OR reify with its own `reduce` method drives
      ;; the reduction, e.g. (reduce f init (reify clojure.lang.IReduceInit
@@ -2612,7 +2630,7 @@
         (let loop ((ks (jolt-seq ks)) (vs (jolt-seq vs)))
           (unless (or (jolt-nil? ks) (jolt-nil? vs))
             (tmap-put! t (seq-first ks) (seq-first vs))
-            (loop (jolt-seq (seq-more ks)) (jolt-seq (seq-more vs))))))
+            (loop (seq-step ks) (seq-step vs)))))
     (jolt-persistent! t)))
 
 ;; reduce-kv — the JVM's IKVReduce. A map folds its entries in place (no entry
@@ -2693,7 +2711,7 @@
           acc
           (let* ((e (seq-first s))
                  (r (step acc (jolt-nth e 0) (jolt-nth e 1))))
-            (if (jolt-reduced? r) (jolt-reduced-val r) (walk-entries (jolt-seq (seq-more s)) r)))))
+            (if (jolt-reduced? r) (jolt-reduced-val r) (walk-entries (seq-step s) r)))))
     (cond
       ((jolt-nil? coll) init)
       ((pmap? coll) (if (pmap-array? coll) (walk-entries (jolt-seq coll) init) (jolt-reduced-val init)))
@@ -2912,22 +2930,22 @@
                     ((fx=? n left) (loop 0 (jolt-seq cr)))       ; nil there is ()
                     ((range-skip cr (fx- n left)))
                     (else (loop (fx- n left) (jolt-seq cr)))))))
-      ((fx=? (cseq-kind s) sk-repeat)
-       (or (repeat-skip s n) (loop (fx- n 1) (jolt-seq (seq-more s)))))
-      ((fx=? (cseq-kind s) sk-string-seq)
+      ((and (cseq? s) (fx=? (cseq-kind s) sk-repeat))
+       (or (repeat-skip s n) (loop (fx- n 1) (seq-step s))))
+      ((and (cseq? s) (fx=? (cseq-kind s) sk-string-seq))
        (let ((t (cseq-tail s)))
          (if (and (lazy-src? t) (eq? (lazy-src-fn t) lz-str-seq))
              (let ((str (lazy-src-a t)) (i (lazy-src-b t)))
                (if (fx>=? n (fx- (string-length str) i))
                    jolt-empty-list
                    (str->seq str (fx+ i n))))
-             (loop (fx- n 1) (jolt-seq (seq-more s))))))
-      ((fx=? (cseq-kind s) sk-iterate)
+             (loop (fx- n 1) (seq-step s)))))
+      ((and (cseq? s) (fx=? (cseq-kind s) sk-iterate))
        (let ((t (cseq-tail s)))
          (if (and (lazy-src? t) (eq? (lazy-src-fn t) lz-range-from))
              (range-from (+ (cseq-head s) n))
-             (loop (fx- n 1) (jolt-seq (seq-more s))))))
-      (else (loop (fx- n 1) (jolt-seq (seq-more s)))))))
+             (loop (fx- n 1) (seq-step s)))))
+      (else (loop (fx- n 1) (seq-step s))))))
 ;; The seq N (>0) elements into the bounded range whose next block CR has not been
 ;; generated, or #f when it is not one or its values are not exact. Blocks are
 ;; seq-chunk-size long from where the range started, so the target's block starts
@@ -2953,7 +2971,7 @@
 (define (drop-walk-count c s)
   (if (eq? c 'all)
       (let loop ((s s))
-        (if (jolt-nil? s) jolt-empty-list (loop (jolt-seq (seq-more s)))))
+        (if (jolt-nil? s) jolt-empty-list (loop (seq-step s))))
       (drop-walk c s)))
 ;; A Repeat cell N elements on, without walking: an unbounded repeat is the same
 ;; seq at every position, and a bounded one just has fewer left. #f when the
@@ -3085,7 +3103,7 @@
       (cseq-lazy (seq-first a) (make-lazy-src lz-concat2 a brest))))
 (define lz-concat2
   (register-lazy-src! 'concat2
-    (lambda (a brest) (concat2 (jolt-seq (seq-more a)) brest))))
+    (lambda (a brest) (concat2 (seq-step a) brest))))
 (define lz-concat
   (register-lazy-src! 'concat
     (lambda (colls _b)
@@ -3126,7 +3144,7 @@
   (if (jolt-nil? s)
       jolt-empty-list
       (let ((cur (jolt-seq (seq-first s)))
-            (more (jolt-seq (seq-more s))))
+            (more (seq-step s)))
         (if (jolt-nil? more)
             (if (jolt-nil? cur) jolt-empty-list cur)   ; last: share it
             (lazy-concat-inner cur more)))))
@@ -3137,7 +3155,7 @@
 (define lz-concat-more
   (register-lazy-src! 'concat-more
     (lambda (cur more)
-      (let ((nx (jolt-seq (seq-more cur))))
+      (let ((nx (seq-step cur)))
         (if (jolt-nil? nx)
             (lazy-concat-outer more)                   ; boundary
             (lazy-concat-inner nx more))))))
@@ -3147,10 +3165,10 @@
 ;; above.
 (register-lazy-src! 'concat-inner
   (lambda (cur s)
-    (let ((nx (jolt-seq (seq-more cur))))
+    (let ((nx (seq-step cur)))
       (if (jolt-nil? nx)
-          (lazy-concat-outer (jolt-seq (seq-more s)))
-          (lazy-concat-inner nx (jolt-seq (seq-more s)))))))
+          (lazy-concat-outer (seq-step s))
+          (lazy-concat-inner nx (seq-step s))))))
 (define (lazy-concat-seq ss) (lazy-concat-outer (jolt-seq ss)))
 
 ;; (apply f a b ... coll): spread the trailing seqable into the call.
@@ -3181,7 +3199,7 @@
   (let loop ((i 0) (s (jolt-seq s)) (acc '()))
     (cond ((fx=? i n) (cons (reverse acc) s))
           ((jolt-nil? s) #f)
-          (else (loop (fx+ i 1) (jolt-seq (seq-more s)) (cons (seq-first s) acc))))))
+          (else (loop (fx+ i 1) (seq-step s) (cons (seq-first s) acc))))))
 ;; clojure.lang.IFn.applyTo on a deftype/defrecord/reify that DECLARES it: the
 ;; JVM's apply is (.applyTo f (seq args)) for every IFn that is not an AFn, which
 ;; is the only way such a type can be called with more arguments than it has an
@@ -3240,7 +3258,7 @@
                                  (fold-right cseq-realized (jolt-seq tail) fixed)))))
          (if (and p (not (jolt-nil? (cdr p))))
              (begin
-               (jolt-seq (seq-more (cdr p)))
+               (seq-step (cdr p))
                (apply f (append (car p) (list (make-lazy-rest (cdr p))))))
              (apply-proc-eager f fixed tail))))
       ((procedure? f) (apply-proc-eager f fixed tail))
@@ -3281,7 +3299,7 @@
         (if (jolt-nil? s)
             (jolt-assoc3 m jolt-nil v)
             (let walk ((m m) (s s))
-              (let ((k (seq-first s)) (nx (jolt-seq (seq-more s))))
+              (let ((k (seq-first s)) (nx (seq-step s)))
                 (if (jolt-nil? nx)
                     (jolt-assoc3 m k v)
                     (pmap-update-step m k ov (walk ov nx)))))))))
@@ -3359,7 +3377,7 @@
                (if (jolt-nil? s)
                    (jolt-assoc3 m jolt-nil (jolt-invoke1 f (jolt-get m jolt-nil jolt-nil)))
                    (let walk ((m m) (s s))
-                     (let ((k (seq-first s)) (nx (jolt-seq (seq-more s))))
+                     (let ((k (seq-first s)) (nx (seq-step s)))
                        (if (jolt-nil? nx)
                            (jolt-assoc3 m k (jolt-invoke1 f (jolt-get m k jolt-nil)))
                            (jolt-assoc3 m k (walk (jolt-get m k jolt-nil) nx))))))))))
@@ -3371,7 +3389,7 @@
                (if (jolt-nil? s)
                    (jolt-assoc3 m jolt-nil (jolt-invoke2 f (jolt-get m jolt-nil jolt-nil) a))
                    (let walk ((m m) (s s))
-                     (let ((k (seq-first s)) (nx (jolt-seq (seq-more s))))
+                     (let ((k (seq-first s)) (nx (seq-step s)))
                        (if (jolt-nil? nx)
                            (jolt-assoc3 m k (jolt-invoke2 f (jolt-get m k jolt-nil) a))
                            (jolt-assoc3 m k (walk (jolt-get m k jolt-nil) nx))))))))))
@@ -3383,7 +3401,7 @@
                (if (jolt-nil? s)
                    (jolt-assoc3 m jolt-nil (jolt-invoke3 f (jolt-get m jolt-nil jolt-nil) a b))
                    (let walk ((m m) (s s))
-                     (let ((k (seq-first s)) (nx (jolt-seq (seq-more s))))
+                     (let ((k (seq-first s)) (nx (seq-step s)))
                        (if (jolt-nil? nx)
                            (jolt-assoc3 m k (jolt-invoke3 f (jolt-get m k jolt-nil) a b))
                            (jolt-assoc3 m k (walk (jolt-get m k jolt-nil) nx))))))))))
@@ -3395,7 +3413,7 @@
                (if (jolt-nil? s)
                    (jolt-assoc3 m jolt-nil (jolt-invoke4 f (jolt-get m jolt-nil jolt-nil) a b c))
                    (let walk ((m m) (s s))
-                     (let ((k (seq-first s)) (nx (jolt-seq (seq-more s))))
+                     (let ((k (seq-first s)) (nx (seq-step s)))
                        (if (jolt-nil? nx)
                            (jolt-assoc3 m k (jolt-invoke4 f (jolt-get m k jolt-nil) a b c))
                            (jolt-assoc3 m k (walk (jolt-get m k jolt-nil) nx))))))))))
@@ -3408,7 +3426,7 @@
                (if (jolt-nil? s)
                    (jolt-assoc3 m jolt-nil (jolt-apply f (jolt-get m jolt-nil jolt-nil) a b c args))
                    (let walk ((m m) (s s))
-                     (let ((k (seq-first s)) (nx (jolt-seq (seq-more s))))
+                     (let ((k (seq-first s)) (nx (seq-step s)))
                        (if (jolt-nil? nx)
                            (jolt-assoc3 m k (jolt-apply f (jolt-get m k jolt-nil) a b c args))
                            (jolt-assoc3 m k (walk (jolt-get m k jolt-nil) nx)))))))))))))
@@ -3474,7 +3492,7 @@
         (list->cseq/k (reverse acc) kind)
         (let ((e (seq-first s)))
           (unless (entry-like? e) (entry-cast-error e))
-          (loop (jolt-seq (seq-more s)) (cons (jolt-nth e idx jolt-nil) acc))))))
+          (loop (seq-step s) (cons (jolt-nth e idx jolt-nil) acc))))))
 (define (jolt-keys m)
   (cond ((jolt-nil? m) jolt-nil)
         ((pmap? m) (pmap-view-seq m 1 sk-key-seq))
@@ -3522,7 +3540,7 @@
     (cond ((and (jolt-nil? sa) (jolt-nil? sb)) #t)
           ((or (jolt-nil? sa) (jolt-nil? sb)) #f)
           ;; jolt=2, not the variadic jolt=: the latter conses a rest list per element.
-          ((jolt=2 (seq-first sa) (seq-first sb)) (loop (jolt-seq (seq-more sa)) (jolt-seq (seq-more sb))))
+          ((jolt=2 (seq-first sa) (seq-first sb)) (loop (seq-step sa) (seq-step sb)))
           (else #f))))
 (define (seq-hash x)
   ;; JVM-compatible ordered-collection hash (Murmur3.hashOrdered via mixCollHash).

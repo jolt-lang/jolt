@@ -1651,7 +1651,7 @@
         (if (jolt-nil? s)
             ""
             (let ((f (seq-first s))
-                  (r (jolt-seq (seq-more s))))
+                  (r (seq-step s)))
               (cond
                 ((jolt-nil? r) (if (string? f) f (jolt-str-piece f)))
                 ((jsurr? f) (str-join-units s sep))
@@ -1664,7 +1664,7 @@
                            (if (jsurr? x)
                                (str-join-units s sep)
                                (let ((sx (jolt-str-piece x)))
-                                 (loop (jolt-seq (seq-more r))
+                                 (loop (seq-step r)
                                        (cons sx rev)
                                        (fx+ cnt 1)
                                        (fx+ total (string-length sx))))))))))))))))
@@ -1682,7 +1682,7 @@
      (if (jolt-nil? s)
          (reverse acc)
          (let ((x (seq-first s))
-               (next (jolt-seq (seq-more s))))
+               (next (seq-step s)))
            (if (or first? (string=? sep ""))
                (loop next #f (cons x acc))
                (loop next #f (cons x (cons sep acc)))))))))

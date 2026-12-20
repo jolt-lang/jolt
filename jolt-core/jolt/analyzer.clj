@@ -1588,6 +1588,24 @@
         p (form-position form)]
     (if p (assoc node :pos p) node)))
 
+;; :inline metadata on a var (alter-meta!/definline/defn attr-map): a direct
+;; call through the var is replaced by the form its inline fn returns for the
+;; argument forms, as the JVM compiler's Compiler.isInline does. Applies in
+;; every compilation mode (it is language semantics, not an optimization pass).
+;; :inline-arities, when present, is an IFn over the argument count (a set or
+;; predicate fn) gating which arities inline.
+(defn- inline-var-node [ctx head items env shadowed]
+  (when (and (form-sym? head) (not shadowed))
+    (let [r (resolve-global ctx head)]
+      (when (= :var (:kind r))
+        (when-let [inline-fn (:inline r)]
+          (let [arities (:inline-arities r)
+                nargs (dec (count items))]
+            (when (or (nil? arities) (arities nargs))
+              (when (form-sym-ns head)
+                (deny-private head r true))
+              (analyze ctx (apply inline-fn (rest items)) env))))))))
+
 (defn- analyze-invoke [ctx head form items env shadowed]
   ;; a call through a var the compile-time hook rewrites (jolt.host/
   ;; *invoke-rewrite*, bound by jolt.loader around a context's
@@ -1598,6 +1616,8 @@
   (if-let [rw (and (form-sym? head) (not shadowed)
                    (invoke-rewrite ctx head form))]
     (analyze ctx rw env)
+    (if-let [inl (inline-var-node ctx head items env shadowed)]
+      inl
     ;; (eval 'FORM) at load time compiles in place (jolt.analyzer.load-eval)
     (if-let [node (when (and (form-sym? head) (not shadowed) (= "eval" (form-sym-name head)) (core-head? ctx head))
                     (le/analyze-in-place #(analyze ctx %1 %2) items env (empty-env)))]
@@ -1614,7 +1634,7 @@
           args (mapv #(analyze ctx % env) (rest items))
           n (static-invoke ctx f args env head)
           p (or (form-position form) (current-form-position))]
-      (if p (assoc n :pos p) n)))))
+      (if p (assoc n :pos p) n))))))
 
 ;; Interop by the head's shape, or nil when it is an ordinary call. Only for a
 ;; head no local shadows.

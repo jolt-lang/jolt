@@ -115,6 +115,8 @@
 
 ;; --- keywords & symbols -----------------------------------------------------
 (define od-kw-arglists (keyword #f "arglists"))
+(define od-kw-inline   (keyword #f "inline"))
+(define od-kw-inline-arities (keyword #f "inline-arities"))
 (define od-kw-doc      (keyword #f "doc"))
 (define od-kw-private  (keyword #f "private"))
 (define od-kw-tag      (keyword #f "tag"))
@@ -2622,6 +2624,22 @@
      "load-time-value")
     (else #f)))
 
+;; :inline metadata on a var: a direct call expands to the form the inline fn
+;; returns for the argument forms (Compiler.isInline parity). Returns
+;; (inline cell expanded) or #f; :inline-arities, when present, is an IFn over
+;; the argument count (a set or predicate fn).
+(define (od-var-inline actx head args)
+  (let ((cell (hc-resolve-cell actx head)))
+    (and cell (var-cell-defined? cell) (not (macro-var? cell))
+         (let ((m (var-cell-meta cell)))
+           (and m (not (jolt-nil? m))
+                (let ((inl (jolt-get m od-kw-inline jolt-nil)))
+                  (and (not (jolt-nil? inl))
+                       (let ((iar (jolt-get m od-kw-inline-arities jolt-nil)))
+                         (and (or (jolt-nil? iar)
+                                  (jolt-truthy? (jolt-invoke iar (->num (length args)))))
+                              (list 'inline cell (apply jolt-invoke inl args)))))))))))
+
 (define (od-compile-list form cctx env next-slot max-box recur-target tail?)
   (let ((items (seq->list form)))
     (if (null? items)
@@ -2826,6 +2844,18 @@
                  (let ((a0 (od-compile (car args) cctx env next-slot max-box #f #f))
                        (a1 (od-compile (cadr args) cctx env next-slot max-box #f #f)))
                    (lambda (frame) (let* ((m (a0 frame)) (d (a1 frame))) (jolt-get m head d))))))
+
+            ;; 7b. Direct call through a var carrying :inline metadata expands
+            ;; to the form its inline fn returns (Compiler.isInline parity).
+            ((and is-sym? (not shadowed?) (od-var-inline actx head args))
+             => (lambda (hit)
+                  (let ((cell (cadr hit)))
+                    (when (and (not (string=? (var-cell-ns cell) (od-cctx-ns cctx)))
+                               (var-private? cell)
+                               (not (and (string=? (var-cell-ns cell) "clojure.core")
+                                         (hashtable-ref hc-native-op-name-table (var-cell-name cell) #f))))
+                      (od-punt! cctx 'private-var))
+                    (od-compile (caddr hit) cctx env next-slot max-box recur-target tail?))))
 
             ;; 8. Direct symbol call (native core op, protocol call, var call, or Class/static)
             ((and is-sym? (not shadowed?))

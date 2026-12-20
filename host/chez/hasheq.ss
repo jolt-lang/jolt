@@ -484,7 +484,7 @@
   (let loop ((xs xs) (n 0) (h 1))
     (if (jolt-nil? xs)
         (mix-coll-hash h n)
-        (loop (jolt-seq (seq-more xs))
+        (loop (seq-step xs)
               (hash-fx+ n 1)
               (i32 (hash-fx+ (hash-fx* 31 h) (jolt-hasheq (seq-first xs))))))))
 
@@ -512,7 +512,7 @@
     (if (jolt-nil? xs)
         (mix-coll-hash h n)
         (let ((e (seq-first xs)))
-          (loop (jolt-seq (seq-more xs))
+          (loop (seq-step xs)
                 (hash-fx+ n 1)
                 ;; add32: APersistentMap.mapHasheq/APersistentSet.setHasheq sum in a
                 ;; Java int (32-bit wrap), matching the native pmap/pset paths — so a

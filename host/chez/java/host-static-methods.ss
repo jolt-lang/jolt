@@ -206,7 +206,7 @@
     (if (jolt-nil? s)
         h
         (let ((e (seq-first s)))
-          (loop (jolt-seq (seq-more s))
+          (loop (seq-step s)
                 (i32 (+ h (bitwise-xor (jolt-java-hashcode (jolt-nth e 0))
                                        (jolt-java-hashcode (jolt-nth e 1))))))))))
 (define ap-map-statics
@@ -318,7 +318,7 @@
         (let loop ((s (jolt-seq x)) (m empty))
           (if (jolt-nil? s) m
               (let ((e (seq-first s)))
-                (loop (jolt-seq (seq-more s)) (assoc m (jolt-nth e 0) (jolt-nth e 1))))))
+                (loop (seq-step s) (assoc m (jolt-nth e 0) (jolt-nth e 1))))))
         (let loop ((xs (if (jolt-nil? x) '() (seq->list (jolt-seq x)))) (m empty))
           (cond ((null? xs) m)
                 ((null? (cdr xs)) (throw-jvm (quote IllegalArgumentException)

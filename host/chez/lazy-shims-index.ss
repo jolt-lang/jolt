@@ -16,14 +16,15 @@
        ("java.util.ArrayDeque$DescendingIterator" "java.util.Iterator")))
     ("host/chez/java/atomic-arrays.ss"
      (deps)
-     (classes "AtomicIntegerArray" "AtomicLongArray" "java.util.concurrent.atomic.AtomicIntegerArray" "java.util.concurrent.atomic.AtomicLongArray")
+     (classes "AtomicIntegerArray" "AtomicLongArray" "AtomicReferenceArray" "java.util.concurrent.atomic.AtomicIntegerArray" "java.util.concurrent.atomic.AtomicLongArray" "java.util.concurrent.atomic.AtomicReferenceArray")
      (statics)
      (methods)
-     (tags "atomic-integer-array" "atomic-long-array")
+     (tags "atomic-integer-array" "atomic-long-array" "atomic-reference-array")
      (vars)
      (supers
        ("java.util.concurrent.atomic.AtomicIntegerArray" "java.io.Serializable")
-       ("java.util.concurrent.atomic.AtomicLongArray" "java.io.Serializable")))
+       ("java.util.concurrent.atomic.AtomicLongArray" "java.io.Serializable")
+       ("java.util.concurrent.atomic.AtomicReferenceArray" "java.io.Serializable")))
     ("host/chez/java/char-names.ss"
      (deps)
      (classes)

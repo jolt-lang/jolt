@@ -852,7 +852,7 @@
   (let loop ((s (jolt-seq ext)) (acc '()))
     (if (jolt-nil? s) (reverse acc)
         (let ((e (seq-first s)))
-          (loop (jolt-seq (seq-more s)) (cons (cons (jolt-nth e 0) (jolt-nth e 1)) acc))))))
+          (loop (seq-step s) (cons (cons (jolt-nth e 0) (jolt-nth e 1)) acc))))))
 
 ;; every entry, fields then extension map, as an (k . v) alist
 (define (jrec-entry-pairs r)

@@ -1515,12 +1515,15 @@
      (~(symbol (str "." (name method-name))) target# ~@args)))
 
 ;; definline — experimental: defines a named fn whose body is the expansion
-;; template applied to the arg symbols, like clojure.core (the :inline meta is
-;; not stored, so calls are never expanded inline — behavior-compatible).
+;; template applied to the arg symbols, like clojure.core, and stores the
+;; template in the var's :inline metadata so direct calls expand through it.
 (defmacro definline
   [name & decl]
   (let [[pre-args [args expr]] (split-with (comp not vector?) decl)]
-    `(defn ~name ~@pre-args ~args ~(apply (eval (list `fn args expr)) args))))
+    `(do
+       (defn ~name ~@pre-args ~args ~(apply (eval (list `fn args expr)) args))
+       (alter-meta! (var ~name) assoc :inline (fn ~name ~args ~expr))
+       (var ~name))))
 
 ;; --- eduction ---------------------------------------------------------------
 ;; Here rather than with transduce (22-coll) because Eduction is a deftype.

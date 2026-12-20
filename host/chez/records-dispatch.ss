@@ -186,7 +186,7 @@
   (if (pvec? obj)
       (jolt-nth obj (fx- (jolt-count obj) 1))
       (let loop ((s (jolt-seq obj)))
-        (let ((n (jolt-seq (seq-more s))))
+        (let ((n (seq-step s)))
           (if (jolt-nil? n) (seq-first s) (loop n))))))
 ;; The java.util mutators an immutable collection refuses, keyed by name AND
 ;; ARITY — because a name on its own is not a method. java.util.List/set is
@@ -671,7 +671,7 @@
                 (let loop ((s (jolt-seq obj)))
                   (and (not (jolt-nil? s))
                        (or (jolt-truthy? (jolt-fi-call (car rest) "test" (seq-first s)))
-                           (loop (jolt-seq (seq-more s)))))))
+                           (loop (seq-step s))))))
            (throw-jvm 'UnsupportedOperationException "")
            #f))
       ((not empty?) (throw-jvm 'UnsupportedOperationException ""))
@@ -1113,14 +1113,14 @@
     (if (jolt-nil? s)
         (list jolt-nil)
         (begin (jolt-fi-call f "accept" (seq-first s))
-               (loop (jolt-seq (seq-more s)))))))
+               (loop (seq-step s))))))
 (define (rd-for-each-entries obj f)
   (let loop ((s (jolt-seq obj)))
     (if (jolt-nil? s)
         (list jolt-nil)
         (let ((e (seq-first s)))
           (jolt-fi-call f "accept" (jolt-nth e 0) (jolt-nth e 1))
-          (loop (jolt-seq (seq-more s)))))))
+          (loop (seq-step s))))))
 ;; Map.forEach(BiConsumer), the overload a call whose receiver the compiler types
 ;; a java.util.Map resolves to (records-interop.ss registers it as that
 ;; signature's entry; the analyzer calls this). The argument is cast first, as
@@ -1363,8 +1363,8 @@
   (let loop ((s (jolt-seq coll)) (i 0) (found #f))
     (cond ((jolt-nil? s) found)
           ((let ((e (seq-first s))) (or (eq? e x) (jolt=2 e x)))
-           (if last? (loop (jolt-seq (seq-more s)) (fx+ i 1) i) i))
-          (else (loop (jolt-seq (seq-more s)) (fx+ i 1) found)))))
+           (if last? (loop (seq-step s) (fx+ i 1) i) i))
+          (else (loop (seq-step s) (fx+ i 1) found)))))
 
 ;; ---- method-dispatch arm registry ------------------------------------------
 ;; A .method call (record-method-dispatch) is resolved by an ordered list of arms

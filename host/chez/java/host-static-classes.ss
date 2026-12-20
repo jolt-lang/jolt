@@ -1437,12 +1437,163 @@
   (hashtable-set! (hm-tbl self) k v)
   (let ((wt (props-writethrough self)))
     (when wt (jolt-with-mutex sys-prop-mu (hashtable-set! wt k (if (string? v) v (jolt-str-render-one v)))))))
+;; --- Properties.load ---------------------------------------------------------
+;; The JDK's .properties line format (Properties.load0 / LineReader / loadConvert):
+;; blank lines and lines whose first non-whitespace char is # or ! are skipped;
+;; a line ending in an odd number of backslashes continues on the next line with
+;; its leading whitespace skipped; the key ends at the first unescaped =, : or
+;; whitespace, then whitespace and one =/: separator are skipped before the value;
+;; \t \n \r \f \uXXXX are unescaped and any other escaped char stands for itself.
+(define (props-ws-char? c)
+  (let ((n (char->integer c))) (or (= n 32) (= n 9) (= n 12))))
+(define (props-hex-value c)
+  (let ((n (char->integer c)))
+    (cond ((and (>= n 48) (<= n 57)) (- n 48))
+          ((and (>= n 65) (<= n 70)) (- n 55))
+          ((and (>= n 97) (<= n 102)) (- n 87))
+          (else -1))))
+(define (props-unescape s)
+  (let ((n (string-length s)))
+    (let loop ((i 0) (out '()))
+      (cond
+        ((fx>=? i n) (jolt-str-units (reverse out)))
+        ((char=? (string-ref s i) #\\)
+         (if (fx>=? (fx+ i 1) n)
+             (loop (fx+ i 1) out)
+             (let ((c (string-ref s (fx+ i 1))))
+               (case c
+                 ((#\t) (loop (fx+ i 2) (cons #\tab out)))
+                 ((#\n) (loop (fx+ i 2) (cons #\newline out)))
+                 ((#\r) (loop (fx+ i 2) (cons #\return out)))
+                 ((#\f) (loop (fx+ i 2) (cons (integer->char 12) out)))
+                 ((#\u)
+                  (when (fx>? (fx+ i 6) n)
+                    (throw-jvm 'IllegalArgumentException "Malformed \\uxxxx encoding."))
+                  (let hex ((k 0) (v 0))
+                    (if (fx=? k 4)
+                        (loop (fx+ i 6) (cons (jolt-code-point->char v) out))
+                        (let ((d (props-hex-value (string-ref s (fx+ i 2 k)))))
+                          (if (< d 0)
+                              (throw-jvm 'IllegalArgumentException "Malformed \\uxxxx encoding.")
+                              (hex (fx+ k 1) (+ (* v 16) d)))))))
+                 (else (loop (fx+ i 2) (cons c out)))))))
+        (else (loop (fx+ i 1) (cons (string-ref s i) out)))))))
+(define (props-process-line self line)
+  (let* ((n (string-length line))
+         (key-end n)
+         (value-start n)
+         (ws-stop? #f))
+    (let scan ((k 0))
+      (cond
+        ((fx>=? k n) (set! key-end n) (set! value-start n))
+        ((char=? (string-ref line k) #\\)
+         (let ((k2 (fx+ k 1)))
+           (if (fx>=? k2 n)
+               (begin (set! key-end k2) (set! value-start k2))
+               (scan (fx+ k2 1)))))
+        ((or (char=? (string-ref line k) #\=) (char=? (string-ref line k) #\:))
+         (set! key-end k) (set! value-start (fx+ k 1)))
+        ((props-ws-char? (string-ref line k))
+         (set! key-end k) (set! value-start (fx+ k 1)) (set! ws-stop? #t))
+        (else (scan (fx+ k 1)))))
+    (let skip ((vs value-start))
+      (cond
+        ((and (fx<? vs n) (props-ws-char? (string-ref line vs))) (skip (fx+ vs 1)))
+        ((and ws-stop? (fx<? vs n)
+              (or (char=? (string-ref line vs) #\=) (char=? (string-ref line vs) #\:)))
+         (let skip2 ((vs2 (fx+ vs 1)))
+           (if (and (fx<? vs2 n) (props-ws-char? (string-ref line vs2)))
+               (skip2 (fx+ vs2 1))
+               (set! value-start vs2))))
+        (else (set! value-start vs))))
+    (props-put! self
+                (props-unescape (substring line 0 key-end))
+                (props-unescape (substring line value-start n)))))
+(define (props-load-text self text)
+  (let ((n (string-length text)))
+    (let loop ((i 0) (line '()) (len 0) (skip-white #t) (is-comment #f)
+               (is-new #t) (appended-begin #f) (preceding-bs #f) (skip-lf #f))
+      (cond
+        ((fx>=? i n)
+         (when (and (> len 0) (not is-comment))
+           (when preceding-bs
+             (set! line (cdr line))
+             (set! len (fx- len 1)))
+           (when (> len 0)
+             (props-process-line self (list->string (reverse line))))))
+        ((and skip-lf (char=? (string-ref text i) #\newline))
+         (loop (fx+ i 1) line len skip-white is-comment is-new appended-begin preceding-bs #f))
+        (else
+         (let* ((c (string-ref text i))
+                (skip-lf #f))
+           (cond
+             (skip-white
+              (cond
+                ((props-ws-char? c)
+                 (loop (fx+ i 1) line len #t is-comment is-new appended-begin preceding-bs #f))
+                ((and (not appended-begin) (or (char=? c #\newline) (char=? c #\return)))
+                 (loop (fx+ i 1) line len #t is-comment is-new appended-begin preceding-bs #f))
+                (else
+                 (let ((is-comment (if (and is-new (or (char=? c #\#) (char=? c #\!)))
+                                       #t is-comment)))
+                   (cond
+                     ((and (not (char=? c #\newline)) (not (char=? c #\return)))
+                      (loop (fx+ i 1) (cons c line) (fx+ len 1) #f is-comment #f #f
+                            (if (char=? c #\\) (not preceding-bs) #f) #f))
+                     ((or is-comment (fx=? len 0))
+                      (loop (fx+ i 1) '() 0 #t #f #t #f #f #f))
+                     (preceding-bs
+                      (loop (fx+ i 1) (cdr line) (fx- len 1) #t #f #f #t #f
+                            (char=? c #\return)))
+                     (else
+                      (props-process-line self (list->string (reverse line)))
+                      (loop (fx+ i 1) '() 0 #t #f #t #f #f #f)))))))
+             (is-new
+              (let ((is-comment (or (char=? c #\#) (char=? c #\!))))
+                (cond
+                  ((and (not (char=? c #\newline)) (not (char=? c #\return)))
+                   (loop (fx+ i 1) (cons c line) (fx+ len 1) #f is-comment #f #f
+                         (char=? c #\\) #f))
+                  ((or is-comment (fx=? len 0))
+                   (loop (fx+ i 1) '() 0 #t #f #t #f #f #f))
+                  (preceding-bs
+                   (loop (fx+ i 1) (cdr line) (fx- len 1) #t #f #f #t #f
+                         (char=? c #\return)))
+                  (else
+                   (props-process-line self (list->string (reverse line)))
+                   (loop (fx+ i 1) '() 0 #t #f #t #f #f #f)))))
+             ((and (not (char=? c #\newline)) (not (char=? c #\return)))
+              (loop (fx+ i 1) (cons c line) (fx+ len 1) #f is-comment #f appended-begin
+                    (if (char=? c #\\) (not preceding-bs) #f) #f))
+             ((or is-comment (fx=? len 0))
+              (loop (fx+ i 1) '() 0 #t #f #t appended-begin #f #f))
+             (preceding-bs
+              (loop (fx+ i 1) (cdr line) (fx- len 1) #t is-comment #f #t #f
+                    (char=? c #\return)))
+             (else
+              (props-process-line self (list->string (reverse line)))
+              (loop (fx+ i 1) '() 0 #t #f #t #f #f #f)))))))))
+(define (props-load-stream in)
+  (let loop ((chars '()))
+    (let ((b (stream-read-byte in)))
+      (if (eof-object? b)
+          (list->string (reverse chars))
+          (loop (cons (integer->char b) chars))))))
+(define (props-load self x)
+  (when (jolt-nil? x) (throw-jvm 'NullPointerException jolt-nil))
+  (props-load-text self
+    (if (or (in-stream? x) (user-in-stream? x))
+        (props-load-stream x)
+        (drain-reader x)))
+  jolt-nil)
+
 ;; the System properties' writethrough table (host-static-methods.ss) is shared
 ;; with System/setProperty, so its writes take that table's mutex
 (define props-methods
   (append
     hashmap-methods
     (list
+      (cons "load" props-load)
       (cons "getProperty" (lambda (self k . dflt)
                             (props-string-ref self k (if (pair? dflt) (car dflt) jolt-nil))))
       ;; setProperty delegates to put on the JVM, so it returns THIS object's
@@ -1488,7 +1639,7 @@
 ;; The JDK's Properties synchronizes every write and forEach on the object (a
 ;; compute function runs under it there too); reads go to its table unlocked.
 (define props-synchronized
-  '("put" "putIfAbsent" "setProperty" "remove" "clear" "putAll" "replace" "replaceAll"
+  '("put" "putIfAbsent" "setProperty" "load" "remove" "clear" "putAll" "replace" "replaceAll"
     "merge" "compute" "computeIfAbsent" "computeIfPresent" "forEach"))
 (define (props-locked proc)
   (make-arity-wrapper-procedure

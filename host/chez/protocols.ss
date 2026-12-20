@@ -729,7 +729,7 @@
   (let loop ((s (jolt-seq ext)) (r r))
     (if (jolt-nil? s) r
         (let ((e (seq-first s)))
-          (loop (jolt-seq (seq-more s)) (jolt-assoc r (jolt-nth e 0) (jolt-nth e 1)))))))
+          (loop (seq-step s) (jolt-assoc r (jolt-nth e 0) (jolt-nth e 1)))))))
 
 ;; ---- the native that handles the analyzer/overlay call ----------------------
 ;; make-deftype-ctor: (name-sym field-kws field-tags field-muts field-metas
