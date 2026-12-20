@@ -81,6 +81,8 @@
    :pm-rets (atom {})
    :wp-seeds (atom {})
    :wp-num-seeds (atom {})
+   ;; whether the last wp-infer!/wp-explain! fixpoint converged (nil: none ran)
+   :wp-converged? (atom nil)
    ;; the contagion channel — inferred field types + the devirt-clone bookkeeping
    ;; the back-end emit path reads (via the back-end emit-unit pointer, since emit
    ;; threads no unit): the lean field-types the walk reads for an untagged record
@@ -1627,13 +1629,24 @@
 ;; defined in rt.ss so that it resolves here: this def runs as the seed image
 ;; loads, ahead of loader.ss. See the note on jolt.passes/ir-validate?.
 (def ^:private wp-trace? (jolt.host/getenv "JOLT_WP_TRACE"))
+;; A Jacobi pass moves one call-graph hop per round, so a chain of N fns needs up
+;; to N rounds, and a change a self-recursive head makes in the MAIN phase travels
+;; down the chain through params and back up through return types: two hops per
+;; node. A fixed cap stopped such a chain mid-way and dropped every seed. The
+;; floor covers bounded lattice widening in a small graph. A caller may pin the cap
+;; (:max-rounds, JOLT_WP_MAX_ROUNDS) to exercise the non-convergent path.
+(def ^:dynamic ^:private *wp-round-cap* nil)
+(defn- wp-round-cap [nodes]
+  (or *wp-round-cap* (max 16 (* 2 (count nodes)))))
 (defn- wp-iterate [unit nodes spec ks ptypes0 rets0 self-rec?]
   ;; escapes accumulate across this fixpoint's passes. An escape is a static
   ;; property of the program (a var in value position, not a call head), so the
   ;; first (all-node) pass collects every one; a later pass that skips a node
   ;; must not drop the escapes that node's walk would have re-contributed.
   (reset-escapes! unit)
-  (loop [iter 0 ptypes ptypes0 rets rets0 memo (vec (repeat (count nodes) nil))]
+  ;; prev is the state one pass back: a pass that lands on it again is a 2-cycle,
+  ;; which no further pass leaves, so the fixpoint stops there, unconverged
+  (loop [iter 0 ptypes ptypes0 rets rets0 memo (vec (repeat (count nodes) nil)) prev nil]
     (set-rtenv! unit (reduce (fn [m k]
                                (let [v (get rets k)]
                                  (if (and (some? v) (not (:rebindable? (get spec k)))) (assoc m k v) m)))
@@ -1652,9 +1665,10 @@
                       " nodes " (count nodes) " walked " (:walked pass) " skipped " (:skipped pass)
                       " specializable " (count ks)
                       (if converged? " converged" ""))))
-      (if (or converged? (>= iter 16))
+      (if (or converged? (>= iter (wp-round-cap nodes))
+              (and prev (= new-ptypes (nth prev 0)) (= new-rets (nth prev 1))))
         [converged? new-ptypes new-rets (:memo pass)]
-        (recur (inc iter) new-ptypes new-rets (:memo pass))))))
+        (recur (inc iter) new-ptypes new-rets (:memo pass) [ptypes rets])))))
 
 ;; inner param-type fixpoint, run with the lean field types held FIXED by the caller.
 ;; returns [converged? ptypes memo], the memo holding what each node's last walk
@@ -1713,6 +1727,13 @@
                               new-ptypes ks))]
     (reset! (:field-types unit) (if sound? (:ftypes round) {}))
     (reset! (:rich-field-types unit) (if sound? (:rich-ftypes round) {}))
+    ;; An unconverged run leaves the per-form emit as if no fixpoint had run. The
+    ;; return types its last pass installed (wp-iterate set-rtenv!) are a
+    ;; pre-fixpoint estimate, narrower than the truth: a fn read as returning
+    ;; :double there would unbox a result that can be anything.
+    (when-not sound?
+      (set-rtenv! unit {})
+      (reset! (:pm-rets unit) {}))
     ;; re-derive the protocol-method return types now that field types
     ;; are known: an impl body that reads a field unboxes once the field
     ;; proves :double, so its joined return (the callers' pm-ret)
@@ -1733,13 +1754,27 @@
     (reset! (:wp-seeds unit) (wp-pick-seeds spec ks seed-ptypes (fn [t] (and (not= t :any) (not= t :double)))))
     (reset! (:wp-num-seeds unit) (wp-pick-seeds spec ks seed-ptypes (fn [t] (= t :double))))))
 
+(defn- round-cap-opt [opts]
+  (let [cap (get opts :max-rounds)]
+    (when-not (or (nil? cap) (and (integer? cap) (not (neg? cap))))
+      (throw (ex-info ":max-rounds must be a non-negative integer" {:max-rounds cap})))
+    cap))
+
 (defn- wp-solve!
   "Type the program of NODES and install the result on UNIT (wp-infer!). Answers
-  the last round and its inputs, which is what a report is made of."
-  [unit nodes]
+  the last round and its inputs, which is what a report is made of. OPTS
+  :max-rounds caps each param fixpoint phase's passes after its first."
+  [unit nodes opts]
   ;; the walk reads the unit's lean field types (reset per round below) for untagged
   ;; record fields; the box is the atom, so a reset each round is seen by the reads.
-  (binding [*field-type-box* (:field-types unit)]
+  (binding [*field-type-box* (:field-types unit)
+            *wp-round-cap* (round-cap-opt opts)]
+    ;; what an earlier run on this unit derived is no input to this one: its
+    ;; return types and field types would type the pm-rets walk below
+    (set-rtenv! unit {})
+    (reset! (:field-types unit) {})
+    (reset! (:rich-field-types unit) {})
+    (reset! (:wp-converged? unit) nil)
     (collect-pm-rets! unit nodes)
     (let [spec (wp-specializable nodes)
           ks (keys spec)
@@ -1761,6 +1796,7 @@
                           " fields-stable? " (:ft-stable? round) " field-types " (count (:ftypes round)))))
           (if (or (:sound? round) (>= ft-iter 8))
             (do (wp-install-result! unit nodes spec ks round)
+                (reset! (:wp-converged? unit) (boolean (:sound? round)))
                 (assoc round :nodes nodes :spec spec :shapes shapes :written written))
             (recur (inc ft-iter) (:ftypes round))))))))
 
@@ -1769,15 +1805,21 @@
   nodes and stash the resulting per-def seed maps (read via param-seeds-for).
   record-shapes / protocol-methods must already be installed. Idempotent — resets
   the seed box; called once per build before per-form emit. Answers whether the
-  fixpoint converged: nothing is seeded when it did not."
-  [unit nodes]
-  (:sound? (wp-solve! unit nodes)))
+  fixpoint converged: nothing is seeded when it did not. OPTS :max-rounds
+  overrides the fixpoint's round cap."
+  ([unit nodes] (wp-infer! unit nodes nil))
+  ([unit nodes opts] (:sound? (wp-solve! unit nodes opts))))
 
 (defn wp-explain!
   "wp-infer!, answering a report of the type each fn param and record field got,
   with the reason for each that got none (jolt.passes.types.explain)."
-  [unit nodes]
-  (explain/report (wp-solve! unit nodes)))
+  ([unit nodes] (wp-explain! unit nodes nil))
+  ([unit nodes opts] (explain/report (wp-solve! unit nodes opts))))
+
+(defn wp-converged?
+  "Whether the last wp-infer!/wp-explain! on UNIT converged; nil when none ran."
+  [unit]
+  @(:wp-converged? unit))
 
 ;; Piggyback checking (jolt audit). In direct-link mode infer-top already runs
 ;; one inference pass for specialization; turning checking? on during it makes

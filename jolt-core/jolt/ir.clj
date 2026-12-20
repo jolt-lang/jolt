@@ -302,6 +302,8 @@
 ;;   :no-init                a :def with no initializer (declare).
 ;;   :meta-expr              a :def's evaluated metadata expression.
 ;;   :pos                    reader source position {:line :column :file}.
+;;   :runtime-ref            internal :host value reference emitted as the named
+;;                           runtime procedure (the string-loop canonical str).
 ;;   :letrec                 a :let that must lower to letrec* (mutual recursion).
 ;;   :dcast                  :double or :long on a :local that reads a
 ;;                           ^double/^long-hinted let/loop binding (analyzer);

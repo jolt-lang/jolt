@@ -260,6 +260,40 @@ run_local_case wp-dead-app app.core "" '"app.core" "dead"'
 if [ -d "$tmp/wp-dead-app-shake.build" ] && ! grep -q 'fl\*' "$tmp/wp-dead-app-shake.build"/app-[0-9]*.ss; then
   echo "  - wp-dead-app: FAIL (the dead caller still widened hot: no fl* in the shaken app)"; fail=1
 fi
+# A fixpoint held under its cap (JOLT_WP_MAX_ROUNDS=0) does not converge: the
+# build says so, types nothing (no fl* for hot), and the binary still answers;
+# under JOLT_WP_REQUIRE_CONVERGENCE=1 it fails, after the JOLT_WP_EXPLAIN report.
+# A cap that is not a non-negative integer stops the build by name.
+wpdead="$root/test/chez/wp-dead-app"
+if [ -d "$wpdead" ]; then
+  wc_bin="$tmp/wp-dead-uncapped"
+  if ! env -u JOLT_WP_REQUIRE_CONVERGENCE JOLT_PWD="$wpdead" JOLT_WP_MAX_ROUNDS=0 \
+       "$jolt" build -m app.core -o "$wc_bin" --tree-shake >"$tmp/wpc-out" 2>"$tmp/wpc-err"; then
+    echo "  - wp-converge: FAIL (an unconverged build did not compile)"; tail -5 "$tmp/wpc-err" | sed 's/^/      /'; fail=1
+  elif ! grep -q 'warning: whole-program inference did not converge' "$tmp/wpc-err"; then
+    echo "  - wp-converge: FAIL (an unconverged build did not warn)"; fail=1
+  elif [ "$(cd "$wpdead" && "$wc_bin" 2>&1)" != "9.0" ]; then
+    echo "  - wp-converge: FAIL (the unconverged binary did not print 9.0)"; fail=1
+  else
+    echo "  - wp-converge: ok (an unconverged build warns and runs)"
+  fi
+  if JOLT_PWD="$wpdead" JOLT_WP_MAX_ROUNDS=0 JOLT_WP_EXPLAIN=1 JOLT_WP_REQUIRE_CONVERGENCE=1 \
+       "$jolt" build -m app.core -o "$tmp/wp-dead-strict" --tree-shake >"$tmp/wps-out" 2>"$tmp/wps-err"; then
+    echo "  - wp-converge: FAIL (JOLT_WP_REQUIRE_CONVERGENCE=1 built an unconverged program)"; fail=1
+  elif ! grep -q 'nothing is typed, it did not converge' "$tmp/wps-err"; then
+    echo "  - wp-converge: FAIL (the required-convergence failure came before the report)"; fail=1
+  else
+    echo "  - wp-converge: ok (JOLT_WP_REQUIRE_CONVERGENCE=1 reports, then fails)"
+  fi
+  for bad in bogus 1.5 -1; do
+    if JOLT_PWD="$wpdead" JOLT_WP_MAX_ROUNDS="$bad" \
+         "$jolt" build -m app.core -o "$tmp/wp-dead-bad" --tree-shake >"$tmp/wpb-out" 2>"$tmp/wpb-err"; then
+      echo "  - wp-converge: FAIL (JOLT_WP_MAX_ROUNDS=$bad was accepted)"; fail=1
+    elif ! grep -q 'JOLT_WP_MAX_ROUNDS must be a non-negative integer' "$tmp/wpb-err"; then
+      echo "  - wp-converge: FAIL (JOLT_WP_MAX_ROUNDS=$bad failed without naming it)"; fail=1
+    fi
+  done
+fi
 # Calls the fixpoint has to see or allow for, each of which gave a wrong answer
 # or crashed: from a macro's expander, ns metadata, a #tag's form, through #'f,
 # and to a ^:redef fn. The printed answers are the interpreter's.
