@@ -35,6 +35,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **A rebuild loads the stdlib namespaces it emits from the AOT cache.** A
+  build emits from source, so it skipped the binary's embedded fasls and
+  compiled jolt.time, jolt.socket and the rest from source every time; they
+  now come from the cache like the app's own namespaces. A warm rebuild of
+  jolt-lsp goes from 49s to 35s, and the binary is byte-identical (#2401).
+
 - **Compile on first load ([#2313](https://github.com/jolt-lang/jolt/issues/2313)).**
   `jolt run`, the REPL, nREPL and watch compile each form before running it.
   The first cacheable require publishes its compiled namespace before exit.
