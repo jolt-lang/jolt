@@ -2277,6 +2277,9 @@
   ;; those three is refused too — a proven String receiver would reach it
   {:suite "class-extensions" :expr "(jolt.host/extend-class! \"java.lang.CharSequence\" {:methods {\"length\" (fn [_] 0)} :override true})" :expected :throws}
   {:suite "class-extensions" :expr "(jolt.host/extend-class! \"java.lang.Object\" {:methods {\"toString\" (fn [_] \"x\")} :override true})" :expected :throws}
+  {:suite "class-extensions" :label "str on a deftype still honors a class override registered after the call site warms"
+   :expr "(do (deftype StrExtBox [] Object (toString [_] \"declared\")) (let [x (StrExtBox.) f (fn [x] (str x)) before (f x)] (jolt.host/extend-class! (class x) {:methods {\"toString\" (fn [_] \"extension\")} :override true}) [before (f x) (.toString x)]))"
+   :expected "[\"declared\" \"extension\" \"extension\"]"}
   ;; an unrelated class is still overridable
   {:suite "class-extensions" :expr "(do (jolt.host/extend-class! \"java.io.File\" {:methods {\"getName\" (fn [_] \"ok\")} :override true}) (.getName (java.io.File. \"a/b\")))" :expected "\"ok\""}
   ;; a dashed name answers the FIELD spelling

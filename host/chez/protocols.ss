@@ -7,8 +7,8 @@
 ;; contagion clone registry.
 ;;
 ;; Loaded after records-coll.ss; uses the jrec layout + rec-tbl-mu from
-;; records.ss. reify-method-ref / record-method-dispatch are free references into
-;; records-dispatch.ss, resolved at call time.
+;; records.ss. reify-method-ref is a free reference into records-dispatch.ss,
+;; resolved at call time.
 
 ;; ---- protocol identity ------------------------------------------------------
 ;; A protocol's dispatch key is "<defining-ns>/<Name>". Two protocols named alike
@@ -428,19 +428,6 @@
     (cond ((jrec? v) (if (find-method-any-protocol (jrec-rtag v) name) #t #f))
           ((jreify? v) (if (reify-method-ref v name) #t #f))
           (else #f))))
-
-;; (str x) is x.toString() on the JVM, so a deftype/record that DECLARES toString
-;; renders through it. A defrecord's automatic map rendering is not a declared
-;; method, so only an explicit impl takes over; pr-str is untouched, which is also
-;; the JVM split (pr of a record shows its map whatever toString says).
-;; instaparse's Segment -- a CharSequence view over a string -- is one such type.
-;; Hooked here rather than through register-str-render!: a record is matched by an
-;; earlier collection arm and never reaches that registry.
-(set-str-tostring-hook!
-  (lambda (v)
-    (and (jrec? v)
-         (find-method-any-protocol (jrec-rtag v) "toString")
-         (record-method-dispatch v "toString" jolt-nil))))
 
 ;; the interfaces every defrecord carries, spelled both ways (the record arm of
 ;; value-host-tags below).
