@@ -493,25 +493,32 @@
                    new))))
 
 ;; f over one child position of the given shape (see ir-child-layout).
+;; Every pass walks the IR through here and reduce-ir-children, billions of
+;; steps a build, so the shapes (interned keywords) are told apart by identity.
 (defn- map-ir-child [f shape v]
   (cond
-    (= shape :nodes) (mapv-ir f v)
-    (= shape :pairs) (mapv-ir (fn [pr] (keep-pair pr (f (nth pr 0)) (f (nth pr 1)))) v)
-    (= shape :bindings) (mapv-ir (fn [b] (keep-pair b (nth b 0) (f (nth b 1)))) v)
-    (= shape :arities) (mapv-ir (fn [a] (assoc-ir a [:body (f (get a :body))])) v)
+    (identical? shape :nodes) (mapv-ir f v)
+    (identical? shape :pairs) (mapv-ir (fn [pr] (keep-pair pr (f (nth pr 0)) (f (nth pr 1)))) v)
+    (identical? shape :bindings) (mapv-ir (fn [b] (keep-pair b (nth b 0) (f (nth b 1)))) v)
+    (identical? shape :arities) (mapv-ir (fn [a] (assoc-ir a :body (f (get a :body)))) v)
     :else (f v)))
 
+;; node with f applied to each child: node itself when no child changed, else
+;; the changed slots assoc'd in layout order (assoc-ir's rule, without building
+;; the slot list it takes).
 (defn map-ir-children [f node]
   (let [layout (get ir-child-layout (get node :op))]
     (if (nil? layout)
       node
-      (loop [i 0 kvs []]
-        (if (>= i (count layout))
-          (assoc-ir node kvs)
-          (let [slot (nth layout i) k (nth slot 0) shape (nth slot 1) v (get node k)]
-            (if (and (= shape :opt) (not v))
-              (recur (inc i) kvs)
-              (recur (inc i) (conj kvs k (map-ir-child f shape v))))))))))
+      (let [n (count layout)]
+        (loop [i 0 out node]
+          (if (>= i n)
+            out
+            (let [slot (nth layout i) k (nth slot 0) shape (nth slot 1) v (get node k)]
+              (if (and (identical? shape :opt) (not v))
+                (recur (inc i) out)
+                (let [v2 (map-ir-child f shape v)]
+                  (recur (inc i) (if (identical? v2 v) out (assoc out k v2))))))))))))
 
 ;; The read-only companion to map-ir-children: fold f over node's child IR nodes,
 ;; left to right, threading acc — same single-sourced child layout, so a read-only
@@ -521,10 +528,10 @@
 ;; :rest, :op/:ns/:name/:val). f is (acc child) -> acc.
 (defn- reduce-ir-child [f acc shape v]
   (cond
-    (= shape :nodes) (reduce f acc v)
-    (= shape :pairs) (reduce (fn [a pr] (f (f a (nth pr 0)) (nth pr 1))) acc v)
-    (= shape :bindings) (reduce (fn [a b] (f a (nth b 1))) acc v)
-    (= shape :arities) (reduce (fn [a ar] (f a (get ar :body))) acc v)
+    (identical? shape :nodes) (reduce f acc v)
+    (identical? shape :pairs) (reduce (fn [a pr] (f (f a (nth pr 0)) (nth pr 1))) acc v)
+    (identical? shape :bindings) (reduce (fn [a b] (f a (nth b 1))) acc v)
+    (identical? shape :arities) (reduce (fn [a ar] (f a (get ar :body))) acc v)
     :else (f acc v)))
 
 ;; leaves and any op with no child nodes have no layout and fold to acc
@@ -535,7 +542,7 @@
         acc
         (let [slot (nth layout i) shape (nth slot 1) v (get node (nth slot 0))]
           (recur (inc i)
-                 (if (and (= shape :opt) (not v))
+                 (if (and (identical? shape :opt) (not v))
                    acc
                    (reduce-ir-child f acc shape v))))))))
 
