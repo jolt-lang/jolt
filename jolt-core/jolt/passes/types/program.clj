@@ -4,6 +4,7 @@
   whose inputs did not move, and the seeds picked from the result. No inference
   walk here; jolt.passes.types drives it and folds each walk's outputs in."
   (:require [jolt.ir :refer [reduce-ir-children]]
+            [jolt.host :refer [dl-mark]]
             [jolt.passes.types.lattice :refer [join]]))
 
 (defn var-key
@@ -59,6 +60,22 @@
     (keep (fn [d] (when (and (= :def (get d :op)) (= :fn (get (get d :init) :op)))
                     [d (untyped-reason d redefined)]))
           nodes)))
+
+;; A call a runtime direct-linked form makes to a fn an earlier direct-linked def
+;; stamped (jolt.host/dl-mark): [token type], the token naming that def and the
+;; return type its body proved. Not the def being typed: its own var holds the
+;; previous definition while it compiles.
+(defn dl-call-mark [c env]
+  (let [f (:fnode c)]
+    (when (and (:var? c) (not= (var-key f) (get env :defining)))
+      (dl-mark nil (get f :ns) (get f :name) (:n c)))))
+
+;; what the walk of def K's body knows of the fn itself. :self-* is its own arity,
+;; which a nested closure leaves (infer-fn); :own-* is the fn, whose name still
+;; means it in there.
+(defn self-env [s k]
+  {:self-name (:name s) :self-key k :self-params (:self-params s)
+   :own-name (:own-name s) :own-key k})
 
 ;; var-key -> {:params [names] :body ir} for each fn def typed from its callers.
 ;; :own-name is the name the fn literal binds to itself, if it has one.
