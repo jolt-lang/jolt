@@ -6,8 +6,10 @@
   (jolt.passes.types) consults these; they never recurse into it."
   (:require [jolt.ir :refer [map-ir-children]]
             [jolt.passes.types.lattice :refer
-             [union-type? umembers nilable? strip-nilable decl-of type-depth]]
-            [jolt.passes.fold :refer [type-test-preds truthy-type-tests]]
+             [union-type? umembers nilable? strip-nilable decl-of type-depth
+              subtract-type]]
+            [jolt.passes.fold :refer [type-test-preds]]
+            [jolt.passes.types.constraint :refer [var-type?]]
             [jolt.passes.types.records :refer [record-type-from-entry record-t?]]))
 
 ;; Predicate folding: a type predicate whose argument's type is
@@ -33,7 +35,8 @@
 ;; might be nil — nil?/some?/record? can't be proven, so the runtime guard must
 ;; stay; this is what makes the narrowing sound).
 (defn- unprovable-type? [t]
-  (or (= t :any) (= t :truthy) (some? (decl-of t)) (nilable? t)))
+  (or (= t :any) (= t :truthy) (some? (decl-of t)) (nilable? t)
+      (var-type? t)))
 ;; a bounded scalar union folds only when every member agrees
 (defn- pred-on-union [pname t defrec?]
   (let [vs (map (fn [m] (pred-on pname m defrec?)) (umembers t))]
@@ -76,8 +79,9 @@
 (defn pure-node? [n] (let [op (get n :op)] (or (= op :const) (= op :local))))
 
 ;; Flow-sensitive nil narrowing: in (if (some? x) ..) / (if x ..) / (if (nil? x) ..)
-;; a nilable-struct local x is proven non-nil in one branch, so its field reads
-;; bare-index and unbox there. Only a nilable local narrows — nothing else changes.
+;; a nilable local x is proven non-nil in one branch. Struct field reads then
+;; bare-index and unbox; scalar/container uses can specialize on the restored base.
+;; Only a nilable local narrows — nothing else changes.
 (defn- test-local [test pred-name]
   (when (= :invoke (get test :op))
     (let [f (get test :fn) args (get test :args)]
@@ -89,12 +93,86 @@
 ;; structural info, a declared hint, a scalar union, or :num tested by double?
 (defn- narrowable? [cur t]
   (or (nil? cur) (= cur :any) (= cur :truthy) (some? (decl-of cur)) (union-type? cur)
-      (and (= cur :num) (= t :double))))
-(defn- narrow-type-tests [tenv test]
-  (reduce-kv (fn [te nm pred]
-               (let [t (get type-test-preds pred)]
-                 (if (narrowable? (get te nm) t) (assoc te nm t) te)))
-             tenv (truthy-type-tests test)))
+      (and (= cur :num) (= t :double))
+      ;; a type test on a nilable scalar/container proves the tested type (and
+      ;; non-nil) in the then branch, e.g. (if (string? s) ...) on str-or-nil.
+      (nilable? cur)
+      (var-type? cur)))
+;; What a local is where (PRED x) held. The value passed the test, so it IS of
+;; the tested type: a narrowable type becomes it outright. A nilable type whose
+;; base already settles the test only loses its nil arm, as (number? x) on a
+;; double-or-nil leaves a double. A union member is not filtered: :num may be a
+;; double and :truthy may be anything non-nil, so (double? x) on a num-or-string
+;; is :double, never "nothing".
+(defn- positive-type [cur pname target]
+  (cond
+    (and (nilable? cur) (pred-on pname (strip-nilable cur) (constantly false))) (strip-nilable cur)
+    (narrowable? cur target) target
+    :else cur))
+
+(defn- core-call? [node name n]
+  (and (= :invoke (get node :op))
+       (= :var (get (get node :fn) :op))
+       (= "clojure.core" (get (get node :fn) :ns))
+       (= name (get (get node :fn) :name))
+       (= n (count (get node :args)))))
+
+;; An `and`/`or` the macro expanded: (let* [g a] (if g b g)) is (and a b), and
+;; (let* [g a] (if g g b)) is (or a b).
+(defn- boolean-let [node]
+  (when (and (= :let (get node :op))
+             (= 1 (count (get node :bindings)))
+             (= :if (get (get node :body) :op)))
+    (let [binding (first (get node :bindings))
+          temp (nth binding 0)
+          body (get node :body)
+          local-temp? (fn [n] (and (= :local (get n :op))
+                                   (= temp (get n :name))))]
+      (when (local-temp? (get body :test))
+        (cond
+          (local-temp? (get body :else))
+          {:kind :and :first (nth binding 1) :second (get body :then)}
+          (local-temp? (get body :then))
+          {:kind :or :first (nth binding 1) :second (get body :else)})))))
+
+;; TENV refined by knowing TEST came out TRUTHY? (true or false): a type test on
+;; a local narrows it, positively (positive-type) or by removing the tested type
+;; from it (subtract-type); `not` flips; a true `and` and a false `or` hold each
+;; of their parts. nil when that outcome is impossible: the test is one the
+;; predicate fold settles (pred-on) the other way, so the branch never runs.
+(defn- refine-test [test tenv truthy?]
+  (let [pname (when (and (= :invoke (get test :op))
+                         (= :var (get (get test :fn) :op))
+                         (= "clojure.core" (get (get test :fn) :ns))
+                         (contains? type-test-preds (get (get test :fn) :name)))
+                (get (get test :fn) :name))
+        local (when (and pname (= 1 (count (get test :args)))
+                         (= :local (get (first (get test :args)) :op)))
+                (get (first (get test :args)) :name))]
+    (cond
+      (nil? tenv) nil
+
+      local
+      (let [cur (get tenv local)
+            target (get type-test-preds pname)
+            settled (pred-on pname cur (constantly false))
+            t (if truthy? (positive-type cur pname target) (subtract-type cur target))]
+        (cond (and (some? settled) (not= settled truthy?)) nil
+              (= t cur) tenv
+              :else (assoc tenv local t)))
+
+      (core-call? test "not" 1)
+      (refine-test (first (get test :args)) tenv (not truthy?))
+
+      :else
+      (if-let [{:keys [kind first second]} (boolean-let test)]
+        (cond
+          (and (= kind :and) truthy?)
+          (refine-test second (refine-test first tenv true) true)
+          (and (= kind :or) (not truthy?))
+          (refine-test second (refine-test first tenv false) false)
+          :else tenv)
+        tenv))))
 
 (defn- narrow-nonnil [tenv nm]
   (let [t (get tenv nm)] (if (nilable? t) (assoc tenv nm (strip-nilable t)) tenv)))
@@ -169,11 +247,13 @@
 
 ;; [then-tenv else-tenv] for an `if` whose test narrows a nilable local, is a
 ;; declared-record guard (each tested local is that record in the then-branch),
-;; or type-tests locals (truthy-type-tests, then-branch only).
+;; or type-tests locals (refine-test, both branches). A branch the test proves
+;; never runs gets nil.
 (declare if-narrow-nil)
 (defn if-narrow [test tenv env]
   (let [r (if-narrow-nil test tenv env)]
-    [(narrow-type-tests (nth r 0) test) (nth r 1)]))
+    [(refine-test test (nth r 0) true)
+     (refine-test test (nth r 1) false)]))
 (defn- if-narrow-nil [test tenv env]
   (let [somev (test-local test "some?")
         nilv (test-local test "nil?")

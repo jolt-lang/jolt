@@ -16,6 +16,10 @@
 (define wp-infer!          (var-deref "jolt.passes.types" "wp-infer!"))
 (define param-seeds-for    (var-deref "jolt.passes.types" "param-seeds-for"))
 (define reinfer-def        (var-deref "jolt.passes.types" "reinfer-def"))
+(define infer-body         (var-deref "jolt.passes.types" "infer-body"))
+(define set-check-mode!    (var-deref "jolt.passes.types" "set-check-mode!"))
+(define take-diags!        (var-deref "jolt.passes.types" "take-diags!"))
+(define fn-summary-for     (var-deref "jolt.passes.types" "fn-summary-for"))
 (define pr-str             (var-deref "clojure.core" "pr-str"))
 (define U ((var-deref "jolt.passes.types" "new-unit")))
 
@@ -94,5 +98,111 @@
 (wp-infer! U (jolt-vector cwalk crec cdrv))
 (gate-check "recursion pass-through param keeps its vec element type"
        (gate-sub? (pr-str (param-seeds-for U "user/crec")) "user.Node") #t)
+
+;; constrained summaries preserve per-call result relationships across defs.
+(define (def-body-ret n)
+  (let* ((f (jolt-get n (keyword #f "init")))
+         (a (jolt-nth (jolt-get f (keyword #f "arities")) 0))
+         (b (jolt-get a (keyword #f "body"))))
+    (jolt-nth (infer-body U b (jolt-hash-map)) 0)))
+(define id (anode "(def id (fn [x] x))"))
+(define id-num (anode "(def id-num (fn [] (id 1)))"))
+(define id-str (anode "(def id-str (fn [] (id \"s\")))"))
+(wp-infer! U (jolt-vector id id-num id-str))
+(gate-check "wp summary preserves number return" (def-body-ret id-num) (keyword #f "num"))
+(gate-check "wp summary preserves string return" (def-body-ret id-str) (keyword #f "str"))
+(gate-check "wp summary is registered" (jolt-truthy? (fn-summary-for U "user/id")) #t)
+
+(define inc1 (anode "(def inc1 (fn [x] (+ x 1)))"))
+(define bad-inc (anode "(def bad-inc (fn [] (inc1 :k)))"))
+(wp-infer! U (jolt-vector inc1 bad-inc))
+(set-check-mode! U #t #f)
+(run-inference U bad-inc)
+(define bad-diags (take-diags! U))
+(gate-check "wp summary reports definite argument misuse" (jolt-count bad-diags) 1)
+(define bad-diag (jolt-nth bad-diags 0))
+(gate-check "wp rejection uses the user-call operation"
+       (jolt-get bad-diag (keyword #f "op")) (keyword #f "user-call"))
+(gate-check "wp rejection names the qualified function"
+       (gate-sub? (jolt-get bad-diag (keyword #f "msg")) "user/inc1") #t)
+(set-check-mode! U #f #f)
+
+(define catch-inc (anode "(def catch-inc (fn [x] (try (inc x) (catch Exception _ 0))))"))
+(define catch-use (anode "(def catch-use (fn [] (number? (catch-inc \"s\"))))"))
+(wp-infer! U (jolt-vector catch-inc catch-use))
+(set-check-mode! U #t #f)
+(define catch-out (run-inference U catch-use))
+(gate-check "a def that catches its own throw is not reported" (jolt-count (take-diags! U)) 0)
+(set-check-mode! U #f #f)
+(gate-check "its caller's number? is not folded"
+       (gate-sub? (pr-str catch-out) ":val false") #f)
+
+(define escaped-id (anode "(def escaped-id (fn [f] (f 1)))"))
+(define escape-use (anode "(def escape-use (fn [] (escaped-id id)))"))
+(wp-infer! U (jolt-vector id id-num escaped-id escape-use))
+(gate-check "escaped var loses its summary" (jolt-nil? (fn-summary-for U "user/id")) #t)
+
+(define dyn-id (anode "(def ^:dynamic dyn-id (fn [x] x))"))
+(define dyn-use (anode "(def dyn-use (fn [] (dyn-id 1)))"))
+(wp-infer! U (jolt-vector dyn-id dyn-use))
+(gate-check "dynamic var has no summary" (jolt-nil? (fn-summary-for U "user/dyn-id")) #t)
+(gate-check "dynamic caller return widens to any" (def-body-ret dyn-use) (keyword #f "any"))
+
+(define redef-id-1 (anode "(def redef-id (fn [x] x))"))
+(define redef-id-2 (anode "(def redef-id (fn [x] x))"))
+(define redef-use (anode "(def redef-use (fn [] (redef-id 1)))"))
+(wp-infer! U (jolt-vector redef-id-1 redef-id-2 redef-use))
+(gate-check "redefined var has no summary" (jolt-nil? (fn-summary-for U "user/redef-id")) #t)
+
+(define idiomatic-id (anode "(defn idiomatic-id [x] x)"))
+(define idiomatic-use (anode "(defn idiomatic-use [] (idiomatic-id 1))"))
+(wp-infer! U (jolt-vector idiomatic-id idiomatic-use))
+(gate-check "idiomatic defn receives a summary"
+       (jolt-truthy? (fn-summary-for U "user/idiomatic-id")) #t)
+(gate-check "idiomatic defn summary preserves return" (def-body-ret idiomatic-use) (keyword #f "num"))
+
+;; A fn's calls to itself are calls like any other. Each f is called with a flonum
+;; from outside and hands itself a string some other way, so x may not stay :double:
+;; that would unbox a string. The first two pass a local that only shares the
+;; param's name; the next three spell f by the name its own literal binds.
+(define (double-seeded? src)
+  (let* ((f (anode src)) (caller (anode "(def fcall (fn [] (f 1.5 1)))")))
+    (wp-infer! U (jolt-vector f caller)))
+  (jolt-truthy? ((var-deref "jolt.passes.types" "param-num-seeds-for") U "user/f")))
+(for-each
+  (lambda (src) (gate-check src (double-seeded? src) #f))
+  '("(def f (fn [x n] (if (= n 0) (* x 2.0) (let [x \"s\"] (f x 0)))))"
+    "(def f (fn [x n] (if (= n 0) (* x 2.0) (let [x \"s\"] (recur x 0)))))"
+    "(def f (fn g [x n] (if (= n 0) (* x 2.0) (g \"s\" 0))))"
+    "(def f (fn g [x n] (if (= n 0) (* x 2.0) (map g [\"s\"] [0]))))"
+    "(def f (fn g [x n] (if (= n 0) (* x 2.0) (map (fn [q] (g q 0)) [\"s\"]))))"
+    "(def ^{:test (fn [] (f \"s\" 0))} f (fn [x n] (* x 2.0)))"))
+;; a name of its own that is then rebound says nothing about which fn a call means
+(gate-check "a fn that rebinds its own name is not typed"
+            (double-seeded? "(def f (fn g [x n] (let [g str] (g x))))") #f)
+(gate-check "a self-call by the literal's own name keeps a type it agrees with"
+            (double-seeded? "(def f (fn g [x n] (if (= n 0) (* x 2.0) (g (* x 2.0) (- n 1)))))") #t)
+
+;; A field round re-walks what reads a field whose type it changed. Round 0 reads
+;; Sq's untagged :w as :any; the ctor joins prove it :double for round 1, which
+;; types area's return :double, and that reaches use-area's param. The fixpoint
+;; keeps each node's walks across rounds, matched on the field types each walk
+;; read (wp-entry-matches?): if those reads were not part of the match, area's
+;; round-0 walk would stand in for round 1 and use-area would get no seed.
+(for-each (lambda (n) (declare-var! "user" n)) (list "->Sq" "mk-sq" "area" "use-area"))
+(set-record-shapes! U
+  (jolt-hash-map "user/->Sq"
+                 (jolt-hash-map (keyword #f "fields") (jolt-vector (keyword #f "w"))
+                                (keyword #f "tags")   (jolt-vector jolt-nil)
+                                (keyword #f "type")   "user.Sq"
+                                (keyword #f "record") #t)))
+(wp-infer! U (jolt-vector (anode "(def mk-sq (fn [] (->Sq 3.0)))")
+                          (anode "(def area (fn [s] (* (:w s) 2.0)))")
+                          (anode "(def use-area (fn [x] (+ x 1.0)))")
+                          (anode "(def run-sq (fn [] (use-area (area (mk-sq)))))")))
+(gate-check "a field type proven in a later round reaches a caller's param"
+            (gate-sub? (pr-str ((var-deref "jolt.passes.types" "param-num-seeds-for") U "user/use-area"))
+                       ":double")
+            #t)
 
 (gate-summary "wp")

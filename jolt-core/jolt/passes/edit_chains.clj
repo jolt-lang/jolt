@@ -519,6 +519,14 @@
         (recur (subvec run n) (conj out (subvec run 0 n)))
         (recur (subvec run 1) out)))))
 
+;; Whether a slot could link to an earlier one: its base is a local named by
+;; the binding of an earlier slot that has steps. A cheap necessary condition
+;; for link-prev, which resolves the local's binder through the body's facts.
+(defn- linkable? [bindings slots {:keys [base steps]}]
+  (and (seq steps) (= :local (:op base))
+       (some (fn [e] (and (seq (:steps e)) (= (:name base) (first (nth bindings (:slot e))))))
+             slots)))
+
 (defn- let-chains
   "Every fusable single-use edit chain inside a non-letrec :let at path, as
   disjoint runs of slots. A local key is named by its binder, since a slot
@@ -532,7 +540,13 @@
                                        [(second (nth bindings s)) (conj path :bindings s 1)]
                                        [(:body node) (conj path :body)])
                         slot (unwind-slot expr epath (fn [_ p] (facts/binding-at (facts) p)))]
-                    (conj slots (assoc slot :slot s :prev (link-prev facts uses path slots slot)))))
+                    ;; a slot links only to an earlier one with steps of its
+                    ;; own whose binding its base local names (link-prev), so
+                    ;; without one it skips the binder lookup, which forces the
+                    ;; whole body's facts
+                    (conj slots (assoc slot :slot s
+                                       :prev (when (linkable? bindings slots slot)
+                                               (link-prev facts uses path slots slot))))))
                 [] (range (inc nb)))]
     (mapcat segments (linked-runs slots))))
 
@@ -725,11 +739,26 @@
           nil)
         (ir/map-ir-children-with-path recur-rewrite node path))))
 
+;; How many edit calls (an assoc, dissoc, update or assoc-in) node holds,
+;; counting up to n. Every chain is two of them or more, nested or threaded
+;; through a let, so a body with fewer has nothing to fuse -- most bodies --
+;; and the rewrite, which rebuilds every node it passes, need not run.
+(defn- edit-calls-up-to [n node]
+  (let [seen (volatile! 0)
+        walk (fn walk [_ c]
+               (when (and (< @seen n) (= :invoke (:op c))
+                          (or (facts/map-edit-op c) (assoc-in-call? c)))
+                 (vswap! seen inc))
+               (when (< @seen n) (ir/reduce-ir-children walk nil c))
+               nil)]
+    (walk nil node)
+    @seen))
+
 (defn fuse-edit-chains
   "Rewrite fusable map edit and assoc-in chains in node (see the ns doc)."
   [node]
   (let [u (unit)]
-    (if (or @(:seed-mint? u) @(:debug-locals? u))
+    (if (or @(:seed-mint? u) @(:debug-locals? u) (< (edit-calls-up-to 2 node) 2))
       node
       ;; Facts are a whole-body analysis and most bodies hold no chain, so
       ;; they are computed the first time a found chain asks for them.

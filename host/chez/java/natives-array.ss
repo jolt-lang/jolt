@@ -1293,7 +1293,7 @@
       (jolt-array-vec a)
       (make-array-cast-miss a h)))
 ;; (aget ^doubles a i) / (aget ^floats a i) where the index is not proven a
-;; long, and Tier-0's every hinted flvector read: the double the array holds
+;; long: the double the array holds
 ;; (the back end makes a ^floats read's Float when one is wanted).
 (define (jolt-flaget a i h)
   (with-array-cast (a h 'load)

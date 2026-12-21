@@ -212,10 +212,6 @@
 ;; through emit-def-cached, which is unaffected by this flag.
 (let ((ssr (var-deref "jolt.backend-scheme" "set-source-reg!")))
   (when (procedure? ssr) (ssr #f)))
-;; And deferred fn compiles (compile-eval.ss): the mint's output is compiled as a
-;; file, where the mark would only be text the seed did not have before.
-(let ((sdf (var-deref "jolt.backend-scheme" "set-defer-fns!")))
-  (when (procedure? sdf) (sdf #f)))
 ;; The per-compilation inference/pass context run-passes threads (jolt.passes.types/
 ;; new-unit) instead of module-global state. Created LAZILY: the first re-mint off an
 ;; older seed has no new-unit var yet, but the mint never optimizes so it never
@@ -701,18 +697,27 @@
         (cons "jolt.passes.transducers" "jolt-core/jolt/passes/transducers.clj")
         (cons "jolt.passes.inline" "jolt-core/jolt/passes/inline.clj")
         (cons "jolt.passes.loop-maps" "jolt-core/jolt/passes/loop_maps.clj")
+        (cons "jolt.passes.string-loops" "jolt-core/jolt/passes/string_loops.clj")
         (cons "jolt.passes.edit-chains" "jolt-core/jolt/passes/edit_chains.clj")
         (cons "jolt.passes.types.lattice" "jolt-core/jolt/passes/types/lattice.clj")
+        (cons "jolt.passes.types.constraint" "jolt-core/jolt/passes/types/constraint.clj")
+        (cons "jolt.passes.types.annotations" "jolt-core/jolt/passes/types/annotations.clj")
         (cons "jolt.passes.types.check" "jolt-core/jolt/passes/types/check.clj")
         (cons "jolt.passes.types.records" "jolt-core/jolt/passes/types/records.clj")
+        (cons "jolt.passes.types.program" "jolt-core/jolt/passes/types/program.clj")
+        (cons "jolt.passes.types.fields" "jolt-core/jolt/passes/types/fields.clj")
+        (cons "jolt.passes.types.explain" "jolt-core/jolt/passes/types/explain.clj")
         (cons "jolt.passes.types.narrow" "jolt-core/jolt/passes/types/narrow.clj")
+        (cons "jolt.passes.types.summary" "jolt-core/jolt/passes/types/summary.clj")
         (cons "jolt.passes.types" "jolt-core/jolt/passes/types.clj")
+        (cons "jolt.passes.returns" "jolt-core/jolt/passes/returns.clj")
         (cons "jolt.passes" "jolt-core/jolt/passes.clj")
         (cons "jolt.backend-scheme.names" "jolt-core/jolt/backend_scheme/names.clj")
         (cons "jolt.backend-scheme.session" "jolt-core/jolt/backend_scheme/session.clj")
         (cons "jolt.backend-scheme.hoist" "jolt-core/jolt/backend_scheme/hoist.clj")
         (cons "jolt.backend-scheme.calls" "jolt-core/jolt/backend_scheme/calls.clj")
         (cons "jolt.backend-scheme.literals" "jolt-core/jolt/backend_scheme/literals.clj")
+        (cons "jolt.backend-scheme.dl" "jolt-core/jolt/backend_scheme/dl.clj")
         (cons "jolt.backend-scheme.once" "jolt-core/jolt/backend_scheme/once.clj")
         (cons "jolt.backend-scheme.fnsrc" "jolt-core/jolt/backend_scheme/fnsrc.clj")
         (cons "jolt.backend-scheme.ffi" "jolt-core/jolt/backend_scheme/ffi.clj")

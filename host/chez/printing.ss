@@ -192,11 +192,11 @@
        (pr-ns-maps?)
        (let ((ns (pr-ident-ns (jolt-nth (seq-first s) 0))))
          (and ns
-              (let all-ns? ((s (jolt-seq (seq-more s))))
+              (let all-ns? ((s (seq-step s)))
                 (if (jolt-nil? s)
                     ns
                     (let ((n (pr-ident-ns (jolt-nth (seq-first s) 0))))
-                      (and n (string=? n ns) (all-ns? (jolt-seq (seq-more s)))))))))))
+                      (and n (string=? n ns) (all-ns? (seq-step s))))))))))
 ;; lift-ns's strip-ns: the key without its namespace, keeping its kind
 (define (pr-strip-ns k)
   (if (keyword? k) (keyword #f (keyword-t-name k)) (jolt-symbol #f (symbol-t-name k))))
@@ -453,7 +453,7 @@
                      ((pr-past-limit? lim i) (put-string p (if (fx=? i 0) "..." " ...")))
                      (else (unless (fx=? i 0) (put-string p " "))
                            (pr-to! p (seq-first s))
-                           (loop (jolt-seq (seq-more s)) (fx+ i 1))))))
+                           (loop (seq-step s) (fx+ i 1))))))
            (put-string p ")"))))
     (else (put-string p (jolt-pr-readable-base x)))))
 ;; A map's entries in iteration order -- the order pmap-fold's cons-accumulation
@@ -580,7 +580,7 @@
             ((pr-past-limit? lim i) (put-string p (if (fx=? i 0) "..." " ...")))
             (else (unless (fx=? i 0) (put-string p " "))
                   (pr-to! p (seq-first s))
-                  (loop (jolt-seq (seq-more s)) (fx+ i 1))))))
+                  (loop (seq-step s) (fx+ i 1))))))
   (put-string p close))
 ;; print-map over a seq of entries (or [k v] pairs). lift-ns has to see every
 ;; key before the opening brace when it can lift, so the seq is walked twice;
@@ -600,7 +600,7 @@
                       (pr-to! p (if ns (pr-strip-ns k) k)))
                     (put-string p " ")
                     (pr-to! p (jolt-nth e 1))
-                    (loop (jolt-seq (seq-more s)) (fx+ i 1))))))
+                    (loop (seq-step s) (fx+ i 1))))))
     (put-string p "}")))
 
 ;; __pr-str1: render ONE value readably (the overlay's pr-str joins these).

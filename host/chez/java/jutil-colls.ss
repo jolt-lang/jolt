@@ -223,7 +223,7 @@
     (if (null? kvs) m
         (begin (record-method-dispatch m "put" (jolt-list (car kvs) (cadr kvs)))
                (loop (cddr kvs))))))
-;; what that emitted code answers, for the interpreters (interp.ss, ondemand.ss):
+;; what that emitted code answers, for the on-demand analyzer (ondemand.ss):
 ;; a new collection of x's class, each element through quoted
 (define (jutil-rebuild x quoted)
   (let ((class (jutil-rebuild-class x)) (items (map quoted (jutil-rebuild-items x))))

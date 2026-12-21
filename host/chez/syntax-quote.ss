@@ -51,7 +51,7 @@
                   (let inner ((s (jolt-seq (car ps))) (a acc))
                     (if (jolt-nil? s)
                         a
-                        (inner (jolt-seq (seq-more s)) (cons (seq-first s) a)))))))))
+                        (inner (seq-step s) (cons (seq-first s) a)))))))))
 
 ;; The parts from the first splice on, each as the seqable lazy-concat-seq walks:
 ;; a marked item is a one-element list, a splice is itself. A jolt list of them,

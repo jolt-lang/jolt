@@ -27,11 +27,10 @@ sed -n '/(load "host\/chez\/scheme-adapter-runtime.ss")/,/(load "host\/chez\/cli
   | grep -v '^host/chez/cli-tail\.ss$' > "$tmp/cli"
 
 # build.ss's bld-runtime-manifest loads, in order, with the tagged loads resolved
-# to the concrete seed/interp/compile-eval loads they stand for (via bld-tagged-loads).
+# to the concrete seed/ondemand/compile-eval loads they stand for (via bld-tagged-loads).
 sed -n '/define bld-runtime-manifest/,/define bld-tagged-loads/p' host/chez/build.ss \
   | sed -e "s/'prelude/host\/chez\/seed\/prelude.ss/" \
         -e "s/'image/host\/chez\/seed\/image.ss/" \
-        -e "s/'interp/host\/chez\/interp.ss/" \
         -e "s/'ondemand/host\/chez\/ondemand.ss/" \
         -e "s/'compile-eval/host\/chez\/compile-eval.ss/" \
   | grep -oE 'host/chez/[a-zA-Z0-9_/.-]+\.ss' > "$tmp/manifest"

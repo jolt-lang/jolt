@@ -187,7 +187,7 @@
                 (append (reverse (filter values (map bld-lazy-load-path (bld-file-lines (car ps))))) acc))))))
 ;; The seed's lazy units, split out of the inlined seed as flat.ss is emitted
 ;; (build.ss bld-emit-seed-split!), compiled beside the lazy shims as "lazy:NAME".
-(define jb-seed-lazy-units '("prelude-tools" "compiler-back"))
+(define jb-seed-lazy-units '("prelude-tools"))
 (define (jb-lazy-fasl-name path) (string-append "lazy:" path))
 (define (jb-lazy-fasl-name? name)
   (and (> (string-length name) 5) (string=? (substring name 0 5) "lazy:")))
@@ -258,8 +258,7 @@
 (scheme-start
   (lambda args
     (jolt-startup-profile-mark! \"heap built (scheme-start entered)\")
-    ;; this process can spawn copies of itself: the async AOT worker's gate
-    ;; (loader.ss aot-worker-capable?)
+    ;; The launcher can report its own path through jolt.host/self-exe.
     (set! jolt-standalone-binary #t)
     (set-source-roots! " (ldr-install-roots-str) ")
     (jolt-startup-profile-mark! \"source roots + data readers\")
@@ -667,8 +666,6 @@
       "(define (jb-load-build-subsystem!)\n"
       "  (unless jb-build-subsystem-loaded\n"
       "    (set! jb-build-subsystem-loaded #t)\n"
-      ;; build.ss and emit-image.ss read the compiler's back half as they load
-      "    (jolt-ensure-compiler-back!)\n"
       ;; the subsystem source is a blob entry; everything it then reads (the
       ;; runtime .ss closure) is in the same blob, found through the same index.
       "    (let ((jb-build-subsystem-src\n"

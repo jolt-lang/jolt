@@ -2147,9 +2147,9 @@
             ;; a MapEntry, not any pair: each element is cast to Map$Entry, so a
             ;; plain [k v] vector here is the ClassCastException
             ((jolt-map-entry? e)
-             (loop (jolt-seq (seq-more s)) (f (pvec-nth-d e 0 jolt-nil) (pvec-nth-d e 1 jolt-nil) acc)))
+             (loop (seq-step s) (f (pvec-nth-d e 0 jolt-nil) (pvec-nth-d e 1 jolt-nil) acc)))
             ((jolt-host-entry e)
-             => (lambda (kv) (loop (jolt-seq (seq-more s)) (f (car kv) (cdr kv) acc))))
+             => (lambda (kv) (loop (seq-step s) (f (car kv) (cdr kv) acc))))
             ;; the cast lets null through and getKey fails on it
             ((jolt-nil? e)
              (throw-jvm (quote NullPointerException) "nil where a java.util.Map$Entry is required"))
@@ -2593,7 +2593,7 @@
                         (let ((k (range-rest-count cr)))
                           (if k (+ m k) (loop (jolt-seq cr) m)))
                         m)))
-                 (else (loop (jolt-seq (seq-more s)) (fx+ n 1))))))
+                 (else (loop (seq-step s) (fx+ n 1))))))
         ;; a plain defrecord answers from its slots ahead of the arm walk
         ;; (records-coll.ss jrec-plain?, loaded later — resolved at call time;
         ;; jrec? first so nothing reaches it before a record can exist)

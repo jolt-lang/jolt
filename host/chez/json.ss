@@ -1312,7 +1312,7 @@
                         (begin
                           (unless first? (put-char! #\,))
                           (if (emit-val! (seq-first cur))
-                              (loop (jolt-seq (seq-more cur)) #f)
+                              (loop (seq-step cur) #f)
                               #f))))))))
 
         ;; Emit any supported Clojure value; returns #t on success, #f to bail out.

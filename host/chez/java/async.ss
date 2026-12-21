@@ -1173,13 +1173,26 @@
       (and (async-chan-closed? ch) (null? (async-chan-alt-putters ch)))))
 (define (ac-port-take/handler! ch fh)
   (ac-locked ch
-    (if (ac-take-ready?/locked ch)
-        (let ((cb (fh-call "__claim-handler" fh)))
-          (if (jolt-nil? cb) jolt-nil (make-jolt-reduced (ac-poll!/locked ch))))
-        (begin
-          (ac-check-pending! ch #f)
-          (ac-add-taker! ch (alt-handler-foreign fh))
-          jolt-nil))))
+    (cond
+      ((ac-take-ready?/locked ch)
+       (let ((cb (fh-call "__claim-handler" fh)))
+         (if (jolt-nil? cb) jolt-nil (make-jolt-reduced (ac-poll!/locked ch)))))
+      ((jolt-truthy? (fh-call "blockable?" fh))
+       (ac-check-pending! ch #f)
+       (ac-add-taker! ch (alt-handler-foreign fh))
+       jolt-nil)
+      (else (ac-try/handler! fh (lambda () (ac-poll!/locked ch))
+                             (lambda (r) (not (eq? r ac-poll-empty))) values)))))
+;; poll!'s and offer!'s Handler, forwarded by a port of your own, is not
+;; blockable: the op meets a parked partner as poll! and offer! do, and one that
+;; cannot complete now answers nil and leaves nothing waiting on the channel.
+(define (ac-try/handler! fh try done? answer)
+  (if (jolt-truthy? (fh-call "active?" fh))
+      (let ((r (try)))
+        (if (done? r)
+            (begin (fh-call "__claim-handler" fh) (make-jolt-reduced (answer r)))
+            jolt-nil))
+      jolt-nil))
 ;; would a put go in now without waiting (ac-try-give!/locked's 'ok arms, minus
 ;; handing to an alt-taker, which a registration + notify pairs instead)
 (define (ac-put-room?/locked ch)
@@ -1197,10 +1210,13 @@
          (cond ((jolt-nil? cb) jolt-nil)
                ((async-chan-closed? ch) (make-jolt-reduced #f))
                (else (ac-try-give!/locked ch v) (make-jolt-reduced #t)))))
-      (else
+      ((jolt-truthy? (fh-call "blockable?" fh))
        (ac-check-pending! ch #t)
        (ac-add-putter! ch (alt-handler-foreign fh) v)
-       jolt-nil))))
+       jolt-nil)
+      (else (ac-try/handler! fh (lambda () (ac-try-give!/locked ch v))
+                             (lambda (r) (not (eq? r 'full)))
+                             (lambda (r) (eq? r 'ok)))))))
 
 (define (jolt-async-put! ch v . rest)
   (let* ((cb (if (pair? rest) (car rest) jolt-nil))
@@ -1677,7 +1693,9 @@
 (cca-def! "take!" (lambda (ch cb . args)
   (if (async-chan? ch) (apply jolt-async-take! ch cb args)
       (apply jolt-invoke (var-deref "clojure.core.async" "__custom-take!") ch cb args))))
-(cca-def! "offer!" jolt-async-offer!)
+(cca-def! "offer!" (lambda (ch v)
+  (if (async-chan? ch) (jolt-async-offer! ch v)
+      (jolt-invoke (var-deref "clojure.core.async" "__custom-offer!") ch v))))
 (cca-def! "go-spawn" async-go-spawn)
 ;; thread-spawn: always a real OS thread, whatever *go-backend* says (thread
 ;; is the documented escape; the go macro dispatches, thread must not).
@@ -1686,7 +1704,9 @@
 ;; io-thread / (thread-call f :io) spawns through.
 (cca-def! "fiber-spawn" async-fiber-spawn)
 ;; non-blocking primitives also used by the Clojure overlay and external callers.
-(cca-def! "__poll!" jolt-async-poll!)
+(cca-def! "__poll!" (lambda (ch)
+  (if (async-chan? ch) (jolt-async-poll! ch)
+      (jolt-invoke (var-deref "clojure.core.async" "__custom-poll!") ch))))
 (cca-def! "__offer!" jolt-async-offer!)
 ;; alts! entry point — handler-registration, not poll loop
 (cca-def! "__do-alts" jolt-async-do-alts)   ; (ports priority? [blocking?])

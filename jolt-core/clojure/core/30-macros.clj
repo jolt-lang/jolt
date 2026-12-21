@@ -1405,15 +1405,19 @@
         protos (remove nil? (map first groups))
         specs (mapcat rest groups)
         methods (merge-method-specs cls specs)
-        order (distinct (map (fn [x] (name (first x))) specs))]
-    ;; the site's layout is built as its code LOADS, the JVM's compile of the
-    ;; reify class: a protocol redefined after that is not the one the site
-    ;; implements (records-dispatch.ss reify-site-shape)
-    `(make-reified-at
-       (jolt.host/load-time-value (jolt.host/reify-site-shape [[~@order] [~@(map checked-protocol-key protos)] ~cls]))
-       ~@(map (fn [k] `(fn ~@(map (fn [x] `(~(vary-meta (nth x 1) assoc :jolt/type-method true :jolt/objx cls) ~@(method-recur-body (nth x 1) (body-sym-names (drop 2 x)) (drop 2 x))))
-                                  (get methods k))))
-              order))))
+        order (distinct (map (fn [x] (name (first x))) specs))
+        ;; The layout is built when the code loads, before a protocol it
+        ;; implements can be redefined (records-dispatch.ss reify-site-shape).
+        instance `(make-reified-at
+                    (jolt.host/load-time-value (jolt.host/reify-site-shape [[~@order] [~@(map checked-protocol-key protos)] ~cls]))
+                    ~@(map (fn [k] `(fn ~@(map (fn [x] `(~(vary-meta (nth x 1) assoc :jolt/type-method true :jolt/objx cls) ~@(method-recur-body (nth x 1) (body-sym-names (drop 2 x)) (drop 2 x))))
+                                               (get methods k))))
+                           order))]
+    ;; The JVM drops source positions and evaluates the remaining metadata
+    ;; values in the enclosing scope when the instance is constructed.
+    (if-let [m (not-empty (dissoc (meta &form) :line :column :file))]
+      `(with-meta ~instance ~m)
+      instance)))
 
 (defmacro defrecord [name-sym fields & body]
   (let [tn (name name-sym)
@@ -1511,12 +1515,15 @@
      (~(symbol (str "." (name method-name))) target# ~@args)))
 
 ;; definline — experimental: defines a named fn whose body is the expansion
-;; template applied to the arg symbols, like clojure.core (the :inline meta is
-;; not stored, so calls are never expanded inline — behavior-compatible).
+;; template applied to the arg symbols, like clojure.core, and stores the
+;; template in the var's :inline metadata so direct calls expand through it.
 (defmacro definline
   [name & decl]
   (let [[pre-args [args expr]] (split-with (comp not vector?) decl)]
-    `(defn ~name ~@pre-args ~args ~(apply (eval (list `fn args expr)) args))))
+    `(do
+       (defn ~name ~@pre-args ~args ~(apply (eval (list `fn args expr)) args))
+       (alter-meta! (var ~name) assoc :inline (fn ~name ~args ~expr))
+       (var ~name))))
 
 ;; --- eduction ---------------------------------------------------------------
 ;; Here rather than with transduce (22-coll) because Eduction is a deftype.

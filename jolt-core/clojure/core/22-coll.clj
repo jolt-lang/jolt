@@ -32,8 +32,12 @@
       ((get (jolt.host/ref-get m :ops) :entry-at) m k)
       (when (contains? m k) (jolt.host/map-entry k (get m k))))
     ;; a java.util.Map has no Clojure key object to preserve, and neither does a
-    ;; transient (the JVM's TransientHashMap.entryAt mints from the probe key too)
-    (or (instance-check java.util.Map m) (jolt.host/transient-associative? m))
+    ;; transient (the JVM's TransientHashMap.entryAt mints from the probe key too).
+    ;; The transient test goes first: it is a few field reads, while a transient
+    ;; has no instance? kind key, so the Map check walks every arm (~1 us). Either
+    ;; order gives the same answer -- the clauses are or'd and neither throws.
+    (or (jolt.host/transient-associative? m)
+        (instance-check java.util.Map m))
     (when (contains? m k) (jolt.host/map-entry k (get m k)))
     :else (throw (jolt.host/throwable
                   "java.lang.IllegalArgumentException"

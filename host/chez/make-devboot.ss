@@ -18,7 +18,6 @@
 (set-chez-ns! "user")
 (load "host/chez/host-contract.ss")
 (load "host/chez/seed/image.ss")
-(load "host/chez/interp.ss")
 (load "host/chez/ondemand.ss")
 (load "host/chez/compile-eval.ss")
 ;; cli-core.ss is inlined into the emitted image below, but it also has to be
@@ -80,14 +79,11 @@
   ;; for an open-world BUILD, not for `jolt run`, and it made the dev CLI's traces
   ;; strictly worse than the released binary's — the source-mapped-trace smoke
   ;; checks pass in source mode and failed only against a fresh cache.
-  ;; defer-fns: every top-level fn def compiles as it loads, called or not.
   (put-string out "\n;; === restore runtime compile settings after the build driver ===\n")
   (put-string out "(let ((scv (var-deref \"jolt.backend-scheme\" \"set-var-cache!\")))\n")
   (put-string out "  (when (procedure? scv) (scv #t)))\n")
   (put-string out "(let ((ssr (var-deref \"jolt.backend-scheme\" \"set-source-reg!\")))\n")
   (put-string out "  (when (procedure? ssr) (ssr #t)))\n")
-  (put-string out "(let ((sdf (var-deref \"jolt.backend-scheme\" \"set-defer-fns!\")))\n")
-  (put-string out "  (when (procedure? sdf) (sdf #t)))\n")
   ;; Runtime source embeds (bytevector values, 1B/char).
   (put-string out "\n;; === embedded runtime source ===\n")
   (for-each (lambda (path)

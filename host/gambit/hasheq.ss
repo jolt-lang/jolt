@@ -584,6 +584,8 @@ function joltSymbolHash(ns, name) { return joltHashCombine(joltM3Chars(name), jo
     ((keyword? x) (keyword-t-khash x))
     ;; Fixnum: all fixnums use hashLong (count=8) matching JVM's Long.hasheq.
     ((fixnum? x) (murmur3-hash-long-flat x))
+    ;; As on Chez: Boolean.hashCode, and a boolean is in hash-fast-probes.
+    ((boolean? x) (if x 1231 1237))
     ((string? x) (string-hasheq x))
     ;; As on Chez: a char is in hash-fast-probes.
     ((char? x) (char->integer x))

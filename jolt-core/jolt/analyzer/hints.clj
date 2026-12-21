@@ -222,7 +222,8 @@
 ;; compiler's: a tag on the target or on the local it reads, the class of a let
 ;; or loop init (a constructor, a literal, another such local, a call to a var
 ;; tagged with a class), a catch binding's class. A tag naming no class jolt
-;; knows, or a primitive, gives nil.
+;; knows, or a primitive, gives nil (never resolve-class-hint's false, which
+;; reads as a type to a caller that asks nil?).
 (defn tag-class [ctx tag]
   (let [nm (cond (form-sym? tag) (if (form-sym-ns tag) nil (form-sym-name tag))
                  (string? tag) tag
@@ -232,8 +233,8 @@
         (cond (= :class (:kind r)) (:name r)
               ;; a deftype's name is a var here, and so is an import of it
               (= :var (:kind r)) (or (deftype-var-class (:ns r) (:name r))
-                                     (resolve-class-hint nm))
-              :else (resolve-class-hint nm))))))
+                                     (resolve-class-hint nm) nil)
+              :else (or (resolve-class-hint nm) nil))))))
 (defn sym-tag-class [ctx sym]
   (let [m (form-sym-meta sym)] (when m (tag-class ctx (get m :tag)))))
 (declare node-jclass reflect-arg-classes var-ref-jtype tag-jtype)
@@ -618,6 +619,9 @@
     (cond (nil? v) :unknown
           (nil? tag) nil
           :else (let [t (tag-jtype ctx tag)] (when-not (jvm-prims t) t)))))
+(defn- const-jtype [v]
+  (let [c (const-jvm-class v)]
+    (cond (= :null c) "null" (string? c) c :else (const-jclass v))))
 (defn jvm-type [ctx node env]
   (if (:jtag node)
     :unknown
@@ -626,8 +630,7 @@
       ;; VarExpr: an Object, or the var's class :tag. Never a primitive: a var
       ;; holds a boxed value, so a ^double var still reaches a call boxed.
       :var (var-ref-jtype ctx node)
-      :const (let [v (:val node) c (const-jvm-class v)]
-               (cond (= :null c) "null" (string? c) c :else (const-jclass v)))
+      :const (const-jtype (:val node))
       :if (if-jtype (jvm-type ctx (:then node) env) (jvm-type ctx (:else node) env))
       :do (jvm-type ctx (:ret node) env)
       :let (jvm-type ctx (:body node)
@@ -644,7 +647,9 @@
       :recur :recur
       ;; a loop or try as an argument compiles as a call to a fn: an Object
       (:loop :try :fn :throw) nil
-      (:vector :set :map :quote :bigdec :host-new) (node-jclass ctx node env)
+      (:vector :set :map :quote :bigdec) (node-jclass ctx node env)
+      ;; the JVM knows the class even when jolt's table does not
+      :host-new (or (node-jclass ctx node env) :unknown)
       :unknown)))
 ;; The classes a static call no overload fits reflects on, a primitive as its
 ;; box and an Object or a null as an Object, or nil when an argument's type is
@@ -878,25 +883,6 @@
                                (:arities node)))
     node))
 
-;; A def's ^long/^double name hint on its init, given also to the init's
-;; :reenv, so analyzer analyze-in gives a recompiled init the same.
-(defn with-def-ret-nhint [node kind]
-  (let [node (with-ret-nhint node kind)]
-    (if (and kind (= :fn (:op node)) (:reenv node))
-      (assoc-in node [:reenv :jolt.analyzer/ret-nhint] kind)
-      node)))
-
-;; ---- the env a :fn's or :loop's source is analyzed in again -----------------
-;; When Tier-0 compiles it hot (analyzer analyze-in): the env it sat in, so it
-;; names the classes it named and knows what was known about each local it
-;; captures -- but not the locals, nor (given NAMES) what is known about the
-;; others, which would keep the enclosing scope's maps alive for as long as the
-;; fn -- plus the FILE and LINE-BASE its classes are numbered from.
-(def ^:private local-info-keys [:hints :dcasts :pcasts :jclasses :jlocals :jprims :nkinds :akinds])
-;; ENV with what ENV* (a loop's body env) knows about each local
-(defn with-local-info [env env*] (merge env (select-keys env* local-info-keys)))
-;; ENV with the numeric and array kinds of NAMES forgotten (a new binding
-;; shadows them)
 ;; New locals shadow what the env knew about the same names. Each table is
 ;; rebuilt only when it holds one of them: an update per table copied the whole
 ;; env (and assoc'd an absent table as nil) at every binding.
@@ -906,30 +892,7 @@
               (if (and m (some (fn [n] (contains? m n)) names))
                 (assoc e k (reduce dissoc m names))
                 e)))
-          env [:hints :dcasts :pcasts :jclasses :jlocals :jprims :nkinds :akinds]))
-;; ENV with the params' numeric and array kinds (PP: parse-params), for a site
-;; analyzed again with them as plain locals (Tier-0 loop OSR, interp.ss
-;; t0-osr-source)
-(defn with-param-kinds [env pp]
-  (let [put (fn [k] (fn [e pr] (assoc-in e [k (nth pr 0)] (nth pr 1))))]
-    (as-> env e (reduce (put :nkinds) e (:nhints pp)) (reduce (put :akinds) e (:ahints pp)))))
-;; A :jlocals entry whose type was already asked for is kept as that type
-;; (local-jtype answers either the same): not its init and the env it was bound
-;; in, which the site would otherwise keep.
-(defn- settled-jlocals [m]
-  (reduce-kv (fn [acc nm j]
-               (let [v (when (and (map? j) (not (:tag j)) (:memo j)) @(:memo j))]
-                 (if (some? v) (assoc acc nm v) acc)))
-             m m))
-(defn site-reenv [env names file line-base]
-  (reduce (fn [e k] (if-let [m (get env k)]
-                      (let [m (if names (select-keys m names) m)]
-                        (assoc e k (if (= k :jlocals) (settled-jlocals m) m)))
-                      e))
-          (assoc (apply dissoc env :locals :recur :recur-arity :recur-prims :recur-blocked
-                        :recur-casts :recur-nkinds local-info-keys)
-                 :jolt.analyzer/file file :jolt.analyzer/line-base line-base)
-          local-info-keys))
+          env [:hints :dcasts :pcasts :jclasses :jlocals :jprims]))
 
 ;; ---- functional-interface coercion of a hinted let binding (Clojure 1.12) ---
 ;; (let [^java.util.function.Predicate p even?] (.test p 2)): a binding hinted

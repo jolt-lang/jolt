@@ -93,7 +93,7 @@
 ;; are QUOTED ((str ["x"]) => "[\"x\"]"), matching the JVM (a collection's
 ;; toString is readable). jolt-pr-readable resolves at call time.
 ;; A host type whose own toString must win over the rendering below — set by
-;; records.ss for a deftype/record that declares one. Returns the string, or #f to
+;; records-dispatch.ss for a deftype/record that declares one. Returns the string, or #f to
 ;; fall through. Kept as one hook rather than a registry arm because the arms are
 ;; only reached for values no branch here claims, and a record is claimed.
 (define str-tostring-hook #f)
@@ -110,7 +110,7 @@
        (str-coll-render v))
       (else (jolt-str-render-one v)))))
 ;; A string renders as itself. jolt-str-one asks the toString hook first, but
-;; that hook only ever answers for a record (protocols.ss), so a string can skip
+;; that hook only ever answers for a record, so a string can skip
 ;; it and the type cond behind it: strings are most of what str is handed.
 (define (jolt-str-piece v) (if (string? v) v (jolt-str-one v)))
 ;; Fixed entries for two and three arguments — the arities library code

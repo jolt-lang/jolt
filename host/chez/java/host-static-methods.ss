@@ -206,7 +206,7 @@
     (if (jolt-nil? s)
         h
         (let ((e (seq-first s)))
-          (loop (jolt-seq (seq-more s))
+          (loop (seq-step s)
                 (i32 (+ h (bitwise-xor (jolt-java-hashcode (jolt-nth e 0))
                                        (jolt-java-hashcode (jolt-nth e 1))))))))))
 (define ap-map-statics
@@ -318,7 +318,7 @@
         (let loop ((s (jolt-seq x)) (m empty))
           (if (jolt-nil? s) m
               (let ((e (seq-first s)))
-                (loop (jolt-seq (seq-more s)) (assoc m (jolt-nth e 0) (jolt-nth e 1))))))
+                (loop (seq-step s) (assoc m (jolt-nth e 0) (jolt-nth e 1))))))
         (let loop ((xs (if (jolt-nil? x) '() (seq->list (jolt-seq x)))) (m empty))
           (cond ((null? xs) m)
                 ((null? (cdr xs)) (throw-jvm (quote IllegalArgumentException)
@@ -859,6 +859,24 @@
           (loop (fx+ i 1)
                 (bitwise-ior (bitwise-arithmetic-shift-left r 1)
                              (bitwise-and (bitwise-arithmetic-shift-right v i) 1)))))))
+;; At most eight decimal digits fit a fixnum even on 32-bit Chez.
+;; Let the shared parser handle longer strings and report all failures.
+(define (parse-long-decimal s)
+  (or (and (string? s)
+           (let ((n (string-length s)))
+             (and (fx<=? 1 n 8)
+                  (let* ((c (string-ref s 0))
+                         (negative? (char=? c #\-))
+                         (start (if (or negative? (char=? c #\+)) 1 0)))
+                    (and (fx<? start n)
+                         (let loop ((i start) (acc 0))
+                           (if (fx=? i n)
+                               (if negative? (fx- 0 acc) acc)
+                               (let ((digit (fx- (char->integer (string-ref s i)) 48)))
+                                 (and (fx<=? 0 digit 9)
+                                      (loop (fx+ i 1) (fx+ (fx* acc 10) digit)))))))))))
+      (parse-int-or-throw s 10 "long")))
+
 (register-class-statics! "Long"
   (list (cons "TYPE" "long")
         (cons "MAX_VALUE" (->num 9223372036854775807))
@@ -887,7 +905,7 @@
         (cons "remainderUnsigned" (lambda (a b) (unsigned-divide remainder (jolt-unbox-long a) (jolt-unbox-long b) 64)))
         (cons "toUnsignedString" (case-lambda ((a) (unsigned-string (jolt-unbox-long a) '() 64)) ((a r) (unsigned-string (jolt-unbox-long a) (list r) 64))))
         (cons "parseLong" (case-lambda
-                            ((s) (parse-int-or-throw s 10 "long"))
+                            ((s) (parse-long-decimal s))
                             ((s r) (parse-int-or-throw s (jolt-unbox-int r) "long"))
                             ((s b e r) (parse-int-range s b e r "long"))))
         (cons "decode" (lambda (s) (decode-or-throw s "long")))
@@ -1949,6 +1967,13 @@
               (make-static-deferred (lambda () (jolt-invoke (var-deref "clojure.core" "sorted-set")))))))
 (register-class-ctor! "SeqIterator" (lambda (s) (make-jiterator (jolt-seq s))))
 (register-class-ctor! "clojure.lang.SeqIterator" (lambda (s) (make-jiterator (jolt-seq s))))
+;; new Cons(first, more) / new Cons(meta, first, more): always a Cons cell,
+;; even over a nil rest (clojure.core/cons makes a PersistentList there). The
+;; constructor an ISeq deftype's cons method reaches for, as on the JVM.
+(register-class-ctor! "clojure.lang.Cons"
+  (case-lambda
+    ((x more) (make-cseq x (jolt-seq more) sk-cons jolt-nil))
+    ((m x more) (make-cseq x (jolt-seq more) sk-cons m))))
 (register-class-statics! "RT"
   (list (cons "classForName" class-for-name) (cons "classForNameNonLoading" class-for-name)))
 (register-class-statics! "clojure.lang.RT"

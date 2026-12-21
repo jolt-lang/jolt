@@ -1006,14 +1006,15 @@
 ;; register-hash-arm! instead of set!-wrapping jolt-hash — the arms are disjoint
 ;; types, checked before the base cases, so the full behavior is gathered here plus
 ;; the registry rather than scattered across a set! chain (cf. register-str-render!).
-;; Narrower than the printer's set: only nil, keywords, symbols, fixnums and
-;; strings are answered before the arm walk, so chars, flonums, bignums and ratios
-;; all still reach the arms and an arm claiming one of those is legal.
+;; Narrower than the printer's set: nil, keywords, symbols, fixnums, booleans,
+;; strings, chars, procedures, jolt's collections, defrecords and classes are
+;; answered before the arm walk, so flonums, bignums and ratios still reach the
+;; arms and an arm claiming one of those is legal.
 ;; Built on demand, not at load: interning a keyword needs hasheq.ss, which
 ;; rt.ss loads after this file. Every arm registers later still.
 (define (hash-fast-probes)
   (append
-   (list jolt-nil (keyword #f "k") (jolt-symbol #f "s") 0 "s" #\c
+   (list jolt-nil (keyword #f "k") (jolt-symbol #f "s") 0 "s" #\c #t #f
          ;; as in eq-fast-probes: every type jolt-hash / jolt-hasheq answers
          ;; ahead of the walk, sets included. Procedures hash by identity
          ;; (procedure-hasheq, hasheq.ss) ahead of the walk too.
@@ -1057,6 +1058,7 @@
         ((keyword-t? x) (keyword-t-khash x))
         ((symbol-t? x) (jolt-hasheq x))
         ((fixnum? x) (jolt-hasheq x))
+        ((boolean? x) (if x 1231 1237))
         ((string? x) (jolt-hasheq x))
         ((char? x) (jolt-hasheq x))
         ;; identity hasheq (hasheq.ss loads later; resolved at call time), in

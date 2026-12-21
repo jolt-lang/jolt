@@ -13,8 +13,19 @@
 (def day-names
   ["MONDAY" "TUESDAY" "WEDNESDAY" "THURSDAY" "FRIDAY" "SATURDAY" "SUNDAY"])
 
+(defn- lower? [c] (let [x (int c)] (and (>= x 97) (<= x 122))))
 (defn upper [s]
-  (apply str (map (fn [c] (if (and (>= (int c) 97) (<= (int c) 122)) (char (- (int c) 32)) c)) s)))
+  (let [n (count s)]
+    (if (loop [i 0] (and (< i n) (or (lower? (nth s i)) (recur (inc i)))))
+      (apply str (map (fn [c] (if (lower? c) (char (- (int c) 32)) c)) s))
+      s)))
+
+(defn camel-name
+  "A constant's name in the camel case its toString has: HALF_DAYS is HalfDays."
+  [nm]
+  (apply str (map (fn [part] (str (subs part 0 1) (.toLowerCase (subs part 1)))) (.split nm "_"))))
+(defn field-label "A field's toString, AM/PM spelled AmPm (AmPmOfDay)." [nm]
+  (.replace (camel-name nm) "Ampm" "AmPm"))
 
 (defn leap? [y]
   (and (zero? (mod y 4)) (or (not (zero? (mod y 100))) (zero? (mod y 400)))))
@@ -56,6 +67,14 @@
               (str "Invalid date 'February 29' as '" y "' is not a leap year")
               (str "Invalid date '" (nth month-names (dec m)) " " d "'"))))))
 
+;; LocalDate.ofYearDay's: the year, the day of the year, then a leap day.
+(defn check-year-day [y doy]
+  (check-field "Year" -999999999 999999999 y)
+  (when-not (<= 1 doy 366)
+    (throw (date-time-exception (str "Invalid value for DayOfYear (valid values 1 - 365/366): " doy))))
+  (when (and (= doy 366) (not (leap? y)))
+    (throw (date-time-exception (str "Invalid date 'DayOfYear 366' as '" y "' is not a leap year")))))
+
 ;; LocalTime.of's checks, field by field.
 (defn check-time [h m s n]
   (check-field "HourOfDay" 0 23 h)
@@ -94,9 +113,55 @@
 
 (def chrono-field-index (zipmap chrono-fields (range)))
 
+;; field -> [minimum smallest-maximum largest-maximum base-unit range-unit], for
+;; ChronoField and then IsoFields and JulianFields, whose own units are named here
+;; as IsoFields names them.
+(def field-specs
+  (let [npd nanos-per-day
+        fixed (fn [lo hi base range] [lo hi hi base range])
+        max-year 999999999]
+    {"NANO_OF_SECOND" (fixed 0 999999999 "NANOS" "SECONDS")
+     "NANO_OF_DAY" (fixed 0 (dec npd) "NANOS" "DAYS")
+     "MICRO_OF_SECOND" (fixed 0 999999 "MICROS" "SECONDS")
+     "MICRO_OF_DAY" (fixed 0 (dec (quot npd 1000)) "MICROS" "DAYS")
+     "MILLI_OF_SECOND" (fixed 0 999 "MILLIS" "SECONDS")
+     "MILLI_OF_DAY" (fixed 0 86399999 "MILLIS" "DAYS")
+     "SECOND_OF_MINUTE" (fixed 0 59 "SECONDS" "MINUTES")
+     "SECOND_OF_DAY" (fixed 0 86399 "SECONDS" "DAYS")
+     "MINUTE_OF_HOUR" (fixed 0 59 "MINUTES" "HOURS")
+     "MINUTE_OF_DAY" (fixed 0 1439 "MINUTES" "DAYS")
+     "HOUR_OF_AMPM" (fixed 0 11 "HOURS" "HALF_DAYS")
+     "CLOCK_HOUR_OF_AMPM" (fixed 1 12 "HOURS" "HALF_DAYS")
+     "HOUR_OF_DAY" (fixed 0 23 "HOURS" "DAYS")
+     "CLOCK_HOUR_OF_DAY" (fixed 1 24 "HOURS" "DAYS")
+     "AMPM_OF_DAY" (fixed 0 1 "HALF_DAYS" "DAYS")
+     "DAY_OF_WEEK" (fixed 1 7 "DAYS" "WEEKS")
+     "ALIGNED_DAY_OF_WEEK_IN_MONTH" (fixed 1 7 "DAYS" "WEEKS")
+     "ALIGNED_DAY_OF_WEEK_IN_YEAR" (fixed 1 7 "DAYS" "WEEKS")
+     "DAY_OF_MONTH" [1 28 31 "DAYS" "MONTHS"]
+     "DAY_OF_YEAR" [1 365 366 "DAYS" "YEARS"]
+     "EPOCH_DAY" (fixed -365243219162 365241780471 "DAYS" "FOREVER")
+     "ALIGNED_WEEK_OF_MONTH" [1 4 5 "WEEKS" "MONTHS"]
+     "ALIGNED_WEEK_OF_YEAR" (fixed 1 53 "WEEKS" "YEARS")
+     "MONTH_OF_YEAR" (fixed 1 12 "MONTHS" "YEARS")
+     "PROLEPTIC_MONTH" (fixed -11999999988 11999999999 "MONTHS" "FOREVER")
+     "YEAR_OF_ERA" [1 max-year (inc max-year) "YEARS" "FOREVER"]
+     "YEAR" (fixed (- max-year) max-year "YEARS" "FOREVER")
+     "ERA" (fixed 0 1 "ERAS" "FOREVER")
+     "INSTANT_SECONDS" (fixed Long/MIN_VALUE Long/MAX_VALUE "SECONDS" "FOREVER")
+     "OFFSET_SECONDS" (fixed -64800 64800 "SECONDS" "FOREVER")
+     "DAY_OF_QUARTER" [1 90 92 "DAYS" "QUARTER_YEARS"]
+     "QUARTER_OF_YEAR" (fixed 1 4 "QUARTER_YEARS" "YEARS")
+     "WEEK_OF_WEEK_BASED_YEAR" [1 52 53 "WEEKS" "WEEK_BASED_YEARS"]
+     "WEEK_BASED_YEAR" (fixed (- max-year) max-year "WEEK_BASED_YEARS" "FOREVER")
+     "JULIAN_DAY" (fixed -365240778574 365244221059 "DAYS" "FOREVER")
+     "MODIFIED_JULIAN_DAY" (fixed -365243178575 365241821058 "DAYS" "FOREVER")
+     "RATA_DIE" (fixed -365242499999 365242499634 "DAYS" "FOREVER")}))
+
 (def date-based-fields
-  #{"DAY_OF_WEEK" "DAY_OF_MONTH" "DAY_OF_YEAR" "EPOCH_DAY"
-    "MONTH_OF_YEAR" "PROLEPTIC_MONTH" "YEAR_OF_ERA" "YEAR" "ERA"})
+  #{"DAY_OF_WEEK" "ALIGNED_DAY_OF_WEEK_IN_MONTH" "ALIGNED_DAY_OF_WEEK_IN_YEAR" "DAY_OF_MONTH" "DAY_OF_YEAR"
+    "EPOCH_DAY" "ALIGNED_WEEK_OF_MONTH" "ALIGNED_WEEK_OF_YEAR" "MONTH_OF_YEAR" "PROLEPTIC_MONTH"
+    "YEAR_OF_ERA" "YEAR" "ERA"})
 
 ;; --- nano-of-day <-> h/m/s/nano ----------------------------------------------
 (defn hmsn->nano [h m s nano] (+ (* (+ (* h 3600) (* m 60) s) nanos-per-sec) nano))

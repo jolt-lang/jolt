@@ -29,6 +29,7 @@
 ((var-deref "jolt.backend-scheme" "set-prelude-mode!") #t)
 
 (define (anode src) (analyze (make-analyze-ctx "user") (jolt-ce-read src)))
+(define (built scm) (eval (read (open-input-string scm)) (interaction-environment)))
 
 (set-record-shapes! U (jolt-hash-map))
 (set-protocol-methods! U (jolt-hash-map))
@@ -85,5 +86,35 @@
 (wp-infer! U (jolt-vector sq2 use2))
 (gate-check "run-passes unboxes a hintless double fn"
        (gate-sub? (emit (run-passes sq2 (make-analyze-ctx "user") U)) "fl*") #t)
+
+;; constrained summaries feed the existing numeric annotation channel only when
+;; their result is proven; unknown and generic-integer results stay generic.
+(define mag-use (anode "(def mag-use (fn [] (+ (mag 3.0) 1.0)))"))
+(wp-infer! U (jolt-vector mag mag-use))
+(gate-check "proven summary double feeds fl arithmetic"
+       (gate-sub? (emit (run-passes mag-use (make-analyze-ctx "user") U)) "fl+") #t)
+
+(define unknown-local (anode "(def unknown-local (fn [x] (let [f (fn [y] (+ y 1.0))] (f x))))"))
+(gate-check "unknown local summary argument stays generic"
+       (gate-sub? (emit (run-passes unknown-local (make-analyze-ctx "user") U)) "fl+") #f)
+
+(define id-int (anode "(def id-int (fn [x] x))"))
+(define int-use (anode "(def int-use (fn [] (+ (id-int 2) 3)))"))
+(wp-infer! U (jolt-vector id-int int-use))
+(gate-check "generic integer summary does not become a long hint"
+       (gate-sub? (emit (run-passes int-use (make-analyze-ctx "user") U)) "jolt-l+") #f)
+
+(define dyn-mag (anode "(def ^:dynamic dyn-mag (fn [a] (* a 2.0)))"))
+(define dyn-mag-use (anode "(def dyn-mag-use (fn [] (+ (dyn-mag 3.0) 1.0)))"))
+(wp-infer! U (jolt-vector dyn-mag dyn-mag-use))
+(gate-check "dynamic return cannot feed fl arithmetic"
+       (gate-sub? (emit (run-passes dyn-mag-use (make-analyze-ctx "user") U)) "fl+") #f)
+
+(define predicate-summary
+  (anode "(def predicate-summary (fn [] (let [f (fn [x] (if (number? x) x :bad))] (let [y (f 1)] (keyword? y)))))"))
+(define predicate-summary-em (emit (run-passes predicate-summary (make-analyze-ctx "user") U)))
+(built predicate-summary-em)
+(gate-check "unresolved predicate does not change optimized runtime"
+       (jolt-truthy? (jolt-invoke0 (var-deref "user" "predicate-summary"))) #f)
 
 (gate-summary "numwp")
