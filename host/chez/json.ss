@@ -703,6 +703,8 @@
 ;; Returns the JSON string, or jolt-nil if obj (or proto-guard) requires
 ;; falling back to the Clojure encoder (custom types, protocol overrides,
 ;; non-finite floats in data.json, nil keys in jsonista/data.json, etc.).
+;; The callback arity returns nil only before invoking user code. It otherwise
+;; resumes any fallback at the current value using the supplied StringWriter.
 ;;
 ;; flags bitmask:
 ;;   1   : escape-slash?     ('/' -> '\/')
@@ -715,8 +717,16 @@
 ;;   128 : nil-key-as-empty? (nil map key -> ""; else bail)
 ;;   256 : js-sep-own?       (U+2028/U+2029 escaped by flag 4 alone, not by
 ;;                            flag 2, as data.json's :escape-js-separators has it)
-(define (jolt-json-generate-string obj flags proto-guard)
-  (let ((dw-array-impl (and (pvec? proto-guard) (json-dw-default-impls? proto-guard))))
+(define jolt-json-generate-string
+  (case-lambda
+    ((obj flags proto-guard)
+     (json-render-buffered obj flags proto-guard #f #f #f #f))
+    ((obj flags proto-guard key-fn value-fn writer write-fallback)
+     (json-render-buffered obj flags proto-guard key-fn value-fn writer write-fallback))))
+
+(define (json-render-buffered obj flags proto-guard key-fn value-fn writer write-fallback)
+  (let* ((dw-epoch jolt-proto-epoch)
+         (dw-array-impl (and (pvec? proto-guard) (json-dw-default-impls? proto-guard))))
    (if (and (pvec? proto-guard) (not dw-array-impl))
       jolt-nil
       (let* ((escape-slash?     (not (sa-ufx=? 0 (sa-ufxand flags 1))))
@@ -741,7 +751,8 @@
              (buf (make-string cap))
              (pos 0)
              (chunks '())
-             (chunks-total 0))
+             (chunks-total 0)
+             (writer-exposed? #f))
 
         (define (ensure! extra)
           (let ((need (fx+ pos extra)))
@@ -1273,8 +1284,8 @@
                               (loop (seq-step cur) #f)
                               #f))))))))
 
-        ;; Emit any supported Clojure value; returns #t on success, #f to bail out.
-        (define (emit-val! x)
+        ;; Emit a supported value; returns #t on success or #f on bailout.
+        (define (emit-default-val! x)
           (cond
             ((fixnum? x)
              (put-fixnum! x)
@@ -1352,22 +1363,73 @@
                      #f)))
             (else #f)))
 
+        (define (buffer-string)
+          (if (null? chunks)
+              (substring buf 0 pos)
+              (let* ((total (fx+ chunks-total pos))
+                     (out (make-string total)))
+                (when (fx>? pos 0)
+                  (sa-string-copy-range! out chunks-total buf 0 pos))
+                (let fill ((cs chunks) (end chunks-total))
+                  (unless (null? cs)
+                    (let* ((pair (car cs))
+                           (cbuf (car pair))
+                           (clen (cdr pair))
+                           (at (fx- end clen)))
+                      (sa-string-copy-range! out at cbuf 0 clen)
+                      (fill (cdr cs) at))))
+                out)))
+
+        (define (flush-buffer!)
+          (unless (and (fx=? pos 0) (null? chunks))
+            (sb-append*! writer (buffer-string))
+            (set! pos 0)
+            (set! chunks '())
+            (set! chunks-total 0)))
+
+        ;; A callback may have retained the writer from an earlier fallback.
+        ;; Expose the same prefix write-object would have written before calling it.
+        (define (emit-hooked-entry! printed? k v)
+          (when writer-exposed? (flush-buffer!))
+          (let* ((out-key (jolt-invoke1 key-fn k))
+                 (out-val (jolt-invoke2 value-fn k v)))
+            (unless (string? out-key)
+              (throw-jvm 'Exception "JSON object keys must be strings"))
+            (if (jolt=2 value-fn out-val)
+                printed?
+                (begin
+                  (when printed? (put-char! #\,))
+                  (put-json-string! out-key)
+                  (put-char! #\:)
+                  (emit-hooked-val! out-val)))))
+
+        ;; Once callbacks run, falling back must continue at the current value.
+        ;; Lazy seqs go through write-array, which realizes next before writing
+        ;; the current element. Protocol extensions can change inside a callback.
+        (define (emit-hooked-val! x)
+          (cond
+            ((and (or (fx=? dw-epoch jolt-proto-epoch)
+                      (json-dw-default-impls? proto-guard))
+                  (cond ((pmap? x)
+                         (put-char! #\{)
+                         (walk-pmap-kv x emit-hooked-entry! #f)
+                         (put-char! #\})
+                         #t)
+                        ((or (jolt-lazyseq? x) (cseq? x)) #f)
+                        (else (emit-default-val! x))))
+             #t)
+            (else
+             (flush-buffer!)
+             (set! writer-exposed? #t)
+             (jolt-invoke2 write-fallback x writer)
+             #t)))
+
+        (define emit-val! (if write-fallback emit-hooked-val! emit-default-val!))
+
         (if (emit-val! obj)
-            (if (null? chunks)
-                (substring buf 0 pos)
-                (let* ((total (fx+ chunks-total pos))
-                       (out (make-string total)))
-                  (when (fx>? pos 0)
-                    (sa-string-copy-range! out chunks-total buf 0 pos))
-                  (let fill ((cs chunks) (end chunks-total))
-                    (unless (null? cs)
-                      (let* ((pair (car cs))
-                             (cbuf (car pair))
-                             (clen (cdr pair))
-                             (at (fx- end clen)))
-                        (sa-string-copy-range! out at cbuf 0 clen)
-                        (fill (cdr cs) at))))
-                  out))
+            (if writer-exposed?
+                (begin (flush-buffer!) (sb-str* writer))
+                (buffer-string))
             jolt-nil)))))
 
 (def-var! "jolt.host" "json-parse-string" jolt-json-parse-string)

@@ -920,6 +920,11 @@
   [x ^Writer writer & {:as options}]
   (-write x writer (merge default-write-options options)))
 
+(defn- generator-flags [options default]
+  (+ 256 (if (get options :escape-slash default) 1 0)
+     (if (get options :escape-unicode default) 2 0)
+     (if (get options :escape-js-separators default) 4 0)))
+
 (defn write-str
   "Converts x to a JSON-formatted string. Options are the same as
   write."
@@ -929,16 +934,18 @@
          (-write x sw default-write-options)
          (.toString sw))))
   (^String [x & {:as options}]
-   (or (when (and (not (:indent options))
-                  (identical? (:key-fn options default-write-key-fn) default-write-key-fn)
-                  (identical? (:value-fn options default-value-fn) default-value-fn))
-         (let [flags (+ 256 (if (:escape-slash options true) 1 0)
-                        (if (:escape-unicode options true) 2 0)
-                        (if (:escape-js-separators options true) 4 0))]
-           (jolt.host/json-generate-string x flags default-json-writer-guard)))
-       (let [sw (StringWriter.)]
-         (-write x sw (merge default-write-options options))
-         (.toString sw)))))
+   (let [default-hooks? (and (identical? (:key-fn options default-write-key-fn) default-write-key-fn)
+                             (identical? (:value-fn options default-value-fn) default-value-fn))]
+     (or (when (and (not (:indent options)) default-hooks?)
+           (jolt.host/json-generate-string x (generator-flags options true) default-json-writer-guard))
+         (let [sw (StringWriter.)
+               opts (merge default-write-options options)]
+           (or (when (and (not default-hooks?) (not (:indent opts)))
+                 (jolt.host/json-generate-string
+                   x (generator-flags opts false) default-json-writer-guard (:key-fn opts) (:value-fn opts)
+                   sw (fn [value out] (-write value out opts))))
+               (do (-write x sw opts)
+                   (.toString sw))))))))
 
 ;;; JSON PRETTY-PRINTER
 
