@@ -1797,6 +1797,7 @@
   {:suite "stdlib" :expr "(do (require (quote [clojure.set :as s])) (= 2 (count (s/index #{{:k 1} {:k 2}} [:k]))))" :expected "true"}
   {:suite "stdlib" :expr "(do (require (quote [clojure.pprint :as pp])) (= \"[1 2 3]\\n\" (with-out-str (pp/pprint [1 2 3]))))" :expected "true"}
   {:suite "stdlib" :expr "(do (require (quote [clojure.pprint :as pp])) (pp/with-pprint-dispatch pp/code-dispatch 42))" :expected "42"}
+  {:suite "stdlib" :label "the pretty writer's write takes a char array whole or cut by offset and length (the JVM's proxy garbles both)" :expr "(do (require (quote [clojure.pprint :as pp])) (with-out-str (pp/with-pprint-dispatch (fn [_] (.write ^java.io.Writer *out* (char-array \"xyz\")) (.write ^java.io.Writer *out* (char-array \"abcdef\") 2 2)) (pp/pprint 1))))" :expected "\"xyzcd\\n\""}
   {:suite "str" :expr "(.toLowerCase \"HI\")" :expected "\"hi\""}
   {:suite "str" :expr "(.toUpperCase \"hi\")" :expected "\"HI\""}
   {:suite "str" :expr "(.trim \"  x  \")" :expected "\"x\""}
