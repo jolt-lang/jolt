@@ -20,12 +20,14 @@
                                         begin-growth-budget! end-growth-budget! guarded-candidate?
                                         number-psites]]
             [jolt.passes.loop-maps :refer [lower-fixed-map-loops]]
+            [jolt.passes.string-loops :refer [lower-string-loops]]
             [jolt.passes.edit-chains :refer [fuse-edit-chains]]
             [jolt.passes.types :refer [run-inference reinfer-def
                                        set-record-shapes! set-protocol-methods!
                                        param-seeds-for param-num-seeds-for
                                        reinfer-inline-method-bodies]]
-            [jolt.passes.types.narrow :refer [guard-declared-records]]))
+            [jolt.passes.types.narrow :refer [guard-declared-records]]
+            [jolt.passes.returns :refer [def-return-type]]))
 
 ;; Cap on inline -> flatten -> scalar-replace -> const-fold iterations. Each pass
 ;; sets `dirty` when it rewrote something; the loop stops at a clean pass or here.
@@ -171,9 +173,21 @@
 ;; body (types/narrow.clj guard-declared-records): the inference that follows trusts
 ;; only what the test proves. Before the stash, so a spliced copy carries the
 ;; test with it. The dev path never types a hint, so it keeps the plain body.
+;; A fn def the runtime spine compiles direct-linked gets the token its var is
+;; stamped with as it runs, with the return type its body proves (rt.ss
+;; jolt-dl-mark!, :dl-ret below), for the direct-linked callers compiled after
+;; it. The salt is non-empty only on the spine (jolt.host/site-const-salt), and
+;; inline-enabled? there means the form is direct-linked; a build's own
+;; fixpoint types its calls.
+(defn- with-dl-token [node ctx]
+  (if (and (= :def (:op node)) (= :fn (:op (:init node))) (inline-enabled? ctx))
+    (let [salt (site-const-salt ctx node)]
+      (if (seq salt) (assoc node :dl-token (str (:ns node) "/" (:name node) salt)) node))
+    node))
+
 (defn- prepare-node [node ctx]
   (let [node (if (or (inline-enabled? ctx) (inference-enabled? ctx))
-               (guard-declared-records node (record-shapes ctx))
+               (with-dl-token (guard-declared-records node (record-shapes ctx)) ctx)
                node)]
     (cond
       (not (= :def (:op node))) node
@@ -216,7 +230,8 @@
   ;; a top-level def whose params the whole-program fixpoint typed gets
   ;; reinferred with those seeds (record types flow in from its callers);
   ;; everything else takes the ordinary per-form inference.
-  (let [seeds (when (= :def (:op opt)) (param-seeds-for unit (str (:ns opt) "/" (:name opt))))
+  (let [opt (pt :string-loops (fn [] (lower-string-loops opt unit)))
+        seeds (when (= :def (:op opt)) (param-seeds-for unit (str (:ns opt) "/" (:name opt))))
         ir1 (pt :pm-bodies (fn [] (reinfer-inline-method-bodies unit opt)))
         ir2 (pt :infer (fn [] (if seeds (reinfer-def unit ir1 seeds) (run-inference unit ir1))))]
     ;; a final const-fold after inference propagates any predicate folded to a
@@ -224,6 +239,13 @@
     ;; any whole-program :double param hints for the numeric pass.
     ;; Edit chains are fused last: an inferred struct base needs no guard.
     (pt :edit-chains (fn [] (fuse-edit-chains (inject-wp-nhints unit (const-fold ir2)))))))
+
+;; A def with-dl-token marked carries the return type its body proves (:dl-ret),
+;; which the back end stamps on its var; one that proves nothing is not stamped.
+(defn- with-dl-ret [unit node]
+  (if (:dl-token node)
+    (if-let [t (def-return-type unit node)] (assoc node :dl-ret t) node)
+    node))
 
 ;; Full inline + inference (optimize + direct-link).
 (defn- optimize-inline [node ctx unit]
@@ -242,7 +264,7 @@
                                           (println (str "[inline] " (:ns node) "/" (:name node) " rounds " (inc i))))
                                         n2))))))
         _ (pt :growth (fn [] (end-growth-budget!)))]
-    (infer-optimized unit (pt :loop-fields (fn [] (lower-fixed-map-loops opt))))))
+    (with-dl-ret unit (infer-optimized unit (pt :loop-fields (fn [] (lower-fixed-map-loops opt)))))))
 
 ;; Guarded inlining (the open-world spine, jolt.host/guarded-inline?): the same
 ;; inline fixpoint, each splice behind a test that the callee's var still holds
@@ -257,7 +279,7 @@
                   (recur (inc i) n2)
                   n2)))]
     (end-growth-budget!)
-    opt))
+    (pt :string-loops (fn [] (lower-string-loops opt unit)))))
 
 ;; Inference mode (release/optimize without direct-link): inference without
 ;; the inline fixpoint. Record shape + protocol caches are redefinition-safe.
@@ -289,21 +311,27 @@
     spliced, but the type inference still holds.
 
   **Dev/normal** (passes off):
-    just const-fold + numeric annotate. --dev, and the runtime compile spine.
+    const-fold + string-loop lowering + numeric annotate. --dev, and the runtime
+    compile spine.
 
   numeric/annotate runs last in all branches (hint-directed fl*/fx* arithmetic);
   it benefits open builds too, so it is not gated on inlining.
 
   `unit` is the compilation-unit context (jolt.passes.types/new-unit): all inference/
   checking state is per-unit, not module-global. The 2-arg arity makes a fresh unit
-  per call (the runtime compile spine, which never optimizes, so it's unused there);
-  build/emit-image call the 3-arg arity with the whole-program-seeded unit they share
+  per call, inheriting the published backend's target and debug-locals policy;
+  compile-eval calls the 3-arg arity with its current unit so every emit-session
+  policy is shared. build/emit-image likewise share their whole-program-seeded unit
   across forms, so param-seeds-for reaches the seeds wp-infer! stashed."
-  ;; the 2-arg arity (the runtime compile spine) makes a fresh unit: it never
-  ;; optimizes (the const-fold :else branch), so it never installs record-shapes and
-  ;; the emit reads an empty registry either way. build/emit-image pass their published
-  ;; unit as the 3-arg arity, so the inference branches and the emit share ONE unit.
-  ([node ctx] (run-passes node ctx (jolt.passes.types/new-unit)))
+  ;; Non-backend callers get fresh inference state while inheriting the published
+  ;; target/debug policy. The backend passes its current unit explicitly, so all
+  ;; emit-session policy and whole-program state stay on one unit.
+  ([node ctx]
+   (let [unit (jolt.passes.types/new-unit)]
+     (when-some [current @jolt.op-registry/current-unit-box]
+       (reset! (:target unit) @(:target current))
+       (reset! (:debug-locals? unit) @(:debug-locals? current)))
+     (run-passes node ctx unit)))
   ([node ctx unit]
   ;; INVARIANT (optimize/inference branches): the caller must have published `unit`
   ;; to the back end (set-emit-unit!) so it is @jolt.op-registry/current-unit-box.
@@ -318,8 +346,8 @@
                (inline-enabled? ctx) (optimize-inline node ctx unit)
                (inference-enabled? ctx) (optimize-inference node ctx unit)
                (guarded-inline? ctx) (pt :inline (fn [] (optimize-guarded node ctx unit)))
-               ;; Dev/normal: const-fold + numeric only
-               :else (pt :fold (fn [] (const-fold node))))
+               ;; Dev/normal: const-fold + string loops + numeric only
+               :else (pt :fold (fn [] (lower-string-loops (const-fold node) unit))))
           result (pt :numeric (fn [] (numeric/annotate ir)))
           ;; the open-world spine numbers protocol sites for the runtime
           ;; specializer (#1861, jolt.passes.inline number-psites); last, so

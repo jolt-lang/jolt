@@ -221,6 +221,8 @@
 ;;   :num-kind :num-read     numeric pass (jolt.passes.numeric) — an :invoke's
 ;;                           proven :double/:long arithmetic kind, and a field
 ;;                           read's numeric kind.
+;;   :num-nilable            beside :num-read, when the read may answer nil
+;;                           (jolt.passes.types.annotations -> numeric).
 ;;   :boxed-map-read         scalarized map read with the source lookup's boxed
 ;;                           arithmetic semantics (inline -> numeric).
 ;;   :fl-aget :fl-aset       an aget/aset over a ^doubles array, lowered to the
@@ -250,6 +252,11 @@
 ;;   :jvm-long-ret           every arglist tagged ^long, on a :var node: the JVM
 ;;                           types a call primitive (jolt.passes.numeric)
 ;;                           (:float for a jolt.ffi :float result).
+;;   :jvm-prim-ret           :double/:float on a host call, or a read of a
+;;                           deftype's field, the JVM types as that primitive
+;;                           (analyzer, hints.clj stamp-prim-ret).
+;;   :jvm-long-call          the same for a primitive integer; only picks how quot
+;;                           and rem by zero raise (jolt.passes.numeric).
 ;;   :jvm-long-splice        on the node an inlined call of a :jvm-long-ret var
 ;;                           became: still a primitive long call to the JVM.
 ;;   :div-prim               per-step flags on a (/ ...) :invoke: a true step has a
@@ -258,6 +265,8 @@
 ;;   :div-boxed              holds in a box / arithmetic with no primitive operand
 ;;                           / a (/ a b) of two such, which raises on a zero
 ;;                           divisor (jolt.passes.numeric).
+;;   :dbl-widened            a literal or :coerce operand a pass made a double
+;;                           beside one; the JVM holds no primitive double there.
 ;;   :num-ret-guard          :double/:float on an :invoke typed from its var's
 ;;                           :num-ret: the back end checks what the call answered.
 ;;   :phints :nhints         per-arity ^Record / ^double param hints (analyzer).
@@ -276,16 +285,6 @@
 ;;                           replaced the param (a spliced body has no arity).
 ;;   :src-form :free-names   a :fn literal's source and captured names, the pair
 ;;                           the state image rebuilds a closure from (analyzer).
-;;   :reenv                  the env a :fn literal (or :loop) was analyzed in,
-;;                           trimmed to what analyzing its :src-form again needs
-;;                           (Tier-0 tier-up and loop OSR; analyzer analyze-in).
-;;                           A :loop carries :src-form too; a spliced one neither.
-;;   :lit-form               on a :vector/:map/:set/:regex literal, the form it
-;;                           was analyzed from: a constant one's key to the object
-;;                           Tier-0 built for it (hoist.clj *live-const*).
-;;   :loop-kinds             on a :loop, each binding's settled kind (:long,
-;;                           :double or nil) after the fixpoint
-;;                           (jolt.passes.numeric an-loop; Tier-0 loop OSR).
 ;;   :live-names :src-ns     what a SPLICED copy of that literal actually
 ;;                           captures, and the namespace its form was written in
 ;;                           (jolt.passes.inline).
@@ -293,6 +292,8 @@
 ;;   :no-init                a :def with no initializer (declare).
 ;;   :meta-expr              a :def's evaluated metadata expression.
 ;;   :pos                    reader source position {:line :column :file}.
+;;   :runtime-ref            internal :host value reference emitted as the named
+;;                           runtime procedure (the string-loop canonical str).
 ;;   :letrec                 a :let that must lower to letrec* (mutual recursion).
 ;;   :dcast                  :double or :long on a :local that reads a
 ;;                           ^double/^long-hinted let/loop binding (analyzer);
@@ -492,25 +493,32 @@
                    new))))
 
 ;; f over one child position of the given shape (see ir-child-layout).
+;; Every pass walks the IR through here and reduce-ir-children, billions of
+;; steps a build, so the shapes (interned keywords) are told apart by identity.
 (defn- map-ir-child [f shape v]
   (cond
-    (= shape :nodes) (mapv-ir f v)
-    (= shape :pairs) (mapv-ir (fn [pr] (keep-pair pr (f (nth pr 0)) (f (nth pr 1)))) v)
-    (= shape :bindings) (mapv-ir (fn [b] (keep-pair b (nth b 0) (f (nth b 1)))) v)
-    (= shape :arities) (mapv-ir (fn [a] (assoc-ir a [:body (f (get a :body))])) v)
+    (identical? shape :nodes) (mapv-ir f v)
+    (identical? shape :pairs) (mapv-ir (fn [pr] (keep-pair pr (f (nth pr 0)) (f (nth pr 1)))) v)
+    (identical? shape :bindings) (mapv-ir (fn [b] (keep-pair b (nth b 0) (f (nth b 1)))) v)
+    (identical? shape :arities) (mapv-ir (fn [a] (assoc-ir a :body (f (get a :body)))) v)
     :else (f v)))
 
+;; node with f applied to each child: node itself when no child changed, else
+;; the changed slots assoc'd in layout order (assoc-ir's rule, without building
+;; the slot list it takes).
 (defn map-ir-children [f node]
   (let [layout (get ir-child-layout (get node :op))]
     (if (nil? layout)
       node
-      (loop [i 0 kvs []]
-        (if (>= i (count layout))
-          (assoc-ir node kvs)
-          (let [slot (nth layout i) k (nth slot 0) shape (nth slot 1) v (get node k)]
-            (if (and (= shape :opt) (not v))
-              (recur (inc i) kvs)
-              (recur (inc i) (conj kvs k (map-ir-child f shape v))))))))))
+      (let [n (count layout)]
+        (loop [i 0 out node]
+          (if (>= i n)
+            out
+            (let [slot (nth layout i) k (nth slot 0) shape (nth slot 1) v (get node k)]
+              (if (and (identical? shape :opt) (not v))
+                (recur (inc i) out)
+                (let [v2 (map-ir-child f shape v)]
+                  (recur (inc i) (if (identical? v2 v) out (assoc out k v2))))))))))))
 
 ;; The read-only companion to map-ir-children: fold f over node's child IR nodes,
 ;; left to right, threading acc — same single-sourced child layout, so a read-only
@@ -520,10 +528,10 @@
 ;; :rest, :op/:ns/:name/:val). f is (acc child) -> acc.
 (defn- reduce-ir-child [f acc shape v]
   (cond
-    (= shape :nodes) (reduce f acc v)
-    (= shape :pairs) (reduce (fn [a pr] (f (f a (nth pr 0)) (nth pr 1))) acc v)
-    (= shape :bindings) (reduce (fn [a b] (f a (nth b 1))) acc v)
-    (= shape :arities) (reduce (fn [a ar] (f a (get ar :body))) acc v)
+    (identical? shape :nodes) (reduce f acc v)
+    (identical? shape :pairs) (reduce (fn [a pr] (f (f a (nth pr 0)) (nth pr 1))) acc v)
+    (identical? shape :bindings) (reduce (fn [a b] (f a (nth b 1))) acc v)
+    (identical? shape :arities) (reduce (fn [a ar] (f a (get ar :body))) acc v)
     :else (f acc v)))
 
 ;; leaves and any op with no child nodes have no layout and fold to acc
@@ -534,7 +542,7 @@
         acc
         (let [slot (nth layout i) shape (nth slot 1) v (get node (nth slot 0))]
           (recur (inc i)
-                 (if (and (= shape :opt) (not v))
+                 (if (and (identical? shape :opt) (not v))
                    acc
                    (reduce-ir-child f acc shape v))))))))
 

@@ -29,6 +29,12 @@ $ jolt -e '(/ 1 2)'
 1/2
 ```
 
+Use `jolt run` for strict compilation. The first load of a required namespace
+compiles its forms in order and caches eligible code for later runs. A file
+passed directly to `run` is compiled each time. For short-lived programs,
+`jolt script FILE` or `jolt script -m NS` skips the namespace cache and analyzes
+functions as they are called. Errors in unused code can go undetected.
+
 You can also use `#!/usr/bin/env jolt` to make an executable script:
 
 ```bash
@@ -142,6 +148,15 @@ on the docs site.
   until the namespace's source changes, or one of the namespaces it requires,
   the files its compile read, or the environment variables its compile read
   through `System/getenv`. `JOLT_AOT_CACHE=0` turns the cache off.
+
+### Whole-program inference diagnostics
+
+Release and optimized builds type the program with a whole-program fixpoint. If
+it does not converge, the build warns and types no parameter or record field
+from it. `JOLT_WP_REQUIRE_CONVERGENCE=1` makes that a build error.
+`JOLT_WP_EXPLAIN=1` reports what each parameter and field was typed as, and why
+one was not. `JOLT_WP_MAX_ROUNDS=n` caps each fixpoint phase at `n` passes after
+its first (a non-negative integer), and `JOLT_WP_TRACE=1` logs every pass.
 
 ## Documentation
 

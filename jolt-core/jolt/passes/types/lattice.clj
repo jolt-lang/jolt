@@ -35,6 +35,20 @@
 (defn mk-vec [t] {:vec (if t t :any)})
 (defn mk-set [t] {:set (if t t :any)})
 (defn mk-struct [fs] {:struct fs})
+;; Nilability is orthogonal to the concrete type: a struct marks it with
+;; :nilable beside its :struct map, while a scalar/string/vector type is wrapped
+;; in {:nilable true :nilable-base T}. The wrapper is opaque to every type
+;; predicate (vec-type?/set-type?/struct-type? key on their own field), so an
+;; unguarded nilable value cannot take a specialization meant for the non-nil
+;; type; flow narrowing strips the wrapper in the branch a nil check proves.
+(defn nilable? [t] (and (map? t) (get t :nilable) true))
+(defn strip-nilable [t]
+  (if (nilable? t)
+    (if (contains? t :nilable-base) (get t :nilable-base) (dissoc t :nilable))
+    t))
+(defn- nilable-wrappable? [t]
+  (or (= t :num) (= t :double) (= t :str) (= t :kw) (= t :phm) (= t :truthy)
+      (vec-type? t) (set-type? t)))
 
 ;; Bounded union types (RFC 0006). A union {:union #{T...}} records
 ;; that a value is provably one of a small, fixed set of SCALAR types — what
@@ -81,14 +95,24 @@
 ;; callee isn't bound by its caller's hint.
 (defn decl [t] {:decl t})
 (defn decl-of [t] (get t :decl))
+(declare join-with-nil)
+(defn- map-nilable-base
+  "Apply f to a wrapped nilable base and restore its nil arm; pass other types through."
+  [t f]
+  (if (and (nilable? t) (contains? t :nilable-base))
+    (join-with-nil (f (get t :nilable-base)))
+    (f t)))
 (defn erase-decl
   "`t` with a declared type, at the top or as a collection's elements, widened
   to :any. A record's declared field types are its own and stay."
   [t]
-  (cond (some? (decl-of t)) :any
-        (vec-type? t) (mk-vec (erase-decl (velem t)))
-        (set-type? t) (mk-set (erase-decl (selem t)))
-        :else t))
+  (map-nilable-base
+    t
+    (fn [base]
+      (cond (some? (decl-of base)) :any
+            (vec-type? base) (mk-vec (erase-decl (velem base)))
+            (set-type? base) (mk-set (erase-decl (selem base)))
+            :else base))))
 
 (declare join-t)
 (defn merge-fields
@@ -109,12 +133,15 @@
           {} (distinct (concat (keys fa) (keys fb)))))
 ;; :nil is the type of a literal nil. With a struct it forms a NILABLE struct —
 ;; field reads still bare-index (jrec-field-at falls back to jolt-get on nil), but
-;; some?/nil? won't fold and a guard narrows it back to non-nil. With anything
-;; else it widens to :any (nil is not a safe scalar/vec — no fl/fx, no bare elem).
+;; some?/nil? won't fold and a guard narrows it back to non-nil. With a concrete
+;; scalar/string/vector it forms a nilable wrapper whose base type flows through
+;; joins and a guard narrows back to the base; anything else still widens to :any.
 ;; `o` is the other (non-:nil) side of the join.
 (defn- join-with-nil [o]
   (cond (= o :nil) :nil
+        (nilable? o) o
         (struct-type? o) (assoc o :nilable true)
+        (nilable-wrappable? o) {:nilable true :nilable-base o}
         :else :any))
 (defn- join-structs [a b]
   (let [same-rec? (and (get a :type) (= (get a :type) (get b :type))
@@ -141,12 +168,19 @@
   (let [ma (scalar-members a)
         mb (scalar-members b)]
     (if (and ma mb) (union-of (reduce conj ma mb)) :any)))
+;; A nilable side joins its base with the other side's base, then keeps the nil arm
+;; if the joined base is concrete. Joining through the wrapper preserves
+;; "double-or-nil" across if joins and repeated ctor sites.
+(defn- join-nilable [a b]
+  (let [j (join-t (strip-nilable a) (strip-nilable b))]
+    (if (or (= j :any) (= j :nil) (nilable? j)) j (join-with-nil j))))
 (defn join-t [a b]
   (cond
     (= a b) a
     (nil? a) b
     (nil? b) a
     (or (= a :nil) (= b :nil)) (join-with-nil (if (= a :nil) b a))
+    (or (nilable? a) (nilable? b)) (join-nilable a b)
     ;; :double is a flonum refinement of :num: two doubles stay :double (caught by
     ;; = above), but a double joined with anything else loses the flonum guarantee
     ;; and widens to :num before joining — so a param is :double only when EVERY
@@ -162,31 +196,35 @@
 ;; can't make an infinite type and the inter-procedural fixpoint stays finite.
 (def type-depth 4)
 (defn cap [t d]
-  (cond
-    (<= d 0) (if (or (struct-type? t) (vec-type? t) (set-type? t)) :any t)
-    (struct-type? t)
-      ;; capping truncates VALUES below depth d, but the KEY SET is unchanged, so
-      ;; a complete :shape survives — keep it so nested/container field reads can
-      ;; still bare-index. cap recurses into fields, so a nested
-      ;; shaped value (a vec3 inside a hit-info) keeps its own :shape too.
-      (let [capped (mk-struct (reduce (fn [m k] (assoc m k (cap (get (sfields t) k) (dec d))))
-                                      {} (keys (sfields t))))
-            ;; the record :type tag (and :shape) are independent of field-value
-            ;; depth, so they survive truncation — a record read from a deep
-            ;; container keeps its identity, so devirtualization, record? folding,
-            ;; and the record fast path still fire on it.
-            capped (if (get t :shape) (assoc capped :shape (get t :shape)) capped)
-            capped (if (get t :type) (assoc capped :type (get t :type)) capped)]
-        capped)
-    (vec-type? t) (mk-vec (cap (velem t) (dec d)))
-    (set-type? t) (mk-set (cap (selem t) (dec d)))
-    :else t))
+  (map-nilable-base
+    t
+    (fn [base]
+      (cond
+        (<= d 0) (if (or (struct-type? base) (vec-type? base) (set-type? base)) :any base)
+        (struct-type? base)
+          ;; capping truncates VALUES below depth d, but the KEY SET is unchanged, so
+          ;; a complete :shape survives — keep it so nested/container field reads can
+          ;; still bare-index. cap recurses into fields, so a nested
+          ;; shaped value (a vec3 inside a hit-info) keeps its own :shape too.
+          (let [capped (mk-struct (reduce (fn [m k] (assoc m k (cap (get (sfields base) k) (dec d))))
+                                          {} (keys (sfields base))))
+                ;; the record :type tag (and :shape) are independent of field-value
+                ;; depth, so they survive truncation — a record read from a deep
+                ;; container keeps its identity, so devirtualization, record? folding,
+                ;; and the record fast path still fire on it.
+                capped (if (get base :shape) (assoc capped :shape (get base :shape)) capped)
+                capped (if (get base :type) (assoc capped :type (get base :type)) capped)
+                capped (if (nilable? base) (assoc capped :nilable true) capped)]
+            capped)
+        (vec-type? base) (mk-vec (cap (velem base) (dec d)))
+        (set-type? base) (mk-set (cap (selem base) (dec d)))
+        :else base))))
 ;; raw-get-safe (a struct / record): a struct type. The field type of key
 ;; k, if known, else :any.
 (defn struct-safe? [t] (struct-type? t))
 ;; A field read off a NILABLE struct may yield nil (the receiver itself might be
-;; nil), so the field's own type is joined with :nil. For a scalar field that widens
-;; to :any — nil is not a safe scalar; for a RECORD field it stays a nilable record,
+;; nil), so the field's own type is joined with :nil. Concrete scalar/container
+;; fields keep a nilable wrapper; a RECORD field likewise stays a nilable record,
 ;; which is what lets a recursive walker over a record-or-nil child (a tree walk)
 ;; keep proving its layout instead of falling off to :any. A guard narrows the
 ;; receiver to non-nil first (strip-nilable), after which the real field types flow.
@@ -195,8 +233,6 @@
     (let [ft (get (sfields t) k :any)]
       (if (get t :nilable) (join-t :nil ft) ft))
     :any))
-(defn nilable? [t] (and (map? t) (get t :nilable) true))
-(defn strip-nilable [t] (if (and (map? t) (get t :nilable)) (dissoc t :nilable) t))
 ;; Shape (hidden class). A struct type for a RECORD carries its complete layout
 ;; — :shape, the declared field vector — so the back end represents it as a
 ;; tuple and reads a field by bare index. A struct type from a JOIN or from
@@ -232,14 +268,14 @@
 ;; core fns whose result is a number (so it is non-nil/non-false and, for the
 ;; success-type checker, provably numeric) — the registry's :num-result? set.
 (def num-ret-fns op-registry/num-result-ops)
-(def vector-ret-fns #{"vec" "vector" "mapv" "filterv" "subvec"})
+(def vector-ret-fns op-registry/vector-ret-fns)
 ;; fns whose result is ALWAYS a string (they throw rather than return a
 ;; non-string), so a (.m f-expr …) interop target types :str and emits the
 ;; string native directly. Per-namespace: clojure.core/replace is polymorphic,
 ;; clojure.string/replace is always a string.
 ;; subs is not here: it answers nil for a nil string (nil-punning, a
 ;; :permissive divergence), so its result is not proven a string.
-(def str-ret-fns #{"str" "name" "pr-str" "format"})
+(def str-ret-fns op-registry/str-ret-fns)
 
 ;; --- interop return types ----------------------------------------------------
 ;; The type a `.method` call ANSWERS, keyed by the method name, per proven
@@ -259,19 +295,9 @@
 ;;
 ;; Methods answering a char, an array or a builder are absent for the plainer
 ;; reason that the lattice has no type for them.
-(def str-method-ret
-  {"length" :num "indexOf" :num "lastIndexOf" :num "hashCode" :num
-   "compareTo" :num "compareToIgnoreCase" :num "codePointAt" :num
-   "toString" :str "substring" :str "subSequence" :str "concat" :str
-   "toUpperCase" :str "toLowerCase" :str "trim" :str
-   "strip" :str "stripLeading" :str "stripTrailing" :str
-   "replace" :str "replaceAll" :str "replaceFirst" :str "repeat" :str
-   "intern" :str "getName" :str "getCanonicalName" :str "getSimpleName" :str
-   "getMessage" :str "getLocalizedMessage" :str})
-(def kw-method-ret
-  {"getName" :str "toString" :str "hashCode" :num})
-(def sb-method-ret
-  {"toString" :str "length" :num})
+(def str-method-ret op-registry/str-method-ret)
+(def kw-method-ret op-registry/kw-method-ret)
+(def sb-method-ret op-registry/sb-method-ret)
 ;; the type a `.method` on a receiver of proven type `tt` answers, or nil for
 ;; "nothing proven" (which the caller reads as :any).
 (defn interop-ret-type [tt m]
@@ -283,4 +309,4 @@
 ;; Only join: every other clojure.string transform answers nil for a nil s
 ;; (stdlib/clojure/string.clj), so typing it :str would let string? fold to
 ;; true and the all-string str path and the string interop natives take a nil.
-(def string-ns-ret-fns #{"join"})
+(def string-ns-ret-fns op-registry/string-ns-ret-fns)

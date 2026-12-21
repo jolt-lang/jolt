@@ -76,8 +76,9 @@
 (defn pure-node? [n] (let [op (get n :op)] (or (= op :const) (= op :local))))
 
 ;; Flow-sensitive nil narrowing: in (if (some? x) ..) / (if x ..) / (if (nil? x) ..)
-;; a nilable-struct local x is proven non-nil in one branch, so its field reads
-;; bare-index and unbox there. Only a nilable local narrows — nothing else changes.
+;; a nilable local x is proven non-nil in one branch. Struct field reads then
+;; bare-index and unbox; scalar/container uses can specialize on the restored base.
+;; Only a nilable local narrows — nothing else changes.
 (defn- test-local [test pred-name]
   (when (= :invoke (get test :op))
     (let [f (get test :fn) args (get test :args)]
@@ -89,11 +90,21 @@
 ;; structural info, a declared hint, a scalar union, or :num tested by double?
 (defn- narrowable? [cur t]
   (or (nil? cur) (= cur :any) (= cur :truthy) (some? (decl-of cur)) (union-type? cur)
-      (and (= cur :num) (= t :double))))
+      (and (= cur :num) (= t :double))
+      ;; a type test on a nilable scalar/container proves the tested type (and
+      ;; non-nil) in the then branch, e.g. (if (string? s) ...) on str-or-nil.
+      (nilable? cur)))
 (defn- narrow-type-tests [tenv test]
   (reduce-kv (fn [te nm pred]
-               (let [t (get type-test-preds pred)]
-                 (if (narrowable? (get te nm) t) (assoc te nm t) te)))
+               (let [t (get type-test-preds pred)
+                     cur (get te nm)
+                     base (strip-nilable cur)]
+                 (cond
+                   ;; the test only ruled nil out: keep what the base knows, as
+                   ;; (number? x) on a double-or-nil leaves a double
+                   (and (nilable? cur) (pred-on pred base (constantly false))) (assoc te nm base)
+                   (narrowable? cur t) (assoc te nm t)
+                   :else te)))
              tenv (truthy-type-tests test)))
 
 (defn- narrow-nonnil [tenv nm]

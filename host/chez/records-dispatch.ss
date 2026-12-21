@@ -186,7 +186,7 @@
   (if (pvec? obj)
       (jolt-nth obj (fx- (jolt-count obj) 1))
       (let loop ((s (jolt-seq obj)))
-        (let ((n (jolt-seq (seq-more s))))
+        (let ((n (seq-step s)))
           (if (jolt-nil? n) (seq-first s) (loop n))))))
 ;; The java.util mutators an immutable collection refuses, keyed by name AND
 ;; ARITY — because a name on its own is not a method. java.util.List/set is
@@ -671,7 +671,7 @@
                 (let loop ((s (jolt-seq obj)))
                   (and (not (jolt-nil? s))
                        (or (jolt-truthy? (jolt-fi-call (car rest) "test" (seq-first s)))
-                           (loop (jolt-seq (seq-more s)))))))
+                           (loop (seq-step s))))))
            (throw-jvm 'UnsupportedOperationException "")
            #f))
       ((not empty?) (throw-jvm 'UnsupportedOperationException ""))
@@ -973,6 +973,30 @@
 ;; no such method (java/enums.ss installs it): (obj method-name argc) -> proc | #f.
 (define enum-method-hook #f)
 (define (set-enum-method-hook! f) (set! enum-method-hook f))
+;; Every value is a java.lang.Object, so the methods every class inherits from
+;; it answer for a value no tier claimed, last of all: hashCode and
+;; equals by identity, toString as Class@hash, getClass. Without this a host
+;; value with no method table of its own -- a java.util.regex.Pattern -- refused
+;; (.hashCode p) with "No matching field found", and so did the str of a record
+;; holding one, whose hash asks each field for its hashCode. A value whose class
+;; overrides one of these answers through its own table before this is reached.
+(define (object-method-fallback method-name)
+  ;; A rest lambda rather than a case-lambda: Gambit's expander drops the rest
+  ;; parameter of a (o) / (o . r) pair (gambitunbound).
+  (define (of-arity argc f)
+    (lambda (o . args)
+      (if (fx=? (length args) argc)
+          (apply f o args)
+          (no-method-throw method-name o (length args)))))
+  (cond ((string=? method-name "hashCode")
+         (of-arity 0 (lambda (o) (->num (jolt-identity-hasheq o)))))
+        ((string=? method-name "equals")
+         (of-arity 1 (lambda (o x) (eq? o x))))
+        ((string=? method-name "toString")
+         (of-arity 0 (lambda (o) (string-append (jolt-class-name o) "@" (jolt-identity-hex o)))))
+        ((string=? method-name "getClass")
+         (of-arity 0 (lambda (o) (jolt-class o))))
+        (else #f)))
 (define (dispatch-miss obj method-name args)
   (let ((d (or (and enum-method-hook (enum-method-hook obj method-name (length args)))
                (and iface-default-hook (iface-default-hook obj method-name (length args))))))
@@ -985,6 +1009,8 @@
             ;; already here (lazy-shims.ss): load it and dispatch again
             ((lazy-shims-method! method-name)
              (record-method-dispatch obj method-name (apply jolt-vector args)))
+            ((and (not (jolt-nil? obj)) (object-method-fallback method-name))
+             => (lambda (m) (apply m obj args)))
             (else (no-method-throw method-name obj (length args))))))))
 
 ;; The end of the dispatch chain. A method call on nil is the JVM's
@@ -1015,7 +1041,8 @@
     (cond
       ((jolt-nil? obj)
        (throw-jvm (quote NullPointerException)
-                  (string-append "Cannot invoke \"" method-name "\" because the target is null")))
+                  (string-append (if (and dashed? (fx=? argc 0)) "Cannot read field \"" "Cannot invoke \"")
+                                 (if (fx=? argc 0) bare method-name) "\" because the target is null")))
       ((fx=? argc 0)
        (throw-jvm (quote IllegalArgumentException)
                   (string-append "No matching field found: " (class-munge-name bare) " for class "
@@ -1086,14 +1113,14 @@
     (if (jolt-nil? s)
         (list jolt-nil)
         (begin (jolt-fi-call f "accept" (seq-first s))
-               (loop (jolt-seq (seq-more s)))))))
+               (loop (seq-step s))))))
 (define (rd-for-each-entries obj f)
   (let loop ((s (jolt-seq obj)))
     (if (jolt-nil? s)
         (list jolt-nil)
         (let ((e (seq-first s)))
           (jolt-fi-call f "accept" (jolt-nth e 0) (jolt-nth e 1))
-          (loop (jolt-seq (seq-more s)))))))
+          (loop (seq-step s))))))
 ;; Map.forEach(BiConsumer), the overload a call whose receiver the compiler types
 ;; a java.util.Map resolves to (records-interop.ss registers it as that
 ;; signature's entry; the analyzer calls this). The argument is cast first, as
@@ -1336,8 +1363,8 @@
   (let loop ((s (jolt-seq coll)) (i 0) (found #f))
     (cond ((jolt-nil? s) found)
           ((let ((e (seq-first s))) (or (eq? e x) (jolt=2 e x)))
-           (if last? (loop (jolt-seq (seq-more s)) (fx+ i 1) i) i))
-          (else (loop (jolt-seq (seq-more s)) (fx+ i 1) found)))))
+           (if last? (loop (seq-step s) (fx+ i 1) i) i))
+          (else (loop (seq-step s) (fx+ i 1) found)))))
 
 ;; ---- method-dispatch arm registry ------------------------------------------
 ;; A .method call (record-method-dispatch) is resolved by an ordered list of arms
@@ -1496,7 +1523,7 @@
          (jrec-own-slot-store! obj i dbl? v)))
       (else (jolt-set-field! obj k v)))))
 (define (jrec-own-slot-store! obj i dbl? v)
-  (let ((v2 (if (and dbl? (number? v) (not (flonum? v))) (exact->inexact v) v)))
+  (let ((v2 (if dbl? (jolt-rec-dbl v) v)))
     (jrec-field-set! obj i v2)
     v2))
 ;; What clojure.core/__deftype-slot, __deftype-mutable-slot and
@@ -1827,6 +1854,11 @@
 ;; RT.seqFrom asks a Seqable for its seq whatever made it, a reify included
 ;; (records-coll.ss self-seq-arm walks one that answers itself, an ISeq)
 (register-seq-arm! (lambda (x) (and (jreify? x) (reify-method-ref x "seq") #t)) self-seq-arm)
+;; A reify that IS a seq prints as a list through its own first/next/more, as
+;; print-method ISeq does on the JVM (str still routes through its own arm).
+(let ((pred (lambda (x) (and (jreify? x) (self-iseq? x)))))
+  (register-pr-str-arm! pred (lambda (x) (jrec-coll-pr x 'seq #f)))
+  (register-pr-readable-arm! pred (lambda (x) (jrec-coll-pr x 'seq #t))))
 ;; RT.count asks a Counted for its count, and a reify or proxy that declares
 ;; count (Counted, IPersistentCollection, APersistentMap) answers for itself, as
 ;; a deftype does through jolt-count-base. post-prelude.ss's last arm covers one

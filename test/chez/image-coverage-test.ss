@@ -77,6 +77,7 @@
     ("jx-unmod-seqmap" . "(java.util.Collections/unmodifiableSequencedMap (doto (java.util.LinkedHashMap.) (.put :a 1)))")
     ("jx-unmod-sortedmap" . "(java.util.Collections/unmodifiableSortedMap (java.util.TreeMap. {1 :a}))")
     ("jx-unmod-navmap" . "(java.util.Collections/unmodifiableNavigableMap (java.util.TreeMap. {1 :a}))")
+    ("jx-set-from-map" . "(doto (java.util.Collections/newSetFromMap (java.util.HashMap.)) (.add :a) (.add 2))")
     ("jx-sync-coll" . "(java.util.Collections/synchronizedCollection (java.util.ArrayList. [1 2]))")
     ("jx-sync-set" . "(java.util.Collections/synchronizedSet (java.util.HashSet. [1 2]))")
     ("jx-sync-sortedset" . "(java.util.Collections/synchronizedSortedSet (java.util.TreeSet. [2 1]))")

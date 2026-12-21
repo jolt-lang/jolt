@@ -159,6 +159,47 @@ else
   pass=$((pass + 1))
 fi
 
+# SCI copies var metadata into large quoted maps. One Class in a macro's
+# expansion used to send the entire enclosing form to the full compiler.
+cat >"$tmp/class.clj" <<'CLJ'
+(require 'jolt.scheme)
+(defmacro tags [] (list 'quote [{:tag String} {:tag (class :k)}]))
+(defn read-tags [] (tags))
+(println (= (read-tags) [{:tag String} {:tag (class :k)}])
+         (jolt.scheme/eval-string "(let ((reasons (cdr (assq 'punt-reasons (jolt-ondemand-stats))))) (cond ((assq 'embedded-value reasons) => cdr) (else 0)))"))
+CLJ
+classes="$(JOLT_NO_USER_DEPS=1 "$jolt" script "$tmp/class.clj" 2>&1)"
+if [ "$classes" = "true 0" ]; then
+  echo "PASS: quoted class metadata stays on demand"
+  pass=$((pass+1))
+else
+  echo "FAIL: quoted class metadata: $classes" >&2
+  fails=$((fails+1))
+fi
+
+# Parity alone cannot catch compiling a whole function just to step a
+# loop counter or add the result of a macro that expands to a literal.
+cat >"$tmp/counter.clj" <<'CLJ'
+(require 'jolt.scheme)
+(def expansions (atom 0))
+(defmacro value [x] (swap! expansions inc) x)
+(defn count-up [n]
+  (loop [i 0 j n]
+    (if (< i n) (recur (inc i) (+ j (value 2))) [i j])))
+(defn count-down []
+  (loop [i 3] (if (pos? i) (recur (clojure.core/dec i)) i)))
+(println (count-up 5) (count-down) @expansions
+         (jolt.scheme/eval-string "(let ((reasons (cdr (assq 'punt-reasons (jolt-ondemand-stats))))) (cond ((assq 'numeric-kind reasons) => cdr) (else 0)))"))
+CLJ
+counter="$(JOLT_NO_USER_DEPS=1 "$jolt" script "$tmp/counter.clj" 2>&1)"
+if [ "$counter" = "[5 15] 0 1 0" ]; then
+  echo "PASS: counter steps and macro operands stay on demand"
+  pass=$((pass+1))
+else
+  echo "FAIL: on-demand counters and macro operands: $counter" >&2
+  fails=$((fails+1))
+fi
+
 # On-demand keeps the AOT cache off, even with JOLT_AOT_CACHE=1: a load the cache
 # captures compiles eagerly, so a macro redefined before a fn's first call would
 # answer 2 on the first run and 1 once cached. Three runs of unchanged source must
@@ -176,7 +217,7 @@ cat >"$proj/src/odcache.clj" <<'CLJ'
 CLJ
 case "$jolt" in /*) jolt_abs="$jolt" ;; *) jolt_abs="$root/$jolt" ;; esac
 run_cacheproj() {
-  (cd "$proj" && JOLT_NO_USER_DEPS=1 JOLT_AOT_ASYNC=0 JOLT_AOT_CACHE=1 \
+  (cd "$proj" && JOLT_NO_USER_DEPS=1 JOLT_AOT_CACHE=1 \
     JOLT_CACHE_DIR="$tmp/aot" "$jolt_abs" run -m odcache) 2>>"$tmp/cacheproj.err" | tr -d '\r'
 }
 cached_artifacts() { find "$tmp/aot" -name 'odcache*' 2>/dev/null | wc -l | tr -d ' '; }

@@ -7,9 +7,6 @@
 
 (import (chezscheme))
 (load "host/chez/gate-boot.ss")
-;; These rows pin what the compiled back end emits (the code a cache hit or a
-;; tier-up runs), so their evals run on it rather than on Tier-0.
-(t0-compiled-only #t)
 
 (define total 0) (define fails 0)
 (define (ok name pred) (set! total (+ total 1)) (unless pred (set! fails (+ fails 1)) (printf "FAIL: ~a\n" name)))
@@ -1537,9 +1534,16 @@
         (clj= (ev "(let [f (fn [a]
                            (loop* [again true m {:x 0.0}]
                              (if again (recur false (assoc m :x 0.0))
-                               (let [x (get m :x)] (/ a (+ x 0.0))))))]
+                               (let [x (get m :x)] (/ a (+ x x))))))]
                      (try (f 1.0) (catch ArithmeticException _ :arithmetic)))")
               (ev ":arithmetic")))
+    (ok "a projected get plus a double literal is a primitive double"
+        (clj= (ev "(let [f (fn [a]
+                           (loop* [again true m {:x 0.0}]
+                             (if again (recur false (assoc m :x 0.0))
+                               (let [x (get m :x)] (/ a (+ x 0.0))))))]
+                     (try (f 1.0) (catch ArithmeticException _ :arithmetic)))")
+              (ev "##Inf")))
     (ok "an explicit double cast of a projected field keeps primitive division"
         (clj= (ev "(let [f (fn [a]
                            (loop* [again true m {:x 0.0}]

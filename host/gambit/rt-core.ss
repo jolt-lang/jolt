@@ -120,7 +120,7 @@
   (cond ((flonum? x) x)
         ((number? x) (exact->inexact x))
         ((jfloat? x) (jfloat-fl x))
-        (else (jolt-num-cast-throw x))))
+        (else (jolt-double-slow x))))
 ;; jolt `not`: only nil and false are falsey.
 ;; Mirrors rt.ss's spliced jolt-not (see values.ss jolt-nil? for why these are
 ;; macros); rt-core.ss is the Gambit port of rt.ss's kernel, so the shape has to
@@ -738,8 +738,7 @@
       (let ((b (jolt-ns-epoch-box ns)))
         (jolt-with-mutex jolt-ns-epochs-mu (set-box! b (fx+ (unbox b) 1))))
       (jolt-resolve-epoch-bump!)))
-;; chez rt.ss's macro counter, which Tier-0 leaves out (jolt-resolve-epoch-in/names);
-;; Gambit has no Tier-0 and never moves it
+;; Mirror the Chez macro counter. Gambit never advances it.
 (define jolt-macro-epoch 0)
 (define (jolt-resolve-epoch-in/names ns)
   (if (string? ns)
@@ -991,7 +990,7 @@
     (let loop ((s s) (i 0) (acc '()))
       (cond ((jolt-nil? s) (reverse acc))
             ((and lim (fx>=? i lim)) (reverse (cons "..." acc)))
-            (else (loop (jolt-seq (seq-more s)) (fx+ i 1) (cons (render-one (seq-first s)) acc)))))))
+            (else (loop (seq-step s) (fx+ i 1) (cons (render-one (seq-first s)) acc)))))))
 ;; Truncate an already-collected element-string list (set / map, finite) to
 ;; *print-length*, appending "..." when more remain.
 (define (jolt-limited-list-strs strs)
@@ -1774,6 +1773,10 @@
 ;; or the throwable ctors host-vars.ss derives); nothing here has statics.
 (define (host-class-registered? nm) (and (hashtable-ref class-ctors-tbl nm #f) #t))
 (define (host-class-has-statics? nm) #f)
+;; The Chez host autoloads a lazy class shim or library provider here
+;; (host-static.ss); Gambit has neither, so an unknown class stays unknown.
+(define (lib-try-autoload! name) #f)
+(define (lib-provider-declares? name) #f)
 ;; On Chez the two differ in whether the class is also recorded as one the host
 ;; provides (java/host-static.ss); there is no such registry here, so a deftype's
 ;; ctor takes the same write under the name protocols.ss calls.

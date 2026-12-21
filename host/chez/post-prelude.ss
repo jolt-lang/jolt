@@ -316,11 +316,18 @@
   (lambda (x) (jolt-ex-info-record? x)))
 (def-var! "clojure.core" "ex-unwrap"
   (lambda (e) e))
-(def-var! "clojure.core" "ex-data"
-  (lambda (e) (if (jolt-ex-info-record? e) (jolt-ex-info-record-data e) jolt-nil)))
 ;; a proxy over a Throwable class is one too: its getMessage / getCause answer,
 ;; the proxy's own when it writes them (ex-message is Throwable.getMessage)
 (define (throwable-proxy? e) (and (jreify? e) (jreify-delegate e) (jolt-ex-info-record? (jreify-delegate e))))
+(define (exception-info-proxy? e)
+  (and (throwable-proxy? e)
+       (let ((d (jreify-delegate e)))
+         (exception-isa? (jolt-ex-info-record-class-name d) "clojure.lang.IExceptionInfo"))))
+(def-var! "clojure.core" "ex-data"
+  (lambda (e)
+    (cond ((jolt-ex-info-record? e) (jolt-ex-info-record-data e))
+          ((exception-info-proxy? e) (record-method-dispatch e "getData" jolt-nil))
+          (else jolt-nil))))
 (def-var! "clojure.core" "ex-message"
   (lambda (e) (cond ((jolt-ex-info-record? e) (jolt-ex-info-record-message e))
                     ((throwable-proxy? e) (record-method-dispatch e "getMessage" jolt-nil))
@@ -386,7 +393,7 @@
 (register-count-arm-last!
   (lambda (c) (and (jreify? c) (not (reify-method-ref c "count"))
                    (reify-iface-pred? c "clojure.lang.IPersistentCollection")))
-  (lambda (c) (jolt-count (jolt-seq c))))
+  (lambda (c) (jolt-count (if (self-iseq? c) (jrec-iseq->cseq c) (jolt-seq c)))))
 ;; coll? of a reify too: a reify seq is a collection (ISeq extends
 ;; IPersistentCollection), as seq? below says it is a seq
 (let ((prev (var-deref "clojure.core" "coll?")))

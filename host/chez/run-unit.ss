@@ -55,11 +55,6 @@
 
 (load "host/chez/run-case-isolation.ss")
 
-;; --compiled runs every row on the compiled back end (interp.ss
-;; t0-compiled-only) instead of Tier-0: the code a warm cache hit runs, which
-;; the default run only emits. The punt census below is Tier-0's alone.
-(define t0-on? (not (member "--compiled" (cdr (command-line)))))
-(unless t0-on? (t0-compiled-only #t))
 
 ;; --- run ------------------------------------------------------------------------
 (define pass 0)
@@ -141,56 +136,5 @@
   (printf "\n~a FAIL(s):\n" (length fails))
   (for-each (lambda (f) (printf "  [~a] ~a\n    ~a\n" (car f) (caddr f) (cadr f)))
             (list-head (reverse fails) (min 40 (length fails)))))
-(define t0-census-fails #f)
-(when t0-on?
-  (let* ((s (jolt-tier0-stats))
-         (att (cdr (assq 'attempts s)))
-         (exe (cdr (assq 'executed s)))
-         (pun (cdr (assq 'punted s)))
-         (pct (if (> att 0) (inexact->exact (round (* 100.0 (/ exe att)))) 0))
-         (by-reason (list-sort (lambda (a b) (> (cdr a) (cdr b))) (cdr (assq 'by-reason s))))
-         (by-op (list-sort (lambda (a b) (> (cdr a) (cdr b))) (cdr (assq 'by-op s))))
-         ;; Per-reason ceilings based on clean-cache tier0unit run
-         ;; (unsupported-op=1455, compile-files=9, aot-capture=0, direct-linking=0)
-         ;; with modest headroom so a partial punt regression cannot pass silently.
-         (allowed-reason-caps '((unsupported-op . 1500)
-                                (direct-linking . 10)
-                                (compile-files . 25)))
-         (allowed-ops '(ffi-layout ffi-fn ffi-callable native-region host
-                        let-values inline-guard proto-guard letrec-shape))
-         (unexpected-reasons (filter (lambda (p) (not (assq (car p) allowed-reason-caps))) by-reason))
-         (over-cap-reasons (filter (lambda (p)
-                                     (let ((cap (assq (car p) allowed-reason-caps)))
-                                       (and cap (> (cdr p) (cdr cap)))))
-                                   by-reason))
-         (unexpected-ops (filter (lambda (p) (not (memq (car p) allowed-ops))) by-op))
-         (vacuous? (or (<= att 0) (< (* exe 100) (* att 95)))))
-    (printf "\ntier0-punt-census: forms=~a executed=~a (~a%) punted=~a\n" att exe pct pun)
-    (printf "  by-reason:")
-    (for-each (lambda (p) (printf " ~a=~a" (car p) (cdr p))) by-reason)
-    (newline)
-    (printf "  by-op:")
-    (for-each (lambda (p) (printf " ~a=~a" (car p) (cdr p))) by-op)
-    (newline)
-    (when vacuous?
-      (set! t0-census-fails #t)
-      (printf "TIER0-CENSUS FAIL: vacuous execution (~a/~a forms on Tier-0, < 95%)\n" exe att))
-    (when (pair? unexpected-reasons)
-      (set! t0-census-fails #t)
-      (printf "TIER0-CENSUS FAIL: unexpected punt reason(s):")
-      (for-each (lambda (p) (printf " ~a=~a" (car p) (cdr p))) unexpected-reasons)
-      (newline))
-    (when (pair? over-cap-reasons)
-      (set! t0-census-fails #t)
-      (printf "TIER0-CENSUS FAIL: punt reason cap exceeded:")
-      (for-each (lambda (p)
-                  (printf " ~a=~a(cap ~a)" (car p) (cdr p) (cdr (assq (car p) allowed-reason-caps))))
-                over-cap-reasons)
-      (newline))
-    (when (pair? unexpected-ops)
-      (set! t0-census-fails #t)
-      (printf "TIER0-CENSUS FAIL: unexpected punted op(s):")
-      (for-each (lambda (p) (printf " ~a=~a" (car p) (cdr p))) unexpected-ops)
-      (newline))))
 (flush-output-port)
-(exit (if (or (> (length fails) 0) t0-census-fails) 1 0))
+(exit (if (pair? fails) 1 0))

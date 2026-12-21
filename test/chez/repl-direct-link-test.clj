@@ -111,6 +111,42 @@
 (chk "a later ^:redef is honored by later callers"
      (= :redef (with-redefs [redef-later (fn [_] :redef)] (use-redef-later 1))))
 
+;; A direct-linked fn's def stamps the return type its body proves, and a
+;; direct-linked caller compiled after it types the call's result with it --
+;; (* 2.0 (t-area r)) unboxes -- and links to that def's fn as it loads, as a JVM
+;; caller stays on the class it linked: a later def, with-redefs or
+;; alter-var-root of the callee cannot hand it a value of another type. Callers
+;; compiled after the change reach the new root. The bodies are over the splice
+;; budget, so the calls stay calls.
+(defmacro t-big [x ret]
+  `(let [~@(mapcat (fn [i] [(symbol (str "v" i)) `(+ (count (str ~x)) ~i)]) (range 40))] ~ret))
+(with-dl
+  (defn t-mk [x] (t-big x {:a (str x) :b v39}))
+  (defn t-use-mk [x] (let [p (t-mk x)] [(:a p) (:b p)]))
+  (defn t-area [r] (t-big r (* 3.0 (double v0))))
+  (defn t-twice-area [r] (* 2.0 (t-area r))))
+(chk "a typed call answers" (= ["1" 40] (t-use-mk 1)))
+(chk "a typed double call answers" (= 6.0 (t-twice-area 2)))
+(eval '(defn t-mk [x] [7 8 9]))
+(eval '(defn t-area [r] 5))
+(chk "a later def leaves a typed caller on the fn it typed"
+     (and (= ["1" 40] (t-use-mk 1)) (= 6.0 (t-twice-area 2))))
+(chk "so does with-redefs"
+     (= [["1" 40] 6.0] (with-redefs [t-mk (fn [_] "s") t-area (fn [_] "s")]
+                         [(t-use-mk 1) (t-twice-area 2)])))
+(alter-var-root #'t-mk (constantly (fn [_] nil)))
+(chk "and alter-var-root" (= ["1" 40] (t-use-mk 1)))
+(with-dl (defn t-use-mk2 [x] (let [p (t-mk x)] [(:a p) (:b p)])))
+(chk "a caller compiled after the change reaches the new root" (= [nil nil] (t-use-mk2 1)))
+(with-dl
+  (defn t-mk [x] (t-big x {:a (str x x) :b v1}))
+  (defn t-use-mk3 [x] (let [p (t-mk x)] [(:a p) (:b p)])))
+(chk "a direct-linked redefinition stamps again"
+     (and (= ["11" 2] (t-use-mk3 1)) (= ["1" 40] (t-use-mk 1))))
+;; a def's call to itself through its var reaches the binding
+(with-dl (def t-cnt (fn [n] (if (pos? n) (t-cnt (dec n)) :done))))
+(chk "a self call through the var" (= :done (t-cnt 5)))
+
 ;; The default is open world.
 (defn o [] 1)
 (defn use-o [] (o))

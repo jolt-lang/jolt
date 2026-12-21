@@ -1,6 +1,5 @@
 ;; The runtime's own child processes, run directly with no /bin/sh in between:
-;; a copy of jolt doing work for this one (the AOT cache's worker, `jolt build`'s
-;; compile workers), the pid probe the AOT worker watches its parent with, and
+;; a copy of jolt doing work for this one (build compile workers), and
 ;; the build's fixed-argv tools (brew, pkg-config, nm, otool) and PATH lookups.
 ;;
 ;; They go through java/process.ss, which spawns on every platform (posix_spawn,
@@ -31,20 +30,9 @@
     (spawn-load!)
     (proc-spawn-worker argv log #t)))
 
-;; P's pid, or #f.
-(define (jolt-worker-pid p)
-  (guard (e (#t #f)) (proc-p-pid p)))
-
 ;; Block until P exits. -> its exit status, or #f.
 (define (jolt-wait-worker p)
   (guard (e (#t #f)) (proc-wait-blocking p)))
-
-;; Is PID a live process? kill(pid, 0) on POSIX, OpenProcess on Windows
-;; (process.ss proc-pid-alive?). A failed probe reads as gone.
-(define (jolt-pid-alive? pid)
-  (guard (e (#t #f))
-    (spawn-load!)
-    (proc-pid-alive? pid)))
 
 ;; A liveness lock (process.ss proc-lock-hold!): held while this process lives,
 ;; dropped by the OS when it dies however it dies. -> a token, or #f.

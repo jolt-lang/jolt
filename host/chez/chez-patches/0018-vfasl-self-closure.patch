@@ -1,0 +1,26 @@
+diff --git a/s/vfasl.ss b/s/vfasl.ss
+--- a/s/vfasl.ss
++++ b/s/vfasl.ss
+@@ -820,13 +820,16 @@
+                   (loop addr (cdr pad-ty*) (cdr fld*)))))
+             new-p))])]
+     [(closure offset c)
+-     (let* ([c-v (copy c vfi)]
+-            [new-p (find-room 'closure vfi
+-                              (constant vspace-closure)
+-                              (constant header-size-closure)
+-                              (constant type-closure))])
++     ;; Recorded before its code is copied: the code of a procedure that refers
++     ;; to itself has a relocation for this closure, and copying the code first
++     ;; copied the closure again for it, so the procedure was not eq? to itself.
++     (let ([new-p (find-room 'closure vfi
++                             (constant vspace-closure)
++                             (constant header-size-closure)
++                             (constant type-closure))])
+        (graph! v new-p vfi)
+-       (set-ptr!/no-record new-p (constant closure-code-disp) (vptr+ c-v offset) vfi)
++       (let ([c-v (copy c vfi)])
++         (set-ptr!/no-record new-p (constant closure-code-disp) (vptr+ c-v offset) vfi))
+        new-p)]
+     [(code flags free name arity-mask info pinfo* bytes m vreloc)
+      (let* ([len (bytevector-length bytes)]

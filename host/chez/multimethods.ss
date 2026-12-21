@@ -251,7 +251,7 @@
         (if (or (jolt-nil? r) (jolt-nil? (jolt-seq r))) '()
             (let loop ((s (jolt-seq r)) (acc '()))
               (if (jolt-nil? s) (reverse acc)
-                  (loop (jolt-seq (seq-more s)) (cons (seq-first s) acc)))))))))
+                  (loop (seq-step s) (cons (seq-first s) acc)))))))))
 
 ;; Is x preferred over y? Like Clojure MultiFn.prefers: a direct preference, OR x
 ;; preferred over a PARENT of y, OR a PARENT of x preferred over y — walking the

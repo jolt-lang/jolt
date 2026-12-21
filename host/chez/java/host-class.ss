@@ -545,8 +545,16 @@
         ;; and its (possibly overridden) message
         ;; getLocalizedMessage is getMessage unless the proxy writes its own, so
         ;; an overridden getMessage shows through
-        (let ((m (record-method-dispatch x (if (reify-method-ref x "getLocalizedMessage") "getLocalizedMessage" "getMessage") jolt-nil)))
-          (if (jolt-nil? m) (jolt-class-name x) (string-append (jolt-class-name x) ": " (jolt-str-render-one m))))
+        (let ((d (jreify-delegate x))
+              (m (record-method-dispatch x (if (reify-method-ref x "getLocalizedMessage") "getLocalizedMessage" "getMessage") jolt-nil)))
+          (if (equal? (jolt-ex-info-record-class-name d) "clojure.lang.ExceptionInfo")
+              ;; Clojure's ExceptionInfo.toString names ExceptionInfo and appends
+              ;; its data map, even on a proxy generated subclass
+              (let ((data (record-method-dispatch x "getData" jolt-nil)))
+                (string-append "clojure.lang.ExceptionInfo"
+                               (if (jolt-nil? m) "" (string-append ": " (jolt-str-render-one m)))
+                               (if (jolt-nil? data) "" (string-append " " (jolt-pr-str data)))))
+              (if (jolt-nil? m) (jolt-class-name x) (string-append (jolt-class-name x) ": " (jolt-str-render-one m)))))
         (or (proxy-base-str x)
             (string-append (jolt-class-name x) "@" (jolt-identity-hex x))))))
 ;; pr/print of a fn uses the JVM object form — #object[ns$name 0xHASH
