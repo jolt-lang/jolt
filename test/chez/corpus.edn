@@ -17,6 +17,16 @@
   {:suite "host-interop / Throwable.setStackTrace" :label "getStackTrace answers the elements set" :expected "[[\"a.B\" \"m\" \"B.java\" 3]]" :actual "(let [e (ex-info \"x\" {}) s (into-array StackTraceElement [(StackTraceElement. \"a.B\" \"m\" \"B.java\" 3)])] (.setStackTrace e s) (mapv (fn [x] [(.getClassName x) (.getMethodName x) (.getFileName x) (.getLineNumber x)]) (.getStackTrace e)))" :portability :jvm}
   {:suite "host-interop / Throwable.setStackTrace" :label "an empty array empties the trace" :expected "0" :actual "(let [e (Exception. \"x\")] (.setStackTrace e (into-array StackTraceElement [])) (alength (.getStackTrace e)))" :portability :jvm}
   {:suite "host-interop / Throwable.setStackTrace" :label "a throw keeps the trace that was set" :expected "1" :actual "(let [e (Exception. \"x\")] (.setStackTrace e (into-array StackTraceElement [(StackTraceElement. \"a.B\" \"m\" \"B.java\" 3)])) (try (throw e) (catch Exception c (count (.getStackTrace c)))))" :portability :jvm}
+  {:suite "core / try" :label "a preallocated exception keeps its identity and trace through a callee, finally, and rethrow"
+   :expected "[:ignored true true \"preallocated\" [:callee :finally :inner :outer]]"
+   :actual "(let [e (Exception. \"preallocated\") trace (vec (.getStackTrace e)) log (atom [])
+                  ignored (try (throw e) (catch Exception _ :ignored))
+                  raise (fn [] (swap! log conj :callee) (throw e))
+                  caught (try (try (try (raise) (finally (swap! log conj :finally)))
+                                   (catch Exception c (swap! log conj :inner) (throw c)))
+                              (catch Exception c (swap! log conj :outer) c))]
+              [ignored (identical? e caught) (= trace (vec (.getStackTrace caught))) (ex-message caught) @log])"
+   :portability :jvm}
   {:suite "host-interop / Throwable.setStackTrace" :label "a nil array is a NullPointerException" :expected ":npe" :actual "(try (.setStackTrace (Exception. \"x\") nil) :no (catch NullPointerException _ :npe))" :portability :jvm}
   {:suite "records / JVM class name", :label "a dashed record name keeps its dash; only the ns is munged", :expected "[\"rd_ns.a.rec-x\" \"class rd_ns.a.rec-x\" \"rd_ns.a.rec-x\" \"#rd_ns.a.rec-x{:a 1}\" \"rd_ns.a.rec-x\"]", :actual "(let [ev (fn [ns-sym & srcs] (binding [*ns* (create-ns ns-sym)] (eval (quote (clojure.core/refer-clojure))) (last (map (fn [s] (eval (read-string s))) srcs))))] (ev (quote rd-ns.a) \"(defrecord rec-x [a])\" \"(let [r (->rec-x 1)] [(.getName (class r)) (str (class r)) (pr-str (class r)) (pr-str r) (pr-str `rec-x)])\"))", :portability :jvm}
   {:suite "records / JVM class name", :label "the class name of a lowercase record resolves: resolve, value, instance?, hint", :expected "[true true true 1]", :actual "(let [ev (fn [ns-sym & srcs] (binding [*ns* (create-ns ns-sym)] (eval (quote (clojure.core/refer-clojure))) (last (map (fn [s] (eval (read-string s))) srcs))))] (ev (quote rd-ns.b) \"(defrecord rec-y [a])\" \"(let [r (->rec-y 1)] [(= (resolve `rec-y) (class r)) (= rd_ns.b.rec-y (class r)) (instance? rd_ns.b.rec-y r) (let [^rd_ns.b.rec-y e r] (:a e))])\"))", :portability :jvm}
