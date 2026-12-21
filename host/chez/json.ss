@@ -60,7 +60,7 @@
 ;; ============================================================================
 ;; Native Recursive-Descent JSON Parser
 ;; ============================================================================
-;; (jolt-json-parse-string s key-fn eof-error? eof-value force-hash? reject-ctrl?)
+;; (jolt-json-parse-string s key-fn eof-error? eof-value force-hash? reject-ctrl? signed-hex? [value-fn])
 ;;   s          : Scheme string containing JSON text
 ;;   key-fn     : #f/nil -> string keys; #t or jolt-keyword -> keyword keys;
 ;;                else arbitrary Clojure IFn applied to each key string
@@ -77,11 +77,14 @@
 ;;                (\u+041 is A, \u-041 is out of range for a char), as
 ;;                data.json reads them; falsey -> only four hex digits, as
 ;;                Jackson (cheshire, jsonista) has it
+;;   value-fn   : optional data.json IFn applied to each transformed key and
+;;                parsed value; absent, #f or nil -> no callback
 ;; Malformed input throws what clojure.data.json's reader throws, class and
 ;; message, for all three libraries.
-(define (jolt-json-parse-string s key-fn eof-error? eof-value force-hash? reject-ctrl? signed-hex?)
+(define (jolt-json-parse-string s key-fn eof-error? eof-value force-hash? reject-ctrl? signed-hex? . hooks)
   (let* ((len (string-length s))
          (pos 0)
+         (value-fn (and (pair? hooks) (jolt-truthy? (car hooks)) (car hooks)))
          (reject-ctrl (jolt-truthy? reject-ctrl?))
          (signed-hex (jolt-truthy? signed-hex?))
          (key-mode (cond ((or (eq? key-fn #f) (jolt-nil? key-fn)) 'string)
@@ -265,7 +268,7 @@
     ;; Parse an object key; pos sits immediately after the opening quote.
     (define (parse-key)
       (if (eq? key-mode 'fn)
-          (jolt-invoke1 key-fn (parse-string))
+          (parse-string)
           (let ((start pos))
             (let loop ((i start) (h 0))
               (if (sa-ufx<? i len)
@@ -476,6 +479,63 @@
                      (else
                       (json-parse-error "JSON error (invalid array)")))))))))))
 
+    (define (consume-object-colon!)
+      (skip-ws!)
+      (when (or (sa-ufx>=? pos len)
+                (not (sa-ufx=? (char->integer (sa-ustring-ref s pos)) 58)))
+        (json-parse-error "JSON error (missing `:` in object)"))
+      (set! pos (sa-ufx+ pos 1)))
+
+    ;; Read an object key and the colon after it; pos sits just after the
+    ;; key's opening quote. A key-fn runs only once the colon is seen: data.json
+    ;; checks it inside read-key, and Jackson before it yields the field name,
+    ;; so on {"a" 1} the reader's error wins over whatever the callback throws.
+    (define (parse-key-colon)
+      (let ((raw (parse-key)))
+        (consume-object-colon!)
+        (if (eq? key-mode 'fn) (jolt-invoke1 key-fn raw) raw)))
+
+    ;; Parse a data.json object with callbacks, in input order. A key callback
+    ;; runs after the colon, before descending into its value. A value callback
+    ;; sees any transformations made by the callbacks inside that value.
+    (define (parse-object-with-value-fn)
+      (let ((result (jolt-transient-new (if force-hash empty-pmap-hash empty-pmap))))
+        (let loop ()
+          (skip-ws!)
+          (when (sa-ufx>=? pos len)
+            (json-eof-error "JSON error (EOF in object)"))
+          (let ((c (char->integer (sa-ustring-ref s pos))))
+            (cond
+              ((sa-ufx=? c 34)
+               (set! pos (sa-ufx+ pos 1))
+               ;; Callbacks that receive string keys see a fresh string per entry.
+               (let ((k (if (eq? key-mode 'string)
+                            (let ((raw (parse-string))) (consume-object-colon!) raw)
+                            (parse-key-colon))))
+                 (let* ((v (parse-value))
+                        (out (jolt-invoke2 value-fn k v)))
+                   (unless (jolt=2 value-fn out)
+                     (tmap-put! result k out))))
+               (skip-ws!)
+               (when (sa-ufx>=? pos len)
+                 (json-eof-error "JSON error (EOF in object)"))
+               (let ((sep (char->integer (sa-ustring-ref s pos))))
+                 (cond
+                   ((sa-ufx=? sep 44)
+                    (set! pos (sa-ufx+ pos 1))
+                    (loop))
+                   ((sa-ufx=? sep 125)
+                    (set! pos (sa-ufx+ pos 1))
+                    (jolt-persistent! result))
+                   (else (json-parse-error "JSON error (missing entry in object)")))))
+              ((sa-ufx=? c 125)
+               ;; data.json accepts a trailing comma if all entries were omitted.
+               (unless (sa-ufx=? (jolt-transient-n result) 0)
+                 (json-parse-error "JSON error empty entry in object is not allowed"))
+               (set! pos (sa-ufx+ pos 1))
+               (jolt-persistent! result))
+              (else (json-non-string-key (sa-ustring-ref s pos))))))))
+
     ;; Parse a key-value entry in hash-mode (already positioned at key quote).
     (define (parse-object-hash-loop root cnt)
       (let loop ((cnt cnt))
@@ -493,12 +553,7 @@
                (cond
                  ((sa-ufx=? kc 34)
                   (set! pos (sa-ufx+ pos 1))
-                  (let ((k (parse-key)))
-                    (skip-ws!)
-                    (when (or (sa-ufx>=? pos len)
-                              (not (sa-ufx=? (char->integer (sa-ustring-ref s pos)) 58)))
-                      (json-parse-error "JSON error (missing `:` in object)"))
-                    (set! pos (sa-ufx+ pos 1))
+                  (let ((k (parse-key-colon)))
                     (let* ((v (parse-value))
                            (added (enode-assoc! root 0 (key-hash k) k v)))
                       (loop (if added (sa-ufx+ cnt 1) cnt)))))
@@ -543,12 +598,7 @@
            (json-non-string-key (sa-ustring-ref s pos)))
           (force-hash
            (set! pos (sa-ufx+ pos 1))
-           (let ((k (parse-key)))
-             (skip-ws!)
-             (when (or (sa-ufx>=? pos len)
-                       (not (sa-ufx=? (char->integer (sa-ustring-ref s pos)) 58)))
-               (json-parse-error "JSON error (missing `:` in object)"))
-             (set! pos (sa-ufx+ pos 1))
+           (let ((k (parse-key-colon)))
              (let ((v (parse-value))
                    (root (enode-empty)))
                (enode-assoc! root 0 (key-hash k) k v)
@@ -565,12 +615,7 @@
              (set! obj-depth (sa-ufx+ d 1))
              (let loop ((used 0))
                (set! pos (sa-ufx+ pos 1)) ;; consume '"'
-               (let ((k (parse-key)))
-                 (skip-ws!)
-                 (when (or (sa-ufx>=? pos len)
-                           (not (sa-ufx=? (char->integer (sa-ustring-ref s pos)) 58)))
-                   (json-parse-error "JSON error (missing `:` in object)"))
-                 (set! pos (sa-ufx+ pos 1))
+               (let ((k (parse-key-colon)))
                  (let* ((v (parse-value))
                         (idx (if (sa-ufx=? used 0) -1 (kv-find kv used k))))
                    (if (and (fx<? idx 0) (sa-ufx=? used 16))
@@ -623,7 +668,7 @@
         (cond
           ((sa-ufx=? c 123) ;; '{'
            (set! pos (sa-ufx+ pos 1))
-           (parse-object))
+           (if value-fn (parse-object-with-value-fn) (parse-object)))
           ((sa-ufx=? c 91)  ;; '['
            (set! pos (sa-ufx+ pos 1))
            (parse-array))
