@@ -12,7 +12,7 @@
 ;; concrete non-numbers: arithmetic provably throws on these. A union is in the
 ;; error domain only when EVERY member is — if any member is an
 ;; accepted type the call is accepted (no false positive).
-(defn- not-number? [t]
+(defn not-number? [t]
   (if (union-type? t)
     (every? not-number? (umembers t))
     (or (= t :str) (= t :kw) (= t :phm)

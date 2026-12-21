@@ -122,4 +122,14 @@
 (gate-check "it does not seed from the last run's protocol return"
             (jolt-truthy? (param-num-seeds-for PS "user/hot")) #f)
 
+;; a run that does not converge keeps no fn summaries either
+(define fn-summary-for (var-deref "jolt.passes.types" "fn-summary-for"))
+(define US (fresh-unit))
+(wp-infer! US (program) (cap 1))
+(gate-check "an unconverged run keeps no summaries"
+            (jolt-nil? (fn-summary-for US "user/f23")) #t)
+(define US2 (fresh-unit))
+(wp-infer! US2 (program))
+(gate-check "a converged run keeps them" (jolt-truthy? (fn-summary-for US2 "user/f23")) #t)
+
 (gate-summary "wp-converge")

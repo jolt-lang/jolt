@@ -1,11 +1,13 @@
 (ns jolt.passes.types
   "Collection-type inference and success-type checking (RFC 0006).
-  A forward, soft-typing pass (simplified HM: monovariant, never-fails, lattice
-  top = :any) that types expressions and reuses the same walk as a loose success
-  checker. Also the inter-procedural driver API the back end calls to
-  propagate param types across a unit / the whole program. Weakly coupled to the
-  IR-rewriting passes — shares the const-shape predicates (jolt.passes.fold)."
-  (:require [jolt.ir :refer [reduce-ir-children map-ir-children coerce-node thread-bindings
+  A forward, never-fails soft-typing pass (lattice top = :any) with constrained
+  polymorphic summaries for local and closed-world direct calls
+  (jolt.passes.types.summary). It types expressions and reuses the same walk as
+  a loose success checker. Also the inter-procedural driver API the back end
+  calls to propagate param types across a unit / the whole program. Weakly
+  coupled to the IR-rewriting passes — shares the const-shape predicates
+  (jolt.passes.fold)."
+  (:require [jolt.ir :refer [reduce-ir-children map-ir-children coerce-node thread-bindings letrec?
                               assoc-ir ann-ir keep-mapped keep-bindings keep-pair]]
             [jolt.host :refer [protocol-method-var?]]
             [jolt.analyzer.diagnostics :refer [diagnostic-data]]
@@ -13,7 +15,7 @@
             [jolt.passes.fold :refer [scalar-const? kw-callee? get-callee?]]
             [jolt.passes.types.annotations :refer [annotate-numeric-read str-prim-op]]
             [jolt.passes.types.check :refer
-             [type-name check-invoke check-callee register-user-fn!]]
+             [check-invoke check-callee register-user-fn!]]
             [jolt.passes.types.lattice :refer
              [velem vec-type? mk-vec mk-set mk-struct
               join-t join type-depth cap struct-safe? field-type
@@ -29,7 +31,9 @@
              [var-key wp-specializable wp-empty-ptypes wp-find-entry self-env dl-call-mark
               wp-contribute wp-memo-entry wp-pick-seeds]]
             [jolt.passes.types.narrow :refer
-             [fold-preds defrec-tag-fn pure-node? if-narrow]]))
+             [fold-preds defrec-tag-fn pure-node? if-narrow]]
+            [jolt.passes.types.constraint :as c]
+            [jolt.passes.types.summary :as summary]))
 
 ;; --- engine state ------------------------------------------------------------
 ;; The walk threads an immutable `env` (mk-env) instead of reading scattered
@@ -76,6 +80,8 @@
   {:config (atom {:rtenv {} :vtypes {} :record-shapes {} :protocol-methods {}})
    :escapes (atom #{})
    :user-sigs (atom {})
+   ;; var-key -> constrained summary of a closed-world fn def (wp-solve!)
+   :fn-summaries (atom {})
    :last-diags (atom [])
    :check-mode (atom {:on false :strict false})
    :pm-rets (atom {})
@@ -152,6 +158,7 @@
   (let [c @(:config unit)]
     {:rtenv (get c :rtenv) :vtypes (get c :vtypes)
      :record-shapes (get c :record-shapes) :protocol-methods (get c :protocol-methods)
+     :cstate (c/new-state)
      :checking? checking? :strict? strict?
      :diags (atom []) :calls (atom []) :checking-set (atom #{}) :diag-memo (atom {})
      :escapes (:escapes unit) :user-sigs (:user-sigs unit) :unit unit}))
@@ -187,7 +194,7 @@
 
 ;; defined after infer but referenced from it (the rest of the checker lives in
 ;; jolt.passes.types.check, required above)
-(declare check-user-call)
+(declare isolated-diag-count)
 (declare inline-impl-receiver-type)
 
 ;; M's entry for fnode's var, or nil. A source load checks each form on a unit
@@ -195,6 +202,12 @@
 ;; node, is built only for a table that has entries.
 (defn- var-entry [m fnode]
   (when (and m (pos? (count m))) (get m (var-key fnode))))
+;; the summary a direct call to a local fn or a summarized def's var instantiates
+(defn- callee-summary [tenv env fnode]
+  (case (get fnode :op)
+    :local (:fn-scheme (get tenv (get fnode :name)))
+    :var (var-entry @(:fn-summaries (:unit env)) fnode)
+    nil))
 ;; The protocol-method registry entry for a call through fnode's var, or nil.
 ;; The registry records what defprotocol declared, but the var can since have
 ;; been redefined -- a defmulti or defn over the name, or a fresh var after
@@ -366,31 +379,7 @@
   tenv. Returns [ret-type node'] — ret is the lub of arity tail types, used to
   type the HOF result (e.g. reduce's accumulator, mapv's element)."
   [node seeds tenv env]
-  (let [res (mapv (fn [a]
-                    (let [params (get a :params)
-                          pe (reduce (fn [e i]
-                                       (assoc e (nth params i)
-                                              (let [s (get seeds i)] (if s s :any))))
-                                     tenv (range (count params)))
-                          pe (if (get a :rest) (assoc pe (get a :rest) :any) pe)
-                          ;; a seeded :double param (a reduce accumulator over 0.0, or
-                          ;; a :double vector element) becomes a ^double nhint so the
-                          ;; numeric pass unboxes arithmetic on it — without this a
-                          ;; reduce closure's acc stays generic even when the callee's
-                          ;; pm-ret is :double.
-                          nh (reduce (fn [h i]
-                                       (let [s (get seeds i)]
-                                         (if (= s :double) (assoc h (nth params i) :double) h)))
-                                     {} (range (count params)))
-                          br (infer (get a :body) pe env)
-                          ret-ty (ty br)]
-                      [(ty br) (ann-ir (assoc-ir a :body (nd br)) :nhints
-                                 (let [existing (into {} (get a :nhints))]
-                                   (if (= ret-ty :double) (merge nh existing) existing)))]))
-                  (get node :arities))
-        rets (mapv (fn [r] (erase-decl (ty r))) res)
-        ret (if (empty? rets) :any (reduce join (first rets) (rest rets)))]
-    [ret (assoc-ir node :arities (nds (get node :arities) res))]))
+  (summary/infer-seeded infer node seeds tenv env))
 
 ;; --- :invoke call patterns ---------------------------------------------------
 ;; infer's :invoke arm splits the callee/args once, then dispatches by callee
@@ -697,9 +686,10 @@
     (let [ats (mapv (fn [r] (ty r)) ares) pos (get (:node c) :pos) cn (:cn c)]
       (when cn (check-invoke cn (:args c) ats pos env))
       (check-callee (:fnode c) callee-t pos env)
-      (when (and (get env :strict?) (:var? c))
+      ;; a summarized callee is checked where its summary is instantiated
+      (when (and (get env :strict?) (:var? c) (not (callee-summary nil env (:fnode c))))
         (let [k (var-key (:fnode c)) usig (get @(get env :user-sigs) k)]
-          (when usig (check-user-call k usig ats pos env)))))))
+          (when usig (summary/check-user-call isolated-diag-count k usig ats pos env)))))))
 
 ;; [type-tag proto method] when a protocol-method call `pm` can devirtualize, else nil.
 ;; Only a PROVEN-NON-NIL receiver devirtualizes. devirt resolves the impl
@@ -719,9 +709,19 @@
 ;; carries the token (:dl-link), and the back end links it to the procedure that
 ;; def made (jolt.backend-scheme.dl/call-target), so no later redefinition, nor
 ;; one racing this compile, can hand it a value of another type.
+(defn- keyword-result-type [n ares]
+  (cond
+    (= n 1) (let [t (ty (nth ares 0))]
+              (cond (= t :nil) :nil
+                    (or (= t :str) (= t :kw)) :kw
+                    :else :any))
+    (= n 2) (if (= :str (ty (nth ares 1))) :kw :any)
+    :else :any))
+
 (defn- call-result-type [c ares maybe-dbl env]
   (let [cn (:cn c)]
     (cond
+      (= cn "keyword") [(keyword-result-type (:n c) ares) nil]
       (= cn "range") [(mk-vec :num) nil]
       (and cn (or (contains? elem-fns cn) (contains? elem-or-nil-fns cn)) (> (:n c) 0))
       [(elem-ret-type cn (mapv ty ares)) nil]
@@ -782,9 +782,12 @@
         ;; the callee's value type: a var's from vtypes (a fn is :truthy, a def
         ;; carries its inferred type), else the inferred type of the callee expr
         callee-t (if iscall-var (var-entry (get env :vtypes) fnode) (ty fr))
-        ares (mapv (fn [a] (infer a tenv (fn-arg-env a env))) args)]
-    (when-not (get env :checking?) (collect-call-types! c ares env))
-    (note-call-writes! node args ares env)
+        ares (mapv (fn [a] (infer a tenv (fn-arg-env a env))) args)
+        ;; what leaves the walk carries no type variable (constraint/erase-vars)
+        oares (if (get env :summary?) (mapv (fn [r] [(c/erase-vars (ty r)) (nd r)]) ares) ares)]
+    (summary/collect-requirements! c (mapv ty ares) env)
+    (when-not (get env :checking?) (collect-call-types! c oares env))
+    (note-call-writes! node args oares env)
     (check-call! c ares callee-t env)
     (let [pm (and iscall-var (protocol-method-of env fnode))
           devirt (devirt-target pm (:n c) ares)
@@ -796,7 +799,12 @@
           base (if pm (ann-ir base :proto (nth pm 0) :method (nth pm 1)) base)
           cn (:cn c)
           maybe-dbl (and cn (contains? dbl-arith-ops cn) (dbl-arith? ares args))
-          [rt dl-link] (call-result-type c ares maybe-dbl env)
+          [rt0 dl-link] (call-result-type c ares maybe-dbl env)
+          ;; a direct call to a summarized fn: its summary instantiated at these
+          ;; args. Not where a stamped return type links the call to a procedure
+          ;; (dl-link), whose type is that procedure's.
+          sm (when-not (or maybe-dbl dl-link) (callee-summary tenv env fnode))
+          rt (if sm (summary/call-result sm (mapv ty ares) env (get node :pos) fnode rt0) rt0)
           base* (if maybe-dbl (assoc-ir base :args (keep-mapped (get base :args) (coerce-dbl-args ares args))) base)
           base* (if dl-link (ann-ir base* :dl-link dl-link) base*)
           ;; a devirt site whose contagion clone returns :double types its
@@ -908,7 +916,10 @@
   ;; in value position a def's own name hands out the fn, as its var does
   (when (own-name? node env) (note-escape! env (get env :own-key)))
   (let [t0 (get tenv (get node :name))
-        t (if (or (nil? t0) (= :any t0)) (local-hint-type node t0 env) t0)]
+        ;; a summarized local fn in value position is just a fn; a param's type
+        ;; variable gives way to a hint the local carries
+        t0 (if (:fn-scheme t0) :any t0)
+        t (if (or (nil? t0) (= :any t0) (c/var-type? t0)) (local-hint-type node t0 env) t0)]
     [t
      (cond
        ;; mark-struct, not a hand-rolled :hint/:shape pair: it also carries
@@ -961,11 +972,20 @@
         tn (nth tr 1)
         settled? (= :const (get tn :op))
         falsey? (and settled? (let [v (get tn :val)] (or (nil? v) (false? v))))
-        thn (infer (get node :then) (nth nr 0) (if falsey? (dead-arm-env env) env))
-        els (infer (get node :else) (nth nr 1) (if (and settled? (not falsey?)) (dead-arm-env env) env))
-        t (if settled?
-            (if falsey? (nth els 0) (nth thn 0))
-            (join (nth thn 0) (nth els 0)))]
+        ;; under a summary an arm is conditional (summary/collect-requirements!)
+        ;; unless the test settled it live
+        cenv (if (get env :summary?) (assoc env :summary-conditional? true) env)
+        ;; an arm narrowing proves dead (if-narrow's nil) is typed as one a
+        ;; settled test leaves: its diagnostics dropped, its type not joined
+        then-dead? (or falsey? (nil? (nth nr 0)))
+        else-dead? (or (and settled? (not falsey?)) (nil? (nth nr 1)))
+        thn (infer (get node :then) (or (nth nr 0) tenv)
+                   (cond then-dead? (dead-arm-env cenv) settled? env :else cenv))
+        els (infer (get node :else) (or (nth nr 1) tenv)
+                   (cond else-dead? (dead-arm-env cenv) settled? env :else cenv))
+        t (cond then-dead? (nth els 0)
+                else-dead? (nth thn 0)
+                :else (join (nth thn 0) (nth els 0)))]
     [t (assoc-ir node :test tn :then (nth thn 1) :else (nth els 1))]))
 
 (defn- infer-do [node tenv env]
@@ -995,10 +1015,17 @@
                      (note-escape! env (str (namespace x) "/" (name x))))))
                [:any node])))
 
+;; A plain let binds an eligible fn literal to its summary ({:fn-scheme s}), so
+;; each direct call of the local instantiates it. A letfn's fns see each other
+;; before they are typed, so they stay :any.
 (defn- infer-let [node tenv env]
-  (let [res (thread-bindings node tenv identity
+  (let [rec? (letrec? node)
+        res (thread-bindings node tenv identity
                              (fn [te nm _ t] (assoc te nm (if (nil? t) :any t)))
-                             (fn [te init] (let [ir (infer init te env)] [(nth ir 1) (nth ir 0)])))
+                             (fn [te init]
+                               (if-let [b (when-not rec? (summary/build infer-fn-seeded init te env))]
+                                 [(:node b) {:fn-scheme (:summary b)}]
+                                 (let [ir (infer init te env)] [(nth ir 1) (nth ir 0)]))))
         br (infer (get node :body) (nth res 0) env)]
     [(nth br 0) (assoc-ir node :bindings (keep-bindings (get node :bindings) (nth res 1)) :body (nth br 1))]))
 
@@ -1047,8 +1074,10 @@
   ;; a nested closure resets the self/loop context: its own recur/self-call
   ;; targets IT, not the enclosing whole-program def, so it must not collect
   ;; into that def's param key.
-  (let [fenv (assoc env :self-name nil :self-key nil :self-params nil :in-loop? false
-                    :loop-recurs nil)
+  (let [fenv (cond-> (assoc env :self-name nil :self-key nil :self-params nil :in-loop? false
+                                  :loop-recurs nil)
+               ;; a closure's body runs when it is called, if ever
+               (get env :summary?) (assoc :summary-conditional? true))
         self (get node :name)
         ;; A ^:once fn (a lazy-seq thunk) gives up its captures as it runs --
         ;; the JVM nulls them, and the back end empties the closure's box --
@@ -1092,7 +1121,8 @@
 ;; the point (thrown?, a probe), so the checker files its proven errors there as
 ;; warnings (:caught?, jolt.passes.types.check levels).
 (defn- infer-try [node tenv env]
-  (let [benv (if (get node :catch-body) (assoc env :caught? true) env)
+  ;; a caught body need not reach its numeric ops' throws to the caller
+  (let [benv (if (get node :catch-body) (assoc env :caught? true :summary-conditional? true) env)
         n (assoc-ir node :body (nth (infer (get node :body) tenv benv) 1))
         n (if (get node :catch-body) (assoc-ir n :catch-body (nth (infer (get node :catch-body) tenv env) 1)) n)
         n (if (get node :finally) (assoc-ir n :finally (nth (infer (get node :finally) tenv env) 1)) n)]
@@ -1164,6 +1194,12 @@
     (note-field-writes! env node (fn [shapes] (new-writes (get node :class) (arg-tys ares) shapes)))
     [:any (assoc-ir node :args (nds (get node :args) ares))]))
 
+;; A node with no arm in infer: its children walked, its own type :any. Under a
+;; summary they count as conditional: no rule here says which of them run.
+(defn- infer-children [node tenv env]
+  (let [cenv (if (get env :summary?) (assoc env :summary-conditional? true) env)]
+    [:any (map-ir-children (fn [c] (nth (infer c tenv cenv) 1)) node)]))
+
 (defn- infer
   "Returns [type node'] — the inferred type of node and node with struct-safe
   :local references annotated :hint :struct. tenv maps in-scope local names to
@@ -1200,7 +1236,7 @@
     ;; :set-var, :set-field, :defmacro and :ffi-callable all carry
     ;; child nodes and still land here. A missing arm should cost this pass its
     ;; opinion about one node, never the annotation of a whole subtree.
-    [:any (map-ir-children (fn [c] (nth (infer c tenv env) 1)) node)]))
+    (infer-children node tenv env)))
 
 (defn- infer-top [node env] (nth (infer node {} env) 1))
 
@@ -1213,11 +1249,6 @@
 ;; cases; lenient ops ((get 5 :k) -> nil, (:k 5) -> nil) are NOT listed.
 
 ;; --- user-function error domains, opt-in -------------------------------------
-(defn- all-any-env
-  "tenv binding every param name to :any (the all-ambiguous baseline)."
-  [params]
-  (reduce (fn [e p] (assoc e p :any)) {} params))
-
 (defn- isolated-diag-count
   "Count of diagnostics typing body under tenv produces. Runs under a SUB-ENV
   with its own diags cell, so this probe never leaks into the real report (the
@@ -1227,61 +1258,6 @@
   (let [sub (assoc env :diags (atom []))]
     (infer body tenv sub)
     (count @(get sub :diags))))
-
-(defn- check-user-call
-  "Strict mode: report a call to a registered user fn that provably throws —
-  either a WRONG ARITY (the registered fn has one fixed arity, so a different
-  arg count always throws) or an argument whose concrete type the body
-  rejects. For the latter, re-check the body with ONLY that parameter bound to
-  its arg type (others :any); a diagnostic the all-:any body did not already
-  have means the argument alone is provably wrong. Monotonic — binding a
-  concrete type can only ADD error-domain hits — so no false positive.
-  Cycle-guarded (env's checking-set) so mutually recursive fns terminate."
-  [key sig arg-types pos env]
-  (let [cset (get env :checking-set)]
-    (when (not (contains? @cset key))
-      (let [prev @cset]
-        (reset! cset (conj prev key))
-        (let [params (:params sig)
-              body (:body sig)
-              npar (count params)
-              nargs (count arg-types)
-              memo (get env :diag-memo)]
-          (if (not= npar nargs)
-            ;; arity is provably wrong regardless of types — report and stop (the
-            ;; per-arg type re-check would bind params positionally, meaningless
-            ;; under a mismatch)
-            (swap! (get env :diags) conj
-                   {:op :user-call :type :arity :level :warn :pos pos
-                    :msg (str "wrong number of args (" nargs ") passed to `"
-                              (:name sig) "` (expected " npar ")")})
-            ;; all-any-env is built once (was rebuilt per param), and each probe is
-            ;; memoized by [key i argtype] so the same fn re-checked across call
-            ;; sites in this form re-infers its body at most once per (param, type).
-            (let [base-env (all-any-env params)
-                  base (let [bk [:base key]]
-                         (if (contains? @memo bk)
-                           (get @memo bk)
-                           (let [b (isolated-diag-count body base-env env)]
-                             (swap! memo assoc bk b) b)))]
-              (reduce
-                (fn [_ i]
-                  (let [at (nth arg-types i)]
-                    (when (and (not= at :any) (not= at :truthy))
-                      (let [mk [:arg key i at]
-                            rejects (if (contains? @memo mk)
-                                      (get @memo mk)
-                                      (let [r (> (isolated-diag-count body (assoc base-env (nth params i) at) env) base)]
-                                        (swap! memo assoc mk r) r))]
-                        (when rejects
-                          (swap! (get env :diags) conj
-                                 {:op :user-call :argpos i :type (type-name at) :level :warn :pos pos
-                                  :msg (str "argument " (inc i) " to `" (:name sig)
-                                            "` is " (type-name at)
-                                            ", which its body provably rejects")})))))
-                  nil)
-                nil (range npar)))))
-        (reset! cset prev)))))
 
 ;; --- Inter-procedural driver API consumed by the back end -------------------
 (defn set-rtenv!
@@ -1561,6 +1537,11 @@
 ;; protocol call at those sites. Only single-fixed-arity fns are specialized;
 ;; anything called in value position (collected-escapes) keeps :any params —
 ;; its callers aren't all visible, so a concrete seed would be unsound.
+(defn fn-summary-for
+  "The closed-world constrained summary wp-infer! registered for var key K, or nil."
+  [unit k]
+  (get @(:fn-summaries unit) k))
+
 (defn param-seeds-for
   "The param-name -> type seed map a top-level def should be reinferred with, or
   nil. Set by wp-infer!, read by run-passes during the final per-def emit."
@@ -1803,6 +1784,7 @@
           ks (keys spec)
           shapes (get @(:config unit) :record-shapes)
           written (literal-field-keys nodes shapes)]
+      (summary/collect-defs! mk-env infer-fn-seeded unit nodes spec)
       ;; OUTER loop over field types: run the (converging) param fixpoint with the
       ;; current field types installed, derive field types from the converged pass's
       ;; ctor-site joins, repeat until field types stabilize. Separating the loops
@@ -1820,6 +1802,11 @@
           (if (or (:sound? round) (>= ft-iter 8))
             (do (wp-install-result! unit nodes spec ks round)
                 (reset! (:wp-converged? unit) (boolean (:sound? round)))
+                ;; summaries stand only beside a converged result, and only for
+                ;; fns every use of which is a direct call
+                (if (:sound? round)
+                  (swap! (:fn-summaries unit) #(apply dissoc % (collected-escapes unit)))
+                  (reset! (:fn-summaries unit) {}))
                 (assoc round :nodes nodes :spec spec :shapes shapes :written written))
             (recur (inc ft-iter) (:ftypes round) (:hist round))))))))
 
