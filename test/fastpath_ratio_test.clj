@@ -77,7 +77,11 @@
 ;;                      reference arm is the SAME search with a CHAR needle,
 ;;                      which takes str-char-index and never had an inner call,
 ;;                      so it is unaffected by the regression and measures 23 ms
-;;                      on both sides (0.80 -> 2.43).
+;;                      on both sides (0.80 -> 2.43). str-char-index later
+;;                      tested four characters per bound check (ab25d83a7),
+;;                      which made the reference arm 2.3x faster and the
+;;                      healthy ratio ~1.7 (up to 2.1 by runner CPU); the
+;;                      regression would now read ~5, so the ceiling is 3.0.
 ;;
 ;;   trim-no-copy       clojure.string/trim was (trimr (triml s)), and triml
 ;;                      copied the whole string even with nothing to trim, so
@@ -798,7 +802,7 @@
   (judge! "substring-scan"
           #(str/index-of chars-text absent-char)
           #(str/index-of chars-text absent-str)
-          1.8)
+          3.0)
 
   ;; Trimming a string that needs no trimming must not copy it: 64x the length
   ;; must not cost 64x the time. A copying trim is linear here.
