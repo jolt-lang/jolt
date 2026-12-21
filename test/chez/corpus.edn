@@ -5164,6 +5164,9 @@
   {:suite "clojure.string" :label "replace with an empty match inserts at every position" :expected "\"bababab\"" :actual "(do (require (quote [clojure.string :as s])) (s/replace \"aaa\" \"\" \"b\"))" :portability :common}
   {:suite "clojure.string" :label "replace empty match on empty input inserts once" :expected "\"b\"" :actual "(do (require (quote [clojure.string :as s])) (s/replace \"\" \"\" \"b\"))" :portability :common}
   {:suite "host-interop / literal replace" :label "String.replace with an empty match inserts at every position" :expected "\"bababab\"" :actual "(.replace \"aaa\" \"\" \"b\")" :portability :jvm}
+  {:suite "host-interop / literal replace" :label "single-character misses preserve the receiver" :expected "[true true true]" :actual "(mapv (fn [^String s] (identical? s (.replace s \"&\" \"&amp;\"))) [\"\" (str \"plain\" \" text\") (str \"😀\" \"𐐷é\")])" :portability :common}
+  {:suite "host-interop / literal replace" :label "single-character replacements preserve Unicode, quotes and order" :expected "\"😀&amp;&amp;&lt;&gt;&quot;&apos;𐐷\"" :actual "(.. \"😀&&<>\\\"'𐐷\" (replace \"&\" \"&amp;\") (replace \"<\" \"&lt;\") (replace \">\" \"&gt;\") (replace \"\\\"\" \"&quot;\") (replace \"'\" \"&apos;\"))" :portability :common}
+  {:suite "host-interop / literal replace" :label "single-character replacements can shrink, grow or preserve length" :expected "[\"ab\" \"😀😀x😀😀\" \"λaλ\"]" :actual "[(.replace \"&&a&&b&\" \"&\" \"\") (.replace (identity \"😀x😀\") \"😀\" \"😀😀\") (.replace \"&a&\" \"&\" \"λ\")]" :portability :common}
   ;; (.m string-target …) with a proven-string target (literal or ^String hint)
   ;; emits the Chez string native directly instead of record-method-dispatch.
   {:suite "host-interop / proven string target" :label "literal target methods" :expected "[5 true \"AB\" 99162322]" :actual "[(.length \"hello\") (.isEmpty \"\") (.toUpperCase \"ab\") (.hashCode \"hello\")]" :portability :common}

@@ -249,11 +249,21 @@
 ;; ~32 (rewrite-clj's boundary test is (.indexOf "\":;'@^`~()[]{}\\" (int c))
 ;; for every character it reads, #1713).
 (define (str-char-index s c from)
-  (let ((n (string-length s)))
+  (let* ((n (string-length s)) (last-block (fx- n 4)))
+    ;; Test four characters per loop bound check, then scan the final partial
+    ;; block one character at a time. Both loops stop before the unchecked read
+    ;; can reach n, including for empty strings and starts past the end.
     (let loop ((i (if (fixnum? from) (fxmax 0 from) (max 0 from))))
-      (cond ((fx>=? i n) -1)
-            ((eq? (sa-ustring-ref s i) c) i)
-            (else (loop (fx+ i 1)))))))
+      (if (fx<=? i last-block)
+          (cond ((eq? (sa-ustring-ref s i) c) i)
+                ((eq? (sa-ustring-ref s (fx+ i 1)) c) (fx+ i 1))
+                ((eq? (sa-ustring-ref s (fx+ i 2)) c) (fx+ i 2))
+                ((eq? (sa-ustring-ref s (fx+ i 3)) c) (fx+ i 3))
+                (else (loop (fx+ i 4))))
+          (let tail ((j i))
+            (cond ((fx>=? j n) -1)
+                  ((eq? (sa-ustring-ref s j) c) j)
+                  (else (tail (fx+ j 1)))))))))
 ;; A char code that is no Unicode scalar value -- a lone surrogate, a negative
 ;; int, or one past #x10FFFF -- is in no jolt string (a Chez string holds scalar
 ;; values only), so String.indexOf/lastIndexOf(int) answer -1 for it, as the JVM
@@ -303,9 +313,9 @@
 ;; A needle arg: a char value -> its 1-char string; a number -> the char at that
 ;; code point (JVM treats an int arg to indexOf as a char code); else a string.
 (define (str-needle x)
-  (cond ((char? x) (string x))
+  (cond ((string? x) x)
+        ((char? x) (string x))
         ((number? x) (string (integer->char (exact (truncate x)))))
-        ((string? x) x)
         (else (jolt-str (str-arg x)))))
 
 ;; literal replace-all (JVM String.replace(CharSequence,CharSequence)).
@@ -339,9 +349,14 @@
         ;;
         ;; The BMH table is built ONCE and threaded through both the counting
         ;; scan and the filling scan, rather than rebuilt per lookup.
-        (let* ((tbl (and (str-bmh-worth? slen alen) (str-bmh-table a alen)))
+        ;; For a one-character needle, the character scan already establishes
+        ;; a match. Use it for both passes and keep the same block-copy fill.
+        (let* ((ch (and (fx=? alen 1) (string-ref a 0)))
+               (tbl (and (str-bmh-worth? slen alen) (str-bmh-table a alen)))
                (next-at (lambda (from)
-                          (if tbl (str-index-of/bmh s a from tbl) (str-index-of s a from))))
+                          (cond (ch (str-char-index s ch from))
+                                (tbl (str-index-of/bmh s a from tbl))
+                                (else (str-index-of s a from)))))
                (first-match (next-at 0)))
           (if (fx<? first-match 0)
               s                        ; nothing to replace: String.replace returns this
