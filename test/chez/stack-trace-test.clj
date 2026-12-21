@@ -283,34 +283,14 @@
        ["stack_trace_test$os_boom" "stack_trace_test$os_callee"
         "stack_trace_test$os_caller" "stack_trace_test$os_top"]
        "a running tail call's erased caller lands below its callee"))
-;; A loop that runs long in one call is compiled while it runs (Tier-0's loop
-;; tier-up, 10000 trips at the default threshold); its frames still read as the
-;; fn the loop sits in.
+;; A long-running loop keeps its enclosing function's frame.
 (defn- osr-spinner [n]
   (loop [i 0] (if (< i n) (recur (inc i)) (throw (ex-info "boom" {})))))
 (defn- osr-caller [] (let [r (osr-spinner 100000)] r))
 (let [e (try (osr-caller) (catch Exception x x))]
   (ok= (vec (take 2 (frame-names e)))
        ["stack_trace_test$osr_spinner" "stack_trace_test$osr_caller"]
-       "a loop compiled while it runs keeps its fn's frame"))
-;; A fn that gets hot is compiled again from its kept source; the line of its
-;; frame is still the file's, whether it runs interpreted or compiled.
-(defn- hot-thrower [x]
-  (if (neg? x) (throw (ex-info "neg" {})) x))
-(defn- hot-caller [x]
-  (let [y (inc x)]
-    (vector
-      y
-      (hot-thrower x))))
-(let [line (fn [] (try (hot-caller -1)
-                       (catch Exception e
-                         (some (fn [^StackTraceElement f]
-                                 (when (re-find #"hot_caller" (.getClassName f)) (.getLineNumber f)))
-                               (.getStackTrace e)))))
-      cold (line)]
-  (dotimes [i 3000] (hot-caller i))
-  (ok= (- cold (:line (meta #'hot-caller))) 4 "a cold fn's frame line")
-  (ok= (line) cold "a tiered-up fn's frame keeps its line"))
+       "a long loop keeps its fn's frame"))
 ;; ...and when the tail call is to a protocol method: the site names the
 ;; protocol fn, the live frame is the impl's, from each way an impl is made.
 (defprotocol OsP (os-m [this x]) (os-m2 [this] [this x]))

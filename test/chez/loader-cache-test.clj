@@ -3,8 +3,7 @@
 ;; Run by test/chez/loader-cache-smoke.sh, twice over one source tree and one
 ;; cache directory: phase 1 writes the tree and checks miss/hit/invalidation in
 ;; one process, phase 2 checks that a second process loads everything from the
-;; artifacts phase 1 left. Needs JOLT_AOT_CACHE=1 and JOLT_AOT_ASYNC=0 (a miss
-;; must have published its fasl before the next load looks for it).
+;; artifacts phase 1 left. Needs JOLT_AOT_CACHE=1.
 
 (require '[jolt.loader :as jl])
 

@@ -480,10 +480,12 @@
 ;; then the arguments; while it is this fn the call is the direct self-call a
 ;; named fn makes. Neither a spec fallback site nor a protocol site
 ;; is one. The var's root is read raw, as the JVM's getRawRoot for a var that
-;; is not dynamic, and compared with the fn's :me, learned when the root is this
-;; fn or the stand-in or Tier-0 arity wrapper around it (rt.ss jolt-self-root?).
-;; An eq? test on a variable: ~5% on fib, where comparing the root with the
-;; procedure and then looking inside a wrapper on every call cost 3.5x.
+;; is not dynamic; while it is the fn's :me the call is the direct self-call a
+;; named fn makes, and otherwise it goes through the root, after learning :me
+;; when the root is this fn or the stand-in around it
+;; (rt.ss jolt-self-root?). An eq? test on a variable: ~5% on fib, where
+;; comparing the root with the procedure and then looking inside a wrapper on
+;; every call cost 3.5x.
 (defn defn-self-call [c pcell via pk _fsrc args callee]
   (when-let [ds (and pcell (not via) (not pk) (defn-self-of (:fnode c) (count args)))]
     (reset! (:used ds) true) ; binds its :me

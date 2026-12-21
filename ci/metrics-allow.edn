@@ -58,8 +58,6 @@
    :why "host/chez/run-op-facts.ss calls it through jolt-compile-eval"}
   {:path "jolt-core/jolt/passes/types.clj" :name "raise-check-errors!"
    :why "var-deref'd from host/chez/compile-eval.ss as the check's raise hook"}
-  {:path "jolt-core/jolt/analyzer.clj" :name "analyze-in"
-   :why "var-deref'd from host/chez/compile-eval.ss ce-compile-fn-form by Tier-0's tier-up"}
   {:path "jolt-core/jolt/passes/inline.clj" :name "specialize-sites"
    :why "var-deref'd from host/chez/specialize.ss by the runtime specializer's recompile"}
   ;; Named by excluded vendor/ code jolt-metrics doesn't read; to come off once
@@ -88,8 +86,8 @@
    :why "var-deref from host/chez"}
   {:path "jolt-core/jolt/backend_scheme.clj" :name "set-keep-frames!"
    :why "var-deref from host/chez (source-registry.ss jolt-profile-instrument!)"}
-  {:path "jolt-core/jolt/backend_scheme.clj" :name "set-defer-fns!"
-   :why "compile-eval.ss turns it on for runtime loads; emit-image.ss and make-devboot.ss set it (var-deref)"}
+  {:path "jolt-core/jolt/backend_scheme.clj" :name "set-target!"
+   :why "host/gambit/boot.ss and host/gambit/gen-seed.ss use var-deref to select the Gambit backend"}
   {:path "jolt-core/jolt/backend_scheme.clj" :name "seed-fnsrc-ns-counter!"
    :why "var-deref from host/chez/build.ss"}
   {:path "compatibility/cheshire/core.clj" :name "parse-string-strict"
