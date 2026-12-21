@@ -470,39 +470,45 @@
 (defn- fact-row-label [op]
   (if (vector? op) (str (nth op 0) "/" (nth op 1)) (str op)))
 
+(defn- str-prim-problems []
+  (concat
+    (for [[op spec] op-registry
+          proc (vals (:str-prim spec))
+          :when (not (contains? registry-emitted-names proc))]
+      (str op ": str-prim proc missing from registry-emitted-names: " proc))
+    (for [[op spec] op-registry
+          arity (keys (:str-prim spec))
+          :when (not (and (integer? arity) (pos? arity)))]
+      (str op ": :str-prim arity must be a positive integer: " arity))))
+
+(defn- ret-category-problems []
+  (for [[op spec] (concat op-registry library-ret-registry interop-ret-registry)
+        :when (and (:ret spec) (not (contains? #{:str :vec :num} (:ret spec))))]
+    (str (fact-row-label op) ": unsupported :ret category " (:ret spec))))
+
+(defn- nil-contract-problems []
+  (for [op (concat (into #{} (concat vector-ret-fns str-ret-fns))
+                   (remove (fn [op] (contains? arg1-identity-ops op)) num-result-ops))
+        :when (contains? may-nil-ops op)]
+    (str op ": both a non-nil result table and :may-nil?")))
+
+(defn- row-shape-problems []
+  (concat
+    (for [[op spec] op-registry
+          :when (and (contains? spec :hof-pos)
+                     (not (and (integer? (:hof-pos spec)) (>= (:hof-pos spec) 0))))]
+      (str op ": bad :hof-pos"))
+    (for [[op spec] op-registry
+          :when (and (contains? spec :elem)
+                     (not (contains? #{:or-raise :or-nil} (:elem spec))))]
+      (str op ": :elem must be :or-raise or :or-nil"))))
+
 (defn verify-op-facts
   "Check the registry rows and derived tables for internal contradictions.
   Returns a vector of problem strings (empty when consistent)."
   []
-  (let [p1 (into [] (for [[op spec] op-registry
-                          proc (vals (:str-prim spec))
-                          :when (not (contains? registry-emitted-names proc))]
-                      (str op ": str-prim proc missing from registry-emitted-names: " proc)))
-        p2 (into [] (for [[op spec] (concat op-registry library-ret-registry interop-ret-registry)
-                          :when (and (:ret spec)
-                                     (not (contains? #{:str :vec :num} (:ret spec))))]
-                      (str (fact-row-label op) ": unsupported :ret category " (:ret spec))))
-        p3 (into [] (for [op (into #{} (concat vector-ret-fns str-ret-fns))
-                          :when (contains? may-nil-ops op)]
-                      (str op ": both a non-nil result table and :may-nil?")))
-        p4 (into [] (for [op num-result-ops
-                          :when (and (contains? may-nil-ops op)
-                                     (not (contains? arg1-identity-ops op)))]
-                      (str op ": both a non-nil result table and :may-nil?")))
-        p5 (into [] (for [[op spec] op-registry
-                          :when (and (contains? spec :hof-pos)
-                                     (not (and (integer? (:hof-pos spec))
-                                               (>= (:hof-pos spec) 0))))]
-                      (str op ": bad :hof-pos")))
-        p7 (into [] (for [[op spec] op-registry
-                          :when (and (contains? spec :elem)
-                                     (not (contains? #{:or-raise :or-nil} (:elem spec))))]
-                      (str op ": :elem must be :or-raise or :or-nil")))
-        p6 (into [] (for [[op spec] op-registry
-                          arity (keys (:str-prim spec))
-                          :when (not (and (integer? arity) (pos? arity)))]
-                      (str op ": :str-prim arity must be a positive integer: " arity)))]
-    (into [] (concat p1 p2 p3 p4 p5 p6 p7))))
+  (into [] (concat (str-prim-problems) (ret-category-problems)
+                   (nil-contract-problems) (row-shape-problems))))
 
 ;; --- the current compilation unit ------------------------------------------
 ;; A pointer to the unit the back end is emitting with, held in this leaf so both
