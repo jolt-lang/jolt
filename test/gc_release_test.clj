@@ -14,8 +14,7 @@
 ;; either (sa-collect-full!). It is that large for a second reason too: what the
 ;; heap keeps after the young collections release is up to twice the heap in
 ;; use plus a nursery (sa-young-release?), so the burst has to be well past that
-;; for half its peak to be a fair bound. With the compiler's back half loaded
-;; (~7MB of code in the heap, #2196) a 50MB burst ended 2MB short.
+;; for half its peak to be a fair bound.
 (ns gc-release-test)
 
 (defn- total [] (.totalMemory (Runtime/getRuntime)))
@@ -29,13 +28,6 @@
     (churn 8000)
     (.size held)))
 
-;; Compile once before anything else, so the burst below meets the runtime
-;; settled: in a jolt binary the first compile loads the compiler's back half
-;; with collections held off over the load (compile-eval.ss
-;; jolt-ensure-compiler-back!), which inside the burst would move the young
-;; collections this test watches release it. A direct-linked eval always compiles; elsewhere it is a
-;; trivial one.
-(binding [*compiler-options* {:direct-linking true}] (eval '(fn [] 1)))
 (burst)
 (churn 20000)
 (let [peak (total)]

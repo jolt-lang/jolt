@@ -276,7 +276,7 @@
     (lambda (pred coll) (jolt-seq (drop-while-seq pred coll)))))
 (define lz-take-while
   (register-lazy-src! 'take-while
-    (lambda (pred s) (take-while-seq pred (jolt-seq (seq-more s))))))
+    (lambda (pred s) (take-while-seq pred (seq-step s)))))
 (define (take-while-seq pred s)
   (if (jolt-nil? s) jolt-empty-list
       (let ((x (seq-first s)))
@@ -290,7 +290,7 @@
 (define (drop-while-seq pred coll)
   (let loop ((s (jolt-seq coll)))
     (if (and (not (jolt-nil? s)) (jolt-truthy? (jolt-invoke1 pred (seq-first s))))
-        (loop (jolt-seq (seq-more s)))
+        (loop (seq-step s))
         (if (jolt-nil? s) jolt-empty-list s))))
 (define jolt-drop-while
   (case-lambda
@@ -319,7 +319,7 @@
   (let loop ((n n) (s s) (acc '()))
     (if (or (fx<=? n 0) (jolt-nil? s))
         (values (reverse acc) s (length acc))
-        (loop (fx- n 1) (jolt-seq (seq-more s)) (cons (seq-first s) acc)))))
+        (loop (fx- n 1) (seq-step s) (cons (seq-first s) acc)))))
 (define (partition* n step has-pad pad coll) (partition-walk n step has-pad pad (jolt-seq coll)))
 ;; a top-level walk, not a named let, so a cell's tail can name it. The four
 ;; shape values ride in one slot as a list -- lazy-src carries three.
@@ -343,11 +343,11 @@
 (define (advance-by step s)        ; drop `step` elements from s (seq), returns a seq
   (let loop ((step step) (s s))
     (if (or (fx<=? step 0) (jolt-nil? s)) s
-        (loop (fx- step 1) (jolt-seq (seq-more s))))))
+        (loop (fx- step 1) (seq-step s)))))
 (define (take-list n s)            ; up to n elements of seq s as a Scheme list
   (let loop ((n n) (s s) (acc '()))
     (if (or (fx<=? n 0) (jolt-nil? s)) (reverse acc)
-        (loop (fx- n 1) (jolt-seq (seq-more s)) (cons (seq-first s) acc)))))
+        (loop (fx- n 1) (seq-step s) (cons (seq-first s) acc)))))
 
 ;; A comparator VALUE -> a 2-arg compare procedure. A fn (or any IFn: keyword,
 ;; var, map) is invoked; a deftype/reify/record implementing java.util.Comparator

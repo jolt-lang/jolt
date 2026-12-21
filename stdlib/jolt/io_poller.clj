@@ -401,10 +401,12 @@
 ;; seen-cap (fibers that waited once and left); a fiber with no entry reads 0
 ;; and at worst retries once.
 (def ^:private seen-cap 64)
+(defn- capped-seen [e]
+  (let [seen (:seen e)]
+    (if (or (nil? seen) (> (count seen) seen-cap)) {} seen)))
 (defn- count-edge [e ws]
   (let [n (inc (get e :edges 0))
-        seen (:seen e)
-        seen (if (or (nil? seen) (> (count seen) seen-cap)) {} seen)]
+        seen (capped-seen e)]
     (assoc e :edges n :waiters []
            :seen (if (== 1 (count ws)) (assoc seen (nth ws 0) n) (reduce (fn [m f] (assoc m f n)) seen ws)))))
 
@@ -840,7 +842,7 @@
             ws (or (:waiters e) [])
             f (jolt.host/current-fiber)]
         (if (not= (get e :edges 0) (get (:seen e) f 0))
-          (do (vswap! (:st rec) assoc-in [filt :seen] (assoc (or (:seen e) {}) f (get e :edges 0)))
+          (do (vswap! (:st rec) assoc-in [filt :seen] (assoc (capped-seen e) f (get e :edges 0)))
               false)
           (do
             (vswap! (:st rec) assoc-in [filt :waiters] (conj ws f))
@@ -1035,6 +1037,8 @@
              (finally (thread-leave! fd h))))
          (finally (ffi/free ev) (c-close efd) (c-close ep)))))))
 
+;; Keep this the file's last def: process.ss takes it being bound for the whole
+;; poller being loaded.
 (defn wait-ready
   ([fd filt]
    (if (jolt.host/fiber?)

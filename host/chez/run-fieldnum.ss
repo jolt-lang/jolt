@@ -65,6 +65,21 @@
 (gate-check "...with the generic lookup for any other value"
             (or (gate-sub? hint-emit "jolt-get") (gate-sub? hint-emit "jolt-kw-get-site")) #t)
 
+;; (:x v) answers an Object on the JVM, so a long over it is divide(long, Object),
+;; which raises on a zero divisor. Widening the long to unbox the division used to
+;; make it look like a primitive double, and the built program answered ##Inf.
+(define (fieldnum-emit src) (emit (run-passes (anode src) (make-analyze-ctx "user") U)))
+(for-each
+  (lambda (c)
+    (gate-check (string-append (car c) " over a ^double field read keeps the zero test")
+                (gate-sub? (fieldnum-emit (cadr c)) "jolt-div2") #t))
+  '(("a long literal" "(def dq1 (fn [^V v] (/ 3 (:x v))))")
+    ("a ^long" "(def dq2 (fn [^V v ^long n] (/ n (:x v))))")
+    ("a widened quotient" "(def dq3 (fn [^V v] (/ 3 (* 2 (:x v)))))")))
+(gate-check "a double literal over a ^double field read is the fl op"
+            (let ((e (fieldnum-emit "(def dq4 (fn [^V v] (/ 3.0 (:x v))))")))
+              (and (gate-sub? e "fl/") (not (gate-sub? e "(jolt-div2 _")))) #t)
+
 ;; an UNTAGGED field whose every ctor site passes a flonum now unboxes too —
 ;; whole-program field-type inference (run-fieldjoin) derives :double from the ctor
 ;; joins, so portable hint-free code reaches the same fl* as the ^double case above.

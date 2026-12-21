@@ -19,7 +19,6 @@
 
 (import (chezscheme))
 (load "host/chez/gate-boot.ss")
-(t0-compiled-only #t)
 
 (define total 0) (define fails 0)
 (define (ok name pred) (set! total (+ total 1)) (unless pred (set! fails (+ fails 1)) (printf "FAIL: ~a\n" name)))

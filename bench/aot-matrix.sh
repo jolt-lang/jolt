@@ -8,28 +8,21 @@
 #
 #   nocache   JOLT_AOT_CACHE=0: every form read, analyzed and run each start
 #   miss      an empty cache: the first run of the project
-#   miss2     the second run: a namespace's second miss under one key emits
-#             and publishes its artifact (loader.ss aot-two-stage?)
 #   hit       nothing changed since then
 #   leaf      one leaf's body edited
 #   common    the shared namespace's body edited (inert: narrowing keeps its
 #             consumers' entries)
 #   macro     the macro namespace edited (every consumer misses)
 #
-# Each edit is followed by a second run as well (leaf2, common2, macro2), where
-# what the edit made miss is published. With JOLT_AOT_TWO_STAGE=0 the first
-# miss publishes, and each *2 row is a hit.
+# Each edit is followed by a warm run (leaf2, common2, macro2).
 #
 # For each run it reports the process wall time, the time to require
 # workload.main (load), the time of a checksum over every leaf (run), and a
-# compute kernel after the load (compute: fib and a reduce, in a namespace
-# that a miss loads on Tier-0, so hot code there runs as Tier-0 tiers it up).
-# `settle` is how long the detached AOT worker took to finish compiling after
-# the process exited. JOLT_TIERUP_THRESHOLD passes through (0: no tier-up).
+# compute kernel after the load (fib and a reduce).
 #
-#   bench/tier0-matrix.sh                  # NS=40 FNS=40 REPS=3
-#   NS=80 FNS=60 REPS=5 bench/tier0-matrix.sh
-#   JOLT_BIN=path/to/jolt bench/tier0-matrix.sh
+#   bench/aot-matrix.sh                  # NS=40 FNS=40 REPS=3
+#   NS=80 FNS=60 REPS=5 bench/aot-matrix.sh
+#   JOLT_BIN=path/to/jolt bench/aot-matrix.sh
 set -e
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -123,13 +116,7 @@ expr="(def t0 (System/nanoTime))
         (/ (- t1 t0) 1e9) (/ (- t2 t1) 1e9) (/ (- t3 t2) 1e9) r k)"
 
 now() { date +%s.%N; }
-# only this run's worker: its manifest lives under the run's cache dir (an
-# nREPL session elsewhere keeps a worker of its own alive)
-wait_workers() {
-  while pgrep -f -- "--aot-worker $1" >/dev/null 2>&1; do sleep 0.1; done
-}
-
-# one run: prints "wall load run compute settle chk"
+# one run: prints "wall load run compute chk"
 run_one() {
   dir="$1"; cache="$2"; nocache="$3"
   t0=$(now)
@@ -139,12 +126,10 @@ run_one() {
     JOLT_CACHE_DIR="$cache" "$jolt" -e "$expr" 2>&1
   ) || { echo "FAIL: $out" >&2; exit 1; }
   t1=$(now)
-  wait_workers "$cache"
-  t2=$(now)
   line=$(echo "$out" | grep '^BENCH') || { echo "FAIL: no BENCH line: $out" >&2; exit 1; }
-  echo "$line" | awk -v t0="$t0" -v t1="$t1" -v t2="$t2" 'BEGIN { w = t1 - t0; s = t2 - t1 } {
+  echo "$line" | awk -v t0="$t0" -v t1="$t1" 'BEGIN { w = t1 - t0 } {
     for (i = 2; i <= NF; i++) { split($i, kv, "="); v[kv[1]] = kv[2] }
-    printf "%.3f %s %s %s %.3f %s\n", w, v["load"], v["run"], v["compute"], s, v["chk"] }'
+    printf "%.3f %s %s %s %s\n", w, v["load"], v["run"], v["compute"], v["chk"] }'
 }
 
 # a failed run must stop the bench: assigned, not interpolated into an echo
@@ -165,7 +150,6 @@ while [ "$rep" -le "$REPS" ]; do
   cp -R "$work/pristine" "$proj"; mkdir -p "$cache"
   rec nocache 1
   rec miss 0
-  rec miss2 0
   rec hit 0
   edit_leaf "$proj";   rec leaf 0;   rec leaf2 0
   edit_common "$proj"; rec common 0; rec common2 0
@@ -175,13 +159,13 @@ while [ "$rep" -le "$REPS" ]; do
 done
 
 # checksums must agree across every cell
-nchk=$(awk '{print $7}' "$results" | sort -u | wc -l | tr -d ' ')
+nchk=$(awk '{print $6}' "$results" | sort -u | wc -l | tr -d ' ')
 [ "$nchk" = 1 ] || { echo "FAIL: checksums differ:"; cat "$results"; exit 1; }
 
 # medians per scenario
-printf "\n%-8s %8s %8s %8s %8s %8s\n" scenario wall load run compute settle
+printf "\n%-8s %8s %8s %8s %8s\n" scenario wall load run compute
 med() { awk -v c="$1" '{print $c}' "$work/cell" | sort -n | awk '{a[NR]=$1} END {print a[int((NR+1)/2)]}'; }
-for sc in nocache miss miss2 hit leaf leaf2 common common2 macro macro2; do
+for sc in nocache miss hit leaf leaf2 common common2 macro macro2; do
   awk -v s="$sc" '$1 == s' "$results" > "$work/cell"
-  printf "%-8s %8s %8s %8s %8s %8s\n" "$sc" "$(med 2)" "$(med 3)" "$(med 4)" "$(med 5)" "$(med 6)"
+  printf "%-8s %8s %8s %8s %8s\n" "$sc" "$(med 2)" "$(med 3)" "$(med 4)" "$(med 5)"
 done

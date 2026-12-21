@@ -149,6 +149,12 @@
 ;;                      hash per call, outside fixnums; the reference is the same
 ;;                      sixteen keys and values hashed as a fresh vector.
 ;;
+;;   bool-hash          hash of a vector of nine booleans against the same vector
+;;                      of nine keywords. A boolean had no arm ahead of the walk,
+;;                      so each one asked every registered hash arm (both
+;;                      registries) before the fallback answered Boolean.hashCode:
+;;                      ~1060 ns a vector against ~130 for the keywords (#2370).
+;;
 ;;   apply-fixed        (apply f v) walked v as a seq and consed an argument
 ;;   apply-variadic     list before calling f; a variadic got a copy as its rest.
 ;;                      The references spread v by hand, and fold it with reduce.
@@ -903,6 +909,11 @@
           #(dotimes [i 20000] (hash [:a i :b 2 :c 3 :d 4 :e 5 :f 6 :g 7 :h 8]))
           #(dotimes [i 20000] (hash (->HashRec i 2 3 4 5 6 7 8)))
           1.3)
+  ;; Hashing a fresh vector of booleans costs about what one of keywords does.
+  (judge! "bool-hash"
+          #(dotimes [i 20000] (hash [:a :b :c :d :e :f :g :h (even? i)]))
+          #(dotimes [i 20000] (hash [true false true false true false true false (even? i)]))
+          2.0)
   ;; (apply f v) of a fixed-arity f costs about what spreading v by hand does.
   ;; 1.6, and 5.1 when apply walked v as a seq and built an argument list.
   (judge! "apply-fixed"

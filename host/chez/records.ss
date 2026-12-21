@@ -217,8 +217,12 @@
                         ((jrec*? r) (if (fx< i (vector-length (jrec*-vals r)))
                                         (vector-ref (jrec*-vals r) i) (jolt-get r k)))
                         (else (jolt-get r k))))
+               ;; jrec? proves the descriptor slot, and a record's descriptor is
+               ;; always a jrdesc, so both are read in place: through the jrdesc-nfields
+               ;; call every (:f r) cost a frame and 60 instructions (binary-trees 1.2x)
                '(define (jrec-field-at r i k)
-                  (if (and (jrec? r) (fixnum? i) (fx<? -1 i (jrdesc-nfields (jrec-desc r))))
+                  (if (and (jrec? r) (fixnum? i)
+                           (fx<? -1 i (vector-length (sa-record-slot (sa-record-slot r 0) 1))))
                       (sa-record-slot r (fx+ 4 i))
                       (jolt-get r k)))))
           (define ctor-vec-def
@@ -536,18 +540,53 @@
 ;; reading the field back as :double sound for fl-ops).
 (define chez-record-dbl-tbl (make-hashtable string-hash string=?))
 (define (chez-double-tag? t) (and (string? t) (string=? t "double")))
-;; The ^double field coercion, as one procedure. A NUMBER is widened to a flonum
-;; (JVM primitive-field parity, and what makes reading the field back as :double
-;; sound for the fl-ops); anything else passes through unchanged, which is the
-;; hint-as-contract behaviour the field read already has.
+;; What the compiler knows of a type's fields, type-tag "ns.Name" -> a list of
+;; (field-name prim method? final?), one per field. prim is its primitive hint or
+;; #f: on the JVM such a field is a primitive field, so the compiler types a read
+;; of it that primitive. method? says the type also has a no-arg method of that
+;; name, which is what (.f x) then calls; (.-f x) still reads the field. final? is
+;; a field with no mutability hint, which set! refuses.
+(define chez-type-fields-tbl (make-hashtable string-hash string=?))
+(define (chez-type-field cls nm)
+  (let ((es (jolt-with-mutex rec-tbl-mu (hashtable-ref chez-type-fields-tbl cls '()))))
+    (or (assoc nm es)
+        ;; another spelling of it: (.my_field x), as jrec-member-field
+        (and (pair? es)
+             (let ((m (class-munge-name nm)))
+               (find (lambda (e) (string=? (class-munge-name (car e)) m)) es))))))
+(define (chez-prim-tag? t)
+  (and (string? t)
+       (member t '("double" "long" "float" "int" "short" "byte" "char" "boolean"))
+       #t))
+;; field-name -> the primitives any type has declared a field of that name with:
+;; the on-demand compiler asks it of a read whose receiver it has not typed.
+(define chez-prim-field-names-tbl (make-hashtable string-hash string=?))
+(define (chez-prim-field-name-prims nm)
+  (jolt-with-mutex rec-tbl-mu (hashtable-ref chez-prim-field-names-tbl nm '())))
+;; The primitive type of CLS's field as MEMBER ("f", or "-f" as (.-f x) spells
+;; it) reads it, or #f: not such a field, or a method answers the read.
+(define (chez-field-read-prim cls member)
+  (let* ((dash? (and (fx>? (string-length member) 1) (char=? (string-ref member 0) #\-)))
+         (nm (if dash? (substring member 1 (string-length member)) member))
+         (e (chez-type-field cls nm)))
+    (and e
+         (or dash? (not (caddr e)))
+         (cadr e))))
+(define (chez-final-field? cls nm)
+  (let ((e (chez-type-field cls nm))) (and e (cadddr e))))
+;; The ^double field coercion, as one procedure: the JVM's field is a primitive
+;; double, so a Number is stored as its doubleValue, nil is a
+;; NullPointerException and anything else a ClassCastException. A compiled read
+;; of the field is typed :double and runs unchecked fl ops on it, so every write
+;; has to come through here: a nil or a string let through used to make
+;; (+ 1.0 (:x r)) answer garbage or read wild memory in a built binary.
 ;;
-;; It is a named procedure because there are two callers: make-deftype-ctor's
-;; `build` (protocols.ss) on the dispatched path, and the back end's inlined
-;; make-jrecN emission, which splices it by name. Two transcriptions of the rule
-;; would let the fast ctor and the slow one disagree about a field's value.
+;; It is a named procedure because it has several callers: make-deftype-ctor
+;; (protocols.ss), assoc and set!, and the back end's inlined make-jrecN
+;; emission, which splices it by name.
 ;; The "jolt-" prefix keeps munge-name from letting a user local shadow it.
 (define (jolt-rec-dbl a)
-  (if (and (number? a) (not (flonum? a))) (exact->inexact a) a))
+  (if (flonum? a) a (jolt->fl a)))
 
 ;; type-tag "ns.Name" -> the declared field keywords, in order. The shapes table
 ;; above is keyed by ctor-key, which the reflection surface does not have: it is
@@ -595,6 +634,25 @@
     (set! chez-record-shapes-memo #f)
     (set! chez-protocol-methods-memo #f)))
 
+;; Record a type's fields (chez-type-fields-tbl): when its deftype is expanded, for
+;; the methods compiled with it, and when its constructor is made, for code
+;; compiled against a type that was loaded rather than expanded. The lists are
+;; parallel, a tag nil for an unhinted field; METHODS names the primitive fields the
+;; type has a no-arg method for.
+(define (declare-type-fields! type-tag field-kws field-tags field-muts methods)
+  (let ((fields (map (lambda (k t m)
+                       (let ((nm (keyword-t-name k)))
+                         (list nm (and (chez-prim-tag? t) t) (and (member nm methods) #t)
+                               (not (jolt-truthy? m)))))
+                     field-kws field-tags field-muts)))
+    (jolt-with-mutex rec-tbl-mu
+      (hashtable-set! chez-type-fields-tbl type-tag fields)
+      (for-each (lambda (e)
+                  (when (cadr e)
+                    (let ((seen (hashtable-ref chez-prim-field-names-tbl (car e) '())))
+                      (unless (member (cadr e) seen)
+                        (hashtable-set! chez-prim-field-names-tbl (car e) (cons (cadr e) seen))))))
+                fields))))
 (define (register-record-shape! ctor-key field-kws field-tags type-tag)
   (jolt-with-mutex rec-tbl-mu
     (hashtable-set! chez-record-shapes-tbl ctor-key
@@ -794,7 +852,7 @@
   (let loop ((s (jolt-seq ext)) (acc '()))
     (if (jolt-nil? s) (reverse acc)
         (let ((e (seq-first s)))
-          (loop (jolt-seq (seq-more s)) (cons (cons (jolt-nth e 0) (jolt-nth e 1)) acc))))))
+          (loop (seq-step s) (cons (cons (jolt-nth e 0) (jolt-nth e 1)) acc))))))
 
 ;; every entry, fields then extension map, as an (k . v) alist
 (define (jrec-entry-pairs r)
@@ -930,13 +988,18 @@
   (if (jrec? inst)
       (let ((i (let ((k2 (and (keyword-t? k) (jrec-member-field inst k))))
                  (and k2 (jrec-field-index inst k2)))))
+        (when (and i (chez-final-field? (jrec-rtag inst) (keyword-t-name k)))
+          (throw-jvm (quote IllegalAccessException)
+            (string-append "Can not set final "
+                           (or (cadr (chez-type-field (jrec-rtag inst) (keyword-t-name k))) "java.lang.Object")
+                           " field " (jolt-class-name inst) "." (class-munge-name (keyword-t-name k)) " to "
+                           (if (jolt-nil? v) "null value" (jolt-class-name v)))))
         ;; slot 15 of the descriptor's derived vector caches the chez-record-dbl-tbl entry
         (if i (let* ((flags (vector-ref (jrdesc-ifc-of inst) 15))
                      ;; a ^double field stays a flonum across set!, like the ctor —
                      ;; keeps a later field read sound to unbox.
-                     (v2 (if (and flags (fx< i (vector-length flags)) (vector-ref flags i)
-                                  (number? v) (not (flonum? v)))
-                             (exact->inexact v) v)))
+                     (v2 (if (and flags (fx< i (vector-length flags)) (vector-ref flags i))
+                             (jolt-rec-dbl v) v)))
                 (jrec-field-set! inst i v2) v2)
             (throw-jvm (quote IllegalArgumentException) (string-append "set! of an unknown field: " (jolt-final-str k)))))
       ;; (set! (.__methodImplCache f) …) on a plain fn: jolt has no protocol-method
@@ -955,9 +1018,8 @@
     (if (and c (jrec? inst) (eq? (jrec-desc inst) (car c)))
         (let* ((i (cdr c))
                (flags (vector-ref (jrdesc-ifc-of inst) 15))
-               (v2 (if (and flags (fx< i (vector-length flags)) (vector-ref flags i)
-                            (number? v) (not (flonum? v)))
-                       (exact->inexact v) v)))
+               (v2 (if (and flags (fx< i (vector-length flags)) (vector-ref flags i))
+                             (jolt-rec-dbl v) v)))
           (jrec-field-set! inst i v2) v2)
         (let ((r (jolt-set-field! inst k v)))
           ;; it returned, so inst is a jrec and k named a slot

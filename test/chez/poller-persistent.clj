@@ -198,6 +198,20 @@
         (fail! "a wait whose syscall came before the edge parked" {:result r})))
     (close-pair x y)))
 
+;; ---- SEEN-CAP: fibers that each wait once on a quiet fd are not kept ----------
+;; Each reads a count of its own for the edge it missed, and holding every one of
+;; them until the next edge kept a finished fiber per timed accept.
+(defn- case-seen-cap []
+  (reset! progress :seen-cap)
+  (let [[x y] (pair) r (park-fiber x :read)]
+    (until-parked x :read 1)
+    (send1! y)
+    (when-not (woke? r) (fail! "the wait was not woken"))
+    (dotimes [_ 200] (timed-wait x 1))
+    (let [n (count (:seen (:read @(:st (rec-of x)))))]
+      (when (> n 66) (fail! "a quiet fd keeps every fiber that waited on it" n)))
+    (close-pair x y)))
+
 ;; ---- CANCEL-MANY: cancel! with a crowd parked on one fd, under load -----------
 ;; Fibers with and without deadlines and an OS thread wait on x while another pair
 ;; keeps the poller delivering edges; cancel! must return each exactly once. A
@@ -329,6 +343,7 @@
                                (case-stale-edge)
                                (case-shared)
                                (case-late)
+                               (case-seen-cap)
                                (case-cancel-many)
                                (case-forget-straggler)
                                (case-soak))

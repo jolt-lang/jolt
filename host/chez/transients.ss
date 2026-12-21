@@ -695,12 +695,12 @@
                   (freq-pvec! t cv (cseq-ci s) (pvec-cnt cv))
                   (let ((cr (cseq-crest s)))
                     (if cr (loop (jolt-seq cr)) (jolt-persistent! t)))))
-               ((array-cells-kind? (cseq-kind s))
+               ((and (cseq? s) (array-cells-kind? (cseq-kind s)))
                 (array-cells-reduce (lambda (acc x) (tmap-freq-inc! t x) acc) t (cseq-head s) (cseqn-cnt s))
                 (jolt-persistent! t))
                (else
-                (tmap-freq-inc! t (cseq-head s))
-                (loop (jolt-seq (seq-more s)))))))))))
+                (tmap-freq-inc! t (seq-first s))
+                (loop (seq-step s))))))))))
 
 (def-var! "jolt.host" "frequencies" jolt-frequencies)
 

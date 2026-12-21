@@ -7,6 +7,24 @@
 (defn discard-referent! [cleaner action]
   (.register cleaner (Object.) (runnable action)))
 
+;; The daemon takes nothing from the thread that created the Cleaner, and an
+;; action's interrupt of itself ends with that action. The first create is the
+;; one that starts the daemon, so this comes first in the file.
+(def ^:dynamic *bound* :root)
+(let [cleaner (binding [*bound* :creator] (Cleaner/create))
+      seen (promise)
+      interrupted (promise)
+      after (promise)]
+  (discard-referent! cleaner #(deliver seen [*bound* (ns-name *ns*)]))
+  (System/gc)
+  (assert (= [:root 'clojure.core] (deref seen 5000 :timeout)))
+  (discard-referent! cleaner #(do (.interrupt (Thread/currentThread)) (deliver interrupted true)))
+  (System/gc)
+  (assert (= true (deref interrupted 5000 :timeout)))
+  (discard-referent! cleaner #(deliver after (Thread/interrupted)))
+  (System/gc)
+  (assert (= false (deref after 5000 :timeout))))
+
 (let [cleaner (Cleaner/create)
       referent (Object.)
       held (atom referent)

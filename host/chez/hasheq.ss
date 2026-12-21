@@ -484,7 +484,7 @@
   (let loop ((xs xs) (n 0) (h 1))
     (if (jolt-nil? xs)
         (mix-coll-hash h n)
-        (loop (jolt-seq (seq-more xs))
+        (loop (seq-step xs)
               (hash-fx+ n 1)
               (i32 (hash-fx+ (hash-fx* 31 h) (jolt-hasheq (seq-first xs))))))))
 
@@ -512,7 +512,7 @@
     (if (jolt-nil? xs)
         (mix-coll-hash h n)
         (let ((e (seq-first xs)))
-          (loop (jolt-seq (seq-more xs))
+          (loop (seq-step xs)
                 (hash-fx+ n 1)
                 ;; add32: APersistentMap.mapHasheq/APersistentSet.setHasheq sum in a
                 ;; Java int (32-bit wrap), matching the native pmap/pset paths — so a
@@ -842,6 +842,10 @@
     ;; hashLong→mixK1→mixH1→fmix). All fixnums use hashLong (count=8)
     ;; matching JVM's Long.hasheq.
     ((fixnum? x) (murmur3-hash-long-flat x))
+    ;; Boolean.hashCode. Down in the fallback a boolean paid for both arm walks
+    ;; first, ~8x a keyword's hash (#2370). In hash-fast-probes, so no arm may
+    ;; claim one.
+    ((boolean? x) (if x 1231 1237))
     ((string? x) (string-hasheq x))
     ;; A char is in hash-fast-probes, so no arm may claim one.
     ;; Character.hashCode = (int) charValue.

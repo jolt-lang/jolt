@@ -101,15 +101,22 @@
 (jolt-fiber-carrier-count-set! (jolt-available-processors))
 (set! ncarriers (jolt-available-processors))
 (set! reports '())
+;; Reading the clock allocates a time object. Doing it on every iteration on
+;; every carrier can stretch one quantum past the threshold, even with GC
+;; time subtracted. Spin on a fixnum and check the clock between batches.
 (define (spin ms)
   (let ((end (+ (jolt-fiber-now-ms) ms)))
-    (let loop ((n 0)) (if (< (jolt-fiber-now-ms) end) (loop (+ n 1)) n))))
+    (let loop ((n 4096))
+      (cond ((fxpositive? n) (loop (fx- n 1)))
+            ((< (jolt-fiber-now-ms) end) (loop 4096))))))
+(define preempts-before (jolt-fiber-preempts))
 (define busy (let loop ((i 0) (acc '()))
                (if (= i (* 2 ncarriers)) acc
                    (loop (+ i 1) (cons (jolt-fiber-go-spawn (lambda () (spin 600) 3)) acc)))))
 (for-each jolt-async-take busy)
 (pause 300)
 (ok "5a. preempted compute was never reported" (null? reports))
+(ok "5b. the busy fibers were preempted" (> (jolt-fiber-preempts) preempts-before))
 
 ;; --- 6. pinned, starved, or collecting -------------------------------------------
 ;; A stalled switch counter has three causes: a call blocking the carrier's OS

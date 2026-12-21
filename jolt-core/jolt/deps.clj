@@ -1316,6 +1316,9 @@
    ;; the combined alias args map — the CLI's -X/-T read :exec-fn /
    ;; :exec-args / :ns-default / :ns-aliases from it.
    :argmap argmap
+   ;; the merged deps.edn maps, for clojure.java.basis's :deps and :aliases
+   :deps (:deps edn)
+   :aliases (:aliases edn)
    ;; the project's own paths (relative to project-dir) and absolute resource
    ;; roots, plus its :jolt/build options — `jolt build` uses these to bundle
    ;; resources into / alongside a standalone binary.

@@ -17,13 +17,6 @@
 (defn- enum! [fqn names consts]
   (jolt.host/register-enum! fqn (mapv vector names consts)))
 
-;; A ChronoUnit's toString: its name in camel case (HALF_DAYS is HalfDays), as
-;; the JDK declares it.
-(defn- display-name [nm]
-  (apply str (map (fn [part]
-                    (str (subs part 0 1) (.toLowerCase (subs part 1))))
-                  (.split nm "_"))))
-
 ;; ---- localized names -----------------------------------------------------------
 ;; Month / DayOfWeek .getDisplayName(TextStyle, Locale) and ChronoField
 ;; .getDisplayName(Locale), from the :date-names and :field-names extension
@@ -94,6 +87,8 @@
    "length"    (fn [e leap] (u/len-of-month (if leap 4 1) (month-val e)))
    "minLength" (fn [e] (if (= 2 (month-val e)) 28 (u/len-of-month 1 (month-val e))))
    "maxLength" (fn [e] (if (= 2 (month-val e)) 29 (u/len-of-month 1 (month-val e))))
+   "firstDayOfYear" (fn [e leap] (inc (- (impl/days-from-civil (if leap 4 1) (month-val e) 1)
+                                         (impl/days-from-civil (if leap 4 1) 1 1))))
    "firstMonthOfQuarter" (fn [e] (month (inc (* 3 (quot (dec (month-val e)) 3)))))
    "compareTo" compare
    "equals"    (fn [e o] (boolean (and (impl/jt? o) (= :jolt.time/month (impl/type-of o))
@@ -153,7 +148,7 @@
 (impl/register-type! :jolt.time/chrono-unit
   {:eq   (fn [a b] (= (cu-name a) (cu-name b)))
    :hash (fn [u] (hash (cu-name u)))
-   :str  (fn [u] (display-name (cu-name u)))
+   :str  (fn [u] (u/camel-name (cu-name u)))
    :enum? true
    :cmp  (fn [a b] (- (u/chrono-unit-index (cu-name a))
                       (u/chrono-unit-index (cu-name b))))
@@ -166,7 +161,7 @@
 
 (__register-class-methods! :jolt.time/chrono-unit
   {"name"       cu-name
-   "toString"   (fn [u] (display-name (cu-name u)))
+   "toString"   (fn [u] (u/camel-name (cu-name u)))
    "ordinal"    (fn [u] (u/chrono-unit-index (cu-name u)))
    "compareTo"  compare
    "isTimeBased" (fn [u] (contains? time-based-units (cu-name u)))
@@ -179,6 +174,76 @@
 
 (enum! "java.time.temporal.ChronoUnit" u/chrono-units (map units u/chrono-units))
 
+;; ---- ValueRange -------------------------------------------------------------
+
+(defn value-range [smin lmin smax lmax]
+  (impl/value :jolt.time/value-range {:smin smin :lmin lmin :smax smax :lmax lmax}))
+
+(defn- value-range->string [r]
+  (let [smin (impl/field r :smin) lmin (impl/field r :lmin)
+        smax (impl/field r :smax) lmax (impl/field r :lmax)]
+    (cond
+      (and (= smin lmin) (= smax lmax)) (str lmin " - " lmax)
+      (= smin lmin) (str lmin " - " smax "/" lmax)
+      (= smax lmax) (str smin "/" lmin " - " lmax)
+      :else (str smin "/" lmin " - " smax "/" lmax))))
+(impl/register-type! :jolt.time/value-range
+  {:eq   (fn [a b] (and (= (impl/field a :smin) (impl/field b :smin))
+                        (= (impl/field a :lmin) (impl/field b :lmin))
+                        (= (impl/field a :smax) (impl/field b :smax))
+                        (= (impl/field a :lmax) (impl/field b :lmax))))
+   :hash (fn [r] (hash [(impl/field r :smin) (impl/field r :lmin)
+                        (impl/field r :smax) (impl/field r :lmax)]))
+   :str  value-range->string
+   :cmp  nil
+   :classes #{"java.time.temporal.ValueRange" "ValueRange" "java.io.Serializable" "Serializable"}})
+
+(defn in-range? [r v] (and (<= (impl/field r :smin) v) (<= v (impl/field r :lmax))))
+(defn int-range? [r] (and (<= Integer/MIN_VALUE (impl/field r :smin)) (<= (impl/field r :lmax) Integer/MAX_VALUE)))
+(defn- invalid! [r f v]
+  (throw (jolt.host/throwable "java.time.DateTimeException"
+                              (str "Invalid value " (when f (str "for " (u/field-label f) " "))
+                                   "(valid values " (value-range->string r) "): " v))))
+(defn check-in "V, when range R of field F (a constant's name, or nil) has it." [r f v]
+  (if (in-range? r v) v (invalid! r f v)))
+(defn check-int-value [r f v] (if (and (int-range? r) (in-range? r v)) v (invalid! r f v)))
+(defn field-range [f] (let [[lo smax hi] (u/field-specs f)] (value-range lo lo smax hi)))
+(defn check-value
+  "V, when field F (a constant's name) can have it; else the JDK's DateTimeException."
+  [f v]
+  (let [[lo _ hi] (u/field-specs f)] (if (and (<= lo v) (<= v hi)) v (invalid! (field-range f) f v))))
+(defn check-julian [f v]
+  (if (in-range? (field-range f) v)
+    v
+    (throw (jolt.host/throwable "java.time.DateTimeException" (str "Invalid value: " (u/field-label f) " " v)))))
+(defn field-constant "The constant name of a field value, or nil." [f]
+  (when (impl/jt? f) (impl/field f :name)))
+
+(__register-class-methods! :jolt.time/value-range
+  {"getMinimum" (fn [r] (impl/field r :smin))
+   "getLargestMinimum" (fn [r] (impl/field r :lmin))
+   "getSmallestMaximum" (fn [r] (impl/field r :smax))
+   "getMaximum" (fn [r] (impl/field r :lmax))
+   "isFixed" (fn [r] (and (= (impl/field r :smin) (impl/field r :lmin))
+                          (= (impl/field r :smax) (impl/field r :lmax))))
+   "isIntValue" int-range?
+   "isValidValue" (fn [r v] (in-range? r (u/->long v)))
+   "isValidIntValue" (fn [r v] (and (int-range? r) (in-range? r (u/->long v))))
+   "checkValidValue" (fn [r v f] (check-in r (field-constant f) (u/->long v)))
+   "checkValidIntValue" (fn [r v f] (check-int-value r (field-constant f) (u/->long v)))
+   "equals" (fn [a b] (= a b))
+   "toString" value-range->string})
+
+(defn- checked-range [smin lmin smax lmax]
+  (let [[smin lmin smax lmax] (map u/->long [smin lmin smax lmax])
+        bad! (fn [msg] (throw (jolt.host/throwable "java.lang.IllegalArgumentException" msg)))]
+    (when (> smin lmin) (bad! "Smallest minimum value must be less than largest minimum value"))
+    (when (> smax lmax) (bad! "Smallest maximum value must be less than largest maximum value"))
+    (when (> lmin lmax) (bad! "Minimum value must be less than maximum value"))
+    (value-range smin lmin smax lmax)))
+(statics! ["ValueRange" "java.time.temporal.ValueRange"]
+  {"of" (fn ([mn mx] (checked-range mn mn mx mx)) ([mn smx lmx] (checked-range mn mn smx lmx)) ([smn lmn smx lmx] (checked-range smn lmn smx lmx)))})
+
 ;; ---- ChronoField ------------------------------------------------------------
 
 (def ^:private fields
@@ -188,8 +253,7 @@
       (throw (jolt.host/throwable "java.lang.IllegalArgumentException"
                                   (str "No enum constant java.time.temporal.ChronoField." name)))))
 (defn cf-name [f] (impl/field f :name))
-;; the JDK's toString: the camel-case name, AM/PM spelled AmPm (AmPmOfDay)
-(defn- cf-display [f] (.replace (display-name (cf-name f)) "Ampm" "AmPm"))
+(defn- cf-display [f] (u/field-label (cf-name f)))
 
 (impl/register-type! :jolt.time/chrono-field
   {:eq   (fn [a b] (= (cf-name a) (cf-name b)))
@@ -211,6 +275,11 @@
    ;; rest are their toString in every locale
    "getDisplayName" (fn [f l] (get (:names (jolt.host/extension-value :field-names (locale-id l)))
                                    (cf-name f) (cf-display f)))
+   "range"     (fn [f] (field-range (cf-name f)))
+   "getBaseUnit" (fn [f] (chrono-unit (nth (u/field-specs (cf-name f)) 3)))
+   "getRangeUnit" (fn [f] (chrono-unit (nth (u/field-specs (cf-name f)) 4)))
+   "checkValidValue" (fn [f v] (check-value (cf-name f) (u/->long v)))
+   "checkValidIntValue" (fn [f v] (check-int-value (field-range (cf-name f)) (cf-name f) (u/->long v)))
    "isDateBased" (fn [f] (contains? u/date-based-fields (cf-name f)))
    "isTimeBased" (fn [f] (not (or (contains? u/date-based-fields (cf-name f))
                                   (contains? #{"INSTANT_SECONDS" "OFFSET_SECONDS"} (cf-name f)))))
@@ -219,31 +288,3 @@
    "hashCode"  (fn [f] (hash (cf-name f)))})
 
 (enum! "java.time.temporal.ChronoField" u/chrono-fields (map fields u/chrono-fields))
-
-;; ---- ValueRange -------------------------------------------------------------
-
-(defn value-range [smin lmin smax lmax]
-  (impl/value :jolt.time/value-range {:smin smin :lmin lmin :smax smax :lmax lmax}))
-
-(impl/register-type! :jolt.time/value-range
-  {:eq   (fn [a b] (and (= (impl/field a :lmin) (impl/field b :lmin))
-                        (= (impl/field a :lmax) (impl/field b :lmax))))
-   :hash (fn [r] (hash [(impl/field r :lmin) (impl/field r :lmax)]))
-   :str  (fn [r] (str (impl/field r :lmin) " - " (impl/field r :lmax)))
-   :cmp  nil
-   :classes #{"java.time.temporal.ValueRange" "ValueRange" "java.io.Serializable" "Serializable"}})
-
-(__register-class-methods! :jolt.time/value-range
-  {"getMinimum" (fn [r] (impl/field r :lmin))
-   "getLargestMinimum" (fn [r] (impl/field r :lmin))
-   "getSmallestMaximum" (fn [r] (impl/field r :smax))
-   "getMaximum" (fn [r] (impl/field r :lmax))
-   "isFixed" (fn [r] (and (= (impl/field r :smin) (impl/field r :lmin))
-                          (= (impl/field r :smax) (impl/field r :lmax))))
-   "isValidValue" (fn [r v] (let [x (u/->long v)] (and (>= x (impl/field r :lmin)) (<= x (impl/field r :lmax)))))
-   "toString" (fn [r] (str (impl/field r :lmin) " - " (impl/field r :lmax)))})
-
-(statics! ["ValueRange" "java.time.temporal.ValueRange"]
-  {"of" (fn ([mn mx] (value-range (u/->long mn) (u/->long mn) (u/->long mx) (u/->long mx)))
-            ([mn smx lmx] (value-range (u/->long mn) (u/->long mn) (u/->long smx) (u/->long lmx)))
-            ([smn lmn smx lmx] (value-range (u/->long smn) (u/->long lmn) (u/->long smx) (u/->long lmx))))})

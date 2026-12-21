@@ -189,11 +189,13 @@
 ;; the trim is String.trim(): every character at or below U+0020, not just the
 ;; four common blanks (a form feed or a NUL ahead of the digits is trimmed too)
 (define (pd-ws? c) (char<=? c #\space))
-(define (pd-normalize s)
+(define (pd-trim s)
   (let* ((n (string-length s))
          (a (let loop ((i 0)) (if (and (< i n) (pd-ws? (string-ref s i))) (loop (+ i 1)) i)))
-         (b (let loop ((j n)) (if (and (> j a) (pd-ws? (string-ref s (- j 1)))) (loop (- j 1)) j)))
-         (t (substring s a b))
+         (b (let loop ((j n)) (if (and (> j a) (pd-ws? (string-ref s (- j 1)))) (loop (- j 1)) j))))
+    (if (and (= a 0) (= b n)) s (substring s a b))))
+(define (pd-normalize s)
+  (let* ((t (pd-trim s))
          (tn (string-length t)))
     ;; strip ONE trailing f/F/d/D suffix, but only after a digit or a point:
     ;; "1.f" is 1.0 on the JVM, "f" and "xf" are not numbers (and ".f", left as
@@ -263,7 +265,10 @@
       ((string=? body "NaN") +nan.0)
       ((string=? body "Infinity") (if neg? -inf.0 +inf.0))
       ((java-hex-double s))
-      ((parse-double-shape? s) (exact->inexact (string->number s)))
+      ((parse-double-shape? s)
+       (let ((v (string->number s)))
+         ;; A signed integer zero reads as exact 0 and loses the sign.
+         (if (and neg? (eqv? v 0)) -0.0 (exact->inexact v))))
       (else #f))))
 
 (define (jolt-parse-double s)

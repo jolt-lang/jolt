@@ -106,8 +106,8 @@ fi
 if ! grep -Eq 'def-var[a-z!-]*! "jolt.analyzer"' "$out.build/runtime.ss"; then
   echo "  FAIL: the default build of an image-reading app dropped the compiler"; exit 1
 fi
-if ! grep -qF '(define (jolt-tier0-try-eval ' "$out.build/runtime.ss"; then
-  echo "  FAIL: the compiler-keeping build dropped interp.ss definitions"; exit 1
+if ! grep -qF '(define (jolt-compile-eval-form ' "$out.build/runtime.ss"; then
+  echo "  FAIL: the compiler-keeping build dropped the strict evaluation entry point"; exit 1
 fi
 
 # Startup profiling is one opt-in switch on the same binary. The ordinary run
@@ -578,10 +578,7 @@ fi
 # reads nor writes the user's ~/.jolt cache.
 fwd_cache="$(dirname "$out")/aot-cache"
 warm_out="$(dirname "$out")/app-warm"
-# JOLT_AOT_ASYNC=0: the check below reads the artifact as soon as the run exits,
-# and a built jolt otherwise hands the compile to a worker that may still be at it.
-# JOLT_AOT_TWO_STAGE=0: one run publishes (a miss otherwise publishes on its second).
-(cd "$app" && JOLT_PWD="$app" JOLT_AOT_CACHE=1 JOLT_AOT_ASYNC=0 JOLT_AOT_TWO_STAGE=0 JOLT_CACHE_DIR="$fwd_cache" \
+(cd "$app" && JOLT_PWD="$app" JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$fwd_cache" \
    "$joltabs" run -m app.core --fwdref >/dev/null 2>&1)
 # ...and the run has to have actually cached something, or this case proves
 # nothing while still passing — the failure mode a warm-cache gate is most
@@ -601,6 +598,34 @@ if [ "$got_warm" != "$want_fwd" ]; then
   echo "--- warm binary ----"; echo "$got_warm"
   echo "--- jolt run -------"; echo "$want_fwd"; exit 1
 fi
+
+# The stdlib namespaces a build loads come from the cache too. A build emits
+# from source, so it takes no embedded fasl, and the install-owned namespaces it
+# loads (jolt.time, which the class scan pulls in for LocalDate) were compiled
+# from source on every build: 8.7s of a 49s rebuild of jolt-lsp.
+echo "build smoke: a rebuild loads the stdlib namespaces it emits from the AOT cache"
+std_app="$(dirname "$out")/std-app"
+std_cache="$(dirname "$out")/std-cache"
+mkdir -p "$std_app/src/std"
+printf '{:paths ["src"]}\n' > "$std_app/deps.edn"
+cat > "$std_app/src/std/core.clj" <<'STD_EOF'
+(ns std.core)
+(defn -main [& _] (println "date:" (str (.plusDays (java.time.LocalDate/of 2024 2 28) 2))))
+STD_EOF
+for pass in cold warm; do
+  if ! JOLT_PWD="$std_app" JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$std_cache" \
+       "$jolt" build -m std.core -o "$std_app/bin-$pass" >"$std_app/$pass.log" 2>&1; then
+    echo "  FAIL: $pass stdlib-cache build exited non-zero"; tail -5 "$std_app/$pass.log"; exit 1
+  fi
+  got_std="$(cd / && "$std_app/bin-$pass" 2>&1)"
+  if [ "$got_std" != "date: 2024-03-01" ]; then
+    echo "  FAIL: $pass stdlib-cache build — want 'date: 2024-03-01', got \`$got_std\`"; exit 1
+  fi
+  if ! ls "$std_cache"/*/*/jolt.time*.so >/dev/null 2>&1; then
+    echo "  FAIL: a build compiled jolt.time from source without caching it ($pass)"
+    ls -R "$std_cache" 2>/dev/null | head -20; exit 1
+  fi
+done
 
 echo "build smoke: a loaded file is part of the binary"
 # (load "x") with a literal path, at top level or as (:load "x") in the ns form,
@@ -1286,9 +1311,9 @@ fi
 if grep -Eq 'def-var[a-z!-]*! "jolt.analyzer"' "$doout.build/runtime.ss"; then
   echo "  FAIL: --tree-shake kept the compiler image in a no-eval app"; exit 1
 fi
-if grep -Eq '\(define (\()?(jolt-tier0-(try-eval|stats)|t0-)' "$doout.build/runtime.ss" || \
-   appsrc "$doout.build" | grep -Eq '\(define (\()?(jolt-tier0-(try-eval|stats)|t0-)'; then
-  echo "  FAIL: --tree-shake kept interp.ss definitions in a compiler-dropped app"; exit 1
+if grep -Eq '\(define (\()?(jolt-ondemand-try-eval|od-)' "$doout.build/runtime.ss" || \
+   appsrc "$doout.build" | grep -Eq '\(define (\()?(jolt-ondemand-try-eval|od-)'; then
+  echo "  FAIL: --tree-shake kept the on-demand evaluator in a compiler-dropped app"; exit 1
 fi
 # A shaken app that KEEPS the compiler without bailing — it writes an image
 # (jolt.image/dump! needs the fasl writer and the backend's munge-name) or
@@ -1345,9 +1370,9 @@ fi
 if grep -Eq 'def-var[a-z!-]*! "jolt.analyzer"' "$drout.build/runtime.ss"; then
   echo "  FAIL: the default build of a no-eval app kept the compiler image"; exit 1
 fi
-if grep -Eq '\(define (\()?(jolt-tier0-(try-eval|stats)|t0-)' "$drout.build/runtime.ss" || \
-   appsrc "$drout.build" | grep -Eq '\(define (\()?(jolt-tier0-(try-eval|stats)|t0-)'; then
-  echo "  FAIL: the default build of a no-eval app kept interp.ss definitions"; exit 1
+if grep -Eq '\(define (\()?(jolt-ondemand-try-eval|od-)' "$drout.build/runtime.ss" || \
+   appsrc "$drout.build" | grep -Eq '\(define (\()?(jolt-ondemand-try-eval|od-)'; then
+  echo "  FAIL: the default build of a no-eval app kept the on-demand evaluator"; exit 1
 fi
 got_dr="$(cd / && "$drout" 2>&1)"
 dr_want='42
@@ -1473,6 +1498,19 @@ fi
 got_nb_bin="$(cd / && "$nbout" 2>&1 | tail -1)"
 if [ "$got_nb_bin" != "$nbwant" ]; then
   echo "  FAIL: negative bignum constants in a built binary — want \`$nbwant\`, got \`$got_nb_bin\`"; exit 1
+fi
+
+# A fn's reference to itself is the fn: the vfasl writer gave it a copy, so a
+# built binary missed a map keyed by the fn (chez-patches/0018).
+scapp="$root/test/chez/self-closure-app"
+scwant="true :hit 6765 21"
+scout="$(dirname "$out")/self-closure-bin"
+if ! JOLT_PWD="$scapp" "$jolt" build -m scapp.main -o "$scout" >/dev/null 2>&1; then
+  echo "  FAIL: jolt build of the self-closure app exited non-zero"; exit 1
+fi
+got_sc_bin="$(cd / && "$scout" 2>&1 | tail -1)"
+if [ "$got_sc_bin" != "$scwant" ]; then
+  echo "  FAIL: a fn's identity in a built binary — want \`$scwant\`, got \`$got_sc_bin\`"; exit 1
 fi
 
 # -main is user code after the load, so both the CLI's `run -m` and a built
@@ -2410,6 +2448,21 @@ if [ "$got_ls" != "$want_ls" ]; then
   echo "--- got ----"; echo "$got_ls"
   exit 1
 fi
+# A shim the source names brings the shims it depends on, named or not:
+# PriorityBlockingQueue's is written over jutil-concurrent.ss.
+mkdir -p "$ls_d/src/lsdep"
+cat > "$ls_d/src/lsdep/core.clj" <<'LS_EOF'
+(ns lsdep.core)
+(defn -main [& _]
+  (println (.take (doto (java.util.concurrent.PriorityBlockingQueue.) (.add 2) (.add 1)))))
+LS_EOF
+if ! JOLT_PWD="$ls_d" "$jolt" build -m lsdep.core -o "$ls_d/depbin" >"$ls_d/build.log" 2>&1; then
+  echo "  FAIL: lazy-shim deps app build"; tail -5 "$ls_d/build.log"; exit 1
+fi
+got_ls="$("$ls_d/depbin" 2>&1)"
+if [ "$got_ls" != "1" ]; then
+  echo "  FAIL: a linked host shim without the shim it depends on (got: $got_ls)"; exit 1
+fi
 rm -rf "$ls_d"
 
-echo "build smoke: passed (release + optimized + direct-link + tree-shake + compiler+core shake + data-reader + no-main + optional-native + deps-opt + cljc-cond + jolt-ext + vendored-fs + petite-only-fs + vendored-process + petite-only-process + ffi-clj-layer + petite-only-ffi + declare-only-var + install-owned-order + split-provider-order + embedded-value + sdeps-before-build + source-mode-driver + build-error-location + type-check + compile-error-position + scan-alias-set + as-alias + flat-split + runtime-cache + unit-cache + boot-modes + compiler-verdict + gzip-round-trip + signable + include + dep-resources + emitted-head-defs + lazy-shim-absent)"
+echo "build smoke: passed (release + optimized + direct-link + tree-shake + compiler+core shake + data-reader + no-main + optional-native + deps-opt + cljc-cond + jolt-ext + vendored-fs + petite-only-fs + vendored-process + petite-only-process + ffi-clj-layer + petite-only-ffi + declare-only-var + install-owned-order + split-provider-order + embedded-value + sdeps-before-build + source-mode-driver + build-error-location + type-check + compile-error-position + scan-alias-set + as-alias + flat-split + runtime-cache + unit-cache + boot-modes + compiler-verdict + gzip-round-trip + signable + include + dep-resources + emitted-head-defs + lazy-shim-absent + lazy-shim-deps)"

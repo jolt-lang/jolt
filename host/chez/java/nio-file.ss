@@ -1786,7 +1786,7 @@
         (cons "isRegularFile" (lambda (p . opts)
                                 (let ((fp (nfp p)))
                                   (if (and (nio-opts-nofollow? opts) (nio-is-symlink? fp)) #f
-                                      (if (and (file-exists? fp) (not (file-directory? fp))) #t #f))))))))
+                                      (if (file-regular? fp) #t #f))))))))
   (set! files-accum-chunks (cons files-nofollow files-accum-chunks)))
 (register-host-methods! "user-principal"
   (list (cons "getName" (lambda (self) (jhost-state self)))
@@ -2690,6 +2690,35 @@
           ch)))))
 (hashtable-set! (nio-provider-path-ops default-nio-provider) "newFileChannel" nio-host-file-channel)
 
+;; FileChannel.getChannel on a FileInputStream, FileOutputStream or
+;; RandomAccessFile: POSIX shares the stream's own port and descriptor, so the
+;; channel and the stream see one position and closing the channel closes the
+;; stream, as they do on the JVM. A host without a descriptor shares a channel
+;; opened on the same path instead.
+(define (nio-file-channel-closed path)
+  (let* ((np (make-nio-path (or path "")))
+         (fp (nfp np)))
+    (make-jhost "file-channel"
+                (vector fp -1 #f #f #f #f (make-mutex) '() #f #f #f))))
+(define (nio-file-channel-on-port port path readable? writable? append?)
+  (let ((fd (and (not (nio-windows?))
+                 (guard (_ (#t #f)) (port-file-descriptor port)))))
+    (if (and (integer? fd) (>= fd 0))
+        (let* ((np (make-nio-path (or path "")))
+               (fp (nfp np))
+               (ops (fc-ops))
+               (id ((vector-ref ops 4) fd fp))
+               (st (vector fp fd #t readable? writable? id (make-mutex) '() #f
+                           (and append? #t)
+                           (and (not (nio-windows?)) (fc-posix-stream? fd))))
+               (ch (make-jhost "file-channel" st)))
+          (vector-set! st 8 (vector port file-length set-port-length! #t))
+          ch)
+        (let ((opts (append (if readable? (list (make-oopt 'read)) '())
+                            (if writable? (list (make-oopt 'write)) '())
+                            (if append? (list (make-oopt 'append)) '()))))
+          (apply nio-host-file-channel (make-nio-path (or path "")) opts)))))
+
 ;; ---- FileChannel.lock / tryLock -----------------------------------------------
 ;; State: #(channel position size shared? valid?)
 (define (fl-channel l) (vector-ref (jhost-state l) 0))
@@ -3089,8 +3118,11 @@
     (unless (fc-open? self)
       (throw-jvm 'java.nio.channels.AsynchronousCloseException jolt-nil))
     (when (fc-stream? self) (throw-jvm 'IOException (fc-posix-error-message fc-ESPIPE)))
-    (let ((pv (fc-port-of self)))
-      (proc (vector-ref pv 0) (vector-ref pv 1) (vector-ref pv 2)))))
+    (let* ((pv (fc-port-of self)) (port (vector-ref pv 0)))
+      ;; a shared FileOutputStream port buffers: make its bytes visible to the
+      ;; descriptor lseek/fstat and port-position the channel uses
+      (when (output-port? port) (flush-output-port port))
+      (proc port (vector-ref pv 1) (vector-ref pv 2)))))
 (define (fc-check-readable! self)
   (fc-ensure-open! self)
   (unless (fc-readable? self)
@@ -3378,6 +3410,10 @@
 (define (fc-size self)
   (fc-ensure-open! self)
   (fc-begin! self)
+  (let ((pv (vector-ref (jhost-state self) 8)))
+    (when pv
+      (let ((port (vector-ref pv 0)))
+        (when (output-port? port) (flush-output-port port)))))
   ((vector-ref (fc-ops) 6) (fc-native-of self) (fc-path self)))
 (register-host-methods! "file-channel"
   (list (cons "close" fc-close!)
@@ -3850,6 +3886,25 @@
                                          (not (file-directory? fp)) (not (file-regular? fp)) #t))
     ((string=? nm "fileKey")        (nio-file-key fp (not link?)))
     (else jolt-nil)))
+;; File.length (java/io.ss) is a stat: st_size without opening the path, 0 when
+;; stat fails, as the JDK answers. Installed into io.ss's hook.
+(define (nio-stat-file-size fp)
+  (let ((lay (and (not (nio-windows?)) (nio-stat-layout))))
+    (cond
+      ((and lay c-stat)
+       (let ((buf (make-bytevector 256 0)))
+         (let-values (((r err) (io-call+errno (c-stat fp buf))))
+           (if (= r 0)
+               (bytevector-s64-ref buf (nio-layout-size-off lay) (native-endianness))
+               0))))
+      ((nio-windows?)
+       (let ((data (guard (_ (#t #f)) (win32-file-attribute-data fp))))
+         (if data
+             (+ (* (bytevector-u32-ref data 28 (endianness little)) #x100000000)
+                (bytevector-u32-ref data 32 (endianness little)))
+             0)))
+      (else (guard (_ (#t 0)) (nio-size fp))))))
+(set! file-stat-size nio-stat-file-size)
 
 ;; What getOwner answered on a host with no stat layout before snapshots.
 (define (nio-owner-without-layout)

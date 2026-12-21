@@ -37,6 +37,21 @@
           (< width n) (subs s 0 width)
           :else (str s (apply str (repeat (- width n) \0))))))
 
+;; The reference's private ThreadLocal formatters, kept under the same names
+;; because libraries reach for them through the var (reitit's dev middleware,
+;; via puget, resolves #'clojure.instant/thread-local-utc-date-format).
+(def ^:private ^ThreadLocal thread-local-utc-date-format
+  (proxy [ThreadLocal] []
+    (initialValue []
+      (doto (java.text.SimpleDateFormat. "yyyy-MM-dd'T'HH:mm:ss.SSS-00:00")
+        (.setTimeZone (java.util.TimeZone/getTimeZone "GMT"))))))
+
+(def ^:private ^ThreadLocal thread-local-utc-timestamp-format
+  (proxy [ThreadLocal] []
+    (initialValue []
+      (doto (java.text.SimpleDateFormat. "yyyy-MM-dd'T'HH:mm:ss")
+        (.setTimeZone (java.util.TimeZone/getTimeZone "GMT"))))))
+
 (def parse-timestamp
   "Parse a string containing an RFC3339-like timestamp.
 
