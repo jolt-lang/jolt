@@ -2281,9 +2281,24 @@
 (define (lib-with-install-ns-mark ns thunk)
   (let ((p (lib-provider-by-install-ns ns)))
     (if p
-        (parameterize ((lib-loading-mark (cons p (lib-ctx))))
-          (guard (c (#t (lib-note-provider-failed! p c) (raise c)))
-            (thunk)))
+        (let ((r (parameterize ((lib-loading-mark (cons p (lib-ctx))))
+                   (guard (c (#t (lib-note-provider-failed! p c) (raise c)))
+                     (thunk)))))
+          ;; Replay the registrations held against an autoloaded provider HERE,
+          ;; while the loader still holds the load (loader.ss ldr-end-load! runs
+          ;; after this returns), and outside the mark, so they pass the
+          ;; registration guard as somebody else's (jolt#914). A context that
+          ;; missed one of the provider's classes waits on this load
+          ;; (lib-await-provider-load!), so it wakes with them in. Left to
+          ;; lib-load-provider! after the load, a waiter that woke while the
+          ;; claimer was still replaying found the held list already taken,
+          ;; looked again and missed: six futures resolving java.time.Instant
+          ;; through jolt-lang/time got one value and five "No dependency
+          ;; provides java.time.Instant". A plain require before any autoload
+          ;; leaves them held, since the claim has not settled.
+          (when (eq? (jolt-with-mutex lib-claims-mu (unbox (vector-ref p 3))) 'ok)
+            (lib-replay-deferred! p))
+          r)
         (thunk))))
 
 ;; An install namespace that raised while an autoload of its provider was

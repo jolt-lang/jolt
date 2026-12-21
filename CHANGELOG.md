@@ -275,6 +275,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `checkValidValue` and `checkValidIntValue`. `Instant/MIN` and `Instant/MAX`
   are the JDK's.
 - `SimpleDateFormat` formats milliseconds (`S`).
+- Threads that reach a provided class while its provider autoloads now also wait
+  for the registrations held against the provider's claim. With jolt-lang/time,
+  futures resolving `java.time.Instant` at once got one value and "No
+  dependency provides java.time.Instant" for the rest (#2429).
 - In a release build, redefining a `^:redef` fn (or binding a `^:dynamic` one)
   to return another type could crash its callers, which had been compiled for
   the original's inferred return type (#2331).
