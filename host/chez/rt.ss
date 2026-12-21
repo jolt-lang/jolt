@@ -4237,9 +4237,9 @@
   (jolt-with-mutex jolt-dl-marks-mu (hashtable-ref jolt-dl-marks c #f)))
 ;; The procedure the def stamped TOKEN made. A caller is compiled against it only
 ;; while that def is the var's latest, and its cache key covers the callee's
-;; source, so a miss means the callee was redefined in this process before this
-;; cached caller first loaded: nothing it could call would be the fn it was
-;; compiled against.
+;; source, so a miss means the callee was redefined in this process after the
+;; caller was typed (on another thread, mid-compile) or before a cached caller
+;; first loaded: nothing it could call would be the fn it was typed against.
 (define (jolt-dl-root c token)
   (let ((e (jolt-dl-mark-of c)))
     (if (and e (string=? (vector-ref e 0) token))

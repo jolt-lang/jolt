@@ -768,7 +768,7 @@
            (direct-link-callable? (:ns fnode) (:name fnode) (count args)))
       (let [binding-nm (dl-name (:ns fnode) (:name fnode))]
         (or (defn-linked-self-call c binding-nm args)
-            (order-args (fn [as] (emit-call tail? (dl/call-target (:ns fnode) (:name fnode) (count args) binding-nm) as tl ich)))))
+            (order-args (fn [as] (emit-call tail? (dl/call-target (:ns fnode) (:name fnode) node binding-nm) as tl ich)))))
       :else
       ;; closed-world direct call to a seed var, or record ctor with matching
       ;; arity (make-jrecN), else late-bound dispatch via jolt-invoke.

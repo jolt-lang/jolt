@@ -1473,7 +1473,7 @@
 ;; still holds the procedure that def made, linked, not dynamic, and taking that
 ;; many args, and not opted out since by .setDynamic or ^:redef meta
 ;; (hc-var-opted-out?) -- the call the back end then links to that procedure
-;; (backend_scheme dl-call-target). nil anywhere else, a build included: its
+;; (jolt.backend-scheme.dl/call-target). nil anywhere else, a build included: its
 ;; whole-program fixpoint types calls itself, and keeps them redefinable.
 (define (hc-dl-mark ctx ns-name nm nargs)
   (let* ((c (and (hc-form-direct-link) (var-cell-lookup ns-name nm)))
