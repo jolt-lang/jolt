@@ -1642,8 +1642,9 @@
        :hist hist :walked 0 :skipped 0}
       (map-indexed vector nodes))))
 
-;; iterate ptypes/rets to a fixpoint with back-edge collection on or off. Returns
-;; [converged? ptypes rets memo] so the caller can chain one phase into the next.
+;; iterate ptypes/rets to a fixpoint with back-edge collection on or off, from
+;; the start state [ptypes rets hist]. Returns [converged? ptypes rets memo hist]
+;; so the caller can chain one phase into the next.
 ;; JOLT_WP_TRACE=1 prints one line per fixpoint iteration and field round, so a
 ;; build's whole-program cost can be read as walk counts rather than guessed.
 ;; jolt.host/getenv is referenced fully-qualified rather than :refer'd, and is
@@ -1659,7 +1660,7 @@
 (def ^:dynamic ^:private *wp-round-cap* nil)
 (defn- wp-round-cap [nodes]
   (or *wp-round-cap* (max 16 (* 2 (count nodes)))))
-(defn- wp-iterate [unit nodes spec ks ptypes0 rets0 self-rec? hist0]
+(defn- wp-iterate [unit nodes spec ks self-rec? [ptypes0 rets0 hist0]]
   ;; escapes accumulate across this fixpoint's passes: every node contributes
   ;; to the first pass, walked or replayed from an earlier phase or round with
   ;; its recorded escapes (wp-pass-node), so that pass collects every one.
@@ -1712,8 +1713,8 @@
 ;; recursion whose argument is computed from the param (a tree walker recurring on a
 ;; child field) reads :any on pass 1 and, :any being absorbing, is pinned there.
 (defn- wp-param-fixpoint [unit nodes spec ks hist]
-  (let [primed (wp-iterate unit nodes spec ks (wp-empty-ptypes spec ks) {} false hist)
-        main (wp-iterate unit nodes spec ks (nth primed 1) (nth primed 2) true (nth primed 4))]
+  (let [primed (wp-iterate unit nodes spec ks false [(wp-empty-ptypes spec ks) {} hist])
+        main (wp-iterate unit nodes spec ks true [(nth primed 1) (nth primed 2) (nth primed 4)])]
     [(nth main 0) (nth main 1) (nth main 3) (nth main 4)]))
 
 ;; One round of the outer field-type loop: run the (converging) param fixpoint with
