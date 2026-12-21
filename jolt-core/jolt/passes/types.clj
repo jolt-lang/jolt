@@ -21,12 +21,12 @@
               str-ret-fns string-ns-ret-fns nilable?
               interop-ret-type decl decl-of erase-decl]]
             [jolt.passes.types.records :refer
-             [*field-type-box* record-type-from-entry record-t? map->-self-for-record?
+             [*field-type-box* *field-type-reads* record-type-from-entry record-t? map->-self-for-record?
               derive-field-types shallow-field-type shallow-field-type-rich]]
             [jolt.passes.types.fields :refer [call-writes new-writes literal-field-keys fold-writes]]
             [jolt.passes.types.explain :as explain]
             [jolt.passes.types.program :refer
-             [var-key wp-specializable wp-empty-ptypes wp-skippable?
+             [var-key wp-specializable wp-empty-ptypes wp-find-entry
               wp-contribute wp-memo-entry wp-pick-seeds]]
             [jolt.passes.types.narrow :refer
              [fold-preds defrec-tag-fn pure-node? if-narrow]]))
@@ -304,6 +304,10 @@
 ;; result: the loop still requires a pass WITH the back edges to reproduce the same
 ;; ptypes before wp-infer! calls it converged, so what ships is a true fixpoint.
 (def ^:dynamic *collect-self-rec?* true)
+;; a call or recur whose collection *collect-self-rec?* decides: the whole-program
+;; fixpoint keeps such a walk's result only under the same flag (wp-memo-entry)
+(defn- note-self-sensitive! [env]
+  (when-let [a (get env :self-sensitive)] (reset! a true)))
 
 ;; Arg types for a self-recursive call. A same-position pass-through of the
 ;; enclosing param (arg i is the bare param i, which nothing in the body rebinds:
@@ -677,6 +681,7 @@
 (defn- collect-call-types! [c ares env]
   (when-let [k (callee-key (:fnode c) env)]
     (let [self? (= k (get env :self-key))]
+      (when self? (note-self-sensitive! env))
       (when (or *collect-self-rec?* (not self?))
         (swap! (get env :calls) conj
                [k
@@ -997,6 +1002,7 @@
       (swap! (get env :loop-recurs) conj (mapv (fn [r] (ty r)) ares)))
     ;; a fn-level recur (not inside a loop) rebinds the enclosing fn's params,
     ;; so its args constrain them like a self-call — collect under the fn key.
+    (when (and (not (get env :in-loop?)) (get env :self-key)) (note-self-sensitive! env))
     (when (and *collect-self-rec?* (not (get env :in-loop?)) (get env :self-key))
       (swap! (get env :calls) conj
              [(get env :self-key) (self-rec-argtys (get node :args) ares (get env :self-params))
@@ -1567,58 +1573,78 @@
    :own-name (:own-name s) :own-key k})
 
 ;; type one node: a specializable def `s` under its param seeds, anything else
-;; only to harvest its call sites and escapes. Its field writes land in `writes`.
-;; A def's evaluated metadata (a :test fn) is code its body does not hold.
-(defn- wp-walk-node [unit node s k seeds writes]
-  (if s
-    (let [r (infer-body unit (:body s) (zipmap (:params s) seeds) (assoc (self-env s k) :field-writes writes))]
-      (if-let [me (get node :meta-expr)]
-        (update r 2 into (nth (infer-body unit me {} {:field-writes writes}) 2))
-        r))
-    (infer-body unit node {} {:field-writes writes})))
+;; only to harvest its call sites and escapes. A def's evaluated metadata (a :test
+;; fn) is code its body does not hold. Answers [r reads]: the walk's [ret node
+;; calls] and what it read and wrote besides (wp-memo-entry): its field writes and
+;; escapes, which it also adds to the unit's, and the field types it read.
+(defn- wp-walk-node [unit node s k seeds]
+  (let [writes (atom []) escapes (atom #{}) self-sensitive (atom false) fields (atom {})
+        extra {:field-writes writes :escapes escapes :self-sensitive self-sensitive}
+        r (binding [*field-type-reads* fields]
+            (if s
+              (let [r (infer-body unit (:body s) (zipmap (:params s) seeds) (merge (self-env s k) extra))]
+                (if-let [me (get node :meta-expr)]
+                  (update r 2 into (nth (infer-body unit me {} extra) 2))
+                  r))
+              (infer-body unit node {} extra)))]
+    (swap! (:escapes unit) into @escapes)
+    [r {:writes @writes :escapes @escapes :fields @fields
+        :self-sensitive? @self-sensitive :self-rec? *collect-self-rec?*}]))
 
-;; one node's step of wp-pass. ctx is {:unit :spec :ptypes :rets}.
+;; one node's step of wp-pass. ctx is {:unit :spec :ptypes :rets :ftypes}. A node
+;; with an earlier walk under the same inputs contributes that walk's outputs and
+;; its escapes; any other is walked, and the walk joins its history.
 (defn- wp-pass-node [ctx acc i node]
   (let [spec (:spec ctx) rets (:rets ctx)
         k (when (= :def (get node :op)) (var-key node))
         s (and k (get spec k))
         seeds (when s (get (:ptypes ctx) k))
         rk (when s k)
-        old (nth (:memo acc) i)]
-    (if (wp-skippable? old seeds rets)
-      (wp-contribute acc spec rk (:ret old) (:calls old) :skipped)
-      (let [writes (atom [])
-            r (wp-walk-node (:unit ctx) node s k seeds writes)]
+        hist (nth (:hist acc) i)
+        old (wp-find-entry hist seeds rets (:ftypes ctx) *collect-self-rec?*)]
+    (if old
+      (do (swap! (:escapes (:unit ctx)) into (:escapes old))
+          (-> (wp-contribute acc spec rk (:ret old) (:calls old) :skipped)
+              (assoc-in [:memo i] old)))
+      (let [[r reads] (wp-walk-node (:unit ctx) node s k seeds)
+            e (wp-memo-entry (first hist) rets rk seeds r reads)]
         (-> (wp-contribute acc spec rk (nth r 0) (nth r 2) :walked)
-            (assoc-in [:memo i] (wp-memo-entry old rets rk seeds r @writes)))))))
+            (assoc-in [:memo i] e)
+            (assoc-in [:hist i] (cons e hist)))))))
 
 ;; one fixpoint pass over every top-level node: a specializable def is typed
 ;; under the current param seeds (so a seeded record flows into the calls it
 ;; makes) and contributes its return type; any other form is typed only to
-;; harvest its call sites and escapes. Returns {:rets :ptypes :memo :walked
-;; :skipped}, with ptypes recomputed fresh each pass — :any is absorbing, so
-;; accumulating across passes would pin a param at :any before its callers'
-;; return types are known.
+;; harvest its call sites and escapes. Returns {:rets :ptypes :memo :hist
+;; :walked :skipped}, with ptypes recomputed fresh each pass — :any is absorbing,
+;; so accumulating across passes would pin a param at :any before its callers'
+;; return types are known. :memo is the entry each node contributed this pass.
 ;;
-;; A node's walk is a pure function of the node and the ambient inputs it reads:
-;; its own param seeds and the return types of the keys its calls name (field
-;; types, pm-rets, record shapes and *collect-self-rec?* are fixed for the whole
-;; pass). The memo (threaded pass to pass) holds, per node, those inputs and the
-;; walk's outputs, so a node whose inputs did not move since its last walk is
-;; skipped and contributes the recorded ret/calls/writes — the same values
-;; a fresh walk would have produced. The pass therefore emits exactly the
-;; all-node pass's outputs; it just stops re-walking the part of the graph the
-;; last pass already settled, which is where the Jacobi iteration's redundant
-;; work lives (a change reaches one more level of the call graph per pass).
-(defn- wp-pass [unit nodes spec ks ptypes rets memo]
-  (let [ctx {:unit unit :spec spec :ptypes ptypes :rets rets}]
+;; A node's walk is a pure function of the node and the inputs it reads: its own
+;; param seeds, the return types of the keys its calls name, the lean field types
+;; it looks up, and *collect-self-rec?* when it makes a self call (pm-rets and
+;; record shapes are fixed for the whole solve). The history (:hist, threaded
+;; through every pass, phase and field round of a solve) holds each node's walks
+;; with those inputs and outputs, so a node with a walk under its current inputs
+;; is skipped and contributes the recorded ret/calls/writes/escapes — the same
+;; values a fresh walk would produce. Each pass therefore emits exactly the
+;; all-node pass's outputs; it just stops re-walking what an earlier walk
+;; settled: the part of the graph the last pass did not move (a change reaches
+;; one more level of the call graph per pass), the main phase's replay of the
+;; priming phase's walks for any node with no self call, and a field round's
+;; replay of the last round's trajectory for any node that reads no changed
+;; field type.
+(defn- wp-pass [unit nodes spec ks ptypes rets hist]
+  (let [ctx {:unit unit :spec spec :ptypes ptypes :rets rets :ftypes @(:field-types unit)}]
     (reduce
       (fn [acc [i node]] (wp-pass-node ctx acc i node))
-      {:rets {} :ptypes (wp-empty-ptypes spec ks) :memo memo :walked 0 :skipped 0}
+      {:rets {} :ptypes (wp-empty-ptypes spec ks) :memo (vec (repeat (count nodes) nil))
+       :hist hist :walked 0 :skipped 0}
       (map-indexed vector nodes))))
 
-;; iterate ptypes/rets to a fixpoint with back-edge collection on or off. Returns
-;; [converged? ptypes rets memo] so the caller can chain one phase into the next.
+;; iterate ptypes/rets to a fixpoint with back-edge collection on or off, from
+;; the start state [ptypes rets hist]. Returns [converged? ptypes rets memo hist]
+;; so the caller can chain one phase into the next.
 ;; JOLT_WP_TRACE=1 prints one line per fixpoint iteration and field round, so a
 ;; build's whole-program cost can be read as walk counts rather than guessed.
 ;; jolt.host/getenv is referenced fully-qualified rather than :refer'd, and is
@@ -1634,21 +1660,20 @@
 (def ^:dynamic ^:private *wp-round-cap* nil)
 (defn- wp-round-cap [nodes]
   (or *wp-round-cap* (max 16 (* 2 (count nodes)))))
-(defn- wp-iterate [unit nodes spec ks ptypes0 rets0 self-rec?]
-  ;; escapes accumulate across this fixpoint's passes. An escape is a static
-  ;; property of the program (a var in value position, not a call head), so the
-  ;; first (all-node) pass collects every one; a later pass that skips a node
-  ;; must not drop the escapes that node's walk would have re-contributed.
+(defn- wp-iterate [unit nodes spec ks self-rec? [ptypes0 rets0 hist0]]
+  ;; escapes accumulate across this fixpoint's passes: every node contributes
+  ;; to the first pass, walked or replayed from an earlier phase or round with
+  ;; its recorded escapes (wp-pass-node), so that pass collects every one.
   (reset-escapes! unit)
   ;; prev is the state one pass back: a pass that lands on it again is a 2-cycle,
   ;; which no further pass leaves, so the fixpoint stops there, unconverged
-  (loop [iter 0 ptypes ptypes0 rets rets0 memo (vec (repeat (count nodes) nil)) prev nil]
+  (loop [iter 0 ptypes ptypes0 rets rets0 hist hist0 prev nil]
     (set-rtenv! unit (reduce (fn [m k]
                                (let [v (get rets k)]
                                  (if (and (some? v) (not (:rebindable? (get spec k)))) (assoc m k v) m)))
                              {} ks))
     (let [pass (binding [*collect-self-rec?* self-rec?]
-                 (wp-pass unit nodes spec ks ptypes rets memo))
+                 (wp-pass unit nodes spec ks ptypes rets hist))
           escaped (set (collected-escapes unit))
           new-ptypes (reduce (fn [m k]
                                (if (contains? escaped k)
@@ -1663,8 +1688,8 @@
                       (if converged? " converged" ""))))
       (if (or converged? (>= iter (wp-round-cap nodes))
               (and prev (= new-ptypes (nth prev 0)) (= new-rets (nth prev 1))))
-        [converged? new-ptypes new-rets (:memo pass)]
-        (recur (inc iter) new-ptypes new-rets (:memo pass) [ptypes rets])))))
+        [converged? new-ptypes new-rets (:memo pass) (:hist pass)]
+        (recur (inc iter) new-ptypes new-rets (:hist pass) [ptypes rets])))))
 
 ;; inner param-type fixpoint, run with the lean field types held FIXED by the caller.
 ;; returns [converged? ptypes memo], the memo holding what each node's last walk
@@ -1687,10 +1712,10 @@
 ;; tree and every value actually reaching the param is covered. Without priming, a
 ;; recursion whose argument is computed from the param (a tree walker recurring on a
 ;; child field) reads :any on pass 1 and, :any being absorbing, is pinned there.
-(defn- wp-param-fixpoint [unit nodes spec ks]
-  (let [primed (wp-iterate unit nodes spec ks (wp-empty-ptypes spec ks) {} false)
-        main (wp-iterate unit nodes spec ks (nth primed 1) (nth primed 2) true)]
-    [(nth main 0) (nth main 1) (nth main 3)]))
+(defn- wp-param-fixpoint [unit nodes spec ks hist]
+  (let [primed (wp-iterate unit nodes spec ks false [(wp-empty-ptypes spec ks) {} hist])
+        main (wp-iterate unit nodes spec ks true [(nth primed 1) (nth primed 2) (nth primed 4)])]
+    [(nth main 0) (nth main 1) (nth main 3) (nth main 4)]))
 
 ;; One round of the outer field-type loop: run the (converging) param fixpoint with
 ;; `ftypes` installed as the lean field types, then derive the field types from the
@@ -1698,9 +1723,9 @@
 ;; values, which no site's types account for. Returns {:param-converged?
 ;; :ft-stable? :sound? :ptypes :ftypes :rich-ftypes} and what they were derived
 ;; from, {:memo :escaped}.
-(defn- wp-field-round [unit nodes spec ks written ftypes]
+(defn- wp-field-round [unit nodes spec ks written ftypes hist]
   (reset! (:field-types unit) ftypes)
-  (let [[param-converged? new-ptypes memo] (wp-param-fixpoint unit nodes spec ks)
+  (let [[param-converged? new-ptypes memo hist] (wp-param-fixpoint unit nodes spec ks hist)
         {:keys [joins demotes]} (fold-writes (mapcat :writes memo))
         escaped (set (collected-escapes unit))
         demoted (into demotes written)
@@ -1711,7 +1736,7 @@
      :sound? (and param-converged? ft-stable?)
      :ptypes new-ptypes :ftypes new-ftypes
      :rich-ftypes (derive-field-types shapes joins demoted escaped shallow-field-type-rich)
-     :memo memo :escaped escaped}))
+     :memo memo :hist hist :escaped escaped}))
 
 ;; Install the outcome of the last field round on the unit.
 (defn- wp-install-result! [unit nodes spec ks round]
@@ -1785,8 +1810,8 @@
       ;; types. Only when BOTH the param fixpoint AND field types have converged do we
       ;; trust the result — otherwise we widen every param to :any and drop field
       ;; types (a pre-fixpoint is more specific than the truth, so unsound to seed).
-      (loop [ft-iter 0 ftypes {}]
-        (let [round (wp-field-round unit nodes spec ks written ftypes)]
+      (loop [ft-iter 0 ftypes {} hist (vec (repeat (count nodes) nil))]
+        (let [round (wp-field-round unit nodes spec ks written ftypes hist)]
           (when wp-trace?
             (println (str "[wp] field round " ft-iter " params-converged? " (:param-converged? round)
                           " fields-stable? " (:ft-stable? round) " field-types " (count (:ftypes round)))))
@@ -1794,7 +1819,7 @@
             (do (wp-install-result! unit nodes spec ks round)
                 (reset! (:wp-converged? unit) (boolean (:sound? round)))
                 (assoc round :nodes nodes :spec spec :shapes shapes :written written))
-            (recur (inc ft-iter) (:ftypes round))))))))
+            (recur (inc ft-iter) (:ftypes round) (:hist round))))))))
 
 (defn wp-infer!
   "Run the closed-world param-type fixpoint over the unit's analyzed top-level
