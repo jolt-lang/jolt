@@ -91,6 +91,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `clojure.data.json/read-str` checks for the `:` after an object key before it
+  calls `:key-fn`, so `{"a" 1}` raises the reader's missing-colon error rather
+  than whatever the callback throws, and a literal `true` `:key-fn` throws as it
+  does on the JVM instead of keywordizing keys (#2345).
+
 - **A deftype or reify that implements `ISeq` stays itself through `seq`, `rest`
   and `next`.** Its own `first`/`next`/`more` drive every walk, so a type whose
   `seq` answers a fresh view of itself no longer hangs (#2385, #2392).

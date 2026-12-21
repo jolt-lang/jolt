@@ -78,20 +78,17 @@
 ;;                data.json reads them; falsey -> only four hex digits, as
 ;;                Jackson (cheshire, jsonista) has it
 ;;   value-fn   : optional data.json IFn applied to each transformed key and
-;;                parsed value. With this argument, key-fn is a Clojure option
-;;                value, so #t no longer stands for keyword.
+;;                parsed value; absent, #f or nil -> no callback
 ;; Malformed input throws what clojure.data.json's reader throws, class and
 ;; message, for all three libraries.
 (define (jolt-json-parse-string s key-fn eof-error? eof-value force-hash? reject-ctrl? signed-hex? . hooks)
   (let* ((len (string-length s))
          (pos 0)
-         (value-fn (and (pair? hooks) (car hooks)))
+         (value-fn (and (pair? hooks) (jolt-truthy? (car hooks)) (car hooks)))
          (reject-ctrl (jolt-truthy? reject-ctrl?))
          (signed-hex (jolt-truthy? signed-hex?))
          (key-mode (cond ((or (eq? key-fn #f) (jolt-nil? key-fn)) 'string)
-                         ((or (eq? key-fn jolt-keyword)
-                              (and (not value-fn) (eq? key-fn #t)))
-                          'keyword)
+                         ((or (eq? key-fn #t) (eq? key-fn jolt-keyword)) 'keyword)
                          (else 'fn)))
          (force-hash (jolt-truthy? force-hash?))
          ;; 128-slot direct-mapped per-parse key cache: avoids substring +
@@ -271,7 +268,7 @@
     ;; Parse an object key; pos sits immediately after the opening quote.
     (define (parse-key)
       (if (eq? key-mode 'fn)
-          (jolt-invoke1 key-fn (parse-string))
+          (parse-string)
           (let ((start pos))
             (let loop ((i start) (h 0))
               (if (sa-ufx<? i len)
@@ -489,6 +486,15 @@
         (json-parse-error "JSON error (missing `:` in object)"))
       (set! pos (sa-ufx+ pos 1)))
 
+    ;; Read an object key and the colon after it; pos sits just after the
+    ;; key's opening quote. A key-fn runs only once the colon is seen: data.json
+    ;; checks it inside read-key, and Jackson before it yields the field name,
+    ;; so on {"a" 1} the reader's error wins over whatever the callback throws.
+    (define (parse-key-colon)
+      (let ((raw (parse-key)))
+        (consume-object-colon!)
+        (if (eq? key-mode 'fn) (jolt-invoke1 key-fn raw) raw)))
+
     ;; Parse a data.json object with callbacks, in input order. A key callback
     ;; runs after the colon, before descending into its value. A value callback
     ;; sees any transformations made by the callbacks inside that value.
@@ -503,10 +509,10 @@
               ((sa-ufx=? c 34)
                (set! pos (sa-ufx+ pos 1))
                ;; Callbacks that receive string keys see a fresh string per entry.
-               (let ((raw-key (if (eq? key-mode 'keyword) (parse-key) (parse-string))))
-                 (consume-object-colon!)
-                 (let* ((k (if (eq? key-mode 'fn) (jolt-invoke1 key-fn raw-key) raw-key))
-                        (v (parse-value))
+               (let ((k (if (eq? key-mode 'string)
+                            (let ((raw (parse-string))) (consume-object-colon!) raw)
+                            (parse-key-colon))))
+                 (let* ((v (parse-value))
                         (out (jolt-invoke2 value-fn k v)))
                    (unless (jolt=2 value-fn out)
                      (tmap-put! result k out))))
@@ -547,8 +553,7 @@
                (cond
                  ((sa-ufx=? kc 34)
                   (set! pos (sa-ufx+ pos 1))
-                  (let ((k (parse-key)))
-                    (consume-object-colon!)
+                  (let ((k (parse-key-colon)))
                     (let* ((v (parse-value))
                            (added (enode-assoc! root 0 (key-hash k) k v)))
                       (loop (if added (sa-ufx+ cnt 1) cnt)))))
@@ -593,8 +598,7 @@
            (json-non-string-key (sa-ustring-ref s pos)))
           (force-hash
            (set! pos (sa-ufx+ pos 1))
-           (let ((k (parse-key)))
-             (consume-object-colon!)
+           (let ((k (parse-key-colon)))
              (let ((v (parse-value))
                    (root (enode-empty)))
                (enode-assoc! root 0 (key-hash k) k v)
@@ -611,8 +615,7 @@
              (set! obj-depth (sa-ufx+ d 1))
              (let loop ((used 0))
                (set! pos (sa-ufx+ pos 1)) ;; consume '"'
-               (let ((k (parse-key)))
-                 (consume-object-colon!)
+               (let ((k (parse-key-colon)))
                  (let* ((v (parse-value))
                         (idx (if (sa-ufx=? used 0) -1 (kv-find kv used k))))
                    (if (and (fx<? idx 0) (sa-ufx=? used 16))

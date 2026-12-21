@@ -563,15 +563,16 @@
   ([string & {:as options}]
    (let [{:keys [eof-error? eof-value bigdec key-fn value-fn extra-data-fn]
           :or {eof-error? true}} options]
+     ;; The native parser reads a literal true key-fn as "keyword keys" (cheshire's
+     ;; meaning); to data.json it is a non-fn, which the reader fails to call.
      (if (and (string? string)
               (not bigdec)
-              (nil? extra-data-fn))
-       (if value-fn
-         (jolt.host/json-parse-string string key-fn (boolean eof-error?) eof-value false false true value-fn)
-         (let [kf (cond (or (nil? key-fn) (identical? key-fn identity)) false
-                        (identical? key-fn keyword) true
-                        :else key-fn)]
-           (jolt.host/json-parse-string string kf (boolean eof-error?) eof-value false false true)))
+              (nil? extra-data-fn)
+              (not (true? key-fn)))
+       (let [kf (cond (or (not key-fn) (identical? key-fn identity)) false
+                      (identical? key-fn keyword) true
+                      :else key-fn)]
+         (jolt.host/json-parse-string string kf (boolean eof-error?) eof-value false false true value-fn))
        (->> options
             (merge default-read-options)
             (-read1 (string-pbr string) eof-error? eof-value))))))

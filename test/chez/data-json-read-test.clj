@@ -61,7 +61,16 @@
     (is (= "JSON error (missing `:` in object)"
            (ex-message (caught "{\"a\" 1}" {:key-fn fail! :value-fn fail!}))))
     (is (= "JSON error (expected true)"
-           (ex-message (caught "{\"a\":tru}" {:value-fn fail!}))))))
+           (ex-message (caught "{\"a\":tru}" {:value-fn fail!}))))
+    (testing "the reader's missing-colon error wins over a key-fn with no value-fn"
+      (is (= "JSON error (missing `:` in object)"
+             (ex-message (caught "{\"a\" 1}" {:key-fn fail!}))))
+      (is (= "JSON error (missing `:` in object)"
+             (ex-message (caught "{\"a\"" {:key-fn fail!})))))
+    (testing "a literal true key-fn is not a fn, with or without a value-fn"
+      (is (instance? ClassCastException (caught "{\"a\":1}" {:key-fn true})))
+      (is (instance? ClassCastException
+                     (caught "{\"a\":1}" {:key-fn true :value-fn keep-value}))))))
 
 (deftest eof-and-options
   (is (thrown-with-msg? EOFException #"end-of-file"
@@ -80,6 +89,8 @@
                                     (is (instance? java.math.BigDecimal value))
                                     value))))
   (is (= {"a" 1} (json/read-str "{\"a\":1}" :key-fn false :value-fn keep-value)))
+  (is (= {"a" 1} (json/read-str "{\"a\":1}" :key-fn false)))
+  (is (= {"a" 1} (json/read-str "{\"a\":1}" :value-fn nil)))
   (is (= {:a 1} (json/read-str "{\"a\":1}" :key-fn keyword :value-fn false))))
 
 (let [{:keys [fail error]} (run-tests 'data-json-read-test)]
