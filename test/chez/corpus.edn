@@ -3708,6 +3708,16 @@
   {:suite "interop / java.lang integer parsing" :label "parseLong rejects leading space" :expected "nil" :actual "(try (Long/parseLong \" 5\") (catch NumberFormatException _ nil))" :portability :common}
   {:suite "interop / java.lang integer parsing" :label "parseLong rejects trailing space" :expected "nil" :actual "(try (Long/parseLong \"5 \") (catch NumberFormatException _ nil))" :portability :common}
   {:suite "interop / java.lang integer parsing" :label "parseLong takes a leading plus" :expected "5" :actual "(Long/parseLong \"+5\")" :portability :common}
+  {:suite "interop / java.lang integer parsing"
+   :label "parseLong accepts signed decimal strings with or without leading zeros"
+   :expected "[0 0 0 123 -33 234 625 42 99999999 -9999999 -99999999 999999999 -9223372036854775808]"
+   :actual "(mapv (fn [s] (Long/parseLong s)) [\"0\" \"+0\" \"-0\" \"123\" \"-33\" \"234\" \"625\" \"00000042\" \"99999999\" \"-9999999\" \"-99999999\" \"999999999\" \"-9223372036854775808\"])"
+   :portability :jvm}
+  {:suite "interop / java.lang integer parsing"
+   :label "parseLong reports malformed decimals and underflow as NumberFormatException"
+   :expected "[true true true true true true true true true]"
+   :actual "(mapv (fn [s] (try (Long/parseLong s) false (catch NumberFormatException e (= (.getMessage e) (str \"For input string: \\\"\" s \"\\\"\"))))) [\"\" \"+\" \"-\" \"--1\" \"1+2\" \"+1x\" \"1234567x\" \"12345678x\" \"-9223372036854775809\"])"
+   :portability :jvm}
   {:suite "interop / java.lang integer parsing" :label "parseLong max long" :expected "9223372036854775807" :actual "(Long/parseLong \"9223372036854775807\")" :portability :common}
   {:suite "interop / java.lang integer parsing" :label "parseLong past max throws" :expected :throws :actual "(Long/parseLong \"9223372036854775808\")" :portability :common}
   {:suite "interop / java.lang integer parsing" :label "Long/valueOf past max throws" :expected :throws :actual "(Long/valueOf \"9223372036854775808\")" :portability :common}
