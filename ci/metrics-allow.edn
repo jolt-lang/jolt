@@ -86,8 +86,6 @@
    :why "var-deref from host/chez"}
   {:path "jolt-core/jolt/backend_scheme.clj" :name "set-keep-frames!"
    :why "var-deref from host/chez (source-registry.ss jolt-profile-instrument!)"}
-  {:path "jolt-core/jolt/backend_scheme.clj" :name "set-target!"
-   :why "host/gambit/boot.ss and host/gambit/gen-seed.ss use var-deref to select the Gambit backend"}
   {:path "jolt-core/jolt/backend_scheme.clj" :name "seed-fnsrc-ns-counter!"
    :why "var-deref from host/chez/build.ss"}
   {:path "compatibility/cheshire/core.clj" :name "parse-string-strict"
