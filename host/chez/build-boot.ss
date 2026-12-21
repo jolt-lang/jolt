@@ -51,7 +51,6 @@
       (set-chez-ns! "user")
       (load "host/chez/host-contract.ss")
       (load "host/chez/seed/image.ss")
-      (load "host/chez/interp.ss")
       (load "host/chez/ondemand.ss")
       (load "host/chez/compile-eval.ss")
       ;; cli-core.ss is inlined into the emitted image, but build-jolt also needs
