@@ -4878,11 +4878,16 @@
 
 (register-code-value! jreify?)
 
+(define reify-method-slot-memo-cap 32)
+
 (define (reify-method-slot-miss slots name)
   (let ((i (hashtable-ref (car slots) name #f)))
     (jolt-with-mutex
       reify-shape-mu
-      (hashtable-set! (cdr slots) name i))
+      (when (fx<?
+              (hashtable-size (cdr slots))
+              reify-method-slot-memo-cap)
+        (hashtable-set! (cdr slots) name i)))
     i))
 
 (define (reify-method-ref obj name)

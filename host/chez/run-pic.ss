@@ -253,4 +253,18 @@
                                                  (reify-second 3) (reify-first 4)])"))
             "[1 2 3 4]")
 
+;; A name built per call (a reflective invoke) still resolves, and the site's
+;; name memo stops growing at its cap instead of keeping one entry per call.
+(let* ((r (evals "(reify-first 7)"))
+       (memo (cdr (car (jreify-methods r))))
+       (found (let loop ((k 0) (ok #t))
+                (if (fx=? k 200)
+                    ok
+                    (loop (fx+ k 1)
+                          (and ok (procedure? (reify-method-ref r (string-copy "forward")))
+                               (not (reify-method-ref r (string-copy "missing")))))))))
+  (gate-check "a fresh name string per call still finds the method" found #t)
+  (gate-check "the site's name memo stays within its cap"
+              (fx<=? (hashtable-size memo) reify-method-slot-memo-cap) #t))
+
 (gate-summary "pic")

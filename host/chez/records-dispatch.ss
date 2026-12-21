@@ -1650,10 +1650,16 @@
 ;; dispatch during decoder construction. Cache the slot (including misses),
 ;; then read the closure from this instance. Proxies build their own string
 ;; table per object and use it directly.
+;; The memo is keyed eq? on the name object, which is the same literal at a
+;; compiled call. A caller that builds the name per call (a reflective invoke)
+;; would add one entry per call, so past a few dozen names the memo stops
+;; growing and those lookups hash the spelling instead.
+(define reify-method-slot-memo-cap 32)
 (define (reify-method-slot-miss slots name)
   (let ((i (hashtable-ref (car slots) name #f)))
     (jolt-with-mutex reify-shape-mu
-      (hashtable-set! (cdr slots) name i))
+      (when (fx<? (hashtable-size (cdr slots)) reify-method-slot-memo-cap)
+        (hashtable-set! (cdr slots) name i)))
     i))
 (define (reify-method-ref obj name)
   (and (jreify? obj)
