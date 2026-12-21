@@ -151,13 +151,21 @@
        "multiple points")
       (else (string-append "For input string: \"" t "\"")))))
 
+(define (parse-double-input s)
+  (cond
+    ((string? s) s)
+    ((jolt-nil? s)
+     (throw-jvm (quote NullPointerException) "Cannot invoke \"String.trim()\" because \"in\" is null"))
+    (else (jolt-str-render-one s))))
 (define (parse-double-or-throw s)
-  (let ((s (cond
-             ((string? s) s)
-             ((jolt-nil? s)
-              (throw-jvm (quote NullPointerException) "Cannot invoke \"String.trim()\" because \"in\" is null"))
-             (else (jolt-str-render-one s)))))
+  (let ((s (parse-double-input s)))
     (or (java-double-parse s)
+        (throw-jvm (quote NumberFormatException) (parse-double-error-message s)))))
+;; Float.parseFloat: the same grammar and errors, rounded once to single
+;; precision (natives-num.ss java-float-parse), as a flonum.
+(define (parse-float-or-throw s)
+  (let ((s (parse-double-input s)))
+    (or (java-float-parse s)
         (throw-jvm (quote NumberFormatException) (parse-double-error-message s)))))
 (define (->double x) (if (number? x) (exact->inexact x) (parse-double-or-throw x)))
 

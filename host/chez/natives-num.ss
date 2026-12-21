@@ -257,7 +257,7 @@
   (let loop ((i i) (acc 0))
     (if (= i j) acc (loop (+ i 1) (+ (* acc 16) (hex-digit-value (string-ref s i)))))))
 
-(define (java-hex-double s)
+(define (java-hex-parts s)
   (let* ((n (string-length s))
          (neg? (and (> n 0) (char=? (string-ref s 0) #\-)))
          (i0 (if (or neg? (and (> n 0) (char=? (string-ref s 0) #\+))) 1 0)))
@@ -275,13 +275,29 @@
                 (let* ((es (if (sign-at? s (+ fp 1) n) (+ fp 2) (+ fp 1)))
                        (ee (skip-digits s es n)))
                   (and (> ee es) (= ee n)
-                       (let* ((mant (+ (hex-digits-value s ds ip)
-                                       (if (> fp fs)
-                                           (/ (hex-digits-value s fs fp) (expt 16 (- fp fs)))
-                                           0)))
-                              (ex (string->number (substring s (+ fp 1) n)))
-                              (v (exact->inexact (* mant (expt 2 ex)))))
-                         (if neg? (- v) v)))))))))
+                       ;; every hex digit as one integer, the fraction's digits
+                       ;; moved into the binary exponent
+                       (list neg?
+                             (+ (* (hex-digits-value s ds ip) (expt 16 (- fp fs)))
+                                (hex-digits-value s fs fp))
+                             (- (string->number (substring s (+ fp 1) n))
+                                (* 4 (- fp fs)))))))))))
+
+;; The exponent is clamped before it is raised: past the double range on either
+;; side the answer is an infinity or a zero whatever the digits, and an exponent
+;; like p999999999999 would otherwise build 2^ex as a bignum and exhaust memory
+;; where the JVM answers Infinity.
+(define (java-hex-double s)
+  (let ((p (java-hex-parts s)))
+    (and p
+         (let* ((m (cadr p))
+                (ex (caddr p))
+                (top (+ (integer-length m) ex))  ; m*2^ex < 2^top
+                (v (cond ((= m 0) 0.0)
+                         ((> top 1025) +inf.0)
+                         ((< top -1076) 0.0)
+                         (else (exact->inexact (* m (expt 2 ex)))))))
+           (if (car p) (- v) v)))))
 
 ;; THE one place jolt reads a Java double out of a string, the floating half of
 ;; java-int-parse. clojure.core/parse-double is Double/parseDouble with the throw
@@ -308,6 +324,49 @@
          ;; A signed integer zero reads as exact 0 and loses the sign.
          (if (and neg? (eqv? v 0)) -0.0 (exact->inexact v))))
       (else #f))))
+
+;; Float.parseFloat rounds the decimal straight to single precision. Rounding
+;; the double instead rounds twice, which is wrong exactly when the double lands
+;; on a midpoint between two floats that the decimal itself is not on:
+;; "7.038531e-26" is 0x15ae43fd on the JVM, and its double rounds up to 0x15ae43fe.
+;; Any other double rounds to the float the decimal does: a midpoint is itself a
+;; double, and would otherwise sit between the decimal and its nearest double.
+;;
+;; The test is in flonums. G = 2D - F is D's mirror image across F's far side,
+;; computed with one rounding (2D is exact). When D is a midpoint, G is the
+;; float beyond it and exactly representable, so it comes out exact; otherwise
+;; G lies at least two of D's ulps inside the gap between floats and cannot
+;; round onto one. Only a tie reads the string's exact value.
+(define float-max-midpoint 3.4028235677973366e38)   ; 2^128 - 2^103
+(define float-max 3.4028234663852886e38)
+;; The exact value of S, a string java-double-parse took as a finite number.
+(define (java-double-exact s0)
+  (let* ((s (pd-normalize s0))
+         (p (java-hex-parts s)))
+    (if p
+        (let ((v (* (cadr p) (expt 2 (caddr p))))) (if (car p) (- v) v))
+        (string->number (string-append "#e" s)))))
+;; D is the midpoint between the floats F (where flsingle put it) and G.
+(define (java-single-tie s d f g)
+  (let ((q (java-double-exact s)) (de (exact d)))
+    (cond ((= q de) f)                       ; a true tie: flsingle rounded to even
+          ((eq? (> q de) (fl> g f)) g)
+          (else f))))
+(define (java-round-single s d)
+  (let ((f (flsingle d)))
+    (cond ((or (fl= f d) (not (flfinite? d))) f)
+          ((flfinite? f)
+           (let ((g (fl- (fl* 2.0 d) f)))
+             (if (fl= (flsingle g) g) (java-single-tie s d f g) f)))
+          ;; past the float range: the one midpoint is between MAX_VALUE and 2^128
+          ((fl= (flabs d) float-max-midpoint)
+           (java-single-tie s d f (if (fl> d 0.0) float-max (fl- float-max))))
+          (else f))))
+;; Float.parseFloat's answer as a flonum of single precision, #f when the string
+;; is not a Java float.
+(define (java-float-parse s)
+  (let ((d (java-double-parse s)))
+    (and d (java-round-single s d))))
 
 (define (jolt-parse-double s)
   (if (not (string? s)) (throw-jvm (quote IllegalArgumentException) (string-append "parse-double requires a string: " (jolt-final-str s)))
