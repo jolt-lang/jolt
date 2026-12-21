@@ -241,4 +241,30 @@
     (gate-check "...and answers the metadata impl"
                 (jolt-final-str (evals "(pr-str (mp-rec))")) ":meta")))
 
+;; A method lookup may reuse the site's slot, but each object supplies its own
+;; closure. A different layout can put the same method in a different slot.
+(evals "(defprotocol SlotOrder (forward [x]) (reverse-order [x]))
+        (defn reify-first [v]
+          (reify SlotOrder (forward [_] v) (reverse-order [_] :first)))
+        (defn reify-second [v]
+          (reify SlotOrder (reverse-order [_] :second) (forward [_] v)))")
+(gate-check "reify dispatch uses each instance's closure at its own layout's slot"
+            (jolt-final-str (evals "(mapv forward [(reify-first 1) (reify-first 2)
+                                                 (reify-second 3) (reify-first 4)])"))
+            "[1 2 3 4]")
+
+;; A name built per call (a reflective invoke) still resolves, and the site's
+;; name memo stops growing at its cap instead of keeping one entry per call.
+(let* ((r (evals "(reify-first 7)"))
+       (memo (cdr (car (jreify-methods r))))
+       (found (let loop ((k 0) (ok #t))
+                (if (fx=? k 200)
+                    ok
+                    (loop (fx+ k 1)
+                          (and ok (procedure? (reify-method-ref r (string-copy "forward")))
+                               (not (reify-method-ref r (string-copy "missing")))))))))
+  (gate-check "a fresh name string per call still finds the method" found #t)
+  (gate-check "the site's name memo stays within its cap"
+              (fx<=? (hashtable-size memo) reify-method-slot-memo-cap) #t))
+
 (gate-summary "pic")

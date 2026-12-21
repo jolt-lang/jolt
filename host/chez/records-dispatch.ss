@@ -13,6 +13,7 @@
 ;; holding a mutable cursor over (seq coll); (.hasNext it)/(.next it) walk it.
 ;; hiccup/compiler's run! loop iterates collections this way.
 (define-record-type jiterator (fields (mutable cur)) (nongenerative jolt-iterator-v1))
+(define (rd-collection-iterator obj) (make-jiterator (jolt-seq obj)))
 ;; (seq an-iterator) / (iterator-seq it): a jiterator wraps the remaining seq in
 ;; cur, so seq just yields it — clojure.test's (iterator-seq (.iterator coll)).
 (register-seq-arm! jiterator? jiterator-cur)
@@ -458,12 +459,18 @@
       (else (dispatch-miss obj method-name rest)))))
 
 ;; java.util.Iterator over a jolt seq.
+(define (rd-iterator-has-next? obj)
+  (not (jolt-nil? (jolt-seq (jiterator-cur obj)))))
+(define (rd-iterator-next obj)
+  (let ((s (jolt-seq (jiterator-cur obj))))
+    (if (jolt-nil? s)
+        (throw-jvm (quote NoSuchElementException) "iterator exhausted")
+        (let ((v (jolt-first s)))
+          (jiterator-cur-set! obj (jolt-rest s))
+          v))))
 (define (rd-iterator-method obj method-name rest)
-  (cond ((string=? method-name "hasNext") (not (jolt-nil? (jolt-seq (jiterator-cur obj)))))
-        ((string=? method-name "next")
-         (let ((s (jolt-seq (jiterator-cur obj))))
-           (if (jolt-nil? s) (throw-jvm (quote NoSuchElementException) "iterator exhausted")
-               (let ((v (jolt-first s))) (jiterator-cur-set! obj (jolt-rest s)) v))))
+  (cond ((string=? method-name "hasNext") (rd-iterator-has-next? obj))
+        ((string=? method-name "next") (rd-iterator-next obj))
         ;; Iterator.forEachRemaining(Consumer): drains what is left
         ((and (string=? method-name "forEachRemaining") (pair? rest))
          (let loop ()
@@ -795,7 +802,7 @@
       ((string? obj) (jolt-string-method method-name obj rest))
       ((jiterator? obj)
        (rd-iterator-method obj method-name rest))
-      ((string=? method-name "iterator") (make-jiterator (jolt-seq obj)))
+      ((string=? method-name "iterator") (rd-collection-iterator obj))
       ;; clojure.lang.Keyword interop: a Keyword carries an interned `sym` field
       ;; (the symbol form, ns + name) plus the Named methods. honeysql/reitit read
       ;; (.sym k) on their :clj branch to recover the symbol without the colon.
@@ -1312,7 +1319,7 @@
     ;; entry iterator. Without this a map's .iterator falls into the map-as-object
     ;; branch and is mis-read as a missing :iterator key (nil). Some libraries
     ;; (e.g. malli's -vmap) iterate a map this way.
-    ((string=? name "iterator") (list (make-jiterator (jolt-seq obj))))
+    ((string=? name "iterator") (list (rd-collection-iterator obj)))
     ;; (.spliterator coll): the host builds it (jutil-coll-views.ss on Chez)
     ((and (string=? name "spliterator") persistent-spliterator-hook) (list (persistent-spliterator-hook obj)))
     ;; (.reduce coll f) is clojure.lang.IReduce's, (.reduce coll f init)
@@ -1638,10 +1645,30 @@
 ;; a string-keyed hashtable per instance, from a {kw fn} map built per instance,
 ;; made (reify …) ~310 ns against the JVM's ~25; core.logic builds one per
 ;; constraint per propagation step. reify-method-ref is the one way in.
+;; A compiled site pairs its string table with a weak memo for the name
+;; objects seen at calls. Hashing the method spelling on every call dominated
+;; dispatch during decoder construction. Cache the slot (including misses),
+;; then read the closure from this instance. Proxies build their own string
+;; table per object and use it directly.
+;; The memo is keyed eq? on the name object, which is the same literal at a
+;; compiled call. A caller that builds the name per call (a reflective invoke)
+;; would add one entry per call, so past a few dozen names the memo stops
+;; growing and those lookups hash the spelling instead.
+(define reify-method-slot-memo-cap 32)
+(define (reify-method-slot-miss slots name)
+  (let ((i (hashtable-ref (car slots) name #f)))
+    (jolt-with-mutex reify-shape-mu
+      (when (fx<? (hashtable-size (cdr slots)) reify-method-slot-memo-cap)
+        (hashtable-set! (cdr slots) name i)))
+    i))
 (define (reify-method-ref obj name)
   (and (jreify? obj)
        (let* ((m (jreify-methods obj))
-              (i (hashtable-ref (car m) name #f)))
+              (slots (car m))
+              (i (if (pair? slots)
+                     (let ((i (hashtable-ref (cdr slots) name 'uncached)))
+                       (if (eq? i 'uncached) (reify-method-slot-miss slots name) i))
+                     (hashtable-ref slots name #f))))
          (and i (vector-ref (cdr m) i)))))
 (define (reify-delegate obj) (and (jreify? obj) (jreify-delegate obj)))
 ;; A reify's declared hasheq / hashCode is its hash, as a deftype's is, ahead of
@@ -1732,13 +1759,14 @@
 (define (reify-shape-layout shape)
   (or (hashtable-ref reify-shape-memo shape #f)
       (let* ((names (seq->list (jolt-nth shape 0)))
-             (slots (make-hashtable string-hash string=?))
+             (named-slots (make-hashtable string-hash string=?))
+             (slots (cons named-slots (make-weak-eq-hashtable)))
              (protos (reify-proto-names (seq->list (jolt-nth shape 1))))
              ;; #(slots protos class-name impls-noted? method-names)
              (layout (vector slots protos (and (fx>? (jolt-count shape) 2) (jolt-nth shape 2)) #f names)))
         (let loop ((ns names) (i 0))
           (unless (null? ns)
-            (hashtable-set! slots (car ns) i)
+            (hashtable-set! named-slots (car ns) i)
             (loop (cdr ns) (fx+ i 1))))
         ;; a site compiled with its class name (the macro's third element) hands
         ;; it to every instance; code compiled before that reports the shared
@@ -1756,8 +1784,8 @@
 ;; It answers the LAYOUT, which the site then hands make-reified-at in place of
 ;; the shape, so building an instance skips the shape memo's lookup.
 (def-var! "jolt.host" "reify-site-shape" (lambda (shape) (reify-shape-layout shape)))
-;; Every reify site's slot table -> its protocols, held as long as an instance
-;; the site built is (each holds the table), whether or not the site's shape
+;; Every reify site's slots -> its protocols, held as long as an instance
+;; the site built is (each holds the slots), whether or not the site's shape
 ;; literal still is: what a protocol redefinition walks
 ;; (forget-reify-protocol!).
 (define reify-site-protos (make-weak-eq-hashtable))
@@ -1765,7 +1793,7 @@
 ;; compiled against the old protocol interface, so its instances -- those built
 ;; before and those it builds after -- no longer implement the protocol
 ;; (protocols.ss forget-protocol-declarations!). Recorded per site, by the
-;; site's slot table, which every instance it builds shares (the car of its
+;; site's slots, which every instance it builds shares (the car of its
 ;; methods); a reify form evaluated again is a new site and implements the new
 ;; protocol. Copy-on-write like the retired descriptors (records.ss): written
 ;; only by a redefinition, #f until the first.

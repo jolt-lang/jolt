@@ -28,6 +28,16 @@
   (let ((got (ev s)))
     (ok (string-append name " => " expect " (got " got ")") (string=? got expect))))
 
+;; Reify sites with the same interfaces still have different generated classes.
+;; Exercise both directions of the call-site cache, across fresh instances.
+(evv "(defn make-a [] (reify Runnable (run [_] nil)))
+      (defn make-b [] (reify Runnable (run [_] nil)))
+      (def atype (class (make-a)))
+      (defn is-a? [v] (instance? atype v))")
+(is "a reify's generated class distinguishes sites with identical interfaces"
+    "[(is-a? (make-b)) (is-a? (make-a)) (is-a? (make-a)) (is-a? (make-b))]"
+    "[false true true false]")
+
 ;; A library check that counts the values it is asked about and claims only
 ;; tables tagged :gate/thing, as jolt.socket's does.
 (evv "(def asked (atom 0))
@@ -78,6 +88,22 @@
 (ask "gate.Thing" (keyword #f "k")) (ask "gate.Thing" (jolt-symbol #f "s"))
 (is "a library check is still asked about a keyword and a symbol" "@asked" "2")
 
+(evv "(def marked (atom (make-a)))
+      (defn marked? [x] (instance? gate.Marked x))
+      (clojure.core/__register-instance-check!
+        (fn [cn v] (when (= cn \"gate.Marked\") (identical? @marked v))))")
+(is "a cached reify class miss still asks a live library check about each instance"
+    "(let [a @marked b (make-a)]
+       [(marked? a) (marked? b) (do (reset! marked b) (marked? a)) (marked? b)])"
+    "[true false false true]")
+
+(let* ((r (evv "(make-a)"))
+       (cls (reify-class-name r))
+       (super "gate.NewSuper"))
+  (ok "the reify class is not yet a subclass" (not (reify-class-isa? r super)))
+  (jch-register-supers! cls (list super))
+  (ok "a graph update invalidates an earlier reify class miss" (reify-class-isa? r super)))
+
 ;; --- answers unchanged -------------------------------------------------------
 (is "misses still miss" "[(miss-long) (miss-map) (miss-file) (miss-object) (miss-bytes) (miss-longs)]"
     "[false false false false false false]")
@@ -123,6 +149,9 @@
           (do ((i 0 (fx+ i 1))) ((fx= i 1000)) (thunk))
           (let ((b (quotient (- (sstats-bytes (statistics)) b0) 1000)))
             (loop (fx+ k 1) (if best (min best b) b)))))))
+(let ((r (evv "(make-a)")))
+  (ok "a warm reify class miss does not allocate"
+      (= 0 (bytes-of (lambda () (reify-class-isa? r "gate.Missing"))))))
 (for-each
   (lambda (name)
     (let* ((f (evv name)) (b (bytes-of (lambda () (jolt-invoke f)))))

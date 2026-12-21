@@ -3327,6 +3327,9 @@
   (fields (mutable cur))
   (nongenerative jolt-iterator-v1))
 
+(define (rd-collection-iterator obj)
+  (make-jiterator (jolt-seq obj)))
+
 (register-seq-arm! jiterator? jiterator-cur)
 
 (define iterator-seq-fills '())
@@ -3801,17 +3804,22 @@
        (lambda (m) (apply m obj rest)))
       (else (dispatch-miss obj method-name rest)))))
 
+(define (rd-iterator-has-next? obj)
+  (not (jolt-nil? (jolt-seq (jiterator-cur obj)))))
+
+(define (rd-iterator-next obj)
+  (let ((s (jolt-seq (jiterator-cur obj))))
+    (if (jolt-nil? s)
+        (throw-jvm 'NoSuchElementException "iterator exhausted")
+        (let ((v (jolt-first s)))
+          (jiterator-cur-set! obj (jolt-rest s))
+          v))))
+
 (define (rd-iterator-method obj method-name rest)
   (cond
     ((string=? method-name "hasNext")
-     (not (jolt-nil? (jolt-seq (jiterator-cur obj)))))
-    ((string=? method-name "next")
-     (let ((s (jolt-seq (jiterator-cur obj))))
-       (if (jolt-nil? s)
-           (throw-jvm 'NoSuchElementException "iterator exhausted")
-           (let ((v (jolt-first s)))
-             (jiterator-cur-set! obj (jolt-rest s))
-             v))))
+     (rd-iterator-has-next? obj))
+    ((string=? method-name "next") (rd-iterator-next obj))
     ((and (string=? method-name "forEachRemaining")
           (pair? rest))
      (let loop ()
@@ -4153,7 +4161,7 @@
       ((string? obj) (jolt-string-method method-name obj rest))
       ((jiterator? obj) (rd-iterator-method obj method-name rest))
       ((string=? method-name "iterator")
-       (make-jiterator (jolt-seq obj)))
+       (rd-collection-iterator obj))
       ((keyword-t? obj) (rd-keyword-method obj method-name rest))
       ((symbol-t? obj) (rd-symbol-method obj method-name rest))
       ((and (or (var-cell? obj) (jolt-builtin-ireference? obj))
@@ -4574,7 +4582,7 @@
     ((and (jolt-map? obj) (string=? name "entrySet"))
      (list (jolt-seq obj)))
     ((string=? name "iterator")
-     (list (make-jiterator (jolt-seq obj))))
+     (list (rd-collection-iterator obj)))
     ((and (string=? name "spliterator")
           persistent-spliterator-hook)
      (list (persistent-spliterator-hook obj)))
@@ -4870,10 +4878,28 @@
 
 (register-code-value! jreify?)
 
+(define reify-method-slot-memo-cap 32)
+
+(define (reify-method-slot-miss slots name)
+  (let ((i (hashtable-ref (car slots) name #f)))
+    (jolt-with-mutex
+      reify-shape-mu
+      (when (fx<?
+              (hashtable-size (cdr slots))
+              reify-method-slot-memo-cap)
+        (hashtable-set! (cdr slots) name i)))
+    i))
+
 (define (reify-method-ref obj name)
   (and (jreify? obj)
        (let* ((m (jreify-methods obj))
-              (i (hashtable-ref (car m) name #f)))
+              (slots (car m))
+              (i (if (pair? slots)
+                     (let ((i (hashtable-ref (cdr slots) name 'uncached)))
+                       (if (eq? i 'uncached)
+                           (reify-method-slot-miss slots name)
+                           i))
+                     (hashtable-ref slots name #f))))
          (and i (vector-ref (cdr m) i)))))
 
 (define (reify-delegate obj)
@@ -4990,14 +5016,15 @@
 (define (reify-shape-layout shape)
   (or (hashtable-ref reify-shape-memo shape #f)
       (let* ((names (seq->list (jolt-nth shape 0)))
-             (slots (make-hashtable string-hash string=?))
+             (named-slots (make-hashtable string-hash string=?))
+             (slots (cons named-slots (make-weak-eq-hashtable)))
              (protos (reify-proto-names (seq->list (jolt-nth shape 1))))
              (layout (vector slots protos
                        (and (fx>? (jolt-count shape) 2) (jolt-nth shape 2))
                        #f names)))
         (let loop ((ns names) (i 0))
           (unless (null? ns)
-            (hashtable-set! slots (car ns) i)
+            (hashtable-set! named-slots (car ns) i)
             (loop (cdr ns) (fx+ i 1))))
         (when (vector-ref layout 2)
           (reify-class-graph-hook (vector-ref layout 2) protos))
