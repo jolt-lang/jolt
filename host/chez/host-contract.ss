@@ -1467,6 +1467,23 @@
              (let ((r (var-cell-root c)))
                (and (procedure? r) (fxlogbit? nargs (procedure-arity-mask r)))))
         #t jolt-nil)))
+;; What a form compiled direct-linked on the runtime spine may rely on in a
+;; call to NS/NM with NARGS args: [token type] when the var's latest
+;; direct-linked def stamped a return type (rt.ss jolt-dl-mark!) and the var
+;; still holds the procedure that def made, linked, not dynamic, and taking that
+;; many args, and not opted out since by .setDynamic or ^:redef meta
+;; (hc-var-opted-out?) -- the call the back end then links to that procedure
+;; (jolt.backend-scheme.dl/call-target). nil anywhere else, a build included: its
+;; whole-program fixpoint types calls itself, and keeps them redefinable.
+(define (hc-dl-mark ctx ns-name nm nargs)
+  (let* ((c (and (hc-form-direct-link) (var-cell-lookup ns-name nm)))
+         (e (and c (jolt-dl-mark-of c)))
+         (r (and e (var-cell-root c))))
+    (if (and e (eq? (vector-ref e 1) r) (procedure? r) (fixnum? nargs)
+             (fxlogbit? nargs (procedure-arity-mask r))
+             (var-linked-symbol c) (not (hc-var-opted-out? c)))
+        (jolt-vector (vector-ref e 0) (vector-ref e 2))
+        jolt-nil)))
 ;; The salt in a def's literal site ids (rt.ss jolt-site-const) and in its
 ;; guarded-inline token (rt.ss jolt-inline-mark!), from the def's analyzed NODE.
 ;; A build emits each def once and caches a namespace's compiled unit on its
@@ -1785,6 +1802,7 @@
   (def-var! "jolt.host" "inference-enabled?" hc-inference-enabled?)
   (def-var! "jolt.host" "var-dynamic?" hc-var-dynamic?)
   (def-var! "jolt.host" "site-const-salt" hc-site-const-salt)
+  (def-var! "jolt.host" "dl-mark" hc-dl-mark)
   (def-var! "jolt.host" "protocol-method-var?" hc-protocol-method-var?)
   (def-var! "jolt.host" "var-linked?" hc-var-linked?)
   (def-var! "jolt.host" "var-root-callable?" hc-var-root-callable?)

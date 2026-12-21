@@ -26,7 +26,7 @@
             [jolt.passes.types.fields :refer [call-writes new-writes literal-field-keys fold-writes]]
             [jolt.passes.types.explain :as explain]
             [jolt.passes.types.program :refer
-             [var-key wp-specializable wp-empty-ptypes wp-find-entry
+             [var-key wp-specializable wp-empty-ptypes wp-find-entry self-env dl-call-mark
               wp-contribute wp-memo-entry wp-pick-seeds]]
             [jolt.passes.types.narrow :refer
              [fold-preds defrec-tag-fn pure-node? if-narrow]]))
@@ -714,20 +714,27 @@
                   (when-not (nilable? rt0) (get rt0 :type))))]
     (when rtype [rtype (nth pm 0) (nth pm 1)])))
 
+;; [type dl-token]: the call's result type, and the token of the def whose
+;; stamped return type gave it, when one did (dl-call-mark). The call then
+;; carries the token (:dl-link), and the back end links it to the procedure that
+;; def made (jolt.backend-scheme.dl/call-target), so no later redefinition, nor
+;; one racing this compile, can hand it a value of another type.
 (defn- call-result-type [c ares maybe-dbl env]
   (let [cn (:cn c)]
     (cond
-      (= cn "range") (mk-vec :num)
+      (= cn "range") [(mk-vec :num) nil]
       (and cn (or (contains? elem-fns cn) (contains? elem-or-nil-fns cn)) (> (:n c) 0))
-      (elem-ret-type cn (mapv ty ares))
+      [(elem-ret-type cn (mapv ty ares)) nil]
       ;; flonum arithmetic yields a flonum — flows :double into a callee
       ;; param (and into the fixpoint's return type) so hintless double
       ;; code unboxes.
-      maybe-dbl :double
+      maybe-dbl [:double nil]
       ;; (+ x), (min x) …: the argument itself (op-registry arg1-identity-ops)
       (and cn (= 1 (:n c)) (contains? op-registry/arg1-identity-ops cn))
-      (ty (nth ares 0))
-      :else (call-ret-type (:fnode c) env))))
+      [(ty (nth ares 0)) nil]
+      :else (let [t (call-ret-type (:fnode c) env)
+                  m (when (= t :any) (dl-call-mark c env))]
+              (if m [(nth m 1) (nth m 0)] [t nil])))))
 
 ;; When dbl-arith? proves :double, wrap non-double operands in coerce
 ;; :double nodes so the numeric pass sees :double and emits fl-ops.
@@ -789,8 +796,9 @@
           base (if pm (ann-ir base :proto (nth pm 0) :method (nth pm 1)) base)
           cn (:cn c)
           maybe-dbl (and cn (contains? dbl-arith-ops cn) (dbl-arith? ares args))
-          rt (call-result-type c ares maybe-dbl env)
+          [rt dl-link] (call-result-type c ares maybe-dbl env)
           base* (if maybe-dbl (assoc-ir base :args (keep-mapped (get base :args) (coerce-dbl-args ares args))) base)
+          base* (if dl-link (ann-ir base* :dl-link dl-link) base*)
           ;; a devirt site whose contagion clone returns :double types its
           ;; return :double per-site — so a caller accumulator add over it
           ;; fires dbl-arith? and lowers to fl+. global pm-rets is untouched;
@@ -1072,7 +1080,8 @@
                (let [ck (str (get node :ns) "/->" (.substring ^String nm 5))
                      shapes (get env :record-shapes)]
                  (if (contains? shapes ck) (assoc env :map->-ctor-key ck) env))
-               env)]
+               env)
+        env' (assoc env' :defining (var-key node))]
     [:any (let [n (assoc-ir node :init (nth (infer (get node :init) tenv env') 1))]
             ;; evaluated metadata is code too (a :test fn): infer it like the init
             (if-let [me (get node :meta-expr)]
@@ -1564,13 +1573,6 @@
 (defn param-num-seeds-for
   "The param-name -> :double seed map for a def's hintless flonum params, or nil."
   [unit k] (get @(:wp-num-seeds unit) k))
-
-;; what the walk of def K's body knows of the fn itself. :self-* is its own arity,
-;; which a nested closure leaves (infer-fn); :own-* is the fn, whose name still
-;; means it in there.
-(defn- self-env [s k]
-  {:self-name (:name s) :self-key k :self-params (:self-params s)
-   :own-name (:own-name s) :own-key k})
 
 ;; type one node: a specializable def `s` under its param seeds, anything else
 ;; only to harvest its call sites and escapes. A def's evaluated metadata (a :test

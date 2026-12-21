@@ -64,6 +64,7 @@ delete-file!
 delete-tree!
 directory?
 dispatch-macros
+dl-mark
 embed-plan
 embedded-resource-names
 embedded-resource?
