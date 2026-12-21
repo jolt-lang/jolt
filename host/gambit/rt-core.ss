@@ -714,6 +714,12 @@
         (jolt-with-mutex site-const-mu
           (or (hashtable-ref site-const-tbl id #f)
               (begin (hashtable-set! site-const-tbl id v) v))))))
+;; Direct-linked return-type stamps (chez rt.ss jolt-dl-mark!, jolt-dl-mark-of).
+;; Gambit records none: host-contract.ss's hc-dl-mark then types no call by a
+;; stamp, so no call is linked through jolt-dl-root, and a def the back end
+;; stamped anyway still loads.
+(define (jolt-dl-mark! c token type) c)
+(define (jolt-dl-mark-of c) #f)
 (define var-linked-tbl (make-eq-hashtable))
 (define var-linked-mu (make-mutex))      ; ns.ss's remove-ns sweep takes it
 ;; the root-write hook host-contract.ss installs (chez rt.ss var-root-write-hook)
