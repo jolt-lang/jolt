@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Return types for direct-linked code compiled at runtime (#2401).** A form compiled
+  under `(binding [*compiler-options* {:direct-linking true}] ...)` now knows the
+  return type an earlier direct-linked fn's body proves, so `(* 2.0 (area r))`
+  multiplies unboxed. A call typed this way stays on the fn it was compiled
+  against, as a JVM direct-linked caller that has run does: a later `defn`,
+  `with-redefs` or `alter-var-root` of the callee reaches only callers compiled
+  after it. `^:redef` and `^:dynamic` vars are excluded. A namespace loaded from
+  the cache records the types again.
 - **`:inline` var metadata expands direct calls, as the JVM compiler does.**
   `definline` stores it, `:inline-arities` gates it, and `apply` or a value
   reference still calls the fn (#2391).

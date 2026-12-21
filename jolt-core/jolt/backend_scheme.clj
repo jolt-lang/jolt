@@ -44,6 +44,7 @@
                      plain-call record-ctor-shape site-literal site-restore
                      sited-tail-call stdlib-var? struct-field-index kw-site-head]]
             [jolt.backend-scheme.literals :as literals :refer [emit-const]]
+            [jolt.backend-scheme.dl :as dl]
             [jolt.backend-scheme.once :refer [once-clear-stmts with-once-clears]]
             [jolt.backend-scheme.fnsrc :as fnsrc
              :refer [*fnsrc-counter* *fnsrc-def* *fnsrc-def-init?* *fnsrc-ns*
@@ -767,7 +768,7 @@
            (direct-link-callable? (:ns fnode) (:name fnode) (count args)))
       (let [binding-nm (dl-name (:ns fnode) (:name fnode))]
         (or (defn-linked-self-call c binding-nm args)
-            (order-args (fn [as] (emit-call tail? binding-nm as tl ich)))))
+            (order-args (fn [as] (emit-call tail? (dl/call-target (:ns fnode) (:name fnode) (count args) binding-nm) as tl ich)))))
       :else
       ;; closed-world direct call to a seed var, or record ctor with matching
       ;; arity (make-jrecN), else late-bound dispatch via jolt-invoke.
@@ -1788,11 +1789,13 @@
       ;; separate closed-world freeze: a body spliced into a call site by the
       ;; inline pass still predates the write, and ^:dynamic/^:redef opt out of
       ;; direct-linking altogether.
-      (str "(begin" freg " (define " b " " init ") (def-var-linked! "
-           (chez-str-lit ns) " " (chez-str-lit nm) " '" b " " b
-           " (lambda (v) (set! " b " v)) "
-           (if (jmeta-nonempty? (:meta node)) (emit-def-meta node) "#f") ")"
-           (or reg "") (or vreg "") creg ")")
+      (let [linked (str "(def-var-linked! "
+                        (chez-str-lit ns) " " (chez-str-lit nm) " '" b " " b
+                        " (lambda (v) (set! " b " v)) "
+                        (if (jmeta-nonempty? (:meta node)) (emit-def-meta node) "#f") ")")
+            linked (dl/stamp-def node linked)]
+        (str "(begin" freg " (define " b " " init ") " linked
+             (or reg "") (or vreg "") creg ")"))
       (emit-unlinked-def node init creg freg))))
 
 ;; FNSRC-DEF names the enclosing top-level def for a node that does not carry the

@@ -196,6 +196,8 @@
                   ;; guarded inlining (#1713): the def's stamp and the guard's
                   ;; load-time root read
                   "jolt-inline-mark!" "jolt-inline-root"
+                  ;; runtime direct linking: the def's stamp and a call's link
+                  "jolt-dl-mark!" "jolt-dl-root"
                   ;; --- bare heads emitted at sites the registry doesn't cover ---
                   ;; INVARIANT: any new bare Scheme head an emit* clause outputs
                   ;; (a head a user local could shadow) MUST be added here. Literal
