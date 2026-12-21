@@ -129,10 +129,27 @@
         ((and (jreify? val) (not (jreify-delegate val)))
          (or (reify-declares-class? (jreify-protos val) tname) (reify-class-isa? val tname)))
         (else #f)))
-;; a reify form's or proxy's generated class and what the class graph puts above
-;; it (a proxy is an IProxy, and is its abstract superclass)
+;; A reify's generated class and its ancestors. Keep both yes and no answers
+;; per class name and graph epoch: a failed test can still reach live instance
+;; checks, which must run for each value, but the ancestry walk is shared.
+(define reify-class-isa-memo (make-weak-eq-hashtable))
 (define (reify-class-isa? val tname)
-  (let ((c (reify-class-name val))) (and c (jch-isa? c tname) #t)))
+  (let ((c (reify-class-name val)))
+    (and c
+         (let* ((epoch jch-graph-epoch)
+                (inner (hashtable-ref reify-class-isa-memo c #f))
+                (entry (and inner (hashtable-ref inner tname #f))))
+           (if (and entry (fx= (car entry) epoch))
+               (cdr entry)
+               (let ((answer (jch-isa? c tname)))
+                 (jolt-with-mutex jch-cache-mutex
+                   (when (fx= epoch jch-graph-epoch)
+                     (let ((t (or (hashtable-ref reify-class-isa-memo c #f)
+                                  (let ((t (make-weak-eq-hashtable)))
+                                    (hashtable-set! reify-class-isa-memo c t)
+                                    t))))
+                       (hashtable-set! t tname (cons epoch answer)))))
+                 answer))))))
 
 (define (instance-check-base type-sym val)
   ;; every arm passed on a type arg that is no class name: a var whose deftype
@@ -189,7 +206,8 @@
 ;; (host-class.ss class-arm-reject-fast-type!). The kinds, and the key each is
 ;; memoized under:
 ;;   - a record: its descriptor (a redefinition is a new descriptor)
-;;   - a plain reify: its interned protocol list (make-reified-delegating)
+;;   - a plain reify: its site's method layout, shared by every instance of
+;;     the site. Different generated classes can declare the same protocol list.
 ;;   - a scalar, collection or seq: its class name — the fast path's own string
 ;;     constant for that class, so one object per class
 ;;   - a reference or deferred value (atom, var, ref, volatile, delay, promise,
@@ -205,11 +223,10 @@
 ;; registration can only understamp.
 (define (instance-kind-key val)
   (cond ((jrec? val) (jrec-desc val))
-        ;; a reify whose site lost a protocol answers apart from the sites that
-        ;; share its protocol list, so it is not memoized under that list
+        ;; Protocol retirement has its own verdict path (retired-own-class?).
         ((jreify? val) (and (not (jreify-delegate val))
                             (or (not (unbox reify-retired-box)) (null? (reify-retired-protos val)))
-                            (jreify-protos val)))
+                            (car (jreify-methods val))))
         ((class-fast-name val))
         ((ref-kind-key val))
         (else (instance-kind-extra-key val))))

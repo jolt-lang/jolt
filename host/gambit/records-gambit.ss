@@ -4878,10 +4878,23 @@
 
 (register-code-value! jreify?)
 
+(define (reify-method-slot-miss slots name)
+  (let ((i (hashtable-ref (car slots) name #f)))
+    (jolt-with-mutex
+      reify-shape-mu
+      (hashtable-set! (cdr slots) name i))
+    i))
+
 (define (reify-method-ref obj name)
   (and (jreify? obj)
        (let* ((m (jreify-methods obj))
-              (i (hashtable-ref (car m) name #f)))
+              (slots (car m))
+              (i (if (pair? slots)
+                     (let ((i (hashtable-ref (cdr slots) name 'uncached)))
+                       (if (eq? i 'uncached)
+                           (reify-method-slot-miss slots name)
+                           i))
+                     (hashtable-ref slots name #f))))
          (and i (vector-ref (cdr m) i)))))
 
 (define (reify-delegate obj)
@@ -4998,14 +5011,15 @@
 (define (reify-shape-layout shape)
   (or (hashtable-ref reify-shape-memo shape #f)
       (let* ((names (seq->list (jolt-nth shape 0)))
-             (slots (make-hashtable string-hash string=?))
+             (named-slots (make-hashtable string-hash string=?))
+             (slots (cons named-slots (make-weak-eq-hashtable)))
              (protos (reify-proto-names (seq->list (jolt-nth shape 1))))
              (layout (vector slots protos
                        (and (fx>? (jolt-count shape) 2) (jolt-nth shape 2))
                        #f names)))
         (let loop ((ns names) (i 0))
           (unless (null? ns)
-            (hashtable-set! slots (car ns) i)
+            (hashtable-set! named-slots (car ns) i)
             (loop (cdr ns) (fx+ i 1))))
         (when (vector-ref layout 2)
           (reify-class-graph-hook (vector-ref layout 2) protos))

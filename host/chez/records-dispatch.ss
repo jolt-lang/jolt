@@ -1645,10 +1645,24 @@
 ;; a string-keyed hashtable per instance, from a {kw fn} map built per instance,
 ;; made (reify …) ~310 ns against the JVM's ~25; core.logic builds one per
 ;; constraint per propagation step. reify-method-ref is the one way in.
+;; A compiled site pairs its string table with a weak memo for the name
+;; objects seen at calls. Hashing the method spelling on every call dominated
+;; dispatch during decoder construction. Cache the slot (including misses),
+;; then read the closure from this instance. Proxies build their own string
+;; table per object and use it directly.
+(define (reify-method-slot-miss slots name)
+  (let ((i (hashtable-ref (car slots) name #f)))
+    (jolt-with-mutex reify-shape-mu
+      (hashtable-set! (cdr slots) name i))
+    i))
 (define (reify-method-ref obj name)
   (and (jreify? obj)
        (let* ((m (jreify-methods obj))
-              (i (hashtable-ref (car m) name #f)))
+              (slots (car m))
+              (i (if (pair? slots)
+                     (let ((i (hashtable-ref (cdr slots) name 'uncached)))
+                       (if (eq? i 'uncached) (reify-method-slot-miss slots name) i))
+                     (hashtable-ref slots name #f))))
          (and i (vector-ref (cdr m) i)))))
 (define (reify-delegate obj) (and (jreify? obj) (jreify-delegate obj)))
 ;; A reify's declared hasheq / hashCode is its hash, as a deftype's is, ahead of
@@ -1739,13 +1753,14 @@
 (define (reify-shape-layout shape)
   (or (hashtable-ref reify-shape-memo shape #f)
       (let* ((names (seq->list (jolt-nth shape 0)))
-             (slots (make-hashtable string-hash string=?))
+             (named-slots (make-hashtable string-hash string=?))
+             (slots (cons named-slots (make-weak-eq-hashtable)))
              (protos (reify-proto-names (seq->list (jolt-nth shape 1))))
              ;; #(slots protos class-name impls-noted? method-names)
              (layout (vector slots protos (and (fx>? (jolt-count shape) 2) (jolt-nth shape 2)) #f names)))
         (let loop ((ns names) (i 0))
           (unless (null? ns)
-            (hashtable-set! slots (car ns) i)
+            (hashtable-set! named-slots (car ns) i)
             (loop (cdr ns) (fx+ i 1))))
         ;; a site compiled with its class name (the macro's third element) hands
         ;; it to every instance; code compiled before that reports the shared
@@ -1763,8 +1778,8 @@
 ;; It answers the LAYOUT, which the site then hands make-reified-at in place of
 ;; the shape, so building an instance skips the shape memo's lookup.
 (def-var! "jolt.host" "reify-site-shape" (lambda (shape) (reify-shape-layout shape)))
-;; Every reify site's slot table -> its protocols, held as long as an instance
-;; the site built is (each holds the table), whether or not the site's shape
+;; Every reify site's slots -> its protocols, held as long as an instance
+;; the site built is (each holds the slots), whether or not the site's shape
 ;; literal still is: what a protocol redefinition walks
 ;; (forget-reify-protocol!).
 (define reify-site-protos (make-weak-eq-hashtable))
@@ -1772,7 +1787,7 @@
 ;; compiled against the old protocol interface, so its instances -- those built
 ;; before and those it builds after -- no longer implement the protocol
 ;; (protocols.ss forget-protocol-declarations!). Recorded per site, by the
-;; site's slot table, which every instance it builds shares (the car of its
+;; site's slots, which every instance it builds shares (the car of its
 ;; methods); a reify form evaluated again is a new site and implements the new
 ;; protocol. Copy-on-write like the retired descriptors (records.ss): written
 ;; only by a redefinition, #f until the first.
