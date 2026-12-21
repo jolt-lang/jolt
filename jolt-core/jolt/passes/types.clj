@@ -173,8 +173,8 @@
 ;; lookup on the result of (rand-nth coll-of-structs) etc. types as the element.
 ;; nth and rand-nth raise when there is no such element, unless nth was given
 ;; what to answer instead; the rest answer nil, as for an empty vector.
-(def ^:private elem-fns #{"rand-nth" "nth"})
-(def ^:private elem-or-nil-fns #{"first" "peek" "last" "fnext" "second"})
+(def ^:private elem-fns op-registry/elem-fns)
+(def ^:private elem-or-nil-fns op-registry/elem-or-nil-fns)
 (defn- elem-ret-type [cn argtys]
   (let [coll-t (nth argtys 0)]
     (cond
@@ -356,9 +356,7 @@
 ;; param of the fn receives an element. reduce is
 ;; handled separately (its arity changes the coll position, and its closure
 ;; also takes an accumulator).
-(def ^:private hof-table
-  {"map" {:epos 0} "mapv" {:epos 0} "filter" {:epos 0} "filterv" {:epos 0}
-   "keep" {:epos 0} "remove" {:epos 0} "run!" {:epos 0} "mapcat" {:epos 0}})
+(def ^:private hof-table op-registry/hof-table)
 
 (defn- infer-fn-seeded
   "Infer a fn-literal passed to a HOF, seeding the given params to element/accum
