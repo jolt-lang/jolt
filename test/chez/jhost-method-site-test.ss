@@ -58,12 +58,6 @@
 (register-host-methods! "abq" (list (cons "isEmpty" (lambda (self) 'replaced))))
 (ok "a re-registered method answers at a filled site"
     (eq? 'replaced (jolt-host-site-call0 s-redef lbq "isEmpty")))
-(define s-arm (jolt-host-site-make))
-(jolt-host-site-call0 s-arm lbq "size")
-(register-method-arm! 3 (lambda (obj name rest)
-                          (if (and (eq? obj lbq) (string=? name "size")) 'from-arm 'pass)))
-(ok "an arm registered ahead of host-type answers at a filled site"
-    (eq? 'from-arm (jolt-host-site-call0 s-arm lbq "size")))
 
 (printf "\n== a hit allocates nothing ==\n")
 (define fresh (make-abq* "lbq" lbq-unbounded-capacity))
@@ -78,7 +72,7 @@
 (printf "bytes per cached (.size q): ~a\n" size-bytes)
 (ok "a cached 0-arg call allocates nothing beyond the method" (= size-bytes 0))
 
-(printf "\n== persistent map valAt ==\n")
+(printf "\n== persistent collection methods ==\n")
 (define s-val (jolt-host-site-make))
 (define k (keyword #f "k"))
 (define m (jolt-hash-map k 42 jolt-nil #f "nil" jolt-nil))
@@ -95,13 +89,69 @@
 (ok "a different one-argument map method still dispatches"
     (eq? #t (jolt-host-site-call1 (jolt-host-site-make) m "containsKey" k)))
 (define s-default (jolt-host-site-make))
-(ok "the default arity stays on ordinary dispatch"
+(ok "valAt with a default fills the site and distinguishes missing keys"
     (and (= 8 (jolt-host-site-call2 s-default m "valAt" "missing" 8))
          (jolt-nil? (jolt-host-site-call2 s-default m "valAt" "nil" 8))
-         (not (unbox s-default))))
+         (unbox s-default)))
+(define s-assoc (jolt-host-site-make))
+(ok "assoc fills the site and updates the requested map"
+    (and (= 9 (jolt-get (jolt-host-site-call2 s-assoc m "assoc" k 9) k))
+         (= 5 (jolt-get (jolt-host-site-call2 s-assoc m "assoc" k 5) k))
+         (= 42 (jolt-get m k))
+         (unbox s-assoc)))
+(define s-cons (jolt-host-site-make))
+(define v (jolt-vector jolt-nil #f))
+(ok "cons fills the site and appends to the vector"
+    (and (jolt= (jolt-host-site-call1 s-cons v "cons" 9) (jolt-vector jolt-nil #f 9))
+         (jolt= (jolt-host-site-call1 s-cons v "cons" 5) (jolt-vector jolt-nil #f 5))
+         (unbox s-cons)))
+(ok "cons at the same site still prepends to a list"
+    (jolt= (jolt-host-site-call1 s-cons (jolt-list 1) "cons" 2) (jolt-list 2 1)))
+(define s-iter (jolt-host-site-make))
+(define s-has (jolt-host-site-make))
+(define s-next (jolt-host-site-make))
+(define it (jolt-host-site-call0 s-iter v "iterator"))
+(define (has-next obj) (jolt-host-site-call0 s-has obj "hasNext"))
+(define (next-value obj) (jolt-host-site-call0 s-next obj "next"))
+(ok "the vector iterator fills the site and starts at the first element"
+    (let* ((available (has-next it)) (value (next-value it)))
+      (and available (jolt-nil? value) (unbox s-iter) (unbox s-has) (unbox s-next))))
+(ok "cached calls see the current cursor and preserve false"
+    (and (has-next it) (eq? #f (next-value it)) (eq? #f (has-next it))))
+(ok "next on an exhausted iterator keeps the dispatcher's exception"
+    (let ((msg (failure (lambda () (next-value it)))))
+      (and msg (equal? msg (failure (lambda () (record-method-dispatch it "next" jolt-nil)))))))
+(ok "a second vector iterator has an independent cursor"
+    (let ((other (jolt-host-site-call0 s-iter v "iterator")))
+      (and (has-next other) (jolt-nil? (next-value other)) (eq? #f (has-next it)))))
 (define val-bytes (bytes-per (lambda () (lookup m k))))
 (printf "bytes per cached (.valAt m k): ~a\n" val-bytes)
 (ok "a cached keyword lookup allocates nothing" (= val-bytes 0))
+
+(printf "\n== earlier dispatch arms keep precedence ==\n")
+(define original-method-arms method-dispatch-arms)
+(define s-arm (jolt-host-site-make))
+(jolt-host-site-call0 s-arm lbq "size")
+(register-method-arm! 3
+  (lambda (obj name rest)
+    (cond ((and (eq? obj lbq) (string=? name "size")) 'from-arm)
+          ((and (pvec? obj) (string=? name "cons") (eqv? (jolt-nth rest 0 #f) 5)) 'from-arm)
+          (else 'pass))))
+(ok "an arm registered ahead of host-type answers at a filled site"
+    (eq? 'from-arm (jolt-host-site-call0 s-arm lbq "size")))
+(ok "ordinary dispatch lets the earlier arm answer vector cons"
+    (eq? 'from-arm (record-method-dispatch v "cons" (jolt-vector 5))))
+(ok "the new arm answers at a previously filled vector site"
+    (eq? 'from-arm (jolt-host-site-call1 s-cons v "cons" 5)))
+(define s-cons-cold (jolt-host-site-make))
+(ok "the new arm answers at a cold vector site"
+    (eq? 'from-arm (jolt-host-site-call1 s-cons-cold v "cons" 5)))
+(ok "the arm can pass on another argument of the same type"
+    (jolt= (jolt-host-site-call1 s-cons-cold v "cons" 9) (jolt-vector jolt-nil #f 9)))
+(ok "a passed call does not bypass the arm on subsequent calls"
+    (eq? 'from-arm (jolt-host-site-call1 s-cons-cold v "cons" 5)))
+(set! method-dispatch-arms original-method-arms)
+
 ;; through the var, as a program reaches it: class-extensions.ss loads on first
 ;; use (lazy-shims.ss), so its own definitions are not there before this
 ((var-deref "jolt.host" "extend-class!") (jolt-class-name m)

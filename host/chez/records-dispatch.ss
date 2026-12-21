@@ -13,6 +13,7 @@
 ;; holding a mutable cursor over (seq coll); (.hasNext it)/(.next it) walk it.
 ;; hiccup/compiler's run! loop iterates collections this way.
 (define-record-type jiterator (fields (mutable cur)) (nongenerative jolt-iterator-v1))
+(define (rd-collection-iterator obj) (make-jiterator (jolt-seq obj)))
 ;; (seq an-iterator) / (iterator-seq it): a jiterator wraps the remaining seq in
 ;; cur, so seq just yields it — clojure.test's (iterator-seq (.iterator coll)).
 (register-seq-arm! jiterator? jiterator-cur)
@@ -458,12 +459,18 @@
       (else (dispatch-miss obj method-name rest)))))
 
 ;; java.util.Iterator over a jolt seq.
+(define (rd-iterator-has-next? obj)
+  (not (jolt-nil? (jolt-seq (jiterator-cur obj)))))
+(define (rd-iterator-next obj)
+  (let ((s (jolt-seq (jiterator-cur obj))))
+    (if (jolt-nil? s)
+        (throw-jvm (quote NoSuchElementException) "iterator exhausted")
+        (let ((v (jolt-first s)))
+          (jiterator-cur-set! obj (jolt-rest s))
+          v))))
 (define (rd-iterator-method obj method-name rest)
-  (cond ((string=? method-name "hasNext") (not (jolt-nil? (jolt-seq (jiterator-cur obj)))))
-        ((string=? method-name "next")
-         (let ((s (jolt-seq (jiterator-cur obj))))
-           (if (jolt-nil? s) (throw-jvm (quote NoSuchElementException) "iterator exhausted")
-               (let ((v (jolt-first s))) (jiterator-cur-set! obj (jolt-rest s)) v))))
+  (cond ((string=? method-name "hasNext") (rd-iterator-has-next? obj))
+        ((string=? method-name "next") (rd-iterator-next obj))
         ;; Iterator.forEachRemaining(Consumer): drains what is left
         ((and (string=? method-name "forEachRemaining") (pair? rest))
          (let loop ()
@@ -795,7 +802,7 @@
       ((string? obj) (jolt-string-method method-name obj rest))
       ((jiterator? obj)
        (rd-iterator-method obj method-name rest))
-      ((string=? method-name "iterator") (make-jiterator (jolt-seq obj)))
+      ((string=? method-name "iterator") (rd-collection-iterator obj))
       ;; clojure.lang.Keyword interop: a Keyword carries an interned `sym` field
       ;; (the symbol form, ns + name) plus the Named methods. honeysql/reitit read
       ;; (.sym k) on their :clj branch to recover the symbol without the colon.
@@ -1312,7 +1319,7 @@
     ;; entry iterator. Without this a map's .iterator falls into the map-as-object
     ;; branch and is mis-read as a missing :iterator key (nil). Some libraries
     ;; (e.g. malli's -vmap) iterate a map this way.
-    ((string=? name "iterator") (list (make-jiterator (jolt-seq obj))))
+    ((string=? name "iterator") (list (rd-collection-iterator obj)))
     ;; (.spliterator coll): the host builds it (jutil-coll-views.ss on Chez)
     ((and (string=? name "spliterator") persistent-spliterator-hook) (list (persistent-spliterator-hook obj)))
     ;; (.reduce coll f) is clojure.lang.IReduce's, (.reduce coll f init)

@@ -3327,6 +3327,9 @@
   (fields (mutable cur))
   (nongenerative jolt-iterator-v1))
 
+(define (rd-collection-iterator obj)
+  (make-jiterator (jolt-seq obj)))
+
 (register-seq-arm! jiterator? jiterator-cur)
 
 (define iterator-seq-fills '())
@@ -3801,17 +3804,22 @@
        (lambda (m) (apply m obj rest)))
       (else (dispatch-miss obj method-name rest)))))
 
+(define (rd-iterator-has-next? obj)
+  (not (jolt-nil? (jolt-seq (jiterator-cur obj)))))
+
+(define (rd-iterator-next obj)
+  (let ((s (jolt-seq (jiterator-cur obj))))
+    (if (jolt-nil? s)
+        (throw-jvm 'NoSuchElementException "iterator exhausted")
+        (let ((v (jolt-first s)))
+          (jiterator-cur-set! obj (jolt-rest s))
+          v))))
+
 (define (rd-iterator-method obj method-name rest)
   (cond
     ((string=? method-name "hasNext")
-     (not (jolt-nil? (jolt-seq (jiterator-cur obj)))))
-    ((string=? method-name "next")
-     (let ((s (jolt-seq (jiterator-cur obj))))
-       (if (jolt-nil? s)
-           (throw-jvm 'NoSuchElementException "iterator exhausted")
-           (let ((v (jolt-first s)))
-             (jiterator-cur-set! obj (jolt-rest s))
-             v))))
+     (rd-iterator-has-next? obj))
+    ((string=? method-name "next") (rd-iterator-next obj))
     ((and (string=? method-name "forEachRemaining")
           (pair? rest))
      (let loop ()
@@ -4153,7 +4161,7 @@
       ((string? obj) (jolt-string-method method-name obj rest))
       ((jiterator? obj) (rd-iterator-method obj method-name rest))
       ((string=? method-name "iterator")
-       (make-jiterator (jolt-seq obj)))
+       (rd-collection-iterator obj))
       ((keyword-t? obj) (rd-keyword-method obj method-name rest))
       ((symbol-t? obj) (rd-symbol-method obj method-name rest))
       ((and (or (var-cell? obj) (jolt-builtin-ireference? obj))
@@ -4574,7 +4582,7 @@
     ((and (jolt-map? obj) (string=? name "entrySet"))
      (list (jolt-seq obj)))
     ((string=? name "iterator")
-     (list (make-jiterator (jolt-seq obj))))
+     (list (rd-collection-iterator obj)))
     ((and (string=? name "spliterator")
           persistent-spliterator-hook)
      (list (persistent-spliterator-hook obj)))

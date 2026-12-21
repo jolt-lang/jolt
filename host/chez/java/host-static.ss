@@ -1828,11 +1828,12 @@
 ;; a Matcher) can register a resolver, (name nargs) -> a procedure taking the
 ;; receiver and the arguments, or #f; the site then keeps the procedure for the
 ;; receiver's record type, #(rtd proc arms 0), hit on the same type and arm list.
-;; A resolver claims only names no arm ahead of its own answers. Without it a
-;; Matcher's .group walked the arms and the regex arm's string=? chain on every
-;; call (~175 ns, against the JVM's ~4) -- tools.reader reads a number's parts
-;; with six of them.
+;; A resolver claims only names no earlier built-in arm answers. An arm
+;; registered after boot may claim a call based on the receiver or arguments, so
+;; only the arm list from the end of runtime boot permits a resolver. An arm
+;; registration also invalidates any existing hit by replacing that list.
 (define record-method-resolvers '())   ; ((rtd . resolver) ...)
+(define record-method-resolver-arms #f) ; initialized by rt.ss after loading built-in arms
 (define (register-record-method-resolver! rtd resolver)
   (set! record-method-resolvers (cons (cons rtd resolver) record-method-resolvers)))
 (define-syntax rec-site-hit
@@ -1845,7 +1846,7 @@
             (vector-ref c 1))))))
 (define (rec-site-miss site obj name argl)
   (let* ((arms method-dispatch-arms)
-         (r (and (not (fx=? (caar arms) arm-priority-user-override))
+         (r (and (eq? arms record-method-resolver-arms)
                  (assq (record-rtd obj) record-method-resolvers)))
          (f (and r ((cdr r) name (length argl)))))
     (if (procedure? f)
@@ -1914,11 +1915,26 @@
     (cond ((string=? name "matcher") (and (fx=? n 1) jolt-re-matcher))
           ((string=? name "pattern") (and (fx=? n 0) regex-t-source))
           (else #f))))
-;; For a pmap, dot-coll-method answers (.valAt m k) with (jolt-get m k).
-;; Cache that procedure so repeated lookups skip the argument vector and arm walk.
+;; Cache the fixed-arity collection operations used by JVM-style transform
+;; loops. These are the same operations dot-coll-method and rd-iterator-method
+;; call. A different receiver (including a custom iterator or collection) is
+;; resolved separately by the site's record-type guard.
 (register-record-method-resolver! (record-type-descriptor pmap)
   (lambda (name n)
-    (and (fx=? n 1) (string=? name "valAt") jolt-get)))
+    (cond ((string=? name "valAt") (and (or (fx=? n 1) (fx=? n 2)) jolt-get))
+          ((string=? name "assoc") (and (fx=? n 2) jolt-assoc3))
+          (else #f))))
+(register-record-method-resolver! (record-type-descriptor pvec)
+  (lambda (name n)
+    (cond ((string=? name "iterator") (and (fx=? n 0) rd-collection-iterator))
+          ((string=? name "cons") (and (fx=? n 1) jolt-conj2))
+          (else #f))))
+(register-record-method-resolver! (record-type-descriptor jiterator)
+  (lambda (name n)
+    (and (fx=? n 0)
+         (cond ((string=? name "hasNext") rd-iterator-has-next?)
+               ((string=? name "next") rd-iterator-next)
+               (else #f)))))
 ;; Keyword and Symbol compareTo, which comparators written for the JVM call
 ;; under a ^Comparable hint: the site keeps rd-own-kind-compare instead of
 ;; walking every arm to record-method-dispatch-base on each call. No arm ahead of
