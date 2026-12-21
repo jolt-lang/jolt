@@ -117,4 +117,26 @@
 (gate-check "a self-call by the literal's own name keeps a type it agrees with"
             (double-seeded? "(def f (fn g [x n] (if (= n 0) (* x 2.0) (g (* x 2.0) (- n 1)))))") #t)
 
+;; A field round re-walks what reads a field whose type it changed. Round 0 reads
+;; Sq's untagged :w as :any; the ctor joins prove it :double for round 1, which
+;; types area's return :double, and that reaches use-area's param. The fixpoint
+;; keeps each node's walks across rounds, matched on the field types each walk
+;; read (wp-entry-matches?): if those reads were not part of the match, area's
+;; round-0 walk would stand in for round 1 and use-area would get no seed.
+(for-each (lambda (n) (declare-var! "user" n)) (list "->Sq" "mk-sq" "area" "use-area"))
+(set-record-shapes! U
+  (jolt-hash-map "user/->Sq"
+                 (jolt-hash-map (keyword #f "fields") (jolt-vector (keyword #f "w"))
+                                (keyword #f "tags")   (jolt-vector jolt-nil)
+                                (keyword #f "type")   "user.Sq"
+                                (keyword #f "record") #t)))
+(wp-infer! U (jolt-vector (anode "(def mk-sq (fn [] (->Sq 3.0)))")
+                          (anode "(def area (fn [s] (* (:w s) 2.0)))")
+                          (anode "(def use-area (fn [x] (+ x 1.0)))")
+                          (anode "(def run-sq (fn [] (use-area (area (mk-sq)))))")))
+(gate-check "a field type proven in a later round reaches a caller's param"
+            (gate-sub? (pr-str ((var-deref "jolt.passes.types" "param-num-seeds-for") U "user/use-area"))
+                       ":double")
+            #t)
+
 (gate-summary "wp")

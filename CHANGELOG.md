@@ -35,6 +35,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Whole-program inference re-walks a third as many nodes.** The fixpoint
+  keeps each node's walks, and what each one read, across its priming and main
+  phases and its field rounds, where it used to start every phase over. A
+  replay now stops at the nodes whose inputs changed: a self call, or a field
+  type the round changed. On jolt-lsp that's 7.7k walks instead of 23.4k, and
+  the fixpoint drops from 8.4s to 4.4s; the emitted code is byte-identical
+  (#2401).
+
 - **Compile on first load ([#2313](https://github.com/jolt-lang/jolt/issues/2313)).**
   `jolt run`, the REPL, nREPL and watch compile each form before running it.
   The first cacheable require publishes its compiled namespace before exit.

@@ -21,6 +21,11 @@
 ;; reads it; unbound (nil) it reads no inferred types, so a missed binding site
 ;; only widens a field to :any (a perf, not a correctness, effect).
 (def ^:dynamic *field-type-box* nil)
+;; When bound to an atom, every inferred field type a read takes from the box is
+;; recorded in it, {[ctor-key field-kw] type-or-nil}: the whole-program fixpoint
+;; keeps a walk's result across field rounds only while those reads still answer
+;; the same (jolt.passes.types.program wp-entry-matches?).
+(def ^:dynamic *field-type-reads* nil)
 
 ;; simple record name from a ctor-key "ns/->Name".
 (defn- ctor-simple-name [ctor-key]
@@ -73,6 +78,8 @@
                   (if e (record-type-from-entry e tag depth shapes) :any))
     :else (let [box *field-type-box*
                 inf (when box (get-in @box [ctor-key field-kw]))]
+            (when-let [rd (when box *field-type-reads*)]
+              (swap! rd assoc [ctor-key field-kw] inf))
             (if inf inf :any))))
 ;;
 ;; A deftype's entry (no :record) types its value by tag alone: :type still

@@ -105,12 +105,26 @@
 (defn- wp-call-keys [calls]
   (reduce (fn [s c] (conj s (nth c 0))) (sorted-set) calls))
 
-(defn wp-skippable?
-  "Whether a node whose last walk recorded `old` can skip this pass: its seeds and
-  every return type its walk read are unchanged since."
-  [old seeds rets]
-  (and (not wp-memo-off?) old (= seeds (:seeds old))
-       (every? (fn [d] (= (get rets d) (get (:vals old) d))) (:deps old))))
+(defn wp-entry-matches?
+  "Whether the walk entry E (wp-memo-entry) stands for a walk of its node under
+  the current inputs: the node's param SEEDS, the return types RETS, the lean
+  field types FTYPES and whether self-recursive calls are collected (SELF-REC?).
+  It does when every one of them that walk read is unchanged: its seeds, the
+  return type of each key it calls, each field type it took from the box, and
+  the flag, if any self call or recur consulted it."
+  [e seeds rets ftypes self-rec?]
+  (and (not wp-memo-off?) (= seeds (:seeds e))
+       (or (not (:self-sensitive? e)) (= self-rec? (:self-rec? e)))
+       (every? (fn [d] (= (get rets d) (get (:vals e) d))) (:deps e))
+       (every? (fn [[fk v]] (= v (get-in ftypes fk))) (:fields e))))
+
+(defn wp-find-entry
+  "The entry in HIST, a node's walks newest first, that stands for a walk under
+  the current inputs (wp-entry-matches?), or nil. A node's walks are kept across
+  the fixpoint's phases and field rounds, so a round that replays the last one's
+  trajectory re-walks only the nodes the changed field types reach."
+  [hist seeds rets ftypes self-rec?]
+  (some (fn [e] (when (wp-entry-matches? e seeds rets ftypes self-rec?) e)) hist))
 
 ;; fold one node's walk outputs (fresh or recorded) into the pass accumulator:
 ;; its return type under its key `rk` (nil for a non-specializable node) and its
@@ -121,15 +135,20 @@
       (cond-> rk (assoc-in [:rets rk] ret))
       (update :ptypes wp-accum spec calls)))
 
-;; the memo entry a fresh walk `r` of a node leaves for the next pass.
-(defn wp-memo-entry [old rets rk seeds r writes]
+;; the entry a fresh walk `r` of a node leaves: what it read (seeds, the return
+;; types of the keys it calls, field types, the self-rec flag if a self call
+;; consulted it) and what it produced. `prev` is the node's latest earlier entry,
+;; whose deps it keeps.
+(defn wp-memo-entry [prev rets rk seeds r {:keys [writes escapes fields self-sensitive? self-rec?]}]
   (let [calls (nth r 2)
-        deps (cond-> (into (or (:deps old) (sorted-set)) (wp-call-keys calls))
+        deps (cond-> (into (or (:deps prev) (sorted-set)) (wp-call-keys calls))
                rk (conj rk))]
     {:deps deps
      :vals (reduce (fn [m d] (assoc m d (get rets d))) {} deps)
-     :seeds seeds :ret (when rk (nth r 0)) :calls calls
-     :writes writes}))
+     :seeds seeds :fields fields
+     :self-sensitive? self-sensitive? :self-rec? self-rec?
+     :ret (when rk (nth r 0)) :calls calls
+     :writes writes :escapes escapes}))
 
 (defn wp-pick-seeds
   "def-key -> {param-name -> type} for each specializable def's params whose
