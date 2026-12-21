@@ -1194,6 +1194,12 @@
     (note-field-writes! env node (fn [shapes] (new-writes (get node :class) (arg-tys ares) shapes)))
     [:any (assoc-ir node :args (nds (get node :args) ares))]))
 
+;; A node with no arm in infer: its children walked, its own type :any. Under a
+;; summary they count as conditional: no rule here says which of them run.
+(defn- infer-children [node tenv env]
+  (let [cenv (if (get env :summary?) (assoc env :summary-conditional? true) env)]
+    [:any (map-ir-children (fn [c] (nth (infer c tenv cenv) 1)) node)]))
+
 (defn- infer
   "Returns [type node'] — the inferred type of node and node with struct-safe
   :local references annotated :hint :struct. tenv maps in-scope local names to
@@ -1230,10 +1236,7 @@
     ;; :set-var, :set-field, :defmacro and :ffi-callable all carry
     ;; child nodes and still land here. A missing arm should cost this pass its
     ;; opinion about one node, never the annotation of a whole subtree.
-    ;; Under a summary its children count as conditional: no rule here says
-    ;; which of them run.
-    (let [cenv (if (get env :summary?) (assoc env :summary-conditional? true) env)]
-      [:any (map-ir-children (fn [c] (nth (infer c tenv cenv) 1)) node)])))
+    (infer-children node tenv env)))
 
 (defn- infer-top [node env] (nth (infer node {} env) 1))
 
