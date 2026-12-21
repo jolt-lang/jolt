@@ -242,10 +242,10 @@ exactly equivalent to (pprint *1)."
    (-write w (cond (string? x) x
                    (char? x) x
                    (integer? x) (char x)
-                   :else (String. ^chars x)))
+                   :else (apply str x)))
    nil)
   ([w x off len]
-   (let [s (if (string? x) x (String. ^chars x))]
+   (let [s (if (string? x) x (apply str x))]
      (-write w (subs s off (+ off len)))
      nil)))
 
