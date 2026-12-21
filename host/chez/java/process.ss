@@ -1987,8 +1987,7 @@
   (let ((open (proc-win-create-file)))
     (and open
          ;; FILE_SHARE_DELETE as well, as a POSIX descriptor never stops an
-         ;; unlink: a worker removing its own log (loader.ss
-         ;; aot-worker-cleanup!) holds it open as its stdout while it does
+         ;; unlink: a child may remove the file it holds open as its stdout
          (let* ((share (bitwise-ior proc-win-FILE-SHARE-READ proc-win-FILE-SHARE-WRITE
                                     proc-win-FILE-SHARE-DELETE))
                 (h (case kind

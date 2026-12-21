@@ -96,9 +96,15 @@
 (define NC (fresh-unit))
 (gate-check "the numeric fixture does not converge"
             (jolt-truthy? (wp-infer! NC (program consumer) (cap 2))) #f)
+;; emit reads the back end's unit; the session's goes back after, since
+;; jolt-compile-eval below compiles through it (a fresh unit is not in prelude
+;; mode, so a clojure.core host fn would read as outside the -e subset)
+(define session-unit ((var-deref "jolt.backend-scheme.session" "cur")))
 ((var-deref "jolt.backend-scheme" "set-emit-unit!") NC)
 (gate-check "no flonum op from a pre-fixpoint return type"
             (gate-sub? (emit (run-passes consumer (make-analyze-ctx "user") NC)) "fl*") #f)
+((var-deref "jolt.backend-scheme" "set-emit-unit!") session-unit)
+(set-optimize! #f)
 
 ;; --- a run starts from none of the last run's protocol returns -----------------
 (evals "(defprotocol StableP (stable-m [x]))")

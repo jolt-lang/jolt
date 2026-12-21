@@ -29,6 +29,12 @@ $ jolt -e '(/ 1 2)'
 1/2
 ```
 
+Use `jolt run` for strict compilation. The first load of a required namespace
+compiles its forms in order and caches eligible code for later runs. A file
+passed directly to `run` is compiled each time. For short-lived programs,
+`jolt script FILE` or `jolt script -m NS` skips the namespace cache and analyzes
+functions as they are called. Errors in unused code can go undetected.
+
 You can also use `#!/usr/bin/env jolt` to make an executable script:
 
 ```bash

@@ -1580,7 +1580,7 @@
   {:suite "ns" :expr "(str (in-ns 'jolt.test-ns-b))" :expected "\"jolt.test-ns-b\""}
   {:suite "ns" :expr "(do (in-ns 'jolt.test-ns-a) (str *ns*))" :expected "\"jolt.test-ns-a\""}
   {:suite "ns" :expr "(do (def nuv 1) (ns-unmap 'user 'nuv) (nil? (resolve 'nuv)))" :expected "true"}
-  ;; The compile-time dynamic vars the analyzer and Tier-0 read are read through
+  ;; The analyzer reads compile-time dynamic vars through
   ;; their var, so a binding, a set! inside one, and the root all reach the next
   ;; compile, and nothing outlives the binding.
   {:suite "compile-dyn-vars" :expr "[(binding [jolt.host/*invoke-rewrite* (fn [ns nm form] (when (= nm \"inc\") (quote (quote rewritten))))] (eval (quote (inc 1)))) (eval (quote (inc 1)))]" :expected "[rewritten 2]"}
@@ -1590,7 +1590,7 @@
   {:suite "compile-dyn-vars" :expr "[(fn? (binding [*allow-unresolved-vars* true] (eval (quote (fn [] unit-nowhere-yet))))) (try (eval (quote (fn [] unit-nowhere-yet))) (catch Exception e :unresolved))]" :expected "[true :unresolved]"}
   ;; A refer, or a use, that takes a name over from clojure.core warns as the
   ;; JVM's Namespace.reference does, and code compiled before it keeps calling
-  ;; the var it was compiled against, also after Tier-0 recompiles it hot. So
+  ;; the var it was compiled against. So
   ;; does code compiled against a namespace that remove-ns then took away.
   {:suite "refer-replaces-core" :expr "(binding [*ns* *ns*] (let [w (java.io.StringWriter.)] [(binding [*err* w] (load-string \"(ns rrc1) (def a (replace {1 2} [1])) (refer 'clojure.string :only '[replace]) (def b (replace \\\"ab\\\" \\\"a\\\" \\\"c\\\")) [a b]\")) (count (re-seq #\"WARNING: replace already refers to: #'clojure.core/replace in namespace: rrc1, being replaced by: #'clojure.string/replace\" (str w)))]))" :expected "[[[2] \"cb\"] 1]"}
   {:suite "refer-replaces-core" :expr "(binding [*ns* *ns*] (let [w (java.io.StringWriter.)] [(binding [*err* w] (load-string \"(ns rrc2) (use 'clojure.string) (replace \\\"ab\\\" \\\"a\\\" \\\"c\\\")\")) (count (re-seq #\"WARNING\" (str w)))]))" :expected "[\"cb\" 2]"}

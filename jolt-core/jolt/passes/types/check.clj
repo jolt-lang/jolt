@@ -39,7 +39,7 @@
 ;; :num-args? set.
 (def ^:private num-ops op-registry/num-arg-ops)
 ;; seq/count/index ops: argument 0 must be seqable/countable.
-(def seq-ops #{"count" "first" "rest" "next" "seq" "nth"})
+(def seq-ops op-registry/seq-ops)
 
 (defn type-name
   "Render an inferred type for an error message."

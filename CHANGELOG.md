@@ -35,6 +35,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Compile on first load ([#2313](https://github.com/jolt-lang/jolt/issues/2313)).**
+  `jolt run`, the REPL, nREPL and watch compile each form before running it.
+  The first cacheable require publishes its compiled namespace before exit.
+  The compiler now lives in the boot image, outside the user heap limit.
+  Cold loads and large reloads can take substantially longer. Use `jolt script`
+  for startup-sensitive programs that can defer analysis. The Tier-0 interpreter,
+  background cache worker and per-form disk cache have been removed.
+  `JOLT_AOT_TWO_STAGE`, `JOLT_AOT_ASYNC`, `JOLT_TIERUP_THRESHOLD` and
+  `JOLT_FORM_CACHE` no longer affect execution.
+
 - **java.time values print as on the JVM.** `(pr-str (LocalDate/now))` is
   `#object[java.time.LocalDate 0x… "2026-12-16"]` where it was the bare
   `2026-12-16`. `str` is unchanged. Code that read dates back from `pr` output

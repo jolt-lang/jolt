@@ -2743,7 +2743,7 @@
 ;; points a name at another var or a def replaces one, a protocol or a type is
 ;; defined again. The JVM expands and resolves a form once, when it compiles
 ;; it, so a later recompile from the stored source (the runtime specializer,
-;; specialize.ss spec-owner-reg; Tier-0's tier-up, interp.ss t0-tierup!) is
+;; specialize.ss spec-owner-reg) is
 ;; only faithful while this has not moved since the source was registered.
 ;;
 ;; Three counters. This one moves for what reaches every namespace: a
@@ -2754,17 +2754,8 @@
 ;; namespace: the sum of both, which, as neither ever goes down, is the same
 ;; only while neither has moved.
 ;;
-;; A macro's expander replaced moves the third, jolt-macro-epoch. It changes no
-;; name's resolution, only what a call to that macro expands to, and Tier-0
-;; keeps every expansion a site's analysis made and replays it on tier-up
-;; (host-contract.ss hc-expansion-log), so a site made before the redefinition
-;; tiers up as faithfully as one made after: jolt-resolve-epoch-in/names leaves
-;; this counter out, and a tier-up only fails when its analysis has to run a
-;; macro afresh after one was redefined (interp.ss t0-expansion-miss). Folded
-;; into the global counter, one defmacro run twice (loading core.async does it)
-;; kept every earlier fn in the process on Tier-0 for good (#2287). Readers that
-;; recompile from source without the expansions (the specializer's
-;; spec-owner-reg) still see it through jolt-resolve-epoch-in.
+;; A macro redefinition changes the expansion even when the var resolves
+;; to the same cell. Include it in the specializer's invalidation check.
 (define jolt-macro-epoch 0)
 (define jolt-resolve-epoch 0)
 (define (jolt-resolve-epoch-bump!) (set! jolt-resolve-epoch (fx+ jolt-resolve-epoch 1)))
@@ -3282,164 +3273,7 @@
 (define (def-dynvar! ns name v)
   (def-var-with-meta! ns name v
     (jolt-hash-map (keyword #f "dynamic") #t)))
-;; --- a top-level fn def compiled on its first call ---------------------------
-;; Most of what a cold load compiles is never called in that run, and the Chez
-;; compile is most of a cold load's time. So with defer-fns? on (session.clj) the
-;; emitter marks the init of a fn def at the root of a top-level form, inside the
-;; scope that binds its hoisted constants (lambda.clj emit-def-fn-init):
-;;   (let (CONSTANTS…) (jolt-deferrable-fn MASK VFIXED (NAME…) BODY))
-;; Compiled as a file — the AOT cache's .so, clojure.core/compile — the mark is
-;; BODY, by the macro below, and the code is what it always was. Evaluated in
-;; process, jolt-eval-top-form first rewrites the mark into a call that makes a
-;; stand-in from the constants' values, so the constants are evaluated as the def
-;; loads, exactly as before, and only compiling (lambda (NAME…) BODY) waits for
-;; the stand-in's first call.
-;;
-;; The stand-in is a Chez arity wrapper, and it is what the var holds for good:
-;; a fresh object like any fn a def makes, whose arity mask is MASK and which is
-;; registered as variadic with VFIXED, so jolt-apply and an arity check see what
-;; the compiled fn will be. Its first call points it at the compiled procedure,
-;; and from then on a call through it costs one jump. The frames are the compiled
-;; procedure's own, so a backtrace reads the same either way.
-(define-syntax jolt-deferrable-fn
-  (syntax-rules () ((_ mask vfixed (name ...) body) body)))
-
-;; One marked site, lifted out of the form by the walk: its arity facts, the
-;; code to compile, (lambda (NAME…) BODY), kept as read, and CACHE: #f, or
-;; (TRACED? . NAME) when the form came through the per-form compile cache
-;; (loader.ss jolt-form-cache-run binds dfi-cache-key), so the body's compile
-;; can be stored and found again under its own text.
-(define-record-type deferred-code
-  (fields mask vfixed form cache)
-  (nongenerative jolt-deferred-code-v2))
-(define dfi-cache-key (make-thread-parameter #f))
-;; How a stand-in's body is compiled: FORM evaluated; the per-form cache
-;; (loader.ss) installs one that stores and reuses the compiled body.
-(define jolt-deferred-compile
-  (lambda (code) (eval (deferred-code-form code) (interaction-environment))))
-(define (jolt-deferred-compile-install! f) (set! jolt-deferred-compile f))
-;; A stand-in's state: its CODE until compiled (#f after), and ARGS, the values
-;; of NAME… as the def bound them. The mutex orders the install against a reader
-;; on another thread; nothing is compiled under it.
-(define-record-type deferred-fn
-  (fields (mutable code) args)
-  (nongenerative jolt-deferred-fn-v2))
-(define deferred-fn-mutex (make-mutex))
-
-(define (jolt-make-deferred-fn code args)
-  (let ((vfixed (deferred-code-vfixed code)))
-    (letrec ((w (make-arity-wrapper-procedure
-                 (lambda xs (apply (deferred-fn-force! w) xs))
-                 (deferred-code-mask code)
-                 (make-deferred-fn code args))))
-      (when vfixed (jolt-register-variadic! vfixed w))
-      w)))
-
-;; Compile W's code, apply it to W's args, and point W at the procedure that
-;; makes, unless another thread got there first; answers the procedure. Two
-;; threads making the first call at once may both compile it, and the first to
-;; install wins: the other's procedure is dropped before anything has called it.
-;; deferred-fn-mutex guards only the read and the install, never the compile.
-;; Compiled uninstrumented, as the def would have been when it loaded — nothing
-;; is deferred while jolt.profile instruments (jolt-eval-top-form).
-(define (deferred-fn-force! w)
-  (let* ((d (wrapper-procedure-data w))
-         (code (jolt-with-mutex deferred-fn-mutex (deferred-fn-code d))))
-    (when code
-      (let* ((mk (parameterize ((compile-profile #f))
-                   (jolt-deferred-compile code)))
-             (p (apply mk (deferred-fn-args d))))
-        (deferred-fn-check code p)
-        (jolt-with-mutex deferred-fn-mutex
-          (when (deferred-fn-code d)
-            (set-wrapper-procedure-procedure! w p)
-            (deferred-fn-code-set! d #f)))))
-    (jolt-with-mutex deferred-fn-mutex (wrapper-procedure-procedure w))))
-
-;; The procedure whose code a fn value runs: a stand-in's compiled body —
-;; compiling it now if nothing has called it yet — and any other procedure
-;; itself. What looks INSIDE a procedure (the sa-procedure-* seam in
-;; scheme-adapter-runtime.ss: its code name, its captures) looks at this, so it
-;; sees what the eagerly compiled def would have shown. Other arity wrappers
-;; (java/host-static.ss) are answered as they are.
-(define (jolt-procedure-body p)
-  (if (and (wrapper-procedure? p) (deferred-fn? (wrapper-procedure-data p)))
-      (deferred-fn-force! p)
-      p))
-
-;; The stand-in promised MASK and VFIXED before the procedure existed; a compiled
-;; procedure that answers otherwise means the emitter's arity facts
-;; (lambda.clj fn-arity-mask) no longer describe what it emits.
-(define (deferred-fn-check code p)
-  (unless (and (= (procedure-arity-mask p) (deferred-code-mask code))
-               (eqv? (variadic-fixed-arity-of p) (deferred-code-vfixed code)))
-    (error 'jolt-deferrable-fn "compiled fn disagrees with its emitted arity"
-           (list (deferred-code-mask code) (deferred-code-vfixed code))
-           (list (procedure-arity-mask p) (variadic-fixed-arity-of p)))))
-
-;; Run FORM, a datum read from the text of one emitted top-level form
-;; (annotated or not).
-;;
-;; Each (jolt-deferrable-fn MASK VFIXED (NAME…) BODY) in it is first replaced by
-;; (jolt-make-deferred-fn 'CODE (list NAME…)). BODY is kept as read, annotations
-;; and all, so the code it compiles to carries the same source objects the eager
-;; compile would have; CODE is a record so that quoting it strips nothing. The
-;; emitter marks only the init of a form's root def, so the walk stops at a
-;; lambda or a quote, and it rewrites in place.
-;;
-;; What is left runs once and is dropped, so native code for it pays back only
-;; when it holds something that outlives the form or repeats inside it: a
-;; lambda, whose closure the form makes and keeps, or a loop, which the back end
-;; always writes as a named let. A form holding either is compiled, as every
-;; form used to be. Any other is def and registration glue --
-;; a def-var! of a stand-in, a metadata map, a protocol's method table -- and
-;; goes to Chez's interpreter: the same expander and the same result, without
-;; the compiler's back end, which cost more than everything such a form does.
-;;
-;; Nothing is deferred or interpreted while jolt.profile or the locals debugger
-;; instruments: that code is compiled as it loads, under the instrumentation it
-;; loaded under.
-(define (jolt-eval-top-form form)
-  (if (or (sa-profile-instrumenting?) (jolt-frames-instrumenting?))
-      (eval form (interaction-environment))
-      (let-values (((form compile?) (jolt-prepare-top-form form)))
-        (if compile?
-            (eval form (interaction-environment))
-            (interpret form (interaction-environment))))))
-;; FORM with its deferral marks rewritten, in place, and whether what is left
-;; holds a lambda or a loop. FORM may carry annotations (the traced read) or not.
-(define (jolt-prepare-top-form form)
-  (let* ((compile? (box #f))
-         (form (dfi-walk form compile?)))
-    (values form (unbox compile?))))
-(define (dfi-strip x) (if (annotation? x) (annotation-expression x) x))
-;; a named let: (let NAME (BINDING…) BODY…)
-(define (dfi-named-let? e)
-  (and (pair? (cdr e)) (symbol? (dfi-strip (cadr e)))))
-(define (dfi-walk x compile?)
-  (let ((e (dfi-strip x)))
-    (if (pair? e)
-        (let ((h (dfi-strip (car e))))
-          (cond
-            ((eq? h 'quote) x)
-            ((memq h '(lambda case-lambda)) (set-box! compile? #t) x)
-            ((and (eq? h 'jolt-deferrable-fn) (list? e) (fx= (length e) 5))
-             (let ((names (map dfi-strip (dfi-strip (cadddr e)))))
-               (list 'jolt-make-deferred-fn
-                     (list 'quote (make-deferred-code
-                                   (dfi-strip (cadr e)) (dfi-strip (caddr e))
-                                   (list 'lambda names (car (cddddr e)))
-                                   (dfi-cache-key)))
-                     (cons 'list names))))
-            (else
-             (when (and (eq? h 'let) (dfi-named-let? e))
-               (set-box! compile? #t))
-             (let loop ((p e))
-               (when (pair? p)
-                 (set-car! p (dfi-walk (car p) compile?))
-                 (loop (cdr p))))
-             x)))
-        x)))
+(define (jolt-eval-top-form form) (eval form (interaction-environment)))
 
 ;; Attach meta to an already-interned var (the declare/no-init emission path:
 ;; (def ^:dynamic *x*) must be bindable before its root is set).
@@ -3464,7 +3298,7 @@
 ;; (mark-macro!, alter-meta! :macro, .setMacro, .bindRoot). A flip on a var that
 ;; already held a value changes what a call to it compiles to, an invoke or an
 ;; expansion, in every namespace that names it, and a site compiled before it
-;; holds the old answer: a Tier-0 tier-up or a specializer recompile from that
+;; holds the old answer: a specializer recompile from that
 ;; site's source would expand where the site called, or call where it expanded.
 ;; So such a flip moves the global resolve epoch. A defmacro's FIRST definition
 ;; flips its var right after the def binds it, before any site can have named
@@ -4356,8 +4190,7 @@
                   (sa-record-slot c 2))))))
 ;; A defn's self-call guard (calls.clj defn-self-call): its var's root, read
 ;; raw as the JVM's getRawRoot reads a var that is not dynamic, and whether a
-;; root R is the defn's own procedure F or the stand-in or Tier-0 arity wrapper
-;; around it (rt.ss jolt-make-deferred-fn), which the guard then remembers.
+;; root R is the defn's own procedure F or a wrapper around it.
 (sa-define-sourced-syntax jolt-var-root
   (syntax-rules () ((_ c) (sa-record-slot c 2))))
 (define (jolt-self-root? r f)
@@ -4505,7 +4338,7 @@
                 (cond ((eq? f jolt-str) (jolt-str1/i-body v))
                       ((procedure? f) (f v))
                       (else (jolt-invoke f v)))))))
-(define-syntax jolt-str1/i-body
+(sa-define-sourced-syntax jolt-str1/i-body
   (syntax-rules ()
     ((_ v) (cond ((string? v) v)
                  ((sb-builder-jhost? v) (sb-str v))

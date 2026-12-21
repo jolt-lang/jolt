@@ -9,9 +9,6 @@
 ;;   chez --script test/chez/fnform-test.ss
 (import (chezscheme))
 (load "host/chez/gate-boot.ss")
-;; These rows pin what the compiled back end emits (the code a cache hit or a
-;; tier-up runs), so their evals run on it rather than on Tier-0.
-(t0-compiled-only #t)
 
 (define total 0) (define fails 0)
 (define (ok name pred) (set! total (+ total 1)) (unless pred (set! fails (+ fails 1)) (printf "FAIL: ~a\n" name)))
@@ -250,9 +247,7 @@
 ;; directly, since that is how an unusual ns name reaches the emitter.
 (define (reg-form-text name)
   (let ((e (image-fn-form-lookup name))) (and e (jolt-pr-str (vector-ref e 0)))))
-;; the procedure a var's fn runs: a def deferred to its first call (rt.ss) is a
-;; stand-in until then, and this compiles it, as any look inside one does
-(define (closure-of ns nm) (jolt-procedure-body (var-deref ns nm)))
+(define (closure-of ns nm) (var-deref ns nm))
 (jolt-eval "(def c (let [f (fn [x] (* x 10))] f))" "a$")
 (jolt-eval "(def $c (let [f (fn [x] (* x 20))] f))" "a")
 (ok "a `$` in a namespace name cannot forge the ns/def separator"
