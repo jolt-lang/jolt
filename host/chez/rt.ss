@@ -4216,6 +4216,38 @@
     (if (and e (eq? (car e) r) (string=? (cdr e) token))
         r
         jolt-inline-no-root)))
+;; Direct linking on the runtime spine (*compiler-options* {:direct-linking true},
+;; compile-eval.ss jolt-direct-link-emit). A direct-linked fn def records, as it
+;; runs, the procedure it made and the return type its body proves, under a
+;; token naming that compilation (passes.clj :dl-token):
+;; jolt-dl-mark! cell -> #(token proc type). A caller compiled direct-linked
+;; while the var still holds that procedure takes the type for the call's result
+;; (host-contract.ss hc-dl-mark) and links to that procedure as it loads
+;; (jolt-dl-root), as the JVM's invokeStatic does, so a later def,
+;; alter-var-root or with-redefs of the callee leaves it on the fn its type
+;; describes. The emitted code carries the stamp, so a namespace loaded from the
+;; cache records it again.
+(define jolt-dl-marks (make-weak-eq-hashtable))
+(define jolt-dl-marks-mu (make-mutex))
+(define (jolt-dl-mark! c token type)
+  (jolt-with-mutex jolt-dl-marks-mu
+    (hashtable-set! jolt-dl-marks c (vector token (var-cell-root c) type)))
+  c)
+(define (jolt-dl-mark-of c)
+  (jolt-with-mutex jolt-dl-marks-mu (hashtable-ref jolt-dl-marks c #f)))
+;; The procedure the def stamped TOKEN made. A caller is compiled against it only
+;; while that def is the var's latest, and its cache key covers the callee's
+;; source, so a miss means the callee was redefined in this process after the
+;; caller was typed (on another thread, mid-compile) or before a cached caller
+;; first loaded: nothing it could call would be the fn it was typed against.
+(define (jolt-dl-root c token)
+  (let ((e (jolt-dl-mark-of c)))
+    (if (and e (string=? (vector-ref e 0) token))
+        (vector-ref e 1)
+        (jolt-throw (jolt-host-throwable "java.lang.IllegalStateException"
+                      (string-append "direct-linked code was compiled against a definition of "
+                                     (var-cell-ns c) "/" (var-cell-name c)
+                                     " that has since been replaced; reload the namespace that calls it"))))))
 ;; The protocol PIC's receiver descriptor, open-coded (#1713): a record of the
 ;; jrec family -- a deftype or defrecord instance, whose exact type is one of the
 ;; per-arity children (records.ss define-jrec-family) or the zero-field base --

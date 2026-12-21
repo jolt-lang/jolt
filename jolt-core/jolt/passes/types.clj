@@ -7,7 +7,7 @@
   IR-rewriting passes — shares the const-shape predicates (jolt.passes.fold)."
   (:require [jolt.ir :refer [reduce-ir-children map-ir-children coerce-node thread-bindings
                               assoc-ir ann-ir keep-mapped keep-bindings keep-pair]]
-            [jolt.host :refer [protocol-method-var?]]
+            [jolt.host :refer [protocol-method-var? dl-mark]]
             [jolt.analyzer.diagnostics :refer [diagnostic-data]]
             [jolt.op-registry :as op-registry]
             [jolt.passes.fold :refer [scalar-const? kw-callee? get-callee?]]
@@ -714,20 +714,36 @@
                   (when-not (nilable? rt0) (get rt0 :type))))]
     (when rtype [rtype (nth pm 0) (nth pm 1)])))
 
+;; A call a runtime direct-linked form makes to a fn an earlier direct-linked def
+;; stamped (jolt.host/dl-mark): [token type], the token naming that def and the
+;; return type its body proved. Not the def being typed: its own var holds the
+;; previous definition while it compiles.
+(defn- dl-call-mark [c env]
+  (let [f (:fnode c)]
+    (when (and (:var? c) (not= (var-key f) (get env :defining)))
+      (dl-mark nil (get f :ns) (get f :name) (:n c)))))
+
+;; [type dl-token]: the call's result type, and the token of the def whose
+;; stamped return type gave it, when one did (dl-call-mark). The call then
+;; carries the token (:dl-link), and the back end links it to the procedure that
+;; def made (jolt.backend-scheme.dl/call-target), so no later redefinition, nor
+;; one racing this compile, can hand it a value of another type.
 (defn- call-result-type [c ares maybe-dbl env]
   (let [cn (:cn c)]
     (cond
-      (= cn "range") (mk-vec :num)
+      (= cn "range") [(mk-vec :num) nil]
       (and cn (or (contains? elem-fns cn) (contains? elem-or-nil-fns cn)) (> (:n c) 0))
-      (elem-ret-type cn (mapv ty ares))
+      [(elem-ret-type cn (mapv ty ares)) nil]
       ;; flonum arithmetic yields a flonum — flows :double into a callee
       ;; param (and into the fixpoint's return type) so hintless double
       ;; code unboxes.
-      maybe-dbl :double
+      maybe-dbl [:double nil]
       ;; (+ x), (min x) …: the argument itself (op-registry arg1-identity-ops)
       (and cn (= 1 (:n c)) (contains? op-registry/arg1-identity-ops cn))
-      (ty (nth ares 0))
-      :else (call-ret-type (:fnode c) env))))
+      [(ty (nth ares 0)) nil]
+      :else (let [t (call-ret-type (:fnode c) env)
+                  m (when (= t :any) (dl-call-mark c env))]
+              (if m [(nth m 1) (nth m 0)] [t nil])))))
 
 ;; When dbl-arith? proves :double, wrap non-double operands in coerce
 ;; :double nodes so the numeric pass sees :double and emits fl-ops.
@@ -789,8 +805,9 @@
           base (if pm (ann-ir base :proto (nth pm 0) :method (nth pm 1)) base)
           cn (:cn c)
           maybe-dbl (and cn (contains? dbl-arith-ops cn) (dbl-arith? ares args))
-          rt (call-result-type c ares maybe-dbl env)
+          [rt dl-link] (call-result-type c ares maybe-dbl env)
           base* (if maybe-dbl (assoc-ir base :args (keep-mapped (get base :args) (coerce-dbl-args ares args))) base)
+          base* (if dl-link (ann-ir base* :dl-link dl-link) base*)
           ;; a devirt site whose contagion clone returns :double types its
           ;; return :double per-site — so a caller accumulator add over it
           ;; fires dbl-arith? and lowers to fl+. global pm-rets is untouched;
@@ -1072,7 +1089,8 @@
                (let [ck (str (get node :ns) "/->" (.substring ^String nm 5))
                      shapes (get env :record-shapes)]
                  (if (contains? shapes ck) (assoc env :map->-ctor-key ck) env))
-               env)]
+               env)
+        env' (assoc env' :defining (var-key node))]
     [:any (let [n (assoc-ir node :init (nth (infer (get node :init) tenv env') 1))]
             ;; evaluated metadata is code too (a :test fn): infer it like the init
             (if-let [me (get node :meta-expr)]
