@@ -4123,7 +4123,8 @@
 ;; the very pairs the enter pushed).
 (define (jolt-guard-enter! k)
   (let* ((old-hs (sa-handler-stack))
-         (new-hs (cons (lambda (c) (k (make-jolt-caught c))) old-hs))
+         (old-w (sa-winders))
+         (new-hs (cons (lambda (c) (sa-unwind-to! old-w) (k (make-jolt-caught c))) old-hs))
          (lv (virtual-register 7)))
     (set-virtual-register! 7 (fx+ lv 1))
     (sa-handler-stack-set! new-hs)

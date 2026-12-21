@@ -2339,6 +2339,37 @@
   (and sa-winder-rtd (record-constructor (make-record-constructor-descriptor sa-winder-rtd #f #f))))
 (define-syntax sa-make-winder
   (syntax-rules () ((_ in out) (sa-winder-make in out (#%$current-attachments)))))
+;; (sa-unwind-to! target): leave every winder above TARGET, innermost first, as
+;; an escape to a continuation whose winders are TARGET would. A try's handler
+;; calls it before it escapes to the try (rt.ss jolt-guard-enter!), so the escape
+;; finds the chain already at the continuation's and has nothing to wind.
+;; Chez's own unwinding ($do-wind) takes the length of both whole chains to
+;; find their common tail, so each escape cost as much as the number of trys
+;; and finallys open on the stack; an exception rethrown through N nested trys
+;; took N^2. This walks only the winders it leaves. It does nothing when TARGET
+;; is not on the chain or a winder above it is not a plain dynamic-wind one (a
+;; critical winder, which Chez runs with interrupts disabled), and leaves that
+;; escape to Chez.
+(define sa-winder-out-ref
+  (and sa-winder-rtd (record-accessor sa-winder-rtd 1)))
+(define sa-winder-attachments-ref
+  (and sa-winder-rtd (record-accessor sa-winder-rtd 2)))
+(define (sa-unwind-to! target)
+  (let ((cur (#%$current-winders)))
+    (when (and sa-winder-rtd
+               (not (eq? cur target))
+               (let scan ((w cur))
+                 (cond ((eq? w target) #t)
+                       ((null? w) #f)
+                       ((record? (car w) sa-winder-rtd) (scan (cdr w)))
+                       (else #f))))
+      (let pop ()
+        (let ((w (#%$current-winders)))
+          (unless (eq? w target)
+            (#%$current-winders (cdr w))
+            (#%$current-attachments (sa-winder-attachments-ref (car w)))
+            ((sa-winder-out-ref (car w)))
+            (pop)))))))
 
 ;; (sa-record-cas! r i old new): compare-and-swap field i (0-based) of record r,
 ;; answering whether it swapped. What lets a lazy cell be claimed for forcing

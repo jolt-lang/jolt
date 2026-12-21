@@ -108,6 +108,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A binary whose only `eval` was in a def's metadata, as in
   `(def ^{:v (eval form)} x 1)`, was built without the compiler and died at
   startup (#2331).
+- An exception caught under many open `try`s, `finally`s or forcing delays no
+  longer costs time in proportion to how many are open. A catch leaves only the
+  frames between the throw and itself, so a rethrow through 16,000 nested `try`s
+  takes under 20 ms where it took over 300 ms, and a delay that derefs itself
+  reaches its `StackOverflowError` far sooner (#2408).
 
 ## [0.8.35] - 2026-12-16
 

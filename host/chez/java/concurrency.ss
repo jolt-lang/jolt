@@ -1192,11 +1192,20 @@
     (jolt-with-monitor d
       (lambda ()
         (unless (jolt-delay-realized? d)
-          (guard (e (#t (jolt-delay-exn-set! d e)
-                        (jolt-delay-publish! d (vector e))))
-            (let ((v (jolt-invoke (jolt-delay-thunk d))))
-              (jolt-delay-value-set! d v)
-              (jolt-delay-publish! d (list v))))))))
+          ;; A try's handler (rt.ss jolt-guard-body), not guard: a delay whose
+          ;; body derefs itself nests one of these per level, and guard's escape
+          ;; walks every winder on the stack, so the StackOverflowError took
+          ;; time quadratic in the depth to come back out.
+          (let ((gr (call/1cc
+                      (lambda (k)
+                        (jolt-guard-body k
+                          (let ((v (jolt-invoke (jolt-delay-thunk d))))
+                            (jolt-delay-value-set! d v)
+                            (jolt-delay-publish! d (list v))))))))
+            (when (jolt-caught? gr)
+              (let ((e (jolt-caught-val gr)))
+                (jolt-delay-exn-set! d e)
+                (jolt-delay-publish! d (vector e)))))))))
   (jolt-delay-answer d (jolt-delay-realized? d)))
 (define (jolt-delay-force d)
   (let ((w (jolt-delay-realized? d)))
