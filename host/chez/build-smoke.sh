@@ -599,6 +599,34 @@ if [ "$got_warm" != "$want_fwd" ]; then
   echo "--- jolt run -------"; echo "$want_fwd"; exit 1
 fi
 
+# The stdlib namespaces a build loads come from the cache too. A build emits
+# from source, so it takes no embedded fasl, and the install-owned namespaces it
+# loads (jolt.time, which the class scan pulls in for LocalDate) were compiled
+# from source on every build: 8.7s of a 49s rebuild of jolt-lsp.
+echo "build smoke: a rebuild loads the stdlib namespaces it emits from the AOT cache"
+std_app="$(dirname "$out")/std-app"
+std_cache="$(dirname "$out")/std-cache"
+mkdir -p "$std_app/src/std"
+printf '{:paths ["src"]}\n' > "$std_app/deps.edn"
+cat > "$std_app/src/std/core.clj" <<'STD_EOF'
+(ns std.core)
+(defn -main [& _] (println "date:" (str (.plusDays (java.time.LocalDate/of 2024 2 28) 2))))
+STD_EOF
+for pass in cold warm; do
+  if ! JOLT_PWD="$std_app" JOLT_AOT_CACHE=1 JOLT_CACHE_DIR="$std_cache" \
+       "$jolt" build -m std.core -o "$std_app/bin-$pass" >"$std_app/$pass.log" 2>&1; then
+    echo "  FAIL: $pass stdlib-cache build exited non-zero"; tail -5 "$std_app/$pass.log"; exit 1
+  fi
+  got_std="$(cd / && "$std_app/bin-$pass" 2>&1)"
+  if [ "$got_std" != "date: 2024-03-01" ]; then
+    echo "  FAIL: $pass stdlib-cache build — want 'date: 2024-03-01', got \`$got_std\`"; exit 1
+  fi
+  if ! ls "$std_cache"/*/*/jolt.time*.so >/dev/null 2>&1; then
+    echo "  FAIL: a build compiled jolt.time from source without caching it ($pass)"
+    ls -R "$std_cache" 2>/dev/null | head -20; exit 1
+  fi
+done
+
 echo "build smoke: a loaded file is part of the binary"
 # (load "x") with a literal path, at top level or as (:load "x") in the ns form,
 # compiles into the namespace, so the binary needs neither the file nor the compiler.

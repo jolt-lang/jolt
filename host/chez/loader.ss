@@ -2359,7 +2359,9 @@
     ;; install-owned + an embedded fasl baked in: load the compiled code.
     ;; Sinks are #f like a cache hit: the fasl re-runs its own requires and
     ;; reads, which the bytes already describe, so there is nothing to capture.
-    ((and (not force?) (not (ldr-reload-all?))
+    ;; Not for a build driver's source-only load, which jolt-load-embedded-fasl!
+    ;; refuses: that falls through to the cache below.
+    ((and (not force?) (not (ldr-reload-all?)) (not (ldr-source-only?))
           (ldr-install-file? file)
           (jolt-embedded-fasl name))
      (parameterize ((aot-dep-sink #f) (io-file-read-sink #f))
@@ -2375,7 +2377,18 @@
           ;; :debug locals) that cached code lacks
           (not (jolt-frames-instrumenting?))
           (or (not (ldr-source-only?)) (ldr-build-aot-cache?))
-          (not (ldr-install-file? file))
+          ;; an install-owned namespace loads from the fasl embedded in the
+          ;; binary (above) -- except in a build's pass, which emits from source
+          ;; and so takes no embedded fasl, and compiled jolt.time and
+          ;; jolt.socket from source on every build: 8.7s of a 49s rebuild of
+          ;; jolt-lsp. The cache serves it there as it serves the app's own
+          ;; namespaces -- in a built jolt only, whose fingerprint hashes the
+          ;; stdlib it embeds, so the install namespaces an artifact's key
+          ;; leaves out (aot-cacheable-file) cannot change under it. A
+          ;; source-tree jolt's fingerprint covers only the runtime's .ss files.
+          (or (not (ldr-install-file? file))
+              (and (ldr-source-only?) (ldr-build-aot-cache?)
+                   (sa-baked-global 'jolt-baked-runtime-fingerprint)))
           ;; no fingerprint = we can't tell this runtime from another one, so
           ;; there is no key that would be safe to reuse.
           (aot-runtime-fingerprint)

@@ -3165,6 +3165,7 @@
                         (append graph reader-pairs))
                       (set-ns-loaded-hook! (lambda (name file) #f))
                       #t))
+           (_prof-late (ei-mark! "load provider + reader namespaces"))
            (walked (reverse app-order))
            ;; graph without the entry-ns pair (it goes last)
            (graph-rest (if (and (pair? graph)
