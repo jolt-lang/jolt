@@ -325,4 +325,24 @@
 
 (set-record-shapes! U (jolt-hash-map))
 
+;; A union member is not filtered by a passing test: :num may be a double, so
+;; (double? x) on num-or-string narrows x to :double, not to nothing, and the
+;; number? under it is true, never folded false.
+(define (folded-consts src)
+  (let ((s (pr-str (run-inference U (anode src)))))
+    (list (gate-sub? s ":val false") (gate-sub? s ":val true"))))
+(gate-check "a passing double? on a num union keeps the value a number"
+       (folded-consts "(fn [c a] (let [x (if c (/ a 2) \"s\")] (if (double? x) (number? x) :no)))")
+       '(#f #t))
+;; A requirement is only what every run of the body hands a numeric op: not one
+;; a catch handles, a branch guards or a closure defers.
+(gate-check "a local fn that catches its own throw is not reported"
+       (diags "(let [f (fn [x] (try (inc x) (catch Exception _ 0)))] (f \"s\"))" #f) 0)
+(gate-check "a local fn whose op is guarded is not reported"
+       (diags "(let [f (fn [x] (if (number? x) (inc x) 0))] (f \"s\"))" #f) 0)
+(gate-check "a local fn whose op is in a closure is not reported"
+       (diags "(let [f (fn [x] (fn [] (inc x)))] (f \"s\"))" #f) 0)
+(gate-check "a local fn that always rejects its argument is reported"
+       (diags "(let [f (fn [x] (inc x))] (f \"s\"))" #f) 1)
+
 (gate-summary "infer")

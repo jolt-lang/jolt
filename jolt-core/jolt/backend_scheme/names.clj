@@ -75,7 +75,16 @@
 (defn- chez-str-lit* [s]
   (if (str-lit-plain? s)
     (str "\"" s "\"")
-    (str "\"" (apply str (map (fn [c] (char-escape (int c))) s)) "\"")))
+    ;; the runs between escapes are copied whole: a string with something to
+    ;; escape is most often source text, long and mostly plain
+    (let [n (count s)]
+      (loop [i 0 start 0 parts ["\""]]
+        (if (= i n)
+          (apply str (conj parts (subs s start n) "\""))
+          (let [cp (int (nth s i))]
+            (if (and (>= cp 32) (< cp 127) (not= cp 34) (not= cp 92))
+              (recur (inc i) start parts)
+              (recur (inc i) (inc i) (conj parts (subs s start i) (char-escape cp))))))))))
 ;; --- identifier munging ------------------------------------------------------
 ;; Every Clojure name the emitter writes as a Scheme IDENTIFIER — a local, a
 ;; param, a fn's letrec self-name, a direct-link binding — goes through
@@ -144,8 +153,8 @@
   (set (keep (fn [[k v]] (when (= k v) k)) op-registry/native-ops)))
 
 ;; All Scheme identifiers the back end emits bare — every :call, :dbl, :lng,
-;; :fixed, :value, and :bd name from op-registry, plus a closed set of runtime
-;; helpers the registry doesn't enumerate (devirt dispatchers, jolt-invokeN,
+;; :fixed, :value, :bd, and :str-prim name from op-registry, plus a closed set of
+;; runtime helpers the registry doesn't enumerate (devirt dispatchers, jolt-invokeN,
 ;; var-deref, list->cseq, literal/interop heads, etc.). Derived from op-registry
 ;; so it stays in sync with per-op facts. A local whose munged name matches ANY
 ;; of these would shadow the emitted runtime procedure (e.g. (let [jolt-nil 5]
@@ -157,7 +166,7 @@
 (def ^:private rt-emitted-names
   (let [from-registry op-registry/registry-emitted-names
         helpers #{"jolt-nil" "jolt-invoke" "jolt-invoke0" "jolt-invoke1"
-                  "jolt-loop-map-update?" "jolt-loop-map-standard-seq?"
+                  "jolt-loop-map-update?" "jolt-loop-map-standard-seq?" "jolt-str"
                   ;; the fused reduce-kv lowering (fused.clj); into/filter/map's
                   ;; heads are listed with the pvec helpers
                   "jolt-reduce-kv-builder-source?" "jolt-reduce-kv-build" "jolt-reduce-kv-collect"
@@ -196,6 +205,8 @@
                   ;; guarded inlining (#1713): the def's stamp and the guard's
                   ;; load-time root read
                   "jolt-inline-mark!" "jolt-inline-root"
+                  ;; runtime direct linking: the def's stamp and a call's link
+                  "jolt-dl-mark!" "jolt-dl-root"
                   ;; --- bare heads emitted at sites the registry doesn't cover ---
                   ;; INVARIANT: any new bare Scheme head an emit* clause outputs
                   ;; (a head a user local could shadow) MUST be added here. Literal

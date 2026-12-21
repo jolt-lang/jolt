@@ -33,7 +33,7 @@
       (not= expected value) (fail! case (str "answered " (pr-str value)))
       (seq leaked) (fail! case (str "leaked into the outer emit: " (pr-str leaked))))))
 
-;; direct-linked eval goes through the compiled back end, not Tier-0
+;; Direct-linked and ordinary eval share the same isolation.
 (check :direct-link-eval [7 "{:zzleak 7}"]
        (fn []
          (binding [*compiler-options* {:direct-linking true}]
@@ -45,14 +45,8 @@
          (binding [*compiler-options* {:direct-linking true}]
            (eval '(let [m {:a 3}] [(get m :a) :kk])))))
 
-;; a fn Tier-0 runs, made hot inside the outer emit, tiers up there; the count
-;; makes sure it did, or the case would pass without testing anything
-(def hot (eval '(fn [m] [(:zzhot m) [:k (count m)] (str (:zzhot m))])))
-(def tierups-before (jolt.host/tierup-count))
-(check :tier-up [1 [:k 1] "1"]
-       (fn [] (peek (mapv (fn [_] (hot {:zzhot 1})) (range 3000)))))
-(when-not (> (jolt.host/tierup-count) tierups-before)
-  (fail! :tier-up "no tier-up happened, so nothing was tested"))
+(check :nested-eval [1 [:k 1] "1"]
+       (fn [] ((eval '(fn [m] [(:zzhot m) [:k (count m)] (str (:zzhot m))])) {:zzhot 1})))
 
 ;; a fn compiled inside the outer emit reports its own line, not one offset by
 ;; the outer unit's line base

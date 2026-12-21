@@ -215,6 +215,21 @@ check '(try (java.time.LocalDate/from (java.time.Instant/parse "2020-01-01T00:00
 # Each check is its own process, so the deliberately-wrong arm below cannot leak.
 check '(let [d (java.time.LocalDate/of 2020 3 5)] [(instance? java.lang.Object d) (instance? Object d) (identical? d (.cast Object d))])' '[true true true]'
 check '(do (clojure.core/__register-instance-check! (fn [c v] false)) [(instance? java.lang.Object "x") (instance? Object 1) (instance? java.lang.Object nil)])' '[true true false]'
+# find on a transient map answers without asking the Map check, so a library
+# check that denies it is not consulted; one that claims a transient SET as a
+# Map still makes it findable. Warm the call sites before registering.
+check '(let [m (transient {:a nil}) s (transient #{:a})
+             find-entry (fn [x] (find x :a))
+             unsupported (fn [] (try (find-entry s) (catch IllegalArgumentException _ :unsupported)))
+             accepts-set (atom false)
+             before [(find-entry m) (unsupported)]]
+         (clojure.core/__register-instance-check!
+           (fn [c v]
+             (when (= c "java.util.Map")
+               (cond (identical? v m) false
+                     (identical? v s) @accepts-set))))
+         [before (find-entry m) (apply find [m :a]) (unsupported)
+          (do (reset! accepts-set true) (find-entry s))])' '[[[:a nil] :unsupported] [:a nil] [:a nil] :unsupported [:a :a]]'
 # The source a binary serves for a namespace is jolt's own, not a same-named one
 # from a later install root — the vendored Grenadine ships a jolt.deps facade for
 # embedders. Roots are first-wins and the bake matches, but only for source: the
@@ -1019,7 +1034,7 @@ else
   fails=$((fails + 1))
 fi
 
-# A compile that starts inside another form's emit (a tier-up, an eval) gets
+# A compile that starts inside another form's emit (a nested eval) gets
 # emit state of its own: nothing it hoists lands in the outer form (#2193).
 nc_out="$($jolt run test/chez/nested-compile.clj 2>&1)"
 if printf '%s' "$nc_out" | grep -q 'NESTED-COMPILE OK'; then
@@ -1237,12 +1252,11 @@ fi
 # stops the require where it failed, and a target that requires a namespace the
 # caller is loading, or another target, is re-entry. Two passes over one AOT
 # cache and one set of files: the second loads from the cache what the first
-# compiled (once its worker is done; JOLT_AOT_TWO_STAGE=0 so the first miss
-# publishes), and must leave what the first left.
+# compiled, and must leave what the first left.
 mr_cache="$(mktemp -d)"
 mr_root="$(mktemp -d)"
 for mr_pass in cold warm; do
-  mr_out="$(JOLT_CACHE_DIR="$mr_cache" JOLT_AOT_TWO_STAGE=0 MULTIREQ_ROOT="$mr_root" $jolt run test/chez/multi-require.clj 2>&1)"
+  mr_out="$(JOLT_CACHE_DIR="$mr_cache" MULTIREQ_ROOT="$mr_root" $jolt run test/chez/multi-require.clj 2>&1)"
   if printf '%s' "$mr_out" | grep -q 'MULTI-REQUIRE OK'; then
     pass=$((pass + 1))
   else
@@ -1250,11 +1264,6 @@ for mr_pass in cold warm; do
     printf '%s\n' "$mr_out" | grep -E 'FAIL|rror' | head -8 | sed 's/^/    /'
     fails=$((fails + 1))
   fi
-  # the worker that fills the cache outlives the run; wait for it (60s at most)
-  mr_i=0
-  while [ -n "$(find "$mr_cache" -name 'aot-jobs-*.edn' 2>/dev/null)" ] && [ $mr_i -lt 120 ]; do
-    sleep 0.5; mr_i=$((mr_i + 1))
-  done
 done
 rm -rf "$mr_cache" "$mr_root" 2>/dev/null || true
 
@@ -1700,7 +1709,7 @@ fi
 # again with counters instead of loading that.
 profile_cache="$(mktemp -d)"
 profile_roots='{:paths ["test/chez/fixtures"]}'
-JOLT_CACHE_DIR="$profile_cache" JOLT_AOT_ASYNC=0 JOLT_AOT_TWO_STAGE=0 \
+JOLT_CACHE_DIR="$profile_cache" \
   $jolt -Sdeps "$profile_roots" run test/chez/fixtures/profile_env_main.clj >/dev/null 2>&1
 profile_env_err="$(JOLT_CACHE_DIR="$profile_cache" JOLT_PROFILE=1 \
   $jolt -Sdeps "$profile_roots" run test/chez/fixtures/profile_env_main.clj 2>&1 >/dev/null)"
@@ -1728,7 +1737,7 @@ fi
 # a fasl of the fixture an earlier plain run left in the AOT cache must not stand
 # in for the debug compile, or the throwing frame has no locals.
 debug_cache="$(mktemp -d)"
-JOLT_CACHE_DIR="$debug_cache" JOLT_AOT_ASYNC=0 JOLT_AOT_TWO_STAGE=0 \
+JOLT_CACHE_DIR="$debug_cache" \
   $jolt -Sdeps "$profile_roots" run test/chez/fixtures/debug_env_main.clj >/dev/null 2>&1
 debug_env_out="$(JOLT_CACHE_DIR="$debug_cache" JOLT_PROFILE=debug \
   $jolt -Sdeps "$profile_roots" run test/chez/fixtures/debug_env_main.clj 2>&1)"
@@ -2789,7 +2798,7 @@ jx_check "a nested require's wrapper passes through" '"Syntax error macroexpandi
 printf '(ns rqa.env)\n\n(when (System/getenv "RQ_BOOM") (/ 1 0))\n' > "$rq/src/rqa/env.clj"
 printf '%s\n' '(ns rqa.envm)' '(defn -main [& _] (let [e (try (require (quote rqa.env)) :ok (catch Throwable e e))] (prn (if (keyword? e) e [(ex-message e) (str (class (ex-cause e)))]))))' > "$rq/src/rqa/envm.clj"
 jx_check "a clean load fills the cache" ':ok' \
-         "$(JOLT_CACHE_DIR="$rq/cache" JOLT_AOT_TWO_STAGE=0 JOLT_AOT_ASYNC=0 JOLT_PWD="$rq" $jolt run -m rqa.envm 2>/dev/null | tail -1)"
+         "$(JOLT_CACHE_DIR="$rq/cache" JOLT_PWD="$rq" $jolt run -m rqa.envm 2>/dev/null | tail -1)"
 jx_check "a warm hit that throws still wraps" '["Syntax error macroexpanding at (rqa/env.clj:3:1)." "class java.lang.ArithmeticException"]' \
          "$(RQ_BOOM=1 JOLT_CACHE_DIR="$rq/cache" JOLT_PWD="$rq" $jolt run -m rqa.envm 2>/dev/null | tail -1)"
 rm -rf "$rq"

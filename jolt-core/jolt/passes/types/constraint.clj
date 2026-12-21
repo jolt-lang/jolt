@@ -14,8 +14,24 @@
 (defn fresh-var [state]
   {:var (swap! (:next state) inc)})
 
-(defn- var-type? [t]
+(defn var-type?
+  "Whether T is a type variable."
+  [t]
   (and (map? t) (some? (:var t))))
+
+(defn erase-vars
+  "T with every type variable widened to :any. A variable is only meaningful in
+  the state that made it, and each walk's state numbers from 1, so a type that
+  leaves the walk (a call's collected arg types, a field join) must carry none."
+  [t]
+  (cond
+    (var-type? t) :any
+    (not (map? t)) t
+    (vec-type? t) (mk-vec (erase-vars (velem t)))
+    (set-type? t) (mk-set (erase-vars (selem t)))
+    (struct-type? t)
+    (assoc t :struct (reduce-kv (fn [m k v] (assoc m k (erase-vars v))) {} (sfields t)))
+    :else t))
 
 (defn- arrow-type? [t]
   (and (map? t) (vector? (:arrow t)) (contains? t :ret)))

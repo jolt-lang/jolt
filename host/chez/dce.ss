@@ -189,16 +189,33 @@
 ;; it is a root of the compiler verdict (dce-needs-compiler?): what it calls,
 ;; and what it creates and may call later, are scanned. A defn whose BODY
 ;; evals is not one -- nothing runs until it is called, and the graph answers
-;; whether it is.
+;; whether it is. Evaluated metadata (^{:v (f)}) runs with the def, fn literal or
+;; not; a fn in it (deftest's :test) only binds.
 (define dce-kw-init  (keyword #f "init"))
 (define dce-kw-fn    (keyword #f "fn"))
 (define dce-kw-const (keyword #f "const"))
 (define (dce-def-init-runs? node)
   (and (eq? (jolt-get node dce-kw-op) dce-kw-def)
-       (let ((init (jolt-get node dce-kw-init)))
-         (and (not (jolt-nil? init))
-              (let ((op (jolt-get init dce-kw-op)))
-                (not (or (eq? op dce-kw-fn) (eq? op dce-kw-const))))))))
+       (let ((init (jolt-get node dce-kw-init))
+             (meta (jolt-get node dce-kw-meta-expr)))
+         (or (and (not (jolt-nil? init))
+                  (let ((op (jolt-get init dce-kw-op)))
+                    (not (or (eq? op dce-kw-fn) (eq? op dce-kw-const)))))
+             (and (not (jolt-nil? meta)) (dce-runs-code? meta))))))
+(define dce-kw-meta-expr (keyword #f "meta-expr"))
+(define dce-inert-ops
+  (map (lambda (n) (keyword #f n)) '("fn" "const" "quote" "var" "the-var" "regex")))
+(define dce-literal-ops (map (lambda (n) (keyword #f n)) '("map" "vector" "set")))
+(define (dce-runs-code? node)
+  (let ((op (jolt-get node dce-kw-op)))
+    (cond ((memq op dce-inert-ops) #f)
+          ;; a ^String tag, resolved to its Class
+          ((and (eq? op dce-kw-invoke)
+                (equal? (dce-invoke-fqn node) "jolt.host/jolt-class-for"))
+           #f)
+          ((memq op dce-literal-ops)
+           (dce-reduce-children (lambda (acc c) (or acc (dce-runs-code? c))) #f node))
+          (else #t))))
 
 ;; --- reference sets that gate the analysis ----------------------------------
 ;; A reference whose presence in reachable code forces keep-everything (the static
@@ -646,9 +663,9 @@
 ;; pass had spliced — core.async's go-macro walkers, which call `resolve` while
 ;; expanding a go body — bailed the shake of a program that never expands a go
 ;; form. dce-build-graph therefore returns the spliced set apart from the roots:
-;; dce-shake closes over roots alone for the bail scan, and over roots plus the
-;; spliced set for what the binary keeps, so a kept callee's load-time var
-;; lookups still find every def they name.
+;; dce-live-sets closes over roots for what runs, the bail scan's question, and
+;; over roots plus the spliced set for what the binary keeps, so a kept callee's
+;; load-time var lookups still find every def they name.
 ;; inline-spliced-fqns is host-contract.ss; loaded well before build.ss loads this.
 ;; A gated record's refs are not roots here: they go into GATED, ns -> refs,
 ;; for dce-reach to add once the namespace is live.
@@ -717,6 +734,22 @@
             reached)
           (loop (fold-left (lambda (rs ns) (append (hashtable-ref gated ns '()) rs)) roots new)
                 (append new live))))))
+
+;; What RECORDS run and what a shaken binary keeps, as (values runs kept). KEPT
+;; is RUNS plus the spliced callees, closed over what they reference. Such a
+;; callee is never called, but a def it references is emitted with it, and an
+;; init that runs code runs at load like any other: those inits are in RUNS too.
+(define (dce-live-sets records entry-main)
+  (let*-values (((edges roots spliced gated) (dce-build-graph records entry-main))
+                ((reached) (dce-reach edges roots gated)))
+    (if (null? spliced)
+        (values reached reached)
+        (let* ((kept (dce-reach edges (append spliced roots) gated))
+               (inits (filter (lambda (fqn) (and (hashtable-ref kept fqn #f)
+                                                 (not (hashtable-ref reached fqn #f))))
+                              (dce-app-init-roots records))))
+          (values (if (null? inits) reached (dce-reach edges (append inits roots) gated))
+                  kept)))))
 
 (define (dce-rec-reached? r reached)
   (cond ((dce-rec-gate-ns r) => (lambda (ns) (hashtable-ref reached (dce-ns-ref ns) #f)))
@@ -802,6 +835,51 @@
       records)
     (values bail (reverse why) (reverse hint) needs-compiler (reverse compile-why))))
 
+;; --- whole-program inference input -------------------------------------------
+;; A --tree-shake build drops the defs nothing reaches, so their calls must not
+;; type the params and record fields of the code it keeps. The input is chosen
+;; from the analyzed IR, before anything is emitted: inlining and folding remove
+;; references or move them to a caller, so this reach normally contains the
+;; final one. Where it does not (a reference only the back end writes, an inline
+;; that pulls a dead fn's callee back in), dce-wp-covers? sees it in the emitted
+;; records and the build emits again with every node.
+
+;; The nodes the program can run, of NODES (the analyzed top-level forms): the
+;; non-def forms, and the defs reached by the graph dce-shake walks. NODES itself
+;; when that code resolves vars at run time. NS-RECORDS carry the namespaces' own
+;; requires.
+(define (dce-wp-reachable-nodes nodes ns-records core-records entry-main allow)
+  (let* ((records (map (lambda (n)
+                         (let ((fqn (dce-def-fqn n)))
+                           (dce-rec (not fqn) fqn (dce-collect-refs '() n) "" (dce-def-init-runs? n))))
+                       nodes))
+         (all (append core-records ns-records records)))
+    (let*-values (((runs kept) (dce-live-sets all entry-main))
+                  ((bail why hint needs-compiler compile-why) (dce-bail-scan all runs allow)))
+      (if bail
+          nodes
+          (fold-right (lambda (n r acc) (if (dce-rec-reached? r runs) (cons n acc) acc))
+                      '() nodes records)))))
+
+;; Did WP-NODES, a filtered input, hold every app def the emitted program can
+;; run? Every non-def form is always in it.
+(define (dce-wp-covers? wp-nodes core-records app-records entry-main allow)
+  (let ((all (append core-records app-records))
+        (typed (make-hashtable string-hash string=?)))
+    (for-each (lambda (n)
+                (let ((fqn (dce-def-fqn n)))
+                  (when fqn (hashtable-set! typed fqn #t))))
+              wp-nodes)
+    (let*-values (((runs kept) (dce-live-sets all entry-main))
+                  ((bail why hint needs-compiler compile-why) (dce-bail-scan all runs allow)))
+      (and (not bail)
+           (for-all (lambda (r)
+                      (let ((fqn (dce-rec-fqn r)))
+                        (or (not fqn)
+                            (not (hashtable-ref runs fqn #f))
+                            (hashtable-contains? typed fqn))))
+                    app-records)))))
+
 ;; Kept records -> (values kept-strings n-defs n-kept-defs).
 (define (dce-partition records reached)
   (let loop ((rs records) (acc '()) (n 0) (k 0))
@@ -846,16 +924,10 @@
 ;; deps.edn key that would allow every def it named, so the path from
 ;; "skipped" to "kept" is one paste.
 (define (dce-shake core-records app-records entry-main allow)
-  (let-values (((edges roots spliced gated)
-                (dce-build-graph (append core-records app-records) entry-main)))
-    (let* ((reached (dce-reach edges roots gated))
-           ;; what the binary keeps: the reachable code, plus the spliced
-           ;; callees kept for frame identity closed over what they reference
-           (kept (if (null? spliced)
-                     reached
-                     (dce-reach edges (append spliced roots) gated))))
+  (let ((all (append core-records app-records)))
+    (let-values (((runs kept) (dce-live-sets all entry-main)))
       (let-values (((bail why hint needs-compiler compile-why)
-                    (dce-bail-scan (append core-records app-records) reached allow)))
+                    (dce-bail-scan all runs allow)))
         (let ((drop-compiler? (and (not bail) (not needs-compiler))))
           (cond
             (bail

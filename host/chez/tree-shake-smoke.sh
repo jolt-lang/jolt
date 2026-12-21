@@ -253,6 +253,77 @@ run_local_case allow-dynamic-partial-app app.core "" "" bail "" \
 run_local_case allow-dynamic-eval-app app.core "" "" bail "" \
   "  app.core/compute -> clojure.core/eval"
 
+# Whole-program inference types a shaken program from the code it keeps:
+# wp-dead-app's dead def calls hot with a string, and hot unboxes to fl* only
+# when that call is left out.
+run_local_case wp-dead-app app.core "" '"app.core" "dead"'
+if [ -d "$tmp/wp-dead-app-shake.build" ] && ! grep -q 'fl\*' "$tmp/wp-dead-app-shake.build"/app-[0-9]*.ss; then
+  echo "  - wp-dead-app: FAIL (the dead caller still widened hot: no fl* in the shaken app)"; fail=1
+fi
+# A fixpoint held under its cap (JOLT_WP_MAX_ROUNDS=0) does not converge: the
+# build says so, types nothing (no fl* for hot), and the binary still answers;
+# under JOLT_WP_REQUIRE_CONVERGENCE=1 it fails, after the JOLT_WP_EXPLAIN report.
+# A cap that is not a non-negative integer stops the build by name.
+wpdead="$root/test/chez/wp-dead-app"
+if [ -d "$wpdead" ]; then
+  wc_bin="$tmp/wp-dead-uncapped"
+  if ! env -u JOLT_WP_REQUIRE_CONVERGENCE JOLT_PWD="$wpdead" JOLT_WP_MAX_ROUNDS=0 \
+       "$jolt" build -m app.core -o "$wc_bin" --tree-shake >"$tmp/wpc-out" 2>"$tmp/wpc-err"; then
+    echo "  - wp-converge: FAIL (an unconverged build did not compile)"; tail -5 "$tmp/wpc-err" | sed 's/^/      /'; fail=1
+  elif ! grep -q 'warning: whole-program inference did not converge' "$tmp/wpc-err"; then
+    echo "  - wp-converge: FAIL (an unconverged build did not warn)"; fail=1
+  elif [ "$(cd "$wpdead" && "$wc_bin" 2>&1)" != "9.0" ]; then
+    echo "  - wp-converge: FAIL (the unconverged binary did not print 9.0)"; fail=1
+  else
+    echo "  - wp-converge: ok (an unconverged build warns and runs)"
+  fi
+  if JOLT_PWD="$wpdead" JOLT_WP_MAX_ROUNDS=0 JOLT_WP_EXPLAIN=1 JOLT_WP_REQUIRE_CONVERGENCE=1 \
+       "$jolt" build -m app.core -o "$tmp/wp-dead-strict" --tree-shake >"$tmp/wps-out" 2>"$tmp/wps-err"; then
+    echo "  - wp-converge: FAIL (JOLT_WP_REQUIRE_CONVERGENCE=1 built an unconverged program)"; fail=1
+  elif ! grep -q 'nothing is typed, it did not converge' "$tmp/wps-err"; then
+    echo "  - wp-converge: FAIL (the required-convergence failure came before the report)"; fail=1
+  else
+    echo "  - wp-converge: ok (JOLT_WP_REQUIRE_CONVERGENCE=1 reports, then fails)"
+  fi
+  for bad in bogus 1.5 -1; do
+    if JOLT_PWD="$wpdead" JOLT_WP_MAX_ROUNDS="$bad" \
+         "$jolt" build -m app.core -o "$tmp/wp-dead-bad" --tree-shake >"$tmp/wpb-out" 2>"$tmp/wpb-err"; then
+      echo "  - wp-converge: FAIL (JOLT_WP_MAX_ROUNDS=$bad was accepted)"; fail=1
+    elif ! grep -q 'JOLT_WP_MAX_ROUNDS must be a non-negative integer' "$tmp/wpb-err"; then
+      echo "  - wp-converge: FAIL (JOLT_WP_MAX_ROUNDS=$bad failed without naming it)"; fail=1
+    fi
+  done
+fi
+# Calls the fixpoint has to see or allow for, each of which gave a wrong answer
+# or crashed: from a macro's expander, ns metadata, a #tag's form, through #'f,
+# and to a ^:redef fn. The printed answers are the interpreter's.
+run_local_case wp-macro-app app.main "" ""
+run_local_case wp-open-calls-app app.core "" ""
+# Values the inference types: every way to write a record field, a field that
+# may be nil, an element that is not there. A wrong type crashes the binary.
+run_local_case wp-typed-values-app app.core "" ""
+# A dead fn's inlined callee keeps a def whose init runs at load, which only the
+# emitted program shows: the build emits twice, the second time from clean
+# inline and link state, so the forward reference still fails.
+JOLT_WP_TRACE=1 JOLT_WP_EXPLAIN=1 run_local_case wp-retry-app app.core "" ""
+if [ -f "$tmp/wp-retry-app-shake-out" ] && ! grep -q 'emitting again' "$tmp/wp-retry-app-shake-out"; then
+  echo "  - wp-retry-app: FAIL (the fixture no longer makes the build emit again)"; fail=1
+fi
+# JOLT_WP_EXPLAIN reports on the emission the binary is made of: once, though this
+# build inferred twice.
+if [ -f "$tmp/wp-retry-app-shake-err" ] \
+   && [ "$(grep -c '^whole-program inference:$' "$tmp/wp-retry-app-shake-err")" != 1 ]; then
+  echo "  - wp-retry-app: FAIL (want one whole-program inference report on stderr)"; fail=1
+  head -20 "$tmp/wp-retry-app-shake-err" | sed 's/^/      /'
+fi
+for c in "wp-open-calls-app:9.0 9 [1 4] 16 3.0 6" "wp-retry-app:threw 3 9.0" \
+         "wp-typed-values-app:ok"; do
+  b="$tmp/${c%%:*}-shake"
+  if [ -x "$b" ] && [ "$("$b" 2>&1 | tr '\n' ' ' | sed 's/ $//')" != "${c#*:}" ]; then
+    echo "  - ${c%%:*}: FAIL (want '${c#*:}', got '$("$b" 2>&1 | head -5)')"; fail=1
+  fi
+done
+
 # …and a WRONG vouch fails by name. allow-dynamic-wrong-app vouches for a
 # dynaload whose computed require RUNS at -main and names a namespace the build
 # never baked, with its source on the roots. The vouch lets every build drop

@@ -2,9 +2,7 @@
   (:require [jolt.scheme :as scm]))
 
 ;; Regression & soundness tests for jolt.backend-scheme.sentinel (lexical
-;; sentinel-throw lowering). Run with JOLT_TIERUP_THRESHOLD=1 (and with
-;; JOLT_TRACE=1) so every test exercises the compiled Chez emission rather than
-;; the Tier-0 interpreter.
+;; sentinel-throw lowering).
 
 (def my-sentinel (Exception. "sentinel"))
 (def mutable-sentinel (Exception. "orig"))
@@ -241,8 +239,7 @@
 
 ;; load-time-value's expression is hoisted to run as the unit loads, outside
 ;; the try: a throw in it is an ordinary throw, never a jump to the try's
-;; escape continuation, which does not exist there. The emission is checked
-;; because eval runs such a form in the tier-0 interpreter.
+;; escape continuation, which does not exist there.
 (defn check-load-time-value! []
   (let [ctx  (scm/call "make-analyze-ctx" "sentinel-throw-test")
         s    ((scm/proc "jolt-ce-emit")

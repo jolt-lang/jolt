@@ -1,18 +1,19 @@
 diff --git a/c/externs.h b/c/externs.h
-index 1a293aa..0f45a19 100644
+index 1a293aa..eadcf04 100644
 --- a/c/externs.h
 +++ b/c/externs.h
-@@ -284,7 +284,9 @@ extern ptr S_bytevector_uncompress(ptr dest_bv, iptr d_start, iptr d_count,
+@@ -284,7 +284,10 @@ extern ptr S_bytevector_uncompress(ptr dest_bv, iptr d_start, iptr d_count,
  /* thread.c */
  extern void S_thread_init(void);
  extern ptr S_create_thread_object(const char *who, ptr p_tc);
 +extern iptr S_convert_native_threads(void);
  #ifdef PTHREADS
 +extern uptr S_collections_done;
++extern uptr S_collect_requests;
  extern ptr S_fork_thread(ptr thunk);
  extern ptr S_make_mutex(void);
  extern void S_mutex_free(scheme_mutex_t *m);
-@@ -296,6 +298,7 @@ extern s_thread_cond_t *S_make_condition(void);
+@@ -296,6 +299,7 @@ extern s_thread_cond_t *S_make_condition(void);
  extern void S_condition_free(s_thread_cond_t *c);
  extern IBOOL S_condition_wait(s_thread_cond_t *c, scheme_mutex_t *m, ptr t);
  extern INT S_activate_thread(void);
@@ -116,8 +117,22 @@ index 638663a..b9c54f9 100644
      Sforeign_symbol("(cs)check_heap_enabledp", (void *)s_check_heap_enabledp);
      Sforeign_symbol("(cs)enable_check_heap", (void *)s_enable_check_heap);
      Sforeign_symbol("(cs)check_heap_errors", (void *)s_check_heap_errors);
+diff --git a/c/schsig.c b/c/schsig.c
+index e3442e6..df3ce82 100644
+--- a/c/schsig.c
++++ b/c/schsig.c
+@@ -585,6 +585,9 @@ void S_fire_collector(void) {
+    /* check again in case some other thread beat us to the punch */
+     if (!Sboolean_value(S_symbol_value(crp_id))) {
+ /* printf("firing collector nthreads = %d\n", list_length(S_threads)); fflush(stdout); */
++#ifdef PTHREADS
++      S_collect_requests += 1; /* for S_condition_wait */
++#endif
+       S_set_symbol_value(crp_id, Strue);
+       for (ls = S_threads; ls != Snil; ls = Scdr(ls))
+         SOMETHINGPENDING(THREADTC(Scar(ls))) = Strue;
 diff --git a/c/thread.c b/c/thread.c
-index bf11431..3bdbce0 100644
+index bf11431..b20b993 100644
 --- a/c/thread.c
 +++ b/c/thread.c
 @@ -15,6 +15,9 @@
@@ -146,7 +161,7 @@ index bf11431..3bdbce0 100644
  
      v = S_vector_in(tc, space_new, 0, n);
  
-@@ -188,6 +193,187 @@ ptr S_create_thread_object(const char *who, ptr p_tc) {
+@@ -188,6 +193,191 @@ ptr S_create_thread_object(const char *who, ptr p_tc) {
  }
  
  #ifdef PTHREADS
@@ -298,9 +313,13 @@ index bf11431..3bdbce0 100644
 +  return n;
 +}
 +
-+/* S_do_gc counts collections; a collect waiter records the count it
-+   converted native threads for (S_condition_wait). Both under the tc mutex. */
++/* S_do_gc counts collections. S_fire_collector counts collect requests, and
++   a collect waiter records the request it converted native threads for
++   (S_condition_wait): the request and not the collection, since a
++   collect-request-handler may end one without collecting. All under the tc
++   mutex. */
 +uptr S_collections_done;
++uptr S_collect_requests;
 +static uptr collect_waiters_converted = (uptr)-1;
 +
 +/* Back from C: claim the thread's place again. */
@@ -334,7 +353,7 @@ index bf11431..3bdbce0 100644
  IBOOL Sactivate_thread(void) { /* create or reactivate current thread */
    ptr tc = get_thread_context();
  
-@@ -199,7 +385,7 @@ IBOOL Sactivate_thread(void) { /* create or reactivate current thread */
+@@ -199,7 +389,7 @@ IBOOL Sactivate_thread(void) { /* create or reactivate current thread */
      s_thread_setspecific(S_tc_key, TO_VOIDP(THREADTC(thread)));
      return 1;
    } else {
@@ -343,7 +362,7 @@ index bf11431..3bdbce0 100644
      return 0;
    }
  }
-@@ -210,8 +396,8 @@ int S_activate_thread(void) { /* Like Sactivate_thread(), but returns a mode to
+@@ -210,8 +400,8 @@ int S_activate_thread(void) { /* Like Sactivate_thread(), but returns a mode to
    if (tc == (ptr)0) {
      Sactivate_thread();
      return unactivate_mode_destroy;
@@ -354,7 +373,7 @@ index bf11431..3bdbce0 100644
      return unactivate_mode_deactivate;
    } else
      return unactivate_mode_noop;
-@@ -233,7 +419,21 @@ void S_unactivate_thread(int mode) { /* Reverts a previous S_activate_thread() e
+@@ -233,7 +423,21 @@ void S_unactivate_thread(int mode) { /* Reverts a previous S_activate_thread() e
  
  void Sdeactivate_thread(void) { /* deactivate current thread */
    ptr tc = get_thread_context();
@@ -377,25 +396,25 @@ index bf11431..3bdbce0 100644
  }
  
  int Sdestroy_thread(void) { /* destroy current thread */
-@@ -540,6 +740,17 @@ IBOOL S_condition_wait(s_thread_cond_t *c, scheme_mutex_t *m, ptr t) {
+@@ -540,6 +744,17 @@ IBOOL S_condition_wait(s_thread_cond_t *c, scheme_mutex_t *m, ptr t) {
  
    is_collect = (c == &S_collect_cond || c == &S_collect_thread0_cond);
  
 +  /* a thread in a collect-safe call is still counted active: deactivate it
 +     on its behalf and let the caller look at the count again rather than
 +     wait for a thread that is not coming (see Sdeactivate_thread). Once per
-+     collection is enough: a thread that enters C after this walk sees the
++     request is enough: a thread that enters C after this walk sees the
 +     request already pending and deactivates itself, so the other waiters
 +     (every thread in the process, in a rendezvous) skip the walk. */
-+  if (is_collect && collect_waiters_converted != S_collections_done) {
-+    collect_waiters_converted = S_collections_done;
++  if (is_collect && collect_waiters_converted != S_collect_requests) {
++    collect_waiters_converted = S_collect_requests;
 +    if (S_convert_native_threads() > 0) return 1;
 +  }
 +
    if (is_collect) {
      /* Remember the index where we record this tc, because a thread
         might temporarily wait for collection, but then get woken
-@@ -590,3 +801,9 @@ IBOOL S_condition_wait(s_thread_cond_t *c, scheme_mutex_t *m, ptr t) {
+@@ -590,3 +805,9 @@ IBOOL S_condition_wait(s_thread_cond_t *c, scheme_mutex_t *m, ptr t) {
    }
  }
  #endif /* PTHREADS */

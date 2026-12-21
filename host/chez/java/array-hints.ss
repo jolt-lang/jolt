@@ -45,12 +45,6 @@
 
 ;; The JVM class a hint casts to: "[J", or "[Ljava.lang.Object;" for ^objects.
 (define (array-hint-class e) (na-kind-class-name e))
-;; The hint an IR node's :akind names (:longs -> 'long), for Tier-0, which
-;; reads the keyword's name; the back end spells it the same way.
-(define (array-hint-of-akind name)
-  (cdr (assoc name '(("doubles" . double) ("floats" . float) ("longs" . long) ("ints" . int)
-                     ("shorts" . short) ("bytes" . byte) ("chars" . char) ("booleans" . boolean)
-                     ("objects" . object)))))
 
 ;; The exception the cast of X raises, for operation OP: 'load (aget), 'store
 ;; (aset), 'length (alength) or 'clone (aclone). The JVM names the null

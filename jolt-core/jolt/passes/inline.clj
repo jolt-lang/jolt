@@ -98,20 +98,30 @@
 
 (def ^:private inline-budget 120)
 
-(defn- body-size*
-  "Node count of a body whose every op passes ok?. A disallowed op contributes a
-  number larger than any budget, so the caller's (<= size budget) test fails and
-  we never try to inline (or alpha-rename) such a body. Only reached for allowed
-  ops, so the shared child fold covers it exactly (leaves fold to 1)."
-  [node ok?]
-  (if (not (ok? (get node :op)))
-    100000
-    (reduce-ir-children (fn [acc c] (+ acc (body-size* c ok?))) 1 node)))
+(defn- size-up-to
+  "Node count of a body whose every op passes ok?, when that is at most limit;
+  limit + 1 otherwise, which fails the caller's (<= size limit) test so we never
+  try to inline (or alpha-rename) such a body. A disallowed op counts as over the
+  limit. The walk stops once the count passes the limit: a callee is weighed at
+  every candidate call site in every inline round, and a big one used to be
+  walked whole each time to learn it was more than 120 nodes."
+  [node ok? limit]
+  (let [n (volatile! 0)
+        over (inc limit)
+        walk (fn walk [_ c]
+               (when (<= @n limit)
+                 (if (ok? (get c :op))
+                   (do (vswap! n inc) (reduce-ir-children walk nil c))
+                   (vreset! n over)))
+               nil)]
+    (walk nil node)
+    (min @n over)))
 
 (defn- body-size
-  "Node count of an inline-eligible body (body-size*, over safe-ops)."
+  "Node count of an inline-eligible body over safe-ops, or more than
+  inline-budget when it is not one or is bigger (size-up-to)."
   [node]
-  (body-size* node safe-op?))
+  (size-up-to node safe-op? inline-budget))
 
 ;; Growth budget per top-level form. The per-site check above bounds one splice;
 ;; nothing bounded how many a form takes, so a mid-size callee at many sites grew
@@ -147,9 +157,11 @@
 
 (defn end-growth-budget! [] (reset! growth-left nil))
 
-(defn- growth-of [body args]
+(defn- growth-from [size args]
   ;; a call is the invoke node, its fn node and one node per arg
-  (max 0 (- (body-size body) (+ 2 (count args)))))
+  (max 0 (- size (+ 2 (count args)))))
+
+(defn- growth-of [body args] (growth-from (body-size body) args))
 
 (defn- growth-fits? [g]
   (let [left @growth-left] (or (nil? left) (<= g left))))
@@ -218,9 +230,7 @@
   (let [res (thread-bindings node env fresh
                              (fn [e nm f _] (assoc e nm {:op :local :name f}))
                              (fn [e init] [(subst init e cns) nil]))]
-    ;; a spliced :loop's names are renamed: its source no longer names them
-    (-> (assoc node :bindings (nth res 1) :body (subst (get node :body) (nth res 0) cns))
-        (dissoc :src-form :reenv))))
+    (assoc node :bindings (nth res 1) :body (subst (get node :body) (nth res 0) cns))))
 
 (defn- renamed [e nm] (get (get e nm) :name))
 
@@ -307,9 +317,7 @@
         arities (mapv (fn [a] (subst-arity a env cns)) (get node :arities))
         node (assoc node :arities arities)
         node (if self (assoc node :name (renamed env self)) node)]
-    ;; a copy's binders are renamed, so its :reenv no longer describes the env
-    ;; its source analyzes in: Tier-0 leaves a spliced fn interpreted
-    (dissoc (respliced-registration node outer cns) :reenv)))
+    (respliced-registration node outer cns)))
 
 (defn- subst
   "Substitute locals in node per env (a map name -> replacement IR node), and
@@ -472,8 +480,9 @@
   (let [params (get stash :params)
         body (get stash :body)]
     (and (= (count params) (count args))
-         (<= (body-size body) inline-budget)
-         (growth-fits? (growth-of body args))
+         (let [size (body-size body)]
+           (and (<= size inline-budget)
+                (growth-fits? (growth-from size args))))
          (body-closed? body (reduce conj #{} params))
          ;; a recur targeting the callee's own arity has no target
          ;; once the body leaves it
@@ -679,13 +688,16 @@
   guarded, and only a stash that carries a token can take one."
   [node ctx]
   (let [f (get node :fn)
-        stash (when (and (= :var (get f :op)) (not (get node :no-inline))
-                         ;; a protocol method's var holds defprotocol's generic
-                         ;; dispatcher, a plain one-arity fn; the back end calls
-                         ;; it through the receiver's dispatch vector, which its
-                         ;; spliced body (a by-name lookup) would replace
-                         (not (protocol-call-key ctx (get f :ns) (get f :name) (count (get node :args)))))
-                (inline-ir ctx (get f :ns) (get f :name)))]
+        ;; the stash first: most call sites have none, and it is one table
+        ;; read where the protocol question takes a lock
+        stash (when (and (= :var (get f :op)) (not (get node :no-inline)))
+                (let [st (inline-ir ctx (get f :ns) (get f :name))]
+                  ;; a protocol method's var holds defprotocol's generic
+                  ;; dispatcher, a plain one-arity fn; the back end calls it
+                  ;; through the receiver's dispatch vector, which its spliced
+                  ;; body (a by-name lookup) would replace
+                  (when (and st (not (protocol-call-key ctx (get f :ns) (get f :name) (count (get node :args)))))
+                    st)))]
     (cond
       (not (and stash (spliceable? stash f (get node :args) ctx))) node
       (guarded-inline? ctx) (if (get stash :token)
@@ -878,6 +890,11 @@
 (defn- all-vals-total? [node]
   (every? (fn [pr] (total? (nth pr 1))) (get node :pairs)))
 
+;; The field value V standing where a lookup read it. The lookup answered an
+;; Object on the JVM, so a flonum there is a boxed one: (/ (:x (->P 1.5)) 0)
+;; raises (jolt.passes.numeric boxed-result?).
+(defn- read-val [v] (assoc v :boxed-param true))
+
 (defn- map-val
   "The value IR at scalar key k in a const-key map node, or a nil constant when k
   is absent (struct-eligible literal: a missing key reads nil, like the back end)."
@@ -886,7 +903,7 @@
     (loop [i 0]
       (if (< i n)
         (let [pr (nth prs i)]
-          (if (= (get (nth pr 0) :val) k) (nth pr 1) (recur (inc i))))
+          (if (= (get (nth pr 0) :val) k) (read-val (nth pr 1)) (recur (inc i))))
         {:op :const :val nil}))))
 
 (defn lookup-key
@@ -1066,9 +1083,14 @@
 
 (defn- ctor-val
   "The positional arg IR at declared field k of record ctor node (shape rs). Only
-  called for a key known to be a field, so the index is always present."
+  called for a key known to be a field, so the index is always present. A
+  ^double field holds what its constructor widened the argument to."
   [ctor rs k]
-  (nth (get ctor :args) (field-index (get rs :fields) k)))
+  (let [i (field-index (get rs :fields) k) v (nth (get ctor :args) i)]
+    (read-val (if (and (= "double" (nth (vec (get rs :tags)) i nil))
+                       (not (and (= :const (get v :op)) (float? (get v :val)))))
+                (coerce-node :double v)
+                v))))
 
 (defn- collect-keys!
   "Accumulate (into atom acc) every constant-keyword lookup key applied to local
@@ -1110,7 +1132,7 @@
   [node nm src hoisted]
   (let [k (lookup-key node nm)]
     (if k
-      (let [h (get hoisted k)] (if h h (src-val src k)))
+      (let [h (get hoisted k)] (if h (read-val h) (src-val src k)))
       ;; the caller's escape check guarantees nm is never rebound below, so we
       ;; recurse uniformly into every child — leaving any lookup of nm
       ;; un-substituted would dangle.
@@ -1441,7 +1463,7 @@
         a (first (filter (fn [a] (and (nil? (get a :rest)) (= (count args) (count (get a :params)))))
                          (get (get hit :fn) :arities)))
         body (get a :body)]
-    (if (not (and pk a (<= (body-size* body spec-copy-op?) spec-budget) (recur-bound? body false)))
+    (if (not (and pk a (<= (size-up-to body spec-copy-op? spec-budget) spec-budget) (recur-bound? body false)))
       node
       (let [locals (mapv (fn [_] (fresh "sa")) args)
             fv (fresh "pf")

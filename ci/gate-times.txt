@@ -7,7 +7,7 @@ fibers 437
 devbootsmoke 376
 ffi 306
 unit 150
-unitcompiled 295
+unituncached 295
 shakelocal 278
 profilebuildsmoke 277
 filelock 274
@@ -47,8 +47,6 @@ gatebootsmoke 43
 largebytesgc 41
 narrowhash 40
 expandpreempt 38
-aotworkersmoke 37
-formcacheworker 25
 buildlibsmoke 37
 seeddefs 37
 largefxgc 34
@@ -76,13 +74,8 @@ directlink 21
 inline-body 21
 regexanchorprims 21
 zlibunit 21
-deferredfn 20
-tier0seam 20
-tier0 20
-tier0census 20
 corpustraced 130
 unittraced 165
-tier0parity 240
 ondemand 20
 guardedinline 20
 hostnilprim 20
@@ -93,7 +86,6 @@ arraymap 19
 errorreport 19
 fieldread 19
 emitstable 25
-formcache 30
 fnform 19
 hostarity 19
 monitorescape 19
@@ -241,5 +233,6 @@ regexdfacheck 0
 shelloutcheck 0
 versionsmoke 0
 vfaslbignums 0
+vfaslselfclosure 0
 vfaslstrings 0
 iridentity 10

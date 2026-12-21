@@ -1066,30 +1066,42 @@
       (jolt-host-throwable/nil-cause canonical msg)
       (jolt-host-throwable canonical msg cause)))
 (define (make-exc-ctor canonical)
-  (lambda args
-    (let* ((a0 (if (pair? args) (car args) jolt-nil))
-           (rest (if (pair? args) (cdr args) '()))
-           (cause (if (pair? rest) (car rest) jolt-nil)))
-      (cond
-        ;; (E. msg cause enableSuppression writableStackTrace)
-        ((and (pair? rest) (pair? (cdr rest)))
-         (let ((t (throwable-given canonical (if (or (string? a0) (jolt-nil? a0)) a0 (jolt-str-render-one a0)) cause)))
-           (when (and (pair? (cddr rest)) (null? (cdddr rest)) (not (jolt-truthy? (cadr rest))))
-             (throwable-disable-suppression! t))
-           t))
-        ((string? a0) (if (pair? rest)
-                          (throwable-given canonical a0 cause)
-                          (jolt-host-throwable canonical a0)))
-        ((jolt-nil? a0) (if (pair? rest)
-                            (throwable-given canonical jolt-nil cause)
-                            (jolt-host-throwable canonical jolt-nil)))
-        ;; (E. cause): a lone throwable arg is the cause, and the message is the
-        ;; cause's toString, as Throwable(Throwable) sets it on the JVM —
-        ;; (ExecutionException. (IllegalStateException. "bad")) has the message
-        ;; "java.lang.IllegalStateException: bad", not nil.
-        ((and (null? rest) (ex-info-map? a0))
-         (jolt-host-throwable canonical (jolt-str-render-one a0) a0))
-        (else (jolt-host-throwable canonical (jolt-str-render-one a0) cause))))))
+  (if (string=? canonical "clojure.lang.ExceptionInfo")
+      ;; ExceptionInfo(String msg, IPersistentMap data[, Throwable cause]):
+      ;; the second argument is the data map, not a cause.
+      (lambda args
+        (let* ((a0 (if (pair? args) (car args) jolt-nil))
+               (rest (if (pair? args) (cdr args) '()))
+               (data (if (pair? rest) (car rest) jolt-nil))
+               (cause (if (and (pair? rest) (pair? (cdr rest))) (cadr rest) jolt-nil))
+               (msg (if (or (string? a0) (jolt-nil? a0)) a0 (jolt-str-render-one a0))))
+          (if (jolt-nil? cause)
+              (jolt-ex-info msg data)
+              (jolt-ex-info msg data cause))))
+      (lambda args
+        (let* ((a0 (if (pair? args) (car args) jolt-nil))
+               (rest (if (pair? args) (cdr args) '()))
+               (cause (if (pair? rest) (car rest) jolt-nil)))
+          (cond
+            ;; (E. msg cause enableSuppression writableStackTrace)
+            ((and (pair? rest) (pair? (cdr rest)))
+             (let ((t (throwable-given canonical (if (or (string? a0) (jolt-nil? a0)) a0 (jolt-str-render-one a0)) cause)))
+               (when (and (pair? (cddr rest)) (null? (cdddr rest)) (not (jolt-truthy? (cadr rest))))
+                 (throwable-disable-suppression! t))
+               t))
+            ((string? a0) (if (pair? rest)
+                              (throwable-given canonical a0 cause)
+                              (jolt-host-throwable canonical a0)))
+            ((jolt-nil? a0) (if (pair? rest)
+                                (throwable-given canonical jolt-nil cause)
+                                (jolt-host-throwable canonical jolt-nil)))
+            ;; (E. cause): a lone throwable arg is the cause, and the message is the
+            ;; cause's toString, as Throwable(Throwable) sets it on the JVM —
+            ;; (ExecutionException. (IllegalStateException. "bad")) has the message
+            ;; "java.lang.IllegalStateException: bad", not nil.
+            ((and (null? rest) (ex-info-map? a0))
+             (jolt-host-throwable canonical (jolt-str-render-one a0) a0))
+            (else (jolt-host-throwable canonical (jolt-str-render-one a0) cause)))))))
 
 ;; toString (str/print) for throwable records: Throwable's "ClassName: message",
 ;; the ": message" dropped when there is none. Only ExceptionInfo's own toString
@@ -1371,6 +1383,17 @@
                        (hashtable-set! throwable-cause-tbl cur (list jolt-nil))))
                    (jolt-ex-info-record-error-offset-set! cur (vector jolt-nil 0 jolt-nil ex)))))
           (loop n)))))
+
+;; SQLException is Iterable: each exception of the next chain, followed by the
+;; causes under it.
+(define (sql-exception-throwables obj)
+  (let loop ((e obj) (acc '()))
+    (if (jolt-nil? e)
+        (reverse acc)
+        (loop (sql-exception-next e)
+              (let causes ((c (throwable-cause e)) (acc (cons e acc)))
+                (if (jolt-nil? c) acc (causes (throwable-cause c) (cons c acc))))))))
+(register-seq-arm-last! sql-exception? (lambda (x) (list->cseq (sql-exception-throwables x))))
 
 (define (throwable-method obj name args)
   (cond
@@ -1736,10 +1759,15 @@
 (register-method-sig! "java.util.Collection" "toArray" #f '() "[Ljava.lang.Object;")
 (register-method-sig! "java.util.Collection" "toArray" #f '("[Ljava.lang.Object;") "[Ljava.lang.Object;")
 (register-method-sig! "java.util.Collection" "toArray" #f '("java.util.function.IntFunction") "[Ljava.lang.Object;")
-;; Objects.checkIndex: the long overload behaves differently (no wrap), so a
-;; call resolved to it takes its own member
+;; Objects.checkIndex, checkFromToIndex and checkFromIndexSize: the long
+;; overloads behave differently (no wrap), so a call resolved to one takes its
+;; own member
 (register-static-method! "java.util.Objects" "checkIndex" '("int" "int") "int")
 (register-static-method! "java.util.Objects" "checkIndex" '("long" "long") "long" "checkIndex(long)")
+(register-static-method! "java.util.Objects" "checkFromToIndex" '("int" "int" "int") "int")
+(register-static-method! "java.util.Objects" "checkFromToIndex" '("long" "long" "long") "long" "checkFromToIndex(long)")
+(register-static-method! "java.util.Objects" "checkFromIndexSize" '("int" "int" "int") "int")
+(register-static-method! "java.util.Objects" "checkFromIndexSize" '("long" "long" "long") "long" "checkFromIndexSize(long)")
 ;; UUID, URI, File
 (register-static-method! "java.util.UUID" "randomUUID" '() "java.util.UUID")
 (register-static-method! "java.util.UUID" "fromString" '("java.lang.String") "java.util.UUID")

@@ -619,5 +619,13 @@
               (cls "(guard (e (#t #f)) (jolt-invoke2 (var-deref \"clojure.core\" \"__import\") 1 2))")
               '(#t #f #f)))
 
+;; Evaluated metadata runs when its def does, so an eval there needs the compiler
+;; even when nothing reaches the def (a built binary died at boot without it).
+(let ((runs? (lambda (src) (dce-def-init-runs? (analyze (make-analyze-ctx "app.core") (jolt-ce-read src))))))
+  (gate-check "init-runs: a call in a def's metadata" (runs? "(def ^{:v (eval '(+ 1 2))} y 1)") #t)
+  (gate-check "init-runs: a call nested in it" (runs? "(def ^{:v [1 {:k (eval '(+ 1 2))}]} y 1)") #t)
+  (gate-check "init-runs: a fn in it only binds" (runs? "(def ^{:test (fn [] (eval 1))} y 1)") #f)
+  (gate-check "init-runs: nor does a type tag" (runs? "(def ^String y (fn [] 1))") #f))
+
 (gate-summary "dce-refs")
 

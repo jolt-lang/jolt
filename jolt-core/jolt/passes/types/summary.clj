@@ -1,25 +1,25 @@
 (ns jolt.passes.types.summary
-  "Constrained function summaries and direct-call success checking."
+  "Constrained function summaries for jolt.passes.types: what a fn literal
+  returns in terms of its arguments' types, built once with a type variable per
+  param and instantiated at each direct call, plus the requirements its body
+  provably places on them. The inference walk calls in here; nothing here
+  recurses into it except through the infer fn it is handed."
   (:require [jolt.ir :as ir]
             [jolt.op-registry :as op-registry]
             [jolt.passes.types.check :refer [type-name not-number?]]
             [jolt.passes.types.constraint :as c]
-            [jolt.passes.types.lattice :refer [join erase-decl struct-safe? mark-struct]]))
+            [jolt.passes.types.lattice :refer [join erase-decl]]))
 
 (defn- ty [r] (nth r 0))
 (defn- nd [r] (nth r 1))
 (defn- nds [orig rs] (ir/keep-mapped orig rs nd))
 
-(defn infer-local [local-hint node tenv env]
-  (let [binding (get tenv (get node :name))]
-    (if (:fn-scheme binding)
-      [:any node]
-      (let [t (if (or (nil? binding) (= :any binding))
-                (local-hint node binding env)
-                binding)]
-        [t (if (struct-safe? t) (mark-struct node t) node)]))))
-
-(defn infer-seeded [infer node seeds tenv env]
+(defn infer-seeded
+  "Infer a fn literal with params seeded by index (seeds: param-index -> type),
+  other params :any, captured locals from tenv. Returns [ret-type node'], ret the
+  join of the arities' tail types. A seeded :double param becomes a ^double
+  nhint (a reduce accumulator over 0.0) so the numeric pass unboxes it."
+  [infer node seeds tenv env]
   (let [res (mapv (fn [a]
                     (let [params (get a :params)
                           pe (reduce (fn [e i]
@@ -33,36 +33,18 @@
                                      {} (range (count params)))
                           br (infer (get a :body) pe env)
                           ret-ty (ty br)]
-                      [(ty br) (ir/ann-ir (ir/assoc-ir a :body (nd br)) :nhints
-                                 (let [existing (into {} (get a :nhints))]
-                                   (if (= ret-ty :double) (merge nh existing) existing)))]))
+                      [ret-ty (ir/ann-ir (ir/assoc-ir a :body (nd br)) :nhints
+                                (let [existing (into {} (get a :nhints))]
+                                  (if (= ret-ty :double) (merge nh existing) existing)))]))
                   (get node :arities))
         rets (mapv (fn [r] (erase-decl (ty r))) res)
         ret (if (empty? rets) :any (reduce join (first rets) (rest rets)))]
     [ret (ir/assoc-ir node :arities (nds (get node :arities) res))]))
 
-(defn infer-let [infer build-summary node tenv env]
-  (let [binds (get node :bindings)
-        recursive? (ir/letrec? node)
-        initial (if recursive?
-                  (reduce (fn [te b] (assoc te (nth b 0) :any)) tenv binds)
-                  tenv)
-        result (loop [i 0 te initial out []]
-                 (if (< i (count binds))
-                   (let [name (nth (nth binds i) 0)
-                         init (nth (nth binds i) 1)
-                         built (when-not recursive? (build-summary init te env))
-                         inferred (when-not built (infer init te env))
-                         summary (:summary built)
-                         t (if summary {:fn-scheme summary}
-                               (let [t (ty inferred)] (if (nil? t) :any t)))
-                         init-node (if built (:node built) (nd inferred))]
-                     (recur (inc i) (assoc te name t) (conj out [name init-node])))
-                   [te out]))
-        body (infer (get node :body) (nth result 0) env)]
-    [(ty body)
-     (ir/assoc-ir node :bindings (ir/keep-bindings binds (nth result 1)) :body (nd body))]))
-
+;; A requirement is an argument a numeric op of the body is handed on every run
+;; of the body that returns or throws past it: the op is not under a branch, a
+;; nested fn, a catching try or a node this pass does not know
+;; (:summary-conditional?), and the argument is the param itself.
 (defn collect-requirements! [call arg-types env]
   (when (and (:summary? env) (not (:summary-conditional? env)) (:cn call)
              (contains? op-registry/num-arg-ops (:cn call))
@@ -92,33 +74,42 @@
                      (str "argument " (inc argpos) " to a local function is "
                           (type-name t) ", which its body provably rejects"))}))))
 
+;; Both types are sound for the call, so the one under the other is kept; of two
+;; that do not compare, the summary's, which saw the arguments.
 (defn- precise-result [summary fallback]
-  (if (nil? fallback)
-    summary
-    (let [joined (join summary fallback)]
-      (cond (= joined fallback) summary
-            (= joined summary) fallback
-            :else summary))))
+  (let [joined (join summary fallback)]
+    (if (= joined summary) fallback summary)))
 
-(defn call-result [summary args env pos fnode fallback]
-  (let [state (get env :cstate)
+(defn call-result
+  "The type of a direct call to a fn with SUMMARY given its ARG-TYPES, no less
+  precise than FALLBACK (what the call types as without the summary). An
+  argument the body provably rejects is reported, and the call keeps FALLBACK:
+  the diagnostic is the finding, not a type for code past it."
+  [summary arg-types env pos fnode fallback]
+  ;; a caller's ^String is its own contract, and no proof for the callee
+  (let [arg-types (mapv erase-decl arg-types)
+        state (get env :cstate)
         instantiated (instantiate-summary state summary)
         params (:arrow instantiated)]
-    (if (not= (count params) (count args))
-      :any
-      (let [unified (mapv (fn [p a] (c/unify state p a)) params args)
-            conflict (first (keep-indexed (fn [i u] (when (= :none u) i)) unified))]
-        (if (some? conflict)
-          (do (report-rejection! env pos conflict (nth args conflict) fnode) :none)
-          (let [rejected (some (fn [[t domain argpos]]
-                                 (let [actual (c/resolve-type state t)]
-                                   (when (and (= :num domain) (not-number? actual))
-                                     [argpos actual])))
-                               (:requires instantiated))]
-            (if rejected
-              (do (report-rejection! env pos (nth rejected 0) (nth rejected 1) fnode) :none)
-              (precise-result (c/ground state (:ret instantiated)) fallback))))))))
+    (if (not= (count params) (count arg-types))
+      fallback
+      (let [unified (mapv (fn [p a] (c/unify state p a)) params arg-types)
+            conflict (first (keep-indexed (fn [i u] (when (= :none u) i)) unified))
+            rejected (if (some? conflict)
+                       [conflict (nth arg-types conflict)]
+                       (some (fn [[t domain argpos]]
+                               (let [actual (c/resolve-type state t)]
+                                 (when (and (= :num domain) (not-number? actual))
+                                   [argpos actual])))
+                             (:requires instantiated)))]
+        (if rejected
+          (do (report-rejection! env pos (nth rejected 0) (nth rejected 1) fnode) fallback)
+          (precise-result (c/ground state (:ret instantiated)) fallback))))))
 
+;; One fixed arity, no rest param and no hint of any kind: a hint is a contract
+;; the body's emit relies on, which a summary over bare variables would not see.
+;; A top-level defn names its fn (allow-named?); a named local fn can call
+;; itself by that name, which its summary would not cover.
 (defn- eligible-fn? [node allow-named?]
   (and (= :fn (get node :op))
        (or allow-named? (nil? (get node :name)))
@@ -133,6 +124,9 @@
               (empty? (get a :uphints))))))
 
 (defn build
+  "{:summary s :node node'} for an eligible fn literal NODE, or nil. The body is
+  inferred with a fresh type variable per param, as a fn body of its own: the
+  enclosing fn's self/loop context and branch state do not reach it (infer-fn)."
   ([infer-fn node tenv env] (build infer-fn node tenv env false))
   ([infer-fn node tenv env allow-named?]
    (when (eligible-fn? node allow-named?)
@@ -142,7 +136,10 @@
            seeds (into {} (map-indexed (fn [i t] [i t]) vars))
            param-pos (into {} (map-indexed (fn [i t] [(:var t) i]) vars))
            requirements (atom [])
-           sub (assoc env :summary? true :summary-params param-pos :requirements requirements)
+           sub (assoc env :summary? true :summary-conditional? false
+                      :summary-params param-pos :requirements requirements
+                      :self-name nil :self-key nil :self-params nil
+                      :in-loop? false :loop-recurs nil)
            result (infer-fn node seeds tenv sub)
            generalized (c/generalize state tenv
                                      {:arrow vars :ret (nth result 0)
@@ -154,36 +151,33 @@
                   :requires (:requires t)}
         :node (nth result 1)}))))
 
-(defn- var-key [node]
-  (str (get node :ns) "/" (get node :name)))
-
-(defn collect-defs! [mk-env infer-fn unit nodes]
+(defn collect-defs!
+  "Summarize each def in SPEC (jolt.passes.types.program/wp-specializable) whose
+  var a call can only reach that body: not ^:redef/^:dynamic. MK-ENV makes a
+  fresh walk env for the unit."
+  [mk-env infer-fn unit nodes spec]
   (reset! (:fn-summaries unit) {})
-  (let [counts (reduce (fn [m node]
-                         (if (= :def (get node :op))
-                           (update m (var-key node) (fnil inc 0))
-                           m))
-                       {} nodes)
-        invalid (reduce (fn [s node]
-                          (if (and (= :def (get node :op))
-                                   (or (not= 1 (get counts (var-key node)))
-                                       (get (get node :meta) :dynamic)
-                                       (ir/closed-world-opt-out? (get node :meta))))
-                            (conj s (var-key node))
-                            s))
-                        #{} nodes)]
-    (reset! (:invalid-vars unit) invalid)
-    (doseq [node nodes
-            :when (and (= :def (get node :op))
-                       (not (contains? invalid (var-key node))))]
-      (let [env (mk-env unit false false)]
-        (when-let [built (build infer-fn (get node :init) {} env true)]
-          (swap! (:fn-summaries unit) assoc (var-key node) (:summary built)))))))
+  (doseq [node nodes
+          :when (= :def (get node :op))
+          :let [k (str (get node :ns) "/" (get node :name)) s (get spec k)]
+          :when (and s (not (:rebindable? s)))]
+    (when-let [built (build infer-fn (get node :init) {} (mk-env unit false false) true)]
+      (swap! (:fn-summaries unit) assoc k (:summary built)))))
 
 (defn- all-any-env [params]
   (reduce (fn [e p] (assoc e p :any)) {} params))
 
-(defn check-user-call [infer-count key sig arg-types pos env]
+(defn check-user-call
+  "Strict mode: report a call to a registered user fn that provably throws —
+  either a WRONG ARITY (the registered fn has one fixed arity, so a different
+  arg count always throws) or an argument whose concrete type the body
+  rejects. For the latter, re-check the body with ONLY that parameter bound to
+  its arg type (others :any); a diagnostic the all-:any body did not already
+  have means the argument alone is provably wrong. Monotonic — binding a
+  concrete type can only ADD error-domain hits — so no false positive.
+  Cycle-guarded (env's checking-set) so mutually recursive fns terminate.
+  INFER-COUNT types a body under a tenv and answers its diagnostic count."
+  [infer-count key sig arg-types pos env]
   (let [cset (get env :checking-set)]
     (when (not (contains? @cset key))
       (let [prev @cset]
@@ -194,10 +188,16 @@
               nargs (count arg-types)
               memo (get env :diag-memo)]
           (if (not= npar nargs)
+            ;; arity is provably wrong regardless of types — report and stop (the
+            ;; per-arg type re-check would bind params positionally, meaningless
+            ;; under a mismatch)
             (swap! (get env :diags) conj
                    {:op :user-call :type :arity :level :warn :pos pos
                     :msg (str "wrong number of args (" nargs ") passed to `"
                               (:name sig) "` (expected " npar ")")})
+            ;; each probe is memoized by [key i argtype] so the same fn re-checked
+            ;; across call sites in this form re-infers its body at most once per
+            ;; (param, type).
             (let [base-env (all-any-env params)
                   base (let [bk [:base key]]
                          (if (contains? @memo bk)

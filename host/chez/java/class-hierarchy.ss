@@ -1052,7 +1052,7 @@
 (jch-register-supers! "java.lang.IllegalAccessException" '("java.lang.ReflectiveOperationException"))
 (jch-register-supers! "java.lang.CloneNotSupportedException" '("java.lang.Exception"))
 (jch-register-supers! "java.util.concurrent.CancellationException" '("java.lang.IllegalStateException"))
-(jch-register-supers! "java.sql.SQLException" '("java.lang.Exception"))
+(jch-register-supers! "java.sql.SQLException" '("java.lang.Exception" "java.lang.Iterable"))
 (jch-register-supers! "java.sql.BatchUpdateException" '("java.sql.SQLException"))
 ;; The rest of the java.sql.SQLException family JDBC drivers throw (next.jdbc
 ;; code catches these by name). Every one takes SQLException's
@@ -1618,6 +1618,10 @@
 ;; (instance? java.util.concurrent.locks.Lock a-reentrant-lock) was false.
 (jch-register-supers! "java.util.concurrent.locks.Lock" '())
 (jch-mark-interface! "java.util.concurrent.locks.Lock")
+(jch-register-supers! "java.util.concurrent.locks.Condition" '())
+(jch-mark-interface! "java.util.concurrent.locks.Condition")
+(jch-register-supers! "java.util.concurrent.locks.AbstractQueuedSynchronizer$ConditionObject"
+                      '("java.util.concurrent.locks.Condition" "java.io.Serializable"))
 (jch-register-supers! "java.util.concurrent.locks.ReentrantLock"
                       '("java.util.concurrent.locks.Lock" "java.io.Serializable"))
 (jch-register-supers! "java.util.concurrent.CountDownLatch" '())
@@ -1648,6 +1652,10 @@
 (jch-mark-interface! "java.time.temporal.TemporalAdjuster")
 (jch-register-supers! "java.time.temporal.TemporalAmount" '())
 (jch-mark-interface! "java.time.temporal.TemporalAmount")
+(jch-register-supers! "java.time.temporal.TemporalField" '())
+(jch-mark-interface! "java.time.temporal.TemporalField")
+(jch-register-supers! "java.time.temporal.TemporalUnit" '())
+(jch-mark-interface! "java.time.temporal.TemporalUnit")
 ;; java.time.chrono super-interfaces the concrete date/time classes implement
 (jch-register-supers! "java.time.chrono.ChronoLocalDate" '("java.time.temporal.Temporal" "java.time.temporal.TemporalAdjuster" "java.lang.Comparable"))
 (jch-mark-interface! "java.time.chrono.ChronoLocalDate")
@@ -1670,8 +1678,13 @@
 (jch-register-supers! "java.time.ZoneId" '())
 (jch-register-supers! "java.time.ZoneOffset" '("java.time.ZoneId" "java.time.temporal.TemporalAccessor" "java.time.temporal.TemporalAdjuster" "java.lang.Comparable"))
 (jch-register-supers! "java.time.zone.ZoneRules" '())
-(jch-register-supers! "java.time.temporal.ChronoUnit" '())
-(jch-register-supers! "java.time.temporal.ChronoField" '())
+(jch-register-supers! "java.time.temporal.ChronoUnit" '("java.time.temporal.TemporalUnit"))
+(jch-register-supers! "java.time.temporal.ChronoField" '("java.time.temporal.TemporalField"))
+(jch-register-supers! "java.time.temporal.IsoFields" '())
+(jch-register-supers! "java.time.temporal.JulianFields" '())
+(jch-register-supers! "java.time.temporal.IsoFields$Field" '("java.time.temporal.TemporalField"))
+(jch-register-supers! "java.time.temporal.JulianFields$Field" '("java.time.temporal.TemporalField"))
+(jch-register-supers! "java.time.temporal.IsoFields$Unit" '("java.time.temporal.TemporalUnit"))
 (jch-register-supers! "java.time.Month" '("java.time.temporal.TemporalAccessor" "java.time.temporal.TemporalAdjuster"))
 (jch-register-supers! "java.time.DayOfWeek" '("java.time.temporal.TemporalAccessor" "java.time.temporal.TemporalAdjuster"))
 (jch-register-supers! "java.time.MonthDay" '("java.time.temporal.TemporalAccessor" "java.time.temporal.TemporalAdjuster" "java.lang.Comparable" "java.io.Serializable"))
@@ -1993,6 +2006,7 @@
     ("atomic-boolean" . "java.util.concurrent.atomic.AtomicBoolean")
     ("atomic-reference" . "java.util.concurrent.atomic.AtomicReference")
     ("reentrant-lock" . "java.util.concurrent.locks.ReentrantLock")
+    ("condition" . "java.util.concurrent.locks.AbstractQueuedSynchronizer$ConditionObject")
     ("count-down-latch" . "java.util.concurrent.CountDownLatch")
     ("timer" . "java.util.Timer")
     ("signal" . "sun.misc.Signal")
