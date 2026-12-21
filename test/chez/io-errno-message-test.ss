@@ -74,5 +74,15 @@
     (call-with-values (lambda () (io-call+errno (c-access "/nonexistent-jolt-path" 0))) list)
     '(-1 2))
 
+;; A jolt throw raises ONE condition, a &jolt-throw that is also a &message
+;; (rt.ss jolt-raise-thrown): Scheme code that reads only the message, such as
+;; Chez's own report of a condition that leaks, still gets the throwable's text.
+(let ((raw (guard (e (#t e)) (jolt-throw (jolt-host-throwable "java.lang.Exception" "raw-test")))))
+  (ok "a jolt throw's condition is the throw and carries its message"
+      (list (jolt-throw-condition? raw) (message-condition? raw) (condition-message raw)
+            (length (simple-conditions raw))
+            (jolt-ex-info-record-message (jolt-unwrap-throw raw)))
+      '(#t #t "raw-test" 1 "raw-test")))
+
 (printf "io-errno-message: ~a checks, ~a failures\n" total fails)
 (exit (if (= fails 0) 0 1))

@@ -229,6 +229,40 @@
          (catch Exception e (if (identical? e my-sentinel) (throw my-sentinel) (throw e))))
     (catch Exception e (if (identical? e my-sentinel) :outer (throw e)))))
 
+;; The nested catches are the shape core.match emits around sequence tests and
+;; guards. A guard or action may also throw the sentinel through a call.
+(defn f-match-guard [pred action xs]
+  (try
+    (if (and (sequential? xs) (seq xs))
+      (try
+        (let [x (first xs)]
+          (if (and (pred x) (empty? (rest xs)))
+            (action x)
+            (throw my-sentinel)))
+        (catch Exception e
+          (if (identical? e my-sentinel) (throw my-sentinel) (throw e))))
+      (throw my-sentinel))
+    (catch Exception e
+      (if (identical? e my-sentinel) [:fallback xs] (throw e)))))
+
+(defn check-match-guard! []
+  (let [failure (Exception. "sentinel")
+        fail    (fn [_] (throw failure))
+        fatal   (fn [_] (throw my-error))]
+    (dotimes [_ 10]
+      (assert (= :hit (f-match-guard int? (constantly :hit) '(1))))
+      (assert (= [:fallback '(:x)] (f-match-guard int? fail '(:x))))
+      (assert (= [:fallback '(1 2)] (f-match-guard int? fail '(1 2))))
+      (assert (= [:fallback nil] (f-match-guard fail fail nil)))
+      (assert (= [:fallback '(1)]
+                 (f-match-guard (fn [_] (throw my-sentinel)) fail '(1))))
+      (assert (= [:fallback '(1)]
+                 (f-match-guard int? (fn [_] (throw my-sentinel)) '(1))))
+      (assert (identical? failure
+                          (try (f-match-guard fail identity '(1)) nil (catch Exception e e))))
+      (assert (identical? my-error
+                          (try (f-match-guard int? fatal '(1)) nil (catch Error e e)))))))
+
 ;; A local sentinel jumping out through a finally still runs the finally.
 (defn f-local-through-finally []
   (let [s (Exception. "x") log (atom [])]
@@ -282,6 +316,8 @@
         s8 (compile-str (mk-nest 8))
         ratio (/ (double (count s8)) (double (count s2)))]
     (assert (.contains s2 "jolt-lex-bt") "Expected lexical sentinel lowering (jolt-lex-bt) in emitted Scheme")
+    (assert (not (re-find #"\(_gk\$\d+ jolt-lex-bt\)" s2))
+            "A tail-position mismatch should return through its guard without an escape")
     (assert (< ratio 6.0)
             (format "Expected linear emitted size across nesting depth (d2=%d d8=%d ratio=%.2fx)"
                     (count s2) (count s8) ratio))
@@ -313,6 +349,7 @@
 (check-many "letfn"                  :handled        #(f-letfn true))
 (check-many "handler rethrows outer" :outer          #(f-handler-rethrows-outer true))
 (check-many "local through finally"  [:caught [:fin]] #(f-local-through-finally))
+(check-match-guard!)
 
 (let [bomb (Bomb.)]
   (check-many "adv lazy-seq first"    :handled #(adv-lazy-first (lazy-seq (throw my-sentinel))))

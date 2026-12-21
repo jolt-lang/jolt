@@ -2129,7 +2129,9 @@
 
 
 
-(define-condition-type &jolt-throw &condition
+;; Inherit &message so raise and the catch can pass one condition through
+;; without allocating or searching a compound condition.
+(define-condition-type &jolt-throw &message
   make-jolt-throw-condition jolt-throw-condition?
   (value jolt-throw-condition-value))
 ;; Fallback &message for a leaked condition; the real message always comes from
@@ -2233,12 +2235,12 @@
         (jolt-raise-thrown v)
         (call/cc (lambda (k)
                    (jolt-throw-cont (cons v k))
-                   (jolt-throw-sitep (jolt-site-snapshot))
-                   (jolt-remember-throw! v k (jolt-throw-sitep))
-                   (jolt-raise-thrown v))))))
+                   (let ((site (jolt-site-snapshot)))
+                     (jolt-throw-sitep site)
+                     (jolt-remember-throw! v k site)
+                     (jolt-raise-thrown v)))))))
 (define (jolt-raise-thrown v)
-  (raise (condition (make-message-condition (jolt-throw-message v))
-                    (make-jolt-throw-condition v))))
+  (raise (make-jolt-throw-condition (jolt-throw-message v) v)))
 
 ;; Compiler.load's wrap (compile-eval.ss jolt-load-run-form). load-string,
 ;; load-reader and load-file are Compiler.load, which raises what a top-level
@@ -4094,15 +4096,15 @@
 ;; never return.
 (define-record-type jolt-caught (fields val) (nongenerative jolt-caught-v1) (sealed #t))
 ;; Fast lexical sentinel-throw lowering (backend_scheme/sentinel.clj).
-;; jolt-lex-bt is a private pair a lexical sentinel throw hands to an enclosing
-;; try's call/1cc escape continuation; jolt-sentinel-exception? checks the fast
+;; jolt-lex-bt is a private pair a lexical sentinel throw returns to the guard
+;; or hands to its call/1cc escape; jolt-sentinel-exception? checks the fast
 ;; path for `(catch Exception ...)` without full instance? dispatch.
 (define jolt-lex-bt (list 'jolt-lex-bt))
 (define (jolt-sentinel-exception? v)
   (and (jolt-ex-info-record? v)
        (let ((cn (jolt-ex-info-record-class-name v)))
-         (or (equal? cn "java.lang.Exception")
-             (eq? cn jolt-ex-info-class-name)
+         (or (eq? cn jolt-ex-info-class-name)
+             (and (string? cn) (string=? cn "java.lang.Exception"))
              (exception-isa? cn "java.lang.Exception")))))
 ;; (jolt-guard-body k body): BODY run with a handler installed that escapes to
 ;; the one-shot continuation K with the raised value in a jolt-caught; BODY's

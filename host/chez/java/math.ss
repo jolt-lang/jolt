@@ -881,12 +881,12 @@
                                  (inexact (* far s)))
                                 (else (loop (+ n 1)))))))))
           (if (< x 0.0) (- d) d)))))
-;; Float.parseFloat/valueOf: the parsed double rounded to single precision, past
+;; Float.parseFloat/valueOf: the decimal rounded once to single precision, past
 ;; the float range an infinity (a parse does not range-check like the cast).
 (define (jolt-parse-float s)
   (if (or (number? s) (jfloat? s))
       (make-jfloat (jolt-unchecked-float->flonum s))
-      (make-jfloat (flsingle (parse-double-or-throw s)))))
+      (make-jfloat (parse-float-or-throw s))))
 ;; Float.compare: numeric order, then -0.0 below 0.0 and NaN above everything,
 ;; which is the order of the signed bit patterns.
 (define (jolt-float-compare a b)

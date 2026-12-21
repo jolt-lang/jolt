@@ -91,6 +91,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `Float/parseFloat`, `Float/valueOf`, `(Float. s)` and `Scanner.nextFloat` round
+  the decimal once, to single precision, as the JVM does. They used to round it to
+  a double first, which gave the wrong float whenever that double fell exactly
+  between two floats: `(Float/parseFloat "7.038531e-26")` was one ulp high.
+  `Double/parseDouble` of a hexadecimal string whose exponent is far past the
+  double range, such as `"0x1p999999999999"`, now answers `Infinity` or `0.0`.
+  It used to build the power of two as a bignum and abort the process when
+  memory ran out.
+
 - `clojure.data.json/read-str` checks for the `:` after an object key before it
   calls `:key-fn`, so `{"a" 1}` raises the reader's missing-colon error rather
   than whatever the callback throws, and a literal `true` `:key-fn` throws as it

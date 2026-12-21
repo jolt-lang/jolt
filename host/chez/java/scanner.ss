@@ -221,9 +221,11 @@
 (define (sc-parse-double t)
   (and (sc-decimal-shape? t #t)
        (let ((v (parse-double-str (sc-strip-groups t)))) (and v (list v)))))
-;; Float.parseFloat: the token rounded to a float, past its range an infinity
+;; Float.parseFloat: the token rounded once to a float, past its range an
+;; infinity (natives-num.ss java-float-parse)
 (define (sc-parse-float t)
-  (let ((v (sc-parse-double t))) (and v (list (jolt-unchecked-float (car v))))))
+  (and (sc-decimal-shape? t #t)
+       (let ((v (java-float-parse (sc-strip-groups t)))) (and v (list (make-jfloat v))))))
 (define (sc-parse-bigdec t)
   (and (sc-decimal-shape? t #f)
        (list (host-new "BigDecimal" (sc-strip-groups t)))))

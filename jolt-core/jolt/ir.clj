@@ -269,6 +269,11 @@
 ;;                           beside one; the JVM holds no primitive double there.
 ;;   :num-ret-guard          :double/:float on an :invoke typed from its var's
 ;;                           :num-ret: the back end checks what the call answered.
+;;   :sentinel-result?       a :try or :throw whose value is the result of the
+;;                           enclosing sentinel try's guarded body (stamped and
+;;                           read by backend_scheme/sentinel.clj while it emits
+;;                           that try): a sentinel throw there returns the private
+;;                           marker instead of jumping to the try's escape.
 ;;   :phints :nhints         per-arity ^Record / ^double param hints (analyzer).
 ;;                           :phints are PROVEN record types (defrecord's `this`).
 ;;   :uphints                per-arity ^Record hints the program wrote: declared,
