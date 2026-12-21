@@ -49,6 +49,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the fixpoint drops from 8.4s to 4.4s; the emitted code is byte-identical
   (#2401).
 
+- **The optimizing passes run about 20% faster.** Bodies with fewer than two
+  map edits skip the edit-chain rewrite. A callee's inline size is weighed
+  only up to the budget. The IR walker patches changed children in place of
+  building a list of them. Escaping a long string literal copies the plain
+  stretches whole. On jolt-lsp the passes go from 9.6s to 7.7s, and the
+  emitted code is byte-identical.
+
 - **Compile on first load ([#2313](https://github.com/jolt-lang/jolt/issues/2313)).**
   `jolt run`, the REPL, nREPL and watch compile each form before running it.
   The first cacheable require publishes its compiled namespace before exit.

@@ -75,7 +75,16 @@
 (defn- chez-str-lit* [s]
   (if (str-lit-plain? s)
     (str "\"" s "\"")
-    (str "\"" (apply str (map (fn [c] (char-escape (int c))) s)) "\"")))
+    ;; the runs between escapes are copied whole: a string with something to
+    ;; escape is most often source text, long and mostly plain
+    (let [n (count s)]
+      (loop [i 0 start 0 parts ["\""]]
+        (if (= i n)
+          (apply str (conj parts (subs s start n) "\""))
+          (let [cp (int (nth s i))]
+            (if (and (>= cp 32) (< cp 127) (not= cp 34) (not= cp 92))
+              (recur (inc i) start parts)
+              (recur (inc i) (inc i) (conj parts (subs s start i) (char-escape cp))))))))))
 ;; --- identifier munging ------------------------------------------------------
 ;; Every Clojure name the emitter writes as a Scheme IDENTIFIER — a local, a
 ;; param, a fn's letrec self-name, a direct-link binding — goes through
