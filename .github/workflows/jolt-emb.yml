@@ -27,6 +27,9 @@
 #             * scope.jolt captures a mock ADC triangle with real TIMG0
 #               timestamps and asserts the exact waveform + summary stats
 #               (Phase 3, 11 checks)
+#             * eth0.jolt sends an ARP request and receives slirp's ARP reply
+#               through open_eth's descriptor ring (Phase 3, 9 checks; launched
+#               with -nic user — bare -netdev double-faults, see PROJECTS.md)
 #
 # Pinned provenance: xtensa-esp-elf crosstool-NG esp-16.2.0_20261109 (GCC
 # 16.2.0), GCC 16.2.0 soft-fp sources (matching the toolchain's GCC), picolibc
@@ -52,6 +55,7 @@ on:
       - 'tools/emb-verify-pwm.sh'
       - 'tools/emb-verify-templog.sh'
       - 'tools/emb-verify-scope.sh'
+      - 'tools/emb-verify-eth0.sh'
       - '.github/workflows/jolt-emb.yml'
   workflow_dispatch: {}
 
@@ -97,7 +101,7 @@ jobs:
         run: bash -n bin/jolt-emb tools/emb-verify-esp32.sh tools/emb-verify-arm.sh \
              tools/emb-verify-repl.sh tools/emb-verify-blink.sh tools/emb-verify-button.sh \
              tools/emb-verify-pwm.sh tools/emb-verify-templog.sh \
-             tools/emb-verify-scope.sh
+             tools/emb-verify-scope.sh tools/emb-verify-eth0.sh
 
   host:
     name: host build + run
@@ -415,3 +419,12 @@ jobs:
       # 11 checks incl. exact waveform + summary stats.
       - name: DMA scope under QEMU (Phase 3)
         run: bash tools/emb-verify-scope.sh
+
+      # Phase 3: the Ethernet smoke — open_eth TX -> RX round trip. The guest
+      # sends an ARP request for the slirp gateway and receives slirp's ARP
+      # reply through the descriptor ring (EtherType 1544, opcode 2). Launched
+      # with `-nic user` — a bare -netdev leaves QEMU's nd_table empty, open_eth
+      # is never created, and EMAC access double-faults (emb/PROJECTS.md).
+      # 9 checks.
+      - name: Ethernet smoke under QEMU (Phase 3)
+        run: bash tools/emb-verify-eth0.sh

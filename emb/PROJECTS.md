@@ -13,9 +13,9 @@ substitute behind a HAL seam, **missing** = needs a QEMU device model.
 | Project | QEMU machine | Peripherals needed | Model status | Gate status |
 |---|---|---|---|---|
 | Phase 0 — call0 platform gate | esp32 | UART0 (tx) | native | **PASS** (below) |
-| Phase 1 — blink / button / PWM fade | esp32 | GPIO, LEDC timer | native (GPIO modeled, **with the repo's offsets patch** — see below) | blink **PASS**; button **PASS** (debounce, HAL-mock seam); PWM pending |
+| Phase 1 — blink / button / PWM fade | esp32 | GPIO, LEDC timer | native (GPIO modeled, **with the repo's offsets patch** — see below) | blink **PASS**; button **PASS** (debounce, HAL-mock seam); PWM **PASS** (LEDC trace) |
 | Phase 2 — UART echo + REPL | esp32 | UART0 rx+tx | native | **PASS** (below) |
-| Phase 3 — web server / temp logger / DMA scope | esp32 | ETH (open_eth native), SPI flash, RTC | native — probe done (below) | temp logger **PASS**; DMA scope **PASS** (mock ADC + TIMG0 timestamps); web server blocked (open_eth fault, below) |
+| Phase 3 — web server / temp logger / DMA scope | esp32 | ETH (open_eth native), SPI flash, RTC | native — probe done (below) | temp logger **PASS**; DMA scope **PASS** (mock ADC + TIMG0 timestamps); Ethernet smoke **PASS** (open_eth TX->RX ARP round trip); web server **unblocked** (`-nic user`) |
 | Phase 4 — DHT11 / HC-SR04 / MAX7219 / camera / AI | esp32 | I²C sensors, GPIO timing | missing → HAL mock or QEMU device | pending |
 | Phase 5 — logic analyzer / balancing car | esp32 | DMA, timers, mock IMU | partial + host harness | pending |
 
@@ -134,26 +134,42 @@ plan assumed); the temp/humidity logger needs a mock I2C sensor (strategy 2:
 HAL `sensor_read()` with mock/real backends); the DMA/ADC scope needs a
 synthetic sample source.
 
-### open_eth blocker (found 2026-11-23, BEFORE the web-server rung)
+### open_eth: root cause found and UNBLOCKED (2026-11-23)
 
-The probe said open_eth is modeled, and it is — but realizing it with a
-netdev breaks EMAC MMIO access. With `-netdev user,id=net0` the esp32 machine
-calls `qemu_create_nic_device("open_eth", true, NULL)`, realizes the device,
-and maps `reg_io` at `DR_REG_EMAC_BASE` (0x3FF69000, 0x54 bytes) and `desc_io`
-at +0x400 (0x400 bytes). A firmware probe then double-faults on the **first**
-EMAC MMIO access — even a plain `MODER` read — with `EXC_DOUBLE` (exception
-12) at the accessing instruction, looping in the exception vector. Without a
-netdev the device is never created, the addresses are unimplemented, and the
-same probe runs fine (reads 0). Local QEMU is built with slirp enabled
-(`--enable-slirp`, gcc; the espressif fork's default build had slirp off), so
-this is not a missing-backend artifact. Suspects to check next: the
-`ETS_ETH_MAC_INTR_SOURCE` intmatrix wiring on esp32 (an IRQ arriving with no
-interrupt vector set up in the bare-metal image would fault), a region
-overlap/conflict at 0x3FF69000, or the open_eth desc-write path
-(`open_eth_check_start_xmit`) — needs `-d int,cpu` + the QEMU-side trace
-(`open_eth_reg_write`/`open_eth_desc_write` never fire, so the fault is
-before the device handler runs). The web-server rung is BLOCKED on this; the
-temp-logger and DMA-scope rungs do not depend on it.
+The probe said open_eth is modeled, and it is — but the invocation matters.
+The espressif QEMU fork's esp32 machine creates the NIC itself via
+`qemu_create_nic_device("open_eth", true, NULL)`, which scans QEMU's
+`nd_table` for a NIC entry — and `nd_table` is only populated by `-device`
+(legacy `-nic`) options, NOT by a bare `-netdev`. `open_eth` is an internal
+device (not pluggable — `-device open_eth` is rejected), so a bare
+`-netdev user,id=net0` leaves `nd_table` empty: the machine silently skips
+open_eth, and touching the EMAC addresses (0x3FF69000 regs / 0x3FF69400
+desc) in that state double-faults the bare-metal image (`EXC_DOUBLE`,
+`EXCCAUSE` 0x0f = `LOAD_STORE_PIF_ADDR_ERROR` from `do_transaction_failed`,
+looping in the vector — the CPU boots with `PS.EXCM` set, so every exception
+is a double exception).
+
+**The fix is the invocation**: `-nic user` (the legacy option, which creates
+the `nd_table` entry). Verified with `info mtree`: `open_eth.regs` at
+0x3FF69000-0x3FF69053 and `open_eth.desc` at 0x3FF69400-0x3FF697ff appear,
+and firmware probes now work — `MODER` reads 0xa000, writes stick (readback
+0x1), desc ring reads 0. Local QEMU is built with slirp enabled
+(`--enable-slirp`, gcc).
+
+Model facts for the Ethernet rungs (`hw/net/opencores_eth.c`):
+- regs: MODER=0x00 (RXEN=0x1, TXEN=0x2, BRO=0x8, IAM=0x10, PRO=0x20),
+  INT_SOURCE=0x04, INT_MASK=0x08, PACKETLEN=0x18, TX_BD_NUM=0x20,
+  MAC_ADDR0=0x40, MAC_ADDR1=0x44 (default MAC 52:54:00:12:34:56).
+- desc ring at +0x400, 8-byte descriptors {len_flags, buf_ptr}:
+  TX: len in bits 16-31, `TXD_RD`=0x8000 requests transmission; xmit is
+  checked on MODER writes and desc writes. RX: descriptor must be
+  pre-enabled with `RXD_E`=0x8000 or the packet is rejected; broadcast
+  frames need MODER.BRO, others need the MAC match or MODER.PRO.
+- Host-side frame capture: `-netdev dgram` (frame-per-datagram); the
+  web-server rung can use slirp hostfwd for TCP once the IP stack exists.
+
+The web-server rung is UNBLOCKED; next rung is the Ethernet TX/RX smoke
+(frame out via dgram capture, frame in via broadcast desc).
 
 ### Temp logger rung (PASS, on jolt-emb)
 
@@ -196,6 +212,46 @@ clean finish, 10s soak).
 Gate: `bash tools/emb-verify-scope.sh` — 11 checks (windowed scan, exact
 triangle waveform, 16 sample lines, strictly increasing + non-zero timestamps,
 summary stats, clean finish, 10s soak).
+
+### Ethernet smoke rung (PASS, on jolt-emb)
+
+`emb/demo/eth0.jolt` — a real open_eth **TX -> RX round trip** driven entirely
+from jolt through the mmio seam (no C app code):
+
+- The firmware arms the RX ring (four descriptors pre-enabled at index 0x40,
+  byte offset 512 — the model sets `rx_desc = TX_BD_NUM` on the RXEN 0->1
+  edge, and the default `TX_BD_NUM` is 0x40), writes a 42-byte ARP request for
+  the slirp gateway (10.0.2.2) into a RAM frame buffer, and posts it as a TX
+  descriptor. **Order matters**: the model checks start-xmit on every
+  descriptor write, so `buf_ptr` goes first and the `len_flags` (TXD_RD) write
+  goes last — that write is what kicks the send.
+- MODER is then set to `RXEN | TXEN | PRO` (0x23); the RXEN edge lands on the
+  prepared ring and the TXEN edge sends the ARP request. PROMISC accepts every
+  frame slirp sends.
+- The firmware polls the first RX descriptor; slirp's **ARP reply** lands
+  (68 bytes). The script asserts the landed frame's EtherType
+  (`0x0608` = 1544 = ARP) and opcode (`2` = reply) — only possible if the
+  guest's request reached slirp and the reply came back through the descriptor
+  ring. Deterministic across runs.
+
+Frame buffers live high in the heap region (above `_end`, below the stack) so
+they do not clobber the program's static data — the first attempt put them at
+`0x3FFAE000`, inside `.data`/`.bss`, which corrupted globals.
+
+Platform gap found and fixed on the way: the bare-metal image needs
+`__ashrdi3` (arithmetic right shift of a signed 64-bit). gcc lowers a 64-bit
+`>>` to the xtensa `sra` instruction, which returns **garbage** under this
+QEMU/call0 config (the rotate `src` works, `sra` does not — verified by
+disassembly + QEMU run). `emb/bsp/esp32_helpers.c` now implements `__ashrdi3`
+via 32-bit halves only (the high half uses a 32-bit arithmetic shift, which
+works), avoiding the 64-bit `sra` entirely. This also unblocks jolt's
+`bit-shift-right` on the esp32 target.
+
+Gate: `bash tools/emb-verify-eth0.sh` — 9 checks (windowed scan, RX ring
+armed, TX armed, a frame landed, landed frame is ARP + a reply, clean finish,
+20s soak). **Launch with `-nic user`** — a bare `-netdev` leaves QEMU's
+`nd_table` empty, open_eth is never created, and EMAC access double-faults
+(the root-cause section above).
 
 ## Conventions for every rung
 
