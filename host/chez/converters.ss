@@ -277,7 +277,7 @@
     ;; in halt-when answers the halting value, and vec still gets the elements.
     ((iface-method coll "reduce" 3)
      (let ((t (jolt-transient-new (make-pvec (vector)))))
-       (into-fold (lambda (acc x) (jolt-conj! acc x)) t coll)
+       (jolt-reduce jolt-conj! t coll)
        (jolt-persistent! t)))
     (else (make-pvec (list->vector (seq->list coll))))))
 

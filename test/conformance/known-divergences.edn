@@ -522,10 +522,6 @@
   ;; whatever it is handed and ex-data reads it back. A superset: portable code
   ;; passing a map behaves identically. (nil data DOES match — it reads back as
   ;; {} on both, as of the fix for #771.)
-  ;; reduce honours a `reduced` INIT: it unwraps and stops before the first step.
-  ;; The JVM's vector and seq reductions hand the Reduced box to f, so (reduce +
-  ;; (reduced 5) [1 2]) is a ClassCastException there (and (reduce + (reduced 5)
-  ;; []) answers the box itself). A superset: an ordinary init behaves the same.
   {:category :permissive
    :behavior "(Files/readAttributes path \"size\" opts), the String form"
    :jvm "a java.util.Collections$UnmodifiableMap, which assoc refuses"
@@ -534,14 +530,6 @@
            :jvm "throws ClassCastException"
            :jolt "{\"isDirectory\" true, \"x\" 1}"}
    :note "Found reviewing #1805. get, keys, seq and = read the same on both; only a write tells them apart."}
-  {:category :permissive
-   :behavior "(reduce + (reduced 5) [1 2])"
-   :jvm "throws ClassCastException (Reduced cannot be cast to Number)"
-   :jolt "5"
-   :check {:expr "(reduce + (reduced 5) [1 2])"
-           :jvm "throws ClassCastException"
-           :jolt "5"}
-   :note "Found while adding the (reduce + ...) vector fast path; that path keeps the entry check. Verified against Clojure 1.12.6."}
   ;; aget/aset compile to the indexed read and write every collection answers,
   ;; so they take a vector or a string where the JVM finds no aget for a
   ;; non-array. A superset: an array behaves the same.
@@ -2307,6 +2295,19 @@
   {:suite "numbers / unsigned string conversions",
    :label "a negative long takes the narrowest width holding it",
    :category :integer-box-model}
+  ;; A Reduced init (or first element) is data to every fold, as reduce treats
+  ;; it on the JVM too: only what f returns stops one. Two JVM folds test the
+  ;; init instead. PersistentHashMap.kvreduce unwraps a Reduced init without
+  ;; calling f, so (reduce-kv f (reduced x) m) changes meaning as m grows past
+  ;; eight entries, and an empty sorted map unwraps it too. reductions ends at a
+  ;; Reduced init, or at a Reduced first element with no init, where reduce
+  ;; would hand either to f. jolt keeps the one rule for all of them.
+  {:suite "maps / insertion order",
+   :label "a reduced init reaches f from every map, vector and record, and an empty one hands it back",
+   :category :upstream-quirk}
+  {:suite "seq / overlay-migrated fns",
+   :label "a reduced init is data, the first element of reductions",
+   :category :upstream-quirk}
   ;; The one place jolt's java.util mutator model (jolt-8oa) deliberately parts
   ;; from the JVM: List's default sort / replaceAll silently succeed on a LAZY seq
   ;; because LazySeq.reify hands them a mutable copy, and refuse on every other

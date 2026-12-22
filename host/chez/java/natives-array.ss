@@ -1003,14 +1003,15 @@
   (register-lazy-src! 'array-seq (lambda (a i) (arr->seq a (fx+ i 1)))))
 (define (array-cells-index a cnt) (fx- (ja-len a) cnt))
 ;; reduce over an array seq from the cell with CNT left: the elements straight off
-;; the array, reduced honored and unwrapped, as reduce-seq's own loop does
+;; the array, a full fold under seq.ss's reduce contract, as reduce-seq's own
+;; loop is
 (define (array-seq-reduce f acc a cnt)
   (let ((direct? (procedure? f)))
     (let rec ((acc acc) (i (array-cells-index a cnt)))
-      (cond ((jolt-reduced? acc) (jolt-reduced-val acc))
-            ((fx>=? i (ja-len a)) acc)
-            (else (let ((x (ja-ref a i)))
-                    (rec (if direct? (jolt-site-kept (f acc x)) (jolt-invoke2 f acc x)) (fx+ i 1))))))))
+      (if (fx>=? i (ja-len a))
+          acc
+          (let ((r (reduce-step direct? f acc (ja-ref a i))))
+            (if (jolt-reduced? r) (jolt-reduced-val r) (rec r (fx+ i 1))))))))
 ;; first's read: in range by construction (a cell's count is 1..length), so the
 ;; backing is read once and indexed without ja-ref's bounds check
 (define (array-cells-first a cnt)

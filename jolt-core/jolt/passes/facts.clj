@@ -1060,7 +1060,7 @@
 
   A proof identifies the :step assoc occurrence. :guard is nil for a source
   proven to be a native map, or specifies the host predicate pmap? on the
-  evaluated third operand. This is the exact branch in jolt-reduce-kv-walk,
+  evaluated third operand. This is the exact branch in jolt-reduce-kv,
   ahead of IKVReduce lookup. Map interfaces and type hints cannot prove it.
   The two call heads must reach the core intrinsics, which do not read a
   Var root. Calls through locals or other values have no such proof.

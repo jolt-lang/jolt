@@ -368,6 +368,12 @@
           ;; usually already eq?) -- or one it handed back unchanged, which is why
           ;; this copies rather than writing the slot of a value others may hold
           ((jrec? dst) (if (eq? (jrec-meta dst) m) dst (jrec-with-meta dst m)))
+          ;; a scalar holds no meta (with-meta refuses one), and the table is
+          ;; keyed by identity: a number, character or interned keyword written
+          ;; there would wear the meta everywhere it appears
+          ((or (number? dst) (char? dst) (boolean? dst) (string? dst) (keyword-t? dst)
+               (jolt-nil? dst) (symbol? dst))
+           dst)
           (else (meta-table-set! dst m) dst))))
 ;; conj's carry: the receiver kinds whose JVM cons threads meta are the
 ;; collections and a PersistentList — a list cell, and (), whose cons builds a

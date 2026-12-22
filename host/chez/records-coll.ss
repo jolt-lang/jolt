@@ -745,21 +745,24 @@
 (define (jrec-plain-entries r)
   (jrec-plain-fold r (lambda (k v acc) (cons (make-map-entry k v) acc))))
 ;; reduce-kv over a plain record: the fields in declared order, then the
-;; extension map, stopping at a reduced accumulator (jolt-reduce-kv unwraps it).
+;; extension map, stopping at a reduced step. A partial fold (seq.ss's reduce
+;; contract): the Reduced comes back wrapped and jolt-reduce-kv unwraps it.
 (define (jrec-plain-kv-reduce r f init)
   (let* ((step (kv-step f))
          (fkeys (jrdesc-fkeys (jrec-desc r)))
          (n (vector-length fkeys)))
     (let loop ((i 0) (acc init))
-      (cond ((jolt-reduced? acc) acc)
-            ((fx=? i n)
-             (let ((ext (jrec-ext r)))
-               (cond ((jolt-nil? ext) acc)
-                     ((pmap? ext) (pmap-kv-reduce ext step acc))
-                     (else (let eloop ((ps (jrec-ext-pairs ext)) (acc acc))
-                             (if (or (null? ps) (jolt-reduced? acc)) acc
-                                 (eloop (cdr ps) (step acc (caar ps) (cdar ps)))))))))
-            (else (loop (fx+ i 1) (step acc (vector-ref fkeys i) (jrec-field-ref r i))))))))
+      (if (fx=? i n)
+          (let ((ext (jrec-ext r)))
+            (cond ((jolt-nil? ext) acc)
+                  ((pmap? ext) (pmap-kv-reduce ext step acc))
+                  (else (let eloop ((ps (jrec-ext-pairs ext)) (acc acc))
+                          (if (null? ps)
+                              acc
+                              (let ((x (step acc (caar ps) (cdar ps))))
+                                (if (jolt-reduced? x) x (eloop (cdr ps) x))))))))
+          (let ((x (step acc (vector-ref fkeys i) (jrec-field-ref r i))))
+            (if (jolt-reduced? x) x (loop (fx+ i 1) x)))))))
 ;; conj onto a record, as defrecord's cons (imap-cons) does it: a map entry or
 ;; a vector assocs its first two elements, nil leaves the record as it is, and
 ;; anything else seqs into entries assoc'd in turn — any map (a sorted one, a

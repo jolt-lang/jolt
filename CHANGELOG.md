@@ -91,6 +91,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A `reduced` value passed into `reduce` is data, not a stop signal.** Only a
+  `reduced` that the reducing fn returns ends a reduction. `reduce` used to unwrap
+  a `reduced` init, or a `reduced` first element when there was no init, and stop
+  without calling f. So `(reduce f [(reduced :r) 1 2])` answered `:r` and skipped
+  the rest of the elements. Now f receives the box, and an empty collection hands
+  it back unchanged, as on the JVM. `transduce`, `into` and `cat` follow.
+  `reduce-kv` and `reductions` keep the same rule where the JVM does not: a hash
+  map's `reduce-kv` and `reductions` on the JVM stop at a `reduced` init.
+- `into` with a transducer no longer puts the target's metadata on a value
+  `halt-when` returns. `(into (with-meta [] m) (halt-when odd?) [2 1])` attached
+  `m` to `1` itself, so every `1` in the process then answered `(meta 1)` with
+  `m`. The target's meta now goes on in the completion step, as on the JVM, and
+  the runtime's internal meta carry refuses scalars. `into` from a source that
+  drives its own reduce now answers what that reduce answers, as `reduce` does.
 - `Float/parseFloat`, `Float/valueOf`, `(Float. s)` and `Scanner.nextFloat` round
   the decimal once, to single precision, as the JVM does. They used to round it to
   a double first, which gave the wrong float whenever that double fell exactly
