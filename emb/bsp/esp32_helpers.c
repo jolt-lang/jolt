@@ -81,6 +81,33 @@ uint64_t __lshrdi3(uint64_t a, int n) {
   return ru.u;
 }
 
+/* Arithmetic right shift of a SIGNED 64-bit (gcc calls __ashrdi3 for `>>` on
+   int64_t). MUST NOT use a 64-bit `>>`: gcc lowers it to the xtensa `sra`
+   instruction, which returns garbage under this QEMU/call0 config (the rotate
+   `src` works, `sra` does not — verified by disassembly + QEMU run). Split
+   into 32-bit halves: the high half uses a 32-bit arithmetic shift (a 32-bit
+   `sra` works), the low half is reassembled from the high half's low bits, and
+   the result is rebuilt through the union so NO 64-bit shift is used. */
+int64_t __ashrdi3(int64_t a, int n) {
+  if (n <= 0) return n == 0 ? a : 0;
+  if (n >= 64) return a < 0 ? -1 : 0;
+  je_u64w au; au.u = (uint64_t)a;
+  uint32_t lo = au.w[0], hi = au.w[1];
+  uint32_t rhi, rlo;
+  if (n < 32) {
+    rhi = (uint32_t)((int32_t)hi >> n);            /* 32-bit arithmetic shr */
+    rlo = (lo >> n) | (hi << (32 - n));            /* low gets hi's low bits */
+  } else if (n == 32) {
+    rhi = (hi & 0x80000000u) ? 0xFFFFFFFFu : 0u;   /* all sign bits */
+    rlo = hi;
+  } else {
+    rhi = (hi & 0x80000000u) ? 0xFFFFFFFFu : 0u;
+    rlo = (uint32_t)((int32_t)hi >> (n - 32));
+  }
+  je_u64w ru; ru.w[0] = rlo; ru.w[1] = rhi;
+  return (int64_t)ru.u;
+}
+
 /* ---- portable C string routines ----
    The xtensa picolibc strlen/memcpy asm uses word-at-a-time loops and the
    XCHAL_HAVE_LOOPS path; under QEMU's esp32 model strlen miscounts (returns 3
