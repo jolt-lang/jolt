@@ -88,10 +88,23 @@ call in invoke position and recomputes the pure predicates instead.
 Gate: `bash tools/emb-verify-button.sh` — 10 checks (windowed scan, commit
 lines @18/@28, exactly-2-commits count, final state, clean finish, 10s soak).
 
-Remaining Phase 1 variant: PWM fade (LEDC is native — duty writes drive QEMU's
-`led_set_intensity` trace event, verified by probe: 512/1023 → "intensity:
-50%"; LEDC base 0x3FF59000 on esp32, HSTIMER0 CONF=0x140, HSCH0 CONF0=0x000 /
-DUTY=0x008).
+### PWM fade rung (PASS, on jolt-emb)
+
+`emb/demo/pwm.jolt` — LEDC channel 0 at 10-bit resolution: HSTIMER0 CONF
+(0x3FF59140) sets the duty resolution, HSCH0 CONF0 (0x3FF59000) binds the
+channel, and the DUTY register (0x3FF59008, takes `duty << 4`) steps through
+8 values of 128/1023 up then down. QEMU's LEDC model is native and needs no
+patch: every duty write drives its `TYPE_LED` child through
+`led_set_intensity`, and `-trace enable=led_set_intensity` prints the
+resulting percentage — so the host script verifies the whole ramp (0, 12,
+25, 37, 50, 62, 75, 87% up, back down) from the trace alone, alongside the
+firmware's own serial lines.
+
+Gate: `bash tools/emb-verify-pwm.sh` — 9 checks (windowed scan, exact ramp
+order, 8+8 serial steps, peak duty line, clean finish, 10s soak).
+
+Phase 1 is complete: blink, button and PWM fade all pass under QEMU with the
+same mmio seam a developer would use on silicon.
 
 ## Phase 3 device-availability probe (2026-11-22, espressif/qemu @ 093b0c34)
 
