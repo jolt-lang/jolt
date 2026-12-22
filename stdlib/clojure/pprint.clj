@@ -232,6 +232,23 @@ exactly equivalent to (pprint *1)."
     nil)
   (-pflush [w] (.flush w) nil))
 
+;; The column and pretty writers are java.io.Writers on the JVM (proxies), so a
+;; dispatch fn or print-method can call .write and .flush on *out* while it is
+;; one. A string or char goes through -write as it is; an int is a char code, as
+;; write(int) takes it; a char array or a string with an offset and length is cut
+;; down first, as write(char[], int, int) and write(String, int, int) do.
+(defn- writer-write
+  ([w x]
+   (-write w (cond (string? x) x
+                   (char? x) x
+                   (integer? x) (char x)
+                   :else (apply str x)))
+   nil)
+  ([w x off len]
+   (let [s (if (string? x) x (apply str x))]
+     (-write w (subs s off (+ off len)))
+     nil)))
+
 ;;======================================================================
 ;; column writer
 ;;======================================================================
@@ -287,7 +304,11 @@ exactly equivalent to (pprint *1)."
       (c-write-char this x)))
   (-pflush [this] (-pflush (get-field this :base)))
   IPrettyFlush
-  (-ppflush [_] nil))
+  (-ppflush [_] nil)
+  java.io.Writer
+  (write [this x] (writer-write this x))
+  (write [this x off len] (writer-write this x off len))
+  (flush [this] (-pflush this)))
 
 (defn- column-writer
   ([writer] (column-writer writer *default-page-width*))
@@ -571,6 +592,10 @@ exactly equivalent to (pprint *1)."
   (-pflush [this]
     (-ppflush this)
     (-pflush (getf :base)))
+  java.io.Writer
+  (write [this x] (writer-write this x))
+  (write [this x off len] (writer-write this x off len))
+  (flush [this] (-pflush this))
   IPrettyFlush
   (-ppflush [this]
     (if (= (getf :mode) :buffering)
