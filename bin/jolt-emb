@@ -49,6 +49,7 @@ BSP="$ROOT/emb/bsp"
 # Toolchain locations (override via env; defaults are overridable, not fixed).
 XTENSA_DIR="${XTENSA_DIR:-/tmp/esp/xtensa-esp-elf}"
 PICOLIBC="${JOLT_EMB_picolibc:-/tmp/picolibc-install/lib}"
+PICOLIBC_S3="${JOLT_EMB_picolibc_s3:-/tmp/picolibc-s3-install/lib}"
 
 die() { echo "jolt-emb: $*" >&2; exit 1; }
 need() { command -v "$1" >/dev/null 2>&1 || die "missing tool: $1"; }
@@ -103,14 +104,14 @@ softfp_dir() {
 # objects (function-sectioned so --gc-sections can drop unused ones); the
 # resulting object paths are appended to the global SOFTFP_OBJS array.
 build_softfp() {
-  local out="$1" gcc="$2" sf f o
+  local out="$1" gcc="$2" dynconfig="${3:-xtensa_esp32.so}" sf f o
   sf="$(softfp_dir)" || die "GCC soft-float sources not found; set JOLT_EMB_softfp to a libgcc/soft-fp directory"
   mkdir -p "$out"
   for f in adddf3 subdf3 muldf3 divdf3 eqdf2 gedf2 ledf2 unorddf2 negdf2 \
            fixdfsi fixdfdi floatsidf floatdidf floatunsidf floatundidf; do
     [ -f "$sf/$f.c" ] || die "soft-float source missing: $sf/$f.c"
     o="$out/$f.o"
-    "$gcc" -mdynconfig=xtensa_esp32.so -mabi=call0 -Os -ffunction-sections -fdata-sections \
+    "$gcc" -mdynconfig="$dynconfig" -mabi=call0 -Os -ffunction-sections -fdata-sections \
       -I"$sf" -I"$BSP" -c "$sf/$f.c" -o "$o" || die "soft-float compile failed: $f"
     SOFTFP_OBJS+=("$o")
   done
@@ -140,6 +141,35 @@ build_esp32() {
   echo "flash: esptool --chip esp32 write_flash 0x10000 $elf"
 }
 
+# ESP32-S3 (Xtensa LX7). Same call0 discipline as the ESP32, but:
+#  - the dedicated xtensa-esp32s3-elf-gcc bakes the esp32s3 dynconfig, so no
+#    -mdynconfig conflict (the esp32 gcc refuses a differing one);
+#  - code links into IRAM (0x40370000), NOT 0x40080000 — the esp32s3 QEMU
+#    machine has no region at 0x40080000 (that was the ESP32's IRAM);
+#  - UART0 is at 0x60000000 (the S3 DR_REG_UART_BASE);
+#  - the S3 call0 picolibc lives in a separate install dir (LX7 vs LX6).
+build_esp32s3() {
+  local elf="$1" c="$2"
+  local gcc="$XTENSA_DIR/bin/xtensa-esp32s3-elf-gcc"
+  [ -x "$gcc" ] || die "xtensa-esp32s3-elf-gcc not found at $gcc (set XTENSA_DIR)"
+  [ -f "$PICOLIBC_S3/libc.a" ] || die "ESP32-S3 call0 picolibc not found at $PICOLIBC_S3/libc.a (set JOLT_EMB_picolibc_s3; see header)"
+  [ -n "$c" ] || c="$RT/jolt_repl.c"   # no app source: build the REPL image
+  SOFTFP_OBJS=()
+  build_softfp "$OUT/softfp-s3" "$gcc" "xtensa_esp32s3.so"
+  "$gcc" -mdynconfig=xtensa_esp32s3.so -mabi=call0 -Os -ffunction-sections -fdata-sections \
+    -DJE_UART_BASE=0x60000000UL -I"$RT" \
+    "$c" "$RT/jolt_emb.c" "$BSP/bsp_esp32.c" "$BSP/bsp_syscalls.c" \
+    "$BSP/esp32_helpers.c" "${SOFTFP_OBJS[@]}" "$BSP/startup_esp32s3_call0.S" \
+    -nostdlib -nostartfiles -e je_esp32_reset \
+    -T "$PICOLIBC_S3/picolibc.ld" -T "$BSP/esp32_checks.ld" "$PICOLIBC_S3/libc.a" \
+    -Wl,--defsym=__flash=0x40370000 -Wl,--defsym=__flash_size=0x80000 \
+    -Wl,--defsym=__ram=0x3FC80000 -Wl,--defsym=__ram_size="${JOLT_EMB_esp32s3_ram_size:-0x70000}" \
+    -Wl,--gc-sections -Wl,-Map,"${elf%.elf}.map" -o "$elf" 2>"$elf.linklog" || die "esp32s3 link failed (see $elf.linklog)"
+  echo "built $elf (ESP32-S3, call0)"
+  echo "run:  qemu-system-xtensa -M esp32s3 -nographic -bios none -kernel $elf"
+  echo "flash: esptool --chip esp32s3 write_flash 0x10000 $elf"
+}
+
 build_baremetal() {
   local c="$1" elf="$2"
   need arm-none-eabi-gcc
@@ -160,10 +190,11 @@ case "$cmd" in
       host)      emit_c host "$source" "$OUT/prog.c";       build_host     "$OUT/prog.elf" "$OUT/prog.c" ;;
       arduino)   emit_c baremetal "$source" "$OUT/prog.c"; build_arduino  "$OUT/prog.c" "$OUT/prog.elf" "$OUT/prog.hex" ;;
       esp32)     emit_c baremetal "$source" "$OUT/prog.c"; build_esp32    "$OUT/prog.elf" "$OUT/prog.c" ;;
+      esp32s3)   emit_c baremetal "$source" "$OUT/prog.c"; build_esp32s3  "$OUT/prog.elf" "$OUT/prog.c" ;;
       baremetal) emit_c baremetal "$source" "$OUT/prog.c"; build_baremetal "$OUT/prog.c" "$OUT/prog.elf" ;;
       host-repl) build_host     "$OUT/repl.elf" "" ;;
       esp32-repl) build_esp32   "$OUT/repl.elf" "" ;;
-      *) die "unknown target: $target (host|arduino|esp32|baremetal|host-repl|esp32-repl)" ;;
+      *) die "unknown target: $target (host|arduino|esp32|esp32s3|baremetal|host-repl|esp32-repl)" ;;
     esac
     ;;
   *) die "usage: jolt-emb build <target> <source.jolt> [out-dir]" ;;
