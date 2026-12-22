@@ -183,7 +183,7 @@ jobs:
           # meson/ninja for picolibc, libgcrypt for the QEMU configure.
           sudo apt-get install -y build-essential git python3 meson ninja-build \
             liblz4-dev zlib1g-dev libncurses-dev uuid-dev \
-            libgcrypt20-dev pkg-config
+            libgcrypt20-dev libslirp-dev pkg-config
 
       - name: Cache Chez Scheme
         id: cache-chez
@@ -289,15 +289,16 @@ jobs:
           ninja -C ~/picolibc-build
           ninja -C ~/picolibc-build install
 
-      # The cache key carries the repo's GPIO-offsets patch: the fork leaves
-      # the plain-esp32 GPIO OUT/ENABLE/IN offsets unset (registers inert),
-      # and Phase 1 needs a real device to drive.
+      # The cache key carries the repo's GPIO-offsets patch (the fork leaves
+      # the plain-esp32 GPIO OUT/ENABLE/IN offsets unset — registers inert —
+      # and Phase 1 needs a real device to drive) and the slirp-enabled build
+      # (Phase 3 Ethernet runs `-nic user`, which needs the slirp backend).
       - name: Cache espressif QEMU build
         id: cache-qemu
         uses: actions/cache@v5
         with:
           path: ~/qemu-src/build
-          key: jolt-emb-qemu-$QEMU_SHA-gpio-offsets-v1
+          key: jolt-emb-qemu-$QEMU_SHA-gpio-offsets-slirp-v2
 
       - name: Build espressif QEMU (xtensa-softmmu)
         if: steps.cache-qemu.outputs.cache-hit != 'true'
@@ -308,7 +309,7 @@ jobs:
             "$GITHUB_WORKSPACE/emb/patches/qemu-esp32-gpio-offsets.patch"
           cd ~/qemu-src
           ./configure --target-list=xtensa-softmmu --disable-werror \
-            --disable-guest-agent --disable-docs --disable-slirp --enable-gcrypt
+            --disable-guest-agent --disable-docs --enable-slirp --enable-gcrypt
           make -j"$(nproc)" qemu-system-xtensa
 
       - name: Export toolchain paths
