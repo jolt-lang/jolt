@@ -29,7 +29,7 @@
     (when (= b -1) (zip-throw "java.io.EOFException" #f))
     (when (or (< b -1) (> b 255))
       (zip-throw "java.io.IOException"
-                 (string-append (jolt-class-name (gzsrc-inner src))
+                 (string-append (jolt-class-label (gzsrc-inner src))
                                 ".read() returned value out of range -1..255: "
                                 (number->string b))))
     b))

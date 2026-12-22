@@ -488,6 +488,8 @@
 ;; be an instance of c or ClassCastException is thrown, in Class.cast's words.
 (defn cast [c x]
   (cond
+    (nil? c) (jolt.host/cast-throw nil "java.lang.Class"
+                                   "Cannot invoke \"java.lang.Class.cast(Object)\" because \"c\" is null")
     (nil? x) nil
     (instance? c x) x
     :else (throw (ClassCastException. (str "Cannot cast " (.getName (class x)) " to " (.getName c))))))

@@ -215,7 +215,14 @@
 ;; coerce an integer-valued index to a Scheme fixnum before bounds math.
 ;; A double index is RT.intCast's longCast first (jolt-long-of-double): NaN is
 ;; 0 and an infinity is "Value out of range for long", not Chez's exact error.
-(define (->idx i) (if (fixnum? i) i (if (flonum? i) (jolt-long-of-double i) i)))
+;; An index that is no number is the JVM's failed cast.
+(define (->idx i) (if (fixnum? i) i (idx-of-nonfixnum i)))
+(define (idx-of-nonfixnum i)
+  (cond ((flonum? i) (jolt-long-of-double i))
+        ((number? i) (if (integer? i) i (truncate i)))
+        ((jfloat? i) (jolt-long-of-double (jfloat-fl i)))
+        ((jolt-num-slow? i) (jolt-cast-truncate-slow i))
+        (else (jolt-nth-index-throw i))))
 ;; An int-indexed op (nth, aget, aset, subs, subvec, .charAt) takes its index
 ;; through RT.intCast on the JVM before it looks at the collection: longCast
 ;; (a double or bignum past the long range is IllegalArgumentException "Value
@@ -307,14 +314,12 @@
            miss)))))
 (define (pvec-nth! p i)
   (pvec-ref-or p i
-    (if (jolt-nil? i)
-        (jolt-throw (jolt-host-throwable "java.lang.NullPointerException" "nth index"))
-        (let ((i (->idx i)))
-          (if (and (fixnum? i) (fx>=? i 0) (fx<? i (pvec-cnt p)))
-              (pvec-nth-in-range p i)
-              (begin
-                (index-int-check! i)
-                (jolt-throw (jolt-host-throwable "java.lang.IndexOutOfBoundsException" jolt-nil))))))))
+    (let ((i (->idx i)))
+      (if (and (fixnum? i) (fx>=? i 0) (fx<? i (pvec-cnt p)))
+          (pvec-nth-in-range p i)
+          (begin
+            (index-int-check! i)
+            (jolt-throw (jolt-host-throwable "java.lang.IndexOutOfBoundsException" jolt-nil)))))))
 (define (pvec-nth-d p i d)
   (let ((i (->idx i)))
     (if (and (fixnum? i) (fx>=? i 0) (fx<? i (pvec-cnt p)))
@@ -1863,8 +1868,11 @@
 (define (hash-from-kvs kvs)
   (let loop ((m empty-pmap-hash) (kvs kvs))
     (if (null? kvs) m (loop (pmap-put-hash m (car kvs) (cadr kvs)) (cddr kvs)))))
-(define (odd-kvs-error who)
-  (throw-jvm (quote IllegalArgumentException) (string-append "odd number of " who)))
+;; KVS is an odd list, its last key without a value
+(define (odd-kvs-error kvs)
+  (throw-jvm (quote IllegalArgumentException)
+             (string-append "No value supplied for key: "
+                            (jolt-str-render-one (list-ref kvs (fx- (length kvs) 1))))))
 ;; The one- and two-entry shapes are fixed arities so a dynamic literal of that
 ;; size ({:a x :b y}, the commonest) builds without a rest list.
 (define jolt-hash-map
@@ -1875,7 +1883,7 @@
      (if (jolt=2 k1 k2) (make-pmap (vector k1 v2) 1) (make-pmap (vector k1 v1 k2 v2) 2)))
     (kvs
      (let ((n2 (length kvs)))
-       (when (fxodd? n2) (odd-kvs-error "map literal entries"))
+       (when (fxodd? n2) (odd-kvs-error kvs))
        (let ((n (fxsra n2 1)))
          (if (pam-literal-kvs? kvs n)
              (amap-slots->pmap (amap-from-kvs kvs n))
@@ -1884,11 +1892,11 @@
 ;; Never promotes — an explicit array-map stays an array map at any size.
 (define (jolt-array-map-build kvs)
   (let ((n2 (length kvs)))
-    (when (fxodd? n2) (odd-kvs-error "map entries"))
+    (when (fxodd? n2) (odd-kvs-error kvs))
     (if (fx=? n2 0) empty-pmap (amap-slots->pmap (amap-from-kvs kvs (fxsra n2 1))))))
 ;; hash-map-build: CL function hash-map — always hash-ordered (JVM PersistentHashMap).
 (define (jolt-hash-map-build kvs)
-  (when (fxodd? (length kvs)) (odd-kvs-error "map entries"))
+  (when (fxodd? (length kvs)) (odd-kvs-error kvs))
   ;; (hash-map) with no entries is {} on the JVM, an array map
   (if (null? kvs) empty-pmap (hash-from-kvs kvs)))
 
@@ -2113,7 +2121,7 @@
          (make-pmap (vector k1 v1 k2 v2) 2)))
     (kvs
      (let ((n2 (length kvs)))
-       (when (fxodd? n2) (odd-kvs-error "map literal entries"))
+       (when (fxodd? n2) (odd-kvs-error kvs))
        (let* ((n (fxsra n2 1))
               (m (if (pam-literal-kvs? kvs n)
                      (amap-slots->pmap (amap-from-kvs kvs n))
@@ -2157,7 +2165,7 @@
               (jolt-throw
                (jolt-host-throwable
                 "java.lang.ClassCastException"
-                (string-append "class " (guard (c (#t "?")) (jolt-class-name e))
+                (string-append "class " (guard (c (#t "?")) (jolt-class-label e))
                                " cannot be cast to class java.util.Map$Entry")))))))))
 (define (conj-map-entries m x) (fold-map-entries x (lambda (k v acc) (pmap-assoc acc k v)) m))
 
@@ -2210,7 +2218,7 @@
                 (cond ((null? as)
                        (cond ((rec-coll-method coll "cons") => (lambda (m) (jolt-invoke m coll x)))
                              (else (jolt-throw (jolt-host-throwable "java.lang.ClassCastException"
-                                                (string-append "class " (guard (e (#t "?")) (jolt-class-name coll))
+                                                (string-append "class " (guard (e (#t "?")) (jolt-class-label coll))
                                                                " cannot be cast to class clojure.lang.IPersistentCollection"))))))
                       (((caar as) coll) ((cdar as) coll x))
                       (else (loop (cdr as))))))))
@@ -2453,9 +2461,6 @@
 (define (rec-coll-method coll name)
   (and (jrec? coll) (jrec-method coll name)))
 
-(define (jolt-nth-nil-idx! i)
-  (when (jolt-nil? i)
-    (jolt-throw (jolt-host-throwable "java.lang.NullPointerException" "nth index"))))
 ;; RT.nth / RT.count word their refusal off getClass().getSimpleName(), not the
 ;; canonical name — "Keyword", not "clojure.lang.Keyword"; "core$inc", not
 ;; "clojure.core$inc" (a fn class is top level, so only the package is stripped).
@@ -2464,11 +2469,10 @@
 (define (unsupported-on-type who coll)
   (throw-jvm (quote UnsupportedOperationException)
              (string-append who " not supported on this type: "
-                            (simple-class-name (jolt-class-name coll)))))
+                            (simple-class-name (jolt-class-label coll)))))
 (define jolt-nth
   (case-lambda
      ((coll i0)
-      (jolt-nth-nil-idx! i0)
       (let ((i (->idx i0)))
         (cond ((pvec? coll) (pvec-nth! coll i))
               ;; pvec is the dominant receiver (every vector destructure lowers to nth);
@@ -2494,7 +2498,6 @@
               ((jolt-sequential? coll) (seq-nth coll i #f jolt-nil))
               (else (unsupported-on-type "nth" coll)))))
     ((coll i0 d)
-     (jolt-nth-nil-idx! i0)
      (let ((i (->idx i0)))
        (cond ((pvec? coll) (pvec-nth-cast-d coll i d))
              ;; notFound answers an out-of-range index, not one RT.intCast refuses
@@ -2609,7 +2612,7 @@
         ((jolt-nil? coll) (pmap-assoc empty-pmap k v))
         ((rec-coll-method coll "assoc") => (lambda (m) (jolt-invoke m coll k v)))
         (else (jolt-throw (jolt-host-throwable "java.lang.ClassCastException"
-                           (string-append "class " (guard (e (#t "?")) (jolt-class-name coll))
+                           (string-append "class " (guard (e (#t "?")) (jolt-class-label coll))
                                           " cannot be cast to class clojure.lang.Associative"))))))
 (define (jolt-assoc-fb2 coll k1 v1 k2 v2)
   (meta-carry coll (jolt-assoc1 (jolt-assoc1 coll k1 v1) k2 v2)))
@@ -2704,11 +2707,15 @@
      (amap-assoc-pairs coll (jolt-assoc-fb4 coll k1 v1 k2 v2 k3 v3 k4 v4) (vector k1 v1 k2 v2 k3 v3 k4 v4)
        (i1 k1 v1) (i2 k2 v2) (i3 k3 v3) (i4 k4 v4)))
     ((coll k v) (jolt-assoc3 coll k v))
+    ((coll k)
+     (throw-jvm (quote ArityException) "Wrong number of args (2) passed to: clojure.core/assoc"))
     ((coll . kvs)
      (meta-carry coll
        (let loop ((coll coll) (kvs kvs))
          (cond ((null? kvs) coll)
-               ((null? (cdr kvs)) (throw-jvm (quote IllegalArgumentException) "assoc expects an even number of key/vals"))
+               ((null? (cdr kvs))
+                (throw-jvm (quote IllegalArgumentException)
+                           "assoc expects even number of arguments after map/vector, found odd number"))
                (else (loop (jolt-assoc1 coll (car kvs) (cadr kvs)) (cddr kvs)))))))))
 (define (jolt-assoc3 coll k v)
   (cond
@@ -2922,7 +2929,7 @@
 
 (define (jolt-dissoc-throw coll)
   (jolt-throw (jolt-host-throwable "java.lang.ClassCastException"
-                (string-append "class " (guard (e (#t "?")) (jolt-class-name coll))
+                (string-append "class " (guard (e (#t "?")) (jolt-class-label coll))
                                " cannot be cast to class clojure.lang.IPersistentMap"))))
 ;; Multi-key dissoc (2..4 keys, the common multi-key call shapes) takes
 ;; a single-allocation order-preserving block-copy fast path on array-mode pmaps
@@ -3046,7 +3053,7 @@
          (jolt-throw (jolt-host-throwable
                       "java.lang.IllegalArgumentException"
                       (string-append "contains? not supported on type: "
-                                     (guard (e (#t "?")) (jolt-class-name coll))))))
+                                     (guard (e (#t "?")) (jolt-class-label coll))))))
         ;; any type with no contains arm (lazy seqs, fns, atoms, …) is not
         ;; associative: throw like the eager-seq branch above, not a silent false.
         (else (let loop ((as jolt-contains-arms))
@@ -3054,7 +3061,7 @@
                        (jolt-throw (jolt-host-throwable
                          "java.lang.IllegalArgumentException"
                          (string-append "contains? not supported on type: "
-                                        (guard (e (#t "?")) (jolt-class-name coll))))))
+                                        (guard (e (#t "?")) (jolt-class-label coll))))))
                       (((caar as) coll) ((cdar as) coll k))
                       (else (loop (cdr as))))))))
 
@@ -3113,7 +3120,7 @@
 (define (jolt-stack-throw coll)
   (jolt-throw (jolt-host-throwable
                "java.lang.ClassCastException"
-               (string-append "class " (guard (e (#t "?")) (jolt-class-name coll))
+               (string-append "class " (guard (e (#t "?")) (jolt-class-label coll))
                               " cannot be cast to class clojure.lang.IPersistentStack"))))
 (define (jolt-peek coll)
   (cond ((pvec? coll) (pvec-peek coll))

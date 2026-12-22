@@ -91,9 +91,10 @@ which publishes the current seed as a `stage0-*` prerelease and rewrites
 `host/chez/stage0.lock`.
 
 That trap extends past `jolt-core/`. `ei-prelude-ns-files` in
-`host/chez/emit-image.ss` also compiles seven `stdlib/` namespaces into the seed
-— `clojure.string`, `clojure.walk`, `clojure.template`, `clojure.edn`,
-`clojure.set`, `clojure.pprint`, `clojure.repl`. At runtime a `require` of any of
+`host/chez/emit-image.ss` also compiles nine `stdlib/` namespaces into the seed
+— `clojure.core.protocols`, `clojure.string`, `clojure.walk`,
+`clojure.template`, `clojure.edn`, `clojure.set`, `clojure.pprint`,
+`clojure.repl`, `clojure.main`. At runtime a `require` of any of
 them no-ops, because the vars are already in the image, so an edit to one is
 invisible to a direct `bin/jolt` until the seed is re-minted. Every other `stdlib/` namespace loads off
 the source roots and needs no re-mint.

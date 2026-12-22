@@ -218,6 +218,8 @@
     ((1)
      (cond
        ((string=? m "charAt")              jolt-char-at)
+       ((string=? m "toUpperCase")         jolt-str-upcase-in)
+       ((string=? m "toLowerCase")         jolt-str-downcase-in)
        ((string=? m "indexOf")             (lambda (t a) (str-index-of-any t a 0)))
        ((string=? m "startsWith")          str-starts-with?)
        ((string=? m "endsWith")            str-ends-with?)

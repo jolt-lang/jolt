@@ -1,4 +1,5 @@
-;; Nested run-interruptible timer restoration regression. Run from repo root:
+;; Nested run-interruptible timer restoration regression, and a catch's unwinding
+;; of a critical winder. Run from repo root:
 ;;   chez --script test/chez/interrupt-nesting-test.ss
 (import (chezscheme))
 (load "host/chez/gate-boot.ss")
@@ -150,6 +151,40 @@
        (thread-join child))))
   (ok "child thread does not inherit effective polling ownership"
       (null? child-effective-stack)))
+
+;; A jolt catch leaves the winders above its try itself (sa-unwind-to!) rather
+;; than through Chez's $do-wind, and has to leave each as $do-wind does: a
+;; critical winder's `out` (parameterize, with-mutex) with interrupts disabled,
+;; or a timer landing in it finds the swap or the unlock half done. A plain
+;; winder's `out` runs as it was.
+(define (catch-through critical? out)
+  (jolt-caught-val
+   (call/1cc
+    (lambda (k)
+      (jolt-guard-body k
+        (dynamic-wind critical? void (lambda () (raise 'boom)) out))))))
+(let ((base (sa-disable-count)) (seen #f) (w (sa-current-winders)))
+  (ok "a catch through a critical winder catches"
+      (eq? 'boom (catch-through #t (lambda () (set! seen (sa-disable-count))))))
+  (ok "a critical winder's out runs with interrupts disabled"
+      (eqv? seen (+ base 1)))
+  (ok "...which are enabled again after it" (eqv? base (sa-disable-count)))
+  (set! seen #f)
+  (ok "a catch through a plain winder catches"
+      (eq? 'boom (catch-through #f (lambda () (set! seen (sa-disable-count))))))
+  (ok "a plain winder's out runs with interrupts as they were" (eqv? seen base))
+  ;; an `out` that raises replaces the exception, and the escape it makes passes
+  ;; the winder that enables interrupts again
+  (ok "a raise from a critical winder's out replaces the exception"
+      (eq? 'from-out (catch-through #t (lambda () (raise 'from-out)))))
+  (ok "...with interrupts enabled again" (eqv? base (sa-disable-count)))
+  (ok "...and the winder chain back where it was" (eq? w (sa-current-winders))))
+;; A target that is not on the chain leaves the escape to Chez: nothing runs.
+(let ((ran #f))
+  (dynamic-wind void
+                (lambda () (sa-unwind-to! (list 'elsewhere)) (set! ran 'body))
+                (lambda () (unless ran (set! ran 'out))))
+  (ok "unwinding to a chain that is not there leaves nothing" (eq? ran 'body)))
 
 ;; No handler/token state leaks into later work on the test thread.
 (ok "normal run-interruptible remains healthy"

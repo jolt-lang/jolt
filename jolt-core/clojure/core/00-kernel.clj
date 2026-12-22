@@ -27,19 +27,16 @@
   ([v start] (subvec v start (count v)))
   ([v start end]
    ;; RT.subvec reads v.count(): nil is a NullPointerException there
-   (when (nil? v) (throw (jolt.host/throwable "java.lang.NullPointerException" nil)))
    (when (not (vector? v))
-     (throw (jolt.host/throwable "java.lang.ClassCastException"
-                                  (str "subvec requires a vector: " v))))
+     (jolt.host/cast-throw v "clojure.lang.IPersistentVector"
+                           "Cannot invoke \"clojure.lang.IPersistentVector.count()\" because \"v\" is null"))
    ;; Clojure coerces indices with (int ...): NaN -> 0, floats/ratios truncate
    ;; toward zero; nil and non-numbers throw as the cast does. Only then range-check.
    (let [coerce (fn [x]
                   (cond
                     (not (number? x))
-                      (throw (jolt.host/throwable (if (nil? x)
-                                                     "java.lang.NullPointerException"
-                                                     "java.lang.ClassCastException")
-                                                   (str "subvec index must be a number: " x)))
+                      (jolt.host/cast-throw x "java.lang.Number"
+                                            "Cannot invoke \"java.lang.Character.charValue()\" because \"x\" is null")
                     (not= x x) 0
                     :else (long x)))
          s (coerce start)
@@ -99,4 +96,6 @@
   (cond
     (nil? coll) #{}
     (set? coll) (with-meta coll nil)
-    :else (into #{} coll)))
+    ;; the reference's reduce1, which asks an IReduceInit but no protocol: a
+    ;; type extended to CollReduce alone is walked as its seq
+    :else (into #{} (jolt.host/reduce1-source coll))))

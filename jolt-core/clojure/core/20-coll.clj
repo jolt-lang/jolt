@@ -116,7 +116,9 @@
   (when (seq coll) coll))
 
 (defn filterv [pred coll]
-  (vec (filter pred coll)))
+  (if (clojure.core/__reduces-itself? coll)
+    (persistent! (reduce (fn [v o] (if (pred o) (conj! v o) v)) (transient []) coll))
+    (vec (filter pred coll))))
 
 ;; Greatest/least x by (k x). Canonical Clojure multi-arity: the first pair uses
 ;; strict < / > and the fold uses <= / >= — this exact ordering reproduces the
@@ -599,9 +601,8 @@
     (future? x) (boolean (get x :cached))
     (= :jolt/lazy-seq (get x :jolt/type)) (boolean (get x :realized))
     (atom? x) true
-    ;; name the class, never the value — an error message must not render an
-    ;; arbitrary (possibly infinite) argument.
-    :else (throw (ClassCastException. (str "realized? not supported on: " (class x))))))
+    :else (jolt.host/cast-throw x "clojure.lang.IPending"
+                                "Cannot invoke \"clojure.lang.IPending.isRealized()\" because \"x\" is null")))
 
 (defn force [x] (if (delay? x) (deref x) x))
 

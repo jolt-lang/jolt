@@ -185,7 +185,7 @@
              (abbrev "Pacific/Chatham" 2541585600)
              (abbrev "Asia/Tokyo" 1768478400)
              (abbrev "UTC" 1768478400)]
-            ["GMT" "BST" "+1345" "+1245" "JST" "UTC"]))
+            ["GMT" "BST" "GMT+13:45" "GMT+12:45" "JST" "UTC"]))
 
 ;; Invalid, missing, path-traversal, and custom POSIX TZ strings must fall back
 ;; cleanly to libc without clobbering TZ.
@@ -490,6 +490,10 @@
                        "    (swap! failures conj (str label \": want \" (pr-str want) \" got \" (pr-str got)))))\n"
                        "(check \"TZDIR: custom fixed zone loaded from TZDIR\"\n"
                        "       (jolt.host/tz-offset-seconds \"JoltTest/FixedPlus\" 1768478400) 19800)\n"
+                       "(check \"TZDIR: an old name with no file of its own is the zone it links to\"\n"
+                       "  [(jolt.host/tz-offset-seconds \"US/Eastern\" 1768478400) (jolt.host/tz-offset-seconds \"US/Eastern\" 1782907506)\n"
+                       "   (.getID (java.util.TimeZone/getTimeZone \"US/Eastern\"))]\n"
+                       "  [-18000 -14400 \"US/Eastern\"])\n"
                        "(check \"TZDIR: negative DST winter/summer\"\n"
                        "       [(jolt.host/tz-offset-seconds \"JoltTest/NegDst\" 2525860800)\n"
                        "        (jolt.host/tz-offset-seconds \"JoltTest/NegDst\" 2541585600)]\n"

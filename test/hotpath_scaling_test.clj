@@ -1,6 +1,6 @@
 ;; Hot-path shape gates: split-with-limit, timeout arming, deque draining,
-;; StringTokenizer, ns-publics/refer, and set/intersection must not scale
-;; worse than linearly (or must be independent of a dimension they used to
+;; StringTokenizer, ns-publics/refer, set/intersection and catching must not
+;; scale worse than linearly (or must be independent of a dimension they used to
 ;; scale with). One file, one boot: each section is the same in-process
 ;; judgment as read_scaling_test.clj — best-of-5 over alternating arms, only
 ;; ratios, sized so a REGRESSED implementation still finishes and fails rather
@@ -20,6 +20,9 @@
 ;;              what ns-publics of a tiny ns costs.
 ;;   set-shape  intersection walked its FIRST argument — big ∩ small must cost
 ;;              what small ∩ big costs (the reference's smaller-side swap).
+;;   rethrow    a catch walked every try open on the stack, not only the ones
+;;              the throw left, so an exception rethrown through n trys, or out
+;;              of n nested delays, cost O(n^2) (#2408).
 
 (ns hotpath-scaling-test
   (:require [clojure.string :as str]
@@ -116,12 +119,25 @@
         t (java.util.StringTokenizer. s)]
     (loop [c 0] (if (.hasMoreTokens t) (do (.nextToken t) (recur (inc c))) c))))
 
+;; --- an exception out through n nested trys, and out of n nested delays --------
+(defn- rethrow-out [n]
+  (if (zero? n)
+    (throw (ex-info "bottom" {}))
+    (try (rethrow-out (dec n)) (catch Exception e (throw e)))))
+(defn- delay-out [n]
+  (if (zero? n)
+    (throw (ex-info "bottom" {}))
+    @(delay (delay-out (dec n)))))
+(defn- message-of [f n]
+  (try (f n) (catch Exception e (ex-message e))))
+
 (defn -main [& _]
   ;; correctness spot-checks before any cost is judged
   (when-not (and (= (str/split "a,b,c" #"," 5) ["a" "b" "c"])
                  (= (str/split "a,b,c" #"," 2) ["a" "b,c"])
                  (= 5 (deque-drain 5))
                  (= 5 (tok-drain 5))
+                 (= "bottom" (message-of rethrow-out 50) (message-of delay-out 50))
                  (= #{2} (set/intersection #{1 2} #{2 3}))
                  (= #{2} (set/intersection (set (range 1000)) #{2})))
     (println "FAIL hotpath: wrong results from a fixed path")
@@ -137,7 +153,11 @@
     (judge-scaling "deque" #(deque-drain n1) #(deque-drain (* 4 n1)) 4 2.0
            "ArrayDeque front ops are shifting the backing vector again (host-static-classes.ss)")
     (judge-scaling "tokenizer" #(tok-drain n1) #(tok-drain (* 4 n1)) 4 2.0
-           "StringTokenizer is scanning its token list per token again (host-static-classes.ss)"))
+           "StringTokenizer is scanning its token list per token again (host-static-classes.ss)")
+    (judge-scaling "rethrow" #(message-of rethrow-out n1) #(message-of rethrow-out (* 4 n1)) 2 2.0
+           "a catch is walking every open try again (sa-unwind-to!, scheme-adapter-runtime.ss)")
+    (judge-scaling "delays" #(message-of delay-out n1) #(message-of delay-out (* 4 n1)) 2 2.0
+           "a throwing delay is walking every open delay again (jolt-delay-force-slow, concurrency.ss)"))
 
   ;; timeout arming: a plain 1-vs-4 row, not a balanced one. Arming is not
   ;; idempotent — every run arms into the heap the earlier runs filled — and

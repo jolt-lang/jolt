@@ -935,9 +935,9 @@
               (or (cadr
                     (chez-type-field (jrec-rtag inst) (keyword-t-name k)))
                   "java.lang.Object")
-              " field " (jolt-class-name inst) "."
+              " field " (jolt-class-label inst) "."
               (class-munge-name (keyword-t-name k)) " to "
-              (if (jolt-nil? v) "null value" (jolt-class-name v)))))
+              (if (jolt-nil? v) "null value" (jolt-class-label v)))))
         (if i
             (let* ((flags (vector-ref (jrdesc-ifc-of inst) 15))
                    (v2 (if (and flags
@@ -1835,7 +1835,7 @@
          "java.lang.ClassCastException"
          (string-append
            "class "
-           (guard (x (#t "?")) (jolt-class-name e))
+           (guard (x (#t "?")) (jolt-class-label e))
            " cannot be cast to class java.util.Map$Entry"))))))
 
 (define (jrec-plain-conj coll x)
@@ -1917,7 +1917,7 @@
           "java.lang.AbstractMethodError"
           (string-append
             "Method "
-            (jolt-class-name x)
+            (jolt-class-label x)
             "/first() is abstract")))))
 
 (define (self-iseq-first x)
@@ -2232,14 +2232,9 @@
 
 (define protocol-impl-hook (lambda (proto method fn) #f))
 
-(define user-reduce-impls? #f)
-
 (define (register-protocol-method type-tag proto method fn)
   (protocol-impl-hook proto method fn)
-  (when (and (not user-reduce-impls?)
-             (member method '("coll-reduce" "kv-reduce"))
-             (hashtable-ref chez-tag-desc type-tag #f))
-    (set! user-reduce-impls? #t))
+  (note-reduce-impl! type-tag proto fn)
   (jolt-with-mutex
     rec-tbl-mu
     (set! jolt-proto-epoch (fx+ jolt-proto-epoch 1))
@@ -3146,7 +3141,7 @@
       " of protocol: #'" proto-name " found for class: "
       (if (jolt-nil? obj)
           "nil"
-          (let ((n (guard (e (#t #f)) (jolt-class-name obj))))
+          (let ((n (guard (e (#t #f)) (jolt-class-label obj))))
             (if (string? n) n "?"))))))
 
 (define resolve-memo (make-eq-hashtable))
@@ -3213,23 +3208,141 @@
        obj
        (value-host-tags obj)))))
 
-(define (user-type-impl proto method obj)
-  (cond
-    ((jrec? obj)
-     (let ((desc (jrec-desc obj)))
-       (or (find-protocol-method-desc desc proto method)
-           (find-protocol-method (jrdesc-rtag desc) proto method))))
-    ((jreify? obj)
-     (and (member proto (jreify-protos obj))
-          (not (reify-proto-retired? obj proto))
-          (reify-method-ref obj method)))
-    (else #f)))
+(define reduce-internal-ext? #f)
 
-(set! jolt-user-reduce-impl
-  (lambda (qualified bare method obj)
-    (and (or user-reduce-impls? (jreify? obj))
-         (or (user-type-impl qualified method obj)
-             (user-type-impl bare method obj)))))
+(define reduce-host-ext? #f)
+
+(define reduce-core-loading? #t)
+
+(define reduce-seq-impls '())
+
+(define reduce-core-impls '())
+
+(define reduce-protocols
+  '("clojure.core.protocols/CollReduce"
+     "clojure.core.protocols/InternalReduce"
+     "clojure.core.protocols/IKVReduce"))
+
+(define (note-reduce-impl! type-tag proto fn)
+  (when (member proto reduce-protocols)
+    (cond
+      (reduce-core-loading?
+       (if (and (string=?
+                  proto
+                  "clojure.core.protocols/CollReduce")
+                (member
+                  type-tag
+                  '("Object" "ASeq" "LazySeq" "PersistentVector")))
+           (set! reduce-seq-impls (cons fn reduce-seq-impls))
+           (set! reduce-core-impls (cons fn reduce-core-impls))))
+      (else
+       (when (and type-tag
+                  (not (hashtable-ref chez-deftype-tag-set type-tag #f)))
+         (set! reduce-host-ext? #t))
+       (cond
+         ((string=? proto "clojure.core.protocols/IKVReduce")
+          (set! jolt-reduce-kv-ext kv-reduce-ext))
+         (else
+          (when (string=?
+                  proto
+                  "clojure.core.protocols/InternalReduce")
+            (set! reduce-internal-ext? #t))
+          (set! jolt-reduce-ext coll-reduce-ext)))))))
+
+(def-var!
+  "clojure.core"
+  "__core-reduce-impls-done!"
+  (lambda () (set! reduce-core-loading? #f) jolt-nil))
+
+(define (reduce-impl-for proto method v any?)
+  (or (cond
+        ((jrec? v)
+         (and (jrec-method v method)
+              (let ((desc (jrec-desc v)))
+                (or (find-protocol-method-desc desc proto method)
+                    (find-protocol-method
+                      (jrdesc-rtag desc)
+                      proto
+                      method)))))
+        ((jreify? v)
+         (and (member proto (jreify-protos v))
+              (not (reify-proto-retired? v proto))
+              (reify-method-ref v method)))
+        (else #f))
+      (and any? (protocol-resolve proto method v))))
+
+(define (coll-reduce-ext coll)
+  (and (not (pvec? coll))
+       (let ((m (reduce-impl-for
+                  "clojure.core.protocols/CollReduce"
+                  "coll-reduce"
+                  coll
+                  (or reduce-host-ext?
+                      (and reduce-internal-ext?
+                           (or (jrec? coll) (jreify? coll)))))))
+         (cond
+           ((memq m reduce-seq-impls)
+            (and reduce-internal-ext? seq-reduce-internal))
+           ((memq m reduce-core-impls) #f)
+           (else m)))))
+
+(define seq-reduce-internal
+  (let ((run (lambda (s f init)
+               (jolt-invoke
+                 (protocol-resolve
+                   "clojure.core.protocols/InternalReduce"
+                   "internal-reduce"
+                   s)
+                 s
+                 f
+                 init))))
+    (case-lambda
+      ((coll f)
+       (let ((s (jolt-seq coll)))
+         (if (jolt-nil? s)
+             (jolt-invoke f)
+             (run (jolt-seq (seq-more s)) f (seq-first s)))))
+      ((coll f init) (run (jolt-seq coll) f init)))))
+
+(define (kv-reduce-ext coll)
+  (and (not (pmap? coll))
+       (not (pvec? coll))
+       (let ((m (reduce-impl-for
+                  "clojure.core.protocols/IKVReduce"
+                  "kv-reduce"
+                  coll
+                  reduce-host-ext?)))
+         (and (not (memq m reduce-core-impls)) m))))
+
+(def-var!
+  "clojure.core"
+  "__reduce-seq"
+  (lambda (f init s) (reduce-seq f init (jolt-seq s))))
+
+(def-var! "clojure.core" "__reduce1" jolt-reduce1)
+
+(def-var! "clojure.core" "__reduce-kv1" jolt-reduce-kv1)
+
+(def-var!
+  "clojure.core"
+  "__seq-reduce"
+  (case-lambda
+    ((coll f)
+     (if reduce-internal-ext?
+         (seq-reduce-internal coll f)
+         (jolt-reduce1 f coll)))
+    ((coll f init)
+     (if reduce-internal-ext?
+         (seq-reduce-internal coll f init)
+         (jolt-reduce1 f init coll)))))
+
+(def-var!
+  "clojure.core"
+  "__reduces-itself?"
+  (lambda (coll)
+    (and (or (iface-method coll "reduce" 3)
+             (user-coll-reduce coll))
+         #t)))
 
 (define (protocol-dispatch1 proto-name method-name obj)
   ((protocol-resolve proto-name method-name obj) obj))
@@ -3818,7 +3931,7 @@
       (f (invoke-declared-method f obj method-name rest))
       ((and d (null? rest) (string=? method-name "toString"))
        (let* ((s (record-method-dispatch d method-name rest-args))
-              (cn (jolt-class-name d))
+              (cn (jolt-class-label d))
               (generic (and (string? cn) (string-append cn "@"))))
          (if (and generic
                   (string? s)
@@ -3827,7 +3940,7 @@
                     (substring s 0 (string-length generic))
                     generic))
              (string-append
-               (jolt-class-name obj)
+               (jolt-class-label obj)
                "@"
                (jolt-identity-hex obj))
              s)))
@@ -3903,11 +4016,15 @@
      (apply jolt-invoke obj (seq->list (jolt-seq (car rest)))))
     (else (dispatch-miss obj method-name rest))))
 
+(define (jolt-receiver-cast-fail x cls)
+  (if (jolt-nil? x)
+      (throw-jvm 'NullPointerException jolt-nil)
+      (jolt-checkcast-fail x cls)))
+
 (define (rd-own-kind-compare obj o own? cls)
-  (cond
-    ((own? o) (jolt-compare obj o))
-    ((jolt-nil? o) (throw-jvm 'NullPointerException jolt-nil))
-    (else (jolt-checkcast-fail o cls))))
+  (if (own? o)
+      (jolt-compare obj o)
+      (jolt-receiver-cast-fail o cls)))
 
 (define (rd-symbol-method obj method-name rest)
   (cond
@@ -4037,7 +4154,7 @@
                "java.lang.ClassCastException"
                (string-append
                  "class "
-                 (guard (c (#t "?")) (jolt-class-name v))
+                 (guard (c (#t "?")) (jolt-class-label v))
                  " cannot be cast to class clojure.lang.IFn"))))))
     (else (dispatch-miss obj method-name rest))))
 
@@ -4289,7 +4406,7 @@
        0
        (lambda (o)
          (string-append
-           (jolt-class-name o)
+           (jolt-class-label o)
            "@"
            (jolt-identity-hex o)))))
     ((string=? method-name "getClass")
@@ -4341,13 +4458,13 @@
            "No matching field found: "
            (class-munge-name bare)
            " for class "
-           (guard (e (#t "?")) (jolt-class-name obj)))))
+           (guard (e (#t "?")) (jolt-class-label obj)))))
       (else
        (throw-jvm
          'IllegalArgumentException
          (string-append "No matching method " (class-munge-name method-name)
            " found taking " (number->string argc) " args for class "
-           (guard (e (#t "?")) (jolt-class-name obj))))))))
+           (guard (e (#t "?")) (jolt-class-label obj))))))))
 
 (define (fi-lambda? f)
   (and (jhost? f)
@@ -5138,7 +5255,9 @@
       (for-each
         (lambda (m fn)
           (for-each
-            (lambda (p) (protocol-impl-hook p m fn))
+            (lambda (p)
+              (protocol-impl-hook p m fn)
+              (note-reduce-impl! #f p fn))
             (vector-ref layout 1)))
         (vector-ref layout 4)
         fns))
@@ -5361,7 +5480,7 @@
     (vector-for-each
       (lambda (tag)
         (let ((ti (hashtable-ref type-registry tag #f)))
-          (when ti
+          (when (and ti (string? pn-str))
             (let ((pi (hashtable-ref ti pn-str #f)))
               (when (and pi (hashtable-ref pi extend-mark #f))
                 (let ((r (let loop ((rs retired))
@@ -5387,7 +5506,7 @@
       (if f
           (jolt-invoke f v)
           (string-append
-            (jolt-class-name v)
+            (jolt-class-label v)
             "@"
             (jolt-hex32 (jolt-java-hashcode v)))))))
 

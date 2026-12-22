@@ -113,9 +113,11 @@
                ((or (fl> i 9.223372036854775807e18) (fl< i -9.223372036854775808e18))
                 (index-int-check! i))
                (else (exact (fltruncate i)))))
-        ((and (number? i) (exact? i) (not (integer? i))) (truncate i))
+        ((and (number? i) (exact? i)) (truncate i))
         ((and (number? i) (not (exact? i))) (exact (truncate i)))
-        (else (jolt-need-num i))))
+        ((jolt-num-slow? i) (jolt-cast-truncate-slow i))
+        ((jfloat? i) (na-idx (jfloat-fl i)))
+        (else (jolt-int-cast-throw i))))
 ;; A constructor's size, (double-array n) and its siblings: Numbers.T_array
 ;; reads it with Number.intValue, which keeps the low 32 bits of an integer and
 ;; saturates a double, so (double-array 4294967296) is empty and
@@ -245,7 +247,7 @@
 (define (ja-check v i)
   (unless (and (fixnum? i) (fx>=? i 0) (fx<? i (ja-backing-len v)))
     (if (jolt-nil? i)
-        (throw-jvm 'NullPointerException "array index is nil")
+        (jolt-int-cast-throw i)
         (na-oob-throw i (ja-backing-len v)))))
 (define-syntax ja-backing-ref
   (syntax-rules ()
@@ -464,9 +466,12 @@
            (let loop ((i 0) (l lst))
              (if (null? l) fv (begin (flvector-set! fv i (car l)) (loop (+ i 1) (cdr l)))))))
         ((and (na-fx-kind? kind) (for-all fixnum? lst)) (list->fxvector lst))
-        ;; every element coercible to a character, or the array starts boxed
-        ((and (eq? kind 'char) (for-all (lambda (c) (na-char-of c)) lst))
-         (list->string (map na-char-of lst)))
+        ;; characters, or the array starts boxed: a surrogate is a char no string
+        ;; holds
+        ((eq? kind 'char)
+         (if (for-all char? lst)
+             (list->string lst)
+             (list->vector (map (lambda (c) (na-elem-of 'char c)) lst))))
         ;; every element narrowed on the way in, so the seq of a byte array
         ;; agrees with what a raw-byte consumer reads out of it
         ((eq? kind 'byte)
@@ -712,8 +717,7 @@
 (define (na-byte-of v)
   (if (fixnum? v)
       (na-u8->byte (fxand v #xff))
-      (let ((b (na-integral-of v 8)))
-        (if (fixnum? b) b (jolt-num-cast-throw v)))))
+      (na-integral-of 'byte v 8)))
 
 ;; What a value becomes when it is STORED in a primitive array: Number's
 ;; xxxValue, which is how Numbers.T_array fills one from a seq or an init and how
@@ -721,19 +725,65 @@
 ;; 1, 1/2 is 0, 1.5M is 1 — a double saturates at the int range first, and a
 ;; short[] or byte[] keeps the low bits of that; a long[] wraps a bignum to 64
 ;; bits; a double[] holds the double value and a float[] the nearest float.
-;; A value the JVM would refuse (a string into an int[], its ClassCastException)
-;; is stored as it is, as before: the superset, and the backing widens to hold
-;; it. A byte[] alone refuses, as its bytevector backing has nowhere to put it.
-(define (na-coerced-kind? kind) (memq kind '(int long short byte double float)))
+;; A value that is no number is refused, and so is anything but a char in a
+;; char[] or a boolean in a boolean[]: with the cast T_array makes of an element
+;; here, and with aset's own refusal where aset stores (na-store-elem).
+(define (na-coerced-kind? kind) (memq kind '(int long short byte double float boolean)))
 (define (na-elem-of kind v)
   (case kind
-    ((int) (if (and (fixnum? v) (fx<=? -2147483648 v 2147483647)) v (na-integral-of v 32)))
-    ((long) (if (fixnum? v) v (na-integral-of v 64)))
-    ((short) (if (and (fixnum? v) (fx<=? -32768 v 32767)) v (na-integral-of v 16)))
+    ((int) (if (and (fixnum? v) (fx<=? -2147483648 v 2147483647)) v (na-integral-of kind v 32)))
+    ((long) (if (fixnum? v) v (na-integral-of kind v 64)))
+    ((short) (if (and (fixnum? v) (fx<=? -32768 v 32767)) v (na-integral-of kind v 16)))
     ((byte) (if (and (fixnum? v) (fx<=? -128 v 127)) v (na-byte-of v)))
-    ((double) (if (flonum? v) v (jolt-double v)))
-    ((float) (flsingle (if (flonum? v) v (jolt-double v))))
+    ((double) (if (flonum? v) v (na-double-of kind v)))
+    ((float) (flsingle (if (flonum? v) v (na-double-of kind v))))
+    ((boolean) (if (boolean? v) v (na-elem-refuse kind v)))
+    ((char) (if (na-char-elem? v) v (na-elem-refuse kind v)))
     (else v)))
+(define (na-char-elem? v) (or (char? v) (jsurr? v)))
+(define (na-number? v) (or (number? v) (jfloat? v) (jolt-num-slow? v)))
+(define (na-double-of kind v)
+  (cond ((fixnum? v) (fixnum->flonum v))
+        ((na-number? v) (jolt-double v))
+        (else (na-elem-refuse kind v))))
+;; Can an array of primitive KIND hold V at all? True of every reference kind.
+(define (na-elem-ok? kind v)
+  (case kind
+    ((int long short byte double float) (na-number? v))
+    ((boolean) (boolean? v))
+    ((char) (na-char-elem? v))
+    (else #t)))
+(define (na-elem-refuse kind v)
+  (let ((to (case kind
+              ((boolean) "java.lang.Boolean")
+              ((char) "java.lang.Character")
+              (else "java.lang.Number"))))
+    (jolt-cast-throw v to
+                     (string-append "Cannot invoke \"" to "." (symbol->string kind)
+                                    "Value()\" because the return value of "
+                                    "\"clojure.lang.ISeq.first()\" is null"))))
+;; What aset stores: V as the element kind holds it, or the refusal of a call no
+;; overload of RT.aset takes.
+;; The element a kind is usually handed is taken first, in one test.
+(define (na-store-elem kind v)
+  (case kind
+    ((long) (if (fixnum? v) v (na-store-elem-slow kind v)))
+    ((double) (if (flonum? v) v (na-store-elem-slow kind v)))
+    ((byte) (if (and (fixnum? v) (fx<=? -128 v 127)) v (na-store-elem-slow kind v)))
+    ((int) (if (and (fixnum? v) (fx<=? -2147483648 v 2147483647)) v (na-store-elem-slow kind v)))
+    ((char) (if (char? v) v (na-store-elem-slow kind v)))
+    ((boolean) (if (boolean? v) v (na-store-elem-slow kind v)))
+    ((short float) (na-store-elem-slow kind v))
+    (else v)))
+(define (na-store-elem-slow kind v)
+  (if (na-elem-ok? kind v) (na-elem-of kind v) (na-no-aset)))
+;; java.lang.reflect.Array.set's refusal of V for a primitive array of KIND.
+(define (na-check-reflective! kind v)
+  (unless (na-elem-ok? kind v)
+    (throw-jvm 'IllegalArgumentException
+               (if (jolt-nil? v) jolt-nil "argument type mismatch"))))
+(define (na-no-aset)
+  (throw-jvm 'IllegalArgumentException "No matching method aset found taking 3 args"))
 ;; Two's-complement BITS-wide fold of an exact integer.
 (define (na-wrap n bits)
   (let ((m (bitwise-bit-field n 0 bits)))
@@ -748,15 +798,13 @@
                        ((<= d (- (expt 2.0 (- w 1)))) (- (expt 2 (- w 1))))
                        (else (exact (truncate d))))
                  bits))))
-(define (na-integral-of v bits)
+(define (na-integral-of kind v bits)
   (cond ((and (number? v) (exact? v)) (na-wrap (if (integer? v) v (truncate v)) bits))
         ((flonum? v) (na-double->integral v bits))
         ((jfloat? v) (na-double->integral (jfloat-fl v) bits))
-        ;; a code point: the JVM's char widens to int in a primitive store
-        ((char? v) (na-wrap (char->integer v) bits))
         ;; BigDecimal.intValue/longValue: truncate, then the low bits
         ((jolt-num-slow? v) (na-wrap (jolt-cast-truncate-slow v) bits))
-        (else v)))
+        (else (na-elem-refuse kind v))))
 
 ;; --- constructors -----------------------------------------------------------
 (define (na-object-array a . rest)  (na-num-array a rest jolt-nil 'object))
@@ -791,21 +839,12 @@
     ;; — na-make-backing's char arm — so the flat, untraced backing described
     ;; above is what it still allocates.
     ((number? a) (na-num-array a rest #\nul 'char))
-    ;; (char-array coll) coerces STRICTLY, and keeps doing so: a character is
-    ;; itself, a number is the character at that code point, and anything else
-    ;; raises out of truncate — which is what this constructor has always done
-    ;; and what the JVM does (a ClassCastException). That is deliberately NOT
-    ;; na-list->backing's rule: into-array is the lenient door and boxes instead,
-    ;; also as before. Routing this through na-list->backing would silently turn
-    ;; (char-array [:k]) from an error into a boxed array holding :k.
-    ;; A surrogate unit (a jsurr, or an int in that range) is a char[] element
-    ;; on the JVM but no Chez char, so an array holding one takes the boxed
-    ;; backing, as ja-set! promotes to for the same store.
+    ;; (char-array coll) casts each element to Character. A surrogate unit (a
+    ;; jsurr) is a char[] element on the JVM but no Chez char, so an array
+    ;; holding one takes the boxed backing, as ja-set! promotes to for the same
+    ;; store.
     (else
-     (let ((cs (map (lambda (c) (cond ((char? c) c)
-                                      ((jsurr? c) c)
-                                      (else (jolt-char (exact (truncate c))))))
-                    (seq->list (jolt-seq a)))))
+     (let ((cs (map (lambda (c) (na-elem-of 'char c)) (seq->list (jolt-seq a)))))
        (if (for-all char? cs)
            (make-jolt-array (list->string cs) 'char)
            (make-jolt-array (list->vector cs) 'char))))))
@@ -841,6 +880,7 @@
 ;; outer kind is the inner array's class, so (make-array String 2 3) is a
 ;; String[][] of two String[3]s.
 (define (na-make-array a . rest)
+  (when (and (number? a) (pair? rest)) (jolt-cast-throw a "java.lang.Class"))
   (let* ((typed? (not (number? a)))
          (kind (if typed? (na-type-kind a) 'object))
          (dims (if typed? rest (list a))))
@@ -892,7 +932,9 @@
       (let ((kind (na-type-kind a)))
         (if (na-ref-kind? kind)
             (na-ref-array-of kind (car rest))
-            (na-from-seq (car rest) kind)))
+            (let ((xs (seq->list (jolt-seq (car rest)))))
+              (for-each (lambda (x) (na-check-reflective! kind x)) xs)
+              (make-jolt-array (na-list->backing xs kind) kind))))
       (let* ((xs (seq->list (jolt-seq a)))
              (kind (if (null? xs) 'object (na-head-kind (car xs)))))
         ;; The rest of the seq is checked against the head's class only when that
@@ -911,7 +953,7 @@
 (define (na-to-array coll)
   (if (and (jolt-array? coll) (na-ref-kind? (jolt-array-kind coll)))
       coll
-      (na-from-seq coll 'object)))
+      (begin (check-to-array coll) (na-from-seq coll 'object))))
 ;; vec copies from this backing, sort and sort-by write back to it.
 (set! ref-array-backing
   (lambda (coll)
@@ -922,7 +964,7 @@
 (define (na-aclone arr)
   (cond ((jolt-array? arr) (make-jolt-array (ja-copy arr) (jolt-array-kind arr)))
         ((jolt-nil? arr) jolt-nil)
-        (else (na-from-seq arr 'object))))
+        (else (throw-jvm 'IllegalArgumentException "No matching method aclone found taking 1 args"))))
 ;; (aclone a) through array hint H (the numeric pass's :v-aclone): the hint's
 ;; cast, then the copy.
 (define (jolt-vaclone a h)
@@ -1062,7 +1104,7 @@
                     (if (fixnum? i) (ja-ref-fx-or c i (ja-ref c i)) (ja-ref c (exact (na-idx i)))))
                    (else (%na-nth c i))))
     ((c i d) (if (pvec? c)
-                 (pvec-ref-or c i (begin (jolt-nth-nil-idx! i) (pvec-nth-cast-d c i d)))
+                 (pvec-ref-or c i (pvec-nth-cast-d c i d))
                  (if (string? c) (string-ref-or c i (jolt-nth-base c i d)) (if (jolt-array? c)
                      (let ((j (exact (na-idx i))))
                        (if (and (>= j 0) (< j (ja-len c))) (ja-ref c j) (begin (index-int-check! j) d)))
@@ -1106,7 +1148,7 @@
         (let ((j (num-key-index k))) (and (fx>=? j 0) (fx<? j (ja-len c))))
         (throw-jvm 'IllegalArgumentException
                    (string-append "contains? not supported on type: "
-                                  (guard (e (#t "?")) (jolt-class-name c)))))))
+                                  (guard (e (#t "?")) (jolt-class-label c)))))))
 ;; aset (overlay) writes through jolt.host/ref-put! — mutate the slot, return arr.
 ;; count/nth/seq/get above are NATIVE-OPS (inlined at call sites), so aget/alength/
 ;; array-seq/vec already use the set!-extended globals; ref-put! is a host var
@@ -1157,7 +1199,7 @@
               (vector-set! bk j v)
               (ja-set! a j v))
           v)
-        (let ((sv (na-elem-of kind v)))
+        (let ((sv (na-store-elem kind v)))
           (ja-set! a j sv)
           (if (eq? kind 'float) (make-jfloat sv) sv)))))
 ;; The same store through reflection — the aset VAR (apply aset …, the
@@ -1173,7 +1215,9 @@
             (throw-jvm 'IllegalArgumentException "array element type mismatch"))
           (ja-set! a j v)
           v)
-        (na-array-set! a k v))))
+        (begin
+          (na-check-reflective! kind v)
+          (na-array-set! a k v)))))
 
 ;; --- the component-class check of a typed reference array --------------------
 ;; Can a typed reference array whose component class is KIND (a JVM class name)
@@ -1194,7 +1238,7 @@
 (define (na-ref-store-check! a j kind v)
   (unless (na-ref-storable? kind v)
     (ja-check (jolt-array-vec a) j)
-    (throw-jvm 'ArrayStoreException (jolt-class-name v))))
+    (throw-jvm 'ArrayStoreException (jolt-class-label v))))
 (define (na-ref-storable-slow? kind v)
   (if (char=? (string-ref kind 0) #\[)
       ;; an array of arrays: only an array, and one whose class is assignable
@@ -1267,12 +1311,15 @@
     (cond ((jolt-array? t) (na-array-set-reflective! t k v) t)
           ((jolt-nil? t)
            (throw-jvm 'NullPointerException "Cannot store to array because the array is null"))
-          (else (%na-ref-put! t k v)))))
+          ((htable? t) (%na-ref-put! t k v))
+          (else (throw-jvm 'IllegalArgumentException "Argument is not an array")))))
 (def-var! "jolt.host" "ref-put!" jolt-ref-put!)
 ;; native-op target for the 1-dim (aset arr i v): write through the array-aware
 ;; seam and return the stored value (JVM aset returns the val, not the array).
 (define (jolt-aset3 a i v)
-  (if (jolt-array? a) (na-array-set! a i v) (begin (jolt-ref-put! a i v) v)))
+  (cond ((jolt-array? a) (na-array-set! a i v))
+        ((or (jolt-nil? a) (htable? a)) (jolt-ref-put! a i v) v)
+        (else (na-no-aset))))
 ;; unboxed read target for (aget ^doubles a i): direct flvector-ref on the backing,
 ;; skipping jolt-nth's case-lambda + jolt-array?/flvector? dispatch. Emitted only
 ;; when jolt.passes.numeric proved the array is a ^doubles/^floats (flvector) param.
@@ -1304,7 +1351,7 @@
 ;; answered (the JVM's aset answers what it stored). Same fixnum-first index.
 (define (jolt-flaset a i v h)
   (with-array-cast (a h 'store)
-    (let* ((d (if (flonum? v) v (jolt-double v)))
+    (let* ((d (cond ((flonum? v) v) ((na-number? v) (jolt-double v)) (else (na-no-aset))))
            (fv (if (eq? h 'float) (flsingle d) d)))
       (flvector-set! (jolt-array-vec a) (if (fixnum? i) i (exact (na-idx i))) fv) fv)))
 
@@ -1373,7 +1420,7 @@
          ;; does, and skips na-elem-of, the identity on any reference kind
          (x (if (string? kind)
                 (begin (unless (na-store-ok-fast? kind v) (na-ref-store-check! a j kind v)) v)
-                (na-elem-of kind v))))
+                (na-store-elem kind v))))
     (cond ((fxvector? bk)
            (if (fixnum? x) (fxvector-set! bk j x) (vector-set! (ja-promote! a) j x)))
           ((vector? bk)
@@ -1957,7 +2004,7 @@
 (define (jolt-native-arg-double x) (if (flonum? x) x (jolt-double x)))
 ;; What a refused argument is, for the message: its class, or nil.
 (define (jolt-native-arg-what x)
-  (if (jolt-nil? x) "nil" (jolt-class-name x)))
+  (if (jolt-nil? x) "nil" (jolt-class-label x)))
 (define (jolt-native-arg-bool x)
   (if (boolean? x)
       x

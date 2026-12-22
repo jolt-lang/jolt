@@ -778,7 +778,7 @@
         (else (jolt-throw
                (jolt-host-throwable
                 "java.lang.ClassCastException"
-                (string-append "class " (guard (x (#t "?")) (jolt-class-name e))
+                (string-append "class " (guard (x (#t "?")) (jolt-class-label e))
                                " cannot be cast to class java.util.Map$Entry"))))))
 (define (jrec-plain-conj coll x)
   (cond ((pmap? x) (pmap-fold-fwd x (lambda (k v c) (jolt-assoc1 c k v)) coll))
@@ -847,7 +847,7 @@
   (if (jrec? x)
       (jrec-abstract-method-error x "first")
       (jolt-throw (jolt-host-throwable "java.lang.AbstractMethodError"
-                    (string-append "Method " (jolt-class-name x) "/first() is abstract")))))
+                    (string-append "Method " (jolt-class-label x) "/first() is abstract")))))
 (define (self-iseq-first x)
   (let ((m (self-iseq-method x "first")))
     (if m (jolt-invoke m x) (self-iseq-abstract-first x))))

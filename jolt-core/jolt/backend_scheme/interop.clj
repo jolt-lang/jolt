@@ -35,8 +35,10 @@
   {"length"              {0 (fn [t] (str "(string-length " t ")"))}
    "toString"            {0 (fn [t] t)}
    "isEmpty"             {0 (fn [t] (str "(fx=? (string-length " t ") 0)"))}
-   "toUpperCase"         {0 (fn [t] (str "(string-upcase " t ")"))}
-   "toLowerCase"         {0 (fn [t] (str "(string-downcase " t ")"))}
+   "toUpperCase"         {0 (fn [t] (str "(string-upcase " t ")"))
+                          1 (fn [t a] (str "(jolt-str-upcase-in " t " " a ")"))}
+   "toLowerCase"         {0 (fn [t] (str "(string-downcase " t ")"))
+                          1 (fn [t a] (str "(jolt-str-downcase-in " t " " a ")"))}
    "trim"                {0 (fn [t] (str "(str-trim " t ")"))}
    "hashCode"            {0 (fn [t] (str "(java-string-hash " t ")"))}
    "charAt"              {1 (fn [t a] (str "(jolt-char-at " t " " a ")"))}

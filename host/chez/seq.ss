@@ -969,7 +969,7 @@
     (else (let loop ((as jolt-seq-arms))
             (cond ((null? as) (jolt-throw (jolt-host-throwable "java.lang.IllegalArgumentException"
                                           (string-append "Don't know how to create ISeq from: "
-                                                         (guard (e (#t "?")) (jolt-class-name x))))))
+                                                         (guard (e (#t "?")) (jolt-class-label x))))))
                   (((caar as) x) ((cdar as) x))
                   (else (loop (cdr as))))))))
 
@@ -1158,13 +1158,13 @@
 ;; A non-numeric operand is a ClassCastException, like the JVM.
 (define (jolt-num-cast-throw x)
   (if (jolt-nil? x)
-      ;; Same empty-message defect as jolt-cast-throw below, same fix.
+      ;; Numbers.ops(x) asks the operand its class before anything casts it
       (jolt-throw (jolt-host-throwable
                    "java.lang.NullPointerException"
-                   "nil where a java.lang.Number is required"))
+                   "Cannot invoke \"Object.getClass()\" because \"x\" is null"))
       (jolt-throw (jolt-host-throwable
                    "java.lang.ClassCastException"
-                   (string-append "class " (jolt-class-name x)
+                   (string-append "class " (jolt-class-label x)
                                   " cannot be cast to class java.lang.Number")))))
 (define (jolt-div0-throw)
   (jolt-throw (jolt-host-throwable "java.lang.ArithmeticException" "Divide by zero")))
@@ -1179,21 +1179,32 @@
 ;; value straight to a Chez primitive. The condition Chez raises carries no class,
 ;; so it escapes as #object[:object] and no catch clause can select it; these name
 ;; the class the JVM names instead. nil is the JVM's NullPointerException.
-;; The nil arm names the type that was required. It threw an EMPTY message, so
-;; the report read "Unhandled exception (NullPointerException): " and stopped —
-;; the one thing the reader needed, what was expected here, was the one thing not
-;; said. The reference says "Cannot invoke \"String.substring(int, int)\" because
-;; \"s\" is null"; jolt cannot name the method, since these coercions are shared
-;; by every operation that needs a string, but it can name the requirement.
-(define (jolt-cast-throw x target)
+;; The reference's message names the method the null was asked for, "Cannot invoke
+;; \"String.substring(int, int)\" because \"s\" is null": a caller that stands
+;; for one such method passes that text as NPE. A coercion shared by every
+;; operation that needs a string cannot, and names the requirement instead.
+(define (jolt-cast-throw x target . npe)
   (if (jolt-nil? x)
       (jolt-throw (jolt-host-throwable
                    "java.lang.NullPointerException"
-                   (string-append "nil where a " target " is required")))
+                   (if (pair? npe)
+                       (car npe)
+                       (string-append "nil where a " target " is required"))))
       (jolt-throw (jolt-host-throwable
                    "java.lang.ClassCastException"
-                   (string-append "class " (jolt-class-name x)
+                   (string-append "class " (jolt-class-label x)
                                   " cannot be cast to class " target)))))
+;; The same for a null the reference invokes METHOD on through a local VAR.
+(define (jolt-null-invoke method var)
+  (string-append "Cannot invoke \"" method "\" because \"" var "\" is null"))
+;; RT.intCast(Object), which reads every int parameter (an array index, a
+;; string index, int itself): a Number is narrowed, anything else is cast to
+;; Character.
+(define (jolt-int-cast-throw x)
+  (jolt-cast-throw x "java.lang.Character" (jolt-null-invoke "java.lang.Character.charValue()" "x")))
+;; The index of an nth, which is cast to Number; a nil one takes intCast's path.
+(define (jolt-nth-index-throw i)
+  (if (jolt-nil? i) (jolt-int-cast-throw i) (jolt-num-cast-throw i)))
 ;; A Float (a jfloat) is taken as the double it widens to, and a number outside
 ;; Chez's tower (a BigDecimal) as its doubleValue, through the hook (double) uses
 ;; (converters.ss, extended by java/bigdec.ss): a host method's double or long
@@ -2043,17 +2054,17 @@
     ;; a VECTOR invokes as nth, exactly one arg (a bad index throws, like
     ;; IPersistentVector.invoke); 0 or 2+ args are an ArityException.
     ((pvec? f) (let ((n (length args)))
-                 (jolt-check-arity-1 (jolt-class-name f) n)
+                 (jolt-check-arity-1 (jolt-class-label f) n)
                  (pvec-nth! f (pvec-key-index! (car args)))))
     ;; a map invokes as get with 1 or 2 args; a set invokes as get with exactly 1.
     ((pmap? f) (let ((n (length args)))
-                 (jolt-check-arity-1or2 (jolt-class-name f) n)
+                 (jolt-check-arity-1or2 (jolt-class-label f) n)
                  (apply jolt-get f args)))
     ((pset? f) (let ((n (length args)))
-                 (jolt-check-arity-1 (jolt-class-name f) n)
+                 (jolt-check-arity-1 (jolt-class-label f) n)
                  (apply jolt-get f args)))
     ((jolt-transient? f) (let ((n (length args)))
-                           (jolt-check-arity-1or2 (jolt-class-name f) n)
+                           (jolt-check-arity-1or2 (jolt-class-label f) n)
                            (apply jolt-get f args)))             ; a transient vec/map/set is callable on the JVM
     ;; a record/reify implementing clojure.lang.IFn is callable: dispatch to its
     ;; inline `invoke` method with the value itself as the leading `this`.
@@ -2084,7 +2095,7 @@
                         (string-append
                           "class "
                           (guard (e (#t "value"))
-                            (let ((c (jolt-class-name f)))
+                            (let ((c (jolt-class-label f)))
                               (if (string? c) c (jolt-pr-str f))))
                           " cannot be cast to class clojure.lang.IFn"))))))
 
@@ -2475,18 +2486,18 @@
            (if (jolt-reduced? acc2)
                (jolt-reduced-val acc2)
                (rec acc2 (seq-step s)))))))))
-;; A user type's (record, deftype, reify) own impl of a clojure.core.protocols
-;; reduce protocol, declared in its body or extended to it, or #f. A type files
-;; its impl under the protocol's qualified key, or under its bare name when it
-;; named the protocol before clojure.core.protocols was loaded
-;; (30-macros.clj protocol-key), so both are asked. protocols.ss sets it. Only
-;; user types are asked: jolt's own collections reduce natively, and a host
-;; without the protocol layer consults none.
-(define jolt-user-reduce-impl (lambda (qualified bare method coll) #f))
+;; A program's impl of a clojure.core.protocols reduce protocol for COLL, or #f
+;; where core's own reduction is the one to run: a record, deftype or reify's own,
+;; or one extended to a host class or interface COLL is an instance of. Each hook
+;; is #f, one test per reduce, until a program registers such an impl; then
+;; protocols.ss sets it (note-reduce-impl!). A vector always reduces natively, and
+;; a host without the protocol layer consults none.
+(define jolt-reduce-ext #f)
+(define jolt-reduce-kv-ext #f)
 (define-syntax user-coll-reduce
-  (syntax-rules ()
-    ((_ coll) (and (or (jrec? coll) (jreify? coll))
-                   (jolt-user-reduce-impl "clojure.core.protocols/CollReduce" "CollReduce" "coll-reduce" coll)))))
+  (syntax-rules () ((_ coll) (and jolt-reduce-ext (jolt-reduce-ext coll)))))
+(define-syntax user-kv-reduce
+  (syntax-rules () ((_ coll) (and jolt-reduce-kv-ext (jolt-reduce-kv-ext coll)))))
 ;; IReduceInit without IReduce or Iterable: a no-init reduce has nothing to
 ;; drive it. The JVM's CollReduce arm for IReduceInit casts to IReduce here, so
 ;; the answer is that ClassCastException. A record is Iterable as a map.
@@ -2550,8 +2561,9 @@
      ;; an IReduceInit with nothing else to reduce it by refuses.
      (cond
        ;; a plain defrecord reduces its entries (records-coll.ss jrec-plain?):
-       ;; it declares none of IReduce, CollReduce or IReduceInit
-       ((and (jrec? coll) (jrec-plain? coll))
+       ;; it declares none of IReduce, CollReduce or IReduceInit, though an
+       ;; interface it implements may have been extended to CollReduce
+       ((and (jrec? coll) (jrec-plain? coll) (not (user-coll-reduce coll)))
         (let ((es (jrec-plain-entries coll)))
           (if (null? es) (jolt-invoke f) (reduce-list f (car es) (cdr es)))))
        ;; The method's answer is reduce's, a Reduced included, as the JVM's
@@ -2577,8 +2589,8 @@
      (cond
        ((and (pvec? coll) (eq? f jolt-conj!) (transient-pvec-inserter init))
         => (lambda (insert!) (insert! init coll)))
-       ((string? coll) (reduce-string f init coll))
-       ((and (jrec? coll) (jrec-plain? coll)) (reduce-list f init (jrec-plain-entries coll)))
+       ((and (string? coll) (not (user-coll-reduce coll))) (reduce-string f init coll))
+       ((and (jrec? coll) (jrec-plain? coll) (not (user-coll-reduce coll))) (reduce-list f init (jrec-plain-entries coll)))
        ((iface-method coll "reduce" 3)
         => (lambda (m) (jolt-invoke m coll f init)))
        ((user-coll-reduce coll) => (lambda (m) (jolt-invoke m coll f init)))
@@ -2586,11 +2598,25 @@
        ((and jolt-reduce-elems-hook (jolt-reduce-elems-hook coll)) => (lambda (xs) (reduce-list f init xs)))
        (else (reduce-seq f init (jolt-seq coll)))))))
 
+;; reduce asking no protocol, only the source's own reduce method: what set folds
+;; with (the reference's reduce1) and what CollReduce's defaults run, so that a
+;; type's impl can call one without coming back to itself.
+(define jolt-reduce1
+  (case-lambda
+    ((f coll)
+     (if (and (user-coll-reduce coll) (not (declares-ireduce? coll)))
+         (let ((s (jolt-seq coll)))
+           (if (jolt-nil? s) (jolt-invoke f) (reduce-seq f (seq-first s) (seq-step s))))
+         (jolt-reduce f coll)))
+    ((f init coll)
+     (if (and (user-coll-reduce coll) (not (iface-method coll "reduce" 3)))
+         (reduce-seq f init (jolt-seq coll))
+         (jolt-reduce f init coll)))))
+
 ;; Fold through a transient so a pvec/pmap/pset target is built in O(n): a
 ;; persistent pvec-conj copies its whole backing vector each step, making a naive
-;; fold O(n^2) (and into/vec/mapv/filterv all route here). jolt-transient-new
-;; falls back to a copy-on-write wrapper for other targets (lists, sorted colls,
-;; nil), so those keep the old per-step jolt-conj behaviour.
+;; fold O(n^2) (and into/vec/mapv/filterv all route here). A target with no
+;; transient (a list, a sorted coll, nil) is folded with jolt-conj a step at a time.
 ;; Does v declare clojure.lang.IReduce (the no-init interface)? A deftype's
 ;; declared interfaces sit in the class graph; a reify's ride on the instance.
 (define (declares-ireduce? v)
@@ -2651,9 +2677,12 @@
 ;;
 ;; A map or set can come out far smaller than its source (a long lazy seq of few
 ;; keys), and the JVM's fold holds no more than the value. So a fun-mat with a
-;; BATCH flushes: once BATCH things are pending, the next push builds the base
-;; so far with PROC, which makes and closes a transient of its own and runs no
-;; user code but the keys' hash and equality, and starts a new list on it. A
+;; BATCH flushes: once more than BATCH things are pending, and more than the
+;; base so far holds, the next push builds the base with PROC, which makes and
+;; closes a transient of its own and runs no user code but the keys' hash and
+;; equality, and starts a new list on it. A flush path-copies the base, so
+;; waiting for it to double keeps that copying in proportion to the elements,
+;; and what is pending is never more than the value or a batch. A
 ;; pending transient keeps that base in its ACTIVE field (#t while it is INIT),
 ;; which is truthy either way, as an active transient's is. The flush makes a
 ;; new transient and changes no other, so a resumed branch still holds its own.
@@ -2666,6 +2695,9 @@
 (define (fun-pending-value t)
   (let ((fm (jolt-transient-ord t)) (base (jolt-transient-active t)))
     ((fun-mat-proc fm) (if (eq? base #t) (fun-mat-init fm) base) (jolt-transient-buf t))))
+(define (fun-pending-base-count t)
+  (let ((base (jolt-transient-active t)))
+    (jolt-count (if (eq? base #t) (fun-mat-init (jolt-transient-ord t)) base))))
 (define (fun-coll! t)
   (if (fun-pending? t)
       (let ((c (fun-pending-value t)))
@@ -2677,8 +2709,7 @@
       (jolt-transient-buf t)))
 (define (fun-conj t x) (make-fun-transient (jolt-conj1 (fun-coll! t) x)))
 ;; What a transient is a transient OF: vec, map or set, as its kind says, or for
-;; a fun one, as its coll (a pending one's proto) is. #f for anything else (a
-;; cow over a list or a record).
+;; a fun one, as its coll (a pending one's INIT) is. #f for anything else.
 (define (jolt-transient-shape t)
   (let ((k (jolt-transient-kind t)))
     (if (eq? k 'fun)
@@ -2691,12 +2722,12 @@
 ;; something that is none, which SLOW's own op refuses as the JVM's does).
 ;; (A built one's ORD is #f, so ORD being FM says it is pending on FM.)
 (define (fun-step fm push slow)
-  (let ((batch (or (fun-mat-batch fm) (greatest-fixnum))))
+  (let ((batch (fun-mat-batch fm)))
     (lambda (acc x)
       (if (and (jolt-transient? acc) (eq? (jolt-transient-kind acc) 'fun)
                (eq? (jolt-transient-ord acc) fm))
           (let ((n (jolt-transient-n acc)))
-            (if (fx>? n batch)
+            (if (and batch (fx>? n batch) (fx>? n (fun-pending-base-count acc)))
                 (make-jolt-transient 'fun (list (push x)) 2 (fun-pending-value acc) fm)
                 (make-jolt-transient 'fun (cons (push x) (jolt-transient-buf acc)) (fx+ n 1)
                                      (jolt-transient-active acc) fm)))
@@ -2780,31 +2811,37 @@
 (define (into-gather from)
   (reverse (if (seq-source? from) (seq-gather-runs (jolt-seq from)) (gather-list from))))
 ;; Gather FROM so for a value that can be far smaller than it (a map or a set),
-;; and answer (FOLD base runs): whenever fun-batch elements are pending, FOLD
-;; builds the next BASE from the last and those runs, oldest first, through a
+;; and answer (FOLD base runs): whenever fun-batch elements are pending, and as
+;; many as BASE holds (so the copying a flush does is amortized over BASE
+;; doubling), FOLD builds the next BASE from the last and those runs, oldest
+;; first, through a
 ;; transient it makes and closes, running no user code but the keys' hash and
 ;; equality, so the gather holds no more than the value and a batch, as the
 ;; JVM's transient fold does. The loop's state is immutable, so a resumed
 ;; continuation carries on from the base and runs it captured.
+(define (gather-limit base) (fxmax fun-batch (jolt-count base)))
 (define (gather-fold from base fold)
   (if (seq-source? from)
-      (let loop ((s (jolt-seq from)) (acc '()) (n 0) (base base))
-        (cond ((fx>=? n fun-batch) (loop s '() 0 (fold base (reverse acc))))
+      (let loop ((s (jolt-seq from)) (acc '()) (n 0) (base base) (limit (gather-limit base)))
+        (cond ((fx>=? n limit)
+               (let ((base (fold base (reverse acc)))) (loop s '() 0 base (gather-limit base))))
               ((jolt-nil? s) (fold base (reverse acc)))
               ((and (cseq? s) (cseq-cvec s))
                (let* ((v (cseq-cvec s)) (i (cseq-ci s))
                       (acc (cons (make-seq-run v i) acc))
                       (n (fx+ n (fx- (pvec-cnt v) i)))
                       (cr (cseq-crest s)))
-                 (if cr (loop (jolt-seq cr) acc n base) (fold base (reverse acc)))))
-              (else (loop (seq-step s) (cons (seq-first s) acc) (fx+ n 1) base))))
+                 (if cr (loop (jolt-seq cr) acc n base limit) (fold base (reverse acc)))))
+              (else (loop (seq-step s) (cons (seq-first s) acc) (fx+ n 1) base limit))))
       (let ((g (jolt-reduce (lambda (g x)
-                              (if (fx>=? (gather-n g) fun-batch)
-                                  (make-gather (list x) 1 (fold (gather-base g) (reverse (gather-items g))))
-                                  (make-gather (cons x (gather-items g)) (fx+ (gather-n g) 1) (gather-base g))))
-                            (make-gather '() 0 base) from)))
+                              (if (fx>=? (gather-n g) (gather-limit-of g))
+                                  (let ((base (fold (gather-base g) (reverse (gather-items g)))))
+                                    (make-gather (list x) 1 base (gather-limit base)))
+                                  (make-gather (cons x (gather-items g)) (fx+ (gather-n g) 1)
+                                               (gather-base g) (gather-limit-of g))))
+                            (make-gather '() 0 base (gather-limit base)) from)))
         (fold (gather-base g) (reverse (gather-items g))))))
-(define-record-type gather (fields items n base) (nongenerative jolt-gather-v1))
+(define-record-type gather (fields items n base limit-of) (nongenerative jolt-gather-v2))
 ;; into's FOLD for a map or set: the runs conj'ed onto BASE.
 (define (into-runs-fold base runs)
   (jolt-persistent! (runs-reduce jolt-conj! (jolt-transient-new base) runs)))
@@ -2845,7 +2882,7 @@
          (jolt-persistent! t))))
     ;; ...and a plain record into a map the same way: its slots and extension
     ;; map straight into the transient, no entry objects (records-coll.ss)
-    ((and (pmap? to) (jrec? from) (jrec-plain? from))
+    ((and (pmap? to) (jrec? from) (jrec-plain? from) (not (user-coll-reduce from)))
      (meta-carry to
        (let ((t (jolt-transient-new to)))
          (jrec-plain-kv-reduce from (lambda (acc k v) (tmap-put! t k v) acc) #f)
@@ -2971,22 +3008,26 @@
 ;; entries; jolt keeps the one rule (known-divergences.edn).
 (define (jolt-reduce-kv f init coll)
   (cond
+    ;; a program's own IKVReduce impl first, as the JVM's protocol dispatch
+    ;; prefers the type's extension to the interface's
+    ((user-kv-reduce coll) => (lambda (m) (jolt-invoke m coll f init)))
+    (else (jolt-reduce-kv1 f init coll))))
+;; reduce-kv past IKVReduce, which is also what that protocol's defaults run
+(define (jolt-reduce-kv1 f init coll)
+  (cond
     ;; a plain record has no reduce impl of its own (records-coll.ss
     ;; jrec-map-method-names): it folds its slots
-    ((and (jrec? coll) (jrec-plain? coll)) (jolt-reduce-kv-fold f init coll))
-    ;; a user type's own IKVReduce impl first, as the JVM's protocol dispatch
-    ;; prefers the type's extension to the interface's
-    ((and (or (jrec? coll) (jreify? coll)) (jolt-user-reduce-impl "clojure.core.protocols/IKVReduce" "IKVReduce" "kv-reduce" coll))
-     => (lambda (m) (jolt-invoke m coll f init)))
+    ((and (jrec? coll) (jrec-plain? coll) (not (user-coll-reduce coll)))
+     (jolt-reduce-kv-fold f init coll))
     ;; a type's own kvreduce answers as it returns — reduced or not, as the
     ;; reference's IKVReduce arm hands back .kvreduce's value untouched
     ((and (not (pmap? coll)) (not (pvec? coll)) (not (jolt-nil? coll))
           (not (jolt-reduce-kv-entries coll))
           (iface-method coll "kvreduce" 3))
      => (lambda (m) (jolt-invoke m coll f init)))
-    ;; the JVM's map and Object arms are a reduce over the entries, so a user
-    ;; type's CollReduce impl drives it, its answer reduce-kv's
-    ((user-coll-reduce coll) => (lambda (m) (jolt-invoke m coll (entry-kv-step f) init)))
+    ;; the JVM's Object arm is a reduce over the entries, so a CollReduce impl
+    ;; drives it, its answer reduce-kv's; core's maps reduce themselves
+    ((and (not (pmap? coll)) (not (htable-sorted-map? coll)) (user-coll-reduce coll)) => (lambda (m) (jolt-invoke m coll (entry-kv-step f) init)))
     (else (jolt-reduce-kv-fold f init coll))))
 ;; f over a source's elements as entries: a java.util.Map$Entry's key and value,
 ;; or the ClassCastException of that cast for anything else (a vector included).
@@ -3734,7 +3775,7 @@
                 (string-append
                   "class "
                   (guard (x (#t "value"))
-                    (let ((c (jolt-class-name e)))
+                    (let ((c (jolt-class-label e)))
                       (if (string? c) c (jolt-pr-str e))))
                   " cannot be cast to class java.util.Map$Entry"))))
 ;; idx picks the half; the flavor says which half, since the JVM has a class for

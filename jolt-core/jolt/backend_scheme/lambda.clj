@@ -5,15 +5,15 @@
   ^:once, trace-site, variadic and source-registration machinery around it.
   Arity bodies are lowered through the `emit` the back end passes in."
   (:require [clojure.string :as str]
-            [jolt.backend-scheme.names :refer [munge-chars munge-name]]
-            [jolt.ir :refer [reduce-ir-children]]
+            [jolt.backend-scheme.names :refer [chez-str-lit munge-chars munge-name]]
+            [jolt.ir :as ir :refer [reduce-ir-children]]
             [jolt.backend-scheme.session
              :refer [*array-vecs* *self-recs* *dbg-scope* *known-procs* *letrec-binders* *defn-self*
                      *psite-owner* *qualifying-ns* *recur-target* *self-wrap* *sentinel-catches* *site-call* *tail?* site-entry
                      *trace-frame* *trace-self* *trace-site* *variadic-reg-suppressed?* akind-lit dbg-record
                      debug-locals? *in-fn?* fresh-label seed-mint? target trace-frames?]]
             [jolt.backend-scheme.hoist :refer [*cache-cells* *const-pool* hoist-const hoist-const-per-site]]
-            [jolt.backend-scheme.once :refer [*once-clears* once-last-uses]]
+            [jolt.backend-scheme.once :refer [*once-clears* once-last-uses captures-read]]
             [jolt.backend-scheme.fnsrc
              :refer [*fnsrc-def-init?* *fnsrc-ns* *fnsrc-regs* fnsrc-maker-site
                      fnsrc-pos-table fnsrc-pos-file
@@ -223,28 +223,37 @@
       (fnsrc-name))))
 
 ;; A ^:once fn's capture box: {:env :ps :marked :clears}, or nil when the fn is
-;; not ^:once, captures nothing, or is a spliced copy (:live-names).
+;; not ^:once or captures nothing. A spliced copy boxes the captures its body still
+;; reads, under the names the splice gave them; those are recorded nowhere an image
+;; could match to a slot, so its box's tag lists them (state-image.ss image-once-box?).
 ;; A single-arity body releases each capture at its last use
-;; (once-last-uses), as the reference's compiler nulls a once fn's field.
+;; (once-last-uses), as the reference's compiler nulls a once fn's field, except
+;; a primitive one (:prim-captures), which it keeps.
 ;; On Chez the emptied slot holds the literal #!bwp, an immediate, so the
 ;; store needs no write barrier (1.4 ns against 2.6 for jolt-nil); the box
 ;; is read back through jolt-once-ref, which answers nil for it -- what a
 ;; rerun after a failure sees, as the reference's cleared fields are null.
 (defn- fn-once-box [node arities]
-  (when (and (:once node) (seq (:free-names node)) (nil? (:live-names node)))
+  (when-let [caps (when (:once node)
+                    (let [cs (ir/once-captures node)]
+                      (seq (if (:live-names node) (captures-read node cs) cs))))]
     (let [env (fresh-label "_once$")
           marked (when (= 1 (count arities))
                    (let [a (first arities)
-                         hidden (cond-> (set (:params a)) (:rest a) (conj (:rest a)))]
-                     [(assoc a :body (once-last-uses (:body a) (remove hidden (:free-names node))))]))
+                         hidden (cond-> (into (set (:params a)) (:prim-captures node))
+                                  (:rest a) (conj (:rest a)))]
+                     [(assoc a :body (once-last-uses (:body a) (remove hidden caps)))]))
           cleared (if (= :chez (target)) "#!bwp" "jolt-nil")]
       {:env env
-       :ps (map munge-name (:free-names node))
+       :tag (if (:live-names node)
+              (str "'(jolt-once " (str/join " " (map (fn [c] (chez-str-lit (munge-name c))) caps)) ")")
+              "jolt-once-tag")
+       :ps (map munge-name caps)
        :marked marked
        :clears (when marked
                  (into {} (map-indexed
                             (fn [i nm] [nm (str "(vector-set! " env " " (inc i) " " cleared ")")])
-                            (:free-names node))))})))
+                            caps)))})))
 
 ;; One arity clause [params body]. Each clause that has a site reads the site
 ;; slot once at entry into _sw$, the value its sites restore (site-restore,
@@ -368,10 +377,8 @@
 ;; Without it a thunk that walks a source -- for's :when loop, which keeps
 ;; the closure alive for its step fn -- pinned the head of the source for
 ;; the whole walk (3M skipped elements out of a 256MB heap the JVM does
-;; in 96MB). A literal the inline pass copied (:live-names) keeps the
-;; plain closure: its captures are renamed and the box would name them
-;; wrong. The tag lets the image read a boxed closure's captures in
-;; order (state-image.ss image-flat-free-values).
+;; in 96MB). The tag lets the image read a boxed closure's captures
+;; (state-image.ss image-flat-free-values, image-once-box-names).
 (defn- with-once-locals [clauses once]
   (if once
     (let [once-env (:env once)
@@ -427,7 +434,7 @@
                  (str "(let ((" id-nm " jolt-fn-identity-seed)) " lambda ")")
                  lambda)]
     (if once
-      (str "(let ((" (:env once) " (vector jolt-once-tag " (str/join " " (:ps once)) "))) " lambda ")")
+      (str "(let ((" (:env once) " (vector " (:tag once) " " (str/join " " (:ps once)) "))) " lambda ")")
       lambda)))
 
 ;; Record a registered literal's source row, and give it a MAKER when it can

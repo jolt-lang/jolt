@@ -43,7 +43,6 @@ clojure.core-test.star-squote 9 0
 # known-divergences.edn (jolt-gcce6). The string-test entries below marked
 # nil-punning are the same case.
 clojure.core-test.subs 1 0
-clojure.core-test.transient 2 0
 clojure.core-test.vec 1 0
 # nil-punning
 clojure.string-test.capitalize 1 0

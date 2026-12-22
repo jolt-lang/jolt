@@ -41,6 +41,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   has none: calls that pass conflicting types, each with its position, a fn used
   as a value, or a write the inference cannot follow (#2333).
 
+- `(TimeZone/getAvailableIDs)` lists the JDK's 632 ids, and with a raw offset the
+  ids that have it.
+
 ### Changed
 
 - `into` with a transducer builds a vector, map or set target once, at the
@@ -93,6 +96,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the branch of a nil check, `(if v (* v 2.0) 0.0)`, the arithmetic is unboxed
   and `count` of a string is direct (#2332).
 
+- **`SimpleDateFormat` parses what the JVM's does, and refuses the rest.** A
+  text that does not match is a `java.text.ParseException` with its error
+  offset, where it was a `DateTimeParseException`. `setLenient` is honoured, a
+  pattern with a letter `SimpleDateFormat` has no field for is refused when it
+  is built, spaces and `[` in a pattern are literal, and a two-digit year falls
+  in the 80 years before now or the 20 after. `java.sql.Date/valueOf` throws
+  `IllegalArgumentException` for a text that is no date.
+- **Core functions refuse a wrong-type argument as the JVM does.** Several took
+  one and went on:
+  - `with-meta` on a deftype without `IObj`, a map entry or a proxy, and
+    metadata that is no map.
+  - `transient` on a list, a seq or a record, which had copy-on-write
+    transients of jolt's own.
+  - A string, keyword or char in a numeric array, a number in a `char-array` or
+    `boolean-array`, and `aset` of either.
+  - A string where `re-find`, `re-matches`, `re-seq`, `re-matcher` and
+    `clojure.string/split` take a pattern. Use `#","`, or `re-pattern`.
+  - `String.`, `StringBuilder.`, `ArrayList.`, `BigInteger.`, `File.`, `Date.`
+    and `Thread.` with an argument no constructor has.
+
+- `satisfies?` aside, a value that is no protocol is refused as the JVM does:
+  `extend` throws `IllegalArgumentException`, `extends?` a
+  `NullPointerException`, and `extenders` answers nil. `extends?` takes no
+  string for a type.
+
 ### Fixed
 
 - **`into` and `vec` can be resumed by a continuation.** When a lazy seq's
@@ -108,6 +136,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `frequencies`, a sorted map's many-entry `conj` and `clojure.edn`'s `:readers`
   walk are now resumable the same way. The rework makes `mapv` up to 1.7x faster,
   and `group-by` and `into` from a lazy seq 10-25% faster.
+- **A fn whose body calls lazytest's `expect` with one argument no longer runs
+  out of memory as it loads** (a regression in 0.8.35). `(expect x)` expands to
+  `(expect x nil)`, which hands its own `&form` on, so the expansion holds the
+  call it came from. Tier-0 followed that cycle without end as it stored a
+  fn's expansions for a later compile. The compiler that replaced it does not.
+
+- **String case conversion honours its `Locale`.** `(.toUpperCase s locale)` and
+  `(.toLowerCase s locale)` dropped the argument. Turkish and Azeri now map
+  dotted and dotless i as the JDK does, and a nil locale or one of another class
+  throws. The calls take the direct string path (#2355).
+- **Out-of-range string spans report as the JVM does.** `subs`, `.substring` and
+  a `CharSequence` range given to `append` or `insert` say `Range [1, 5) out of
+  bounds for length 3`, not Chez's `substring:` message. A `StringBuilder` or
+  `StringBuffer` raises the plain `IndexOutOfBoundsException`, a writer the
+  `StringIndexOutOfBoundsException`. A byte region outside its array given to
+  `OutputStream.write` is an `IndexOutOfBoundsException`, not a
+  `RuntimeException`.
+- `StringBuilder` and `StringBuffer` copy a `CharSequence` range as one block and
+  append characters without a temporary string (#2354, #2357).
 - **A `reduced` value passed into `reduce` is data, not a stop signal.** Only a
   `reduced` that the reducing fn returns ends a reduction. `reduce` used to unwrap
   a `reduced` init, or a `reduced` first element when there was no init, and stop
@@ -129,7 +176,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `reduce-kv` takes the type's `IKVReduce` impl first, then its `CollReduce`. Before,
   `reduce` ignored them and threw or walked the fields. `coll-reduce`, `kv-reduce`
   and `internal-reduce` called directly now answer for every value, as their JVM
-  defaults do, where they threw for anything that had not extended them.
+  defaults do, where they threw for anything that had not extended them. An
+  extension to a host class or interface is used too, `InternalReduce` is
+  honoured for a seq type, and `clojure.core.protocols` needs no require.
 - A no-init `reduce` over a type that implements only `IReduceInit` throws
   ClassCastException, as on the JVM, instead of trying to seq it. `eduction` is
   `Iterable`, as on the JVM, so a no-init `reduce` over one still works.
@@ -151,10 +200,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `next`.** Its own `first`/`next`/`more` drive every walk, so a type whose
   `seq` answers a fresh view of itself no longer hangs (#2385, #2392).
 
+- **`clojure.pprint`'s writer is a `java.io.Writer`, as on the JVM.** A dispatch
+  fn or `print-method` that calls `(.write *out* s)` while pprint has `*out*`
+  threw "No matching method write". It now takes `write` with a string, char,
+  char code or char array, with or without an offset and length, `append`,
+  `flush` and `close` (#2406).
+
 - A built binary could type a fn's param from its outside callers alone and then
   run unboxed arithmetic on what the fn passed itself. Missed were a self-call or
   `recur` of a local that shares the param's name, a `(fn g [x] ...)` that calls
   `g` or uses it as a value, and calls in a def's own metadata (#2333).
+- `await-for` refuses a value that is no agent, where it failed later and left the
+  process unable to exit. `(Date. y m)` and `(Date. y m d h)`, which the JVM does
+  not have, are an `IllegalArgumentException`.
+- **A built binary no longer crashes or answers garbage after a record field is
+  written under a computed key** onto a value it can't tell is a record, as a
+  helper `(defn put [m k v] (assoc m k v))` does. A program with such a write (or
+  `eval`, `read-string` or `clojure.walk`) now infers no field types; `^double`
+  fields keep theirs (#2367).
+- A `lazy-seq` or `delay` body that threw and is run again sees what the JVM's
+  does: a captured primitive is kept and any other finished capture is nil. A built
+  binary could compute with a cleared double as `0.0`, and `jolt run` threw (#2367).
+- A built binary no longer holds the head of a seq passed to an inlined fn that
+  returns a `lazy-seq` (#2367).
 - **A built binary no longer crashes or answers garbage when a record field is
   written other than by `->R`.** Field types came from the constructor calls
   alone, so `(assoc r :x "s")`, `update`, `merge`, `into`, `(R. ...)`, a `#R{...}`
@@ -169,6 +237,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   optimized away: `(:w (->R 1))` is `1.0`. It refuses the result of a comparison.
 - A `^long` local over a double is truncated at each use, and a `^double` one
   divides as a primitive, after a type test or over a typed field.
+- **`SimpleDateFormat` read a zone's name as UTC.** Parsing `PST`, `EST`, `CET`
+  or any other name ignored it, so the instant was hours off. The name now
+  decides the offset, and one it does not know is a `ParseException`.
+- **`SimpleDateFormat` formats every pattern letter.** `G`, `Y`, `L`, `w`, `W`,
+  `D`, `F`, `u`, `k` and `K` printed as themselves, `y` and `yyy` as two digits,
+  and `a` was English in every locale. `zzzz` prints the zone's full name in the
+  format's locale when a library registers names through the new `:zone-names`
+  extension point, as jolt-lang/time does; `:date-names` takes `:am-pm`, `:eras`
+  and `:week`.
+- A local time that a daylight-saving change skips or repeats is the instant the
+  JVM takes it for, in `SimpleDateFormat`, `GregorianCalendar` and `Date`: the
+  later one when the clock went back, and moved on when it went forward.
+- `Calendar/WEEK_OF_YEAR`, `WEEK_OF_MONTH` and `DAY_OF_WEEK_IN_MONTH` read as 0.
+- A zone that tzdata has no abbreviation for prints as `GMT+04:00`, not `+04`, in
+  `Date`'s string, `%tZ` and `z`.
+- A failed cast names the JVM's class and wording in `compare`, `nth`, `subvec`,
+  the ref, atom, agent and volatile functions, the array functions, `bigint`,
+  `bigdec`, `symbol`, `vec`, `shuffle`, `realized?`, `bases`, `supers` and the
+  struct functions. Some raised a plain `ExceptionInfo` or a Chez message such
+  as `x is not of type #<record type>`. A nil argument's
+  `NullPointerException` says which method was called on what.
+- `(throw nil)` is a `NullPointerException`; it threw nil, which no catch clause
+  could read. `(sort nil coll)` sorts in the natural order.
+- `slurp`, `spit` and `clojure.java.io` print the value they cannot open
+  readably, with its strings quoted.
+- `(seqable? x)` is true of a `StringBuilder` and a `DirectoryStream`.
 - `.with` accepts every `ChronoField` of its type and any adjuster: a `Month`,
   `DayOfWeek`, `Year`, `YearMonth`, `MonthDay` or `LocalDate`. Many threw a plain
   `ExceptionInfo`.
@@ -193,6 +287,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A binary whose only `eval` was in a def's metadata, as in
   `(def ^{:v (eval form)} x 1)`, was built without the compiler and died at
   startup (#2331).
+- **`File.list` and `File.listFiles` apply their filter.** A `FilenameFilter`
+  or `FileFilter` argument was ignored and every entry returned, so
+  `tools.gitlibs` could pick the wrong checkout for a sha prefix or fail with
+  `Prefix not unique`. A fn works as the filter too, and an exception it
+  throws reaches the caller (#2361).
+- A deftype or record from a hyphenated namespace prints its class as the JVM
+  does, `my_ns.core.T`, in `str`, `pr`, `.toString` and error messages. They
+  said `my-ns.core.T`, though `(.getName (class x))` was right.
+- `(class (Clock/systemUTC))` is `java.time.Clock$SystemClock`, and the fixed,
+  offset and tick clocks have their classes too. All four answered
+  `java.time.Clock`. `Clock` is an `InstantSource`.
+- `(TimeZone/getTimeZone "PST")` and the JDK's other three-letter ids are their
+  regions; they read as UTC. An id nobody knows is `GMT` and `GMT+5` is
+  `GMT+05:00`, as on the JVM, where the id was kept as written. `TimeZone/SHORT`
+  and `TimeZone/LONG` are defined. A region `ZoneId`'s class is
+  `java.time.ZoneRegion`.
+- `with-meta` on a deftype that does not declare `IObj` throws
+  `ClassCastException`, and `(instance? IObj x)` is false for one. `vreset!`
+  and `send` on the wrong type name the class they wanted.
+- `US/Pacific`, `NZ`, `CET` and the tz database's other older names are found
+  where the host ships without them, as Debian and Ubuntu do; they read as `GMT`
+  there. The JDK's `SystemV/` zones are known everywhere, and `EST`, `MST` and
+  `HST` have one offset for all dates.
+- `getRawOffset` and `useDaylightTime` read a zone's last rules, as the JDK does,
+  so British Columbia's move to one offset at the end of 2026 shows.
+- `filterv` takes an `IReduceInit` that is no seq.
+- `partition` looks at its size when a partition is asked for, and 2.0 or 1.5 is
+  never a partition's count, as on the JVM.
+- `vswap!` refuses a value that is no volatile, `(unchecked-char \a)` is `\a`,
+  and `(unchecked-float nil)` names the method the JVM does.
+- An exception caught under many open `try`s, `finally`s or forcing delays no
+  longer costs time in proportion to how many are open. A catch leaves only the
+  frames between the throw and itself, so a rethrow through 16,000 nested `try`s
+  takes under 20 ms where it took over 300 ms, and a delay that derefs itself
+  reaches its `StackOverflowError` far sooner (#2408).
 
 ## [0.8.35] - 2026-12-16
 
