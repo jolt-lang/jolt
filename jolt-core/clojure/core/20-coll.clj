@@ -101,7 +101,7 @@
 (defn frequencies [coll]
   (jolt.host/frequencies coll))
 
-;; Native (natives-seq.ss jolt-group-by). The JVM form rebuilds the bucket's
+;; Native (natives-seq.ss core-group-by). The JVM form rebuilds the bucket's
 ;; persistent vector per element (conj (get ret k []) x), an O(log n) trie
 ;; path-rebuild per element, so a coarse grouping is bound on that conj. The
 ;; host gathers (f x) . x per element onto an immutable list first, since f or
@@ -110,8 +110,7 @@
 ;; element is a persistent [x], later ones a list frozen into a vector at the
 ;; end. A key not equal to itself (##NaN) gets its own [x] entry per occurrence,
 ;; as on the JVM.
-(defn group-by [f coll]
-  (jolt.host/group-by f coll))
+(def group-by jolt.host/group-by)
 
 (defn not-empty [coll]
   (when (seq coll) coll))

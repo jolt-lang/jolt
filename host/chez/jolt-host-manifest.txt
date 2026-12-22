@@ -229,7 +229,7 @@ make-sorted
 make-thread-local
 map-entry
 map-for-each
-mapv1
+mapv
 mark-loaded!
 mark-spliced!
 maximum-memory-bytes

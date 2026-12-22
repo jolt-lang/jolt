@@ -67,15 +67,13 @@
 ;; 0.7 KB against 1.6 µs / 6.2 KB over 32 elements, and 535 µs / 0.9 MB against
 ;; 1317 µs / 4.6 MB over 26k — the lazy map's cells and the seq->list copy are
 ;; what the old body paid for. The transient gate pins the per-element bytes.
-;; The fold is now jolt.host/mapv1 (natives-seq.ss): f can capture a
+;; It is now the host's procedure (natives-seq.ss core-mapv): f can capture a
 ;; continuation, so the results go onto an immutable list and the vector is
 ;; built once after, which a resumed fold sees as it was; a transient there
-;; would be conj!ed by both passes, or after persistent!.
-(defn mapv
-  ([f coll] (jolt.host/mapv1 f coll))
-  ([f c1 c2] (into [] (map f c1 c2)))
-  ([f c1 c2 c3] (into [] (map f c1 c2 c3)))
-  ([f c1 c2 c3 & colls] (into [] (apply map f c1 c2 c3 colls))))
+;; would be conj!ed by both passes, or after persistent!. The var holds that
+;; procedure itself, so its frame reads as clojure.core/mapv; the doc and
+;; arglists come from 91-docs.clj.
+(def mapv jolt.host/mapv)
 
 ;; clojure.core's fixed arities: the variadic-only form sent every
 ;; (update m k f x) through apply.
