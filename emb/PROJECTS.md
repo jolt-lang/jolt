@@ -15,7 +15,7 @@ substitute behind a HAL seam, **missing** = needs a QEMU device model.
 | Phase 0 — call0 platform gate | esp32 | UART0 (tx) | native | **PASS** (below) |
 | Phase 1 — blink / button / PWM fade | esp32 | GPIO, LEDC timer | native (GPIO modeled, **with the repo's offsets patch** — see below) | blink **PASS**; button **PASS** (debounce, HAL-mock seam); PWM pending |
 | Phase 2 — UART echo + REPL | esp32 | UART0 rx+tx | native | **PASS** (below) |
-| Phase 3 — web server / temp logger / DMA scope | esp32 | ETH (open_eth native), SPI flash, RTC | native — probe done (below) | pending |
+| Phase 3 — web server / temp logger / DMA scope | esp32 | ETH (open_eth native), SPI flash, RTC | native — probe done (below) | temp logger **PASS** (mock sensor + TIMG0 timestamps); web server / DMA scope pending |
 | Phase 4 — DHT11 / HC-SR04 / MAX7219 / camera / AI | esp32 | I²C sensors, GPIO timing | missing → HAL mock or QEMU device | pending |
 | Phase 5 — logic analyzer / balancing car | esp32 | DMA, timers, mock IMU | partial + host harness | pending |
 
@@ -133,6 +133,28 @@ So the web-server rung can use **open_eth natively** (better than the stub the
 plan assumed); the temp/humidity logger needs a mock I2C sensor (strategy 2:
 HAL `sensor_read()` with mock/real backends); the DMA/ADC scope needs a
 synthetic sample source.
+
+### Temp logger rung (PASS, on jolt-emb)
+
+`emb/demo/templog.jolt` — periodic sampling with real hardware timestamps:
+
+- **Timestamps**: TIMG0 timer0 (`DR_REG_TIMERGROUP0_BASE` 0x3FF5F000),
+  configured EN | INCREASE | divider 80 → 1µs ticks off the 80MHz APB clock.
+  As on real silicon (and in QEMU's `esp_timg.c`), a write to T0UPDATE (0x0C)
+  latches the running 54-bit counter into the read-only T0LO/T0HI pair — the
+  demo does exactly that, so the timestamps are genuine peripheral counts,
+  strictly increasing across samples.
+- **Sensor**: HAL mock (strategy 2 — QEMU has no I2C sensor models).
+  `sensor-read` returns a deterministic warming curve in 0.1°C steps
+  (22.5..23.9°C); on silicon its body becomes an I2C transaction, the logging
+  pipeline around it is identical.
+- The T0CONFIG word is written as a decimal literal (3221880832) because jolt
+  has no bitwise prims yet — worth adding (`logand/logior/shift`) before the
+  web-server rung needs more register fiddling.
+
+Gate: `bash tools/emb-verify-templog.sh` — 10 checks (windowed scan, exact
+sensor curve, 8 sample lines, strictly increasing + non-zero timestamps,
+clean finish, 10s soak).
 
 ## Conventions for every rung
 
