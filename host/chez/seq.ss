@@ -2475,6 +2475,32 @@
            (if (jolt-reduced? acc2)
                (jolt-reduced-val acc2)
                (rec acc2 (seq-step s)))))))))
+;; A user type's (record, deftype, reify) own impl of a clojure.core.protocols
+;; reduce protocol, declared in its body or extended to it, or #f. A type files
+;; its impl under the protocol's qualified key, or under its bare name when it
+;; named the protocol before clojure.core.protocols was loaded
+;; (30-macros.clj protocol-key), so both are asked. protocols.ss sets it. Only
+;; user types are asked: jolt's own collections reduce natively, and a host
+;; without the protocol layer consults none.
+(define jolt-user-reduce-impl (lambda (qualified bare method coll) #f))
+(define-syntax user-coll-reduce
+  (syntax-rules ()
+    ((_ coll) (and (or (jrec? coll) (jreify? coll))
+                   (jolt-user-reduce-impl "clojure.core.protocols/CollReduce" "CollReduce" "coll-reduce" coll)))))
+;; IReduceInit without IReduce or Iterable: a no-init reduce has nothing to
+;; drive it. The JVM's CollReduce arm for IReduceInit casts to IReduce here, so
+;; the answer is that ClassCastException. A record is Iterable as a map.
+(define (reduce-init-only? coll)
+  (cond ((jrec? coll)
+         (and (not (jrec-record? coll))
+              (jrec-declares? coll "clojure.lang.IReduceInit")
+              (not (jrec-declares? coll "java.lang.Iterable"))))
+        ((jreify? coll)
+         (let ((ps (jreify-protos coll)))
+           (and (memp (lambda (p) (proto-class-match? p "clojure.lang.IReduceInit")) ps)
+                (not (memp (lambda (p) (proto-class-match? p "java.lang.Iterable")) ps))
+                #t)))
+        (else #f)))
 ;; A host collection that hands its elements out as a list (the java.util views,
 ;; jutil-views.ss) reduces over that list directly rather than through a seq of
 ;; it, as a Java Iterable reduces over its iterator. #f until a host sets it.
@@ -2520,8 +2546,11 @@
      ;; interface-scoped, not method-name-scoped: Eduction declares only
      ;; IReduceInit and its one reduce method takes an init, so driving it from
      ;; here would pass the wrong arity — it seqs instead, as on the JVM.
+     ;; Then, as the JVM's coll-reduce, a user type's own CollReduce impl, and
+     ;; an IReduceInit with nothing else to reduce it by refuses.
      (cond
-       ;; a plain defrecord reduces its entries (records-coll.ss jrec-plain?)
+       ;; a plain defrecord reduces its entries (records-coll.ss jrec-plain?):
+       ;; it declares none of IReduce, CollReduce or IReduceInit
        ((and (jrec? coll) (jrec-plain? coll))
         (let ((es (jrec-plain-entries coll)))
           (if (null? es) (jolt-invoke f) (reduce-list f (car es) (cdr es)))))
@@ -2530,6 +2559,8 @@
        ;; inner reduce relies on that Reduced reaching the outer reduction.
        ((and (declares-ireduce? coll) (iface-method coll "reduce" 2))
         => (lambda (m) (jolt-invoke m coll f)))
+       ((user-coll-reduce coll) => (lambda (m) (jolt-invoke m coll f)))
+       ((reduce-init-only? coll) (jolt-cast-throw coll "clojure.lang.IReduce"))
        ((and jolt-reduce-iter-hook (jolt-reduce-iter-hook coll))
         => (lambda (step) (let ((x (step)))
                             (if (eq? x reduce-iter-done) (jolt-invoke f) (reduce-iterator f x step)))))
@@ -2550,6 +2581,7 @@
        ((and (jrec? coll) (jrec-plain? coll)) (reduce-list f init (jrec-plain-entries coll)))
        ((iface-method coll "reduce" 3)
         => (lambda (m) (jolt-invoke m coll f init)))
+       ((user-coll-reduce coll) => (lambda (m) (jolt-invoke m coll f init)))
        ((and jolt-reduce-iter-hook (jolt-reduce-iter-hook coll)) => (lambda (it) (reduce-iterator f init it)))
        ((and jolt-reduce-elems-hook (jolt-reduce-elems-hook coll)) => (lambda (xs) (reduce-list f init xs)))
        (else (reduce-seq f init (jolt-seq coll)))))))
@@ -2592,7 +2624,7 @@
 (define (into-conj-step to from)
   (cond ((jolt-nil? to) (values into-conj-onto-nil values))
         ((jolt-nil? (jolt-meta to)) (values jolt-conj1 values))
-        ((iface-method from "reduce" 3) (values jolt-conj2 values))
+        ((or (iface-method from "reduce" 3) (user-coll-reduce from)) (values jolt-conj2 values))
         (else (values jolt-conj1 (lambda (c) (meta-carry-conj to c))))))
 (define (jolt-into to from)
   (cond
@@ -2741,14 +2773,31 @@
 ;; entries; jolt keeps the one rule (known-divergences.edn).
 (define (jolt-reduce-kv f init coll)
   (cond
+    ;; a plain record has no reduce impl of its own (records-coll.ss
+    ;; jrec-map-method-names): it folds its slots
+    ((and (jrec? coll) (jrec-plain? coll)) (jolt-reduce-kv-fold f init coll))
+    ;; a user type's own IKVReduce impl first, as the JVM's protocol dispatch
+    ;; prefers the type's extension to the interface's
+    ((and (or (jrec? coll) (jreify? coll)) (jolt-user-reduce-impl "clojure.core.protocols/IKVReduce" "IKVReduce" "kv-reduce" coll))
+     => (lambda (m) (jolt-invoke m coll f init)))
     ;; a type's own kvreduce answers as it returns — reduced or not, as the
     ;; reference's IKVReduce arm hands back .kvreduce's value untouched
     ((and (not (pmap? coll)) (not (pvec? coll)) (not (jolt-nil? coll))
-          (not (and (jrec? coll) (jrec-plain? coll)))
           (not (jolt-reduce-kv-entries coll))
           (iface-method coll "kvreduce" 3))
      => (lambda (m) (jolt-invoke m coll f init)))
+    ;; the JVM's map and Object arms are a reduce over the entries, so a user
+    ;; type's CollReduce impl drives it, its answer reduce-kv's
+    ((user-coll-reduce coll) => (lambda (m) (jolt-invoke m coll (entry-kv-step f) init)))
     (else (jolt-reduce-kv-fold f init coll))))
+;; f over a source's elements as entries: a java.util.Map$Entry's key and value,
+;; or the ClassCastException of that cast for anything else (a vector included).
+(define (entry-kv-step f)
+  (let ((step (kv-step f)))
+    (lambda (acc e)
+      (cond ((jolt-map-entry? e) (step acc (jolt-nth e 0) (jolt-nth e 1)))
+            ((jolt-host-entry e) => (lambda (kv) (step acc (car kv) (cdr kv))))
+            (else (jolt-cast-throw e "java.util.Map$Entry"))))))
 ;; Each partial fold is entered only for a source with an entry, so a Reduced
 ;; it answers is f's and is unwrapped once (reduce-finish).
 (define (jolt-reduce-kv-fold f init coll)
@@ -2781,13 +2830,7 @@
     ;; so a seq of a map's entries reduces as the map does, an empty
     ;; collection answers init, and an element that is no entry (a
     ;; vector included) is the ClassCastException of that cast
-    (else
-     (let ((step (kv-step f)))
-       (reduce-seq (lambda (acc e)
-                     (cond ((jolt-map-entry? e) (step acc (jolt-nth e 0) (jolt-nth e 1)))
-                           ((jolt-host-entry e) => (lambda (kv) (step acc (car kv) (cdr kv))))
-                           (else (jolt-cast-throw e "java.util.Map$Entry"))))
-                   init (jolt-seq coll))))))
+    (else (reduce-seq (entry-kv-step f) init (jolt-seq coll)))))
 
 ;; (range) with no bound is clojure.lang.Iterate on the JVM — it IS (iterate inc' 0)
 ;; there — so it wears the same flavor jolt-iterate does.

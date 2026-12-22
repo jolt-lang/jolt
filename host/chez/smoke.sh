@@ -1348,6 +1348,18 @@ else
   fails=$((fails + 1))
 fi
 
+# clojure.core.protocols' reduce protocols called directly: not corpus rows,
+# for datafy's reason, and the namespace is not in the corpus image. The file
+# runs unchanged on reference Clojure and prints the same CORE-PROTOCOLS OK there.
+cp_out="$($jolt run test/chez/core-protocols-test.clj 2>/dev/null)"
+if printf '%s' "$cp_out" | grep -q 'CORE-PROTOCOLS OK'; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: clojure.core.protocols"
+  printf '%s' "$cp_out" | grep 'core-protocols FAIL' | sed 's/^/    /'
+  fails=$((fails + 1))
+fi
+
 # jsonista.core (compatibility/): a file rather than corpus rows, so the
 # functions it calls have a caller code readers can see.
 jsn_test_out="$($jolt run test/chez/jsonista-test.clj 2>/dev/null)"

@@ -203,22 +203,20 @@
 (define (into-xform-conj to xform from)
   ;; The JVM's is (transduce xform rf to from) and answers as transduce does.
   ;; Its rf for an editable target conj!s onto a transient and completes with
-  ;; persistent! and to's meta; for anything else it is conj, whose completion
-  ;; is identity. The meta goes on in the COMPLETION, so a value that skips it
-  ;; (halt-when's) comes back untouched. Here an editable target conjs
-  ;; persistently: its completion takes to's meta onto the coll it built, and
-  ;; hands anything else (a Reduced, a value a self-reducing source answered)
-  ;; to persistent!, which refuses it as the JVM's does. Anything else folds
-  ;; with into's conj (seq.ss into-conj-step) and finishes in the completion.
+  ;; persistent! and to's meta, so a value a self-reducing source answers in
+  ;; place of the transient (a Reduced included) is persistent!'s
+  ;; ClassCastException. For anything else it is conj, whose completion is
+  ;; identity: that folds with into's conj (seq.ss into-conj-step) and finishes
+  ;; in the completion. Either way the meta goes on in the COMPLETION, so a
+  ;; value that skips it (halt-when's) comes back untouched.
   (let*-values (((editable?) (or (pvec? to) (pmap? to) (pset? to)))
                 ((step finish)
                  (if editable?
-                     (values jolt-conj1
-                             (lambda (c) (if (or (pvec? c) (pmap? c) (pset? c)) (meta-carry-conj to c) (jolt-persistent! c))))
+                     (values jolt-conj! (lambda (c) (meta-carry to (jolt-persistent! c))))
                      (into-conj-step to from)))
                 ((conj-rf) (case-lambda ((c) (finish c)) ((c x) (step c x)))))
     (let ((xrf (jolt-invoke xform conj-rf)))
-      (jolt-invoke xrf (jolt-reduce xrf to from)))))
+      (jolt-invoke xrf (jolt-reduce xrf (if editable? (jolt-transient-new to) to) from)))))
 
 ;; A native vector (including an RRB slice tagged as a SubVector) has its
 ;; own logical count and leaves. Only the predicate and mapper call out.

@@ -331,6 +331,10 @@
 ;; several per op). Anything that is not plain — a deftype, a record overriding
 ;; one of these — keeps the arm walk unchanged.
 ;;
+;; coll-reduce and kv-reduce are clojure.core.protocols' CollReduce and
+;; IKVReduce: a record with its own impl reduces through it (seq.ss
+;; user-coll-reduce), so none of the plain record shortcuts may answer for it.
+;;
 ;; Sound because no arm but this file's own claims a plain record (the
 ;; records-coll arms below exclude one explicitly, and recfast-test.ss asserts
 ;; every registry is clear of it), so answering ahead of the walk cannot preempt
@@ -340,7 +344,7 @@
 (define jrec-map-method-names
   '("count" "containsKey" "contains" "assoc" "assocEx" "without" "seq" "cons"
     "empty" "valAt" "get" "entryAt" "equiv" "equals" "hasheq" "hashCode"
-    "kvreduce" "reduce" "iterator" "nth" "peek" "pop" "first" "next" "more"
+    "kvreduce" "reduce" "coll-reduce" "kv-reduce" "iterator" "nth" "peek" "pop" "first" "next" "more"
     "length" "charAt" "size" "isEmpty" "containsValue" "keySet" "values" "entrySet"))
 (define (jrec-plain? x) (and (jrec? x) (vector-ref (jrdesc-ifc-of x) 14)))
 ;; A record's own IObj impls (slot 16): (meta . withMeta), either #f, or #f,
