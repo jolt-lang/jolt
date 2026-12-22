@@ -1,9 +1,12 @@
-/* esp32_helpers.c — call0 replacements for the libgcc runtime helpers the
-   jolt-emb runtime pulls in (64-bit divide/modulo, multiply, and double
-   divide). The Espressif xtensa-esp-elf libgcc is built windowed (entry/retw),
-   which faults under the call0 ABI; these call0 implementations avoid linking
-   it. Straightforward shift-subtract / direct ops — slow but correct, and the
-   M1 programs only render small integers and do occasional division. */
+/* esp32_helpers.c — call0 replacements for the libgcc INTEGER runtime helpers
+   the jolt-emb runtime pulls in (64-bit divide/modulo, multiply, shift). The
+   Espressif xtensa-esp-elf libgcc is built windowed (entry/retw), which faults
+   under the call0 ABI; these call0 implementations avoid linking it.
+   Straightforward shift-subtract / direct ops — slow but correct. The DOUBLE
+   soft-float helpers (__adddf3, __muldf3, __eqdf2, ...) are NOT here: they are
+   compiled call0 from GCC's portable soft-fp sources at build time (see
+   bin/jolt-emb build_softfp + emb/bsp/sfp-machine.h), because hand-writing
+   IEEE arithmetic is error-prone. */
 #include <stdint.h>
 
 uint64_t __udivdi3(uint64_t n, uint64_t d) {
@@ -77,4 +80,3 @@ uint64_t __lshrdi3(uint64_t a, int n) {
   return ru.u;
 }
 
-double __divdf3(double a, double b) { return a / b; }
