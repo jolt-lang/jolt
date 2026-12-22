@@ -30,6 +30,9 @@
 #             * eth0.jolt sends an ARP request and receives slirp's ARP reply
 #               through open_eth's descriptor ring (Phase 3, 9 checks; launched
 #               with -nic user — bare -netdev double-faults, see PROJECTS.md)
+#             * web0.jolt answers ARP and receives an IPv4 frame once a host
+#               client connects through slirp hostfwd — the web server's network
+#               reachability foundation (Phase 3, 5 checks)
 #
 # Pinned provenance: xtensa-esp-elf crosstool-NG esp-16.2.0_20261109 (GCC
 # 16.2.0), GCC 16.2.0 soft-fp sources (matching the toolchain's GCC), picolibc
@@ -56,6 +59,7 @@ on:
       - 'tools/emb-verify-templog.sh'
       - 'tools/emb-verify-scope.sh'
       - 'tools/emb-verify-eth0.sh'
+      - 'tools/emb-verify-web0.sh'
       - '.github/workflows/jolt-emb.yml'
   workflow_dispatch: {}
 
@@ -101,7 +105,8 @@ jobs:
         run: bash -n bin/jolt-emb tools/emb-verify-esp32.sh tools/emb-verify-arm.sh \
              tools/emb-verify-repl.sh tools/emb-verify-blink.sh tools/emb-verify-button.sh \
              tools/emb-verify-pwm.sh tools/emb-verify-templog.sh \
-             tools/emb-verify-scope.sh tools/emb-verify-eth0.sh
+             tools/emb-verify-scope.sh tools/emb-verify-eth0.sh \
+             tools/emb-verify-web0.sh
 
   host:
     name: host build + run
@@ -429,3 +434,10 @@ jobs:
       # 9 checks.
       - name: Ethernet smoke under QEMU (Phase 3)
         run: bash tools/emb-verify-eth0.sh
+
+      # Phase 3: the web server, foundation rung — network reachability. The
+      # guest answers ARP and receives an IPv4 frame once a host client connects
+      # through slirp hostfwd (a full TCP/HTTP stack is the next increment).
+      # 5 checks.
+      - name: Web reachability under QEMU (Phase 3)
+        run: bash tools/emb-verify-web0.sh

@@ -15,7 +15,7 @@ substitute behind a HAL seam, **missing** = needs a QEMU device model.
 | Phase 0 — call0 platform gate | esp32 | UART0 (tx) | native | **PASS** (below) |
 | Phase 1 — blink / button / PWM fade | esp32 | GPIO, LEDC timer | native (GPIO modeled, **with the repo's offsets patch** — see below) | blink **PASS**; button **PASS** (debounce, HAL-mock seam); PWM **PASS** (LEDC trace) |
 | Phase 2 — UART echo + REPL | esp32 | UART0 rx+tx | native | **PASS** (below) |
-| Phase 3 — web server / temp logger / DMA scope | esp32 | ETH (open_eth native), SPI flash, RTC | native — probe done (below) | temp logger **PASS**; DMA scope **PASS** (mock ADC + TIMG0 timestamps); Ethernet smoke **PASS** (open_eth TX->RX ARP round trip); web server **unblocked** (`-nic user`) |
+| Phase 3 — web server / temp logger / DMA scope | esp32 | ETH (open_eth native), SPI flash, RTC | native — probe done (below) | temp logger **PASS**; DMA scope **PASS** (mock ADC + TIMG0 timestamps); Ethernet smoke **PASS** (open_eth TX->RX ARP round trip); web server **foundation PASS** (ARP responder / reachability; TCP/HTTP next) |
 | Phase 4 — DHT11 / HC-SR04 / MAX7219 / camera / AI | esp32 | I²C sensors, GPIO timing | missing → HAL mock or QEMU device | pending |
 | Phase 5 — logic analyzer / balancing car | esp32 | DMA, timers, mock IMU | partial + host harness | pending |
 
@@ -252,6 +252,31 @@ armed, TX armed, a frame landed, landed frame is ARP + a reply, clean finish,
 20s soak). **Launch with `-nic user`** — a bare `-netdev` leaves QEMU's
 `nd_table` empty, open_eth is never created, and EMAC access double-faults
 (the root-cause section above).
+
+### Web server, foundation rung — network reachability (PASS, on jolt-emb)
+
+`emb/demo/web0.jolt` — the first increment of the web server. For slirp to
+deliver ANY inbound packet to the guest it must first resolve the guest IP
+(10.0.2.15) via ARP, so this rung runs a continuous RX loop that **answers ARP
+requests**, making the guest genuinely reachable on the user-mode network:
+
+- A host client connecting through `-nic user,hostfwd=tcp::PORT-:80` makes
+  slirp ARP for the guest; the guest replies (serial: "ARP reply sent"), and
+  slirp then delivers an IPv4 frame (serial: "frame eth=8" — ethertype 0x0800).
+  Deterministic across runs.
+- The RX ring uses a single descriptor with `RXD_WRAP` set, so the model wraps
+  back to the ring start after each receive and the polling loop stays in sync;
+  the loop re-arms the descriptor after every frame.
+- Frame construction is byte-level: the ARP reply echoes the requester's MAC/IP
+  from the request's words and uses the bitwise prims (`bit-and`,
+  `bit-shift-right`) added in d02a6b73c.
+
+This rung proves the guest can participate in IP networking at all. The next
+increment adds a TCP stack (SYN-ACK handshake) and an HTTP responder.
+
+Gate: `bash tools/emb-verify-web0.sh` — 5 checks (windowed scan, RX ring
+armed, guest answered ARP, guest received an IP frame, no error markers).
+**Launch with `-nic user,hostfwd=...`** (same nd_table caveat as above).
 
 ## Conventions for every rung
 
