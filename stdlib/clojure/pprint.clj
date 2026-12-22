@@ -255,6 +255,16 @@ exactly equivalent to (pprint *1)."
    (-write w (subs (writer-string x) off (+ off len)))
    nil))
 
+;; Writer.append, which the proxies inherit: nil is "null", and the answer is the
+;; writer.
+(defn- writer-append
+  ([w x]
+   (-write w (cond (char? x) x (nil? x) "null" :else (str x)))
+   w)
+  ([w x start end]
+   (-write w (subs (if (nil? x) "null" (str x)) start end))
+   w))
+
 ;;======================================================================
 ;; column writer
 ;;======================================================================
@@ -314,6 +324,8 @@ exactly equivalent to (pprint *1)."
   java.io.Writer
   (write [this x] (writer-write this x))
   (write [this x off len] (writer-write this x off len))
+  (append [this x] (writer-append this x))
+  (append [this x start end] (writer-append this x start end))
   (flush [this] (-pflush this)))
 
 (defn- column-writer
@@ -601,6 +613,8 @@ exactly equivalent to (pprint *1)."
   java.io.Writer
   (write [this x] (writer-write this x))
   (write [this x off len] (writer-write this x off len))
+  (append [this x] (writer-append this x))
+  (append [this x start end] (writer-append this x start end))
   (flush [this] (-pflush this))
   (close [_] nil)
   IPrettyFlush
