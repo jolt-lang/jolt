@@ -437,13 +437,13 @@
       ;; answers the same (host-class.ss), as it must on the JVM.
       ((and d (null? rest) (string=? method-name "toString"))
        (let* ((s (record-method-dispatch d method-name rest-args))
-              (cn (jolt-class-name d))
+              (cn (jolt-class-label d))
               ;; no class name (the Gambit host has none): forward as is
               (generic (and (string? cn) (string-append cn "@"))))
          (if (and generic (string? s)
                   (>= (string-length s) (string-length generic))
                   (string=? (substring s 0 (string-length generic)) generic))
-             (string-append (jolt-class-name obj) "@" (jolt-identity-hex obj))
+             (string-append (jolt-class-label obj) "@" (jolt-identity-hex obj))
              s)))
       ;; a proxy forwards what it does not override to the base
       ;; instance, through the full dispatcher so the delegate gets
@@ -649,7 +649,7 @@
                (jolt-throw
                 (jolt-host-throwable
                  "java.lang.ClassCastException"
-                 (string-append "class " (guard (c (#t "?")) (jolt-class-name v))
+                 (string-append "class " (guard (c (#t "?")) (jolt-class-label v))
                                 " cannot be cast to class clojure.lang.IFn"))))))
         (else (dispatch-miss obj method-name rest))))
 
@@ -1000,7 +1000,7 @@
         ((string=? method-name "equals")
          (of-arity 1 (lambda (o x) (eq? o x))))
         ((string=? method-name "toString")
-         (of-arity 0 (lambda (o) (string-append (jolt-class-name o) "@" (jolt-identity-hex o)))))
+         (of-arity 0 (lambda (o) (string-append (jolt-class-label o) "@" (jolt-identity-hex o)))))
         ((string=? method-name "getClass")
          (of-arity 0 (lambda (o) (jolt-class o))))
         (else #f)))
@@ -1053,12 +1053,12 @@
       ((fx=? argc 0)
        (throw-jvm (quote IllegalArgumentException)
                   (string-append "No matching field found: " (class-munge-name bare) " for class "
-                                 (guard (e (#t "?")) (jolt-class-name obj)))))
+                                 (guard (e (#t "?")) (jolt-class-label obj)))))
       (else
        (throw-jvm (quote IllegalArgumentException)
                   (string-append "No matching method " (class-munge-name method-name) " found taking "
                                  (number->string argc) " args for class "
-                                 (guard (e (#t "?")) (jolt-class-name obj))))))))
+                                 (guard (e (#t "?")) (jolt-class-label obj))))))))
 
 ;; (jolt-fi-call f method arg ...) — call the java.util.function argument of a
 ;; host method: a Clojure fn (or any invokable, a keyword or a map) is invoked,
@@ -2126,7 +2126,7 @@
     (let ((f (find-method-any-protocol (jrec-rtag v) "toString")))
       (if f
           (jolt-invoke f v)
-          (string-append (jolt-class-name v) "@" (jolt-hex32 (jolt-java-hashcode v)))))))
+          (string-append (jolt-class-label v) "@" (jolt-hex32 (jolt-java-hashcode v)))))))
 
 ;; a reify with a toString method renders through it, like the JVM.
 (register-str-render! (lambda (v) (and (reify-method-ref v "toString") #t))

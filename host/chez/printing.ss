@@ -102,7 +102,7 @@
 (define (deref-print-body! port x state readable?)
   (let ((sv (state x)))
     (display-to port "#object[")
-    (display-to port (jolt-class-name x))
+    (display-to port (jolt-class-label x))
     (display-to port " 0x")
     (display-to port (jolt-identity-hex x))
     (display-to port " ")
@@ -141,7 +141,7 @@
   ;; str is toString, which an IDeref does not override: Class@hash, the value
   ;; never visited
   (register-str-render! pred
-    (lambda (x) (string-append (jolt-class-name x) "@" (jolt-identity-hex x)))))
+    (lambda (x) (string-append (jolt-class-label x) "@" (jolt-identity-hex x)))))
 (register-deref-print! jolt-atom? (lambda (a) (cons "ready" (jolt-atom-val a))))
 ;; inside a transaction a ref prints its in-transaction value
 (register-deref-print! jolt-ref? (lambda (r) (cons "ready" (txn-read r))))

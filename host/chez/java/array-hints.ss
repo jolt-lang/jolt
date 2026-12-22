@@ -60,7 +60,7 @@
           ((length) "Cannot read the array length because the array is null")
           (else (string-append "Cannot invoke \"" (array-hint-class h)
                                ".clone()\" because the array is null"))))
-      (string-append "class " (if (jolt-array? x) (na-array-class-name x) (jolt-class-name x))
+      (string-append "class " (if (jolt-array? x) (na-array-class-name x) (jolt-class-label x))
                      " cannot be cast to class " (array-hint-class h))))
 (define (jolt-array-cast-fail x h op)
   (jolt-throw (jolt-host-throwable (array-cast-fault-class x)

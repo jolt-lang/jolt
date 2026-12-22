@@ -3552,7 +3552,7 @@
          ;; registry to reach them. One that declares either (user code, which may
          ;; do anything), and an enum constant (its name), go through the registry.
          (content (guard (e (#t #f))
-                    (set! cls (jolt-class-name x))
+                    (set! cls (jolt-class-label x))
                     (and (string? cls)
                          (begin
                            (set! hex (jolt-identity-hex x))

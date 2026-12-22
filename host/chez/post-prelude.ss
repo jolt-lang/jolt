@@ -159,7 +159,7 @@
         ((or (cseq? x) (empty-list-t? x) (jolt-java-future? x))
          (jolt-throw (jolt-host-throwable
                       "java.lang.ClassCastException"
-                      (string-append "class " (guard (e (#t "?")) (jolt-class-name x))
+                      (string-append "class " (guard (e (#t "?")) (jolt-class-label x))
                                      " cannot be cast to class clojure.lang.IPending"))))
         (else (jolt-invoke overlay-realized? x))))))
 ;; clojure.edn/read over a reader: one form off a jhost reader (io.ss

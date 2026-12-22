@@ -622,7 +622,7 @@
                 (and r (not (jolt-nil? r)))))
     (jolt-throw
      (jolt-host-throwable "java.lang.ClassCastException"
-       (string-append "class " (guard (e (#t "?")) (jolt-class-name x))
+       (string-append "class " (guard (e (#t "?")) (jolt-class-label x))
                       " cannot be cast to class java.lang.Runnable")))))
 
 ;; CyclicBarrier(int parties) | CyclicBarrier(int parties, Runnable action)

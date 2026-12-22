@@ -37,7 +37,7 @@
   (cond ((jolt-nil? x) (ecoll-npe (if (pair? what) (car what) "e")))
         ((enum-of x))
         (else (throw-jvm 'ClassCastException
-                         (string-append "class " (jolt-class-name x)
+                         (string-append "class " (jolt-class-label x)
                                         " cannot be cast to class java.lang.Enum")))))
 ;; the ordinal of an element being stored: nil and a foreign value are refused
 (define (ecoll-index! info x . what)
@@ -45,7 +45,7 @@
     (if (ecoll-same-info? (car e) info)
         (cdr e)
         (throw-jvm 'ClassCastException
-                   (string-append "class " (jolt-class-name x) " != class " (enum-info-fqn info))))))
+                   (string-append "class " (jolt-class-label x) " != class " (enum-info-fqn info))))))
 (define (ecoll-list x) (seq->list (jolt-seq x)))
 
 ;; seq, count and contains? over every collection here, as ONE arm each: every

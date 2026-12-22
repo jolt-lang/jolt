@@ -268,7 +268,7 @@
 ;; the lower-case conversion: %,E is "Conversion = e", %X of 1.5 "x != …".
 (define (fmt-conversion-throw d a)
   (fmt-jvm-throw "java.util.IllegalFormatConversionException"
-                 (string-append (string (char-downcase d)) " != " (jolt-class-name a))))
+                 (string-append (string (char-downcase d)) " != " (jolt-class-label a))))
 (define (fmt-precision-throw p)
   (fmt-jvm-throw "java.util.IllegalFormatPrecisionException" (number->string p)))
 (define (fmt-width-throw w)

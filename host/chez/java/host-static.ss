@@ -1699,7 +1699,7 @@
 ;; Object.toString: the class name and the identity hash, for a shim whose JDK
 ;; class does not override it.
 (define (host-object-tostring x)
-  (string-append (jolt-class-name x) "@" (jolt-identity-hex x)))
+  (string-append (jolt-class-label x) "@" (jolt-identity-hex x)))
 
 ;; AbstractCollection.toString over ELEMS: [a, b]
 (define (host-elems-tostring self elems)

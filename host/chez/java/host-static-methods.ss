@@ -789,9 +789,9 @@
   (when (or (jolt-nil? src) (jolt-nil? dst))
     (throw-jvm 'NullPointerException "arraycopy source or destination is nil"))
   (unless (jolt-array? src)
-    (arraycopy-store-throw (string-append "source type " (jolt-class-name src) " is not an array")))
+    (arraycopy-store-throw (string-append "source type " (jolt-class-label src) " is not an array")))
   (unless (jolt-array? dst)
-    (arraycopy-store-throw (string-append "destination type " (jolt-class-name dst) " is not an array")))
+    (arraycopy-store-throw (string-append "destination type " (jolt-class-label dst) " is not an array")))
   ;; A copy between different element kinds is the JVM's ArrayStoreException;
   ;; only reference arrays may differ, and then each element is checked as it is
   ;; stored (arraycopy-checked! below).
@@ -1663,7 +1663,7 @@
      (string-chars-null-check x)
      (unless (char-array-arg? x)
        (throw-jvm (quote ClassCastException)
-                  (string-append "class " (jolt-class-name x) " cannot be cast to class [C")))
+                  (string-append "class " (jolt-class-label x) " cannot be cast to class [C")))
      (char-array-chunk x (jnum->exact offset) (jnum->exact count)
                        (quote StringIndexOutOfBoundsException)))))
 (define (string-chars-null-check x)

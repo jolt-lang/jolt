@@ -1094,6 +1094,7 @@
 ;; value-host-tags (records-gambit.ss, from host/chez/protocols.ss) leaves it a
 ;; plain Object — the same outcomes the guarded call used to reach by raising.
 (define (jolt-class-name x) #f)
+(define (jolt-class-label x) #f)
 ;; alength in call position (the op registry's native, natives-array.ss on
 ;; Chez): the count of any array-like, nil 0 as on Chez — post-prelude names it.
 (define (jolt-alength a)

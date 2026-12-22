@@ -128,7 +128,7 @@
            (when (string? kind)
              (for-each (lambda (x)
                          (unless (na-ref-storable? kind x)
-                           (throw-jvm 'ArrayStoreException (jolt-class-name x))))
+                           (throw-jvm 'ArrayStoreException (jolt-class-label x))))
                        elems))
            (if (fx<? cap n)
                ;; toArray(T[]) answers an array of the argument's own runtime

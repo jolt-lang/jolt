@@ -101,7 +101,7 @@
     (else
      (jolt-throw (jolt-host-throwable
                   "java.lang.ClassCastException"
-                  (string-append "class " (guard (e (#t "?")) (jolt-class-name coll))
+                  (string-append "class " (guard (e (#t "?")) (jolt-class-label coll))
                                  " cannot be cast to class clojure.lang.IEditableCollection"))))))
 
 (define-syntax thash-count-add!
@@ -531,7 +531,7 @@
          => (lambda (m) (meta-carry s (fold-left (lambda (acc x) (jolt-invoke m acc x)) s xs))))
         (else
          (jolt-throw (jolt-host-throwable "java.lang.ClassCastException"
-                       (string-append "class " (guard (e (#t "?")) (jolt-class-name s))
+                       (string-append "class " (guard (e (#t "?")) (jolt-class-label s))
                                       " cannot be cast to class clojure.lang.IPersistentSet")))))))
 
 ;; --- see-through accessors ---------------------------------------------------
