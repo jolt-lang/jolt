@@ -66,6 +66,7 @@ on:
       - 'tools/emb-verify-tmp105.sh'
       - 'tools/emb-verify-esp32s3.sh'
       - 'tools/emb-verify-avr.sh'
+      - 'tools/emb-verify-allwinner.sh'
       - '.github/workflows/jolt-emb.yml'
   workflow_dispatch: {}
 
@@ -115,7 +116,7 @@ jobs:
              tools/emb-verify-web0.sh tools/emb-verify-hcsr04.sh \
              tools/emb-verify-dht11.sh tools/emb-verify-max7219.sh \
              tools/emb-verify-tmp105.sh tools/emb-verify-esp32s3.sh \
-             tools/emb-verify-avr.sh
+             tools/emb-verify-avr.sh tools/emb-verify-allwinner.sh
 
   host:
     name: host build + run
@@ -195,11 +196,12 @@ jobs:
         run: |
           sh ci/apt-update.sh
           # meson/ninja for picolibc, libgcrypt for the QEMU configure,
-          # avr-gcc/avr-libc/simavr for the AVR (ATmega328P) target verification.
+          # avr-gcc/avr-libc/simavr for the AVR (ATmega328P) target verification,
+          # qemu-system-arm for the Allwinner (sunxi H3) target verification.
           sudo apt-get install -y build-essential git python3 meson ninja-build \
             liblz4-dev zlib1g-dev libncurses-dev uuid-dev \
             libgcrypt20-dev libslirp-dev pkg-config \
-            gcc-avr avr-libc simavr
+            gcc-avr avr-libc simavr qemu-system-arm
 
       - name: Cache Chez Scheme
         id: cache-chez
@@ -527,3 +529,9 @@ jobs:
       # Pro Mini / FIO boards. simavr prints the firmware UART0 TX to stderr.
       - name: AVR (ATmega328P) hello under simavr
         run: bash tools/emb-verify-avr.sh
+
+      # Allwinner (sunxi H3) target: the jolt runtime on cortex-a7, hello under
+      # QEMU's Orange Pi PC machine (system qemu-system-arm, -kernel, no -bios).
+      # 4 checks.
+      - name: Allwinner H3 hello under QEMU
+        run: bash tools/emb-verify-allwinner.sh
