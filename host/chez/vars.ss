@@ -20,7 +20,7 @@
 (define (jolt-var-get v)
   (if (var-cell? v)
       (var-cell-root v)
-      (jolt-cast-throw v "clojure.lang.Var")))
+      (jolt-cast-throw v "clojure.lang.Var" (jolt-null-invoke "clojure.lang.Var.get()" "x"))))
 
 ;; deref of a var -> its root.
 (define %v-deref jolt-deref)

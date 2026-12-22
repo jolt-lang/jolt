@@ -232,6 +232,39 @@ exactly equivalent to (pprint *1)."
     nil)
   (-pflush [w] (.flush w) nil))
 
+;; The column and pretty writers are java.io.Writers on the JVM (proxies), so a
+;; dispatch fn or print-method can call .write and .flush on *out* while it is
+;; one. A string or char goes through -write as it is; an int is a char code, of
+;; which write(int) takes the low 16 bits; a char array, or part of one or of a
+;; string, becomes a string first. Anything else is refused, as the proxy does.
+;; The array is told by core fns: this ns is in the seed Gambit boots, which has
+;; no Class/forName or String/valueOf.
+(defn- writer-string [x]
+  (cond
+    (string? x) x
+    (and (some? x) (not (coll? x)) (seqable? x) (every? char? x)) (apply str x)
+    :else (throw (IllegalArgumentException. (str "No matching clause: " (class x))))))
+
+(defn- writer-write
+  ([w x]
+   (-write w (cond (char? x) x
+                   (integer? x) (char (bit-and x 0xffff))
+                   :else (writer-string x)))
+   nil)
+  ([w x off len]
+   (-write w (subs (writer-string x) off (+ off len)))
+   nil))
+
+;; Writer.append, which the proxies inherit: nil is "null", and the answer is the
+;; writer.
+(defn- writer-append
+  ([w x]
+   (-write w (cond (char? x) x (nil? x) "null" :else (str x)))
+   w)
+  ([w x start end]
+   (-write w (subs (if (nil? x) "null" (str x)) start end))
+   w))
+
 ;;======================================================================
 ;; column writer
 ;;======================================================================
@@ -287,7 +320,13 @@ exactly equivalent to (pprint *1)."
       (c-write-char this x)))
   (-pflush [this] (-pflush (get-field this :base)))
   IPrettyFlush
-  (-ppflush [_] nil))
+  (-ppflush [_] nil)
+  java.io.Writer
+  (write [this x] (writer-write this x))
+  (write [this x off len] (writer-write this x off len))
+  (append [this x] (writer-append this x))
+  (append [this x start end] (writer-append this x start end))
+  (flush [this] (-pflush this)))
 
 (defn- column-writer
   ([writer] (column-writer writer *default-page-width*))
@@ -571,6 +610,13 @@ exactly equivalent to (pprint *1)."
   (-pflush [this]
     (-ppflush this)
     (-pflush (getf :base)))
+  java.io.Writer
+  (write [this x] (writer-write this x))
+  (write [this x off len] (writer-write this x off len))
+  (append [this x] (writer-append this x))
+  (append [this x start end] (writer-append this x start end))
+  (flush [this] (-pflush this))
+  (close [_] nil)
   IPrettyFlush
   (-ppflush [this]
     (if (= (getf :mode) :buffering)

@@ -295,20 +295,36 @@
     ;; defrecord's generated withMeta is `new R(...)`; Obj's identity shortcut is
     ;; the collections', not a record's. First, as in jolt-meta.
     ((jrec? x)
+     ;; A plain deftype is no IObj.
      (let* ((io (jrec-iobj/i x)) (meth (and io (cdr io))))
-       (if meth (jolt-invoke meth x m) (jrec-with-meta x m))))
-    ((symbol-t? x) (if (eq? (jolt-meta x) m) x (symbol-t-with-meta x m)))
+       (cond (meth (jolt-invoke meth x m))
+             ;; a defrecord implements IObj; a deftype does only if it says so
+             ((jrec-record? x) (check-meta-map m) (jrec-with-meta x m))
+             (else (with-meta-cast-throw x)))))
+    ((symbol-t? x) (if (eq? (jolt-meta x) m) x (begin (check-meta-map m) (symbol-t-with-meta x m))))
     ;; a map entry is a vector here, but clojure.lang.MapEntry is not an IObj
     ((jolt-map-entry? x)
-     (throw-jvm (quote ClassCastException) "clojure.lang.MapEntry cannot be cast to clojure.lang.IObj"))
-    ((coll-meta x) => (lambda (cur) (if (eq? cur m) x (coll-with-meta x m))))
+     (with-meta-cast-throw x))
+    ((coll-meta x) => (lambda (cur) (if (eq? cur m) x (begin (unless (pmap? m) (check-meta-map m)) (coll-with-meta x m)))))
+    ;; a proxy is an instance of its supers alone, where every reify is an IObj
+    ((and (jreify? x) (jreify-delegate x) (not (reify-class-isa? x "clojure.lang.IObj")))
+     (with-meta-cast-throw x))
     ((or (jreify? x) (procedure? x))
+     (check-meta-map m)
      (if (eq? (jolt-meta x) m)
          x
          (let ((c (meta-copy x)))
            (if (jolt-nil? m) (meta-table-del! c) (meta-table-set! c m))
            c)))
-    (else (throw-jvm (quote ClassCastException) (string-append (jolt-final-str x) " cannot be cast to clojure.lang.IObj")))))
+    (else (with-meta-cast-throw x))))
+(define (with-meta-cast-throw x)
+  (jolt-cast-throw x "clojure.lang.IObj"
+                   (jolt-null-invoke "clojure.lang.IObj.withMeta(clojure.lang.IPersistentMap)" "x")))
+;; Metadata is an IPersistentMap: core's with-meta casts it, and so do
+;; alter-meta! and reset-meta!.
+(define (check-meta-map m)
+  (unless (or (pmap? m) (jolt-nil? m) (jolt-truthy? (jolt-map? m)))
+    (jolt-cast-throw m "clojure.lang.IPersistentMap")))
 
 (def-var! "clojure.core" "meta" jolt-meta)
 (def-var! "clojure.core" "with-meta" jolt-with-meta)

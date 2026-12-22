@@ -107,8 +107,7 @@
 ;;   - ns/name whose namespace half is an undotted name that is no alias or
 ;;     loaded namespace: "No such namespace". A DOTTED namespace that is not
 ;;     loaded is let through: the JVM loads some at startup that jolt loads on
-;;     demand (data.priority-map names clojure.core.protocols/IKVReduce with no
-;;     require), and such a head keeps its bare name, the host interface's tag,
+;;     demand, and such a head keeps its bare name, the host interface's tag,
 ;;     as before. One that is loaded, lacking the var: "No such var". Unlike a
 ;;     qualified reference in code, which the analyzer may leave late-bound, a
 ;;     head is read HERE: the key its methods are filed under is fixed as the
@@ -229,15 +228,19 @@
       ;; an array class symbol (String/1, long/2) evaluates to its Class
       (and (symbol? t) (namespace t) (contains? #{"1" "2" "3" "4" "5" "6" "7" "8" "9"} (name t)))
       `(instance-check ~t ~x)
-      (and (symbol? t)
-           (when-let [v (clojure.core/resolve t)]
-             ;; resolve hands back the class itself for a class mapping; a var
-             ;; may still hold one ((def C SomeClass) — resolve keeps the var).
-             (or (jolt.host/class-object? v)
-                 (and (clojure.core/bound? v)
-                      (jolt.host/class-object? (clojure.core/var-get v))))))
-      `(instance-check ~t ~x)
-      :else `(instance-check (quote ~t) ~x))))
+      :else
+      ;; what the symbol names: the class of a class mapping, the value a var
+      ;; holds ((def C SomeClass) -- resolve keeps the var), else the symbol
+      (let [v (clojure.core/resolve t)
+            held (cond (nil? v) t
+                       (and (var? v) (clojure.core/bound? v)) (clojure.core/var-get v)
+                       :else v)]
+        (cond
+          (jolt.host/class-object? held) `(instance-check ~t ~x)
+          ;; a plain value names no class: it is what is cast
+          (some #(% held) [nil? string? number? keyword?])
+          `(instance-check (jolt.host/class-arg ~t) ~x)
+          :else `(instance-check (quote ~t) ~x))))))
 
 ;; Take x's monitor for the duration of body (futures/agents/threads share one
 ;; heap, so this is a real per-object lock), releasing on any exit.
@@ -1180,11 +1183,21 @@
 ;; record name matches its "ns.Name" tag, and a query for a qualified host class
 ;; (java.util.Map) matches the canonical short tag (Map) extend registered it as.
 (defn extends? [protocol atype]
-  (if (jolt.host/retired-class? atype)
+  (cond
+    ;; not a protocol: no type extends it, but a class is asked of its interface
+    (nil? (:name protocol))
+    (if (nil? atype)
+      false
+      (throw (NullPointerException.
+              "Cannot invoke \"java.lang.Class.isAssignableFrom(java.lang.Class)\"")))
     ;; a redefined type's OLD class, which extenders holds as itself (its name
     ;; is the new class's, so only identity tells them apart)
+    (jolt.host/retired-class? atype)
     (boolean (some (fn [t] (identical? t atype)) (extenders protocol)))
-    (let [want (if (nil? atype) "nil" (if (jolt.host/class-object? atype) (.getName atype) (name atype)))
+    :else
+    (let [want (if (nil? atype) "nil" (cond (jolt.host/class-object? atype) (.getName atype)
+                                             (symbol? atype) (name atype)
+                                             :else (jolt.host/cast-throw atype "java.lang.Class")))
           suffix? (fn [long short]
                     (let [d (str "." short)]
                       (and (> (count long) (count d))
@@ -1218,7 +1231,9 @@
       (when s
         (let [proto (first s)
               mmap (second s)
-              pname (name (get proto :name))]
+              pname (if-let [n (:name proto)]
+                      (name n)
+                      (throw (IllegalArgumentException. (str proto " is not a protocol"))))]
           (doseq [[k f] mmap]
             (register-method tname pname (name k) f)))
         (recur (nnext s))))))

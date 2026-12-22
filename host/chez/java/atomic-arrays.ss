@@ -92,7 +92,7 @@
                      (vector-set! v i (cast (ja-ref x i))))))
                 (else
                  (throw-jvm 'ClassCastException
-                            (string-append "class " (jolt-class-name x) " cannot be cast to class "
+                            (string-append "class " (jolt-class-label x) " cannot be cast to class "
                                            (case kind
                                              ((long) "[J")
                                              ((reference) "[Ljava.lang.Object;")

@@ -60,28 +60,24 @@
 (backing ".toCharArray"  "(.toCharArray \"hi\")"          'string)
 (backing "aclone chars"  "(aclone (char-array \"ab\"))"    'string)
 (backing "into-array chars" "(into-array Character/TYPE [\\a])" 'string)
-;; an INTEGER element is the JVM's widening int->char store, so it keeps the
-;; string backing rather than boxing — (aset chars 0 65) puts \A there
-(backing "char-array of ints" "(char-array [65 66])"     'string)
 
 ;; --- the char backing's own widening -----------------------------------------
-;; A Chez string holds CHARACTERS, so a char array handed something no character
-;; denotes swaps in a boxed vector, exactly as an fxvector does for a bignum.
-(ok "a non-character store widens the char backing"
-    (let ((a (evv "(doto (char-array 2) (aset 0 :k))")))
-      (and (eq? 'vector (backing-of a)) (eq? 'char (jolt-array-kind a)))))
-(ok "a nil store widens too"
-    (eq? 'vector (backing-of (evv "(doto (char-array 2) (aset 0 nil))"))))
-(ok "an integer store does NOT widen"
-    (eq? 'string (backing-of (evv "(doto (char-array 2) (aset 0 65) (aset 1 \\b))"))))
+;; What no char[] element can be is refused, and leaves the array as it was.
+(is "a non-character or nil store is refused"
+    "(let [a (char-array \"ab\") t (fn [x] (try (aset (identity a) 0 x) (catch Exception e (.getSimpleName (class e)))))] [(t :k) (t nil) (t 65) (vec a)])"
+    "[IllegalArgumentException IllegalArgumentException IllegalArgumentException [\\a \\b]]")
+(ok "a character store does NOT widen"
+    (eq? 'string (backing-of (evv "(doto (char-array 2) (aset 0 (char 65)) (aset 1 \\b))"))))
 ;; A LONE SURROGATE is a legal JVM char[] element (a char is a UTF-16 code unit)
 ;; but not a Chez string element (integer->char refuses that range), so it is
-;; the one ordinary-looking char store that boxes.
+;; the one char store that swaps in a boxed vector, as an fxvector does for a
+;; bignum.
 (ok "a lone surrogate widens rather than raising"
-    (eq? 'vector (backing-of (evv "(doto (char-array 2) (aset 0 0xD800))"))))
+    (let ((a (evv "(doto (char-array 2) (aset 0 (char 0xD800)))")))
+      (and (eq? 'vector (backing-of a)) (eq? 'char (jolt-array-kind a)))))
 (is "widened chars: read back"
-    "(let [a (char-array 3)] (aset a 0 :k) (aset a 1 \\b) [(aget a 0) (aget a 1) (count a) (alength a)])"
-    "[:k \\b 3 3]")
+    "(let [a (char-array 3)] (aset a 0 (char 0xD800)) (aset a 1 \\b) [(int (aget a 0)) (aget a 1) (count a) (alength a)])"
+    "[55296 \\b 3 3]")
 (is "widened chars: String. still reads it"
     "(let [a (char-array 2)] (aset a 0 \\x) (aset a 1 \\y) (String. a))"
     "xy")

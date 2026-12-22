@@ -32,6 +32,7 @@ call-with-capture
 call-with-read-opts
 callable-host?
 capture-binding-frame-without
+cast-throw
 catvec
 chez-number-literal
 class-ancestors
@@ -43,6 +44,7 @@ class-object?
 class-supers
 class-value?
 comparator->cmp
+compare-refuse
 compile-ns
 condition-message
 content-key
@@ -383,6 +385,7 @@ var-dynamic?
 var-linked?
 var-redefined?
 var-root-callable?
+volatile-deref
 wall-nanos
 with-monitor
 write-loader-sidecar!

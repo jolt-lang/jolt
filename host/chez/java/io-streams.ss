@@ -558,7 +558,9 @@
           ((and (jolt-array? x) (eq? (jolt-array-kind x) 'byte))
            (let ((bv (na-bytearray->bv x)))
              (if (pair? rest)
-                 (put-bytevector port bv (jolt-box-int (car rest)) (jolt-box-int (cadr rest)))
+                 (let ((off (jolt-box-int (car rest))) (len (jolt-box-int (cadr rest))))
+                   (jvm-range-check 'IndexOutOfBoundsException (bytevector-length bv) off (+ off len))
+                   (put-bytevector port bv off len))
                  (put-bytevector port bv))))
           ((bytevector? x) (put-bytevector port x))
           ((jolt-nil? x) (throw-null-array "b"))
@@ -3769,7 +3771,7 @@
         ((socket-value? x) (socket-stream x "getInputStream"))
         (else (jio-extended x "make-input-stream" opts
                 (lambda ()
-                  (throw-jvm (quote IllegalArgumentException) (string-append "Cannot open <" (jolt-pr-str x) "> as an InputStream.")))))))
+                  (throw-jvm (quote IllegalArgumentException) (string-append "Cannot open <" (jolt-pr-readable x) "> as an InputStream.")))))))
 (define (jio-output-stream x . rest)
   (io-opts-check! rest)
   (cond ((or (out-stream? x) (user-out-stream? x)) x)
@@ -3798,7 +3800,7 @@
         ((socket-value? x) (socket-stream x "getOutputStream"))
         (else (jio-extended x "make-output-stream" rest
                 (lambda ()
-                  (throw-jvm (quote IllegalArgumentException) (string-append "Cannot open <" (jolt-pr-str x) "> as an OutputStream.")))))))
+                  (throw-jvm (quote IllegalArgumentException) (string-append "Cannot open <" (jolt-pr-readable x) "> as an OutputStream.")))))))
 (def-var! "clojure.java.io" "input-stream" jio-input-stream)
 (def-var! "clojure.java.io" "output-stream" jio-output-stream)
 
@@ -4120,11 +4122,11 @@
     (keyword #f "make-input-stream")
     (lambda (x opts)
       (throw-jvm (quote IllegalArgumentException)
-                 (string-append "Cannot open <" (jolt-pr-str x) "> as an InputStream.")))
+                 (string-append "Cannot open <" (jolt-pr-readable x) "> as an InputStream.")))
     (keyword #f "make-output-stream")
     (lambda (x opts)
       (throw-jvm (quote IllegalArgumentException)
-                 (string-append "Cannot open <" (jolt-pr-str x) "> as an OutputStream.")))))
+                 (string-append "Cannot open <" (jolt-pr-readable x) "> as an OutputStream.")))))
 (def-var! "clojure.java.io" "Coercions"
   (jio-protocol-value "Coercions" '("as-file" "as-url")))
 
@@ -4374,7 +4376,7 @@
 ;; is its print form. (Its metadata would print first only readably.)
 (define (pm-print-object-to! p x)
   (put-string p "#object[")
-  (put-string p (jolt-class-name x))
+  (put-string p (jolt-class-label x))
   (put-string p " 0x")
   (put-string p (jolt-identity-hex x))
   (put-string p " ")

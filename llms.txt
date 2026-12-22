@@ -96,10 +96,11 @@ and on a stale entry.
   re-minted. Any make target that loads the seed re-mints it first (`make seed`
   compares its inputs' hash with `host/chez/seed/.stamp`); `make remint` forces
   it. This
-  covers `host/chez/reader.ss`, `jolt-core/**`, and the seven `stdlib/`
+  covers `host/chez/reader.ss`, `jolt-core/**`, and the nine `stdlib/`
   namespaces listed in `ei-prelude-ns-files` (`host/chez/emit-image.ss`):
-  `clojure.string`, `clojure.walk`, `clojure.template`, `clojure.edn`,
-  `clojure.set`, `clojure.pprint`, `clojure.repl`.
+  `clojure.core.protocols`, `clojure.string`, `clojure.walk`,
+  `clojure.template`, `clojure.edn`, `clojure.set`, `clojure.pprint`,
+  `clojure.repl`, `clojure.main`.
 - **`make test | tail` reports `tail`'s exit code**, so a failed gate reads as
   green. Capture the make status inside the log instead.
 - **Gambit host files are generated** from their Chez counterparts (for example

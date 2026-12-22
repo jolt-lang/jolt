@@ -962,14 +962,33 @@
 ;; A closure's captures in position order, with a ^:once fn's box of captures
 ;; (backend emit-fn: a vector tagged jolt-once-tag) expanded in place into the
 ;; values it holds, so the maker's probe and the live closure read the same way.
+(define (image-once-box? v)
+  (and (vector? v) (fx>? (vector-length v) 0)
+       (pair? (vector-ref v 0)) (eq? (car (vector-ref v 0)) 'jolt-once)))
+
+;; A spliced ^:once fn has no maker to learn a layout from, so its box's tag names
+;; the captures (lambda.clj fn-once-box): those names and what their slots hold.
+(define (image-once-box-names x)
+  (let loop ((l (or (guard (e (#t #f)) (sa-procedure-free-values x)) '())) (acc '()))
+    (cond
+      ((null? l) acc)
+      ((image-once-box? (car l))
+       (loop (cdr l)
+             (let ((box (car l)))
+               (let fill ((ns (cdr (vector-ref box 0))) (i 1) (acc acc))
+                 (if (null? ns)
+                     acc
+                     (fill (cdr ns) (fx+ i 1)
+                           (cons (cons (car ns) (jolt-once-ref box i)) acc)))))))
+      (else (loop (cdr l) acc)))))
+
 (define (image-flat-free-values x)
   (let ((slots (sa-procedure-free-values x)))
     (and slots
          (let loop ((l slots) (acc '()))
            (cond
              ((null? l) (reverse acc))
-             ((and (vector? (car l)) (fx>? (vector-length (car l)) 0)
-                   (eq? (vector-ref (car l) 0) jolt-once-tag))
+             ((image-once-box? (car l))
               ;; an emptied slot (rt.ss jolt-once-ref) reads as nil
               (loop (cdr l) (append (reverse (map (lambda (v) (if (eq? v #!bwp) jolt-nil v))
                                                   (cdr (vector->list (car l)))))
@@ -995,6 +1014,8 @@
                            (when info
                              (for-each (lambda (p) (hashtable-set! h (car p) (cdr p)))
                                        (cdr info)))
+                           (for-each (lambda (p) (hashtable-set! h (car p) (cdr p)))
+                                     (image-once-box-names x))
                            h))))
         ;; frees and lives run in lockstep: frees names the wrapper parameter (and
         ;; the error message), lives says where this one's value comes from — a
@@ -1208,7 +1229,7 @@
                                  (when why
                                    (jolt-throw
                                      (jolt-ex-info
-                                       (string-append "image: cannot read a " (jolt-class-name x) " at "
+                                       (string-append "image: cannot read a " (jolt-class-label x) " at "
                                                       (image-path->string path) ": " why)
                                        empty-pmap))))
                                (walk-body x path))))
@@ -1324,7 +1345,7 @@
                           (rebuild?
                            (jolt-throw
                              (jolt-ex-info
-                               (string-append "image: cannot write a " (jolt-class-name x) " at "
+                               (string-append "image: cannot write a " (jolt-class-label x) " at "
                                               (image-path->string path) ": " why)
                                empty-pmap)))
                           (else (hashtable-set! memo x #t)
@@ -2209,7 +2230,7 @@
              (walk-hosted
               (lambda (x c path)
                 (let ((data ((image-codec-dump c) x))
-                      (p (cons (jolt-class-name x) path)))
+                      (p (cons (jolt-class-label x) path)))
                   (if rebuild?
                       (let ((r (make-image-hosted (image-codec-kind c) #f)))
                         (hashtable-set! memo x r)

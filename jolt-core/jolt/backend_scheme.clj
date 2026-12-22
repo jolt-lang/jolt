@@ -873,10 +873,9 @@
       (emit-coll-call tail? fnode arg-nodes args)
       :else (emit-head-invoke c))))
 
-;; (instance? T x) asks the same question at nearly every call — T is a literal
-;; or a type's ctor value — so the site gets an inline cache (records-interop.ss
-;; jolt-instance-site): the last T by identity and the last receiver kind,
-;; answered by two eq?s and an epoch compare. Without it every call interned the type name as a symbol and went
+;; (instance? T x) usually has the same T — a class literal or a type's ctor
+;; value — so the site caches the last T and a few receiver kinds
+;; (records-interop.ss jolt-instance-site). Without it every call interns the type name as a symbol and goes
 ;; through instance-check's type-argument normalization and two memo tables,
 ;; 37-54 ns against the JVM's inlined instanceof. The site object is a per-site
 ;; constant, so this needs a pool; it also needs var-cache? so the seed mint

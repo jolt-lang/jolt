@@ -422,7 +422,12 @@
       (let ((m (jolt-ex-info-record-message v)))
         (if (string? m) m "jolt error"))
       "jolt error"))
-(define (jolt-throw v)
+(define (jolt-throw v0)
+  ;; as rt.ss jolt-raise-thrown: athrow of null raises the NullPointerException it is
+  (define v (if (jolt-nil? v0)
+                (jolt-host-throwable "java.lang.NullPointerException"
+                                     "Cannot throw exception because \"null\" is null")
+                v0))
   (call/cc (lambda (k)
              (jolt-throw-cont (cons v k))
              (jolt-throw-sitep (let ((s (virtual-register jolt-vreg-site)))
@@ -1094,6 +1099,7 @@
 ;; value-host-tags (records-gambit.ss, from host/chez/protocols.ss) leaves it a
 ;; plain Object — the same outcomes the guarded call used to reach by raising.
 (define (jolt-class-name x) #f)
+(define (jolt-class-label x) #f)
 ;; alength in call position (the op registry's native, natives-array.ss on
 ;; Chez): the count of any array-like, nil 0 as on Chez — post-prelude names it.
 (define (jolt-alength a)
@@ -1164,7 +1170,7 @@
 ;; double/gensym — host-coupled seed natives def-var!'d into clojure.core. Loaded
 ;; LAST because `str` reuses jolt-pr-str (defined just above).
 
-;; transients: copy-on-write transient collections + persistent disj;
+;; transients: transient collections + persistent disj;
 ;; extends get/count/contains? to see through a transient. After collections.ss
 ;; (the persistent ops it delegates to).
 

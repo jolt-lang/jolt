@@ -186,6 +186,14 @@
         (set! seq-kind-counted-v v)
         v)))
 (define (cseq-counted? s) (vector-ref (seq-kind-counted-vec) (cseq-kind s)))
+(define (pvec-class-name x)
+  (case (pvec-ent x)
+    ((#t) "clojure.lang.MapEntry")
+    ((subvec) "clojure.lang.APersistentVector$SubVector")
+    (else "clojure.lang.PersistentVector")))
+(define (pmap-class-name x)
+  (if (pmap-array? x) "clojure.lang.PersistentArrayMap" "clojure.lang.PersistentHashMap"))
+
 (define (jolt-class-base x)
   (cond
     ((jolt-nil? x) jolt-nil)
@@ -226,16 +234,11 @@
     ;; internal :vector/:set/… type keyword), so class-based dispatch — e.g. a
     ;; defmulti on [(class a) (class b)] — sees a real clojure.lang.* class.
     ((jns? x) "clojure.lang.Namespace")
-    ;; a map entry is a pvec with the entry kind; the JVM class is MapEntry
-    ((jolt-map-entry? x) "clojure.lang.MapEntry")
-    ;; a subvec view is a pvec with the subvec kind (issue #629)
-    ((jolt-subvec-view? x) "clojure.lang.APersistentVector$SubVector")
-    ((pvec? x) "clojure.lang.PersistentVector")
+    ((pvec? x) (pvec-class-name x))
     ((pset? x) "clojure.lang.PersistentHashSet")
     ;; array mode (insertion-ordered, small literal maps) is PersistentArrayMap;
     ;; hash mode (hash-map, or grown past the array limit) is PersistentHashMap
-    ((pmap? x) (if (pmap-array? x) "clojure.lang.PersistentArrayMap"
-                   "clojure.lang.PersistentHashMap"))
+    ((pmap? x) (pmap-class-name x))
     ((jolt-lazyseq? x) "clojure.lang.LazySeq")
     ((empty-list-t? x) "clojure.lang.PersistentList$EmptyList")
     ;; …whichever concrete seq class this cell's flavor says it is
@@ -376,6 +379,12 @@
               (let ((m (class-name-memo-cons x n)))
                 (when m (set! jolt-class-name-last m)))
               n)))))
+;; The class name a person reads -- toString, #object[...], an error message -- in
+;; the JVM's spelling. jolt-class-name answers a deftype's registry tag, whose
+;; namespace is spelled as written (my-ns.core.T); the JVM's is my_ns.core.T.
+(define (jolt-class-label x)
+  (let ((n (jolt-class-name x)))
+    (if (and (jrec? x) (string? n)) (jch-munge-ns-part n) n)))
 ;; A Class is ONE object per class, as on the JVM: (class 1) and (class 2) hand
 ;; back the same token, and it is the same token the class-name symbol Long
 ;; evaluates to. That makes identical? on two Class values a class-equality test,
@@ -420,6 +429,19 @@
                (jch-isa? ca "java.lang.Comparable"))
           (jnum->exact (record-method-dispatch a "compareTo" (jolt-list b)))
           (jolt-compare-incomparable a b)))))
+
+;; What the refusal names (converters.ss jolt-compare-incomparable).
+(set! comparable-class?
+  (lambda (x)
+    (let ((c (jolt-class-name x))) (and (string? c) (jch-isa? c "java.lang.Comparable")))))
+;; The local and zoned dates compare as their chronology-neutral interfaces.
+(set! compare-to-class
+  (lambda (x)
+    (let* ((c (jolt-class-label x))
+           (p (assoc c '(("java.time.LocalDate" . "java.time.chrono.ChronoLocalDate")
+                         ("java.time.LocalDateTime" . "java.time.chrono.ChronoLocalDateTime")
+                         ("java.time.ZonedDateTime" . "java.time.chrono.ChronoZonedDateTime")))))
+      (if p (cdr p) c))))
 
 ;; The PUBLIC clojure.core/type — Clojure's (or (:type meta) (class x)). This is the
 ;; java host layer's job: the core taxonomy (natives-meta.ss jolt-type, kept under
@@ -514,7 +536,7 @@
 ;; class name instead of a raw Chez #<procedure> form.
 (register-str-render!
   (lambda (x) (procedure? x))
-  (lambda (x) (string-append (jolt-class-name x) "@" (jolt-identity-hex x))))
+  (lambda (x) (string-append (jolt-class-label x) "@" (jolt-identity-hex x))))
 ;; str of a reify or a proxy that declares no toString is Object.toString,
 ;; Class@hash, as on the JVM (a proxy over a java.util collection renders as the
 ;; collection through its own arm). Without this it fell through to the printer
@@ -529,7 +551,7 @@
   (let ((d (jreify-delegate x)))
     (and d
          (let ((s (jolt-str-render-one d))
-               (cn (jolt-class-name d)))
+               (cn (jolt-class-label d)))
            (define (starts? p)
              (and (>= (string-length s) (string-length p))
                   (string=? (substring s 0 (string-length p)) p)))
@@ -554,14 +576,14 @@
                 (string-append "clojure.lang.ExceptionInfo"
                                (if (jolt-nil? m) "" (string-append ": " (jolt-str-render-one m)))
                                (if (jolt-nil? data) "" (string-append " " (jolt-pr-str data)))))
-              (if (jolt-nil? m) (jolt-class-name x) (string-append (jolt-class-name x) ": " (jolt-str-render-one m)))))
+              (if (jolt-nil? m) (jolt-class-label x) (string-append (jolt-class-label x) ": " (jolt-str-render-one m)))))
         (or (proxy-base-str x)
-            (string-append (jolt-class-name x) "@" (jolt-identity-hex x))))))
+            (string-append (jolt-class-label x) "@" (jolt-identity-hex x))))))
 ;; pr/print of a fn uses the JVM object form — #object[ns$name 0xHASH
 ;; "ns$name@HASH"] — which fn-identity parsers (lasertag's resolve-fn-name)
 ;; read the class name out of.
 (define (jolt-fn-object-form x)
-  (let ((cn (jolt-class-name x))
+  (let ((cn (jolt-class-label x))
         (h (jolt-identity-hex x)))
     (string-append "#object[" cn " 0x" h " \"" cn "@" h "\"]")))
 (register-pr-arm! (lambda (x) (procedure? x)) jolt-fn-object-form)

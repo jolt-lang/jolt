@@ -108,14 +108,14 @@
                             s
                             (substring s i (fx+ j 1))))))))))
 (define (str-triml s)
-  (let ((len (string-length s)))
+  (let ((len (string-length (jolt-need-str s))))
     (let loop ((i 0))
       (cond ((fx=? i len) "")
             ((java-whitespace? (string-ref s i)) (loop (fx+ i 1)))
             ((fx=? i 0) s)
             (else (substring s i len))))))
 (define (str-trimr s)
-  (let ((len (string-length s)))
+  (let ((len (string-length (jolt-need-str s))))
     (let loop ((j (fx- len 1)))
       (cond ((fx<? j 0) "")
             ((java-whitespace? (string-ref s j)) (loop (fx- j 1)))
@@ -129,7 +129,7 @@
 ;; ~15x babashka (183 ms vs 12 ms for 100k calls) almost entirely on those
 ;; copies, which is why the fix is the allocation and not the scan.
 (define (str-trim* s)
-  (let ((len (string-length s)))
+  (let ((len (string-length (jolt-need-str s))))
     (let scan-l ((i 0))
       (cond ((fx=? i len) "")
             ((java-whitespace? (string-ref s i)) (scan-l (fx+ i 1)))
@@ -309,7 +309,7 @@
 ;; String's own methods raise on null (they used to read as the empty string,
 ;; so (.indexOf "abc" nil) answered 0 and (.contains "a" nil) true).
 (define (str-arg x)
-  (if (jolt-nil? x) (throw-jvm 'NullPointerException "str") x))
+  (if (jolt-nil? x) (throw-jvm 'NullPointerException (jolt-null-invoke "String.length()" "str")) x))
 ;; A needle arg: a char value -> its 1-char string; a number -> the char at that
 ;; code point (JVM treats an int arg to indexOf as a char code); else a string.
 (define (str-needle x)
@@ -1023,6 +1023,57 @@
 ;; user local whose name starts with "jolt-", so a bare emitted head with it can
 ;; never be shadowed by a local, and the name needs no entry in rt-emitted-names.
 (define (jolt-str-equals? s o) (and (string? o) (string=? s o)))
+;; toUpperCase / toLowerCase of a Locale. Case mapping is the Unicode default in
+;; every language but Turkish and Azeri, whose i and I are two letters each,
+;; dotted and dotless. (The JDK also special-cases Lithuanian's accented i and j;
+;; jolt maps those by the default.) Reading a Locale's language renders it (core
+;; has no Locale class, RFC 0008), so the answer for the last one is kept:
+;; callers pass one constant, Locale/US or ROOT. The pair is replaced whole, so
+;; a thread racing another reads one or the other.
+(define last-case-locale (cons (list 'none) #f))
+(define locale-class-sym (jolt-symbol #f "java.util.Locale"))
+(define (turkic-locale? l)
+  (let ((c last-case-locale))
+    (if (eq? (car c) l) (cdr c) (turkic-locale-miss l))))
+(define (turkic-locale-miss l)
+  (cond ((jolt-nil? l) (throw-jvm 'NullPointerException jolt-nil))
+        ((not (jolt-truthy? (instance-check locale-class-sym l)))
+         (jolt-reflect-cast-fail l "java.util.Locale")))
+  (let* ((k (jolt-locale-key l))
+         (t (and (fx>=? (string-length k) 2)
+                 (or (fx=? (string-length k) 2) (char=? (string-ref k 2) #\-))
+                 (member (substring k 0 2) '("tr" "az"))
+                 #t)))
+    (set! last-case-locale (cons l t))
+    t))
+(define (jolt-str-upcase-in s l)
+  (if (turkic-locale? l)
+      (string-upcase (list->string (map (lambda (c) (if (char=? c #\i) #\x130 c)) (string->list s))))
+      (string-upcase s)))
+(define (jolt-str-downcase-in s l)
+  (if (turkic-locale? l) (turkic-downcase s) (string-downcase s)))
+;; I is the dotless letter unless a combining dot above follows it, which it
+;; absorbs; marks that do not sit above (U+0315..U+033C, the whole run) may
+;; stand between the two.
+(define (turkic-downcase s)
+  (let ((n (string-length s)))
+    (define (dot-after i)
+      (let loop ((j (fx+ i 1)))
+        (and (fx<? j n)
+             (let ((c (string-ref s j)))
+               (cond ((char=? c #\x307) j)
+                     ((char<=? #\x315 c #\x33C) (loop (fx+ j 1)))
+                     (else #f))))))
+    (let loop ((i 0) (dot #f) (acc '()))
+      (if (fx=? i n)
+          (string-downcase (list->string (reverse acc)))
+          (let ((c (string-ref s i)))
+            (cond ((eqv? i dot) (loop (fx+ i 1) #f acc))
+                  ((char=? c #\x130) (loop (fx+ i 1) dot (cons #\i acc)))
+                  ((char=? c #\I)
+                   (let ((d (dot-after i)))
+                     (loop (fx+ i 1) d (cons (if d #\i #\x131) acc))))
+                  (else (loop (fx+ i 1) dot (cons c acc)))))))))
 ;; Thin wrappers over the jvm-string-* fold, NOT second implementations. Java's
 ;; ignore-case comparison is a per-character upper-then-lower fold and its
 ;; compareTo answers a character DIFFERENCE, not a sign — a downcase-and-sign
@@ -1212,10 +1263,10 @@
             (fx<=? (fx+ off (string-length p)) (string-length s))
             (string=? (substring s off (fx+ off (string-length p))) p))))
     ((string=? method "hashCode") (java-string-hash s))
-    ;; The 1-arg forms take a Locale, which jolt drops: case mapping here is the
-    ;; Unicode default, the same choice String/format makes for its Locale.
-    ((string=? method "toLowerCase") (string-downcase s))
-    ((string=? method "toUpperCase") (string-upcase s))
+    ((string=? method "toLowerCase")
+     (if (null? rest) (string-downcase s) (jolt-str-downcase-in s (arg 0))))
+    ((string=? method "toUpperCase")
+     (if (null? rest) (string-upcase s) (jolt-str-upcase-in s (arg 0))))
     ((string=? method "trim") (str-trim s))
     ((string=? method "isEmpty") (fx=? (string-length s) 0))
     ((string=? method "isBlank") (jolt-str-blank? s))
@@ -1350,7 +1401,7 @@
 ;; charset name, a header key) and must not fold a non-ASCII character.
 (define (str-upper s) (string-upcase s))
 (define (str-lower s) (string-downcase s))
-(define (str-reverse-b s) (list->string (reverse (string->list s))))
+(define (str-reverse-b s) (list->string (reverse (string->list (jolt-need-str s)))))
 
 ;; (str-find needle haystack) -> exact int index of first occurrence, or nil.
 ;; optional third arg: search from that index (the IReader cursors use it so a
@@ -1382,14 +1433,14 @@
         (else (record-method-dispatch s "toString" jolt-nil))))
 ;; JVM starts-with?/ends-with? pass substr straight to .startsWith/.endsWith —
 ;; anything but a String is a ClassCastException (nil is an NPE).
-(define (str-need-substr p)
+(define (str-need-substr p param)
   (cond ((string? p) p)
-        ((jolt-nil? p) (throw-jvm 'NullPointerException "substr"))
+        ((jolt-nil? p) (throw-jvm 'NullPointerException (jolt-null-invoke "String.length()" param)))
         (else (throw-jvm 'ClassCastException
-                         (string-append "class " (jolt-class-name p)
+                         (string-append "class " (jolt-class-label p)
                                         " cannot be cast to class java.lang.String")))))
 (define (str-starts-with? s p)
-  (let ((p (str-need-substr p))
+  (let ((p (str-need-substr p "prefix"))
         (s (str-coerce s)))
     (and (fx>=? (string-length s) (string-length p))
          (let loop ((i 0))
@@ -1397,7 +1448,7 @@
                (and (char=? (string-ref s i) (string-ref p i))
                     (loop (fx+ i 1))))))))
 (define (str-ends-with? s p)
-  (let* ((p (str-need-substr p))
+  (let* ((p (str-need-substr p "suffix"))
          (s (str-coerce s))
          (n (string-length s)))
     (let ((m (string-length p)))
@@ -1407,7 +1458,7 @@
                  (and (char=? (string-ref s (fx+ (fx- n m) i)) (string-ref p i))
                       (loop (fx+ i 1)))))))))
 (define (str-includes? s p)
-  (fx>=? (str-index-of-any (str-coerce s) (if (jolt-nil? p) (throw-jvm 'NullPointerException "value") p) 0) 0))
+  (fx>=? (str-index-of-any (str-coerce s) (if (jolt-nil? p) (throw-jvm 'NullPointerException (jolt-null-invoke "java.lang.CharSequence.toString()" "s")) p) 0) 0))
 (define (str-index-of* s v . opt)
   (let* ((s (str-coerce s))
          (n (string-length s))
