@@ -16,8 +16,8 @@ Targets and what they produce:
 |-------------|-----------------------------------|---------------|--------|
 | `host`      | `cc`                              | native ELF    | runs (prints `42`) |
 | `arduino`   | `avr-gcc` (ATmega328P)            | `.elf` + `.hex` | **runs in simavr** (prints `42`) |
-| `esp32`     | `xtensa-esp-elf-gcc` (ESP32)      | `.elf`        | builds 18 KB; flash with `esptool` |
-| `baremetal` | `arm-none-eabi-gcc` (Cortex-M4)   | `.elf`        | builds; boots clean under QEMU |
+| `esp32`     | `xtensa-esp-elf-gcc` (ESP32)      | `.elf`        | **runs under QEMU** (call0 ABI; prints `42\n42`) — see Notes |
+| `baremetal` | `arm-none-eabi-gcc` (Cortex-M4)   | `.elf`        | **runs under QEMU** (prints `42\n42\n`, read back via gdbstub) |
 
 The M1 demo program is hand-built IR in `tools/emb-build.clj` (a source→IR front
 end is the next layer). It reads `JOLT_EMB_TARGET` and `JOLT_EMB_OUT`.
@@ -42,6 +42,10 @@ end is the next layer). It reads `JOLT_EMB_TARGET` and `JOLT_EMB_OUT`.
   reads it back over the gdbstub).
 - `bsp/bsp_syscalls.c` — static bump-heap `sbrk`/`_sbrk` + `errno` so malloc works
   freestanding (ESP32 picolibc, ARM newlib).
+- `bsp/startup_esp32_call0.S` + `bsp/esp32_helpers.c` — the call0 ESP32 path:
+  reset vector (DPORT IRAM0 cache enable, SP via `mov`, call main) and call0
+  replacements for the windowed libgcc helpers (64-bit div/mod/shift, double
+  divide).
 - `bsp/startup_cm4.c` + `bsp/cm4.ld` — Cortex-M4 vector table + linker script.
 
 ## Toolchains (Debian; installed via apt)
@@ -61,14 +65,24 @@ with `-specs=default.specs` against picolibc's `esp32/libc.a`.
 ```
 jolt run tools/emb-smoke.clj                      # host: PASS — all 14 checks
 simavr -m atmega328p -f 16000000 emb/build/prog.elf   # arduino: prints 42
+tools/emb-verify-arm.sh emb/build/prog.elf           # arm: prints 42\n42\n under QEMU
+tools/emb-verify-esp32.sh                            # esp32: prints 42\n42 under QEMU (call0)
 ```
 
 ## Notes / next
 
-- AVR is the fully-proven target (IR → C → avr-gcc → hex → simavr prints `42`).
-- ESP32 reaches build+link; flashing needs a board + `esptool`.
-- ARM boots cleanly under QEMU; semihosting console output needs a board/OpenOCD
-  setup (the SWI path is stubbed, not yet live).
+- **host**, **AVR**, **ARM**, and **ESP32** are all execution-proven under
+  emulation (host smoke test / simavr / qemu-system-arm / qemu-system-xtensa).
+- **ESP32 uses the call0 ABI.** The Espressif xtensa-esp-elf picolibc/libgcc ship
+  windowed (`entry`/`retw`), which faults under QEMU's esp32 model. The fix is to
+  build the app, runtime, and picolibc with `-mabi=call0` and supply call0
+  replacements for the libgcc helpers (`emb/bsp/esp32_helpers.c`: 64-bit
+  div/mod/shift + double divide). `tools/emb-verify-esp32.sh` builds against a
+  call0 picolibc (build picolibc with `-Dmultilib=false` and a cross file whose
+  `c = ['<gcc>', '-mabi=call0', '-nostdlib']`) and runs it under QEMU. The reset
+  vector (`emb/bsp/startup_esp32_call0.S`) enables the IRAM0 cache via DPORT and
+  sets SP with `mov` (`movsp` traps on this model).
 - M1 semantics: `/` yields a double (no rationals), `&` rest params bind to a
   vector, no exceptions (`je_fail` halts). The `emb_gate` analyzer pass that
-  rejects out-of-subset Clojure at compile time is the next build step.
+  rejects out-of-subset Clojure at compile time, and the source→IR front end,
+  are the next build steps.
