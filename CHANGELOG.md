@@ -123,6 +123,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A fn whose body calls lazytest's `expect` with one argument no longer runs
+  out of memory as it loads** (a regression in 0.8.35). `(expect x)` expands to
+  `(expect x nil)`, which hands its own `&form` on, so the expansion holds the
+  call it came from. Tier-0 followed that cycle without end as it stored a
+  fn's expansions for a later compile. The compiler that replaced it does not.
+
 - **String case conversion honours its `Locale`.** `(.toUpperCase s locale)` and
   `(.toLowerCase s locale)` dropped the argument. Turkish and Azeri now map
   dotted and dotless i as the JDK does, and a nil locale or one of another class
