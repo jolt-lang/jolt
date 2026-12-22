@@ -175,7 +175,7 @@ jobs:
           ./configure -m=ta6le --disable-x11
           make -j"$(nproc)"
 
-      - name: Wire up chez wrapper + mint seed
+      - name: Wire up chez wrapper
         run: |
           mkdir -p ~/bin
           printf '#!/bin/sh\nSCHEMEHEAPDIRS=%s exec %s "$@"\n' \
@@ -185,7 +185,9 @@ jobs:
           echo "$GITHUB_WORKSPACE/bin" >> "$GITHUB_PATH"
           echo "JOLT_CHEZ=$HOME/bin/chez" >> "$GITHUB_ENV"
           echo "JOLT_QUIET=1" >> "$GITHUB_ENV"
-          sh host/chez/remint.sh --if-stale
+
+      - name: Mint seed
+        run: sh host/chez/remint.sh --if-stale
 
       - name: Cache xtensa toolchain
         id: cache-xtensa
