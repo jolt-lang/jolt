@@ -419,7 +419,7 @@
          (bv (if lines?
                  (let ((sep (if (nio-windows?) "\r\n" "\n")))
                    (charset-encode-report
-                    (apply string-append (map (lambda (l) (string-append (jolt-str-render-one l) sep))
+                    (strings-append (map (lambda (l) (string-append (jolt-str-render-one l) sep))
                                               (seq->list data)))
                     (nio-charset-name rest)))
                  (na-bytearray->bv data)))

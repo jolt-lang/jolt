@@ -1122,8 +1122,11 @@
 (define (jolt-str-repeat s n)
   (let ((n (jolt->idx n)))
     (if (fx<=? n 0) ""
-        (apply string-append
-               (let rep ((i n) (a (quote ()))) (if (fx=? i 0) a (rep (fx- i 1) (cons s a))))))))
+        (let* ((m (string-length s)) (out (make-string (fx* n m))))
+          (let rep ((i 0) (at 0))
+            (if (fx=? i n)
+                out
+                (begin (sa-string-copy-range! out at s 0 m) (rep (fx+ i 1) (fx+ at m)))))))))
 (define (jolt-str-code-point-at s i)
   (let ((i (jolt->idx i)) (n (string-length s)))
     (unless (and (fixnum? i) (fx>=? i 0) (fx<? i n)) (char-index-oob i n))

@@ -139,7 +139,7 @@
   (let ((v (aa-vec self)) (ref? (eq? (aa-kind self) 'reference)))
     (let loop ((i 0) (acc '()))
       (if (fx= i (vector-length v))
-          (string-append "[" (apply string-append (reverse acc)) "]")
+          (string-append "[" (strings-append (reverse acc)) "]")
           (let ((e (vector-ref v i)))
             (loop (fx+ i 1)
                   (cons (string-append (if (fx= i 0) "" ", ")

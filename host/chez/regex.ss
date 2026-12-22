@@ -2333,7 +2333,7 @@
   (let ((len (string-length repl)))
     (let loop ((i 0) (acc '()))
       (if (fx>=? i len)
-          (apply string-append (reverse acc))
+          (strings-append (reverse acc))
           (let ((c (string-ref repl i)))
             (cond
               ((char=? c #\\)
@@ -2376,7 +2376,7 @@
     (let loop ((start 0) (last 0) (acc '()) (prev #f))
       (let ((m (and (fx<=? start len) (irx-search-from irx s start prev))))
         (if (not m)
-            (apply string-append (reverse (cons (substring s last len) acc)))
+            (strings-append (reverse (cons (substring s last len) acc)))
             (let ((ms (irregex-match-start-index m 0))
                   (me (irregex-match-end-index m 0)))
               (let ((acc2 (cons (replacement-text replacement m)
@@ -2386,7 +2386,7 @@
                 ;; rule re-seq and the matcher's .find use.
                 (if all?
                     (loop (if (fx=? me ms) (fx+ me 1) me) me acc2 me)
-                    (apply string-append (reverse (cons (substring s me len) acc2)))))))))))
+                    (strings-append (reverse (cons (substring s me len) acc2)))))))))))
 
 ;; Matcher.replaceAll / .replaceFirst: substitute every match in the region (or
 ;; just the first), expanding $N in the replacement, then leave the matcher
@@ -2403,7 +2403,7 @@
         (if (not mm)
             (begin
               (matcher-reset! m)
-              (apply string-append (reverse (cons (substring s last len) acc))))
+              (strings-append (reverse (cons (substring s last len) acc))))
             (let ((ms (irregex-match-start-index mm 0))
                   (me (irregex-match-end-index mm 0)))
               (let ((acc2 (cons (expand-dollar replacement mm)
@@ -2413,7 +2413,7 @@
                     (loop (if (fx=? me ms) (fx+ me 1) me) me acc2 me)
                     (begin
                       (matcher-reset! m)
-                      (apply string-append (reverse (cons (substring s me len) acc2))))))))))))
+                      (strings-append (reverse (cons (substring s me len) acc2))))))))))))
 
 ;; A regex that is really a literal, replaced by a string that is really a
 ;; literal, is a plain search-and-replace — the same recognition split uses.

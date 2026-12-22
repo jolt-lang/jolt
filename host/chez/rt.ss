@@ -900,8 +900,9 @@
 ;; may use where that is less. It was the 80% alone, Guile's rule, and grew with
 ;; the machine: 6.8GB on a 32GB one, for each thread, which a runaway recursion
 ;; took a minute and more to fill (#2408). A fixed bound is what other runtimes
-;; with growable stacks have. This one holds ~8 million plain frames, or ~20
-;; thousand nested trys at ~3KB each (sa-current-stack-bytes), and a runaway
+;; with growable stacks have. This one holds up to ~8 million of the smallest
+;; frames, 2-3 million of a typical closure's, or ~20 thousand nested trys at
+;; ~3KB each (sa-current-stack-bytes), and a runaway
 ;; peaks at a few hundred MB: the frames, what hangs off them, and the
 ;; collector's copy.
 ;;

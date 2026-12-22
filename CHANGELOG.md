@@ -306,9 +306,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `(unchecked-float nil)` names the method the JVM does.
 - **Runaway recursion stops at 64MB of stack by default**, or at 80% of the heap
   ceiling where that is less. The default was the 80% alone, which grew with the
-  machine: 6.8GB on a 32GB one, for each thread. 64MB is about 8 million plain
-  frames or 20 thousand nested `try`s. `JOLT_STACK_LIMIT` still sets it or turns
-  it off (#2408).
+  machine: 6.8GB on a 32GB one, for each thread. 64MB is up to about 8 million
+  of the smallest frames, 2-3 million of a typical function's, or 20 thousand
+  nested `try`s. `JOLT_STACK_LIMIT` still sets it or turns it off (#2408).
+- `apply list` and `list*`, reading a list, `apply str`, `str/replace` and
+  `String.repeat` no longer use stack for each element or match, which for a few million of them is more than the
+  limit. Nor does `jolt build --profile-use` reading a profile (#2408).
 - The stack limit counts all a deep stack holds. A recursion through `try`,
   `binding` or a delay read as a small part of its size, so it met the heap
   ceiling first, as an `OutOfMemoryError`, or ran on for minutes. The collector

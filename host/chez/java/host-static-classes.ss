@@ -2247,7 +2247,7 @@
   (lambda (src . _)
     (make-jhost "string-reader"
       (vector (cond ((string? src) src)
-                    ((jolt-array? src) (apply string-append (map jolt-str-render-one (seq->list (jolt-seq src)))))
+                    ((jolt-array? src) (strings-append (map jolt-str-render-one (seq->list (jolt-seq src)))))
                     (else (jolt-str-render-one src)))
               0 0 #f))))
 ;; Slot 3 is set on the string-reader io/reader hands back over an in-memory
@@ -3359,7 +3359,7 @@
         s
         (let loop ((i 0) (out '()))
           (if (>= i len)
-              (apply string-append (reverse out))
+              (strings-append (reverse out))
               (let ((j (min len (+ i width))))
                 (loop j (cons (substring s i j) (if (null? out) out (cons sep out))))))))))
 (define (b64-decode x alphabet mime?)

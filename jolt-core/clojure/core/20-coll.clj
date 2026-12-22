@@ -654,12 +654,13 @@
   ([n coll] (dorun n coll) coll))
 
 ;; spread: (spread [1 2 [3 4]]) => (1 2 3 4) — list*'s variadic helper
-;; (private in Clojure).
+;; (private in Clojure). A loop: (apply list* xs) hands it as many as xs has.
 (defn- spread [arglist]
-  (cond
-    (nil? arglist) nil
-    (nil? (next arglist)) (seq (first arglist))
-    :else (cons (first arglist) (spread (next arglist)))))
+  (loop [xs arglist acc nil]
+    (cond
+      (nil? xs) nil
+      (nil? (next xs)) (reduce (fn* [tail x] (cons x tail)) (seq (first xs)) acc)
+      :else (recur (next xs) (cons (first xs) acc)))))
 
 ;; list*: cons the leading args onto the final seq argument.
 (defn list*

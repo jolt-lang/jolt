@@ -8,7 +8,8 @@
 ;; throws java.lang.StackOverflowError at a few thousand frames; jolt throws the
 ;; same Error, but only past a limit of its own (64MB by default, or 80% of the
 ;; heap ceiling where that is less), so legitimately deep recursion keeps working.
-(ns stack-limit-test)
+(ns stack-limit-test
+  (:require [clojure.string :as str]))
 
 (defn runaway [x] (inc (runaway x)))
 (defn depth [n] (if (zero? n) 0 (inc (depth (dec n)))))
@@ -78,6 +79,28 @@
       (check (str "runaway " label " throws StackOverflowError, got " c)
              (= java.lang.StackOverflowError c)))))
 
+;; Flat data is not recursion: nothing here may use stack by the element. Run with
+;; a limit under what 2M elements would take, and a small nursery so that a deep
+;; stack meets a collection.
+(defn flat-mode []
+  (let [n 2000000 v (vec (range n)) s (apply str (repeat n "ab"))]
+    (doseq [[label want f] [["apply list" n #(count (apply list v))]
+                            ["reading a list" n #(count (read-string (str "(" (.repeat "1 " n) ")")))]
+                            ["reading a vector" n #(count (read-string (str "[" (.repeat "1 " n) "]")))]
+                            [".repeat" (* 2 n) #(count (.repeat "a," n))]
+                            ["apply list*" (+ n 1) #(count (apply list* (conj v [:end])))]
+                            ["apply str" (* 2 n) #(count (apply str (repeat n "ab")))]
+                            ["str/replace, a string" (* 3 n) #(count (str/replace s "a" "xy"))]
+                            ["str/replace, a regex" (* 3 n) #(count (str/replace s #"a" "xy"))]
+                            ["str/replace, a fn" (* 3 n) #(count (str/replace s #"a" (fn [_] "xy")))]
+                            ["str/join" (dec (* 2 n)) #(count (str/join "," (repeat n "a")))]
+                            ["sort" n #(count (sort > v))]]]
+      (let [r (try (f) (catch Throwable e (class e)))]
+        (check (str label " of " n " elements, got " r) (= want r))))
+    (check "a long list's cells are what a short one's are"
+           (let [l (apply list (range 5000))]
+             (and (list? l) (= 5000 (count l)) (= l (range 5000)) (= 4990 (count (drop 10 l))) (list? (rest l)))))))
+
 ;; Out of heap with the stack holding all of it: the caught Error must not, or the
 ;; first thing after the catch runs out again.
 (defn oom-mode []
@@ -94,6 +117,7 @@
   (case mode
     "runaway" (runaway-mode)
     "shapes" (shapes-mode)
+    "flat" (flat-mode)
     "oom" (oom-mode)
     ;; the effective limit: bytes, or nil when disabled
     "limit" (prn (jolt.host/stack-limit))

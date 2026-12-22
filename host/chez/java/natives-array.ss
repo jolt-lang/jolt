@@ -1525,7 +1525,7 @@
           (io-opts-check! opts)
           ;; a BufferedReader over the chars on the JVM
           (let ((r (host-new "StringReader"
-                             (apply string-append (map jolt-str-render-one (seq->list (jolt-seq x)))))))
+                             (strings-append (map jolt-str-render-one (seq->list (jolt-seq x)))))))
             (vector-set! (jhost-state r) 3 #t)
             r))
         (apply jolt-io-reader x opts))))

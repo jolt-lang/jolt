@@ -1599,6 +1599,11 @@
 ;; With none, no file is written: code compiled without counters has nothing to
 ;; say. Contract: PATH holds what sa-block-profile-load-unit! reads.
 ;; Degradation: 0.
+;; A unit's counts are written a row of sa-block-profile-row triples at a time:
+;; Chez's read recurses on each element of a vector, and the runtime's million
+;; blocks as one took more stack than the limit allows (rt.ss
+;; jolt-install-stack-limit!).
+(define sa-block-profile-row 4096)
 (define (sa-block-profile-dump! path tag)
   ;; by name and checksum, not by descriptor: one unit's code carries several
   ;; descriptor objects that are equal but not eq
@@ -1621,8 +1626,12 @@
         (let-values (((keys lists) (hashtable-entries by-sfd)))
           (vector-for-each
             (lambda (k l)
-              (put-datum op (list (car k) (cdr k) (list->vector (reverse l))))
-              (newline op))
+              (let* ((v (list->vector (reverse l))) (len (vector-length v)) (row (fx* 3 sa-block-profile-row)))
+                (do ((i 0 (fx+ i row))) ((fx>=? i len))
+                  (let* ((m (fxmin row (fx- len i))) (part (make-vector m)))
+                    (do ((j 0 (fx+ j 1))) ((fx=? j m)) (vector-set! part j (vector-ref v (fx+ i j))))
+                    (put-datum op (list (car k) (cdr k) part))
+                    (newline op)))))
             keys lists))
         (close-port op)))
     n))
@@ -1641,11 +1650,12 @@
         (let loop ()
           (let ((x (read ip)))
             (unless (eof-object? x)
-              (hashtable-update! h (cons (car x) (cadr x))
-                (lambda (v) (if v (vector-append v (caddr x)) (caddr x)))
-                #f)
+              (hashtable-update! h (cons (car x) (cadr x)) (lambda (rows) (cons (caddr x) rows)) '())
               (loop))))
         (close-port ip)
+        (vector-for-each
+          (lambda (k) (hashtable-update! h k (lambda (rows) (apply vector-append (reverse rows))) '()))
+          (hashtable-keys h))
         (let ((r (cons (caddr head) h)))
           (hashtable-set! sa-block-profile-cache path r)
           r))))
