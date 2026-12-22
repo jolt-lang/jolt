@@ -201,7 +201,7 @@ jobs:
         run: |
           mkdir -p ~/xtensa
           curl -fsSL -o /tmp/xtensa.tar.xz \
-            "https://github.com/espressif/crosstool-NG/releases/download/$XTENSA_TAG/xtensa-esp-elf-$XTENSA_VERSION-x86_64-linux-gnu.tar.xz"
+            "https://github.com/espressif/crosstool-NG/releases/download/$XTENSA_TAG/xtensa-esp-elf-${XTENSA_TAG#esp-}-x86_64-linux-gnu.tar.xz"
           tar -xJf /tmp/xtensa.tar.xz -C ~/xtensa --strip-components=1
           ~/xtensa/bin/xtensa-esp32-elf-gcc --version | head -1
 
