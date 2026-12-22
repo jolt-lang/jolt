@@ -197,11 +197,13 @@ jobs:
           sh ci/apt-update.sh
           # meson/ninja for picolibc, libgcrypt for the QEMU configure,
           # avr-gcc/avr-libc/simavr for the AVR (ATmega328P) target verification,
-          # qemu-system-arm for the Allwinner (sunxi H3) target verification.
+          # gcc-arm-none-eabi (+ newlib) and qemu-system-arm for the Allwinner
+          # (sunxi H3) target verification.
           sudo apt-get install -y build-essential git python3 meson ninja-build \
             liblz4-dev zlib1g-dev libncurses-dev uuid-dev \
             libgcrypt20-dev libslirp-dev pkg-config \
-            gcc-avr avr-libc simavr qemu-system-arm
+            gcc-avr avr-libc simavr qemu-system-arm \
+            gcc-arm-none-eabi libnewlib-arm-none-eabi
 
       - name: Cache Chez Scheme
         id: cache-chez
