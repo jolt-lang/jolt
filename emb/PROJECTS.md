@@ -134,6 +134,27 @@ plan assumed); the temp/humidity logger needs a mock I2C sensor (strategy 2:
 HAL `sensor_read()` with mock/real backends); the DMA/ADC scope needs a
 synthetic sample source.
 
+### open_eth blocker (found 2026-11-23, BEFORE the web-server rung)
+
+The probe said open_eth is modeled, and it is — but realizing it with a
+netdev breaks EMAC MMIO access. With `-netdev user,id=net0` the esp32 machine
+calls `qemu_create_nic_device("open_eth", true, NULL)`, realizes the device,
+and maps `reg_io` at `DR_REG_EMAC_BASE` (0x3FF69000, 0x54 bytes) and `desc_io`
+at +0x400 (0x400 bytes). A firmware probe then double-faults on the **first**
+EMAC MMIO access — even a plain `MODER` read — with `EXC_DOUBLE` (exception
+12) at the accessing instruction, looping in the exception vector. Without a
+netdev the device is never created, the addresses are unimplemented, and the
+same probe runs fine (reads 0). Local QEMU is built with slirp enabled
+(`--enable-slirp`, gcc; the espressif fork's default build had slirp off), so
+this is not a missing-backend artifact. Suspects to check next: the
+`ETS_ETH_MAC_INTR_SOURCE` intmatrix wiring on esp32 (an IRQ arriving with no
+interrupt vector set up in the bare-metal image would fault), a region
+overlap/conflict at 0x3FF69000, or the open_eth desc-write path
+(`open_eth_check_start_xmit`) — needs `-d int,cpu` + the QEMU-side trace
+(`open_eth_reg_write`/`open_eth_desc_write` never fire, so the fault is
+before the device handler runs). The web-server rung is BLOCKED on this; the
+temp-logger and DMA-scope rungs do not depend on it.
+
 ### Temp logger rung (PASS, on jolt-emb)
 
 `emb/demo/templog.jolt` — periodic sampling with real hardware timestamps:
