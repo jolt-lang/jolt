@@ -15,7 +15,7 @@ substitute behind a HAL seam, **missing** = needs a QEMU device model.
 | Phase 0 — call0 platform gate | esp32 | UART0 (tx) | native | **PASS** (below) |
 | Phase 1 — blink / button / PWM fade | esp32 | GPIO, LEDC timer | native (GPIO modeled, **with the repo's offsets patch** — see below) | blink **PASS**; button **PASS** (debounce, HAL-mock seam); PWM **PASS** (LEDC trace) |
 | Phase 2 — UART echo + REPL | esp32 | UART0 rx+tx | native | **PASS** (below) |
-| Phase 3 — web server / temp logger / DMA scope | esp32 | ETH (open_eth native), SPI flash, RTC | native — probe done (below) | temp logger **PASS**; DMA scope **PASS** (mock ADC + TIMG0 timestamps); Ethernet smoke **PASS** (open_eth TX->RX ARP round trip); web server **foundation PASS** (ARP responder / reachability; TCP/HTTP next) |
+| Phase 3 — web server / temp logger / DMA scope | esp32 | ETH (open_eth native), SPI flash, RTC | native — probe done (below) | temp logger **PASS**; DMA scope **PASS** (mock ADC + TIMG0 timestamps); Ethernet smoke **PASS** (open_eth TX->RX ARP round trip); web server **foundation PASS** (ARP responder / reachability; TCP/HTTP WIP — blocked on slirp rejecting a valid SYN-ACK, see below) |
 | Phase 4 — DHT11 / HC-SR04 / MAX7219 / camera / AI | esp32 | I²C sensors, GPIO timing | missing → HAL mock or QEMU device | pending |
 | Phase 5 — logic analyzer / balancing car | esp32 | DMA, timers, mock IMU | partial + host harness | pending |
 
@@ -277,6 +277,37 @@ increment adds a TCP stack (SYN-ACK handshake) and an HTTP responder.
 Gate: `bash tools/emb-verify-web0.sh` — 5 checks (windowed scan, RX ring
 armed, guest answered ARP, guest received an IP frame, no error markers).
 **Launch with `-nic user,hostfwd=...`** (same nd_table caveat as above).
+
+### Web server, TCP/HTTP increment — WIP, blocked on slirp (not a passing rung)
+
+`emb/demo/web1.jolt` (uncommitted WIP) builds on web0 with a TCP SYN-ACK
+responder and an HTTP responder. The guest now **transmits a byte-perfect
+SYN-ACK** — verified by frame dump: correct echoed MAC/IP/port, seq=1000,
+ack=request_seq+1, flags SYN|ACK, and both IP and TCP checksums verified
+correct over the pseudo-header. Several real bugs were found and fixed along
+the way (all confirmed by QEMU `-trace open_eth_*`):
+
+- the TX frame was being clobbered by the stack (moved `txframe` to 0x3FFF8000,
+  below the 0x3FFFF000 stack top);
+- the IP/TCP checksum patches wrote into the src-IP field (fixed to the low 16
+  bits + `bswap16` for big-endian);
+- `csum-bytes`'s `n` counts 16-bit **words**, not bytes (IP=`(14 10)`, pseudo
+  IP=`(26 4)`, TCP header=`(34 10)`, HTTP TCP+body=`(34 30)`);
+- the 32-bit port write at `txframe+36` overshot into `seq[0:2]` (zeroed with a
+  write at `txframe+38` before the seq write);
+- `get?` matched 64-byte pure-SYN frames (added an ACK-flag requirement);
+- `send-syn-ack` was missing its TX descriptor post entirely;
+- the TX ring pointer advanced after the ARP send, so a later frame written to
+  desc[0] was never seen — fixed with `TXD_WR` on every TX descriptor (this made
+  the SYN-ACK actually transmit).
+
+**Blocker:** despite the byte-perfect, transmitted SYN-ACK, slirp keeps
+retransmitting the SYN and never completes the handshake (curl times out; the
+guest never sees a GET). Frame padding to the 60/64-byte Ethernet minimum was
+tested and does not help. This needs libslirp-side debugging (why slirp rejects
+a valid SYN-ACK) — out of scope for a guest-side rung. The web-server rung is
+therefore **not** complete; web0 (reachability) remains the committed, passing
+foundation.
 
 ## Conventions for every rung
 
