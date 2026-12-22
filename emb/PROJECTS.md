@@ -16,7 +16,7 @@ substitute behind a HAL seam, **missing** = needs a QEMU device model.
 | Phase 1 — blink / button / PWM fade | esp32 | GPIO, LEDC timer | native (GPIO modeled, **with the repo's offsets patch** — see below) | blink **PASS**; button **PASS** (debounce, HAL-mock seam); PWM **PASS** (LEDC trace) |
 | Phase 2 — UART echo + REPL | esp32 | UART0 rx+tx | native | **PASS** (below) |
 | Phase 3 — web server / temp logger / DMA scope | esp32 | ETH (open_eth native), SPI flash, RTC | native — probe done (below) | temp logger **PASS**; DMA scope **PASS** (mock ADC + TIMG0 timestamps); Ethernet smoke **PASS** (open_eth TX->RX ARP round trip); web server **foundation PASS** (ARP responder / reachability; TCP/HTTP WIP — blocked on slirp rejecting a valid SYN-ACK, see below) |
-| Phase 4 — DHT11 / HC-SR04 / MAX7219 / camera / AI | esp32 | I²C sensors, GPIO timing | missing → HAL mock or QEMU device | HC-SR04 distance logger + proximity alarm **PASS**; DHT11 temp+humidity logger + checksum validation **PASS**; MAX7219 8x8 display driver **PASS** (mock display, renders frame + counts lit pixels); camera / AI pending |
+| Phase 4 — DHT11 / HC-SR04 / MAX7219 / camera / AI | esp32 | I²C sensors, GPIO timing | I²C controller **native** + a real TMP105 on the bus (see below); the rest HAL mock | HC-SR04 distance logger + proximity alarm **PASS**; DHT11 temp+humidity logger + checksum validation **PASS**; MAX7219 8x8 display driver **PASS**; **TMP105 I²C sensor over the native hardware-I2C controller PASS** (real jolt I2C driver); camera / AI pending |
 | Phase 5 — logic analyzer / balancing car | esp32 | DMA, timers, mock IMU | partial + host harness | pending |
 
 ## Phase 0 — platform gate (PASS, 2026-11-22, commit on jolt-emb)
@@ -119,7 +119,7 @@ same mmio seam a developer would use on silicon.
 | TIMG/FRC timers | native | `TYPE_ESP32_TIMG`, `TYPE_ESP32_FRC_TIMER` |
 | SPI (controllers) | native | `TYPE_ESP32_SPI` children |
 | SPI flash + PSRAM | native | `esp32_machine_init_spi_flash`, `TYPE_SSI_PSRAM` |
-| I2C controller | native | `hw/i2c/esp32_i2c.c` (controller only, no sensors on the bus) |
+| I2C controller | native | `hw/i2c/esp32_i2c.c`; `esp32_machine_init_i2c` **attaches a real TMP105** (address 0x48, 25.0°C) to the bus |
 | RTC / RTC_CNTL | native | `TYPE_ESP32_RTC_CNTL` |
 | RNG / SHA / AES / RSA | native | crypto children realized |
 | SDMMC | native | `TYPE_DWC_SDMMC` (+ optional SD card drive) |
@@ -127,7 +127,7 @@ same mmio seam a developer would use on silicon.
 | WiFi | missing | no wlan model; use open_eth or a host-forwarded socket |
 | ADC | missing | no model — synthetic sample source or host offload |
 | DMA | missing | no model |
-| I2C sensors (DHT11 etc.) | missing | controller exists, no device models — HAL mock or QEMU device |
+| I2C sensors | **TMP105 native**; DHT11 etc. missing | TMP105 attached by the machine; DHT11/other breakouts need a HAL mock or a QEMU device |
 
 So the web-server rung can use **open_eth natively** (better than the stub the
 plan assumed); the temp/humidity logger needs a mock I2C sensor (strategy 2:
@@ -367,6 +367,44 @@ bit 7 = leftmost pixel), rendered as 8 ASCII rows plus a pixels-lit total (22).
 
 Gate: `bash tools/emb-verify-max7219.sh` — 15 checks (windowed scan, init
 line, the exact 8x8 frame row by row, pixels-lit=22, clean finish, 10s soak).
+
+## I2C bus expansion — TMP105 temperature sensor (PASS, on jolt-emb)
+
+`emb/demo/tmp105.jolt` — **the I2C stack expansion**, and the first rung to
+drive a *real QEMU peripheral device* (not a HAL mock). QEMU's esp32 machine
+(`esp32_machine_init_i2c`) attaches a real **TMP105** I2C temperature sensor
+(7-bit address 0x48, set to 25.0°C) to the ESP32's native hardware-I2C
+controller (`DR_REG_I2C_EXT_BASE` = 0x3FF53000). This rung is a genuine jolt
+I2C driver: it programs the controller's CMD registers, pushes bytes to the TX
+FIFO, and triggers the transaction with the CTR `TRANS_START` bit, then reads
+the result from the RX FIFO — exactly as a jolt I2C driver would on silicon.
+
+The transaction is the standard I2C read of the TMP105 temperature register
+(0x00):
+
+```
+CMD0  WRITE 2 bytes  0x90 (addr-write) + 0x00 (register pointer), ack check+expect
+CMD1  RSTART
+CMD2  WRITE 1 byte   0x91 (addr-read), ack check+expect
+CMD3  READ 2 bytes
+CMD4  STOP
+CTR   MS_MODE | TRANS_START   -> controller runs the sequence synchronously
+```
+
+The ESP32 I2C CMD register fields: OPCODE bits 11-13, BYTE_NUM bits 0-7,
+ACK_CHECK_EN bit 8, ACK_EXP bit 9; opcodes RSTART=0, WRITE=1, READ=2, STOP=3,
+END=4. The TMP105 temperature is 8.8 fixed-point (high byte = integer °C), so
+the 25.0°C sensor reads back 0x19, 0x00 → 25°C. The rung asserts the
+temperature and that INT_RAW shows TRANS_COMPLETE with no ACK_ERR.
+
+The TMP105 stands for the popular I2C temperature-sensor class (TMP102,
+MCP9808, LM75, and the I2C variants of the usual breakouts); the same driver
+talks to the real part over the same bus on hardware. This opens the whole
+I²C-sensor family (SparkFun/Adafruit/Digikey) to a real jolt driver rather than
+a mock.
+
+Gate: `bash tools/emb-verify-tmp105.sh` — 6 checks (windowed scan, temperature
+reads 25°C, transaction OK, clean finish, no error markers, 10s soak).
 
 ## Conventions for every rung
 

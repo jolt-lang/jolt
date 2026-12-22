@@ -63,6 +63,7 @@ on:
       - 'tools/emb-verify-hcsr04.sh'
       - 'tools/emb-verify-dht11.sh'
       - 'tools/emb-verify-max7219.sh'
+      - 'tools/emb-verify-tmp105.sh'
       - '.github/workflows/jolt-emb.yml'
   workflow_dispatch: {}
 
@@ -110,7 +111,8 @@ jobs:
              tools/emb-verify-pwm.sh tools/emb-verify-templog.sh \
              tools/emb-verify-scope.sh tools/emb-verify-eth0.sh \
              tools/emb-verify-web0.sh tools/emb-verify-hcsr04.sh \
-             tools/emb-verify-dht11.sh tools/emb-verify-max7219.sh
+             tools/emb-verify-dht11.sh tools/emb-verify-max7219.sh \
+             tools/emb-verify-tmp105.sh
 
   host:
     name: host build + run
@@ -463,3 +465,9 @@ jobs:
       # 15 checks.
       - name: MAX7219 display under QEMU (Phase 4)
         run: bash tools/emb-verify-max7219.sh
+
+      # The I2C bus expansion: a real jolt I2C driver reading a real TMP105
+      # temperature sensor over the ESP32's native hardware-I2C controller.
+      # 6 checks.
+      - name: TMP105 I2C sensor under QEMU
+        run: bash tools/emb-verify-tmp105.sh
