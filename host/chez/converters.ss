@@ -281,7 +281,7 @@
     ;; built stands in for the JVM's transient when the reduce answers something
     ;; else.
     ((iface-method coll "reduce" 3)
-     (let* ((fm (make-fun-mat newest-first->pvec empty-pvec))
+     (let* ((fm (make-fun-mat fun-items->pvec empty-pvec #f))
             (step (fun-step fm into-fun-identity jolt-conj!))
             (init (make-fun-pending fm))
             (last init)

@@ -645,21 +645,31 @@
 ;; continuation, so it is gathered first (seq.ss into-gather) and counted
 ;; after, into a transient of the count's own: one made before the fold would be
 ;; the same object to a resumed fold, after persistent! closed it.
-(define (frequencies-gathered coll)
-  (let* ((runs (into-gather coll))
-         (t (jolt-transient-new empty-pmap)))
+;; It is gathered in batches (gather-fold), each counted onto the counts so far,
+;; so it holds no more than the counts and a batch, as the JVM's fold does.
+;; A transient to count onto COUNTS. One over a hash-mode map holds its
+;; persistent root until the first edit, which the count's own ops (enode-inc!)
+;; do not take: they get an editable copy of the top node here instead, whose
+;; entry pairs are fresh and whose children are copied as a count walks down.
+(define (freq-transient counts)
+  (let* ((t (jolt-transient-new counts)) (b (jolt-transient-buf t)))
+    (when (hnode? b) (jolt-transient-buf-set! t (hnode->enode b)))
+    t))
+(define (frequencies-runs-fold counts runs)
+  (let ((t (freq-transient counts)))
     (for-each (lambda (r)
                 (if (seq-run? r)
                     (freq-pvec! t (seq-run-v r) (seq-run-i r) (pvec-cnt (seq-run-v r)))
                     (tmap-freq-inc! t r)))
               runs)
     (jolt-persistent! t)))
+(define (frequencies-gathered coll) (gather-fold coll empty-pmap frequencies-runs-fold))
 (define frequencies-fun-mat
-  (make-fun-mat (lambda (xs)
-                  (let ((t (jolt-transient-new empty-pmap)))
+  (make-fun-mat (lambda (counts xs)
+                  (let ((t (freq-transient counts)))
                     (for-each (lambda (x) (tmap-freq-inc! t x)) (reverse xs))
                     (jolt-persistent! t)))
-                empty-pmap))
+                empty-pmap fun-batch))
 (define (jolt-frequencies coll)
   (if (jolt-nil? coll)
       (fresh-empty-pmap)

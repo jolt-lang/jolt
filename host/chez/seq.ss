@@ -2639,25 +2639,40 @@
 ;; op's return value is the one to use), so code that uses one as the JVM's
 ;; behaves the same, and each resumed branch holds its own.
 ;;
-;; Two states. Pending (n 1): BUF holds what the fold's own step pushed so far,
-;; newest first, and ORD a fun-mat, whose PROC builds the value from that list
-;; and whose PROTO is an empty coll of the value's shape: a push is a cons, so a
-;; fold nobody else touches costs that. Built (n 0): BUF holds a persistent coll
-;; and ORD #f. Any op or read (a conj! included) builds a pending one in place
-;; first (fun-coll!): both states hold the same value, so every holder still sees
-;; what it saw, and from then on the fold steps as the JVM's does, on that coll.
+;; Two states. Pending (N > 0): BUF holds the N-1 things the fold's own step
+;; pushed so far, newest first, and ORD a fun-mat. Its PROC builds the value
+;; from a base coll and that list, and its INIT is the first base, an empty coll
+;; of the value's shape (or into's target): a push is a cons, so a fold nobody
+;; else touches costs that. Built (N 0): BUF holds a persistent coll and ORD #f.
+;; Any op or read (a conj! included) builds a pending one in place first
+;; (fun-coll!): both states hold the same value, so every holder still sees what
+;; it saw, and from then on the fold steps as the JVM's does, on that coll.
 ;; persistent! never closes one, so a resumed branch can finish again.
-(define-record-type fun-mat (fields proc proto) (nongenerative jolt-fun-mat-v1))
+;;
+;; A map or set can come out far smaller than its source (a long lazy seq of few
+;; keys), and the JVM's fold holds no more than the value. So a fun-mat with a
+;; BATCH flushes: once BATCH things are pending, the next push builds the base
+;; so far with PROC, which makes and closes a transient of its own and runs no
+;; user code but the keys' hash and equality, and starts a new list on it. A
+;; pending transient keeps that base in its ACTIVE field (#t while it is INIT),
+;; which is truthy either way, as an active transient's is. The flush makes a
+;; new transient and changes no other, so a resumed branch still holds its own.
+(define fun-batch 4096)
+(define-record-type fun-mat (fields proc init batch) (nongenerative jolt-fun-mat-v2))
 (define (make-fun-transient coll) (make-jolt-transient 'fun coll 0 #t #f))
 (define (make-fun-pending fm) (make-jolt-transient 'fun '() 1 #t fm))
 (define (fun-transient? t) (and (jolt-transient? t) (eq? (jolt-transient-kind t) 'fun)))
-(define (fun-pending? t) (fx=? (jolt-transient-n t) 1))
+(define (fun-pending? t) (fx>? (jolt-transient-n t) 0))
+(define (fun-pending-value t)
+  (let ((fm (jolt-transient-ord t)) (base (jolt-transient-active t)))
+    ((fun-mat-proc fm) (if (eq? base #t) (fun-mat-init fm) base) (jolt-transient-buf t))))
 (define (fun-coll! t)
   (if (fun-pending? t)
-      (let ((c ((fun-mat-proc (jolt-transient-ord t)) (jolt-transient-buf t))))
+      (let ((c (fun-pending-value t)))
         (jolt-transient-buf-set! t c)
         (jolt-transient-ord-set! t #f)
         (jolt-transient-n-set! t 0)
+        (jolt-transient-active-set! t #t)
         c)
       (jolt-transient-buf t)))
 (define (fun-conj t x) (make-fun-transient (jolt-conj1 (fun-coll! t) x)))
@@ -2667,19 +2682,25 @@
 (define (jolt-transient-shape t)
   (let ((k (jolt-transient-kind t)))
     (if (eq? k 'fun)
-        (let ((c (if (fun-pending? t) (fun-mat-proto (jolt-transient-ord t)) (jolt-transient-buf t))))
+        (let ((c (if (fun-pending? t) (fun-mat-init (jolt-transient-ord t)) (jolt-transient-buf t))))
           (cond ((pvec? c) 'vec) ((pset? c) 'set) ((pmap? c) 'map) (else #f)))
         k)))
 ;; The step of a fold onto a fun transient pending on FM: PUSH makes what an
 ;; element adds to the pending list; SLOW is the JVM's step, for once user code
 ;; has touched the accumulator (or swapped in a transient of its own, or
 ;; something that is none, which SLOW's own op refuses as the JVM's does).
+;; (A built one's ORD is #f, so ORD being FM says it is pending on FM.)
 (define (fun-step fm push slow)
-  (lambda (acc x)
-    (if (and (jolt-transient? acc) (eq? (jolt-transient-kind acc) 'fun)
-             (fx=? (jolt-transient-n acc) 1) (eq? (jolt-transient-ord acc) fm))
-        (make-jolt-transient 'fun (cons (push x) (jolt-transient-buf acc)) 1 #t fm)
-        (slow acc x))))
+  (let ((batch (or (fun-mat-batch fm) (greatest-fixnum))))
+    (lambda (acc x)
+      (if (and (jolt-transient? acc) (eq? (jolt-transient-kind acc) 'fun)
+               (eq? (jolt-transient-ord acc) fm))
+          (let ((n (jolt-transient-n acc)))
+            (if (fx>? n batch)
+                (make-jolt-transient 'fun (list (push x)) 2 (fun-pending-value acc) fm)
+                (make-jolt-transient 'fun (cons (push x) (jolt-transient-buf acc)) (fx+ n 1)
+                                     (jolt-transient-active acc) fm)))
+          (slow acc x)))))
 ;; Fold FROM so, and answer persistent! of what the fold answers: the JVM's
 ;; finish, which is its ClassCastException for a Reduced or any other answer a
 ;; source's own reduce gives.
@@ -2708,8 +2729,12 @@
 ;; into's: the value is TO with the pushed elements conj'ed on, and the step for
 ;; a touched accumulator is conj!, as the JVM's rf. persistent! of it is into's
 ;; answer, to's meta included.
-(define (into-fun-mat to) (make-fun-mat (lambda (items) (into-items-build to items)) to))
+(define (into-fun-mat to)
+  (make-fun-mat into-items-build to (and (or (pmap? to) (pset? to)) fun-batch)))
 (define (into-fun-identity x) x)
+;; A vector's PROC: the pushed list as a vector (BASE is the empty INIT; a
+;; vector keeps every element, so its fun-mat never flushes).
+(define (fun-items->pvec base items) (newest-first->pvec items))
 ;; Does X drive its own reduce (IReduceInit, or a CollReduce impl of its own)?
 ;; Then that reduce, user code, is handed the accumulator, and so gets a fun
 ;; transient; any other source's fold is jolt's own, which never shows the
@@ -2754,6 +2779,35 @@
 ;; the fold: its elements oldest first, as a runs list (a seq's runs).
 (define (into-gather from)
   (reverse (if (seq-source? from) (seq-gather-runs (jolt-seq from)) (gather-list from))))
+;; Gather FROM so for a value that can be far smaller than it (a map or a set),
+;; and answer (FOLD base runs): whenever fun-batch elements are pending, FOLD
+;; builds the next BASE from the last and those runs, oldest first, through a
+;; transient it makes and closes, running no user code but the keys' hash and
+;; equality, so the gather holds no more than the value and a batch, as the
+;; JVM's transient fold does. The loop's state is immutable, so a resumed
+;; continuation carries on from the base and runs it captured.
+(define (gather-fold from base fold)
+  (if (seq-source? from)
+      (let loop ((s (jolt-seq from)) (acc '()) (n 0) (base base))
+        (cond ((fx>=? n fun-batch) (loop s '() 0 (fold base (reverse acc))))
+              ((jolt-nil? s) (fold base (reverse acc)))
+              ((and (cseq? s) (cseq-cvec s))
+               (let* ((v (cseq-cvec s)) (i (cseq-ci s))
+                      (acc (cons (make-seq-run v i) acc))
+                      (n (fx+ n (fx- (pvec-cnt v) i)))
+                      (cr (cseq-crest s)))
+                 (if cr (loop (jolt-seq cr) acc n base) (fold base (reverse acc)))))
+              (else (loop (seq-step s) (cons (seq-first s) acc) (fx+ n 1) base))))
+      (let ((g (jolt-reduce (lambda (g x)
+                              (if (fx>=? (gather-n g) fun-batch)
+                                  (make-gather (list x) 1 (fold (gather-base g) (reverse (gather-items g))))
+                                  (make-gather (cons x (gather-items g)) (fx+ (gather-n g) 1) (gather-base g))))
+                            (make-gather '() 0 base) from)))
+        (fold (gather-base g) (reverse (gather-items g))))))
+(define-record-type gather (fields items n base) (nongenerative jolt-gather-v1))
+;; into's FOLD for a map or set: the runs conj'ed onto BASE.
+(define (into-runs-fold base runs)
+  (jolt-persistent! (runs-reduce jolt-conj! (jolt-transient-new base) runs)))
 ;; A source whose fold runs no code but the conj!: a realized collection held
 ;; in place, or a seq over one -- a vector's (a cseqv with no chunk rest after
 ;; it) or one that knows its count (a cseqn: a list, an array's, a string's,
@@ -2799,14 +2853,14 @@
     ;; only an editable collection is built through a transient; anything else
     ;; (PersistentQueue, sorted colls, seqs) folds through conj, like RT's
     ;; instanceof IEditableCollection split. A source that can run user code
-    ;; mid-fold is gathered first (into-gather), or one driving its own reduce
-    ;; folds onto a fun transient.
+    ;; mid-fold is gathered first (into-gather; in batches, gather-fold, for a
+    ;; map or set), or one driving its own reduce folds onto a fun transient.
     ((or (pvec? to) (pmap? to) (pset? to))
      (if (into-inert-source? from)
          (meta-carry to (jolt-persistent! (jolt-reduce jolt-conj! (jolt-transient-new to) from)))
-         (if (self-reducing? from)
-             (fun-fold from (into-fun-mat to) into-fun-identity jolt-conj!)
-             (meta-carry to (jolt-persistent! (runs-reduce jolt-conj! (jolt-transient-new to) (into-gather from)))))))
+         (cond ((self-reducing? from) (fun-fold from (into-fun-mat to) into-fun-identity jolt-conj!))
+               ((pvec? to) (meta-carry to (into-runs-fold to (into-gather from))))
+               (else (meta-carry to (gather-fold from to into-runs-fold))))))
     ;; a sorted coll takes the whole source in one :conj call, which sorts and
     ;; bulk-loads it (host-table.ss "many entries at once") instead of walking
     ;; the tree once per element; the result is the same as conj after conj

@@ -234,7 +234,7 @@
 ;; (conj! v (f o)), once the reduce has touched it; persistent! finishes. Any other source's fold is jolt's own, which
 ;; no user code sees, so it is a bare list (transient-test.ss pins mapv's bytes).
 ;; More collections: (into [] (map f ...)), whose fold is into's.
-(define mapv-fun-mat (make-fun-mat newest-first->pvec empty-pvec))
+(define mapv-fun-mat (make-fun-mat fun-items->pvec empty-pvec #f))
 (define core-mapv
   (case-lambda
     ((f coll)
@@ -277,7 +277,7 @@
                           (tmap-put! t k (newest-first->pvec (group-bucket-items b))))))
                     ks)))
     (jolt-persistent! t)))
-(define group-by-fun-mat (make-fun-mat (lambda (pairs) (group-by-build (reverse pairs))) empty-pmap))
+(define group-by-fun-mat (make-fun-mat (lambda (base pairs) (group-by-build (reverse pairs))) empty-pmap #f))
 (define (core-group-by f coll)
   (if (self-reducing? coll)
       (fun-fold coll group-by-fun-mat (lambda (x) (cons (jolt-invoke1 f x) x))

@@ -1371,6 +1371,17 @@ else
   fails=$((fails + 1))
 fi
 
+# A long lazy source of few keys into a map or set holds no more than the target
+# and a bounded batch, as the JVM's transient fold does.
+irt_out="$($jolt run test/chez/into-retention-test.clj 2>&1)"
+if printf '%s' "$irt_out" | grep -q 'INTO-RETENTION OK'; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: into/set/frequencies retention over a long lazy source"
+  printf '%s\n' "$irt_out" | sed 's/^/    /'
+  fails=$((fails + 1))
+fi
+
 # jsonista.core (compatibility/): a file rather than corpus rows, so the
 # functions it calls have a caller code readers can see.
 jsn_test_out="$($jolt run test/chez/jsonista-test.clj 2>/dev/null)"

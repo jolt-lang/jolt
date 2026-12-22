@@ -3,17 +3,19 @@
 ;; a self-reducing source's reduce, an edn :readers fn) and resumed later sees
 ;; the output as it was at capture time: after the call returned, and from
 ;; further along the same fold. These fold onto an immutable list whenever user
-;; code can run, and build the result once at the end (seq.ss into-acc).
+;; code can run, and build the result after (seq.ss into-gather, gather-fold, or
+;; a fun transient).
 ;; Transducer into is covered by trace-smoke.sh's re-entry builds.
 (ns into-reentry-test (:require [jolt.scheme :as scheme] [clojure.edn :as edn]))
 
 (def capture (scheme/proc "call/cc"))
 (def fails (atom 0))
 
+(defn subs* [s] (if (> (count s) 300) (str (subs s 0 300) "...") s))
 (defn check [label expected actual]
   (when-not (= expected actual)
     (swap! fails inc)
-    (println "into-reentry FAIL:" label "expected" (pr-str expected) "got" (pr-str actual))))
+    (println "into-reentry FAIL:" label "expected" (subs* (pr-str expected)) "got" (subs* (pr-str actual)))))
 
 ;; capture at x=2, resume once after the build has returned
 (defn after-return [build]
@@ -87,5 +89,48 @@
        (into [] (reducible (fn [f t] (f t (instance? clojure.lang.ITransientCollection t))))))
 (check "into (sorted-set) from a reduce gets the coll itself, as on the JVM" #{1 2}
        (into (sorted-set) (reducible (fn [f t] (f (f t 2) 1)))))
+
+;; A map or set target flushes its gathered elements into a persistent coll
+;; every batch (seq.ss fun-batch); a continuation captured before a flush
+;; and resumed after one, or after the call returned, still sees its own state.
+(def big 10000)
+(defn big-mid-fold [build]
+  (let [saved (atom nil) resumed (atom false)]
+    (build (fn [x]
+             (cond (= x 2) (capture (fn [k] (reset! saved k) x))
+                   (and (= x 6000) (compare-and-set! resumed false true)) (@saved 20)
+                   :else x)))))
+(let [want1 (set (range big)) want2 (conj (disj (set (range big)) 2) 20)
+      kv (fn [s] (into {} (map (fn [x] [x x])) s))]
+  ;; mid-fold? is false where the user fn runs inside a lazy seq's realization:
+  ;; escaping out of a chunk's realization and resuming an earlier continuation
+  ;; ends the seq at that chunk (vec and doall too; bead jolt-pjrp), which is
+  ;; the lazy seq's, not this fold's.
+  (doseq [[label build first second mid-fold?]
+          [["into #{} across a flush" #(into #{} (map % (range big))) want1 want2 false]
+           ["into {} across a flush" #(into {} (map (fn [x] [x (% x)]) (range big)))
+            (kv want1) (assoc (kv want1) 2 20) false]
+           ["into #{} xform across a flush" #(into #{} (map %) (range big)) want1 want2 true]
+           ["into {} xform across a flush" #(into {} (map (fn [x] [x (% x)])) (range big))
+            (kv want1) (assoc (kv want1) 2 20) true]
+           ["into #{} eduction across a flush" #(into #{} (eduction (map %) (range big))) want1 want2 true]]]
+    (check (str label ", after return") [first second]
+           (try (after-return build) (catch Throwable e [:threw (ex-message e)])))
+    (when mid-fold?
+      (check (str label ", mid-fold") second
+             (try (big-mid-fold build) (catch Throwable e [:threw (ex-message e)]))))))
+
+;; frequencies counts each batch onto the counts so far, a hash map past 8 keys:
+;; a resumed fold counts again from the counts it captured, and the first
+;; answer is left as it was.
+(let [want (frequencies (map #(mod % 20) (range big)))]
+  (check "frequencies across a flush, after return"
+         [want (assoc want 2 (dec (want 2)) 0 (inc (want 0)))]
+         (try (after-return #(frequencies (map (fn [x] (mod (% x) 20)) (range big))))
+              (catch Throwable e [:threw (ex-message e)])))
+  (check "frequencies eduction across a flush, mid-fold"
+         (assoc want 2 (dec (want 2)) 0 (inc (want 0)))
+         (try (big-mid-fold #(frequencies (eduction (map (fn [x] (mod (% x) 20))) (range big))))
+              (catch Throwable e [:threw (ex-message e)]))))
 
 (when (zero? @fails) (println "INTO-REENTRY OK"))
