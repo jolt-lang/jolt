@@ -1,0 +1,59 @@
+;; jolt-emb Phase 4 rung: MAX7219 8x8 LED matrix display driver.
+;;
+;; The MAX7219 is an SPI-led display driver: after an init sequence (decode
+;; mode, scan limit, intensity, display-on) the host writes one bit pattern
+;; per row to row registers 1..8, and the driver scans them out to the matrix.
+;; QEMU models neither SPI nor the MAX7219, so the display is a HAL mock
+;; (strategy 2): `max7219-row` is the frame buffer as a pure function (on
+;; silicon its body becomes SPI writes to the row registers). The driver logic
+;; under test is real: it extracts each pixel with bitwise ops and renders the
+;; frame, then counts the lit pixels.
+;;
+;; The frame is a smiley face. Bit 7 of a row mask is the leftmost pixel.
+(ns max7219)
+
+;; Frame buffer: the 8 row bit patterns (bit 7 = leftmost pixel).
+;; 0x00, 0x3C, 0x42, 0xA5, 0x81, 0xA5, 0x42, 0x3C.
+(defn max7219-row [k]
+  (if (= k 0) 0
+    (if (= k 1) 60
+      (if (= k 2) 66
+        (if (= k 3) 165
+          (if (= k 4) 129
+            (if (= k 5) 165
+              (if (= k 6) 66
+                (if (= k 7) 60 0)))))))))
+
+;; One pixel: 1 when the bit for this column is set (bit 7-col of the row).
+(defn pixel [row col]
+  (bit-and (bit-shift-right row (- 7 col)) 1))
+
+;; The ASCII character for one pixel.
+(defn col-char [row col]
+  (if (= (pixel row col) 1) "#" "."))
+
+;; Build one row's 8-character ASCII line by right-recursive concatenation
+;; (jolt has no mutable accumulator).
+(defn line [row col]
+  (if (= col 8) "" (str (col-char row col) (line row (+ col 1)))))
+
+;; Count the set bits of a row mask (pixels lit in that row).
+(defn popcount [row acc]
+  (if (= row 0) acc (popcount (bit-shift-right row 1) (+ acc (bit-and row 1)))))
+
+(do
+  ;; The MAX7219 init sequence (conceptual — on silicon these are SPI writes).
+  (println "max7219: init decode-mode=0 scan-limit=7 intensity=4 display-on")
+  ;; Write each row to the display and render the resulting frame.
+  (loop* [k 0]
+    (if (< k 8)
+      (do
+        (println (str "row " k " |" (line (max7219-row k) 0) "|"))
+        (recur (+ k 1)))
+      0))
+  ;; Report the total lit pixels across the frame.
+  (loop* [k 0 total 0]
+    (if (< k 8)
+      (recur (+ k 1) (+ total (popcount (max7219-row k) 0)))
+      (println (str "max7219: pixels-lit=" total))))
+  (println "max7219 done"))
