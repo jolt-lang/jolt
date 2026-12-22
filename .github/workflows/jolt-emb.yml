@@ -81,7 +81,7 @@ jobs:
 
       - name: Shell syntax
         run: bash -n bin/jolt-emb tools/emb-verify-esp32.sh tools/emb-verify-arm.sh \
-             tools/emb-verify-repl.sh tools/emb-verify-blink.sh
+             tools/emb-verify-repl.sh tools/emb-verify-blink.sh tools/emb-verify-button.sh
 
   host:
     name: host build + run
@@ -375,3 +375,9 @@ jobs:
       # 9 checks incl. the windowed scan and a 10s soak.
       - name: GPIO blink under QEMU (Phase 1)
         run: bash tools/emb-verify-blink.sh
+
+      # Phase 1: the button rung — debounce state machine over a scripted
+      # chatter pattern (QEMU has no GPIO input-injection seam; the LED
+      # toggle rides the real GPIO model). 10 checks.
+      - name: Button debounce under QEMU (Phase 1)
+        run: bash tools/emb-verify-button.sh
