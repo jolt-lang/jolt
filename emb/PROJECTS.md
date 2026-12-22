@@ -15,7 +15,7 @@ substitute behind a HAL seam, **missing** = needs a QEMU device model.
 | Phase 0 — call0 platform gate | esp32 | UART0 (tx) | native | **PASS** (below) |
 | Phase 1 — blink / button / PWM fade | esp32 | GPIO, LEDC timer | native (GPIO modeled, **with the repo's offsets patch** — see below) | blink **PASS**; button **PASS** (debounce, HAL-mock seam); PWM pending |
 | Phase 2 — UART echo + REPL | esp32 | UART0 rx+tx | native | **PASS** (below) |
-| Phase 3 — web server / temp logger / DMA scope | esp32 | ETH (open_eth native), SPI flash, RTC | native — probe done (below) | temp logger **PASS** (mock sensor + TIMG0 timestamps); web server / DMA scope pending |
+| Phase 3 — web server / temp logger / DMA scope | esp32 | ETH (open_eth native), SPI flash, RTC | native — probe done (below) | temp logger **PASS**; DMA scope **PASS** (mock ADC + TIMG0 timestamps); web server blocked (open_eth fault, below) |
 | Phase 4 — DHT11 / HC-SR04 / MAX7219 / camera / AI | esp32 | I²C sensors, GPIO timing | missing → HAL mock or QEMU device | pending |
 | Phase 5 — logic analyzer / balancing car | esp32 | DMA, timers, mock IMU | partial + host harness | pending |
 
@@ -176,6 +176,26 @@ temp-logger and DMA-scope rungs do not depend on it.
 Gate: `bash tools/emb-verify-templog.sh` — 10 checks (windowed scan, exact
 sensor curve, 8 sample lines, strictly increasing + non-zero timestamps,
 clean finish, 10s soak).
+
+### DMA scope rung (PASS, on jolt-emb)
+
+`emb/demo/scope.jolt` — a sampled waveform capture, the second Phase 3 rung:
+
+- **Timestamps**: TIMG0 timer0, same T0UPDATE-latch pattern as the temp
+  logger — genuine peripheral counts, strictly increasing across 16 samples.
+- **Waveform**: QEMU models neither DMA nor an ADC, so the sample source is a
+  HAL mock (strategy 2). `sample-read` returns a deterministic triangle
+  (0,24,...,168,168,...,24,0 in ADC counts); on silicon its body becomes a DMA
+  burst from the ADC, the capture pipeline around it is identical.
+- **Capture pipeline**: one accumulator loop computes sum/min/max in the same
+  pass it prints each sample, then the summary line reports
+  `n=16 sum=1344 min=0 max=168 mean=84` — the arithmetic the rung exists to
+  prove. (No user-fn call inside `let*` binding inits — the front-end gap —
+  so the pure `sample-read` is recomputed in each accumulator.)
+
+Gate: `bash tools/emb-verify-scope.sh` — 11 checks (windowed scan, exact
+triangle waveform, 16 sample lines, strictly increasing + non-zero timestamps,
+summary stats, clean finish, 10s soak).
 
 ## Conventions for every rung
 
