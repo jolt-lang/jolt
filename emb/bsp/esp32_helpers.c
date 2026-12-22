@@ -43,39 +43,38 @@ uint64_t __muldi3(uint64_t a, uint64_t b) { return a * b; }
 /* 64-bit shifts (gcc calls __ashldi3 / __lshrdi3). Implement via 32-bit halves:
    using `<<`/`>>` on a uint64_t compiles to a call back to these very helpers
    (infinite recursion), so shift the 32-bit halves explicitly. */
+/* 64-bit shifts (gcc calls __ashldi3 / __lshrdi3). Implement via 32-bit halves.
+   hi/lo are split and the result reassembled through a union so NO 64-bit shift
+   is used anywhere here — a `<<`/`>>` on a uint64_t compiles to a call back to
+   these very helpers (infinite recursion), and assembling with
+   `(uint64_t)hi << 32` would call __ashldi3(x,32) and hit the very bug being
+   fixed. Little-endian: w[0] = low word, w[1] = high word. */
+typedef union { uint64_t u; uint32_t w[2]; } je_u64w;
+
 uint64_t __ashldi3(uint64_t a, int n) {
-  uint32_t hi = (uint32_t)(a >> 32);
-  uint32_t lo = (uint32_t)a;
   if (n <= 0) return n == 0 ? a : 0;
   if (n >= 64) return 0;
-  if (n == 32) { uint64_t r = lo; return r; }
-  if (n < 32) {
-    uint32_t nhi = (hi << n) | (lo >> (32 - n));
-    uint32_t nlo = (lo << n);
-    return ((uint64_t)nhi << 32) | nlo;
-  }
-  /* n > 32 */
-  int m = n - 32;
-  uint32_t nhi = (m == 0) ? lo : (lo << m);
-  uint32_t nlo = 0;
-  return ((uint64_t)nhi << 32) | nlo;
+  je_u64w au; au.u = a;
+  uint32_t lo = au.w[0], hi = au.w[1];
+  uint32_t rhi, rlo;
+  if (n < 32)      { rhi = (hi << n) | (lo >> (32 - n)); rlo = lo << n; }
+  else if (n == 32){ rhi = lo; rlo = 0; }
+  else             { rhi = lo << (n - 32); rlo = 0; }
+  je_u64w ru; ru.w[0] = rlo; ru.w[1] = rhi;
+  return ru.u;
 }
 
 uint64_t __lshrdi3(uint64_t a, int n) {
-  uint32_t hi = (uint32_t)(a >> 32);
-  uint32_t lo = (uint32_t)a;
   if (n <= 0) return n == 0 ? a : 0;
   if (n >= 64) return 0;
-  if (n == 32) { return lo; }
-  if (n < 32) {
-    uint32_t nhi = (hi >> n);
-    uint32_t nlo = (lo >> n) | (hi << (32 - n));
-    return ((uint64_t)nhi << 32) | nlo;
-  }
-  int m = n - 32;
-  uint32_t nhi = 0;
-  uint32_t nlo = (m == 0) ? hi : (hi >> m);
-  return ((uint64_t)nhi << 32) | nlo;
+  je_u64w au; au.u = a;
+  uint32_t lo = au.w[0], hi = au.w[1];
+  uint32_t rhi, rlo;
+  if (n < 32)      { rhi = hi >> n; rlo = (lo >> n) | (hi << (32 - n)); }
+  else if (n == 32){ rhi = 0; rlo = hi; }
+  else             { rhi = 0; rlo = hi >> (n - 32); }
+  je_u64w ru; ru.w[0] = rlo; ru.w[1] = rhi;
+  return ru.u;
 }
 
 double __divdf3(double a, double b) { return a / b; }

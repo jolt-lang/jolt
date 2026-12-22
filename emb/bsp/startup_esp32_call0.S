@@ -38,13 +38,14 @@ je_esp32_reset:
     or a2, a2, a3
     movi.n a3, 0x00
     s32i a3, a2, 0
-    /* stack pointer = 0x400b0000 (inside IRAM 0x40080000..0x400c0000).
+    /* stack pointer = __stack = top of the ram region. For the jolt-emb esp32
+       layout that is 0x40000000 (__ram 0x3ffae000 + __ram_size 0x52000), which
+       is exactly the end of picolibc's .stack (0x3ffff000..0x40000000, 4 KB).
+       The old value 0x400b0000 sat inside the code region (.text/.rodata are
+       linked at 0x40080000..), so the stack grew down into instructions.
        call0: SP is just a1, set with mov (movsp traps on this QEMU model). */
-    movi.n a2, 0xb0
-    slli a2, a2, 12
-    movi.n a3, 64
-    slli a3, a3, 24
-    or a2, a2, a3
+    movi.n a2, 64
+    slli a2, a2, 24
     mov a1, a2
     call0 main
 1:  j 1b

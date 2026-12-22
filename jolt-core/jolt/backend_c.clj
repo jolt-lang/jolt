@@ -270,8 +270,14 @@
     (cond
       (= op :const) (leaf st (const-expr (:val node)) target)
       (= op :local) (let [s (get (:locals ctx) (:name node))]
-                      (when-not s (throw (ex-info (str "jolt.backend-c: unbound local " (:name node)) {:op op})))
-                      (leaf st s target))
+                      (if s
+                        (leaf st s target)
+                        ;; not a lexical local: the analyzer marks a named fn's
+                        ;; recursive self-reference (and global def refs) as
+                        ;; :local — resolve to the registered global.
+                        (if-let [g (get-in @st [:defs (:name node)])]
+                          (leaf st g target)
+                          (throw (ex-info (str "jolt.backend-c: unbound local " (:name node)) {:op op})))))
       (= op :var) (leaf st (reg-global st (:ns node) (:name node)) target)
       (= op :if) (let [[dc rt] (decl-target st target)
                        [tc tt] (emit-expr st (:test node) ctx nil)
@@ -338,6 +344,7 @@
 (defn- emit-top [st node ctx]
   (if (= :def (:op node))
     (let [g (reg-global st (:ns node) (:name node))]
+      (swap! st update :defs assoc (:name node) g)
       (if-let [init (:init node)] (first (emit-expr st init ctx g)) ""))
     (first (emit-expr st node ctx nil))))
 
