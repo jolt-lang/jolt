@@ -24,6 +24,9 @@
 #             * templog.jolt logs a mock sensor with real TIMG0 timer0
 #               timestamps — strictly increasing, latched via T0UPDATE
 #               (Phase 3, 10 checks)
+#             * scope.jolt captures a mock ADC triangle with real TIMG0
+#               timestamps and asserts the exact waveform + summary stats
+#               (Phase 3, 11 checks)
 #
 # Pinned provenance: xtensa-esp-elf crosstool-NG esp-16.2.0_20261109 (GCC
 # 16.2.0), GCC 16.2.0 soft-fp sources (matching the toolchain's GCC), picolibc
@@ -48,6 +51,7 @@ on:
       - 'tools/emb-verify-button.sh'
       - 'tools/emb-verify-pwm.sh'
       - 'tools/emb-verify-templog.sh'
+      - 'tools/emb-verify-scope.sh'
       - '.github/workflows/jolt-emb.yml'
   workflow_dispatch: {}
 
@@ -92,7 +96,8 @@ jobs:
       - name: Shell syntax
         run: bash -n bin/jolt-emb tools/emb-verify-esp32.sh tools/emb-verify-arm.sh \
              tools/emb-verify-repl.sh tools/emb-verify-blink.sh tools/emb-verify-button.sh \
-             tools/emb-verify-pwm.sh tools/emb-verify-templog.sh
+             tools/emb-verify-pwm.sh tools/emb-verify-templog.sh \
+             tools/emb-verify-scope.sh
 
   host:
     name: host build + run
@@ -404,3 +409,9 @@ jobs:
       # 10 checks incl. monotonic-timestamp assertion.
       - name: Temp logger under QEMU (Phase 3)
         run: bash tools/emb-verify-templog.sh
+
+      # Phase 3: the DMA scope — mock ADC triangle (HAL seam; QEMU models
+      # neither DMA nor ADC) captured with real TIMG0 timer0 timestamps.
+      # 11 checks incl. exact waveform + summary stats.
+      - name: DMA scope under QEMU (Phase 3)
+        run: bash tools/emb-verify-scope.sh
