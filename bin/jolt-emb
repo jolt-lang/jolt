@@ -63,8 +63,9 @@ emit_c() {
 }
 
 build_host() {
-  local c="$1" elf="$2"
+  local elf="$1" c="$2"
   need cc
+  [ -n "$c" ] || c="$RT/jolt_repl.c"   # no app source: build the REPL image
   cc -std=c11 -O2 -I"$RT" "$c" "$RT/jolt_emb.c" "$BSP/bsp_host.c" -o "$elf"
   echo "built $elf (host)"
 }
@@ -116,10 +117,11 @@ build_softfp() {
 }
 
 build_esp32() {
-  local c="$1" elf="$2"
+  local elf="$1" c="$2"
   local gcc="$XTENSA_DIR/bin/xtensa-esp32-elf-gcc"
   [ -x "$gcc" ] || die "xtensa-esp32-elf-gcc not found at $gcc (set XTENSA_DIR)"
   [ -f "$PICOLIBC/libc.a" ] || die "call0 picolibc not found at $PICOLIBC/libc.a (set JOLT_EMB_picolibc; see header)"
+  [ -n "$c" ] || c="$RT/jolt_repl.c"   # no app source: build the REPL image
   # call0 soft-float from GCC's portable soft-fp sources (preempts the windowed
   # libgcc versions, which would fault under call0).
   SOFTFP_OBJS=()
@@ -152,14 +154,16 @@ build_baremetal() {
 cmd="${1:-}"; target="${2:-}"; source="${3:-}"; OUT="${4:-$ROOT/emb/build}"
 case "$cmd" in
   build)
-    [ -n "$target" ] && [ -n "$source" ] || die "usage: jolt-emb build <target> <source.jolt> [out-dir]"
+    [ -n "$target" ] && { case "$target" in host-repl|esp32-repl) ;; *) [ -n "$source" ] || die "usage: jolt-emb build <target> <source.jolt> [out-dir]" ;; esac; }
     mkdir -p "$OUT"
     case "$target" in
-      host)      emit_c host "$source" "$OUT/prog.c";       build_host     "$OUT/prog.c" "$OUT/prog.elf" ;;
+      host)      emit_c host "$source" "$OUT/prog.c";       build_host     "$OUT/prog.elf" "$OUT/prog.c" ;;
       arduino)   emit_c baremetal "$source" "$OUT/prog.c"; build_arduino  "$OUT/prog.c" "$OUT/prog.elf" "$OUT/prog.hex" ;;
-      esp32)     emit_c baremetal "$source" "$OUT/prog.c"; build_esp32    "$OUT/prog.c" "$OUT/prog.elf" ;;
+      esp32)     emit_c baremetal "$source" "$OUT/prog.c"; build_esp32    "$OUT/prog.elf" "$OUT/prog.c" ;;
       baremetal) emit_c baremetal "$source" "$OUT/prog.c"; build_baremetal "$OUT/prog.c" "$OUT/prog.elf" ;;
-      *) die "unknown target: $target (host|arduino|esp32|baremetal)" ;;
+      host-repl) build_host     "$OUT/repl.elf" "" ;;
+      esp32-repl) build_esp32   "$OUT/repl.elf" "" ;;
+      *) die "unknown target: $target (host|arduino|esp32|baremetal|host-repl|esp32-repl)" ;;
     esac
     ;;
   *) die "usage: jolt-emb build <target> <source.jolt> [out-dir]" ;;

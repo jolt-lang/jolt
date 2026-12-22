@@ -54,6 +54,7 @@ struct je_obj {
    and an infinite loop) that a BSP may override. */
 void je_boot(void);                       /* BSP: target init */
 void je_out_putc(int c);                  /* BSP: one char to the console */
+int je_in_getc(bool block);               /* BSP: one console input char, or -1 (none/EOF) */
 void *je_alloc(size_t n);                 /* weak: malloc; BSP may override */
 JE_NORETURN void je_halt(void);           /* weak: loop; host overrides to exit */
 void je_fail(const char *msg);            /* render + je_halt (noreturn) */

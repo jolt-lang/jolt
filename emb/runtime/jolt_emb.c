@@ -38,6 +38,10 @@ __attribute__((weak)) void *je_alloc(size_t n) {
 
 __attribute__((weak)) JE_NORETURN void je_halt(void) { for (;;) { } }
 
+/* Targets without an input device (AVR, baremetal) report "no input"; the
+   BSPs with a console (esp32 UART0, host stdin) override this. */
+__attribute__((weak)) int je_in_getc(bool block) { (void)block; return -1; }
+
 JE_NORETURN void je_fail(const char *msg) {
   static const char pre[] = "jolt-emb: ";
   for (const char *s = pre; *s; s++) je_out_putc((unsigned char)*s);

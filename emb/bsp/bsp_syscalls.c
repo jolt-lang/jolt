@@ -15,6 +15,7 @@
    is provided here and takes precedence over the libc one. */
 #include <stdint.h>
 #include <stddef.h>
+#include <stdbool.h>
 #include <string.h>
 
 /* ---- static bump heap ---- */
@@ -22,7 +23,7 @@
 #define JE_HEAP_SIZE (64 * 1024)
 #endif
 
-static char je_heap[JE_HEAP_SIZE];
+static char je_heap[JE_HEAP_SIZE] __attribute__((aligned(8)));
 static char *je_heap_ptr;   /* .bss: NULL until je_heap_init */
 
 static void je_heap_init(void) { if (!je_heap_ptr) je_heap_ptr = je_heap; }
@@ -38,10 +39,11 @@ void *_sbrk(ptrdiff_t incr) {
 void *sbrk(ptrdiff_t incr) { return _sbrk(incr); }
 
 /* ---- minimal first-fit allocator over the bump heap ----
-   Each block: [8-byte header: size (with low bit = allocated)][payload].
-   Freed blocks are coalesced with the next if it is free. Single-threaded
-   (M1 has no threads), so no locking. */
-typedef struct je_blk { size_t size; struct je_blk *next; int free; } je_blk;
+   Each block: [16-byte header: payload size (8-multiple, 0 = free)][payload].
+   The pad keeps every payload 8-aligned (je_obj/je_val carry int64/double
+   fields). Freed blocks are coalesced with an adjacent free block.
+   Single-threaded (M1 has no threads), so no locking. */
+typedef struct je_blk { size_t size; struct je_blk *next; int free; int pad; } je_blk;
 
 static je_blk *je_blocks;   /* head of block list, .bss NULL */
 
@@ -53,18 +55,32 @@ static je_blk *je_find_free(size_t need) {
   return NULL;
 }
 
+static void je_unlink(je_blk *b) {
+  je_blk **pp = &je_blocks;
+  while (*pp && *pp != b) pp = &(*pp)->next;
+  if (*pp) *pp = b->next;
+}
+
 static void je_coalesce(je_blk *b) {
-  /* merge with the following block if it is free */
-  for (je_blk *cur = je_blocks; cur; cur = cur->next)
-    if ((char *)cur + sizeof(je_blk) + cur->size == (char *)b && cur->free) {
-      cur->size += sizeof(je_blk) + b->size;
-      b = cur;
-      break;
-    }
-  /* merge with the next block in memory order */
+  /* b must leave the free list before merging: an absorbed block that stays
+     listed would later be handed out, overlapping a live block. */
+  je_unlink(b);
+  bool merged = true;
+  while (merged) {                     /* absorb the physically-previous free block, repeatedly */
+    merged = false;
+    for (je_blk *cur = je_blocks; cur; cur = cur->next)
+      if ((char *)cur + sizeof(je_blk) + cur->size == (char *)b) {
+        cur->size += sizeof(je_blk) + b->size;
+        b = cur;
+        merged = true;
+        break;
+      }
+  }
+  /* merge with the physically-following block if it is free */
   je_blk *nxt = (je_blk *)((char *)b + sizeof(je_blk) + b->size);
-  if ((char *)nxt < je_heap + JE_HEAP_SIZE && nxt->free) {
+  if ((char *)nxt + sizeof(je_blk) <= je_heap + JE_HEAP_SIZE && nxt->free) {
     b->size += sizeof(je_blk) + nxt->size;
+    je_unlink(nxt);
   }
 }
 
@@ -77,7 +93,7 @@ void *malloc(size_t n) {
     /* split if the free block is much larger */
     if (b->size >= need + sizeof(je_blk) + 16) {
       je_blk *rest = (je_blk *)((char *)b + sizeof(je_blk) + need);
-      rest->size = b->size - need;
+      rest->size = b->size - need - sizeof(je_blk);
       rest->free = 1;
       rest->next = b->next;
       b->size = need;
