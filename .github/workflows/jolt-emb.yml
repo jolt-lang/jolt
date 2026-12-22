@@ -13,6 +13,10 @@
 #               load-bearing soft-float parity check
 #             * the esp32_checks.ld SP link-time assert is non-vacuous: a wrong
 #               __ram_size fails the link with the assert's message.
+#             * the UART REPL answers a scripted session over UART0 stdin
+#               (Phase 2, 19 checks)
+#             * blink.jolt blinks GPIO2 under QEMU's GPIO model — the IN
+#               readback is the pin state (Phase 1, 9 checks incl. a 10s soak)
 #
 # Pinned provenance: xtensa-esp-elf crosstool-NG esp-16.2.0_20261109 (GCC
 # 16.2.0), GCC 16.2.0 soft-fp sources (matching the toolchain's GCC), picolibc
@@ -33,6 +37,7 @@ on:
       - 'tools/emb-verify-esp32.sh'
       - 'tools/emb-verify-arm.sh'
       - 'tools/emb-verify-repl.sh'
+      - 'tools/emb-verify-blink.sh'
       - '.github/workflows/jolt-emb.yml'
   workflow_dispatch: {}
 
@@ -75,7 +80,8 @@ jobs:
         run: make kondocheck
 
       - name: Shell syntax
-        run: bash -n bin/jolt-emb tools/emb-verify-esp32.sh tools/emb-verify-arm.sh
+        run: bash -n bin/jolt-emb tools/emb-verify-esp32.sh tools/emb-verify-arm.sh \
+             tools/emb-verify-repl.sh tools/emb-verify-blink.sh
 
   host:
     name: host build + run
@@ -263,18 +269,23 @@ jobs:
           ninja -C ~/picolibc-build
           ninja -C ~/picolibc-build install
 
+      # The cache key carries the repo's GPIO-offsets patch: the fork leaves
+      # the plain-esp32 GPIO OUT/ENABLE/IN offsets unset (registers inert),
+      # and Phase 1 needs a real device to drive.
       - name: Cache espressif QEMU build
         id: cache-qemu
         uses: actions/cache@v5
         with:
           path: ~/qemu-src/build
-          key: jolt-emb-qemu-$QEMU_SHA
+          key: jolt-emb-qemu-$QEMU_SHA-gpio-offsets-v1
 
       - name: Build espressif QEMU (xtensa-softmmu)
         if: steps.cache-qemu.outputs.cache-hit != 'true'
         run: |
           git clone https://github.com/espressif/qemu ~/qemu-src
           git -C ~/qemu-src checkout "$QEMU_SHA"
+          git -C ~/qemu-src apply \
+            "$GITHUB_WORKSPACE/emb/patches/qemu-esp32-gpio-offsets.patch"
           cd ~/qemu-src
           ./configure --target-list=xtensa-softmmu --disable-werror \
             --disable-guest-agent --disable-docs --disable-slirp --enable-gcrypt
@@ -357,3 +368,10 @@ jobs:
       # (19 checks incl. host leg and the windowed scan).
       - name: UART REPL under QEMU (Phase 2)
         run: bash tools/emb-verify-repl.sh
+
+      # Phase 1: the GPIO rung — a real jolt blink program (def/loop/recur +
+      # mmio-read/mmio-write) under QEMU's GPIO model; output-enabled pins
+      # loop back into IN reads, so the serial output IS the pin state.
+      # 9 checks incl. the windowed scan and a 10s soak.
+      - name: GPIO blink under QEMU (Phase 1)
+        run: bash tools/emb-verify-blink.sh

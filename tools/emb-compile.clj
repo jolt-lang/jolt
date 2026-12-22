@@ -41,6 +41,12 @@
         forms (source->ir src ns-box)
         ns-name (or @ns-box "user")
         ctx (host/ctx-for-ns ns-name)]
+    ;; Target primitives the embedded backend lowers inline (jolt.backend-c's
+    ;; prims table): declared in the compile ns so the analyzer resolves them
+    ;; as vars. They are not jolt.core — memory-mapped I/O is a target
+    ;; concept, so they must not leak into the JVM language.
+    (doseq [nm ["mmio-read" "mmio-write"]]
+      (host/host-intern! ctx ns-name nm))
     (mapv #(analyzer/analyze ctx %) forms)))
 
 (let [src-path (or (System/getenv "JOLT_EMB_SRC") "/home/jm/projects/jolt/jolt-lang/emb/demo/hello.jolt")

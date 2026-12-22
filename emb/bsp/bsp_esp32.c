@@ -20,10 +20,10 @@
 #define JE_UART_RXFIFO_CNT_SHIFT 0
 #define JE_UART_TXFIFO_CNT_SHIFT 16
 
-static inline void je_mmio_write(uintptr_t addr, uint32_t v) {
+static inline void bsp_mmio_write(uintptr_t addr, uint32_t v) {
   *(volatile uint32_t *)addr = v;
 }
-static inline uint32_t je_mmio_read(uintptr_t addr) {
+static inline uint32_t bsp_mmio_read(uintptr_t addr) {
   return *(volatile uint32_t *)addr;
 }
 
@@ -37,10 +37,10 @@ void je_boot(void) {
 void je_out_putc(int c) {
   uintptr_t base = JE_UART_BASE;
   /* wait until the TX FIFO has room (TXFIFO_CNT < FIFO size, 128 bytes) */
-  while (((je_mmio_read(base + JE_UART_STATUS) >> JE_UART_TXFIFO_CNT_SHIFT) & 0xff) >= 127) {
+  while (((bsp_mmio_read(base + JE_UART_STATUS) >> JE_UART_TXFIFO_CNT_SHIFT) & 0xff) >= 127) {
     /* spin */
   }
-  je_mmio_write(base + JE_UART_FIFO, (uint32_t)c);
+  bsp_mmio_write(base + JE_UART_FIFO, (uint32_t)c);
 }
 
 /* UART0 RX (Phase 2): read STATUS.RXFIFO_CNT (bits 0..7 in Espressif's QEMU
@@ -51,9 +51,9 @@ void je_out_putc(int c) {
 int je_in_getc(bool block) {
   uintptr_t base = JE_UART_BASE;
   for (;;) {
-    uint32_t st = je_mmio_read(base + JE_UART_STATUS);
+    uint32_t st = bsp_mmio_read(base + JE_UART_STATUS);
     if (((st >> JE_UART_RXFIFO_CNT_SHIFT) & 0xff) > 0)
-      return (int)(je_mmio_read(base + JE_UART_FIFO) & 0xff);
+      return (int)(bsp_mmio_read(base + JE_UART_FIFO) & 0xff);
     if (!block) return -1;
     /* else poll */
   }

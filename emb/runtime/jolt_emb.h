@@ -116,6 +116,13 @@ je_val je_not(je_val a);
 je_val je_to_double(je_val v);
 je_val je_to_long(je_val v);
 
+/* ---- memory-mapped I/O (target drivers written in jolt; see emb/PROJECTS.md) ----
+   Raw 32-bit register access: je_mmio_read returns the register as a long,
+   je_mmio_write stores one and yields nil. On esp32 these reach the GPIO,
+   UART, timer and peripheral registers. */
+je_val je_mmio_read(je_val addr);
+je_val je_mmio_write(je_val addr, je_val val);
+
 /* ---- text ---- */
 je_val je_str(je_val v);              /* render any value to a string */
 void je_print(je_val v, bool quote_strings, bool newline);

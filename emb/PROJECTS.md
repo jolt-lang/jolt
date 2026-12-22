@@ -41,6 +41,36 @@ Reproduce:
     xtensa-esp32-elf-objdump -d /tmp/p0/prog.elf | grep -cE '\b(entry|retw)\b'   # 0
     timeout 8 qemu-system-xtensa -M esp32 -nographic -bios none -kernel /tmp/p0/prog.elf -d int 2>&1 | grep -c 'do_interrupt\|ill'  # 0
 
+## Phase 1 — GPIO rung, blink (PASS, on jolt-emb)
+
+`emb/demo/blink.jolt` is a real jolt program — `def`, `loop`/`recur`, `if`,
+`str`, `println`, plus the new `mmio-read`/`mmio-write` primitives — that
+enables GPIO2 as output and blinks it 10 times, printing the IN readback each
+half-cycle. Under QEMU's GPIO model, output-enabled pins loop back into IN
+reads, so `on N in=4` / `off N in=0` in the serial output *is* the pin state
+the firmware wrote: the host script verifies the blink without any QEMU
+instrumentation.
+
+Platform gap found and fixed on the way: the espressif QEMU fork never sets
+`out_off`/`enable_off`/`in_off` on the plain-esp32 GPIO device, so the GPIO
+registers are inert (verified by raw-MMIO probe before the patch: writes
+ignored, reads 0). `emb/patches/qemu-esp32-gpio-offsets.patch` sets the
+esp-idf map (OUT=0x04, OUT_W1TS=0x08, OUT_W1TC=0x0C, ENABLE=0x20/24/28,
+IN=0x3C; esp32/s2/s3/c3 share it, the c5/c61/h4/p4 subclasses set their own).
+CI applies the patch after the QEMU checkout; the cache key carries it.
+
+Seam added for it:
+- `je_mmio_read`/`je_mmio_write` in emb/runtime (raw 32-bit volatile access,
+  `je_as_long`-validated); `mmio-read`/`mmio-write` in jolt.backend-c's prims.
+- `tools/emb-compile.clj` declares them in the compile ns — they are target
+  primitives, not jolt.core, so they do not leak into the JVM language.
+
+Gate: `bash tools/emb-verify-blink.sh` — 9 checks (windowed scan, blink
+pattern + strict alternation from IN readback, clean finish, 10s soak alive at
+timeout). Remaining Phase 1 variants: button debounce (QEMU has no input
+injection seam — HAL mock behind a `button-pressed?` seam, strategy 2, with
+the LED toggle still on the real GPIO model) and PWM fade (LEDC is native).
+
 ## Phase 3 device-availability probe (2026-11-22, espressif/qemu @ 093b0c34)
 
 `qemu-system-xtensa -M esp32` machine source (`hw/xtensa/esp32.c`) +
@@ -49,7 +79,7 @@ Reproduce:
 | Peripheral | Status | Evidence |
 |---|---|---|
 | UART0/1/2 | native | `TYPE_ESP32_UART` children, `-serial` works |
-| GPIO | native | `TYPE_ESP32_GPIO` + iomux (`hw/gpio/esp32_gpio.c`) |
+| GPIO | native **with patch** | `TYPE_ESP32_GPIO` + iomux (`hw/gpio/esp32_gpio.c`) — but the fork never sets `out_off`/`enable_off`/`in_off` on plain esp32 (registers inert, verified by probe: reads 0, writes ignored); `emb/patches/qemu-esp32-gpio-offsets.patch` sets the esp-idf map (esp32/s2/s3/c3 share it) |
 | LEDC (PWM) | native | `TYPE_ESP32_LEDC` (`hw/misc/esp32_ledc.c`) |
 | TIMG/FRC timers | native | `TYPE_ESP32_TIMG`, `TYPE_ESP32_FRC_TIMER` |
 | SPI (controllers) | native | `TYPE_ESP32_SPI` children |
