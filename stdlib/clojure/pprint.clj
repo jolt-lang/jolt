@@ -237,12 +237,12 @@ exactly equivalent to (pprint *1)."
 ;; one. A string or char goes through -write as it is; an int is a char code, of
 ;; which write(int) takes the low 16 bits; a char array, or part of one or of a
 ;; string, becomes a string first. Anything else is refused, as the proxy does.
-(def ^:private char-array-class (Class/forName "[C"))
-
+;; The array is told by core fns: this ns is in the seed Gambit boots, which has
+;; no Class/forName or String/valueOf.
 (defn- writer-string [x]
   (cond
     (string? x) x
-    (instance? char-array-class x) (String/valueOf ^chars x)
+    (and (some? x) (not (coll? x)) (seqable? x) (every? char? x)) (apply str x)
     :else (throw (IllegalArgumentException. (str "No matching clause: " (class x))))))
 
 (defn- writer-write
