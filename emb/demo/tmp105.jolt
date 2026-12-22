@@ -1,0 +1,73 @@
+;; jolt-emb: I2C temperature sensor over the ESP32's native I2C controller.
+;;
+;; THE I2C BUS EXPANSION. QEMU's esp32 machine attaches a real TMP105 I2C
+;; temperature sensor (7-bit address 0x48, set to 25.0°C) to the ESP32's
+;; hardware I2C controller (DR_REG_I2C_EXT_BASE = 0x3FF53000). This rung drives
+;; that controller through its real register interface — the CMD registers, the
+;; TX/RX FIFOs, and the CTR TRANS_START trigger — to run a genuine I2C
+;; transaction and read the sensor's temperature register, exactly as a jolt
+;; I2C driver would on silicon.
+;;
+;; The TMP105 stands for the popular I2C temperature-sensor class (TMP102,
+;; MCP9808, LM75, and the I2C variants of the usual breakouts); the same
+;; driver talks to the real part over the same bus on hardware.
+(ns tmp105)
+
+(def i2c-base      0x3FF53000)
+(def i2c-ctr       (+ i2c-base 0x04))
+(def i2c-fifo-conf (+ i2c-base 0x18))
+(def i2c-fifo-data (+ i2c-base 0x1c))
+(def i2c-int-raw   (+ i2c-base 0x20))
+(def i2c-cmd       (+ i2c-base 0x58))
+
+;; ESP32 hardware-I2C CMD register fields: OPCODE bits 11-13, BYTE_NUM bits
+;; 0-7, ACK_CHECK_EN bit 8, ACK_EXP bit 9. Opcodes: RSTART=0 WRITE=1 READ=2
+;; STOP=3 END=4. The read sequence for the TMP105 temperature register:
+;;   CMD0 WRITE 2 bytes (0x90 addr-write + 0x00 reg ptr), ack check+expect
+;;   CMD1 RSTART
+;;   CMD2 WRITE 1 byte  (0x91 addr-read), ack check+expect
+;;   CMD3 READ 2 bytes
+;;   CMD4 STOP
+(def cmd-write2 2818)   ;; 0x0B02
+(def cmd-rstart 0)      ;; 0x0000
+(def cmd-write1 2817)   ;; 0x0B01
+(def cmd-read2  4098)   ;; 0x1002
+(def cmd-stop   6144)   ;; 0x1800
+
+;; Run one I2C transaction that reads 2 bytes from the TMP105 temperature
+;; register (address 0x48, register 0x00) into the controller's RX FIFO.
+(defn i2c-read-temp-reg []
+  (do
+    ;; Reset both FIFOs (RX_FIFO_RST | TX_FIFO_RST = 0x3000).
+    (mmio-write i2c-fifo-conf 12288)
+    (mmio-write i2c-fifo-conf 0)
+    ;; TX FIFO: address-write (0x48<<1 = 0x90), register pointer (0x00),
+    ;; address-read (0x48<<1 | 1 = 0x91).
+    (mmio-write i2c-fifo-data 144)
+    (mmio-write i2c-fifo-data 0)
+    (mmio-write i2c-fifo-data 145)
+    ;; Program the command sequence.
+    (mmio-write i2c-cmd cmd-write2)
+    (mmio-write (+ i2c-cmd 4) cmd-rstart)
+    (mmio-write (+ i2c-cmd 8) cmd-write1)
+    (mmio-write (+ i2c-cmd 12) cmd-read2)
+    (mmio-write (+ i2c-cmd 16) cmd-stop)
+    ;; Trigger: MS_MODE (bit 4) | TRANS_START (bit 5) = 0x30. The controller
+    ;; runs the sequence synchronously and fills the RX FIFO.
+    (mmio-write i2c-ctr 48)))
+
+(do
+  (i2c-read-temp-reg)
+  ;; RX FIFO holds [high, low]; the TMP105 temperature is 8.8 fixed point
+  ;; (high byte = integer °C). For the 25.0°C set on this sensor: 0x19, 0x00.
+  (println (str "tmp105: temperature="
+                (quot (bit-or (bit-shift-left (mmio-read i2c-fifo-data) 8)
+                              (mmio-read i2c-fifo-data))
+                      256)
+                "C"))
+  ;; INT_RAW: TRANS_COMPLETE = bit 7 (0x80), ACK_ERR = bit 10 (0x400).
+  (if (and (> (bit-and (mmio-read i2c-int-raw) 128) 0)
+           (= (bit-and (mmio-read i2c-int-raw) 1024) 0))
+    (println "tmp105: i2c transaction OK (TRANS_COMPLETE, no ACK_ERR)")
+    (println "tmp105: i2c transaction FAILED"))
+  (println "tmp105: done"))
