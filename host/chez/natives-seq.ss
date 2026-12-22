@@ -217,7 +217,7 @@
                      (into-conj-step to from)))
                 ((conj-rf) (case-lambda ((c) (finish c)) ((c x) (step c x)))))
     (let ((xrf (jolt-invoke xform conj-rf)))
-      (jolt-invoke xrf (jolt-reduce xrf (if editable? into-acc-empty to) from)))))
+      (jolt-invoke xrf (jolt-reduce xrf (if editable? (into-acc-start to) to) from)))))
 
 ;; A native vector (including an RRB slice tagged as a SubVector) has its
 ;; own logical count and leaves. Only the predicate and mapper call out.

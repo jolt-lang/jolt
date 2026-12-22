@@ -2635,9 +2635,25 @@
 ;; the first pass finished, or onto one persistent! already closed. The list
 ;; costs one cons and one of these per element; the target is built once,
 ;; through a transient, after the fold, when no user code is left to run.
-(define-record-type into-acc (fields items) (nongenerative jolt-into-acc-v1))
-(define into-acc-empty (make-into-acc '()))
-(define (into-acc-conj acc x) (make-into-acc (cons x (into-acc-items acc))))
+;;
+;; A map or set target can come out far smaller than its source (a long lazy
+;; seq of few keys), and the JVM's fold holds no more than the target. So for
+;; one the elements go onto BASE, a persistent coll, in batches: once N reaches
+;; into-acc-batch, the next conj builds a new BASE from the old and the pending
+;; ITEMS, through a transient made and closed inside that one call, which runs
+;; no user code but the keys' own hash and equality. BASE is persistent and the
+;; transient is closed before the fold goes on, so a resumed continuation still
+;; sees the state it captured. A vector target keeps every element anyway, so
+;; its BASE is #f and it never flushes.
+(define-record-type into-acc (fields items n base) (nongenerative jolt-into-acc-v2))
+(define into-acc-empty (make-into-acc '() 0 #f))
+(define into-acc-batch 4096)
+(define (into-acc-start to) (make-into-acc '() 0 (and (or (pmap? to) (pset? to)) to)))
+(define (into-acc-conj acc x)
+  (let ((n (into-acc-n acc)) (base (into-acc-base acc)))
+    (if (and base (fx>=? n into-acc-batch))
+        (make-into-acc (list x) 1 (into-acc-build base acc))
+        (make-into-acc (cons x (into-acc-items acc)) (fx+ n 1) base))))
 ;; The elements as a fresh vector, oldest first: what vec builds from a seq.
 (define (into-acc->pvec acc) (make-pvec (list->vector (reverse (into-acc-items acc)))))
 ;; An empty vector target is that vector with to's meta; any other goes
@@ -2652,8 +2668,10 @@
 ;; The fold's answer is into's, as transient's persistent! takes it on the
 ;; JVM: a source driving its own reduce can answer something other than the
 ;; accumulator (a Reduced it builds), and persistent! refuses that with the
-;; JVM's ClassCastException.
-(define (into-acc-finish to c) (if (into-acc? c) (into-acc-build to c) (jolt-persistent! c)))
+;; JVM's ClassCastException. A flushed fold builds onto its BASE, which already
+;; carries to's meta.
+(define (into-acc-finish to c)
+  (if (into-acc? c) (into-acc-build (or (into-acc-base c) to) c) (jolt-persistent! c)))
 ;; A source whose fold runs no code but the conj!: a realized collection held
 ;; in place, or a seq over one -- a vector's (a cseqv with no chunk rest after
 ;; it) or one that knows its count (a cseqn: a list, an array's, a string's,
@@ -2703,7 +2721,7 @@
     ((or (pvec? to) (pmap? to) (pset? to))
      (if (into-inert-source? from)
          (meta-carry to (jolt-persistent! (jolt-reduce jolt-conj! (jolt-transient-new to) from)))
-         (into-acc-finish to (jolt-reduce into-acc-conj into-acc-empty from))))
+         (into-acc-finish to (jolt-reduce into-acc-conj (into-acc-start to) from))))
     ;; a sorted coll takes the whole source in one :conj call, which sorts and
     ;; bulk-loads it (host-table.ss "many entries at once") instead of walking
     ;; the tree once per element; the result is the same as conj after conj
