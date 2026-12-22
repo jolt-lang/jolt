@@ -123,6 +123,14 @@ je_val je_to_long(je_val v);
 je_val je_mmio_read(je_val addr);
 je_val je_mmio_write(je_val addr, je_val val);
 
+/* ---- bitwise ops (jolt.core bit-and/bit-or/... lowered by jolt.backend-c) ---- */
+je_val je_bit_and(je_val a, je_val b);
+je_val je_bit_or(je_val a, je_val b);
+je_val je_bit_xor(je_val a, je_val b);
+je_val je_bit_not(je_val a);
+je_val je_bit_shift_left(je_val a, je_val b);
+je_val je_bit_shift_right(je_val a, je_val b);
+
 /* ---- text ---- */
 je_val je_str(je_val v);              /* render any value to a string */
 void je_print(je_val v, bool quote_strings, bool newline);

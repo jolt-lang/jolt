@@ -530,3 +530,30 @@ je_val je_mmio_write(je_val addr, je_val val) {
   *(volatile uint32_t *)(uintptr_t)je_as_long(addr) = (uint32_t)je_as_long(val);
   return JE_NILV;
 }
+
+/* ---- bitwise ops (jolt.core bit-and/bit-or/bit-xor/bit-not/bit-shift-*) ----
+   64-bit semantics on the long tower, like clojure.core on the JVM; shifts
+   out of range yield 0 (Clojure's long-shift behavior), never C UB. */
+je_val je_bit_and(je_val a, je_val b) {
+  return je_int((int64_t)((uint64_t)je_as_long(a) & (uint64_t)je_as_long(b)));
+}
+
+je_val je_bit_or(je_val a, je_val b) {
+  return je_int((int64_t)((uint64_t)je_as_long(a) | (uint64_t)je_as_long(b)));
+}
+
+je_val je_bit_xor(je_val a, je_val b) {
+  return je_int((int64_t)((uint64_t)je_as_long(a) ^ (uint64_t)je_as_long(b)));
+}
+
+je_val je_bit_not(je_val a) { return je_int(~je_as_long(a)); }
+
+je_val je_bit_shift_left(je_val a, je_val b) {
+  int64_t n = je_as_long(b);
+  return je_int((n < 0 || n > 63) ? 0 : (je_as_long(a) << n));
+}
+
+je_val je_bit_shift_right(je_val a, je_val b) {
+  int64_t n = je_as_long(b);
+  return je_int((n < 0 || n > 63) ? 0 : (je_as_long(a) >> n));
+}
