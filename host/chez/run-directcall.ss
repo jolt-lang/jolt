@@ -173,6 +173,54 @@
   (gate-check "guarded site evaluates receiver then args once" (call "order") 2)
   (gate-check "...in source order" (jolt=2 (ev "@user/calls") (jolt-vector "hello" "l")) #t))
 
+;; String's Locale overloads take the direct form too, through the native the
+;; generic arm calls. Core has no Locale class (jolt-lang/time supplies it), so
+;; stand-ins render as one does.
+(register-str-render! (lambda (x) (and (jhost? x) (string=? (jhost-tag x) "locale"))) jhost-state)
+(define (test-locale s) (make-jhost "locale" s))
+(def-var! "user" "us" (test-locale "en_US"))
+(def-var! "user" "tr" (test-locale "tr_TR"))
+(define (generic-case m s l) (record-method-dispatch s m (jolt-vector l)))
+(ev "(reset! calls [])")
+(let ((e (emit-nodl "(def upcase (fn [s l] (.toUpperCase (note s) (note l))))")))
+  (gate-check "locale upper-case takes the guarded string direct form"
+              (and (gate-sub? e "(string? _ht$") (gate-sub? e "(jolt-str-upcase-in _ht$")) #t)
+  (run-emit e)
+  (gate-check "locale upper-case preserves Unicode expansion" (call "upcase" "straße" (test-locale "en_US")) "STRASSE")
+  (ev "(reset! calls [])")
+  (ev "(upcase \"a\" us)")
+  (gate-check "locale upper-case evaluates receiver and locale once, in order"
+              (jolt=2 (ev "@user/calls") (ev "[\"a\" us]")) #t)
+  (gate-check "locale upper-case refuses a nil locale"
+              (ev "(try (upcase \"i\" nil) (catch NullPointerException _ :npe))") (keyword #f "npe"))
+  (gate-check "locale upper-case refuses a locale of another class"
+              (ev "(try (upcase \"i\" \"tr\") (catch ClassCastException e (ex-message e)))")
+              "Cannot cast java.lang.String to java.util.Locale"))
+(let ((e (emit-nodl "(def downcase (fn [^String s l] (.toLowerCase s l)))")))
+  (gate-check "locale lower-case takes the string direct form" (gate-sub? e "(jolt-str-downcase-in ") #t)
+  (run-emit e)
+  (gate-check "locale lower-case preserves contextual Unicode mapping"
+              (call "downcase" "ΣΊΣΥΦΟΣ" (test-locale "en_US")) "σίσυφος")
+  (gate-check "locale lower-case keeps nil-receiver dispatch"
+              (ev "(try (downcase nil us) (catch NullPointerException _ :npe))")
+              (keyword #f "npe")))
+;; Expected values are JDK 21's. The locale alternates, so the kept answer for
+;; the last one is replaced each time.
+(for-each
+  (lambda (row)
+    (let ((name (car row)) (m (cadr row)) (loc (test-locale (caddr row))) (s (cadddr row)) (want (list-ref row 4)))
+      (gate-check (string-append "case mapping: " name)
+                  (call (if (string=? m "toUpperCase") "upcase" "downcase") s loc) want)
+      (gate-check (string-append "case mapping, generic dispatch: " name) (generic-case m s loc) want)))
+  '(("Turkish i has a dotted capital" "toUpperCase" "tr_TR" "iıab" "İIAB")
+    ("another language's does not" "toUpperCase" "en_US" "iıab" "IIAB")
+    ("Azeri with a script" "toUpperCase" "az__#Latn" "i" "İ")
+    ("a language that only starts with tr" "toUpperCase" "trv" "i" "I")
+    ("ROOT" "toUpperCase" "" "i" "I")
+    ("Turkish I is dotless unless a dot above follows" "toLowerCase" "tr"
+     "I\x307;x IİA\x307; I\x323;\x307; IA\x307;" "ix ıia\x307; i\x323; ıa\x307;")
+    ("the final sigma still depends on its context" "toLowerCase" "tr" "ΣΊΣΥΦΟΣ" "σίσυφος")))
+
 ;; ---- the unchecked family --------------------------------------------------
 (let ((e (emit-dl "(def uadd (fn [a b] (unchecked-add a b)))")))
   (gate-check "unchecked-add lowers to jolt-uncadd2" (gate-sub? e "(jolt-uncadd2 a b)") #t)
@@ -231,5 +279,18 @@
               (or (gate-sub? e "(sb-append! ") (gate-sub? e "(sb-str ") (gate-sub? e "(sb-char-at ")) #f)
   (run-emit e)
   (gate-check "the locked direct forms answer" (call "usesbuf") "x"))
+;; ---- the on-demand analyzer's copy of the string table ----------------------
+;; ondemand.ss resolves a string method to a procedure where the back end emits a
+;; form; a method and arity in one table and not the other takes a different path
+;; by how its form was compiled.
+(load "host/chez/ondemand.ss")
+(let ((missing (pmap-fold (var-deref "jolt.backend-scheme.interop" "string-direct-forms")
+                 (lambda (m by-arity acc)
+                   (pmap-fold by-arity
+                     (lambda (n _ acc) (if (procedure? (od-string-direct-proc m n)) acc (cons (cons m n) acc)))
+                     acc))
+                 '())))
+  (gate-check "every string direct form has an on-demand procedure" missing '()))
+
 (gate-summary "directcall")
 
