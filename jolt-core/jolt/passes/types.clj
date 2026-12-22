@@ -7,7 +7,7 @@
   calls to propagate param types across a unit / the whole program. Weakly
   coupled to the IR-rewriting passes — shares the const-shape predicates
   (jolt.passes.fold)."
-  (:require [jolt.ir :refer [reduce-ir-children map-ir-children coerce-node thread-bindings letrec?
+  (:require [jolt.ir :refer [once-captures reduce-ir-children map-ir-children coerce-node thread-bindings letrec?
                               assoc-ir ann-ir keep-mapped keep-bindings keep-pair]]
             [jolt.host :refer [protocol-method-var?]]
             [jolt.analyzer.diagnostics :refer [diagnostic-data]]
@@ -25,7 +25,7 @@
             [jolt.passes.types.records :refer
              [*field-type-box* *field-type-reads* record-type-from-entry record-t? map->-self-for-record?
               derive-field-types shallow-field-type shallow-field-type-rich]]
-            [jolt.passes.types.fields :refer [call-writes new-writes literal-field-keys fold-writes]]
+            [jolt.passes.types.fields :refer [call-writes new-writes method-writes literal-field-keys fold-writes every-record]]
             [jolt.passes.types.explain :as explain]
             [jolt.passes.types.program :refer
              [var-key wp-specializable wp-empty-ptypes wp-find-entry self-env dl-call-mark
@@ -604,13 +604,16 @@
 (defn- note-call-writes! [node args ares env]
   (note-field-writes! env node
     ;; what a map->T body does to its own T is T's caller's doing: calling
-    ;; map->T, or passing it, demotes the record
+    ;; map->T, or passing it, demotes the record. Its assoc of a computed key is
+    ;; behind a case that takes the field keys out, so it writes no record's field
     (fn [shapes]
       (remove (fn [w]
                 (let [x (nth w 1)]
-                  (and (string? x)
+                  (if (= every-record x)
+                    (some? (get env :map->-ctor-key))
+                    (and (string? x)
                        (or (= (get env :map->-ctor-key) x)
-                           (map->-self-for-record? (get env :self-name) x)))))
+                           (map->-self-for-record? (get env :self-name) x))))))
               (call-writes (get node :fn) args (arg-tys ares) shapes)))))
 
 (defn- infer-conj-into
@@ -1083,11 +1086,11 @@
         ;; the JVM nulls them, and the back end empties the closure's box --
         ;; so a body that threw and runs again sees them nil. Whatever their
         ;; type outside, inside they may be nil, or (nil? v) folds to false
-        ;; and the rerun takes the wrong branch. :free-names absent (a node a
+        ;; and the rerun takes the wrong branch. Captures unknown (a node a
         ;; pass built) widens every enclosing local.
         tenv (if (get node :once)
                (reduce (fn [e k] (if (contains? e k) (assoc e k (join-t :nil (get e k))) e))
-                       tenv (or (get node :free-names) (keys tenv)))
+                       tenv (or (once-captures node) (keys tenv)))
                tenv)]
     [:any (assoc-ir node :arities
                (keep-mapped (get node :arities)
@@ -1162,6 +1165,9 @@
                   (or (= :kw tt) (= :kw (decl-of tt))) (ann-ir n :target-type :kw)
                   :else n))
         rt (interop-ret-type (get n :target-type) (get n :method))]
+    (note-field-writes! env node (fn [shapes]
+                              (method-writes (get node :method) (get node :target) (get node :args)
+                                             (arg-tys (into [tr] ars)) shapes)))
     [(if rt rt :any) n]))
 
 ;; The inline pass wraps a spliced body in :coerce to preserve the callee's
@@ -1712,6 +1718,7 @@
         {:keys [joins demotes]} (fold-writes (mapcat :writes memo))
         escaped (set (collected-escapes unit))
         demoted (into demotes written)
+        joins (if (contains? demoted every-record) {} joins)
         shapes (get @(:config unit) :record-shapes)
         new-ftypes (derive-field-types shapes joins demoted escaped shallow-field-type)
         ft-stable? (= new-ftypes ftypes)]
