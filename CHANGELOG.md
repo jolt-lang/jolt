@@ -95,6 +95,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A `write(buf, off, len)` outside the buffer raises instead of writing part of
+  it.** Every Writer, `*out*` and `System/out` clamped the region, so a wrong
+  offset or length lost output, or wrote other characters, with no error. They
+  now throw `IndexOutOfBoundsException` (`StringIndexOutOfBoundsException` for a
+  String where the JDK's does) and write nothing, as on the JVM.
+- `PrintWriter-on` flushes on `close`, so text written after the last flush
+  reaches `flush-fn`; it no longer calls `flush-fn` with an empty string, or
+  `close-fn` twice.
+- Closing a writer or `PrintStream` whose last write was a lone high surrogate
+  writes the replacement character rather than dropping it.
 - **String case conversion honours its `Locale`.** `(.toUpperCase s locale)` and
   `(.toLowerCase s locale)` dropped the argument. Turkish and Azeri now map
   dotted and dotless i as the JDK does, and a nil locale or one of another class
