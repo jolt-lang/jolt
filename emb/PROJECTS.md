@@ -16,7 +16,7 @@ substitute behind a HAL seam, **missing** = needs a QEMU device model.
 | Phase 1 — blink / button / PWM fade | esp32 | GPIO, LEDC timer | native (GPIO modeled, **with the repo's offsets patch** — see below) | blink **PASS**; button **PASS** (debounce, HAL-mock seam); PWM **PASS** (LEDC trace) |
 | Phase 2 — UART echo + REPL | esp32 | UART0 rx+tx | native | **PASS** (below) |
 | Phase 3 — web server / temp logger / DMA scope | esp32 | ETH (open_eth native), SPI flash, RTC | native — probe done (below) | temp logger **PASS**; DMA scope **PASS** (mock ADC + TIMG0 timestamps); Ethernet smoke **PASS** (open_eth TX->RX ARP round trip); web server **foundation PASS** (ARP responder / reachability; TCP/HTTP WIP — blocked on slirp rejecting a valid SYN-ACK, see below) |
-| Phase 4 — DHT11 / HC-SR04 / MAX7219 / camera / AI | esp32 | I²C sensors, GPIO timing | missing → HAL mock or QEMU device | pending |
+| Phase 4 — DHT11 / HC-SR04 / MAX7219 / camera / AI | esp32 | I²C sensors, GPIO timing | missing → HAL mock or QEMU device | HC-SR04 distance logger + proximity alarm **PASS** (mock sensor, TIMG0 timestamps); DHT11 / MAX7219 / camera / AI pending |
 | Phase 5 — logic analyzer / balancing car | esp32 | DMA, timers, mock IMU | partial + host harness | pending |
 
 ## Phase 0 — platform gate (PASS, 2026-11-22, commit on jolt-emb)
@@ -308,6 +308,26 @@ tested and does not help. This needs libslirp-side debugging (why slirp rejects
 a valid SYN-ACK) — out of scope for a guest-side rung. The web-server rung is
 therefore **not** complete; web0 (reachability) remains the committed, passing
 foundation.
+
+## Phase 4 — HC-SR04 ultrasonic distance logger (PASS, on jolt-emb)
+
+`emb/demo/hcsr04.jolt` — the first Phase 4 rung. Phase 4 devices (ultrasonic
+sensors, digital I²C sensors, LED displays) are not modelled in QEMU, so the
+sensor is a HAL mock (strategy 2): `sensor-distance-cm` returns a deterministic
+approach/recede curve in cm (200,145,90,35,30,80,130,180). On silicon its body
+becomes an HC-SR04 trigger/echo GPIO-timing measurement (or an I²C read for a
+digital ultrasonic part); the logging + alarm pipeline around it is identical.
+
+The rung logs 8 distance samples with real hardware timestamps (TIMG0 timer0,
+the same free-running 1µs counter the temp-logger/scope rungs use — a T0UPDATE
+write latches the running counter into T0LO/T0HI) and raises an `ALARM` marker
+whenever the distance drops below 50cm, then reports the total alarm count (2 —
+the two closest samples).
+
+Gate: `bash tools/emb-verify-hcsr04.sh` — 14 checks (windowed scan, exact
+distance curve, exactly 2 ALARM markers on the sub-50cm samples and nowhere
+else, total alarms=2, strictly increasing + non-zero TIMG0 timestamps, clean
+finish, 10s soak).
 
 ## Conventions for every rung
 

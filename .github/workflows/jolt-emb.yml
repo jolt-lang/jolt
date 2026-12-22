@@ -60,6 +60,7 @@ on:
       - 'tools/emb-verify-scope.sh'
       - 'tools/emb-verify-eth0.sh'
       - 'tools/emb-verify-web0.sh'
+      - 'tools/emb-verify-hcsr04.sh'
       - '.github/workflows/jolt-emb.yml'
   workflow_dispatch: {}
 
@@ -106,7 +107,7 @@ jobs:
              tools/emb-verify-repl.sh tools/emb-verify-blink.sh tools/emb-verify-button.sh \
              tools/emb-verify-pwm.sh tools/emb-verify-templog.sh \
              tools/emb-verify-scope.sh tools/emb-verify-eth0.sh \
-             tools/emb-verify-web0.sh
+             tools/emb-verify-web0.sh tools/emb-verify-hcsr04.sh
 
   host:
     name: host build + run
@@ -441,3 +442,9 @@ jobs:
       # 5 checks.
       - name: Web reachability under QEMU (Phase 3)
         run: bash tools/emb-verify-web0.sh
+
+      # Phase 4: the HC-SR04 ultrasonic distance logger with proximity alarm
+      # (mock sensor — QEMU models no ultrasonic devices; TIMG0 timestamps).
+      # 14 checks.
+      - name: HC-SR04 distance logger under QEMU (Phase 4)
+        run: bash tools/emb-verify-hcsr04.sh
