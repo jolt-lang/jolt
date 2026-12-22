@@ -935,7 +935,10 @@
 ;; unchecked-float: the same rounding without the range check, so a double past
 ;; Float/MAX_VALUE is an infinity, like the JVM's (float) primitive conversion.
 (define (jolt-unchecked-float->flonum x)
-  (if (jfloat? x) (jfloat-fl x) (flsingle (jolt-double x))))
+  (cond ((jfloat? x) (jfloat-fl x))
+        ((jolt-nil? x)
+         (jolt-cast-throw x "java.lang.Number" (jolt-null-invoke "java.lang.Number.floatValue()" "x")))
+        (else (flsingle (jolt-double x)))))
 (define (jolt-unchecked-float x)
   (if (jfloat? x) x (make-jfloat (jolt-unchecked-float->flonum x))))
 (def-var! "clojure.core" "unchecked-float" jolt-unchecked-float)

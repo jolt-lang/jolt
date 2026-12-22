@@ -1848,7 +1848,7 @@
     (unless (vector-ref layout 3)
       (vector-set! layout 3 #t)
       (for-each (lambda (m fn)
-                  (for-each (lambda (p) (protocol-impl-hook p m fn)) (vector-ref layout 1)))
+                  (for-each (lambda (p) (protocol-impl-hook p m fn) (note-reduce-impl! #f p fn)) (vector-ref layout 1)))
                 (vector-ref layout 4) fns))
     (make-jreify (cons (vector-ref layout 0) (list->vector fns)) (vector-ref layout 1) #f (vector-ref layout 2))))
 ;; Every reify from one site declares the same protocols, but the names arrive
@@ -2107,7 +2107,7 @@
     (vector-for-each
       (lambda (tag)
         (let ((ti (hashtable-ref type-registry tag #f)))
-          (when ti (let ((pi (hashtable-ref ti pn-str #f)))
+          (when (and ti (string? pn-str)) (let ((pi (hashtable-ref ti pn-str #f)))
                      (when (and pi (hashtable-ref pi extend-mark #f))
                        (let ((r (let loop ((rs retired))
                                   (cond ((null? rs) #f)

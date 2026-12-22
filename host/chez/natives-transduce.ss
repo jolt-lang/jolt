@@ -20,6 +20,11 @@
       (jolt-cast-throw vol "clojure.lang.Volatile"
                        (jolt-null-invoke "clojure.lang.Volatile.reset(Object)" "vol")))
   x)
+;; the read of vswap!, whose macro hints it ^Volatile on the JVM
+(define (jolt-volatile-deref vol)
+  (if (jvol? vol) (jvol-v vol)
+      (jolt-cast-throw vol "clojure.lang.Volatile" "Cannot invoke \"clojure.lang.Volatile.deref()\"")))
+(def-var! "jolt.host" "volatile-deref" jolt-volatile-deref)
 (define (jolt-volatile-pred? x) (jvol? x))
 (register-deref-print! jvol? (lambda (v) (cons "ready" (jvol-v v))))
 ;; deref reads a volatile too (partition-all/-by transducers @-deref their box).

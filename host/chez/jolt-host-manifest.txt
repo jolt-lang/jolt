@@ -385,6 +385,7 @@ var-dynamic?
 var-linked?
 var-redefined?
 var-root-callable?
+volatile-deref
 wall-nanos
 with-monitor
 write-loader-sidecar!

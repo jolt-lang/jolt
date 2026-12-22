@@ -41,6 +41,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   has none: calls that pass conflicting types, each with its position, a fn used
   as a value, or a write the inference cannot follow (#2333).
 
+- `(TimeZone/getAvailableIDs)` lists the JDK's 632 ids, and with a raw offset the
+  ids that have it.
+
 ### Changed
 
 - `into` with a transducer builds a vector, map or set target once, at the
@@ -93,6 +96,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the branch of a nil check, `(if v (* v 2.0) 0.0)`, the arithmetic is unboxed
   and `count` of a string is direct (#2332).
 
+- **`SimpleDateFormat` parses what the JVM's does, and refuses the rest.** A
+  text that does not match is a `java.text.ParseException` with its error
+  offset, where it was a `DateTimeParseException`. `setLenient` is honoured, a
+  pattern with a letter `SimpleDateFormat` has no field for is refused when it
+  is built, spaces and `[` in a pattern are literal, and a two-digit year falls
+  in the 80 years before now or the 20 after. `java.sql.Date/valueOf` throws
+  `IllegalArgumentException` for a text that is no date.
 - **Core functions refuse a wrong-type argument as the JVM does.** Several took
   one and went on:
   - `with-meta` on a deftype without `IObj`, a map entry or a proxy, and
@@ -105,6 +115,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `clojure.string/split` take a pattern. Use `#","`, or `re-pattern`.
   - `String.`, `StringBuilder.`, `ArrayList.`, `BigInteger.`, `File.`, `Date.`
     and `Thread.` with an argument no constructor has.
+
+- `satisfies?` aside, a value that is no protocol is refused as the JVM does:
+  `extend` throws `IllegalArgumentException`, `extends?` a
+  `NullPointerException`, and `extenders` answers nil. `extends?` takes no
+  string for a type.
 
 ### Fixed
 
@@ -142,7 +157,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `reduce-kv` takes the type's `IKVReduce` impl first, then its `CollReduce`. Before,
   `reduce` ignored them and threw or walked the fields. `coll-reduce`, `kv-reduce`
   and `internal-reduce` called directly now answer for every value, as their JVM
-  defaults do, where they threw for anything that had not extended them.
+  defaults do, where they threw for anything that had not extended them. An
+  extension to a host class or interface is used too, `InternalReduce` is
+  honoured for a seq type, and `clojure.core.protocols` needs no require.
 - A no-init `reduce` over a type that implements only `IReduceInit` throws
   ClassCastException, as on the JVM, instead of trying to seq it. `eduction` is
   `Iterable`, as on the JVM, so a no-init `reduce` over one still works.
@@ -182,6 +199,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   optimized away: `(:w (->R 1))` is `1.0`. It refuses the result of a comparison.
 - A `^long` local over a double is truncated at each use, and a `^double` one
   divides as a primitive, after a type test or over a typed field.
+- **`SimpleDateFormat` read a zone's name as UTC.** Parsing `PST`, `EST`, `CET`
+  or any other name ignored it, so the instant was hours off. The name now
+  decides the offset, and one it does not know is a `ParseException`.
+- **`SimpleDateFormat` formats every pattern letter.** `G`, `Y`, `L`, `w`, `W`,
+  `D`, `F`, `u`, `k` and `K` printed as themselves, `y` and `yyy` as two digits,
+  and `a` was English in every locale. `zzzz` prints the zone's full name in the
+  format's locale when a library registers names through the new `:zone-names`
+  extension point, as jolt-lang/time does; `:date-names` takes `:am-pm`, `:eras`
+  and `:week`.
+- A local time that a daylight-saving change skips or repeats is the instant the
+  JVM takes it for, in `SimpleDateFormat`, `GregorianCalendar` and `Date`: the
+  later one when the clock went back, and moved on when it went forward.
+- `Calendar/WEEK_OF_YEAR`, `WEEK_OF_MONTH` and `DAY_OF_WEEK_IN_MONTH` read as 0.
+- A zone that tzdata has no abbreviation for prints as `GMT+04:00`, not `+04`, in
+  `Date`'s string, `%tZ` and `z`.
 - A failed cast names the JVM's class and wording in `compare`, `nth`, `subvec`,
   the ref, atom, agent and volatile functions, the array functions, `bigint`,
   `bigdec`, `symbol`, `vec`, `shuffle`, `realized?`, `bases`, `supers` and the
@@ -236,6 +268,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `with-meta` on a deftype that does not declare `IObj` throws
   `ClassCastException`, and `(instance? IObj x)` is false for one. `vreset!`
   and `send` on the wrong type name the class they wanted.
+- `US/Pacific`, `NZ`, `CET` and the tz database's other older names are found
+  where the host ships without them, as Debian and Ubuntu do; they read as `GMT`
+  there. The JDK's `SystemV/` zones are known everywhere, and `EST`, `MST` and
+  `HST` have one offset for all dates.
+- `getRawOffset` and `useDaylightTime` read a zone's last rules, as the JDK does,
+  so British Columbia's move to one offset at the end of 2026 shows.
+- `filterv` takes an `IReduceInit` that is no seq.
+- `partition` looks at its size when a partition is asked for, and 2.0 or 1.5 is
+  never a partition's count, as on the JVM.
+- `vswap!` refuses a value that is no volatile, `(unchecked-char \a)` is `\a`,
+  and `(unchecked-float nil)` names the method the JVM does.
 
 ## [0.8.35] - 2026-12-16
 

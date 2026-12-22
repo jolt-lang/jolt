@@ -755,12 +755,260 @@
         (or (tzp-tzif-read-file (tzp-tzif-join-path tzp-tzif-default-dir zone))
             (tzp-bionic-read-bundles zone))))
   (or (read-as zone)
-      (let ((link (and (string? zone) (assoc zone tzp-legacy-links)))) (and link (read-as (cdr link))))))
-;; The tz database's own links for the three abbreviations that are zone ids to
-;; the JVM. Debian and Ubuntu ship them in tzdata-legacy, which a plain install
-;; leaves out.
-(define tzp-legacy-links
-  '(("EST" . "America/Panama") ("MST" . "America/Phoenix") ("HST" . "Pacific/Honolulu")))
+      (let ((target (tzp-link-target zone))) (and target (read-as target)))))
+
+;; The ids java.util.TimeZone lists before its three-letter ones, in its order
+;; (JDK 21.0.13.1, the same set as java.time.ZoneId's), and for an older name of a
+;; zone, the name the tz database links it to (2026c). The links answer where the
+;; host has no file for the old name: Debian and Ubuntu ship most of them in
+;; tzdata-legacy, which a plain install leaves out. Kept as bytes, one per letter,
+;; and taken apart on the first question.
+(define-syntax tzp-ascii
+  (lambda (x)
+    (syntax-case x ()
+      ((k s ...)
+       (datum->syntax #'k (string->utf8 (apply string-append (syntax->datum #'(s ...)))))))))
+(define tzp-zone-table
+  (tzp-ascii
+    "Africa/Abidjan Africa/Accra>Africa/Abidjan Africa/Addis_Ababa>Africa/Nairobi "
+    "Africa/Algiers Africa/Asmara>Africa/Nairobi Africa/Asmera>Africa/Nairobi "
+    "Africa/Bamako>Africa/Abidjan Africa/Bangui>Africa/Lagos Africa/Banjul>Africa/Abidjan "
+    "Africa/Bissau Africa/Blantyre>Africa/Maputo Africa/Brazzaville>Africa/Lagos "
+    "Africa/Bujumbura>Africa/Maputo Africa/Cairo Africa/Casablanca Africa/Ceuta "
+    "Africa/Conakry>Africa/Abidjan Africa/Dakar>Africa/Abidjan "
+    "Africa/Dar_es_Salaam>Africa/Nairobi Africa/Djibouti>Africa/Nairobi "
+    "Africa/Douala>Africa/Lagos Africa/El_Aaiun Africa/Freetown>Africa/Abidjan "
+    "Africa/Gaborone>Africa/Maputo Africa/Harare>Africa/Maputo Africa/Johannesburg "
+    "Africa/Juba Africa/Kampala>Africa/Nairobi Africa/Khartoum "
+    "Africa/Kigali>Africa/Maputo Africa/Kinshasa>Africa/Lagos Africa/Lagos "
+    "Africa/Libreville>Africa/Lagos Africa/Lome>Africa/Abidjan Africa/Luanda>Africa/Lagos "
+    "Africa/Lubumbashi>Africa/Maputo Africa/Lusaka>Africa/Maputo "
+    "Africa/Malabo>Africa/Lagos Africa/Maputo Africa/Maseru>Africa/Johannesburg "
+    "Africa/Mbabane>Africa/Johannesburg Africa/Mogadishu>Africa/Nairobi Africa/Monrovia "
+    "Africa/Nairobi Africa/Ndjamena Africa/Niamey>Africa/Lagos "
+    "Africa/Nouakchott>Africa/Abidjan Africa/Ouagadougou>Africa/Abidjan "
+    "Africa/Porto-Novo>Africa/Lagos Africa/Sao_Tome Africa/Timbuktu>Africa/Abidjan "
+    "Africa/Tripoli Africa/Tunis Africa/Windhoek America/Adak America/Anchorage "
+    "America/Anguilla>America/Puerto_Rico America/Antigua>America/Puerto_Rico "
+    "America/Araguaina America/Argentina/Buenos_Aires America/Argentina/Catamarca "
+    "America/Argentina/ComodRivadavia>America/Argentina/Catamarca "
+    "America/Argentina/Cordoba America/Argentina/Jujuy America/Argentina/La_Rioja "
+    "America/Argentina/Mendoza America/Argentina/Rio_Gallegos America/Argentina/Salta "
+    "America/Argentina/San_Juan America/Argentina/San_Luis America/Argentina/Tucuman "
+    "America/Argentina/Ushuaia America/Aruba>America/Puerto_Rico America/Asuncion "
+    "America/Atikokan>America/Panama America/Atka>America/Adak America/Bahia "
+    "America/Bahia_Banderas America/Barbados America/Belem America/Belize "
+    "America/Blanc-Sablon>America/Puerto_Rico America/Boa_Vista America/Bogota "
+    "America/Boise America/Buenos_Aires>America/Argentina/Buenos_Aires "
+    "America/Cambridge_Bay America/Campo_Grande America/Cancun America/Caracas "
+    "America/Catamarca>America/Argentina/Catamarca America/Cayenne "
+    "America/Cayman>America/Panama America/Chicago America/Chihuahua "
+    "America/Ciudad_Juarez America/Coral_Harbour>America/Panama "
+    "America/Cordoba>America/Argentina/Cordoba America/Costa_Rica America/Coyhaique "
+    "America/Creston>America/Phoenix America/Cuiaba America/Curacao>America/Puerto_Rico "
+    "America/Danmarkshavn America/Dawson America/Dawson_Creek America/Denver "
+    "America/Detroit America/Dominica>America/Puerto_Rico America/Edmonton "
+    "America/Eirunepe America/El_Salvador America/Ensenada>America/Tijuana "
+    "America/Fort_Nelson America/Fort_Wayne>America/Indiana/Indianapolis "
+    "America/Fortaleza America/Glace_Bay America/Godthab>America/Nuuk America/Goose_Bay "
+    "America/Grand_Turk America/Grenada>America/Puerto_Rico "
+    "America/Guadeloupe>America/Puerto_Rico America/Guatemala America/Guayaquil "
+    "America/Guyana America/Halifax America/Havana America/Hermosillo "
+    "America/Indiana/Indianapolis America/Indiana/Knox America/Indiana/Marengo "
+    "America/Indiana/Petersburg America/Indiana/Tell_City America/Indiana/Vevay "
+    "America/Indiana/Vincennes America/Indiana/Winamac "
+    "America/Indianapolis>America/Indiana/Indianapolis America/Inuvik America/Iqaluit "
+    "America/Jamaica America/Jujuy>America/Argentina/Jujuy America/Juneau "
+    "America/Kentucky/Louisville America/Kentucky/Monticello "
+    "America/Knox_IN>America/Indiana/Knox America/Kralendijk>America/Puerto_Rico "
+    "America/La_Paz America/Lima America/Los_Angeles "
+    "America/Louisville>America/Kentucky/Louisville "
+    "America/Lower_Princes>America/Puerto_Rico America/Maceio America/Managua "
+    "America/Manaus America/Marigot>America/Puerto_Rico America/Martinique "
+    "America/Matamoros America/Mazatlan America/Mendoza>America/Argentina/Mendoza "
+    "America/Menominee America/Merida America/Metlakatla America/Mexico_City "
+    "America/Miquelon America/Moncton America/Monterrey America/Montevideo "
+    "America/Montreal>America/Toronto America/Montserrat>America/Puerto_Rico "
+    "America/Nassau>America/Toronto America/New_York America/Nipigon>America/Toronto "
+    "America/Nome America/Noronha America/North_Dakota/Beulah America/North_Dakota/Center "
+    "America/North_Dakota/New_Salem America/Nuuk America/Ojinaga America/Panama "
+    "America/Pangnirtung>America/Iqaluit America/Paramaribo America/Phoenix "
+    "America/Port-au-Prince America/Port_of_Spain>America/Puerto_Rico "
+    "America/Porto_Acre>America/Rio_Branco America/Porto_Velho America/Puerto_Rico "
+    "America/Punta_Arenas America/Rainy_River>America/Winnipeg America/Rankin_Inlet "
+    "America/Recife America/Regina America/Resolute America/Rio_Branco "
+    "America/Rosario>America/Argentina/Cordoba America/Santa_Isabel>America/Tijuana "
+    "America/Santarem America/Santiago America/Santo_Domingo America/Sao_Paulo "
+    "America/Scoresbysund America/Shiprock>America/Denver America/Sitka "
+    "America/St_Barthelemy>America/Puerto_Rico America/St_Johns "
+    "America/St_Kitts>America/Puerto_Rico America/St_Lucia>America/Puerto_Rico "
+    "America/St_Thomas>America/Puerto_Rico America/St_Vincent>America/Puerto_Rico "
+    "America/Swift_Current America/Tegucigalpa America/Thule "
+    "America/Thunder_Bay>America/Toronto America/Tijuana America/Toronto "
+    "America/Tortola>America/Puerto_Rico America/Vancouver "
+    "America/Virgin>America/Puerto_Rico America/Whitehorse America/Winnipeg "
+    "America/Yakutat America/Yellowknife>America/Edmonton Antarctica/Casey "
+    "Antarctica/Davis Antarctica/DumontDUrville>Pacific/Port_Moresby Antarctica/Macquarie "
+    "Antarctica/Mawson Antarctica/McMurdo>Pacific/Auckland Antarctica/Palmer "
+    "Antarctica/Rothera Antarctica/South_Pole>Pacific/Auckland "
+    "Antarctica/Syowa>Asia/Riyadh Antarctica/Troll Antarctica/Vostok "
+    "Arctic/Longyearbyen>Europe/Berlin Asia/Aden>Asia/Riyadh Asia/Almaty Asia/Amman "
+    "Asia/Anadyr Asia/Aqtau Asia/Aqtobe Asia/Ashgabat Asia/Ashkhabad>Asia/Ashgabat "
+    "Asia/Atyrau Asia/Baghdad Asia/Bahrain>Asia/Qatar Asia/Baku Asia/Bangkok Asia/Barnaul "
+    "Asia/Beirut Asia/Bishkek Asia/Brunei>Asia/Kuching Asia/Calcutta>Asia/Kolkata "
+    "Asia/Chita Asia/Choibalsan>Asia/Ulaanbaatar Asia/Chongqing>Asia/Shanghai "
+    "Asia/Chungking>Asia/Shanghai Asia/Colombo Asia/Dacca>Asia/Dhaka Asia/Damascus "
+    "Asia/Dhaka Asia/Dili Asia/Dubai Asia/Dushanbe Asia/Famagusta Asia/Gaza "
+    "Asia/Harbin>Asia/Shanghai Asia/Hebron Asia/Ho_Chi_Minh Asia/Hong_Kong Asia/Hovd "
+    "Asia/Irkutsk Asia/Istanbul>Europe/Istanbul Asia/Jakarta Asia/Jayapura Asia/Jerusalem "
+    "Asia/Kabul Asia/Kamchatka Asia/Karachi Asia/Kashgar>Asia/Urumqi Asia/Kathmandu "
+    "Asia/Katmandu>Asia/Kathmandu Asia/Khandyga Asia/Kolkata Asia/Krasnoyarsk "
+    "Asia/Kuala_Lumpur>Asia/Singapore Asia/Kuching Asia/Kuwait>Asia/Riyadh "
+    "Asia/Macao>Asia/Macau Asia/Macau Asia/Magadan Asia/Makassar Asia/Manila "
+    "Asia/Muscat>Asia/Dubai Asia/Nicosia Asia/Novokuznetsk Asia/Novosibirsk Asia/Omsk "
+    "Asia/Oral Asia/Phnom_Penh>Asia/Bangkok Asia/Pontianak Asia/Pyongyang Asia/Qatar "
+    "Asia/Qostanay Asia/Qyzylorda Asia/Rangoon>Asia/Yangon Asia/Riyadh "
+    "Asia/Saigon>Asia/Ho_Chi_Minh Asia/Sakhalin Asia/Samarkand Asia/Seoul Asia/Shanghai "
+    "Asia/Singapore Asia/Srednekolymsk Asia/Taipei Asia/Tashkent Asia/Tbilisi Asia/Tehran "
+    "Asia/Tel_Aviv>Asia/Jerusalem Asia/Thimbu>Asia/Thimphu Asia/Thimphu Asia/Tokyo "
+    "Asia/Tomsk Asia/Ujung_Pandang>Asia/Makassar Asia/Ulaanbaatar "
+    "Asia/Ulan_Bator>Asia/Ulaanbaatar Asia/Urumqi Asia/Ust-Nera "
+    "Asia/Vientiane>Asia/Bangkok Asia/Vladivostok Asia/Yakutsk Asia/Yangon "
+    "Asia/Yekaterinburg Asia/Yerevan Atlantic/Azores Atlantic/Bermuda Atlantic/Canary "
+    "Atlantic/Cape_Verde Atlantic/Faeroe>Atlantic/Faroe Atlantic/Faroe "
+    "Atlantic/Jan_Mayen>Europe/Berlin Atlantic/Madeira Atlantic/Reykjavik>Africa/Abidjan "
+    "Atlantic/South_Georgia Atlantic/St_Helena>Africa/Abidjan Atlantic/Stanley "
+    "Australia/ACT>Australia/Sydney Australia/Adelaide Australia/Brisbane "
+    "Australia/Broken_Hill Australia/Canberra>Australia/Sydney "
+    "Australia/Currie>Australia/Hobart Australia/Darwin Australia/Eucla Australia/Hobart "
+    "Australia/LHI>Australia/Lord_Howe Australia/Lindeman Australia/Lord_Howe "
+    "Australia/Melbourne Australia/NSW>Australia/Sydney Australia/North>Australia/Darwin "
+    "Australia/Perth Australia/Queensland>Australia/Brisbane "
+    "Australia/South>Australia/Adelaide Australia/Sydney "
+    "Australia/Tasmania>Australia/Hobart Australia/Victoria>Australia/Melbourne "
+    "Australia/West>Australia/Perth Australia/Yancowinna>Australia/Broken_Hill "
+    "Brazil/Acre>America/Rio_Branco Brazil/DeNoronha>America/Noronha "
+    "Brazil/East>America/Sao_Paulo Brazil/West>America/Manaus CET>Europe/Brussels "
+    "CST6CDT>America/Chicago Canada/Atlantic>America/Halifax "
+    "Canada/Central>America/Winnipeg Canada/Eastern>America/Toronto "
+    "Canada/Mountain>America/Edmonton Canada/Newfoundland>America/St_Johns "
+    "Canada/Pacific>America/Vancouver Canada/Saskatchewan>America/Regina "
+    "Canada/Yukon>America/Whitehorse Chile/Continental>America/Santiago "
+    "Chile/EasterIsland>Pacific/Easter Cuba>America/Havana EET>Europe/Athens "
+    "EST5EDT>America/New_York Egypt>Africa/Cairo Eire>Europe/Dublin Etc/GMT "
+    "Etc/GMT+0>Etc/GMT Etc/GMT+1 Etc/GMT+10 Etc/GMT+11 Etc/GMT+12 Etc/GMT+2 Etc/GMT+3 "
+    "Etc/GMT+4 Etc/GMT+5 Etc/GMT+6 Etc/GMT+7 Etc/GMT+8 Etc/GMT+9 Etc/GMT-0>Etc/GMT "
+    "Etc/GMT-1 Etc/GMT-10 Etc/GMT-11 Etc/GMT-12 Etc/GMT-13 Etc/GMT-14 Etc/GMT-2 Etc/GMT-3 "
+    "Etc/GMT-4 Etc/GMT-5 Etc/GMT-6 Etc/GMT-7 Etc/GMT-8 Etc/GMT-9 Etc/GMT0>Etc/GMT "
+    "Etc/Greenwich>Etc/GMT Etc/UCT>Etc/UTC Etc/UTC Etc/Universal>Etc/UTC Etc/Zulu>Etc/UTC "
+    "Europe/Amsterdam>Europe/Brussels Europe/Andorra Europe/Astrakhan Europe/Athens "
+    "Europe/Belfast>Europe/London Europe/Belgrade Europe/Berlin "
+    "Europe/Bratislava>Europe/Prague Europe/Brussels Europe/Bucharest Europe/Budapest "
+    "Europe/Busingen>Europe/Zurich Europe/Chisinau Europe/Copenhagen>Europe/Berlin "
+    "Europe/Dublin Europe/Gibraltar Europe/Guernsey>Europe/London Europe/Helsinki "
+    "Europe/Isle_of_Man>Europe/London Europe/Istanbul Europe/Jersey>Europe/London "
+    "Europe/Kaliningrad Europe/Kiev>Europe/Kyiv Europe/Kirov Europe/Kyiv Europe/Lisbon "
+    "Europe/Ljubljana>Europe/Belgrade Europe/London Europe/Luxembourg>Europe/Brussels "
+    "Europe/Madrid Europe/Malta Europe/Mariehamn>Europe/Helsinki Europe/Minsk "
+    "Europe/Monaco>Europe/Paris Europe/Moscow Europe/Nicosia>Asia/Nicosia "
+    "Europe/Oslo>Europe/Berlin Europe/Paris Europe/Podgorica>Europe/Belgrade "
+    "Europe/Prague Europe/Riga Europe/Rome Europe/Samara Europe/San_Marino>Europe/Rome "
+    "Europe/Sarajevo>Europe/Belgrade Europe/Saratov Europe/Simferopol "
+    "Europe/Skopje>Europe/Belgrade Europe/Sofia Europe/Stockholm>Europe/Berlin "
+    "Europe/Tallinn Europe/Tirane Europe/Tiraspol>Europe/Chisinau Europe/Ulyanovsk "
+    "Europe/Uzhgorod>Europe/Kyiv Europe/Vaduz>Europe/Zurich Europe/Vatican>Europe/Rome "
+    "Europe/Vienna Europe/Vilnius Europe/Volgograd Europe/Warsaw "
+    "Europe/Zagreb>Europe/Belgrade Europe/Zaporozhye>Europe/Kyiv Europe/Zurich "
+    "GB>Europe/London GB-Eire>Europe/London GMT>Etc/GMT GMT0>Etc/GMT Greenwich>Etc/GMT "
+    "Hongkong>Asia/Hong_Kong Iceland>Africa/Abidjan Indian/Antananarivo>Africa/Nairobi "
+    "Indian/Chagos Indian/Christmas>Asia/Bangkok Indian/Cocos>Asia/Yangon "
+    "Indian/Comoro>Africa/Nairobi Indian/Kerguelen>Indian/Maldives Indian/Mahe>Asia/Dubai "
+    "Indian/Maldives Indian/Mauritius Indian/Mayotte>Africa/Nairobi "
+    "Indian/Reunion>Asia/Dubai Iran>Asia/Tehran Israel>Asia/Jerusalem "
+    "Jamaica>America/Jamaica Japan>Asia/Tokyo Kwajalein>Pacific/Kwajalein "
+    "Libya>Africa/Tripoli MET>Europe/Brussels MST7MDT>America/Denver "
+    "Mexico/BajaNorte>America/Tijuana Mexico/BajaSur>America/Mazatlan "
+    "Mexico/General>America/Mexico_City NZ>Pacific/Auckland NZ-CHAT>Pacific/Chatham "
+    "Navajo>America/Denver PRC>Asia/Shanghai PST8PDT>America/Los_Angeles Pacific/Apia "
+    "Pacific/Auckland Pacific/Bougainville Pacific/Chatham "
+    "Pacific/Chuuk>Pacific/Port_Moresby Pacific/Easter Pacific/Efate "
+    "Pacific/Enderbury>Pacific/Kanton Pacific/Fakaofo Pacific/Fiji "
+    "Pacific/Funafuti>Pacific/Tarawa Pacific/Galapagos Pacific/Gambier "
+    "Pacific/Guadalcanal Pacific/Guam Pacific/Honolulu Pacific/Johnston>Pacific/Honolulu "
+    "Pacific/Kanton Pacific/Kiritimati Pacific/Kosrae Pacific/Kwajalein "
+    "Pacific/Majuro>Pacific/Tarawa Pacific/Marquesas Pacific/Midway>Pacific/Pago_Pago "
+    "Pacific/Nauru Pacific/Niue Pacific/Norfolk Pacific/Noumea Pacific/Pago_Pago "
+    "Pacific/Palau Pacific/Pitcairn Pacific/Pohnpei>Pacific/Guadalcanal "
+    "Pacific/Ponape>Pacific/Guadalcanal Pacific/Port_Moresby Pacific/Rarotonga "
+    "Pacific/Saipan>Pacific/Guam Pacific/Samoa>Pacific/Pago_Pago Pacific/Tahiti "
+    "Pacific/Tarawa Pacific/Tongatapu Pacific/Truk>Pacific/Port_Moresby "
+    "Pacific/Wake>Pacific/Tarawa Pacific/Wallis>Pacific/Tarawa "
+    "Pacific/Yap>Pacific/Port_Moresby Poland>Europe/Warsaw Portugal>Europe/Lisbon "
+    "ROK>Asia/Seoul Singapore>Asia/Singapore SystemV/AST4 SystemV/AST4ADT SystemV/CST6 "
+    "SystemV/CST6CDT SystemV/EST5 SystemV/EST5EDT SystemV/HST10 SystemV/MST7 "
+    "SystemV/MST7MDT SystemV/PST8 SystemV/PST8PDT SystemV/YST9 SystemV/YST9YDT "
+    "Turkey>Europe/Istanbul UCT>Etc/UTC US/Alaska>America/Anchorage "
+    "US/Aleutian>America/Adak US/Arizona>America/Phoenix US/Central>America/Chicago "
+    "US/East-Indiana>America/Indiana/Indianapolis US/Eastern>America/New_York "
+    "US/Hawaii>Pacific/Honolulu US/Indiana-Starke>America/Indiana/Knox "
+    "US/Michigan>America/Detroit US/Mountain>America/Denver "
+    "US/Pacific>America/Los_Angeles US/Samoa>Pacific/Pago_Pago UTC>Etc/UTC "
+    "Universal>Etc/UTC W-SU>Europe/Moscow WET>Europe/Lisbon Zulu>Etc/UTC "))
+;; (ids . links): the ids in order, and a table of id -> its link's target or #t
+(define tzp-zone-index #f)
+(define (tzp-zones)
+  (or tzp-zone-index
+      (let ((s (utf8->string tzp-zone-table)) (targets (make-hashtable string-hash string=?)))
+        (let loop ((i 0) (start 0) (link #f) (ids '()))
+          (cond
+            ((fx=? i (string-length s))
+             (let ((index (cons (reverse ids) targets)))
+               (when jolt-mt? (memory-order-release))
+               (set! tzp-zone-index index)
+               index))
+            ((char=? (string-ref s i) #\>) (loop (fx+ i 1) start i ids))
+            ((char=? (string-ref s i) #\space)
+             (let ((id (substring s start (or link i))))
+               (hashtable-set! targets id (if link (substring s (fx+ link 1) i) #t))
+               (loop (fx+ i 1) (fx+ i 1) #f (cons id ids))))
+            (else (loop (fx+ i 1) start link ids)))))))
+(define (tzp-zone-ids) (car (tzp-zones)))
+(define (tzp-listed-zone? id) (and (hashtable-ref (cdr (tzp-zones)) id #f) #t))
+(define (tzp-link-target zone)
+  (and (string? zone)
+       (let ((t (hashtable-ref (cdr (tzp-zones)) zone #f))) (and (string? t) t))))
+
+;; The zones whose rules are the JDK's and not the tz database's. EST, MST and HST
+;; are one offset for all time, where the database has made them links to places.
+(define (tzp-jdk-entry zone)
+  (cond ((assoc zone '(("EST" . "EST5") ("MST" . "MST7") ("HST" . "HST10")))
+         => (lambda (z) (tzp-fixed-entry (tzp-parse-posix-tz (cdr z)))))
+        (else (tzp-systemv-entry zone))))
+(define (tzp-fixed-entry rule)
+  (vector '#() '#() '#() (vector-ref rule 1) (vector-ref rule 2) rule))
+;; No host has a file for a SystemV zone: System V's rules, from 1900 on, for the
+;; hours and letters in the name (SystemV/EST5EDT). Daylight time ran from the last
+;; Sunday of April to the last of October but for the two years the US moved it.
+(define (tzp-systemv-entry zone)
+  (and (fx>? (string-length zone) 8) (string=? (substring zone 0 8) "SystemV/") (tzp-listed-zone? zone)
+       (let* ((tz (substring zone 8 (string-length zone)))
+              (daylight? (char-alphabetic? (string-ref tz (fx- (string-length tz) 1))))
+              (rule (lambda (dates) (tzp-parse-posix-tz (if daylight? (string-append tz "," dates) tz))))
+              (usual (rule "M4.5.0,M10.5.0"))
+              (off (vector-ref usual 1)) (ab (vector-ref usual 2)))
+         (if (not daylight?)
+             (tzp-fixed-entry usual)
+             (let loop ((y 1975) (trans '()) (offs '()) (abs '()))
+               (if (fx<? y 1900)
+                   (vector (list->vector trans) (list->vector offs) (list->vector abs) off ab usual)
+                   (let ((r (case y ((1974) (rule "M1.1.0,M11.5.0")) ((1975) (rule "M2.5.0,M10.5.0")) (else usual)))
+                         (days (tzp-days-from-year y)) (leap? (tzp-leap-year? y))
+                         (dst (vector-ref usual 3)))
+                     (loop (fx- y 1)
+                           (cons* (tzp-posix-trans-utc (vector-ref r 5) days leap? off)
+                                  (tzp-posix-trans-utc (vector-ref r 6) days leap? dst) trans)
+                           (cons* dst off offs)
+                           (cons* (vector-ref usual 4) ab abs)))))))))
 
 (define (tzp-tzif-lookup-entry zone)
   (and (string? zone)
@@ -772,8 +1020,9 @@
              ((eq? hit 'miss) #f)
              ((not (tzp-tzif-valid-zone? zone)) #f)
              (else
-              (let* ((bv     (tzp-tzif-read-zone tzp-tzif-dir zone))
-                     (parsed (and bv (guard (e (#t #f)) (tzp-tzif-parse-bytes bv)))))
+              (let ((parsed (or (tzp-jdk-entry zone)
+                                (let ((bv (tzp-tzif-read-zone tzp-tzif-dir zone)))
+                                  (and bv (guard (e (#t #f)) (tzp-tzif-parse-bytes bv)))))))
                 (jolt-with-mutex tzp-tzif-mu
                   (let ((again (hashtable-ref tzp-tzif-backing zone #f)))
                     (cond

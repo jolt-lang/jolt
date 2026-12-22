@@ -369,7 +369,7 @@
   (let [s (bit-and (cond (nil? x) (null-narrow "shortValue")
                          (char? x) (num x)
                          :else (unchecked-int x)) 0xffff)] (if (< s 32768) s (- s 65536))))
-(defn unchecked-char [x] (char (bit-and (unchecked-long x) 0xffff)))
+(defn unchecked-char [x] (if (char? x) x (char (bit-and (unchecked-long x) 0xffff))))
 ;; unchecked-float rounds to single precision (flsingle) in converters.ss.
 (defn unchecked-double [x] (double x))
 

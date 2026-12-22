@@ -2486,18 +2486,18 @@
            (if (jolt-reduced? acc2)
                (jolt-reduced-val acc2)
                (rec acc2 (seq-step s)))))))))
-;; A user type's (record, deftype, reify) own impl of a clojure.core.protocols
-;; reduce protocol, declared in its body or extended to it, or #f. A type files
-;; its impl under the protocol's qualified key, or under its bare name when it
-;; named the protocol before clojure.core.protocols was loaded
-;; (30-macros.clj protocol-key), so both are asked. protocols.ss sets it. Only
-;; user types are asked: jolt's own collections reduce natively, and a host
-;; without the protocol layer consults none.
-(define jolt-user-reduce-impl (lambda (qualified bare method coll) #f))
+;; A program's impl of a clojure.core.protocols reduce protocol for COLL, or #f
+;; where core's own reduction is the one to run: a record, deftype or reify's own,
+;; or one extended to a host class or interface COLL is an instance of. Each hook
+;; is #f, one test per reduce, until a program registers such an impl; then
+;; protocols.ss sets it (note-reduce-impl!). A vector always reduces natively, and
+;; a host without the protocol layer consults none.
+(define jolt-reduce-ext #f)
+(define jolt-reduce-kv-ext #f)
 (define-syntax user-coll-reduce
-  (syntax-rules ()
-    ((_ coll) (and (or (jrec? coll) (jreify? coll))
-                   (jolt-user-reduce-impl "clojure.core.protocols/CollReduce" "CollReduce" "coll-reduce" coll)))))
+  (syntax-rules () ((_ coll) (and jolt-reduce-ext (jolt-reduce-ext coll)))))
+(define-syntax user-kv-reduce
+  (syntax-rules () ((_ coll) (and jolt-reduce-kv-ext (jolt-reduce-kv-ext coll)))))
 ;; IReduceInit without IReduce or Iterable: a no-init reduce has nothing to
 ;; drive it. The JVM's CollReduce arm for IReduceInit casts to IReduce here, so
 ;; the answer is that ClassCastException. A record is Iterable as a map.
@@ -2561,8 +2561,9 @@
      ;; an IReduceInit with nothing else to reduce it by refuses.
      (cond
        ;; a plain defrecord reduces its entries (records-coll.ss jrec-plain?):
-       ;; it declares none of IReduce, CollReduce or IReduceInit
-       ((and (jrec? coll) (jrec-plain? coll))
+       ;; it declares none of IReduce, CollReduce or IReduceInit, though an
+       ;; interface it implements may have been extended to CollReduce
+       ((and (jrec? coll) (jrec-plain? coll) (not (user-coll-reduce coll)))
         (let ((es (jrec-plain-entries coll)))
           (if (null? es) (jolt-invoke f) (reduce-list f (car es) (cdr es)))))
        ;; The method's answer is reduce's, a Reduced included, as the JVM's
@@ -2588,14 +2589,29 @@
      (cond
        ((and (pvec? coll) (eq? f jolt-conj!) (transient-pvec-inserter init))
         => (lambda (insert!) (insert! init coll)))
-       ((string? coll) (reduce-string f init coll))
-       ((and (jrec? coll) (jrec-plain? coll)) (reduce-list f init (jrec-plain-entries coll)))
+       ((and (string? coll) (not (user-coll-reduce coll))) (reduce-string f init coll))
+       ((and (jrec? coll) (jrec-plain? coll) (not (user-coll-reduce coll))) (reduce-list f init (jrec-plain-entries coll)))
        ((iface-method coll "reduce" 3)
         => (lambda (m) (jolt-invoke m coll f init)))
        ((user-coll-reduce coll) => (lambda (m) (jolt-invoke m coll f init)))
        ((and jolt-reduce-iter-hook (jolt-reduce-iter-hook coll)) => (lambda (it) (reduce-iterator f init it)))
        ((and jolt-reduce-elems-hook (jolt-reduce-elems-hook coll)) => (lambda (xs) (reduce-list f init xs)))
        (else (reduce-seq f init (jolt-seq coll)))))))
+
+;; reduce asking no protocol, only the source's own reduce method: what set folds
+;; with (the reference's reduce1) and what CollReduce's defaults run, so that a
+;; type's impl can call one without coming back to itself.
+(define jolt-reduce1
+  (case-lambda
+    ((f coll)
+     (if (and (user-coll-reduce coll) (not (declares-ireduce? coll)))
+         (let ((s (jolt-seq coll)))
+           (if (jolt-nil? s) (jolt-invoke f) (reduce-seq f (seq-first s) (seq-step s))))
+         (jolt-reduce f coll)))
+    ((f init coll)
+     (if (and (user-coll-reduce coll) (not (iface-method coll "reduce" 3)))
+         (reduce-seq f init (jolt-seq coll))
+         (jolt-reduce f init coll)))))
 
 ;; Fold through a transient so a pvec/pmap/pset target is built in O(n): a
 ;; persistent pvec-conj copies its whole backing vector each step, making a naive
@@ -2664,7 +2680,7 @@
          (jolt-persistent! t))))
     ;; ...and a plain record into a map the same way: its slots and extension
     ;; map straight into the transient, no entry objects (records-coll.ss)
-    ((and (pmap? to) (jrec? from) (jrec-plain? from))
+    ((and (pmap? to) (jrec? from) (jrec-plain? from) (not (user-coll-reduce from)))
      (meta-carry to
        (let ((t (jolt-transient-new to)))
          (jrec-plain-kv-reduce from (lambda (acc k v) (tmap-put! t k v) acc) #f)
@@ -2784,22 +2800,26 @@
 ;; entries; jolt keeps the one rule (known-divergences.edn).
 (define (jolt-reduce-kv f init coll)
   (cond
+    ;; a program's own IKVReduce impl first, as the JVM's protocol dispatch
+    ;; prefers the type's extension to the interface's
+    ((user-kv-reduce coll) => (lambda (m) (jolt-invoke m coll f init)))
+    (else (jolt-reduce-kv1 f init coll))))
+;; reduce-kv past IKVReduce, which is also what that protocol's defaults run
+(define (jolt-reduce-kv1 f init coll)
+  (cond
     ;; a plain record has no reduce impl of its own (records-coll.ss
     ;; jrec-map-method-names): it folds its slots
-    ((and (jrec? coll) (jrec-plain? coll)) (jolt-reduce-kv-fold f init coll))
-    ;; a user type's own IKVReduce impl first, as the JVM's protocol dispatch
-    ;; prefers the type's extension to the interface's
-    ((and (or (jrec? coll) (jreify? coll)) (jolt-user-reduce-impl "clojure.core.protocols/IKVReduce" "IKVReduce" "kv-reduce" coll))
-     => (lambda (m) (jolt-invoke m coll f init)))
+    ((and (jrec? coll) (jrec-plain? coll) (not (user-coll-reduce coll)))
+     (jolt-reduce-kv-fold f init coll))
     ;; a type's own kvreduce answers as it returns — reduced or not, as the
     ;; reference's IKVReduce arm hands back .kvreduce's value untouched
     ((and (not (pmap? coll)) (not (pvec? coll)) (not (jolt-nil? coll))
           (not (jolt-reduce-kv-entries coll))
           (iface-method coll "kvreduce" 3))
      => (lambda (m) (jolt-invoke m coll f init)))
-    ;; the JVM's map and Object arms are a reduce over the entries, so a user
-    ;; type's CollReduce impl drives it, its answer reduce-kv's
-    ((user-coll-reduce coll) => (lambda (m) (jolt-invoke m coll (entry-kv-step f) init)))
+    ;; the JVM's Object arm is a reduce over the entries, so a CollReduce impl
+    ;; drives it, its answer reduce-kv's; core's maps reduce themselves
+    ((and (not (pmap? coll)) (not (htable-sorted-map? coll)) (user-coll-reduce coll)) => (lambda (m) (jolt-invoke m coll (entry-kv-step f) init)))
     (else (jolt-reduce-kv-fold f init coll))))
 ;; f over a source's elements as entries: a java.util.Map$Entry's key and value,
 ;; or the ClassCastException of that cast for anything else (a vector included).

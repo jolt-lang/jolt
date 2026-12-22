@@ -336,9 +336,28 @@
                       (jolt-seq (advance-by (cadr shape) s))))))
 (define jolt-partition
   (case-lambda
-    ((n coll) (jolt-make-lazy-src lz-partition (list (->idx n) (->idx n) #f #f) coll))
-    ((n step coll) (jolt-make-lazy-src lz-partition (list (->idx n) (->idx step) #f #f) coll))
-    ((n step pad coll) (jolt-make-lazy-src lz-partition (list (->idx n) (->idx step) #t pad) coll))))
+    ((n coll) (partition-src n n #f #f coll))
+    ((n step coll) (partition-src n step #f #f coll))
+    ((n step pad coll) (partition-src n step #t pad coll))))
+(define (partition-src n step has-pad pad coll)
+  (jolt-make-lazy-src (if (and (fixnum? n) (fixnum? step)) lz-partition lz-partition-any)
+                      (list n step has-pad pad) coll))
+;; A size or step that is no fixnum is the reference's definition as written:
+;; nothing is refused until a partition is asked for, and a partition is full when
+;; its count is = to n, which no count is to 2.0 or 1.5.
+(define lz-partition-any
+  (register-lazy-src! 'partition-any
+    (lambda (shape coll)
+      (let ((n (car shape)) (step (cadr shape)) (has-pad (caddr shape)) (pad (cadddr shape)) (s (jolt-seq coll)))
+        (if (jolt-nil? s) jolt-empty-list
+            (let* ((part (seq->list (jolt-seq (jolt-take n s)))) (p (if (null? part) jolt-empty-list (list->cseq part))))
+              (cond
+                ((jolt=2 n (length part))
+                 (cseq-lazy p (make-lazy-src lz-partition-any shape (jolt-nthrest s step))))
+                (has-pad
+                 (cseq-lazy (jolt-take n (list->cseq (append part (seq->list (jolt-seq pad)))))
+                            (make-lazy-src lz-empty #f #f)))
+                (else jolt-empty-list))))))))
 (define (take-n n s)               ; -> (values list-of-first-n remaining-seq taken-count)
   (let loop ((n n) (s s) (acc '()))
     (if (or (fx<=? n 0) (jolt-nil? s))

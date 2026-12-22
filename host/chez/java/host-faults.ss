@@ -168,7 +168,7 @@
     (" is not an exact integer" . "java.lang.Number") (" is not an integer" . "java.lang.Number")
     (" is not a string" . "java.lang.String") (" is not a character" . "java.lang.Character")))
 (define fault-record-classes
-  '((jolt-agent . "clojure.lang.Agent") (jolt-ref . "clojure.lang.Ref") (jvol . "clojure.lang.Volatile")
+  '((jolt-agent . "clojure.lang.Agent") (jolt-ref . "clojure.lang.Ref")
     (matcher-t . "java.util.regex.Matcher") (regex-t . "java.util.regex.Pattern")
     (symbol-t . "clojure.lang.Symbol") (keyword-t . "clojure.lang.Keyword") (var-cell . "clojure.lang.Var")
     (pvec . "clojure.lang.IPersistentVector") (pmap . "clojure.lang.IPersistentMap")
@@ -192,11 +192,7 @@
                       ((jolt-nil? x)
                        ;; the arithmetic a count or an index meets first asks a
                        ;; null its class
-                       (cond ((string=? to "java.lang.Number") (jolt-null-invoke "Object.getClass()" "x"))
-                             ;; only vreset! writes one (natives-transduce.ss)
-                             ((string=? to "clojure.lang.Volatile")
-                              (jolt-null-invoke "clojure.lang.Volatile.reset(Object)" "vol"))
-                             (else #f)))
+                       (and (string=? to "java.lang.Number") (jolt-null-invoke "Object.getClass()" "x")))
                       ((number? x) (and (not (string=? to "java.lang.Number")) (wrong-type-cast-message x to)))
                       ((or (pair? x) (null? x) (vector? x) (symbol? x)) #f)
                       (else (wrong-type-cast-message x to))))))))
