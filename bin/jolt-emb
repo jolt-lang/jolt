@@ -26,6 +26,11 @@
 #                       then ninja && ninja install. The esp32 target uses the
 #                       call0 ABI because the stock xtensa picolibc/libgcc are
 #                       windowed (entry/retw), which faults under QEMU's esp32.
+#   JOLT_EMB_softfp     GCC libgcc/soft-fp source dir for the esp32 target's
+#                       call0 double soft-float (auto-discovered under
+#                       /nix/store/*gcc*-src/libgcc/soft-fp if unset). The stock
+#                       xtensa libgcc soft-float is windowed, so it is recompiled
+#                       call0 from these portable C sources at build time.
 #
 # Examples:
 #   jolt-emb build host emb/demo/hello.jolt
@@ -72,17 +77,56 @@ build_arduino() {
   echo "flash: avrdude -c usbasp -p m328p -U flash:w:$hex:i   (or avrdude -c arduino)"
 }
 
+# ---- call0 soft-float (double) -------------------------------------------
+# The stock xtensa-esp-elf libgcc soft-float routines are windowed
+# (entry/retw) and fault under the call0 ABI this firmware uses. Rather than
+# hand-write IEEE arithmetic (error-prone), compile GCC's own portable soft-fp
+# C sources for call0; emb/bsp/sfp-machine.h supplies the Xtensa machine half.
+# The soft-fp source tree is located via $JOLT_EMB_softfp, else auto-discovered
+# under /nix/store.
+softfp_dir() {
+  if [ -n "${JOLT_EMB_softfp:-}" ] && [ -f "$JOLT_EMB_softfp/soft-fp.h" ]; then
+    printf '%s\n' "$JOLT_EMB_softfp"; return 0
+  fi
+  local d
+  for d in /nix/store/*gcc*-src/libgcc/soft-fp; do
+    [ -f "$d/soft-fp.h" ] && { printf '%s\n' "$d"; return 0; }
+  done
+  return 1
+}
+
+# Compile the double soft-float routines the runtime needs into $1 as call0
+# objects (function-sectioned so --gc-sections can drop unused ones); the
+# resulting object paths are appended to the global SOFTFP_OBJS array.
+build_softfp() {
+  local out="$1" gcc="$2" sf f o
+  sf="$(softfp_dir)" || die "GCC soft-float sources not found; set JOLT_EMB_softfp to a libgcc/soft-fp directory"
+  mkdir -p "$out"
+  for f in adddf3 subdf3 muldf3 divdf3 eqdf2 gedf2 ledf2 unorddf2 negdf2 \
+           fixdfsi fixdfdi floatsidf floatdidf floatunsidf floatundidf; do
+    [ -f "$sf/$f.c" ] || die "soft-float source missing: $sf/$f.c"
+    o="$out/$f.o"
+    "$gcc" -mdynconfig=xtensa_esp32.so -mabi=call0 -Os -ffunction-sections -fdata-sections \
+      -I"$sf" -I"$BSP" -c "$sf/$f.c" -o "$o" || die "soft-float compile failed: $f"
+    SOFTFP_OBJS+=("$o")
+  done
+}
+
 build_esp32() {
   local c="$1" elf="$2"
   local gcc="$XTENSA_DIR/bin/xtensa-esp32-elf-gcc"
   [ -x "$gcc" ] || die "xtensa-esp32-elf-gcc not found at $gcc (set XTENSA_DIR)"
   [ -f "$PICOLIBC/libc.a" ] || die "call0 picolibc not found at $PICOLIBC/libc.a (set JOLT_EMB_picolibc; see header)"
-  # call0 ABI: app + runtime + helpers + call0 reset vector, against call0 picolibc.
+  # call0 soft-float from GCC's portable soft-fp sources (preempts the windowed
+  # libgcc versions, which would fault under call0).
+  SOFTFP_OBJS=()
+  build_softfp "$OUT/softfp" "$gcc"
+  # call0 ABI: app + runtime + helpers + soft-float + call0 reset vector, against call0 picolibc.
   "$gcc" -mdynconfig=xtensa_esp32.so -mabi=call0 -Os -ffunction-sections -fdata-sections -I"$RT" \
     "$c" "$RT/jolt_emb.c" "$BSP/bsp_esp32.c" "$BSP/bsp_syscalls.c" \
-    "$BSP/esp32_helpers.c" "$BSP/startup_esp32_call0.S" \
+    "$BSP/esp32_helpers.c" "${SOFTFP_OBJS[@]}" "$BSP/startup_esp32_call0.S" \
     -nostartfiles -e je_esp32_reset \
-    -T "$PICOLIBC/picolibc.ld" "$PICOLIBC/libc.a" \
+    -T "$PICOLIBC/picolibc.ld" -T "$BSP/esp32_checks.ld" "$PICOLIBC/libc.a" \
     -Wl,--defsym=__flash=0x40080000 -Wl,--defsym=__flash_size=0x40000 \
     -Wl,--defsym=__ram=0x3ffae000 -Wl,--defsym=__ram_size=0x52000 \
     -Wl,--gc-sections -Wl,-Map,"${elf%.elf}.map" -o "$elf" 2>"$elf.linklog" || die "esp32 link failed (see $elf.linklog)"
