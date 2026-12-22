@@ -43,9 +43,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- `into` with a transducer builds a vector, map or set target through a
-  transient, as the JVM does: 1.7x faster into a vector, 3.3x into a set, 2.5x
-  into a map.
+- `into` with a transducer builds a vector, map or set target once, at the
+  end, instead of conj'ing persistently per element: 1.6x faster into a vector,
+  3.2x into a set, 2.3x into a map. The fold keeps the output so far immutable,
+  so resuming a continuation captured in a step still sees it as it was.
 - **A rebuild loads the stdlib namespaces it emits from the AOT cache.** A
   build emits from source, so it skipped the binary's embedded fasls and
   compiled jolt.time, jolt.socket and the rest from source every time; they

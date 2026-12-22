@@ -200,23 +200,40 @@
 ;; (into to xform from): transduce `from` through `xform` with conj as the rf.
 (define (into-xform to xform from)
   (if (htable-sorted? to) (sorted-into to xform from) (into-xform-conj to xform from)))
+;; What (into to xform from) folds onto for an editable target: the elements
+;; kept so far, newest first, in an immutable list. A step of the xform can
+;; capture a continuation, and resuming it must see the output as it was at
+;; capture time, even after completion (trace-smoke.sh re-entry), so the fold
+;; cannot write into a transient the way the JVM's rf does. The list costs one
+;; cons and one of these per element, against a pvec-conj copying the vector's
+;; tail; the target is built once, through a transient, in the completion.
+(define-record-type into-acc (fields items) (nongenerative jolt-into-acc-v1))
+(define into-acc-empty (make-into-acc '()))
+(define (into-acc-conj acc x) (make-into-acc (cons x (into-acc-items acc))))
+(define (into-acc-build to acc)
+  (let ((t (jolt-transient-new to)))
+    (let loop ((xs (reverse (into-acc-items acc))))
+      (if (pair? xs) (begin (jolt-conj! t (car xs)) (loop (cdr xs)))))
+    (meta-carry to (jolt-persistent! t))))
 (define (into-xform-conj to xform from)
   ;; The JVM's is (transduce xform rf to from) and answers as transduce does.
   ;; Its rf for an editable target conj!s onto a transient and completes with
   ;; persistent! and to's meta, so a value a self-reducing source answers in
   ;; place of the transient (a Reduced included) is persistent!'s
-  ;; ClassCastException. For anything else it is conj, whose completion is
-  ;; identity: that folds with into's conj (seq.ss into-conj-step) and finishes
-  ;; in the completion. Either way the meta goes on in the COMPLETION, so a
-  ;; value that skips it (halt-when's) comes back untouched.
+  ;; ClassCastException. Here the fold for an editable target is into-acc's,
+  ;; with the same completion. For anything else it is conj, whose completion
+  ;; is identity: that folds with into's conj (seq.ss into-conj-step) and
+  ;; finishes in the completion. Either way the meta goes on in the
+  ;; COMPLETION, so a value that skips it (halt-when's) comes back untouched.
   (let*-values (((editable?) (or (pvec? to) (pmap? to) (pset? to)))
                 ((step finish)
                  (if editable?
-                     (values jolt-conj! (lambda (c) (meta-carry to (jolt-persistent! c))))
+                     (values into-acc-conj
+                             (lambda (c) (if (into-acc? c) (into-acc-build to c) (jolt-persistent! c))))
                      (into-conj-step to from)))
                 ((conj-rf) (case-lambda ((c) (finish c)) ((c x) (step c x)))))
     (let ((xrf (jolt-invoke xform conj-rf)))
-      (jolt-invoke xrf (jolt-reduce xrf (if editable? (jolt-transient-new to) to) from)))))
+      (jolt-invoke xrf (jolt-reduce xrf (if editable? into-acc-empty to) from)))))
 
 ;; A native vector (including an RRB slice tagged as a SubVector) has its
 ;; own logical count and leaves. Only the predicate and mapper call out.
