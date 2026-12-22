@@ -749,10 +749,18 @@
 ;; one file per zone, and then bionic's bundles for a zone that directory does
 ;; not have.
 (define (tzp-tzif-read-zone tzdir zone)
-  (if tzdir
-      (tzp-tzif-read-file (tzp-tzif-join-path tzdir zone))
-      (or (tzp-tzif-read-file (tzp-tzif-join-path tzp-tzif-default-dir zone))
-          (tzp-bionic-read-bundles zone))))
+  (define (read-as zone)
+    (if tzdir
+        (tzp-tzif-read-file (tzp-tzif-join-path tzdir zone))
+        (or (tzp-tzif-read-file (tzp-tzif-join-path tzp-tzif-default-dir zone))
+            (tzp-bionic-read-bundles zone))))
+  (or (read-as zone)
+      (let ((link (and (string? zone) (assoc zone tzp-legacy-links)))) (and link (read-as (cdr link))))))
+;; The tz database's own links for the three abbreviations that are zone ids to
+;; the JVM. Debian and Ubuntu ship them in tzdata-legacy, which a plain install
+;; leaves out.
+(define tzp-legacy-links
+  '(("EST" . "America/Panama") ("MST" . "America/Phoenix") ("HST" . "Pacific/Honolulu")))
 
 (define (tzp-tzif-lookup-entry zone)
   (and (string? zone)

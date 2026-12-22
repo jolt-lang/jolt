@@ -570,14 +570,31 @@
 (define tz-probe-jan 1767225600)         ; 2026-01-01T00:00:00Z
 (define tz-probe-jul 1782864000)         ; 2026-07-01T00:00:00Z
 
+;; The three-letter ids TimeZone knows besides the tz database's own, and the
+;; region each stands for (ZoneId.SHORT_IDS; EST, MST and HST are zones already).
+(define tz-short-ids
+  '(("ACT" . "Australia/Darwin") ("AET" . "Australia/Sydney") ("AGT" . "America/Argentina/Buenos_Aires")
+    ("ART" . "Africa/Cairo") ("AST" . "America/Anchorage") ("BET" . "America/Sao_Paulo")
+    ("BST" . "Asia/Dhaka") ("CAT" . "Africa/Harare") ("CNT" . "America/St_Johns")
+    ("CST" . "America/Chicago") ("CTT" . "Asia/Shanghai") ("EAT" . "Africa/Addis_Ababa")
+    ("ECT" . "Europe/Paris") ("IET" . "America/Indiana/Indianapolis") ("IST" . "Asia/Kolkata")
+    ("JST" . "Asia/Tokyo") ("MIT" . "Pacific/Apia") ("NET" . "Asia/Yerevan")
+    ("NST" . "Pacific/Auckland") ("PLT" . "Asia/Karachi") ("PNT" . "America/Phoenix")
+    ("PRT" . "America/Puerto_Rico") ("PST" . "America/Los_Angeles") ("SST" . "Pacific/Guadalcanal")
+    ("VST" . "Asia/Ho_Chi_Minh")))
+(define (tz-region id)
+  (cond ((and (fx=? (string-length id) 3) (assoc id tz-short-ids)) => cdr)
+        (else id)))
+
 (define (tz-offset-seconds id epoch-secs)
-  (or (tz-custom-offset id) (tzp-tz-offset id epoch-secs) 0))
+  (or (tz-custom-offset id) (tzp-tz-offset (tz-region id) epoch-secs) 0))
 
 ;; The JVM's raw offset is standard time. DST only ever adds, so the smaller of a
 ;; midwinter and a midsummer probe is standard time in either hemisphere.
 (define (tz-raw-offset-seconds id)
   (or (tz-custom-offset id)
-      (let ((a (tzp-tz-offset id tz-probe-jan)) (b (tzp-tz-offset id tz-probe-jul)))
+      (let* ((zone (tz-region id))
+             (a (tzp-tz-offset zone tz-probe-jan)) (b (tzp-tz-offset zone tz-probe-jul)))
         (and a b (min a b)))
       0))
 
@@ -758,7 +775,7 @@
           ((member id '("UTC" "GMT" "UT")) id)
           ((tz-custom-offset id) id)
           ((timezone? zone) (tz-abbrev-cached zone id ms))
-          ((tzp-tz-abbrev id (inst-floor-div (exact (truncate ms)) 1000)) => values)
+          ((tzp-tz-abbrev (tz-region id) (inst-floor-div (exact (truncate ms)) 1000)) => values)
           (else id))))
 ;; A zone's short name follows its offset (EST at -05:00, EDT at -04:00), so a
 ;; TimeZone keeps the last (offset . name) it answered in slot 2, one immutable
@@ -770,7 +787,7 @@
          (last (vector-ref st 2)))
     (if (and last (eqv? (car last) off))
         (cdr last)
-        (let ((name (or (tzp-tz-abbrev id (inst-floor-div (exact (truncate ms)) 1000)) id)))
+        (let ((name (or (tzp-tz-abbrev (tz-region id) (inst-floor-div (exact (truncate ms)) 1000)) id)))
           (vector-set! st 2 (cons off name))
           name))))
 ;; A local-clock reading in `zone` (a civil time taken as if it were UTC) to
@@ -781,8 +798,82 @@
          (ms1 (- local o1))
          (o2 (tz-offset-ms zone ms1)))
     (- local o2)))
+;; TimeZone.getTimeZone(id): a zone of the tz database and a short id keep their
+;; id, GMT+h, +hh, +hmm, +hhmm, +h:mm, +hh:mm and +hh:mm:ss are written out as
+;; GMT+hh:mm, and everything else is GMT.
+(define (tz-gmt-custom-id id)            ; the normalized id | #f
+  (let ((n (string-length id)))
+    (define (digits lo hi)               ; the number in id[lo, hi) | #f
+      (let loop ((i lo) (v 0))
+        (cond ((fx=? i hi) v)
+              ((tzp-ascii-digit? (string-ref id i))
+               (loop (fx+ i 1) (fx+ (fx* v 10) (fx- (char->integer (string-ref id i)) 48))))
+              (else #f))))
+    (define (colon? i) (char=? (string-ref id i) #\:))
+    (define (two v) (if (fx<? v 10) (string-append "0" (number->string v)) (number->string v)))
+    (define (make h m sec)
+      (and h m (fx<=? h 23) (fx<=? m 59) (or (not sec) (fx<=? sec 59))
+           (string-append (substring id 0 4) (two h) ":" (two m)
+                          (if (and sec (fx>? sec 0)) (string-append ":" (two sec)) ""))))
+    (case (fx- n 4)
+      ((1 2) (make (digits 4 n) 0 #f))
+      ((3) (make (digits 4 5) (digits 5 7) #f))
+      ((4) (if (colon? 5)
+               (make (digits 4 5) (digits 6 8) #f)
+               (make (digits 4 6) (digits 6 8) #f)))
+      ((5) (and (colon? 6) (make (digits 4 6) (digits 7 9) #f)))
+      ((8) (and (colon? 6) (colon? 9)
+                (let ((sec (digits 10 12))) (and sec (make (digits 4 6) (digits 7 9) sec)))))
+      (else #f))))
+;; Every part of a zone's name starts with a capital, which the tz directory's
+;; other files do not, nor a name a case-insensitive file system answers to.
+(define (tz-name-shape? id)
+  (let ((n (string-length id)))
+    (let loop ((i 0) (start? #t))
+      (cond ((fx=? i n) (not start?))
+            ((and start? (not (char<=? #\A (string-ref id i) #\Z))) #f)
+            (else (loop (fx+ i 1) (char=? (string-ref id i) #\/)))))))
+(define (tz-known-id? id)
+  (or (string=? id "GMT") (string=? id "UTC") (not (eq? id (tz-region id)))
+      (and (tz-name-shape? id) (not (member id '("Factory" "ROC")))
+           ;; a host with no tz files cannot tell, and keeps the id
+           (or (tzp-tzif-lookup-entry id) (not (tzp-tzif-lookup-entry "America/New_York")))
+           #t)))
+;; The last id asked for and what it came to, one immutable pair in one slot, so
+;; a format in a loop does not work its zone's id out again each time.
+;;
+;; An argument that is not a string is a ZoneId, whose own spellings
+;; getTimeZone(String) does not take: see tz-zone-id-spelling.
+(define tz-last-get '("UTC" . "UTC"))
+(define (timezone-get id)
+  (let ((id (cond ((string? id) id)
+                  ((jolt-nil? id) (throw-jvm 'NullPointerException jolt-nil))
+                  (else (tz-zone-id-spelling (jolt-str-render-one id)))))
+        (last tz-last-get))
+    (if (string=? id (car last))
+        (timezone-of (cdr last))
+        (let ((known (tz-java-id id)))
+          ;; a StringBuilder's string may change under the pair: keep a copy
+          (set! tz-last-get (cons (string-copy id) known))
+          (timezone-of known)))))
+;; getTimeZone(ZoneId): the TimeZone id a ZoneId's id stands for. An offset, bare
+;; or after UTC, UT or GMT, is a GMT custom id, and Z is UTC; a region is itself.
+(define (tz-zone-id-spelling id)
+  (let ((body (tz-strip-gmt id)))
+    (cond ((string=? id "Z") "UTC")
+          ((and (fx>? (string-length body) 0) (memv (string-ref body 0) '(#\+ #\-)))
+           (string-append "GMT" body))
+          (else id))))
+(define (tz-java-id id)
+  (cond ((and (fx>? (string-length id) 4) (string=? (substring id 0 3) "GMT")
+              (memv (string-ref id 3) '(#\+ #\-)))
+         (or (tz-gmt-custom-id id) "GMT"))
+        ((tz-known-id? id) id)
+        (else "GMT")))
 (define timezone-statics
-  (list (cons "getTimeZone" timezone-of)
+  (list (cons "SHORT" 0)
+        (cons "LONG" 1)
+        (cons "getTimeZone" timezone-get)
         (cons "getDefault" (lambda () (timezone-of (system-tz-id))))
         (cons "setDefault" (lambda (tz) (set! tz-default-override (if (jolt-nil? tz) #f (tz-id tz))) jolt-nil))))
 (register-class-statics! "TimeZone" timezone-statics)
@@ -1158,7 +1249,7 @@
       (let-values (((ms zone) (fmt-dt-ms+zone a)))
         (if (not ms)
             (jolt-throw (jolt-host-throwable "java.util.IllegalFormatConversionException"
-                                             (string-append (string sub) " != " (jolt-class-name a))))
+                                             (string-append (string sub) " != " (jolt-class-label a))))
             (let* ((off-ms (tz-offset-ms zone ms))
                    (f (inst-fields (+ ms off-ms)))
                    (hh (list-ref f 3)))

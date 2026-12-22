@@ -969,7 +969,7 @@
     (else (let loop ((as jolt-seq-arms))
             (cond ((null? as) (jolt-throw (jolt-host-throwable "java.lang.IllegalArgumentException"
                                           (string-append "Don't know how to create ISeq from: "
-                                                         (guard (e (#t "?")) (jolt-class-name x))))))
+                                                         (guard (e (#t "?")) (jolt-class-label x))))))
                   (((caar as) x) ((cdar as) x))
                   (else (loop (cdr as))))))))
 
@@ -1164,7 +1164,7 @@
                    "nil where a java.lang.Number is required"))
       (jolt-throw (jolt-host-throwable
                    "java.lang.ClassCastException"
-                   (string-append "class " (jolt-class-name x)
+                   (string-append "class " (jolt-class-label x)
                                   " cannot be cast to class java.lang.Number")))))
 (define (jolt-div0-throw)
   (jolt-throw (jolt-host-throwable "java.lang.ArithmeticException" "Divide by zero")))
@@ -1192,7 +1192,7 @@
                    (string-append "nil where a " target " is required")))
       (jolt-throw (jolt-host-throwable
                    "java.lang.ClassCastException"
-                   (string-append "class " (jolt-class-name x)
+                   (string-append "class " (jolt-class-label x)
                                   " cannot be cast to class " target)))))
 ;; A Float (a jfloat) is taken as the double it widens to, and a number outside
 ;; Chez's tower (a BigDecimal) as its doubleValue, through the hook (double) uses
@@ -2043,17 +2043,17 @@
     ;; a VECTOR invokes as nth, exactly one arg (a bad index throws, like
     ;; IPersistentVector.invoke); 0 or 2+ args are an ArityException.
     ((pvec? f) (let ((n (length args)))
-                 (jolt-check-arity-1 (jolt-class-name f) n)
+                 (jolt-check-arity-1 (jolt-class-label f) n)
                  (pvec-nth! f (pvec-key-index! (car args)))))
     ;; a map invokes as get with 1 or 2 args; a set invokes as get with exactly 1.
     ((pmap? f) (let ((n (length args)))
-                 (jolt-check-arity-1or2 (jolt-class-name f) n)
+                 (jolt-check-arity-1or2 (jolt-class-label f) n)
                  (apply jolt-get f args)))
     ((pset? f) (let ((n (length args)))
-                 (jolt-check-arity-1 (jolt-class-name f) n)
+                 (jolt-check-arity-1 (jolt-class-label f) n)
                  (apply jolt-get f args)))
     ((jolt-transient? f) (let ((n (length args)))
-                           (jolt-check-arity-1or2 (jolt-class-name f) n)
+                           (jolt-check-arity-1or2 (jolt-class-label f) n)
                            (apply jolt-get f args)))             ; a transient vec/map/set is callable on the JVM
     ;; a record/reify implementing clojure.lang.IFn is callable: dispatch to its
     ;; inline `invoke` method with the value itself as the leading `this`.
@@ -2084,7 +2084,7 @@
                         (string-append
                           "class "
                           (guard (e (#t "value"))
-                            (let ((c (jolt-class-name f)))
+                            (let ((c (jolt-class-label f)))
                               (if (string? c) c (jolt-pr-str f))))
                           " cannot be cast to class clojure.lang.IFn"))))))
 
@@ -3536,7 +3536,7 @@
                 (string-append
                   "class "
                   (guard (x (#t "value"))
-                    (let ((c (jolt-class-name e)))
+                    (let ((c (jolt-class-label e)))
                       (if (string? c) c (jolt-pr-str e))))
                   " cannot be cast to class java.util.Map$Entry"))))
 ;; idx picks the half; the flavor says which half, since the JVM has a class for

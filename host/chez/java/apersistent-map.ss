@@ -47,7 +47,7 @@
 (define (apm-entry-kv e)
   (or (hmv-entry-kv e)
       (throw-jvm 'ClassCastException
-                 (string-append "class " (jolt-class-name e) " cannot be cast to class java.util.Map$Entry"))))
+                 (string-append "class " (jolt-class-label e) " cannot be cast to class java.util.Map$Entry"))))
 (define (apm-as-map self)
   (fold-left (lambda (m e) (let ((kv (apm-entry-kv e))) (jolt-assoc m (car kv) (cdr kv))))
              (jolt-hash-map) (apm-entries self)))

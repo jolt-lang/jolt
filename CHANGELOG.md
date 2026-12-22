@@ -193,6 +193,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A binary whose only `eval` was in a def's metadata, as in
   `(def ^{:v (eval form)} x 1)`, was built without the compiler and died at
   startup (#2331).
+- **`File.list` and `File.listFiles` apply their filter.** A `FilenameFilter`
+  or `FileFilter` argument was ignored and every entry returned, so
+  `tools.gitlibs` could pick the wrong checkout for a sha prefix or fail with
+  `Prefix not unique`. A fn works as the filter too, and an exception it
+  throws reaches the caller (#2361).
+- A deftype or record from a hyphenated namespace prints its class as the JVM
+  does, `my_ns.core.T`, in `str`, `pr`, `.toString` and error messages. They
+  said `my-ns.core.T`, though `(.getName (class x))` was right.
+- `(class (Clock/systemUTC))` is `java.time.Clock$SystemClock`, and the fixed,
+  offset and tick clocks have their classes too. All four answered
+  `java.time.Clock`. `Clock` is an `InstantSource`.
+- `(TimeZone/getTimeZone "PST")` and the JDK's other three-letter ids are their
+  regions; they read as UTC. An id nobody knows is `GMT` and `GMT+5` is
+  `GMT+05:00`, as on the JVM, where the id was kept as written. `TimeZone/SHORT`
+  and `TimeZone/LONG` are defined. A region `ZoneId`'s class is
+  `java.time.ZoneRegion`.
+- `with-meta` on a deftype that does not declare `IObj` throws
+  `ClassCastException`, and `(instance? IObj x)` is false for one. `vreset!`
+  and `send` on the wrong type name the class they wanted.
 
 ## [0.8.35] - 2026-12-16
 

@@ -2161,7 +2161,7 @@
       (let* ((base (cond ((url-jhost? context) (url-spec context))
                          ((embedded-res? context) (embedded-res-url context))
                          (else (throw-jvm 'ClassCastException
-                                          (string-append "class " (jolt-class-name context)
+                                          (string-append "class " (jolt-class-label context)
                                                          " cannot be cast to class java.net.URL")))))
              (hash (url-char-index spec #\# 0))
              (ref (and hash (substring spec (+ hash 1) (string-length spec))))
@@ -2437,6 +2437,66 @@
       (guard (e (#t jolt-nil)) (produce))
       jolt-nil))
 
+;; The filter argument of File.list(FilenameFilter) and of listFiles(FileFilter)
+;; / listFiles(FilenameFilter): a procedure of a child's name and its File, #f
+;; for no filter (no argument, or the null that accepts everything), or 'none
+;; when X fits no overload. A Clojure fn is adapted to the interface, and to
+;; FileFilter where both overloads would take it, as the JVM's reflector picks.
+;; DIR is the receiver itself, which is what the JDK hands accept.
+(define (jfile-list-filter dir name args)
+  (define (by-name f) (lambda (nm child) (jfile-filter-accepts? f dir nm)))
+  (define (by-file f) (lambda (nm child) (jfile-filter-accepts? f child)))
+  (cond
+    ((null? args) #f)
+    ((pair? (cdr args)) 'none)
+    ((jolt-nil? (car args)) #f)
+    ((string=? name "list")
+     (let ((x (car args)))
+       (if (or (rd-instance-of? "java.io.FilenameFilter" x) (rd-ifn? x))
+           (by-name x)
+           (jolt-reflect-cast-fail x "java.io.FilenameFilter"))))
+    (else
+     (let ((x (car args)))
+       (cond ((rd-instance-of? "java.io.FileFilter" x) (by-file x))
+             ((rd-instance-of? "java.io.FilenameFilter" x) (by-name x))
+             ((rd-ifn? x) (by-file x))
+             (else 'none))))))
+;; accept's answer counts by truthiness, as a reify's does and as the reflector's
+;; adapter around a plain fn converts it (RT.booleanCast). A call the JVM compiles
+;; against a hinted receiver unboxes a fn's answer instead and throws on a
+;; non-boolean; the runtime cannot see the hint, and takes the wider rule.
+(define (jfile-filter-accepts? f . args)
+  (jolt-truthy? (apply jolt-fi-call f "accept" args)))
+;; list and listFiles with their optional filter -> boxed result, or #f when the
+;; arguments fit no overload. The filter runs outside jfile-listing's guard: what
+;; it throws is the caller's, not an unreadable directory.
+(define (jfile-filtered-listing f p fp name args)
+  (let ((keep? (jfile-list-filter f name args))
+        (files? (string=? name "listFiles")))
+    (and (not (eq? keep? 'none))
+         ;; a File's children are built from the path AS GIVEN (new File(this,
+         ;; name) on the JVM), so a relative path lists relative children
+         (let ((all (jfile-listing fp (lambda ()
+                                        (if files?
+                                            (map make-jfile (jolt-list-dir p))
+                                            (os-directory-list fp))))))
+           (list (if (jolt-nil? all)
+                     jolt-nil
+                     (jolt-ref-array
+                       (if keep?
+                           (let loop ((xs all) (acc '()))
+                             (if (null? xs)
+                                 (reverse acc)
+                                 (let ((x (car xs)))
+                                   (loop (cdr xs)
+                                         (if (if files?
+                                                 (keep? (path-last-segment (jfile-path x)) x)
+                                                 (keep? x #f))
+                                             (cons x acc)
+                                             acc)))))
+                           all)
+                       (if files? "java.io.File" "java.lang.String"))))))))
+
 ;; File.setReadable/setWritable/setExecutable(enable [, ownerOnly]) and
 ;; setReadOnly, as the JDK's UnixFileSystem.setPermission does them: BIT is the
 ;; permission's "other" bit, widened to the owner's alone (ownerOnly, the
@@ -2483,9 +2543,9 @@
        (list (->num (jfile-compare-for (win32?) p (jfile-path (car args))))))
       ((string=? name "equals")         (list (and (jfile? (car args)) (string=? p (jfile-path (car args))))))
       ((string=? name "hashCode")       (list (jfile-hashcode f)))
-      (else (jfile-resolved-method p name args)))))
+      (else (jfile-resolved-method f p name args)))))
 
-(define (jfile-resolved-method p name args)
+(define (jfile-resolved-method f p name args)
   (let ((fp (project-relative p)))
     (cond
       ((string=? name "getAbsolutePath")(list (path-native (jolt-path-normalize (jfile-abs fp)))))
@@ -2498,15 +2558,9 @@
       ((string=? name "exists")         (list (if (file-exists? fp) #t #f)))
       ((string=? name "isDirectory")    (list (if (file-directory? fp) #t #f)))
       ((string=? name "isFile")         (list (if (file-regular? fp) #t #f)))
-      ;; listFiles builds each child from the path AS GIVEN (new File(this, name)
-      ;; on the JVM), so a File made from a relative path lists relative children.
-      ((string=? name "listFiles")
-       (list (jfile-listing fp (lambda () (jolt-ref-array (map make-jfile (jolt-list-dir p))
-                                                           "java.io.File")))))
-      ;; .list -> the child NAMES (a String[]), nil if not a readable directory.
-      ((string=? name "list")
-       (list (jfile-listing fp (lambda () (jolt-ref-array (os-directory-list fp)
-                                                           "java.lang.String")))))
+      ;; nil if not a readable directory; .list -> the child NAMES (a String[])
+      ((or (string=? name "listFiles") (string=? name "list"))
+       (jfile-filtered-listing f p fp name args))
       ((string=? name "length")         (list (->num (file-byte-size fp))))
       ((string=? name "lastModified")   (list (->num (file-mtime-millis fp))))
       ((string=? name "canRead")        (list (file-accessible? fp access-r-ok)))
