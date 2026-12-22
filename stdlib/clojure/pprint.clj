@@ -234,20 +234,26 @@ exactly equivalent to (pprint *1)."
 
 ;; The column and pretty writers are java.io.Writers on the JVM (proxies), so a
 ;; dispatch fn or print-method can call .write and .flush on *out* while it is
-;; one. A string or char goes through -write as it is; an int is a char code, as
-;; write(int) takes it; a char array or a string with an offset and length is cut
-;; down first, as write(char[], int, int) and write(String, int, int) do.
+;; one. A string or char goes through -write as it is; an int is a char code, of
+;; which write(int) takes the low 16 bits; a char array, or part of one or of a
+;; string, becomes a string first. Anything else is refused, as the proxy does.
+(def ^:private char-array-class (Class/forName "[C"))
+
+(defn- writer-string [x]
+  (cond
+    (string? x) x
+    (instance? char-array-class x) (String/valueOf ^chars x)
+    :else (throw (IllegalArgumentException. (str "No matching clause: " (class x))))))
+
 (defn- writer-write
   ([w x]
-   (-write w (cond (string? x) x
-                   (char? x) x
-                   (integer? x) (char x)
-                   :else (apply str x)))
+   (-write w (cond (char? x) x
+                   (integer? x) (char (bit-and x 0xffff))
+                   :else (writer-string x)))
    nil)
   ([w x off len]
-   (let [s (if (string? x) x (apply str x))]
-     (-write w (subs s off (+ off len)))
-     nil)))
+   (-write w (subs (writer-string x) off (+ off len)))
+   nil))
 
 ;;======================================================================
 ;; column writer
@@ -596,6 +602,7 @@ exactly equivalent to (pprint *1)."
   (write [this x] (writer-write this x))
   (write [this x off len] (writer-write this x off len))
   (flush [this] (-pflush this))
+  (close [_] nil)
   IPrettyFlush
   (-ppflush [this]
     (if (= (getf :mode) :buffering)

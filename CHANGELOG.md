@@ -190,8 +190,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`clojure.pprint`'s writer is a `java.io.Writer`, as on the JVM.** A dispatch
   fn or `print-method` that calls `(.write *out* s)` while pprint has `*out*`
   threw "No matching method write". It now takes `write` with a string, char,
-  char code or char array, with or without an offset and length, and `flush`
-  (#2406).
+  char code or char array, with or without an offset and length, `append`,
+  `flush` and `close` (#2406).
 
 - A built binary could type a fn's param from its outside callers alone and then
   run unboxed arithmetic on what the fn passed itself. Missed were a self-call or
