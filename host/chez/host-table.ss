@@ -773,23 +773,39 @@
   (if xform
       (into-xform-conj to xform from)
       (let ((n (bt-known-count from)))
-        (if (and n (fx<=? n bt-into-conj-max) (fx=? (scoll-cnt to) 0))
-            (let-values (((step finish) (into-conj-step to from)))
-              (finish (jolt-reduce step to from)))
-            ;; into is reduce's answer (seq.ss jolt-into), and the buffer stands
-            ;; in for the coll the JVM's conj would have built. conj! answers
-            ;; the transient it is handed, so the fold's answer is the buffer, or
-            ;; the buffer wrapped by a source that stops itself: either loads
-            ;; into the coll. A source driving its own reduce can answer
-            ;; anything else (an eduction's halt-when value), which comes back
-            ;; untouched.
-            (let* ((step (sc-op to kw-op-conj-kvs))
-                   (buf (jolt-transient-new (make-pvec (vector))))
-                   (load (lambda (b) (meta-carry-conj to (sc-call to kw-op-assoc-all (jolt-persistent! b)))))
-                   (res (jolt-reduce (lambda (acc x) (jolt-invoke2 step acc x)) buf from)))
-              (cond ((eq? res buf) (load buf))
-                    ((and (jolt-reduced? res) (eq? (jolt-reduced-val res) buf)) (make-jolt-reduced (load buf)))
-                    (else res)))))))
+        (cond
+          ((and n (fx<=? n bt-into-conj-max) (fx=? (scoll-cnt to) 0))
+           (let-values (((step finish) (into-conj-step to from)))
+             (finish (jolt-reduce step to from))))
+          ((into-inert-source? from)
+           (sorted-into-batch to (lambda (f buf) (jolt-reduce f buf from))))
+          ;; A source that can run user code mid-fold (a lazy seq's fn, its own
+          ;; reduce) is gathered first onto into-acc's immutable list (seq.ss),
+          ;; which a resumed continuation sees as it was; the batch then folds
+          ;; the gathered list, which runs none. Its answer is reduce's, as the
+          ;; buffer's is.
+          (else
+           (let* ((r (jolt-reduce into-acc-conj into-acc-empty from))
+                  (gathered (lambda (acc)
+                              (sorted-into-batch to (lambda (f buf) (reduce-list f buf (reverse (into-acc-items acc))))))))
+             (cond ((into-acc? r) (gathered r))
+                   ((and (jolt-reduced? r) (into-acc? (jolt-reduced-val r)))
+                    (make-jolt-reduced (gathered (jolt-reduced-val r))))
+                   (else r))))))))
+;; into is reduce's answer (seq.ss jolt-into), and the buffer stands in for the
+;; coll the JVM's conj would have built. conj! answers the transient it is
+;; handed, so the fold's answer is the buffer, or the buffer wrapped by a source
+;; that stops itself: either loads into the coll. A source driving its own
+;; reduce can answer anything else (an eduction's halt-when value), which comes
+;; back untouched. FOLD is (fold f buf), the reduce over the source.
+(define (sorted-into-batch to fold)
+  (let* ((step (sc-op to kw-op-conj-kvs))
+         (buf (jolt-transient-new (make-pvec (vector))))
+         (load (lambda (b) (meta-carry-conj to (sc-call to kw-op-assoc-all (jolt-persistent! b)))))
+         (res (fold (lambda (acc x) (jolt-invoke2 step acc x)) buf)))
+    (cond ((eq? res buf) (load buf))
+          ((and (jolt-reduced? res) (eq? (jolt-reduced-val res) buf)) (make-jolt-reduced (load buf)))
+          (else res))))
 
 ;; --- the in-order walk over the B+tree -------------------------------------------
 ;; The walk is Clojure's PersistentTreeMap$Seq, over leaves: a stack of frames

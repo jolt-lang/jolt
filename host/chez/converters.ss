@@ -275,10 +275,17 @@
     ;; PersistentVector.create(IReduceInit) does, the vector is the transient the
     ;; reduction conjoined into, whatever the reduce answers: an eduction ending
     ;; in halt-when answers the halting value, and vec still gets the elements.
+    ;; The reduce runs user code, which can capture a continuation, so the fold
+    ;; is onto into-acc's immutable list (seq.ss), not a transient: resuming
+    ;; sees the elements as they were. The last list the fold built stands in
+    ;; for the transient when the reduce answers something else.
     ((iface-method coll "reduce" 3)
-     (let ((t (jolt-transient-new (make-pvec (vector)))))
-       (jolt-reduce jolt-conj! t coll)
-       (jolt-persistent! t)))
+     (let* ((last into-acc-empty)
+            (r (jolt-reduce (lambda (acc x) (let ((a (into-acc-conj acc x))) (set! last a) a))
+                            into-acc-empty coll)))
+       (into-acc->pvec (cond ((into-acc? r) r)
+                             ((and (jolt-reduced? r) (into-acc? (jolt-reduced-val r))) (jolt-reduced-val r))
+                             (else last)))))
     (else (make-pvec (list->vector (seq->list coll))))))
 
 ;; The one-argument string spelling splits on the FIRST slash, except at

@@ -95,6 +95,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`into` and `vec` can be resumed by a continuation.** When a lazy seq's
+  mapping fn, or a source's own `reduce`, captured a continuation with
+  `jolt.scheme`'s `call/cc`, resuming it after `into` returned failed with
+  "transient used after persistent!". Resuming it partway through the same fold
+  could add duplicate elements without any error, for example an eduction into a
+  vector. `into` onto a vector, map, set or sorted collection, and `vec` of a
+  self-reducing source, now fold such a source onto an immutable list and build
+  the target at the end. A resumed continuation sees the output as it was when
+  it was captured. A realized source, such as a collection or a seq over a vector
+  or list, still folds straight onto a transient.
 - **A `reduced` value passed into `reduce` is data, not a stop signal.** Only a
   `reduced` that the reducing fn returns ends a reduction. `reduce` used to unwrap
   a `reduced` init, or a `reduced` first element when there was no init, and stop

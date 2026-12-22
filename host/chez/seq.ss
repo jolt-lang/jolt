@@ -2626,6 +2626,44 @@
         ((jolt-nil? (jolt-meta to)) (values jolt-conj1 values))
         ((or (iface-method from "reduce" 3) (user-coll-reduce from)) (values jolt-conj2 values))
         (else (values jolt-conj1 (lambda (c) (meta-carry-conj to c))))))
+;; What an into folds onto for an editable target when the fold can run user
+;; code: the elements kept so far, newest first, in an immutable list. A step
+;; that code runs (a lazy seq's mapping fn, a source's own reduce, a transducer
+;; step) can capture a continuation, and resuming it must see the output as it
+;; was at capture time, even after into has returned (trace-smoke.sh re-entry).
+;; A transient cannot give that: the resumed fold would conj! onto the output
+;; the first pass finished, or onto one persistent! already closed. The list
+;; costs one cons and one of these per element; the target is built once,
+;; through a transient, after the fold, when no user code is left to run.
+(define-record-type into-acc (fields items) (nongenerative jolt-into-acc-v1))
+(define into-acc-empty (make-into-acc '()))
+(define (into-acc-conj acc x) (make-into-acc (cons x (into-acc-items acc))))
+;; The elements as a fresh vector, oldest first: what vec builds from a seq.
+(define (into-acc->pvec acc) (make-pvec (list->vector (reverse (into-acc-items acc)))))
+;; An empty vector target is that vector with to's meta; any other goes
+;; through a transient.
+(define (into-acc-build to acc)
+  (if (and (pvec? to) (fx=? (pvec-count to) 0))
+      (meta-carry to (into-acc->pvec acc))
+      (let ((t (jolt-transient-new to)))
+        (let loop ((xs (reverse (into-acc-items acc))))
+          (if (pair? xs) (begin (jolt-conj! t (car xs)) (loop (cdr xs)))))
+        (meta-carry to (jolt-persistent! t)))))
+;; The fold's answer is into's, as transient's persistent! takes it on the
+;; JVM: a source driving its own reduce can answer something other than the
+;; accumulator (a Reduced it builds), and persistent! refuses that with the
+;; JVM's ClassCastException.
+(define (into-acc-finish to c) (if (into-acc? c) (into-acc-build to c) (jolt-persistent! c)))
+;; A source whose fold runs no code but the conj!: a realized collection held
+;; in place, or a seq over one -- a vector's (a cseqv with no chunk rest after
+;; it) or one that knows its count (a cseqn: a list, an array's, a string's,
+;; a vector's rseq; values.ss: a lazy or unknown tail never is one). Into an
+;; editable target, one of these folds straight onto the transient, since
+;; nothing can stop the fold partway and resume it.
+(define (into-inert-source? from)
+  (or (pvec? from) (pmap? from) (pset? from) (string? from) (jolt-nil? from)
+      (empty-list-t? from) (cseqn? from)
+      (and (cseqv? from) (not (cseqv-crest from)))))
 (define (jolt-into to from)
   (cond
     ;; a plain vector taking a source that is all tail (<= 32 elements): copy
@@ -2658,11 +2696,14 @@
        (let ((t (jolt-transient-new to)))
          (jrec-plain-kv-reduce from (lambda (acc k v) (tmap-put! t k v) acc) #f)
          (jolt-persistent! t))))
-    ;; only an editable collection rides the transient path; anything else
+    ;; only an editable collection is built through a transient; anything else
     ;; (PersistentQueue, sorted colls, seqs) folds through conj, like RT's
-    ;; instanceof IEditableCollection split.
+    ;; instanceof IEditableCollection split. A source that can run user code
+    ;; mid-fold folds onto into-acc's immutable list first.
     ((or (pvec? to) (pmap? to) (pset? to))
-     (meta-carry to (jolt-persistent! (jolt-reduce jolt-conj! (jolt-transient-new to) from))))
+     (if (into-inert-source? from)
+         (meta-carry to (jolt-persistent! (jolt-reduce jolt-conj! (jolt-transient-new to) from)))
+         (into-acc-finish to (jolt-reduce into-acc-conj into-acc-empty from))))
     ;; a sorted coll takes the whole source in one :conj call, which sorts and
     ;; bulk-loads it (host-table.ss "many entries at once") instead of walking
     ;; the tree once per element; the result is the same as conj after conj
