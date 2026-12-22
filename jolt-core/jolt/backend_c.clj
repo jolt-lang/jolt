@@ -178,7 +178,17 @@
    ;; (ESP32 GPIO blink etc. — see emb/PROJECTS.md). Implemented in
    ;; emb/runtime/jolt_emb.c; on the host target they are ordinary pointers.
    "mmio-read"  [1 1 (fn [st a t] (str t " = je_mmio_read(" (first a) ");"))]
-   "mmio-write" [2 2 (fn [st a t] (str t " = je_mmio_write(" (first a) ", " (second a) ");"))]})
+   "mmio-write" [2 2 (fn [st a t] (str t " = je_mmio_write(" (first a) ", " (second a) ");"))]
+   ;; bitwise ops: jolt.core defines bit-and/bit-or/bit-xor/bit-not as wrappers
+   ;; over __bit-* host specials; on this backend they lower inline to the C
+   ;; runtime (emb/runtime/jolt_emb.c), 64-bit long-tower semantics. Register
+   ;; fiddling (GPIO/LEDC/TIMG/EMAC descriptors) needs them.
+   "bit-and"  [0 nil (fn [st a t] (fold-binop "je_bit_and" a t))]
+   "bit-or"   [0 nil (fn [st a t] (fold-binop "je_bit_or" a t))]
+   "bit-xor"  [0 nil (fn [st a t] (fold-binop "je_bit_xor" a t))]
+   "bit-not"  [1 1  (fn [st a t] (str t " = je_bit_not(" (first a) ");"))]
+   "bit-shift-left"  [2 2 (fn [st a t] (str t " = je_bit_shift_left(" (first a) ", " (second a) ");"))]
+   "bit-shift-right" [2 2 (fn [st a t] (str t " = je_bit_shift_right(" (first a) ", " (second a) ");"))]})
 
 (defn- decl-target [st target]
   (if target ["" target]
