@@ -1,0 +1,8 @@
+;; jolt-emb demo: a real Jolt program compiled source -> IR -> C -> firmware.
+;; Prints 42 and 55. (Recursion is exercised by the host build and the smoke
+;; test; the microcontroller helpers make deep recursion slow under emulation,
+;; so the on-device demo keeps to literals.)
+(ns hello)
+
+(println 42)
+(println 55)
