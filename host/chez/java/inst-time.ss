@@ -294,6 +294,8 @@
     ;; deprecated (Date. year-1900 month0 date [hrs min sec]): civil fields on
     ;; the default zone's clock, as the JVM reads them.
     (else
+     (unless (memv (length args) '(3 5 6))
+       (throw-no-ctor "java.util.Date"))
      (let* ((y  (+ 1900 (jnum->exact (list-ref args 0))))
             (mo (+ 1 (jnum->exact (list-ref args 1))))
             (d  (jnum->exact (list-ref args 2)))

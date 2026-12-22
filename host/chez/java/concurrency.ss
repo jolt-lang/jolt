@@ -846,8 +846,8 @@
 ;; await and await-for dispatch their latch action with send on the JVM, so they
 ;; hold the process up as a send does.
 (define (jolt-agent-await . agents)
-  (for-each (lambda (a) (agent-op-check a agent-dispatch-method)) agents)
   (jolt-agent-await-check)
+  (for-each (lambda (a) (agent-op-check a agent-dispatch-method)) agents)
   (unless (null? agents) (exit-hold-pooled!))
   (for-each
     (lambda (a)
@@ -864,6 +864,8 @@
     (jolt-throw (jolt-host-throwable "java.lang.IllegalStateException" "await-for in transaction")))
   (when (jolt-in-agent-action?)
     (jolt-throw (jolt-host-throwable "java.lang.Exception" "Can't await in agent action")))
+  ;; before the hold: a refused call dispatched nothing, so nothing keeps the process up
+  (for-each (lambda (a) (agent-op-check a agent-dispatch-method)) agents)
   (unless (null? agents) (exit-hold-pooled!))
   (let ((deadline (ms->deadline-millis ms)) (ok #t))
     (for-each

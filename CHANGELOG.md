@@ -185,6 +185,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   run unboxed arithmetic on what the fn passed itself. Missed were a self-call or
   `recur` of a local that shares the param's name, a `(fn g [x] ...)` that calls
   `g` or uses it as a value, and calls in a def's own metadata (#2333).
+- `await-for` refuses a value that is no agent, where it failed later and left the
+  process unable to exit. `(Date. y m)` and `(Date. y m d h)`, which the JVM does
+  not have, are an `IllegalArgumentException`.
 - **A built binary no longer crashes or answers garbage after a record field is
   written under a computed key** onto a value it can't tell is a record, as a
   helper `(defn put [m k v] (assoc m k v))` does. A program with such a write (or

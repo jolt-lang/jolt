@@ -202,7 +202,7 @@
     (#f "(swap! x update-in [:a] update ks str)")
     (#f "(swap! x update :a into ks)")
     (#f "(swap! x update :a (fnil assoc {}) ks 3)")
-    (#f "(swap! x wgone assoc :a ks)")
+    (#f "(swap! x x assoc :a ks)")
     (#f "(apply update {} :a assoc ks)")
     (#f "(apply assoc-in {} ks)")
     (#f "(let [r (if ks x \\a)] (assoc r ks 3))")

@@ -90,7 +90,7 @@
          (if (stable-set-map? m) stable-set-marker #t))))
     ;; a deftype implementing clojure.lang.IEditableCollection.asTransient
     ;; (flatland's OrderedMap/OrderedSet) returns its OWN transient type, which
-    ;; drives its declared ITransient* methods — not the copy-on-write wrapper.
+    ;; drives its declared ITransient* methods.
     ;; find-method-any-protocol is a forward ref to records.ss (bound by call time).
     ((and (jrec? coll) (find-method-any-protocol (jrec-rtag coll) "asTransient"))
      => (lambda (m) (jolt-invoke m coll)))

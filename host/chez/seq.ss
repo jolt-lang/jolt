@@ -2615,9 +2615,8 @@
 
 ;; Fold through a transient so a pvec/pmap/pset target is built in O(n): a
 ;; persistent pvec-conj copies its whole backing vector each step, making a naive
-;; fold O(n^2) (and into/vec/mapv/filterv all route here). jolt-transient-new
-;; falls back to a copy-on-write wrapper for other targets (lists, sorted colls,
-;; nil), so those keep the old per-step jolt-conj behaviour.
+;; fold O(n^2) (and into/vec/mapv/filterv all route here). A target with no
+;; transient (a list, a sorted coll, nil) is folded with jolt-conj a step at a time.
 ;; Does v declare clojure.lang.IReduce (the no-init interface)? A deftype's
 ;; declared interfaces sit in the class graph; a reify's ride on the instance.
 (define (declares-ireduce? v)
