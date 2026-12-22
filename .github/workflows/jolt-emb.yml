@@ -1,0 +1,340 @@
+# jolt-emb — prove the embedded toolchain end to end.
+#
+# Three jobs:
+#   gate  — the repo's clj-kondo gate (covers tools/emb-*.clj) + bash syntax.
+#   host  — build jolt, compile emb/demo/*.jolt source -> IR -> C -> native,
+#           run them, plus the hand-built-IR backend smoke (14 checks).
+#   esp32 — the same sources through the Espressif xtensa call0 toolchain,
+#           call0 picolibc, and call0 soft-float compiled from GCC's soft-fp
+#           sources; run under espressif QEMU's esp32 machine. Asserts:
+#             * hello.jolt prints 42/55 on the device
+#             * no windowed entry/retw remains in the soft-float objects
+#             * softfloat.jolt output is byte-identical host vs esp32 — the
+#               load-bearing soft-float parity check
+#             * the esp32_checks.ld SP link-time assert is non-vacuous: a wrong
+#               __ram_size fails the link with the assert's message.
+#
+# Pinned provenance: xtensa-esp-elf crosstool-NG esp-16.2.0_20261109 (GCC
+# 16.2.0), GCC 16.2.0 soft-fp sources (matching the toolchain's GCC), picolibc
+# 1fee9969..., espressif/qemu 093b0c3... (esp-develop). Chez v10.4.1 with the
+# repo's kernel patches, same as tests.yml/cross-smoke.yml.
+name: jolt-emb
+
+on:
+  push:
+    branches: [main, jolt-emb]
+  pull_request:
+    paths:
+      - 'emb/**'
+      - 'bin/jolt-emb'
+      - 'tools/emb-compile.clj'
+      - 'tools/emb-smoke.clj'
+      - 'tools/emb-build.clj'
+      - 'tools/emb-verify-esp32.sh'
+      - 'tools/emb-verify-arm.sh'
+      - '.github/workflows/jolt-emb.yml'
+  workflow_dispatch: {}
+
+# A newer push to the same ref makes the run in flight moot; main keeps every
+# run. Same shape as tests.yml.
+concurrency:
+  group: jolt-emb-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  XTENSA_TAG: esp-16.2.0_20261109
+  XTENSA_VERSION: 16.2.0
+  GCC_VERSION: 16.2.0
+  PICOLIBC_SHA: 1fee99694a8879fd05db32f704a23c6f53fde2ea
+  QEMU_SHA: 093b0c343e5457f16ead57d89cf2a75361cf3acf
+
+jobs:
+  gate:
+    name: gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      KONDO_VERSION: 2026.08.04
+      KONDO_SHA256: 25dce55f597cc7f034f6c5f8bf4195128e3efeb3b22710a066fb67b489e70a3b
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install clj-kondo
+        run: |
+          zip="clj-kondo-$KONDO_VERSION-linux-static-amd64.zip"
+          curl -fsSL -o "$RUNNER_TEMP/$zip" \
+            "https://github.com/clj-kondo/clj-kondo/releases/download/v$KONDO_VERSION/$zip"
+          echo "$KONDO_SHA256  $RUNNER_TEMP/$zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/$zip" -d "$RUNNER_TEMP/kondo"
+          echo "$RUNNER_TEMP/kondo" >> "$GITHUB_PATH"
+
+      # tools/ is in the lint set, so this covers tools/emb-compile.clj and
+      # tools/emb-smoke.clj along with everything jolt ships.
+      - name: Lint
+        run: make kondocheck
+
+      - name: Shell syntax
+        run: bash -n bin/jolt-emb tools/emb-verify-esp32.sh tools/emb-verify-arm.sh
+
+  host:
+    name: host build + run
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive   # vendor/irregex etc. — bin/jolt refuses to run without them
+
+      - name: Install build dependencies
+        run: |
+          sh ci/apt-update.sh
+          sudo apt-get install -y build-essential git liblz4-dev zlib1g-dev \
+            libncurses-dev uuid-dev
+
+      - name: Cache Chez Scheme
+        id: cache-chez
+        uses: actions/cache@v5
+        with:
+          path: ~/chez
+          key: chez-host-v10.4.1-ta6le-pic-v2-${{ hashFiles('host/chez/chez-patches/*.patch') }}
+
+      - name: Build Chez
+        if: steps.cache-chez.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 --branch v10.4.1 --recurse-submodules \
+            https://github.com/cisco/ChezScheme ~/chez
+          sh "$GITHUB_WORKSPACE/ci/apply-chez-patches.sh" ~/chez
+          cd ~/chez
+          ./configure -m=ta6le --disable-x11
+          make -j"$(nproc)"
+
+      - name: Wire up chez wrapper
+        run: |
+          mkdir -p ~/bin
+          printf '#!/bin/sh\nSCHEMEHEAPDIRS=%s exec %s "$@"\n' \
+            "$HOME/chez/ta6le/boot/ta6le" "$HOME/chez/ta6le/bin/ta6le/scheme" > ~/bin/chez
+          chmod +x ~/bin/chez
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+          echo "$GITHUB_WORKSPACE/bin" >> "$GITHUB_PATH"   # bin/jolt-emb calls `jolt run`
+          echo "JOLT_CHEZ=$HOME/bin/chez" >> "$GITHUB_ENV"
+          echo "JOLT_QUIET=1" >> "$GITHUB_ENV"
+
+      # The seed is generated, not tracked (#2110), and bin/jolt below runs
+      # without make, so mint it here from the pinned stage0.
+      - name: Mint seed
+        run: sh host/chez/remint.sh --if-stale
+
+      - name: host hello (source -> IR -> C -> native, run)
+        run: |
+          bin/jolt-emb build host emb/demo/hello.jolt /tmp/emb-host
+          /tmp/emb-host/prog.elf | tee /tmp/host-hello.out
+          grep -qx 42 /tmp/host-hello.out
+          grep -qx 55 /tmp/host-hello.out
+
+      - name: host softfloat demo (run)
+        run: |
+          bin/jolt-emb build host emb/demo/softfloat.jolt /tmp/emb-host-sf
+          /tmp/emb-host-sf/prog.elf > /tmp/host-sf.out
+          cat /tmp/host-sf.out
+          grep -qx 2.5 /tmp/host-sf.out
+
+      - name: backend smoke (hand-built IR, 14 checks)
+        run: jolt run tools/emb-smoke.clj
+
+  esp32:
+    name: esp32 call0 build + qemu
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+
+      - name: Install build dependencies
+        run: |
+          sh ci/apt-update.sh
+          # meson/ninja for picolibc, libgcrypt for the QEMU configure.
+          sudo apt-get install -y build-essential git python3 meson ninja-build \
+            liblz4-dev zlib1g-dev libncurses-dev uuid-dev \
+            libgcrypt20-dev pkg-config
+
+      - name: Cache Chez Scheme
+        id: cache-chez
+        uses: actions/cache@v5
+        with:
+          path: ~/chez
+          key: chez-host-v10.4.1-ta6le-pic-v2-${{ hashFiles('host/chez/chez-patches/*.patch') }}
+
+      - name: Build Chez
+        if: steps.cache-chez.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 --branch v10.4.1 --recurse-submodules \
+            https://github.com/cisco/ChezScheme ~/chez
+          sh "$GITHUB_WORKSPACE/ci/apply-chez-patches.sh" ~/chez
+          cd ~/chez
+          ./configure -m=ta6le --disable-x11
+          make -j"$(nproc)"
+
+      - name: Wire up chez wrapper + mint seed
+        run: |
+          mkdir -p ~/bin
+          printf '#!/bin/sh\nSCHEMEHEAPDIRS=%s exec %s "$@"\n' \
+            "$HOME/chez/ta6le/boot/ta6le" "$HOME/chez/ta6le/bin/ta6le/scheme" > ~/bin/chez
+          chmod +x ~/bin/chez
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+          echo "$GITHUB_WORKSPACE/bin" >> "$GITHUB_PATH"
+          echo "JOLT_CHEZ=$HOME/bin/chez" >> "$GITHUB_ENV"
+          echo "JOLT_QUIET=1" >> "$GITHUB_ENV"
+          sh host/chez/remint.sh --if-stale
+
+      - name: Cache xtensa toolchain
+        id: cache-xtensa
+        uses: actions/cache@v5
+        with:
+          path: ~/xtensa
+          key: jolt-emb-xtensa-$XTENSA_TAG
+
+      - name: Fetch xtensa-esp-elf toolchain
+        if: steps.cache-xtensa.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/xtensa
+          curl -fsSL -o /tmp/xtensa.tar.xz \
+            "https://github.com/espressif/crosstool-NG/releases/download/$XTENSA_TAG/xtensa-esp-elf-$XTENSA_VERSION-x86_64-linux-gnu.tar.xz"
+          tar -xJf /tmp/xtensa.tar.xz -C ~/xtensa --strip-components=1
+          ~/xtensa/bin/xtensa-esp32-elf-gcc --version | head -1
+
+      - name: Cache GCC soft-fp sources
+        id: cache-softfp
+        uses: actions/cache@v5
+        with:
+          path: ~/gcc-src
+          key: jolt-emb-gcc-src-$GCC_VERSION
+
+      # The soft-float routines the firmware needs are compiled at build time
+      # from GCC's own portable soft-fp C sources (bin/jolt-emb build_softfp);
+      # the source tree must be the toolchain's GCC version.
+      - name: Fetch GCC soft-fp sources
+        if: steps.cache-softfp.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL -o /tmp/gcc.tar.xz \
+            "https://ftp.gnu.org/gnu/gcc/gcc-$GCC_VERSION/gcc-$GCC_VERSION.tar.xz"
+          mkdir -p ~/gcc-src
+          tar -xJf /tmp/gcc.tar.xz -C ~/gcc-src "gcc-$GCC_VERSION/libgcc/soft-fp"
+          ls ~/gcc-src/gcc-$GCC_VERSION/libgcc/soft-fp/soft-fp.h
+
+      - name: Cache call0 picolibc
+        id: cache-picolibc
+        uses: actions/cache@v5
+        with:
+          path: ~/picolibc-install
+          key: jolt-emb-picolibc-$PICOLIBC_SHA-$XTENSA_TAG
+
+      # call0 picolibc: meson against a cross file whose c carries -mabi=call0
+      # (same invocation as the local build; see tools/emb-verify-esp32.sh header).
+      - name: Build call0 picolibc
+        if: steps.cache-picolibc.outputs.cache-hit != 'true'
+        run: |
+          git clone https://github.com/picolibc/picolibc ~/picolibc-src
+          git -C ~/picolibc-src checkout "$PICOLIBC_SHA"
+          cat > /tmp/call0-cross.txt <<EOF
+          [binaries]
+          c = ['$HOME/xtensa/bin/xtensa-esp32-elf-gcc', '-mabi=call0', '-nostdlib']
+          ar = '$HOME/xtensa/bin/xtensa-esp32-elf-ar'
+          as = '$HOME/xtensa/bin/xtensa-esp32-elf-as'
+          nm = '$HOME/xtensa/bin/xtensa-esp32-elf-nm'
+          strip = '$HOME/xtensa/bin/xtensa-esp32-elf-strip'
+
+          [host_machine]
+          system = 'none'
+          cpu_family = 'xtensa'
+          cpu = 'xtensa'
+          endian = 'little'
+
+          [properties]
+          skip_sanity_check = true
+          EOF
+          meson setup ~/picolibc-build ~/picolibc-src \
+            --cross-file=/tmp/call0-cross.txt \
+            -Dsingle-thread=true -Dthread-local-storage=false -Dtests=false \
+            -Dmultilib=false -Dprefix="$HOME/picolibc-install"
+          ninja -C ~/picolibc-build
+          ninja -C ~/picolibc-build install
+
+      - name: Cache espressif QEMU build
+        id: cache-qemu
+        uses: actions/cache@v5
+        with:
+          path: ~/qemu-src/build
+          key: jolt-emb-qemu-$QEMU_SHA
+
+      - name: Build espressif QEMU (xtensa-softmmu)
+        if: steps.cache-qemu.outputs.cache-hit != 'true'
+        run: |
+          git clone https://github.com/espressif/qemu ~/qemu-src
+          git -C ~/qemu-src checkout "$QEMU_SHA"
+          cd ~/qemu-src
+          ./configure --target-list=xtensa-softmmu --disable-werror \
+            --disable-guest-agent --disable-docs --disable-slirp --enable-gcrypt
+          make -j"$(nproc)" qemu-system-xtensa
+
+      - name: Export toolchain paths
+        run: |
+          echo "XTENSA_DIR=$HOME/xtensa" >> "$GITHUB_ENV"
+          echo "JOLT_EMB_picolibc=$HOME/picolibc-install/lib" >> "$GITHUB_ENV"
+          echo "JOLT_EMB_softfp=$HOME/gcc-src/gcc-$GCC_VERSION/libgcc/soft-fp" >> "$GITHUB_ENV"
+          echo "QEMU=$HOME/qemu-src/build/qemu-system-xtensa" >> "$GITHUB_ENV"
+
+      - name: Build esp32 hello + softfloat demos (call0)
+        run: |
+          bin/jolt-emb build esp32 emb/demo/hello.jolt /tmp/emb-esp32
+          bin/jolt-emb build esp32 emb/demo/softfloat.jolt /tmp/emb-esp32-sf
+
+      # Per-object: objdump misaligns its decode when handed many
+      # -ffunction-sections objects at once (it decodes inline constants as
+      # instructions, fabricating entry/retw), so disassemble each object
+      # separately. The windowed __errno/__getreent that picolibc/libnosys
+      # still contribute are off the demo's executed path; this check pins
+      # the soft-float objects, which is what the call0 soft-float fix owns.
+      - name: No windowed instructions in the soft-float objects
+        run: |
+          win=0
+          for o in /tmp/emb-esp32/softfp/*.o; do
+            n=$(~/xtensa/bin/xtensa-esp32-elf-objdump -d "$o" | grep -cE '\b(entry|retw)\b' || true)
+            win=$((win + n))
+            [ "$n" = 0 ] || echo "windowed in $o: $n" >&2
+          done
+          echo "windowed entry/retw in soft-float objects: $win"
+          test "$win" = 0
+
+      - name: Run hello on QEMU esp32
+        run: |
+          timeout 20 "$QEMU" -M esp32 -nographic -bios none \
+            -kernel /tmp/emb-esp32/prog.elf > /tmp/esp32-hello.out 2>/dev/null || true
+          cat /tmp/esp32-hello.out
+          grep -qx 42 /tmp/esp32-hello.out
+          grep -qx 55 /tmp/esp32-hello.out
+
+      # The load-bearing soft-float check: the same double program, built once
+      # natively and once for call0 esp32, must print byte-identical output.
+      - name: Soft-float parity — esp32 output byte-identical to host
+        run: |
+          timeout 30 "$QEMU" -M esp32 -nographic -bios none \
+            -kernel /tmp/emb-esp32-sf/prog.elf > /tmp/esp32-sf.out 2>/dev/null || true
+          cat /tmp/esp32-sf.out
+          bin/jolt-emb build host emb/demo/softfloat.jolt /tmp/emb-host-sf2 > /dev/null
+          /tmp/emb-host-sf2/prog.elf > /tmp/host-sf2.out
+          diff /tmp/host-sf2.out /tmp/esp32-sf.out
+          echo "soft-float parity OK: esp32 call0 doubles match host"
+
+      # Non-vacuity of the SP link-time assert: a wrong __ram_size moves
+      # __stack off je_reset_sp, and esp32_checks.ld must fail the link.
+      - name: SP link-time assert is non-vacuous
+        run: |
+          if JOLT_EMB_esp32_ram_size=0x53000 \
+               bin/jolt-emb build esp32 emb/demo/hello.jolt /tmp/emb-bad; then
+            echo "link unexpectedly succeeded with wrong __ram_size" >&2
+            exit 1
+          fi
+          grep -rq 'reset SP (je_reset_sp) != __stack' /tmp/emb-bad/ \
+            || { echo "link failed but not on the SP assert" >&2; exit 1; }
+          echo "SP assert non-vacuous OK"

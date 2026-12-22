@@ -31,6 +31,9 @@
 #                       /nix/store/*gcc*-src/libgcc/soft-fp if unset). The stock
 #                       xtensa libgcc soft-float is windowed, so it is recompiled
 #                       call0 from these portable C sources at build time.
+#   JOLT_EMB_esp32_ram_size  ESP32 __ram_size link-time defsym (default
+#                       0x52000). Overridable so CI can pass a wrong size and
+#                       prove the esp32_checks.ld SP link-time assert fires.
 #
 # Examples:
 #   jolt-emb build host emb/demo/hello.jolt
@@ -128,7 +131,7 @@ build_esp32() {
     -nostartfiles -e je_esp32_reset \
     -T "$PICOLIBC/picolibc.ld" -T "$BSP/esp32_checks.ld" "$PICOLIBC/libc.a" \
     -Wl,--defsym=__flash=0x40080000 -Wl,--defsym=__flash_size=0x40000 \
-    -Wl,--defsym=__ram=0x3ffae000 -Wl,--defsym=__ram_size=0x52000 \
+    -Wl,--defsym=__ram=0x3ffae000 -Wl,--defsym=__ram_size="${JOLT_EMB_esp32_ram_size:-0x52000}" \
     -Wl,--gc-sections -Wl,-Map,"${elf%.elf}.map" -o "$elf" 2>"$elf.linklog" || die "esp32 link failed (see $elf.linklog)"
   echo "built $elf (ESP32, call0)"
   echo "run:  qemu-system-xtensa -M esp32 -nographic -bios none -kernel $elf"
