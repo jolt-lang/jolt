@@ -43,6 +43,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `into` with a transducer builds a vector, map or set target once, at the
+  end, instead of conj'ing persistently per element: 1.6x faster into a vector,
+  3.2x into a set, 2.3x into a map. The fold keeps the output so far immutable,
+  so resuming a continuation captured in a step still sees it as it was.
 - **A rebuild loads the stdlib namespaces it emits from the AOT cache.** A
   build emits from source, so it skipped the binary's embedded fasls and
   compiled jolt.time, jolt.socket and the rest from source every time; they
@@ -105,6 +109,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `m`. The target's meta now goes on in the completion step, as on the JVM, and
   the runtime's internal meta carry refuses scalars. `into` from a source that
   drives its own reduce now answers what that reduce answers, as `reduce` does.
+- **`reduce` and `reduce-kv` honor a type's own `clojure.core.protocols` impl.**
+  A record, deftype or reify that implements `CollReduce` or `IKVReduce`, in its
+  body or by `extend-protocol`, now reduces through that impl, in the JVM's order:
+  `reduce` takes `IReduceInit` (with an init) or `IReduce` (without) first, and
+  `reduce-kv` takes the type's `IKVReduce` impl first, then its `CollReduce`. Before,
+  `reduce` ignored them and threw or walked the fields. `coll-reduce`, `kv-reduce`
+  and `internal-reduce` called directly now answer for every value, as their JVM
+  defaults do, where they threw for anything that had not extended them.
+- A no-init `reduce` over a type that implements only `IReduceInit` throws
+  ClassCastException, as on the JVM, instead of trying to seq it. `eduction` is
+  `Iterable`, as on the JVM, so a no-init `reduce` over one still works.
 - `Float/parseFloat`, `Float/valueOf`, `(Float. s)` and `Scanner.nextFloat` round
   the decimal once, to single precision, as the JVM does. They used to round it to
   a double first, which gave the wrong float whenever that double fell exactly

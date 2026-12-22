@@ -269,8 +269,17 @@
 ;; procedure name to the protocol method it implements, so a tail call to the
 ;; protocol fn lands below the impl's live frame. A host without one keeps none.
 (define protocol-impl-hook (lambda (proto method fn) #f))
+;; Has a record or deftype type (a tag with a descriptor, so not the Object
+;; and nil defaults clojure.core.protocols extends) had a coll-reduce or
+;; kv-reduce impl filed? Until one has, jolt-user-reduce-impl answers #f for a
+;; record without the lookup, which would otherwise cost every reduce over a
+;; record two string-keyed misses. A reify's impls are its own, never filed.
+(define user-reduce-impls? #f)
 (define (register-protocol-method type-tag proto method fn)
   (protocol-impl-hook proto method fn)
+  (when (and (not user-reduce-impls?) (member method '("coll-reduce" "kv-reduce"))
+             (hashtable-ref chez-tag-desc type-tag #f))
+    (set! user-reduce-impls? #t))
   ;; the epoch bump, the two check-then-creates and the impl write are ONE step:
   ;; split, two threads extending the same type each build their own inner table
   ;; and the second overwrite drops the first's impl entirely.
@@ -1405,6 +1414,23 @@
                       ((find-protocol-method (car tags) proto-name method-name))
                       (else (loop (cdr tags))))))))
     (else (resolve-by-host-tags proto-name method-name obj (value-host-tags obj)))))
+;; A user type's own impl of a protocol method, declared or extended, never a
+;; default the protocol extends to Object: reduce and reduce-kv (seq.ss) ask it
+;; for clojure.core.protocols' CollReduce and IKVReduce before their own folds.
+(define (user-type-impl proto method obj)
+  (cond ((jrec? obj)
+         (let ((desc (jrec-desc obj)))
+           (or (find-protocol-method-desc desc proto method)
+               (find-protocol-method (jrdesc-rtag desc) proto method))))
+        ((jreify? obj)
+         (and (member proto (jreify-protos obj))
+              (not (reify-proto-retired? obj proto))
+              (reify-method-ref obj method)))
+        (else #f)))
+(set! jolt-user-reduce-impl
+  (lambda (qualified bare method obj)
+    (and (or user-reduce-impls? (jreify? obj))
+         (or (user-type-impl qualified method obj) (user-type-impl bare method obj)))))
 ;; Fixed-arity entry points the protocol-method shims call: no rest-list, no seq
 ;; round-trip — apply the resolved impl directly. defprotocol emits one clause per
 ;; declared arity that calls the matching dispatchN.

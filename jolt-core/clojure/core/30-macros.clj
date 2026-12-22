@@ -1538,12 +1538,15 @@
 ;; allocated a cell per element and walked it: 152ms where transduce over the
 ;; same xform and source took 58ms, against the JVM's 9.2ms.
 ;;
-;; Interfaces follow the JVM: Sequential (so sequential? is true) but NOT
-;; IPersistentCollection (coll? false) and NOT ISeq (seq? false), and count
-;; throws — the value is reducible and seqable, not counted.
+;; Interfaces follow the JVM: Sequential (so sequential? is true) and Iterable,
+;; but NOT IPersistentCollection (coll? false) and NOT ISeq (seq? false), and
+;; count throws — the value is reducible and seqable, not counted. Iterable is
+;; what lets a no-init reduce walk it: an IReduceInit alone refuses one.
 (deftype Eduction [xform coll]
   clojure.lang.IReduceInit
   (reduce [_ f init] (transduce xform (completing f) init coll))
+  java.lang.Iterable
+  (iterator [_] (.iterator ^java.lang.Iterable (sequence xform coll)))
   clojure.lang.Sequential
   clojure.lang.Seqable
   (seq [_] (seq (sequence xform coll)))

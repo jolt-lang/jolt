@@ -1339,10 +1339,10 @@
 (define jrec-map-method-names
   '("count" "containsKey" "contains" "assoc" "assocEx" "without"
     "seq" "cons" "empty" "valAt" "get" "entryAt" "equiv"
-    "equals" "hasheq" "hashCode" "kvreduce" "reduce" "iterator"
-    "nth" "peek" "pop" "first" "next" "more" "length" "charAt"
-    "size" "isEmpty" "containsValue" "keySet" "values"
-    "entrySet"))
+    "equals" "hasheq" "hashCode" "kvreduce" "reduce"
+    "coll-reduce" "kv-reduce" "iterator" "nth" "peek" "pop"
+    "first" "next" "more" "length" "charAt" "size" "isEmpty"
+    "containsValue" "keySet" "values" "entrySet"))
 
 (define (jrec-plain? x)
   (and (jrec? x) (vector-ref (jrdesc-ifc-of x) 14)))
@@ -2223,8 +2223,14 @@
 
 (define protocol-impl-hook (lambda (proto method fn) #f))
 
+(define user-reduce-impls? #f)
+
 (define (register-protocol-method type-tag proto method fn)
   (protocol-impl-hook proto method fn)
+  (when (and (not user-reduce-impls?)
+             (member method '("coll-reduce" "kv-reduce"))
+             (hashtable-ref chez-tag-desc type-tag #f))
+    (set! user-reduce-impls? #t))
   (jolt-with-mutex
     rec-tbl-mu
     (set! jolt-proto-epoch (fx+ jolt-proto-epoch 1))
@@ -3197,6 +3203,24 @@
        method-name
        obj
        (value-host-tags obj)))))
+
+(define (user-type-impl proto method obj)
+  (cond
+    ((jrec? obj)
+     (let ((desc (jrec-desc obj)))
+       (or (find-protocol-method-desc desc proto method)
+           (find-protocol-method (jrdesc-rtag desc) proto method))))
+    ((jreify? obj)
+     (and (member proto (jreify-protos obj))
+          (not (reify-proto-retired? obj proto))
+          (reify-method-ref obj method)))
+    (else #f)))
+
+(set! jolt-user-reduce-impl
+  (lambda (qualified bare method obj)
+    (and (or user-reduce-impls? (jreify? obj))
+         (or (user-type-impl qualified method obj)
+             (user-type-impl bare method obj)))))
 
 (define (protocol-dispatch1 proto-name method-name obj)
   ((protocol-resolve proto-name method-name obj) obj))

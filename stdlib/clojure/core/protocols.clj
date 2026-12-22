@@ -1,13 +1,17 @@
 ;; The reduce/datafy extension points core exposes as protocols. jolt implements
 ;; reduce natively over its own collections, so these exist for the libraries that
-;; EXTEND them to their own types (and for the ones that merely :refer a name, as
-;; instaparse does with IKVReduce) — not as the path core's own reduce takes.
+;; EXTEND them to their own types, and for code that calls coll-reduce or
+;; kv-reduce directly — not as the path core's own reduce takes.
 ;;
 ;; Datafiable and Navigable are :extend-via-metadata, as in the reference: a value
 ;; can carry its own datafy/nav under the method symbol in its metadata.
 ;;
-;; reduce and reduce-kv consult these before their native paths when the value's
-;; type extends one, so a type that participates gets its own implementation.
+;; reduce and reduce-kv consult CollReduce and IKVReduce when a user type
+;; (record, deftype, reify) implements one, in the JVM's order: reduce takes an
+;; IReduceInit (with init) or IReduce (without) first, reduce-kv the type's
+;; impl first. An extension to one of jolt's own collection types is not
+;; consulted: those reduce natively. The defaults below are what the protocols
+;; answer for every other value, through core's own reduce.
 (ns clojure.core.protocols)
 
 (defprotocol CollReduce
@@ -24,6 +28,38 @@
   "Protocol for key/value collections that can implement reduce-kv themselves.
   Called by clojure.core/reduce-kv."
   (kv-reduce [amap f init]))
+
+;; Core's reduce never comes back here for a value that has no impl of its own,
+;; so the Object defaults cannot loop.
+(extend-protocol CollReduce
+  nil
+  (coll-reduce
+    ([_ f] (f))
+    ([_ _ val] val))
+
+  Object
+  (coll-reduce
+    ([coll f] (reduce f coll))
+    ([coll f val] (reduce f val coll))))
+
+(extend-protocol InternalReduce
+  nil
+  (internal-reduce [_ _ val] val)
+
+  Object
+  (internal-reduce [s f val]
+    (loop [s (seq s) val val]
+      (if s
+        (let [ret (f val (first s))]
+          (if (reduced? ret) @ret (recur (next s) ret)))
+        val))))
+
+(extend-protocol IKVReduce
+  nil
+  (kv-reduce [_ _ init] init)
+
+  Object
+  (kv-reduce [amap f init] (reduce-kv f init amap)))
 
 (defprotocol Datafiable
   :extend-via-metadata true
