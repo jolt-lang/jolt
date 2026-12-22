@@ -110,11 +110,11 @@
       (if (jolt-reduced? r) (make-jolt-reduced r) r))))
 ;; (reduce rrf acc coll) for cat's inner coll. A vector, what a mapcat fn most
 ;; often returns, goes straight to the vector fold: for a short one, reduce's
-;; host-collection hooks and seq cost more than the elements.
+;; host-collection hooks and seq cost more than the elements. vec-reduce is a
+;; partial fold, so an empty one answers acc untouched, as reduce does.
 (define (td-cat-reduce rrf acc coll)
   (if (pvec? coll)
-      (let ((r (vec-reduce rrf acc coll 0)))
-        (if (jolt-reduced? r) (jolt-reduced-val r) r))
+      (reduce-finish (fx=? 0 (pvec-count coll)) acc (vec-reduce rrf acc coll 0))
       (jolt-reduce rrf acc coll)))
 ;; (mapcat f) transducer: map f, then splice (cat) f's result into rf. The JVM's
 ;; is (comp (map f) cat), so like map's its step takes several inputs:

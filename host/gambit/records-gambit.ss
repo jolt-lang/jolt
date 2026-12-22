@@ -1798,22 +1798,22 @@
          (fkeys (jrdesc-fkeys (jrec-desc r)))
          (n (vector-length fkeys)))
     (let loop ((i 0) (acc init))
-      (cond
-        ((jolt-reduced? acc) acc)
-        ((fx=? i n)
-         (let ((ext (jrec-ext r)))
-           (cond
-             ((jolt-nil? ext) acc)
-             ((pmap? ext) (pmap-kv-reduce ext step acc))
-             (else
-              (let eloop ((ps (jrec-ext-pairs ext)) (acc acc))
-                (if (or (null? ps) (jolt-reduced? acc))
-                    acc
-                    (eloop (cdr ps) (step acc (caar ps) (cdar ps)))))))))
-        (else
-         (loop
-           (fx+ i 1)
-           (step acc (vector-ref fkeys i) (jrec-field-ref r i))))))))
+      (if (fx=? i n)
+          (let ((ext (jrec-ext r)))
+            (cond
+              ((jolt-nil? ext) acc)
+              ((pmap? ext) (pmap-kv-reduce ext step acc))
+              (else
+               (let eloop ((ps (jrec-ext-pairs ext)) (acc acc))
+                 (if (null? ps)
+                     acc
+                     (let ((x (step acc (caar ps) (cdar ps))))
+                       (if (jolt-reduced? x) x (eloop (cdr ps) x))))))))
+          (let ((x (step
+                     acc
+                     (vector-ref fkeys i)
+                     (jrec-field-ref r i))))
+            (if (jolt-reduced? x) x (loop (fx+ i 1) x)))))))
 
 (define (jrec-conj-entry c e)
   (cond

@@ -2380,97 +2380,101 @@
 (define (jolt-filter pred coll) (jolt-make-lazy-src lz-filter pred coll))
 (define (jolt-remove pred coll) (jolt-make-lazy-src lz-remove pred coll))
 
-;; honors `reduced`: a reducing fn that returns (reduced x) stops the fold and
-;; unwraps to x (so does a reduced INIT). Checked at entry, so the value returned
-;; by the last step is unwrapped on the next turn before the seq is consulted.
-;; reduce a vector's backing store directly by index from element i — no per-
-;; element seq cells. Honors `reduced`. The chunked-seq fast path.
-;; Reduce a chunk pvec from index i. Returns the accumulator RAW — a `reduced` box
-;; is returned unwrapped-by reduce-seq, not here — so a ChunkedCons continuation can
-;; see early termination instead of folding it back into the running value.
+;; ---- reduce and `reduced` ---------------------------------------------------
+;; The contract every fold here keeps, and the JVM's: only what f RETURNS is a
+;; stop. The accumulator a caller hands in -- reduce's init, the first element a
+;; no-init reduce starts from -- is data, and reaches f as it is, a Reduced
+;; included; an empty source answers it untouched. So each loop steps first and
+;; tests that step's answer, and none tests the accumulator it was entered with.
+;; A Reduced is unwrapped once, by the fold that saw f return it.
+;;
+;; Two kinds of fold follow. A full fold (reduce-seq, reduce-list,
+;; reduce-iterator, reduce-string) answers reduce's value. A partial fold
+;; (vec-reduce, and the map/vector reduce-kv walks below) answers RAW: a Reduced
+;; f returned comes back still wrapped, so a caller that continues past it (a
+;; ChunkedCons's rest, a trie's next node) can see the stop. A partial fold
+;; entered with a Reduced on an empty range answers that same Reduced, which f
+;; never returned; a caller that unwraps its answer must answer init itself for
+;; an empty range (reduce-finish).
+(define-syntax reduce-finish
+  (syntax-rules ()
+    ((_ empty? init raw) (if empty? init (let ((r raw)) (if (jolt-reduced? r) (jolt-reduced-val r) r))))))
+;; One step: a procedure is called directly, any other IFn through invoke.
+(define-syntax reduce-step
+  (syntax-rules ()
+    ((_ direct? f acc x) (if direct? (jolt-site-kept (f acc x)) (jolt-invoke2 f acc x)))))
 ;; (reduce + init v) / (reduce * init v): f is the core var's own procedure, a
 ;; variadic lambda, so every step built a rest list to add two numbers -- 12 ns an
 ;; element. Step with the open-coded two-operand form a compiled (+ acc x) uses
-;; instead; it falls to jolt-add2 / jolt-mul2 for anything that isn't a number, so
-;; the answers and the errors are the same. Neither can return a `reduced`, so
-;; only the entry checks for one.
+;; instead; it falls to jolt-add2 / jolt-mul2 for anything that isn't a number
+;; (a Reduced init included), so the answers and the errors are the same.
+;; Neither can return a `reduced`, so nothing is tested.
 (define-syntax vec-reduce-arith
   (syntax-rules ()
     ((_ op acc v start n)
-     (if (jolt-reduced? acc)
-         acc
-         (let outer ((i start) (acc acc))
-           (if (fx>=? i n)
-               acc
-               (let*-values (((chunk offset) (pv-leaf-for v i))
-                             ((clen) (vector-length chunk)))
-                 (let inner ((j offset) (k i) (acc acc))
-                   (if (fx>=? j clen)
-                       (outer k acc)
-                       (inner (fx+ j 1) (fx+ k 1) (op acc (vector-ref chunk j))))))))))))
+     (let outer ((i start) (acc acc))
+       (if (fx>=? i n)
+           acc
+           (let*-values (((chunk offset) (pv-leaf-for v i))
+                         ((clen) (vector-length chunk)))
+             (let inner ((j offset) (k i) (acc acc))
+               (if (fx>=? j clen)
+                   (outer k acc)
+                   (inner (fx+ j 1) (fx+ k 1) (op acc (vector-ref chunk j)))))))))))
+;; The step's call form is fixed per expansion, so each loop tests nothing per
+;; element but the step's answer.
+(define-syntax vec-reduce-general
+  (syntax-rules ()
+    ((_ direct? f acc v start n)
+     (let outer ((i start) (a acc))
+       (if (fx>=? i n)
+           a
+           (let*-values (((chunk offset) (pv-leaf-for v i))
+                         ((clen) (vector-length chunk)))
+             (let inner ((j offset) (k i) (a a))
+               (if (fx>=? j clen)
+                   (outer k a)
+                   (let ((r (reduce-step direct? f a (vector-ref chunk j))))
+                     (if (jolt-reduced? r) r (inner (fx+ j 1) (fx+ k 1) r)))))))))))
+;; A vector's backing store by index from element START, no per-element seq
+;; cells: the chunked-seq fast path. A partial fold (above).
 (define (vec-reduce f acc v start)
   (let ((n (pvec-count v)))
     (cond
       ((eq? f jolt-add) (vec-reduce-arith jolt-n+ acc v start n))
       ((eq? f jolt-mul) (vec-reduce-arith jolt-n* acc v start n))
-      (else (vec-reduce-general f acc v start n)))))
-(define (vec-reduce-general f acc v start n)
-  (begin
-    (if (procedure? f)
-        (let outer ((i start) (acc acc))
-          (cond ((jolt-reduced? acc) acc)
-                ((fx>=? i n) acc)
-                (else
-                 (let*-values (((chunk offset) (pv-leaf-for v i))
-                        ((clen) (vector-length chunk)))
-                   (let inner ((j offset) (k i) (acc acc))
-                     (cond ((jolt-reduced? acc) acc)
-                           ((fx>=? j clen) (outer k acc))
-                           (else (inner (fx+ j 1) (fx+ k 1) (jolt-site-kept (f acc (vector-ref chunk j)))))))))))
-        (let outer ((i start) (acc acc))
-          (cond ((jolt-reduced? acc) acc)
-                ((fx>=? i n) acc)
-                (else
-                 (let*-values (((chunk offset) (pv-leaf-for v i))
-                        ((clen) (vector-length chunk)))
-                   (let inner ((j offset) (k i) (acc acc))
-                     (cond ((jolt-reduced? acc) acc)
-                           ((fx>=? j clen) (outer k acc))
-                           (else (inner (fx+ j 1) (fx+ k 1) (jolt-invoke2 f acc (vector-ref chunk j)))))))))))))
+      ((procedure? f) (vec-reduce-general #t f acc v start n))
+      (else (vec-reduce-general #f f acc v start n)))))
 (define (reduce-seq f acc s)
   ;; direct? is bound once (a boolean, no allocation) and consulted in the
   ;; non-chunked step so a raw fn steps with (f acc x) instead of jolt-invoke.
   ;; The chunked branch already hoists via vec-reduce.
-  ;; A reduced init is answered before the loop; inside it every branch checks
-  ;; its own step's result before going round again, so rec need not re-check.
   (let ((direct? (procedure? f)))
-    (if (jolt-reduced? acc)
-        (jolt-reduced-val acc)
-        (let rec ((acc acc) (s s))
-          (cond
-            ((jolt-nil? s) acc)
-            ;; a chunked seq reduces its chunk pvec directly, in a tight loop. A vector seq
-            ;; (crest #f) reduces the whole backing vector and is then done; a ChunkedCons
-            ;; reduces this chunk and continues into its after-chunk rest.
-            ((and (cseq? s) (cseq-cvec s))
-             (let ((acc2 (vec-reduce f acc (cseq-cvec s) (cseq-ci s))))
-               (cond ((jolt-reduced? acc2) (jolt-reduced-val acc2))
-                     ((cseq-crest s) (rec acc2 (jolt-seq (cseq-crest s))))
-                     (else acc2))))
-            ;; an array's seq reduces the rest of its array in place (seq-first above)
-            ((and (cseq? s) (array-cells-kind? (cseq-kind s)))
-             (array-cells-reduce f acc (cseq-head s) (cseqn-cnt s)))
-            ;; Step first, and realize the rest only once the step is known not to
-            ;; have stopped the reduction: the JVM's internal-reduce calls f, checks
-            ;; reduced?, and only then calls next, so a lazy source is realized no
-            ;; further than the element f stopped on (or threw on). As rec's argument
-            ;; the rest was realized before f even ran.
-            (else
-             (let ((x (if (cseq? s) (cseq-head s) (seq-first s))))
-               (let ((acc2 (if direct? (jolt-site-kept (f acc x)) (jolt-invoke2 f acc x))))
-                 (if (jolt-reduced? acc2)
-                     (jolt-reduced-val acc2)
-                     (rec acc2 (seq-step s)))))))))))
+    (let rec ((acc acc) (s s))
+      (cond
+        ((jolt-nil? s) acc)
+        ;; a chunked seq reduces its chunk pvec directly, in a tight loop. A vector seq
+        ;; (crest #f) reduces the whole backing vector and is then done; a ChunkedCons
+        ;; reduces this chunk and continues into its after-chunk rest. A seq is never
+        ;; empty, so the chunk runs f at least once and a Reduced it answers is f's.
+        ((and (cseq? s) (cseq-cvec s))
+         (let ((acc2 (vec-reduce f acc (cseq-cvec s) (cseq-ci s))))
+           (cond ((jolt-reduced? acc2) (jolt-reduced-val acc2))
+                 ((cseq-crest s) (rec acc2 (jolt-seq (cseq-crest s))))
+                 (else acc2))))
+        ;; an array's seq reduces the rest of its array in place (seq-first above)
+        ((and (cseq? s) (array-cells-kind? (cseq-kind s)))
+         (array-cells-reduce f acc (cseq-head s) (cseqn-cnt s)))
+        ;; Step first, and realize the rest only once the step is known not to
+        ;; have stopped the reduction: the JVM's internal-reduce calls f, checks
+        ;; reduced?, and only then calls next, so a lazy source is realized no
+        ;; further than the element f stopped on (or threw on). As rec's argument
+        ;; the rest was realized before f even ran.
+        (else
+         (let ((acc2 (reduce-step direct? f acc (if (cseq? s) (cseq-head s) (seq-first s)))))
+           (if (jolt-reduced? acc2)
+               (jolt-reduced-val acc2)
+               (rec acc2 (seq-step s)))))))))
 ;; A host collection that hands its elements out as a list (the java.util views,
 ;; jutil-views.ss) reduces over that list directly rather than through a seq of
 ;; it, as a Java Iterable reduces over its iterator. #f until a host sets it.
@@ -2486,29 +2490,27 @@
 (define (reduce-iterator f acc step)
   (let ((direct? (procedure? f)))
     (let rec ((acc acc))
-      (if (jolt-reduced? acc)
-          (jolt-reduced-val acc)
-          (let ((x (step)))
-            (if (eq? x reduce-iter-done)
-                acc
-                (rec (if direct? (jolt-site-kept (f acc x)) (jolt-invoke2 f acc x)))))))))
+      (let ((x (step)))
+        (if (eq? x reduce-iter-done)
+            acc
+            (let ((r (reduce-step direct? f acc x)))
+              (if (jolt-reduced? r) (jolt-reduced-val r) (rec r))))))))
 (define (reduce-list f acc xs)
   (let ((direct? (procedure? f)))
     (let rec ((acc acc) (xs xs))
-      (cond ((jolt-reduced? acc) (jolt-reduced-val acc))
-            ((null? xs) acc)
-            (else (rec (if direct? (jolt-site-kept (f acc (car xs))) (jolt-invoke2 f acc (car xs))) (cdr xs)))))))
+      (if (null? xs)
+          acc
+          (let ((r (reduce-step direct? f acc (car xs))))
+            (if (jolt-reduced? r) (jolt-reduced-val r) (rec r (cdr xs))))))))
 
 ;; Read the same characters as str->seq without allocating or forcing its cells.
 (define (reduce-string f init s)
   (let ((n (string-length s)) (direct? (procedure? f)))
     (let loop ((i 0) (acc init))
-      (cond ((jolt-reduced? acc) (jolt-reduced-val acc))
-            ((fx=? i n) acc)
-            (else
-             (let ((c (string-ref s i)))
-               (loop (fx+ i 1)
-                     (if direct? (jolt-site-kept (f acc c)) (jolt-invoke2 f acc c)))))))))
+      (if (fx=? i n)
+          acc
+          (let ((r (reduce-step direct? f acc (string-ref s i))))
+            (if (jolt-reduced? r) (jolt-reduced-val r) (loop (fx+ i 1) r)))))))
 
 (define jolt-reduce
   (case-lambda
@@ -2666,89 +2668,70 @@
        (if (not (hnode? root))
            (let ((n (vector-length root)))
              (let loop ((i 0) (acc init))
-               (cond ((jolt-reduced? acc) acc)
-                     ((fx>=? i n) acc)
-                     (else (loop (fx+ i 2) (step acc (vector-ref root i) (vector-ref root (fx+ i 1))))))))
+               (if (fx>=? i n)
+                   acc
+                   (let ((r (step acc (vector-ref root i) (vector-ref root (fx+ i 1)))))
+                     (if (jolt-reduced? r) r (loop (fx+ i 2) r))))))
            ;; hash mode walks the trie in the seq view's order (hamt-kv-reduce
-           ;; below), stopping at a reduced accumulator anywhere
+           ;; below), stopping at a reduced step anywhere
            (hamt-kv-reduce root step init))))))
+;; A partial fold (the reduce contract above seq.ss's vec-reduce): a Reduced
+;; step comes back wrapped.
 (define (pmap-kv-reduce m f init)
   (let ((step (kv-step f)))
     (walk-pmap-kv m step init)))
-;; collections.ss node-fold-fwd's walk with a stop at a reduced accumulator.
-;; Here, not there, so jolt-reduced? (this file's record predicate) is open-coded
-;; rather than called per entry.
+;; collections.ss node-fold-fwd's walk with a stop at a reduced step, partial
+;; like pmap-kv-reduce. Here, not there, so jolt-reduced? (this file's record
+;; predicate) is open-coded rather than called per entry. A sub-node or a
+;; collision list is never empty, so a Reduced it answers is a step's.
 (define (hamt-kv-reduce node step acc)
   (let* ((dm (hnode-dmap node)) (nm (hnode-nmap node)) (arr (hnode-arr node))
          (base (fx* 2 (hamt-popcount dm))))
     (if (hamt-u=? 0 nm)
         (let run ((i 0) (acc acc))
-          (if (or (fx=? i base) (jolt-reduced? acc)) acc
-              (run (fx+ i 2) (step acc (vector-ref arr i) (vector-ref arr (fx+ i 1))))))
+          (if (fx=? i base)
+              acc
+              (let ((r (step acc (vector-ref arr i) (vector-ref arr (fx+ i 1)))))
+                (if (jolt-reduced? r) r (run (fx+ i 2) r)))))
         (let loop ((rem (hamt-ior dm nm)) (di 0) (ni (fx- (vector-length arr) 1)) (acc acc))
-          (if (or (hamt-u=? 0 rem) (jolt-reduced? acc))
+          (if (hamt-u=? 0 rem)
               acc
               (let ((low (hamt-ulow-bit rem)))
                 (if (hamt-uentry? dm low)
-                    (loop (hamt-uxor rem low) (fx+ di 2) ni (step acc (vector-ref arr di) (vector-ref arr (fx+ di 1))))
-                    (let ((b (vector-ref arr ni)))
-                      (loop (hamt-uxor rem low) di (fx- ni 1)
-                            (if (hnode? b)
-                                (hamt-kv-reduce b step acc)
-                                (let cl ((al (hcoll-alist b)) (acc acc))
-                                  (if (or (jolt-reduced? acc) (null? al)) acc
-                                      (cl (cdr al) (step acc (caar al) (cdar al)))))))))))))))
+                    (let ((r (step acc (vector-ref arr di) (vector-ref arr (fx+ di 1)))))
+                      (if (jolt-reduced? r) r (loop (hamt-uxor rem low) (fx+ di 2) ni r)))
+                    (let* ((b (vector-ref arr ni))
+                           (r (if (hnode? b)
+                                  (hamt-kv-reduce b step acc)
+                                  (let cl ((al (hcoll-alist b)) (acc acc))
+                                    (if (null? al)
+                                        acc
+                                        (let ((r (step acc (caar al) (cdar al))))
+                                          (if (jolt-reduced? r) r (cl (cdr al) r))))))))
+                      (if (jolt-reduced? r) r (loop (hamt-uxor rem low) di (fx- ni 1) r))))))))))
+;; partial, as pmap-kv-reduce
 (define (vec-kv-reduce v f init)
   (let ((step (kv-step f)) (n (pvec-count v)))
     (let outer ((i 0) (acc init))
-      (cond ((jolt-reduced? acc) acc)
-            ((fx>=? i n) acc)
-            (else
-             (let*-values (((chunk offset) (pv-leaf-for v i))
-                           ((clen) (vector-length chunk)))
-               (let inner ((j offset) (k i) (acc acc))
-                 (cond ((jolt-reduced? acc) acc)
-                       ((fx>=? j clen) (outer k acc))
-                       (else (inner (fx+ j 1) (fx+ k 1) (step acc k (vector-ref chunk j))))))))))))
+      (if (fx>=? i n)
+          acc
+          (let*-values (((chunk offset) (pv-leaf-for v i))
+                        ((clen) (vector-length chunk)))
+            (let inner ((j offset) (k i) (acc acc))
+              (if (fx>=? j clen)
+                  (outer k acc)
+                  (let ((r (step acc k (vector-ref chunk j))))
+                    (if (jolt-reduced? r) r (inner (fx+ j 1) (fx+ k 1) r))))))))))
 ;; IKVReduce over a java.util.Map shim: its entries in iteration order, or #f
 ;; for anything else. The java layer (java/jutil-colls.ss) set!s this; it is a
 ;; hook rather than a predicate list here because the shims are its to know.
 (define jolt-reduce-kv-entries (lambda (x) #f))
-;; reduce-kv with an init that is already reduced, as each reference kvreduce
-;; treats one: an array map, a vector, a sorted map and a record (its seq walk)
-;; call f with it and test only what f returns; a hash map tests it first and
-;; unwraps it; a type's own kvreduce gets it and is answered as it returns.
-;; Empty, an array map, a vector and nil hand the init back still wrapped, while
-;; a sorted map unwraps it. Off the hot path: jolt-reduce-kv asks once.
-(define (reduce-kv-reduced-init f init coll)
-  (let ((step (kv-step f)))
-    (define (walk-entries s acc)            ; s: a seq of entries, nil when done
-      (if (jolt-nil? s)
-          acc
-          (let* ((e (seq-first s))
-                 (r (step acc (jolt-nth e 0) (jolt-nth e 1))))
-            (if (jolt-reduced? r) (jolt-reduced-val r) (walk-entries (seq-step s) r)))))
-    (cond
-      ((jolt-nil? coll) init)
-      ((pmap? coll) (if (pmap-array? coll) (walk-entries (jolt-seq coll) init) (jolt-reduced-val init)))
-      ((pvec? coll)
-       (let ((n (jolt-count coll)))
-         (let loop ((i 0) (acc init))
-           (if (fx>=? i n)
-               acc
-               (let ((r (step acc i (jolt-nth coll i))))
-                 (if (jolt-reduced? r) (jolt-reduced-val r) (loop (fx+ i 1) r)))))))
-      ((htable-sorted-map? coll)
-       (let ((r (walk-entries (jolt-seq coll) init)))
-         (if (jolt-reduced? r) (jolt-reduced-val r) r)))
-      ((iface-method coll "kvreduce" 3) => (lambda (m) (jolt-invoke m coll f init)))
-      ((or (jrec? coll) (jolt-map? coll)) (walk-entries (jolt-seq coll) init))
-      (else (jolt-reduce-kv-walk f init coll)))))
+;; init is data here as in reduce: it reaches f as it is, a Reduced included,
+;; and an empty source answers it untouched, whatever the source's kind. The
+;; JVM's PersistentHashMap.kvreduce instead tests init first and unwraps it, so
+;; there the answer for a Reduced init changes as a map grows past eight
+;; entries; jolt keeps the one rule (known-divergences.edn).
 (define (jolt-reduce-kv f init coll)
-  (if (jolt-reduced? init)
-      (reduce-kv-reduced-init f init coll)
-      (jolt-reduce-kv-walk f init coll)))
-(define (jolt-reduce-kv-walk f init coll)
   (cond
     ;; a type's own kvreduce answers as it returns — reduced or not, as the
     ;; reference's IKVReduce arm hands back .kvreduce's value untouched
@@ -2758,42 +2741,45 @@
           (iface-method coll "kvreduce" 3))
      => (lambda (m) (jolt-invoke m coll f init)))
     (else (jolt-reduce-kv-fold f init coll))))
+;; Each partial fold is entered only for a source with an entry, so a Reduced
+;; it answers is f's and is unwrapped once (reduce-finish).
 (define (jolt-reduce-kv-fold f init coll)
-  (let ((r (cond
-             ((pmap? coll) (pmap-kv-reduce coll f init))
-             ((pvec? coll) (vec-kv-reduce coll f init))
-             ((jolt-nil? coll) init)
-             ;; a plain defrecord folds its slots, then its extension map, with
-             ;; no entry objects (records-coll.ss, resolved at call time)
-             ((and (jrec? coll) (jrec-plain? coll)) (jrec-plain-kv-reduce coll f init))
-             ((jolt-reduce-kv-entries coll)
-              => (lambda (es)
-                   (let ((step (kv-step f)))
-                     (let loop ((acc init) (es es))
-                       (cond ((null? es) acc)
-                             ((jolt-reduced? acc) acc)
-                             (else (loop (step acc (jolt-nth (car es) 0) (jolt-nth (car es) 1))
-                                         (cdr es))))))))
-             ((iface-method coll "kvreduce" 3) => (lambda (m) (jolt-invoke m coll f init)))
-             ;; a sorted map walks its tree's leaves, as PersistentTreeMap.kvreduce
-             ;; walks its nodes, stopping at a reduced value (host-table.ss)
-             ((htable-sorted-map? coll) (sc-reduce-kv coll (kv-step f) init))
-             ((jolt-map? coll)
-              (let ((step (kv-step f)))
-                (reduce-seq (lambda (acc k) (step acc k (jolt-get coll k))) init (jolt-seq (jolt-keys coll)))))
-             ;; anything else takes the reference's slow-path default for
-             ;; Object: a reduce over its elements, each a java.util.Map$Entry,
-             ;; so a seq of a map's entries reduces as the map does, an empty
-             ;; collection answers init, and an element that is no entry (a
-             ;; vector included) is the ClassCastException of that cast
-             (else
-              (let ((step (kv-step f)))
-                (reduce-seq (lambda (acc e)
-                              (cond ((jolt-map-entry? e) (step acc (jolt-nth e 0) (jolt-nth e 1)))
-                                    ((jolt-host-entry e) => (lambda (kv) (step acc (car kv) (cdr kv))))
-                                    (else (jolt-cast-throw e "java.util.Map$Entry"))))
-                            init (jolt-seq coll)))))))
-    (if (jolt-reduced? r) (jolt-reduced-val r) r)))
+  (cond
+    ((pmap? coll) (reduce-finish (fx=? 0 (pmap-cnt coll)) init (pmap-kv-reduce coll f init)))
+    ((pvec? coll) (reduce-finish (fx=? 0 (pvec-count coll)) init (vec-kv-reduce coll f init)))
+    ((jolt-nil? coll) init)
+    ;; a plain defrecord folds its slots, then its extension map, with
+    ;; no entry objects (records-coll.ss, resolved at call time)
+    ((and (jrec? coll) (jrec-plain? coll))
+     (reduce-finish (fx=? 0 (jolt-count coll)) init (jrec-plain-kv-reduce coll f init)))
+    ((jolt-reduce-kv-entries coll)
+     => (lambda (es)
+          (let ((step (kv-step f)))
+            (let loop ((acc init) (es es))
+              (if (null? es)
+                  acc
+                  (let ((r (step acc (jolt-nth (car es) 0) (jolt-nth (car es) 1))))
+                    (if (jolt-reduced? r) (jolt-reduced-val r) (loop r (cdr es)))))))))
+    ((iface-method coll "kvreduce" 3) => (lambda (m) (jolt-invoke m coll f init)))
+    ;; a sorted map walks its tree's leaves, as PersistentTreeMap.kvreduce
+    ;; walks its nodes, stopping at a reduced step (host-table.ss)
+    ((htable-sorted-map? coll)
+     (reduce-finish (fx=? 0 (jolt-count coll)) init (sc-reduce-kv coll (kv-step f) init)))
+    ((jolt-map? coll)
+     (let ((step (kv-step f)))
+       (reduce-seq (lambda (acc k) (step acc k (jolt-get coll k))) init (jolt-seq (jolt-keys coll)))))
+    ;; anything else takes the reference's slow-path default for
+    ;; Object: a reduce over its elements, each a java.util.Map$Entry,
+    ;; so a seq of a map's entries reduces as the map does, an empty
+    ;; collection answers init, and an element that is no entry (a
+    ;; vector included) is the ClassCastException of that cast
+    (else
+     (let ((step (kv-step f)))
+       (reduce-seq (lambda (acc e)
+                     (cond ((jolt-map-entry? e) (step acc (jolt-nth e 0) (jolt-nth e 1)))
+                           ((jolt-host-entry e) => (lambda (kv) (step acc (car kv) (cdr kv))))
+                           (else (jolt-cast-throw e "java.util.Map$Entry"))))
+                   init (jolt-seq coll))))))
 
 ;; (range) with no bound is clojure.lang.Iterate on the JVM — it IS (iterate inc' 0)
 ;; there — so it wears the same flavor jolt-iterate does.

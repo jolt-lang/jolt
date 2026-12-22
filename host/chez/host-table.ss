@@ -966,17 +966,21 @@
           (if (bt-leaf? n)
               (do ((i 0 (fx+ i 1)) (acc acc (f (bt-key n i) (bt-val n i) acc))) ((fx=? i sz) acc))
               (do ((i 0 (fx+ i 1)) (acc acc (walk (bt-val n i) acc))) ((fx=? i sz) acc)))))))
-;; (step acc k v) over every entry, in order, stopping at a reduced acc, which is
-;; answered still wrapped
+;; (step acc k v) over every entry, in order, stopping at a reduced step, which
+;; is answered still wrapped: a partial fold (seq.ss's reduce contract). A node
+;; is never empty, so a Reduced a child walk answers is a step's.
 (define (sc-tree-reduce-kv t step init)
   (if (jolt-nil? t)
       init
       (let walk ((n t) (acc init))
         (let ((sz (bt-size n)))
           (let loop ((i 0) (acc acc))
-            (cond ((or (fx=? i sz) (jolt-reduced? acc)) acc)
-                  ((bt-leaf? n) (loop (fx+ i 1) (step acc (bt-key n i) (bt-val n i))))
-                  (else (loop (fx+ i 1) (walk (bt-val n i) acc)))))))))
+            (if (fx=? i sz)
+                acc
+                (let ((r (if (bt-leaf? n)
+                             (step acc (bt-key n i) (bt-val n i))
+                             (walk (bt-val n i) acc))))
+                  (if (jolt-reduced? r) r (loop (fx+ i 1) r)))))))))
 (define (sc-reduce-kv sc step init) (sc-tree-reduce-kv (scoll-tree sc) step init))
 ;; every entry, in order, satisfies (pred k v); stops at the first that does not
 (define (sc-tree-every-kv? t pred)
