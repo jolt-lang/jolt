@@ -2626,24 +2626,65 @@
         ((jolt-nil? (jolt-meta to)) (values jolt-conj1 values))
         ((or (iface-method from "reduce" 3) (user-coll-reduce from)) (values jolt-conj2 values))
         (else (values jolt-conj1 (lambda (c) (meta-carry-conj to c))))))
-;; What an into folds onto for an editable target when the fold can run user
-;; code: the elements kept so far, newest first, in an immutable list. A step
-;; that code runs (a lazy seq's mapping fn, a source's own reduce, a transducer
-;; step) can capture a continuation, and resuming it must see the output as it
-;; was at capture time, even after into has returned (trace-smoke.sh re-entry).
-;; A transient cannot give that: the resumed fold would conj! onto the output
-;; the first pass finished, or onto one persistent! already closed. The list
-;; costs one cons and one of these per element; the target is built once,
-;; through a transient, after the fold, when no user code is left to run.
-(define-record-type into-acc (fields items) (nongenerative jolt-into-acc-v1))
-(define into-acc-empty (make-into-acc '()))
-;; An accumulator that is not one of these reached the step only through a
-;; source's own reduce handing in something else: the JVM's conj! would refuse
-;; it as no transient.
-(define (into-acc-conj acc x)
-  (if (into-acc? acc)
-      (make-into-acc (cons x (into-acc-items acc)))
-      (jolt-cast-throw acc "clojure.lang.ITransientCollection")))
+;; --- the functional transient ----------------------------------------------
+;; A fold that can run user code (a lazy seq's fn, a source's own reduce, a
+;; transducer step) can capture a continuation there, and resuming it must see
+;; the output as it was at capture time, even after the fold has returned
+;; (trace-smoke.sh re-entry). A real transient cannot give that: the resumed
+;; fold would conj! onto output the first pass already extended, or onto one
+;; persistent! closed. Where user code is handed the accumulator (a source's own
+;; reduce gets it as init, a transducer step as its acc), it is this one: a
+;; jolt-transient of kind fun, whose every op answers a new transient and never
+;; changes the one it was given. That is a transient by the JVM's contract (an
+;; op's return value is the one to use), so code that uses one as the JVM's
+;; behaves the same, and each resumed branch holds its own.
+;;
+;; Two states. Pending (n 1): BUF holds what the fold's own step pushed so far,
+;; newest first, and ORD a fun-mat, whose PROC builds the value from that list
+;; and whose PROTO is an empty coll of the value's shape: a push is a cons, so a
+;; fold nobody else touches costs that. Built (n 0): BUF holds a persistent coll
+;; and ORD #f. Any op or read (a conj! included) builds a pending one in place
+;; first (fun-coll!): both states hold the same value, so every holder still sees
+;; what it saw, and from then on the fold steps as the JVM's does, on that coll.
+;; persistent! never closes one, so a resumed branch can finish again.
+(define-record-type fun-mat (fields proc proto) (nongenerative jolt-fun-mat-v1))
+(define (make-fun-transient coll) (make-jolt-transient 'fun coll 0 #t #f))
+(define (make-fun-pending fm) (make-jolt-transient 'fun '() 1 #t fm))
+(define (fun-transient? t) (and (jolt-transient? t) (eq? (jolt-transient-kind t) 'fun)))
+(define (fun-pending? t) (fx=? (jolt-transient-n t) 1))
+(define (fun-coll! t)
+  (if (fun-pending? t)
+      (let ((c ((fun-mat-proc (jolt-transient-ord t)) (jolt-transient-buf t))))
+        (jolt-transient-buf-set! t c)
+        (jolt-transient-ord-set! t #f)
+        (jolt-transient-n-set! t 0)
+        c)
+      (jolt-transient-buf t)))
+(define (fun-conj t x) (make-fun-transient (jolt-conj1 (fun-coll! t) x)))
+;; What a transient is a transient OF: vec, map or set, as its kind says, or for
+;; a fun one, as its coll (a pending one's proto) is. #f for anything else (a
+;; cow over a list or a record).
+(define (jolt-transient-shape t)
+  (let ((k (jolt-transient-kind t)))
+    (if (eq? k 'fun)
+        (let ((c (if (fun-pending? t) (fun-mat-proto (jolt-transient-ord t)) (jolt-transient-buf t))))
+          (cond ((pvec? c) 'vec) ((pset? c) 'set) ((pmap? c) 'map) (else #f)))
+        k)))
+;; The step of a fold onto a fun transient pending on FM: PUSH makes what an
+;; element adds to the pending list; SLOW is the JVM's step, for once user code
+;; has touched the accumulator (or swapped in a transient of its own, or
+;; something that is none, which SLOW's own op refuses as the JVM's does).
+(define (fun-step fm push slow)
+  (lambda (acc x)
+    (if (and (jolt-transient? acc) (eq? (jolt-transient-kind acc) 'fun)
+             (fx=? (jolt-transient-n acc) 1) (eq? (jolt-transient-ord acc) fm))
+        (make-jolt-transient 'fun (cons (push x) (jolt-transient-buf acc)) 1 #t fm)
+        (slow acc x))))
+;; Fold FROM so, and answer persistent! of what the fold answers: the JVM's
+;; finish, which is its ClassCastException for a Reduced or any other answer a
+;; source's own reduce gives.
+(define (fun-fold from fm push slow)
+  (jolt-persistent! (jolt-reduce (fun-step fm push slow) (make-fun-pending fm) from)))
 ;; A list, newest first, as a fresh vector oldest first, filled from the back
 ;; with no reversed copy: what vec builds from a seq. The vector is made after
 ;; the fold, so a resumed fold builds its own.
@@ -2654,36 +2695,39 @@
         (vector-set! v i (car xs))
         (loop (cdr xs) (fx- i 1))))
     (make-pvec v)))
-(define (into-acc->pvec acc) (newest-first->pvec (into-acc-items acc)))
-;; An empty vector target is that vector with to's meta; any other goes
-;; through a transient.
-(define (into-acc-build to acc)
+;; TO with ITEMS (newest first) conj'ed on, built once: an empty vector target is
+;; the vector with to's meta, any other goes through a real transient, made now,
+;; when no user code is left to run.
+(define (into-items-build to items)
   (if (and (pvec? to) (fx=? (pvec-count to) 0))
-      (meta-carry to (into-acc->pvec acc))
+      (meta-carry to (newest-first->pvec items))
       (let ((t (jolt-transient-new to)))
-        (let loop ((xs (reverse (into-acc-items acc))))
+        (let loop ((xs (reverse items)))
           (if (pair? xs) (begin (jolt-conj! t (car xs)) (loop (cdr xs)))))
         (meta-carry to (jolt-persistent! t)))))
-;; The fold's answer is into's, as transient's persistent! takes it on the
-;; JVM: a source driving its own reduce can answer something other than the
-;; accumulator (a Reduced it builds), and persistent! refuses that with the
-;; JVM's ClassCastException.
-(define (into-acc-finish to c) (if (into-acc? c) (into-acc-build to c) (jolt-persistent! c)))
-;; A fold that runs user code, onto into-acc with STEP, in place of the JVM's
-;; (persistent! (reduce step (transient ...) from)). BUILD takes the elements
-;; oldest first, as a Scheme list, and makes the result once no user code is
-;; left to run. A fold that answers anything else (a Reduced, or what a source's
-;; own reduce answers instead) goes to persistent!, as the JVM's does, which
-;; refuses all but a transient with its ClassCastException.
-(define (into-acc-gather step from build)
-  (let ((r (jolt-reduce step into-acc-empty from)))
-    (if (into-acc? r) (build (reverse (into-acc-items r))) (jolt-persistent! r))))
+;; into's: the value is TO with the pushed elements conj'ed on, and the step for
+;; a touched accumulator is conj!, as the JVM's rf. persistent! of it is into's
+;; answer, to's meta included.
+(define (into-fun-mat to) (make-fun-mat (lambda (items) (into-items-build to items)) to))
+(define (into-fun-identity x) x)
+;; Does X drive its own reduce (IReduceInit, or a CollReduce impl of its own)?
+;; Then that reduce, user code, is handed the accumulator, and so gets a fun
+;; transient; any other source's fold is jolt's own, which never shows the
+;; accumulator to user code, so it can gather onto a bare list.
+(define (self-reducing? x)
+  (and (or (jrec? x) (jreify? x))
+       (not (and (jrec? x) (jrec-plain? x)))
+       (or (iface-method x "reduce" 3) (user-coll-reduce x))
+       #t))
+;; A fold, newest first, onto a bare list: only for a source that does not
+;; drive its own reduce, so no user code sees the list.
+(define (gather-list from) (jolt-reduce (lambda (acc x) (cons x acc)) '() from))
 ;; A seq runs user code only as it realizes (a lazy cell's thunk, the next
 ;; chunk), never in an element already realized, and a realized chunk does not
 ;; change. So a seq is gathered as its runs: each chunk (or the vector a vector
 ;; seq walks) as one seq-run, V from index I to its end, and any other cell's
-;; element as itself, newest first. That costs a cons a chunk where into-acc's
-;; costs two allocations an element, and the runs are replayed after, when no
+;; element as itself, newest first. That costs a cons a chunk where gathering
+;; element by element costs one an element, and the runs are replayed after, when no
 ;; user code is left to run. Resuming a continuation captured in a thunk carries
 ;; on with the list as it was then.
 (define-record-type seq-run (fields v i) (nongenerative jolt-seq-run-v1))
@@ -2706,14 +2750,10 @@
                       ((fx=? (seq-run-i r) 0) (jolt-reduce f acc (seq-run-v r)))
                       (else (vec-reduce f acc (seq-run-v r) (seq-run-i r)))))))))
 (define (seq-source? x) (or (cseq? x) (jolt-lazyseq? x) (lazy-src? x)))
-;; Gather FROM for a build after the fold, and call BUILD with what it holds,
-;; oldest first, as a runs list: a seq's runs, or for anything else (a source
-;; driving its own reduce) its elements through into-acc-gather, whose rule for
-;; a fold that answers something else this keeps.
-(define (into-gather from build)
-  (if (seq-source? from)
-      (build (reverse (seq-gather-runs (jolt-seq from))))
-      (into-acc-gather into-acc-conj from build)))
+;; Gather FROM, a source that does not drive its own reduce, for a build after
+;; the fold: its elements oldest first, as a runs list (a seq's runs).
+(define (into-gather from)
+  (reverse (if (seq-source? from) (seq-gather-runs (jolt-seq from)) (gather-list from))))
 ;; A source whose fold runs no code but the conj!: a realized collection held
 ;; in place, or a seq over one -- a vector's (a cseqv with no chunk rest after
 ;; it) or one that knows its count (a cseqn: a list, an array's, a string's,
@@ -2759,13 +2799,14 @@
     ;; only an editable collection is built through a transient; anything else
     ;; (PersistentQueue, sorted colls, seqs) folds through conj, like RT's
     ;; instanceof IEditableCollection split. A source that can run user code
-    ;; mid-fold is gathered first (into-gather).
+    ;; mid-fold is gathered first (into-gather), or one driving its own reduce
+    ;; folds onto a fun transient.
     ((or (pvec? to) (pmap? to) (pset? to))
      (if (into-inert-source? from)
          (meta-carry to (jolt-persistent! (jolt-reduce jolt-conj! (jolt-transient-new to) from)))
-         (into-gather from
-           (lambda (runs)
-             (meta-carry to (jolt-persistent! (runs-reduce jolt-conj! (jolt-transient-new to) runs)))))))
+         (if (self-reducing? from)
+             (fun-fold from (into-fun-mat to) into-fun-identity jolt-conj!)
+             (meta-carry to (jolt-persistent! (runs-reduce jolt-conj! (jolt-transient-new to) (into-gather from)))))))
     ;; a sorted coll takes the whole source in one :conj call, which sorts and
     ;; bulk-loads it (host-table.ss "many entries at once") instead of walking
     ;; the tree once per element; the result is the same as conj after conj

@@ -257,6 +257,8 @@
 
 (define (jolt-persistent! t)
   (cond
+    ;; a fun transient (seq.ss) is never closed: a resumed fold can finish again
+    ((and (jolt-transient? t) (eq? (jolt-transient-kind t) 'fun)) (fun-coll! t))
     ((jolt-transient? t)
      (let ((active (jolt-transient-active t)))
        (unless active
@@ -430,11 +432,11 @@
        (jolt-throw (jolt-host-throwable "java.lang.IllegalAccessError"
                      "conj!: transient used after persistent!")))
      (case (jolt-transient-kind t)
-       ((vec) (tvec-conj1! t x))
-       ((set) (tset-put! t x))
-       ((map) (tmap-conj-entry! t x))
-       (else (jolt-transient-buf-set! t (jolt-conj (jolt-transient-buf t) x))))
-     t)
+       ((vec) (tvec-conj1! t x) t)
+       ((set) (tset-put! t x) t)
+       ((map) (tmap-conj-entry! t x) t)
+       ((fun) (fun-conj t x))
+       (else (jolt-transient-buf-set! t (jolt-conj (jolt-transient-buf t) x)) t)))
     ((jrec-trans-method t "conj") => (lambda (m) (jolt-invoke m t x)))
     (else (jolt-trans-check t "conj!") t)))
 (define jolt-conj!
@@ -456,10 +458,10 @@
        (jolt-throw (jolt-host-throwable "java.lang.IllegalAccessError"
                      "assoc!: transient used after persistent!")))
      (case (jolt-transient-kind t)
-       ((map) (tmap-put! t k v))
-       ((vec) (tvec-assoc1! t k v))
-       (else (jolt-transient-buf-set! t (jolt-assoc (jolt-transient-buf t) k v))))
-     t)
+       ((map) (tmap-put! t k v) t)
+       ((vec) (tvec-assoc1! t k v) t)
+       ((fun) (make-fun-transient (jolt-assoc (fun-coll! t) k v)))
+       (else (jolt-transient-buf-set! t (jolt-assoc (jolt-transient-buf t) k v)) t)))
     ((jrec-trans-method t "assoc") => (lambda (m) (jolt-invoke m t k v)))
     (else (jolt-trans-check t "assoc!") t)))
 (define jolt-assoc!
@@ -481,10 +483,10 @@
           (when (odd? (length kvs))
             (throw-jvm (quote IllegalArgumentException) "assoc!: no value supplied for key"))
           (case (jolt-transient-kind t)
-            ((map) (let lp ((xs kvs)) (unless (null? xs) (tmap-put! t (car xs) (cadr xs)) (lp (cddr xs)))))
-            ((vec) (let lp ((xs kvs)) (unless (null? xs) (tvec-assoc1! t (car xs) (cadr xs)) (lp (cddr xs)))))
-            (else (jolt-transient-buf-set! t (apply jolt-assoc (jolt-transient-buf t) kvs)))))
-        t)))))
+            ((map) (let lp ((xs kvs)) (unless (null? xs) (tmap-put! t (car xs) (cadr xs)) (lp (cddr xs)))) t)
+            ((vec) (let lp ((xs kvs)) (unless (null? xs) (tvec-assoc1! t (car xs) (cadr xs)) (lp (cddr xs)))) t)
+            ((fun) (make-fun-transient (apply jolt-assoc (fun-coll! t) kvs)))
+            (else (jolt-transient-buf-set! t (apply jolt-assoc (jolt-transient-buf t) kvs)) t))))))))
 (define (jolt-dissoc! t . ks)
   (cond
     ((jrec-trans-method t "without")
@@ -492,9 +494,9 @@
     (else
   (jolt-trans-check t "dissoc!")
   (case (jolt-transient-kind t)
-    ((map) (for-each (lambda (k) (tmap-del! t k)) ks))
-    (else (jolt-transient-buf-set! t (apply jolt-dissoc (jolt-transient-buf t) ks))))
-  t)))
+    ((map) (for-each (lambda (k) (tmap-del! t k)) ks) t)
+    ((fun) (make-fun-transient (apply jolt-dissoc (fun-coll! t) ks)))
+    (else (jolt-transient-buf-set! t (apply jolt-dissoc (jolt-transient-buf t) ks)) t)))))
 (define (jolt-disj! t . xs)
   (cond
     ((jrec-trans-method t "disjoin")
@@ -502,18 +504,18 @@
     (else
   (jolt-trans-check t "disj!")
   (case (jolt-transient-kind t)
-    ((set) (for-each (lambda (x) (thash-del! t x)) xs))
-    (else (jolt-transient-buf-set! t (apply jolt-disj (jolt-transient-buf t) xs))))
-  t)))
+    ((set) (for-each (lambda (x) (thash-del! t x)) xs) t)
+    ((fun) (make-fun-transient (apply jolt-disj (fun-coll! t) xs)))
+    (else (jolt-transient-buf-set! t (apply jolt-disj (jolt-transient-buf t) xs)) t)))))
 (define (jolt-pop! t)
   (cond
     ((jrec-trans-method t "pop") => (lambda (m) (jolt-invoke m t)))
     (else
   (jolt-trans-check t "pop!")
   (case (jolt-transient-kind t)
-    ((vec) (tvec-pop1! t))
-    (else (jolt-transient-buf-set! t (jolt-pop (jolt-transient-buf t)))))
-  t)))
+    ((vec) (tvec-pop1! t) t)
+    ((fun) (make-fun-transient (jolt-pop (fun-coll! t))))
+    (else (jolt-transient-buf-set! t (jolt-pop (jolt-transient-buf t))) t)))))
 
 ;; persistent disj over sets (pset-disj already exists in collections.ss).
 (define (jolt-disj s . xs)
@@ -555,6 +557,7 @@
     ;; the stored VALUE is the element the set holds, so this hands that back
     ;; rather than the equal key it was probed with
     ((set) (thash-get t k d))
+    ((fun) (%prev-jolt-get (fun-coll! t) k d))
     (else (%prev-jolt-get (jolt-transient-buf t) k d))))
 (define (t-count t)
   (jolt-trans-check t "count")
@@ -562,6 +565,7 @@
     ((vec) (jolt-transient-n t))
     ((map) (jolt-transient-n t))
     ((set) (jolt-transient-n t))
+    ((fun) (%prev-jolt-count (fun-coll! t)))
     (else (%prev-jolt-count (jolt-transient-buf t)))))
 (define (t-contains? t k)
   (jolt-trans-check t "contains?")
@@ -571,6 +575,7 @@
                (fx>=? (amap-index (jolt-transient-buf t) (fx* 2 (jolt-transient-n t)) k) 0)
                (not (eq? t-absent (thash-get t k t-absent)))))
     ((set) (not (eq? t-absent (thash-get t k t-absent))))
+    ((fun) (%prev-jolt-contains? (fun-coll! t) k))
     (else (%prev-jolt-contains? (jolt-transient-buf t) k))))
 
 ;; jolt-get handles jolt-transient? directly in collections.ss (jolt-get-dispatch)
@@ -636,21 +641,25 @@
                 (freq-leaf! t leaf off (fx+ off run))
                 (outer (fx+ i run)))))))))
 
-;; A source whose walk runs user code (a lazy seq's fn, its own reduce) can
-;; capture a continuation there, so it is gathered first onto into-acc's
-;; immutable list (seq.ss) and counted after, as into builds, into a transient
-;; of the build's own: one made before the fold would be the same object to a
-;; resumed fold, after persistent! closed it.
+;; A lazy source runs user code as it realizes, which can capture a
+;; continuation, so it is gathered first (seq.ss into-gather) and counted
+;; after, into a transient of the count's own: one made before the fold would be
+;; the same object to a resumed fold, after persistent! closed it.
 (define (frequencies-gathered coll)
-  (into-gather coll
-    (lambda (runs)
-      (let ((t (jolt-transient-new empty-pmap)))
-        (for-each (lambda (r)
-                    (if (seq-run? r)
-                        (freq-pvec! t (seq-run-v r) (seq-run-i r) (pvec-cnt (seq-run-v r)))
-                        (tmap-freq-inc! t r)))
-                  runs)
-        (jolt-persistent! t)))))
+  (let* ((runs (into-gather coll))
+         (t (jolt-transient-new empty-pmap)))
+    (for-each (lambda (r)
+                (if (seq-run? r)
+                    (freq-pvec! t (seq-run-v r) (seq-run-i r) (pvec-cnt (seq-run-v r)))
+                    (tmap-freq-inc! t r)))
+              runs)
+    (jolt-persistent! t)))
+(define frequencies-fun-mat
+  (make-fun-mat (lambda (xs)
+                  (let ((t (jolt-transient-new empty-pmap)))
+                    (for-each (lambda (x) (tmap-freq-inc! t x)) (reverse xs))
+                    (jolt-persistent! t)))
+                empty-pmap))
 (define (jolt-frequencies coll)
   (if (jolt-nil? coll)
       (fresh-empty-pmap)
@@ -674,9 +683,12 @@
            (jolt-persistent! t))
           ;; a source that drives its own reduce, by IReduceInit or by its own
           ;; CollReduce impl (seq.ss user-coll-reduce), as reduce does: that
-          ;; reduce is user code, so its elements are gathered first
-          ((or (iface-method coll "reduce" 3) (user-coll-reduce coll))
-           (frequencies-gathered coll))
+          ;; reduce is user code, handed the accumulator, so it folds onto a
+          ;; fun transient (seq.ss), pushing x, and as the JVM's does, (assoc!
+          ;; counts x (inc (get counts x 0))), once the reduce has touched it
+          ((self-reducing? coll)
+           (fun-fold coll frequencies-fun-mat (lambda (x) x)
+                     (lambda (acc x) (jolt-assoc! acc x (jolt-n-inc (jolt-get acc x 0))))))
           ((and jolt-reduce-iter-hook (jolt-reduce-iter-hook coll))
            => (lambda (step)
                 (let loop ()
@@ -719,7 +731,7 @@
 (def-var! "jolt.host" "transient-associative?"
   (lambda (t)
     (and (jolt-transient? t)
-         (case (jolt-transient-kind t)
+         (case (jolt-transient-shape t)
            ((vec map) #t)
            ((set) #f)
            (else (jrec? (jolt-transient-buf t)))))))

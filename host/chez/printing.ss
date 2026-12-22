@@ -224,7 +224,7 @@
     ;; multimethod; the readable fallback renders it directly).
     ;; forward refs to transients.ss (loaded later) — resolved at call time.
     ((jolt-transient? x)
-     (case (jolt-transient-kind x)
+     (case (jolt-transient-shape x)
        ((vec) "#<transient vector>") ((set) "#<transient set>") (else "#<transient map>")))
     ((pvec? x) (if (jolt-print-hash?) "#"
                    (with-deeper-print

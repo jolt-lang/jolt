@@ -61,4 +61,31 @@
   (check (str label " mid-fold") second
          (try (mid-fold build) (catch Throwable e [:threw (ex-message e)]))))
 
+;; Code handed the accumulator (a source's own reduce gets it as init, a
+;; transducer step as its acc) can use it as the JVM's transient: these folds
+;; hand it a functional transient, whose ops answer new ones.
+(defn reducible [g] (reify clojure.lang.IReduceInit (reduce [_ f init] (g f init))))
+(def poke (reducible (fn [f t] (f (f (conj! t :a) :b) :c))))
+(check "into: a reduce that conj!es into init" [:a :b :c] (into [] poke))
+(check "into #{}: a reduce that conj!es into init" #{:a :b :c} (into #{} poke))
+(check "vec: a reduce that conj!es into init" [:a :b :c] (vec poke))
+(check "set: a reduce that conj!es into init" #{:a :b :c} (set poke))
+(check "mapv: a reduce that conj!es into init" [:a "B" "C"] (mapv #(if (keyword? %) (.toUpperCase (name %)) %) poke))
+(check "frequencies: a reduce that assoc!es a count into init" {:x 2.5}
+       (frequencies (reducible (fn [f t] (f (assoc! t :x 1.5) :x)))))
+(check "group-by: a reduce that assoc!es a bucket into init" {true [0 :k] false ["s"]}
+       (group-by keyword? (reducible (fn [f t] (f (f (assoc! t true [0]) :k) "s")))))
+(check "into: a reduce reads count and get through init" [:a 1 :a]
+       (into [] (reducible (fn [f t] (let [t (conj! t :a)] (f (f t (count t)) (get t 0)))))))
+(check "into with an xform whose step conj!es into acc" [:pre 1 :pre 2]
+       (into [] (fn [rf] (fn ([a] (rf a)) ([a x] (rf (conj! a :pre) x)))) [1 2]))
+(check "into with an xform whose step reads count" [0 1 2]
+       (into [] (fn [rf] (fn ([a] (rf a)) ([a x] (rf a (count a))))) [5 5 5]))
+(check "into {} with an xform whose step assoc!es" {:seen true 1 2}
+       (into {} (fn [rf] (fn ([a] (rf a)) ([a x] (rf (assoc! a :seen true) x)))) [[1 2]]))
+(check "the accumulator a source's reduce sees is a transient" [true]
+       (into [] (reducible (fn [f t] (f t (instance? clojure.lang.ITransientCollection t))))))
+(check "into (sorted-set) from a reduce gets the coll itself, as on the JVM" #{1 2}
+       (into (sorted-set) (reducible (fn [f t] (f (f t 2) 1)))))
+
 (when (zero? @fails) (println "INTO-REENTRY OK"))

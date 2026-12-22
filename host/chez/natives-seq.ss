@@ -205,19 +205,21 @@
   ;; Its rf for an editable target conj!s onto a transient and completes with
   ;; persistent! and to's meta, so a value a self-reducing source answers in
   ;; place of the transient (a Reduced included) is persistent!'s
-  ;; ClassCastException. Here the fold for an editable target is into-acc's,
-  ;; with the same completion. For anything else it is conj, whose completion
+  ;; ClassCastException. Here the fold for an editable target is onto a fun
+  ;; transient (seq.ss), which the xform's steps can use as the JVM's, and
+  ;; which a resumed step sees as it was, with the same completion. For anything else it is conj, whose completion
   ;; is identity: that folds with into's conj (seq.ss into-conj-step) and
   ;; finishes in the completion. Either way the meta goes on in the
   ;; COMPLETION, so a value that skips it (halt-when's) comes back untouched.
   (let*-values (((editable?) (or (pvec? to) (pmap? to) (pset? to)))
+                ((fm) (and editable? (into-fun-mat to)))
                 ((step finish)
                  (if editable?
-                     (values into-acc-conj (lambda (c) (into-acc-finish to c)))
+                     (values (fun-step fm into-fun-identity jolt-conj!) jolt-persistent!)
                      (into-conj-step to from)))
                 ((conj-rf) (case-lambda ((c) (finish c)) ((c x) (step c x)))))
     (let ((xrf (jolt-invoke xform conj-rf)))
-      (jolt-invoke xrf (jolt-reduce xrf (if editable? into-acc-empty to) from)))))
+      (jolt-invoke xrf (jolt-reduce xrf (if editable? (make-fun-pending fm) to) from)))))
 
 ;; clojure.core's transient folds that call a user fn per element: mapv's
 ;; one-collection arity and group-by's key pass. The fn can capture a
@@ -227,21 +229,18 @@
 ;; with the fold in their own body, not in a tail call: a sample or a trace
 ;; taken in f reads the frame as clojure.core/mapv (sample-test.clj). Not
 ;; jolt- names: source-registry.ss drops a jolt-* frame as plumbing.
-(define (into-acc-map-step f)
-  (if (procedure? f)
-      (lambda (acc x) (into-acc-conj acc (jolt-site-kept (f x))))
-      (lambda (acc x) (into-acc-conj acc (jolt-invoke1 f x)))))
-;; One collection: only a user type's own reduce sees the accumulator, and can
-;; hand back something else (persistent!'s ClassCastException, as the JVM's
-;; fold answers); any other source folds onto a bare list, which saves
-;; into-acc's allocation per element (transient-test.ss pins mapv's bytes).
+;; One collection: a source driving its own reduce is handed the accumulator, so
+;; it folds onto a fun transient (seq.ss), pushing (f o), and as the JVM's does,
+;; (conj! v (f o)), once the reduce has touched it; persistent! finishes. Any other source's fold is jolt's own, which
+;; no user code sees, so it is a bare list (transient-test.ss pins mapv's bytes).
 ;; More collections: (into [] (map f ...)), whose fold is into's.
+(define mapv-fun-mat (make-fun-mat newest-first->pvec empty-pvec))
 (define core-mapv
   (case-lambda
     ((f coll)
-     (if (or (jrec? coll) (jreify? coll))
-         (let ((r (jolt-reduce (into-acc-map-step f) into-acc-empty coll)))
-           (if (into-acc? r) (into-acc->pvec r) (jolt-persistent! r)))
+     (if (self-reducing? coll)
+         (fun-fold coll mapv-fun-mat (lambda (x) (jolt-invoke1 f x))
+                   (lambda (acc x) (jolt-conj! acc (jolt-invoke1 f x))))
          (newest-first->pvec
           (jolt-reduce (if (procedure? f)
                            (lambda (acc x) (cons (jolt-site-kept (f x)) acc))
@@ -257,8 +256,10 @@
 ;; second turns it into a group-bucket, the elements newest first, frozen into
 ;; a vector at the end. A key not equal to itself (##NaN) misses on every
 ;; lookup, so each occurrence gets its own [x] entry, as on the JVM, and the
-;; freeze misses it too. A fold that answers anything but the list goes to
-;; persistent!, as into-acc-gather's does.
+;; freeze misses it too. A source driving its own reduce is handed the
+;; accumulator, so it folds onto a fun transient (seq.ss), pushing (f x) . x,
+;; and as the JVM's does, (assoc! ret k (conj (get ret k []) x)), once the
+;; reduce has touched it; persistent! finishes.
 (define-record-type group-bucket (fields (mutable items)) (nongenerative jolt-group-bucket-v1))
 (define group-miss (list 'group-miss))
 (define (group-by-build pairs)
@@ -276,9 +277,15 @@
                           (tmap-put! t k (newest-first->pvec (group-bucket-items b))))))
                     ks)))
     (jolt-persistent! t)))
+(define group-by-fun-mat (make-fun-mat (lambda (pairs) (group-by-build (reverse pairs))) empty-pmap))
 (define (core-group-by f coll)
-  (let ((r (jolt-reduce (lambda (acc x) (into-acc-conj acc (cons (jolt-invoke1 f x) x))) into-acc-empty coll)))
-    (if (into-acc? r) (group-by-build (reverse (into-acc-items r))) (jolt-persistent! r))))
+  (if (self-reducing? coll)
+      (fun-fold coll group-by-fun-mat (lambda (x) (cons (jolt-invoke1 f x) x))
+                (lambda (acc x)
+                  (let ((k (jolt-invoke1 f x)))
+                    (jolt-assoc! acc k (jolt-conj1 (jolt-get acc k empty-pvec) x)))))
+      (group-by-build
+       (reverse (jolt-reduce (lambda (acc x) (cons (cons (jolt-invoke1 f x) x) acc)) '() coll)))))
 (def-var! "jolt.host" "group-by" core-group-by)
 
 ;; A native vector (including an RRB slice tagged as a SubVector) has its
