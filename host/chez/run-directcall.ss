@@ -173,6 +173,25 @@
   (gate-check "guarded site evaluates receiver then args once" (call "order") 2)
   (gate-check "...in source order" (jolt=2 (ev "@user/calls") (jolt-vector "hello" "l")) #t))
 
+;; String case conversion evaluates the locale even when the host uses Unicode defaults.
+(ev "(reset! calls [])")
+(let ((e (emit-nodl "(def upcase (fn [] (.toUpperCase (note \"straße\") (note nil))))")))
+  (gate-check "locale upper-case takes the guarded string direct form"
+              (and (gate-sub? e "(string? _ht$") (gate-sub? e "(string-upcase _ht$")) #t)
+  (run-emit e)
+  (gate-check "locale upper-case preserves Unicode expansion" (call "upcase") "STRASSE")
+  (gate-check "locale upper-case evaluates receiver and locale once, in order"
+              (jolt=2 (ev "@user/calls") (jolt-vector "straße" jolt-nil)) #t))
+(let ((e (emit-nodl "(def downcase (fn [^String s locale] (.toLowerCase s locale)))")))
+  (gate-check "locale lower-case takes the guarded string direct form"
+              (and (gate-sub? e "(string? _ht$") (gate-sub? e "(string-downcase _ht$")) #t)
+  (run-emit e)
+  (gate-check "locale lower-case preserves contextual Unicode mapping"
+              (call "downcase" "ΣΊΣΥΦΟΣ" jolt-nil) "σίσυφος")
+  (gate-check "locale lower-case keeps nil-receiver dispatch"
+              (ev "(try (downcase nil nil) (catch NullPointerException _ :npe))")
+              (keyword #f "npe")))
+
 ;; ---- the unchecked family --------------------------------------------------
 (let ((e (emit-dl "(def uadd (fn [a b] (unchecked-add a b)))")))
   (gate-check "unchecked-add lowers to jolt-uncadd2" (gate-sub? e "(jolt-uncadd2 a b)") #t)
