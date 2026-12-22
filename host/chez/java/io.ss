@@ -2461,17 +2461,12 @@
              ((rd-instance-of? "java.io.FilenameFilter" x) (by-name x))
              ((rd-ifn? x) (by-file x))
              (else 'none))))))
-;; accept returns a primitive boolean. A reify's or deftype's method converts its
-;; answer by truthiness; the adapter around a plain fn unboxes it, so nil is a
-;; NullPointerException and any other non-boolean a ClassCastException.
+;; accept's answer counts by truthiness, as a reify's does and as the reflector's
+;; adapter around a plain fn converts it (RT.booleanCast). A call the JVM compiles
+;; against a hinted receiver unboxes a fn's answer instead and throws on a
+;; non-boolean; the runtime cannot see the hint, and takes the wider rule.
 (define (jfile-filter-accepts? f . args)
-  (let ((r (apply jolt-fi-call f "accept" args)))
-    (cond ((boolean? r) r)
-          ((or (rd-instance-of? "java.io.FileFilter" f)
-               (rd-instance-of? "java.io.FilenameFilter" f))
-           (jolt-truthy? r))
-          ((jolt-nil? r) (throw-jvm 'NullPointerException jolt-nil))
-          (else (jolt-checkcast-fail r "java.lang.Boolean")))))
+  (jolt-truthy? (apply jolt-fi-call f "accept" args)))
 ;; list and listFiles with their optional filter -> boxed result, or #f when the
 ;; arguments fit no overload. The filter runs outside jfile-listing's guard: what
 ;; it throws is the caller's, not an unreadable directory.

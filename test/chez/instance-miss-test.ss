@@ -134,6 +134,13 @@
     "(mapv #(instance? clojure.lang.MapEntry %)
            [[1 2] (find {:a 1} :a) (subvec [1 2 3] 0 2) [3 4]])"
     "[false true false false]")
+;; more kinds than a site holds: the ones past the cap answer from the memo, and
+;; the ones cached first keep their answers
+(is "a site past its kind limit still answers every kind"
+    "(let [xs [0 [1] (list 2) \"s\" {:a 1} #{1} :k 'sym 1.5 \\c nil true (first {:a 1}) (subvec [1 2 3] 1) (lazy-seq [1]) 1/2]
+           once (mapv mixed-iobj? xs)]
+       [once (= once (mapv mixed-iobj? xs) (mapv mixed-iobj? xs)) (= once (mapv mixed-iobj? (rseq (vec (rseq xs)))))])"
+    "[[false true true false true true false true false false false false false true true false] true true]")
 ;; --- arrays are Cloneable and Serializable, as on the JVM (JLS 10.8) -----------
 (is "every array kind is a Serializable, a Cloneable and an Object"
     "(let [as [ba la oa (short-array 1) (int-array 1) (float-array 1) (double-array 1) (char-array 1) (boolean-array 1) (into-array String [\"a\"]) (make-array Long/TYPE 1 1)]] [(every? #(instance? java.io.Serializable %) as) (every? #(instance? Cloneable %) as) (every? #(isa? (class %) java.io.Serializable) as)])"

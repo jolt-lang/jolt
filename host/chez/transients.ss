@@ -98,11 +98,7 @@
     ;; IEditableCollection, and the reference has no sorted transient.
     ((or (cseq? coll) (empty-list-t? coll) (jolt-lazyseq? coll) (jrec? coll))
      (make-jolt-transient 'cow coll 0 #t #f))
-    (else
-     (jolt-throw (jolt-host-throwable
-                  "java.lang.ClassCastException"
-                  (string-append "class " (guard (e (#t "?")) (jolt-class-label coll))
-                                 " cannot be cast to class clojure.lang.IEditableCollection"))))))
+    (else (jolt-receiver-cast-fail coll "clojure.lang.IEditableCollection"))))
 
 (define-syntax thash-count-add!
   (syntax-rules ()

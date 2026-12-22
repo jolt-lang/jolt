@@ -792,6 +792,7 @@
 ;; A send inside a transaction is held as a thunk the commit runs (refs.ss).
 (define (jolt-agent-dispatch pool a f . args)
   (cond
+    ((not (jolt-agent? a)) (jolt-receiver-cast-fail a "clojure.lang.Agent"))
     ((jolt-agents-shutdown?)
      (let ((handler (jolt-agent-err-handler a)))
        (unless (jolt-nil? handler)

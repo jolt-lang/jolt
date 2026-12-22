@@ -486,7 +486,10 @@
   (jolt-capture-throwable!
     (make-jolt-ex-info-record jolt-ex-info-class-name msg
                               (if (null? more) jolt-nil (car more))
-                              (if (jolt-nil? data) empty-pmap data) 0)))
+                              (cond ((jolt-nil? data) empty-pmap)
+                                    ((jolt-map? data) data)
+                                    (else (jolt-checkcast-fail data "clojure.lang.IPersistentMap")))
+                              0)))
 ;; A host-constructed throwable (RuntimeException. etc.): a jolt-ex-info-record
 ;; carrying its canonical JVM class-name, so (class …) / instance? / .getMessage /
 ;; ex-message all reflect the real type.

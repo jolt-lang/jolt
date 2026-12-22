@@ -841,15 +841,29 @@
            #t)))
 ;; The last id asked for and what it came to, one immutable pair in one slot, so
 ;; a format in a loop does not work its zone's id out again each time.
+;;
+;; An argument that is not a string is a ZoneId, whose own spellings
+;; getTimeZone(String) does not take: see tz-zone-id-spelling.
 (define tz-last-get '("UTC" . "UTC"))
 (define (timezone-get id)
-  (let ((id (if (string? id) id (jolt-str-render-one id))) (last tz-last-get))
-    (if (or (eq? id (car last)) (string=? id (car last)))
+  (let ((id (cond ((string? id) id)
+                  ((jolt-nil? id) (throw-jvm 'NullPointerException jolt-nil))
+                  (else (tz-zone-id-spelling (jolt-str-render-one id)))))
+        (last tz-last-get))
+    (if (string=? id (car last))
         (timezone-of (cdr last))
         (let ((known (tz-java-id id)))
           ;; a StringBuilder's string may change under the pair: keep a copy
           (set! tz-last-get (cons (string-copy id) known))
           (timezone-of known)))))
+;; getTimeZone(ZoneId): the TimeZone id a ZoneId's id stands for. An offset, bare
+;; or after UTC, UT or GMT, is a GMT custom id, and Z is UTC; a region is itself.
+(define (tz-zone-id-spelling id)
+  (let ((body (tz-strip-gmt id)))
+    (cond ((string=? id "Z") "UTC")
+          ((and (fx>? (string-length body) 0) (memv (string-ref body 0) '(#\+ #\-)))
+           (string-append "GMT" body))
+          (else id))))
 (define (tz-java-id id)
   (cond ((and (fx>? (string-length id) 4) (string=? (substring id 0 3) "GMT")
               (memv (string-ref id 3) '(#\+ #\-)))

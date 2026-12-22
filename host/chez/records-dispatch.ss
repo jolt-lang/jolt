@@ -510,13 +510,17 @@
          (apply jolt-invoke obj (seq->list (jolt-seq (car rest)))))
         (else (dispatch-miss obj method-name rest))))
 
-;; compareTo on a class whose method casts its Object argument to its own class
-;; (records-interop.ss jolt-checkcast-fail): nil passes the cast and is the
-;; method's NullPointerException; the order is compare's.
+;; X is not the CLS a method is called on or compares with: the cast to CLS fails
+;; (records-interop.ss jolt-checkcast-fail), or, since nil passes a cast, the
+;; method's own NullPointerException.
+(define (jolt-receiver-cast-fail x cls)
+  (if (jolt-nil? x)
+      (throw-jvm 'NullPointerException jolt-nil)
+      (jolt-checkcast-fail x cls)))
+;; compareTo on a class whose method casts its Object argument to its own class;
+;; the order is compare's.
 (define (rd-own-kind-compare obj o own? cls)
-  (cond ((own? o) (jolt-compare obj o))
-        ((jolt-nil? o) (throw-jvm 'NullPointerException jolt-nil))
-        (else (jolt-checkcast-fail o cls))))
+  (if (own? o) (jolt-compare obj o) (jolt-receiver-cast-fail o cls)))
 
 ;; clojure.lang.Symbol interop.
 (define (rd-symbol-method obj method-name rest)

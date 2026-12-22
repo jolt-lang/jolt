@@ -295,12 +295,14 @@
     ;; defrecord's generated withMeta is `new R(...)`; Obj's identity shortcut is
     ;; the collections', not a record's. First, as in jolt-meta.
     ((jrec? x)
+     ;; A plain deftype is no IObj.
      (let* ((io (jrec-iobj/i x)) (meth (and io (cdr io))))
-       (if meth (jolt-invoke meth x m) (jrec-with-meta x m))))
+       (cond (meth (jolt-invoke meth x m))
+             ((jrec-record? x) (jrec-with-meta x m))
+             (else (jolt-receiver-cast-fail x "clojure.lang.IObj")))))
     ((symbol-t? x) (if (eq? (jolt-meta x) m) x (symbol-t-with-meta x m)))
     ;; a map entry is a vector here, but clojure.lang.MapEntry is not an IObj
-    ((jolt-map-entry? x)
-     (throw-jvm (quote ClassCastException) "clojure.lang.MapEntry cannot be cast to clojure.lang.IObj"))
+    ((jolt-map-entry? x) (jolt-receiver-cast-fail x "clojure.lang.IObj"))
     ((coll-meta x) => (lambda (cur) (if (eq? cur m) x (coll-with-meta x m))))
     ((or (jreify? x) (procedure? x))
      (if (eq? (jolt-meta x) m)
@@ -308,7 +310,7 @@
          (let ((c (meta-copy x)))
            (if (jolt-nil? m) (meta-table-del! c) (meta-table-set! c m))
            c)))
-    (else (throw-jvm (quote ClassCastException) (string-append (jolt-final-str x) " cannot be cast to clojure.lang.IObj")))))
+    (else (jolt-receiver-cast-fail x "clojure.lang.IObj"))))
 
 (def-var! "clojure.core" "meta" jolt-meta)
 (def-var! "clojure.core" "with-meta" jolt-with-meta)

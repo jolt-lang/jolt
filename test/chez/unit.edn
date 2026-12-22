@@ -5538,4 +5538,12 @@
    :label "a short id keeps daylight time and the abbreviation"
    :expr "(let [f (doto (java.text.SimpleDateFormat. \"yyyy-MM-dd HH:mm z\") (.setTimeZone (java.util.TimeZone/getTimeZone \"PST\")))] [(.format f (java.util.Date. 1768478400000)) (.format f (java.util.Date. 1784116800000)) (.useDaylightTime (java.util.TimeZone/getTimeZone \"PST\")) java.util.TimeZone/SHORT java.util.TimeZone/LONG])"
    :expected "[\"2026-01-15 04:00 PST\" \"2026-07-15 05:00 PDT\" true 0 1]"}
+  {:suite "TimeZone ids"
+   :label "a ZoneId argument: an offset is its GMT custom id, Z is UTC, a region is itself"
+   :expr "(do (require (quote [jolt.time.impl :as i])) (i/register-type! :jolt.time/zone-id {:eq =, :hash hash, :str (fn [z] (i/field z :id)), :classes #{\"java.time.ZoneId\"}}) (mapv (fn [id] (let [z (java.util.TimeZone/getTimeZone (i/value :jolt.time/zone-id {:id id}))] [(.getID z) (.getRawOffset z)])) [\"Europe/Paris\" \"+05:00\" \"-07:00\" \"+01:02:03\" \"Z\" \"UTC\" \"UTC+03:00\" \"UT+02:00\" \"UT\" \"GMT+05:00\"]))"
+   :expected "[[\"Europe/Paris\" 3600000] [\"GMT+05:00\" 18000000] [\"GMT-07:00\" -25200000] [\"GMT+01:02:03\" 3723000] [\"UTC\" 0] [\"UTC\" 0] [\"GMT+03:00\" 10800000] [\"GMT+02:00\" 7200000] [\"GMT\" 0] [\"GMT+05:00\" 18000000]]"}
+  {:suite "class names / Clock kinds"
+   :label "a ZoneId for a region is a ZoneRegion"
+   :expr "(do (require (quote [jolt.time.impl :as i])) (i/register-type! :jolt.time/zone-id {:eq =, :hash hash, :str (fn [z] (i/field z :id)), :classes #{\"java.time.ZoneId\"}}) (let [z (i/value :jolt.time/zone-id {:id \"Europe/Paris\"})] [(.getName (class z)) (instance? java.time.ZoneId z)]))"
+   :expected "[\"java.time.ZoneRegion\" true]"}
 ]

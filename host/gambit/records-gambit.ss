@@ -3894,11 +3894,15 @@
      (apply jolt-invoke obj (seq->list (jolt-seq (car rest)))))
     (else (dispatch-miss obj method-name rest))))
 
+(define (jolt-receiver-cast-fail x cls)
+  (if (jolt-nil? x)
+      (throw-jvm 'NullPointerException jolt-nil)
+      (jolt-checkcast-fail x cls)))
+
 (define (rd-own-kind-compare obj o own? cls)
-  (cond
-    ((own? o) (jolt-compare obj o))
-    ((jolt-nil? o) (throw-jvm 'NullPointerException jolt-nil))
-    (else (jolt-checkcast-fail o cls))))
+  (if (own? o)
+      (jolt-compare obj o)
+      (jolt-receiver-cast-fail o cls)))
 
 (define (rd-symbol-method obj method-name rest)
   (cond

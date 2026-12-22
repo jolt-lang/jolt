@@ -14,7 +14,11 @@
 ;; --- volatiles ---------------------------------------------------------------
 (define-record-type jvol (fields (mutable v)) (nongenerative chez-jvol-v1))
 (define (jolt-volatile! x) (make-jvol x))
-(define (jolt-vreset! vol x) (jvol-v-set! vol x) x)
+(define (jolt-vreset! vol x)
+  (if (jvol? vol)
+      (jvol-v-set! vol x)
+      (jolt-receiver-cast-fail vol "clojure.lang.Volatile"))
+  x)
 (define (jolt-volatile-pred? x) (jvol? x))
 (register-deref-print! jvol? (lambda (v) (cons "ready" (jvol-v v))))
 ;; deref reads a volatile too (partition-all/-by transducers @-deref their box).

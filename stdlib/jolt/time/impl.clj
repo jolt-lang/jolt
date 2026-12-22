@@ -108,7 +108,7 @@
    :jolt.time/duration "java.time.Duration" :jolt.time/period "java.time.Period"
    :jolt.time/year "java.time.Year" :jolt.time/year-month "java.time.YearMonth" :jolt.time/month-day "java.time.MonthDay"
    :jolt.time/instant "java.time.Instant"
-   :jolt.time/zone-offset "java.time.ZoneOffset" :jolt.time/zone-id "java.time.ZoneId"
+   :jolt.time/zone-offset "java.time.ZoneOffset" :jolt.time/zone-id "java.time.ZoneRegion"
    :jolt.time/zone-rules "java.time.zone.ZoneRules"
    :jolt.time/zoned-date-time "java.time.ZonedDateTime" :jolt.time/offset-date-time "java.time.OffsetDateTime"
    :jolt.time/offset-time "java.time.OffsetTime"

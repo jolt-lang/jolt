@@ -207,7 +207,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `(TimeZone/getTimeZone "PST")` and the JDK's other three-letter ids are their
   regions; they read as UTC. An id nobody knows is `GMT` and `GMT+5` is
   `GMT+05:00`, as on the JVM, where the id was kept as written. `TimeZone/SHORT`
-  and `TimeZone/LONG` are defined.
+  and `TimeZone/LONG` are defined. A region `ZoneId`'s class is
+  `java.time.ZoneRegion`.
+- `with-meta` on a deftype that does not declare `IObj` throws
+  `ClassCastException`, and `(instance? IObj x)` is false for one. `ex-info`
+  refuses data that is not a map. `vreset!` and `send` on the wrong type name
+  the class they wanted.
 
 ## [0.8.35] - 2026-12-16
 
