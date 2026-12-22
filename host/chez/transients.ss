@@ -659,9 +659,7 @@
            (jolt-persistent! t))
           ;; a source that drives its own reduce, by IReduceInit or by its
           ;; own CollReduce impl (seq.ss user-coll-reduce), as reduce does
-          ((or (iface-method coll "reduce" 3)
-               (let ((m (user-coll-reduce coll)))
-                 (and m (lambda (coll f init) (jolt-invoke m coll f init)))))
+          ((or (iface-method coll "reduce" 3) (user-coll-reduce coll))
            => (lambda (m)
                 (let ((res (jolt-invoke m coll
                              (lambda (acc x)
