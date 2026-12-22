@@ -32,6 +32,7 @@ on:
       - 'tools/emb-build.clj'
       - 'tools/emb-verify-esp32.sh'
       - 'tools/emb-verify-arm.sh'
+      - 'tools/emb-verify-repl.sh'
       - '.github/workflows/jolt-emb.yml'
   workflow_dispatch: {}
 
@@ -308,6 +309,16 @@ jobs:
           echo "windowed entry/retw in soft-float objects: $win"
           test "$win" = 0
 
+      # Phase 0 gate 0.3, whole-elf: with the errno pull-in gone (-nostdlib,
+      # no newlib errno.h macro), the FINAL image must contain zero windowed
+      # instructions — not just the soft-float objects.
+      - name: Final elf has zero windowed entry/retw (Phase 0 gate 0.3)
+        run: |
+          n=$(~/xtensa/bin/xtensa-esp32-elf-objdump -d /tmp/emb-esp32/prog.elf \
+                | grep -cE '\b(entry|retw)\b' || true)
+          echo "windowed entry/retw in final elf: $n"
+          test "$n" = 0
+
       - name: Run hello on QEMU esp32
         run: |
           timeout 20 "$QEMU" -M esp32 -nographic -bios none \
@@ -340,3 +351,9 @@ jobs:
           grep -rq 'reset SP (je_reset_sp) != __stack' /tmp/emb-bad/ \
             || { echo "link failed but not on the SP assert" >&2; exit 1; }
           echo "SP assert non-vacuous OK"
+
+      # Phase 2: the UART REPL — build the REPL image, drive it with a
+      # scripted session over QEMU's UART0 stdin, assert the results
+      # (19 checks incl. host leg and the windowed scan).
+      - name: UART REPL under QEMU (Phase 2)
+        run: bash tools/emb-verify-repl.sh
