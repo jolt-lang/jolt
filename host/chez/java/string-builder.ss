@@ -15,8 +15,8 @@
 ;; state: #(buf len owner cache monitor pend flushed cap hi)
 ;;   buf     the flushed text, buf[0, flushed), edited in place
 ;;   len     the whole length, flushed and pending
-;;   pend    the pieces appended since the last flush, newest first; they hold
-;;           len - flushed chars
+;;   pend    the strings and characters appended since the last flush, newest
+;;           first; they hold len - flushed chars
 ;;   cap     capacity() — java.lang.AbstractStringBuilder's number, by its rules
 ;;           (16 by default, length + 16 from a String, (max needed (+ (* 2 old) 2))
 ;;           when an edit outgrows it), kept as arithmetic
@@ -35,7 +35,7 @@
 ;; toString hands out a fresh string, so no String a caller holds ever aliases the
 ;; buffer, and it is cached until the next write clears it. A range appended to
 ;; an empty builder can fill that cache with the fresh copy made by append.
-;; Pending pieces are strings jolt treats as immutable; nothing here writes to one.
+;; Pending strings are immutable to jolt code; nothing here writes to one.
 ;;
 ;; A StringBuilder is unsynchronized, as on the JDK, which makes no promise to
 ;; threads that race one (its own can lose a racing append outright). A
@@ -71,9 +71,14 @@
 (define (%sb-copy-pending! dst end pend)
   (let loop ((ps pend) (at end))
     (unless (null? ps)
-      (let* ((p (car ps)) (pn (string-length p)) (from (fx- at pn)))
-        (%sb-copy-in! dst from p pn)
-        (loop (cdr ps) from)))))
+      (let ((p (car ps)))
+        (if (char? p)
+            (let ((from (fx- at 1)))
+              (string-set! dst from p)
+              (loop (cdr ps) from))
+            (let* ((pn (string-length p)) (from (fx- at pn)))
+              (%sb-copy-in! dst from p pn)
+              (loop (cdr ps) from)))))))
 ;; ensureCapacityInternal's arithmetic on the logical capacity.
 (define (%sb-grow-cap! st min)
   (let ((cap (vector-ref st 7)))
@@ -150,28 +155,32 @@
 ;; text, flushed = len) is written into buf in place (#1713): a reader appends
 ;; a token a char at a time, and a cons per char plus a walk of the list at
 ;; toString was most of what its StringBuilder cost. Any other piece, or a
-;; char once something is pending, is consed onto pend as before.
+;; char once something is pending, is consed onto pend. Keep those chars as
+;; immediate values: mixed char and string appends need no one-char strings.
 (define-syntax %sb-push!
   (syntax-rules ()
-    ((_ st* piece*)
-     (let* ((st st*) (piece piece*) (pn (string-length piece)))
+    ((_ st* piece* pn*)
+     (let* ((st st*) (piece piece*) (pn pn*))
        (unless (fx=? pn 0)
          (let* ((n (vector-ref st 1)) (nn (fx+ n pn)))
            (when (fx>? nn (vector-ref st 7)) (%sb-grow-cap! st nn))
            (if (and (fx=? pn 1) (null? (vector-ref st 5)))
                (begin
-                 (string-set! (%sb-buf-room! st n) n (string-ref piece 0))
+                 (string-set! (%sb-buf-room! st n) n
+                              (if (char? piece) piece (string-ref piece 0)))
                  (vector-set! st 6 nn))
                (vector-set! st 5 (cons piece (vector-ref st 5))))
            (vector-set! st 1 nn)
            (sb-wrote! st)))))))
-;; A piece is a string, or a surrogate unit (values.ss jsurr: a (char 0xD83D),
-;; data.json's decoding of a \uD83D escape) that pairs with the next one.
+;; A piece is a string, a character, or a surrogate unit (values.ss jsurr)
+;; that can pair with the next unit.
 (define-syntax %sb-append!
   (syntax-rules ()
     ((_ st* piece*)
      (let ((st st*) (piece piece*))
-       (if (string? piece) (%sb-push! st piece) (%sb-append-unit! st piece))))))
+       (cond ((string? piece) (%sb-push! st piece (string-length piece)))
+             ((char? piece) (%sb-push! st piece 1))
+             (else (%sb-append-unit! st piece)))))))
 ;; A high unit goes in as U+FFFD, the lone half it is so far, and slot 8 keeps
 ;; that one-char piece with the unit. A low unit appended while that piece is
 ;; still the newest one (nothing appended, flushed or read out since) replaces
@@ -194,7 +203,7 @@
       ((and h (jsurr-low? u) (pair? pend) (eq? (car pend) (car h)))
        (set-car! pend (string (surrogates->char (cdr h) (jsurr-unit u))))
        (sb-wrote! st))
-      (else (%sb-push! st jolt-replacement-string)))))
+      (else (%sb-push! st jolt-replacement-string 1)))))
 ;; Replace buf[s, e) with piece, in place: the one primitive insert, delete,
 ;; replace and deleteCharAt are spelled in. The tail moves first (string-copy!
 ;; copies as if through a temporary, so the overlap is safe).
@@ -279,9 +288,7 @@
   ;; string first: this runs on the open-coded .append path (sb-direct-emit), where
   ;; a string is nearly every argument and a char the next most common, and
   ;; render-piece would reach its own arms for them only after failed tests.
-  (cond ((string? x) x)
-        ((char? x) (string x))
-        ((jsurr? x) x)                    ; for %sb-append! to pair
+  (cond ((or (string? x) (char? x) (jsurr? x)) x)
         ((char-array-arg? x) (char-array->string x))
         (else (render-piece x))))
 (define (sb-piece-range x a b who)
@@ -495,7 +502,9 @@
                          self)))
               (case-lambda
                 ((self offset x) (ins self offset (let ((p (sb-piece x)))
-                                                    (if (jsurr? p) jolt-replacement-string p))))
+                                                    (cond ((char? p) (string p))
+                                                          ((jsurr? p) jolt-replacement-string)
+                                                          (else p)))))
                 ((self offset x a b)
                  (ins self offset (sb-piece-range x a b (quote StringIndexOutOfBoundsException)))))))
       ;; .getChars srcBegin srcEnd dst dstBegin — the CharSequence copy-out the
