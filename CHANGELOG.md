@@ -123,6 +123,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A fn whose body calls lazytest's `expect` with one argument no longer runs
+  out of memory as it loads** (a regression in 0.8.35). `(expect x)` expands to
+  `(expect x nil)`, which hands its own `&form` on, so the expansion holds the
+  call it came from. Tier-0 followed that cycle without end as it stored a
+  fn's expansions for a later compile. The compiler that replaced it does not.
+
 - **String case conversion honours its `Locale`.** `(.toUpperCase s locale)` and
   `(.toLowerCase s locale)` dropped the argument. Turkish and Azeri now map
   dotted and dotless i as the JDK does, and a nil locale or one of another class
@@ -180,6 +186,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A deftype or reify that implements `ISeq` stays itself through `seq`, `rest`
   and `next`.** Its own `first`/`next`/`more` drive every walk, so a type whose
   `seq` answers a fresh view of itself no longer hangs (#2385, #2392).
+
+- **`clojure.pprint`'s writer is a `java.io.Writer`, as on the JVM.** A dispatch
+  fn or `print-method` that calls `(.write *out* s)` while pprint has `*out*`
+  threw "No matching method write". It now takes `write` with a string, char,
+  char code or char array, with or without an offset and length, `append`,
+  `flush` and `close` (#2406).
 
 - A built binary could type a fn's param from its outside callers alone and then
   run unboxed arithmetic on what the fn passed itself. Missed were a self-call or
@@ -292,6 +304,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   never a partition's count, as on the JVM.
 - `vswap!` refuses a value that is no volatile, `(unchecked-char \a)` is `\a`,
   and `(unchecked-float nil)` names the method the JVM does.
+- An exception caught under many open `try`s, `finally`s or forcing delays no
+  longer costs time in proportion to how many are open. A catch leaves only the
+  frames between the throw and itself, so a rethrow through 16,000 nested `try`s
+  takes under 20 ms where it took over 300 ms, and a delay that derefs itself
+  reaches its `StackOverflowError` far sooner (#2408).
 
 ## [0.8.35] - 2026-12-16
 

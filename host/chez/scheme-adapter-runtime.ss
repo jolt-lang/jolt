@@ -2339,6 +2339,61 @@
   (and sa-winder-rtd (record-constructor (make-record-constructor-descriptor sa-winder-rtd #f #f))))
 (define-syntax sa-make-winder
   (syntax-rules () ((_ in out) (sa-winder-make in out (#%$current-attachments)))))
+;; (sa-unwind-to! target): leave every winder above TARGET, innermost first, as
+;; an escape to a continuation whose winders are TARGET would. A try's handler
+;; calls it before it escapes to the try (rt.ss jolt-guard-enter!), so the escape
+;; finds the chain already at the continuation's and has nothing to wind.
+;; Chez's own unwinding ($do-wind) takes the length of both whole chains to
+;; find their common tail, so each escape cost as much as the number of trys
+;; and finallys open on the stack; an exception rethrown through N nested trys
+;; took N^2. This walks only the winders it leaves, and leaves each the way
+;; $do-wind does (s/4.ss):
+;;
+;;   - a plain winder comes off the chain and then its `out` runs;
+;;   - a critical one (parameterize, with-mutex, and the winder `raise` itself
+;;     pushes, so there is one on nearly every throw) runs its `out` with
+;;     interrupts disabled, under a winder that enables them again should the
+;;     `out` escape. critical-winder is a SUBTYPE of winder, so record? against
+;;     sa-winder-rtd answers #t for both and cannot tell them apart.
+;;
+;; It does nothing when TARGET is not on the chain, and leaves that escape to
+;; Chez.
+(define sa-winder-out-ref
+  (and sa-winder-rtd (record-accessor sa-winder-rtd 1)))
+(define sa-winder-attachments-ref
+  (and sa-winder-rtd (record-accessor sa-winder-rtd 2)))
+(define sa-critical-winder-rtd
+  (guard (e (#t #f))
+    (dynamic-wind #t
+                  (lambda () #f)
+                  (lambda () (record-rtd (car (#%$current-winders))))
+                  (lambda () #f))))
+(define sa-interrupts-off-winder
+  (and sa-winder-make (sa-winder-make disable-interrupts enable-interrupts '())))
+(define (sa-unwind-to! target)
+  (let ((cur (#%$current-winders)))
+    (when (and sa-winder-rtd
+               sa-critical-winder-rtd
+               (let scan ((w cur))
+                 (cond ((eq? w target) #t)
+                       ((null? w) #f)
+                       (else (scan (cdr w))))))
+      (let pop ((ws cur))
+        (unless (eq? ws target)
+          (let ((w (car ws)) (rest (cdr ws)))
+            (if (record? w sa-critical-winder-rtd)
+                (begin
+                  (disable-interrupts)
+                  (#%$current-winders (cons sa-interrupts-off-winder rest))
+                  (#%$current-attachments (sa-winder-attachments-ref w))
+                  ((sa-winder-out-ref w))
+                  (#%$current-winders rest)
+                  (enable-interrupts))
+                (begin
+                  (#%$current-winders rest)
+                  (#%$current-attachments (sa-winder-attachments-ref w))
+                  ((sa-winder-out-ref w))))
+            (pop rest)))))))
 
 ;; (sa-record-cas! r i old new): compare-and-swap field i (0-based) of record r,
 ;; answering whether it swapped. What lets a lazy cell be claimed for forcing
