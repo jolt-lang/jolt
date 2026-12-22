@@ -2652,6 +2652,70 @@
         ((jolt-nil? (jolt-meta to)) (values jolt-conj1 values))
         ((or (iface-method from "reduce" 3) (user-coll-reduce from)) (values jolt-conj2 values))
         (else (values jolt-conj1 (lambda (c) (meta-carry-conj to c))))))
+;; What an into folds onto for an editable target when the fold can run user
+;; code: the elements kept so far, newest first, in an immutable list. A step
+;; that code runs (a lazy seq's mapping fn, a source's own reduce, a transducer
+;; step) can capture a continuation, and resuming it must see the output as it
+;; was at capture time, even after into has returned (trace-smoke.sh re-entry).
+;; A transient cannot give that: the resumed fold would conj! onto the output
+;; the first pass finished, or onto one persistent! already closed. The list
+;; costs one cons and one of these per element; the target is built once,
+;; through a transient, after the fold, when no user code is left to run.
+;;
+;; A map or set target can come out far smaller than its source (a long lazy
+;; seq of few keys), and the JVM's fold holds no more than the target. So for
+;; one the elements go onto BASE, a persistent coll, in batches: once N reaches
+;; LIMIT, the next conj builds a new BASE from the old and the pending ITEMS,
+;; through a transient made and closed inside that one call, which runs no user
+;; code but the keys' own hash and equality. BASE is persistent and the
+;; transient is closed before the fold goes on, so a resumed continuation still
+;; sees the state it captured. LIMIT is the larger of into-acc-batch and BASE's
+;; count: a flush path-copies BASE, so flushing no sooner than BASE has doubled
+;; keeps that copying in proportion to the elements, and what is pending is
+;; never more than the value or a batch. A vector target keeps every element
+;; anyway, so its BASE is #f and it never flushes.
+(define-record-type into-acc (fields items n base limit) (nongenerative jolt-into-acc-v3))
+(define into-acc-empty (make-into-acc '() 0 #f 0))
+(define into-acc-batch 4096)
+(define (into-acc-limit-of base) (fxmax into-acc-batch (jolt-count base)))
+(define (into-acc-start to)
+  (if (or (pmap? to) (pset? to))
+      (make-into-acc '() 0 to (into-acc-limit-of to))
+      into-acc-empty))
+(define (into-acc-conj acc x)
+  (let ((n (into-acc-n acc)) (base (into-acc-base acc)))
+    (if (and base (fx>=? n (into-acc-limit acc)))
+        (let ((base (into-acc-build base acc)))
+          (make-into-acc (list x) 1 base (into-acc-limit-of base)))
+        (make-into-acc (cons x (into-acc-items acc)) (fx+ n 1) base (into-acc-limit acc)))))
+;; The elements as a fresh vector, oldest first: what vec builds from a seq.
+(define (into-acc->pvec acc) (make-pvec (list->vector (reverse (into-acc-items acc)))))
+;; An empty vector target is that vector with to's meta; any other goes
+;; through a transient.
+(define (into-acc-build to acc)
+  (if (and (pvec? to) (fx=? (pvec-count to) 0))
+      (meta-carry to (into-acc->pvec acc))
+      (let ((t (jolt-transient-new to)))
+        (let loop ((xs (reverse (into-acc-items acc))))
+          (if (pair? xs) (begin (jolt-conj! t (car xs)) (loop (cdr xs)))))
+        (meta-carry to (jolt-persistent! t)))))
+;; The fold's answer is into's, as transient's persistent! takes it on the
+;; JVM: a source driving its own reduce can answer something other than the
+;; accumulator (a Reduced it builds), and persistent! refuses that with the
+;; JVM's ClassCastException. A flushed fold builds onto its BASE, which already
+;; carries to's meta.
+(define (into-acc-finish to c)
+  (if (into-acc? c) (into-acc-build (or (into-acc-base c) to) c) (jolt-persistent! c)))
+;; A source whose fold runs no code but the conj!: a realized collection held
+;; in place, or a seq over one -- a vector's (a cseqv with no chunk rest after
+;; it) or one that knows its count (a cseqn: a list, an array's, a string's,
+;; a vector's rseq; values.ss: a lazy or unknown tail never is one). Into an
+;; editable target, one of these folds straight onto the transient, since
+;; nothing can stop the fold partway and resume it.
+(define (into-inert-source? from)
+  (or (pvec? from) (pmap? from) (pset? from) (string? from) (jolt-nil? from)
+      (empty-list-t? from) (cseqn? from)
+      (and (cseqv? from) (not (cseqv-crest from)))))
 (define (jolt-into to from)
   (cond
     ;; a plain vector taking a source that is all tail (<= 32 elements): copy
@@ -2684,11 +2748,14 @@
        (let ((t (jolt-transient-new to)))
          (jrec-plain-kv-reduce from (lambda (acc k v) (tmap-put! t k v) acc) #f)
          (jolt-persistent! t))))
-    ;; only an editable collection rides the transient path; anything else
+    ;; only an editable collection is built through a transient; anything else
     ;; (PersistentQueue, sorted colls, seqs) folds through conj, like RT's
-    ;; instanceof IEditableCollection split.
+    ;; instanceof IEditableCollection split. A source that can run user code
+    ;; mid-fold folds onto into-acc's immutable list first.
     ((or (pvec? to) (pmap? to) (pset? to))
-     (meta-carry to (jolt-persistent! (jolt-reduce jolt-conj! (jolt-transient-new to) from))))
+     (if (into-inert-source? from)
+         (meta-carry to (jolt-persistent! (jolt-reduce jolt-conj! (jolt-transient-new to) from)))
+         (into-acc-finish to (jolt-reduce into-acc-conj (into-acc-start to) from))))
     ;; a sorted coll takes the whole source in one :conj call, which sorts and
     ;; bulk-loads it (host-table.ss "many entries at once") instead of walking
     ;; the tree once per element; the result is the same as conj after conj
