@@ -1158,10 +1158,10 @@
 ;; A non-numeric operand is a ClassCastException, like the JVM.
 (define (jolt-num-cast-throw x)
   (if (jolt-nil? x)
-      ;; Same empty-message defect as jolt-cast-throw below, same fix.
+      ;; Numbers.ops(x) asks the operand its class before anything casts it
       (jolt-throw (jolt-host-throwable
                    "java.lang.NullPointerException"
-                   "nil where a java.lang.Number is required"))
+                   "Cannot invoke \"Object.getClass()\" because \"x\" is null"))
       (jolt-throw (jolt-host-throwable
                    "java.lang.ClassCastException"
                    (string-append "class " (jolt-class-label x)
@@ -1179,21 +1179,32 @@
 ;; value straight to a Chez primitive. The condition Chez raises carries no class,
 ;; so it escapes as #object[:object] and no catch clause can select it; these name
 ;; the class the JVM names instead. nil is the JVM's NullPointerException.
-;; The nil arm names the type that was required. It threw an EMPTY message, so
-;; the report read "Unhandled exception (NullPointerException): " and stopped —
-;; the one thing the reader needed, what was expected here, was the one thing not
-;; said. The reference says "Cannot invoke \"String.substring(int, int)\" because
-;; \"s\" is null"; jolt cannot name the method, since these coercions are shared
-;; by every operation that needs a string, but it can name the requirement.
-(define (jolt-cast-throw x target)
+;; The reference's message names the method the null was asked for, "Cannot invoke
+;; \"String.substring(int, int)\" because \"s\" is null": a caller that stands
+;; for one such method passes that text as NPE. A coercion shared by every
+;; operation that needs a string cannot, and names the requirement instead.
+(define (jolt-cast-throw x target . npe)
   (if (jolt-nil? x)
       (jolt-throw (jolt-host-throwable
                    "java.lang.NullPointerException"
-                   (string-append "nil where a " target " is required")))
+                   (if (pair? npe)
+                       (car npe)
+                       (string-append "nil where a " target " is required"))))
       (jolt-throw (jolt-host-throwable
                    "java.lang.ClassCastException"
                    (string-append "class " (jolt-class-label x)
                                   " cannot be cast to class " target)))))
+;; The same for a null the reference invokes METHOD on through a local VAR.
+(define (jolt-null-invoke method var)
+  (string-append "Cannot invoke \"" method "\" because \"" var "\" is null"))
+;; RT.intCast(Object), which reads every int parameter (an array index, a
+;; string index, int itself): a Number is narrowed, anything else is cast to
+;; Character.
+(define (jolt-int-cast-throw x)
+  (jolt-cast-throw x "java.lang.Character" (jolt-null-invoke "java.lang.Character.charValue()" "x")))
+;; The index of an nth, which is cast to Number; a nil one takes intCast's path.
+(define (jolt-nth-index-throw i)
+  (if (jolt-nil? i) (jolt-int-cast-throw i) (jolt-num-cast-throw i)))
 ;; A Float (a jfloat) is taken as the double it widens to, and a number outside
 ;; Chez's tower (a BigDecimal) as its doubleValue, through the hook (double) uses
 ;; (converters.ss, extended by java/bigdec.ss): a host method's double or long

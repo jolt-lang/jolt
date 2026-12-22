@@ -422,7 +422,12 @@
       (let ((m (jolt-ex-info-record-message v)))
         (if (string? m) m "jolt error"))
       "jolt error"))
-(define (jolt-throw v)
+(define (jolt-throw v0)
+  ;; as rt.ss jolt-raise-thrown: athrow of null raises the NullPointerException it is
+  (define v (if (jolt-nil? v0)
+                (jolt-host-throwable "java.lang.NullPointerException"
+                                     "Cannot throw exception because \"null\" is null")
+                v0))
   (call/cc (lambda (k)
              (jolt-throw-cont (cons v k))
              (jolt-throw-sitep (let ((s (virtual-register jolt-vreg-site)))

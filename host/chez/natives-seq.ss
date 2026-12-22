@@ -393,6 +393,9 @@
     ((procedure? cmp) (lambda (a b) (jolt-site-kept (cmp a b))))
     ((or (iface-method cmp "compare" #f) (jhost-compare-method? cmp))
      (lambda (a b) (record-method-dispatch cmp "compare" (jolt-list a b))))
+    ((not (jolt-truthy? (jolt-invoke1 (var-deref "clojure.core" "ifn?") cmp)))
+     (jolt-cast-throw cmp "java.util.Comparator"
+                      (jolt-null-invoke "java.util.Comparator.compare(Object, Object)" "comp")))
     (else (lambda (a b) (jolt-invoke2 cmp a b)))))
 (def-var! "clojure.core" "__comparator-fn" jolt-comparator-fn)
 ;; AFunction.compare's reading of an answer that is not a boolean: it casts it
@@ -495,7 +498,8 @@
 (define jolt-sort
   (case-lambda
     ((coll) (jolt-sort* jolt-compare-less? coll))
-    ((cmp coll) (jolt-sort* (cmp->less cmp) coll))))
+    ;; Arrays.sort reads a null comparator as the natural order
+    ((cmp coll) (jolt-sort* (if (jolt-nil? cmp) jolt-compare-less? (cmp->less cmp)) coll))))
 (define (jolt-sort* less? coll)
   (jolt-sort-coll coll
     (lambda (v) (when (fx>? (vector-length v) 1) (vector-sort! less? v)))))

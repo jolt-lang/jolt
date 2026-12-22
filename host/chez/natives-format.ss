@@ -627,7 +627,8 @@
 ;; write those pieces separately, as the JDK's do; format and String/format pass
 ;; #f and get the one string.
 (define (jolt-format* sink fmt args)
-  (let* ((fmt (jolt-need-string fmt))
+  (let* ((fmt (if (string? fmt) fmt
+                  (jolt-cast-throw fmt "java.lang.String" (jolt-null-invoke "String.length()" "s"))))
          (pieces (fmt-parse fmt (string-length fmt)))
          (argv (list->vector args))
          (nargs (vector-length argv))

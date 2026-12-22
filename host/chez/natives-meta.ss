@@ -298,19 +298,33 @@
      ;; A plain deftype is no IObj.
      (let* ((io (jrec-iobj/i x)) (meth (and io (cdr io))))
        (cond (meth (jolt-invoke meth x m))
-             ((jrec-record? x) (jrec-with-meta x m))
-             (else (jolt-receiver-cast-fail x "clojure.lang.IObj")))))
-    ((symbol-t? x) (if (eq? (jolt-meta x) m) x (symbol-t-with-meta x m)))
+             ;; a defrecord implements IObj; a deftype does only if it says so
+             ((jrec-record? x) (check-meta-map m) (jrec-with-meta x m))
+             (else (with-meta-cast-throw x)))))
+    ((symbol-t? x) (if (eq? (jolt-meta x) m) x (begin (check-meta-map m) (symbol-t-with-meta x m))))
     ;; a map entry is a vector here, but clojure.lang.MapEntry is not an IObj
-    ((jolt-map-entry? x) (jolt-receiver-cast-fail x "clojure.lang.IObj"))
-    ((coll-meta x) => (lambda (cur) (if (eq? cur m) x (coll-with-meta x m))))
+    ((jolt-map-entry? x)
+     (with-meta-cast-throw x))
+    ((coll-meta x) => (lambda (cur) (if (eq? cur m) x (begin (unless (pmap? m) (check-meta-map m)) (coll-with-meta x m)))))
+    ;; a proxy is an instance of its supers alone, where every reify is an IObj
+    ((and (jreify? x) (jreify-delegate x) (not (reify-class-isa? x "clojure.lang.IObj")))
+     (with-meta-cast-throw x))
     ((or (jreify? x) (procedure? x))
+     (check-meta-map m)
      (if (eq? (jolt-meta x) m)
          x
          (let ((c (meta-copy x)))
            (if (jolt-nil? m) (meta-table-del! c) (meta-table-set! c m))
            c)))
-    (else (jolt-receiver-cast-fail x "clojure.lang.IObj"))))
+    (else (with-meta-cast-throw x))))
+(define (with-meta-cast-throw x)
+  (jolt-cast-throw x "clojure.lang.IObj"
+                   (jolt-null-invoke "clojure.lang.IObj.withMeta(clojure.lang.IPersistentMap)" "x")))
+;; Metadata is an IPersistentMap: core's with-meta casts it, and so do
+;; alter-meta! and reset-meta!.
+(define (check-meta-map m)
+  (unless (or (pmap? m) (jolt-nil? m) (jolt-truthy? (jolt-map? m)))
+    (jolt-cast-throw m "clojure.lang.IPersistentMap")))
 
 (def-var! "clojure.core" "meta" jolt-meta)
 (def-var! "clojure.core" "with-meta" jolt-with-meta)

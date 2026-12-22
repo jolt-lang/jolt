@@ -3360,7 +3360,7 @@
 ;; and (spit {} "x") say "as an InputStream." / "as an OutputStream.".
 (define (io-cannot-open x reader?)
   (throw-jvm (quote IllegalArgumentException)
-             (string-append "Cannot open <" (jolt-pr-str x) "> as "
+             (string-append "Cannot open <" (jolt-pr-readable x) "> as "
                             (cond ((and reader? (jolt-nil? x)) "a Reader.")
                                   (reader? "an InputStream.")
                                   ((jolt-nil? x) "a Writer.")
@@ -3538,7 +3538,8 @@
      (let ((closef (jolt-get x io-kw-close jolt-nil)))
        (if (and (not (jolt-nil? closef)) (procedure? closef))
            (begin (jolt-invoke closef) jolt-nil)
-           (throw-jvm (quote IllegalArgumentException) "with-open: no .close method on value"))))))
+           (throw-jvm (quote IllegalArgumentException)
+                      (string-append "No matching field found: close for class " (jolt-class-label x))))))))
 (def-var! "clojure.core" "__close" jolt-close)
 
 ;; --- clojure.java.io/reader: an in-memory java.io.Reader over the source. An
@@ -4204,7 +4205,8 @@
   (cond ((pair? rest) (jolt-make-file (jolt-file-join a (car rest))))
         ((jolt-nil? a) (throw-jvm (quote NullPointerException) jolt-nil))
         ((uri-jhost? a) (make-jfile (uri->file-path a)))
-        (else (jolt-make-file a))))
+        ((or (string? a) (jfile? a)) (jolt-make-file a))
+        (else (throw-no-ctor "java.io.File"))))
 (register-class-ctor! "File" jolt-file-ctor)
 ;; File statics: the platform separators plus createTempFile / listRoots.
 (define (file-create-temp prefix suffix . dir)

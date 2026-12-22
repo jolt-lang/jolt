@@ -70,9 +70,17 @@
 ;; Structmaps (legacy). A struct basis is the ordered vector of slot keys; a
 ;; struct map is a plain map carrying every basis key (nil when unset), in basis
 ;; order, so it looks up and compares like any other map.
-(defn create-struct [& keys] (vec keys))
+(defn create-struct [& keys]
+  (when-not keys (throw (IllegalArgumentException. "Must supply keys")))
+  (vec keys))
+
+(defn- check-struct-basis [basis]
+  (when-not (vector? basis)
+    (jolt.host/cast-throw basis "clojure.lang.PersistentStructMap$Def"
+                          "Cannot read field \"keyslots\" because \"def\" is null")))
 
 (defn struct-map [basis & inits]
+  (check-struct-basis basis)
   (let [base (loop [m {} ks (seq basis)]
                (if ks (recur (assoc m (first ks) nil) (next ks)) m))]
     (loop [m base kvs (seq inits)]
@@ -87,6 +95,7 @@
       m)))
 
 (defn accessor [basis key]
+  (check-struct-basis basis)
   (fn [m] (get m key)))
 
 ;; conj semantics per entry arg (a map merges, a [k v] pair adds); nil args are
@@ -285,7 +294,7 @@
 ;; num: Clojure casts to java.lang.Number; jolt just checks. A cast lets nil
 ;; through, so this does too.
 (defn num [x]
-  (if (or (nil? x) (number? x)) x (throw (ClassCastException. (str "num requires a number, got: " x)))))
+  (if (or (nil? x) (number? x)) x (jolt.host/cast-throw x "java.lang.Number")))
 
 ;; == numeric equality: 1-arity is trivially true without inspecting the value
 ;; (Clojure's shape); 2+ args must be numbers, as Numbers.equiv throws.
@@ -349,10 +358,17 @@
 ;; Wrapping (unchecked) coercions: narrow through int as Number.byteValue does (a
 ;; double clamps at 32 bits first; a char is no Number, so num raises) and sign-fold
 ;; ((unchecked-byte 200) is -56). unchecked-long/int/float are host natives.
+(defn- null-narrow [method]
+  (jolt.host/cast-throw nil "java.lang.Number"
+                        (str "Cannot invoke \"java.lang.Number." method "()\" because \"x\" is null")))
 (defn unchecked-byte [x]
-  (let [b (bit-and (unchecked-int (if (char? x) (num x) x)) 0xff)] (if (< b 128) b (- b 256))))
+  (let [b (bit-and (cond (nil? x) (null-narrow "byteValue")
+                         (char? x) (num x)
+                         :else (unchecked-int x)) 0xff)] (if (< b 128) b (- b 256))))
 (defn unchecked-short [x]
-  (let [s (bit-and (unchecked-int (if (char? x) (num x) x)) 0xffff)] (if (< s 32768) s (- s 65536))))
+  (let [s (bit-and (cond (nil? x) (null-narrow "shortValue")
+                         (char? x) (num x)
+                         :else (unchecked-int x)) 0xffff)] (if (< s 32768) s (- s 65536))))
 (defn unchecked-char [x] (char (bit-and (unchecked-long x) 0xffff)))
 ;; unchecked-float rounds to single precision (flsingle) in converters.ss.
 (defn unchecked-double [x] (double x))

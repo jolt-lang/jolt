@@ -2240,7 +2240,11 @@
                      (jolt-remember-throw! v k site)
                      (jolt-raise-thrown v)))))))
 (define (jolt-raise-thrown v)
-  (raise (make-jolt-throw-condition (jolt-throw-message v) v)))
+  (if (jolt-nil? v)
+      ;; athrow of null raises the NullPointerException it is
+      (jolt-throw (jolt-host-throwable "java.lang.NullPointerException"
+                                       "Cannot throw exception because \"null\" is null"))
+      (raise (make-jolt-throw-condition (jolt-throw-message v) v))))
 
 ;; Compiler.load's wrap (compile-eval.ss jolt-load-run-form). load-string,
 ;; load-reader and load-file are Compiler.load, which raises what a top-level

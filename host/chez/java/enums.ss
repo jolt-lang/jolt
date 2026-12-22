@@ -100,7 +100,9 @@
                     (throw-jvm 'NullPointerException
                                "Cannot invoke \"Object.getClass()\" because \"other\" is null"))
                   (let ((b (enum-of other)))
-                    (unless (and b (eq? (car a) (car b)))
+                    ;; compareTo(Enum) casts what is no enum at all
+                    (unless b (jolt-cast-throw other "java.lang.Enum"))
+                    (unless (eq? (car a) (car b))
                       (throw-jvm 'ClassCastException jolt-nil))
                     (fx- (cdr a) (cdr b))))))
         (cons "getDeclaringClass"

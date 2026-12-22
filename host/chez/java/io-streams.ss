@@ -3771,7 +3771,7 @@
         ((socket-value? x) (socket-stream x "getInputStream"))
         (else (jio-extended x "make-input-stream" opts
                 (lambda ()
-                  (throw-jvm (quote IllegalArgumentException) (string-append "Cannot open <" (jolt-pr-str x) "> as an InputStream.")))))))
+                  (throw-jvm (quote IllegalArgumentException) (string-append "Cannot open <" (jolt-pr-readable x) "> as an InputStream.")))))))
 (define (jio-output-stream x . rest)
   (io-opts-check! rest)
   (cond ((or (out-stream? x) (user-out-stream? x)) x)
@@ -3800,7 +3800,7 @@
         ((socket-value? x) (socket-stream x "getOutputStream"))
         (else (jio-extended x "make-output-stream" rest
                 (lambda ()
-                  (throw-jvm (quote IllegalArgumentException) (string-append "Cannot open <" (jolt-pr-str x) "> as an OutputStream.")))))))
+                  (throw-jvm (quote IllegalArgumentException) (string-append "Cannot open <" (jolt-pr-readable x) "> as an OutputStream.")))))))
 (def-var! "clojure.java.io" "input-stream" jio-input-stream)
 (def-var! "clojure.java.io" "output-stream" jio-output-stream)
 
@@ -4122,11 +4122,11 @@
     (keyword #f "make-input-stream")
     (lambda (x opts)
       (throw-jvm (quote IllegalArgumentException)
-                 (string-append "Cannot open <" (jolt-pr-str x) "> as an InputStream.")))
+                 (string-append "Cannot open <" (jolt-pr-readable x) "> as an InputStream.")))
     (keyword #f "make-output-stream")
     (lambda (x opts)
       (throw-jvm (quote IllegalArgumentException)
-                 (string-append "Cannot open <" (jolt-pr-str x) "> as an OutputStream.")))))
+                 (string-append "Cannot open <" (jolt-pr-readable x) "> as an OutputStream.")))))
 (def-var! "clojure.java.io" "Coercions"
   (jio-protocol-value "Coercions" '("as-file" "as-url")))
 

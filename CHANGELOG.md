@@ -93,6 +93,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the branch of a nil check, `(if v (* v 2.0) 0.0)`, the arithmetic is unboxed
   and `count` of a string is direct (#2332).
 
+- **Core functions refuse a wrong-type argument as the JVM does.** Several took
+  one and went on:
+  - `with-meta` on a deftype without `IObj`, a map entry or a proxy, and
+    metadata that is no map.
+  - `transient` on a list, a seq or a record, which had copy-on-write
+    transients of jolt's own.
+  - A string, keyword or char in a numeric array, a number in a `char-array` or
+    `boolean-array`, and `aset` of either.
+  - A string where `re-find`, `re-matches`, `re-seq`, `re-matcher` and
+    `clojure.string/split` take a pattern. Use `#","`, or `re-pattern`.
+  - `String.`, `StringBuilder.`, `ArrayList.`, `BigInteger.`, `File.`, `Date.`
+    and `Thread.` with an argument no constructor has.
+
 ### Fixed
 
 - **String case conversion honours its `Locale`.** `(.toUpperCase s locale)` and
@@ -169,6 +182,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   optimized away: `(:w (->R 1))` is `1.0`. It refuses the result of a comparison.
 - A `^long` local over a double is truncated at each use, and a `^double` one
   divides as a primitive, after a type test or over a typed field.
+- A failed cast names the JVM's class and wording in `compare`, `nth`, `subvec`,
+  the ref, atom, agent and volatile functions, the array functions, `bigint`,
+  `bigdec`, `symbol`, `vec`, `shuffle`, `realized?`, `bases`, `supers` and the
+  struct functions. Some raised a plain `ExceptionInfo` or a Chez message such
+  as `x is not of type #<record type>`. A nil argument's
+  `NullPointerException` says which method was called on what.
+- `(throw nil)` is a `NullPointerException`; it threw nil, which no catch clause
+  could read. `(sort nil coll)` sorts in the natural order.
+- `slurp`, `spit` and `clojure.java.io` print the value they cannot open
+  readably, with its strings quoted.
+- `(seqable? x)` is true of a `StringBuilder` and a `DirectoryStream`.
 - `.with` accepts every `ChronoField` of its type and any adjuster: a `Month`,
   `DayOfWeek`, `Year`, `YearMonth`, `MonthDay` or `LocalDate`. Many threw a plain
   `ExceptionInfo`.

@@ -17,7 +17,8 @@
 (define (jolt-vreset! vol x)
   (if (jvol? vol)
       (jvol-v-set! vol x)
-      (jolt-receiver-cast-fail vol "clojure.lang.Volatile"))
+      (jolt-cast-throw vol "clojure.lang.Volatile"
+                       (jolt-null-invoke "clojure.lang.Volatile.reset(Object)" "vol")))
   x)
 (define (jolt-volatile-pred? x) (jvol? x))
 (register-deref-print! jvol? (lambda (v) (cons "ready" (jvol-v v))))

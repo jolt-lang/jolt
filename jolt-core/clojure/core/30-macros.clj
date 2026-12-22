@@ -229,15 +229,19 @@
       ;; an array class symbol (String/1, long/2) evaluates to its Class
       (and (symbol? t) (namespace t) (contains? #{"1" "2" "3" "4" "5" "6" "7" "8" "9"} (name t)))
       `(instance-check ~t ~x)
-      (and (symbol? t)
-           (when-let [v (clojure.core/resolve t)]
-             ;; resolve hands back the class itself for a class mapping; a var
-             ;; may still hold one ((def C SomeClass) — resolve keeps the var).
-             (or (jolt.host/class-object? v)
-                 (and (clojure.core/bound? v)
-                      (jolt.host/class-object? (clojure.core/var-get v))))))
-      `(instance-check ~t ~x)
-      :else `(instance-check (quote ~t) ~x))))
+      :else
+      ;; what the symbol names: the class of a class mapping, the value a var
+      ;; holds ((def C SomeClass) -- resolve keeps the var), else the symbol
+      (let [v (clojure.core/resolve t)
+            held (cond (nil? v) t
+                       (and (var? v) (clojure.core/bound? v)) (clojure.core/var-get v)
+                       :else v)]
+        (cond
+          (jolt.host/class-object? held) `(instance-check ~t ~x)
+          ;; a plain value names no class: it is what is cast
+          (some #(% held) [nil? string? number? keyword?])
+          `(instance-check (jolt.host/class-arg ~t) ~x)
+          :else `(instance-check (quote ~t) ~x))))))
 
 ;; Take x's monitor for the duration of body (futures/agents/threads share one
 ;; heap, so this is a real per-object lock), releasing on any exit.
@@ -1184,7 +1188,9 @@
     ;; a redefined type's OLD class, which extenders holds as itself (its name
     ;; is the new class's, so only identity tells them apart)
     (boolean (some (fn [t] (identical? t atype)) (extenders protocol)))
-    (let [want (if (nil? atype) "nil" (if (jolt.host/class-object? atype) (.getName atype) (name atype)))
+    (let [want (if (nil? atype) "nil" (cond (jolt.host/class-object? atype) (.getName atype)
+                                             (or (symbol? atype) (string? atype) (keyword? atype)) (name atype)
+                                             :else (jolt.host/cast-throw atype "java.lang.Class")))
           suffix? (fn [long short]
                     (let [d (str "." short)]
                       (and (> (count long) (count d))
