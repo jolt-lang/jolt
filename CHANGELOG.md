@@ -193,6 +193,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A binary whose only `eval` was in a def's metadata, as in
   `(def ^{:v (eval form)} x 1)`, was built without the compiler and died at
   startup (#2331).
+- **`File.list` and `File.listFiles` apply their filter.** A `FilenameFilter`
+  or `FileFilter` argument was ignored and every entry returned, so
+  `tools.gitlibs` could pick the wrong checkout for a sha prefix or fail with
+  `Prefix not unique`. A fn works as the filter too, and an exception it
+  throws reaches the caller (#2361).
 
 ## [0.8.35] - 2026-12-16
 
