@@ -3,9 +3,7 @@
   and JOLT_EMB_OUT (output .c path), emits the target C via jolt.backend-c.
   The M1 program is hand-built IR; a source->IR front end is the next layer."
   (:require [jolt.ir :as ir]
-            [jolt.backend-c :as bc]
-            [clojure.string :as str]
-            [clojure.java.io :as io]))
+            [jolt.backend-c :as bc]))
 
 (defn- call [f & args] (ir/invoke f (vec args)))
 (defn- core [nm] (ir/var-ref 'clojure.core nm))

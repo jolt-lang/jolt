@@ -3,6 +3,7 @@
 (ns emb-smoke
   (:require [jolt.ir :as ir]
             [jolt.backend-c :as bc]
+            [clojure.string :as str]
             [clojure.java.shell :as sh]))
 
 (defn- call [f & args] (ir/invoke f (vec args)))
@@ -91,6 +92,6 @@
       (println "RUN FAILED (exit" (:exit run) "):\n" (:out run) (:err run))
       (System/exit 1))
     (if (= expected (:out run))
-      (println "PASS — all" (count (clojure.string/split-lines expected)) "checks")
+      (println "PASS — all" (count (str/split-lines expected)) "checks")
       (do (println "FAIL\nexpected:\n" expected "got:\n" (:out run))
           (System/exit 1)))))
