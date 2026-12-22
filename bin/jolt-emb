@@ -12,7 +12,9 @@
 #   host       native cc                       -> prog.elf (runs on this machine)
 #   arduino    avr-gcc (ATmega328P)            -> prog.elf + prog.hex (avrdude/Arduino)
 #   esp32      xtensa-esp-elf-gcc, call0 ABI   -> prog.elf (QEMU esp32 / esptool)
+#   esp32s3    xtensa-esp32s3-elf-gcc, call0   -> prog.elf (QEMU esp32s3 / esptool)
 #   baremetal  arm-none-eabi-gcc (Cortex-M4)   -> prog.elf (QEMU / OpenOCD)
+#   allwinner  arm-none-eabi-gcc (Cortex-A7)   -> prog.elf (QEMU sunxi H3, e.g. Orange Pi PC)
 #
 # Toolchain locations are environment-configurable (no hardcoded /tmp defaults
 # baked in beyond these overridable defaults):
@@ -181,6 +183,24 @@ build_baremetal() {
   echo "built $elf (cortex-m4 baremetal)"
 }
 
+# Allwinner (sunxi) SoC — e.g. the H3 on the Orange Pi PC / CubieBoard. The jolt
+# runtime compiled for cortex-a7 in ARM mode, linked into the H3's SDRAM window
+# (awsunxi.ld), printing over the sunxi UART0. Run under qemu-system-arm with
+# `-machine orangepi-pc -kernel <elf>` (do NOT pass -bios none: those machines
+# reject it). Covers the Allwinner H3 family; other sunxi chips reuse this with
+# -DJE_UART_BASE and a matching memory window.
+build_allwinner() {
+  local c="$1" elf="$2"
+  need arm-none-eabi-gcc
+  arm-none-eabi-gcc -mcpu=cortex-a7 -marm -Os -ffunction-sections -fdata-sections -I"$RT" \
+    --specs=nosys.specs -nostartfiles \
+    -T "$BSP/awsunxi.ld" \
+    "$c" "$RT/jolt_emb.c" "$BSP/bsp_awsunxi.c" "$BSP/bsp_syscalls.c" "$BSP/startup_awsunxi.S" \
+    -Wl,--gc-sections -e je_awsunxi_reset -o "$elf"
+  echo "built $elf (Allwinner H3, cortex-a7)"
+  echo "run:  qemu-system-arm -machine orangepi-pc -nographic -kernel $elf"
+}
+
 cmd="${1:-}"; target="${2:-}"; source="${3:-}"; OUT="${4:-$ROOT/emb/build}"
 case "$cmd" in
   build)
@@ -192,9 +212,10 @@ case "$cmd" in
       esp32)     emit_c baremetal "$source" "$OUT/prog.c"; build_esp32    "$OUT/prog.elf" "$OUT/prog.c" ;;
       esp32s3)   emit_c baremetal "$source" "$OUT/prog.c"; build_esp32s3  "$OUT/prog.elf" "$OUT/prog.c" ;;
       baremetal) emit_c baremetal "$source" "$OUT/prog.c"; build_baremetal "$OUT/prog.c" "$OUT/prog.elf" ;;
+      allwinner) emit_c baremetal "$source" "$OUT/prog.c"; build_allwinner "$OUT/prog.c" "$OUT/prog.elf" ;;
       host-repl) build_host     "$OUT/repl.elf" "" ;;
       esp32-repl) build_esp32   "$OUT/repl.elf" "" ;;
-      *) die "unknown target: $target (host|arduino|esp32|esp32s3|baremetal|host-repl|esp32-repl)" ;;
+      *) die "unknown target: $target (host|arduino|esp32|esp32s3|baremetal|allwinner|host-repl|esp32-repl)" ;;
     esac
     ;;
   *) die "usage: jolt-emb build <target> <source.jolt> [out-dir]" ;;
