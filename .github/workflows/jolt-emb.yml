@@ -64,6 +64,8 @@ on:
       - 'tools/emb-verify-dht11.sh'
       - 'tools/emb-verify-max7219.sh'
       - 'tools/emb-verify-tmp105.sh'
+      - 'tools/emb-verify-esp32s3.sh'
+      - 'tools/emb-verify-avr.sh'
       - '.github/workflows/jolt-emb.yml'
   workflow_dispatch: {}
 
@@ -112,7 +114,8 @@ jobs:
              tools/emb-verify-scope.sh tools/emb-verify-eth0.sh \
              tools/emb-verify-web0.sh tools/emb-verify-hcsr04.sh \
              tools/emb-verify-dht11.sh tools/emb-verify-max7219.sh \
-             tools/emb-verify-tmp105.sh
+             tools/emb-verify-tmp105.sh tools/emb-verify-esp32s3.sh \
+             tools/emb-verify-avr.sh
 
   host:
     name: host build + run
@@ -191,10 +194,12 @@ jobs:
       - name: Install build dependencies
         run: |
           sh ci/apt-update.sh
-          # meson/ninja for picolibc, libgcrypt for the QEMU configure.
+          # meson/ninja for picolibc, libgcrypt for the QEMU configure,
+          # avr-gcc/avr-libc/simavr for the AVR (ATmega328P) target verification.
           sudo apt-get install -y build-essential git python3 meson ninja-build \
             liblz4-dev zlib1g-dev libncurses-dev uuid-dev \
-            libgcrypt20-dev libslirp-dev pkg-config
+            libgcrypt20-dev libslirp-dev pkg-config \
+            gcc-avr avr-libc simavr
 
       - name: Cache Chez Scheme
         id: cache-chez
@@ -300,6 +305,46 @@ jobs:
           ninja -C ~/picolibc-build
           ninja -C ~/picolibc-build install
 
+      - name: Cache ESP32-S3 call0 picolibc
+        id: cache-picolibc-s3
+        uses: actions/cache@v5
+        with:
+          path: ~/picolibc-s3-install
+          key: jolt-emb-picolibc-s3-$PICOLIBC_SHA-$XTENSA_TAG
+
+      # ESP32-S3 (Xtensa LX7) call0 picolibc: the same meson invocation as the
+      # ESP32 but against the dedicated xtensa-esp32s3-elf-gcc. The picolibc
+      # source tree is shared with the ESP32 build (cloned here if absent, since
+      # only the install dirs are cached).
+      - name: Build ESP32-S3 call0 picolibc
+        if: steps.cache-picolibc-s3.outputs.cache-hit != 'true'
+        run: |
+          [ -d ~/picolibc-src ] || git clone https://github.com/picolibc/picolibc ~/picolibc-src
+          git -C ~/picolibc-src checkout "$PICOLIBC_SHA"
+          cat > /tmp/call0-esp32s3-cross.txt <<EOF
+          [binaries]
+          c = ['$HOME/xtensa/bin/xtensa-esp32s3-elf-gcc', '-mabi=call0', '-nostdlib']
+          ar = '$HOME/xtensa/bin/xtensa-esp32s3-elf-ar'
+          as = '$HOME/xtensa/bin/xtensa-esp32s3-elf-as'
+          nm = '$HOME/xtensa/bin/xtensa-esp32s3-elf-nm'
+          strip = '$HOME/xtensa/bin/xtensa-esp32s3-elf-strip'
+
+          [host_machine]
+          system = 'none'
+          cpu_family = 'xtensa'
+          cpu = 'xtensa'
+          endian = 'little'
+
+          [properties]
+          skip_sanity_check = true
+          EOF
+          meson setup ~/picolibc-s3-build ~/picolibc-src \
+            --cross-file=/tmp/call0-esp32s3-cross.txt \
+            -Dsingle-thread=true -Dthread-local-storage=false -Dtests=false \
+            -Dmultilib=false -Dprefix="$HOME/picolibc-s3-install"
+          ninja -C ~/picolibc-s3-build
+          ninja -C ~/picolibc-s3-build install
+
       # The cache key carries the repo's GPIO-offsets patch (the fork leaves
       # the plain-esp32 GPIO OUT/ENABLE/IN offsets unset — registers inert —
       # and Phase 1 needs a real device to drive) and the slirp-enabled build
@@ -327,6 +372,7 @@ jobs:
         run: |
           echo "XTENSA_DIR=$HOME/xtensa" >> "$GITHUB_ENV"
           echo "JOLT_EMB_picolibc=$HOME/picolibc-install/lib" >> "$GITHUB_ENV"
+          echo "JOLT_EMB_picolibc_s3=$HOME/picolibc-s3-install/lib" >> "$GITHUB_ENV"
           echo "JOLT_EMB_softfp=$HOME/gcc-src/gcc-$GCC_VERSION/libgcc/soft-fp" >> "$GITHUB_ENV"
           echo "QEMU=$HOME/qemu-src/build/qemu-system-xtensa" >> "$GITHUB_ENV"
 
@@ -471,3 +517,13 @@ jobs:
       # 6 checks.
       - name: TMP105 I2C sensor under QEMU
         run: bash tools/emb-verify-tmp105.sh
+
+      # ESP32-S3 target (Xtensa LX7): hello.jolt under QEMU's esp32s3 machine.
+      # Covers the T-Display S3 / Nano ESP32 boards. 5 checks.
+      - name: ESP32-S3 hello under QEMU
+        run: bash tools/emb-verify-esp32s3.sh
+
+      # AVR target (ATmega328P): hello under simavr. Covers the Uno R3 /
+      # Pro Mini / FIO boards. simavr prints the firmware UART0 TX to stderr.
+      - name: AVR (ATmega328P) hello under simavr
+        run: bash tools/emb-verify-avr.sh

@@ -17,7 +17,7 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 XTENSA_DIR="${XTENSA_DIR:-/tmp/esp/xtensa-esp-elf}"
-PICOLIBC_S3="${PICOLIBC_S3:-/tmp/picolibc-s3-install/lib}"
+PICOLIBC_S3="${PICOLIBC_S3:-${JOLT_EMB_picolibc_s3:-/tmp/picolibc-s3-install/lib}}"
 QEMU="${QEMU:-/tmp/espressif-qemu-build/qemu/build/qemu-system-xtensa}"
 GCC="$XTENSA_DIR/bin/xtensa-esp32s3-elf-gcc"
 BIN="$XTENSA_DIR/bin"
