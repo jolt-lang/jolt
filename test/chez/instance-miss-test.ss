@@ -38,13 +38,25 @@
     "[(is-a? (make-b)) (is-a? (make-a)) (is-a? (make-a)) (is-a? (make-b))]"
     "[false true true false]")
 
-;; A library check that counts the values it is asked about and claims only
-;; tables tagged :gate/thing, as jolt.socket's does.
+;; Warm one site before registration, then verify that its cached answer for
+;; keywords does not survive registration or apply to different keywords.
+(define token-site (jolt-instance-site-make))
+(define thing-class (jolt-symbol #f "gate.Thing"))
+(define token (keyword "gate" "token"))
+(define other-token (keyword "gate" "other"))
+(ok "site caches kinds before library registration"
+    (and (not (jolt-instance-site token-site thing-class 0))
+         (not (jolt-instance-site token-site thing-class token))))
+
+;; A library check that counts the values it is asked about and claims a token
+;; and tables tagged :gate/thing.
 (evv "(def asked (atom 0))
       (clojure.core/__register-instance-check!
         (fn [cn v]
           (swap! asked inc)
-          (when (and (= cn \"gate.Thing\") (= :gate/thing (jolt.host/ref-get v :jolt/type)))
+          (when (and (= cn \"gate.Thing\")
+                     (or (identical? v :gate/token)
+                         (= :gate/thing (jolt.host/ref-get v :jolt/type))))
             true)))
       (def thing (jolt.host/tagged-table :gate/thing))
       (def o (Object.)) (def ba (byte-array 1)) (def la (long-array 1)) (def oa (object-array 1))
@@ -62,6 +74,7 @@
       (defn hit-array-cloneable [] (instance? Cloneable la))
       (defn hit-array-object [] (instance? Object ba))
       (defn hit-string-object [] (instance? Object gs))
+      (defn mixed-iobj? [x] (instance? clojure.lang.IObj x))
       (def bac (class ba))
       (defn isa-array-serializable [] (isa? bac java.io.Serializable))
       (defn array-superclass [] (.getSuperclass bac))
@@ -69,6 +82,11 @@
       (def big-seq (seq big)) (def small-seq (seq small))
       (defn count-array [] (count big))
       (defn count-array-seq [] (count big-seq))")
+(ok "registration invalidates the cached answer and keeps token checks live"
+    (and (jolt-instance-site token-site thing-class token)
+         (not (jolt-instance-site token-site thing-class other-token))
+         (not (jolt-instance-site token-site thing-class 0))
+         (jolt-instance-site token-site thing-class token)))
 
 ;; --- the library check still answers for what it models ----------------------
 (define (ask tn v) (instance-check (jolt-symbol #f tn) v))
@@ -109,6 +127,13 @@
     "[false false false false false false]")
 (is "hits still hit" "[(hit-string) (instance? Object o) (instance? Object ba) (instance? java.util.Map m) (instance? clojure.lang.Counted m)]"
     "[true true true true true]")
+(is "one site returns the right answer across mixed kinds"
+    "(mapv mixed-iobj? [0 [1] (list 2) \"s\" {:a 1} 3])"
+    "[false true true false true false]")
+(is "map entries, subvectors and vectors keep distinct class keys"
+    "(mapv #(instance? clojure.lang.MapEntry %)
+           [[1 2] (find {:a 1} :a) (subvec [1 2 3] 0 2) [3 4]])"
+    "[false true false false]")
 ;; --- arrays are Cloneable and Serializable, as on the JVM (JLS 10.8) -----------
 (is "every array kind is a Serializable, a Cloneable and an Object"
     "(let [as [ba la oa (short-array 1) (int-array 1) (float-array 1) (double-array 1) (char-array 1) (boolean-array 1) (into-array String [\"a\"]) (make-array Long/TYPE 1 1)]] [(every? #(instance? java.io.Serializable %) as) (every? #(instance? Cloneable %) as) (every? #(isa? (class %) java.io.Serializable) as)])"
@@ -164,6 +189,14 @@
   '("miss-long" "miss-map" "miss-file" "miss-object" "miss-bytes" "miss-longs" "hit-string"
     "hit-string-var" "hit-array-serializable" "hit-array-cloneable" "hit-array-object"
     "hit-string-object" "isa-array-serializable" "array-superclass" "count-array" "count-array-seq"))
+
+(let* ((f (evv "mixed-iobj?"))
+       (xs (list 0 (evv "[1]") (evv "(list 2)") "s" (evv "{:a 1}")))
+       (b (bytes-of (lambda ()
+                      (do ((rest xs (cdr rest))) ((null? rest))
+                        (jolt-invoke1 f (car rest)))))))
+  (printf "  mixed-iobj?: ~a bytes per batch of five kinds\n" b)
+  (ok "alternating between five cached kinds allocates nothing" (= b 0)))
 
 ;; --- an array's class facts are constants -------------------------------------
 ;; an array hit is answered at the site, as a String's is: no class name is

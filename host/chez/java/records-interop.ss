@@ -323,19 +323,21 @@
 
 ;; ---- the (instance? T x) call site's inline cache -----------------------------
 ;; The back end gives each 2-argument (instance-check T x) call a site object
-;; (backend_scheme.clj emit-invoke), hoisted once per site. It holds ONE state,
-;; #(t ts tname kind answer epoch), replaced whole and never edited in place, so a
-;; racing reader sees one consistent state or the other:
+;; (backend_scheme.clj emit-invoke). Its state is replaced whole so a racing
+;; reader sees one consistent snapshot:
 ;;   - t: the type argument last seen, compared by identity. For a literal (a
 ;;     protocol key, a quoted class name) it is the same object every call; for a
 ;;     deftype it is the type's ctor value, which a redefinition replaces — a new
 ;;     object, so the site re-normalizes.
 ;;   - ts/tname: t normalized exactly as instance-check normalizes it.
-;;   - kind/answer/epoch: the last receiver kind and its answer.
-;; A call with the same t, a receiver of the cached kind and the current epoch
-;; answers with two eq?s and a fixnum compare — against the symbol intern, the
-;; type-argument cascade and two memo tables of the full path (37-54 ns, where the
-;; JVM inlines instanceof). An answer is cached only when the LIBRARY arm cannot
+;;   - kind/answer: the first receiver kind and its answer.
+;;   - epoch/others: the current generation and an alist of up to seven other
+;;     kinds at this site. Edamame tests numbers, symbols, keywords, vectors and
+;;     seqs at the same sites in parse-next. A single entry made each kind evict
+;;     the previous one, so mixed forms repeatedly rebuilt the cache.
+;; A monomorphic hit still takes two eq?s and a fixnum compare. Once full, the
+;; site keeps its entries and answers other kinds via the existing memo without
+;; allocating another state. An answer is cached only when the LIBRARY arm cannot
 ;; have changed it: the value's own type declared the class, or the builtin arms
 ;; ahead of it decided, or no library arm is registered, or the value is one no
 ;; library check is asked about (library-instance-exempt?) — and a library arm
@@ -364,9 +366,11 @@
 (define (jolt-instance-site site t val)
   (let ((st (vector-ref site 0))
         (k (instance-kind-key val)))
-    (if (and st k (eq? k (vector-ref st 3)) (instance-site-same-t? t (vector-ref st 0))
-             (fx= (vector-ref st 5) (instance-kind-epoch)))
-        (vector-ref st 4)
+    (if (and st k (instance-site-same-t? t (vector-ref st 0))
+             (fx=? (vector-ref st 5) (instance-kind-epoch)))
+        (cond ((eq? k (vector-ref st 3)) (vector-ref st 4))
+              ((assq k (vector-ref st 6)) => cdr)
+              (else (instance-site-miss site st t val k)))
         (instance-site-miss site st t val k))))
 (define (instance-site-miss site st t val k)
   (let* ((same-t (and st (instance-site-same-t? t (vector-ref st 0))))
@@ -393,9 +397,20 @@
     ;; (ARM64) another thread could otherwise see the new entry before its slots
     (if (eq? ans 'uncached)
         (begin
-          (unless same-t (memory-order-release) (vector-set! site 0 (vector t ts tname #f #f -1)))
+          (unless same-t (memory-order-release) (vector-set! site 0 (vector t ts tname #f #f -1 '())))
           (if (instance-check ts val) #t #f))
-        (begin (memory-order-release) (vector-set! site 0 (vector t ts tname k ans epoch)) ans))))
+        (begin
+          (if (and same-t (fx=? epoch (vector-ref st 5)))
+              (let ((others (vector-ref st 6)))
+                (when (fx<? (length others) 7)
+                  (let ((next (vector t ts tname (vector-ref st 3) (vector-ref st 4)
+                                      epoch (cons (cons k ans) others))))
+                    (memory-order-release)
+                    (vector-set! site 0 next))))
+              (let ((next (vector t ts tname k ans epoch '())))
+                (memory-order-release)
+                (vector-set! site 0 next)))
+          ans))))
 
 ;; The plain walk, which the memo must always agree with (the dispatch-caches
 ;; unit rows compare the two).
