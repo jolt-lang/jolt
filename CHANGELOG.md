@@ -95,6 +95,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **String case conversion honours its `Locale`.** `(.toUpperCase s locale)` and
+  `(.toLowerCase s locale)` dropped the argument. Turkish and Azeri now map
+  dotted and dotless i as the JDK does, and a nil locale or one of another class
+  throws. The calls take the direct string path (#2355).
+- **Out-of-range string spans report as the JVM does.** `subs`, `.substring` and
+  a `CharSequence` range given to `append` or `insert` say `Range [1, 5) out of
+  bounds for length 3`, not Chez's `substring:` message. A `StringBuilder` or
+  `StringBuffer` raises the plain `IndexOutOfBoundsException`, a writer the
+  `StringIndexOutOfBoundsException`. A byte region outside its array given to
+  `OutputStream.write` is an `IndexOutOfBoundsException`, not a
+  `RuntimeException`.
+- `StringBuilder` and `StringBuffer` copy a `CharSequence` range as one block and
+  append characters without a temporary string (#2354, #2357).
 - **A `reduced` value passed into `reduce` is data, not a stop signal.** Only a
   `reduced` that the reducing fn returns ends a reduction. `reduce` used to unwrap
   a `reduced` init, or a `reduced` first element when there was no init, and stop

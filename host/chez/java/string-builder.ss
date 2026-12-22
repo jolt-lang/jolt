@@ -201,9 +201,9 @@
          (sb-wrote! st)
          (vector-set! st 8 (cons f (jsurr-unit u)))))
       ((and h (jsurr-low? u) (pair? pend) (eq? (car pend) (car h)))
-       (set-car! pend (string (surrogates->char (cdr h) (jsurr-unit u))))
+       (set-car! pend (surrogates->char (cdr h) (jsurr-unit u)))
        (sb-wrote! st))
-      (else (%sb-push! st jolt-replacement-string 1)))))
+      (else (%sb-push! st jolt-replacement-char 1)))))
 ;; Replace buf[s, e) with piece, in place: the one primitive insert, delete,
 ;; replace and deleteCharAt are spelled in. The tail moves first (string-copy!
 ;; copies as if through a temporary, so the overlap is safe).
@@ -256,29 +256,22 @@
 
 ;; Appendable.append text: append(x) renders x; append(csq,start,end) appends the
 ;; subsequence csq[start,end) (data.json's writer appends string runs this way).
+;; A range is always a fresh copy. The JDK's writers take it with
+;; csq.subSequence, whose range error is the StringIndexOutOfBounds; a builder's
+;; append and insert check it themselves and raise the plain IndexOutOfBounds.
+(define (csq-range x start end who)
+  (let ((s (render-piece x)) (start (jnum->exact start)) (end (jnum->exact end)))
+    (jvm-range-check who (string-length s) start end)
+    (jolt-substr s start end)))
 (define (append-text x rest)
   (if (null? rest)
       (if (jsurr? x) x (render-piece x))   ; a unit, for the sink to pair
-      (copy-substring (render-piece x)
-                      (jnum->exact (car rest)) (jnum->exact (cadr rest))
-                      substring)))
+      (csq-range x (car rest) (cadr rest) 'StringIndexOutOfBoundsException)))
 
-;; The bounds every (offset, len) region shares, reported the way the JVM reports
-;; them: the half-open range that was asked for, against the length there was.
-;; WHO is the exception class, which the JDK picks per call site and jolt follows
-;; — StringBuilder.append(char[],off,len) raises the plain IndexOutOfBounds,
-;; .insert and String.valueOf the StringIndexOutOfBounds that extends it.
-(define (jvm-range-check who len off end)
-  ;; generic comparisons, not fx: an offset a caller got wrong can be any integer,
-  ;; and a bignum must report as the out-of-range index it is rather than fault
-  ;; inside a fixnum primitive
-  (when (or (< off 0) (> off end) (> end len))
-    (throw-jvm who
-               (string-append "Range [" (number->string off) ", " (number->string end)
-                              ") out of bounds for length " (number->string len)))))
 ;; What StringBuilder.append / .insert put in the buffer. The char[] overloads are
-;; the ones append-text cannot serve: their 3-arg form is (offset, len) over the
-;; ARRAY, where the CharSequence one is (start, end) over the rendering.
+;; the ones csq-range cannot serve: their 3-arg form is (offset, len) over the
+;; ARRAY, where the CharSequence one is (start, end) over the rendering. WHO is
+;; the char[] form's exception class, the one that differs between the two.
 ;; char-array->string / char-array-chunk are natives-array.ss's (the char[]
 ;; backing lives there); the predicate is here because every target answers it —
 ;; one with no arrays answers #f from its jolt-array? and never enters the other
@@ -294,13 +287,13 @@
 (define (sb-piece-range x a b who)
   (if (char-array-arg? x)
       (char-array-chunk x (jnum->exact a) (jnum->exact b) who)
-      (append-text x (list a b))))
+      (csq-range x a b 'IndexOutOfBoundsException)))
 
 ;; Ranged append owns its piece. When it is the whole builder, toString can
 ;; hand out that copy without allocating and copying the same range again.
 (define (%sb-append-range! st piece)
   (let ((empty? (fx=? (vector-ref st 1) 0)))
-    (%sb-push! st piece)
+    (%sb-push! st piece (string-length piece))
     (when (and empty? (fx>? (vector-ref st 1) 0))
       (vector-set! st 3 piece))))
 
@@ -369,7 +362,7 @@
                   (throw-jvm 'IllegalArgumentException
                              (string-append "Not a valid Unicode code point: 0x"
                                             (string-upcase (number->string (bitwise-and c #xFFFFFFFF) 16)))))
-                (let ((p (string (integer->char c)))) (guard (st self) (%sb-append! st p)))
+                (let ((p (integer->char c))) (guard (st self) (%sb-append! st p)))
                 self)))
       (cons "toString" (lambda (self) (guard (st self) (%sb-str st))))
       (cons "length" (lambda (self) (guard (st self) (->num (vector-ref st 1)))))

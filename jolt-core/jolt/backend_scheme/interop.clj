@@ -35,8 +35,10 @@
   {"length"              {0 (fn [t] (str "(string-length " t ")"))}
    "toString"            {0 (fn [t] t)}
    "isEmpty"             {0 (fn [t] (str "(fx=? (string-length " t ") 0)"))}
-   "toUpperCase"         {0 (fn [t] (str "(string-upcase " t ")"))}
-   "toLowerCase"         {0 (fn [t] (str "(string-downcase " t ")"))}
+   "toUpperCase"         {0 (fn [t] (str "(string-upcase " t ")"))
+                          1 (fn [t a] (str "(jolt-str-upcase-in " t " " a ")"))}
+   "toLowerCase"         {0 (fn [t] (str "(string-downcase " t ")"))
+                          1 (fn [t a] (str "(jolt-str-downcase-in " t " " a ")"))}
    "trim"                {0 (fn [t] (str "(str-trim " t ")"))}
    "hashCode"            {0 (fn [t] (str "(java-string-hash " t ")"))}
    "charAt"              {1 (fn [t a] (str "(jolt-char-at " t " " a ")"))}
@@ -81,13 +83,6 @@
 
 (defn- string-direct-emit [m t args]
   (direct-form string-direct-forms m t args))
-
-;; String's Locale overloads use the same Unicode mapping as the no-arg forms
-;; in the runtime. These forms run behind a string guard, after the receiver
-;; and the locale expression have both been evaluated.
-(def ^:private string-locale-direct-forms
-  {"toUpperCase" {1 (fn [t _] (str "(string-upcase " t ")"))}
-   "toLowerCase" {1 (fn [t _] (str "(string-downcase " t ")"))}})
 
 ;; Direct emission for (.m target …) whose target is PROVEN a keyword
 ;; (:target-type :kw, from a ^clojure.lang.Keyword hint or a keyword literal).
@@ -205,8 +200,7 @@
 (defn- unproven-receiver-emit [m t args]
   (let [tt (fresh-label "_ht$")
         as (mapv (fn [_] (fresh-label "_ha$")) args)
-        sd (or (string-direct-emit m tt as)
-               (direct-form string-locale-direct-forms m tt as))
+        sd (string-direct-emit m tt as)
         kd (keyword-direct-emit m tt as)
         generic (or (host-site-emit tt m as) (method-dispatch-emit tt m as))]
     (if (or sd kd)

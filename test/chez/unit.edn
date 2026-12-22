@@ -4400,7 +4400,7 @@
   ;; only for a fully qualified name, as on the JVM.
   {:suite "class-lattice" :expr "[(.getName (Class/forName \"clojure.lang.IDeref\")) (.getName (Class/forName \"clojure.lang.IAtom\")) (try (Class/forName \"IDeref\") :found (catch ClassNotFoundException _ :not-found)) (try (Class/forName \"String\") :found (catch ClassNotFoundException _ :not-found))]" :expected "[\"clojure.lang.IDeref\" \"clojure.lang.IAtom\" :not-found :not-found]"}
   {:suite "host faults" :expr "(try (.concat \"a\" nil) (catch Throwable t (ex-message t)))" :expected "\"string-append: nil is not a string\""}
-  {:suite "host faults" :expr "(try (subs \"abc\" 5) (catch Throwable t [(.getName (class t)) (ex-message t)]))" :expected "[\"java.lang.StringIndexOutOfBoundsException\" \"substring: 5 and 3 are not valid start/end indices for \\\"abc\\\"\"]"}
+  {:suite "host faults" :expr "(try (subs \"abc\" 5) (catch Throwable t [(.getName (class t)) (ex-message t)]))" :expected "[\"java.lang.StringIndexOutOfBoundsException\" \"Range [5, 3) out of bounds for length 3\"]"}
   ;; A read/compile diagnostic carries the reference's :clojure.error/* keys beside
   ;; jolt's own, so clojure.main/ex-triage reads its phase and position. The
   ;; reference wraps the cause in a CompilerException carrying them; jolt puts
