@@ -1,0 +1,68 @@
+;; jolt-emb Phase 1 rung: button debounce on GPIO0, LED toggle on GPIO2.
+;;
+;; QEMU's GPIO model has no input-injection seam (IN reads only loop back
+;; output-enabled pins), so the raw button comes from a scripted chatter
+;; pattern behind the raw-button seam — on silicon that seam is a GPIO IN
+;; read of an input-enabled pin with pull-up. The code under test is the
+;; debounce state machine: N consecutive differing samples commit a
+;; transition; bounces never do. The LED toggle goes through the real GPIO
+;; registers (W1TS/W1TC), and the IN readback proves the pin state.
+;;
+;; NB: the emb front end does not support user-fn calls as let* binding
+;; inits (the class-hint path resolves the compile ns against the host var
+;; table, which does not hold it) — so the state machine keeps every call
+;; in invoke position and recomputes the pure predicates instead.
+(ns button)
+
+(def led-mask 4)          ;; GPIO 2 — LED
+(def out-w1ts 0x3FF44008)
+(def out-w1tc 0x3FF4400C)
+(def en-reg   0x3FF44020)
+(def in-reg   0x3FF4403C)
+(def debounce-n 3)
+
+;; Raw button, as a function of the tick: pressed window 10..19 with two
+;; bounces (12, 15 read low), released window 20..29 with two bounces
+;; (22, 25 read high). With threshold 3 the commits land at tick 18
+;; (press) and tick 28 (release) — the bounces never reach the threshold.
+(defn raw-button [i]
+  (if (< 9 i)
+    (if (< i 20)
+      (if (= i 12) 0 (if (= i 15) 0 1))
+      (if (= i 22) 1 (if (= i 25) 1 0)))
+    0))
+
+;; Consecutive-differing-sample count at this tick.
+(defn deb-count [i stable cnt]
+  (if (not (= (raw-button i) stable)) (+ cnt 1) 0))
+
+;; Crossing the threshold: drive the LED through the real GPIO registers
+;; and print the commit with the IN readback as proof of the pin state.
+(defn step-print [commit? led i]
+  (if commit?
+    (do
+      (if (= led 0)
+        (mmio-write out-w1ts led-mask)
+        (mmio-write out-w1tc led-mask))
+      (println (str "commit " (if (= led 0) "press" "release") " @" i
+                    " led=" (if (= led 0) 1 0)
+                    " in=" (mmio-read in-reg))))
+    0))
+
+(do
+  (mmio-write en-reg led-mask)
+  (println (str "button: GPIO2 enabled, debounce=" debounce-n))
+  (println (loop* [i 0 stable 0 cnt 0 led 0 commits 0]
+             (if (< i 30)
+               (do
+                 (step-print (>= (deb-count i stable cnt) debounce-n) led i)
+                 (recur (+ i 1)
+                        (if (>= (deb-count i stable cnt) debounce-n) (raw-button i) stable)
+                        (if (>= (deb-count i stable cnt) debounce-n) 0 (deb-count i stable cnt))
+                        (if (>= (deb-count i stable cnt) debounce-n) (if (= led 0) 1 0) led)
+                        (+ commits (if (>= (deb-count i stable cnt) debounce-n) 1 0))))
+               (do
+                 (println (str "final: commits=" commits " led=" led
+                               " in=" (mmio-read in-reg)))
+                 commits))))
+  (println "button done"))
