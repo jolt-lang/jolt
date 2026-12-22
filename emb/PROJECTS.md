@@ -13,7 +13,7 @@ substitute behind a HAL seam, **missing** = needs a QEMU device model.
 | Project | QEMU machine | Peripherals needed | Model status | Gate status |
 |---|---|---|---|---|
 | Phase 0 — call0 platform gate | esp32 | UART0 (tx) | native | **PASS** (below) |
-| Phase 1 — blink / button / PWM fade | esp32 | GPIO, LEDC timer | native (GPIO modeled) | pending |
+| Phase 1 — blink / button / PWM fade | esp32 | GPIO, LEDC timer | native (GPIO modeled, **with the repo's offsets patch** — see below) | blink **PASS**; button **PASS** (debounce, HAL-mock seam); PWM pending |
 | Phase 2 — UART echo + REPL | esp32 | UART0 rx+tx | native | **PASS** (below) |
 | Phase 3 — web server / temp logger / DMA scope | esp32 | ETH (open_eth native), SPI flash, RTC | native — probe done (below) | pending |
 | Phase 4 — DHT11 / HC-SR04 / MAX7219 / camera / AI | esp32 | I²C sensors, GPIO timing | missing → HAL mock or QEMU device | pending |
@@ -67,9 +67,31 @@ Seam added for it:
 
 Gate: `bash tools/emb-verify-blink.sh` — 9 checks (windowed scan, blink
 pattern + strict alternation from IN readback, clean finish, 10s soak alive at
-timeout). Remaining Phase 1 variants: button debounce (QEMU has no input
-injection seam — HAL mock behind a `button-pressed?` seam, strategy 2, with
-the LED toggle still on the real GPIO model) and PWM fade (LEDC is native).
+timeout).
+
+### Button rung (PASS, on jolt-emb)
+
+`emb/demo/button.jolt` — debounce state machine over a scripted chatter
+pattern: pressed window 10..19 with bounces at 12/15, released window 20..29
+with bounces at 22/25; threshold 3 commits press @18 and release @28, the
+bounces never cross. The LED toggle rides the real GPIO registers (W1TS/W1TC)
+and the IN readback proves the pin state (4 while lit, 0 while dark). QEMU has
+no GPIO input-injection seam, so the raw button is a HAL mock behind the
+`raw-button` seam (strategy 2) — on silicon that seam is a GPIO IN read of an
+input-enabled pull-up pin.
+
+Front-end gap found on the way: the emb front end does not support user-fn
+calls as `let*` binding inits (the class-hint path resolves the compile ns
+against the host var table, which does not hold it) — the demo keeps every
+call in invoke position and recomputes the pure predicates instead.
+
+Gate: `bash tools/emb-verify-button.sh` — 10 checks (windowed scan, commit
+lines @18/@28, exactly-2-commits count, final state, clean finish, 10s soak).
+
+Remaining Phase 1 variant: PWM fade (LEDC is native — duty writes drive QEMU's
+`led_set_intensity` trace event, verified by probe: 512/1023 → "intensity:
+50%"; LEDC base 0x3FF59000 on esp32, HSTIMER0 CONF=0x140, HSCH0 CONF0=0x000 /
+DUTY=0x008).
 
 ## Phase 3 device-availability probe (2026-11-22, espressif/qemu @ 093b0c34)
 
