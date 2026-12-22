@@ -681,18 +681,18 @@
      (let ((v (make-vector (pvec-cnt kvs)))) (pvec-copy-into! v 0 kvs) v))
     ((let ((n (bt-known-count kvs))) (and n (bt-fill-flat kvs n (if keys-only? 2 1)))))
     (keys-only?
-     (let* ((xs (into-fold (lambda (acc x) (cons x acc)) '() kvs))
+     (let* ((xs (fold-gather (lambda (acc x) (cons x acc)) '() kvs))
             (n (length xs))
             (v (make-vector (fx+ n n) jolt-nil)))
        (let loop ((xs xs) (i (fx- n 1)))
          (if (null? xs) v (begin (vector-set! v (fx+ i i) (car xs)) (loop (cdr xs) (fx- i 1)))))))
-    (else (list->vector (reverse (into-fold (lambda (acc x) (cons x acc)) '() kvs))))))
+    (else (list->vector (reverse (fold-gather (lambda (acc x) (cons x acc)) '() kvs))))))
 ;; KVS's N elements in a fresh vector, element i at slot i*STRIDE and nil in the
 ;; slots between; #f when the fold does not find exactly N (a Counted deftype's
 ;; count is its own claim), and the caller folds onto a list instead
 (define (bt-fill-flat kvs n stride)
   (let* ((v (make-vector (fx* n stride) jolt-nil))
-         (i (into-fold (lambda (i x)
+         (i (fold-gather (lambda (i x)
                          (if (fx=? i n)
                              (make-jolt-reduced #f)
                              (begin (vector-set! v (fx* i stride) x) (fx+ i 1))))
@@ -774,11 +774,22 @@
       (into-xform-conj to xform from)
       (let ((n (bt-known-count from)))
         (if (and n (fx<=? n bt-into-conj-max) (fx=? (scoll-cnt to) 0))
-            (meta-carry-conj to (into-fold jolt-conj1 to from))
+            (let-values (((step finish) (into-conj-step to from)))
+              (finish (jolt-reduce step to from)))
+            ;; into is reduce's answer (seq.ss jolt-into), and the buffer stands
+            ;; in for the coll the JVM's conj would have built. conj! answers
+            ;; the transient it is handed, so the fold's answer is the buffer, or
+            ;; the buffer wrapped by a source that stops itself: either loads
+            ;; into the coll. A source driving its own reduce can answer
+            ;; anything else (an eduction's halt-when value), which comes back
+            ;; untouched.
             (let* ((step (sc-op to kw-op-conj-kvs))
                    (buf (jolt-transient-new (make-pvec (vector))))
-                   (res (into-fold (lambda (acc x) (jolt-invoke2 step acc x)) buf from)))
-              (meta-carry-conj to (sc-call to kw-op-assoc-all (jolt-persistent! res))))))))
+                   (load (lambda (b) (meta-carry-conj to (sc-call to kw-op-assoc-all (jolt-persistent! b)))))
+                   (res (jolt-reduce (lambda (acc x) (jolt-invoke2 step acc x)) buf from)))
+              (cond ((eq? res buf) (load buf))
+                    ((and (jolt-reduced? res) (eq? (jolt-reduced-val res) buf)) (make-jolt-reduced (load buf)))
+                    (else res)))))))
 
 ;; --- the in-order walk over the B+tree -------------------------------------------
 ;; The walk is Clojure's PersistentTreeMap$Seq, over leaves: a stack of frames

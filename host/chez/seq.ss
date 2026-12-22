@@ -2568,19 +2568,32 @@
                     (jreify-protos v))
               #t))
         (else #f)))
-;; Fold from's elements with f: a source that drives its own reduce (a deftype
-;; or reify declaring IReduce/IReduceInit) does so — the JVM routes into/vec
-;; through CollReduce's IReduceInit arm the same way — and anything else is
-;; seq'd. A conforming driver returns the unwrapped value; unwrap defensively,
-;; like 3-arity reduce.
-(define (into-fold f acc from)
-  (cond
-    ((and (jrec? from) (jrec-plain? from)) (reduce-list f acc (jrec-plain-entries from)))
-    ((iface-method from "reduce" 3)
-     => (lambda (m) (let ((r (jolt-invoke m from f acc)))
-                      (if (jolt-reduced? r) (jolt-reduced-val r) r))))
-    ((and jolt-reduce-iter-hook (jolt-reduce-iter-hook from)) => (lambda (it) (reduce-iterator f acc it)))
-    (else (reduce-seq f acc (jolt-seq from)))))
+;; into is reduce, as on the JVM: (reduce conj to from), or through a transient
+;; for an editable target. So its answer is reduce's, a Reduced included: a
+;; source driving its own reduce (IReduceInit) may hand one back, and an empty
+;; source hands back a Reduced `to`. The transient path's persistent! refuses a
+;; Reduced with the JVM's ClassCastException.
+;;
+;; A host-internal gather (a sorted bulk load) folds with an fn that never
+;; returns a Reduced, so it has no reduce answer to hand back: a source's own
+;; reduce that answers one anyway is unwrapped to the accumulator it holds.
+(define (fold-gather f acc from)
+  (let ((r (jolt-reduce f acc from)))
+    (if (jolt-reduced? r) (jolt-reduced-val r) r)))
+;; The conj an into folds with onto a non-editable TO, and the finish that
+;; completes the collection it built. The JVM's conj carries the accumulator's
+;; meta at every step and the fold answers as it ends. When TO has no meta
+;; nothing conj builds from it has any, so the raw conj is the same. When it
+;; has, the meta is carried once, onto the finished collection: that is the
+;; fold's answer for every source except one that drives its own reduce, which
+;; can answer something else (a Reduced it builds), so that one folds with
+;; conj's own carry. Into nil starts a list at the first conj.
+(define (into-conj-onto-nil acc x) (jolt-conj1 (if (jolt-nil? acc) jolt-empty-list acc) x))
+(define (into-conj-step to from)
+  (cond ((jolt-nil? to) (values into-conj-onto-nil values))
+        ((jolt-nil? (jolt-meta to)) (values jolt-conj1 values))
+        ((iface-method from "reduce" 3) (values jolt-conj2 values))
+        (else (values jolt-conj1 (lambda (c) (meta-carry-conj to c))))))
 (define (jolt-into to from)
   (cond
     ;; a plain vector taking a source that is all tail (<= 32 elements): copy
@@ -2617,20 +2630,15 @@
     ;; (PersistentQueue, sorted colls, seqs) folds through conj, like RT's
     ;; instanceof IEditableCollection split.
     ((or (pvec? to) (pmap? to) (pset? to))
-     (meta-carry to
-       (jolt-persistent! (into-fold (lambda (t x) (jolt-conj! t x)) (jolt-transient-new to) from))))
+     (meta-carry to (jolt-persistent! (jolt-reduce jolt-conj! (jolt-transient-new to) from))))
     ;; a sorted coll takes the whole source in one :conj call, which sorts and
     ;; bulk-loads it (host-table.ss "many entries at once") instead of walking
     ;; the tree once per element; the result is the same as conj after conj
     ((htable-sorted? to) (sorted-into to #f from))
-    ;; into nil is (reduce conj nil from): the first conj onto nil starts a
-    ;; list, and an empty source leaves nil, as on the JVM.
-    ((jolt-nil? to)
-     (into-fold (lambda (acc x) (jolt-conj1 (if (jolt-nil? acc) jolt-empty-list acc) x)) jolt-nil from))
-    ;; (reduce conj to from): the receiver's meta threads exactly where conj's does
-    (else
-     (meta-carry-conj to
-       (into-fold (lambda (acc x) (jolt-conj1 acc x)) to from)))))
+    ;; (reduce conj to from): into nil starts a list at the first conj and an
+    ;; empty source leaves nil, as on the JVM
+    (else (let-values (((step finish) (into-conj-step to from)))
+            (finish (jolt-reduce step to from))))))
 
 ;; zipmap: the reference builds through (transient {}) — a slot buffer of 8
 ;; entries, promoted to a hash map by the 9th distinct key whatever the key

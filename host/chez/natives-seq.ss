@@ -63,8 +63,10 @@
           (case-lambda
             (() (jolt-invoke rf))
             ((acc) (jolt-invoke1 rf acc))
+            ;; exhausted, as the JVM's: ensure-reduced, so a source that steps
+            ;; past a Reduced does not get it wrapped again
             ((acc x) (if (<= left 0)
-                         (make-jolt-reduced acc)
+                         (ensure-reduced acc)
                          (let ((r (jolt-invoke2 rf acc x)))
                            (set! left (- left 1))
                            (if (<= left 0) (ensure-reduced r) r))))))))))
@@ -199,17 +201,24 @@
 (define (into-xform to xform from)
   (if (htable-sorted? to) (sorted-into to xform from) (into-xform-conj to xform from)))
 (define (into-xform-conj to xform from)
-  ;; conj onto a nil accumulator starts a list, as (conj nil x) does — into nil
-  ;; is (reduce conj nil from) on the JVM, and an empty source leaves nil.
-  (let* ((conj-rf (lambda a (if (fx=? (length a) 1) (car a)   ; completion = identity
-                               (jolt-conj1 (if (jolt-nil? (car a)) jolt-empty-list (car a)) (cadr a)))))
-         (xrf (jolt-invoke xform conj-rf))
-         ;; into-fold, not reduce-seq: an IReduce(Init) source drives its own
-         ;; reduce here too (seq.ss).
-         (res (jolt-invoke xrf (into-fold xrf to from))))
-    ;; jolt-conj1 carries no meta; the JVM's into keeps to's (with-meta on the
-    ;; transient path, conj's own carry otherwise), as jolt-into does
-    (if (jolt-nil? to) res (meta-carry-conj to res))))
+  ;; The JVM's is (transduce xform rf to from) and answers as transduce does.
+  ;; Its rf for an editable target conj!s onto a transient and completes with
+  ;; persistent! and to's meta; for anything else it is conj, whose completion
+  ;; is identity. The meta goes on in the COMPLETION, so a value that skips it
+  ;; (halt-when's) comes back untouched. Here an editable target conjs
+  ;; persistently: its completion takes to's meta onto the coll it built, and
+  ;; hands anything else (a Reduced, a value a self-reducing source answered)
+  ;; to persistent!, which refuses it as the JVM's does. Anything else folds
+  ;; with into's conj (seq.ss into-conj-step) and finishes in the completion.
+  (let*-values (((editable?) (or (pvec? to) (pmap? to) (pset? to)))
+                ((step finish)
+                 (if editable?
+                     (values jolt-conj1
+                             (lambda (c) (if (or (pvec? c) (pmap? c) (pset? c)) (meta-carry-conj to c) (jolt-persistent! c))))
+                     (into-conj-step to from)))
+                ((conj-rf) (case-lambda ((c) (finish c)) ((c x) (step c x)))))
+    (let ((xrf (jolt-invoke xform conj-rf)))
+      (jolt-invoke xrf (jolt-reduce xrf to from)))))
 
 ;; A native vector (including an RRB slice tagged as a SubVector) has its
 ;; own logical count and leaves. Only the predicate and mapper call out.
