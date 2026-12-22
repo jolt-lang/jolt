@@ -21,6 +21,9 @@
 #               on the real GPIO model (Phase 1, 10 checks)
 #             * pwm.jolt fades LEDC channel 0 — the duty writes drive QEMU's
 #               LED model, traced as intensity percentages (Phase 1, 9 checks)
+#             * templog.jolt logs a mock sensor with real TIMG0 timer0
+#               timestamps — strictly increasing, latched via T0UPDATE
+#               (Phase 3, 10 checks)
 #
 # Pinned provenance: xtensa-esp-elf crosstool-NG esp-16.2.0_20261109 (GCC
 # 16.2.0), GCC 16.2.0 soft-fp sources (matching the toolchain's GCC), picolibc
@@ -44,6 +47,7 @@ on:
       - 'tools/emb-verify-blink.sh'
       - 'tools/emb-verify-button.sh'
       - 'tools/emb-verify-pwm.sh'
+      - 'tools/emb-verify-templog.sh'
       - '.github/workflows/jolt-emb.yml'
   workflow_dispatch: {}
 
@@ -88,7 +92,7 @@ jobs:
       - name: Shell syntax
         run: bash -n bin/jolt-emb tools/emb-verify-esp32.sh tools/emb-verify-arm.sh \
              tools/emb-verify-repl.sh tools/emb-verify-blink.sh tools/emb-verify-button.sh \
-             tools/emb-verify-pwm.sh
+             tools/emb-verify-pwm.sh tools/emb-verify-templog.sh
 
   host:
     name: host build + run
@@ -394,3 +398,9 @@ jobs:
       # led_set_intensity trace prints the percentage (9 checks).
       - name: PWM fade under QEMU (Phase 1)
         run: bash tools/emb-verify-pwm.sh
+
+      # Phase 3: the temp logger — mock I2C sensor (HAL seam) + real TIMG0
+      # timer0 timestamps (T0UPDATE latches the 1MHz counter, as on silicon).
+      # 10 checks incl. monotonic-timestamp assertion.
+      - name: Temp logger under QEMU (Phase 3)
+        run: bash tools/emb-verify-templog.sh
