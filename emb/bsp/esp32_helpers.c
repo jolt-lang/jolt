@@ -8,6 +8,7 @@
    bin/jolt-emb build_softfp + emb/bsp/sfp-machine.h), because hand-writing
    IEEE arithmetic is error-prone. */
 #include <stdint.h>
+#include <stddef.h>
 
 uint64_t __udivdi3(uint64_t n, uint64_t d) {
   uint64_t q = 0, rem = 0;
@@ -78,5 +79,40 @@ uint64_t __lshrdi3(uint64_t a, int n) {
   else             { rhi = 0; rlo = hi >> (n - 32); }
   je_u64w ru; ru.w[0] = rlo; ru.w[1] = rhi;
   return ru.u;
+}
+
+/* ---- portable C string routines ----
+   The xtensa picolibc strlen/memcpy asm uses word-at-a-time loops and the
+   XCHAL_HAVE_LOOPS path; under QEMU's esp32 model strlen miscounts (returns 3
+   for "hello world"), which silently truncated every rendered string. Plain C
+   versions are slower than the asm but correct everywhere; the linker prefers
+   these strong definitions over libc.a's. */
+size_t strlen(const char *s) {
+  const char *p = s;
+  while (*p) p++;
+  return (size_t)(p - s);
+}
+void *memcpy(void *dst, const void *src, size_t n) {
+  unsigned char *d = (unsigned char *)dst;
+  const unsigned char *s = (const unsigned char *)src;
+  while (n--) *d++ = *s++;
+  return dst;
+}
+void *memmove(void *dst, const void *src, size_t n) {
+  unsigned char *d = (unsigned char *)dst;
+  const unsigned char *s = (const unsigned char *)src;
+  if (d == s || n == 0) return dst;
+  if (d < s) { while (n--) *d++ = *s++; }
+  else { d += n; s += n; while (n--) *--d = *--s; }
+  return dst;
+}
+int memcmp(const void *a, const void *b, size_t n) {
+  const unsigned char *x = (const unsigned char *)a, *y = (const unsigned char *)b;
+  while (n--) { if (*x != *y) return (int)*x - (int)*y; x++; y++; }
+  return 0;
+}
+int strcmp(const char *a, const char *b) {
+  while (*a && *a == *b) { a++; b++; }
+  return (int)(unsigned char)*a - (int)(unsigned char)*b;
 }
 

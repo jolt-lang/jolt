@@ -15,8 +15,9 @@
 #define JE_UART_BASE 0x3ff40000UL
 #endif
 
-#define JE_UART_FIFO    0x00   /* write a char to transmit */
-#define JE_UART_STATUS  0x1C   /* TXFIFO_CNT in bits 16..23 */
+#define JE_UART_FIFO    0x00   /* write a char to transmit; read to pop RX */
+#define JE_UART_STATUS  0x1C   /* RXFIFO_CNT bits 0..7, TXFIFO_CNT bits 16..23 */
+#define JE_UART_RXFIFO_CNT_SHIFT 0
 #define JE_UART_TXFIFO_CNT_SHIFT 16
 
 static inline void je_mmio_write(uintptr_t addr, uint32_t v) {
@@ -40,4 +41,20 @@ void je_out_putc(int c) {
     /* spin */
   }
   je_mmio_write(base + JE_UART_FIFO, (uint32_t)c);
+}
+
+/* UART0 RX (Phase 2): read STATUS.RXFIFO_CNT (bits 0..7 in Espressif's QEMU
+   model); when > 0, pop one char from the FIFO. block=true polls until a char
+   arrives (never returns -1 on the esp32); block=false returns -1 when the
+   FIFO is empty. Offsets per QEMU's hw/char/esp32_uart.c — re-verify against
+   ESP-IDF's uart_types.h before trusting them on silicon. */
+int je_in_getc(bool block) {
+  uintptr_t base = JE_UART_BASE;
+  for (;;) {
+    uint32_t st = je_mmio_read(base + JE_UART_STATUS);
+    if (((st >> JE_UART_RXFIFO_CNT_SHIFT) & 0xff) > 0)
+      return (int)(je_mmio_read(base + JE_UART_FIFO) & 0xff);
+    if (!block) return -1;
+    /* else poll */
+  }
 }

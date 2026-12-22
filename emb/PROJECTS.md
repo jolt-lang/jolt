@@ -14,7 +14,7 @@ substitute behind a HAL seam, **missing** = needs a QEMU device model.
 |---|---|---|---|---|
 | Phase 0 — call0 platform gate | esp32 | UART0 (tx) | native | **PASS** (below) |
 | Phase 1 — blink / button / PWM fade | esp32 | GPIO, LEDC timer | native (GPIO modeled) | pending |
-| Phase 2 — UART echo + REPL | esp32 | UART0 rx+tx | native | in progress |
+| Phase 2 — UART echo + REPL | esp32 | UART0 rx+tx | native | **PASS** (below) |
 | Phase 3 — web server / temp logger / DMA scope | esp32 | ETH (partial), SPI flash, RTC | partial — probe first | pending |
 | Phase 4 — DHT11 / HC-SR04 / MAX7219 / camera / AI | esp32 | I²C sensors, GPIO timing | missing → HAL mock or QEMU device | pending |
 | Phase 5 — logic analyzer / balancing car | esp32 | DMA, timers, mock IMU | partial + host harness | pending |
