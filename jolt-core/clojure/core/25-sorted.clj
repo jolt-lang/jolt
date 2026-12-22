@@ -136,7 +136,9 @@
 (defn- sm-conj-many [sm xs]
   (if (small? xs batch-min)
     (reduce sm-conj-1 sm xs)
-    (assoc-all sm (persistent! (reduce conj-kvs (transient []) xs)) false)))
+    ;; vec first: a lazy xs runs user code as it realizes, which must not
+    ;; happen while the transient buffer is open (seq.ss into-acc)
+    (assoc-all sm (persistent! (reduce conj-kvs (transient []) (vec xs))) false)))
 
 ;; --- sorted-set ops (elements stored as keys, nil value) --------------------
 (defn- ss-get [ss x not-found]

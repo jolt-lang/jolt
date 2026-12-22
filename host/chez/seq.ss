@@ -2637,9 +2637,24 @@
 ;; through a transient, after the fold, when no user code is left to run.
 (define-record-type into-acc (fields items) (nongenerative jolt-into-acc-v1))
 (define into-acc-empty (make-into-acc '()))
-(define (into-acc-conj acc x) (make-into-acc (cons x (into-acc-items acc))))
-;; The elements as a fresh vector, oldest first: what vec builds from a seq.
-(define (into-acc->pvec acc) (make-pvec (list->vector (reverse (into-acc-items acc)))))
+;; An accumulator that is not one of these reached the step only through a
+;; source's own reduce handing in something else: the JVM's conj! would refuse
+;; it as no transient.
+(define (into-acc-conj acc x)
+  (if (into-acc? acc)
+      (make-into-acc (cons x (into-acc-items acc)))
+      (jolt-cast-throw acc "clojure.lang.ITransientCollection")))
+;; A list, newest first, as a fresh vector oldest first, filled from the back
+;; with no reversed copy: what vec builds from a seq. The vector is made after
+;; the fold, so a resumed fold builds its own.
+(define (newest-first->pvec xs)
+  (let* ((n (length xs)) (v (make-vector n)))
+    (let loop ((xs xs) (i (fx- n 1)))
+      (when (pair? xs)
+        (vector-set! v i (car xs))
+        (loop (cdr xs) (fx- i 1))))
+    (make-pvec v)))
+(define (into-acc->pvec acc) (newest-first->pvec (into-acc-items acc)))
 ;; An empty vector target is that vector with to's meta; any other goes
 ;; through a transient.
 (define (into-acc-build to acc)
@@ -2654,6 +2669,51 @@
 ;; accumulator (a Reduced it builds), and persistent! refuses that with the
 ;; JVM's ClassCastException.
 (define (into-acc-finish to c) (if (into-acc? c) (into-acc-build to c) (jolt-persistent! c)))
+;; A fold that runs user code, onto into-acc with STEP, in place of the JVM's
+;; (persistent! (reduce step (transient ...) from)). BUILD takes the elements
+;; oldest first, as a Scheme list, and makes the result once no user code is
+;; left to run. A fold that answers anything else (a Reduced, or what a source's
+;; own reduce answers instead) goes to persistent!, as the JVM's does, which
+;; refuses all but a transient with its ClassCastException.
+(define (into-acc-gather step from build)
+  (let ((r (jolt-reduce step into-acc-empty from)))
+    (if (into-acc? r) (build (reverse (into-acc-items r))) (jolt-persistent! r))))
+;; A seq runs user code only as it realizes (a lazy cell's thunk, the next
+;; chunk), never in an element already realized, and a realized chunk does not
+;; change. So a seq is gathered as its runs: each chunk (or the vector a vector
+;; seq walks) as one seq-run, V from index I to its end, and any other cell's
+;; element as itself, newest first. That costs a cons a chunk where into-acc's
+;; costs two allocations an element, and the runs are replayed after, when no
+;; user code is left to run. Resuming a continuation captured in a thunk carries
+;; on with the list as it was then.
+(define-record-type seq-run (fields v i) (nongenerative jolt-seq-run-v1))
+(define (seq-gather-runs s)
+  (let loop ((s s) (acc '()))
+    (cond ((jolt-nil? s) acc)
+          ((and (cseq? s) (cseq-cvec s))
+           (let ((acc (cons (make-seq-run (cseq-cvec s) (cseq-ci s)) acc)) (cr (cseq-crest s)))
+             (if cr (loop (jolt-seq cr) acc) acc)))
+          (else (loop (seq-step s) (cons (seq-first s) acc))))))
+;; Fold F over RUNS, oldest first: elements, and seq-runs a chunk at a time.
+;; F is a conj that never answers a Reduced.
+(define (runs-reduce f acc runs)
+  (let loop ((rs runs) (acc acc))
+    (if (null? rs)
+        acc
+        (let ((r (car rs)))
+          (loop (cdr rs)
+                (cond ((not (seq-run? r)) (f acc r))
+                      ((fx=? (seq-run-i r) 0) (jolt-reduce f acc (seq-run-v r)))
+                      (else (vec-reduce f acc (seq-run-v r) (seq-run-i r)))))))))
+(define (seq-source? x) (or (cseq? x) (jolt-lazyseq? x) (lazy-src? x)))
+;; Gather FROM for a build after the fold, and call BUILD with what it holds,
+;; oldest first, as a runs list: a seq's runs, or for anything else (a source
+;; driving its own reduce) its elements through into-acc-gather, whose rule for
+;; a fold that answers something else this keeps.
+(define (into-gather from build)
+  (if (seq-source? from)
+      (build (reverse (seq-gather-runs (jolt-seq from))))
+      (into-acc-gather into-acc-conj from build)))
 ;; A source whose fold runs no code but the conj!: a realized collection held
 ;; in place, or a seq over one -- a vector's (a cseqv with no chunk rest after
 ;; it) or one that knows its count (a cseqn: a list, an array's, a string's,
@@ -2699,11 +2759,13 @@
     ;; only an editable collection is built through a transient; anything else
     ;; (PersistentQueue, sorted colls, seqs) folds through conj, like RT's
     ;; instanceof IEditableCollection split. A source that can run user code
-    ;; mid-fold folds onto into-acc's immutable list first.
+    ;; mid-fold is gathered first (into-gather).
     ((or (pvec? to) (pmap? to) (pset? to))
      (if (into-inert-source? from)
          (meta-carry to (jolt-persistent! (jolt-reduce jolt-conj! (jolt-transient-new to) from)))
-         (into-acc-finish to (jolt-reduce into-acc-conj into-acc-empty from))))
+         (into-gather from
+           (lambda (runs)
+             (meta-carry to (jolt-persistent! (runs-reduce jolt-conj! (jolt-transient-new to) runs)))))))
     ;; a sorted coll takes the whole source in one :conj call, which sorts and
     ;; bulk-loads it (host-table.ss "many entries at once") instead of walking
     ;; the tree once per element; the result is the same as conj after conj

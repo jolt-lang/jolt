@@ -219,6 +219,59 @@
     (let ((xrf (jolt-invoke xform conj-rf)))
       (jolt-invoke xrf (jolt-reduce xrf (if editable? into-acc-empty to) from)))))
 
+;; clojure.core's transient folds that call a user fn per element: mapv's
+;; one-collection arity and group-by's key pass. The fn can capture a
+;; continuation, so they gather onto into-acc's immutable list (seq.ss) and
+;; build the result after the fold, as into does: a resumed fold sees the
+;; output as it was. mapv answers the vector; the JVM's fold answers
+;; persistent! of the transient it conj!ed into.
+(define (into-acc-map-step f)
+  (if (procedure? f)
+      (lambda (acc x) (into-acc-conj acc (jolt-site-kept (f x))))
+      (lambda (acc x) (into-acc-conj acc (jolt-invoke1 f x)))))
+;; Only a user type's own reduce sees the accumulator, and can hand back
+;; something else; any other source folds onto a bare list, which saves
+;; into-acc's allocation per element (transient-test.ss pins mapv's bytes).
+(define (jolt-mapv1 f coll)
+  (if (or (jrec? coll) (jreify? coll))
+      (let ((r (jolt-reduce (into-acc-map-step f) into-acc-empty coll)))
+        (if (into-acc? r) (into-acc->pvec r) (jolt-persistent! r)))
+      (newest-first->pvec
+       (jolt-reduce (if (procedure? f)
+                        (lambda (acc x) (cons (jolt-site-kept (f x)) acc))
+                        (lambda (acc x) (cons (jolt-invoke1 f x) acc)))
+                    '() coll))))
+(def-var! "jolt.host" "mapv1" jolt-mapv1)
+;; group-by: the fold gathers each element with its key, (f x) . x, and the
+;; map is built after, from what was gathered, running no user code but the
+;; keys' own hash and equality. A key's first element is a persistent [x]; a
+;; second turns it into a group-bucket, the elements newest first, frozen into
+;; a vector at the end. A key not equal to itself (##NaN) misses on every
+;; lookup, so each occurrence gets its own [x] entry, as on the JVM, and the
+;; freeze misses it too.
+(define-record-type group-bucket (fields (mutable items)) (nongenerative jolt-group-bucket-v1))
+(define group-miss (list 'group-miss))
+(define (jolt-group-by f coll)
+  (into-acc-gather
+   (lambda (acc x) (into-acc-conj acc (cons (jolt-invoke1 f x) x)))
+   coll
+   (lambda (pairs)
+     (let ((t (jolt-transient-new empty-pmap)))
+       (let loop ((ps pairs) (ks '()))
+         (if (pair? ps)
+             (let* ((k (caar ps)) (x (cdar ps)) (b (jolt-get t k group-miss)))
+               (cond ((eq? b group-miss) (tmap-put! t k (make-pvec (vector x))) (loop (cdr ps) (cons k ks)))
+                     ((group-bucket? b) (group-bucket-items-set! b (cons x (group-bucket-items b))) (loop (cdr ps) ks))
+                     (else (tmap-put! t k (make-group-bucket (list x (pvec-nth-in-range b 0))))
+                           (loop (cdr ps) ks))))
+             (for-each (lambda (k)
+                         (let ((b (jolt-get t k group-miss)))
+                           (when (group-bucket? b)
+                             (tmap-put! t k (make-pvec (list->vector (reverse (group-bucket-items b))))))))
+                       ks)))
+       (jolt-persistent! t)))))
+(def-var! "jolt.host" "group-by" jolt-group-by)
+
 ;; A native vector (including an RRB slice tagged as a SubVector) has its
 ;; own logical count and leaves. Only the predicate and mapper call out.
 ;; Either callback can capture a continuation, so the output so far must stay

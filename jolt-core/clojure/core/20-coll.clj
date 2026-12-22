@@ -101,34 +101,17 @@
 (defn frequencies [coll]
   (jolt.host/frequencies coll))
 
-;; Buckets are transient vectors, not persistent ones: the JVM form rebuilds the
-;; bucket's persistent vector per element (conj (get ret k []) x), an O(log n)
-;; trie path-rebuild + alloc per element — so a coarse grouping (few large
-;; buckets) is bound on that conj, not the map build. Push onto a per-bucket
-;; native array (O(1)) instead, then bulk-build the persistent map ONCE.
-;; Distinct keys are recorded in a side vector so the buckets can be frozen in
-;; place (no second map rebuild). A bucket's FIRST element is stored as a cheap
-;; persistent [x]; only the second element promotes it to a transient — so an
-;; all-singletons grouping pays no transient alloc, while any bucket that
-;; actually grows rides the O(1) push. A key not equal to itself (##NaN) misses
-;; on every lookup, so each occurrence gets its own [x] entry, as on the JVM;
-;; the freeze pass misses on it too (nil), and its bucket is already persistent.
+;; Native (natives-seq.ss jolt-group-by). The JVM form rebuilds the bucket's
+;; persistent vector per element (conj (get ret k []) x), an O(log n) trie
+;; path-rebuild per element, so a coarse grouping is bound on that conj. The
+;; host gathers (f x) . x per element onto an immutable list first, since f or
+;; a lazy source can capture a continuation and a resumed fold must not meet a
+;; half-built or frozen transient, then builds the map once: a key's first
+;; element is a persistent [x], later ones a list frozen into a vector at the
+;; end. A key not equal to itself (##NaN) gets its own [x] entry per occurrence,
+;; as on the JVM.
 (defn group-by [f coll]
-  (let [tm (transient {})
-        ks (reduce (fn [ks x]
-                     (let [k (f x)
-                           b (get tm k)]
-                       (if (nil? b)
-                         (do (assoc! tm k [x]) (conj! ks k))
-                         (if (vector? b)
-                           (do (assoc! tm k (conj! (transient b) x)) ks)
-                           (do (conj! b x) ks)))))
-                   (transient []) coll)]
-    (reduce (fn [_ k]
-              (let [b (get tm k)]
-                (if (or (nil? b) (vector? b)) nil (assoc! tm k (persistent! b)))))
-            nil (persistent! ks))
-    (persistent! tm)))
+  (jolt.host/group-by f coll))
 
 (defn not-empty [coll]
   (when (seq coll) coll))

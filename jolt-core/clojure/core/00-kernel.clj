@@ -67,8 +67,12 @@
 ;; 0.7 KB against 1.6 µs / 6.2 KB over 32 elements, and 535 µs / 0.9 MB against
 ;; 1317 µs / 4.6 MB over 26k — the lazy map's cells and the seq->list copy are
 ;; what the old body paid for. The transient gate pins the per-element bytes.
+;; The fold is now jolt.host/mapv1 (natives-seq.ss): f can capture a
+;; continuation, so the results go onto an immutable list and the vector is
+;; built once after, which a resumed fold sees as it was; a transient there
+;; would be conj!ed by both passes, or after persistent!.
 (defn mapv
-  ([f coll] (persistent! (reduce (fn [v o] (conj! v (f o))) (transient []) coll)))
+  ([f coll] (jolt.host/mapv1 f coll))
   ([f c1 c2] (into [] (map f c1 c2)))
   ([f c1 c2 c3] (into [] (map f c1 c2 c3)))
   ([f c1 c2 c3 & colls] (into [] (apply map f c1 c2 c3 colls))))
@@ -82,7 +86,8 @@
   ([m k f x y z] (assoc m k (f (get m k) x y z)))
   ([m k f x y z & more] (assoc m k (apply f (get m k) x y z more))))
 
-;; set: build through a transient, like clojure.core. The compiler uses it off
+;; set: build as into does (a transient for a realized source, an immutable
+;; gather first for one that can run user code mid-fold: seq.ss jolt-into). The compiler uses it off
 ;; the emit path (backend bare-native-names, type inference), so unlike boolean it
 ;; can live here — compiling this tier never calls set, and by the time those
 ;; callers run the tier is bound.
@@ -96,4 +101,4 @@
   (cond
     (nil? coll) #{}
     (set? coll) (with-meta coll nil)
-    :else (persistent! (reduce conj! (transient #{}) coll))))
+    :else (into #{} coll)))

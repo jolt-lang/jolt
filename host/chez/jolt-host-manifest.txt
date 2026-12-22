@@ -172,6 +172,7 @@ gc-old-growth-bytes
 gc-real-nanos
 gc-trip-bytes
 getenv
+group-by
 guarded-inline?
 host-class-name?
 host-intern!
@@ -228,6 +229,7 @@ make-sorted
 make-thread-local
 map-entry
 map-for-each
+mapv1
 mark-loaded!
 mark-spliced!
 maximum-memory-bytes

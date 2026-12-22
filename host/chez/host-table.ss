@@ -780,10 +780,13 @@
           ((into-inert-source? from)
            (sorted-into-batch to (lambda (f buf) (jolt-reduce f buf from))))
           ;; A source that can run user code mid-fold (a lazy seq's fn, its own
-          ;; reduce) is gathered first onto into-acc's immutable list (seq.ss),
-          ;; which a resumed continuation sees as it was; the batch then folds
-          ;; the gathered list, which runs none. Its answer is reduce's, as the
-          ;; buffer's is.
+          ;; reduce) is gathered first, a seq as its runs and anything else onto
+          ;; into-acc's list (seq.ss), which a resumed continuation sees as it
+          ;; was; the batch then folds what was gathered, which runs no user
+          ;; code. Its answer is reduce's, as the buffer's is.
+          ((seq-source? from)
+           (let ((runs (reverse (seq-gather-runs (jolt-seq from)))))
+             (sorted-into-batch to (lambda (f buf) (runs-reduce f buf runs)))))
           (else
            (let* ((r (jolt-reduce into-acc-conj into-acc-empty from))
                   (gathered (lambda (acc)

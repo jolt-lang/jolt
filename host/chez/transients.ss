@@ -636,6 +636,21 @@
                 (freq-leaf! t leaf off (fx+ off run))
                 (outer (fx+ i run)))))))))
 
+;; A source whose walk runs user code (a lazy seq's fn, its own reduce) can
+;; capture a continuation there, so it is gathered first onto into-acc's
+;; immutable list (seq.ss) and counted after, as into builds, into a transient
+;; of the build's own: one made before the fold would be the same object to a
+;; resumed fold, after persistent! closed it.
+(define (frequencies-gathered coll)
+  (into-gather coll
+    (lambda (runs)
+      (let ((t (jolt-transient-new empty-pmap)))
+        (for-each (lambda (r)
+                    (if (seq-run? r)
+                        (freq-pvec! t (seq-run-v r) (seq-run-i r) (pvec-cnt (seq-run-v r)))
+                        (tmap-freq-inc! t r)))
+                  runs)
+        (jolt-persistent! t)))))
 (define (jolt-frequencies coll)
   (if (jolt-nil? coll)
       (fresh-empty-pmap)
@@ -657,22 +672,11 @@
                (tmap-freq-inc! t (car xs))
                (loop (cdr xs))))
            (jolt-persistent! t))
-          ;; a source that drives its own reduce, by IReduceInit or by its
-          ;; own CollReduce impl (seq.ss user-coll-reduce), as reduce does
+          ;; a source that drives its own reduce, by IReduceInit or by its own
+          ;; CollReduce impl (seq.ss user-coll-reduce), as reduce does: that
+          ;; reduce is user code, so its elements are gathered first
           ((or (iface-method coll "reduce" 3) (user-coll-reduce coll))
-           => (lambda (m)
-                (let ((res (jolt-invoke m coll
-                             (lambda (acc x)
-                               (if (eq? acc t)
-                                   (begin
-                                     (unless (jolt-transient-active t)
-                                       (jolt-throw (jolt-host-throwable "java.lang.IllegalAccessError"
-                                                     "assoc!: transient used after persistent!")))
-                                     (tmap-freq-inc! t x)
-                                     t)
-                                   (jolt-assoc! acc x (jolt-n-inc (jolt-get acc x 0)))))
-                             t)))
-                  (jolt-persistent! res))))
+           (frequencies-gathered coll))
           ((and jolt-reduce-iter-hook (jolt-reduce-iter-hook coll))
            => (lambda (step)
                 (let loop ()
@@ -688,6 +692,8 @@
                     (tmap-freq-inc! t (car xs))
                     (loop (cdr xs))))
                 (jolt-persistent! t)))
+          ;; a realized seq walks in place; any other (a lazy one) is gathered
+          ((not (into-inert-source? coll)) (frequencies-gathered coll))
           (else
            (let loop ((s (jolt-seq coll)))
              (cond
