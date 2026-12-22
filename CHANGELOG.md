@@ -298,6 +298,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   never a partition's count, as on the JVM.
 - `vswap!` refuses a value that is no volatile, `(unchecked-char \a)` is `\a`,
   and `(unchecked-float nil)` names the method the JVM does.
+- An exception caught under many open `try`s, `finally`s or forcing delays no
+  longer costs time in proportion to how many are open. A catch leaves only the
+  frames between the throw and itself, so a rethrow through 16,000 nested `try`s
+  takes under 20 ms where it took over 300 ms, and a delay that derefs itself
+  reaches its `StackOverflowError` far sooner (#2408).
 
 ## [0.8.35] - 2026-12-16
 
