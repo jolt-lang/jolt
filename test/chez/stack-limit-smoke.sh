@@ -12,7 +12,7 @@ T=test/stack_limit_test.clj
 CAP=120
 pass=0; fail=0
 
-# run MODE [VAR=VALUE...] -> out, rc (142 = killed at CAP seconds)
+# run MODE [VAR=VALUE...] -> out, rc (142 = killed at CAP seconds). J is the jolt.
 run() {
   mode="$1"; shift
   out=$(env JOLT_NO_USER_DEPS=1 "$@" perl -e 'alarm shift; exec @ARGV' "$CAP" "$J" run "$T" "$mode" < /dev/null 2>&1)
@@ -33,6 +33,14 @@ expect() {
 expect "runaway under 64m" '^runaway ok$' runaway JOLT_STACK_LIMIT=64m JOLT_MAX_HEAP=384m
 printf '%s\n' "$out" | grep '^elapsed-ms' | sed 's/^/stacklimit: runaway x12 under 64m: /'
 
+# 1b. Runaways through a try, a finally, a binding, a lazy seq and a delay end at
+#     the default stack limit, not at the heap ceiling.
+expect "every shape under the default" '^shapes ok$' shapes JOLT_MAX_HEAP=1g
+printf '%s\n' "$out" | grep '^shape ' | sed 's/^/stacklimit: /'
+
+# 1c. The heap ceiling's own Error gives its memory back once caught.
+expect "a caught OutOfMemoryError" '^oom ok$' oom JOLT_MAX_HEAP=256m JOLT_STACK_LIMIT=off
+
 # 2. Legitimate depth under the default.
 expect "1M frames under the default" '^1000000$' deep
 
@@ -41,7 +49,7 @@ expect "1M frames under the default" '^1000000$' deep
 for v in -1 0 off OFF none; do
   expect "$v reads back as no limit" '^nil$' limit JOLT_STACK_LIMIT=$v
 done
-expect "-1: 10M frames complete" '^10000000$' bounded JOLT_STACK_LIMIT=-1
+expect "-1: 10M frames complete" '^10000000$' bounded JOLT_STACK_LIMIT=-1 JOLT_MAX_HEAP=1g
 expect "16m: 10M frames overflow" '^:stack-overflow$' bounded JOLT_STACK_LIMIT=16m
 
 # 4. Spellings: k/m/g in either case, plain bytes.
@@ -56,35 +64,21 @@ for v in abc -2 1.5g 12x offf; do
   if [ "$rc" != 0 ] && printf '%s' "$out" | grep -q "JOLT_STACK_LIMIT=$v is not valid"; then ok; else bad "invalid $v refused"; fi
 done
 
-# 6. The default is 80% of the heap ceiling in force; with no ceiling, of the
-#    memory limit: RLIMIT_AS (Linux `ulimit -v`; macOS refuses to set it), else
-#    RLIMIT_DATA, else physical RAM.
-run limits
-max=$(printf '%s\n' "$out" | head -1 | sed 's/^\[[0-9]* \([0-9]*\)\]$/\1/')
-lim=$(printf '%s\n' "$out" | head -1 | sed 's/^\[\([0-9]*\) .*/\1/')
-if [ "$rc" = 0 ] && [ -n "$max" ] && [ "$max" != 9223372036854775807 ] && [ "$lim" = "$((max * 4 / 5))" ]; then ok; else bad "default is 80% of the default heap ceiling"; fi
-expect "JOLT_MAX_HEAP=1g -> 80% of 1g" '^\[858993459 1073741824\]$' limits JOLT_MAX_HEAP=1g
-run limit JOLT_MAX_HEAP=off
-def=$(printf '%s\n' "$out" | head -1)
-case "$(uname -s)" in
-  Darwin) phys=$(sysctl -n hw.memsize) ;;
-  # Termux has no getconf; MemTotal is the same sysinfo total, in KiB.
-  *) if command -v getconf >/dev/null 2>&1; then
-       phys=$(( $(getconf _PHYS_PAGES) * $(getconf PAGE_SIZE) ))
-     else
-       phys=$(( $(sed -n 's/^MemTotal: *\([0-9]*\) kB$/\1/p' /proc/meminfo) * 1024 ))
-     fi ;;
-esac
-if [ "$(ulimit -v)" != unlimited ] || [ "$(ulimit -d)" != unlimited ]; then
-  echo "stacklimit: physical-RAM default skipped (this shell has a memory rlimit)"
-elif [ "$rc" = 0 ] && [ "$def" = "$((phys * 4 / 5))" ]; then ok; else bad "JOLT_MAX_HEAP=off: default is 80% of physical RAM ($phys)"; fi
-expect "an explicit limit ignores the ceiling" '^\[67108864 1073741824\]$' limits JOLT_MAX_HEAP=1g JOLT_STACK_LIMIT=64m
-if [ "$(uname -s)" = Linux ] && (ulimit -v 16777216) 2>/dev/null; then
-  out=$(ulimit -v 16777216; env JOLT_NO_USER_DEPS=1 JOLT_MAX_HEAP=off "$J" run "$T" limit 2>&1); rc=$?
-  if [ "$rc" = 0 ] && [ "$(printf '%s\n' "$out" | head -1)" = "$((16777216 * 1024 * 4 / 5))" ]; then ok; else bad "JOLT_MAX_HEAP=off under ulimit -v 16G: 80% of RLIMIT_AS"; fi
-else
-  echo "stacklimit: RLIMIT_AS case skipped (cannot set ulimit -v here; the precedence is pinned in stack-limit-test.ss)"
-fi
+# 6. The default is 64MB whatever the machine and with no heap ceiling, or 80% of
+#    the ceiling where that is less. The fallbacks under it (rlimits, RAM) are
+#    pinned in stack-limit-test.ss.
+CAPB=67108864
+expect "JOLT_MAX_HEAP=1g -> 64MB" "^\\[$CAPB 1073741824\\]\$" limits JOLT_MAX_HEAP=1g
+expect "JOLT_MAX_HEAP=off -> 64MB" "^$CAPB\$" limit JOLT_MAX_HEAP=off
+expect "JOLT_MAX_HEAP=64m -> 80% of it" '^\[53687091 67108864\]$' limits JOLT_MAX_HEAP=64m
+expect "an explicit limit ignores the ceiling" '^\[134217728 1073741824\]$' limits JOLT_MAX_HEAP=1g JOLT_STACK_LIMIT=128m
+
+# 7. Source mode has the ceiling and the limit too. It installed no collector
+#    policy, so JOLT_MAX_HEAP was ignored and a runaway grew until the kernel
+#    killed it (#2408).
+J=bin/jolt
+expect "source mode: the ceiling and the limit" "^\\[$CAPB 536870912\\]\$" limits JOLT_NO_DEVCACHE=1 JOLT_MAX_HEAP=512m
+expect "source mode: out of heap" '^oom ok$' oom JOLT_NO_DEVCACHE=1 JOLT_MAX_HEAP=512m JOLT_STACK_LIMIT=off
 
 echo "stacklimit: $pass passed, $fail failed"
 [ "$fail" = 0 ]

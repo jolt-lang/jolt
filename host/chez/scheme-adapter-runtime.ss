@@ -2127,14 +2127,29 @@
            #t))))
 
 ;; (sa-current-stack-bytes) -> exact integer | #f
-;; How much stack the calling thread holds: the frames of every segment below
-;; the one it is running on. Chez starts a thread on a 64KB segment and, when a
+;; How much stack the calling thread holds: every segment below the one it is
+;; running on. Chez starts a thread on a 64KB segment and, when a
 ;; call would overflow it, moves the frames below into a continuation object on
 ;; the heap and carries on in a fresh segment (S_overflow, c/schsig.c), so a
-;; deep stack is a chain of those, linked from the thread's stack link, each
-;; with the length of the frames it holds. The segment being run on is left
-;; out: it is at most a few segments' worth, and reading its fill needs the
-;; frame pointer.
+;; deep stack is a chain of those, linked from the thread's stack link. The
+;; segment being run on is left out: it is at most a few segments' worth, and
+;; reading its fill needs the frame pointer.
+;;
+;; A segment counts as the memory it holds, not the frames in it. call/1cc
+;; leaves the segment it captures ~3KB of headroom to go on running in
+;; (one-shot-headroom, s/cmacros.ss), its length, against the clength of its
+;; frames; every try and every forcing delay captures one. Counting clength, a
+;; recursion through a try read about a hundredth of what it held, and met the
+;; heap ceiling long before the stack limit (#2408). A length can also be a
+;; flag below the clength (0 opportunistic, negative once shot), so the larger
+;; of the two is the size.
+;;
+;; And each segment counts sa-segment-overhead bytes besides: the continuation
+;; object, and the handler, winder and closures of the try that captured it. A
+;; call/cc anywhere at depth (any throw) takes the headroom away from every
+;; segment below, leaving a try's frames at ~30 bytes a level beside ~190 of
+;; those; counting only the frames, two million levels and 450MB of heap read as
+;; 64MB.
 ;;
 ;; The chain only changes at the top -- a segment is pushed, or popped when a
 ;; return underflows into it -- so the walk stops at the segment it reached
@@ -2147,13 +2162,22 @@
 ;; normally is parked in the thread's cached-frame and the next call/1cc reuses
 ;; the object with a new link and length (reify-cc-help, s/cpnanopass.ss), so a
 ;; letcc at depth then one near the bottom would add the old depth to the new.
-;; The memo also keeps the segment's link (weakly) and length, and a segment
-;; that no longer has both is walked past.
-;; Contract: the calling thread's stack depth in bytes, monotone in depth,
+;; The memo also keeps the segment's link (weakly), clength and size, and a
+;; segment that no longer has all three is walked past. The size is what notices
+;; a call/cc (every throw makes one) turning the one-shots below it into
+;; ordinary continuations without headroom: that runs down the chain to the
+;; first that already is one, so a memo segment that was not changed has nothing
+;; changed under it.
+;; Contract: the memory the calling thread's stack holds in bytes, monotone in depth,
 ;; within a few segments. Degradation: #f (cannot measure); the caller then
 ;; enforces nothing.
-(define sa-stack-memo (make-thread-parameter #f))   ; weak (segment . #(words link-box length))
+(define sa-stack-memo (make-thread-parameter #f))   ; weak (segment . #(words link-box clength size))
 (define sa-ptr-bytes (foreign-sizeof 'ptr))
+;; the memory segment K holds, in words
+(define sa-segment-overhead-words (quotient 192 sa-ptr-bytes))
+(define (sa-segment-words k)
+  (+ sa-segment-overhead-words
+     (max (#%$continuation-stack-length k) (#%$continuation-stack-clength k))))
 (define (sa-current-stack-bytes)
   (let ((top (#%$current-stack-link))
         (bottom #%$null-continuation)
@@ -2163,7 +2187,8 @@
         (and (#%$continuation? top) (not (eq? top bottom))
              (weak-cons top (vector words
                                     (weak-cons (#%$continuation-link top) #f)
-                                    (#%$continuation-stack-clength top))))))
+                                    (#%$continuation-stack-clength top)
+                                    (sa-segment-words top))))))
     (let loop ((k top) (words 0))
       (cond
         ((or (eq? k bottom) (not (#%$continuation? k)))
@@ -2173,13 +2198,14 @@
               (eq? k (car memo))
               (let ((v (cdr memo)))
                 (and (eq? (#%$continuation-link k) (car (vector-ref v 1)))
-                     (eqv? (#%$continuation-stack-clength k) (vector-ref v 2)))))
+                     (eqv? (#%$continuation-stack-clength k) (vector-ref v 2))
+                     (eqv? (sa-segment-words k) (vector-ref v 3)))))
          (let ((words (+ words (vector-ref (cdr memo) 0))))
            (remember! words)
            (* words sa-ptr-bytes)))
         (else
          (loop (#%$continuation-link k)
-               (+ words (#%$continuation-stack-clength k))))))))
+               (+ words (sa-segment-words k))))))))
 
 ;; (sa-fasl-write obj port [externals-pred]) -> void
 ;; fasl-serialize OBJ to PORT, optionally under the externals predicate

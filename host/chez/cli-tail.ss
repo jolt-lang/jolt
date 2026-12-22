@@ -9,9 +9,11 @@
 ;; A project's resolved deps roots are prepended to these by jolt.main.
 (set-source-roots! ldr-install-roots)
 
-;; The stack depth limit (rt.ss jolt-install-stack-limit!), read from this
-;; process's environment and rlimits. Here rather than beside the collector
-;; policy in cli-devcache.ss so source mode, which installs no policy, has it too.
+;; The collector policy, with its heap ceiling, and the stack depth limit, as the
+;; binary's launcher installs them (rt.ss), from this process's environment and
+;; rlimits. Here, for both entries: source mode had no policy, so nothing bounded
+;; its heap and JOLT_MAX_HEAP was ignored (#2408).
+(jolt-install-gc-policy!)
 (jolt-install-stack-limit!)
 
 ;; Tracing on (JOLT_TRACE=0 or a leading --no-trace turns it off), at runtime

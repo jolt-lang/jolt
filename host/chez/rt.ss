@@ -761,7 +761,7 @@
 ;; chunks left wholly empty, so under a ceiling of a few MB the chunks the live
 ;; data straddles can add up past it: 6.4MB held for 3MB live under 4m. That
 ;; slack is the allocator's, like gc-boot-overhead, and the total is capped at
-;; the ceiling as the JVM's is. Before the policy installs (source mode) only
+;; the ceiling as the JVM's is. Before the policy installs only
 ;; the image is known, and there is no ceiling.
 (define (jolt-heap-total-bytes)
   (let ((t (if jolt-gc-policy-installed?
@@ -838,6 +838,8 @@
     (set! gc-boot-overhead (max 0 (- (sa-total-memory-bytes) (sa-bytes-allocated))))
     (set! jolt-heap-ceiling-bytes ceiling)
     (set! gc-heap-limit (and ceiling (+ ceiling gc-boot-bytes)))
+    (set! gc-oom-deferred?
+      (and ceiling (sa-gc-install-after-rendezvous! jolt-after-collection!)))
     (gc-nursery-setup! ceiling)
     (gc-overhead-setup!)
     ;; The hook itself is target-specific, so it goes through the adapter
@@ -868,6 +870,7 @@
                     (set! gc-live-after-full (sa-bytes-allocated)))
                   (set! gc-full-this-time #f)
                   (set! gc-full-ms-this-time 0)
+                  (set! gc-oom-pending #f)
                   (gc-collect-old-when-grown! collect-full!)
                   (when limit (gc-enforce-ceiling! soft limit collect-full!)))
                 (lambda (gc-ns elapsed-ns)
@@ -876,6 +879,7 @@
                   ;; cost (gc-old-factor), and counting it here grew the nursery
                   ;; to 1GB, where a young collection cost 10x one at 256MB
                   (gc-size-nursery! (max 0 (- gc-ns (* gc-full-ms-this-time 1000000))) elapsed-ns)
+                  (set! gc-deep-stack-trip #f)
                   (when gc-log? (gc-log-line gc-ns elapsed-ns))
                   (when limit (gc-check-overhead! gc-ns elapsed-ns limit))))
         (set! jolt-heap-ceiling-bytes #f)
@@ -888,23 +892,25 @@
 ;; below into a heap object and carries on (sa-current-stack-bytes), so a runaway
 ;; non-tail recursion -- (defn f [x] (inc (f x))) -- allocated ~250MB/s until the
 ;; heap ceiling or the kernel stopped it. The JVM throws StackOverflowError at
-;; 10-20k frames; jolt does too, but past a limit sized from memory rather than
-;; from a fixed stack, because deep recursion is cheap here (ten million frames
-;; is ~0.4s and ~100MB) and code that relies on it should keep working.
+;; 10-20k frames; jolt does too, but past a limit of its own, far deeper than the
+;; JVM's, because deep recursion is cheap here (ten million plain frames is ~0.4s
+;; and ~100MB) and code that relies on it should keep working.
 ;;
-;; The rule is Guile's. Guile's VM stack is unbounded and grows on demand; its C
-;; stack check errors at 80% of what the OS gives the process. jolt applies the
-;; 80% to its one stack, against the memory the process may use. The stack's
-;; segments are heap objects and count against the heap ceiling, so that is the
-;; heap ceiling when one is in force (JOLT_MAX_HEAP, 25% of RAM or of a cgroup
-;; limit by default): a limit above it would never be reached, the recursion
-;; meeting the ceiling first as an OutOfMemoryError. Source mode installs no
-;; collector policy, so there the base is the ceiling a built program would get
-;; (heap-ceiling-wanted): with RAM as the base instead, each thread could grow a
-;; stack to most of the machine before overflowing. With no ceiling at all
-;; (JOLT_MAX_HEAP=off) it is 80% of RLIMIT_AS if that is finite, else of
-;; RLIMIT_DATA, else of physical RAM. Applied to each thread's stack
-;; separately, as Guile's is per thread.
+;; The default is 64MB (jolt-stack-limit-cap), or 80% of the memory the process
+;; may use where that is less. It was the 80% alone, Guile's rule, and grew with
+;; the machine: 6.8GB on a 32GB one, for each thread, which a runaway recursion
+;; took a minute and more to fill (#2408). A fixed bound is what other runtimes
+;; with growable stacks have. This one holds ~8 million plain frames, or ~20
+;; thousand nested trys at ~3KB each (sa-current-stack-bytes), and a runaway
+;; peaks at a few hundred MB: the frames, what hangs off them, and the
+;; collector's copy.
+;;
+;; The memory the process may use is the heap ceiling when one is in force
+;; (JOLT_MAX_HEAP, 25% of RAM or of a cgroup limit by default), since the stack's
+;; segments are heap objects and count against it: a limit above it would never
+;; be reached, the recursion meeting the ceiling first as an OutOfMemoryError.
+;; With no ceiling (JOLT_MAX_HEAP=off) it is RLIMIT_AS if that is finite, else
+;; RLIMIT_DATA, else physical RAM. Applied to each thread's stack separately.
 ;;
 ;; The default follows the ceiling actually in force whichever is installed
 ;; first: jolt-install-gc-policy! tells the stack limit when it sets or drops
@@ -923,10 +929,12 @@
 ;; java.lang.StackOverflowError -- an Error, so (catch Exception e) lets it
 ;; through -- from that safe point, on that thread, and the unwind gives the
 ;; stack back. Being checked at collections, a stack can pass the limit by up to
-;; one nursery's worth of segments before it is seen.
+;; one nursery's worth of segments before it is seen, so a stack past a quarter of
+;; its limit holds the nursery to that quarter, or to its floor (gc-deep-stack-trip).
 ;;
-;; On Windows neither getrlimit nor sysconf is there, so there is no default
-;; and the stack is unbounded unless JOLT_STACK_LIMIT sets one.
+;; On Windows neither getrlimit nor sysconf is there, so the default is the
+;; 64MB alone.
+(define jolt-stack-limit-cap (* 64 1024 1024))
 (define jolt-stack-limit-bytes #f)       ; #f = no limit (or not installed)
 (define jolt-stack-limit-defaulted? #f)  ; the limit is the default, not the env's
 (define (jolt-stack-limit) jolt-stack-limit-bytes)
@@ -935,7 +943,7 @@
 (define (jolt-stack-limit-set! n)
   (set! jolt-stack-limit-defaulted? #f)
   (set! jolt-stack-limit-bytes
-    (and n (sa-gc-install-after-rendezvous! jolt-stack-check!) n)))
+    (and n (sa-gc-install-after-rendezvous! jolt-after-collection!) n)))
 ;; "-1", "0", "off", "none" (any case) -> 'off; digits with an optional k/m/g suffix -> bytes; anything else #f.
 (define (jolt-stack-limit-parse v)
   (let* ((t (string-downcase v))
@@ -959,12 +967,12 @@
     (and v
          (or (jolt-stack-limit-parse v)
              (gc-config-error "JOLT_STACK_LIMIT" v "a size like 512m or 4g, or -1/0/off/none for no limit")))))
-;; 80% of the heap ceiling, else of the first finite limit among RLIMIT_AS,
-;; RLIMIT_DATA and physical RAM; #f when none can be read, which leaves the
-;; stack unbounded rather than guessing.
+;; jolt-stack-limit-cap, or 80% of the heap ceiling where that is less, else of
+;; the first finite limit among RLIMIT_AS, RLIMIT_DATA and physical RAM. The cap
+;; alone when none can be read.
 (define (jolt-stack-limit-default heap as data phys)
   (let ((base (or heap as data phys)))
-    (and base (quotient (* base 4) 5))))
+    (if base (min jolt-stack-limit-cap (quotient (* base 4) 5)) jolt-stack-limit-cap)))
 ;; getrlimit's soft limit for RESOURCE ('as or 'data) in bytes, #f when it is
 ;; unlimited or unreadable. struct rlimit is two rlim_t: 64-bit on a 64-bit host,
 ;; an unsigned long (32-bit) on 32-bit Linux. The numbers are per kernel:
@@ -1023,26 +1031,36 @@
 ;; StackOverflowError inside it, which the walk's guard swallows, leaving the
 ;; first with no trace.
 (define jolt-stack-overflowing (make-thread-parameter #f))
+;; An overflow unwinds through every handler and finally on the way out, and that
+;; allocates, so collections come while the stack is still over the limit. The
+;; thread keeps the depth it threw at, and is left alone until it comes back under
+;; the limit or grows past that depth again (a finally or a catch that recurses).
+(define jolt-stack-thrown-at (make-thread-parameter #f))
 (define (jolt-stack-check!)
   (let ((limit jolt-stack-limit-bytes))
     (when (and limit (fx=? 0 (jolt-locks-held)) (not (jolt-stack-overflowing)))
-      (let ((n (sa-current-stack-bytes)))
-        (when (and n (> n limit))
-          (jolt-stack-overflow! limit))))))
-;; The throwable's trace is resolved here, at the throw, and kept as frames
-;; rather than as the continuation (rt.ss jolt-remember-throw! keeps a k for
-;; every other throwable): the continuation IS the overflowed stack, and a
-;; caught StackOverflowError held on to -- in a log, in *e -- would keep all of
-;; it alive. The per-thread throw slots still take the k for the uncaught
-;; report, and those are cleared when a catch completes.
+      (let ((n (sa-current-stack-bytes)) (at (jolt-stack-thrown-at)))
+        (when (and n (> n (quotient limit 4))) (gc-hold-nursery-for-stack! limit))
+        (cond ((or (not n) (<= n limit)) (when at (jolt-stack-thrown-at #f)))
+              ((or (not at) (> n (+ at (quotient limit 8))))
+               (jolt-stack-thrown-at n)
+               (jolt-stack-overflow! limit)))))))
 (define (jolt-stack-overflow! limit)
-  (let ((t (make-jolt-ex-info-record
-             "java.lang.StackOverflowError"
-             (string-append
-               "the stack limit of " (number->string limit)
-               " bytes was exceeded. Raise or disable it with"
-               " JOLT_STACK_LIMIT=<n>[k|m|g] or JOLT_STACK_LIMIT=-1.")
-             jolt-nil jolt-nil 0))
+  (jolt-throw-exhausted! "java.lang.StackOverflowError"
+    (string-append
+      "the stack limit of " (number->string limit)
+      " bytes was exceeded. Raise or disable it with"
+      " JOLT_STACK_LIMIT=<n>[k|m|g] or JOLT_STACK_LIMIT=-1.")))
+;; Throw the Error CLASS-NAME for memory that ran out. Its trace is resolved here,
+;; at the throw, and kept as frames rather than as the continuation (rt.ss
+;; jolt-remember-throw! keeps a k for every other throwable): the continuation IS
+;; the overflowed stack, or a stack holding what filled the heap, and a caught
+;; one held on to -- in a log, in *e, by the catch itself -- would keep all of it
+;; alive. A caught OutOfMemoryError did, and the handler's next allocation ran out
+;; again. The per-thread throw slots still take the k for the uncaught report,
+;; and those are cleared when a catch completes.
+(define (jolt-throw-exhausted! class-name message)
+  (let ((t (make-jolt-ex-info-record class-name message jolt-nil jolt-nil 0))
         (site (jolt-site-snapshot)))
     (jolt-stack-overflowing #t)
     (call/cc
@@ -1050,7 +1068,26 @@
         (let ((recs (guard (e (#t '())) (jolt-continuation-recs/site k #f site))))
           (jolt-ex-info-record-capture-set! t (cons 'resolved recs)))))
     (jolt-stack-overflowing #f)
+    (set! gc-oom-pending #f)
     (jolt-throw t)))
+;; Out of heap, found by the collector policy (gc-enforce-ceiling!,
+;; gc-check-overhead!) with the world stopped: the message, tagged with the
+;; thread that ran the collection. That thread throws it once the others are
+;; running again, from jolt-after-collection!, since resolving a trace may take a
+;; lock that a stopped thread holds. Each collection decides afresh.
+(define gc-oom-pending #f)
+(define gc-oom-deferred? #f)             ; the after-collection hook is installed
+(define (gc-out-of-memory! message)
+  (if gc-oom-deferred?
+      (set! gc-oom-pending (cons (get-thread-id) message))
+      (error 'jolt message)))
+;; After each collection, on each thread. The stack first: a recursion over its
+;; limit is a StackOverflowError even when it took the heap with it.
+(define (jolt-after-collection!)
+  (jolt-stack-check!)
+  (let ((p gc-oom-pending))
+    (when (and p (eqv? (car p) (get-thread-id)) (not (jolt-stack-overflowing)))
+      (jolt-throw-exhausted! "java.lang.OutOfMemoryError" (cdr p)))))
 
 ;; The ceiling bounds the heap's TOTAL size, as -Xmx does on the JVM: the live
 ;; data, the nursery and the free memory the collector keeps
@@ -1115,7 +1152,7 @@
     (set! gc-live-after-full (sa-bytes-allocated))
     (set! gc-total-stuck? (> (gc-total-bytes) hard))
     (when (> (sa-bytes-allocated) hard)
-      (error 'jolt
+      (gc-out-of-memory!
              (string-append
                "out of memory: the heap ceiling of "
                (number->string (gc-heap-bytes hard))
@@ -1179,7 +1216,7 @@
           (set! gc-overhead-count 0))
       (when (>= gc-overhead-count gc-overhead-threshold)
         (set! gc-overhead-count 0)
-        (error 'jolt
+        (gc-out-of-memory!
                (string-append
                  "out of memory: GC overhead limit exceeded: "
                  (number->string (exact (round (* 100 gc-share-long))))
@@ -1289,7 +1326,20 @@
     (if c
         (max gc-room-min (quotient (max 0 (- c (sa-bytes-allocated))) 4))
         gc-trip-cap)))
-(define (gc-max-trip) (min gc-trip-cap (gc-room-cap)))
+(define (gc-max-trip)
+  (let ((m (min gc-trip-cap (gc-room-cap))))
+    (if gc-deep-stack-trip (min m gc-deep-stack-trip) m)))
+;; The nursery's bound while some thread's stack is deep, #f otherwise. Copying a
+;; deep stack reads as time spent collecting, which grows the nursery, and the
+;; stack grows unseen by a nursery between two checks: a 256MB limit was passed
+;; with 1.3GB held. Set by the threads after each collection (jolt-stack-check!)
+;; and dropped at the next once it has been applied.
+(define gc-deep-stack-trip #f)
+(define (gc-hold-nursery-for-stack! limit)
+  (when (and jolt-gc-policy-installed? gc-adaptive?)
+    (let ((trip (max gc-trip-floor (quotient limit 4))))
+      (set! gc-deep-stack-trip trip)
+      (when (> (sa-gc-trip-bytes) trip) (gc-set-trip! trip)))))
 ;; The footprint bound: live * P/(100-P), within [floor, cap]. Live is the
 ;; program's, without the boot image (gc-old-growth-limit says why): with it a
 ;; 4MB-live program's bound was ~90MB rather than the floor.
