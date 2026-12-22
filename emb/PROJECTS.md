@@ -16,7 +16,7 @@ substitute behind a HAL seam, **missing** = needs a QEMU device model.
 | Phase 1 — blink / button / PWM fade | esp32 | GPIO, LEDC timer | native (GPIO modeled, **with the repo's offsets patch** — see below) | blink **PASS**; button **PASS** (debounce, HAL-mock seam); PWM **PASS** (LEDC trace) |
 | Phase 2 — UART echo + REPL | esp32 | UART0 rx+tx | native | **PASS** (below) |
 | Phase 3 — web server / temp logger / DMA scope | esp32 | ETH (open_eth native), SPI flash, RTC | native — probe done (below) | temp logger **PASS**; DMA scope **PASS** (mock ADC + TIMG0 timestamps); Ethernet smoke **PASS** (open_eth TX->RX ARP round trip); web server **foundation PASS** (ARP responder / reachability; TCP/HTTP WIP — blocked on slirp rejecting a valid SYN-ACK, see below) |
-| Phase 4 — DHT11 / HC-SR04 / MAX7219 / camera / AI | esp32 | I²C sensors, GPIO timing | missing → HAL mock or QEMU device | HC-SR04 distance logger + proximity alarm **PASS** (mock sensor, TIMG0 timestamps); DHT11 / MAX7219 / camera / AI pending |
+| Phase 4 — DHT11 / HC-SR04 / MAX7219 / camera / AI | esp32 | I²C sensors, GPIO timing | missing → HAL mock or QEMU device | HC-SR04 distance logger + proximity alarm **PASS**; DHT11 temp+humidity logger + checksum validation **PASS** (mock sensor, TIMG0 timestamps); MAX7219 / camera / AI pending |
 | Phase 5 — logic analyzer / balancing car | esp32 | DMA, timers, mock IMU | partial + host harness | pending |
 
 ## Phase 0 — platform gate (PASS, 2026-11-22, commit on jolt-emb)
@@ -328,6 +328,26 @@ Gate: `bash tools/emb-verify-hcsr04.sh` — 14 checks (windowed scan, exact
 distance curve, exactly 2 ALARM markers on the sub-50cm samples and nowhere
 else, total alarms=2, strictly increasing + non-zero TIMG0 timestamps, clean
 finish, 10s soak).
+
+## Phase 4 — DHT11 temperature+humidity logger (PASS, on jolt-emb)
+
+`emb/demo/dht11.jolt` — the second Phase 4 rung. The DHT11 sends a 40-bit
+packet (humidity integer, temperature integer, 8-bit checksum = the low byte
+of the data sum), and a real driver recomputes the checksum and rejects the
+packet when it mismatches, because the single-wire bus is noise-prone. QEMU
+models no DHT11, so the sensor is a HAL mock (strategy 2): the mock returns
+the packet fields and deliberately corrupts the checksum of sample 5, proving
+the driver's integrity check catches a bad packet (1 CRC error among 8
+samples, 7 valid).
+
+The rung logs 8 samples (humidity 40..54 %RH, temperature 20..27°C) with real
+hardware timestamps (TIMG0 timer0, T0UPDATE latch — the same free-running 1µs
+counter the temp-logger/scope/hcsr04 rungs use).
+
+Gate: `bash tools/emb-verify-dht11.sh` — 15 checks (windowed scan, exact
+humidity + temperature curves, exactly 7 VALID and 1 CRC-ERR on the corrupted
+sample 5 with no false CRC-ERR elsewhere, summary valid=7 crc-errors=1,
+strictly increasing + non-zero TIMG0 timestamps, clean finish, 10s soak).
 
 ## Conventions for every rung
 
