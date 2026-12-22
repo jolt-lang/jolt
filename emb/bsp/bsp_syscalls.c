@@ -1,6 +1,12 @@
 /* bsp_syscalls.c — freestanding syscall shims for bare-metal targets (ESP32
-   picolibc, ARM newlib). Provides errno, sbrk/_sbrk (a static bump heap), and a
-   minimal malloc/realloc/free.
+   picolibc, ARM newlib). Provides sbrk/_sbrk (a static bump heap) and a
+   minimal malloc/realloc/free/calloc.
+
+   Deliberately NO <errno.h>: on the xtensa toolchain that header's `errno`
+   macro expands to `(*__errno())`, which pulls the toolchain's WINDOWED newlib
+   __errno/__getreent into the link (entry/retw fault under call0). Failure is
+   signalled by return values alone: _sbrk returns -1, malloc returns NULL, and
+   the runtime's je_alloc renders "out of memory" and halts.
 
    Why own malloc: newlib's _malloc_r walks an arena free list that is
    uninitialized (NULL) on these bare-metal loads, so it returns a bogus 0x8
@@ -9,10 +15,7 @@
    is provided here and takes precedence over the libc one. */
 #include <stdint.h>
 #include <stddef.h>
-#include <errno.h>
 #include <string.h>
-
-int errno;
 
 /* ---- static bump heap ---- */
 #ifndef JE_HEAP_SIZE
@@ -28,7 +31,7 @@ void *_sbrk(ptrdiff_t incr) {
   je_heap_init();
   char *prev = je_heap_ptr;
   char *next = je_heap_ptr + incr;
-  if (next > je_heap + JE_HEAP_SIZE) { errno = ENOMEM; return (void *)-1; }
+  if (next > je_heap + JE_HEAP_SIZE) return (void *)-1;
   je_heap_ptr = next;
   return (void *)prev;
 }

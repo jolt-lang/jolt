@@ -45,6 +45,32 @@ je_esp32_reset:
     or a2, a2, a3
     movi.n a3, 0x00
     s32i a3, a2, 0
+    /* Clear PS.WOE (bit 18): this firmware is call0 everywhere, so windowed
+       instructions must never execute. QEMU's esp32 model already resets with
+       WOE clear (PS = 0x1f), but silicon's bootloader leaves windowed mode
+       enabled; clearing it here makes any accidental windowed instruction trap
+       instead of running against an unconfigured window ring. `rsr a2, PS` /
+       `wsr a2, PS` are what the toolchain emits as rsr.ps/wsr.ps (verified on
+       QEMU: PS reads 0x1f at reset). Rebuild PS with bits 0..17 and 19..31
+       kept, bit 18 dropped. */
+    rsr a2, PS
+    movi a3, 0xff
+    slli a3, a3, 24
+    movi a4, 0xfb
+    slli a4, a4, 16
+    or a3, a3, a4
+    movi a4, 0xff
+    slli a4, a4, 8
+    or a3, a3, a4
+    movi a4, 0xff
+    or a3, a3, a4
+    and a2, a2, a3
+    wsr a2, PS
+    /* Phase-0 gate 0.2: PS.WOE must be 0 from here on. If the write did not
+       stick, hang here — the verify script fails on missing program output. */
+    rsr a2, PS
+    extui a3, a2, 18, 1
+    bnez a3, je_woe_hang
     /* stack pointer = __stack = top of the ram region, built from je_reset_sp
        (the single source of truth, ASSERTed == __stack in emb/bsp/esp32.ld). For
        the current layout __ram 0x3ffae000 + __ram_size 0x52000 give __stack =
@@ -66,4 +92,6 @@ je_esp32_reset:
     mov a1, a2
     call0 main
 1:  j 1b
+je_woe_hang:            /* PS.WOE still set after the clear: hang (gate 0.2) */
+    j je_woe_hang
     .size je_esp32_reset, .-je_esp32_reset

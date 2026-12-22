@@ -40,7 +40,7 @@ end is the next layer). It reads `JOLT_EMB_TARGET` and `JOLT_EMB_OUT`.
   (QEMU's cortex-m machines vector `swi` as SVCall instead of trapping
   semihosting, so output lands in `je_qemu_serial` and `tools/emb-verify-arm.sh`
   reads it back over the gdbstub).
-- `bsp/bsp_syscalls.c` — static bump-heap `sbrk`/`_sbrk` + `errno` so malloc works
+- `bsp/bsp_syscalls.c` — static bump-heap `sbrk`/`_sbrk` + malloc/realloc/free/calloc so the runtime's alloc works (no errno: return values only)
   freestanding (ESP32 picolibc, ARM newlib).
 - `bsp/startup_esp32_call0.S` + `bsp/esp32_helpers.c` — the call0 ESP32 path:
   reset vector (DPORT IRAM0 cache enable, SP via `mov`, call main) and call0

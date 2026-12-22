@@ -128,7 +128,7 @@ build_esp32() {
   "$gcc" -mdynconfig=xtensa_esp32.so -mabi=call0 -Os -ffunction-sections -fdata-sections -I"$RT" \
     "$c" "$RT/jolt_emb.c" "$BSP/bsp_esp32.c" "$BSP/bsp_syscalls.c" \
     "$BSP/esp32_helpers.c" "${SOFTFP_OBJS[@]}" "$BSP/startup_esp32_call0.S" \
-    -nostartfiles -e je_esp32_reset \
+    -nostdlib -nostartfiles -e je_esp32_reset \
     -T "$PICOLIBC/picolibc.ld" -T "$BSP/esp32_checks.ld" "$PICOLIBC/libc.a" \
     -Wl,--defsym=__flash=0x40080000 -Wl,--defsym=__flash_size=0x40000 \
     -Wl,--defsym=__ram=0x3ffae000 -Wl,--defsym=__ram_size="${JOLT_EMB_esp32_ram_size:-0x52000}" \
