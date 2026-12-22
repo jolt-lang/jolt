@@ -61,6 +61,7 @@ on:
       - 'tools/emb-verify-eth0.sh'
       - 'tools/emb-verify-web0.sh'
       - 'tools/emb-verify-hcsr04.sh'
+      - 'tools/emb-verify-dht11.sh'
       - '.github/workflows/jolt-emb.yml'
   workflow_dispatch: {}
 
@@ -107,7 +108,8 @@ jobs:
              tools/emb-verify-repl.sh tools/emb-verify-blink.sh tools/emb-verify-button.sh \
              tools/emb-verify-pwm.sh tools/emb-verify-templog.sh \
              tools/emb-verify-scope.sh tools/emb-verify-eth0.sh \
-             tools/emb-verify-web0.sh tools/emb-verify-hcsr04.sh
+             tools/emb-verify-web0.sh tools/emb-verify-hcsr04.sh \
+             tools/emb-verify-dht11.sh
 
   host:
     name: host build + run
@@ -448,3 +450,9 @@ jobs:
       # 14 checks.
       - name: HC-SR04 distance logger under QEMU (Phase 4)
         run: bash tools/emb-verify-hcsr04.sh
+
+      # Phase 4: the DHT11 temperature+humidity sensor with the real driver's
+      # checksum integrity check (mock sensor — QEMU models no DHT11; TIMG0
+      # timestamps). 15 checks.
+      - name: DHT11 sensor logger under QEMU (Phase 4)
+        run: bash tools/emb-verify-dht11.sh
