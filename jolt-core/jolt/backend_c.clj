@@ -173,7 +173,12 @@
    "dec" [1 1   (fn [st a t] (str t " = je_sub(" (first a) ", je_int(1));"))]
    "zero?" [1 1 (fn [st a t] (str t " = je_eq(" (first a) ", je_int(0));"))]
    "nil?" [1 1  (fn [st a t] (str t " = je_bool((" (first a) ".kind == JE_NIL);"))]
-   "some?" [1 1 (fn [st a t] (str t " = je_bool((" (first a) ".kind != JE_NIL);"))]})
+   "some?" [1 1 (fn [st a t] (str t " = je_bool((" (first a) ".kind != JE_NIL);"))]
+   ;; memory-mapped I/O: raw 32-bit register access for embedded targets
+   ;; (ESP32 GPIO blink etc. — see emb/PROJECTS.md). Implemented in
+   ;; emb/runtime/jolt_emb.c; on the host target they are ordinary pointers.
+   "mmio-read"  [1 1 (fn [st a t] (str t " = je_mmio_read(" (first a) ");"))]
+   "mmio-write" [2 2 (fn [st a t] (str t " = je_mmio_write(" (first a) ", " (second a) ");"))]})
 
 (defn- decl-target [st target]
   (if target ["" target]

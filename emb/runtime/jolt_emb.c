@@ -517,3 +517,16 @@ static bool eq_deep(je_val a, je_val b) {
 }
 
 je_val je_eq(je_val a, je_val b) { return je_bool(eq_deep(a, b)); }
+
+/* ---- memory-mapped I/O ----
+   Raw 32-bit register access for target drivers written in jolt (Phase 1:
+   ESP32 GPIO blink/button). je_as_long fails on non-numbers, so the address
+   and value are validated like every other cast. */
+je_val je_mmio_read(je_val addr) {
+  return je_int((int64_t)(*(volatile uint32_t *)(uintptr_t)je_as_long(addr)));
+}
+
+je_val je_mmio_write(je_val addr, je_val val) {
+  *(volatile uint32_t *)(uintptr_t)je_as_long(addr) = (uint32_t)je_as_long(val);
+  return JE_NILV;
+}
