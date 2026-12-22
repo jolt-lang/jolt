@@ -1,9 +1,7 @@
 ;; clojure.core.protocols' reduce protocols called directly: what coll-reduce,
 ;; kv-reduce and internal-reduce answer for values that do not implement them
-;; themselves. These cannot be corpus rows, since the namespace is not in the
-;; image the corpus runs on, and a qualified reference in the same form as its
-;; require compiles before the require runs. reduce and reduce-kv consulting a
-;; type's own impl are corpus rows ("reduce / core.protocols"). Every
+;; themselves. reduce and reduce-kv consulting a type's own impl are corpus rows
+;; ("reduce / core.protocols" and "reduce / a type's own impl"). Every
 ;; expectation below was captured from reference Clojure 1.12.8, and the file
 ;; prints the same CORE-PROTOCOLS OK there.
 (ns core-protocols-test
@@ -47,6 +45,19 @@
        [(p/coll-reduce (Own.) +) (p/coll-reduce (Own.) + 0) (reduce + (Own.)) (reduce + 0 (Own.))
         (p/kv-reduce (->Rec 2) (fn [a k v] (conj a k)) []) (reduce-kv (fn [a k v] (conj a k)) [] (->Rec 2))]
        [:two [:three 0] :two [:three 0] [:rthree []] [:rthree []]])
+
+;; CollReduce's and IKVReduce's defaults ask no protocol, so an impl may hand its
+;; own value back to one
+(defrecord Deleg [a])
+(def object-coll-reduce (get-in p/CollReduce [:impls Object :coll-reduce]))
+(def object-kv-reduce (get-in p/IKVReduce [:impls Object :kv-reduce]))
+(when object-coll-reduce
+  (extend Deleg
+    p/CollReduce {:coll-reduce (fn ([c f] (object-coll-reduce c f)) ([c f v] (object-coll-reduce c f v)))}
+    p/IKVReduce {:kv-reduce (fn [c f v] (object-kv-reduce c f v))})
+  (check "an impl that calls the default for its own value"
+         [(reduce conj [] (->Deleg 1)) (reduce (fn [a x] x) (->Deleg 1)) (reduce-kv (fn [a k v] (conj a k v)) [] (->Deleg 1))]
+         [[[:a 1]] [:a 1] [:a 1]]))
 
 (if (zero? @failures)
   (println "CORE-PROTOCOLS OK")

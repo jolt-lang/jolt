@@ -2240,7 +2240,11 @@
                      (jolt-remember-throw! v k site)
                      (jolt-raise-thrown v)))))))
 (define (jolt-raise-thrown v)
-  (raise (make-jolt-throw-condition (jolt-throw-message v) v)))
+  (if (jolt-nil? v)
+      ;; athrow of null raises the NullPointerException it is
+      (jolt-throw (jolt-host-throwable "java.lang.NullPointerException"
+                                       "Cannot throw exception because \"null\" is null"))
+      (raise (make-jolt-throw-condition (jolt-throw-message v) v))))
 
 ;; Compiler.load's wrap (compile-eval.ss jolt-load-run-form). load-string,
 ;; load-reader and load-file are Compiler.load, which raises what a top-level
@@ -3623,7 +3627,7 @@
 ;; LAST because `str` reuses jolt-pr-str (defined just above).
 (load "host/chez/converters.ss")
 
-;; transients: copy-on-write transient collections + persistent disj;
+;; transients: transient collections + persistent disj;
 ;; extends get/count/contains? to see through a transient. After collections.ss
 ;; (the persistent ops it delegates to).
 (load "host/chez/transients.ss")
@@ -4651,6 +4655,7 @@
 ;; library's zone/localized layer.
 (load "host/chez/java/tz-primitives.ss")
 (load "host/chez/java/inst-time.ss")
+(load "host/chez/java/simple-date-format.ss")
 
 ;; java.time is split (RFC 0008): the base VALUE types (Instant, LocalDate/Time/
 ;; DateTime, Duration, Period, Year/YearMonth, enums) are portable Clojure under

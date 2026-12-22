@@ -462,7 +462,7 @@
                             (string-append "Can't set!: " (var-cell-name v)
                                            " from non-binding thread")))
                 (else (set-cdr! (assq v (dyn-frame-alist f)) val) val))))
-      (throw-jvm (quote ClassCastException) "set!: not a var")))
+      (jolt-cast-throw v "clojure.lang.Var" (jolt-null-invoke "clojure.lang.Var.set(Object)" "x"))))
 
 ;; alter-var-root: apply f to the current root plus args, atomically.
 ;;

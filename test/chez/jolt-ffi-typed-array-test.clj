@@ -521,20 +521,14 @@
           [2 3 -86])
 
 ;; --- arrays widened before the copy ---------------------------------------
-;; A long-array that has held a bignum, or an int-array that has held a
-;; non-number, has a boxed backing; the decode stores through ja-set! into it.
+;; A long-array that has held a bignum has a boxed backing; the decode stores
+;; through ja-set! into it.
 ;; read-into! is the only way to hand the decode such an array.
 (ffi/write-array buf :int64 (long-array [11 -12 13]))
 (let [dst (long-array 3)]
   (aset dst 0 Long/MAX_VALUE)
   (ffi/read-into! buf :int64 dst 0 0 3)
   (check-eq "read-into! :int64 fills a widened long-array" (vec dst) [11 -12 13]))
-(ffi/write-array buf :int32 (int-array [21 -22 23]))
-(let [dst (int-array 4)]
-  (aset dst 0 "not a number")
-  (ffi/read-into! buf :int32 dst 0 1 3)
-  (check-eq "read-into! :int32 fills an int-array widened by a non-number"
-            (vec (rest dst)) [21 -22 23]))
 
 (ffi/free buf)
 

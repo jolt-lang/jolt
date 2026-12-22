@@ -60,6 +60,8 @@ ends "a future started on a daemon thread is finished" 0 ":done" \
 ends "pending pmap is finished" 0 "\[2 3\]" '(println (vec (pmap inc [1 2]))) (shutdown-agents)'
 ends "pending send-off is finished" 0 ":done" \
   '(send-off (agent 0) (fn [_] (Thread/sleep 1000) (println :done))) (shutdown-agents)'
+ends "a refused await or await-for holds nothing" 0 ":cce :cce" \
+  "(def r (fn [f] (try (f) (catch ClassCastException _ :cce)))) (println (r (fn [] (await 1))) (r (fn [] (await-for 10 1))))"
 ends "pending plain Thread is finished" 0 ":done" \
   '(.start (Thread. (fn [] (Thread/sleep 1000) (println :done))))'
 ends "shut-down pool drains its queue" 0 ":done" \

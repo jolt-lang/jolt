@@ -537,6 +537,13 @@
 (def ^:private payload (str/join "\n" (repeat 4000 line)))
 (def ^:private crlf-payload (str/join "\r\n" (repeat 4000 line)))
 
+(defn- split-by-index [^String s ^String sep]
+  (loop [from 0 parts (transient [])]
+    (let [at (.indexOf s sep (int from))]
+      (if (neg? at)
+        (persistent! (conj! parts (subs s from)))
+        (recur (+ at (count sep)) (conj! parts (subs s from at)))))))
+
 (def ^:private tmpdir (System/getProperty "java.io.tmpdir"))
 (def ^:private src-path (str tmpdir "/jolt-fastpath-src.clj"))
 (def ^:private data-path (str tmpdir "/jolt-fastpath-data.txt"))
@@ -746,15 +753,15 @@
   (judge! "chunked-vs-slurp" slurp-whole drain-chunked 2.0)
 
   ;; A literal pattern must not reach the regex engine. The reference arm is the
-  ;; same split with a literal STRING separator, which never did.
+  ;; same split made with .indexOf and subs.
   (judge! "literal-split"
-          #(count (str/split payload "\n"))
+          #(count (split-by-index payload "\n"))
           #(count (str/split payload #"\n"))
           3.0)
 
   ;; split-lines is #"\r?\n" — not a literal, so it needs its own recognition.
   (judge! "split-lines"
-          #(count (str/split crlf-payload "\r\n"))
+          #(count (str/split crlf-payload #"\r\n"))
           #(count (str/split-lines crlf-payload))
           3.0)
 

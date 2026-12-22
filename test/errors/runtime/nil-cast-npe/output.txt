@@ -1,4 +1,4 @@
-Unhandled exception (NullPointerException): nil where a java.lang.String is required
+Unhandled exception (NullPointerException): Cannot invoke "String.length()" because "s" is null
   at ./test/errors/runtime/nil-cast-npe/input.clj:5:1
   trace:
     input/f (./test/errors/runtime/nil-cast-npe/input.clj:3)

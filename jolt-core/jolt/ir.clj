@@ -122,6 +122,14 @@
        (= 1 (count (get f :arities)))
        (not (get (first (get f :arities)) :rest))))
 
+(defn once-captures
+  "The names a ^:once :fn NODE captures as live variables, or nil when nothing
+  recorded them (a node a pass built). A spliced copy's are its :live-names; an
+  entry there that is no string is a constant, not a capture."
+  [node]
+  (when-let [names (or (:live-names node) (:free-names node))]
+    (vec (distinct (filter string? names)))))
+
 ;; A :def whose init is a single-fixed-arity :fn.
 (defn single-fixed-arity-fn-def? [node]
   (and (= :def (get node :op))
@@ -290,6 +298,10 @@
 ;;                           replaced the param (a spliced body has no arity).
 ;;   :src-form :free-names   a :fn literal's source and captured names, the pair
 ;;                           the state image rebuilds a closure from (analyzer).
+;;   :prim-captures          on a ^:once :fn, the captures the JVM holds as a
+;;                           primitive long/double. It never nulls those, so a
+;;                           rerun still reads them (jolt.passes.numeric an-fn ->
+;;                           backend_scheme/lambda fn-once-box).
 ;;   :live-names :src-ns     what a SPLICED copy of that literal actually
 ;;                           captures, and the namespace its form was written in
 ;;                           (jolt.passes.inline).

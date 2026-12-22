@@ -143,8 +143,7 @@
      ;; order is not Comparable at all: both are ClassCastExceptions on the JVM
      (let [cmp (:cmp (spec-of a))]
        (when-not (and cmp (same-type? a b))
-         (throw (jolt.host/throwable "java.lang.ClassCastException"
-                                     (str (pr-str a) " cannot be compared to " (pr-str b)))))
+         (jolt.host/compare-refuse a b))
        (cmp a b))))
   ;; java.lang.Object is answered here too, not just by the host's root rule: an
   ;; arm returns a DEFINITIVE false for any class the value's set does not list,

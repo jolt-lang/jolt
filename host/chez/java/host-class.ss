@@ -430,6 +430,19 @@
           (jnum->exact (record-method-dispatch a "compareTo" (jolt-list b)))
           (jolt-compare-incomparable a b)))))
 
+;; What the refusal names (converters.ss jolt-compare-incomparable).
+(set! comparable-class?
+  (lambda (x)
+    (let ((c (jolt-class-name x))) (and (string? c) (jch-isa? c "java.lang.Comparable")))))
+;; The local and zoned dates compare as their chronology-neutral interfaces.
+(set! compare-to-class
+  (lambda (x)
+    (let* ((c (jolt-class-label x))
+           (p (assoc c '(("java.time.LocalDate" . "java.time.chrono.ChronoLocalDate")
+                         ("java.time.LocalDateTime" . "java.time.chrono.ChronoLocalDateTime")
+                         ("java.time.ZonedDateTime" . "java.time.chrono.ChronoZonedDateTime")))))
+      (if p (cdr p) c))))
+
 ;; The PUBLIC clojure.core/type — Clojure's (or (:type meta) (class x)). This is the
 ;; java host layer's job: the core taxonomy (natives-meta.ss jolt-type, kept under
 ;; __type-tag for print-method) is JVM-free, and the JVM class mapping lives HERE,
