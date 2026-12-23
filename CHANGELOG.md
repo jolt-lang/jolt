@@ -552,6 +552,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with no value quote the key too.
 - `PrintStream`'s `print` and `println` of a number write its digits. They wrote
   the character with that code.
+- A `PrintStream` never throws an `IOException`. A write after `close`, or one its
+  target fails, is dropped and `checkError` answers true, and a second `close` does
+  nothing. Writes after `close` still reached the target, and its exception came out
+  of `print`. One made with autoFlush flushes after every text and array write, not
+  only `println`.
+- A prompt written with `(.print System/out "name> ")`, or with `write`, `printf` or
+  `append`, shows before the program waits for the answer. On a terminal `System/out`
+  and `System/err` now show every write at once, and a read of standard input first
+  writes out what a pipe or a file has not been sent yet. The prompt stayed hidden
+  until a newline or a `flush`. Output to a pipe or a file is still buffered.
+- Reading from `System/in` or `*in*` after `System/in` is closed throws
+  `IOException` "Stream closed" from `read-line`, `slurp` and `io/copy` too. They
+  threw a `RuntimeException` with Chez Scheme's message.
+- `(PrintStream. file)` and `(PrintStream. name)` open the file, with a charset too,
+  and a `nil` or anything else that is no `OutputStream` is refused.
+- `spit`, `io/copy` of text, `io/writer` and `PrintWriter.` work on a `PrintStream`
+  over a stream of your own. They threw.
+- `(java.util.Date. 5.5)` is refused, as is a ratio or an integer past the long
+  range. `java.sql.Timestamp.` and `java.sql.Date.` cast any number to a long, so
+  5.5 is 5, not 6, and refuse an argument count they have no constructor for.
 - `Random` and `SecureRandom` honour the bound of `.nextInt(origin, bound)`, and
   refuse one that is not above its origin.
 - `.read(buf, off, len)` on every reader and stream checks the region before it

@@ -33,9 +33,25 @@
       (unless jolt-stdin-port-memo
         (set! jolt-stdin-port-memo (standard-input-port (buffer-mode block))))))
   jolt-stdin-port-memo)
+;; Before a read that takes what PORT, the stdin port, already holds and waits
+;; only when that is nothing.
+(define-syntax jolt-stdin-about-to-read
+  (syntax-rules ()
+    ((_ port)
+     (when (fx=? (binary-port-input-count port) 0)
+       (jolt-show-process-output!)))))
 (define (in-stream-port self)
   (let ((p (vector-ref (jhost-state self) 0)))
-    (if (eq? p 'stdin) (jolt-stdin-binary-port) p)))
+    (if (eq? p 'stdin)
+        (let ((port (jolt-stdin-binary-port)))
+          (jolt-stdin-about-to-read port)
+          port)
+        p)))
+;; SELF, before a read that may wait whatever its port holds: to the end of the
+;; input, or for a count.
+(define (in-stream-reading-on self)
+  (when (eq? (vector-ref (jhost-state self) 0) 'stdin) (jolt-show-process-output!))
+  self)
 ;; state: #(port mark-supported? mark-pos). mark/reset are only honoured for a
 ;; source that declares support, which on the JVM means ByteArrayInputStream
 ;; (and BufferedInputStream) but NOT FileInputStream — a Chez file port is
@@ -420,10 +436,10 @@
                              (n (in-stream-read-some! self port tmp 0 len)))
                         (if (eof-object? n) -1
                             (begin (ja-bv->bytes! tmp 0 buf off n) (->num n))))))))))))
-   (cons "readAllBytes" (lambda (self) (let ((bv (get-bytevector-all (in-stream-live-port self))))
+   (cons "readAllBytes" (lambda (self) (let ((bv (get-bytevector-all (in-stream-live-port (in-stream-reading-on self)))))
                                          (na-byte-array (if (eof-object? bv) (make-bytevector 0) bv)))))
    (cons "skip" (lambda (self n)
-                  (let ((port (in-stream-live-port self)) (n (jolt-box-long n)))
+                  (let ((port (in-stream-live-port (in-stream-reading-on self))) (n (jolt-box-long n)))
                     (or (in-stream-skip-on-channel! self port n)
                         (in-stream-skip-by-seek! self port n)
                         (->num (in-stream-skip-by-reading! port n))))))
@@ -460,7 +476,7 @@
            (if (= 1 (length args))
                (let ((len (jolt-box-int (car args))))
                  (when (< len 0) (throw-jvm (quote IllegalArgumentException) "len < 0"))
-                 (let ((bv (get-bytevector-n (in-stream-live-port self) len)))
+                 (let ((bv (get-bytevector-n (in-stream-live-port (in-stream-reading-on self)) len)))
                    (na-byte-array (if (eof-object? bv) (make-bytevector 0) bv))))
                ;; (b off len) -> the count actually read, 0 at EOF (never -1)
                (let* ((buf (car args))
@@ -468,7 +484,7 @@
                       (len (jolt-box-int (caddr args))))
                  (check-from-index-size off len (ja-len buf) #f)
                  (if (eqv? len 0) (->num 0)
-                     (let ((bv (get-bytevector-n (in-stream-live-port self) len)))
+                     (let ((bv (get-bytevector-n (in-stream-live-port (in-stream-reading-on self)) len)))
                        (if (eof-object? bv) (->num 0)
                            (let ((n (bytevector-length bv)))
                              (ja-bv->bytes! bv 0 buf off n)
@@ -476,7 +492,7 @@
    ;; transferTo drains this stream into an OutputStream and answers the count.
    (cons "transferTo"
          (lambda (self out)
-           (let ((bv (get-bytevector-all (in-stream-live-port self))))
+           (let ((bv (get-bytevector-all (in-stream-live-port (in-stream-reading-on self)))))
              (if (eof-object? bv) (->num 0)
                  (let ((n (bytevector-length bv)))
                    (if (out-stream? out)
@@ -2516,38 +2532,138 @@
                 p #f)))))))
 
 ;; --- java.io.PrintStream ------------------------------------------------------
-;; A byte stream that renders values as text. state #(target autoflush): the target
-;; is anything answering write/flush — an out-stream, a port-writer, or a PROXY
-;; over one, which is what clojure.tools.logging's log-stream builds. Writes go
-;; through record-method-dispatch rather than a direct call so a proxy's override
-;; is the thing that runs.
+;; A byte stream that renders values as text. The target is anything answering
+;; write/flush — an out-stream, a port-writer, or a PROXY over one, which is what
+;; clojure.tools.logging's log-stream builds. Writes go through
+;; record-method-dispatch rather than a direct call so a proxy's override is the
+;; thing that runs.
+;; State is #(target autoflush? charset closed? trouble? kind); an image from
+;; before has the first two or three.
+(define (ps-slot self i)
+  (let ((st (jhost-state self))) (and (fx> (vector-length st) i) (vector-ref st i))))
+(define (ps-slot-set! self i v)
+  (let ((st (jhost-state self)))
+    (if (fx> (vector-length st) i)
+        (vector-set! st i v)
+        (let ((new (make-print-stream-state (vector-ref st 0) (vector-ref st 1) (ps-charset self))))
+          (vector-set! new i v)
+          (jhost-state-set! self new)))))
+(define (make-print-stream-state target autoflush? charset)
+  (vector target autoflush? charset #f #f (ps-target-kind target)))
 (define (ps-target self) (vector-ref (jhost-state self) 0))
 (define (ps-autoflush? self) (vector-ref (jhost-state self) 1))
 ;; the charset the ctor named, or #f for UTF-8 (System.out and System.err have none)
-(define (ps-charset self)
-  (let ((st (jhost-state self))) (and (> (vector-length st) 2) (vector-ref st 2))))
+(define (ps-charset self) (ps-slot self 2))
+;; #t once close is done, 'closing while it runs
+(define (ps-closed? self) (eq? (ps-slot self 3) #t))
+(define (ps-trouble! self) (ps-slot-set! self 4 #t))
+;; What the target is: 'process (a port-writer: it takes text, and keeps its own
+;; failure), 'memory (a ByteArrayOutputStream, which has none), 'stream (any other
+;; out-stream) or 'object, whose methods are called by name. The last two can raise
+;; an IOException.
+(define (ps-target-kind t)
+  (cond ((not (jhost? t)) 'object)
+        ((string=? (jhost-tag t) "port-writer") 'process)
+        ((not (string=? (jhost-tag t) "out-stream")) 'object)
+        ((vector-ref (jhost-state t) 1) 'memory)
+        (else 'stream)))
+(define (ps-kind self) (or (ps-slot self 5) (ps-target-kind (ps-target self))))
 (define (print-stream? x) (and (jhost? x) (string=? (jhost-tag x) "print-stream")))
-(define (ps-emit self str)
+;; ensureOpen, and what the JDK does with the target's IOException: neither is
+;; raised, both set what checkError answers.
+(define-syntax ps-guarded
+  (syntax-rules ()
+    ((_ self* body ...)
+     (let* ((self self*) (st (jhost-state self)))
+       (cond
+         ((and (fx> (vector-length st) 5)
+               (or (eq? (vector-ref st 5) 'process) (eq? (vector-ref st 5) 'memory))
+               (not (eq? (vector-ref st 3) #t)))
+          body ...)
+         ((ps-closed? self) (ps-trouble! self))
+         (else (swallow-io-exception self ps-trouble! (lambda () body ...))))
+       jolt-nil))))
+(define (ps-write-bytes self bv)
+  (let ((t (ps-target self)))
+    (cond
+      ((not (eq? (ps-kind self) 'object)) (out-stream-write! t bv))
+      ;; a proxy's own write, as the dispatcher would find it
+      ((and (not (fx=? (caar method-dispatch-arms) arm-priority-user-override))
+            (reify-method-ref t "write"))
+       => (lambda (f) (jolt-invoke f t (na-byte-array bv) (->num 0) (->num (bytevector-length bv)))))
+      (else
+       (record-method-dispatch t "write"
+         (list->cseq (list (na-byte-array bv) (->num 0) (->num (bytevector-length bv))))))))
+  (when (ps-autoflush? self) (ps-flush-target self)))
+(define (ps-flush-target self)
+  (record-method-dispatch (ps-target self) "flush" jolt-nil))
+(define (ps-put self str)
   (let ((t (ps-target self)))
     ;; a port-writer is jolt's process stream and takes text; every other target
     ;; is a byte stream, so encode.
-    (if (and (jhost? t) (string=? (jhost-tag t) "port-writer"))
-        (display str (port-writer-port t))
+    (if (eq? (ps-kind self) 'process)
+        (let ((p (port-writer-port t)))
+          (if (jolt-terminal-port? p)
+              (begin (display str p) (flush-output-port p))
+              (display str p)))
         ;; through write(byte[],int,int), the overload the JVM's PrintStream
         ;; hands its encoded text to
-        (let ((bv (let ((cs (ps-charset self))) (if cs (charset-encode-bv str cs) (string->utf8 str)))))
-          (record-method-dispatch t "write"
-            (list->cseq (list (na-byte-array bv) (->num 0) (->num (bytevector-length bv)))))))
-    jolt-nil))
-(define (ps-flush! self)
-  (record-method-dispatch (ps-target self) "flush" jolt-nil)
-  jolt-nil)
+        (ps-write-bytes self
+          (let ((cs (ps-charset self))) (if cs (charset-encode-bv str cs) (string->utf8 str)))))))
+(define (ps-emit self str) (ps-guarded self (ps-put self str)))
+(define (ps-flush! self) (ps-guarded self (ps-flush-target self)))
 (define (ps-emit-line self str)
-  (ps-emit self str)
   ;; autoFlush flushes on println, which is what makes a PrintStream over a
   ;; logging proxy emit one record per line.
-  (when (ps-autoflush? self) (ps-flush! self))
+  (ps-guarded self
+    (ps-put self str)
+    (when (ps-autoflush? self) (ps-flush-target self))))
+(define (ps-format self a rest)
+  ;; a closed stream does not look at the format
+  (if (ps-closed? self)
+      (ps-trouble! self)
+      (jvm-format-pieces a rest (lambda (piece) (ps-emit self piece))))
+  self)
+(define (ps-write self x . rest)
+  (cond
+    ;; the text a writer over this stream hands on (spit, a BufferedWriter, a
+    ;; PrintWriter)
+    ((string? x) (ps-emit self (sink-text self (writer-piece-range self x rest))))
+    (else
+     (ps-guarded self
+       ;; write(byte[]) is write(b, 0, b.length) on the JVM's PrintStream; the
+       ;; int and the ranged forms pass through
+       (record-method-dispatch (ps-target self) "write"
+         (list->cseq (if (and (null? rest) (jolt-array? x) (eq? (jolt-array-kind x) 'byte))
+                         (list x (->num 0) (->num (ja-len x)))
+                         (cons x rest))))
+       ;; with autoFlush an array flushes, and a byte when it is a newline; a
+       ;; terminal shows either
+       (when (or (and (ps-autoflush? self) (or (not (number? x)) (eqv? (jnum->exact x) 10)))
+                 (and (eq? (ps-kind self) 'process)
+                      (jolt-terminal-port? (port-writer-port (ps-target self)))))
+         (ps-flush-target self))))))
+;; Runs once, even when closing the target closes this stream again.
+(define (ps-close self)
+  (unless (ps-slot self 3)
+    (ps-slot-set! self 3 'closing)
+    ;; a high surrogate still waiting for its low one
+    (let ((tail (sink-text self "")))
+      (unless (string=? tail "") (ps-emit self tail)))
+    (ps-flush! self)
+    (ps-guarded self (record-method-dispatch (ps-target self) "close" jolt-nil))
+    (ps-slot-set! self 3 #t))
   jolt-nil)
+;; flush, then what has gone wrong: a target that is a PrintStream answers for
+;; both, and System/out's port-writer says whether the process stream has failed.
+(define (ps-check-error self)
+  (let ((t (ps-target self)) (open? (not (ps-closed? self))))
+    (when open? (ps-flush! self))
+    (if (and open? (print-stream? t))
+        (ps-check-error t)
+        (or (ps-slot self 4)
+            (and (eq? (ps-kind self) 'process)
+                 (jolt-truthy? (record-method-dispatch t "checkError" jolt-nil)))))))
 (register-host-methods! "print-stream"
   (list
    (cons "print" (lambda (self x) (ps-emit self (sink-text self (print-piece x)))))
@@ -2555,50 +2671,40 @@
                      (ps-emit-line self (string-append (sink-text self (if (null? xs) "" (print-piece (car xs))))
                                                        "\n"))))
    ;; printf and format are the same call, and both answer the stream
-   (cons "printf" (lambda (self a . rest)
-                    (jvm-format-pieces a rest (lambda (piece) (ps-emit self piece)))
-                    self))
-   (cons "format" (lambda (self a . rest) (jvm-format-pieces a rest (lambda (piece) (ps-emit self piece))) self))
-   (cons "append" (lambda (self x . rest) (ps-emit self (append-text x rest)) self))
-   (cons "write" (lambda (self x . rest)
-                   (let ((t (ps-target self)))
-                     ;; write(byte[]) is write(b, 0, b.length) on the JVM's
-                     ;; PrintStream; the int and the ranged forms pass through
-                     (record-method-dispatch t "write"
-                       (list->cseq (if (and (null? rest) (jolt-array? x) (eq? (jolt-array-kind x) 'byte))
-                                       (list x (->num 0) (->num (ja-len x)))
-                                       (cons x rest)))))
-                   ;; a written newline autoflushes too, as on the JVM
-                   (when (and (ps-autoflush? self) (number? x)
-                              (= (jnum->exact x) 10))
-                     (ps-flush! self))
-                   jolt-nil))
-   (cons "flush" (lambda (self) (ps-flush! self)))
-   (cons "close" (lambda (self)
-                   ;; a high surrogate still waiting for its low one
-                   (let ((tail (sink-text self "")))
-                     (unless (string=? tail "") (ps-emit self tail)))
-                   (ps-flush! self)
-                   (record-method-dispatch (ps-target self) "close" jolt-nil) jolt-nil))
-   ;; flush, then the target's own answer when it has one (System/out's
-   ;; port-writer says whether the process stream has failed)
-   (cons "checkError" (lambda (self)
-                        (ps-flush! self)
-                        (let ((t (ps-target self)))
-                          (and (jhost? t) (host-method-ref (jhost-tag t) "checkError")
-                               (jolt-truthy? (record-method-dispatch t "checkError" jolt-nil))))))
+   (cons "printf" (lambda (self a . rest) (ps-format self a rest)))
+   (cons "format" (lambda (self a . rest) (ps-format self a rest)))
+   (cons "append" (lambda (self x . rest) (ps-emit self (sink-text self (append-text x rest))) self))
+   (cons "write" ps-write)
+   (cons "flush" ps-flush!)
+   (cons "close" ps-close)
+   (cons "checkError" ps-check-error)
    (cons "toString" host-object-tostring)))
+(define (make-print-stream target autoflush? charset)
+  (make-jhost "print-stream" (make-print-stream-state target autoflush? charset)))
 ;; (PrintStream. out) / (PrintStream. out autoFlush) / (PrintStream. out autoFlush
 ;; charset), the charset a Charset or its name; text is encoded through it, with
 ;; "?" for a character it cannot hold, as the JVM's PrintStream writes.
+;; (PrintStream. file) / (PrintStream. file charset), a File or its name, opens it
+;; as a FileOutputStream.
+(define ps-output-stream (jolt-symbol #f "java.io.OutputStream"))
+(define (ps-charset-arg x)
+  (let ((name (charset-arg-name x))) (io-check-encoding! name) name))
 (reg-ctor! '("PrintStream" "java.io.PrintStream")
-  (lambda (out . rest)
-    (make-jhost "print-stream"
-                (vector out (and (pair? rest) (jolt-truthy? (car rest)))
-                        (and (pair? rest) (pair? (cdr rest))
-                             (let ((name (charset-arg-name (cadr rest))))
-                               (io-check-encoding! name)
-                               name))))))
+  (lambda args
+    (define (none) (throw-no-ctor "java.io.PrintStream"))
+    (unless (<= 1 (length args) 3) (none))
+    (let ((out (car args)) (rest (cdr args)))
+      (cond
+        ((jolt-nil? out) (throw-jvm 'NullPointerException "Null output stream"))
+        ((or (string? out) (jolt-file? out))
+         (when (and (pair? rest) (pair? (cdr rest))) (none))
+         (let ((cs (and (pair? rest) (ps-charset-arg (car rest)))))
+           (make-print-stream (host-new "java.io.FileOutputStream" out) #f cs)))
+        ((not (or (htable? out) (jolt-truthy? (instance-check ps-output-stream out)))) (none))
+        ((and (pair? rest) (not (boolean? (car rest)))) (none))
+        (else
+         (make-print-stream out (and (pair? rest) (car rest))
+                            (and (pair? rest) (pair? (cdr rest)) (ps-charset-arg (cadr rest)))))))))
 
 ;; --- System/in, System/out, System/err ---------------------------------------
 ;; The three streams the JVM hands every program. jolt had out and err as bare
@@ -2631,7 +2737,7 @@
         (cons "setIn" (lambda (v) (sys-set-in! v)))))
 (sys-set-in! system-in-stream)
 (for-each (lambda (p)
-            (sys-set-stream! (car p) (make-jhost "print-stream" (vector (cdr p) #t))))
+            (sys-set-stream! (car p) (make-print-stream (cdr p) #t #f)))
           (list (cons "out" system-out-writer) (cons "err" system-err-writer)))
 
 ;; --- *in*: the reader over System/in ----------------------------------------
@@ -2722,13 +2828,30 @@
       (when (eqv? (lookahead-u8 port) 10) (get-u8 port))
       (set-box! stdin-pending-lf v)))
 
+;; A thunk for the next byte of PORT, the stdin port, after jolt-stdin-about-to-read.
+;; A line can end past what the port holds, so it counts down to the byte that
+;; has to be waited for.
+(define-syntax stdin-byte-getter
+  (syntax-rules ()
+    ((_ port)
+     (let ((held (binary-port-input-count port)))
+       (lambda ()
+         (if (fx=? held 0)
+             (begin
+               (jolt-stdin-about-to-read port)
+               (let ((b (get-u8 port)))
+                 (set! held (binary-port-input-count port))
+                 b))
+             (begin (set! held (fx- held 1)) (get-u8 port))))))))
+
 ;; System/in is an ordinary in-stream, so its bytes come straight off the port.
 ;; The dispatched twin below is the same loop over .read; kept apart because this
 ;; one is the one a piped read-line loop runs a million times, and reading the
 ;; byte through a passed-in procedure instead of inline costs it a quarter.
 (define (stdin-line-from-port v port)
+  (define next (stdin-byte-getter port))
   (jolt-stdin-wait-ready! port)
-  (let loop ((b (stdin-first-byte v (lambda () (get-u8 port))))
+  (let loop ((b (stdin-first-byte v next))
              (buf (make-bytevector stdin-line-cap0))
              (cap stdin-line-cap0)
              (i 0))
@@ -2740,10 +2863,10 @@
        (let ((grown (make-bytevector (fx* cap 2))))
          (bytevector-copy! buf 0 grown 0 cap)
          (bytevector-u8-set! grown i b)
-         (loop (get-u8 port) grown (fx* cap 2) (fx+ i 1))))
+         (loop (next) grown (fx* cap 2) (fx+ i 1))))
       (else
         (bytevector-u8-set! buf i b)
-        (loop (get-u8 port) buf cap (fx+ i 1))))))
+        (loop (next) buf cap (fx+ i 1))))))
 
 ;; Anything else System/setIn was handed — a proxy, a library's stream shim — is
 ;; read through its own .read, so an override is seen. One byte at a time, so the
@@ -2806,7 +2929,7 @@
   (lambda ()
     (let ((v (vector-ref stdin-cell 0)))
       (if (in-stream? v)
-          (stdin-line-from-port v (in-stream-port v))
+          (stdin-line-from-port v (in-stream-live-port v))
           (stdin-line-from-stream v)))))
 
 ;; The characters of System/in that have already arrived, for a .read of *in*:
@@ -2847,9 +2970,9 @@
   (lambda ()
     (let ((v (vector-ref stdin-cell 0)))
       (if (in-stream? v)
-          (let ((port (in-stream-port v)))
+          (let ((port (in-stream-live-port v)))
             (jolt-stdin-wait-ready! port)
-            (stdin-chunk v (lambda () (get-u8 port))
+            (stdin-chunk v (stdin-byte-getter port)
                          (lambda () (and (unbox jolt-stdin-poll-ok)
                                          (eq? (unbox jolt-stdin-poll-port) port)
                                          (input-port-ready? port)))
@@ -3320,6 +3443,7 @@
           (let ((grown (make-bytevector (max (+ held want) (* 2 (bytevector-length log))))))
             (bytevector-copy! log 0 grown 0 held)
             (set! log grown)))
+        (when (eq? src jolt-stdin-port-memo) (jolt-stdin-about-to-read src))
         (let ((n (get-bytevector-some! src log held want)))
           (unless (eof-object? n) (set! end (+ end n))))))
     (define (open-replay-port! src)
@@ -3614,7 +3738,7 @@
             ((reader-adapter? src) (drain-reader src))
             ;; IOFactory's char[]: a CharArrayReader over it
             ((and (jolt-array? src) (eq? (jolt-array-kind src) 'char)) (char-array->string src))
-            ((in-stream? src) (decode-bytevector (let ((bv (get-bytevector-all (in-stream-port src))))
+            ((in-stream? src) (decode-bytevector (let ((bv (get-bytevector-all (in-stream-live-port (in-stream-reading-on src)))))
                                                    (if (eof-object? bv) (make-bytevector 0) bv))
                                                  (slurp-encoding opts)))
             ;; a reify/proxy InputStream: its bytes through its own read, as the
@@ -3931,7 +4055,7 @@
 ;; A byte source copies byte-exact to a byte/file destination (no lossy text
 ;; round-trip); otherwise the content is read as text. UTF-8 bridges byte<->char.
 (define (input-bytes input)   ; bytevector for a byte source, else #f
-  (cond ((in-stream? input) (let ((bv (get-bytevector-all (in-stream-port input)))) (if (eof-object? bv) (make-bytevector 0) bv)))
+  (cond ((in-stream? input) (let ((bv (get-bytevector-all (in-stream-live-port (in-stream-reading-on input))))) (if (eof-object? bv) (make-bytevector 0) bv)))
         ((user-in-stream? input) (user-in-stream-bytes input))
         ((bytevector? input) input)
         ((and (jolt-array? input) (eq? (jolt-array-kind input) 'byte)) (na-bytearray->bv input))
@@ -3971,7 +4095,7 @@
 ;; through it held 100 MB (test/zip_memory_test.clj, the copy arms).
 (define copy-chunk-bytes 8192)
 (define (stream-source-port input)
-  (cond ((in-stream? input) (values (in-stream-port input) (lambda () #f)))
+  (cond ((in-stream? input) (values (in-stream-live-port (in-stream-reading-on input)) (lambda () #f)))
         ((user-in-stream? input) (values (in-stream-source-port input) (lambda () #f)))
         ((jfile? input) (let ((p (open-file-input-port (path-of input))))
                           (values p (lambda () (close-port p)))))
@@ -4011,9 +4135,8 @@
     ;; for byte — (io/copy System/in System/out) is the cat. The other text sinks
     ;; are java.io.Writers and take characters, as they do on the JVM.
     ((print-stream? output)
-     (let ((bv (input-bytes input)))
-       (record-method-dispatch output "write"
-         (list->cseq (list (if bv (na-bv->bytearray bv) (input-text input enc)))))))
+     (record-method-dispatch output "write"
+       (list->cseq (list (na-bv->bytearray (or (input-bytes input) (input-text-bytes input enc)))))))
     ((and (jhost? output) (text-sink-tag? (jhost-tag output)))
      (record-method-dispatch output "write" (list->cseq (list (input-text input enc)))))
     ;; a reify/proxy OutputStream takes bytes through write(byte[],int,int), as

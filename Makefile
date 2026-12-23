@@ -2791,6 +2791,11 @@ printperf:
 # than a wall-clock floor — 4x the appends should cost ~4x, not ~16x — so unlike
 # the probes above it is meaningful on a loaded machine. Still manual, to keep
 # the default gate free of timing. See the script header.
+#
+# It also bounds a build of 100 40-char pieces against one plain copy of them. That
+# bar was 0.7x clojure.string/join until join got 2.3x faster (a189a44f4, v0.8.34)
+# and an unchanged builder failed it; the reference is now a copy the script does
+# itself, so only the builder moves the ratio.
 sbperf:
 	@$(CHEZ) --script test/chez/string-builder-perf.ss
 
