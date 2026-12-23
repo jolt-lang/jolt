@@ -2229,13 +2229,25 @@
 ;; the source roots or raised: a provider that cannot deliver must not swallow
 ;; somebody else's registration with it. Answers whether anything was held, which
 ;; is a change to what the registry says and so a reason for the caller to retry.
+;;
+;; One replay runs at a time, and the lock is held while the registrations run, not
+;; only while the list is taken. A context that found the list already taken used
+;; to answer at once and look again while the replay was still running, and miss:
+;; eight futures reaching a class whose install namespace a plain require had
+;; loaded before the autoload got one value and seven misses. It now waits for
+;; that replay to finish. lib-claims-mu cannot be the lock, because a replayed
+;; registration takes it (lib-pending-claimer). A registration loads nothing and
+;; waits on no other context, so a replay cannot block on a context waiting
+;; here.
+(define lib-replay-mu (make-mutex))
 (define (lib-replay-deferred! p)
-  (let ((held (jolt-with-mutex lib-claims-mu
-                (let ((h (hashtable-ref lib-deferred-tbl p '())))
-                  (hashtable-delete! lib-deferred-tbl p)
-                  h))))
-    (for-each (lambda (t) (t)) (reverse held))
-    (pair? held)))
+  (jolt-with-mutex lib-replay-mu
+    (let ((held (jolt-with-mutex lib-claims-mu
+                  (let ((h (hashtable-ref lib-deferred-tbl p '())))
+                    (hashtable-delete! lib-deferred-tbl p)
+                    h))))
+      (for-each (lambda (t) (t)) (reverse held))
+      (pair? held))))
 
 ;; The provider whose install namespace is loading on THIS thread, or #f. A
 ;; provider registers its classes as its install namespace loads, and the
@@ -2281,9 +2293,24 @@
 (define (lib-with-install-ns-mark ns thunk)
   (let ((p (lib-provider-by-install-ns ns)))
     (if p
-        (parameterize ((lib-loading-mark (cons p (lib-ctx))))
-          (guard (c (#t (lib-note-provider-failed! p c) (raise c)))
-            (thunk)))
+        (let ((r (parameterize ((lib-loading-mark (cons p (lib-ctx))))
+                   (guard (c (#t (lib-note-provider-failed! p c) (raise c)))
+                     (thunk)))))
+          ;; Replay the registrations held against an autoloaded provider HERE,
+          ;; while the loader still holds the load (loader.ss ldr-end-load! runs
+          ;; after this returns), and outside the mark, so they pass the
+          ;; registration guard as somebody else's (jolt#914). A context that
+          ;; missed one of the provider's classes waits on this load
+          ;; (lib-await-provider-load!), so it wakes with them in. Left to
+          ;; lib-load-provider! after the load, a waiter that woke while the
+          ;; claimer was still replaying found the held list already taken,
+          ;; looked again and missed: six futures resolving java.time.Instant
+          ;; through jolt-lang/time got one value and five "No dependency
+          ;; provides java.time.Instant". A plain require before any autoload
+          ;; leaves them held, since the claim has not settled.
+          (when (eq? (jolt-with-mutex lib-claims-mu (unbox (vector-ref p 3))) 'ok)
+            (lib-replay-deferred! p))
+          r)
         (thunk))))
 
 ;; An install namespace that raised while an autoload of its provider was
@@ -2458,9 +2485,11 @@
 ;; it already has, and raises on a require cycle between two loaders. Whether
 ;; the load is still running cannot decide whether to look again: a context can
 ;; miss while the provider is loading and only get here after it has finished,
-;; and it must look again too. So this answers #t whenever the provider loaded,
-;; and its callers look again once (host-static-ref, host-new): a class the
-;; provider never registers misses on that retry and gets the ordinary message.
+;; and it must look again too. So this answers #t whenever the provider's claim
+;; settled 'ok, and its callers look again once (host-static-ref, host-new): a
+;; class the provider never registers misses on that retry and gets the ordinary
+;; message. host-static-ref asks on a MEMBER miss too, since a class lands with
+;; its first member and a context can find it before the rest are in.
 ;;
 ;; Except for the loading context itself, missing one of its provider's classes
 ;; before it has registered it: it gets #f, since its require would only answer
@@ -2482,11 +2511,14 @@
                (and p (eq? (unbox (vector-ref p 3)) 'ok) p)))))
     (and p
          (not (eq? p (lib-loading-provider)))
-         (find-ns-file (vector-ref p 0))
          (begin
-           (lib-run-install! p)
+           ;; an install namespace off the source roots has no load to wait
+           ;; for, but its claim settled all the same and the held
+           ;; registrations are replayed
+           (when (find-ns-file (vector-ref p 0))
+             (lib-run-install! p))
            ;; registrations held against the claim, which the claimer may not
-           ;; have replayed yet
+           ;; have replayed yet, or may be replaying now
            (lib-replay-deferred! p)
            #t))))
 
@@ -2834,6 +2866,12 @@
                   ((not (eq? v host-static-miss)) (static-value v))
                   ;; a member a lazy host shim adds to this class (Runtime/getRuntime)
                   ((lazy-shims-static! class member) (host-static-ref* class member autoload?))
+                  ;; The class is in, but its provider may still be loading, or
+                  ;; the registrations held against its claim still replaying:
+                  ;; the class lands with its first member and the rest follow.
+                  ;; Wait for both, as for a class miss, and look again once.
+                  ((and autoload? (lib-await-provider-load! class))
+                   (host-static-ref* class member #f))
                   (else (throw-jvm (quote IllegalArgumentException) (string-append "No matching field or method: " class "/" member)))))
               ;; class miss — autoload the provider that declares the class (the
               ;; java.time base, jolt.socket, or a library that installs it) and

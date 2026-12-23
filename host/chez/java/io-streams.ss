@@ -1470,7 +1470,7 @@
 (register-host-methods! "char-writer"
   (list
    (cons "write" (lambda (self x . rest)
-                   (put-string (char-writer-live-port self) (sink-text self (writer-piece-range x rest)))
+                   (put-string (char-writer-live-port self) (sink-text self (writer-piece-range self x rest)))
                    jolt-nil))
    (cons "append" (lambda (self x . rest)
                     (put-string (char-writer-live-port self)
@@ -1489,6 +1489,8 @@
    (cons "close" (lambda (self)
                    (let ((port (char-writer-port self)))
                      (unless (port-closed? port)
+                       ;; a high surrogate still waiting for its low one
+                       (put-string port (sink-text self ""))
                        (flush-output-port port)
                        ;; before the downstream close, which may close the
                        ;; stream the sink's buffered bytes are bound for
@@ -2597,7 +2599,11 @@
                      (ps-flush! self))
                    jolt-nil))
    (cons "flush" (lambda (self) (ps-flush! self)))
-   (cons "close" (lambda (self) (ps-flush! self)
+   (cons "close" (lambda (self)
+                   ;; a high surrogate still waiting for its low one
+                   (let ((tail (sink-text self "")))
+                     (unless (string=? tail "") (ps-emit self tail)))
+                   (ps-flush! self)
                    (record-method-dispatch (ps-target self) "close" jolt-nil) jolt-nil))
    ;; flush, then the target's own answer when it has one (System/out's
    ;; port-writer says whether the process stream has failed)
