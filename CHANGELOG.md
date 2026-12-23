@@ -123,6 +123,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A literal of millions of elements compiles under the default stack limit.**
+  `eval` of a quoted list, vector, set, map or `java.util` collection, or of a
+  constant collection literal, used stack for each element and threw
+  `StackOverflowError` past about a million (#2433).
 - **`clojure.data.json` refuses a callback resumed after the read moved on.**
   A `key-fn` or `value-fn` that captured a continuation with `jolt.scheme`'s
   `call/cc`, resumed after the read had gone on, parsed on from wherever the

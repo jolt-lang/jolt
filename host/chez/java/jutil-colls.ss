@@ -218,7 +218,9 @@
               (loop (cdr xs) (cons (jutil-ev (car xs)) (cons (jutil-ek (car xs)) acc)))))
         xs)))
 ;; emitted by literals.clj emit-quoted-java-coll
-(define (jolt-java-map-fill! m . kvs)
+;; (in rows, past the size it renders as one call: jolt-rows)
+(define (jolt-java-map-fill! m . kvs) (jolt-java-map-fill-kvs! m kvs))
+(define (jolt-java-map-fill-kvs! m kvs)
   (let loop ((kvs kvs))
     (if (null? kvs) m
         (begin (record-method-dispatch m "put" (jolt-list (car kvs) (cadr kvs)))
@@ -226,10 +228,10 @@
 ;; what that emitted code answers, for the on-demand analyzer (ondemand.ss):
 ;; a new collection of x's class, each element through quoted
 (define (jutil-rebuild x quoted)
-  (let ((class (jutil-rebuild-class x)) (items (map quoted (jutil-rebuild-items x))))
+  (let ((class (jutil-rebuild-class x)) (items (map-flat quoted (jutil-rebuild-items x))))
     (if (eq? (jutil-coll-kind x) 'map)
-        (apply jolt-java-map-fill! (host-new class) items)
-        (host-new class (apply jolt-vector items)))))
+        (jolt-java-map-fill-kvs! (host-new class) items)
+        (host-new class (list->jolt-vector items)))))
 
 ;; ---- reduce-kv ----------------------------------------------------------------
 ;; IKVReduce is extended to java.util.Map: (reduce-kv f init a-HashMap) walks its

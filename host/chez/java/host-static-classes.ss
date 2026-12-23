@@ -1182,7 +1182,7 @@
         ((hm-props? self) (with-props self (hm-keys-ordered* self)))
         (else (hm-keys-ordered* self))))
 (define (hm-pairs-ordered self)          ; ((k . v) ...) in the map's order
-  (define (pairs) (let ((t (hm-tbl self))) (map (lambda (k) (cons k (hashtable-ref t k jolt-nil))) (hm-keys-ordered* self))))
+  (define (pairs) (let ((t (hm-tbl self))) (map-flat (lambda (k) (cons k (hashtable-ref t k jolt-nil))) (hm-keys-ordered* self))))
   (cond ((hm-chm? self) (with-chm self (pairs)))
         ((hm-props? self) (with-props self (pairs)))
         (else (pairs))))
