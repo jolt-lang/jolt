@@ -336,15 +336,12 @@
 ;; procedure-argument evaluation order is unspecified (in practice right-to-left),
 ;; but Clojure evaluates collection-literal elements left to right, so a literal
 ;; like [(read r) (read r)] over side-effecting reads must bind in source order.
-;; Delegates to ordered-call (needs-order?): wrap in a let* of fresh temps only
-;; when two or more operands could have observable effects, so a literal over
-;; locals/consts stays un-wrapped. `nodes` are the item IR nodes (for the
+;; literals/ordered-literal does it through ordered-call (needs-order?): wrap in
+;; a let* of fresh temps only when two or more operands could have observable
+;; effects, so a literal over locals/consts stays un-wrapped. `nodes` are the item IR nodes (for the
 ;; side-effect check); each is emitted once here.
 (defn- emit-ordered [ctor nodes]
-  (ordered-call nodes (mapv emit nodes)
-    (fn [strs]
-      (or (literals/large-ctor-call ctor strs)
-          (str "(" ctor (if (empty? strs) "" (str " " (str/join " " strs))) ")")))))
+  (literals/ordered-literal ctor (vec nodes) (mapv emit nodes)))
 
 ;; A def's :meta is a jolt map value. Non-empty? (a plain def carries {}).
 (defn- jmeta-nonempty? [m] (and (map? m) (pos? (count m))))

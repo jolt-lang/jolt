@@ -9,6 +9,7 @@
                      form-bigdec-value? form-bigdec-value-source form-inst-value? form-inst-value-source
                      form-uuid-value? form-uuid-value-source form-float-value? form-float-value-double]]
             [jolt.backend-scheme.names :refer [chez-str-lit]]
+            [jolt.backend-scheme.calls :refer [ordered-call row-orderer]]
             [jolt.backend-scheme.hoist :refer [hoist-const hoisted-line-text]]))
 
 (defn emit-const [v]
@@ -69,13 +70,45 @@
       (if (= 1 (count rows))
         (str "(jolt-rows " depth " " (nth rows 0) ")")
         (recur (inc depth) rows)))))
-(defn large-ctor-call
+(defn- large-ctor-call
   "The text of CTOR applied to the texts ARGS in rows, or nil when they are few
   enough for a plain call or CTOR has no list-taking twin."
   [ctor args]
   (when (> (bounded-count (inc rows-limit) args) rows-limit)
     (when-let [f (get list-ctors ctor)]
       (str "(" f " " (rows-text args) ")"))))
+;; Elements whose evaluation order shows are let*-bound in source order, and Chez
+;; compiles one long let* in time quadratic in its length. So a large literal of
+;; those is cut into rows of ordered-row-size, each a thunk with a let* of its
+;; own that Chez compiles as its own procedure; jolt-run-rows (collections.ss)
+;; calls them in order.
+(def ^:private ordered-row-size 32)
+(defn- large-ordered-call
+  "As large-ctor-call, for ARGS evaluated in order. ORDER-ROW takes the start and
+  end index of a row and a fn of its operand texts, and answers the row's text
+  with the operands bound in order."
+  [ctor args order-row]
+  (let [n (count args)]
+    (when (> n rows-limit)
+      (when-let [f (get list-ctors ctor)]
+        (str "(" f " (jolt-run-rows "
+             (rows-text (mapv (fn [i]
+                                (str "(lambda () "
+                                     (order-row i (min n (+ i ordered-row-size))
+                                                (fn [strs] (str "(vector " (str/join " " strs) ")")))
+                                     ")"))
+                              (range 0 n ordered-row-size)))
+             "))")))))
+(defn ordered-literal
+  "The text of CTOR applied to the vector STRS, the emitted texts of vector NODES,
+  with the elements evaluated left to right: in rows when there are many."
+  [ctor nodes strs]
+  (or (when-let [order-row (row-orderer nodes strs)]
+        (large-ordered-call ctor strs order-row))
+      (ordered-call nodes strs
+        (fn [strs]
+          (or (large-ctor-call ctor strs)
+              (str "(" ctor (if (empty? strs) "" (str " " (str/join " " strs))) ")"))))))
 (defn- quoted-call [ctor args]
   (or (large-ctor-call ctor args)
       (str "(" ctor " " (str/join " " args) ")")))

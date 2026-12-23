@@ -306,7 +306,7 @@
                   "keyword-t?" "mark-macro!" "set-var-meta!" "throw-jvm"
                   "def-var-linked!" "amap-slots->pmap"
                   ;; large literals (literals.clj large-ctor-call)
-                  "jolt-rows" "list->jolt-list" "list->jolt-vector" "kvs->jolt-hash-map"
+                  "jolt-rows" "jolt-run-rows" "list->jolt-list" "list->jolt-vector" "kvs->jolt-hash-map"
                   "kvs->jolt-hash-map-checked" "list->jolt-hash-set" "list->jolt-hash-set-checked"
                   "jolt-java-map-fill-kvs!"
                   ;; the per-arity record slot accessors and their setters,

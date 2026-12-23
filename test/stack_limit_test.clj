@@ -134,9 +134,23 @@
     (check "a large list keeps the reader's position, as a small one does"
            (let [pos (fn [n] (meta (load-string (str "(quote (" (str/join " " (range n)) "))"))))]
              (and (:line (pos 1000)) (= (pos 3) (pos 1000)))))
-    (check "elements with effects evaluate in order"
+    (doseq [n [512 513 544 545 20000]]
+      (check (str n " elements with effects evaluate in order")
+             (do (reset! ticks 0)
+                 (= (range 1 (inc n)) (eval (vec (repeat n (list `tick))))))))
+    (check "a map's keys and values evaluate in order, over a local"
            (do (reset! ticks 0)
-               (= (range 1 601) (eval (vec (repeat 600 (list `tick)))))))
+               (let [m (eval (list 'let '[k 7]
+                                   (into {} (for [i (range 400)] [[i (list `tick)] (list '+ 'k (list `tick))]))))]
+                 ;; whichever entry comes first, its value runs right after its key
+                 (and (= 400 (count m)) (= 800 @ticks)
+                      (every? (fn [[[_ a] b]] (= b (+ 7 (inc a)))) m)))))
+    (check "an element that throws stops the ones after it"
+           (do (reset! ticks 0)
+               (and (= :thrown (try (eval (vec (concat (repeat 600 (list `tick)) ['(throw (ex-info "x" {}))]
+                                                       (repeat 600 (list `tick)))))
+                                    (catch clojure.lang.ExceptionInfo _ :thrown)))
+                    (= 600 @ticks))))
     (check "a duplicate key is still refused"
            (= IllegalArgumentException
               (try (eval (list 'let '[x 1] (into #{'x} (range 600)))) :built

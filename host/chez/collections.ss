@@ -1895,6 +1895,16 @@
       (if (pam-literal-kvs? kvs n)
           (amap-slots->pmap (amap-from-kvs kvs n))
           (hash-from-kvs kvs)))))
+;; The elements of a large literal whose elements must evaluate in order: THUNKS
+;; each evaluate a row of them and answer it as a vector (literals.clj
+;; large-ordered-call).
+(define (jolt-run-rows thunks)
+  (let loop ((ts thunks) (acc '()))
+    (if (null? ts)
+        (reverse acc)
+        (let* ((row ((car ts))) (n (vector-length row)))
+          (let fill ((i 0) (acc acc))
+            (if (fx=? i n) (loop (cdr ts) acc) (fill (fx+ i 1) (cons (vector-ref row i) acc))))))))
 ;; The one- and two-entry shapes are fixed arities so a dynamic literal of that
 ;; size ({:a x :b y}, the commonest) builds without a rest list.
 (define jolt-hash-map
