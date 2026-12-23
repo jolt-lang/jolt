@@ -503,6 +503,11 @@
 ;; forgets is caught rather than discovered by an image that will not write.
 (for-each (lambda (p) (register-proc-name! (cdr p) "clojure.core" (car p)))
           (list (cons "seq" jolt-seq)
+                  ;; def-var!'d as jolt.host's (natives-seq.ss), which names
+                  ;; them first; the clojure.core vars hold the same procedures,
+                  ;; and an arity error or (str mapv) names those
+                  (cons "mapv" core-mapv)
+                  (cons "group-by" core-group-by)
                   ;; the op registry's alength (natives-array.ss): value-position
                   ;; alength compiles to it, so an image needs its name
                   (cons "alength" jolt-alength)

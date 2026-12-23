@@ -64,11 +64,13 @@
 ;; 0.7 KB against 1.6 µs / 6.2 KB over 32 elements, and 535 µs / 0.9 MB against
 ;; 1317 µs / 4.6 MB over 26k — the lazy map's cells and the seq->list copy are
 ;; what the old body paid for. The transient gate pins the per-element bytes.
-(defn mapv
-  ([f coll] (persistent! (reduce (fn [v o] (conj! v (f o))) (transient []) coll)))
-  ([f c1 c2] (into [] (map f c1 c2)))
-  ([f c1 c2 c3] (into [] (map f c1 c2 c3)))
-  ([f c1 c2 c3 & colls] (into [] (apply map f c1 c2 c3 colls))))
+;; It is now the host's procedure (natives-seq.ss core-mapv): f can capture a
+;; continuation, so the results go onto an immutable list and the vector is
+;; built once after, which a resumed fold sees as it was; a transient there
+;; would be conj!ed by both passes, or after persistent!. The var holds that
+;; procedure itself, so its frame reads as clojure.core/mapv; the doc and
+;; arglists come from 91-docs.clj.
+(def mapv jolt.host/mapv)
 
 ;; clojure.core's fixed arities: the variadic-only form sent every
 ;; (update m k f x) through apply.
@@ -79,7 +81,8 @@
   ([m k f x y z] (assoc m k (f (get m k) x y z)))
   ([m k f x y z & more] (assoc m k (apply f (get m k) x y z more))))
 
-;; set: build through a transient, like clojure.core. The compiler uses it off
+;; set: build as into does (a transient for a realized source, an immutable
+;; gather first for one that can run user code mid-fold: seq.ss jolt-into). The compiler uses it off
 ;; the emit path (backend bare-native-names, type inference), so unlike boolean it
 ;; can live here — compiling this tier never calls set, and by the time those
 ;; callers run the tier is bound.
@@ -93,5 +96,6 @@
   (cond
     (nil? coll) #{}
     (set? coll) (with-meta coll nil)
-    ;; the reference's reduce1, which asks an IReduceInit but no protocol
-    :else (persistent! (clojure.core/__reduce1 conj! (transient #{}) coll))))
+    ;; the reference's reduce1, which asks an IReduceInit but no protocol: a
+    ;; type extended to CollReduce alone is walked as its seq
+    :else (into #{} (jolt.host/reduce1-source coll))))

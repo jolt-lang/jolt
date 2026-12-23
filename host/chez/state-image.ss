@@ -95,11 +95,15 @@
 (define jolt-image-format-version 19)
 (define jolt-image-read-versions '(2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19))
 
+;; (k v k v ...) of ((k . v) ...), without a stack frame an entry
+(define (image-entries->kvs entries)
+  (let loop ((r (reverse entries)) (kvs '()))
+    (if (null? r) kvs (loop (cdr r) (cons (caar r) (cons (cdar r) kvs))))))
 ;; A map the walk rebuilds, from (key . value) entries in iteration order, in the
 ;; mode the original had: a literal's rules would turn a small hash map into an
 ;; array map, changing its class and its order.
 (define (image-map-in-mode array? entries)
-  (let ((kvs (apply append (map (lambda (e) (list (car e) (cdr e))) entries))))
+  (let ((kvs (image-entries->kvs entries)))
     (if array? (jolt-array-map-build kvs) (jolt-hash-map-build kvs))))
 
 ;; --- classification -----------------------------------------------------------
@@ -2219,7 +2223,7 @@
                                 ((hash-map) (image-map-in-mode #f pairs))
                                 ((array-map) (image-map-in-mode #t pairs))
                                 ((map) (apply jolt-hash-map
-                                              (apply append (map (lambda (e) (list (car e) (cdr e))) pairs))))
+                                              (image-entries->kvs pairs)))
                                 (else (pset-from-pairs pairs)))))
                     (hashtable-set! memo x coll)
                     (image-meta-copy! x coll)
@@ -2728,8 +2732,7 @@
                           #f)
            (let ((nx (if dirty
                          (apply jolt-hash-map
-                                (apply append (map (lambda (e) (list (car e) (cdr e)))
-                                                   (reverse entries))))
+                                (image-entries->kvs (reverse entries)))
                          x)))
              (hashtable-set! memo x nx)
              (when dirty (image-meta-copy! x nx))

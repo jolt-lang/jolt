@@ -3547,7 +3547,7 @@
 ;; any seq) becomes a reader over (apply str …). Mirrors io.clj's reader. Returns
 ;; a StringReader (host-static.ss jhost) so .read/.mark/.reset and slurp work.
 (define (seq-source->string x)
-  (apply string-append (map jolt-str-render-one (seq->list x))))
+  (strings-append (map jolt-str-render-one (seq->list x))))
 ;; io/reader returns an in-memory StringReader (the full Reader contract incl.
 ;; (read), mark/reset and pushback). The streaming java.io.FileReader /
 ;; BufferedReader classes (io-streams.ss) read a Chez port directly when a caller
@@ -4553,7 +4553,7 @@
           (and (char=? (string-ref x i) #\%) (not (and in? keep-scope-id?))))
         (let loop ((i 0) (in? #f))
           (cond
-            ((>= i n) (apply string-append (reverse out)))
+            ((>= i n) (strings-append (reverse out)))
             ;; a RUN of escapes is one UTF-8 sequence, so it decodes as one
             ((escape-at? i in?)
              (let run ((j i) (bytes '()))
@@ -4875,7 +4875,7 @@
   (let ((n (string-length s)))
     (let loop ((i 0) (acc '()))
       (if (>= i n)
-          (apply string-append (reverse acc))
+          (strings-append (reverse acc))
           (let ((c (string-ref s i)))
             (loop (+ i 1)
                   (cons (if (or (ok? c)
@@ -4939,7 +4939,7 @@
           (when path (emit! (uri-quote path uri-path-char?)))
           (when query (emit! "?" (uri-quote query uri-uric?)))))
     (when fragment (emit! "#" (uri-quote fragment uri-uric?)))
-    (apply string-append (reverse out))))
+    (strings-append (reverse out))))
 ;; A scheme makes the URI absolute, and an absolute URI's path must be rooted —
 ;; the JDK's checkPath, which catches (URI. "https" "x.example" "a" nil) before
 ;; the parser turns the missing "/" into a nonsense authority.

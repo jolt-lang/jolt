@@ -2247,7 +2247,7 @@
   (lambda (src . _)
     (make-jhost "string-reader"
       (vector (cond ((string? src) src)
-                    ((jolt-array? src) (apply string-append (map jolt-str-render-one (seq->list (jolt-seq src)))))
+                    ((jolt-array? src) (strings-append (map jolt-str-render-one (seq->list (jolt-seq src)))))
                     (else (jolt-str-render-one src)))
               0 0 #f))))
 ;; Slot 3 is set on the string-reader io/reader hands back over an in-memory
@@ -3359,7 +3359,7 @@
         s
         (let loop ((i 0) (out '()))
           (if (>= i len)
-              (apply string-append (reverse out))
+              (strings-append (reverse out))
               (let ((j (min len (+ i width))))
                 (loop j (cons (substring s i j) (if (null? out) out (cons sep out))))))))))
 (define (b64-decode x alphabet mime?)
@@ -5304,7 +5304,7 @@
 (register-class-arm!
   (lambda (x) (and (jolt-transient? x) #t))
   (lambda (x)
-    (case (jolt-transient-kind x)
+    (case (jolt-transient-shape x)
       ((vec) "clojure.lang.PersistentVector$TransientVector")
       ;; a transient over an array-mode map carries its insertion order
       ((map) (if (jolt-transient-array-map? x)
@@ -5355,11 +5355,11 @@
             ((string=? short "ITransientCollection")
              (if (jolt-transient? val) #t 'pass))
             ((string=? short "ITransientVector")
-             (if (and (jolt-transient? val) (eq? 'vec (jolt-transient-kind val))) #t 'pass))
+             (if (and (jolt-transient? val) (eq? 'vec (jolt-transient-shape val))) #t 'pass))
             ((or (string=? short "ITransientMap") (string=? short "ITransientAssociative"))
-             (if (and (jolt-transient? val) (eq? 'map (jolt-transient-kind val))) #t 'pass))
+             (if (and (jolt-transient? val) (eq? 'map (jolt-transient-shape val))) #t 'pass))
             ((string=? short "ITransientSet")
-             (if (and (jolt-transient? val) (eq? 'set (jolt-transient-kind val))) #t 'pass))
+             (if (and (jolt-transient? val) (eq? 'set (jolt-transient-shape val))) #t 'pass))
             (else 'pass)))
         'pass)))
 ;; (seq a-HashMap) walks its entrySet, like RT.seqFrom over a java.util.Map: the

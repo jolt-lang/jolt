@@ -19,7 +19,5 @@
       (close-port devcache-image-port)
       (when (let ((m (getenv "JOLT_DEVCACHE"))) (and m (not (string=? m ""))))
         (display "devcache: using target/dev/flat.so\n" (current-error-port)))
-      ;; The collector policy, as the binary's launcher installs it (rt.ss).
-      (jolt-install-gc-policy!)
       (load "host/chez/cli-tail.ss"))
     (load "host/chez/cli.ss"))

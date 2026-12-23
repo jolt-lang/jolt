@@ -127,6 +127,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   or suffix, as `(.parseHex (.withPrefix (HexFormat/of) "%") "%20%2f%20")` does on
   the JDK. Only a format with no delimiter, prefix or suffix needs an even
   length; this one raised "string length not even".
+- **`clojure.data.json` refuses a callback resumed after the read moved on.**
+  A `key-fn` or `value-fn` that captured a continuation with `jolt.scheme`'s
+  `call/cc`, resumed after the read had gone on, parsed on from wherever the
+  input then was: it answered wrong data, or failed with an unrelated EOF or
+  "transient used after persistent!" error. `read` and `read-str` now throw an
+  `IllegalStateException` saying the continuation cannot be resumed. A read
+  that resumes nothing is unaffected, as is a fiber or go block parking inside a
+  callback. `jolt.scheme`'s docs now say what a multi-shot continuation can
+  replay: folds over values can, I/O can't, and a lazy seq whose realization
+  was escaped ends at that chunk, as the JVM's does after the fn throws.
 - **`into` and `vec` can be resumed by a continuation.** When a lazy seq's
   mapping fn, or a source's own `reduce`, captured a continuation with
   `jolt.scheme`'s `call/cc`, resuming it after `into` returned failed with
@@ -136,7 +146,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   self-reducing source, now fold such a source onto an immutable list and build
   the target at the end. A resumed continuation sees the output as it was when
   it was captured. A realized source, such as a collection or a seq over a vector
-  or list, still folds straight onto a transient.
+  or list, still folds straight onto a transient. `mapv`, `set`, `group-by`,
+  `frequencies`, a sorted map's many-entry `conj` and `clojure.edn`'s `:readers`
+  walk are now resumable the same way. The rework makes `mapv` up to 1.7x faster,
+  and `group-by` and `into` from a lazy seq 10-25% faster.
 - **A fn whose body calls lazytest's `expect` with one argument no longer runs
   out of memory as it loads** (a regression in 0.8.35). `(expect x)` expands to
   `(expect x nil)`, which hands its own `&form` on, so the expansion holds the
@@ -318,6 +331,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   never a partition's count, as on the JVM.
 - `vswap!` refuses a value that is no volatile, `(unchecked-char \a)` is `\a`,
   and `(unchecked-float nil)` names the method the JVM does.
+- **Runaway recursion stops at 64MB of stack by default**, or at 80% of the heap
+  ceiling where that is less. The default was the 80% alone, which grew with the
+  machine: 6.8GB on a 32GB one, for each thread. 64MB is up to about 8 million
+  of the smallest frames, 2-3 million of a typical function's, or 20 thousand
+  nested `try`s. `JOLT_STACK_LIMIT` still sets it or turns it off (#2408).
+- `apply list` and `list*`, reading a list, `apply str`, `str/replace` and
+  `String.repeat` no longer use stack for each element or match, which for a few million of them is more than the
+  limit. Nor does `jolt build --profile-use` reading a profile (#2408).
+- The stack limit counts all a deep stack holds. A recursion through `try`,
+  `binding` or a delay read as a small part of its size, so it met the heap
+  ceiling first, as an `OutOfMemoryError`, or ran on for minutes. The collector
+  also keeps its nursery small while a stack is deep, so a stack no longer passes
+  its limit by hundreds of megabytes unseen (#2408).
+- `bin/jolt` in source mode has a heap ceiling, as the built `jolt` does. It
+  ignored `JOLT_MAX_HEAP` and grew until the kernel killed it (#2408).
+- A caught `OutOfMemoryError` no longer keeps the stack it was thrown from, which
+  made the handler's next allocation run out again.
 - An exception caught under many open `try`s, `finally`s or forcing delays no
   longer costs time in proportion to how many are open. A catch leaves only the
   frames between the throw and itself, so a rethrow through 16,000 nested `try`s

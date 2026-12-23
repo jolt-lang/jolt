@@ -1593,7 +1593,11 @@
                      (begin
                        (index-int-check! idx)
                        (throw-jvm 'IndexOutOfBoundsException jolt-nil))))
-               (%r-jolt-nth (jolt-transient-buf coll) i)))
+               (%r-jolt-nth
+                 (if (eq? (jolt-transient-kind coll) 'fun)
+                     (fun-coll! coll)
+                     (jolt-transient-buf coll))
+                 i)))
          (%r-jolt-nth coll i)))
     ((coll i d)
      (if (jolt-transient? coll)
@@ -1602,7 +1606,12 @@
                (if (tvec-in-bounds? coll idx)
                    (tvec-ref coll idx)
                    (begin (index-int-check! idx) d)))
-             (%r-jolt-nth (jolt-transient-buf coll) i d))
+             (%r-jolt-nth
+               (if (eq? (jolt-transient-kind coll) 'fun)
+                   (fun-coll! coll)
+                   (jolt-transient-buf coll))
+               i
+               d))
          (%r-jolt-nth coll i d)))))
 
 (define %r-jolt-assoc1 jolt-assoc1)

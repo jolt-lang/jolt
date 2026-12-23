@@ -205,19 +205,93 @@
   ;; Its rf for an editable target conj!s onto a transient and completes with
   ;; persistent! and to's meta, so a value a self-reducing source answers in
   ;; place of the transient (a Reduced included) is persistent!'s
-  ;; ClassCastException. Here the fold for an editable target is into-acc's,
-  ;; with the same completion. For anything else it is conj, whose completion
+  ;; ClassCastException. Here the fold for an editable target is onto a fun
+  ;; transient (seq.ss), which the xform's steps can use as the JVM's, and
+  ;; which a resumed step sees as it was, with the same completion. For anything else it is conj, whose completion
   ;; is identity: that folds with into's conj (seq.ss into-conj-step) and
   ;; finishes in the completion. Either way the meta goes on in the
   ;; COMPLETION, so a value that skips it (halt-when's) comes back untouched.
   (let*-values (((editable?) (or (pvec? to) (pmap? to) (pset? to)))
+                ((fm) (and editable? (into-fun-mat to)))
                 ((step finish)
                  (if editable?
-                     (values into-acc-conj (lambda (c) (into-acc-finish to c)))
+                     (values (fun-step fm into-fun-identity jolt-conj!) jolt-persistent!)
                      (into-conj-step to from)))
                 ((conj-rf) (case-lambda ((c) (finish c)) ((c x) (step c x)))))
     (let ((xrf (jolt-invoke xform conj-rf)))
-      (jolt-invoke xrf (jolt-reduce xrf (if editable? (into-acc-start to) to) from)))))
+      (jolt-invoke xrf (jolt-reduce xrf (if editable? (make-fun-pending fm) to) from)))))
+
+;; clojure.core's transient folds that call a user fn per element: mapv's
+;; one-collection arity and group-by's key pass. The fn can capture a
+;; continuation, so they gather onto an immutable list and build the result
+;; after the fold, as into does: a resumed fold sees the output as it was.
+;; Both are the clojure.core vars' own procedures (00-kernel.clj, 20-coll.clj),
+;; with the fold in their own body, not in a tail call: a sample or a trace
+;; taken in f reads the frame as clojure.core/mapv (sample-test.clj). Not
+;; jolt- names: source-registry.ss drops a jolt-* frame as plumbing.
+;; One collection: a source driving its own reduce is handed the accumulator, so
+;; it folds onto a fun transient (seq.ss), pushing (f o), and as the JVM's does,
+;; (conj! v (f o)), once the reduce has touched it; persistent! finishes. Any other source's fold is jolt's own, which
+;; no user code sees, so it is a bare list (transient-test.ss pins mapv's bytes).
+;; More collections: (into [] (map f ...)), whose fold is into's.
+;; What reduce1 folds of COLL: its seq for a type extended to CollReduce alone,
+;; which reduce1 walks as one, else COLL. set folds it with into.
+(def-var! "jolt.host" "reduce1-source"
+  (lambda (coll)
+    (if (and (user-coll-reduce coll) (not (iface-method coll "reduce" 3))) (jolt-seq coll) coll)))
+(define mapv-fun-mat (make-fun-mat fun-items->pvec empty-pvec #f))
+(define core-mapv
+  (case-lambda
+    ((f coll)
+     (if (self-reducing? coll)
+         (fun-fold coll mapv-fun-mat (lambda (x) (jolt-invoke1 f x))
+                   (lambda (acc x) (jolt-conj! acc (jolt-invoke1 f x))))
+         (newest-first->pvec
+          (jolt-reduce (if (procedure? f)
+                           (lambda (acc x) (cons (jolt-site-kept (f x)) acc))
+                           (lambda (acc x) (cons (jolt-invoke1 f x) acc)))
+                       '() coll))))
+    ((f c1 c2) (jolt-into empty-pvec (jolt-map f c1 c2)))
+    ((f c1 c2 c3) (jolt-into empty-pvec (jolt-map f c1 c2 c3)))
+    ((f c1 c2 c3 . colls) (jolt-into empty-pvec (apply jolt-map f c1 c2 c3 colls)))))
+(def-var! "jolt.host" "mapv" core-mapv)
+;; group-by: the fold gathers each element with its key, (f x) . x, and the
+;; map is built after, from what was gathered, running no user code but the
+;; keys' own hash and equality. A key's first element is a persistent [x]; a
+;; second turns it into a group-bucket, the elements newest first, frozen into
+;; a vector at the end. A key not equal to itself (##NaN) misses on every
+;; lookup, so each occurrence gets its own [x] entry, as on the JVM, and the
+;; freeze misses it too. A source driving its own reduce is handed the
+;; accumulator, so it folds onto a fun transient (seq.ss), pushing (f x) . x,
+;; and as the JVM's does, (assoc! ret k (conj (get ret k []) x)), once the
+;; reduce has touched it; persistent! finishes.
+(define-record-type group-bucket (fields (mutable items)) (nongenerative jolt-group-bucket-v1))
+(define group-miss (list 'group-miss))
+(define (group-by-build pairs)
+  (let ((t (jolt-transient-new empty-pmap)))
+    (let loop ((ps pairs) (ks '()))
+      (if (pair? ps)
+          (let* ((k (caar ps)) (x (cdar ps)) (b (jolt-get t k group-miss)))
+            (cond ((eq? b group-miss) (tmap-put! t k (make-pvec (vector x))) (loop (cdr ps) (cons k ks)))
+                  ((group-bucket? b) (group-bucket-items-set! b (cons x (group-bucket-items b))) (loop (cdr ps) ks))
+                  (else (tmap-put! t k (make-group-bucket (list x (pvec-nth-in-range b 0))))
+                        (loop (cdr ps) ks))))
+          (for-each (lambda (k)
+                      (let ((b (jolt-get t k group-miss)))
+                        (when (group-bucket? b)
+                          (tmap-put! t k (newest-first->pvec (group-bucket-items b))))))
+                    ks)))
+    (jolt-persistent! t)))
+(define group-by-fun-mat (make-fun-mat (lambda (base pairs) (group-by-build (reverse pairs))) empty-pmap #f))
+(define (core-group-by f coll)
+  (if (self-reducing? coll)
+      (fun-fold coll group-by-fun-mat (lambda (x) (cons (jolt-invoke1 f x) x))
+                (lambda (acc x)
+                  (let ((k (jolt-invoke1 f x)))
+                    (jolt-assoc! acc k (jolt-conj1 (jolt-get acc k empty-pvec) x)))))
+      (group-by-build
+       (reverse (jolt-reduce (lambda (acc x) (cons (cons (jolt-invoke1 f x) x) acc)) '() coll)))))
+(def-var! "jolt.host" "group-by" core-group-by)
 
 ;; A native vector (including an RRB slice tagged as a SubVector) has its
 ;; own logical count and leaves. Only the predicate and mapper call out.

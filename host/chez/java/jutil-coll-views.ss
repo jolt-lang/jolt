@@ -643,7 +643,7 @@
   (cond ((eq? x self) (if map? "(this Map)" "(this Collection)")) ((jolt-nil? x) "null") (else (jolt-str-render-one x))))
 (define (abs-coll-string self)
   (let loop ((xs (abs-elems self)) (acc '()))
-    (if (null? xs) (string-append "[" (apply string-append (reverse acc)) "]")
+    (if (null? xs) (string-append "[" (strings-append (reverse acc)) "]")
         (loop (cdr xs) (cons (string-append (if (null? acc) "" ", ") (abs-elem-str self (car xs) #f)) acc)))))
 (define (abs-remove-first! self x)
   (let ((it (record-method-dispatch self "iterator" jolt-nil)))
@@ -711,7 +711,7 @@
           (list "hashCode" 0 (lambda (self) (->num (jolt-java-hashcode (abs-as-map self)))))
           (list "toString" 0 (lambda (self)
                                (let loop ((es (abs-map-entries self)) (acc '()))
-                                 (if (null? es) (string-append "{" (apply string-append (reverse acc)) "}")
+                                 (if (null? es) (string-append "{" (strings-append (reverse acc)) "}")
                                      (loop (cdr es) (cons (string-append (if (null? acc) "" ", ")
                                                                          (abs-elem-str self (jolt-nth (car es) 0) #t) "="
                                                                          (abs-elem-str self (jolt-nth (car es) 1) #t))
