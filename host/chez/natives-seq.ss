@@ -239,7 +239,7 @@
 (def-var! "jolt.host" "reduce1-source"
   (lambda (coll)
     (if (and (user-coll-reduce coll) (not (iface-method coll "reduce" 3))) (jolt-seq coll) coll)))
-(define mapv-fun-mat (make-fun-mat fun-items->pvec empty-pvec #f))
+(define mapv-fun-mat (make-fun-mat fun-items->pvec empty-pvec #f #f))
 (define core-mapv
   (case-lambda
     ((f coll)
@@ -267,31 +267,86 @@
 ;; reduce has touched it; persistent! finishes.
 (define-record-type group-bucket (fields (mutable items)) (nongenerative jolt-group-bucket-v1))
 (define group-miss (list 'group-miss))
-(define (group-by-build pairs)
-  (let ((t (jolt-transient-new empty-pmap)))
-    (let loop ((ps pairs) (ks '()))
-      (if (pair? ps)
-          (let* ((k (caar ps)) (x (cdar ps)) (b (jolt-get t k group-miss)))
-            (cond ((eq? b group-miss) (tmap-put! t k (make-pvec (vector x))) (loop (cdr ps) (cons k ks)))
-                  ((group-bucket? b) (group-bucket-items-set! b (cons x (group-bucket-items b))) (loop (cdr ps) ks))
-                  (else (tmap-put! t k (make-group-bucket (list x (pvec-nth-in-range b 0))))
-                        (loop (cdr ps) ks))))
-          (for-each (lambda (k)
-                      (let ((b (jolt-get t k group-miss)))
-                        (when (group-bucket? b)
-                          (tmap-put! t k (newest-first->pvec (group-bucket-items b))))))
-                    ks)))
+;; TICK is (tick put!) calling (put! k x) for each element, oldest first.
+(define (group-by-build tick)
+  (let ((t (jolt-transient-new empty-pmap)) (ks '()))
+    (tick
+      (lambda (k x)
+        (let ((b (jolt-get t k group-miss)))
+          (cond ((eq? b group-miss) (tmap-put! t k (make-pvec (vector x))) (set! ks (cons k ks)))
+                ((group-bucket? b) (group-bucket-items-set! b (cons x (group-bucket-items b))))
+                (else (tmap-put! t k (make-group-bucket (list x (pvec-nth-in-range b 0)))))))))
+    (for-each (lambda (k)
+                (let ((b (jolt-get t k group-miss)))
+                  (when (group-bucket? b)
+                    (tmap-put! t k (newest-first->pvec (group-bucket-items b))))))
+              ks)
     (jolt-persistent! t)))
-(define group-by-fun-mat (make-fun-mat (lambda (base pairs) (group-by-build (reverse pairs))) empty-pmap #f))
+(define (group-by-pairs runs)
+  (group-by-build (lambda (put!) (runs-for-each (lambda (p) (put! (car p) (cdr p))) (reverse runs)))))
+(define group-by-fun-mat (make-fun-mat (lambda (base runs) (group-by-pairs runs)) empty-pmap #f #f))
+;; A vector's or a chunked seq's keys gather a leaf at a time, each a list as the
+;; leaf is walked and then a vector beside the leaf, which holds its elements.
+;; A group is #(keys leaf offset), newest first.
+(define (group-by-groups groups)
+  (group-by-build
+    (lambda (put!)
+      (for-each (lambda (g)
+                  (let* ((ks (vector-ref g 0)) (leaf (vector-ref g 1)) (off (vector-ref g 2)) (n (vector-length ks)))
+                    (let loop ((i 0))
+                      (when (fx<? i n)
+                        (put! (vector-ref ks i) (vector-ref leaf (fx+ off i)))
+                        (loop (fx+ i 1))))))
+                (reverse groups)))))
+(define (group-by-leaves f v i groups)
+  (let loop ((i i) (groups groups))
+    (if (fx>=? i (pvec-cnt v))
+        groups
+        (let-values (((leaf off) (pv-leaf-for v i)))
+          (let ((n (fxmin (fx- (vector-length leaf) off) (fx- (pvec-cnt v) i))))
+            (let keys ((j 0) (ks '()))
+              (if (fx<? j n)
+                  (keys (fx+ j 1) (cons (jolt-invoke1 f (vector-ref leaf (fx+ off j))) ks))
+                  (loop (fx+ i n) (cons (vector (elems->vector ks n) leaf off) groups)))))))))
 (define (core-group-by f coll)
-  (if (self-reducing? coll)
-      (fun-fold coll group-by-fun-mat (lambda (x) (cons (jolt-invoke1 f x) x))
-                (lambda (acc x)
-                  (let ((k (jolt-invoke1 f x)))
-                    (jolt-assoc! acc k (jolt-conj1 (jolt-get acc k empty-pvec) x)))))
-      (group-by-build
-       (reverse (jolt-reduce (lambda (acc x) (cons (cons (jolt-invoke1 f x) x) acc)) '() coll)))))
+  (cond
+    ((self-reducing? coll)
+     (fun-fold coll group-by-fun-mat (lambda (x) (cons (jolt-invoke1 f x) x))
+               (lambda (acc x)
+                 (let ((k (jolt-invoke1 f x)))
+                   (jolt-assoc! acc k (jolt-conj1 (jolt-get acc k empty-pvec) x))))))
+    ((pvec? coll) (group-by-groups (group-by-leaves f coll 0 '())))
+    ;; KS and XS are the N unchunked elements since the last group
+    ((seq-source? coll)
+     (let loop ((s (jolt-seq coll)) (groups '()) (ks '()) (xs '()) (n 0))
+       (define (close)
+         (if (fx=? n 0) groups (cons (vector (elems->vector ks n) (elems->vector xs n) 0) groups)))
+       (cond
+         ((jolt-nil? s) (group-by-groups (close)))
+         ((and (cseq? s) (cseq-cvec s))
+          (let ((groups (group-by-leaves f (cseq-cvec s) (cseq-ci s) (close))) (cr (cseq-crest s)))
+            (loop (if cr (jolt-seq cr) jolt-nil) groups '() '() 0)))
+         ((fx=? n pv-width) (loop s (close) '() '() 0))
+         (else
+          (let* ((x (seq-first s)) (k (jolt-invoke1 f x)))
+            (loop (seq-step s) groups (cons k ks) (cons x xs) (fx+ n 1)))))))
+    (else (group-by-pairs (jolt-reduce (lambda (acc x) (cons (cons (jolt-invoke1 f x) x) acc)) '() coll)))))
 (def-var! "jolt.host" "group-by" core-group-by)
+;; update-vals: f's answers gather onto an immutable list, since f can capture a
+;; continuation, and the result is built after. A map keeps its own shape with
+;; each value replaced, so its order stays and no key is hashed again; a vector
+;; is a vector. A SubVector is no IEditableCollection, so it and any other
+;; source go into a map, as on the JVM, and a deftype that is one onto itself.
+(define (core-update-vals m f)
+  (define (vals) (jolt-reduce-kv (lambda (acc k v) (cons (jolt-invoke1 f v) acc)) '() m))
+  (jolt-with-meta
+    (cond ((pmap? m) (pmap-with-vals m (reverse (vals))))
+          ((and (pvec? m) (not (pvec-ent m))) (newest-first->pvec (vals)))
+          (else (jolt-reduce-kv (lambda (acc k v) (jolt-assoc acc k (jolt-invoke1 f v)))
+                                (if (and (jrec? m) (jrec-cl m "asTransient")) m empty-pmap)
+                                m)))
+    (jolt-meta m)))
+(def-var! "jolt.host" "update-vals" core-update-vals)
 
 ;; A native vector (including an RRB slice tagged as a SubVector) has its
 ;; own logical count and leaves. Only the predicate and mapper call out.
@@ -388,10 +443,9 @@
     (lambda (shape coll)
       (jolt-seq (partition* (car shape) (cadr shape) (caddr shape) (cadddr shape) coll)))))
 (define lz-partition-more
-  (register-lazy-src! 'partition-more
+  (register-lazy-src! 'partition-next
     (lambda (shape s)
-      (partition-walk (car shape) (cadr shape) (caddr shape) (cadddr shape)
-                      (jolt-seq (advance-by (cadr shape) s))))))
+      (partition-walk (car shape) (cadr shape) (caddr shape) (cadddr shape) s))))
 (define jolt-partition
   (case-lambda
     ((n coll) (partition-src n n #f #f coll))
@@ -416,11 +470,14 @@
                  (cseq-lazy (jolt-take n (list->cseq (append part (seq->list (jolt-seq pad)))))
                             (make-lazy-src lz-empty #f #f)))
                 (else jolt-empty-list))))))))
-(define (take-n n s)               ; -> (values list-of-first-n remaining-seq taken-count)
+;; The first n elements of S and what follows them, stepping past the n-th only
+;; when PAST? asks for that rest: a step realizes the next element.
+(define (take-n n s past?)         ; -> (values list-of-first-n remaining-seq taken-count)
   (let loop ((n n) (s s) (acc '()))
     (if (or (fx<=? n 0) (jolt-nil? s))
         (values (reverse acc) s (length acc))
-        (loop (fx- n 1) (seq-step s) (cons (seq-first s) acc)))))
+        (let ((acc (cons (seq-first s) acc)))
+          (loop (fx- n 1) (if (or past? (fx>? n 1)) (seq-step s) s) acc)))))
 (define (partition* n step has-pad pad coll) (partition-walk n step has-pad pad (jolt-seq coll)))
 ;; a top-level walk, not a named let, so a cell's tail can name it. The four
 ;; shape values ride in one slot as a list -- lazy-src carries three.
@@ -428,13 +485,16 @@
   (let ((shape (list n step has-pad pad)))   ; once per walk, not once per cell
    (let loop ((s s0))
     (if (jolt-nil? s) jolt-empty-list
-        (let-values (((part rest taken) (take-n n s)))
+        (let-values (((part rest taken) (take-n n s (fx>=? step n))))
           (cond
-            ;; full partition: emit it, advance `step` from its START. A size of
-            ;; 0 makes every partition the empty (take 0 s), (), not nil.
+            ;; full partition: emit it, with the seq `step` from its START, which
+            ;; the reference's (partition n step (nthrest s step)) realizes with
+            ;; the part. A size of 0 makes every partition the empty (take 0 s),
+            ;; (), not nil.
             ((fx=? taken n)
              (cseq-lazy (if (null? part) jolt-empty-list (list->cseq part))
-                        (make-lazy-src lz-partition-more shape s)))
+                        (make-lazy-src lz-partition-more shape
+                                       (if (fx>=? step n) (advance-by (fx- step n) rest) (advance-by step s)))))
             ;; short final partition with pad: top up to n from pad, then stop
             ((and has-pad (fx>? taken 0))
              (let ((padded (append part (take-list (- n taken) (jolt-seq pad)))))
@@ -468,11 +528,15 @@
 (define (jolt-comparator-fn cmp)
   (cond
     ((procedure? cmp) (lambda (a b) (jolt-site-kept (cmp a b))))
+    ;; the JVM's collection holds a null Comparator, refused when first called
+    ((jolt-nil? cmp)
+     (lambda (a b)
+       (jolt-throw (jolt-host-throwable "java.lang.NullPointerException"
+                     (jolt-null-invoke "java.util.Comparator.compare(Object, Object)" "this.comp")))))
     ((or (iface-method cmp "compare" #f) (jhost-compare-method? cmp))
      (lambda (a b) (record-method-dispatch cmp "compare" (jolt-list a b))))
     ((not (jolt-truthy? (jolt-invoke1 (var-deref "clojure.core" "ifn?") cmp)))
-     (jolt-cast-throw cmp "java.util.Comparator"
-                      (jolt-null-invoke "java.util.Comparator.compare(Object, Object)" "comp")))
+     (jolt-cast-throw cmp "java.util.Comparator"))
     (else (lambda (a b) (jolt-invoke2 cmp a b)))))
 (def-var! "clojure.core" "__comparator-fn" jolt-comparator-fn)
 ;; AFunction.compare's reading of an answer that is not a boolean: it casts it
@@ -540,18 +604,18 @@
 ;; A reference array is sorted where it stands: RT.sort's to-array hands back
 ;; an Object[] itself, so the JVM sorts the caller's array in place (a
 ;; primitive array is copied there too, and is here).
-;; Sort COLL with ORDER!, which orders a fresh vector in place (and calls
-;; nothing for fewer than two elements), and answer the sorted seq. A
-;; reference array gets the order written back, from a copy, so a key fn or
-;; comparator that throws leaves the array's elements as they were.
-(define (jolt-sort-coll coll order!)
+;; Sort COLL with ORDER, which is handed a fresh vector and answers one in
+;; order, that or another (and calls nothing for fewer than two elements), and
+;; answer the sorted seq. A reference array gets the order written back, from a
+;; copy, so a key fn or comparator that throws leaves the array's elements as
+;; they were.
+(define (jolt-sort-coll coll order)
   (let ((arr (ref-array-backing coll)))
     (if arr
         (let ((n (vector-length arr)))
           (if (fx=? n 0)
               jolt-empty-list
-              (let ((v (vector-copy arr)))
-                (order! v)
+              (let ((v (order (vector-copy arr))))
                 (let loop ((i 0))
                   (when (fx<? i n)
                     (vector-set! arr i (vector-ref v i))
@@ -560,7 +624,7 @@
         (let ((v (coll->sort-vec coll)))
           (if (not v)
               jolt-empty-list
-              (begin (order! v) (sort-vec->result v coll)))))))
+              (sort-vec->result (order v) coll))))))
 
 ;; clojure.lang.ArraySeq: RT.sort copies into an Object[], sorts it in place and
 ;; hands back that array's seq, so (class (sort …)) is an ArraySeq on the JVM.
@@ -579,7 +643,7 @@
     ((cmp coll) (jolt-sort* (if (jolt-nil? cmp) jolt-compare-less? (cmp->less cmp)) coll))))
 (define (jolt-sort* less? coll)
   (jolt-sort-coll coll
-    (lambda (v) (when (fx>? (vector-length v) 1) (vector-sort! less? v)))))
+    (lambda (v) (when (fx>? (vector-length v) 1) (vector-sort! less? v)) v)))
 
 ;; Specialize keyfn dispatch once per sort-by call rather than per element.
 (define (keyfn->proc keyfn)
@@ -603,30 +667,37 @@
 ;; sort-undecorate) so O(n log n) comparisons do not recompute keyfn (or
 ;; re-allocate key vectors from juxt). For n <= 1, neither keyfn nor cmp is
 ;; called (matching Clojure).
+;; V's elements as (key . x) in a vector of their own. The key fn can capture a
+;; continuation, so the pairs gather on an immutable list, and the vector the
+;; sort works in is made after: a resumed pass sorts and answers its own.
+(define (sort-by-decorate kf v n)
+  (let loop ((i 0) (acc '()))
+    (if (sa-ufx<? i n)
+        (let ((x (sa-uvector-ref v i))) (loop (sa-ufx+ i 1) (cons (cons (kf x) x) acc)))
+        (let ((dv (make-vector n)))
+          (let fill ((i (fx- n 1)) (ps acc))
+            (if (pair? ps) (begin (sa-uvector-set! dv i (car ps)) (fill (fx- i 1) (cdr ps))) dv))))))
 (define jolt-sort-by
   (case-lambda
     ((keyfn coll) (jolt-sort-by keyfn jolt-compare coll))
     ((keyfn cmp coll)
      (jolt-sort-coll coll
        (lambda (v)
-           (let ((n (vector-length v)))
-             (when (fx>? n 1)
+         (let ((n (vector-length v)))
+           (if (fx<=? n 1)
+               v
                (let ((less? (cmp->less cmp)))
                  (if (eq? keyfn jolt-identity-fn)
-                     (vector-sort! less? v)
-                     (let ((kf (keyfn->proc keyfn)))
-                       (let loop ((i 0))
-                         (when (sa-ufx<? i n)
-                           (let ((x (sa-uvector-ref v i)))
-                             (sa-uvector-set! v i (cons (kf x) x)))
-                           (loop (sa-ufx+ i 1))))
+                     (begin (vector-sort! less? v) v)
+                     (let* ((dv (sort-by-decorate (keyfn->proc keyfn) v n)))
                        (if (eq? less? jolt-compare-less?)
-                           (vector-sort! (lambda (a b) (jolt-compare-less? (car a) (car b))) v)
-                           (vector-sort! (lambda (a b) (less? (car a) (car b))) v))
+                           (vector-sort! (lambda (a b) (jolt-compare-less? (car a) (car b))) dv)
+                           (vector-sort! (lambda (a b) (less? (car a) (car b))) dv))
                        (let loop ((i 0))
                          (when (sa-ufx<? i n)
-                           (sa-uvector-set! v i (cdr (sa-uvector-ref v i)))
-                           (loop (sa-ufx+ i 1))))))))))))))
+                           (sa-uvector-set! dv i (cdr (sa-uvector-ref dv i)))
+                           (loop (sa-ufx+ i 1))))
+                       dv))))))))))
 (def-var! "jolt.host" "sort-by" jolt-sort-by)
 
 ;; identical?: reference identity (Clojure ==). eq? gives pointer identity over

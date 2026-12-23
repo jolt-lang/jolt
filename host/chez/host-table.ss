@@ -707,7 +707,9 @@
   (lambda (tree cmp cnt kvs keys-only?)
     (let* ((f (bt-batch-flat kvs (jolt-truthy? keys-only?)))
            (m (fxsrl (vector-length f) 1)))
-      (if (or (fx<? m bt-batch-min) (and (not (jolt-nil? tree)) (fx<? m cnt)))
+      ;; one at a time for a batch under half the tree's size, where a merge, which
+      ;; walks all of it, costs more
+      (if (or (fx<? m bt-batch-min) (and (not (jolt-nil? tree)) (fx<? (fx* 2 m) cnt)))
           (let loop ((i 0) (t tree) (c cnt))
             (if (fx=? i m)
                 (make-map-entry t c)
@@ -769,6 +771,24 @@
 ;; and a transducer sees that accumulator. halt-when hands it to its retf and
 ;; answers whatever its completion returns, neither of which a hidden buffer
 ;; could stand in for.
+;; Gather a source that runs user code as it realizes. Loading a batch onto a tree
+;; can rebuild all of it, so each batch (seq.ss gather-fold) goes onto the :conj-kvs
+;; buffer, a persistent vector between batches, and that is loaded at the end, or
+;; once it is many times the coll so far, which a source of few keys would fill.
+;; Loading early costs a merge later, so the floor is high: 32MB of buffer.
+(define sorted-pending 4194304)
+(define (sorted-into-gather to from)
+  (define (load to kvs) (meta-carry-conj to (sc-call to kw-op-assoc-all kvs)))
+  (let* ((step (sc-op to kw-op-conj-kvs))
+         (r (gather-fold from (cons to empty-pvec) (lambda (base) fun-batch) #f
+              (lambda (base runs)
+                (let ((kvs (jolt-persistent!
+                             (runs-reduce (lambda (acc x) (jolt-invoke2 step acc x))
+                                          (jolt-transient-new (cdr base)) runs))))
+                  (if (fx>? (pvec-cnt kvs) (fxmax sorted-pending (fx* 16 (scoll-cnt (car base)))))
+                      (cons (load (car base) kvs) empty-pvec)
+                      (cons (car base) kvs)))))))
+    (load (car r) (cdr r))))
 (define (sorted-into to xform from)
   (if xform
       (into-xform-conj to xform from)
@@ -786,13 +806,7 @@
           ((self-reducing? from)
            (let-values (((step finish) (into-conj-step to from)))
              (finish (jolt-reduce step to from))))
-          ;; Any other source that can run user code mid-fold (a lazy seq's fn)
-          ;; is gathered first (seq.ss into-gather), which a resumed continuation
-          ;; sees as it was, and the batch folds what was gathered, which runs no
-          ;; user code.
-          (else
-           (let ((runs (into-gather from)))
-             (sorted-into-batch to (lambda (f buf) (runs-reduce f buf runs)))))))))
+          (else (sorted-into-gather to from))))))
 ;; into is reduce's answer (seq.ss jolt-into), and the buffer stands in for the
 ;; coll the JVM's conj would have built. conj! answers the transient it is
 ;; handed, so the fold's answer is the buffer, or the buffer wrapped by a source
