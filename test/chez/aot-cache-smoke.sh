@@ -1819,9 +1819,7 @@ ls_want2='[java.lang.String true 0 3 (+ 1 2) 2 #'"'"'clojure.core/inc "clojure.c
 ls_want='[[:two 5] [:two 5] [a [:two x]] [true [:two 5]] 42 [3 7] [(+ 1 2) 7] 5 3 true "T" "T" "T" (rc/x [:two 6]) [:two 1] {:x [:two 2]}]'
 ls_1="$(ls_run "$ls_p")"; ls_2="$(ls_run "$ls_p")"
 ls_check "(ls-m) a tagged literal is its reader's value under a quote, in a macro and as code" \
-  "$(ls_out "$ls_1") / $(ls_out "$ls_2") $(ls_hits "$ls_2")" "$ls_want
-$ls_want2 / $ls_want
-$ls_want2 rc rd"
+  "$(ls_out "$ls_1") / $(ls_out "$ls_2") $(ls_hits "$ls_2")" "$ls_want $ls_want2 / $ls_want $ls_want2 rc rd"
 rm -rf "$ls_root"
 
 echo ""
