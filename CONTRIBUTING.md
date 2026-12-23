@@ -57,6 +57,11 @@ patches (Homebrew's, a distro's) still runs jolt, with the degradations
 it, unless `JOLT_REQUIRE_LOCKFREE_CHEZ=1` says the kernel must be patched, as CI
 does.
 
+MIR, the JIT for native regions, is patched too: `host/chez/mir-source.sh`
+applies `host/chez/mir-patches` to a copy of `vendor/mir` under `target/`, and
+everything that compiles MIR takes its sources from there. Leave the submodule's
+own tree alone; add a numbered patch instead.
+
 `make build` provisions [Chez Scheme](https://cisco.github.io/ChezScheme/) and a
 C compiler locally through [Makes](https://github.com/makeplus/makes), then
 builds the standalone binary. An explicit `CHEZ=/path/to/chez` (or

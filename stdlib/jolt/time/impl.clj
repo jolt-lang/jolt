@@ -92,6 +92,16 @@
 
 (defn- spec-of [v] (get @registry (type-of v)))
 
+(defn peer
+  "B, the argument of A's isBefore, isAfter or isEqual, when SAME? takes it, else
+  the JVM's exception for nil or a value of another class."
+  [same? a b]
+  (cond (same? b) b
+        (nil? b) (throw (NullPointerException. "other"))
+        :else (host/compare-refuse a b)))
+(defn compare-to "The compareTo method: compare, which nil is no value to." [a b]
+  (if (nil? b) (throw (NullPointerException. "other")) (compare a b)))
+
 (defn- same-type? [a b]
   (and (jt? a) (jt? b) (= (type-of a) (type-of b))))
 

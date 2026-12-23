@@ -57,47 +57,49 @@
                ((acc x) (set-box! buf (cons x (unbox buf))) acc)))
          (xrf (jolt-invoke xform rf)))
     ;; advance the source until buf holds output or the input is drained+completed.
-    (define (fill src acc completed)
-      (let loop ((src src) (acc acc) (completed completed))
+    ;; SRC is what is left with its first element already read when STARTED?: the
+    ;; step past it, which realizes the next, waits until an element is wanted, so
+    ;; none is realized past the one that filled buf or reduced.
+    (define (fill src acc completed started?)
+      (let loop ((src src) (acc acc) (completed completed) (started? started?))
         (cond
-          ((pair? (unbox buf)) (values src acc completed))
-          (completed (values src acc #t))
+          ((pair? (unbox buf)) (values src acc completed started?))
+          (completed (values src acc #t started?))
           ;; completion may flush. TransformerIterator completes with its own
           ;; nil accumulator, not the reduced value, so halt-when (which only
           ;; short-circuits a completion handed its halt map) passes it on and a
           ;; stateful xform downstream flushes, as on the JVM.
           ((jolt-reduced? acc)
            (jolt-invoke xrf jolt-nil)
-           (loop src jolt-nil #t))
+           (loop src jolt-nil #t started?))
+          (started? (loop (if multi? (map seq-step src) (seq-step src)) acc completed #f))
           ((not multi?)
            (if (jolt-nil? src)
-               (begin (jolt-invoke xrf acc) (loop src acc #t))   ; complete -> flush
-               (loop (seq-step src) (jolt-invoke xrf acc (seq-first src)) completed)))
+               (begin (jolt-invoke xrf acc) (loop src acc #t #f))   ; complete -> flush
+               (loop src (jolt-invoke xrf acc (seq-first src)) completed #t)))
           (else
            ;; lockstep: the first source to run dry completes the whole thing
            (if (let any-dry ((l src)) (and (pair? l) (or (jolt-nil? (car l)) (any-dry (cdr l)))))
-               (begin (jolt-invoke xrf acc) (loop src acc #t))   ; complete -> flush
-               (loop (map seq-step src)
-                     (apply jolt-invoke xrf acc (map seq-first src))
-                     completed))))))
+               (begin (jolt-invoke xrf acc) (loop src acc #t #f))   ; complete -> flush
+               (loop src (apply jolt-invoke xrf acc (map seq-first src)) completed #t))))))
     ;; Resolve the next chunk now (one fill pulls just enough input to emit or to
     ;; exhaust), so the result is a real cseq | empty — `empty` is jolt-empty-list
     ;; at the top (so an empty result still prints "()") and jolt-nil inside a tail
     ;; (the cseq terminator). The TAILS stay lazy, so an infinite source is fine.
-    (define (step src acc completed empty)
-      (let-values (((src2 acc2 comp2) (fill src acc completed)))
+    (define (step src acc completed started? empty)
+      (let-values (((src2 acc2 comp2 started2) (fill src acc completed started?)))
         (let ((out (reverse (unbox buf))))
           (set-box! buf '())
           (if (null? out)
               empty
               (let build ((o out))
                 (if (null? (cdr o))
-                    (cseq-lazy (car o) (lambda () (step src2 acc2 comp2 jolt-nil)))
+                    (cseq-lazy (car o) (lambda () (step src2 acc2 comp2 started2 jolt-nil)))
                     (cseq-lazy (car o) (lambda () (build (cdr o))))))))))
     ;; seq each source ONCE; the tails seq-step hands back are already ISeq or
     ;; cseq, so a deftype ISeq is walked by its own methods, never re-seq'd.
     (step (if multi? (map jolt-seq src0) (jolt-seq src0))
-          jolt-nil #f jolt-empty-list)))
+          jolt-nil #f #f jolt-empty-list)))
 
 ;; The 1-arity is `seq` except that an empty source yields () rather than nil, and
 ;; an argument that is already a seq is handed back untouched.

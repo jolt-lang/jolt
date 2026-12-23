@@ -4,6 +4,33 @@
 ;; define-jrec-family transformer is expansion-phase-hostile on Gambit;
 ;; its uses are pre-expanded here.
 
+(define-syntax jrec-prim-coerce
+  (syntax-rules ()
+    ((_ kind v)
+     (let ((k kind))
+       (cond
+         ((not k) v)
+         ((eq? k #t) (jolt-rec-dbl v))
+         ((fixnum? v) v)
+         (else (jolt->fx v)))))))
+
+(define-syntax jrec-prim-fits?
+  (syntax-rules ()
+    ((_ kind v)
+     (let ((k kind))
+       (cond
+         ((not k) #t)
+         ((eq? k #t) (flonum? v))
+         (else (fixnum? v)))))))
+
+(define-syntax jrec-flag-coerce
+  (syntax-rules ()
+    ((_ flags i v)
+     (let ((fs flags))
+       (jrec-prim-coerce
+         (and fs (fx< i (vector-length fs)) (vector-ref fs i))
+         v)))))
+
 (define-record-type (jrdesc make-jrdesc-rec jrdesc?)
   (fields tag fkeys index (mutable ptable))
   (nongenerative chez-jrdesc-v3))
@@ -522,11 +549,15 @@
 (define chez-protocol-methods-tbl
   (make-hashtable string-hash string=?))
 
-(define chez-record-dbl-tbl
+(define chez-record-prim-tbl
   (make-hashtable string-hash string=?))
 
-(define (chez-double-tag? t)
-  (and (string? t) (string=? t "double")))
+(define (chez-field-prim-kind t)
+  (and (string? t)
+       (cond
+         ((string=? t "double") #t)
+         ((string=? t "long") 'long)
+         (else #f))))
 
 (define chez-type-fields-tbl
   (make-hashtable string-hash string=?))
@@ -642,9 +673,9 @@
       (vector field-kws field-tags type-tag))
     (hashtable-set! chez-record-fields-tbl type-tag field-kws)
     (hashtable-set!
-      chez-record-dbl-tbl
+      chez-record-prim-tbl
       type-tag
-      (list->vector (map chez-double-tag? field-tags)))
+      (list->vector (map chez-field-prim-kind field-tags)))
     (when (hashtable-ref chez-record-type-tbl type-tag #f)
       (chez-record-field-kws-add! field-kws)))
   (chez-infer-registry-bump!))
@@ -663,7 +694,7 @@
     ((or (not tag) (jolt-nil-t? tag)) jolt-nil)
     ((string=? tag "num") "num")
     ((string=? tag "double") "double")
-    ((string=? tag "long") "num")
+    ((string=? tag "long") "long")
     ((or (string=? tag "String")
          (string=? tag "java.lang.String"))
      "str")
@@ -939,12 +970,10 @@
               (class-munge-name (keyword-t-name k)) " to "
               (if (jolt-nil? v) "null value" (jolt-class-label v)))))
         (if i
-            (let* ((flags (vector-ref (jrdesc-ifc-of inst) 15))
-                   (v2 (if (and flags
-                                (fx< i (vector-length flags))
-                                (vector-ref flags i))
-                           (jolt-rec-dbl v)
-                           v)))
+            (let ((v2 (jrec-flag-coerce
+                        (vector-ref (jrdesc-ifc-of inst) 15)
+                        i
+                        v)))
               (jrec-field-set! inst i v2)
               v2)
             (throw-jvm
@@ -966,12 +995,10 @@
   (let ((c (unbox site)))
     (if (and c (jrec? inst) (eq? (jrec-desc inst) (car c)))
         (let* ((i (cdr c))
-               (flags (vector-ref (jrdesc-ifc-of inst) 15))
-               (v2 (if (and flags
-                            (fx< i (vector-length flags))
-                            (vector-ref flags i))
-                       (jolt-rec-dbl v)
-                       v)))
+               (v2 (jrec-flag-coerce
+                     (vector-ref (jrdesc-ifc-of inst) 15)
+                     i
+                     v)))
           (jrec-field-set! inst i v2)
           v2)
         (let ((r (jolt-set-field! inst k v)))
@@ -1312,7 +1339,7 @@
            (not (exists
                   (lambda (nm) (find-method-any-protocol rtag nm))
                   jrec-map-method-names)))
-      (hashtable-ref chez-record-dbl-tbl tag #f)
+      (hashtable-ref chez-record-prim-tbl tag #f)
       (let ((m (find-method-any-protocol rtag "meta"))
             (w (find-method-any-protocol rtag "withMeta")))
         (and (or m w) (cons m w)))
@@ -1625,12 +1652,7 @@
       (else
        (let ((i (and (keyword? k) (jrec-field-index coll k))))
          (if i
-             (let ((v2 (let ((flags (vector-ref ifc 15)))
-                         (if (and flags
-                                  (fx< i (vector-length flags))
-                                  (vector-ref flags i))
-                             (jolt-rec-dbl v)
-                             v))))
+             (let ((v2 (jrec-flag-coerce (vector-ref ifc 15) i v)))
                (make-jrec-from-existing coll i v2 (jrec-ext coll)))
              (let ((ext (jrec-ext coll)))
                (make-jrec-from-existing
@@ -1907,6 +1929,18 @@
            (jreify-protos x)
            "clojure.lang.ISeq")
          (reify-class-isa? x "clojure.lang.ISeq")))
+    (else #f)))
+
+(define (self-sequential? x)
+  (cond
+    ((jrec? x)
+     (and (jrec-type-isa? x "clojure.lang.Sequential") #t))
+    ((jreify? x)
+     (and (or (reify-declares-class?
+                (jreify-protos x)
+                "clojure.lang.Sequential")
+              (reify-class-isa? x "clojure.lang.Sequential"))
+          #t))
     (else #f)))
 
 (define (self-iseq-abstract-first x)
@@ -2569,8 +2603,11 @@
     ((_ mk desc co slow (a ...) (i ...))
      (case-lambda
        ((a ...)
-        (mk desc jolt-nil 0 jolt-nil
-            (if (and co (vector-ref co i)) (jolt-rec-dbl a) a) ...))
+        (if (or (not co)
+                (and (jrec-prim-fits? (vector-ref co i) a) ...))
+            (mk desc jolt-nil 0 jolt-nil a ...)
+            (mk desc jolt-nil 0 jolt-nil
+                (jrec-prim-coerce (vector-ref co i) a) ...)))
        (args (slow args))))))
 
 (define (make-deftype-ctor name-sym field-kws . rest-args)
@@ -2582,8 +2619,9 @@
          (field-tags (if (pair? rest-args)
                          (seq->list (car rest-args))
                          '()))
-         (dbl-flags (list->vector (map chez-double-tag? field-tags)))
-         (ndbl (vector-length dbl-flags))
+         (prim-flags (list->vector
+                       (map chez-field-prim-kind field-tags)))
+         (nprim (vector-length prim-flags))
          (desc (make-jrdesc tag kws))
          (_ (let ((old-desc (hashtable-ref chez-tag-desc tag #f)))
               (when old-desc (retire-type-desc! tag old-desc))))
@@ -2604,10 +2642,7 @@
                             (vector-set!
                               v
                               i
-                              (if (and (fx< i ndbl)
-                                       (vector-ref dbl-flags i))
-                                  (jolt-rec-dbl a)
-                                  a))
+                              (jrec-flag-coerce prim-flags i a))
                             (loop (cdr as) (+ i 1))))))))
          (slow (lambda (args)
                  (let ((n (length args)))
@@ -2630,11 +2665,11 @@
                           (jvm-arity-count n)
                           ") passed to: "
                           ctor-name)))))))
-         (co (and (exists (lambda (x) x) (vector->list dbl-flags))
+         (co (and (exists (lambda (x) x) (vector->list prim-flags))
                   (let ((v (make-vector nf #f)))
                     (do ((i 0 (fx+ i 1)))
-                        ((fx=? i (fxmin nf ndbl)) v)
-                      (vector-set! v i (vector-ref dbl-flags i))))))
+                        ((fx=? i (fxmin nf nprim)) v)
+                      (vector-set! v i (vector-ref prim-flags i))))))
          (ctor (case nf
                  ((0)
                   (lambda args
@@ -3247,7 +3282,9 @@
                   proto
                   "clojure.core.protocols/InternalReduce")
             (set! reduce-internal-ext? #t))
-          (set! jolt-reduce-ext coll-reduce-ext)))))))
+          (set! jolt-reduce-ext coll-reduce-ext)))
+       (set! coll-reduce-verdicts (make-vector reduce-kinds #f))
+       (set! kv-reduce-verdicts (make-vector reduce-kinds #f))))))
 
 (def-var!
   "clojure.core"
@@ -3271,7 +3308,54 @@
         (else #f))
       (and any? (protocol-resolve proto method v))))
 
+(define reduce-kinds (fx+ 7 sk-count))
+
+(define coll-reduce-verdicts (make-vector reduce-kinds #f))
+
+(define kv-reduce-verdicts (make-vector reduce-kinds #f))
+
+(define-syntax reduce-kind
+  (syntax-rules ()
+    ((_ x)
+     (cond
+       ((cseq? x) (fx+ 7 (cseq-kind x)))
+       ((pmap? x) (if (pmap-array? x) 0 1))
+       ((pset? x) 2)
+       ((jolt-lazyseq? x) 3)
+       ((string? x) 4)
+       ((empty-list-t? x) 5)
+       ((jolt-nil? x) 6)
+       (else #f)))))
+
+(define-syntax reduce-verdict
+  (syntax-rules ()
+    ((_ verdicts resolve coll)
+     (let ((k (reduce-kind coll))
+           (vs verdicts)
+           (epochs (fx+ jolt-proto-epoch jch-graph-epoch)))
+       (if (not k)
+           (resolve coll)
+           (let ((e (vector-ref vs k)))
+             (if (and e (fx=? (car e) epochs))
+                 (cdr e)
+                 (reduce-verdict-add! vs k epochs (resolve coll)))))))))
+
+(define (reduce-verdict-add! vs k epochs m)
+  (let ((e (cons epochs m)))
+    (when jolt-mt? (memory-order-release))
+    (vector-set! vs k e)
+    m))
+
 (define (coll-reduce-ext coll)
+  (reduce-verdict
+    coll-reduce-verdicts
+    coll-reduce-resolve
+    coll))
+
+(define (kv-reduce-ext coll)
+  (reduce-verdict kv-reduce-verdicts kv-reduce-resolve coll))
+
+(define (coll-reduce-resolve coll)
   (and (not (pvec? coll))
        (let ((m (reduce-impl-for
                   "clojure.core.protocols/CollReduce"
@@ -3304,7 +3388,7 @@
              (run (jolt-seq (seq-more s)) f (seq-first s)))))
       ((coll f init) (run (jolt-seq coll) f init)))))
 
-(define (kv-reduce-ext coll)
+(define (kv-reduce-resolve coll)
   (and (not (pmap? coll))
        (not (pvec? coll))
        (let ((m (reduce-impl-for
@@ -4912,21 +4996,20 @@
   (let ((c (unbox site)))
     (cond
       ((and (pair? c) (jrec? obj) (eq? (jrec-desc obj) (car c)))
-       (jrec-own-slot-store! obj i #t v))
+       (jrec-own-slot-store! obj i (cdr c) v))
       ((jrec-own-slot-layout? obj k i n)
        (let* ((flags (vector-ref (jrdesc-ifc-of obj) 15))
-              (dbl? (and flags
+              (kind (and flags
                          (fx< i (vector-length flags))
-                         (vector-ref flags i)
-                         #t)))
+                         (vector-ref flags i))))
          (set-box!
            site
-           (if dbl? (cons (jrec-desc obj) #t) (jrec-desc obj)))
-         (jrec-own-slot-store! obj i dbl? v)))
+           (if kind (cons (jrec-desc obj) kind) (jrec-desc obj)))
+         (jrec-own-slot-store! obj i kind v)))
       (else (jolt-set-field! obj k v)))))
 
-(define (jrec-own-slot-store! obj i dbl? v)
-  (let ((v2 (if dbl? (jolt-rec-dbl v) v)))
+(define (jrec-own-slot-store! obj i kind v)
+  (let ((v2 (jrec-prim-coerce kind v)))
     (jrec-field-set! obj i v2)
     v2))
 

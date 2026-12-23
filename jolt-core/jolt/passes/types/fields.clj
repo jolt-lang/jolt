@@ -49,6 +49,27 @@
                     "keywordize-keys" "stringify-keys"}
    "clojure.set" #{"rename-keys" "rename" "join"}})
 
+;; Calls that answer the var, or the namespace's vars, a literal symbol names; a
+;; computed one turns the whole pass off (host/chez/dce.ss dce-wp-by-name).
+(def ^:private by-name-fns
+  #{"resolve" "ns-resolve" "requiring-resolve" "find-var" "ns-publics" "ns-interns"})
+(defn- by-name-call? [node]
+  (let [f (get node :fn)]
+    (case (get node :op)
+      :invoke (or (contains? by-name-fns (core-name f))
+                  (and (= :host-static (get f :op)) (= "find" (get f :member))))
+      :host-call (= "findInternedVar" (get node :method))
+      false)))
+;; Does ARG, a literal symbol, name a writer or an open fn, or a namespace of them?
+(defn- names-writer? [arg]
+  (let [s (when (= :quote (get arg :op)) (get arg :form)) nm (when (symbol? s) (name s))]
+    (and nm (or (contains? writer-fns nm) (contains? open-fns nm)
+                (boolean (some (fn [e] (contains? (val e) nm)) open-fns))))))
+(defn- writes-by-name? [node]
+  (or (and (by-name-call? node) (boolean (some names-writer? (get node :args))))
+      ;; a reflective call can be .assoc
+      (and (= :host-static (get node :op)) (.endsWith ^String (get node :class) "Reflector"))))
+
 ;; --- keywords in value position ----------------------------------------------
 ;; clojure.core calls whose literal keyword argument is only compared or looked
 ;; up, so it reaches no key of a new map.
@@ -80,7 +101,8 @@
 (defn- note-key [fields acc k] (if (and (keyword? k) (contains? fields k)) (conj acc k) acc))
 
 (defn- value-keys [fields acc node]
-  (let [walk (fn [a n] (value-keys fields a n))]
+  (let [walk (fn [a n] (value-keys fields a n))
+        acc (if (writes-by-name? node) (conj acc every-record) acc)]
     (case (get node :op)
       ;; a writer fn as a value runs on arguments no call site shows
       (:var :the-var) (let [nm (get node :name)]

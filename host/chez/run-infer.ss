@@ -345,4 +345,35 @@
 (gate-check "a local fn that always rejects its argument is reported"
        (diags "(let [f (fn [x] (inc x))] (f \"s\"))" #f) 1)
 
+;; ...nor what a closure handed to a HOF does, run once per element, nor what
+;; follows a throw, nor an op on a param the body has rebound.
+(gate-check "a local fn whose op a lazy map defers is not reported"
+       (diags "(let [f (fn [x] (map (fn [_] (inc x)) [1]))] (f \"s\"))" #f) 0)
+(gate-check "a local fn whose op a reduce over nothing skips is not reported"
+       (diags "(let [f (fn [x] (reduce (fn [a _] (+ a x)) 0 []))] (f \"s\"))" #f) 0)
+(gate-check "a local fn that throws first is not reported"
+       (diags "(let [f (fn [x] (do (throw (ex-info \"no\" {})) (inc x)))] (f \"s\"))" #f) 0)
+(gate-check "a closure's own name is not the outer fn it shadows"
+       (diags "(let [g (fn [x] (+ x 1))] (g 0) (mapv (fn g [x] (if (string? x) 1 (g \"a\"))) [1]))" #f) 0)
+
+;; A closure's param takes its element or accumulator type only while the body
+;; leaves it alone.
+(gate-check "an element a recur rebinds is not the vector's"
+       (folded-consts "(mapv (fn [x] (if (string? x) 1 (recur (str x)))) [1.5 2.5])") '(#f #f))
+(gate-check "...nor one the closure's own name rebinds"
+       (folded-consts "(mapv (fn g [x] (if (string? x) 1 (g (str x)))) [1.5 2.5])") '(#f #f))
+(gate-check "...nor one its own name, as a value, may"
+       (folded-consts "(mapv (fn g [x] (if (string? x) 1 (run! g [(str x)]))) [1.5 2.5])") '(#f #f))
+(gate-check "one passed on unchanged still is"
+       (folded-consts "(mapv (fn [x k] (if (string? x) 1 (recur x k))) [1.5 2.5] [1 2])") '(#t #f))
+
+;; and/or read as the macro wrote them: the second part's temp is not a local of
+;; the same name outside.
+(gate-check "a test of an and's own temp says nothing of an outer local"
+       (lv "(fn [x y] (if (let [x y] (if x (string? x) x)) (+ x 1) 0))") "0/0/0")
+(gate-check "...nor does one of an or's"
+       (lv "(fn [x y] (if (let [x y] (if x x (not (string? x)))) 0 (+ x 1)))") "0/0/0")
+(gate-check "a test before the temp is bound still does"
+       (lv "(fn [x y] (if (and (string? x) y) (+ x 1) 0))") "1/0/0")
+
 (gate-summary "infer")

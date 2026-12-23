@@ -7,7 +7,7 @@
 ;; (host-static-methods.ss on Chez, host-statics.ss on Gambit), and
 ;; clojure.core/parse-long is the same parse with the throw caught.
 ;;
-;; Needs jolt-throw / jolt-host-throwable, jolt-str-render-one and jnum->exact;
+;; Needs jolt-throw / jolt-host-throwable, jolt-str-piece and jnum->exact;
 ;; loads before the statics registries that reference it.
 
 ;; numeric tower: currentTimeMillis/nanoTime are exact longs (JVM).
@@ -47,7 +47,7 @@
 (define (parse-int-or-throw s radix type)
   (when (jolt-nil? s)
     (jolt-throw (jolt-host-throwable "java.lang.NumberFormatException" "Cannot parse null string")))
-  (let* ((str (if (string? s) s (jolt-str-render-one s)))
+  (let* ((str (jolt-str-piece s))
          (row (assoc type java-int-types))
          (v (java-int-parse str radix (cadr row) (caddr row))))
     (if (symbol? v)
@@ -101,7 +101,7 @@
 (define (decode-or-throw s type)
   (when (jolt-nil? s)
     (throw-jvm (quote NullPointerException) "Cannot invoke \"String.isEmpty()\" because \"nm\" is null"))
-  (let ((str (if (string? s) s (jolt-str-render-one s))))
+  (let ((str (jolt-str-piece s)))
     (if (fx=? 0 (string-length str))
         (jolt-throw (jolt-host-throwable "java.lang.NumberFormatException" "Zero length string"))
         (let-values (((neg? digits radix) (java-decode-split str)))
@@ -136,7 +136,7 @@
 ;; significand form ("0x1fp0" is 31.0 there) that a Scheme reader has no
 ;; spelling for. #f on failure.
 (define (parse-double-str s)
-  (java-double-parse (if (string? s) s (jolt-str-render-one s))))
+  (java-double-parse (jolt-str-piece s)))
 ;; Java quotes the trimmed string, including any suffix, and reports a second
 ;; point only while scanning the decimal significand.
 (define (parse-double-error-message s)
@@ -156,7 +156,7 @@
     ((string? s) s)
     ((jolt-nil? s)
      (throw-jvm (quote NullPointerException) "Cannot invoke \"String.trim()\" because \"in\" is null"))
-    (else (jolt-str-render-one s))))
+    (else (jolt-str-piece s))))
 (define (parse-double-or-throw s)
   (let ((s (parse-double-input s)))
     (or (java-double-parse s)

@@ -25,7 +25,7 @@
 (define (hexf-need-str x what)
   (cond ((string? x) x)
         ((jolt-nil? x) (throw-jvm 'NullPointerException what))
-        (else (jolt-str-render-one x))))
+        (else (jolt-str-piece x))))
 ;; a CharSequence argument, or a char[] for parseHex's array overload
 (define (hexf-chars x)
   (cond ((string? x) x)
@@ -33,7 +33,7 @@
          (throw-jvm 'NullPointerException
                     "Cannot invoke \"java.lang.CharSequence.length()\" because \"string\" is null"))
         ((and (jolt-array? x) (eq? (jolt-array-kind x) 'char)) (jolt-new-string x))
-        (else (jolt-str-render-one x))))
+        (else (jolt-str-piece x))))
 
 ;; Objects.checkFromToIndex
 (define (hexf-check-from-to from to len)

@@ -33,15 +33,15 @@
     (and (vector? st) (fx>? (vector-length st) 4)
          (let ((v (vector-ref st 4))) (and (zout? v) v)))))
 
-;; An out-stream over Z. State #(port extract acc piped zout ... lock@8): not a
-;; ByteArrayOutputStream, not piped. Slot 8 is the stream mutex out-stream methods hold.
+;; An out-stream over Z. State #(port extract acc piped zout): not a
+;; ByteArrayOutputStream, not piped.
 (define (make-zout-stream z)
   (make-jhost "out-stream"
               (vector (make-custom-binary-output-port
                        (zout-fqn z)
                        (lambda (bv start count) ((zout-write-proc z) z bv start count) count)
                        #f #f #f)
-                      #f #f #f z #f #f #f (make-mutex))))
+                      #f #f #f z)))
 
 ;; Call METHOD with no arguments on the wrapped stream X. A reify or proxy that
 ;; does not define it has the OutputStream default, which does nothing.

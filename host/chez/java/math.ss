@@ -948,7 +948,7 @@
    (float-member "isNaN" (d) (nan? d))
    (float-member "isInfinite" (d) (infinite? d))
    (float-member "isFinite" (d) (not (or (nan? d) (infinite? d))))
-   (float-member "toString" (d) (jolt-str-render-one (flt-shortest d)))
+   (float-member "toString" (d) (jolt-str-piece (flt-shortest d)))
    (float-member "compare" (x y) (flt-compare x y))
    (float-member "floatToIntBits" (d) (u32->s32 (flt->bits d)))
    (float-member "sum" (x y) (make-jfloat (flsingle (fl+ x y))))

@@ -402,10 +402,20 @@
                               (when (fits? r full) [j r]))))))
                 (range n)))))))
 
-(defn- widen [round cur new]
+;; the round from which a loop variable's interval only grows
+(def grow-round 16)
+
+(defn- widen
+  "A round's next interval for a loop variable: a bound that grew goes to the
+  long range's end. It may come back in on a later round, which keeps the range
+  of a clamped counter, but coming back is not bounded: x in (recur (if (> x
+  100) (dec x) (+ x 10))) went to lmax, then lmax - 1, lmax - 2 and so on. So
+  from grow-round on the interval never shrinks."
+  [round cur new]
   (if (or (< round 3) (nil? cur) (nil? new))
     new
-    [(if (< (new 0) (cur 0)) lmin (new 0)) (if (> (new 1) (cur 1)) lmax (new 1))]))
+    (let [new (if (< round grow-round) new (join cur new))]
+      [(if (< (new 0) (cur 0)) lmin (new 0)) (if (> (new 1) (cur 1)) lmax (new 1))])))
 
 (defn- loop-env
   "env inside a loop whose variables have intervals rs and stand for the
@@ -428,8 +438,18 @@
         ids (mapv :id bs)
         lens0 (mapv (fn [id] (let [a (get-in env [:len-of id])]
                                (when-not (some #{a} ids) a)))
-                    ids)]
+                    ids)
+        ;; from grow-round on every round that is not the last moves a bound to
+        ;; its end, gives a variable its first interval or drops a length: four
+        ;; a variable at most
+        max-rounds (+ grow-round (* 4 (count bs)) 4)]
     (loop [round 0 cur inits lens lens0]
+      (when (> round max-rounds)
+        ;; not ast/fail, which reports the program's mistake
+        (throw (ex-info (str "native region: the range analysis of the loop over "
+                             (mapv :name bs) " did not settle in " max-rounds
+                             " rounds, a bug in jolt.native.range")
+                        {:rounds max-rounds})))
       (let [seen (recurs-of (:body node) (loop-env env bs cur lens) ids)
             ;; a trip bound can depend on a step that depends on the bound;
             ;; after a few rounds the plain widening decides, which ends

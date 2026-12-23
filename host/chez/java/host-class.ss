@@ -243,7 +243,7 @@
     ((empty-list-t? x) "clojure.lang.PersistentList$EmptyList")
     ;; …whichever concrete seq class this cell's flavor says it is
     ((cseq? x) (cseq-class-name x))
-    (else (jolt-str-render-one (jolt-type x)))))
+    (else (jolt-str-piece (jolt-type x)))))
 ;; the class NAME of x (string), or nil for nil. (class x) wraps it in a Class
 ;; value (make-class-obj, host-static-classes.ss) so it renders like a JVM Class
 ;; while staying = its name string.
@@ -300,7 +300,7 @@
                          '()
                          class-munge-map))))
 (define (compiler-demunge s)
-  (let* ((s (if (string? s) s (jolt-str-render-one s)))
+  (let* ((s (jolt-str-piece s))
          (n (string-length s))
          (out (open-output-string)))
     (let loop ((i 0))
@@ -550,7 +550,7 @@
 (define (proxy-base-str x)
   (let ((d (jreify-delegate x)))
     (and d
-         (let ((s (jolt-str-render-one d))
+         (let ((s (jolt-str-piece d))
                (cn (jolt-class-label d)))
            (define (starts? p)
              (and (>= (string-length s) (string-length p))
@@ -574,9 +574,9 @@
               ;; its data map, even on a proxy generated subclass
               (let ((data (record-method-dispatch x "getData" jolt-nil)))
                 (string-append "clojure.lang.ExceptionInfo"
-                               (if (jolt-nil? m) "" (string-append ": " (jolt-str-render-one m)))
-                               (if (jolt-nil? data) "" (string-append " " (jolt-pr-str data)))))
-              (if (jolt-nil? m) (jolt-class-label x) (string-append (jolt-class-label x) ": " (jolt-str-render-one m)))))
+                               (if (jolt-nil? m) "" (string-append ": " (jolt-str-piece m)))
+                               (if (jolt-nil? data) "" (string-append " " (jolt-str-piece data)))))
+              (if (jolt-nil? m) (jolt-class-label x) (string-append (jolt-class-label x) ": " (jolt-str-piece m)))))
         (or (proxy-base-str x)
             (string-append (jolt-class-label x) "@" (jolt-identity-hex x))))))
 ;; pr/print of a fn uses the JVM object form — #object[ns$name 0xHASH

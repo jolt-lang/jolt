@@ -184,7 +184,50 @@
 ;; *ns*'s root, what a thread that conveys nothing reads (RT's CURRENT_NS is
 ;; interned with clojure.core as its root; clojure.main binds user over it)
 (define thread-root-ns "clojure.core")
+;; The executors send and send-off (a future too) hand work to: 'send and 'send-off
+;; are jolt's own pools, anything else is what set-agent-send-executor! or
+;; set-agent-send-off-executor! was given.
+(define agent-send-executor 'send)
+(define agent-send-off-executor 'send-off)
 (define (jolt-future-call thunk)
+  (if (symbol? agent-send-off-executor)
+      (future-call-pooled thunk)
+      (future-call-on agent-send-off-executor thunk)))
+;; Run THUNK under a conveyed binding stack and *ns*, putting this thread's own
+;; back after: (#t . value) or (#f . condition).
+(define (call-conveyed snap ns thunk)
+  (let ((own (dyn-binding-stack)) (own-ns (chez-current-ns-param)))
+    (dyn-binding-stack (dyn-conveyed snap))
+    (chez-current-ns-param ns)
+    (let ((r (guard (e (#t (cons #f e))) (cons #t (thunk)))))
+      (dyn-binding-stack own)
+      (chez-current-ns-param own-ns)
+      r)))
+(define (jolt-future-settle! f r)
+  (jolt-with-mutex (jolt-future-mu f)
+    (unless (jolt-future-done? f)            ; not already cancelled
+      (jolt-future-ok?-set! f (car r))
+      (jolt-future-payload-set! f (cdr r))
+      (jolt-future-done?-set! f #t))
+    (jolt-cv-wake! (jolt-future-cv f))))
+;; On the program's own executor. Cancelling interrupts through the task its
+;; submit answered, which the future's ibox slot holds in a vector.
+(define (future-call-on exec thunk)
+  (let* ((task (vector #f))
+         (f (make-jolt-future #f #f #f jolt-nil (make-mutex) (jolt-make-cv) task))
+         (snap (dyn-binding-stack))
+         (ns (chez-current-ns-param)))
+    (vector-set! task 0
+      (record-method-dispatch exec "submit"
+        (jolt-list
+          (lambda ()
+            (unless (jolt-future-settled? f)
+              (*txn* #f)
+              (rdr-default-modes!)
+              (jolt-future-settle! f (call-conveyed snap ns (lambda () (jolt-invoke thunk)))))
+            jolt-nil))))
+    f))
+(define (future-call-pooled thunk)
   (when (jolt-agents-shutdown?)
     (jolt-throw (jolt-host-throwable "java.util.concurrent.RejectedExecutionException" jolt-nil)))
   (let* ((ibox (box #f))
@@ -202,27 +245,17 @@
          ;; Thread/interrupted inside the worker and the cancel from outside are
          ;; ONE flag (the shape jolt#727 fixed for Thread.). The worker takes its
          ;; own flag back when the body is done.
-         (let ((own (current-os-thread-box))
-               (own-ns (chez-current-ns-param)))
+         (let ((own (current-os-thread-box)))
            (adopt-interrupt-box! ibox)
-           (dyn-binding-stack (dyn-conveyed snap))
-           (chez-current-ns-param ns)
            ;; who is running the body, for a load's cycle walk (locks.ss
            ;; jolt-blocked-on): until it settles the payload holds the runner
            (jolt-future-payload-set! f (make-future-runner (get-thread-id)))
            (let* ((slot (agent-pool-take! 'send-off))
                   (_ (jolt-thread-name-set! (get-thread-id) (agent-pool-thread-name 'send-off slot)))
-                  (r (guard (e (#t (cons #f e))) (cons #t (jolt-invoke thunk)))))
+                  (r (call-conveyed snap ns (lambda () (jolt-invoke thunk)))))
              (agent-pool-give! 'send-off slot)
-             (dyn-binding-stack '())
-             (chez-current-ns-param own-ns)
              (adopt-interrupt-box! own)
-             (jolt-with-mutex (jolt-future-mu f)
-               (unless (jolt-future-done? f)            ; not already cancelled
-                 (jolt-future-ok?-set! f (car r))
-                 (jolt-future-payload-set! f (cdr r))
-                 (jolt-future-done?-set! f #t))
-               (jolt-cv-wake! (jolt-future-cv f))))))))
+             (jolt-future-settle! f r))))))
     f))
 
 ;; The STM's waits (refs.ss): a transaction blocked by another one's claim waits
@@ -249,7 +282,7 @@
 (define (task-execution-exception e)
   (let ((cause (jolt-unwrap-throw e)))
     (jolt-host-throwable "java.util.concurrent.ExecutionException"
-                         (jolt-str-render-one cause)
+                         (jolt-str-piece cause)
                          cause)))
 
 ;; Final value of a settled future (called OUTSIDE the lock): wrap a captured
@@ -365,8 +398,10 @@
     ;; Future.cancel(false) cancels without interrupting the worker
     (when (and cancelled (or (null? interrupt?) (car interrupt?)))
       (let ((b (jolt-future-ibox f)))
-        (set-box! b #t)
-        (jolt-interrupt-wake-waits! b)))
+        (cond ((box? b)
+               (set-box! b #t)
+               (jolt-interrupt-wake-waits! b))
+              ((vector-ref b 0) => (lambda (task) (future-method task "cancel" #t))))))
     cancelled))
 
 
@@ -483,6 +518,8 @@
 (define (jolt-shutdown-agents)
   (set-box! agents-shutdown? #t)
   (solo-pool-shutdown!)
+  (for-each (lambda (e) (unless (symbol? e) (record-method-dispatch e "shutdown" jolt-nil)))
+            (list agent-send-off-executor agent-send-executor))
   (exit-release-pools!)
   jolt-nil)
 
@@ -662,16 +699,20 @@
 
 ;; The action queue is an amortized-O(1) FIFO held as a mutable #(out in): `out` is
 ;; the front, `in` holds sends reversed onto it (an append-to-a-list send was O(n)).
-;; All three helpers run under the agent mutex.
+;; These helpers run under the agent mutex.
 (define (jagent-q-empty? a)
   (let ((q (jolt-agent-queue a))) (and (null? (vector-ref q 0)) (null? (vector-ref q 1)))))
 (define (jagent-q-push! a entry)
   (let ((q (jolt-agent-queue a))) (vector-set! q 1 (cons entry (vector-ref q 1)))))
-(define (jagent-q-pop! a)
+(define (jagent-q-peek a)
   (let ((q (jolt-agent-queue a)))
     (when (null? (vector-ref q 0))
       (vector-set! q 0 (reverse (vector-ref q 1))) (vector-set! q 1 '()))
-    (let ((out (vector-ref q 0))) (vector-set! q 0 (cdr out)) (car out))))
+    (car (vector-ref q 0))))
+(define (jagent-q-pop! a)
+  (let ((act (jagent-q-peek a)) (q (jolt-agent-queue a)))
+    (vector-set! q 0 (cdr (vector-ref q 0)))
+    act))
 (define (jagent-q-clear! a)
   (jolt-agent-queue-set! a (vector '() '())))
 (define (jagent-q-count a)
@@ -690,20 +731,66 @@
         (thunk)
         (dyn-with-frame (list (cons cell a)) thunk))))
 
-;; Enqueue an action and start the worker if the agent is idle. No precondition
-;; checks — used by the direct send path (after checks), by nested-send release,
-;; and by restart resuming a held queue. A queue entry is (pool f . args): pool is
-;; send, send-off, or #f for an executor of the caller's (send-via). An action
-;; that reaches send's fixed pool holds the process up for good, as that pool's
-;; worker does.
-(define (jolt-agent-enqueue! a pool f args)
+;; Enqueue an action and start running the queue if the agent is idle. No
+;; precondition checks — used by the direct send path (after checks), by
+;; nested-send release, and by restart resuming a held queue. A queue entry is
+;; (pool env f . args): env is its sender's (sender-env); pool is send or send-off, jolt's own, or an Executor. An
+;; action that reaches send's fixed pool holds the process up for good, as that
+;; pool's worker does.
+(define (jolt-agent-enqueue! a pool env f args)
   (when (eq? pool 'send) (exit-hold-pooled!))
-  (jolt-with-mutex (jolt-agent-mu a)
-    (jagent-q-push! a (cons* pool f args))
-    (unless (jolt-agent-running? a)
-      (jolt-agent-running?-set! a #t)
-      (fork-agent-thread (lambda () (*txn* #f) (rdr-default-modes!) (jolt-agent-worker a)))))
+  (when (jolt-with-mutex (jolt-agent-mu a)
+          (jagent-q-push! a (cons* pool env f args))
+          (and (not (jolt-agent-running? a))
+               (begin (jolt-agent-running?-set! a #t) #t)))
+    (jolt-agent-run-queue! a))
   a)
+
+;; What a running agent does next: #f when there is nothing to run (the queue is
+;; empty, or the agent failed), in which case it is marked idle and its waiters
+;; woken; #(exec) when the next action, left on the queue, is an executor's; and
+;; when it is for a pool of jolt's own, the action itself, popped if POP?.
+(define (jolt-agent-next! a pop?)
+  (jolt-with-mutex (jolt-agent-mu a)
+    (if (or (not (jolt-nil? (jolt-agent-err a))) (jagent-q-empty? a))
+        (begin (jolt-agent-running?-set! a #f)
+               (jolt-cv-wake! (jolt-agent-cv a))
+               #f)
+        (let ((act (jagent-q-peek a)))
+          (cond ((not (symbol? (car act))) (vector (car act)))
+                (else (when pop? (jagent-q-pop! a)) act))))))
+
+;; Run a running agent's queue from its next action: on a worker of jolt's own
+;; for the pools it models, else one execute per action, as the JVM's Agent does.
+(define (jolt-agent-run-queue! a)
+  (let ((next (jolt-agent-next! a #f)))
+    (cond ((not next) (void))
+          ((vector? next) (jolt-agent-execute! a (vector-ref next 0)))
+          (else (fork-agent-thread
+                 (lambda () (*txn* #f) (rdr-default-modes!) (jolt-agent-worker a)))))))
+
+;; An executor that refuses the action (or is nil) has the error handler told, and
+;; the action is dropped; the send itself answers the agent. The JVM leaves the
+;; action at the head of the queue, where it blocks every later one.
+(define (jolt-agent-execute! a exec)
+  (let ((refused
+         (guard (e (#t (vector (jolt-unwrap-throw e))))
+           (record-method-dispatch exec "execute"
+             (jolt-list
+               (lambda ()
+                 (*txn* #f)
+                 (rdr-default-modes!)
+                 (let ((own (dyn-binding-stack)) (own-ns (chez-current-ns-param)))
+                   (jolt-agent-run-action! a (jolt-with-mutex (jolt-agent-mu a) (jagent-q-pop! a)))
+                   (dyn-binding-stack own)
+                   (chez-current-ns-param own-ns))
+                 (jolt-agent-run-queue! a)
+                 jolt-nil)))
+           #f)))
+    (when refused
+      (jolt-agent-tell-handler a (vector-ref refused 0))
+      (jolt-with-mutex (jolt-agent-mu a) (jagent-q-pop! a))
+      (jolt-agent-run-queue! a))))
 
 ;; Dispatch the held nested sends accumulated on this thread, returning the count
 ;; dispatched (0 outside an action). Release empties the list first so the
@@ -715,64 +802,84 @@
         0
         (let ((sends (unbox nested)))
           (set-box! nested '())
-          (for-each (lambda (e) (jolt-agent-enqueue! (car e) (cadr e) (caddr e) (cdddr e)))
+          (for-each (lambda (e) (jolt-agent-enqueue! (car e) (cadr e) (caddr e) (cadddr e) (cddddr e)))
                     (reverse sends))
           (length sends)))))
 
-;; Drain the queue, applying each action (f state arg*) outside the lock (an
-;; action may send/deref the same agent). A successful action flushes any nested
-;; sends it accumulated; a thrown action invokes the error-handler (if any, its
-;; throws swallowed) and then either continues (:continue, state left untouched)
-;; or fails the agent (:fail, error stored, queue halted).
-;; The worker takes the name of the pool each action was sent to, one number per
-;; pool for the worker's life (names: pool -> number, cur: the pool it is named
-;; for), and gives the numbers back when it goes idle.
+;; Tell the error handler, if any; what it throws is swallowed. It runs as if
+;; outside the action: its sends go direct.
+(define (jolt-agent-tell-handler a err)
+  (let ((handler (jolt-agent-err-handler a)))
+    (unless (jolt-nil? handler)
+      (parameterize ((*agent-nested* #f))
+        (guard (_ (#t #f)) (jolt-invoke handler a err))))))
+
+;; What an action runs under: the binding stack and *ns* of the send that queued
+;; it, as binding-conveyor-fn conveys them; a queue's actions come from different
+;; senders. Install leaves it in place for the next action, which nearly always
+;; has the same one: writing the two thread parameters around every action cost a
+;; quarter of it.
+(define (sender-env) (cons (dyn-binding-stack) (chez-current-ns-param)))
+(define (install-env! env)
+  (let ((s (dyn-binding-stack)))
+    (unless (and (pair? s) (eq? (cdr s) (car env)) (eq? (dyn-frame-owner (car s)) 'conveyed))
+      (dyn-binding-stack (dyn-conveyed (car env)))))
+  (unless (eq? (chez-current-ns-param) (cdr env))
+    (chez-current-ns-param (cdr env))))
+
+;; Apply one action (f state arg*) outside the lock (an action may send/deref the
+;; same agent). A successful action flushes any nested sends it accumulated; a
+;; thrown one tells the error handler and then either continues (:continue, state
+;; left untouched) or fails the agent (:fail, error stored, queue halted).
+(define (jolt-agent-run-action! a act)
+  (parameterize ((*agent-nested* (box '())))
+    (install-env! (cadr act))
+    (let ((err #f))
+      (guard (e (#t (set! err (jolt-unwrap-throw e))))
+        (let* ((old (jolt-agent-state a))
+               (nv (with-agent-binding a
+                     (lambda () (apply jolt-invoke (caddr act) old (cdddr act))))))
+          (jolt-validate-with (jolt-agent-validator a) nv)
+          (jolt-agent-state-set! a nv)
+          (iref-notify a old nv)))
+      ;; post-action handling runs while *agent-nested* is still the box, so
+      ;; the success flush sees the held sends.
+      (if err
+          (begin
+            (jolt-agent-tell-handler a err)
+            (when (eq? (jolt-agent-err-mode a) 'fail)
+              (jolt-with-mutex (jolt-agent-mu a)
+                (jolt-agent-err-set! a err)
+                (jolt-cv-wake! (jolt-agent-cv a)))))
+          (jolt-release-pending-sends)))))   ; success: flush nested sends
+
+;; Drain the queue's actions sent to jolt's own pools. The worker takes the name
+;; of the pool each action was sent to, one number per pool for the worker's life
+;; (names: pool -> number, cur: the pool it is named for), and gives the numbers
+;; back when it ends: the queue is empty, or its next action is an executor's.
 (define (jolt-agent-worker a)
-  (*txn* #f)                          ; agent worker must not inherit parent's txn
+  (define (end! names)
+    (for-each (lambda (pn) (agent-pool-give! (car pn) (cdr pn))) names)
+    (exit-linger-after-task!))   ; the pool worker this stands for would linger (exit wait)
   (let loop ((names '()) (cur #f))
-    (let ((act (jolt-with-mutex (jolt-agent-mu a)
-                 (if (or (not (jolt-nil? (jolt-agent-err a))) (jagent-q-empty? a))
-                     (begin (jolt-agent-running?-set! a #f)
-                            (jolt-cv-wake! (jolt-agent-cv a)) #f)
-                     (jagent-q-pop! a)))))
-      ;; idle: the pool worker this stands for would linger (exit wait, below)
-      (unless act
-        (for-each (lambda (pn) (agent-pool-give! (car pn) (cdr pn))) names)
-        (exit-linger-after-task!))
-      (when act
-        (let* ((pool (car act))
-               (names (if (or (not pool) (eq? pool cur) (assq pool names))
-                          names
-                          (cons (cons pool (agent-pool-take! pool)) names))))
-          (when (and pool (not (eq? pool cur)))
-            (jolt-thread-name-set! (get-thread-id) (agent-pool-thread-name pool (cdr (assq pool names)))))
-        (parameterize ((*agent-nested* (box '())))
-          (let ((err #f))
-            (guard (e (#t (set! err (jolt-unwrap-throw e))))
-              (let* ((old (jolt-agent-state a))
-                     (nv (with-agent-binding a
-                           (lambda () (apply jolt-invoke (cadr act) old (cddr act))))))
-                (jolt-validate-with (jolt-agent-validator a) nv)
-                (jolt-agent-state-set! a nv)
-                (iref-notify a old nv)))
-            ;; post-action handling runs while *agent-nested* is still the box, so
-            ;; the success flush sees the held sends.
-            (if err
-                (let ((handler (jolt-agent-err-handler a)))
-                  (when (not (jolt-nil? handler))
-                    ;; the handler runs as if outside the action: its sends go direct
-                    (parameterize ((*agent-nested* #f))
-                      (guard (_ (#t #f)) (jolt-invoke handler a err))))
-                  (when (eq? (jolt-agent-err-mode a) 'fail)
-                    (jolt-with-mutex (jolt-agent-mu a)
-                      (jolt-agent-err-set! a err)
-                      (jolt-cv-wake! (jolt-agent-cv a)))))
-                (jolt-release-pending-sends))))   ; success: flush nested sends
-        (loop names (or pool cur)))))))
+    (let ((act (jolt-agent-next! a #t)))
+      (cond
+        ((not act) (end! names))
+        ((vector? act) (end! names) (jolt-agent-execute! a (vector-ref act 0)))
+        (else
+         (let* ((pool (car act))
+                (names (if (or (eq? pool cur) (assq pool names))
+                           names
+                           (cons (cons pool (agent-pool-take! pool)) names))))
+           (unless (eq? pool cur)
+             (jolt-thread-name-set! (get-thread-id) (agent-pool-thread-name pool (cdr (assq pool names)))))
+           (jolt-agent-run-action! a act)
+           (loop names pool)))))))
 
 ;; send / send-off: enqueue the action, start the worker if idle. (One serialized
 ;; worker per agent runs both, observably a superset of the JVM fixed/cached pool
-;; split; the pool names the worker's thread.) A send after shutdown-agents, to a failed
+;; split; the pool names the worker's thread. An executor given to send-via or a
+;; set-agent-send*-executor! runs its own actions.) A send after shutdown-agents, to a failed
 ;; agent, inside a transaction, or from within an action is handled specially.
 ;; A send after shutdown-agents is the pool REJECTING the action, which the JVM's
 ;; Agent catches and hands to the agent's error handler: the send itself returns
@@ -786,9 +893,9 @@
 ;; The fixed pool gains a worker only once an action reaches it (jolt-agent-enqueue!):
 ;; a send that throws (a failed agent) or is rejected holds nothing up.
 (define (jolt-agent-send a f . args)
-  (apply jolt-agent-dispatch 'send a f args))
+  (jolt-agent-dispatch agent-send-executor a (sender-env) f args))
 (define (jolt-agent-send-off a f . args)
-  (apply jolt-agent-dispatch 'send-off a f args))
+  (jolt-agent-dispatch agent-send-off-executor a (sender-env) f args))
 ;; A send inside a transaction is held as a thunk the commit runs (refs.ss).
 ;; The clojure.core agent fns hint their receiver ^clojure.lang.Agent.
 (define (agent-op-check a method)
@@ -797,27 +904,24 @@
                      (jolt-null-invoke (string-append "clojure.lang.Agent." method) "a"))))
 (define agent-dispatch-method
   "dispatch(clojure.lang.IFn, clojure.lang.ISeq, java.util.concurrent.Executor)")
-(define (jolt-agent-dispatch pool a f . args)
+(define (jolt-agent-dispatch pool a env f args)
   (agent-op-check a agent-dispatch-method)
   (cond
-    ((jolt-agents-shutdown?)
-     (let ((handler (jolt-agent-err-handler a)))
-       (unless (jolt-nil? handler)
-         (guard (_ (#t #f))
-           (jolt-invoke handler a (jolt-host-throwable
-                                   "java.util.concurrent.RejectedExecutionException" jolt-nil))))))
+    ((and (symbol? pool) (jolt-agents-shutdown?))
+     (jolt-agent-tell-handler a (jolt-host-throwable
+                                 "java.util.concurrent.RejectedExecutionException" jolt-nil)))
     ((not (jolt-nil? (jolt-agent-err a)))
      (jolt-throw (jolt-host-throwable "java.lang.RuntimeException"
                                       "Agent is failed, needs restart")))
     ((*txn*)
      (let ((txn (*txn*)))
        (jolt-txn-pending-sends-set! txn
-         (cons (lambda () (apply jolt-agent-dispatch pool a f args))
+         (cons (lambda () (jolt-agent-dispatch pool a env f args))
                (jolt-txn-pending-sends txn)))))
     ((jolt-in-agent-action?)
      (let ((nested (*agent-nested*)))
-       (set-box! nested (cons (cons* a pool f args) (unbox nested)))))
-    (else (jolt-agent-enqueue! a pool f args)))
+       (set-box! nested (cons (cons* a pool env f args) (unbox nested)))))
+    (else (jolt-agent-enqueue! a pool env f args)))
   a)
 
 ;; (await & agents) / (await-for ms & agents): block until each agent's queue has
@@ -848,7 +952,7 @@
 (define (jolt-agent-await . agents)
   (jolt-agent-await-check)
   (for-each (lambda (a) (agent-op-check a agent-dispatch-method)) agents)
-  (unless (null? agents) (exit-hold-pooled!))
+  (unless (or (null? agents) (not (eq? agent-send-executor 'send))) (exit-hold-pooled!))
   (for-each
     (lambda (a)
       (jolt-cv-wait-interruptibly "agent await" (jolt-agent-mu a) (jolt-agent-cv a) #f
@@ -866,7 +970,7 @@
     (jolt-throw (jolt-host-throwable "java.lang.Exception" "Can't await in agent action")))
   ;; before the hold: a refused call dispatched nothing, so nothing keeps the process up
   (for-each (lambda (a) (agent-op-check a agent-dispatch-method)) agents)
-  (unless (null? agents) (exit-hold-pooled!))
+  (unless (or (null? agents) (not (eq? agent-send-executor 'send))) (exit-hold-pooled!))
   (let ((deadline (ms->deadline-millis ms)) (ok #t))
     (for-each
       (lambda (a)
@@ -921,11 +1025,7 @@
 ;; Two of them are not just the native under another name:
 ;;   restart(newState, clearActions) is positional where restart-agent takes
 ;;   :clear-actions. Both answer the new state.
-;;   dispatch(fn, args, exec) is the send/send-off kernel with the pool named
-;;   explicitly. jolt runs ONE serialized worker per agent — send and send-off
-;;   are already the same call here — so the executor is unobservable and the
-;;   third argument is accepted and ignored. This is the one method here that is
-;;   a superset: the JVM refuses a null executor by never running the action.
+;;   dispatch(fn, args, exec) is send-via with the arguments in another order.
 ;; getQueueCount reads the pending queue under the agent mutex: it is two list
 ;; traversals over a structure a worker mutates, so unlike getError (a field
 ;; read) it cannot be taken unsynchronized.
@@ -933,10 +1033,8 @@
   (jolt-with-mutex (jolt-agent-mu a) (jagent-q-count a)))
 (define (jagent-restart-2 a new-state clear?)
   (jolt-agent-restart a new-state (keyword #f "clear-actions") (jolt-truthy? clear?)))
-;; The action runs on jolt's agent worker whatever executor is named; it holds
-;; the exit as that worker does (the 60s linger), not as the fixed send pool.
-(define (jagent-dispatch-3 a f args _exec)
-  (apply jolt-agent-dispatch #f a f (rd-args->list args)))
+(define (jagent-dispatch-3 a f args exec)
+  (jolt-agent-dispatch (agent-executor exec) a (cons '() (chez-current-ns-param)) f (rd-args->list args)))
 (define (jagent-method name argc)
   (cond ((string=? name "getError")        (and (fx=? argc 0) jolt-agent-error))
         ((string=? name "getErrorMode")    (and (fx=? argc 0) jolt-agent-get-error-mode))
@@ -1035,13 +1133,15 @@
             (jolt-throw (jolt-host-throwable "java.lang.RuntimeException"
                                              "Agent does not need a restart"))))
         (jolt-validate-with (jolt-agent-validator a) new-state)
-        (jolt-with-mutex (jolt-agent-mu a)
-          (jolt-agent-state-set! a new-state)
-          (jolt-agent-err-set! a jolt-nil)
-          (cond (clear? (jagent-q-clear! a))
-                ((and (not (jagent-q-empty? a)) (not (jolt-agent-running? a)))
-                 (jolt-agent-running?-set! a #t)
-                 (fork-agent-thread (lambda () (*txn* #f) (rdr-default-modes!) (jolt-agent-worker a)))))))))
+        (when (jolt-with-mutex (jolt-agent-mu a)
+                (jolt-agent-state-set! a new-state)
+                (jolt-agent-err-set! a jolt-nil)
+                (cond (clear? (jagent-q-clear! a) #f)
+                      ((and (not (jagent-q-empty? a)) (not (jolt-agent-running? a)))
+                       (jolt-agent-running?-set! a #t)
+                       #t)
+                      (else #f)))
+          (jolt-agent-run-queue! a)))))
   ;; Agent.restart answers the NEW STATE, not the agent (and clear-agent-errors,
   ;; which is restart-agent over the current state, answers that state in turn).
   new-state)
@@ -1362,13 +1462,35 @@
 (def-var! "clojure.core" "agent?" jolt-agent?)
 (def-var! "clojure.core" "send" jolt-agent-send)
 (def-var! "clojure.core" "send-off" jolt-agent-send-off)
-;; send-via takes an executor jolt has no model for; behave as send and ignore it.
+;; clojure.lang.Agent's two pools as values, so a program can put back the one it
+;; replaced. jolt's own are named by a symbol inside (agent-executor); the fixed
+;; pool is made only for a program that asks for the object.
+(define agent-pooled-static
+  (make-static-deferred (lambda ()
+    (let ((n (+ 2 (jolt-available-processors))))
+      (make-executor* "executor-service" n n #f #f agent-threads-daemon? #f)))))
+(define agent-solo-static (make-static-deferred solo-pool-state))
+;; unread, neither has been handed to anyone
+(define (agent-executor e)
+  (cond ((eq? e (unbox (static-deferred-cell agent-pooled-static))) 'send)
+        ((eq? e (unbox (static-deferred-cell agent-solo-static))) 'send-off)
+        (else e)))
+(define (agent-static-set! member v)
+  (register-class-statics! "clojure.lang.Agent" (list (cons member v))))
+(agent-static-set! "pooledExecutor" agent-pooled-static)
+(agent-static-set! "soloExecutor" agent-solo-static)
 (def-var! "clojure.core" "send-via"
-  (lambda (_exec a f . args) (apply jolt-agent-dispatch #f a f args)))
-;; Documented superset no-ops: jolt has no executor pool, so these accept and
-;; ignore their argument, returning nil (as the JVM setters would).
-(def-var! "clojure.core" "set-agent-send-executor!" (lambda (_e) jolt-nil))
-(def-var! "clojure.core" "set-agent-send-off-executor!" (lambda (_e) jolt-nil))
+  (lambda (exec a f . args) (jolt-agent-dispatch (agent-executor exec) a (sender-env) f args)))
+(def-var! "clojure.core" "set-agent-send-executor!"
+  (lambda (e)
+    (set! agent-send-executor (agent-executor e))
+    (agent-static-set! "pooledExecutor" e)
+    e))
+(def-var! "clojure.core" "set-agent-send-off-executor!"
+  (lambda (e)
+    (set! agent-send-off-executor (agent-executor e))
+    (agent-static-set! "soloExecutor" e)
+    e))
 (def-var! "clojure.core" "await" jolt-agent-await)
 (def-var! "clojure.core" "await-for" jolt-agent-await-for)
 (def-var! "clojure.core" "release-pending-sends" (lambda () (jolt-release-pending-sends)))
@@ -2391,23 +2513,31 @@
     (vector-set! st 1 #t)
     (jolt-cv-wake! (vector-ref st 3))))
 ;; JVM Thread() is legal: the target is null and run/start are no-ops.
-;; Thread(), Thread(runnable) and Thread(runnable, name) — the name argument used
-;; to be accepted and dropped, so a thread the caller had named answered with a
-;; generated one.
-;; The group forms too — Thread(group, target), Thread(group, target, name),
-;; Thread(group, target, name, stackSize) and Thread(group, name) — and
-;; Thread(String name), whose lone string is the name and not a target.
+;; The rest take [group] [target] [name] in that order, and a stack size and
+;; inheritThreadLocals after all three. The count and the arguments' classes pick
+;; the overload: a nil in the group's place is no group, not the target.
 (define (thread-ctor-args args)            ; -> (group target name)
-  (let* ((group (and (pair? args) (thread-group? (car args)) (car args)))
-         (rest (if group (cdr args) args))
-         (no-ctor (lambda () (throw-no-ctor "java.lang.Thread")))
-         (str-arg (lambda (x) (cond ((jolt-nil? x) #f) ((string? x) x) (else (no-ctor))))))
-    (unless (or (null? rest) (string? (car rest)) (jolt-nil? (car rest)) (thread-runnable? (car rest)))
-      (no-ctor))
-    (cond ((null? rest) (list group #f #f))
-          ((string? (car rest)) (list group #f (car rest)))           ; (name)
-          (else (list group (if (jolt-nil? (car rest)) #f (car rest))
-                      (if (pair? (cdr rest)) (str-arg (cadr rest)) #f))))))
+  (let ((no-ctor (lambda () (throw-no-ctor "java.lang.Thread"))))
+    (define (group x) (cond ((jolt-nil? x) #f) ((thread-group? x) x) (else (no-ctor))))
+    (define (target x) (cond ((jolt-nil? x) #f) ((thread-runnable? x) x) (else (no-ctor))))
+    (define (name x)
+      (cond ((string? x) x)
+            ((jolt-nil? x) (throw-jvm 'NullPointerException "'name' is null"))
+            (else (no-ctor))))
+    (define (target-or-name g x)
+      (if (string? x) (list g #f x) (list g (target x) #f)))
+    (define (full g t n) (let* ((g (group g)) (t (target t))) (list g t (name n))))
+    (apply (case-lambda
+             (() (list #f #f #f))
+             ((x) (target-or-name #f x))
+             ((x y) (if (or (jolt-nil? x) (thread-group? x))
+                        (target-or-name (group x) y)
+                        (list #f (target x) (name y))))
+             ((g t n) (full g t n))
+             ((g t n size) (if (number? size) (full g t n) (no-ctor)))
+             ((g t n size inherit) (if (and (number? size) (boolean? inherit)) (full g t n) (no-ctor)))
+             (_ (no-ctor)))
+           args)))
 ;; Does X fit Thread's Runnable parameter? A fn and any other IFn object do.
 (define (thread-runnable? x)
   (or (procedure? x) (var-cell? x) (keyword? x) (jolt-symbol? x)
@@ -3335,8 +3465,13 @@
                      (jolt-throw (jolt-host-throwable
                                   "java.util.concurrent.RejectedExecutionException" jolt-nil)))
                    t))))
-        (when (and (jhost? t) (jhost-state t))
-          (vector-set! (jhost-state t) 4 ibox))
+        ;; an interrupt the factory made before the start still counts, and a thread
+        ;; already started (which start refuses below) keeps its own box
+        (when (and (jhost? t) (string=? (jhost-tag t) "user-thread"))
+          (let ((ts (jhost-state t)))
+            (unless (vector-ref ts 5)
+              (when (unbox (vector-ref ts 4)) (set-box! ibox #t))
+              (vector-set! ts 4 ibox))))
         (guard (e (#t (finish!) (raise e)))
           (record-method-dispatch t "start" jolt-nil))))))
 ;; newScheduledThreadPool / newSingleThreadScheduledExecutor / the
@@ -4729,11 +4864,11 @@
                            (case (vector-ref st 0)
                              ((done) (if (vector-ref st 4)
                                          (string-append "Completed exceptionally: "
-                                                        (jolt-str-render-one (vector-ref st 4)))
+                                                        (jolt-str-piece (vector-ref st 4)))
                                          "Completed normally"))
                              ((cancelled) "Cancelled")
                              (else (string-append "Not completed, task = "
-                                                  (jolt-str-render-one (vector-ref st 8)))))
+                                                  (jolt-str-piece (vector-ref st 8)))))
                            "]"))))))
 ;; submit/execute above route a FutureTask through its own run (a Runnable on
 ;; the JVM), and a reify or deftype implementing Callable or Runnable through its
@@ -5405,7 +5540,7 @@
 
 ;; new CompletionException(x): the message is x.toString(), as Throwable(cause) makes it.
 (define (cf-completion-exception x)
-  (jolt-host-throwable "java.util.concurrent.CompletionException" (jolt-str-render-one x) x))
+  (jolt-host-throwable "java.util.concurrent.CompletionException" (jolt-str-piece x) x))
 (define (cf-new-cancellation)
   (jolt-host-throwable "java.util.concurrent.CancellationException" jolt-nil))
 ;; encodeThrowable(x): a failure a dependent stage stores.
@@ -5505,7 +5640,7 @@
             (jolt-throw x)
             (let ((x (if (and (cf-completion? x) (not (jolt-nil? (cf-cause x)))) (cf-cause x) x)))
               (jolt-throw (jolt-host-throwable "java.util.concurrent.ExecutionException"
-                                               (jolt-str-render-one x) x)))))
+                                               (jolt-str-piece x) x)))))
       r))
 (define (cf-report-join r)
   (if (cf-alt? r)
@@ -5790,7 +5925,7 @@
              (if (fx=? n 0)
                  "[Not completed]"
                  (string-append "[Not completed, " (number->string n) " dependents]")))
-            ((cf-alt? r) (string-append "[Completed exceptionally: " (jolt-str-render-one (cf-alt-ex r)) "]"))
+            ((cf-alt? r) (string-append "[Completed exceptionally: " (jolt-str-piece (cf-alt-ex r)) "]"))
             (else "[Completed normally]")))))
 (register-str-render! cf? cf-to-string)
 
@@ -6138,7 +6273,7 @@
 (define (rlock-owner-name owner)
   (cond
     ((jolt-fiber? owner)
-     (jolt-str-render-one (record-method-dispatch (fiber-thread-object owner) "getName" jolt-nil)))
+     (jolt-str-piece (record-method-dispatch (fiber-thread-object owner) "getName" jolt-nil)))
     ((let-values (((ids boxes) (jolt-with-mutex thread-boxes-mu (hashtable-entries thread-boxes-by-id))))
        (let loop ((i 0))
          (cond ((fx= i (vector-length ids)) #f)
@@ -7218,7 +7353,7 @@
 
 (define (jolt-signal-ctor name)
   (when (jolt-nil? name) (throw-jvm 'NullPointerException "name"))
-  (let* ((nm (jolt-str-render-one name)) (n (jolt-signal-number nm)))
+  (let* ((nm (jolt-str-piece name)) (n (jolt-signal-number nm)))
     (unless n (throw-jvm 'IllegalArgumentException (string-append "Unknown signal: " nm)))
     (make-jolt-signal nm n)))
 

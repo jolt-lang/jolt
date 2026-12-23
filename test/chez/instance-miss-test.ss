@@ -191,8 +191,8 @@
       (ok (string-append name " allocates nothing with a library check registered") (= b 0))))
 ;; a literal operand is the same object every call: (instance? String "x") costs
 ;; what the hit on a var-held string does. The issue's probe read it at 0.15 us
-;; and 52 B only because it was the probe's FIRST row, whose measuring loop ran
-;; its first 10000 iterations on Tier-0 before OSR (any first row does).
+;; and 52 B only because it was the probe's FIRST row, which paid for the
+;; interpreter that ran a new loop's first iterations then.
   '("miss-long" "miss-map" "miss-file" "miss-object" "miss-bytes" "miss-longs" "hit-string"
     "hit-string-var" "hit-array-serializable" "hit-array-cloneable" "hit-array-object"
     "hit-string-object" "isa-array-serializable" "array-superclass" "count-array" "count-array-seq"))

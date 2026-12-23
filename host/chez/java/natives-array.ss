@@ -1525,7 +1525,7 @@
           (io-opts-check! opts)
           ;; a BufferedReader over the chars on the JVM
           (let ((r (host-new "StringReader"
-                             (strings-append (map jolt-str-render-one (seq->list (jolt-seq x)))))))
+                             (strings-append (map jolt-str-piece (seq->list (jolt-seq x)))))))
             (vector-set! (jhost-state r) 3 #t)
             r))
         (apply jolt-io-reader x opts))))
@@ -1626,10 +1626,10 @@
 (define (reflect-field-name self) (vector-ref (jhost-state self) 0))
 ;; The field's NAME as the JVM reports it: a record's field keys are keywords, and
 ;; Field.getName has no leading colon. getDeclaredField used to match against
-;; jolt-str-render-one instead, which renders :x as ":x", so a lookup by the name
+;; jolt-str-piece instead, which renders :x as ":x", so a lookup by the name
 ;; getDeclaredFields had just reported could never hit and every field on every
 ;; record raised NoSuchFieldException. One helper now answers for both.
-(define (reflect-key-name k) (if (keyword? k) (keyword-t-name k) (jolt-str-render-one k)))
+(define (reflect-key-name k) (if (keyword? k) (keyword-t-name k) (jolt-str-piece k)))
 (register-host-methods! "reflect-field"
   (list (cons "getName" (lambda (self) (reflect-key-name (reflect-field-name self))))
         (cons "setAccessible" (lambda (self v) jolt-nil))
@@ -1975,7 +1975,7 @@
 
 (define (reflect-get-methods cls arity method-name static?)
   (let* ((want (jnum->exact arity))
-         (name (jolt-str-render-one method-name))
+         (name (jolt-str-piece method-name))
          (stat? (if (or (eq? static? #f) (jolt-nil? static?)) #f #t))
          (ms (filter (lambda (m)
                        (and (string=? (reflect-method-name m) name)

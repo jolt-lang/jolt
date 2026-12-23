@@ -146,9 +146,15 @@
 (define lhm-ctor
   (case-lambda
     (() (make-lhm #f))
-    ((x) (let ((m (make-lhm #f))) (unless (number? x) (lhm-fill! m x)) m))
-    ((cap lf) (make-lhm #f))
-    ((cap lf access-order?) (make-lhm (jolt-truthy? access-order?)))))
+    ((x) (let ((m (make-lhm #f)))
+           (if (ctor-int-arg? x)
+               (hash-ctor-sizes "java.util.LinkedHashMap" x)
+               (lhm-fill! m (ctor-map "java.util.LinkedHashMap" x)))
+           m))
+    ((cap lf) (hash-ctor-sizes "java.util.LinkedHashMap" cap lf) (make-lhm #f))
+    ((cap lf access-order?)
+     (hash-ctor-sizes "java.util.LinkedHashMap" cap lf)
+     (make-lhm (jolt-truthy? access-order?)))))
 (register-class-ctor! "LinkedHashMap" lhm-ctor)
 (register-class-ctor! "java.util.LinkedHashMap" lhm-ctor)
 (register-class-statics! "java.util.LinkedHashMap"
@@ -156,7 +162,7 @@
               (lambda (n)
                 (when (< (jnum->exact n) 0)
                   (throw-jvm 'IllegalArgumentException
-                             (string-append "Negative number of mappings: " (jolt-str-render-one n))))
+                             (string-append "Negative number of mappings: " (jolt-str-piece n))))
                 (make-lhm #f)))))
 
 (define (lh-fi f method . args) (apply jolt-fi-call f method args))
@@ -346,13 +352,17 @@
 (define (lhs? x) (and (jhost? x) (string=? (jhost-tag x) "linkedhashset")))
 (define (make-lhs) (make-jhost "linkedhashset" (lh-new #f)))
 (define (lhs-add! c x) (if (lh-node c x) #f (begin (lh-insert! c #f x #t #f) #t)))
+(define (make-lhs-of elems)
+  (let ((s (make-lhs)))
+    (for-each (lambda (e) (lhs-add! (jhost-state s) e)) elems)
+    s))
 (define lhs-ctor
   (case-lambda
     (() (make-lhs))
-    ((x) (let ((s (make-lhs)))
-           (unless (number? x) (for-each (lambda (e) (lhs-add! (jhost-state s) e)) (seq->list (jolt-seq x))))
-           s))
-    ((cap lf) (make-lhs))))
+    ((x) (if (ctor-int-arg? x)
+             (begin (hash-ctor-sizes "java.util.LinkedHashSet" x) (make-lhs))
+             (make-lhs-of (ctor-collection-elems "java.util.LinkedHashSet" x "size"))))
+    ((cap lf) (hash-ctor-sizes "java.util.LinkedHashSet" cap lf) (make-lhs))))
 (register-class-ctor! "LinkedHashSet" lhs-ctor)
 (register-class-ctor! "java.util.LinkedHashSet" lhs-ctor)
 (register-class-statics! "java.util.LinkedHashSet"
@@ -360,7 +370,7 @@
               (lambda (n)
                 (when (< (jnum->exact n) 0)
                   (throw-jvm 'IllegalArgumentException
-                             (string-append "Negative number of elements: " (jolt-str-render-one n))))
+                             (string-append "Negative number of elements: " (jolt-str-piece n))))
                 (make-lhs)))))
 (define (lhs-chain-of s) (if (lhs? s) (jhost-state s) (jhost-state (jhost-state s))))
 (define (lhs-rev? s) (not (lhs? s)))
@@ -419,7 +429,7 @@
 (register-host-methods! "linkedhashset"
   (append lhs-methods
           (list (cons "reversed" (lambda (self) (make-jhost "lhs-reversed" self)))
-                (cons "clone" (lambda (self) (lhs-ctor (list->cseq (lhs-elems self))))))))
+                (cons "clone" (lambda (self) (make-lhs-of (lhs-elems self)))))))
 (register-host-methods! "lhs-reversed"
   (append lhs-methods (list (cons "reversed" (lambda (self) (jhost-state self))))))
 (for-each (lambda (p) (hashtable-set! jhost-tag->fqn (car p) (cdr p)))

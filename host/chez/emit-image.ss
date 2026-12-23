@@ -700,9 +700,11 @@
                   (ei-timed "emit: emit-top" (lambda () (jolt-ce-emit-top ir)))))
          (fqn (if macro (string-append ns "/" macro) (dce-def-fqn ir)))
          (refs (ei-timed "emit: dce-refs" (lambda () (dce-app-refs ir str)))))
-    (if fqn
-        (dce-rec #f fqn refs str (dce-def-init-runs? ir))
-        (dce-rec-kept-in refs str ns))))
+    (dce-rec-with-sites
+      (if fqn
+          (dce-rec #f fqn refs str (dce-def-init-runs? ir))
+          (dce-rec-kept-in refs str ns))
+      (dce-diagnostic-sites ir refs))))
 
 ;; Scheme string literal for a ns/name — uses the runtime's own writer
 ;; (printable ASCII identifiers only here).
@@ -743,7 +745,9 @@
         (cons "jolt.passes.types.annotations" "jolt-core/jolt/passes/types/annotations.clj")
         (cons "jolt.passes.types.check" "jolt-core/jolt/passes/types/check.clj")
         (cons "jolt.passes.types.records" "jolt-core/jolt/passes/types/records.clj")
+        (cons "jolt.passes.types.params" "jolt-core/jolt/passes/types/params.clj")
         (cons "jolt.passes.types.program" "jolt-core/jolt/passes/types/program.clj")
+        (cons "jolt.passes.types.impls" "jolt-core/jolt/passes/types/impls.clj")
         (cons "jolt.passes.types.fields" "jolt-core/jolt/passes/types/fields.clj")
         (cons "jolt.passes.types.explain" "jolt-core/jolt/passes/types/explain.clj")
         (cons "jolt.passes.types.narrow" "jolt-core/jolt/passes/types/narrow.clj")

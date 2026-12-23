@@ -465,7 +465,8 @@
 ;; the rest-list + applys; arity > 3 falls through to the generic path.
 (register-invoke-prefix-arm! jolt-multifn?
   (lambda (f args)
-    (cond ((null? (cdr args)) (multifn-dispatch1 f (car args)))
+    (cond ((null? args) (multifn-dispatch f))
+          ((null? (cdr args)) (multifn-dispatch1 f (car args)))
           ((null? (cddr args)) (multifn-dispatch2 f (car args) (cadr args)))
           ((null? (cdddr args)) (multifn-dispatch3 f (car args) (cadr args) (caddr args)))
           (else (apply multifn-dispatch f args)))))
@@ -486,7 +487,7 @@
     (when (mm-prefers? mf dval-b dval-a)
       (throw-jvm (quote IllegalStateException)
                  (string-append "Preference conflict in multimethod '" (jolt-multifn-name mf)
-                                "': " (jolt-pr-str dval-b) " is already preferred to " (jolt-pr-str dval-a))))
+                                "': " (jolt-str-piece dval-b) " is already preferred to " (jolt-str-piece dval-a))))
     (jolt-with-mutex mm-tbl-mu
       ;; the sub-table lookup and its insert are one step: two threads preferring
       ;; different pairs under the same dval-a would otherwise each build a fresh

@@ -153,17 +153,17 @@
     "DAYS" (l/ld-plus-days d n)
     "WEEKS" (l/ld-plus-days d (* 7 n))
     "MONTHS" (l/ld-plus-months d n)
-    "ERAS" (with-field d "ERA" (+ (get-field d "ERA") n))
-    (if-let [years (unit-years un)] (l/ld-plus-years d (* years n)) (f/unsupported-unit! un))))
+    "ERAS" (with-field d "ERA" (u/exact (+ (get-field d "ERA") n)))
+    (if-let [years (unit-years un)] (l/ld-plus-years d (u/exact (* years n))) (f/unsupported-unit! un))))
 (defn- ym-plus [t n un]
   (case un
     "MONTHS" (y/year-month (y/ym-year t) (+ (y/ym-month t) n))
-    "ERAS" (with-field t "ERA" (+ (get-field t "ERA") n))
-    (if-let [years (unit-years un)] (y/year-month (+ (y/ym-year t) (* years n)) (y/ym-month t)) (f/unsupported-unit! un))))
+    "ERAS" (with-field t "ERA" (u/exact (+ (get-field t "ERA") n)))
+    (if-let [years (unit-years un)] (y/year-month (+ (y/ym-year t) (u/exact (* years n))) (y/ym-month t)) (f/unsupported-unit! un))))
 (defn- year-plus [t n un]
   (if (= un "ERAS")
-    (with-field t "ERA" (+ (get-field t "ERA") n))
-    (if-let [years (unit-years un)] (y/year (+ (y/year-val t) (* years n))) (f/unsupported-unit! un))))
+    (with-field t "ERA" (u/exact (+ (get-field t "ERA") n)))
+    (if-let [years (unit-years un)] (y/year (+ (y/year-val t) (u/exact (* years n)))) (f/unsupported-unit! un))))
 (defn- time-nanos [n un] (if (time-units un) (* n (u/chrono-unit-nanos un)) (f/unsupported-unit! un)))
 
 (defn plus-unit [t n unit]
@@ -171,7 +171,7 @@
     (case un
       ;; IsoFields.Unit.addTo: the whole years first, which can clamp a leap day
       "QUARTER_YEARS" (-> t (plus-unit (quot n 4) "YEARS") (plus-unit (* 3 (rem n 4)) "MONTHS"))
-      "WEEK_BASED_YEARS" (with-field t "WEEK_BASED_YEAR" (+ (get-field t "WEEK_BASED_YEAR") n))
+      "WEEK_BASED_YEARS" (with-field t "WEEK_BASED_YEAR" (u/exact (+ (get-field t "WEEK_BASED_YEAR") n)))
       (condp = (tof t)
         DATE (date-plus t n un)
         TIME (l/lt-plus t (time-nanos n un))
@@ -183,6 +183,10 @@
         (if-let [g (get @plus-unit-fns (tof t))]
           (g t n un)
           (.plus t n (unit-of un)))))))
+(defn- minus-unit "T minus N of a unit; there is no long that negates the least one." [t n unit]
+  (if (= n Long/MIN_VALUE)
+    (-> t (plus-unit Long/MAX_VALUE unit) (plus-unit 1 unit))
+    (plus-unit t (- n) unit)))
 
 ;; --- plus a Duration or a Period ----------------------------------------------
 (defonce plus-nanos-fns (atom {}))
@@ -232,7 +236,7 @@
       (if-let [years (unit-years un)] (quot (date-months-between da db) (* 12 years)) (f/unsupported-unit! un)))))
 (defn- dt-between [un a b]
   (if (time-units un)
-    (quot (- (a/temporal-nanos b) (a/temporal-nanos a)) (u/chrono-unit-nanos un))
+    (u/exact (quot (- (a/temporal-nanos b) (a/temporal-nanos a)) (u/chrono-unit-nanos un)))
     ;; whole days: a last day the time of day has not completed does not count
     (let [da (l/ldt-epoch-day a) db (l/ldt-epoch-day b) na (l/ldt-nod a) nb (l/ldt-nod b)]
       (date-between un (l/ldt-date a)
@@ -424,7 +428,7 @@
     {"plus" (fn ([t amt] (plus-amount t amt 1))
                ([t n unit] (plus-unit t (u/->long n) (nm-of unit))))
      "minus" (fn ([t amt] (plus-amount t amt -1))
-                ([t n unit] (plus-unit t (- (u/->long n)) (nm-of unit))))
+                ([t n unit] (minus-unit t (u/->long n) (nm-of unit))))
      "until" (fn ([t o] (a/per-between t o))
                 ([t o unit] (unit-between (nm-of unit) t o)))
      "with" (fn ([t adj] (apply-adjuster t adj))
@@ -496,6 +500,21 @@
   {"addTo" (fn [p t] (plus-period t p 1))
    "subtractFrom" (fn [p t] (plus-period t p -1))})
 
+;; Duration.between is START's until in nanos or, where those overflow or are not
+;; units it has, in seconds.
+(defn- duration-between [a b]
+  (let [ta (tof a) f (a/nanos-fn ta)]
+    (if (and f (identical? ta (tof b)))
+      (a/of-total-nanos (- (f b) (f a)))
+      (let [b (condp = ta
+                INSTANT (Instant/from b)
+                DT (LocalDateTime/from b)
+                TIME (LocalTime/from b)
+                (do (when (or (own-units ta) (nil? a)) (unit-between "SECONDS" a b)) b))]
+        (a/of-total-nanos (- (a/temporal-nanos b) (a/temporal-nanos a)))))))
+(doseq [n ["Duration" "java.time.Duration"]]
+  (__register-class-statics! n {"between" duration-between}))
+
 ;; TemporalAmount.getUnits/get (tick's t/units iterates these)
 (__register-class-methods! :jolt.time/duration
   {"getUnits" (fn [_] (java.util.List/of (e/chrono-unit "SECONDS") (e/chrono-unit "NANOS")))
@@ -519,7 +538,7 @@
                   "java.lang.Comparable" "Comparable" "java.lang.Enum" "Enum"}})
     (__register-class-methods! kind
       (merge {"name" nm-of "toString" (fn [x] (label (nm-of x))) "ordinal" (fn [x] (ordinal (nm-of x)))
-              "compareTo" compare "equals" (fn [a b] (identical? a b)) "hashCode" (fn [x] (hash (nm-of x)))
+              "compareTo" impl/compare-to "equals" (fn [a b] (identical? a b)) "hashCode" (fn [x] (hash (nm-of x)))
               "isDateBased" (fn [_] true) "isTimeBased" (fn [_] false)}
              methods))))
 

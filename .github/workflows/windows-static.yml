@@ -24,6 +24,8 @@ on:
       - '.github/workflows/windows-static.yml'
       - 'host/chez/build.ss'
       - 'host/chez/build-jolt.ss'
+      - 'host/chez/mir-patches/**'
+      - 'host/chez/mir-source.sh'
       - 'host/chez/loader.ss'
       - 'host/chez/spawn.ss'
       - 'host/chez/java/process.ss'
@@ -50,6 +52,8 @@ on:
       - '.github/workflows/windows-static.yml'
       - 'host/chez/build.ss'
       - 'host/chez/build-jolt.ss'
+      - 'host/chez/mir-patches/**'
+      - 'host/chez/mir-source.sh'
       - 'host/chez/loader.ss'
       - 'host/chez/spawn.ss'
       - 'host/chez/java/process.ss'
@@ -176,8 +180,6 @@ jobs:
           }
           $env:JOLT_AOT_CACHE = '1'
           # the cold run publishes, so its worker has jobs to clean up after
-          # (a miss otherwise publishes on its second run: loader.ss aot-two-stage?)
-          $env:JOLT_AOT_TWO_STAGE = '0'
           $env:JOLT_CACHE_DIR = $cache
           $env:JOLT_PROJ = (Join-Path $root 'proj') -replace '\\','/'
           # no string literals in the argument: Windows PowerShell 5.1 strips

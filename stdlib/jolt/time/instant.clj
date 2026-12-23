@@ -16,17 +16,12 @@
 (def ^:private max-nanos (+ (* (impl/days-from-civil 1000000000 12 31) 86400 nps) (* 86399 nps) 999999999))
 (defn- bounded "An Instant of NANOS that arithmetic or a caller came up with." [nanos]
   (when-not (and (<= min-nanos nanos) (<= nanos max-nanos))
+    (u/exact (u/floor-div nanos nps))
     (throw (jolt.host/throwable "java.time.DateTimeException" "Instant exceeds minimum or maximum instant")))
   (instant nanos))
 (defn inst-nanos [x] (impl/field x :nanos))
+(defn- epoch-millis [x] (u/exact (u/floor-div (inst-nanos x) 1000000)))
 (defn inst? [x] (= :jolt.time/instant (impl/type-of x)))
-
-;; epoch nanos of ANY instant-like value. The #inst/Date layer keeps its own
-;; instant representation, and tick converts a java.util.Date to one; comparing a
-;; library instant against it must still work, at millisecond granularity.
-(defn- o-nanos [o]
-  (if (inst? o) (inst-nanos o)
-    (try (* (.toEpochMilli o) 1000000) (catch Throwable _ (inst-nanos o)))))
 
 (defn- iso-instant-str [en]
   (let [secs (u/floor-div en nps) nano (u/floor-mod en nps)
@@ -107,17 +102,17 @@
   (merge t/generic-methods
     {"getEpochSecond" (fn [x] (u/floor-div (inst-nanos x) nps))
      "getNano"     (fn [x] (u/floor-mod (inst-nanos x) nps))
-     "toEpochMilli" (fn [x] (u/floor-div (inst-nanos x) 1000000))
+     "toEpochMilli" epoch-millis
      "plusMillis"  (fn [x n] (bounded (+ (inst-nanos x) (* (u/->long n) 1000000))))
      "minusMillis" (fn [x n] (bounded (- (inst-nanos x) (* (u/->long n) 1000000))))
      "plusSeconds" (fn [x n] (bounded (+ (inst-nanos x) (* (u/->long n) nps))))
      "minusSeconds" (fn [x n] (bounded (- (inst-nanos x) (* (u/->long n) nps))))
      "plusNanos"   (fn [x n] (bounded (+ (inst-nanos x) (u/->long n))))
      "minusNanos"  (fn [x n] (bounded (- (inst-nanos x) (u/->long n))))
-     "isBefore"    (fn [x o] (< (inst-nanos x) (o-nanos o)))
-     "isAfter"     (fn [x o] (> (inst-nanos x) (o-nanos o)))
-     "compareTo"   (fn [x o] (impl/secs-nanos-cmp (inst-nanos x) (o-nanos o)))
-     "equals"      (fn [x o] (= (inst-nanos x) (o-nanos o)))
+     "isBefore"    (fn [x o] (< (inst-nanos x) (inst-nanos (impl/peer inst? x o))))
+     "isAfter"     (fn [x o] (> (inst-nanos x) (inst-nanos (impl/peer inst? x o))))
+     "compareTo"   impl/compare-to
+     "equals"      (fn [x o] (and (inst? o) (= (inst-nanos x) (inst-nanos o))))
      "hashCode"    (fn [x] (inst-nanos x))
      "truncatedTo" (fn [x unit] (let [d (l/truncation-nanos unit)] (instant (* (u/floor-div (inst-nanos x) d) d))))
      "toString"    (fn [x] (iso-instant-str (inst-nanos x)))}))
@@ -148,9 +143,14 @@
   (let [nanos (u/chrono-unit-nanos un)]
     (if (and nanos (<= nanos u/nanos-per-day)) nanos (f/unsupported-unit! un))))
 (t/register-plus-unit! :jolt.time/instant
-  (fn [x n un] (bounded (+ (inst-nanos x) (* n (own-unit-nanos un))))))
+  (fn [x n un]
+    (let [d (own-unit-nanos un)]
+      (when (> d nps) (u/exact (* n (quot d nps))))
+      (bounded (+ (inst-nanos x) (* n d))))))
 (t/register-between! :jolt.time/instant
-  (fn [un a b] (quot (- (inst-nanos (Instant/from b)) (inst-nanos a)) (own-unit-nanos un))))
+  (fn [un a b]
+    (let [d (own-unit-nanos un)]
+      (u/exact (quot (- (inst-nanos (Instant/from b)) (inst-nanos a)) d)))))
 (t/register-with-field! :jolt.time/instant
   (fn [x fl v]
     (let [secs (u/floor-div (inst-nanos x) nps) with-nano (fn [nano] (instant (+ (* secs nps) nano)))]
@@ -168,21 +168,35 @@
               "MICRO_OF_SECOND" (u/floor-div (u/floor-mod (inst-nanos x) nps) 1000)
               (t/unsupported-field! f))))
 
-;; the deferred LocalDateTime.toInstant (UTC): now that Instant exists
+;; the deferred LocalDateTime.toInstant: now that Instant exists
 (__register-class-methods! :jolt.time/local-date-time
-  {"toInstant" (fn [x & _] (instant (* (l/ldt->ms x) 1000000)))})
+  {"toInstant" (fn ([x off] (instant (l/ldt->nanos x off)))
+                   ;; not a method of the JVM's; jolt-lang/time reads it as UTC
+                   ([x] (instant (* (l/ldt->ms x) 1000000))))})
 
 (a/register-nanos! :jolt.time/instant inst-nanos)
 
 ;; java.util.Date/from a library Instant (tick's t/inst goes through this). Builds
 ;; a Date via its core (#inst-layer) constructor from the instant's epoch millis.
 (statics! ["Date" "java.util.Date"]
-  {"from" (fn [i] (java.util.Date. (u/floor-div (inst-nanos i) 1000000)))})
+  {"from" (fn [i]
+            (let [ms (u/floor-div (inst-nanos i) 1000000)]
+              (when-not (and (<= -1000000000000000000 ms) (<= ms 1000000000000000000))
+                (try (u/exact ms) (catch ArithmeticException e (throw (IllegalArgumentException. e)))))
+              (java.util.Date. ms)))})
 ;; java.sql.Timestamp/from(Instant), the SQL counterpart of Date/from. Timestamp is
 ;; millisecond-resolution on jolt, so the sub-millisecond digits truncate as they
 ;; do in clojure.instant's read-instant-timestamp.
 (statics! ["java.sql.Timestamp" "Timestamp"]
-  {"from" (fn [i] (java.sql.Timestamp. (u/floor-div (inst-nanos i) 1000000)))})
+  {"from" (fn [i]
+             (let [n (inst-nanos i) ms (u/floor-div n 1000000)]
+               (java.sql.Timestamp.
+                 (if (<= -1000000000000000000 ms 1000000000000000000)
+                   ms
+                   ;; the JDK's constructor wraps a count of ms past a long, at
+                   ;; the whole second and again with the fraction
+                   (let [s (u/wrap-long (* (u/floor-div n nps) 1000))]
+                     (u/wrap-long (+ (- s (u/floor-mod s 1000)) (u/floor-mod ms 1000))))))))})
 
 ;; make the #inst/Date layer's Date.toInstant etc. yield THIS instant, so a Date
 ;; and a library instant compare and print as one representation. The hook is

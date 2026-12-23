@@ -58,6 +58,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `(TimeZone/getAvailableIDs)` lists the JDK's 632 ids, and with a raw offset the
   ids that have it.
+- **`set-agent-send-executor!`, `set-agent-send-off-executor!` and `send-via` use
+  the executor they are given (#591).** All three ignored it. With
+  `(Executors/newVirtualThreadPerTaskExecutor)` in both setters, `send`,
+  `send-off`, `future`, `pmap`, `pcalls` and `pvalues` run on virtual threads.
+  `clojure.lang.Agent/pooledExecutor` and `soloExecutor` answer the current ones,
+  to put back later.
+- The notes a build prints when `--tree-shake` is skipped, or inference is off,
+  say where each call is: `app.core/-main -> clojure.core/resolve
+  (app/core.clj:12:5)` (#590).
 - `Collections/newSetFromMap`, `ReentrantLock.newCondition` with `Condition`,
   `FileChannel` from `getChannel` on file streams and `RandomAccessFile`, and
   the range overloads of `Objects/checkIndex`'s family (#2371-#2381).
@@ -134,8 +143,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `boolean-array`, and `aset` of either.
   - A string where `re-find`, `re-matches`, `re-seq`, `re-matcher` and
     `clojure.string/split` take a pattern. Use `#","`, or `re-pattern`.
-  - `String.`, `StringBuilder.`, `ArrayList.`, `BigInteger.`, `File.`, `Date.`
-    and `Thread.` with an argument no constructor has.
+  - `String.`, `StringBuilder.`, `BigInteger.`, `File.`, `Date.`, `Thread.`, the
+    atomic arrays and the `java.util` collections with an argument no constructor
+    has.
 
 - `satisfies?` aside, a value that is no protocol is refused as the JVM does:
   `extend` throws `IllegalArgumentException`, `extends?` a
@@ -167,6 +177,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A failed `aset` in a `defnative` helper no longer aborts the process.** When
+  its index did not fit an int, the helper freed the array its caller had lent
+  it, and the caller freed it again. It throws "integer overflow", as an `aset`
+  in the region itself did.
+- **Under `jolt run` and in the REPL, a native region checks every long
+  operation for overflow, as a built binary does.** The JIT dropped the check
+  from an operation a loop repeats on the same values, so `(* n n)` inside a
+  `loop` wrapped. On arm64 a `*` with about ten values live got the check wrong
+  both ways: `5 * -3` could throw and `2^32 * 2^32` could answer. And `(* x 1)`
+  could throw "integer overflow".
+- **Two kinds of loop no longer hang a native region's compile:** one whose
+  variable climbs and then steps back, `(recur (if (> x 100) (dec x) (+ x 10))
+  ...)`, under `jolt run` and `jolt build`, and one behind a test that is always
+  false, under `jolt run`, where a `:specialize` value can make it so.
 - **Native regions compile in time that follows their size, not their nesting.**
   Each further level of nested loops made a `native` region take about five
   times longer to compile, ten with a long accumulator per level; seven nested
@@ -189,6 +213,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `StackOverflowError` past about a million (#2433).
 - A collection literal of thousands of calls, `[(f) (f) ...]`, compiles in time
   close to linear in its length, where it was quadratic.
+- `(in-ns 'x)` in a `future` or an agent action throws `Can't set!: *ns* from
+  non-binding thread`, as `set!` does. It changed the caller's namespace.
+- An agent action sees the bindings of the `send` it came from. One queued behind
+  another saw those of the send that had started the agent's worker.
 - `(File/createTempFile prefix suffix nil)` uses the default temp directory. It
   threw "Permission denied" (#2382).
 - `File.isFile` is true only of a regular file, a class symbol nothing defines
@@ -228,10 +256,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   self-reducing source, now fold such a source onto an immutable list and build
   the target at the end. A resumed continuation sees the output as it was when
   it was captured. A realized source, such as a collection or a seq over a vector
-  or list, still folds straight onto a transient. `mapv`, `set`, `group-by`,
-  `frequencies`, a sorted map's many-entry `conj` and `clojure.edn`'s `:readers`
-  walk are now resumable the same way. The rework makes `mapv` up to 1.7x faster,
-  and `group-by` and `into` from a lazy seq 10-25% faster.
+  or list, still folds straight onto a transient. `mapv`, `filterv`, `set`,
+  `group-by`, `frequencies`, `zipmap`, `update-vals`, `sort-by`'s key fn, a sorted
+  map's many-entry `conj` and `clojure.edn`'s `:readers` walk are now resumable
+  the same way. The rework makes `mapv` up to 1.7x faster and `group-by` up to
+  1.25x.
 - **A fn whose body calls lazytest's `expect` with one argument no longer runs
   out of memory as it loads** (a regression in 0.8.35). `(expect x)` expands to
   `(expect x nil)`, which hands its own `&form` on, so the expansion holds the
@@ -354,6 +383,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A local time that a daylight-saving change skips or repeats is the instant the
   JVM takes it for, in `SimpleDateFormat`, `GregorianCalendar` and `Date`: the
   later one when the clock went back, and moved on when it went forward.
+- **`Calendar` sets and reads its fields as the JVM's does.** Every field can be
+  set, where most did nothing, and the ones set last decide when they disagree.
+  `YEAR` counts in its era. Calendars compare, are equal by value and print as
+  `#inst`.
+- `TimeZone.inDaylightTime` is right for a zone whose standard offset changed,
+  and for Dublin and Casablanca, whose tz data counts winter as the change.
+- `(Date. y m d)` and `java.sql.Date` take a month outside 0-11 and carry it into
+  the year.
+- **`Period/between` with a negative or a borrowed day.** `2024-01-31` to
+  `2024-03-01` was `P1M-1D` for `P1M1D`, and a period of years going back mixed
+  signs. `Period.normalized` truncates toward zero.
+- **`LocalDateTime.toInstant`, `toEpochSecond` and `ofEpochSecond` use the offset
+  they are given.** They took every one for UTC, and `toInstant` dropped what is
+  below a millisecond.
+- **`Duration` and `Period` parse and print what the JDK's do.** A leading sign,
+  lower case, a comma and a fraction of up to nine digits are read, and a text
+  that does not match is a `DateTimeParseException`. `Duration.plus` and `minus`
+  take a unit, `dividedBy` takes a `Duration`, and a unit of estimated length is
+  refused.
+- `Duration/between` reads its end as the start's type and refuses a date.
+- **java.time arithmetic past a long or an int throws `ArithmeticException`**, as
+  `Instant.toEpochMilli` and `Date/from` do for an instant milliseconds cannot
+  hold. The results were BigInts.
+- `LocalDate/parse` and the other ISO parsers refuse the year `-0000`, and
+  `Instant.compareTo` a value that is no `Instant`.
+- `isBefore`, `isAfter`, `isEqual` and `compareTo` of the java.time types take a
+  value of their own class only: another is a `ClassCastException` and nil a
+  `NullPointerException`. A `LocalDate` compared itself with a `LocalDateTime`.
 - `Calendar/WEEK_OF_YEAR`, `WEEK_OF_MONTH` and `DAY_OF_WEEK_IN_MONTH` read as 0.
 - A zone that tzdata has no abbreviation for prints as `GMT+04:00`, not `+04`, in
   `Date`'s string, `%tZ` and `z`.
@@ -442,6 +499,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `getRawOffset` and `useDaylightTime` read a zone's last rules, as the JDK does,
   so British Columbia's move to one offset at the end of 2026 shows.
 - `filterv` takes an `IReduceInit` that is no seq.
+- `into`, `vec`, `set`, `frequencies` and `group-by` from a lazy seq or a list use
+  a `CollReduce` impl a program extended to its class, as `reduce` does.
+- `(into {} xform from)` with 9 or more keyword-keyed entries orders the map as
+  `(into {} (map f from))` and the JVM do. It used to stay in insertion order.
+- `partition` with a step no larger than its size no longer reads one element
+  past a part, and `sequence` and `eduction` with a transducer realize nothing
+  past the element that filled the next one or ended the reduction.
+- `nth` and destructuring work on an eduction, a reify's own `nth`, and any
+  `Sequential` type that has none. They threw `UnsupportedOperationException`.
+  `sequential?` is true of a record that declares `clojure.lang.Sequential`.
+- `update-vals` of a vector is a vector, and of an array map with more than 8
+  entries keeps its order, as on the JVM.
+- `reduce-kv` works on a type that only implements `IReduceInit`. Over a map entry
+  it takes the key and the value as entries themselves, as the JVM does, where it
+  passed the indexes 0 and 1.
+- A multimethod whose dispatch fn takes no args can be called with none.
+- A transient vector called with a key out of range or no integer throws, as on
+  the JVM. It answered nil.
+- The wrong op on a transient, `(assoc! (transient #{}) :a 1)`, names both classes
+  in its `ClassCastException` when a source's own `reduce` is what calls it.
 - `partition` looks at its size when a partition is asked for, and 2.0 or 1.5 is
   never a partition's count, as on the JVM.
 - `vswap!` refuses a value that is no volatile, `(unchecked-char \a)` is `\a`,
@@ -468,6 +545,64 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   frames between the throw and itself, so a rethrow through 16,000 nested `try`s
   takes under 20 ms where it took over 300 ms, and a delay that derefs itself
   reaches its `StackOverflowError` far sooner (#2408).
+- `spit`, `StringBuilder`, writers, `PrintStream`, `String/valueOf`, `String/join`
+  and the other `java.*` classes show a collection as its `toString`, strings
+  quoted: `(spit f {:a "b"})` wrote `{:a b}`, which does not read back. A `nil`
+  is `null` where Java writes it so. The messages for a duplicate key and a key
+  with no value quote the key too.
+- `PrintStream`'s `print` and `println` of a number write its digits. They wrote
+  the character with that code.
+- `Random` and `SecureRandom` honour the bound of `.nextInt(origin, bound)`, and
+  refuse one that is not above its origin.
+- `.read(buf, off, len)` on every reader and stream checks the region before it
+  reads, so one outside the array no longer writes part of it or takes input. A
+  length of 0 is `0` at the end of input, not `-1`.
+- `StringReader.skip` stops at the ends of the string, takes a negative count, and
+  answers how far it went.
+- `PushbackReader` holds as many characters as it was made for, one by default,
+  and an `unread` past that is an `IOException`, as is any use after `close`.
+- A `PrintWriter` written to after `close` reports it from `checkError`.
+- On macOS a character a charset lacks is written as `?`. The system's iconv
+  substituted a letter like it, so `(.getBytes "đ" "windows-1252")` was `d`.
+  `CharsetEncoder.canEncode` answers for these charsets too, where it was always
+  true.
+- `BigInteger.` has its `(byte[])`, `(byte[], off, len)`, `(signum, byte[], off,
+  len)`, `(numBits, Random)` and `(bitLength, certainty, Random)` constructors.
+- `(Thread. nil f)` and the longer forms with a `nil` group run `f`. They took the
+  `nil` for the target, and the thread did nothing.
+- An interrupt a `ThreadFactory` makes before the thread starts reaches the task of
+  a thread-per-task executor.
+- Constructor arguments the JVM refuses are refused: a negative capacity, a load
+  factor of 0, a `nil`, a map or a number where a collection goes, a cause that is
+  no `Throwable`, `ExceptionInfo` data that is no map, a `Cons` rest that is no
+  seq, an array of the wrong kind for an atomic array, a ratio or a `BigInt` for a
+  `StringBuilder`, and a `nil` thread name. `(.repeat s -1)` throws as well.
+- `Base64` decoders check the padding. `"aGVsbA="`, a lone character and text after
+  the padding decoded to something.
+- `Integer/parseInt` and the other integer parsers read any decimal digit, such as
+  Arabic-Indic, as `Character/digit` does.
+- `slurp` reads a `char[]`.
+- **A `^long` record or deftype field holds a long.** `(->R 1.5)`, `assoc`,
+  `into`, `map->R` and `set!` of such a field stored what they were given, and
+  now cast it as they do for a `^double` field: 1.5 is 1, and nil or a string
+  throws.
+- **`+`, `-` and `*` of three or more operands stay exact up to the first
+  double.** `(- 9007199254740993 9007199254740992 0.5)` was -0.5 when the types
+  were known, and is 0.5. `<` and the other comparisons compare two integers as
+  integers there too.
+- **A built program no longer trusts a type its code has changed.** `jolt build`
+  typed a closure passed to `mapv`, `reduce` and the like by the collection's
+  elements even when the closure called itself or `recur`red with something
+  else, or hinted the param `^long`; a protocol call by the impls written in
+  `defrecord` and `extend-type`, leaving out `reify`, `extend` and other
+  arities; a fn with a second `def` inside a `let` or `when` by the first one;
+  the params of `-main` by the program's own calls of it; and a record field
+  without counting `assoc` reached through `resolve` or `ns-publics`. Such a
+  program could give a wrong answer, hang or crash.
+- **A built program no longer drops an error from a field it doesn't read.**
+  `(let [p (->P (+ 1 x) 2)] (:b p))` gave 2 with a string for `x`, and
+  `(:b (->P x 2))` did where the first field is `^double`. Both throw, as they do
+  under `jolt run`.
 
 ## [0.8.35] - 2026-12-16
 

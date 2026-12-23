@@ -72,6 +72,26 @@
            :jvm "\"user$evalN$fn__N$G__N__N\""
            :jolt "\"user$kd_pfc\""}
    :note "Every other fn's class follows the JVM's Compiler naming; only the counters differ there (the :prose entry on generated class names)."}
+  ;; jolt's subvec is a slice of the same trie, so a transient over one is the
+  ;; vector's own.
+  {:category :permissive
+   :behavior "(transient (subvec v i)), and what builds through one"
+   :jvm "throws: APersistentVector$SubVector is no IEditableCollection"
+   :jolt "a transient vector over the slice"
+   :check {:expr "(persistent! (conj! (transient (subvec [1 2 3] 1)) 4))"
+           :jvm "throws ClassCastException"
+           :jolt "[2 3 4]"}
+   :note "update-vals over a subvec still answers a map, as on the JVM."}
+  ;; map's step over an unchunked seq that threw. The JVM's LazySeq has dropped
+  ;; its fn by then, so realizing it again ends the seq there; jolt keeps the fn
+  ;; and runs it again, so the failure shows every time rather than once.
+  {:category :strictness
+   :behavior "realizing a map over a list again after its fn threw partway"
+   :jvm "the seq ends before the element that threw"
+   :jolt "the fn runs again, and throws again"
+   :check {:expr "(let [n (atom 0) s (map (fn [x] (swap! n inc) (if (= x 3) (throw (ex-info \"x\" {})) x)) (list 0 1 2 3 4)) go (fn [] (try (vec (doall s)) (catch Exception _ :threw)))] [(go) (go) @n])"
+           :jvm "[:threw [0 1 2] 4]"
+           :jolt "[:threw :threw 5]"}}
   ;; A namespace-qualified constructor head. Compiler.macroexpand1 desugars
   ;; (Name. …) from the symbol's NAME alone, so (other.ns/Name. 1) becomes
   ;; (new Name 1) and the namespace is dropped. jolt reads that head as the
@@ -367,7 +387,7 @@
    :jolt "\"Mar\" — the Locale.ROOT name"
    :check :prose
    :why "the JVM's answer is the machine's default locale, so there is no fixed value to record"
-   :note "Core has no default locale. Explicit locale ids resolve through the :date-names extension point (:fallback :default): an unregistered id falls back to ROOT rather than throwing."}
+   :note "Core has no default locale. The era is ROOT's too: G prints CE or BCE, and AD or BC once a library registers English. Explicit locale ids resolve through the :date-names extension point (:fallback :default): an unregistered id falls back to ROOT rather than throwing."}
   ;; The full names of time zones are locale data too, so core prints zzzz as the
   ;; abbreviation tzdata has until jolt-lang/time registers the names.
   {:category :host-model
@@ -435,15 +455,27 @@
   ;; uses; java.util.Formatter reads them off a java.util.Calendar, which is
   ;; Julian before 1582 and whose YEAR is era-relative (1 BC is year 1, ERA 0).
   ;; Every date from 1583 on agrees exactly; before it the two calendars differ
-  ;; by up to ten days and the year 0 reads as 1. Inherited, not new: the same
-  ;; gap is already there for SimpleDateFormat and Calendar/get.
+  ;; by up to ten days and the year 0 reads as 1. Calendar and SimpleDateFormat
+  ;; count the year in its era as the JVM does, and are off by those days.
   {:category :host-model
    :behavior "(format \"%tY\" (java.util.Date. -62167219200000))"
    :jvm "\"0001\" — Calendar's era-relative year over the Julian calendar"
    :jolt "\"0000\" — the proleptic Gregorian astronomical year"
    :check :prose
    :why "the JVM's java.util.Calendar is Julian before 1582 with an era-relative year; jolt's date layer is proleptic Gregorian throughout"
-   :note "Pre-existing across the date layer: (.get cal Calendar/YEAR) and SimpleDateFormat \"yyyy\" diverge the same way on the same dates."}
+   :note "Pre-existing. (.get cal Calendar/YEAR) and SimpleDateFormat \"yyyy\" are era-relative, but proleptic Gregorian before 1582 too."}
+  ;; java.util.TimeZone and Calendar answer the raw offset for an instant before
+  ;; 1900 (sun.util.calendar.ZoneInfo keeps no earlier transition), so they differ
+  ;; from java.time on the JVM itself. jolt has one reading of the tz database and
+  ;; answers what java.time does.
+  {:category :host-model
+   :behavior "(.getOffset tz ms) for an instant before 1900"
+   :jvm "the zone's raw offset"
+   :jolt "the offset the tz database has for the instant, local mean time included, as ZoneRules.getOffset on the JVM"
+   :check {:expr "(.getOffset (java.util.TimeZone/getTimeZone \"America/New_York\") -3000000000000)"
+           :jvm "-18000000"
+           :jolt "-17762000"}
+   :note "The same for Calendar, Date's fields and SimpleDateFormat in such a zone. From 1900 on the two agree."}
   ;; One iterator representation where the JVM has an inner class per collection
   ;; (PersistentVector$2, PersistentHashMap$2, …). jolt's is a seq walked by
   ;; hasNext/next, which is what clojure.lang.SeqIterator is, so that is the
