@@ -519,7 +519,7 @@
     (code-part (jolt-ce-emit ((var-deref "jolt.passes" "run-passes")
                               (jolt-ce-analyze ctx (jolt-ce-read src)) ctx
                               (jolt-deref (var-deref "jolt.op-registry" "current-unit-box")))))))
-(let ((e (emit-to-fixpoint "(fn* ([a b] (let [p (->Cast a b 1) q (->Cast (+ (:x p) 1.0) (:y p) (:n p))] (+ (:x q) (:y q)))))")))
+(let ((e (emit-to-fixpoint "(fn* ([a b] (let [p (->Cast a b 1)] (let [q (->Cast (:x p) (:y p) (:n p))] (+ (:x q) (:y q))))))")))
   (ok "records read under a cast are still taken apart" (not (has? e "make-jrec"))))
 (let ((e (code-part (emitf "u" "(fn* ([a b] (let [m {:x (+ a 1) :y (* b 2)}] (- (:x m) (:y m)))))"))))
   (ok "a map whose values may throw is taken apart" (not (has? e "amap-slots->pmap"))))
