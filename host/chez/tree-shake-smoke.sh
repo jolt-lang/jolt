@@ -299,6 +299,16 @@ fi
 # and to a ^:redef fn. The printed answers are the interpreter's.
 run_local_case wp-macro-app app.main "" ""
 run_local_case wp-open-calls-app app.core "" ""
+# A call through a name built at run time: the fixpoint cannot see it, so no
+# build seeds a param from the calls it does see (jolt#2365).
+run_local_case wp-computed-name-app app.core "" "" bail
+for b in plain shake; do
+  if [ -f "$tmp/wp-computed-name-app-$b-out" ] \
+     && ! grep -q '^jolt build: note: whole-program inference is off: app.core/-main calls' "$tmp/wp-computed-name-app-$b-out" \
+     && ! grep -q '^jolt build: note: whole-program inference is off: app.core/-main calls' "$tmp/wp-computed-name-app-$b-err" 2>/dev/null; then
+    echo "  - wp-computed-name-app: FAIL (the $b build did not say inference is off)"; fail=1
+  fi
+done
 # Values the inference types: every way to write a record field, a field that
 # may be nil, an element that is not there, a lazy body run again. A wrong type
 # crashes the binary.
@@ -321,7 +331,8 @@ if [ -f "$tmp/wp-retry-app-shake-err" ] \
   echo "  - wp-retry-app: FAIL (want one whole-program inference report on stderr)"; fail=1
   head -20 "$tmp/wp-retry-app-shake-err" | sed 's/^/      /'
 fi
-for c in "wp-open-calls-app:9.0 9 [1 4] 16 3.0 6" "wp-retry-app:threw 3 9.0" \
+for c in "wp-open-calls-app:9.0 9 [1 4] 16 3.0 6" "wp-computed-name-app:9.0 9 9 9 9 9" \
+         "wp-retry-app:threw 3 9.0" \
          "wp-typed-values-app:ok" \
          "wp-open-writes-app:3.0 6.0 ClassCastException NullPointerException ClassCastException"; do
   b="$tmp/${c%%:*}-shake"

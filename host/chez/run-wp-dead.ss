@@ -98,4 +98,41 @@
 (gate-check "a ^:redef fn's does not" (use-seeded? "(def ^:redef r (fn [x] (* x 1.5)))") #f)
 (gate-check "a ^:dynamic fn's does not" (use-seeded? "(def ^:dynamic r (fn [x] (* x 1.5)))") #f)
 
+;; --- calls by name (jolt#2365) ---------------------------------------------------
+;; A literal name escapes the fns it can name; a name built at run time, code from
+;; outside the build, or the fn as a value seeds nothing; a call in a def nothing
+;; reaches counts for neither.
+(define (by-name main-src . more)
+  (let ((nodes (append (list (anode "(def hot (fn [x] (* x x)))")
+                             (anode "(def cool (fn [x] (* x 2)))")
+                             (anode main-src))
+                       (map anode more))))
+    (let-values (((open escapes) (dce-wp-by-name nodes '() '() "user/-main")))
+      (list (and open #t) (list-sort string<? escapes)))))
+(gate-check "by-name: a name built at run time opens the program"
+            (by-name "(def -main (fn [] ((resolve (symbol \"user\" \"hot\")) 3)))") '(#t ()))
+(gate-check "by-name: a literal qualified name escapes that fn"
+            (by-name "(def -main (fn [] ((resolve 'user/hot) 3)))") '(#f ("user/hot")))
+(gate-check "by-name: ns-resolve of a literal ns and name"
+            (by-name "(def -main (fn [] ((ns-resolve 'user 'hot) 3)))") '(#f ("user/hot")))
+(gate-check "by-name: an unqualified literal escapes every fn of that name"
+            (by-name "(def -main (fn [] ((resolve 'cool) 3)))") '(#f ("user/cool")))
+(gate-check "by-name: ns-publics of a literal ns escapes its fns"
+            (by-name "(def -main (fn [] (ns-publics 'user)))") '(#f ("user/-main" "user/cool" "user/hot")))
+(gate-check "by-name: ns-publics of another ns escapes none of these"
+            (by-name "(def -main (fn [] (ns-publics 'clojure.string)))") '(#f ()))
+(gate-check "by-name: eval of a quoted form escapes what it names"
+            (by-name "(def -main (fn [] (eval '(user/hot 3))))") '(#f ("user/hot")))
+(gate-check "by-name: eval of built code opens the program"
+            (by-name "(def -main (fn [] (eval (list 'user/hot 3))))") '(#t ()))
+(gate-check "by-name: load-string of a literal escapes what it names"
+            (by-name "(def -main (fn [] (load-string \"(user/hot 3)\")))") '(#f ("user/hot")))
+(gate-check "by-name: resolve as a value opens the program"
+            (by-name "(def -main (fn [] (map resolve ['user/hot])))") '(#t ()))
+(gate-check "by-name: all-ns hands out no var"
+            (by-name "(def -main (fn [] (count (all-ns))))") '(#f ()))
+(gate-check "by-name: a dead def's computed resolve counts for nothing"
+            (by-name "(def -main (fn [] (hot 3.0)))"
+                     "(def dead (fn [s] ((resolve s) 3)))") '(#f ()))
+
 (gate-summary "wp-dead")
