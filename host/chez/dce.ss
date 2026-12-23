@@ -848,11 +848,13 @@
 ;; non-def forms, and the defs reached by the graph dce-shake walks. NODES itself
 ;; when that code resolves vars at run time. NS-RECORDS carry the namespaces' own
 ;; requires.
+(define (dce-wp-node-records nodes)
+  (map (lambda (n)
+         (let ((fqn (dce-def-fqn n)))
+           (dce-rec (not fqn) fqn (dce-collect-refs '() n) "" (dce-def-init-runs? n))))
+       nodes))
 (define (dce-wp-reachable-nodes nodes ns-records core-records entry-main allow)
-  (let* ((records (map (lambda (n)
-                         (let ((fqn (dce-def-fqn n)))
-                           (dce-rec (not fqn) fqn (dce-collect-refs '() n) "" (dce-def-init-runs? n))))
-                       nodes))
+  (let* ((records (dce-wp-node-records nodes))
          (all (append core-records ns-records records)))
     (let*-values (((runs kept) (dce-live-sets all entry-main))
                   ((bail why hint needs-compiler compile-why) (dce-bail-scan all runs allow)))
@@ -860,6 +862,19 @@
           nodes
           (fold-right (lambda (n r acc) (if (dce-rec-reached? r runs) (cons n acc) acc))
                       '() nodes records)))))
+
+;; The first (def . ref) by which code the program can run resolves a var, or
+;; loads or evaluates code, by a name the graph cannot read; #f when none does.
+;; Such a call can reach any fn with any argument, so the whole-program fixpoint,
+;; which types a param from the calls it sees, has no sound answer (jolt#2365):
+;; ((resolve (symbol "app.core" "hot")) 3) passed a long to a fn its seen calls
+;; typed for doubles. No :allow-dynamic vouch spares it: a vouch says the site
+;; names only what the build baked, which is no promise about argument types.
+(define (dce-wp-open-world nodes ns-records core-records entry-main)
+  (let ((all (append core-records ns-records (dce-wp-node-records nodes))))
+    (let*-values (((runs kept) (dce-live-sets all entry-main))
+                  ((bail why hint needs-compiler compile-why) (dce-bail-scan all runs '())))
+      (and bail (pair? why) (car why)))))
 
 ;; Did WP-NODES, a filtered input, hold every app def the emitted program can
 ;; run? Every non-def form is always in it.

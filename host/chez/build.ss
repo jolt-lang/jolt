@@ -1429,8 +1429,11 @@
     ;; The fixpoint types a param from every call in the program, so one form it
     ;; has not seen can pass anything anywhere: then nothing is seeded, and the
     ;; emit falls back to per-form inference.
+    ;; SELECT answers #f when the program can call a fn the fixpoint cannot see
+    ;; called: then nothing is seeded either.
     (unless skipped?
       (let* ((all (reverse nodes)) (selected (select all)))
+       (when selected
         (when (getenv "JOLT_WP_TRACE")
           (display (string-append "[wp] typing from " (number->string (length selected))
                                   " of " (number->string (length all)) " forms\n")))
@@ -1442,7 +1445,7 @@
               (if report!
                   (report! (jolt-wp-explain! (ei-unit) program opts))
                   (jolt-wp-infer! (ei-unit) program opts))
-              (done! (jolt-truthy? (jolt-wp-converged? (ei-unit)))))))))
+              (done! (jolt-truthy? (jolt-wp-converged? (ei-unit))))))))))
     ;; contagion clone-site pre-pass: an impl worth a specialized clone is one that is
     ;; BOTH contagion-eligible (:num field beside a proven :double) AND reached by a
     ;; devirtualized call site. Run per-ns after wp-infer! (rich field types must be
@@ -3235,12 +3238,25 @@
         ;; what loading NS requires, as roots
         (define (ns-require-refs ns)
           (map dce-ns-ref (hashtable-ref bld-ns-required ns '())))
+        (define (ns-records)
+          (map (lambda (nf) (dce-rec #t #f (ns-require-refs (car nf)) "")) ordered))
+        ;; #f, with a note, when the program resolves names the graph cannot read
+        (define (wp-closed? nodes)
+          (let ((open (dce-wp-open-world nodes (ns-records) core-records entry-main)))
+            (when open
+              (display (string-append "jolt build: note: whole-program inference is off: "
+                                      (car open) " reaches " (cdr open)
+                                      ", which can call any fn by a name built at run time\n")
+                       (current-error-port)))
+            (not open)))
         (define (select-wp-nodes nodes)
-          (let ((live (dce-wp-reachable-nodes nodes
-                        (map (lambda (nf) (dce-rec #t #f (ns-require-refs (car nf)) "")) ordered)
-                        core-records entry-main allow-dynamic)))
-            (unless (eq? live nodes) (set! wp-filtered live))
-            live))
+          (and (wp-closed? nodes)
+               (let ((live (dce-wp-reachable-nodes nodes (ns-records)
+                             core-records entry-main allow-dynamic)))
+                 (unless (eq? live nodes) (set! wp-filtered live))
+                 live)))
+        (define (select-all-wp-nodes nodes)
+          (and (wp-closed? nodes) nodes))
         ;; Emit every app namespace as DCE records, typed from what SELECT keeps.
         (define (emit-app-records select)
             (let ((saved-unit (ei-save-unit)) (bld-guarded-inline-was hc-guarded-inline-on))
@@ -3398,14 +3414,14 @@
                 ;; whose flags are all off (var-cache, source registration).
                 (ei-restore-unit! saved-unit))))))
         (define (app-records)
-          (let ((records (emit-app-records (if tree-shake? select-wp-nodes (lambda (nodes) nodes)))))
+          (let ((records (emit-app-records (if tree-shake? select-wp-nodes select-all-wp-nodes))))
             (if (or (not wp-filtered)
                     (dce-wp-covers? wp-filtered core-records records entry-main allow-dynamic))
                 records
                 (begin
                   (when (getenv "JOLT_WP_TRACE")
                     (display "[wp] the emitted program runs a def left out of inference; emitting again with every form\n"))
-                  (emit-app-records (lambda (nodes) nodes))))))
+                  (emit-app-records select-all-wp-nodes)))))
       (let-values
           (((core-strs app-strs drop-compiler?)
             (let ((records (app-records)))
